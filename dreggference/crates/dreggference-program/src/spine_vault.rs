@@ -129,6 +129,7 @@ fn spendable(vault: &AccountView) -> Result<u64, ProgramError> {
 
 /// Invoke the pinned verifier's zero-rent finalize on `stage` (written by `writer`, who gets its
 /// rent back) and accept the returned receipt only for `(vk_digest, statements_root)`.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn consume_verified_stage(
     accounts: &[AccountView],
@@ -350,6 +351,7 @@ struct Answering {
 /// The common checks of an answer: `[responder (signer), vault, tip (w), challenge (w),
 /// asserter (w), challenger (w), ...]`, the tip pending, the challenge its own and still within
 /// its deadline, and the payees the ones the tip and challenge name.
+#[inline(never)]
 fn begin_answer(program: &Address, accounts: &[AccountView]) -> Result<Answering, ProgramError> {
     if !accounts[acc::RESPONDER].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
@@ -475,16 +477,20 @@ pub(crate) fn respond_object_zk(program: &Address, accounts: &mut [AccountView],
     if accounts.len() != acc::RESPOND_OBJECT_LEN {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let a = object_answer_checked(program, accounts, body)?;
+    if ObjectLaneAnswer::from_bytes(body).is_none() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let a = begin_answer(program, accounts)?;
+    verify_object_answer(accounts, &a, body)?;
     defended(accounts, a)
 }
 
-/// The checks of [`respond_object_zk`] in their own frame: the parsed answer (lane opening and
-/// admission path) and the tip/vault copies would not fit one `4 KiB` SBF frame together.
+/// The object-lane proof checks of [`respond_object_zk`] in their own `#[inline(never)]` frame,
+/// borrowing `&Answering` by reference so `ObjectLaneAnswer` (lane opening + admission path) and
+/// the `ZkSpineVault` / `SpineTipAssertion` structs never coexist on one `4 KiB` SBF stack frame.
 #[inline(never)]
-fn object_answer_checked(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> Result<Answering, ProgramError> {
+fn verify_object_answer(accounts: &[AccountView], a: &Answering, body: &[u8]) -> ProgramResult {
     let answer = ObjectLaneAnswer::from_bytes(body).ok_or(err(DreggError::InvalidInstruction))?;
-    let a = begin_answer(program, accounts)?;
     let FaultKind::ObjectLaneProof { lane_idx } = a.fault else {
         return Err(serr(SpineError::InvalidFault));
     };
@@ -509,7 +515,7 @@ fn object_answer_checked(program: &Address, accounts: &mut [AccountView], body: 
             SpineError::InvalidResponse,
         )?;
     }
-    Ok(a)
+    Ok(())
 }
 
 // -------------------------------------------------------------------------------------------------

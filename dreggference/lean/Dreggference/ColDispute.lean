@@ -26,10 +26,16 @@ the Round-3 full-block Kronecker admissibility predicate in `dreggference-wire/s
    & **Adversarial Dispute Falsifiers (`unsigned_scale_reinterpretation_frames_honest_miner`,
    `unbound_merkle_index_frames_honest_miner`)**.
 5. **Shipped `Dispute58` 58-Bit `Q_STREAM` Solinas Fold, 2-Round `(Coarse, Fine)` Court & `Ed448`
-   Equivocation / Fault Slashing (`reduce_q58_u128_exact_no_overflow`,
+   Finite-Signing-Log Equivocation / Fault Reduction (`reduce_q58_u128_exact_no_overflow`,
    `dispute58_two_round_cheater_always_slashed`, `honest_worker_framing_immunity`,
    `single_sig_fraud_statement_slashes_honest_floor`,
-   `equivocation_or_fault_witness_never_slashes_honest`)**.
+   `colEd448SoundSlasher_accepted_extracts_break`,
+   `equivocation_or_fault_witness_never_slashes_honest`,
+   `equivocation_or_fault_witness_extracts_euf_cma_forgery`,
+   `colEd448_finite_log_reduction_inhabited`,
+   `tooth_universal_unforgeable_premise_vacuous_on_real_key`,
+   `tooth_rollback_equivocation_in_log_slashes_without_forgery`,
+   `tooth_logged_fault_slashes_without_forgery`)**.
 -/
 
 namespace Dreggference.ColDispute
@@ -2355,6 +2361,13 @@ def colNaiveSingleSigSlasher {PrivKey PubKey Sig : Type}
   decide (deriveOpId pk pqRoot = stmt.slot.accusedOperator ∧ stmt.slot.kind ≠ 2) &&
   M.verify pk stmt sig
 
+/-- Whether a `FraudKind` discriminant admits self-proving pair equivocation
+    (`identity/crates/dregg-id/src/slash.rs::FraudKind::allows_equivocation`:
+    `1 = Equivocation`, `2 = OffCodewordShare`, `3 = ForgedKingRoot`, `6 = CorruptStreamColumn`;
+    per-reply RPC kinds `4, 5, 7` are excluded). -/
+def colFraudKindAllowsEquivocation (k : UInt8) : Bool :=
+  k == 1 || k == 2 || k == 3 || k == 6
+
 inductive ColEd448Submission (Sig Witness : Type) where
   | equivocation (stmtA : ColFraudStatement) (sigA : Sig) (stmtB : ColFraudStatement) (sigB : Sig)
   | computationalFault (stmt : ColFraudStatement) (sig : Sig) (witness : Witness)
@@ -2365,6 +2378,7 @@ def colEd448SoundSlasher {PrivKey PubKey Sig Witness : Type}
     (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
     (pk : PubKey) (pqRoot : Digest32) : ColEd448Submission Sig Witness → Bool
   | .equivocation stmtA sigA stmtB sigB =>
+      colFraudKindAllowsEquivocation stmtA.slot.kind &&
       decide (deriveOpId pk pqRoot = stmtA.slot.accusedOperator ∧
               stmtA.slot = stmtB.slot ∧ stmtA.payloadDigest ≠ stmtB.payloadDigest) &&
       M.verify pk stmtA sigA &&
@@ -2388,36 +2402,383 @@ theorem single_sig_fraud_statement_slashes_honest_floor {PrivKey PubKey Sig : Ty
   rw [Bool.and_eq_true]
   exact ⟨decide_eq_true ⟨hId, hKind⟩, M.sign_correct sk honestStmt⟩
 
+/-- Persistent deterministic-per-slot signing discipline on an operator's finite signing log `L`:
+    for equivocation-eligible protocol kinds (`1, 2, 3, 6`), `L` never records two distinct
+    `payloadDigest` values on the same `(kind, epoch, sessionId, roundOrStep, accusedOperator)`
+    slot. Excluded per-reply RPC kinds (`4, 5, 7`) may appear multiple times per slot in `L`. -/
+def ColSigningLogSlotDet (L : List ColFraudStatement) : Prop :=
+  ∀ s₁ ∈ L, ∀ s₂ ∈ L,
+    colFraudKindAllowsEquivocation s₁.slot.kind = true →
+    s₁.slot = s₂.slot →
+    s₁.payloadDigest = s₂.payloadDigest
+
+/-- Honest payload soundness on the finite signing log `L`: no statement recorded in `L`
+    admits a valid computational fault witness. -/
+def ColSigningLogFaultFree {Witness : Type}
+    (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
+    (L : List ColFraudStatement) : Prop :=
+  ∀ s ∈ L, ∀ w, verifyFaultWitness s.slot.kind s.payloadDigest w = false
+
+/-- Every `(stmt, sig)` carried by `sub` that verifies under `pk` belongs to the finite log `L`
+    (no existential forgery outside `L` was submitted in `sub`). Unlike a universal quantification
+    over all signatures in the scheme, this holds for every transcript against a real key
+    `pk = M.pubOf sk` in which the adversary failed to forge off-log! -/
+def ColSubmissionNoOffLogForgery {PrivKey PubKey Sig Witness : Type}
+    (M : ColEd448Scheme PrivKey PubKey Sig) (pk : PubKey)
+    (L : List ColFraudStatement) : ColEd448Submission Sig Witness → Prop
+  | .equivocation stmtA sigA stmtB sigB =>
+      (M.verify pk stmtA sigA = true → stmtA ∈ L) ∧
+      (M.verify pk stmtB sigB = true → stmtB ∈ L)
+  | .computationalFault stmt sig _ =>
+      M.verify pk stmt sig = true → stmt ∈ L
+
+/-- Constructive break extracted from any court submission accepted against signing log `L`. -/
+inductive ColEd448SlashBreak (Sig Witness : Type) where
+  | forgery (stmt : ColFraudStatement) (sig : Sig)
+  | loggedEquivocation (stmtA : ColFraudStatement) (stmtB : ColFraudStatement)
+  | loggedFault (stmt : ColFraudStatement) (witness : Witness)
+
+/-- Computable case-analysis reduction extractor over the finite signing log `L`. -/
+def extractColEd448SlashBreak {Sig Witness : Type}
+    (L : List ColFraudStatement) : ColEd448Submission Sig Witness → ColEd448SlashBreak Sig Witness
+  | .equivocation stmtA sigA stmtB sigB =>
+      if stmtA ∈ L then
+        if stmtB ∈ L then .loggedEquivocation stmtA stmtB
+        else .forgery stmtB sigB
+      else .forgery stmtA sigA
+  | .computationalFault stmt sig witness =>
+      if stmt ∈ L then .loggedFault stmt witness
+      else .forgery stmt sig
+
+/-- Semantic validity of an extracted break against `pk` and finite signing log `L`. -/
+def ColEd448SlashBreak.Valid {PrivKey PubKey Sig Witness : Type}
+    (M : ColEd448Scheme PrivKey PubKey Sig)
+    (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
+    (pk : PubKey) (L : List ColFraudStatement) : ColEd448SlashBreak Sig Witness → Prop
+  | .forgery m sig => M.verify pk m sig = true ∧ m ∉ L
+  | .loggedEquivocation m₁ m₂ =>
+      m₁ ∈ L ∧ m₂ ∈ L ∧ colFraudKindAllowsEquivocation m₁.slot.kind = true ∧
+      m₁.slot = m₂.slot ∧ m₁.payloadDigest ≠ m₂.payloadDigest
+  | .loggedFault m w =>
+      m ∈ L ∧ verifyFaultWitness m.slot.kind m.payloadDigest w = true
+
+/-- **General Log-Membership Decomposition (`colEd448SoundSlasher_accepted_extracts_break`):**
+    Without any assumption on `L` or `pk`, every accepted court submission constructively yields
+    either (1) an existential forgery `(m ∉ L)` verifying under `pk`, (2) two conflicting logged
+    entries in `L` on an equivocation-eligible slot, or (3) a logged entry `m ∈ L` with an
+    accepting computational fault witness. -/
+theorem colEd448SoundSlasher_accepted_extracts_break {PrivKey PubKey Sig Witness : Type}
+    (M : ColEd448Scheme PrivKey PubKey Sig)
+    (deriveOpId : PubKey → Digest32 → Digest32)
+    (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
+    (pk : PubKey) (pqRoot : Digest32)
+    (L : List ColFraudStatement)
+    (sub : ColEd448Submission Sig Witness)
+    (hSlash : colEd448SoundSlasher M deriveOpId verifyFaultWitness pk pqRoot sub = true) :
+    (extractColEd448SlashBreak L sub).Valid M verifyFaultWitness pk L := by
+  cases sub with
+  | equivocation stmtA sigA stmtB sigB =>
+    simp only [colEd448SoundSlasher, Bool.and_eq_true] at hSlash
+    rcases hSlash with ⟨⟨⟨hKind, hDec⟩, hVerA⟩, hVerB⟩
+    rcases of_decide_eq_true hDec with ⟨_, hSlotEq, hDigNe⟩
+    simp only [extractColEd448SlashBreak]
+    by_cases hA : stmtA ∈ L
+    · rw [ite_eq_left hA]
+      by_cases hB : stmtB ∈ L
+      · rw [ite_eq_left hB]
+        exact ⟨hA, hB, hKind, hSlotEq, hDigNe⟩
+      · rw [ite_eq_right hB]
+        exact ⟨hVerB, hB⟩
+    · rw [ite_eq_right hA]
+      exact ⟨hVerA, hA⟩
+  | computationalFault stmt sig witness =>
+    simp only [colEd448SoundSlasher, Bool.and_eq_true] at hSlash
+    rcases hSlash with ⟨⟨_, hVer⟩, hFault⟩
+    simp only [extractColEd448SlashBreak]
+    by_cases hIn : stmt ∈ L
+    · rw [ite_eq_left hIn]
+      exact ⟨hIn, hFault⟩
+    · rw [ite_eq_right hIn]
+      exact ⟨hVer, hIn⟩
+
 /-- **Apex Theorem 8E (`equivocation_or_fault_witness_never_slashes_honest`):**
-    Under `Ed448` unforgeability and deterministic slot signing (at most one `payloadDigest` per
-    `(kind, epoch, sessionId, roundOrStep, accusedOperator)` slot with valid payload predicate),
-    an honest operator can NEVER be slashed by either equivocation or computational fault witness! -/
+    Non-vacuous finite-signing-log reduction for `ed448_slash.rs`:
+    Given an operator's finite signing log `L` satisfying deterministic-per-slot discipline
+    (`ColSigningLogSlotDet L`), ANY accepted court slash against `pk` (including any real key
+    `pk = M.pubOf sk`) constructively extracts EITHER:
+    (a) an existential EUF-CMA forgery `(m, sig)` with `M.verify pk m sig = true ∧ m ∉ L`, OR
+    (b) a logged statement `m ∈ L` accepting a valid computational fault witness! -/
 theorem equivocation_or_fault_witness_never_slashes_honest {PrivKey PubKey Sig Witness : Type}
     (M : ColEd448Scheme PrivKey PubKey Sig)
     (deriveOpId : PubKey → Digest32 → Digest32)
     (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
     (pk : PubKey) (pqRoot : Digest32)
-    (honestSigned : ColFraudStatement → Prop)
-    (hUnforgeable : ∀ s sig, M.verify pk s sig = true → honestSigned s)
-    (hDetSlot : ∀ s₁ s₂, honestSigned s₁ → honestSigned s₂ → s₁.slot = s₂.slot → s₁.payloadDigest = s₂.payloadDigest)
-    (hNoFault : ∀ s w, honestSigned s → verifyFaultWitness s.slot.kind s.payloadDigest w = false)
+    (L : List ColFraudStatement)
+    (hDetSlot : ColSigningLogSlotDet L)
+    (sub : ColEd448Submission Sig Witness)
+    (hSlash : colEd448SoundSlasher M deriveOpId verifyFaultWitness pk pqRoot sub = true) :
+    (∃ m sig, extractColEd448SlashBreak L sub = .forgery m sig ∧
+      M.verify pk m sig = true ∧ m ∉ L) ∨
+    (∃ m w, extractColEd448SlashBreak L sub = .loggedFault m w ∧
+      m ∈ L ∧ verifyFaultWitness m.slot.kind m.payloadDigest w = true) := by
+  have hValid :=
+    colEd448SoundSlasher_accepted_extracts_break M deriveOpId verifyFaultWitness pk pqRoot L sub hSlash
+  generalize hBreak : extractColEd448SlashBreak L sub = br at hValid
+  cases br with
+  | forgery m sig =>
+    exact Or.inl ⟨m, sig, rfl, hValid.1, hValid.2⟩
+  | loggedEquivocation m₁ m₂ =>
+    rcases hValid with ⟨hm₁, hm₂, hKind, hSlotEq, hDigNe⟩
+    exact absurd (hDetSlot m₁ hm₁ m₂ hm₂ hKind hSlotEq) hDigNe
+  | loggedFault m w =>
+    exact Or.inr ⟨m, w, rfl, hValid.1, hValid.2⟩
+
+/-- **EUF-CMA Corollary (`equivocation_or_fault_witness_extracts_euf_cma_forgery`):**
+    When the finite signing log `L` satisfies both deterministic-per-slot discipline
+    (`ColSigningLogSlotDet L`) and honest payload soundness (`ColSigningLogFaultFree`), every
+    accepted court slash constructively extracts an explicit EUF-CMA forgery `(m ∉ L)` verifying
+    under `pk`; equivalently, any submission without an off-log forgery is rejected (`= false`). -/
+theorem equivocation_or_fault_witness_extracts_euf_cma_forgery {PrivKey PubKey Sig Witness : Type}
+    (M : ColEd448Scheme PrivKey PubKey Sig)
+    (deriveOpId : PubKey → Digest32 → Digest32)
+    (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
+    (pk : PubKey) (pqRoot : Digest32)
+    (L : List ColFraudStatement)
+    (hDetSlot : ColSigningLogSlotDet L)
+    (hNoFault : ColSigningLogFaultFree verifyFaultWitness L)
     (sub : ColEd448Submission Sig Witness) :
-    colEd448SoundSlasher M deriveOpId verifyFaultWitness pk pqRoot sub = false := by
-  cases hSlash : colEd448SoundSlasher M deriveOpId verifyFaultWitness pk pqRoot sub with
-  | false => rfl
-  | true =>
-    exfalso
-    cases sub with
-    | equivocation stmtA sigA stmtB sigB =>
-      simp only [colEd448SoundSlasher, Bool.and_eq_true] at hSlash
-      rcases hSlash with ⟨⟨hDec, hVerA⟩, hVerB⟩
-      rcases of_decide_eq_true hDec with ⟨_, hSlotEq, hDigNe⟩
-      exact hDigNe (hDetSlot stmtA stmtB (hUnforgeable stmtA sigA hVerA) (hUnforgeable stmtB sigB hVerB) hSlotEq)
-    | computationalFault stmt sig witness =>
-      simp only [colEd448SoundSlasher, Bool.and_eq_true] at hSlash
-      rcases hSlash with ⟨⟨_, hVer⟩, hFault⟩
-      rw [hNoFault stmt witness (hUnforgeable stmt sig hVer)] at hFault
+    (colEd448SoundSlasher M deriveOpId verifyFaultWitness pk pqRoot sub = true →
+      ∃ m sig, extractColEd448SlashBreak L sub = .forgery m sig ∧
+        M.verify pk m sig = true ∧ m ∉ L) ∧
+    (ColSubmissionNoOffLogForgery M pk L sub →
+      colEd448SoundSlasher M deriveOpId verifyFaultWitness pk pqRoot sub = false) := by
+  constructor
+  · intro hSlash
+    rcases equivocation_or_fault_witness_never_slashes_honest
+        M deriveOpId verifyFaultWitness pk pqRoot L hDetSlot sub hSlash with
+      hForge | ⟨m, w, _, hmIn, hFault⟩
+    · exact hForge
+    · rw [hNoFault m hmIn w] at hFault
       cases hFault
+  · intro hNoForge
+    cases hSlash : colEd448SoundSlasher M deriveOpId verifyFaultWitness pk pqRoot sub with
+    | false => rfl
+    | true =>
+      exfalso
+      rcases equivocation_or_fault_witness_never_slashes_honest
+          M deriveOpId verifyFaultWitness pk pqRoot L hDetSlot sub hSlash with
+        ⟨m, sig, hEq, hVer, hNotIn⟩ | ⟨m, w, _, hmIn, hFault⟩
+      · cases sub with
+        | equivocation stmtA sigA stmtB sigB =>
+          simp only [extractColEd448SlashBreak] at hEq
+          by_cases hA : stmtA ∈ L
+          · rw [ite_eq_left hA] at hEq
+            by_cases hB : stmtB ∈ L
+            · rw [ite_eq_left hB] at hEq; cases hEq
+            · rw [ite_eq_right hB] at hEq
+              cases hEq
+              exact hNotIn (hNoForge.2 hVer)
+          · rw [ite_eq_right hA] at hEq
+            cases hEq
+            exact hNotIn (hNoForge.1 hVer)
+        | computationalFault stmt sig' witness =>
+          simp only [extractColEd448SlashBreak] at hEq
+          by_cases hIn : stmt ∈ L
+          · rw [ite_eq_left hIn] at hEq; cases hEq
+          · rw [ite_eq_right hIn] at hEq
+            cases hEq
+            exact hNotIn (hNoForge hVer)
+      · rw [hNoFault m hmIn w] at hFault
+        cases hFault
+
+/-! ### Concrete Non-Vacuity Witness & Negative Teeth -/
+
+def colByteDigest (b : UInt8) : Digest32 := Vector.replicate 32 b
+
+theorem colByteDigest_ne_of_ne {a b : UInt8} (h : a ≠ b) :
+    colByteDigest a ≠ colByteDigest b := by
+  intro hEq
+  have hGet : (colByteDigest a)[0] = (colByteDigest b)[0] := by rw [hEq]
+  simp [colByteDigest] at hGet
+  exact h hGet
+
+/-- Concrete deterministic signing scheme (`verify (pubOf sk) m (sign sk m) = true` for ALL `sk, m`),
+    instantiating `ColEd448Scheme` with a total signing function where every off-log statement
+    genuinely possesses a valid mathematical signature under `pubOf sk`. -/
+def concreteDetEd448Scheme :
+    ColEd448Scheme Digest32 Digest32 (Digest32 × ColFraudStatement) where
+  pubOf sk := sk
+  sign sk m := (sk, m)
+  verify pk m sig := decide (sig = (pk, m))
+  sign_correct sk m := by simp
+
+def concreteDeriveOpId (pk _pqRoot : Digest32) : Digest32 := pk
+
+/-- Concrete fault witness verifier: flags payload digest `0xFF` when presented with witness `0xFF`. -/
+def concreteVerifyFaultWitness (_kind : UInt8) (payload : Digest32) (w : UInt8) : Bool :=
+  decide (payload = colByteDigest 0xFF ∧ w = 0xFF)
+
+/-- Concrete inhabitedness witness:
+    1. `pk = concreteDetEd448Scheme.pubOf sk` is a real public key of a total deterministic signer
+       (both logged statements AND unlogged conflicting statements verify under `sign sk`);
+    2. The finite signing log `L` contains an equivocation-eligible stream commitment (`kind = 6`)
+       AND two distinct payloads on one slot for an excluded per-reply RPC kind (`kind = 5`),
+       satisfying `ColSigningLogSlotDet L` and `ColSigningLogFaultFree`;
+    3. Every logged statement carries a valid signature `sign sk m`;
+    4. Neither honest logged statements nor RPC multi-query replies can slash the operator, and
+       every submission without an off-log forgery evaluates `colEd448SoundSlasher = false`! -/
+theorem colEd448_finite_log_reduction_inhabited :
+    let M := concreteDetEd448Scheme
+    let sk := colByteDigest 0x11
+    let pk := M.pubOf sk
+    let pqRoot := colByteDigest 0x22
+    let streamSlot : ColFraudSlot :=
+      { kind := 6, epoch := 1, sessionId := colByteDigest 0x33,
+        roundOrStep := 7, accusedOperator := pk }
+    let rpcSlot : ColFraudSlot :=
+      { kind := 5, epoch := 1, sessionId := colByteDigest 0x33,
+        roundOrStep := 7, accusedOperator := pk }
+    let honestStream : ColFraudStatement :=
+      { slot := streamSlot, payloadDigest := colByteDigest 0xA1 }
+    let honestRpc1 : ColFraudStatement :=
+      { slot := rpcSlot, payloadDigest := colByteDigest 0xB1 }
+    let honestRpc2 : ColFraudStatement :=
+      { slot := rpcSlot, payloadDigest := colByteDigest 0xB2 }
+    let unloggedConflict : ColFraudStatement :=
+      { slot := streamSlot, payloadDigest := colByteDigest 0xA2 }
+    let L : List ColFraudStatement := [honestStream, honestRpc1, honestRpc2]
+    ColSigningLogSlotDet L ∧
+    ColSigningLogFaultFree concreteVerifyFaultWitness L ∧
+    (∀ m ∈ L, M.verify pk m (M.sign sk m) = true) ∧
+    M.verify pk unloggedConflict (M.sign sk unloggedConflict) = true ∧
+    unloggedConflict ∉ L ∧
+    colEd448SoundSlasher M concreteDeriveOpId concreteVerifyFaultWitness pk pqRoot
+      (.equivocation honestRpc1 (M.sign sk honestRpc1) honestRpc2 (M.sign sk honestRpc2)) = false ∧
+    (∀ sub, ColSubmissionNoOffLogForgery M pk L sub →
+      colEd448SoundSlasher M concreteDeriveOpId concreteVerifyFaultWitness pk pqRoot sub = false) := by
+  dsimp only
+  have hA1NeFF : colByteDigest 0xA1 ≠ colByteDigest 0xFF := colByteDigest_ne_of_ne (by decide)
+  have hB1NeFF : colByteDigest 0xB1 ≠ colByteDigest 0xFF := colByteDigest_ne_of_ne (by decide)
+  have hB2NeFF : colByteDigest 0xB2 ≠ colByteDigest 0xFF := colByteDigest_ne_of_ne (by decide)
+  have hA2NeA1 : colByteDigest 0xA2 ≠ colByteDigest 0xA1 := colByteDigest_ne_of_ne (by decide)
+  have hDet : ColSigningLogSlotDet
+      [{ slot := { kind := 6, epoch := 1, sessionId := colByteDigest 0x33,
+                   roundOrStep := 7, accusedOperator := concreteDetEd448Scheme.pubOf (colByteDigest 0x11) },
+         payloadDigest := colByteDigest 0xA1 },
+       { slot := { kind := 5, epoch := 1, sessionId := colByteDigest 0x33,
+                   roundOrStep := 7, accusedOperator := concreteDetEd448Scheme.pubOf (colByteDigest 0x11) },
+         payloadDigest := colByteDigest 0xB1 },
+       { slot := { kind := 5, epoch := 1, sessionId := colByteDigest 0x33,
+                   roundOrStep := 7, accusedOperator := concreteDetEd448Scheme.pubOf (colByteDigest 0x11) },
+         payloadDigest := colByteDigest 0xB2 }] := by
+    intro s₁ hs₁ s₂ hs₂ hKind hSlot
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hs₁ hs₂
+    rcases hs₁ with rfl | rfl | rfl
+    · rcases hs₂ with rfl | rfl | rfl
+      · rfl
+      · have hK : (6 : UInt8) = 5 := congrArg ColFraudSlot.kind hSlot; cases hK
+      · have hK : (6 : UInt8) = 5 := congrArg ColFraudSlot.kind hSlot; cases hK
+    · simp [colFraudKindAllowsEquivocation] at hKind
+    · simp [colFraudKindAllowsEquivocation] at hKind
+  have hNoFault : ColSigningLogFaultFree concreteVerifyFaultWitness
+      [{ slot := { kind := 6, epoch := 1, sessionId := colByteDigest 0x33,
+                   roundOrStep := 7, accusedOperator := concreteDetEd448Scheme.pubOf (colByteDigest 0x11) },
+         payloadDigest := colByteDigest 0xA1 },
+       { slot := { kind := 5, epoch := 1, sessionId := colByteDigest 0x33,
+                   roundOrStep := 7, accusedOperator := concreteDetEd448Scheme.pubOf (colByteDigest 0x11) },
+         payloadDigest := colByteDigest 0xB1 },
+       { slot := { kind := 5, epoch := 1, sessionId := colByteDigest 0x33,
+                   roundOrStep := 7, accusedOperator := concreteDetEd448Scheme.pubOf (colByteDigest 0x11) },
+         payloadDigest := colByteDigest 0xB2 }] := by
+    intro s hs w
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
+    rcases hs with rfl | rfl | rfl
+    · simp [concreteVerifyFaultWitness, hA1NeFF]
+    · simp [concreteVerifyFaultWitness, hB1NeFF]
+    · simp [concreteVerifyFaultWitness, hB2NeFF]
+  refine ⟨hDet, hNoFault, ?_, concreteDetEd448Scheme.sign_correct _ _, ?_, ?_, ?_⟩
+  · intro m _; exact concreteDetEd448Scheme.sign_correct _ m
+  · intro hMem
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
+    rcases hMem with h1 | h2 | h3
+    · exact hA2NeA1 (congrArg ColFraudStatement.payloadDigest h1)
+    · have hK : (6 : UInt8) = 5 := congrArg (fun s => s.slot.kind) h2; cases hK
+    · have hK : (6 : UInt8) = 5 := congrArg (fun s => s.slot.kind) h3; cases hK
+  · simp [colEd448SoundSlasher, colFraudKindAllowsEquivocation]
+  · intro sub hNoForge
+    exact (equivocation_or_fault_witness_extracts_euf_cma_forgery
+      concreteDetEd448Scheme concreteDeriveOpId concreteVerifyFaultWitness
+      (concreteDetEd448Scheme.pubOf (colByteDigest 0x11)) (colByteDigest 0x22)
+      _ hDet hNoFault sub).2 hNoForge
+
+/-- **Negative Tooth 8F-1 (`tooth_universal_unforgeable_premise_vacuous_on_real_key`):**
+    Assuming universal perfect unforgeability
+    (`∀ s sig, M.verify (M.pubOf sk) s sig = true → honestSigned s`) together with slot determinism
+    on `honestSigned` contradicts `M.sign_correct` for EVERY real signing key `pk = M.pubOf sk`! -/
+theorem tooth_universal_unforgeable_premise_vacuous_on_real_key {PrivKey PubKey Sig : Type}
+    (M : ColEd448Scheme PrivKey PubKey Sig)
+    (sk : PrivKey)
+    (slot : ColFraudSlot)
+    (honestSigned : ColFraudStatement → Prop)
+    (hUnforgeable : ∀ s sig, M.verify (M.pubOf sk) s sig = true → honestSigned s)
+    (hDetSlot : ∀ s₁ s₂, honestSigned s₁ → honestSigned s₂ → s₁.slot = s₂.slot →
+      s₁.payloadDigest = s₂.payloadDigest) :
+    False := by
+  let s₁ : ColFraudStatement := { slot := slot, payloadDigest := colByteDigest 0x00 }
+  let s₂ : ColFraudStatement := { slot := slot, payloadDigest := colByteDigest 0x01 }
+  have h₁ : honestSigned s₁ := hUnforgeable s₁ (M.sign sk s₁) (M.sign_correct sk s₁)
+  have h₂ : honestSigned s₂ := hUnforgeable s₂ (M.sign sk s₂) (M.sign_correct sk s₂)
+  have hEq : colByteDigest 0x00 = colByteDigest 0x01 := hDetSlot s₁ s₂ h₁ h₂ rfl
+  exact colByteDigest_ne_of_ne (by decide) hEq
+
+/-- **Negative Tooth 8F-2 (`tooth_rollback_equivocation_in_log_slashes_without_forgery`):**
+    Dropping `ColSigningLogSlotDet L` (e.g. signing two distinct payloads on one eligible slot
+    after a state rollback) makes `colEd448SoundSlasher = true` using ONLY logged signatures
+    (`ColSubmissionNoOffLogForgery`) and zero fault witnesses! -/
+theorem tooth_rollback_equivocation_in_log_slashes_without_forgery {PrivKey PubKey Sig Witness : Type}
+    (M : ColEd448Scheme PrivKey PubKey Sig)
+    (deriveOpId : PubKey → Digest32 → Digest32)
+    (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
+    (sk : PrivKey) (pqRoot : Digest32)
+    (slot : ColFraudSlot)
+    (hKind : colFraudKindAllowsEquivocation slot.kind = true)
+    (hId : deriveOpId (M.pubOf sk) pqRoot = slot.accusedOperator) :
+    let s₁ : ColFraudStatement := { slot := slot, payloadDigest := colByteDigest 0xA1 }
+    let s₂ : ColFraudStatement := { slot := slot, payloadDigest := colByteDigest 0xA2 }
+    let L : List ColFraudStatement := [s₁, s₂]
+    let sub : ColEd448Submission Sig Witness := .equivocation s₁ (M.sign sk s₁) s₂ (M.sign sk s₂)
+    ColSubmissionNoOffLogForgery M (M.pubOf sk) L sub ∧
+    colEd448SoundSlasher M deriveOpId verifyFaultWitness (M.pubOf sk) pqRoot sub = true := by
+  dsimp only
+  refine ⟨⟨fun _ => List.mem_cons_self .., fun _ => List.mem_cons_of_mem _ (List.mem_cons_self ..)⟩, ?_⟩
+  simp only [colEd448SoundSlasher, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨⟨⟨hKind, hId, trivial, colByteDigest_ne_of_ne (by decide)⟩,
+    M.sign_correct sk _⟩, M.sign_correct sk _⟩
+
+/-- **Negative Tooth 8F-3 (`tooth_logged_fault_slashes_without_forgery`):**
+    Dropping `ColSigningLogFaultFree` (signing a corrupt commitment `stmt ∈ L` that admits a
+    valid mathematical fault witness `w`) slashes the operator with zero off-log forgeries! -/
+theorem tooth_logged_fault_slashes_without_forgery {PrivKey PubKey Sig Witness : Type}
+    (M : ColEd448Scheme PrivKey PubKey Sig)
+    (deriveOpId : PubKey → Digest32 → Digest32)
+    (verifyFaultWitness : UInt8 → Digest32 → Witness → Bool)
+    (sk : PrivKey) (pqRoot : Digest32)
+    (stmt : ColFraudStatement) (w : Witness)
+    (hId : deriveOpId (M.pubOf sk) pqRoot = stmt.slot.accusedOperator)
+    (hFault : verifyFaultWitness stmt.slot.kind stmt.payloadDigest w = true) :
+    let L : List ColFraudStatement := [stmt]
+    let sub : ColEd448Submission Sig Witness := .computationalFault stmt (M.sign sk stmt) w
+    ColSigningLogSlotDet L ∧
+    ColSubmissionNoOffLogForgery M (M.pubOf sk) L sub ∧
+    colEd448SoundSlasher M deriveOpId verifyFaultWitness (M.pubOf sk) pqRoot sub = true := by
+  dsimp only
+  refine ⟨?_, fun _ => List.mem_cons_self .., ?_⟩
+  · intro s₁ hs₁ s₂ hs₂ _ _
+    simp only [List.mem_singleton] at hs₁ hs₂
+    rw [hs₁, hs₂]
+  · unfold colEd448SoundSlasher
+    simp only [Bool.and_eq_true]
+    exact ⟨⟨decide_eq_true hId, M.sign_correct sk stmt⟩, hFault⟩
 
 /-! ## 9. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
 
@@ -2463,6 +2824,18 @@ theorem equivocation_or_fault_witness_never_slashes_honest {PrivKey PubKey Sig W
 
 #assert_std_axioms single_sig_fraud_statement_slashes_honest_floor
 
+#assert_std_axioms colEd448SoundSlasher_accepted_extracts_break
+
 #assert_std_axioms equivocation_or_fault_witness_never_slashes_honest
+
+#assert_std_axioms equivocation_or_fault_witness_extracts_euf_cma_forgery
+
+#assert_std_axioms colEd448_finite_log_reduction_inhabited
+
+#assert_std_axioms tooth_universal_unforgeable_premise_vacuous_on_real_key
+
+#assert_std_axioms tooth_rollback_equivocation_in_log_slashes_without_forgery
+
+#assert_std_axioms tooth_logged_fault_slashes_without_forgery
 
 end Dreggference.ColDispute

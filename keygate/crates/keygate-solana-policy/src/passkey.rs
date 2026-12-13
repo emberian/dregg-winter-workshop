@@ -1074,6 +1074,18 @@ pub mod testing {
             scope: &ChannelDelegationScope,
             salt: &[u8; 32],
         ) -> (DelegationBundle, [u8; 32]) {
+            self.delegate_zk_with_profile(PasskeyProfile::Everyday80, pk_chan, epoch, scope, salt)
+        }
+
+        /// Prove a real `panzk-passkey` `DRGDEL02` bundle at an explicit [`PasskeyProfile`].
+        pub fn delegate_zk_with_profile(
+            &self,
+            profile: PasskeyProfile,
+            pk_chan: &[u8; 32],
+            epoch: u64,
+            scope: &ChannelDelegationScope,
+            salt: &[u8; 32],
+        ) -> (DelegationBundle, [u8; 32]) {
             let pub_bytes = self.key.public_key().as_ref();
             let qx: [u8; 32] = pub_bytes[1..33].try_into().unwrap();
             let qy: [u8; 32] = pub_bytes[33..65].try_into().unwrap();
@@ -1103,10 +1115,10 @@ pub mod testing {
             };
             let proof = ZkPasskeySystem::new(&stmt)
                 .unwrap()
-                .prove_spine_with_profile(&stmt, &zk_assertion, PasskeyProfile::Everyday80, *salt)
+                .prove_spine_with_profile(&stmt, &zk_assertion, profile, *salt)
                 .unwrap();
             let bundle = DelegationBundle {
-                profile: PasskeyProfile::Everyday80,
+                profile,
                 base: DEFAULT_STATEMENT_BASE,
                 rp_id: RP_ID.as_bytes().to_vec(),
                 origin: ORIGIN.into(),
@@ -2033,5 +2045,63 @@ mod tests {
             verify_root_authorization(&pin, &chan, 3, &SCOPE, &direct, Some(&pq[..pq.len() - 1])),
             Err(PasskeyError::PqLegMalformed)
         );
+    }
+
+    #[test]
+    fn zk_drgdel02_verifies_both_everyday80_and_standard128_profiles_and_rejects_mismatch() {
+        let pk = SoftPasskey::generate_with_pq(SoftPqKey::from_seed([0x77; 32]));
+        let pin = pk.pin(CEIL);
+        let chan = [0x46; 32];
+        let pq = pk.pq_authorize(&chan, 5, &SCOPE);
+
+        for (profile, salt_byte) in [
+            (PasskeyProfile::Everyday80, 0x81u8),
+            (PasskeyProfile::Standard128, 0x82u8),
+        ] {
+            let (bundle, blind) =
+                pk.delegate_zk_with_profile(profile, &chan, 5, &SCOPE, &[salt_byte; 32]);
+            let bundle_bytes = bundle.to_bytes();
+            assert!(
+                bundle_bytes.len() <= MAX_ZK_BUNDLE_BYTES,
+                "{profile:?} bundle ({} B) must fit MAX_ZK_BUNDLE_BYTES ({MAX_ZK_BUNDLE_BYTES} B)",
+                bundle_bytes.len()
+            );
+            let proof = PasskeyProof::ZkBundle {
+                bundle_bytes,
+                commitment_blind: blind,
+            };
+            let got = verify_root_authorization(&pin, &chan, 5, &SCOPE, &proof, Some(&pq))
+                .expect("conjunctive ZK passkey + PQ authorization must verify");
+            assert_eq!(got, Some(bundle.key_commitment));
+
+            // Relabeling the profile header without matching circle/Ligero schedule is rejected
+            // at decode (`MalformedBundle`) or verification (`ZkProofRejected`).
+            let mut relabeled = bundle.clone();
+            relabeled.profile = match profile {
+                PasskeyProfile::Everyday80 => PasskeyProfile::Standard128,
+                PasskeyProfile::Standard128 => PasskeyProfile::Everyday80,
+            };
+            let bad_profile = PasskeyProof::ZkBundle {
+                bundle_bytes: relabeled.to_bytes(),
+                commitment_blind: blind,
+            };
+            assert!(matches!(
+                verify_root_authorization(&pin, &chan, 5, &SCOPE, &bad_profile, Some(&pq)),
+                Err(PasskeyError::MalformedBundle(_) | PasskeyError::ZkProofRejected(_))
+            ));
+
+            // Flipping a proof payload byte is rejected by `ZkPasskeySystem` (`ZkProofRejected`).
+            let mut corrupted_bytes = bundle.to_bytes();
+            let mid = corrupted_bytes.len() / 2;
+            corrupted_bytes[mid] ^= 0x01;
+            let corrupted_proof = PasskeyProof::ZkBundle {
+                bundle_bytes: corrupted_bytes,
+                commitment_blind: blind,
+            };
+            assert!(matches!(
+                verify_root_authorization(&pin, &chan, 5, &SCOPE, &corrupted_proof, Some(&pq)),
+                Err(PasskeyError::MalformedBundle(_) | PasskeyError::ZkProofRejected(_))
+            ));
+        }
     }
 }

@@ -20,9 +20,10 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
 
 use crate::bond_dispute::opslash_pda;
-use crate::pq_receipt::{fraud_stmt_job_digest, mldsa_job_pda};
+use crate::pq_receipt::{fraud_stmt_job_digest, fraud_stmt_job_digest_in, mldsa_job_pda};
 use crate::{config_pda, operator_bond_pda, operator_vault_pda};
 use crate::token_2022_program_address;
+use dreggference_wire::receipt::DeploymentDomain;
 
 /// `[SEED_NODE_ID, operator]`.
 pub fn node_id_pda(program: &Address, operator: &Address) -> (Address, u8) {
@@ -199,6 +200,33 @@ pub fn ix_open_ed448_fraud_slash(
     }
 }
 
+/// Build deployment-bound (`v2`) `OPEN_ED448_FRAUD_SLASH` (`23`) for equivocation.
+pub fn ix_open_ed448_fraud_slash_in(
+    program: &Address,
+    cluster_genesis: &[u8; 32],
+    challenger: &Address,
+    offender: &Address,
+    args: &OpenEd448FraudArgs,
+) -> Option<Instruction> {
+    let data = args.encode_in(cluster_genesis)?;
+    let domain = DeploymentDomain::new(*program.as_array(), *cluster_genesis);
+    let digest = fraud_digest(args).unwrap_or([0u8; 32]);
+    Some(Instruction {
+        program_id: *program,
+        accounts: vec![
+            AccountMeta::new(*challenger, true),
+            AccountMeta::new(operator_bond_pda(program, offender).0, false),
+            AccountMeta::new_readonly(node_id_pda(program, offender).0, false),
+            AccountMeta::new(ed448_job_pda(program, &digest, challenger).0, false),
+            AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
+            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new(mldsa_job_pda(program, &fraud_stmt_job_digest_in(&domain, &args.stmt_a), challenger), false),
+            AccountMeta::new(mldsa_job_pda(program, &fraud_stmt_job_digest_in(&domain, &args.stmt_b), challenger), false),
+        ],
+        data,
+    })
+}
+
 /// Build `OPEN_ED448_FRAUD_SLASH` (`23`) for a single-signature computational fault (`DRGCFLT1`).
 pub fn ix_open_ed448_comp_fault_slash(
     program: &Address,
@@ -218,6 +246,32 @@ pub fn ix_open_ed448_comp_fault_slash(
             AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new(mldsa_job_pda(program, &fraud_stmt_job_digest(&args.stmt), challenger), false),
+        ],
+        data,
+    })
+}
+
+/// Build deployment-bound (`v2`) `OPEN_ED448_FRAUD_SLASH` (`23`) for a computational fault (`DRGCFLT1`).
+pub fn ix_open_ed448_comp_fault_slash_in(
+    program: &Address,
+    cluster_genesis: &[u8; 32],
+    challenger: &Address,
+    offender: &Address,
+    args: &OpenEd448CompFaultArgs,
+) -> Option<Instruction> {
+    let data = args.encode_in(cluster_genesis)?;
+    let domain = DeploymentDomain::new(*program.as_array(), *cluster_genesis);
+    let digest = comp_fault_digest(args).unwrap_or([0u8; 32]);
+    Some(Instruction {
+        program_id: *program,
+        accounts: vec![
+            AccountMeta::new(*challenger, true),
+            AccountMeta::new(operator_bond_pda(program, offender).0, false),
+            AccountMeta::new_readonly(node_id_pda(program, offender).0, false),
+            AccountMeta::new(ed448_job_pda(program, &digest, challenger).0, false),
+            AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
+            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new(mldsa_job_pda(program, &fraud_stmt_job_digest_in(&domain, &args.stmt), challenger), false),
         ],
         data,
     })

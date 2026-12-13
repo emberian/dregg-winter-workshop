@@ -110,6 +110,7 @@ struct Convicted {
     payer_priority_over: bool,
     /// The key set a v2 receipt binds, which its `ML-DSA-44` job must have verified under.
     binding: Option<WorkerReceiptBinding>,
+    cluster_genesis: Option<[u8; 32]>,
 }
 
 /// Judge the evidence.
@@ -169,6 +170,7 @@ fn judge(program: &Address, accounts: &[AccountView], now: u64) -> Result<Convic
         payer_priority_over: now
             > finder_priority_end(admitted.receipt.issued_slot, cfg.challenge_window_slots),
         binding: args.worker_binding,
+        cluster_genesis: args.cluster_genesis,
     })
 }
 
@@ -189,7 +191,13 @@ pub(crate) fn slash(program: &Address, accounts: &mut [AccountView], body: &[u8]
         return Err(err(DreggError::InvalidInstruction));
     }
     let now = Clock::get()?.slot;
-    let Convicted { receipt_digest, tab, payer_priority_over, binding } = judge(program, accounts, now)?;
+    let Convicted {
+        receipt_digest,
+        tab,
+        payer_priority_over,
+        binding,
+        cluster_genesis,
+    } = judge(program, accounts, now)?;
     let finder = tab_finder(program, &tab, body, payer_priority_over)?;
     let worker = load_bond(&accounts[acc::SLASH_BOND], program)?.operator;
 
@@ -208,6 +216,7 @@ pub(crate) fn slash(program: &Address, accounts: &mut [AccountView], body: &[u8]
         &worker,
         MldsaJobKind::StreamReceipt,
         &receipt_digest,
+        cluster_genesis,
     )?;
     require_binding_pin(binding.as_ref(), &pk_hash)?;
     close_pda_account(&mut tail[0], &mut head[acc::SLASH_CHALLENGER])?;

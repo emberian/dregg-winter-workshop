@@ -178,7 +178,9 @@ pub mod job {
     pub const OWNER: usize = 10;
     pub const OPERATOR: usize = 42;
     pub const RECEIPT_DIGEST: usize = 74;
-    pub const CURSOR: usize = 106;
+    /// Nonzero for deployment-bound (`v2`) jobs; all-zero for legacy (`v1`) jobs.
+    pub const CLUSTER_GENESIS: usize = 106;
+    pub const CURSOR: usize = 138;
     /// `pk || signature` ([`super::PqAttestation::LEN`] bytes).
     pub const PAYLOAD: usize = CURSOR + super::MLDSA44_CURSOR_LEN;
     pub const LEN: usize = PAYLOAD + super::PqAttestation::LEN;
@@ -364,9 +366,17 @@ pub struct MldsaJobHeader {
     pub operator: [u8; 32],
     /// The receipt digest or the [`fraud_stmt_digest`], according to `kind`.
     pub receipt_digest: [u8; 32],
+    /// Nonzero cluster genesis for deployment-bound (`v2`) envelopes; `[0u8; 32]` for `v1`.
+    pub cluster_genesis: [u8; 32],
 }
 
 impl MldsaJobHeader {
+    /// Verifier-pinned deployment domain when `cluster_genesis` is nonzero (`v2` envelope).
+    pub fn deployment(&self, program_id: [u8; 32]) -> Option<DeploymentDomain> {
+        (self.cluster_genesis != [0u8; 32])
+            .then_some(DeploymentDomain::new(program_id, self.cluster_genesis))
+    }
+
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() != job::LEN {
             return None;
@@ -377,6 +387,7 @@ impl MldsaJobHeader {
         dst[job::OWNER..job::OWNER + 32].copy_from_slice(&self.owner);
         dst[job::OPERATOR..job::OPERATOR + 32].copy_from_slice(&self.operator);
         dst[job::RECEIPT_DIGEST..job::RECEIPT_DIGEST + 32].copy_from_slice(&self.receipt_digest);
+        dst[job::CLUSTER_GENESIS..job::CLUSTER_GENESIS + 32].copy_from_slice(&self.cluster_genesis);
         Some(())
     }
 
@@ -391,8 +402,40 @@ impl MldsaJobHeader {
             owner: src[job::OWNER..job::OWNER + 32].try_into().ok()?,
             operator: src[job::OPERATOR..job::OPERATOR + 32].try_into().ok()?,
             receipt_digest: src[job::RECEIPT_DIGEST..job::RECEIPT_DIGEST + 32].try_into().ok()?,
+            cluster_genesis: src[job::CLUSTER_GENESIS..job::CLUSTER_GENESIS + 32].try_into().ok()?,
         })
     }
+}
+
+/// Decode `OPEN_MLDSA_RECEIPT_JOB` / `OPEN_MLDSA_FRAUD_STMT_JOB` body:
+/// - `32 B`: legacy `v1` `digest` (`cluster_genesis = [0u8; 32]`);
+/// - `64 B`: deployment-bound `v2` `digest || cluster_genesis` (requires `cluster_genesis != [0u8; 32]`).
+pub fn decode_open_job(body: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+    match body.len() {
+        32 => Some((body.try_into().ok()?, [0u8; 32])),
+        64 => {
+            let digest: [u8; 32] = body[..32].try_into().ok()?;
+            let genesis: [u8; 32] = body[32..64].try_into().ok()?;
+            (genesis != [0u8; 32]).then_some((digest, genesis))
+        }
+        _ => None,
+    }
+}
+
+/// Encode `opcode || digest || cluster_genesis` (`65 B`) for a deployment-bound `v2` ML-DSA job.
+pub fn encode_open_job_in(
+    opcode: u8,
+    digest: &[u8; 32],
+    cluster_genesis: &[u8; 32],
+) -> Option<[u8; 65]> {
+    if *cluster_genesis == [0u8; 32] {
+        return None;
+    }
+    let mut out = [0u8; 65];
+    out[0] = opcode;
+    out[1..33].copy_from_slice(digest);
+    out[33..65].copy_from_slice(cluster_genesis);
+    Some(out)
 }
 
 /// `WRITE_MLDSA_RECEIPT_JOB` body: `offset_le2 || bytes` into the `pk || signature` payload.
@@ -431,5 +474,124 @@ mod tests {
         assert!(attestation.verify_fraud_statement_in(&domain_a, &digest_a));
         assert!(!attestation.verify_fraud_statement_in(&domain_b, &digest_b));
         assert!(!attestation.verify_fraud_statement(&digest_a));
+    }
+
+    #[test]
+    fn mldsa_cursor_agrees_with_v1_and_v2_envelopes_for_both_job_kinds() {
+        use crate::mldsa44::{Mldsa44Cursor, MLDSA44_ROWS};
+
+        let domain_a = DeploymentDomain::new([0xA1; 32], [0xA2; 32]);
+        let domain_b = DeploymentDomain::new([0xA1; 32], [0xB2; 32]);
+        let wrong_prog = DeploymentDomain::new([0xC1; 32], [0xA2; 32]);
+        let key = FraudStatementPqKey::from_xi(&[0x55; 32]);
+
+        let run_cursor = |att: &PqAttestation, msg: &[u8], ctx: &[u8]| -> bool {
+            let Some(mut cur) = Mldsa44Cursor::begin(&att.pk, msg, ctx, &att.signature) else {
+                return false;
+            };
+            cur.step_rows(&att.pk, &att.signature, MLDSA44_ROWS);
+            cur.finish_in_place(&att.signature)
+        };
+
+        // 1. FraudStatement v1 & v2 cursor round-trip + wrong-deployment / version-mismatch rejection.
+        let stmt = FraudStatement {
+            kind: FraudKind::CorruptStreamColumn,
+            epoch: 11,
+            session_id: [0x12; 32],
+            round_or_step: 4,
+            accused_operator: OperatorId([0x23; 32]),
+            payload_digest: [0x34; 32],
+        };
+        let f_v1_digest = fraud_stmt_digest(crate::receipt::sha256, &stmt.to_bytes());
+        let f_v1_att = key.attest(&stmt);
+        assert!(run_cursor(
+            &f_v1_att,
+            &MldsaJobKind::FraudStatement.attest_message(&f_v1_digest),
+            MldsaJobKind::FraudStatement.ctx(),
+        ));
+        assert!(!run_cursor(
+            &f_v1_att,
+            &MldsaJobKind::FraudStatement.attest_message_in(&domain_a, &f_v1_digest),
+            MldsaJobKind::FraudStatement.ctx(),
+        ));
+
+        let f_v2_digest = fraud_stmt_digest_in(crate::receipt::sha256, &domain_a, &stmt.to_bytes());
+        let f_v2_att = key.attest_in(&domain_a, &stmt);
+        assert!(run_cursor(
+            &f_v2_att,
+            &MldsaJobKind::FraudStatement.attest_message_in(&domain_a, &f_v2_digest),
+            MldsaJobKind::FraudStatement.ctx(),
+        ));
+        // Initializing the cursor with v1 `attest_message` on a v2 signature MUST reject.
+        assert!(!run_cursor(
+            &f_v2_att,
+            &MldsaJobKind::FraudStatement.attest_message(&f_v2_digest),
+            MldsaJobKind::FraudStatement.ctx(),
+        ));
+        assert!(!run_cursor(
+            &f_v2_att,
+            &MldsaJobKind::FraudStatement.attest_message_in(&domain_b, &f_v2_digest),
+            MldsaJobKind::FraudStatement.ctx(),
+        ));
+        assert!(!run_cursor(
+            &f_v2_att,
+            &MldsaJobKind::FraudStatement.attest_message_in(&wrong_prog, &f_v2_digest),
+            MldsaJobKind::FraudStatement.ctx(),
+        ));
+
+        // 2. StreamReceipt v1 & v2 cursor round-trip + open-body / header codec parity.
+        let r_digest = [0x7E; 32];
+        let (_, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x66; 32]);
+        let sign_receipt = |msg: &[u8]| PqAttestation {
+            pk: *FraudStatementPqKey::from_xi(&[0x66; 32]).pk(),
+            signature: ml_dsa_sign_deterministic(&sk, msg, MldsaJobKind::StreamReceipt.ctx())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        };
+        let r_v1_att = sign_receipt(&MldsaJobKind::StreamReceipt.attest_message(&r_digest));
+        let r_v2_att = sign_receipt(&MldsaJobKind::StreamReceipt.attest_message_in(&domain_a, &r_digest));
+        assert!(run_cursor(
+            &r_v1_att,
+            &MldsaJobKind::StreamReceipt.attest_message(&r_digest),
+            MldsaJobKind::StreamReceipt.ctx(),
+        ));
+        assert!(run_cursor(
+            &r_v2_att,
+            &MldsaJobKind::StreamReceipt.attest_message_in(&domain_a, &r_digest),
+            MldsaJobKind::StreamReceipt.ctx(),
+        ));
+        assert!(!run_cursor(
+            &r_v2_att,
+            &MldsaJobKind::StreamReceipt.attest_message(&r_digest),
+            MldsaJobKind::StreamReceipt.ctx(),
+        ));
+        assert!(!run_cursor(
+            &r_v2_att,
+            &MldsaJobKind::StreamReceipt.attest_message_in(&domain_b, &r_digest),
+            MldsaJobKind::StreamReceipt.ctx(),
+        ));
+
+        assert_eq!(decode_open_job(&r_digest), Some((r_digest, [0u8; 32])));
+        assert_eq!(encode_open_job_in(ix::OPEN_MLDSA_RECEIPT_JOB, &r_digest, &[0u8; 32]), None);
+        let enc = encode_open_job_in(ix::OPEN_MLDSA_RECEIPT_JOB, &r_digest, &domain_a.cluster_genesis).unwrap();
+        assert_eq!(decode_open_job(&enc[1..]), Some((r_digest, domain_a.cluster_genesis)));
+        let mut zero_v2 = [0u8; 64];
+        zero_v2[..32].copy_from_slice(&r_digest);
+        assert_eq!(decode_open_job(&zero_v2), None);
+
+        let hdr = MldsaJobHeader {
+            kind: MldsaJobKind::StreamReceipt,
+            state: job_state::WRITING,
+            bump: 253,
+            owner: [1; 32],
+            operator: [2; 32],
+            receipt_digest: r_digest,
+            cluster_genesis: domain_a.cluster_genesis,
+        };
+        assert_eq!(hdr.deployment(domain_a.program_id), Some(domain_a));
+        let mut acct = [0u8; job::LEN];
+        hdr.pack(&mut acct).unwrap();
+        assert_eq!(MldsaJobHeader::unpack(&acct), Some(hdr));
     }
 }
