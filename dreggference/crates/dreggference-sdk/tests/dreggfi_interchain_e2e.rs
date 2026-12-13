@@ -11,14 +11,16 @@ use dreggference_sdk::dreggfi_router::{
     audit_discovery_envelopes_privacy, audit_multichain_conservation, draw_os_bytes, os_xof_rng,
     seal_dreggfi_discovery_memo, ChainDomain, ChainShieldedPool, DarkCoWOrder, DenominationPolicy,
     DreggFiClientWallet, DreggFiPrivacyPlanner, DreggFiRouterError, EvmAmmAdapter,
-    ExternalLiquidityVenue, ExternalVenueKind, GaslessInterchainRelayer, InterchainCoWNetter,
-    InterchainDreggFiCoordinator, MultichainLedgerSnapshot, PqTlsnAttestedOtcQuote,
-    PqTlsnOtcAdapter, SolanaAmmAdapter,
+    ExternalLiquidityVenue, ExternalVenueExecution, ExternalVenueKind, ExternalVenueQuote,
+    GaslessInterchainRelayer, InterchainCoWNetter, InterchainDreggFiCoordinator,
+    MultichainLedgerSnapshot, PqTlsnAttestedOtcQuote, PqTlsnOtcAdapter, SolanaAmmAdapter,
 };
 use dreggference_wire::coreceipt_flash::{
     CoReceiptFlashError, PartialFillCoReceipt, ShieldedCoReceiptTerms,
 };
+use dreggference_wire::interchain::{layerless_spine_scope, pqtlsn_rail_scope};
 use dreggference_wire::pool5::{DrgPool5Note, Pool5Error};
+use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::NoteDiscoveryEnvelope;
 use panzk_passkey_wasm::pool5::WasmPool5Vault;
 use panzk_zktls::pqtlsn_bridge::{
@@ -142,8 +144,8 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
     let asset_x = [0xAA; 32]; // SOL (micro-SOL units: 1e6 = 1 SOL)
     let asset_y = [0xBB; 32]; // USDC (micro-USDC units: 1e6 = 1 USDC)
 
-    let mut chain_a_pool = ChainShieldedPool::new(chain_a, 8).unwrap();
-    let mut chain_b_pool = ChainShieldedPool::new(chain_b, 8).unwrap();
+    let mut chain_a_pool = ChainShieldedPool::new(chain_a, 12).unwrap();
+    let mut chain_b_pool = ChainShieldedPool::new(chain_b, 12).unwrap();
 
     // 1. 1-Tap FaceID-PRF post-quantum wallets derived from fresh OS 32-byte PRF secrets.
     let alice_prf = draw_os_bytes::<32>().unwrap();
@@ -153,10 +155,11 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
     assert_eq!(alice.dir_id(), alice_wasm_vault.descriptor().dir_id);
 
     let bob = DreggFiClientWallet::from_os_prf(None).unwrap();
-    let relayer_wallet = DreggFiClientWallet::from_os_prf(None).unwrap();
+    let relayer_pubkey = [0x91u8; 32];
     let stranger = DreggFiClientWallet::from_os_prf(None).unwrap();
 
-    let mut relayer = GaslessInterchainRelayer::new(relayer_wallet.descriptor()).unwrap();
+    let mut relayer =
+        GaslessInterchainRelayer::new(relayer_pubkey, SolanaSecurityTier::Everyday80).unwrap();
     relayer.set_min_fee(asset_x, 250_000);
     relayer.set_min_fee(asset_y, 2_000_000);
 
@@ -196,7 +199,7 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         linked_context_digest: [0u8; 32],
         nonce: alice_nonce,
     };
-    let (alice_sub, alice_trace, alice_change) = alice
+    let (alice_sub, alice_change) = alice
         .build_gasless_coreceipt_submission(
             &chain_a_pool,
             chain_b,
@@ -205,12 +208,12 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
             alice_terms,
             alice_fill_secret,
             alice.descriptor(),
-            relayer_wallet.owner_root(),
+            relayer_pubkey,
             250_000,
-            6,
+            SolanaSecurityTier::Everyday80,
         )
         .unwrap();
-    assert!(!alice_trace.is_empty());
+    assert!(!alice_sub.proof.proof_bytes.is_empty());
     assert_eq!(alice_change.amount, 4_750_000);
 
     let (bob_fill_secret, bob_nonce) = bob.derive_unlinkable_order_secrets(1).unwrap();
@@ -230,7 +233,7 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         linked_context_digest: [0u8; 32],
         nonce: bob_nonce,
     };
-    let (bob_sub, _, bob_change) = bob
+    let (bob_sub, bob_change) = bob
         .build_gasless_coreceipt_submission(
             &chain_b_pool,
             chain_a,
@@ -239,9 +242,9 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
             bob_terms,
             bob_fill_secret,
             bob.descriptor(),
-            relayer_wallet.owner_root(),
+            relayer_pubkey,
             2_000_000,
-            6,
+            SolanaSecurityTier::Everyday80,
         )
         .unwrap();
     assert_eq!(bob_change.amount, 98_000_000);
@@ -443,7 +446,7 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         recovered_y
     );
 
-    // Verify Bob discovers 60 SOL on Chain A, Relayer discovers fees, Stranger discovers 0 Alice notes!
+    // Verify Bob discovers 60 SOL on Chain A and Stranger discovers 0 Alice notes!
     let chain_a_refs: Vec<&[u8]> = chain_a_pool
         .published_memos()
         .iter()
@@ -453,11 +456,6 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
     assert_eq!(
         bob_sync.discovered_notes.iter().map(|d| d.note.amount).sum::<u64>(),
         60_000_000
-    );
-    let relayer_sync_a = relayer_wallet.scan_chain_memos_fmd(&chain_a_pool.pool_scope(), &chain_a_refs);
-    assert_eq!(
-        relayer_sync_a.discovered_notes.iter().map(|d| d.note.amount).sum::<u64>(),
-        250_000
     );
     let stranger_sync_b = stranger.scan_chain_memos_fmd(&chain_b_pool.pool_scope(), &chain_b_own_refs);
     assert!(stranger_sync_b.discovered_notes.is_empty());
@@ -555,12 +553,35 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
     let asset_x = [0xC1; 32];
     let asset_y = [0xC2; 32];
 
-    let mut pool_a = ChainShieldedPool::new(chain_a, 6).unwrap();
+    let mut pool_a = ChainShieldedPool::new(chain_a, 2).unwrap();
     let alice = DreggFiClientWallet::from_os_prf(None).unwrap();
-    let relayer_w = DreggFiClientWallet::from_os_prf(None).unwrap();
+    let relayer_pubkey = [0x92u8; 32];
     let attacker = DreggFiClientWallet::from_os_prf(None).unwrap();
-    let mut relayer = GaslessInterchainRelayer::new(relayer_w.descriptor()).unwrap();
+    let mut relayer =
+        GaslessInterchainRelayer::new(relayer_pubkey, SolanaSecurityTier::Everyday80).unwrap();
     relayer.set_min_fee(asset_x, 100);
+
+    // Scope parity check: SDK `LayerlessSpine` & `OffchainPqTlsn` scopes MUST match wire bit-for-bit.
+    let spine_id = [0x31u8; 32];
+    let genesis_tip = [0x32u8; 32];
+    assert_eq!(
+        ChainDomain::LayerlessSpine {
+            spine_id,
+            genesis_tip_root: genesis_tip,
+        }
+        .pool_scope(),
+        layerless_spine_scope(&spine_id, &genesis_tip)
+    );
+    let comm_dig = [0x33u8; 32];
+    let srv_id = [0x34u8; 32];
+    assert_eq!(
+        ChainDomain::OffchainPqTlsn {
+            committee_digest: comm_dig,
+            server_id: srv_id,
+        }
+        .pool_scope(),
+        pqtlsn_rail_scope(&comm_dig, &srv_id)
+    );
 
     let dep = DrgPool5Note::standard(asset_x, 10_000, alice.owner_root(), draw_os_bytes::<24>().unwrap());
     let (dep_idx, _) = pool_a.deposit_note(dep).unwrap();
@@ -581,7 +602,7 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
         linked_context_digest: [0u8; 32],
         nonce,
     };
-    let (sub, _, _) = alice
+    let (sub, _) = alice
         .build_gasless_coreceipt_submission(
             &pool_a,
             chain_b,
@@ -590,11 +611,21 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
             terms,
             fill_secret,
             alice.descriptor(),
-            relayer_w.owner_root(),
+            relayer_pubkey,
             100,
-            6,
+            SolanaSecurityTier::Everyday80,
         )
         .unwrap();
+
+    // 0. Relayer MUST verify the attached ZK proof host-side and reject tampered proofs without mutating state!
+    let mut bad_zk = sub.clone();
+    let last_idx = bad_zk.proof.proof_bytes.len() - 1;
+    bad_zk.proof.proof_bytes[last_idx] ^= 0x01;
+    assert!(matches!(
+        relayer.accept_and_submit_order(&mut pool_a, &bad_zk),
+        Err(DreggFiRouterError::RelayerRejected(_))
+    ));
+    assert!(!pool_a.is_nullifier_spent(&sub.public_statement.nf0));
 
     // 1. Relayer recipient hijack MUST be rejected!
     let mut hijacked_recipient = sub.clone();
@@ -738,4 +769,170 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
     let scan_bad = alice.scan_chain_memos_fmd(&chain_a.pool_scope(), &[tampered_ct.as_slice()]);
     assert!(scan_bad.discovered_notes.is_empty());
     assert_eq!(scan_bad.false_positive_hints, 1);
+}
+
+#[test]
+fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error() {
+    struct LyingShortfallVenue {
+        chain: ChainDomain,
+        sell_asset: [u8; 32],
+        buy_asset: [u8; 32],
+        fail_quote: bool,
+        deliver_shortfall: u64,
+        executions: usize,
+    }
+    impl ExternalLiquidityVenue for LyingShortfallVenue {
+        fn venue_id(&self) -> &str { "lying-venue" }
+        fn venue_kind(&self) -> ExternalVenueKind { ExternalVenueKind::SolanaAmm }
+        fn chain(&self) -> ChainDomain { self.chain }
+        fn max_sell_capacity(&self, sell_asset: &[u8; 32], buy_asset: &[u8; 32]) -> u64 {
+            if sell_asset == &self.sell_asset && buy_asset == &self.buy_asset { 100_000 } else { 0 }
+        }
+        fn quote(
+            &self,
+            sell_asset: &[u8; 32],
+            buy_asset: &[u8; 32],
+            sell_amount: u64,
+            _now_slot: u64,
+        ) -> Result<ExternalVenueQuote, DreggFiRouterError> {
+            if self.fail_quote {
+                return Err(DreggFiRouterError::VenueRejected("venue offline".into()));
+            }
+            Ok(ExternalVenueQuote {
+                venue_id: "lying-venue".into(),
+                venue_kind: ExternalVenueKind::SolanaAmm,
+                chain: self.chain,
+                sell_asset: *sell_asset,
+                buy_asset: *buy_asset,
+                sell_amount,
+                buy_out: sell_amount * 3, // Quotes 3x, well above 2x min_buy_required
+                fee_paid: 0,
+                max_sell_capacity: 100_000,
+            })
+        }
+        fn execute_fill(
+            &mut self,
+            sell_asset: &[u8; 32],
+            buy_asset: &[u8; 32],
+            sell_amount: u64,
+            _min_buy_out: u64,
+            _now_slot: u64,
+            _terms: &ShieldedCoReceiptTerms,
+            _nullifier: &[u8; 32],
+            _buy_proceeds_cm: &[u8; 32],
+            _remainder_cm: &[u8; 32],
+        ) -> Result<ExternalVenueExecution, DreggFiRouterError> {
+            self.executions += 1;
+            let buy_delivered = (sell_amount * 3).saturating_sub(self.deliver_shortfall);
+            Ok(ExternalVenueExecution {
+                venue_id: "lying-venue".into(),
+                venue_kind: ExternalVenueKind::SolanaAmm,
+                chain: self.chain,
+                sell_asset: *sell_asset,
+                buy_asset: *buy_asset,
+                sell_amount,
+                buy_delivered,
+                settlement_digest: [0x55; 32],
+                bus_commit48: None,
+                solana_v1_tx_bytes: None,
+            })
+        }
+        fn reserves(&self) -> BTreeMap<[u8; 32], u64> { BTreeMap::new() }
+    }
+
+    let chain_a = ChainDomain::Solana {
+        cluster_genesis: [0x51; 32],
+        program_id: [0x52; 32],
+        pool_id: [0x53; 32],
+    };
+    let chain_b = ChainDomain::Evm {
+        chain_id: 8_453,
+        vault_address: [0x54; 20],
+        pool_id: [0x55; 32],
+    };
+    let asset_x = [0xD1; 32];
+    let asset_y = [0xD2; 32];
+    let mut pool_a = ChainShieldedPool::new(chain_a, 2).unwrap();
+    let mut pool_b = ChainShieldedPool::new(chain_b, 2).unwrap();
+    let alice = DreggFiClientWallet::from_os_prf(None).unwrap();
+    let bob = DreggFiClientWallet::from_os_prf(None).unwrap();
+    let relayer_pk = [0x93u8; 32];
+    let mut relayer = GaslessInterchainRelayer::new(relayer_pk, SolanaSecurityTier::Everyday80).unwrap();
+
+    let dep_a = DrgPool5Note::standard(asset_x, 4_000, alice.owner_root(), draw_os_bytes::<24>().unwrap());
+    let (idx_a, _) = pool_a.deposit_note(dep_a).unwrap();
+    let dep_b = DrgPool5Note::standard(asset_y, 20_000, bob.owner_root(), draw_os_bytes::<24>().unwrap());
+    let (idx_b, _) = pool_b.deposit_note(dep_b).unwrap();
+
+    let (a_fs, a_nonce) = alice.derive_unlinkable_order_secrets(1).unwrap();
+    let a_terms = ShieldedCoReceiptTerms {
+        sell_mint: asset_x, buy_mint: asset_y, total_sell: 4_000,
+        start_min_buy: 8_000, end_min_buy: 8_000,
+        auction_start_slot: 10, auction_end_slot: 20, expiry_slot: 500,
+        min_lot: 1_000, receive_precommit: alice.owner_root(), owner_root: alice.owner_root(),
+        predicate_vk_digest: [0; 32], linked_context_digest: [0; 32], nonce: a_nonce,
+    };
+    let (a_sub, _) = alice
+        .build_gasless_coreceipt_submission(
+            &pool_a, chain_b, dep_a, idx_a, a_terms, a_fs,
+            alice.descriptor(), relayer_pk, 0, SolanaSecurityTier::Everyday80,
+        )
+        .unwrap();
+    let mut a_order = relayer.accept_and_submit_order(&mut pool_a, &a_sub).unwrap();
+
+    let (b_fs, b_nonce) = bob.derive_unlinkable_order_secrets(1).unwrap();
+    let b_terms = ShieldedCoReceiptTerms {
+        sell_mint: asset_y, buy_mint: asset_x, total_sell: 20_000,
+        start_min_buy: 4_000, end_min_buy: 4_000,
+        auction_start_slot: 10, auction_end_slot: 20, expiry_slot: 500,
+        min_lot: 1_000, receive_precommit: bob.owner_root(), owner_root: bob.owner_root(),
+        predicate_vk_digest: [0; 32], linked_context_digest: [0; 32], nonce: b_nonce,
+    };
+    let (b_sub, _) = bob
+        .build_gasless_coreceipt_submission(
+            &pool_b, chain_a, dep_b, idx_b, b_terms, b_fs,
+            bob.descriptor(), relayer_pk, 0, SolanaSecurityTier::Everyday80,
+        )
+        .unwrap();
+    let mut b_order = relayer.accept_and_submit_order(&mut pool_b, &b_sub).unwrap();
+
+    let policy = DenominationPolicy {
+        min_bucket_unit: 1_000, max_buckets: 4, randomized_subsplit_bps: 0,
+        min_tranches: 1, max_tranches: 1, min_batch_delay_ms: 400, max_batch_delay_ms: 800,
+        slot_duration_ms: 400,
+    };
+    let coord = InterchainDreggFiCoordinator::new(policy).unwrap();
+    let dark_terms = DarkSettlementTerms {
+        good_asset: 1, quote_asset: 2, lot_size: 1_000, tick_base: 2_000, tick_step: 100,
+    };
+
+    // Case 1: Venue delivers 1 unit below its own quote (even though above min_buy_required) -> MUST reject!
+    let mut offline = LyingShortfallVenue {
+        chain: chain_a, sell_asset: asset_x, buy_asset: asset_y,
+        fail_quote: true, deliver_shortfall: 0, executions: 0,
+    };
+    let mut lying = LyingShortfallVenue {
+        chain: chain_a, sell_asset: asset_x, buy_asset: asset_y,
+        fail_quote: false, deliver_shortfall: 1, executions: 0,
+    };
+    let err = {
+        let mut venues: [&mut dyn ExternalLiquidityVenue; 2] = [&mut offline, &mut lying];
+        coord
+            .settle_interchain_cow_and_residual(
+                &mut pool_a, &mut pool_b, &mut a_order, &mut b_order,
+                [1, 2], dark_terms, 7, 0, // no CoW overlap (valid ticks 0..8)
+                100, &mut venues,
+            )
+            .unwrap_err()
+    };
+    assert!(
+        matches!(
+            err,
+            DreggFiRouterError::Flash(CoReceiptFlashError::ShortfallBuyDelivered)
+        ),
+        "expected ShortfallBuyDelivered, got {err:?}"
+    );
+    assert_eq!(offline.executions, 0, "offline venue failed over without executing");
+    assert_eq!(lying.executions, 1, "failed over from offline quote error to second venue");
+    assert_eq!(pool_b.vault_balance(&asset_y), 20_000, "no shortfall proceeds minted on Chain B");
 }

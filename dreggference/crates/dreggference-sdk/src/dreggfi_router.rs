@@ -437,6 +437,10 @@ impl ChainShieldedPool {
         if self.spent_nullifiers.contains(&nullifier) {
             return Err(Pool5Error::NullifierAlreadySpent.into());
         }
+        let capacity = 1u64 << (2 * self.tree.depth());
+        if remainder_note.is_some() && u64::from(self.tree.len()) + 1 > capacity {
+            return Err(Pool5Error::PoolFull.into());
+        }
         let bal = self.vault_balances.entry(*sell_asset).or_insert(0);
         *bal = bal
             .checked_sub(sold_amount)
@@ -3147,34 +3151,55 @@ impl InterchainDreggFiCoordinator {
             let min_buy_required = sell_x_order
                 .terms
                 .min_buy_for_fill(tranche.sell_amount, tranche.target_slot)?;
-            // Try the privacy-planned venue first; if AMM price impact would breach the maker's
-            // strict Dutch-auction floor, fail over to the best qualifying venue (still failing
-            // closed with `ShortfallBuyDelivered` if no venue meets `min_buy_required`).
-            let mut chosen_venue = tranche.venue_index;
-            let mut quote = venues[chosen_venue].quote(
+            // Try the privacy-planned venue first; if it errors or its quote breaches the maker's
+            // Dutch-auction floor, fail over across all remaining venues and pick the best quote.
+            let mut best_quote: Option<(usize, ExternalVenueQuote)> = None;
+            let mut last_quote_err: Option<DreggFiRouterError> = None;
+            match venues[tranche.venue_index].quote(
                 &asset_x,
                 &asset_y,
                 tranche.sell_amount,
                 tranche.target_slot,
-            )?;
-            if quote.buy_out < min_buy_required {
+            ) {
+                Ok(q) => best_quote = Some((tranche.venue_index, q)),
+                Err(e) => last_quote_err = Some(e),
+            }
+            if best_quote
+                .as_ref()
+                .map_or(true, |(_, q)| q.buy_out < min_buy_required)
+            {
                 for (alt_idx, alt_venue) in venues.iter().enumerate() {
-                    if alt_idx == chosen_venue {
+                    if alt_idx == tranche.venue_index {
                         continue;
                     }
-                    if let Ok(alt_q) = alt_venue.quote(
+                    match alt_venue.quote(
                         &asset_x,
                         &asset_y,
                         tranche.sell_amount,
                         tranche.target_slot,
                     ) {
-                        if alt_q.buy_out > quote.buy_out {
-                            chosen_venue = alt_idx;
-                            quote = alt_q;
+                        Ok(alt_q) => {
+                            let better = best_quote
+                                .as_ref()
+                                .map_or(true, |(_, cur)| alt_q.buy_out > cur.buy_out);
+                            if better {
+                                best_quote = Some((alt_idx, alt_q));
+                            }
                         }
+                        Err(e) => last_quote_err = Some(e),
                     }
                 }
             }
+            let (chosen_venue, quote) = match best_quote {
+                Some(found) => found,
+                None => {
+                    return Err(last_quote_err.unwrap_or_else(|| {
+                        DreggFiRouterError::VenueRejected(
+                            "no external liquidity venue quoted".into(),
+                        )
+                    }));
+                }
+            };
             let step = PartialFillCoReceipt::evaluate_step(
                 &sell_x_order.terms,
                 &sell_x_order.fill_secret,
@@ -3188,21 +3213,10 @@ impl InterchainDreggFiCoordinator {
                 .remainder_note
                 .map(|n| n.commitment())
                 .unwrap_or([0u8; 32]);
-            let exec = venues[chosen_venue].execute_fill(
-                &asset_x,
-                &asset_y,
-                tranche.sell_amount,
-                min_buy_required,
-                tranche.target_slot,
-                &sell_x_order.terms,
-                &nf_tranche,
-                &step.buy_proceeds_note.commitment(),
-                &rem_cm,
-            )?;
-            if exec.buy_delivered < min_buy_required {
-                return Err(CoReceiptFlashError::ShortfallBuyDelivered.into());
-            }
 
+            // Pool-before-venue ordering: debit the source shielded pool before mutating external
+            // venue state, so a pool-side rejection (stale root, double-spend, insufficient vault)
+            // never leaves an external venue mutated.
             let chain_a_root = chain_a_pool.current_root();
             let (rem_idx, _) = chain_a_pool.consume_coreceipt_note(
                 &chain_a_root,
@@ -3216,6 +3230,24 @@ impl InterchainDreggFiCoordinator {
                 sell_x_order.active_leaf_idx = idx;
             } else {
                 sell_x_order.active_note.amount = 0;
+            }
+
+            let exec = venues[chosen_venue].execute_fill(
+                &asset_x,
+                &asset_y,
+                tranche.sell_amount,
+                quote.buy_out.max(min_buy_required),
+                tranche.target_slot,
+                &sell_x_order.terms,
+                &nf_tranche,
+                &step.buy_proceeds_note.commitment(),
+                &rem_cm,
+            )?;
+            if exec.sell_amount != tranche.sell_amount
+                || exec.buy_delivered < quote.buy_out
+                || exec.buy_delivered < min_buy_required
+            {
+                return Err(CoReceiptFlashError::ShortfallBuyDelivered.into());
             }
 
             let proceeds_notes = self.mint_and_publish_bucketed_proceeds(
