@@ -51,8 +51,118 @@ from .model import BonsaiAlgebraicModel
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_TRAJECTORY_MIX: Tuple[Tuple[str, Optional[str], str, float], ...] = (
+    # (hf_dataset, hf_subset, hf_split, weight) — 90% verified agentic/tool/reasoning trajectories + 10% fluency anchor
+    ("nanoswe/nanoswe-trajs-261002", None, "train", 0.25),
+    ("open-thoughts/OpenThoughts-Agent-SFT-100K", None, "train", 0.15),
+    ("nvidia/Nemotron-Post-Training-Dataset-v1", None, "tool_calling", 0.25),
+    ("open-thoughts/OpenThoughts3-1.2M", None, "train", 0.25),
+    ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", 0.10),
+)
+
+
+def render_record_to_chatml(rec: Dict[str, object], tokenizer=None) -> Optional[str]:
+    """Render multi-turn agent trajectories (`messages` / `conversations` / `parts` / `tool_calls`) or raw text.
+
+    Automatically filters out failed rollouts (`verified == False`) when a dataset provides rollout verification.
+    """
+    if rec.get("verified") is False:
+        return None
+
+    raw_msgs = rec.get("messages")
+    if isinstance(raw_msgs, str) and raw_msgs.strip().startswith("["):
+        try:
+            raw_msgs = json.loads(raw_msgs)
+        except Exception:
+            raw_msgs = None
+    if raw_msgs is None:
+        raw_msgs = rec.get("conversations")
+
+    if isinstance(raw_msgs, list) and len(raw_msgs) > 0:
+        role_map = {
+            "human": "user",
+            "user": "user",
+            "gpt": "assistant",
+            "assistant": "assistant",
+            "model": "assistant",
+            "system": "system",
+            "tool": "tool",
+            "observation": "tool",
+            "environment": "tool",
+        }
+        norm_msgs: List[Dict[str, str]] = []
+        sys_txt = rec.get("system")
+        if isinstance(sys_txt, str) and sys_txt.strip():
+            norm_msgs.append({"role": "system", "content": sys_txt.strip()})
+        meta = rec.get("metadata")
+        if isinstance(meta, str) and '"tools"' in meta:
+            try:
+                m_obj = json.loads(meta)
+                if m_obj.get("tools") and not norm_msgs:
+                    norm_msgs.append(
+                        {"role": "system", "content": "Available tools:\n" + json.dumps(m_obj["tools"])}
+                    )
+            except Exception:
+                pass
+
+        for turn in raw_msgs:
+            if not isinstance(turn, dict):
+                continue
+            raw_r = str(turn.get("role") or turn.get("from") or "user").lower()
+            role = role_map.get(raw_r, raw_r)
+            pieces: List[str] = []
+            content = turn.get("content") if "content" in turn else turn.get("value")
+            if isinstance(content, str) and content.strip():
+                pieces.append(content)
+            # `nanoswe` structured reasoning + tool-call `parts`
+            parts = turn.get("parts")
+            if isinstance(parts, list):
+                for pt in parts:
+                    if not isinstance(pt, dict):
+                        continue
+                    ptype = str(pt.get("type") or "")
+                    if ptype == "text":
+                        ptxt = str(pt.get("text") or pt.get("content") or "").strip()
+                        if ptxt:
+                            pieces.append(f"<think>\n{ptxt}\n</think>")
+                    elif ptype in ("python", "tool_call", "function"):
+                        tname = pt.get("name")
+                        targs = pt.get("arguments")
+                        payload = (
+                            {"name": tname, "arguments": targs}
+                            if tname is not None
+                            else {k: v for k, v in pt.items() if k != "type"}
+                        )
+                        pieces.append(f"<tool_call>\n{json.dumps(payload, ensure_ascii=False)}\n</tool_call>")
+            # OpenAI / Nemotron `tool_calls`
+            tcalls = turn.get("tool_calls")
+            if isinstance(tcalls, list) and tcalls:
+                for tc in tcalls:
+                    if isinstance(tc, dict):
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                        pieces.append(f"<tool_call>\n{json.dumps(fn, ensure_ascii=False)}\n</tool_call>")
+            joined = "\n".join(p for p in pieces if p).strip()
+            if joined:
+                norm_msgs.append({"role": role, "content": joined})
+
+        if not norm_msgs:
+            return None
+
+        if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
+            try:
+                rendered = tokenizer.apply_chat_template(norm_msgs, tokenize=False, add_generation_prompt=False)
+                if isinstance(rendered, str) and rendered.strip():
+                    return rendered
+            except Exception:
+                pass
+        return "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in norm_msgs)
+
+    txt = str(rec.get("text") or rec.get("content") or "").strip()
+    return txt if txt else None
+
+
 class TokenBatchStream:
-    """Deterministic or streaming token batch iterator supporting HF `datasets`, local JSONL, or synthetic sequences."""
+    """Deterministic or streaming token batch iterator supporting weighted HF trajectory mixes, JSONL, or synthetic sequences."""
 
     def __init__(
         self,
@@ -62,6 +172,8 @@ class TokenBatchStream:
         jsonl_path: Optional[Union[str, Path]] = None,
         hf_dataset: Optional[str] = None,
         hf_subset: Optional[str] = None,
+        hf_split: str = "train",
+        mix_preset: Optional[str] = None,
         tokenizer_name: Optional[str] = None,
         seed: int = 42,
         rank: int = 0,
@@ -74,6 +186,8 @@ class TokenBatchStream:
         self.jsonl_path = Path(jsonl_path) if jsonl_path is not None else None
         self.hf_dataset = hf_dataset
         self.hf_subset = hf_subset
+        self.hf_split = hf_split
+        self.mix_preset = mix_preset
         self.tokenizer_name = tokenizer_name
         self.seed = seed
         self.rank = rank
@@ -83,11 +197,36 @@ class TokenBatchStream:
         if fixed_pool_batches is not None and fixed_pool_batches > 0:
             self._fixed_pool = self._build_structured_pool(fixed_pool_batches)
 
+    def _resolve_tokenizer(self):
+        name = self.tokenizer_name
+        if not name and self.vocab_size >= 240000:
+            # Auto-default for Ternary-Bonsai-2.5-2B / 27B (Qwen3.5 248,320-token BPE vocabulary)
+            name = "Qwen/Qwen3.5-4B"
+        if name:
+            from transformers import AutoTokenizer  # type: ignore
+
+            try:
+                return AutoTokenizer.from_pretrained(name)
+            except Exception:
+                if self.tokenizer_name is None and self.vocab_size >= 240000:
+                    return AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B")
+                raise
+        if self.vocab_size > 4096:
+            raise ValueError(
+                f"Raw text corpus provided for vocab_size={self.vocab_size} without --tokenizer. "
+                "Pass --tokenizer (e.g. Qwen/Qwen3.5-4B) or pre-tokenized {'input_ids': [...]} JSONL "
+                "so QAT never trains on synthetic fallback token IDs."
+            )
+        return None
+
     def _encode_text_fallback(self, text: str) -> List[int]:
+        if self.vocab_size > 4096:
+            raise ValueError(
+                f"Refusing byte-pair fallback tokenizer on real model vocab_size={self.vocab_size}; pass --tokenizer."
+            )
         raw = text.encode("utf-8", errors="ignore")
         if self.vocab_size <= 256:
             return [b % self.vocab_size for b in raw]
-        # Deterministic byte-pair hash projection when HF tokenizer is not specified offline
         out: List[int] = []
         for i in range(0, len(raw), 2):
             if i + 1 < len(raw):
@@ -120,10 +259,7 @@ class TokenBatchStream:
     def _iter_jsonl_tokens(self) -> Iterator[int]:
         assert self.jsonl_path is not None
         tokenizer = None
-        if self.tokenizer_name:
-            from transformers import AutoTokenizer  # type: ignore
-
-            tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
+        resolved_for_text = False
         while True:
             with self.jsonl_path.open("r", encoding="utf-8") as f:
                 for line_idx, line in enumerate(f):
@@ -136,38 +272,64 @@ class TokenBatchStream:
                     if "input_ids" in rec:
                         for tid in rec["input_ids"]:
                             yield int(tid) % self.vocab_size
-                    elif "text" in rec:
-                        txt = str(rec["text"])
+                    else:
+                        if not resolved_for_text:
+                            tokenizer = self._resolve_tokenizer()
+                            resolved_for_text = True
+                        rendered = render_record_to_chatml(rec, tokenizer=tokenizer)
+                        if not rendered:
+                            continue
                         ids = (
-                            tokenizer.encode(txt, add_special_tokens=False)
+                            tokenizer.encode(rendered, add_special_tokens=False)
                             if tokenizer is not None
-                            else self._encode_text_fallback(txt)
+                            else self._encode_text_fallback(rendered)
                         )
                         for tid in ids:
                             yield int(tid) % self.vocab_size
 
-    def _iter_hf_tokens(self) -> Iterator[int]:
+    def _iter_single_hf_docs(self, ds_name: str, subset: Optional[str], split: str, tokenizer) -> Iterator[List[int]]:
         from datasets import load_dataset  # type: ignore
 
-        tokenizer = None
-        if self.tokenizer_name:
-            from transformers import AutoTokenizer  # type: ignore
+        eos_id = getattr(tokenizer, "eos_token_id", None) if tokenizer is not None else None
+        while True:
+            ds = load_dataset(ds_name, subset, split=split, streaming=True)
+            for idx, rec in enumerate(ds):
+                if idx % self.world_size != self.rank:
+                    continue
+                rendered = render_record_to_chatml(rec, tokenizer=tokenizer)
+                if not rendered:
+                    continue
+                ids = (
+                    tokenizer.encode(rendered, add_special_tokens=False)
+                    if tokenizer is not None
+                    else self._encode_text_fallback(rendered)
+                )
+                if not ids:
+                    continue
+                if eos_id is not None:
+                    ids.append(int(eos_id))
+                yield [int(tid) % self.vocab_size for tid in ids]
 
-            tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
-        ds = load_dataset(self.hf_dataset, self.hf_subset, split="train", streaming=True)
-        for idx, rec in enumerate(ds):
-            if idx % self.world_size != self.rank:
-                continue
-            txt = str(rec.get("text") or rec.get("content") or "")
-            if not txt:
-                continue
-            ids = (
-                tokenizer.encode(txt, add_special_tokens=False)
-                if tokenizer is not None
-                else self._encode_text_fallback(txt)
-            )
-            for tid in ids:
-                yield int(tid) % self.vocab_size
+    def _iter_hf_tokens(self) -> Iterator[int]:
+        tokenizer = self._resolve_tokenizer()
+        if self.mix_preset == "trajectory-agentic":
+            streams = [
+                (self._iter_single_hf_docs(ds_name, sub, spl, tokenizer), weight)
+                for ds_name, sub, spl, weight in DEFAULT_TRAJECTORY_MIX
+            ]
+            rng = np.random.default_rng(self.seed + 131 * self.rank)
+            probs = np.array([w for _, w in streams], dtype=np.float64)
+            probs /= probs.sum()
+            while True:
+                pick = int(rng.choice(len(streams), p=probs))
+                doc_ids = next(streams[pick][0])
+                for tid in doc_ids:
+                    yield tid
+        else:
+            assert self.hf_dataset is not None
+            for doc_ids in self._iter_single_hf_docs(self.hf_dataset, self.hf_subset, self.hf_split, tokenizer):
+                for tid in doc_ids:
+                    yield tid
 
     def iterator(self) -> Iterator[torch.Tensor]:
         if self._fixed_pool is not None:
@@ -178,7 +340,7 @@ class TokenBatchStream:
 
         if self.jsonl_path is not None and self.jsonl_path.exists():
             tok_iter = self._iter_jsonl_tokens()
-        elif self.hf_dataset:
+        elif self.mix_preset or self.hf_dataset:
             tok_iter = self._iter_hf_tokens()
         else:
             pool = self._build_structured_pool(16)
@@ -307,6 +469,7 @@ class DistillConfig:
     bpmax_shift_c: float = 4.0
     bf16: bool = False
     gradient_checkpointing: bool = False
+    grad_accum_steps: int = 1
     device: str = "cpu"
     algebraic_mtp: bool = True
 
@@ -379,34 +542,37 @@ def run_stage1_tapernorm_bilinear(
         for pg in opt.param_groups:
             pg["lr"] = lr
 
-        batch = next(batch_iter).to(device)
-        with torch.no_grad():
-            t_out = teacher(batch, compute_radial_loss=False)
-
+        accum = max(1, dcfg.grad_accum_steps)
         opt.zero_grad(set_to_none=True)
-        with _autocast_ctx(dcfg.device, dcfg.bf16):
-            s_out = student(batch, compute_radial_loss=True) if not use_ddp else wrapped(batch)
-            loss, parts = compute_distill_loss(
-                s_out.logits,
-                t_out.logits,
-                s_out.anchor_hiddens,
-                t_out.anchor_hiddens,
-                s_out.radial_loss,
-                batch,
-                temperature=dcfg.temperature,
-                alpha_kl=dcfg.alpha_kl,
-                alpha_ce=dcfg.alpha_ce,
-                lambda_hid=dcfg.lambda_hid,
-                lambda_rad=dcfg.lambda_rad,
-            )
-        loss.backward()
+        step_total = 0.0
+        for _ in range(accum):
+            batch = next(batch_iter).to(device)
+            with torch.no_grad():
+                t_out = teacher(batch, compute_radial_loss=False)
+            with _autocast_ctx(dcfg.device, dcfg.bf16):
+                s_out = student(batch, compute_radial_loss=True) if not use_ddp else wrapped(batch)
+                loss, parts = compute_distill_loss(
+                    s_out.logits,
+                    t_out.logits,
+                    s_out.anchor_hiddens,
+                    t_out.anchor_hiddens,
+                    s_out.radial_loss,
+                    batch,
+                    temperature=dcfg.temperature,
+                    alpha_kl=dcfg.alpha_kl,
+                    alpha_ce=dcfg.alpha_ce,
+                    lambda_hid=dcfg.lambda_hid,
+                    lambda_rad=dcfg.lambda_rad,
+                )
+            (loss / float(accum)).backward()
+            step_total += parts["total"] / float(accum)
         if dcfg.grad_clip > 0.0:
             torch.nn.utils.clip_grad_norm_(wrapped.parameters(), dcfg.grad_clip)
         opt.step()
 
-        losses.append(parts["total"])
+        losses.append(step_total)
         if g_val == 0.0 and beta_val == 0.0:
-            at_zero_losses.append(parts["total"])
+            at_zero_losses.append(step_total)
 
     # Lock exact g=0.0, beta=0.0 and verify folded vs unfolded bit/float parity (< 1e-5)!
     student.set_stage1_schedule(taper_g=0.0, swish_beta=0.0)
@@ -520,31 +686,34 @@ def run_stage2_algebraic3(
         for pg in opt.param_groups:
             pg["lr"] = lr
 
-        batch = next(batch_iter).to(device)
-        with torch.no_grad():
-            t_out = teacher(batch, compute_radial_loss=False)
-
+        accum = max(1, dcfg.grad_accum_steps)
         opt.zero_grad(set_to_none=True)
-        with _autocast_ctx(dcfg.device, dcfg.bf16):
-            s_out = student(batch, compute_radial_loss=True) if not use_ddp else wrapped(batch)
-            loss, parts = compute_distill_loss(
-                s_out.logits,
-                t_out.logits,
-                s_out.anchor_hiddens,
-                t_out.anchor_hiddens,
-                s_out.radial_loss,
-                batch,
-                temperature=dcfg.temperature,
-                alpha_kl=dcfg.alpha_kl,
-                alpha_ce=dcfg.alpha_ce,
-                lambda_hid=dcfg.lambda_hid,
-                lambda_rad=dcfg.lambda_rad,
-            )
-        loss.backward()
+        step_total = 0.0
+        for _ in range(accum):
+            batch = next(batch_iter).to(device)
+            with torch.no_grad():
+                t_out = teacher(batch, compute_radial_loss=False)
+            with _autocast_ctx(dcfg.device, dcfg.bf16):
+                s_out = student(batch, compute_radial_loss=True) if not use_ddp else wrapped(batch)
+                loss, parts = compute_distill_loss(
+                    s_out.logits,
+                    t_out.logits,
+                    s_out.anchor_hiddens,
+                    t_out.anchor_hiddens,
+                    s_out.radial_loss,
+                    batch,
+                    temperature=dcfg.temperature,
+                    alpha_kl=dcfg.alpha_kl,
+                    alpha_ce=dcfg.alpha_ce,
+                    lambda_hid=dcfg.lambda_hid,
+                    lambda_rad=dcfg.lambda_rad,
+                )
+            (loss / float(accum)).backward()
+            step_total += parts["total"] / float(accum)
         if dcfg.grad_clip > 0.0:
             torch.nn.utils.clip_grad_norm_(wrapped.parameters(), dcfg.grad_clip)
         opt.step()
-        losses.append(parts["total"])
+        losses.append(step_total)
 
     student.sync_bpmax_rd_to_config()
     student.eval()
@@ -655,15 +824,19 @@ def run_stage3_mtp_head(
         for pg in opt.param_groups:
             pg["lr"] = lr
 
-        batch = next(batch_iter).to(device)
+        accum = max(1, dcfg.grad_accum_steps)
         opt.zero_grad(set_to_none=True)
-        with _autocast_ctx(dcfg.device, dcfg.bf16):
-            loss = mtp_step_loss(batch)
-        loss.backward()
+        step_total = 0.0
+        for _ in range(accum):
+            batch = next(batch_iter).to(device)
+            with _autocast_ctx(dcfg.device, dcfg.bf16):
+                loss = mtp_step_loss(batch)
+            (loss / float(accum)).backward()
+            step_total += float(loss.detach().item()) / float(accum)
         if dcfg.grad_clip > 0.0:
             torch.nn.utils.clip_grad_norm_(wrapped_mtp.parameters(), dcfg.grad_clip)
         opt.step()
-        losses.append(float(loss.detach().item()))
+        losses.append(step_total)
 
     student.sync_bpmax_rd_to_config()
     student.eval()
@@ -712,16 +885,21 @@ def run_distillation_pipeline(
     teacher = BonsaiAlgebraicModel.from_checkpoint(t_ckpt, qat_enabled=True).to(device)
     student = BonsaiAlgebraicModel.from_checkpoint(s_ckpt, qat_enabled=True).to(device)
 
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
     reports: List[StageReport] = []
     if dcfg.stage in ("tapernorm-bilinear", "all"):
         reports.append(run_stage1_tapernorm_bilinear(teacher, student, stream, dcfg, use_ddp, local_rank))
+        if rank == 0 and dcfg.stage == "all":
+            export_ptq1_gguf(student.to_checkpoint(), out_path / "stage1-tapernorm-bilinear.ptq1_0.gguf")
     if dcfg.stage in ("algebraic3", "all"):
         reports.append(run_stage2_algebraic3(teacher, student, stream, dcfg, use_ddp, local_rank))
+        if rank == 0 and dcfg.stage == "all":
+            export_ptq1_gguf(student.to_checkpoint(), out_path / "stage2-algebraic3.ptq1_0.gguf")
     if dcfg.stage in ("mtp-head", "all"):
         reports.append(run_stage3_mtp_head(teacher, student, stream, dcfg, use_ddp, local_rank))
 
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
     gguf_out = out_path / "bonsai-algebraic.ptq1_0.gguf"
     st_dir = out_path / "safetensors"
 
@@ -764,24 +942,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         choices=["tapernorm-bilinear", "algebraic3", "mtp-head", "all"],
         help="Distillation stage to execute",
     )
-    parser.add_argument("--steps", type=int, default=15, help="Steps per stage")
-    parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--seq-len", type=int, default=32)
-    parser.add_argument("--lr", type=float, default=3e-3)
+    parser.add_argument("--preset", default=None, choices=["bonsai-2b-homelab"], help="Apply tuned homelab QAT hyperparameters (2B 3-stage cosine + grad accumulation + BF16 + activation checkpointing)")
+    parser.add_argument("--steps", type=int, default=None, help="Steps per stage (overrides preset)")
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--seq-len", type=int, default=None)
+    parser.add_argument("--grad-accum-steps", type=int, default=None, help="Micro-batches accumulated per optimizer step")
+    parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--temperature", type=float, default=2.0)
     parser.add_argument("--lambda-hid", type=float, default=0.5)
     parser.add_argument("--lambda-rad", type=float, default=0.05)
     parser.add_argument("--chunk-size", type=int, default=32)
     parser.add_argument("--bpmax-shift-c", type=float, default=4.0)
-    parser.add_argument("--jsonl-corpus", default=None, help="Local JSONL corpus path ({'text':...} or {'input_ids':...})")
-    parser.add_argument("--hf-dataset", default=None, help="Streaming HuggingFace dataset (e.g. HuggingFaceFW/fineweb-edu)")
-    parser.add_argument("--hf-subset", default=None, help="HuggingFace subset (e.g. sample-10BT)")
-    parser.add_argument("--tokenizer", default=None, help="HuggingFace tokenizer ID (e.g. Qwen/Qwen3-1.7B)")
+    parser.add_argument("--jsonl-corpus", default=None, help="Local JSONL corpus path ({'messages':...}, {'conversations':...}, {'text':...}, or {'input_ids':...})")
+    parser.add_argument("--mix", default=None, choices=["trajectory-agentic"], help="Built-in multi-dataset trajectory mixture (90%% SWE/agent/tool-call/<think> trajectories + 10%% web anchor; default under --preset bonsai-2b-homelab)")
+    parser.add_argument("--hf-dataset", default=None, help="Single streaming HuggingFace dataset override")
+    parser.add_argument("--hf-subset", default=None, help="HuggingFace subset")
+    parser.add_argument("--hf-split", default="train", help="HuggingFace split (default: train)")
+    parser.add_argument("--tokenizer", default=None, help="HuggingFace tokenizer ID (auto-defaults to Qwen/Qwen3.5-4B for 248k Bonsai vocab)")
     parser.add_argument("--bf16", action="store_true", help="Enable BF16 mixed-precision autocast")
     parser.add_argument("--gradient-checkpointing", action="store_true", help="Enable per-layer activation checkpointing (< 14 GB VRAM on 2B)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
+
+    is_homelab = args.preset == "bonsai-2b-homelab"
+    batch_size = args.batch_size if args.batch_size is not None else 2
+    seq_len = args.seq_len if args.seq_len is not None else (1024 if is_homelab else 32)
+    grad_accum = args.grad_accum_steps if args.grad_accum_steps is not None else (16 if is_homelab else 1)
+    s1_steps = args.steps if args.steps is not None else (1800 if is_homelab else 15)
+    s2_steps = args.steps if args.steps is not None else (3800 if is_homelab else 15)
+    s3_steps = args.steps if args.steps is not None else (1800 if is_homelab else 15)
+    lr1 = args.lr if args.lr is not None else (1.5e-4 if is_homelab else 3e-3)
+    lr2 = args.lr if args.lr is not None else (1.5e-4 if is_homelab else 3e-3)
+    lr3 = args.lr if args.lr is not None else (3.0e-4 if is_homelab else 3e-3)
+    use_bf16 = args.bf16 or (is_homelab and args.device.startswith("cuda"))
+    use_ckpt = args.gradient_checkpointing or is_homelab
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -802,34 +997,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
 
+    mix_preset = args.mix
+    if mix_preset is None and is_homelab and args.jsonl_corpus is None and args.hf_dataset is None:
+        mix_preset = "trajectory-agentic"
+
     stream = TokenBatchStream(
         vocab_size=t_cfg.vocab_size,
-        batch_size=args.batch_size,
-        seq_len=args.seq_len,
+        batch_size=batch_size,
+        seq_len=seq_len,
         jsonl_path=args.jsonl_corpus,
         hf_dataset=args.hf_dataset,
         hf_subset=args.hf_subset,
+        hf_split=args.hf_split,
+        mix_preset=mix_preset,
         tokenizer_name=args.tokenizer,
         seed=args.seed,
         rank=rank,
         world_size=world_size,
-        fixed_pool_batches=8 if (args.jsonl_corpus is None and args.hf_dataset is None) else None,
+        fixed_pool_batches=8 if (args.jsonl_corpus is None and args.hf_dataset is None and mix_preset is None) else None,
     )
     dcfg = DistillConfig(
         stage=args.stage,
-        steps_stage1=args.steps,
-        steps_stage2=args.steps,
-        steps_stage3=args.steps,
-        lr_stage1=args.lr,
-        lr_stage2=args.lr,
-        lr_stage3=args.lr,
+        steps_stage1=s1_steps,
+        steps_stage2=s2_steps,
+        steps_stage3=s3_steps,
+        lr_stage1=lr1,
+        lr_stage2=lr2,
+        lr_stage3=lr3,
         temperature=args.temperature,
         lambda_hid=args.lambda_hid,
         lambda_rad=args.lambda_rad,
         chunk_size=args.chunk_size,
         bpmax_shift_c=args.bpmax_shift_c,
-        bf16=args.bf16,
-        gradient_checkpointing=args.gradient_checkpointing,
+        bf16=use_bf16,
+        gradient_checkpointing=use_ckpt,
+        grad_accum_steps=grad_accum,
         device=args.device,
     )
 
