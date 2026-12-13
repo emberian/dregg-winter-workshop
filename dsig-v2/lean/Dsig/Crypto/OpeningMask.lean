@@ -1193,6 +1193,573 @@ theorem shiftBy_needs_char_two :
     have hk := congrFun h true
     simp [shiftBy] at hk
 
+/-! ## Public sparse word functional (`ker W` domain qualification)
+
+When the opening includes a public sparse word functional `W` (`WordClaim`) that is additive and
+supported strictly on caller words (`VanishesOn (uniform pad row) W`), the verifier's first-stage
+sum-check update satisfies
+
+`ell (LR x) + a * W x kw = pairS (S x)`
+
+with `a = η^K * ∏_{i < f} α_i`. For a data difference `d` with `W d ≠ 0` and `a ≠ 0`, cancelling
+`Fib` and `S` leaves `ell (LR x) = -a * W d kw ≠ 0`, while every uniform-row correction `z` in
+`ker Fib ∩ ker S` satisfies `W z = 0` and therefore `ell (LR z) = 0`. Hence unrestricted
+`KernelReachesEarly` and `Masked` fail whenever `a * W d kw ≠ 0`, whereas restricting **H3**,
+`Masked` and Theorem B to data differences in `ker W` (`W d = zero`, equivalently `W t = W t'` in
+characteristic 2) holds cleanly and specialises back to `KernelReachesEarly` and `Masked` at
+`W = quiet`. -/
+
+section WordClaim
+
+variable {F : Type} [CommRing F] {Idx KF KS KL KW : Type}
+
+/-- `x` restricted to `p` (zero off `p`). -/
+def unifPart (p : Idx → Bool) (x : Idx → F) : Idx → F := fun i => if p i then x i else 0
+
+theorem supp_unifPart (p : Idx → Bool) (x : Idx → F) : Supp p (unifPart p x) := by
+  intro i hi
+  simp only [unifPart, hi, Bool.false_eq_true, ↓reduceIte]
+
+theorem add_dataPart_unifPart (p : Idx → Bool) (x : Idx → F) :
+    add (dataPart p x) (unifPart p x) = x := by
+  funext i
+  cases hi : p i <;> simp only [add, dataPart, unifPart, hi, Bool.false_eq_true, ↓reduceIte] <;> grind
+
+theorem supp_uniform_of_pad {pad row : Idx → Bool} {x : Idx → F} (hx : Supp pad x) :
+    Supp (uniform pad row) x := by
+  intro i hi
+  simp only [uniform, Bool.or_eq_false_iff] at hi
+  exact hx i hi.1
+
+theorem supp_uniform_of_row {pad row : Idx → Bool} {x : Idx → F} (hx : Supp row x) :
+    Supp (uniform pad row) x := by
+  intro i hi
+  simp only [uniform, Bool.or_eq_false_iff] at hi
+  exact hx i hi.2
+
+/-- `W` vanishes on every table supported on `p` (reserved pad and uniform-row indices). -/
+def VanishesOn (p : Idx → Bool) (W : (Idx → F) → KW → F) : Prop :=
+  ∀ u, Supp p u → W u = zero
+
+theorem vanishesOn_quiet (p : Idx → Bool) : VanishesOn p (quiet : (Idx → F) → Unit → F) :=
+  fun _ _ => rfl
+
+theorem VanishesOn.of_pad {pad row : Idx → Bool} {W : (Idx → F) → KW → F}
+    (h : VanishesOn (uniform pad row) W) : VanishesOn pad W :=
+  fun u hu => h u (supp_uniform_of_pad hu)
+
+theorem VanishesOn.of_row {pad row : Idx → Bool} {W : (Idx → F) → KW → F}
+    (h : VanishesOn (uniform pad row) W) : VanishesOn row W :=
+  fun u hu => h u (supp_uniform_of_row hu)
+
+theorem VanishesOn.map_add_supp {p : Idx → Bool} {W : (Idx → F) → KW → F} (hW : Additive W)
+    (hWp : VanishesOn p W) (x u : Idx → F) (hu : Supp p u) : W (add x u) = W x := by
+  rw [hW x u, hWp u hu]
+  funext k
+  simp only [add, zero]
+  grind
+
+/-- An additive functional vanishing on `p` depends only on `dataPart p t`. -/
+theorem VanishesOn.map_dataPart {p : Idx → Bool} {W : (Idx → F) → KW → F} (hW : Additive W)
+    (hWp : VanishesOn p W) (t : Idx → F) : W (dataPart p t) = W t := by
+  have h := hWp.map_add_supp hW (dataPart p t) (unifPart p t) (supp_unifPart p t)
+  rw [add_dataPart_unifPart] at h
+  exact h.symm
+
+/-- Shifting uniform words replaces the data with `t'`, so `W` takes the value `W t'`. -/
+theorem VanishesOn.map_shiftBy {unif : Idx → Bool} {W : (Idx → F) → KW → F} (hW : Additive W)
+    (hWu : VanishesOn unif W) (u t t' : Idx → F) : W (shiftBy unif u t t') = W t' := by
+  rw [← hWu.map_dataPart hW (shiftBy unif u t t'), ← hWu.map_dataPart hW t']
+  have hd : dataPart unif (shiftBy unif u t t') = dataPart unif t' := by
+    funext i
+    cases hi : unif i <;> simp only [dataPart, shiftBy, hi, Bool.false_eq_true, ↓reduceIte]
+  rw [hd]
+
+theorem add_self_char_two (h2 : (2 : F) = 0) {K : Type} (v : K → F) : add v v = zero := by
+  funext k
+  simp only [add, zero]
+  grind
+
+theorem eq_iff_add_eq_zero_char_two (h2 : (2 : F) = 0) {K : Type} (v w : K → F) :
+    v = w ↔ add v w = zero := by
+  constructor
+  · intro h; subst h; exact add_self_char_two h2 v
+  · intro h
+    funext k
+    have hk := congrFun h k
+    simp only [add, zero] at hk
+    grind
+
+/-- **H3 on `ker W`.** On tables in `ker W ∩ ker Fib ∩ ker S`, uniform-row tables in
+`ker Fib ∩ ker S` reach what is sent before the first fold. -/
+def KernelReachesEarlyKer (row : Idx → Bool) (Fib : (Idx → F) → KF → F) (S : (Idx → F) → KS → F)
+    (LR : (Idx → F) → KL → F) (W : (Idx → F) → KW → F) : Prop :=
+  ∀ x, W x = zero → Fib x = zero → S x = zero →
+    ∃ z, Supp row z ∧ Fib z = zero ∧ S z = zero ∧ LR (add x z) = zero
+
+/-- Every caller-data difference in `ker W` has a uniform-word mask zeroing the linear view. -/
+def MaskedKer (unif : Idx → Bool) (Fib : (Idx → F) → KF → F) (S : (Idx → F) → KS → F)
+    (LR : (Idx → F) → KL → F) (W : (Idx → F) → KW → F) : Prop :=
+  ∀ d, Off unif d → W d = zero →
+    ∃ u, Supp unif u ∧ Fib (add d u) = zero ∧ S (add d u) = zero ∧ LR (add d u) = zero
+
+/-- With `W = quiet` (no sparse word claim), `KernelReachesEarlyKer` is `KernelReachesEarly`. -/
+theorem kernelReachesEarlyKer_quiet_iff {row : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} :
+    KernelReachesEarlyKer row Fib S LR (quiet : (Idx → F) → Unit → F) ↔
+      KernelReachesEarly row Fib S LR :=
+  ⟨fun h x hF hS => h x rfl hF hS, fun h x _ hF hS => h x hF hS⟩
+
+/-- With `W = quiet`, `MaskedKer` is `Masked`. -/
+theorem maskedKer_quiet_iff {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} :
+    MaskedKer unif Fib S LR (quiet : (Idx → F) → Unit → F) ↔ Masked unif Fib S LR :=
+  ⟨fun h d hd => h d hd rfl, fun h d hd _ => h d hd⟩
+
+/-- **Theorem A on `ker W`.** When `W` is additive and vanishes on reserved uniform support,
+H1 (`PadsReachFibers`), H2 (`RowsReachStage`) and `ker W`-qualified H3 (`KernelReachesEarlyKer`)
+imply `MaskedKer`. -/
+theorem maskedKer_of_three {pad row : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hFib : Additive Fib) (hS : Additive S) (hW : Additive W)
+    (hWu : VanishesOn (uniform pad row) W)
+    (hpads : PadsReachFibers pad row Fib) (hrows : RowsReachStage row Fib S)
+    (hearly : KernelReachesEarlyKer row Fib S LR W) :
+    MaskedKer (uniform pad row) Fib S LR W := by
+  intro d hd hdW
+  obtain ⟨g, hg, hgF⟩ := hpads d hd
+  have hdgW : W (add d g) = zero := by
+    rw [hWu.of_pad.map_add_supp hW d g hg, hdW]
+  obtain ⟨e, he, heF, heS⟩ := hrows (add d g) hgF
+  have hxW : W (add (add d g) e) = zero := by
+    rw [hWu.of_row.map_add_supp hW (add d g) e he, hdgW]
+  have hxF : Fib (add (add d g) e) = zero := by
+    rw [hFib (add d g) e, hgF, heF, add_zero_zero]
+  obtain ⟨z, hz, hzF, hzS, hzL⟩ := hearly (add (add d g) e) hxW hxF heS
+  have hsum : add d (add (add g e) z) = add (add (add d g) e) z := by
+    funext i; simp only [add]; grind
+  refine ⟨add (add g e) z, ?_, ?_, ?_, ?_⟩
+  · intro i hi
+    simp only [uniform, Bool.or_eq_false_iff] at hi
+    simp only [add, hg i hi.1, he i hi.2, hz i hi.2]
+    grind
+  · rw [hsum, hFib (add (add d g) e) z, hxF, hzF, add_zero_zero]
+  · rw [hsum, hS (add (add d g) e) z, heS, hzS, add_zero_zero]
+  · rw [hsum]; exact hzL
+
+/-- **Theorem B on `ker W`.** For any two data contents `D` and `D'` with the same public word-claim
+answer (`W D = W D'`), a single uniform-word translation `u` preserves `Fib`, `S`, `LR` and `W`
+across every pair of tables carrying those data contents. -/
+theorem one_translation_per_data_ker (h2 : (2 : F) = 0) {unif : Idx → Bool}
+    {Fib : (Idx → F) → KF → F} {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F}
+    {W : (Idx → F) → KW → F} (hFib : Additive Fib) (hS : Additive S) (hLR : Additive LR)
+    (hW : Additive W) (hWu : VanishesOn unif W) (hm : MaskedKer unif Fib S LR W)
+    (D D' : Idx → F) (hWD : W D = W D') :
+    ∃ u, Supp unif u ∧ ∀ t t', (∀ i, unif i = false → t i = D i) →
+      (∀ i, unif i = false → t' i = D' i) →
+      Fib (shiftBy unif u t t') = Fib t ∧ S (shiftBy unif u t t') = S t ∧
+        LR (shiftBy unif u t t') = LR t ∧ W (shiftBy unif u t t') = W t := by
+  have hdW : W (dataPart unif (add D D')) = zero := by
+    rw [hWu.map_dataPart hW, hW D D']
+    exact (eq_iff_add_eq_zero_char_two h2 (W D) (W D')).mp hWD
+  obtain ⟨u, hu, hF, hS', hL⟩ := hm (dataPart unif (add D D')) (off_dataPart unif _) hdW
+  refine ⟨u, hu, ?_⟩
+  intro t t' ht ht'
+  have hd : dataPart unif (add t t') = dataPart unif (add D D') := by
+    funext i
+    cases hi : unif i
+    · simp only [dataPart, add, hi, Bool.false_eq_true, ↓reduceIte, ht i hi, ht' i hi]
+    · simp only [dataPart, hi, ↓reduceIte]
+  have hWt : W t = W D := by
+    rw [← hWu.map_dataPart hW t, ← hWu.map_dataPart hW D]
+    congr 1
+    funext i
+    cases hi : unif i <;> simp only [dataPart, hi, Bool.false_eq_true, ↓reduceIte]
+    exact ht i hi
+  have hWt' : W t' = W D' := by
+    rw [← hWu.map_dataPart hW t', ← hWu.map_dataPart hW D']
+    congr 1
+    funext i
+    cases hi : unif i <;> simp only [dataPart, hi, Bool.false_eq_true, ↓reduceIte]
+    exact ht' i hi
+  refine ⟨shiftBy_view h2 hFib unif u t t' hu (by rw [hd]; exact hF),
+    shiftBy_view h2 hS unif u t t' hu (by rw [hd]; exact hS'),
+    shiftBy_view h2 hLR unif u t t' hu (by rw [hd]; exact hL), ?_⟩
+  rw [hWu.map_shiftBy hW u t t', hWt', ← hWD, hWt]
+
+open Classical in
+/-- Chosen uniform mask for a caller-data change `d`: picks from `MaskedKer` when `W d = zero`,
+and `zero` otherwise. -/
+noncomputable def pickKer {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (d : Idx → F) (hd : Off unif d) : Idx → F :=
+  if hw : W d = zero then Classical.choose (hm d hd hw) else zero
+
+theorem pickKer_congr {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (d d' : Idx → F) (h : d = d')
+    (hd : Off unif d) (hd' : Off unif d') : pickKer hm d hd = pickKer hm d' hd' := by
+  subst h; rfl
+
+/-- The translation chosen for `(t, t')` from `MaskedKer`. -/
+noncomputable def maskKer {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (t t' : Idx → F) : Idx → F :=
+  pickKer hm (dataPart unif (add t t')) (off_dataPart unif _)
+
+/-- The shifted table for `(t, t')` under `MaskedKer`. -/
+noncomputable def shiftKer {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (t t' : Idx → F) : Idx → F :=
+  shiftBy unif (maskKer hm t t') t t'
+
+theorem maskKer_spec {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (t t' : Idx → F)
+    (hw : W (dataPart unif (add t t')) = zero) :
+    Supp unif (maskKer hm t t') ∧
+      Fib (add (dataPart unif (add t t')) (maskKer hm t t')) = zero ∧
+      S (add (dataPart unif (add t t')) (maskKer hm t t')) = zero ∧
+      LR (add (dataPart unif (add t t')) (maskKer hm t t')) = zero := by
+  classical
+  simp only [maskKer, pickKer, hw, ↓reduceDIte]
+  exact Classical.choose_spec (hm (dataPart unif (add t t')) (off_dataPart unif _) hw)
+
+theorem maskKer_of_data_sum {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (t₁ t₁' t₂ t₂' : Idx → F)
+    (h : ∀ i, unif i = false → t₁ i + t₁' i = t₂ i + t₂' i) :
+    maskKer hm t₁ t₁' = maskKer hm t₂ t₂' := by
+  apply pickKer_congr
+  funext i
+  cases hi : unif i
+  · simp only [dataPart, add, hi, Bool.false_eq_true, ↓reduceIte]
+    exact h i hi
+  · simp only [dataPart, hi, ↓reduceIte]
+
+theorem shiftKer_data {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (t t' : Idx → F) (i : Idx) (hi : unif i = false) :
+    shiftKer hm t t' i = t' i :=
+  shiftBy_data unif _ t t' i hi
+
+theorem shiftKer_unif {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (t t' : Idx → F) (i : Idx) (hi : unif i = true) :
+    shiftKer hm t t' i = t i + maskKer hm t t' i :=
+  shiftBy_unif unif _ t t' i hi
+
+/-- **Simulator on `ker W`, part 1.** Whenever `W t = W t'`, `shiftKer hm t t'` preserves `Fib`,
+`S`, `LR` and `W`. -/
+theorem shiftKer_view (h2 : (2 : F) = 0) {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hFib : Additive Fib) (hS : Additive S) (hLR : Additive LR) (hW : Additive W)
+    (hWu : VanishesOn unif W) (hm : MaskedKer unif Fib S LR W) (t t' : Idx → F)
+    (hWt : W t = W t') :
+    Fib (shiftKer hm t t') = Fib t ∧ S (shiftKer hm t t') = S t ∧
+      LR (shiftKer hm t t') = LR t ∧ W (shiftKer hm t t') = W t := by
+  have hw : W (dataPart unif (add t t')) = zero := by
+    rw [hWu.map_dataPart hW, hW t t']
+    exact (eq_iff_add_eq_zero_char_two h2 (W t) (W t')).mp hWt
+  obtain ⟨hu, hF, hS', hL⟩ := maskKer_spec hm t t' hw
+  refine ⟨shiftBy_view h2 hFib unif _ t t' hu hF,
+    shiftBy_view h2 hS unif _ t t' hu hS',
+    shiftBy_view h2 hLR unif _ t t' hu hL, ?_⟩
+  rw [shiftKer, hWu.map_shiftBy hW _ t t', ← hWt]
+
+/-- **Simulator on `ker W`, part 2.** `shiftKer` is an involutive bijection on uniform words. -/
+theorem shiftKer_shiftKer (h2 : (2 : F) = 0) {unif : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F} {W : (Idx → F) → KW → F}
+    (hm : MaskedKer unif Fib S LR W) (t t' : Idx → F) :
+    shiftKer hm (shiftKer hm t t') t = t := by
+  have hm_eq : maskKer hm (shiftKer hm t t') t = maskKer hm t t' := by
+    apply maskKer_of_data_sum
+    intro i hi
+    rw [shiftKer_data hm t t' i hi]
+    grind
+  have h : shiftKer hm (shiftKer hm t t') t = shiftBy unif (maskKer hm t t') (shiftKer hm t t') t := by
+    rw [shiftKer, hm_eq]
+  rw [h]
+  exact shiftBy_shiftBy h2 unif _ t t'
+
+/-- **A and B together on `ker W`.** Under H1, H2 and `ker W`-qualified H3, any two tables `t, t'`
+with matching public word-claim answer `W t = W t'` share a linear view via a table `t''` carrying
+the caller data of `t'` and translated uniform words of `t`. -/
+theorem two_tables_one_view_ker (h2 : (2 : F) = 0) {pad row : Idx → Bool}
+    {Fib : (Idx → F) → KF → F} {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F}
+    {W : (Idx → F) → KW → F} (hFib : Additive Fib) (hS : Additive S) (hLR : Additive LR)
+    (hW : Additive W) (hWu : VanishesOn (uniform pad row) W)
+    (hpads : PadsReachFibers pad row Fib) (hrows : RowsReachStage row Fib S)
+    (hearly : KernelReachesEarlyKer row Fib S LR W) (t t' : Idx → F) (hWt : W t = W t') :
+    ∃ t'', (∀ i, uniform pad row i = false → t'' i = t' i) ∧
+      Fib t'' = Fib t ∧ S t'' = S t ∧ LR t'' = LR t ∧ W t'' = W t :=
+  have hm := maskedKer_of_three hFib hS hW hWu hpads hrows hearly
+  ⟨shiftKer hm t t', shiftKer_data hm t t', shiftKer_view h2 hFib hS hLR hW hWu hm t t' hWt⟩
+
+/-! ### Negative teeth: why `ker W` cannot be dropped (`report-t3b` §2) -/
+
+/-- **Negative tooth (core obstruction).** Suppose the verifier's first-stage sum-check satisfies
+`ell (LR y) + a * W y kw = pairS (S y)` with `ell zero = 0`, `pairS zero = 0`, and `W` additive
+and vanishing on `row`. If `x` has `S x = zero` and `a * W x kw ≠ 0` (for instance `a ≠ 0` and
+`W x kw ≠ 0` over a field), then **no** uniform-row correction `z` with `Fib z = zero` and
+`S z = zero` can make `LR (add x z) = zero`. -/
+theorem no_row_cancels_early_outside_kerW {row : Idx → Bool}
+    {Fib : (Idx → F) → KF → F} {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F}
+    {W : (Idx → F) → KW → F} (hS : Additive S) (hW : Additive W) (hWrow : VanishesOn row W)
+    {ell : (KL → F) → F} {pairS : (KS → F) → F} {a : F} {kw : KW}
+    (hell0 : ell zero = 0) (hpair0 : pairS zero = 0)
+    (hrel : ∀ y, ell (LR y) + a * W y kw = pairS (S y))
+    {x : Idx → F} (hxS : S x = zero) (haW : a * W x kw ≠ 0)
+    (z : Idx → F) (hz : Supp row z) (_hzF : Fib z = zero) (hzS : S z = zero) :
+    LR (add x z) ≠ zero := by
+  intro hLR0
+  have hSz : S (add x z) = zero := by rw [hS x z, hxS, hzS, add_zero_zero]
+  have hWz : W (add x z) = W x := hWrow.map_add_supp hW x z hz
+  have eq := hrel (add x z)
+  rw [hLR0, hell0, hWz, hSz, hpair0] at eq
+  have h0 : a * W x kw = 0 := by grind
+  exact haW h0
+
+/-- **Negative tooth against unrestricted `KernelReachesEarly`.** Even when H1 (`PadsReachFibers`)
+and H2 (`RowsReachStage`) hold, any caller-data difference `d` (`Off (uniform pad row) d`) with
+`a * W d kw ≠ 0` produces `x ∈ ker Fib ∩ ker S` that no uniform-row kernel element `z` can cancel
+in `LR`; hence unrestricted `KernelReachesEarly` is false. -/
+theorem not_kernelReachesEarly_of_wordClaim {pad row : Idx → Bool}
+    {Fib : (Idx → F) → KF → F} {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F}
+    {W : (Idx → F) → KW → F} (hFib : Additive Fib) (hS : Additive S) (hW : Additive W)
+    (hWu : VanishesOn (uniform pad row) W)
+    (hpads : PadsReachFibers pad row Fib) (hrows : RowsReachStage row Fib S)
+    {ell : (KL → F) → F} {pairS : (KS → F) → F} {a : F} {kw : KW}
+    (hell0 : ell zero = 0) (hpair0 : pairS zero = 0)
+    (hrel : ∀ y, ell (LR y) + a * W y kw = pairS (S y))
+    {d : Idx → F} (hd : Off (uniform pad row) d) (haW : a * W d kw ≠ 0) :
+    ¬ KernelReachesEarly row Fib S LR := by
+  intro hearly
+  obtain ⟨g, hg, hgF⟩ := hpads d hd
+  obtain ⟨e, he, heF, heS⟩ := hrows (add d g) hgF
+  have hxF : Fib (add (add d g) e) = zero := by rw [hFib (add d g) e, hgF, heF, add_zero_zero]
+  have hxW : W (add (add d g) e) = W d := by
+    rw [hWu.of_row.map_add_supp hW (add d g) e he, hWu.of_pad.map_add_supp hW d g hg]
+  obtain ⟨z, hz, hzF, hzS, hzL⟩ := hearly (add (add d g) e) hxF heS
+  exact no_row_cancels_early_outside_kerW (Fib := Fib) hS hW hWu.of_row hell0 hpair0 hrel heS
+    (by rw [hxW]; exact haW) z hz hzF hzS hzL
+
+/-- **Negative tooth against unrestricted `Masked`.** When `ell (LR y) + a * W y kw = pairS (S y)`
+and `W` vanishes on `unif`, no uniform-word change `u` can mask a caller-data difference `d` with
+`a * W d kw ≠ 0`. -/
+theorem not_masked_of_wordClaim {unif : Idx → Bool}
+    {Fib : (Idx → F) → KF → F} {S : (Idx → F) → KS → F} {LR : (Idx → F) → KL → F}
+    {W : (Idx → F) → KW → F} (hW : Additive W) (hWu : VanishesOn unif W)
+    {ell : (KL → F) → F} {pairS : (KS → F) → F} {a : F} {kw : KW}
+    (hell0 : ell zero = 0) (hpair0 : pairS zero = 0)
+    (hrel : ∀ y, ell (LR y) + a * W y kw = pairS (S y))
+    {d : Idx → F} (hd : Off unif d) (haW : a * W d kw ≠ 0) :
+    ¬ Masked unif Fib S LR := by
+  intro hm
+  obtain ⟨u, hu, _, hSu, hLu⟩ := hm d hd
+  have hWu' : W (add d u) = W d := hWu.map_add_supp hW d u hu
+  have eq := hrel (add d u)
+  rw [hLu, hell0, hWu', hSu, hpair0] at eq
+  have h0 : a * W d kw = 0 := by grind
+  exact haW h0
+
+end WordClaim
+
+section WordToy
+
+variable {F : Type} [CommRing F]
+
+/-- Five-word table illustrating `report-t3b` §2:
+words `0` and `1` are caller data, word `2` is a pad, and words `3`, `4` are a uniform row.
+`wordW` reads caller word `0` (`ker wordW` still contains nonzero caller differences on word `1`!). -/
+def wordPad : Fin 5 → Bool := fun i => i == 2
+
+def wordRow : Fin 5 → Bool := fun i => i == 3 || i == 4
+
+def wordW (t : Fin 5 → F) : Unit → F := fun _ => t 0
+
+def wordFib (t : Fin 5 → F) : Unit → F := fun _ => t 0 + t 1 + t 2
+
+def wordS (t : Fin 5 → F) : Unit → F := fun _ => t 0 + t 1 + t 3
+
+/-- Early messages: `false` carries the stage sum-check claim minus `a * W(t)` so that
+`ell(LR(t)) + a * W(t) = S(t)`, and `true` carries a lane reading caller word `1` and row word `4`. -/
+def wordLR (a : F) (t : Fin 5 → F) : Bool → F :=
+  fun b => if b then t 1 + t 4 else (t 0 + t 1 + t 3) - a * t 0
+
+def wordEll (v : Bool → F) : F := v false
+
+def wordPairS (s : Unit → F) : F := s ()
+
+theorem wordW_additive : Additive (wordW : (Fin 5 → F) → Unit → F) := fun _ _ => rfl
+
+theorem wordFib_additive : Additive (wordFib : (Fin 5 → F) → Unit → F) := by
+  intro x y; funext k; simp only [wordFib, add]; grind
+
+theorem wordS_additive : Additive (wordS : (Fin 5 → F) → Unit → F) := by
+  intro x y; funext k; simp only [wordS, add]; grind
+
+theorem wordLR_additive (a : F) : Additive (wordLR a) := by
+  intro x y; funext b; cases b <;> simp only [wordLR, add] <;> grind
+
+theorem wordW_vanishes : VanishesOn (uniform wordPad wordRow) (wordW : (Fin 5 → F) → Unit → F) := by
+  intro u hu
+  funext k
+  exact hu 0 (by decide)
+
+/-- The exact sum-check relation `ell(LR(x)) + a * W(x) = pairS(S(x))` holds on every table. -/
+theorem wordToy_relation (a : F) (x : Fin 5 → F) :
+    wordEll (wordLR a x) + a * wordW x () = wordPairS (wordS x) := by
+  simp only [wordEll, wordLR, wordW, wordPairS, wordS]
+  grind
+
+theorem wordToy_pads : PadsReachFibers wordPad wordRow (wordFib : (Fin 5 → F) → Unit → F) := by
+  intro d hd
+  refine ⟨fun i => if i = 2 then -(d 0 + d 1) else 0, ?_, ?_⟩
+  · intro i hi
+    have hi2 : i ≠ 2 := by intro h; subst h; exact absurd hi (by decide)
+    simp only [hi2, ↓reduceIte]
+  · funext k
+    have hd2 : d 2 = 0 := hd 2 (by decide)
+    simp [wordFib, add, zero, hd2]
+    grind
+
+theorem wordToy_rows : RowsReachStage wordRow (wordFib : (Fin 5 → F) → Unit → F) wordS := by
+  intro x _
+  refine ⟨fun i => if i = 3 then -(x 0 + x 1 + x 3) else 0, ?_, ?_, ?_⟩
+  · intro i hi
+    have hi3 : i ≠ 3 := by intro h; subst h; exact absurd hi (by decide)
+    simp only [hi3, ↓reduceIte]
+  · funext k; simp [wordFib, zero]; grind
+  · funext k; simp [wordS, add, zero]; grind
+
+/-- **Satisfiable instance for `KernelReachesEarlyKer`.** On `ker wordW` (`x 0 = 0`), uniform-row
+word `4` cancels `wordLR a` while preserving `wordFib = 0` and `wordS = 0`. -/
+theorem wordToy_earlyKer (a : F) :
+    KernelReachesEarlyKer wordRow (wordFib : (Fin 5 → F) → Unit → F) wordS (wordLR a) wordW := by
+  intro x hxW _ hxS
+  have h0 : x 0 = 0 := congrFun hxW ()
+  have hS : x 0 + x 1 + x 3 = 0 := congrFun hxS ()
+  refine ⟨fun i => if i = 4 then -(x 1 + x 4) else 0, ?_, ?_, ?_, ?_⟩
+  · intro i hi
+    have hi4 : i ≠ 4 := by intro h; subst h; exact absurd hi (by decide)
+    simp only [hi4, ↓reduceIte]
+  · funext k; simp [wordFib, zero]; grind
+  · funext k; simp [wordS, zero]; grind
+  · funext b
+    cases b <;> simp [wordLR, add, zero, h0] <;> grind
+
+/-- **Satisfiable instance for `MaskedKer` with nontrivial `W` and `a`.** -/
+theorem wordToy_maskedKer (a : F) :
+    MaskedKer (uniform wordPad wordRow) (wordFib : (Fin 5 → F) → Unit → F) wordS (wordLR a) wordW :=
+  maskedKer_of_three wordFib_additive wordS_additive wordW_additive wordW_vanishes
+    wordToy_pads wordToy_rows (wordToy_earlyKer a)
+
+/-- **Non-vacuity on `ker W`.** Caller difference `d` on word `1` lies in `ker wordW`, perturbs all
+three components `wordFib`, `wordS`, `wordLR a`, and is genuinely masked by `wordToy_maskedKer`. -/
+theorem wordToy_nontrivial_ker_diff (h1 : (1 : F) ≠ 0) (a : F) :
+    let d : Fin 5 → F := fun i => if i = 1 then 1 else 0
+    Off (uniform wordPad wordRow) d ∧ wordW d = zero ∧
+      wordFib d ≠ zero ∧ wordS d ≠ zero ∧ wordLR a d ≠ zero ∧
+      ∃ u, Supp (uniform wordPad wordRow) u ∧
+        wordFib (add d u) = zero ∧ wordS (add d u) = zero ∧ wordLR a (add d u) = zero := by
+  intro d
+  have hd : Off (uniform wordPad wordRow) d := by
+    intro i hi
+    have hi1 : i ≠ 1 := by intro h; subst h; exact absurd hi (by decide)
+    simp only [d, hi1, ↓reduceIte]
+  have hdW : wordW d = zero := by funext k; rfl
+  refine ⟨hd, hdW, ?_, ?_, ?_, wordToy_maskedKer a d hd hdW⟩
+  · intro h; have hk := congrFun h (); simp [wordFib, d, zero] at hk; exact h1 (by clear h1; grind)
+  · intro h; have hk := congrFun h (); simp [wordS, d, zero] at hk; exact h1 (by clear h1; grind)
+  · intro h; have hk := congrFun h true; simp [wordLR, d, zero] at hk; exact h1 (by clear h1; grind)
+
+/-- **Negative tooth in `WordToy`:** for `a ≠ 0`, caller difference `d` on word `0` (`W d () = 1`)
+after H1+H2 cancellation yields `x = (1, 0, -1, -1, 0)` with `wordFib x = zero` and `wordS x = zero`
+such that NO uniform-row kernel element `z` can make `wordLR a (add x z) = zero`. -/
+theorem wordToy_no_row_cancels {a : F} (ha : a ≠ 0) :
+    let x : Fin 5 → F := fun i => if i = 0 then 1 else if i = 2 then -1 else if i = 3 then -1 else 0
+    wordFib x = zero ∧ wordS x = zero ∧
+      ∀ z, Supp wordRow z → wordFib z = zero → wordS z = zero → wordLR a (add x z) ≠ zero := by
+  intro x
+  have hxF : wordFib x = zero := by funext k; simp [wordFib, x, zero]; grind
+  have hxS : wordS x = zero := by funext k; simp [wordS, x, zero]; grind
+  refine ⟨hxF, hxS, fun z hz hzF hzS => ?_⟩
+  refine no_row_cancels_early_outside_kerW (Fib := wordFib) wordS_additive wordW_additive
+    wordW_vanishes.of_row (ell := wordEll) (pairS := wordPairS) (a := a) (kw := ())
+    rfl rfl (wordToy_relation a) hxS ?_ z hz hzF hzS
+  intro h0; simp [wordW, x] at h0; exact ha (by clear ha; grind)
+
+theorem wordToy_early_fails {a : F} (ha : a ≠ 0) :
+    ¬ KernelReachesEarly wordRow (wordFib : (Fin 5 → F) → Unit → F) wordS (wordLR a) := by
+  have hd : Off (uniform wordPad wordRow) (fun i : Fin 5 => if i = 0 then (1 : F) else 0) := by
+    intro i hi
+    have hi0 : i ≠ 0 := by intro h; subst h; exact absurd hi (by decide)
+    simp only [hi0, ↓reduceIte]
+  refine not_kernelReachesEarly_of_wordClaim wordFib_additive wordS_additive wordW_additive
+    wordW_vanishes wordToy_pads wordToy_rows (ell := wordEll) (pairS := wordPairS)
+    (a := a) (kw := ()) rfl rfl (wordToy_relation a) hd ?_
+  intro h0; simp [wordW] at h0; exact ha (by clear ha; grind)
+
+theorem wordToy_not_masked {a : F} (ha : a ≠ 0) :
+    ¬ Masked (uniform wordPad wordRow) (wordFib : (Fin 5 → F) → Unit → F) wordS (wordLR a) := by
+  have hd : Off (uniform wordPad wordRow) (fun i : Fin 5 => if i = 0 then (1 : F) else 0) := by
+    intro i hi
+    have hi0 : i ≠ 0 := by intro h; subst h; exact absurd hi (by decide)
+    simp only [hi0, ↓reduceIte]
+  refine not_masked_of_wordClaim wordW_additive wordW_vanishes (ell := wordEll) (pairS := wordPairS)
+    (a := a) (kw := ()) rfl rfl (wordToy_relation a) hd ?_
+  intro h0; simp [wordW] at h0; exact ha (by clear ha; grind)
+
+end WordToy
+
+/-- Concrete `GF(4)` (`a = G4.w ≠ 0`) instance of `two_tables_one_view_ker`: equal public word-claim
+answers share a linear view under uniform-word translation. -/
+theorem gf4_wordToy_two_tables_one_view_ker (t t' : Fin 5 → G4) (hW : wordW t = wordW t') :
+    ∃ t'', (∀ i, uniform wordPad wordRow i = false → t'' i = t' i) ∧
+      wordFib t'' = wordFib t ∧ wordS t'' = wordS t ∧
+      wordLR G4.w t'' = wordLR G4.w t ∧ wordW t'' = wordW t :=
+  two_tables_one_view_ker (by decide) wordFib_additive wordS_additive (wordLR_additive G4.w)
+    wordW_additive wordW_vanishes wordToy_pads wordToy_rows (wordToy_earlyKer G4.w) t t' hW
+
+/-- Concrete `GF(4)` non-vacuity check on `ker wordW`. -/
+theorem gf4_wordToy_nontrivial_ker_diff :
+    let d : Fin 5 → G4 := fun i => if i = 1 then 1 else 0
+    Off (uniform wordPad wordRow) d ∧ wordW d = zero ∧
+      wordFib d ≠ zero ∧ wordS d ≠ zero ∧ wordLR G4.w d ≠ zero ∧
+      ∃ u, Supp (uniform wordPad wordRow) u ∧
+        wordFib (add d u) = zero ∧ wordS (add d u) = zero ∧ wordLR G4.w (add d u) = zero :=
+  wordToy_nontrivial_ker_diff (by decide) G4.w
+
+/-- Concrete `GF(4)` negative teeth: when `W(d) ≠ 0` and `a = G4.w ≠ 0`, no uniform-row kernel
+correction cancels `wordLR`, and unrestricted `KernelReachesEarly` and `Masked` both fail. -/
+theorem gf4_wordToy_no_row_cancels :
+    let x : Fin 5 → G4 := fun i => if i = 0 then 1 else if i = 2 then -1 else if i = 3 then -1 else 0
+    wordFib x = zero ∧ wordS x = zero ∧
+      ∀ z, Supp wordRow z → wordFib z = zero → wordS z = zero → wordLR G4.w (add x z) ≠ zero :=
+  wordToy_no_row_cancels (by decide : G4.w ≠ 0)
+
+theorem gf4_wordToy_early_fails :
+    ¬ KernelReachesEarly wordRow (wordFib : (Fin 5 → G4) → Unit → G4) wordS (wordLR G4.w) :=
+  wordToy_early_fails (by decide : G4.w ≠ 0)
+
+theorem gf4_wordToy_not_masked :
+    ¬ Masked (uniform wordPad wordRow) (wordFib : (Fin 5 → G4) → Unit → G4) wordS (wordLR G4.w) :=
+  wordToy_not_masked (by decide : G4.w ≠ 0)
+
+/-- Concrete `GF(2)` (`BitVec 1`, `a = 1`) positive and negative instances. -/
+theorem gf2_wordToy_two_tables_one_view_ker (t t' : Fin 5 → BitVec 1) (hW : wordW t = wordW t') :
+    ∃ t'', (∀ i, uniform wordPad wordRow i = false → t'' i = t' i) ∧
+      wordFib t'' = wordFib t ∧ wordS t'' = wordS t ∧
+      wordLR 1 t'' = wordLR 1 t ∧ wordW t'' = wordW t :=
+  two_tables_one_view_ker (by decide) wordFib_additive wordS_additive (wordLR_additive 1)
+    wordW_additive wordW_vanishes wordToy_pads wordToy_rows (wordToy_earlyKer 1) t t' hW
+
+theorem gf2_wordToy_not_masked :
+    ¬ Masked (uniform wordPad wordRow) (wordFib : (Fin 5 → BitVec 1) → Unit → BitVec 1)
+      wordS (wordLR 1) :=
+  wordToy_not_masked (by decide : (1 : BitVec 1) ≠ 0)
+
 #assert_std_axioms G4.instCommRing
 #assert_std_axioms add_zero_zero
 #assert_std_axioms Additive.map_zero
@@ -1290,5 +1857,53 @@ theorem shiftBy_needs_char_two :
 #assert_std_axioms gf4_six_plain_not_rowsReach
 #assert_std_axioms gf4_six_plain_not_reaches
 #assert_std_axioms shiftBy_needs_char_two
+#assert_std_axioms supp_unifPart
+#assert_std_axioms add_dataPart_unifPart
+#assert_std_axioms supp_uniform_of_pad
+#assert_std_axioms supp_uniform_of_row
+#assert_std_axioms vanishesOn_quiet
+#assert_std_axioms VanishesOn.of_pad
+#assert_std_axioms VanishesOn.of_row
+#assert_std_axioms VanishesOn.map_add_supp
+#assert_std_axioms VanishesOn.map_dataPart
+#assert_std_axioms VanishesOn.map_shiftBy
+#assert_std_axioms add_self_char_two
+#assert_std_axioms eq_iff_add_eq_zero_char_two
+#assert_std_axioms kernelReachesEarlyKer_quiet_iff
+#assert_std_axioms maskedKer_quiet_iff
+#assert_std_axioms maskedKer_of_three
+#assert_std_axioms one_translation_per_data_ker
+#assert_std_axioms pickKer_congr
+#assert_std_axioms maskKer_spec
+#assert_std_axioms maskKer_of_data_sum
+#assert_std_axioms shiftKer_data
+#assert_std_axioms shiftKer_unif
+#assert_std_axioms shiftKer_view
+#assert_std_axioms shiftKer_shiftKer
+#assert_std_axioms two_tables_one_view_ker
+#assert_std_axioms no_row_cancels_early_outside_kerW
+#assert_std_axioms not_kernelReachesEarly_of_wordClaim
+#assert_std_axioms not_masked_of_wordClaim
+#assert_std_axioms wordW_additive
+#assert_std_axioms wordFib_additive
+#assert_std_axioms wordS_additive
+#assert_std_axioms wordLR_additive
+#assert_std_axioms wordW_vanishes
+#assert_std_axioms wordToy_relation
+#assert_std_axioms wordToy_pads
+#assert_std_axioms wordToy_rows
+#assert_std_axioms wordToy_earlyKer
+#assert_std_axioms wordToy_maskedKer
+#assert_std_axioms wordToy_nontrivial_ker_diff
+#assert_std_axioms wordToy_no_row_cancels
+#assert_std_axioms wordToy_early_fails
+#assert_std_axioms wordToy_not_masked
+#assert_std_axioms gf4_wordToy_two_tables_one_view_ker
+#assert_std_axioms gf4_wordToy_nontrivial_ker_diff
+#assert_std_axioms gf4_wordToy_no_row_cancels
+#assert_std_axioms gf4_wordToy_early_fails
+#assert_std_axioms gf4_wordToy_not_masked
+#assert_std_axioms gf2_wordToy_two_tables_one_view_ker
+#assert_std_axioms gf2_wordToy_not_masked
 
 end Dsig.Crypto.OpeningMask
