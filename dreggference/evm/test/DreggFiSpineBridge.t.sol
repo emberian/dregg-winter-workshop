@@ -137,8 +137,9 @@ contract DreggFiSpineBridgeTest is DreggFiLeanFixture {
     }
 
     function _assertTip() internal {
+        uint128 bond = bridge.requiredTipBond(tip.payoutsTotal);
         vm.prank(ASSERTER);
-        bridge.assertSpineTip{value: bridge.requiredTipBond(tip.payoutsTotal)}(tip);
+        bridge.assertSpineTip{value: bond}(tip);
     }
 
     function _challenge(uint8 kind, uint16 lane) internal {

@@ -6,12 +6,12 @@ import Dsig.Tactics.StdAxioms
 # `$DREGG` Bond Vaults, Payment/Slash Split Conservation & Sybil-Capped Reputation
 
 Models `crates/dreggference-wire/src/protocol.rs` and `crates/dreggference-program/src/processor.rs`:
-1. Exact wire lengths for `ProtocolConfig` (`174 B`) and `OperatorBond` (`148 B`).
+1. Exact wire lengths for `ProtocolConfig` (`174 B`), `OperatorBond` (`168 B`), and `ModelRecord` (`206 B`).
 2. Universal `u64` conservation for `compute_payment_split`, the split of every `DRGTAB01`
    escrow claim payout (`100%` worker / `0%` treasury in `$DREGG`, `85/15` in SOL/SPL, net of
-   model royalty), and `50/50` `compute_slash_split`.
-3. `active_challenges > 0` withdrawal blocking and advancing-slot unbonding non-evasion across
-   arbitrary multi-step traces.
+   model royalty), and `10/90` `compute_slash_split` (`SLASH_FINDER_BPS = 1000`, rejecting `slash_bps = 0`).
+3. `active_challenges > 0 ∨ active_disputes > 0` withdrawal blocking and advancing-slot unbonding
+   non-evasion across arbitrary multi-step traces.
 4. Sybil-capped reputation weight monotonicity (`min(bond, cap) * isqrt(min(epochs, maxClean) + 1)`)
    and `4x` cap, plus re-bond clean-epoch reset.
 5. The no-wash law: credit attached to settled tab volume, capped by the fee the protocol
@@ -61,12 +61,15 @@ structure OperatorBond where
   vault : Digest32
   bondedAmount : UInt64
   unbondingAmount : UInt64
+  unbondRequestedSlot : UInt64
   unbondReadySlot : UInt64
   withdrawLockedUntilSlot : UInt64
   epochsClean : UInt64
   reputationWeight : BitVec 128
   slashedCount : UInt32
   activeChallenges : UInt32
+  activeDisputes : UInt32
+  totalSlashed : UInt64
   autoCompound : UInt8
   active : UInt8
   bump : UInt8
@@ -77,17 +80,19 @@ structure OperatorBond where
 def encodeOperatorBond (disc : Vector UInt8 8) (b : OperatorBond) : List UInt8 :=
   disc.toList ++ b.operator.toList ++ b.vault.toList ++
   leBytes b.bondedAmount.toNat 8 ++ leBytes b.unbondingAmount.toNat 8 ++
-  leBytes b.unbondReadySlot.toNat 8 ++ leBytes b.withdrawLockedUntilSlot.toNat 8 ++
-  leBytes b.epochsClean.toNat 8 ++ leBytes b.reputationWeight.toNat 16 ++
-  leBytes b.slashedCount.toNat 4 ++ leBytes b.activeChallenges.toNat 4 ++
+  leBytes b.unbondRequestedSlot.toNat 8 ++ leBytes b.unbondReadySlot.toNat 8 ++
+  leBytes b.withdrawLockedUntilSlot.toNat 8 ++ leBytes b.epochsClean.toNat 8 ++
+  leBytes b.reputationWeight.toNat 16 ++ leBytes b.slashedCount.toNat 4 ++
+  leBytes b.activeChallenges.toNat 4 ++ leBytes b.activeDisputes.toNat 4 ++
+  leBytes b.totalSlashed.toNat 8 ++
   [b.autoCompound, b.active, b.bump, b.vaultBump] ++ leBytes b.lastCleanEpoch.toNat 8
 
 theorem operatorBond_encoded_length (disc : Vector UInt8 8) (b : OperatorBond) :
-    (encodeOperatorBond disc b).length = 148 := by
+    (encodeOperatorBond disc b).length = 168 := by
   simp [encodeOperatorBond, leBytes_length]
 
 /-- On-chain `DRGMODL2` `ModelRecord` supporting both 1-layer (`numLayers = 1`) and
-    multi-matrix LLM `ModelManifest` (`numLayers in 2..=512`) under a single PDA (`136 B`). -/
+    multi-matrix LLM `ModelManifest` (`numLayers in 2..=512`) under a single PDA (`206 B`). -/
 structure ModelRecord where
   modelId : UInt64
   registrar : Digest32
@@ -101,6 +106,11 @@ structure ModelRecord where
   creatorRoyaltyPubkey : Digest32
   royaltyBps : UInt16
   bump : UInt8
+  wMatRoot : Digest32
+  hMatRoot : Digest32
+  caseALen : UInt32
+  scaleMode : UInt8
+  scaleShiftS : UInt8
   deriving DecidableEq
 
 def encodeModelRecord (disc : Vector UInt8 8) (m : ModelRecord) : List UInt8 :=
@@ -108,13 +118,15 @@ def encodeModelRecord (disc : Vector UInt8 8) (m : ModelRecord) : List UInt8 :=
   m.ptq1MerkleRoot.toList ++ leBytes m.dimM.toNat 4 ++ leBytes m.dimK.toNat 4 ++
   leBytes m.dimN.toNat 4 ++ leBytes m.dimR.toNat 4 ++ leBytes m.numLayers.toNat 4 ++
   [m.blockAdmissibleFlag] ++ m.creatorRoyaltyPubkey.toList ++
-  leBytes m.royaltyBps.toNat 2 ++ [m.bump]
+  leBytes m.royaltyBps.toNat 2 ++ [m.bump] ++
+  m.wMatRoot.toList ++ m.hMatRoot.toList ++ leBytes m.caseALen.toNat 4 ++
+  [m.scaleMode, m.scaleShiftS]
 
 theorem modelRecord_encoded_length (disc : Vector UInt8 8) (m : ModelRecord) :
-    (encodeModelRecord disc m).length = 136 := by
+    (encodeModelRecord disc m).length = 206 := by
   simp [encodeModelRecord, leBytes_length]
 
-/-! ## 2. Exact Payment Split & `50/50` Slash Conservation -/
+/-! ## 2. Exact Payment Split & `10/90` Slash Conservation (`SLASH_FINDER_BPS = 1000`) -/
 
 /-- `PaymentSplit` of `protocol.rs`: the three payees of one escrow claim payout. -/
 
@@ -170,37 +182,49 @@ structure SlashSplit where
   treasuryCut : Nat
   deriving DecidableEq, Repr
 
-def computeSlashSplit (bpsDenom totalAtRisk slashBps : Nat) : SlashSplit :=
-  let slashTotal := (totalAtRisk * slashBps) / bpsDenom
-  let bounty := slashTotal / 2
-  { slashTotal := slashTotal
-    challengerBounty := bounty
-    treasuryCut := slashTotal - bounty }
+def computeSlashSplit (bpsDenom finderBps totalAtRisk slashBps : Nat) : Option SlashSplit :=
+  if bpsDenom = 0 ∨ slashBps = 0 ∨ bpsDenom < slashBps ∨ bpsDenom < finderBps then none
+  else
+    let slashTotal := (totalAtRisk * slashBps) / bpsDenom
+    let bounty := (slashTotal * finderBps) / bpsDenom
+    some {
+      slashTotal := slashTotal
+      challengerBounty := bounty
+      treasuryCut := slashTotal - bounty }
+
+theorem slash_split_rejects_zero_bps (bpsDenom finderBps totalAtRisk : Nat) :
+    computeSlashSplit bpsDenom finderBps totalAtRisk 0 = none := by
+  simp [computeSlashSplit]
 
 theorem slash_split_conserves_bond
-    {bpsDenom totalAtRisk slashBps : Nat}
-    (hDenom : 0 < bpsDenom) (hBps : slashBps ≤ bpsDenom) :
-    let s := computeSlashSplit bpsDenom totalAtRisk slashBps
-    s.challengerBounty + s.treasuryCut = s.slashTotal ∧ s.slashTotal ≤ totalAtRisk := by
-  dsimp only [computeSlashSplit]
-  have hLe : (totalAtRisk * slashBps) / bpsDenom ≤ totalAtRisk :=
-    mul_div_le_of_le hDenom hBps
-  have hHalf : ((totalAtRisk * slashBps) / bpsDenom) / 2 ≤ (totalAtRisk * slashBps) / bpsDenom :=
-    Nat.div_le_self _ 2
-  omega
+    {bpsDenom finderBps totalAtRisk slashBps : Nat}
+    (hDenom : 0 < bpsDenom) (hPos : 0 < slashBps)
+    (hBps : slashBps ≤ bpsDenom) (hFinder : finderBps ≤ bpsDenom) :
+    ∃ s, computeSlashSplit bpsDenom finderBps totalAtRisk slashBps = some s ∧
+      s.challengerBounty + s.treasuryCut = s.slashTotal ∧ s.slashTotal ≤ totalAtRisk := by
+  have hCond : ¬ (bpsDenom = 0 ∨ slashBps = 0 ∨ bpsDenom < slashBps ∨ bpsDenom < finderBps) := by omega
+  let slashTotal := (totalAtRisk * slashBps) / bpsDenom
+  let bounty := (slashTotal * finderBps) / bpsDenom
+  let s : SlashSplit := { slashTotal := slashTotal, challengerBounty := bounty, treasuryCut := slashTotal - bounty }
+  have hLe : slashTotal ≤ totalAtRisk := mul_div_le_of_le hDenom hBps
+  have hB : bounty ≤ slashTotal := mul_div_le_of_le hDenom hFinder
+  refine ⟨s, ?_, ?_, hLe⟩
+  · simp [computeSlashSplit, hCond, s, slashTotal, bounty]
+  · dsimp only [s]; omega
 
-/-! ## 3. Challenge Locks & Advancing-Slot Unbond Non-Evasion -/
+/-! ## 3. Dispute & Challenge Locks & Advancing-Slot Unbond Non-Evasion -/
 
 def mayWithdrawBond (b : OperatorBond) (slot : UInt64) : Bool :=
   (b.unbondingAmount != 0) &&
   (b.activeChallenges == 0) &&
+  (b.activeDisputes == 0) &&
   (slot ≥ b.unbondReadySlot) &&
   (slot ≥ b.withdrawLockedUntilSlot)
 
 def lockBondForDispute (b : OperatorBond) (deadline : UInt64) : Option OperatorBond :=
-  if b.activeChallenges == 0xffffffff then none
+  if b.activeDisputes == 0xffffffff then none
   else some { b with
-    activeChallenges := b.activeChallenges + 1
+    activeDisputes := b.activeDisputes + 1
     withdrawLockedUntilSlot := max b.withdrawLockedUntilSlot deadline }
 
 theorem dispute_lock_blocks_withdrawal (b b' : OperatorBond) (deadline slot : UInt64)
@@ -212,13 +236,13 @@ theorem dispute_lock_blocks_withdrawal (b b' : OperatorBond) (deadline slot : UI
   · next hNotMax =>
     cases hLock
     unfold mayWithdrawBond
-    have hNe : b.activeChallenges ≠ 0xffffffff := by
+    have hNe : b.activeDisputes ≠ 0xffffffff := by
       intro hEq
       apply hNotMax
       rw [hEq]
       rfl
-    have hPos : b.activeChallenges + 1 ≠ 0 := uint32_add_one_ne_zero hNe
-    have hBeq : (b.activeChallenges + 1 == 0) = false := beq_false_of_ne hPos
+    have hPos : b.activeDisputes + 1 ≠ 0 := uint32_add_one_ne_zero hNe
+    have hBeq : (b.activeDisputes + 1 == 0) = false := beq_false_of_ne hPos
     simp [hBeq]
 
 /-- Multi-step advancing-slot vault state for proving unbonding cannot evade slashing. -/
@@ -389,6 +413,7 @@ theorem reputation_weight_capped_by_sqrt
 def deployedBpsDenom : Nat := 10000
 def deployedTreasuryBps : Nat := 1500
 def deployedSlashBps : Nat := 5000
+def deployedSlashFinderBps : Nat := 1000
 def deployedMaxRoyaltyBps : Nat := 2500
 def deployedMaxCleanEpochs : Nat := 15
 def deployedMaxBondCap : Nat := 100000000000
@@ -400,9 +425,20 @@ theorem deployed_payment_split_conserves (amount : Nat) (isDregg : Bool) (royalt
   payment_split_conserves_total isDregg (by decide) (by unfold deployedMaxRoyaltyBps deployedBpsDenom at *; omega) (by decide)
 
 theorem deployed_slash_conserves (totalAtRisk : Nat) :
-    let s := computeSlashSplit deployedBpsDenom totalAtRisk deployedSlashBps
-    s.challengerBounty + s.treasuryCut = s.slashTotal ∧ s.slashTotal ≤ totalAtRisk :=
-  slash_split_conserves_bond (by decide) (by decide)
+    ∃ s, computeSlashSplit deployedBpsDenom deployedSlashFinderBps totalAtRisk deployedSlashBps = some s ∧
+      s.challengerBounty + s.treasuryCut = s.slashTotal ∧
+      s.slashTotal ≤ totalAtRisk ∧
+      s.challengerBounty * 9 ≤ s.treasuryCut := by
+  obtain ⟨s, hEq, hSum, hLe⟩ := slash_split_conserves_bond
+    (bpsDenom := deployedBpsDenom) (finderBps := deployedSlashFinderBps)
+    (totalAtRisk := totalAtRisk) (slashBps := deployedSlashBps)
+    (by decide) (by decide) (by decide) (by decide)
+  refine ⟨s, hEq, hSum, hLe, ?_⟩
+  have hB : s.challengerBounty = (s.slashTotal * 1000) / 10000 := by
+    unfold computeSlashSplit deployedBpsDenom deployedSlashFinderBps deployedSlashBps at hEq
+    simp only [Nat.reduceEqDiff, Nat.reduceLT, or_self, ↓reduceIte, Option.some.injEq] at hEq
+    subst hEq; rfl
+  omega
 
 theorem deployed_reputation_capped_4x (bond epochs : Nat) :
     reputationWeight deployedMaxBondCap deployedMaxCleanEpochs bond epochs ≤
@@ -503,8 +539,9 @@ theorem deployed_self_deal_nonpositive_roi (amount royalty reward txFee compute 
 
 Models `crates/dreggference-wire/src/{pool5.rs, coreceipt_flash.rs}` and
 `crates/dreggference-program/src/coreceipt_flash.rs`:
-1. Exact packed wire lengths for `Pool5State` (`10,032 B ≤ 10,240 B`), `Pool5AssetVault`
-   (`DRGPVLT5`, `104 B`), and `FlashFillLock` (`DRGFLSH1`, `320 B`).
+1. Exact packed wire lengths for `Pool5State` (`10,096 B ≤ 10,240 B`, with 7 32-byte digests
+   including `payword_vk_digest` and `joinsplit_vk_digest`), `Pool5AssetVault` (`DRGPVLT5`, `104 B`),
+   and blinded `FlashFillLock` (`DRGFLSH1`, `304 B`).
 2. Per-asset multi-asset vault solvency (`pool5_vault_solvency_preserved`):
    `liability_after ≤ actual_vault_balance_after` and `liability + totalOutflow = totalInflow`
    preserved across arbitrary sequences of deposits, `2-in / 3-out` private spends/withdrawals,
@@ -519,13 +556,21 @@ Models `crates/dreggference-wire/src/{pool5.rs, coreceipt_flash.rs}` and
 5. Negative falsifiability teeth: over-withdrawal rejection, partial-fill underpayment abort
    (e.g. delivering `499 < 500`), overfill rejection, and unpaired `FLASH_BEGIN` trap. -/
 
-/-- Exact wire sizes of `Pool5State` (`10,032 B ≤ 10,240 B`), `Pool5AssetVault` (`104 B`), and
+/-- Packed field-size sum of `Pool5State` matching `dreggference-wire/src/pool5.rs::pool5_off`
+    (`disc` + 7 32B digests [`pool_id`, `cluster_genesis`, `verifier_program`, `spend_vk_digest`,
+    `coreceipt_fill_vk_digest`, `payword_vk_digest`, `joinsplit_vk_digest`] + `depth`/`bump`/
+    `min_security_tier`/`reserved` + `next_leaf_index` + `frontier` + `recent_roots` +
+    `checkpoint_roots` = `10,096 B`; `10,064 B` before opcode-103 `joinsplit_vk_digest`). -/
+def pool5StatePackedLen : Nat :=
+  8 + 32 * 7 + 1 + 1 + 1 + 1 + 4 + 12 * 96 + 208 * 32 + 64 * 32
+
+/-- Exact wire sizes of `Pool5State` (`10,096 B ≤ 10,240 B`), `Pool5AssetVault` (`104 B`), and
     blinded `FlashFillLock` (`304 B`, no cleartext `proceeds_salt`), matching
     `dreggference-wire/src/{pool5.rs, coreceipt_flash.rs}`. -/
 theorem pool5_wire_lengths_exact :
-    (8 + 32 * 5 + 1 + 1 + 2 + 4 + 12 * 96 + 208 * 32 + 64 * 32 = 10032 ∧ 10032 ≤ 10240) ∧
+    (pool5StatePackedLen = 10096 ∧ pool5StatePackedLen ≤ 10240) ∧
     (8 + 32 + 32 + 8 + 8 + 8 + 1 + 1 + 1 + 5 = 104) ∧
-    (8 + 32 * 5 + 8 * 4 + 32 + 32 + 32 + 1 + 7 = 304) := by
+    (8 + 32 * 5 + 8 * 4 + 32 * 3 + 1 + 7 = 304) := by
   decide
 
 /-- Per-asset `DRGPVLT5` vault accounting paired with actual token/SOL balance above rent-exempt floor. -/
@@ -1104,24 +1149,44 @@ theorem tooth_unpaired_flash_begin_aborts_tx (st : Pool5System) (lock : FlashLoc
   (flash_lock_atomicity_no_unsettled_exit st [.flashBegin lock]).1 lock 0 rfl (by
     simp [hasMatchingSettleAfter])
 
-/-! ## 8. Merkle-Leaf + Spent-Nullifier `Pool5ModelState` & 1-Note-1-Nullifier Law (`opcodes 97..=101`)
+/-! ## 8. Merkle-Leaf + Spent-Nullifier `Pool5ModelState` & 1-Note-1-Nullifier Law (`opcodes 97..=102`)
 
-Closes the model gap where vault-liability accounting alone omitted leaf membership and nullifier
-uniqueness across `SPEND_POOL5_PRIVATE` (98), `FLASH_BEGIN/SETTLE_CORECEIPT_FILL` (99/100), and
-`CANCEL_OR_RECLAIM_CORECEIPT` (101). Every inserted leaf `(idx, note)` maps to one canonical
-nullifier `nfOf idx note`, standard circuits strictly accept `isStandard = true` (`app_tag == 0`),
-and typed `CoReceipt` circuits strictly accept `isStandard = false` (`app_tag ≠ 0`), proving that
-each inserted leaf can reduce `unspentNoteSum` at most once across all opcodes `98..=101`. -/
+Models leaf membership and circuit-keyed nullifier uniqueness across `SPEND_POOL5_PRIVATE` (98),
+`FLASH_BEGIN/SETTLE_CORECEIPT_FILL` (99/100), `CANCEL_OR_RECLAIM_CORECEIPT` (101), and
+`SETTLE_POOL5_PAYWORD` (102). Nullifiers are keyed by spending circuit (`KeyKind`: `skSpend`,
+`coreceiptFillKey`, `paywordKey`), each `NoteKind` (`standard`, `coreceipt`, `payword`) is accepted
+exclusively by its matching circuit family, and exact `unspentNoteSum` reduction holds up to an
+explicit finite-tree `TraceCollision` witness (zero uninhabited global injectivity assumptions). -/
+
+/-- Typed `DRGPOOL5` note domain (`app_tag` dispatch across opcodes `98..=102`). -/
+inductive NoteKind where
+  | standard
+  | coreceipt
+  | payword
+  deriving DecidableEq
+
+/-- Spending-circuit key family deriving `pool5_nullifier(key, cm, leaf_idx, scope)`. -/
+inductive KeyKind where
+  | skSpend
+  | coreceiptFillKey
+  | paywordKey
+  deriving DecidableEq
+
+/-- Each note kind admits exactly one spending-key family under strict `app_tag` type isolation. -/
+def NoteKind.keyKind : NoteKind → KeyKind
+  | .standard => .skSpend
+  | .coreceipt => .coreceiptFillKey
+  | .payword => .paywordKey
 
 /-- Shielded `DRGPOOL5` note entry stored at a leaf slot of `Pool5ModelState.tree`. -/
 structure Note5 where
   asset : Digest32
   amount : Nat
-  isStandard : Bool
+  kind : NoteKind
   saltTag : Digest32
   deriving DecidableEq
 
-/-- Full Merkle-leaf + spent-nullifier model state of `DRGPOOL5` (`opcodes 97..=101`). -/
+/-- Full Merkle-leaf + spent-nullifier model state of `DRGPOOL5` (`opcodes 97..=102`). -/
 structure Pool5ModelState where
   tree : List Note5
   spent : List Digest32
@@ -1132,36 +1197,47 @@ def Pool5ModelState.empty : Pool5ModelState where
   spent := []
   liability := fun _ => 0
 
-/-- Canonical 1-Note-1-Nullifier oracle: assigns each `(leafIdx, note)` its unique nullifier digest. -/
-abbrev Note5NullifierFn := Nat → Note5 → Digest32
+/-- Circuit-keyed nullifier function `pool5_nullifier(keyKind, leafIdx, note)`. -/
+abbrev Note5NullifierFn := KeyKind → Nat → Note5 → Digest32
 
-/-- Sum of `amount` over all unspent leaves of `asset` in `tree` (`nfOf idx note ∉ spent`). -/
+/-- Canonical nullifier of leaf `(idx, note)` under its unique admissible spending circuit. -/
+def canonicalNf (nfOf : Note5NullifierFn) (idx : Nat) (n : Note5) : Digest32 :=
+  nfOf n.kind.keyKind idx n
+
+/-- Explicit finite-trace hash collision witness: two distinct leaves in `tree` map to the same
+    canonical nullifier digest (replaces any uninhabited global injectivity assumption). -/
+def TraceCollision (nfOf : Note5NullifierFn) (tree : List Note5) : Prop :=
+  ∃ i j n1 n2, i ≠ j ∧ tree[i]? = some n1 ∧ tree[j]? = some n2 ∧
+    canonicalNf nfOf i n1 = canonicalNf nfOf j n2
+
+/-- Sum of `amount` over all unspent leaves of `asset` in `tree` (`canonicalNf nfOf idx note ∉ spent`). -/
 def unspentSumFrom (nfOf : Note5NullifierFn) (spent : List Digest32) (asset : Digest32) :
     Nat → List Note5 → Nat
   | _, [] => 0
   | idx, n :: rest =>
-      (if n.asset = asset ∧ nfOf idx n ∉ spent then n.amount else 0) +
+      (if n.asset = asset ∧ canonicalNf nfOf idx n ∉ spent then n.amount else 0) +
         unspentSumFrom nfOf spent asset (idx + 1) rest
 
 /-- Total unspent shielded value of `asset` across every inserted leaf of `st.tree`. -/
 def unspentNoteSum (nfOf : Note5NullifierFn) (st : Pool5ModelState) (asset : Digest32) : Nat :=
   unspentSumFrom nfOf st.spent asset 0 st.tree
 
-/-- All `DRGPOOL5` leaf-consuming and leaf-inserting actions (`opcodes 97..=101`). -/
+/-- All `DRGPOOL5` leaf-consuming and leaf-inserting actions (`opcodes 97..=102`). -/
 inductive Pool5ModelAction where
   /-- Opcode `97` (`DEPOSIT_POOL5_NOTE`): credit `note.amount` and append `note`. -/
   | deposit (note : Note5)
-  /-- Opcode `98` (`SPEND_POOL5_PRIVATE`): consume one standard note (`isStandard = true`),
+  /-- Opcode `98` (`SPEND_POOL5_PRIVATE`): consume one `.standard` note under `.skSpend`,
       emit shielded outputs (all same asset) + `pubOut`. -/
   | spendStandard (leafIdx : Nat) (outs : List Note5) (pubOut : Nat)
-  /-- Opcodes `99 + 100` (`FLASH_BEGIN` + `FLASH_SETTLE`): consume one typed `ShieldedCoReceipt`
-      note (`isStandard = false`), emit `BuyProceedsNote` (`buyMint`, `buyDelivered`) and optional
-      `RemainderCoReceiptNote` (`sellMint`, `remAfter = note.amount - sold`). -/
+  /-- Opcodes `99 + 100` (`FLASH_BEGIN` + `FLASH_SETTLE`): consume one `.coreceipt` note under
+      `.coreceiptFillKey`, emit `BuyProceedsNote` and optional `RemainderCoReceiptNote`. -/
   | coreceiptFlashFill (leafIdx : Nat) (sold : Nat) (buyNote : Note5) (remNote : Option Note5)
-  /-- Opcode `101` (`CANCEL_OR_RECLAIM_CORECEIPT`): consume one typed `ShieldedCoReceipt` note
-      (`isStandard = false`) under the **same** canonical `fill_key` nullifier, emitting optional
-      standard `RefundNote` (`remAfter = note.amount - publicOut`) + `publicOut`. -/
+  /-- Opcode `101` (`CANCEL_OR_RECLAIM_CORECEIPT`): consume one `.coreceipt` note under the
+      **same** `.coreceiptFillKey`, emitting optional `.standard` `RefundNote` + `publicOut`. -/
   | coreceiptCancelOrReclaim (leafIdx : Nat) (publicOut : Nat) (refundNote : Option Note5)
+  /-- Opcode `102` (`SETTLE_POOL5_PAYWORD`): consume one `.payword` channel note under
+      `.paywordKey`, emitting optional `.standard` payee proceeds & payer refund notes. -/
+  | paywordSettle (leafIdx : Nat) (payeeNote : Option Note5) (payerRefundNote : Option Note5)
 
 def Pool5ModelState.setLiability (st : Pool5ModelState) (m : Digest32) (v : Nat) : Pool5ModelState :=
   { st with liability := fun k => if k = m then v else st.liability k }
@@ -1177,17 +1253,17 @@ def optNoteAmt : Option Note5 → Nat
 
 def optRemOk (sellAsset : Digest32) : Option Note5 → Bool
   | none => true
-  | some r => decide (r.asset = sellAsset) && !r.isStandard && decide (0 < r.amount)
+  | some r => decide (r.asset = sellAsset) && decide (r.kind = .coreceipt) && decide (0 < r.amount)
 
 def optRefOk (sellAsset : Digest32) : Option Note5 → Bool
   | none => true
-  | some r => decide (r.asset = sellAsset) && r.isStandard && decide (0 < r.amount)
+  | some r => decide (r.asset = sellAsset) && decide (r.kind = .standard) && decide (0 < r.amount)
 
 def optNoteList : Option Note5 → List Note5
   | none => []
   | some r => [r]
 
-/-- Step `Pool5ModelState` by one opcode in `97..=101` (`none` = rejected / aborted on-chain). -/
+/-- Step `Pool5ModelState` by one opcode in `97..=102` (`none` = rejected / aborted on-chain). -/
 def stepPool5Model (nfOf : Note5NullifierFn) (st : Pool5ModelState) :
     Pool5ModelAction → Option Pool5ModelState
   | .deposit note =>
@@ -1202,8 +1278,8 @@ def stepPool5Model (nfOf : Note5NullifierFn) (st : Pool5ModelState) :
       match st.tree[leafIdx]? with
       | none => none
       | some inp =>
-          let nf := nfOf leafIdx inp
-          if inp.isStandard = true ∧
+          let nf := nfOf .skSpend leafIdx inp
+          if inp.kind = .standard ∧
              nf ∉ st.spent ∧
              (∀ o ∈ outs, o.asset = inp.asset) ∧
              notesSumOf inp.asset outs + pubOut = inp.amount ∧
@@ -1219,14 +1295,14 @@ def stepPool5Model (nfOf : Note5NullifierFn) (st : Pool5ModelState) :
       match st.tree[leafIdx]? with
       | none => none
       | some inp =>
-          let nf := nfOf leafIdx inp
-          if inp.isStandard = false ∧
+          let nf := nfOf .coreceiptFillKey leafIdx inp
+          if inp.kind = .coreceipt ∧
              nf ∉ st.spent ∧
              0 < sold ∧
              sold + optNoteAmt remNote = inp.amount ∧
              optRemOk inp.asset remNote = true ∧
              buyNote.asset ≠ inp.asset ∧
-             buyNote.isStandard = true ∧
+             buyNote.kind = .standard ∧
              0 < buyNote.amount ∧
              sold ≤ st.liability inp.asset then
             some {
@@ -1242,8 +1318,8 @@ def stepPool5Model (nfOf : Note5NullifierFn) (st : Pool5ModelState) :
       match st.tree[leafIdx]? with
       | none => none
       | some inp =>
-          let nf := nfOf leafIdx inp
-          if inp.isStandard = false ∧
+          let nf := nfOf .coreceiptFillKey leafIdx inp
+          if inp.kind = .coreceipt ∧
              nf ∉ st.spent ∧
              publicOut + optNoteAmt refundNote = inp.amount ∧
              optRefOk inp.asset refundNote = true ∧
@@ -1255,13 +1331,30 @@ def stepPool5Model (nfOf : Note5NullifierFn) (st : Pool5ModelState) :
                 if m = inp.asset then st.liability m - publicOut else st.liability m
             }
           else none
+  | .paywordSettle leafIdx payeeNote payerRefundNote =>
+      match st.tree[leafIdx]? with
+      | none => none
+      | some inp =>
+          let nf := nfOf .paywordKey leafIdx inp
+          if inp.kind = .payword ∧
+             nf ∉ st.spent ∧
+             optNoteAmt payeeNote + optNoteAmt payerRefundNote = inp.amount ∧
+             optRefOk inp.asset payeeNote = true ∧
+             optRefOk inp.asset payerRefundNote = true then
+            some {
+              tree := st.tree ++ optNoteList payeeNote ++ optNoteList payerRefundNote
+              spent := nf :: st.spent
+              liability := st.liability
+            }
+          else none
 
-/-- The leaf index targeted by a leaf-consuming action (`opcodes 98..=101`). -/
+/-- The leaf index targeted by a leaf-consuming action (`opcodes 98..=102`). -/
 def Pool5ModelAction.consumedLeaf? : Pool5ModelAction → Option Nat
   | .deposit _ => none
   | .spendStandard idx _ _ => some idx
   | .coreceiptFlashFill idx _ _ _ => some idx
   | .coreceiptCancelOrReclaim idx _ _ => some idx
+  | .paywordSettle idx _ _ => some idx
 
 /-- Multi-step execution trace over `Pool5ModelState` (skipping rejected actions as atomic reverts). -/
 def runPool5Model (nfOf : Note5NullifierFn) : Pool5ModelState → List Pool5ModelAction → Pool5ModelState
@@ -1283,31 +1376,47 @@ private theorem unspentSumFrom_append (nfOf : Note5NullifierFn) (spent : List Di
       omega
 
 private theorem unspentSumFrom_cons_spent (nfOf : Note5NullifierFn)
-    (hInj : ∀ i1 n1 i2 n2, nfOf i1 n1 = nfOf i2 n2 → i1 = i2 ∧ n1 = n2)
     (spent : List Digest32) (asset : Digest32) (targetIdx : Nat) (targetNote : Note5)
-    (hFresh : nfOf targetIdx targetNote ∉ spent) :
+    (hFresh : canonicalNf nfOf targetIdx targetNote ∉ spent) :
     ∀ (base : Nat) (xs : List Note5),
-      unspentSumFrom nfOf (nfOf targetIdx targetNote :: spent) asset base xs +
+      (∀ k n, base + k ≠ targetIdx → xs[k]? = some n →
+        canonicalNf nfOf (base + k) n ≠ canonicalNf nfOf targetIdx targetNote) →
+      (base ≤ targetIdx → targetIdx - base < xs.length → xs[targetIdx - base]? = some targetNote) →
+      unspentSumFrom nfOf (canonicalNf nfOf targetIdx targetNote :: spent) asset base xs +
         (if base ≤ targetIdx ∧ xs[targetIdx - base]? = some targetNote ∧ targetNote.asset = asset
          then targetNote.amount else 0) =
       unspentSumFrom nfOf spent asset base xs
-  | _, [] => by simp [unspentSumFrom]
-  | base, x :: xs => by
-      have ih := unspentSumFrom_cons_spent nfOf hInj spent asset targetIdx targetNote hFresh (base + 1) xs
+  | _, [], _, _ => by simp [unspentSumFrom]
+  | base, x :: xs, hNoCol, hAt => by
+      have hNoColTail : ∀ k n, base + 1 + k ≠ targetIdx → xs[k]? = some n →
+          canonicalNf nfOf (base + 1 + k) n ≠ canonicalNf nfOf targetIdx targetNote := by
+        intro k n hne hget
+        have hstep := hNoCol (k + 1) n (by omega) (by simpa using hget)
+        have hidx : base + (k + 1) = base + 1 + k := by omega
+        rwa [hidx] at hstep
+      have hAtTail : base + 1 ≤ targetIdx → targetIdx - (base + 1) < xs.length →
+          xs[targetIdx - (base + 1)]? = some targetNote := by
+        intro hle hlt
+        have h1 := hAt (by omega) (by simp; omega)
+        have hsub : targetIdx - base = (targetIdx - (base + 1)) + 1 := by omega
+        rw [hsub] at h1
+        simpa using h1
+      have ih := unspentSumFrom_cons_spent nfOf spent asset targetIdx targetNote hFresh
+        (base + 1) xs hNoColTail hAtTail
       simp only [unspentSumFrom]
       by_cases heq : base = targetIdx
       · subst heq
+        have hx : x = targetNote := by
+          have h1 := hAt (Nat.le_refl base) (by simp)
+          simpa using h1
+        subst hx
         have hgt : ¬ (base + 1 ≤ base) := by omega
-        simp only [Nat.le_refl, Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq,
-          true_and, hgt, false_and, ↓reduceIte, Nat.add_zero] at ih ⊢
-        by_cases hnote : x = targetNote
-        · subst hnote
-          simp only [List.mem_cons, not_or, not_true_eq_false, hFresh, not_false_eq_true, and_true]
-          by_cases ha : x.asset = asset <;> simp [ha] <;> omega
-        · have hne : nfOf base x ≠ nfOf base targetNote := fun hc => hnote (hInj _ _ _ _ hc).2
-          simp only [List.mem_cons, hne, false_or, hnote, false_and, ↓reduceIte, Nat.add_zero]
-          omega
-      · have hne : nfOf base x ≠ nfOf targetIdx targetNote := fun hc => heq (hInj _ _ _ _ hc).1
+        simp only [Nat.le_refl, Nat.sub_self, List.getElem?_cons_zero, true_and,
+          hgt, false_and, ↓reduceIte, Nat.add_zero, List.mem_cons, not_or, not_true_eq_false,
+          hFresh, not_false_eq_true, and_true] at ih ⊢
+        by_cases ha : x.asset = asset <;> simp [ha] <;> omega
+      · have hne : canonicalNf nfOf base x ≠ canonicalNf nfOf targetIdx targetNote :=
+          hNoCol 0 x (by omega) (by simp)
         simp only [List.mem_cons, hne, false_or]
         by_cases hlt : base < targetIdx
         · have hle : base ≤ targetIdx := by omega
@@ -1324,13 +1433,14 @@ private theorem stepPool5Model_preserves_tree_prefix {nfOf : Note5NullifierFn}
     {st st' : Pool5ModelState} {a : Pool5ModelAction}
     (hStep : stepPool5Model nfOf st a = some st') :
     (∀ idx, idx < st.tree.length → st'.tree[idx]? = st.tree[idx]?) ∧
-    (∀ nf, nf ∈ st.spent → nf ∈ st'.spent) := by
+    (∀ nf, nf ∈ st.spent → nf ∈ st'.spent) ∧
+    st.tree.length ≤ st'.tree.length := by
   cases a with
   | deposit note =>
     dsimp only [stepPool5Model] at hStep
     split at hStep
     · injection hStep with hEq; subst hEq
-      refine ⟨fun idx hlt => List.getElem?_append_left hlt, fun nf h => h⟩
+      refine ⟨fun idx hlt => List.getElem?_append_left hlt, fun _ h => h, by simp⟩
     · cases hStep
   | spendStandard leafIdx outs pubOut =>
     dsimp only [stepPool5Model] at hStep
@@ -1341,7 +1451,7 @@ private theorem stepPool5Model_preserves_tree_prefix {nfOf : Note5NullifierFn}
       split at hStep
       · injection hStep with hEq; subst hEq
         refine ⟨fun idx hlt => List.getElem?_append_left hlt,
-          fun nf h => List.mem_cons_of_mem _ h⟩
+          fun _ h => List.mem_cons_of_mem _ h, by simp⟩
       · cases hStep
   | coreceiptFlashFill leafIdx sold buyNote remNote =>
     dsimp only [stepPool5Model] at hStep
@@ -1352,7 +1462,7 @@ private theorem stepPool5Model_preserves_tree_prefix {nfOf : Note5NullifierFn}
       split at hStep
       · injection hStep with hEq; subst hEq
         refine ⟨fun idx hlt => List.getElem?_append_left hlt,
-          fun nf h => List.mem_cons_of_mem _ h⟩
+          fun _ h => List.mem_cons_of_mem _ h, by simp⟩
       · cases hStep
   | coreceiptCancelOrReclaim leafIdx publicOut refundNote =>
     dsimp only [stepPool5Model] at hStep
@@ -1363,7 +1473,19 @@ private theorem stepPool5Model_preserves_tree_prefix {nfOf : Note5NullifierFn}
       split at hStep
       · injection hStep with hEq; subst hEq
         refine ⟨fun idx hlt => List.getElem?_append_left hlt,
-          fun nf h => List.mem_cons_of_mem _ h⟩
+          fun _ h => List.mem_cons_of_mem _ h, by simp⟩
+      · cases hStep
+  | paywordSettle leafIdx payeeNote payerRefundNote =>
+    dsimp only [stepPool5Model] at hStep
+    cases hget : st.tree[leafIdx]? with
+    | none => rw [hget] at hStep; cases hStep
+    | some inp =>
+      rw [hget] at hStep; dsimp only at hStep
+      split at hStep
+      · injection hStep with hEq; subst hEq
+        refine ⟨fun idx hlt => ?_, fun _ h => List.mem_cons_of_mem _ h, by simp⟩
+        rw [List.append_assoc]
+        exact List.getElem?_append_left hlt
       · cases hStep
 
 private theorem runPool5Model_preserves_tree_and_spent (nfOf : Note5NullifierFn)
@@ -1383,178 +1505,209 @@ private theorem runPool5Model_preserves_tree_and_spent (nfOf : Note5NullifierFn)
     | some st1 =>
       dsimp only [Option.getD]
       have h1 := stepPool5Model_preserves_tree_prefix hStep
-      have hLen : st.tree.length ≤ st1.tree.length := by
-        cases a with
-        | deposit _ =>
-          dsimp only [stepPool5Model] at hStep; split at hStep
-          · injection hStep with hEq; subst hEq; simp
-          · cases hStep
-        | spendStandard leafIdx outs pubOut =>
-          dsimp only [stepPool5Model] at hStep
-          cases hget : st.tree[leafIdx]? with
-          | none => rw [hget] at hStep; cases hStep
-          | some _ =>
-            rw [hget] at hStep; dsimp only at hStep; split at hStep
-            · injection hStep with hEq; subst hEq; simp
-            · cases hStep
-        | coreceiptFlashFill leafIdx sold buyNote remNote =>
-          dsimp only [stepPool5Model] at hStep
-          cases hget : st.tree[leafIdx]? with
-          | none => rw [hget] at hStep; cases hStep
-          | some _ =>
-            rw [hget] at hStep; dsimp only at hStep; split at hStep
-            · injection hStep with hEq; subst hEq; simp
-            · cases hStep
-        | coreceiptCancelOrReclaim leafIdx publicOut refundNote =>
-          dsimp only [stepPool5Model] at hStep
-          cases hget : st.tree[leafIdx]? with
-          | none => rw [hget] at hStep; cases hStep
-          | some _ =>
-            rw [hget] at hStep; dsimp only at hStep; split at hStep
-            · injection hStep with hEq; subst hEq; simp
-            · cases hStep
       have h2 := ih st1
-      exact ⟨fun idx hlt => (h2.1 idx (Nat.lt_of_lt_of_le hlt hLen)).trans (h1.1 idx hlt),
-        fun nf h => h2.2 nf (h1.2 nf h)⟩
+      exact ⟨fun idx hlt => (h2.1 idx (Nat.lt_of_lt_of_le hlt h1.2.2)).trans (h1.1 idx hlt),
+        fun nf h => h2.2 nf (h1.2.1 nf h)⟩
 
-/-- **1-Note-1-Nullifier Law (`note5_unique_nullifier_per_leaf`):**
-1. **Strict Type Isolation:** Standard spend (`opcode 98`) rejects every typed note
-   (`isStandard = false`), while `CoReceipt` fill (`opcodes 99/100`) and cancel/reclaim
-   (`opcode 101`) reject every standard note (`isStandard = true`).
-2. **At-Most-Once Consumption Across ALL Opcodes `98..=101`:** Once any action `a1` consumes
-   inserted leaf `(idx, note)` (`st.tree[idx]? = some note`), `nfOf idx note` is permanently
-   recorded in `spent`, reducing the pre-existing prefix's `unspentNoteSum` by `note.amount`
-   exactly once; after ANY subsequent trace `mid`, ANY second action `a2` targeting the same
-   leaf index `idx` (across spend, flash-fill, OR cancel/reclaim!) deterministically traps
-   (`stepPool5Model nfOf st2 a2 = none`). -/
-theorem note5_unique_nullifier_per_leaf (nfOf : Note5NullifierFn)
-    (hInj : ∀ i1 n1 i2 n2, nfOf i1 n1 = nfOf i2 n2 → i1 = i2 ∧ n1 = n2) :
-    -- (1) Strict standard vs typed note domain isolation:
+/-- **1-Note-1-Nullifier Law (`note5_unique_nullifier_per_leaf`, `opcodes 98..=102`):**
+1. **Strict Type Isolation Across All Typed Circuits:** Standard spend (`opcode 98`) accepts only
+   `.standard`, `CoReceipt` fill/cancel (`opcodes 99..=101`) accept only `.coreceipt`, and
+   `PayWord` settle (`opcode 102`) accepts only `.payword`.
+2. **At-Most-Once Consumption & Finite-Tree `TraceCollision` Dichotomy (zero global injectivity):**
+   Once any action `a1` consumes `(idx, note)`, `canonicalNf nfOf idx note` is permanently recorded
+   in `spent`, either reducing the pre-existing prefix's `unspentNoteSum` by `note.amount` exactly
+   once OR exhibiting an explicit finite-tree `TraceCollision nfOf st.tree`; and after ANY trace
+   `mid`, ANY second action `a2` targeting `idx` across opcodes `98..=102` traps. -/
+theorem note5_unique_nullifier_per_leaf (nfOf : Note5NullifierFn) :
+    -- (1) Strict 3-way note kind isolation across opcodes 98..=102:
     (∀ (st : Pool5ModelState) (idx : Nat) (n : Note5) (outs : List Note5) (pubOut : Nat),
-      st.tree[idx]? = some n → n.isStandard = false →
+      st.tree[idx]? = some n → n.kind ≠ .standard →
       stepPool5Model nfOf st (.spendStandard idx outs pubOut) = none) ∧
     (∀ (st : Pool5ModelState) (idx : Nat) (n : Note5) (sold : Nat) (b : Note5) (r : Option Note5),
-      st.tree[idx]? = some n → n.isStandard = true →
+      st.tree[idx]? = some n → n.kind ≠ .coreceipt →
       stepPool5Model nfOf st (.coreceiptFlashFill idx sold b r) = none) ∧
     (∀ (st : Pool5ModelState) (idx : Nat) (n : Note5) (pubOut : Nat) (r : Option Note5),
-      st.tree[idx]? = some n → n.isStandard = true →
+      st.tree[idx]? = some n → n.kind ≠ .coreceipt →
       stepPool5Model nfOf st (.coreceiptCancelOrReclaim idx pubOut r) = none) ∧
-    -- (2) Unique nullifier & at-most-once leaf consumption across ALL opcodes 98..=101:
+    (∀ (st : Pool5ModelState) (idx : Nat) (n : Note5) (p r : Option Note5),
+      st.tree[idx]? = some n → n.kind ≠ .payword →
+      stepPool5Model nfOf st (.paywordSettle idx p r) = none) ∧
+    -- (2) Unique circuit-keyed nullifier, finite-tree TraceCollision dichotomy, & at-most-once spend:
     (∀ (st st1 : Pool5ModelState) (a1 a2 : Pool5ModelAction) (mid : List Pool5ModelAction)
        (idx : Nat) (note : Note5),
       st.tree[idx]? = some note →
       a1.consumedLeaf? = some idx →
       stepPool5Model nfOf st a1 = some st1 →
-      nfOf idx note ∈ st1.spent ∧
-      unspentSumFrom nfOf st1.spent note.asset 0 st.tree + note.amount =
-        unspentNoteSum nfOf st note.asset ∧
+      canonicalNf nfOf idx note ∈ st1.spent ∧
+      (unspentSumFrom nfOf st1.spent note.asset 0 st.tree + note.amount =
+          unspentNoteSum nfOf st note.asset ∨
+        TraceCollision nfOf st.tree) ∧
       (a2.consumedLeaf? = some idx →
         stepPool5Model nfOf (runPool5Model nfOf st1 mid) a2 = none)) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro st idx n outs pubOut hget htyped
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro st idx n outs pubOut hget hne
     dsimp only [stepPool5Model]; rw [hget]; dsimp only
     split
-    · next hOk => rw [htyped] at hOk; cases hOk.1
+    · next hOk => exact absurd hOk.1 hne
     · rfl
-  · intro st idx n sold b r hget hstd
+  · intro st idx n sold b r hget hne
     dsimp only [stepPool5Model]; rw [hget]; dsimp only
     split
-    · next hOk => rw [hstd] at hOk; cases hOk.1
+    · next hOk => exact absurd hOk.1 hne
     · rfl
-  · intro st idx n pubOut r hget hstd
+  · intro st idx n pubOut r hget hne
     dsimp only [stepPool5Model]; rw [hget]; dsimp only
     split
-    · next hOk => rw [hstd] at hOk; cases hOk.1
+    · next hOk => exact absurd hOk.1 hne
+    · rfl
+  · intro st idx n p r hget hne
+    dsimp only [stepPool5Model]; rw [hget]; dsimp only
+    split
+    · next hOk => exact absurd hOk.1 hne
     · rfl
   · intro st st1 a1 a2 mid idx note hget ha1 hStep1
     have hlt : idx < st.tree.length := by
       cases h : st.tree[idx]? with
       | none => rw [h] at hget; cases hget
       | some _ => exact (List.getElem?_eq_some_iff.1 h).1
-    have hSpent1 : st1.spent = nfOf idx note :: st.spent ∧ nfOf idx note ∉ st.spent := by
+    have hSpent1 : st1.spent = canonicalNf nfOf idx note :: st.spent ∧
+        canonicalNf nfOf idx note ∉ st.spent := by
       cases a1 with
       | deposit _ => simp [Pool5ModelAction.consumedLeaf?] at ha1
       | spendStandard i outs pubOut =>
         simp [Pool5ModelAction.consumedLeaf?] at ha1; subst ha1
         dsimp only [stepPool5Model] at hStep1; rw [hget] at hStep1; dsimp only at hStep1
         split at hStep1
-        · next hOk => injection hStep1 with hEq; subst hEq; exact ⟨rfl, hOk.2.1⟩
+        · next hOk =>
+          injection hStep1 with hEq; subst hEq
+          have hnf : canonicalNf nfOf i note = nfOf .skSpend i note := by
+            simp [canonicalNf, hOk.1, NoteKind.keyKind]
+          rw [hnf]; exact ⟨rfl, hOk.2.1⟩
         · cases hStep1
       | coreceiptFlashFill i sold b r =>
         simp [Pool5ModelAction.consumedLeaf?] at ha1; subst ha1
         dsimp only [stepPool5Model] at hStep1; rw [hget] at hStep1; dsimp only at hStep1
         split at hStep1
-        · next hOk => injection hStep1 with hEq; subst hEq; exact ⟨rfl, hOk.2.1⟩
+        · next hOk =>
+          injection hStep1 with hEq; subst hEq
+          have hnf : canonicalNf nfOf i note = nfOf .coreceiptFillKey i note := by
+            simp [canonicalNf, hOk.1, NoteKind.keyKind]
+          rw [hnf]; exact ⟨rfl, hOk.2.1⟩
         · cases hStep1
       | coreceiptCancelOrReclaim i pubOut r =>
         simp [Pool5ModelAction.consumedLeaf?] at ha1; subst ha1
         dsimp only [stepPool5Model] at hStep1; rw [hget] at hStep1; dsimp only at hStep1
         split at hStep1
-        · next hOk => injection hStep1 with hEq; subst hEq; exact ⟨rfl, hOk.2.1⟩
+        · next hOk =>
+          injection hStep1 with hEq; subst hEq
+          have hnf : canonicalNf nfOf i note = nfOf .coreceiptFillKey i note := by
+            simp [canonicalNf, hOk.1, NoteKind.keyKind]
+          rw [hnf]; exact ⟨rfl, hOk.2.1⟩
         · cases hStep1
-    have hIn1 : nfOf idx note ∈ st1.spent := by rw [hSpent1.1]; exact List.mem_cons_self
-    have hSumRed : unspentSumFrom nfOf st1.spent note.asset 0 st.tree + note.amount =
-        unspentNoteSum nfOf st note.asset := by
-      rw [hSpent1.1]
-      have h := unspentSumFrom_cons_spent nfOf hInj st.spent note.asset idx note hSpent1.2 0 st.tree
-      simpa [unspentNoteSum, hget] using h
-    refine ⟨hIn1, hSumRed, ?_⟩
+      | paywordSettle i p r =>
+        simp [Pool5ModelAction.consumedLeaf?] at ha1; subst ha1
+        dsimp only [stepPool5Model] at hStep1; rw [hget] at hStep1; dsimp only at hStep1
+        split at hStep1
+        · next hOk =>
+          injection hStep1 with hEq; subst hEq
+          have hnf : canonicalNf nfOf i note = nfOf .paywordKey i note := by
+            simp [canonicalNf, hOk.1, NoteKind.keyKind]
+          rw [hnf]; exact ⟨rfl, hOk.2.1⟩
+        · cases hStep1
+    have hIn1 : canonicalNf nfOf idx note ∈ st1.spent := by rw [hSpent1.1]; exact List.mem_cons_self
+    have hSumOrCol : unspentSumFrom nfOf st1.spent note.asset 0 st.tree + note.amount =
+        unspentNoteSum nfOf st note.asset ∨ TraceCollision nfOf st.tree := by
+      by_cases hCol : TraceCollision nfOf st.tree
+      · exact Or.inr hCol
+      · left
+        rw [hSpent1.1]
+        have hNoCol : ∀ k n, 0 + k ≠ idx → st.tree[k]? = some n →
+            canonicalNf nfOf (0 + k) n ≠ canonicalNf nfOf idx note := by
+          intro k n hne hk hEq
+          exact hCol ⟨k, idx, n, note, by omega, hk, hget, by simpa using hEq⟩
+        have h := unspentSumFrom_cons_spent nfOf st.spent note.asset idx note hSpent1.2 0 st.tree
+          hNoCol (fun _ _ => by simpa using hget)
+        simpa [unspentNoteSum, hget] using h
+    refine ⟨hIn1, hSumOrCol, ?_⟩
     intro ha2
     have hPre1 := stepPool5Model_preserves_tree_prefix hStep1
-    have hLen1 : st.tree.length ≤ st1.tree.length := by
-      cases a1 with
-      | deposit _ => simp [Pool5ModelAction.consumedLeaf?] at ha1
-      | spendStandard i outs pubOut =>
-        simp [Pool5ModelAction.consumedLeaf?] at ha1; subst ha1
-        dsimp only [stepPool5Model] at hStep1; rw [hget] at hStep1; dsimp only at hStep1
-        split at hStep1
-        · injection hStep1 with hEq; subst hEq; simp
-        · cases hStep1
-      | coreceiptFlashFill i sold b r =>
-        simp [Pool5ModelAction.consumedLeaf?] at ha1; subst ha1
-        dsimp only [stepPool5Model] at hStep1; rw [hget] at hStep1; dsimp only at hStep1
-        split at hStep1
-        · injection hStep1 with hEq; subst hEq; simp
-        · cases hStep1
-      | coreceiptCancelOrReclaim i pubOut r =>
-        simp [Pool5ModelAction.consumedLeaf?] at ha1; subst ha1
-        dsimp only [stepPool5Model] at hStep1; rw [hget] at hStep1; dsimp only at hStep1
-        split at hStep1
-        · injection hStep1 with hEq; subst hEq; simp
-        · cases hStep1
     have hMid := runPool5Model_preserves_tree_and_spent nfOf mid st1
     let st2 := runPool5Model nfOf st1 mid
     have hLeaf2 : st2.tree[idx]? = some note :=
-      (hMid.1 idx (Nat.lt_of_lt_of_le hlt hLen1)).trans ((hPre1.1 idx hlt).trans hget)
-    have hSpent2 : nfOf idx note ∈ st2.spent := hMid.2 _ hIn1
+      (hMid.1 idx (Nat.lt_of_lt_of_le hlt hPre1.2.2)).trans ((hPre1.1 idx hlt).trans hget)
+    have hSpent2 : canonicalNf nfOf idx note ∈ st2.spent := hMid.2 _ hIn1
     cases a2 with
     | deposit _ => simp [Pool5ModelAction.consumedLeaf?] at ha2
     | spendStandard i outs pubOut =>
       simp [Pool5ModelAction.consumedLeaf?] at ha2; subst ha2
       dsimp only [stepPool5Model]; rw [hLeaf2]; dsimp only
       split
-      · next hOk => exact absurd hSpent2 hOk.2.1
+      · next hOk =>
+        have hnf : canonicalNf nfOf i note = nfOf .skSpend i note := by
+          simp [canonicalNf, hOk.1, NoteKind.keyKind]
+        rw [hnf] at hSpent2; exact absurd hSpent2 hOk.2.1
       · rfl
     | coreceiptFlashFill i sold b r =>
       simp [Pool5ModelAction.consumedLeaf?] at ha2; subst ha2
       dsimp only [stepPool5Model]; rw [hLeaf2]; dsimp only
       split
-      · next hOk => exact absurd hSpent2 hOk.2.1
+      · next hOk =>
+        have hnf : canonicalNf nfOf i note = nfOf .coreceiptFillKey i note := by
+          simp [canonicalNf, hOk.1, NoteKind.keyKind]
+        rw [hnf] at hSpent2; exact absurd hSpent2 hOk.2.1
       · rfl
     | coreceiptCancelOrReclaim i pubOut r =>
       simp [Pool5ModelAction.consumedLeaf?] at ha2; subst ha2
       dsimp only [stepPool5Model]; rw [hLeaf2]; dsimp only
       split
-      · next hOk => exact absurd hSpent2 hOk.2.1
+      · next hOk =>
+        have hnf : canonicalNf nfOf i note = nfOf .coreceiptFillKey i note := by
+          simp [canonicalNf, hOk.1, NoteKind.keyKind]
+        rw [hnf] at hSpent2; exact absurd hSpent2 hOk.2.1
+      · rfl
+    | paywordSettle i p r =>
+      simp [Pool5ModelAction.consumedLeaf?] at ha2; subst ha2
+      dsimp only [stepPool5Model]; rw [hLeaf2]; dsimp only
+      split
+      · next hOk =>
+        have hnf : canonicalNf nfOf i note = nfOf .paywordKey i note := by
+          simp [canonicalNf, hOk.1, NoteKind.keyKind]
+        rw [hnf] at hSpent2; exact absurd hSpent2 hOk.2.1
       · rfl
 
 end Dreggference.VaultInvariants
 
 #assert_std_axioms
+  Dreggference.VaultInvariants.protocolConfig_encoded_length
+  Dreggference.VaultInvariants.operatorBond_encoded_length
+  Dreggference.VaultInvariants.modelRecord_encoded_length
+  Dreggference.VaultInvariants.payment_split_conserves_total
+  Dreggference.VaultInvariants.dregg_payment_zero_treasury_and_full_worker
+  Dreggference.VaultInvariants.slash_split_rejects_zero_bps
+  Dreggference.VaultInvariants.slash_split_conserves_bond
+  Dreggference.VaultInvariants.dispute_lock_blocks_withdrawal
+  Dreggference.VaultInvariants.active_challenge_preserves_total_at_risk
+  Dreggference.VaultInvariants.isqrtAux_le_mono
+  Dreggference.VaultInvariants.isqrtAux_eq_of_gt
+  Dreggference.VaultInvariants.isqrt_mono
+  Dreggference.VaultInvariants.reputation_weight_monotone_in_bond
+  Dreggference.VaultInvariants.reputation_weight_monotone_in_epochs
+  Dreggference.VaultInvariants.reputation_weight_capped_by_sqrt
+  Dreggference.VaultInvariants.deployed_payment_split_conserves
+  Dreggference.VaultInvariants.deployed_slash_conserves
+  Dreggference.VaultInvariants.deployed_reputation_capped_4x
+  Dreggference.VaultInvariants.zero_fee_tab_self_deal_nonpositive_roi
+  Dreggference.VaultInvariants.zero_fee_tab_self_deal_strictly_negative
+  Dreggference.VaultInvariants.dregg_tab_capped_reward_zero
+  Dreggference.VaultInvariants.uncapped_zero_fee_reward_admits_wash_trade
+  Dreggference.VaultInvariants.deployed_self_deal_nonpositive_roi
   Dreggference.VaultInvariants.pool5_wire_lengths_exact
   Dreggference.VaultInvariants.pool5System_init_solvent
+  Dreggference.VaultInvariants.stepPool5Ix_preserves_solvency
+  Dreggference.VaultInvariants.execPool5TxAux_preserves_solvency
   Dreggference.VaultInvariants.pool5_vault_solvency_preserved
   Dreggference.VaultInvariants.flash_lock_atomicity_no_unsettled_exit
+  Dreggference.VaultInvariants.ceilMinBuy_mul_ge
   Dreggference.VaultInvariants.rolling_partial_fill_conserves_order
   Dreggference.VaultInvariants.rolling_partial_fill_no_rounding_loss
   Dreggference.VaultInvariants.tooth_pool5_over_withdrawal_rejected

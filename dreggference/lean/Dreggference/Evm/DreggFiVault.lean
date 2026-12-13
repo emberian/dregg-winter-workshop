@@ -404,7 +404,8 @@ def dreggFiVaultProg : EvmProg := {
       decodeAbiUintToVar 128 (pushNat 516) 1,
       decodeAbiUintToVar 128 (pushNat 612) 2,
       decodeAbiUintToVar 160 (pushNat 644) 3,
-      returnWords [eFlashFillStatementsRootAt4 (eLocalCoReceiptAppTagAt 68) (getVar 2) (getVar 3)]
+      setVar 4 (eLocalCoReceiptAppTagAt 68),
+      returnWords [eFlashFillStatementsRootAt4 (getVar 4) (getVar 2) (getVar 3)]
     ]),
     ("initialize(bytes32,address,address,bytes32,bytes32,uint64)", vaultInitialize)
   ] ++ vaultViewRoutes) (revertErr "InvalidConfig()")

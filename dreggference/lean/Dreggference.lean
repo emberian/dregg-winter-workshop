@@ -10,14 +10,16 @@ import Dreggference.AvailabilityAndIcGames
 import Dreggference.CourtNoFramingReduction
 import Dreggference.ZivCanonicalMatmul
 import Dreggference.InterchainConservation
+import Dreggference.Evm.VaultRefine
 
 /-!
 # Formal invariants for `dreggference`
 
 Kernel-checked models (deployed constants passed as
 theorem inputs) covering the deployed zero-alloc SBF programs:
-- `Dreggference.VaultInvariants`: `$DREGG` bond vaults (`148 B`), universal `u64` payment
-  split and `10/90` slash conservation, advancing-slot unbond non-evasion, and Sybil-capped
+- `Dreggference.VaultInvariants`: `$DREGG` bond vaults (`168 B`), `ModelRecord` (`206 B`),
+  `Pool5State` (`10,096 B ≤ 10,240 B`), universal `u64` payment split and `10/90` slash
+  conservation (`SLASH_FINDER_BPS = 1000`), advancing-slot unbond non-evasion, and Sybil-capped
   reputation weight monotonicity, and the no-wash law: credit on settled tab volume capped by
   the captured fee makes every self-dealt (`payer == operator`) tab lose its transaction fee,
   while uncapped credit on a `0%`-fee `$DREGG` tab admits a zero-compute wash trade.
@@ -59,4 +61,7 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   (`multichain_value_conserved`), universal mutual exclusion of pre-expiry target fill vs
   post-expiry origin refund (`tooth_cannot_both_fill_target_and_refund_origin`), and negative teeth
   rejecting post-expiry / wrong-scope solver fills and premature maker refunds.
+- `Dreggference.Evm.VaultRefine`: single-source Cancun EVM bytecode compiler refinement
+  (`evmExecFrame code env w gas = EvmProg.eval prog env w gas`) for `KeccakReceiptVerifier`,
+  `DreggFiVault` (EIP-1153 `TSTORE`), and `DreggFiSpineBridge` (chained 4-fault court).
 -/
