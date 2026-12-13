@@ -10,6 +10,7 @@ import Dreggference.AvailabilityAndIcGames
 import Dreggference.CourtNoFramingReduction
 import Dreggference.ZivCanonicalMatmul
 import Dreggference.InterchainConservation
+import Dreggference.ObliviousNaming
 import Dreggference.Evm.VaultRefine
 
 /-!
@@ -61,7 +62,14 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   (`multichain_value_conserved`), universal mutual exclusion of pre-expiry target fill vs
   post-expiry origin refund (`tooth_cannot_both_fill_target_and_refund_origin`), and negative teeth
   rejecting post-expiry / wrong-scope solver fills and premature maker refunds.
-- `Dreggference.Evm.VaultRefine`: single-source Cancun EVM bytecode compiler refinement
-  (`evmExecFrame code env w gas = EvmProg.eval prog env w gas`) for `KeccakReceiptVerifier`,
-  `DreggFiVault` (EIP-1153 `TSTORE`), and `DreggFiSpineBridge` (chained 4-fault court).
+- `Dreggference.Evm.VaultRefine`: single-source EVM bytecode compiler refinement directly against
+  `emberian/jaune` (`(Jaune.Frame.run r >>= Jaune.settle f) = (prog.eval r.context r.state >>= Jaune.settle f)`),
+  structured `Elab` metaprogramming with disjoint scratch allocation, and `evm_frame`/`evm_vcgen`
+  contract security proofs for `KeccakReceiptVerifier`, `DreggFiVault` (EIP-1153 `TSTORE`),
+  `DreggFiSpineBridge` (chained 4-fault court), and `PikkuFoldVerifier`.
+- `Dreggference.ObliviousNaming`: 1-step zero-reveal coordinator-free oblivious naming and EpochPIR
+  lookup (`obliviousNameCircuit` single-source `SlabDsl` `SLBC`, `zero_reveal_name_syntax_and_gap_uniqueness_sound`,
+  `directory_zone_non_enumerable_pRHL`, `pir_query_zero_leak_pRHL`,
+  `pir_lookup_gap_verifies_existence_and_nonexistence`, Sprague–Miller `PetnameBook` collision/pin
+  invariants, and four negative `#tooth` refuters).
 -/
