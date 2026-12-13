@@ -16,6 +16,7 @@ pub mod dkg;
 pub mod dpf;
 pub mod hss;
 pub mod kv;
+pub mod malicious_tree;
 pub mod mpc;
 pub mod rss;
 pub mod scan;

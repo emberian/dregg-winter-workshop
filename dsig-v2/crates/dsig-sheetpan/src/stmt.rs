@@ -14,6 +14,9 @@ pub const BATCH_LANES: usize = 1 << BATCH_LANE_VARS;
 
 /// Canonical serialized byte length of [`StepStmt`]: `50 + 32 + 32 + 8 + 8 = 130` bytes.
 pub const STEP_STMT_BYTES: usize = 130;
+/// 8-byte-aligned wire length of [`StepStmt`] inside `SSP1`/`SSA1` (`130` bytes + `6` zero pad
+/// bytes = `136` bytes, `0 mod 8`).
+pub const STEP_STMT_WIRE_BYTES: usize = STEP_STMT_BYTES.next_multiple_of(8);
 /// Number of 64-bit words packing [`StepStmt`]: `7` (`step_vk_digest`) + `4` (`genesis_state`)
 /// + `4` (`current_state`) + `1` (`height`) + `1` (`total_txs`) = `17` words.
 pub const STEP_STMT_WORDS: usize = 17;
@@ -61,6 +64,24 @@ impl StepStmt {
             height: u64::from_le_bytes(bytes[114..122].try_into().ok()?),
             total_txs: u64::from_le_bytes(bytes[122..130].try_into().ok()?),
         })
+    }
+
+    /// Canonical 8-byte-aligned (`136`-byte) wire encoding for `SSP1`/`SSA1` proofs:
+    /// `self.to_bytes() || [0u8; 6]`.
+    pub fn to_wire_bytes(&self) -> [u8; STEP_STMT_WIRE_BYTES] {
+        let mut out = [0u8; STEP_STMT_WIRE_BYTES];
+        out[..STEP_STMT_BYTES].copy_from_slice(&self.to_bytes());
+        out
+    }
+
+    /// Decode a canonical 136-byte wire [`StepStmt`], rejecting any non-zero trailing pad byte.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != STEP_STMT_WIRE_BYTES
+            || bytes[STEP_STMT_BYTES..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        Self::from_bytes(&bytes[..STEP_STMT_BYTES])
     }
 
     /// Pack into 17 little-endian `u64` words (`digest` in words `0..7` with top 48 bits of word `6` zero).
@@ -128,6 +149,12 @@ mod tests {
             total_txs: 8 * BATCH_LANES as u64,
         };
         assert_eq!(StepStmt::from_bytes(&stmt.to_bytes()), Some(stmt.clone()));
-        assert_eq!(StepStmt::from_words(&stmt.to_words()), Some(stmt));
+        assert_eq!(StepStmt::from_words(&stmt.to_words()), Some(stmt.clone()));
+        assert_eq!(STEP_STMT_WIRE_BYTES, 136);
+        assert_eq!(STEP_STMT_WIRE_BYTES % 8, 0);
+        let mut wire = stmt.to_wire_bytes();
+        assert_eq!(StepStmt::from_wire_bytes(&wire), Some(stmt));
+        wire[STEP_STMT_BYTES] = 1;
+        assert_eq!(StepStmt::from_wire_bytes(&wire), None);
     }
 }

@@ -14,3 +14,4 @@ dsig-slab = { workspace = true }
 [dev-dependencies]
 dsig-realcrypto = { workspace = true }
 dsig-piop = { workspace = true }
+dsig-slab = { workspace = true, features = ["test-tamper"] }

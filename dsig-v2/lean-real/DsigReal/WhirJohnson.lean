@@ -11,11 +11,8 @@ on `2^d` points of `E` with rate at most `rho`. This is the list-size half of
 Reed-Solomon interpretation `rsModel`; the agreement halves are stated here as named hypotheses
 about the defined `rsMca`, `BCGM25_L9_3_JohnsonMca` and `DKT26_Thm5_12_JohnsonLinearMca_Preprint`.
 
-`rsMca` counts `ReedSolomon.badChallenges`, this package's mutual correlated agreement event.
-The Mathlib package `lean-arklib` proves the Johnson-linear agreement half for ArkLib's event
-(`CoreDefinitions.IsMCA` of the affine line generator) from ArkLib's proof of `[DKT26]`
-Theorem 5.12; the two packages are on different Lean and Mathlib versions and the two events are
-not identified here, so `DKT26_Thm5_12_JohnsonLinearMca_Preprint` stays a hypothesis in this one.
+`rsMca` counts `ReedSolomon.badChallenges`, this package's mutual correlated agreement event;
+`DKT26_Thm5_12_JohnsonLinearMca_Preprint` stays a named hypothesis here.
 -/
 
 open Finset Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir DsigReal.ReedSolomon DsigReal.WhirUD

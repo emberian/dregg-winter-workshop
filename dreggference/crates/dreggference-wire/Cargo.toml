@@ -12,6 +12,9 @@ dregg-id = { path = "../../../identity/crates/dregg-id", default-features = fals
 dregg-tab = { path = "../../../identity/crates/dregg-tab", default-features = false }
 sha2 = { version = "0.10", default-features = false, optional = true }
 qsag-cred = { workspace = true, optional = true }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"], optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }
@@ -25,6 +28,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"
 
 [features]
 default = ["alloc"]
-alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dregg-id/alloc", "dregg-tab/alloc", "dep:sha2"]
-std = ["alloc", "dsig-field/std", "hfhss-wire/std", "dregg-id/std", "dregg-tab/std"]
+alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dregg-id/alloc", "dregg-tab/alloc", "dep:sha2", "dep:zeroize"]
+std = ["alloc", "dsig-field/std", "hfhss-wire/std", "dregg-id/std", "dregg-tab/std", "dep:dsig-solana-wire", "dep:flate2"]
 pq-sign = ["alloc", "dep:qsag-cred"]

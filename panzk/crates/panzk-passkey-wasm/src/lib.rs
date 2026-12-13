@@ -42,6 +42,16 @@
 #![deny(warnings)]
 
 pub mod chan;
+pub mod pool5;
+
+// Host supplies all randomness (`rng_seed`, `seed`, nonces) from `crypto.getRandomValues`; fail
+// closed if any transitive dependency tries to draw ambient OS randomness on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+fn wasm_no_ambient_entropy(_: &mut [u8]) -> Result<(), getrandom::Error> {
+    Err(getrandom::Error::UNSUPPORTED)
+}
+#[cfg(target_arch = "wasm32")]
+getrandom::register_custom_getrandom!(wasm_no_ambient_entropy);
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -976,6 +986,7 @@ pub unsafe extern "C" fn chan_clear(ptr: *const u8, len: usize) -> i32 {
         Fields(req).finish()?;
         *SESSION.lock().expect("session") = None;
         *PRF_CUSTODY.lock().expect("prf_custody") = None;
+        *POOL5_VAULT.lock().expect("pool5_vault") = None;
         Ok((0, Vec::new()))
     })
 }
@@ -1660,25 +1671,51 @@ pub unsafe extern "C" fn prf_custody_note_view_key(ptr: *const u8, len: usize) -
     })
 }
 
-/// Mask or unmask a `32 B` self-recovery action hint bound to `note_cm`.
-/// Fields: `note_cm (32)`, `hint_or_payload (32)`. Answers `0` with `32 B`.
+/// Encrypt and MAC-authenticate (`DRGHINT2`, `88 B`) a `32 B` self-recovery action hint bound to
+/// `note_cm` (`M2`).
+/// Fields: `note_cm (32)`, `nonce (16)`, `payload (32)`. Answers `0` with `88 B` or `1` with error.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn prf_custody_action_hint_xor(ptr: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn prf_custody_action_hint_seal(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: forwarded from this function's contract.
     let req = unsafe { request(ptr, len) };
     run(|| {
         let mut f = Fields(req);
         let note_cm = f.array::<32>("note_cm")?;
+        let nonce = f.array::<{ chan::ACTION_HINT_NONCE_BYTES }>("nonce")?;
         let payload = f.array::<32>("payload")?;
         f.finish()?;
-        with_prf_custody(|c| Ok((0, c.seal_action_hint(&note_cm, &payload).to_vec())))
+        with_prf_custody(|c| match c.seal_action_hint_with_nonce(&note_cm, &payload, &nonce) {
+            Ok(sealed) => Ok((0, sealed.to_vec())),
+            Err(e) => Ok((1, format!("{e:?}").into_bytes())),
+        })
     })
 }
 
-/// Decapsulate and authenticate a `DRGDISC1` FIPS 203 `ML-KEM-1024` note-discovery envelope.
+/// Authenticate and decrypt a `DRGHINT2` (`88 B`) self-recovery action hint bound to `note_cm` (`M2`).
+/// Fields: `note_cm (32)`, `sealed_hint (88)`. Answers `0` with `32 B` or `1` with rejection reason.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prf_custody_action_hint_open(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let note_cm = f.array::<32>("note_cm")?;
+        let sealed = f.array::<{ chan::ACTION_HINT_SEALED_LEN }>("sealed_hint")?;
+        f.finish()?;
+        with_prf_custody(|c| match c.open_action_hint(&note_cm, &sealed) {
+            Ok(pt) => Ok((0, pt.to_vec())),
+            Err(e) => Ok((1, format!("{e:?}").into_bytes())),
+        })
+    })
+}
+
+/// Decapsulate and authenticate a `DRGDISC2` padded FIPS 203 `ML-KEM-1024` note-discovery envelope.
 /// Fields: `envelope_bytes`. Answers `0` with plaintext or `1` with UTF-8 rejection reason.
 ///
 /// # Safety
@@ -1697,7 +1734,7 @@ pub unsafe extern "C" fn prf_custody_discover_open(ptr: *const u8, len: usize) -
                 Err(e) => return Ok((1, format!("{e:?}").into_bytes())),
             };
             match c.open_note_discovery(&env) {
-                Ok(pt) => Ok((0, pt)),
+                Ok(pt) => Ok((0, pt.to_vec())),
                 Err(e) => Ok((1, format!("{e:?}").into_bytes())),
             }
         })
@@ -1715,7 +1752,330 @@ pub unsafe extern "C" fn prf_custody_clear(ptr: *const u8, len: usize) -> i32 {
     run(|| {
         Fields(req).finish()?;
         *PRF_CUSTODY.lock().expect("prf_custody") = None;
+        *POOL5_VAULT.lock().expect("pool5_vault") = None;
         Ok((0, Vec::new()))
+    })
+}
+
+// =================================================================================================
+// `DRGPOOL5` + `ShieldedCoReceipt` WASM Linear-Memory ABI (`WasmPool5Vault`, `DRGDISC2`, Prover)
+// =================================================================================================
+
+static POOL5_VAULT: Mutex<Option<pool5::WasmPool5Vault>> = Mutex::new(None);
+
+fn with_pool5_vault(
+    f: impl FnOnce(&pool5::WasmPool5Vault) -> Result<(i32, Vec<u8>), String>,
+) -> Result<(i32, Vec<u8>), String> {
+    let guard = POOL5_VAULT.lock().expect("pool5_vault");
+    let v = guard
+        .as_ref()
+        .ok_or_else(|| "DRGPOOL5 vault is locked: call pool5_vault_open first".to_string())?;
+    f(v)
+}
+
+fn solana_tier_from_field(b: &[u8]) -> Result<dsig_solana_wire::pcs::SolanaSecurityTier, String> {
+    match b {
+        [t] => dsig_solana_wire::pcs::SolanaSecurityTier::from_tag(*t)
+            .ok_or_else(|| format!("unknown SolanaSecurityTier tag {t} (expected 1=E80 or 2=S128)")),
+        _ => Err("solana tier must be one byte".into()),
+    }
+}
+
+fn pool5_mode_from_field(b: &[u8]) -> Result<pool5::Pool5DepthMode, String> {
+    match b {
+        [d] => pool5::Pool5DepthMode::from_depth(usize::from(*d))
+            .ok_or_else(|| format!("unsupported DRGPOOL5 depth {d} (expected 2 or 12)")),
+        _ => Err("depth must be one byte".into()),
+    }
+}
+
+fn note_from_preimage_field(b: &[u8], what: &str) -> Result<dreggference_wire::pool5::DrgPool5Note, String> {
+    let pre: &[u8; dreggference_wire::pool5::POOL5_NOTE_PREIMAGE_LEN] = b
+        .try_into()
+        .map_err(|_| format!("{what} must be 135 bytes"))?;
+    dreggference_wire::pool5::DrgPool5Note::from_preimage(pre)
+        .ok_or_else(|| format!("{what} has invalid DRGPN5 header"))
+}
+
+/// Unlock the zeroizing `WasmPool5Vault` in WASM linear memory from one 32-byte `WebAuthn prf`
+/// secret and a 32-byte `guardian_policy_root` (`[0; 32]` if none). Never exports `sk_spend`.
+/// Fields: `prf_secret (32)`, `guardian_policy_root (32)`.
+/// Answers `0` with packed `pk_prf (32)`, `guardian_policy_root (32)`, `owner_root (32)`,
+/// `receive_precommit (32)`, `dir_id (32)`, `ek_1024 (1,568)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pool5_vault_open(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let prf_secret = f.array::<32>("prf_secret")?;
+        let guard_root = f.array::<32>("guardian_policy_root")?;
+        f.finish()?;
+        match pool5::WasmPool5Vault::open_with_policy_root(prf_secret, guard_root) {
+            Ok(vault) => {
+                let d = vault.descriptor();
+                let out = pack_fields(&[
+                    &d.pk_prf,
+                    &d.guardian_policy_root,
+                    &d.owner_root,
+                    &d.receive_precommit,
+                    &d.dir_id,
+                    &d.ek_1024,
+                ]);
+                *POOL5_VAULT.lock().expect("pool5_vault") = Some(vault);
+                Ok((0, out))
+            }
+            Err(why) => Ok((1, why.into_bytes())),
+        }
+    })
+}
+
+/// Drop and zeroize the active `WasmPool5Vault`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pool5_vault_clear(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        Fields(req).finish()?;
+        *POOL5_VAULT.lock().expect("pool5_vault") = None;
+        Ok((0, Vec::new()))
+    })
+}
+
+/// Return the pinned `32 B` `dsig-solana-sbf` `vk_digest` for Lean-emitted `pool5SpendWprg`.
+/// Fields: `depth (1: 2 or 12)`. Answers `0` with `vk_digest (32)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pool5_vk_digest(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let mode = pool5_mode_from_field(f.next()?)?;
+        f.finish()?;
+        Ok((0, pool5::pool5_spend_vk_digest(mode).to_vec()))
+    })
+}
+
+/// Encrypt a `135 B` `DrgPool5Note` + `leaf_idx` + optional `app_metadata` into a `DRGDISC1`
+/// FIPS 203 `ML-KEM-1024` note-discovery envelope.
+/// Fields: `recipient_ek_1024 (1,568)`, `recipient_dir_id (32)`, `note_preimage (135)`,
+/// `leaf_idx (8 LE)`, `app_metadata`, `encaps_seed (32)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pool5_seal_discovery_memo(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let ek: [u8; 1568] = f.array::<1568>("recipient_ek_1024")?;
+        let dir_id = f.array::<32>("recipient_dir_id")?;
+        let note = note_from_preimage_field(f.next()?, "note_preimage")?;
+        let leaf_idx = le64(f.next()?, "leaf_idx")?;
+        let app_metadata = f.next()?;
+        let encaps_seed = f.array::<32>("encaps_seed")?;
+        f.finish()?;
+        match pool5::seal_pool5_discovery_memo(&ek, &dir_id, &note, leaf_idx, app_metadata, &encaps_seed) {
+            Ok(env) => Ok((0, env)),
+            Err(why) => Ok((1, why.into_bytes())),
+        }
+    })
+}
+
+/// Batch-scan `DRGDISC1` `ML-KEM-1024` note-discovery envelopes against the unlocked `WasmPool5Vault`.
+/// Fields: `pool_scope (32)`, `packed_envelopes (length-prefixed sequence of DRGDISC1 envelopes)`.
+/// Answers `0` with a length-prefixed sequence of discovered records, each itself packed fields:
+/// `memo_index (4 LE)`, `note_preimage (135)`, `leaf_idx (8 LE)`, `commitment (32)`,
+/// `nullifier (32)`, `app_metadata`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pool5_scan_discovery_memos(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let pool_scope = f.array::<32>("pool_scope")?;
+        let packed_envs = f.next()?;
+        f.finish()?;
+        let mut ef = Fields(packed_envs);
+        let mut env_slices: Vec<&[u8]> = Vec::new();
+        while !ef.0.is_empty() {
+            env_slices.push(ef.next()?);
+        }
+        with_pool5_vault(|v| {
+            let found = v.scan_pool5_discovery_memos(&pool_scope, &env_slices);
+            let mut records: Vec<Vec<u8>> = Vec::with_capacity(found.len());
+            for item in found {
+                let idx_b = (item.memo_index as u32).to_le_bytes();
+                let pre_b = item.note.preimage();
+                let leaf_b = item.leaf_idx.to_le_bytes();
+                records.push(pack_fields(&[
+                    &idx_b,
+                    &pre_b,
+                    &leaf_b,
+                    &item.commitment,
+                    &item.nullifier,
+                    &item.app_metadata,
+                ]));
+            }
+            let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+            Ok((0, pack_fields(&refs)))
+        })
+    })
+}
+
+/// Synthesize a `2-in / 3-out` `DRGPOOL5` `pool5SpendWprg` witness (`d = 2` or `d = 12`) inside
+/// WASM linear memory using the unlocked `WasmPool5Vault`'s `sk_spend`, generate the
+/// `dsig-solana-wire` HVZK proof (`Everyday80` or `Standard128`), and self-verify locally before
+/// returning.
+///
+/// Fields: `depth (1)`, `tier (1)`, `pool_root (32)`, `pool_scope (32)`, `tx_asset_id (32)`,
+/// `in0_preimage (135)`, `in0_is_dummy (1)`, `in0_leaf_idx (8 LE)`, `in0_path (depth * 97)`,
+/// `in1_preimage (135)`, `in1_is_dummy (1)`, `in1_leaf_idx (8 LE)`, `in1_path (depth * 97)`,
+/// `out0_preimage (135)`, `out1_preimage (135)`, `out2_preimage (135)`, `pub_out (8 LE)`,
+/// `reveal_pub_asset (1)`, `binding (32)`, `entropy (32)`.
+///
+/// Answers `0` with packed `vk_digest (32)`, `statements_root (32)`, `nf0 (32)`, `nf1 (32)`,
+/// `cm_out0 (32)`, `cm_out1 (32)`, `cm_out2 (32)`, `pub_asset (32)`, `proof_bytes`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pool5_prove_spend(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let mode = pool5_mode_from_field(f.next()?)?;
+        let tier = solana_tier_from_field(f.next()?)?;
+        let pool_root = f.array::<32>("pool_root")?;
+        let pool_scope = f.array::<32>("pool_scope")?;
+        let tx_asset_id = f.array::<32>("tx_asset_id")?;
+        let in0_note = note_from_preimage_field(f.next()?, "in0_preimage")?;
+        let in0_dummy = match f.next()? {
+            [0] => false,
+            [1] => true,
+            _ => return Err("in0_is_dummy must be 0 or 1".into()),
+        };
+        let in0_leaf = le64(f.next()?, "in0_leaf_idx")?;
+        let in0_path = pool5::decode_quad_path(f.next()?, mode.depth())?;
+        let in1_note = note_from_preimage_field(f.next()?, "in1_preimage")?;
+        let in1_dummy = match f.next()? {
+            [0] => false,
+            [1] => true,
+            _ => return Err("in1_is_dummy must be 0 or 1".into()),
+        };
+        let in1_leaf = le64(f.next()?, "in1_leaf_idx")?;
+        let in1_path = pool5::decode_quad_path(f.next()?, mode.depth())?;
+        let out0 = note_from_preimage_field(f.next()?, "out0_preimage")?;
+        let out1 = note_from_preimage_field(f.next()?, "out1_preimage")?;
+        let out2 = note_from_preimage_field(f.next()?, "out2_preimage")?;
+        let pub_out = le64(f.next()?, "pub_out")?;
+        let reveal_pub = match f.next()? {
+            [0] => false,
+            [1] => true,
+            _ => return Err("reveal_pub_asset must be 0 or 1".into()),
+        };
+        let binding = f.array::<32>("binding")?;
+        let entropy = f.array::<32>("entropy")?;
+        f.finish()?;
+
+        let spend_req = pool5::Pool5SpendRequest {
+            mode,
+            tier,
+            pool_root,
+            pool_scope,
+            tx_asset_id,
+            inputs: [
+                pool5::Pool5VaultInput {
+                    note: in0_note,
+                    is_dummy: in0_dummy,
+                    leaf_idx: in0_leaf,
+                    path: in0_path,
+                },
+                pool5::Pool5VaultInput {
+                    note: in1_note,
+                    is_dummy: in1_dummy,
+                    leaf_idx: in1_leaf,
+                    path: in1_path,
+                },
+            ],
+            outputs: [out0, out1, out2],
+            pub_out,
+            reveal_pub_asset_when_zero: reveal_pub,
+            binding,
+        };
+        with_pool5_vault(|v| match v.prove_spend(&spend_req, &entropy) {
+            Ok(bundle) => Ok((
+                0,
+                pack_fields(&[
+                    &bundle.vk_digest,
+                    &bundle.statements_root,
+                    &bundle.statement.nf0,
+                    &bundle.statement.nf1,
+                    &bundle.statement.cm_out[0],
+                    &bundle.statement.cm_out[1],
+                    &bundle.statement.cm_out[2],
+                    &bundle.statement.pub_asset,
+                    &bundle.proof_bytes,
+                ]),
+            )),
+            Err(why) => Ok((1, why.into_bytes())),
+        })
+    })
+}
+
+/// Locally verify a `DRGPOOL5` `dsig-solana-wire` HVZK proof against `statement` and the pinned
+/// Lean-emitted `pool5SpendWprg` VK, refusing any `tier < min_tier` downgrade.
+///
+/// Fields: `depth (1)`, `tier (1)`, `min_tier (1)`, `pool_root (32)`, `pool_scope (32)`,
+/// `nf0 (32)`, `nf1 (32)`, `cm_out0 (32)`, `cm_out1 (32)`, `cm_out2 (32)`, `pub_asset (32)`,
+/// `pub_out (8 LE)`, `binding (32)`, `proof_bytes`.
+/// Answers `0` (empty) on accept, `1` with UTF-8 reason on reject.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pool5_verify_spend(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let mode = pool5_mode_from_field(f.next()?)?;
+        let tier = solana_tier_from_field(f.next()?)?;
+        let min_tier = solana_tier_from_field(f.next()?)?;
+        let stmt = dreggference_wire::pool5::Pool5SpendPublic {
+            pool_root: f.array::<32>("pool_root")?,
+            pool_scope: f.array::<32>("pool_scope")?,
+            nf0: f.array::<32>("nf0")?,
+            nf1: f.array::<32>("nf1")?,
+            cm_out: [
+                f.array::<32>("cm_out0")?,
+                f.array::<32>("cm_out1")?,
+                f.array::<32>("cm_out2")?,
+            ],
+            pub_asset: f.array::<32>("pub_asset")?,
+            pub_out: le64(f.next()?, "pub_out")?,
+            binding: f.array::<32>("binding")?,
+        };
+        let proof_bytes = f.next()?;
+        f.finish()?;
+        match pool5::verify_pool5_proof(mode, &stmt, tier, min_tier, proof_bytes) {
+            Ok(_) => Ok((0, Vec::new())),
+            Err(why) => Ok((1, why.into_bytes())),
+        }
     })
 }
 
@@ -1778,13 +2138,16 @@ mod tests {
         assert_eq!(chan::payword_iterate(&tab_id, &chain_id, frame.preimage, 1), pay_root);
 
         // ML-KEM-1024 note discovery roundtrip via direct custody.
-        let env = chan::seal_note_discovery(
+        let env = chan::seal_note_discovery_with_host_entropy(
             direct.mlkem1024_encapsulation_key(),
             &direct.dir_id(),
             b"DRGPN5:note_discovery_ok",
             &[0x88u8; 32],
         )
         .unwrap();
-        assert_eq!(direct.open_note_discovery(&env).unwrap(), b"DRGPN5:note_discovery_ok");
+        assert_eq!(
+            direct.open_note_discovery(&env).unwrap().as_slice(),
+            b"DRGPN5:note_discovery_ok"
+        );
     }
 }

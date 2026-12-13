@@ -8,8 +8,13 @@ publish.workspace = true
 [dependencies]
 aes = "0.8"
 blake3 = { version = "1", features = ["neon"] }
+dsig-binfield = { path = "../dsig-binfield" }
 dsig-field = { path = "../dsig-field" }
+dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
+dsig-lattice-pcs = { path = "../dsig-lattice-pcs" }
 dsig-piop = { path = "../dsig-piop" }
+dsig-realcrypto = { path = "../dsig-realcrypto" }
+dsig-slab = { path = "../dsig-slab" }
 dsig-whir = { path = "../dsig-whir" }
 dsig-certs = { path = "../dsig-certs" }
 num-bigint = "0.4"

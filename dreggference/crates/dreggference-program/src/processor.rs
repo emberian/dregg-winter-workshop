@@ -90,6 +90,8 @@ pub fn process_instruction(
         cf_ix::FLASH_BEGIN_CORECEIPT_FILL => Some(cf_accounts::FLASH_BEGIN_SYSTEM),
         cf_ix::FLASH_SETTLE_CORECEIPT_FILL => Some(cf_accounts::FLASH_SETTLE_SYSTEM),
         cf_ix::CANCEL_OR_RECLAIM_CORECEIPT => Some(cf_accounts::CANCEL_SYSTEM),
+        cf_ix::SETTLE_OR_REFUND_POOL5_PAYWORD => Some(cf_accounts::PAYWORD_SYSTEM),
+        cf_ix::EXECUTE_POOL5_JOINSPLIT => Some(cf_accounts::JOINSPLIT_SYSTEM),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -187,6 +189,12 @@ pub fn process_instruction(
         }
         cf_ix::CANCEL_OR_RECLAIM_CORECEIPT => {
             coreceipt_flash::cancel_or_reclaim_coreceipt(program_id, accounts, body)
+        }
+        cf_ix::SETTLE_OR_REFUND_POOL5_PAYWORD => {
+            coreceipt_flash::settle_or_refund_pool5_payword(program_id, accounts, body)
+        }
+        cf_ix::EXECUTE_POOL5_JOINSPLIT => {
+            coreceipt_flash::execute_pool5_joinsplit(program_id, accounts, body)
         }
         _ => Err(err(DreggError::InvalidInstruction)),
     }
@@ -1365,7 +1373,7 @@ pub(crate) fn init_anon_pool_accounts_in_place(
 ) -> ProgramResult {
     {
         let mut pool_data = writable_data(pool_acc)?;
-        AnonPoolState::init_quad(
+        AnonPoolState::init(
             &mut *pool_data,
             &AnonPoolParams {
                 pool_id: args.pool_id,
@@ -1559,7 +1567,7 @@ pub(crate) fn commit_deposit_anon_pool_leaf(
         let mut pool_data = writable_data(pool_acc)?;
         let mut pool =
             AnonPoolState::load(&mut *pool_data).ok_or(err(DreggError::InvalidAccountData))?;
-        pool.insert_leaf_quad(id_leaf)
+        pool.insert_leaf(id_leaf)
             .map_err(|e| err(DreggError::from(e)))?;
     }
     update_pool_vault(vault_acc, |v| {

@@ -32,17 +32,26 @@ pub(crate) fn trace_enabled() -> bool {
 
 /// When a traced phase began: the time and the bytes streamed so far ([`dsig_field::traffic`]).
 #[derive(Clone, Copy)]
-pub(crate) struct Span(std::time::Instant, dsig_field::traffic::Traffic);
+pub(crate) struct Span(Option<(std::time::Instant, dsig_field::traffic::Traffic)>);
 
 impl Span {
     pub(crate) fn now() -> Self {
-        Self(std::time::Instant::now(), dsig_field::traffic::snapshot())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self(trace_enabled().then(|| (std::time::Instant::now(), dsig_field::traffic::snapshot())))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self(None)
+        }
     }
 }
 
 pub(crate) fn trace(what: &str, start: Span, detail: core::fmt::Arguments<'_>) {
-    let traffic = dsig_field::traffic::snapshot().since(start.1);
-    eprintln!("[slab] {:>9.3} ms  {what}  {detail}  ({traffic})", start.0.elapsed().as_secs_f64() * 1e3);
+    if let Some((t0, snap)) = start.0 {
+        let traffic = dsig_field::traffic::snapshot().since(snap);
+        eprintln!("[slab] {:>9.3} ms  {what}  {detail}  ({traffic})", t0.elapsed().as_secs_f64() * 1e3);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,11 +223,18 @@ fn consolidated(
 /// Bind the proof's header (`wire.md` §2.3: opening descriptor words, layout words, statement byte
 /// string, commitment root); the opening inside it continues from what this returns.
 fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment: &BinCommitment, t: &mut BinTranscript) -> BoundStatement {
-    t.absorb_words(b"dsig-spine/pcs-params", &pcs_params.descriptor_words());
-    t.absorb_words(LABEL_LAYOUT, &layout.descriptor_words());
-    t.absorb_header(LABEL_STATEMENT, statement);
-    t.absorb_digest(LABEL_ROOT, &commitment.root);
-    BoundStatement::new(pcs_params, commitment)
+    BoundStatement::bind_with(
+        pcs_params,
+        commitment,
+        t,
+        b"dsig-spine/pcs-params",
+        LABEL_ROOT,
+        |_| {},
+        |t| {
+            t.absorb_words(LABEL_LAYOUT, &layout.descriptor_words());
+            t.absorb_header(LABEL_STATEMENT, statement);
+        },
+    )
 }
 
 fn params<E>(layout: &Layout, target: BinTarget) -> Result<BinPcsParams, SlabError<E>> {
@@ -415,6 +431,9 @@ impl SlabVerifier {
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, SlabError<core::convert::Infallible>> {
+        if !pcs_params.target.is_deployable() {
+            return Err(SlabError::Pcs(BinPcsError::Shape));
+        }
         let canonical = pcs_params.canonical().map_err(SlabError::Pcs)?;
         if pcs_params != canonical || pcs_params.bit_vars != layout.committed_vars() {
             return Err(SlabError::Pcs(BinPcsError::Shape));
@@ -429,6 +448,11 @@ impl SlabVerifier {
 
     pub fn params(&self) -> &BinPcsParams {
         &self.params
+    }
+
+    /// The transcript-bound statement token minted during [`Self::new`] / [`Self::new_with_params`].
+    pub fn bound_statement(&self) -> &BoundStatement {
+        &self.bound
     }
 
     /// Append externally verified table claims, absorbing their count, points and values into `t`
@@ -460,10 +484,98 @@ impl SlabVerifier {
         Ok(())
     }
 
+    /// Run a custom (for example deferred/holographic) verifier closure under the exact same
+    /// coprocessor run counter absorption as [`Self::run`].
+    pub fn run_custom<E>(
+        &mut self,
+        t: &mut BinTranscript,
+        f: impl FnOnce(&Layout, &mut BinTranscript) -> Result<Vec<Claim>, E>,
+    ) -> Result<(), SlabError<E>> {
+        t.absorb_word(LABEL_RUN, self.runs);
+        self.runs += 1;
+        let claims = f(&self.layout, t).map_err(SlabError::Coprocessor)?;
+        check_claims(&self.layout, &claims)?;
+        self.claims.extend(claims);
+        Ok(())
+    }
+
     /// Check the one opening of every collected claim. Until this returns `Ok`, nothing a
     /// coprocessor accepted is established.
     pub fn finish(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
         let claims = self.opening_claims(opening, t)?;
+        Ok(pcs::verify_bound(&self.bound, &self.commitment, &claims, &opening.pcs, t)?)
+    }
+
+    /// Collect prover-side tiling-weight advice for `opening`'s claim batch (empty when the opening
+    /// has no claim batch). Does not modify `self`.
+    pub fn collect_tiling_advice(&self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<Vec<BinExt>, OpeningError> {
+        if opening.commitment != self.commitment {
+            return Err(OpeningError::Commitment);
+        }
+        match (batched(&self.layout, &self.claims), opening.batch.as_ref()) {
+            (false, None) => Ok(Vec::new()),
+            (true, Some(b)) => {
+                let (r, _) = verify_claim_batch_bound_in(&self.bound_claims, &self.layout, &self.claims, b, t)
+                    .map_err(OpeningError::Batch)?;
+                crate::claim_batch::collect_tiling_advice(&self.layout, &self.claims, &r)
+                    .map_err(OpeningError::Batch)
+            }
+            _ => Err(OpeningError::Batch(ClaimBatchError::Shape)),
+        }
+    }
+
+    /// Deferred/holographic [`Self::opening_claims`]: verifies the claim batch without calling
+    /// `Layout::terms`, emitting `ClaimBatchTiling` obligations targeting `tiling_matrix_id` into
+    /// `acc`.
+    pub fn opening_claims_deferred(
+        &self,
+        tiling_matrix_id: dsig_binfield::BinDigest,
+        opening: &SlabOpening,
+        tiling_vals: &[BinExt],
+        acc: &mut dyn crate::carried_public::DeferredPublicEval,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<Claim>, OpeningError> {
+        if opening.commitment != self.commitment {
+            return Err(OpeningError::Commitment);
+        }
+        let claims = match (batched(&self.layout, &self.claims), opening.batch.as_ref()) {
+            (false, None) => {
+                if !tiling_vals.is_empty() {
+                    return Err(OpeningError::Batch(ClaimBatchError::Shape));
+                }
+                self.claims.clone()
+            }
+            (true, Some(b)) => vec![
+                crate::claim_batch::verify_claim_batch_bound_deferred(
+                    &self.bound_claims,
+                    tiling_matrix_id,
+                    self.layout.bit_vars(),
+                    self.layout.committed_vars(),
+                    &self.claims,
+                    b,
+                    tiling_vals,
+                    acc,
+                    t,
+                )
+                .map_err(OpeningError::Batch)?,
+            ],
+            _ => return Err(OpeningError::Batch(ClaimBatchError::Shape)),
+        };
+        t.align();
+        Ok(claims)
+    }
+
+    /// Deferred/holographic [`Self::finish`]: verifies the claim batch in deferred mode (emitting
+    /// tiling obligations into `acc`) and checks the single `BinPcs` opening.
+    pub fn finish_deferred(
+        self,
+        tiling_matrix_id: dsig_binfield::BinDigest,
+        opening: &SlabOpening,
+        tiling_vals: &[BinExt],
+        acc: &mut dyn crate::carried_public::DeferredPublicEval,
+        t: &mut BinTranscript,
+    ) -> Result<(), OpeningError> {
+        let claims = self.opening_claims_deferred(tiling_matrix_id, opening, tiling_vals, acc, t)?;
         Ok(pcs::verify_bound(&self.bound, &self.commitment, &claims, &opening.pcs, t)?)
     }
 

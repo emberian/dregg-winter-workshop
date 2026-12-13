@@ -7,14 +7,16 @@ description = "Zero-alloc #![no_std] SolanaKeccakSlab post-quantum ZK verifier c
 
 [features]
 default = []
-# Host prover: its random tape is `dsig_field::rng::XofRng` (TurboSHAKE256), keyed per proof.
-std = ["dep:dsig-field"]
+# Host prover & lattice staging helpers (`alloc` keeps wasm32 builds thread/libc-free).
+std = ["dsig-field/alloc", "dsig-lattice-pcs/alloc"]
 
 [dependencies]
-dsig-field = { path = "../dsig-field", default-features = false, optional = true }
+dsig-field = { path = "../dsig-field", default-features = false }
+dsig-lattice-pcs = { path = "../dsig-lattice-pcs", default-features = false }
 
 [dev-dependencies]
-dsig-field = { path = "../dsig-field", default-features = false }
+dsig-field = { path = "../dsig-field", default-features = false, features = ["alloc"] }
+dsig-lattice-pcs = { path = "../dsig-lattice-pcs", default-features = false, features = ["alloc"] }
 
 [target.'cfg(target_os = "solana")'.dependencies]
 pinocchio = { version = "0.12", default-features = false }

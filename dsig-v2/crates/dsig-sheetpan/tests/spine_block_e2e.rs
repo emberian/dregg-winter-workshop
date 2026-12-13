@@ -2,8 +2,7 @@
 //! (`bit_vars = 28`): two blocks proved from genesis, the second step verifying the first, each
 //! with its nullifier-tree block proof and seal, verified one at a time and as a chain.
 
-use dsig_binfield::BinTarget;
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_sheetpan::sorted_gap_nft::SortedGapTree;
 use dsig_sheetpan::{
@@ -65,9 +64,18 @@ fn two_spine_blocks_verify_from_genesis_and_cannot_be_recombined() {
     let other = SpineParams { circuits: &other_circuits, ..params };
     assert!(matches!(verify_sheetpan_block(&vk, &other, &v1, &b1), Err(BlockError::Tip(_))));
 
-    // Blocks out of order, a step paired with another block's body, and a body edited after
-    // its step was proved are all refused.
+    // Blocks out of order, a step paired with another block's body, a block with empty/mutated
+    // step canopies (C-07), and a body edited after its step was proved are all refused.
     assert!(verify_sheetpan_chain(&vk, &params, &[b1.clone(), b0.clone()]).is_err());
+    let mut empty_canopy_blk = b0.clone();
+    empty_canopy_blk.step.canopies = [Vec::new(), Vec::new()];
+    assert!(matches!(verify_sheetpan_block(&vk, &params, &v0, &empty_canopy_blk), Err(BlockError::Step(_))));
+    let mut mutated_canopy0_blk = b0.clone();
+    mutated_canopy0_blk.step.canopies[0][0][0] ^= 1;
+    assert!(matches!(verify_sheetpan_block(&vk, &params, &v0, &mutated_canopy0_blk), Err(BlockError::Step(_))));
+    let mut mutated_canopy1_blk = b0.clone();
+    mutated_canopy1_blk.step.canopies[1][0][0] ^= 1;
+    assert!(matches!(verify_sheetpan_block(&vk, &params, &v0, &mutated_canopy1_blk), Err(BlockError::Step(_))));
     let mixed = SheetpanSpineBlock { step: b1.step.clone(), body: b0.body.clone() };
     assert!(matches!(verify_sheetpan_block(&vk, &params, &v0, &mixed), Err(BlockError::Statement(_))));
     let mut resealed = b0.clone();

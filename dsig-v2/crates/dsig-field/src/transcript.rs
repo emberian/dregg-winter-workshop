@@ -103,6 +103,30 @@ impl Transcript {
         &self.sponge
     }
 
+    /// Snapshot `(sponge_state, sponge_pos, buffer, used)` for zero-alloc cursor checkpointing.
+    #[inline]
+    pub const fn raw_parts(&self) -> ([u64; 25], usize, [u8; 136], usize) {
+        let (st, pos, _) = self.sponge.raw_parts();
+        (st, pos, self.buffer, self.used)
+    }
+
+    /// Restore a TurboSHAKE256 (12-round) [`Transcript`] from a checkpoint; `None` if indices are out of range.
+    #[inline]
+    pub const fn from_raw_parts(
+        state: [u64; 25],
+        pos: usize,
+        buffer: [u8; 136],
+        used: usize,
+    ) -> Option<Self> {
+        if used > 136 {
+            return None;
+        }
+        match Sponge::from_raw_parts(state, pos, 12) {
+            Some(sponge) => Some(Self { sponge, buffer, used }),
+            None => None,
+        }
+    }
+
     pub fn absorb(&mut self, label: &[u8], data: &[u8]) {
         self.sponge.absorb(&(label.len() as u64).to_le_bytes());
         self.sponge.absorb(label);

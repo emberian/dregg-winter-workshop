@@ -7,7 +7,9 @@ license = "MIT OR Apache-2.0"
 description = "Three-custodian oblivious RAM over replicated secret shares: DPF scan reads and writes, tree ORAM, and HSS gates for a garbled RAM"
 
 [dependencies]
+dark-3pc-core = { path = "../dark-3pc-core" }
 dark-nonlin = { path = "../dark-nonlin" }
+dark-pcg-custody = { path = "../dark-pcg-custody" }
 hfhss-benches = { path = "../../benches" }
 rayon = "1.11"
 rand = "0.8"

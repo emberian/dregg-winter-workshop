@@ -27,7 +27,7 @@ Commits a shared binary bit table inside a single Merkle tree using subfield-com
 ### `WRegion` 64-Bit IR, Lean `CatenaLower`, Law #1 & Zero-Copy Parser Kit (`dsig-catena`, `dsig-hypergraph`, `dsig-piop`)
 - **`WRegion` & `CatenaLower` (`lean/Dsig/Compiler/{WRegion,CatenaLower}.lean`, `dsig-catena/src/bridge.rs`):** Exact wrapping 64-bit open-region hypergraph IR (`Gamma`, `Theta`, `AngelicWitness`, `Twist` `RamLoad`/`RamStore`, multi-table `ShoutRead`, `CoprocCall`) lowering upstream `catena-lang` CSR graphs inside Lean via `dsigc serve`. Deleting the Rust lowering (`lower.rs`, `softfloat.rs`) and closing multi-table `Shout` (`box_lookup`) emptied `OPEN_MOVES` (`OPEN_MOVES = 0`) in `crates/dsig-piop/tests/law1_ast_gate.rs`.
 - **3-primitive zero-copy parser kit (`lean/Dsig/Compiler/ZeroCopyParser.lean`, `dsig-hypergraph/src/zero_copy_parser.rs`):** `SliceView` (`O(1)` unaligned `1..=8`-byte reads via 2 aligned `u64` reads), `BijectiveTlv` (angelic skeletons for ASN.1 DER, dCBOR, and TLS 1.3 with minimal-length and cursor-coverage checks), and `ShoutDfa` (`1` lookup per byte with exact char-2 1-hotness).
-- **Lean-emitted coprocessors (`dsig-realcrypto`, `dsig-certs`, `dsig-agg`, `dsig-zkstripe`):** SHA-256, AES-128-GCM (`blocks ∈ {2, 4, 7}`, `ctr_blocks ∈ {1, 4}`), ML-DSA-65, leanSPHINCS/XMSS, AKIA NFA-absence (used by `keygate`), Farkas/LRAT/tropical/Datalog/Kripke certificates, and tensor hypergraphs (`dsig-hypergraph`), all wired to `Everyday80` and `Standard128` WHIR schedules (`dsig-whir::SecurityTier`, `dsig-piop::prove_zk_with_tier`).
+- **Lean-emitted coprocessors (`dsig-realcrypto`, `dsig-certs`, `dsig-agg`, `dsig-calltree`):** SHA-256, AES-128-GCM (`blocks ∈ {2, 4, 7}`, `ctr_blocks ∈ {1, 4}`), ML-DSA-65, leanSPHINCS/XMSS, AKIA NFA-absence (used by `keygate`), Farkas/LRAT/tropical/Datalog/Kripke certificates, and tensor hypergraphs (`dsig-hypergraph`), all wired to `Everyday80` and `Standard128` WHIR schedules (`dsig-whir::SecurityTier`, `dsig-piop::prove_zk_with_tier`).
 
 ### Optimistic Condenser Slashing & Seeded One-Hot Garbled LUTs (`dsig-hypergraph`, `lean/Dsig/CondenserSlashSound.lean`)
 - **Committed condenser steps:** linear droplet peeling, exact field fixed-point rescaling, and quantized SiLU/RMSNorm `Lookup`s produce hiding `C_in → C_out` transitions with a `32 B` sequence-bound receipt and no ZK proof on the happy path.
@@ -50,7 +50,7 @@ Commits a shared binary bit table inside a single Merkle tree using subfield-com
 | `#![no_std]` `TTRP-PikkuFold` (`N = 2^28`) | `Everyday80` (`K_4`, `m_JL=320`) / `Standard128` (`K_8`, `m_JL=544`) | **`5,580 B` (`5.45 KiB`)** / **`7,630 B` (`7.45 KiB`)** | `14,452 B` / `18,548 B` PDA · exact `i64` Q16 `\|\|c\|\|_op <= 18` |
 | Legacy Ext5 `FBA1` (`N = 256`) | EPYC Milan + Agave 4.3.2 LiteSVM | `1,023.1 ms` clear · `25.0k / 31.2k CU` (`op1` / `op2`) | `1,428 B` cert · `1,014 B` tx (`UnixRing` 2-order e2e: `2.08 s`) |
 
-Lean 4 proofs in [`lean/Dsig/`](lean/Dsig/), [`lean-real/`](lean-real/), and [`lean-arklib/`](lean-arklib/) cover descriptor semantics, `CircleP256`, `PikkuFoldSound`, `WRegion`/`CatenaLower`, `ZeroCopyParser`, and `Everyday80`/`Standard128` concrete security schedules; `lake exe dsig-emit --check` checks emitted `.dsig.cbor` pins byte-for-byte, and `dsig-satkat` cross-checks Lean `checkSatBool` against the Rust interpreter on honest and mutated witnesses.
+Lean 4 proofs in [`lean/Dsig/`](lean/Dsig/), [`lean-real/`](lean-real/), and [`lean-proximity/`](lean-proximity/) cover descriptor semantics, `CircleP256`, `PikkuFoldSound`, `WRegion`/`CatenaLower`, `ZeroCopyParser`, novel-basis BaseFold proximity (`[CWYZ26]` Theorem 4.10), and `Everyday80`/`Standard128` concrete security schedules; `lake exe dsig-emit --check` checks emitted `.dsig.cbor` pins byte-for-byte, and `dsig-satkat` cross-checks Lean `checkSatBool` against the Rust interpreter on honest and mutated witnesses.
 
 ## Run Locally
 
@@ -75,9 +75,9 @@ Additional entry points: `cargo check --no-default-features -p dsig-field -p dsi
 | `dsig-whir`, `dsig-piop`, `dsig-spine` | `Everyday80`/`Standard128` WHIR, Lean descriptor interpreter, shared bit-table spine (`word_ops`, `intmul`, `shout`, `circuit`, `wiring`) |
 | `dsig-keccak-gkr`, `dsig-twist`, `dsig-ring-switch` | Batched `Keccak-p[1600]` GKR over `GF(2^320)`, `Twist` R/W memory, `BitZ` ring-switching |
 | `dsig-lattice-pcs`, `dsig-compress`, `dsig-vulkan` | `#![no_std]` `Ring71`/`TTRP-PikkuFold`, `Radix8-Ajtai-Dot4`, OuterLab wrapping, Vulkan SPIR-V WMMA/packed/WHIR kernels |
-| `dsig-realcrypto`, `dsig-agg`, `dsig-certs`, `dsig-zkstripe` | SHA-256, AES-128-GCM, P-256, ML-DSA-65, leanSPHINCS/XMSS, AKIA NFA-absence, Farkas/LRAT/tropical/Datalog certs, call-tree receipts |
+| `dsig-realcrypto`, `dsig-agg`, `dsig-certs`, `dsig-calltree` | SHA-256, AES-128-GCM, P-256, ML-DSA-65, leanSPHINCS/XMSS, AKIA NFA-absence, Farkas/LRAT/tropical/Datalog certs, call-tree receipts |
 | `dsig-hypergraph`, `dsig-catena`, `dsig-dark-coord`, `dsig-satkat` | Open-hypergraph tensor AD & `zero_copy_parser`, `dsigc` Catena bridge, 3-custodian dark FBA (`FBA1`)/Dispatch/CCE, Lean/Rust KATs |
-| `lean/`, `lean-real/`, `lean-arklib/`, `notes/` | Lean 4 soundness proofs, concrete security certificates, `GROUNDING.md`, `notes/law1-inventory.md`, `notes/theorem-chain.md` |
+| `lean/`, `lean-real/`, `lean-proximity/`, `notes/` | Lean 4 soundness proofs, concrete security certificates, `GROUNDING.md`, `notes/law1-inventory.md`, `notes/theorem-chain.md` |
 
 ## Assumptions & Scope
 

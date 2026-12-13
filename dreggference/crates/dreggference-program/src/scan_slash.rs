@@ -153,13 +153,17 @@ fn judge(program: &Address, accounts: &[AccountView], now: u64) -> Result<Convic
         node_identity,
         now,
     )?;
+    let (active_rows, _) = dreggference_wire::col_dispute::dispute58::decode_packed_m_rows(
+        admitted.receipt.m_rows,
+    )
+    .map_err(|_| err(DreggError::StreamDisputeInvalid))?;
     let statement = ScanStatement {
         scale_mode: ScaleMode::from_u8(model.scale_mode).ok_or(err(DreggError::StreamDisputeInvalid))?,
         scale_shift_s: model.scale_shift_s,
         w_mat_root: admitted.w_matrix_root,
         query_root: admitted.receipt.query_root,
         y_root: admitted.receipt.y_root,
-        m_rows: admitted.receipt.m_rows,
+        m_rows: active_rows,
         dim_k: admitted.dim_k,
         dim_n: admitted.dim_n,
     };

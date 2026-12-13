@@ -1,0 +1,1507 @@
+import Dsig.Compiler.SlabDsl
+import PanZk.Authmesh.Pool5SpendSlabEmit
+import PanZk.Authmesh.CoReceiptFillSlabEmit
+import PanZk.Authmesh.Pool5ConsolidateSlabEmit
+import PanZk.Authmesh.UniformBlindVcSlabEmit
+
+/-!
+# Law #1 `DRGPOOL5` `2-in / 2-out` Gasless JoinSplit + Zero-Wait Association-Set PoI + Scoped `vk_audit`
+
+Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit constructions, compact
+`WPRG` v1 + `SLBC` v2 (`UniformRowBlock` Keccak bank) emitters, finite-trace `TraceCollision`
+falsifiability teeth, and machine-checked soundness proofs covering three core shielded-pool
+primitives:
+
+1. **Gasless `2-in / 2-out` `Pool5JoinSplit` (`pool5JoinSplitCircuit d`):**
+   * Consumes **2** shielded `135 B` `DRGPOOL5` inputs (`in0`, `in1`). Either slot may be a
+     zero-value dummy note (`isDummy = allOnes → amt = 0`) that STILL derives a fresh
+     `111 B` `note5Nullifier` from a random salt while skipping Merkle-root membership, keeping
+     1-note and 2-note spends indistinguishable on the wire.
+   * Enforces the 1-Note-1-Nullifier Law (`appTag = [0, 0, 0, 0]` on every real input),
+     strictly distinct input nullifiers (`nf0 ≠ nf1`), and overflow-free 64-bit natural-number
+     conservation:
+     `inVal0 + inVal1 = outNoteVal0 + outNoteVal1 + publicWithdrawAmount + relayerFee < 2 ^ 64`.
+   * Deterministically binds `(recipient, relayer, relayerFee, publicWithdrawAmount,
+     targetChainScope, memoHash)` in-circuit into `relayerRecipientBinding`, preventing untrusted
+     gas relayers from redirecting funds, stealing fees, replaying across chains, or inflating
+     `relayerFee`.
+   * Allows arbitrary `outAppTag0` on `outNote0` (enabling atomic merge + relayer fee + shielded
+     change in `outNote1` + typed `ShieldedCoReceipt` / `PayWord` note creation in `outNote0` in
+     one proof) while enforcing `outAppTag1 = [0, 0, 0, 0]` on standard change `outNote1`.
+   * Emits salted `DRGLINK/BUS/v1` port commitments `(poiLinkCommit0, poiLinkCommit1)` binding
+     `(cmIn_i, leafIdx_i, poolScope, dummyFlag_i)` for zero-wait Proof-of-Innocence composition.
+
+2. **Zero-Wait Cryptographic Proof-of-Innocence (`pool5AssociationProofCircuit d`):**
+   * Compact `SLBC` v2 circuit (`UniformRowBlock` Keccak bank of `3 + 2 * d` permutations)
+     linking to `Pool5JoinSplit` via `DRGLINK/BUS/v1` (`poiLinkCommit`).
+   * Supports venue/user-selected `modeMask ∈ {0 = CleanInclusion, 1 = BadGapExclusion, 2 = Both}`:
+     - **Inclusion:** proves `assocCleanLeaf(depositLeafIdx, noteCm)` is a member of any chosen
+       4-ary clean-deposits tree `cleanAssocRoot` without revealing `depositLeafIdx` or `noteCm`.
+     - **Exclusion:** proves `assocGapLeaf(badGapLo, badGapHi)` is a member of a sorted-gap
+       bad-deposits tree `badGapRoot` with strict containment
+       `badGapLo < depositLeafIdx + 1 < badGapHi` (shifting by `+ 1` so leaf index `0` fits
+       inside `(0, badGapHi)` cleanly).
+     - Dummy JoinSplit slots (`dummyFlag = 1`, bound inside `poiLinkCommit`) pass cleanly without
+       leaking whether a transaction spent 1 or 2 real notes.
+
+3. **Scoped Read-Only FaceID-PRF Viewing Key (`vk_audit`):**
+   * Formalizes domain separation between `"DRGPOOL5/VIEW-AUDIT/v1"` (`vk_audit`) and spend
+     derivation (`"DRGPOOL5/SPEND-KEY/v1"` and `"DRGPOOL5/SPEND/v1"`), proving
+     `tooth_viewing_key_cannot_derive_nullifier`: `vk_audit` carries zero spend or
+     nullifier-derivation authority without a concrete two-query `TurboSHAKE256` collision.
+-/
+
+namespace PanZk.Authmesh.Pool5JoinSplitAndPoi
+
+open Dsig.Compiler.SlabCircuit
+open Dsig.Compiler.SlabGadgets
+open Dsig.Compiler.SlabKeccak
+open Dsig.Compiler.SlabDsl
+open PanZk.Authmesh.PoolSpend
+  (hash32Lo nodeTag poolDomain QuadStep StepWF pathRoot treeNode treeNode_length
+   Pool poolLeaf poolLeaf_length SpongeQuery TraceCollision TraceCollision.pair emptyLeaf
+   encodeSlabCircuitWprg wprgTotalTerms)
+open PanZk.Authmesh.Pool5Spend
+  (pk5Tag own5Tag note5Tag nf5Tag pool5Depth pkPrf5 ownerRoot5 note5Words note5Commit
+   note5Nullifier QuadMemberAt pool5Root SlotResolved slotResolved_of_member four_pow_eq_two_pow
+   pool5Note_msg_bytes pool5Nullifier_msg_bytes ownerRoot5_msg_bytes
+   pool5_distinct_note_openings_collision)
+open PanZk.Authmesh.CoReceiptFill
+  (busPortLinkTag turboShake1Block32_eq_hash32Lo StrictOneHot3 assertStrictOneHot3
+   assertStrictOneHot3_pubIoRev assertStrictOneHot3_sound assertGatedEqConstW
+   assertGatedEqConstW_pubIoRev assertGatedEqConstW_sound assertNonZeroVec4
+   assertNonZeroVec4_pubIoRev assertNonZeroVec4_sound quadMerkleStepW
+   quadMerkleStepW_pubIoRev quadMerkleClimbW_sound)
+open PanZk.Authmesh.Pool5Consolidate
+  (assertZeroWhenMaskAllOnesVec assertZeroWhenMaskAllOnesVec_pubIoRev
+   assertZeroWhenMaskAllOnesVec_sound)
+open PanZk.Authmesh.UniformBlindVc
+  (keccakBankBlock keccakBankBlock_sat_slot allocKeccakBank allocKeccakBank_pubIoRev
+   allocKeccakBank_sound absorbIntoSlotW absorbIntoSlotW_pubIoRev absorbIntoSlotW_sound
+   quadMerkleStepSlotW quadMerkleStepSlotW_pubIoRev quadMerkleClimbSlotW_sound)
+
+set_option autoImplicit false
+
+/-! ## 1. Domain Tags & Pure Cryptographic Specifications -/
+
+/-- `"DRGJS5/ROUTE/v1"` (`15` bytes): `15 + 96 = 111 B ≤ 135 B` (1 `Keccak-p[1600,12]` block). -/
+def jsRouteTag : List UInt8 :=
+  [0x44, 0x52, 0x47, 0x4A, 0x53, 0x35, 0x2F, 0x52, 0x4F, 0x55, 0x54, 0x45, 0x2F, 0x76, 0x31]
+
+/-- `"DRGJS5/BIND/v1"` (`14` bytes): `14 + 80 = 94 B ≤ 135 B` (1 `Keccak-p[1600,12]` block). -/
+def jsBindTag : List UInt8 :=
+  [0x44, 0x52, 0x47, 0x4A, 0x53, 0x35, 0x2F, 0x42, 0x49, 0x4E, 0x44, 0x2F, 0x76, 0x31]
+
+/-- `"DRGPOI/CLN/v1"` (`13` bytes): `13 + 40 = 53 B ≤ 135 B` (1 block). -/
+def poiCleanLeafTag : List UInt8 :=
+  [0x44, 0x52, 0x47, 0x50, 0x4F, 0x49, 0x2F, 0x43, 0x4C, 0x4E, 0x2F, 0x76, 0x31]
+
+/-- `"DRGPOI/GAP/v1"` (`13` bytes): `13 + 16 = 29 B ≤ 135 B` (1 block). -/
+def poiGapLeafTag : List UInt8 :=
+  [0x44, 0x52, 0x47, 0x50, 0x4F, 0x49, 0x2F, 0x47, 0x41, 0x50, 0x2F, 0x76, 0x31]
+
+/-- `"DRGPOOL5/VIEW-AUDIT/v1"` (`22` bytes): `22 + 32 = 54 B ≤ 135 B` (1 block). -/
+def viewAuditTag : List UInt8 :=
+  [0x44, 0x52, 0x47, 0x50, 0x4F, 0x4F, 0x4C, 0x35, 0x2F,
+   0x56, 0x49, 0x45, 0x57, 0x2D, 0x41, 0x55, 0x44, 0x49, 0x54, 0x2F, 0x76, 0x31]
+
+/-- `"DRGPOOL5/SPEND-KEY/v1"` (`21` bytes): `21 + 32 = 53 B ≤ 135 B` (1 block). -/
+def spendKeyTag : List UInt8 :=
+  [0x44, 0x52, 0x47, 0x50, 0x4F, 0x4F, 0x4C, 0x35, 0x2F,
+   0x53, 0x50, 0x45, 0x4E, 0x44, 0x2D, 0x4B, 0x45, 0x59, 0x2F, 0x76, 0x31]
+
+/-- `"DRGPOOL5/SPEND/v1"` (`17` bytes): legacy spend-key tag (`17 + 32 = 49 B ≤ 135 B`). -/
+def spendKeyV1Tag : List UInt8 :=
+  [0x44, 0x52, 0x47, 0x50, 0x4F, 0x4F, 0x4C, 0x35, 0x2F,
+   0x53, 0x50, 0x45, 0x4E, 0x44, 0x2F, 0x76, 0x31]
+
+/-- Canonical `DRGLINK/BUS/v1` schema identifier for `Pool5JoinSplit ↔ Pool5AssociationProof`. -/
+def poiBusSchemaV1 : BitVec 64 := 0x504F493500000001#64
+
+/-- Intermediate routing hash binding `(recipient, relayer, targetChainScope)` (`111 B`, 1 block). -/
+def joinSplitRouteHash (recipient relayer targetChainScope : List (BitVec 64)) : List (BitVec 64) :=
+  hash32Lo jsRouteTag (recipient ++ relayer ++ targetChainScope)
+
+/-- Deterministic in-circuit gasless relayer + recipient + chain-scope + memo binding
+(`94 B` outer block over `joinSplitRouteHash`). -/
+def joinSplitBinding (recipient relayer : List (BitVec 64))
+    (relayerFee publicWithdrawAmount : BitVec 64)
+    (targetChainScope memoHash : List (BitVec 64)) : List (BitVec 64) :=
+  hash32Lo jsBindTag
+    (joinSplitRouteHash recipient relayer targetChainScope ++
+      [relayerFee, publicWithdrawAmount] ++ memoHash)
+
+/-- Canonical 10-word (`80 B`) `DRGLINK/BUS/v1` PoI link payload:
+`noteCm (32 B) || depositLeafIdx (8 B) || poolScope (32 B) || dummyFlag (8 B)`. -/
+def poiBusWords (noteCm : List (BitVec 64)) (depositLeafIdx : BitVec 64)
+    (poolScope : List (BitVec 64)) (dummyFlag : BitVec 64) : List (BitVec 64) :=
+  noteCm ++ [depositLeafIdx] ++ poolScope ++ [dummyFlag]
+
+/-- Salted `134 B` 1-block `DRGLINK/BUS/v1` commitment linking `Pool5JoinSplit` to
+`Pool5AssociationProof`. -/
+def poiBusCommit (busSchema : BitVec 64) (noteCm : List (BitVec 64))
+    (depositLeafIdx : BitVec 64) (poolScope : List (BitVec 64))
+    (dummyFlag : BitVec 64) (busSalt : List (BitVec 64)) : List (BitVec 64) :=
+  hash32Lo busPortLinkTag
+    ([busSchema] ++ poiBusWords noteCm depositLeafIdx poolScope dummyFlag ++ busSalt)
+
+/-- Clean-deposits association-set leaf (`53 B`, 1 block). -/
+def assocCleanLeaf (depositLeafIdx : BitVec 64) (noteCm : List (BitVec 64)) : List (BitVec 64) :=
+  hash32Lo poiCleanLeafTag ([depositLeafIdx] ++ noteCm)
+
+/-- Sorted-gap bad-deposits tree leaf (`29 B`, 1 block), representing open interval `(lo, hi)`
+over shifted deposit keys `depositLeafIdx + 1`. -/
+def assocGapLeaf (badGapLo badGapHi : BitVec 64) : List (BitVec 64) :=
+  hash32Lo poiGapLeafTag [badGapLo, badGapHi]
+
+/-- Domain-separated read-only audit viewing key derived from the FaceID WebAuthn PRF root. -/
+def vkAuditFromPrf (sPrf : List (BitVec 64)) : List (BitVec 64) :=
+  hash32Lo viewAuditTag sPrf
+
+/-- Domain-separated spend key derived from the FaceID WebAuthn PRF root (`DRGPOOL5/SPEND-KEY/v1`). -/
+def skSpendFromPrf (sPrf : List (BitVec 64)) : List (BitVec 64) :=
+  hash32Lo spendKeyTag sPrf
+
+/-- Legacy spend key derived from the FaceID WebAuthn PRF root (`DRGPOOL5/SPEND/v1`). -/
+def skSpendV1FromPrf (sPrf : List (BitVec 64)) : List (BitVec 64) :=
+  hash32Lo spendKeyV1Tag sPrf
+
+theorem joinSplitRouteHash_msg_bytes (recipient relayer targetChainScope : List (BitVec 64))
+    (hr : recipient.length = 4) (hl : relayer.length = 4) (hc : targetChainScope.length = 4) :
+    jsRouteTag.length + 8 * (recipient ++ relayer ++ targetChainScope).length = 111 := by
+  have htag : jsRouteTag.length = 15 := rfl
+  simp only [List.length_append]
+  omega
+
+theorem joinSplitBinding_msg_bytes (routeHash memoHash : List (BitVec 64))
+    (relayerFee publicWithdrawAmount : BitVec 64)
+    (hroute : routeHash.length = 4) (hmemo : memoHash.length = 4) :
+    jsBindTag.length + 8 * (routeHash ++ [relayerFee, publicWithdrawAmount] ++ memoHash).length = 94 := by
+  have htag : jsBindTag.length = 14 := rfl
+  simp only [List.length_append, List.length_cons, List.length_nil]
+  omega
+
+theorem poiBusCommit_msg_bytes (busSchema depositLeafIdx dummyFlag : BitVec 64)
+    (noteCm poolScope busSalt : List (BitVec 64))
+    (hcm : noteCm.length = 4) (hsc : poolScope.length = 4) (hsalt : busSalt.length = 4) :
+    busPortLinkTag.length +
+      8 * ([busSchema] ++ poiBusWords noteCm depositLeafIdx poolScope dummyFlag ++ busSalt).length = 134 := by
+  have htag : busPortLinkTag.length = 14 := rfl
+  simp only [poiBusWords, List.length_append, List.length_cons, List.length_nil]
+  omega
+
+theorem assocCleanLeaf_msg_bytes (depositLeafIdx : BitVec 64) (noteCm : List (BitVec 64))
+    (hcm : noteCm.length = 4) :
+    poiCleanLeafTag.length + 8 * ([depositLeafIdx] ++ noteCm).length = 53 := by
+  have htag : poiCleanLeafTag.length = 13 := rfl
+  simp only [List.length_append, List.length_singleton]
+  omega
+
+theorem assocGapLeaf_msg_bytes (badGapLo badGapHi : BitVec 64) :
+    poiGapLeafTag.length + 8 * ([badGapLo, badGapHi] : List (BitVec 64)).length = 29 := rfl
+
+/-! ## 2. Local `SlabM` Helpers (`assertZeroWhenMaskAllOnesW`, `assertNeqVec4`, `assertGatedLtW`) -/
+
+/-- Mask-gated zero word: when `mask = allOnes`, forces `x = 0#64`. -/
+def assertZeroWhenMaskAllOnesW (mask x : WWord) : SlabM Unit :=
+  emitRow ⟨mask.lin, x.lin, SlabLin.zero⟩
+
+@[simp] theorem assertZeroWhenMaskAllOnesW_pubIoRev (mask x : WWord) (s : SlabSt) :
+    ((assertZeroWhenMaskAllOnesW mask x).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertZeroWhenMaskAllOnesW_sound (w : Nat → BitVec 64) (mask x : WWord) :
+    SlabSound w (assertZeroWhenMaskAllOnesW mask x)
+      (fun _ => mask.val w = BitVec.allOnes 64 → x.val w = 0#64) := by
+  refine (emitRow_sound w _).weaken fun _ h hm => ?_
+  rw [andZero_sat_iff, WWord.eval_lin, WWord.eval_lin, hm, BitVec.allOnes_and] at h
+  exact h
+
+/-- Constrain two 4-word vectors to be distinct (`a.vals w ≠ b.vals w`). -/
+def assertNeqVec4 (a b : WVec 4) : SlabM Unit := do
+  let diff ← allocPrivVec 4
+  emitRows (((a.words.zip b.words).zip diff.words).map fun ((aw, bw), dw) =>
+    SlabAndRow.eqLin dw.lin (aw.lin.xor bw.lin))
+  assertNonZeroVec4 diff
+
+@[simp] theorem assertNeqVec4_pubIoRev (a b : WVec 4) (s : SlabSt) :
+    ((assertNeqVec4 a b).run s).2.pubIoRev = s.pubIoRev := by
+  simp [assertNeqVec4]
+
+theorem assertNeqVec4_sound (w : Nat → BitVec 64) (a b : WVec 4) :
+    SlabSound w (assertNeqVec4 a b) (fun _ => a.vals w ≠ b.vals w) := by
+  unfold assertNeqVec4
+  apply (allocPrivVec_sound w 4).step; intro diff _
+  apply (emitRows_sound w _).step; intro _ hxor
+  refine (assertNonZeroVec4_sound w diff).weaken fun _ hnz hab => ?_
+  rcases a with ⟨aws, ha⟩
+  rcases b with ⟨bws, hb⟩
+  rcases diff with ⟨dws, hd⟩
+  rcases aws with _ | ⟨a0, _ | ⟨a1, _ | ⟨a2, _ | ⟨a3, _ | _⟩⟩⟩⟩ <;> try cases ha
+  rcases bws with _ | ⟨b0, _ | ⟨b1, _ | ⟨b2, _ | ⟨b3, _ | _⟩⟩⟩⟩ <;> try cases hb
+  rcases dws with _ | ⟨d0, _ | ⟨d1, _ | ⟨d2, _ | ⟨d3, _ | _⟩⟩⟩⟩ <;> try cases hd
+  simp only [WVec.vals, List.map_cons, List.map_nil, List.cons.injEq, and_true] at hab
+  obtain ⟨e0, e1, e2, e3⟩ := hab
+  simp only [List.zip_cons_cons, List.zip_nil_left, List.map_cons, List.map_nil,
+    List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at hxor
+  obtain ⟨h0, h1, h2, h3⟩ := hxor
+  rw [eqLin_sat_iff, eval_xor, WWord.eval_lin, WWord.eval_lin, WWord.eval_lin, e0, BitVec.xor_self] at h0
+  rw [eqLin_sat_iff, eval_xor, WWord.eval_lin, WWord.eval_lin, WWord.eval_lin, e1, BitVec.xor_self] at h1
+  rw [eqLin_sat_iff, eval_xor, WWord.eval_lin, WWord.eval_lin, WWord.eval_lin, e2, BitVec.xor_self] at h2
+  rw [eqLin_sat_iff, eval_xor, WWord.eval_lin, WWord.eval_lin, WWord.eval_lin, e3, BitVec.xor_self] at h3
+  apply hnz
+  simp only [WVec.vals, List.map_cons, List.map_nil, List.replicate_succ, List.replicate_zero,
+    h0, h1, h2, h3]
+
+/-- Mask-gated strict `<`: when `mask = allOnes`, enforces `(a.val w).toNat < (b.val w).toNat`
+(1 carry word, 2 AND rows). -/
+def assertGatedLtW (mask a b : WWord) : SlabM Unit := do
+  let c ← allocPrivWord
+  emitRows [carryRow a.lin b.lin.not (SlabLin.const 1#64) c.idx,
+            topBitRow (.sel mask.idx) c.idx 0#64]
+
+@[simp] theorem assertGatedLtW_pubIoRev (mask a b : WWord) (s : SlabSt) :
+    ((assertGatedLtW mask a b).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertGatedLtW_sound (w : Nat → BitVec 64) (mask a b : WWord) :
+    SlabSound w (assertGatedLtW mask a b)
+      (fun _ => mask.val w = BitVec.allOnes 64 → (a.val w).toNat < (b.val w).toNat) := by
+  unfold assertGatedLtW
+  apply (allocPrivWord_sound w).step; intro c _
+  refine (emitRows_sound w _).weaken fun _ h hm => ?_
+  have hAtom := Atom.compile_sound (.sel mask.idx) c.idx (.lt (.word a.idx) (.word b.idx)) [] w h
+    (by simp [Atom.compile]) hm
+  simpa [Atom.Holds, Op.val, Op.lin, eval_word, WWord.val] using hAtom
+
+/-! ## 3. Law #1 `2-in / 2-out` Gasless `Pool5JoinSplit` (`pool5JoinSplitCircuit`) -/
+
+/-- Public statement handles of `pool5JoinSplitCircuit` (`42` `u64` words):
+`poolRoot(4) || poolScope(4) || nf0(4) || nf1(4) || cmOut0(4) || cmOut1(4) || pubAsset(4) ||
+ publicWithdrawAmount(1) || relayerFee(1) || relayerRecipientBinding(4) ||
+ poiLinkCommit0(4) || poiLinkCommit1(4)`. -/
+structure Pool5JoinSplitPubWires where
+  poolRoot                : WVec 4
+  poolScope               : WVec 4
+  nf0                     : WVec 4
+  nf1                     : WVec 4
+  cmOut0                  : WVec 4
+  cmOut1                  : WVec 4
+  pubAsset                : WVec 4
+  publicWithdrawAmount    : WWord
+  relayerFee              : WWord
+  relayerRecipientBinding : WVec 4
+  poiLinkCommit0          : WVec 4
+  poiLinkCommit1          : WVec 4
+
+/-- Canonical `42`-word public statement encoding for `pool5JoinSplitCircuit`. -/
+def mkJoinSplitPubIo (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64))
+    (publicWithdrawAmount relayerFee : BitVec 64)
+    (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64)) : List (BitVec 64) :=
+  poolRoot ++ poolScope ++ nf0 ++ nf1 ++ cmOut0 ++ cmOut1 ++ pubAsset ++
+    [publicWithdrawAmount, relayerFee] ++
+    relayerRecipientBinding ++ poiLinkCommit0 ++ poiLinkCommit1
+
+def Pool5JoinSplitPubWires.toPubIo (p : Pool5JoinSplitPubWires) (w : Nat → BitVec 64) :
+    List (BitVec 64) :=
+  mkJoinSplitPubIo (p.poolRoot.vals w) (p.poolScope.vals w) (p.nf0.vals w) (p.nf1.vals w)
+    (p.cmOut0.vals w) (p.cmOut1.vals w) (p.pubAsset.vals w)
+    (p.publicWithdrawAmount.val w) (p.relayerFee.val w)
+    (p.relayerRecipientBinding.vals w) (p.poiLinkCommit0.vals w) (p.poiLinkCommit1.vals w)
+
+/-- Decoded validity witness of one input slot of `pool5JoinSplitCircuit`. -/
+structure ValidJoinSplitInput (d : Nat)
+    (poolRoot poolScope txAsset nf poiLinkCommit : List (BitVec 64))
+    (inVal : BitVec 64) : Type where
+  isDummy       : Bool
+  skSpend       : List (BitVec 64)
+  guardRoot     : List (BitVec 64)
+  asset         : List (BitVec 64)
+  appTag        : List (BitVec 64)
+  salt          : List (BitVec 64)
+  leafIdx       : BitVec 64
+  busSalt       : List (BitVec 64)
+  hsk           : skSpend.length = 4
+  hguard        : guardRoot.length = 4
+  hasset        : asset.length = 4
+  happ          : appTag.length = 4
+  hsalt         : salt.length = 3
+  hbusSalt      : busSalt.length = 4
+  hleafBnd      : leafIdx.toNat < 4 ^ d
+  hdummyZero    : isDummy = true → inVal = 0#64
+  hrealAsset    : isDummy = false → asset = txAsset
+  hrealStandard : isDummy = false → appTag = List.replicate 4 0#64
+  hnf           : nf = note5Nullifier skSpend
+    (note5Commit asset inVal (ownerRoot5 (pkPrf5 skSpend) guardRoot) appTag salt)
+    leafIdx poolScope
+  hpoiLink      : poiLinkCommit = poiBusCommit poiBusSchemaV1
+    (note5Commit asset inVal (ownerRoot5 (pkPrf5 skSpend) guardRoot) appTag salt)
+    leafIdx poolScope (if isDummy then 1#64 else 0#64) busSalt
+  hrealMember   : isDummy = false →
+    QuadMemberAt d poolRoot
+      (note5Commit asset inVal (ownerRoot5 (pkPrf5 skSpend) guardRoot) appTag salt)
+      leafIdx.toNat
+
+/-- Complete decoded validity witness of a `2-in / 2-out` gasless `Pool5JoinSplit`. -/
+structure ValidPool5JoinSplit (d : Nat)
+    (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64))
+    (publicWithdrawAmount relayerFee : BitVec 64)
+    (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64)) : Type where
+  txAsset          : List (BitVec 64)
+  inVal0           : BitVec 64
+  inVal1           : BitVec 64
+  in0              : ValidJoinSplitInput d poolRoot poolScope txAsset nf0 poiLinkCommit0 inVal0
+  in1              : ValidJoinSplitInput d poolRoot poolScope txAsset nf1 poiLinkCommit1 inVal1
+  outVal0          : BitVec 64
+  outOwner0        : List (BitVec 64)
+  outAppTag0       : List (BitVec 64)
+  outSalt0         : List (BitVec 64)
+  outVal1          : BitVec 64
+  outOwner1        : List (BitVec 64)
+  outSalt1         : List (BitVec 64)
+  recipient        : List (BitVec 64)
+  relayer          : List (BitVec 64)
+  targetChainScope : List (BitVec 64)
+  memoHash         : List (BitVec 64)
+  htxAsset         : txAsset.length = 4
+  houtOwner0       : outOwner0.length = 4
+  houtAppTag0      : outAppTag0.length = 4
+  houtSalt0        : outSalt0.length = 3
+  houtOwner1       : outOwner1.length = 4
+  houtSalt1        : outSalt1.length = 3
+  hrecipient       : recipient.length = 4
+  hrelayer         : relayer.length = 4
+  htargetChain     : targetChainScope.length = 4
+  hmemoHash        : memoHash.length = 4
+  hnfDistinct      : nf0 ≠ nf1
+  hconserve        : inVal0.toNat + inVal1.toNat =
+    outVal0.toNat + outVal1.toNat + publicWithdrawAmount.toNat + relayerFee.toNat
+  hinNoOverflow    : inVal0.toNat + inVal1.toNat < 2 ^ 64
+  hcmOut0          : cmOut0 = note5Commit txAsset outVal0 outOwner0 outAppTag0 outSalt0
+  hcmOut1          : cmOut1 = note5Commit txAsset outVal1 outOwner1 (List.replicate 4 0#64) outSalt1
+  hpubAssetOn      : (publicWithdrawAmount ≠ 0#64 ∨ relayerFee ≠ 0#64) → pubAsset = txAsset
+  hpubAssetOff     : (publicWithdrawAmount = 0#64 ∧ relayerFee = 0#64) →
+    pubAsset = List.replicate 4 0#64
+  hbinding         : relayerRecipientBinding =
+    joinSplitBinding recipient relayer relayerFee publicWithdrawAmount targetChainScope memoHash
+
+/-- Allocate all `42` public words of `pool5JoinSplitCircuit`. -/
+def allocPool5JoinSplitPub : SlabM Pool5JoinSplitPubWires := do
+  let poolRoot                ← allocPubVec 4
+  let poolScope               ← allocPubVec 4
+  let nf0                     ← allocPubVec 4
+  let nf1                     ← allocPubVec 4
+  let cmOut0                  ← allocPubVec 4
+  let cmOut1                  ← allocPubVec 4
+  let pubAsset                ← allocPubVec 4
+  let publicWithdrawAmount    ← allocPubWord
+  let relayerFee              ← allocPubWord
+  let relayerRecipientBinding ← allocPubVec 4
+  let poiLinkCommit0          ← allocPubVec 4
+  let poiLinkCommit1          ← allocPubVec 4
+  return { poolRoot, poolScope, nf0, nf1, cmOut0, cmOut1, pubAsset,
+           publicWithdrawAmount, relayerFee, relayerRecipientBinding,
+           poiLinkCommit0, poiLinkCommit1 }
+
+theorem allocPool5JoinSplitPub_pubSound (w : Nat → BitVec 64) :
+    SlabSoundPub w allocPool5JoinSplitPub (fun p => p.toPubIo w) (fun _ => True) where
+  pub_map s := by
+    simp [allocPool5JoinSplitPub, allocPubVec, allocPubWord, Pool5JoinSplitPubWires.toPubIo,
+      mkJoinSplitPubIo, WWord.val, List.append_assoc]
+  sound := ⟨fun _ _ => trivial⟩
+
+/-- One `DRGPOOL5` JoinSplit input slot in zero-offset `SlabM`. Dummy inputs (`isDummy = allOnes`)
+enforce `amt = 0`, still emit a pseudorandom `note5Nullifier` (indistinguishable from real spends),
+bind `dummyFlag = 1` in `poiLinkCommit`, and skip the pool Merkle root check. -/
+def joinSplitInputW (d : Nat)
+    (poolRoot poolScope txAsset : WVec 4) (poiSchemaW : WWord)
+    (pubNf pubPoiLink : WVec 4) : SlabM WWord := do
+  let isDummy   ← allocPrivWord
+  let dummyFlag ← allocPrivWord
+  let isReal    ← allocPrivWord
+  let skSpend   ← allocPrivVec 4
+  let guardRoot ← allocPrivVec 4
+  let asset     ← allocPrivVec 4
+  let amt       ← allocPrivWord
+  let appTag    ← allocPrivVec 4
+  let salt      ← allocPrivVec 3
+  let leafIdx   ← allocPrivWord
+  let busSalt   ← allocPrivVec 4
+  assertBoolW isDummy
+  emitRow ⟨isDummy.lin, SlabLin.const 1#64, dummyFlag.lin⟩
+  emitRow (SlabAndRow.eqLin isReal.lin isDummy.lin.not)
+  assertZeroWhenMaskAllOnesW isDummy amt
+  assertGatedEqVec isReal asset txAsset
+  assertZeroWhenMaskAllOnesVec isReal appTag
+  let pkPrf     ← turboShake1BlockW pk5Tag skSpend poolDomain
+  let ownerRoot ← turboShake1BlockW own5Tag (pkPrf ++w guardRoot) poolDomain
+  let cmIn      ← turboShake1BlockW note5Tag
+    (asset ++w WVec.ofSingle amt ++w ownerRoot ++w appTag ++w salt) poolDomain
+  let nfCalc    ← turboShake1BlockW nf5Tag
+    (skSpend ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope) poolDomain
+  assertEqVec pubNf nfCalc
+  let poiCalc   ← turboShake1BlockW busPortLinkTag
+    (WVec.ofSingle poiSchemaW ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope ++w
+      WVec.ofSingle dummyFlag ++w busSalt) poolDomain
+  assertEqVec pubPoiLink poiCalc
+  assertShiftRightZeroW leafIdx (2 * d)
+  let calcRoot  ← foldRangeM d cmIn (fun t cur => quadMerkleStepW leafIdx t cur)
+  assertGatedEqVec isReal calcRoot poolRoot
+  return amt
+
+@[simp] theorem joinSplitInputW_pubIoRev (d : Nat)
+    (poolRoot poolScope txAsset : WVec 4) (poiSchemaW : WWord)
+    (pubNf pubPoiLink : WVec 4) (s : SlabSt) :
+    ((joinSplitInputW d poolRoot poolScope txAsset poiSchemaW pubNf pubPoiLink).run s).2.pubIoRev =
+      s.pubIoRev := by
+  simp [joinSplitInputW, foldRangeM_pubIoRev]
+
+theorem joinSplitInputW_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
+    (poolRoot poolScope txAsset : WVec 4) (poiSchemaW : WWord)
+    (hSchema : poiSchemaW.val w = poiBusSchemaV1)
+    (pubNf pubPoiLink : WVec 4) :
+    SlabSound w (joinSplitInputW d poolRoot poolScope txAsset poiSchemaW pubNf pubPoiLink)
+      (fun amt => Nonempty (ValidJoinSplitInput d
+        (poolRoot.vals w) (poolScope.vals w) (txAsset.vals w)
+        (pubNf.vals w) (pubPoiLink.vals w) (amt.val w))) := by
+  unfold joinSplitInputW
+  apply (allocPrivWord_sound w).step; intro isDummy _
+  apply (allocPrivWord_sound w).step; intro dummyFlag _
+  apply (allocPrivWord_sound w).step; intro isReal _
+  apply (allocPrivVec_sound w 4).step; intro skSpend _
+  apply (allocPrivVec_sound w 4).step; intro guardRoot _
+  apply (allocPrivVec_sound w 4).step; intro asset _
+  apply (allocPrivWord_sound w).step; intro amt _
+  apply (allocPrivVec_sound w 4).step; intro appTag _
+  apply (allocPrivVec_sound w 3).step; intro salt _
+  apply (allocPrivWord_sound w).step; intro leafIdx _
+  apply (allocPrivVec_sound w 4).step; intro busSalt _
+  apply (assertBoolW_sound w isDummy).step; intro _ hBool
+  apply (emitRow_sound w _).step; intro _ hFlagRow
+  apply (emitRow_sound w _).step; intro _ hRealRow
+  apply (assertZeroWhenMaskAllOnesW_sound w isDummy amt).step; intro _ hDumZero
+  apply (assertGatedEqVec_sound w isReal asset txAsset).step; intro _ hAssetEq
+  apply (assertZeroWhenMaskAllOnesVec_sound w isReal appTag).step; intro _ hAppZero
+  apply (turboShake1BlockW_sound w pk5Tag skSpend poolDomain).step; intro pkPrf hPk
+  apply (turboShake1BlockW_sound w own5Tag (pkPrf ++w guardRoot) poolDomain).step; intro ownerRoot hOwn
+  apply (turboShake1BlockW_sound w note5Tag
+    (asset ++w WVec.ofSingle amt ++w ownerRoot ++w appTag ++w salt) poolDomain).step; intro cmIn hCmIn
+  apply (turboShake1BlockW_sound w nf5Tag
+    (skSpend ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope) poolDomain).step; intro nfCalc hNfCalc
+  apply (assertEqVec_sound w pubNf nfCalc).step; intro _ hNfEq
+  apply (turboShake1BlockW_sound w busPortLinkTag
+    (WVec.ofSingle poiSchemaW ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope ++w
+      WVec.ofSingle dummyFlag ++w busSalt) poolDomain).step; intro poiCalc hPoiCalc
+  apply (assertEqVec_sound w pubPoiLink poiCalc).step; intro _ hPoiEq
+  apply (assertShiftRightZeroW_sound w leafIdx (2 * d) hd).step; intro _ hLeafLt2d
+  apply (quadMerkleClimbW_sound w d hd leafIdx cmIn).step; intro calcRoot ⟨ps, hplen, hpwf, hpcur, hpmod⟩
+  apply (assertGatedEqVec_sound w isReal calcRoot poolRoot).step; intro _ hRootEq
+  apply SlabSound.pure
+  have hPkEq : pkPrf.vals w = pkPrf5 (skSpend.vals w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, pkPrf5] using hPk
+  have hOwnEq : ownerRoot.vals w = ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, ownerRoot5, hPkEq] using hOwn
+  have hCmInEq : cmIn.vals w = note5Commit (asset.vals w) (amt.val w)
+      (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w)) (appTag.vals w) (salt.vals w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, note5Commit, note5Words, hOwnEq, List.append_assoc] using hCmIn
+  have hNfFinal : pubNf.vals w = note5Nullifier (skSpend.vals w)
+      (note5Commit (asset.vals w) (amt.val w)
+        (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w)) (appTag.vals w) (salt.vals w))
+      (leafIdx.val w) (poolScope.vals w) := by
+    rw [hNfEq, hNfCalc, turboShake1Block32_eq_hash32Lo]
+    simp [note5Nullifier, hCmInEq, List.append_assoc]
+  have hFlagEq : (isDummy.val w &&& 1#64) = dummyFlag.val w := by
+    simp only [SlabAndRow.Sat, eval_const, WWord.eval_lin, BitVec.xor_eq_zero_iff] at hFlagRow
+    exact hFlagRow
+  have hRealEq : isReal.val w = ~~~ isDummy.val w := by
+    rw [eqLin_sat_iff, eval_not, WWord.eval_lin, WWord.eval_lin] at hRealRow
+    exact hRealRow
+  have hLeafLt4d : (leafIdx.val w).toNat < 4 ^ d := by
+    rw [four_pow_eq_two_pow]; exact hLeafLt2d
+  rcases hBool with hNotDum | hIsDum
+  · have hRealOn : isReal.val w = BitVec.allOnes 64 := by rw [hRealEq, hNotDum, BitVec.not_zero]
+    have hFlag0 : dummyFlag.val w = 0#64 := by rw [← hFlagEq, hNotDum, BitVec.zero_and]
+    have hPoiFinal : pubPoiLink.vals w = poiBusCommit poiBusSchemaV1
+        (note5Commit (asset.vals w) (amt.val w)
+          (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w)) (appTag.vals w) (salt.vals w))
+        (leafIdx.val w) (poolScope.vals w) 0#64 (busSalt.vals w) := by
+      rw [hPoiEq, hPoiCalc, turboShake1Block32_eq_hash32Lo]
+      simp [poiBusCommit, poiBusWords, hSchema, hCmInEq, hFlag0, List.append_assoc]
+    have hMem : QuadMemberAt d (poolRoot.vals w)
+        (note5Commit (asset.vals w) (amt.val w)
+          (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w)) (appTag.vals w) (salt.vals w))
+        (leafIdx.val w).toNat := by
+      refine ⟨ps, hplen, hpwf, ?_, ?_⟩
+      · rw [← hCmInEq, ← hpcur, hRootEq hRealOn]
+      · rw [← hpmod, Nat.mod_eq_of_lt hLeafLt2d]
+    exact ⟨⟨false, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
+      leafIdx.val w, busSalt.vals w, skSpend.vals_length w, guardRoot.vals_length w,
+      asset.vals_length w, appTag.vals_length w, salt.vals_length w, busSalt.vals_length w,
+      hLeafLt4d, (fun h => nomatch h), (fun _ => hAssetEq hRealOn), (fun _ => hAppZero hRealOn),
+      hNfFinal, by simpa using hPoiFinal, (fun _ => hMem)⟩⟩
+  · have hFlag1 : dummyFlag.val w = 1#64 := by rw [← hFlagEq, hIsDum, BitVec.allOnes_and]
+    have hPoiFinal : pubPoiLink.vals w = poiBusCommit poiBusSchemaV1
+        (note5Commit (asset.vals w) (amt.val w)
+          (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w)) (appTag.vals w) (salt.vals w))
+        (leafIdx.val w) (poolScope.vals w) 1#64 (busSalt.vals w) := by
+      rw [hPoiEq, hPoiCalc, turboShake1Block32_eq_hash32Lo]
+      simp [poiBusCommit, poiBusWords, hSchema, hCmInEq, hFlag1, List.append_assoc]
+    exact ⟨⟨true, skSpend.vals w, guardRoot.vals w, asset.vals w, appTag.vals w, salt.vals w,
+      leafIdx.val w, busSalt.vals w, skSpend.vals_length w, guardRoot.vals_length w,
+      asset.vals_length w, appTag.vals_length w, salt.vals_length w, busSalt.vals_length w,
+      hLeafLt4d, (fun _ => hDumZero hIsDum), (fun h => nomatch h), (fun h => nomatch h),
+      hNfFinal, by simpa using hPoiFinal, (fun h => nomatch h)⟩⟩
+
+/-- Private body of the `2-in / 2-out` gasless `Pool5JoinSplit` circuit at 4-ary depth `d`. -/
+def pool5JoinSplitBody (d : Nat) (pub : Pool5JoinSplitPubWires) : SlabM Pool5JoinSplitPubWires := do
+  let txAsset    ← allocPrivVec 4
+  let poiSchemaW ← allocPrivWord
+  assertEqConstW poiSchemaW poiBusSchemaV1
+  -- 1. Two shielded input slots (either may be zero-value dummy with fresh random nullifier):
+  let inVal0 ← joinSplitInputW d pub.poolRoot pub.poolScope txAsset poiSchemaW pub.nf0 pub.poiLinkCommit0
+  let inVal1 ← joinSplitInputW d pub.poolRoot pub.poolScope txAsset poiSchemaW pub.nf1 pub.poiLinkCommit1
+  assertNeqVec4 pub.nf0 pub.nf1
+  -- 2. Output 0 (optional typed `appTag`, e.g. standard `[0; 4]` or atomic `CoReceipt` / `PayWord`):
+  let outVal0    ← allocPrivWord
+  let outOwner0  ← allocPrivVec 4
+  let outAppTag0 ← allocPrivVec 4
+  let outSalt0   ← allocPrivVec 3
+  let cmOut0Calc ← turboShake1BlockW note5Tag
+    (txAsset ++w WVec.ofSingle outVal0 ++w outOwner0 ++w outAppTag0 ++w outSalt0) poolDomain
+  assertEqVec pub.cmOut0 cmOut0Calc
+  -- 3. Output 1 (standard shielded change / recipient note with `appTag = [0; 4]`):
+  let outVal1    ← allocPrivWord
+  let outOwner1  ← allocPrivVec 4
+  let outAppTag1 ← allocPrivVec 4
+  assertZeroVec outAppTag1
+  let outSalt1   ← allocPrivVec 3
+  let cmOut1Calc ← turboShake1BlockW note5Tag
+    (txAsset ++w WVec.ofSingle outVal1 ++w outOwner1 ++w outAppTag1 ++w outSalt1) poolDomain
+  assertEqVec pub.cmOut1 cmOut1Calc
+  -- 4. Overflow-free 64-bit conservation & public asset gating:
+  let inSum        ← addNoOverflowW inVal0 inVal1
+  let outNotesSum  ← addNoOverflowW outVal0 outVal1
+  let pubAndFeeSum ← addNoOverflowW pub.publicWithdrawAmount pub.relayerFee
+  assertAddNoOverflowW outNotesSum pubAndFeeSum inSum
+  let hasPubFlow   ← isNonZeroMaskW pubAndFeeSum
+  assertGatedEqVec hasPubFlow pub.pubAsset txAsset
+  assertZeroWhenMaskZeroVec hasPubFlow pub.pubAsset
+  -- 5. Deterministic gasless relayer + recipient + chain-scope + memo binding:
+  let recipient        ← allocPrivVec 4
+  let relayer          ← allocPrivVec 4
+  let targetChainScope ← allocPrivVec 4
+  let memoHash         ← allocPrivVec 4
+  let routeHash ← turboShake1BlockW jsRouteTag (recipient ++w relayer ++w targetChainScope) poolDomain
+  let bindCalc  ← turboShake1BlockW jsBindTag
+    (routeHash ++w WVec.ofSingle pub.relayerFee ++w WVec.ofSingle pub.publicWithdrawAmount ++w memoHash)
+    poolDomain
+  assertEqVec pub.relayerRecipientBinding bindCalc
+  return pub
+
+theorem pool5JoinSplitBody_pubIoRev (d : Nat) (pub : Pool5JoinSplitPubWires) (s : SlabSt) :
+    ((pool5JoinSplitBody d pub).run s).2.pubIoRev = s.pubIoRev := by
+  simp [pool5JoinSplitBody]
+
+theorem pool5JoinSplitBody_fst (d : Nat) (pub : Pool5JoinSplitPubWires) (s : SlabSt) :
+    ((pool5JoinSplitBody d pub).run s).1 = pub := by
+  simp [pool5JoinSplitBody]
+
+/-- Complete `SlabM` program for `2-in / 2-out` gasless `Pool5JoinSplit`. -/
+def pool5JoinSplitM (d : Nat) : SlabM Pool5JoinSplitPubWires := do
+  let pub ← allocPool5JoinSplitPub
+  pool5JoinSplitBody d pub
+
+/-- Compiled `SlabCircuit` for `2-in / 2-out` gasless `Pool5JoinSplit` at 4-ary depth `d`. -/
+def pool5JoinSplitCircuit (d : Nat) : SlabCircuit :=
+  SlabM.build (pool5JoinSplitM d)
+
+theorem pool5JoinSplitBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
+    (pub : Pool5JoinSplitPubWires) :
+    SlabSound w (pool5JoinSplitBody d pub)
+      (fun out => out = pub ∧
+        Nonempty (ValidPool5JoinSplit d
+          (pub.poolRoot.vals w) (pub.poolScope.vals w) (pub.nf0.vals w) (pub.nf1.vals w)
+          (pub.cmOut0.vals w) (pub.cmOut1.vals w) (pub.pubAsset.vals w)
+          (pub.publicWithdrawAmount.val w) (pub.relayerFee.val w)
+          (pub.relayerRecipientBinding.vals w) (pub.poiLinkCommit0.vals w) (pub.poiLinkCommit1.vals w))) := by
+  unfold pool5JoinSplitBody
+  apply (allocPrivVec_sound w 4).step; intro txAsset _
+  apply (allocPrivWord_sound w).step; intro poiSchemaW _
+  apply (assertEqConstW_sound w poiSchemaW poiBusSchemaV1).step; intro _ hSchema
+  apply (joinSplitInputW_sound w d hd pub.poolRoot pub.poolScope txAsset poiSchemaW hSchema
+    pub.nf0 pub.poiLinkCommit0).step; intro inVal0 ⟨v0⟩
+  apply (joinSplitInputW_sound w d hd pub.poolRoot pub.poolScope txAsset poiSchemaW hSchema
+    pub.nf1 pub.poiLinkCommit1).step; intro inVal1 ⟨v1⟩
+  apply (assertNeqVec4_sound w pub.nf0 pub.nf1).step; intro _ hNfNeq
+  apply (allocPrivWord_sound w).step; intro outVal0 _
+  apply (allocPrivVec_sound w 4).step; intro outOwner0 _
+  apply (allocPrivVec_sound w 4).step; intro outAppTag0 _
+  apply (allocPrivVec_sound w 3).step; intro outSalt0 _
+  apply (turboShake1BlockW_sound w note5Tag
+    (txAsset ++w WVec.ofSingle outVal0 ++w outOwner0 ++w outAppTag0 ++w outSalt0) poolDomain).step
+  intro cmOut0Calc hCm0
+  apply (assertEqVec_sound w pub.cmOut0 cmOut0Calc).step; intro _ hCm0Eq
+  apply (allocPrivWord_sound w).step; intro outVal1 _
+  apply (allocPrivVec_sound w 4).step; intro outOwner1 _
+  apply (allocPrivVec_sound w 4).step; intro outAppTag1 _
+  apply (assertZeroVec_sound w outAppTag1).step; intro _ hApp1Zero
+  apply (allocPrivVec_sound w 3).step; intro outSalt1 _
+  apply (turboShake1BlockW_sound w note5Tag
+    (txAsset ++w WVec.ofSingle outVal1 ++w outOwner1 ++w outAppTag1 ++w outSalt1) poolDomain).step
+  intro cmOut1Calc hCm1
+  apply (assertEqVec_sound w pub.cmOut1 cmOut1Calc).step; intro _ hCm1Eq
+  apply (addNoOverflowW_sound w inVal0 inVal1).step; intro inSum hInSum
+  apply (addNoOverflowW_sound w outVal0 outVal1).step; intro outNotesSum hOutSum
+  apply (addNoOverflowW_sound w pub.publicWithdrawAmount pub.relayerFee).step; intro pubAndFeeSum hPfSum
+  apply (assertAddNoOverflowW_sound w outNotesSum pubAndFeeSum inSum).step; intro _ hBal
+  apply (isNonZeroMaskW_sound w pubAndFeeSum).step; intro hasPubFlow hMask
+  apply (assertGatedEqVec_sound w hasPubFlow pub.pubAsset txAsset).step; intro _ hPubOn
+  apply (assertZeroWhenMaskZeroVec_sound w hasPubFlow pub.pubAsset).step; intro _ hPubOff
+  apply (allocPrivVec_sound w 4).step; intro recipient _
+  apply (allocPrivVec_sound w 4).step; intro relayer _
+  apply (allocPrivVec_sound w 4).step; intro targetChainScope _
+  apply (allocPrivVec_sound w 4).step; intro memoHash _
+  apply (turboShake1BlockW_sound w jsRouteTag (recipient ++w relayer ++w targetChainScope) poolDomain).step
+  intro routeHash hRoute
+  apply (turboShake1BlockW_sound w jsBindTag
+    (routeHash ++w WVec.ofSingle pub.relayerFee ++w WVec.ofSingle pub.publicWithdrawAmount ++w memoHash)
+    poolDomain).step; intro bindCalc hBind
+  apply (assertEqVec_sound w pub.relayerRecipientBinding bindCalc).step; intro _ hBindEq
+  apply SlabSound.pure
+  have hConserve : (inVal0.val w).toNat + (inVal1.val w).toNat =
+      (outVal0.val w).toNat + (outVal1.val w).toNat +
+      (pub.publicWithdrawAmount.val w).toNat + (pub.relayerFee.val w).toNat := by omega
+  have hNoOv : (inVal0.val w).toNat + (inVal1.val w).toNat < 2 ^ 64 := by
+    have := (inSum.val w).isLt; omega
+  have hOut0 : pub.cmOut0.vals w = note5Commit (txAsset.vals w) (outVal0.val w)
+      (outOwner0.vals w) (outAppTag0.vals w) (outSalt0.vals w) := by
+    rw [hCm0Eq]; simpa [turboShake1Block32_eq_hash32Lo, note5Commit, note5Words, List.append_assoc] using hCm0
+  have hOut1 : pub.cmOut1.vals w = note5Commit (txAsset.vals w) (outVal1.val w)
+      (outOwner1.vals w) (List.replicate 4 0#64) (outSalt1.vals w) := by
+    rw [hCm1Eq]
+    simpa [turboShake1Block32_eq_hash32Lo, note5Commit, note5Words, hApp1Zero, List.append_assoc] using hCm1
+  have hAssetOn : (pub.publicWithdrawAmount.val w ≠ 0#64 ∨ pub.relayerFee.val w ≠ 0#64) →
+      pub.pubAsset.vals w = txAsset.vals w := by
+    intro hne
+    have hnz : pubAndFeeSum.val w ≠ 0#64 := by
+      intro hz
+      have h0 : (pubAndFeeSum.val w).toNat = 0 := by rw [hz]; rfl
+      rcases hne with hw | hf
+      · exact hw (BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_zero]; omega))
+      · exact hf (BitVec.eq_of_toNat_eq (by rw [BitVec.toNat_zero]; omega))
+    exact hPubOn (by simpa [hnz] using hMask)
+  have hAssetOff : (pub.publicWithdrawAmount.val w = 0#64 ∧ pub.relayerFee.val w = 0#64) →
+      pub.pubAsset.vals w = List.replicate 4 0#64 := by
+    intro ⟨hw, hf⟩
+    have hz : pubAndFeeSum.val w = 0#64 := by
+      apply BitVec.eq_of_toNat_eq
+      have hw0 : (pub.publicWithdrawAmount.val w).toNat = 0 := by rw [hw]; rfl
+      have hf0 : (pub.relayerFee.val w).toNat = 0 := by rw [hf]; rfl
+      rw [BitVec.toNat_zero]
+      omega
+    exact hPubOff (by simpa [hz] using hMask)
+  have hRouteEq : routeHash.vals w =
+      joinSplitRouteHash (recipient.vals w) (relayer.vals w) (targetChainScope.vals w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, joinSplitRouteHash, List.append_assoc] using hRoute
+  have hBindFinal : pub.relayerRecipientBinding.vals w =
+      joinSplitBinding (recipient.vals w) (relayer.vals w)
+        (pub.relayerFee.val w) (pub.publicWithdrawAmount.val w)
+        (targetChainScope.vals w) (memoHash.vals w) := by
+    rw [hBindEq, hBind, turboShake1Block32_eq_hash32Lo]
+    simp [joinSplitBinding, hRouteEq, List.append_assoc]
+  exact ⟨rfl, ⟨⟨txAsset.vals w, inVal0.val w, inVal1.val w, v0, v1,
+    outVal0.val w, outOwner0.vals w, outAppTag0.vals w, outSalt0.vals w,
+    outVal1.val w, outOwner1.vals w, outSalt1.vals w,
+    recipient.vals w, relayer.vals w, targetChainScope.vals w, memoHash.vals w,
+    txAsset.vals_length w, outOwner0.vals_length w, outAppTag0.vals_length w, outSalt0.vals_length w,
+    outOwner1.vals_length w, outSalt1.vals_length w, recipient.vals_length w, relayer.vals_length w,
+    targetChainScope.vals_length w, memoHash.vals_length w,
+    hNfNeq, hConserve, hNoOv, hOut0, hOut1, hAssetOn, hAssetOff, hBindFinal⟩⟩⟩
+
+/-- **Circuit Soundness (`pool5JoinSplitCircuit_sat_implies_valid`, no hash assumption).** -/
+theorem pool5JoinSplitCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
+    (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64))
+    (publicWithdrawAmount relayerFee : BitVec 64)
+    (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64))
+    (hRoot : poolRoot.length = 4) (hScope : poolScope.length = 4)
+    (hNf0 : nf0.length = 4) (hNf1 : nf1.length = 4)
+    (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4)
+    (hPubA : pubAsset.length = 4) (hBind : relayerRecipientBinding.length = 4)
+    (hPoi0 : poiLinkCommit0.length = 4) (_hPoi1 : poiLinkCommit1.length = 4)
+    (w : Nat → BitVec 64)
+    (hsat : (pool5JoinSplitCircuit d).Sat
+      (mkJoinSplitPubIo poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) w) :
+    Nonempty (ValidPool5JoinSplit d poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+      publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) := by
+  have hSpec : SlabSoundPub w (pool5JoinSplitM d) (fun out => out.toPubIo w)
+      (fun out => Nonempty (ValidPool5JoinSplit d
+        (out.poolRoot.vals w) (out.poolScope.vals w) (out.nf0.vals w) (out.nf1.vals w)
+        (out.cmOut0.vals w) (out.cmOut1.vals w) (out.pubAsset.vals w)
+        (out.publicWithdrawAmount.val w) (out.relayerFee.val w)
+        (out.relayerRecipientBinding.vals w) (out.poiLinkCommit0.vals w) (out.poiLinkCommit1.vals w))) := by
+    unfold pool5JoinSplitM
+    refine (allocPool5JoinSplitPub_pubSound w).then_priv
+      (fun pub s => pool5JoinSplitBody_pubIoRev d pub s)
+      (fun pub s => by rw [pool5JoinSplitBody_fst])
+      (fun pub _ => ?_)
+    refine (pool5JoinSplitBody_sound w d hd pub).weaken fun out ⟨hEq, hValid⟩ => ?_
+    rwa [hEq]
+  obtain ⟨hio, hValid⟩ := SlabM.run_sound hSpec hsat
+  let out := ((pool5JoinSplitM d).run SlabSt.empty).1
+  change mkJoinSplitPubIo _ _ _ _ _ _ _ _ _ _ _ _ = out.toPubIo w at hio
+  unfold Pool5JoinSplitPubWires.toPubIo mkJoinSplitPubIo at hio
+  obtain ⟨h10, ePoi1⟩ := List.append_inj hio
+    (by simp [hRoot, hScope, hNf0, hNf1, hCm0, hCm1, hPubA, hBind, hPoi0])
+  obtain ⟨h9, ePoi0⟩ := List.append_inj h10
+    (by simp [hRoot, hScope, hNf0, hNf1, hCm0, hCm1, hPubA, hBind])
+  obtain ⟨h8, eBind⟩ := List.append_inj h9
+    (by simp [hRoot, hScope, hNf0, hNf1, hCm0, hCm1, hPubA])
+  obtain ⟨h7, eVals⟩ := List.append_inj h8
+    (by simp [hRoot, hScope, hNf0, hNf1, hCm0, hCm1, hPubA])
+  obtain ⟨h6, ePubA⟩ := List.append_inj h7
+    (by simp [hRoot, hScope, hNf0, hNf1, hCm0, hCm1])
+  obtain ⟨h5, eCm1⟩ := List.append_inj h6
+    (by simp [hRoot, hScope, hNf0, hNf1, hCm0])
+  obtain ⟨h4, eCm0⟩ := List.append_inj h5
+    (by simp [hRoot, hScope, hNf0, hNf1])
+  obtain ⟨h3, eNf1⟩ := List.append_inj h4
+    (by simp [hRoot, hScope, hNf0])
+  obtain ⟨h2, eNf0⟩ := List.append_inj h3
+    (by simp [hRoot, hScope])
+  obtain ⟨eRoot, eScope⟩ := List.append_inj h2 (by simp [hRoot])
+  have eWithdraw : publicWithdrawAmount = out.publicWithdrawAmount.val w := (List.cons.inj eVals).1
+  have eFee : relayerFee = out.relayerFee.val w := (List.cons.inj (List.cons.inj eVals).2).1
+  rw [eRoot, eScope, eNf0, eNf1, eCm0, eCm1, ePubA, eWithdraw, eFee, eBind, ePoi0, ePoi1]
+  exact hValid
+
+/-- Real JoinSplit input resolves its slot in `leaves` (`SlotResolved`). -/
+def JoinSplitInputResolved (leaves : Pool) {d : Nat}
+    {poolRoot poolScope txAsset nf poiLinkCommit : List (BitVec 64)} {inVal : BitVec 64}
+    (vin : ValidJoinSplitInput d poolRoot poolScope txAsset nf poiLinkCommit inVal) : Prop :=
+  vin.isDummy = false →
+    SlotResolved d leaves
+      (note5Commit vin.asset inVal (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+      vin.leafIdx.toNat
+
+/-- **Pool-Level Soundness (`pool5JoinSplitCircuit_sound`).** -/
+theorem pool5JoinSplitCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
+    (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
+    (poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64))
+    (publicWithdrawAmount relayerFee : BitVec 64)
+    (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64))
+    (hScope : poolScope.length = 4) (hNf0 : nf0.length = 4) (hNf1 : nf1.length = 4)
+    (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4) (hPubA : pubAsset.length = 4)
+    (hBind : relayerRecipientBinding.length = 4)
+    (hPoi0 : poiLinkCommit0.length = 4) (hPoi1 : poiLinkCommit1.length = 4)
+    (w : Nat → BitVec 64)
+    (hsat : (pool5JoinSplitCircuit d).Sat
+      (mkJoinSplitPubIo (pool5Root d leaves) poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) w) :
+    ∃ (v : ValidPool5JoinSplit d (pool5Root d leaves) poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1),
+      JoinSplitInputResolved leaves v.in0 ∧ JoinSplitInputResolved leaves v.in1 := by
+  have hRootLen : (pool5Root d leaves).length = 4 :=
+    treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
+  obtain ⟨v⟩ := pool5JoinSplitCircuit_sat_implies_valid d hd
+    (pool5Root d leaves) poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+    publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1
+    hRootLen hScope hNf0 hNf1 hCm0 hCm1 hPubA hBind hPoi0 hPoi1 w hsat
+  exact ⟨v,
+    fun hreal => slotResolved_of_member d leaves hleaves rfl (v.in0.hrealMember hreal),
+    fun hreal => slotResolved_of_member d leaves hleaves rfl (v.in1.hrealMember hreal)⟩
+
+/-! ## 4. Zero-Wait Association-Set Proof-of-Innocence (`pool5AssociationProofCircuit`, `SLBC` v2) -/
+
+/-- Total 1-block `Keccak-p[1600,12]` slots in `pool5AssociationProofCircuit d`:
+slot `0` (`poiBusCommit`), slot `1` (`assocCleanLeaf`), slots `2 ..< 2 + d` (clean 4-ary path),
+slot `2 + d` (`assocGapLeaf`), slots `3 + d ..< 3 + 2 * d` (bad-gap 4-ary path). -/
+def poiKeccakSlotCount (d : Nat) : Nat := 3 + 2 * d
+
+/-- Public statement handles of `pool5AssociationProofCircuit` (`18` `u64` words):
+`poolScope(4) || busSchema(1) || poiLinkCommit(4) || cleanAssocRoot(4) || badGapRoot(4) || modeMask(1)`. -/
+structure Pool5PoiPubWires where
+  poolScope      : WVec 4
+  busSchema      : WWord
+  poiLinkCommit  : WVec 4
+  cleanAssocRoot : WVec 4
+  badGapRoot     : WVec 4
+  modeMask       : WWord
+
+/-- Canonical `18`-word public statement encoding for `pool5AssociationProofCircuit`. -/
+def mkPoiPubIo (poolScope : List (BitVec 64)) (busSchema : BitVec 64)
+    (poiLinkCommit cleanAssocRoot badGapRoot : List (BitVec 64)) (modeMask : BitVec 64) :
+    List (BitVec 64) :=
+  poolScope ++ [busSchema] ++ poiLinkCommit ++ cleanAssocRoot ++ badGapRoot ++ [modeMask]
+
+def Pool5PoiPubWires.toPubIo (p : Pool5PoiPubWires) (w : Nat → BitVec 64) : List (BitVec 64) :=
+  mkPoiPubIo (p.poolScope.vals w) (p.busSchema.val w)
+    (p.poiLinkCommit.vals w) (p.cleanAssocRoot.vals w) (p.badGapRoot.vals w) (p.modeMask.val w)
+
+/-- Decoded semantic witness of a satisfying `pool5AssociationProofCircuit d` execution. -/
+structure ValidPool5AssociationProof (d : Nat)
+    (poolScope : List (BitVec 64)) (busSchema : BitVec 64)
+    (poiLinkCommit cleanAssocRoot badGapRoot : List (BitVec 64)) (modeMask : BitVec 64) : Type where
+  isDummy        : Bool
+  noteCm         : List (BitVec 64)
+  depositLeafIdx : BitVec 64
+  busSalt        : List (BitVec 64)
+  assocLeafIdx   : BitVec 64
+  gapSlotIdx     : BitVec 64
+  badGapLo       : BitVec 64
+  badGapHi       : BitVec 64
+  hcmLen         : noteCm.length = 4
+  hbusSaltLen    : busSalt.length = 4
+  hmodeValid     : modeMask = 0#64 ∨ modeMask = 1#64 ∨ modeMask = 2#64
+  hpoiLink       : poiLinkCommit = poiBusCommit busSchema noteCm depositLeafIdx poolScope
+    (if isDummy then 1#64 else 0#64) busSalt
+  hassocBnd      : assocLeafIdx.toNat < 4 ^ d
+  hgapBnd        : gapSlotIdx.toNat < 4 ^ d
+  hkeyNoOv       : depositLeafIdx.toNat + 1 < 2 ^ 64
+  hcleanMember   : isDummy = false → (modeMask = 0#64 ∨ modeMask = 2#64) →
+    QuadMemberAt d cleanAssocRoot (assocCleanLeaf depositLeafIdx noteCm) assocLeafIdx.toNat
+  hgapLoLt       : isDummy = false → (modeMask = 1#64 ∨ modeMask = 2#64) →
+    badGapLo.toNat < depositLeafIdx.toNat + 1
+  hgapHiGt       : isDummy = false → (modeMask = 1#64 ∨ modeMask = 2#64) →
+    depositLeafIdx.toNat + 1 < badGapHi.toNat
+  hgapMember     : isDummy = false → (modeMask = 1#64 ∨ modeMask = 2#64) →
+    QuadMemberAt d badGapRoot (assocGapLeaf badGapLo badGapHi) gapSlotIdx.toNat
+
+/-- Allocate all `18` public words of `pool5AssociationProofCircuit`. -/
+def allocPool5PoiPub : SlabM Pool5PoiPubWires := do
+  let poolScope      ← allocPubVec 4
+  let busSchema      ← allocPubWord
+  let poiLinkCommit  ← allocPubVec 4
+  let cleanAssocRoot ← allocPubVec 4
+  let badGapRoot     ← allocPubVec 4
+  let modeMask       ← allocPubWord
+  return { poolScope, busSchema, poiLinkCommit, cleanAssocRoot, badGapRoot, modeMask }
+
+theorem allocPool5PoiPub_pubSound (w : Nat → BitVec 64) :
+    SlabSoundPub w allocPool5PoiPub (fun p => p.toPubIo w) (fun _ => True) where
+  pub_map s := by
+    simp [allocPool5PoiPub, allocPubVec, allocPubWord, Pool5PoiPubWires.toPubIo,
+      mkPoiPubIo, WWord.val, List.append_assoc]
+  sound := ⟨fun _ _ => trivial⟩
+
+/-- Private body of `pool5AssociationProofCircuit d` wired to the contiguous `UniformRowBlock`
+Keccak bank at `keccakBase` (`3 + 2 * d` permutations). -/
+def pool5AssociationProofBody (d keccakBase : Nat) (pub : Pool5PoiPubWires) :
+    SlabM Pool5PoiPubWires := do
+  -- 1. Strict 3-way mode selector (`0 = CleanInclusion`, `1 = BadGapExclusion`, `2 = Both`) + dummy mask:
+  let mInc        ← allocPrivWord
+  let mExc        ← allocPrivWord
+  let mBoth       ← allocPrivWord
+  assertStrictOneHot3 mInc mExc mBoth
+  assertGatedEqConstW mInc pub.modeMask 0#64
+  assertGatedEqConstW mExc pub.modeMask 1#64
+  assertGatedEqConstW mBoth pub.modeMask 2#64
+  let isDummyMask ← allocPrivWord
+  assertBoolW isDummyMask
+  let dummyFlag   ← allocPrivWord
+  emitRow ⟨isDummyMask.lin, SlabLin.const 1#64, dummyFlag.lin⟩
+  let needClean   ← allocPrivWord
+  emitRow ⟨isDummyMask.lin.not, mInc.lin.xor mBoth.lin, needClean.lin⟩
+  let needGap     ← allocPrivWord
+  emitRow ⟨isDummyMask.lin.not, mExc.lin.xor mBoth.lin, needGap.lin⟩
+  -- 2. Private deposit witness & `DRGLINK/BUS/v1` binding (slot 0):
+  let noteCm         ← allocPrivVec 4
+  let depositLeafIdx ← allocPrivWord
+  let busSalt        ← allocPrivVec 4
+  let poiCalc ← absorbIntoSlotW (keccakBase + 0 * 325) busPortLinkTag
+    (WVec.ofSingle pub.busSchema ++w noteCm ++w WVec.ofSingle depositLeafIdx ++w
+      pub.poolScope ++w WVec.ofSingle dummyFlag ++w busSalt) poolDomain
+  assertEqVec pub.poiLinkCommit poiCalc
+  -- 3. Branch A: Clean association-set 4-ary Merkle inclusion (slots `1 ..< 2 + d`):
+  let assocLeafIdx ← allocPrivWord
+  assertShiftRightZeroW assocLeafIdx (2 * d)
+  let cleanLeaf ← absorbIntoSlotW (keccakBase + 1 * 325) poiCleanLeafTag
+    (WVec.ofSingle depositLeafIdx ++w noteCm) poolDomain
+  let cleanRootCalc ← foldRangeM d cleanLeaf
+    (fun t cur => quadMerkleStepSlotW (keccakBase + (2 + t) * 325) assocLeafIdx t cur)
+  assertGatedEqVec needClean cleanRootCalc pub.cleanAssocRoot
+  -- 4. Branch B: Sorted-gap bad-deposits exclusion (`badGapLo < depositLeafIdx + 1 < badGapHi`):
+  let oneW ← allocPrivWord
+  assertEqConstW oneW 1#64
+  let depositKey ← addNoOverflowW depositLeafIdx oneW
+  let badGapLo   ← allocPrivWord
+  let badGapHi   ← allocPrivWord
+  assertGatedLtW needGap badGapLo depositKey
+  assertGatedLtW needGap depositKey badGapHi
+  let gapSlotIdx ← allocPrivWord
+  assertShiftRightZeroW gapSlotIdx (2 * d)
+  let gapLeaf ← absorbIntoSlotW (keccakBase + (2 + d) * 325) poiGapLeafTag
+    (WVec.ofSingle badGapLo ++w WVec.ofSingle badGapHi) poolDomain
+  let gapRootCalc ← foldRangeM d gapLeaf
+    (fun t cur => quadMerkleStepSlotW (keccakBase + (3 + d + t) * 325) gapSlotIdx t cur)
+  assertGatedEqVec needGap gapRootCalc pub.badGapRoot
+  return pub
+
+theorem pool5AssociationProofBody_pubIoRev (d keccakBase : Nat) (pub : Pool5PoiPubWires)
+    (s : SlabSt) :
+    ((pool5AssociationProofBody d keccakBase pub).run s).2.pubIoRev = s.pubIoRev := by
+  simp [pool5AssociationProofBody, foldRangeM_pubIoRev]
+
+theorem pool5AssociationProofBody_fst (d keccakBase : Nat) (pub : Pool5PoiPubWires) (s : SlabSt) :
+    ((pool5AssociationProofBody d keccakBase pub).run s).1 = pub := by
+  simp [pool5AssociationProofBody]
+
+/-- Complete zero-offset `SlabM` program returning `(pubWires, keccakBase)` for `Pool5` PoI. -/
+def pool5AssociationProofM (d : Nat) : SlabM (Pool5PoiPubWires × Nat) := do
+  let pub ← allocPool5PoiPub
+  let keccakBase ← allocKeccakBank (poiKeccakSlotCount d)
+  let pubOut ← pool5AssociationProofBody d keccakBase pub
+  return (pubOut, keccakBase)
+
+/-- Compact `SLBC` v2 `SlabCircuit` for `pool5AssociationProofCircuit d` (`1` `UniformRowBlock`
+covering all `3 + 2 * d` `Keccak-p[1600,12]` permutations). -/
+def pool5AssociationProofCircuit (d : Nat) : SlabCircuit :=
+  let r := (pool5AssociationProofM d).run SlabSt.empty
+  { r.2.toCircuit with blocks := [keccakBankBlock r.1.2 (poiKeccakSlotCount d)] }
+
+theorem pool5AssociationProofBody_sound (w : Nat → BitVec 64) (d keccakBase : Nat)
+    (hd : 2 * d < 64)
+    (hbank : ∀ idx, idx < poiKeccakSlotCount d →
+      ∀ r ∈ emitTurboShake12OneBlock (keccakBase + idx * 325), r.Sat w)
+    (pub : Pool5PoiPubWires) :
+    SlabSound w (pool5AssociationProofBody d keccakBase pub)
+      (fun out => out = pub ∧
+        Nonempty (ValidPool5AssociationProof d
+          (pub.poolScope.vals w) (pub.busSchema.val w)
+          (pub.poiLinkCommit.vals w) (pub.cleanAssocRoot.vals w)
+          (pub.badGapRoot.vals w) (pub.modeMask.val w))) := by
+  unfold pool5AssociationProofBody
+  apply (allocPrivWord_sound w).step; intro mInc _
+  apply (allocPrivWord_sound w).step; intro mExc _
+  apply (allocPrivWord_sound w).step; intro mBoth _
+  apply (assertStrictOneHot3_sound w mInc mExc mBoth).step; intro _ hModeOH
+  apply (assertGatedEqConstW_sound w mInc pub.modeMask 0#64).step; intro _ hM0
+  apply (assertGatedEqConstW_sound w mExc pub.modeMask 1#64).step; intro _ hM1
+  apply (assertGatedEqConstW_sound w mBoth pub.modeMask 2#64).step; intro _ hM2
+  apply (allocPrivWord_sound w).step; intro isDummyMask _
+  apply (assertBoolW_sound w isDummyMask).step; intro _ hDumBool
+  apply (allocPrivWord_sound w).step; intro dummyFlag _
+  apply (emitRow_sound w _).step; intro _ hFlagRow
+  apply (allocPrivWord_sound w).step; intro needClean _
+  apply (emitRow_sound w _).step; intro _ hNeedCleanRow
+  apply (allocPrivWord_sound w).step; intro needGap _
+  apply (emitRow_sound w _).step; intro _ hNeedGapRow
+  apply (allocPrivVec_sound w 4).step; intro noteCm _
+  apply (allocPrivWord_sound w).step; intro depositLeafIdx _
+  apply (allocPrivVec_sound w 4).step; intro busSalt _
+  apply (absorbIntoSlotW_sound w _ busPortLinkTag
+    (WVec.ofSingle pub.busSchema ++w noteCm ++w WVec.ofSingle depositLeafIdx ++w
+      pub.poolScope ++w WVec.ofSingle dummyFlag ++w busSalt) poolDomain
+    (hbank 0 (by unfold poiKeccakSlotCount; omega))).step; intro poiCalc hPoiCalc
+  apply (assertEqVec_sound w pub.poiLinkCommit poiCalc).step; intro _ hPoiEq
+  apply (allocPrivWord_sound w).step; intro assocLeafIdx _
+  apply (assertShiftRightZeroW_sound w assocLeafIdx (2 * d) hd).step; intro _ hAssocLt
+  apply (absorbIntoSlotW_sound w _ poiCleanLeafTag
+    (WVec.ofSingle depositLeafIdx ++w noteCm) poolDomain
+    (hbank 1 (by unfold poiKeccakSlotCount; omega))).step; intro cleanLeaf hCleanLeaf
+  apply (quadMerkleClimbSlotW_sound w keccakBase (poiKeccakSlotCount d) 2 d hd
+    (by unfold poiKeccakSlotCount; omega) hbank assocLeafIdx cleanLeaf).step
+  intro cleanRootCalc ⟨psC, hclen, hcwf, hcroot, hcmod⟩
+  apply (assertGatedEqVec_sound w needClean cleanRootCalc pub.cleanAssocRoot).step; intro _ hCleanEq
+  apply (allocPrivWord_sound w).step; intro oneW _
+  apply (assertEqConstW_sound w oneW 1#64).step; intro _ hOne
+  apply (addNoOverflowW_sound w depositLeafIdx oneW).step; intro depositKey hDepKey
+  apply (allocPrivWord_sound w).step; intro badGapLo _
+  apply (allocPrivWord_sound w).step; intro badGapHi _
+  apply (assertGatedLtW_sound w needGap badGapLo depositKey).step; intro _ hLoLt
+  apply (assertGatedLtW_sound w needGap depositKey badGapHi).step; intro _ hHiGt
+  apply (allocPrivWord_sound w).step; intro gapSlotIdx _
+  apply (assertShiftRightZeroW_sound w gapSlotIdx (2 * d) hd).step; intro _ hGapLt
+  apply (absorbIntoSlotW_sound w _ poiGapLeafTag
+    (WVec.ofSingle badGapLo ++w WVec.ofSingle badGapHi) poolDomain
+    (hbank (2 + d) (by unfold poiKeccakSlotCount; omega))).step; intro gapLeaf hGapLeaf
+  apply (quadMerkleClimbSlotW_sound w keccakBase (poiKeccakSlotCount d) (3 + d) d hd
+    (by unfold poiKeccakSlotCount; omega) hbank gapSlotIdx gapLeaf).step
+  intro gapRootCalc ⟨psG, hglen, hgwf, hgroot, hgmod⟩
+  apply (assertGatedEqVec_sound w needGap gapRootCalc pub.badGapRoot).step; intro _ hGapEq
+  apply SlabSound.pure
+  have hFlagEq : (isDummyMask.val w &&& 1#64) = dummyFlag.val w := by
+    simp only [SlabAndRow.Sat, eval_const, WWord.eval_lin, BitVec.xor_eq_zero_iff] at hFlagRow
+    exact hFlagRow
+  have hNeedCleanEq : (~~~ isDummyMask.val w &&& (mInc.val w ^^^ mBoth.val w)) = needClean.val w := by
+    simp only [SlabAndRow.Sat, eval_not, eval_xor, WWord.eval_lin, BitVec.xor_eq_zero_iff] at hNeedCleanRow
+    exact hNeedCleanRow
+  have hNeedGapEq : (~~~ isDummyMask.val w &&& (mExc.val w ^^^ mBoth.val w)) = needGap.val w := by
+    simp only [SlabAndRow.Sat, eval_not, eval_xor, WWord.eval_lin, BitVec.xor_eq_zero_iff] at hNeedGapRow
+    exact hNeedGapRow
+  have hModeValid : pub.modeMask.val w = 0#64 ∨ pub.modeMask.val w = 1#64 ∨ pub.modeMask.val w = 2#64 := by
+    rcases hModeOH with ⟨h0, _, _⟩ | ⟨_, h1, _⟩ | ⟨_, _, h2⟩
+    · exact Or.inl (hM0 h0)
+    · exact Or.inr (Or.inl (hM1 h1))
+    · exact Or.inr (Or.inr (hM2 h2))
+  have hCleanLeafEq : cleanLeaf.vals w = assocCleanLeaf (depositLeafIdx.val w) (noteCm.vals w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, assocCleanLeaf] using hCleanLeaf
+  have hGapLeafEq : gapLeaf.vals w = assocGapLeaf (badGapLo.val w) (badGapHi.val w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, assocGapLeaf] using hGapLeaf
+  have hDepKeyNat : (depositKey.val w).toNat = (depositLeafIdx.val w).toNat + 1 := by
+    have h1 : (oneW.val w).toNat = 1 := by rw [hOne]; rfl
+    omega
+  have hKeyNoOv : (depositLeafIdx.val w).toNat + 1 < 2 ^ 64 := by
+    have := (depositKey.val w).isLt; omega
+  have hAssoc4 : (assocLeafIdx.val w).toNat < 4 ^ d := by rw [four_pow_eq_two_pow]; exact hAssocLt
+  have hGap4 : (gapSlotIdx.val w).toNat < 4 ^ d := by rw [four_pow_eq_two_pow]; exact hGapLt
+  have hWantClean : (pub.modeMask.val w = 0#64 ∨ pub.modeMask.val w = 2#64) →
+      mInc.val w ^^^ mBoth.val w = BitVec.allOnes 64 := by
+    intro hm
+    rcases hModeOH with ⟨h0, _, h2⟩ | ⟨h0, h1, h2⟩ | ⟨h0, _, h2⟩
+    · rw [h0, h2, BitVec.xor_zero]
+    · have hm1 := hM1 h1; rw [hm1] at hm
+      rcases hm with h | h <;> exact absurd h (by decide)
+    · rw [h0, h2, BitVec.zero_xor]
+  have hWantGap : (pub.modeMask.val w = 1#64 ∨ pub.modeMask.val w = 2#64) →
+      mExc.val w ^^^ mBoth.val w = BitVec.allOnes 64 := by
+    intro hm
+    rcases hModeOH with ⟨h0, h1, h2⟩ | ⟨_, h1, h2⟩ | ⟨_, h1, h2⟩
+    · have hm0 := hM0 h0; rw [hm0] at hm
+      rcases hm with h | h <;> exact absurd h (by decide)
+    · rw [h1, h2, BitVec.xor_zero]
+    · rw [h1, h2, BitVec.zero_xor]
+  rcases hDumBool with hNotDum | hIsDum
+  · have hFlag0 : dummyFlag.val w = 0#64 := by rw [← hFlagEq, hNotDum, BitVec.zero_and]
+    have hPoiFinal : pub.poiLinkCommit.vals w = poiBusCommit (pub.busSchema.val w)
+        (noteCm.vals w) (depositLeafIdx.val w) (pub.poolScope.vals w) 0#64 (busSalt.vals w) := by
+      rw [hPoiEq, hPoiCalc, turboShake1Block32_eq_hash32Lo]
+      simp [poiBusCommit, poiBusWords, hFlag0, List.append_assoc]
+    have hNC : (pub.modeMask.val w = 0#64 ∨ pub.modeMask.val w = 2#64) →
+        needClean.val w = BitVec.allOnes 64 := fun hm => by
+      rw [← hNeedCleanEq, hNotDum, BitVec.not_zero, hWantClean hm, BitVec.allOnes_and]
+    have hNG : (pub.modeMask.val w = 1#64 ∨ pub.modeMask.val w = 2#64) →
+        needGap.val w = BitVec.allOnes 64 := fun hm => by
+      rw [← hNeedGapEq, hNotDum, BitVec.not_zero, hWantGap hm, BitVec.allOnes_and]
+    refine ⟨rfl, ⟨⟨false, noteCm.vals w, depositLeafIdx.val w, busSalt.vals w,
+      assocLeafIdx.val w, gapSlotIdx.val w, badGapLo.val w, badGapHi.val w,
+      noteCm.vals_length w, busSalt.vals_length w, hModeValid, by simpa using hPoiFinal,
+      hAssoc4, hGap4, hKeyNoOv, ?_, ?_, ?_, ?_⟩⟩⟩
+    · intro _ hm
+      refine ⟨psC, hclen, hcwf, ?_, ?_⟩
+      · rw [← hCleanLeafEq, ← hcroot, hCleanEq (hNC hm)]
+      · rw [← hcmod, Nat.mod_eq_of_lt hAssocLt]
+    · intro _ hm; have := hLoLt (hNG hm); omega
+    · intro _ hm; have := hHiGt (hNG hm); omega
+    · intro _ hm
+      refine ⟨psG, hglen, hgwf, ?_, ?_⟩
+      · rw [← hGapLeafEq, ← hgroot, hGapEq (hNG hm)]
+      · rw [← hgmod, Nat.mod_eq_of_lt hGapLt]
+  · have hFlag1 : dummyFlag.val w = 1#64 := by rw [← hFlagEq, hIsDum, BitVec.allOnes_and]
+    have hPoiFinal : pub.poiLinkCommit.vals w = poiBusCommit (pub.busSchema.val w)
+        (noteCm.vals w) (depositLeafIdx.val w) (pub.poolScope.vals w) 1#64 (busSalt.vals w) := by
+      rw [hPoiEq, hPoiCalc, turboShake1Block32_eq_hash32Lo]
+      simp [poiBusCommit, poiBusWords, hFlag1, List.append_assoc]
+    exact ⟨rfl, ⟨⟨true, noteCm.vals w, depositLeafIdx.val w, busSalt.vals w,
+      assocLeafIdx.val w, gapSlotIdx.val w, badGapLo.val w, badGapHi.val w,
+      noteCm.vals_length w, busSalt.vals_length w, hModeValid, by simpa using hPoiFinal,
+      hAssoc4, hGap4, hKeyNoOv, (fun h _ => nomatch h), (fun h _ => nomatch h),
+      (fun h _ => nomatch h), (fun h _ => nomatch h)⟩⟩⟩
+
+/-- **Circuit Soundness (`pool5AssociationProofCircuit_sat_implies_valid`, no hash assumption).** -/
+theorem pool5AssociationProofCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
+    (poolScope : List (BitVec 64)) (busSchema : BitVec 64)
+    (poiLinkCommit cleanAssocRoot badGapRoot : List (BitVec 64)) (modeMask : BitVec 64)
+    (hScope : poolScope.length = 4) (hPoi : poiLinkCommit.length = 4)
+    (hClean : cleanAssocRoot.length = 4) (hGap : badGapRoot.length = 4)
+    (w : Nat → BitVec 64)
+    (hsat : (pool5AssociationProofCircuit d).Sat
+      (mkPoiPubIo poolScope busSchema poiLinkCommit cleanAssocRoot badGapRoot modeMask) w) :
+    Nonempty (ValidPool5AssociationProof d poolScope busSchema poiLinkCommit
+      cleanAssocRoot badGapRoot modeMask) := by
+  rw [sat_iff_blocks] at hsat
+  obtain ⟨hio_raw, hblks, hand_raw, _, _⟩ := hsat
+  let rM := (pool5AssociationProofM d).run SlabSt.empty
+  have hblk : (keccakBankBlock rM.1.2 (poiKeccakSlotCount d)).Sat [] w :=
+    hblks _ (List.mem_singleton.2 rfl)
+  have hbank : ∀ idx, idx < poiKeccakSlotCount d →
+      ∀ r ∈ emitTurboShake12OneBlock (rM.1.2 + idx * 325), r.Sat w :=
+    fun idx hidx => keccakBankBlock_sat_slot rM.1.2 (poiKeccakSlotCount d) idx hidx w hblk
+  have hrows : rM.2.RowsSat w := (toCircuit_rows_iff w rM.2).1 hand_raw
+  have hpubStep : (allocPool5PoiPub.run SlabSt.empty).2.pubIoRev.reverse.map w =
+      (allocPool5PoiPub.run SlabSt.empty).1.toPubIo w := by
+    have hp := (allocPool5PoiPub_pubSound w).pub_map SlabSt.empty
+    simpa [SlabSt.empty] using hp
+  have hrM_eq : rM.1.2 =
+      ((allocKeccakBank (poiKeccakSlotCount d)).run (allocPool5PoiPub.run SlabSt.empty).2).1 := by
+    simp [rM, pool5AssociationProofM]
+  have hrM_pub : rM.1.1 = (allocPool5PoiPub.run SlabSt.empty).1 := by
+    simp [rM, pool5AssociationProofM, pool5AssociationProofBody_fst]
+  have hrM_ioRev : rM.2.pubIoRev = (allocPool5PoiPub.run SlabSt.empty).2.pubIoRev := by
+    simp [rM, pool5AssociationProofM, pool5AssociationProofBody_pubIoRev]
+  have hio : mkPoiPubIo poolScope busSchema poiLinkCommit cleanAssocRoot badGapRoot modeMask =
+      rM.1.1.toPubIo w := by
+    have h1 : (pool5AssociationProofCircuit d).pubIoWords = rM.2.pubIoRev.reverse := rfl
+    rw [h1, hrM_ioRev, hpubStep, ← hrM_pub] at hio_raw
+    exact hio_raw
+  have hbodySat :
+      ((pool5AssociationProofBody d rM.1.2 rM.1.1).run
+        ((allocKeccakBank (poiKeccakSlotCount d)).run
+          (allocPool5PoiPub.run SlabSt.empty).2).2).2.RowsSat w := by
+    rw [hrM_pub, hrM_eq]
+    simpa [rM, pool5AssociationProofM] using hrows
+  have ⟨_, hValid⟩ := (pool5AssociationProofBody_sound w d rM.1.2 hd hbank rM.1.1).hold _ hbodySat
+  let out := rM.1.1
+  change mkPoiPubIo _ _ _ _ _ _ = out.toPubIo w at hio
+  unfold mkPoiPubIo Pool5PoiPubWires.toPubIo at hio
+  obtain ⟨h4, eModeL⟩ := List.append_inj hio (by simp [hScope, hPoi, hClean, hGap])
+  obtain ⟨h3, eGap⟩ := List.append_inj h4 (by simp [hScope, hPoi, hClean])
+  obtain ⟨h2, eClean⟩ := List.append_inj h3 (by simp [hScope, hPoi])
+  obtain ⟨h1, ePoi⟩ := List.append_inj h2 (by simp [hScope])
+  obtain ⟨eScope, eSchL⟩ := List.append_inj h1 (by simp [hScope])
+  have eSch : busSchema = out.busSchema.val w := (List.cons.inj eSchL).1
+  have eMode : modeMask = out.modeMask.val w := (List.cons.inj eModeL).1
+  rw [eScope, eSch, ePoi, eClean, eGap, eMode]
+  exact hValid
+
+/-- **Tree-Level Soundness (`pool5AssociationProofCircuit_sound`):**
+Against any clean association-set tree `cleanLeaves` (`pool5Root d cleanLeaves`) and any sorted-gap
+bad-deposits tree `badGapLeaves` (`pool5Root d badGapLeaves`), every satisfying trace yields a
+`ValidPool5AssociationProof` whose active branch(es) are `SlotResolved` in their respective trees. -/
+theorem pool5AssociationProofCircuit_sound (d : Nat) (hd : 2 * d < 64)
+    (cleanLeaves badGapLeaves : Pool)
+    (hclean : ∀ j leaf, cleanLeaves j = some leaf → leaf.length = 4)
+    (hgap : ∀ j leaf, badGapLeaves j = some leaf → leaf.length = 4)
+    (poolScope poiLinkCommit : List (BitVec 64)) (busSchema modeMask : BitVec 64)
+    (hScope : poolScope.length = 4) (hPoi : poiLinkCommit.length = 4)
+    (w : Nat → BitVec 64)
+    (hsat : (pool5AssociationProofCircuit d).Sat
+      (mkPoiPubIo poolScope busSchema poiLinkCommit
+        (pool5Root d cleanLeaves) (pool5Root d badGapLeaves) modeMask) w) :
+    ∃ (v : ValidPool5AssociationProof d poolScope busSchema poiLinkCommit
+        (pool5Root d cleanLeaves) (pool5Root d badGapLeaves) modeMask),
+      (v.isDummy = false → (modeMask = 0#64 ∨ modeMask = 2#64) →
+        SlotResolved d cleanLeaves (assocCleanLeaf v.depositLeafIdx v.noteCm) v.assocLeafIdx.toNat) ∧
+      (v.isDummy = false → (modeMask = 1#64 ∨ modeMask = 2#64) →
+        SlotResolved d badGapLeaves (assocGapLeaf v.badGapLo v.badGapHi) v.gapSlotIdx.toNat) := by
+  have hCLen : (pool5Root d cleanLeaves).length = 4 :=
+    treeNode_length (poolLeaf cleanLeaves) (poolLeaf_length cleanLeaves hclean) d 0
+  have hGLen : (pool5Root d badGapLeaves).length = 4 :=
+    treeNode_length (poolLeaf badGapLeaves) (poolLeaf_length badGapLeaves hgap) d 0
+  obtain ⟨v⟩ := pool5AssociationProofCircuit_sat_implies_valid d hd poolScope busSchema poiLinkCommit
+    (pool5Root d cleanLeaves) (pool5Root d badGapLeaves) modeMask hScope hPoi hCLen hGLen w hsat
+  exact ⟨v,
+    fun hr hm => slotResolved_of_member d cleanLeaves hclean rfl (v.hcleanMember hr hm),
+    fun hr hm => slotResolved_of_member d badGapLeaves hgap rfl (v.hgapMember hr hm)⟩
+
+/-! ## 5. Negative Falsifiability Teeth (Finite-Trace `TraceCollision` Only) -/
+
+/-- **Negative Duplicate-Nullifier Tooth (`tooth_joinsplit_distinct_nullifiers_unsat`):**
+A `Pool5JoinSplit` statement with `nf0 = nf1` is unconditionally unsatisfiable for every trace `w`. -/
+theorem tooth_joinsplit_distinct_nullifiers_unsat (d : Nat) (hd : 2 * d < 64)
+    (poolRoot poolScope nf cmOut0 cmOut1 pubAsset : List (BitVec 64))
+    (publicWithdrawAmount relayerFee : BitVec 64)
+    (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64))
+    (hRoot : poolRoot.length = 4) (hScope : poolScope.length = 4) (hNf : nf.length = 4)
+    (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4) (hPubA : pubAsset.length = 4)
+    (hBind : relayerRecipientBinding.length = 4)
+    (hPoi0 : poiLinkCommit0.length = 4) (hPoi1 : poiLinkCommit1.length = 4)
+    (w : Nat → BitVec 64) :
+    ¬ (pool5JoinSplitCircuit d).Sat
+      (mkJoinSplitPubIo poolRoot poolScope nf nf cmOut0 cmOut1 pubAsset
+        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) w := by
+  intro hsat
+  obtain ⟨v⟩ := pool5JoinSplitCircuit_sat_implies_valid d hd
+    poolRoot poolScope nf nf cmOut0 cmOut1 pubAsset
+    publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1
+    hRoot hScope hNf hNf hCm0 hCm1 hPubA hBind hPoi0 hPoi1 w hsat
+  exact v.hnfDistinct rfl
+
+/-- **Negative Overflow Tooth (`tooth_joinsplit_overflow_unsat`):**
+No valid `Pool5JoinSplit` can wrap 64-bit unsigned conservation: both input sum and output +
+withdrawal + relayerFee sum lie strictly below `2 ^ 64`. -/
+theorem tooth_joinsplit_overflow_unsat {d : Nat}
+    {poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64)}
+    {publicWithdrawAmount relayerFee : BitVec 64}
+    {relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64)}
+    (v : ValidPool5JoinSplit d poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+      publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) :
+    v.outVal0.toNat + v.outVal1.toNat + publicWithdrawAmount.toNat + relayerFee.toNat < 2 ^ 64 ∧
+    ¬ (2 ^ 64 ≤ v.inVal0.toNat + v.inVal1.toNat) := by
+  have h1 := v.hconserve
+  have h2 := v.hinNoOverflow
+  omega
+
+/-- **Negative Typed-Input Tooth (`tooth_joinsplit_typed_input_unsat`):**
+Enforces the 1-Note-1-Nullifier Law: no real input of `Pool5JoinSplit` can carry a non-zero
+`appTag` (e.g., `ShieldedCoReceipt` or `PayWord`). -/
+theorem tooth_joinsplit_typed_input_unsat {d : Nat}
+    {poolRoot poolScope txAsset nf poiLinkCommit : List (BitVec 64)} {inVal : BitVec 64}
+    (vin : ValidJoinSplitInput d poolRoot poolScope txAsset nf poiLinkCommit inVal)
+    (hreal : vin.isDummy = false) (htyped : vin.appTag ≠ List.replicate 4 0#64) : False :=
+  htyped (vin.hrealStandard hreal)
+
+/-- **Negative Gasless Relayer Tamper Tooth (`tooth_joinsplit_relayer_tamper_collision`):**
+If a user pins `relayerRecipientBinding = joinSplitBinding r0 rel0 fee0 w0 chain0 memo0`, then
+ANY valid `Pool5JoinSplit` whose `(recipient, relayer, relayerFee, publicWithdrawAmount,
+targetChainScope, memoHash)` differs from `(r0, rel0, fee0, w0, chain0, memo0)` (redirecting
+recipient, hijacking relayer, inflating `relayerFee`, changing withdrawal, replaying on another
+chain, or tampering `memoHash`) yields a concrete two-query finite `TraceCollision`. -/
+theorem tooth_joinsplit_relayer_tamper_collision {d : Nat}
+    {poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64)}
+    {publicWithdrawAmount relayerFee : BitVec 64}
+    {poiLinkCommit0 poiLinkCommit1 : List (BitVec 64)}
+    (r0 rel0 chain0 memo0 : List (BitVec 64)) (fee0 w0 : BitVec 64)
+    (hr0 : r0.length = 4) (hrel0 : rel0.length = 4)
+    (hch0 : chain0.length = 4) (hmemo0 : memo0.length = 4)
+    (v : ValidPool5JoinSplit d poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+      publicWithdrawAmount relayerFee
+      (joinSplitBinding r0 rel0 fee0 w0 chain0 memo0) poiLinkCommit0 poiLinkCommit1)
+    (htamper : (v.recipient, v.relayer, relayerFee, publicWithdrawAmount,
+        v.targetChainScope, v.memoHash) ≠ (r0, rel0, fee0, w0, chain0, memo0)) :
+    TraceCollision
+        [(jsBindTag, joinSplitRouteHash v.recipient v.relayer v.targetChainScope ++
+            [relayerFee, publicWithdrawAmount] ++ v.memoHash),
+         (jsBindTag, joinSplitRouteHash r0 rel0 chain0 ++ [fee0, w0] ++ memo0)] ∨
+      TraceCollision
+        [(jsRouteTag, v.recipient ++ v.relayer ++ v.targetChainScope),
+         (jsRouteTag, r0 ++ rel0 ++ chain0)] := by
+  have hbind : hash32Lo jsBindTag
+      (joinSplitRouteHash v.recipient v.relayer v.targetChainScope ++
+        [relayerFee, publicWithdrawAmount] ++ v.memoHash) =
+      hash32Lo jsBindTag (joinSplitRouteHash r0 rel0 chain0 ++ [fee0, w0] ++ memo0) :=
+    v.hbinding.symm
+  by_cases houter :
+      joinSplitRouteHash v.recipient v.relayer v.targetChainScope ++
+        [relayerFee, publicWithdrawAmount] ++ v.memoHash =
+      joinSplitRouteHash r0 rel0 chain0 ++ [fee0, w0] ++ memo0
+  · obtain ⟨hpre, ememo⟩ := List.append_inj houter (by simp [joinSplitRouteHash, hash32Lo])
+    obtain ⟨eroute, evals⟩ := List.append_inj hpre (by simp [joinSplitRouteHash, hash32Lo])
+    have efee : relayerFee = fee0 := (List.cons.inj evals).1
+    have ew : publicWithdrawAmount = w0 := (List.cons.inj (List.cons.inj evals).2).1
+    have hinnerNe : v.recipient ++ v.relayer ++ v.targetChainScope ≠ r0 ++ rel0 ++ chain0 := by
+      intro heq
+      obtain ⟨hrr, ech⟩ := List.append_inj heq (by simp [v.hrecipient, v.hrelayer, hr0, hrel0])
+      obtain ⟨er, erel⟩ := List.append_inj hrr (by simp [v.hrecipient, hr0])
+      exact htamper (by simp only [Prod.mk.injEq]; exact ⟨er, erel, efee, ew, ech, ememo⟩)
+    have lb1 := joinSplitRouteHash_msg_bytes v.recipient v.relayer v.targetChainScope
+      v.hrecipient v.hrelayer v.htargetChain
+    have lb2 := joinSplitRouteHash_msg_bytes r0 rel0 chain0 hr0 hrel0 hch0
+    exact Or.inr (TraceCollision.pair (by omega) (by omega) hinnerNe eroute)
+  · have lb1 := joinSplitBinding_msg_bytes
+      (joinSplitRouteHash v.recipient v.relayer v.targetChainScope) v.memoHash
+      relayerFee publicWithdrawAmount rfl v.hmemoHash
+    have lb2 := joinSplitBinding_msg_bytes
+      (joinSplitRouteHash r0 rel0 chain0) memo0 fee0 w0 rfl hmemo0
+    exact Or.inl (TraceCollision.pair (by omega) (by omega) houter hbind)
+
+/-- **Negative Invalid-Mode Tooth (`tooth_poi_invalid_mode_unsat`):**
+Any `modeMask ∉ {0, 1, 2}` is unconditionally unsatisfiable in `pool5AssociationProofCircuit`. -/
+theorem tooth_poi_invalid_mode_unsat (d : Nat) (hd : 2 * d < 64)
+    (poolScope : List (BitVec 64)) (busSchema : BitVec 64)
+    (poiLinkCommit cleanAssocRoot badGapRoot : List (BitVec 64)) (modeMask : BitVec 64)
+    (hScope : poolScope.length = 4) (hPoi : poiLinkCommit.length = 4)
+    (hClean : cleanAssocRoot.length = 4) (hGap : badGapRoot.length = 4)
+    (hBadMode : modeMask ≠ 0#64 ∧ modeMask ≠ 1#64 ∧ modeMask ≠ 2#64)
+    (w : Nat → BitVec 64) :
+    ¬ (pool5AssociationProofCircuit d).Sat
+      (mkPoiPubIo poolScope busSchema poiLinkCommit cleanAssocRoot badGapRoot modeMask) w := by
+  intro hsat
+  obtain ⟨v⟩ := pool5AssociationProofCircuit_sat_implies_valid d hd
+    poolScope busSchema poiLinkCommit cleanAssocRoot badGapRoot modeMask
+    hScope hPoi hClean hGap w hsat
+  rcases v.hmodeValid with h0 | h1 | h2
+  · exact hBadMode.1 h0
+  · exact hBadMode.2.1 h1
+  · exact hBadMode.2.2 h2
+
+/-- **Negative Cross-Circuit Dummy-Spoof Tooth (`tooth_poi_cannot_forge_dummy_for_real_input`):**
+If a real `Pool5JoinSplit` input (`vin.isDummy = false`) and a `Pool5AssociationProof`
+(`vpoi.isDummy = true`) share the same `DRGLINK/BUS/v1` `poiLinkCommit` and `poiBusSchemaV1`,
+they yield a concrete two-query finite `TraceCollision` on `busPortLinkTag`. -/
+theorem tooth_poi_cannot_forge_dummy_for_real_input {dJs dPoi : Nat}
+    {poolRoot poolScope txAsset nf poiLinkCommit cleanAssocRoot badGapRoot : List (BitVec 64)}
+    {inVal modeMask : BitVec 64}
+    (hScope : poolScope.length = 4)
+    (vin : ValidJoinSplitInput dJs poolRoot poolScope txAsset nf poiLinkCommit inVal)
+    (vpoi : ValidPool5AssociationProof dPoi poolScope poiBusSchemaV1 poiLinkCommit
+      cleanAssocRoot badGapRoot modeMask)
+    (hJsReal : vin.isDummy = false) (hPoiDummy : vpoi.isDummy = true) :
+    TraceCollision
+      [(busPortLinkTag, [poiBusSchemaV1] ++
+          poiBusWords (note5Commit vin.asset inVal
+            (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+            vin.leafIdx poolScope 0#64 ++ vin.busSalt),
+       (busPortLinkTag, [poiBusSchemaV1] ++
+          poiBusWords vpoi.noteCm vpoi.depositLeafIdx poolScope 1#64 ++ vpoi.busSalt)] := by
+  have heq : hash32Lo busPortLinkTag ([poiBusSchemaV1] ++
+        poiBusWords (note5Commit vin.asset inVal
+          (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+          vin.leafIdx poolScope 0#64 ++ vin.busSalt) =
+      hash32Lo busPortLinkTag ([poiBusSchemaV1] ++
+        poiBusWords vpoi.noteCm vpoi.depositLeafIdx poolScope 1#64 ++ vpoi.busSalt) := by
+    have h1 := vin.hpoiLink; rw [hJsReal] at h1; simp only [Bool.false_eq_true, ↓reduceIte] at h1
+    have h2 := vpoi.hpoiLink; rw [hPoiDummy] at h2; simp only [↓reduceIte] at h2
+    exact h1.symm.trans h2
+  have hne : [poiBusSchemaV1] ++
+        poiBusWords (note5Commit vin.asset inVal
+          (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+          vin.leafIdx poolScope 0#64 ++ vin.busSalt ≠
+      [poiBusSchemaV1] ++
+        poiBusWords vpoi.noteCm vpoi.depositLeafIdx poolScope 1#64 ++ vpoi.busSalt := by
+    intro hmsg
+    unfold poiBusWords at hmsg
+    obtain ⟨hpre, _⟩ := List.append_inj hmsg
+      (by simp [note5Commit, hash32Lo, vpoi.hcmLen, hScope])
+    obtain ⟨_, hmid⟩ := List.append_inj hpre (by simp)
+    obtain ⟨_, hflagL⟩ := List.append_inj hmid
+      (by simp [note5Commit, hash32Lo, vpoi.hcmLen, hScope])
+    have h01 : (0#64 : BitVec 64) = 1#64 := (List.cons.inj hflagL).1
+    exact absurd h01 (by decide)
+  have lb1 := poiBusCommit_msg_bytes poiBusSchemaV1 vin.leafIdx 0#64
+    (note5Commit vin.asset inVal (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+    poolScope vin.busSalt rfl hScope vin.hbusSalt
+  have lb2 := poiBusCommit_msg_bytes poiBusSchemaV1 vpoi.depositLeafIdx 1#64
+    vpoi.noteCm poolScope vpoi.busSalt vpoi.hcmLen hScope vpoi.hbusSaltLen
+  exact TraceCollision.pair (by omega) (by omega) hne heq
+
+/-- **Negative Sanctioned-Deposit Exclusion Tooth (`tooth_poi_bad_deposit_cannot_prove_exclusion`):**
+If `badGapLeaves` stores a sorted-gap interval `(lo, hi)` at `v.gapSlotIdx` that excludes the
+shifted key `v.depositLeafIdx.toNat + 1` (`¬ (lo.toNat < v.depositLeafIdx.toNat + 1 ∧
+v.depositLeafIdx.toNat + 1 < hi.toNat)`), then proving exclusion (`modeMask ∈ {1, 2}`) for a real
+note forces a concrete two-query finite `TraceCollision` on `poiGapLeafTag`. -/
+theorem tooth_poi_bad_deposit_cannot_prove_exclusion {d : Nat} {badGapLeaves : Pool}
+    {poolScope : List (BitVec 64)} {busSchema modeMask : BitVec 64}
+    {poiLinkCommit cleanAssocRoot : List (BitVec 64)}
+    (v : ValidPool5AssociationProof d poolScope busSchema poiLinkCommit
+      cleanAssocRoot (pool5Root d badGapLeaves) modeMask)
+    (hreal : v.isDummy = false) (hmode : modeMask = 1#64 ∨ modeMask = 2#64)
+    (lo hi : BitVec 64)
+    (hSlot : badGapLeaves v.gapSlotIdx.toNat = some (assocGapLeaf lo hi))
+    (hOccupied : badGapLeaves v.gapSlotIdx.toNat = some (assocGapLeaf v.badGapLo v.badGapHi))
+    (hBadDeposit : ¬ (lo.toNat < v.depositLeafIdx.toNat + 1 ∧ v.depositLeafIdx.toNat + 1 < hi.toNat)) :
+    TraceCollision [(poiGapLeafTag, [v.badGapLo, v.badGapHi]), (poiGapLeafTag, [lo, hi])] := by
+  have heq : assocGapLeaf v.badGapLo v.badGapHi = assocGapLeaf lo hi :=
+    Option.some.inj (hOccupied.symm.trans hSlot)
+  have hlo := v.hgapLoLt hreal hmode
+  have hhi := v.hgapHiGt hreal hmode
+  have hne : ([v.badGapLo, v.badGapHi] : List (BitVec 64)) ≠ [lo, hi] := by
+    intro hpair
+    have e1 : v.badGapLo = lo := (List.cons.inj hpair).1
+    have e2 : v.badGapHi = hi := (List.cons.inj (List.cons.inj hpair).2).1
+    rw [e1] at hlo
+    rw [e2] at hhi
+    exact hBadDeposit ⟨hlo, hhi⟩
+  have lb1 := assocGapLeaf_msg_bytes v.badGapLo v.badGapHi
+  have lb2 := assocGapLeaf_msg_bytes lo hi
+  exact TraceCollision.pair (by omega) (by omega) hne heq
+
+/-- **Scoped Read-Only Viewing Key Non-Spendability (`tooth_viewing_key_cannot_derive_nullifier`):**
+1. The domain-separated `"DRGPOOL5/VIEW-AUDIT/v1"` preimage bytes for any FaceID PRF root `sPrf`
+   are strictly distinct from `"DRGPOOL5/SPEND-KEY/v1"` and `"DRGPOOL5/SPEND/v1"` preimage bytes.
+2. Whenever `vkAudit ≠ skSpend`:
+   * Trying to derive the real note nullifier by substituting `vkAudit` for `skSpend` yields a
+     concrete two-query finite `TraceCollision` on `nf5Tag`.
+   * Trying to open the owner root `ownerRoot5 (pkPrf5 skSpend) guardRoot` using `vkAudit` yields
+     a concrete two-query finite `TraceCollision` on `pk5Tag` or `own5Tag`. -/
+theorem tooth_viewing_key_cannot_derive_nullifier
+    (sPrf vkAudit skSpend cm poolScope guardRoot fakeGuard : List (BitVec 64))
+    (leafIdx : BitVec 64)
+    (hvk : vkAudit.length = 4) (hsk : skSpend.length = 4)
+    (hcm : cm.length = 4) (hsc : poolScope.length = 4)
+    (hg : guardRoot.length = 4) (hfg : fakeGuard.length = 4)
+    (hDistinct : vkAudit ≠ skSpend) :
+    (viewAuditTag ++ sPrf.flatMap le8 ≠ spendKeyTag ++ sPrf.flatMap le8) ∧
+    (viewAuditTag ++ sPrf.flatMap le8 ≠ spendKeyV1Tag ++ sPrf.flatMap le8) ∧
+    (note5Nullifier vkAudit cm leafIdx poolScope = note5Nullifier skSpend cm leafIdx poolScope →
+      TraceCollision
+        [(nf5Tag, vkAudit ++ cm ++ [leafIdx] ++ poolScope),
+         (nf5Tag, skSpend ++ cm ++ [leafIdx] ++ poolScope)]) ∧
+    (ownerRoot5 (pkPrf5 vkAudit) fakeGuard = ownerRoot5 (pkPrf5 skSpend) guardRoot →
+      TraceCollision [(pk5Tag, vkAudit), (pk5Tag, skSpend)] ∨
+      TraceCollision
+        [(own5Tag, pkPrf5 vkAudit ++ fakeGuard),
+         (own5Tag, pkPrf5 skSpend ++ guardRoot)]) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro heq
+    have hlen := congrArg List.length heq
+    simp only [List.length_append] at hlen
+    have h1 : viewAuditTag.length = 22 := rfl
+    have h2 : spendKeyTag.length = 21 := rfl
+    omega
+  · intro heq
+    have hlen := congrArg List.length heq
+    simp only [List.length_append] at hlen
+    have h1 : viewAuditTag.length = 22 := rfl
+    have h2 : spendKeyV1Tag.length = 17 := rfl
+    omega
+  · intro hnfEq
+    have hne : vkAudit ++ cm ++ [leafIdx] ++ poolScope ≠ skSpend ++ cm ++ [leafIdx] ++ poolScope := by
+      intro hmsg
+      obtain ⟨h1, _⟩ := List.append_inj hmsg (by simp [hvk, hsk, hcm])
+      obtain ⟨h2, _⟩ := List.append_inj h1 (by simp [hvk, hsk, hcm])
+      obtain ⟨h3, _⟩ := List.append_inj h2 (by simp [hvk, hsk])
+      exact hDistinct h3
+    have lb1 := pool5Nullifier_msg_bytes vkAudit cm poolScope leafIdx hvk hcm hsc
+    have lb2 := pool5Nullifier_msg_bytes skSpend cm poolScope leafIdx hsk hcm hsc
+    exact TraceCollision.pair (by omega) (by omega) hne hnfEq
+  · intro hownEq
+    by_cases hpkEq : pkPrf5 vkAudit = pkPrf5 skSpend
+    · have ht : pk5Tag.length = 14 := rfl
+      exact Or.inl (TraceCollision.pair (by omega) (by omega) hDistinct hpkEq)
+    · have hne : pkPrf5 vkAudit ++ fakeGuard ≠ pkPrf5 skSpend ++ guardRoot := by
+        intro hmsg
+        obtain ⟨epk, _⟩ := List.append_inj hmsg (by simp [pkPrf5, hash32Lo])
+        exact hpkEq epk
+      have lb1 := ownerRoot5_msg_bytes (pkPrf5 vkAudit) fakeGuard rfl hfg
+      have lb2 := ownerRoot5_msg_bytes (pkPrf5 skSpend) guardRoot rfl hg
+      exact Or.inr (TraceCollision.pair (by omega) (by omega) hne hownEq)
+
+/-! ## 6. `WPRG` v1 & Compact `SLBC` v2 Emission -/
+
+/-- Canonical `WPRG` v1 bytes of `pool5JoinSplitCircuit d` (`42` public words at offset `0`). -/
+def pool5JoinSplitWprg (d : Nat) : ByteArray :=
+  encodeSlabCircuitWprg (pool5JoinSplitCircuit d) 42 0 42
+
+/-- Canonical `SLBC` bytes of `pool5JoinSplitCircuit d`. -/
+def pool5JoinSplitSlbc (d : Nat) : ByteArray :=
+  encodeSlabCircuitSlbc (pool5JoinSplitCircuit d)
+
+/-- Canonical compact `SLBC` v2 bytes (`1` `UniformRowBlock`) of `pool5AssociationProofCircuit d`. -/
+def pool5AssociationProofSlbc (d : Nat) : ByteArray :=
+  encodeSlabCircuitSlbc (pool5AssociationProofCircuit d)
+
+/-- Emit `pool5JoinSplitWprg d` to `outPath`. -/
+def emitPool5JoinSplitWprg (d : Nat) (outPath : String) : IO Unit := do
+  let c := pool5JoinSplitCircuit d
+  let bytes := pool5JoinSplitWprg d
+  IO.FS.writeBinFile outPath bytes
+  IO.println s!"pool5-joinsplit d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
+
+/-- Emit `pool5JoinSplitSlbc d` to `outPath`. -/
+def emitPool5JoinSplitSlbc (d : Nat) (outPath : String) : IO Unit := do
+  let c := pool5JoinSplitCircuit d
+  let bytes := pool5JoinSplitSlbc d
+  IO.FS.writeBinFile outPath bytes
+  IO.println s!"pool5-joinsplit d={d} slbc: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} bytes={bytes.size}"
+
+/-- Emit compact `SLBC` v2 `pool5AssociationProofSlbc d` to `outPath`. -/
+def emitPool5AssociationProofSlbc (d : Nat) (outPath : String) : IO Unit := do
+  let c := pool5AssociationProofCircuit d
+  let bytes := pool5AssociationProofSlbc d
+  IO.FS.writeBinFile outPath bytes
+  IO.println s!"pool5-poi d={d} slbc v2: words={c.numWords} pubIo={c.pubIoWords.length} flatAndRows={c.andRows.length} blocks={c.blocks.length} totalAndRows={c.allAndRows.length} bytes={bytes.size}"
+
+end PanZk.Authmesh.Pool5JoinSplitAndPoi
+
+#assert_std_axioms
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.joinSplitRouteHash_msg_bytes
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.joinSplitBinding_msg_bytes
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.poiBusCommit_msg_bytes
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.assocCleanLeaf_msg_bytes
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.assocGapLeaf_msg_bytes
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.assertNeqVec4_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.assertGatedLtW_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.joinSplitInputW_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBody_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sat_implies_valid
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofBody_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sat_implies_valid
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_distinct_nullifiers_unsat
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_overflow_unsat
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_typed_input_unsat
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_relayer_tamper_collision
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_poi_invalid_mode_unsat
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_poi_cannot_forge_dummy_for_real_input
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_poi_bad_deposit_cannot_prove_exclusion
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_viewing_key_cannot_derive_nullifier

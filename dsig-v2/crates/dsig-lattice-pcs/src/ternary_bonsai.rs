@@ -32,7 +32,7 @@ use dsig_field::par;
 use dsig_field::poly::{eq_table, mle_eval_base};
 use dsig_field::transcript::Transcript;
 
-use crate::commit::{AkitaCommitment, AkitaProverState, finish_root};
+use crate::commit::{AkitaCommitment, AkitaProverState, PackedWitness, finish_root};
 use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
 use crate::prover::{AkitaProof, prove_open};
 use crate::ring71::{DEG71, IDX71, Ring71Coeff, fp_from_signed, reduce_cyclic};
@@ -301,6 +301,7 @@ pub fn commit_ternary_packed(
         params,
         ColumnKind::Ternary,
         evals,
+        PackedWitness::Ternary { pos: tile.pos_words.clone(), neg: tile.neg_words.clone() },
         leaf_limbs,
         tier1,
         Vec::new(),

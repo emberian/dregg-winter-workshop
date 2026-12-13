@@ -1,0 +1,245 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// GPU Ring-Switching lane evaluations, dual weight W^(c) construction (phi_alpha via 51.2 KiB
+// 4-bit nibble LUT), and sparse WordDual injection, keeping coeffs and W 100% VRAM-resident.
+//
+// Modes:
+//   0: LANE_EVALS — compute 64 BinExt lane evaluations `out_buf[0..640]` via atomicXor from
+//      VRAM `coeffs` (`n_blocks * lo_len` u64 words), `eq_lo[lo_len]`, and `block_scales[n_blocks]`.
+//   1: BUILD_W_SINGLE_CLAIM — fused `out_buf[c] = phi_alpha(block_scales[c >> lo_vars] * eq_lo[c & lo_mask])`
+//      for `c in 0..n_words` (`aux` holds 80 x 16 x 10 u32 nibble LUT of `phi_alpha`).
+//   2: ACCUM_U — `out_buf[c] ^= block_scales[c >> lo_vars] * eq_lo[c & lo_mask]` (for multi-claim K > 1).
+//   3: APPLY_PHI_INPLACE — `out_buf[c] = phi_alpha(out_buf[c])` (for multi-claim K > 1).
+//   4: ADD_WORD_DUAL — `out_buf[row_off + deposit_bits(idx, mask)] ^= aux[idx]` (`idx in 0..wd_len`).
+
+#include "include/binext_bitsliced.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Coeffs { uint64_t coeffs[]; };
+layout(std430, set = 0, binding = 1) readonly buffer EqLo { uint eq_lo[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Scales { uint block_scales[]; };
+layout(std430, set = 0, binding = 3) buffer Out { uint out_buf[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Aux { uint aux[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint p1; // Mode 0: n_blocks; Mode 1/2/3: n_words; Mode 4: wd_len
+    uint p2; // Mode 0: lo_len; Mode 1/2: lo_vars; Mode 4: wd_mask
+    uint p3; // Mode 4: row_off (in BinExt elements)
+    uint pad4;
+    uint pad5;
+    uint pad6;
+    uint pad7;
+} pc;
+
+shared uint64_t sh_w[64];
+
+void apply_phi_nibble(uint val_lo[5], uint val_hi[5], out uint res_lo[5], out uint res_hi[5]) {
+    uint acc[10] = uint[10](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        uint w0 = val_lo[c];
+        if (w0 != 0u) {
+            uint base_nib = (2u * c) * 8u;
+            [[unroll]] for (uint nib = 0u; nib < 8u; ++nib) {
+                uint v = (w0 >> (4u * nib)) & 15u;
+                if (v != 0u) {
+                    uint off = ((base_nib + nib) * 16u + v) * 10u;
+                    [[unroll]] for (uint q = 0u; q < 10u; ++q) {
+                        acc[q] ^= aux[off + q];
+                    }
+                }
+            }
+        }
+        uint w1 = val_hi[c];
+        if (w1 != 0u) {
+            uint base_nib = (2u * c + 1u) * 8u;
+            [[unroll]] for (uint nib = 0u; nib < 8u; ++nib) {
+                uint v = (w1 >> (4u * nib)) & 15u;
+                if (v != 0u) {
+                    uint off = ((base_nib + nib) * 16u + v) * 10u;
+                    [[unroll]] for (uint q = 0u; q < 10u; ++q) {
+                        acc[q] ^= aux[off + q];
+                    }
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        res_lo[c] = acc[2u * c];
+        res_hi[c] = acc[2u * c + 1u];
+    }
+}
+
+uint deposit_bits(uint idx, uint mask) {
+    uint out_x = 0u;
+    uint m = mask;
+    uint k = 0u;
+    while (m != 0u) {
+        uint bit_pos = findLSB(m);
+        if (((idx >> k) & 1u) != 0u) {
+            out_x |= (1u << bit_pos);
+        }
+        k += 1u;
+        m &= m - 1u;
+    }
+    return out_x;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lid = gl_SubgroupInvocationID;
+
+    if (pc.mode == 0u) {
+        uint n_blocks = pc.p1;
+        uint lo_len = pc.p2;
+        for (uint blk = gl_WorkGroupID.x; blk < n_blocks; blk += gl_NumWorkGroups.x) {
+            uint sc_lo[5], sc_hi[5];
+            uint sc_any = 0u;
+            uint sc_base = blk * 10u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                sc_lo[c] = block_scales[sc_base + 2u * c];
+                sc_hi[c] = block_scales[sc_base + 2u * c + 1u];
+                sc_any |= sc_lo[c] | sc_hi[c];
+            }
+            if (sc_any == 0u) {
+                continue;
+            }
+            uint acc_lo[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            uint acc_hi[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+            uint blk_word_base = blk * lo_len;
+            for (uint k0 = 0u; k0 < lo_len; k0 += 64u) {
+                uint chunk = min(64u, lo_len - k0);
+                if (tid < chunk) {
+                    sh_w[tid] = coeffs[blk_word_base + k0 + tid];
+                }
+                barrier();
+                for (uint k = 0u; k < chunk; ++k) {
+                    uint64_t w = sh_w[k];
+                    uint m = 0u - uint((w >> tid) & 1ul);
+                    if (m != 0u) {
+                        uint eq_base = (k0 + k) * 10u;
+                        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                            acc_lo[c] ^= eq_lo[eq_base + 2u * c];
+                            acc_hi[c] ^= eq_lo[eq_base + 2u * c + 1u];
+                        }
+                    }
+                }
+                barrier();
+            }
+            bs_transpose_binext(acc_lo, acc_hi);
+            uint pr_lo[5], pr_hi[5];
+            bs_binext_mul_scalar(acc_lo, acc_hi, sc_lo, sc_hi, pr_lo, pr_hi);
+            bs_transpose_binext(pr_lo, pr_hi);
+            uint out_base = tid * 10u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                if (pr_lo[c] != 0u) atomicXor(out_buf[out_base + 2u * c], pr_lo[c]);
+                if (pr_hi[c] != 0u) atomicXor(out_buf[out_base + 2u * c + 1u], pr_hi[c]);
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 1u || pc.mode == 2u) {
+        uint n_words = pc.p1;
+        uint lo_vars = pc.p2;
+        uint lo_len = 1u << lo_vars;
+        uint lo_mask = lo_len - 1u;
+        uint total_sgs = (n_words + 31u) >> 5u;
+        uint stride_sgs = gl_NumWorkGroups.x * 2u;
+        for (uint g_sg = gl_WorkGroupID.x * 2u + sg; g_sg < total_sgs; g_sg += stride_sgs) {
+            uint idx = (g_sg << 5u) + lid;
+            bool act = (idx < n_words);
+            uint eq_i = act ? (idx & lo_mask) : 0u;
+            uint el[5], eh[5];
+            uint eq_base = eq_i * 10u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                el[c] = act ? eq_lo[eq_base + 2u * c] : 0u;
+                eh[c] = act ? eq_lo[eq_base + 2u * c + 1u] : 0u;
+            }
+            bs_transpose_binext(el, eh);
+
+            uint pr_lo[5], pr_hi[5];
+            if (lo_len >= 32u) {
+                uint blk = (g_sg << 5u) >> lo_vars;
+                uint sc_lo[5], sc_hi[5];
+                uint sc_base = blk * 10u;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    sc_lo[c] = block_scales[sc_base + 2u * c];
+                    sc_hi[c] = block_scales[sc_base + 2u * c + 1u];
+                }
+                bs_binext_mul_scalar(el, eh, sc_lo, sc_hi, pr_lo, pr_hi);
+            } else {
+                uint blk = act ? (idx >> lo_vars) : 0u;
+                uint sl[5], sh[5];
+                uint sc_base = blk * 10u;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    sl[c] = act ? block_scales[sc_base + 2u * c] : 0u;
+                    sh[c] = act ? block_scales[sc_base + 2u * c + 1u] : 0u;
+                }
+                bs_transpose_binext(sl, sh);
+                bs_binext_mul(el, eh, sl, sh, pr_lo, pr_hi);
+            }
+            bs_transpose_binext(pr_lo, pr_hi);
+
+            if (act) {
+                uint out_base = idx * 10u;
+                if (pc.mode == 1u) {
+                    uint phi_lo[5], phi_hi[5];
+                    apply_phi_nibble(pr_lo, pr_hi, phi_lo, phi_hi);
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        out_buf[out_base + 2u * c] = phi_lo[c];
+                        out_buf[out_base + 2u * c + 1u] = phi_hi[c];
+                    }
+                } else {
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        out_buf[out_base + 2u * c] ^= pr_lo[c];
+                        out_buf[out_base + 2u * c + 1u] ^= pr_hi[c];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        uint n_words = pc.p1;
+        uint stride = gl_NumWorkGroups.x * 64u;
+        for (uint idx = gl_GlobalInvocationID.x; idx < n_words; idx += stride) {
+            uint base = idx * 10u;
+            uint vl[5], vh[5], rl[5], rh[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                vl[c] = out_buf[base + 2u * c];
+                vh[c] = out_buf[base + 2u * c + 1u];
+            }
+            apply_phi_nibble(vl, vh, rl, rh);
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                out_buf[base + 2u * c] = rl[c];
+                out_buf[base + 2u * c + 1u] = rh[c];
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        uint wd_len = pc.p1;
+        uint mask = pc.p2;
+        uint row_off = pc.p3;
+        uint stride = gl_NumWorkGroups.x * 64u;
+        for (uint idx = gl_GlobalInvocationID.x; idx < wd_len; idx += stride) {
+            uint dst_elem = row_off + deposit_bits(idx, mask);
+            uint dst_base = dst_elem * 10u;
+            uint src_base = idx * 10u;
+            [[unroll]] for (uint q = 0u; q < 10u; ++q) {
+                out_buf[dst_base + q] ^= aux[src_base + q];
+            }
+        }
+    }
+}

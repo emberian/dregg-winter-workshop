@@ -17,7 +17,7 @@
 use dsig_realcrypto::sha256::{H0, sha256};
 use dsig_slab::Layout;
 use dsig_slab::wiring::Wiring;
-use dsig_slab::word_ops::{WordAndZkCo, WordSystem, WordSystemComposer};
+use dsig_slab::word_ops::{WordAndCo, WordSystem, WordSystemComposer};
 
 use crate::key_schedule::{Tls13KeyBinding, hkdf_label_message};
 
@@ -195,7 +195,7 @@ pub(crate) fn embed_key_schedule(
 pub(crate) fn wire_key_schedule(
     w: &mut Wiring,
     spine_layout: &Layout,
-    word_co: &WordAndZkCo<'_>,
+    word_co: &WordAndCo<'_>,
     schedule: &ScheduleLayout,
     key: &[usize; 4],
     nonce_w: &[usize; 2],

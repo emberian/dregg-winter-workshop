@@ -52,7 +52,7 @@ impl Variant {
         }
     }
 
-    pub(crate) const fn mixed(self) -> bool {
+    pub const fn mixed(self) -> bool {
         matches!(self, Variant::Keccak24Checkpointed)
     }
 

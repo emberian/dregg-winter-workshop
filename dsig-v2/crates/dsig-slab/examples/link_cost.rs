@@ -317,11 +317,11 @@ fn run_digests() {
         let mut t = BinTranscript::new(b"link-digest-zk");
         let mut zp = ZkSlabProver::commit(layout.clone(), &words, &shapes, b"d", &mut rng, &mut t).unwrap();
         let proof = zp.run_hidden(&co, &mut rng, &mut t).expect("prove zk");
-        let opening = zp.open(&mut t).unwrap();
+        let opening = zp.open_uniform(&mut t).unwrap();
         let mut tv = BinTranscript::new(b"link-digest-zk");
         let mut zv = ZkSlabVerifier::new(layout.clone(), &shapes, &opening, b"d", &mut tv).unwrap();
         zv.run_hidden(&co, &proof, &mut tv).expect("verify zk");
-        zv.finish(&opening, &mut tv).expect("opening zk");
+        zv.finish_uniform(&opening, &mut tv).expect("opening zk");
         let text = format!("{proof:?}{opening:?}");
         println!(
             "DIGEST hiding      {:<18} {} ({} B)",

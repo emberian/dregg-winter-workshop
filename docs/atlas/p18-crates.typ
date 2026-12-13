@@ -102,9 +102,9 @@
   group((745, 570), <tee>, "tee-verify/", "", c-misc, (
     ("tee-verify-core", "TEE attestation"),
   ), w: 220pt),
-  group((1065, 570), <lean>, "lean/  veil/  (Lean)", "", c-misc, (
+  group((1065, 570), <lean>, "veil/ & domain Lean", "", c-misc, (
     ("panzk/lean Bushel", "IdealVatWorld, contract"),
-    ("lean/Spec", "Dispute58, StreamReinsPIRe"),
+    ("dragons-breath/lean", "DropletSwarm, OnionHybridKem"),
     ("veil/CommonsMind", "Veil model checks"),
   ), w: 290pt, dash: "dashed"),
   group((1380, 570), <ak>, "aikwua/", "", c-misc, (
@@ -129,7 +129,7 @@
     ("dsig-slab", "shared bit-table proofs"),
     ("dsig-compress", "Akita/LaBRADOR wrap"),
     ("dsig-sheetpan", "receipt-chain proofs"),
-    ("dsig-zkstripe", "call-tree receipts"),
+    ("dsig-calltree", "call-tree receipts"),
     ("dsig-agg", "SLH-DSA, batch sigs"),
     ("dsig-certs", "angelic certificates"),
     ("dsig-realcrypto", "ML-KEM/ML-DSA/... impls"),

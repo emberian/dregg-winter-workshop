@@ -32,19 +32,23 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bonsai_model::algebraic::{spow2_f64, PowerRetentionChunkState};
 use bonsai_model::hadamard::{signed_fwht_f32, GROUP};
 use bonsai_model::{
-    BonsaiConfig, ChunkBufClear, ChunkBufConfig, ChunkBufSpecTrace, ProjDescriptor, ProjR,
-    StreamReinsPIReExecutor, M31,
+    AlgebraicProfile, BonsaiConfig, ChunkBufClear, ChunkBufConfig, ChunkBufSpecTrace, FfnMode,
+    MixerMode, NormMode, ProjDescriptor, ProjR, StreamReinsPIReExecutor, M31,
 };
 use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
     default_packed_block_cols, ksk_upload_dispute58_root, pack_bits, packed_h_matrix_roots_ntt,
-    unpack_bits, DirectStreamSketch, KskUpload, PackedDirectStreamSketch, PackedPrestagedMask,
-    PackedStreamLayerParams, PackedStreamServerLayer, PrestagedMask, StreamLayerParams,
-    StreamMaskPublic, StreamParams, StreamQuery, StreamReject, StreamResponse, StreamServerLayer,
-    StreamSession, WorkerReceipt, WORKER_MANIFEST_DOMAIN, WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
+    reject_subring_secret, unpack_bits, BsgsPrestagedMasks, BsgsPublicMask, BsgsSubringBatchQuery,
+    BsgsSubringConfig, BsgsSubringKskUpload, BsgsSubringLayerParams, BsgsSubringResponse,
+    BsgsSubringServerLayer, BsgsSubringSession, BsgsSubringSketch, DirectStreamSketch, KskUpload,
+    PackedDirectStreamSketch, PackedPrestagedMask, PackedStreamLayerParams,
+    PackedStreamServerLayer, PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams,
+    StreamQuery, StreamReject, StreamResponse, StreamServerLayer, StreamSession, WorkerReceipt,
+    BSGS_SKETCH_TAU, WORKER_MANIFEST_DOMAIN, WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
 };
 #[cfg(test)]
 use dark_pouw::stream_reinspire::PackedStreamResponse;
@@ -53,7 +57,12 @@ use dregg_id::ed448::{
     Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
 };
 use dreggference_wire::col_dispute::dispute58::host::build_w_mat_tree_from_ptq1_tiles;
-use dreggference_wire::col_dispute::dispute58::{CaseKind, ScaleMode};
+use dreggference_wire::col_dispute::dispute58::{
+    encode_packed_m_rows, CaseASubringShift, CaseKind, ScaleMode,
+};
+use dreggference_wire::pool5_payword::{
+    Pool5PayWordChannelTerms, ShieldedPayWordPayer, ShieldedPayWordVerifier,
+};
 use dreggference_wire::tab_voucher::{
     CheckpointedTabPayer, Digest32 as TabDigest32, TabTickFrame, TabTickVerifier, TabTickVoucher,
     DEFAULT_MAX_STEP_TICKS,
@@ -67,13 +76,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use solana_address::Address;
 
+use bonsai_model::fast_lm_head::{
+    apply_gguf_col_quant_argmax_fast, apply_gguf_col_quant_rows_fast,
+    apply_gguf_col_quant_topk_fast, apply_gguf_fp32_argmax_fast, apply_gguf_fp32_rows_fast,
+    apply_gguf_fp32_topk_fast, argmax_f32_fast, f16_to_f32_fast, topk_f32_fast, GgufWeightQuant,
+    GgufWeightView,
+};
 use crate::binwire::{PayTabTickBinResp, QueryPackedCompactBinReq, SessionBind};
 use crate::channel::hex_decode_fixed;
-use crate::fast_lm_head::{
-    apply_col_quant_argmax_fast, apply_col_quant_rows_fast, apply_col_quant_topk_fast,
-    apply_fp32_argmax_fast, apply_fp32_rows_fast, apply_fp32_topk_fast, argmax_f32_fast,
-    f16_to_f32_fast, topk_f32_fast,
-};
 use crate::gguf_import::{
     quantize_activations_absmax, quantize_ptq1_columns, quantize_q4_0_columns,
     recombine_balanced_radix_i128, split_balanced_radix_i8, transcode_tensor, GgufHeader,
@@ -103,7 +113,16 @@ use crate::stream_failover::{
 use crate::worker_ed448::{
     WorkerQueryAuth, WorkerStreamReceipt, WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES,
 };
-pub use crate::verifiable_math::sample_verifiable_token;
+pub use crate::verifiable_math::{
+    absorb_stapled_bundle_header, absorb_stapled_layer_link, compute_stapled_model_commitment,
+    audit_stapled_bundle_with_weights, derive_logits_from_final_projection,
+    quantize_logits_to_vrf_probs, sample_verifiable_token, stapled_prompt_digest_for_tokens,
+    stapled_vrf_binding_digest, verify_stapled_spot_check, Bf16, ProveMode, StapledBundleError,
+    StapledExpectations, StapledInferenceBundle, StapledLayerLink, StapledProjectionRecord,
+    StapledStepChain, StapledVerdict, TransitionRegime, ZivAccumMode,
+    ZivBf16MatmulOutput, ZivBf16RowOpening, ZivFreivaldsRoundingCert, STAPLED_BUNDLE_DOMAIN,
+    STAPLED_BUNDLE_MAGIC, STAPLED_BUNDLE_VERSION,
+};
 
 /// Dynamic bit-width of `Q_STREAM` (`54` or `58` depending on active modulus).
 #[inline]
@@ -574,15 +593,9 @@ pub struct BonsaiGenerationResult {
 // Bonsai GGUF Model & Weights
 // -----------------------------------------------------------------------------------------------
 
-/// Raw GGUF block encoding of a quantized Bonsai projection tensor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BonsaiWeightQuant {
-    /// Native `PTQ1_0` ternary blocks (`128` weights = `28 B`).
-    #[default]
-    Ptq1_0,
-    /// Standard GGUF `Q4_0` 4-bit blocks (`32` weights + `1` `f16` scale = `18 B`).
-    Q4_0,
-}
+/// Raw GGUF block encoding of a quantized Bonsai projection tensor
+/// (canonical [`bonsai_model::fast_lm_head::GgufWeightQuant`]).
+pub type BonsaiWeightQuant = GgufWeightQuant;
 
 /// One quantized (`PTQ1_0` or `Q4_0`) linear projection loaded directly from a Bonsai GGUF.
 #[derive(Clone, Debug)]
@@ -597,6 +610,18 @@ pub struct BonsaiPtq1Weight {
 }
 
 impl BonsaiPtq1Weight {
+    /// Borrow a zero-copy [`GgufWeightView`] for canonical [`bonsai_model::fast_lm_head`] SIMD kernels.
+    #[inline]
+    pub fn as_weight_view(&self) -> GgufWeightView<'_> {
+        GgufWeightView {
+            name: &self.name,
+            k: self.k,
+            n: self.n,
+            quant: self.quant,
+            raw_blocks: &self.raw_blocks,
+        }
+    }
+
     pub fn load<R: Read + std::io::Seek>(
         header: &GgufHeader,
         r: &mut R,
@@ -634,7 +659,7 @@ impl BonsaiPtq1Weight {
     /// Cache-tiled, multi-threaded SIMD FP32 matrix product `Y = X * W^T` (`rows x n`) directly
     /// from packed `PTQ1_0` or `Q4_0` blocks (zero FP32 weight expansion).
     pub fn apply_fp32_rows(&self, x: &[f32], rows: usize) -> Result<Vec<f32>, InferenceError> {
-        apply_fp32_rows_fast(self, x, rows)
+        apply_gguf_fp32_rows_fast(&self.as_weight_view(), x, rows).map_err(InferenceError::Gguf)
     }
 
     /// Local per-column `ColMaxNorm7` / `ColMaxNorm8` / `ColSharedExp` + exact `absmax` (`b_act`)
@@ -647,7 +672,8 @@ impl BonsaiPtq1Weight {
         mode: ScaleQuantMode,
         b_act: u8,
     ) -> Result<Vec<f32>, InferenceError> {
-        apply_col_quant_rows_fast(self, x, rows, mode, b_act)
+        apply_gguf_col_quant_rows_fast(&self.as_weight_view(), x, rows, mode, b_act)
+            .map_err(InferenceError::Gguf)
     }
 
     /// Fused single-pass quantized `lm_head` (`rows == 1`) + greedy argmax (`(token_id, logit)`),
@@ -658,7 +684,8 @@ impl BonsaiPtq1Weight {
         mode: ScaleQuantMode,
         b_act: u8,
     ) -> Result<(u32, f32), InferenceError> {
-        apply_col_quant_argmax_fast(self, x, mode, b_act)
+        apply_gguf_col_quant_argmax_fast(&self.as_weight_view(), x, mode, b_act)
+            .map_err(InferenceError::Gguf)
     }
 
     /// Fused single-pass quantized `lm_head` (`rows == 1`) + top-K selection (descending).
@@ -669,17 +696,18 @@ impl BonsaiPtq1Weight {
         b_act: u8,
         top_k: usize,
     ) -> Result<Vec<(u32, f32)>, InferenceError> {
-        apply_col_quant_topk_fast(self, x, mode, b_act, top_k)
+        apply_gguf_col_quant_topk_fast(&self.as_weight_view(), x, mode, b_act, top_k)
+            .map_err(InferenceError::Gguf)
     }
 
     /// Fused single-pass FP32 `lm_head` (`rows == 1`) + greedy argmax (`(token_id, logit)`).
     pub fn apply_fp32_argmax(&self, x: &[f32]) -> Result<(u32, f32), InferenceError> {
-        apply_fp32_argmax_fast(self, x)
+        apply_gguf_fp32_argmax_fast(&self.as_weight_view(), x).map_err(InferenceError::Gguf)
     }
 
     /// Fused single-pass FP32 `lm_head` (`rows == 1`) + top-K selection (descending).
     pub fn apply_fp32_topk(&self, x: &[f32], top_k: usize) -> Result<Vec<(u32, f32)>, InferenceError> {
-        apply_fp32_topk_fast(self, x, top_k)
+        apply_gguf_fp32_topk_fast(&self.as_weight_view(), x, top_k).map_err(InferenceError::Gguf)
     }
 
     /// Build a `ColMaxNorm7` `IntWeight` (per-column `|w| <= 127`) from either `PTQ1_0` or `Q4_0`.
@@ -805,6 +833,8 @@ pub struct BonsaiAttnWeights {
     pub attn_output: BonsaiPtq1Weight,
     pub attn_q_norm: Vec<f32>,
     pub attn_k_norm: Vec<f32>,
+    /// Per-head calibrated `R_d` denominator constants used by `MixerMode::BpMaxP4`.
+    pub bpmax_rd: Vec<f32>,
 }
 
 /// Mixer weights of one Bonsai trunk layer.
@@ -819,11 +849,32 @@ pub enum BonsaiMixerWeights {
 pub struct BonsaiLayerWeights {
     pub layer_idx: usize,
     pub attn_norm: Vec<f32>,
+    pub attn_norm_mode: NormMode,
+    pub mixer_mode: MixerMode,
     pub mixer: BonsaiMixerWeights,
     pub post_attention_norm: Vec<f32>,
-    /// `[ffn_gate | ffn_up]` of the SwiGLU MLP.
+    pub post_norm_mode: NormMode,
+    pub ffn_mode: FfnMode,
+    /// `[ffn_gate | ffn_up]` of the SwiGLU or BilinearGLU MLP.
     pub ffn_gate_up: BonsaiFusedProj,
     pub ffn_down: BonsaiPtq1Weight,
+}
+
+impl BonsaiLayerWeights {
+    fn push_weights_into<'a>(&'a self, out: &mut Vec<&'a BonsaiPtq1Weight>) {
+        match &self.mixer {
+            BonsaiMixerWeights::Gdn(g) => {
+                out.push(&g.in_proj.weight);
+                out.push(&g.ssm_out);
+            }
+            BonsaiMixerWeights::FullAttn(a) => {
+                out.push(&a.in_proj.weight);
+                out.push(&a.attn_output);
+            }
+        }
+        out.push(&self.ffn_gate_up.weight);
+        out.push(&self.ffn_down);
+    }
 }
 
 /// Complete `blk.{num_layers}` / `mtp.*` Multi-Token Prediction (MTP) head weights (e.g. 27B `blk.64`).
@@ -837,11 +888,12 @@ pub struct BonsaiMtpWeights {
     pub shared_head_norm: Vec<f32>,
 }
 
-/// Full Ternary Bonsai 2.5 model (`2B`, `27B`, or synthetic) loaded from GGUF v3 (`PTQ1_0`).
+/// Full Ternary Bonsai 2.5 or `Algebraic3` model (`2B`, `27B`, or synthetic) loaded from GGUF v3 (`PTQ1_0`).
 #[derive(Clone, Debug)]
 pub struct BonsaiGgufModel {
     pub config: BonsaiConfig,
     pub hadamard: PrismHadamardMeta,
+    pub algebraic: AlgebraicProfile,
     pub layers: Vec<BonsaiLayerWeights>,
     pub output_norm: Vec<f32>,
     /// Raw `PTQ1_0` bytes of `token_embd.weight` (`vocab_size * (D / 128) * 28` bytes).
@@ -911,6 +963,7 @@ impl BonsaiGgufModel {
         let mut f = BufReader::new(File::open(path)?);
         let header = GgufHeader::read(&mut f)?;
         let config = header.to_bonsai_config()?;
+        let algebraic = header.to_algebraic_profile(&config)?;
         let d = config.hidden_size;
         let hadamard = header.hadamard.clone().unwrap_or_else(|| PrismHadamardMeta {
             version: 1,
@@ -927,8 +980,16 @@ impl BonsaiGgufModel {
         });
 
         let mut layers = Vec::with_capacity(config.num_layers);
+        let mut full_attn_slot = 0usize;
         for l in 0..config.num_layers {
-            layers.push(Self::load_layer(&header, &mut f, &config, &hadamard, l)?);
+            let attn_slot = if config.is_full_attention(l) {
+                let s = full_attn_slot;
+                full_attn_slot += 1;
+                Some(s)
+            } else {
+                None
+            };
+            layers.push(Self::load_layer(&header, &mut f, &config, &hadamard, &algebraic, l, attn_slot)?);
         }
 
         let output_norm = Self::read_f32_checked(&header, &mut f, "output_norm.weight", d)?;
@@ -942,7 +1003,13 @@ impl BonsaiGgufModel {
         let token_embd_inverse_rotated = hadamard.is_inverse_rotated("token_embd.weight");
 
         let lm_head = if header.find_tensor("output.weight").is_some() {
-            Self::load_ptq1_checked(&header, &mut f, "output.weight", &hadamard, d, config.vocab_size)?
+            let mut w = Self::load_ptq1_checked(&header, &mut f, "output.weight", &hadamard, d, config.vocab_size)?;
+            if header.algebraic.is_some() && hadamard.weight_names.is_empty() {
+                // `AlgebraicBonsaiModel::load_from_gguf` stores untied `output.weight` in the
+                // forward-rotated Hadamard basis when explicit `weight_names` are omitted.
+                w.rotated = true;
+            }
+            w
         } else {
             BonsaiPtq1Weight {
                 name: "token_embd.weight".into(),
@@ -975,7 +1042,22 @@ impl BonsaiGgufModel {
                 } else {
                     output_norm.clone()
                 };
-                let block = Self::load_attn_layer(&header, &mut f, &config, &hadamard, b)?;
+                let mtp_bpmax_rd = algebraic
+                    .mtp_bpmax_rd
+                    .clone()
+                    .unwrap_or_else(|| vec![64.0; config.num_attention_heads]);
+                let block = Self::load_attn_layer(
+                    &header,
+                    &mut f,
+                    &config,
+                    &hadamard,
+                    b,
+                    NormMode::RmsNorm,
+                    NormMode::RmsNorm,
+                    algebraic.mtp_attn_mode,
+                    algebraic.mtp_ffn_mode,
+                    mtp_bpmax_rd,
+                )?;
                 Some(BonsaiMtpWeights {
                     layer_index: b,
                     enorm,
@@ -997,6 +1079,7 @@ impl BonsaiGgufModel {
         Ok(Self {
             config,
             hadamard,
+            algebraic,
             layers,
             output_norm,
             token_embd_raw,
@@ -1007,12 +1090,18 @@ impl BonsaiGgufModel {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_attn_layer<R: Read + std::io::Seek>(
         header: &GgufHeader,
         r: &mut R,
         cfg: &BonsaiConfig,
         hadamard: &PrismHadamardMeta,
         l: usize,
+        attn_norm_mode: NormMode,
+        post_norm_mode: NormMode,
+        mixer_mode: MixerMode,
+        ffn_mode: FfnMode,
+        bpmax_rd: Vec<f32>,
     ) -> Result<BonsaiLayerWeights, InferenceError> {
         let d = cfg.hidden_size;
         let inter = cfg.intermediate_size;
@@ -1052,13 +1141,18 @@ impl BonsaiGgufModel {
         Ok(BonsaiLayerWeights {
             layer_idx: l,
             attn_norm,
+            attn_norm_mode,
+            mixer_mode,
             mixer: BonsaiMixerWeights::FullAttn(BonsaiAttnWeights {
                 in_proj,
                 attn_output,
                 attn_q_norm,
                 attn_k_norm,
+                bpmax_rd,
             }),
             post_attention_norm,
+            post_norm_mode,
+            ffn_mode,
             ffn_gate_up,
             ffn_down,
         })
@@ -1069,11 +1163,30 @@ impl BonsaiGgufModel {
         r: &mut R,
         cfg: &BonsaiConfig,
         hadamard: &PrismHadamardMeta,
+        algebraic: &AlgebraicProfile,
         l: usize,
+        full_attn_slot: Option<usize>,
     ) -> Result<BonsaiLayerWeights, InferenceError> {
-        if cfg.is_full_attention(l) {
-            return Self::load_attn_layer(header, r, cfg, hadamard, l);
+        let attn_norm_mode = algebraic.attn_norm_mode(l);
+        let post_norm_mode = algebraic.post_norm_mode(l);
+        let ffn_mode = algebraic.ffn_mode;
+        if let Some(slot) = full_attn_slot {
+            let bpmax_rd = algebraic.bpmax_rd_for_slot(slot, cfg.num_attention_heads);
+            return Self::load_attn_layer(
+                header,
+                r,
+                cfg,
+                hadamard,
+                l,
+                attn_norm_mode,
+                post_norm_mode,
+                algebraic.attn_mixer_mode,
+                ffn_mode,
+                bpmax_rd,
+            );
         }
+        let mixer_mode = algebraic.gdn_mixer_mode;
+        let is_power_ret = matches!(mixer_mode, MixerMode::ChunkedPowerRetentionP2 { .. });
         let d = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let qkv_dim = cfg.qkv_dim();
@@ -1095,18 +1208,18 @@ impl BonsaiGgufModel {
             val_dim,
             d,
         )?;
-        let ssm_conv1d = Self::read_f32_checked(
-            header,
-            r,
-            &format!("blk.{l}.ssm_conv1d.weight"),
-            qkv_dim * ck,
-        )?;
+        let read_optional_gdn = |r: &mut R, name: &str, expected: usize| -> Result<Vec<f32>, InferenceError> {
+            if is_power_ret && header.find_tensor(name).is_none() {
+                Ok(Vec::new())
+            } else {
+                Self::read_f32_checked(header, r, name, expected)
+            }
+        };
+        let ssm_conv1d = read_optional_gdn(r, &format!("blk.{l}.ssm_conv1d.weight"), qkv_dim * ck)?;
         let ssm_a = Self::read_f32_checked(header, r, &format!("blk.{l}.ssm_a"), nv)?;
         let ssm_dt_bias = Self::read_f32_checked(header, r, &format!("blk.{l}.ssm_dt.bias"), nv)?;
-        let ssm_alpha =
-            Self::read_f32_checked(header, r, &format!("blk.{l}.ssm_alpha.weight"), nv * d)?;
-        let ssm_beta =
-            Self::read_f32_checked(header, r, &format!("blk.{l}.ssm_beta.weight"), nv * d)?;
+        let ssm_alpha = read_optional_gdn(r, &format!("blk.{l}.ssm_alpha.weight"), nv * d)?;
+        let ssm_beta = read_optional_gdn(r, &format!("blk.{l}.ssm_beta.weight"), nv * d)?;
         let ssm_norm = Self::read_f32_checked(header, r, &format!("blk.{l}.ssm_norm.weight"), hd)?;
         let post_attention_norm =
             Self::read_f32_checked(header, r, &format!("blk.{l}.post_attention_norm.weight"), d)?;
@@ -1122,6 +1235,8 @@ impl BonsaiGgufModel {
         Ok(BonsaiLayerWeights {
             layer_idx: l,
             attn_norm,
+            attn_norm_mode,
+            mixer_mode,
             mixer: BonsaiMixerWeights::Gdn(BonsaiGdnWeights {
                 in_proj,
                 ssm_out,
@@ -1133,27 +1248,38 @@ impl BonsaiGgufModel {
                 ssm_norm,
             }),
             post_attention_norm,
+            post_norm_mode,
+            ffn_mode,
             ffn_gate_up,
             ffn_down,
         })
+    }
+
+    /// True if any trunk layer uses `Algebraic3` operators (`ChunkedPowerRetentionP2`, `BpMaxP4`,
+    /// `BilinearGlu`, or folded `TaperNorm` `IdentityScale`/`Identity`).
+    pub fn is_algebraic(&self) -> bool {
+        self.layers.iter().any(|lw| {
+            matches!(
+                lw.mixer_mode,
+                MixerMode::ChunkedPowerRetentionP2 { .. } | MixerMode::BpMaxP4 { .. }
+            ) || lw.ffn_mode == FfnMode::BilinearGlu
+                || lw.attn_norm_mode != NormMode::RmsNorm
+                || lw.post_norm_mode != NormMode::RmsNorm
+        })
+    }
+
+    /// True if any GDN trunk layer uses `MixerMode::ChunkedPowerRetentionP2`.
+    pub fn uses_power_retention(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|lw| matches!(lw.mixer_mode, MixerMode::ChunkedPowerRetentionP2 { .. }))
     }
 
     /// Collect references to ONLY the trunk layers' projection weights (excluding `blk.{L}` MTP).
     pub fn trunk_only_weights(&self) -> Vec<&BonsaiPtq1Weight> {
         let mut out = Vec::with_capacity(self.layers.len() * 4);
         for lw in &self.layers {
-            match &lw.mixer {
-                BonsaiMixerWeights::Gdn(g) => {
-                    out.push(&g.in_proj.weight);
-                    out.push(&g.ssm_out);
-                }
-                BonsaiMixerWeights::FullAttn(a) => {
-                    out.push(&a.in_proj.weight);
-                    out.push(&a.attn_output);
-                }
-            }
-            out.push(&lw.ffn_gate_up.weight);
-            out.push(&lw.ffn_down);
+            lw.push_weights_into(&mut out);
         }
         out
     }
@@ -1173,18 +1299,7 @@ impl BonsaiGgufModel {
     pub fn trunk_weights(&self) -> Vec<&BonsaiPtq1Weight> {
         let mut out = Vec::with_capacity(self.layers.len() * 4 + 5);
         for lw in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.block)) {
-            match &lw.mixer {
-                BonsaiMixerWeights::Gdn(g) => {
-                    out.push(&g.in_proj.weight);
-                    out.push(&g.ssm_out);
-                }
-                BonsaiMixerWeights::FullAttn(a) => {
-                    out.push(&a.in_proj.weight);
-                    out.push(&a.attn_output);
-                }
-            }
-            out.push(&lw.ffn_gate_up.weight);
-            out.push(&lw.ffn_down);
+            lw.push_weights_into(&mut out);
         }
         if let Some(ref mtp) = self.mtp {
             out.push(&mtp.eh_proj);
@@ -1200,19 +1315,17 @@ impl BonsaiGgufModel {
         };
         let mut out = Vec::with_capacity(5);
         out.push(&mtp.eh_proj);
-        match &mtp.block.mixer {
-            BonsaiMixerWeights::Gdn(g) => {
-                out.push(&g.in_proj.weight);
-                out.push(&g.ssm_out);
-            }
-            BonsaiMixerWeights::FullAttn(a) => {
-                out.push(&a.in_proj.weight);
-                out.push(&a.attn_output);
-            }
-        }
-        out.push(&mtp.block.ffn_gate_up.weight);
-        out.push(&mtp.block.ffn_down);
+        mtp.block.push_weights_into(&mut out);
         out
+    }
+
+    #[inline]
+    fn rotate_for_local_lm(&self, xn_out: Vec<f32>, rows: usize) -> Vec<f32> {
+        if self.lm_head.rotated {
+            self.rotate_forward(&xn_out, rows, self.config.hidden_size)
+        } else {
+            xn_out
+        }
     }
 
     /// Apply `RMSNorm(hidden_rows, norm_w)` and evaluate `lm_head` across `rows` tokens in one
@@ -1226,16 +1339,11 @@ impl BonsaiGgufModel {
         stream_lm_head: bool,
         local_lm_quant: Option<(ScaleQuantMode, u8)>,
     ) -> Result<Vec<f32>, InferenceError> {
-        let d = self.config.hidden_size;
-        let xn_out = rmsnorm_rows(hidden_rows, norm_w, rows, d, self.config.rms_norm_eps)?;
+        let xn_out = rmsnorm_rows(hidden_rows, norm_w, rows, self.config.hidden_size, self.config.rms_norm_eps)?;
         if stream_lm_head {
             run_projection(self, backend, &self.lm_head, &xn_out, rows)
         } else {
-            let xr = if self.lm_head.rotated {
-                self.rotate_forward(&xn_out, rows, d)
-            } else {
-                xn_out
-            };
+            let xr = self.rotate_for_local_lm(xn_out, rows);
             match local_lm_quant {
                 Some((mode, b_act)) => self.lm_head.apply_col_quant_rows(&xr, rows, mode, b_act),
                 None => self.lm_head.apply_fp32_rows(&xr, rows),
@@ -1253,17 +1361,12 @@ impl BonsaiGgufModel {
         stream_lm_head: bool,
         local_lm_quant: Option<(ScaleQuantMode, u8)>,
     ) -> Result<(u32, f32), InferenceError> {
-        let d = self.config.hidden_size;
-        let xn_out = rmsnorm_rows(hidden, norm_w, 1, d, self.config.rms_norm_eps)?;
+        let xn_out = rmsnorm_rows(hidden, norm_w, 1, self.config.hidden_size, self.config.rms_norm_eps)?;
         if stream_lm_head {
             let logits = run_projection(self, backend, &self.lm_head, &xn_out, 1)?;
             Ok(argmax_f32_fast(&logits))
         } else {
-            let xr = if self.lm_head.rotated {
-                self.rotate_forward(&xn_out, 1, d)
-            } else {
-                xn_out
-            };
+            let xr = self.rotate_for_local_lm(xn_out, 1);
             match local_lm_quant {
                 Some((mode, b_act)) => self.lm_head.apply_col_quant_argmax(&xr, mode, b_act),
                 None => self.lm_head.apply_fp32_argmax(&xr),
@@ -1283,17 +1386,12 @@ impl BonsaiGgufModel {
         local_lm_quant: Option<(ScaleQuantMode, u8)>,
         top_k: usize,
     ) -> Result<Vec<(u32, f32)>, InferenceError> {
-        let d = self.config.hidden_size;
-        let xn_out = rmsnorm_rows(hidden, norm_w, 1, d, self.config.rms_norm_eps)?;
+        let xn_out = rmsnorm_rows(hidden, norm_w, 1, self.config.hidden_size, self.config.rms_norm_eps)?;
         if stream_lm_head {
             let logits = run_projection(self, backend, &self.lm_head, &xn_out, 1)?;
             Ok(topk_f32_fast(&logits, top_k))
         } else {
-            let xr = if self.lm_head.rotated {
-                self.rotate_forward(&xn_out, 1, d)
-            } else {
-                xn_out
-            };
+            let xr = self.rotate_for_local_lm(xn_out, 1);
             match local_lm_quant {
                 Some((mode, b_act)) => self.lm_head.apply_col_quant_topk(&xr, mode, b_act, top_k),
                 None => self.lm_head.apply_fp32_topk(&xr, top_k),
@@ -1409,6 +1507,70 @@ impl BonsaiGgufModel {
         Some(out)
     }
 
+    /// Tokenize prompt text into real vocabulary token IDs (`F1.1e`):
+    /// - When GGUF `tokenizer.ggml.tokens` is loaded, converts spaces/newlines to Qwen/GPT-2 BPE
+    ///   markers (`'Ġ'`, `'Ċ'`) and runs greedy longest-prefix vocabulary matching with `<0xXX>`
+    ///   byte-token fallback.
+    /// - When no GGUF vocabulary table is attached (e.g. synthetic test models), maps actual UTF-8
+    ///   prompt bytes (`1..=64` tokens) modulo `vocab_size` instead of collapsing to 2 hash bytes.
+    pub fn tokenize_text(&self, text: &str) -> Vec<u32> {
+        let vocab_size = self.config.vocab_size.max(1);
+        if let Some(ref vocab) = self.tokenizer_tokens {
+            let mut map: HashMap<&str, u32> = HashMap::with_capacity(vocab.len());
+            let mut max_tok_len = 1usize;
+            for (idx, tok) in vocab.iter().enumerate() {
+                if !tok.is_empty() {
+                    map.entry(tok.as_str()).or_insert(idx as u32);
+                    max_tok_len = max_tok_len.max(tok.len());
+                }
+            }
+            let encoded = text.replace(' ', "Ġ").replace('\n', "Ċ");
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            let bytes = encoded.as_bytes();
+            while pos < bytes.len() {
+                let mut best: Option<(usize, u32)> = None;
+                let max_end = (pos + max_tok_len).min(bytes.len());
+                let mut end = max_end;
+                while end > pos {
+                    if encoded.is_char_boundary(end) {
+                        if let Some(&id) = map.get(&encoded[pos..end]) {
+                            best = Some((end - pos, id));
+                            break;
+                        }
+                    }
+                    end -= 1;
+                }
+                if let Some((advance, id)) = best {
+                    out.push(id);
+                    pos += advance;
+                } else {
+                    let b = bytes[pos];
+                    let hex_tok = format!("<0x{b:02X}>");
+                    let id = map
+                        .get(hex_tok.as_str())
+                        .copied()
+                        .unwrap_or((u32::from(b)) % (vocab_size as u32));
+                    out.push(id);
+                    pos += 1;
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        let mut ids: Vec<u32> = text
+            .as_bytes()
+            .iter()
+            .take(64)
+            .map(|&b| u32::from(b) % (vocab_size as u32))
+            .collect();
+        if ids.is_empty() {
+            ids.push(1 % (vocab_size as u32));
+        }
+        ids
+    }
+
     /// Deterministic BLAKE3 commitment to the complete mathematical execution plan:
     /// model geometry, Hadamard rotation metadata, every trunk + embedding + LM-head tensor,
     /// [`VerifiableTokenMode`], `ChunkBuf` cadence/EF settings, trunk `act_bits`, and effective
@@ -1480,6 +1642,23 @@ impl BonsaiGgufModel {
         h.update(&(self.layers.len() as u64).to_le_bytes());
         for lw in &self.layers {
             h.update(&(lw.layer_idx as u64).to_le_bytes());
+            h.update(&[lw.attn_norm_mode as u8, lw.post_norm_mode as u8, lw.ffn_mode as u8]);
+            match lw.mixer_mode {
+                MixerMode::Gdn => {
+                    h.update(&[0u8]);
+                }
+                MixerMode::SoftmaxGqa => {
+                    h.update(&[1u8]);
+                }
+                MixerMode::ChunkedPowerRetentionP2 { chunk_size } => {
+                    h.update(&[2u8]);
+                    h.update(&(chunk_size as u64).to_le_bytes());
+                }
+                MixerMode::BpMaxP4 { shift_c } => {
+                    h.update(&[3u8]);
+                    h.update(&shift_c.to_bits().to_le_bytes());
+                }
+            }
             hash_f32_row(&mut h, &lw.attn_norm);
             match &lw.mixer {
                 BonsaiMixerWeights::Gdn(g) => {
@@ -1499,6 +1678,7 @@ impl BonsaiGgufModel {
                     hash_ptq1_weight(&mut h, &a.attn_output);
                     hash_f32_row(&mut h, &a.attn_q_norm);
                     hash_f32_row(&mut h, &a.attn_k_norm);
+                    hash_f32_row(&mut h, &a.bpmax_rd);
                 }
             }
             hash_f32_row(&mut h, &lw.post_attention_norm);
@@ -1522,7 +1702,7 @@ impl BonsaiGgufModel {
 #[inline]
 fn silu_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
     match mode {
-        TokenMathMode::Platform => x / (1.0 + (-x).exp()),
+        TokenMathMode::Platform => bonsai_model::model::silu(x),
         TokenMathMode::Portable => crate::verifiable_math::silu(x),
     }
 }
@@ -1530,7 +1710,7 @@ fn silu_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
 #[inline]
 fn sigmoid_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
     match mode {
-        TokenMathMode::Platform => 1.0 / (1.0 + (-x).exp()),
+        TokenMathMode::Platform => bonsai_model::model::sigmoid(x),
         TokenMathMode::Portable => crate::verifiable_math::sigmoid(x),
     }
 }
@@ -1538,9 +1718,7 @@ fn sigmoid_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
 #[inline]
 fn softplus_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
     match mode {
-        TokenMathMode::Platform if x > 20.0 => x,
-        TokenMathMode::Platform if x < -20.0 => x.exp(),
-        TokenMathMode::Platform => (1.0 + x.exp()).ln(),
+        TokenMathMode::Platform => bonsai_model::model::softplus(x),
         TokenMathMode::Portable => crate::verifiable_math::softplus(x),
     }
 }
@@ -1553,31 +1731,43 @@ fn exp_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
     }
 }
 
-fn rmsnorm_rows(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f64) -> Result<Vec<f32>, InferenceError> {
+#[inline]
+fn pow_usize_f64(mut base: f64, mut exp: usize) -> f64 {
+    let mut acc = 1.0f64;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc *= base;
+        }
+        base *= base;
+        exp >>= 1;
+    }
+    acc
+}
+
+fn norm_rows_mode(
+    x: &[f32],
+    w: &[f32],
+    rows: usize,
+    dim: usize,
+    eps: f64,
+    mode: NormMode,
+) -> Result<Vec<f32>, InferenceError> {
     if x.len() != rows * dim {
-        return Err(engine_err(format!("rmsnorm input len {} != {rows}*{dim}", x.len())));
+        return Err(engine_err(format!("norm input len {} != {rows}*{dim}", x.len())));
     }
     if w.len() != dim {
-        return Err(engine_err(format!("rmsnorm weight len {} != {dim}", w.len())));
+        return Err(engine_err(format!("norm weight len {} != {dim}", w.len())));
     }
-    let mut out = vec![0f32; rows * dim];
-    for r in 0..rows {
-        let src = &x[r * dim..(r + 1) * dim];
-        let dst = &mut out[r * dim..(r + 1) * dim];
-        let mut ss = 0f64;
-        for &v in src {
-            let vf = f64::from(v);
-            ss += vf * vf;
-        }
-        let inv = 1.0 / (ss / (dim as f64) + eps).sqrt();
-        for i in 0..dim {
-            dst[i] = (f64::from(src[i]) * inv * f64::from(w[i])) as f32;
-        }
-    }
-    Ok(out)
+    Ok(bonsai_model::algebraic::apply_norm_mode(x, w, dim, eps, mode))
+}
+
+fn rmsnorm_rows(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f64) -> Result<Vec<f32>, InferenceError> {
+    norm_rows_mode(x, w, rows, dim, eps, NormMode::RmsNorm)
 }
 
 /// Apply partial NeoX RoPE (`pairs (i, i + rot_dim/2)`) to `[rows, n_heads, head_dim]` at positions `pos0..pos0+rows`.
+/// Delegates platform mode directly to canonical [`bonsai_model::trunk::apply_partial_rope_f32`];
+/// portable verifiable mode uses bit-reproducible [`crate::verifiable_math`].
 fn apply_partial_rope_mode(
     x: &mut [f32],
     rows: usize,
@@ -1592,6 +1782,10 @@ fn apply_partial_rope_mode(
     if half == 0 || rows == 0 || n_heads == 0 {
         return Ok(());
     }
+    if matches!(math, TokenMathMode::Platform) {
+        bonsai_model::trunk::apply_partial_rope_f32(x, n_heads, head_dim, rot_dim, theta, pos0, rows);
+        return Ok(());
+    }
     let mut stack_inv = [0f64; 64];
     let mut heap_inv = if half > 64 { vec![0f64; half] } else { Vec::new() };
     let inv_freq: &mut [f64] = if half <= 64 {
@@ -1601,10 +1795,7 @@ fn apply_partial_rope_mode(
     };
     let inv_rot = -2.0 / (rot_dim as f64);
     for (i, slot) in inv_freq.iter_mut().enumerate() {
-        *slot = match math {
-            TokenMathMode::Platform => theta.powf((i as f64) * inv_rot),
-            TokenMathMode::Portable => crate::verifiable_math::powf(theta, (i as f64) * inv_rot),
-        };
+        *slot = crate::verifiable_math::powf(theta, (i as f64) * inv_rot);
     }
 
     let mut stack_sc = [(0f64, 0f64); 64];
@@ -1618,18 +1809,13 @@ fn apply_partial_rope_mode(
     for r in 0..rows {
         let pos = (pos0 + r) as f64;
         for i in 0..half {
-            sc[i] = match math {
-                TokenMathMode::Platform => (pos * inv_freq[i]).sin_cos(),
-                TokenMathMode::Portable => {
-                    let angle = pos * inv_freq[i];
-                    crate::verifiable_math::sin_cos(angle).ok_or_else(|| {
-                        engine_err(format!(
-                            "verifiable RoPE angle {angle:e} at position {} is outside the exact sin_cos reduction (|round(2x/pi)| < 2^20)",
-                            pos0 + r
-                        ))
-                    })?
-                }
-            };
+            let angle = pos * inv_freq[i];
+            sc[i] = crate::verifiable_math::sin_cos(angle).ok_or_else(|| {
+                engine_err(format!(
+                    "verifiable RoPE angle {angle:e} at position {} is outside the exact sin_cos reduction (|round(2x/pi)| < 2^20)",
+                    pos0 + r
+                ))
+            })?;
         }
         for h in 0..n_heads {
             let base = (r * n_heads + h) * head_dim;
@@ -1666,19 +1852,24 @@ impl ClearFp32GdnState {
         }
     }
 
-    /// Exact fused 2-pass step taking `q = q_tilde / sqrt(hd)` (`nk * hd`), unit-norm `k`, `v`,
-    /// `alpha`, `beta` (halves `S[h]` memory traffic and parallelizes across `nv` heads).
-    /// Value head `h` pairs with tiled key head `h % nk`.
-    fn step(&mut self, q: &[f32], k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32]) -> Vec<f32> {
+    /// Shared fused 2-pass FP32 GDN update (`S *= alpha`, `delta = (v - S^T k) * beta`,
+    /// `S += k delta^T`), optionally fusing readout `o = S^T q` when `q` & `out` are `Some`.
+    fn step_impl(
+        &mut self,
+        q: Option<&[f32]>,
+        k: &[f32],
+        v: &[f32],
+        alpha: &[f32],
+        beta: &[f32],
+        mut out: Option<&mut [f32]>,
+    ) {
         let nk = self.nk;
         let hd = self.hd;
-        let mut out = vec![0f32; self.nv * hd];
-        let step_head = |h: usize, sh: &mut [f32], o_h: &mut [f32]| {
+        let step_head = |h: usize, sh: &mut [f32], o_h: Option<&mut [f32]>| {
             let kh = h % nk;
             let a = alpha[h];
             let b = beta[h];
             let k_h = &k[kh * hd..(kh + 1) * hd];
-            let q_h = &q[kh * hd..(kh + 1) * hd];
             let v_h = &v[h * hd..(h + 1) * hd];
 
             let mut stack_buf = [0f32; 256];
@@ -1702,81 +1893,71 @@ impl ClearFp32GdnState {
             for j in 0..hd {
                 buf[j] = (v_h[j] - buf[j]) * b;
             }
-            // Pass 2: rank-1 update `S += k * delta^T` fused with readout `o = S^T q`.
-            for (i, row) in sh.chunks_exact_mut(hd).enumerate() {
-                let ki = k_h[i];
-                let qi = q_h[i];
-                for j in 0..hd {
-                    let s_new = row[j] + ki * buf[j];
-                    row[j] = s_new;
-                    o_h[j] += s_new * qi;
+            // Pass 2: rank-1 update `S += k * delta^T` (fused with `o = S^T q` when reading out).
+            match (q, o_h) {
+                (Some(q_all), Some(o_slot)) => {
+                    let q_h = &q_all[kh * hd..(kh + 1) * hd];
+                    for (i, row) in sh.chunks_exact_mut(hd).enumerate() {
+                        let ki = k_h[i];
+                        let qi = q_h[i];
+                        for j in 0..hd {
+                            let s_new = row[j] + ki * buf[j];
+                            row[j] = s_new;
+                            o_slot[j] += s_new * qi;
+                        }
+                    }
+                }
+                _ => {
+                    for (i, row) in sh.chunks_exact_mut(hd).enumerate() {
+                        let ki = k_h[i];
+                        for j in 0..hd {
+                            row[j] += ki * buf[j];
+                        }
+                    }
                 }
             }
         };
 
-        if self.nv >= 8 {
-            self.s
-                .par_iter_mut()
-                .zip(out.par_chunks_exact_mut(hd))
-                .enumerate()
-                .for_each(|(h, (sh, o_h))| step_head(h, sh, o_h));
-        } else {
-            for (h, (sh, o_h)) in self.s.iter_mut().zip(out.chunks_exact_mut(hd)).enumerate() {
-                step_head(h, sh, o_h);
+        match out.as_deref_mut() {
+            Some(out_buf) if self.nv >= 8 => {
+                self.s
+                    .par_iter_mut()
+                    .zip(out_buf.par_chunks_exact_mut(hd))
+                    .enumerate()
+                    .for_each(|(h, (sh, o_h))| step_head(h, sh, Some(o_h)));
+            }
+            Some(out_buf) => {
+                for (h, (sh, o_h)) in self.s.iter_mut().zip(out_buf.chunks_exact_mut(hd)).enumerate() {
+                    step_head(h, sh, Some(o_h));
+                }
+            }
+            None if self.nv >= 8 => {
+                self.s
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(h, sh)| step_head(h, sh, None));
+            }
+            None => {
+                for (h, sh) in self.s.iter_mut().enumerate() {
+                    step_head(h, sh, None);
+                }
             }
         }
+    }
+
+    /// Exact fused 2-pass step taking `q = q_tilde / sqrt(hd)` (`nk * hd`), unit-norm `k`, `v`,
+    /// `alpha`, `beta` (halves `S[h]` memory traffic and parallelizes across `nv` heads).
+    /// Value head `h` pairs with tiled key head `h % nk`.
+    fn step(&mut self, q: &[f32], k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32]) -> Vec<f32> {
+        let mut out = vec![0f32; self.nv * self.hd];
+        self.step_impl(Some(q), k, v, alpha, beta, Some(&mut out));
         out
     }
 
     /// Replay a state-only FP32 GDN update (bit-identical to `step`'s mutation of `self.s`,
     /// without computing readout `o`) for division-free speculative rollback of FP32 reference mode.
     fn replay_step_state_only(&mut self, k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32]) {
-        let nk = self.nk;
-        let hd = self.hd;
-        let step_head = |h: usize, sh: &mut [f32]| {
-            let kh = h % nk;
-            let a = alpha[h];
-            let b = beta[h];
-            let k_h = &k[kh * hd..(kh + 1) * hd];
-            let v_h = &v[h * hd..(h + 1) * hd];
-
-            let mut stack_buf = [0f32; 256];
-            let mut heap_buf = if hd > 256 { vec![0f32; hd] } else { Vec::new() };
-            let buf: &mut [f32] = if hd <= 256 {
-                &mut stack_buf[..hd]
-            } else {
-                &mut heap_buf[..hd]
-            };
-
-            for (i, row) in sh.chunks_exact_mut(hd).enumerate() {
-                let ki = k_h[i];
-                for j in 0..hd {
-                    let s_val = row[j] * a;
-                    row[j] = s_val;
-                    buf[j] += s_val * ki;
-                }
-            }
-            for j in 0..hd {
-                buf[j] = (v_h[j] - buf[j]) * b;
-            }
-            for (i, row) in sh.chunks_exact_mut(hd).enumerate() {
-                let ki = k_h[i];
-                for j in 0..hd {
-                    row[j] += ki * buf[j];
-                }
-            }
-        };
-
-        if self.nv >= 8 {
-            self.s
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(h, sh)| step_head(h, sh));
-        } else {
-            for (h, sh) in self.s.iter_mut().enumerate() {
-                step_head(h, sh);
-            }
-        }
+        self.step_impl(None, k, v, alpha, beta, None);
     }
 
     fn begin_speculative(&self) -> Fp32GdnSpecTrace {
@@ -1902,11 +2083,21 @@ impl Conv1dRollbackCheckpoint {
     }
 }
 
-/// Recurrent GDN rollback trace across either `ChunkBufClear` or exact FP32 mode.
+/// Exact speculative rollback checkpoint for a Theorem 2.1 `ChunkedPowerRetentionP2` layer.
+#[derive(Clone, Debug)]
+pub struct PowerRetentionSpecTrace {
+    pub prev_state: PowerRetentionChunkState,
+    pub gamma: Vec<f64>,
+    pub batch_k: Vec<Vec<f64>>,
+    pub batch_v: Vec<Vec<f64>>,
+}
+
+/// Recurrent GDN rollback trace across `ChunkBufClear`, exact FP32, or `ChunkedPowerRetentionP2`.
 #[derive(Clone, Debug)]
 pub enum GdnSpecTrace {
     ChunkBuf(ChunkBufSpecTrace),
     ExactFp32(Fp32GdnSpecTrace),
+    PowerRetention(PowerRetentionSpecTrace),
 }
 
 /// Complete per-layer rollback trace for one GDN layer (`ChunkBufClear` + causal `conv1d`).
@@ -1954,10 +2145,65 @@ pub struct SpeculativeForwardOutput {
 /// Recurrent GDN mode inside [`BonsaiModelState`].
 #[derive(Clone, Debug)]
 enum GdnStateMode {
-    /// Production default: reciprocal-free `ChunkBuf(W = 32)` fixed-point state (`bonsai-model`).
+    /// Production default for stock Bonsai: reciprocal-free `ChunkBuf(W = 32)` fixed-point state.
     ChunkBuf(ChunkBufClear),
     /// Pure FP32 exact reference GDN state (for ground-truth parity checking).
     ExactFp32(ClearFp32GdnState),
+    /// `Algebraic3` Theorem 2.1 division-free `ChunkedPowerRetentionP2` state.
+    PowerRetention(PowerRetentionChunkState),
+}
+
+fn flush_power_retention_chunk(pr: &mut PowerRetentionChunkState, gamma: &[f64], phi_k: &mut [f64]) {
+    let w_c = pr.chunk_size;
+    let nk = pr.nk;
+    let nv = pr.nv;
+    let hd = pr.hd;
+    for h in 0..nv {
+        let kh = h % nk;
+        let g_w = pow_usize_f64(gamma[h], w_c);
+        let s_mat = &mut pr.s_boundary[h];
+        for sv in s_mat.iter_mut() {
+            *sv *= g_w;
+        }
+        for j_idx in 0..w_c {
+            let exp_pow = w_c - 1 - j_idx;
+            let g_j = pow_usize_f64(gamma[h], exp_pow);
+            spow2_f64(&pr.k_buf[j_idx][kh * hd..(kh + 1) * hd], phi_k);
+            let vj_h = &pr.v_buf[j_idx][h * hd..(h + 1) * hd];
+            for i in 0..hd {
+                let scaled_v = g_j * vj_h[i];
+                let s_row = &mut s_mat[i * pr.d2..(i + 1) * pr.d2];
+                for d_idx in 0..pr.d2 {
+                    s_row[d_idx] += scaled_v * phi_k[d_idx];
+                }
+            }
+        }
+    }
+    pr.k_buf.clear();
+    pr.v_buf.clear();
+    pr.flushes += 1;
+}
+
+fn power_retention_bit_eq(a: &PowerRetentionChunkState, b: &PowerRetentionChunkState) -> bool {
+    a.chunk_size == b.chunk_size
+        && a.nk == b.nk
+        && a.nv == b.nv
+        && a.hd == b.hd
+        && a.d2 == b.d2
+        && a.tokens_seen == b.tokens_seen
+        && a.flushes == b.flushes
+        && a.s_boundary.len() == b.s_boundary.len()
+        && a.s_boundary.iter().zip(b.s_boundary.iter()).all(|(sa, sb)| {
+            sa.len() == sb.len() && sa.iter().zip(sb.iter()).all(|(&x, &y)| x.to_bits() == y.to_bits())
+        })
+        && a.k_buf.len() == b.k_buf.len()
+        && a.k_buf.iter().zip(b.k_buf.iter()).all(|(ka, kb)| {
+            ka.len() == kb.len() && ka.iter().zip(kb.iter()).all(|(&x, &y)| x.to_bits() == y.to_bits())
+        })
+        && a.v_buf.len() == b.v_buf.len()
+        && a.v_buf.iter().zip(b.v_buf.iter()).all(|(va, vb)| {
+            va.len() == vb.len() && va.iter().zip(vb.iter()).all(|(&x, &y)| x.to_bits() == y.to_bits())
+        })
 }
 
 /// Per-layer GDN state (`ChunkBuf` or FP32 + causal `conv1d` tail).
@@ -1996,6 +2242,20 @@ impl BonsaiGdnLayerState {
             conv_kernel: cfg.linear_conv_kernel_dim,
             qkv_dim: cfg.qkv_dim(),
             conv_tail: vec![0f32; cfg.linear_conv_kernel_dim.saturating_sub(1) * cfg.qkv_dim()],
+        }
+    }
+
+    fn new_power_retention(cfg: &BonsaiConfig, chunk_size: usize) -> Self {
+        Self {
+            mode: GdnStateMode::PowerRetention(PowerRetentionChunkState::new(
+                cfg.linear_num_key_heads,
+                cfg.linear_num_value_heads,
+                cfg.linear_head_dim,
+                chunk_size,
+            )),
+            conv_kernel: cfg.linear_conv_kernel_dim,
+            qkv_dim: cfg.qkv_dim(),
+            conv_tail: Vec::new(),
         }
     }
 
@@ -2053,14 +2313,31 @@ impl BonsaiGdnLayerState {
         trace: GdnLayerSpecTrace,
         accepted_tokens: usize,
     ) -> Result<(), InferenceError> {
-        trace.conv.rollback(&mut self.conv_tail, accepted_tokens)?;
         match (&mut self.mode, trace.gdn) {
             (GdnStateMode::ChunkBuf(cb), GdnSpecTrace::ChunkBuf(t)) => {
+                trace.conv.rollback(&mut self.conv_tail, accepted_tokens)?;
                 cb.try_rollback_speculative(t, accepted_tokens)
                     .map_err(|e| engine_err(format!("ChunkBufClear rollback failed: {e}")))
             }
             (GdnStateMode::ExactFp32(fp), GdnSpecTrace::ExactFp32(t)) => {
+                trace.conv.rollback(&mut self.conv_tail, accepted_tokens)?;
                 fp.rollback_speculative(t, accepted_tokens)
+            }
+            (GdnStateMode::PowerRetention(pr), GdnSpecTrace::PowerRetention(t)) => {
+                if accepted_tokens > t.batch_k.len() || t.batch_k.len() != t.batch_v.len() {
+                    return Err(engine_err("PowerRetention rollback accepted_tokens out of range"));
+                }
+                *pr = t.prev_state;
+                let mut phi_k = vec![0.0f64; pr.d2];
+                for r in 0..accepted_tokens {
+                    pr.k_buf.push(t.batch_k[r].clone());
+                    pr.v_buf.push(t.batch_v[r].clone());
+                    pr.tokens_seen += 1;
+                    if pr.k_buf.len() == pr.chunk_size {
+                        flush_power_retention_chunk(pr, &t.gamma, &mut phi_k);
+                    }
+                }
+                Ok(())
             }
             _ => Err(engine_err("GDN layer state / rollback trace mode mismatch")),
         }
@@ -2070,6 +2347,9 @@ impl BonsaiGdnLayerState {
         let mode_eq = match (&self.mode, &other.mode) {
             (GdnStateMode::ChunkBuf(a), GdnStateMode::ChunkBuf(b)) => a.state_bit_eq(b),
             (GdnStateMode::ExactFp32(a), GdnStateMode::ExactFp32(b)) => a.state_bit_eq(b),
+            (GdnStateMode::PowerRetention(a), GdnStateMode::PowerRetention(b)) => {
+                power_retention_bit_eq(a, b)
+            }
             _ => false,
         };
         mode_eq
@@ -2153,13 +2433,44 @@ pub struct BonsaiModelState {
 }
 
 impl BonsaiModelState {
-    /// Production recurrent state using reciprocal-free `ChunkBuf(W = 32)` GDN + GQA KV caches.
-    pub fn new_chunkbuf(cfg: &BonsaiConfig, ccfg: ChunkBufConfig) -> Self {
+    fn new_with_gdn(cfg: &BonsaiConfig, make_gdn: impl Fn() -> BonsaiGdnLayerState) -> Self {
         let layers = (0..cfg.num_layers)
             .map(|l| {
                 if cfg.is_full_attention(l) {
                     BonsaiLayerState::FullAttn(BonsaiAttnLayerState::default())
                 } else {
+                    BonsaiLayerState::Gdn(make_gdn())
+                }
+            })
+            .collect();
+        let mtp_kv = cfg.mtp.as_ref().map(|_| BonsaiAttnLayerState::default());
+        Self {
+            layers,
+            mtp_kv,
+            pos: 0,
+        }
+    }
+
+    /// Production recurrent state using reciprocal-free `ChunkBuf(W = 32)` GDN + GQA KV caches.
+    pub fn new_chunkbuf(cfg: &BonsaiConfig, ccfg: ChunkBufConfig) -> Self {
+        Self::new_with_gdn(cfg, || BonsaiGdnLayerState::new_chunkbuf(cfg, ccfg))
+    }
+
+    /// Model-aware recurrent state: initializes `PowerRetentionChunkState` for `Algebraic3`
+    /// `ChunkedPowerRetentionP2` layers and `ChunkBuf(W = 32)` for stock GDN layers.
+    pub fn new_for_model(model: &BonsaiGgufModel, ccfg: ChunkBufConfig) -> Self {
+        let cfg = &model.config;
+        let layers = model
+            .layers
+            .iter()
+            .map(|lw| match (&lw.mixer, lw.mixer_mode) {
+                (BonsaiMixerWeights::FullAttn(_), _) => {
+                    BonsaiLayerState::FullAttn(BonsaiAttnLayerState::default())
+                }
+                (BonsaiMixerWeights::Gdn(_), MixerMode::ChunkedPowerRetentionP2 { chunk_size }) => {
+                    BonsaiLayerState::Gdn(BonsaiGdnLayerState::new_power_retention(cfg, chunk_size))
+                }
+                (BonsaiMixerWeights::Gdn(_), _) => {
                     BonsaiLayerState::Gdn(BonsaiGdnLayerState::new_chunkbuf(cfg, ccfg))
                 }
             })
@@ -2174,21 +2485,7 @@ impl BonsaiModelState {
 
     /// Exact FP32 GDN reference state (for parity testing against `ChunkBuf` + `StreamReinsPIRe`).
     pub fn new_exact_fp32(cfg: &BonsaiConfig) -> Self {
-        let layers = (0..cfg.num_layers)
-            .map(|l| {
-                if cfg.is_full_attention(l) {
-                    BonsaiLayerState::FullAttn(BonsaiAttnLayerState::default())
-                } else {
-                    BonsaiLayerState::Gdn(BonsaiGdnLayerState::new_exact_fp32(cfg))
-                }
-            })
-            .collect();
-        let mtp_kv = cfg.mtp.as_ref().map(|_| BonsaiAttnLayerState::default());
-        Self {
-            layers,
-            mtp_kv,
-            pos: 0,
-        }
+        Self::new_with_gdn(cfg, || BonsaiGdnLayerState::new_exact_fp32(cfg))
     }
 
     /// Whether any GDN layer carries the `ExactFp32` reference state.
@@ -2205,7 +2502,7 @@ impl BonsaiModelState {
             .map(|st| match st {
                 BonsaiLayerState::Gdn(g) => match &g.mode {
                     GdnStateMode::ChunkBuf(cb) => cb.wraps as u64,
-                    GdnStateMode::ExactFp32(_) => 0,
+                    GdnStateMode::ExactFp32(_) | GdnStateMode::PowerRetention(_) => 0,
                 },
                 BonsaiLayerState::FullAttn(_) => 0,
             })
@@ -2453,21 +2750,24 @@ struct ActiveWavefrontStep {
     prestaged: HashMap<String, PrestagedMask>,
 }
 
-/// Public worst-case `i16` balanced-radix plan derived strictly from `(lp, q_max)` (zero secret
-/// activation dependence). Unlike the `i8`-clamped plan, encodes `q_max` directly in `n_limbs = 1`
-/// whenever `q_max` fits `lp.msg_abs_max`, halving both uplink and downlink traffic on real Bonsai
-/// `ColMaxNorm7` layers at `act_bits = 10` (`q_max = 511`).
-pub fn public_balanced_radix_plan_i16(
-    lp: &StreamLayerParams,
+/// Shared worst-case `i16` balanced-radix planner for both unpacked/packed `StreamLayerParams`
+/// and `BsgsSubringLayerParams` (strictly public; zero secret activation dependence).
+fn public_balanced_radix_plan_i16_raw(
+    tag: &str,
+    layer: u64,
+    k: usize,
+    msg_abs_max: i64,
+    col_l1_max: u64,
+    col_l2sq_max: u64,
     q_max: i32,
 ) -> Result<(i16, usize, i64), InferenceError> {
-    let window = u128::try_from(lp.msg_abs_max).unwrap_or(0);
+    let window = u128::try_from(msg_abs_max).unwrap_or(0);
     if window == 0 || q_max <= 0 || q_max > i32::from(i16::MAX) {
-        return Err(engine_err("StreamReinsPIRe invalid public i16 window or q_max"));
+        return Err(engine_err(format!("{tag} invalid public i16 window or q_max")));
     }
-    let k_u = lp.k as u128;
-    let l1_u = u128::from(lp.col_l1_max);
-    let l2_u = u128::from(lp.col_l2sq_max);
+    let k_u = k as u128;
+    let l1_u = u128::from(col_l1_max);
+    let l2_u = u128::from(col_l2sq_max);
     let w2 = window.saturating_mul(window);
     let fits = |cand: i32| -> bool {
         let c = cand as u128;
@@ -2487,8 +2787,7 @@ pub fn public_balanced_radix_plan_i16(
         }
         if lo == 0 {
             return Err(engine_err(format!(
-                "StreamReinsPIRe public i16 window too small for layer {} (K={}, msg_abs_max={})",
-                lp.layer, lp.k, lp.msg_abs_max
+                "{tag} public i16 window too small for layer {layer} (K={k}, msg_abs_max={msg_abs_max})"
             )));
         }
         lo as i16
@@ -2502,6 +2801,42 @@ pub fn public_balanced_radix_plan_i16(
         cap = cap.saturating_mul(base).saturating_add(lm);
     }
     Ok((lmax, n_limbs, base))
+}
+
+/// Public worst-case `i16` balanced-radix plan derived strictly from `(lp, q_max)` (zero secret
+/// activation dependence). Unlike the `i8`-clamped plan, encodes `q_max` directly in `n_limbs = 1`
+/// whenever `q_max` fits `lp.msg_abs_max`, halving both uplink and downlink traffic on real Bonsai
+/// `ColMaxNorm7` layers at `act_bits = 10` (`q_max = 511`).
+pub fn public_balanced_radix_plan_i16(
+    lp: &StreamLayerParams,
+    q_max: i32,
+) -> Result<(i16, usize, i64), InferenceError> {
+    public_balanced_radix_plan_i16_raw(
+        "StreamReinsPIRe",
+        lp.layer,
+        lp.k,
+        lp.msg_abs_max,
+        lp.col_l1_max,
+        lp.col_l2sq_max,
+        q_max,
+    )
+}
+
+/// Public worst-case `i16` balanced-radix plan for `BSGS-Epoch-StreamReinsPIRe`, derived strictly
+/// from public `(lp, q_max)` (zero secret activation norm leakage).
+pub fn public_balanced_radix_plan_bsgs_i16(
+    lp: &BsgsSubringLayerParams,
+    q_max: i32,
+) -> Result<(i16, usize, i64), InferenceError> {
+    public_balanced_radix_plan_i16_raw(
+        "BSGS StreamReinsPIRe",
+        lp.layer,
+        lp.k,
+        lp.msg_abs_max,
+        lp.col_l1_max,
+        lp.col_l2sq_max,
+        q_max,
+    )
 }
 
 /// Split quantized `i16` activations (`rows x k`) into `n_limbs` balanced-radix `i16` slices
@@ -2551,16 +2886,27 @@ struct ActivePackedStep {
     prestaged: HashMap<String, PackedPrestagedMask>,
 }
 
-/// Stateful post-quantum `Tab` / `PayWord` micropayment tick session coupled to a confidential
-/// `StreamReinsPIRe` backend.
+enum PayWordBackend {
+    Tab {
+        payer: CheckpointedTabPayer,
+        verifier: TabTickVerifier,
+    },
+    ShieldedPool5 {
+        payer: ShieldedPayWordPayer,
+        verifier: ShieldedPayWordVerifier,
+    },
+}
+
+/// Stateful post-quantum `PayWord` micropayment tick session coupled to a confidential
+/// `StreamReinsPIRe` backend or stapled verification loop.
 ///
-/// Releases exactly `1` `Keccak-256` `32 B` PayWord preimage (`108 B` canonical wire frame,
-/// `< 100 ns` worker verify, zero per-layer elliptic-curve signatures) **strictly after**
-/// `DirectStreamSketch` / `PackedDirectStreamSketch` pre-decrypt verification passes, and releases
-/// `0` ticks whenever a worker response is tampered or rejected.
+/// Supports both `DRGTAB01` (`Keccak-256`) tabs and `DRGPOOL5` `ShieldedPayWord` (`DRGPAYW/v1`,
+/// `TurboSHAKE128` chain settling via opcode 102 `SETTLE_OR_REFUND_POOL5_PAYWORD`), emitting the
+/// exact same `108 B` `DTIK0001` wire frames **strictly after** pre-decrypt sketch or whole-pass
+/// `VerifiedReplay` verification passes, and releasing `0` ticks whenever a worker response is
+/// tampered or rejected.
 pub struct TabTickSession {
-    payer: CheckpointedTabPayer,
-    verifier: TabTickVerifier,
+    backend: PayWordBackend,
     released_ticks: u32,
     verified_ticks: u32,
     blocked_on_tamper: u32,
@@ -2568,7 +2914,8 @@ pub struct TabTickSession {
 }
 
 impl TabTickSession {
-    /// Construct a paired payer + verifier PayWord session bound to `(tab_id, allowance_id, chain_id)`.
+    /// Construct a paired `DRGTAB01` payer + verifier PayWord session bound to
+    /// `(tab_id, allowance_id, chain_id)`.
     pub fn new(
         tab_id: TabDigest32,
         allowance_id: TabDigest32,
@@ -2591,8 +2938,7 @@ impl TabTickSession {
         )
         .map_err(|e| engine_err(format!("TabTickSession verifier init failed: {e}")))?;
         Ok(Self {
-            payer,
-            verifier,
+            backend: PayWordBackend::Tab { payer, verifier },
             released_ticks: 0,
             verified_ticks: 0,
             blocked_on_tamper: 0,
@@ -2600,7 +2946,44 @@ impl TabTickSession {
         })
     }
 
-    /// Construct a fresh OS-CSPRNG seeded `TabTickSession` with `max_ticks` ticks at `unit_price`.
+    /// Construct a paired `DRGPOOL5` `ShieldedPayWord` (`DRGPAYW/v1`) payer + verifier session
+    /// emitting `108 B` `DTIK0001` frames settleable into `DRGPOOL5` via opcode 102.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_shielded_pool5(
+        pay_seed: TabDigest32,
+        pool_scope: TabDigest32,
+        max_ticks: u32,
+        unit_price: u64,
+        expiry_slot: u64,
+        payee_owner_root: TabDigest32,
+        payer_refund_owner_root: TabDigest32,
+    ) -> Result<Self, InferenceError> {
+        let payer = ShieldedPayWordPayer::new(
+            pay_seed,
+            pool_scope,
+            u64::from(max_ticks),
+            unit_price,
+            expiry_slot,
+            payee_owner_root,
+            payer_refund_owner_root,
+        )
+        .map_err(|e| engine_err(format!("ShieldedPayWord payer init failed: {e:?}")))?;
+        let verifier = ShieldedPayWordVerifier::new(
+            *payer.terms(),
+            pool_scope,
+            DEFAULT_MAX_STEP_TICKS,
+        )
+        .map_err(|e| engine_err(format!("ShieldedPayWord verifier init failed: {e:?}")))?;
+        Ok(Self {
+            backend: PayWordBackend::ShieldedPool5 { payer, verifier },
+            released_ticks: 0,
+            verified_ticks: 0,
+            blocked_on_tamper: 0,
+            last_tick: None,
+        })
+    }
+
+    /// Construct a fresh OS-CSPRNG seeded `DRGTAB01` `TabTickSession` with `max_ticks` ticks at `unit_price`.
     pub fn ephemeral_os_seeded(max_ticks: u32, unit_price: u64) -> Result<Self, InferenceError> {
         let entropy = SeedSource::OsEntropy;
         let tab_id = entropy.draw(b"dreggference/tab-session/tab-id");
@@ -2608,6 +2991,62 @@ impl TabTickSession {
         let chain_id = entropy.draw(b"dreggference/tab-session/chain-id");
         let pay_seed = entropy.draw(b"dreggference/tab-session/pay-seed");
         Self::new(tab_id, allowance_id, chain_id, max_ticks, unit_price, pay_seed)
+    }
+
+    /// Construct a fresh OS-CSPRNG seeded `DRGPOOL5` `ShieldedPayWord` session.
+    pub fn ephemeral_shielded_pool5_os_seeded(
+        max_ticks: u32,
+        unit_price: u64,
+        expiry_slot: u64,
+    ) -> Result<Self, InferenceError> {
+        let entropy = SeedSource::OsEntropy;
+        let pay_seed = entropy.draw(b"dreggference/shielded-payword/pay-seed");
+        let pool_scope = entropy.draw(b"dreggference/shielded-payword/pool-scope");
+        let payee_owner_root = entropy.draw(b"dreggference/shielded-payword/payee-owner");
+        let payer_refund_owner_root = entropy.draw(b"dreggference/shielded-payword/payer-refund");
+        Self::new_shielded_pool5(
+            pay_seed,
+            pool_scope,
+            max_ticks,
+            unit_price,
+            expiry_slot,
+            payee_owner_root,
+            payer_refund_owner_root,
+        )
+    }
+
+    fn issue_and_verify_next_tick(&mut self) -> Result<TabTickFrame, InferenceError> {
+        let (frame, delta) = match &mut self.backend {
+            PayWordBackend::Tab { payer, verifier } => {
+                let frame = payer
+                    .next_tick()
+                    .map_err(|e| engine_err(format!("TabTickSession payer exhausted/failed: {e}")))?;
+                let wire = frame.to_wire_bytes();
+                let delta = verifier
+                    .verify_wire_tick(&wire)
+                    .map_err(|e| engine_err(format!("TabTickSession worker verify failed: {e}")))?;
+                (frame, delta)
+            }
+            PayWordBackend::ShieldedPool5 { payer, verifier } => {
+                let next_tick = self
+                    .released_ticks
+                    .checked_add(1)
+                    .ok_or_else(|| engine_err("ShieldedPayWord tick counter overflow"))?;
+                let frame = payer
+                    .issue_tick(next_tick)
+                    .map_err(|e| engine_err(format!("ShieldedPayWord payer exhausted/failed: {e:?}")))?;
+                let wire = frame.to_wire_bytes();
+                let delta = verifier
+                    .verify_wire_tick(&wire)
+                    .map_err(|e| engine_err(format!("ShieldedPayWord worker verify failed: {e:?}")))?;
+                (frame, delta)
+            }
+        };
+        debug_assert_eq!(delta, 1);
+        self.released_ticks = self.released_ticks.saturating_add(1);
+        self.verified_ticks = self.verified_ticks.saturating_add(delta);
+        self.last_tick = Some(frame);
+        Ok(frame)
     }
 
     /// Release 1 sequential PayWord tick preimage only after a verified receipt and a successful
@@ -2620,25 +3059,43 @@ impl TabTickSession {
         let _payment = verified
             .bind_decrypted_output(sketch_pass)
             .map_err(|e| engine_err(e.to_string()))?;
-        let frame = self
-            .payer
-            .next_tick()
-            .map_err(|e| engine_err(format!("TabTickSession payer exhausted/failed: {e}")))?;
-        let wire = frame.to_wire_bytes();
-        let delta = self
-            .verifier
-            .verify_wire_tick(&wire)
-            .map_err(|e| engine_err(format!("TabTickSession worker verify failed: {e}")))?;
-        debug_assert_eq!(delta, 1);
-        self.released_ticks = self.released_ticks.saturating_add(1);
-        self.verified_ticks = self.verified_ticks.saturating_add(delta);
-        self.last_tick = Some(frame);
-        Ok(frame)
+        self.issue_and_verify_next_tick()
+    }
+
+    /// Release 1 sequential PayWord tick preimage for a stapled step, ONLY for a whole-pass
+    /// verdict from [`StapledReplayVerifier::verify_next_step`]. A projections-only verdict
+    /// ([`TransitionRegime::AuditableSpotCheckProjections`]) records a tamper block and releases
+    /// `0` ticks: it does not bind the sampled token to the prompt.
+    pub fn release_stapled_verified_tick(
+        &mut self,
+        verdict: &StapledVerdict,
+    ) -> Result<TabTickFrame, InferenceError> {
+        if !verdict.proves_whole_pass() {
+            self.record_tamper_blocked();
+            return Err(engine_err(
+                "stapled proof rejected before PayWord tick release: verdict is projections-only, \
+                 not whole-pass replay",
+            ));
+        }
+        self.issue_and_verify_next_tick()
     }
 
     /// Record a tampered/rejected worker response without emitting any PayWord preimage (`0` ticks).
     pub fn record_tamper_blocked(&mut self) {
         self.blocked_on_tamper = self.blocked_on_tamper.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn is_shielded_pool5(&self) -> bool {
+        matches!(self.backend, PayWordBackend::ShieldedPool5 { .. })
+    }
+
+    #[inline]
+    pub fn shielded_terms(&self) -> Option<&Pool5PayWordChannelTerms> {
+        match &self.backend {
+            PayWordBackend::ShieldedPool5 { payer, .. } => Some(payer.terms()),
+            PayWordBackend::Tab { .. } => None,
+        }
     }
 
     #[inline]
@@ -2658,39 +3115,64 @@ impl TabTickSession {
 
     #[inline]
     pub fn remaining_ticks(&self) -> u32 {
-        self.payer.remaining_ticks()
+        match &self.backend {
+            PayWordBackend::Tab { payer, .. } => payer.remaining_ticks(),
+            PayWordBackend::ShieldedPool5 { payer, .. } => {
+                (payer.terms().max_ticks as u32).saturating_sub(self.released_ticks)
+            }
+        }
     }
 
     #[inline]
     pub fn pay_root(&self) -> TabDigest32 {
-        self.payer.pay_root()
+        match &self.backend {
+            PayWordBackend::Tab { payer, .. } => payer.pay_root(),
+            PayWordBackend::ShieldedPool5 { payer, .. } => payer.terms().pay_root,
+        }
     }
 
     #[inline]
     pub fn chain_id(&self) -> TabDigest32 {
-        self.payer.chain_id()
+        match &self.backend {
+            PayWordBackend::Tab { payer, .. } => payer.chain_id(),
+            PayWordBackend::ShieldedPool5 { payer, .. } => payer.terms().chan_domain(),
+        }
     }
 
     #[inline]
     pub fn max_ticks(&self) -> u32 {
-        self.payer.max_ticks()
+        match &self.backend {
+            PayWordBackend::Tab { payer, .. } => payer.max_ticks(),
+            PayWordBackend::ShieldedPool5 { payer, .. } => payer.terms().max_ticks as u32,
+        }
     }
 
     #[inline]
     pub fn unit_price(&self) -> u64 {
-        self.verifier.unit_price()
+        match &self.backend {
+            PayWordBackend::Tab { verifier, .. } => verifier.unit_price(),
+            PayWordBackend::ShieldedPool5 { payer, .. } => payer.terms().unit_price,
+        }
     }
 
     #[inline]
     pub fn accrued_payout(&self) -> Result<u64, InferenceError> {
-        self.verifier
-            .accrued_payout()
-            .map_err(|e| engine_err(format!("TabTickSession payout overflow: {e}")))
+        match &self.backend {
+            PayWordBackend::Tab { verifier, .. } => verifier
+                .accrued_payout()
+                .map_err(|e| engine_err(format!("TabTickSession payout overflow: {e}"))),
+            PayWordBackend::ShieldedPool5 { payer, .. } => u64::from(self.verified_ticks)
+                .checked_mul(payer.terms().unit_price)
+                .ok_or_else(|| engine_err("ShieldedPayWord payout overflow")),
+        }
     }
 
     #[inline]
     pub fn current_voucher(&self) -> TabTickVoucher {
-        self.verifier.current_voucher()
+        match &self.backend {
+            PayWordBackend::Tab { verifier, .. } => verifier.current_voucher(),
+            PayWordBackend::ShieldedPool5 { verifier, .. } => verifier.current_voucher(),
+        }
     }
 
     #[inline]
@@ -2699,8 +3181,19 @@ impl TabTickSession {
     }
 
     #[inline]
-    pub fn verifier(&self) -> &TabTickVerifier {
-        &self.verifier
+    pub fn verifier(&self) -> Option<&TabTickVerifier> {
+        match &self.backend {
+            PayWordBackend::Tab { verifier, .. } => Some(verifier),
+            PayWordBackend::ShieldedPool5 { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn shielded_verifier(&self) -> Option<&ShieldedPayWordVerifier> {
+        match &self.backend {
+            PayWordBackend::ShieldedPool5 { verifier, .. } => Some(verifier),
+            PayWordBackend::Tab { .. } => None,
+        }
     }
 }
 
@@ -4426,6 +4919,1333 @@ fn apply_in_process_packed_fault(mode: &InProcessFaultMode, resp: &mut PackedStr
     let c = col % resp.n_cols;
     let idx = r * resp.n_cols + c;
     resp.b_star[idx] = addq58(resp.b_star[idx], delta % Q_STREAM);
+}
+
+// -----------------------------------------------------------------------------------------------
+// `InProcessBsgsStreamReinsPireBackend`: `8x4` Acyclic `U = X^32` Module-EpochPIR Backend
+// -----------------------------------------------------------------------------------------------
+
+struct PreparedBsgsStreamLayer {
+    int_weight: IntWeight,
+    server: BsgsSubringServerLayer,
+    mask: BsgsPublicMask,
+    sketch: Mutex<BsgsSubringSketch>,
+}
+
+struct ActiveBsgsEpoch {
+    session: BsgsSubringSession,
+    prestaged: HashMap<String, BsgsPrestagedMasks>,
+    next_slot: HashMap<String, usize>,
+}
+
+/// Fault injection mode for testing BSGS constant-time 3-probe pre-decrypt rejection (`sk_reads == 0`).
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Clone, Debug)]
+pub enum BsgsFaultMode {
+    /// Corrupt one cell `b*[dr, col] += delta mod Q_STREAM`.
+    SingleCell { dr: usize, col: usize, delta: u64 },
+    /// Cross-row cancelling tamper `b*[dr1, col] += delta`, `b*[dr2, col] -= delta` (must STILL be
+    /// caught because `BsgsSubringSketch::verify_slice` checks every row individually!).
+    CrossRowCancel { dr1: usize, dr2: usize, col: usize, delta: u64 },
+}
+
+/// First-class `BSGS-Epoch-StreamReinsPIRe` (`8x4` acyclic `U = X^32` Module-EpochPIR) confidential
+/// backend for `BonsaiEngine`.
+///
+/// Packs up to `T = 64` (`Everyday80`, `n = 2048`) or `T = 128` (`Standard128`, `n = 4096`) time
+/// slots across sequential autoregressive turns or multi-row MTP slices under ONE single
+/// [`BsgsSubringSession`] upload (`50.5x–101.1x` fewer key-switch digit NTTs!), enforcing:
+/// - full-ring secret guardrail ([`reject_subring_secret`]),
+/// - constant-time bitwise-OR 3-probe pre-decrypt sketch verification (`sk_reads == 0` on tamper,
+///   strictly BEFORE decryption and BEFORE PayWord tick release), and
+/// - single-root (`H'_0`) 16-chunk-shifted `Dispute58` Case A evidence compatibility.
+pub struct InProcessBsgsStreamReinsPireBackend {
+    pub cfg: BonsaiRunConfig,
+    bsgs_config: BsgsSubringConfig,
+    prepared: HashMap<String, Arc<PreparedBsgsStreamLayer>>,
+    active_epoch: Option<ActiveBsgsEpoch>,
+    next_layer_id: u64,
+    epoch_rollovers: u64,
+    dispute: Option<InProcessDisputeHook>,
+    tab_session: Option<TabTickSession>,
+    last_bsgs_exchange: Option<(String, BsgsSubringBatchQuery, BsgsSubringKskUpload, BsgsSubringResponse, Vec<u64>)>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    fault_mode: Option<(usize, BsgsFaultMode)>,
+    stats: BonsaiProjStats,
+}
+
+impl InProcessBsgsStreamReinsPireBackend {
+    /// Construct a shipping `Everyday80` (`T = 64`, `n = 2048`) or `Standard128` (`T = 128`, `n = 4096`)
+    /// BSGS Module-EpochPIR backend derived from `cfg.security`.
+    pub fn new(cfg: BonsaiRunConfig) -> Result<Self, InferenceError> {
+        cfg.validate()?;
+        let bsgs_config = BsgsSubringConfig::from_profile(cfg.security.stream_profile())
+            .map_err(InferenceError::Stream)?;
+        Self::with_bsgs_config(cfg, bsgs_config)
+    }
+
+    /// Construct with an explicit [`BsgsSubringConfig`] (e.g. `Everyday80`, `Standard128`, or
+    /// `BsgsSubringConfig::insecure_test` in tests).
+    pub fn with_bsgs_config(
+        cfg: BonsaiRunConfig,
+        bsgs_config: BsgsSubringConfig,
+    ) -> Result<Self, InferenceError> {
+        cfg.validate()?;
+        bsgs_config.validate().map_err(InferenceError::Stream)?;
+        Ok(Self {
+            cfg,
+            bsgs_config,
+            prepared: HashMap::new(),
+            active_epoch: None,
+            next_layer_id: 1,
+            epoch_rollovers: 0,
+            dispute: None,
+            tab_session: None,
+            last_bsgs_exchange: None,
+            #[cfg(any(test, feature = "fault-injection"))]
+            fault_mode: None,
+            stats: BonsaiProjStats::default(),
+        })
+    }
+
+    /// Enforce the full-ring secret guardrail (`reject_subring_secret`) and install a fresh
+    /// explicit-secret BSGS epoch session (rejects any secret lying in `L = F_q[U]/(U^T + 1)` with
+    /// `StreamError::SecretReuse`).
+    pub fn start_epoch_from_secrets(
+        &mut self,
+        noise_seed: Digest,
+        s: Vec<i8>,
+        u: Vec<i8>,
+        v: Vec<i8>,
+    ) -> Result<(), InferenceError> {
+        reject_subring_secret(&s, self.bsgs_config.d_feat).map_err(InferenceError::Stream)?;
+        reject_subring_secret(&u, self.bsgs_config.d_feat).map_err(InferenceError::Stream)?;
+        reject_subring_secret(&v, self.bsgs_config.d_feat).map_err(InferenceError::Stream)?;
+        let session = BsgsSubringSession::from_secrets(
+            &self.bsgs_config,
+            &self.cfg.crs_seed,
+            noise_seed,
+            s,
+            u,
+            v,
+        )
+        .map_err(InferenceError::Stream)?;
+        self.install_epoch_session(session)
+    }
+
+    pub fn with_tab_tick_session(mut self, session: TabTickSession) -> Self {
+        self.tab_session = Some(session);
+        self
+    }
+
+    pub fn tab_tick_session(&self) -> Option<&TabTickSession> {
+        self.tab_session.as_ref()
+    }
+
+    pub fn with_dispute_recording(
+        mut self,
+        mut dispute_cfg: StreamDisputeConfig,
+        worker_sk: SigningKey,
+    ) -> Self {
+        let receipt_pq = crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk);
+        dispute_cfg
+            .expected_mldsa44_pk_hash
+            .get_or_insert_with(|| receipt_pq.pk_hash());
+        self.dispute = Some(InProcessDisputeHook {
+            recorder: StreamDisputeRecorder::new(dispute_cfg),
+            receipt_pq,
+            worker_sk,
+        });
+        self
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn set_bsgs_fault_for_test(&mut self, query_1based: usize, mode: BsgsFaultMode) {
+        self.fault_mode = Some((query_1based, mode));
+    }
+
+    pub const fn bsgs_config(&self) -> &BsgsSubringConfig {
+        &self.bsgs_config
+    }
+
+    pub const fn t_slots(&self) -> usize {
+        self.bsgs_config.t_slots()
+    }
+
+    pub fn epoch_rollovers(&self) -> u64 {
+        self.epoch_rollovers
+    }
+
+    pub fn active_epoch_sk_reads(&self) -> u64 {
+        self.active_epoch.as_ref().map_or(0, |e| e.session.sk_reads())
+    }
+
+    pub fn digit_ntt_speedup_vs_s4_r8(&self, n_cols: usize) -> f64 {
+        self.bsgs_config.digit_ntt_speedup_vs_s4_r8(n_cols)
+    }
+
+    /// Return the most recent BSGS `(weight_name, query, ksk, response, y_mod_q)` exchange for
+    /// single-root 16-chunk-shifted `Dispute58` Case A court evidence construction.
+    pub fn last_bsgs_exchange(
+        &self,
+    ) -> Option<&(String, BsgsSubringBatchQuery, BsgsSubringKskUpload, BsgsSubringResponse, Vec<u64>)> {
+        self.last_bsgs_exchange.as_ref()
+    }
+
+    /// Build canonical single-root (`H'_0`) `Dispute58` commitments for a prepared weight.
+    pub fn bsgs_model_commitments(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+    ) -> Result<crate::stream_dispute::BsgsModelCommitments, InferenceError> {
+        self.prepare_weight(weight)?;
+        let prep = self.prepared.get(&weight.name).expect("prepared bsgs layer");
+        crate::stream_dispute::BsgsModelCommitments::from_bonsai_ptq1_bsgs(
+            &weight.raw_blocks,
+            &prep.server,
+        )
+        .map_err(engine_err)
+    }
+
+    fn install_epoch_session(&mut self, session: BsgsSubringSession) -> Result<(), InferenceError> {
+        let t0 = Instant::now();
+        self.stats.ksk_upload_bytes += session.ksk().wire_bytes(&self.bsgs_config);
+        let ksk = session.ksk();
+        let entries: Vec<(String, Arc<PreparedBsgsStreamLayer>)> = self
+            .prepared
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let prestaged_vec: Result<Vec<(String, BsgsPrestagedMasks)>, InferenceError> = entries
+            .into_par_iter()
+            .map(|(name, prep)| {
+                let pre = prep.server.prestage_ksk(ksk).map_err(InferenceError::Stream)?;
+                Ok((name, pre))
+            })
+            .collect();
+        let prestaged: HashMap<String, BsgsPrestagedMasks> = prestaged_vec?.into_iter().collect();
+        self.active_epoch = Some(ActiveBsgsEpoch {
+            session,
+            prestaged,
+            next_slot: HashMap::new(),
+        });
+        self.epoch_rollovers += 1;
+        self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Prestage one fresh `T`-slot [`BsgsSubringSession`] across all prepared layers in parallel.
+    pub fn prestage_epoch_parallel(&mut self) -> Result<(), InferenceError> {
+        let session = BsgsSubringSession::new(
+            &self.bsgs_config,
+            &self.cfg.crs_seed,
+            &SeedSource::OsEntropy,
+        )
+        .map_err(InferenceError::Stream)?;
+        self.install_epoch_session(session)
+    }
+
+    fn ensure_epoch_slots(
+        &mut self,
+        weight_name: &str,
+        needed_slots: usize,
+    ) -> Result<usize, InferenceError> {
+        let t_slots = self.bsgs_config.t_slots();
+        if needed_slots == 0 || needed_slots > t_slots {
+            return Err(engine_err(format!(
+                "BSGS slice rows {needed_slots} exceeds T={t_slots} epoch slots"
+            )));
+        }
+        let need_rollover = match &self.active_epoch {
+            None => true,
+            Some(ep) => {
+                let used = ep.next_slot.get(weight_name).copied().unwrap_or(0);
+                used + needed_slots > t_slots
+            }
+        };
+        if need_rollover {
+            self.prestage_epoch_parallel()?;
+        }
+        let ep = self.active_epoch.as_mut().expect("active bsgs epoch");
+        if !ep.prestaged.contains_key(weight_name) {
+            let prep = self.prepared.get(weight_name).expect("prepared bsgs layer");
+            let t0 = Instant::now();
+            let pre = prep
+                .server
+                .prestage_ksk(ep.session.ksk())
+                .map_err(InferenceError::Stream)?;
+            ep.prestaged.insert(weight_name.to_string(), pre);
+            self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let slot_entry = ep.next_slot.entry(weight_name.to_string()).or_insert(0);
+        let row_offset = *slot_entry;
+        *slot_entry += needed_slots;
+        Ok(row_offset)
+    }
+}
+
+impl BonsaiProjectionBackend for InProcessBsgsStreamReinsPireBackend {
+    fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        if self.prepared.contains_key(&weight.name) {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let layer_id = self.next_layer_id;
+        self.next_layer_id += 1;
+        let iw = weight.to_col_max_norm7_int_weight()?;
+        let (server, mask, sketch) = BsgsSubringServerLayer::setup_and_build_sketch(
+            &self.bsgs_config,
+            &self.cfg.crs_seed,
+            layer_id,
+            &iw,
+            &SeedSource::OsEntropy,
+        )
+        .map_err(InferenceError::Stream)?;
+        debug_assert_eq!(sketch.probes(), BSGS_SKETCH_TAU);
+        self.prepared.insert(
+            weight.name.clone(),
+            Arc::new(PreparedBsgsStreamLayer {
+                int_weight: iw,
+                server,
+                mask,
+                sketch: Mutex::new(sketch),
+            }),
+        );
+        self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    fn begin_step(&mut self, _rows: usize) -> Result<(), InferenceError> {
+        if self.active_epoch.is_none() && !self.prepared.is_empty() {
+            self.prestage_epoch_parallel()?;
+        }
+        Ok(())
+    }
+
+    fn project_rotated(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        self.prepare_weight(weight)?;
+        let t0 = Instant::now();
+        let prep = Arc::clone(self.prepared.get(&weight.name).expect("prepared bsgs layer"));
+        let lp = &prep.server.public;
+
+        let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
+        let (lmax, n_limbs, base) = public_balanced_radix_plan_bsgs_i16(lp, qa.q_max)?;
+        let limbs_i16 = split_balanced_radix_i16(&qa.data, rows, weight.k, lmax, n_limbs, base)?;
+        let t_slots = self.bsgs_config.t_slots();
+        let limb_stride = rows * weight.k;
+        let out_limb_stride = rows * weight.n;
+        let mut y_limbs = vec![0i64; n_limbs * out_limb_stride];
+        let mut reads_delta = 0u64;
+
+        for p_idx in 0..n_limbs {
+            let limb_data = &limbs_i16[p_idx * limb_stride..(p_idx + 1) * limb_stride];
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let active_rows = (rows - r0).min(t_slots);
+                let chunk_slice = &limb_data[r0 * weight.k..(r0 + active_rows) * weight.k];
+                let row_offset = self.ensure_epoch_slots(&weight.name, active_rows)?;
+
+                self.stats.stream_queries += 1;
+                self.stats.packed_queries += 1;
+                #[cfg(any(test, feature = "fault-injection"))]
+                let query_index = self.stats.stream_queries;
+
+                let ep = self.active_epoch.as_ref().expect("active bsgs epoch");
+                let pre = ep.prestaged.get(&weight.name).expect("prestaged bsgs mask");
+                let before_reads = ep.session.sk_reads();
+
+                let (query, pending) = ep
+                    .session
+                    .query_slice_i16(lp, chunk_slice, row_offset, active_rows)
+                    .map_err(InferenceError::Stream)?;
+                self.stats.query_bytes += query.wire_bytes();
+
+                #[allow(unused_mut)]
+                let (mut resp, y_mod_q) = prep
+                    .server
+                    .respond_slice_with_scan(&prep.int_weight, &query, pre)
+                    .map_err(InferenceError::Stream)?;
+
+                #[cfg(any(test, feature = "fault-injection"))]
+                if let Some((target_q, ref fmode)) = self.fault_mode {
+                    if target_q == query_index {
+                        use dreggference_wire::col_dispute::dispute58::{addq58, subq58};
+                        match *fmode {
+                            BsgsFaultMode::SingleCell { dr, col, delta } => {
+                                let idx = (dr % resp.active_rows) * resp.n_cols + (col % resp.n_cols);
+                                resp.b_star[idx] = addq58(resp.b_star[idx], delta % Q_STREAM);
+                            }
+                            BsgsFaultMode::CrossRowCancel { dr1, dr2, col, delta } => {
+                                let c = col % resp.n_cols;
+                                let idx1 = (dr1 % resp.active_rows) * resp.n_cols + c;
+                                let idx2 = (dr2 % resp.active_rows) * resp.n_cols + c;
+                                let d = delta % Q_STREAM;
+                                resp.b_star[idx1] = addq58(resp.b_star[idx1], d);
+                                resp.b_star[idx2] = subq58(resp.b_star[idx2], d);
+                            }
+                        }
+                    }
+                }
+
+                let y_root = dreggference_wire::col_dispute::dispute58::host::build_y58_tree(&y_mod_q)
+                    .map(|t| t.root())
+                    .unwrap_or([0u8; 32]);
+                let b_star_root = resp
+                    .dispute58_b_star_root()
+                    .ok_or_else(|| engine_err("non-canonical BSGS b* root"))?;
+                let query_root = query
+                    .dispute58_query_root()
+                    .ok_or_else(|| engine_err("non-canonical BSGS query root"))?;
+                let ksk_root = ep
+                    .session
+                    .ksk()
+                    .dispute58_ksk_root()
+                    .ok_or_else(|| engine_err("non-canonical BSGS ksk root"))?;
+
+                // Optional signed receipt verification BEFORE decryption and PayWord tick release.
+                let verified_receipt = if let Some(ref mut hook) = self.dispute {
+                    let matrix_idx = hook.recorder.matrix_idx_for(&weight.name);
+                    let seq = hook.recorder.next_seq;
+                    hook.recorder.next_seq = hook.recorder.next_seq.saturating_add(1);
+                    let auth = SignedStreamQueryAuth::sign_roots(
+                        hook.recorder.cfg.channel,
+                        seq,
+                        query_root,
+                        ksk_root,
+                        hook.recorder.cfg.current_slot,
+                        hook.recorder.cfg.fee_per_query,
+                        &hook.recorder.cfg.client_sk,
+                    );
+                    let packed_m_rows = encode_packed_m_rows(
+                        resp.active_rows as u32,
+                        Some(CaseASubringShift {
+                            ring_n: self.bsgs_config.n,
+                            d_feat: self.bsgs_config.d_feat,
+                            slice_offset: resp.row_offset,
+                        }),
+                    )
+                    .ok_or_else(|| engine_err("invalid BSGS shift geometry for StreamReceipt"))?;
+                    let receipt = dreggference_wire::receipt::StreamReceipt {
+                        tab: hook.recorder.cfg.channel,
+                        model_id: hook.recorder.cfg.model_id,
+                        matrix_idx,
+                        seq,
+                        issued_slot: hook.recorder.cfg.current_slot,
+                        fee: hook.recorder.cfg.fee_per_query,
+                        m_rows: packed_m_rows,
+                        query_root,
+                        ksk_root,
+                        y_root,
+                        b_star_root,
+                        worker: hook.worker_sk.verifying_key().to_bytes(),
+                    };
+                    let signed =
+                        SignedStreamReceipt::sign_with(receipt, &hook.worker_sk, &hook.receipt_pq);
+                    let env = crate::verified_receipt::BsgsVerifiableResponse {
+                        response: &resp,
+                        y_root,
+                    };
+                    let expected = VerifiedReceiptExpectation {
+                        expected_worker_pk: hook.worker_sk.verifying_key().to_bytes(),
+                        expected_model_id: hook.recorder.cfg.model_id,
+                        expected_matrix_idx: matrix_idx,
+                        expected_m_rows: packed_m_rows,
+                        non_zero_mldsa44_pin: hook
+                            .recorder
+                            .cfg
+                            .expected_mldsa44_pk_hash
+                            .unwrap_or_else(|| hook.receipt_pq.pk_hash()),
+                        max_slot_skew: hook.recorder.cfg.max_slot_skew,
+                    };
+                    let clock = SlotClock::manual(hook.recorder.cfg.current_slot);
+                    Some(
+                        VerifiedReceipt::verify(&signed, expected, &auth, &env, &clock)
+                            .map_err(|e| engine_err(e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+
+                self.stats.response_bytes += resp.wire_bytes();
+                let ksk_snapshot = ep.session.ksk().clone();
+
+                // Constant-time bitwise-OR 3-probe pre-decrypt sketch verification (`sk_reads == 0`
+                // on tamper, strictly BEFORE decryption and BEFORE PayWord tick release!).
+                let dec_res = {
+                    let mut sk_guard = prep
+                        .sketch
+                        .lock()
+                        .map_err(|_| engine_err("PreparedBsgsStreamLayer sketch mutex poisoned"))?;
+                    let res = crate::verified_receipt::sketch_verify_bsgs(
+                        &ep.session,
+                        pending,
+                        lp,
+                        &resp,
+                        y_root,
+                        &prep.mask,
+                        &sk_guard,
+                    );
+                    if res.is_err() {
+                        debug_assert!(sk_guard.is_retired());
+                        if let Ok(fresh) = prep.server.build_sketch(
+                            &prep.int_weight,
+                            &SeedSource::OsEntropy,
+                            BSGS_SKETCH_TAU,
+                        ) {
+                            *sk_guard = fresh;
+                        }
+                    }
+                    res
+                };
+
+                let delta = ep.session.sk_reads() - before_reads;
+                self.last_bsgs_exchange = Some((
+                    weight.name.clone(),
+                    query,
+                    ksk_snapshot,
+                    resp,
+                    y_mod_q,
+                ));
+
+                let (dec_chunk, sketch_pass) = match dec_res {
+                    Ok(v) => v,
+                    Err(reject) => {
+                        debug_assert_eq!(delta, 0, "BSGS pre-decrypt tamper must never read secret v");
+                        self.stats.rejected_queries += 1;
+                        self.stats.rejected_sk_reads += delta;
+                        if let Some(ref mut tab) = self.tab_session {
+                            tab.record_tamper_blocked();
+                            self.stats.tab_ticks_blocked += 1;
+                        }
+                        self.active_epoch = None;
+                        return Err(InferenceError::StreamRejected(reject));
+                    }
+                };
+
+                // Release PayWord tick ONLY AFTER both receipt and 3-probe BSGS sketch succeeded!
+                if let (Some(ref mut tab), Some(vr)) = (self.tab_session.as_mut(), verified_receipt) {
+                    tab.release_verified_tick(vr, sketch_pass)?;
+                    self.stats.tab_ticks_released += 1;
+                } else if self.tab_session.is_some() {
+                    return Err(engine_err(
+                        "BSGS PayWord tick release requires dispute recording (signed receipt binding)",
+                    ));
+                }
+
+                reads_delta += delta;
+                y_limbs[p_idx * out_limb_stride + r0 * weight.n
+                    ..p_idx * out_limb_stride + (r0 + active_rows) * weight.n]
+                    .copy_from_slice(&dec_chunk);
+                r0 += active_rows;
+            }
+        }
+
+        let y_int = recombine_balanced_radix_i128(&y_limbs, rows, weight.n, n_limbs, base);
+        let mut out = vec![0f32; rows * weight.n];
+        for r in 0..rows {
+            let asc = f64::from(qa.act_scales[r]);
+            for col in 0..weight.n {
+                out[r * weight.n + col] =
+                    (y_int[r * weight.n + col] as f64 * asc * f64::from(prep.int_weight.col_scale[col]))
+                        as f32;
+            }
+        }
+
+        self.stats.projections += 1;
+        self.stats.total_limbs += n_limbs;
+        self.stats.sk_reads += reads_delta;
+        self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
+    }
+
+    fn stats(&self) -> BonsaiProjStats {
+        self.stats
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Stapled Four-Russians Ternary Sumcheck + 1-Uniform VRF Inference (`--prove=stapled`)
+// -----------------------------------------------------------------------------------------------
+
+/// Shared pre-packed & `Standard128` `Akita`-committed weight map reused across HTTP requests
+/// (`2.4#1`: eliminates multi-GB weight re-packing and re-hashing on every HTTP request!).
+pub type SharedStapledWeightCache = Arc<
+    HashMap<
+        String,
+        (
+            Arc<bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary>,
+            bonsai_model::four_russians_sumcheck::WeightCommitment,
+        ),
+    >,
+>;
+
+/// Pre-pack and `Standard128` `Akita`-commit every `PTQ1_0` projection in `weights` ONCE at
+/// startup, returning `(shared_cache, pinned_model_commitment, expected_projection_count)`.
+/// Fails closed if any weight is not `PTQ1_0` (`F1.1d`).
+pub fn precommit_stapled_model_weights(
+    weights: &[&BonsaiPtq1Weight],
+) -> Result<(SharedStapledWeightCache, [u8; 32], usize), InferenceError> {
+    let mut map = HashMap::with_capacity(weights.len());
+    let mut entries: Vec<(&str, bonsai_model::four_russians_sumcheck::WeightCommitment)> =
+        Vec::with_capacity(weights.len());
+    for &w in weights {
+        if w.quant != BonsaiWeightQuant::Ptq1_0 {
+            return Err(engine_err(format!(
+                "stapled prover requires PTQ1_0 weights; '{}' has unsupported quant {:?}",
+                w.name, w.quant
+            )));
+        }
+        let packed = if let Some((arc, _)) = map.get(&w.name) {
+            Arc::clone(arc)
+        } else {
+            let p = bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary::from_ptq1_0_blocks(
+                w.n,
+                w.k,
+                &w.raw_blocks,
+            )
+            .map_err(|e| engine_err(format!("Four-Russians pack {}: {e}", w.name)))?;
+            let wc = p.commitment();
+            let arc = Arc::new(p);
+            map.insert(w.name.clone(), (Arc::clone(&arc), wc));
+            arc
+        };
+        let wc = packed.commitment();
+        entries.push((w.name.as_str(), wc));
+    }
+    let commit = compute_stapled_model_commitment(&entries);
+    Ok((Arc::new(map), commit, entries.len()))
+}
+
+/// Recorded witness + proof for one linear projection executed under [`StapledBonsaiBackend`].
+pub struct StapledRecordedProjection {
+    pub layer_name: String,
+    pub weight: Arc<bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary>,
+    pub weight_commit: bonsai_model::four_russians_sumcheck::WeightCommitment,
+    pub x_fp: Vec<bonsai_model::four_russians_sumcheck::Fp>,
+    pub y_fp: Vec<bonsai_model::four_russians_sumcheck::Fp>,
+    pub t_tok: usize,
+    pub proof: bonsai_model::four_russians_sumcheck::FourRussiansMatMulProof,
+}
+
+/// Projection-backend wrapper that executes any underlying [`BonsaiProjectionBackend`] while
+/// producing chained Method-of-Four-Russians (`Fp61` / `B61Ext5`) + `Standard128` `Akita` PCS
+/// proofs for every `PTQ1_0` linear projection (including `lm_head`!), returning the exact
+/// `f16`-scaled proved outputs (never an uncompared side-car) and stapling a non-manipulable
+/// 1-uniform VRF inverse-CDF proof into a canonical [`StapledInferenceBundle`] (`b"DRGSTPL1"`).
+pub struct StapledBonsaiBackend<B: BonsaiProjectionBackend> {
+    pub inner: B,
+    pub model_name: String,
+    pub act_bits: u8,
+    pub domain: Vec<u8>,
+    pub max_projections: Option<usize>,
+    shared_cache: Option<SharedStapledWeightCache>,
+    packed_cache: HashMap<
+        String,
+        (
+            Arc<bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary>,
+            bonsai_model::four_russians_sumcheck::WeightCommitment,
+        ),
+    >,
+    pending_records: Vec<StapledRecordedProjection>,
+    pending_links: Vec<StapledLayerLink>,
+    step_index: u64,
+    prompt_digest: [u8; 32],
+    step_chain_digest: [u8; 32],
+    temperature_q16: u32,
+    expected_projection_count: u32,
+    last_logit_scale_f32_bits: u32,
+    transcript: Option<bonsai_model::four_russians_sumcheck::FourRussiansTranscript>,
+    pinned_model_commitment: [u8; 32],
+    /// Omit every projection's `PTQ1_0` group-scale table from emitted bundles (default). The
+    /// verifier resolves them from its own weights by `scale_commit`; shipping them costs
+    /// `rows * cols / 128` scalars per projection per token.
+    pub elide_scale_tables: bool,
+}
+
+impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
+    pub fn new(
+        inner: B,
+        model_name: impl Into<String>,
+        act_bits: u8,
+        max_projections: Option<usize>,
+    ) -> Self {
+        Self {
+            inner,
+            model_name: model_name.into(),
+            act_bits,
+            domain: STAPLED_BUNDLE_DOMAIN.to_vec(),
+            max_projections,
+            shared_cache: None,
+            packed_cache: HashMap::new(),
+            pending_records: Vec::new(),
+            pending_links: Vec::new(),
+            step_index: 0,
+            prompt_digest: [0u8; 32],
+            step_chain_digest: [0u8; 32],
+            temperature_q16: 65_536,
+            expected_projection_count: 0,
+            last_logit_scale_f32_bits: 0,
+            transcript: None,
+            pinned_model_commitment: [0u8; 32],
+            elide_scale_tables: true,
+        }
+    }
+
+    /// Construct a [`StapledBonsaiBackend`] borrowing a startup-cached [`SharedStapledWeightCache`]
+    /// (`0` weight re-packing and `0` `Akita` re-committing per HTTP request!).
+    pub fn with_shared_cache(
+        inner: B,
+        model_name: impl Into<String>,
+        act_bits: u8,
+        max_projections: Option<usize>,
+        shared_cache: SharedStapledWeightCache,
+        pinned_model_commitment: [u8; 32],
+    ) -> Self {
+        let mut s = Self::new(inner, model_name, act_bits, max_projections);
+        s.shared_cache = Some(shared_cache);
+        s.pinned_model_commitment = pinned_model_commitment;
+        s
+    }
+
+    /// Precompute static `Standard128` `Akita` `WeightCommitment`s for all `PTQ1_0` projections in
+    /// `weights` (in exact execution order). Fails closed if any weight is non-`PTQ1_0` (`F1.1d`).
+    pub fn precommit_weights(
+        &mut self,
+        weights: &[&BonsaiPtq1Weight],
+    ) -> Result<[u8; 32], InferenceError> {
+        let limit = self.max_projections.unwrap_or(weights.len());
+        let mut entries: Vec<(&str, bonsai_model::four_russians_sumcheck::WeightCommitment)> =
+            Vec::new();
+        for &w in weights {
+            if entries.len() >= limit {
+                break;
+            }
+            if w.quant != BonsaiWeightQuant::Ptq1_0 {
+                return Err(engine_err(format!(
+                    "stapled prover requires PTQ1_0 weights; '{}' has unsupported quant {:?}",
+                    w.name, w.quant
+                )));
+            }
+            let (_, wc) = self.get_or_pack_weight(w)?;
+            entries.push((w.name.as_str(), wc));
+        }
+        let commit = compute_stapled_model_commitment(&entries);
+        self.pinned_model_commitment = commit;
+        Ok(commit)
+    }
+
+    fn get_or_pack_weight(
+        &mut self,
+        w: &BonsaiPtq1Weight,
+    ) -> Result<
+        (
+            Arc<bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary>,
+            bonsai_model::four_russians_sumcheck::WeightCommitment,
+        ),
+        InferenceError,
+    > {
+        if let Some(ref shared) = self.shared_cache {
+            if let Some(entry) = shared.get(&w.name) {
+                return Ok((Arc::clone(&entry.0), entry.1));
+            }
+        }
+        if let Some(entry) = self.packed_cache.get(&w.name) {
+            return Ok((Arc::clone(&entry.0), entry.1));
+        }
+        let packed = bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary::from_ptq1_0_blocks(
+            w.n,
+            w.k,
+            &w.raw_blocks,
+        )
+        .map_err(|e| engine_err(format!("Four-Russians pack {}: {e}", w.name)))?;
+        let wc = packed.commitment();
+        let arc = Arc::new(packed);
+        self.packed_cache.insert(w.name.clone(), (Arc::clone(&arc), wc));
+        Ok((arc, wc))
+    }
+
+    /// Begin recording a fresh stapled token step bound to all bundle header fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_stapled_step(
+        &mut self,
+        model_commitment: [u8; 32],
+        chain: &StapledStepChain,
+        step_index: u64,
+        temperature_q16: u32,
+        expected_projection_count: u32,
+        ziv_cert: Option<&ZivFreivaldsRoundingCert>,
+    ) {
+        let prompt_digest = chain.prompt_digest();
+        let step_chain_digest = chain.digest();
+        self.pinned_model_commitment = model_commitment;
+        self.prompt_digest = prompt_digest;
+        self.step_chain_digest = step_chain_digest;
+        self.step_index = step_index;
+        self.temperature_q16 = temperature_q16;
+        self.expected_projection_count = expected_projection_count;
+        self.last_logit_scale_f32_bits = 0;
+        self.pending_records.clear();
+        self.pending_links.clear();
+        let mut tr = bonsai_model::four_russians_sumcheck::FourRussiansTranscript::new(&self.domain);
+        absorb_stapled_bundle_header(
+            &mut tr,
+            &model_commitment,
+            &prompt_digest,
+            &step_chain_digest,
+            step_index,
+            temperature_q16,
+            expected_projection_count,
+            ziv_cert,
+        );
+        self.transcript = Some(tr);
+    }
+
+    /// Finish the recorded step: derive logits from the final projection's `y_vec` and
+    /// `last_logit_scale_f32_bits`, build `ProbMerkleSumTree`, sample `selected_token` by the
+    /// 1-uniform VRF inverse-CDF under [`stapled_vrf_binding_digest`], and emit the
+    /// [`StapledInferenceBundle`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_stapled_bundle(
+        &mut self,
+        temperature_q16: u32,
+        client_nonce: [u8; 32],
+        server_commit: bonsai_model::four_russians_sumcheck::VrfServerCommitment,
+        server_nonce: [u8; 32],
+        ziv_cert: Option<ZivFreivaldsRoundingCert>,
+    ) -> Result<(StapledInferenceBundle, Vec<StapledRecordedProjection>, Vec<f32>, [u8; 32], u64), InferenceError> {
+        let _tr = self
+            .transcript
+            .take()
+            .ok_or_else(|| engine_err("finalize_stapled_bundle called without begin_stapled_step"))?;
+        if self.pending_records.is_empty() {
+            return Err(engine_err("no ternary projections recorded for stapled bundle"));
+        }
+        let logit_scale_bits = self.last_logit_scale_f32_bits;
+        let binding = stapled_vrf_binding_digest(
+            &self.pinned_model_commitment,
+            &self.step_chain_digest,
+            temperature_q16,
+        );
+
+        let final_proof = &self.pending_records.last().unwrap().proof;
+        let derived_logits = derive_logits_from_final_projection(final_proof, logit_scale_bits)
+            .map_err(|e| engine_err(e.to_string()))?;
+        let probs = quantize_logits_to_vrf_probs(&derived_logits, temperature_q16).map_err(engine_err)?;
+        let tree = bonsai_model::four_russians_sumcheck::ProbMerkleSumTree::build(&probs)
+            .map_err(|e| engine_err(format!("ProbMerkleSumTree::build: {e}")))?;
+        let vrf_sample = bonsai_model::four_russians_sumcheck::prove_vrf_inverse_cdf(
+            &tree,
+            client_nonce,
+            server_commit,
+            server_nonce,
+            binding,
+            self.step_index,
+        )
+        .map_err(|e| engine_err(format!("prove_vrf_inverse_cdf: {e}")))?;
+
+        let records = std::mem::take(&mut self.pending_records);
+        let layer_links = std::mem::take(&mut self.pending_links);
+        let projections: Vec<StapledProjectionRecord> = records
+            .iter()
+            .map(|r| {
+                let mut proof = r.proof.clone();
+                if self.elide_scale_tables {
+                    proof.elide_scale_table();
+                }
+                StapledProjectionRecord {
+                    layer_name: r.layer_name.clone(),
+                    proof,
+                }
+            })
+            .collect();
+        let pairs: Vec<(&str, bonsai_model::four_russians_sumcheck::WeightCommitment)> = projections
+            .iter()
+            .map(|r| (r.layer_name.as_str(), r.proof.weight_commit))
+            .collect();
+        let actual_commit = compute_stapled_model_commitment(&pairs);
+        if actual_commit != self.pinned_model_commitment {
+            return Err(engine_err(
+                "executed projection sequence differs from pre-committed stapled model_commitment",
+            ));
+        }
+        let bundle = StapledInferenceBundle {
+            version: STAPLED_BUNDLE_VERSION,
+            model_name: self.model_name.clone(),
+            model_commitment: self.pinned_model_commitment,
+            domain: self.domain.clone(),
+            step_index: self.step_index,
+            prompt_digest: self.prompt_digest,
+            step_chain_digest: self.step_chain_digest,
+            temperature_q16,
+            logit_scale_f32_bits: logit_scale_bits,
+            expected_projection_count: projections.len() as u32,
+            selected_token: vrf_sample.token_id as u32,
+            projections,
+            layer_links,
+            vrf_sample,
+            ziv_cert,
+        };
+        Ok((bundle, records, derived_logits, tree.root(), tree.total_mass()))
+    }
+}
+
+impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBackend<B> {
+    fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        self.inner.prepare_weight(weight)?;
+        if weight.quant != BonsaiWeightQuant::Ptq1_0 {
+            return Err(engine_err(format!(
+                "stapled prover requires PTQ1_0 weights; '{}' has unsupported quant {:?}",
+                weight.name, weight.quant
+            )));
+        }
+        let _ = self.get_or_pack_weight(weight)?;
+        Ok(())
+    }
+
+    fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
+        self.inner.begin_step(rows)
+    }
+
+    fn begin_step_for_weights(
+        &mut self,
+        weights: &[&BonsaiPtq1Weight],
+        rows: usize,
+    ) -> Result<(), InferenceError> {
+        self.inner.begin_step_for_weights(weights, rows)
+    }
+
+    fn project_rotated(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let inner_out = self.inner.project_rotated(weight, x_rot, rows)?;
+        let active_transcript = self.transcript.is_some();
+        if active_transcript && weight.quant != BonsaiWeightQuant::Ptq1_0 {
+            return Err(engine_err(format!(
+                "stapled prover refuses unproven non-PTQ1_0 projection '{}' ({:?})",
+                weight.name, weight.quant
+            )));
+        }
+        let should_prove = active_transcript
+            && self
+                .max_projections
+                .map_or(true, |lim| self.pending_records.len() < lim);
+        if should_prove {
+            let (packed_w, wc) = self.get_or_pack_weight(weight)?;
+            let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.act_bits)?;
+            let x_i64: Vec<i64> = qa.data.iter().map(|&v| i64::from(v)).collect();
+            let y_i128 = packed_w.cleartext_gemm_i128(&x_i64, rows);
+            let x_fp: Vec<bonsai_model::four_russians_sumcheck::Fp> = x_i64
+                .iter()
+                .map(|&v| bonsai_model::four_russians_sumcheck::fp_from_i64(v))
+                .collect();
+            let y_fp: Vec<bonsai_model::four_russians_sumcheck::Fp> = y_i128
+                .iter()
+                .map(|&v| bonsai_model::four_russians_sumcheck::fp_from_i128(v))
+                .collect();
+
+            // The forward pass continues from the proved output, never from `inner_out`.
+            let (proved_out, last_row_scale_bits) = stapled_dequantize_proved_output(
+                &y_i128,
+                &qa.act_scales,
+                rows,
+                weight.n,
+                packed_w.has_group_scales(),
+            );
+            if inner_out.len() != proved_out.len() || inner_out.iter().any(|v| !v.is_finite()) {
+                return Err(engine_err(format!(
+                    "inner backend projection '{}' shape/finiteness diverged from proved PTQ1_0 output",
+                    weight.name
+                )));
+            }
+            self.last_logit_scale_f32_bits = last_row_scale_bits;
+
+            let x_commit = bonsai_model::four_russians_sumcheck::commit_fp_matrix(
+                bonsai_model::four_russians_sumcheck::ACTIVATION_COMMIT_DOMAIN,
+                rows,
+                weight.k,
+                &x_fp,
+            );
+            let tr = self.transcript.as_mut().expect("active stapled transcript");
+            if let Some(prev) = self.pending_records.last() {
+                let link = if prev.proof.y_commit == x_commit {
+                    StapledLayerLink::DirectChain
+                } else {
+                    StapledLayerLink::UnprovedTransition {
+                        prev_y_commit: prev.proof.y_commit,
+                        next_x_commit: x_commit,
+                    }
+                };
+                absorb_stapled_layer_link(tr, &link);
+                self.pending_links.push(link);
+            }
+            tr.absorb_bytes(b"layer_name", weight.name.as_bytes());
+            let proof = bonsai_model::four_russians_sumcheck::prove_matmul_sumcheck(
+                tr, &packed_w, wc, &x_fp, &y_fp, rows,
+            )
+            .map_err(|e| engine_err(format!("Four-Russians sumcheck prove {}: {e}", weight.name)))?;
+            self.pending_records.push(StapledRecordedProjection {
+                layer_name: weight.name.clone(),
+                weight: packed_w,
+                weight_commit: wc,
+                x_fp,
+                y_fp,
+                t_tok: rows,
+                proof,
+            });
+            return Ok(proved_out);
+        }
+        Ok(inner_out)
+    }
+
+    fn stats(&self) -> BonsaiProjStats {
+        self.inner.stats()
+    }
+}
+
+/// Complete output of one end-to-end `--prove=stapled` Bonsai forward + VRF sampling pass.
+pub struct StapledInferencePassOutput {
+    pub bundle: StapledInferenceBundle,
+    pub records: Vec<StapledRecordedProjection>,
+    pub logits: Vec<f32>,
+    pub prob_root: [u8; 32],
+    pub total_mass: u64,
+}
+
+/// Run a real portable (`forward_tokens_verifiable`, zero host `libm`) forward pass of `model`
+/// (including `lm_head`!) through `backend` under `--prove=stapled`, proving every `PTQ1_0` linear
+/// projection via hoisted-LUT Four-Russians sumcheck + `Standard128` `Akita` PCS and stapling the
+/// 1-uniform VRF inverse-CDF sample into a canonical `b"DRGSTPL1"` bundle.
+///
+/// `token_ids` are the tokens this step consumes (the whole prompt at step 0, then the previous
+/// selected token) and `chain` is the step chain BEFORE this step; the caller advances it with
+/// the returned `selected_token`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_stapled_bonsai_pass<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut StapledBonsaiBackend<B>,
+    state: &mut BonsaiModelState,
+    token_ids: &[u32],
+    chain: &StapledStepChain,
+    temperature_q16: u32,
+    client_nonce: [u8; 32],
+    server_commit: bonsai_model::four_russians_sumcheck::VrfServerCommitment,
+    server_nonce: [u8; 32],
+    step_index: u64,
+    ziv_cert: Option<ZivFreivaldsRoundingCert>,
+) -> Result<StapledInferencePassOutput, InferenceError> {
+    if token_ids.is_empty() {
+        return Err(engine_err("run_stapled_bonsai_pass requires at least 1 input token"));
+    }
+    let all_weights = model.worker_weights(false, true);
+    let expected_proj_count = backend
+        .max_projections
+        .map_or(all_weights.len(), |lim| lim.min(all_weights.len())) as u32;
+    let model_commit = if backend.shared_cache.is_some()
+        && backend.pinned_model_commitment != [0u8; 32]
+        && backend.max_projections.is_none()
+    {
+        backend.pinned_model_commitment
+    } else {
+        backend.precommit_weights(&all_weights)?
+    };
+    backend.begin_stapled_step(
+        model_commit,
+        chain,
+        step_index,
+        temperature_q16,
+        expected_proj_count,
+        ziv_cert.as_ref(),
+    );
+    let (_last_hidden, _fwd_logits, _act_digest, _logit_digest) = forward_tokens_verifiable(
+        model,
+        backend,
+        state,
+        token_ids,
+        VerifiableTokenMode::ChunkBuf,
+        true, // Stream `lm_head` through `StapledBonsaiBackend` so final logits are cryptographically proved!
+        None,
+    )?;
+    let (bundle, records, logits, prob_root, total_mass) = backend.finalize_stapled_bundle(
+        temperature_q16,
+        client_nonce,
+        server_commit,
+        server_nonce,
+        ziv_cert,
+    )?;
+    Ok(StapledInferencePassOutput {
+        bundle,
+        records,
+        logits,
+        prob_root,
+        total_mass,
+    })
+}
+
+/// Dequantise a proved projection output exactly as [`StapledBonsaiBackend`] hands it to the
+/// rest of the forward pass, and return the `f32` bits of the last row's output scale (the
+/// final projection's value is the bundle's `logit_scale`). Shared by the prover and
+/// [`StapledReplayVerifier`] so the two cannot drift.
+fn stapled_dequantize_proved_output(
+    y_i128: &[i128],
+    act_scales: &[f32],
+    rows: usize,
+    n: usize,
+    group_scaled: bool,
+) -> (Vec<f32>, u32) {
+    let inv_shift = if group_scaled {
+        bonsai_model::four_russians_sumcheck::PTQ1_0_SCALE_INV_SHIFT_F64
+    } else {
+        1.0
+    };
+    let mut out = Vec::with_capacity(rows * n);
+    for r in 0..rows {
+        let row_scale = f64::from(act_scales[r]) * inv_shift;
+        for j in 0..n {
+            out.push(((y_i128[r * n + j] as f64) * row_scale) as f32);
+        }
+    }
+    let last_row_scale = ((f64::from(act_scales[rows - 1]).max(1e-12)) * inv_shift) as f32;
+    (out, last_row_scale.to_bits())
+}
+
+/// A model's stapled-proof commitments, computed by the verifier from its own copy of the
+/// weights (never taken from the worker): the projection `model_commitment`, the projection
+/// count, and every `PTQ1_0` group-scale table keyed by `scale_commit`, so bundles may omit
+/// them.
+pub struct StapledReplayModel<'m> {
+    model: &'m BonsaiGgufModel,
+    model_commitment: [u8; 32],
+    projection_count: usize,
+    scale_tables: bonsai_model::four_russians_sumcheck::ScaleTables,
+}
+
+impl<'m> StapledReplayModel<'m> {
+    /// Pack and commit every projection of `model` (expensive; do it once per model).
+    pub fn commit(model: &'m BonsaiGgufModel) -> Result<Self, InferenceError> {
+        let weights = model.worker_weights(false, true);
+        let (cache, model_commitment, projection_count) = precommit_stapled_model_weights(&weights)?;
+        Ok(Self::from_precommitted(model, &cache, model_commitment, projection_count))
+    }
+
+    /// Reuse a cache this party built itself with [`precommit_stapled_model_weights`].
+    pub fn from_precommitted(
+        model: &'m BonsaiGgufModel,
+        cache: &SharedStapledWeightCache,
+        model_commitment: [u8; 32],
+        projection_count: usize,
+    ) -> Self {
+        let mut scale_tables = bonsai_model::four_russians_sumcheck::ScaleTables::new();
+        for (packed, _) in cache.values() {
+            scale_tables.insert_from_packed(packed);
+        }
+        Self {
+            model,
+            model_commitment,
+            projection_count,
+            scale_tables,
+        }
+    }
+
+    pub fn model_commitment(&self) -> [u8; 32] {
+        self.model_commitment
+    }
+
+    pub fn projection_count(&self) -> usize {
+        self.projection_count
+    }
+
+    pub fn scale_tables(&self) -> &bonsai_model::four_russians_sumcheck::ScaleTables {
+        &self.scale_tables
+    }
+}
+
+/// Feeds a bundle's proved projection outputs into the portable forward pass in place of
+/// matmuls, after checking that each proved input is exactly the activation the replay derived.
+struct StapledReplayBackend<'b> {
+    records: &'b [StapledProjectionRecord],
+    act_bits: u8,
+    next: usize,
+    last_logit_scale_bits: u32,
+}
+
+impl BonsaiProjectionBackend for StapledReplayBackend<'_> {
+    fn prepare_weight(&mut self, _weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    fn project_rotated(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        use bonsai_model::four_russians_sumcheck::{fp_from_i64, fp_to_centered_i64};
+        let idx = self.next;
+        let rec = self.records.get(idx).ok_or_else(|| {
+            engine_err(format!(
+                "model executes projection {idx} ('{}') but the bundle proves only {}",
+                weight.name,
+                self.records.len()
+            ))
+        })?;
+        let p = &rec.proof;
+        if rec.layer_name != weight.name || p.t_tok != rows || p.cols != weight.k || p.rows != weight.n {
+            return Err(engine_err(format!(
+                "projection {idx}: bundle proves '{}' ({}x{}x{}), model executes '{}' ({rows}x{}x{})",
+                rec.layer_name, p.t_tok, p.rows, p.cols, weight.name, weight.n, weight.k
+            )));
+        }
+        let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.act_bits)?;
+        let same_input = p.x_vec.len() == qa.data.len()
+            && p.x_vec
+                .iter()
+                .zip(qa.data.iter())
+                .all(|(&proved, &replayed)| proved == fp_from_i64(i64::from(replayed)));
+        if !same_input {
+            return Err(engine_err(format!(
+                "projection {idx} ('{}'): proved input is not the activation the model computes",
+                weight.name
+            )));
+        }
+        let y_i128: Vec<i128> = p.y_vec.iter().map(|&v| i128::from(fp_to_centered_i64(v))).collect();
+        let (out, scale_bits) = stapled_dequantize_proved_output(
+            &y_i128,
+            &qa.act_scales,
+            rows,
+            weight.n,
+            p.weight_opening.scale_opening.is_some(),
+        );
+        self.next += 1;
+        self.last_logit_scale_bits = scale_bits;
+        Ok(out)
+    }
+
+    fn stats(&self) -> BonsaiProjStats {
+        BonsaiProjStats::default()
+    }
+}
+
+/// Whole-pass verifier for a stapled generation ([`TransitionRegime::VerifiedReplay`]).
+///
+/// The bundle proves each projection `y = W x`. This verifier closes everything between them:
+/// it runs the model's portable forward pass itself (embedding lookup from the prompt tokens,
+/// norms, activations, attention, recurrent state, residual adds, re-quantisation), takes each
+/// projection's output from the bundle, and requires each projection's proved input to equal the
+/// activation it derived. It recomputes `logit_scale` from its own final activation scale and
+/// carries the KV/recurrent state and the step chain across steps, so step `k` is bound to the
+/// prompt and every earlier sampled token.
+///
+/// It needs the model's non-projection tensors (and computes the projection commitments from its
+/// own weights); it is not a thin client. After a failed step the forward state is unusable and
+/// every later call fails.
+pub struct StapledReplayVerifier<'a> {
+    committed: &'a StapledReplayModel<'a>,
+    act_bits: u8,
+    state: BonsaiModelState,
+    chain: StapledStepChain,
+    pending_input: Vec<u32>,
+    poisoned: bool,
+}
+
+impl<'a> StapledReplayVerifier<'a> {
+    /// Start a generation. `prompt_tokens` are the tokens step 0 consumes; `prompt_digest` is the
+    /// digest both sides bind into the step chain (token ids for the CLI, the chat messages over
+    /// HTTP).
+    pub fn new(
+        committed: &'a StapledReplayModel<'a>,
+        run_cfg: &BonsaiRunConfig,
+        prompt_tokens: &[u32],
+        prompt_digest: [u8; 32],
+    ) -> Result<Self, InferenceError> {
+        if prompt_tokens.is_empty() {
+            return Err(engine_err("stapled replay needs at least 1 prompt token"));
+        }
+        Ok(Self {
+            committed,
+            act_bits: run_cfg.act_bits,
+            state: BonsaiModelState::new_for_model(
+                committed.model,
+                run_cfg.try_chunk_buf_config()?,
+            ),
+            chain: StapledStepChain::new(prompt_digest),
+            pending_input: prompt_tokens.to_vec(),
+            poisoned: false,
+        })
+    }
+
+    /// Chain state the next bundle must carry.
+    pub fn chain(&self) -> &StapledStepChain {
+        &self.chain
+    }
+
+    /// Verify the next step's bundle: the projections-only checks, then the replay.
+    pub fn verify_next_step(
+        &mut self,
+        bundle: &StapledInferenceBundle,
+        client_nonce: [u8; 32],
+        server_commit: bonsai_model::four_russians_sumcheck::VrfServerCommitment,
+        step_index: u64,
+        temperature_q16: u32,
+    ) -> Result<StapledVerdict, StapledBundleError> {
+        if self.poisoned {
+            return Err(StapledBundleError::ReplayMismatch(
+                "an earlier step failed replay; the forward state is no longer usable".into(),
+            ));
+        }
+        let exp = StapledExpectations {
+            model_commitment: self.committed.model_commitment,
+            client_nonce,
+            server_commit,
+            step_index,
+            temperature_q16,
+            chain: self.chain,
+            projection_count: Some(self.committed.projection_count),
+        };
+        let verdict = verify_stapled_spot_check(bundle, &exp, Some(&self.committed.scale_tables))?;
+
+        // The replay mutates the KV/recurrent state; only a complete match clears this.
+        self.poisoned = true;
+        let mut replay = StapledReplayBackend {
+            records: &bundle.projections,
+            act_bits: self.act_bits,
+            next: 0,
+            last_logit_scale_bits: 0,
+        };
+        forward_tokens_verifiable(
+            self.committed.model,
+            &mut replay,
+            &mut self.state,
+            &self.pending_input,
+            VerifiableTokenMode::ChunkBuf,
+            true,
+            None,
+        )
+        .map_err(|e| StapledBundleError::ReplayMismatch(e.to_string()))?;
+        if replay.next != bundle.projections.len() {
+            return Err(StapledBundleError::ReplayMismatch(format!(
+                "bundle proves {} projections, the model executed {}",
+                bundle.projections.len(),
+                replay.next
+            )));
+        }
+        if replay.last_logit_scale_bits != bundle.logit_scale_f32_bits {
+            return Err(StapledBundleError::LogitScaleMismatch {
+                declared: bundle.logit_scale_f32_bits,
+                replayed: replay.last_logit_scale_bits,
+            });
+        }
+        self.poisoned = false;
+        self.chain.advance(step_index, bundle.selected_token);
+        self.pending_input = vec![bundle.selected_token];
+        Ok(verdict.into_verified_replay())
+    }
 }
 
 /// First-class `Dispute58`-backed confidential `StreamReinsPIRe` backend for `BonsaiEngine`.
@@ -8562,10 +10382,8 @@ fn run_fused_projection<B: BonsaiProjectionBackend, const P: usize>(
     fused.split_rows(&y, rows)
 }
 
-/// The gated GDN readout in the head order `ssm_out` is stored in. The mixer computes value heads
-/// tiled (`r * key_heads + kh`, pairing value head `h` with key head `h % key_heads`); a file with
-/// `prism.hadamard.gdn_v_grouped` keeps `ssm_out` grouped by key head (`kh * ratio + r`), which
-/// differs once a key head serves several value heads (`ratio = 3` on 27B, `1` on 2B).
+/// The gated GDN readout in the head order `ssm_out` is stored in, delegating to canonical
+/// [`bonsai_model::model::reorder_gdn_v_for_ssm_out`] (with zero-copy move when ungrouped).
 fn gdn_out_activation(
     model: &BonsaiGgufModel,
     gated: Vec<f32>,
@@ -8574,24 +10392,10 @@ fn gdn_out_activation(
     value_heads: usize,
     head_dim: usize,
 ) -> Vec<f32> {
-    let ratio = value_heads / key_heads.max(1);
-    if !model.hadamard.gdn_v_grouped || ratio <= 1 {
+    if !model.hadamard.gdn_v_grouped || value_heads / key_heads.max(1) <= 1 {
         return gated;
     }
-    let mut grouped = vec![0f32; gated.len()];
-    for (src_row, dst_row) in gated
-        .chunks_exact(value_heads * head_dim)
-        .zip(grouped.chunks_exact_mut(value_heads * head_dim))
-        .take(rows)
-    {
-        for kh in 0..key_heads {
-            for r in 0..ratio {
-                let (src, dst) = ((r * key_heads + kh) * head_dim, (kh * ratio + r) * head_dim);
-                dst_row[dst..dst + head_dim].copy_from_slice(&src_row[src..src + head_dim]);
-            }
-        }
-    }
-    grouped
+    bonsai_model::model::reorder_gdn_v_for_ssm_out(&gated, rows, key_heads, value_heads, head_dim, true)
 }
 
 /// Evaluate an unrotated F32 linear layer `x * W^T` where `W` is row-major `[out_dim, in_dim]`.
@@ -8624,11 +10428,14 @@ fn f32_linear_rows(
     Ok(out)
 }
 
-/// Run one full-GQA attention mixer + KV cache update (shared by trunk attention layers and `blk.64` MTP).
+/// Run one full-GQA attention mixer (`SoftmaxGqa` or `Algebraic3` `BpMaxP4`) + KV cache update
+/// (shared by trunk attention layers and `blk.64` MTP).
+#[allow(clippy::too_many_arguments)]
 fn run_full_attention_mixer_mode<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
     attn: &BonsaiAttnWeights,
+    mixer_mode: MixerMode,
     kv: &mut BonsaiAttnLayerState,
     xn1: &[f32],
     rows: usize,
@@ -8655,8 +10462,12 @@ fn run_full_attention_mixer_mode<B: BonsaiProjectionBackend>(
         }
     }
 
-    let mut q = rmsnorm_rows(&q_raw, &attn.attn_q_norm, rows * nh, ahd, cfg.rms_norm_eps)?;
-    let mut k = rmsnorm_rows(&k_raw, &attn.attn_k_norm, rows * nkv, ahd, cfg.rms_norm_eps)?;
+    let qk_norm_mode = match mixer_mode {
+        MixerMode::BpMaxP4 { .. } => NormMode::IdentityScale,
+        _ => NormMode::RmsNorm,
+    };
+    let mut q = norm_rows_mode(&q_raw, &attn.attn_q_norm, rows * nh, ahd, cfg.rms_norm_eps, qk_norm_mode)?;
+    let mut k = norm_rows_mode(&k_raw, &attn.attn_k_norm, rows * nkv, ahd, cfg.rms_norm_eps, qk_norm_mode)?;
     apply_partial_rope_mode(&mut q, rows, nh, ahd, cfg.rotary_dim, cfg.rope_theta, pos0, math)?;
     apply_partial_rope_mode(&mut k, rows, nkv, ahd, cfg.rotary_dim, cfg.rope_theta, pos0, math)?;
 
@@ -8666,7 +10477,7 @@ fn run_full_attention_mixer_mode<B: BonsaiProjectionBackend>(
     let total_len = kv.seq_len + rows;
     kv.seq_len = total_len;
 
-    // Causal GQA softmax attention with output gate `o * sigmoid(gate)`.
+    // Causal GQA attention (`SoftmaxGqa` or division-free `Algebraic3` `BpMaxP4`).
     let scale = 1.0 / (ahd as f64).sqrt();
     let mut gated = vec![0f32; rows * nh * ahd];
     let mut scores = Vec::with_capacity(total_len);
@@ -8688,24 +10499,44 @@ fn run_full_attention_mixer_mode<B: BonsaiProjectionBackend>(
                 scores.push(sc);
                 smax = smax.max(sc);
             }
-            let mut denom = 0f64;
-            for sc in &mut scores {
-                *sc = exp_f64_mode(*sc - smax, math);
-                denom += *sc;
-            }
-            let inv_d = 1.0 / denom;
             acc.fill(0.0);
-            for (s, &sc) in scores.iter().enumerate() {
-                let w = sc * inv_d;
-                let v_vec = &kv.v_cache[(s * nkv + kvh) * ahd..(s * nkv + kvh + 1) * ahd];
-                for d in 0..ahd {
-                    acc[d] += w * f64::from(v_vec[d]);
+            match mixer_mode {
+                MixerMode::BpMaxP4 { shift_c } => {
+                    let inv_rd = 1.0 / f64::from(attn.bpmax_rd.get(h).copied().unwrap_or(64.0)).max(1e-6);
+                    for (s, &sc) in scores.iter().enumerate() {
+                        let sq = (sc + shift_c) * (sc + shift_c);
+                        let w = (sq * sq) * inv_rd;
+                        let v_vec = &kv.v_cache[(s * nkv + kvh) * ahd..(s * nkv + kvh + 1) * ahd];
+                        for d in 0..ahd {
+                            acc[d] += w * f64::from(v_vec[d]);
+                        }
+                    }
+                    let g_vec = &gate[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
+                    let dst = &mut gated[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
+                    for d in 0..ahd {
+                        dst[d] = (acc[d] * (0.5 + 0.25 * f64::from(g_vec[d]))) as f32;
+                    }
                 }
-            }
-            let g_vec = &gate[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
-            let dst = &mut gated[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
-            for d in 0..ahd {
-                dst[d] = (acc[d] * sigmoid_f64_mode(f64::from(g_vec[d]), math)) as f32;
+                _ => {
+                    let mut denom = 0f64;
+                    for sc in &mut scores {
+                        *sc = exp_f64_mode(*sc - smax, math);
+                        denom += *sc;
+                    }
+                    let inv_d = 1.0 / denom;
+                    for (s, &sc) in scores.iter().enumerate() {
+                        let w = sc * inv_d;
+                        let v_vec = &kv.v_cache[(s * nkv + kvh) * ahd..(s * nkv + kvh + 1) * ahd];
+                        for d in 0..ahd {
+                            acc[d] += w * f64::from(v_vec[d]);
+                        }
+                    }
+                    let g_vec = &gate[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
+                    let dst = &mut gated[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
+                    for d in 0..ahd {
+                        dst[d] = (acc[d] * sigmoid_f64_mode(f64::from(g_vec[d]), math)) as f32;
+                    }
+                }
             }
         }
     }
@@ -8713,7 +10544,8 @@ fn run_full_attention_mixer_mode<B: BonsaiProjectionBackend>(
     run_projection(model, backend, &attn.attn_output, &gated, rows)
 }
 
-/// Evaluate residual add + post-attention RMSNorm + SwiGLU MLP + residual add for one layer.
+/// Evaluate residual add + post-attention norm (`RmsNorm`/`IdentityScale`/`Identity`) +
+/// `SwiGLU` or `BilinearGLU` MLP + residual add for one layer.
 fn run_layer_ffn_tail_mode<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
@@ -8730,13 +10562,20 @@ fn run_layer_ffn_tail_mode<B: BonsaiProjectionBackend>(
         h1[i] = x[i] + attn_out[i];
     }
 
-    let xn2 = rmsnorm_rows(&h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps)?;
+    let xn2 = norm_rows_mode(&h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps, lw.post_norm_mode)?;
     let [gt, up] = run_fused_projection(model, backend, &lw.ffn_gate_up, &xn2, rows)?;
-    let act: Vec<f32> = gt
-        .iter()
-        .zip(up.iter())
-        .map(|(&g, &u)| (silu_f64_mode(f64::from(g), math) * f64::from(u)) as f32)
-        .collect();
+    let act: Vec<f32> = match lw.ffn_mode {
+        FfnMode::BilinearGlu => gt
+            .iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| (f64::from(g) * f64::from(u)) as f32)
+            .collect(),
+        FfnMode::SwiGlu => gt
+            .iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| (silu_f64_mode(f64::from(g), math) * f64::from(u)) as f32)
+            .collect(),
+    };
     let dn = run_projection(model, backend, &lw.ffn_down, &act, rows)?;
     let mut h2 = vec![0f32; rows * d];
     for i in 0..rows * d {
@@ -8745,7 +10584,8 @@ fn run_layer_ffn_tail_mode<B: BonsaiProjectionBackend>(
     Ok(h2)
 }
 
-/// Single-source trunk layer executor (`GDN` or `FullAttn` + SwiGLU MLP) over `rows` tokens.
+/// Single-source trunk layer executor (`GDN` / `ChunkedPowerRetentionP2` or `SoftmaxGqa` / `BpMaxP4`
+/// + `SwiGLU` / `BilinearGLU` MLP) over `rows` tokens.
 ///
 /// When `spec_trace` is `Some(slot)`, records an exact division-free [`LayerSpecTrace`] and
 /// atomically rolls back this layer's own recurrent/KV state mutations (`accepted = 0`) if any
@@ -8765,7 +10605,7 @@ fn run_layer_mode<B: BonsaiProjectionBackend>(
 ) -> Result<Vec<f32>, InferenceError> {
     let cfg = &model.config;
     let d = cfg.hidden_size;
-    let xn1 = rmsnorm_rows(x, &lw.attn_norm, rows, d, cfg.rms_norm_eps)?;
+    let xn1 = norm_rows_mode(x, &lw.attn_norm, rows, d, cfg.rms_norm_eps, lw.attn_norm_mode)?;
 
     match (&lw.mixer, st) {
         (BonsaiMixerWeights::Gdn(gdn), BonsaiLayerState::Gdn(gst)) => {
@@ -8775,6 +10615,153 @@ fn run_layer_mode<B: BonsaiProjectionBackend>(
             let kdim = cfg.key_dim();
             let vdim = cfg.val_dim();
             let qkv_dim = cfg.qkv_dim();
+
+            if matches!(lw.mixer_mode, MixerMode::ChunkedPowerRetentionP2 { .. }) {
+                let GdnStateMode::PowerRetention(pr) = &mut gst.mode else {
+                    return Err(engine_err(format!(
+                        "layer {} uses ChunkedPowerRetentionP2 but state is not PowerRetention; \
+                         construct state via BonsaiModelState::new_for_model",
+                        lw.layer_idx
+                    )));
+                };
+                let [qkv, z] = run_fused_projection(model, backend, &gdn.in_proj, &xn1, rows)?;
+                let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
+                let gamma: Vec<f64> = gdn
+                    .ssm_a
+                    .iter()
+                    .map(|&a| exp_f64_mode(f64::from(a).clamp(-4.0, -1e-4), math))
+                    .collect();
+                let beta_scale: Vec<f64> = gdn.ssm_dt_bias.iter().map(|&b| f64::from(b)).collect();
+
+                let mut pr_trace = spec_trace.is_some().then(|| PowerRetentionSpecTrace {
+                    prev_state: pr.clone(),
+                    gamma: gamma.clone(),
+                    batch_k: Vec::with_capacity(rows),
+                    batch_v: Vec::with_capacity(rows),
+                });
+
+                let mut core = vec![0f32; rows * vdim];
+                let mut phi_q = vec![vec![0.0f64; pr.d2]; nk];
+                let mut phi_k = vec![0.0f64; pr.d2];
+                for r in 0..rows {
+                    let row = &qkv[r * qkv_dim..(r + 1) * qkv_dim];
+                    let q_step: Vec<f64> = row[..kdim].iter().map(|&v| f64::from(v) * inv_sqrt_hd).collect();
+                    let k_step: Vec<f64> = row[kdim..2 * kdim].iter().map(|&v| f64::from(v) * inv_sqrt_hd).collect();
+                    let mut v_step = vec![0.0f64; vdim];
+                    for h in 0..nv {
+                        let bs = beta_scale[h];
+                        for i in 0..hd {
+                            v_step[h * hd + i] = f64::from(row[2 * kdim + h * hd + i]) * bs;
+                        }
+                    }
+
+                    // 1. Read-only chunk-boundary contribution: gamma^{m+1} * S_{nW} * SPOW_2(q_step)
+                    let m = pr.k_buf.len();
+                    for kh in 0..nk {
+                        spow2_f64(&q_step[kh * hd..(kh + 1) * hd], &mut phi_q[kh]);
+                    }
+                    let mut y_step = vec![0.0f64; vdim];
+                    for h in 0..nv {
+                        let kh = h % nk;
+                        let g_pow = pow_usize_f64(gamma[h], m + 1);
+                        let s_mat = &pr.s_boundary[h];
+                        let pq = &phi_q[kh];
+                        for i in 0..hd {
+                            let s_row = &s_mat[i * pr.d2..(i + 1) * pr.d2];
+                            let mut dot = 0.0f64;
+                            for d_idx in 0..pr.d2 {
+                                dot += s_row[d_idx] * pq[d_idx];
+                            }
+                            y_step[h * hd + i] = g_pow * dot;
+                        }
+                    }
+
+                    // 2. Intra-chunk quadratic `(q_i^T k_j)^2 v_j`
+                    if let Some(ref mut tr) = pr_trace {
+                        tr.batch_k.push(k_step.clone());
+                        tr.batch_v.push(v_step.clone());
+                    }
+                    pr.k_buf.push(k_step);
+                    pr.v_buf.push(v_step);
+                    let cur_len = pr.k_buf.len();
+                    for j_idx in 0..cur_len {
+                        let exp_pow = cur_len - 1 - j_idx;
+                        let k_j = &pr.k_buf[j_idx];
+                        let v_j = &pr.v_buf[j_idx];
+                        for h in 0..nv {
+                            let kh = h % nk;
+                            let mut dot = 0.0f64;
+                            for i in 0..hd {
+                                dot += q_step[kh * hd + i] * k_j[kh * hd + i];
+                            }
+                            let coeff = pow_usize_f64(gamma[h], exp_pow) * (dot * dot);
+                            for i in 0..hd {
+                                y_step[h * hd + i] += coeff * v_j[h * hd + i];
+                            }
+                        }
+                    }
+
+                    for i in 0..vdim {
+                        core[r * vdim + i] = y_step[i] as f32;
+                    }
+                    pr.tokens_seen += 1;
+
+                    // 3. 1/W amortized boundary rollover at chunk boundary `len == W`
+                    if pr.k_buf.len() == pr.chunk_size {
+                        flush_power_retention_chunk(pr, &gamma, &mut phi_k);
+                    }
+                }
+
+                let post_res = (|| -> Result<Vec<f32>, InferenceError> {
+                    // Division-free folded linear `ssm_norm * linear gate Z`
+                    let mut gated = vec![0f32; rows * vdim];
+                    for r in 0..rows {
+                        for h in 0..nv {
+                            let base = (r * nv + h) * hd;
+                            for i in 0..hd {
+                                let scaled = f64::from(core[base + i]) * f64::from(gdn.ssm_norm[i]);
+                                gated[base + i] = (scaled * f64::from(z[base + i])) as f32;
+                            }
+                        }
+                    }
+                    let gated = gdn_out_activation(model, gated, rows, nk, nv, hd);
+                    let attn_out = run_projection(model, backend, &gdn.ssm_out, &gated, rows)?;
+                    run_layer_ffn_tail_mode(model, backend, lw, x, &attn_out, rows, math)
+                })();
+                return if let Some(slot) = spec_trace {
+                    let layer_trace = GdnLayerSpecTrace {
+                        gdn: GdnSpecTrace::PowerRetention(
+                            pr_trace.expect("pr_trace recorded when spec_trace is Some"),
+                        ),
+                        conv: Conv1dRollbackCheckpoint {
+                            prev_tail: Vec::new(),
+                            batch_qkv: Vec::new(),
+                            rows,
+                            qkv_dim,
+                            conv_kernel: 0,
+                        },
+                    };
+                    match post_res {
+                        Ok(h2) => {
+                            *slot = Some(LayerSpecTrace::Gdn(layer_trace));
+                            Ok(h2)
+                        }
+                        Err(err) => {
+                            let _ = gst.rollback_speculative(layer_trace, 0);
+                            Err(err)
+                        }
+                    }
+                } else {
+                    post_res
+                };
+            }
+
+            if matches!(gst.mode, GdnStateMode::PowerRetention(_)) {
+                return Err(engine_err(format!(
+                    "layer {} uses stock GDN but state was initialized for PowerRetention",
+                    lw.layer_idx
+                )));
+            }
 
             let [qkv, z] = run_fused_projection(model, backend, &gdn.in_proj, &xn1, rows)?;
             let a_raw = f32_linear_rows(&xn1, &gdn.ssm_alpha, rows, d, nv)?;
@@ -8792,6 +10779,7 @@ fn run_layer_mode<B: BonsaiProjectionBackend>(
             let mut gdn_trace = spec_trace.is_some().then(|| match &gst.mode {
                 GdnStateMode::ChunkBuf(cb) => GdnSpecTrace::ChunkBuf(cb.begin_speculative()),
                 GdnStateMode::ExactFp32(fp) => GdnSpecTrace::ExactFp32(fp.begin_speculative()),
+                GdnStateMode::PowerRetention(_) => unreachable!("PowerRetention handled above"),
             });
 
             let mut core = vec![0f32; rows * vdim];
@@ -8866,6 +10854,7 @@ fn run_layer_mode<B: BonsaiProjectionBackend>(
             let ssm_eps = match gst.mode {
                 GdnStateMode::ChunkBuf(_) => (hd as f64) * cfg.rms_norm_eps,
                 GdnStateMode::ExactFp32(_) => cfg.rms_norm_eps,
+                GdnStateMode::PowerRetention(_) => unreachable!("PowerRetention handled above"),
             };
             let post_res = (|| -> Result<Vec<f32>, InferenceError> {
                 let normed = rmsnorm_rows(&core, &gdn.ssm_norm, rows * nv, hd, ssm_eps)?;
@@ -8900,8 +10889,17 @@ fn run_layer_mode<B: BonsaiProjectionBackend>(
             let prev_seq_len = kv.seq_len;
             let kv_stride = cfg.attn_kv_dim();
             let post_res = (|| -> Result<Vec<f32>, InferenceError> {
-                let attn_out =
-                    run_full_attention_mixer_mode(model, backend, attn, kv, &xn1, rows, pos0, math)?;
+                let attn_out = run_full_attention_mixer_mode(
+                    model,
+                    backend,
+                    attn,
+                    lw.mixer_mode,
+                    kv,
+                    &xn1,
+                    rows,
+                    pos0,
+                    math,
+                )?;
                 run_layer_ffn_tail_mode(model, backend, lw, x, &attn_out, rows, math)
             })();
             if let Some(slot) = spec_trace {
@@ -9209,7 +11207,7 @@ pub fn forward_mtp<B: BonsaiProjectionBackend>(
 
     let pos0 = kv.seq_len;
     let kv_stride = cfg.attn_kv_dim();
-    let xn1 = rmsnorm_rows(&fused, &mtp.block.attn_norm, rows, d, cfg.rms_norm_eps)?;
+    let xn1 = norm_rows_mode(&fused, &mtp.block.attn_norm, rows, d, cfg.rms_norm_eps, mtp.block.attn_norm_mode)?;
     let BonsaiMixerWeights::FullAttn(ref attn) = mtp.block.mixer else {
         return Err(engine_err("MTP block must be full attention"));
     };
@@ -9218,6 +11216,7 @@ pub fn forward_mtp<B: BonsaiProjectionBackend>(
             model,
             backend,
             attn,
+            mtp.block.mixer_mode,
             kv,
             &xn1,
             rows,
@@ -9265,21 +11264,12 @@ pub fn topk_f32(v: &[f32], top_k: usize) -> Vec<(u32, f32)> {
     topk_f32_fast(v, top_k)
 }
 
-/// Cosine similarity between two equal-length `f32` slices computed in `f64`.
+/// Cosine similarity between two equal-length `f32` slices computed in `f64`
+/// (delegating to canonical [`bonsai_model::model::cosine`]).
+#[inline]
 pub fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
-    let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let (xf, yf) = (f64::from(x), f64::from(y));
-        dot += xf * yf;
-        na += xf * xf;
-        nb += yf * yf;
-    }
-    if na == 0.0 || nb == 0.0 {
-        0.0
-    } else {
-        dot / (na.sqrt() * nb.sqrt())
-    }
+    bonsai_model::model::cosine(a, b)
 }
 
 /// Multi-token greedy generation using `ChunkBuf(W = 32)` GDN + GQA KV cache over `backend`.
@@ -9293,10 +11283,10 @@ pub fn generate_greedy<B: BonsaiProjectionBackend>(
     local_lm_quant: Option<(ScaleQuantMode, u8)>,
 ) -> Result<BonsaiGenerationResult, InferenceError> {
     cfg.validate()?;
-    let mut state = if use_exact_fp32_gdn {
+    let mut state = if use_exact_fp32_gdn && !model.uses_power_retention() {
         BonsaiModelState::new_exact_fp32(&model.config)
     } else {
-        BonsaiModelState::new_chunkbuf(&model.config, cfg.try_chunk_buf_config()?)
+        BonsaiModelState::new_for_model(model, cfg.try_chunk_buf_config()?)
     };
     let mut steps = Vec::with_capacity(max_new.max(1));
     let t_step = std::time::Instant::now();
@@ -9388,7 +11378,7 @@ pub fn generate_sampled_verifiable<B: BonsaiProjectionBackend>(
         (temperature_q16 > 0).then_some(seed_32b),
         temperature_q16,
     );
-    let mut state = BonsaiModelState::new_chunkbuf(&model.config, chunk_cfg);
+    let mut state = BonsaiModelState::new_for_model(model, chunk_cfg);
     let mut steps = Vec::with_capacity(max_new.max(1));
     let t_step = Instant::now();
     let pos0 = state.pos as u64;
@@ -9516,42 +11506,16 @@ pub(crate) mod tests {
     }
 
     fn pack_trits_128(trits: &[i8; 128]) -> [u8; 26] {
-        let powers = [1u8, 3, 9, 27, 81];
-        let strips: [(usize, usize, usize); 3] = [(0, 16, 5), (16, 24, 5), (24, 26, 4)];
-        let mut out = [0u8; 26];
-        let mut row = 0;
-        for (lo, hi, planes) in strips {
-            let width = hi - lo;
-            for i in 0..width {
-                let want: Vec<i8> = (0..planes).map(|p| trits[row + p * width + i]).collect();
-                let found = (0..=255u8).find(|&b| {
-                    (0..planes).all(|p| {
-                        let digit = b.wrapping_mul(powers[p]);
-                        (((u16::from(digit) * 3) >> 8) as i16 - 1) as i8 == want[p]
-                    })
-                });
-                out[lo + i] = found.expect("trit tuple");
-            }
-            row += width * planes;
-        }
-        out
+        bonsai_model::algebraic::pack_ptq1_0_block(trits, 0)[..26]
+            .try_into()
+            .unwrap()
     }
 
     fn f32_to_f16_pos(val: f32) -> u16 {
         if val <= 0.0 {
             return 0;
         }
-        let bits = val.to_bits();
-        let exp = ((bits >> 23) & 0xff) as i32 - 127;
-        let mant = bits & 0x7fffff;
-        let e16 = exp + 15;
-        if e16 <= 0 {
-            0x0400
-        } else if e16 >= 31 {
-            0x7bff
-        } else {
-            (((e16 as u32) << 10) | ((mant + (1 << 12)) >> 13)) as u16
-        }
+        bonsai_model::algebraic::f32_to_f16(val)
     }
 
     pub(crate) fn synth_ptq1_weight(name: &str, k: usize, n: usize, scale: f32, rotated: bool, seed: &mut u64) -> BonsaiPtq1Weight {
@@ -9625,6 +11589,68 @@ pub(crate) mod tests {
         }
     }
 
+    /// Build a complete synthetic `Algebraic3` Bonsai model (`ChunkedPowerRetentionP2` +
+    /// `BpMaxP4` + `BilinearGlu` + `TaperNorm` periodic anchors).
+    pub(crate) fn synth_algebraic3_model(with_mtp: bool, seed: &mut u64) -> BonsaiGgufModel {
+        let mut model = synth_bonsai_model(with_mtp, seed);
+        let cfg = &model.config;
+        let anchors = AlgebraicProfile::default_anchor_barriers(cfg.num_layers);
+        let attn_norm_modes = vec![NormMode::IdentityScale; cfg.num_layers];
+        let post_norm_modes: Vec<NormMode> = (0..cfg.num_layers)
+            .map(|l| if anchors.contains(&l) { NormMode::RmsNorm } else { NormMode::IdentityScale })
+            .collect();
+        let bpmax_rd: Vec<f32> = (0..cfg.num_full_attention_layers() * cfg.num_attention_heads)
+            .map(|i| 48.0 + (i as f32) * 8.0)
+            .collect();
+        let profile = AlgebraicProfile {
+            version: 1,
+            stage: "algebraic3-tiny".into(),
+            gdn_mixer_mode: MixerMode::ChunkedPowerRetentionP2 { chunk_size: 4 },
+            attn_mixer_mode: MixerMode::BpMaxP4 { shift_c: 4.0 },
+            ffn_mode: FfnMode::BilinearGlu,
+            norm_policy: bonsai_model::NormPolicy::PeriodicAnchors {
+                anchor_barriers: anchors,
+                attn_norm_modes,
+                post_norm_modes,
+            },
+            chunk_size: 4,
+            anchor_cadence: Some(2),
+            bpmax_shift_c: 4.0,
+            bpmax_rd,
+            mtp_attn_mode: if with_mtp { MixerMode::BpMaxP4 { shift_c: 4.0 } } else { MixerMode::SoftmaxGqa },
+            mtp_ffn_mode: if with_mtp { FfnMode::BilinearGlu } else { FfnMode::SwiGlu },
+            mtp_bpmax_rd: with_mtp.then(|| vec![64.0; cfg.num_attention_heads]),
+        };
+        let mut full_attn_slot = 0usize;
+        for (l, lw) in model.layers.iter_mut().enumerate() {
+            lw.attn_norm_mode = profile.attn_norm_mode(l);
+            lw.post_norm_mode = profile.post_norm_mode(l);
+            lw.ffn_mode = profile.ffn_mode;
+            match &mut lw.mixer {
+                BonsaiMixerWeights::Gdn(_) => {
+                    lw.mixer_mode = profile.gdn_mixer_mode;
+                }
+                BonsaiMixerWeights::FullAttn(a) => {
+                    lw.mixer_mode = profile.attn_mixer_mode;
+                    a.bpmax_rd = profile.bpmax_rd_for_slot(full_attn_slot, cfg.num_attention_heads);
+                    full_attn_slot += 1;
+                }
+            }
+        }
+        if let Some(ref mut mtp) = model.mtp {
+            mtp.block.mixer_mode = profile.mtp_attn_mode;
+            mtp.block.ffn_mode = profile.mtp_ffn_mode;
+            if let BonsaiMixerWeights::FullAttn(ref mut a) = mtp.block.mixer {
+                a.bpmax_rd = profile
+                    .mtp_bpmax_rd
+                    .clone()
+                    .unwrap_or_else(|| vec![64.0; cfg.num_attention_heads]);
+            }
+        }
+        model.algebraic = profile;
+        model
+    }
+
     pub(crate) fn synth_bonsai_model_with(cfg: BonsaiConfig, seed: &mut u64, synth_ptq1_weight: SynthWeight) -> BonsaiGgufModel {
         let with_mtp = cfg.mtp.is_some();
         let d = cfg.hidden_size;
@@ -9656,10 +11682,13 @@ pub(crate) mod tests {
             gdn_v_grouped: false,
         };
 
+        let algebraic = AlgebraicProfile::stock(&cfg);
         let make_attn = |l: usize, seed: &mut u64| -> BonsaiLayerWeights {
             BonsaiLayerWeights {
                 layer_idx: l,
                 attn_norm: vec![1.0; d],
+                attn_norm_mode: NormMode::RmsNorm,
+                mixer_mode: MixerMode::SoftmaxGqa,
                 mixer: BonsaiMixerWeights::FullAttn(BonsaiAttnWeights {
                     in_proj: BonsaiFusedProj::fuse(vec![
                         synth_ptq1_weight(&format!("blk.{l}.attn_q.weight"), d, 2 * nh * ahd, 0.04, true, seed),
@@ -9670,8 +11699,11 @@ pub(crate) mod tests {
                     attn_output: synth_ptq1_weight(&format!("blk.{l}.attn_output.weight"), nh * ahd, d, 0.04, true, seed),
                     attn_q_norm: vec![1.0; ahd],
                     attn_k_norm: vec![1.0; ahd],
+                    bpmax_rd: vec![16.0; nh],
                 }),
                 post_attention_norm: vec![1.0; d],
+                post_norm_mode: NormMode::RmsNorm,
+                ffn_mode: FfnMode::SwiGlu,
                 ffn_gate_up: BonsaiFusedProj::fuse(vec![
                     synth_ptq1_weight(&format!("blk.{l}.ffn_gate.weight"), d, inter, 0.04, true, seed),
                     synth_ptq1_weight(&format!("blk.{l}.ffn_up.weight"), d, inter, 0.04, true, seed),
@@ -9689,6 +11721,8 @@ pub(crate) mod tests {
                 layers.push(BonsaiLayerWeights {
                     layer_idx: l,
                     attn_norm: vec![1.0; d],
+                    attn_norm_mode: NormMode::RmsNorm,
+                    mixer_mode: MixerMode::Gdn,
                     mixer: BonsaiMixerWeights::Gdn(BonsaiGdnWeights {
                         in_proj: BonsaiFusedProj::fuse(vec![
                             synth_ptq1_weight(&format!("blk.{l}.attn_qkv.weight"), d, qkv_d, 0.04, true, seed),
@@ -9704,6 +11738,8 @@ pub(crate) mod tests {
                         ssm_norm: vec![1.0; hd],
                     }),
                     post_attention_norm: vec![1.0; d],
+                    post_norm_mode: NormMode::RmsNorm,
+                    ffn_mode: FfnMode::SwiGlu,
                     ffn_gate_up: BonsaiFusedProj::fuse(vec![
                         synth_ptq1_weight(&format!("blk.{l}.ffn_gate.weight"), d, inter, 0.04, true, seed),
                         synth_ptq1_weight(&format!("blk.{l}.ffn_up.weight"), d, inter, 0.04, true, seed),
@@ -9732,6 +11768,7 @@ pub(crate) mod tests {
         BonsaiGgufModel {
             config: cfg,
             hadamard,
+            algebraic,
             layers,
             output_norm: vec![1.0; d],
             token_embd_raw: emb.raw_blocks.clone(),
@@ -12559,10 +14596,11 @@ pub(crate) mod tests {
 
     #[test]
     fn f16_to_f32_fast_exhaustive_and_ptq1_simd_parity() {
-        // Exhaustively check all 65,536 IEEE-754 half-precision encodings against gguf_import::f16_to_f32.
+        // Exhaustively check all 65,536 IEEE-754 half-precision encodings against independent
+        // `bonsai_model::hadamard::f16_to_f32` reference implementation.
         for h in 0..=u16::MAX {
             let fast = f16_to_f32_fast(h);
-            let slow = crate::gguf_import::f16_to_f32(h);
+            let slow = bonsai_model::hadamard::f16_to_f32(h);
             if slow.is_nan() {
                 assert!(fast.is_nan(), "h=0x{h:04x} expected NaN, got {fast}");
             } else {
@@ -13616,13 +15654,16 @@ pub(crate) mod tests {
 
         // 3. Sub-microsecond PQ PayWord tick verification benchmark (10,000 sequential ticks)
         let mut bench_tab = TabTickSession::ephemeral_os_seeded(10_000, 1).unwrap();
+        let PayWordBackend::Tab { ref mut payer, ref mut verifier } = bench_tab.backend else {
+            unreachable!("ephemeral_os_seeded always creates PayWordBackend::Tab");
+        };
         let mut frames = Vec::with_capacity(10_000);
         for _ in 0..10_000 {
-            frames.push(bench_tab.payer.next_tick().unwrap().to_wire_bytes());
+            frames.push(payer.next_tick().unwrap().to_wire_bytes());
         }
         let t_start = Instant::now();
         for w in &frames {
-            assert_eq!(bench_tab.verifier.verify_wire_tick(w).unwrap(), 1);
+            assert_eq!(verifier.verify_wire_tick(w).unwrap(), 1);
         }
         let elapsed_ns = t_start.elapsed().as_nanos() as f64;
         let ns_per_tick = elapsed_ns / 10_000.0;
@@ -14571,5 +16612,680 @@ pub(crate) mod tests {
         let verdict =
             defend_case(&mut vm, &program_id, &court_id, &case, &worker_kp, source.as_ref()).unwrap();
         assert_eq!(verdict, Verdict::ExonerateWorker);
+    }
+
+    #[test]
+    fn bsgs_in_process_backend_subring_guard_epoch_slots_tamper_zero_sk_reads_and_payword_gate() {
+        let mut seed = 0xB565_0001u64;
+        let model = synth_bonsai_model(false, &mut seed);
+        let cfg = BonsaiRunConfig::default();
+        // Compact 8x4 BSGS ring (`n = 256, d_feat = 32, T = 8`) for fast unit execution while
+        // checking real shipping speedup math for Everyday80 (`T=64`) and Standard128 (`T=128`).
+        assert!(BsgsSubringConfig::everyday80().digit_ntt_speedup_vs_s4_r8(2048) > 50.0);
+        assert!(BsgsSubringConfig::standard128().digit_ntt_speedup_vs_s4_r8(5120) > 100.0);
+
+        let bsgs_cfg = BsgsSubringConfig::insecure_test(256, 32, 8, 4).unwrap();
+        assert_eq!(bsgs_cfg.t_slots(), 8);
+
+        let worker_sk = SigningKey::from_bytes(&[0x31u8; 32]);
+        let client_sk = SigningKey::from_bytes(&[0x32u8; 32]);
+        let dispute_cfg = StreamDisputeConfig {
+            channel: [0x33u8; 32],
+            model_id: 42,
+            fee_per_query: 10,
+            client_sk,
+            current_slot: 500,
+            max_slot_skew: 16,
+            expected_mldsa44_pk_hash: None,
+            retain_honest_evidence: false,
+        };
+        let tab = TabTickSession::ephemeral_os_seeded(256, 10).unwrap();
+        let mut backend = InProcessBsgsStreamReinsPireBackend::with_bsgs_config(cfg.clone(), bsgs_cfg)
+            .unwrap()
+            .with_dispute_recording(dispute_cfg.clone(), worker_sk.clone())
+            .with_tab_tick_session(tab);
+
+        // 1. Strict full-ring secret guardrail: subring secret in L = F_q[U]/(U^T + 1) MUST fail!
+        let mut subring_s = vec![0i8; bsgs_cfg.n];
+        for t in 0..bsgs_cfg.t_slots() {
+            subring_s[t * bsgs_cfg.d_feat] = if t % 2 == 0 { 1 } else { -1 };
+        }
+        let full_u: Vec<i8> = (0..bsgs_cfg.n).map(|i| ((i % 5) as i8) - 2).collect();
+        let full_v: Vec<i8> = (0..bsgs_cfg.n).map(|i| (((i * 3) % 5) as i8) - 2).collect();
+        assert!(matches!(
+            backend.start_epoch_from_secrets([0x77u8; 32], subring_s, full_u, full_v),
+            Err(InferenceError::Stream(dark_pouw::stream_reinspire::StreamError::SecretReuse))
+        ));
+
+        // 2. Honest multi-turn autoregressive execution packing multiple turns under ONE BSGS epoch!
+        let weights = model.trunk_only_weights();
+        for &w in &weights {
+            backend.prepare_weight(w).unwrap();
+        }
+        let mut state_bsgs = BonsaiModelState::new_chunkbuf(&model.config, cfg.chunk_buf_config());
+        let mut state_ref = BonsaiModelState::new_chunkbuf(&model.config, cfg.chunk_buf_config());
+        let mut clear = ClearFp32Backend::default();
+
+        // 2-token prefill + 2 decode steps (total 4 time-slots <= T=8 -> ONE single BSGS epoch upload!).
+        let (h_bsgs_0, _) = forward_tokens(&model, &mut backend, &mut state_bsgs, &[1, 2], false, None).unwrap();
+        let (h_ref_0, _) = forward_tokens(&model, &mut clear, &mut state_ref, &[1, 2], false, None).unwrap();
+        assert_eq!(h_bsgs_0.len(), h_ref_0.len());
+        let _ = forward_tokens(&model, &mut backend, &mut state_bsgs, &[3], false, None).unwrap();
+        let _ = forward_tokens(&model, &mut backend, &mut state_bsgs, &[4], false, None).unwrap();
+
+        let st = backend.stats();
+        assert_eq!(backend.epoch_rollovers(), 1, "all 4 slots must share ONE BSGS KSK upload");
+        assert!(st.projections > 0 && st.sk_reads > 0);
+        assert_eq!(st.rejected_queries, 0);
+        assert_eq!(st.tab_ticks_blocked, 0);
+        assert_eq!(st.tab_ticks_released, st.stream_queries as u32);
+
+        // 3. Cross-row cancelling tamper (`+delta` on row 0, `-delta` on row 1) MUST be caught by
+        //    constant-time bitwise-OR 3-probe sketch with `sk_reads == 0` AND `0` PayWord ticks released!
+        let tab_t = TabTickSession::ephemeral_os_seeded(64, 10).unwrap();
+        let mut tamper_backend =
+            InProcessBsgsStreamReinsPireBackend::with_bsgs_config(cfg.clone(), bsgs_cfg)
+                .unwrap()
+                .with_dispute_recording(dispute_cfg, worker_sk)
+                .with_tab_tick_session(tab_t);
+        let w0 = weights[0];
+        tamper_backend.prepare_weight(w0).unwrap();
+        tamper_backend.set_bsgs_fault_for_test(
+            1,
+            BsgsFaultMode::CrossRowCancel { dr1: 0, dr2: 1, col: 5, delta: 12345 },
+        );
+        let x_two: Vec<f32> = (0..2 * w0.k).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let err = tamper_backend
+            .project_rotated(w0, &x_two, 2)
+            .expect_err("cross-row cancelling tamper must be rejected pre-decrypt");
+        assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
+        let tst = tamper_backend.stats();
+        assert_eq!(tst.sk_reads, 0, "tampered BSGS slice must have 0 secret reads");
+        assert_eq!(tst.rejected_sk_reads, 0, "tampered BSGS slice must never read v");
+        assert_eq!(tst.rejected_queries, 1);
+        assert_eq!(tst.tab_ticks_released, 0, "0 PayWord ticks released on BSGS tamper");
+        assert_eq!(tst.tab_ticks_blocked, 1, "PayWord tick blocked on BSGS tamper");
+    }
+
+    /// Wraps the stapled prover and negates the last row of one projection's input before it is
+    /// quantised and proved: a worker choosing an activation instead of computing it. Every
+    /// matmul proof stays honest for the chosen input.
+    struct ForgeProjectionInput<'s, B: BonsaiProjectionBackend> {
+        inner: &'s mut StapledBonsaiBackend<B>,
+        target: String,
+    }
+
+    impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for ForgeProjectionInput<'_, B> {
+        fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+            self.inner.prepare_weight(weight)
+        }
+
+        fn project_rotated(
+            &mut self,
+            weight: &BonsaiPtq1Weight,
+            x_rot: &[f32],
+            rows: usize,
+        ) -> Result<Vec<f32>, InferenceError> {
+            if weight.name != self.target {
+                return self.inner.project_rotated(weight, x_rot, rows);
+            }
+            let mut forged = x_rot.to_vec();
+            let k = weight.k;
+            for v in &mut forged[(rows - 1) * k..rows * k] {
+                *v = -*v;
+            }
+            self.inner.project_rotated(weight, &forged, rows)
+        }
+
+        fn stats(&self) -> BonsaiProjStats {
+            self.inner.stats()
+        }
+    }
+
+    #[test]
+    fn stapled_four_russians_and_vrf_bonsai_tiny_test_end_to_end_and_payword_gate() {
+        use bonsai_model::four_russians_sumcheck::{
+            prove_vrf_inverse_cdf, ProbMerkleSumTree, StapledProjWitness, VrfServerCommitment,
+        };
+
+        let mut seed = 0x57A9_1ED1u64;
+        let model = synth_bonsai_model(false, &mut seed);
+        let cfg = BonsaiRunConfig::default();
+
+        // The confidential BSGS backend runs INSIDE the stapled prover; the forward pass continues
+        // from the proved outputs.
+        let bsgs_cfg = BsgsSubringConfig::insecure_test(256, 32, 8, 4).unwrap();
+        let bsgs = InProcessBsgsStreamReinsPireBackend::with_bsgs_config(cfg.clone(), bsgs_cfg).unwrap();
+        let mut stapled_backend = StapledBonsaiBackend::new(bsgs, "Ternary-Bonsai-2-2B", cfg.act_bits, None);
+        let mut state = BonsaiModelState::new_chunkbuf(&model.config, cfg.chunk_buf_config());
+
+        let prompt = [1u32, 2];
+        let prompt_digest = stapled_prompt_digest_for_tokens(&prompt);
+        let client_nonce = [0xA5u8; 32];
+        let server_nonces = [[0x5Au8; 32], [0x5Bu8; 32]];
+        let server_commits = server_nonces.map(|n| VrfServerCommitment::commit(&n));
+        let temp = 65_536u32;
+
+        // Prover: two autoregressive steps on one chain.
+        let mut chain = StapledStepChain::new(prompt_digest);
+        let mut passes = Vec::new();
+        let mut input = prompt.to_vec();
+        for step in 0..2u64 {
+            let pass = run_stapled_bonsai_pass(
+                &model,
+                &mut stapled_backend,
+                &mut state,
+                &input,
+                &chain,
+                temp,
+                client_nonce,
+                server_commits[step as usize],
+                server_nonces[step as usize],
+                step,
+                None,
+            )
+            .unwrap();
+            chain.advance(step, pass.bundle.selected_token);
+            input = vec![pass.bundle.selected_token];
+            passes.push(pass);
+        }
+        let n_proj = model.worker_weights(false, true).len();
+        assert_eq!(passes[0].bundle.projections.len(), n_proj);
+        assert!(passes[0].bundle.projections.iter().all(|r| !r.proof.ships_scale_table()));
+        assert!(passes[0].records.iter().all(|r| r.proof.ships_scale_table()));
+        assert!(passes[0]
+            .bundle
+            .layer_links
+            .iter()
+            .any(|l| matches!(l, StapledLayerLink::UnprovedTransition { .. })));
+        let wire0 = passes[0].bundle.to_bytes();
+        assert_eq!(&wire0[..8], STAPLED_BUNDLE_MAGIC);
+        let b0 = StapledInferenceBundle::from_bytes(&wire0).unwrap();
+        let b1 = StapledInferenceBundle::from_bytes(&passes[1].bundle.to_bytes()).unwrap();
+
+        // 1. The verifier commits the model itself, then replays both steps: whole-pass verdicts.
+        let committed = StapledReplayModel::commit(&model).unwrap();
+        assert_eq!(committed.model_commitment(), b0.model_commitment);
+        let mut replay = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
+        let v0 = replay.verify_next_step(&b0, client_nonce, server_commits[0], 0, temp).unwrap();
+        assert_eq!(v0.regime(), TransitionRegime::VerifiedReplay);
+        let v1 = replay.verify_next_step(&b1, client_nonce, server_commits[1], 1, temp).unwrap();
+        assert!(v1.proves_whole_pass());
+        assert_eq!(replay.chain(), &chain);
+
+        // The bundle alone, and the full-witness audit, are projections-only.
+        let exp0 = StapledExpectations {
+            model_commitment: committed.model_commitment(),
+            client_nonce,
+            server_commit: server_commits[0],
+            step_index: 0,
+            temperature_q16: temp,
+            chain: StapledStepChain::new(prompt_digest),
+            projection_count: Some(n_proj),
+        };
+        let spot = verify_stapled_spot_check(&b0, &exp0, Some(committed.scale_tables())).unwrap();
+        assert_eq!(spot.regime(), TransitionRegime::AuditableSpotCheckProjections);
+        let wits: Vec<StapledProjWitness<'_>> = passes[0]
+            .records
+            .iter()
+            .map(|r| StapledProjWitness {
+                weight: r.weight.as_ref(),
+                weight_commit: r.weight_commit,
+                x: &r.x_fp,
+                y: &r.y_fp,
+                t_tok: r.t_tok,
+            })
+            .collect();
+        let audited =
+            audit_stapled_bundle_with_weights(&b0, &exp0, passes[0].prob_root, passes[0].total_mass, &wits)
+                .unwrap();
+        assert!(!audited.proves_whole_pass());
+
+        // 2. PayWord ticks follow whole-pass verdicts only.
+        let mut tab = TabTickSession::ephemeral_os_seeded(16, 100).unwrap();
+        tab.release_stapled_verified_tick(&v0).unwrap();
+        assert_eq!(tab.released_ticks(), 1);
+        assert!(tab.release_stapled_verified_tick(&spot).is_err());
+        assert_eq!(tab.released_ticks(), 1, "a projections-only verdict releases 0 ticks");
+        assert_eq!(tab.blocked_on_tamper(), 1);
+
+        // 3. Free activations: a worker negates the lm_head input and proves every matmul
+        //    honestly for it. The bundle passes the spot-check; replay refuses it.
+        let lm_name = model.lm_head.name.clone();
+        let mut forge_prover = StapledBonsaiBackend::new(ClearFp32Backend::default(), "Ternary-Bonsai-2-2B", cfg.act_bits, None);
+        let forged_commit = forge_prover.precommit_weights(&model.worker_weights(false, true)).unwrap();
+        let mut forge_state = BonsaiModelState::new_chunkbuf(&model.config, cfg.chunk_buf_config());
+        let chain0 = StapledStepChain::new(prompt_digest);
+        forge_prover.begin_stapled_step(forged_commit, &chain0, 0, temp, n_proj as u32, None);
+        {
+            let mut forger = ForgeProjectionInput {
+                inner: &mut forge_prover,
+                target: lm_name,
+            };
+            forward_tokens_verifiable(
+                &model,
+                &mut forger,
+                &mut forge_state,
+                &prompt,
+                VerifiableTokenMode::ChunkBuf,
+                true,
+                None,
+            )
+            .unwrap();
+        }
+        let (forged, ..) = forge_prover
+            .finalize_stapled_bundle(temp, client_nonce, server_commits[0], server_nonces[0], None)
+            .unwrap();
+        assert_ne!(forged.projections.last().unwrap().proof.x_vec, b0.projections.last().unwrap().proof.x_vec);
+        assert!(verify_stapled_spot_check(&forged, &exp0, Some(committed.scale_tables())).is_ok());
+        let mut replay = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
+        let err = replay
+            .verify_next_step(&forged, client_nonce, server_commits[0], 0, temp)
+            .unwrap_err();
+        assert!(
+            matches!(&err, StapledBundleError::ReplayMismatch(m) if m.contains("proved input is not the activation")),
+            "{err}"
+        );
+        assert!(replay.verify_next_step(&b0, client_nonce, server_commits[0], 0, temp).is_err());
+
+        // 4. Scale inflation: the worker multiplies logit_scale by 1000 (concentrating mass on the
+        //    argmax) and re-draws the VRF sample for the inflated distribution. The spot-check
+        //    cannot tell; replay recomputes the scale and refuses.
+        let mut inflated = b0.clone();
+        let inflated_bits = (f32::from_bits(b0.logit_scale_f32_bits) * 1000.0).to_bits();
+        inflated.logit_scale_f32_bits = inflated_bits;
+        let logits =
+            derive_logits_from_final_projection(&inflated.projections.last().unwrap().proof, inflated_bits).unwrap();
+        let tree = ProbMerkleSumTree::build(&quantize_logits_to_vrf_probs(&logits, temp).unwrap()).unwrap();
+        inflated.vrf_sample = prove_vrf_inverse_cdf(
+            &tree,
+            client_nonce,
+            server_commits[0],
+            server_nonces[0],
+            stapled_vrf_binding_digest(&b0.model_commitment, &b0.step_chain_digest, temp),
+            0,
+        )
+        .unwrap();
+        inflated.selected_token = inflated.vrf_sample.token_id as u32;
+        assert!(!verify_stapled_spot_check(&inflated, &exp0, Some(committed.scale_tables()))
+            .unwrap()
+            .proves_whole_pass());
+        let mut replay = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
+        assert!(matches!(
+            replay.verify_next_step(&inflated, client_nonce, server_commits[0], 0, temp),
+            Err(StapledBundleError::LogitScaleMismatch { declared, .. }) if declared == inflated_bits
+        ));
+
+        // 5. Prompt binding: the same bundle replayed from a different prompt (same digest) fails
+        //    at the first projection; a different digest fails the pinned expectation; step 1
+        //    without step 0 fails the step chain.
+        let mut replay = StapledReplayVerifier::new(&committed, &cfg, &[2, 1], prompt_digest).unwrap();
+        assert!(matches!(
+            replay.verify_next_step(&b0, client_nonce, server_commits[0], 0, temp),
+            Err(StapledBundleError::ReplayMismatch(_))
+        ));
+        let other_digest = stapled_prompt_digest_for_tokens(&[2, 1]);
+        let mut replay = StapledReplayVerifier::new(&committed, &cfg, &prompt, other_digest).unwrap();
+        assert!(matches!(
+            replay.verify_next_step(&b0, client_nonce, server_commits[0], 0, temp),
+            Err(StapledBundleError::ExpectationMismatch(m)) if m.contains("prompt_digest")
+        ));
+        let mut replay = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
+        assert!(matches!(
+            replay.verify_next_step(&b1, client_nonce, server_commits[1], 1, temp),
+            Err(StapledBundleError::ExpectationMismatch(m)) if m.contains("step_chain")
+        ));
+
+        // 6. A rerolled server nonce is refused.
+        let mut rerolled = b0.clone();
+        rerolled.vrf_sample.server_nonce[0] ^= 1;
+        let mut replay = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
+        assert!(replay.verify_next_step(&rerolled, client_nonce, server_commits[0], 0, temp).is_err());
+    }
+
+    /// Convert a synthetic `BonsaiGgufModel` into a canonical `bonsai_model::algebraic::AlgebraicBonsaiModel`
+    /// and export it to a real GGUF v3 file (`prism.algebraic.*` + `PTQ1_0` tensors) via `export_to_gguf`.
+    pub(crate) fn export_model_as_algebraic_gguf(
+        model: &BonsaiGgufModel,
+        out_path: &Path,
+    ) -> bonsai_model::algebraic::AlgebraicBonsaiModel {
+        use bonsai_model::algebraic::{
+            AlgebraicAttnWeights, AlgebraicBonsaiModel, AlgebraicGdnWeights, AlgebraicHadamardMeta,
+            AlgebraicLayer, AlgebraicLayerMixer, AlgebraicPtq1Proj, EmbeddingStorage,
+        };
+        let hb = model.config.hadamard_block;
+        let had = AlgebraicHadamardMeta {
+            version: model.hadamard.version,
+            block_size: model.hadamard.block_size as usize,
+            transform: model.hadamard.transform.clone(),
+            axis: model.hadamard.axis.clone(),
+            sign_mode: model.hadamard.sign_mode.clone(),
+            tied_output: model.hadamard.tied_output,
+            gdn_v_grouped: model.hadamard.gdn_v_grouped,
+            weight_names: model.hadamard.weight_names.clone(),
+            inverse_weight_names: model.hadamard.inverse_weight_names.clone(),
+            sign_widths: model.hadamard.sign_widths.clone(),
+            sign_values: model.hadamard.sign_values.clone(),
+        };
+        let mk_proj = |name: &str, k: usize, n: usize, raw: Vec<u8>, rotated: bool| -> AlgebraicPtq1Proj {
+            AlgebraicPtq1Proj::from_raw_ptq1(
+                name,
+                n,
+                k,
+                Arc::new(raw),
+                had.signs_for_width(k),
+                hb,
+                rotated,
+            )
+            .unwrap()
+        };
+        let split_fused = |fused: &BonsaiFusedProj, names: &[String]| -> Vec<AlgebraicPtq1Proj> {
+            let k = fused.weight.k;
+            let row_bytes = (k / 128) * 28;
+            let mut off = 0usize;
+            fused
+                .widths
+                .iter()
+                .zip(names.iter())
+                .map(|(&n, name)| {
+                    let len = n * row_bytes;
+                    let raw = fused.weight.raw_blocks[off..off + len].to_vec();
+                    off += len;
+                    mk_proj(name, k, n, raw, fused.weight.rotated)
+                })
+                .collect()
+        };
+        let layers = model
+            .layers
+            .iter()
+            .map(|lw| {
+                let l = lw.layer_idx;
+                let mixer = match &lw.mixer {
+                    BonsaiMixerWeights::Gdn(g) => {
+                        let mut parts = split_fused(
+                            &g.in_proj,
+                            &[
+                                format!("blk.{l}.attn_qkv.weight"),
+                                format!("blk.{l}.attn_gate.weight"),
+                            ],
+                        );
+                        let gate = parts.pop().unwrap();
+                        let qkv = parts.pop().unwrap();
+                        AlgebraicLayerMixer::Gdn(AlgebraicGdnWeights {
+                            qkv,
+                            gate,
+                            ssm_out: mk_proj(
+                                &g.ssm_out.name,
+                                g.ssm_out.k,
+                                g.ssm_out.n,
+                                g.ssm_out.raw_blocks.clone(),
+                                g.ssm_out.rotated,
+                            ),
+                            ssm_conv1d: g.ssm_conv1d.clone(),
+                            ssm_a: g.ssm_a.clone(),
+                            ssm_dt_bias: g.ssm_dt_bias.clone(),
+                            ssm_alpha: g.ssm_alpha.clone(),
+                            ssm_beta: g.ssm_beta.clone(),
+                            ssm_norm: g.ssm_norm.clone(),
+                        })
+                    }
+                    BonsaiMixerWeights::FullAttn(a) => {
+                        let mut parts = split_fused(
+                            &a.in_proj,
+                            &[
+                                format!("blk.{l}.attn_q.weight"),
+                                format!("blk.{l}.attn_k.weight"),
+                                format!("blk.{l}.attn_v.weight"),
+                            ],
+                        );
+                        let v = parts.pop().unwrap();
+                        let k = parts.pop().unwrap();
+                        let q = parts.pop().unwrap();
+                        AlgebraicLayerMixer::Attn(AlgebraicAttnWeights {
+                            q,
+                            k,
+                            v,
+                            o: mk_proj(
+                                &a.attn_output.name,
+                                a.attn_output.k,
+                                a.attn_output.n,
+                                a.attn_output.raw_blocks.clone(),
+                                a.attn_output.rotated,
+                            ),
+                            q_norm: a.attn_q_norm.clone(),
+                            k_norm: a.attn_k_norm.clone(),
+                            bpmax_rd: a.bpmax_rd.clone(),
+                        })
+                    }
+                };
+                let mut ffn_parts = split_fused(
+                    &lw.ffn_gate_up,
+                    &[
+                        format!("blk.{l}.ffn_gate.weight"),
+                        format!("blk.{l}.ffn_up.weight"),
+                    ],
+                );
+                let ffn_up = ffn_parts.pop().unwrap();
+                let ffn_gate = ffn_parts.pop().unwrap();
+                AlgebraicLayer {
+                    layer_idx: l,
+                    attn_norm: lw.attn_norm.clone(),
+                    attn_norm_mode: lw.attn_norm_mode,
+                    mixer_mode: lw.mixer_mode,
+                    mixer,
+                    post_attention_norm: lw.post_attention_norm.clone(),
+                    post_norm_mode: lw.post_norm_mode,
+                    ffn_mode: lw.ffn_mode,
+                    ffn_gate,
+                    ffn_up,
+                    ffn_down: mk_proj(
+                        &lw.ffn_down.name,
+                        lw.ffn_down.k,
+                        lw.ffn_down.n,
+                        lw.ffn_down.raw_blocks.clone(),
+                        lw.ffn_down.rotated,
+                    ),
+                }
+            })
+            .collect();
+        let emb_proj = mk_proj(
+            "token_embd.weight",
+            model.config.hidden_size,
+            model.config.vocab_size,
+            model.token_embd_raw.clone(),
+            model.lm_head.rotated,
+        );
+        let alg_model = AlgebraicBonsaiModel {
+            config: model.config.clone(),
+            hadamard: had,
+            algebraic: model.algebraic.clone(),
+            token_embd: EmbeddingStorage::Ptq1(emb_proj.clone()),
+            token_embd_inverse_rotated: model.token_embd_inverse_rotated,
+            layers,
+            output_norm: model.output_norm.clone(),
+            lm_head: emb_proj,
+            mtp: None,
+            raw_tokenizer_kvs: Vec::new(),
+        };
+        alg_model.export_to_gguf(out_path).unwrap();
+        alg_model
+    }
+
+    #[test]
+    fn algebraic3_gguf_roundtrip_parity_speculative_rollback_and_stapled_shielded_payword() {
+        use bonsai_model::four_russians_sumcheck::VrfServerCommitment;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gguf_path = dir.path().join("bonsai_algebraic3_tiny.gguf");
+        let mut seed = 0xA16E_B301u64;
+        let synth = synth_algebraic3_model(false, &mut seed);
+        let ref_alg = export_model_as_algebraic_gguf(&synth, &gguf_path);
+
+        // 1. Real GGUF v3 load parses `prism.algebraic.*` identically to `AlgebraicBonsaiModel`.
+        let loaded = BonsaiGgufModel::load(&gguf_path, false).unwrap();
+        assert!(loaded.is_algebraic());
+        assert!(loaded.uses_power_retention());
+        assert_eq!(loaded.algebraic, ref_alg.algebraic);
+        assert_eq!(loaded.layers[0].mixer_mode, MixerMode::ChunkedPowerRetentionP2 { chunk_size: 4 });
+        assert_eq!(loaded.layers[3].mixer_mode, MixerMode::BpMaxP4 { shift_c: 4.0 });
+        assert_eq!(loaded.layers[0].ffn_mode, FfnMode::BilinearGlu);
+        assert_eq!(loaded.layers[0].attn_norm_mode, NormMode::IdentityScale);
+        assert_eq!(loaded.layers[3].post_norm_mode, NormMode::RmsNorm);
+
+        // 2. Parity against canonical `bonsai_model::algebraic::AlgebraicBonsaiModel` across a
+        //    multi-token prefill + W=4 chunk rollover boundary + autoregressive decode!
+        let cfg = BonsaiRunConfig::default();
+        let mut clear = ClearFp32Backend::default();
+        let mut node_st = BonsaiModelState::new_for_model(&loaded, cfg.chunk_buf_config());
+        let mut ref_st = ref_alg.new_state();
+
+        let prefill = [1u32, 2, 3, 4, 5]; // crosses W=4 PowerRetention boundary!
+        let (h0, l0) = forward_tokens(&loaded, &mut clear, &mut node_st, &prefill, false, None).unwrap();
+        let r0 = ref_alg.forward_tokens(&mut ref_st, &prefill).unwrap();
+        let d = loaded.config.hidden_size;
+        let ref_h0 = &r0.hidden[(prefill.len() - 1) * d..];
+        let v = loaded.config.vocab_size;
+        let ref_l0 = &r0.logits[(prefill.len() - 1) * v..];
+        let max_h_diff = h0.iter().zip(ref_h0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_l_diff = l0.iter().zip(ref_l0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_h_diff < 1e-5, "Algebraic3 prefill hidden parity drift: {max_h_diff}");
+        assert!(max_l_diff < 1e-5, "Algebraic3 prefill logit parity drift: {max_l_diff}");
+
+        let (_, l1) = forward_tokens(&loaded, &mut clear, &mut node_st, &[6], false, None).unwrap();
+        let r1 = ref_alg.forward_tokens(&mut ref_st, &[6]).unwrap();
+        let max_l1_diff = l1.iter().zip(&r1.logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_l1_diff < 1e-5, "Algebraic3 decode logit parity drift: {max_l1_diff}");
+
+        // 2b. Speculative rollback across a PowerRetention W=4 chunk flush matches sequential bit-for-bit!
+        let base_st = node_st.clone();
+        let cand = [7u32, 8, 9, 10];
+        for k_acc in 0..=cand.len() {
+            let mut spec_st = base_st.clone();
+            let spec_out = forward_tokens_speculative(&loaded, &mut clear, &mut spec_st, &cand, false, None).unwrap();
+            spec_st.rollback_speculative(spec_out.checkpoint, k_acc).unwrap();
+            let mut seq_st = base_st.clone();
+            for &tok in &cand[..k_acc] {
+                forward_tokens(&loaded, &mut clear, &mut seq_st, &[tok], false, None).unwrap();
+            }
+            assert!(
+                spec_st.state_bit_eq(&seq_st, false),
+                "Algebraic3 PowerRetention speculative rollback diverged at k_acc={k_acc}"
+            );
+        }
+
+        // 2c. Fail-closed: wrong (stock ChunkBuf) state against Algebraic3 model MUST error!
+        let mut wrong_st = BonsaiModelState::new_chunkbuf(&loaded.config, cfg.chunk_buf_config());
+        let err = forward_tokens_verifiable(
+            &loaded,
+            &mut clear,
+            &mut wrong_st,
+            &[1, 2],
+            VerifiableTokenMode::ChunkBuf,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ChunkedPowerRetentionP2"), "{err}");
+
+        // 3. End-to-end `--prove=stapled` on Algebraic3 with whole-pass `VerifiedReplay`,
+        //    `ScaleTableSource` elision, and `ShieldedPayWord` (`DRGPOOL5` `DRGPAYW/v1`) metering!
+        let mut stapled = StapledBonsaiBackend::new(
+            ClearFp32Backend::default(),
+            "Bonsai-2B-Algebraic3",
+            cfg.act_bits,
+            None,
+        );
+        let mut prove_st = BonsaiModelState::new_for_model(&loaded, cfg.chunk_buf_config());
+        let prompt = [1u32, 2, 3, 4]; // triggers W=4 flush on step 0!
+        let prompt_digest = stapled_prompt_digest_for_tokens(&prompt);
+        let client_nonce = SeedSource::OsEntropy.draw(b"test/alg3-stapled-client");
+        let server_nonces = [
+            SeedSource::OsEntropy.draw(b"test/alg3-stapled-s0"),
+            SeedSource::OsEntropy.draw(b"test/alg3-stapled-s1"),
+        ];
+        let server_commits = server_nonces.map(|n| VrfServerCommitment::commit(&n));
+        let temp = 65_536u32;
+
+        let mut chain = StapledStepChain::new(prompt_digest);
+        let mut bundles = Vec::new();
+        let mut input = prompt.to_vec();
+        for step in 0..2u64 {
+            let pass = run_stapled_bonsai_pass(
+                &loaded,
+                &mut stapled,
+                &mut prove_st,
+                &input,
+                &chain,
+                temp,
+                client_nonce,
+                server_commits[step as usize],
+                server_nonces[step as usize],
+                step,
+                None,
+            )
+            .unwrap();
+            assert!(pass.bundle.projections.iter().all(|r| !r.proof.ships_scale_table()));
+            chain.advance(step, pass.bundle.selected_token);
+            input = vec![pass.bundle.selected_token];
+            bundles.push(StapledInferenceBundle::from_bytes(&pass.bundle.to_bytes()).unwrap());
+        }
+
+        let committed = StapledReplayModel::commit(&loaded).unwrap();
+        let mut replay = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
+        let mut shielded_tab = TabTickSession::ephemeral_shielded_pool5_os_seeded(16, 100, 10_000).unwrap();
+        assert!(shielded_tab.is_shielded_pool5());
+
+        let v0 = replay.verify_next_step(&bundles[0], client_nonce, server_commits[0], 0, temp).unwrap();
+        assert!(v0.proves_whole_pass());
+        let tick0 = shielded_tab.release_stapled_verified_tick(&v0).unwrap();
+        assert_eq!(tick0.tick, 1);
+
+        let v1 = replay.verify_next_step(&bundles[1], client_nonce, server_commits[1], 1, temp).unwrap();
+        assert!(v1.proves_whole_pass());
+        let tick1 = shielded_tab.release_stapled_verified_tick(&v1).unwrap();
+        assert_eq!(tick1.tick, 2);
+        assert_eq!(shielded_tab.released_ticks(), 2);
+        assert_eq!(shielded_tab.verified_ticks(), 2);
+        assert_eq!(shielded_tab.accrued_payout().unwrap(), 200);
+        let voucher = shielded_tab.current_voucher();
+        assert_eq!(voucher.tick, 2);
+        assert_eq!(voucher.tab_id, shielded_tab.shielded_terms().unwrap().app_tag());
+
+        // 4. Cross-regime refuter: a stock Bonsai model with the EXACT SAME PTQ1_0 weights (so
+        //    identical `model_commitment`!) MUST reject the Algebraic3 bundle during whole-pass replay!
+        let mut stock_twin = loaded.clone();
+        stock_twin.algebraic = AlgebraicProfile::stock(&stock_twin.config);
+        for lw in &mut stock_twin.layers {
+            lw.attn_norm_mode = NormMode::RmsNorm;
+            lw.post_norm_mode = NormMode::RmsNorm;
+            lw.ffn_mode = FfnMode::SwiGlu;
+            lw.mixer_mode = match lw.mixer {
+                BonsaiMixerWeights::Gdn(_) => MixerMode::Gdn,
+                BonsaiMixerWeights::FullAttn(_) => MixerMode::SoftmaxGqa,
+            };
+        }
+        let stock_committed = StapledReplayModel::commit(&stock_twin).unwrap();
+        assert_eq!(stock_committed.model_commitment(), committed.model_commitment());
+        let mut stock_replay =
+            StapledReplayVerifier::new(&stock_committed, &cfg, &prompt, prompt_digest).unwrap();
+        let cross_err = stock_replay
+            .verify_next_step(&bundles[0], client_nonce, server_commits[0], 0, temp)
+            .expect_err("stock replay verifier MUST reject an Algebraic3 stapled bundle");
+        assert!(matches!(cross_err, StapledBundleError::ReplayMismatch(_)), "{cross_err}");
+        // Also distinct model_plan_digest between Algebraic3 and stock twin!
+        assert_ne!(
+            loaded.verifiable_model_plan_digest(
+                VerifiableTokenMode::ChunkBuf,
+                cfg.chunk_buf_config(),
+                cfg.act_bits,
+                (ScaleQuantMode::ColMaxNorm7, cfg.act_bits),
+            ),
+            stock_twin.verifiable_model_plan_digest(
+                VerifiableTokenMode::ChunkBuf,
+                cfg.chunk_buf_config(),
+                cfg.act_bits,
+                (ScaleQuantMode::ColMaxNorm7, cfg.act_bits),
+            )
+        );
     }
 }

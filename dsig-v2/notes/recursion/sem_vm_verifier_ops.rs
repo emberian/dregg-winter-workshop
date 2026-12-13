@@ -71,7 +71,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
         println!("  seg {:<12} 2^{}", s.name, s.vars);
     }
     if zk {
-        let proof = prog.prove_zk(exec, BinZkProfile::Standard128, [0x5a; 32]).expect("prove zk");
+        let proof = prog.prove_zk_with_fixed_seed_for_testing(exec, BinZkProfile::Standard128, [0x5a; 32]).expect("prove zk");
         let before = snapshot();
         prog.verify_zk(&exec.statement, BinZkProfile::Standard128, &proof).expect("verify zk");
         println!("zk Standard128 proof {} B; verify ops: {}", proof.byte_len(), delta(before));

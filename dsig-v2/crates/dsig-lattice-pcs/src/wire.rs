@@ -7,11 +7,12 @@ use alloc::vec::Vec;
 
 use dsig_field::ext5::{EXT_BYTES, Ext5};
 
+use crate::fastbool::FastBoolProjectionProof;
 use crate::outer_lab::OuterLabProof;
 use crate::params::{AkitaParams, ColumnKind};
 use crate::prover::AkitaProof;
 use crate::ring71::{CHAL71_MAX_TRIALS, RING71_WIRE_BYTES, Ring71Coeff};
-use crate::sumcheck::Deg3RoundMsg;
+use crate::sumcheck::OpeningSumcheckMsgs;
 
 struct Reader<'a>(&'a [u8]);
 
@@ -45,10 +46,21 @@ impl AkitaProof {
         if let Some(w) = self.weight {
             out.extend_from_slice(&w.to_le_bytes());
         }
-        for m in &self.sumcheck_msgs {
-            put_exts(&mut out, &m.0);
+        if let Some(ref fb) = self.fastbool_proj {
+            out.extend_from_slice(&fb.to_bytes());
         }
-        put_exts(&mut out, &self.sumcheck_p4);
+        match &self.sumcheck_msgs {
+            OpeningSumcheckMsgs::Deg2(rounds) => {
+                for m in rounds {
+                    put_exts(&mut out, m);
+                }
+            }
+            OpeningSumcheckMsgs::Deg4(rounds) => {
+                for m in rounds {
+                    put_exts(&mut out, m);
+                }
+            }
+        }
         put_exts(&mut out, &[self.sumcheck_final]);
         put_exts(&mut out, &self.row_evals);
         for e in &self.u_v {
@@ -75,11 +87,22 @@ impl AkitaProof {
         } else {
             None
         };
-        let sumcheck_msgs = (0..s.num_vars)
-            .map(|_| Some(Deg3RoundMsg([r.ext()?, r.ext()?, r.ext()?])))
-            .collect::<Option<Vec<_>>>()?;
-        let p4 = if kind == ColumnKind::Ternary { s.num_vars } else { 0 };
-        let sumcheck_p4 = (0..p4).map(|_| r.ext()).collect::<Option<Vec<_>>>()?;
+        let fastbool_proj = if kind == ColumnKind::Bit {
+            Some(FastBoolProjectionProof::from_bytes(r.take(FastBoolProjectionProof::WIRE_BYTES)?)?)
+        } else {
+            None
+        };
+        let sumcheck_msgs = if kind == ColumnKind::Ternary {
+            let rounds = (0..s.num_vars)
+                .map(|_| Some([r.ext()?, r.ext()?, r.ext()?, r.ext()?]))
+                .collect::<Option<Vec<_>>>()?;
+            OpeningSumcheckMsgs::Deg4(rounds)
+        } else {
+            let rounds = (0..s.num_vars)
+                .map(|_| Some([r.ext()?, r.ext()?]))
+                .collect::<Option<Vec<_>>>()?;
+            OpeningSumcheckMsgs::Deg2(rounds)
+        };
         let sumcheck_final = r.ext()?;
         let row_evals = (0..s.m_rows).map(|_| r.ext()).collect::<Option<Vec<_>>>()?;
         let u_v = (0..s.kappa_v).map(|_| r.ring71()).collect::<Option<Vec<_>>>()?;
@@ -92,8 +115,8 @@ impl AkitaProof {
         Some(Self {
             kind,
             weight,
+            fastbool_proj,
             sumcheck_msgs,
-            sumcheck_p4,
             sumcheck_final,
             row_evals,
             u_v,
@@ -111,6 +134,7 @@ mod tests {
 
     use super::*;
     use crate::commit::{commit_bits_packed, commit_fp};
+    use crate::fastbool::FASTBOOL_MAX_RETRIES;
     use crate::prover::prove_open;
     use crate::verifier::verify_open;
 
@@ -141,10 +165,18 @@ mod tests {
             assert!(AkitaProof::from_bytes(&params, kind, &long).is_none());
             let other = if kind == ColumnKind::Bit { ColumnKind::GeneralFp } else { ColumnKind::Bit };
             assert!(AkitaProof::from_bytes(&params, other, &bytes).is_none());
-            let off = 1 + if kind.has_weight_claim() { 16 } else { 0 };
+            let off = 1
+                + if kind.has_weight_claim() { 16 } else { 0 }
+                + if kind == ColumnKind::Bit { FastBoolProjectionProof::WIRE_BYTES } else { 0 };
             let mut bad = bytes.clone();
             bad[off..off + 8].fill(0xff);
             assert!(AkitaProof::from_bytes(&params, kind, &bad).is_none());
+
+            if kind == ColumnKind::Bit {
+                let mut bad_retry = proof.clone();
+                bad_retry.fastbool_proj.as_mut().unwrap().retry = FASTBOOL_MAX_RETRIES;
+                assert!(AkitaProof::from_bytes(&params, kind, &bad_retry.to_bytes()).is_none());
+            }
 
             let mut bad_row_nonce = proof.clone();
             bad_row_nonce.row_fold_nonce = CHAL71_MAX_TRIALS;

@@ -2834,6 +2834,8 @@ fn cmd_serve(
     let mut signer_uid: Option<u32> = None;
     let mut worker_journal: Option<PathBuf> = None;
     let mut raa_pir_rows: Vec<usize> = Vec::new();
+    let mut stapled_gguf: Option<PathBuf> = None;
+    let mut stapled_model_name: Option<String> = None;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
@@ -2960,6 +2962,8 @@ fn cmd_serve(
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--stapled-gguf" => stapled_gguf = Some(PathBuf::from(p.take_val("--stapled-gguf")?)),
+            "--stapled-model-name" => stapled_model_name = Some(p.take_val("--stapled-model-name")?),
             other => return Err(format!("unknown flag for serve/defend: {other}")),
         }
     }
@@ -3100,6 +3104,27 @@ fn cmd_serve(
     if let Some(path) = admin_token_path.as_deref() {
         srv.set_admin_token(Some(&read_admin_token(path)?))
             .map_err(|e| e.to_string())?;
+    }
+    if let Some(gguf_path) = stapled_gguf.as_deref() {
+        let model = std::sync::Arc::new(
+            dreggference_node::bonsai_engine::BonsaiGgufModel::load(gguf_path, true)
+                .map_err(|e| format!("load --stapled-gguf {}: {e}", gguf_path.display()))?,
+        );
+        let name = stapled_model_name
+            .clone()
+            .unwrap_or_else(|| model.config.name.clone());
+        let regime = if model.is_algebraic() {
+            format!("Algebraic3({})", model.algebraic.stage)
+        } else {
+            "stock".to_string()
+        };
+        let commit = srv
+            .attach_stapled_model(&name, model)
+            .map_err(|e| format!("attach --stapled-gguf: {e}"))?;
+        println!(
+            "stapled-model | name={name} regime={regime} model_commitment={}",
+            hex_of(&commit)
+        );
     }
 
     if mode == ServeMode::Defend {
@@ -3364,9 +3389,19 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     let mut allow_insecure = false;
     let mut edge_head_vocab: Option<usize> = None;
     let mut spec_batch_enabled = false;
+    let mut prove_mode = dreggference_node::verifiable_math::ProveMode::None;
+    let mut use_bsgs = false;
 
     while let Some(flag) = p.next() {
+        if let Some(val) = flag.strip_prefix("--prove=") {
+            prove_mode = dreggference_node::verifiable_math::ProveMode::parse(val)?;
+            continue;
+        }
         match flag.as_str() {
+            "--prove" => {
+                prove_mode = dreggference_node::verifiable_math::ProveMode::parse(&p.take_val("--prove")?)?;
+            }
+            "--bsgs" => use_bsgs = true,
             "--worker" => worker_url = Some(p.take_val("--worker")?),
             "--discover-workers" => discover_seeds.extend(
                 p.take_val("--discover-workers")?.split(',').filter(|u| !u.is_empty()).map(str::to_string),
@@ -3810,6 +3845,111 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 client.sk_reads(),
             );
             final_output = clear;
+        }
+
+        // Optional BSGS Module-EpochPIR check when `--bsgs` is selected.
+        if use_bsgs {
+            let bsgs_cfg = if lp.params.n >= 4096 {
+                dark_pouw::stream_reinspire::BsgsSubringConfig::standard128()
+            } else {
+                dark_pouw::stream_reinspire::BsgsSubringConfig::everyday80()
+            };
+            let bsgs_sess = dark_pouw::stream_reinspire::BsgsSubringSession::new(
+                &bsgs_cfg,
+                &stream_crs,
+                &SeedSource::OsEntropy,
+            )
+            .map_err(|e| format!("BSGS session init: {e:?}"))?;
+            let b_sid = format!("bsgs-{}", hex_of(&tab_pk.to_bytes()[..8]));
+            let stage = worker_client
+                .stage_bsgs_session(&dreggference_node::http_node::BsgsSessionStageRequest {
+                    session_id: b_sid,
+                    matrix_idx: matrix_idx as usize,
+                    ksk_b64: base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        bsgs_sess.ksk().to_bytes(&bsgs_cfg),
+                    ),
+                    tab_hex: None,
+                    min_slot: None,
+                    payer_sig_hex: None,
+                })
+                .map_err(|e| e.to_string())?;
+            println!(
+                "bsgs_session OK | T={} h0_mat_root={} digit_ntt_speedup={:.1}x",
+                stage.t_slots, stage.h0_mat_root_hex, stage.digit_ntt_speedup_vs_s4_r8
+            );
+        }
+
+        // Optional `--prove=stapled`: fetch pre-committed VRF commitment, execute stapled
+        // Four-Russians + 1-uniform VRF inference, and verify `DRGSTPL1` before acceptance.
+        if prove_mode == dreggference_node::verifiable_math::ProveMode::Stapled {
+            let vrf_info = worker_client.chat_vrf_commit().map_err(|e| e.to_string())?;
+            let expected_model_commit =
+                parse_hex_fixed::<32>(&vrf_info.model_commitment_hex, "model_commitment")?;
+            let expected_server_commit =
+                bonsai_model::four_russians_sumcheck::VrfServerCommitment(parse_hex_fixed::<32>(
+                    &vrf_info.vrf_server_commit_hex,
+                    "vrf_server_commit",
+                )?);
+            let client_nonce = SeedSource::OsEntropy.draw(b"dreggference/cli/stapled-client-nonce");
+            let messages = vec![dreggference_node::http_node::ChatMessage {
+                role: "user".to_string(),
+                content: format!("query matrix_idx={matrix_idx} prompts={prompts}"),
+            }];
+            let prompt_digest = dreggference_node::http_node::chat_messages_prompt_digest(&messages);
+            let chat_resp = worker_client
+                .chat_completions(&dreggference_node::http_node::ChatCompletionsRequest {
+                    model: vrf_info.model,
+                    messages,
+                    max_tokens: Some(1),
+                    temperature_q16: Some(65_536),
+                    prove_mode: Some("stapled".to_string()),
+                    vrf_seq: Some(vrf_info.vrf_seq),
+                    client_nonce_hex: Some(hex_of(&client_nonce)),
+                    step_index: Some(0),
+                    include_ziv_bf16_cert: Some(true),
+                    // This client holds no model, so the scale tables must travel.
+                    include_scale_tables: Some(true),
+                })
+                .map_err(|e| e.to_string())?;
+            let b64 = chat_resp
+                .stapled_bundle_b64
+                .as_deref()
+                .ok_or("worker did not return stapled_bundle_b64 for --prove=stapled")?;
+            let wire = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                .map_err(|e| format!("decode stapled_bundle_b64: {e}"))?;
+            let bundle = dreggference_node::verifiable_math::StapledInferenceBundle::from_bytes(&wire)
+                .map_err(|e| e.to_string())?;
+            if bundle.selected_token != chat_resp.selected_token {
+                return Err(format!(
+                    "chat response selected_token {} != verified DRGSTPL1 bundle selected_token {}",
+                    chat_resp.selected_token, bundle.selected_token
+                ));
+            }
+            // Without the model this client can check only the projections: the activations
+            // between them, the first input and logit_scale stay worker-chosen.
+            let verdict = dreggference_node::verifiable_math::verify_stapled_spot_check(
+                &bundle,
+                &dreggference_node::verifiable_math::StapledExpectations {
+                    model_commitment: expected_model_commit,
+                    client_nonce,
+                    server_commit: expected_server_commit,
+                    step_index: 0,
+                    temperature_q16: 65_536,
+                    chain: dreggference_node::verifiable_math::StapledStepChain::new(prompt_digest),
+                    projection_count: None,
+                },
+                None,
+            )
+            .map_err(|e| format!("stapled DRGSTPL1 verification failed: {e}"))?;
+            println!(
+                "prove=stapled projections-only spot-check OK (NOT whole-pass: no local model to replay) | regime={:?} model={} projections={} selected_token={} bundle_bytes={}B",
+                verdict.regime(),
+                bundle.model_name,
+                bundle.projections.len(),
+                bundle.selected_token,
+                wire.len(),
+            );
         }
 
         // Tier M (Mobile): optional local EdgeSovereignHead + constant-shape SpecBatcher (T = 8)!

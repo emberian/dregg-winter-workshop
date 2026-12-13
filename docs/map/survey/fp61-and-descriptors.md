@@ -14,7 +14,7 @@
   decode), `ConcreteSecurity/{BinPcsPlan,BinPcsShipped,Audit}` and `lean-real` (toolchain move to
   Lean `v4.37.0-rc2`, axiom checks relaxed to a subset of the standard three) [R: `git log --since=2026-12-09`].
   The prime-field Rust stack itself (`dsig-piop`, `dsig-whir`, `dsig-hypergraph`, `dsig-realcrypto`,
-  `dsig-certs`, `dsig-zkstripe`, `dsig-dark-coord`, `dsig-circle-p256`) did not change in those two days.
+  `dsig-certs`, `dsig-calltree`, `dsig-dark-coord`, `dsig-circle-p256`) did not change in those two days.
 
 What was read, and how:
 
@@ -22,14 +22,14 @@ What was read, and how:
   dependency map over every `Cargo.toml` in the workshop; `README.md`, `GROUNDING.md`;
   `notes/theorem-chain.md` lines 1-122 (action list, summary, cross-cutting gaps) and its outline;
   every module header (`//!` block) of every `src/*.rs` in `dsig-piop`, `dsig-whir`,
-  `dsig-ring-switch`, `dsig-zkstripe`, `dsig-hypergraph` (the eight prover modules), `dsig-catena`,
+  `dsig-ring-switch`, `dsig-calltree`, `dsig-hypergraph` (the eight prover modules), `dsig-catena`,
   `dsig-circle-p256`, `dsig-realcrypto`, `dsig-certs`, `dsig-satkat`, `dsig-dark-coord` (main
   modules), `dsig-vulkan`; every module header of `lean/Dsig/Compiler/**`, `lean/Dsig/Category/*`,
   `lean/Dsig/Ir/*`, `lean/Dsig/Piop/*` (pointer-link files skipped as instructed);
   `lean/Dsig/ConcreteSecurity/{Whir,WhirShipped,SecurityTier}.lean` headers and theorem lists;
   all of `lean-arklib/` and `lean-real/` (headers, theorem lists, lakefiles, toolchains, manifests).
 - **By signature** (`pub fn/struct/enum/const` lists): `dsig-piop/src/{zk,zk/unified,zk/ring71_tail,ir,ir/loader,oracle}.rs`,
-  all of `dsig-whir/src`, `dsig-ring-switch/src`, `dsig-zkstripe/src`, `dsig-circle-p256/src`,
+  all of `dsig-whir/src`, `dsig-ring-switch/src`, `dsig-calltree/src`, `dsig-circle-p256/src`,
   `dsig-realcrypto/src`.
 - **Bodies read in part**: `dsig-piop/src/zk.rs:44-80, 196-225, 340-420, 1630-1680`;
   `dsig-whir/src/params.rs:1-72`, `schedule.rs:83-135, 869-900`, `plans.rs:100-160`;
@@ -100,7 +100,7 @@ Local names used throughout (defined once here):
 - **Used by**: `dsig-piop` zk, `dsig-ring-switch`, `dsig-hypergraph` zk adjoint, `dsig-dark-coord` proof [R imports].
 - **Overlaps**: Poseidon2 has a second implementation, `crates/dsig-dark-coord/src/poseidon2.rs`
   (header: same width-16, `x^3`, `R_F=8`, `R_P=22`, constants checked against Lean
-  `Dsig.Emit.Guardrail.permute`) while `dsig-zkstripe/src/commit.rs:13` uses
+  `Dsig.Emit.Guardrail.permute`) while `dsig-calltree/src/commit.rs:13` uses
   `dsig_field::poseidon2::compress` [R]. Char-2 masking is a separate design in
   `dsig-ring-switch/src/bitz_zk.rs` ("Libra refuses characteristic two") [R].
 
@@ -229,7 +229,7 @@ Local names used throughout (defined once here):
   `Dsig.Ir.IntReflect` [R headers]. These are the spec; Rust's loader and interpreter are not proved to
   refine them (theorem-chain gap 2, `notes/theorem-chain.md:76-79`) [R]. The bytes are equal by pin
   and `lake exe dsig-emit --check` [R GROUNDING].
-- **Used by**: every descriptor crate (`dsig-realcrypto`, `dsig-certs`, `dsig-agg`, `dsig-zkstripe`,
+- **Used by**: every descriptor crate (`dsig-realcrypto`, `dsig-certs`, `dsig-agg`, `dsig-calltree`,
   `dsig-dark-coord` tape loader, `dsig-slab/src/piop.rs`, `aikwua-telemetry`, `keygate-broker`,
   `panzk-passkey/src/json.rs` reads preprocessed columns) [R grep].
 - **Overlaps**: SLBC (1.21) is the binary family's constraint format, emitted by the same
@@ -300,7 +300,7 @@ Local names used throughout (defined once here):
   (`zk.rs:9-10`) [R].
 - **Used by** (production paths): `dsig-agg/src/guardrail_envelope.rs` -> `keygate-broker/src/guardrail.rs`
   (`ZkPiopProof`); `aikwua-telemetry/src/state_chain.rs` (`prove_zk`, `verify_zk_closed_with_tier`);
-  `dsig-zkstripe/src/calltree.rs:432,474`; `dsig-certs` circuits; `dsig-realcrypto` circuits
+  `dsig-calltree/src/calltree.rs:432,474`; `dsig-certs` circuits; `dsig-realcrypto` circuits
   (their only callers are tests, examples and `dsig-satkat`; see O8) [R grep].
 - **Overlaps**: `dsig-hypergraph`'s masked reverse-adjoint prover (1.17) and `dsig-dark-coord`'s
   Spartan prover (1.27) are two more hiding `Fp61` provers with their own Libra use and WHIR wiring.
@@ -563,22 +563,22 @@ Local names used throughout (defined once here):
 - **Overlaps**: the `Fp61` and SLBC versions of Datalog-like fixpoints coexist (Datalog/Strat on `Fp61`;
   ranked reasons/WFS on SLBC) [R].
 
-### 1.24 `dsig-zkstripe`: call-tree receipts
+### 1.24 `dsig-calltree`: call-tree receipts
 
 - **What**: three-hop agent workflow receipt: an XMSS-signed transcript (salted public segments,
   Poseidon2-committed private segments); one HVZK proof for hop 1 (JSON automaton `DetVpa` with redacted
   spans bound in-circuit to the signed commitments); hop 2 a public dCBOR manifest checked by the
   Lean-emitted hedge automaton directly; hop 3 recomputed byte for byte; stratified Datalog authorization
   over public facts [R `lib.rs` and module headers].
-- **Where**: `crates/dsig-zkstripe` (~4.2k incl. tests); `TranscriptSigner`, `prepare_calltree`,
-  `prove_calltree_receipt`, `verify_zkstripe_calltree_receipt`, `Receipt` (`RECEIPT_VERSION = 3`),
-  descriptors `zkstripe_json` (pin `5c5f9b93...`), `zkstripe_policy` (pin `737e5dd7...`) [R].
+- **Where**: `crates/dsig-calltree` (~4.2k incl. tests); `TranscriptSigner`, `prepare_calltree`,
+  `prove_calltree_receipt`, `verify_calltree_receipt`, `Receipt` (`RECEIPT_VERSION = 3`),
+  descriptors `calltree_json` (pin `5c5f9b93...`), `calltree_policy` (pin `737e5dd7...`) [R].
 - **Layer**: host protocol. **Proof system**: `Fp61` hiding PIOP + XMSS from `dsig-agg` [R `calltree.rs:23`].
-- **Lean**: `Dsig.ZkStripe.CallTree` (`zkstripeJson_sound`, `zkstripeJson_commit_sound`,
-  `zkstripePolicy_sat_iff`, `zkPackSegmentLimbs_inj`) [R names]. The Datalog evaluator in
+- **Lean**: `Dsig.CallTree.CallTree` (`callTreeJson_sound`, `callTreeJson_commit_sound`,
+  `callTreePolicy_sat_iff`, `zkPackSegmentLimbs_inj`) [R names]. The Datalog evaluator in
   `src/datalog.rs` is a Rust evaluator with no Lean counterpart named in its header [R].
-- **Used by**: `dsig-satkat` only; demo `examples/agentic_zkstripe_demo.rs` [R].
-- **State**: `exfil.rs` and `zkstripe_exfil.dsig.cbor` removed since 12-05 [R diff]. `net.rs` is
+- **Used by**: `dsig-satkat` only; demo `examples/agentic_calltree_demo.rs` [R].
+- **State**: `exfil.rs` and `calltree_exfil.dsig.cbor` removed since 12-05 [R diff]. `net.rs` is
   plaintext loopback framing, not TLS (header) [R].
 
 ### 1.25 Circle-P256 (a third proof system)
@@ -613,11 +613,11 @@ Local names used throughout (defined once here):
 - **What**: for every pinned descriptor, honest witness and named mutations; Lean `dsig-satcheck`
   computes verdicts and failing constraints; Rust must agree, and the Lean-weakened descriptor must accept
   the mutation (`lib.rs:1-24`) [R].
-- **Where**: `crates/dsig-satkat` (`src/{piop,agg,certs,realcrypto,zkstripe}.rs`, `kat/*.txt`,
+- **Where**: `crates/dsig-satkat` (`src/{piop,agg,certs,realcrypto,calltree}.rs`, `kat/*.txt`,
   `tests/sat_kat.rs`, `bin/satkat-write.rs`); Lean `lean/SatCheck.lean`, `Dsig.Ir.SatFast` [R].
 - **Layer**: verification harness. **Proof system**: `Fp61` descriptors only (dark-coord R1CS tapes,
   hypergraph bundles and SLBC circuits are not descriptors and not covered; theorem-chain row 12) [R].
-- **State**: `kat/zkstripe.txt` lost 8 lines since 12-05 with the exfil removal [R diff].
+- **State**: `kat/calltree.txt` lost 8 lines since 12-05 with the exfil removal [R diff].
 
 ### 1.27 `dsig-dark-coord`: collaborative Spartan + WHIR prover and dark coordination
 
@@ -678,7 +678,7 @@ Local names used throughout (defined once here):
 Edges, each with its seam.
 
 1. **Lean emitter -> both constraint formats.** `lake exe dsig-emit` (`lean/Main.lean:133-222`) writes
-   `.dsig.cbor` for `dsig-piop`, `dsig-agg`, `dsig-zkstripe`, `dsig-certs`, `dsig-realcrypto`,
+   `.dsig.cbor` for `dsig-piop`, `dsig-agg`, `dsig-calltree`, `dsig-certs`, `dsig-realcrypto`,
    `dsig-dark-coord` (R1CS tape), `dsig-hypergraph` bundles, and `.slbc` for `dsig-slab`, `dsig-certs`,
    `dsig-sheetpan` [R]. Seam: file bytes + pin (`0x21` domain); `--check` compares bytes [R GROUNDING].
 2. **Descriptor -> plain PIOP -> commitment.** `PiopDescriptor` -> `prove`/`verify` -> `Claims`
@@ -740,7 +740,7 @@ Edges, each with its seam.
 |---|---|---|
 | keygate guardrail (`dsig-agg::guardrail_envelope`) | `Fp61` hiding PIOP | `keygate-broker/src/guardrail.rs:37` [R] |
 | aikwua telemetry state chain | `Fp61` hiding PIOP, tiered | `aikwua-telemetry/src/state_chain.rs` [R] |
-| zkstripe receipts | `Fp61` hiding PIOP | 1.24 |
+| calltree receipts | `Fp61` hiding PIOP | 1.24 |
 | `dsig-certs` Datalog/Strat/Horn/Farkas/LP/tropical/NFA/Büchi | `Fp61` hiding PIOP | 1.23 |
 | `dsig-certs` ranked reasons, symbolic bisim upgrade gate | binary slab (SLBC) | 1.23 |
 | realcrypto AES-GCM, P-256, ML-DSA-65 descriptors | `Fp61` hiding PIOP; tests and satkat only | O8 |
@@ -846,7 +846,7 @@ Keccak-GKR layer protocol the prover stopped running on 2026-12-11 (`gkr.rs`, `c
 ## Not reached
 
 `lean/Dsig/Emit/**` statements (I relied on names and Rust headers); `lean/Dsig/Hypergraph/**` beyond
-one header; `lean/Dsig/DarkCoord/**`, `lean/Dsig/ZkStripe/**`; prover bodies (`zk.rs`, `unified.rs`,
+one header; `lean/Dsig/DarkCoord/**`, `lean/Dsig/CallTree/**`; prover bodies (`zk.rs`, `unified.rs`,
 `pair.rs`, `pancake_catena_weld.rs`, `dark_fba.rs`, `gr128_flow_fba.rs`, `ecdsa.rs`); `notes/law1-inventory.md`;
 `notes/theorem-chain.md` after line 122; whether `panzk-zkvm` needs hiding on its `ShaProof::Fp` segment;
 `dsig-agg` (wiring, guardrail, symphony tick) beyond its import lines.

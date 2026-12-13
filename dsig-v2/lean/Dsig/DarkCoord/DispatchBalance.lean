@@ -72,16 +72,16 @@ def portR (state digest : List R1csLin) (accs : List R1csLin) (b : TB) : List R1
     saltPairs salts.1
   let sealed := sealFromR state (pairsFlat body) digest salts.2
   let adds := cells.1.map (·.2) ++ [cost.1.2, lower.1.2]
-  ((List.range 8).map fun k => linAdd (Guardrail.at_ linOps accs k) (Guardrail.at_ linOps adds k),
+  ((List.range 8).map fun k => linAdd (atLin accs k) (atLin adds k),
    sealed)
 
-def digestWires (i : Nat) : List R1csLin := (List.range 6).map fun l => R1csLin.wire (7 + 6 * i + l)
+def digestWires (i : Nat) : List R1csLin := (List.range 13).map fun l => R1csLin.wire (7 + 13 * i + l)
 
 /-- Wires `start .. start + n` as forms (parameter blocks). -/
 def paramWires (start n : Nat) : List R1csLin := (List.range n).map fun l => R1csLin.wire (start + l)
 
-/-- The header-state parameters of provider `i` of `n`. -/
-def stateWires (n i : Nat) : List R1csLin := paramWires (7 + 6 * n + 16 * i) 16
+/-- The header-limb parameters of provider `i` of `n` (`8` `u32` limbs). -/
+def stateWires (n i : Nat) : List R1csLin := paramWires (7 + 13 * n + 8 * i) 8
 
 /-- The ports of the providers in `slots`. -/
 def portsR (n : Nat) : List Nat → List R1csLin → TB → List R1csLin × TB
@@ -93,12 +93,12 @@ def portsR (n : Nat) : List Nat → List R1csLin → TB → List R1csLin × TB
 /-- The six demand equations and the gap range check. -/
 def balanceTailR (accs : List R1csLin) (b : TB) : TB :=
   let b := (List.range 6).foldl (fun b k =>
-    linEq (Guardrail.at_ linOps accs k) (R1csLin.wire k) b) b
+    linEq (atLin accs k) (R1csLin.wire k) b) b
   let slack := unpackBits 52 b
   linEq (linSub (R1csLin.wire 6)
-    (linSub (Guardrail.at_ linOps accs 6) (Guardrail.at_ linOps accs 7))) slack.1.2 slack.2
+    (linSub (atLin accs 6) (atLin accs 7))) slack.1.2 slack.2
 
-def balanceNumParams (n : Nat) : Nat := 7 + 22 * n
+def balanceNumParams (n : Nat) : Nat := 7 + 21 * n
 
 /-- The balance relation over `n` providers. -/
 def balanceB (n : Nat) : TB :=
@@ -147,8 +147,8 @@ def portHeaderNat (epoch : List Nat) (slot : Nat) : List (Nat × Nat) :=
 def PortOk (w : Nat → Fp61) (epoch : List Nat) (i : Nat) (o : PortOpen) : Prop :=
   o.cells.length = 6 ∧ (∀ c ∈ o.cells, c < 8) ∧ o.rem < 2 ^ 14 ∧ o.cost < 2 ^ 16 ∧
   o.lower < 2 ^ 23 ∧ o.salts.length = 8 ∧
-  ∀ l < 6, (w (7 + 6 * i + l)).val =
-    Guardrail.at_ Guardrail.natOps (sealWordsNat (portHeaderNat epoch i) o.body) l
+  ∀ l < 13, (w (7 + 13 * i + l)).val =
+    atNat (sealWordsNat (portHeaderNat epoch i) o.body) l
 
 /-- The eight values a port adds to the running sums. -/
 def PortOpen.adds (o : PortOpen) : List Nat := o.cells ++ [o.cost, o.lower]
@@ -242,17 +242,17 @@ def UnpackOk (w : Nat → Fp61) (n : Nat) (r : List R1csLin × R1csLin) : Prop :
     evalR1csLin r.2 w = Fp61.ofNat (bitsNat w r.1)
 
 theorem paramWires_at {start n l : Nat} (hl : l < n) :
-    Guardrail.at_ linOps (paramWires start n) l = R1csLin.wire (start + l) := by
-  simp only [paramWires, Guardrail.at_, List.getD_eq_getElem?_getD, List.getElem?_map,
+    atLin (paramWires start n) l = R1csLin.wire (start + l) := by
+  simp only [paramWires, atLin, List.getD_eq_getElem?_getD, List.getElem?_map,
     List.getElem?_range hl, Option.map_some, Option.getD_some]
 
-theorem stateOk_of_params {w : Nat → Fp61} {start : Nat} {H : List Nat} (hH : H.length = 16)
+theorem stateOk_of_params {w : Nat → Fp61} {start : Nat} {H : List Nat} (hH : H.length = 8)
     (hLt : ∀ x ∈ H, x < p61)
-    (hw : ∀ j < 16, w (start + j) = Fp61.ofNat (H.getD j 0)) :
-    (paramWires start 16).map (fun x => (evalR1csLin x w).val) = H := by
+    (hw : ∀ j < 8, w (start + j) = Fp61.ofNat (H.getD j 0)) :
+    (paramWires start 8).map (fun x => (evalR1csLin x w).val) = H := by
   apply List.ext_getElem (by simp only [paramWires, List.length_map, List.length_range, hH])
   intro j h1 h2
-  have hj : j < 16 := by rw [hH] at h2; exact h2
+  have hj : j < 8 := by rw [hH] at h2; exact h2
   simp only [paramWires, List.getElem_map, List.getElem_range, evalR1csLin_wire]
   rw [hw j hj]
   have hx : H.getD j 0 = H[j] := by
@@ -260,25 +260,9 @@ theorem stateOk_of_params {w : Nat → Fp61} {start : Nat} {H : List Nat} (hH : 
   rw [hx]
   exact ofNat_val_of_lt (hLt _ (List.getElem_mem h2))
 
-theorem fullRounds_length {α : Type} (O : Guardrail.PermOps α) (tag : String) (rc : Nat → Nat → Nat) :
-    ∀ (l : List Nat) (s : List α), l ≠ [] → (l.foldl (Guardrail.fullRound O tag rc) s).length = 16
-  | [], _, h => absurd rfl h
-  | [r], s, _ => by simp [Guardrail.fullRound, Guardrail.matExternal]
-  | r :: r' :: rs, s, _ => by
-    rw [List.foldl_cons]
-    exact fullRounds_length O tag rc (r' :: rs) _ (List.cons_ne_nil _ _)
-
-theorem permuteNat_length (s : List Nat) : (Guardrail.permuteNat s).length = 16 := by
-  unfold Guardrail.permuteNat Guardrail.permute
-  exact fullRounds_length _ _ _ _ _ (by decide)
-
-theorem headerStateNat_length (hdr : List (Nat × Nat)) (len : Nat) :
-    (headerStateNat hdr len).length = 16 := permuteNat_length _
-
-/-- The header-state parameters of provider `i` hold the permuted header state of its port seal
-    under `epoch`. -/
+/-- The header parameters of provider `i` hold the 8 `u32` limbs of its port seal header. -/
 def StatesOk (w : Nat → Fp61) (n : Nat) (epoch : List Nat) (i : Nat) : Prop :=
-  (stateWires n i).map (fun x => (evalR1csLin x w).val) = headerStateNat (portHeaderNat epoch i) 7
+  (stateWires n i).map (fun x => (evalR1csLin x w).val) = pairsFlat (portHeaderNat epoch i)
 
 /-- One port: an opening exists, it is in range and seals to `digest`, and the sums advance by
     its values. -/
@@ -286,8 +270,8 @@ theorem portR_sound {w : Nat → Fp61} {n : Nat} {epoch : List Nat} (slot : Nat)
     (b : TB) (hSt : StatesOk w n epoch slot)
     (h : Holds w (portR (stateWires n slot) (digestWires slot) accs b).2) :
     ∃ o : PortOpen, PortOk w epoch slot o ∧
-      ∀ k < 8, evalR1csLin (Guardrail.at_ linOps (portR (stateWires n slot) (digestWires slot) accs b).1 k) w =
-        CommRingOps.add (evalR1csLin (Guardrail.at_ linOps accs k) w) (Fp61.ofNat (o.adds.getD k 0)) := by
+      ∀ k < 8, evalR1csLin (atLin (portR (stateWires n slot) (digestWires slot) accs b).1 k) w =
+        CommRingOps.add (evalR1csLin (atLin accs k) w) (Fp61.ofNat (o.adds.getD k 0)) := by
   let cells := cellsR 6 b
   let rem := unpackBits 14 cells.2
   let cost := unpackBits 16 rem.2
@@ -341,14 +325,10 @@ theorem portR_sound {w : Nat → Fp61} {n : Nat} {epoch : List Nat} (slot : Nat)
   refine ⟨o, ⟨hCellsLen, hCells8, hRu.2.2.1, hCu.2.2.1, hLu.2.2.1,
     by simp only [o, List.length_map]; exact allocBases_length 8 _, ?_⟩, ?_⟩
   · intro l hl
-    have hBodyLen : body.length = 7 := by
-      show ([(packed, R1csLin.zero), (cost.1.2, R1csLin.zero), (lower.1.2, R1csLin.zero)] ++
-        saltPairs salts.1).length = 7
-      rw [List.length_append, saltPairs_length, allocBases_length]; rfl
     have hSnd := sealFromR_words (w := w) (stateWires n slot) (portHeaderNat epoch slot) body
-      (digestWires slot) salts.2 (by rw [hBodyLen]; exact hSt) hSeal l hl
-    have hDig : Guardrail.at_ linOps (digestWires slot) l = R1csLin.wire (7 + 6 * slot + l) := by
-      simp only [digestWires, Guardrail.at_, List.getD_eq_getElem?_getD, List.getElem?_map,
+      (digestWires slot) salts.2 hSt hSeal l hl
+    have hDig : atLin (digestWires slot) l = R1csLin.wire (7 + 13 * slot + l) := by
+      simp only [digestWires, atLin, List.getD_eq_getElem?_getD, List.getElem?_map,
         List.getElem?_range hl, Option.map_some, Option.getD_some]
     rw [hDig, evalR1csLin_wire] at hSnd
     have h0 : (evalR1csLin R1csLin.zero w).val = 0 := by rw [evalR1csLin_zero]; rfl
@@ -362,11 +342,11 @@ theorem portR_sound {w : Nat → Fp61} {n : Nat} {epoch : List Nat} (slot : Nat)
     rw [hSnd, hBd]
   · intro k hk
     have hOut : (portR (stateWires n slot) (digestWires slot) accs b).1 =
-        (List.range 8).map fun k => linAdd (Guardrail.at_ linOps accs k) (Guardrail.at_ linOps adds k) := rfl
-    have hAt : Guardrail.at_ linOps ((List.range 8).map fun k =>
-        linAdd (Guardrail.at_ linOps accs k) (Guardrail.at_ linOps adds k)) k =
-        linAdd (Guardrail.at_ linOps accs k) (Guardrail.at_ linOps adds k) := by
-      simp only [Guardrail.at_, List.getD_eq_getElem?_getD, List.getElem?_map,
+        (List.range 8).map fun k => linAdd (atLin accs k) (atLin adds k) := rfl
+    have hAt : atLin ((List.range 8).map fun k =>
+        linAdd (atLin accs k) (atLin adds k)) k =
+        linAdd (atLin accs k) (atLin adds k) := by
+      simp only [atLin, List.getD_eq_getElem?_getD, List.getElem?_map,
         List.getElem?_range hk, Option.map_some, Option.getD_some]
     have hAddsEv : adds.map (fun l => evalR1csLin l w) = o.adds.map Fp61.ofNat := by
       show (cells.1.map (·.2) ++ [cost.1.2, lower.1.2]).map _ = _
@@ -375,10 +355,9 @@ theorem portR_sound {w : Nat → Fp61} {n : Nat} {epoch : List Nat} (slot : Nat)
       apply List.map_congr_left
       intro c hc
       exact (hCs.2 c hc).2
-    have hE : evalR1csLin (Guardrail.at_ linOps adds k) w = Fp61.ofNat (o.adds.getD k 0) := by
-      rw [← at_map_of_zero (O := linOps) (O' := fpOps) (f := fun l => evalR1csLin l w)
-        (evalR1csLin_zero w) adds k, hAddsEv,
-        at_map_of_zero (O := Guardrail.natOps) (O' := fpOps) (f := Fp61.ofNat) rfl o.adds k]
+    have hE : evalR1csLin (atLin adds k) w = Fp61.ofNat (o.adds.getD k 0) := by
+      rw [← atLin_map_of_zero (Fp61.ofNat 0) (fun l => evalR1csLin l w) (evalR1csLin_zero w) adds k,
+        hAddsEv, atNat_map_of_zero (Fp61.ofNat 0) Fp61.ofNat rfl o.adds k]
       rfl
     rw [hOut, hAt, evalR1csLin_linAdd, hE]
 
@@ -392,8 +371,8 @@ theorem portsR_sound {w : Nat → Fp61} {n : Nat} {epoch : List Nat} :
       Holds w (portsR n is accs b).2 →
       ∃ opens : List PortOpen, opens.length = is.length ∧
         (∀ (j : Nat) (o : PortOpen), opens[j]? = some o → PortOk w epoch (is.getD j 0) o) ∧
-        ∀ k < 8, evalR1csLin (Guardrail.at_ linOps (portsR n is accs b).1 k) w =
-          CommRingOps.add (evalR1csLin (Guardrail.at_ linOps accs k) w) (Fp61.ofNat (sumAt opens k))
+        ∀ k < 8, evalR1csLin (atLin (portsR n is accs b).1 k) w =
+          CommRingOps.add (evalR1csLin (atLin accs k) w) (Fp61.ofNat (sumAt opens k))
   | [], accs, b, _, _ => by
     refine ⟨[], rfl, fun _ _ h => by simp at h, fun k _ => ?_⟩
     simp only [portsR, sumAt, List.map, List.sum_nil]
@@ -416,7 +395,7 @@ theorem portsR_sound {w : Nat → Fp61} {n : Nat} {epoch : List Nat} :
         simp only [List.getElem?_cons_succ] at hj
         exact hOk j o' hj
     · intro k hk
-      show evalR1csLin (Guardrail.at_ linOps (portsR n is r.1 r.2).1 k) w = _
+      show evalR1csLin (atLin (portsR n is r.1 r.2).1 k) w = _
       rw [hSum k hk, hAdd k hk, LawfulCommRing.add_assoc, ← Fp61.ofNat_add_ring]
       simp only [sumAt, List.map_cons, List.sum_cons]
 
@@ -436,8 +415,8 @@ theorem linEqsFold_sound {w : Nat → Fp61} (f g : Nat → R1csLin) :
     · exact linEqsFold_sound f g ls _ hH k hk'
 
 theorem at_zeros (k : Nat) :
-    Guardrail.at_ linOps ((List.range 8).map fun _ => R1csLin.zero) k = R1csLin.zero := by
-  simp only [Guardrail.at_, List.getD_eq_getElem?_getD, List.getElem?_map]
+    atLin ((List.range 8).map fun _ => R1csLin.zero) k = R1csLin.zero := by
+  simp only [atLin, List.getD_eq_getElem?_getD, List.getElem?_map]
   cases (List.range 8)[k]? <;> rfl
 
 theorem getD_range {n j : Nat} (h : j < n) : (List.range n).getD j 0 = j := by
@@ -452,17 +431,17 @@ theorem balanceR_sound (n : Nat) (epoch : List Nat) (w : Nat → Fp61)
   let pub := allocBases (balanceNumParams n) TB.empty
   let ports := portsR n (List.range n) ((List.range 8).map fun _ => R1csLin.zero) pub.2
   let eqs := (List.range 6).foldl (fun b k =>
-    linEq (Guardrail.at_ linOps ports.1 k) (R1csLin.wire k) b) ports.2
+    linEq (atLin ports.1 k) (R1csLin.wire k) b) ports.2
   let slack := unpackBits 52 eqs
   have hTail : Holds w (linEq (linSub (R1csLin.wire 6)
-      (linSub (Guardrail.at_ linOps ports.1 6) (Guardrail.at_ linOps ports.1 7))) slack.1.2 slack.2) :=
+      (linSub (atLin ports.1 6) (atLin ports.1 7))) slack.1.2 slack.2) :=
     hH
   have hSl : Holds w slack.2 := Holds.of_keeps (keeps_linEq _ _ _) hTail
   have hEqs : Holds w eqs := Holds.of_keeps (keeps_unpackBits 52 _) hSl
   have hPorts : Holds w ports.2 := Holds.of_keeps (keeps_linEqsFold _ _ _ _) hEqs
   obtain ⟨opens, hLen, hOk, hSum⟩ := portsR_sound (List.range n) _ pub.2
     (fun i hi => hSt i (List.mem_range.mp hi)) hPorts
-  have hFin : ∀ k < 8, evalR1csLin (Guardrail.at_ linOps ports.1 k) w =
+  have hFin : ∀ k < 8, evalR1csLin (atLin ports.1 k) w =
       Fp61.ofNat (sumAt opens k) := by
     intro k hk
     rw [hSum k hk, at_zeros, evalR1csLin_zero,
@@ -478,7 +457,7 @@ theorem balanceR_sound (n : Nat) (epoch : List Nat) (w : Nat → Fp61)
     have := hOk i o hi
     rwa [getD_range hiLt] at this
   · intro k hk
-    have hE := linEqsFold_sound (w := w) (fun k => Guardrail.at_ linOps ports.1 k)
+    have hE := linEqsFold_sound (w := w) (fun k => atLin ports.1 k)
       (fun k => R1csLin.wire k) (List.range 6) ports.2 hEqs k (List.mem_range.mpr hk)
     simp only [evalR1csLin_wire] at hE
     rw [← hE, hFin k (by omega)]
@@ -490,7 +469,7 @@ theorem balanceR_sound (n : Nat) (epoch : List Nat) (w : Nat → Fp61)
 /-! ## 3. The instantiated circuit -/
 
 /-- A balance statement over `n` providers: the epoch as four `u32` limbs, the demand per cell
-    `k = 2 t + bus`, the gap cap as a field element, and the six limbs of each port digest. -/
+    `k = 2 t + bus`, the gap cap as a field element, and the 13 limbs of each port digest. -/
 structure BalanceStmt where
   epoch : List Nat
   demand : List Nat
@@ -500,11 +479,11 @@ structure BalanceStmt where
 /-- The parameter values the loader fixes (`balanceCircuit n`'s parameter layout). -/
 def BalanceStmt.params (s : BalanceStmt) (n : Nat) : List Fp61 :=
   s.demand.map Fp61.ofNat ++ [s.gap] ++ s.digests.flatMap (List.map Fp61.ofNat) ++
-    (List.range n).flatMap fun i => (headerStateNat (portHeaderNat s.epoch i) 7).map Fp61.ofNat
+    (List.range n).flatMap fun i => (pairsFlat (portHeaderNat s.epoch i)).map Fp61.ofNat
 
 def BalanceStmt.WF (s : BalanceStmt) (n : Nat) : Prop :=
   s.epoch.length = 4 ∧ (∀ x ∈ s.epoch, x < 2 ^ 32) ∧ s.demand.length = 6 ∧ (∀ x ∈ s.demand, x < p61) ∧
-  s.digests.length = n ∧ ∀ d ∈ s.digests, d.length = 6 ∧ ∀ x ∈ d, x < p61
+  s.digests.length = n ∧ ∀ d ∈ s.digests, d.length = 13 ∧ ∀ x ∈ d, x < p61
 
 theorem getD_lt_of_all {l : List Nat} (h : ∀ x ∈ l, x < p61) (i : Nat) : l.getD i 0 < p61 := by
   rw [List.getD_eq_getElem?_getD]
@@ -530,6 +509,9 @@ theorem portHeader_lt (epoch : List Nat) (hE : ∀ x ∈ epoch, x < 2 ^ 32) (i :
   · exact Nat.mod_lt _ h0
   · exact h0
 
+theorem portHeader_length (epoch : List Nat) (i : Nat) :
+    (pairsFlat (portHeaderNat epoch i)).length = 8 := rfl
+
 /-- **Soundness of the instantiated balance circuit.** For a well-formed statement over `n`
     providers, every assignment satisfying `balanceCircuit n` with its parameters fixed to
     `s.params n` satisfies `BalanceSpec n s.epoch`, whose demand, gap and digest wires are the
@@ -539,21 +521,21 @@ theorem balanceInst_sound (n : Nat) (s : BalanceStmt) (hs : s.WF n) (w : Nat →
     BalanceSpec n s.epoch (paramEnv (s.params n) w) ∧
     (∀ k < 6, paramEnv (s.params n) w k = Fp61.ofNat (s.demand.getD k 0)) ∧
     paramEnv (s.params n) w 6 = s.gap ∧
-    (∀ i < n, ∀ l < 6, (paramEnv (s.params n) w (7 + 6 * i + l)).val = (s.digests.getD i []).getD l 0) := by
+    (∀ i < n, ∀ l < 13, (paramEnv (s.params n) w (7 + 13 * i + l)).val = (s.digests.getD i []).getD l 0) := by
   rw [evalR1csTape_instTape] at h
   obtain ⟨_, hEl, hDl, hDlt, hGl, hG⟩ := hs
   have lA : (s.demand.map Fp61.ofNat ++ [s.gap]).length = 7 := by simp [hDl]
-  have hFm : ∀ d ∈ s.digests, (d.map Fp61.ofNat).length = 6 := fun d hd => by
+  have hFm : ∀ d ∈ s.digests, (d.map Fp61.ofNat).length = 13 := fun d hd => by
     rw [List.length_map]; exact (hG d hd).1
-  have lB : (s.digests.flatMap (List.map Fp61.ofNat)).length = 6 * n := by
-    rw [length_flatMap_uniform _ 6 _ hFm, hGl]
-  have hHm : ∀ i ∈ List.range n, ((headerStateNat (portHeaderNat s.epoch i) 7).map Fp61.ofNat).length = 16 :=
-    fun i _ => by rw [List.length_map, headerStateNat_length]
-  have hEnvLt : ∀ i < 7 + 22 * n, paramEnv (s.params n) w i = (s.params n).getD i (Fp61.ofNat 0) := by
+  have lB : (s.digests.flatMap (List.map Fp61.ofNat)).length = 13 * n := by
+    rw [length_flatMap_uniform _ 13 _ hFm, hGl]
+  have hHm : ∀ i ∈ List.range n, ((pairsFlat (portHeaderNat s.epoch i)).map Fp61.ofNat).length = 8 :=
+    fun i _ => by rw [List.length_map, portHeader_length]
+  have hEnvLt : ∀ i < 7 + 21 * n, paramEnv (s.params n) w i = (s.params n).getD i (Fp61.ofNat 0) := by
     intro i hi
     apply paramEnv_lt
     simp only [BalanceStmt.params, List.length_append, List.length_map, List.length_singleton, hDl]
-    rw [length_flatMap_uniform _ 6 _ hFm, hGl, length_flatMap_uniform _ 16 _ hHm, List.length_range]
+    rw [length_flatMap_uniform _ 13 _ hFm, hGl, length_flatMap_uniform _ 8 _ hHm, List.length_range]
     omega
   have eD : ∀ k < 6, paramEnv (s.params n) w k = Fp61.ofNat (s.demand.getD k 0) := by
     intro k hk
@@ -565,7 +547,7 @@ theorem balanceInst_sound (n : Nat) (s : BalanceStmt) (hs : s.WF n) (w : Nat →
       getD_append_left' (by simp [hDl] <;> omega), getD_append_right' (by simp [hDl]),
       List.length_map, hDl]
     rfl
-  have eP : ∀ i < n, ∀ l < 6, paramEnv (s.params n) w (7 + 6 * i + l) =
+  have eP : ∀ i < n, ∀ l < 13, paramEnv (s.params n) w (7 + 13 * i + l) =
       Fp61.ofNat ((s.digests.getD i []).getD l 0) := by
     intro i hi l hl
     have hiL : i < s.digests.length := by rw [hGl]; exact hi
@@ -573,22 +555,21 @@ theorem balanceInst_sound (n : Nat) (s : BalanceStmt) (hs : s.WF n) (w : Nat →
       rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hiL, Option.getD_some]
       exact List.getElem_mem hiL
     rw [hEnvLt _ (by omega), BalanceStmt.params, getD_append_left' (by simp [hDl, lB] <;> omega),
-      getD_append_right' (by simp [hDl] <;> omega), lA, show 7 + 6 * i + l - 7 = 6 * i + l by omega,
-      getD_flatMap_uniform _ 6 _ [] _ hFm i hiL l hl,
+      getD_append_right' (by simp [hDl] <;> omega), lA, show 7 + 13 * i + l - 7 = 13 * i + l by omega,
+      getD_flatMap_uniform _ 13 _ [] _ hFm i hiL l hl,
       getD_map_ofNat (by rw [(hG _ hMem).1]; exact hl)]
-  have eS : ∀ i < n, ∀ j < 16, paramEnv (s.params n) w (7 + 6 * n + 16 * i + j) =
-      Fp61.ofNat ((headerStateNat (portHeaderNat s.epoch i) 7).getD j 0) := by
+  have eS : ∀ i < n, ∀ j < 8, paramEnv (s.params n) w (7 + 13 * n + 8 * i + j) =
+      Fp61.ofNat ((pairsFlat (portHeaderNat s.epoch i)).getD j 0) := by
     intro i hi j hj
     rw [hEnvLt _ (by omega), BalanceStmt.params, getD_append_right' (by simp [hDl, lB] <;> omega),
-      List.length_append, lA, lB, show 7 + 6 * n + 16 * i + j - (7 + 6 * n) = 16 * i + j by omega,
-      getD_flatMap_uniform _ 16 _ 0 _ hHm i (by rw [List.length_range]; exact hi) j hj,
+      List.length_append, lA, lB, show 7 + 13 * n + 8 * i + j - (7 + 13 * n) = 8 * i + j by omega,
+      getD_flatMap_uniform _ 8 _ 0 _ hHm i (by rw [List.length_range]; exact hi) j hj,
       show (List.range n).getD i 0 = i by
         rw [List.getD_eq_getElem?_getD, List.getElem?_range hi, Option.getD_some],
-      getD_map_ofNat (by rw [headerStateNat_length]; exact hj)]
+      getD_map_ofNat (by rw [portHeader_length]; exact hj)]
   have hSt : ∀ i < n, StatesOk (paramEnv (s.params n) w) n s.epoch i := by
     intro i hi
-    exact stateOk_of_params (headerStateNat_length _ _)
-      (headerStateNat_lt _ _ (portHeader_lt s.epoch hEl i)) (fun j hj => eS i hi j hj)
+    exact stateOk_of_params (portHeader_length _ _) (portHeader_lt s.epoch hEl i) (fun j hj => eS i hi j hj)
   refine ⟨balanceR_sound n s.epoch _ hSt h, eD, eG, ?_⟩
   intro i hi l hl
   have hiL : i < s.digests.length := by rw [hGl]; exact hi

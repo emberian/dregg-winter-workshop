@@ -1319,7 +1319,9 @@ const fn units_over_card(num: u128, card_shr64: u128) -> u128 {
     (num << 96).div_ceil(card_shr64)
 }
 
-/// Structural parameters of one `SLB1` / `SLBZ` opening that the soundness terms depend on.
+/// Structural parameters of one `SLB1` (non-ZK) opening that the soundness terms depend on.
+/// For `SLBZ` v2 (`LNP-Lite` + `OuterLab` tail), see [`SlbzV2SoundnessConfig`] and
+/// [`slbz_v2_lnp_lite_soundness_terms`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlbSoundnessConfig {
     /// `OuterLab` rounds `k` of the Tier-1 plan.
@@ -1328,22 +1330,19 @@ pub struct SlbSoundnessConfig {
     pub bit_vars: usize,
     /// Tier-0 `R_243` Module-SIS rank `kappa_0` (`3 kappa_0` CRT relations in round 0's trace).
     pub kappa_0: usize,
-    /// `SLBZ` (masked sumchecks + `kappa_1, mu_1, mu_2` combination after the row-fold nonce).
-    pub zk: bool,
 }
 
 impl SlbSoundnessConfig {
-    /// The largest configuration the accounting covers; every term is monotone in each field.
+    /// The largest `SLB1` configuration the accounting covers; every term is monotone in each field.
     pub const WORST: Self =
-        Self { outer_rounds: OUTER_LAB_ROUNDS_MAX, bit_vars: SLB_BIT_VARS_MAX, kappa_0: SLB_KAPPA0_MAX, zk: true };
+        Self { outer_rounds: OUTER_LAB_ROUNDS_MAX, bit_vars: SLB_BIT_VARS_MAX, kappa_0: SLB_KAPPA0_MAX };
 }
 
-/// Every soundness-error term of an `SLB1` / `SLBZ` opening, each an upper bound in units of
+/// Every soundness-error term of an `SLB1` (non-ZK) opening, each an upper bound in units of
 /// `2^-160` (see [`slb_soundness_terms`] for the derivation of each term).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlbSoundnessTerms {
     pub row_fold: u128,
-    pub row_fold_zk_comb: u128,
     pub outer_fold: u128,
     pub jl: u128,
     pub trace_round0: u128,
@@ -1357,7 +1356,6 @@ pub struct SlbSoundnessTerms {
 impl SlbSoundnessTerms {
     pub const fn total(&self) -> u128 {
         self.row_fold
-            + self.row_fold_zk_comb
             + self.outer_fold
             + self.jl
             + self.trace_round0
@@ -1369,29 +1367,24 @@ impl SlbSoundnessTerms {
     }
 }
 
-/// Union bound over every soundness-error event of an `SLB1` / `SLBZ` opening at `tier`, in units
-/// of `2^-160` (each term rounded up; `p = 2^61 - 1 >= 2^60`):
+/// Union bound over every soundness-error event of an `SLB1` (non-ZK) opening at `tier`, in units
+/// of `2^-160` (each term rounded up; `p = 2^61 - 2^54 + 1 >= 2^60`):
 ///
 /// * `row_fold`: Tier-0 row fold, `T_rf / |C_243|` with `T_rf = CHAL71_MAX_TRIALS = 64` accepted
-///   `row_fold_nonce` values and `|C_243| = C(162, 46)` (distinct challenges differ mod 2, so a
-///   nonzero `Delta Y` survives one draw with probability `<= 1 / |C_243|`).
-/// * `row_fold_zk_comb` (`SLBZ` only): `kappa_1, mu_1, mu_2` are drawn after the same nonce; the
-///   combined `GF(2^162)` identity has degree `<= 319 + 1` in them: `T_rf * 320 / 2^162`.
+///   `row_fold_nonce` values and `|C_243| = C(162, 46)`.
 /// * `outer_fold`: every `OuterLab` round's degree-2 fold over `tier`'s `C_{t1, t2}` with
 ///   `tier.fold_max_trials()` nonces: `k * 2 * T / |C_{t1, t2}|`.
 /// * `jl`: every round's JL bound fails only if all `tier.jl_reps()` independent projections fail:
 ///   `k * (2^-128)^reps`.
 /// * `trace_round0`: round 0's `JL_COPIES = 3` independent copies of the trace + Tier-0 CRT +
-///   parity check, each a polynomial of total degree `<= 3 kappa_0 + 161` in
-///   `(beta, sigma_1, theta, psi, sigma_2)` over `F_p`: `((3 kappa_0 + 162) / p)^3`.
+///   parity check: `((3 kappa_0 + 162) / p)^3`.
 /// * `trace_later`: rounds `1..k`, three independent `F_p` trace equations: `(k - 1) / p^3`.
 /// * `gamma`: every round batches its trace rings with `g_t` from a set of size `p^3`: `k / p^3`.
 /// * `alpha`: every round's uniform `GF(p^70)` power batching of `< 2^64` relations: `k 2^64 / p^70`.
-/// * `gf320_batch`: `GF(2^320)` claim batching (`< 2^64` claims), mask and `N` degree-2 rounds:
-///   `(2^64 + 2N + 2) / 2^320`.
-/// * `ring_switch`: `GF(2^162)` `lambda` combination of `320` transposed limbs (degree `319`),
-///   `N - 7` degree-2 rounds, and (`SLBZ`) the mask challenge `rho_rs != 0`:
-///   `(319 + 2 (N - 7) + 2) / 2^162`.
+/// * `gf320_batch`: `GF(2^320)` claim batching (`< 2^64` claims) and `N` degree-2 rounds:
+///   `(2^64 + 2N) / 2^320`.
+/// * `ring_switch`: `GF(2^162)` `lambda` combination of `320` transposed limbs (degree `319`) and
+///   `N - 7` degree-2 rounds: `(319 + 2 (N - 7)) / 2^162`.
 pub const fn slb_soundness_terms(tier: SecurityTier, cfg: SlbSoundnessConfig) -> SlbSoundnessTerms {
     let k = cfg.outer_rounds as u128;
     let n = cfg.bit_vars as u128;
@@ -1400,8 +1393,6 @@ pub const fn slb_soundness_terms(tier: SecurityTier, cfg: SlbSoundnessConfig) ->
     let (t1, t2) = tier.chal71_split_params();
     let reps = tier.jl_reps() as u32;
     let row_fold = units_over_card(t_rf, chal243_card_shr64());
-    // `2^160 / 2^162 = 1 / 4`.
-    let row_fold_zk_comb = if cfg.zk { (t_rf * 320).div_ceil(4) } else { 0 };
     let outer_fold = units_over_card(k * 2 * tier.fold_max_trials() as u128, chal71_split_card_shr64(t1, t2));
     let jl_bits = JL_LEMMA_ERROR_LOG2 * reps;
     let jl_per_round = if jl_bits >= SOUNDNESS_UNIT_LOG2 { 1 } else { 1u128 << (SOUNDNESS_UNIT_LOG2 - jl_bits) };
@@ -1412,10 +1403,9 @@ pub const fn slb_soundness_terms(tier: SecurityTier, cfg: SlbSoundnessConfig) ->
     let gamma = k;
     let alpha = k;
     let gf320_batch = 1;
-    let rs_deg = 319 + 2 * (n - 7) + if cfg.zk { 2 } else { 0 };
+    let rs_deg = 319 + 2 * (n - 7);
     SlbSoundnessTerms {
         row_fold,
-        row_fold_zk_comb,
         outer_fold,
         jl: k * jl_per_round,
         trace_round0,
@@ -1432,8 +1422,181 @@ pub const fn slb_soundness_below_2_128(tier: SecurityTier, cfg: SlbSoundnessConf
     slb_soundness_terms(tier, cfg).total() < SOUNDNESS_BUDGET_UNITS_128
 }
 
-/// The covered `Standard128` envelope meets `2^-128` (checked at compile time).
+/// The covered `SLB1` `Standard128` envelope meets `2^-128` (checked at compile time).
 const _: () = assert!(slb_soundness_below_2_128(SecurityTier::Standard128, SlbSoundnessConfig::WORST));
+
+/// Maximum `LNP-Lite` `OuterLab` tail rounds covered by the `SLBZ` v2 soundness envelope.
+pub const SLBZ_V2_TAIL_ROUNDS_MAX: usize = 6;
+/// Maximum coprocessor mask queries covered by the `SLBZ` v2 soundness envelope.
+pub const SLBZ_V2_MASK_QUERIES_MAX: usize = 1 << 20;
+
+/// Structural parameters of one `SLBZ` v2 (`LNP-Lite` + `OuterLab` tail) opening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlbzV2SoundnessConfig {
+    /// Rounds `k_tail` of `LnpLiteShape::tail_plan`.
+    pub tail_rounds: usize,
+    /// Hypercube dimension `N` (`GF(2^320)` masked batching + `N - 7` ring-switch rounds).
+    pub bit_vars: usize,
+    /// Tier-0 `R_243` Module-SIS rank `kappa_0` (`3 kappa_0` CRT + `162` parity trace relations).
+    pub kappa_0: usize,
+    /// Number of independent `F_p` trace masks in `LnpLiteShape::lambda` (`3` for `Standard128`, `2` for `Everyday80`).
+    pub lambda: usize,
+    /// Number of coprocessor `MaskBank` sparse queries batched via `(chi_mask, eta_mask)`.
+    pub mask_queries: usize,
+}
+
+impl SlbzV2SoundnessConfig {
+    /// Worst-case `SLBZ` v2 `Standard128` envelope; every term is monotone in each field (except `lambda`, which is antitone).
+    pub const WORST_STD128: Self = Self {
+        tail_rounds: SLBZ_V2_TAIL_ROUNDS_MAX,
+        bit_vars: SLB_BIT_VARS_MAX,
+        kappa_0: SLB_KAPPA0_MAX,
+        lambda: 3,
+        mask_queries: SLBZ_V2_MASK_QUERIES_MAX,
+    };
+}
+
+/// Every soundness-error term of an `SLBZ` v2 (`LNP-Lite` + `OuterLab` tail) opening, each an
+/// exact upper bound in units of `2^-160`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlbzV2SoundnessTerms {
+    /// Front-end Tier-0 row fold: 1 challenge draw (0 nonce grinding) conditioned on the public
+    /// spectral-norm set `C_tuple` (`Pr[C_tuple] >= 1/2`), giving `<= 2 / |C_243|`.
+    pub row_fold: u128,
+    /// Front-end `kappa_1, mu_1, mu_2` combination over `GF(2^162)`: `320 / 2^162`.
+    pub row_fold_zk_comb: u128,
+    /// Masked `GF(2^320)` claim batching (`(2^64 + 2N + 2) / 2^320`).
+    pub gf320_batch: u128,
+    /// Coprocessor `MaskBank` batching over `GF(2^320)`: `(mask_queries + 1) / 2^320`.
+    pub mask_batch: u128,
+    /// Masked `GF(2^162)` ring-switch (`(319 + 2(N - 7) + 2) / 2^162`).
+    pub ring_switch: u128,
+    /// `zk_w1_statement`: `JL_COPIES = 3` independent CRT+parity trace checks (`((3 kappa_0 + 162) / p)^3`)
+    /// plus `alpha0` linear commitment batching (`1 / p^70`).
+    pub crt_parity_traces: u128,
+    /// `LNP-Lite` masked degree-2 opening challenge `c in C_{t1, t2}`: `2 / |C_{t1, t2}|`.
+    pub lnp_opening_chal: u128,
+    /// `LNP-Lite` Step 1 modular JL (`reps` independent projections): `(2^-128)^reps`.
+    pub lnp_step1_jl: u128,
+    /// `LNP-Lite` Step 2 shifted `l_inf` projection (`256` rows): `2^-256`.
+    pub lnp_step2_proj: u128,
+    /// `LNP-Lite` trace aggregation (`lambda` independent `F_p` trace masks): `p^(-lambda)`.
+    pub lnp_trace_agg: u128,
+    /// `LNP-Lite` `nu` relation batching over `GF(p^70)`: `1 / p^70`.
+    pub lnp_nu_batch: u128,
+    /// `LNP-Lite` tail `rho` batching over `GF(p^70)`: `1 / p^70`.
+    pub tail_rho_batch: u128,
+    /// `LNP-Lite` `tail_plan` `OuterLab` fold rounds: `k_tail * 2 * T / |C_{t1, t2}|`.
+    pub tail_outer_fold: u128,
+    /// `LNP-Lite` `tail_plan` `OuterLab` JL rounds: `k_tail * (2^-128)^reps`.
+    pub tail_jl: u128,
+    /// `LNP-Lite` `tail_plan` per-round trace (`p^-3`), `gamma` (`p^-3`), and `alpha` (`p^-70`).
+    pub tail_trace_gamma_alpha: u128,
+}
+
+impl SlbzV2SoundnessTerms {
+    pub const fn total(&self) -> u128 {
+        self.row_fold
+            + self.row_fold_zk_comb
+            + self.gf320_batch
+            + self.mask_batch
+            + self.ring_switch
+            + self.crt_parity_traces
+            + self.lnp_opening_chal
+            + self.lnp_step1_jl
+            + self.lnp_step2_proj
+            + self.lnp_trace_agg
+            + self.lnp_nu_batch
+            + self.tail_rho_batch
+            + self.tail_outer_fold
+            + self.tail_jl
+            + self.tail_trace_gamma_alpha
+    }
+}
+
+/// Exact union bound over every soundness-error event of an `SLBZ` v2 (`LNP-Lite` + `OuterLab` tail)
+/// opening at `tier`, in units of `2^-160` (each term rounded up).
+pub const fn slbz_v2_lnp_lite_soundness_terms(
+    tier: SecurityTier,
+    cfg: SlbzV2SoundnessConfig,
+) -> SlbzV2SoundnessTerms {
+    let k_tail = cfg.tail_rounds as u128;
+    let n = cfg.bit_vars as u128;
+    assert!(k_tail >= 1 && n >= 7 && cfg.lambda >= 1);
+    let (t1, t2) = tier.chal71_split_params();
+    let card_c71_shr64 = chal71_split_card_shr64(t1, t2);
+    let reps = tier.jl_reps() as u32;
+    let jl_bits = JL_LEMMA_ERROR_LOG2 * reps;
+    let jl_unit = if jl_bits >= SOUNDNESS_UNIT_LOG2 { 1 } else { 1u128 << (SOUNDNESS_UNIT_LOG2 - jl_bits) };
+
+    // Front-end: 1 draw (0 nonce grinding), conditioned on public spectral set (`Pr >= 1/2`): `<= 2 / |C_243|`.
+    let row_fold = units_over_card(2, chal243_card_shr64());
+    // `320 / 2^162 = 80 * 2^-160`.
+    let row_fold_zk_comb = 320u128.div_ceil(4);
+    let gf320_batch = 1;
+    // `(mask_queries + 1) / 2^320 <= 1` unit of `2^-160` for every `usize` (`mask_queries < 2^64`).
+    let _ = cfg.mask_queries;
+    let mask_batch = 1u128;
+    let rs_deg = 319 + 2 * (n - 7) + 2;
+    let ring_switch = rs_deg.div_ceil(4);
+
+    // `zk_w1_statement`: `((3 * kappa_0 + 162) / p)^3` (`p >= 2^60`) + `1 / p^70` (`alpha0`).
+    let d0 = 3 * cfg.kappa_0 as u128 + 162;
+    let crt_parity_traces = (d0 * d0 * d0).div_ceil(1 << 20) + 1;
+
+    // `LNP-Lite` terms.
+    let lnp_opening_chal = units_over_card(2, card_c71_shr64);
+    let lnp_step1_jl = jl_unit;
+    let lnp_step2_proj = 1; // `2^-256 < 2^-160`
+    // Exact `ceil(2^160 / p^lambda)`:
+    // - `lambda >= 3`: `p^3 > 2^182 > 2^160`, so `1` unit;
+    // - `lambda == 2`: `p^2 ~ 2^121.98`, `floor(p^2 / 2^64)` -> `ceil(2^96 / floor(p^2 / 2^64))` (~`2^38.02` units > `2^32`!);
+    // - `lambda == 1`: `p ~ 2^60.99`, `ceil(2^160 / p) > 2^99`.
+    let lnp_trace_agg = if cfg.lambda >= 3 {
+        1
+    } else if cfg.lambda == 2 {
+        let p_sq_shr64 = ((P as u128) * (P as u128)) >> 64;
+        (1u128 << 96).div_ceil(p_sq_shr64)
+    } else {
+        1u128 << 100
+    };
+    let lnp_nu_batch = 1;
+    let tail_rho_batch = 1;
+
+    // `LNP-Lite` `OuterLab` tail terms.
+    let tail_outer_fold = units_over_card(k_tail * 2 * tier.fold_max_trials() as u128, card_c71_shr64);
+    let tail_jl = k_tail * jl_unit;
+    let tail_trace_gamma_alpha = 3 * k_tail;
+
+    SlbzV2SoundnessTerms {
+        row_fold,
+        row_fold_zk_comb,
+        gf320_batch,
+        mask_batch,
+        ring_switch,
+        crt_parity_traces,
+        lnp_opening_chal,
+        lnp_step1_jl,
+        lnp_step2_proj,
+        lnp_trace_agg,
+        lnp_nu_batch,
+        tail_rho_batch,
+        tail_outer_fold,
+        tail_jl,
+        tail_trace_gamma_alpha,
+    }
+}
+
+/// `true` iff the exact `SLBZ` v2 `LNP-Lite` union bound is strictly below `2^-128`.
+pub const fn slbz_v2_soundness_below_2_128(tier: SecurityTier, cfg: SlbzV2SoundnessConfig) -> bool {
+    slbz_v2_lnp_lite_soundness_terms(tier, cfg).total() < SOUNDNESS_BUDGET_UNITS_128
+}
+
+/// The covered `SLBZ` v2 `Standard128` envelope meets `2^-128` (checked at compile time).
+const _: () = assert!(slbz_v2_soundness_below_2_128(
+    SecurityTier::Standard128,
+    SlbzV2SoundnessConfig::WORST_STD128
+));
 
 /// Least Module-SIS rank `kappa >= min_rank` over `Z_{p61}[X] / Phi_71(X)` at which the
 /// geometry-adjusted lift norm `sqrt(beta_sq * 71^(1/70))` satisfies `tier`'s Core-SVP
@@ -1891,7 +2054,6 @@ mod tests {
             worst,
             SlbSoundnessTerms {
                 row_fold: 1_420_200_341,
-                row_fold_zk_comb: 5_120,
                 outer_fold: 1_329_716_406,
                 jl: 4,
                 trace_round0: 17,
@@ -1899,33 +2061,49 @@ mod tests {
                 gamma: 4,
                 alpha: 4,
                 gf320_batch: 1,
-                ring_switch: 89,
+                ring_switch: 90,
             }
         );
-        // `2_749_921_989 * 2^-160 = 2^-128.643 < 2^-128`.
-        assert_eq!(worst.total(), 2_749_921_989);
+        // `2_749_916_870 * 2^-160 = 2^-128.643 < 2^-128`.
+        assert_eq!(worst.total(), 2_749_916_870);
         assert!(worst.total() < SOUNDNESS_BUDGET_UNITS_128);
         for k in 1..=OUTER_LAB_ROUNDS_MAX {
             for bit_vars in 7..=SLB_BIT_VARS_MAX {
-                for zk in [false, true] {
-                    let cfg = SlbSoundnessConfig { outer_rounds: k, bit_vars, kappa_0: SLB_KAPPA0_MAX, zk };
-                    let t = slb_soundness_terms(SecurityTier::Standard128, cfg);
-                    assert!(t.total() <= worst.total() && slb_soundness_below_2_128(SecurityTier::Standard128, cfg));
-                }
+                let cfg = SlbSoundnessConfig { outer_rounds: k, bit_vars, kappa_0: SLB_KAPPA0_MAX };
+                let t = slb_soundness_terms(SecurityTier::Standard128, cfg);
+                assert!(t.total() <= worst.total() && slb_soundness_below_2_128(SecurityTier::Standard128, cfg));
             }
         }
         // One JL projection per round (cited error `2^-128` each) breaks the budget; 64 `OuterLab`
-        // fold trials would leave `4_079_638_394` units (`2^-128.074`), so `Standard128` uses 32.
+        // fold trials would leave `4_079_633_275` units (`2^-128.074`), so `Standard128` uses 32.
         assert!(!slb_soundness_below_2_128(SecurityTier::Everyday80, SlbSoundnessConfig::WORST));
         let one_jl = worst.total() - worst.jl + OUTER_LAB_ROUNDS_MAX as u128 * (1u128 << 32);
         assert!(one_jl >= SOUNDNESS_BUDGET_UNITS_128);
         let trials_64 = worst.total() - worst.outer_fold
             + ((OUTER_LAB_ROUNDS_MAX as u128 * 2 * 64) << 96).div_ceil(c30_11);
-        assert_eq!(trials_64, 4_079_638_394);
+        assert_eq!(trials_64, 4_079_633_275);
         assert_eq!(SecurityTier::Standard128.fold_max_trials(), 32);
         assert_eq!(SecurityTier::Standard128.jl_reps(), 2);
         assert_eq!(SecurityTier::Everyday80.fold_max_trials(), CHAL71_MAX_TRIALS);
         assert_eq!(SecurityTier::Everyday80.jl_reps(), 1);
+
+        // Exact `SLBZ` v2 (`LNP-Lite` + `OuterLab` tail) union bound (`C-08`).
+        let worst_v2 = slbz_v2_lnp_lite_soundness_terms(
+            SecurityTier::Standard128,
+            SlbzV2SoundnessConfig::WORST_STD128,
+        );
+        assert!(worst_v2.total() < SOUNDNESS_BUDGET_UNITS_128);
+        assert!(worst_v2.lnp_opening_chal > 0 && worst_v2.tail_outer_fold > 0);
+        // Everyday80 (`lambda = 2` -> `p^-2 ~ 2^-122`, plus 1-rep JL `2^-128`) MUST exceed `2^-128`.
+        let ev80_v2 = slbz_v2_lnp_lite_soundness_terms(
+            SecurityTier::Everyday80,
+            SlbzV2SoundnessConfig { lambda: 2, ..SlbzV2SoundnessConfig::WORST_STD128 },
+        );
+        assert!(ev80_v2.lnp_trace_agg > SOUNDNESS_BUDGET_UNITS_128);
+        assert!(!slbz_v2_soundness_below_2_128(
+            SecurityTier::Everyday80,
+            SlbzV2SoundnessConfig { lambda: 2, ..SlbzV2SoundnessConfig::WORST_STD128 },
+        ));
     }
 
     #[test]

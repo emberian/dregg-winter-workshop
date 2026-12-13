@@ -1,0 +1,150 @@
+export type JsonObject = Record<string, unknown>;
+
+export interface ApiRequestOptions {
+  method?: "GET" | "POST";
+  body?: JsonObject;
+  timeoutMs?: number;
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number | undefined,
+    readonly details: unknown,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+const DEFAULT_API = "http://127.0.0.1:47920";
+
+export function configuredApiBase(): string {
+  const candidate = new URLSearchParams(window.location.search).get("api") ?? DEFAULT_API;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error("The ?api= setting must be a valid HTTP or HTTPS URL.");
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+    throw new Error("The API URL must use HTTP or HTTPS without embedded credentials.");
+  }
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString().replace(/\/$/, "");
+}
+
+export class DreggFiApi {
+  constructor(readonly baseUrl: string) {}
+
+  async request(path: string, options: ApiRequestOptions = {}): Promise<JsonObject> {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), options.timeoutMs ?? 30_000);
+    try {
+      const response = await fetch(`${this.baseUrl}${path}`, {
+        method: options.method ?? "GET",
+        headers: {
+          Accept: "application/json",
+          ...(options.body ? { "Content-Type": "application/json" } : {}),
+        },
+        ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      let payload: unknown = null;
+      if (text) {
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          throw new ApiError(`The daemon returned non-JSON data (HTTP ${response.status}).`, response.status, text.slice(0, 300));
+        }
+      }
+      if (!response.ok) {
+        const message = objectString(payload, "error") ?? objectString(payload, "message") ?? `HTTP ${response.status}`;
+        throw new ApiError(message, response.status, payload);
+      }
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        throw new ApiError("The daemon response must be a JSON object.", response.status, payload);
+      }
+      return payload as JsonObject;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw new ApiError("The daemon request timed out.", undefined, null);
+      }
+      throw new ApiError(error instanceof Error ? error.message : "The daemon request failed.", undefined, error);
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }
+
+  status(): Promise<JsonObject> {
+    return this.request("/v1/status");
+  }
+
+  sync(afterLeaf = 0): Promise<JsonObject> {
+    return this.request(`/v1/sync?after=${encodeURIComponent(afterLeaf)}`, { timeoutMs: 60_000 });
+  }
+
+  faucet(ownerRoot5: string, asset: string, amount: string): Promise<JsonObject> {
+    return this.request("/v1/faucet", {
+      method: "POST",
+      body: { ownerRoot5, asset, amount },
+      timeoutMs: 120_000,
+    });
+  }
+
+  swap(body: JsonObject): Promise<JsonObject> {
+    return this.request("/v1/intent/swap", { method: "POST", body, timeoutMs: 180_000 });
+  }
+
+  relayJoinSplit(body: JsonObject): Promise<JsonObject> {
+    return this.request("/v1/relay/joinsplit", { method: "POST", body, timeoutMs: 180_000 });
+  }
+
+  paywordInference(body: JsonObject): Promise<JsonObject> {
+    return this.request("/v1/payword/inference", { method: "POST", body, timeoutMs: 180_000 });
+  }
+}
+
+export function objectValue(value: unknown, key: string): unknown {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonObject)[key]
+    : undefined;
+}
+
+export function objectString(value: unknown, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const item = objectValue(value, key);
+    if (typeof item === "string" && item) return item;
+    if (typeof item === "number" && Number.isFinite(item)) return String(item);
+  }
+  return undefined;
+}
+
+export function objectNumber(value: unknown, ...keys: string[]): number | undefined {
+  for (const key of keys) {
+    const item = objectValue(value, key);
+    if (typeof item === "number" && Number.isFinite(item)) return item;
+    if (typeof item === "string" && /^\d+$/.test(item)) return Number(item);
+  }
+  return undefined;
+}
+
+export function objectBoolean(value: unknown, ...keys: string[]): boolean | undefined {
+  for (const key of keys) {
+    const item = objectValue(value, key);
+    if (typeof item === "boolean") return item;
+  }
+  return undefined;
+}
+
+export function explorerTransactionUrl(signature: string): string {
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,128}$/.test(signature)) throw new Error("The daemon returned an invalid Solana transaction signature.");
+  return `https://explorer.solana.com/tx/${encodeURIComponent(signature)}?cluster=devnet`;
+}

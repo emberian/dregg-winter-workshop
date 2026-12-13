@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 
 use dreggference_wire::pq_receipt::PqAttestation;
 use dreggference_wire::receipt::{WorkerStreamReceiptBody, sha256};
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::BinZkProfile;
 use dsig_hypergraph::kernel_receipt::{
     ChainKernel, ChainedLearningReceipt, HypergraphComputeReceipt, KernelDigest, RegionKernel,
     examples_digest, verify_chained_learning, verify_compute,
@@ -300,7 +300,7 @@ impl TwistPageVk {
         if log_k > u8::MAX as usize {
             return Err(ContinuationError::Store(PrefixUmemError::UnexpectedSlotKind("a page has at most 2^255 words")));
         }
-        let segments = dsig_slab::twist::zk_segments(&params).iter().map(|(s, v)| (format!("{prefix}/{s}"), *v)).collect();
+        let segments = dsig_slab::twist::segments(&params).iter().map(|(s, v)| (format!("{prefix}/{s}"), *v)).collect();
         Ok(Self { segments, prefix: prefix.to_owned(), params, profile, mode })
     }
 
@@ -326,10 +326,10 @@ impl TwistPageVk {
             match self.profile {
                 BinZkProfile::Everyday80 => 0u8,
                 BinZkProfile::Standard128 => 1,
+                BinZkProfile::Qrom148 => 2,
             },
             match self.mode {
-                ZkPcsMode::Ligero => 0u8,
-                ZkPcsMode::CosetBaseFold => 1,
+                ZkPcsMode::Uniform => 2u8,
             },
         ];
         digest50(
@@ -460,6 +460,7 @@ impl HttpsToolSpec {
             &[match self.profile {
                 BinZkProfile::Everyday80 => 0u8,
                 BinZkProfile::Standard128 => 1,
+                BinZkProfile::Qrom148 => 2,
             }],
         ]
         .concat()
@@ -535,6 +536,7 @@ impl PqTlsnHttpsToolSpec {
             &[match self.profile {
                 BinZkProfile::Everyday80 => 0u8,
                 BinZkProfile::Standard128 => 1,
+                BinZkProfile::Qrom148 => 2,
             }],
         ]
         .concat()
@@ -927,10 +929,10 @@ impl AgentPendingForm {
             match self.profile {
                 BinZkProfile::Everyday80 => 0u8,
                 BinZkProfile::Standard128 => 1,
+                BinZkProfile::Qrom148 => 2,
             },
             match self.mode {
-                ZkPcsMode::Ligero => 0u8,
-                ZkPcsMode::CosetBaseFold => 1,
+                ZkPcsMode::Uniform => 2u8,
             },
         ];
         digest50(
@@ -1309,7 +1311,7 @@ mod tests {
     const ASSET: BushelId = 0xA55E_0001;
     const GRANT_CAP: u64 = 500;
     const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
-    const MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
+    const MODE: ZkPcsMode = ZkPcsMode::Uniform;
     /// The result cell of every form here: region `[1, 0, 1]` of the genesis store.
     fn result_cell() -> UmemCell {
         BitPrefix::from_bits([true, false, true])
@@ -2483,7 +2485,7 @@ mod tests {
         use dsig_twist::{Init, Op as TwistOp, TwistWitness};
         const LOG_K: usize = 5;
         const LOG_T: usize = 10;
-        let vk = TwistPageVk::ram("ram", LOG_K, LOG_T, PROFILE, ZkPcsMode::Ligero).unwrap();
+        let vk = TwistPageVk::ram("ram", LOG_K, LOG_T, PROFILE, ZkPcsMode::Uniform).unwrap();
         let layout = vk.layout().unwrap();
         let mem0: Vec<u64> = (0..32u64).map(|k| 0xABCD_0000 + k).collect();
         let ops: Vec<TwistOp> = (0..(1 << LOG_T))
@@ -2491,7 +2493,7 @@ mod tests {
             .collect();
         let (w1, mem1) = TwistWitness::execute_ops(&vk.params, &Init::Image(mem0.clone()), &ops).unwrap();
         let mut rng = XofRng::from_seed([0x61; 32]);
-        let chain = prove_umem_chain(&layout, "ram", &vk.params, mem0, &[w1], vec![mem1], PROFILE, ZkPcsMode::Ligero, &mut rng)
+        let chain = prove_umem_chain(&layout, "ram", &vk.params, mem0, &[w1], vec![mem1], PROFILE, ZkPcsMode::Uniform, &mut rng)
             .unwrap();
         let (r0, r1) = (chain.roots[0], chain.roots[1]);
         let page = BitPrefix::from_bits([false]);
@@ -2538,7 +2540,7 @@ mod tests {
         let t1 = twist_tag(&host, &after.root(), &turn);
         assert_eq!(what(host.step_agent_twist(AGENT_BUSHEL, 2, &turn, &t1)), "twist turn does not start at the root the page holds");
         // A turn under another key, or on a page that is not RAM, is refused by the boundary itself.
-        let other_vk = TwistPageVk::ram("ram", LOG_K, LOG_T, BinZkProfile::Standard128, ZkPcsMode::Ligero).unwrap();
+        let other_vk = TwistPageVk::ram("ram", LOG_K, LOG_T, BinZkProfile::Standard128, ZkPcsMode::Uniform).unwrap();
         assert_eq!(genesis.step_twist(&other_vk, &turn), Err(ContinuationError::SpecMismatch("the Twist turn names another page key")));
         let on_result_cell = TwistPageTurn { page: BitPrefix::from_bits([true, false]), ..turn.clone() };
         assert!(matches!(genesis.step_twist(&vk, &on_result_cell), Err(ContinuationError::Store(_))));

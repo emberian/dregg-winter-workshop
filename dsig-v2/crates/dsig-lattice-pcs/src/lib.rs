@@ -2,7 +2,11 @@
 //! polynomial commitment scheme over the field ring `R_{p61} = Z_{p61}[X] / Phi_71(X) = GF(p61^70)`.
 //!
 //! Binding rests on Module-SIS over `Z_{p61}[X] / Phi_71(X)` with every tier and every folding
-//! round sized to `delta_0 <= 1.0045` (`>= 128`-bit Module-SIS security); the retired split ring
+//! round sized via [`ring71::sis_rank_ring71_for_tier`] to match [`ring71::SecurityTier`]:
+//! [`ring71::SecurityTier::Everyday80`] (the default) targets `delta_0 <= 1.0045` (`beta = 335`,
+//! `97.8`-bit classical BDGL16 / `86.1`-bit quantum CL21 Core-SVP), and
+//! [`ring71::SecurityTier::Standard128`] targets `delta_0 <= 1.003409` (`beta = 499`, `145.7`-bit
+//! classical / `128.2`-bit quantum Core-SVP). The retired split ring
 //! `X^64 + 1` is kept only under `#[cfg(test)]` for historical zero-divisor regression tests.
 //!
 //! `#![no_std]`-compatible: with `default-features = false` only the zero-allocator
@@ -20,7 +24,13 @@ extern crate alloc;
 #[cfg(feature = "alloc")]
 pub mod ajtai_int8;
 #[cfg(feature = "alloc")]
+pub mod ajtai_verkle;
+#[cfg(feature = "std")]
+pub mod co_akita71;
+#[cfg(feature = "alloc")]
 pub mod commit;
+#[cfg(feature = "alloc")]
+pub mod fastbool;
 #[cfg(feature = "alloc")]
 pub mod fold_rel;
 #[cfg(all(test, feature = "alloc"))]
@@ -33,10 +43,13 @@ pub mod golomb_rice;
 pub mod jl;
 #[cfg(feature = "std")]
 pub mod lnp_lite;
+#[cfg(feature = "alloc")]
+pub mod micro_payment_fold;
 #[cfg(feature = "std")]
 pub mod mlwe_hiding;
 #[cfg(feature = "alloc")]
 pub mod outer_lab;
+pub mod outer_lab_nostd;
 #[cfg(feature = "alloc")]
 pub mod params;
 pub mod pikkufold;

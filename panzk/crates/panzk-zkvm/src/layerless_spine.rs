@@ -39,8 +39,7 @@ use dark_pouw::chain::{
     VerifiedDpwtCheckpoint, verify_dpwt_checkpoint_block_with_content,
 };
 use dark_pouw::xof::Digest as Digest32;
-use dsig_binfield::{BinTarget, BinTranscript};
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_compress::{
     SecurityTier, SlabCircuitSlbzError, SlabCircuitSlbzProof, prove_slab_circuit_slbz_v2,
     verify_slab_circuit_slbz_v2,
@@ -48,14 +47,15 @@ use dsig_compress::{
 use dsig_field::keccak::{DIGEST_BYTES, digest50_framed as digest50_tagged, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
+use dsig_slab::hidden::{Coprocessor, HiddenProof};
 use dsig_slab::layout::Layout;
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabBatchItem, SlabBatchProof, SlabCircuitError, SlabCircuitProof, prove_slab_circuit,
     prove_slab_circuit_batch, verify_slab_circuit, verify_slab_circuit_batch,
 };
-use dsig_slab::wiring::{Wiring, WiringZk, WiringZkProof};
-use dsig_slab::word_ops::{WordAndZkCo, WordAndZkProof, WordCircuitBundle};
-use dsig_slab::zk::{ZkCoProver, ZkPcsMode, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::wiring::{Wiring, WiringProof};
+use dsig_slab::word_ops::{WordAndCo, WordAndProof, WordCircuitBundle};
+use dsig_slab::zk::{ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 
 use crate::bundle::{WordBundleStatement, WordBundleZkProof};
 use crate::bushel_host::{
@@ -991,8 +991,8 @@ pub struct ConservationK4Proof {
     pub native_asset: u64,
     pub fee: u64,
     pub legs: [ConservationK4Leg; 4],
-    pub word_proof: WordAndZkProof,
-    pub wiring_proof: WiringZkProof,
+    pub word_proof: HiddenProof<WordAndProof>,
+    pub wiring_proof: HiddenProof<WiringProof>,
     pub opening: ZkSlabOpening,
 }
 
@@ -1107,8 +1107,8 @@ pub struct BushelTabTurnProof<P = core::convert::Infallible> {
 // A turn's escrow state and conservation legs are proved on `ZkSlabProver`: every proof a spine
 // turn carries is a hiding one.
 dsig_slab::impl_hiding_proof!(ConservationK4Proof);
-const _: () = dsig_slab::zk::assert_hiding::<WordAndZkProof>();
-const _: () = dsig_slab::zk::assert_hiding::<WiringZkProof>();
+const _: () = dsig_slab::zk::assert_hiding::<HiddenProof<WordAndProof>>();
+const _: () = dsig_slab::zk::assert_hiding::<HiddenProof<WiringProof>>();
 const _: () = dsig_slab::zk::assert_hiding::<ZkSlabOpening>();
 const _: () = dsig_slab::zk::assert_hiding::<WordBundleZkProof>();
 const _: () = dsig_slab::zk::assert_hiding::<SlabCircuitProof>();
@@ -1308,7 +1308,7 @@ fn solve_causal_lean_wprg_witness(
 
 fn build_conservation_k4_wiring(
     layout: &Layout,
-    co: &WordAndZkCo<'_>,
+    co: &WordAndCo<'_>,
     bundle: &WordCircuitBundle,
     inputs: &[u64; 25],
 ) -> Wiring {
@@ -1347,9 +1347,44 @@ fn conservation_k4_rng(seed: [u8; 32], stmt: &[u8], witness: &[u64]) -> XofRng {
     XofRng::bound(seed, PROVER_RNG_CONSERVATION_K4, &[stmt], &[witness])
 }
 
-/// Prove a sorted `K = 4` conservation turn directly on Lean's pinned `conservation_k4.wprog`.
+/// Prove a sorted `K = 4` conservation turn directly on Lean's pinned `conservation_k4.wprog`,
+/// mixing fresh OS CSPRNG entropy with `seed` by default.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_conservation_k4_proof(
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+    native_asset: u64,
+    fee: u64,
+    legs: [ConservationK4Leg; 4],
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<ConservationK4Proof, SpineError> {
+    let fresh = crate::fresh_zk_seed(b"panzk-zkvm/layerless/conservation_k4/fresh-seed/v1", seed)
+        .map_err(|e| SpineError::Circuit(format!("operating-system entropy unavailable: {e}")))?;
+    prove_conservation_k4_proof_with_fixed_seed_for_testing(
+        anchor_tct_root,
+        era_idx,
+        bucket,
+        nfs,
+        cms,
+        expiry_era,
+        native_asset,
+        fee,
+        legs,
+        profile,
+        mode,
+        fresh,
+    )
+}
+
+/// Deterministic test-only twin of [`prove_conservation_k4_proof`] keyed solely on `seed`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_conservation_k4_proof_with_fixed_seed_for_testing(
     anchor_tct_root: Digest50,
     era_idx: u8,
     bucket: EnvelopeBucket,
@@ -1372,43 +1407,49 @@ pub fn prove_conservation_k4_proof(
     let sys = &bundle.and_system;
     let layout = Layout::new(&[("cons", sys.segment_vars())])
         .map_err(|e| SpineError::Circuit(format!("layout: {e:?}")))?;
-    let co = WordAndZkCo::new(&layout, "cons", sys)
+    let co = WordAndCo::new(&layout, "cons", sys)
         .map_err(|e| SpineError::Circuit(format!("word co: {e:?}")))?;
     let wiring = build_conservation_k4_wiring(&layout, &co, bundle, &inputs);
-    let wiring_zk = WiringZk(&wiring);
 
     let stmt =
         conservation_k4_statement_bytes(&anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era, &inputs);
     let mut rng = conservation_k4_rng(seed, &stmt, &witness);
     let mut data = vec![0u64; layout.words()];
-    co.fill(&layout, &witness, &mut data, &mut rng);
+    co.fill(&layout, &witness, &mut data);
     let shapes = vec![
-        ZkCoProver::mask_degrees(&co, &layout),
-        ZkCoProver::mask_degrees(&wiring_zk, &layout),
+        co.hidden_shape(&layout).mask_shape(),
+        wiring.hidden_shape(&layout).mask_shape(),
     ];
-    let mut tp = BinTranscript::new(PROTOCOL_CONSERVATION_K4);
-    let mut sp = ZkSlabProver::commit_with_mode(
-        layout, &data, &shapes, &stmt, profile, mode, &mut rng, &mut tp,
-    )
-    .map_err(|e| SpineError::Circuit(format!("commit: {e:?}")))?;
-    let word_proof = sp
-        .run(&co, &mut rng, &mut tp)
-        .map_err(|e| SpineError::Circuit(format!("prove word: {e:?}")))?;
-    let wiring_proof = sp
-        .run(&wiring_zk, &mut rng, &mut tp)
-        .map_err(|e| SpineError::Circuit(format!("prove wiring: {e:?}")))?;
-    let opening = sp
-        .open_slab(&mut tp)
-        .map_err(|e| SpineError::Circuit(format!("open: {e:?}")))?;
-    Ok(ConservationK4Proof {
-        anchor_tct_root,
-        native_asset,
-        fee,
-        legs,
-        word_proof,
-        wiring_proof,
-        opening,
-    })
+    const MAX_GP_RETRIES: usize = 16;
+    for attempt in 0..MAX_GP_RETRIES {
+        let mut tp = BinTranscript::new(PROTOCOL_CONSERVATION_K4);
+        let mut sp = ZkSlabProver::commit_with_mode(
+            layout.clone(), &data, &shapes, &stmt, profile, mode, &mut rng, &mut tp,
+        )
+        .map_err(|e| SpineError::Circuit(format!("commit: {e:?}")))?;
+        let word_proof = sp
+            .run_hidden(&co, &mut rng, &mut tp)
+            .map_err(|e| SpineError::Circuit(format!("prove word: {e:?}")))?;
+        let wiring_proof = sp
+            .run_hidden(&wiring, &mut rng, &mut tp)
+            .map_err(|e| SpineError::Circuit(format!("prove wiring: {e:?}")))?;
+        match sp.open_slab(&mut tp) {
+            Ok(opening) => {
+                return Ok(ConservationK4Proof {
+                    anchor_tct_root,
+                    native_asset,
+                    fee,
+                    legs,
+                    word_proof,
+                    wiring_proof,
+                    opening,
+                });
+            }
+            Err(ZkSlabError::GeneralPosition) if attempt + 1 < MAX_GP_RETRIES => continue,
+            Err(e) => return Err(SpineError::Circuit(format!("open: {e:?}"))),
+        }
+    }
+    Err(SpineError::Circuit("open: Uniform general-position retries exhausted".into()))
 }
 
 /// Verify a [`ConservationK4Proof`] against Lean's pinned `conservation_k4.wprog`.
@@ -1428,13 +1469,12 @@ pub fn verify_conservation_k4_proof(
     let sys = &bundle.and_system;
     let layout = Layout::new(&[("cons", sys.segment_vars())])
         .map_err(|e| SpineError::Circuit(format!("layout: {e:?}")))?;
-    let co = WordAndZkCo::new(&layout, "cons", sys)
+    let co = WordAndCo::new(&layout, "cons", sys)
         .map_err(|e| SpineError::Circuit(format!("word co: {e:?}")))?;
     let wiring = build_conservation_k4_wiring(&layout, &co, bundle, &inputs);
-    let wiring_zk = WiringZk(&wiring);
     let shapes = vec![
-        ZkCoProver::mask_degrees(&co, &layout),
-        ZkCoProver::mask_degrees(&wiring_zk, &layout),
+        co.hidden_shape(&layout).mask_shape(),
+        wiring.hidden_shape(&layout).mask_shape(),
     ];
     let stmt = conservation_k4_statement_bytes(
         &proof.anchor_tct_root,
@@ -1456,9 +1496,9 @@ pub fn verify_conservation_k4_proof(
         &mut tv,
     )
     .map_err(|e| SpineError::Circuit(format!("verifier init: {e:?}")))?;
-    sv.run(&co, &proof.word_proof, &mut tv)
+    sv.run_hidden(&co, &proof.word_proof, &mut tv)
         .map_err(|e| SpineError::Circuit(format!("verify word: {e:?}")))?;
-    sv.run(&wiring_zk, &proof.wiring_proof, &mut tv)
+    sv.run_hidden(&wiring, &proof.wiring_proof, &mut tv)
         .map_err(|e| SpineError::Circuit(format!("verify wiring: {e:?}")))?;
     sv.finish_slab(&proof.opening, &mut tv)
         .map_err(|e| SpineError::Circuit(format!("finish: {e:?}")))
@@ -1625,7 +1665,9 @@ pub fn prove_permuted_conservation_k4_proof(
     let pub_io = PermutedConservationK4Proof::pub_io(target, &unsorted_legs);
     let witness = build_permuted_conservation_witness(target, &unsorted_legs)?;
     let ctx = permuted_conservation_context(&anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
-    let mut rng = XofRng::from_seed(seed);
+    let fresh = crate::fresh_zk_seed(b"panzk-zkvm/layerless/permuted_k4/fresh-seed/v1", seed)
+        .map_err(|e| SpineError::Circuit(format!("operating-system entropy unavailable: {e}")))?;
+    let mut rng = XofRng::from_seed(fresh);
     let slab_proof = prove_slab_circuit(circuit, &pub_io, &witness, &ctx, profile, mode, &mut rng)?;
     Ok(PermutedConservationK4Proof { anchor_tct_root, target, unsorted_legs, slab_proof })
 }
@@ -1725,7 +1767,9 @@ pub fn prove_permuted_conservation_k4_batch(
         .map(|(pub_io, context)| SlabBatchItem { circuit, pub_io, context })
         .collect();
     let witness_refs: Vec<&[u64]> = witnesses.iter().map(Vec::as_slice).collect();
-    let mut rng = XofRng::from_seed(seed);
+    let fresh = crate::fresh_zk_seed(b"panzk-zkvm/layerless/permuted_k4_batch/fresh-seed/v1", seed)
+        .map_err(|e| SpineError::Circuit(format!("operating-system entropy unavailable: {e}")))?;
+    let mut rng = XofRng::from_seed(fresh);
     Ok(prove_slab_circuit_batch(&items, &witness_refs, profile, mode, &mut rng)?)
 }
 
@@ -1748,7 +1792,9 @@ pub fn prove_permuted_conservation_k4_slbz_v2(
     let pub_io = PermutedConservationK4Proof::pub_io(target, &unsorted_legs);
     let witness = build_permuted_conservation_witness(target, &unsorted_legs)?;
     let ctx = permuted_conservation_context(&anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
-    let mut rng = XofRng::from_seed(seed);
+    let fresh = crate::fresh_zk_seed(b"panzk-zkvm/layerless/permuted_k4_slbz/fresh-seed/v1", seed)
+        .map_err(|e| SpineError::Circuit(format!("operating-system entropy unavailable: {e}")))?;
+    let mut rng = XofRng::from_seed(fresh);
     let slab_proof = prove_slab_circuit_slbz_v2(circuit, &pub_io, &witness, &ctx, tier, &mut rng)?;
     Ok(PermutedConservationK4SlbzProof { anchor_tct_root, target, unsorted_legs, slab_proof })
 }
@@ -3691,7 +3737,7 @@ mod tests {
             nft_depth: 6,
             tct_log2_capacity: 8,
             zk_profile: BinZkProfile::Everyday80,
-            zk_pcs_mode: ZkPcsMode::CosetBaseFold,
+            zk_pcs_mode: ZkPcsMode::Uniform,
         }
     }
 
@@ -3752,7 +3798,7 @@ mod tests {
             [1, 0, 2],
             honest_legs,
             BinZkProfile::Everyday80,
-            ZkPcsMode::CosetBaseFold,
+            ZkPcsMode::Uniform,
             [0x33; 32],
         )
         .expect("unsorted 8-leg 128-bit-carry honest turn must prove on Lean SLBC");
@@ -3764,7 +3810,7 @@ mod tests {
             &cms,
             None,
             BinZkProfile::Everyday80,
-            ZkPcsMode::CosetBaseFold,
+            ZkPcsMode::Uniform,
         )
         .expect("unsorted 8-leg proof must verify");
 
@@ -4400,7 +4446,7 @@ mod tests {
 
         // 4. Tampered ZkSlab proof rejected atomically.
         let mut bad_zk_p = good_p;
-        bad_zk_p.wiring_proof.value ^= dsig_binfield::BinExt::ONE;
+        bad_zk_p.wiring_proof.tamper_for_test(|inner, _, _, _| inner.parts[0].value ^= dsig_binfield::BinExt::ONE);
         let res = host.apply_checkpoint_block(&CheckpointBlock {
             turns: vec![TurnEnvelope {
                 proof: TurnProof::ConservationK4(Box::new(bad_zk_p)),
@@ -5909,13 +5955,21 @@ mod tests {
         };
         assert_eq!(draws(0), draws(0));
         assert!(draws(0).iter().zip(draws(5)).all(|(a, b)| *a != b), "blinds shared across turns");
-        let prove = || {
-            prove_conservation_k4_proof(
+        let prove_fixed = || {
+            prove_conservation_k4_proof_with_fixed_seed_for_testing(
                 anchor, 1, EnvelopeBucket::Small, &nfs, &cms, None, NATIVE_ASSET, 10, legs(0),
-                BinZkProfile::Everyday80, ZkPcsMode::Ligero, [0x10; 32],
+                BinZkProfile::Everyday80, ZkPcsMode::Uniform, [0x10; 32],
             )
             .unwrap()
         };
-        assert_eq!(prove(), prove(), "one seed, one turn: one proof");
+        assert_eq!(prove_fixed(), prove_fixed(), "fixed-seed testing twin is deterministic");
+        let prove_fresh = || {
+            prove_conservation_k4_proof(
+                anchor, 1, EnvelopeBucket::Small, &nfs, &cms, None, NATIVE_ASSET, 10, legs(0),
+                BinZkProfile::Everyday80, ZkPcsMode::Uniform, [0x10; 32],
+            )
+            .unwrap()
+        };
+        assert_ne!(prove_fresh(), prove_fresh(), "default hiding prover mixes fresh OS CSPRNG entropy");
     }
 }

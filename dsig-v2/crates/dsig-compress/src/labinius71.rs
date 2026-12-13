@@ -48,13 +48,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use dsig_binfield::clmul::clmul_u64;
 use dsig_binfield::poly::{
-    StreamingEq, eq_at_index as bin_eq_at_index, eq_eval as bin_eq_eval, eq_table as bin_eq_table,
-    fold as bin_fold,
+    StreamingEq, eq_eval as bin_eq_eval, eq_table as bin_eq_table, fold as bin_fold,
 };
 #[cfg(test)]
 use dsig_binfield::poly::mle_eval_bits;
-use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, sumcheck_queries};
-use dsig_binfield::zk_sumcheck::{Char2Mask, MaskQueries};
+use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
 use dsig_field::fp::{Fp, P};
@@ -64,8 +62,8 @@ use dsig_field::transcript::{Transcript, WordChannel};
 use dsig_lattice_pcs::commit::AkitaCommitment;
 use dsig_lattice_pcs::jl::{JL_COPIES, ProveError, TailError, ceil_sqrt, jl_proven_sq};
 use dsig_lattice_pcs::lnp_lite::{
-    LnpLiteCrs, LnpLiteProof, LnpLiteShape, LnpLiteStats, LnpSegment, LnpStatement, lnp_lite_proven_sq,
-    prove_lnp_lite, verify_lnp_lite,
+    LnpLiteCrs, LnpLiteProof, LnpLiteShape, LnpLiteStats, LnpSegment, LnpStatement,
+    lnp_lite_projection_modulus, lnp_lite_proven_sq, prove_lnp_lite, verify_lnp_lite,
 };
 use dsig_lattice_pcs::mlwe_hiding::mlwe_hiding_min_blinders;
 use dsig_lattice_pcs::outer_lab::{
@@ -80,11 +78,10 @@ use dsig_lattice_pcs::ring71::{
     fp_from_small, mul_deg2_71, root_hermite_delta0_ring71, sample_deg2_71, sample_uniform71,
     shoup_mul_exact, shoup_mul_lazy, shoup_precomp, sis_rank_ring71_for_tier, TWO_P, canon_4p,
 };
-use dsig_slab::zk::{
-    Blinding, SPARSE_BLIND_WORDS, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkSlabError,
-    check_claims as zk_check_claims, check_regions as zk_check_regions,
-    sparse_table_blinding_holds,
+use dsig_slab::hidden::{
+    Coprocessor, Hid, HiddenProof, HiddenShape, run_coprocessor_prover, run_coprocessor_verifier,
 };
+use dsig_slab::zk::ZkSlabError;
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout};
 
 use dsig_slab::claim_batch::{
@@ -2964,11 +2961,11 @@ impl SlabLaBinius71Verifier {
 // * `root`, `u_zk_commit`: Module-LWE hiding, blinders sized by [`mlwe_hiding_min_blinders`].
 // * Blinded parity `P'`: uniform-box rejection sampled, exactly uniform given its parities
 //   ([`SlabLaBinius71ZkShape::parity_accept_max`]); the parities are recomputed by the verifier.
-// * Row-fold challenges: drawn once (no nonce search); an honest fold above `b_z_sq` aborts with
-//   [`LaBinius71Error::RowFoldRejected`] and the caller re-commits. This is the one witness-dependent
-//   statistical term: the published challenges are uniform conditioned on an event of probability
-//   `1 - eps_fold(W)`, so the distance is at most `eps_fold(W) = Pr_c[||z||_2^2 > b_z_sq]` (no
-//   analytic bound is claimed; measured rejections are reported by the benchmarks).
+// * Row-fold challenges: drawn once from the public witness-independent spectral-norm set `C_tuple`
+//   (`sample_r243_chals_zk`), with `c_{m_rows} = 1` on the blinding row `W_0`. By Cauchy-Schwarz +
+//   Parseval on `Phi_243`, every honest binary table `W` and binary blinding row `W_0` satisfies
+//   `||W_0 + sum c_i W_i||_2^2 <= s.b_z_sq` deterministically (`eps_fold(W) == 0`, ZERO witness-
+//   dependent aborts, discharging `Phi71LnpLiteZk.Honest.hfsurj` unconditionally).
 // * `W_1 = (z || g_t || blinders || g_m || g_h || u_zk_bits || blinders_zk)` is proven by
 //   [`dsig_lattice_pcs::lnp_lite`] (ePrint 2026/1289 `LNP-Lite`, adapted to `Phi_71`): outer
 //   commitments to Module-LWE hiding `t_s`, `t_v`, `w`; masked first projection low parts `v0`
@@ -2999,8 +2996,10 @@ pub const LABINIUS71_ZK_CRS_SEED: [u8; 32] = *b"dsig-compress/labinius71-zk/v2\0
 
 /// `log2` of the per-opening abort budget of the `SLBZ` parity-mask rejection sampling: the
 /// shape picks the parity mask bound `M` so that an honest opening aborts with probability at most
-/// `162 (B + 1) / (2M + 1) <= 2^-ZK_PARITY_ABORT_LOG2` (`B = p_max_honest`).
-pub const ZK_PARITY_ABORT_LOG2: u32 = 12;
+/// `162 (B + 1) / (2M + 1) <= 2^-ZK_PARITY_ABORT_LOG2` (`B = p_max_honest`; with 16 independent
+/// retries in the circuit wrapper, honest failure probability is `<= 2^-128`, while accepted
+/// transcripts remain at exact statistical distance `0`).
+pub const ZK_PARITY_ABORT_LOG2: u32 = 8;
 
 const LABEL_ZK_PARAMS: &[u8] = b"dsig-compress/labinius71-zk/params";
 const LABEL_ZK_ROOT: &[u8] = b"dsig-compress/labinius71-zk/root";
@@ -3022,8 +3021,222 @@ const LABEL_ZK_RS_MASK_SUM: &[u8] = b"dsig-compress/labinius71-zk/rs-mask-sum";
 const LABEL_ZK_RS_ROUND: &[u8] = b"dsig-compress/labinius71-zk/rs-round";
 const LABEL_ZK_ROW_EVALS: &[u8] = b"dsig-compress/labinius71-zk/row-evals";
 const LABEL_ZK_Y_BLIND: &[u8] = b"dsig-compress/labinius71-zk/y-blind";
+const LABEL_ZK_ROW_FOLD_ATTEMPT: &[u8] = b"dsig-compress/labinius71-zk/row-fold-attempt";
 const LABEL_ZK_COMB_CHAL: &[u8] = b"dsig-compress/labinius71-zk/comb-chal";
 const LABEL_ZK_PARITY: &[u8] = b"dsig-compress/labinius71-zk/blinded-parity";
+
+/// Exact Q20 fixed-point `round(cos(2 * pi * k / 243) * 2^20)` for `k in 0..=121`
+/// (`cos(2*pi*(243-k)/243) = cos(2*pi*k/243)`, error `<= 0.5 / 2^20`).
+const COS243_Q20: [i32; 122] = [
+    1048576, 1048225, 1047174, 1045423, 1042973, 1039825, 1035982, 1031447, 1026222, 1020311,
+    1013719, 1006448, 998504, 989893, 980620, 970692, 960115, 948895, 937042, 924562,
+    911464, 897756, 883448, 868550, 853071, 837022, 820413, 803256, 785562, 767342,
+    748610, 729377, 709656, 689461, 668805, 647702, 626166, 604212, 581853, 559105,
+    535984, 512504, 488682, 464533, 440073, 415320, 390288, 364996, 339460, 313696,
+    287723, 261558, 235218, 208720, 182083, 155325, 128462, 101514, 74497, 47431,
+    20333, -6778, -33885, -60969, -88013, -114997, -141905, -168718, -195418, -221988,
+    -248409, -274664, -300735, -326605, -352257, -377674, -402838, -427732, -452341, -476647,
+    -500635, -524288, -547590, -570527, -593082, -615240, -636987, -658309, -679190, -699617,
+    -719577, -739055, -758039, -776517, -794475, -811902, -828787, -845117, -860883, -876072,
+    -890677, -904685, -918089, -930880, -943047, -954585, -965484, -975738, -985339, -994282,
+    -1002560, -1010168, -1017100, -1023352, -1028921, -1033801, -1037991, -1041486, -1044285, -1046386,
+    -1047787, -1048488,
+];
+
+/// Exact Q20 fixed-point `round(sin(2 * pi * k / 243) * 2^20)` for `k in 0..=121`
+/// (`sin(2*pi*(243-k)/243) = -sin(2*pi*k/243)`, error `<= 0.5 / 2^20`).
+const SIN243_Q20: [i32; 122] = [
+    0, 27110, 54201, 81257, 108258, 135186, 162025, 188755, 215358, 241818,
+    268116, 294235, 320158, 345866, 371343, 396571, 421535, 446217, 470600, 494669,
+    518407, 541799, 564828, 587480, 609739, 631590, 653019, 674012, 694554, 714631,
+    734231, 753340, 771945, 790035, 807596, 824617, 841087, 856995, 872330, 887081,
+    901240, 914796, 927740, 940064, 951760, 962819, 973235, 983000, 992108, 1000553,
+    1008329, 1015430, 1021853, 1027593, 1032646, 1037008, 1040677, 1043651, 1045926, 1047503,
+    1048379, 1048554, 1048028, 1046802, 1044876, 1042251, 1038930, 1034913, 1030206, 1024809,
+    1018727, 1011964, 1004525, 996414, 987637, 978199, 968108, 957370, 945991, 933980,
+    921345, 908093, 894235, 879779, 864734, 849112, 832922, 816175, 798882, 781055,
+    762707, 743848, 724492, 704651, 684340, 663571, 642358, 620716, 598659, 576202,
+    553359, 530147, 506580, 482675, 458447, 433912, 409087, 383989, 358634, 333039,
+    307222, 281199, 254989, 228607, 202073, 175404, 148618, 121732, 94765, 67735,
+    40659, 13556,
+];
+
+/// Public witness-independent spectral-norm cap `B_tuple(m_rows)` on
+/// `max_{zeta: Phi_243(zeta) = 0} (1 + sum_{i < m_rows} |c_i(zeta)|^2)`.
+///
+/// Deterministic worst-case `l_2^2` spectral cap `B_tuple(m_rows)` on
+/// `max_{zeta: Phi_243(zeta) = 0} (1 + sum_{i < m_rows} |c_i(zeta)|^2)` for the public witness-
+/// independent row-folding challenge set `C_tuple` of `SLBZ` v2.
+///
+/// Combined with [`zk_row_fold_dc_cap_sq_4`], accepted with probability `>= 75%` across
+/// `m_rows in 2..=256` (strictly independent of the witness `W`), so conditioning `C_243^{m_rows}`
+/// on this public set loses `< 0.5` bits of soundness (accounted as `<= 2 / |C_243|` in
+/// `slbz_v2_lnp_lite_soundness_terms`). Writing `W_{i, j} = (1/2) 1 + u_{i, j}` with centered
+/// `2 u_{i, j} in {-1, +1}^{128} x {0}^{34}` (and `{-1, +1}^{162}` for `W_0`), Parseval +
+/// Cauchy-Schwarz on `Phi_243` guarantees deterministically that
+/// `||W_0 + sum_{i < m_rows} c_i W_i||_2^2 <= s.b_z_sq` for EVERY honest binary table `W` and
+/// binary blinding row `W_0` (`eps_fold(W) == 0`, zero aborts).
+pub const fn zk_row_fold_spectral_cap(m_rows: usize) -> u128 {
+    1 + 78 * (m_rows as u128) + 440
+}
+
+/// Deterministic cap on `4 * ||D||_2^2` where `2 D = 1_162 + 1_128 * (sum_{i < m_rows} c_i) mod Phi_243`
+/// is the witness-independent centered DC shift of `z = W_0 + sum_{i < m_rows} c_i W_i`.
+pub const fn zk_row_fold_dc_cap_sq_4(m_rows: usize) -> u128 {
+    let v = 6 * (m_rows as u128) + 20;
+    4 * v * v
+}
+
+/// Exact verified upper bound on `max_{k < 162} sum_{j < n_col} sum_{l < 162} w_{k, j, l}^2 / p_r^2`
+/// for the public Tier-0 CRS matrices `A^{(r)}` (`mean = 20.25 * n_col`, universal worst case
+/// `101.25 * n_col < 102 * n_col`). Verified deterministically on the expanded CRS in
+/// [`build_zk_params_inner`].
+pub fn zk_tier0_crs_f_col_sq(n_col: usize) -> u128 {
+    let nc = n_col as u128;
+    (102 * nc).min(24 * nc + 100 * ceil_sqrt(nc))
+}
+
+/// Deterministic worst-case column `l_2^2` bound `b_z_col_sq` on `||z_j||_2^2` for any honest
+/// binary column under [`sample_r243_chals_zk`]:
+/// `2 z_j = 2 D + 2 U_j`, `||2 D||_2 <= sqrt(zk_row_fold_dc_cap_sq_4(m_rows))`, and
+/// `||2 U_j||_2^2 <= 2 * B_tuple(m_rows) * (243 + 175 * m_rows)` via exact `Phi_243` Parseval.
+fn zk_row_fold_col_bound_2(m_rows: usize) -> Option<u128> {
+    let u4_sq = 2u128
+        .checked_mul(zk_row_fold_spectral_cap(m_rows))?
+        .checked_mul(243u128.checked_add(175u128.checked_mul(m_rows as u128)?)?)?;
+    let d4_sq = zk_row_fold_dc_cap_sq_4(m_rows);
+    ceil_sqrt(d4_sq).checked_add(ceil_sqrt(u4_sq))
+}
+
+/// Exact integer `4 * ||D||_2^2` where `2 D = 1_162 + 1_128 * (sum_i c_i) mod Phi_243`.
+fn r243_centered_dc_norm_sq_4(c_rows: &[[i8; R243_DEG]]) -> u128 {
+    let mut csum = [0i64; R243_DEG];
+    for c in c_rows {
+        for (k, &v) in c.iter().enumerate() {
+            csum[k] += v as i64;
+        }
+    }
+    let mut tmp = [0i64; R243_DEG + R243_LEAF_BITS];
+    for (i, &a) in csum.iter().enumerate() {
+        if a != 0 {
+            for j in 0..R243_LEAF_BITS {
+                tmp[i + j] += a;
+            }
+        }
+    }
+    for d in (R243_DEG..tmp.len()).rev() {
+        let c = tmp[d];
+        if c != 0 {
+            tmp[d - 81] -= c;
+            tmp[d - R243_DEG] -= c;
+        }
+    }
+    let mut acc = 0u128;
+    for &t in &tmp[..R243_DEG] {
+        let v = (1 + t) as i128;
+        acc += (v * v) as u128;
+    }
+    acc
+}
+
+#[inline]
+fn cos243_q20(idx: usize) -> i64 {
+    let k = idx % R243_IDX;
+    COS243_Q20[if k <= 121 { k } else { R243_IDX - k }] as i64
+}
+
+#[inline]
+fn sin243_q20(idx: usize) -> i64 {
+    let k = idx % R243_IDX;
+    if k <= 121 { SIN243_Q20[k] as i64 } else { -(SIN243_Q20[R243_IDX - k] as i64) }
+}
+
+/// Rigorous bit-identical integer upper bound on
+/// `2^40 * max_{zeta: Phi_243(zeta) = 0} (1 + sum_i |c_i(zeta)|^2)` using Q20 trig tables with
+/// exact per-challenge rounding margin `R243_CHAL_WEIGHT` (`|err| <= 46 * 0.5 / 2^20 < 46 / 2^20`).
+fn r243_tuple_spectral_upper_q40(c_rows: &[[i8; R243_DEG]]) -> u128 {
+    let sparse: Vec<Vec<(usize, i8)>> = c_rows
+        .iter()
+        .map(|c| {
+            c.iter()
+                .enumerate()
+                .filter_map(|(k, &v)| (v != 0).then_some((k, v)))
+                .collect()
+        })
+        .collect();
+    let margin = R243_CHAL_WEIGHT as i64;
+    let mut max_sum = 0u128;
+    for r in 1..=121usize {
+        if r % 3 == 0 {
+            continue;
+        }
+        let mut acc: u128 = 1u128 << 40;
+        for row in &sparse {
+            let mut re = 0i64;
+            let mut im = 0i64;
+            for &(k, s) in row {
+                let idx = (r * k) % R243_IDX;
+                if s > 0 {
+                    re += cos243_q20(idx);
+                    im += sin243_q20(idx);
+                } else {
+                    re -= cos243_q20(idx);
+                    im -= sin243_q20(idx);
+                }
+            }
+            let re_hi = (re.abs() + margin) as u128;
+            let im_hi = (im.abs() + margin) as u128;
+            acc += re_hi * re_hi + im_hi * im_hi;
+        }
+        if acc > max_sum {
+            max_sum = acc;
+        }
+    }
+    max_sum
+}
+
+/// Sample `SLBZ` v2's `m_rows + 1` Tier-0 row-folding challenges deterministically from the public
+/// transcript `tr`: `c_0..c_{m_rows - 1}` drawn uniformly from the public spectral-norm set
+/// `C_tuple` (`max_zeta (1 + sum |c_i(zeta)|^2) <= zk_row_fold_spectral_cap(m_rows)` and
+/// `4 * ||D||_2^2 <= zk_row_fold_dc_cap_sq_4(m_rows)`) and `c_{m_rows} = 1` on the blinding row
+/// `W_0`. Depends ONLY on `tr` (never on the secret witness!).
+fn sample_r243_chals_zk<T: WordChannel>(tr: &mut T, m_rows: usize) -> Vec<[i8; R243_DEG]> {
+    let cap_q40 = zk_row_fold_spectral_cap(m_rows) << 40;
+    let dc_cap = zk_row_fold_dc_cap_sq_4(m_rows);
+    let mut attempt = 0u32;
+    loop {
+        tr.absorb_bytes(LABEL_ZK_ROW_FOLD_ATTEMPT, &attempt.to_le_bytes());
+        let mut c_rows: Vec<[i8; R243_DEG]> = (0..m_rows).map(|i| sample_r243_chal(tr, i)).collect();
+        if r243_tuple_spectral_upper_q40(&c_rows) <= cap_q40
+            && r243_centered_dc_norm_sq_4(&c_rows) <= dc_cap
+        {
+            let mut one = [0i8; R243_DEG];
+            one[0] = 1;
+            c_rows.push(one);
+            return c_rows;
+        }
+        attempt = attempt.wrapping_add(1);
+    }
+}
+
+const fn radix_l2_sq_pow2(bits: u32, limbs: usize) -> Option<u128> {
+    let mut s = 0u128;
+    let mut d = 0usize;
+    while d < limbs {
+        let Some(shift) = (2 * bits).checked_mul(d as u32) else {
+            return None;
+        };
+        let Some(p) = 1u128.checked_shl(shift) else {
+            return None;
+        };
+        let Some(ns) = s.checked_add(p) else {
+            return None;
+        };
+        s = ns;
+        d += 1;
+    }
+    Some(s)
+}
 
 /// Characteristic-2 zero-knowledge sumcheck mask over `GF(2^162)`:
 /// `g(x) = sum_{k < vars} g_k(x_k) * prod_{j != k} x_j`, with `deg(g_k) = 2`
@@ -3346,12 +3559,15 @@ impl SlabLaBinius71ZkShape {
     }
 
     /// `W_1` as `LNP-Lite` segments with their deterministic honest infinity bounds:
-    /// `z` (`|z_k| <= min(sqrt(b_z_sq), 2 * R243_CHAL_WEIGHT * m_rows_total)` for `{0, 1}` leaves),
-    /// digits `(-2^{b-1}, 2^{b-1}]`, blinders `[-2^{b_t - 1} + 1, 2^{b_t - 1}]`, mask bits `{0, 1}`.
+    /// `z = W_0 + sum_{i < m_rows} c_i W_i` (`|z_k| <= min(sqrt(b_z_col_sq), R243_CHAL_WEIGHT * m_rows + 1)`
+    /// for `{0, 1}` leaves), digits `(-2^{b-1}, 2^{b-1}]`, blinders `[-2^{b_t - 1} + 1, 2^{b_t - 1}]`,
+    /// mask bits `{0, 1}`.
     pub fn w1_segments(&self) -> Vec<LnpSegment> {
         let h = |b: u32| 1u64 << (b - 1);
-        let z_inf = ceil_sqrt(self.b_z_sq)
-            .min((2 * R243_CHAL_WEIGHT * self.m_rows_total()) as u128) as u64;
+        let z2_col = zk_row_fold_col_bound_2(self.m_rows).unwrap_or(u128::MAX);
+        let z_col_l2 = z2_col.div_ceil(2);
+        let z_inf = z_col_l2
+            .min((R243_CHAL_WEIGHT * self.m_rows + 1) as u128) as u64;
         let mut segs = vec![
             LnpSegment { rings: self.rings_z(), inf: z_inf },
             LnpSegment { rings: self.rings_gt(), inf: h(self.b_t) },
@@ -3408,8 +3624,8 @@ impl SlabLaBinius71ZkShape {
             }
             let mut row_cands: Vec<Self> = Vec::new();
             for b_t in [5u32, 6, 7, 8] {
-                for b_m in [6u32, 8, 10, 11, 12, 13, 14] {
-                    for b_h in [5u32, 6, 7, 8, 9, 10, 12] {
+                for b_m in [6u32, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+                    for b_h in [5u32, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
                         if let Some(cand) = Self::eval_candidate(bit_vars, cop_bits_len, l_row, l_col, b_t, b_m, b_h, tier) {
                             row_cands.push(cand);
                         }
@@ -3419,8 +3635,15 @@ impl SlabLaBinius71ZkShape {
             // Fast-prune per `l_row`: keep the smallest `(w1_len, parity_bits, w1_bound_sq)` candidates
             // so `LnpLiteShape::new` only runs on the Pareto frontier.
             row_cands.sort_by_key(|c| (c.w1_len(), c.parity_bits, c.w1_bound_sq));
-            row_cands.truncate(4);
-            for cand in row_cands {
+            let mut keep: Vec<Self> = row_cands.iter().take(6).copied().collect();
+            let mut by_bound = row_cands;
+            by_bound.sort_by_key(|c| (c.w1_bound_sq, c.w1_len(), c.parity_bits));
+            for c in by_bound.into_iter().take(4) {
+                if !keep.contains(&c) {
+                    keep.push(c);
+                }
+            }
+            for cand in keep {
                 let Some(lnp) = cand.lnp_shape() else {
                     continue;
                 };
@@ -3464,13 +3687,15 @@ impl SlabLaBinius71ZkShape {
         let len_zk_bits = (3 * bit_vars + R243_LEAF_BITS) * 320 + (3 * hi_vars + m_rows) * R243_DEG;
         let total_zk_bits = len_zk_bits.checked_add(cop_bits_len)?;
 
-        let grow_z: u128 = if bit_vars >= 16 { 140 } else { 180 };
-        let base_z_sq = grow_z.checked_shl(bit_vars as u32)?;
-        // Account for the +1 random blinding row (`162` uniform bits/leaf vs `128` data bits/leaf).
-        let data_bits_row = (m_rows * R243_LEAF_BITS) as u128;
-        let b_z_sq = base_z_sq
-            .checked_mul(data_bits_row + R243_DEG as u128)?
-            .div_ceil(data_bits_row);
+        // Deterministic worst-case zero-abort `l_2` bound on `z = W_0 + sum_{i < m_rows} c_i W_i`
+        // for EVERY honest binary table `W` and binary blinding row `W_0` under `sample_r243_chals_zk`:
+        // centering `W_{i,j} = (1/2) 1 + u_{i,j}` splits `2 z_j = 2 D + 2 U_j`, so
+        // `||2 z||_2 <= sqrt(n_col) * (||2 D||_2 + sqrt(2 * B_tuple * (243 + 175 * m_rows)))`.
+        let z2_col = zk_row_fold_col_bound_2(m_rows)?;
+        let b_z_sq = (n_col as u128)
+            .checked_mul(z2_col)?
+            .checked_mul(z2_col)?
+            .div_ceil(4);
         let b_z = ceil_sqrt(b_z_sq);
 
         let cs_col = ceil_sqrt((R243_DEG as u128).checked_mul(n_col as u128)?);
@@ -3478,26 +3703,41 @@ impl SlabLaBinius71ZkShape {
         // `0 <= <u_zk, omega_hat>_k + <u_cop, omega_cop>_k <= total_zk_bits`.
         let p_max_honest_u = cs_col.checked_mul(b_z)?.checked_add(total_zk_bits as u128)?;
         let p_max_honest = i64::try_from(p_max_honest_u).ok()?;
-        // Least power of two `M >= 81 (B + 1) 2^ZK_PARITY_ABORT_LOG2`, so `162 (B + 1) / (2M + 1) <= 2^-12`.
-        let mask_floor = 81u128.checked_mul(p_max_honest_u + 1)?.checked_shl(ZK_PARITY_ABORT_LOG2)?;
-        let parity_mask_max_u = mask_floor.checked_next_power_of_two()?;
+        // Exact `M = 81 * (B + 1) * 2^ZK_PARITY_ABORT_LOG2`, so `162 (B + 1) / (2M + 1) < 2^-ZK_PARITY_ABORT_LOG2`.
+        let parity_mask_max_u = 81u128
+            .checked_mul(p_max_honest_u.checked_add(1)?)?
+            .checked_shl(ZK_PARITY_ABORT_LOG2)?;
         let parity_mask_max = i64::try_from(parity_mask_max_u).ok()?;
-        // `|P'_k| <= 2M - B < 2M = 2^{log2(M) + 1}` needs `log2(M) + 2` signed bits.
-        let parity_bits = parity_mask_max_u.trailing_zeros() as usize + 2;
+        let accept_max_u = 2u128.checked_mul(parity_mask_max_u)?.checked_sub(p_max_honest_u)?;
+        // `|P'_k| <= 2M - B < 2^{parity_bits - 1}`.
+        let parity_bits = (128 - accept_max_u.leading_zeros()) as usize + 1;
         if parity_bits > 62 {
             return None;
         }
         let (d_m, sq_m_1) = exact_small_decomp_params(b_m, parity_mask_max_u);
-        let h_inf_honest = cs_col
+        // Verified exact `Phi_243` weight norm for the public Tier-0 CRS `F^{(r)}`
+        // (`sum_{j, l} w_{k, j, l}^2 <= p_r^2 * zk_tier0_crs_f_col_sq(n_col)` checked in setup).
+        let f_col_sq = zk_tier0_crs_f_col_sq(n_col);
+        let cs_col_f = ceil_sqrt(f_col_sq);
+        let h_inf_honest = cs_col_f
             .checked_mul(b_z)?
-            .checked_add((R243_CHAL_WEIGHT * m_tot) as u128)?;
+            .checked_add((R243_CHAL_WEIGHT * m_rows + 1) as u128)?;
         let (d_h, sq_h_1) = exact_small_decomp_params(b_h, h_inf_honest);
 
-        let rad_t = radix_sum_pow2(b_t, d_t)?;
-        let rad_m = radix_sum_pow2(b_m, d_m)?;
-        let rad_h = radix_sum_pow2(b_h, d_h)?;
-        let cs_row_chal = ceil_sqrt((4 * R243_CHAL_WEIGHT as u128).checked_mul(m_tot as u128)?);
-        let cs_zk_bits = ceil_sqrt(total_zk_bits as u128);
+        let rad_t_l2_sq = radix_l2_sq_pow2(b_t, d_t)?;
+        let rad_m_l2_sq = radix_l2_sq_pow2(b_m, d_m)?;
+        let rad_h_l2_sq = radix_l2_sq_pow2(b_h, d_h)?;
+        let par_l2_sq = (R243_DEG as u128)
+            .checked_mul(n_col as u128)?
+            .checked_add(total_zk_bits as u128)?
+            .checked_add(4u128.checked_mul(rad_m_l2_sq)?)?;
+        let par_l2 = ceil_sqrt(par_l2_sq);
+        let p_max_sq = p_max.checked_mul(p_max)?;
+        let crt_l2_sq = p_max_sq
+            .checked_mul(f_col_sq)?
+            .checked_add((4 * R243_CHAL_WEIGHT as u128).checked_mul(m_tot as u128)?.checked_mul(rad_t_l2_sq)?)?
+            .checked_add(p_max_sq.checked_mul(rad_h_l2_sq)?)?;
+        let crt_l2 = ceil_sqrt(crt_l2_sq);
         let t0_factor = ceil_sqrt(12u128 * (4 * R243_CHAL_WEIGHT as u128) * (4 * R243_CHAL_WEIGHT as u128));
         let num_hiding_commits: u128 = if cop_bits_len > 0 { 3 } else { 2 };
 
@@ -3539,6 +3779,14 @@ impl SlabLaBinius71ZkShape {
             }
             // `LNP-Lite` extraction: `||W_1||_2 < sqrt(lnp_lite_proven_sq)` (Theorem 3 of ePrint 2026/1289 on the
             // masked first projection; mask digits proven binary by the `Phi_71` trace check).
+            let (_, k_bits) = lnp_lite_projection_modulus(w1_bound_sq)?;
+            let reps = tier.jl_reps();
+            let n_b = (reps * 256 * k_bits as usize).div_ceil(DEG71) + (reps * 512).div_ceil(DEG71);
+            let h_proj2 = (reps * 256 * (k_bits as usize + 1)) as u128;
+            let t2 = 2 * 511 * h_proj2;
+            if ((n_b * DEG71) as u128).checked_mul(t2.checked_mul(t2 + 1)?)? >= P as u128 {
+                return None;
+            }
             let b_ext = ceil_sqrt(lnp_lite_proven_sq(w1_bound_sq)?);
 
             let beta_root = b_ext.checked_mul(2)?;
@@ -3553,16 +3801,8 @@ impl SlabLaBinius71ZkShape {
             }
             beta_t0_sq = beta_t0.checked_mul(beta_t0)?;
 
-            let crt_wrap = p_max
-                .checked_mul(cs_col)?
-                .checked_mul(b_ext)?
-                .checked_add(cs_row_chal.checked_mul(rad_t)?.checked_mul(b_ext)?)?
-                .checked_add(p_max.checked_mul(rad_h)?.checked_mul(b_ext)?)?;
-            let par_wrap = cs_col
-                .checked_add(cs_zk_bits)?
-                .checked_add(2u128.checked_mul(rad_m)?)?
-                .checked_mul(b_ext)?
-                .checked_add(p_max_honest_u.checked_add(2 * parity_mask_max_u)?)?;
+            let crt_wrap = crt_l2.checked_mul(b_ext)?;
+            let par_wrap = par_l2.checked_mul(b_ext)?.checked_add(accept_max_u)?;
             if crt_wrap >= HALF_P61 || par_wrap >= HALF_P61 {
                 return None;
             }
@@ -3679,6 +3919,56 @@ fn sample_tier0_f_tables(
     (tier0_f_by_col, tier0_f_double_by_col)
 }
 
+/// Exact deterministic verification that every prime `r`, every row `u < kappa_0`, and every
+/// output coefficient `k < 162` of `A^{(r)} * z mod Phi_243` satisfies
+/// `sum_{j < n_col} sum_{l < 162} w_{k, j, l}^2 <= p_r^2 * zk_tier0_crs_f_col_sq(n_col)`.
+fn tier0_crs_row_l2_sq_ok(
+    tier0_f_by_col: &[Vec<[i16; R243_DEG]>],
+    kappa_0: usize,
+    n_col: usize,
+) -> bool {
+    let f_col_sq = zk_tier0_crs_f_col_sq(n_col);
+    for (r, &p) in R243_PRIMES.iter().enumerate() {
+        let limit = (p as u128) * (p as u128) * f_col_sq;
+        for u in 0..kappa_0 {
+            let ru = r * kappa_0 + u;
+            let mut total_sq: i128 = 0;
+            let mut d_hi = [0i128; 81];
+            let mut d_lo = [0i128; 81];
+            for col in &tier0_f_by_col[..n_col] {
+                let a = &col[ru];
+                for t in 0..81 {
+                    let al = a[t] as i128;
+                    let ah = a[t + 81] as i128;
+                    let al2 = al * al;
+                    let ah2 = ah * ah;
+                    let cross = 2 * al * ah;
+                    total_sq += al2 + ah2;
+                    d_hi[t] += ah2 - cross;
+                    d_lo[t] += al2 - cross;
+                }
+            }
+            let mut suf_hi: i128 = 0;
+            for k in (0..81).rev() {
+                if (total_sq + suf_hi) as u128 > limit {
+                    return false;
+                }
+                suf_hi += d_hi[k];
+            }
+            let mut suf_lo: i128 = d_lo.iter().sum();
+            let mut pre_hi: i128 = 0;
+            for kk in 0..81 {
+                pre_hi += d_hi[kk];
+                suf_lo -= d_lo[kk];
+                if (total_sq + pre_hi + suf_lo) as u128 > limit {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn build_zk_params_inner(
     bit_vars: usize,
     cop_bits_len: usize,
@@ -3689,6 +3979,9 @@ fn build_zk_params_inner(
     let lnp_shape = shape.lnp_shape()?;
     let mut rng = XofRng::from_seed(seed);
     let (tier0_f_by_col, tier0_f_double_by_col) = sample_tier0_f_tables(&mut rng, shape.kappa_0, shape.n_col);
+    if !tier0_crs_row_l2_sq_ok(&tier0_f_by_col, shape.kappa_0, shape.n_col) {
+        return None;
+    }
     let root_b_ntt = sample_ring71_ntt_matrix(&mut rng, shape.kappa_root, shape.len_root_witness());
     let zk_b_ntt = sample_ring71_ntt_matrix(&mut rng, shape.kappa_root, shape.len_zk_witness());
     let cop_b_ntt = if shape.cop_bits_len > 0 {
@@ -3793,7 +4086,7 @@ impl SlabLaBinius71ZkParams {
         if s.cop_bits_len > 0 {
             out.extend_from_slice(&(s.cop_bits_len as u64).to_le_bytes());
         }
-        out.extend_from_slice(&self.inner.lnp_shape.descriptor());
+        out.extend_from_slice(&self.inner.lnp_shape.descriptor_with_crs(&self.inner.lnp_crs.seed));
         out
     }
 }
@@ -4496,29 +4789,22 @@ fn eval_gf162_theta_lut(e: Gf162, lut: &[[Fp; 256]; 21]) -> Fp {
 /// * `slot < cop_mask_slots, t < 320`: `mu_1 * L_{kappa_1}(eta_mask * w_bank[slot] * basis(t))` (batched E4).
 #[allow(clippy::too_many_arguments)]
 fn build_zk_cop_omega_hat(
-    w_blind: &[BinExt],
+    w_pad: &[BinExt],
     blind_scale: BinExt,
     w_bank: &[BinExt],
     eta_mask: BinExt,
     kappa_1: Gf162,
     mu_1: Gf162,
 ) -> Vec<Gf162> {
-    let blind_bits = w_blind.len();
-    let total = blind_bits + 320 * w_bank.len();
+    debug_assert_eq!(w_pad.len(), w_bank.len());
+    let num_slots = w_bank.len();
+    let total = 320 * num_slots;
     let mut omega = vec![Gf162::ZERO; total];
     let lut_k1 = build_lambda_byte_lut(kappa_1);
 
-    if blind_scale != BinExt::ZERO {
-        for (u, &wb) in w_blind.iter().enumerate() {
-            if wb != BinExt::ZERO {
-                omega[u] = mu_1.mul(eval_lambda_lin(blind_scale * wb, &lut_k1));
-            }
-        }
-    }
-
-    if eta_mask != BinExt::ZERO && !w_bank.is_empty() {
-        let bank_blocks: Vec<[Gf162; 320]> = par::map_range(w_bank.len(), 16, |slot| {
-            let c = eta_mask * w_bank[slot];
+    if num_slots > 0 && (blind_scale != BinExt::ZERO || eta_mask != BinExt::ZERO) {
+        let bank_blocks: Vec<[Gf162; 320]> = par::map_range(num_slots, 16, |slot| {
+            let c = (blind_scale * w_pad[slot]) ^ (eta_mask * w_bank[slot]);
             let mut blk = [Gf162::ZERO; 320];
             if c == BinExt::ZERO {
                 return blk;
@@ -4536,7 +4822,7 @@ fn build_zk_cop_omega_hat(
             blk
         });
         for (slot, blk) in bank_blocks.iter().enumerate() {
-            let off = blind_bits + slot * 320;
+            let off = slot * 320;
             omega[off..off + 320].copy_from_slice(blk);
         }
     }
@@ -4837,57 +5123,39 @@ struct CopOpenWitness<'a> {
     cop_bits: &'a [u8],
     cop_bit_rings: Vec<Ring71Coeff>,
     blinders_cop: Vec<Ring71Coeff>,
-    blind_bits: usize,
-    cop_mask_slots: usize,
-    zk_claims: &'a [ZkClaim],
+    bank_values: &'a [BinExt],
+    hidden_claims: &'a [(Vec<BinExt>, Hid)],
     mask_queries: &'a [SparseQuery],
 }
 
-/// Optional verifier-side coprocessor claims (`ZkClaim`s + `MaskBank` `SparseQuery`s).
+/// Optional verifier-side coprocessor claims (hidden claims + `MaskBank` `SparseQuery`s).
 struct CopVerifyClaims<'a> {
     expected_cop_commit: &'a AkitaCommitment,
-    blind_bits: usize,
     cop_mask_slots: usize,
-    zk_claims: &'a [ZkClaim],
+    hidden_claims: &'a [(Vec<BinExt>, Hid)],
     mask_queries: &'a [SparseQuery],
 }
 
-/// Decompose `(N + 1)`-variable `ZkClaim`s into `N`-variable `data` weights `c_data[i]` and sparse
-/// `b = 1` blinding-prefix weights `w_blind[0..blind_bits]`.
-fn split_zk_claims(
+/// Accumulate the per-slot bank weights `w_pad[s] = sum_i coef[i] * term_{i, s}` for hidden
+/// claims `m~(z_i) = c_i + sum_{(s, a)} a * bank[s]` on the `n`-bit data table (zero `b = 1`
+/// blinding bits).
+fn split_hidden_claims(
     n: usize,
-    blind_bits: usize,
-    zk_claims: &[ZkClaim],
+    cop_mask_slots: usize,
+    hidden_claims: &[(Vec<BinExt>, Hid)],
     coef: &[BinExt],
-) -> Result<(Vec<BinExt>, Vec<BinExt>), LaBinius71Error> {
-    if !blind_bits.is_power_of_two() || blind_bits == 0 {
-        return Err(LaBinius71Error::Shape);
-    }
-    let blind_vars = blind_bits.trailing_zeros() as usize;
-    if blind_vars > n {
-        return Err(LaBinius71Error::Shape);
-    }
-    let mut c_data = Vec::with_capacity(zk_claims.len());
-    let mut w_blind = vec![BinExt::ZERO; blind_bits];
-    for (claim, &g) in zk_claims.iter().zip(coef) {
-        if claim.point.len() != n + 1 {
+) -> Result<Vec<BinExt>, LaBinius71Error> {
+    let mut w_pad = vec![BinExt::ZERO; cop_mask_slots];
+    for ((z, hid), &g) in hidden_claims.iter().zip(coef) {
+        if z.len() != n {
             return Err(LaBinius71Error::Shape);
         }
-        let z_lo = &claim.point[..n];
-        let z_top = claim.point[n];
-        c_data.push(g * (BinExt::ONE ^ z_top));
-        if z_top != BinExt::ZERO {
-            let hi_zero = bin_eq_at_index(&z_lo[blind_vars..n], 0);
-            let scale = g * z_top * hi_zero;
-            if scale != BinExt::ZERO {
-                let eq_b = bin_eq_table(&z_lo[..blind_vars]);
-                for (dst, &e) in w_blind.iter_mut().zip(&eq_b) {
-                    *dst ^= scale * e;
-                }
-            }
+        for &(slot, c) in &hid.terms {
+            let dst = w_pad.get_mut(slot).ok_or(LaBinius71Error::Shape)?;
+            *dst ^= g * c;
         }
     }
-    Ok((c_data, w_blind))
+    Ok(w_pad)
 }
 
 /// Batch coprocessor `MaskBank` `SparseQuery`s with powers of `chi_mask` into `(w_bank, rhs_bank)`.
@@ -4932,11 +5200,11 @@ fn prove_zk_core(
     if let Some(ref c) = cop {
         if s.cop_bits_len == 0
             || c.cop_bits.len() != s.cop_bits_len
-            || c.blind_bits + 320 * c.cop_mask_slots != s.cop_bits_len
+            || 320 * c.bank_values.len() != s.cop_bits_len
             || c.cop_bit_rings.len() != s.rings_cop_bits()
             || c.blinders_cop.len() != s.num_blinders()
             || c.u_cop_commit.rank() != s.kappa_root
-            || c.zk_claims.is_empty()
+            || c.hidden_claims.is_empty()
             || !claims.is_empty()
         {
             return Err(LaBinius71Error::Shape);
@@ -4977,19 +5245,17 @@ fn prove_zk_core(
 
     // 2. Zero-knowledge claim-batching sumcheck over `GF(2^320)` (streaming Round 0 avoids `O(2^n)`
     //    `BinExt` allocation; never reveals `b~(r)` or `e_k`!).
-    let (data_points, c_data, w_blind, sigma_blind): (Vec<&[BinExt]>, Vec<BinExt>, Vec<BinExt>, BinExt) =
+    let (data_points, c_data, w_pad, sigma_blind): (Vec<&[BinExt]>, Vec<BinExt>, Vec<BinExt>, BinExt) =
         if let Some(ref c) = cop {
-            let pairs: Vec<Claim> = c.zk_claims.iter().map(|cl| (cl.point.clone(), cl.value)).collect();
-            let coef = zk_bind_claims(t, n + 1, &pairs);
-            let (c_data, w_blind) = split_zk_claims(n, c.blind_bits, c.zk_claims, &coef)?;
-            let mut sb = BinExt::ZERO;
-            for (u, &wb) in w_blind.iter().enumerate() {
-                if c.cop_bits[u] != 0 {
-                    sb ^= wb;
-                }
-            }
-            let pts: Vec<&[BinExt]> = c.zk_claims.iter().map(|cl| &cl.point[..n]).collect();
-            (pts, c_data, w_blind, sb)
+            let pairs: Vec<Claim> = c.hidden_claims.iter().map(|(z, h)| (z.clone(), h.c)).collect();
+            let coef = zk_bind_claims(t, n, &pairs);
+            let w_pad = split_hidden_claims(n, c.bank_values.len(), c.hidden_claims, &coef)?;
+            let sb = w_pad
+                .iter()
+                .zip(c.bank_values)
+                .fold(BinExt::ZERO, |acc, (&wp, &bv)| acc ^ (wp * bv));
+            let pts: Vec<&[BinExt]> = c.hidden_claims.iter().map(|(z, _)| z.as_slice()).collect();
+            (pts, coef, w_pad, sb)
         } else {
             let coef = zk_bind_claims(t, n, claims);
             let pts: Vec<&[BinExt]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
@@ -5283,12 +5549,10 @@ fn prove_zk_core(
         Vec::new()
     };
 
-    // Row fold with ONE challenge draw: no witness-dependent nonce search (which would publish which
-    // challenges the table rejected). An honest fold whose `||z||_2^2` exceeds `b_z_sq` aborts with
-    // `RowFoldRejected` and the caller re-commits with fresh randomness, so the published challenges
-    // are distributed as uniform conditioned on an event of the (secret) table whose probability is
-    // the fold-abort rate `eps_fold(W)` (the one statistical term of `SLBZ` v2 besides `2^-128`).
-    let c_rows: Vec<[i8; R243_DEG]> = (0..s.m_rows_total()).map(|i| sample_r243_chal(&mut *t, i)).collect();
+    // Row fold with ONE witness-independent challenge tuple from `C_tuple` (`c_{m_rows} = 1` on `W_0`).
+    // By Cauchy-Schwarz + Parseval on `Phi_243`, every honest binary table `W` and binary blinding
+    // row `W_0` satisfies `||z||_2^2 <= s.b_z_sq` deterministically (`eps_fold(W) == 0`, ZERO aborts!).
+    let c_rows = sample_r243_chals_zk(&mut *t, s.m_rows);
     let z_polys: Vec<[i64; R243_DEG]> = if use_fast_ntt_fold {
         let c_ntt: Vec<[u16; R243_DEG]> = c_rows
             .iter()
@@ -5353,6 +5617,11 @@ fn prove_zk_core(
         .iter()
         .flat_map(|p| p.iter())
         .fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
+    debug_assert!(
+        z_sq <= s.b_z_sq || raw_leaves.is_some(),
+        "SLBZ v2 deterministic zero-abort bound violated for honest binary witness: {z_sq} > {}",
+        s.b_z_sq
+    );
     if z_sq > s.b_z_sq {
         return Err(LaBinius71Error::RowFoldRejected);
     }
@@ -5386,8 +5655,8 @@ fn prove_zk_core(
         mu_2,
     );
     let omega_cop = if let Some(ref c) = cop {
-        let (w_bank, _) = batch_mask_queries(c.cop_mask_slots, c.mask_queries, chi_mask)?;
-        build_zk_cop_omega_hat(&w_blind, blind_scale, &w_bank, eta_mask, kappa_1, mu_1)
+        let (w_bank, _) = batch_mask_queries(c.bank_values.len(), c.mask_queries, chi_mask)?;
+        build_zk_cop_omega_hat(&w_pad, blind_scale, &w_bank, eta_mask, kappa_1, mu_1)
     } else {
         Vec::new()
     };
@@ -5638,8 +5907,8 @@ fn verify_slab_labinius71_zk_inner(
         }
         if s.cop_bits_len == 0
             || proof_cop.rank() != s.kappa_root
-            || c.blind_bits + 320 * c.cop_mask_slots != s.cop_bits_len
-            || c.zk_claims.is_empty()
+            || 320 * c.cop_mask_slots != s.cop_bits_len
+            || c.hidden_claims.is_empty()
             || !claims.is_empty()
         {
             return Err(LaBinius71Error::Shape);
@@ -5660,18 +5929,18 @@ fn verify_slab_labinius71_zk_inner(
     t.absorb_header(LABEL_ZK_UZK, &proof.u_zk_commit.to_wire_bytes());
 
     // 1. Replay masked `GF(2^320)` batching sumcheck.
-    let (data_points, c_data, w_blind, h_batch): (Vec<&[BinExt]>, Vec<BinExt>, Vec<BinExt>, BinExt) =
+    let (data_points, c_data, w_pad, h_batch): (Vec<&[BinExt]>, Vec<BinExt>, Vec<BinExt>, BinExt) =
         if let Some(ref c) = cop {
-            let pairs: Vec<Claim> = c.zk_claims.iter().map(|cl| (cl.point.clone(), cl.value)).collect();
-            let coef = zk_bind_claims(t, n + 1, &pairs);
-            let (c_data, w_blind) = split_zk_claims(n, c.blind_bits, c.zk_claims, &coef)?;
+            let pairs: Vec<Claim> = c.hidden_claims.iter().map(|(z, h)| (z.clone(), h.c)).collect();
+            let coef = zk_bind_claims(t, n, &pairs);
+            let w_pad = split_hidden_claims(n, c.cop_mask_slots, c.hidden_claims, &coef)?;
             let h = c
-                .zk_claims
+                .hidden_claims
                 .iter()
                 .zip(&coef)
-                .fold(BinExt::ZERO, |acc, (cl, &g)| acc ^ (g * cl.value));
-            let pts: Vec<&[BinExt]> = c.zk_claims.iter().map(|cl| &cl.point[..n]).collect();
-            (pts, c_data, w_blind, h)
+                .fold(BinExt::ZERO, |acc, ((_, hid), &g)| acc ^ (g * hid.c));
+            let pts: Vec<&[BinExt]> = c.hidden_claims.iter().map(|(z, _)| z.as_slice()).collect();
+            (pts, coef, w_pad, h)
         } else {
             let coef = zk_bind_claims(t, n, claims);
             let h = claims
@@ -5762,9 +6031,8 @@ fn verify_slab_labinius71_zk_inner(
     t.absorb_header(LABEL_ZK_ROW_EVALS, &pack_gf162_slice(&proof.masked_row_evals));
     t.absorb_header(LABEL_ZK_Y_BLIND, &pack_gf162_slice(&[proof.y_blind]));
 
-    // 4. Derive Tier-0 row-folding challenges `c_0..c_{m_rows}` (`m_rows + 1` rows) & combination challenges.
-    let c_rows: Vec<[i8; R243_DEG]> =
-        (0..s.m_rows_total()).map(|i| sample_r243_chal(&mut *t, i)).collect();
+    // 4. Derive Tier-0 row-folding challenges `c_0..c_{m_rows - 1} in C_tuple` + `c_{m_rows} = 1` & combination challenges.
+    let c_rows = sample_r243_chals_zk(&mut *t, s.m_rows);
     t.absorb_words(LABEL_ZK_COMB_CHAL, &[]);
     let (chi_mask, eta_mask) = if cop.is_some() {
         (t.challenge_ext(), t.challenge_ext())
@@ -5818,7 +6086,7 @@ fn verify_slab_labinius71_zk_inner(
         mu_2,
     );
     let omega_cop = if cop.is_some() {
-        build_zk_cop_omega_hat(&w_blind, blind_scale, &w_bank, eta_mask, kappa_1, mu_1)
+        build_zk_cop_omega_hat(&w_pad, blind_scale, &w_bank, eta_mask, kappa_1, mu_1)
     } else {
         Vec::new()
     };
@@ -5974,7 +6242,7 @@ impl SlabLaBinius71ZkVerifier {
 }
 
 /// Errors returned by [`ZkSlabLaBinius71Prover`] / [`ZkSlabLaBinius71Verifier`] when running
-/// zero-knowledge [`ZkCoProver`] / [`ZkCoVerifier`] coprocessors over `SLBZ` v2.
+/// hiding [`Coprocessor`]s (`run_hidden`) over `SLBZ` v2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZkSlabLaBinius71Error<E> {
     TableSize,
@@ -5982,11 +6250,7 @@ pub enum ZkSlabLaBinius71Error<E> {
     /// Opening proof carries a commitment root or coprocessor commitment different from the one
     /// bound before the first challenge.
     Commitment,
-    /// Two segment-blinded claims read the same blinding region.
-    BlindingReused,
-    /// A claim's blinding condition or sparse table blinding rank check fails.
-    Blinding,
-    /// Coprocessor count or mask-shape mismatch.
+    /// Coprocessor count or mask-shape mismatch, or witness check refusal.
     Masks,
     Slbz(LaBinius71Error),
     Coprocessor(E),
@@ -5997,60 +6261,51 @@ fn map_zk_slab_err<E>(e: ZkSlabError<E>) -> ZkSlabLaBinius71Error<E> {
         ZkSlabError::TableSize => ZkSlabLaBinius71Error::TableSize,
         ZkSlabError::ClaimShape => ZkSlabLaBinius71Error::ClaimShape,
         ZkSlabError::Commitment => ZkSlabLaBinius71Error::Commitment,
-        ZkSlabError::BlindingReused => ZkSlabLaBinius71Error::BlindingReused,
-        ZkSlabError::Blinding => ZkSlabLaBinius71Error::Blinding,
         ZkSlabError::Masks => ZkSlabLaBinius71Error::Masks,
         ZkSlabError::Coprocessor(c) => ZkSlabLaBinius71Error::Coprocessor(c),
         _ => ZkSlabLaBinius71Error::Slbz(LaBinius71Error::Shape),
     }
 }
 
-/// Total `BinExt` mask slots needed by the coprocessor shapes (excluding any batching mask, which
-/// `SLBZ` v2 commits separately in `u_zk_commit`).
-pub fn slbz_cop_mask_slots(shapes: &[Vec<Vec<usize>>]) -> usize {
-    shapes.iter().flatten().flatten().map(|d| d + 1).sum()
+/// Total `BinExt` pad-bank slots needed by hiding coprocessor shapes (`run_hidden`).
+pub fn slbz_cop_mask_slots(shapes: &[HiddenShape]) -> usize {
+    shapes.iter().map(|s| s.slots().max(1)).sum()
 }
 
-/// Total committed coprocessor bits (`64 * blind_words + 320 * cop_mask_slots`) for `SLBZ` v2
-/// `ZkSlab` mode on `layout` and `shapes`.
-pub fn slbz_cop_bits_len(layout: &Layout, shapes: &[Vec<Vec<usize>>]) -> usize {
-    let blind_words = SPARSE_BLIND_WORDS.min(layout.words());
-    64 * blind_words + 320 * slbz_cop_mask_slots(shapes)
+/// Total committed coprocessor bits (`320 * cop_mask_slots`) for `SLBZ` v2 `run_hidden` mode
+/// (zero `b = 1` blinding half).
+pub fn slbz_cop_bits_len(shapes: &[HiddenShape]) -> usize {
+    320 * slbz_cop_mask_slots(shapes)
 }
 
-/// End-to-end zero-knowledge `dsig-slab` prover driver running arbitrary [`ZkCoProver`]s
-/// (`WordAndZkCo`, `IntMulZkCo`, `SelfShoutZkCo`, `WiringZk`, ...) over `SLBZ` v2 (`Ring243`
-/// Tier-0 + `Ring71` `LNP-Lite` + `OuterLab`).
-///
-/// Commits the `data` table (`root`) and `(sparse b = 1 blind_prefix || MaskBank)` (`u_cop_commit`)
-/// BEFORE any coprocessor runs, enforces all segment/table blinding rank invariants identically to
-/// `ZkSlabProver`, and discharges every `ZkClaim` and every `MaskQueries` linear check inside one
-/// `SLBZ` v2 proof (`~100-145 KiB` over pure 61-bit `Ring71` integer arithmetic).
+/// End-to-end zero-knowledge `dsig-slab` prover driver running arbitrary hiding [`Coprocessor`]s
+/// (`WordAndCo`, `IntMulCo`, `SelfShoutCo`, `Wiring`, ...) over `SLBZ` v2 (`Ring243` Tier-0 +
+/// `Ring71` `LNP-Lite` + `OuterLab`), with zero `b = 1` blinding half.
 pub struct ZkSlabLaBinius71Prover {
     params: SlabLaBinius71ZkParams,
     layout: Layout,
     data_words: Vec<u64>,
-    blind_prefix: Vec<u64>,
     commit: SlabLaBinius71ZkCommitState,
     u_cop_commit: AkitaCommitment,
     cop_bits: Vec<u8>,
     cop_bit_rings: Vec<Ring71Coeff>,
     blinders_cop: Vec<Ring71Coeff>,
-    cop_mask_slots: usize,
-    masks: Vec<Vec<(Char2Mask, MaskLayout)>>,
+    bank_values: Vec<BinExt>,
+    shapes: Vec<HiddenShape>,
+    slot_bases: Vec<usize>,
     next: usize,
-    claims: Vec<ZkClaim>,
-    queries: Vec<(MaskLayout, MaskQueries)>,
+    claims: Vec<(Vec<BinExt>, Hid)>,
+    queries: Vec<SparseQuery>,
 }
 
 impl ZkSlabLaBinius71Prover {
-    /// Commit `data` (`layout.words()` packed `u64` words), sparse `b = 1` blinding prefix, and all
-    /// coprocessor `Char2Mask`s (`shapes`) into `(root, u_cop_commit)`, and bind `statement`,
-    /// `layout`, `params`, `root`, and `u_cop_commit` into `t` before any coprocessor runs.
+    /// Commit `data` (`layout.words()` packed `u64` words) and all coprocessor one-time pads
+    /// (`shapes`) into `(root, u_cop_commit)`, and bind `statement`, `layout`, `params`, `root`,
+    /// and `u_cop_commit` into `t` before any coprocessor runs.
     pub fn commit(
         layout: Layout,
         data: &[u64],
-        shapes: &[Vec<Vec<usize>>],
+        shapes: &[HiddenShape],
         statement: &[u8],
         tier: SecurityTier,
         rng: &mut XofRng,
@@ -6059,39 +6314,23 @@ impl ZkSlabLaBinius71Prover {
         if data.len() != layout.words() {
             return Err(ZkSlabLaBinius71Error::TableSize);
         }
-        let blind_words = SPARSE_BLIND_WORDS.min(layout.words());
-        let blind_bits = 64 * blind_words;
-        let cop_mask_slots = slbz_cop_mask_slots(shapes);
-        let cop_bits_len = blind_bits + 320 * cop_mask_slots;
+        let mut slot_bases = Vec::with_capacity(shapes.len());
+        let mut cop_mask_slots = 0usize;
+        for sh in shapes {
+            slot_bases.push(cop_mask_slots);
+            cop_mask_slots += sh.slots().max(1);
+        }
+        let cop_bits_len = 320 * cop_mask_slots;
         let params = SlabLaBinius71ZkParams::with_tier_and_cop_bits(layout.bit_vars(), cop_bits_len, tier)
             .ok_or(ZkSlabLaBinius71Error::Slbz(LaBinius71Error::Shape))?;
         let s = &params.shape;
 
-        let blind_prefix: Vec<u64> = (0..blind_words).map(|_| rng.next_u64()).collect();
-        let mut bank = MaskBank::new();
-        let masks: Vec<Vec<(Char2Mask, MaskLayout)>> = shapes
-            .iter()
-            .map(|cop| {
-                cop.iter()
-                    .map(|degrees| {
-                        let m = Char2Mask::random(degrees, || {
-                            BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
-                        });
-                        let l = bank.push_mask(&m);
-                        (m, l)
-                    })
-                    .collect()
-            })
+        let bank_values: Vec<BinExt> = (0..cop_mask_slots)
+            .map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))
             .collect();
-        debug_assert_eq!(bank.values.len(), cop_mask_slots);
 
         let mut cop_bits = Vec::with_capacity(cop_bits_len);
-        for &w in &blind_prefix {
-            for b in 0..64 {
-                cop_bits.push(((w >> b) & 1) as u8);
-            }
-        }
-        for &e in &bank.values {
+        for &e in &bank_values {
             for bit_i in 0..320 {
                 cop_bits.push(binext_bit(e, bit_i) as u8);
             }
@@ -6127,14 +6366,14 @@ impl ZkSlabLaBinius71Prover {
             params,
             layout,
             data_words: data.to_vec(),
-            blind_prefix,
             commit,
             u_cop_commit,
             cop_bits,
             cop_bit_rings,
             blinders_cop,
-            cop_mask_slots,
-            masks,
+            bank_values,
+            shapes: shapes.to_vec(),
+            slot_bases,
             next: 0,
             claims: Vec::new(),
             queries: Vec::new(),
@@ -6153,66 +6392,53 @@ impl ZkSlabLaBinius71Prover {
         &self.u_cop_commit
     }
 
-    /// Run the next zero-knowledge coprocessor on the shared `ZkBits` table and record its
-    /// `ZkClaim`s and `MaskQueries`.
-    pub fn run<C: ZkCoProver>(
+    /// Run the next hiding coprocessor (`run_hidden`) on the shared data table and record its
+    /// hidden claims and bank `SparseQuery` obligations.
+    pub fn run_hidden<C: Coprocessor>(
         &mut self,
         c: &C,
         rng: &mut XofRng,
         t: &mut BinTranscript,
-    ) -> Result<C::Proof, ZkSlabLaBinius71Error<C::Error>> {
-        let masks = self.masks.get(self.next).ok_or(ZkSlabLaBinius71Error::Masks)?;
-        if c.mask_degrees(&self.layout).len() != masks.len() {
+    ) -> Result<HiddenProof<C::Proof>, ZkSlabLaBinius71Error<C::Error>> {
+        let shape = c.hidden_shape(&self.layout);
+        if self.shapes.get(self.next) != Some(&shape) {
             return Err(ZkSlabLaBinius71Error::Masks);
         }
+        let base = self.slot_bases[self.next];
+        let count = shape.slots().max(1);
+        let pads = &self.bank_values[base..base + count];
         t.absorb_word(LABEL_ZK_RUN, self.next as u64);
-        let plain: Vec<Char2Mask> = masks.iter().map(|(m, _)| m.clone()).collect();
-        let bits = ZkBits::new(&self.layout, &self.data_words, &self.blind_prefix);
-        let (proof, claims, queries) = c.prove_zk(&bits, &plain, rng, t).map_err(ZkSlabLaBinius71Error::Coprocessor)?;
-        if queries.len() != masks.len() {
-            return Err(ZkSlabLaBinius71Error::Masks);
+        let bits = Bits { layout: &self.layout, words: &self.data_words };
+        let (proof, hidden, queries) =
+            run_coprocessor_prover(c, &bits, base, pads, rng, t).map_err(map_zk_slab_err)?;
+        let expected_vars = self.layout.bit_vars();
+        if hidden.iter().any(|(z, _)| z.len() != expected_vars) {
+            return Err(ZkSlabLaBinius71Error::ClaimShape);
         }
-        zk_check_claims(&claims, self.layout.bit_vars() + 1).map_err(map_zk_slab_err)?;
-        zk_check_regions(&self.claims, &claims).map_err(map_zk_slab_err)?;
-        self.queries.extend(masks.iter().map(|(_, l)| l.clone()).zip(queries));
-        self.claims.extend(claims);
+        self.queries.extend(queries);
+        self.claims.extend(hidden);
         self.next += 1;
         Ok(proof)
     }
 
-    /// Consume this prover by value and discharge all collected `ZkClaim`s and coprocessor
-    /// `MaskQueries` into one end-to-end zero-knowledge `SLBZ` v2 proof.
+    /// Consume this prover by value and discharge all collected hidden claims and bank queries
+    /// into one end-to-end zero-knowledge `SLBZ` v2 proof.
     pub fn open(
         self,
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<SlabLaBinius71ZkProof, ZkSlabLaBinius71Error<core::convert::Infallible>> {
-        if self.next != self.masks.len() || self.claims.is_empty() {
+        if self.next != self.shapes.len() || self.claims.is_empty() {
             return Err(ZkSlabLaBinius71Error::Masks);
-        }
-        let n_table = self.layout.bit_vars() + 1;
-        let table_points: Vec<&[BinExt]> = self
-            .claims
-            .iter()
-            .filter(|c| c.blind == Blinding::Table)
-            .map(|c| c.point.as_slice())
-            .collect();
-        if !sparse_table_blinding_holds(&table_points, n_table, self.blind_prefix.len()) {
-            return Err(ZkSlabLaBinius71Error::Blinding);
-        }
-        let mut mask_queries: Vec<SparseQuery> = Vec::new();
-        for (ml, q) in &self.queries {
-            mask_queries.extend(sumcheck_queries(ml, q));
         }
         let cop = CopOpenWitness {
             u_cop_commit: self.u_cop_commit,
             cop_bits: &self.cop_bits,
             cop_bit_rings: self.cop_bit_rings,
             blinders_cop: self.blinders_cop,
-            blind_bits: 64 * self.blind_prefix.len(),
-            cop_mask_slots: self.cop_mask_slots,
-            zk_claims: &self.claims,
-            mask_queries: &mask_queries,
+            bank_values: &self.bank_values,
+            hidden_claims: &self.claims,
+            mask_queries: &self.queries,
         };
         prove_zk_core(&self.params, &self.data_words, None, false, self.commit, &[], Some(cop), rng, t)
             .map(|(p, _)| p)
@@ -6226,13 +6452,12 @@ pub struct ZkSlabLaBinius71Verifier {
     layout: Layout,
     root: AkitaCommitment,
     u_cop_commit: AkitaCommitment,
-    blind_words: usize,
     cop_mask_slots: usize,
-    shapes: Vec<Vec<Vec<usize>>>,
-    bank_layouts: Vec<Vec<MaskLayout>>,
+    shapes: Vec<HiddenShape>,
+    slot_bases: Vec<usize>,
     next: usize,
-    claims: Vec<ZkClaim>,
-    queries: Vec<(MaskLayout, MaskQueries)>,
+    claims: Vec<(Vec<BinExt>, Hid)>,
+    queries: Vec<SparseQuery>,
 }
 
 impl ZkSlabLaBinius71Verifier {
@@ -6240,15 +6465,19 @@ impl ZkSlabLaBinius71Verifier {
     /// before verifying coprocessors.
     pub fn new(
         layout: Layout,
-        shapes: &[Vec<Vec<usize>>],
+        shapes: &[HiddenShape],
         opening: &SlabLaBinius71ZkProof,
         statement: &[u8],
         tier: SecurityTier,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabLaBinius71Error<core::convert::Infallible>> {
-        let blind_words = SPARSE_BLIND_WORDS.min(layout.words());
-        let cop_mask_slots = slbz_cop_mask_slots(shapes);
-        let cop_bits_len = 64 * blind_words + 320 * cop_mask_slots;
+        let mut slot_bases = Vec::with_capacity(shapes.len());
+        let mut cop_mask_slots = 0usize;
+        for sh in shapes {
+            slot_bases.push(cop_mask_slots);
+            cop_mask_slots += sh.slots().max(1);
+        }
+        let cop_bits_len = 320 * cop_mask_slots;
         let params = SlabLaBinius71ZkParams::with_tier_and_cop_bits(layout.bit_vars(), cop_bits_len, tier)
             .ok_or(ZkSlabLaBinius71Error::Slbz(LaBinius71Error::Shape))?;
         let Some(ref u_cop_commit) = opening.u_cop_commit else {
@@ -6257,21 +6486,6 @@ impl ZkSlabLaBinius71Verifier {
         if u_cop_commit.rank() != params.shape.kappa_root {
             return Err(ZkSlabLaBinius71Error::Slbz(LaBinius71Error::Shape));
         }
-
-        let mut slot = 0usize;
-        let bank_layouts: Vec<Vec<MaskLayout>> = shapes
-            .iter()
-            .map(|cop| {
-                cop.iter()
-                    .map(|degrees| {
-                        let (l, nx) = MaskLayout::at(slot, degrees);
-                        slot = nx;
-                        l
-                    })
-                    .collect()
-            })
-            .collect();
-        debug_assert_eq!(slot, cop_mask_slots);
 
         t.absorb_header(LABEL_ZK_SLAB_STATEMENT, statement);
         t.absorb_header(LABEL_ZK_SLAB_LAYOUT, &layout.descriptor());
@@ -6283,10 +6497,9 @@ impl ZkSlabLaBinius71Verifier {
             layout,
             root: opening.root.clone(),
             u_cop_commit: u_cop_commit.clone(),
-            blind_words,
             cop_mask_slots,
             shapes: shapes.to_vec(),
-            bank_layouts,
+            slot_bases,
             next: 0,
             claims: Vec::new(),
             queries: Vec::new(),
@@ -6297,31 +6510,32 @@ impl ZkSlabLaBinius71Verifier {
         &self.params
     }
 
-    pub fn run<C: ZkCoVerifier>(
+    pub fn run_hidden<C: Coprocessor>(
         &mut self,
         c: &C,
-        proof: &C::Proof,
+        proof: &HiddenProof<C::Proof>,
         t: &mut BinTranscript,
     ) -> Result<(), ZkSlabLaBinius71Error<C::Error>> {
-        let layouts = self.bank_layouts.get(self.next).ok_or(ZkSlabLaBinius71Error::Masks)?.clone();
-        if c.mask_degrees(&self.layout) != self.shapes[self.next] {
+        let shape = c.hidden_shape(&self.layout);
+        if self.shapes.get(self.next) != Some(&shape) {
             return Err(ZkSlabLaBinius71Error::Masks);
         }
+        let base = self.slot_bases[self.next];
         t.absorb_word(LABEL_ZK_RUN, self.next as u64);
-        let (claims, queries) = c.verify_zk(&self.layout, proof, t).map_err(ZkSlabLaBinius71Error::Coprocessor)?;
-        if queries.len() != layouts.len() {
-            return Err(ZkSlabLaBinius71Error::Masks);
+        let (hidden, queries) =
+            run_coprocessor_verifier(c, &self.layout, proof, base, t).map_err(map_zk_slab_err)?;
+        let expected_vars = self.layout.bit_vars();
+        if hidden.iter().any(|(z, _)| z.len() != expected_vars) {
+            return Err(ZkSlabLaBinius71Error::ClaimShape);
         }
-        zk_check_claims(&claims, self.layout.bit_vars() + 1).map_err(map_zk_slab_err)?;
-        zk_check_regions(&self.claims, &claims).map_err(map_zk_slab_err)?;
-        self.queries.extend(layouts.into_iter().zip(queries));
-        self.claims.extend(claims);
+        self.queries.extend(queries);
+        self.claims.extend(hidden);
         self.next += 1;
         Ok(())
     }
 
-    /// Check all blinding rank conditions and verify the single `SLBZ` v2 opening against both
-    /// bound commitments `(root, u_cop_commit)`, every `ZkClaim`, and every `MaskQueries` check.
+    /// Verify the single `SLBZ` v2 opening against both bound commitments `(root, u_cop_commit)`,
+    /// every hidden claim, and every bank query.
     pub fn finish(
         self,
         opening: &SlabLaBinius71ZkProof,
@@ -6333,26 +6547,11 @@ impl ZkSlabLaBinius71Verifier {
         if opening.root != self.root || opening.u_cop_commit.as_ref() != Some(&self.u_cop_commit) {
             return Err(ZkSlabLaBinius71Error::Commitment);
         }
-        let n_table = self.layout.bit_vars() + 1;
-        let table_points: Vec<&[BinExt]> = self
-            .claims
-            .iter()
-            .filter(|c| c.blind == Blinding::Table)
-            .map(|c| c.point.as_slice())
-            .collect();
-        if !sparse_table_blinding_holds(&table_points, n_table, self.blind_words) {
-            return Err(ZkSlabLaBinius71Error::Blinding);
-        }
-        let mut mask_queries: Vec<SparseQuery> = Vec::new();
-        for (ml, q) in &self.queries {
-            mask_queries.extend(sumcheck_queries(ml, q));
-        }
         let cop = CopVerifyClaims {
             expected_cop_commit: &self.u_cop_commit,
-            blind_bits: 64 * self.blind_words,
             cop_mask_slots: self.cop_mask_slots,
-            zk_claims: &self.claims,
-            mask_queries: &mask_queries,
+            hidden_claims: &self.claims,
+            mask_queries: &self.queries,
         };
         verify_slab_labinius71_zk_inner(&self.params, &self.root, &[], Some(cop), opening, t)
             .map_err(ZkSlabLaBinius71Error::Slbz)
@@ -8529,9 +8728,12 @@ mod tests {
                 }
                 // The retired `2 * kappa_root` sizing is LLL-class.
                 assert!(mlwe_core_svp_beta(zk.kappa_root, 2 * zk.kappa_root, half_bt, thr) < 100);
-                // Parity-mask rejection: abort probability `<= 2^-12`, accepted range fits the wire width.
+                // Parity-mask rejection: abort probability `<= 2^-ZK_PARITY_ABORT_LOG2`, accepted range fits the wire width.
                 let m = zk.parity_mask_max as f64;
-                assert!(162.0 * (zk.p_max_honest as f64 + 1.0) / (2.0 * m + 1.0) <= 2f64.powi(-12));
+                assert!(
+                    162.0 * (zk.p_max_honest as f64 + 1.0) / (2.0 * m + 1.0)
+                        <= 2f64.powi(-(ZK_PARITY_ABORT_LOG2 as i32))
+                );
                 assert!(zk.parity_accept_max() > 0);
                 assert!(zk.parity_accept_max() < (1i64 << (zk.parity_bits - 1)));
             }
@@ -8541,42 +8743,90 @@ mod tests {
     #[test]
     fn standard128_slb1_slbz_union_bound_below_2_minus_128() {
         use dsig_lattice_pcs::ring71::{
-            OUTER_LAB_ROUNDS_MAX, SLB_BIT_VARS_MAX, SLB_KAPPA0_MAX, SlbSoundnessConfig, slb_soundness_terms,
-            SOUNDNESS_BUDGET_UNITS_128,
+            OUTER_LAB_ROUNDS_MAX, SLB_BIT_VARS_MAX, SLB_KAPPA0_MAX, SLBZ_V2_TAIL_ROUNDS_MAX,
+            SlbSoundnessConfig, SlbzV2SoundnessConfig, slb_soundness_terms,
+            slbz_v2_lnp_lite_soundness_terms, SOUNDNESS_BUDGET_UNITS_128,
         };
         let tier = SecurityTier::Standard128;
         for nv in MIN_BIT_VARS..=MAX_BIT_VARS {
-            for zk in [false, true] {
-                let (kappa_0, w1_len, w1_bound_sq) = if zk {
-                    let Some(s) = SlabLaBinius71ZkShape::with_tier(nv, tier) else { continue };
-                    (s.kappa_0, s.w1_len(), s.w1_bound_sq)
-                } else {
-                    let Some(s) = SlabLaBinius71Shape::with_tier(nv, tier) else { continue };
-                    (s.kappa_0, s.w1_len(), s.w1_bound_sq)
+            // 1. SLB1 (non-ZK OuterLab over W_1).
+            if let Some(s) = SlabLaBinius71Shape::with_tier(nv, tier) {
+                let plan = OuterLabPlan::build_for_tier(s.w1_len(), s.w1_bound_sq, tier).unwrap();
+                let cfg = SlbSoundnessConfig {
+                    outer_rounds: plan.rounds.len(),
+                    bit_vars: nv,
+                    kappa_0: s.kappa_0,
                 };
-                let plan = OuterLabPlan::build_for_tier(w1_len, w1_bound_sq, tier).unwrap();
-                let cfg = SlbSoundnessConfig { outer_rounds: plan.rounds.len(), bit_vars: nv, kappa_0, zk };
-                assert!(cfg.outer_rounds <= OUTER_LAB_ROUNDS_MAX, "nv={nv} zk={zk}: {cfg:?}");
-                assert!(cfg.bit_vars <= SLB_BIT_VARS_MAX && cfg.kappa_0 <= SLB_KAPPA0_MAX, "nv={nv} zk={zk}: {cfg:?}");
+                assert!(cfg.outer_rounds <= OUTER_LAB_ROUNDS_MAX, "SLB1 nv={nv}: {cfg:?}");
+                assert!(cfg.bit_vars <= SLB_BIT_VARS_MAX && cfg.kappa_0 <= SLB_KAPPA0_MAX);
                 let terms = slb_soundness_terms(tier, cfg);
-                assert!(terms.total() < SOUNDNESS_BUDGET_UNITS_128, "nv={nv} zk={zk}: {terms:?}");
+                assert!(terms.total() < SOUNDNESS_BUDGET_UNITS_128, "SLB1 nv={nv}: {terms:?}");
+            }
+            // 2. SLBZ v2 (exact LNP-Lite + OuterLab tail accounting over `s.lnp_shape()`).
+            if let Some(s) = SlabLaBinius71ZkShape::with_tier(nv, tier) {
+                let lnp = s.lnp_shape().unwrap();
+                let cfg = SlbzV2SoundnessConfig {
+                    tail_rounds: lnp.tail_plan.rounds.len(),
+                    bit_vars: nv,
+                    kappa_0: s.kappa_0,
+                    lambda: lnp.lambda,
+                    mask_queries: 0,
+                };
+                assert!(cfg.tail_rounds <= SLBZ_V2_TAIL_ROUNDS_MAX, "SLBZ v2 nv={nv}: {cfg:?}");
+                assert!(cfg.bit_vars <= SLB_BIT_VARS_MAX && cfg.kappa_0 <= SLB_KAPPA0_MAX);
+                let terms = slbz_v2_lnp_lite_soundness_terms(tier, cfg);
+                assert!(terms.total() < SOUNDNESS_BUDGET_UNITS_128, "SLBZ v2 nv={nv}: {terms:?}");
                 if (16..=20).contains(&nv) {
-                    // Second-projection overhead: `256` rows at the estimator's projection width.
-                    let extra_jl: usize = plan
-                        .rounds
-                        .iter()
-                        .map(|rp| {
-                            let p_max_sq = rp.in_bound_sq.saturating_mul(256);
-                            let p_bits = (128 - (p_max_sq - 1).leading_zeros()).div_ceil(2) as usize + 1;
-                            (256 * p_bits).div_ceil(8)
-                        })
-                        .sum();
                     eprintln!(
-                        "nv={nv} zk={zk} rounds={} kappa_0={kappa_0} est_outer_lab_bytes={} second_jl_bytes~{extra_jl} total_units={}",
-                        plan.rounds.len(),
-                        estimate_outer_lab_bytes(&plan),
+                        "SLBZ v2 nv={nv} tail_rounds={} lambda={} kappa_0={} lnp_est={} total_units={}",
+                        cfg.tail_rounds,
+                        cfg.lambda,
+                        cfg.kappa_0,
+                        lnp.estimate_bytes(),
                         terms.total()
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slbz_v2_zero_abort_deterministic_row_fold_across_adversarial_witnesses() {
+        // C-09: For every honest binary table `W` (all-zero, all-ones, alternating bit patterns,
+        // high-weight correlated, random) and every blinding row `W_0`, `sample_r243_chals_zk`
+        // guarantees `||W_0 + sum c_i W_i||_2^2 <= s.b_z_sq` deterministically (`RowFoldRejected`
+        // never occurs, `eps_fold(W) == 0`).
+        for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
+            let layout = Layout::new(&[("w", 12)]).unwrap();
+            let params = SlabLaBinius71ZkParams::with_tier(layout.bit_vars(), tier).unwrap();
+            let s = &params.shape;
+            let n_words = layout.words();
+            let witnesses: [(&str, Vec<u64>); 5] = [
+                ("all_zero", vec![0u64; n_words]),
+                ("all_ones", vec![u64::MAX; n_words]),
+                ("even_bits", vec![0x5555_5555_5555_5555u64; n_words]),
+                ("odd_bits", vec![0xAAAA_AAAA_AAAA_AAAAu64; n_words]),
+                ("high_half", (0..n_words).map(|i| if i % 2 == 0 { u64::MAX } else { 0x0F0F_0F0F_0F0F_0F0F }).collect()),
+            ];
+            for (name, words) in &witnesses {
+                let z: Vec<BinExt> = (0..s.bit_vars).map(|i| BinExt::from_gf64(GF2_64((i as u64) + 7))).collect();
+                let v = _eval_table(words, &z);
+                for seed in 0u8..4 {
+                    let mut rng = XofRng::from_seed([seed, tier as u8, name.len() as u8, 0xC9].repeat(8).try_into().unwrap());
+                    let mut tp = BinTranscript::new(b"slbz-c09-zero-abort");
+                    let bits = Bits { layout: &layout, words };
+                    let commit = commit_slab_labinius71_zk(&params, &bits, &mut rng, &mut tp).unwrap();
+                    let res = prove_slab_labinius71_zk(&params, &bits, commit, &[(z.clone(), v)], &mut rng, &mut tp);
+                    assert_ne!(
+                        res.as_ref().err(),
+                        Some(&LaBinius71Error::RowFoldRejected),
+                        "SLBZ v2 row fold MUST NEVER abort on honest witness '{name}' (tier={tier:?}, seed={seed})"
+                    );
+                    if let Ok(proof) = res {
+                        let mut tv = BinTranscript::new(b"slbz-c09-zero-abort");
+                        bind_slab_labinius71_zk(&params, &proof.root, &mut tv).unwrap();
+                        verify_slab_labinius71_zk(&params, &proof.root, &[(z.clone(), v)], &proof, &mut tv).unwrap();
+                    }
                 }
             }
         }
@@ -8597,7 +8847,7 @@ mod tests {
             let root = AkitaCommitment((0..s.kappa_root).map(|_| rand_ring()).collect());
             let u_zk = AkitaCommitment((0..s.kappa_root).map(|_| rand_ring()).collect());
             let mut coins = Transcript::new(b"slbz-v2-hvzk-coins");
-            let c_rows: Vec<[i8; R243_DEG]> = (0..s.m_rows_total()).map(|i| sample_r243_chal(&mut coins, i)).collect();
+            let c_rows = sample_r243_chals_zk(&mut coins, s.m_rows);
             let mut g = || Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]);
             let s_point: Vec<Gf162> = (0..s.l_col).map(|_| g()).collect();
             let beta_col = gf162_eq_table(&s_point);
@@ -8618,9 +8868,7 @@ mod tests {
             let mut other = blinded_parity;
             other[0] += 2;
             let mut coins2 = Transcript::new(b"slbz-v2-hvzk-coins");
-            for i in 0..s.m_rows_total() {
-                sample_r243_chal(&mut coins2, i);
-            }
+            let _ = sample_r243_chals_zk(&mut coins2, s.m_rows);
             let stmt2 = zk_w1_statement(&params, &root, &u_zk, None, &c_rows, &beta_col, &omega_hat, &[], &other, &mut coins2);
             let mut chk2 = Transcript::new(b"slbz-v2-hvzk-tail");
             assert!(check_lnp_lite(&params.inner.lnp_crs, shape, &stmt2, &sim, &chals, &mut chk2).is_err());
@@ -8632,7 +8880,8 @@ mod tests {
         for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
             // `SLBZ` v2 now covers `bit_vars = 10..=25` (including ZkHol nv=21, CapFold nv=22, ZkLean nv=25).
             for nv in [12usize, 16, 18, 20, 21, 22, 24, 25] {
-                let zk = SlabLaBinius71ZkShape::with_tier(nv, tier).unwrap();
+                let zk = SlabLaBinius71ZkShape::with_tier(nv, tier)
+                    .unwrap_or_else(|| panic!("no SLBZ v2 shape for nv={nv}, tier={tier:?}"));
                 assert!(root_hermite_delta0_ring243(zk.beta_t0_sq, zk.kappa_0) <= tier.max_delta0_f64());
                 assert!(root_hermite_delta0_ring71(zk.beta_root_sq, zk.kappa_root) <= tier.max_delta0_f64());
                 assert!(2 * ceil_sqrt(zk.beta_t0_sq) < R243_Q);

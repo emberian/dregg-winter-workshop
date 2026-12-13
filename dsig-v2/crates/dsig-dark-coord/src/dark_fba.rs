@@ -4,8 +4,8 @@
 use crate::active::Checked;
 use crate::circuit::{Bits, Circuit, Clear, RandTape, Replicated, Shares, share_word};
 use crate::committee::{Channels, Physical, Role};
-use crate::poseidon2;
 use crate::proof::{self, Relation};
+use crate::seal;
 use crate::tape_loader::{PinnedBatch, PinnedFba};
 use crate::witness::Fill;
 use crate::{Digest, Error, Proof};
@@ -196,7 +196,7 @@ fn order_words<C: Circuit>(epoch: Epoch, slot: usize, row: &[C::W]) -> Vec<C::W>
     msg
 }
 fn hash_words(words: &[u64]) -> Digest {
-    poseidon2::hash_u64s(words)
+    seal::hash_u64s(words)
 }
 fn packet_hash(epoch: Epoch, slot: usize, party: usize, p: &Packet) -> Digest {
     let mut data = b"dark-fba/packet/v1".to_vec();
@@ -383,7 +383,7 @@ fn one_hot_sketches_vanish<C: Physical>(
         }
     }
     let prods = c.mul_fp_vec(&lhs, &rhs);
-    let errs: Vec<FpW> = prods.chunks_exact(2).map(|p| poseidon2::sub_fp(p[0], p[1])).collect();
+    let errs: Vec<FpW> = prods.chunks_exact(2).map(|p| seal::sub_fp(p[0], p[1])).collect();
     let masks: Vec<FpW> = errs.iter().map(|_| c.coin_fp()).collect();
     let masked = c.mul_fp_vec(&errs, &masks);
     let opened = c.reveal_fp_vec(&masked)?;
@@ -553,7 +553,7 @@ fn evaluate_inner<C: Physical>(
         });
         sketches.push((moment(parts, |_| Fp::ONE), sketch));
     }
-    let seals_ok = poseidon2::check_seals_mpc(c, WORDS, &seal_items)?;
+    let seals_ok = seal::check_seals_mpc(c, WORDS, &seal_items)?;
     let valid = c.eq(bad, W::default());
     #[cfg(test)]
     if admit == Admit::WithoutSketch {
@@ -663,10 +663,10 @@ fn add_if<C: Circuit>(c: &mut C, sum: &mut C::W, bit: C::W, v: C::W) {
     *sum = c.add(*sum, term);
 }
 
-/// `OrderStmt.params`: the permuted header state of the order seal, the digest limbs, bits
-/// `0..39` of the note, the note's bits from 39 up, the public tick.
-fn order_params(epoch: Epoch, slot: usize, digest: [Fp; 6], note: u64, tick: u64) -> Vec<Fp> {
-    let mut v = poseidon2::header_state([ORDER_TAG, epoch[0], epoch[1], slot as u64], WORDS).to_vec();
+/// `OrderStmt.params`: the 8 header `u32` limbs of the order seal, the 13 digest limbs, bits
+/// `0..39` of the note, the note's bits from 39 up, the public tick (`62` parameters total).
+fn order_params(epoch: Epoch, slot: usize, digest: [Fp; seal::DIGEST_LIMBS], note: u64, tick: u64) -> Vec<Fp> {
+    let mut v = seal::header_limbs([ORDER_TAG, epoch[0], epoch[1], slot as u64]).to_vec();
     v.extend(digest);
     v.extend((0..39).map(|b| Fp::new((note >> b) & 1)));
     v.extend([Fp::new(note >> 39), Fp::new(tick)]);
@@ -730,6 +730,7 @@ impl BatchRelation<'_> {
             for &w in &row[1..WORDS] {
                 f.limbs(w);
             }
+            f.seal_words(&[row[0].mask((1 << 23) - 1), row[1], row[2], row[3], row[4], row[5]]);
             let (strict, at) = eligible(&mut f, t, buy, d, 6);
             eligible(&mut f, t, buy, tick, 7);
             let elig = strict.xor(at);
@@ -777,7 +778,7 @@ impl BatchRelation<'_> {
             .zip(&b.notes)
             .enumerate()
             .map(|(slot, (m, &note))| {
-                Some(order_params(b.epoch, slot, poseidon2::unpack_digest(&m.order)?, note, b.outcome.tick.into()))
+                Some(order_params(b.epoch, slot, seal::unpack_digest(&m.order), note, b.outcome.tick.into()))
             })
             .collect::<Option<Vec<_>>>()?;
         Some((orders, b.outcome.volume))
@@ -3628,8 +3629,9 @@ mod tests {
         let mut c = Replicated::new(&mut rng);
         assert!(evaluate_inner([7, 9], shifted.each_ref().map(Some), &mut c, Admit::WithoutFirstMoment).is_ok());
     }
-    /// The admission's gate count for the 64-order bench book (`bench_fba_admission`'s orders),
-    /// pinned because the README quotes it. `K` is a constant, so this does not vary the grid.
+    /// The admission's word-AND gate count for the 64-order bench book (`bench_fba_admission`'s
+    /// orders) under `TurboSHAKE256` (`Keccak-p[1600, 12]`, 300 word-ANDs per order seal).
+    /// `K` is a constant, so this does not vary the grid.
     #[test]
     fn admission_gate_count_of_the_bench_book() {
         let mut rng = XofRng::from_seed([5; 32]);
@@ -3637,7 +3639,7 @@ mod tests {
             (0..64).map(|i| (i % 2 == 0, ((i * 29 + i / 64) % 64) as u8, (1 + (i * 17) % 31) as u16)).collect();
         let (_, _, ps) = fixture(&orders, &mut rng);
         let cand = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
-        assert_eq!(cand.admission_and_gates, 90_335);
+        assert_eq!(cand.admission_and_gates, 33_164);
     }
     /// Falsifier of the total: at index 0 (a sell at tick 0) the first moment is zero whatever the
     /// cell holds, so only the total binds the quantity. The sealed sell of 4 carrying 3 lots is
@@ -3904,7 +3906,15 @@ mod tests {
             let notes = nums(f[4]);
             let limbs: Vec<Fp> = nums(f[5]).into_iter().map(Fp::new).collect();
             let orders: Vec<Vec<Fp>> = (0..n)
-                .map(|i| order_params([e[0], e[1]], i, limbs[6 * i..6 * i + 6].try_into().unwrap(), notes[i], tick))
+                .map(|i| {
+                    order_params(
+                        [e[0], e[1]],
+                        i,
+                        limbs[seal::DIGEST_LIMBS * i..seal::DIGEST_LIMBS * (i + 1)].try_into().unwrap(),
+                        notes[i],
+                        tick,
+                    )
+                })
                 .collect();
             let pin = crate::tape_loader::batch_tape_pin(&orders, volume).unwrap();
             assert_eq!(pin, crate::tape_loader::parse_pin_hex(f[6]).unwrap(), "{l}");
@@ -3912,14 +3922,14 @@ mod tests {
         }
         assert_eq!(seen, [2, 3]);
         // A parameter vector of the wrong length composes nothing.
-        assert!(crate::tape_loader::batch_tape_pin(&[vec![Fp::ZERO; 62]], 0).is_none());
+        assert!(crate::tape_loader::batch_tape_pin(&[vec![Fp::ZERO; 61]], 0).is_none());
     }
     /// `batch_tape` composes only statements `FbaBatchSound.batchR_sound` covers
     /// (`FbaStmt.Canon`): each malformed parameter vector or volume below is refused, and the
     /// well-formed one it is mutated from is composed.
     #[test]
     fn batch_tape_refuses_statements_outside_the_theorem() {
-        let ok = |i: usize| order_params([7, 9], i, [Fp::new(3); 6], u64::MAX - i as u64, 5);
+        let ok = |i: usize| order_params([7, 9], i, [Fp::new(3); seal::DIGEST_LIMBS], u64::MAX - i as u64, 5);
         let good = vec![ok(0), ok(1)];
         let pin = crate::tape_loader::batch_tape_pin;
         assert!(pin(&good, 4).is_some());
@@ -3929,13 +3939,13 @@ mod tests {
             v
         };
         let cases: [(&str, Vec<Vec<Fp>>, u64); 9] = [
-            ("a note bit that is not a bit", mutate(&|v| v[1][22 + 7] = Fp::new(2)), 4),
-            ("the first note bit not a bit", mutate(&|v| v[0][22] = Fp::new(2)), 4),
-            ("the last note bit not a bit", mutate(&|v| v[0][60] = Fp::new(2)), 4),
+            ("a note bit that is not a bit", mutate(&|v| v[1][21 + 7] = Fp::new(2)), 4),
+            ("the first note bit not a bit", mutate(&|v| v[0][21] = Fp::new(2)), 4),
+            ("the last note bit not a bit", mutate(&|v| v[0][59] = Fp::new(2)), 4),
             ("a parameter vector one too long", mutate(&|v| v[0].push(Fp::ZERO)), 4),
-            ("a note top of 26 bits", mutate(&|v| v[0][61] = Fp::new(1 << 25)), 4),
-            ("a public tick of 8 bits", mutate(&|v| { v[0][62] = Fp::new(128); v[1][62] = Fp::new(128) }), 4),
-            ("orders at different public ticks", mutate(&|v| v[1][62] = Fp::new(6)), 4),
+            ("a note top of 26 bits", mutate(&|v| v[0][60] = Fp::new(1 << 25)), 4),
+            ("a public tick of 8 bits", mutate(&|v| { v[0][61] = Fp::new(128); v[1][61] = Fp::new(128) }), 4),
+            ("orders at different public ticks", mutate(&|v| v[1][61] = Fp::new(6)), 4),
             ("a parameter vector of the wrong length", mutate(&|v| { v[1].pop(); }), 4),
             ("a 35-bit volume", good.clone(), 1 << 34),
         ];
@@ -3944,7 +3954,7 @@ mod tests {
         }
         // Accepted boundaries: no trade at tick 64, the largest public tick and note, the
         // largest volume.
-        let at = |tick: u64, note: u64| vec![order_params([7, 9], 0, [Fp::new(3); 6], note, tick)];
+        let at = |tick: u64, note: u64| vec![order_params([7, 9], 0, [Fp::new(3); seal::DIGEST_LIMBS], note, tick)];
         assert!(pin(&at(64, 0), 0).is_some());
         assert!(pin(&at(127, u64::MAX), (1 << 34) - 1).is_some());
         // The order count (`2^18` would let a 34-bit running sum wrap), on well-formed vectors.
@@ -3968,11 +3978,24 @@ mod tests {
         let rel = BatchRelation { manifest: &m, batch: &cand.public };
         let base = PinnedFba(&rel).fill_clear(&w).unwrap();
         assert!(crate::proof::satisfied_base(&PinnedFba(&rel), base.clone()));
-        // Head: six bits of `d` and `d`; then 126 base wires per order, its nine outputs last.
+        // Also verify expanded 12-round Keccak-p[1600, 12] seal R1CS accepts honest and rejects tampered digest.
+        let mut expanded = crate::proof::Tape::new();
+        PinnedFba(&rel).build_tape(&mut expanded);
+        expanded.expand_seals();
+        assert!(expanded.seals.is_empty() && !expanded.invalid);
+        assert!(expanded.complete_clear(base.clone()).is_ok());
+        let mut bad_m = m.clone();
+        bad_m[0].order[0] ^= 1;
+        let bad_rel = BatchRelation { manifest: &bad_m, batch: &cand.public };
+        let mut bad_expanded = crate::proof::Tape::new();
+        PinnedFba(&bad_rel).build_tape(&mut bad_expanded);
+        bad_expanded.expand_seals();
+        assert!(bad_expanded.complete_clear(base.clone()).is_err());
+        // Head: six bits of `d` and `d`; then 126 + 384 = 510 base wires per order, its nine outputs last.
         for slot in 0..3 {
             for k in 0..9 {
                 let mut forged = base.clone();
-                forged[7 + 126 * slot + 117 + k] += Fp::ONE;
+                forged[7 + 510 * slot + 501 + k] += Fp::ONE;
                 assert!(!crate::proof::satisfied_base(&PinnedFba(&rel), forged), "order {slot} output {k}");
             }
         }

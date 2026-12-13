@@ -5,12 +5,12 @@
 //! bytes into coprocessor constraints:
 //!
 //! * `andRows` and v2 `UniformRowBlock` AND templates become one compact [`WordSystem`] run by
-//!   [`WordAndZkCo`] (verifier weights fold over each block template in closed form, sublinear in
-//!   block `count`);
-//! * `mulRows` become one [`IntMulZkCo`] batch whose `(lhs, rhs, lo, hi)` slots are pinned to
-//!   witness words by [`WiringZk`], with the unused upper bits of each 130-bit operand fixed to 0;
+//!   [`WordAndCo`] through [`ZkSlabProver::run_hidden`] (verifier weights fold over each block
+//!   template in closed form, sublinear in block `count`, with zero segment blinding rows);
+//! * `mulRows` become one [`IntMulCo`] batch whose `(lhs, rhs, lo, hi)` slots are pinned to
+//!   witness words by [`Wiring`], with the unused upper bits of each 130-bit operand fixed to 0;
 //! * every `shoutTables` entry that is read becomes ONE shared-address `tupleWords`-wide
-//!   [`SelfShoutZkCo`] batching all `tupleWords` 64-bit value components via a Fiat-Shamir
+//!   [`SelfShoutCo`] batching all `tupleWords` 64-bit value components via a Fiat-Shamir
 //!   `GF(2^320)` multilinear challenge; a `.publicTable` arena is fixed to its constants and a
 //!   `.witnessSlice` arena is equated to `w (off + idx * tupleWords + j)`;
 //! * `pubIoWords` are fixed to the caller's `pub_io`.
@@ -36,22 +36,20 @@
 //! instance (Lean reads an unknown code as `0`); the unrolled circuit has fewer than `2^32`
 //! linear-form terms (each linear form counted with one extra term for a possible projection row).
 
-use dsig_binfield::zk_ligero::BinZkProfile;
 use dsig_binfield::wire::{COUNT_BYTES, Reader as WireReader, Writer};
-use dsig_binfield::zk_sumcheck::ZkSumcheckProof;
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
-use dsig_ring_switch::bitz_gkr::{ZkGpLayer, ZkGrandProductProof};
+use dsig_binfield::{BinTranscript, BinZkProfile};
 use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_GATE_TABLE, turboshake256};
 use dsig_field::rng::XofRng;
 
-use crate::intmul::{IntMulError, IntMulInstance, IntMulMode, IntMulZkCo, IntMulZkProof};
+use crate::hidden::{Coprocessor, HiddenProof};
+use crate::intmul::{IntMulCo, IntMulError, IntMulInstance, IntMulMode, IntMulProof};
 use crate::layout::{Layout, LayoutError};
-use crate::self_shout::{SelfShoutError, SelfShoutZkCo, SelfShoutZkProof, ShoutDigitBase};
-use crate::wiring::{Wiring, WiringError, WiringZk, WiringZkProof};
+use crate::self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, ShoutDigitBase};
+use crate::wiring::{Wiring, WiringError, WiringProof};
 use crate::word_ops::{
-    ShiftOp, UniformWordBlock, WordAndZkCo, WordAndZkProof, WordBlockRef, WordLin, WordOpsError, WordSystem,
+    ShiftOp, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordLin, WordOpsError, WordSystem,
 };
-use crate::zk::{ZkCoProver, ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
+use crate::zk::{ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 
 const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 const SLBC_V1: usize = 1;
@@ -64,8 +62,12 @@ const TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transcript/v1";
 const PROVER_RNG_TAG: &[u8] = b"dsig-slab/slab-circuit/prover-rng/v1";
 /// Canonical Fiat-Shamir transcript domain tag for [`LoadedSlabCircuit`] proofs.
 pub const SLAB_CIRCUIT_TRANSCRIPT_TAG: &[u8] = TRANSCRIPT_TAG;
+/// Default PCS backend mode for unpinned [`LoadedSlabCircuit`] proofs (`Uniform` J=16 hiding).
+pub const SLAB_CIRCUIT_DEFAULT_PCS_MODE: ZkPcsMode = ZkPcsMode::Uniform;
+/// Maximum header-restart attempts when [`ZkPcsMode::Uniform`] general-position coin check aborts.
+const MAX_GP_RETRIES: usize = 16;
 const MAX_ADDR_BITS: usize = 32;
-/// Bit offsets of `a`, `b` and `c` inside one [`IntMulZkCo`] instance slot, and their widths.
+/// Bit offsets of `a`, `b` and `c` inside one [`IntMulCo`] instance slot, and their widths.
 const MUL_OFF: [usize; 3] = [0, 130, 260];
 const MUL_BITS: [usize; 3] = [130, 130, 260];
 
@@ -100,16 +102,11 @@ fn slab_err<E>(e: ZkSlabError<E>, co: impl FnOnce(E) -> SlabCircuitError) -> Sla
         ZkSlabError::Commitment => ZkSlabError::Commitment,
         ZkSlabError::ProfileMismatch => ZkSlabError::ProfileMismatch,
         ZkSlabError::PcsModeMismatch => ZkSlabError::PcsModeMismatch,
-        ZkSlabError::BlindingReused => ZkSlabError::BlindingReused,
-        ZkSlabError::Blinding => ZkSlabError::Blinding,
         ZkSlabError::Masks => ZkSlabError::Masks,
         ZkSlabError::Batch => ZkSlabError::Batch,
         ZkSlabError::Padding(x) => ZkSlabError::Padding(x),
         ZkSlabError::GeneralPosition => ZkSlabError::GeneralPosition,
-        ZkSlabError::Bit(x) => ZkSlabError::Bit(x),
         ZkSlabError::Pcs(x) => ZkSlabError::Pcs(x),
-        ZkSlabError::Ligero(x) => ZkSlabError::Ligero(x),
-        ZkSlabError::BaseFold(x) => ZkSlabError::BaseFold(x),
     })
 }
 
@@ -229,7 +226,7 @@ impl RowBlock {
     }
 }
 
-/// One shared-address tuple-batched [`SelfShoutZkCo`] serving all `tuple_words` components of
+/// One shared-address tuple-batched [`SelfShoutCo`] serving all `tuple_words` components of
 /// `table`, queried by `reads` (indices into [`LoadedSlabCircuit::reads`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShoutTableBatch {
@@ -528,6 +525,27 @@ impl LoadedSlabCircuit {
         &self.digest50
     }
 
+    /// The circuit's compact [`WordSystem`] (including v2 [`UniformWordBlock`] templates and flat
+    /// AND rows).
+    pub fn word_system(&self) -> &WordSystem {
+        &self.system
+    }
+
+    /// Indices of the public I/O witness words (`pubIoWords`).
+    pub fn pub_io_words(&self) -> &[usize] {
+        &self.pub_io_words
+    }
+
+    /// Whether every constraint of this circuit lives in `word_system()` plus `pub_io_words()`
+    /// (no integer-multiplication coprocessor rows, lookup tables/reads, or projection words).
+    pub fn is_word_and_only(&self) -> bool {
+        self.mul_slots.is_empty()
+            && self.tables.is_empty()
+            && self.reads.is_empty()
+            && self.projections.is_empty()
+            && self.system.word_count == self.num_words
+    }
+
     /// The circuit as one bare flat [`WordSystem`] over its own `numWords` words (v2 block
     /// instances unrolled, in `allAndRows` order), for a caller that runs it with its own word
     /// coprocessor (for example once per instance of a SIMD segment) and does the linking itself.
@@ -600,7 +618,7 @@ impl LoadedSlabCircuit {
     }
 
     fn mul_mode(&self) -> Option<IntMulMode> {
-        let log_n = (self.mul_slots.len().next_power_of_two().trailing_zeros() as usize).max(2);
+        let log_n = self.mul_slots.len().next_power_of_two().trailing_zeros() as usize;
         (!self.mul_slots.is_empty()).then_some(IntMulMode::General { log_n })
     }
 
@@ -608,23 +626,23 @@ impl LoadedSlabCircuit {
         if self.tables[batch.table].addr_bits.is_multiple_of(2) { ShoutDigitBase::Base4 } else { ShoutDigitBase::Base2 }
     }
 
-    /// The segments of one instance of the circuit, named under `prefix` (empty for a circuit
-    /// proved alone, the instance's own prefix in a batch).
+    /// The segments of one instance of the circuit for [`ZkSlabProver::run_hidden`] (no blinding
+    /// halves), named under `prefix`.
     fn plan_segments(&self, prefix: &str) -> Vec<(String, usize)> {
-        let mut segments = vec![(format!("{prefix}words"), self.system.segment_vars())];
+        let mut segments = vec![(format!("{prefix}words"), WordAndCo::segment_vars(&self.system))];
         if let Some(mode) = self.mul_mode() {
-            segments.push((format!("{prefix}mul"), mode.segment_vars()));
+            segments.push((format!("{prefix}mul"), IntMulCo::segment_vars(mode)));
         }
         for (k, batch) in self.shout_batches.iter().enumerate() {
             let table = &self.tables[batch.table];
             let log_k = table.addr_bits;
             segments.push((
                 format!("{prefix}shout_arena_{k}"),
-                SelfShoutZkCo::tuple_arena_vars(log_k, 6, table.tuple_words),
+                SelfShoutCo::tuple_arena_vars(log_k, 6, table.tuple_words),
             ));
             segments.push((
                 format!("{prefix}shout_queries_{k}"),
-                SelfShoutZkCo::tuple_query_vars(log_k, batch.log_n, 6, table.tuple_words, self.shout_base(batch)),
+                SelfShoutCo::tuple_query_vars(log_k, batch.log_n, 6, table.tuple_words, self.shout_base(batch)),
             ));
         }
         segments
@@ -653,18 +671,21 @@ impl LoadedSlabCircuit {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
+        // `LoadedSlabCircuit::digest50` binds the entire `SLBC` descriptor (and hence `self.system`)
+        // into the statement before the first Fiat-Shamir challenge, so `WordAndCo::bound` avoids
+        // hashing the CSR again on every prove/verify call.
         let word_co =
-            WordAndZkCo::new(layout, &format!("{prefix}words"), &self.system).map_err(SlabCircuitError::WordOps)?;
+            WordAndCo::bound(layout, &format!("{prefix}words"), &self.system).map_err(SlabCircuitError::WordOps)?;
         let mul_co = match self.mul_mode() {
             Some(mode) => {
-                Some(IntMulZkCo::new(layout, &format!("{prefix}mul"), mode).map_err(SlabCircuitError::IntMul)?)
+                Some(IntMulCo::new(layout, &format!("{prefix}mul"), mode).map_err(SlabCircuitError::IntMul)?)
             }
             None => None,
         };
         let mut shout_cos = Vec::new();
         for (k, batch) in self.shout_batches.iter().enumerate() {
             let table = &self.tables[batch.table];
-            let co = SelfShoutZkCo::new_tuple(
+            let co = SelfShoutCo::new_tuple(
                 layout,
                 &format!("{prefix}shout_arena_{k}"),
                 &format!("{prefix}shout_queries_{k}"),
@@ -676,8 +697,33 @@ impl LoadedSlabCircuit {
             );
             shout_cos.push(co.map_err(SlabCircuitError::Shout)?);
         }
+        self.wire_instance(
+            layout,
+            pub_io,
+            |idx, bit| word_co.bit_position(layout, idx, bit),
+            mul_co.as_ref().map(|mul| move |k, off, bit| mul.bit_position(layout, k, off, bit)),
+            &shout_cos,
+            wiring,
+        );
+        Ok((word_co, mul_co, shout_cos))
+    }
 
-        let word = |idx: usize, bit: usize| word_co.bit_position(layout, idx, bit);
+    /// Append one instance's public-IO fixings, multiplication slot equalities, and lookup
+    /// equalities to `wiring`. Shared by both [`Self::lower_instance`] and
+    /// [`Self::build_slbz_plan`].
+    fn wire_instance<W, M, S>(
+        &self,
+        layout: &Layout,
+        pub_io: &[u64],
+        word: W,
+        mul_pos: Option<M>,
+        shout_cos: &[S],
+        wiring: &mut Wiring,
+    ) where
+        W: Fn(usize, usize) -> usize,
+        M: Fn(usize, usize, usize) -> usize,
+        S: ShoutPos,
+    {
         // Coalesce contiguous ascending `pub_io_words` into compact `FixedWordSlice`s.
         {
             let mut i = 0usize;
@@ -695,20 +741,20 @@ impl LoadedSlabCircuit {
                 i += len;
             }
         }
-        if let Some(mul) = &mul_co {
+        if let Some(mul) = &mul_pos {
             let n_mul = self.mul_slots.len();
             for (k, &[lhs, rhs, lo, hi]) in self.mul_slots.iter().enumerate() {
-                let at = |field: usize, bit: usize| mul.bit_position(layout, k, MUL_OFF[field], bit);
+                let at = |field: usize, bit: usize| mul(k, MUL_OFF[field], bit);
                 wiring.equal_run(word(lhs, 0), at(0, 0), 64);
                 wiring.equal_run(word(rhs, 0), at(1, 0), 64);
                 wiring.equal_run(word(lo, 0), at(2, 0), 64);
                 wiring.equal_run(word(hi, 0), at(2, 64), 64);
             }
             if n_mul > 0 {
-                let slot_stride = mul.bit_position(layout, 1, 0, 0) - mul.bit_position(layout, 0, 0, 0);
+                let slot_stride = IntMulCo::SLOT_BITS;
                 for (field, used) in [(0, 64), (1, 64), (2, 128)] {
                     wiring.fix_zero_strided(
-                        mul.bit_position(layout, 0, MUL_OFF[field], used),
+                        mul(0, MUL_OFF[field], used),
                         slot_stride,
                         n_mul,
                         MUL_BITS[field] - used,
@@ -716,7 +762,7 @@ impl LoadedSlabCircuit {
                 }
             }
         }
-        for (batch, co) in self.shout_batches.iter().zip(&shout_cos) {
+        for (batch, co) in self.shout_batches.iter().zip(shout_cos) {
             let table = &self.tables[batch.table];
             let tw = table.tuple_words;
             let k_size = 1usize << table.addr_bits;
@@ -869,7 +915,6 @@ impl LoadedSlabCircuit {
                 }
             }
         }
-        Ok((word_co, mul_co, shout_cos))
     }
 
     /// Canonical statement bytes `(STATEMENT_TAG || digest50 || pub_io || context)` absorbed before
@@ -887,32 +932,58 @@ impl LoadedSlabCircuit {
         stmt
     }
 
-    /// Populate all segment data and segment-blinding halves of `plan.layout` from a validated
-    /// `num_words`-word witness. `rng` is first rebound to `statement` (the
-    /// [`Self::statement_bytes`] the proof binds) and the witness, so a seed reused with another
-    /// witness draws unrelated blinds, and every coin drawn from `rng` afterwards is bound too.
+    /// Populate all segment data of `plan.layout` from a validated `num_words`-word witness.
+    /// `rng` is rebound to `statement` (the [`Self::statement_bytes`] the proof binds) and the
+    /// witness, so every coin drawn from `rng` afterwards (mask bank pads, uniform PCS padding
+    /// words) is bound to the witness and a seed reused with another witness draws unrelated blinds.
     pub fn fill_table_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
         rng.rebind(PROVER_RNG_TAG, &[&self.digest50, statement], &[witness]);
         let mut data = vec![0u64; plan.layout.words()];
-        self.fill_instance(&plan.layout, &plan.word_co, plan.mul_co.as_ref(), &plan.shout_cos, witness, &mut data, rng);
+        self.fill_instance(&plan.layout, &plan.word_co, plan.mul_co.as_ref(), &plan.shout_cos, witness, &mut data);
         data
     }
 
-    /// Populate the segments of one instance (data and segment-blinding halves) inside `data`,
-    /// the table words of `layout`, from a validated `num_words`-word witness.
-    #[allow(clippy::too_many_arguments)]
+    fn build_shout_fill(
+        &self,
+        batch: &ShoutTableBatch,
+        witness: &[u64],
+        ext: &[u64],
+    ) -> (Vec<u64>, Vec<(usize, Vec<u64>)>) {
+        let table = &self.tables[batch.table];
+        let k_size = 1usize << table.addr_bits;
+        let tw = table.tuple_words;
+        let mut entries = Vec::with_capacity(k_size * tw);
+        for k in 0..k_size {
+            for comp in 0..tw {
+                entries.push(table.entry(witness, k, comp));
+            }
+        }
+        let mut queries: Vec<(usize, Vec<u64>)> = batch
+            .reads
+            .iter()
+            .map(|&i| {
+                let rd = &self.reads[i];
+                (ext[rd.addr] as usize, rd.vals.iter().map(|&v| ext[v]).collect())
+            })
+            .collect();
+        let pad_vals = entries[..tw].to_vec();
+        queries.resize(1 << batch.log_n, (0, pad_vals));
+        (entries, queries)
+    }
+
+    /// Populate the segments of one instance inside `data` (zero blinding halves) from a validated
+    /// `num_words`-word witness.
     fn fill_instance(
         &self,
         layout: &Layout,
-        word_co: &WordAndZkCo<'_>,
-        mul_co: Option<&IntMulZkCo>,
-        shout_cos: &[SelfShoutZkCo],
+        word_co: &WordAndCo<'_>,
+        mul_co: Option<&IntMulCo>,
+        shout_cos: &[SelfShoutCo],
         witness: &[u64],
         data: &mut [u64],
-        rng: &mut XofRng,
     ) {
         let ext = self.extend(witness);
-        word_co.fill(layout, &ext, data, rng);
+        word_co.fill(layout, &ext, data);
         if let Some(mul) = mul_co {
             let mut instances: Vec<IntMulInstance> = self
                 .mul_slots
@@ -926,84 +997,114 @@ impl LoadedSlabCircuit {
                 })
                 .collect();
             instances.resize(mul.mode.count(), IntMulInstance::from_u64(0, 0));
-            mul.fill(layout, &instances, data, rng);
+            mul.fill(layout, &instances, data);
         }
         for (batch, co) in self.shout_batches.iter().zip(shout_cos) {
-            let table = &self.tables[batch.table];
-            let k_size = 1usize << table.addr_bits;
-            let tw = table.tuple_words;
-            let mut entries = Vec::with_capacity(k_size * tw);
-            for k in 0..k_size {
-                for comp in 0..tw {
-                    entries.push(table.entry(witness, k, comp));
-                }
-            }
-            let mut queries: Vec<(usize, Vec<u64>)> = batch
-                .reads
-                .iter()
-                .map(|&i| {
-                    let rd = &self.reads[i];
-                    (ext[rd.addr] as usize, rd.vals.iter().map(|&v| ext[v]).collect())
-                })
-                .collect();
-            let pad_vals = entries[..tw].to_vec();
-            queries.resize(1 << batch.log_n, (0, pad_vals));
-            co.fill_tuple_arena(layout, &entries, data, rng);
-            co.fill_tuple_queries(layout, &queries, data, rng);
+            let (entries, queries) = self.build_shout_fill(batch, witness, &ext);
+            co.fill_tuple_arena(layout, &entries, data);
+            co.fill_tuple_queries(layout, &queries, data);
         }
+    }
+}
+
+trait ShoutPos {
+    fn tuple_arena_bit_position(&self, layout: &Layout, k: usize, w: usize, j: usize) -> usize;
+    fn tuple_val_bit_position(&self, layout: &Layout, i: usize, w: usize, j: usize) -> usize;
+    fn addr_bit_position(&self, layout: &Layout, i: usize, b: usize) -> usize;
+}
+
+impl ShoutPos for SelfShoutCo {
+    fn tuple_arena_bit_position(&self, layout: &Layout, k: usize, w: usize, j: usize) -> usize {
+        SelfShoutCo::tuple_arena_bit_position(self, layout, k, w, j)
+    }
+
+    fn tuple_val_bit_position(&self, layout: &Layout, i: usize, w: usize, j: usize) -> usize {
+        SelfShoutCo::tuple_val_bit_position(self, layout, i, w, j)
+    }
+
+    fn addr_bit_position(&self, layout: &Layout, i: usize, b: usize) -> usize {
+        SelfShoutCo::addr_bit_position(self, layout, i, b)
     }
 }
 
 /// The coprocessors of one circuit instance: its word system, its multiplier if it has
 /// multiplication rows, and one shout per read table.
-type InstanceCos<'a> = (WordAndZkCo<'a>, Option<IntMulZkCo>, Vec<SelfShoutZkCo>);
+type InstanceCos<'a> = (WordAndCo<'a>, Option<IntMulCo>, Vec<SelfShoutCo>);
 
 fn layout_of(segments: &[(String, usize)]) -> Result<Layout, SlabCircuitError> {
     let named: Vec<(&str, usize)> = segments.iter().map(|(name, vars)| (name.as_str(), *vars)).collect();
     Layout::new(&named).map_err(SlabCircuitError::Layout)
 }
 
-/// Public layout, coprocessors and wiring lowered from a [`LoadedSlabCircuit`] for one `pub_io`.
+/// Public layout, coprocessors and wiring lowered from a [`LoadedSlabCircuit`] for one `pub_io`
+/// (driven through [`ZkSlabProver::run_hidden`] / [`ZkSlabVerifier::run_hidden`]).
 pub struct SlabCircuitPlan<'a> {
     pub layout: Layout,
-    pub word_co: WordAndZkCo<'a>,
-    pub mul_co: Option<IntMulZkCo>,
-    pub shout_cos: Vec<SelfShoutZkCo>,
+    pub word_co: WordAndCo<'a>,
+    pub mul_co: Option<IntMulCo>,
+    pub shout_cos: Vec<SelfShoutCo>,
     pub wiring: Wiring,
 }
 
 impl SlabCircuitPlan<'_> {
     pub fn shapes(&self) -> Vec<Vec<Vec<usize>>> {
-        let mut shapes = vec![ZkCoProver::mask_degrees(&self.word_co, &self.layout)];
-        shapes.extend(self.mul_co.iter().map(|co| ZkCoProver::mask_degrees(co, &self.layout)));
-        shapes.extend(self.shout_cos.iter().map(|co| ZkCoProver::mask_degrees(co, &self.layout)));
-        shapes.push(ZkCoProver::mask_degrees(&WiringZk(&self.wiring), &self.layout));
+        let mut shapes = vec![self.word_co.hidden_shape(&self.layout).mask_shape()];
+        shapes.extend(self.mul_co.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
+        shapes.extend(self.shout_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
+        shapes.push(self.wiring.hidden_shape(&self.layout).mask_shape());
         shapes
     }
+
+    pub fn hidden_shapes(&self) -> Vec<crate::hidden::HiddenShape> {
+        let mut shapes = vec![self.word_co.hidden_shape(&self.layout)];
+        shapes.extend(self.mul_co.iter().map(|co| co.hidden_shape(&self.layout)));
+        shapes.extend(self.shout_cos.iter().map(|co| co.hidden_shape(&self.layout)));
+        shapes.push(self.wiring.hidden_shape(&self.layout));
+        shapes
+    }
+}
+
+fn hidden_word_bytes(p: &HiddenProof<WordAndProof>) -> usize {
+    p.inner().byte_len() + p.added_bytes()
+}
+
+fn hidden_mul_bytes(p: &HiddenProof<IntMulProof>) -> usize {
+    p.inner().byte_len() + p.added_bytes()
+}
+
+fn hidden_shout_bytes(p: &HiddenProof<SelfShoutProof>) -> usize {
+    p.inner().byte_len() + p.added_bytes()
+}
+
+fn hidden_wiring_bytes(p: &HiddenProof<WiringProof>) -> usize {
+    p.inner().byte_len() + p.added_bytes()
 }
 
 /// Hiding proof that some witness satisfies a [`LoadedSlabCircuit`] for a public `pub_io`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabCircuitProof {
-    pub and_proof: WordAndZkProof,
-    pub mul_proof: Option<IntMulZkProof>,
-    pub shout_proofs: Vec<SelfShoutZkProof>,
-    pub wiring_proof: WiringZkProof,
+    pub and_proof: HiddenProof<WordAndProof>,
+    pub mul_proof: Option<HiddenProof<IntMulProof>>,
+    pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
+    pub wiring_proof: HiddenProof<WiringProof>,
     pub opening: ZkSlabOpening,
 }
 
 impl SlabCircuitProof {
     pub fn byte_len(&self) -> usize {
-        self.and_proof.byte_len()
-            + self.mul_proof.as_ref().map_or(0, IntMulZkProof::byte_len)
-            + self.shout_proofs.iter().map(SelfShoutZkProof::byte_len).sum::<usize>()
-            + self.wiring_proof.byte_len()
+        hidden_word_bytes(&self.and_proof)
+            + self.mul_proof.as_ref().map_or(0, hidden_mul_bytes)
+            + self.shout_proofs.iter().map(hidden_shout_bytes).sum::<usize>()
+            + hidden_wiring_bytes(&self.wiring_proof)
             + self.opening.byte_len()
     }
 }
 
 /// Prove `SlabCircuit.Sat pub_io witness` for the `numWords`-word Lean witness, binding
 /// `(digest50, pub_io, context)` before the first challenge. Refuses an unsatisfying witness.
+///
+/// Under [`ZkPcsMode::Uniform`], automatically retries from a fresh commitment with newly drawn
+/// uniform words and mask pads if the opening's general-position coin check aborts.
 pub fn prove_slab_circuit(
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
@@ -1015,26 +1116,35 @@ pub fn prove_slab_circuit(
 ) -> Result<SlabCircuitProof, SlabCircuitError> {
     circuit.check_witness(pub_io, witness)?;
     let plan = circuit.build_plan(pub_io)?;
+    let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
     let data = circuit.fill_table_words(&plan, witness, &statement, rng);
 
-    let mut t = BinTranscript::new(TRANSCRIPT_TAG);
-    let mut prover =
-        ZkSlabProver::commit_with_mode(plan.layout.clone(), &data, &plan.shapes(), &statement, profile, mode, rng, &mut t)
-            .map_err(SlabCircuitError::Slab)?;
-    let and_proof = prover.run(&plan.word_co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
-    let mul_proof = match &plan.mul_co {
-        Some(mul) => Some(prover.run(mul, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?),
-        None => None,
-    };
-    let mut shout_proofs = Vec::with_capacity(plan.shout_cos.len());
-    for co in &plan.shout_cos {
-        shout_proofs.push(prover.run(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?);
+    for _ in 0..MAX_GP_RETRIES {
+        let mut t = BinTranscript::new(TRANSCRIPT_TAG);
+        let mut prover =
+            ZkSlabProver::commit_with_mode(plan.layout.clone(), &data, &shapes, &statement, profile, mode, rng, &mut t)
+                .map_err(SlabCircuitError::Slab)?;
+        let and_proof =
+            prover.run_hidden(&plan.word_co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
+        let mul_proof = match &plan.mul_co {
+            Some(mul) => Some(prover.run_hidden(mul, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?),
+            None => None,
+        };
+        let mut shout_proofs = Vec::with_capacity(plan.shout_cos.len());
+        for co in &plan.shout_cos {
+            shout_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?);
+        }
+        let wiring_proof =
+            prover.run_hidden(&plan.wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
+        let opening = match prover.open_slab(&mut t) {
+            Ok(opening) => opening,
+            Err(ZkSlabError::GeneralPosition) => continue,
+            Err(e) => return Err(SlabCircuitError::Slab(e)),
+        };
+        return Ok(SlabCircuitProof { and_proof, mul_proof, shout_proofs, wiring_proof, opening });
     }
-    let wiring_proof =
-        prover.run(&WiringZk(&plan.wiring), rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
-    let opening = prover.open_slab(&mut t).map_err(SlabCircuitError::Slab)?;
-    Ok(SlabCircuitProof { and_proof, mul_proof, shout_proofs, wiring_proof, opening })
+    Err(SlabCircuitError::Slab(ZkSlabError::GeneralPosition))
 }
 
 /// Verify a [`SlabCircuitProof`] against the pinned circuit, the public `pub_io` and `context`.
@@ -1055,15 +1165,17 @@ pub fn verify_slab_circuit(
     let mut verifier =
         ZkSlabVerifier::new_with_mode(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, mode, &mut t)
             .map_err(SlabCircuitError::Slab)?;
-    verifier.run(&plan.word_co, &proof.and_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
+    verifier
+        .run_hidden(&plan.word_co, &proof.and_proof, &mut t)
+        .map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
     if let (Some(mul), Some(mul_proof)) = (&plan.mul_co, &proof.mul_proof) {
-        verifier.run(mul, mul_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?;
+        verifier.run_hidden(mul, mul_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?;
     }
     for (co, shout_proof) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
-        verifier.run(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
+        verifier.run_hidden(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
     }
     verifier
-        .run(&WiringZk(&plan.wiring), &proof.wiring_proof, &mut t)
+        .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
         .map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
     verifier.finish_slab(&proof.opening, &mut t).map_err(SlabCircuitError::Slab)
 }
@@ -1086,16 +1198,16 @@ pub struct SlabBatchItem<'a> {
 /// The coprocessor proofs of one instance of a batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabBatchMemberProof {
-    pub and_proof: WordAndZkProof,
-    pub mul_proof: Option<IntMulZkProof>,
-    pub shout_proofs: Vec<SelfShoutZkProof>,
+    pub and_proof: HiddenProof<WordAndProof>,
+    pub mul_proof: Option<HiddenProof<IntMulProof>>,
+    pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
 }
 
 impl SlabBatchMemberProof {
     pub fn byte_len(&self) -> usize {
-        self.and_proof.byte_len()
-            + self.mul_proof.as_ref().map_or(0, IntMulZkProof::byte_len)
-            + self.shout_proofs.iter().map(SelfShoutZkProof::byte_len).sum::<usize>()
+        hidden_word_bytes(&self.and_proof)
+            + self.mul_proof.as_ref().map_or(0, hidden_mul_bytes)
+            + self.shout_proofs.iter().map(hidden_shout_bytes).sum::<usize>()
     }
 }
 
@@ -1107,14 +1219,14 @@ impl SlabBatchMemberProof {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabBatchProof {
     pub members: Vec<SlabBatchMemberProof>,
-    pub wiring_proof: WiringZkProof,
+    pub wiring_proof: HiddenProof<WiringProof>,
     pub opening: ZkSlabOpening,
 }
 
 impl SlabBatchProof {
     pub fn byte_len(&self) -> usize {
         self.members.iter().map(SlabBatchMemberProof::byte_len).sum::<usize>()
-            + self.wiring_proof.byte_len()
+            + hidden_wiring_bytes(&self.wiring_proof)
             + self.opening.byte_len()
     }
 }
@@ -1130,11 +1242,11 @@ impl SlabBatchPlan<'_> {
     fn shapes(&self) -> Vec<Vec<Vec<usize>>> {
         let mut shapes = Vec::new();
         for (word_co, mul_co, shout_cos) in &self.members {
-            shapes.push(ZkCoProver::mask_degrees(word_co, &self.layout));
-            shapes.extend(mul_co.iter().map(|co| ZkCoProver::mask_degrees(co, &self.layout)));
-            shapes.extend(shout_cos.iter().map(|co| ZkCoProver::mask_degrees(co, &self.layout)));
+            shapes.push(word_co.hidden_shape(&self.layout).mask_shape());
+            shapes.extend(mul_co.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
+            shapes.extend(shout_cos.iter().map(|co| co.hidden_shape(&self.layout).mask_shape()));
         }
-        shapes.push(ZkCoProver::mask_degrees(&WiringZk(&self.wiring), &self.layout));
+        shapes.push(self.wiring.hidden_shape(&self.layout).mask_shape());
         shapes
     }
 }
@@ -1176,6 +1288,9 @@ fn batch_statement(items: &[SlabBatchItem<'_>]) -> Vec<u8> {
 
 /// Prove every instance of `items` (instance `i` with witness `witnesses[i]`) under one
 /// commitment. Refuses an unsatisfying witness.
+///
+/// Under [`ZkPcsMode::Uniform`], automatically retries from a fresh commitment with newly drawn
+/// uniform words and mask pads if the opening's general-position coin check aborts.
 pub fn prove_slab_circuit_batch(
     items: &[SlabBatchItem<'_>],
     witnesses: &[&[u64]],
@@ -1190,34 +1305,45 @@ pub fn prove_slab_circuit_batch(
         item.circuit.check_witness(item.pub_io, witness)?;
     }
     let plan = build_batch_plan(items)?;
+    let shapes = plan.shapes();
     let statement = batch_statement(items);
     rng.rebind(PROVER_RNG_TAG, &[&statement], witnesses);
     let mut data = vec![0u64; plan.layout.words()];
     for ((item, witness), (word_co, mul_co, shout_cos)) in items.iter().zip(witnesses).zip(&plan.members) {
-        item.circuit.fill_instance(&plan.layout, word_co, mul_co.as_ref(), shout_cos, witness, &mut data, rng);
+        item.circuit.fill_instance(&plan.layout, word_co, mul_co.as_ref(), shout_cos, witness, &mut data);
     }
 
-    let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
-    let mut prover =
-        ZkSlabProver::commit_with_mode(plan.layout.clone(), &data, &plan.shapes(), &statement, profile, mode, rng, &mut t)
-            .map_err(SlabCircuitError::Slab)?;
-    let mut members = Vec::with_capacity(plan.members.len());
-    for (word_co, mul_co, shout_cos) in &plan.members {
-        let and_proof = prover.run(word_co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
-        let mul_proof = match mul_co {
-            Some(mul) => Some(prover.run(mul, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?),
-            None => None,
-        };
-        let mut shout_proofs = Vec::with_capacity(shout_cos.len());
-        for co in shout_cos {
-            shout_proofs.push(prover.run(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?);
+    for _ in 0..MAX_GP_RETRIES {
+        let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
+        let mut prover =
+            ZkSlabProver::commit_with_mode(plan.layout.clone(), &data, &shapes, &statement, profile, mode, rng, &mut t)
+                .map_err(SlabCircuitError::Slab)?;
+        let mut members = Vec::with_capacity(plan.members.len());
+        for (word_co, mul_co, shout_cos) in &plan.members {
+            let and_proof =
+                prover.run_hidden(word_co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
+            let mul_proof = match mul_co {
+                Some(mul) => {
+                    Some(prover.run_hidden(mul, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?)
+                }
+                None => None,
+            };
+            let mut shout_proofs = Vec::with_capacity(shout_cos.len());
+            for co in shout_cos {
+                shout_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?);
+            }
+            members.push(SlabBatchMemberProof { and_proof, mul_proof, shout_proofs });
         }
-        members.push(SlabBatchMemberProof { and_proof, mul_proof, shout_proofs });
+        let wiring_proof =
+            prover.run_hidden(&plan.wiring, rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
+        let opening = match prover.open_slab(&mut t) {
+            Ok(opening) => opening,
+            Err(ZkSlabError::GeneralPosition) => continue,
+            Err(e) => return Err(SlabCircuitError::Slab(e)),
+        };
+        return Ok(SlabBatchProof { members, wiring_proof, opening });
     }
-    let wiring_proof =
-        prover.run(&WiringZk(&plan.wiring), rng, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
-    let opening = prover.open_slab(&mut t).map_err(SlabCircuitError::Slab)?;
-    Ok(SlabBatchProof { members, wiring_proof, opening })
+    Err(SlabCircuitError::Slab(ZkSlabError::GeneralPosition))
 }
 
 /// Verify a [`SlabBatchProof`] against every instance's pinned circuit, public words and
@@ -1243,16 +1369,18 @@ pub fn verify_slab_circuit_batch(
         ZkSlabVerifier::new_with_mode(plan.layout.clone(), &plan.shapes(), &proof.opening, &statement, profile, mode, &mut t)
             .map_err(SlabCircuitError::Slab)?;
     for ((word_co, mul_co, shout_cos), member) in plan.members.iter().zip(&proof.members) {
-        verifier.run(word_co, &member.and_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
+        verifier
+            .run_hidden(word_co, &member.and_proof, &mut t)
+            .map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
         if let (Some(mul), Some(mul_proof)) = (mul_co, &member.mul_proof) {
-            verifier.run(mul, mul_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?;
+            verifier.run_hidden(mul, mul_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::IntMul))?;
         }
         for (co, shout_proof) in shout_cos.iter().zip(&member.shout_proofs) {
-            verifier.run(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
+            verifier.run_hidden(co, shout_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Shout))?;
         }
     }
     verifier
-        .run(&WiringZk(&plan.wiring), &proof.wiring_proof, &mut t)
+        .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
         .map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
     verifier.finish_slab(&proof.opening, &mut t).map_err(SlabCircuitError::Slab)
 }
@@ -1260,32 +1388,6 @@ pub fn verify_slab_circuit_batch(
 // ------------------------------------------------------------------------------------------------
 // Wire format of a proof (`SLP1`)
 // ------------------------------------------------------------------------------------------------
-
-/// The proof parts on [`dsig_binfield::wire`]. Every count is checked against the bytes that
-/// remain before anything is allocated, and the whole input must be consumed.
-fn put_exts(w: &mut Writer, xs: &[BinExt]) {
-    w.count(xs.len());
-    w.exts(xs);
-}
-
-fn put_sumcheck(w: &mut Writer, p: &ZkSumcheckProof) {
-    w.ext(p.mask_sum);
-    w.count(p.rounds.len());
-    p.rounds.iter().for_each(|r| put_exts(w, r));
-    put_exts(w, &p.mask_evals);
-}
-
-fn put_gkr(w: &mut Writer, p: &ZkGrandProductProof) {
-    w.count(p.layers.len());
-    for l in &p.layers {
-        put_sumcheck(w, &l.sumcheck);
-        w.exts(&l.children);
-        w.flag(u8::from(l.prev_lde.is_some()));
-        if let Some(x) = l.prev_lde {
-            w.ext(x);
-        }
-    }
-}
 
 fn get_present(r: &mut WireReader<'_>) -> Option<bool> {
     match r.flag()? {
@@ -1295,154 +1397,70 @@ fn get_present(r: &mut WireReader<'_>) -> Option<bool> {
     }
 }
 
-fn get_arr<const N: usize>(r: &mut WireReader<'_>) -> Option<[BinExt; N]> {
-    r.exts(N)?.try_into().ok()
-}
-
-fn get_exts(r: &mut WireReader<'_>) -> Option<Vec<BinExt>> {
-    let n = r.count_within(usize::MAX, BIN_EXT_BYTES)?;
-    r.exts(n)
-}
-
-fn get_sumcheck(r: &mut WireReader<'_>) -> Option<ZkSumcheckProof> {
-    let mask_sum = r.ext()?;
-    let n = r.count_within(64, COUNT_BYTES)?;
-    let rounds = (0..n).map(|_| get_exts(r)).collect::<Option<_>>()?;
-    Some(ZkSumcheckProof { mask_sum, rounds, mask_evals: get_exts(r)? })
-}
-
-fn get_gkr(r: &mut WireReader<'_>) -> Option<ZkGrandProductProof> {
-    let n = r.count_within(64, COUNT_BYTES + BIN_EXT_BYTES * 3 + 9)?;
-    let layers = (0..n)
-        .map(|_| {
-            let sumcheck = get_sumcheck(r)?;
-            let children = get_arr(r)?;
-            let prev_lde = if get_present(r)? { Some(r.ext()?) } else { None };
-            Some(ZkGpLayer { sumcheck, children, prev_lde })
-        })
-        .collect::<Option<_>>()?;
-    Some(ZkGrandProductProof { layers })
-}
-
-/// Canonical wire encoding of one batch member's AND, multiplication and lookup proofs.
-fn encode_member_proofs(
+/// Canonical wire encoding of one batch member's `run_hidden` AND, multiplication and lookup proofs.
+fn encode_hidden_member_proofs(
     w: &mut Writer,
-    and_proof: &WordAndZkProof,
-    mul_proof: Option<&IntMulZkProof>,
-    shout_proofs: &[SelfShoutZkProof],
+    and_proof: &HiddenProof<WordAndProof>,
+    mul_proof: Option<&HiddenProof<IntMulProof>>,
+    shout_proofs: &[HiddenProof<SelfShoutProof>],
 ) {
-    let a = and_proof;
-    put_sumcheck(w, &a.outer);
-    w.exts(&a.finals);
-    put_sumcheck(w, &a.inner);
-    w.ext(a.seg_val);
+    and_proof.write_with(w, &and_proof.inner().to_bytes());
     w.flag(u8::from(mul_proof.is_some()));
     if let Some(m) = mul_proof {
-        put_gkr(w, &m.base_gkr);
-        w.exts(&m.base_lde_splits);
-        put_gkr(w, &m.mul_gkr);
-        w.exts(&m.mul_lde_splits);
-        w.ext(m.q_hat);
-        put_sumcheck(w, &m.bilin);
-        w.exts(&m.bilin_finals);
-        put_sumcheck(w, &m.linear);
-        w.ext(m.seg_val);
-        w.exts(&m.last_ldes);
+        m.write_with(w, &m.inner().to_bytes());
     }
     w.count(shout_proofs.len());
     for s in shout_proofs {
-        w.ext(s.v_hat);
-        put_sumcheck(w, &s.k_sumcheck);
-        w.ext(s.t_val);
-        w.ext(s.e_val);
-        put_sumcheck(w, &s.prod_sumcheck);
-        put_exts(w, &s.prod_finals);
-        w.flag(u8::from(s.one_hot.is_some()));
-        if let Some((sc, xs)) = &s.one_hot {
-            put_sumcheck(w, sc);
-            w.exts(xs);
-        }
-        put_sumcheck(w, &s.linear);
-        w.ext(s.query_val);
+        s.write_with(w, &s.inner().to_bytes());
     }
 }
 
-/// Canonical wire encoding of the four [`LoadedSlabCircuit`] zero-knowledge coprocessor proofs
-/// (`and_proof`, `mul_proof`, `shout_proofs`, `wiring_proof`), shared across all PCS backends,
-/// appended to `out`.
-pub fn encode_coprocessor_proofs(
-    and_proof: &WordAndZkProof,
-    mul_proof: Option<&IntMulZkProof>,
-    shout_proofs: &[SelfShoutZkProof],
-    wiring_proof: &WiringZkProof,
-    out: &mut Vec<u8>,
-) {
-    let mut w = Writer::new();
-    encode_member_proofs(&mut w, and_proof, mul_proof, shout_proofs);
-    put_sumcheck(&mut w, &wiring_proof.sumcheck);
-    w.ext(wiring_proof.value);
-    out.extend_from_slice(&w.finish());
-}
+type DecodedHiddenMemberProofs = (
+    HiddenProof<WordAndProof>,
+    Option<HiddenProof<IntMulProof>>,
+    Vec<HiddenProof<SelfShoutProof>>,
+);
 
-type DecodedMemberProofs = (WordAndZkProof, Option<IntMulZkProof>, Vec<SelfShoutZkProof>);
-
-fn decode_member_proofs(r: &mut WireReader<'_>) -> Option<DecodedMemberProofs> {
-    let outer = get_sumcheck(r)?;
-    let finals = get_arr(r)?;
-    let inner = get_sumcheck(r)?;
-    let and_proof = WordAndZkProof { outer, finals, inner, seg_val: r.ext()? };
-    let mul_proof = if get_present(r)? {
-        Some(IntMulZkProof {
-            base_gkr: get_gkr(r)?,
-            base_lde_splits: get_arr(r)?,
-            mul_gkr: get_gkr(r)?,
-            mul_lde_splits: get_arr(r)?,
-            q_hat: r.ext()?,
-            bilin: get_sumcheck(r)?,
-            bilin_finals: get_arr(r)?,
-            linear: get_sumcheck(r)?,
-            seg_val: r.ext()?,
-            last_ldes: get_arr(r)?,
-        })
-    } else {
-        None
-    };
-    let n = r.count_within(SlabBatchProof::MAX_WIRE_MEMBERS, BIN_EXT_BYTES * 4)?;
+fn decode_hidden_member_proofs(r: &mut WireReader<'_>) -> Option<DecodedHiddenMemberProofs> {
+    let and_proof = HiddenProof::read_with(r, WordAndProof::from_bytes)?;
+    let mul_proof = if get_present(r)? { Some(HiddenProof::read_with(r, IntMulProof::from_bytes)?) } else { None };
+    let n = r.count_within(SlabBatchProof::MAX_WIRE_MEMBERS, COUNT_BYTES * 2)?;
     let shout_proofs = (0..n)
-        .map(|_| {
-            let v_hat = r.ext()?;
-            let k_sumcheck = get_sumcheck(r)?;
-            let t_val = r.ext()?;
-            let e_val = r.ext()?;
-            let prod_sumcheck = get_sumcheck(r)?;
-            let prod_finals = get_exts(r)?;
-            let one_hot = if get_present(r)? { Some((get_sumcheck(r)?, get_arr(r)?)) } else { None };
-            let linear = get_sumcheck(r)?;
-            Some(SelfShoutZkProof {
-                v_hat,
-                k_sumcheck,
-                t_val,
-                e_val,
-                prod_sumcheck,
-                prod_finals,
-                one_hot,
-                linear,
-                query_val: r.ext()?,
-            })
-        })
+        .map(|_| HiddenProof::read_with(r, SelfShoutProof::from_bytes))
         .collect::<Option<_>>()?;
     Some((and_proof, mul_proof, shout_proofs))
 }
 
-/// Canonical wire decoding of the four [`LoadedSlabCircuit`] zero-knowledge coprocessor proofs,
+/// Canonical wire encoding of the four [`LoadedSlabCircuit`] `run_hidden` coprocessor proofs
+/// (`and_proof`, `mul_proof`, `shout_proofs`, `wiring_proof`), shared across Uniform and `SLBZ` v2
+/// backends, appended to `out`.
+pub fn encode_coprocessor_proofs(
+    and_proof: &HiddenProof<WordAndProof>,
+    mul_proof: Option<&HiddenProof<IntMulProof>>,
+    shout_proofs: &[HiddenProof<SelfShoutProof>],
+    wiring_proof: &HiddenProof<WiringProof>,
+    out: &mut Vec<u8>,
+) {
+    let mut w = Writer::new();
+    encode_hidden_member_proofs(&mut w, and_proof, mul_proof, shout_proofs);
+    wiring_proof.write_with(&mut w, &wiring_proof.inner().to_bytes());
+    out.extend_from_slice(&w.finish());
+}
+
+/// Canonical wire decoding of the four [`LoadedSlabCircuit`] `run_hidden` coprocessor proofs,
 /// returning the decoded proofs and the remaining trailing bytes slice.
-pub type DecodedCoprocessorProofs<'a> =
-    (WordAndZkProof, Option<IntMulZkProof>, Vec<SelfShoutZkProof>, WiringZkProof, &'a [u8]);
+pub type DecodedCoprocessorProofs<'a> = (
+    HiddenProof<WordAndProof>,
+    Option<HiddenProof<IntMulProof>>,
+    Vec<HiddenProof<SelfShoutProof>>,
+    HiddenProof<WiringProof>,
+    &'a [u8],
+);
 
 pub fn decode_coprocessor_proofs(bytes: &[u8]) -> Option<DecodedCoprocessorProofs<'_>> {
     let mut r = WireReader::new(bytes);
-    let (and_proof, mul_proof, shout_proofs) = decode_member_proofs(&mut r)?;
-    let wiring_proof = WiringZkProof { sumcheck: get_sumcheck(&mut r)?, value: r.ext()? };
+    let (and_proof, mul_proof, shout_proofs) = decode_hidden_member_proofs(&mut r)?;
+    let wiring_proof = HiddenProof::read_with(&mut r, WiringProof::from_bytes)?;
     Some((and_proof, mul_proof, shout_proofs, wiring_proof, r.rest()))
 }
 
@@ -1452,13 +1470,12 @@ impl SlabCircuitProof {
     /// Largest proof accepted by [`Self::from_wire_bytes`].
     pub const MAX_WIRE_BYTES: usize = 16 << 20;
 
-    /// `SLP1`: the AND, multiplication, lookup and wiring proofs, then the opening.
+    /// `SLP1`: the `run_hidden` AND, multiplication, lookup and wiring proofs, then the opening.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.tag(Self::WIRE_TAG);
-        encode_member_proofs(&mut w, &self.and_proof, self.mul_proof.as_ref(), &self.shout_proofs);
-        put_sumcheck(&mut w, &self.wiring_proof.sumcheck);
-        w.ext(self.wiring_proof.value);
+        encode_hidden_member_proofs(&mut w, &self.and_proof, self.mul_proof.as_ref(), &self.shout_proofs);
+        self.wiring_proof.write_with(&mut w, &self.wiring_proof.inner().to_bytes());
         let opening = self.opening.to_bytes();
         w.count(opening.len());
         w.part(&opening);
@@ -1469,8 +1486,8 @@ impl SlabCircuitProof {
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = WireReader::new(bytes);
         r.tag(Self::WIRE_TAG)?;
-        let (and_proof, mul_proof, shout_proofs) = decode_member_proofs(&mut r)?;
-        let wiring_proof = WiringZkProof { sumcheck: get_sumcheck(&mut r)?, value: r.ext()? };
+        let (and_proof, mul_proof, shout_proofs) = decode_hidden_member_proofs(&mut r)?;
+        let wiring_proof = HiddenProof::read_with(&mut r, WiringProof::from_bytes)?;
         let n = r.count_within(usize::MAX, 1)?;
         let opening = ZkSlabOpening::from_bytes(r.part(n)?)?;
         if r.finish().is_none() || opening.to_bytes().len() != n {
@@ -1509,13 +1526,12 @@ impl SlabBatchProof {
         w.count(self.members.len());
         for member in &self.members {
             let mut m = Writer::new();
-            encode_member_proofs(&mut m, &member.and_proof, member.mul_proof.as_ref(), &member.shout_proofs);
+            encode_hidden_member_proofs(&mut m, &member.and_proof, member.mul_proof.as_ref(), &member.shout_proofs);
             let encoded = m.finish();
             w.count(encoded.len());
             w.part(&encoded);
         }
-        put_sumcheck(&mut w, &self.wiring_proof.sumcheck);
-        w.ext(self.wiring_proof.value);
+        self.wiring_proof.write_with(&mut w, &self.wiring_proof.inner().to_bytes());
         let opening = self.opening.to_bytes();
         w.count(opening.len());
         w.part(&opening);
@@ -1539,14 +1555,12 @@ impl SlabBatchProof {
             let encoded = r.part(len).ok_or(SlabCircuitError::Malformed("truncated batch member"))?;
             let mut m = WireReader::new(encoded);
             let (and_proof, mul_proof, shout_proofs) =
-                decode_member_proofs(&mut m).ok_or(SlabCircuitError::Malformed("batch member proof"))?;
+                decode_hidden_member_proofs(&mut m).ok_or(SlabCircuitError::Malformed("batch member proof"))?;
             m.finish().ok_or(SlabCircuitError::Malformed("batch member trailing bytes"))?;
             members.push(SlabBatchMemberProof { and_proof, mul_proof, shout_proofs });
         }
-        let wiring_proof = WiringZkProof {
-            sumcheck: get_sumcheck(&mut r).ok_or(SlabCircuitError::Malformed("batch wiring proof"))?,
-            value: r.ext().ok_or(SlabCircuitError::Malformed("batch wiring value"))?,
-        };
+        let wiring_proof = HiddenProof::read_with(&mut r, WiringProof::from_bytes)
+            .ok_or(SlabCircuitError::Malformed("batch wiring proof"))?;
         let opening_len = r.count_within(usize::MAX, 1).ok_or(SlabCircuitError::Malformed("batch opening length"))?;
         let opening = ZkSlabOpening::from_bytes(
             r.part(opening_len).ok_or(SlabCircuitError::Malformed("truncated batch opening"))?,
@@ -1565,6 +1579,8 @@ impl SlabBatchProof {
 
 #[cfg(test)]
 mod tests {
+    use dsig_binfield::BinExt;
+
     use super::*;
 
     fn lin(constant: u64, terms: &[(u32, u8, u8)]) -> Vec<u8> {
@@ -1669,14 +1685,39 @@ mod tests {
         assert_eq!(c.check_witness(&pub_io[..1], &w), Err(SlabCircuitError::PubIoLength));
     }
 
+    fn mod_inv_u64(a: u64) -> u64 {
+        debug_assert_eq!(a & 1, 1);
+        let mut inv = 1u64;
+        for _ in 0..6 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(inv)));
+        }
+        debug_assert_eq!(a.wrapping_mul(inv), 1);
+        inv
+    }
+
+    /// A second valid witness for [`kat_bytes`] sharing the exact same `pub_io = [w2, 30]`,
+    /// differing across `WordAndCo`, `IntMulCo`, witness-slice `SelfShoutCo`, and `Wiring`.
+    fn kat_witness_b(pub_io: &[u64]) -> Vec<u64> {
+        let x = 0x1357_9BDF_2468_ACE1u64;
+        let rhs = pub_io[0].wrapping_mul(mod_inv_u64(x));
+        let y = rhs ^ 1;
+        let prod = u128::from(x) * u128::from(y ^ 1);
+        assert_eq!(prod as u64, pub_io[0]);
+        let slice = [101u64, 202, 303, 404];
+        let addr = 2u64;
+        let mut w = vec![x, y, prod as u64, (prod >> 64) as u64, addr, 30, 31, slice[3]];
+        w.extend_from_slice(&slice);
+        w.push(x & y);
+        w
+    }
+
     #[test]
     fn slab_circuit_all_coprocessors_prove_and_verify_in_every_mode() {
         let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
         let (pub_io, w) = kat_witness();
         for (profile, mode) in [
-            (BinZkProfile::Everyday80, ZkPcsMode::Ligero),
-            (BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold),
-            (BinZkProfile::Standard128, ZkPcsMode::CosetBaseFold),
+            (BinZkProfile::Everyday80, ZkPcsMode::Uniform),
+            (BinZkProfile::Standard128, ZkPcsMode::Uniform),
         ] {
             let mut rng = XofRng::from_seed([0x5C ^ profile.id(); 32]);
             let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
@@ -1686,7 +1727,7 @@ mod tests {
             trailing.push(0);
             assert!(SlabCircuitProof::from_wire_bytes(&trailing).is_err());
             assert!(SlabCircuitProof::from_wire_bytes(&wire[..wire.len() - 1]).is_err());
-            assert_eq!(proof.shout_proofs.len(), 2, "one shared-address SelfShoutZkCo per read table");
+            assert_eq!(proof.shout_proofs.len(), 2, "one shared-address SelfShoutCo per read table");
             assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &proof), Ok(()));
 
             assert!(verify_slab_circuit(&c, &[pub_io[0] ^ 1, pub_io[1]], b"ctx", profile, mode, &proof).is_err());
@@ -1697,37 +1738,53 @@ mod tests {
                 verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &no_mul),
                 Err(SlabCircuitError::ProofShape)
             );
-            let mut tampered = proof.clone();
-            tampered.wiring_proof.value ^= dsig_binfield::BinExt::ONE;
-            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &tampered).is_err());
+
+            // Tampering any of the four coprocessor proofs must be rejected.
+            let mut bad_and = proof.clone();
+            bad_and.and_proof.tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &bad_and).is_err());
+
+            let mut bad_mul = proof.clone();
+            bad_mul
+                .mul_proof
+                .as_mut()
+                .unwrap()
+                .tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &bad_mul).is_err());
+
+            let mut bad_shout = proof.clone();
+            bad_shout.shout_proofs[1].tamper_for_test(|inner, _, _, _| inner.value ^= BinExt::ONE);
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &bad_shout).is_err());
+
+            let mut bad_wiring = proof.clone();
+            bad_wiring.wiring_proof.tamper_for_test(|inner, _, _, _| inner.parts[0].value ^= BinExt::ONE);
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &bad_wiring).is_err());
         }
     }
 
-    /// A proof made for a circuit that differs in one constant does not verify against the
-    /// pinned circuit, and each coprocessor rejects a witness that breaks only its relation.
-    /// Three instances with different public words under one commitment: one opening, and no
-    /// instance can be dropped, reordered, re-contexted or given other public words.
-    /// The blinding half of the witness segment under one seed: unrelated for two witnesses
-    /// (here differing in one private word), the same for one witness; and one seed with one
-    /// witness gives one proof.
+    /// Under one seed, one witness gives one proof; two distinct witnesses sharing the same
+    /// statement (`pub_io`, `context`) rekey the prover RNG differently and produce unrelated
+    /// commitment roots and padded coprocessor proofs.
     #[test]
     fn slab_circuit_blinds_are_bound_to_the_witness() {
         let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
-        let (pub_io, w) = kat_witness();
-        let mut w_b = w.clone();
-        w_b[0] ^= 1 << 9;
-        let plan = c.build_plan(&pub_io).unwrap();
-        let st = c.statement_bytes(&pub_io, b"ctx");
-        let seg = plan.layout.word_range(plan.layout.id("words").unwrap());
-        let blinds = |wit: &[u64]| {
-            let data = c.fill_table_words(&plan, wit, &st, &mut XofRng::from_seed([0x5D; 32]));
-            data[seg.start + seg.len() / 2..seg.end].to_vec()
-        };
-        let a = blinds(&w);
-        assert_eq!(a, blinds(&w), "one seed, one witness");
-        assert!(a.iter().zip(blinds(&w_b)).all(|(x, y)| *x != y), "one seed, two witnesses: blinds shared");
-        let prove = || prove_slab_circuit(&c, &pub_io, &w, b"ctx", BinZkProfile::Everyday80, ZkPcsMode::Ligero, &mut XofRng::from_seed([0x5D; 32])).unwrap();
-        assert_eq!(prove(), prove(), "one seed, one witness: one proof");
+        let (pub_io, w_a) = kat_witness();
+        let w_b = kat_witness_b(&pub_io);
+        assert_eq!(c.check_witness(&pub_io, &w_b), Ok(()));
+        let mode = ZkPcsMode::Uniform;
+        {
+            let prove = |wit: &[u64]| {
+                prove_slab_circuit(&c, &pub_io, wit, b"ctx", BinZkProfile::Everyday80, mode, &mut XofRng::from_seed([0x5D; 32]))
+                    .unwrap()
+            };
+            let p_a1 = prove(&w_a);
+            let p_a2 = prove(&w_a);
+            let p_b = prove(&w_b);
+            assert_eq!(p_a1, p_a2, "one seed, one witness: one proof ({mode:?})");
+            assert_ne!(p_a1.opening, p_b.opening, "distinct witnesses draw distinct commitments ({mode:?})");
+            assert_ne!(p_a1.and_proof, p_b.and_proof, "distinct witnesses draw distinct mask pads ({mode:?})");
+            assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", BinZkProfile::Everyday80, mode, &p_b), Ok(()));
+        }
     }
 
     #[test]
@@ -1739,10 +1796,13 @@ mod tests {
             contexts.iter().map(|ctx| SlabBatchItem { circuit: &c, pub_io: &pub_io, context: ctx }).collect();
         let witnesses: Vec<&[u64]> = vec![w.as_slice(); 3];
         for (profile, mode) in [
-            (BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold),
-            (BinZkProfile::Standard128, ZkPcsMode::CosetBaseFold),
+            (BinZkProfile::Everyday80, ZkPcsMode::Uniform),
+            (BinZkProfile::Standard128, ZkPcsMode::Uniform),
         ] {
             let mut rng = XofRng::from_seed([0xB7 ^ profile.id(); 32]);
+            if mode == ZkPcsMode::Uniform && profile == BinZkProfile::Everyday80 {
+                crate::zk::set_force_general_position_fails_for_test(2);
+            }
             let proof = prove_slab_circuit_batch(&items, &witnesses, profile, mode, &mut rng).unwrap();
             assert_eq!(proof.members.len(), 3);
             let wire = proof.to_wire_bytes();
@@ -1790,15 +1850,15 @@ mod tests {
         let bad_witnesses: Vec<&[u64]> = vec![w.as_slice(), bad.as_slice(), w.as_slice()];
         let mut rng = XofRng::from_seed([1; 32]);
         assert!(
-            prove_slab_circuit_batch(&items, &bad_witnesses, BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold, &mut rng)
+            prove_slab_circuit_batch(&items, &bad_witnesses, BinZkProfile::Everyday80, ZkPcsMode::Uniform, &mut rng)
                 .is_err()
         );
         // A batch of no instances is not a proof of anything.
         let one =
-            prove_slab_circuit(&c, &pub_io, &w, b"x", BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold, &mut rng).unwrap();
+            prove_slab_circuit(&c, &pub_io, &w, b"x", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &mut rng).unwrap();
         let empty = SlabBatchProof { members: Vec::new(), wiring_proof: one.wiring_proof, opening: one.opening };
         assert_eq!(
-            verify_slab_circuit_batch(&[], BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold, &empty),
+            verify_slab_circuit_batch(&[], BinZkProfile::Everyday80, ZkPcsMode::Uniform, &empty),
             Err(SlabCircuitError::ProofShape)
         );
     }
@@ -1808,7 +1868,7 @@ mod tests {
         let bytes = kat_bytes();
         let c = LoadedSlabCircuit::from_slbc_bytes(&bytes).unwrap();
         let (pub_io, w) = kat_witness();
-        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold);
+        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::Uniform);
         let mut rng = XofRng::from_seed([0x7E; 32]);
 
         // Relaxed circuit: the mul row's right operand constant 1 becomes 0 (byte offset of the
@@ -1828,6 +1888,479 @@ mod tests {
             prove_slab_circuit(&c, &forged_pub, &w_relaxed, b"ctx", profile, mode, &mut rng),
             Err(SlabCircuitError::MulRowUnsatisfied(0))
         );
+    }
+
+    #[test]
+    fn slab_circuit_general_position_retry_succeeds_under_uniform() {
+        let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
+        let (pub_io, w) = kat_witness();
+        let mut rng = XofRng::from_seed([0x69; 32]);
+        crate::zk::set_force_general_position_fails_for_test(2);
+        let proof = prove_slab_circuit(
+            &c,
+            &pub_io,
+            &w,
+            b"gp-retry",
+            BinZkProfile::Everyday80,
+            ZkPcsMode::Uniform,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_slab_circuit(&c, &pub_io, b"gp-retry", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &proof),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn slab_circuit_pure_and_zero_wiring_proves_under_uniform() {
+        let mut b = b"SLBC".to_vec();
+        // v1, 3 words, 0 pub_io, 1 AND row, 0 mul, 0 tables, 0 reads
+        for v in [1u32, 3, 0, 1, 0, 0, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend([word(0), word(1), word(2)].concat());
+        let c = LoadedSlabCircuit::from_slbc_bytes(&b).unwrap();
+        assert!(c.pure_and_system().is_some());
+        let w = vec![0xAAAA_5555_1234_5678u64, 0xF0F0_0F0F_8765_4321u64, 0xAAAA_5555_1234_5678u64 & 0xF0F0_0F0F_8765_4321u64];
+        let mut rng = XofRng::from_seed([0x3A; 32]);
+        let proof = prove_slab_circuit(&c, &[], &w, b"pure-and", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &mut rng).unwrap();
+        assert!(proof.wiring_proof.inner().parts.is_empty());
+        let wire = proof.to_wire_bytes();
+        assert_eq!(SlabCircuitProof::from_wire_bytes(&wire), Ok(proof.clone()));
+        assert_eq!(verify_slab_circuit(&c, &[], b"pure-and", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &proof), Ok(()));
+        let mut tampered = proof;
+        tampered.and_proof.tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
+        assert!(verify_slab_circuit(&c, &[], b"pure-and", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &tampered).is_err());
+    }
+
+    /// Whole-proof zero knowledge for a full [`LoadedSlabCircuit`] (`WordAndCo` + `IntMulCo` +
+    /// two `SelfShoutCo`s + `Wiring`) under [`ZkPcsMode::Uniform`]: two distinct valid witnesses
+    /// sharing the same `pub_io` produce the EXACT SAME complete proof view (every coprocessor's
+    /// padded inner proof and product-check wires, padded claim-batch rounds, clear `m~(r)`,
+    /// folded `WordClaim`, and `UniformPlan::open_bound` PCS opening) under shifted bank slots and
+    /// shifted uniform words.
+    #[test]
+    fn slab_circuit_two_witnesses_one_whole_uniform_proof_view() {
+        use crate::claim_batch::{claim_batch_clear_rounds_at, prove_claim_batch_hidden, verify_claim_batch_hidden};
+        use crate::hidden::{Hid, LABEL_PRODUCTS, Recorder, Tx};
+        use crate::zk::{
+            LABEL_RUN, bind_uniform_statement, cop_mask_slots, fold_bank_queries, resolve_uniform_plan, uniform_target,
+        };
+        use dsig_binfield::GF2_64;
+        use dsig_binfield::pcs::{self, BoundStatement};
+        use dsig_binfield::pcs::uniform::UniformShiftSolver;
+        use dsig_binfield::zk_masks::SparseQuery;
+        use dsig_ring_switch::bitz_gkr::GrandProductProof;
+
+        let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
+        let (pub_io, w_a) = kat_witness();
+        let w_b = kat_witness_b(&pub_io);
+        assert_eq!(c.check_witness(&pub_io, &w_a), Ok(()));
+        assert_eq!(c.check_witness(&pub_io, &w_b), Ok(()));
+        assert_ne!(w_a, w_b);
+
+        let plan = c.build_plan(&pub_io).unwrap();
+        let shapes = plan.shapes();
+        let statement = c.statement_bytes(&pub_io, b"two-witness-slab-circuit");
+        let data_a = c.fill_table_words(&plan, &w_a, &statement, &mut XofRng::from_seed([1; 32]));
+        let data_b = c.fill_table_words(&plan, &w_b, &statement, &mut XofRng::from_seed([2; 32]));
+        assert_ne!(data_a, data_b);
+
+        let cop_slots = cop_mask_slots(&shapes);
+        let profile = BinZkProfile::Everyday80;
+        let (uplan, reserved) = resolve_uniform_plan(&plan.layout, cop_slots, uniform_target(profile)).unwrap();
+        let nc = uplan.params.bit_vars;
+        let batch_slots = 2 * nc;
+        let total_slots = cop_slots + batch_slots;
+        let n_words = reserved.committed_words();
+
+        let sh_and = plan.word_co.hidden_shape(&plan.layout);
+        let mul_co = plan.mul_co.as_ref().unwrap();
+        let sh_mul = mul_co.hidden_shape(&plan.layout);
+        let sh_s0 = plan.shout_cos[0].hidden_shape(&plan.layout);
+        let sh_s1 = plan.shout_cos[1].hidden_shape(&plan.layout);
+        let sh_wr = plan.wiring.hidden_shape(&plan.layout);
+        let bases = [
+            0usize,
+            sh_and.slots().max(1),
+            sh_and.slots().max(1) + sh_mul.slots().max(1),
+            sh_and.slots().max(1) + sh_mul.slots().max(1) + sh_s0.slots().max(1),
+            sh_and.slots().max(1) + sh_mul.slots().max(1) + sh_s0.slots().max(1) + sh_s1.slots().max(1),
+        ];
+        assert_eq!(bases[4] + sh_wr.slots().max(1), cop_slots);
+        let base_batch = cop_slots;
+
+        let mut rng = XofRng::from_seed([0xA7; 32]);
+        let rand_ext = |rng: &mut XofRng| {
+            BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+        };
+        let bank_a: Vec<BinExt> = (0..total_slots).map(|_| rand_ext(&mut rng)).collect();
+        let mut table_a = vec![0u64; n_words];
+        reserved.fill_committed_table(&data_a, &bank_a, &mut table_a).unwrap();
+        for (s, len) in uplan.reserved_blocks() {
+            for w in &mut table_a[s..s + len] {
+                *w = rng.next_u64();
+            }
+        }
+        let code_a: Vec<u64> = (0..n_words).map(|i| table_a[uplan.table_index(i)]).collect();
+        let (comm_a, state_a) = pcs::commit(&uplan.params, &code_a);
+
+        let mut t_a = BinTranscript::new(TRANSCRIPT_TAG);
+        let bound_a = bind_uniform_statement(&mut t_a, &uplan, &shapes, total_slots, &statement, &plan.layout, profile, &comm_a);
+        let t_post_root = t_a.clone();
+
+        fn run_one<C: Coprocessor>(
+            layout: &Layout,
+            co: &C,
+            run_idx: u64,
+            base: usize,
+            data: &[u64],
+            bank: &[BinExt],
+            t: &mut BinTranscript,
+        ) -> (HiddenProof<C::Proof>, Vec<(Vec<BinExt>, Hid)>, Vec<SparseQuery>)
+        where
+            C::Error: core::fmt::Debug,
+        {
+            let shape = co.hidden_shape(layout);
+            let bits = crate::slab::Bits { layout, words: data };
+            let mut rng_c = XofRng::from_seed([0; 32]);
+            t.absorb_word(LABEL_RUN, run_idx);
+            let mut rep = t.clone();
+            let pads = &bank[base..base + shape.slots()];
+            let mut tx = Tx::padded(t, &pads[..shape.sends]);
+            let (inner, _) = co.prove_in(&bits, &mut rng_c, &mut tx).unwrap();
+            let mut rec = Recorder::prover(base, shape, pads);
+            let hid = co.verify_in(layout, &inner, &mut rec, &mut rep).unwrap();
+            let ((products, cross, opened), qs) = rec.seal_prover(t).unwrap();
+            (HiddenProof { inner, products, cross, opened }, hid, qs)
+        }
+
+        let run_all = |data: &[u64], bank: &[BinExt], t: &mut BinTranscript| {
+            let (p_and, h0, q0) = run_one(&plan.layout, &plan.word_co, 0, bases[0], data, bank, t);
+            let (p_mul, h1, q1) = run_one(&plan.layout, mul_co, 1, bases[1], data, bank, t);
+            let (p_s0, h2, q2) = run_one(&plan.layout, &plan.shout_cos[0], 2, bases[2], data, bank, t);
+            let (p_s1, h3, q3) = run_one(&plan.layout, &plan.shout_cos[1], 3, bases[3], data, bank, t);
+            let (p_wr, h4, q4) = run_one(&plan.layout, &plan.wiring, 4, bases[4], data, bank, t);
+            let claims: Vec<_> = h0.into_iter().chain(h1).chain(h2).chain(h3).chain(h4).collect();
+            let qs: Vec<_> = q0.into_iter().chain(q1).chain(q2).chain(q3).chain(q4).collect();
+            ((p_and, p_mul, p_s0, p_s1, p_wr), claims, qs)
+        };
+
+        let (proofs_a, claims_a, mut queries_a) = run_all(&data_a, &bank_a, &mut t_a);
+        let t_before_batch = t_a.clone();
+        let (batch_a, r_batch, batch_q_a) =
+            prove_claim_batch_hidden(&reserved, &table_a, &claims_a, base_batch, &bank_a[base_batch..], &mut t_a).unwrap();
+        if let Some(q) = batch_q_a {
+            queries_a.push(q);
+        }
+        let word_claim_a = fold_bank_queries(&reserved, total_slots, &queries_a, &mut t_a).unwrap();
+        let (pcs_a, coins_a) = uplan
+            .open_bound_with_coins(&bound_a, &state_a, &[(r_batch.clone(), batch_a.value)], word_claim_a.as_ref(), &mut t_a)
+            .expect("general position");
+
+        // Extract sent field elements from each coprocessor proof of Witness A.
+        fn gp_sent(gp: &GrandProductProof) -> Vec<BinExt> {
+            gp.layers.iter().flat_map(|l| l.rounds.iter().flatten().copied().chain(l.children)).collect()
+        }
+        let sent_and: Vec<BinExt> = proofs_a.0.inner().outer.iter().flatten().copied()
+            .chain(proofs_a.0.inner().finals)
+            .chain(proofs_a.0.inner().inner.iter().flatten().copied())
+            .chain(core::iter::once(proofs_a.0.inner().seg_val))
+            .collect();
+        let sent_mul: Vec<BinExt> = gp_sent(&proofs_a.1.inner().base_gkr).into_iter()
+            .chain(gp_sent(&proofs_a.1.inner().mul_gkr))
+            .chain(core::iter::once(proofs_a.1.inner().q_val))
+            .chain(proofs_a.1.inner().bilin.iter().flatten().copied())
+            .chain(proofs_a.1.inner().bilin_finals)
+            .chain(proofs_a.1.inner().linear.iter().flatten().copied())
+            .chain(core::iter::once(proofs_a.1.inner().seg_val))
+            .collect();
+        let shout_sent = |s: &SelfShoutProof| -> Vec<BinExt> {
+            core::iter::once(s.read)
+                .chain(s.k_rounds.iter().flatten().copied())
+                .chain([s.t_val, s.e_val])
+                .chain(s.prod_rounds.iter().flatten().copied())
+                .chain(s.prod_finals.iter().copied())
+                .chain(s.one_hot.iter().flat_map(|(rs, fs)| rs.iter().flatten().copied().chain(*fs)))
+                .chain(s.lin_rounds.iter().flatten().copied())
+                .chain(core::iter::once(s.value))
+                .collect()
+        };
+        let sent_s0 = shout_sent(proofs_a.2.inner());
+        let sent_s1 = shout_sent(proofs_a.3.inner());
+        let sent_wr: Vec<BinExt> = proofs_a.4.inner().parts.iter().map(|p| p.sum)
+            .chain(proofs_a.4.inner().parts.iter().flat_map(|p| p.rounds.iter().flatten().copied().chain(core::iter::once(p.value))))
+            .collect();
+
+        // Solve Witness B's coprocessor bank pads so every coprocessor reproduces Witness A's view.
+        fn explain_one<C: Coprocessor>(
+            layout: &Layout,
+            co: &C,
+            run_idx: u64,
+            base: usize,
+            data_b: &[u64],
+            hp_a: &HiddenProof<C::Proof>,
+            sent_a: &[BinExt],
+            bank_b: &mut [BinExt],
+            tb: &mut BinTranscript,
+        ) where
+            C::Proof: PartialEq + core::fmt::Debug,
+            C::Error: core::fmt::Debug,
+        {
+            let shape = co.hidden_shape(layout);
+            let bits_b = crate::slab::Bits { layout, words: data_b };
+            let mut rng_c = XofRng::from_seed([0; 32]);
+            tb.absorb_word(LABEL_RUN, run_idx);
+            let rep = tb.clone();
+            let mut tx = Tx::explaining(tb, sent_a);
+            let (inner_b, _) = co.prove_in(&bits_b, &mut rng_c, &mut tx).unwrap();
+            assert_eq!(&inner_b, hp_a.inner());
+            let mut pads = tx.explained_pads();
+            if shape.products > 0 {
+                pads.resize(shape.slots(), BinExt::ZERO);
+                let factors = {
+                    let mut rec = Recorder::prover(base, shape, &pads);
+                    co.verify_in(layout, &inner_b, &mut rec, &mut rep.clone()).unwrap();
+                    rec.factor_values()
+                };
+                tb.absorb_ext(LABEL_PRODUCTS, hp_a.products());
+                tb.absorb_ext(LABEL_PRODUCTS, hp_a.cross());
+                let e = tb.challenge_ext();
+                tb.absorb_ext(b"dsig-spine/hidden/opened", hp_a.opened());
+                pads.truncate(shape.sends);
+                for (j, &(fa, fb)) in factors.iter().enumerate() {
+                    let alpha = hp_a.opened()[j] + e * fa;
+                    pads.extend([hp_a.products()[j] + fa * fb, alpha, hp_a.cross()[j] + alpha * fb]);
+                }
+            }
+            bank_b[base..base + shape.slots()].copy_from_slice(&pads);
+        }
+
+        let mut bank_b = vec![BinExt::ZERO; total_slots];
+        {
+            let mut tb = t_post_root.clone();
+            explain_one(&plan.layout, &plan.word_co, 0, bases[0], &data_b, &proofs_a.0, &sent_and, &mut bank_b, &mut tb);
+            explain_one(&plan.layout, mul_co, 1, bases[1], &data_b, &proofs_a.1, &sent_mul, &mut bank_b, &mut tb);
+            explain_one(&plan.layout, &plan.shout_cos[0], 2, bases[2], &data_b, &proofs_a.2, &sent_s0, &mut bank_b, &mut tb);
+            explain_one(&plan.layout, &plan.shout_cos[1], 3, bases[3], &data_b, &proofs_a.3, &sent_s1, &mut bank_b, &mut tb);
+            explain_one(&plan.layout, &plan.wiring, 4, bases[4], &data_b, &proofs_a.4, &sent_wr, &mut bank_b, &mut tb);
+        }
+
+        // Solve Witness B's batch bank pads + uniform words using `UniformShiftSolver` + `pad_kernel_shifts`.
+        let gammas: Vec<BinExt> = {
+            let mut tg = t_before_batch;
+            tg.absorb_count(b"dsig-slab/claim-batch/v1", claims_a.len());
+            for (_, h) in &claims_a {
+                tg.absorb_ext(b"dsig-slab/claim-batch/value", &[h.c]);
+            }
+            let gamma = tg.challenge_ext();
+            core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma)).take(claims_a.len()).collect()
+        };
+        let claim_pts: Vec<&[BinExt]> = claims_a.iter().map(|(z, _)| z.as_slice()).collect();
+
+        let solver = UniformShiftSolver::new(&uplan, &[(r_batch.clone(), batch_a.value)], word_claim_a.as_ref(), &coins_a).unwrap();
+        let make_non_uniform_delta = |bank_delta_batch: &[BinExt]| -> Vec<u64> {
+            let mut full_bank = bank_b.clone();
+            for j in 0..batch_slots {
+                full_bank[base_batch + j] = bank_a[base_batch + j] ^ bank_delta_batch[j];
+            }
+            let mut tb = vec![0u64; n_words];
+            reserved.fill_committed_table(&data_b, &full_bank, &mut tb).unwrap();
+            (0..n_words).map(|i| if uplan.is_uniform(i) { 0 } else { table_a[i] ^ tb[i] }).collect()
+        };
+        let eval_q_batch = |delta: &[u64]| -> Vec<BinExt> {
+            let (rounds, _) = claim_batch_clear_rounds_at(&reserved, delta, &claim_pts, &gammas, &r_batch);
+            rounds.into_iter().flatten().collect()
+        };
+
+        let mut init_batch = vec![BinExt::ZERO; batch_slots];
+        let batch_q = queries_a.last().expect("batch query");
+        let cop_rhs = batch_q
+            .terms
+            .iter()
+            .filter(|&&(s, _)| s < base_batch)
+            .fold(BinExt::ZERO, |acc, &(s, c)| acc ^ (c * (bank_a[s] ^ bank_b[s])));
+        let &(first_slot, first_c) = batch_q
+            .terms
+            .iter()
+            .find(|&&(s, c)| s >= base_batch && c != BinExt::ZERO)
+            .expect("batch slot term");
+        init_batch[first_slot - base_batch] = cop_rhs * first_c.inverse();
+        let delta_0 = make_non_uniform_delta(&init_batch);
+        let u_0 = solver.explain_shift(&delta_0).expect("u_0");
+        let d0_full: Vec<u64> = delta_0.iter().zip(&u_0).map(|(&a, &b)| a ^ b).collect();
+        let delta_b_batch = eval_q_batch(&d0_full);
+
+        let delta_1 = make_non_uniform_delta(&delta_b_batch);
+        let u_1 = solver.explain_shift(&delta_1).expect("u_1");
+        let d1_full: Vec<u64> = delta_1.iter().zip(&u_1).map(|(&a, &b)| a ^ b).collect();
+        let q_1: Vec<BinExt> = eval_q_batch(&d1_full)
+            .into_iter()
+            .zip(&delta_b_batch)
+            .map(|(a, &b)| a ^ b)
+            .collect();
+        assert!(q_1[..2 * (6 + uplan.pad_bits)].iter().all(|&x| x == BinExt::ZERO));
+
+        let active_idx: Vec<usize> = (2 * (6 + uplan.pad_bits)..batch_slots).collect();
+        let n_bits = 320 * active_idx.len();
+        let pack_bits = |v: &[BinExt]| -> Vec<u64> {
+            let mut out = Vec::with_capacity(5 * active_idx.len());
+            for &idx in &active_idx {
+                for l in 0..5 {
+                    out.push(v[idx].0[l].0);
+                }
+            }
+            out
+        };
+        let kernels = solver.pad_kernel_shifts(160).expect("pad kernels");
+        let mut basis: Vec<(Vec<u64>, usize, Vec<(usize, u64)>)> = Vec::with_capacity(n_bits);
+        let mut target = pack_bits(&q_1);
+        let mut solved_comb: Vec<(usize, u64)> = Vec::new();
+        'outer: for (ki, kv) in kernels.iter().enumerate() {
+            for bit in 0..64u32 {
+                let scale = GF2_64(1u64 << bit);
+                let scaled: Vec<u64> = kv.iter().map(|&w| if w == 0 { 0 } else { (GF2_64(w) * scale).0 }).collect();
+                let mut vec_b = pack_bits(&eval_q_batch(&scaled));
+                let mut comb: Vec<(usize, u64)> = vec![(ki, 1u64 << bit)];
+                for (brow, p, bcomb) in &basis {
+                    if (vec_b[p / 64] >> (p % 64)) & 1 == 1 {
+                        vec_b.iter_mut().zip(brow).for_each(|(a, &c)| *a ^= c);
+                        for &(bi, bm) in bcomb {
+                            if let Some(s) = comb.iter_mut().find(|(i, _)| *i == bi) {
+                                s.1 ^= bm;
+                            } else {
+                                comb.push((bi, bm));
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = (0..n_bits).find(|&p| (vec_b[p / 64] >> (p % 64)) & 1 == 1) {
+                    comb.retain(|&(_, m)| m != 0);
+                    if (target[p / 64] >> (p % 64)) & 1 == 1 {
+                        target.iter_mut().zip(&vec_b).for_each(|(a, &c)| *a ^= c);
+                        for &(bi, bm) in &comb {
+                            if let Some(s) = solved_comb.iter_mut().find(|(i, _)| *i == bi) {
+                                s.1 ^= bm;
+                            } else {
+                                solved_comb.push((bi, bm));
+                            }
+                        }
+                        if target.iter().all(|&w| w == 0) {
+                            break 'outer;
+                        }
+                    }
+                    basis.push((vec_b, p, comb));
+                }
+            }
+        }
+        assert!(target.iter().all(|&w| w == 0), "ker(V_open) explains the entire claim-batch residual");
+
+        for j in 0..batch_slots {
+            bank_b[base_batch + j] = bank_a[base_batch + j] ^ delta_b_batch[j];
+        }
+        let mut u_ker = vec![0u64; n_words];
+        for (ki, mask) in solved_comb {
+            if mask == 0 {
+                continue;
+            }
+            let scale = GF2_64(mask);
+            for (dst, &w) in u_ker.iter_mut().zip(&kernels[ki]) {
+                if w != 0 {
+                    *dst ^= (GF2_64(w) * scale).0;
+                }
+            }
+        }
+        let mut table_b = vec![0u64; n_words];
+        reserved.fill_committed_table(&data_b, &bank_b, &mut table_b).unwrap();
+        for i in 0..n_words {
+            if uplan.is_uniform(i) {
+                table_b[i] = table_a[i] ^ u_1[i] ^ u_ker[i];
+            }
+        }
+        assert_ne!(table_a, table_b);
+        assert_ne!(bank_a, bank_b);
+
+        // Run the unmodified prover on Witness B from `t_post_root` and check bit-for-bit view equality!
+        let code_b: Vec<u64> = (0..n_words).map(|i| table_b[uplan.table_index(i)]).collect();
+        let (comm_b, state_b) = pcs::commit(&uplan.params, &code_b);
+        let bound_b = BoundStatement::bind_with(
+            &uplan.params,
+            &comm_b,
+            &mut BinTranscript::new(b"hvzk-test-b"),
+            b"p",
+            b"r",
+            |_| {},
+            |_| {},
+        );
+
+        let mut t_b = t_post_root.clone();
+        let (proofs_b, claims_b, mut queries_b) = run_all(&data_b, &bank_b, &mut t_b);
+        assert_eq!(proofs_a.0, proofs_b.0, "WordAndCo hiding proof identical");
+        assert_eq!(proofs_a.1, proofs_b.1, "IntMulCo hiding proof identical");
+        assert_eq!(proofs_a.2, proofs_b.2, "SelfShoutCo #0 hiding proof identical");
+        assert_eq!(proofs_a.3, proofs_b.3, "SelfShoutCo #1 hiding proof identical");
+        assert_eq!(proofs_a.4, proofs_b.4, "Wiring hiding proof identical");
+        assert_eq!(claims_a, claims_b, "hidden claims identical");
+
+        let (batch_b, r_batch_b, batch_q_b) =
+            prove_claim_batch_hidden(&reserved, &table_b, &claims_b, base_batch, &bank_b[base_batch..], &mut t_b).unwrap();
+        assert_eq!(batch_a, batch_b, "padded claim-batch rounds and clear m~(r) identical");
+        assert_eq!(r_batch, r_batch_b);
+        if let Some(q) = batch_q_b {
+            queries_b.push(q);
+        }
+        assert_eq!(queries_a, queries_b, "all bank queries identical");
+        let word_claim_b = fold_bank_queries(&reserved, total_slots, &queries_b, &mut t_b).unwrap();
+        assert_eq!(word_claim_a, word_claim_b, "folded WordClaim identical");
+
+        let pcs_b = uplan
+            .open_bound(&bound_b, &state_b, &[(r_batch_b, batch_b.value)], word_claim_b.as_ref(), &mut t_b)
+            .expect("general position");
+        assert_eq!(pcs_a.lane_evals, pcs_b.lane_evals);
+        assert_eq!(pcs_a.sumcheck, pcs_b.sumcheck);
+        assert_eq!(pcs_a.fold_terms, pcs_b.fold_terms);
+        assert_eq!(pcs_a.inner_roots, pcs_b.inner_roots);
+        assert_eq!(pcs_a.final_coeffs, pcs_b.final_coeffs);
+        assert_eq!(pcs_a.pow_nonce, pcs_b.pow_nonce);
+        for (s, (oa, ob)) in pcs_a.openings.iter().zip(&pcs_b.openings).enumerate() {
+            assert_eq!(oa.base_fibers, ob.base_fibers, "stage {s} opened base fibers identical");
+            assert_eq!(oa.ext_fibers, ob.ext_fibers, "stage {s} opened ext fibers identical");
+        }
+
+        // Verify Witness B's full proof view against `comm_b` under `t_post_root`.
+        let mut tv_b = t_post_root;
+        fn verify_one<C: Coprocessor>(
+            layout: &Layout,
+            co: &C,
+            run_idx: u64,
+            base: usize,
+            hp: &HiddenProof<C::Proof>,
+            t: &mut BinTranscript,
+        ) -> (Vec<(Vec<BinExt>, Hid)>, Vec<SparseQuery>)
+        where
+            C::Error: core::fmt::Debug,
+        {
+            let shape = co.hidden_shape(layout);
+            t.absorb_word(LABEL_RUN, run_idx);
+            let mut rec = Recorder::verifier(base, shape, hp.products());
+            let hid = co.verify_in(layout, hp.inner(), &mut rec, t).unwrap();
+            let qs = rec.seal_verifier(hp.cross(), hp.opened(), t).unwrap();
+            (hid, qs)
+        }
+        let (vh0, vq0) = verify_one(&plan.layout, &plan.word_co, 0, bases[0], &proofs_b.0, &mut tv_b);
+        let (vh1, vq1) = verify_one(&plan.layout, mul_co, 1, bases[1], &proofs_b.1, &mut tv_b);
+        let (vh2, vq2) = verify_one(&plan.layout, &plan.shout_cos[0], 2, bases[2], &proofs_b.2, &mut tv_b);
+        let (vh3, vq3) = verify_one(&plan.layout, &plan.shout_cos[1], 3, bases[3], &proofs_b.3, &mut tv_b);
+        let (vh4, vq4) = verify_one(&plan.layout, &plan.wiring, 4, bases[4], &proofs_b.4, &mut tv_b);
+        let vclaims: Vec<_> = vh0.into_iter().chain(vh1).chain(vh2).chain(vh3).chain(vh4).collect();
+        let mut vq: Vec<_> = vq0.into_iter().chain(vq1).chain(vq2).chain(vq3).chain(vq4).collect();
+        let (vred, vbq) = verify_claim_batch_hidden(&reserved, &vclaims, base_batch, &batch_b, &mut tv_b).unwrap();
+        if let Some(q) = vbq {
+            vq.push(q);
+        }
+        let vwc = fold_bank_queries(&reserved, total_slots, &vq, &mut tv_b).unwrap();
+        uplan.verify_bound(&bound_b, &comm_b, &[vred], vwc.as_ref(), &pcs_b, &mut tv_b).unwrap();
     }
 
     fn u32s(vals: &[u32]) -> Vec<u8> {
@@ -1974,24 +2507,27 @@ mod tests {
         let c = LoadedSlabCircuit::from_slbc_bytes(&blocked_bytes()).unwrap();
         let unrolled = LoadedSlabCircuit::from_slbc_bytes(&unrolled_bytes()).unwrap();
         let (pub_io, w) = blocked_witness();
-        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold);
-        let mut rng = XofRng::from_seed([0xB2; 32]);
-        let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
-        assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &proof), Ok(()));
-        assert!(verify_slab_circuit(&c, &[pub_io[0] ^ 1], b"ctx", profile, mode, &proof).is_err());
-        assert!(verify_slab_circuit(&c, &pub_io, b"other", profile, mode, &proof).is_err());
+        let profile = BinZkProfile::Everyday80;
+        let mode = ZkPcsMode::Uniform;
+        {
+            let mut rng = XofRng::from_seed([0xB2; 32]);
+            let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
+            assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &proof), Ok(()));
+            assert!(verify_slab_circuit(&c, &[pub_io[0] ^ 1], b"ctx", profile, mode, &proof).is_err());
+            assert!(verify_slab_circuit(&c, &pub_io, b"other", profile, mode, &proof).is_err());
 
-        // Same constraints, different pinned bytes: the digest keeps the two statements apart.
-        let flat_proof = prove_slab_circuit(&unrolled, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
-        assert_eq!(verify_slab_circuit(&unrolled, &pub_io, b"ctx", profile, mode, &flat_proof), Ok(()));
-        assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &flat_proof).is_err());
+            // Same constraints, different pinned bytes: the digest keeps the two statements apart.
+            let flat_proof = prove_slab_circuit(&unrolled, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
+            assert_eq!(verify_slab_circuit(&unrolled, &pub_io, b"ctx", profile, mode, &flat_proof), Ok(()));
+            assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &flat_proof).is_err());
 
-        let mut broken = w.clone();
-        broken[14] ^= 1;
-        assert_eq!(
-            prove_slab_circuit(&c, &pub_io, &broken, b"ctx", profile, mode, &mut rng),
-            Err(SlabCircuitError::ShoutReadUnsatisfied(2))
-        );
+            let mut broken = w.clone();
+            broken[14] ^= 1;
+            assert_eq!(
+                prove_slab_circuit(&c, &pub_io, &broken, b"ctx", profile, mode, &mut rng),
+                Err(SlabCircuitError::ShoutReadUnsatisfied(2))
+            );
+        }
     }
 
     #[test]

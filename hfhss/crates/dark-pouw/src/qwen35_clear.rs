@@ -3,6 +3,12 @@
 //! layer full attention, SwiGLU MLPs, tied LM head), shared by the Dark-PoUW and private-LoRA end-to-end
 //! binaries. Weights come from the cached safetensors shard through `hfhss_benches::qwen35_bridge`.
 
+use bonsai_model::fast_lm_head::topk_f32_fast;
+use bonsai_model::trunk::{
+    apply_partial_rope_f32, conv1d_silu_cfg, gated_delta_cfg, gated_rmsnorm_silu_cfg,
+    l2norm_qk_split_cfg, rmsnorm_eps, sigmoid as trunk_sigmoid, silu as trunk_silu,
+    softplus as trunk_softplus,
+};
 use crate::par::par_map;
 use hfhss_benches::qwen35_bridge::{SafetensorsShard, QWEN35_CONV_W, QWEN35_D_FF, QWEN35_D_MODEL, QWEN35_QKV_DIM, QWEN35_RMS_EPS};
 use hfhss_benches::{GDN_DIM, GDN_HEADS};
@@ -11,21 +17,15 @@ pub const EMBED_TENSOR: &str = "model.language_model.embed_tokens.weight";
 pub const FINAL_NORM_TENSOR: &str = "model.language_model.norm.weight";
 
 #[inline]
-pub fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
+pub fn silu(x: f32) -> f32 { trunk_silu(x as f64) as f32 }
 #[inline]
-pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+pub fn sigmoid(x: f32) -> f32 { trunk_sigmoid(x as f64) as f32 }
 #[inline]
-pub fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { x.exp().ln_1p() } }
+pub fn softplus(x: f32) -> f32 { trunk_softplus(x as f64) as f32 }
 
 pub fn rmsnorm_zero_centred(x: &[f32], w: &[f32], dim: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; x.len()];
-    for (xr, or) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
-        let inv = 1.0 / (xr.iter().map(|v| v * v).sum::<f32>() / (dim as f32) + QWEN35_RMS_EPS).sqrt();
-        for ((o, &v), &g) in or.iter_mut().zip(xr).zip(w) {
-            *o = v * inv * (1.0 + g);
-        }
-    }
-    out
+    let w_shifted: Vec<f32> = w.iter().map(|&g| 1.0 + g).collect();
+    rmsnorm_eps(x, &w_shifted, dim, QWEN35_RMS_EPS as f64)
 }
 
 pub fn proj_f32_rm(x: &[f32], m_tok: usize, w_rm: &[f32], n_out: usize, k_in: usize) -> Vec<f32> {
@@ -96,62 +96,34 @@ impl ClearLayer {
                 let (qkv_v, z_v) = (proj_f32_rm(&x, m_tok, qkv, QWEN35_QKV_DIM, QWEN35_D_MODEL), proj_f32_rm(&x, m_tok, z, hd, QWEN35_D_MODEL));
                 let (a_v, b_v) = (proj_f32_rm(&x, m_tok, a_w, GDN_HEADS, QWEN35_D_MODEL), proj_f32_rm(&x, m_tok, b_w, GDN_HEADS, QWEN35_D_MODEL));
                 let mut core = vec![0.0f32; m_tok * hd];
-                let q_scale = 1.0 / (GDN_DIM as f32).sqrt();
                 for &(s0, slen) in segments {
-                    let mut conv = vec![0.0f32; slen * QWEN35_QKV_DIM];
-                    for t in 0..slen {
-                        for ch in 0..QWEN35_QKV_DIM {
-                            let mut acc = 0.0f32;
-                            for kw in 0..QWEN35_CONV_W {
-                                if let Some(src) = (t + kw).checked_sub(QWEN35_CONV_W - 1) {
-                                    acc += qkv_v[(s0 + src) * QWEN35_QKV_DIM + ch] * conv_w[ch * QWEN35_CONV_W + kw];
-                                }
-                            }
-                            conv[t * QWEN35_QKV_DIM + ch] = silu(acc);
-                        }
-                    }
-                    // heads are independent recurrences: run them in parallel, each into its own buffer
-                    let per_head = par_map(GDN_HEADS, |h| {
-                        let mut out = vec![0.0f32; slen * GDN_DIM];
-                        let mut st = vec![0.0f32; GDN_DIM * GDN_DIM];
-                        for t in 0..slen {
-                            let row = &conv[t * QWEN35_QKV_DIM..(t + 1) * QWEN35_QKV_DIM];
-                            let mut qt = row[h * GDN_DIM..(h + 1) * GDN_DIM].to_vec();
-                            let mut kt = row[hd + h * GDN_DIM..hd + (h + 1) * GDN_DIM].to_vec();
-                            let vt = &row[2 * hd + h * GDN_DIM..2 * hd + (h + 1) * GDN_DIM];
-                            let inv_q = q_scale / (qt.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt();
-                            for v in &mut qt { *v *= inv_q; }
-                            let inv_k = 1.0 / (kt.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt();
-                            for v in &mut kt { *v *= inv_k; }
-                            let idx = (s0 + t) * GDN_HEADS + h;
-                            let (bt, dec) = (sigmoid(b_v[idx]), (-a_log[h].exp() * softplus(a_v[idx] + dt_bias[h])).exp());
-                            for sv in &mut st { *sv *= dec; }
-                            let mut kv = [0.0f32; GDN_DIM];
-                            for (i, &ki) in kt.iter().enumerate() {
-                                for (acc, &sv) in kv.iter_mut().zip(&st[i * GDN_DIM..(i + 1) * GDN_DIM]) { *acc += sv * ki; }
-                            }
-                            let delta: [f32; GDN_DIM] = std::array::from_fn(|j| (vt[j] - kv[j]) * bt);
-                            for (i, &ki) in kt.iter().enumerate() {
-                                for (sv, &dj) in st[i * GDN_DIM..(i + 1) * GDN_DIM].iter_mut().zip(&delta) { *sv += ki * dj; }
-                            }
-                            let out_h = &mut out[t * GDN_DIM..(t + 1) * GDN_DIM];
-                            for (i, &qi) in qt.iter().enumerate() {
-                                for (yv, &sv) in out_h.iter_mut().zip(&st[i * GDN_DIM..(i + 1) * GDN_DIM]) { *yv += sv * qi; }
-                            }
-                        }
-                        out
-                    });
-                    for (h, out) in per_head.iter().enumerate() {
-                        for t in 0..slen {
-                            core[(s0 + t) * hd + h * GDN_DIM..(s0 + t) * hd + (h + 1) * GDN_DIM].copy_from_slice(&out[t * GDN_DIM..(t + 1) * GDN_DIM]);
-                        }
-                    }
+                    let qkv_seg = &qkv_v[s0 * QWEN35_QKV_DIM..(s0 + slen) * QWEN35_QKV_DIM];
+                    let conv = conv1d_silu_cfg(qkv_seg, None, conv_w, slen, QWEN35_QKV_DIM, QWEN35_CONV_W, None);
+                    let (q, k, v) = l2norm_qk_split_cfg(
+                        &conv,
+                        slen,
+                        GDN_HEADS,
+                        GDN_HEADS,
+                        GDN_DIM,
+                        QWEN35_RMS_EPS as f64,
+                        None,
+                        None,
+                    );
+                    let beta_seg: Vec<f32> = (0..slen * GDN_HEADS)
+                        .map(|idx| sigmoid(b_v[s0 * GDN_HEADS + idx]))
+                        .collect();
+                    let g_seg: Vec<f32> = (0..slen * GDN_HEADS)
+                        .map(|idx| {
+                            let h = idx % GDN_HEADS;
+                            (-(a_log[h] as f64).exp() * trunk_softplus(a_v[s0 * GDN_HEADS + idx] as f64 + dt_bias[h] as f64)) as f32
+                        })
+                        .collect();
+                    let mut st = vec![0.0f64; GDN_HEADS * GDN_DIM * GDN_DIM];
+                    let seg_core = gated_delta_cfg(&q, &k, &v, &beta_seg, &g_seg, slen, GDN_HEADS, GDN_HEADS, GDN_DIM, &mut st);
+                    core[s0 * hd..(s0 + slen) * hd].copy_from_slice(&seg_core);
                 }
-                for (cr, zr) in core.as_chunks_mut::<GDN_DIM>().0.iter_mut().zip(z_v.as_chunks::<GDN_DIM>().0) {
-                    let inv = 1.0 / (cr.iter().map(|v| v * v).sum::<f32>() / (GDN_DIM as f32) + QWEN35_RMS_EPS).sqrt();
-                    for ((c, &w), &zg) in cr.iter_mut().zip(norm_w).zip(zr) { *c = w * (*c * inv) * silu(zg); }
-                }
-                let attn = proj_f32_rm(&core, m_tok, out_w, QWEN35_D_MODEL, hd);
+                let gated = gated_rmsnorm_silu_cfg(&core, &z_v, norm_w, GDN_DIM, QWEN35_RMS_EPS as f64, None);
+                let attn = proj_f32_rm(&gated, m_tok, out_w, QWEN35_D_MODEL, hd);
                 hidden.iter().zip(&attn).map(|(a, b)| a + b).collect()
             }
             Self::FullAttn { ln_w, q_w, k_w, v_w, q_norm, k_norm, o_w, .. } => {
@@ -161,15 +133,7 @@ impl ClearLayer {
     }
 
     pub fn forward_swiglu_clear(&self, h1: &[f32]) -> Vec<f32> {
-        let m_tok = h1.len() / QWEN35_D_MODEL;
-        let (post_ln_w, gate_w, up_w, down_w) = match self {
-            Self::Gdn { post_ln_w, gate_w, up_w, down_w, .. } | Self::FullAttn { post_ln_w, gate_w, up_w, down_w, .. } => (post_ln_w, gate_w, up_w, down_w),
-        };
-        let x2 = rmsnorm_zero_centred(h1, post_ln_w, QWEN35_D_MODEL);
-        let g = proj_f32_rm(&x2, m_tok, gate_w, QWEN35_D_FF, QWEN35_D_MODEL);
-        let u = proj_f32_rm(&x2, m_tok, up_w, QWEN35_D_FF, QWEN35_D_MODEL);
-        let act: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| silu(a) * b).collect();
-        proj_f32_rm(&act, m_tok, down_w, QWEN35_D_MODEL, QWEN35_D_FF)
+        self.down(&self.mlp_act(h1))
     }
 
     pub fn mlp_weights(&self) -> (&[f32], &[f32], &[f32], &[f32]) {
@@ -213,31 +177,20 @@ pub fn forward_full_attn_mixer(
     let kr = proj_f32_rm(&x1, m_tok, k_w, 512, QWEN35_D_MODEL);
     let vr = proj_f32_rm(&x1, m_tok, v_w, 512, QWEN35_D_MODEL);
     let mut attn_gated = vec![0.0f32; m_tok * 2048];
-    let rope64 = |v: &mut [f32], pos: usize| {
-        for i in 0..32 {
-            let ang = (pos as f32) / (10_000_000.0_f64.powf((2 * i) as f64 / 64.0) as f32);
-            let (c, s, x0, x1) = (ang.cos(), ang.sin(), v[i], v[i + 32]);
-            v[i] = x0 * c - x1 * s;
-            v[i + 32] = x1 * c + x0 * s;
-        }
-    };
     for &(s0, slen) in segments {
-        let (mut q_rot, mut gates, mut k_rot) = (vec![0.0f32; slen * 2048], vec![0.0f32; slen * 2048], vec![0.0f32; slen * 512]);
+        let (mut q_raw, mut gates) = (vec![0.0f32; slen * 2048], vec![0.0f32; slen * 2048]);
         for t in 0..slen {
             let qgr = &qg[(s0 + t) * 4096..(s0 + t + 1) * 4096];
             for h in 0..8 {
-                let mut qn = rmsnorm_zero_centred(&qgr[h * 512..h * 512 + 256], q_norm, 256);
-                rope64(&mut qn, t);
-                q_rot[(t * 8 + h) * 256..(t * 8 + h + 1) * 256].copy_from_slice(&qn);
-                gates[(t * 8 + h) * 256..(t * 8 + h + 1) * 256].copy_from_slice(&qgr[h * 512 + 256..(h + 1) * 512]);
-            }
-            let krow = &kr[(s0 + t) * 512..(s0 + t + 1) * 512];
-            for kh in 0..2 {
-                let mut kn = rmsnorm_zero_centred(&krow[kh * 256..(kh + 1) * 256], k_norm, 256);
-                rope64(&mut kn, t);
-                k_rot[(t * 2 + kh) * 256..(t * 2 + kh + 1) * 256].copy_from_slice(&kn);
+                let dst = (t * 8 + h) * 256;
+                q_raw[dst..dst + 256].copy_from_slice(&qgr[h * 512..h * 512 + 256]);
+                gates[dst..dst + 256].copy_from_slice(&qgr[h * 512 + 256..(h + 1) * 512]);
             }
         }
+        let mut q_rot = rmsnorm_zero_centred(&q_raw, q_norm, 256);
+        let mut k_rot = rmsnorm_zero_centred(&kr[s0 * 512..(s0 + slen) * 512], k_norm, 256);
+        apply_partial_rope_f32(&mut q_rot, 8, 256, 64, 10_000_000.0, 0, slen);
+        apply_partial_rope_f32(&mut k_rot, 2, 256, 64, 10_000_000.0, 0, slen);
         for t in 0..slen {
             for h in 0..8 {
                 let kh = h / 4;
@@ -259,11 +212,10 @@ pub fn forward_full_attn_mixer(
     hidden.iter().zip(&ao).map(|(a, b)| a + b).collect()
 }
 
-
-/// Indices and values of the `k` largest logits, largest first.
+/// Indices and values of the `k` largest logits, largest first (canonical [`bonsai_model::fast_lm_head::topk_f32_fast`]).
 pub fn top_k_indices(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
-    let mut idx: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    idx.sort_by(|a, b| b.1.total_cmp(&a.1));
-    idx.truncate(k);
-    idx
+    topk_f32_fast(logits, k)
+        .into_iter()
+        .map(|(i, v)| (i as usize, v))
+        .collect()
 }

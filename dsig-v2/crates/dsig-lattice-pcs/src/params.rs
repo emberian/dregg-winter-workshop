@@ -2,8 +2,11 @@
 //!
 //! Every tier's Module-SIS rank (`kappa_0` for root `B`, `kappa_1` for leaf `A`, `kappa_v` for
 //! row-eval outer commitment `B_v`) and every round of [`OuterLabPlan`] is sized via
-//! [`sis_rank_ring71`] so that EVERY matrix satisfies `delta_0 <= 1.0045` (`>= 128`-bit Module-SIS
-//! security) and `beta_2 < p61 / 2` over `Z_{p61}[X] / Phi_71(X)`.
+//! [`sis_rank_ring71_for_tier`] so that EVERY matrix satisfies the chosen [`SecurityTier`] bound
+//! (`SecurityTier::Everyday80` default: `delta_0 <= 1.0045`, `beta = 335`, `97.8`-bit classical /
+//! `86.1`-bit quantum Core-SVP; `SecurityTier::Standard128`: `delta_0 <= 1.003409`, `beta = 499`,
+//! `145.7`-bit classical / `128.2`-bit quantum Core-SVP) and `beta_2 < p61 / 2` over
+//! `Z_{p61}[X] / Phi_71(X)`.
 
 use alloc::vec::Vec;
 
@@ -112,7 +115,10 @@ impl ColumnKind {
 }
 
 /// 2-tier `Ring71` PCS geometry (`N = 64 * m_rows * n_col`), with exact Module-SIS ranks sized for
-/// `delta_0 <= 1.0045` on every tier (`A`, `B`, `B_v`).
+/// `tier.max_delta0_f64()` on every tier (`A`, `B`, `B_v`): `delta_0 <= 1.0045` (`beta = 335`,
+/// `97.8`-bit classical / `86.1`-bit quantum Core-SVP) for [`SecurityTier::Everyday80`] and
+/// `delta_0 <= 1.003409` (`beta = 499`, `145.7`-bit classical / `128.2`-bit quantum Core-SVP) for
+/// [`SecurityTier::Standard128`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AkitaShape {
     pub tier: SecurityTier,
@@ -133,11 +139,11 @@ pub struct AkitaShape {
     /// Balanced base-`2^b_m` decomposition of bridge mask rings (`0` if `mask_counts == 0`).
     pub b_m: u32,
     pub d_m: usize,
-    /// Module-SIS rank of root commitment `B` (`delta_0(beta_b_sq, kappa_0) <= 1.0045`).
+    /// Module-SIS rank of root commitment `B` (`delta_0(beta_b_sq, kappa_0) <= tier.max_delta0_f64()`).
     pub kappa_0: usize,
-    /// Module-SIS rank of leaf commitment `A` (`delta_0(beta_a_sq, kappa_1) <= 1.0045`).
+    /// Module-SIS rank of leaf commitment `A` (`delta_0(beta_a_sq, kappa_1) <= tier.max_delta0_f64()`).
     pub kappa_1: usize,
-    /// Module-SIS rank of row-eval outer commitment `B_v` (`== kappa_0`, `delta_0 <= 1.0045`).
+    /// Module-SIS rank of row-eval outer commitment `B_v` (`== kappa_0`, `delta_0 <= tier.max_delta0_f64()`).
     pub kappa_v: usize,
     /// Honest squared `l_2` bound of the round-0 `OuterLab` witness `W_1` for `widest_kind()`.
     pub w1_bound_sq: u128,
@@ -159,15 +165,17 @@ impl AkitaShape {
     }
 
     /// Optimal 2-tier `Ring71` shape for `(num_vars, leaf_limbs, mask_counts)` under the default
-    /// [`SecurityTier::Everyday80`] Core-SVP profile (`delta_0 <= 1.0045`, `beta = 350`).
+    /// [`SecurityTier::Everyday80`] Core-SVP profile (`delta_0 <= 1.0045`, `beta = 335`,
+    /// `97.8`-bit classical / `86.1`-bit quantum Core-SVP).
     pub fn with_options(num_vars: usize, leaf_limbs: usize, mask_counts: usize) -> Option<Self> {
         Self::with_tier(num_vars, leaf_limbs, mask_counts, SecurityTier::Everyday80)
     }
 
     /// Optimal 2-tier `Ring71` shape for `(num_vars, leaf_limbs, mask_counts, tier)` minimizing
     /// wire bytes with worst-case deterministic `LEASH`-safe decomposition bounds and enforcing
-    /// `tier`'s Core-SVP bound on every matrix (`Everyday80`: `delta_0 <= 1.0045`;
-    /// `Standard128`: `delta_0 <= 1.003409`, `beta = 499`).
+    /// `tier`'s Core-SVP bound on every matrix (`Everyday80`: `delta_0 <= 1.0045`, `beta = 335`,
+    /// `97.8`-bit classical / `86.1`-bit quantum Core-SVP; `Standard128`: `delta_0 <= 1.003409`,
+    /// `beta = 499`, `145.7`-bit classical / `128.2`-bit quantum Core-SVP).
     pub fn with_tier(
         num_vars: usize,
         leaf_limbs: usize,
@@ -608,7 +616,7 @@ mod tests {
     use crate::ring71::root_hermite_delta0_ring71;
 
     #[test]
-    fn every_tier_and_round_meets_128bit_delta0_across_all_scales() {
+    fn every_tier_and_round_meets_everyday80_delta0_across_all_scales() {
         for (leaf, mask) in [(1usize, 0usize), (1, 320), (1, 640), (1, 1280), (GENERAL_LIMBS, 0)] {
             for nv in 12..=28 {
                 let s = AkitaShape::with_options(nv, leaf, mask).unwrap();
@@ -667,7 +675,7 @@ mod tests {
             assert!(d0_e80_a <= 1.0045, "Everyday80 nv={nv} d0={d0_e80_a}");
             assert!(d0_s128_a <= 1.003409, "Standard128 nv={nv} kappa_1 d0={d0_s128_a}");
             assert!(d0_s128_b <= 1.003409, "Standard128 nv={nv} kappa_0 d0={d0_s128_b}");
-            assert!(s128.kappa_1 > e80.kappa_1, "Standard128 (beta=499) must require strictly higher SIS rank than Everyday80 (beta=350)");
+            assert!(s128.kappa_1 > e80.kappa_1, "Standard128 (beta=499) must require strictly higher SIS rank than Everyday80 (beta=335)");
         }
     }
 }

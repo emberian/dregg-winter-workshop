@@ -13,6 +13,7 @@
 
 pub use dark_pouw::coheld5::{fp as coheld, gate, zq};
 
+pub mod celeritas_argand;
 pub mod decrypt;
 pub mod party;
 pub mod wire;

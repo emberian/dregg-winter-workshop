@@ -550,8 +550,17 @@ pub mod dispute58 {
 
     /// Fine steps per coarse chunk (`32` steps of `S = 16` = `512` scalars).
     pub const FINE_STEPS: usize = 32;
-    /// Maximum coarse chunks (`64 * 32 = 2,048` steps = `32,768` scalars in 1 single `512 B` tx).
+    /// Maximum coarse chunks per round (`64 * 8 B = 512 B` in 1 single legacy tx).
     pub const MAX_COARSE_CHUNKS: usize = 64;
+    /// Steps covered by a single 2-round `(Coarse, Fine)` window (`64 * 32 = 2,048` steps = `32,768` scalars).
+    pub const SUPER_CHUNK_STEPS: usize = MAX_COARSE_CHUNKS * FINE_STEPS;
+    /// Maximum super-coarse chunks when `total_steps > SUPER_CHUNK_STEPS` (3-round 64-ary narrowing).
+    pub const MAX_SUPER_CHUNKS: usize = MAX_COARSE_CHUNKS;
+    /// Maximum Case A `SUB_CHUNK` steps (`64 * 64 * 32 = 131,072` steps = `2,097,152` scalars,
+    /// covering production `Everyday80` (`221,184`) and `Standard128` (`442,368`) `8x4` BSGS epochs).
+    pub const MAX_CASE_A_STEPS: usize = MAX_SUPER_CHUNKS * SUPER_CHUNK_STEPS;
+    /// Maximum `case_a_len` scalars (`2,097,152`).
+    pub const MAX_CASE_A_LEN: usize = MAX_CASE_A_STEPS * SUB_CHUNK;
     /// Maximum batch rows for 1-TX Case A `SELECT_CASE` at `N <= 248,320` (`d_n <= 18, d_m <= 8`).
     pub const MAX_STREAM_ROWS: usize = 256;
 
@@ -563,17 +572,18 @@ pub mod dispute58 {
     /// Worker turn deadline (`~29 min` at `400 ms/slot`). A worker that misses it is slashed, so
     /// the deadline outlasts a restart, an RPC outage, or a leader withholding its transactions.
     pub const WORKER_ROUND_TIMEOUT_SLOTS: u64 = 4_320;
-    /// Longest a case can run from open to verdict: three worker turns and four challenger turns.
-    pub const MAX_CASE_SLOTS: u64 = 3 * WORKER_ROUND_TIMEOUT_SLOTS + 4 * ROUND_TIMEOUT_SLOTS;
+    /// Longest a case can run from open to verdict: up to four worker turns (Y, SuperCoarse,
+    /// Coarse, Fine) and five challenger turns (Select, PickSuper, PickCoarse, Resolve, Close).
+    pub const MAX_CASE_SLOTS: u64 = 4 * WORKER_ROUND_TIMEOUT_SLOTS + 5 * ROUND_TIMEOUT_SLOTS;
     /// Challenger anti-griefing bond (`0.01 SOL`) forfeited to honest worker on exoneration.
     pub const CHALLENGER_BOND_LAMPORTS: u64 = 10_000_000;
 
-    /// On-chain `Dispute58State` account discriminator, closed tombstone magic, PDA seed, and length (`1,248 B`).
+    /// On-chain `Dispute58State` account discriminator, closed tombstone magic, PDA seed, and length (`1,256 B`).
     pub const DISPUTE58_MAGIC: [u8; 8] = *b"DRGD5801";
     pub const DISPUTE58_CLOSED_MAGIC: [u8; 8] = *b"DRGD58CL";
     pub const DISPUTE58_TOMBSTONE_LEN: usize = 16;
     pub const SEED_DISPUTE58: &[u8] = b"dispute58";
-    pub const DISPUTE58_STATE_LEN: usize = 1248;
+    pub const DISPUTE58_STATE_LEN: usize = 1256;
 
     /// `Dispute58` program instruction opcodes.
     pub mod op {
@@ -1338,12 +1348,101 @@ pub mod dispute58 {
     /// (`Hfhss.StreamReinsPire.dispute58_chunk16_shift_exact`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct CaseASubringShift {
-        /// Ring degree `n` per KSK polynomial (must be a non-zero multiple of `d_feat`).
+        /// Ring degree `n` per KSK polynomial (must be a non-zero power-of-two multiple of `d_feat`).
         pub ring_n: usize,
         /// Subring feature width `d_feat` (must be a non-zero multiple of `SUB_CHUNK = 16`, e.g. `32`).
         pub d_feat: usize,
         /// Signed slice offset `slice_offset` so absolute time slot is `t_abs = slice_offset + row_t < n / d_feat`.
         pub slice_offset: usize,
+    }
+
+    /// Pack `(active_rows, Option<CaseASubringShift>)` into a single 32-bit `m_rows` wire field
+    /// with ZERO extra bytes on `StreamReceipt` / `OPEN_DISPUTE` / `OPEN_FROM_PROGRAM`:
+    /// - `bits 0..10` (`10 b`): `active_rows` (`1..=MAX_STREAM_ROWS = 256`).
+    /// - `bits 10..21` (`11 b`): `slice_offset` (`0..=2047`).
+    /// - `bits 21..27` (`6 b`): `d_feat / 16` (`1..=63`, i.e., `d_feat in {16, 32, ..., 1008}`).
+    /// - `bits 27..32` (`5 b`): `log2(ring_n)` (`0` => unshifted `None`; `4..=15` => `ring_n = 1 << log2 <= 32768`, fitting in `u16` `BSGS_RING_N`).
+    ///
+    /// When `shift` is `None`, the encoded value equals `active_rows` verbatim (100% wire-compatible
+    /// with unshifted receipts).
+    #[inline]
+    pub const fn encode_packed_m_rows(
+        active_rows: u32,
+        shift: Option<CaseASubringShift>,
+    ) -> Option<u32> {
+        if active_rows == 0 || (active_rows as usize) > MAX_STREAM_ROWS {
+            return None;
+        }
+        match shift {
+            None => Some(active_rows),
+            Some(sh) => {
+                if sh.ring_n < SUB_CHUNK
+                    || sh.ring_n > 32_768
+                    || !sh.ring_n.is_power_of_two()
+                    || sh.d_feat < SUB_CHUNK
+                    || sh.d_feat % SUB_CHUNK != 0
+                    || sh.ring_n % sh.d_feat != 0
+                {
+                    return None;
+                }
+                let log2_n = sh.ring_n.trailing_zeros();
+                let d_div16 = sh.d_feat / SUB_CHUNK;
+                let t_slots = sh.ring_n / sh.d_feat;
+                if log2_n < 4
+                    || log2_n > 15
+                    || d_div16 == 0
+                    || d_div16 > 63
+                    || sh.slice_offset > 2047
+                    || sh.slice_offset + (active_rows as usize) > t_slots
+                {
+                    return None;
+                }
+                Some(
+                    (active_rows & 0x3FF)
+                        | ((sh.slice_offset as u32) << 10)
+                        | ((d_div16 as u32) << 21)
+                        | (log2_n << 27),
+                )
+            }
+        }
+    }
+
+    /// Decode a wire `m_rows: u32` field into `(active_rows, Option<CaseASubringShift>)`.
+    #[inline]
+    pub const fn decode_packed_m_rows(
+        raw_m_rows: u32,
+    ) -> Result<(u32, Option<CaseASubringShift>), Dispute58Error> {
+        let active_rows = raw_m_rows & 0x3FF;
+        if active_rows == 0 || (active_rows as usize) > MAX_STREAM_ROWS {
+            return Err(Dispute58Error::InvalidDimensions);
+        }
+        let hi = raw_m_rows >> 10;
+        if hi == 0 {
+            return Ok((active_rows, None));
+        }
+        let slice_offset = ((raw_m_rows >> 10) & 0x7FF) as usize;
+        let d_div16 = ((raw_m_rows >> 21) & 0x3F) as usize;
+        let log2_n = ((raw_m_rows >> 27) & 0x1F) as usize;
+        if log2_n < 4 || log2_n > 15 || d_div16 == 0 {
+            return Err(Dispute58Error::InvalidDimensions);
+        }
+        let ring_n = 1usize << log2_n;
+        let d_feat = d_div16 * SUB_CHUNK;
+        if ring_n % d_feat != 0 {
+            return Err(Dispute58Error::InvalidDimensions);
+        }
+        let t_slots = ring_n / d_feat;
+        if slice_offset + (active_rows as usize) > t_slots {
+            return Err(Dispute58Error::InvalidDimensions);
+        }
+        Ok((
+            active_rows,
+            Some(CaseASubringShift {
+                ring_n,
+                d_feat,
+                slice_offset,
+            }),
+        ))
     }
 
     /// Exact 16-residue chunk-shift remap from `Hfhss.StreamReinsPire.dispute58_chunk16_shift_exact`.
@@ -1529,6 +1628,57 @@ pub mod dispute58 {
         pub const PICKED_CHUNK: usize = 460; // 4
         pub const COARSE_SUMS: usize = 464; // 65 * 8 = 520 (`C[0..=64]`) -> 984
         pub const FINE_SUMS: usize = 984; // 33 * 8 = 264 (`F[0..=32]`) -> 1248
+        pub const BSGS_RING_N: usize = 1248; // 2 (`0` => unshifted Case A; else power-of-two ring_n)
+        pub const BSGS_D_FEAT: usize = 1250; // 2 (`0` => unshifted Case A; else d_feat multiple of 16)
+        pub const BSGS_SLICE_OFFSET: usize = 1252; // 2 (`slice_offset`, `t_abs = slice_offset + row_t`)
+        pub const COARSE_LEVEL: usize = 1254; // 1 (`0` = final coarse round -> Fine; `1` = super-coarse -> Coarse)
+        pub const SUPER_CHUNK: usize = 1255; // 1 (`0..64` picked super-chunk index; `0` for 2-round cases) -> 1256
+    }
+
+    /// Global `FINE_STEPS`-chunk index across optional super-coarse narrowing (`0` super-chunk for
+    /// 2-round cases, `super_chunk * MAX_COARSE_CHUNKS + picked_chunk` for 3-round BSGS cases).
+    #[inline]
+    pub fn global_picked_chunk(dst: &[u8]) -> usize {
+        (dst[off::SUPER_CHUNK] as usize) * MAX_COARSE_CHUNKS
+            + (r_u32(dst, off::PICKED_CHUNK) as usize)
+    }
+
+    #[inline]
+    fn r_u16(b: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
+    }
+
+    #[inline]
+    fn w_u16(b: &mut [u8], at: usize, v: u16) {
+        b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Read optional BSGS `CaseASubringShift` metadata stored inside a `DISPUTE58_STATE` account.
+    #[inline]
+    pub fn read_case_a_shift(dst: &[u8]) -> Result<Option<CaseASubringShift>, Dispute58Error> {
+        if dst.len() != DISPUTE58_STATE_LEN {
+            return Err(Dispute58Error::MalformedData);
+        }
+        let ring_n = r_u16(dst, off::BSGS_RING_N) as usize;
+        let d_feat = r_u16(dst, off::BSGS_D_FEAT) as usize;
+        let slice_offset = r_u16(dst, off::BSGS_SLICE_OFFSET) as usize;
+        if ring_n == 0 && d_feat == 0 && slice_offset == 0 {
+            return Ok(None);
+        }
+        if ring_n < SUB_CHUNK
+            || ring_n > 32_768
+            || !ring_n.is_power_of_two()
+            || d_feat < SUB_CHUNK
+            || d_feat % SUB_CHUNK != 0
+            || ring_n % d_feat != 0
+        {
+            return Err(Dispute58Error::InvalidDimensions);
+        }
+        Ok(Some(CaseASubringShift {
+            ring_n,
+            d_feat,
+            slice_offset,
+        }))
     }
 
     #[inline]
@@ -1578,7 +1728,7 @@ pub mod dispute58 {
             && n > 0
             && n % TILE == 0
             && n <= COL_DISPUTE_MAX_N
-            && (ca == 0 || (ca % SUB_CHUNK == 0 && ca <= MAX_COARSE_CHUNKS * FINE_STEPS * SUB_CHUNK))
+            && (ca == 0 || (ca % SUB_CHUNK == 0 && ca <= MAX_CASE_A_LEN))
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1634,8 +1784,14 @@ pub mod dispute58 {
     /// Parameter checks of [`init_dispute_state`], callable before any account is created so a
     /// malformed open fails before the program spends CU on `CreateAccount` and the bond transfer.
     pub fn validate_open_params(p: &OpenDisputeParams) -> Result<(), Dispute58Error> {
-        if !valid_dispute58_dims(p.m_rows, p.dim_k, p.dim_n, p.case_a_len) {
+        let (active_rows, shift) = decode_packed_m_rows(p.m_rows)?;
+        if !valid_dispute58_dims(active_rows, p.dim_k, p.dim_n, p.case_a_len) {
             return Err(Dispute58Error::InvalidDimensions);
+        }
+        if let Some(sh) = shift {
+            if p.case_a_len != 0 && (p.case_a_len as usize) % sh.ring_n != 0 {
+                return Err(Dispute58Error::InvalidDimensions);
+            }
         }
         if p.worker == [0u8; 32]
             || p.challenger == [0u8; 32]
@@ -1651,7 +1807,7 @@ pub mod dispute58 {
         Ok(())
     }
 
-    /// Initialize `Dispute58State` in-place on `dst` (`1,248 B`).
+    /// Initialize `Dispute58State` in-place on `dst` (`1,256 B`).
     pub fn init_dispute_state(
         dst: &mut [u8],
         p: &OpenDisputeParams,
@@ -1662,6 +1818,7 @@ pub mod dispute58 {
             return Err(Dispute58Error::MalformedData);
         }
         validate_open_params(p)?;
+        let (active_rows, shift) = decode_packed_m_rows(p.m_rows)?;
         dst.fill(0);
         dst[off::MAGIC..off::MAGIC + 8].copy_from_slice(&DISPUTE58_MAGIC);
         dst[off::SCALE_MODE] = p.scale_mode as u8;
@@ -1677,10 +1834,19 @@ pub mod dispute58 {
         dst[off::KSK_ROOT..off::KSK_ROOT + 32].copy_from_slice(&p.ksk_root);
         dst[off::Y_ROOT..off::Y_ROOT + 32].copy_from_slice(&p.y_root);
         dst[off::B_STAR_ROOT..off::B_STAR_ROOT + 32].copy_from_slice(&p.b_star_root);
-        w_u32(dst, off::M_ROWS, p.m_rows);
+        w_u32(dst, off::M_ROWS, active_rows);
         w_u32(dst, off::DIM_K, p.dim_k);
         w_u32(dst, off::DIM_N, p.dim_n);
         w_u32(dst, off::CASE_A_LEN, p.case_a_len);
+        if let Some(sh) = shift {
+            let ring_n_u16 = u16::try_from(sh.ring_n).map_err(|_| Dispute58Error::InvalidDimensions)?;
+            let d_feat_u16 = u16::try_from(sh.d_feat).map_err(|_| Dispute58Error::InvalidDimensions)?;
+            let slice_off_u16 =
+                u16::try_from(sh.slice_offset).map_err(|_| Dispute58Error::InvalidDimensions)?;
+            w_u16(dst, off::BSGS_RING_N, ring_n_u16);
+            w_u16(dst, off::BSGS_D_FEAT, d_feat_u16);
+            w_u16(dst, off::BSGS_SLICE_OFFSET, slice_off_u16);
+        }
         let turn_slots = if let Some((row_t, col_j, b_star_val)) = b_star_opening {
             w_u32(dst, off::ROW_T, row_t);
             w_u32(dst, off::COL_J, col_j);
@@ -1895,18 +2061,25 @@ pub mod dispute58 {
             CaseKind::Unselected => unreachable!(),
         };
 
-        let coarse_count = (total_steps as usize).div_ceil(FINE_STEPS);
+        let (coarse_level, coarse_count) = if (total_steps as usize) <= SUPER_CHUNK_STEPS {
+            (0u8, (total_steps as usize).div_ceil(FINE_STEPS))
+        } else {
+            (1u8, (total_steps as usize).div_ceil(SUPER_CHUNK_STEPS))
+        };
         if coarse_count == 0 || coarse_count > MAX_COARSE_CHUNKS {
             return Err(Dispute58Error::InvalidDimensions);
         }
         dst[off::CASE_KIND] = case_kind as u8;
         dst[off::COARSE_COUNT] = coarse_count as u8;
         dst[off::FINE_COUNT] = 0;
+        dst[off::COARSE_LEVEL] = coarse_level;
+        dst[off::SUPER_CHUNK] = 0;
         dst[off::COL_ROOT..off::COL_ROOT + 32].copy_from_slice(&col_root);
         dst[off::KSK_ROW_ROOT..off::KSK_ROW_ROOT + 32].copy_from_slice(&ksk_row_root);
         w_u32(dst, off::TOTAL_STEPS, total_steps);
         w_u32(dst, off::PICKED_CHUNK, 0);
         w_u64(dst, off::TARGET_VAL, target_val);
+        w_u64(dst, off::COARSE_SUMS, 0);
         dst[off::STATUS] = Dispute58Status::WaitingWorkerCoarse as u8;
         w_u64(
             dst,
@@ -1918,7 +2091,8 @@ pub mod dispute58 {
 
     /// Round 3 (`OP_WORKER_POST_COARSE`):
     /// Worker posts `M = COARSE_COUNT` (`1..=64`) literal `u64` cumulative sums `C[1..=M]` (`<= 512 B`).
-    /// `C[0] = 0` is implicit; if `C[M] != TARGET_VAL`, slashes worker immediately (`BoundaryFault`).
+    /// `C[0]` is initialized to `0` by `SELECT_CASE` (or `C_super[s*]` by super-chunk narrowing);
+    /// if `C[M] != TARGET_VAL`, slashes worker immediately (`BoundaryFault`).
     pub fn apply_worker_post_coarse(
         dst: &mut [u8],
         args: &[u8],
@@ -1942,7 +2116,6 @@ pub mod dispute58 {
             }
             i += 1;
         }
-        w_u64(dst, off::COARSE_SUMS, 0);
         dst[off::COARSE_SUMS + 8..off::COARSE_SUMS + 8 + m * 8].copy_from_slice(args);
         let c_last = r_u64(dst, off::COARSE_SUMS + m * 8);
         let target_val = r_u64(dst, off::TARGET_VAL);
@@ -1962,6 +2135,9 @@ pub mod dispute58 {
 
     /// Round 4 (`OP_CHALLENGER_PICK_CHUNK`):
     /// Challenger selects coarse chunk `c_star < COARSE_COUNT` (`args = c_star: u32`, `4 B`).
+    /// When `COARSE_LEVEL == 1` (`total_steps > 2,048`), narrows into super-chunk `c_star` and
+    /// transitions back to `WaitingWorkerCoarse` with `COARSE_LEVEL = 0`; otherwise transitions
+    /// directly to `WaitingWorkerFine`.
     pub fn apply_challenger_pick_chunk(
         dst: &mut [u8],
         args: &[u8],
@@ -1982,7 +2158,32 @@ pub mod dispute58 {
             return Err(Dispute58Error::InvalidChunkIndex);
         }
         let total_steps = r_u32(dst, off::TOTAL_STEPS) as usize;
-        let rem = total_steps.saturating_sub(c_star * FINE_STEPS);
+        if dst[off::COARSE_LEVEL] == 1 {
+            let win_lo = c_star * SUPER_CHUNK_STEPS;
+            let rem = total_steps.saturating_sub(win_lo);
+            let win_steps = if rem > SUPER_CHUNK_STEPS { SUPER_CHUNK_STEPS } else { rem };
+            let next_coarse = win_steps.div_ceil(FINE_STEPS);
+            if next_coarse == 0 || next_coarse > MAX_COARSE_CHUNKS {
+                return Err(Dispute58Error::InvalidDimensions);
+            }
+            let c_lo = r_u64(dst, off::COARSE_SUMS + c_star * 8);
+            let c_hi = r_u64(dst, off::COARSE_SUMS + (c_star + 1) * 8);
+            w_u64(dst, off::COARSE_SUMS, c_lo);
+            w_u64(dst, off::TARGET_VAL, c_hi);
+            dst[off::COARSE_LEVEL] = 0;
+            dst[off::SUPER_CHUNK] = c_star as u8;
+            dst[off::COARSE_COUNT] = next_coarse as u8;
+            w_u32(dst, off::PICKED_CHUNK, 0);
+            dst[off::STATUS] = Dispute58Status::WaitingWorkerCoarse as u8;
+            w_u64(
+                dst,
+                off::DEADLINE_SLOT,
+                now_slot.saturating_add(WORKER_ROUND_TIMEOUT_SLOTS),
+            );
+            return Ok(());
+        }
+        let global_chunk = (dst[off::SUPER_CHUNK] as usize) * MAX_COARSE_CHUNKS + c_star;
+        let rem = total_steps.saturating_sub(global_chunk * FINE_STEPS);
         let fine_count = if rem > FINE_STEPS { FINE_STEPS } else { rem };
         if fine_count == 0 {
             return Err(Dispute58Error::InvalidDimensions);
@@ -2071,7 +2272,7 @@ pub mod dispute58 {
         if s_local >= fine_count {
             return Err(Dispute58Error::InvalidDimensions);
         }
-        let c_star = r_u32(dst, off::PICKED_CHUNK) as usize;
+        let c_star = global_picked_chunk(dst);
         let s = c_star * FINE_STEPS + s_local;
         let a_s = r_u64(dst, off::FINE_SUMS + s_local * 8);
         let b_s = r_u64(dst, off::FINE_SUMS + (s_local + 1) * 8);
@@ -2130,15 +2331,16 @@ pub mod dispute58 {
 
     /// Round 6a (`OP_RESOLVE_CASE_A_STEP` — `938 B` ix / `1,142 B` plain / `1,186 B` w/ prio at `Standard128`!):
     /// `args = s_local(1) || h_packed(116) || k_packed(116) || h_path(d_h*32) || k_path(d_k*32)`.
-    /// Reads `a_s = F[s_local]` and `b_s = F[s_local + 1]` directly from `Dispute58State` and verifies
-    /// `k_packed` against pinned per-row `KSK_ROW_ROOT[row_t]`!
+    /// Reads `a_s = F[s_local]`, `b_s = F[s_local + 1]`, and optional BSGS [`CaseASubringShift`]
+    /// directly from `Dispute58State` and delegates to [`apply_resolve_case_a_step_shifted`].
     pub fn apply_resolve_case_a_step(
         h: Hashv,
         dst: &mut [u8],
         args: &[u8],
         now_slot: u64,
     ) -> Result<(), Dispute58Error> {
-        apply_resolve_case_a_step_shifted(h, dst, args, None, now_slot)
+        let shift = read_case_a_shift(dst)?;
+        apply_resolve_case_a_step_shifted(h, dst, args, shift, now_slot)
     }
 
     /// Shift-aware Round 6a (`OP_RESOLVE_CASE_A_STEP`) supporting single-root (`H'_0`) subring
@@ -2172,7 +2374,7 @@ pub mod dispute58 {
         if s_local >= fine_count {
             return Err(Dispute58Error::InvalidDimensions);
         }
-        let c_star = r_u32(dst, off::PICKED_CHUNK) as usize;
+        let c_star = global_picked_chunk(dst);
         let s = c_star * FINE_STEPS + s_local;
         let a_s = r_u64(dst, off::FINE_SUMS + s_local * 8);
         let b_s = r_u64(dst, off::FINE_SUMS + (s_local + 1) * 8);
@@ -2186,6 +2388,7 @@ pub mod dispute58 {
             None => (s, false),
             Some(sh) => {
                 if sh.ring_n == 0
+                    || sh.ring_n > 32_768
                     || sh.d_feat == 0
                     || sh.d_feat % SUB_CHUNK != 0
                     || sh.ring_n % sh.d_feat != 0
@@ -2610,6 +2813,18 @@ pub mod dispute58 {
 
         /// Compute full cumulative prefix sums `P[0..=L]` (`P[0] = 0`) and coarse sums `C[1..=M]` (`FINE_STEPS = 32`).
         pub fn build_prefix_coarse_q58(dots: &[u64]) -> (Vec<u64>, Vec<u64>) {
+            build_prefix_coarse_window_q58(dots, 0, 0)
+        }
+
+        /// Compute full cumulative prefix sums `P[0..=L]` and the active coarse-round sums `C[1..=M]`
+        /// for `(coarse_level, super_chunk)` (`coarse_level = 1` emits super-coarse sums at stride
+        /// `SUPER_CHUNK_STEPS = 2,048`; `coarse_level = 0` emits `FINE_STEPS = 32` sums inside
+        /// super-chunk `super_chunk`).
+        pub fn build_prefix_coarse_window_q58(
+            dots: &[u64],
+            coarse_level: u8,
+            super_chunk: u8,
+        ) -> (Vec<u64>, Vec<u64>) {
             let mut prefix = Vec::with_capacity(dots.len() + 1);
             prefix.push(0u64);
             let mut running = 0u64;
@@ -2617,12 +2832,20 @@ pub mod dispute58 {
                 running = addq58(running, d);
                 prefix.push(running);
             }
-            let m = dots.len().div_ceil(FINE_STEPS);
-            let mut coarse = Vec::with_capacity(m);
-            for c in 0..m {
-                let end = ((c + 1) * FINE_STEPS).min(dots.len());
-                coarse.push(prefix[end]);
-            }
+            let coarse = if coarse_level == 1 {
+                let m = dots.len().div_ceil(SUPER_CHUNK_STEPS);
+                (0..m)
+                    .map(|c| prefix[((c + 1) * SUPER_CHUNK_STEPS).min(dots.len())])
+                    .collect()
+            } else {
+                let win_lo = (super_chunk as usize) * SUPER_CHUNK_STEPS;
+                let win_hi = (win_lo + SUPER_CHUNK_STEPS).min(dots.len());
+                let win_steps = win_hi.saturating_sub(win_lo);
+                let m = win_steps.div_ceil(FINE_STEPS);
+                (0..m)
+                    .map(|c| prefix[(win_lo + (c + 1) * FINE_STEPS).min(win_hi)])
+                    .collect()
+            };
             (prefix, coarse)
         }
 
@@ -4343,6 +4566,58 @@ pub mod dispute58 {
                         "honest worker must not be slashed at t_abs={t_abs}, step={target_step}, negated={want_negated}"
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn packed_m_rows_rejects_ring_n_above_32768() {
+            // 32768 (log2_n = 15) is the largest power-of-two ring_n fitting in u16 BSGS_RING_N.
+            let max_shift = CaseASubringShift {
+                ring_n: 32_768,
+                d_feat: 32,
+                slice_offset: 0,
+            };
+            let ok_wire = encode_packed_m_rows(4, Some(max_shift)).expect("ring_n=32768 must pack");
+            assert_eq!(decode_packed_m_rows(ok_wire), Ok((4, Some(max_shift))));
+
+            // ring_n = 65536 (log2_n = 16) would truncate to 0 in u16 BSGS_RING_N and MUST be refused.
+            let too_big = CaseASubringShift {
+                ring_n: 65_536,
+                d_feat: 32,
+                slice_offset: 0,
+            };
+            assert_eq!(encode_packed_m_rows(4, Some(too_big)), None);
+
+            // Raw wire m_rows with log2_n = 16 (and 17..=31) MUST fail decode_packed_m_rows and validate_open_params.
+            for log2_n in 16u32..=31 {
+                let raw_bad = 4u32 | (2u32 << 21) | (log2_n << 27);
+                assert_eq!(
+                    decode_packed_m_rows(raw_bad),
+                    Err(Dispute58Error::InvalidDimensions),
+                    "log2_n={log2_n} (ring_n > 32768) must be rejected at decode"
+                );
+                let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+                let params = OpenDisputeParams {
+                    bump: 250,
+                    scale_mode: ScaleMode::ColMaxNorm7Int,
+                    scale_shift_s: 0,
+                    receipt_digest: [0x11; 32],
+                    worker: [0x22; 32],
+                    challenger: [0x33; 32],
+                    source_record: [0u8; 32],
+                    w_matrix_root: [0x44; 32],
+                    h_matrix_root: [0x55; 32],
+                    query_root: [0x66; 32],
+                    ksk_root: [0x77; 32],
+                    y_root: [0x88; 32],
+                    b_star_root: [0x99; 32],
+                    m_rows: raw_bad,
+                    dim_k: 128,
+                    dim_n: 128,
+                    case_a_len: 65_536,
+                };
+                assert_eq!(validate_open_params(&params), Err(Dispute58Error::InvalidDimensions));
+                assert_eq!(init_dispute_state(&mut st, &params, None, 100), Err(Dispute58Error::InvalidDimensions));
             }
         }
     }

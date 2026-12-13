@@ -454,14 +454,14 @@ mod tests {
         SignedCall, SignedDischarge, TAB_SETTLE_BIT, TabOp, TabParams, ThirdPartyCaveat, link_message,
         table_digest,
     };
-    use dsig_binfield::zk_ligero::BinZkProfile;
+    use dsig_binfield::BinZkProfile;
     use dsig_field::rng::SplitMix64;
     use dsig_slab::Layout;
-    use dsig_slab::twist::{params as twist_params, prove_umem_turn, verify_umem_turn, zk_segments};
+    use dsig_slab::twist::{params as twist_params, prove_umem_turn, segments, verify_umem_turn};
     use dsig_slab::zk::ZkPcsMode;
     use dsig_twist::{
-        Init, Op as TwistOp, TwistWitness, UmemRoot, commit_umem_basefold, open_umem_basefold,
-        verify_umem_basefold,
+        Init, Op as TwistOp, TwistWitness, UmemRoot, commit_umem_uniform, open_umem_uniform,
+        verify_umem_uniform,
     };
 
     #[derive(Clone, Copy)]
@@ -662,9 +662,9 @@ mod tests {
         const PAYEE: PrincipalId = 3;
         const TAB_BUSHEL: u64 = 1;
 
-        // ---- Step 1: Turn 1 (`UmemTwistZk` on `ZkSlab`) executes & suspends at `R_1` ----
+        // ---- Step 1: Turn 1 (`UmemTwistCo` on `ZkSlab` `Uniform`) executes & suspends at `R_1` ----
         let tp = twist_params(5, 10).unwrap();
-        let seg_names: Vec<(String, usize)> = zk_segments(&tp).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
+        let seg_names: Vec<(String, usize)> = segments(&tp).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
         let seg_specs: Vec<(&str, usize)> = seg_names.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         let layout = Layout::new(&seg_specs).unwrap();
         let mut rng = XofRng::from_seed([0x61; 32]);
@@ -674,8 +674,8 @@ mod tests {
             .map(|j| if j < 8 { TwistOp::Write(j as u32, 100 + j as u64) } else { TwistOp::Read((j % 32) as u32) })
             .collect();
         let (w1, mem1) = TwistWitness::execute_ops(&tp, &Init::Image(mem0.clone()), &ops1).unwrap();
-        let (r0, st0) = commit_umem_basefold(tp.log_k, mem0, BinZkProfile::Everyday80, &mut rng).unwrap();
-        let (r1, st1) = commit_umem_basefold(tp.log_k, mem1.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
+        let (r0, st0) = commit_umem_uniform(tp.log_k, mem0, BinZkProfile::Everyday80, &mut rng).unwrap();
+        let (r1, st1) = commit_umem_uniform(tp.log_k, mem1.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
         let turn1 = prove_umem_turn(
             &layout,
             "ram",
@@ -685,11 +685,11 @@ mod tests {
             &st0,
             &st1,
             BinZkProfile::Everyday80,
-            ZkPcsMode::Ligero,
+            ZkPcsMode::Uniform,
             &mut rng,
         )
         .unwrap();
-        verify_umem_turn(&layout, "ram", &tp, 0, &turn1, BinZkProfile::Everyday80, ZkPcsMode::Ligero).unwrap();
+        verify_umem_turn(&layout, "ram", &tp, 0, &turn1, BinZkProfile::Everyday80, ZkPcsMode::Uniform).unwrap();
         let suspended_boundary = turn1.boundary;
         assert_eq!(suspended_boundary, UmemBoundary { init_root: r0, final_root: r1 });
 
@@ -901,7 +901,7 @@ mod tests {
             })
             .collect();
         let (w2, mem2) = TwistWitness::execute_ops(&tp, &Init::Image(mem1), &ops2).unwrap();
-        let (r2, st2) = commit_umem_basefold(tp.log_k, mem2, BinZkProfile::Everyday80, &mut rng).unwrap();
+        let (r2, st2) = commit_umem_uniform(tp.log_k, mem2, BinZkProfile::Everyday80, &mut rng).unwrap();
         let turn2 = prove_umem_turn(
             &layout,
             "ram",
@@ -911,22 +911,22 @@ mod tests {
             &st1,
             &st2,
             BinZkProfile::Everyday80,
-            ZkPcsMode::Ligero,
+            ZkPcsMode::Uniform,
             &mut rng,
         )
         .unwrap();
         assert_eq!(turn1.boundary.final_root, turn2.boundary.init_root);
-        verify_umem_turn(&layout, "ram", &tp, 1, &turn2, BinZkProfile::Everyday80, ZkPcsMode::Ligero).unwrap();
+        verify_umem_turn(&layout, "ram", &tp, 1, &turn2, BinZkProfile::Everyday80, ZkPcsMode::Uniform).unwrap();
 
         // Discharge every boundary root ONCE (`r1` opens both Turn 1's `final_claim` and Turn 2's `init_claim`).
-        let c0 = vec![turn1.twist.init_claim.unwrap()];
-        let c1 = vec![turn1.twist.final_claim, turn2.twist.init_claim.unwrap()];
-        let c2 = vec![turn2.twist.final_claim];
-        let op0 = open_umem_basefold(st0, &c0, &mut dsig_binfield::BinTranscript::new(b"b0")).unwrap();
-        let op1 = open_umem_basefold(st1, &c1, &mut dsig_binfield::BinTranscript::new(b"b1")).unwrap();
-        let op2 = open_umem_basefold(st2, &c2, &mut dsig_binfield::BinTranscript::new(b"b2")).unwrap();
-        verify_umem_basefold(tp.log_k, r0, &c0, &op0, BinZkProfile::Everyday80, &mut dsig_binfield::BinTranscript::new(b"b0")).unwrap();
-        verify_umem_basefold(tp.log_k, r1, &c1, &op1, BinZkProfile::Everyday80, &mut dsig_binfield::BinTranscript::new(b"b1")).unwrap();
-        verify_umem_basefold(tp.log_k, r2, &c2, &op2, BinZkProfile::Everyday80, &mut dsig_binfield::BinTranscript::new(b"b2")).unwrap();
+        let c0 = vec![turn1.twist.init_claim.clone().unwrap()];
+        let c1 = vec![turn1.twist.final_claim.clone(), turn2.twist.init_claim.clone().unwrap()];
+        let c2 = vec![turn2.twist.final_claim.clone()];
+        let op0 = open_umem_uniform(st0, &c0, &mut dsig_binfield::BinTranscript::new(b"b0")).unwrap();
+        let op1 = open_umem_uniform(st1, &c1, &mut dsig_binfield::BinTranscript::new(b"b1")).unwrap();
+        let op2 = open_umem_uniform(st2, &c2, &mut dsig_binfield::BinTranscript::new(b"b2")).unwrap();
+        verify_umem_uniform(tp.log_k, r0, &c0, &op0, BinZkProfile::Everyday80, &mut dsig_binfield::BinTranscript::new(b"b0")).unwrap();
+        verify_umem_uniform(tp.log_k, r1, &c1, &op1, BinZkProfile::Everyday80, &mut dsig_binfield::BinTranscript::new(b"b1")).unwrap();
+        verify_umem_uniform(tp.log_k, r2, &c2, &op2, BinZkProfile::Everyday80, &mut dsig_binfield::BinTranscript::new(b"b2")).unwrap();
     }
 }

@@ -1,32 +1,10 @@
 //! Optional Vulkan compute acceleration for `dsig-slab` (`--features vulkan`).
 //!
-//! Wires two bit-exact `dsig-vulkan` GPU kernel verticals into `dsig-slab` without changing CPU-only
-//! builds or platforms without Vulkan:
-//!
-//! * **32-invocation subgroup-bitsliced `GF(2^64)`/`GF(2^320)` `SumCATS` + `Chimera` sumcheck**
-//!   ([`dense_sumcheck_gpu`], [`bit_sumcheck_gpu`], and scoped dispatch inside
-//!   `WordStreamOracle` / `BatchOracle` via [`with_vulkan_device`]);
-//! * **`VK_KHR_cooperative_matrix` (`16x16x16` `INT8 -> INT32`) LSB-parity `ZK-Ligero(GF2^64)`
-//!   encoding & Frigo–shelat bit contraction** ([`commit_zk_trace_gpu`] and scoped dispatch inside
-//!   `ZkSlabProver::commit_with_mode` when `has_coopmat_int8` is advertised).
-//!
-//! Two ways to select the GPU:
-//!
-//! * **Automatic (default on `vulkan` builds).** With no scope attached, every prover built on
-//!   `ZkSlabProver` (`prove_slab_circuit`, `prove_slab_circuit_batch`, and their callers) sends a
-//!   dense sumcheck or `ZK-Ligero` commitment of at least [`AUTO_GPU_MIN_ROWS`] table words to a
-//!   Vulkan device opened once per thread and cached. When the loader, a device, or the required
-//!   device feature is missing, or the policy is [`GpuPolicy::Off`], the CPU path runs. A Vulkan
-//!   error during an automatically dispatched operation also falls back to the CPU: a dense
-//!   sumcheck replays its bound challenges on the retained host tables, and a `ZK-Ligero`
-//!   commitment encodes the affected rows with `zk_ligero::encode_ligero_rows_cpu`. Both backends
-//!   compute the same field elements, so proof bytes do not depend on which one ran.
-//! * **Explicit scope.** [`with_vulkan_device`] attaches a caller-owned device, applies to every
-//!   table above the Chimera tail threshold, and has no CPU fallback: Vulkan errors inside the
-//!   scope panic.
-//!
-//! The automatic policy is set with [`set_gpu_policy`], or by the environment variable
-//! `DSIG_SLAB_GPU` (`off`, `0`, `false`, `cpu` disable it) when no policy has been set.
+//! Wires the bit-exact `dsig-vulkan` 32-invocation subgroup-bitsliced `GF(2^64)`/`GF(2^320)`
+//! `SumCATS` + `Chimera` sumcheck vertical ([`dense_sumcheck_gpu`], [`bit_sumcheck_gpu`]) AND the
+//! Phase-F 48-byte `BinPcs` / `PrefixBinPcs` / `UniformPlan` (`ZKU1`) VRAM-resident GPU prover
+//! ([`GpuBinPcsAccelerator`], [`with_vulkan_device`], [`try_with_vulkan_device`]) into `dsig-slab`
+//! without changing CPU-only builds or platforms without Vulkan.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -34,11 +12,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use dsig_binfield::BinExt;
-use dsig_binfield::zk_ligero::{
-    self, ZkLigeroError, ZkTraceCommitment, ZkTraceParams, ZkTraceState,
+pub use dsig_vulkan;
+pub use dsig_vulkan::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
+pub use dsig_vulkan::pointer_link::{
+    GpuPointerLinkRowSumcheck, MAX_POINTER_LINK_CHUNKS, POINTER_LINK_ROW_CPU_TAIL,
+    PointerLinkRowStats,
 };
-use dsig_field::rng::XofRng;
-use dsig_vulkan::Device;
+pub use dsig_vulkan::{Device, VulkanError};
 use dsig_vulkan::sumcheck::{
     CHIMERA_CPU_TAIL_ELEMS, GpuBitSumcheck, GpuDenseSumcheck, SumcheckStats,
 };
@@ -47,18 +27,11 @@ use dsig_vulkan::sumcheck::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GpuSlabError {
     Vulkan(dsig_vulkan::Error),
-    Ligero(ZkLigeroError),
 }
 
 impl From<dsig_vulkan::Error> for GpuSlabError {
     fn from(e: dsig_vulkan::Error) -> Self {
         Self::Vulkan(e)
-    }
-}
-
-impl From<ZkLigeroError> for GpuSlabError {
-    fn from(e: ZkLigeroError) -> Self {
-        Self::Ligero(e)
     }
 }
 
@@ -68,11 +41,28 @@ pub struct GpuScopeStats {
     pub dense_sessions_started: usize,
     pub dense_gpu_rounds: usize,
     pub dense_gpu_kernel_ms: f64,
-    pub ligero_wmma_commits: usize,
-    pub ligero_wmma_kernel_ms: f64,
+    pub binpcs_commits: usize,
+    pub binpcs_opens: usize,
+    pub prefix_commits: usize,
+    pub prefix_opens: usize,
+    pub binpcs_gpu_kernel_ms: f64,
+    pub pow_grinds: usize,
+    pub pow_gpu_kernel_ms: f64,
+    pub gf64_rank_calls: usize,
+    pub gf64_rank_gpu_kernel_ms: f64,
+    pub pointer_link_batch_sessions: usize,
+    pub pointer_link_row_sessions: usize,
+    pub pointer_link_row_gpu_rounds: usize,
+    pub pointer_link_row_gpu_kernel_ms: f64,
     /// Automatically dispatched operations that hit a Vulkan error and finished on the CPU.
     pub cpu_fallbacks: usize,
 }
+
+/// Minimum element count for dispatching `PointerLinkCo` claim-batch / index sumchecks onto GPU.
+pub const POINTER_LINK_BATCH_MIN_ELEMS: usize = 1 << 15;
+
+/// Minimum row count for dispatching `PointerLinkCo` Gruen row sumchecks onto GPU.
+pub const POINTER_LINK_ROW_MIN_ROWS: usize = 1 << 12;
 
 /// Table size, in 64-bit words, from which automatic dispatch prefers the GPU.
 pub const AUTO_GPU_MIN_ROWS: usize = 1 << 14;
@@ -129,8 +119,6 @@ thread_local! {
     static AUTO_GPU: RefCell<AutoState> = RefCell::new(AutoState::default());
 }
 
-/// The calling thread's cached device, opened on first use. `None` when the policy is
-/// [`GpuPolicy::Off`], no Vulkan device can be opened, or the device lacks 32-wide subgroups.
 fn auto_device() -> Option<Rc<Device>> {
     if gpu_policy() == GpuPolicy::Off {
         return None;
@@ -155,7 +143,6 @@ pub fn auto_gpu_stats() -> GpuScopeStats {
     AUTO_GPU.with(|slot| slot.borrow().stats)
 }
 
-/// Record into the attached scope if there is one, else into the thread's automatic telemetry.
 fn record(f: impl FnOnce(&mut GpuScopeStats)) {
     let f = ACTIVE_GPU.with(|slot| match slot.borrow_mut().as_mut() {
         Some(s) => {
@@ -169,11 +156,9 @@ fn record(f: impl FnOnce(&mut GpuScopeStats)) {
     }
 }
 
-/// The backend for an operation on `rows` table words.
 struct Backend {
     dev: Rc<Device>,
     tail_threshold: usize,
-    /// Selected automatically, so Vulkan errors fall back to the CPU instead of panicking.
     auto: bool,
 }
 
@@ -205,10 +190,20 @@ thread_local! {
 }
 
 /// Execute `f` with `dev` attached as the thread-local Vulkan backend for `dsig-slab`'s dense
-/// sumcheck oracles (`WordStreamOracle`, `BatchOracle`) and `ZK-Ligero(GF2^64)` commitments.
-/// Returns `(result, stats)` describing all GPU work executed inside the scope.
+/// sumcheck oracles AND `dsig-binfield`'s `BinPcs` / `PrefixBinPcs` / `UniformPlan` (`ZKU1`)
+/// commitments and openings. Returns `(result, stats)` describing all GPU work executed inside
+/// the scope (zero silent CPU fallback).
 pub fn with_vulkan_device<R>(dev: Rc<Device>, f: impl FnOnce() -> R) -> (R, GpuScopeStats) {
     with_vulkan_device_threshold(dev, CHIMERA_CPU_TAIL_ELEMS, f)
+}
+
+/// Fallible variant of [`with_vulkan_device`]: returns a typed [`GpuSlabError`] if `dev` lacks
+/// required subgroup-32 compute support instead of panicking (zero silent CPU fallback).
+pub fn try_with_vulkan_device<R>(
+    dev: Rc<Device>,
+    f: impl FnOnce() -> R,
+) -> Result<(R, GpuScopeStats), GpuSlabError> {
+    try_with_vulkan_device_threshold(dev, CHIMERA_CPU_TAIL_ELEMS, f)
 }
 
 /// Variant of [`with_vulkan_device`] with an explicit Chimera GPU-to-CPU handoff threshold
@@ -218,6 +213,17 @@ pub fn with_vulkan_device_threshold<R>(
     tail_threshold: usize,
     f: impl FnOnce() -> R,
 ) -> (R, GpuScopeStats) {
+    try_with_vulkan_device_threshold(dev, tail_threshold, f)
+        .expect("Vulkan device inside with_vulkan_device must support subgroup size 32")
+}
+
+/// Fallible variant of [`with_vulkan_device_threshold`].
+pub fn try_with_vulkan_device_threshold<R>(
+    dev: Rc<Device>,
+    tail_threshold: usize,
+    f: impl FnOnce() -> R,
+) -> Result<(R, GpuScopeStats), GpuSlabError> {
+    let accel = Rc::new(GpuBinPcsAccelerator::new(dev.clone())?);
     struct Guard {
         prev: Option<ScopeEntry>,
     }
@@ -237,14 +243,26 @@ pub fn with_vulkan_device_threshold<R>(
         })
     });
     let _guard = Guard { prev };
-    let out = f();
-    let stats = ACTIVE_GPU.with(|slot| slot.borrow().as_ref().map_or_default(|s| s.stats));
-    (out, stats)
+    let out = dsig_field::duplex::with_pow_accelerator(accel.clone(), || {
+        dsig_binfield::pcs::with_binpcs_accelerator(accel.clone(), || {
+            dsig_binfield::pcs::prefix::with_prefix_accelerator(accel.clone(), f)
+        })
+    });
+    let mut stats = ACTIVE_GPU.with(|slot| slot.borrow().as_ref().map_or_default(|s| s.stats));
+    let pcs_stats = accel.stats();
+    stats.binpcs_commits = pcs_stats.commits;
+    stats.binpcs_opens = pcs_stats.opens;
+    stats.prefix_commits = pcs_stats.prefix_commits;
+    stats.prefix_opens = pcs_stats.prefix_opens;
+    stats.binpcs_gpu_kernel_ms = pcs_stats.gpu_kernel_ms;
+    stats.pow_grinds = pcs_stats.pow_grinds;
+    stats.pow_gpu_kernel_ms = pcs_stats.pow_gpu_kernel_ms;
+    stats.gf64_rank_calls = pcs_stats.gf64_rank_calls;
+    stats.gf64_rank_gpu_kernel_ms = pcs_stats.gf64_rank_gpu_kernel_ms;
+    Ok((out, stats))
 }
 
-/// Start a GPU dense sumcheck session for `(w, m)` if a backend applies. The flag is `true` when
-/// the backend was selected automatically, in which case the caller keeps `(w, m)` to finish on the
-/// CPU after a Vulkan error.
+/// Start a GPU dense sumcheck session for `(w, m)` if a backend applies.
 pub(crate) fn maybe_start_dense_gpu(
     w: &[BinExt],
     m: &[BinExt],
@@ -253,7 +271,7 @@ pub(crate) fn maybe_start_dense_gpu(
     if w.len() <= tail_threshold {
         return None;
     }
-    let session = match GpuDenseSumcheck::start_with_threshold(dev, w, m, tail_threshold) {
+    let session = match GpuDenseSumcheck::start_c02_with_threshold(dev, w, m, tail_threshold) {
         Ok(session) => session,
         Err(_) if auto => {
             record_cpu_fallback();
@@ -272,43 +290,80 @@ pub(crate) fn record_dense_session_stats(session_stats: SumcheckStats) {
     });
 }
 
-pub(crate) fn maybe_commit_trace_gpu(
-    params: &ZkTraceParams,
-    data_words: &[u64],
-    blind_words: &[u64],
-    mask_bank: &[BinExt],
-    rng: &mut XofRng,
-) -> Option<Result<(ZkTraceCommitment, ZkTraceState), ZkLigeroError>> {
-    let Backend { dev, auto, .. } = backend_for(data_words.len()).filter(|b| b.dev.info().has_coopmat_int8)?;
-    let mut kernel_ms = 0.0;
-    let mut fell_back = false;
-    let res = zk_ligero::commit_trace_with_encoder(params, data_words, blind_words, mask_bank, rng, |rows, d| {
-        match dev.ligero_encode_rows_wmma(rows, d) {
-            Ok(encoded) => {
-                kernel_ms += dev.last_kernel_ms().unwrap_or(0.0);
-                Ok(encoded)
-            }
-            Err(_) if auto => {
-                fell_back = true;
-                Ok(zk_ligero::encode_ligero_rows_cpu(rows, d))
-            }
-            Err(e) => Err(GpuSlabError::Vulkan(e)),
-        }
-    });
-    match res {
-        Ok(pair) => {
-            record(|s| {
-                s.ligero_wmma_commits += 1;
-                s.ligero_wmma_kernel_ms += kernel_ms;
-                s.cpu_fallbacks += usize::from(fell_back);
-            });
-            Some(Ok(pair))
-        }
-        Err(GpuSlabError::Ligero(e)) => Some(Err(e)),
-        Err(GpuSlabError::Vulkan(e)) => {
-            panic!("Vulkan WMMA ZK-Ligero commit failed inside with_vulkan_device scope: {e}")
-        }
+/// Start a fused round-0 GPU dense sumcheck session for `PointerLinkCo` claim batches / index sumcheck.
+pub(crate) fn maybe_start_pointer_link_batch_gpu(
+    w: &[BinExt],
+    m: &[BinExt],
+) -> Option<(GpuDenseSumcheck<Rc<Device>>, bool)> {
+    if w.len() < POINTER_LINK_BATCH_MIN_ELEMS {
+        return None;
     }
+    let Backend { dev, tail_threshold, auto } = backend_for(w.len())?;
+    let eff_tail = tail_threshold.max(2048);
+    if w.len() <= eff_tail {
+        return None;
+    }
+    let session = match GpuDenseSumcheck::start_fused_round0_with_threshold(dev, w, m, eff_tail) {
+        Ok(session) => session,
+        Err(_) if auto => {
+            record_cpu_fallback();
+            return None;
+        }
+        Err(e) => panic!(
+            "Vulkan PointerLinkCo batch sumcheck start failed inside with_vulkan_device scope: {e}"
+        ),
+    };
+    record(|s| {
+        s.dense_sessions_started += 1;
+        s.pointer_link_batch_sessions += 1;
+    });
+    Some((session, auto))
+}
+
+/// Start a GPU `PointerLinkCo` Gruen row-sumcheck session (fusing upload + round 0 eval).
+pub(crate) fn maybe_start_pointer_link_row_gpu(
+    v_scaled: &[BinExt],
+    chunks: &[Vec<BinExt>],
+    mirrors: &[Vec<BinExt>],
+    en: Option<&[BinExt]>,
+    tau_rest_round0: &[BinExt],
+) -> Option<(GpuPointerLinkRowSumcheck<Rc<Device>>, bool)> {
+    let rows = v_scaled.len();
+    if rows < POINTER_LINK_ROW_MIN_ROWS || chunks.is_empty() || chunks.len() > MAX_POINTER_LINK_CHUNKS {
+        return None;
+    }
+    let Backend { dev, tail_threshold, auto } = backend_for(rows)?;
+    let eff_tail = tail_threshold.max(POINTER_LINK_ROW_CPU_TAIL);
+    if rows <= eff_tail {
+        return None;
+    }
+    let session = match GpuPointerLinkRowSumcheck::start_with_threshold(
+        dev,
+        v_scaled,
+        chunks,
+        mirrors,
+        en,
+        tau_rest_round0,
+        eff_tail,
+    ) {
+        Ok(session) => session,
+        Err(_) if auto => {
+            record_cpu_fallback();
+            return None;
+        }
+        Err(e) => panic!(
+            "Vulkan PointerLinkCo row sumcheck start failed inside with_vulkan_device scope: {e}"
+        ),
+    };
+    record(|s| s.pointer_link_row_sessions += 1);
+    Some((session, auto))
+}
+
+pub(crate) fn record_pointer_link_row_stats(session_stats: PointerLinkRowStats) {
+    record(|s| {
+        s.pointer_link_row_gpu_rounds += session_stats.gpu_rounds;
+        s.pointer_link_row_gpu_kernel_ms += session_stats.gpu_kernel_ms;
+    });
 }
 
 /// Start a GPU-resident `Chimera` dense product sumcheck session directly on `dev`.
@@ -327,131 +382,4 @@ pub fn bit_sumcheck_gpu<'a>(
     m_bits: &[u64],
 ) -> Result<GpuBitSumcheck<&'a Device>, dsig_vulkan::Error> {
     dev.start_bit_sumcheck(w, m_bits)
-}
-
-/// Commit a `ZkTraceBitPcs` (`ZK-Ligero(GF2^64)`) using `VK_KHR_cooperative_matrix` WMMA row
-/// encoding on `dev`, producing a commitment bit-identical to `zk_ligero::commit_trace`.
-pub fn commit_zk_trace_gpu(
-    dev: &Device,
-    params: &ZkTraceParams,
-    data_words: &[u64],
-    blind_words: &[u64],
-    mask_bank: &[BinExt],
-    rng: &mut XofRng,
-) -> Result<(ZkTraceCommitment, ZkTraceState), GpuSlabError> {
-    zk_ligero::commit_trace_with_encoder(params, data_words, blind_words, mask_bank, rng, |rows, d| {
-        dev.ligero_encode_rows_wmma(rows, d).map_err(GpuSlabError::Vulkan)
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::layout::Layout;
-    use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkProved, ZkSlabProver};
-    use dsig_binfield::BinTranscript;
-    use dsig_binfield::poly::mle_eval_bits;
-    use dsig_binfield::zk_sumcheck::Char2Mask;
-
-    struct DummyCo;
-    impl ZkCoProver for DummyCo {
-        type Proof = ();
-        type Error = core::convert::Infallible;
-        fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
-            Vec::new()
-        }
-        fn prove_zk(
-            &self,
-            table: &ZkBits<'_>,
-            _masks: &[Char2Mask],
-            _rng: &mut XofRng,
-            t: &mut BinTranscript,
-        ) -> Result<ZkProved<Self::Proof>, Self::Error> {
-            let z = t.challenge_exts(table.table_vars());
-            let half = table.layout.words();
-            let mut words = vec![0u64; 2 * half];
-            words[..table.data_words.len()].copy_from_slice(table.data_words);
-            words[half..half + table.blind_prefix.len()].copy_from_slice(table.blind_prefix);
-            let val = mle_eval_bits(&words, &z);
-            Ok(((), vec![ZkClaim { point: z, value: val, blind: Blinding::Table }], Vec::new()))
-        }
-    }
-
-    #[test]
-    fn gpu_scoped_zk_slab_opening_is_byte_identical_to_cpu() {
-        let Ok(dev) = Device::open() else {
-            eprintln!("skipped: no Vulkan device");
-            return;
-        };
-        if !dev.info().has_subgroup_size_control_32 {
-            eprintln!("skipped: GPU lacks subgroup size 32 control");
-            return;
-        }
-        let dev = Rc::new(dev);
-        // 2^12 words = 2^18 bits -> BatchOracle dense phase has 2^13 = 8,192 BinExt elements!
-        let layout = Layout::new(&[("main", 18)]).unwrap();
-        let mut rng_data = XofRng::from_seed([0xA7; 32]);
-        let data: Vec<u64> = (0..layout.words()).map(|_| rng_data.next_u64()).collect();
-        let shapes = vec![vec![]];
-
-        // CPU reference proof.
-        let mut t_cpu = BinTranscript::new(b"dsig-slab/gpu-parity");
-        let mut rng_cpu = XofRng::from_seed([0x33; 32]);
-        let mut prover_cpu = ZkSlabProver::commit(layout.clone(), &data, &shapes, b"stmt", &mut rng_cpu, &mut t_cpu).unwrap();
-        prover_cpu.run(&DummyCo, &mut rng_cpu, &mut t_cpu).unwrap();
-        let opening_cpu = prover_cpu.open(&mut t_cpu).unwrap();
-        let bytes_cpu = opening_cpu.to_bytes();
-
-        // GPU proof inside with_vulkan_device scope.
-        let ((opening_gpu, root_gpu), scope_stats) = with_vulkan_device(dev.clone(), || {
-            let mut t_gpu = BinTranscript::new(b"dsig-slab/gpu-parity");
-            let mut rng_gpu = XofRng::from_seed([0x33; 32]);
-            let mut prover_gpu = ZkSlabProver::commit(layout.clone(), &data, &shapes, b"stmt", &mut rng_gpu, &mut t_gpu).unwrap();
-            let root = prover_gpu.commitment_root();
-            prover_gpu.run(&DummyCo, &mut rng_gpu, &mut t_gpu).unwrap();
-            (prover_gpu.open(&mut t_gpu).unwrap(), root)
-        });
-        assert_eq!(root_gpu, opening_cpu.commitment_root(), "GPU commitment root != CPU");
-        assert_eq!(opening_gpu.to_bytes(), bytes_cpu, "GPU ZkOpening bytes != CPU");
-        assert!(scope_stats.dense_sessions_started >= 1, "expected Chimera GPU dense session to run");
-        assert!(scope_stats.dense_gpu_rounds >= 3, "expected >= 3 GPU Chimera sumcheck rounds, got {:?}", scope_stats);
-        if dev.info().has_coopmat_int8 {
-            assert_eq!(scope_stats.ligero_wmma_commits, 1, "expected WMMA ZK-Ligero commit to run");
-        }
-    }
-
-    /// With no scope attached, a table of [`AUTO_GPU_MIN_ROWS`] words is proved on the thread's
-    /// cached device, and the opening is the one the CPU produces under [`GpuPolicy::Off`].
-    #[test]
-    fn auto_dispatched_zk_slab_opening_is_byte_identical_to_cpu() {
-        let layout = Layout::new(&[("main", 20)]).unwrap();
-        assert_eq!(layout.words(), AUTO_GPU_MIN_ROWS);
-        let mut rng_data = XofRng::from_seed([0xB4; 32]);
-        let data: Vec<u64> = (0..layout.words()).map(|_| rng_data.next_u64()).collect();
-        let shapes = vec![vec![]];
-        let prove = || {
-            let mut t = BinTranscript::new(b"dsig-slab/gpu-auto-parity");
-            let mut rng = XofRng::from_seed([0x44; 32]);
-            let mut prover = ZkSlabProver::commit(layout.clone(), &data, &shapes, b"stmt", &mut rng, &mut t).unwrap();
-            prover.run(&DummyCo, &mut rng, &mut t).unwrap();
-            prover.open(&mut t).unwrap().to_bytes()
-        };
-
-        set_gpu_policy(GpuPolicy::Off);
-        let before_off = auto_gpu_stats();
-        let bytes_cpu = prove();
-        assert_eq!(auto_gpu_stats(), before_off, "GpuPolicy::Off must not touch a device");
-
-        set_gpu_policy(GpuPolicy::Auto);
-        let before = auto_gpu_stats();
-        let bytes_auto = prove();
-        assert_eq!(bytes_auto, bytes_cpu, "auto-dispatched ZkOpening bytes != CPU");
-        let after = auto_gpu_stats();
-        if auto_gpu_available() {
-            assert!(after.dense_sessions_started > before.dense_sessions_started, "expected a GPU dense session, got {after:?}");
-        } else {
-            eprintln!("no Vulkan device: the automatic path ran on the CPU");
-            assert_eq!(after, before);
-        }
-    }
 }

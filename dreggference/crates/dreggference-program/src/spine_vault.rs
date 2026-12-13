@@ -13,7 +13,9 @@
 //! asserter may challenge its own tip (asserter and challenger may then be the same account):
 //! answering or slashing still works, and the slash returns only the `10%` finder share.
 
-use dreggference_wire::anon_pool::{check_zk_receipt, ZK_OP_FINALIZE_EPHEMERAL_CLOSE};
+use dreggference_wire::anon_pool::{
+    check_zk_receipt_min_tier, ZK_OP_FINALIZE_EPHEMERAL_CLOSE, ZK_RECEIPT_TIER,
+};
 use dreggference_wire::protocol::DreggError;
 use dreggference_wire::scan_slash::ScanEvidenceHeader;
 use dreggference_wire::spine_outbox::{decode_spine_claim_body, SpineOutboxClaim};
@@ -161,13 +163,15 @@ fn consume_verified_stage(
         &[&accounts[writer], &accounts[stage]],
     )?;
     let returned = pinocchio::cpi::get_return_data().ok_or(serr(refused))?;
-    check_zk_receipt(
+    check_zk_receipt_min_tier(
         verifier_program,
         vk_digest,
         statements_root,
+        ZK_RECEIPT_TIER,
         returned.program_id().as_array(),
         returned.as_slice(),
     )
+    .map(|_| ())
     .map_err(|_| serr(refused))
 }
 

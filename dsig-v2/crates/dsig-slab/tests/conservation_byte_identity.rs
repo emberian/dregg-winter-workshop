@@ -7,14 +7,14 @@
 //! traces purely from the decoded rows, and proves/verifies honest and adversarial turns directly
 //! on `ZkSlabProver` / `ZkSlabVerifier`.
 
-use dsig_binfield::BinTranscript;
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::{BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
+use dsig_slab::hidden::Coprocessor;
 use dsig_slab::layout::Layout;
-use dsig_slab::wiring::{Wiring, WiringZk};
-use dsig_slab::word_ops::{WordAndZkCo, WordCircuitBundle, WordSystem};
-use dsig_slab::zk::{ZkCoProver, ZkPcsMode, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::wiring::Wiring;
+use dsig_slab::word_ops::{WordAndCo, WordCircuitBundle, WordSystem};
+use dsig_slab::zk::{ZkPcsMode, ZkSlabError, ZkSlabProver, ZkSlabVerifier};
 
 /// Exact `WPRG` v1 bytes emitted by Lean (`PanZk.Layerless.WprgEmit.conservationKernelWprg`).
 const CONSERVATION_K4_WPROG: &[u8] =
@@ -67,7 +67,7 @@ fn solve_causal_wprg_witness(bundle: &WordCircuitBundle, inputs: &[u64; 25]) -> 
 /// Build the public wiring pinning the 25 input words and requiring output verdict word `== 1`.
 fn build_conservation_wiring(
     layout: &Layout,
-    co: &WordAndZkCo<'_>,
+    co: &WordAndCo<'_>,
     bundle: &WordCircuitBundle,
     inputs: &[u64; 25],
 ) -> Wiring {
@@ -88,18 +88,17 @@ fn run_zk_slab_roundtrip(
     seed: [u8; 32],
 ) -> Result<(), String> {
     let sys = &bundle.and_system;
-    let layout = Layout::new(&[("cons", sys.segment_vars())]).map_err(|e| format!("layout: {e:?}"))?;
-    let co = WordAndZkCo::new(&layout, "cons", sys).map_err(|e| format!("word co: {e:?}"))?;
+    let layout = Layout::new(&[("cons", WordAndCo::segment_vars(sys))]).map_err(|e| format!("layout: {e:?}"))?;
+    let co = WordAndCo::new(&layout, "cons", sys).map_err(|e| format!("word co: {e:?}"))?;
     let wiring = build_conservation_wiring(&layout, &co, bundle, inputs);
-    let wiring_zk = WiringZk(&wiring);
 
     let mut rng = XofRng::from_seed(seed);
     let mut data = vec![0u64; layout.words()];
-    co.fill(&layout, witness, &mut data, &mut rng);
+    co.fill(&layout, witness, &mut data);
 
     let shapes = vec![
-        ZkCoProver::mask_degrees(&co, &layout),
-        ZkCoProver::mask_degrees(&wiring_zk, &layout),
+        co.hidden_shape(&layout).mask_shape(),
+        wiring.hidden_shape(&layout).mask_shape(),
     ];
 
     let mut stmt = Vec::with_capacity(32 + 25 * 8);
@@ -108,21 +107,34 @@ fn run_zk_slab_roundtrip(
         stmt.extend_from_slice(&x.to_le_bytes());
     }
 
-    let mut tp = BinTranscript::new(PROTOCOL);
-    let mut sp = ZkSlabProver::commit_with_mode(
-        layout.clone(),
-        &data,
-        &shapes,
-        &stmt,
-        profile,
-        mode,
-        &mut rng,
-        &mut tp,
-    )
-    .map_err(|e| format!("commit: {e:?}"))?;
-    let word_p = sp.run(&co, &mut rng, &mut tp).map_err(|e| format!("prove word: {e:?}"))?;
-    let wire_p = sp.run(&wiring_zk, &mut rng, &mut tp).map_err(|e| format!("prove wiring: {e:?}"))?;
-    let opening = sp.open_slab(&mut tp).map_err(|e| format!("open: {e:?}"))?;
+    let (word_p, wire_p, opening) = {
+        let mut out = None;
+        for _ in 0..16 {
+            let mut tp = BinTranscript::new(PROTOCOL);
+            let mut sp = ZkSlabProver::commit_with_mode(
+                layout.clone(),
+                &data,
+                &shapes,
+                &stmt,
+                profile,
+                mode,
+                &mut rng,
+                &mut tp,
+            )
+            .map_err(|e| format!("commit: {e:?}"))?;
+            let word_p = sp.run_hidden(&co, &mut rng, &mut tp).map_err(|e| format!("prove word: {e:?}"))?;
+            let wire_p = sp.run_hidden(&wiring, &mut rng, &mut tp).map_err(|e| format!("prove wiring: {e:?}"))?;
+            match sp.open_slab(&mut tp) {
+                Ok(opening) => {
+                    out = Some((word_p, wire_p, opening));
+                    break;
+                }
+                Err(ZkSlabError::GeneralPosition) => continue,
+                Err(e) => return Err(format!("open: {e:?}")),
+            }
+        }
+        out.ok_or_else(|| "open: GeneralPosition".to_string())?
+    };
 
     let mut tv = BinTranscript::new(PROTOCOL);
     let mut sv = ZkSlabVerifier::new_with_mode(
@@ -135,8 +147,8 @@ fn run_zk_slab_roundtrip(
         &mut tv,
     )
     .map_err(|e| format!("verifier init: {e:?}"))?;
-    sv.run(&co, &word_p, &mut tv).map_err(|e| format!("verify word: {e:?}"))?;
-    sv.run(&wiring_zk, &wire_p, &mut tv).map_err(|e| format!("verify wiring: {e:?}"))?;
+    sv.run_hidden(&co, &word_p, &mut tv).map_err(|e| format!("verify word: {e:?}"))?;
+    sv.run_hidden(&wiring, &wire_p, &mut tv).map_err(|e| format!("verify wiring: {e:?}"))?;
     sv.finish_slab(&opening, &mut tv).map_err(|e| format!("finish: {e:?}"))?;
     Ok(())
 }
@@ -216,11 +228,11 @@ fn lean_conservation_k4_wprog_byte_identity_and_shape() {
 fn lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forgeries() {
     let bundle = WordCircuitBundle::from_lean_wprg_bytes(CONSERVATION_K4_WPROG).unwrap();
 
-    // 1. Honest 2-asset turn (`honestEnv`): verdict == 1 and verifies on ZkSlab in both PCS modes.
+    // 1. Honest 2-asset turn (`honestEnv`): verdict == 1 and verifies on ZkSlab in Uniform mode.
     let honest_wit = solve_causal_wprg_witness(&bundle, &HONEST_ENV);
     assert_eq!(honest_wit[bundle.output_offset + 4], 1, "honest 2-asset conservation yields verdict 1");
-    for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
-        run_zk_slab_roundtrip(&bundle, &HONEST_ENV, &honest_wit, BinZkProfile::Everyday80, mode, [0x11; 32])
+    for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+        run_zk_slab_roundtrip(&bundle, &HONEST_ENV, &honest_wit, profile, ZkPcsMode::Uniform, [0x11; 32])
             .expect("honest 2-asset conservation proof must verify");
     }
 
@@ -240,7 +252,7 @@ fn lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forger
         &carry_env,
         &carry_wit,
         BinZkProfile::Everyday80,
-        ZkPcsMode::CosetBaseFold,
+        ZkPcsMode::Uniform,
         [0x12; 32],
     )
     .expect("128-bit carry-exercising honest turn must verify");
@@ -257,22 +269,22 @@ fn lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forger
         let wit = solve_causal_wprg_witness(&bundle, env);
         assert_eq!(wit[bundle.output_offset + 4], 0, "{label} must produce verdict 0");
 
-        // (a) Honest witness (verdict == 0) cannot satisfy verifier pinning verdict == 1 (caught by WiringZk).
+        // (a) Honest witness (verdict == 0) cannot satisfy verifier pinning verdict == 1 (caught by hiding Wiring).
         let err_wire = run_zk_slab_roundtrip(
             &bundle,
             env,
             &wit,
             BinZkProfile::Everyday80,
-            ZkPcsMode::CosetBaseFold,
+            ZkPcsMode::Uniform,
             [0x40 + idx as u8; 32],
         )
         .unwrap_err();
         assert!(
-            err_wire.starts_with("verify wiring:"),
+            err_wire.starts_with("prove wiring:") || err_wire.starts_with("verify wiring:"),
             "{label} honest witness must fail wiring verdict==1 pin, got: {err_wire}"
         );
 
-        // (b) Tampering verdict word to 1 passes WiringZk, so WordAndZkCo MUST reject it!
+        // (b) Tampering verdict word to 1 passes Wiring, so hiding WordAndCo MUST reject it!
         let mut forged_wit = wit.clone();
         forged_wit[bundle.output_offset + 4] = 1;
         assert!(!bundle.eval_check(&forged_wit));
@@ -281,13 +293,13 @@ fn lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forger
             env,
             &forged_wit,
             BinZkProfile::Everyday80,
-            ZkPcsMode::CosetBaseFold,
+            ZkPcsMode::Uniform,
             [0x50 + idx as u8; 32],
         )
         .unwrap_err();
         assert!(
-            err_word.starts_with("verify word:"),
-            "{label} forged verdict==1 witness must fail WordAndZkCo, got: {err_word}"
+            err_word.starts_with("prove word:") || err_word.starts_with("verify word:"),
+            "{label} forged verdict==1 witness must fail WordAndCo, got: {err_word}"
         );
     }
 }

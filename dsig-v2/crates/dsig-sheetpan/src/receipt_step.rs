@@ -36,7 +36,7 @@
 
 use core::cmp::Ordering;
 
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::{
     DIGEST_BYTES, DOMAIN_RECEIPT_CHAIN, Digest, RC, keccak_p, round,
 };

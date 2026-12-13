@@ -1,9 +1,11 @@
 //! Zero-alloc Keccak-256 Fiat–Shamir transcript (identical on host and Solana `sol_keccak256`).
 
-use crate::field::{EXT3_BYTES, Ext3};
-use crate::keccak::{Digest, Keccak256Oracle};
+use crate::field::{EXT3_BYTES, EXT5_BYTES, Ext3, Ext5, SlabExt};
+use crate::keccak::{DIGEST48_BYTES, Digest, Digest48, Keccak256Oracle};
 
 const DOMAIN_INIT: &[u8] = b"DSIG.SOLANA.KECCAK.SLAB.v2";
+/// Domain-separated `Standard128` transcript initialization tag (`384`-bit state over `Ext5`).
+const DOMAIN_INIT_S128: &[u8] = b"DSIG.SOLANA.KECCAK.SLAB.S128.v2";
 
 /// Compact 36-byte serializable Fiat–Shamir transcript state (persisted in Stage PDA between cranks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,4 +213,322 @@ impl KeccakTranscript {
         }
         write
     }
+}
+
+/// Compact 52-byte (`48 B` `384`-bit state + `4 B` counter) domain-separated Fiat–Shamir
+/// transcript for `SolanaSecurityTier::Standard128` (`Ext5 = GF(2^320)` + `384`-bit digests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeccakTranscript48 {
+    pub state: Digest48,
+    pub counter: u32,
+}
+
+impl KeccakTranscript48 {
+    pub const BYTES: usize = DIGEST48_BYTES + 4;
+
+    /// Initialize a `Standard128` transcript with domain separator `DOMAIN_INIT_S128 || label`.
+    pub fn new<H: Keccak256Oracle>(h: &H, label: &[u8]) -> Self {
+        let state = h.keccak384_slices(&[DOMAIN_INIT_S128, label]);
+        Self { state, counter: 0 }
+    }
+
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; Self::BYTES] {
+        let c = self.counter.to_le_bytes();
+        let mut out = [0u8; Self::BYTES];
+        let mut i = 0;
+        while i < DIGEST48_BYTES {
+            out[i] = self.state[i];
+            i += 1;
+        }
+        out[48] = c[0];
+        out[49] = c[1];
+        out[50] = c[2];
+        out[51] = c[3];
+        out
+    }
+
+    #[inline]
+    pub const fn from_bytes(b: &[u8; Self::BYTES]) -> Self {
+        let mut state = [0u8; DIGEST48_BYTES];
+        let mut i = 0;
+        while i < DIGEST48_BYTES {
+            state[i] = b[i];
+            i += 1;
+        }
+        let counter = u32::from_le_bytes([b[48], b[49], b[50], b[51]]);
+        Self { state, counter }
+    }
+
+    #[inline(never)]
+    pub fn absorb<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, data: &[u8]) {
+        let len_le = (data.len() as u32).to_le_bytes();
+        let mut hdr = [0u8; DIGEST48_BYTES + 1 + 4];
+        hdr[..DIGEST48_BYTES].copy_from_slice(&self.state);
+        hdr[DIGEST48_BYTES] = tag;
+        hdr[DIGEST48_BYTES + 1..DIGEST48_BYTES + 5].copy_from_slice(&len_le);
+        self.state = h.keccak384_slices(&[&hdr, data]);
+        self.counter = 0;
+    }
+
+    #[inline]
+    pub fn absorb_digest<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, digest: &[u8]) {
+        self.absorb(h, tag, digest);
+    }
+
+    #[inline]
+    pub fn absorb_u64<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, v: u64) {
+        self.absorb(h, tag, &v.to_le_bytes());
+    }
+
+    #[inline(never)]
+    pub fn absorb_ext5<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, elems: &[Ext5]) {
+        const MAX_INLINE: usize = 4;
+        if elems.len() <= MAX_INLINE {
+            let byte_len = elems.len() * EXT5_BYTES;
+            let mut buf = [0u8; DIGEST48_BYTES + 5 + MAX_INLINE * EXT5_BYTES];
+            buf[..DIGEST48_BYTES].copy_from_slice(&self.state);
+            buf[DIGEST48_BYTES] = tag;
+            buf[DIGEST48_BYTES + 1..DIGEST48_BYTES + 5]
+                .copy_from_slice(&(byte_len as u32).to_le_bytes());
+            for (i, e) in elems.iter().enumerate() {
+                let off = DIGEST48_BYTES + 5 + i * EXT5_BYTES;
+                buf[off..off + EXT5_BYTES].copy_from_slice(&e.to_bytes());
+            }
+            self.state = h.keccak384(&buf[..DIGEST48_BYTES + 5 + byte_len]);
+            self.counter = 0;
+        } else {
+            let total_bytes = (elems.len() * EXT5_BYTES) as u32;
+            self.absorb_u64(h, tag, total_bytes as u64);
+            for chunk in elems.chunks(MAX_INLINE) {
+                self.absorb_ext5(h, tag ^ 0x80, chunk);
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn squeeze48<H: Keccak256Oracle>(&mut self, h: &H) -> Digest48 {
+        let mut frame = [0u8; DIGEST48_BYTES + 5];
+        frame[..DIGEST48_BYTES].copy_from_slice(&self.state);
+        frame[DIGEST48_BYTES] = 0xFF;
+        frame[DIGEST48_BYTES + 1..DIGEST48_BYTES + 5].copy_from_slice(&self.counter.to_le_bytes());
+        self.counter = self.counter.wrapping_add(1);
+        h.keccak384(&frame)
+    }
+
+    #[inline(never)]
+    pub fn challenge_ext5<H: Keccak256Oracle>(&mut self, h: &H) -> Ext5 {
+        let raw = self.squeeze48(h);
+        Ext5::from_bytes(raw[..EXT5_BYTES].try_into().unwrap())
+    }
+
+    #[inline]
+    pub fn challenge_nonzero_ext5<H: Keccak256Oracle>(&mut self, h: &H) -> Ext5 {
+        loop {
+            let c = self.challenge_ext5(h);
+            if !c.is_zero() {
+                return c;
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn verify_pow<H: Keccak256Oracle>(&mut self, h: &H, pow_bits: u32, nonce: u64) -> bool {
+        if pow_bits > 63 {
+            return false;
+        }
+        let mut frame = [0u8; DIGEST48_BYTES + 4 + 8];
+        frame[..DIGEST48_BYTES].copy_from_slice(&self.state);
+        frame[DIGEST48_BYTES..DIGEST48_BYTES + 4].copy_from_slice(b"POW2");
+        frame[DIGEST48_BYTES + 4..DIGEST48_BYTES + 12].copy_from_slice(&nonce.to_le_bytes());
+        let digest = h.keccak256(&frame);
+        let lo = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        if pow_bits > 0 && lo.trailing_zeros() < pow_bits {
+            return false;
+        }
+        self.absorb_u64(h, 0xF0, nonce);
+        true
+    }
+
+    #[inline(never)]
+    pub fn sample_sorted_unique_queries<H: Keccak256Oracle>(
+        &mut self,
+        h: &H,
+        num_fibers: usize,
+        count: usize,
+        out: &mut [u32],
+    ) -> usize {
+        debug_assert!(num_fibers.is_power_of_two() && num_fibers <= (1 << 24) && out.len() >= count);
+        let mask = (num_fibers - 1) as u32;
+        let width = if num_fibers <= 65536 { 2usize } else { 4usize };
+        let mut drawn = 0usize;
+        while drawn < count {
+            let blk = self.squeeze48(h);
+            let mut off = 0usize;
+            while off + width <= DIGEST48_BYTES && drawn < count {
+                let raw = if width == 2 {
+                    u16::from_le_bytes([blk[off], blk[off + 1]]) as u32
+                } else {
+                    u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]])
+                };
+                out[drawn] = raw & mask;
+                drawn += 1;
+                off += width;
+            }
+        }
+        for i in 1..count {
+            let key = out[i];
+            let mut j = i;
+            while j > 0 && out[j - 1] > key {
+                out[j] = out[j - 1];
+                j -= 1;
+            }
+            out[j] = key;
+        }
+        let mut write = 0usize;
+        for read in 0..count {
+            if write == 0 || out[read] != out[write - 1] {
+                out[write] = out[read];
+                write += 1;
+            }
+        }
+        write
+    }
+}
+
+/// Generic transcript interface unifying `Everyday80` ([`KeccakTranscript`]) and
+/// `Standard128` ([`KeccakTranscript48`]).
+pub trait SlabTranscript<F: SlabExt>: Copy {
+    const STATE_BYTES: usize;
+    fn init<H: Keccak256Oracle>(h: &H, label: &[u8]) -> Self;
+    fn read_state(buf: &[u8], off: usize) -> Self;
+    fn write_state(self, buf: &mut [u8], off: usize);
+    fn absorb_bytes<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, data: &[u8]);
+    fn absorb_u64_val<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, v: u64);
+    fn absorb_elems<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, elems: &[F]);
+    fn challenge<H: Keccak256Oracle>(&mut self, h: &H) -> F;
+    fn challenge_nonzero<H: Keccak256Oracle>(&mut self, h: &H) -> F;
+    fn fill_chal<H: Keccak256Oracle>(&mut self, h: &H, dst: &mut [F]);
+    fn check_pow<H: Keccak256Oracle>(&mut self, h: &H, pow_bits: u32, nonce: u64) -> bool;
+    fn sample_queries<H: Keccak256Oracle>(
+        &mut self,
+        h: &H,
+        num_fibers: usize,
+        count: usize,
+        out: &mut [u32],
+    ) -> usize;
+    fn state_slice(&self) -> &[u8];
+    fn pow_domain() -> &'static [u8; 4];
+}
+
+impl SlabTranscript<Ext3> for KeccakTranscript {
+    const STATE_BYTES: usize = 36;
+    #[inline]
+    fn init<H: Keccak256Oracle>(h: &H, label: &[u8]) -> Self { Self::new(h, label) }
+    #[inline]
+    fn read_state(buf: &[u8], off: usize) -> Self {
+        Self::from_bytes(buf[off..off + 36].try_into().unwrap())
+    }
+    #[inline]
+    fn write_state(self, buf: &mut [u8], off: usize) {
+        buf[off..off + 36].copy_from_slice(&self.to_bytes());
+    }
+    #[inline]
+    fn absorb_bytes<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, data: &[u8]) {
+        self.absorb(h, tag, data);
+    }
+    #[inline]
+    fn absorb_u64_val<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, v: u64) {
+        self.absorb_u64(h, tag, v);
+    }
+    #[inline]
+    fn absorb_elems<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, elems: &[Ext3]) {
+        self.absorb_ext3(h, tag, elems);
+    }
+    #[inline]
+    fn challenge<H: Keccak256Oracle>(&mut self, h: &H) -> Ext3 { self.challenge_ext3(h) }
+    #[inline]
+    fn challenge_nonzero<H: Keccak256Oracle>(&mut self, h: &H) -> Ext3 {
+        self.challenge_nonzero_ext3(h)
+    }
+    #[inline]
+    fn fill_chal<H: Keccak256Oracle>(&mut self, h: &H, dst: &mut [Ext3]) {
+        self.fill_challenges(h, dst);
+    }
+    #[inline]
+    fn check_pow<H: Keccak256Oracle>(&mut self, h: &H, pow_bits: u32, nonce: u64) -> bool {
+        self.verify_pow(h, pow_bits, nonce)
+    }
+    #[inline]
+    fn sample_queries<H: Keccak256Oracle>(
+        &mut self,
+        h: &H,
+        num_fibers: usize,
+        count: usize,
+        out: &mut [u32],
+    ) -> usize {
+        self.sample_sorted_unique_queries(h, num_fibers, count, out)
+    }
+    #[inline]
+    fn state_slice(&self) -> &[u8] { &self.state }
+    #[inline]
+    fn pow_domain() -> &'static [u8; 4] { b"POW1" }
+}
+
+impl SlabTranscript<Ext5> for KeccakTranscript48 {
+    const STATE_BYTES: usize = Self::BYTES;
+    #[inline]
+    fn init<H: Keccak256Oracle>(h: &H, label: &[u8]) -> Self { Self::new(h, label) }
+    #[inline]
+    fn read_state(buf: &[u8], off: usize) -> Self {
+        Self::from_bytes(buf[off..off + Self::BYTES].try_into().unwrap())
+    }
+    #[inline]
+    fn write_state(self, buf: &mut [u8], off: usize) {
+        buf[off..off + Self::BYTES].copy_from_slice(&self.to_bytes());
+    }
+    #[inline]
+    fn absorb_bytes<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, data: &[u8]) {
+        self.absorb(h, tag, data);
+    }
+    #[inline]
+    fn absorb_u64_val<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, v: u64) {
+        self.absorb_u64(h, tag, v);
+    }
+    #[inline]
+    fn absorb_elems<H: Keccak256Oracle>(&mut self, h: &H, tag: u8, elems: &[Ext5]) {
+        self.absorb_ext5(h, tag, elems);
+    }
+    #[inline]
+    fn challenge<H: Keccak256Oracle>(&mut self, h: &H) -> Ext5 { self.challenge_ext5(h) }
+    #[inline]
+    fn challenge_nonzero<H: Keccak256Oracle>(&mut self, h: &H) -> Ext5 {
+        self.challenge_nonzero_ext5(h)
+    }
+    #[inline]
+    fn fill_chal<H: Keccak256Oracle>(&mut self, h: &H, dst: &mut [Ext5]) {
+        for slot in dst.iter_mut() {
+            *slot = self.challenge_ext5(h);
+        }
+    }
+    #[inline]
+    fn check_pow<H: Keccak256Oracle>(&mut self, h: &H, pow_bits: u32, nonce: u64) -> bool {
+        self.verify_pow(h, pow_bits, nonce)
+    }
+    #[inline]
+    fn sample_queries<H: Keccak256Oracle>(
+        &mut self,
+        h: &H,
+        num_fibers: usize,
+        count: usize,
+        out: &mut [u32],
+    ) -> usize {
+        self.sample_sorted_unique_queries(h, num_fibers, count, out)
+    }
+    #[inline]
+    fn state_slice(&self) -> &[u8] { &self.state }
+    #[inline]
+    fn pow_domain() -> &'static [u8; 4] { b"POW2" }
 }

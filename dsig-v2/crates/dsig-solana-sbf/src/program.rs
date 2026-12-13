@@ -22,9 +22,27 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{CreateAccountAllowPrefund, Funding};
 
+use dsig_lattice_pcs::outer_lab_nostd::{
+    OlabState, olab_verify_crank_step, parse_olb_header,
+};
+use dsig_lattice_pcs::pikkufold::{
+    MAX_V_RINGS, PIKKUFOLD_ACC_MAGIC, PKA_OFF_AUTHORITY, PKA_OFF_B_ACC, PKA_OFF_CRS_SEED,
+    PKA_OFF_EPOCH_COUNT, PKA_OFF_KAPPA, PKA_OFF_MAGIC, PKA_OFF_PROJ_MODE, PKA_OFF_R_ACC,
+    PKA_OFF_RESERVED, PKA_OFF_T_MAX, PKA_OFF_TIER, PKA_OFF_V_RINGS, PikkuFoldParams,
+    PikkuFoldScratch, ProjectionMode, apply_periodic_decider, pka_cm_acc_digest, pka_state_bytes,
+    pka_u_acc_digest, read_pka_params, verify_fold_step_crank,
+};
+use dsig_lattice_pcs::ring71::SecurityTier;
+
 use crate::keccak::{Digest, Keccak256Oracle, SolKeccak256};
+use crate::lattice::{
+    MAX_OLAB_LANE_RINGS, MAX_OLAB_PROOF_BYTES, STAGE_OLAB_PAYLOAD_OFF, STAGE_PKF_PAYLOAD_OFF,
+    SolSha256, lattice_tier_to_solana, map_olab_err, map_pkf_err, olab_lane_offset,
+    olab_stage_tail_len, olab_statements_root, olab_vk_digest, pkf_statements_root, pkf_vk_digest,
+    solana_tier_to_lattice, stage_payload_off_for_kind_and_tier,
+};
 use crate::mmr::{hash_stmt_leaf, mmr_append, mmr_init, mmr_verify_inclusion};
-use crate::pcs::TIER_EVERYDAY80;
+use crate::pcs::SolanaSecurityTier;
 use crate::slab::{validate_proof_prefix, verify_crank_step};
 use crate::wire::*;
 use crate::slbc::{FREEZE_SLBC_TERM_CHUNK, SLBC_MAGIC, SlbcFreeze, slbc_freeze_step};
@@ -332,6 +350,17 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if !vk.owned_by(id) || vk.data_len() < VK_HEADER_BYTES {
                 return Err(STATE);
             }
+            let salt = &data[0..32];
+            let statements_root = &data[32..64];
+            let batch_count = rd_u16(data, 64);
+            let tier = data[66];
+            let proof_len = rd_u32(data, 67) as usize;
+            let Some(payload_off) = stage_payload_off_for_tier(tier) else {
+                return Err(BAD);
+            };
+            let Some(max_proof) = max_proof_bytes_for_tier(tier) else {
+                return Err(BAD);
+            };
             let (vk_digest, tail_len): (Digest, usize) = {
                 let v = vk.try_borrow()?;
                 if &v[0..8] != VK_MAGIC || v[VK_PHASE] != PHASE_FROZEN {
@@ -340,23 +369,20 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 let vk_len = rd_u32(&v, VK_TOTAL_LEN) as usize;
                 let vk_view = VkView::from_frozen(&v[VK_HEADER_BYTES..VK_HEADER_BYTES + vk_len])
                     .ok_or(ProgramError::Custom(ERR_INVALID_VK))?;
-                (v[VK_DIGEST..VK_PHASE].try_into().unwrap(), vk_view.wprg.scratch_tail_bytes())
+                (
+                    v[VK_DIGEST..VK_PHASE].try_into().unwrap(),
+                    vk_view.wprg.scratch_tail_bytes_for_tier(tier),
+                )
             };
-            let salt = &data[0..32];
-            let statements_root = &data[32..64];
-            let batch_count = rd_u16(data, 64);
-            let tier = data[66];
-            let proof_len = rd_u32(data, 67) as usize;
             if batch_count == 0
                 || !(batch_count as usize).is_power_of_two()
                 || (batch_count as usize) > MAX_BATCH_COUNT
-                || tier != TIER_EVERYDAY80
                 || proof_len < 64
-                || proof_len > MAX_PROOF_BYTES
+                || proof_len > max_proof
             {
                 return Err(BAD);
             }
-            let final_size = STAGE_PAYLOAD_OFF + proof_len + tail_len;
+            let final_size = payload_off + proof_len + tail_len;
             let init_size = final_size.min(MAX_RESIZE_STEP);
             create_pda_funded(
                 id,
@@ -383,6 +409,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             wr_u16(&mut s, STAGE_ACTIVE_COUNT, 0);
             wr_u16(&mut s, STAGE_BATCH_COUNT, batch_count);
             wr_u32(&mut s, STAGE_TAIL_LEN, tail_len as u32);
+            s[STAGE_KIND] = STAGE_KIND_SLAB;
             Ok(())
         }
 
@@ -392,7 +419,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
                 return Err(STATE);
             }
-            let (body_len, proof_len, cur_written) = {
+            let (payload_off, body_len, proof_len, cur_written) = {
                 let s = stage.try_borrow()?;
                 if &s[0..8] != STAGE_MAGIC
                     || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
@@ -402,7 +429,10 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 if s[STAGE_PHASE] != PHASE_WRITING {
                     return Err(ProgramError::Custom(ERR_FROZEN));
                 }
+                let payload_off =
+                    stage_payload_off_for_kind_and_tier(s[STAGE_KIND], s[STAGE_TIER]).ok_or(STATE)?;
                 (
+                    payload_off,
                     rd_u32(&s, STAGE_PROOF_LEN) as usize + rd_u32(&s, STAGE_TAIL_LEN) as usize,
                     rd_u32(&s, STAGE_PROOF_LEN) as usize,
                     rd_u32(&s, STAGE_WRITTEN) as usize,
@@ -414,28 +444,28 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if offset != cur_written || end > proof_len {
                 return Err(BAD);
             }
-            let final_size = STAGE_PAYLOAD_OFF + body_len;
+            let final_size = payload_off + body_len;
             let cur_len = stage.data_len();
             if cur_len < final_size {
                 let grow = (cur_len + MAX_RESIZE_STEP).min(final_size);
                 stage.resize(grow)?;
             }
-            if stage.data_len() < STAGE_PAYLOAD_OFF + end {
+            if stage.data_len() < payload_off + end {
                 return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
             }
             let mut s = stage.try_borrow_mut()?;
-            s[STAGE_PAYLOAD_OFF + offset..STAGE_PAYLOAD_OFF + end].copy_from_slice(chunk);
+            s[payload_off + offset..payload_off + end].copy_from_slice(chunk);
             wr_u32(&mut s, STAGE_WRITTEN, end as u32);
             Ok(())
         }
 
         // Pure-grow variant of OP_WRITE_STAGE (`data.len() == 4`): one resize step towards the
-        // stage's full size (`STAGE_PAYLOAD_OFF + proof_len + tail_len`).
+        // stage's full size (`payload_off + proof_len + tail_len`).
         (OP_WRITE_STAGE, [writer, stage]) if data.len() == 4 => {
             if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
                 return Err(STATE);
             }
-            let body_len = {
+            let (payload_off, body_len) = {
                 let s = stage.try_borrow()?;
                 if &s[0..8] != STAGE_MAGIC
                     || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
@@ -445,9 +475,14 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 if s[STAGE_PHASE] != PHASE_WRITING {
                     return Err(ProgramError::Custom(ERR_FROZEN));
                 }
-                rd_u32(&s, STAGE_PROOF_LEN) as usize + rd_u32(&s, STAGE_TAIL_LEN) as usize
+                let payload_off =
+                    stage_payload_off_for_kind_and_tier(s[STAGE_KIND], s[STAGE_TIER]).ok_or(STATE)?;
+                (
+                    payload_off,
+                    rd_u32(&s, STAGE_PROOF_LEN) as usize + rd_u32(&s, STAGE_TAIL_LEN) as usize,
+                )
             };
-            let final_size = STAGE_PAYLOAD_OFF + body_len;
+            let final_size = payload_off + body_len;
             let cur_len = stage.data_len();
             if cur_len < final_size {
                 let grow = (cur_len + MAX_RESIZE_STEP).min(final_size);
@@ -477,6 +512,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
 
             let mut s = stage.try_borrow_mut()?;
             if &s[0..8] != STAGE_MAGIC
+                || s[STAGE_KIND] != STAGE_KIND_SLAB
                 || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
                 || &s[STAGE_VK_KEY..STAGE_VK_DIGEST] != vk.address().as_ref()
                 || &s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != &v[VK_DIGEST..VK_PHASE]
@@ -489,16 +525,17 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             let proof_len = rd_u32(&s, STAGE_PROOF_LEN) as usize;
             let written = rd_u32(&s, STAGE_WRITTEN) as usize;
             let tail_len = rd_u32(&s, STAGE_TAIL_LEN) as usize;
+            let tier = s[STAGE_TIER];
+            let payload_off = stage_payload_off_for_tier(tier).ok_or(STATE)?;
             if written != proof_len
-                || tail_len != vk_view.wprg.scratch_tail_bytes()
-                || s.len() < STAGE_PAYLOAD_OFF + proof_len + tail_len
+                || tail_len != vk_view.wprg.scratch_tail_bytes_for_tier(tier)
+                || s.len() < payload_off + proof_len + tail_len
             {
                 return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
             }
-            let tier = s[STAGE_TIER];
             let batch_count = rd_u16(&s, STAGE_BATCH_COUNT);
             let statements_root: Digest = s[STAGE_STATEMENTS_ROOT..STAGE_TIER].try_into().unwrap();
-            let proof = &s[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + proof_len];
+            let proof = &s[payload_off..payload_off + proof_len];
             validate_proof_prefix(&SolKeccak256, &vk_view, tier, batch_count, &statements_root, proof)
                 .map_err(ProgramError::Custom)?;
             s[STAGE_PHASE] = PHASE_FROZEN;
@@ -512,7 +549,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if !vk.owned_by(id)
                 || !stage.owned_by(id)
                 || vk.data_len() < VK_HEADER_BYTES
-                || stage.data_len() < STAGE_PAYLOAD_OFF
+                || stage.data_len() < STAGE_STATE_OFF
             {
                 return Err(STATE);
             }
@@ -528,7 +565,12 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 .ok_or(ProgramError::Custom(ERR_INVALID_VK))?;
 
             let mut s = stage.try_borrow_mut()?;
-            if &s[0..8] != STAGE_MAGIC
+            if s[STAGE_KIND] != STAGE_KIND_SLAB {
+                return Err(STATE);
+            }
+            let payload_off = stage_payload_off_for_tier(s[STAGE_TIER]).ok_or(STATE)?;
+            if s.len() < payload_off
+                || &s[0..8] != STAGE_MAGIC
                 || &s[STAGE_VK_KEY..STAGE_VK_DIGEST] != vk.address().as_ref()
                 || &s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != &v[VK_DIGEST..VK_PHASE]
             {
@@ -683,7 +725,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             let batch_count = rd_u16(data, 72);
             let tier = data[74];
             let num_siblings = data[75] as usize;
-            if data.len() != 76 + num_siblings * 32 {
+            if SolanaSecurityTier::from_tag(tier).is_none() || data.len() != 76 + num_siblings * 32 {
                 return Err(BAD);
             }
             let siblings = &data[76..];
@@ -694,6 +736,467 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             Ok(())
         }
 
+        (OP_INIT_PKA, [authority, pka, system])
+            if data.len() == 70 && system.address() == &pinocchio_system::ID =>
+        {
+            handle_init_pka_create(id, authority, pka, data)
+        }
+
+        (OP_INIT_PKA, [authority, pka]) if data.is_empty() => {
+            handle_init_pka_grow(id, authority, pka)
+        }
+
+        (OP_INIT_PKF_STAGE, [writer, pka, stage, system])
+            if data.len() == 37 && system.address() == &pinocchio_system::ID =>
+        {
+            handle_init_pkf_stage(id, writer, pka, stage, data)
+        }
+
+        (OP_VERIFY_PKF_CRANK, [pka, stage]) if data.len() == 1 => {
+            handle_verify_pkf_crank(id, pka, stage, data[0])
+        }
+
+        (OP_APPLY_PKA_DECIDER, [authority, pka]) if data.len() == 64 => {
+            handle_apply_pka_decider(id, authority, pka, data)
+        }
+
+        (OP_CLOSE_PKA, [authority, pka]) if data.is_empty() => {
+            handle_close_pka(id, authority, pka)
+        }
+
+        (OP_INIT_OLAB_STAGE, [writer, stage, system])
+            if data.len() == 105 && system.address() == &pinocchio_system::ID =>
+        {
+            handle_init_olab_stage(id, writer, stage, data)
+        }
+
+        (OP_VERIFY_OLAB_CRANK, [stage]) if data.len() == 1 => {
+            handle_verify_olab_crank(id, stage, data[0])
+        }
+
         _ => Err(BAD),
     }
+}
+
+#[inline(never)]
+fn handle_init_pka_create(
+    id: &Address,
+    authority: &AccountView,
+    pka: &mut AccountView,
+    data: &[u8],
+) -> ProgramResult {
+    let salt = &data[0..32];
+    let crs_seed = &data[32..64];
+    let tier = solana_tier_to_lattice(data[64]).ok_or(BAD)?;
+    let proj_mode = ProjectionMode::from_u8(data[65]).ok_or(BAD)?;
+    let v_rings = data[66];
+    if data[67] != 0 || v_rings == 0 || (v_rings as usize) > MAX_V_RINGS {
+        return Err(BAD);
+    }
+    let t_max = rd_u16(data, 68);
+    if t_max == 0 {
+        return Err(BAD);
+    }
+    let params = PikkuFoldParams::build(tier, proj_mode, v_rings, t_max);
+    let final_size = pka_state_bytes(params.kappa as usize);
+    let init_size = final_size.min(MAX_RESIZE_STEP);
+    create_pda_funded(
+        id,
+        authority,
+        pka,
+        &[PKA_SEED, authority.address().as_ref(), salt],
+        init_size,
+        final_size,
+    )?;
+    let mut m = pka.try_borrow_mut()?;
+    m[PKA_OFF_MAGIC..PKA_OFF_MAGIC + 4].copy_from_slice(&PIKKUFOLD_ACC_MAGIC);
+    m[PKA_OFF_TIER] = params.tier as u8;
+    m[PKA_OFF_PROJ_MODE] = params.proj_mode as u8;
+    m[PKA_OFF_V_RINGS] = params.v_rings;
+    m[PKA_OFF_KAPPA] = params.kappa;
+    m[PKA_OFF_T_MAX..PKA_OFF_T_MAX + 2].copy_from_slice(&params.t_max.to_le_bytes());
+    // `PKA_OFF_RESERVED = 1` until grown to full `pka_state_bytes(kappa)`.
+    m[PKA_OFF_RESERVED] = if init_size < final_size { 1 } else { 0 };
+    m[PKA_OFF_AUTHORITY..PKA_OFF_AUTHORITY + 32].copy_from_slice(authority.address().as_ref());
+    m[PKA_OFF_CRS_SEED..PKA_OFF_CRS_SEED + 32].copy_from_slice(crs_seed);
+    Ok(())
+}
+
+#[inline(never)]
+fn handle_init_pka_grow(
+    id: &Address,
+    authority: &AccountView,
+    pka: &mut AccountView,
+) -> ProgramResult {
+    if !authority.is_signer() || !pka.owned_by(id) || pka.data_len() < PKA_OFF_R_ACC {
+        return Err(STATE);
+    }
+    let final_size = {
+        let m = pka.try_borrow()?;
+        if m[..4] != PIKKUFOLD_ACC_MAGIC
+            || &m[PKA_OFF_AUTHORITY..PKA_OFF_AUTHORITY + 32] != authority.address().as_ref()
+            || m[PKA_OFF_RESERVED] != 1
+        {
+            return Err(STATE);
+        }
+        let tier = SecurityTier::from_u8(m[PKA_OFF_TIER]).ok_or(STATE)?;
+        let proj = ProjectionMode::from_u8(m[PKA_OFF_PROJ_MODE]).ok_or(STATE)?;
+        let v_rings = m[PKA_OFF_V_RINGS];
+        let t_max = rd_u16(&m, PKA_OFF_T_MAX);
+        if v_rings == 0 || (v_rings as usize) > MAX_V_RINGS || t_max == 0 {
+            return Err(STATE);
+        }
+        let params = PikkuFoldParams::build(tier, proj, v_rings, t_max);
+        if m[PKA_OFF_KAPPA] != params.kappa {
+            return Err(STATE);
+        }
+        pka_state_bytes(params.kappa as usize)
+    };
+    let cur = pka.data_len();
+    if cur < final_size {
+        pka.resize((cur + MAX_RESIZE_STEP).min(final_size))?;
+    }
+    if pka.data_len() == final_size {
+        let mut m = pka.try_borrow_mut()?;
+        m[PKA_OFF_R_ACC..final_size].fill(0);
+        m[PKA_OFF_RESERVED] = 0;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn handle_init_pkf_stage(
+    id: &Address,
+    writer: &AccountView,
+    pka: &AccountView,
+    stage: &mut AccountView,
+    data: &[u8],
+) -> ProgramResult {
+    if !pka.owned_by(id) || pka.data_len() < PKA_OFF_R_ACC {
+        return Err(STATE);
+    }
+    let salt = &data[0..32];
+    let req_tier = data[32];
+    let payload_len = rd_u32(data, 33) as usize;
+    let req_lat_tier = solana_tier_to_lattice(req_tier).ok_or(BAD)?;
+
+    let vk_digest = {
+        let m = pka.try_borrow()?;
+        if m[PKA_OFF_RESERVED] != 0 {
+            return Err(ProgramError::Custom(ERR_INVALID_VK));
+        }
+        let params = read_pka_params(&m).map_err(|e| ProgramError::Custom(map_pkf_err(e)))?;
+        if (params.tier as u8) < (req_lat_tier as u8) {
+            return Err(ProgramError::Custom(ERR_TIER_DOWNGRADE));
+        }
+        if params.tier != req_lat_tier {
+            return Err(BAD);
+        }
+        let expected_len = params.cm_packed_bytes() + 32 + params.proof_wire_bytes();
+        if payload_len != expected_len {
+            return Err(BAD);
+        }
+        let crs_seed: &[u8; 32] = m[PKA_OFF_CRS_SEED..PKA_OFF_CRS_SEED + 32].try_into().unwrap();
+        pkf_vk_digest(&SolKeccak256, pka.address().as_array(), crs_seed, &params)
+    };
+
+    let final_size = STAGE_PKF_PAYLOAD_OFF + payload_len;
+    let init_size = final_size.min(MAX_RESIZE_STEP);
+    create_pda_funded(
+        id,
+        writer,
+        stage,
+        &[STAGE_SEED, writer.address().as_ref(), salt],
+        init_size,
+        final_size,
+    )?;
+    let mut s = stage.try_borrow_mut()?;
+    s[0..8].copy_from_slice(STAGE_MAGIC);
+    s[STAGE_WRITER..STAGE_VK_KEY].copy_from_slice(writer.address().as_ref());
+    s[STAGE_VK_KEY..STAGE_VK_DIGEST].copy_from_slice(pka.address().as_ref());
+    s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&vk_digest);
+    s[STAGE_STATEMENTS_ROOT..STAGE_TIER].fill(0);
+    s[STAGE_TIER] = req_tier;
+    s[STAGE_PHASE] = PHASE_WRITING;
+    s[STAGE_CRANK_STEP] = 0;
+    s[STAGE_TREE_CURSOR] = 0;
+    wr_u32(&mut s, STAGE_PROOF_LEN, payload_len as u32);
+    wr_u32(&mut s, STAGE_WRITTEN, 0);
+    wr_u32(&mut s, STAGE_ROW_CURSOR, 0);
+    wr_u32(&mut s, STAGE_PROOF_CURSOR, 0);
+    wr_u16(&mut s, STAGE_ACTIVE_COUNT, 0);
+    wr_u16(&mut s, STAGE_BATCH_COUNT, 1);
+    wr_u32(&mut s, STAGE_TAIL_LEN, 0);
+    s[STAGE_KIND] = STAGE_KIND_PIKKUFOLD;
+    Ok(())
+}
+
+#[inline(never)]
+fn handle_verify_pkf_crank(
+    id: &Address,
+    pka: &mut AccountView,
+    stage: &mut AccountView,
+    max_steps_raw: u8,
+) -> ProgramResult {
+    if !pka.owned_by(id)
+        || !stage.owned_by(id)
+        || pka.data_len() < PKA_OFF_R_ACC
+        || stage.data_len() < STAGE_PKF_PAYLOAD_OFF
+    {
+        return Err(STATE);
+    }
+    let max_steps = max_steps_raw.max(1).min(8) as usize;
+    let pka_addr: [u8; 32] = *pka.address().as_array();
+    let mut p = pka.try_borrow_mut()?;
+    if p[PKA_OFF_RESERVED] != 0 {
+        return Err(ProgramError::Custom(ERR_INVALID_VK));
+    }
+    let params = read_pka_params(&p).map_err(|e| ProgramError::Custom(map_pkf_err(e)))?;
+    let crs_seed: [u8; 32] = p[PKA_OFF_CRS_SEED..PKA_OFF_CRS_SEED + 32].try_into().unwrap();
+    let expected_vk = pkf_vk_digest(&SolKeccak256, &pka_addr, &crs_seed, &params);
+
+    let mut s = stage.try_borrow_mut()?;
+    if &s[0..8] != STAGE_MAGIC
+        || s[STAGE_KIND] != STAGE_KIND_PIKKUFOLD
+        || &s[STAGE_VK_KEY..STAGE_VK_DIGEST] != &pka_addr
+        || &s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != &expected_vk
+    {
+        return Err(ProgramError::Custom(ERR_VK_MISMATCH));
+    }
+    let phase = s[STAGE_PHASE];
+    if phase == PHASE_VERIFIED {
+        return Ok(());
+    }
+    let payload_len = rd_u32(&s, STAGE_PROOF_LEN) as usize;
+    let written = rd_u32(&s, STAGE_WRITTEN) as usize;
+    let cm_bytes = params.cm_packed_bytes();
+    if written != payload_len
+        || payload_len != cm_bytes + 32 + params.proof_wire_bytes()
+        || s.len() < STAGE_PKF_PAYLOAD_OFF + payload_len
+    {
+        return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
+    }
+    let stage_tier = s[STAGE_TIER];
+    if lattice_tier_to_solana(params.tier) != stage_tier {
+        return Err(ProgramError::Custom(ERR_TIER_DOWNGRADE));
+    }
+    if phase == PHASE_WRITING {
+        let proof_tier_byte = s[STAGE_PKF_PAYLOAD_OFF + cm_bytes + 32 + 4];
+        if let Some(pt) = SecurityTier::from_u8(proof_tier_byte) {
+            if (pt as u8) < (params.tier as u8) {
+                return Err(ProgramError::Custom(ERR_TIER_DOWNGRADE));
+            }
+        }
+        s[STAGE_STATE_OFF..STAGE_PKF_PAYLOAD_OFF].fill(0);
+        s[STAGE_PHASE] = PHASE_VERIFYING;
+    }
+
+    let (head_and_scratch, body) = s.split_at_mut(STAGE_PKF_PAYLOAD_OFF);
+    let (head, scratch_bytes) = head_and_scratch.split_at_mut(STAGE_STATE_OFF);
+    let payload = &body[..payload_len];
+    let cm_fresh = &payload[..cm_bytes];
+    let bps2_bind: &[u8; 32] = payload[cm_bytes..cm_bytes + 32].try_into().unwrap();
+    let proof = &payload[cm_bytes + 32..];
+    let scratch = PikkuFoldScratch::from_bytes_mut(scratch_bytes).ok_or(STATE)?;
+
+    for _ in 0..max_steps {
+        let done = verify_fold_step_crank::<SolSha256>(&mut p, cm_fresh, bps2_bind, proof, scratch)
+            .map_err(|e| ProgramError::Custom(map_pkf_err(e)))?;
+        head[STAGE_CRANK_STEP] = scratch.phase_done;
+        if done.is_some() {
+            let epoch_after = rd_u32(&p, PKA_OFF_EPOCH_COUNT);
+            let b_acc_after = rd_u64(&p, PKA_OFF_B_ACC);
+            let cm_dig = pka_cm_acc_digest::<SolSha256>(&p, params.kappa as usize);
+            let u_dig = pka_u_acc_digest::<SolSha256>(&p);
+            let st_root = pkf_statements_root(
+                &SolKeccak256,
+                epoch_after,
+                b_acc_after,
+                &cm_dig,
+                &u_dig,
+                bps2_bind,
+            );
+            head[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&st_root);
+            head[STAGE_PHASE] = PHASE_VERIFIED;
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn handle_apply_pka_decider(
+    id: &Address,
+    authority: &AccountView,
+    pka: &mut AccountView,
+    data: &[u8],
+) -> ProgramResult {
+    if !authority.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !pka.owned_by(id) || pka.data_len() < PKA_OFF_R_ACC {
+        return Err(STATE);
+    }
+    let expected_cm_dig: &[u8; 32] = data[0..32].try_into().unwrap();
+    let decider_dig: &[u8; 32] = data[32..64].try_into().unwrap();
+    let mut p = pka.try_borrow_mut()?;
+    if p[PKA_OFF_RESERVED] != 0
+        || &p[PKA_OFF_AUTHORITY..PKA_OFF_AUTHORITY + 32] != authority.address().as_ref()
+    {
+        return Err(ProgramError::IncorrectAuthority);
+    }
+    apply_periodic_decider::<SolSha256>(&mut p, expected_cm_dig, decider_dig)
+        .map_err(|e| ProgramError::Custom(map_pkf_err(e)))
+}
+
+#[inline(never)]
+fn handle_close_pka(
+    id: &Address,
+    authority: &mut AccountView,
+    pka: &mut AccountView,
+) -> ProgramResult {
+    if !authority.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !pka.owned_by(id) || pka.data_len() < PKA_OFF_R_ACC {
+        return Err(STATE);
+    }
+    {
+        let p = pka.try_borrow()?;
+        if p[..4] != PIKKUFOLD_ACC_MAGIC {
+            return Err(STATE);
+        }
+        if &p[PKA_OFF_AUTHORITY..PKA_OFF_AUTHORITY + 32] != authority.address().as_ref() {
+            return Err(ProgramError::IncorrectAuthority);
+        }
+    }
+    wipe_close_and_refund(pka, authority)
+}
+
+#[inline(never)]
+fn handle_init_olab_stage(
+    id: &Address,
+    writer: &AccountView,
+    stage: &mut AccountView,
+    data: &[u8],
+) -> ProgramResult {
+    let salt = &data[0..32];
+    let vk_digest = &data[32..64];
+    let statements_root = &data[64..96];
+    let tier = data[96];
+    let proof_len = rd_u32(data, 97) as usize;
+    let max_lane_rings = rd_u32(data, 101) as usize;
+    if solana_tier_to_lattice(tier).is_none()
+        || proof_len < 662
+        || proof_len > MAX_OLAB_PROOF_BYTES
+        || max_lane_rings == 0
+        || max_lane_rings > MAX_OLAB_LANE_RINGS
+    {
+        return Err(BAD);
+    }
+    let tail_len = olab_stage_tail_len(proof_len, max_lane_rings);
+    let final_size = STAGE_OLAB_PAYLOAD_OFF + proof_len + tail_len;
+    let init_size = final_size.min(MAX_RESIZE_STEP);
+    create_pda_funded(
+        id,
+        writer,
+        stage,
+        &[STAGE_SEED, writer.address().as_ref(), salt],
+        init_size,
+        final_size,
+    )?;
+    let mut s = stage.try_borrow_mut()?;
+    s[0..8].copy_from_slice(STAGE_MAGIC);
+    s[STAGE_WRITER..STAGE_VK_KEY].copy_from_slice(writer.address().as_ref());
+    s[STAGE_VK_KEY..STAGE_VK_DIGEST].fill(0);
+    s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(vk_digest);
+    s[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(statements_root);
+    s[STAGE_TIER] = tier;
+    s[STAGE_PHASE] = PHASE_WRITING;
+    s[STAGE_CRANK_STEP] = 0;
+    s[STAGE_TREE_CURSOR] = 0;
+    wr_u32(&mut s, STAGE_PROOF_LEN, proof_len as u32);
+    wr_u32(&mut s, STAGE_WRITTEN, 0);
+    wr_u32(&mut s, STAGE_ROW_CURSOR, 0);
+    wr_u32(&mut s, STAGE_PROOF_CURSOR, 0);
+    wr_u16(&mut s, STAGE_ACTIVE_COUNT, 0);
+    wr_u16(&mut s, STAGE_BATCH_COUNT, 1);
+    wr_u32(&mut s, STAGE_TAIL_LEN, tail_len as u32);
+    s[STAGE_KIND] = STAGE_KIND_OUTERLAB;
+    Ok(())
+}
+
+#[inline(never)]
+fn handle_verify_olab_crank(
+    id: &Address,
+    stage: &mut AccountView,
+    max_steps_raw: u8,
+) -> ProgramResult {
+    if !stage.owned_by(id) || stage.data_len() < STAGE_OLAB_PAYLOAD_OFF {
+        return Err(STATE);
+    }
+    let max_steps = max_steps_raw.max(1).min(32) as usize;
+    let mut s = stage.try_borrow_mut()?;
+    if &s[0..8] != STAGE_MAGIC || s[STAGE_KIND] != STAGE_KIND_OUTERLAB {
+        return Err(STATE);
+    }
+    let phase = s[STAGE_PHASE];
+    if phase == PHASE_VERIFIED {
+        return Ok(());
+    }
+    let tier = s[STAGE_TIER];
+    let expected_tier = solana_tier_to_lattice(tier).ok_or(STATE)?;
+    let proof_len = rd_u32(&s, STAGE_PROOF_LEN) as usize;
+    let written = rd_u32(&s, STAGE_WRITTEN) as usize;
+    let tail_len = rd_u32(&s, STAGE_TAIL_LEN) as usize;
+    if written != proof_len || s.len() < STAGE_OLAB_PAYLOAD_OFF + proof_len + tail_len {
+        return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
+    }
+    if phase == PHASE_WRITING {
+        let payload = &s[STAGE_OLAB_PAYLOAD_OFF..STAGE_OLAB_PAYLOAD_OFF + proof_len];
+        let (hdr, _) = parse_olb_header(payload)
+            .map_err(|e| ProgramError::Custom(map_olab_err(e)))?;
+        if (hdr.tier as u8) < (expected_tier as u8) {
+            return Err(ProgramError::Custom(ERR_TIER_DOWNGRADE));
+        }
+        if hdr.tier != expected_tier {
+            return Err(ProgramError::Custom(ERR_PROOF_FORMAT));
+        }
+        let vk_d = olab_vk_digest(
+            &SolKeccak256,
+            hdr.tier,
+            hdr.n0,
+            hdr.in_bound_sq,
+            &hdr.rounds[..hdr.num_rounds],
+            &hdr.crs_seed,
+            &hdr.lane_seed,
+        );
+        if &s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != &vk_d {
+            return Err(ProgramError::Custom(ERR_VK_MISMATCH));
+        }
+        let st_r = olab_statements_root(&SolKeccak256, &hdr.statement_digest, &hdr.rhs);
+        if &s[STAGE_STATEMENTS_ROOT..STAGE_TIER] != &st_r {
+            return Err(ProgramError::Custom(ERR_PUBLIC_IO_MISMATCH));
+        }
+        s[STAGE_STATE_OFF..STAGE_OLAB_PAYLOAD_OFF].fill(0);
+        s[STAGE_PHASE] = PHASE_VERIFYING;
+    }
+
+    let lane_rel = olab_lane_offset(proof_len) - STAGE_OLAB_PAYLOAD_OFF;
+    let (head_and_state, rest) = s.split_at_mut(STAGE_OLAB_PAYLOAD_OFF);
+    let (head, state_bytes) = head_and_state.split_at_mut(STAGE_STATE_OFF);
+    let (payload_and_pad, lane_bytes) = rest.split_at_mut(lane_rel);
+    let payload = &payload_and_pad[..proof_len];
+    let st = OlabState::from_bytes_mut(state_bytes).ok_or(STATE)?;
+
+    for _ in 0..max_steps {
+        let done = olab_verify_crank_step(st, expected_tier, payload, lane_bytes)
+            .map_err(|e| ProgramError::Custom(map_olab_err(e)))?;
+        head[STAGE_CRANK_STEP] = st.step;
+        if done {
+            head[STAGE_PHASE] = PHASE_VERIFIED;
+            break;
+        }
+    }
+    Ok(())
 }

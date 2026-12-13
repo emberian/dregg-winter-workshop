@@ -256,7 +256,7 @@ def clearingKatLines : List String :=
   let (bytes, pin) := r1csTapeCborBytesAndPin tape
   ["# Lean-computed known-answer vectors (written by `lake exe dsig-emit`; do not edit).",
    s!"pin clearing_r1cs {bytes.size} {pin}"] ++
-  clearingCases.flatMap (r1csRecord tape) ++ poseidon2KatLines
+  clearingCases.flatMap (r1csRecord tape)
 
 def renderLines (ls : List String) : String :=
   String.join (ls.map fun l => l ++ "\n")

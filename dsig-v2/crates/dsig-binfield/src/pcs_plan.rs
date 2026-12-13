@@ -167,7 +167,7 @@ mod tests {
 
     fn level(p: &BinPcsParams) -> f64 {
         match p.target {
-            BinTarget::Qrom128 => p.qrom_bits,
+            BinTarget::Qrom128 | BinTarget::Qrom148 => p.qrom_bits,
             _ => p.classical_bits,
         }
     }

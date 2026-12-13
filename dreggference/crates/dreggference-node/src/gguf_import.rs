@@ -45,12 +45,19 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use bonsai_model::{BonsaiConfig, MtpConfig};
+use bonsai_model::{
+    AlgebraicProfile, BonsaiConfig, FfnMode, MixerMode, MtpConfig, NormMode, NormPolicy,
+};
+pub use bonsai_model::fast_lm_head::{
+    decode_ptq1_trit_block, decode_q4_0_block, f16_to_f32_fast as f16_to_f32,
+    QuantizedActivations, ScaleQuantMode, PTQ1_0_BLOCK_BYTES, PTQ1_0_BLOCK_ELEMS,
+    PTQ1_SHARED_EXP_MAX_BITS, PTQ1_SHARED_EXP_MIN_BITS, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMS,
+};
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{h_matrix_root_ntt, StreamParams};
 use dark_pouw::xof::Digest;
 use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
-use dreggference_wire::col_dispute::{PTQ1_BLOCK_BYTES, TILE};
+use dreggference_wire::col_dispute::TILE;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -66,12 +73,6 @@ pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q4_0: u32 = 2;
 /// `ggml_type` of `PTQ1_0`.
 pub const GGML_TYPE_PTQ1_0: u32 = 143;
-/// Bytes per `128`-weight `PTQ1_0` block: `26` packed trit bytes and an `f16` scale.
-pub const PTQ1_0_BLOCK_BYTES: usize = PTQ1_BLOCK_BYTES;
-/// Weights per `Q4_0` block (`QK4_0 = 32`).
-pub const Q4_0_BLOCK_ELEMS: usize = 32;
-/// Bytes per `32`-weight `Q4_0` block: `f16` scale (`2 B`) followed by `16` packed nibble bytes.
-pub const Q4_0_BLOCK_BYTES: usize = 18;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: u64 = 32;
@@ -190,14 +191,36 @@ pub struct GgufArchMeta {
     pub nextn_predict_layers: Option<u32>,
 }
 
+/// Parsed `prism.algebraic.*` co-design metadata from a distilled `Algebraic3` GGUF v3 header.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PrismAlgebraicMeta {
+    pub version: Option<u32>,
+    pub stage: Option<String>,
+    pub chunk_size: Option<u32>,
+    pub anchor_cadence: Option<u32>,
+    pub bpmax_shift_c: Option<f32>,
+    pub gdn_mixer_mode: Option<String>,
+    pub attn_mixer_mode: Option<String>,
+    pub ffn_mode: Option<String>,
+    pub norm_policy: Option<String>,
+    pub anchor_barriers: Option<Vec<u32>>,
+    pub attn_norm_modes: Option<Vec<u32>>,
+    pub post_norm_modes: Option<Vec<u32>>,
+    pub bpmax_rd: Option<Vec<f32>>,
+    pub mtp_attn_mode: Option<String>,
+    pub mtp_ffn_mode: Option<String>,
+    pub mtp_bpmax_rd: Option<Vec<f32>>,
+}
+
 /// Parsed GGUF header: architecture metadata, optional `prism.hadamard.*` rotation metadata,
-/// and the full tensor table.
+/// optional `prism.algebraic.*` co-design metadata, and the full tensor table.
 #[derive(Clone, Debug)]
 pub struct GgufHeader {
     pub architecture: Option<String>,
     pub model_name: Option<String>,
     pub arch_meta: GgufArchMeta,
     pub hadamard: Option<PrismHadamardMeta>,
+    pub algebraic: Option<PrismAlgebraicMeta>,
     pub tensors: Vec<TensorInfo>,
     /// Absolute file offset of the tensor-data section.
     pub data_start: u64,
@@ -306,6 +329,20 @@ fn rd_u32_array<R: Read>(r: &mut R) -> Result<Vec<u32>, InferenceError> {
     out.reserve((n as usize).min(4096));
     for _ in 0..n {
         out.push(rd_u32_compat(r, item)?);
+    }
+    Ok(out)
+}
+
+fn rd_f32_array<R: Read>(r: &mut R) -> Result<Vec<f32>, InferenceError> {
+    let item = rd_u32(r)?;
+    let n = rd_u64(r)?;
+    if n > MAX_COUNT {
+        return Err(bad("metadata f32 array too large"));
+    }
+    let mut out = Vec::new();
+    out.reserve((n as usize).min(4096));
+    for _ in 0..n {
+        out.push(rd_f32_compat(r, item)?);
     }
     Ok(out)
 }
@@ -442,6 +479,7 @@ impl GgufHeader {
         let mut model_name = None;
         let mut arch_meta = GgufArchMeta::default();
         let mut hadamard_acc: Option<PrismHadamardMeta> = None;
+        let mut algebraic_acc: Option<PrismAlgebraicMeta> = None;
 
         for _ in 0..n_kv {
             let key = rd_string(r)?;
@@ -466,6 +504,27 @@ impl GgufHeader {
                     ("inverse_weight_names", 9) => hm.inverse_weight_names = rd_string_array(r)?,
                     ("sign_widths", 9) => hm.sign_widths = rd_u32_array(r)?,
                     ("sign_values", 9) => hm.sign_values = rd_sign_i8_array(r)?,
+                    _ => skip_value(r, ty, 0)?,
+                }
+            } else if let Some(akey) = key.strip_prefix("prism.algebraic.") {
+                let am = algebraic_acc.get_or_insert_with(PrismAlgebraicMeta::default);
+                match (akey, ty) {
+                    ("version", _) => am.version = Some(rd_u32_compat(r, ty)?),
+                    ("stage", 8) => am.stage = Some(rd_string(r)?),
+                    ("chunk_size", _) => am.chunk_size = Some(rd_u32_compat(r, ty)?),
+                    ("anchor_cadence", _) => am.anchor_cadence = Some(rd_u32_compat(r, ty)?),
+                    ("bpmax_shift_c", _) => am.bpmax_shift_c = Some(rd_f32_compat(r, ty)?),
+                    ("gdn_mixer_mode", 8) => am.gdn_mixer_mode = Some(rd_string(r)?),
+                    ("attn_mixer_mode", 8) => am.attn_mixer_mode = Some(rd_string(r)?),
+                    ("ffn_mode", 8) => am.ffn_mode = Some(rd_string(r)?),
+                    ("norm_policy", 8) => am.norm_policy = Some(rd_string(r)?),
+                    ("anchor_barriers", 9) => am.anchor_barriers = Some(rd_u32_array(r)?),
+                    ("attn_norm_modes", 9) => am.attn_norm_modes = Some(rd_u32_array(r)?),
+                    ("post_norm_modes", 9) => am.post_norm_modes = Some(rd_u32_array(r)?),
+                    ("bpmax_rd", 9) => am.bpmax_rd = Some(rd_f32_array(r)?),
+                    ("mtp_attn_mode", 8) => am.mtp_attn_mode = Some(rd_string(r)?),
+                    ("mtp_ffn_mode", 8) => am.mtp_ffn_mode = Some(rd_string(r)?),
+                    ("mtp_bpmax_rd", 9) => am.mtp_bpmax_rd = Some(rd_f32_array(r)?),
                     _ => skip_value(r, ty, 0)?,
                 }
             } else if let Some(suf) = arch_suffix(&key) {
@@ -569,6 +628,7 @@ impl GgufHeader {
             model_name,
             arch_meta,
             hadamard: hadamard_acc,
+            algebraic: algebraic_acc,
             tensors,
             data_start,
             file_len,
@@ -660,7 +720,9 @@ impl GgufHeader {
             .collect()
     }
 
-    /// Derive a [`BonsaiConfig`] from this GGUF header's metadata and tensor shapes.
+    /// Derive a [`BonsaiConfig`] from this GGUF header's metadata and tensor shapes,
+    /// sourcing unset architecture defaults from canonical [`BonsaiConfig::bonsai_2b`] /
+    /// [`BonsaiConfig::bonsai_27b`].
     pub fn to_bonsai_config(&self) -> Result<BonsaiConfig, InferenceError> {
         let m = &self.arch_meta;
         let hidden_size = m
@@ -668,10 +730,16 @@ impl GgufHeader {
             .map(|v| v as usize)
             .or_else(|| self.find_tensor("output_norm.weight").map(|t| t.dims[0] as usize))
             .ok_or_else(|| bad("missing embedding_length / output_norm.weight"))?;
+        let base_2b = BonsaiConfig::bonsai_2b();
+        let defaults = if hidden_size <= base_2b.hidden_size {
+            base_2b
+        } else {
+            BonsaiConfig::bonsai_27b()
+        };
         let num_layers = self
             .trunk_block_count()
             .map(|v| v as usize)
-            .unwrap_or_else(|| if hidden_size <= 2048 { 24 } else { 64 });
+            .unwrap_or(defaults.num_layers);
         if num_layers == 0 || num_layers > 1024 {
             return Err(bad(format!("implausible block_count {num_layers} (must be in 1..=1024)")));
         }
@@ -683,7 +751,7 @@ impl GgufHeader {
                     .and_then(|t| t.dims.get(1).copied())
                     .map(|v| v as usize)
             })
-            .unwrap_or(if hidden_size <= 2048 { 6144 } else { 17_408 });
+            .unwrap_or(defaults.intermediate_size);
         let vocab_size = m
             .vocab_size
             .map(|v| v as usize)
@@ -697,22 +765,28 @@ impl GgufHeader {
                     .and_then(|t| t.dims.get(1).copied())
                     .map(|v| v as usize)
             })
-            .unwrap_or(248_320);
+            .unwrap_or(defaults.vocab_size);
         let hadamard_block = self
             .hadamard
             .as_ref()
             .map(|h| h.block_size as usize)
-            .unwrap_or(if hidden_size <= 2048 { 512 } else { 1024 });
+            .unwrap_or(defaults.hadamard_block);
         let tie_word_embeddings = self
             .hadamard
             .as_ref()
             .map(|h| h.tied_output)
             .unwrap_or_else(|| self.find_tensor("output.weight").is_none());
-        let linear_head_dim = m.ssm_state_size.unwrap_or(128) as usize;
+        let linear_head_dim = m
+            .ssm_state_size
+            .map(|v| v as usize)
+            .unwrap_or(defaults.linear_head_dim);
         if linear_head_dim == 0 {
             return Err(bad("ssm.state_size must be > 0"));
         }
-        let linear_num_key_heads = m.ssm_group_count.unwrap_or(16) as usize;
+        let linear_num_key_heads = m
+            .ssm_group_count
+            .map(|v| v as usize)
+            .unwrap_or(defaults.linear_num_key_heads);
         if linear_num_key_heads == 0 {
             return Err(bad("ssm.group_count must be > 0"));
         }
@@ -726,24 +800,28 @@ impl GgufHeader {
                 )));
             }
             iu / linear_head_dim
-        } else if hidden_size <= 2048 {
-            16
         } else {
-            48
+            defaults.linear_num_value_heads
         };
         if linear_num_value_heads == 0 {
             return Err(bad("ssm.time_step_rank / linear_num_value_heads must be > 0"));
         }
-        let full_attention_interval = m.full_attention_interval.unwrap_or(4) as usize;
-        let head_dim = m.attention_key_length.unwrap_or(256) as usize;
+        let full_attention_interval = m
+            .full_attention_interval
+            .map(|v| v as usize)
+            .unwrap_or(defaults.full_attention_interval);
+        let head_dim = m
+            .attention_key_length
+            .map(|v| v as usize)
+            .unwrap_or(defaults.head_dim);
         let num_attention_heads = m
             .attention_head_count
             .map(|v| v as usize)
-            .unwrap_or(if hidden_size <= 2048 { 8 } else { 24 });
+            .unwrap_or(defaults.num_attention_heads);
         let num_key_value_heads = m
             .attention_head_count_kv
             .map(|v| v as usize)
-            .unwrap_or(if hidden_size <= 2048 { 2 } else { 4 });
+            .unwrap_or(defaults.num_key_value_heads);
         if hidden_size == 0
             || num_layers == 0
             || intermediate_size == 0
@@ -755,16 +833,28 @@ impl GgufHeader {
         {
             return Err(bad("GGUF architecture dimensions must all be > 0"));
         }
-        let linear_conv_kernel_dim = m.ssm_conv_kernel.unwrap_or(4) as usize;
+        let linear_conv_kernel_dim = m
+            .ssm_conv_kernel
+            .map(|v| v as usize)
+            .unwrap_or(defaults.linear_conv_kernel_dim);
         if linear_conv_kernel_dim == 0 {
             return Err(bad("ssm.conv_kernel must be > 0"));
         }
-        let rotary_dim = m.rope_dimension_count.unwrap_or(64) as usize;
-        let rope_theta = f64::from(m.rope_freq_base.unwrap_or(1e7));
+        let rotary_dim = m
+            .rope_dimension_count
+            .map(|v| v as usize)
+            .unwrap_or(defaults.rotary_dim);
+        let rope_theta = m
+            .rope_freq_base
+            .map(f64::from)
+            .unwrap_or(defaults.rope_theta);
         if !rope_theta.is_finite() || rope_theta <= 0.0 {
             return Err(bad(format!("rope.freq_base {rope_theta} must be finite and > 0")));
         }
-        let rms_norm_eps = f64::from(m.rms_norm_eps.unwrap_or(1e-6));
+        let rms_norm_eps = m
+            .rms_norm_eps
+            .map(f64::from)
+            .unwrap_or(defaults.rms_norm_eps);
         if !rms_norm_eps.is_finite() || rms_norm_eps <= 0.0 {
             return Err(bad(format!(
                 "attention.layer_norm_rms_epsilon {rms_norm_eps} must be finite and > 0"
@@ -796,7 +886,7 @@ impl GgufHeader {
             tie_word_embeddings,
             rms_norm_eps,
             hadamard_block,
-            group_size: TILE,
+            group_size: defaults.group_size,
             linear_num_key_heads,
             linear_num_value_heads,
             linear_head_dim,
@@ -811,6 +901,132 @@ impl GgufHeader {
         };
         cfg.validate().map_err(bad)?;
         Ok(cfg)
+    }
+
+    /// Derive the [`AlgebraicProfile`] for `cfg` from `prism.algebraic.*` metadata (defaulting to
+    /// [`AlgebraicProfile::stock`] when no `prism.algebraic.*` keys are present).
+    pub fn to_algebraic_profile(&self, cfg: &BonsaiConfig) -> Result<AlgebraicProfile, InferenceError> {
+        let mut algebraic = AlgebraicProfile::stock(cfg);
+        let Some(ref am) = self.algebraic else {
+            return Ok(algebraic);
+        };
+        if am.version.is_none() && am.stage.is_none() {
+            return Ok(algebraic);
+        }
+        algebraic.version = am.version.unwrap_or(1);
+        if let Some(ref st) = am.stage {
+            algebraic.stage = st.clone();
+        }
+        let chunk_size = am.chunk_size.unwrap_or(32) as usize;
+        if chunk_size == 0 {
+            return Err(bad("prism.algebraic.chunk_size must be > 0"));
+        }
+        algebraic.chunk_size = chunk_size;
+        algebraic.anchor_cadence = am.anchor_cadence.map(|v| v as usize);
+        let shift_c = f64::from(am.bpmax_shift_c.unwrap_or(4.0));
+        if !shift_c.is_finite() {
+            return Err(bad("prism.algebraic.bpmax_shift_c must be finite"));
+        }
+        algebraic.bpmax_shift_c = shift_c;
+
+        algebraic.gdn_mixer_mode = match am.gdn_mixer_mode.as_deref() {
+            None | Some("gdn") => MixerMode::Gdn,
+            Some("chunked_power_retention_p2") => MixerMode::ChunkedPowerRetentionP2 { chunk_size },
+            Some(other) => {
+                return Err(bad(format!("unsupported prism.algebraic.gdn_mixer_mode '{other}'")));
+            }
+        };
+        algebraic.attn_mixer_mode = match am.attn_mixer_mode.as_deref() {
+            None | Some("softmax_gqa") => MixerMode::SoftmaxGqa,
+            Some("bpmax_p4") => MixerMode::BpMaxP4 { shift_c },
+            Some(other) => {
+                return Err(bad(format!("unsupported prism.algebraic.attn_mixer_mode '{other}'")));
+            }
+        };
+        algebraic.ffn_mode = match am.ffn_mode.as_deref() {
+            None | Some("swiglu") => FfnMode::SwiGlu,
+            Some("bilinear_glu") => FfnMode::BilinearGlu,
+            Some(other) => {
+                return Err(bad(format!("unsupported prism.algebraic.ffn_mode '{other}'")));
+            }
+        };
+        let parse_norm_modes = |label: &str, raw: &Option<Vec<u32>>| -> Result<Option<Vec<NormMode>>, InferenceError> {
+            match raw {
+                None => Ok(None),
+                Some(arr) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for &v in arr {
+                        match v {
+                            0 => out.push(NormMode::RmsNorm),
+                            1 => out.push(NormMode::IdentityScale),
+                            2 => out.push(NormMode::Identity),
+                            other => {
+                                return Err(bad(format!("invalid {label} entry {other} (expected 0..=2)")));
+                            }
+                        }
+                    }
+                    Ok(Some(out))
+                }
+            }
+        };
+        let num_layers = cfg.num_layers;
+        let anchors: Vec<usize> = match &am.anchor_barriers {
+            Some(arr) => arr.iter().map(|&v| v as usize).collect(),
+            None => match algebraic.anchor_cadence {
+                Some(cad) => AlgebraicProfile::anchor_barriers_for_cadence(num_layers, cad),
+                None => AlgebraicProfile::default_anchor_barriers(num_layers),
+            },
+        };
+        let attn_nm = parse_norm_modes("prism.algebraic.attn_norm_modes", &am.attn_norm_modes)?;
+        let post_nm = parse_norm_modes("prism.algebraic.post_norm_modes", &am.post_norm_modes)?;
+        let all_rms = attn_nm
+            .as_ref()
+            .is_none_or(|v| v.iter().all(|&m| m == NormMode::RmsNorm))
+            && post_nm
+                .as_ref()
+                .is_none_or(|v| v.iter().all(|&m| m == NormMode::RmsNorm));
+        match am.norm_policy.as_deref() {
+            None | Some("all_rmsnorm") if all_rms => {
+                algebraic.norm_policy = NormPolicy::AllRmsNorm;
+            }
+            Some("periodic_anchors") | None | Some("all_rmsnorm") => {
+                algebraic.norm_policy = NormPolicy::PeriodicAnchors {
+                    anchor_barriers: anchors,
+                    attn_norm_modes: attn_nm.unwrap_or_else(|| vec![NormMode::RmsNorm; num_layers]),
+                    post_norm_modes: post_nm.unwrap_or_else(|| vec![NormMode::RmsNorm; num_layers]),
+                };
+            }
+            Some(other) => {
+                return Err(bad(format!("unsupported prism.algebraic.norm_policy '{other}'")));
+            }
+        }
+        if let Some(ref rds) = am.bpmax_rd {
+            if rds.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                return Err(bad("prism.algebraic.bpmax_rd entries must be finite and > 0"));
+            }
+            algebraic.bpmax_rd = rds.clone();
+        }
+        algebraic.mtp_attn_mode = match am.mtp_attn_mode.as_deref() {
+            None | Some("softmax_gqa") => MixerMode::SoftmaxGqa,
+            Some("bpmax_p4") => MixerMode::BpMaxP4 { shift_c },
+            Some(other) => {
+                return Err(bad(format!("unsupported prism.algebraic.mtp_attn_mode '{other}'")));
+            }
+        };
+        algebraic.mtp_ffn_mode = match am.mtp_ffn_mode.as_deref() {
+            None | Some("swiglu") => FfnMode::SwiGlu,
+            Some("bilinear_glu") => FfnMode::BilinearGlu,
+            Some(other) => {
+                return Err(bad(format!("unsupported prism.algebraic.mtp_ffn_mode '{other}'")));
+            }
+        };
+        if let Some(ref mrds) = am.mtp_bpmax_rd {
+            if mrds.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                return Err(bad("prism.algebraic.mtp_bpmax_rd entries must be finite and > 0"));
+            }
+            algebraic.mtp_bpmax_rd = Some(mrds.clone());
+        }
+        Ok(algebraic)
     }
 
     /// Read an `F32` or `F16` tensor from the GGUF file as a flat `Vec<f32>`.
@@ -1008,182 +1224,27 @@ impl GgufHeader {
     }
 }
 
-/// `f16` bits to `f32`.
-pub fn f16_to_f32(h: u16) -> f32 {
-    let (s, e, m) = ((h >> 15) & 1, (h >> 10) & 0x1f, u32::from(h & 0x3ff));
-    let sign = if s == 1 { -1.0f32 } else { 1.0 };
-    match e {
-        0 => sign * (m as f32) * 2f32.powi(-24),
-        31 if m == 0 => sign * f32::INFINITY,
-        31 => f32::NAN,
-        _ => sign * (1.0 + m as f32 / 1024.0) * 2f32.powi(i32::from(e) - 15),
-    }
-}
-
 /// Exact `f16` bits of the integer `1 <= q <= 2048`.
 fn f16_of_small_int(q: u32) -> u16 {
     let e = 31 - q.leading_zeros();
     (((e + 15) << 10) | ((q << (10 - e)) & 0x3ff)) as u16
 }
 
-/// A 26-byte block that decodes to 128 zero trits: per strip, the first byte whose planes all
-/// decode to digit 1 (trit 0).
+/// A 26-byte block that decodes to 128 zero trits (via canonical [`bonsai_model::algebraic::pack_ptq1_0_block`]).
 fn zero_block() -> [u8; 26] {
-    let powers = [1u8, 3, 9, 27, 81];
-    let byte_for = |planes: usize| {
-        (0..=255u8)
-            .find(|&b| {
-                powers[..planes]
-                    .iter()
-                    .all(|&p| (86..=170).contains(&b.wrapping_mul(p)))
-            })
-            .expect("a zero-trit byte exists")
-    };
-    let mut z = [0u8; 26];
-    z[..24].fill(byte_for(5));
-    z[24..].fill(byte_for(4));
-    z
-}
-
-/// Decode one 26-byte packed `PTQ1_0` trit block into 128 signed trits in `{-1, 0, +1}`.
-///
-/// Strip layout: bytes `0..16` carry planes `0..5` of trits `p * 16 + i`, bytes `16..24` planes `0..5` of
-/// trits `80 + p * 8 + i`, bytes `24..26` planes `0..4` of trits `120 + p * 2 + i`. Trit `p` of byte `b` is
-/// `((b * 3^p mod 256) * 3 >> 8) - 1`; computed arithmetically over each strip it vectorizes, which beats a
-/// byte-indexed table gather.
-#[inline]
-pub fn decode_ptq1_trit_block(packed: &[u8], out: &mut [i8; 128]) {
-    let powers = [1u8, 3, 9, 27, 81];
-    let mut idx = 0usize;
-    for (strip, planes) in [(&packed[..16], 5usize), (&packed[16..24], 5), (&packed[24..26], 4)] {
-        for &power in &powers[..planes] {
-            for &b in strip {
-                let digit = b.wrapping_mul(power);
-                out[idx] = (((u16::from(digit) * 3) >> 8) as i16 - 1) as i8;
-                idx += 1;
-            }
-        }
-    }
-    debug_assert_eq!(idx, 128);
+    let blk = bonsai_model::algebraic::pack_ptq1_0_block(&[0i8; PTQ1_0_BLOCK_ELEMS], 0);
+    blk[..26].try_into().unwrap()
 }
 
 /// Decode raw GGUF `PTQ1_0` bytes (`N` rows of `K / 128` blocks) into exact trits (`N x K` row-major)
-/// and exact `f32` group scales (`N x (K / 128)` row-major).
+/// and exact `f32` group scales (`N x (K / 128)` row-major), delegating to canonical
+/// [`bonsai_model::algebraic::decode_ptq1_0_matrix`].
 pub fn decode_ptq1_f32_blocks(
     rows: &[u8],
     k: usize,
     n: usize,
 ) -> Result<(Vec<i8>, Vec<f32>), InferenceError> {
-    if k < TILE || k % TILE != 0 || n == 0 {
-        return Err(bad(format!("shape {k} x {n} is invalid for PTQ1_0")));
-    }
-    let kb = k / TILE;
-    let need = n * kb * PTQ1_0_BLOCK_BYTES;
-    if rows.len() != need {
-        return Err(bad(format!(
-            "tensor holds {} bytes, expected {need}",
-            rows.len()
-        )));
-    }
-    let mut trits = vec![0i8; n * k];
-    let mut scales = vec![0f32; n * kb];
-    for col in 0..n {
-        for bl in 0..kb {
-            let blk = &rows[(col * kb + bl) * PTQ1_0_BLOCK_BYTES..][..PTQ1_0_BLOCK_BYTES];
-            let d = f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
-            if !d.is_finite() || d < 0.0 {
-                return Err(bad(format!(
-                    "column {col} group {bl}: scale {d} is not finite non-negative"
-                )));
-            }
-            scales[col * kb + bl] = d;
-            let dst = &mut trits[col * k + bl * TILE..col * k + (bl + 1) * TILE];
-            decode_ptq1_trit_block(&blk[..26], dst.try_into().unwrap());
-        }
-    }
-    Ok((trits, scales))
-}
-
-/// Smallest mantissa bit width `M` accepted by [`ScaleQuantMode::ColSharedExp`].
-pub const PTQ1_SHARED_EXP_MIN_BITS: u8 = 11;
-/// Largest mantissa bit width `M` accepted by [`ScaleQuantMode::ColSharedExp`].
-pub const PTQ1_SHARED_EXP_MAX_BITS: u8 = 14;
-
-/// Per-column scale quantization mode for `PTQ1_0` weights.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ScaleQuantMode {
-    /// Per-column max-normalized `M = 7` integer scales `m_{g,j} in [0..=127]` (`i8` `.ptq1` compatible).
-    #[default]
-    ColMaxNorm7,
-    /// Per-column max-normalized `M = 8` unsigned integer scales `m_{g,j} in [0..=255]` (`u8`).
-    ColMaxNorm8,
-    /// Per-column shared-exponent `M`-bit integer scales (`M in 11..=14`; exact/lossless for `f16` at `M = 14`).
-    ColSharedExp(u8),
-}
-
-impl ScaleQuantMode {
-    /// Scale mantissa bit width `M`.
-    pub fn bits(self) -> u8 {
-        match self {
-            Self::ColMaxNorm7 => 7,
-            Self::ColMaxNorm8 => 8,
-            Self::ColSharedExp(m) => m,
-        }
-    }
-
-    /// Maximum quantized integer scale `2^M - 1`.
-    pub fn q_max(self) -> Result<u32, InferenceError> {
-        match self {
-            Self::ColMaxNorm7 => Ok(127),
-            Self::ColMaxNorm8 => Ok(255),
-            Self::ColSharedExp(m) if (PTQ1_SHARED_EXP_MIN_BITS..=PTQ1_SHARED_EXP_MAX_BITS).contains(&m) => {
-                Ok((1u32 << m) - 1)
-            }
-            Self::ColSharedExp(m) => Err(bad(format!(
-                "ColSharedExp bit width {m} out of supported range {PTQ1_SHARED_EXP_MIN_BITS}..={PTQ1_SHARED_EXP_MAX_BITS}"
-            ))),
-        }
-    }
-
-    /// Compute `(col_scale_j, q_max)` for a column whose maximum group scale is `s_max`.
-    #[inline]
-    pub fn column_step(self, s_max: f32) -> Result<(f32, u32), InferenceError> {
-        let q_max = self.q_max()?;
-        if s_max == 0.0 {
-            return Ok((0.0, q_max));
-        }
-        let step = match self {
-            Self::ColMaxNorm7 | Self::ColMaxNorm8 => s_max / (q_max as f32),
-            Self::ColSharedExp(m) => {
-                // e_max_j = floor(log2(s_max)), col_scale[j] = 2^{e_max_j - (M - 1)}.
-                let e_max = s_max.log2().floor() as i32;
-                2f32.powi(e_max - (i32::from(m) - 1))
-            }
-        };
-        Ok((step, q_max))
-    }
-
-    /// Quantize one non-negative group scale `d` in a column with maximum `s_max` and step `step`.
-    /// Uses `f64` ratio `(d * q_max / s_max).round()` for max-normalized modes so `d == s_max`
-    /// maps to `q_max` without intermediate `f32` division drift and aligns bit-for-bit with C++
-    /// `tern_weight_set_scales`.
-    #[inline]
-    pub fn quantize_group(self, d: f32, s_max: f32, step: f32, q_max: u32) -> u32 {
-        if d <= 0.0 || s_max <= 0.0 || step <= 0.0 {
-            return 0;
-        }
-        let qm_f = f64::from(q_max);
-        match self {
-            Self::ColMaxNorm7 | Self::ColMaxNorm8 => {
-                ((f64::from(d) * qm_f) / f64::from(s_max))
-                    .round()
-                    .clamp(0.0, qm_f) as u32
-            }
-            Self::ColSharedExp(_) => (f64::from(d) / f64::from(step))
-                .round()
-                .clamp(0.0, qm_f) as u32,
-        }
-    }
+    bonsai_model::algebraic::decode_ptq1_0_matrix(rows, k, n).map_err(bad)
 }
 
 /// Per-matrix result of per-column scale requantization; error statistics cover non-zero groups.
@@ -1341,7 +1402,7 @@ pub fn quantize_ptq1_columns(
             col_scales[col] = 0.0;
             continue;
         }
-        let (step, q_max) = mode.column_step(s_max)?;
+        let (step, q_max) = mode.column_step(s_max).map_err(bad)?;
         col_scales[col] = step;
         max_step = max_step.max(step);
         for bl in 0..kb {
@@ -1379,23 +1440,6 @@ pub fn quantize_ptq1_columns(
         col_scales,
         stats,
     })
-}
-
-/// Decode one 18-byte GGUF `Q4_0` block (`f16` scale `d` + 16 split-half nibble bytes) into
-/// `32` signed integer nibbles in `[-8, +7]` and return `d` (which may be negative per `ggml`).
-///
-/// Matches `ggml`'s `dequantize_row_q4_0` layout: low nibbles of `qs[0..16]` fill positions
-/// `0..16` and high nibbles fill positions `16..32`.
-#[inline]
-pub fn decode_q4_0_block(blk: &[u8], out: &mut [i8; Q4_0_BLOCK_ELEMS]) -> f32 {
-    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-    let qs = &blk[2..18];
-    for j in 0..16 {
-        let b = qs[j];
-        out[j] = ((b & 0x0F) as i8) - 8;
-        out[16 + j] = ((b >> 4) as i8) - 8;
-    }
-    d
 }
 
 /// Per-column integer-quantized `Q4_0` weight matrix supporting `ColMaxNorm7` (`i8` in `[-127, 127]`),
@@ -1479,7 +1523,7 @@ pub fn quantize_q4_0_columns(
             rows.len()
         )));
     }
-    let q_max = mode.q_max()?;
+    let q_max = mode.q_max().map_err(bad)?;
     let mut col_scales = vec![0f32; n];
     let mut w8 = if mode == ScaleQuantMode::ColMaxNorm7 {
         vec![0i8; k * n]
@@ -1526,7 +1570,7 @@ pub fn quantize_q4_0_columns(
             col_scales[col] = 0.0;
             continue;
         }
-        let (step, _) = mode.column_step(w_max)?;
+        let (step, _) = mode.column_step(w_max).map_err(bad)?;
         col_scales[col] = step;
         max_step = max_step.max(step);
         let qm_f = f64::from(q_max);
@@ -1725,74 +1769,18 @@ pub fn worker_to_int_weight_with_col_scales(
 // & Exact Balanced-Radix Limb Decomposition for Arbitrary `StreamReinsPIRe` Headroom
 // -----------------------------------------------------------------------------------------------
 
-/// Result of exact per-token symmetric `absmax` quantization (no outlier / sigma clamping).
-#[derive(Clone, Debug, PartialEq)]
-pub struct QuantizedActivations {
-    pub rows: usize,
-    pub k: usize,
-    pub b_act: u8,
-    pub q_max: i32,
-    /// Quantized integer activations (`rows * k`), each in `[-q_max, q_max]`.
-    pub data: Vec<i16>,
-    /// Per-token dequantization scales (`rows`): `x[r, i] ~= act_scales[r] * data[r * k + i]`.
-    pub act_scales: Vec<f32>,
-}
-
 /// Quantize post-Hadamard activations `x` (`rows x k`) via **exact per-token symmetric `absmax`**
 /// at `b_act` signed bits (`b_act in 2..=15`, recommended `10` (`[-511, 511]`) or `8` (`[-127, 127]`)).
 ///
-/// Never applies sigma-clamping (which clips legitimate large post-Hadamard components and
-/// severely degrades cosine parity on Bonsai-2B/27B).
+/// Delegates to canonical [`bonsai_model::fast_lm_head::quantize_activations_absmax`].
+#[inline]
 pub fn quantize_activations_absmax(
     x: &[f32],
     rows: usize,
     k: usize,
     b_act: u8,
 ) -> Result<QuantizedActivations, InferenceError> {
-    if rows == 0 || k == 0 || x.len() != rows * k {
-        return Err(bad(format!(
-            "quantize_activations_absmax: bad shape rows={rows} k={k} len={}",
-            x.len()
-        )));
-    }
-    if !(2..=15).contains(&b_act) {
-        return Err(bad(format!(
-            "quantize_activations_absmax: b_act={b_act} outside 2..=15"
-        )));
-    }
-    let q_max = (1i32 << (b_act - 1)) - 1;
-    let q_max_f = q_max as f32;
-    let mut data = vec![0i16; rows * k];
-    let mut act_scales = vec![0f32; rows];
-    for r in 0..rows {
-        let src = &x[r * k..(r + 1) * k];
-        let dst = &mut data[r * k..(r + 1) * k];
-        let mut amax = 0f32;
-        for &v in src {
-            if !v.is_finite() {
-                return Err(bad("non-finite activation in quantize_activations_absmax"));
-            }
-            amax = amax.max(v.abs());
-        }
-        if amax == 0.0 {
-            act_scales[r] = 0.0;
-            continue;
-        }
-        let scale = amax / q_max_f;
-        let inv = q_max_f / amax;
-        act_scales[r] = scale;
-        for (o, &v) in dst.iter_mut().zip(src.iter()) {
-            *o = (v * inv).round().clamp(-q_max_f, q_max_f) as i16;
-        }
-    }
-    Ok(QuantizedActivations {
-        rows,
-        k,
-        b_act,
-        q_max,
-        data,
-        act_scales,
-    })
+    bonsai_model::fast_lm_head::quantize_activations_absmax(x, rows, k, b_act).map_err(bad)
 }
 
 /// Exact balanced-radix decomposition of `rows x k` signed integers in `[-q_max, q_max]` into
@@ -2313,50 +2301,17 @@ pub fn import_gguf_with_options(
 mod tests {
     use super::*;
 
-    /// A trit group to a 26-byte packed block, by inverting the decoder over all byte values.
+    /// Pack 128 signed trits into 26 canonical `PTQ1_0` bytes via `bonsai-model`.
     fn pack_trits(trits: &[i8; 128]) -> [u8; 26] {
-        let powers = [1u8, 3, 9, 27, 81];
-        let strips: [(usize, usize, usize); 3] = [(0, 16, 5), (16, 24, 5), (24, 26, 4)];
-        let mut out = [0u8; 26];
-        let mut row = 0;
-        for (lo, hi, planes) in strips {
-            let width = hi - lo;
-            for i in 0..width {
-                let want: Vec<i8> = (0..planes).map(|p| trits[row + p * width + i]).collect();
-                let found = (0..=255u8).find(|&b| {
-                    (0..planes).all(|p| {
-                        let digit = b.wrapping_mul(powers[p]);
-                        (((u16::from(digit) * 3) >> 8) as i16 - 1) as i8 == want[p]
-                    })
-                });
-                out[lo + i] = found.expect("every trit tuple is representable");
-            }
-            row += width * planes;
-        }
-        assert_eq!(row, 128);
-        out
+        bonsai_model::algebraic::pack_ptq1_0_block(trits, 0)[..26]
+            .try_into()
+            .unwrap()
     }
 
-    /// Encode a positive finite `f32` into nearest `f16` bits (helper for tests).
+    /// Encode a positive finite `f32` into nearest `f16` bits via `bonsai-model`.
     fn f32_to_f16_pos(val: f32) -> u16 {
         assert!(val >= 0.0 && val.is_finite());
-        if val == 0.0 {
-            return 0;
-        }
-        let bits = val.to_bits();
-        let exp = ((bits >> 23) & 0xff) as i32 - 127;
-        let mant = bits & 0x7fffff;
-        let e16 = exp + 15;
-        if e16 <= 0 {
-            // Subnormal
-            let shift = 1 - e16;
-            let sig = (0x800000 | mant) >> (shift + 13);
-            sig.min(0x3ff) as u16
-        } else if e16 >= 31 {
-            0x7bff
-        } else {
-            (((e16 as u32) << 10) | ((mant + (1 << 12)) >> 13)) as u16
-        }
+        bonsai_model::algebraic::f32_to_f16(val)
     }
 
     fn lcg(seed: &mut u64) -> u64 {
@@ -2574,6 +2529,7 @@ mod tests {
                 ..GgufArchMeta::default()
             },
             hadamard: None,
+            algebraic: None,
             tensors: block
                 .iter()
                 .map(|part| (format!("blk.64.{part}.weight"), proj_type))
@@ -2851,6 +2807,7 @@ mod tests {
                 ..GgufArchMeta::default()
             },
             hadamard: None,
+            algebraic: None,
             tensors: Vec::new(),
             data_start: 0,
             file_len: 0,
@@ -2993,6 +2950,105 @@ mod tests {
                 }
             }
             let _ = stats;
+        }
+    }
+
+    #[test]
+    fn q4_0_fast_lm_head_matches_gguf_import_quantize_q4_0_columns_bit_exact() {
+        use crate::bonsai_engine::{BonsaiPtq1Weight, BonsaiWeightQuant};
+        let mut seed = 0x94_0F17u64;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let (k, n) = (256usize, 73usize);
+        let kb = k / Q4_0_BLOCK_ELEMS;
+        let mut raw = vec![0u8; n * kb * Q4_0_BLOCK_BYTES];
+        const SCALES_F16: [u16; 8] = [0x0000, 0x2400, 0x2800, 0x2C00, 0x3000, 0x3400, 0xAC00, 0xB000];
+        for col in 0..n {
+            for bl in 0..kb {
+                let off = (col * kb + bl) * Q4_0_BLOCK_BYTES;
+                let sc = SCALES_F16[(next_u64(&mut seed) as usize) % SCALES_F16.len()];
+                raw[off..off + 2].copy_from_slice(&sc.to_le_bytes());
+                for b in 0..16 {
+                    raw[off + 2 + b] = (next_u64(&mut seed) >> 24) as u8;
+                }
+            }
+        }
+        let w = BonsaiPtq1Weight {
+            name: "q4.test".to_string(),
+            k,
+            n,
+            rotated: false,
+            quant: BonsaiWeightQuant::Q4_0,
+            raw_blocks: raw,
+        };
+        for rows in [1usize, 3] {
+            let x: Vec<f32> = (0..rows * w.k)
+                .map(|_| (((next_u64(&mut seed) >> 40) as f32) / ((1u32 << 24) as f32)) * 6.0 - 3.0)
+                .collect();
+            for mode in [
+                ScaleQuantMode::ColMaxNorm7,
+                ScaleQuantMode::ColMaxNorm8,
+                ScaleQuantMode::ColSharedExp(14),
+            ] {
+                for b_act in [8u8, 10u8] {
+                    let got = w.apply_col_quant_rows(&x, rows, mode, b_act).unwrap();
+                    let qa = quantize_activations_absmax(&x, rows, w.k, b_act).unwrap();
+                    let qm = quantize_q4_0_columns(&w.raw_blocks, w.k, w.n, mode).unwrap();
+                    let mut want = vec![0f32; rows * w.n];
+                    for r in 0..rows {
+                        let xr = &qa.data[r * w.k..(r + 1) * w.k];
+                        let asc = f64::from(qa.act_scales[r]);
+                        for col in 0..w.n {
+                            let cs = f64::from(qm.col_scales[col]);
+                            if cs == 0.0 {
+                                continue;
+                            }
+                            let mut acc = 0i64;
+                            if mode == ScaleQuantMode::ColMaxNorm7 {
+                                for (kk, &xv) in xr.iter().enumerate() {
+                                    acc += i64::from(xv) * i64::from(qm.w8[kk * w.n + col]);
+                                }
+                            } else {
+                                for (kk, &xv) in xr.iter().enumerate() {
+                                    acc += i64::from(xv) * i64::from(qm.w16[kk * w.n + col]);
+                                }
+                            }
+                            want[r * w.n + col] = (acc as f64 * asc * cs) as f32;
+                        }
+                    }
+                    let got_bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                    let want_bits: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(
+                        got_bits, want_bits,
+                        "Q4_0 ColQuant mismatch rows={rows} mode={mode:?} b_act={b_act}"
+                    );
+                }
+            }
+            let got_fp = w.apply_fp32_rows(&x, rows).unwrap();
+            let row_stride = kb * Q4_0_BLOCK_BYTES;
+            let mut nibs = [0i8; Q4_0_BLOCK_ELEMS];
+            let mut max_err = 0f32;
+            for col in 0..w.n {
+                let col_raw = &w.raw_blocks[col * row_stride..(col + 1) * row_stride];
+                for r in 0..rows {
+                    let mut acc = 0f32;
+                    for bl in 0..kb {
+                        let d = decode_q4_0_block(&col_raw[bl * 18..(bl + 1) * 18], &mut nibs);
+                        let xr = &x[r * w.k + bl * 32..r * w.k + bl * 32 + 32];
+                        let mut gsum = 0f32;
+                        for (&q, &xv) in nibs.iter().zip(xr) {
+                            gsum += f32::from(q) * xv;
+                        }
+                        acc += d * gsum;
+                    }
+                    max_err = max_err.max((got_fp[r * w.n + col] - acc).abs());
+                }
+            }
+            assert!(max_err < 1e-4, "Q4_0 FP32 max_err={max_err} rows={rows}");
         }
     }
 }

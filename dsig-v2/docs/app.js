@@ -169,13 +169,13 @@
     spine: {
       title: "dsig-spine, dsig-piop, dsig-whir & dsig-twist — Shared Bit-Table Engine",
       body: "The standalone dsig-spine library demonstrates one opening shared across heterogeneous coprocessor relations. Combines binary-tower BinPcs over GF(2^64)/GF(2^320), multilinear WHIR over Fp61/Ext5 with ArkLib-checked DKT26 Johnson-linear plans, Twist read/write memory arguments, and BitZ ring-switch bridges.",
-      badges: ["Piop/PiopSoundSat.lean", "lean-arklib DKT26 Thm 5.12", "law1_ast_gate.rs", "dsig-satkat"],
+      badges: ["Piop/PiopSoundSat.lean", "lean-proximity CWYZ26 Thm 4.10", "law1_ast_gate.rs", "dsig-satkat"],
       boundary: "Boundary: piop_sound covers the non-hiding verifier; hiding verify_zk refinement and a composed Fiat-Shamir ZK simulator remain open in notes/theorem-chain.md.",
     },
     certs: {
-      title: "dsig-certs, dsig-agg & dsig-zkstripe — Guardrails, PQ Sigs & Certificates",
+      title: "dsig-certs, dsig-agg & dsig-calltree — Guardrails, PQ Sigs & Certificates",
       body: "Provides Lean-emitted AKIA secret-absence NFA descriptors (driving keygate's 16.5 ms PQ broker guardrails), leanSPHINCS / leanXMSS aggregation with Keccak-GKR + Ring71/OuterLab wrapping (dsig-compress), integer LRAT/Farkas/tropical checkers, Kripke/mu-calculus, and three-hop notarized agent receipts.",
-      badges: ["NfaAbsenceCircuit::akia()", "dsig-agg XMSS", "lrat_farkas::check_farkas_unsat", "zkstripeJson_sound"],
+      badges: ["NfaAbsenceCircuit::akia()", "dsig-agg XMSS", "lrat_farkas::check_farkas_unsat", "callTreeJson_sound"],
       boundary: "Boundary: dsig-lattice-pcs (Ring71/OuterLab) is binding, not hiding; NFA absence checks a single 128-byte window per proof.",
     },
     gpu: {

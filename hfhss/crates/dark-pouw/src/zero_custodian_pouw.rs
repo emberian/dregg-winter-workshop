@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-custodian `Dark-PoUW`: one client, one untrusted miner, no committee and no client-side hint.
+//! Zero-custodian `Dark-PoUW` (stored/streamed public-hint comparison baseline; see
+//! [`crate::stream_reinspire::BsgsSubringEngine`] for zero-hint-download subring RLWE):
+//! one client, one untrusted miner, no committee.
 //!
 //! The three-custodian path (`bonsai_ternary_pouw`) keeps a long-lived key and secret hints `S_p * W` with the
 //! custodians. Here the roles of key and public matrix are swapped (the SimplePIR orientation): the matrix
 //! `A` is public and fixed per registered weight, the hint `H = A * W mod Q5` is public, and the client's
-//! secret `S` is ephemeral. The client never downloads `H`; it sends encryptions of the entries of `S` and the
-//! miner returns an encryption of `S * H` (the hint-compression idea of SandwichPIR, ePrint 2026/1816, §2.2).
+//! secret `S` is ephemeral. During online activation queries the client sends encryptions of `S` and the
+//! miner returns an encryption of `S * H` (the hint-compression idea of SandwichPIR, ePrint 2026/1816, §2.2);
+//! note that settling the mask relation `(a', b*)` without reading `sk` requires streaming the public
+//! [`ZcHintNtt`] either during [`ZcSession::verify_and_decrypt`] or once ahead-of-time per session in
+//! [`ClientSettledSketch::bind_session_mask`].
 //!
 //! Unlike the trace-based ring packing used there, each scalar `S[m, d]` is encrypted as a **constant**
 //! polynomial of `R_q = Z_q[X] / (X^n + 1)`. A constant times `h(X)` is `h` scaled coefficient by coefficient,
@@ -61,6 +66,7 @@ use crate::xof::{ds, Digest, FieldStream, SeedSource, Ts};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------------------------------------
 // The RLWE field
@@ -625,9 +631,7 @@ pub struct ZcPad {
 
 impl Drop for ZcPad {
     fn drop(&mut self) {
-        for v in self.b_mask.iter_mut() {
-            unsafe { std::ptr::write_volatile(v, 0) };
-        }
+        self.b_mask.zeroize();
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
@@ -666,16 +670,9 @@ pub struct ZcSession {
 
 impl Drop for ZcSession {
     fn drop(&mut self) {
-        // Volatile writes so the erasure survives optimisation.
-        for b in self.key.iter_mut() {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        for b in self.s.iter_mut() {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        for b in self.sk_hat.iter_mut() {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        self.key.zeroize();
+        self.s.zeroize();
+        self.sk_hat.zeroize();
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
@@ -910,33 +907,29 @@ impl ZcSession {
 
 /// Secret probe columns of one [`ClientSettledSketch`] for the product relation (`p61^-4 < 2^-243`).
 pub const SKETCH_TAU: usize = 4;
-/// Columns of the setup hint projection `V_H = H_c * R[:, 0..3]` (`2560 * 3 * 8 = 61,440 B ~ 60 KiB` at `Standard128`).
-pub const MASK_SETUP_TAU: usize = 3;
 /// Independent `(v_blk, alpha)` Horner-slot-block probes over `Z_{Q_RLWE}` for the NTT-slot mask sketch:
 /// soundness per probe `<= n / Q_RLWE <= 4096 / 2^60.87 < 2^-48.87`, across 4 probes `< 2^-195.4 << 2^-180`.
 pub const MASK_SLOT_PROBES: usize = 4;
 
-/// Compact NTT-slot linear sketch for the mask relation (`a'` and ahead-of-time session-bound `b*`)
-/// plus `V_H` (`D x 3` = `61,440 B` at `D = 2560`) setup projection over `H_c`.
+/// Compact NTT-slot linear sketch for the mask relation (`a'` and ahead-of-time session-bound `b*`).
 ///
 /// ## Information-Theoretic Boundary (Why `b*` Is Session-Bound Ahead of Time)
 /// Because each fresh session draws independent per-`(r, i)` RLWE noise `e[m][r]` spanning all of
 /// `F_{Q_RLWE}^{5D x n}`, any layer-only sketch built *before* `b^` exists that detects single-slot
 /// NTT forgeries of `b*` with error `< 1/2` must store at least `H(H^[0,:,:]) >= D * n * log2(Q5)`
 /// (`51.8 MiB` at `Standard128`). Here:
-/// - `V_H` (`60 KiB`) and the `a'` Horner-slot-block sketch (`~1-4 KiB`) are session-independent
-///   (built once per layer while `H` is at hand);
-/// - `b*` does not depend on the activation `X`, so `bind_session_mask` binds the session's `b^`
-///   into `b_star_sketch` (`32 B/row`) ahead of time before `H` is discarded, making the online
-///   dual white-box settlement read **neither `W` nor `H`** in `< 0.3 ms` with `< 2^-195` soundness.
+/// - The `a'` Horner-slot-block sketch (`32 B/row`) is session-independent (built once per layer
+///   while `H` is streamed in [`ClientSettledSketch::build_with_hint`]);
+/// - `b*` does not depend on the activation `X`, so [`ClientSettledSketch::bind_session_mask`] streams
+///   the public `H` once per session ahead of time to bind `b^` into `b_star_sketch` (`32 B/row`), so
+///   online query settlement reads **neither `W` nor `H`** in `< 0.3 ms` with `< 2^-195` soundness
+///   (and zero dead setup padding).
 struct MaskSlotSketch {
     hint_digest: Digest,
     seed: Digest,
     params: ZcParams,
     blocks: usize,
     max_rows: usize,
-    /// `V_H = H_c * R[:, 0..MASK_SETUP_TAU] mod p61` (`D x 3`, `61,440 B` at `D = 2560`).
-    v_h_setup: Vec<u64>,
     /// Secret block weights in Montgomery form `[probe][block]`.
     v_blk: Vec<u64>,
     /// Secret Horner slot evaluation points `alpha[probe]` in Montgomery form.
@@ -970,8 +963,7 @@ impl MaskSlotSketch {
     }
 
     fn state_bytes(&self) -> usize {
-        8 * (self.v_h_setup.len()
-            + self.v_blk.len()
+        8 * (self.v_blk.len()
             + MASK_SLOT_PROBES
             + self.a_prime_sketch.len()
             + self.b_star_sketch.len())
@@ -979,15 +971,12 @@ impl MaskSlotSketch {
     }
 
     fn erase(&mut self) {
-        for v in self
-            .v_h_setup
-            .iter_mut()
-            .chain(self.v_blk.iter_mut())
-            .chain(self.alpha.iter_mut())
-            .chain(self.a_prime_sketch.iter_mut())
-            .chain(self.b_star_sketch.iter_mut())
-        {
-            unsafe { std::ptr::write_volatile(v, 0) };
+        self.v_blk.zeroize();
+        self.alpha.zeroize();
+        self.a_prime_sketch.zeroize();
+        self.b_star_sketch.zeroize();
+        if let Some(digs) = self.session_b_digests.as_mut() {
+            digs.zeroize();
         }
         self.session_b_digests = None;
     }
@@ -1016,7 +1005,7 @@ pub struct ClientSettledSketch {
     v_w: Vec<u64>,
     /// The probe columns `R`, `[j][probe]`, held so a check does not regenerate them.
     r: Vec<u64>,
-    /// Optional `~62 KiB` NTT-slot linear mask sketch (`V_H` setup + `a'` + session-bound `b*`).
+    /// Optional compact NTT-slot linear mask sketch (`a'` + session-bound `b*`, `< 1 KiB` for 4 rows).
     mask: Option<MaskSlotSketch>,
     retired: bool,
 }
@@ -1076,40 +1065,24 @@ impl ClientSettledSketch {
         (zmax, (H5 as u128) * (lp.col_l1_max as u128) + (H5 as u128) + (Q5 as u128) * zmax)
     }
 
-    /// Build the full dual sketch (`V_W` + `~62 KiB` `V_H` setup + NTT-slot `a'` mask sketch) while `W` and
-    /// `hint` are at hand once; neither `W` nor `H` needs to be retained afterwards.
+    /// Build the dual sketch (`V_W` + compact NTT-slot `a'` mask sketch) while `W` and
+    /// `hint` are streamed once; online activation settlement reads neither `W` nor `H`.
     pub fn build_with_hint(
         lp: &ZcLayerParams,
         w: &IntWeight,
         hint: &ZcHintNtt,
-        h_c: &[i64],
         entropy: &SeedSource,
     ) -> Option<Self> {
         if hint.digest != lp.hint_digest
             || hint.w_digest != lp.w_digest
             || hint.params != lp.params
             || hint.seed != lp.seed
-            || h_c.len() != lp.params.d * lp.n_cols
         {
             return None;
         }
         let mut sk = Self::build(lp, w, entropy)?;
         let p = lp.params;
         let blocks = p.blocks(lp.n_cols);
-        // `V_H_setup = H_c * R[:, 0..MASK_SETUP_TAU] mod p61` (`D x 3` u64s = 61,440 B at D = 2560).
-        let r = &sk.r;
-        let v_h_setup = par_map(p.d * MASK_SETUP_TAU, |idx| {
-            let (dd, l) = (idx / MASK_SETUP_TAU, idx % MASK_SETUP_TAU);
-            let mut acc = 0u64;
-            for jc in (0..lp.n_cols).step_by(64) {
-                let mut part = 0i128;
-                for j in jc..(jc + 64).min(lp.n_cols) {
-                    part += h_c[dd * lp.n_cols + j] as i128 * r[j * SKETCH_TAU + l] as i128;
-                }
-                acc = hfhss_benches::add_p61(acc, res_i128_p61(part));
-            }
-            acc
-        });
         let mut h = Ts::new(ds::FREIVALDS);
         h.absorb(b"dark-pouw/zc/mask-slot-sketch/v1")
             .absorb(&sk.key)
@@ -1128,7 +1101,6 @@ impl ClientSettledSketch {
             params: p,
             blocks,
             max_rows: lp.max_rows,
-            v_h_setup,
             v_blk,
             alpha,
             a_prime_sketch: Vec::with_capacity(lp.max_rows * MASK_SLOT_PROBES),
@@ -1185,7 +1157,7 @@ impl ClientSettledSketch {
         Ok(())
     }
 
-    /// Bytes kept for the optional `V_H` + NTT-slot mask sketch (`~62 KiB` at `Standard128`).
+    /// Bytes kept for the optional compact NTT-slot mask sketch (`~576 B` for 4 rows, 5 blocks).
     pub fn mask_sketch_bytes(&self) -> usize {
         self.mask.as_ref().map_or(0, MaskSlotSketch::state_bytes)
     }
@@ -1200,12 +1172,9 @@ impl ClientSettledSketch {
     }
 
     fn erase(&mut self) {
-        for b in self.key.iter_mut() {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        for v in self.v_w.iter_mut().chain(self.r.iter_mut()) {
-            unsafe { std::ptr::write_volatile(v, 0) };
-        }
+        self.key.zeroize();
+        self.v_w.zeroize();
+        self.r.zeroize();
         if let Some(ms) = self.mask.as_mut() {
             ms.erase();
         }
@@ -1914,8 +1883,6 @@ mod tests {
         let lp = t.server.public;
         let p = lp.params;
         let (n, blocks) = (p.ring_n, p.blocks(lp.n_cols));
-        let a_c: Vec<i64> = expand_lwe_a(&SEED, 19, p.d, t.w.k).into_iter().map(center_q5).collect();
-        let (h_c, _) = q5_product(&a_c, p.d, &t.w);
 
         let x = activations(&lp, 2, &mut rng);
         let (query, pending) = t.session.encrypt(&lp, &x).unwrap();
@@ -1926,7 +1893,6 @@ mod tests {
                 &lp,
                 &t.w,
                 &t.server.hint,
-                &h_c,
                 &SeedSource::FixedForBenchmark(tag),
             )
             .expect("dual sketch builds");
@@ -1945,9 +1911,10 @@ mod tests {
         assert!(!sk.is_retired());
         let dec_after_honest = t.session.sk_decryptions();
 
-        // Check Standard128 mask sketch overhead is ~61-62 KiB (`V_H` 61,440 B + Horner-slot probes).
-        let std128_mask_bytes = 8 * (2560 * MASK_SETUP_TAU + 5 * MASK_SLOT_PROBES + MASK_SLOT_PROBES + 2 * 4 * MASK_SLOT_PROBES) + 32 * 4;
-        assert!((61_000..=64_000).contains(&std128_mask_bytes), "std128 mask sketch bytes = {std128_mask_bytes}");
+        // Check Standard128 mask sketch overhead with dead 61,440 B `v_h_setup` purged (`576 B` for 4 rows, 5 blocks).
+        let std128_mask_bytes = 8 * (5 * MASK_SLOT_PROBES + MASK_SLOT_PROBES + 2 * 4 * MASK_SLOT_PROBES) + 32 * 4;
+        assert_eq!(std128_mask_bytes, 576);
+        assert!(sk.mask_sketch_bytes() < 1024, "mask sketch bytes = {}", sk.mask_sketch_bytes());
 
         // Every product AND mask tamper (including 1-slot NTT flips on b* and a', row swaps, out-of-range)
         // is rejected BEFORE `sk_hat` is read AND retires the sketch immediately.

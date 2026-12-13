@@ -21,7 +21,7 @@
 //! - `OPEN_PQ_TAB` — payer signs and funds; the worker must hold an active `OperatorBond` and a
 //!   proof-of-possession-verified `OperatorNodeIdentity` whose `operator_id` is `worker_ed448_id`,
 //!   and `model_id` must name a registered, court-admissible model.
-//! - `OPEN_ANON_POOL_TAB` — the same escrow funded from a `DRGPOOL2` anonymous pool vault. Nobody
+//! - `OPEN_ANON_POOL_TAB` — the same escrow funded from a `DRGPOOL4` anonymous pool vault. Nobody
 //!   signs for the payer there, so the escrow `nonce` is [`pool_tab_nonce`] of the terms
 //!   ([`PoolTabTerms::expand`]): the pool's zero-knowledge open claim binds the escrow address,
 //!   the address binds the nonce, and the nonce binds every term and the worker, so a relayer

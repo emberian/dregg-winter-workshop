@@ -1,0 +1,929 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Multi-Program Solana `SBPFv3` (`LiteSVM`) End-to-End Test:
+//! 1. On-Chain Opcode `102` (`SETTLE_OR_REFUND_POOL5_PAYWORD`):
+//!    - Distinct `payword_vk_digest` enforcement (`Pool5VkDigestInvalid = 103` on zero / duplicate VK);
+//!    - Positive payee tick settlement (`k > 0`, `settle_mode = 0`) via gasless relayer fee payer;
+//!    - Negative unauthorized settler (`SettlerNotAuthorized` when payer tries `k > 0` or payee tries `k == 0`);
+//!    - Negative pre-expiry payer refund (`settle_mode = 1`, `now_slot < expiry_slot` -> `PayWordRefundBeforeExpiry = 105`);
+//!    - Negative relayer `recipient` / `recipient_tok` substitution (`AnonPoolUnprovenOpen = 35`);
+//!    - Negative post-expiry double-spend refund on already-settled channel (`NullifierAlreadySpent = 30`);
+//!    - Positive post-expiry payer refund (`settle_mode = 1`, `now_slot >= expiry_slot`) on abandoned channel;
+//! 2. Gasless `FaceID-PRF` Withdrawal (`SPEND_POOL5_PRIVATE`, opcode `98`) spending the payee's
+//!    settled `PayeeProceedsNote` through `GaslessPool5Relayer` with deterministic in-circuit
+//!    `relayer_fee` (`cm_out[1]`) and Token-2022 recipient anti-hijack binding!
+
+use std::path::PathBuf;
+
+use dreggference_sdk::coreceipt_flash::{
+    ix_deposit_pool5_note, ix_init_pool5, ix_settle_or_refund_pool5_payword,
+    ix_spend_pool5_private, pool5_asset_vault_pda, pool5_nullifier_pda, pool5_pda,
+};
+use dreggference_sdk::pool_tab::{
+    build_zk_tx_auto, ix_zk_freeze_stage, ix_zk_freeze_vk, ix_zk_init_stage_with_tier,
+    ix_zk_init_vk, ix_zk_verify_crank_auto, ixs_zk_grow_stage_packed, ixs_zk_write_stage,
+    ixs_zk_write_vk, zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_pda,
+};
+use dreggference_sdk::{
+    dregg_mint_address, ix_compute_unit_limit, ix_init_config, loader_program_address,
+    program_data_address, token_2022_program_address,
+};
+use dreggference_wire::anon_pool::{zk_stage_payload_off_for_tier, ZK_MAX_CHUNK, ZK_RECEIPT_TIER};
+use dreggference_wire::coreceipt_flash::{
+    coreceipt_fill_d2_vk, DepositPool5NoteArgs, InitPool5Args, SettleOrRefundPool5PayWordArgs,
+};
+use dreggference_wire::pool5::{
+    pool5_scope, prove_pool5_spend, DrgPool5Note, Pool5AssetVault, Pool5InputWitness,
+    Pool5SpendWitness, Pool5State, SparsePool5Tree,
+};
+use dreggference_wire::pool5_payword::{
+    pool5_payword_binding, pool5_payword_d2_vk, prove_pool5_payword_settle_os,
+    synthesize_pool5_payword_witness, Pool5PayWordError, Pool5PayWordSettleWitness,
+    ShieldedPayWordPayer, ShieldedPayWordVerifier, PAYWORD_SETTLE_MODE_REFUND,
+    PAYWORD_SETTLE_MODE_TICKS, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+};
+use dreggference_wire::protocol::{
+    DreggError, InitConfigArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_UNBOND_SLOTS,
+};
+use dsig_solana_wire::pcs::SolanaSecurityTier;
+use dsig_solana_wire::wprg::VkView;
+use litesvm::types::{FailedTransactionMetadata, TransactionMetadata};
+use litesvm::LiteSVM;
+use panzk_passkey_wasm::pool5::{pool5_spend_vk, Pool5DepthMode};
+use panzk_zkvm::layerless_bridge::{FaceIdPrfShieldedIdentity, GaslessPool5Relayer};
+use solana_account::Account;
+use solana_address::Address;
+use solana_clock::Clock;
+use solana_instruction::Instruction;
+use solana_keypair::Keypair;
+use solana_program_option::COption;
+use solana_program_pack::Pack;
+use solana_signer::Signer;
+use spl_token_2022_interface::state::{
+    Account as TokenAccountState, AccountState, Mint as TokenMintState,
+};
+
+const SOL: u64 = 1_000_000_000;
+
+fn deploy_so(name: &str) -> PathBuf {
+    let env_key = match name {
+        "dreggference_program.so" => "DREGG_PROGRAM_SO",
+        _ => "DSIG_SOLANA_SBF_SO",
+    };
+    if let Some(p) = std::env::var_os(env_key) {
+        return PathBuf::from(p);
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let candidates: &[&str] = if name == "dsig_solana_sbf.so" {
+        &["../../../dsig-v2/crates/dsig-solana-sbf/target/deploy"]
+    } else {
+        &["../dreggference-program/target/deploy", "../../target/deploy"]
+    };
+    for dir in candidates {
+        let p = manifest.join(dir).join(name);
+        if p.exists() {
+            return p;
+        }
+    }
+    panic!("missing compiled SBF binary {name}; build with cargo-build-sbf first");
+}
+
+fn send_meta(
+    svm: &mut LiteSVM,
+    ixs: &[Instruction],
+    payer: &Keypair,
+    signers: &[&Keypair],
+) -> TransactionMetadata {
+    svm.expire_blockhash();
+    let bh = svm.latest_blockhash();
+    let tx = build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None).expect("build tx");
+    svm.send_transaction(tx)
+        .unwrap_or_else(|e| panic!("tx failed: {:?}\nlogs:\n{}", e.err, e.meta.logs.join("\n")))
+}
+
+fn send_err(
+    svm: &mut LiteSVM,
+    ixs: &[Instruction],
+    payer: &Keypair,
+    signers: &[&Keypair],
+) -> FailedTransactionMetadata {
+    svm.expire_blockhash();
+    let bh = svm.latest_blockhash();
+    let tx = build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None).expect("build tx");
+    svm.send_transaction(tx)
+        .expect_err("expected transaction to fail")
+}
+
+fn expect_custom(failed: &FailedTransactionMetadata, code: u32, label: &str) {
+    let shown = format!("{:?}", failed.err);
+    assert!(
+        shown.contains(&format!("Custom({code})")),
+        "[{label}] expected Custom({code}), got {shown}\nlogs:\n{}",
+        failed.meta.logs.join("\n")
+    );
+}
+
+fn warp_slot(svm: &mut LiteSVM, slot: u64) {
+    let mut c = svm.get_sysvar::<Clock>();
+    c.slot = slot;
+    svm.set_sysvar::<Clock>(&c);
+}
+
+fn set_token22_mint(svm: &mut LiteSVM, mint: Address, decimals: u8) {
+    let state = TokenMintState {
+        mint_authority: COption::Some(Address::new_unique()),
+        supply: 1_000_000_000_000,
+        decimals,
+        is_initialized: true,
+        freeze_authority: COption::None,
+    };
+    let mut data = vec![0u8; TokenMintState::LEN];
+    TokenMintState::pack(state, &mut data).unwrap();
+    svm.set_account(
+        mint,
+        Account {
+            lamports: 10_000_000,
+            data,
+            owner: token_2022_program_address(),
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+}
+
+fn create_token22_account(svm: &mut LiteSVM, mint: Address, owner: Address, amount: u64) -> Address {
+    let addr = Address::new_unique();
+    let state = TokenAccountState {
+        mint,
+        owner,
+        amount,
+        delegate: COption::None,
+        state: AccountState::Initialized,
+        is_native: COption::None,
+        delegated_amount: 0,
+        close_authority: COption::None,
+    };
+    let mut data = vec![0u8; TokenAccountState::LEN];
+    TokenAccountState::pack(state, &mut data).unwrap();
+    svm.set_account(
+        addr,
+        Account {
+            lamports: 10_000_000,
+            data,
+            owner: token_2022_program_address(),
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+    addr
+}
+
+fn token22_balance(svm: &LiteSVM, addr: &Address) -> u64 {
+    let acc = svm.get_account(addr).expect("token-2022 account exists");
+    TokenAccountState::unpack(&acc.data[..TokenAccountState::LEN])
+        .unwrap()
+        .amount
+}
+
+fn upload_and_freeze_vk(
+    svm: &mut LiteSVM,
+    verifier: &Address,
+    writer: &Keypair,
+    salt: &[u8; 32],
+    vk_payload: &[u8],
+) -> Address {
+    let vk_pda = zk_vk_pda(verifier, &writer.pubkey(), salt);
+    send_meta(
+        svm,
+        &[ix_zk_init_vk(verifier, &writer.pubkey(), salt, vk_payload.len() as u32)],
+        writer,
+        &[writer],
+    );
+    for ix in ixs_zk_write_vk(verifier, &writer.pubkey(), salt, vk_payload) {
+        send_meta(svm, &[ix], writer, &[writer]);
+    }
+    for _ in 0..32 {
+        if zk_vk_frozen(&svm.get_account(&vk_pda).unwrap().data) {
+            break;
+        }
+        send_meta(
+            svm,
+            &[ix_compute_unit_limit(1_400_000), ix_zk_freeze_vk(verifier, &writer.pubkey(), salt)],
+            writer,
+            &[writer],
+        );
+    }
+    assert!(zk_vk_frozen(&svm.get_account(&vk_pda).unwrap().data));
+    vk_pda
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_and_crank_proof(
+    svm: &mut LiteSVM,
+    verifier: &Address,
+    writer: &Keypair,
+    vk_pda: &Address,
+    vk_payload: &[u8],
+    salt: &[u8; 32],
+    statements_root: &[u8; 32],
+    tier: u8,
+    proof: &[u8],
+) -> Address {
+    let stage_pda = zk_stage_pda(verifier, &writer.pubkey(), salt);
+    let vk_view = VkView::parse(vk_payload).expect("valid vk_payload");
+    let payload_off = zk_stage_payload_off_for_tier(tier).expect("valid tier");
+    let tail_len = vk_view.wprg.scratch_tail_bytes_for_tier(tier);
+    let full_len = payload_off + proof.len() + tail_len;
+
+    send_meta(
+        svm,
+        &[ix_zk_init_stage_with_tier(
+            verifier,
+            &writer.pubkey(),
+            vk_pda,
+            salt,
+            statements_root,
+            tier,
+            proof.len() as u32,
+        )],
+        writer,
+        &[writer],
+    );
+    let cur_len = svm.get_account(&stage_pda).unwrap().data.len();
+    let pre_target = payload_off + ZK_MAX_CHUNK;
+    if cur_len < pre_target {
+        let steps = (pre_target - cur_len).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
+        for batch in ixs_zk_grow_stage_packed(verifier, &writer.pubkey(), &stage_pda, steps) {
+            send_meta(svm, &batch, writer, &[writer]);
+        }
+    }
+    for ix in ixs_zk_write_stage(verifier, &writer.pubkey(), &stage_pda, proof) {
+        send_meta(svm, &[ix], writer, &[writer]);
+    }
+    let post_len = svm.get_account(&stage_pda).unwrap().data.len();
+    if post_len < full_len {
+        let steps = (full_len - post_len).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
+        for batch in ixs_zk_grow_stage_packed(verifier, &writer.pubkey(), &stage_pda, steps) {
+            send_meta(svm, &batch, writer, &[writer]);
+        }
+    }
+    send_meta(
+        svm,
+        &[
+            ix_compute_unit_limit(1_400_000),
+            ix_zk_freeze_stage(verifier, &writer.pubkey(), vk_pda, &stage_pda),
+        ],
+        writer,
+        &[writer],
+    );
+    let mut cranks = 0usize;
+    while !zk_stage_verified(&svm.get_account(&stage_pda).unwrap().data) {
+        let acc = svm.get_account(&stage_pda).unwrap();
+        send_meta(
+            svm,
+            &[
+                ix_compute_unit_limit(1_400_000),
+                ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &acc.data),
+            ],
+            writer,
+            &[writer],
+        );
+        cranks += 1;
+        assert!(cranks <= 1_500);
+    }
+    stage_pda
+}
+
+#[test]
+fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2e() {
+    let mut svm = LiteSVM::new();
+    let program_id = Address::new_unique();
+    let verifier_id = Address::new_from_array([0xE8; 32]);
+    svm.add_program_from_file(program_id, deploy_so("dreggference_program.so"))
+        .unwrap();
+    svm.add_program_from_file(verifier_id, deploy_so("dsig_solana_sbf.so"))
+        .unwrap();
+    warp_slot(&mut svm, 100);
+
+    let authority = Keypair::new();
+    let depositor = Keypair::new();
+    let relayer_kp = Keypair::new();
+    for kp in [&authority, &depositor, &relayer_kp] {
+        svm.airdrop(&kp.pubkey(), 200 * SOL).unwrap();
+    }
+
+    let pdata = program_data_address(&program_id);
+    let mut pdata_bytes = vec![0u8; 45];
+    pdata_bytes[..4].copy_from_slice(&3u32.to_le_bytes());
+    pdata_bytes[12] = 1;
+    pdata_bytes[13..45].copy_from_slice(authority.pubkey().as_ref());
+    svm.set_account(
+        pdata,
+        Account {
+            lamports: 10_000_000,
+            data: pdata_bytes,
+            owner: loader_program_address(),
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+
+    let dregg_mint = dregg_mint_address();
+    set_token22_mint(&mut svm, dregg_mint, 6);
+    let treasury = Address::new_unique();
+    svm.airdrop(&treasury, SOL).unwrap();
+    send_meta(
+        &mut svm,
+        &[ix_init_config(
+            &program_id,
+            &authority.pubkey(),
+            &InitConfigArgs {
+                col_dispute_program_id: verifier_id.to_bytes(),
+                dregg_mint: dregg_mint.to_bytes(),
+                builder_treasury: treasury.to_bytes(),
+                treasury_bps: DEFAULT_TREASURY_BPS,
+                slash_bps: DEFAULT_SLASH_BPS,
+                unbond_slots: MIN_UNBOND_SLOTS,
+                challenge_window_slots: 16,
+                max_bond_cap: 100 * SOL,
+                min_operator_bond: SOL,
+                dregg_decimals: 6,
+            },
+        )],
+        &authority,
+        &[&authority],
+    );
+
+    let token_mint = Address::new_unique();
+    set_token22_mint(&mut svm, token_mint, 6);
+    let depositor_tok = create_token22_account(&mut svm, token_mint, depositor.pubkey(), 100_000);
+    let payee_wallet = Address::new_unique(); // ZERO SOL! Pure gasless recipient!
+    let payee_tok = create_token22_account(&mut svm, token_mint, payee_wallet, 0);
+    let relayer_hijack_tok = create_token22_account(&mut svm, token_mint, relayer_kp.pubkey(), 0);
+    let payer_refund_wallet = Address::new_unique();
+
+    let (spend_vk_payload, spend_vk_digest) = pool5_spend_vk(Pool5DepthMode::FastTestDepth2);
+    let (_, fill_vk_digest) = coreceipt_fill_d2_vk();
+    let (payword_vk_payload, payword_vk_digest) = pool5_payword_d2_vk();
+    let (_, joinsplit_vk_digest) =
+        dreggference_wire::pool5_joinsplit::pool5_joinsplit_vk(2).unwrap();
+    let spend_vk_pda =
+        upload_and_freeze_vk(&mut svm, &verifier_id, &authority, &[0xB1; 32], spend_vk_payload);
+    let payword_vk_pda =
+        upload_and_freeze_vk(&mut svm, &verifier_id, &authority, &[0xB2; 32], payword_vk_payload);
+
+    let pool_id = [0x61; 32];
+    let cluster_genesis = [0x62; 32];
+    let pool_scope = pool5_scope(program_id.as_array(), &cluster_genesis, &pool_id);
+    let (pool5_addr, _) = pool5_pda(&program_id, &pool_id);
+
+    // Negative INIT_POOL5: aliasing `payword_vk_digest == spend_vk_digest` is rejected (`103`)!
+    let bad_init = send_err(
+        &mut svm,
+        &[ix_init_pool5(
+            &program_id,
+            &authority.pubkey(),
+            &InitPool5Args {
+                pool_id,
+                cluster_genesis,
+                verifier_program: verifier_id.to_bytes(),
+                spend_vk_digest: *spend_vk_digest,
+                coreceipt_fill_vk_digest: *fill_vk_digest,
+                payword_vk_digest: *spend_vk_digest,
+                joinsplit_vk_digest: *joinsplit_vk_digest,
+                depth: 2,
+                min_security_tier: ZK_RECEIPT_TIER,
+            },
+        )],
+        &authority,
+        &[&authority],
+    );
+    expect_custom(&bad_init, DreggError::Pool5VkDigestInvalid as u32, "aliased_payword_vk");
+
+    send_meta(
+        &mut svm,
+        &[ix_init_pool5(
+            &program_id,
+            &authority.pubkey(),
+            &InitPool5Args {
+                pool_id,
+                cluster_genesis,
+                verifier_program: verifier_id.to_bytes(),
+                spend_vk_digest: *spend_vk_digest,
+                coreceipt_fill_vk_digest: *fill_vk_digest,
+                payword_vk_digest: *payword_vk_digest,
+                joinsplit_vk_digest: *joinsplit_vk_digest,
+                depth: 2,
+                min_security_tier: ZK_RECEIPT_TIER,
+            },
+        )],
+        &authority,
+        &[&authority],
+    );
+
+    let mut tree = SparsePool5Tree::new(2).unwrap();
+    let payer_guard = [0x31; 32];
+    let payee_guard = [0x32; 32];
+    let relayer_guard = [0x33; 32];
+    let payer_id = FaceIdPrfShieldedIdentity::from_webauthn_prf([0x41; 32], payer_guard);
+    let payee_id = FaceIdPrfShieldedIdentity::from_webauthn_prf([0x42; 32], payee_guard);
+    let relayer_id = FaceIdPrfShieldedIdentity::from_webauthn_prf([0x43; 32], relayer_guard);
+
+    // Derive identical spend keys matching `FaceIdPrfShieldedIdentity` for PayWord witness auth:
+    let derive_sk = |s_prf: [u8; 32]| -> [u8; 32] {
+        let mut pre = [0u8; 17 + 32];
+        pre[..17].copy_from_slice(b"DRGPOOL5/SPEND/v1");
+        pre[17..].copy_from_slice(&s_prf);
+        let mut sk = [0u8; 32];
+        dsig_field::keccak::turboshake256(&pre, 0x1F, &mut sk);
+        sk
+    };
+    let payer_sk = derive_sk([0x41; 32]);
+    let payee_sk = derive_sk([0x42; 32]);
+
+    // ---------------------------------------------------------------------------------------------
+    // Channel 1: Fund 12,000 Token-2022 (`max_ticks = 12`, `unit_price = 1_000`, `expiry = 500`),
+    // stream `k = 5` ticks (`paid = 5_000`, `refund = 7_000`).
+    // ---------------------------------------------------------------------------------------------
+    let mut pw_payer1 = ShieldedPayWordPayer::new(
+        [0x71; 32],
+        pool_scope,
+        12,
+        1_000,
+        500,
+        payee_id.owner_root(),
+        payer_id.owner_root(),
+    )
+    .unwrap();
+    let terms1 = *pw_payer1.terms();
+    let mut pw_ver1 = ShieldedPayWordVerifier::new(terms1, pool_scope, 16).unwrap();
+    for t in 1..=5 {
+        let wire = pw_payer1.issue_tick(t).unwrap().to_wire_bytes();
+        pw_ver1.verify_wire_tick(&wire).unwrap();
+    }
+    let voucher1 = pw_ver1.current_voucher();
+    let chan_secret1 = [0x72; 32];
+    let chan_note1 = terms1.channel_note(token_mint.to_bytes(), 12_000, &chan_secret1, [0x73; 24]);
+    let tok_prog = token_2022_program_address();
+    send_meta(
+        &mut svm,
+        &[ix_deposit_pool5_note(
+            &program_id,
+            &depositor.pubkey(),
+            &pool_id,
+            &DepositPool5NoteArgs {
+                note: chan_note1,
+                decimals: 6,
+            },
+            Some((&depositor_tok, &tok_prog)),
+        )],
+        &depositor,
+        &[&depositor],
+    );
+    let (idx1, root1) = tree.insert(chan_note1.commitment()).unwrap();
+    let (path1, _) = tree.opening(idx1).unwrap();
+
+    // Negative Refuter A: Unauthorized settler (payer trying to front-run `k = 5` under `payer_sk`)!
+    let memo1 = [0x91; 32];
+    let settle_bind1 = pool5_payword_binding(
+        program_id.as_array(),
+        &pool_id,
+        &pool_scope,
+        500,
+        PAYWORD_SETTLE_MODE_TICKS,
+        payee_wallet.as_array(),
+        payee_tok.as_array(),
+        &memo1,
+    );
+    let honest_wit1 = Pool5PayWordSettleWitness {
+        depth: 2,
+        max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+        pool_root: root1,
+        pool_scope,
+        asset_id: token_mint.to_bytes(),
+        deposit_amt: 12_000,
+        salt_in: [0x73; 24],
+        leaf_idx: u64::from(idx1),
+        chan_secret: chan_secret1,
+        terms: terms1,
+        path: path1.clone(),
+        k: 5,
+        tick_preimage: voucher1.preimage,
+        payee_salt: [0x74; 24],
+        refund_salt: [0x75; 24],
+        auth_sk: payee_sk,
+        auth_guardian_policy_root: payee_guard,
+        binding: settle_bind1,
+    };
+    let mut unauthorized_frontrun = honest_wit1.clone();
+    unauthorized_frontrun.auth_sk = payer_sk;
+    unauthorized_frontrun.auth_guardian_policy_root = payer_guard;
+    assert_eq!(
+        synthesize_pool5_payword_witness(&unauthorized_frontrun),
+        Err(Pool5PayWordError::SettlerNotAuthorized)
+    );
+
+    // Negative Refuter B: Premature pre-expiry payer refund (`now_slot = 200 < expiry_slot = 500`)!
+    warp_slot(&mut svm, 200);
+    let refund_bind1 = pool5_payword_binding(
+        program_id.as_array(),
+        &pool_id,
+        &pool_scope,
+        500,
+        PAYWORD_SETTLE_MODE_REFUND,
+        payer_refund_wallet.as_array(),
+        &[0u8; 32],
+        &memo1,
+    );
+    let refund_wit1 = Pool5PayWordSettleWitness {
+        k: 0,
+        tick_preimage: terms1.pay_root,
+        auth_sk: payer_sk,
+        auth_guardian_policy_root: payer_guard,
+        binding: refund_bind1,
+        ..honest_wit1.clone()
+    };
+    let (refund_stmt1, refund_proof1) =
+        prove_pool5_payword_settle_os(&refund_wit1, SolanaSecurityTier::Everyday80).unwrap();
+    let refund_zk_stage_ch1 = stage_and_crank_proof(
+        &mut svm,
+        &verifier_id,
+        &relayer_kp,
+        &payword_vk_pda,
+        payword_vk_payload,
+        &[0xC1; 32],
+        &refund_proof1.statements_root,
+        ZK_RECEIPT_TIER,
+        &refund_proof1.proof_bytes,
+    );
+    let refund_args1 = SettleOrRefundPool5PayWordArgs {
+        pool_root: refund_stmt1.pool_root,
+        nullifier: refund_stmt1.nf,
+        payee_proceeds_cm: refund_stmt1.payee_proceeds_cm,
+        payer_refund_cm: refund_stmt1.payer_refund_cm,
+        expiry_slot: 500,
+        settle_mode: PAYWORD_SETTLE_MODE_REFUND,
+        memo_hash: memo1,
+    };
+    let pre_expiry_err = send_err(
+        &mut svm,
+        &[ix_settle_or_refund_pool5_payword(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &refund_zk_stage_ch1,
+            &pool_id,
+            &payer_refund_wallet,
+            &refund_args1,
+            None,
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    expect_custom(
+        &pre_expiry_err,
+        DreggError::PayWordRefundBeforeExpiry as u32,
+        "pre_expiry_refund_rejected",
+    );
+
+    // Prove honest `k = 5` tick settlement & stage on `dsig_solana_sbf.so`:
+    let (settle_stmt1, settle_proof1) =
+        prove_pool5_payword_settle_os(&honest_wit1, SolanaSecurityTier::Everyday80).unwrap();
+    let settle_stage1 = stage_and_crank_proof(
+        &mut svm,
+        &verifier_id,
+        &relayer_kp,
+        &payword_vk_pda,
+        payword_vk_payload,
+        &[0xC2; 32],
+        &settle_proof1.statements_root,
+        ZK_RECEIPT_TIER,
+        &settle_proof1.proof_bytes,
+    );
+    let settle_args1 = SettleOrRefundPool5PayWordArgs {
+        pool_root: settle_stmt1.pool_root,
+        nullifier: settle_stmt1.nf,
+        payee_proceeds_cm: settle_stmt1.payee_proceeds_cm,
+        payer_refund_cm: settle_stmt1.payer_refund_cm,
+        expiry_slot: 500,
+        settle_mode: PAYWORD_SETTLE_MODE_TICKS,
+        memo_hash: memo1,
+    };
+
+    // Negative Refuter C: Relayer attempts to hijack `recipient_tok` on Opcode 102!
+    let hijack_err = send_err(
+        &mut svm,
+        &[ix_settle_or_refund_pool5_payword(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &settle_stage1,
+            &pool_id,
+            &payee_wallet,
+            &settle_args1,
+            Some(&relayer_hijack_tok),
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    expect_custom(
+        &hijack_err,
+        DreggError::AnonPoolUnprovenOpen as u32,
+        "opcode102_recipient_tok_hijack",
+    );
+
+    // Positive Opcode 102 Tick Settlement via Gasless Relayer (`relayer_kp` pays fees, `payee_wallet` has 0 SOL!):
+    send_meta(
+        &mut svm,
+        &[ix_settle_or_refund_pool5_payword(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &settle_stage1,
+            &pool_id,
+            &payee_wallet,
+            &settle_args1,
+            Some(&payee_tok),
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    let (payee_note_idx, _) = tree.insert(settle_stmt1.payee_proceeds_cm).unwrap();
+    let (_, root_after_settle1) = tree.insert(settle_stmt1.payer_refund_cm).unwrap();
+    let pool_st = Pool5State::load(svm.get_account(&pool5_addr).unwrap().data.as_slice()).unwrap();
+    assert_eq!(pool_st.current_root(), root_after_settle1);
+    assert!(svm
+        .get_account(&pool5_nullifier_pda(&program_id, &pool_id, &settle_stmt1.nf).0)
+        .is_some());
+
+    // Negative Refuter D: Post-expiry refund on already-settled Channel 1 (`NullifierAlreadySpent = 30`)!
+    warp_slot(&mut svm, 510);
+    let double_spend_err = send_err(
+        &mut svm,
+        &[ix_settle_or_refund_pool5_payword(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &refund_zk_stage_ch1,
+            &pool_id,
+            &payer_refund_wallet,
+            &refund_args1,
+            None,
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    expect_custom(
+        &double_spend_err,
+        DreggError::NullifierAlreadySpent as u32,
+        "refund_after_settle_double_spend",
+    );
+
+    // ---------------------------------------------------------------------------------------------
+    // Channel 2: Abandoned channel (`expiry_slot = 550`, `k = 0`) -> Positive Post-Expiry Refund!
+    // ---------------------------------------------------------------------------------------------
+    let pw_payer2 = ShieldedPayWordPayer::new(
+        [0x81; 32],
+        pool_scope,
+        8,
+        1_000,
+        550,
+        payee_id.owner_root(),
+        payer_id.owner_root(),
+    )
+    .unwrap();
+    let terms2 = *pw_payer2.terms();
+    let chan_secret2 = [0x82; 32];
+    let chan_note2 = terms2.channel_note(token_mint.to_bytes(), 8_000, &chan_secret2, [0x83; 24]);
+    send_meta(
+        &mut svm,
+        &[ix_deposit_pool5_note(
+            &program_id,
+            &depositor.pubkey(),
+            &pool_id,
+            &DepositPool5NoteArgs {
+                note: chan_note2,
+                decimals: 6,
+            },
+            Some((&depositor_tok, &tok_prog)),
+        )],
+        &depositor,
+        &[&depositor],
+    );
+    let (idx2, root2) = tree.insert(chan_note2.commitment()).unwrap();
+    let (path2, _) = tree.opening(idx2).unwrap();
+
+    warp_slot(&mut svm, 550);
+    let memo2 = [0x92; 32];
+    let refund_bind2 = pool5_payword_binding(
+        program_id.as_array(),
+        &pool_id,
+        &pool_scope,
+        550,
+        PAYWORD_SETTLE_MODE_REFUND,
+        payer_refund_wallet.as_array(),
+        &[0u8; 32],
+        &memo2,
+    );
+    let refund_wit2 = Pool5PayWordSettleWitness {
+        depth: 2,
+        max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+        pool_root: root2,
+        pool_scope,
+        asset_id: token_mint.to_bytes(),
+        deposit_amt: 8_000,
+        salt_in: [0x83; 24],
+        leaf_idx: u64::from(idx2),
+        chan_secret: chan_secret2,
+        terms: terms2,
+        path: path2,
+        k: 0,
+        tick_preimage: terms2.pay_root,
+        payee_salt: [0x84; 24],
+        refund_salt: [0x85; 24],
+        auth_sk: payer_sk,
+        auth_guardian_policy_root: payer_guard,
+        binding: refund_bind2,
+    };
+    let (refund_stmt2, refund_proof2) =
+        prove_pool5_payword_settle_os(&refund_wit2, SolanaSecurityTier::Everyday80).unwrap();
+    let refund_zk_stage_ch2 = stage_and_crank_proof(
+        &mut svm,
+        &verifier_id,
+        &relayer_kp,
+        &payword_vk_pda,
+        payword_vk_payload,
+        &[0xC3; 32],
+        &refund_proof2.statements_root,
+        ZK_RECEIPT_TIER,
+        &refund_proof2.proof_bytes,
+    );
+    send_meta(
+        &mut svm,
+        &[ix_settle_or_refund_pool5_payword(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &refund_zk_stage_ch2,
+            &pool_id,
+            &payer_refund_wallet,
+            &SettleOrRefundPool5PayWordArgs {
+                pool_root: refund_stmt2.pool_root,
+                nullifier: refund_stmt2.nf,
+                payee_proceeds_cm: refund_stmt2.payee_proceeds_cm,
+                payer_refund_cm: refund_stmt2.payer_refund_cm,
+                expiry_slot: 550,
+                settle_mode: PAYWORD_SETTLE_MODE_REFUND,
+                memo_hash: memo2,
+            },
+            None,
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    let (_, root_after_refund2) = tree.insert(refund_stmt2.payer_refund_cm).unwrap();
+    let pool_st2 =
+        Pool5State::load(svm.get_account(&pool5_addr).unwrap().data.as_slice()).unwrap();
+    assert_eq!(pool_st2.current_root(), root_after_refund2);
+
+    // ---------------------------------------------------------------------------------------------
+    // 3. Gasless `FaceID-PRF` Withdrawal on Payee's Settled `5,000` PayWord Proceeds Note!
+    // ---------------------------------------------------------------------------------------------
+    let payee_proceeds_note = terms1.payee_proceeds_note(token_mint.to_bytes(), 5_000, [0x74; 24]);
+    assert_eq!(payee_proceeds_note.commitment(), settle_stmt1.payee_proceeds_cm);
+    let (gasless_order, _, payee_change_note) = payee_id
+        .prepare_gasless_withdrawal(
+            &tree,
+            program_id.as_array(),
+            &pool_id,
+            &pool_scope,
+            payee_proceeds_note,
+            payee_note_idx,
+            payee_wallet.to_bytes(),
+            payee_tok.to_bytes(),
+            6,
+            3_500,
+            relayer_id.owner_root(),
+            200,
+            [0xD9; 32],
+        )
+        .unwrap();
+    assert_eq!(payee_change_note.amount, 1_300);
+
+    let mut relayer_engine =
+        GaslessPool5Relayer::new(relayer_kp.pubkey().to_bytes(), relayer_id.owner_root());
+    relayer_engine.set_min_fee(token_mint.to_bytes(), 150);
+    let accepted = relayer_engine
+        .validate_and_accept_withdrawal(
+            program_id.as_array(),
+            &pool_id,
+            &pool_scope,
+            &[root_after_refund2],
+            &gasless_order,
+        )
+        .unwrap();
+    assert_eq!(accepted.earned_relayer_fee, 200);
+
+    // Prove `SPEND_POOL5_PRIVATE` (`Everyday80`) for the gasless withdrawal:
+    let (p0, cur_root) = tree.opening(payee_note_idx).unwrap();
+    let (p_dummy, _) = tree.opening(0).unwrap();
+    let zero_out = DrgPool5Note {
+        asset_id: token_mint.to_bytes(),
+        amount: 0,
+        owner_root: payee_id.owner_root(),
+        app_tag: [0; 32],
+        salt: [0xEE; 24],
+    };
+    // Re-prepare witness with exact salts matching `gasless_order` for SBF proof generation:
+    let spend_wit = Pool5SpendWitness {
+        depth: 2,
+        pool_root: cur_root,
+        pool_scope,
+        tx_asset_id: token_mint.to_bytes(),
+        in_notes: [
+            Pool5InputWitness {
+                note: payee_proceeds_note,
+                is_dummy: false,
+                leaf_idx: u64::from(payee_note_idx),
+                sk_spend: payee_sk,
+                guardian_policy_root: payee_guard,
+                path: p0,
+            },
+            Pool5InputWitness {
+                note: DrgPool5Note::standard(token_mint.to_bytes(), 0, payee_id.owner_root(), [0x5A; 24]),
+                is_dummy: true,
+                leaf_idx: 0,
+                sk_spend: payee_sk,
+                guardian_policy_root: payee_guard,
+                path: p_dummy,
+            },
+        ],
+        out_notes: [payee_change_note, gasless_order.relayer_fee_note, zero_out],
+        pub_out: 3_500,
+        reveal_pub_asset_when_zero: false,
+        binding: gasless_order.public_statement.binding,
+    };
+    let (spend_stmt, spend_proved) =
+        prove_pool5_spend(&spend_wit, SolanaSecurityTier::Everyday80, &[0xA7; 32]).unwrap();
+    let mut spend_args = gasless_order.args;
+    spend_args.nf1 = spend_stmt.nf1;
+    spend_args.cm_out = spend_stmt.cm_out;
+
+    let spend_stage = stage_and_crank_proof(
+        &mut svm,
+        &verifier_id,
+        &relayer_kp,
+        &spend_vk_pda,
+        spend_vk_payload,
+        &[0xC4; 32],
+        &spend_proved.statements_root,
+        ZK_RECEIPT_TIER,
+        &spend_proved.proof_bytes,
+    );
+
+    // Negative: Relayer attempting to redirect `3,500` Token-2022 withdrawal to `relayer_hijack_tok` fails!
+    let hijack_withdraw_err = send_err(
+        &mut svm,
+        &[ix_spend_pool5_private(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &spend_stage,
+            &pool_id,
+            &payee_wallet,
+            &spend_args,
+            Some((&relayer_hijack_tok, &tok_prog)),
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    expect_custom(
+        &hijack_withdraw_err,
+        DreggError::AnonPoolUnprovenOpen as u32,
+        "gasless_withdrawal_recipient_hijack",
+    );
+
+    // Positive: Relayer executes gasless withdrawal; payee (0 SOL!) receives 3,500 Token-2022!
+    send_meta(
+        &mut svm,
+        &[ix_spend_pool5_private(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &spend_stage,
+            &pool_id,
+            &payee_wallet,
+            &spend_args,
+            Some((&payee_tok, &tok_prog)),
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    assert_eq!(token22_balance(&svm, &payee_tok), 3_500);
+    let (vault_addr, _) = pool5_asset_vault_pda(&program_id, &pool_id, &token_mint.to_bytes());
+    let vault_st =
+        Pool5AssetVault::unpack(svm.get_account(&vault_addr).unwrap().data.as_slice()).unwrap();
+    assert_eq!(vault_st.liability, 12_000 + 8_000 - 3_500);
+}

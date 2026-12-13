@@ -15,6 +15,10 @@
 //! Usage: `bonsai27b_dark_pouw_e2e [--t 40,512] [--lq 12] [--threads N] [--unstacked-at 40] [--json PATH]`
 //! Model directory: `$BONSAI27B_DIR`, else `$HOME/hfhss/models/Ternary-Bonsai-2.5-27B`.
 
+use bonsai_model::model::{
+    chat_render, cosine, embed_rows_from, f32s, rmsnorm, silu as silu_f64, TernaryProj, D,
+    EPS as RMS_EPS, I,
+};
 use dark_nonlin::convert::{fp61_to_z128_3pc, rescale_fp61_3pc, rescale_fp61_to_i128_3pc};
 use dark_nonlin::dpf::{dpf_eval_full_batch4, dpf_eval_full_into, dpf_gen};
 use dark_nonlin::field61::{fp61_add, fp61_mul};
@@ -34,14 +38,10 @@ use hfhss_benches::P61;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const D: usize = 5120;
-const I: usize = 17408;
-const RMS_EPS: f64 = 1e-6;
 /// Public power-of-two prescale bringing residual rows into the `rsqrt` table domain.
 const RMS_PRESCALE: f64 = 64.0;
 const LAYER: &str = "language_model.model.layers.0.";
 const SILU_CHUNK: usize = 1 << 20;
-const EMBED: &str = "language_model.model.embed_tokens.";
 
 const XHIGH: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
 const PROMPT_SHORT: &str = "In two sentences, explain why a language model whose weights are only minus one, zero, or plus one is cheaper to run on encrypted activations than a model with sixteen-bit floating point weights.";
@@ -73,105 +73,6 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-fn chat_render(system: Option<&str>, user: &str) -> String {
-    let mut s = String::new();
-    if let Some(sys) = system {
-        s.push_str("<|im_start|>system\n");
-        s.push_str(sys);
-        s.push_str("<|im_end|>\n");
-    }
-    s.push_str("<|im_start|>user\n");
-    s.push_str(user);
-    s.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n");
-    s
-}
-
-fn f32s(raw: &[u8]) -> Vec<f32> {
-    raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
-}
-
-fn u16s(raw: &[u8]) -> Vec<u16> {
-    raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
-}
-
-fn u32s(raw: &[u8]) -> Vec<u32> {
-    raw.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
-}
-
-fn signs_i8(v: &[f32]) -> Vec<i8> {
-    v.iter().map(|&s| if s < 0.0 { -1 } else { 1 }).collect()
-}
-
-struct TernaryProj {
-    codes: Vec<i8>,
-    scales: Vec<f32>,
-    signs: Vec<i8>,
-    rows: usize,
-    cols: usize,
-}
-
-fn load_proj(sh: &SafetensorsShard, name: &str, rows: usize, cols: usize) -> Result<TernaryProj, String> {
-    let words = u32s(&sh.read_raw(&format!("{LAYER}{name}.weight"))?);
-    let scales = u16s(&sh.read_raw(&format!("{LAYER}{name}.scales"))?);
-    let biases = u16s(&sh.read_raw(&format!("{LAYER}{name}.biases"))?);
-    let signs = signs_i8(&f32s(&sh.read_raw(&format!("{LAYER}{name}.signs"))?));
-    let (codes, scales) = BonsaiPacked { rows, cols, words: &words, scales: &scales, biases: &biases }.ternary()?;
-    Ok(TernaryProj { codes, scales, signs, rows, cols })
-}
-
-impl TernaryProj {
-    /// Exact Bonsai `f32` weights `t * s` (row-major `rows x cols`).
-    fn dense(&self) -> Vec<f32> {
-        let g = self.cols / GROUP;
-        par_map(self.rows, |r| {
-            (0..self.cols).map(|c| self.codes[r * self.cols + c] as f32 * self.scales[r * g + c / GROUP]).collect::<Vec<f32>>()
-        })
-        .concat()
-    }
-}
-
-/// `y = x * W^T` (`x: t x k`, `w: n x k` row-major) in `f32`, 4 rows x 1 weight row per inner step.
-fn matmul_nt(x: &[f32], t: usize, w: &[f32], n: usize, k: usize) -> Vec<f32> {
-    let cols = par_map(n.div_ceil(64), |cb| {
-        let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
-        let mut out = vec![0f32; t * (n1 - n0)];
-        for j in n0..n1 {
-            let wr = &w[j * k..(j + 1) * k];
-            let mut r = 0;
-            while r < t {
-                let rows = (t - r).min(4);
-                let mut acc = [[0f32; 8]; 4];
-                for c in (0..k).step_by(8) {
-                    let wv = &wr[c..c + 8];
-                    for (rr, a) in acc.iter_mut().enumerate().take(rows) {
-                        let xv = &x[(r + rr) * k + c..(r + rr) * k + c + 8];
-                        for l in 0..8 {
-                            a[l] += xv[l] * wv[l];
-                        }
-                    }
-                }
-                for (rr, a) in acc.iter().enumerate().take(rows) {
-                    out[(r + rr) * (n1 - n0) + (j - n0)] = a.iter().sum();
-                }
-                r += rows;
-            }
-        }
-        out
-    });
-    let mut y = vec![0f32; t * n];
-    for (cb, blk) in cols.into_iter().enumerate() {
-        let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
-        for r in 0..t {
-            y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
-        }
-    }
-    y
-}
-
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
-
 struct RefOut {
     y: Vec<f32>,
     gate: Vec<f32>,
@@ -184,22 +85,12 @@ struct Model {
     gate: TernaryProj,
     up: TernaryProj,
     down: TernaryProj,
-    wg: Vec<f32>,
-    wu: Vec<f32>,
-    wd: Vec<f32>,
 }
 
 fn reference_forward(m: &Model, x: &[f32], t: usize) -> RefOut {
     let mut ms = [0f64; 5];
     let t0 = Instant::now();
-    let mut xn = vec![0f32; t * D];
-    for r in 0..t {
-        let row = &x[r * D..(r + 1) * D];
-        let inv = 1.0 / ((row.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / D as f64 + RMS_EPS).sqrt());
-        for j in 0..D {
-            xn[r * D + j] = (row[j] as f64 * inv) as f32 * m.ln_post[j];
-        }
-    }
+    let mut xn = rmsnorm(x, &m.ln_post, D);
     ms[0] = ms_since(t0);
     let t1 = Instant::now();
     for r in 0..t {
@@ -207,60 +98,23 @@ fn reference_forward(m: &Model, x: &[f32], t: usize) -> RefOut {
     }
     ms[1] = ms_since(t1);
     let t2 = Instant::now();
-    let gate = matmul_nt(&xn, t, &m.wg, I, D);
-    let up = matmul_nt(&xn, t, &m.wu, I, D);
+    let gate = m.gate.apply(&xn, t);
+    let up = m.up.apply(&xn, t);
     ms[2] = ms_since(t2);
     let t3 = Instant::now();
-    let mut h: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| silu(g) * u).collect();
+    let mut h: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| (silu_f64(g as f64) * u as f64) as f32).collect();
     let hmid_l2 = (0..t).map(|r| h[r * I..(r + 1) * I].iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt()).collect();
     for r in 0..t {
         signed_fwht_f32(&mut h[r * I..(r + 1) * I], &m.down.signs, HADAMARD_BLOCK);
     }
     ms[3] = ms_since(t3);
     let t4 = Instant::now();
-    let y = matmul_nt(&h, t, &m.wd, D, I);
+    let y = m.down.apply(&h, t);
     ms[4] = ms_since(t4);
     RefOut { y, gate, hmid_l2, ms }
 }
 
-fn embed_rows(sh: &SafetensorsShard, ids: &[u32]) -> Result<Vec<f32>, String> {
-    let rows: Vec<usize> = ids.iter().map(|&i| i as usize).collect();
-    let words = u32s(&sh.read_rows_raw(&format!("{EMBED}weight"), &rows)?);
-    let scales = u16s(&sh.read_rows_raw(&format!("{EMBED}scales"), &rows)?);
-    let biases = u16s(&sh.read_rows_raw(&format!("{EMBED}biases"), &rows)?);
-    let signs = signs_i8(&f32s(&sh.read_raw(&format!("{EMBED}signs"))?));
-    let g = D / GROUP;
-    let mut out = vec![0f32; ids.len() * D];
-    for r in 0..ids.len() {
-        let row = &mut out[r * D..(r + 1) * D];
-        for (w, &word) in words[r * D / 16..(r + 1) * D / 16].iter().enumerate() {
-            for lane in 0..16 {
-                let c = 16 * w + lane;
-                let q = ((word >> (2 * lane)) & 3) as f32;
-                row[c] = q * f16_to_f32(scales[r * g + c / GROUP]) + f16_to_f32(biases[r * g + c / GROUP]);
-            }
-        }
-        // Inverse rotation of the embedding table: `x = signs * (H row) / sqrt(1024)`.
-        let ones = vec![1i8; D];
-        signed_fwht_f32(row, &ones, HADAMARD_BLOCK);
-        for (v, &s) in row.iter_mut().zip(&signs) {
-            if s < 0 {
-                *v = -*v;
-            }
-        }
-    }
-    Ok(out)
-}
 
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
-    for (&x, &y) in a.iter().zip(b) {
-        ab += x as f64 * y as f64;
-        aa += (x as f64).powi(2);
-        bb += (y as f64).powi(2);
-    }
-    ab / (aa.sqrt() * bb.sqrt())
-}
 
 fn open_fp61(s: &[u64; 3]) -> i64 {
     let v = fp61_add(fp61_add(s[0], s[1]), s[2]);
@@ -639,12 +493,11 @@ fn main() -> Result<(), String> {
     let embed = SafetensorsShard::open(&dir.join("embed_tokens.safetensors"))?;
     let tok = QwenBpeTokenizer::from_file(&dir.join("tokenizer.json"))?;
     let ln_post = f32s(&layer.read_raw(&format!("{LAYER}post_attention_layernorm.weight"))?);
-    let gate = load_proj(&layer, "mlp.gate_proj", I, D)?;
-    let up = load_proj(&layer, "mlp.up_proj", I, D)?;
-    let down = load_proj(&layer, "mlp.down_proj", D, I)?;
+    let gate = TernaryProj::load(&layer, "mlp.gate_proj", I, D)?;
+    let up = TernaryProj::load(&layer, "mlp.up_proj", I, D)?;
+    let down = TernaryProj::load(&layer, "mlp.down_proj", D, I)?;
     assert_eq!(gate.signs, up.signs, "gate and up must share the input rotation to be stacked");
-    let (wg, wu, wd) = (gate.dense(), up.dense(), down.dense());
-    let model = Model { ln_post, gate, up, down, wg, wu, wd };
+    let model = Model { ln_post, gate, up, down };
     let load_ms = ms_since(tl);
     println!("loaded real layer-0 tensors in {load_ms:.0} ms");
 
@@ -654,7 +507,7 @@ fn main() -> Result<(), String> {
     println!("prompt tokens: short {}, long {}, calibration {}", short_ids.len(), long_ids.len(), calib_ids.len());
 
     // Public calibration (separate text): bounds for the down-projection input and the SiLU domain.
-    let x_cal = embed_rows(&embed, &calib_ids)?;
+    let x_cal = embed_rows_from(&embed, &calib_ids)?;
     let ref_cal = reference_forward(&model, &x_cal, calib_ids.len());
     let hmid_cal = ref_cal.hmid_l2.iter().cloned().fold(0.0, f64::max);
     let gate_cal = ref_cal.gate.iter().fold(0f32, |a, &g| a.max(g.abs())) as f64;
@@ -704,22 +557,18 @@ fn main() -> Result<(), String> {
     let y_over_cs_cal = (0..ref_cal.y.len()).map(|i| (ref_cal.y[i] as f64).abs() / w_d.col_scale[i % D] as f64).fold(0.0, f64::max);
     let crypto = Crypto { key_gu, key_d, w_gu, w_d, planes_gu, planes_d, hints_gu, hints_d };
 
-    // Cleartext references (and native timings) for every batch first, then free the dense f32 weights.
+    // Cleartext references (and native timings) for every batch first.
     let mut refs = Vec::new();
     for &t in &ts {
         let src = if t <= short_ids.len() { &short_ids } else { &long_ids };
         assert!(src.len() >= t, "prompt has only {} tokens < T = {t}", src.len());
-        let x = embed_rows(&embed, &src[..t])?;
+        let x = embed_rows_from(&embed, &src[..t])?;
         let _warm = reference_forward(&model, &x, t.min(8));
         let tn = Instant::now();
         let reference = reference_forward(&model, &x, t);
         let native_ms = ms_since(tn);
         refs.push((x, reference, native_ms, std::ptr::eq(src, &short_ids)));
     }
-    let mut model = model;
-    model.wg = Vec::new();
-    model.wu = Vec::new();
-    model.wd = Vec::new();
 
     let mut runs_json = Vec::new();
     for (ri, (&t, (x, reference, native_ms, is_short))) in ts.iter().zip(refs).enumerate() {

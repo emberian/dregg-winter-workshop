@@ -19,5 +19,8 @@ dsig-ring-switch = { path = "../dsig-ring-switch" }
 dsig-agg = { path = "../dsig-agg" }
 dsig-slab = { path = "../dsig-slab" }
 
+[dev-dependencies]
+dsig-slab = { path = "../dsig-slab", features = ["test-tamper"] }
+
 [lints]
 workspace = true

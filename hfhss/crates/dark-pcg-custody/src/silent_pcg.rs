@@ -15,7 +15,10 @@
 //! `alpha y`, and `z = x y` re-randomized via CNF pseudorandom zero-sharing (PRZS). Opened values
 //! carry `B61Ext5` MACs and triples / dot products are checked by `N`-party sacrifice.
 
-use crate::field::{self, Ext5};
+use zeroize::Zeroize;
+
+use crate::entropy::OsEntropy;
+use crate::field::{self, Ext3, Ext5};
 use crate::ggm::{GgmKey, Seed};
 use crate::turboshake::{ds, TurboShake256};
 
@@ -93,6 +96,7 @@ pub enum PcgError {
     MacCheck,
     TripleCheck,
     InvalidCommittee,
+    CommitMismatch,
 }
 
 fn checked_binom(n: usize, k: usize) -> Option<usize> {
@@ -182,6 +186,17 @@ impl Replicated {
     }
 }
 
+impl Zeroize for Replicated {
+    fn zeroize(&mut self) {
+        self.own.zeroize();
+        self.prev.zeroize();
+        for v in &mut self.extra {
+            v.zeroize();
+        }
+        self.extra.clear();
+    }
+}
+
 /// Additive share of an authenticated vector plus its replicated parts (needed for products).
 #[derive(Clone, Debug)]
 pub struct AuthShare {
@@ -190,10 +205,49 @@ pub struct AuthShare {
     pub rep: Replicated,
 }
 
+impl Zeroize for AuthShare {
+    fn zeroize(&mut self) {
+        self.val.zeroize();
+        for m in &mut self.mac {
+            m.zeroize_in_place();
+        }
+        self.mac.clear();
+        self.rep.zeroize();
+    }
+}
+
 pub struct TripleShare {
     pub x: AuthShare,
     pub y: AuthShare,
     pub z: Vec<u64>,
+}
+
+/// Single-use `Ext3` (`~183`-bit) companion triple share `(X' in Ext3^len, y' in F_p61^len, Z' = X' * y')`
+/// consumed and permanently punctured + zeroized during [`sacrifice_check`].
+pub struct Ext3CompanionShare {
+    pub batch_id: u64,
+    pub x: [AuthShare; 3],
+    pub y: AuthShare,
+    pub z: [Vec<u64>; 3],
+}
+
+impl Zeroize for Ext3CompanionShare {
+    fn zeroize(&mut self) {
+        self.batch_id.zeroize();
+        for xj in &mut self.x {
+            xj.zeroize();
+        }
+        self.y.zeroize();
+        for zj in &mut self.z {
+            zj.zeroize();
+        }
+    }
+}
+
+impl Drop for Ext3CompanionShare {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 pub struct CustodianPcg {
@@ -501,6 +555,57 @@ impl CustodianPcg {
         Ok(TripleShare { x, y, z })
     }
 
+    /// `RING_N`-slot `Ext3` (`~183`-bit) companion triples for batch `b`.
+    pub fn companion_triples(&self, pp: &PublicParams, b: u64) -> Result<Ext3CompanionShare, PcgError> {
+        self.companion_triples_ext3(pp, b, RING_N)
+    }
+
+    /// `len`-slot `Ext3` (`~183`-bit) companion triples `(x[0..3], y, z[0..3] = x[0..3] * y)` for batch `b`.
+    pub fn companion_triples_ext3(
+        &self,
+        pp: &PublicParams,
+        b: u64,
+        len: usize,
+    ) -> Result<Ext3CompanionShare, PcgError> {
+        let x0 = self.auth_vector(pp, b, 10, len)?;
+        let x1 = self.auth_vector(pp, b, 11, len)?;
+        let x2 = self.auth_vector(pp, b, 12, len)?;
+        let y = self.auth_vector(pp, b, 13, len)?;
+        let mut z0 = self.zero_share_fp(b, 14, len)?;
+        let mut z1 = self.zero_share_fp(b, 15, len)?;
+        let mut z2 = self.zero_share_fp(b, 16, len)?;
+        for (ia, ka) in self.keys.iter().enumerate() {
+            let owned_bs: Vec<usize> = self
+                .keys
+                .iter()
+                .enumerate()
+                .filter(|(_, kb)| self.pair_owner(ka.pair, ka.mask, kb.mask) == self.id)
+                .map(|(ib, _)| ib)
+                .collect();
+            if owned_bs.is_empty() {
+                continue;
+            }
+            let xa0 = x0.rep.component(ia);
+            let xa1 = x1.rep.component(ia);
+            let xa2 = x2.rep.component(ia);
+            for k in 0..len {
+                let mut y_sum = 0u64;
+                for &ib in &owned_bs {
+                    y_sum = field::add(y_sum, y.rep.component(ib)[k]);
+                }
+                z0[k] = field::add(z0[k], field::mul(xa0[k], y_sum));
+                z1[k] = field::add(z1[k], field::mul(xa1[k], y_sum));
+                z2[k] = field::add(z2[k], field::mul(xa2[k], y_sum));
+            }
+        }
+        Ok(Ext3CompanionShare {
+            batch_id: b,
+            x: [x0, x1, x2],
+            y,
+            z: [z0, z1, z2],
+        })
+    }
+
     /// Local dot-product parts of `<x, y>` for 3-party replicated `x`, `y`:
     /// - `own_pair = <x.own, y.own>` (known to pair `S_id`),
     /// - `prev_pair = <x.prev, y.prev>` (known to pair `S_{id-1}`),
@@ -587,102 +692,246 @@ pub fn mac_check_term(chi: &mut TurboShake256, alpha_i: Ext5, opened: &[u64], ma
     acc
 }
 
-/// Per-party sacrifice of triple batch `t` (checked) against `t2` (consumed).
+/// Phase-1 salted coin commitment for the `N`-party `Ext3` sacrifice challenge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SacrificeCoinCommit {
+    pub party_id: usize,
+    pub commit: [u8; 32],
+}
+
+impl SacrificeCoinCommit {
+    /// Salted domain-separated commitment `H("hfhss/pcg/sacrifice-coin/v2", party_id, salt, session_id || coin_share)`.
+    pub fn commit(
+        session_id: &[u8; 32],
+        party_id: usize,
+        salt: &[u8; 32],
+        coin_share: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut payload = [0u8; 64];
+        payload[..32].copy_from_slice(session_id);
+        payload[32..].copy_from_slice(coin_share);
+        commit_party(b"hfhss/pcg/sacrifice-coin/v2", party_id, salt, &payload)
+    }
+
+    pub fn new(
+        session_id: &[u8; 32],
+        party_id: usize,
+        salt: &[u8; 32],
+        coin_share: &[u8; 32],
+    ) -> Self {
+        Self {
+            party_id,
+            commit: Self::commit(session_id, party_id, salt, coin_share),
+        }
+    }
+}
+
+/// Phase-2 opening `(party_id, salt, coin_share)` verified against [`SacrificeCoinCommit`] BEFORE deriving `r: Ext3`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SacrificeCoinOpening {
+    pub party_id: usize,
+    pub salt: [u8; 32],
+    pub coin_share: [u8; 32],
+}
+
+impl Zeroize for SacrificeCoinOpening {
+    fn zeroize(&mut self) {
+        self.party_id = 0;
+        self.salt.zeroize();
+        self.coin_share.zeroize();
+    }
+}
+
+impl Drop for SacrificeCoinOpening {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Verify ALL `N` parties' `(salt, coin_share)` openings against `commits` under `(session_id, party_id)`
+/// BEFORE deriving the non-zero `183`-bit `Ext3` sacrifice challenge `r`.
+pub fn verify_sacrifice_commits_and_derive_ext3(
+    session_id: &[u8; 32],
+    commits: &[[u8; 32]],
+    openings: &[SacrificeCoinOpening],
+) -> Result<(Ext3, Vec<u8>), PcgError> {
+    if commits.len() < MIN_PARTIES || commits.len() != openings.len() {
+        return Err(PcgError::InvalidCommittee);
+    }
+    for (i, (com, op)) in commits.iter().zip(openings).enumerate() {
+        if op.party_id != i {
+            return Err(PcgError::CommitMismatch);
+        }
+        let expected = SacrificeCoinCommit::commit(session_id, op.party_id, &op.salt, &op.coin_share);
+        if &expected != com {
+            return Err(PcgError::CommitMismatch);
+        }
+    }
+    let mut tr = Vec::with_capacity(32 + 32 + 8 + commits.len() * 64);
+    tr.extend_from_slice(b"hfhss/pcg/sacrifice-ext3/v2");
+    tr.extend_from_slice(session_id);
+    tr.extend_from_slice(&(commits.len() as u64).to_le_bytes());
+    for com in commits {
+        tr.extend_from_slice(com);
+    }
+    for op in openings {
+        tr.extend_from_slice(&op.coin_share);
+    }
+    let r = field::sample_nonzero_ext3(&mut challenge(&tr));
+    Ok((r, tr))
+}
+
+/// Per-party `Ext3` (`~183`-bit) sacrifice of triple batch `t` (checked) against `comp` (burned).
 impl TripleShare {
-    /// Round 0: commitment to this party's product shares (fixes `z` before `r` is known).
-    pub fn sacrifice_commit(&self, t2: &TripleShare) -> [u8; 32] {
-        let mut b = fp_bytes(&self.z);
-        b.extend(fp_bytes(&t2.z));
-        commit(&b)
-    }
-
-    /// Round 1: shares of `eps = r x - x'` and `delta = y - y'`.
-    pub fn sacrifice_open(&self, t2: &TripleShare, r: u64) -> (Vec<u64>, Vec<u64>) {
+    /// Shares of `eps = r * x - X' in Ext3^n` (uniformly masked across all 3 `Ext3` limbs) and `delta = y - y' in F_p61^n`.
+    pub fn sacrifice_open_ext3(&self, comp: &Ext3CompanionShare, r: Ext3) -> (Vec<Ext3>, Vec<u64>) {
         let n = self.z.len();
-        (
-            (0..n).map(|k| field::sub(field::mul(r, self.x.val[k]), t2.x.val[k])).collect(),
-            (0..n).map(|k| field::sub(self.y.val[k], t2.y.val[k])).collect(),
-        )
+        let eps = (0..n)
+            .map(|k| {
+                r.scale_base(self.x.val[k])
+                    .sub(Ext3([comp.x[0].val[k], comp.x[1].val[k], comp.x[2].val[k]]))
+            })
+            .collect();
+        let del = (0..n).map(|k| field::sub(self.y.val[k], comp.y.val[k])).collect();
+        (eps, del)
     }
 
-    /// Round 2: MAC-check term on the opened `eps`, `delta` and the batched relation share
-    /// `sum_k chi_k (r z - z' - r delta x - eps y + [id = 0] eps delta)`.
-    pub fn sacrifice_verify(
+    /// Verify `Ext5` SPDZ MACs on all 3 limbs of `eps` and `del`, and compute the `Ext3`-batched relation share
+    /// `sum_k chi_k * (r * z_k - Z'_k - r * del_k * x_k - eps_k * y_k + [id == 0] * eps_k * del_k)` (`Pr[cheat] < 2^{-181.96}`).
+    pub fn sacrifice_verify_ext3(
         &self,
-        t2: &TripleShare,
+        comp: &Ext3CompanionShare,
         id: usize,
         alpha_i: Ext5,
-        r: u64,
-        eps: &[u64],
+        r: Ext3,
+        eps: &[Ext3],
         del: &[u64],
         transcript: &[u8],
-    ) -> (Ext5, u64) {
+    ) -> (Ext5, Ext3) {
         let n = self.z.len();
-        let m_eps: Vec<Ext5> = (0..n).map(|k| self.x.mac[k].mul_base_u64(r) - t2.x.mac[k]).collect();
-        let m_del: Vec<Ext5> = (0..n).map(|k| self.y.mac[k] - t2.y.mac[k]).collect();
         let mut chi = challenge(transcript);
-        let sigma = mac_check_term(&mut chi, alpha_i, eps, &m_eps) + mac_check_term(&mut chi, alpha_i, del, &m_del);
+        let mut sigma = Ext5::ZERO;
+        for j in 0..3 {
+            let eps_j: Vec<u64> = eps.iter().map(|e| e.0[j]).collect();
+            let m_eps_j: Vec<Ext5> = (0..n)
+                .map(|k| self.x.mac[k].mul_base_u64(r.0[j]) - comp.x[j].mac[k])
+                .collect();
+            sigma += mac_check_term(&mut chi, alpha_i, &eps_j, &m_eps_j);
+        }
+        let m_del: Vec<Ext5> = (0..n).map(|k| self.y.mac[k] - comp.y.mac[k]).collect();
+        sigma += mac_check_term(&mut chi, alpha_i, del, &m_del);
+
         let mut chi2 = challenge(transcript);
-        chi2.absorb_u64(0xC);
-        let mut c = 0u64;
+        chi2.absorb_u64(0xC3);
+        let mut c = Ext3::ZERO;
         for k in 0..n {
-            let mut ck = field::sub(field::mul(r, self.z[k]), t2.z[k]);
-            ck = field::sub(ck, field::mul(field::mul(r, del[k]), self.x.val[k]));
-            ck = field::sub(ck, field::mul(eps[k], self.y.val[k]));
+            let z_comp = Ext3([comp.z[0][k], comp.z[1][k], comp.z[2][k]]);
+            let mut ck = r.scale_base(self.z[k]).sub(z_comp);
+            ck = ck.sub(r.scale_base(field::mul(del[k], self.x.val[k])));
+            ck = ck.sub(eps[k].scale_base(self.y.val[k]));
             if id == 0 {
-                ck = field::add(ck, field::mul(eps[k], del[k]));
+                ck = ck.add(eps[k].scale_base(del[k]));
             }
-            c = field::add(c, field::mul(field::sample(&mut chi2), ck));
+            c = c.add(field::sample_ext3(&mut chi2).mul(ck));
         }
         (sigma, c)
     }
 }
 
-pub fn sacrifice_scalar(commits: &[[u8; 32]]) -> (u64, Vec<u8>) {
-    let tr: Vec<u8> = commits.iter().flatten().copied().collect();
-    (field::sample_nonzero(&mut challenge(&tr)), tr)
-}
-
-pub fn sacrifice_transcript(mut tr: Vec<u8>, eps: &[u64], del: &[u64]) -> Vec<u8> {
-    tr.extend(fp_bytes(eps));
+pub fn sacrifice_transcript_ext3(mut tr: Vec<u8>, eps: &[Ext3], del: &[u64]) -> Vec<u8> {
+    for e in eps {
+        tr.extend_from_slice(&e.to_bytes());
+    }
     tr.extend(fp_bytes(del));
     tr
 }
 
-/// Complete `N`-party sacrifice check of triple batch `t` against `t2` across `parties`.
+/// Complete `N`-party salted `Ext3` (`~183`-bit) sacrifice check of triple batch `t` against `companions`,
+/// consuming `companions` by value, puncturing `comp.batch_id` on every custodian, and zeroizing `companions`.
 pub fn sacrifice_check(
-    parties: &[CustodianPcg],
+    parties: &mut [CustodianPcg],
+    session_id: &[u8; 32],
     t: &[TripleShare],
-    t2: &[TripleShare],
+    mut companions: Vec<Ext3CompanionShare>,
 ) -> Result<(), PcgError> {
     let n_parties = parties.len();
-    if n_parties < MIN_PARTIES || n_parties != t.len() || n_parties != t2.len() {
+    if n_parties < MIN_PARTIES || n_parties != t.len() || n_parties != companions.len() {
+        companions.iter_mut().for_each(Zeroize::zeroize);
         return Err(PcgError::InvalidCommittee);
     }
-    let commits: Vec<[u8; 32]> = (0..n_parties).map(|i| t[i].sacrifice_commit(&t2[i])).collect();
-    let (r, tr0) = sacrifice_scalar(&commits);
-    let opened: Vec<(Vec<u64>, Vec<u64>)> = (0..n_parties).map(|i| t[i].sacrifice_open(&t2[i], r)).collect();
+    // Permanently burn every companion batch on every custodian before any opening so sacrificed
+    // companion material can never be replayed or re-expanded even if verification aborts.
+    for i in 0..n_parties {
+        parties[i].puncture(companions[i].batch_id);
+    }
     let len = t[0].z.len();
-    let mut eps = vec![0u64; len];
+    let valid_shapes = t.iter().all(|ti| ti.z.len() == len && ti.x.val.len() == len && ti.y.val.len() == len)
+        && companions.iter().all(|ci| {
+            ci.y.val.len() == len
+                && ci.x.iter().all(|xj| xj.val.len() == len && xj.mac.len() == len)
+                && ci.z.iter().all(|zj| zj.len() == len)
+        });
+    if !valid_shapes {
+        companions.iter_mut().for_each(Zeroize::zeroize);
+        return Err(PcgError::InvalidCommittee);
+    }
+
+    let mut rng = OsEntropy::open().expect("OS entropy required for sacrifice coin commitment");
+    let mut commits = Vec::with_capacity(n_parties);
+    let mut openings = Vec::with_capacity(n_parties);
+    for i in 0..n_parties {
+        let salt = rng.seed32();
+        let coin_share = rng.seed32();
+        let pid = parties[i].id;
+        commits.push(SacrificeCoinCommit::commit(session_id, pid, &salt, &coin_share));
+        openings.push(SacrificeCoinOpening {
+            party_id: pid,
+            salt,
+            coin_share,
+        });
+    }
+    let (r, tr0) = match verify_sacrifice_commits_and_derive_ext3(session_id, &commits, &openings) {
+        Ok(v) => v,
+        Err(e) => {
+            companions.iter_mut().for_each(Zeroize::zeroize);
+            return Err(e);
+        }
+    };
+
+    let opened: Vec<(Vec<Ext3>, Vec<u64>)> = (0..n_parties)
+        .map(|i| t[i].sacrifice_open_ext3(&companions[i], r))
+        .collect();
+    let mut eps = vec![Ext3::ZERO; len];
     let mut del = vec![0u64; len];
     for k in 0..len {
         for i in 0..n_parties {
-            eps[k] = field::add(eps[k], opened[i].0[k]);
+            eps[k] = eps[k].add(opened[i].0[k]);
             del[k] = field::add(del[k], opened[i].1[k]);
         }
     }
-    let tr = sacrifice_transcript(tr0, &eps, &del);
+    let tr = sacrifice_transcript_ext3(tr0, &eps, &del);
     let mut sigma = Ext5::ZERO;
-    let mut c = 0u64;
+    let mut c = Ext3::ZERO;
     for i in 0..n_parties {
-        let (si, ci) = t[i].sacrifice_verify(&t2[i], parties[i].id, parties[i].alpha_share(), r, &eps, &del, &tr);
+        let (si, ci) = t[i].sacrifice_verify_ext3(
+            &companions[i],
+            parties[i].id,
+            parties[i].alpha_share(),
+            r,
+            &eps,
+            &del,
+            &tr,
+        );
         sigma += si;
-        c = field::add(c, ci);
+        c = c.add(ci);
     }
+    companions.iter_mut().for_each(Zeroize::zeroize);
+    drop(companions);
+
     if sigma != Ext5::ZERO {
         return Err(PcgError::MacCheck);
     }
-    if c != 0 {
+    if c != Ext3::ZERO {
         return Err(PcgError::TripleCheck);
     }
     Ok(())

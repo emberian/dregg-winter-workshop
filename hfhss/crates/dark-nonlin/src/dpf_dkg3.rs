@@ -545,6 +545,39 @@ pub fn level_by_level_cost(sh: &Shape, n: usize, check: bool) -> DkgCost {
     cost(sh, n, check, false)
 }
 
+pub use crate::rss_direct_fss::{
+    run_stitched_6round_dpf_keygen, stitched_dpf_eval, DinurLpnPrg, StitchedDpfKey,
+    StitchedDpfPublic, StitchedKeygenStats,
+};
+
+/// Constant-depth stitched-tree dealer-free DPF keygen cost (`ePrint 2026/3170`, `nu = 2`):
+/// strictly **7 rounds total** (`2 prep + 5 online = 7 rounds`) for any domain depth `domain_bits <= 64`,
+/// with full 128-bit PRG seeds, separate 1-bit active tags, and Online Round 0 real `F_BitMul` openings.
+pub fn stitched_6round_cost(domain_bits: usize, n: usize) -> DkgCost {
+    let nu = 2usize.min(domain_bits).max(1);
+    let n_bot = domain_bits.saturating_sub(nu);
+    let n_bm0 = nu + 3 * n_bot + 1;
+    // Online bytes per evaluator per gate across the 5 online rounds:
+    // R0: Real Beaver `F_BitMul` openings (`ceil(n_bm0 / 8)` B + `17 * n_bm0` B)
+    // R1: Top CW_0 (34 B) + LPN-PRG Z2->Z3 (32*n_bot B) + Leaf B2A (257 bits = 33 B)
+    // R2: Top CW_1 (34 B if nu >= 2) + LPN-PRG Z3->Z2 (1024*n_bot B) + Leaf Beaver (16 B)
+    // R3: Glue BitMul (18 B) + Bottom CW^{L,R}, f (51*n_bot B)
+    // R4: Shifts M_{nu..=n} (17*(n_bot + 1) B) + W_CW (8 B)
+    let r0_bytes = n_bm0.div_ceil(8) + 17 * n_bm0;
+    let top_r2 = if nu >= 2 { 34 } else { 0 };
+    let per_eval = r0_bytes + 126 + top_r2 + n_bot * (32 + 1024 + 51 + 17);
+    // Helper commodity randomness per gate per evaluator (`deltas`, 129-bit `u0`/`rho`/`F_BitMul`, `Z2/Z3` trits, 257 `B2A`).
+    let per_helper =
+        domain_bits * 16 + (n_bot + 1) * 34 + (nu + 3 * n_bot + 2) * 35 + 2 * n_bot * 640 + 257 * 9 + 24;
+    DkgCost {
+        helper_to_a: n * per_helper,
+        helper_to_b: n * per_helper,
+        a_to_b: n * per_eval,
+        b_to_a: n * per_eval,
+        rounds: 7,
+    }
+}
+
 /// H completes both sides: B's product shares and OT pad, A's OT pad. Returns the bytes for A and for B.
 fn helper_gate(a: &CorrA, b: &CorrB, sh: &Shape, to_a: &mut Vec<u8>, to_b: &mut Vec<u8>) {
     for i in 0..sh.total_bits() {

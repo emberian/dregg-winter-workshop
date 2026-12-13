@@ -18,6 +18,12 @@ import PanZk.Zkvm.SemVmChaCha
 import PanZk.Zkvm.SemVmBookDigest
 import PanZk.Zkvm.SemVmTranscript
 import PanZk.Zkvm.SemVmQueryPhase
+import PanZk.ZkLean.SemVmBook
+import PanZk.ZkLean.ReflectiveTacticRegions
+import PanZk.Zkvm.EqSatAndCfgBooks
+import PanZk.Zkvm.DagPcdAndMegacircuit
+import PanZk.Zkvm.FixedPointSemVmVerifier
+import PanZk.Zkvm.GigacircuitSparseRam
 
 open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
@@ -250,6 +256,22 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["zktls-chacha-poly-artifacts", outDir] =>
     PanZk.ZkTls.ChaChaPolyEmit.writeChaChaPolyArtifacts outDir
+    return 0
+  | ["zolean-artifacts", outDir] =>
+    PanZk.ZkLean.SemVmBook.emitZoleanSemBooks outDir
+    return 0
+  | ["reflective-tactics-artifacts", outDir] =>
+    PanZk.ZkLean.ReflectiveTacticBooks.emitReflectiveTacticsSemBook outDir
+    return 0
+  | ["eqsat-cfg-artifacts", outDir] =>
+    PanZk.Zkvm.EqSatAndCfgBooks.emitEqSatAndCfgSemBooks outDir
+    return 0
+  | ["dag-pcd-artifacts", outDir] =>
+    PanZk.Zkvm.DagPcdAndMegacircuit.emitDagPcdAndMegacircuitArtifacts outDir
+    return 0
+  | ["fixed-point-and-gigacircuit-artifacts", outDir] =>
+    PanZk.Zkvm.FixedPointSemVmVerifier.emitFixedPointSemVmVerifierArtifacts outDir
+    PanZk.Zkvm.GigacircuitSparseRam.emitGigacircuitSparseRamArtifacts outDir
     return 0
   | ["bundle-wprog", path, outPath] =>
     match ← loadCheckedProgram path with

@@ -9,7 +9,7 @@
 use crate::active::Checked;
 use crate::circuit::{Replicated, Shares};
 use crate::committee::{Channels, Physical, Role};
-use crate::poseidon2;
+use crate::seal;
 use crate::{Digest, Error};
 use dsig_field::ext5::{dot_base, limb_kronecker_point};
 use dsig_field::keccak::hash_node;
@@ -85,11 +85,35 @@ impl Lin {
         acc
     }
     pub fn eval_sh(&self, w: &[Shares<Fp>]) -> Shares<Fp> {
-        let mut acc = poseidon2::add_pub_fp(Shares::default(), self.c0);
+        let mut acc = seal::add_pub_fp(Shares::default(), self.c0);
         for &(i, c) in &self.terms {
-            acc = poseidon2::add_fp(acc, poseidon2::scale_fp(w[i as usize], c));
+            acc = seal::add_fp(acc, seal::scale_fp(w[i as usize], c));
         }
         acc
+    }
+
+    pub fn scale(&self, k: Fp) -> Self {
+        if k == Fp::ZERO {
+            return Self::zero();
+        }
+        Self {
+            c0: k * self.c0,
+            terms: self.terms.iter().map(|&(i, c)| (i, k * c)).filter(|&(_, c)| c != Fp::ZERO).collect(),
+        }
+    }
+
+    pub fn sub(&self, rhs: &Self) -> Self {
+        let mut out = self.clone();
+        out.add_assign(&rhs.scale(-Fp::ONE));
+        out
+    }
+
+    fn is_const_zero(&self) -> bool {
+        self.terms.is_empty() && self.c0 == Fp::ZERO
+    }
+
+    fn is_const_one(&self) -> bool {
+        self.terms.is_empty() && self.c0 == Fp::ONE
     }
 }
 
@@ -117,12 +141,23 @@ pub(crate) struct MulStep {
     pub depth: u16,
 }
 
+/// A single-block `TurboSHAKE256` (`Keccak-p[1600, 12]`, `DOMAIN_LEAF = 0x1A`) seal constraint
+/// carried by a Lean-emitted [`Tape`]: 8 `u32` header limbs, `64 * k` boolean body bits (`4 + k < 17`),
+/// and 13 digest limbs (`12` `u32` + `1` `u16` = 50 bytes).
+#[derive(Clone, Debug)]
+pub(crate) struct SealSpec {
+    pub hdr: Vec<Lin>,
+    pub body_bits: Vec<Lin>,
+    pub digest: Vec<Lin>,
+}
+
 pub(crate) struct Tape {
     pub base_ids: Vec<u32>,
     pub num_wires: usize,
     pub wire_depth: Vec<u16>,
     pub muls: Vec<MulStep>,
     pub rows: Vec<QuadRow>,
+    pub seals: Vec<SealSpec>,
     pub invalid: bool,
 }
 
@@ -134,7 +169,169 @@ impl Tape {
             wire_depth: Vec::new(),
             muls: Vec::new(),
             rows: Vec::new(),
+            seals: Vec::new(),
             invalid: false,
+        }
+    }
+
+    fn lin_depth(&self, l: &Lin) -> u16 {
+        l.terms.iter().map(|&(i, _)| self.wire_depth[i as usize]).max().unwrap_or(0)
+    }
+
+    fn mul_w(&mut self, a: Lin, b: Lin) -> Lin {
+        let depth = self.lin_depth(&a).max(self.lin_depth(&b)) + 1;
+        let dst = self.num_wires as u32;
+        self.num_wires += 1;
+        self.wire_depth.push(depth);
+        self.muls.push(MulStep { dst, a: a.clone(), b: b.clone(), depth });
+        let out = Lin::wire(Wire(dst));
+        self.rows.push(QuadRow { a, b, c: out.clone() });
+        out
+    }
+
+    fn xor_bit_r(&mut self, x: &Lin, y: &Lin) -> Lin {
+        if x.is_const_zero() {
+            y.clone()
+        } else if x.is_const_one() {
+            Lin::u64(1).sub(y)
+        } else if y.is_const_zero() {
+            x.clone()
+        } else if y.is_const_one() {
+            Lin::u64(1).sub(x)
+        } else {
+            // Sign-domain XOR: `(1 - 2x)(1 - 2y) = 1 - 2(x ^ y)`, so `x ^ y = (1 - w) * 2^{-1}`.
+            // Keeps every returned `Lin` strictly single-wire (`terms.len() <= 1`) across all
+            // 12 Keccak rounds, avoiding exponential linear-combination blowup in `expand_seals`.
+            let u = Lin::u64(1).sub(&x.scale(Fp::TWO));
+            let v = Lin::u64(1).sub(&y.scale(Fp::TWO));
+            let w = self.mul_w(u, v);
+            Lin::u64(1).sub(&w).scale(Fp::INV_2)
+        }
+    }
+
+    fn not_and_bit_r(&mut self, x: &Lin, y: &Lin) -> Lin {
+        if x.is_const_one() || y.is_const_zero() {
+            Lin::zero()
+        } else if x.is_const_zero() {
+            y.clone()
+        } else if y.is_const_one() {
+            Lin::u64(1).sub(x)
+        } else {
+            let nx = Lin::u64(1).sub(x);
+            self.mul_w(nx, y.clone())
+        }
+    }
+
+    /// Expand every `TurboSHAKE256` [`SealSpec`] into derived 12-round `Keccak-p[1600, 12]`
+    /// R1CS rows (`Dsig.DarkCoord.R1csBuilder.expandKeccakSealR`), adding zero base wires.
+    pub fn expand_seals(&mut self) {
+        use dsig_field::keccak::{DOMAIN_LEAF, PI_SRC, RC12, RHO};
+        let seals = core::mem::take(&mut self.seals);
+        for s in seals {
+            let body_bit_len = s.body_bits.len();
+            if s.hdr.len() != 8
+                || !body_bit_len.is_multiple_of(64)
+                || 4 + body_bit_len / 64 >= 17
+                || s.digest.len() != seal::DIGEST_LIMBS
+                || s.hdr.iter().any(|h| !h.terms.is_empty() || h.c0.value() >= (1u64 << 32))
+            {
+                self.invalid = true;
+                return;
+            }
+            let mut st: Vec<Lin> = vec![Lin::zero(); 1600];
+            for (idx, h) in s.hdr.iter().enumerate() {
+                let v = h.c0.value();
+                for bit in 0..32 {
+                    if (v >> bit) & 1 == 1 {
+                        st[32 * idx + bit] = Lin::u64(1);
+                    }
+                }
+            }
+            for (k, b) in s.body_bits.into_iter().enumerate() {
+                st[256 + k] = b;
+            }
+            let dom_off = 256 + body_bit_len;
+            for bit in 0..8 {
+                if (DOMAIN_LEAF >> bit) & 1 == 1 {
+                    st[dom_off + bit] = Lin::u64(1);
+                }
+            }
+            st[1087] = Lin::u64(1);
+
+            for &rc in &RC12 {
+                // Theta: column parities C[x][z]
+                let mut c_arr = Vec::with_capacity(320);
+                for x in 0..5 {
+                    for z in 0..64 {
+                        let p01 = self.xor_bit_r(&st[64 * x + z], &st[64 * (x + 5) + z]);
+                        let p23 = self.xor_bit_r(&st[64 * (x + 10) + z], &st[64 * (x + 15) + z]);
+                        let p0123 = self.xor_bit_r(&p01, &p23);
+                        let cx = self.xor_bit_r(&p0123, &st[64 * (x + 20) + z]);
+                        c_arr.push(cx);
+                    }
+                }
+                // Theta: column offsets D[x][z]
+                let mut d_arr = Vec::with_capacity(320);
+                for x in 0..5 {
+                    for z in 0..64 {
+                        let cm1 = &c_arr[64 * ((x + 4) % 5) + z];
+                        let cp1 = &c_arr[64 * ((x + 1) % 5) + ((z + 63) % 64)];
+                        d_arr.push(self.xor_bit_r(cm1, cp1));
+                    }
+                }
+                // Theta: T[l][z] = st[l][z] ^ D[l % 5][z]
+                let mut t_arr = Vec::with_capacity(1600);
+                for l in 0..25 {
+                    for z in 0..64 {
+                        t_arr.push(self.xor_bit_r(&st[64 * l + z], &d_arr[64 * (l % 5) + z]));
+                    }
+                }
+                // Rho + Pi + Chi + Iota
+                let mut next = Vec::with_capacity(1600);
+                for i in 0..25 {
+                    let y = 5 * (i / 5);
+                    let i1 = (i + 1) % 5 + y;
+                    let i2 = (i + 2) % 5 + y;
+                    let (s0, s1, s2) = (PI_SRC[i], PI_SRC[i1], PI_SRC[i2]);
+                    let (r0, r1, r2) = (RHO[s0] as usize, RHO[s1] as usize, RHO[s2] as usize);
+                    for z in 0..64 {
+                        let b0 = &t_arr[64 * s0 + ((z + 64 - r0) % 64)];
+                        let b1 = &t_arr[64 * s1 + ((z + 64 - r1) % 64)];
+                        let b2 = &t_arr[64 * s2 + ((z + 64 - r2) % 64)];
+                        let na = self.not_and_bit_r(b1, b2);
+                        let ch = self.xor_bit_r(b0, &na);
+                        let fin = if i == 0 && (rc >> z) & 1 == 1 {
+                            Lin::u64(1).sub(&ch)
+                        } else {
+                            ch
+                        };
+                        next.push(fin);
+                    }
+                }
+                st = next;
+            }
+
+            // Equate first 400 bits (12 u32 limbs + 1 u16 limb) with `s.digest`.
+            for k in 0..12 {
+                let mut packed = Lin::zero();
+                for j in 0..32 {
+                    packed.add_assign(&st[32 * k + j].scale(Fp::new(1u64 << j)));
+                }
+                self.rows.push(QuadRow {
+                    a: packed.sub(&s.digest[k]),
+                    b: Lin::u64(1),
+                    c: Lin::zero(),
+                });
+            }
+            let mut tail = Lin::zero();
+            for j in 0..16 {
+                tail.add_assign(&st[384 + j].scale(Fp::new(1u64 << j)));
+            }
+            self.rows.push(QuadRow {
+                a: tail.sub(&s.digest[12]),
+                b: Lin::u64(1),
+                c: Lin::zero(),
+            });
         }
     }
 
@@ -152,6 +349,41 @@ impl Tape {
         for row in &self.rows {
             if row.a.eval_fp(&w) * row.b.eval_fp(&w) != row.c.eval_fp(&w) {
                 return Err(Error::Certificate);
+            }
+        }
+        for s in &self.seals {
+            if s.hdr.len() != 8
+                || !s.body_bits.len().is_multiple_of(64)
+                || 4 + s.body_bits.len() / 64 >= 17
+                || s.digest.len() != seal::DIGEST_LIMBS
+            {
+                return Err(Error::Certificate);
+            }
+            let mut words = Vec::with_capacity(4 + s.body_bits.len() / 64);
+            for pair in s.hdr.chunks_exact(2) {
+                let lo = pair[0].eval_fp(&w).value();
+                let hi = pair[1].eval_fp(&w).value();
+                if lo >= (1u64 << 32) || hi >= (1u64 << 32) {
+                    return Err(Error::Certificate);
+                }
+                words.push(lo | (hi << 32));
+            }
+            for bits64 in s.body_bits.chunks_exact(64) {
+                let mut acc = 0u64;
+                for (j, b) in bits64.iter().enumerate() {
+                    let v = b.eval_fp(&w).value();
+                    if v > 1 {
+                        return Err(Error::Certificate);
+                    }
+                    acc |= v << j;
+                }
+                words.push(acc);
+            }
+            let want = seal::unpack_digest(&seal::hash_u64s(&words));
+            for (d, w_limb) in s.digest.iter().zip(want) {
+                if d.eval_fp(&w) != w_limb {
+                    return Err(Error::Certificate);
+                }
             }
         }
         Ok(w)
@@ -616,6 +848,7 @@ fn verify_collab_whir(
 pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
     let mut tape = Tape::new();
     rel.build_tape(&mut tape);
+    tape.expand_seals();
     if tape.invalid {
         return Err(Error::Certificate);
     }
@@ -696,6 +929,7 @@ pub(crate) fn read_checked(
 ) -> Result<Option<Proof>, Error> {
     let mut tape = Tape::new();
     rel.build_tape(&mut tape);
+    tape.expand_seals();
     let lay = tape.finalize_layout();
     let [parties] = take::<1>(r)?;
     if !matches!(parties, 1 | 3) {
@@ -1086,9 +1320,9 @@ fn preflight_mpc(tape: &Tape, c: &mut impl Physical, w: &[Shares<Fp>]) -> Result
         .rows
         .iter()
         .zip(prods)
-        .map(|(row, p)| poseidon2::sub_fp(p, row.c.eval_sh(w)))
+        .map(|(row, p)| seal::sub_fp(p, row.c.eval_sh(w)))
         .collect();
-    if poseidon2::check_all_zero_ext5_mpc(c, &errs)? {
+    if seal::check_all_zero_ext5_mpc(c, &errs)? {
         Ok(())
     } else {
         Err(Error::Certificate)
@@ -1763,6 +1997,7 @@ pub(crate) fn prove_local(rel: &impl Relation, input: &[u64], rng: &mut XofRng) 
     }
     let mut tape = Tape::new();
     rel.build_tape(&mut tape);
+    tape.expand_seals();
     let base = rel.fill_clear(input)?;
     let w0 = tape.complete_clear(base)?;
     let lay = tape.finalize_layout();
@@ -1779,6 +2014,7 @@ pub(crate) fn prove(rel: &impl Relation, input: &[Shares<u64>], rng: &mut XofRng
     }
     let mut tape = Tape::new();
     rel.build_tape(&mut tape);
+    tape.expand_seals();
     let mut phys = Replicated::new(rng);
     let base = rel.fill_mpc(&mut phys, input)?;
     let w0 = tape.complete_mpc(&mut phys, base)?;
@@ -1806,6 +2042,7 @@ pub(crate) fn prove_role<L: Channels>(
     role.agree(&to_words(&statement))?;
     let mut tape = Tape::new();
     rel.build_tape(&mut tape);
+    tape.expand_seals();
     let w0 = {
         let mut checked = Checked::new(role);
         let base = rel.fill_mpc(&mut checked, input)?;

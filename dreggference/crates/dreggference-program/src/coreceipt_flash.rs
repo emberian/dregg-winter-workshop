@@ -1,22 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Zero-alloc `#![no_std]` Solana SBF handlers for `DRGPOOL5` multi-asset variable-amount shielded
-//! notes, rolling partial-fill atomic flash-settled `CoReceipt`s, and `PQMMRA02` multi-ZKP
-//! `DRGLINK/BUS/v1` bus-port linking (opcodes `96..=101`, `0 B` heap).
+//! notes, rolling partial-fill atomic flash-settled `CoReceipt`s, `DRGPAYW/v1` shielded PayWord
+//! channel settlement & post-expiry refund, and `PQMMRA02` multi-ZKP `DRGLINK/BUS/v1` bus-port
+//! linking, and gasless `Pool5JoinSplit` relayer payout (opcodes `96..=103`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
-    check_zk_receipt, PoolNullifierRecord, SEED_POOL_NULLIFIER, ZK_OP_FINALIZE_EPHEMERAL_CLOSE,
+    check_zk_receipt_min_tier, PoolNullifierRecord, SEED_POOL_NULLIFIER,
+    ZK_OP_FINALIZE_EPHEMERAL_CLOSE,
 };
 use dreggference_wire::coreceipt_flash::{
     accounts as acc, coreceipt_cancel_statements_root, coreceipt_fill_statements_root, ix as cf_ix,
-    CancelOrReclaimCoReceiptArgs, CoReceiptFlashError, DepositPool5NoteArgs,
-    FlashBeginCoReceiptFillArgs, FlashFillLock, FlashSettleCoReceiptFillArgs, InitPool5Args,
-    LinkedMmrLinkArgs, SpendPool5PrivateArgs, CANCEL_MODE_OWNER_CANCEL,
-    CANCEL_MODE_POST_EXPIRY_RECLAIM, MAX_MMR_SIBLINGS, SEED_CORECEIPT_FLASH, ZK_MMR_BYTES,
-    ZK_MMR_MAGIC, ZK_MMR_PINNED_VK_OFF,
+    CancelOrReclaimCoReceiptHead, CoReceiptFlashError, DepositPool5NoteArgs,
+    FlashBeginCoReceiptFillHead, FlashFillLock, FlashSettleCoReceiptFillArgs, InitPool5Args,
+    LinkedMmrLinkArgs, SettleOrRefundPool5PayWordArgs, ShieldedCoReceiptTerms,
+    SpendPool5PrivateArgs, CANCEL_MODE_OWNER_CANCEL, CANCEL_MODE_POST_EXPIRY_RECLAIM,
+    MAX_MMR_SIBLINGS, SCHEMA_CORECEIPT_FILL_V1, SEED_CORECEIPT_FLASH, ZK_MMR_BYTES, ZK_MMR_MAGIC,
+    ZK_MMR_PINNED_VK_OFF,
 };
 use dreggference_wire::pool5::{
-    DrgPool5Note, Pool5AssetVault, Pool5Error, Pool5State, POOL5_QUAD_DEPTH, POOL5_STATE_LEN,
-    SEED_POOL5, SEED_POOL5_TOKEN_VAULT, SEED_POOL5_VAULT,
+    pool5_spend_binding, Pool5AssetVault, Pool5Error, Pool5State, POOL5_QUAD_DEPTH,
+    POOL5_STATE_LEN, SEED_POOL5, SEED_POOL5_TOKEN_VAULT, SEED_POOL5_VAULT,
+};
+use dreggference_wire::pool5_payword::{pool5_payword_binding, Pool5PayWordError};
+use dreggference_wire::pool5_joinsplit::{
+    pool5_joinsplit_binding, ExecutePool5JoinSplitArgs, POOL5_JS_DISCOVERY_EVENT_TAG,
 };
 use dreggference_wire::protocol::{DreggError, NATIVE_SOL_MINT};
 use pinocchio::{
@@ -45,6 +52,11 @@ fn perr(e: Pool5Error) -> ProgramError {
     err(DreggError::from(e))
 }
 
+#[inline]
+fn pwerr(e: Pool5PayWordError) -> ProgramError {
+    err(DreggError::from(e))
+}
+
 /// Compact `DRGPOOL5` header copy safe on SBF stack across borrow boundaries.
 struct Pool5Meta {
     pool_id: [u8; 32],
@@ -52,6 +64,9 @@ struct Pool5Meta {
     verifier_program: [u8; 32],
     spend_vk_digest: [u8; 32],
     coreceipt_fill_vk_digest: [u8; 32],
+    payword_vk_digest: [u8; 32],
+    joinsplit_vk_digest: [u8; 32],
+    min_security_tier: u8,
 }
 
 #[inline(never)]
@@ -75,15 +90,18 @@ fn load_pool5_meta(
         verifier_program: *pool.verifier_program(),
         spend_vk_digest: *pool.spend_vk_digest(),
         coreceipt_fill_vk_digest: *pool.coreceipt_fill_vk_digest(),
+        payword_vk_digest: *pool.payword_vk_digest(),
+        joinsplit_vk_digest: *pool.joinsplit_vk_digest(),
+        min_security_tier: pool.min_security_tier(),
     })
 }
 
 #[inline(never)]
-fn insert_pool5_leaf(pool_acc: &mut AccountView, cm: [u8; 32]) -> ProgramResult {
+fn insert_pool5_leaf(pool_acc: &mut AccountView, cm: [u8; 32]) -> Result<u32, ProgramError> {
     let mut data = writable_data(pool_acc)?;
     let mut pool = Pool5State::load(&mut *data).ok_or(err(DreggError::Pool5Invalid))?;
-    pool.insert_leaf(cm).map_err(perr)?;
-    Ok(())
+    let (idx, _) = pool.insert_leaf(cm).map_err(perr)?;
+    Ok(idx)
 }
 
 #[inline(never)]
@@ -94,6 +112,7 @@ fn consume_pool5_receipt(
     verifier_program: &[u8; 32],
     vk_digest: &[u8; 32],
     statements_root: &[u8; 32],
+    min_security_tier: u8,
 ) -> ProgramResult {
     if verifier.address().as_array() != verifier_program {
         return Err(err(DreggError::AnonPoolUnprovenOpen));
@@ -115,24 +134,103 @@ fn consume_pool5_receipt(
     )?;
     let returned =
         pinocchio::cpi::get_return_data().ok_or(err(DreggError::AnonPoolUnprovenOpen))?;
-    check_zk_receipt(
+    check_zk_receipt_min_tier(
         verifier_program,
         vk_digest,
         statements_root,
+        min_security_tier,
         returned.program_id().as_array(),
         returned.as_slice(),
     )
+    .map(|_| ())
     .map_err(|e| err(DreggError::from(e)))
 }
 
 #[inline(never)]
-fn verify_mmr_link_cpi(
+fn compute_fill_stmts_root(
+    program_id: &[u8; 32],
+    meta: &Pool5Meta,
+    ev: &EvaluatedFlashTerms,
+    head: &FlashBeginCoReceiptFillHead<'_>,
+    bus_schema: u64,
+    solver: &[u8; 32],
+) -> [u8; 32] {
+    coreceipt_fill_statements_root(
+        program_id,
+        &meta.pool_id,
+        &meta.pool_scope,
+        head.pool_root,
+        head.nullifier,
+        &ev.app_tag,
+        &ev.sell_mint,
+        head.rem_sell_before,
+        head.sold_amount,
+        head.remainder_cm,
+        bus_schema,
+        &ev.buy_mint,
+        ev.min_buy_required,
+        head.buy_delivered,
+        &ev.receive_precommit,
+        head.buy_proceeds_cm,
+        head.bus_port_commit,
+        solver,
+    )
+}
+
+#[inline(never)]
+fn compute_cancel_stmts_root(
+    program_id: &[u8; 32],
+    meta: &Pool5Meta,
+    ev: &EvaluatedCancelTerms,
+    head: &CancelOrReclaimCoReceiptHead<'_>,
+    recipient: &[u8; 32],
+    recipient_tok: &[u8; 32],
+) -> [u8; 32] {
+    coreceipt_cancel_statements_root(
+        program_id,
+        &meta.pool_id,
+        &meta.pool_scope,
+        head.pool_root,
+        head.nullifier,
+        &ev.app_tag,
+        &ev.sell_mint,
+        head.mode,
+        ev.expiry_slot,
+        head.rem_sell_before,
+        head.refund_cm,
+        head.public_out,
+        recipient,
+        recipient_tok,
+        head.decimals,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn verify_mmr_link_raw_cpi(
     verifier: &AccountView,
     mmr_acc: &AccountView,
     verifier_program: &[u8; 32],
-    link: &LinkedMmrLinkArgs,
+    min_security_tier: u8,
+    mmr_raw: &[u8],
+    required_pin: Option<(&[u8; 32], &[u8; 32])>,
     bus_port_commit: &[u8; 32],
 ) -> ProgramResult {
+    if *bus_port_commit == [0u8; 32] {
+        return Err(cerr(CoReceiptFlashError::InvalidMmrLink));
+    }
+    let mut ix_buf = [0u8; 1 + 76 + MAX_MMR_SIBLINGS * 32];
+    let (vk_digest, linked_context_digest, security_tier, len) =
+        LinkedMmrLinkArgs::encode_mmr_verify_ix_from_raw(mmr_raw, bus_port_commit, &mut ix_buf)
+            .ok_or(cerr(CoReceiptFlashError::InvalidMmrLink))?;
+    if security_tier < min_security_tier {
+        return Err(err(DreggError::ZkTierDowngrade));
+    }
+    if let Some((req_vk, req_ctx)) = required_pin {
+        if &vk_digest != req_vk || &linked_context_digest != req_ctx {
+            return Err(cerr(CoReceiptFlashError::LinkedVkMismatch));
+        }
+    }
     if verifier.address().as_array() != verifier_program
         || !mmr_acc.owned_by(verifier.address())
         || mmr_acc.data_len() != ZK_MMR_BYTES
@@ -142,15 +240,11 @@ fn verify_mmr_link_cpi(
     {
         let m = mmr_acc.try_borrow()?;
         if &m[0..8] != ZK_MMR_MAGIC
-            || &m[ZK_MMR_PINNED_VK_OFF..ZK_MMR_PINNED_VK_OFF + 32] != &link.vk_digest
+            || &m[ZK_MMR_PINNED_VK_OFF..ZK_MMR_PINNED_VK_OFF + 32] != &vk_digest
         {
             return Err(cerr(CoReceiptFlashError::LinkedVkMismatch));
         }
     }
-    let mut ix_buf = [0u8; 1 + 76 + MAX_MMR_SIBLINGS * 32];
-    let len = link
-        .encode_mmr_verify_ix(bus_port_commit, &mut ix_buf)
-        .ok_or(cerr(CoReceiptFlashError::InvalidMmrLink))?;
     let metas = [InstructionAccount::readonly(mmr_acc.address())];
     pinocchio::cpi::invoke(
         &InstructionView {
@@ -161,6 +255,147 @@ fn verify_mmr_link_cpi(
         &[mmr_acc],
     )
     .map_err(|_| cerr(CoReceiptFlashError::InvalidMmrLink))
+}
+
+struct EvaluatedFlashTerms {
+    sell_mint: [u8; 32],
+    buy_mint: [u8; 32],
+    receive_precommit: [u8; 32],
+    predicate_vk_digest: [u8; 32],
+    linked_context_digest: [u8; 32],
+    app_tag: [u8; 32],
+    min_buy_required: u64,
+    rem_after: u64,
+    requires_mmr: bool,
+}
+
+#[inline(never)]
+fn evaluate_flash_terms(
+    terms_bytes: &[u8],
+    rem_sell_before: u64,
+    sold_amount: u64,
+    now_slot: u64,
+) -> Result<EvaluatedFlashTerms, ProgramError> {
+    let terms = ShieldedCoReceiptTerms::decode(terms_bytes)
+        .ok_or(err(DreggError::InvalidInstruction))?;
+    terms.validate().map_err(cerr)?;
+    if now_slot > terms.expiry_slot {
+        return Err(cerr(CoReceiptFlashError::OrderExpired));
+    }
+    if rem_sell_before == 0
+        || rem_sell_before > terms.total_sell
+        || sold_amount == 0
+        || sold_amount > rem_sell_before
+    {
+        return Err(cerr(CoReceiptFlashError::InvalidFillAmount));
+    }
+    if sold_amount < rem_sell_before && sold_amount < terms.min_lot {
+        return Err(cerr(CoReceiptFlashError::BelowMinLot));
+    }
+    let min_buy_required = terms.min_buy_for_fill(sold_amount, now_slot).map_err(cerr)?;
+    let rem_after = rem_sell_before - sold_amount;
+    Ok(EvaluatedFlashTerms {
+        sell_mint: terms.sell_mint,
+        buy_mint: terms.buy_mint,
+        receive_precommit: terms.receive_precommit,
+        predicate_vk_digest: terms.predicate_vk_digest,
+        linked_context_digest: terms.linked_context_digest,
+        app_tag: terms.app_tag(),
+        min_buy_required,
+        rem_after,
+        requires_mmr: terms.requires_mmr_link(),
+    })
+}
+
+struct EvaluatedCancelTerms {
+    sell_mint: [u8; 32],
+    expiry_slot: u64,
+    app_tag: [u8; 32],
+}
+
+#[inline(never)]
+fn evaluate_cancel_terms(
+    head: &CancelOrReclaimCoReceiptHead<'_>,
+    now_slot: u64,
+) -> Result<EvaluatedCancelTerms, ProgramError> {
+    let terms = ShieldedCoReceiptTerms::decode(head.terms_bytes)
+        .ok_or(err(DreggError::InvalidInstruction))?;
+    terms.validate().map_err(cerr)?;
+    match head.mode {
+        CANCEL_MODE_OWNER_CANCEL => {
+            if now_slot > terms.expiry_slot {
+                return Err(cerr(CoReceiptFlashError::OrderExpired));
+            }
+        }
+        CANCEL_MODE_POST_EXPIRY_RECLAIM => {
+            if now_slot <= terms.expiry_slot {
+                return Err(cerr(CoReceiptFlashError::NotYetExpired));
+            }
+        }
+        _ => return Err(err(DreggError::InvalidInstruction)),
+    }
+    if head.rem_sell_before == 0
+        || head.rem_sell_before > terms.total_sell
+        || head.public_out > head.rem_sell_before
+    {
+        return Err(cerr(CoReceiptFlashError::InvalidFillAmount));
+    }
+    let rem_after = head.rem_sell_before - head.public_out;
+    if (rem_after == 0) != (*head.refund_cm == [0u8; 32]) {
+        return Err(cerr(CoReceiptFlashError::RemainderCommitmentMismatch));
+    }
+    Ok(EvaluatedCancelTerms {
+        sell_mint: terms.sell_mint,
+        expiry_slot: terms.expiry_slot,
+        app_tag: terms.app_tag(),
+    })
+}
+
+#[inline(never)]
+fn create_flash_lock_pda(
+    program_id: &Address,
+    solver: &AccountView,
+    lock_acc: &mut AccountView,
+    pool_id: &[u8; 32],
+    ev: &EvaluatedFlashTerms,
+    head: &FlashBeginCoReceiptFillHead<'_>,
+) -> ProgramResult {
+    let solver_key = *solver.address().as_array();
+    let lock_bump = verify_pda(
+        lock_acc.address(),
+        &[SEED_CORECEIPT_FLASH, pool_id, head.nullifier],
+        program_id,
+    )?;
+    let lb_s = [lock_bump];
+    create_pda_account(
+        solver,
+        lock_acc,
+        FlashFillLock::LEN,
+        program_id,
+        &[
+            Seed::from(SEED_CORECEIPT_FLASH),
+            Seed::from(&pool_id[..]),
+            Seed::from(&head.nullifier[..]),
+            Seed::from(&lb_s),
+        ],
+    )?;
+    let lock = FlashFillLock {
+        pool_id: *pool_id,
+        nullifier: *head.nullifier,
+        solver: solver_key,
+        sell_mint: ev.sell_mint,
+        buy_mint: ev.buy_mint,
+        sold_amount: head.sold_amount,
+        rem_after: ev.rem_after,
+        min_buy_required: ev.min_buy_required,
+        buy_delivered: head.buy_delivered,
+        buy_proceeds_cm: *head.buy_proceeds_cm,
+        remainder_cm: *head.remainder_cm,
+        bus_port_commit: *head.bus_port_commit,
+        bump: lock_bump,
+    };
+    lock.pack(&mut writable_data(lock_acc)?)
+        .ok_or(err(DreggError::InvalidAccountData))
 }
 
 #[inline(never)]
@@ -518,6 +753,7 @@ pub(crate) fn init_pool5(
         return Err(ProgramError::NotEnoughAccountKeys);
     }
     let args = InitPool5Args::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    args.check_vk_digests().map_err(perr)?;
     if !accounts[acc::INIT_AUTHORITY].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
@@ -598,7 +834,7 @@ pub(crate) fn deposit_pool5_note(
         args.note.amount,
         args.decimals,
     )?;
-    insert_pool5_leaf(&mut head[acc::DEPOSIT_POOL5], cm)
+    insert_pool5_leaf(&mut head[acc::DEPOSIT_POOL5], cm).map(|_| ())
 }
 
 /// `SPEND_POOL5_PRIVATE` (opcode `98`): `2-in / 3-out` multi-asset shielded spend.
@@ -620,7 +856,22 @@ pub(crate) fn spend_pool5_private(
         return Err(perr(Pool5Error::DuplicateNullifier));
     }
     let meta = load_pool5_meta(&accounts[acc::SPEND_POOL5], program_id, Some(&args.pool_root))?;
-    let stmts_root = args.to_public(meta.pool_scope).statements_root();
+    let recipient_tok_key = if spl {
+        *accounts[acc::SPEND_RECIPIENT_TOK].address().as_array()
+    } else {
+        [0u8; 32]
+    };
+    let expected_binding = pool5_spend_binding(
+        program_id.as_array(),
+        &meta.pool_id,
+        accounts[acc::SPEND_RECIPIENT].address().as_array(),
+        &recipient_tok_key,
+        args.decimals,
+        &args.memo_hash,
+    );
+    let stmts_root = args
+        .to_public(meta.pool_scope, expected_binding)
+        .statements_root();
     consume_pool5_receipt(
         &accounts[acc::SPEND_FEE_PAYER],
         &accounts[acc::SPEND_ZK_STAGE],
@@ -628,6 +879,7 @@ pub(crate) fn spend_pool5_private(
         &meta.verifier_program,
         &meta.spend_vk_digest,
         &stmts_root,
+        meta.min_security_tier,
     )?;
 
     let slot = Clock::get()?.slot;
@@ -695,15 +947,30 @@ pub(crate) fn flash_begin_coreceipt_fill(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    let args =
-        FlashBeginCoReceiptFillArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    args.terms.validate().map_err(cerr)?;
+    let head =
+        FlashBeginCoReceiptFillHead::parse(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let now_slot = Clock::get()?.slot;
+    let ev = evaluate_flash_terms(
+        head.terms_bytes,
+        head.rem_sell_before,
+        head.sold_amount,
+        now_slot,
+    )?;
+    if head.buy_delivered < ev.min_buy_required {
+        return Err(cerr(CoReceiptFlashError::ShortfallBuyDelivered));
+    }
+    if *head.buy_proceeds_cm == [0u8; 32] {
+        return Err(cerr(CoReceiptFlashError::ProceedsCommitmentMismatch));
+    }
+    if (ev.rem_after == 0) != (*head.remainder_cm == [0u8; 32]) {
+        return Err(cerr(CoReceiptFlashError::RemainderCommitmentMismatch));
+    }
 
-    let has_mmr = args.mmr_link.is_some();
-    if args.terms.requires_mmr_link() && !has_mmr {
+    let has_mmr = head.mmr_raw.is_some();
+    if ev.requires_mmr && !has_mmr {
         return Err(cerr(CoReceiptFlashError::MissingLinkedMmrFact));
     }
-    let sell_is_spl = args.terms.sell_mint != NATIVE_SOL_MINT;
+    let sell_is_spl = ev.sell_mint != NATIVE_SOL_MINT;
     let mmr_extra = usize::from(has_mmr);
     let spl_extra = if sell_is_spl { 4 } else { 0 };
     if accounts.len() != acc::FLASH_BEGIN_BASE_LEN + mmr_extra + spl_extra {
@@ -713,35 +980,10 @@ pub(crate) fn flash_begin_coreceipt_fill(
         return Err(ProgramError::MissingRequiredSignature);
     }
 
-    let now_slot = Clock::get()?.slot;
-    if now_slot > args.terms.expiry_slot {
-        return Err(cerr(CoReceiptFlashError::OrderExpired));
-    }
-    if args.rem_sell_before == 0
-        || args.rem_sell_before > args.terms.total_sell
-        || args.sold_amount == 0
-        || args.sold_amount > args.rem_sell_before
-    {
-        return Err(cerr(CoReceiptFlashError::InvalidFillAmount));
-    }
-    if args.sold_amount < args.rem_sell_before && args.sold_amount < args.terms.min_lot {
-        return Err(cerr(CoReceiptFlashError::BelowMinLot));
-    }
-    let min_buy_required = args
-        .terms
-        .min_buy_for_fill(args.sold_amount, now_slot)
-        .map_err(cerr)?;
-    let rem_after = args.rem_sell_before - args.sold_amount;
-    let remainder_cm = if rem_after > 0 {
-        args.terms.remainder_note(rem_after, &args.nullifier).commitment()
-    } else {
-        [0u8; 32]
-    };
-
     let meta = load_pool5_meta(
         &accounts[acc::FLASH_BEGIN_POOL5],
         program_id,
-        Some(&args.pool_root),
+        Some(head.pool_root),
     )?;
 
     // Enforce atomic pairing with a later `FLASH_SETTLE_CORECEIPT_FILL` in this SAME transaction.
@@ -753,18 +995,21 @@ pub(crate) fn flash_begin_coreceipt_fill(
         accounts[acc::FLASH_BEGIN_LOCK].address(),
     )?;
 
-    // Verify `PQVERF02` fill proof receipt (`OP_FINALIZE_EPHEMERAL_CLOSE`, 0 net rent).
-    let fill_stmts_root = coreceipt_fill_statements_root(
+    // Verify `PQVERF02` fill proof receipt (`OP_FINALIZE_EPHEMERAL_CLOSE`, 0 net rent),
+    // enforcing `meta.min_security_tier` (`Standard128` rejects `Everyday80` downgrade!).
+    let bus_schema = if *head.bus_port_commit != [0u8; 32] {
+        SCHEMA_CORECEIPT_FILL_V1
+    } else {
+        0
+    };
+    let fill_stmts_root = compute_fill_stmts_root(
         program_id.as_array(),
-        &meta.pool_id,
-        &meta.pool_scope,
-        &args.pool_root,
-        &args.nullifier,
-        &args.terms.app_tag(),
-        args.rem_sell_before,
-        args.sold_amount,
-        &remainder_cm,
-        &args.bus_port_commit,
+        &meta,
+        &ev,
+        &head,
+        bus_schema,
+        // The signer checked above: a proof staged for another solver does not verify here.
+        accounts[acc::FLASH_BEGIN_SOLVER].address().as_array(),
     );
     consume_pool5_receipt(
         &accounts[acc::FLASH_BEGIN_SOLVER],
@@ -773,25 +1018,24 @@ pub(crate) fn flash_begin_coreceipt_fill(
         &meta.verifier_program,
         &meta.coreceipt_fill_vk_digest,
         &fill_stmts_root,
+        meta.min_security_tier,
     )?;
 
     // Verify linked `.zolean` theorem / `pqtlsn` oracle fact in `PQMMRA02` bound to `bus_port_commit`!
-    if let Some(link) = &args.mmr_link {
-        if args.bus_port_commit == [0u8; 32] {
-            return Err(cerr(CoReceiptFlashError::InvalidMmrLink));
-        }
-        if args.terms.requires_mmr_link()
-            && (link.vk_digest != args.terms.predicate_vk_digest
-                || link.linked_context_digest != args.terms.linked_context_digest)
-        {
-            return Err(cerr(CoReceiptFlashError::LinkedVkMismatch));
-        }
-        verify_mmr_link_cpi(
+    if let Some(mmr_raw) = head.mmr_raw {
+        let pin = if ev.requires_mmr {
+            Some((&ev.predicate_vk_digest, &ev.linked_context_digest))
+        } else {
+            None
+        };
+        verify_mmr_link_raw_cpi(
             &accounts[acc::FLASH_BEGIN_ZK_VERIFIER],
             &accounts[acc::FLASH_BEGIN_BASE_LEN],
             &meta.verifier_program,
-            link,
-            &args.bus_port_commit,
+            meta.min_security_tier,
+            mmr_raw,
+            pin,
+            head.bus_port_commit,
         )?;
     }
 
@@ -803,48 +1047,23 @@ pub(crate) fn flash_begin_coreceipt_fill(
             &left[acc::FLASH_BEGIN_SOLVER],
             &mut right[0],
             &meta.pool_id,
-            &args.nullifier,
+            head.nullifier,
             now_slot,
         )?;
     }
 
-    // Create ephemeral `FlashFillLock` PDA (`DRGFLSH1`, 320 B, closed in `FLASH_SETTLE`).
-    let solver_key = *accounts[acc::FLASH_BEGIN_SOLVER].address().as_array();
-    let lock_bump = verify_pda(
-        accounts[acc::FLASH_BEGIN_LOCK].address(),
-        &[SEED_CORECEIPT_FLASH, &meta.pool_id, &args.nullifier],
-        program_id,
-    )?;
-    let lb_s = [lock_bump];
-    create_pda_account(
-        &accounts[acc::FLASH_BEGIN_SOLVER],
-        &accounts[acc::FLASH_BEGIN_LOCK],
-        FlashFillLock::LEN,
-        program_id,
-        &[
-            Seed::from(SEED_CORECEIPT_FLASH),
-            Seed::from(&meta.pool_id[..]),
-            Seed::from(&args.nullifier[..]),
-            Seed::from(&lb_s),
-        ],
-    )?;
-    let lock = FlashFillLock {
-        pool_id: meta.pool_id,
-        nullifier: args.nullifier,
-        solver: solver_key,
-        sell_mint: args.terms.sell_mint,
-        buy_mint: args.terms.buy_mint,
-        sold_amount: args.sold_amount,
-        rem_after,
-        min_buy_required,
-        buy_proceeds_owner: args.terms.receive_precommit,
-        proceeds_salt: args.proceeds_salt,
-        remainder_cm,
-        bus_port_commit: args.bus_port_commit,
-        bump: lock_bump,
-    };
-    lock.pack(&mut writable_data(&mut accounts[acc::FLASH_BEGIN_LOCK])?)
-        .ok_or(err(DreggError::InvalidAccountData))?;
+    // Create ephemeral `FlashFillLock` PDA (`DRGFLSH1`, 304 B, blinded proceeds, closed in `FLASH_SETTLE`).
+    {
+        let (left, right) = accounts.split_at_mut(acc::FLASH_BEGIN_LOCK);
+        create_flash_lock_pda(
+            program_id,
+            &left[acc::FLASH_BEGIN_SOLVER],
+            &mut right[0],
+            &meta.pool_id,
+            &ev,
+            &head,
+        )?;
+    }
 
     // Flash-transfer `sold_amount` of `sell_mint` to the solver.
     let spl_start = acc::FLASH_BEGIN_BASE_LEN + mmr_extra;
@@ -867,9 +1086,9 @@ pub(crate) fn flash_begin_coreceipt_fill(
         &mut solver_s[acc::FLASH_BEGIN_SOLVER],
         spl_refs,
         &meta.pool_id,
-        &args.terms.sell_mint,
-        args.sold_amount,
-        args.sell_decimals,
+        &ev.sell_mint,
+        head.sold_amount,
+        head.sell_decimals,
     )
 }
 
@@ -913,9 +1132,12 @@ pub(crate) fn flash_settle_coreceipt_fill(
     if meta.pool_id != lock.pool_id {
         return Err(cerr(CoReceiptFlashError::FlashLockMismatch));
     }
-    // Enforce >= Phi_min(sold, now_slot); ANY shortfall reverts the entire atomic transaction!
+    // Enforce >= Phi_min(sold, now_slot) AND exact agreement with ZK-proven `lock.buy_delivered`!
     if args.buy_delivered < lock.min_buy_required {
         return Err(cerr(CoReceiptFlashError::ShortfallBuyDelivered));
+    }
+    if args.buy_delivered != lock.buy_delivered {
+        return Err(cerr(CoReceiptFlashError::ProceedsCommitmentMismatch));
     }
 
     // Pull `buy_delivered` of `buy_mint` into `Pool5AssetVault(buy_mint)`.
@@ -946,14 +1168,9 @@ pub(crate) fn flash_settle_coreceipt_fill(
         )?;
     }
 
-    // Mint `BuyProceedsNote` directly into `DRGPOOL5` (passing 100% of any price improvement!).
-    let buy_note = DrgPool5Note::standard(
-        lock.buy_mint,
-        args.buy_delivered,
-        lock.buy_proceeds_owner,
-        lock.proceeds_salt,
-    );
-    insert_pool5_leaf(&mut accounts[acc::FLASH_SETTLE_POOL5], buy_note.commitment())?;
+    // Insert blinded ZK-proven `BuyProceedsNote` commitment directly into `DRGPOOL5` (no cleartext
+    // `proceeds_salt` on-chain!).
+    insert_pool5_leaf(&mut accounts[acc::FLASH_SETTLE_POOL5], lock.buy_proceeds_cm)?;
 
     // Rolling partial fill: atomically mint `RemainderCoReceiptNote` if `rem_after > 0`!
     if lock.rem_after > 0 {
@@ -969,8 +1186,9 @@ pub(crate) fn flash_settle_coreceipt_fill(
 }
 
 /// `CANCEL_OR_RECLAIM_CORECEIPT` (opcode `101`): instant private owner cancel (`mode = 0`,
-/// `now_slot <= expiry_slot`) or post-expiry owner reclaim (`mode = 1`, `now_slot > expiry_slot`)
-/// authorized strictly by `owner_root` ZKP (`PQVERF02`).
+/// `now_slot <= terms.expiry_slot`) or post-expiry owner reclaim (`mode = 1`,
+/// `now_slot > terms.expiry_slot`), verified under `meta.coreceipt_fill_vk_digest` against the
+/// **exact same** canonical `fill_key` nullifier as `FLASH_BEGIN_CORECEIPT_FILL`.
 #[inline(never)]
 pub(crate) fn cancel_or_reclaim_coreceipt(
     program_id: &Address,
@@ -984,51 +1202,40 @@ pub(crate) fn cancel_or_reclaim_coreceipt(
     } else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    let args =
-        CancelOrReclaimCoReceiptArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    if args.refund_cm == [0u8; 32] && args.public_out == 0 {
+    let head =
+        CancelOrReclaimCoReceiptHead::parse(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if *head.refund_cm == [0u8; 32] && head.public_out == 0 {
         return Err(err(DreggError::InvalidInstruction));
     }
     let now_slot = Clock::get()?.slot;
-    match args.mode {
-        CANCEL_MODE_OWNER_CANCEL => {
-            if now_slot > args.expiry_slot {
-                return Err(cerr(CoReceiptFlashError::OrderExpired));
-            }
-        }
-        CANCEL_MODE_POST_EXPIRY_RECLAIM => {
-            if now_slot <= args.expiry_slot {
-                return Err(cerr(CoReceiptFlashError::NotYetExpired));
-            }
-        }
-        _ => return Err(err(DreggError::InvalidInstruction)),
-    }
+    let ev = evaluate_cancel_terms(&head, now_slot)?;
 
     let meta = load_pool5_meta(
         &accounts[acc::CANCEL_POOL5],
         program_id,
-        Some(&args.pool_root),
+        Some(head.pool_root),
     )?;
-    let cancel_stmts_root = coreceipt_cancel_statements_root(
+    let recipient_tok_key = if spl {
+        *accounts[acc::CANCEL_RECIPIENT_TOK].address().as_array()
+    } else {
+        [0u8; 32]
+    };
+    let cancel_stmts_root = compute_cancel_stmts_root(
         program_id.as_array(),
-        &meta.pool_id,
-        &meta.pool_scope,
-        &args.pool_root,
-        &args.nullifier,
-        args.mode,
-        args.expiry_slot,
-        &args.refund_cm,
-        args.public_out,
-        &args.public_mint,
+        &meta,
+        &ev,
+        &head,
         accounts[acc::CANCEL_RECIPIENT].address().as_array(),
+        &recipient_tok_key,
     );
     consume_pool5_receipt(
         &accounts[acc::CANCEL_FEE_PAYER],
         &accounts[acc::CANCEL_ZK_STAGE],
         &accounts[acc::CANCEL_ZK_VERIFIER],
         &meta.verifier_program,
-        &meta.spend_vk_digest,
+        &meta.coreceipt_fill_vk_digest,
         &cancel_stmts_root,
+        meta.min_security_tier,
     )?;
 
     {
@@ -1038,16 +1245,16 @@ pub(crate) fn cancel_or_reclaim_coreceipt(
             &left[acc::CANCEL_FEE_PAYER],
             &mut right[0],
             &meta.pool_id,
-            &args.nullifier,
+            head.nullifier,
             now_slot,
         )?;
     }
 
-    if args.refund_cm != [0u8; 32] {
-        insert_pool5_leaf(&mut accounts[acc::CANCEL_POOL5], args.refund_cm)?;
+    if *head.refund_cm != [0u8; 32] {
+        insert_pool5_leaf(&mut accounts[acc::CANCEL_POOL5], *head.refund_cm)?;
     }
 
-    if args.public_out > 0 {
+    if head.public_out > 0 {
         let (left, right) = accounts.split_at_mut(acc::CANCEL_RECIPIENT);
         let vault_acc = &mut left[acc::CANCEL_VAULT];
         let (recip_s, rest) = right.split_at_mut(1);
@@ -1068,10 +1275,284 @@ pub(crate) fn cancel_or_reclaim_coreceipt(
             &mut recip_s[0],
             spl_refs,
             &meta.pool_id,
-            &args.public_mint,
-            args.public_out,
-            args.decimals,
+            &ev.sell_mint,
+            head.public_out,
+            head.decimals,
         )?;
     }
+    Ok(())
+}
+
+/// `SETTLE_OR_REFUND_POOL5_PAYWORD` (opcode `102`): shielded `DRGPAYW/v1` PayWord channel tick
+/// settlement (`settle_mode = 0`, `k > 0`, payee-authenticated) or post-expiry refund
+/// (`settle_mode = 1`, `k == 0`, `now_slot >= expiry_slot`, payer-authenticated), verified against
+/// the pool's distinct `meta.payword_vk_digest`.
+///
+/// Enforces `Pool5PayWordSettlePublic::check_onchain_invariants(now_slot)` (rejecting premature
+/// `k == 0` payer refunds before `expiry_slot`), binds `(recipient, recipient_tok, memo_hash)`
+/// deterministically into `pool5_payword_binding`, burns the canonical 1-Note-1-Nullifier PDA, and
+/// inserts the shielded `payee_proceeds_cm` and/or `payer_refund_cm` notes into `DRGPOOL5`.
+#[inline(never)]
+pub(crate) fn settle_or_refund_pool5_payword(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    let spl = if accounts.len() == acc::PAYWORD_SOL_LEN {
+        false
+    } else if accounts.len() == acc::PAYWORD_SPL_LEN {
+        true
+    } else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let args = SettleOrRefundPool5PayWordArgs::decode(body)
+        .ok_or(err(DreggError::InvalidInstruction))?;
+    let now_slot = Clock::get()?.slot;
+    let meta = load_pool5_meta(
+        &accounts[acc::PAYWORD_POOL5],
+        program_id,
+        Some(&args.pool_root),
+    )?;
+    let recipient_tok_key = if spl {
+        *accounts[acc::PAYWORD_RECIPIENT_TOK].address().as_array()
+    } else {
+        [0u8; 32]
+    };
+    let expected_binding = pool5_payword_binding(
+        program_id.as_array(),
+        &meta.pool_id,
+        &meta.pool_scope,
+        args.expiry_slot,
+        args.settle_mode,
+        accounts[acc::PAYWORD_RECIPIENT].address().as_array(),
+        &recipient_tok_key,
+        &args.memo_hash,
+    );
+    let stmt = args.to_public(meta.pool_scope, expected_binding);
+    stmt.check_onchain_invariants(now_slot).map_err(pwerr)?;
+    let stmts_root = stmt.statements_root();
+
+    consume_pool5_receipt(
+        &accounts[acc::PAYWORD_FEE_PAYER],
+        &accounts[acc::PAYWORD_ZK_STAGE],
+        &accounts[acc::PAYWORD_ZK_VERIFIER],
+        &meta.verifier_program,
+        &meta.payword_vk_digest,
+        &stmts_root,
+        meta.min_security_tier,
+    )?;
+
+    {
+        let (left, right) = accounts.split_at_mut(acc::PAYWORD_NULLIFIER);
+        create_pool5_nullifier(
+            program_id,
+            &left[acc::PAYWORD_FEE_PAYER],
+            &mut right[0],
+            &meta.pool_id,
+            &args.nullifier,
+            now_slot,
+        )?;
+    }
+
+    if args.payee_proceeds_cm != [0u8; 32] {
+        insert_pool5_leaf(&mut accounts[acc::PAYWORD_POOL5], args.payee_proceeds_cm)?;
+    }
+    if args.payer_refund_cm != [0u8; 32] {
+        insert_pool5_leaf(&mut accounts[acc::PAYWORD_POOL5], args.payer_refund_cm)?;
+    }
+    Ok(())
+}
+
+/// `PQVERF02` statements root of an `EXECUTE_POOL5_JOINSPLIT` receipt, with the relayer binding
+/// recomputed from the transaction's actual `(recipient, relayer)` accounts and the pool scope.
+#[inline(never)]
+fn compute_joinsplit_stmts_root(
+    meta: &Pool5Meta,
+    args: &ExecutePool5JoinSplitArgs,
+    recipient: &[u8; 32],
+    relayer: &[u8; 32],
+) -> [u8; 32] {
+    let binding = pool5_joinsplit_binding(
+        recipient,
+        relayer,
+        args.relayer_fee,
+        args.public_withdraw_amount,
+        &meta.pool_scope,
+        &args.memo_hash,
+    );
+    args.to_public(meta.pool_scope, binding).statements_root()
+}
+
+/// Emit the `DRGDISC2` discovery event of an executed `Pool5JoinSplit` (`sol_log_data`).
+#[inline(never)]
+fn emit_joinsplit_discovery(args: &ExecutePool5JoinSplitArgs, leaf_idx0: u32) {
+    let idx = leaf_idx0.to_le_bytes();
+    let fields: [&[u8]; 9] = [
+        POOL5_JS_DISCOVERY_EVENT_TAG,
+        &args.memo_hash,
+        &args.cm_out0,
+        &args.cm_out1,
+        &idx,
+        &args.nf0,
+        &args.nf1,
+        &args.poi_link_commit0,
+        &args.poi_link_commit1,
+    ];
+    #[cfg(target_os = "solana")]
+    // SAFETY: `fields` is a live array of `&[u8]` fat pointers, the `(addr, len)` layout the
+    // `sol_log_data` syscall reads; it is only read for the duration of the call.
+    unsafe {
+        pinocchio::syscalls::sol_log_data(fields.as_ptr() as *const u8, fields.len() as u64);
+    }
+    #[cfg(not(target_os = "solana"))]
+    let _ = fields;
+}
+
+/// `EXECUTE_POOL5_JOINSPLIT` (opcode `103`): gasless `2-in / 2-out` `Pool5JoinSplit`.
+///
+/// Verifies a `PQVERF02` receipt under the pool's `joinsplit_vk_digest` for the statement rebuilt
+/// from `args`, the pool's own scope, and `relayer_recipient_binding` recomputed from the actual
+/// `(recipient, relayer)` accounts (`target_chain_scope = pool_scope`). Requires `pool_root` to be a
+/// known root and `nf0 != nf1`, burns both nullifier PDAs (rejecting either if already spent),
+/// inserts `cm_out0` and `cm_out1` into the 4-ary tree, pays `public_withdraw_amount` to
+/// `recipient` and `relayer_fee` to `relayer` from the asset vault (SPL payouts go to token
+/// accounts owned by those keys), and emits the `DRGDISC2` discovery event.
+#[inline(never)]
+pub(crate) fn execute_pool5_joinsplit(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    let spl = if accounts.len() == acc::JOINSPLIT_SOL_LEN {
+        false
+    } else if accounts.len() == acc::JOINSPLIT_SPL_LEN {
+        true
+    } else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let args =
+        ExecutePool5JoinSplitArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if args.nf0 == args.nf1 {
+        return Err(perr(Pool5Error::DuplicateNullifier));
+    }
+    let outflow = args
+        .public_outflow()
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    let meta = load_pool5_meta(
+        &accounts[acc::JOINSPLIT_POOL5],
+        program_id,
+        Some(&args.pool_root),
+    )?;
+    let recipient_key = *accounts[acc::JOINSPLIT_RECIPIENT].address().as_array();
+    let relayer_key = *accounts[acc::JOINSPLIT_RELAYER].address().as_array();
+    let stmts_root = compute_joinsplit_stmts_root(&meta, &args, &recipient_key, &relayer_key);
+    consume_pool5_receipt(
+        &accounts[acc::JOINSPLIT_RELAYER],
+        &accounts[acc::JOINSPLIT_ZK_STAGE],
+        &accounts[acc::JOINSPLIT_ZK_VERIFIER],
+        &meta.verifier_program,
+        &meta.joinsplit_vk_digest,
+        &stmts_root,
+        meta.min_security_tier,
+    )?;
+
+    let slot = Clock::get()?.slot;
+    {
+        let (left, right) = accounts.split_at_mut(acc::JOINSPLIT_NF0);
+        let (nf0_s, nf1_rest) = right.split_at_mut(1);
+        create_pool5_nullifier(
+            program_id,
+            &left[acc::JOINSPLIT_RELAYER],
+            &mut nf0_s[0],
+            &meta.pool_id,
+            &args.nf0,
+            slot,
+        )?;
+        create_pool5_nullifier(
+            program_id,
+            &left[acc::JOINSPLIT_RELAYER],
+            &mut nf1_rest[0],
+            &meta.pool_id,
+            &args.nf1,
+            slot,
+        )?;
+    }
+
+    let leaf_idx0 = insert_pool5_leaf(&mut accounts[acc::JOINSPLIT_POOL5], args.cm_out0)?;
+    insert_pool5_leaf(&mut accounts[acc::JOINSPLIT_POOL5], args.cm_out1)?;
+
+    if outflow > 0 {
+        if spl {
+            let token_prog = accounts[acc::JOINSPLIT_TOKEN_PROG].address();
+            verify_token_account(
+                &accounts[acc::JOINSPLIT_RECIPIENT_TOK],
+                token_prog,
+                &args.pub_asset,
+                &recipient_key,
+            )?;
+            verify_token_account(
+                &accounts[acc::JOINSPLIT_RELAYER_TOK],
+                token_prog,
+                &args.pub_asset,
+                &relayer_key,
+            )?;
+        }
+        // Public withdrawal to the proof-bound recipient.
+        {
+            let (left, right) = accounts.split_at_mut(acc::JOINSPLIT_RECIPIENT);
+            let vault_acc = &mut left[acc::JOINSPLIT_VAULT];
+            let (recip_s, rest) = right.split_at_mut(1);
+            let base = acc::JOINSPLIT_RECIPIENT + 1;
+            let spl_refs = if spl {
+                Some((
+                    &rest[acc::JOINSPLIT_MINT - base],
+                    &rest[acc::JOINSPLIT_VAULT_TOK - base],
+                    &rest[acc::JOINSPLIT_RECIPIENT_TOK - base],
+                    &rest[acc::JOINSPLIT_TOKEN_PROG - base],
+                ))
+            } else {
+                None
+            };
+            debit_asset_vault(
+                program_id,
+                vault_acc,
+                &mut recip_s[0],
+                spl_refs,
+                &meta.pool_id,
+                &args.pub_asset,
+                args.public_withdraw_amount,
+                args.decimals,
+            )?;
+        }
+        // In-circuit relayer fee to the proof-bound relayer.
+        {
+            let (left, right) = accounts.split_at_mut(acc::JOINSPLIT_VAULT);
+            let relayer = &mut left[acc::JOINSPLIT_RELAYER];
+            let (vault_s, rest) = right.split_at_mut(1);
+            let base = acc::JOINSPLIT_VAULT + 1;
+            let spl_refs = if spl {
+                Some((
+                    &rest[acc::JOINSPLIT_MINT - base],
+                    &rest[acc::JOINSPLIT_VAULT_TOK - base],
+                    &rest[acc::JOINSPLIT_RELAYER_TOK - base],
+                    &rest[acc::JOINSPLIT_TOKEN_PROG - base],
+                ))
+            } else {
+                None
+            };
+            debit_asset_vault(
+                program_id,
+                &mut vault_s[0],
+                relayer,
+                spl_refs,
+                &meta.pool_id,
+                &args.pub_asset,
+                args.relayer_fee,
+                args.decimals,
+            )?;
+        }
+    }
+
+    emit_joinsplit_discovery(&args, leaf_idx0);
     Ok(())
 }

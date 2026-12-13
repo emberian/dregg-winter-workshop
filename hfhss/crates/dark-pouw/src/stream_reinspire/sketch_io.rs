@@ -47,7 +47,8 @@ impl PackedDirectStreamSketch {
         probes: &[Vec<u64>],
     ) -> Result<PackedProbeImages, StreamError> {
         let sk = Self::build_with_probes(plp, w, probes.to_vec())?;
-        Ok(PackedProbeImages { u: sk.u, c_rows: sk.c_rows })
+        let g = sk.probes_inner.read().unwrap_or_else(|e| e.into_inner());
+        Ok(PackedProbeImages { u: g.u.clone(), c_rows: g.c_rows.clone() })
     }
 
     /// **Legacy / pinned-cohort-only**: draws `parties` additive shares of `tau` fresh uniform probes
@@ -129,24 +130,51 @@ impl PackedDirectStreamSketch {
                 }
             }
         }
-        Ok(Self {
-            params: *p,
-            layer: plp.base.layer,
-            packed_rows: rows,
+        Ok(Self::new_internal(
+            *p,
+            plp.base.layer,
+            rows,
             k,
             n_cols,
-            block_cols: plp.block_cols,
+            plp.block_cols,
             rho,
             u,
             c_rows,
-            retired: AtomicBool::new(false),
-        })
+            false,
+        ))
     }
 
     /// Whether this sketch was built for `plp`'s geometry.
     pub fn matches(&self, plp: &PackedStreamLayerParams) -> bool {
         (self.params, self.layer, self.packed_rows, self.k, self.n_cols, self.block_cols)
             == (plp.base.params, plp.base.layer, plp.packed_rows, plp.base.k, plp.base.n_cols, plp.block_cols)
+    }
+
+    pub(crate) fn has_valid_shapes(&self) -> bool {
+        let g = self.probes_inner.read().unwrap_or_else(|e| e.into_inner());
+        let (rows, k, n_cols, tau, ell, n) = (
+            self.packed_rows,
+            self.k,
+            self.n_cols,
+            self.tau_count,
+            self.params.ell,
+            self.params.n,
+        );
+        if tau < STREAM_MIN_SKETCH_TAU
+            || rows == 0
+            || k == 0
+            || n_cols == 0
+            || g.rho.len() != tau
+            || g.u.len() != tau
+            || g.c_rows.len() != rows
+        {
+            return false;
+        }
+        g.rho.iter().all(|r| r.len() == rows * n_cols)
+            && g.u.iter().all(|u| u.len() == rows * k)
+            && g.c_rows.iter().all(|ct| {
+                ct.len() == tau && ct.iter().all(|cl| cl.len() == ell && cl.iter().all(|c| c.len() == n))
+            })
     }
 
     /// Whether some row slot is left unchecked: a probe that is zero on a row's outputs, a zero scan image
@@ -156,14 +184,22 @@ impl PackedDirectStreamSketch {
     /// weight always is.
     pub fn is_degenerate(&self) -> bool {
         let zero = |v: &[u64]| v.iter().all(|&x| x == 0);
-        let (rows, k, n_cols, tau) = (self.packed_rows, self.k, self.n_cols, self.rho.len());
-        if tau < STREAM_MIN_SKETCH_TAU || rows == 0 || k == 0 || n_cols == 0 || self.u.len() != tau || self.c_rows.len() != rows {
+        let g = self.probes_inner.read().unwrap_or_else(|e| e.into_inner());
+        let (rows, k, n_cols, tau) = (self.packed_rows, self.k, self.n_cols, self.tau_count);
+        if tau < STREAM_MIN_SKETCH_TAU
+            || rows == 0
+            || k == 0
+            || n_cols == 0
+            || g.rho.len() != tau
+            || g.u.len() != tau
+            || g.c_rows.len() != rows
+        {
             return true;
         }
-        self.rho.iter().any(|r| r.len() != rows * n_cols || r.chunks(n_cols).any(|row| zero(row)))
-            || self.u.iter().any(|u| u.len() != rows * k || u.chunks(k).any(|row| zero(row)))
-            || self.c_rows.iter().any(|ct| ct.len() != tau || ct.iter().any(|cl| cl.iter().all(|c| zero(c.as_slice()))))
-            || (0..tau).any(|i| (0..i).any(|j| self.rho[i] == self.rho[j]))
+        g.rho.iter().any(|r| r.len() != rows * n_cols || r.chunks(n_cols).any(|row| zero(row)))
+            || g.u.iter().any(|u| u.len() != rows * k || u.chunks(k).any(|row| zero(row)))
+            || g.c_rows.iter().any(|ct| ct.len() != tau || ct.iter().any(|cl| cl.iter().all(|c| zero(c.as_slice()))))
+            || (0..tau).any(|i| (0..i).any(|j| g.rho[i] == g.rho[j]))
     }
 }
 
@@ -185,9 +221,14 @@ impl PackedSketchRecord {
         sketch: PackedDirectStreamSketch,
     ) -> Result<Self, BundleError> {
         let n = layer.base.params.n;
+        let invalid_sketch = if sketch.is_retired() {
+            !sketch.has_valid_shapes()
+        } else {
+            sketch.is_degenerate()
+        };
         if layer.check_ranges().is_err()
             || !sketch.matches(&layer)
-            || sketch.is_degenerate()
+            || invalid_sketch
             || !mask.is_canonical(n, layer.out_blocks)
             || mask.is_zero()
             || packed_mask_public_digest(
@@ -237,15 +278,16 @@ impl PackedSketchRecord {
 
     /// The explicit retired flag is covered by the full-body digest and survives a round trip.
     pub fn encode(&self) -> Result<Vec<u8>, BundleError> {
-        let tau = self.sketch.rho.len();
+        let tau = self.sketch.probes();
+        let g = self.sketch.probes_inner.read().unwrap_or_else(|e| e.into_inner());
         let count = Self::residue_count(&self.layer, tau).ok_or(BundleError::Invalid)?;
         let mut flat = Vec::with_capacity(count);
         for a in self.mask.a1.iter().chain(&self.mask.a2) {
             flat.extend_from_slice(a);
         }
-        flat.extend(self.sketch.rho.iter().flatten());
-        flat.extend(self.sketch.u.iter().flatten());
-        flat.extend(self.sketch.c_rows.iter().flatten().flatten().flatten());
+        flat.extend(g.rho.iter().flatten());
+        flat.extend(g.u.iter().flatten());
+        flat.extend(g.c_rows.iter().flatten().flatten().flatten());
         debug_assert_eq!(flat.len(), count);
         let mut o = Vec::with_capacity(Self::encoded_len_for(&self.layer, tau).unwrap_or(0));
         o.extend_from_slice(PACKED_SKETCH_RECORD_MAGIC);
@@ -317,18 +359,18 @@ impl PackedSketchRecord {
         let rho = (0..tau).map(|_| take(packed_rows * base.n_cols)).collect();
         let u = (0..tau).map(|_| take(packed_rows * base.k)).collect();
         let c_rows = (0..packed_rows).map(|_| (0..tau).map(|_| (0..ell).map(|_| take(n)).collect()).collect()).collect();
-        let sketch = PackedDirectStreamSketch {
-            params: base.params,
-            layer: base.layer,
+        let sketch = PackedDirectStreamSketch::new_internal(
+            base.params,
+            base.layer,
             packed_rows,
-            k: base.k,
-            n_cols: base.n_cols,
+            base.k,
+            base.n_cols,
             block_cols,
             rho,
             u,
             c_rows,
-            retired: AtomicBool::new(retired),
-        };
+            retired,
+        );
         Self::new(layer, StreamMaskPublic { a1, a2 }, sketch)
     }
 }
@@ -1088,18 +1130,18 @@ fn fetch_raa_sketch_inner(
         }
     }
 
-    Ok(PackedDirectStreamSketch {
-        params: *p,
-        layer: plp.base.layer,
-        packed_rows: rows,
+    Ok(PackedDirectStreamSketch::new_internal(
+        *p,
+        plp.base.layer,
+        rows,
         k,
         n_cols,
-        block_cols: plp.block_cols,
+        plp.block_cols,
         rho,
         u,
         c_rows,
-        retired: AtomicBool::new(false),
-    })
+        false,
+    ))
 }
 
 #[cfg(test)]
@@ -1130,7 +1172,11 @@ mod tests {
         let rho: Vec<Vec<u64>> =
             (0..STREAM_SKETCH_TAU).map(|t| shares[0][t].iter().zip(&shares[1][t]).map(|(&a, &b)| addq(a, b)).collect()).collect();
         let local = PackedDirectStreamSketch::build_with_probes(&plp, &w, rho).unwrap();
-        assert_eq!((&combined.rho, &combined.u, &combined.c_rows), (&local.rho, &local.u, &local.c_rows));
+        {
+            let gc = combined.probes_inner.read().unwrap();
+            let gl = local.probes_inner.read().unwrap();
+            assert_eq!((&gc.rho, &gc.u, &gc.c_rows), (&gl.rho, &gl.u, &gl.c_rows));
+        }
 
         let session = StreamSession::new_single(&p, &CRS, &SeedSource::OsEntropy).unwrap();
         let x: Vec<i8> = (0..rows * k).map(|_| ((rng.next_u64() % 7) as i64 - 3) as i8).collect();
@@ -1254,11 +1300,15 @@ mod tests {
         let entropy = SeedSource::FixedForBenchmark(b"single-server-merkle-pir-honest");
         let fetched = fetch_raa_sketch_insecure_test(&plp, &pinned_root, 1, 6, &honest_pir, &entropy).unwrap();
         let local = PackedDirectStreamSketch::build_with_probes(&plp, &w, fetched.probes_rho().to_vec()).unwrap();
-        assert_eq!(
-            (&fetched.rho, &fetched.u, &fetched.c_rows),
-            (&local.rho, &local.u, &local.c_rows),
-            "1-server Merkle RAA PIR sketch must be bit-identical to local build_with_probes"
-        );
+        {
+            let gf = fetched.probes_inner.read().unwrap();
+            let gl = local.probes_inner.read().unwrap();
+            assert_eq!(
+                (&gf.rho, &gf.u, &gf.c_rows),
+                (&gl.rho, &gl.u, &gl.c_rows),
+                "1-server Merkle RAA PIR sketch must be bit-identical to local build_with_probes"
+            );
+        }
 
         // Verify fetched sketch accepts honest inference reply and rejects tampered reply with sk_reads == 0.
         let sess = StreamSession::new_single(&p, &CRS, &SeedSource::FixedForBenchmark(b"infer-sess")).unwrap();
@@ -1391,9 +1441,13 @@ mod tests {
             &p, &plp.base.seed, plp.base.layer, plp.packed_rows, plp.block_cols, &plp.base.w_digest, &zero_mask.a1, &zero_mask.a2,
         );
         let zero_sketch = || {
-            let mut sk = build();
-            sk.rho.iter_mut().chain(sk.u.iter_mut()).for_each(|v| v.fill(0));
-            sk.c_rows.iter_mut().flatten().flatten().for_each(|v| v.fill(0));
+            let sk = build();
+            {
+                let mut g = sk.probes_inner.write().unwrap();
+                g.rho.iter_mut().for_each(|v| v.fill(0));
+                g.u.iter_mut().for_each(|v| v.fill(0));
+                g.c_rows.iter_mut().flatten().flatten().for_each(|v| v.fill(0));
+            }
             sk
         };
 
@@ -1414,17 +1468,20 @@ mod tests {
 
         // An honest sketch under the zero mask, and each single degenerate field under the honest mask.
         assert_eq!(PackedSketchRecord::new(zero_plp, zero_mask, build()).err(), Some(BundleError::Invalid));
-        let mut sk = build();
-        sk.rho[1][n_cols..2 * n_cols].fill(0);
+        let sk = build();
+        sk.probes_inner.write().unwrap().rho[1][n_cols..2 * n_cols].fill(0);
         assert_eq!(PackedSketchRecord::new(plp, mask.clone(), sk).err(), Some(BundleError::Invalid), "probe 1 blind on row 1");
-        let mut sk = build();
-        sk.u[0][..k].fill(0);
+        let sk = build();
+        sk.probes_inner.write().unwrap().u[0][..k].fill(0);
         assert_eq!(PackedSketchRecord::new(plp, mask.clone(), sk).err(), Some(BundleError::Invalid), "zero scan image");
-        let mut sk = build();
-        sk.c_rows[1][0].iter_mut().for_each(|v| v.fill(0));
+        let sk = build();
+        sk.probes_inner.write().unwrap().c_rows[1][0].iter_mut().for_each(|v| v.fill(0));
         assert_eq!(PackedSketchRecord::new(plp, mask.clone(), sk).err(), Some(BundleError::Invalid), "zero packing image");
-        let mut sk = build();
-        sk.rho[1] = sk.rho[0].clone();
+        let sk = build();
+        {
+            let mut g = sk.probes_inner.write().unwrap();
+            g.rho[1] = g.rho[0].clone();
+        }
         assert_eq!(PackedSketchRecord::new(plp, mask.clone(), sk).err(), Some(BundleError::Invalid), "repeated probe");
         // A mask residue `>= q` under a digest computed over it.
         let mut wide = mask.clone();

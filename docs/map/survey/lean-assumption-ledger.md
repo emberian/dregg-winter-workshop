@@ -390,7 +390,7 @@ All paths are relative to that root unless they start with `crates/` (= `dsig-v2
 
 **Coverage.** 233 `.lean` files, ~152.8K lines: Emit 91 files/44.4K lines, Compiler 35/35.0K, Hypergraph 25/12.6K,
 DarkCoord 17/12.7K, Automata 6/8.5K, Horn 22/6.6K, Certs 2/5.9K, Ir 7/4.3K, Kripke 3/4.1K, Category 4/3.7K,
-Logic 2/3.6K, Coalgebra 3/2.9K, Policy 5/2.6K, ZkStripe 1/2.0K, Datalog 4/1.5K, Rewrite 2/1.1K,
+Logic 2/3.6K, Coalgebra 3/2.9K, Policy 5/2.6K, CallTree 1/2.0K, Datalog 4/1.5K, Rewrite 2/1.1K,
 CertCheckers 3/0.8K, Incremental 1/0.3K. There are also 6 root exes (Main, KatMain, SatCheck, WiringKat, HgEmit,
 Dsigc; ~2.0K lines).
 - **Read in full or in large parts:** the `Sat`/`SatEval`/`SatAt` definitions (Ir/*), Main.lean, KatMain.lean,
@@ -449,8 +449,8 @@ Other facts about `Sat` **[R]**:
 Other `_sound` theorems seen by signature only:
 - In Emit/Relations.lean: dfa routing :476, kripke box :862, mu-rank :1343, detVPA :1592, umem :2412, hedge tree
   :2774/:3096, keccakCalls :3261 (booleanity only), cbor tree aut :3320, policy :3370.
-- Farkas, LP bound, tropical dual, Buchi progress (CertDescriptorsSound.lean:2809), ZkStripe
-  (`zkstripeJson_sound` CallTree.lean:1605), Horn CTL/νCTL/CFG/egraph/parity/linear, Kripke `compileKripke_sound`
+- Farkas, LP bound, tropical dual, Buchi progress (CertDescriptorsSound.lean:2809), CallTree
+  (`callTreeJson_sound` CallTree.lean:1605), Horn CTL/νCTL/CFG/egraph/parity/linear, Kripke `compileKripke_sound`
   ModalFixpoint.lean:1862, `emitWfsDualRankCircuit_sound` Logic/WfsDualRank.lean:2160, and RankedReasons GL/WFS
   (Certs/RankedReasonsZk.lean:855, :1282).
 
@@ -501,7 +501,7 @@ are 272 `decide +kernel`. **[R]**
    | certs.txt | 90 | NFA, Horn, datalog, strat, LP, Farkas, … |
    | agg.txt | 52 | guardrail ×3, wots + mutants |
    | piop.txt | 33 | the piop fixtures |
-   | zkstripe.txt | 10 | zkstripe |
+   | calltree.txt | 10 | calltree |
 
    theorem-chain's "11 sat lines, piop only" is stale. The eval-check and phase-2 descriptors (`mldsa65_residue`,
    `p256_link_r1/r3`, `p256_ecdsa_a_linked`, `eval_product`, `phase2_parity`) are covered only by Rust protocol
@@ -628,7 +628,7 @@ are 272 `decide +kernel`. **[R]**
 - Hypergraph beyond WeldSound (Optic*, Splice, TrainingStep, Bonsai).
 - Kripke, Coalgebra and Category internals (only theorem names).
 - Automata and Logic statement shapes.
-- Certs/RankedReasons*, ZkStripe/CallTree.
+- Certs/RankedReasons*, CallTree/CallTree.
 - DarkCoord DarkFbaSound (SPDZ/Beaver theorems), DispatchLocalSound and CceSound.
 - Rewrite, Datalog internals, Dsigc.lean.
 - The Rust sides of the `Public*` hypotheses (not re-read since theorem-chain).

@@ -1,4 +1,5 @@
 import Dsig.Piop.PointerLinkSound
+import Dsig.Piop.PointerLinkRows
 import Dsig.Piop.TwistClosedForms
 import Dsig.Tactics.StdAxioms
 
@@ -1480,5 +1481,488 @@ end Teeth
 #assert_std_axioms fold_eqBit mle_shiftTab tooth_row_holds tooth_row_breaks tooth_shiftTab_point
 #assert_std_axioms shiftW_bits_snd shift_sum eqTab_zeros mle_zeros mle_append_zeros cross_shift_sum
   shiftEval_restrict tooth_cross_shift_instance tooth_cross_shift_unpadded
+
+/-! ## 6. Ports as rows for `AdjacentLinkCo` (including the char-2 single-chain check)
+
+A host of `P` ports (`pv = ⌈log2 P⌉` port variables, `P ≤ 2^pv`) and `2^m` lanes is checked as a
+virtual table of `2^(pv + m)` rows `x = p + 2^pv · u`:
+* `adjRowsShiftDefect`: the shift defect over rows `(p, u)` with row coin `τ = τ_π ++ τ_u`.
+* `adjRowsChainRow`: `nextTab m act u · (δ_0(p) - en(p, u))` (in characteristic 2,
+  `E(u) · (δ_0(p) + en(p, u))`), whose sum against `eq(τ_u, u)` over all `2^(pv + m)` rows is
+  `mle (chainTerm m act (rowEnSum P en)) τ_u` (`adjRowsChain_cube_eq`).
+* `adjacent_ports_as_rows_rejects`: if either an enabled port `p₀ < P` of lane `u₀ < 2^m` holds a
+  tuple different from `nextRec m C rec (u₀ + 1)`, OR an active lane `u₀ + 1 < 2^m` follows a lane
+  with `rowEnSum P en u₀ ≠ 1`, then `adjRowsDefect` vanishes on at most
+  `((6 + C) + (pv + m) + 1) / |S|` of the coins `(τ_b, γ, τ_π, τ_u, μ_c)`.
+* `adjacent_ports_as_rows_complete`: completeness for honest single-chain multi-port tables.
+* Teeth (over `Int` and `GF(2)`): `tooth_adj_rows_honest`, `tooth_adj_rows_bad_port`,
+  `tooth_adj_rows_second_chain`, and `tooth_adj_rows_char2_two_ports_breaks` (over `GF(2)`, two
+  enabled ports in lane 0 satisfy `1 + 1 = 0 ≠ 1`, passing the shift defect while caught by the
+  chain defect). -/
+
+section AdjacentPortsAsRows
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- Sum of port enables in lane `u`: `e(u) = Σ_{p < P} en(p, u)`. -/
+def rowEnSum (P : Nat) (en : Nat → Nat → R) (u : Nat) : R :=
+  sumTo (fun p => en p u) P
+
+/-- The shift defect over `(port, lane)` rows `x = p + 2^pv · u` with row coin `τ = τ_π ++ τ_u`. -/
+def adjRowsShiftDefect (pv _m P _C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (σ : Nat → Nat) (entry : Nat → List Nat) (τb γ τ : List R) : R :=
+  mle (fun x => mul (portRows pv P en x)
+    (portDefect τb γ (entry (σ (x / 2 ^ pv))) (port (x % 2 ^ pv) (x / 2 ^ pv)))) τ
+
+/-- Row-level single-chain summand `E(u) · (δ_0(p) - en(p, u))` (`E(u) · (δ_0(p) + en(p, u))` in
+characteristic 2). -/
+def adjRowsChainRow (pv m P : Nat) (en : Nat → Nat → R) (act : Nat → R) (x : Nat) : R :=
+  mul (nextTab m act (x / 2 ^ pv)) (sub (ind 0 (x % 2 ^ pv)) (portRows pv P en x))
+
+/-- Combined `(port, lane)` adjacent + single-chain defect with row coin `τ = τ_π ++ τ_u` and
+chain mixing coin `μ_c`. -/
+def adjRowsDefect (pv m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (rec : Nat → List Nat) (act : Nat → R) (τb γ τ : List R) (μc : R) : R :=
+  add (adjRowsShiftDefect pv m P C en port (· + 1) (nextRec m C rec) τb γ τ)
+    (mul μc (mle (chainTerm m act (rowEnSum P en)) (τ.drop pv)))
+
+theorem sumTo_prod_block (f : Nat → R) (A : Nat) : ∀ B,
+    sumTo f (A * B) = sumTo (fun u => sumTo (fun p => f (p + A * u)) A) B
+  | 0 => by simp [sumTo]
+  | B + 1 => by
+    rw [Nat.mul_succ, sumTo_split, sumTo_prod_block f A B]
+    show add _ (sumTo (fun l => f (A * B + l)) A) = add _ (sumTo (fun p => f (p + A * B)) A)
+    congr 1
+    exact sumTo_congr A (fun p _ => by rw [Nat.add_comm])
+
+omit [DecidableEq R] in
+theorem sumTo_ind_zero (N : Nat) (hN : 0 < N) : sumTo (fun p => (ind 0 p : R)) N = one := by
+  have h := sum_ind_mul (fun _ => (one : R)) 0 N hN
+  rw [show (fun i => mul (ind 0 i) (one : R)) = (fun p => (ind 0 p : R)) from
+    funext fun p => mul_one _] at h
+  exact h
+
+/-- **Row-cube identity for the single-chain term**: summing `eq(τ_u, u) · E(u) · (δ_0(p) - en(p, u))`
+over all `2^(pv + m)` rows `(p, u)` yields `mle (chainTerm m act (rowEnSum P en)) τ_u`. -/
+theorem adjRowsChain_cube_eq (pv m P : Nat) (hP : P ≤ 2 ^ pv) (en : Nat → Nat → R)
+    (act : Nat → R) (τu : List R) (hτu : τu.length = m) :
+    sumTo (fun x => mul (eqTab τu (x / 2 ^ pv)) (adjRowsChainRow pv m P en act x)) (2 ^ (pv + m))
+      = mle (chainTerm m act (rowEnSum P en)) τu := by
+  rw [Nat.pow_add, sumTo_prod_block, ← sum_eq_mul_eq_mle, hτu]
+  refine sumTo_congr (2 ^ m) fun u _ => ?_
+  have hpos : 0 < 2 ^ pv := Nat.two_pow_pos pv
+  have hin : sumTo (fun p => mul (eqTab τu ((p + 2 ^ pv * u) / 2 ^ pv))
+      (adjRowsChainRow pv m P en act (p + 2 ^ pv * u))) (2 ^ pv)
+      = mul (mul (eqTab τu u) (nextTab m act u))
+          (sub (sumTo (fun p => (ind 0 p : R)) (2 ^ pv))
+            (sumTo (fun p => if p < P then en p u else zero) (2 ^ pv))) := by
+    rw [← sumTo_sub', ← pl_sumTo_mul_left]
+    refine sumTo_congr (2 ^ pv) fun p hp => ?_
+    have hmod : (p + 2 ^ pv * u) % 2 ^ pv = p := by
+      rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hp]
+    have hdiv : (p + 2 ^ pv * u) / 2 ^ pv = u := by
+      rw [Nat.add_mul_div_left _ _ hpos, Nat.div_eq_of_lt hp, Nat.zero_add]
+    unfold adjRowsChainRow portRows
+    rw [hmod, hdiv, mul_assoc]
+  rw [hin, sumTo_ind_zero (2 ^ pv) hpos]
+  obtain ⟨c, hc⟩ : ∃ c, 2 ^ pv = P + c := ⟨2 ^ pv - P, by omega⟩
+  rw [hc, sumTo_trunc (fun p => en p u) P c, mul_assoc]
+  rfl
+
+omit [DecidableEq R] in
+/-- In characteristic 2, `sub` is `add`, so `adjRowsChainRow` is `E(u) · (δ_0(p) + en(p, u))`. -/
+theorem adjRowsChainRow_char2 (h2 : Char2 R) (pv m P : Nat) (en : Nat → Nat → R)
+    (act : Nat → R) (x : Nat) :
+    adjRowsChainRow pv m P en act x
+      = mul (nextTab m act (x / 2 ^ pv)) (add (ind 0 (x % 2 ^ pv)) (portRows pv P en x)) := by
+  have hneg : ∀ y : R, neg y = y := fun y => by
+    have h2y : add y y = zero := by
+      calc add y y = add (mul one y) (mul one y) := by rw [one_mul]
+        _ = mul (add one one) y := (LawfulCommRing.right_distrib one one y).symm
+        _ = mul zero y := by rw [h2]
+        _ = zero := LawfulCommRing.zero_mul y
+    calc neg y = add (neg y) zero := (add_zero _).symm
+      _ = add (neg y) (add y y) := by rw [h2y]
+      _ = add (add (neg y) y) y := (add_assoc _ _ _).symm
+      _ = add (add y (neg y)) y := by rw [add_comm (neg y) y]
+      _ = add zero y := by rw [← sub_eq_add_neg, LawfulCommRing.sub_self]
+      _ = y := zero_add y
+  unfold adjRowsChainRow
+  rw [sub_eq_add_neg, hneg]
+
+theorem filter_nodup_at_most_one {α : Type} (l : List α) (hl : l.Nodup) (P : α → Bool)
+    (huniq : ∀ a b, a ∈ l → b ∈ l → P a = true → P b = true → a = b) :
+    (l.filter P).length ≤ 1 := by
+  have hnd : (l.filter P).Nodup := hl.filter P
+  cases h : l.filter P with
+  | nil => simp
+  | cons a rest =>
+    cases rest with
+    | nil => simp
+    | cons b tail =>
+      exfalso
+      have ha : a ∈ l.filter P := by rw [h]; simp
+      have hb : b ∈ l.filter P := by rw [h]; simp
+      rw [List.mem_filter] at ha hb
+      have heq : a = b := huniq a b ha.1 hb.1 ha.2 hb.2
+      rw [h, List.nodup_cons] at hnd
+      exact hnd.1 (by simp [heq])
+
+/-- Over a duplicate-free list `S`, an affine equation `A + μ · B = 0` with `A ≠ 0 ∨ B ≠ 0` has
+at most one root `μ ∈ S`. -/
+theorem affine_zero_count (S : List R) (hS : S.Nodup) (A B : R) (hne : A ≠ zero ∨ B ≠ zero) :
+    ((tuples S 1).filter (fun s => decide (add A (mul (s.headD zero) B) = zero))).length * S.length
+      ≤ 1 * S.length ^ 1 := by
+  have hmap : ∀ l : List R, l.flatMap (fun r => [[r]]) = l.map (fun x => [x]) := by
+    intro l
+    induction l with
+    | nil => rfl
+    | cons x xs ih => simp [List.flatMap_cons, ih]
+  have ht1 : tuples S 1 = S.map (fun x => [x]) := by
+    unfold tuples tuples
+    simpa [List.map] using hmap S
+  rw [ht1, List.filter_map, List.length_map, Nat.pow_one]
+  have hle : (S.filter (fun x => decide (add A (mul x B) = zero))).length ≤ 1 := by
+    refine filter_nodup_at_most_one S hS _ fun a b _ _ ha hb => ?_
+    have ha' : add A (mul a B) = zero := of_decide_eq_true ha
+    have hb' : add A (mul b B) = zero := of_decide_eq_true hb
+    by_cases hB : B = zero
+    · rw [hB, LawfulCommRing.mul_zero, add_zero] at ha'
+      exact absurd ha' (hne.resolve_right (fun h => h hB))
+    · have hsub : mul (sub a b) B = zero := by
+        rw [LawfulCommRing.sub_mul]
+        have h1 : sub (add A (mul a B)) (add A (mul b B)) = zero := by
+          rw [ha', hb', LawfulCommRing.sub_self]
+        rw [← h1]
+        have hcancel : add A (neg A) = zero := by rw [← sub_eq_add_neg, LawfulCommRing.sub_self]
+        calc sub (mul a B) (mul b B)
+            = add zero (add (mul a B) (neg (mul b B))) := by rw [zero_add, sub_eq_add_neg]
+          _ = add (add A (neg A)) (add (mul a B) (neg (mul b B))) := by rw [hcancel]
+          _ = add (add A (mul a B)) (add (neg A) (neg (mul b B))) := by
+              rw [add_assoc A (neg A), ← add_assoc (neg A) (mul a B), add_comm (neg A) (mul a B),
+                add_assoc (mul a B) (neg A), ← add_assoc A (mul a B)]
+          _ = sub (add A (mul a B)) (add A (mul b B)) := by rw [sub_eq_add_neg, neg_add]
+      rcases LawfulIntegralDomain.mul_eq_zero _ _ hsub with h0 | h0
+      · exact eq_of_sub_eq_zero h0
+      · exact absurd h0 hB
+  exact Nat.mul_le_mul_right S.length hle
+
+/-- **Port misread under ports-as-rows**: if an enabled port `p₀ < P` of lane `u₀ < 2^m` holds a
+tuple different from `nextRec m C rec (u₀ + 1)`, the combined defect `adjRowsDefect` vanishes on
+at most `((6 + C) + (pv + m) + 1) / |S|` of the coins `(τ_b, γ, τ_π, τ_u, μ_c)`. -/
+theorem adjacent_ports_as_rows_port_rejects (S : List R) (hS : S.Nodup) (pv m P C : Nat)
+    (hP : P ≤ 2 ^ pv) (en : Nat → Nat → R) (port : Nat → Nat → List Nat) (rec : Nat → List Nat)
+    (act : Nat → R) (p₀ u₀ : Nat) (hp : p₀ < P) (hu : u₀ < 2 ^ m) (hen : en p₀ u₀ ≠ zero)
+    (hlp : (port p₀ u₀).length = C)
+    (hlr : u₀ + 1 < 2 ^ m → (rec (u₀ + 1)).length = C)
+    (hwp : ∀ x ∈ port p₀ u₀, x < 2 ^ 64)
+    (hwr : u₀ + 1 < 2 ^ m → ∀ x ∈ rec (u₀ + 1), x < 2 ^ 64)
+    (hbad : nextRec m C rec (u₀ + 1) ≠ port p₀ u₀) :
+    ((tuples S (((6 + C) + (pv + m)) + 1)).filter (fun z => decide
+        (adjRowsDefect pv m P C en port rec act
+          (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+          (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6)
+          ((z.take ((6 + C) + (pv + m))).drop (6 + C))
+          ((z.drop ((6 + C) + (pv + m))).headD zero) = zero))).length * S.length
+      ≤ (((6 + C) + (pv + m)) + 1) * S.length ^ (((6 + C) + (pv + m)) + 1) := by
+  have hle : (nextRec m C rec (u₀ + 1)).length = C := by
+    unfold nextRec; split; exact hlr ‹_›; simp
+  have hwe : ∀ x ∈ nextRec m C rec (u₀ + 1), x < 2 ^ 64 := by
+    unfold nextRec
+    split
+    · exact hwr ‹_›
+    · intro x hx; rw [List.eq_of_mem_replicate hx]; decide
+  have hp' : p₀ < 2 ^ pv := Nat.lt_of_lt_of_le hp hP
+  have hx0 : p₀ + 2 ^ pv * u₀ < 2 ^ (pv + m) := by
+    rw [Nat.pow_add]
+    calc p₀ + 2 ^ pv * u₀ < 2 ^ pv + 2 ^ pv * u₀ := by omega
+      _ = 2 ^ pv * (u₀ + 1) := by rw [Nat.mul_add, Nat.mul_one, Nat.add_comm]
+      _ ≤ 2 ^ pv * 2 ^ m := Nat.mul_le_mul_left _ hu
+  have hmod : (p₀ + 2 ^ pv * u₀) % 2 ^ pv = p₀ := by
+    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hp']
+  have hdiv : (p₀ + 2 ^ pv * u₀) / 2 ^ pv = u₀ := by
+    rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos pv), Nat.div_eq_of_lt hp', Nat.zero_add]
+  have hpd := port_defect_rejects S hS (nextRec m C rec (u₀ + 1)) (port p₀ u₀) (by rw [hle, hlp])
+    hwe hwp hbad
+  rw [hlp] at hpd
+  have hshift : ((tuples S ((6 + C) + (pv + m))).filter (fun y => decide
+        (adjRowsShiftDefect pv m P C en port (· + 1) (nextRec m C rec)
+          ((y.take (6 + C)).take 6) ((y.take (6 + C)).drop 6) (y.drop (6 + C)) = zero))).length
+        * S.length
+      ≤ ((6 + C) + (pv + m)) * S.length ^ ((6 + C) + (pv + m)) := by
+    refine count_compose S (6 + C) (pv + m) (6 + C) (pv + m)
+      (fun a => decide (portDefect (a.take 6) (a.drop 6) (nextRec m C rec (u₀ + 1)) (port p₀ u₀) = zero))
+      _ hpd (fun a ha hAa => ?_)
+    have hla := tuples_length S (6 + C) a ha
+    have hpd_ne : portDefect (a.take 6) (a.drop 6) (nextRec m C rec (u₀ + 1)) (port p₀ u₀) ≠ zero := by
+      intro h0; rw [decide_eq_true h0] at hAa; exact absurd hAa (by decide)
+    have hcg : (tuples S (pv + m)).filter (fun τ => decide
+          (adjRowsShiftDefect pv m P C en port (· + 1) (nextRec m C rec)
+            (((a ++ τ).take (6 + C)).take 6) (((a ++ τ).take (6 + C)).drop 6)
+            ((a ++ τ).drop (6 + C)) = zero))
+        = (tuples S (pv + m)).filter (fun τ => decide
+          (adjRowsShiftDefect pv m P C en port (· + 1) (nextRec m C rec)
+            (a.take 6) (a.drop 6) τ = zero)) := by
+      apply List.filter_congr
+      intro τ _
+      rw [← hla, List.take_left, List.drop_left]
+    rw [hcg]
+    refine mle_zero_count S hS _ (pv + m) ⟨p₀ + 2 ^ pv * u₀, hx0, ?_⟩
+    rw [portRows_at pv P en p₀ u₀ hp hP, hmod, hdiv]
+    exact LawfulIntegralDomain.mul_ne_zero hen hpd_ne
+  refine count_compose S ((6 + C) + (pv + m)) 1 ((6 + C) + (pv + m)) 1
+    (fun y => decide (adjRowsShiftDefect pv m P C en port (· + 1) (nextRec m C rec)
+      ((y.take (6 + C)).take 6) ((y.take (6 + C)).drop 6) (y.drop (6 + C)) = zero))
+    _ hshift (fun y hy hAy => ?_)
+  have hly := tuples_length S _ y hy
+  have hsh_ne : adjRowsShiftDefect pv m P C en port (· + 1) (nextRec m C rec)
+      ((y.take (6 + C)).take 6) ((y.take (6 + C)).drop 6) (y.drop (6 + C)) ≠ zero := by
+    intro h0; rw [decide_eq_true h0] at hAy; exact absurd hAy (by decide)
+  have hcg : (tuples S 1).filter (fun s => decide
+        (adjRowsDefect pv m P C en port rec act
+          ((((y ++ s).take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+          ((((y ++ s).take ((6 + C) + (pv + m))).take (6 + C)).drop 6)
+          (((y ++ s).take ((6 + C) + (pv + m))).drop (6 + C))
+          (((y ++ s).drop ((6 + C) + (pv + m))).headD zero) = zero))
+      = (tuples S 1).filter (fun s => decide
+        (add (adjRowsShiftDefect pv m P C en port (· + 1) (nextRec m C rec)
+            ((y.take (6 + C)).take 6) ((y.take (6 + C)).drop 6) (y.drop (6 + C)))
+          (mul (s.headD zero) (mle (chainTerm m act (rowEnSum P en)) ((y.drop (6 + C)).drop pv)))
+          = zero)) := by
+    apply List.filter_congr
+    intro s _
+    rw [← hly, List.take_left, List.drop_left]
+    rfl
+  rw [hcg]
+  exact affine_zero_count S hS _ _ (Or.inl hsh_ne)
+
+/-- **Broken single-chain under ports-as-rows**: if lane `u₀ + 1 < 2^m` is active (`act (u₀ + 1) ≠ 0`)
+and lane `u₀`'s port enables do not sum to `1` (`rowEnSum P en u₀ ≠ 1` — e.g. zero ports enabled or
+two ports enabled in characteristic 2), then `adjRowsDefect` vanishes on at most `(m + 1) / |S|` of
+the coins `(τ_b, γ, τ_π, τ_u, μ_c)`. -/
+theorem adjacent_ports_as_rows_chain_rejects (S : List R) (hS : S.Nodup) (pv m P C : Nat)
+    (en : Nat → Nat → R) (port : Nat → Nat → List Nat) (rec : Nat → List Nat) (act : Nat → R)
+    (u₀ : Nat) (hu : u₀ + 1 < 2 ^ m) (hact : act (u₀ + 1) ≠ zero) (he : rowEnSum P en u₀ ≠ one) :
+    ((tuples S (((6 + C) + (pv + m)) + 1)).filter (fun z => decide
+        (adjRowsDefect pv m P C en port rec act
+          (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+          (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6)
+          ((z.take ((6 + C) + (pv + m))).drop (6 + C))
+          ((z.drop ((6 + C) + (pv + m))).headD zero) = zero))).length * S.length
+      ≤ (m + 1) * S.length ^ (((6 + C) + (pv + m)) + 1) := by
+  have hterm : chainTerm m act (rowEnSum P en) u₀ ≠ zero := by
+    unfold chainTerm nextTab
+    rw [ite_eq_left hu]
+    exact LawfulIntegralDomain.mul_ne_zero hact (fun h => he (eq_of_sub_eq_zero h).symm)
+  have hchain_y : ((tuples S ((6 + C) + (pv + m))).filter (fun y => decide
+        (mle (chainTerm m act (rowEnSum P en)) ((y.drop (6 + C)).drop pv) = zero))).length * S.length
+      ≤ m * S.length ^ ((6 + C) + (pv + m)) := by
+    have hstep1 : ∀ a, a ∈ tuples S (6 + C) →
+        ((tuples S (pv + m)).filter (fun τ => decide
+            (mle (chainTerm m act (rowEnSum P en)) (((a ++ τ).drop (6 + C)).drop pv) = zero))).length
+          * S.length
+        ≤ m * S.length ^ (pv + m) := by
+      intro a ha
+      have hla := tuples_length S (6 + C) a ha
+      have hcg1 : (tuples S (pv + m)).filter (fun τ => decide
+            (mle (chainTerm m act (rowEnSum P en)) (((a ++ τ).drop (6 + C)).drop pv) = zero))
+          = (tuples S (pv + m)).filter (fun τ => decide
+            (mle (chainTerm m act (rowEnSum P en)) (τ.drop pv) = zero)) := by
+        apply List.filter_congr; intro τ _; rw [← hla, List.drop_left]
+      rw [hcg1]
+      have hsub := count_compose S pv m 0 m (fun _ => false)
+        (fun τ => decide (mle (chainTerm m act (rowEnSum P en)) (τ.drop pv) = zero))
+        (by
+          have hf : (tuples S pv).filter (fun _ => false) = [] := by
+            induction tuples S pv with
+            | nil => rfl
+            | cons _ _ ih => simp [List.filter, ih]
+          simp [hf])
+        (fun τπ hπ _ => by
+          have hlπ := tuples_length S pv τπ hπ
+          have hcg2 : (tuples S m).filter (fun τu => decide
+                (mle (chainTerm m act (rowEnSum P en)) ((τπ ++ τu).drop pv) = zero))
+              = (tuples S m).filter (fun τu => decide
+                (mle (chainTerm m act (rowEnSum P en)) τu = zero)) := by
+            apply List.filter_congr; intro τu _; rw [← hlπ, List.drop_left]
+          rw [hcg2]
+          exact mle_zero_count S hS (chainTerm m act (rowEnSum P en)) m ⟨u₀, by omega, hterm⟩)
+      simpa using hsub
+    have hfull := count_compose S (6 + C) (pv + m) 0 m (fun _ => false)
+      (fun y => decide (mle (chainTerm m act (rowEnSum P en)) ((y.drop (6 + C)).drop pv) = zero))
+      (by
+        have hf : (tuples S (6 + C)).filter (fun _ => false) = [] := by
+          induction tuples S (6 + C) with
+          | nil => rfl
+          | cons _ _ ih => simp [List.filter, ih]
+        simp [hf])
+      (fun a ha _ => hstep1 a ha)
+    simpa using hfull
+  refine count_compose S ((6 + C) + (pv + m)) 1 m 1
+    (fun y => decide (mle (chainTerm m act (rowEnSum P en)) ((y.drop (6 + C)).drop pv) = zero))
+    _ hchain_y (fun y hy hAy => ?_)
+  have hly := tuples_length S _ y hy
+  have hch_ne : mle (chainTerm m act (rowEnSum P en)) ((y.drop (6 + C)).drop pv) ≠ zero := by
+    intro h0; rw [decide_eq_true h0] at hAy; exact absurd hAy (by decide)
+  have hcg : (tuples S 1).filter (fun s => decide
+        (adjRowsDefect pv m P C en port rec act
+          ((((y ++ s).take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+          ((((y ++ s).take ((6 + C) + (pv + m))).take (6 + C)).drop 6)
+          (((y ++ s).take ((6 + C) + (pv + m))).drop (6 + C))
+          (((y ++ s).drop ((6 + C) + (pv + m))).headD zero) = zero))
+      = (tuples S 1).filter (fun s => decide
+        (add (adjRowsShiftDefect pv m P C en port (· + 1) (nextRec m C rec)
+            ((y.take (6 + C)).take 6) ((y.take (6 + C)).drop 6) (y.drop (6 + C)))
+          (mul (s.headD zero) (mle (chainTerm m act (rowEnSum P en)) ((y.drop (6 + C)).drop pv)))
+          = zero)) := by
+    apply List.filter_congr
+    intro s _
+    rw [← hly, List.take_left, List.drop_left]
+    rfl
+  rw [hcg]
+  exact affine_zero_count S hS _ _ (Or.inr hch_ne)
+
+/-- **Unified ports-as-rows soundness theorem for `AdjacentLinkCo`.**
+If either (a) some enabled port `p₀ < P` of lane `u₀ < 2^m` disagrees with `nextRec m C rec (u₀ + 1)`,
+or (b) some active lane `u₀ + 1 < 2^m` follows a lane whose port enables do not sum to `1`
+(including `0` ports enabled or `2` ports enabled in characteristic 2), then the combined
+`(port, lane)` defect `adjRowsDefect` vanishes on at most `((6 + C) + (pv + m) + 1) / |S|` of the
+coins `(τ_b, γ, τ_π, τ_u, μ_c)`. -/
+theorem adjacent_ports_as_rows_rejects (S : List R) (hS : S.Nodup) (pv m P C : Nat)
+    (hP : P ≤ 2 ^ pv) (en : Nat → Nat → R) (port : Nat → Nat → List Nat) (rec : Nat → List Nat)
+    (act : Nat → R)
+    (hbad :
+      (∃ p₀ u₀, p₀ < P ∧ u₀ < 2 ^ m ∧ en p₀ u₀ ≠ zero ∧ (port p₀ u₀).length = C
+        ∧ (u₀ + 1 < 2 ^ m → (rec (u₀ + 1)).length = C)
+        ∧ (∀ x ∈ port p₀ u₀, x < 2 ^ 64)
+        ∧ (u₀ + 1 < 2 ^ m → ∀ x ∈ rec (u₀ + 1), x < 2 ^ 64)
+        ∧ nextRec m C rec (u₀ + 1) ≠ port p₀ u₀)
+      ∨ (∃ u₀, u₀ + 1 < 2 ^ m ∧ act (u₀ + 1) ≠ zero ∧ rowEnSum P en u₀ ≠ one)) :
+    ((tuples S (((6 + C) + (pv + m)) + 1)).filter (fun z => decide
+        (adjRowsDefect pv m P C en port rec act
+          (((z.take ((6 + C) + (pv + m))).take (6 + C)).take 6)
+          (((z.take ((6 + C) + (pv + m))).take (6 + C)).drop 6)
+          ((z.take ((6 + C) + (pv + m))).drop (6 + C))
+          ((z.drop ((6 + C) + (pv + m))).headD zero) = zero))).length * S.length
+      ≤ (((6 + C) + (pv + m)) + 1) * S.length ^ (((6 + C) + (pv + m)) + 1) := by
+  rcases hbad with ⟨p₀, u₀, hp, hu, hen, hlp, hlr, hwp, hwr, hne⟩ | ⟨u₀, hu, hact, he⟩
+  · exact adjacent_ports_as_rows_port_rejects S hS pv m P C hP en port rec act p₀ u₀ hp hu hen
+      hlp hlr hwp hwr hne
+  · refine Nat.le_trans
+      (adjacent_ports_as_rows_chain_rejects S hS pv m P C en port rec act u₀ hu hact he) ?_
+    exact Nat.mul_le_mul_right _ (by omega)
+
+omit [DecidableEq R] in
+/-- **Completeness of ports-as-rows `AdjacentLinkCo`.** If every enabled port `p < P` in lane
+`u < 2^m` holds `nextRec m C rec (u + 1)` and every active lane `u + 1 < 2^m` follows a lane with
+`rowEnSum P en u = 1`, then `adjRowsDefect = 0` at every coin `(τ_b, γ, τ, μ_c)`. -/
+theorem adjacent_ports_as_rows_complete (pv m P C : Nat) (_hP : P ≤ 2 ^ pv) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (rec : Nat → List Nat) (act : Nat → R)
+    (hok : ∀ p u, p < P → u < 2 ^ m → en p u ≠ zero → port p u = nextRec m C rec (u + 1))
+    (hchain : ∀ u, u + 1 < 2 ^ m → act (u + 1) ≠ zero → rowEnSum P en u = one)
+    (τb γ τ : List R) (hτ : τ.length = pv + m) (μc : R) :
+    adjRowsDefect pv m P C en port rec act τb γ τ μc = zero := by
+  unfold adjRowsDefect adjRowsShiftDefect
+  have hsh : mle (fun x => mul (portRows pv P en x)
+      (portDefect τb γ (nextRec m C rec (x / 2 ^ pv + 1)) (port (x % 2 ^ pv) (x / 2 ^ pv)))) τ
+      = zero := by
+    rw [mle_congr τ (w := fun _ => (zero : R)) ?_, mle_const]
+    intro x hx
+    rw [hτ, Nat.pow_add] at hx
+    have hdiv : x / 2 ^ pv < 2 ^ m := Nat.div_lt_of_lt_mul hx
+    unfold portRows
+    by_cases hp : x % 2 ^ pv < P
+    · rw [ite_eq_left hp]
+      by_cases he : en (x % 2 ^ pv) (x / 2 ^ pv) = zero
+      · rw [he, LawfulCommRing.zero_mul]
+      · rw [hok _ _ hp hdiv he]
+        unfold portDefect
+        rw [LawfulCommRing.sub_self, LawfulCommRing.mul_zero]
+    · rw [ite_eq_right hp, LawfulCommRing.zero_mul]
+  have hch : mle (chainTerm m act (rowEnSum P en)) (τ.drop pv) = zero := by
+    rw [mle_congr (τ.drop pv) (w := fun _ => (zero : R)) ?_, mle_const]
+    intro u _
+    unfold chainTerm nextTab
+    by_cases h : u + 1 < 2 ^ m
+    · rw [ite_eq_left h]
+      by_cases ha : act (u + 1) = zero
+      · rw [ha, LawfulCommRing.zero_mul]
+      · rw [hchain u h ha, LawfulCommRing.sub_self, LawfulCommRing.mul_zero]
+    · rw [ite_eq_right h, LawfulCommRing.zero_mul]
+  rw [hsh, hch, LawfulCommRing.mul_zero, add_zero]
+
+end AdjacentPortsAsRows
+
+section AdjacentPortsAsRowsTeeth
+
+/-- Three ports (`P = 3, pv = 2`), two lanes (`m = 1`): port 2 enabled in lane 0 holding `[9]`
+matching lane 1's record `[9]`. -/
+def rowsPort3En : Nat → Nat → Int := fun p u => if p = 2 ∧ u = 0 then 1 else 0
+def rowsPort3Val : Nat → Nat → List Nat := fun p u => if p = 2 ∧ u = 0 then [9] else [0]
+def rowsPort3Bad : Nat → Nat → List Nat := fun p u => if p = 2 ∧ u = 0 then [8] else [0]
+
+/-- **Honest multi-port tooth:** 3 ports in 4 port slots (`pv = 2`), port 2 enabled in lane 0 ->
+zero `adjRowsDefect` at every coin. -/
+theorem tooth_adj_rows_honest (τb γ τ : List Int) (hτ : τ.length = 2 + 1) (μc : Int) :
+    adjRowsDefect 2 1 3 1 rowsPort3En rowsPort3Val chainRec (fun _ => 1) τb γ τ μc = zero := by
+  refine adjacent_ports_as_rows_complete 2 1 3 1 (by decide) rowsPort3En rowsPort3Val chainRec
+    (fun _ => 1) (fun p u hp hu hen => ?_) (fun u hu _ => ?_) τb γ τ hτ μc
+  · have hu' : u = 0 ∨ u = 1 := by have : (2 : Nat) ^ 1 = 2 := rfl; omega
+    have hp' : p = 0 ∨ p = 1 ∨ p = 2 := by omega
+    rcases hp' with rfl | rfl | rfl <;> rcases hu' with rfl | rfl
+    · exact absurd rfl hen
+    · exact absurd rfl hen
+    · exact absurd rfl hen
+    · exact absurd rfl hen
+    · decide
+    · exact absurd rfl hen
+  · obtain rfl : u = 0 := by have : (2 : Nat) ^ 1 = 2 := rfl; omega
+    decide
+
+/-- **Negative port-misread tooth:** port 2 of lane 0 holding `[8]` instead of `[9]` yields a
+nonzero `adjRowsDefect` at row `(p = 2, u = 0)`. -/
+theorem tooth_adj_rows_bad_port :
+    adjRowsDefect 2 1 3 1 rowsPort3En rowsPort3Bad chainRec (fun _ => 1)
+      [0, 0, 0, 0, 0, 0] [1] [0, 1, 0] 0 ≠ (zero : Int) := by
+  decide
+
+/-- **Negative second-chain tooth:** two active lanes with zero ports enabled in lane 0 has zero
+shift defect (`μ_c = 0`) and nonzero combined chain defect (`μ_c = 1`). -/
+theorem tooth_adj_rows_second_chain :
+    adjRowsShiftDefect 2 1 3 1 twoEn rowsPort3Val (· + 1) (nextRec 1 1 chainRec)
+        [0, 0, 0, 0, 0, 0] [1] [0, 0, 0] = (zero : Int)
+      ∧ adjRowsDefect 2 1 3 1 twoEn rowsPort3Val chainRec (fun _ => 1)
+        [0, 0, 0, 0, 0, 0] [1] [0, 0, 0] 1 ≠ (zero : Int) := by
+  decide
+
+section Char2Tooth
+
+attribute [local instance] Dsig.Piop.PointerLink.boolDomain
+
+/-- Over `GF(2)` (`Bool`), three ports (`P = 3, pv = 2`), two active lanes (`m = 1`): BOTH port 0
+and port 1 are enabled in lane 0 (`1 + 1 = 0 ≠ 1` in characteristic 2), both honestly holding
+lane 1's record `[9]`. -/
+def gf2TwoPortsEn : Nat → Nat → Bool := fun p u => decide ((p = 0 ∨ p = 1) ∧ u = 0)
+def gf2TwoPortsVal : Nat → Nat → List Nat := fun p u => if (p = 0 ∨ p = 1) ∧ u = 0 then [9] else [0]
+
+/-- **Characteristic-2 negative tooth:** with two honest ports enabled in lane 0 before active
+lane 1, the shift defect vanishes (`= false`), while the char-2 chain defect (`1 + (1 + 1) = 1 ≠ 0`)
+is NONZERO and rejects the forged double-enabled lane! -/
+theorem tooth_adj_rows_char2_two_ports_breaks :
+    adjRowsShiftDefect 2 1 3 1 gf2TwoPortsEn gf2TwoPortsVal (· + 1) (nextRec 1 1 chainRec)
+        [false, false, false, false, false, false] [true] [false, false, false] = (zero : Bool)
+      ∧ adjRowsDefect 2 1 3 1 gf2TwoPortsEn gf2TwoPortsVal chainRec (fun _ => true)
+        [false, false, false, false, false, false] [true] [false, false, false] true ≠ (zero : Bool) := by
+  decide
+
+end Char2Tooth
+
+end AdjacentPortsAsRowsTeeth
+
+#assert_std_axioms adjRowsChain_cube_eq adjRowsChainRow_char2 affine_zero_count
+  adjacent_ports_as_rows_port_rejects adjacent_ports_as_rows_chain_rejects
+  adjacent_ports_as_rows_rejects adjacent_ports_as_rows_complete
+  tooth_adj_rows_honest tooth_adj_rows_bad_port tooth_adj_rows_second_chain
+  tooth_adj_rows_char2_two_ports_breaks
 
 end PanZk.Zkvm.PortChecks

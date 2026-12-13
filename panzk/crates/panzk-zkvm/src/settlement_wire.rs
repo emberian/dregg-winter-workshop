@@ -23,14 +23,15 @@ use dsig_slab::slab_circuit::{
 };
 use dsig_slab::wiring::WiringProof;
 use dsig_slab::word_ops::{SimdWordAndProof, WordAndProof};
-use dsig_slab::zk::{ZkOpening, ZkPcsMode};
+use dsig_slab::zk::{ZkPcsMode, ZkSlabOpening, ZkUniformOpening};
 use dsig_slab::SlabOpening;
 
 use crate::bundle::{WordBundleStatement, WordBundleZkProof};
 use crate::bushel_host::{AssetDelta, AuthGrant, GrantScope, ThirdPartyCaveat};
 use crate::co_receipt::{
     AssembledCoReceipt, BatchCoReceipt, BatchEdge, CapHandoff, CoReceipt, CounterpartyFill,
-    HolePredicate, MatcherFeeClaim, MAX_BATCH_HALF_TURNS,
+    HolePredicate, MatcherFeeClaim, SemBusPredicateDischarge, SemBusPredicatePin,
+    MAX_BATCH_HALF_TURNS,
 };
 use crate::dark_batch::{DarkAuction, DarkFbaSettlement, DarkFillOpening, DarkSettlementTerms};
 use crate::layerless_spine::{
@@ -140,15 +141,13 @@ fn get_profile(r: &mut WireReader<'_>) -> Result<BinZkProfile, WireError> {
 
 fn put_mode(out: &mut WireWriter, mode: ZkPcsMode) {
     out.u8(match mode {
-        ZkPcsMode::Ligero => 0,
-        ZkPcsMode::CosetBaseFold => 1,
+        ZkPcsMode::Uniform => 2,
     });
 }
 
 fn get_mode(r: &mut WireReader<'_>) -> Result<ZkPcsMode, WireError> {
     match r.u8()? {
-        0 => Ok(ZkPcsMode::Ligero),
-        1 => Ok(ZkPcsMode::CosetBaseFold),
+        2 => Ok(ZkPcsMode::Uniform),
         _ => invalid("PCS mode"),
     }
 }
@@ -297,6 +296,10 @@ fn put_co_receipt(out: &mut WireWriter, co: &CoReceipt) {
     if let Some(handoff) = &co.cap_handoff {
         put_cap_handoff(out, handoff);
     }
+    out.flag(co.sem_bus_pin.is_some());
+    if let Some(pin) = &co.sem_bus_pin {
+        out.blob(&pin.to_wire_bytes());
+    }
     put_profile(out, co.profile);
     put_mode(out, co.mode);
 }
@@ -320,6 +323,11 @@ fn get_co_receipt(r: &mut WireReader<'_>) -> Result<CoReceipt, WireError> {
     let hole_predicate = get_hole_predicate(r)?;
     let expiry_era = get_option_u64(r)?;
     let cap_handoff = if r.flag()? { Some(get_cap_handoff(r)?) } else { None };
+    let sem_bus_pin = if r.flag()? {
+        Some(SemBusPredicatePin::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?)
+    } else {
+        None
+    };
     let profile = get_profile(r)?;
     let mode = get_mode(r)?;
     Ok(CoReceipt {
@@ -338,6 +346,7 @@ fn get_co_receipt(r: &mut WireReader<'_>) -> Result<CoReceipt, WireError> {
         hole_predicate,
         expiry_era,
         cap_handoff,
+        sem_bus_pin,
         profile,
         mode,
     })
@@ -369,6 +378,10 @@ fn put_fill(out: &mut WireWriter, fill: &CounterpartyFill) {
     put_slab_proof(out, &fill.leg_b_proof);
     put_fill_statement(out, &fill.fill_stmt);
     put_slab_proof(out, &fill.fill_proof);
+    out.flag(fill.sem_bus_discharge.is_some());
+    if let Some(dis) = &fill.sem_bus_discharge {
+        out.blob(&dis.to_wire_bytes());
+    }
 }
 
 fn get_fill(r: &mut WireReader<'_>) -> Result<CounterpartyFill, WireError> {
@@ -382,6 +395,13 @@ fn get_fill(r: &mut WireReader<'_>) -> Result<CounterpartyFill, WireError> {
         leg_b_proof: get_slab_proof(r)?,
         fill_stmt: get_fill_statement(r)?,
         fill_proof: get_slab_proof(r)?,
+        sem_bus_discharge: if r.flag()? {
+            Some(SemBusPredicateDischarge::from_wire_bytes(
+                r.blob(MAX_WIRE_BYTES)?,
+            )?)
+        } else {
+            None
+        },
     })
 }
 
@@ -399,14 +419,10 @@ impl ConservationK4Proof {
             out.flag(leg.is_output);
             out.flag(leg.same_next);
         }
-        let proof = SlabCircuitProof {
-            and_proof: self.word_proof.clone(),
-            mul_proof: None,
-            shout_proofs: Vec::new(),
-            wiring_proof: self.wiring_proof.clone(),
-            opening: self.opening.clone(),
-        };
-        put_slab_proof(&mut out, &proof);
+        out.blob(&self.opening.to_bytes());
+        let mut coprocessors = Vec::new();
+        encode_coprocessor_proofs(&self.word_proof, None, &[], &self.wiring_proof, &mut coprocessors);
+        out.blob(&coprocessors);
         out.finish()
     }
 
@@ -427,9 +443,12 @@ impl ConservationK4Proof {
                 same_next: r.flag()?,
             };
         }
-        let proof = get_slab_proof(&mut r)?;
+        let opening: ZkSlabOpening = get_primitive(&mut r, "conservation opening", ZkSlabOpening::from_bytes)?;
+        let encoded = r.blob(MAX_WIRE_BYTES)?;
         r.end()?;
-        if proof.mul_proof.is_some() || !proof.shout_proofs.is_empty() {
+        let (word_proof, mul_proof, shout_proofs, wiring_proof, rest) =
+            decode_coprocessor_proofs(encoded).ok_or(WireError::Invalid("conservation coprocessor proofs"))?;
+        if !rest.is_empty() || mul_proof.is_some() || !shout_proofs.is_empty() {
             return invalid("conservation proof carries extra coprocessors");
         }
         let decoded = Self {
@@ -437,9 +456,9 @@ impl ConservationK4Proof {
             native_asset,
             fee,
             legs,
-            word_proof: proof.and_proof,
-            wiring_proof: proof.wiring_proof,
-            opening: proof.opening,
+            word_proof,
+            wiring_proof,
+            opening,
         };
         if decoded.to_wire_bytes() != bytes {
             return invalid("non-canonical conservation proof");
@@ -1515,7 +1534,7 @@ fn put_word_bundle_proof(out: &mut WireWriter, proof: &WordBundleZkProof) {
 }
 
 fn get_word_bundle_proof(r: &mut WireReader<'_>) -> Result<WordBundleZkProof, WireError> {
-    let opening: ZkOpening = get_primitive(r, "tab opening", ZkOpening::from_bytes)?;
+    let opening: ZkUniformOpening = get_primitive(r, "tab opening", ZkUniformOpening::from_bytes)?;
     let encoded = r.blob(MAX_WIRE_BYTES)?;
     let (word, intmul, shout, wiring, rest) =
         decode_coprocessor_proofs(encoded).ok_or(WireError::Invalid("tab coprocessor proofs"))?;

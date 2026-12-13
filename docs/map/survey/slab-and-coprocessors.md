@@ -607,7 +607,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
 - **Proof system**: none (they are what the Keccak proofs verify).
 - **Lean**: `Dsig.ConcreteSecurity.HashSig` (encodings, fresh-query counting, FORS cover; quantum line is the named hypothesis
   `HRS16_Thm1_AvgSearch`) [R doc]. QUASI's committee bounds are the paper's, "not re-derived here" (`quasi.rs:45-48` [R]).
-- **Used by**: `xmss` by `keygate-broker` (guardrail), `dsig-zkstripe` (`calltree`, `receipt`), `dsig-satkat` [R rg]; the rest inside `dsig-agg`.
+- **Used by**: `xmss` by `keygate-broker` (guardrail), `dsig-calltree` (`calltree`, `receipt`), `dsig-satkat` [R rg]; the rest inside `dsig-agg`.
 
 ### 1.27 Envelopes (`envelope`, `guardrail_envelope`)
 

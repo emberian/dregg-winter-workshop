@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! `#![no_std]` `DRGPOOL2` anonymous `sol_blake3` Merkle pool (`D = 20`, `1,048,576` leaves), its
-//! two-tier root history, the `DRGPVLT4` pool vault with its pinned zero-knowledge spend gate, the
-//! `[b"poolnull", pool_id, nullifier]` single-use spend record, and `qsag` `PQVAULT2`
-//! `SPEND_ATOMIC_1TX_POOL` (`Ev80-1TX` / `Cat1-1TX`) pool-funding wire helpers.
+//! `#![no_std]` `DRGPOOL4` anonymous 4-ary `TurboSHAKE256` Merkle pool (`D = 10`, `4^10 = 1,048,576`
+//! leaves), its two-tier root history, the `DRGPVLT4` pool vault with its pinned zero-knowledge
+//! spend gate, the `[b"poolnull", pool_id, nullifier]` single-use spend record, and `qsag`
+//! `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` (`Ev80-1TX` / `Cat1-1TX`) pool-funding wire helpers.
 //!
 //! **Root history.** A prover's proof names one pool root, which must still be known when the
 //! claim lands. A ring of recent roots alone lets anyone evict that root by depositing as many
 //! leaves as the ring holds while the prover works. The pool keeps every root of the last
-//! [`RECENT_ROOTS_CAP`] deposits and, in a second ring, the root after every
+//! [`RECENT_ROOTS_CAP`] deposits (`214`) and, in a second ring, the root after every
 //! [`CHECKPOINT_INTERVAL`]-th deposit for [`CHECKPOINT_ROOTS_CAP`] checkpoints: a prover whose leaf
 //! is under a checkpoint names that root ([`AnonPoolState::checkpoint_root_covering`]), and evicting
 //! it takes `64 * 64 = 4,096` full-denomination deposits. A spend proof is staged and cranked
@@ -22,23 +22,13 @@
 //! the settlement program and every other claim field. The finalize closes the stage, so a
 //! receipt authorizes one open.
 //!
-//! **Tree kinds.** A pool account is one of two trees, told apart by its discriminator
-//! ([`PoolTree`]). `DRGPOOL4` is the 4-ary `TurboSHAKE256` tree of [`crate::pool_spend`]: the one
-//! the pool-spend circuit proves membership in, and the only kind the settlement program creates.
-//! `DRGPOOL2` is the binary `sol_blake3` tree of the `DRGDEL02` delegation statements; no spend
-//! circuit exists for it, so the program does not create one.
-//!
-//! The binary tree's hash operations accept an injectable [`Blake3PairFn`] so Solana SBF programs call native
-//! `sol_blake3::hashv(&[left, right])` directly while host and `#![no_std]` callers use the
-//! built-in bit-identical single-chunk root BLAKE3 compression [`blake3_compress_pair`], and
-//! empty-subtree roots are precomputed at compile time in [`ANON_POOL_ZERO_HASHES`].
+//! **Tree.** Every `AnonPoolState` account carries the `DRGPOOL4` discriminator and stores a
+//! 4-ary `TurboSHAKE256` tree ([`crate::pool_spend`], up to [`ANON_POOL_DEPTH`] `= 10` levels,
+//! `4^10 = 1,048,576` leaves) whose empty-subtree roots come from
+//! [`crate::pool_spend::POOL_QUAD_ZERO_HASHES`].
 
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
-#[cfg(feature = "alloc")]
-use alloc::collections::BTreeMap;
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
 
 #[cfg(not(target_os = "solana"))]
 use dsig_field::keccak::keccak256;
@@ -46,14 +36,8 @@ use dsig_field::keccak::keccak256;
 use crate::pool_spend::{quad_node_hash, POOL_QUAD_DEPTH, POOL_QUAD_ZERO_HASHES};
 use crate::tab_escrow::PoolTabTerms;
 
-/// Two-input 64-byte BLAKE3 compression (`BLAKE3(left || right)`), matching Solana
-/// `sol_blake3::hashv(&[left, right])` and `panzk-passkey`'s in-circuit BLAKE3 gadget.
-pub type Blake3PairFn = fn(&[u8; 32], &[u8; 32]) -> [u8; 32];
-
-/// Account discriminator for [`AnonPoolState`] (`8` bytes).
-pub const POOL_DISC: [u8; 8] = *b"DRGPOOL2";
-/// Account discriminator for an [`AnonPoolState`] over the 4-ary `TurboSHAKE256` tree (`8` bytes).
-pub const POOL_QUAD_DISC: [u8; 8] = *b"DRGPOOL4";
+/// Account discriminator for a `DRGPOOL4` 4-ary `TurboSHAKE256` [`AnonPoolState`] (`8` bytes).
+pub const POOL_DISC: [u8; 8] = *b"DRGPOOL4";
 /// Account discriminator for [`PoolVaultState`] (`8` bytes).
 pub const POOL_VAULT_DISC: [u8; 8] = *b"DRGPVLT4";
 /// Account discriminator for [`PoolNullifierRecord`] (`8` bytes).
@@ -85,15 +69,10 @@ pub const POOL_SPEND_NONCE_DOMAIN: &[u8] = b"DRGDEL02/SPEND-TICKET/v1";
 /// Domain tag for deriving per-channel re-delegation `ticket_nonce` values (disjoint from spend).
 pub const POOL_REDELEGATE_NONCE_DOMAIN: &[u8] = b"DRGDEL02/REDELEGATE/v1";
 
-/// Production anonymous Merkle pool depth (`2^20 = 1,048,576` leaves).
-pub const ANON_POOL_DEPTH: usize = 20;
-/// Fast rolling anonymous Merkle pool depth (`2^10 = 1,024` leaves).
-pub const ANON_POOL_FAST_DEPTH: usize = 10;
-/// Fast-ring capacity: the roots after each of the last `223` deposits and the one before them.
-pub const RECENT_ROOTS_CAP: usize = 224;
-/// Fast-ring capacity of a 4-ary pool: its frontier holds three siblings per level, and the
-/// account keeps the binary pool's length.
-pub const QUAD_RECENT_ROOTS_CAP: usize = 214;
+/// Production 4-ary `TurboSHAKE256` `DRGPOOL4` Merkle pool depth (`4^10 = 1,048,576` leaves).
+pub const ANON_POOL_DEPTH: usize = POOL_QUAD_DEPTH;
+/// Fast-ring capacity of a `DRGPOOL4` 4-ary pool (`214` recent roots; `10,006 B` packed account).
+pub const RECENT_ROOTS_CAP: usize = 214;
 /// Checkpoint-ring capacity: the roots after the last `64` deposits whose count is a multiple of
 /// [`CHECKPOINT_INTERVAL`].
 pub const CHECKPOINT_ROOTS_CAP: usize = 64;
@@ -116,8 +95,12 @@ pub const ZK_RECEIPT_MAGIC: [u8; 8] = *b"PQVERF02";
 /// Receipt layout (`dsig_solana_sbf::wire`):
 /// `magic(8) || vk_digest(32) || statements_root(32) || batch_count_le16 || tier(1) || reserved(1) || proof_len_le32`.
 pub const ZK_RECEIPT_BYTES: usize = 80;
-/// The verifier's only security tier (`dsig_solana_sbf::pcs::TIER_EVERYDAY80`).
+/// The verifier's Everyday80 security tier (`dsig_solana_sbf::pcs::TIER_EVERYDAY80`).
 pub const ZK_RECEIPT_TIER: u8 = 1;
+/// The verifier's Standard128 post-quantum security tier (`dsig_solana_sbf::pcs::TIER_STANDARD128`).
+pub const ZK_RECEIPT_TIER_STANDARD128: u8 = 2;
+/// Custom error code returned by `dsig-solana-sbf` on an `Everyday80 -> Standard128` tier downgrade.
+pub const ZK_ERR_TIER_DOWNGRADE: u32 = 19;
 /// The verifier's zero-rent finalize opcode (`dsig_solana_sbf::wire::OP_FINALIZE_EPHEMERAL_CLOSE`):
 /// accounts `[writer (signer, w), stage (w)]`, empty body; closes the verified stage to `writer`
 /// and returns the receipt.
@@ -135,14 +118,30 @@ pub const ZK_OP_WRITE_STAGE: u8 = 4;
 pub const ZK_OP_FREEZE_STAGE: u8 = 5;
 pub const ZK_OP_VERIFY_CRANK: u8 = 6;
 pub const ZK_OP_CLOSE_STAGE: u8 = 8;
-/// Largest payload of one `ZK_OP_WRITE_VK` / `ZK_OP_WRITE_STAGE`.
-pub const ZK_MAX_CHUNK: usize = 920;
+/// Largest payload of one legacy / v0 (`1,232 B` MTU) `ZK_OP_WRITE_VK` / `ZK_OP_WRITE_STAGE`.
+pub const ZK_MAX_CHUNK_LEGACY: usize = 920;
+/// Largest payload of one Solana SIMD-0385 v1 (`4,096 B`) `ZK_OP_WRITE_VK` / `ZK_OP_WRITE_STAGE`
+/// (`4.13x` fewer upload transactions than legacy `920 B` MTU).
+pub const ZK_MAX_CHUNK_V1: usize = 3_800;
+/// Largest payload of one `ZK_OP_WRITE_VK` / `ZK_OP_WRITE_STAGE` (`ZK_MAX_CHUNK_V1`).
+pub const ZK_MAX_CHUNK: usize = ZK_MAX_CHUNK_V1;
 /// Verifying-key account: digest and phase offsets.
 pub const ZK_VK_DIGEST_OFF: usize = 40;
 pub const ZK_VK_PHASE_OFF: usize = 72;
-/// Proof-stage account: phase offset, and the offset of the proof bytes.
+/// Proof-stage account: phase offset, and the offset of the proof bytes (`Everyday80` / `Standard128`).
 pub const ZK_STAGE_PHASE_OFF: usize = 137;
 pub const ZK_STAGE_PAYLOAD_OFF: usize = 31_272;
+pub const ZK_STAGE_PAYLOAD_OFF_S128: usize = 60_584;
+
+/// Proof-stage payload offset for `tier` (`1` = `Everyday80`, `2` = `Standard128`).
+#[inline]
+pub const fn zk_stage_payload_off_for_tier(tier: u8) -> Option<usize> {
+    match tier {
+        ZK_RECEIPT_TIER => Some(ZK_STAGE_PAYLOAD_OFF),
+        ZK_RECEIPT_TIER_STANDARD128 => Some(ZK_STAGE_PAYLOAD_OFF_S128),
+        _ => None,
+    }
+}
 /// Phase of a frozen verifying key (and of a frozen, not yet verified, stage).
 pub const ZK_PHASE_FROZEN: u8 = 1;
 /// Phase of a stage whose proof verified.
@@ -318,30 +317,6 @@ fn blake3_keyed_short(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
     blake3_compress_single_block(&cv, msg, BLAKE3_KEYED_ROOT_SINGLE_FLAGS)
 }
 
-/// Pure `#![no_std]` single-chunk 64-byte root BLAKE3 compression (`BLAKE3(left || right)`),
-/// used exclusively for `sol_blake3`-exact Merkle internal nodes.
-pub const fn blake3_compress_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut m = [0u32; 16];
-    let mut i = 0usize;
-    while i < 8 {
-        let off = i << 2;
-        m[i] = u32::from_le_bytes([
-            left[off],
-            left[off.wrapping_add(1)],
-            left[off.wrapping_add(2)],
-            left[off.wrapping_add(3)],
-        ]);
-        m[i.wrapping_add(8)] = u32::from_le_bytes([
-            right[off],
-            right[off.wrapping_add(1)],
-            right[off.wrapping_add(2)],
-            right[off.wrapping_add(3)],
-        ]);
-        i = i.wrapping_add(1);
-    }
-    blake3_compress_words(&BLAKE3_IV, m, 64, BLAKE3_ROOT_SINGLE_FLAGS)
-}
-
 /// Canonical `#![no_std]` single-spend `ticket_nonce` for `pool_id`:
 /// `BLAKE3_KEYED(BLAKE3("DRGDEL02/SPEND-TICKET/v1"), pool_id || 0^32)`.
 ///
@@ -382,16 +357,6 @@ pub fn redelegation_ticket_nonce(
     blake3_keyed_short(&key, &body)
 }
 
-/// Precompute empty-subtree zero hashes `zeros[0..=ANON_POOL_DEPTH]` where `zeros[0] = [0; 32]`
-/// and `zeros[lvl] = H(zeros[lvl - 1], zeros[lvl - 1])`.
-pub fn compute_zero_hashes(hash_pair: Blake3PairFn) -> [[u8; 32]; ANON_POOL_DEPTH + 1] {
-    let mut zeros = [[0u8; 32]; ANON_POOL_DEPTH + 1];
-    for lvl in 1..=ANON_POOL_DEPTH {
-        zeros[lvl] = hash_pair(&zeros[lvl - 1], &zeros[lvl - 1]);
-    }
-    zeros
-}
-
 #[inline]
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
@@ -426,8 +391,6 @@ pub enum AnonPoolError {
     ZeroChannelPda,
     DenominationMismatch,
     AlreadyInitialized,
-    /// The operation is for the other tree kind than this pool's.
-    TreeKindMismatch,
     /// The vault's verifier program or spend verifying-key digest is zero.
     InvalidSpendGate,
     /// No receipt, or one that is not a well-formed `PQVERF02` receipt set by the pinned verifier
@@ -437,10 +400,13 @@ pub enum AnonPoolError {
     SpendReceiptVkMismatch,
     /// The receipt's statement is not exactly this claim's single pool-spend statement.
     SpendReceiptStatementMismatch,
+    /// The receipt's security tier is strictly below the pool's minimum required tier
+    /// (e.g., an `Everyday80` receipt presented to a `Standard128` vault).
+    SpendReceiptTierDowngrade,
 }
 
 /// Public claim checked when opening an unlinkable payment channel (a `DRGTAB01` `PayWord`
-/// escrow) from `DRGPOOL2`. `channel_pda` is the escrow address. The spend proof's statement is
+/// escrow) from `DRGPOOL4`. `channel_pda` is the escrow address. The spend proof's statement is
 /// `pool_root`, `nullifier` and [`Self::spend_binding`], which covers every field here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolOpenClaim {
@@ -584,10 +550,32 @@ pub fn check_spend_receipt(
     returning_program: &[u8; 32],
     receipt: &[u8],
 ) -> Result<(), AnonPoolError> {
-    check_zk_receipt(
+    check_spend_receipt_min_tier(
+        gate,
+        claim,
+        program_id,
+        ZK_RECEIPT_TIER,
+        returning_program,
+        receipt,
+    )
+    .map(|_| ())
+}
+
+/// Accept `receipt` for `claim` under `gate` enforcing `actual_tier >= min_tier` (`1` = `Everyday80`,
+/// `2` = `Standard128`), so `Standard128` receipts are accepted wherever `Everyday80` suffices.
+pub fn check_spend_receipt_min_tier(
+    gate: &PoolSpendGate,
+    claim: &PoolOpenClaim,
+    program_id: &[u8; 32],
+    min_tier: u8,
+    returning_program: &[u8; 32],
+    receipt: &[u8],
+) -> Result<u8, AnonPoolError> {
+    check_zk_receipt_min_tier(
         &gate.verifier_program,
         &gate.spend_vk_digest,
         &claim.spend_statements_root(program_id),
+        min_tier,
         returning_program,
         receipt,
     )
@@ -595,7 +583,7 @@ pub fn check_spend_receipt(
 
 /// Accept `receipt`, the return data `returning_program` set after a verifier finalize, as a
 /// well-formed receipt from `verifier_program` for a proof under `vk_digest` of one statement
-/// at the verifier's tier with statements root `statements_root`.
+/// at tier `>= Everyday80` (`Everyday80` or `Standard128`) with statements root `statements_root`.
 pub fn check_zk_receipt(
     verifier_program: &[u8; 32],
     vk_digest: &[u8; 32],
@@ -603,6 +591,29 @@ pub fn check_zk_receipt(
     returning_program: &[u8; 32],
     receipt: &[u8],
 ) -> Result<(), AnonPoolError> {
+    check_zk_receipt_min_tier(
+        verifier_program,
+        vk_digest,
+        statements_root,
+        ZK_RECEIPT_TIER,
+        returning_program,
+        receipt,
+    )
+    .map(|_| ())
+}
+
+/// Accept `receipt`, the return data `returning_program` set after a verifier finalize, as a
+/// well-formed `PQVERF02` receipt from `verifier_program` for a proof under `vk_digest` of one
+/// statement with `statements_root`, enforcing `actual_tier >= min_tier` (`1` = `Everyday80`,
+/// `2` = `Standard128`) and rejecting any downgrade with [`AnonPoolError::SpendReceiptTierDowngrade`].
+pub fn check_zk_receipt_min_tier(
+    verifier_program: &[u8; 32],
+    vk_digest: &[u8; 32],
+    statements_root: &[u8; 32],
+    min_tier: u8,
+    returning_program: &[u8; 32],
+    receipt: &[u8],
+) -> Result<u8, AnonPoolError> {
     if !ct_eq_32(returning_program, verifier_program)
         || receipt.len() != ZK_RECEIPT_BYTES
         || receipt[..8] != ZK_RECEIPT_MAGIC
@@ -613,16 +624,21 @@ pub fn check_zk_receipt(
     if !ct_eq_32(arr32(receipt, 8), vk_digest) {
         return Err(AnonPoolError::SpendReceiptVkMismatch);
     }
-    if receipt[72..74] != 1u16.to_le_bytes()
-        || receipt[74] != ZK_RECEIPT_TIER
-        || !ct_eq_32(arr32(receipt, 40), statements_root)
-    {
+    if receipt[72..74] != 1u16.to_le_bytes() || !ct_eq_32(arr32(receipt, 40), statements_root) {
         return Err(AnonPoolError::SpendReceiptStatementMismatch);
     }
-    Ok(())
+    let actual_tier = receipt[74];
+    let valid_tier = |t: u8| t == ZK_RECEIPT_TIER || t == ZK_RECEIPT_TIER_STANDARD128;
+    if !valid_tier(actual_tier) || !valid_tier(min_tier) {
+        return Err(AnonPoolError::SpendReceiptStatementMismatch);
+    }
+    if actual_tier < min_tier {
+        return Err(AnonPoolError::SpendReceiptTierDowngrade);
+    }
+    Ok(actual_tier)
 }
 
-/// Byte offsets of the packed `DRGPOOL2` account ([`AnonPoolState`]).
+/// Byte offsets of the packed `DRGPOOL4` 4-ary `TurboSHAKE256` account ([`AnonPoolState`]).
 /// Ring slots and fill counts derive purely from `NEXT_LEAF_INDEX`.
 pub mod pool_off {
     pub const DISC: usize = 0; // 8
@@ -634,98 +650,23 @@ pub mod pool_off {
     pub const DEPTH: usize = 144; // 1
     pub const BUMP: usize = 145; // 1
     pub const NEXT_LEAF_INDEX: usize = 146; // 4
-    pub const FRONTIER: usize = 150; // ANON_POOL_DEPTH * 32
-    pub const RECENT_ROOTS: usize = FRONTIER + super::ANON_POOL_DEPTH * 32; // RECENT_ROOTS_CAP * 32
-    pub const CHECKPOINT_ROOTS: usize = RECENT_ROOTS + super::RECENT_ROOTS_CAP * 32; // CHECKPOINT_ROOTS_CAP * 32
-    /// A 4-ary pool's frontier is `POOL_QUAD_DEPTH * 3 * 32` bytes at `FRONTIER`; its fast ring
-    /// starts here and ends at `CHECKPOINT_ROOTS`.
-    pub const QUAD_RECENT_ROOTS: usize = FRONTIER + super::POOL_QUAD_DEPTH * 96;
+    /// 4-ary frontier: `POOL_QUAD_DEPTH * 3 * 32 = 960 B`.
+    pub const FRONTIER: usize = 150;
+    /// Fast root ring: `RECENT_ROOTS_CAP * 32 = 6,848 B`.
+    pub const RECENT_ROOTS: usize = FRONTIER + super::POOL_QUAD_DEPTH * 96;
+    /// Checkpoint root ring: `CHECKPOINT_ROOTS_CAP * 32 = 2,048 B`.
+    pub const CHECKPOINT_ROOTS: usize = RECENT_ROOTS + super::RECENT_ROOTS_CAP * 32;
 }
 
-const _: () = {
-    assert!(pool_off::QUAD_RECENT_ROOTS + QUAD_RECENT_ROOTS_CAP * 32 == pool_off::CHECKPOINT_ROOTS);
-};
-
-/// The Merkle tree a pool account holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PoolTree {
-    /// Binary `sol_blake3` tree, depth `1..=ANON_POOL_DEPTH` (`DRGPOOL2`).
-    Blake3Binary,
-    /// 4-ary `TurboSHAKE256` tree, `1..=POOL_QUAD_DEPTH` levels (`DRGPOOL4`).
-    TurboShakeQuad,
-}
-
-impl PoolTree {
-    #[inline]
-    const fn disc(self) -> [u8; 8] {
-        match self {
-            Self::Blake3Binary => POOL_DISC,
-            Self::TurboShakeQuad => POOL_QUAD_DISC,
-        }
-    }
-
-    /// Largest `depth` of this kind.
-    #[inline]
-    pub const fn max_depth(self) -> usize {
-        match self {
-            Self::Blake3Binary => ANON_POOL_DEPTH,
-            Self::TurboShakeQuad => POOL_QUAD_DEPTH,
-        }
-    }
-
-    /// Leaves of a tree of this kind with `depth` levels.
-    #[inline]
-    pub const fn capacity(self, depth: u8) -> u32 {
-        match self {
-            Self::Blake3Binary => 1u32 << depth,
-            Self::TurboShakeQuad => 1u32 << (2 * depth),
-        }
-    }
-
-    /// Fast root-ring capacity.
-    #[inline]
-    pub const fn recent_cap(self) -> usize {
-        match self {
-            Self::Blake3Binary => RECENT_ROOTS_CAP,
-            Self::TurboShakeQuad => QUAD_RECENT_ROOTS_CAP,
-        }
-    }
-
-    #[inline]
-    const fn recent_base(self) -> usize {
-        match self {
-            Self::Blake3Binary => pool_off::RECENT_ROOTS,
-            Self::TurboShakeQuad => pool_off::QUAD_RECENT_ROOTS,
-        }
-    }
-
-    /// Root of the empty tree with `depth` levels.
-    #[inline]
-    fn empty_root(self, depth: usize) -> &'static [u8; 32] {
-        match self {
-            Self::Blake3Binary => &ANON_POOL_ZERO_HASHES[depth],
-            Self::TurboShakeQuad => &POOL_QUAD_ZERO_HASHES[depth],
-        }
-    }
-}
-
-/// Exact packed `DRGPOOL2` account size (`10,006 B`, under the `10,240 B` one `create_account` CPI
+/// Exact packed `DRGPOOL4` account size (`10,006 B`, under the `10,240 B` one `create_account` CPI
 /// may allocate).
 pub const ANON_POOL_STATE_LEN: usize = pool_off::CHECKPOINT_ROOTS + CHECKPOINT_ROOTS_CAP * 32;
 
-/// Empty-subtree roots `zeros[0..=ANON_POOL_DEPTH]` of the `sol_blake3` pool tree, evaluated at
-/// compile time so an insert spends exactly `depth` hash calls (not `2 * depth`).
-pub const ANON_POOL_ZERO_HASHES: [[u8; 32]; ANON_POOL_DEPTH + 1] = {
-    let mut zeros = [[0u8; 32]; ANON_POOL_DEPTH + 1];
-    let mut lvl = 1;
-    while lvl <= ANON_POOL_DEPTH {
-        zeros[lvl] = blake3_compress_pair(&zeros[lvl - 1], &zeros[lvl - 1]);
-        lvl += 1;
-    }
-    zeros
+const _: () = {
+    assert!(ANON_POOL_STATE_LEN == 10_006);
 };
 
-/// Creation parameters of a `DRGPOOL2` pool.
+/// Creation parameters of a `DRGPOOL4` pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnonPoolParams {
     pub pool_id: [u8; 32],
@@ -738,12 +679,12 @@ pub struct AnonPoolParams {
     /// The `qsag` program that owns `qsag_vault`, the only program whose spend funds a deposit
     /// (all-zero exactly when `qsag_vault` is).
     pub qsag_program: [u8; 32],
-    /// Tree depth `D` in `1..=ANON_POOL_DEPTH` (default `20`, fast `10`).
+    /// 4-ary tree depth `D` in `1..=POOL_QUAD_DEPTH` (`10` => `4^10 = 1,048,576` leaves).
     pub depth: u8,
     pub bump: u8,
 }
 
-/// Compact header snapshot of an on-chain `DRGPOOL2` [`AnonPoolState`] (`150 B`, safe on SBF stack).
+/// Compact header snapshot of an on-chain `DRGPOOL4` [`AnonPoolState`] (`150 B`, safe on SBF stack).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnonPoolHeader {
     pub pool_id: [u8; 32],
@@ -754,24 +695,22 @@ pub struct AnonPoolHeader {
     pub depth: u8,
     pub bump: u8,
     pub next_leaf_index: u32,
-    pub tree: PoolTree,
 }
 
 impl AnonPoolHeader {
     #[inline]
     pub const fn capacity(&self) -> u32 {
-        self.tree.capacity(self.depth)
+        1u32 << (2 * self.depth)
     }
 
-    /// Filled fast-ring slots: the empty root and every root since, up to the ring's capacity.
+    /// Filled fast-ring slots: the empty root and every root since, up to [`RECENT_ROOTS_CAP`].
     #[inline]
     pub const fn root_count(&self) -> usize {
         let n = self.next_leaf_index as usize + 1;
-        let cap = self.tree.recent_cap();
-        if n < cap {
+        if n < RECENT_ROOTS_CAP {
             n
         } else {
-            cap
+            RECENT_ROOTS_CAP
         }
     }
 
@@ -787,12 +726,12 @@ impl AnonPoolHeader {
     }
 }
 
-/// Zero-copy view of an on-chain `DRGPOOL2` incremental `sol_blake3` Merkle pool account
-/// (`10,006 B`): header, `D`-level left-sibling frontier, `224`-entry fast root ring, and
+/// Zero-copy view of an on-chain `DRGPOOL4` incremental 4-ary `TurboSHAKE256` Merkle pool account
+/// (`10,006 B`): header, `D`-level 3-sibling frontier, `214`-entry fast root ring, and
 /// `64`-entry checkpoint root ring (every `64`th deposit, `4,096`-deposit eviction resistance).
 ///
 /// Ring positions and fill counts are derived purely from `next_leaf_index`. Every accessor reads
-/// the account bytes in place, so SBF handlers never copy the `9.97 KB` account onto their `4 KiB`
+/// the account bytes in place, so SBF handlers never copy the `10,006 B` account onto their `4 KiB`
 /// stack frame. `D` is `&[u8]` for reads, `&mut [u8]` for inserts, and `Box<[u8]>` on host
 /// coordinators.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -806,20 +745,10 @@ fn arr32(b: &[u8], at: usize) -> &[u8; 32] {
 }
 
 impl<D: AsRef<[u8]>> AnonPoolState<D> {
-    /// The tree kind, read from the discriminator.
-    #[inline]
-    pub fn tree(&self) -> PoolTree {
-        if self.bytes()[pool_off::DISC..pool_off::DISC + 8] == POOL_QUAD_DISC {
-            PoolTree::TurboShakeQuad
-        } else {
-            PoolTree::Blake3Binary
-        }
-    }
-
     /// Fast-ring slot of the root after `n` deposits.
     #[inline]
-    fn root_slot(&self, n: u32) -> usize {
-        n as usize % self.tree().recent_cap()
+    const fn root_slot(n: u32) -> usize {
+        n as usize % RECENT_ROOTS_CAP
     }
 
     /// Checkpoint-ring slot of checkpoint `j >= 1`.
@@ -828,30 +757,22 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         (j as usize - 1) % CHECKPOINT_ROOTS_CAP
     }
 
-    /// Validate the header of a packed `DRGPOOL2` buffer and wrap it (no copy, `O(1)` CU).
+    /// Validate the header of a packed `DRGPOOL4` buffer and wrap it (no copy, `O(1)` CU).
     ///
-    /// Refuses wrong length/discriminator, zero `pool_id`, depth outside the tree kind's range,
-    /// zero denomination, and `next_leaf_index` above the capacity. Deliberately skips the `O(LEN)` zero scan of
-    /// unwritten ring slots to save SBF CU; off-chain callers requiring canonical zero-fill
-    /// verification can use [`Self::load_strict`].
+    /// Refuses wrong length/discriminator (including legacy `DRGPOOL2`), zero `pool_id`, depth
+    /// outside `1..=POOL_QUAD_DEPTH`, zero denomination, and `next_leaf_index` above capacity.
+    /// Deliberately skips the `O(LEN)` zero scan of unwritten ring slots to save SBF CU; off-chain
+    /// callers requiring canonical zero-fill verification can use [`Self::load_strict`].
     pub fn load(data: D) -> Option<Self> {
         let b = data.as_ref();
-        if b.len() != ANON_POOL_STATE_LEN {
+        if b.len() != ANON_POOL_STATE_LEN || b[pool_off::DISC..pool_off::DISC + 8] != POOL_DISC {
             return None;
         }
-        let disc = &b[pool_off::DISC..pool_off::DISC + 8];
-        let tree = if *disc == POOL_DISC {
-            PoolTree::Blake3Binary
-        } else if *disc == POOL_QUAD_DISC {
-            PoolTree::TurboShakeQuad
-        } else {
-            return None;
-        };
         if is_zero_32(arr32(b, pool_off::POOL_ID)) {
             return None;
         }
         let depth = b[pool_off::DEPTH];
-        if depth == 0 || usize::from(depth) > tree.max_depth() {
+        if depth == 0 || usize::from(depth) > POOL_QUAD_DEPTH {
             return None;
         }
         let s = Self { data };
@@ -865,7 +786,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
     /// is zero (one canonical encoding per pool state).
     pub fn load_strict(data: D) -> Option<Self> {
         let s = Self::load(data)?;
-        for i in s.root_count()..s.tree().recent_cap() {
+        for i in s.root_count()..RECENT_ROOTS_CAP {
             if !is_zero_32(s.recent_root_at(i)) {
                 return None;
             }
@@ -883,7 +804,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         self.data.as_ref()
     }
 
-    /// Underlying packed `DRGPOOL2` account bytes (`ANON_POOL_STATE_LEN = 10,006 B`).
+    /// Underlying packed `DRGPOOL4` account bytes (`ANON_POOL_STATE_LEN = 10,006 B`).
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.data.as_ref()
@@ -929,7 +850,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         self.bytes()[pool_off::BUMP]
     }
 
-    /// Next leaf index to insert (`0..=2^depth`), equal to the number of deposits.
+    /// Next leaf index to insert (`0..=4^depth`), equal to the number of deposits.
     #[inline]
     pub fn next_leaf_index(&self) -> u32 {
         let b = self.bytes();
@@ -952,25 +873,23 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
             depth: self.depth(),
             bump: self.bump(),
             next_leaf_index: self.next_leaf_index(),
-            tree: self.tree(),
         }
     }
 
-    /// Maximum leaf capacity (`2^depth`, or `4^depth` for a 4-ary pool).
+    /// Maximum leaf capacity (`4^depth`).
     #[inline]
     pub fn capacity(&self) -> u32 {
-        self.tree().capacity(self.depth())
+        1u32 << (2 * self.depth())
     }
 
-    /// Filled fast-ring slots (at most the ring's capacity), derived from `next_leaf_index`.
+    /// Filled fast-ring slots (at most [`RECENT_ROOTS_CAP`]), derived from `next_leaf_index`.
     #[inline]
     pub fn root_count(&self) -> usize {
         let n = self.next_leaf_index() as usize + 1;
-        let cap = self.tree().recent_cap();
-        if n < cap {
+        if n < RECENT_ROOTS_CAP {
             n
         } else {
-            cap
+            RECENT_ROOTS_CAP
         }
     }
 
@@ -987,7 +906,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
 
     #[inline]
     fn recent_root_at(&self, slot: usize) -> &[u8; 32] {
-        arr32(self.bytes(), self.tree().recent_base() + slot * 32)
+        arr32(self.bytes(), pool_off::RECENT_ROOTS + slot * 32)
     }
 
     #[inline]
@@ -1008,7 +927,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
     /// Most recently committed Merkle root.
     #[inline]
     pub fn current_root(&self) -> [u8; 32] {
-        *self.recent_root_at(self.root_slot(self.next_leaf_index()))
+        *self.recent_root_at(Self::root_slot(self.next_leaf_index()))
     }
 
     /// Deposit count (`j * CHECKPOINT_INTERVAL`) of the newest checkpoint whose tree contains
@@ -1056,15 +975,14 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         }
         let next = self.next_leaf_index() as usize;
         let fast_count = self.root_count();
-        let cap = self.tree().recent_cap();
-        let mut idx = next % cap;
+        let mut idx = next % RECENT_ROOTS_CAP;
         let mut rem = fast_count;
         while rem > 0 {
             if Self::eq_root_words(self.recent_root_at(idx), r0, r1, r2, r3) {
                 return true;
             }
             idx = if idx == 0 {
-                cap - 1
+                RECENT_ROOTS_CAP - 1
             } else {
                 idx.wrapping_sub(1)
             };
@@ -1086,7 +1004,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         false
     }
 
-    /// Check all `DRGPOOL2` pool rules for opening a channel from the pool:
+    /// Check all `DRGPOOL4` pool rules for opening a channel from the pool:
     /// * `claim.pool_id == pool_id` (non-zero) and `claim.depth == depth`;
     /// * `claim.ticket_nonce == spend_ticket_nonce(pool_id)` (a re-delegation proof can never
     ///   open a new funded channel from the pool);
@@ -1135,23 +1053,14 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
 }
 
 impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
-    /// Initialize an empty binary `DRGPOOL2` pool in place over a freshly created (zeroed)
-    /// `ANON_POOL_STATE_LEN`-byte account buffer; refuses a wrong length or a buffer that already
-    /// carries a discriminator.
-    pub fn init(data: D, p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
-        Self::init_tree(data, p, PoolTree::Blake3Binary)
-    }
-
-    /// [`Self::init`] for a 4-ary `DRGPOOL4` pool (`p.depth` levels, `1..=POOL_QUAD_DEPTH`).
-    pub fn init_quad(data: D, p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
-        Self::init_tree(data, p, PoolTree::TurboShakeQuad)
-    }
-
-    fn init_tree(mut data: D, p: &AnonPoolParams, tree: PoolTree) -> Result<Self, AnonPoolError> {
+    /// Initialize an empty 4-ary `TurboSHAKE256` `DRGPOOL4` pool in place over a freshly created
+    /// (zeroed) `ANON_POOL_STATE_LEN`-byte account buffer (`p.depth` in `1..=POOL_QUAD_DEPTH`);
+    /// refuses a wrong length or a buffer that already carries a discriminator.
+    pub fn init(mut data: D, p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
         if is_zero_32(&p.pool_id) {
             return Err(AnonPoolError::ZeroPoolId);
         }
-        if p.depth == 0 || usize::from(p.depth) > tree.max_depth() {
+        if p.depth == 0 || usize::from(p.depth) > POOL_QUAD_DEPTH {
             return Err(AnonPoolError::InvalidDepth);
         }
         if p.denomination == 0 {
@@ -1165,7 +1074,7 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
             return Err(AnonPoolError::AlreadyInitialized);
         }
         b.fill(0);
-        b[pool_off::DISC..pool_off::DISC + 8].copy_from_slice(&tree.disc());
+        b[pool_off::DISC..pool_off::DISC + 8].copy_from_slice(&POOL_DISC);
         b[pool_off::POOL_ID..pool_off::POOL_ID + 32].copy_from_slice(&p.pool_id);
         b[pool_off::PAYMENT_MINT..pool_off::PAYMENT_MINT + 32].copy_from_slice(&p.payment_mint);
         b[pool_off::DENOMINATION..pool_off::DENOMINATION + 8]
@@ -1174,15 +1083,15 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
         b[pool_off::QSAG_PROGRAM..pool_off::QSAG_PROGRAM + 32].copy_from_slice(&p.qsag_program);
         b[pool_off::DEPTH] = p.depth;
         b[pool_off::BUMP] = p.bump;
-        let r = tree.recent_base();
-        b[r..r + 32].copy_from_slice(tree.empty_root(usize::from(p.depth)));
+        b[pool_off::RECENT_ROOTS..pool_off::RECENT_ROOTS + 32]
+            .copy_from_slice(&POOL_QUAD_ZERO_HASHES[usize::from(p.depth)]);
         Ok(Self { data })
     }
 
     /// Record `root` as the root after `n` deposits: the leaf count, the fast ring, and the
     /// checkpoint ring after every [`CHECKPOINT_INTERVAL`]-th deposit.
     fn commit_root(&mut self, n: u32, root: &[u8; 32]) {
-        let r = self.tree().recent_base() + self.root_slot(n) * 32;
+        let r = pool_off::RECENT_ROOTS + Self::root_slot(n) * 32;
         let b = self.data.as_mut();
         b[pool_off::NEXT_LEAF_INDEX..pool_off::NEXT_LEAF_INDEX + 4]
             .copy_from_slice(&n.to_le_bytes());
@@ -1194,13 +1103,10 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
         }
     }
 
-    /// Insert one non-zero note leaf ([`crate::pool_spend::pool_note`]) into a 4-ary pool's
+    /// Insert one non-zero note leaf ([`crate::pool_spend::pool_note`]) into the 4-ary `DRGPOOL4`
     /// frontier in place, record the new root in both rings, and return `(leaf_index, new_root)`.
     /// One `TurboSHAKE256` permutation per level.
-    pub fn insert_leaf_quad(&mut self, leaf: [u8; 32]) -> Result<(u32, [u8; 32]), AnonPoolError> {
-        if self.tree() != PoolTree::TurboShakeQuad {
-            return Err(AnonPoolError::TreeKindMismatch);
-        }
+    pub fn insert_leaf(&mut self, leaf: [u8; 32]) -> Result<(u32, [u8; 32]), AnonPoolError> {
         if is_zero_32(&leaf) {
             return Err(AnonPoolError::ZeroLeaf);
         }
@@ -1230,69 +1136,15 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
         self.commit_root(idx + 1, &cur);
         Ok((idx, cur))
     }
-
-    /// Insert one non-zero `id_leaf = BLAKE3_KEYED(IDLEAF, pk_hash || nk)` into the incremental
-    /// frontier in place, record the new root in the fast ring (and in the checkpoint ring after
-    /// every [`CHECKPOINT_INTERVAL`]-th deposit), and return `(leaf_index, new_root)`.
-    ///
-    /// `hash_pair` must be bit-identical to [`blake3_compress_pair`] (on SBF: `sol_blake3`); the
-    /// empty-subtree roots come from [`ANON_POOL_ZERO_HASHES`].
-    pub fn insert_leaf_with(
-        &mut self,
-        id_leaf: [u8; 32],
-        hash_pair: Blake3PairFn,
-    ) -> Result<(u32, [u8; 32]), AnonPoolError> {
-        if self.tree() != PoolTree::Blake3Binary {
-            return Err(AnonPoolError::TreeKindMismatch);
-        }
-        if is_zero_32(&id_leaf) {
-            return Err(AnonPoolError::ZeroLeaf);
-        }
-        let idx = self.next_leaf_index();
-        if idx >= self.capacity() {
-            return Err(AnonPoolError::PoolFull);
-        }
-        let depth = usize::from(self.depth());
-        let b = self.data.as_mut();
-        let mut cur = id_leaf;
-        let mut pos = idx;
-        for lvl in 0..depth {
-            let f = pool_off::FRONTIER + lvl * 32;
-            if (pos & 1) == 0 {
-                b[f..f + 32].copy_from_slice(&cur);
-                cur = hash_pair(&cur, &ANON_POOL_ZERO_HASHES[lvl]);
-            } else {
-                cur = hash_pair(arr32(b, f), &cur);
-            }
-            pos >>= 1;
-        }
-        self.commit_root(idx + 1, &cur);
-        Ok((idx, cur))
-    }
-
-    /// Host convenience insertion: [`blake3_compress_pair`] for a binary pool,
-    /// [`Self::insert_leaf_quad`] for a 4-ary one.
-    pub fn insert_leaf(&mut self, id_leaf: [u8; 32]) -> Result<(u32, [u8; 32]), AnonPoolError> {
-        match self.tree() {
-            PoolTree::Blake3Binary => self.insert_leaf_with(id_leaf, blake3_compress_pair),
-            PoolTree::TurboShakeQuad => self.insert_leaf_quad(id_leaf),
-        }
-    }
 }
 
 #[cfg(feature = "alloc")]
 impl AnonPoolState<Box<[u8]>> {
     /// Allocate a zero-initialized `ANON_POOL_STATE_LEN`-byte buffer on the heap and initialize a
-    /// `DRGPOOL2` pool in place without ever placing the `9.97 KB` account on the stack.
+    /// 4-ary `TurboSHAKE256` `DRGPOOL4` pool in place without ever placing `10,006 B` on the stack.
     pub fn new_boxed(p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
         let buf = alloc::vec![0u8; ANON_POOL_STATE_LEN].into_boxed_slice();
         Self::init(buf, p)
-    }
-
-    /// [`Self::new_boxed`] for a 4-ary `DRGPOOL4` pool.
-    pub fn new_boxed_quad(p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
-        let buf = alloc::vec![0u8; ANON_POOL_STATE_LEN].into_boxed_slice();
-        Self::init_quad(buf, p)
     }
 }
 
@@ -1637,28 +1489,6 @@ impl OpenAnonPoolTabArgs {
     }
 }
 
-/// Verify a `sol_blake3` Merkle inclusion path (`dir == false` means `cur` is left child).
-pub fn verify_merkle_inclusion_with(
-    id_leaf: &[u8; 32],
-    sibs: &[[u8; 32]],
-    dirs: &[bool],
-    expected_root: &[u8; 32],
-    hash_pair: Blake3PairFn,
-) -> bool {
-    if sibs.len() != dirs.len() {
-        return false;
-    }
-    let mut cur = *id_leaf;
-    for (sib, &dir) in sibs.iter().zip(dirs.iter()) {
-        cur = if dir {
-            hash_pair(sib, &cur)
-        } else {
-            hash_pair(&cur, sib)
-        };
-    }
-    ct_eq_32(&cur, expected_root)
-}
-
 // ---------------------------------------------------------------------------
 // `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` Pool Funding Helpers (`#![no_std]`)
 // ---------------------------------------------------------------------------
@@ -1889,163 +1719,12 @@ pub fn decode_qsag_spend_atomic_1tx<'a>(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Off-chain / Host Sparse `D = 20` Merkle Witness Builder (`feature = "alloc"`)
-// ---------------------------------------------------------------------------
-
-/// Sparse `O(D)` `sol_blake3` Merkle tree mirror matching [`AnonPoolState`] root-for-root and
-/// generating exact `(merkle_sibs, merkle_dirs)` witnesses for `panzk-passkey` `DRGDEL02` proofs
-/// without allocating `2^D` empty nodes.
-#[cfg(feature = "alloc")]
-#[derive(Clone, Debug)]
-pub struct SparseAnonPoolTree {
-    depth: usize,
-    next_leaf_index: u32,
-    zeros: [[u8; 32]; ANON_POOL_DEPTH + 1],
-    /// Stored non-default nodes keyed by `(level, index)` where `level = 0` is the leaf row.
-    nodes: BTreeMap<(usize, u32), [u8; 32]>,
-    hash_pair: Blake3PairFn,
-}
-
-#[cfg(feature = "alloc")]
-impl SparseAnonPoolTree {
-    pub fn new(depth: usize) -> Result<Self, AnonPoolError> {
-        if depth == 0 || depth > ANON_POOL_DEPTH {
-            return Err(AnonPoolError::InvalidDepth);
-        }
-        Ok(Self {
-            depth,
-            next_leaf_index: 0,
-            zeros: ANON_POOL_ZERO_HASHES,
-            nodes: BTreeMap::new(),
-            hash_pair: blake3_compress_pair,
-        })
-    }
-
-    pub fn new_with(depth: usize, hash_pair: Blake3PairFn) -> Result<Self, AnonPoolError> {
-        if depth == 0 || depth > ANON_POOL_DEPTH {
-            return Err(AnonPoolError::InvalidDepth);
-        }
-        Ok(Self {
-            depth,
-            next_leaf_index: 0,
-            zeros: compute_zero_hashes(hash_pair),
-            nodes: BTreeMap::new(),
-            hash_pair,
-        })
-    }
-
-    pub fn depth(&self) -> usize {
-        self.depth
-    }
-
-    pub fn len(&self) -> u32 {
-        self.next_leaf_index
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.next_leaf_index == 0
-    }
-
-    fn node(&self, level: usize, index: u32) -> [u8; 32] {
-        self.nodes
-            .get(&(level, index))
-            .copied()
-            .unwrap_or(self.zeros[level])
-    }
-
-    pub fn root(&self) -> [u8; 32] {
-        self.node(self.depth, 0)
-    }
-
-    /// Insert one non-zero `id_leaf`, returning `(leaf_index, new_root)`.
-    pub fn insert(&mut self, id_leaf: [u8; 32]) -> Result<(u32, [u8; 32]), AnonPoolError> {
-        if is_zero_32(&id_leaf) {
-            return Err(AnonPoolError::ZeroLeaf);
-        }
-        if self.next_leaf_index >= (1u32 << self.depth) {
-            return Err(AnonPoolError::PoolFull);
-        }
-        let idx = self.next_leaf_index;
-        self.next_leaf_index += 1;
-        let mut cur = id_leaf;
-        let mut pos = idx;
-        self.nodes.insert((0, pos), cur);
-        for lvl in 0..self.depth {
-            let sib_pos = pos ^ 1;
-            let sib = self.node(lvl, sib_pos);
-            cur = if (pos & 1) == 0 {
-                (self.hash_pair)(&cur, &sib)
-            } else {
-                (self.hash_pair)(&sib, &cur)
-            };
-            pos >>= 1;
-            self.nodes.insert((lvl + 1, pos), cur);
-        }
-        Ok((idx, cur))
-    }
-
-    /// Produce `(merkle_sibs, merkle_dirs)` proving membership of leaf `index` under `self.root()`.
-    pub fn opening(&self, index: u32) -> Option<(Vec<[u8; 32]>, Vec<bool>)> {
-        if index >= self.next_leaf_index {
-            return None;
-        }
-        let mut sibs = Vec::with_capacity(self.depth);
-        let mut dirs = Vec::with_capacity(self.depth);
-        let mut pos = index;
-        for lvl in 0..self.depth {
-            sibs.push(self.node(lvl, pos ^ 1));
-            dirs.push((pos & 1) == 1);
-            pos >>= 1;
-        }
-        Some((sibs, dirs))
-    }
-
-    fn node_at_prefix(&self, prefix_len: u32, level: usize, index: u32) -> [u8; 32] {
-        let p = u64::from(prefix_len);
-        let start = u64::from(index) << level;
-        if start >= p {
-            return self.zeros[level];
-        }
-        let end = (u64::from(index) + 1) << level;
-        if end <= p {
-            return self.node(level, index);
-        }
-        let left = self.node_at_prefix(prefix_len, level - 1, index * 2);
-        let right = self.node_at_prefix(prefix_len, level - 1, index * 2 + 1);
-        (self.hash_pair)(&left, &right)
-    }
-
-    /// Produce `(merkle_sibs, merkle_dirs, root)` proving membership of `index` against the
-    /// historical prefix tree containing exactly the first `prefix_len` leaves (`index < prefix_len
-    /// <= self.len()`). Because leaves are append-only, this needs at most `depth` hash calls and
-    /// zero extra stored snapshots — enabling provers to open against
-    /// [`AnonPoolState::checkpoint_root_covering`] even after later deposits have occurred.
-    pub fn opening_at(
-        &self,
-        index: u32,
-        prefix_len: u32,
-    ) -> Option<(Vec<[u8; 32]>, Vec<bool>, [u8; 32])> {
-        if prefix_len > self.next_leaf_index || index >= prefix_len {
-            return None;
-        }
-        let mut sibs = Vec::with_capacity(self.depth);
-        let mut dirs = Vec::with_capacity(self.depth);
-        let mut pos = index;
-        for lvl in 0..self.depth {
-            sibs.push(self.node_at_prefix(prefix_len, lvl, pos ^ 1));
-            dirs.push((pos & 1) == 1);
-            pos >>= 1;
-        }
-        let root = self.node_at_prefix(prefix_len, self.depth, 0);
-        Some((sibs, dirs, root))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pool_spend::{pool_note, quad_path_root, SparseQuadPoolTree};
     use alloc::vec;
+    use alloc::vec::Vec;
 
     const GATE: PoolSpendGate =
         PoolSpendGate { verifier_program: [0xD5; 32], spend_vk_digest: [0x7C; 32] };
@@ -2062,20 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn blake3_compress_pair_matches_official_blake3_crate() {
-        for i in 0u8..32 {
-            let left = [i.wrapping_mul(13).wrapping_add(1); 32];
-            let right = [i.wrapping_mul(29).wrapping_add(7); 32];
-            let mut cat = [0u8; 64];
-            cat[..32].copy_from_slice(&left);
-            cat[32..].copy_from_slice(&right);
-            let want = *blake3::hash(&cat).as_bytes();
-            assert_eq!(blake3_compress_pair(&left, &right), want);
-        }
-    }
-
-    #[test]
-    fn incremental_pool_matches_sparse_tree_and_enforces_recent_root_ring_buffer() {
+    fn incremental_drgpool4_matches_sparse_quad_tree_and_enforces_recent_root_ring_buffer() {
         let params = AnonPoolParams {
             pool_id: [0x11; 32],
             payment_mint: [0x00; 32],
@@ -2087,7 +1753,7 @@ mod tests {
         };
         let mut acct = vec![0u8; ANON_POOL_STATE_LEN];
         let mut pool = AnonPoolState::init(&mut acct[..], &params).unwrap();
-        let mut tree = SparseAnonPoolTree::new(ANON_POOL_DEPTH).unwrap();
+        let mut tree = SparseQuadPoolTree::new(ANON_POOL_DEPTH).unwrap();
         assert_eq!(pool.current_root(), tree.root());
         let empty_root = pool.current_root();
         assert!(pool.is_known_root(&empty_root));
@@ -2107,24 +1773,19 @@ mod tests {
             assert_eq!(pool.current_root(), root_p);
             roots.push(root_p);
 
-            // Verify opening of leaf 0 and leaf i against current root.
+            // Verify 4-ary opening of leaf 0 and leaf i against current root.
             for check_idx in [0u32, i] {
                 let mut check_leaf = [0u8; 32];
                 check_leaf[..4].copy_from_slice(&(check_idx + 1).to_le_bytes());
                 check_leaf[31] = 0xA5;
-                let (sibs, dirs) = tree.opening(check_idx).unwrap();
-                assert!(verify_merkle_inclusion_with(
-                    &check_leaf,
-                    &sibs,
-                    &dirs,
-                    &root_p,
-                    blake3_compress_pair
-                ));
+                let (path, opened_root) = tree.opening(check_idx).unwrap();
+                assert_eq!(opened_root, root_p);
+                assert_eq!(quad_path_root(&check_leaf, &path), root_p);
             }
         }
 
-        // The fast ring holds exactly the last `RECENT_ROOTS_CAP` roots (`roots[n]` = after `n`
-        // deposits); the only older roots still known are the checkpoints after 64 and 128.
+        // The fast ring holds exactly the last `RECENT_ROOTS_CAP` roots (`214`); older roots
+        // survive only if they fall on a `CHECKPOINT_INTERVAL` (`64`) boundary.
         assert_eq!(pool.root_count(), RECENT_ROOTS_CAP);
         assert_eq!(
             pool.checkpoint_count(),
@@ -2140,18 +1801,24 @@ mod tests {
             );
         }
 
-        // Exact 10,006 B layout (< 10,240 B one-CPI PDA allocation), re-init refusal, and strict encoding checks.
+        // Exact 10,006 B layout (< 10,240 B one-CPI PDA allocation), legacy `DRGPOOL2` rejection,
+        // re-init refusal, and strict zero-fill canonical encoding checks.
         assert_eq!(ANON_POOL_STATE_LEN, 10_006);
         assert!(ANON_POOL_STATE_LEN < 10_240);
         assert_eq!(
             AnonPoolState::init(&mut acct.clone()[..], &params).err(),
             Some(AnonPoolError::AlreadyInitialized)
         );
+        let mut legacy_drgpool2 = acct.clone();
+        legacy_drgpool2[..8].copy_from_slice(b"DRGPOOL2");
+        assert!(
+            AnonPoolState::load(&legacy_drgpool2[..]).is_none(),
+            "legacy binary DRGPOOL2 account must be rejected fail-closed"
+        );
         let mut bad_idx = acct.clone();
         bad_idx[pool_off::NEXT_LEAF_INDEX..pool_off::NEXT_LEAF_INDEX + 4]
-            .copy_from_slice(&((1u32 << ANON_POOL_DEPTH) + 1).to_le_bytes());
+            .copy_from_slice(&((1u32 << (2 * ANON_POOL_DEPTH)) + 1).to_le_bytes());
         assert!(AnonPoolState::load(&bad_idx[..]).is_none());
-        // A ring slot not yet written must be zero under `load_strict` (one canonical encoding per state).
         let mut dirty_slot = acct.clone();
         dirty_slot[ANON_POOL_STATE_LEN - 1] = 1;
         assert!(AnonPoolState::load_strict(&dirty_slot[..]).is_none());
@@ -2164,7 +1831,6 @@ mod tests {
         assert_eq!(pool.next_leaf_index(), RECENT_ROOTS_CAP as u32 + 6);
         assert_eq!(pool.qsag_vault(), &params.qsag_vault);
         assert_eq!(pool.qsag_program(), &params.qsag_program);
-        // A funding vault with no pinned program, or the reverse, is not a pool.
         for (qsag_vault, qsag_program) in [([0x22; 32], [0u8; 32]), ([0u8; 32], [0x2B; 32])] {
             assert_eq!(
                 AnonPoolState::new_boxed(&AnonPoolParams { qsag_vault, qsag_program, ..params }).err(),
@@ -2187,7 +1853,7 @@ mod tests {
         let claim = PoolOpenClaim {
             pool_id: *pool.pool_id(),
             depth: pool.depth(),
-            pool_root: roots[roots.len() - 10], // concurrent-deposit older root still in ring buffer!
+            pool_root: roots[roots.len() - 10],
             ticket_nonce: spend_ticket_nonce(pool.pool_id()),
             nullifier: [0x99; 32],
             chan_nym: [0x88; 32],
@@ -2207,7 +1873,6 @@ mod tests {
             pool.verify_open_claim(&PoolOpenClaim { pool_id: [0x99; 32], ..claim }, false),
             Err(AnonPoolError::PoolIdMismatch)
         );
-        // A redelegation ticket_nonce MUST NOT open a new funded channel!
         assert_eq!(
             pool.verify_open_claim(&PoolOpenClaim { ticket_nonce: redel, ..claim }, false),
             Err(AnonPoolError::InvalidSpendTicketNonce)
@@ -2221,7 +1886,6 @@ mod tests {
             Err(AnonPoolError::UnknownRoot)
         );
 
-        // Nullifier record pack/unpack & pool-scoped PDA seeds `[b"poolnull", pool_id, nullifier]`.
         let rec = PoolNullifierRecord {
             pool_id: *pool.pool_id(),
             nullifier: claim.nullifier,
@@ -2374,43 +2038,7 @@ mod tests {
     }
 
     #[test]
-    fn const_zero_hashes_match_blake3_and_insert_costs_depth_hashes() {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        assert_eq!(ANON_POOL_ZERO_HASHES, compute_zero_hashes(blake3_compress_pair));
-        assert_eq!(ANON_POOL_ZERO_HASHES[1], *blake3::hash(&[0u8; 64]).as_bytes());
-
-        static CALLS: AtomicUsize = AtomicUsize::new(0);
-        fn counting_pair(l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-            blake3_compress_pair(l, r)
-        }
-        let mut acct = vec![0u8; ANON_POOL_STATE_LEN];
-        let mut pool = AnonPoolState::init(
-            &mut acct[..],
-            &AnonPoolParams {
-                pool_id: [0x31; 32],
-                payment_mint: [0u8; 32],
-                denomination: 1,
-                qsag_vault: [0x32; 32],
-                qsag_program: [0x2B; 32],
-                depth: ANON_POOL_DEPTH as u8,
-                bump: 255,
-            },
-        )
-        .unwrap();
-        let mut tree = SparseAnonPoolTree::new(ANON_POOL_DEPTH).unwrap();
-        for i in 0..5u8 {
-            CALLS.store(0, Ordering::Relaxed);
-            let leaf = [i + 1; 32];
-            let (_, root) = pool.insert_leaf_with(leaf, counting_pair).unwrap();
-            // One `sol_blake3` per level: the empty-subtree roots are compile-time constants.
-            assert_eq!(CALLS.load(Ordering::Relaxed), ANON_POOL_DEPTH);
-            assert_eq!(root, tree.insert(leaf).unwrap().1);
-        }
-    }
-
-    #[test]
-    fn qsag_ev80_1tx_spend_funds_drgpool2_and_latches_belt_state() {
+    fn qsag_ev80_1tx_spend_funds_drgpool4_and_latches_belt_state() {
         use qsag_core::belt_latch::{
             BELT_LATCH_MAX_STATE_BYTES, BELT_LATCH_MIN_STATE_BYTES, BeltLatchFixedState,
         };
@@ -2560,7 +2188,7 @@ mod tests {
             denomination: denom,
             qsag_vault,
             qsag_program: [0x2B; 32],
-            depth: ANON_POOL_FAST_DEPTH as u8,
+            depth: ANON_POOL_DEPTH as u8,
             bump: 251,
         };
 
@@ -2585,9 +2213,7 @@ mod tests {
             leaf[..4].copy_from_slice(&(i + 1).to_le_bytes());
             leaf[31] = 0x5C;
             let (idx_b, root_b) = boxed_pool.insert_leaf(leaf).unwrap();
-            let (idx_s, root_s) = slice_pool
-                .insert_leaf_with(leaf, blake3_compress_pair)
-                .unwrap();
+            let (idx_s, root_s) = slice_pool.insert_leaf(leaf).unwrap();
             assert_eq!(idx_b, idx_s);
             assert_eq!(root_b, root_s);
             roots.push(root_s);
@@ -2595,12 +2221,12 @@ mod tests {
         assert_eq!(slice_pool.as_bytes(), boxed_pool.as_bytes());
         let hdr = slice_pool.header();
         assert_eq!(hdr.pool_id, pool_id);
-        assert_eq!(hdr.depth, ANON_POOL_FAST_DEPTH as u8);
+        assert_eq!(hdr.depth, ANON_POOL_DEPTH as u8);
         assert_eq!(hdr.next_leaf_index, RECENT_ROOTS_CAP as u32 + 12);
 
         let claim = PoolOpenClaim {
             pool_id,
-            depth: ANON_POOL_FAST_DEPTH as u8,
+            depth: ANON_POOL_DEPTH as u8,
             pool_root: roots[roots.len() - 5],
             ticket_nonce: spend_ticket_nonce(&pool_id),
             nullifier: [0xA1; 32],
@@ -2617,7 +2243,7 @@ mod tests {
         assert_eq!(
             ro_pool.verify_open_claim(
                 &PoolOpenClaim {
-                    depth: ANON_POOL_FAST_DEPTH as u8 - 1,
+                    depth: ANON_POOL_DEPTH as u8 - 1,
                     ..claim
                 },
                 false,
@@ -2686,7 +2312,7 @@ mod tests {
         let mut boxed = AnonPoolState::new_boxed(&params).unwrap();
         let mut raw = vec![0u8; ANON_POOL_STATE_LEN];
         let mut slice = AnonPoolState::init(&mut raw[..], &params).unwrap();
-        let mut tree = SparseAnonPoolTree::new(ANON_POOL_DEPTH).unwrap();
+        let mut tree = SparseQuadPoolTree::new(ANON_POOL_DEPTH).unwrap();
 
         let make_leaf = |n_1based: u32| -> [u8; 32] {
             let mut l = [0u8; 32];
@@ -2696,13 +2322,13 @@ mod tests {
         };
         let insert = |boxed: &mut AnonPoolState<Box<[u8]>>,
                           slice: &mut AnonPoolState<&mut [u8]>,
-                          tree: &mut SparseAnonPoolTree|
+                          tree: &mut SparseQuadPoolTree|
          -> u32 {
             let l = make_leaf(boxed.next_leaf_index() + 1);
             let got = boxed.insert_leaf(l).unwrap();
-            assert_eq!(slice.insert_leaf_with(l, blake3_compress_pair), Ok(got));
+            assert_eq!(slice.insert_leaf(l), Ok(got));
             if tree.len() < 300 {
-                assert_eq!(tree.insert(l), Ok(got));
+                assert_eq!(tree.insert(l), Some(got));
             }
             got.0
         };
@@ -2736,22 +2362,16 @@ mod tests {
                 "evicted after {} deposits",
                 boxed.next_leaf_index() - flood_start
             );
-            // Spot-check SparseAnonPoolTree::opening_at against newest checkpoint even mid-flood
+            // Spot-check SparseQuadPoolTree::opening_at against newest checkpoint even mid-flood
             // when `next_leaf_index` is NOT a checkpoint boundary (e.g. 65, 130, 197, 250).
             let n = boxed.next_leaf_index();
             if matches!(n, 65 | 130 | 197 | 250) {
                 let ckpt_n = boxed.checkpoint_deposit_count_covering(honest).unwrap();
                 let ckpt_root = boxed.checkpoint_root_covering(honest).unwrap();
                 assert_ne!(ckpt_root, boxed.current_root());
-                let (sibs, dirs, root) = tree.opening_at(honest, ckpt_n).unwrap();
+                let (path, root) = tree.opening_at(honest, ckpt_n).unwrap();
                 assert_eq!(root, ckpt_root);
-                assert!(verify_merkle_inclusion_with(
-                    &honest_leaf,
-                    &sibs,
-                    &dirs,
-                    &ckpt_root,
-                    blake3_compress_pair
-                ));
+                assert_eq!(quad_path_root(&honest_leaf, &path), ckpt_root);
             }
         }
         assert!(slice.is_known_root(&named));
@@ -2886,12 +2506,42 @@ mod tests {
             check(&GATE.verifier_program, &bad),
             Err(AnonPoolError::SpendReceiptStatementMismatch)
         );
-        let mut bad = good;
-        bad[74] = 2;
+        // Stronger Standard128 (`tier == 2`) receipt MUST be accepted wherever Everyday80 suffices!
+        let mut s128_good = good;
+        s128_good[74] = ZK_RECEIPT_TIER_STANDARD128;
+        assert_eq!(check(&GATE.verifier_program, &s128_good), Ok(()));
         assert_eq!(
-            check(&GATE.verifier_program, &bad),
-            Err(AnonPoolError::SpendReceiptStatementMismatch)
+            check_spend_receipt_min_tier(
+                &GATE,
+                &claim,
+                &program,
+                ZK_RECEIPT_TIER_STANDARD128,
+                &GATE.verifier_program,
+                &s128_good,
+            ),
+            Ok(ZK_RECEIPT_TIER_STANDARD128)
         );
+        // Downgrade (`tier == 1` when `Standard128` required) rejected with SpendReceiptTierDowngrade.
+        assert_eq!(
+            check_spend_receipt_min_tier(
+                &GATE,
+                &claim,
+                &program,
+                ZK_RECEIPT_TIER_STANDARD128,
+                &GATE.verifier_program,
+                &good,
+            ),
+            Err(AnonPoolError::SpendReceiptTierDowngrade)
+        );
+        // Unknown tiers (0 or 3) rejected.
+        for bad_tier in [0u8, 3u8] {
+            let mut bad = good;
+            bad[74] = bad_tier;
+            assert_eq!(
+                check(&GATE.verifier_program, &bad),
+                Err(AnonPoolError::SpendReceiptStatementMismatch)
+            );
+        }
     }
 
     #[test]
@@ -2939,8 +2589,6 @@ mod tests {
 
     #[test]
     fn quad_pool_matches_sparse_quad_tree_and_keeps_both_root_rings() {
-        use crate::pool_spend::{pool_note, quad_path_root, SparseQuadPoolTree};
-
         let params = AnonPoolParams {
             pool_id: [0x51; 32],
             payment_mint: [0; 32],
@@ -2950,45 +2598,36 @@ mod tests {
             depth: POOL_QUAD_DEPTH as u8,
             bump: 254,
         };
-        // Depth is bounded per tree kind.
         assert_eq!(
-            AnonPoolState::new_boxed_quad(&AnonPoolParams { depth: 11, ..params }).unwrap_err(),
+            AnonPoolState::new_boxed(&AnonPoolParams { depth: 11, ..params }).unwrap_err(),
             AnonPoolError::InvalidDepth
         );
-        let mut pool = AnonPoolState::new_boxed_quad(&params).unwrap();
-        assert_eq!(pool.tree(), PoolTree::TurboShakeQuad);
+        let mut pool = AnonPoolState::new_boxed(&params).unwrap();
         assert_eq!(pool.capacity(), 1 << 20);
         assert_eq!(pool.current_root(), POOL_QUAD_ZERO_HASHES[POOL_QUAD_DEPTH]);
         assert!(AnonPoolState::load_strict(pool.as_bytes()).is_some());
-        // A binary insert is refused on a 4-ary pool, and the reverse.
-        assert_eq!(
-            pool.insert_leaf_with([1; 32], blake3_compress_pair).unwrap_err(),
-            AnonPoolError::TreeKindMismatch
-        );
-        let mut binary = AnonPoolState::new_boxed(&AnonPoolParams { depth: 20, ..params }).unwrap();
-        assert_eq!(binary.insert_leaf_quad([1; 32]).unwrap_err(), AnonPoolError::TreeKindMismatch);
-        assert_eq!(pool.insert_leaf_quad([0; 32]).unwrap_err(), AnonPoolError::ZeroLeaf);
+        assert_eq!(pool.insert_leaf([0; 32]).unwrap_err(), AnonPoolError::ZeroLeaf);
 
         let mut tree = SparseQuadPoolTree::new(POOL_QUAD_DEPTH).unwrap();
-        let total = QUAD_RECENT_ROOTS_CAP as u32 + 40;
+        let total = RECENT_ROOTS_CAP as u32 + 40;
         let mut roots = alloc::vec![pool.current_root()];
         let mut leaves = alloc::vec![];
         for i in 0..total {
             let note = pool_note(&[i as u8; 32], &[(i >> 8) as u8 ^ 0x77; 32]);
-            let (idx, root) = pool.insert_leaf_quad(note.leaf).unwrap();
+            let (idx, root) = pool.insert_leaf(note.leaf).unwrap();
             assert_eq!((idx, root), tree.insert(note.leaf).unwrap());
             assert_eq!(pool.current_root(), root);
             roots.push(root);
             leaves.push(note.leaf);
         }
         assert_eq!(pool.next_leaf_index(), total);
-        assert_eq!(pool.root_count(), QUAD_RECENT_ROOTS_CAP);
-        assert_eq!(pool.header().root_count(), QUAD_RECENT_ROOTS_CAP);
+        assert_eq!(pool.root_count(), RECENT_ROOTS_CAP);
+        assert_eq!(pool.header().root_count(), RECENT_ROOTS_CAP);
         assert!(AnonPoolState::load_strict(pool.as_bytes()).is_some());
 
-        // The fast ring holds the last `QUAD_RECENT_ROOTS_CAP` roots; checkpoints outlive it.
+        // The fast ring holds the last `RECENT_ROOTS_CAP` (`214`) roots; checkpoints outlive it.
         for (n, root) in roots.iter().enumerate() {
-            let in_fast = n + QUAD_RECENT_ROOTS_CAP >= roots.len();
+            let in_fast = n + RECENT_ROOTS_CAP >= roots.len();
             let is_ckpt = n > 0 && n % CHECKPOINT_INTERVAL as usize == 0;
             assert_eq!(pool.is_known_root(root), in_fast || is_ckpt, "root after {n} deposits");
         }

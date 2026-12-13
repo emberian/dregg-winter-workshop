@@ -236,14 +236,14 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
         let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
         let (rows, wires, row_vars, seg_vars) = sys.spine_geometry();
 
-        // Verify expected ZK-Ligero bucket geometry:
-        // D=10 stays in 2^18 rows / 2^19 seg (`16r x 1024c`); D=20 fits in 2^19 rows / 2^20 seg (`32r x 1024c`).
+        // Verify expected `run_hidden` + `Uniform` segment geometry (zero `b = 1` blinding half):
+        // D=10 stays in 2^18 rows / 2^18 seg; D=20 fits in 2^19 rows / 2^19 seg.
         if depth == FAST_POOL_DEPTH {
             assert_eq!(row_vars, 18, "D=10 compact assertion must fit in row_vars=18");
-            assert_eq!(seg_vars, 19, "D=10 compact assertion must fit in seg_vars=19");
+            assert_eq!(seg_vars, 18, "D=10 compact assertion must fit in seg_vars=18");
         } else if depth == DEFAULT_POOL_DEPTH {
             assert_eq!(row_vars, 19, "D=20 compact assertion must fit in row_vars=19");
-            assert_eq!(seg_vars, 20, "D=20 compact assertion must fit in seg_vars=20");
+            assert_eq!(seg_vars, 19, "D=20 compact assertion must fit in seg_vars=19");
         }
 
         for profile in [PasskeyProfile::Everyday80, PasskeyProfile::Standard128] {
@@ -494,7 +494,7 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
         sz_c.total_bytes as f64 / 1024.0
     );
     assert_eq!(crv, 19);
-    assert_eq!(csv, 20);
+    assert_eq!(csv, 19);
 }
 
 #[test]

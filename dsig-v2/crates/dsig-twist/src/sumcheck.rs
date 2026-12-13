@@ -5,13 +5,16 @@
 //! Round messages are the engine's: a polynomial of degree at most `deg` travels as its values
 //! at the nodes `0, 2, 3, ..., deg`, the value at node 1 being `claim - s(0)`.
 
-use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+#[cfg(test)]
+use dsig_binfield::BinTranscript;
+use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::sumcheck;
 
 pub(crate) type E = BinExt;
 
 /// Absorb a round message, draw the round challenge, and return it with the next claim.
 /// `None` if the message is empty.
+#[cfg(test)]
 pub(crate) fn round_step(t: &mut BinTranscript, label: &[u8], msg: &[E], claim: E) -> Option<(E, E)> {
     let (next, r) = sumcheck::verifier_round(t, label, claim, msg, msg.len())?;
     Some((r, next))

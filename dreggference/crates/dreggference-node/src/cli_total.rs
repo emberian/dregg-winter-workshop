@@ -238,6 +238,10 @@ struct BonsaiInferCliOpts {
     verify_fp32: bool,
     /// `Some`: decode in the bit-exact whole-token mode and print per-token commitments.
     verifiable_token: Option<VerifiableTokenMode>,
+    /// Proof mode (`--prove=stapled` attaches Four-Russians ternary sumcheck + 1-uniform VRF proofs).
+    prove_mode: crate::verifiable_math::ProveMode,
+    /// Use acyclic `8x4` BSGS subring Module-EpochPIR (`InProcessBsgsStreamReinsPireBackend`).
+    bsgs: bool,
     mldsa44_pin: Option<MldsaPinSource>,
     barrier_multi: bool,
     dsketch: Option<PathBuf>,
@@ -373,6 +377,8 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut in_process_dev = false;
     let mut verify_fp32 = false;
     let mut verifiable_token = false;
+    let mut prove_mode = crate::verifiable_math::ProveMode::None;
+    let mut bsgs = false;
     let mut mldsa44_pin: Option<MldsaPinSource> = None;
     let mut barrier_multi = true;
     let mut tab_session: Option<PathBuf> = None;
@@ -388,7 +394,15 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut blind_tunnel: Option<BlindTunnelCliOpts> = None;
 
     while let Some(f) = args.next() {
+        if let Some(val) = f.strip_prefix("--prove=") {
+            prove_mode = crate::verifiable_math::ProveMode::parse(val)?;
+            continue;
+        }
         match f.as_str() {
+            "--prove" => {
+                prove_mode = crate::verifiable_math::ProveMode::parse(&args.value(&f)?)?;
+            }
+            "--bsgs" => bsgs = true,
             "--gguf" => gguf = Some(PathBuf::from(args.value(&f)?)),
             "--tokens" => tokens_opt = Some(parse_token_csv(&args.value(&f)?)?),
             "--max-new" => max_new = args.parsed(&f)?,
@@ -692,6 +706,8 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
         mtp_tokens,
         verify_fp32,
         verifiable_token: verifiable_token.then_some(VerifiableTokenMode::ChunkBuf),
+        prove_mode,
+        bsgs,
         mldsa44_pin,
         barrier_multi,
         dsketch,
@@ -776,6 +792,121 @@ fn run_generation<B: BonsaiProjectionBackend>(
         },
         Some(res.conveyor_stats),
         Vec::new(),
+    ))
+}
+
+/// Run multi-step `--prove=stapled` generation, pre-committing all `PTQ1_0` model weights
+/// independently BEFORE inference and verifying EVERY generated token's `DRGSTPL1` proof bundle
+/// (zero fallback to unproven `run_generation`).
+fn run_stapled_generation<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    inner: B,
+    prompt: &[u32],
+    max_new: usize,
+    run_cfg: &BonsaiRunConfig,
+    label: &str,
+) -> Result<(BonsaiGenerationResult, B), (String, B)> {
+    let all_weights = model.worker_weights(false, true);
+    let (shared_cache, expected_model_commit, expected_proj_count) =
+        match crate::bonsai_engine::precommit_stapled_model_weights(&all_weights) {
+            Ok(v) => v,
+            Err(e) => return Err((e.to_string(), inner)),
+        };
+    // The local verifier replays the whole pass from the same weights it committed itself.
+    let committed = crate::bonsai_engine::StapledReplayModel::from_precommitted(
+        model,
+        &shared_cache,
+        expected_model_commit,
+        expected_proj_count,
+    );
+    let mut stapled = crate::bonsai_engine::StapledBonsaiBackend::with_shared_cache(
+        inner,
+        model.config.name.clone(),
+        run_cfg.act_bits,
+        None,
+        shared_cache,
+        expected_model_commit,
+    );
+    let prompt_digest = crate::verifiable_math::stapled_prompt_digest_for_tokens(prompt);
+    let mut replay =
+        match crate::bonsai_engine::StapledReplayVerifier::new(&committed, run_cfg, prompt, prompt_digest) {
+            Ok(r) => r,
+            Err(e) => return Err((e.to_string(), stapled.inner)),
+        };
+    let mut chain = crate::verifiable_math::StapledStepChain::new(prompt_digest);
+    let mut st = crate::bonsai_engine::BonsaiModelState::new_for_model(
+        model,
+        run_cfg.chunk_buf_config(),
+    );
+    let total_steps = max_new.max(1);
+    let mut generated_tokens = Vec::with_capacity(total_steps);
+    let mut final_logits = Vec::new();
+    let mut steps = Vec::with_capacity(total_steps);
+    let mut total_bundle_bytes = 0usize;
+
+    for step in 0..total_steps {
+        let step_tokens: Vec<u32> = if step == 0 {
+            prompt.to_vec()
+        } else {
+            vec![*generated_tokens.last().unwrap()]
+        };
+        let client_nonce =
+            dark_pouw::xof::SeedSource::OsEntropy.draw(b"dreggference/cli/stapled-client");
+        let server_nonce =
+            dark_pouw::xof::SeedSource::OsEntropy.draw(b"dreggference/cli/stapled-server");
+        let server_commit =
+            bonsai_model::four_russians_sumcheck::VrfServerCommitment::commit(&server_nonce);
+        let t0 = std::time::Instant::now();
+        let pass = match crate::bonsai_engine::run_stapled_bonsai_pass(
+            model,
+            &mut stapled,
+            &mut st,
+            &step_tokens,
+            &chain,
+            65_536,
+            client_nonce,
+            server_commit,
+            server_nonce,
+            step as u64,
+            None,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err((e.to_string(), stapled.inner)),
+        };
+        if let Err(e) =
+            replay.verify_next_step(&pass.bundle, client_nonce, server_commit, step as u64, 65_536)
+        {
+            return Err((
+                format!("stapled DRGSTPL1 whole-pass replay failed at step {step}: {e}"),
+                stapled.inner,
+            ));
+        }
+        chain.advance(step as u64, pass.bundle.selected_token);
+        total_bundle_bytes = total_bundle_bytes.saturating_add(pass.bundle.to_bytes().len());
+        generated_tokens.push(pass.bundle.selected_token);
+        final_logits = pass.logits;
+        steps.push(BonsaiStepReport {
+            rows: step_tokens.len(),
+            emitted: 1,
+            wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            stats_after: stapled.stats(),
+        });
+    }
+    println!(
+        "prove=stapled ({label}) OK, whole-pass replay verified | steps={total_steps} projections_per_step={expected_proj_count} total_bundle_bytes={total_bundle_bytes}B",
+    );
+    let text = model.decode_tokens_lossy(&generated_tokens);
+    let stats = stapled.stats();
+    Ok((
+        BonsaiGenerationResult {
+            prompt_tokens: prompt.to_vec(),
+            generated_tokens,
+            final_logits,
+            text,
+            stats,
+            steps,
+        },
+        stapled.inner,
     ))
 }
 
@@ -1083,7 +1214,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
 
     let mut failover_summary: Option<(u64, usize, u64, u64)> = None;
     let mut conveyor_stats: Option<MtpConveyorStats> = None;
-    let token_proofs: Vec<VerifiableTokenProof>;
+    let mut token_proofs: Vec<VerifiableTokenProof> = Vec::new();
     let mut packed_summary: Option<String> = None;
     let blind_tunnel = opts.blind_tunnel.clone();
     let conf = match opts.mode {
@@ -1445,44 +1576,123 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 }
                 None => None,
             };
-            let mut backend = InProcessStreamReinsPireBackend::new(opts.run_cfg.clone());
-            let evidence_out = if let Some((dcfg, ev_out)) = dispute_cfg {
-                let dev_worker_sk = SigningKey::from_bytes(&[0xD5; 32]);
-                backend.enable_dispute_recording(dcfg, dev_worker_sk);
-                ev_out
-            } else {
-                None
-            };
-            let trunk = model.worker_weights(true, opts.run_cfg.stream_lm_head);
-            if let Some(rec) = backend.dispute_recorder_mut() {
-                rec.register_model_weights(&trunk);
-            }
-            backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
-            match run_generation(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm, None, opts.verifiable_token) {
-                Ok((res, _, proofs)) => {
+            if opts.bsgs {
+                let mut bsgs_backend =
+                    crate::bonsai_engine::InProcessBsgsStreamReinsPireBackend::new(opts.run_cfg.clone())
+                        .map_err(|e| e.to_string())?;
+                if let Some((dcfg, _)) = dispute_cfg {
+                    let dev_worker_sk = SigningKey::from_bytes(&[0xD5; 32]);
+                    bsgs_backend = bsgs_backend.with_dispute_recording(dcfg, dev_worker_sk);
+                }
+                let stream_lm_head = opts.run_cfg.stream_lm_head
+                    || opts.prove_mode == crate::verifiable_math::ProveMode::Stapled;
+                let trunk = model.worker_weights(true, stream_lm_head);
+                for &w in &trunk {
+                    bsgs_backend.prepare_weight(w).map_err(|e| e.to_string())?;
+                }
+                if opts.prove_mode == crate::verifiable_math::ProveMode::Stapled {
+                    let (res, _bsgs_inner) = run_stapled_generation(
+                        &model,
+                        bsgs_backend,
+                        &prompt,
+                        opts.max_new,
+                        &opts.run_cfg,
+                        "bsgs",
+                    )
+                    .map_err(|(e, _)| e)?;
+                    res
+                } else {
+                    let (res, _, proofs) = run_generation(
+                        &model,
+                        &mut bsgs_backend,
+                        &prompt,
+                        opts.max_new,
+                        &opts.run_cfg,
+                        false,
+                        local_lm,
+                        None,
+                        opts.verifiable_token,
+                    )
+                    .map_err(|e| e.to_string())?;
                     token_proofs = proofs;
                     res
                 }
-                Err(err) => {
-                    if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.dispute_recorder()) {
-                        if !rec.pending_disputes().is_empty() {
-                            export_pending_dispute_evidence(path, rec.pending_disputes())?;
+            } else {
+                let mut backend = InProcessStreamReinsPireBackend::new(opts.run_cfg.clone());
+                let evidence_out = if let Some((dcfg, ev_out)) = dispute_cfg {
+                    let dev_worker_sk = SigningKey::from_bytes(&[0xD5; 32]);
+                    backend.enable_dispute_recording(dcfg, dev_worker_sk);
+                    ev_out
+                } else {
+                    None
+                };
+                let stream_lm_head = opts.run_cfg.stream_lm_head
+                    || opts.prove_mode == crate::verifiable_math::ProveMode::Stapled;
+                let trunk = model.worker_weights(true, stream_lm_head);
+                if let Some(rec) = backend.dispute_recorder_mut() {
+                    rec.register_model_weights(&trunk);
+                }
+                backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
+                if opts.prove_mode == crate::verifiable_math::ProveMode::Stapled {
+                    match run_stapled_generation(
+                        &model,
+                        backend,
+                        &prompt,
+                        opts.max_new,
+                        &opts.run_cfg,
+                        "stream",
+                    ) {
+                        Ok((res, _inner)) => res,
+                        Err((err, mut inner)) => {
+                            if let (Some(path), Some(rec)) = (evidence_out.as_deref(), inner.dispute_recorder()) {
+                                if !rec.pending_disputes().is_empty() {
+                                    export_pending_dispute_evidence(path, rec.pending_disputes())?;
+                                }
+                            }
+                            if let Some(d) = &opts.dispute {
+                                if let Some(drive) = &d.drive {
+                                    drive_pending_disputes_on_chain(
+                                        rpc_url,
+                                        program_id,
+                                        drive,
+                                        d.min_slot,
+                                        IN_PROCESS_DISPUTE_MAX_SLOT_SKEW,
+                                        &mut inner,
+                                        &trunk,
+                                    )?;
+                                }
+                            }
+                            return Err(err);
                         }
                     }
-                    if let Some(d) = &opts.dispute {
-                        if let Some(drive) = &d.drive {
-                            drive_pending_disputes_on_chain(
-                                rpc_url,
-                                program_id,
-                                drive,
-                                d.min_slot,
-                                IN_PROCESS_DISPUTE_MAX_SLOT_SKEW,
-                                &mut backend,
-                                &trunk,
-                            )?;
+                } else {
+                    match run_generation(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm, None, opts.verifiable_token) {
+                        Ok((res, _, proofs)) => {
+                            token_proofs = proofs;
+                            res
+                        }
+                        Err(err) => {
+                            if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.dispute_recorder()) {
+                                if !rec.pending_disputes().is_empty() {
+                                    export_pending_dispute_evidence(path, rec.pending_disputes())?;
+                                }
+                            }
+                            if let Some(d) = &opts.dispute {
+                                if let Some(drive) = &d.drive {
+                                    drive_pending_disputes_on_chain(
+                                        rpc_url,
+                                        program_id,
+                                        drive,
+                                        d.min_slot,
+                                        IN_PROCESS_DISPUTE_MAX_SLOT_SKEW,
+                                        &mut backend,
+                                        &trunk,
+                                    )?;
+                                }
+                            }
+                            return Err(err.to_string());
                         }
                     }
-                    return Err(err.to_string());
                 }
             }
         }
@@ -1653,6 +1863,35 @@ mod tests {
 
         let err = bonsai_reference(flags(&["--gguf", "m.gguf", "--verifiable-token"])).unwrap_err();
         assert!(err.contains("bonsai-infer mode"), "{err}");
+
+        // `--prove=stapled`, `--prove stapled`, and `--bsgs` parse cleanly; invalid `--prove` fails.
+        let stapled_eq = parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--in-process-dev",
+            "--prove=stapled",
+            "--bsgs",
+        ]))
+        .unwrap();
+        assert_eq!(stapled_eq.prove_mode, crate::verifiable_math::ProveMode::Stapled);
+        assert!(stapled_eq.bsgs);
+        let stapled_sp = parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--in-process-dev",
+            "--prove",
+            "stapled",
+        ]))
+        .unwrap();
+        assert_eq!(stapled_sp.prove_mode, crate::verifiable_math::ProveMode::Stapled);
+        assert!(!stapled_sp.bsgs);
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--in-process-dev",
+            "--prove=invalid-mode",
+        ]))
+        .is_err());
     }
 
     #[test]

@@ -35,13 +35,16 @@
 //!   degree-2 column sumcheck, emitting one [`Claim`] per active port and `0` claims for inactive
 //!   ports.
 
-use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
+use dsig_binfield::ext::pair_products_c02;
+use dsig_binfield::poly::{WordBitMap, eq_at_index, eq_eval, eq_table, fold, transpose64};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
+use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
+use dsig_field::sumcheck::encode_round_evals;
 
+use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, Val};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 
@@ -221,7 +224,7 @@ impl ChannelPort {
         Ok(())
     }
 
-    fn absorb(&self, label: &[u8], t: &mut BinTranscript) {
+    fn absorb(&self, label: &[u8], t: &mut PublicHeader<'_>) {
         t.absorb_word(label, self.seg.0 as u64);
         t.absorb_count(label, self.num_rows);
         t.absorb_word(label, self.row_stride_vars as u64);
@@ -268,7 +271,7 @@ fn max_tuple_width(emit: &[ChannelPort], recv: &[ChannelPort]) -> usize {
         .unwrap_or(0)
 }
 
-/// Evaluate row tuples `(en(r), T_p(r), L_p(r))` for an active port (transparent mode).
+/// Evaluate row tuples `(en(r), T_p(r), L_p(r))` for an active port in parallel.
 fn eval_port_rows(
     port: &ChannelPort,
     seg_words: &[u64],
@@ -277,26 +280,43 @@ fn eval_port_rows(
 ) -> (Vec<bool>, Vec<BinExt>, Vec<BinExt>, BinExt) {
     let n = port.num_rows;
     let stride = port.row_stride_vars;
-    let mut ens = Vec::with_capacity(n);
-    let mut ts = Vec::with_capacity(n);
-    let mut leaves = Vec::with_capacity(n);
-    let mut prod = BinExt::ONE;
-    for r in 0..n {
-        let row_base = r << stride;
-        let en = read_bit(seg_words, row_base | port.en_bit_offset);
-        let mut t_val = BinExt::ZERO;
-        for (idx, &off) in port.word_offsets.iter().enumerate() {
-            let w = read_u64_at(seg_words, row_base | off);
-            if w != 0 {
-                t_val ^= alpha_pows[idx].mul_gf64(GF2_64(w));
+    let mut ens = vec![false; n];
+    let mut ts = vec![BinExt::ZERO; n];
+    let mut leaves = vec![BinExt::ONE; n];
+    let chunk = 512usize.min(n).max(1);
+    let mut jobs: Vec<(&mut [bool], &mut [BinExt], &mut [BinExt], BinExt)> = ens
+        .chunks_mut(chunk)
+        .zip(ts.chunks_mut(chunk))
+        .zip(leaves.chunks_mut(chunk))
+        .map(|((e, t), l)| (e, t, l, BinExt::ONE))
+        .collect();
+    par::for_each_chunk_mut(&mut jobs, 1, |off, part| {
+        for (j, (e_s, t_s, l_s, p_out)) in part.iter_mut().enumerate() {
+            let base = (off + j) * chunk;
+            let mut local_prod = BinExt::ONE;
+            for i in 0..e_s.len() {
+                let r = base + i;
+                let row_base = r << stride;
+                let en = read_bit(seg_words, row_base | port.en_bit_offset);
+                let mut t_val = BinExt::ZERO;
+                for (idx, &word_off) in port.word_offsets.iter().enumerate() {
+                    let w = read_u64_at(seg_words, row_base | word_off);
+                    if w != 0 {
+                        t_val ^= alpha_pows[idx].mul_gf64(GF2_64(w));
+                    }
+                }
+                let leaf = if en { gamma ^ t_val } else { BinExt::ONE };
+                e_s[i] = en;
+                t_s[i] = t_val;
+                l_s[i] = leaf;
+                if en {
+                    local_prod *= leaf;
+                }
             }
+            *p_out = local_prod;
         }
-        let leaf = if en { gamma ^ t_val } else { BinExt::ONE };
-        ens.push(en);
-        ts.push(t_val);
-        leaves.push(leaf);
-        prod *= leaf;
-    }
+    });
+    let prod = jobs.into_iter().fold(BinExt::ONE, |acc, (_, _, _, p)| acc * p);
     (ens, ts, leaves, prod)
 }
 
@@ -330,7 +350,7 @@ fn eval_col_weight(rho_col: &[BinExt], beta: BinExt, alpha_pows: &[BinExt], port
     acc
 }
 
-/// Degree-3 sumcheck oracle for `sum_x e[x] * a[x] * b[x]`.
+/// Parallel 0-clmul-node degree-3 sumcheck oracle for `sum_x e[x] * a[x] * b[x]`.
 struct BilinearOracle {
     e: Vec<BinExt>,
     a: Vec<BinExt>,
@@ -338,23 +358,39 @@ struct BilinearOracle {
 }
 
 impl BilinearOracle {
-    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        debug_assert_eq!(degree, 3);
-        let x2 = BinExt::domain_node(2);
-        let x3 = BinExt::domain_node(3);
+    fn round_evals(&self) -> [BinExt; 4] {
         let half = self.e.len() / 2;
-        let (mut s0, mut s1, mut s2, mut s3) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-        for k in 0..half {
-            let (e0, e1) = (self.e[2 * k], self.e[2 * k + 1]);
-            let (a0, a1) = (self.a[2 * k], self.a[2 * k + 1]);
-            let (b0, b1) = (self.b[2 * k], self.b[2 * k + 1]);
-            s0 ^= e0 * a0 * b0;
-            s1 ^= e1 * a1 * b1;
-            let (de, da, db) = (e0 ^ e1, a0 ^ a1, b0 ^ b1);
-            s2 ^= (e0 ^ (x2 * de)) * (a0 ^ (x2 * da)) * (b0 ^ (x2 * db));
-            s3 ^= (e0 ^ (x3 * de)) * (a0 ^ (x3 * da)) * (b0 ^ (x3 * db));
-        }
-        vec![s0, s1, s2, s3]
+        par::fold_range(
+            half,
+            512,
+            || [BinExt::ZERO; 4],
+            |mut acc, k| {
+                let (a0, a1) = (self.a[2 * k], self.a[2 * k + 1]);
+                if a0 == BinExt::ZERO && a1 == BinExt::ZERO {
+                    return acc;
+                }
+                let (e0, e1) = (self.e[2 * k], self.e[2 * k + 1]);
+                if e0 == BinExt::ZERO && e1 == BinExt::ZERO {
+                    return acc;
+                }
+                let (b0, b1) = (self.b[2 * k], self.b[2 * k + 1]);
+                let p0 = a0 * b0;
+                let p1 = a1 * b1;
+                let pd = (a0 ^ a1) * (b0 ^ b1);
+                let dp = p0 ^ p1;
+                let p2 = p0 ^ dp.mul_node(2) ^ pd.mul_node(6);
+                let p3 = p2 ^ dp;
+                let de = e0 ^ e1;
+                let e2 = e0 ^ de.mul_node(2);
+                let e3 = e2 ^ de;
+                acc[0] ^= e0 * p0;
+                acc[1] ^= e1 * p1;
+                acc[2] ^= e2 * p2;
+                acc[3] ^= e3 * p3;
+                acc
+            },
+            |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2], x[3] ^ y[3]],
+        )
     }
 
     fn bind(&mut self, r: BinExt) {
@@ -364,16 +400,11 @@ impl BilinearOracle {
     }
 }
 
-#[inline]
-fn quad_next_claim(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
-    c0 ^ (r * ((claim ^ c2) ^ (c2 * r)))
-}
-
-fn prove_quad(
+fn prove_quad_tx(
     mut w: Vec<BinExt>,
     mut m: Vec<BinExt>,
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
     let size = w.len();
     debug_assert!(size.is_power_of_two() && m.len() == size);
@@ -381,11 +412,10 @@ fn prove_quad(
     let mut rounds = Vec::with_capacity(vars);
     let mut point = Vec::with_capacity(vars);
     for _ in 0..vars {
-        let [c0, c2] = BinExt::pair_products_c02(&w, &m);
-        let msg = [c0, c2];
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
+        let msg = pair_products_c02(&w, &m);
+        let sent = tx.send_pair(label, msg);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
         point.push(r);
         w = fold(&w, r);
         m = fold(&m, r);
@@ -393,31 +423,56 @@ fn prove_quad(
     (rounds, point, m[0])
 }
 
-fn verify_quad(
-    mut claim: BinExt,
-    rounds: &[[BinExt; 2]],
-    vars: usize,
-    label: &[u8],
-    t: &mut BinTranscript,
-) -> Option<(Vec<BinExt>, BinExt)> {
-    if rounds.len() != vars {
-        return None;
-    }
-    let mut point = Vec::with_capacity(vars);
-    for &msg in rounds {
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        claim = quad_next_claim(claim, msg, r);
-        point.push(r);
-    }
-    Some((point, claim))
-}
-
 /// Fold `seg_words` across `eq_r_star` over `r in 0..num_rows` into a column vector of length
-/// `1 << row_stride_vars` using zero field multiplications (XOR accumulation on set bits).
+/// `1 << row_stride_vars` using 2.5 KiB L1-resident [`WordBitMap::eval8`] + `transpose64`.
 fn fold_rows_to_cols(port: &ChannelPort, seg_words: &[u64], eq_r_star: &[BinExt]) -> Vec<BinExt> {
     let stride = port.row_stride_vars;
     let col_size = 1usize << stride;
+    let n_rows = eq_r_star.len();
+    if stride >= 6 && n_rows >= 8 {
+        let words_per_row = col_size >> 6;
+        let batches = n_rows.div_ceil(64);
+        let row_maps: Vec<WordBitMap> = (0..batches)
+            .map(|b| {
+                let lo = b * 64;
+                let take = (n_rows - lo).min(64);
+                let mut wts = [BinExt::ZERO; 64];
+                wts[..take].copy_from_slice(&eq_r_star[lo..lo + take]);
+                WordBitMap::new(&wts)
+            })
+            .collect();
+        let mut m_col = vec![BinExt::ZERO; col_size];
+        par::for_each_aligned_chunk_mut(&mut m_col, 64, 4, |off, part| {
+            for (k, out) in part.chunks_exact_mut(64).enumerate() {
+                let w_idx = off / 64 + k;
+                for (b, map) in row_maps.iter().enumerate() {
+                    let lo = b * 64;
+                    let take = (n_rows - lo).min(64);
+                    let mut planes = [0u64; 64];
+                    let mut or_all = 0u64;
+                    for (i, dst) in planes.iter_mut().take(take).enumerate() {
+                        let w = seg_words[(lo + i) * words_per_row + w_idx];
+                        *dst = w;
+                        or_all |= w;
+                    }
+                    if or_all == 0 {
+                        continue;
+                    }
+                    transpose64(&mut planes);
+                    for c in 0..8usize {
+                        let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().unwrap();
+                        if chunk.iter().any(|&x| x != 0) {
+                            let ev = map.eval8(chunk);
+                            for i in 0..8 {
+                                out[8 * c + i] ^= ev[i];
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        return m_col;
+    }
     let mut m_col = vec![BinExt::ZERO; col_size];
     if stride >= 6 {
         let words_per_row = col_size >> 6;
@@ -543,22 +598,25 @@ fn shrink_eq_high_in_place(e: &mut Vec<BinExt>) {
     e.truncate(half);
 }
 
-/// Advance one Gruen degree-2 MLE-check round in characteristic 2.
+/// Advance one Gruen degree-2 MLE-check round in characteristic 2 over any verifier [`Val`].
 ///
 /// The claim is `claim = (1 ^ coord) * R(0) ^ coord * R(1) = r0 ^ coord * (r1 ^ r2)` for
 /// `R(X) = r0 ^ r1 * X ^ r2 * X^2`. When `coord != 0`, `msg = [r0, r2]` uniquely determines
 /// `r1 = (claim ^ r0) * coord^{-1} ^ r2`; when `coord == 0`, `msg = [r1, r2]` and `r0 = claim`.
 #[inline]
-fn verify_mle_round(claim: BinExt, coord: BinExt, msg: [BinExt; 2], r: BinExt) -> BinExt {
+fn verify_mle_round_val<V: Val>(claim: V, coord: BinExt, m0: V, m1: V, r: BinExt) -> V {
     let (r0, r1, r2) = if coord != BinExt::ZERO {
-        let [r0, r2] = msg;
-        let r1 = ((claim ^ r0) * coord.inverse()) ^ r2;
-        (r0, r1, r2)
+        let r1 = (claim + m0.clone()) * coord.inverse() + m1.clone();
+        (m0, r1, m1)
     } else {
-        let [r1, r2] = msg;
-        (claim, r1, r2)
+        (claim, m0, m1)
     };
-    r0 ^ (r * (r1 ^ (r * r2)))
+    r0 + (r1 + r2 * r) * r
+}
+
+#[inline]
+fn verify_mle_round(claim: BinExt, coord: BinExt, msg: [BinExt; 2], r: BinExt) -> BinExt {
+    verify_mle_round_val(claim, coord, msg[0], msg[1], r)
 }
 
 fn bind_ragged_gkr_header(depths: &[usize], outputs: &[BinExt], label: &[u8], t: &mut BinTranscript) -> usize {
@@ -616,7 +674,28 @@ pub fn prove_ragged_grand_product(
         }
         depths.push(leaves.len().trailing_zeros() as usize);
     }
-    let n_max = bind_ragged_gkr_header(&depths, outputs, label, t);
+    let _ = bind_ragged_gkr_header(&depths, outputs, label, t);
+    prove_ragged_grand_product_in(port_leaves, outputs, label, &mut Tx::plain(t))
+}
+
+fn prove_ragged_grand_product_in(
+    port_leaves: Vec<Vec<BinExt>>,
+    outputs: &[BinExt],
+    label: &[u8],
+    tx: &mut Tx<'_>,
+) -> Result<(RaggedGrandProductProof, Vec<(Vec<BinExt>, BinExt)>), ChannelError> {
+    let n_ports = port_leaves.len();
+    if n_ports == 0 || outputs.len() != n_ports {
+        return Err(ChannelError::PortShape);
+    }
+    let mut depths = Vec::with_capacity(n_ports);
+    for leaves in &port_leaves {
+        if leaves.is_empty() || !leaves.len().is_power_of_two() {
+            return Err(ChannelError::PortShape);
+        }
+        depths.push(leaves.len().trailing_zeros() as usize);
+    }
+    let n_max = depths.iter().copied().max().unwrap_or(0);
     if n_max == 0 {
         let claims = outputs.iter().map(|&p| (Vec::new(), p)).collect();
         return Ok((RaggedGrandProductProof { layers: Vec::new(), padded_leaf_evals: Vec::new() }, claims));
@@ -637,18 +716,20 @@ pub fn prove_ragged_grand_product(
         for _ in 1..k_u {
             let prev = tree.last().expect("prev layer");
             let half = prev.len() / 2;
-            let mut next = Vec::with_capacity(half);
-            for i in 0..half {
-                let a = prev[i];
-                let b = prev[i + half];
-                next.push(if a == BinExt::ONE {
-                    b
-                } else if b == BinExt::ONE {
-                    a
-                } else {
-                    a * b
-                });
-            }
+            let mut next = vec![BinExt::ZERO; half];
+            par::for_each_chunk_mut(&mut next, 512, |off, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let a = prev[off + i];
+                    let b = prev[off + i + half];
+                    *slot = if a == BinExt::ONE {
+                        b
+                    } else if b == BinExt::ONE {
+                        a
+                    } else {
+                        a * b
+                    };
+                }
+            });
             tree.push(next);
         }
         let top = tree.last().expect("top layer");
@@ -658,7 +739,7 @@ pub fn prove_ragged_grand_product(
     }
 
     let kappa = n_ports.next_power_of_two().trailing_zeros() as usize;
-    let mut sigma = t.challenge_exts(kappa);
+    let mut sigma = tx.draw_challenges(kappa);
     let eq_sigma_init = eq_table(&sigma);
     let mut claim = BinExt::ZERO;
     for u in 0..n_ports {
@@ -740,15 +821,21 @@ pub fn prove_ragged_grand_product(
                 let (r0, r1, r2) = match st {
                     PortLayerState::Real { q_u, e_real, a, b, .. } => {
                         let half = a.len() / 2;
-                        let (mut br0, mut be1, mut br2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-                        for k in 0..half {
-                            let e = e_real[k];
-                            let (a0, a1) = (a[k], a[k + half]);
-                            let (b0, b1) = (b[k], b[k + half]);
-                            br0 ^= e * (a0 * b0);
-                            be1 ^= e * (a1 * b1);
-                            br2 ^= e * ((a0 ^ a1) * (b0 ^ b1));
-                        }
+                        let [br0, be1, br2] = par::fold_range(
+                            half,
+                            512,
+                            || [BinExt::ZERO; 3],
+                            |mut acc, k| {
+                                let e = e_real[k];
+                                let (a0, a1) = (a[k], a[k + half]);
+                                let (b0, b1) = (b[k], b[k + half]);
+                                acc[0] ^= e * (a0 * b0);
+                                acc[1] ^= e * (a1 * b1);
+                                acc[2] ^= e * ((a0 ^ a1) * (b0 ^ b1));
+                                acc
+                            },
+                            |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2]],
+                        );
                         let br1 = br0 ^ be1 ^ br2;
                         (BinExt::ONE ^ (*q_u * (br0 ^ BinExt::ONE)), *q_u * br1, *q_u * br2)
                     }
@@ -768,10 +855,10 @@ pub fn prove_ragged_grand_product(
             }
 
             let msg = if coord != BinExt::ZERO { [total_r0, total_r2] } else { [total_r1, total_r2] };
-            t.absorb_ext(label, &msg);
-            let r = t.challenge_ext();
+            let sent = tx.send_pair(label, msg);
+            let r = tx.draw_challenge();
             claim = verify_mle_round(claim, coord, msg, r);
-            rounds.push(msg);
+            rounds.push(sent);
             rho_prime_rev.push(r);
 
             for st in &mut states {
@@ -840,10 +927,10 @@ pub fn prove_ragged_grand_product(
                 }
                 let r1 = r0 ^ eval1 ^ r2;
                 let msg = if coord != BinExt::ZERO { [r0, r2] } else { [r1, r2] };
-                t.absorb_ext(label, &msg);
-                let r = t.challenge_ext();
+                let sent = tx.send_pair(label, msg);
+                let r = tx.draw_challenge();
                 claim = verify_mle_round(claim, coord, msg, r);
-                rounds.push(msg);
+                rounds.push(sent);
                 sigma_next_rev.push(r);
                 fold_high_in_place(&mut a_sel, r);
                 fold_high_in_place(&mut b_sel, r);
@@ -854,8 +941,8 @@ pub fn prove_ragged_grand_product(
         }
 
         let children = [a_sel[0], b_sel[0]];
-        t.absorb_ext(label, &children);
-        let r_b = t.challenge_ext();
+        let sent_children = tx.send_pair(label, children);
+        let r_b = tx.draw_challenge();
         claim = children[0] ^ (r_b * (children[0] ^ children[1]));
 
         rho_prime_rev.reverse();
@@ -863,7 +950,7 @@ pub fn prove_ragged_grand_product(
         rho = rho_prime_rev;
         sigma_next_rev.reverse();
         sigma = sigma_next_rev;
-        layers.push(RaggedGpLayer { rounds, children });
+        layers.push(RaggedGpLayer { rounds, children: sent_children });
 
         if let Some((a1, b1)) = final_layer_children {
             padded_leaf_evals = a1
@@ -875,7 +962,7 @@ pub fn prove_ragged_grand_product(
     }
 
     // Claim separation and unpadding.
-    t.absorb_ext(label, &padded_leaf_evals);
+    let sent_leaves = tx.send(label, &padded_leaf_evals);
     let mut claims = Vec::with_capacity(n_ports);
     for u in 0..n_ports {
         let eta_u = n_max - depths[u];
@@ -887,21 +974,9 @@ pub fn prove_ragged_grand_product(
         claims.push((rho[eta_u..].to_vec(), alpha_u));
     }
 
-    Ok((RaggedGrandProductProof { layers, padded_leaf_evals }, claims))
+    Ok((RaggedGrandProductProof { layers, padded_leaf_evals: sent_leaves }, claims))
 }
 
-/// Verify a batched unequal-depth `OnePad_ν` grand-product GKR proof and return the unpadded
-/// nested per-port leaf claims `(rho_u, alpha_u)`.
-///
-/// # Soundness obligation on callers
-/// `proof.padded_leaf_evals` are prover-supplied evaluations at the shared GKR leaf challenge
-/// `rho`: this function checks their linear combination `sum_u eq(sigma, u) * padded_leaf_evals[u]`
-/// against the final GKR claim and strips each port's public `OnePad_ν` factor
-/// `e_u = eq(0^{n_max - k_u}, rho[..n_max - k_u])` to produce `(rho_u, alpha_u)`. Callers MUST
-/// discharge EVERY returned `(rho_u, alpha_u)` against the committed witness tables (in
-/// [`ChannelCo::verify`], this soundness obligation is discharged for every active emit and
-/// receive port by [`ChannelCo::verify_port_leaf`], which runs the per-port degree-3 row sumcheck
-/// and degree-2 column sumcheck into a committed [`Claim`]).
 #[must_use = "every returned (rho_u, alpha_u) discharges proof.padded_leaf_evals and must be verified against committed leaves"]
 pub fn verify_ragged_grand_product(
     depths: &[usize],
@@ -914,12 +989,29 @@ pub fn verify_ragged_grand_product(
     if n_ports == 0 || outputs.len() != n_ports {
         return Err(ChannelError::PortShape);
     }
-    let n_max = bind_ragged_gkr_header(depths, outputs, label, t);
+    let _ = bind_ragged_gkr_header(depths, outputs, label, t);
+    verify_ragged_grand_product_in(depths, outputs, label, proof, &mut Plain, t)
+}
+
+#[allow(clippy::type_complexity)]
+fn verify_ragged_grand_product_in<A: Algebra>(
+    depths: &[usize],
+    outputs: &[A::V],
+    label: &[u8],
+    proof: &RaggedGrandProductProof,
+    a: &mut A,
+    t: &mut BinTranscript,
+) -> Result<Vec<(Vec<BinExt>, A::V)>, ChannelError> {
+    let n_ports = depths.len();
+    if n_ports == 0 || outputs.len() != n_ports {
+        return Err(ChannelError::PortShape);
+    }
+    let n_max = depths.iter().copied().max().unwrap_or(0);
     if n_max == 0 {
         if !proof.layers.is_empty() || !proof.padded_leaf_evals.is_empty() {
             return Err(ChannelError::ProofShape);
         }
-        return Ok(outputs.iter().map(|&p| (Vec::new(), p)).collect());
+        return Ok(outputs.iter().cloned().map(|p| (Vec::new(), p)).collect());
     }
     if proof.layers.len() != n_max || proof.padded_leaf_evals.len() != n_ports {
         return Err(ChannelError::ProofShape);
@@ -928,9 +1020,9 @@ pub fn verify_ragged_grand_product(
     let kappa = n_ports.next_power_of_two().trailing_zeros() as usize;
     let mut sigma = t.challenge_exts(kappa);
     let eq_sigma_init = eq_table(&sigma);
-    let mut claim = BinExt::ZERO;
+    let mut claim = A::V::from(BinExt::ZERO);
     for u in 0..n_ports {
-        claim ^= eq_sigma_init[u] * outputs[u];
+        claim = claim + outputs[u].clone() * eq_sigma_init[u];
     }
     let mut rho: Vec<BinExt> = Vec::with_capacity(n_max);
 
@@ -942,28 +1034,26 @@ pub fn verify_ragged_grand_product(
         let mut rho_prime_rev = Vec::with_capacity(d);
         for t_idx in 0..d {
             let coord = rho[d - 1 - t_idx];
-            let msg = layer.rounds[t_idx];
-            t.absorb_ext(label, &msg);
+            let m = a.recv(t, label, &layer.rounds[t_idx]);
             let r = t.challenge_ext();
-            claim = verify_mle_round(claim, coord, msg, r);
+            claim = verify_mle_round_val(claim, coord, m[0].clone(), m[1].clone(), r);
             rho_prime_rev.push(r);
         }
         let mut sigma_next_rev = Vec::with_capacity(kappa);
         for s_idx in 0..kappa {
             let coord = sigma[kappa - 1 - s_idx];
-            let msg = layer.rounds[d + s_idx];
-            t.absorb_ext(label, &msg);
+            let m = a.recv(t, label, &layer.rounds[d + s_idx]);
             let r = t.challenge_ext();
-            claim = verify_mle_round(claim, coord, msg, r);
+            claim = verify_mle_round_val(claim, coord, m[0].clone(), m[1].clone(), r);
             sigma_next_rev.push(r);
         }
-        let [beta0, beta1] = layer.children;
-        if beta0 * beta1 != claim {
+        let ch = a.recv(t, label, &layer.children);
+        let prod = a.mul(ch[0].clone(), ch[1].clone());
+        if !a.zero(prod + claim) {
             return Err(ChannelError::Gkr);
         }
-        t.absorb_ext(label, &layer.children);
         let r_b = t.challenge_ext();
-        claim = beta0 ^ (r_b * (beta0 ^ beta1));
+        claim = ch[0].clone() + (ch[0].clone() + ch[1].clone()) * r_b;
         rho_prime_rev.reverse();
         rho_prime_rev.push(r_b);
         rho = rho_prime_rev;
@@ -971,13 +1061,13 @@ pub fn verify_ragged_grand_product(
         sigma = sigma_next_rev;
     }
 
-    t.absorb_ext(label, &proof.padded_leaf_evals);
+    let leaves = a.recv(t, label, &proof.padded_leaf_evals);
     let eq_sigma_final = eq_table(&sigma);
-    let mut interp = BinExt::ZERO;
+    let mut interp = A::V::from(BinExt::ZERO);
     for u in 0..n_ports {
-        interp ^= eq_sigma_final[u] * proof.padded_leaf_evals[u];
+        interp = interp + leaves[u].clone() * eq_sigma_final[u];
     }
-    if interp != claim {
+    if !a.zero(interp + claim) {
         return Err(ChannelError::Gkr);
     }
 
@@ -988,7 +1078,7 @@ pub fn verify_ragged_grand_product(
         if e_u == BinExt::ZERO {
             return Err(ChannelError::Gkr);
         }
-        let alpha_u = BinExt::ONE ^ ((proof.padded_leaf_evals[u] ^ BinExt::ONE) * e_u.inverse());
+        let alpha_u = A::V::from(BinExt::ONE) + (leaves[u].clone() + A::V::from(BinExt::ONE)) * e_u.inverse();
         claims.push((rho[eta_u..].to_vec(), alpha_u));
     }
     Ok(claims)
@@ -1129,7 +1219,7 @@ impl ChannelCo {
         Ok(Self { emit, recv })
     }
 
-    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, BinExt), ChannelError> {
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, BinExt), ChannelError> {
         for p in self.emit.iter().chain(self.recv.iter()) {
             p.validate_in_layout(layout)?;
         }
@@ -1141,24 +1231,24 @@ impl ChannelCo {
         for p in &self.recv {
             p.absorb(LABEL_CHANNEL, t);
         }
-        let alpha = t.challenge_ext();
-        let gamma = t.challenge_ext();
+        let alpha = t.draw_challenge();
+        let gamma = t.draw_challenge();
         let alpha_pows = alpha_powers(alpha, max_tuple_width(&self.emit, &self.recv));
         Ok((alpha_pows, gamma))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prove_port_leaf(
+    fn prove_port_leaf_in(
         port: &ChannelPort,
         table: &Bits<'_>,
         alpha_pows: &[BinExt],
         gamma: BinExt,
         ens: Vec<bool>,
         ts: Vec<BinExt>,
-        port_prod: BinExt,
+        sent_port_prod: BinExt,
         rho_r: &[BinExt],
         leaf_val: BinExt,
-        t: &mut BinTranscript,
+        tx: &mut Tx<'_>,
     ) -> Result<(ChannelPortProof, Claim), ChannelError> {
         let seg_words = table.segment(port.seg);
         let row_vars = port.row_vars();
@@ -1172,24 +1262,23 @@ impl ChannelCo {
         let mut leaf_rounds = Vec::with_capacity(row_vars);
         let mut r_star = Vec::with_capacity(row_vars);
         for _ in 0..row_vars {
-            let evals = leaf_oracle.round_evals(3);
+            let evals = leaf_oracle.round_evals();
             let msg = encode_round_evals(&evals);
-            t.absorb_ext(LABEL_LEAF_SC, &msg);
-            let r = t.challenge_ext();
-            leaf_rounds.push(msg);
+            let sent = tx.send(LABEL_LEAF_SC, &msg);
+            let r = tx.draw_challenge();
+            leaf_rounds.push(sent);
             r_star.push(r);
             leaf_oracle.bind(r);
         }
         let en_val = leaf_oracle.a[0];
         let t_val = leaf_oracle.b[0] ^ g1;
-        let leaf_finals = [en_val, t_val];
-        t.absorb_ext(LABEL_LEAF_FINALS, &leaf_finals);
+        let sent_leaf_finals = tx.send_pair(LABEL_LEAF_FINALS, [en_val, t_val]);
         debug_assert_eq!(
             eq_eval(rho_r, &r_star) * en_val * (g1 ^ t_val),
             if row_vars == 0 { leaf_val ^ BinExt::ONE } else { eq_eval(rho_r, &r_star) * en_val * (g1 ^ t_val) }
         );
 
-        let beta = t.challenge_ext();
+        let beta = tx.draw_challenge();
         let eq_r_star = eq_table(&r_star);
         let m_col = fold_rows_to_cols(port, seg_words, &eq_r_star);
         let col_size = 1usize << port.row_stride_vars;
@@ -1201,8 +1290,8 @@ impl ChannelCo {
                 w_col[off + j] ^= ba.mul_gf64(GF2_64(1u64 << j));
             }
         }
-        let (col_rounds, rho_col, seg_val) = prove_quad(w_col, m_col, LABEL_COL_SC, t);
-        t.absorb_ext(LABEL_COL_FINAL, &[seg_val]);
+        let (col_rounds, rho_col, seg_val) = prove_quad_tx(w_col, m_col, LABEL_COL_SC, tx);
+        let sent_seg_val = tx.send(LABEL_COL_FINAL, &[seg_val])[0];
 
         let seg_vars = table.layout.segment(port.seg).vars;
         let mut seg_point = Vec::with_capacity(seg_vars);
@@ -1211,39 +1300,52 @@ impl ChannelCo {
         seg_point.resize(seg_vars, BinExt::ZERO);
         let claim = (table.layout.lift(port.seg, &seg_point), seg_val);
 
-        Ok((ChannelPortProof { port_prod, leaf_rounds, leaf_finals, col_rounds, seg_val }, claim))
+        Ok((
+            ChannelPortProof {
+                port_prod: sent_port_prod,
+                leaf_rounds,
+                leaf_finals: sent_leaf_finals,
+                col_rounds,
+                seg_val: sent_seg_val,
+            },
+            claim,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn verify_port_leaf(
+    fn verify_port_leaf_in<A: Algebra>(
         port: &ChannelPort,
         layout: &Layout,
         alpha_pows: &[BinExt],
         gamma: BinExt,
         rho_r: &[BinExt],
-        leaf_val: BinExt,
+        leaf_val: A::V,
         proof: &ChannelPortProof,
+        a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Claim, ChannelError> {
+    ) -> Result<(Vec<BinExt>, A::V), ChannelError> {
         let row_vars = port.row_vars();
         let g1 = gamma ^ BinExt::ONE;
-        let target = leaf_val ^ BinExt::ONE;
+        let target = leaf_val + A::V::from(BinExt::ONE);
         let (r_star, f_leaf) =
-            verify_rounds(t, LABEL_LEAF_SC, target, &proof.leaf_rounds, row_vars, 3)
+            hidden::verify_rounds(a, t, LABEL_LEAF_SC, target, &proof.leaf_rounds, row_vars, 3)
                 .ok_or(ChannelError::ProofShape)?;
-        t.absorb_ext(LABEL_LEAF_FINALS, &proof.leaf_finals);
-        let [en_val, t_val] = proof.leaf_finals;
-        if eq_eval(rho_r, &r_star) * en_val * (g1 ^ t_val) != f_leaf {
+        let lf = a.recv(t, LABEL_LEAF_FINALS, &proof.leaf_finals);
+        let en_val = lf[0].clone();
+        let t_val = lf[1].clone();
+        let prod = a.mul(en_val.clone(), t_val.clone() + A::V::from(g1));
+        if !a.zero(prod * eq_eval(rho_r, &r_star) + f_leaf) {
             return Err(ChannelError::LeafFinal);
         }
 
         let beta = t.challenge_ext();
-        let col_target = en_val ^ (beta * t_val);
-        let (rho_col, f_col) = verify_quad(col_target, &proof.col_rounds, port.row_stride_vars, LABEL_COL_SC, t)
-            .ok_or(ChannelError::ProofShape)?;
-        t.absorb_ext(LABEL_COL_FINAL, &[proof.seg_val]);
+        let col_target = en_val + t_val * beta;
+        let (rho_col, f_col) =
+            hidden::verify_quad_rounds(a, t, LABEL_COL_SC, col_target, &proof.col_rounds, port.row_stride_vars)
+                .ok_or(ChannelError::ProofShape)?;
+        let seg_val = a.recv(t, LABEL_COL_FINAL, &[proof.seg_val]).remove(0);
         let w_at_rho = eval_col_weight(&rho_col, beta, alpha_pows, port);
-        if w_at_rho * proof.seg_val != f_col {
+        if !a.zero(seg_val.clone() * w_at_rho + f_col) {
             return Err(ChannelError::LinearFinal);
         }
 
@@ -1252,7 +1354,7 @@ impl ChannelCo {
         seg_point.extend_from_slice(&rho_col);
         seg_point.extend_from_slice(&r_star);
         seg_point.resize(seg_vars, BinExt::ZERO);
-        Ok((layout.lift(port.seg, &seg_point), proof.seg_val))
+        Ok((layout.lift(port.seg, &seg_point), seg_val))
     }
 }
 
@@ -1260,76 +1362,8 @@ impl CoProver for ChannelCo {
     type Proof = ChannelProof;
     type Error = ChannelError;
 
-    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(ChannelProof, Vec<Claim>), ChannelError> {
-        let (alpha_pows, gamma) = self.bind(table.layout, t)?;
-        let active_emit: Vec<&ChannelPort> = self.emit.iter().filter(|p| p.is_active()).collect();
-        let active_recv: Vec<&ChannelPort> = self.recv.iter().filter(|p| p.is_active()).collect();
-
-        let mut emit_data = Vec::with_capacity(active_emit.len());
-        let mut emit_prods = Vec::with_capacity(active_emit.len());
-        let mut emit_total = BinExt::ONE;
-        let mut all_leaves = Vec::with_capacity(active_emit.len() + active_recv.len());
-        let mut all_prods = Vec::with_capacity(active_emit.len() + active_recv.len());
-        for &port in &active_emit {
-            let (ens, ts, leaves, prod) = eval_port_rows(port, table.segment(port.seg), &alpha_pows, gamma);
-            emit_total *= prod;
-            emit_prods.push(prod);
-            all_leaves.push(leaves);
-            all_prods.push(prod);
-            emit_data.push((ens, ts, prod));
-        }
-
-        let mut recv_data = Vec::with_capacity(active_recv.len());
-        let mut recv_prods = Vec::with_capacity(active_recv.len());
-        let mut recv_total = BinExt::ONE;
-        for &port in &active_recv {
-            let (ens, ts, leaves, prod) = eval_port_rows(port, table.segment(port.seg), &alpha_pows, gamma);
-            recv_total *= prod;
-            recv_prods.push(prod);
-            all_leaves.push(leaves);
-            all_prods.push(prod);
-            recv_data.push((ens, ts, prod));
-        }
-
-        t.absorb_ext(LABEL_PRODS, &emit_prods);
-        t.absorb_ext(LABEL_PRODS, &recv_prods);
-        if emit_total != recv_total {
-            return Err(ChannelError::ProductMismatch);
-        }
-
-        if all_leaves.is_empty() {
-            return Ok((ChannelProof { gkr: None, emit: Vec::new(), recv: Vec::new() }, Vec::new()));
-        }
-
-        let all_depths: Vec<usize> = active_emit
-            .iter()
-            .chain(active_recv.iter())
-            .map(|p| p.row_vars())
-            .collect();
-        let mut tv_gkr = t.clone();
-        let (gkr, leaf_claims) = prove_ragged_grand_product(all_leaves, &all_prods, LABEL_GKR, t)?;
-        let checked_claims = verify_ragged_grand_product(&all_depths, &all_prods, LABEL_GKR, &gkr, &mut tv_gkr)?;
-        debug_assert_eq!(leaf_claims, checked_claims);
-
-        let mut emit_proofs = Vec::with_capacity(active_emit.len());
-        let mut recv_proofs = Vec::with_capacity(active_recv.len());
-        let mut claims = Vec::with_capacity(active_emit.len() + active_recv.len());
-
-        let (emit_leaf_claims, recv_leaf_claims) = leaf_claims.split_at(active_emit.len());
-        for ((&port, (ens, ts, prod)), (rho_r, leaf_val)) in active_emit.iter().zip(emit_data).zip(emit_leaf_claims) {
-            let (pp, claim) =
-                Self::prove_port_leaf(port, table, &alpha_pows, gamma, ens, ts, prod, rho_r, *leaf_val, t)?;
-            emit_proofs.push(pp);
-            claims.push(claim);
-        }
-        for ((&port, (ens, ts, prod)), (rho_r, leaf_val)) in active_recv.iter().zip(recv_data).zip(recv_leaf_claims) {
-            let (pp, claim) =
-                Self::prove_port_leaf(port, table, &alpha_pows, gamma, ens, ts, prod, rho_r, *leaf_val, t)?;
-            recv_proofs.push(pp);
-            claims.push(claim);
-        }
-
-        Ok((ChannelProof { gkr: Some(gkr), emit: emit_proofs, recv: recv_proofs }, claims))
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(ChannelProof, Vec<Claim>), ChannelError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
     }
 }
 
@@ -1343,21 +1377,154 @@ impl CoVerifier for ChannelCo {
         proof: &ChannelProof,
         t: &mut BinTranscript,
     ) -> Result<Vec<Claim>, ChannelError> {
-        let (alpha_pows, gamma) = self.bind(layout, t)?;
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// One implementation for transparent and hiding modes ([`crate::hidden`]): every port product,
+/// `OnePad_ν` ragged GKR round/child/leaf evaluation, leaf sum-check round/final, column sum-check
+/// round, and segment evaluation is sent through [`Tx`] and verified over [`Algebra`]. Zero extra
+/// committed memory columns or blinding rows are added to any segment.
+impl Coprocessor for ChannelCo {
+    type Proof = ChannelProof;
+    type Error = ChannelError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        let active_emit: Vec<&ChannelPort> = self.emit.iter().filter(|p| p.is_active()).collect();
+        let active_recv: Vec<&ChannelPort> = self.recv.iter().filter(|p| p.is_active()).collect();
+        let n_emit = active_emit.len();
+        let n_recv = active_recv.len();
+        let n_ports = n_emit + n_recv;
+        if n_ports == 0 {
+            return HiddenShape { sends: 0, products: 0 };
+        }
+        let n_max = active_emit
+            .iter()
+            .chain(&active_recv)
+            .map(|p| p.row_vars())
+            .max()
+            .unwrap_or(0);
+        let kappa = n_ports.next_power_of_two().trailing_zeros() as usize;
+        let gkr_sends = if n_max == 0 {
+            0
+        } else {
+            let layer_sends: usize = (0..n_max).map(|d| 2 * (d + kappa) + 2).sum();
+            layer_sends + n_ports
+        };
+        let port_sends: usize = active_emit
+            .iter()
+            .chain(&active_recv)
+            .map(|p| 1 + 3 * p.row_vars() + 2 + 2 * p.row_stride_vars + 1)
+            .sum();
+        let products = n_emit.saturating_sub(1) + n_recv.saturating_sub(1) + n_max + n_ports;
+        HiddenShape { sends: gkr_sends + port_sends, products }
+    }
+
+    fn prove_in(
+        &self,
+        table: &Bits<'_>,
+        _rng: &mut XofRng,
+        tx: &mut Tx<'_>,
+    ) -> Result<(ChannelProof, Vec<Claim>), ChannelError> {
+        let (alpha_pows, gamma) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
+        let active_emit: Vec<&ChannelPort> = self.emit.iter().filter(|p| p.is_active()).collect();
+        let active_recv: Vec<&ChannelPort> = self.recv.iter().filter(|p| p.is_active()).collect();
+
+        let mut emit_data = Vec::with_capacity(active_emit.len());
+        let mut emit_prods = Vec::with_capacity(active_emit.len());
+        let mut all_leaves = Vec::with_capacity(active_emit.len() + active_recv.len());
+        let mut all_prods = Vec::with_capacity(active_emit.len() + active_recv.len());
+        for &port in &active_emit {
+            let (ens, ts, leaves, prod) = eval_port_rows(port, table.segment(port.seg), &alpha_pows, gamma);
+            emit_prods.push(prod);
+            all_leaves.push(leaves);
+            all_prods.push(prod);
+            emit_data.push((ens, ts));
+        }
+
+        let mut recv_data = Vec::with_capacity(active_recv.len());
+        let mut recv_prods = Vec::with_capacity(active_recv.len());
+        for &port in &active_recv {
+            let (ens, ts, leaves, prod) = eval_port_rows(port, table.segment(port.seg), &alpha_pows, gamma);
+            recv_prods.push(prod);
+            all_leaves.push(leaves);
+            all_prods.push(prod);
+            recv_data.push((ens, ts));
+        }
+
+        let sent_emit_prods = tx.send(LABEL_PRODS, &emit_prods);
+        let sent_recv_prods = tx.send(LABEL_PRODS, &recv_prods);
+
+        if all_leaves.is_empty() {
+            return Ok((ChannelProof { gkr: None, emit: Vec::new(), recv: Vec::new() }, Vec::new()));
+        }
+
+        let (gkr, leaf_claims) = prove_ragged_grand_product_in(all_leaves, &all_prods, LABEL_GKR, tx)?;
+
+        let mut emit_proofs = Vec::with_capacity(active_emit.len());
+        let mut recv_proofs = Vec::with_capacity(active_recv.len());
+        let mut claims = Vec::with_capacity(active_emit.len() + active_recv.len());
+
+        let (emit_leaf_claims, recv_leaf_claims) = leaf_claims.split_at(active_emit.len());
+        for (((&port, (ens, ts)), &sent_prod), (rho_r, leaf_val)) in active_emit
+            .iter()
+            .zip(emit_data)
+            .zip(&sent_emit_prods)
+            .zip(emit_leaf_claims)
+        {
+            let (pp, claim) =
+                Self::prove_port_leaf_in(port, table, &alpha_pows, gamma, ens, ts, sent_prod, rho_r, *leaf_val, tx)?;
+            emit_proofs.push(pp);
+            claims.push(claim);
+        }
+        for (((&port, (ens, ts)), &sent_prod), (rho_r, leaf_val)) in active_recv
+            .iter()
+            .zip(recv_data)
+            .zip(&sent_recv_prods)
+            .zip(recv_leaf_claims)
+        {
+            let (pp, claim) =
+                Self::prove_port_leaf_in(port, table, &alpha_pows, gamma, ens, ts, sent_prod, rho_r, *leaf_val, tx)?;
+            recv_proofs.push(pp);
+            claims.push(claim);
+        }
+
+        Ok((ChannelProof { gkr: Some(gkr), emit: emit_proofs, recv: recv_proofs }, claims))
+    }
+
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &ChannelProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, ChannelError> {
+        let (alpha_pows, gamma) = self.bind(layout, &mut PublicHeader::new(t))?;
         let active_emit: Vec<&ChannelPort> = self.emit.iter().filter(|p| p.is_active()).collect();
         let active_recv: Vec<&ChannelPort> = self.recv.iter().filter(|p| p.is_active()).collect();
         if proof.emit.len() != active_emit.len() || proof.recv.len() != active_recv.len() {
             return Err(ChannelError::ProofShape);
         }
 
-        let emit_prods: Vec<BinExt> = proof.emit.iter().map(|p| p.port_prod).collect();
-        let recv_prods: Vec<BinExt> = proof.recv.iter().map(|p| p.port_prod).collect();
-        t.absorb_ext(LABEL_PRODS, &emit_prods);
-        t.absorb_ext(LABEL_PRODS, &recv_prods);
+        let raw_emit_prods: Vec<BinExt> = proof.emit.iter().map(|p| p.port_prod).collect();
+        let raw_recv_prods: Vec<BinExt> = proof.recv.iter().map(|p| p.port_prod).collect();
+        let emit_prods = a.recv(t, LABEL_PRODS, &raw_emit_prods);
+        let recv_prods = a.recv(t, LABEL_PRODS, &raw_recv_prods);
 
-        let emit_total = emit_prods.iter().copied().fold(BinExt::ONE, |a, b| a * b);
-        let recv_total = recv_prods.iter().copied().fold(BinExt::ONE, |a, b| a * b);
-        if emit_total != recv_total {
+        let prod_all = |a: &mut A, vals: &[A::V]| -> A::V {
+            let mut it = vals.iter();
+            let Some(first) = it.next() else {
+                return A::V::from(BinExt::ONE);
+            };
+            let mut acc = first.clone();
+            for v in it {
+                acc = a.mul(acc, v.clone());
+            }
+            acc
+        };
+        let emit_total = prod_all(a, &emit_prods);
+        let recv_total = prod_all(a, &recv_prods);
+        if !a.zero(emit_total + recv_total) {
             return Err(ChannelError::ProductMismatch);
         }
 
@@ -1377,21 +1544,21 @@ impl CoVerifier for ChannelCo {
             .map(|p| p.row_vars())
             .collect();
         let mut all_prods = Vec::with_capacity(emit_prods.len() + recv_prods.len());
-        all_prods.extend_from_slice(&emit_prods);
-        all_prods.extend_from_slice(&recv_prods);
+        all_prods.extend(emit_prods);
+        all_prods.extend(recv_prods);
 
         // Soundness of the prover-supplied `gkr.padded_leaf_evals` is discharged below: every
         // returned `(rho_r, leaf_val)` claim is checked against its committed segment via
-        // `verify_port_leaf` (degree-3 row sumcheck + degree-2 column sumcheck -> `SlabVerifier` claim).
-        let leaf_claims = verify_ragged_grand_product(&all_depths, &all_prods, LABEL_GKR, gkr, t)?;
+        // `verify_port_leaf_in` (degree-3 row sumcheck + degree-2 column sumcheck -> slab claim).
+        let leaf_claims = verify_ragged_grand_product_in(&all_depths, &all_prods, LABEL_GKR, gkr, a, t)?;
         let (emit_leaf_claims, recv_leaf_claims) = leaf_claims.split_at(active_emit.len());
 
         let mut claims = Vec::with_capacity(active_emit.len() + active_recv.len());
         for ((&port, pp), (rho_r, leaf_val)) in active_emit.iter().zip(&proof.emit).zip(emit_leaf_claims) {
-            claims.push(Self::verify_port_leaf(port, layout, &alpha_pows, gamma, rho_r, *leaf_val, pp, t)?);
+            claims.push(Self::verify_port_leaf_in(port, layout, &alpha_pows, gamma, rho_r, leaf_val.clone(), pp, a, t)?);
         }
         for ((&port, pp), (rho_r, leaf_val)) in active_recv.iter().zip(&proof.recv).zip(recv_leaf_claims) {
-            claims.push(Self::verify_port_leaf(port, layout, &alpha_pows, gamma, rho_r, *leaf_val, pp, t)?);
+            claims.push(Self::verify_port_leaf_in(port, layout, &alpha_pows, gamma, rho_r, leaf_val.clone(), pp, a, t)?);
         }
         Ok(claims)
     }
@@ -1657,4 +1824,214 @@ mod tests {
         }
     }
 
+    #[test]
+    fn channel_co_runs_hiding_under_uniform_with_two_witnesses() {
+        use crate::hidden::harness::{self, Cheat};
+        use crate::zk::{ZkPcsMode, assert_hiding};
+
+        // Compile-time witness that `HiddenProof<ChannelProof>` satisfies `HidingProof`.
+        const _: () = assert_hiding::<crate::hidden::HiddenProof<ChannelProof>>();
+
+        let layout = Layout::new(&[("e0", 10), ("e1", 9), ("off", 6), ("r0", 11)]).unwrap();
+        let seg_e0 = layout.id("e0").unwrap();
+        let seg_e1 = layout.id("e1").unwrap();
+        let seg_off = layout.id("off").unwrap();
+        let seg_r0 = layout.id("r0").unwrap();
+
+        let p_e0 = ChannelPort::from_word_layout(seg_e0, 4, 2, 0, 0, &[1, 2, 3]).unwrap();
+        let p_e1 = ChannelPort::from_word_layout(seg_e1, 2, 2, 0, 0, &[1, 2, 3]).unwrap();
+        let p_off = ChannelPort::inactive(seg_off);
+        let p_r0 = ChannelPort::from_word_layout(seg_r0, 8, 2, 0, 0, &[1, 2, 3]).unwrap();
+        let co = ChannelCo::new(vec![p_e0, p_e1, p_off.clone()], vec![p_r0, p_off]).unwrap();
+
+        let build_table = |seed: u64, perm: [usize; 5]| {
+            let mut tbl = vec![0u64; layout.words()];
+            let tuples: [[u64; 3]; 5] = core::array::from_fn(|i| {
+                let k = (i as u64) + 1;
+                [
+                    seed ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    seed.wrapping_add(k.wrapping_mul(101)),
+                    seed.rotate_left((i * 7 + 3) as u32) ^ k.wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                ]
+            });
+            set_word_row(&mut tbl, &layout, seg_e0, 2, 0, true, &tuples[0]);
+            set_word_row(&mut tbl, &layout, seg_e0, 2, 1, false, &[seed ^ 0xDEAD, 1, 2]);
+            set_word_row(&mut tbl, &layout, seg_e0, 2, 2, true, &tuples[1]);
+            set_word_row(&mut tbl, &layout, seg_e0, 2, 3, true, &tuples[2]);
+            set_word_row(&mut tbl, &layout, seg_e1, 2, 0, true, &tuples[3]);
+            set_word_row(&mut tbl, &layout, seg_e1, 2, 1, true, &tuples[4]);
+            set_word_row(&mut tbl, &layout, seg_r0, 2, 0, false, &[7, 8, 9]);
+            set_word_row(&mut tbl, &layout, seg_r0, 2, 1, true, &tuples[perm[0]]);
+            set_word_row(&mut tbl, &layout, seg_r0, 2, 2, true, &tuples[perm[1]]);
+            set_word_row(&mut tbl, &layout, seg_r0, 2, 3, false, &[10, 11, 12]);
+            set_word_row(&mut tbl, &layout, seg_r0, 2, 4, true, &tuples[perm[2]]);
+            set_word_row(&mut tbl, &layout, seg_r0, 2, 5, true, &tuples[perm[3]]);
+            set_word_row(&mut tbl, &layout, seg_r0, 2, 6, true, &tuples[perm[4]]);
+            set_word_row(&mut tbl, &layout, seg_r0, 2, 7, false, &[13, 14, 15]);
+            tbl
+        };
+
+        let table_a = build_table(0x1111_2222_3333_4444, [4, 2, 0, 3, 1]);
+        let table_b = build_table(0xAAAA_BBBB_CCCC_DDDD, [1, 4, 3, 0, 2]);
+
+        // 1. Honest hiding roundtrip under `ZkPcsMode::Uniform`.
+        let shape = co.hidden_shape(&layout);
+        let proof = harness::run(&layout, &table_a, &co, ZkPcsMode::Uniform, Cheat::default())
+            .expect("ChannelCo hiding Uniform roundtrip");
+        assert_eq!(proof.added_bytes(), 3 * shape.products * BIN_EXT_BYTES);
+
+        // 2. Tamper rejections across port_prod, GKR child, leaf final, and seg_val.
+        let tampers: [(&str, &dyn Fn(&mut crate::hidden::HiddenProof<ChannelProof>)); 4] = [
+            ("port_prod", &|p| p.tamper_for_test(|inn, _, _, _| inn.emit[0].port_prod ^= BinExt::ONE)),
+            ("gkr_child", &|p| {
+                p.tamper_for_test(|inn, _, _, _| inn.gkr.as_mut().unwrap().layers[0].children[0] ^= BinExt::ONE)
+            }),
+            ("leaf_final", &|p| p.tamper_for_test(|inn, _, _, _| inn.emit[0].leaf_finals[0] ^= BinExt::ONE)),
+            ("seg_val", &|p| p.tamper_for_test(|inn, _, _, _| inn.recv[0].seg_val ^= BinExt::ONE)),
+        ];
+        for (name, tamper) in tampers {
+            let err = harness::run_tampered(&layout, &table_a, &co, ZkPcsMode::Uniform, Cheat::default(), tamper)
+                .expect_err(&format!("tampered {name} must be rejected"));
+            assert!(err.starts_with("finish: "), "{name}: {err}");
+        }
+
+        // 3. Witness refusals: check 0 is `emit_total + recv_total == 0` (`ProductMismatch`).
+        let mut bad_payload = table_a.clone();
+        bad_payload[layout.word_range(seg_r0).start + (6 << 2) + 2] ^= 1 << 17;
+        harness::refusals(&layout, &bad_payload, &co, 0);
+
+        let mut bad_drop = table_a.clone();
+        bad_drop[layout.word_range(seg_r0).start + (5 << 2)] = 0;
+        harness::refusals(&layout, &bad_drop, &co, 0);
+
+        // 4. Two-witness view-equivalence under shifted uniform pads (`one_view_two_witnesses`).
+        let sent_in_order = |p: &ChannelProof| {
+            let mut v = Vec::new();
+            v.extend(p.emit.iter().map(|pp| pp.port_prod));
+            v.extend(p.recv.iter().map(|pp| pp.port_prod));
+            if let Some(g) = &p.gkr {
+                for layer in &g.layers {
+                    for pair in &layer.rounds {
+                        v.extend_from_slice(pair);
+                    }
+                    v.extend_from_slice(&layer.children);
+                }
+                v.extend_from_slice(&g.padded_leaf_evals);
+            }
+            for pp in p.emit.iter().chain(&p.recv) {
+                v.extend(pp.leaf_rounds.iter().flatten().copied());
+                v.extend_from_slice(&pp.leaf_finals);
+                for pair in &pp.col_rounds {
+                    v.extend_from_slice(pair);
+                }
+                v.push(pp.seg_val);
+            }
+            v
+        };
+        harness::one_view_two_witnesses(&layout, &co, &table_a, &table_b, &sent_in_order);
+    }
+
+    #[test]
+    fn channel_co_vs_twist_co_linear_caps_t16384_bench() {
+        use crate::twist::{self, TwistCo};
+        use dsig_twist::{Init, TwistWitness};
+        use std::time::Instant;
+
+        const LOG_T: usize = 14;
+        const N: usize = 1usize << LOG_T;
+
+        let ch_layout = Layout::new(&[("mint", LOG_T + 8), ("consume", LOG_T + 8)]).unwrap();
+        let seg_mint = ch_layout.id("mint").unwrap();
+        let seg_cons = ch_layout.id("consume").unwrap();
+        let p_emit = ChannelPort::from_word_layout(seg_mint, N, 2, 0, 0, &[1, 2]).unwrap();
+        let p_recv = ChannelPort::from_word_layout(seg_cons, N, 2, 0, 0, &[1, 2]).unwrap();
+        let ch_co = ChannelCo::new(vec![p_emit], vec![p_recv]).unwrap();
+
+        let mut ch_words = vec![0u64; ch_layout.words()];
+        let mint_base = ch_layout.word_range(seg_mint).start;
+        let cons_base = ch_layout.word_range(seg_cons).start;
+        for i in 0..N {
+            let cap_id = (i as u64).wrapping_add(1);
+            let val = cap_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xCAFE_BABE_1234_5678;
+            ch_words[mint_base + (i << 2)] = 1;
+            ch_words[mint_base + (i << 2) + 1] = cap_id;
+            ch_words[mint_base + (i << 2) + 2] = val;
+            let dst = (i.wrapping_mul(104_729).wrapping_add(17)) & (N - 1);
+            ch_words[cons_base + (dst << 2)] = 1;
+            ch_words[cons_base + (dst << 2) + 1] = cap_id;
+            ch_words[cons_base + (dst << 2) + 2] = val;
+        }
+        let ch_bits = Bits { layout: &ch_layout, words: &ch_words };
+        let mut ch_rng = XofRng::from_seed([0xC1; 32]);
+        let mut ch_tp = BinTranscript::new(b"bench-channel-vs-twist");
+        let t0 = Instant::now();
+        let (ch_proof, ch_claims) = ch_co.prove(&ch_bits, &mut ch_rng, &mut ch_tp).unwrap();
+        let ch_prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        let mut ch_tv = BinTranscript::new(b"bench-channel-vs-twist");
+        let ch_vclaims = ch_co.verify(&ch_layout, &ch_proof, &mut ch_tv).unwrap();
+        let ch_verify_ms = t1.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(ch_vclaims, ch_claims);
+
+        let tw_params = twist::params(LOG_T, LOG_T + 1).unwrap();
+        let tw_segs: Vec<(String, usize)> = twist::segments(&tw_params)
+            .into_iter()
+            .map(|(s, v)| (format!("mem/{s}"), v))
+            .collect();
+        let tw_seg_refs: Vec<(&str, usize)> = tw_segs.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+        let tw_layout = Layout::new(&tw_seg_refs).unwrap();
+        let tw_extra_bits: usize = tw_segs.iter().map(|&(_, v)| 1usize << v).sum();
+        let tw_co = TwistCo::new(&tw_layout, "mem", tw_params, Init::Zero).unwrap();
+        let mut tw_words = vec![0u64; tw_layout.words()];
+        let mut ra = Vec::with_capacity(2 * N);
+        let mut rv = Vec::with_capacity(2 * N);
+        let mut wa = Vec::with_capacity(2 * N);
+        let mut wv = Vec::with_capacity(2 * N);
+        let mut inc = Vec::with_capacity(2 * N);
+        for i in 0..N {
+            let cap_id = (i as u64).wrapping_add(1);
+            let val = cap_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xCAFE_BABE_1234_5678;
+            ra.push(i as u32);
+            rv.push(0);
+            wa.push(i as u32);
+            wv.push(val);
+            inc.push(val);
+        }
+        for i in 0..N {
+            let idx = (i.wrapping_mul(104_729).wrapping_add(17)) & (N - 1);
+            let cap_id = (idx as u64).wrapping_add(1);
+            let val = cap_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xCAFE_BABE_1234_5678;
+            ra.push(idx as u32);
+            rv.push(val);
+            wa.push(idx as u32);
+            wv.push(0);
+            inc.push(val);
+        }
+        let tw_wit = TwistWitness { ra, rv, wa, wv, inc };
+        tw_co.fill(&tw_layout, &tw_wit, &mut tw_words).unwrap();
+        let tw_bits = Bits { layout: &tw_layout, words: &tw_words };
+        let mut tw_rng = XofRng::from_seed([0xC2; 32]);
+        let mut tw_tp = BinTranscript::new(b"bench-channel-vs-twist");
+        let t2 = Instant::now();
+        let (tw_proof, tw_claims) = tw_co.prove(&tw_bits, &mut tw_rng, &mut tw_tp).unwrap();
+        let tw_prove_ms = t2.elapsed().as_secs_f64() * 1e3;
+        let t3 = Instant::now();
+        let mut tw_tv = BinTranscript::new(b"bench-channel-vs-twist");
+        let tw_vclaims = tw_co.verify(&tw_layout, &tw_proof, &mut tw_tv).unwrap();
+        let tw_verify_ms = t3.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(tw_vclaims, tw_claims);
+
+        let speedup = tw_prove_ms / ch_prove_ms.max(1e-6);
+        eprintln!(
+            "[bench] Linear caps T=2^{LOG_T} ({N} mint+consume pairs):\n  \
+             ChannelCo: extra_mem_bits=0, prove={ch_prove_ms:.2} ms, verify={ch_verify_ms:.2} ms, proof={} B, claims={}\n  \
+             TwistCo:   extra_mem_bits={tw_extra_bits} ({:.1} bits/pair), prove={tw_prove_ms:.2} ms, verify={tw_verify_ms:.2} ms, proof={} B, claims={}\n  \
+             speedup={speedup:.2}x",
+            ch_proof.to_bytes().len(),
+            ch_claims.len(),
+            tw_extra_bits as f64 / N as f64,
+            tw_proof.to_bytes().len(),
+            tw_claims.len(),
+        );
+    }
 }

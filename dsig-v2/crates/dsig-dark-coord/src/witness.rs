@@ -70,4 +70,13 @@ impl<'a, C: Circuit> Fill<'a, C> {
     pub fn limbs(&mut self, w: C::W) {
         self.out.extend([w.mask(0xFFFF_FFFF), w.shr(32)]);
     }
+
+    /// Unpack each `u64` seal body word into 64 boolean base wires (`lo` 32 bits, then `hi` 32 bits),
+    /// matching `Dsig.DarkCoord.R1csBuilder.unpackU32List` inside `sealFromR`.
+    pub fn seal_words(&mut self, words: &[C::W]) {
+        for &w in words {
+            self.bits(w, 0, 32);
+            self.bits(w, 32, 32);
+        }
+    }
 }

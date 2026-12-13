@@ -62,10 +62,21 @@ pub const PRF_TURBOSHAKE_DOMAIN: u8 = 0x1F;
 pub const PRF_MASTER_SALT_PREFIX: &[u8] = b"DRGPOOL5/PRF-MASTER/v1|";
 /// Domain tag for `sk_spend`.
 pub const SPEND_KEY_TAG: &[u8] = b"DRGPOOL5/SPEND/v1";
+/// Domain tag for domain-separated `sk_spend` (`21 B + 32 B = 53 B`, 1-block `Keccak-p[1600,12]`,
+/// matching `PanZk.Authmesh.Pool5JoinSplitAndPoi.spendKeyTag`).
+pub const SPEND_KEY_DOMAIN_TAG: &[u8] = b"DRGPOOL5/SPEND-KEY/v1";
 /// Domain tag for `pk_prf` (`14 B + 32 B = 46 B`, 1-block `Keccak-p[1600,12]`).
 pub const PK_PRF_TAG: &[u8; 14] = b"DRGPOOL5/PK/v1";
 /// Domain tag for `nk_view`.
 pub const VIEW_KEY_TAG: &[u8] = b"DRGPOOL5/VIEW/v1";
+/// Domain tag for the read-only scoped audit viewing key root `vk_audit`
+/// (`22 B + 32 B = 54 B`, 1-block `Keccak-p[1600,12]`, strictly domain-separated from spend keys,
+/// matching `PanZk.Authmesh.Pool5JoinSplitAndPoi.viewAuditTag`).
+pub const VIEW_AUDIT_KEY_TAG: &[u8] = b"DRGPOOL5/VIEW-AUDIT/v1";
+/// Domain tag for deriving a scoped read-only auditor/tax viewing key from `vk_audit_root`.
+pub const VIEW_AUDIT_SCOPE_TAG: &[u8] = b"DRGPOOL5/VIEW-SCOPE/v1";
+/// Domain tag for Encrypt-then-MAC incoming/outgoing note history & provenance records under `vk_audit`.
+pub const VIEW_AUDIT_LOG_TAG: &[u8] = b"DRGPOOL5/AUDIT-LOG/v1";
 /// Domain tag for isolated per-note selective audit viewing keys.
 pub const NOTE_VIEW_KEY_TAG: &[u8] = b"DRGPOOL5/NOTE-VIEW/v1";
 /// Domain tag for `32 B` on-chain self-recovery action-hint masking.
@@ -77,9 +88,12 @@ pub const MLKEM1024_SEED_TAG: &[u8] = b"DRGPOOL5/MLKEM1024/v1";
 /// Domain tag for the compact `32 B` directory handle (`1` QR code).
 pub const DIR_ID_TAG: &[u8] = b"DRGPOOL5/DIRID/v1";
 /// Domain tag for `ML-KEM-1024` note-discovery keystream and MAC.
-pub const NOTE_DISCOVERY_KEY_TAG: &[u8] = b"DRGPOOL5/DISCOVER-KEY/v1";
+/// Domain tag for `DRGDISC2` 16-bit ephemeral blinded FMD hint tags (`0` cleartext `dir_id` bytes).
+pub const NOTE_DISCOVERY_HINT_TAG: &[u8] = b"DRGPOOL5/DISCOVER-HINT/v2";
+/// Domain tag for `ML-KEM-1024` note-discovery symmetric keystream derivation.
+pub const NOTE_DISCOVERY_KEY_TAG: &[u8] = b"DRGPOOL5/DISCOVER-KEY/v2";
 /// Domain tag for `ML-KEM-1024` note-discovery authentication MAC.
-pub const NOTE_DISCOVERY_MAC_TAG: &[u8] = b"DRGPOOL5/DISCOVER-MAC/v1";
+pub const NOTE_DISCOVERY_MAC_TAG: &[u8] = b"DRGPOOL5/DISCOVER-MAC/v2";
 /// Domain tag for `sk_payword` (`DTIK0001` streaming micropayments).
 pub const PAYWORD_KEY_TAG: &[u8] = b"DRGPOOL5/PAYWORD/v1";
 /// Domain tag for per-tab `PayWord` root seed derivation from `sk_payword`.
@@ -95,10 +109,29 @@ pub const GUARDIAN_MEMBER_TAG: &[u8] = b"DRGGUARD/MEMBER/v1";
 /// Domain tag for Branch-1 guardian recovery challenge binding.
 pub const GUARDIAN_RECOVERY_CHALLENGE_TAG: &[u8] = b"DRGGUARD/RECOVER/v1";
 
-/// Encoded magic for a serialized [`NoteDiscoveryEnvelope`] (`8 B`).
-pub const NOTE_DISCOVERY_MAGIC: &[u8; 8] = b"DRGDISC1";
-/// Maximum note-discovery plaintext payload size (`4 KiB`).
-pub const MAX_NOTE_DISCOVERY_PLAINTEXT: usize = 4_096;
+/// Encoded magic for a serialized padded `DRGDISC2` [`NoteDiscoveryEnvelope`] (`8 B`).
+pub const NOTE_DISCOVERY_MAGIC: &[u8; 8] = b"DRGDISC2";
+/// Versioned wire magic for nonce-protected per-note selective audit openings (`8 B`).
+pub const AUDIT_OPENING_MAGIC: &[u8; 8] = b"DRGAOPN2";
+/// Random nonce byte width for [`seal_audit_note_opening`] and [`ScopedViewingKey::seal_history_entry`].
+pub const AUDIT_NONCE_BYTES: usize = 24;
+/// Versioned wire magic for nonce-protected [`ScopedViewingKey`] history entries (`8 B`).
+pub const AUDIT_HISTORY_MAGIC: &[u8; 8] = b"DRGAHST2";
+/// Versioned wire magic for Encrypt-then-MAC self-recovery action hints (`8 B`).
+pub const ACTION_HINT_MAGIC: &[u8; 8] = b"DRGHINT2";
+/// Random nonce byte width for [`FaceIdPrfCustody::seal_action_hint`].
+pub const ACTION_HINT_NONCE_BYTES: usize = 16;
+/// Total wire length of an authenticated action-hint record: `magic(8) || nonce(16) || ct(32) || mac(32) = 88 B`.
+pub const ACTION_HINT_SEALED_LEN: usize = 8 + ACTION_HINT_NONCE_BYTES + 32 + 32;
+/// Uniform plaintext bucket granularity (`512 B`): standard notes (`151 B`), PayWord memos
+/// (`247 B`), and `ShieldedCoReceipt` memos (`431..463 B`) all produce identical `512 B`
+/// ciphertexts (`2,126 B` fixed wire envelope), eliminating memo-kind length fingerprinting.
+pub const NOTE_DISCOVERY_BUCKET_BYTES: usize = 512;
+/// Maximum padded ciphertext length (`4 KiB`, multiple of [`NOTE_DISCOVERY_BUCKET_BYTES`]).
+pub const MAX_NOTE_DISCOVERY_CIPHERTEXT: usize = 4_096;
+/// Maximum unpadded note-discovery plaintext payload size (`4,094 B`, leaving `2 B` for the
+/// encrypted little-endian length prefix inside the `512 B`-bucketed plaintext).
+pub const MAX_NOTE_DISCOVERY_PLAINTEXT: usize = MAX_NOTE_DISCOVERY_CIPHERTEXT - 2;
 /// Maximum guardian count in one `(t, N)` recovery policy.
 pub const MAX_GUARDIANS: usize = 64;
 
@@ -121,6 +154,42 @@ fn tshake64(parts: &[&[u8]]) -> Zeroizing<[u8; 64]> {
     let mut out = Zeroizing::new([0u8; 64]);
     tshake_into(parts, &mut out[..]);
     out
+}
+
+#[inline]
+fn ct_is_zero(buf: &[u8]) -> bool {
+    let mut acc = 0u8;
+    for &b in buf {
+        acc |= b;
+    }
+    acc == 0
+}
+
+fn fresh_custody_random_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>, PasskeyError> {
+    let mut out = Zeroizing::new([0u8; N]);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        dsig_field::rng::XofRng::from_os()
+            .map_err(|e| PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: format!("operating-system CSPRNG unavailable: {e}"),
+            })?
+            .fill(&mut out[..]);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        getrandom::getrandom(&mut out[..]).map_err(|e| PasskeyError::Rejected {
+            coprocessor: "faceid-prf",
+            reason: format!("WASM CSPRNG unavailable (use host-entropy entrypoint): {e}"),
+        })?;
+    }
+    if ct_is_zero(&out[..]) {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "faceid-prf",
+            reason: "CSPRNG returned an all-zero random block".into(),
+        });
+    }
+    Ok(out)
 }
 
 /// Deterministic WebAuthn `prf` salt for `(rp_id, epoch)`:
@@ -208,33 +277,59 @@ impl PrfDirectoryEntry {
     }
 }
 
-/// Encrypted incoming-note discovery envelope sealed to a recipient's FIPS 203 `ML-KEM-1024` key
-/// and bound to their compact `32 B` `dir_id`.
+/// Compute the 16-bit ephemeral FMD hint tag for `(dir_id, kem_ciphertext)`:
+/// `TurboSHAKE256("DRGPOOL5/DISCOVER-HINT/v2" || dir_id || kem_ciphertext)[0..2]`.
+///
+/// Each fresh `ML-KEM-1024` encapsulation produces an uncorrelated `kem_ciphertext`, so multiple
+/// envelopes to the same recipient emit uncorrelated 16-bit hint tags with zero cleartext `dir_id`
+/// bytes on the wire while letting the recipient skip `99.9985%` (`65,535 / 65,536`) of foreign
+/// envelopes before decapsulation. Note (`M1`): observers who already know a candidate recipient's
+/// public [`PrfDirectoryEntry`] (`dir_id`) can test candidate matches up to the `2^-16` false-positive
+/// rate; use decoy traffic when hiding recipient candidacy from directory observers.
+pub fn compute_ephemeral_hint_tag(
+    dir_id: &[u8; 32],
+    kem_ciphertext: &[u8; MLKEM1024_CT_BYTES],
+) -> [u8; 2] {
+    let mut out = [0u8; 2];
+    tshake_into(&[NOTE_DISCOVERY_HINT_TAG, dir_id, kem_ciphertext], &mut out);
+    out
+}
+
+/// Encrypted, `512 B`-bucket-padded incoming-note discovery envelope (`DRGDISC2`) sealed to a
+/// recipient's FIPS 203 `ML-KEM-1024` key with an unlinkable 16-bit ephemeral FMD hint tag
+/// (zero cleartext `dir_id` bytes on the wire).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteDiscoveryEnvelope {
-    pub dir_id: [u8; 32],
+    pub hint_tag: [u8; 2],
     pub kem_ciphertext: [u8; MLKEM1024_CT_BYTES],
     pub mac_tag: [u8; 32],
     pub ciphertext: Vec<u8>,
 }
 
 impl NoteDiscoveryEnvelope {
-    /// Fixed overhead bytes: `magic(8) || dir_id(32) || kem_ct(1568) || mac_tag(32) || ct_len(4)`.
-    pub const HEADER_BYTES: usize = 8 + 32 + MLKEM1024_CT_BYTES + 32 + 4;
+    /// Fixed overhead bytes: `magic(8) || hint_tag(2) || kem_ct(1568) || mac_tag(32) || ct_len(4)`.
+    pub const HEADER_BYTES: usize = 8 + 2 + MLKEM1024_CT_BYTES + 32 + 4;
+    /// Exact wire byte length for every standard, PayWord, and `ShieldedCoReceipt` memo (`<= 510 B`
+    /// unpadded plaintext -> `512 B` ciphertext -> `2,126 B` fixed envelope).
+    pub const STANDARD_BUCKET_WIRE_BYTES: usize = Self::HEADER_BYTES + NOTE_DISCOVERY_BUCKET_BYTES;
 
     pub fn encode(&self) -> Result<Vec<u8>, PasskeyError> {
-        if self.ciphertext.len() > MAX_NOTE_DISCOVERY_PLAINTEXT {
+        let ct_len = self.ciphertext.len();
+        if ct_len == 0
+            || ct_len > MAX_NOTE_DISCOVERY_CIPHERTEXT
+            || ct_len % NOTE_DISCOVERY_BUCKET_BYTES != 0
+        {
             return Err(PasskeyError::Rejected {
                 coprocessor: "faceid-prf",
-                reason: "note discovery ciphertext exceeds maximum length".into(),
+                reason: "note discovery ciphertext length must be a non-zero multiple of 512 bytes".into(),
             });
         }
-        let mut out = Vec::with_capacity(Self::HEADER_BYTES + self.ciphertext.len());
+        let mut out = Vec::with_capacity(Self::HEADER_BYTES + ct_len);
         out.extend_from_slice(NOTE_DISCOVERY_MAGIC);
-        out.extend_from_slice(&self.dir_id);
+        out.extend_from_slice(&self.hint_tag);
         out.extend_from_slice(&self.kem_ciphertext);
         out.extend_from_slice(&self.mac_tag);
-        out.extend_from_slice(&(self.ciphertext.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(ct_len as u32).to_le_bytes());
         out.extend_from_slice(&self.ciphertext);
         Ok(out)
     }
@@ -243,23 +338,27 @@ impl NoteDiscoveryEnvelope {
         if bytes.len() < Self::HEADER_BYTES || &bytes[0..8] != NOTE_DISCOVERY_MAGIC {
             return Err(PasskeyError::Rejected {
                 coprocessor: "faceid-prf",
-                reason: "malformed DRGDISC1 note discovery envelope".into(),
+                reason: "malformed DRGDISC2 note discovery envelope".into(),
             });
         }
-        let dir_id: [u8; 32] = bytes[8..40].try_into().unwrap();
-        let ct_end = 40 + MLKEM1024_CT_BYTES;
-        let kem_ciphertext: [u8; MLKEM1024_CT_BYTES] = bytes[40..ct_end].try_into().unwrap();
+        let hint_tag: [u8; 2] = bytes[8..10].try_into().unwrap();
+        let ct_end = 10 + MLKEM1024_CT_BYTES;
+        let kem_ciphertext: [u8; MLKEM1024_CT_BYTES] = bytes[10..ct_end].try_into().unwrap();
         let mac_tag: [u8; 32] = bytes[ct_end..ct_end + 32].try_into().unwrap();
         let len_off = ct_end + 32;
         let ct_len = u32::from_le_bytes(bytes[len_off..len_off + 4].try_into().unwrap()) as usize;
-        if ct_len > MAX_NOTE_DISCOVERY_PLAINTEXT || bytes.len() != Self::HEADER_BYTES + ct_len {
+        if ct_len == 0
+            || ct_len > MAX_NOTE_DISCOVERY_CIPHERTEXT
+            || ct_len % NOTE_DISCOVERY_BUCKET_BYTES != 0
+            || bytes.len() != Self::HEADER_BYTES + ct_len
+        {
             return Err(PasskeyError::Rejected {
                 coprocessor: "faceid-prf",
-                reason: "note discovery payload length mismatch".into(),
+                reason: "note discovery payload length mismatch or non-bucketed size".into(),
             });
         }
         Ok(Self {
-            dir_id,
+            hint_tag,
             kem_ciphertext,
             mac_tag,
             ciphertext: bytes[Self::HEADER_BYTES..].to_vec(),
@@ -268,11 +367,58 @@ impl NoteDiscoveryEnvelope {
 }
 
 /// Seal a note-discovery payload (`plaintext`) to a recipient's `ML-KEM-1024` encapsulation key
-/// `ek_1024` and `dir_id` using 32 bytes of caller-supplied encapsulation entropy `encaps_seed`.
-///
-/// Uses FIPS 203 `ML-KEM-1024` + `TurboSHAKE256` (`0x1F`) Encrypt-then-MAC (`32 B` keyed tag)
-/// with zero elliptic curves.
+/// `ek_1024` and `dir_id`, drawing 32 fresh encapsulation-seed bytes from the OS CSPRNG on every
+/// call so keystreams and `kem_ciphertext`s can never repeat (`H5`).
 pub fn seal_note_discovery(
+    ek_1024: &[u8; MLKEM1024_EK_BYTES],
+    dir_id: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<NoteDiscoveryEnvelope, PasskeyError> {
+    let seed = fresh_custody_random_bytes::<32>()?;
+    seal_note_discovery_inner(ek_1024, dir_id, plaintext, &seed)
+}
+
+/// Seal a note-discovery payload mixing non-zero caller/host entropy (`crypto.getRandomValues` on
+/// freestanding WASM) with OS CSPRNG entropy when available AND a strictly monotonic per-call
+/// sequence counter so two calls can never reuse an `ML-KEM-1024` encapsulation seed (`H5`).
+pub fn seal_note_discovery_with_host_entropy(
+    ek_1024: &[u8; MLKEM1024_EK_BYTES],
+    dir_id: &[u8; 32],
+    plaintext: &[u8],
+    host_entropy: &[u8; 32],
+) -> Result<NoteDiscoveryEnvelope, PasskeyError> {
+    if ct_eq_32(host_entropy, &[0u8; 32]) {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "faceid-prf",
+            reason: "ML-KEM-1024 host encapsulation entropy must be non-zero".into(),
+        });
+    }
+    static HOST_DISCOVERY_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    let seq_le = HOST_DISCOVERY_SEQ
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        .to_le_bytes();
+    let os_opt = fresh_custody_random_bytes::<32>().ok();
+    let os_bytes = os_opt.as_ref().map_or(&[0u8; 32][..], |b| &b[..]);
+    let derived = Zeroizing::new(tshake32(&[
+        b"DRGPOOL5/DISCOVER-SEED/v2",
+        os_bytes,
+        host_entropy,
+        &seq_le,
+    ]));
+    seal_note_discovery_inner(ek_1024, dir_id, plaintext, &derived)
+}
+
+/// Deterministic `ML-KEM-1024` note-discovery encapsulation strictly for reproducible KAT / unit tests.
+pub fn seal_note_discovery_with_fixed_seed_for_testing(
+    ek_1024: &[u8; MLKEM1024_EK_BYTES],
+    dir_id: &[u8; 32],
+    plaintext: &[u8],
+    encaps_seed: &[u8; 32],
+) -> Result<NoteDiscoveryEnvelope, PasskeyError> {
+    seal_note_discovery_inner(ek_1024, dir_id, plaintext, encaps_seed)
+}
+
+fn seal_note_discovery_inner(
     ek_1024: &[u8; MLKEM1024_EK_BYTES],
     dir_id: &[u8; 32],
     plaintext: &[u8],
@@ -298,13 +444,22 @@ pub fn seal_note_discovery(
             }
         })?;
     let ss = Zeroizing::new(ss_raw);
-    let mut keystream = Zeroizing::new(vec![0u8; plaintext.len()]);
+    let hint_tag = compute_ephemeral_hint_tag(dir_id, &kem_ciphertext);
+    let padded_len = (2 + plaintext.len())
+        .div_ceil(NOTE_DISCOVERY_BUCKET_BYTES)
+        .max(1)
+        * NOTE_DISCOVERY_BUCKET_BYTES;
+    let mut padded = Zeroizing::new(vec![0u8; padded_len]);
+    padded[0..2].copy_from_slice(&(plaintext.len() as u16).to_le_bytes());
+    padded[2..2 + plaintext.len()].copy_from_slice(plaintext);
+
+    let mut keystream = Zeroizing::new(vec![0u8; padded_len]);
     tshake_into(
-        &[NOTE_DISCOVERY_KEY_TAG, &*ss, dir_id, &kem_ciphertext],
+        &[NOTE_DISCOVERY_KEY_TAG, &*ss, dir_id, &hint_tag, &kem_ciphertext],
         &mut keystream,
     );
-    let mut ciphertext = vec![0u8; plaintext.len()];
-    for (dst, (&p, &k)) in ciphertext.iter_mut().zip(plaintext.iter().zip(keystream.iter())) {
+    let mut ciphertext = vec![0u8; padded_len];
+    for (dst, (&p, &k)) in ciphertext.iter_mut().zip(padded.iter().zip(keystream.iter())) {
         *dst = p ^ k;
     }
     let len_le = (ciphertext.len() as u64).to_le_bytes();
@@ -312,67 +467,517 @@ pub fn seal_note_discovery(
         NOTE_DISCOVERY_MAC_TAG,
         &*ss,
         dir_id,
+        &hint_tag,
         &kem_ciphertext,
         &len_le,
         &ciphertext,
     ]);
     Ok(NoteDiscoveryEnvelope {
-        dir_id: *dir_id,
+        hint_tag,
         kem_ciphertext,
         mac_tag,
         ciphertext,
     })
 }
 
-/// Sealed per-note selective audit disclosure payload (`ciphertext || mac_tag(32)`), decryptable
-/// solely with the isolated `32 B` `note_view_key` derived for `note_cm`.
+/// Versioned (`DRGAOPN2`) sealed per-note selective audit disclosure payload
+/// (`magic(8) || nonce(24) || ciphertext || mac_tag(32)`), drawing a fresh 24-byte OS CSPRNG
+/// nonce on every call (`H5`) and decryptable solely with `note_view_key` and `note_cm`.
 pub fn seal_audit_note_opening(
     note_view_key: &[u8; 32],
     note_cm: &[u8; 32],
     plaintext: &[u8],
+) -> Result<Vec<u8>, PasskeyError> {
+    let nonce = fresh_custody_random_bytes::<AUDIT_NONCE_BYTES>()?;
+    Ok(seal_audit_note_opening_with_nonce(note_view_key, note_cm, plaintext, &nonce))
+}
+
+/// Seal a per-note selective audit disclosure with an explicit non-zero 24-byte nonce.
+pub fn seal_audit_note_opening_with_nonce(
+    note_view_key: &[u8; 32],
+    note_cm: &[u8; 32],
+    plaintext: &[u8],
+    nonce: &[u8; AUDIT_NONCE_BYTES],
 ) -> Vec<u8> {
     let mut stream = Zeroizing::new(vec![0u8; plaintext.len()]);
-    tshake_into(&[AUDIT_OPENING_TAG, b"ENC", note_view_key, note_cm], &mut stream);
-    let mut out = Vec::with_capacity(plaintext.len() + 32);
+    tshake_into(
+        &[AUDIT_OPENING_TAG, b"ENC", AUDIT_OPENING_MAGIC, note_view_key, note_cm, nonce],
+        &mut stream,
+    );
+    let mut out = Vec::with_capacity(8 + AUDIT_NONCE_BYTES + plaintext.len() + 32);
+    out.extend_from_slice(AUDIT_OPENING_MAGIC);
+    out.extend_from_slice(nonce);
     for (&p, &k) in plaintext.iter().zip(stream.iter()) {
         out.push(p ^ k);
     }
+    let ct = &out[8 + AUDIT_NONCE_BYTES..];
     let len_le = (plaintext.len() as u64).to_le_bytes();
-    let tag = tshake32(&[AUDIT_OPENING_TAG, b"MAC", note_view_key, note_cm, &len_le, &out]);
+    let tag = tshake32(&[
+        AUDIT_OPENING_TAG,
+        b"MAC",
+        AUDIT_OPENING_MAGIC,
+        note_view_key,
+        note_cm,
+        nonce,
+        &len_le,
+        ct,
+    ]);
     out.extend_from_slice(&tag);
     out
 }
 
-/// Verify and decrypt a per-note selective audit disclosure using ONLY `note_view_key` and `note_cm`.
+/// Verify and decrypt a versioned (`DRGAOPN2`) per-note selective audit disclosure using ONLY
+/// `note_view_key` and `note_cm`, returning a zeroizing plaintext buffer (`H5`, `M8`).
 pub fn open_audit_note_opening(
     note_view_key: &[u8; 32],
     note_cm: &[u8; 32],
     sealed: &[u8],
-) -> Result<Vec<u8>, PasskeyError> {
-    if sealed.len() < 32 {
+) -> Result<Zeroizing<Vec<u8>>, PasskeyError> {
+    const HDR: usize = 8 + AUDIT_NONCE_BYTES;
+    if sealed.len() < HDR + 32 || &sealed[0..8] != AUDIT_OPENING_MAGIC {
         return Err(PasskeyError::Rejected {
             coprocessor: "faceid-prf",
-            reason: "truncated audit note opening".into(),
+            reason: "malformed or unversioned DRGAOPN2 audit note opening".into(),
         });
     }
-    let ct_len = sealed.len() - 32;
-    let (ct, tag_slice) = sealed.split_at(ct_len);
-    let tag: [u8; 32] = tag_slice.try_into().unwrap();
-    let len_le = (ct_len as u64).to_le_bytes();
-    let expected_tag = tshake32(&[AUDIT_OPENING_TAG, b"MAC", note_view_key, note_cm, &len_le, ct]);
+    let nonce: &[u8; AUDIT_NONCE_BYTES] = sealed[8..HDR].try_into().unwrap();
+    let ct_end = sealed.len() - 32;
+    let ct = &sealed[HDR..ct_end];
+    let tag: [u8; 32] = sealed[ct_end..].try_into().unwrap();
+    let len_le = (ct.len() as u64).to_le_bytes();
+    let expected_tag = tshake32(&[
+        AUDIT_OPENING_TAG,
+        b"MAC",
+        AUDIT_OPENING_MAGIC,
+        note_view_key,
+        note_cm,
+        nonce,
+        &len_le,
+        ct,
+    ]);
     if !ct_eq_32(&tag, &expected_tag) {
         return Err(PasskeyError::Rejected {
             coprocessor: "faceid-prf",
             reason: "audit note opening MAC verification failed".into(),
         });
     }
-    let mut stream = Zeroizing::new(vec![0u8; ct_len]);
-    tshake_into(&[AUDIT_OPENING_TAG, b"ENC", note_view_key, note_cm], &mut stream);
-    let mut pt = Vec::with_capacity(ct_len);
+    let mut stream = Zeroizing::new(vec![0u8; ct.len()]);
+    tshake_into(
+        &[AUDIT_OPENING_TAG, b"ENC", AUDIT_OPENING_MAGIC, note_view_key, note_cm, nonce],
+        &mut stream,
+    );
+    let mut pt = Zeroizing::new(Vec::with_capacity(ct.len()));
     for (&c, &k) in ct.iter().zip(stream.iter()) {
         pt.push(c ^ k);
     }
     Ok(pt)
+}
+
+/// Derive the domain-separated `32 B` read-only audit viewing key root `vk_audit_root`
+/// directly from the FaceID WebAuthn PRF root:
+/// `TurboSHAKE256("DRGPOOL5/VIEW-AUDIT/v1" || s_prf)[0..32]` (`54 B`, 1-block `Keccak-p[1600,12]`).
+///
+/// Bit-identical to `PanZk.Authmesh.Pool5JoinSplitAndPoi.vkAuditFromPrf` and
+/// `dreggference_wire::pool5::pool5_vk_audit_root`. Carries ZERO spend or nullifier-derivation
+/// authority (`tooth_viewing_key_cannot_derive_nullifier`).
+pub fn derive_vk_audit_root(prf_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(tshake32(&[VIEW_AUDIT_KEY_TAG, prf_secret]))
+}
+
+/// Derive the domain-separated `32 B` spend key `TurboSHAKE256("DRGPOOL5/SPEND-KEY/v1" || s_prf)[0..32]`
+/// (`53 B`, 1-block `Keccak-p[1600,12]`), matching `PanZk.Authmesh.Pool5JoinSplitAndPoi.skSpendFromPrf`.
+pub fn derive_spend_key_domain_separated(prf_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(tshake32(&[SPEND_KEY_DOMAIN_TAG, prf_secret]))
+}
+
+/// Direction of a disclosed shielded note event in an auditor/tax history export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AuditNoteDirection {
+    Incoming = 0,
+    Outgoing = 1,
+}
+
+impl AuditNoteDirection {
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Incoming),
+            1 => Some(Self::Outgoing),
+            _ => None,
+        }
+    }
+}
+
+/// Scope restricting a read-only [`ScopedViewingKey`] to a specific auditor/tax-tool identifier,
+/// inclusive epoch range `[epoch_start, epoch_end]`, and incoming/outgoing disclosure permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewingKeyScope {
+    pub scope_id: [u8; 32],
+    pub epoch_start: u64,
+    pub epoch_end: u64,
+    pub allow_incoming: bool,
+    pub allow_outgoing: bool,
+}
+
+impl ViewingKeyScope {
+    pub fn validate(&self) -> Result<(), PasskeyError> {
+        if ct_eq_32(&self.scope_id, &[0u8; 32]) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "viewing key scope_id must be non-zero".into(),
+            });
+        }
+        if self.epoch_start > self.epoch_end {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "viewing key epoch_start exceeds epoch_end".into(),
+            });
+        }
+        if !self.allow_incoming && !self.allow_outgoing {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "viewing key scope must permit incoming, outgoing, or both".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn permits(&self, epoch: u64, direction: AuditNoteDirection) -> bool {
+        epoch >= self.epoch_start
+            && epoch <= self.epoch_end
+            && match direction {
+                AuditNoteDirection::Incoming => self.allow_incoming,
+                AuditNoteDirection::Outgoing => self.allow_outgoing,
+            }
+    }
+}
+
+/// Authenticated incoming or outgoing shielded note provenance record selectively disclosed to
+/// an auditor or tax tool under a [`ScopedViewingKey`] (redacted `Debug`, zeroized on drop).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuditHistoryEntry {
+    pub direction: AuditNoteDirection,
+    pub epoch: u64,
+    pub leaf_idx: u64,
+    pub pool_scope: [u8; 32],
+    pub note_cm: [u8; 32],
+    pub guardian_policy_root: [u8; 32],
+    pub poi_link_commit: [u8; 32],
+    pub note_preimage: [u8; 135],
+    pub memo: Vec<u8>,
+}
+
+impl core::fmt::Debug for AuditHistoryEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuditHistoryEntry")
+            .field("direction", &self.direction)
+            .field("epoch", &self.epoch)
+            .field("leaf_idx", &self.leaf_idx)
+            .field("note_cm", &self.note_cm)
+            .field("note_preimage", &"<redacted>")
+            .field("memo_len", &self.memo.len())
+            .finish()
+    }
+}
+
+impl Drop for AuditHistoryEntry {
+    fn drop(&mut self) {
+        self.note_preimage.zeroize();
+        self.memo.zeroize();
+    }
+}
+
+impl AuditHistoryEntry {
+    pub const FIXED_LEN: usize = 1 + 8 + 8 + 32 * 4 + 135 + 4;
+
+    pub fn encode(&self) -> Result<Vec<u8>, PasskeyError> {
+        if self.memo.len() > MAX_NOTE_DISCOVERY_PLAINTEXT {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "audit history entry memo exceeds maximum length".into(),
+            });
+        }
+        let mut out = Vec::with_capacity(Self::FIXED_LEN + self.memo.len());
+        out.push(self.direction as u8);
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.leaf_idx.to_le_bytes());
+        out.extend_from_slice(&self.pool_scope);
+        out.extend_from_slice(&self.note_cm);
+        out.extend_from_slice(&self.guardian_policy_root);
+        out.extend_from_slice(&self.poi_link_commit);
+        out.extend_from_slice(&self.note_preimage);
+        out.extend_from_slice(&(self.memo.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.memo);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, PasskeyError> {
+        if bytes.len() < Self::FIXED_LEN {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "truncated audit history entry".into(),
+            });
+        }
+        let direction = AuditNoteDirection::from_byte(bytes[0]).ok_or_else(|| {
+            PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "invalid audit note direction byte".into(),
+            }
+        })?;
+        let epoch = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+        let leaf_idx = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
+        let pool_scope: [u8; 32] = bytes[17..49].try_into().unwrap();
+        let note_cm: [u8; 32] = bytes[49..81].try_into().unwrap();
+        let guardian_policy_root: [u8; 32] = bytes[81..113].try_into().unwrap();
+        let poi_link_commit: [u8; 32] = bytes[113..145].try_into().unwrap();
+        let note_preimage: [u8; 135] = bytes[145..280].try_into().unwrap();
+        let memo_len = u32::from_le_bytes(bytes[280..284].try_into().unwrap()) as usize;
+        if memo_len > MAX_NOTE_DISCOVERY_PLAINTEXT || bytes.len() != Self::FIXED_LEN + memo_len {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "audit history entry length mismatch".into(),
+            });
+        }
+        Ok(Self {
+            direction,
+            epoch,
+            leaf_idx,
+            pool_scope,
+            note_cm,
+            guardian_policy_root,
+            poi_link_commit,
+            note_preimage,
+            memo: bytes[Self::FIXED_LEN..].to_vec(),
+        })
+    }
+}
+
+/// Scoped read-only viewing key (`vk_audit`) exportable to an auditor or tax tool.
+///
+/// Holds ONLY the scoped audit key (`vk_audit`) plus public verification handles (`pk_prf`,
+/// `dir_id`) — NEVER `sk_spend` or `nk_view` — so holders can decrypt and verify selectively
+/// disclosed note history & provenance within `scope`, while carrying zero spend or
+/// nullifier-derivation authority.
+#[derive(Clone)]
+pub struct ScopedViewingKey {
+    vk_audit: Zeroizing<[u8; 32]>,
+    pub scope: ViewingKeyScope,
+    pub pk_prf: [u8; 32],
+    pub dir_id: [u8; 32],
+}
+
+impl ScopedViewingKey {
+    /// Raw `32 B` scoped read-only viewing key material (`vk_audit`).
+    #[inline]
+    pub fn vk_audit(&self) -> &[u8; 32] {
+        &self.vk_audit
+    }
+
+    /// Reconstruct a [`ScopedViewingKey`] from an exported `vk_audit` key and public metadata.
+    pub fn from_exported(
+        vk_audit: [u8; 32],
+        scope: ViewingKeyScope,
+        pk_prf: [u8; 32],
+        dir_id: [u8; 32],
+    ) -> Result<Self, PasskeyError> {
+        scope.validate()?;
+        if ct_eq_32(&vk_audit, &[0u8; 32]) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "vk_audit must be non-zero".into(),
+            });
+        }
+        Ok(Self {
+            vk_audit: Zeroizing::new(vk_audit),
+            scope,
+            pk_prf,
+            dir_id,
+        })
+    }
+
+    /// Verify that a disclosed `note_owner_root` matches this wallet's public `(pk_prf,
+    /// guardian_policy_root)` without needing `sk_spend`.
+    #[inline]
+    pub fn verify_note_owner_root(
+        &self,
+        guardian_policy_root: &[u8; 32],
+        note_owner_root: &[u8; 32],
+    ) -> bool {
+        let expected = compute_owner_root(&self.pk_prf, guardian_policy_root);
+        ct_eq_32(&expected, note_owner_root)
+    }
+
+    /// Maximum valid encrypted body size in a sealed [`AuditHistoryEntry`].
+    pub const MAX_HISTORY_CIPHERTEXT: usize = AuditHistoryEntry::FIXED_LEN + MAX_NOTE_DISCOVERY_PLAINTEXT;
+
+    /// Encrypt and authenticate an [`AuditHistoryEntry`] under `vk_audit` (`DRGAHST2`), enforcing
+    /// `self.scope` and drawing a fresh 24-byte OS CSPRNG nonce on every call (`H5`).
+    pub fn seal_history_entry(&self, entry: &AuditHistoryEntry) -> Result<Vec<u8>, PasskeyError> {
+        let nonce = fresh_custody_random_bytes::<AUDIT_NONCE_BYTES>()?;
+        self.seal_history_entry_with_nonce(entry, &nonce)
+    }
+
+    /// Encrypt and authenticate an [`AuditHistoryEntry`] with an explicit 24-byte nonce.
+    pub fn seal_history_entry_with_nonce(
+        &self,
+        entry: &AuditHistoryEntry,
+        nonce: &[u8; AUDIT_NONCE_BYTES],
+    ) -> Result<Vec<u8>, PasskeyError> {
+        self.scope.validate()?;
+        if !self.scope.permits(entry.epoch, entry.direction) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "audit history entry outside viewing key epoch or direction scope".into(),
+            });
+        }
+        let pt = Zeroizing::new(entry.encode()?);
+        let dir_b = [entry.direction as u8];
+        let epoch_le = entry.epoch.to_le_bytes();
+        let mut stream = Zeroizing::new(vec![0u8; pt.len()]);
+        tshake_into(
+            &[
+                VIEW_AUDIT_LOG_TAG,
+                b"ENC",
+                AUDIT_HISTORY_MAGIC,
+                &*self.vk_audit,
+                &self.scope.scope_id,
+                nonce,
+                &dir_b,
+                &epoch_le,
+                &entry.note_cm,
+            ],
+            &mut stream,
+        );
+        let mut ct = Vec::with_capacity(pt.len());
+        for (&p, &k) in pt.iter().zip(stream.iter()) {
+            ct.push(p ^ k);
+        }
+        let len_le = (ct.len() as u64).to_le_bytes();
+        let mac = tshake32(&[
+            VIEW_AUDIT_LOG_TAG,
+            b"MAC",
+            AUDIT_HISTORY_MAGIC,
+            &*self.vk_audit,
+            &self.scope.scope_id,
+            nonce,
+            &dir_b,
+            &epoch_le,
+            &entry.note_cm,
+            &len_le,
+            &ct,
+        ]);
+        // Wire (`DRGAHST2`): magic(8) || nonce(24) || dir(1) || epoch(8) || note_cm(32) || ct_len(4) || ct || mac(32)
+        let mut out = Vec::with_capacity(8 + AUDIT_NONCE_BYTES + 1 + 8 + 32 + 4 + ct.len() + 32);
+        out.extend_from_slice(AUDIT_HISTORY_MAGIC);
+        out.extend_from_slice(nonce);
+        out.push(entry.direction as u8);
+        out.extend_from_slice(&epoch_le);
+        out.extend_from_slice(&entry.note_cm);
+        out.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+        out.extend_from_slice(&ct);
+        out.extend_from_slice(&mac);
+        Ok(out)
+    }
+
+    /// Authenticate, decrypt, and scope-check a versioned (`DRGAHST2`) sealed [`AuditHistoryEntry`]
+    /// using ONLY `vk_audit`, with checked length arithmetic and strict max-size bounds (`H5`, `L2`).
+    pub fn open_history_entry(&self, sealed: &[u8]) -> Result<AuditHistoryEntry, PasskeyError> {
+        self.scope.validate()?;
+        const PRE: usize = 8 + AUDIT_NONCE_BYTES;
+        const HDR: usize = PRE + 1 + 8 + 32 + 4;
+        if sealed.len() < HDR + 32 || &sealed[0..8] != AUDIT_HISTORY_MAGIC {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "truncated or unversioned DRGAHST2 sealed audit history entry".into(),
+            });
+        }
+        let nonce: &[u8; AUDIT_NONCE_BYTES] = sealed[8..PRE].try_into().unwrap();
+        let dir = AuditNoteDirection::from_byte(sealed[PRE]).ok_or_else(|| {
+            PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "invalid sealed audit direction".into(),
+            }
+        })?;
+        let epoch = u64::from_le_bytes(sealed[PRE + 1..PRE + 9].try_into().unwrap());
+        let note_cm: [u8; 32] = sealed[PRE + 9..PRE + 41].try_into().unwrap();
+        let ct_len = u32::from_le_bytes(sealed[PRE + 41..HDR].try_into().unwrap()) as usize;
+        if ct_len < AuditHistoryEntry::FIXED_LEN || ct_len > Self::MAX_HISTORY_CIPHERTEXT {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "sealed audit history ciphertext length out of bounds".into(),
+            });
+        }
+        let expected_total = HDR
+            .checked_add(ct_len)
+            .and_then(|n| n.checked_add(32))
+            .ok_or_else(|| PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "sealed audit history length overflow".into(),
+            })?;
+        if sealed.len() != expected_total {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "sealed audit history entry length mismatch".into(),
+            });
+        }
+        if !self.scope.permits(epoch, dir) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "sealed audit entry outside viewing key scope".into(),
+            });
+        }
+        let ct = &sealed[HDR..HDR + ct_len];
+        let tag: [u8; 32] = sealed[HDR + ct_len..].try_into().unwrap();
+        let dir_b = [dir as u8];
+        let epoch_le = epoch.to_le_bytes();
+        let len_le = (ct_len as u64).to_le_bytes();
+        let expected_mac = tshake32(&[
+            VIEW_AUDIT_LOG_TAG,
+            b"MAC",
+            AUDIT_HISTORY_MAGIC,
+            &*self.vk_audit,
+            &self.scope.scope_id,
+            nonce,
+            &dir_b,
+            &epoch_le,
+            &note_cm,
+            &len_le,
+            ct,
+        ]);
+        if !ct_eq_32(&tag, &expected_mac) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "audit history MAC verification failed".into(),
+            });
+        }
+        let mut stream = Zeroizing::new(vec![0u8; ct_len]);
+        tshake_into(
+            &[
+                VIEW_AUDIT_LOG_TAG,
+                b"ENC",
+                AUDIT_HISTORY_MAGIC,
+                &*self.vk_audit,
+                &self.scope.scope_id,
+                nonce,
+                &dir_b,
+                &epoch_le,
+                &note_cm,
+            ],
+            &mut stream,
+        );
+        let mut pt = Zeroizing::new(Vec::with_capacity(ct_len));
+        for (&c, &k) in ct.iter().zip(stream.iter()) {
+            pt.push(c ^ k);
+        }
+        let entry = AuditHistoryEntry::decode(&pt)?;
+        if entry.direction != dir || entry.epoch != epoch || !ct_eq_32(&entry.note_cm, &note_cm) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "audit history header/body binding mismatch".into(),
+            });
+        }
+        Ok(entry)
+    }
 }
 
 /// Deterministic, zero-IndexedDB-mnemonic, 100% Post-Quantum Key Hierarchy derived in linear
@@ -381,6 +986,7 @@ pub struct FaceIdPrfCustody {
     sk_spend: Zeroizing<[u8; 32]>,
     pk_prf: [u8; 32],
     nk_view: Zeroizing<[u8; 32]>,
+    vk_audit_root: Zeroizing<[u8; 32]>,
     seed_mlkem1024: Zeroizing<[u8; 64]>,
     dk_mlkem1024: MlKem1024DecapsKey,
     dir_id: [u8; 32],
@@ -402,6 +1008,7 @@ impl FaceIdPrfCustody {
         let sk_spend = Zeroizing::new(tshake32(&[SPEND_KEY_TAG, &*prf]));
         let pk_prf = derive_pk_prf(&sk_spend);
         let nk_view = Zeroizing::new(tshake32(&[VIEW_KEY_TAG, &*prf]));
+        let vk_audit_root = derive_vk_audit_root(&prf);
         let seed_mlkem1024 = tshake64(&[MLKEM1024_SEED_TAG, &*nk_view]);
         let mut d = Zeroizing::new([0u8; 32]);
         let mut z = Zeroizing::new([0u8; 32]);
@@ -415,6 +1022,7 @@ impl FaceIdPrfCustody {
             sk_spend,
             pk_prf,
             nk_view,
+            vk_audit_root,
             seed_mlkem1024,
             dk_mlkem1024,
             dir_id,
@@ -439,6 +1047,34 @@ impl FaceIdPrfCustody {
     #[inline]
     pub fn nk_view(&self) -> &[u8; 32] {
         &self.nk_view
+    }
+
+    /// Domain-separated read-only audit viewing key root
+    /// `TurboSHAKE256("DRGPOOL5/VIEW-AUDIT/v1" || s_prf)[0..32]` (zero spend/nullifier authority).
+    #[inline]
+    pub fn vk_audit_root(&self) -> &[u8; 32] {
+        &self.vk_audit_root
+    }
+
+    /// Derive a scoped read-only [`ScopedViewingKey`] (`vk_audit`) for an auditor or tax tool
+    /// without ever exposing `sk_spend` or `nk_view`.
+    pub fn derive_scoped_viewing_key(
+        &self,
+        scope: ViewingKeyScope,
+    ) -> Result<ScopedViewingKey, PasskeyError> {
+        scope.validate()?;
+        let es = scope.epoch_start.to_le_bytes();
+        let ee = scope.epoch_end.to_le_bytes();
+        let flags = [u8::from(scope.allow_incoming), u8::from(scope.allow_outgoing)];
+        let vk = tshake32(&[
+            VIEW_AUDIT_SCOPE_TAG,
+            &*self.vk_audit_root,
+            &scope.scope_id,
+            &es,
+            &ee,
+            &flags,
+        ]);
+        ScopedViewingKey::from_exported(vk, scope, self.pk_prf, self.dir_id)
     }
 
     /// Deterministic `64 B` FIPS 203 `ML-KEM-1024` `(d || z)` seed derived from `nk_view`.
@@ -500,29 +1136,129 @@ impl FaceIdPrfCustody {
         Zeroizing::new(tshake32(&[NOTE_VIEW_KEY_TAG, &*self.nk_view, note_cm]))
     }
 
-    /// Mask a `32 B` self-recovery action hint (`hint_payload`, e.g., packed `(asset_tag, amount,
-    /// salt_seed)`) for on-chain publication alongside `note_cm`. Reconstructible on any synced
-    /// device from a single FaceID tap with zero backup server.
-    pub fn seal_action_hint(&self, note_cm: &[u8; 32], hint_payload: &[u8; 32]) -> [u8; 32] {
-        let pad = Zeroizing::new(tshake32(&[ACTION_HINT_TAG, &*self.nk_view, note_cm]));
-        let mut out = [0u8; 32];
-        for i in 0..32 {
-            out[i] = hint_payload[i] ^ pad[i];
-        }
-        out
+    /// Encrypt and MAC-authenticate (`DRGHINT2` Encrypt-then-MAC, `88 B`) a `32 B` self-recovery
+    /// action hint (`hint_payload`, e.g., packed `(asset_tag, amount, salt_seed)`) for on-chain
+    /// publication alongside `note_cm`, drawing a fresh 16-byte OS CSPRNG nonce (`M2`).
+    pub fn seal_action_hint(
+        &self,
+        note_cm: &[u8; 32],
+        hint_payload: &[u8; 32],
+    ) -> Result<[u8; ACTION_HINT_SEALED_LEN], PasskeyError> {
+        let nonce = fresh_custody_random_bytes::<ACTION_HINT_NONCE_BYTES>()?;
+        self.seal_action_hint_with_nonce(note_cm, hint_payload, &nonce)
     }
 
-    /// Recover a `32 B` self-recovery action hint posted on-chain alongside `note_cm`.
-    pub fn open_action_hint(&self, note_cm: &[u8; 32], masked_hint: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.seal_action_hint(note_cm, masked_hint))
-    }
-
-    /// Decapsulate and authenticate a `DRGDISC1` FIPS 203 `ML-KEM-1024` note-discovery envelope.
-    pub fn open_note_discovery(&self, env: &NoteDiscoveryEnvelope) -> Result<Vec<u8>, PasskeyError> {
-        if !ct_eq_32(&env.dir_id, &self.dir_id) {
+    /// Encrypt and MAC-authenticate (`DRGHINT2`, `88 B`) a `32 B` self-recovery action hint using
+    /// a non-zero 16-byte nonce (`magic(8) || nonce(16) || ct(32) || mac(32)`).
+    pub fn seal_action_hint_with_nonce(
+        &self,
+        note_cm: &[u8; 32],
+        hint_payload: &[u8; 32],
+        nonce: &[u8; ACTION_HINT_NONCE_BYTES],
+    ) -> Result<[u8; ACTION_HINT_SEALED_LEN], PasskeyError> {
+        if ct_is_zero(nonce) {
             return Err(PasskeyError::Rejected {
                 coprocessor: "faceid-prf",
-                reason: "note discovery envelope dir_id does not match this custody key".into(),
+                reason: "action hint nonce must be non-zero".into(),
+            });
+        }
+        let pad = Zeroizing::new(tshake32(&[
+            ACTION_HINT_TAG,
+            b"ENC",
+            ACTION_HINT_MAGIC,
+            &*self.nk_view,
+            note_cm,
+            nonce,
+        ]));
+        let mut ct = [0u8; 32];
+        for i in 0..32 {
+            ct[i] = hint_payload[i] ^ pad[i];
+        }
+        let len_le = 32u64.to_le_bytes();
+        let mac = tshake32(&[
+            ACTION_HINT_TAG,
+            b"MAC",
+            ACTION_HINT_MAGIC,
+            &*self.nk_view,
+            note_cm,
+            nonce,
+            &len_le,
+            &ct,
+        ]);
+        let mut out = [0u8; ACTION_HINT_SEALED_LEN];
+        out[0..8].copy_from_slice(ACTION_HINT_MAGIC);
+        out[8..24].copy_from_slice(nonce);
+        out[24..56].copy_from_slice(&ct);
+        out[56..88].copy_from_slice(&mac);
+        Ok(out)
+    }
+
+    /// Verify MAC and decrypt a versioned (`DRGHINT2`, `88 B`) self-recovery action hint posted
+    /// on-chain alongside `note_cm` (`M2`). Any bit flip or wrong `note_cm` fails closed!
+    pub fn open_action_hint(
+        &self,
+        note_cm: &[u8; 32],
+        sealed_hint: &[u8; ACTION_HINT_SEALED_LEN],
+    ) -> Result<Zeroizing<[u8; 32]>, PasskeyError> {
+        if &sealed_hint[0..8] != ACTION_HINT_MAGIC {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "malformed DRGHINT2 action hint magic".into(),
+            });
+        }
+        let nonce: &[u8; ACTION_HINT_NONCE_BYTES] = sealed_hint[8..24].try_into().unwrap();
+        let ct: &[u8; 32] = sealed_hint[24..56].try_into().unwrap();
+        let tag: &[u8; 32] = sealed_hint[56..88].try_into().unwrap();
+        let len_le = 32u64.to_le_bytes();
+        let expected_mac = tshake32(&[
+            ACTION_HINT_TAG,
+            b"MAC",
+            ACTION_HINT_MAGIC,
+            &*self.nk_view,
+            note_cm,
+            nonce,
+            &len_le,
+            ct,
+        ]);
+        if !ct_eq_32(tag, &expected_mac) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "action hint MAC verification failed".into(),
+            });
+        }
+        let pad = Zeroizing::new(tshake32(&[
+            ACTION_HINT_TAG,
+            b"ENC",
+            ACTION_HINT_MAGIC,
+            &*self.nk_view,
+            note_cm,
+            nonce,
+        ]));
+        let mut pt = Zeroizing::new([0u8; 32]);
+        for i in 0..32 {
+            pt[i] = ct[i] ^ pad[i];
+        }
+        Ok(pt)
+    }
+
+    /// Decapsulate, authenticate, and unpad a `DRGDISC2` FIPS 203 `ML-KEM-1024` note-discovery
+    /// envelope into a zeroizing buffer (`M8`).
+    pub fn open_note_discovery(&self, env: &NoteDiscoveryEnvelope) -> Result<Zeroizing<Vec<u8>>, PasskeyError> {
+        let ct_len = env.ciphertext.len();
+        if ct_len == 0
+            || ct_len > MAX_NOTE_DISCOVERY_CIPHERTEXT
+            || ct_len % NOTE_DISCOVERY_BUCKET_BYTES != 0
+        {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "note discovery ciphertext length is not a valid 512 B bucket".into(),
+            });
+        }
+        let expected_hint = compute_ephemeral_hint_tag(&self.dir_id, &env.kem_ciphertext);
+        if ((env.hint_tag[0] ^ expected_hint[0]) | (env.hint_tag[1] ^ expected_hint[1])) != 0 {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "note discovery ephemeral hint tag does not match this custody key".into(),
             });
         }
         let ss = Zeroizing::new(self.dk_mlkem1024.decapsulate(&env.kem_ciphertext).map_err(|e| {
@@ -531,11 +1267,12 @@ impl FaceIdPrfCustody {
                 reason: format!("ML-KEM-1024 decapsulation failed: {e}"),
             }
         })?);
-        let len_le = (env.ciphertext.len() as u64).to_le_bytes();
+        let len_le = (ct_len as u64).to_le_bytes();
         let expected_mac = tshake32(&[
             NOTE_DISCOVERY_MAC_TAG,
             &*ss,
-            &env.dir_id,
+            &self.dir_id,
+            &env.hint_tag,
             &env.kem_ciphertext,
             &len_le,
             &env.ciphertext,
@@ -546,16 +1283,46 @@ impl FaceIdPrfCustody {
                 reason: "note discovery MAC authentication failed (tampered or wrong recipient)".into(),
             });
         }
-        let mut keystream = Zeroizing::new(vec![0u8; env.ciphertext.len()]);
+        let mut keystream = Zeroizing::new(vec![0u8; ct_len]);
         tshake_into(
-            &[NOTE_DISCOVERY_KEY_TAG, &*ss, &env.dir_id, &env.kem_ciphertext],
+            &[
+                NOTE_DISCOVERY_KEY_TAG,
+                &*ss,
+                &self.dir_id,
+                &env.hint_tag,
+                &env.kem_ciphertext,
+            ],
             &mut keystream,
         );
-        let mut pt = Vec::with_capacity(env.ciphertext.len());
+        let mut padded = Zeroizing::new(Vec::with_capacity(ct_len));
         for (&c, &k) in env.ciphertext.iter().zip(keystream.iter()) {
-            pt.push(c ^ k);
+            padded.push(c ^ k);
         }
-        Ok(pt)
+        let pt_len = u16::from_le_bytes([padded[0], padded[1]]) as usize;
+        let expected_padded_len = (2 + pt_len)
+            .div_ceil(NOTE_DISCOVERY_BUCKET_BYTES)
+            .max(1)
+            * NOTE_DISCOVERY_BUCKET_BYTES;
+        if pt_len > MAX_NOTE_DISCOVERY_PLAINTEXT
+            || 2 + pt_len > ct_len
+            || ct_len != expected_padded_len
+        {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "invalid DRGDISC2 padded plaintext length".into(),
+            });
+        }
+        let mut pad_or = 0u8;
+        for &b in &padded[2 + pt_len..] {
+            pad_or |= b;
+        }
+        if pad_or != 0 {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "non-zero DRGDISC2 canonical padding byte".into(),
+            });
+        }
+        Ok(Zeroizing::new(padded[2..2 + pt_len].to_vec()))
     }
 
     /// Derive a deterministic `32 B` `PayWord` root seed for `(tab_id, chain_id)` purely from
@@ -603,6 +1370,9 @@ pub enum GuardianVendor {
 }
 
 impl GuardianVendor {
+    /// Highest tag reserved for built-in vendor variants (`0..=4`).
+    pub const MAX_BUILTIN_TAG: u8 = 4;
+
     pub const fn tag(self) -> u8 {
         match self {
             Self::AppleSecureEnclave => 0,
@@ -612,6 +1382,12 @@ impl GuardianVendor {
             Self::PqColdKey => 4,
             Self::Custom(v) => v,
         }
+    }
+
+    /// Whether `self` uses a canonical non-aliasing vendor representation (`Custom(0..=4)` is
+    /// rejected because it aliases a built-in vendor tag; `H3`).
+    pub const fn is_canonical(self) -> bool {
+        !matches!(self, Self::Custom(v) if v <= Self::MAX_BUILTIN_TAG)
     }
 
     pub const fn from_tag(tag: u8) -> Self {
@@ -642,6 +1418,15 @@ pub struct GuardianMember {
 
 impl GuardianMember {
     pub fn validate(&self) -> Result<(), PasskeyError> {
+        if !self.vendor.is_canonical() {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "guardian-policy",
+                reason: format!(
+                    "non-canonical GuardianVendor::Custom({}) aliases built-in vendor tag 0..=4",
+                    self.vendor.tag()
+                ),
+            });
+        }
         let has_pk = self
             .passkey_key_commitment
             .is_some_and(|c| !ct_eq_32(&c, &[0u8; 32]));
@@ -724,8 +1509,10 @@ impl GuardianPolicy {
                 reason: format!("min_distinct_vendors {min_v} must be in 1..={t}"),
             });
         }
-        let mut vendors = BTreeSet::new();
+        let mut vendor_tags = BTreeSet::new();
         let mut seen_leaves = BTreeSet::new();
+        let mut seen_passkeys = BTreeSet::new();
+        let mut seen_pq_keys = BTreeSet::new();
         let mut pq_capable = 0usize;
         for m in &self.members {
             m.validate()?;
@@ -736,17 +1523,33 @@ impl GuardianPolicy {
                     reason: "duplicate guardian member in policy".into(),
                 });
             }
-            vendors.insert(m.vendor);
+            if let Some(pk) = m.passkey_key_commitment
+                && !seen_passkeys.insert(pk)
+            {
+                return Err(PasskeyError::Rejected {
+                    coprocessor: "guardian-policy",
+                    reason: "duplicate guardian passkey_key_commitment across members".into(),
+                });
+            }
+            if let Some(pq) = m.pq_key_id
+                && !seen_pq_keys.insert(pq)
+            {
+                return Err(PasskeyError::Rejected {
+                    coprocessor: "guardian-policy",
+                    reason: "duplicate guardian pq_key_id across members".into(),
+                });
+            }
+            vendor_tags.insert(m.vendor.tag());
             if m.pq_key_id.is_some() {
                 pq_capable += 1;
             }
         }
-        if vendors.len() < min_v {
+        if vendor_tags.len() < min_v {
             return Err(PasskeyError::Rejected {
                 coprocessor: "guardian-policy",
                 reason: format!(
                     "enrolled distinct vendors {} < required min_distinct_vendors {min_v}",
-                    vendors.len()
+                    vendor_tags.len()
                 ),
             });
         }
@@ -875,7 +1678,9 @@ where
     }
 
     let mut verified_indices = BTreeSet::new();
-    let mut verified_vendors = BTreeSet::new();
+    let mut verified_vendor_tags = BTreeSet::new();
+    let mut verified_passkeys = BTreeSet::new();
+    let mut verified_pq_keys = BTreeSet::new();
     let mut verified_pq_legs = 0usize;
 
     for approval in approvals {
@@ -886,6 +1691,7 @@ where
                 reason: format!("guardian member_index {idx} out of bounds"),
             });
         };
+        member.validate()?;
         if !verified_indices.insert(approval.member_index) {
             return Err(PasskeyError::Rejected {
                 coprocessor: "guardian-recovery",
@@ -896,6 +1702,12 @@ where
         let challenge = guardian_recovery_challenge(expected_owner_root, action_digest, approval.member_index);
 
         if let Some(expected_kc) = member.passkey_key_commitment {
+            if !verified_passkeys.insert(expected_kc) {
+                return Err(PasskeyError::Rejected {
+                    coprocessor: "guardian-recovery",
+                    reason: format!("duplicate guardian passkey_key_commitment at member {idx}"),
+                });
+            }
             let Some((stmt, proof)) = &approval.passkey_proof else {
                 return Err(PasskeyError::Rejected {
                     coprocessor: "guardian-recovery",
@@ -919,6 +1731,12 @@ where
         }
 
         if let Some(expected_pq_id) = member.pq_key_id {
+            if !verified_pq_keys.insert(expected_pq_id) {
+                return Err(PasskeyError::Rejected {
+                    coprocessor: "guardian-recovery",
+                    reason: format!("duplicate guardian pq_key_id at member {idx}"),
+                });
+            }
             let Some(sig) = &approval.pq_signature else {
                 return Err(PasskeyError::Rejected {
                     coprocessor: "guardian-recovery",
@@ -934,7 +1752,7 @@ where
             verified_pq_legs += 1;
         }
 
-        verified_vendors.insert(member.vendor);
+        verified_vendor_tags.insert(member.vendor.tag());
     }
 
     if verified_indices.len() < usize::from(policy.threshold) {
@@ -947,12 +1765,12 @@ where
             ),
         });
     }
-    if verified_vendors.len() < usize::from(policy.min_distinct_vendors) {
+    if verified_vendor_tags.len() < usize::from(policy.min_distinct_vendors) {
         return Err(PasskeyError::Rejected {
             coprocessor: "guardian-recovery",
             reason: format!(
                 "insufficient distinct guardian vendors: {} < {}",
-                verified_vendors.len(),
+                verified_vendor_tags.len(),
                 policy.min_distinct_vendors
             ),
         });
@@ -1037,26 +1855,66 @@ mod tests {
         let recipient = FaceIdPrfCustody::from_prf_secret([0xA1u8; 32]).unwrap();
         let stranger = FaceIdPrfCustody::from_prf_secret([0xB2u8; 32]).unwrap();
         let note_opening = b"DRGPN5_NOTE:asset=USDC,amount=125000000,salt=0123456789abcdef";
-        let seed = [0x77u8; 32];
+        let seed_1 = [0x77u8; 32];
+        let seed_2 = [0x78u8; 32];
 
         let env = seal_note_discovery(
             recipient.mlkem1024_encapsulation_key(),
             &recipient.dir_id(),
             note_opening,
-            &seed,
         )
         .unwrap();
+        // Default `seal_note_discovery` draws fresh OS CSPRNG entropy so two calls for the same
+        // recipient and plaintext produce completely distinct ciphertexts and KEM encapsulations (H5)!
+        let env_second = seal_note_discovery(
+            recipient.mlkem1024_encapsulation_key(),
+            &recipient.dir_id(),
+            note_opening,
+        )
+        .unwrap();
+        assert_ne!(env.kem_ciphertext, env_second.kem_ciphertext);
+        assert_ne!(env.ciphertext, env_second.ciphertext);
+        let _ = (seed_1, seed_2);
         let wire = env.encode().unwrap();
+        assert_eq!(wire.len(), NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES);
+        assert_eq!(env.ciphertext.len(), NOTE_DISCOVERY_BUCKET_BYTES);
+        // Zero static 32-byte dir_id leakage anywhere in the wire envelope.
+        assert!(
+            !wire.windows(32).any(|w| w == recipient.dir_id().as_slice()),
+            "DRGDISC2 wire envelope must not leak static 32 B dir_id"
+        );
+
+        // Memo-kind length indistinguishability: 151 B, 247 B, and 463 B plaintexts all produce
+        // the exact same 2,126 B wire envelope with ephemeral 16-bit hint tags.
+        let env_151 = seal_note_discovery(
+            recipient.mlkem1024_encapsulation_key(),
+            &recipient.dir_id(),
+            &[0x11u8; 151],
+        )
+        .unwrap();
+        let env_463 = seal_note_discovery(
+            recipient.mlkem1024_encapsulation_key(),
+            &recipient.dir_id(),
+            &[0x22u8; 463],
+        )
+        .unwrap();
+        assert_eq!(env_151.encode().unwrap().len(), NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES);
+        assert_eq!(env_463.encode().unwrap().len(), NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES);
+
         let decoded = NoteDiscoveryEnvelope::decode(&wire).unwrap();
         assert_eq!(decoded, env);
 
         let recovered = recipient.open_note_discovery(&decoded).unwrap();
         assert_eq!(recovered.as_slice(), note_opening);
 
-        // Stranger cannot decrypt (wrong dir_id and wrong dk_1024).
+        // Stranger cannot decrypt (wrong hint tag and wrong dk_1024).
         assert!(stranger.open_note_discovery(&decoded).is_err());
 
-        // Flipping any ciphertext or KEM ciphertext byte fails MAC verification.
+        // Flipping hint tag, any ciphertext byte, or any KEM ciphertext byte fails verification.
+        let mut bad_hint = decoded.clone();
+        bad_hint.hint_tag[0] ^= 0x01;
+        assert!(recipient.open_note_discovery(&bad_hint).is_err());
+
         let mut bad_ct = decoded.clone();
         bad_ct.ciphertext[0] ^= 0x80;
         assert!(recipient.open_note_discovery(&bad_ct).is_err());
@@ -1073,24 +1931,35 @@ mod tests {
         let cm_b = [0x22u8; 32];
         let hint_plain = [0xCDu8; 32];
 
-        let masked = custody.seal_action_hint(&cm_a, &hint_plain);
-        assert_ne!(masked, hint_plain);
-        assert_eq!(*custody.open_action_hint(&cm_a, &masked), hint_plain);
-        assert_ne!(*custody.open_action_hint(&cm_b, &masked), hint_plain);
+        let sealed_hint1 = custody.seal_action_hint(&cm_a, &hint_plain).unwrap();
+        let sealed_hint2 = custody.seal_action_hint(&cm_a, &hint_plain).unwrap();
+        assert_ne!(sealed_hint1, sealed_hint2, "action hints must draw fresh nonces");
+        assert_eq!(*custody.open_action_hint(&cm_a, &sealed_hint1).unwrap(), hint_plain);
+        assert!(custody.open_action_hint(&cm_b, &sealed_hint1).is_err(), "wrong note_cm must fail MAC");
+        // M2 tooth: flipping any bit in ciphertext or MAC must fail authentication before recovery!
+        let mut flipped_hint = sealed_hint1;
+        flipped_hint[30] ^= 0x01;
+        assert!(custody.open_action_hint(&cm_a, &flipped_hint).is_err());
 
-        // Selective per-note audit viewing key opens ONLY cm_a, never cm_b.
+        // Selective per-note audit viewing key opens ONLY cm_a, never cm_b, and never reuses keystream (H5.B)!
         let vk_a = custody.derive_note_viewing_key(&cm_a);
         let vk_b = custody.derive_note_viewing_key(&cm_b);
         assert_ne!(*vk_a, *vk_b);
         assert_ne!(*vk_a, *custody.nk_view());
 
-        let audit_blob = seal_audit_note_opening(&vk_a, &cm_a, b"amount=5000000,asset=SOL");
+        let audit_blob1 = seal_audit_note_opening(&vk_a, &cm_a, b"amount=5000000,asset=SOL").unwrap();
+        let audit_blob2 = seal_audit_note_opening(&vk_a, &cm_a, b"amount=9000000,asset=SOL").unwrap();
+        assert_ne!(
+            &audit_blob1[8..8 + AUDIT_NONCE_BYTES],
+            &audit_blob2[8..8 + AUDIT_NONCE_BYTES],
+            "repeated per-note audit openings must use distinct random nonces"
+        );
         assert_eq!(
-            open_audit_note_opening(&vk_a, &cm_a, &audit_blob).unwrap(),
+            open_audit_note_opening(&vk_a, &cm_a, &audit_blob1).unwrap().as_slice(),
             b"amount=5000000,asset=SOL"
         );
-        assert!(open_audit_note_opening(&vk_b, &cm_a, &audit_blob).is_err());
-        assert!(open_audit_note_opening(&vk_a, &cm_b, &audit_blob).is_err());
+        assert!(open_audit_note_opening(&vk_b, &cm_a, &audit_blob1).is_err());
+        assert!(open_audit_note_opening(&vk_a, &cm_b, &audit_blob1).is_err());
     }
 
     #[test]
@@ -1226,5 +2095,151 @@ mod tests {
             verify_test_pq_mac,
         )
         .is_err());
+
+        // H3 tooth A: same PQ key or passkey commitment enrolled across multiple members with
+        // distinct vendor tags MUST be rejected!
+        let dup_pq_policy = GuardianPolicy {
+            threshold: 2,
+            min_distinct_vendors: 2,
+            require_conjunctive_pq: true,
+            members: vec![
+                GuardianMember {
+                    vendor: GuardianVendor::AppleSecureEnclave,
+                    passkey_key_commitment: None,
+                    pq_key_id: Some([0xDDu8; 32]),
+                },
+                GuardianMember {
+                    vendor: GuardianVendor::AndroidTitan,
+                    passkey_key_commitment: None,
+                    pq_key_id: Some([0xDDu8; 32]),
+                },
+            ],
+        };
+        assert!(dup_pq_policy.validate().is_err());
+
+        let dup_pk_policy = GuardianPolicy {
+            threshold: 2,
+            min_distinct_vendors: 2,
+            require_conjunctive_pq: false,
+            members: vec![
+                GuardianMember {
+                    vendor: GuardianVendor::AppleSecureEnclave,
+                    passkey_key_commitment: Some([0xEEu8; 32]),
+                    pq_key_id: None,
+                },
+                GuardianMember {
+                    vendor: GuardianVendor::WindowsHelloTpm,
+                    passkey_key_commitment: Some([0xEEu8; 32]),
+                    pq_key_id: None,
+                },
+            ],
+        };
+        assert!(dup_pk_policy.validate().is_err());
+
+        // H3 tooth B: `GuardianVendor::Custom(0..=4)` aliasing built-in vendor tags MUST be rejected!
+        for alias_tag in 0..=4u8 {
+            let alias_policy = GuardianPolicy {
+                threshold: 2,
+                min_distinct_vendors: 2,
+                require_conjunctive_pq: true,
+                members: vec![
+                    GuardianMember {
+                        vendor: GuardianVendor::from_tag(alias_tag),
+                        passkey_key_commitment: None,
+                        pq_key_id: Some([0xB1u8; 32]),
+                    },
+                    GuardianMember {
+                        vendor: GuardianVendor::Custom(alias_tag),
+                        passkey_key_commitment: None,
+                        pq_key_id: Some([0xB2u8; 32]),
+                    },
+                ],
+            };
+            assert!(
+                alias_policy.validate().is_err(),
+                "Custom({alias_tag}) aliasing built-in vendor tag must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_vk_audit_is_domain_separated_read_only_and_enforces_scope() {
+        let prf = [0x6Bu8; 32];
+        let custody = FaceIdPrfCustody::from_prf_secret(prf).unwrap();
+        let sk_v2 = derive_spend_key_domain_separated(&prf);
+
+        // Domain separation between VIEW-AUDIT/v1, SPEND/v1, SPEND-KEY/v1, and VIEW/v1.
+        assert_ne!(custody.vk_audit_root(), custody.sk_spend());
+        assert_ne!(custody.vk_audit_root(), &*sk_v2);
+        assert_ne!(custody.vk_audit_root(), custody.nk_view());
+        assert_eq!(custody.vk_audit_root(), &*derive_vk_audit_root(&prf));
+
+        // Scoped viewing key cannot pass Branch-0 spend verification (zero spend authority).
+        let guard_root = [0x91u8; 32];
+        let owner_root = custody.owner_root(&guard_root);
+        let scope_in_only = ViewingKeyScope {
+            scope_id: [0xA0u8; 32],
+            epoch_start: 100,
+            epoch_end: 200,
+            allow_incoming: true,
+            allow_outgoing: false,
+        };
+        let vk = custody.derive_scoped_viewing_key(scope_in_only).unwrap();
+        assert_ne!(vk.vk_audit(), custody.sk_spend());
+        assert!(verify_owner_branch0_fast_path(vk.vk_audit(), &guard_root, &owner_root).is_err());
+        assert!(verify_owner_branch0_fast_path(custody.vk_audit_root(), &guard_root, &owner_root).is_err());
+        assert!(vk.verify_note_owner_root(&guard_root, &owner_root));
+        assert!(!vk.verify_note_owner_root(&[0x92u8; 32], &owner_root));
+
+        let entry_in = AuditHistoryEntry {
+            direction: AuditNoteDirection::Incoming,
+            epoch: 150,
+            leaf_idx: 7,
+            pool_scope: [0x11u8; 32],
+            note_cm: [0x22u8; 32],
+            guardian_policy_root: guard_root,
+            poi_link_commit: [0x33u8; 32],
+            note_preimage: [0x44u8; 135],
+            memo: b"salary-invoice-2026-12".to_vec(),
+        };
+        let sealed = vk.seal_history_entry(&entry_in).unwrap();
+        let sealed2 = vk.seal_history_entry(&entry_in).unwrap();
+        assert_ne!(
+            &sealed[8..8 + AUDIT_NONCE_BYTES],
+            &sealed2[8..8 + AUDIT_NONCE_BYTES],
+            "audit history exports must use fresh random nonces (H5.C)"
+        );
+        assert_eq!(vk.open_history_entry(&sealed).unwrap(), entry_in);
+
+        // L2 tooth: oversized u32::MAX ct_len in header fails closed without overflow or allocation!
+        let mut huge_len_hdr = sealed.clone();
+        let ct_len_off = 8 + AUDIT_NONCE_BYTES + 1 + 8 + 32;
+        huge_len_hdr[ct_len_off..ct_len_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(vk.open_history_entry(&huge_len_hdr).is_err());
+
+        // M8 check: redacted Debug on AuditHistoryEntry!
+        let entry_dbg = format!("{entry_in:?}");
+        assert!(entry_dbg.contains("<redacted>") && !entry_dbg.contains("salary-invoice"));
+
+        // Tampering ciphertext/MAC fails closed.
+        let mut tampered = sealed.clone();
+        tampered[82] ^= 0x01;
+        assert!(vk.open_history_entry(&tampered).is_err());
+
+        // Different scope cannot decrypt.
+        let other_scope = ViewingKeyScope {
+            scope_id: [0xA1u8; 32],
+            ..scope_in_only
+        };
+        let vk_other = custody.derive_scoped_viewing_key(other_scope).unwrap();
+        assert!(vk_other.open_history_entry(&sealed).is_err());
+
+        // Outgoing entry rejected by incoming-only scope; out-of-window epoch rejected.
+        let mut entry_out = entry_in.clone();
+        entry_out.direction = AuditNoteDirection::Outgoing;
+        assert!(vk.seal_history_entry(&entry_out).is_err());
+        let mut entry_late = entry_in;
+        entry_late.epoch = 201;
+        assert!(vk.seal_history_entry(&entry_late).is_err());
     }
 }

@@ -1,0 +1,4823 @@
+//! `.zolean`: Holographic 48-byte `EnvRoot`, narrow ragged `ZkLeanSemVm`, universal rule-hiding
+//! `ZkHolSemVm`, and multi-ZKP `DRGLINK/BUS/v1` theorem linking & code reflection on `sem_vm`.
+//!
+//! Single-source circuits and soundness theorems live in `panzk/lean/PanZk/ZkLean/SemVmBook.lean`:
+//! * `zklean_semvm.sembook` (16 narrow regions `R_0..R_15`, compiled by `SemReg.compile`);
+//! * `zkhol_semvm.sembook` (11 universal rule-hiding HOL regions `R_0..R_10`, compiled by `SemReg.compile`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use dsig_binfield::wire::{Reader, Writer};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTarget, BinZkProfile};
+
+use crate::sem_vm::{
+    ArenaShape, CondSClkEnvelope, EnvelopeBucket, SemExecution, SemOutcome,
+    SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof,
+};
+#[cfg(test)]
+use crate::zkhol::Step as HolStep;
+use crate::zkhol::{
+    self, Dag as HolDag, MRow as HolMRow, Node as HolNode, Tables as HolTables, View as HolView,
+};
+use crate::zklean::ZkLeanTables;
+
+/// Embedded Lean-emitted 16-region `ZkLeanSemVm` book (`PanZk.ZkLean.SemVmBook.zkLeanSemBook`).
+pub const ZKLEAN_SEMVM_SEMBOOK: &[u8] = include_bytes!("../artifacts/zolean/zklean_semvm.sembook");
+/// Embedded Lean-emitted 11-region universal `ZkHolSemVm` book (`PanZk.ZkLean.SemVmBook.zkHolSemBook`).
+pub const ZKHOL_SEMVM_SEMBOOK: &[u8] = include_bytes!("../artifacts/zolean/zkhol_semvm.sembook");
+/// Lean-emitted 48-byte `SemVmBookDigest` table for the `.zolean` books.
+pub const ZOLEAN_BOOK_DIGESTS_TXT: &str = include_str!("../artifacts/zolean/zolean_book_digests.txt");
+
+/// Canonical `.zolean` wire magic (`1` word on [`dsig_binfield::wire`]).
+pub const ZOLEAN_WIRE_MAGIC: &[u8; 8] = b"ZOLN0001";
+
+/// Default 48-bit `DRGLINK/BUS/v1` schema identifier for 256-bit `ZkLean` proposition `exprHash` links
+/// (fits in `hdr >> 16` of `R_8: check_cite_and_ctx` `sub = 3`).
+pub const ZOLEAN_PROP_BUS_SCHEMA: u64 = 0x5052_4F50_5631; // "PROPV1"
+
+// Domain constants matching `PanZk.ZkLean.SemVmBook` bit-for-bit:
+pub use crate::{DOM_DRGLINK_A, DOM_DRGLINK_B, ts12};
+pub const DOM_ZOLEAN_PRE: u64 = 0x5A4F_4C4E_5052_4531; // "ZOLNPRE1"
+pub const DOM_ZOLEAN_GOAL: u64 = 0x5A4F_4C4E_474F_414C; // "ZOLNGOAL"
+pub const DOM_ENV_ROOT: u64 = 0x5A4C_454E_5652_5431; // "ZLENVRT1"
+pub const DOM_ENV_LEAF: u64 = 0x5A4C_454E_564C_4631; // "ZLENVLF1"
+pub const DOM_LVL_NODE: u64 = 0x5A4C_4C56_4C4E_4431; // "ZLLVLND1"
+pub const DOM_LVL_CERT: u64 = 0x5A4C_4C56_4C43_5431; // "ZLLVLCT1"
+pub const DOM_EXPR_NODE: u64 = 0x5A4C_4558_504E_4431; // "ZLEXPND1"
+pub const DOM_EXPR_CERT: u64 = 0x5A4C_4558_5043_5431; // "ZLEXPCT1"
+pub const DOM_FACT_CUT: u64 = 0x5A4C_4643_5443_5431; // "ZLFCTCT1"
+pub const DOM_HOL_ROOT: u64 = 0x5A48_4F4C_524F_4F54; // "ZHOLROOT"
+pub const DOM_HOL_LEAF: u64 = 0x5A48_4F4C_4C45_4146; // "ZHOLLEAF"
+pub const DOM_HOL_NODE: u64 = 0x5A48_4F4C_4E4F_4445; // "ZHOLNODE"
+pub const DOM_HOL_SEM: u64 = 0x5A48_4F4C_5345_4D31; // "ZHOLSEM1"
+pub const DOM_HOL_MEMO: u64 = 0x5A48_4F4C_4D45_4D4F; // "ZHOLMEMO"
+pub const DOM_HOL_STEP: u64 = 0x5A48_4F4C_5354_4550; // "ZHOLSTEP"
+pub const DOM_HOL_ENV: u64 = 0x5A48_4F4C_454E_5631; // "ZHOLENV1"
+
+pub const EMPTY_CTX_SENTINEL: u32 = 0xFFFF_FFFF;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZoleanError {
+    SorryAxiomRefused,
+    InvalidWitness(String),
+    BookDigestMismatch,
+    /// The certificate proves a statement other than the one the verifier asked for.
+    StatementMismatch(&'static str),
+    LinkMismatch(&'static str),
+    ExecutionTrapped(SemOutcome),
+    UpgradeRefused(&'static str),
+    SemVm(SemVmError),
+    Codec,
+}
+
+impl From<SemVmError> for ZoleanError {
+    fn from(e: SemVmError) -> Self {
+        ZoleanError::SemVm(e)
+    }
+}
+
+#[inline]
+pub fn pack32(lo: u64, hi: u64) -> u64 {
+    (lo & 0xFFFF_FFFF) | ((hi & 0xFFFF_FFFF) << 32)
+}
+
+pub fn words_to_digest48(words: [u64; 6]) -> BinDigest {
+    let mut out = [0u8; BIN_DIGEST_BYTES];
+    for (i, w) in words.into_iter().enumerate() {
+        out[8 * i..8 * (i + 1)].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+pub fn digest48_to_words(d: &BinDigest) -> [u64; 6] {
+    core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * (i + 1)].try_into().unwrap()))
+}
+
+fn extend_to_digest48(lo: [u64; 4], ext_dom: u64, aux0: u64, aux1: u64) -> BinDigest {
+    let hi = ts12([ext_dom, lo[0], lo[1], lo[2], lo[3], aux0, aux1, 0]);
+    words_to_digest48([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]])
+}
+
+/// Cached `ZkLeanSemVm` program loaded from `zklean_semvm.sembook`.
+pub fn zklean_semvm_program() -> &'static SemVmProgram {
+    static PROG: OnceLock<SemVmProgram> = OnceLock::new();
+    PROG.get_or_init(|| {
+        SemVmProgram::from_lean_book_bytes(ZKLEAN_SEMVM_SEMBOOK)
+            .expect("valid Lean-emitted zklean_semvm.sembook")
+    })
+}
+
+/// Cached `ZkHolSemVm` program loaded from `zkhol_semvm.sembook`.
+pub fn zkhol_semvm_program() -> &'static SemVmProgram {
+    static PROG: OnceLock<SemVmProgram> = OnceLock::new();
+    PROG.get_or_init(|| {
+        SemVmProgram::from_lean_book_bytes(ZKHOL_SEMVM_SEMBOOK)
+            .expect("valid Lean-emitted zkhol_semvm.sembook")
+    })
+}
+
+// ------------------------------------------------------------------------------------------------
+// Binary `TurboShake12` Merkle Tree & Even-Aligned `sem_vm` Initial-Arena Builder
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct MerkleTable {
+    depth: usize,
+    layers: Vec<Vec<[u64; 4]>>,
+    root: [u64; 4],
+}
+
+impl MerkleTable {
+    fn build(leaves: &[[u64; 4]]) -> Self {
+        if leaves.is_empty() {
+            return Self { depth: 0, layers: Vec::new(), root: [0; 4] };
+        }
+        let cap = leaves.len().next_power_of_two();
+        let depth = cap.trailing_zeros() as usize;
+        let mut cur = Vec::with_capacity(cap);
+        cur.extend_from_slice(leaves);
+        cur.resize(cap, [0u64; 4]);
+        let mut layers = Vec::with_capacity(depth + 1);
+        layers.push(cur.clone());
+        for _ in 0..depth {
+            let mut next = Vec::with_capacity(cur.len() / 2);
+            for pair in cur.chunks_exact(2) {
+                let l = pair[0];
+                let r = pair[1];
+                next.push(ts12([l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]]));
+            }
+            layers.push(next.clone());
+            cur = next;
+        }
+        let root = cur[0];
+        Self { depth, layers, root }
+    }
+
+    fn path(&self, mut idx: usize) -> Vec<[u64; 4]> {
+        let mut out = Vec::with_capacity(self.depth);
+        for d in 0..self.depth {
+            out.push(self.layers[d][idx ^ 1]);
+            idx >>= 1;
+        }
+        out
+    }
+}
+
+struct ArenaBuilder {
+    words: Vec<u64>,
+}
+
+impl ArenaBuilder {
+    fn new() -> Self {
+        // Reserve cells 0 and 1 (`[0, 0, 0, 0]`) as the even-aligned null/zero sentinel.
+        Self { words: vec![0, 0, 0, 0] }
+    }
+
+    fn next_cell(&self) -> u64 {
+        (self.words.len() / 2) as u64
+    }
+
+    fn align_even(&mut self) {
+        if !self.next_cell().is_multiple_of(2) {
+            self.words.extend_from_slice(&[0, 0]);
+        }
+    }
+
+    fn alloc_pair(&mut self, fst: u64, snd: u64) -> u64 {
+        let c = self.next_cell();
+        self.words.push(fst);
+        self.words.push(snd);
+        c
+    }
+
+    fn alloc_pairs(&mut self, pairs: &[(u64, u64)]) -> u64 {
+        if pairs.is_empty() {
+            return 0;
+        }
+        let base = self.next_cell();
+        for &(a, b) in pairs {
+            self.words.push(a);
+            self.words.push(b);
+        }
+        base
+    }
+
+    fn alloc_even_quad(&mut self, q: [u64; 4]) -> u64 {
+        self.align_even();
+        let c = self.next_cell();
+        self.words.extend_from_slice(&q);
+        c
+    }
+
+    fn alloc_even_words(&mut self, ws: &[u64]) -> u64 {
+        assert_eq!(ws.len() % 2, 0);
+        self.align_even();
+        let c = self.next_cell();
+        self.words.extend_from_slice(ws);
+        c
+    }
+
+    fn alloc_merkle_path(&mut self, sibs: &[[u64; 4]]) -> u64 {
+        let mut head = 0u64;
+        for sib in sibs.iter().rev() {
+            let sp = self.alloc_even_quad(*sib);
+            head = self.alloc_pair(sp, head);
+        }
+        head
+    }
+
+    fn finish(self) -> Vec<u64> {
+        self.words
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Salted `DRGLINK/BUS/v1` Bus Ports & Settlement Root Derivation
+// ------------------------------------------------------------------------------------------------
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusPortDir {
+    /// Exports this certificate's proved goal proposition (`w0..w3 == goal_expr_hash[0..4]`).
+    Export = 0,
+    /// Imports an external theorem hypothesis into `R_8` (`sub = 3: BusImportHyp`).
+    ImportHyp = 1,
+}
+
+impl BusPortDir {
+    pub const fn bit(self) -> u64 {
+        self as u64
+    }
+}
+
+/// Public salted 48-byte bus-port commitment inside a [`ZoleanCert`] (hides both witness & salt).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoleanBusPort {
+    pub direction: BusPortDir,
+    pub schema: u64,
+    pub commit: BinDigest,
+}
+
+/// Private bus-port witness (`exprHash256` payload + 256-bit salt) supplied to the prover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoleanBusWitness {
+    pub direction: BusPortDir,
+    pub schema: u64,
+    pub payload_words: [u64; 4],
+    pub salt: [u64; 4],
+}
+
+impl ZoleanBusWitness {
+    /// Compute `TurboShake12("DRGLINK/BUS/v1" || schema || words || salt)` (full 384-bit / 48-byte [`BinDigest`]).
+    pub fn commit48(&self) -> BinDigest {
+        crate::drglink_bus_commit48(self.schema, self.payload_words, self.salt)
+    }
+
+    pub fn to_public(&self) -> ZoleanBusPort {
+        ZoleanBusPort {
+            direction: self.direction,
+            schema: self.schema,
+            commit: self.commit48(),
+        }
+    }
+}
+
+pub fn fold_bus_port_commits(ports: &[ZoleanBusPort]) -> [u64; 6] {
+    let mut acc = [0u64; 6];
+    for (slot, p) in ports.iter().enumerate() {
+        let dir_slot = p.direction.bit() | ((slot as u64) << 1);
+        let cw = digest48_to_words(&p.commit);
+        let f = ts12([acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], dir_slot, p.schema]);
+        let n_lo = ts12([f[0], f[1], f[2], f[3], cw[0], cw[1], cw[2], cw[3]]);
+        let n_hi = ts12([
+            f[0] ^ (DOM_DRGLINK_A ^ 1),
+            f[1],
+            cw[4],
+            cw[5],
+            dir_slot,
+            p.schema,
+            cw[0],
+            cw[2],
+        ]);
+        acc = [n_lo[0], n_lo[1], n_lo[2], n_lo[3], n_hi[0], n_hi[1]];
+    }
+    acc
+}
+
+fn compute_zolean_roots(
+    env_root: &BinDigest,
+    bus_acc: [u64; 6],
+    goal_hash: &BinDigest,
+    mode_flag: u64,
+) -> ([u64; 4], [u64; 4]) {
+    let er = digest48_to_words(env_root);
+    let gh = digest48_to_words(goal_hash);
+    // `er[5] & 0xFF` carries `env_depth` (`th_depth` for HOL) deterministically so the verifier
+    // needs zero private metadata to reconstruct `bindPre`!
+    let env_depth = er[5] & 0xFF;
+    let p = ts12([DOM_ZOLEAN_PRE, er[0], er[1], er[2], er[3], er[4], er[5], env_depth]);
+    let bp = ts12([p[0], p[1], p[2], p[3], bus_acc[0], bus_acc[1], bus_acc[2], bus_acc[3]]);
+    let bind_pre = ts12([bp[0], bp[1], bp[2], bp[3], bus_acc[4], bus_acc[5], env_depth, 0]);
+    let bind_goal = ts12([DOM_ZOLEAN_GOAL, gh[0], gh[1], gh[2], gh[3], gh[4], gh[5], mode_flag]);
+    let settled = ts12([
+        bind_pre[0],
+        bind_pre[1],
+        bind_pre[2],
+        bind_pre[3],
+        bind_goal[0],
+        bind_goal[1],
+        bind_goal[2],
+        bind_goal[3],
+    ]);
+    (bind_pre, settled)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Holographic 48-Byte `EnvRoot` & Standard Axiom Whitelist (`propext`, `choice`, `Quot.sound`)
+// ------------------------------------------------------------------------------------------------
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoleanDeclKind {
+    Axiom = 0,
+    Defn = 1,
+    Inductive = 2,
+    Ctor = 3,
+    Rec = 4,
+    StdAxiom = 5,
+}
+
+/// Explicit 3-constructor whitelist of Lean 4's standard axioms (`PanZk.ZkLean.SemVmBook.StdAxiomKind`).
+/// `sorryAx` has no constructor and is unconditionally refused by [`StdAxiomKind::from_lean_name`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdAxiomKind {
+    Propext { iff_id: u64, eq_id: u64 },
+    ClassicalChoice { nonempty_id: u64 },
+    QuotSound { quot_id: u64, quot_mk_id: u64, eq_id: u64 },
+}
+
+impl StdAxiomKind {
+    pub fn from_lean_name(
+        name: &str,
+        ids: &[u64],
+    ) -> Result<Self, ZoleanError> {
+        match name {
+            "sorryAx" => Err(ZoleanError::SorryAxiomRefused),
+            "propext" if ids.len() == 2 => Ok(Self::Propext { iff_id: ids[0], eq_id: ids[1] }),
+            "Classical.choice" if ids.len() == 1 => Ok(Self::ClassicalChoice { nonempty_id: ids[0] }),
+            "Quot.sound" if ids.len() == 3 => Ok(Self::QuotSound {
+                quot_id: ids[0],
+                quot_mk_id: ids[1],
+                eq_id: ids[2],
+            }),
+            _ => Err(ZoleanError::InvalidWitness(format!("unrecognized std axiom '{name}'"))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZoleanEnvEntry {
+    /// Constant typing entry (`entryKind = 0`). For pre-instantiated closed universe lists (`num_us > 0`),
+    /// `raw_hash = ts12(lvl_list_hash || type_expr_hash)`; for monomorphic (`num_us == 0`) or
+    /// polymorphic `LInst`, `raw_hash = type_expr_hash`.
+    DeclTyping {
+        const_id: u64,
+        num_us: u8,
+        decl_kind: ZoleanDeclKind,
+        raw_hash: [u64; 4],
+    },
+    /// Definition unfolding `δ` entry (`entryKind = 1`).
+    DeclDelta {
+        const_id: u64,
+        num_us: u8,
+        raw_hash: [u64; 4],
+    },
+    /// Recursor `ι` computation schema (`entryKind = 2`).
+    RecRuleSchema {
+        rec_id: u64,
+        ctor_id: u64,
+        num_us: u8,
+        n_before_major: u16,
+        n_ctor_args: u16,
+        n_keep_pre: u16,
+        n_drop_params: u16,
+        raw_rhs_hash: [u64; 4],
+    },
+    /// Binary `Nat` literal configuration (`entryKind = 3`).
+    NatConfig {
+        nat_id: u64,
+        zero_id: u64,
+        succ_id: u64,
+        add_id: u64,
+        mul_id: u64,
+    },
+    /// Lazy opaque library subterm (`entryKind = 4`): $O(1)$ leaf handle in `R_6` without AST hydration!
+    OpaqueSubterm {
+        summary_lo32: u64,
+        expr_hash: [u64; 4],
+    },
+}
+
+impl ZoleanEnvEntry {
+    pub fn leaf_hash(&self) -> [u64; 4] {
+        match *self {
+            ZoleanEnvEntry::DeclTyping { const_id, num_us, decl_kind, raw_hash } => {
+                let meta = (num_us as u64) | ((decl_kind as u64) << 8);
+                ts12([
+                    DOM_ENV_LEAF,
+                    0,
+                    const_id,
+                    meta,
+                    raw_hash[0],
+                    raw_hash[1],
+                    raw_hash[2],
+                    raw_hash[3],
+                ])
+            }
+            ZoleanEnvEntry::DeclDelta { const_id, num_us, raw_hash } => {
+                let meta = (num_us as u64) | ((ZoleanDeclKind::Defn as u64) << 8);
+                ts12([
+                    DOM_ENV_LEAF,
+                    1,
+                    const_id,
+                    meta,
+                    raw_hash[0],
+                    raw_hash[1],
+                    raw_hash[2],
+                    raw_hash[3],
+                ])
+            }
+            ZoleanEnvEntry::RecRuleSchema {
+                rec_id,
+                ctor_id,
+                num_us,
+                n_before_major,
+                n_ctor_args,
+                n_keep_pre,
+                n_drop_params,
+                raw_rhs_hash,
+            } => {
+                let fw3 = (n_before_major as u64)
+                    | ((n_ctor_args as u64) << 16)
+                    | ((n_keep_pre as u64) << 32)
+                    | ((n_drop_params as u64) << 48);
+                let sch = ts12([
+                    fw3,
+                    n_keep_pre as u64,
+                    ctor_id,
+                    num_us as u64,
+                    raw_rhs_hash[0],
+                    raw_rhs_hash[1],
+                    raw_rhs_hash[2],
+                    raw_rhs_hash[3],
+                ]);
+                ts12([DOM_ENV_LEAF, 2, rec_id, ctor_id, sch[0], sch[1], sch[2], sch[3]])
+            }
+            ZoleanEnvEntry::NatConfig { nat_id, zero_id, succ_id, add_id, mul_id } => {
+                ts12([DOM_ENV_LEAF, 3, nat_id, zero_id, succ_id, add_id, mul_id, 0])
+            }
+            ZoleanEnvEntry::OpaqueSubterm { summary_lo32, expr_hash } => ts12([
+                DOM_ENV_LEAF,
+                4,
+                0,
+                summary_lo32 & 0xFFFF_FFFF,
+                expr_hash[0],
+                expr_hash[1],
+                expr_hash[2],
+                expr_hash[3],
+            ]),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HolographicEnv {
+    pub entries: Vec<ZoleanEnvEntry>,
+    merkle: MerkleTable,
+    pub env_root: BinDigest,
+}
+
+impl HolographicEnv {
+    pub fn build(mut entries: Vec<ZoleanEnvEntry>) -> Self {
+        if entries.is_empty() {
+            // Ensure non-empty Merkle tree with depth >= 0.
+            entries.push(ZoleanEnvEntry::OpaqueSubterm { summary_lo32: 0, expr_hash: [0; 4] });
+        }
+        let leaves: Vec<[u64; 4]> = entries.iter().map(ZoleanEnvEntry::leaf_hash).collect();
+        let merkle = MerkleTable::build(&leaves);
+        let count = entries.len() as u64;
+        let lo = ts12([
+            DOM_ENV_ROOT,
+            merkle.depth as u64,
+            count,
+            merkle.root[0],
+            merkle.root[1],
+            merkle.root[2],
+            merkle.root[3],
+            0,
+        ]);
+        let hi = ts12([
+            DOM_ENV_ROOT ^ 1,
+            merkle.root[0],
+            merkle.root[1],
+            merkle.root[2],
+            merkle.root[3],
+            count,
+            merkle.depth as u64,
+            lo[0],
+        ]);
+        // Embed `merkle.depth` in the low byte of word 5 so `compute_zolean_roots` recovers it
+        // deterministically from the 48-byte `env_root` alone (with 376 bits of collision entropy!).
+        let w5 = (hi[1] & !0xFF) | ((merkle.depth as u64) & 0xFF);
+        let env_root = words_to_digest48([lo[0], lo[1], lo[2], lo[3], hi[0], w5]);
+        Self { entries, merkle, env_root }
+    }
+
+    pub fn depth(&self) -> usize {
+        self.merkle.depth
+    }
+
+    pub fn merkle_root(&self) -> [u64; 4] {
+        self.merkle.root
+    }
+
+    fn path(&self, idx: usize) -> Vec<[u64; 4]> {
+        self.merkle.path(idx)
+    }
+
+    /// Build the canonical 48-byte holographic environment directly from a `ZLFACE` v1 interface's
+    /// raw level (`4`-word), expression (`10`-word), and public fact (`17`-word) tables.
+    pub fn from_zlface_tables(
+        l_words: &[u64],
+        e_words: &[u64],
+        f_words: &[u64],
+        ctor_const_ids: &BTreeSet<u64>,
+    ) -> Result<Self, ZoleanError> {
+        if !l_words.len().is_multiple_of(4)
+            || !e_words.len().is_multiple_of(10)
+            || !f_words.len().is_multiple_of(17)
+        {
+            return Err(ZoleanError::InvalidWitness("unaligned ZLFACE table width".into()));
+        }
+        let mut levels = Vec::new();
+        for lr in l_words.chunks_exact(4) {
+            let lk = match lr[0] {
+                0 => ZoleanLevelKind::Zero,
+                1 => ZoleanLevelKind::Succ(lr[1] as u32),
+                2 => ZoleanLevelKind::Max(lr[1] as u32, lr[2] as u32),
+                3 => ZoleanLevelKind::Imax(lr[1] as u32, lr[2] as u32),
+                t => return Err(ZoleanError::InvalidWitness(format!("unknown ZLFACE level tag {t}"))),
+            };
+            levels.push(lk);
+        }
+        let nil_ulst = levels.len() as u32;
+        levels.push(ZoleanLevelKind::ListNil);
+        let mut ulst1_cache: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut ulst2_cache: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let mut intern_ulst = |n: u64, l1: u32, l2: u32| -> u32 {
+            match n {
+                0 => nil_ulst,
+                1 => *ulst1_cache.entry(l1).or_insert_with(|| {
+                    let id = levels.len() as u32;
+                    levels.push(ZoleanLevelKind::ListCons(l1, nil_ulst));
+                    id
+                }),
+                _ => *ulst2_cache.entry((l1, l2)).or_insert_with(|| {
+                    let tail = *ulst1_cache.entry(l2).or_insert_with(|| {
+                        let id = levels.len() as u32;
+                        levels.push(ZoleanLevelKind::ListCons(l2, nil_ulst));
+                        id
+                    });
+                    let id = levels.len() as u32;
+                    levels.push(ZoleanLevelKind::ListCons(l1, tail));
+                    id
+                }),
+            }
+        };
+
+        let mut exprs = Vec::with_capacity(e_words.len() / 10);
+        for r in e_words.chunks_exact(10) {
+            let ek = match r[0] {
+                0 => ZoleanExprKind::Bvar(r[1]),
+                1 => ZoleanExprKind::Fvar(r[1]),
+                2 => ZoleanExprKind::Sort(r[6] as u32),
+                3 => {
+                    let ulst = intern_ulst(r[5], r[6] as u32, r[7] as u32);
+                    let is_ctor = r[5] == 0 && ctor_const_ids.contains(&r[1]);
+                    ZoleanExprKind::Const {
+                        const_id: r[1],
+                        ulst,
+                        is_ctor_nf: is_ctor,
+                        ctor_env_idx: None,
+                    }
+                }
+                4 => ZoleanExprKind::App(r[2] as u32, r[3] as u32),
+                5 => ZoleanExprKind::Lam(r[2] as u32, r[3] as u32),
+                6 => ZoleanExprKind::ForallE(r[2] as u32, r[3] as u32),
+                7 => ZoleanExprKind::LetE(r[2] as u32, r[3] as u32, r[4] as u32),
+                8 => ZoleanExprKind::LitNat(r[1]),
+                9 => ZoleanExprKind::Proj { struct_id: r[1], field_idx: r[5], expr: r[2] as u32 },
+                t => return Err(ZoleanError::InvalidWitness(format!("unknown ZLFACE expr tag {t}"))),
+            };
+            exprs.push(ek);
+        }
+
+        let tmp = ZoleanWitness {
+            levels,
+            exprs,
+            facts: Vec::new(),
+            goal_fact_idx: 0,
+            goal_expr_idx: 0,
+            bus_ports: Vec::new(),
+            nat_env_idx: None,
+            reflect: None,
+        };
+        let cert_lvls = tmp.certify_levels()?;
+        let cert_exprs = tmp.certify_exprs(&cert_lvls)?;
+
+        let mut env_entries: Vec<ZoleanEnvEntry> = Vec::with_capacity(f_words.len() / 17);
+        let mut seen_ctors: BTreeSet<u64> = BTreeSet::new();
+        for r in f_words.chunks_exact(17) {
+            let cls = r[0] as u8;
+            let a_e = r[9] as usize;
+            let b_e = r[10] as usize;
+            let c_e = r[11] as usize;
+            if a_e >= cert_exprs.len() || b_e >= cert_exprs.len() || (cls == 6 && c_e >= cert_exprs.len()) {
+                return Err(ZoleanError::InvalidWitness("ZLFACE fact expression handle out of bounds".into()));
+            }
+            let ulst_a = (cert_exprs[a_e].aux >> 32) as u32;
+            let cl_a = &cert_lvls[ulst_a as usize];
+            let num_us = cl_a.lval as u8;
+            let bh = cert_exprs[b_e].expr_hash;
+            let raw_hash = if num_us == 0 {
+                bh
+            } else {
+                ts12([
+                    cl_a.hash[0],
+                    cl_a.hash[1],
+                    cl_a.hash[2],
+                    cl_a.hash[3],
+                    bh[0],
+                    bh[1],
+                    bh[2],
+                    bh[3],
+                ])
+            };
+            let const_id = cert_exprs[a_e].d1;
+            let entry = match cls {
+                8 => {
+                    let decl_kind = if ctor_const_ids.contains(&const_id) {
+                        if num_us == 0 {
+                            seen_ctors.insert(const_id);
+                        }
+                        ZoleanDeclKind::Ctor
+                    } else {
+                        ZoleanDeclKind::Axiom
+                    };
+                    ZoleanEnvEntry::DeclTyping { const_id, num_us, decl_kind, raw_hash }
+                }
+                7 => ZoleanEnvEntry::DeclDelta { const_id, num_us, raw_hash },
+                6 => ZoleanEnvEntry::RecRuleSchema {
+                    rec_id: const_id,
+                    ctor_id: cert_exprs[c_e].d1,
+                    num_us,
+                    n_before_major: r[13] as u16,
+                    n_ctor_args: r[14] as u16,
+                    n_keep_pre: r[15] as u16,
+                    n_drop_params: r[16] as u16,
+                    raw_rhs_hash: raw_hash,
+                },
+                _ => {
+                    return Err(ZoleanError::InvalidWitness(format!(
+                        "unexpected ZLFACE public fact cls {cls}"
+                    )));
+                }
+            };
+            env_entries.push(entry);
+        }
+        for &cid in ctor_const_ids {
+            if !seen_ctors.contains(&cid) {
+                env_entries.push(ZoleanEnvEntry::DeclTyping {
+                    const_id: cid,
+                    num_us: 0,
+                    decl_kind: ZoleanDeclKind::Ctor,
+                    raw_hash: [0; 4],
+                });
+            }
+        }
+        Ok(Self::build(env_entries))
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// `ZkLeanSemVm` Witness Builder & `ZLWIT` Automatic Converter
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoleanLevelKind {
+    Zero,
+    Succ(u32),
+    Max(u32, u32),
+    Imax(u32, u32),
+    Param(u32),
+    ListNil,
+    ListCons(u32, u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CertLevel {
+    mword: u64,
+    kids: u64,
+    ch1: Option<u32>,
+    ch2: Option<u32>,
+    lval: u64,
+    has_param: u64,
+    hash: [u64; 4],
+    cert_leaf: [u64; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoleanExprKind {
+    Bvar(u64),
+    Fvar(u64),
+    Sort(u32),
+    Const { const_id: u64, ulst: u32, is_ctor_nf: bool, ctor_env_idx: Option<usize> },
+    App(u32, u32),
+    Lam(u32, u32),
+    ForallE(u32, u32),
+    LetE(u32, u32, u32),
+    LitNat(u64),
+    Proj { struct_id: u64, field_idx: u64, expr: u32 },
+    OpaqueSubterm {
+        has_fvar: bool,
+        has_lparam: bool,
+        is_ctor_nf: bool,
+        bvar_range: u16,
+        fvb: u32,
+        expr_hash: [u64; 4],
+        env_idx: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CertExpr {
+    is_node: bool,
+    mword: u64,
+    d1: u64,
+    kids: u64,
+    aux: u64,
+    expr_hash: [u64; 4],
+    cert_leaf: [u64; 4],
+    kind: ZoleanExprKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ZoleanFactRule {
+    /// `R_8`: `sub ∈ 0..2` (`CiteTyping`, `CiteDelta`, `CiteRecSchema`).
+    CiteEnv {
+        sub: u8,
+        decl_kind: ZoleanDeclKind,
+        env_idx: usize,
+        raw_hash: [u64; 4],
+        poly_prem: Option<usize>,
+    },
+    /// `R_8`: `sub = 3` (`BusImportHyp` opening `port_idx` in `portRoot`).
+    BusImportHyp { port_idx: usize, schema: u64 },
+    /// `R_8`: `sub = 4` (`CtxNil`).
+    CtxNil,
+    /// `R_8`: `sub = 5` (`CtxDecl`, `n3 ∈ {1=cdecl, 2=ldecl}`).
+    CtxDecl { parent_fact: usize },
+    /// `R_8`: `sub = 6` (`MemHere`).
+    MemHere { ctx_fact: usize },
+    /// `R_8`: `sub = 7` (`MemThere`).
+    MemThere { ctx_fact: usize, prev_mem: usize },
+    /// `R_9`: `sub ∈ 0..6` (`Refl=0, Symm=1, Trans=2, TyConv=3, CloseEmptyCtx=4, AxConvUse=5, TyAxUse=6`).
+    EqStruct { sub: u8, p1: Option<usize>, p2: Option<usize> },
+    /// `R_10`: `sub ∈ 0..9` (`CongApp=0, CongProj=1, SortEq=2, TySort=3, TyFVar=4, TyLit=5, TyApp/MP=6, OpKeep=7, OpVar=8, OpCong=9`).
+    CongSubstApp {
+        sub: u8,
+        lift_on_inst_eq: bool,
+        p1: Option<usize>,
+        p2: Option<usize>,
+        p3: Option<usize>,
+        e1: u32,
+        e2: Option<u32>,
+        e3: Option<u32>,
+        l1: Option<u32>,
+        l2: Option<u32>,
+    },
+    /// `R_11`: `sub ∈ 0..12` (`Beta=0, ZetaLet=1, ZetaFVar=2, CongBinder=3, EtaLam=4, ProofIrrel=5, NatLit=6, TyLam=7, TyPi=8, TyLet=9, IStart=10, IStep=11, Iota=12`).
+    BindIota {
+        sub: u8,
+        prems: [Option<usize>; 7],
+        step_arg_expr: Option<u32>,
+        e1: Option<u32>,
+        e2: Option<u32>,
+        e3: Option<u32>,
+        l_or_e4: Option<(u32, bool)>,
+        imax_lvl: Option<u32>,
+    },
+    /// `R_14`: `is_mul ∈ {false=Nat.add, true=Nat.mul}` binary `Nat` evaluation!
+    NatArith {
+        is_mul: bool,
+        ctx_prem: Option<usize>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ZoleanFactStep {
+    pub rank: u32,
+    pub cls: u8,
+    pub n3_or_cut: u16,
+    pub op_tag: u8,
+    pub g_ctx: u32,
+    pub c_field: u32,
+    pub a_expr: u32,
+    pub b_expr: u32,
+    pub f3_lo: u32,
+    pub f3_hi: u32,
+    /// Force this step into `cutRoot` (`mode = 1`). All `CTX` steps (`cls == 2`) and steps with
+    /// fanout >= 2 are automatically placed in `cutRoot`.
+    pub force_cut: bool,
+    pub rule: ZoleanFactRule,
+}
+
+/// Optional reflection wrapper (`R_15: reflect_upgrade`) for Composition #2 (`UpgradeFloor`).
+#[derive(Clone, Copy, Debug)]
+pub struct ReflectUpgradeInput {
+    /// `cmd_word = op_mode | (in_s << 8) | (in_e << 16) | (in_n << 24) | (in_x << 32)`.
+    pub cmd_word: u64,
+    pub code_expr_idx: u32,
+    pub goal_expr_idx: u32,
+    pub floor_head_id: u64,
+    pub code_mk_id: u64,
+    pub act_ids: [u64; 5],
+}
+
+/// Complete `ZkLeanSemVm` prover witness.
+#[derive(Clone, Debug)]
+pub struct ZoleanWitness {
+    pub levels: Vec<ZoleanLevelKind>,
+    pub exprs: Vec<ZoleanExprKind>,
+    pub facts: Vec<ZoleanFactStep>,
+    pub goal_fact_idx: usize,
+    pub goal_expr_idx: u32,
+    pub bus_ports: Vec<ZoleanBusWitness>,
+    pub nat_env_idx: Option<(usize, [u64; 5])>,
+    pub reflect: Option<ReflectUpgradeInput>,
+}
+
+impl ZoleanWitness {
+    /// Compute the canonical 48-byte `goal_expr_hash` of this witness.
+    pub fn compute_goal_hash(&self) -> Result<BinDigest, ZoleanError> {
+        let lvls = self.certify_levels()?;
+        let exprs = self.certify_exprs(&lvls)?;
+        let ge = exprs
+            .get(self.goal_expr_idx as usize)
+            .ok_or_else(|| ZoleanError::InvalidWitness("goal_expr_idx out of bounds".into()))?;
+        Ok(expr_hash_to_digest48(ge.expr_hash))
+    }
+
+    fn certify_levels(&self) -> Result<Vec<CertLevel>, ZoleanError> {
+        let mut out: Vec<CertLevel> = Vec::with_capacity(self.levels.len());
+        for (idx, &k) in self.levels.iter().enumerate() {
+            let (ltag, ch1, ch2, has_param, lval, hash) = match k {
+                ZoleanLevelKind::Zero => (0u64, None, None, 0u64, 0u64, ts12([DOM_LVL_NODE, 0, 0, 0, 0, 0, 0, 0])),
+                ZoleanLevelKind::Succ(u) => {
+                    let prev = out
+                        .get(u as usize)
+                        .ok_or_else(|| ZoleanError::InvalidWitness("level succ child out of order".into()))?;
+                    let h = ts12([DOM_LVL_NODE, 1, prev.hash[0], prev.hash[1], prev.hash[2], prev.hash[3], 0, 0]);
+                    (1, Some(u), None, prev.has_param, prev.lval + 1, h)
+                }
+                ZoleanLevelKind::Max(a, b) => {
+                    let la = out.get(a as usize).ok_or_else(|| ZoleanError::InvalidWitness("max a".into()))?;
+                    let lb = out.get(b as usize).ok_or_else(|| ZoleanError::InvalidWitness("max b".into()))?;
+                    let p = ts12([
+                        la.hash[0], la.hash[1], la.hash[2], la.hash[3], lb.hash[0], lb.hash[1], lb.hash[2], lb.hash[3],
+                    ]);
+                    let h = ts12([DOM_LVL_NODE, 2, p[0], p[1], p[2], p[3], 0, 0]);
+                    (2, Some(a), Some(b), la.has_param | lb.has_param, la.lval.max(lb.lval), h)
+                }
+                ZoleanLevelKind::Imax(a, b) => {
+                    let la = out.get(a as usize).ok_or_else(|| ZoleanError::InvalidWitness("imax a".into()))?;
+                    let lb = out.get(b as usize).ok_or_else(|| ZoleanError::InvalidWitness("imax b".into()))?;
+                    let p = ts12([
+                        la.hash[0], la.hash[1], la.hash[2], la.hash[3], lb.hash[0], lb.hash[1], lb.hash[2], lb.hash[3],
+                    ]);
+                    let h = ts12([DOM_LVL_NODE, 3, p[0], p[1], p[2], p[3], 0, 0]);
+                    let v = if lb.lval == 0 && lb.has_param == 0 { 0 } else { la.lval.max(lb.lval) };
+                    (3, Some(a), Some(b), la.has_param | lb.has_param, v, h)
+                }
+                ZoleanLevelKind::Param(p) => {
+                    let h = ts12([DOM_LVL_NODE, 4, p as u64, 0, 0, 0, 0, 0]);
+                    (4, Some(p), None, 1, p as u64, h)
+                }
+                ZoleanLevelKind::ListNil => {
+                    (5, None, None, 0, 0, ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]))
+                }
+                ZoleanLevelKind::ListCons(hd, tl) => {
+                    let la = out.get(hd as usize).ok_or_else(|| ZoleanError::InvalidWitness("cons hd".into()))?;
+                    let lb = out.get(tl as usize).ok_or_else(|| ZoleanError::InvalidWitness("cons tl".into()))?;
+                    let p = ts12([
+                        la.hash[0], la.hash[1], la.hash[2], la.hash[3], lb.hash[0], lb.hash[1], lb.hash[2], lb.hash[3],
+                    ]);
+                    let h = ts12([DOM_LVL_NODE, 6, p[0], p[1], p[2], p[3], 0, 0]);
+                    (6, Some(hd), Some(tl), la.has_param | lb.has_param, lb.lval + 1, h)
+                }
+            };
+            let mword = ltag | (has_param << 8) | (lval << 16);
+            let kids = pack32(ch1.unwrap_or(0) as u64, ch2.unwrap_or(0) as u64);
+            let cert_leaf = ts12([
+                DOM_LVL_CERT,
+                idx as u64,
+                mword,
+                kids,
+                hash[0],
+                hash[1],
+                hash[2],
+                hash[3],
+            ]);
+            out.push(CertLevel { mword, kids, ch1, ch2, lval, has_param, hash, cert_leaf });
+        }
+        Ok(out)
+    }
+
+    fn certify_exprs(&self, lvls: &[CertLevel]) -> Result<Vec<CertExpr>, ZoleanError> {
+        let mut out: Vec<CertExpr> = Vec::with_capacity(self.exprs.len());
+        for (idx, &k) in self.exprs.iter().enumerate() {
+            let ce = match k {
+                ZoleanExprKind::Bvar(i) => {
+                    // An index past the 16-bit range field has no valid summary. The row is still
+                    // built (with the wrapped range a cheating prover would claim) so the book,
+                    // not this builder, is what refuses it: `R_6` traps on `i >= 65535`.
+                    let rng = i.wrapping_add(1) & 0xFFFF;
+                    let mword = rng << 16;
+                    let eh = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, i, 0, 0, 0, 0, 0]);
+                    let bd = ts12([i, 0, 0, eh[0], eh[1], eh[2], eh[3], 0]);
+                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
+                    CertExpr { is_node: false, mword, d1: i, kids: 0, aux: 0, expr_hash: eh, cert_leaf: cl, kind: k }
+                }
+                ZoleanExprKind::Fvar(x) => {
+                    // As for `Bvar`: `R_6` traps on `x >= 2^32 - 1`.
+                    let fvb = x.wrapping_add(1) & 0xFFFF_FFFF;
+                    let mword = 1 | (1 << 8) | (fvb << 32);
+                    let eh = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, x, 0, 0, 0, 0, 0]);
+                    let bd = ts12([x, 0, 0, eh[0], eh[1], eh[2], eh[3], 0]);
+                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
+                    CertExpr { is_node: false, mword, d1: x, kids: 0, aux: 0, expr_hash: eh, cert_leaf: cl, kind: k }
+                }
+                ZoleanExprKind::Sort(u) => {
+                    let lu = lvls.get(u as usize).ok_or_else(|| ZoleanError::InvalidWitness("sort lvl".into()))?;
+                    let mword = 2 | (lu.has_param << 9);
+                    let aux = (u as u64) << 32;
+                    let eh = ts12([
+                        DOM_EXPR_NODE,
+                        mword & 0xFFFF_FFFF,
+                        lu.hash[0],
+                        lu.hash[1],
+                        lu.hash[2],
+                        lu.hash[3],
+                        0,
+                        0,
+                    ]);
+                    let bd = ts12([0, 0, aux, eh[0], eh[1], eh[2], eh[3], 0]);
+                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
+                    CertExpr { is_node: false, mword, d1: 0, kids: 0, aux, expr_hash: eh, cert_leaf: cl, kind: k }
+                }
+                ZoleanExprKind::Const { const_id, ulst, is_ctor_nf, .. } => {
+                    let lu = lvls.get(ulst as usize).ok_or_else(|| ZoleanError::InvalidWitness("const ulst".into()))?;
+                    let nf_bit = u64::from(is_ctor_nf);
+                    let mword = 3 | (lu.has_param << 9) | (nf_bit << 10);
+                    let aux = (ulst as u64) << 32;
+                    let eh = ts12([
+                        DOM_EXPR_NODE,
+                        mword & 0xFFFF_FFFF,
+                        const_id,
+                        lu.lval,
+                        lu.hash[0],
+                        lu.hash[1],
+                        lu.hash[2],
+                        lu.hash[3],
+                    ]);
+                    let bd = ts12([const_id, 0, aux, eh[0], eh[1], eh[2], eh[3], 0]);
+                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
+                    CertExpr { is_node: false, mword, d1: const_id, kids: 0, aux, expr_hash: eh, cert_leaf: cl, kind: k }
+                }
+                ZoleanExprKind::LitNat(n) => {
+                    let mword = 8u64;
+                    let eh = ts12([DOM_EXPR_NODE, mword, n, 0, 0, 0, 0, 0]);
+                    let bd = ts12([n, 0, 0, eh[0], eh[1], eh[2], eh[3], 0]);
+                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
+                    CertExpr { is_node: false, mword, d1: n, kids: 0, aux: 0, expr_hash: eh, cert_leaf: cl, kind: k }
+                }
+                ZoleanExprKind::OpaqueSubterm {
+                    has_fvar,
+                    has_lparam,
+                    is_ctor_nf,
+                    bvar_range,
+                    fvb,
+                    expr_hash,
+                    ..
+                } => {
+                    let mword = 10
+                        | (u64::from(has_fvar) << 8)
+                        | (u64::from(has_lparam) << 9)
+                        | (u64::from(is_ctor_nf) << 10)
+                        | ((bvar_range as u64) << 16)
+                        | ((fvb as u64) << 32);
+                    let bd = ts12([0, 0, 0, expr_hash[0], expr_hash[1], expr_hash[2], expr_hash[3], 0]);
+                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
+                    CertExpr { is_node: false, mword, d1: 0, kids: 0, aux: 0, expr_hash, cert_leaf: cl, kind: k }
+                }
+                ZoleanExprKind::App(f, a) | ZoleanExprKind::Lam(f, a) | ZoleanExprKind::ForallE(f, a) => {
+                    let etag = match k {
+                        ZoleanExprKind::App(..) => 4u64,
+                        ZoleanExprKind::Lam(..) => 5u64,
+                        _ => 6u64,
+                    };
+                    let c1 = out.get(f as usize).cloned().unwrap_or(CertExpr {
+                        is_node: false,
+                        mword: 0,
+                        d1: 0,
+                        kids: 0,
+                        aux: 0,
+                        expr_hash: [0; 4],
+                        cert_leaf: [0; 4],
+                        kind: ZoleanExprKind::Bvar(0),
+                    });
+                    let c2 = out.get(a as usize).cloned().unwrap_or(c1);
+                    let fv1 = (c1.mword >> 8) & 1;
+                    let lp1 = (c1.mword >> 9) & 1;
+                    let nf1 = (c1.mword >> 10) & 1;
+                    let r1 = (c1.mword >> 16) & 0xFFFF;
+                    let fb1 = c1.mword >> 32;
+                    let fv2 = (c2.mword >> 8) & 1;
+                    let lp2 = (c2.mword >> 9) & 1;
+                    let nf2 = (c2.mword >> 10) & 1;
+                    let r2 = (c2.mword >> 16) & 0xFFFF;
+                    let fb2 = c2.mword >> 32;
+                    let rng = if etag == 4 { r1.max(r2) } else { r1.max(r2.saturating_sub(1)) };
+                    let fvb = fb1.max(fb2);
+                    let fv = fv1 | fv2;
+                    let lp = lp1 | lp2;
+                    let nf = if etag == 4 { nf1 & nf2 } else { 0 };
+                    let mword = etag | (fv << 8) | (lp << 9) | (nf << 10) | (rng << 16) | (fvb << 32);
+                    let kids = pack32(f as u64, a as u64);
+                    let p12 = ts12([
+                        c1.expr_hash[0],
+                        c1.expr_hash[1],
+                        c1.expr_hash[2],
+                        c1.expr_hash[3],
+                        c2.expr_hash[0],
+                        c2.expr_hash[1],
+                        c2.expr_hash[2],
+                        c2.expr_hash[3],
+                    ]);
+                    let eh = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, p12[0], p12[1], p12[2], p12[3], 0, 0]);
+                    let bd = ts12([0, kids, 0, eh[0], eh[1], eh[2], eh[3], 0]);
+                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
+                    CertExpr { is_node: true, mword, d1: 0, kids, aux: 0, expr_hash: eh, cert_leaf: cl, kind: k }
+                }
+                ZoleanExprKind::LetE(t, v, b) => {
+                    let c1 = out.get(t as usize).ok_or_else(|| ZoleanError::InvalidWitness("let t".into()))?;
+                    let c2 = out.get(v as usize).ok_or_else(|| ZoleanError::InvalidWitness("let v".into()))?;
+                    let c3 = out.get(b as usize).ok_or_else(|| ZoleanError::InvalidWitness("let b".into()))?;
+                    let r1 = (c1.mword >> 16) & 0xFFFF;
+                    let r2 = (c2.mword >> 16) & 0xFFFF;
+                    let r3 = (c3.mword >> 16) & 0xFFFF;
+                    let rng = r1.max(r2).max(r3.saturating_sub(1));
+                    let fvb = (c1.mword >> 32).max(c2.mword >> 32).max(c3.mword >> 32);
+                    let fv = ((c1.mword >> 8) & 1) | ((c2.mword >> 8) & 1) | ((c3.mword >> 8) & 1);
+                    let lp = ((c1.mword >> 9) & 1) | ((c2.mword >> 9) & 1) | ((c3.mword >> 9) & 1);
+                    let mword = 7 | (fv << 8) | (lp << 9) | (rng << 16) | (fvb << 32);
+                    let kids = pack32(t as u64, v as u64);
+                    let aux = b as u64;
+                    let p12 = ts12([
+                        c1.expr_hash[0],
+                        c1.expr_hash[1],
+                        c1.expr_hash[2],
+                        c1.expr_hash[3],
+                        c2.expr_hash[0],
+                        c2.expr_hash[1],
+                        c2.expr_hash[2],
+                        c2.expr_hash[3],
+                    ]);
+                    let p123 = ts12([
+                        p12[0],
+                        p12[1],
+                        p12[2],
+                        p12[3],
+                        c3.expr_hash[0],
+                        c3.expr_hash[1],
+                        c3.expr_hash[2],
+                        c3.expr_hash[3],
+                    ]);
+                    let eh = ts12([
+                        DOM_EXPR_NODE,
+                        mword & 0xFFFF_FFFF,
+                        p123[0],
+                        p123[1],
+                        p123[2],
+                        p123[3],
+                        0,
+                        0,
+                    ]);
+                    let bd = ts12([0, kids, aux, eh[0], eh[1], eh[2], eh[3], 0]);
+                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
+                    CertExpr { is_node: true, mword, d1: 0, kids, aux, expr_hash: eh, cert_leaf: cl, kind: k }
+                }
+                ZoleanExprKind::Proj { struct_id, field_idx, expr } => {
+                    let c1 = out.get(expr as usize).ok_or_else(|| ZoleanError::InvalidWitness("proj expr".into()))?;
+                    let fv = (c1.mword >> 8) & 1;
+                    let lp = (c1.mword >> 9) & 1;
+                    let rng = (c1.mword >> 16) & 0xFFFF;
+                    let fvb = c1.mword >> 32;
+                    let mword = 9 | (fv << 8) | (lp << 9) | (rng << 16) | (fvb << 32);
+                    let kids = expr as u64;
+                    let aux = field_idx << 32;
+                    let eh = ts12([
+                        DOM_EXPR_NODE,
+                        mword & 0xFFFF_FFFF,
+                        struct_id,
+                        field_idx,
+                        c1.expr_hash[0],
+                        c1.expr_hash[1],
+                        c1.expr_hash[2],
+                        c1.expr_hash[3],
+                    ]);
+                    let bd = ts12([struct_id, kids, aux, eh[0], eh[1], eh[2], eh[3], 0]);
+                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
+                    CertExpr {
+                        is_node: true,
+                        mword,
+                        d1: struct_id,
+                        kids,
+                        aux,
+                        expr_hash: eh,
+                        cert_leaf: cl,
+                        kind: k,
+                    }
+                }
+            };
+            out.push(ce);
+        }
+        Ok(out)
+    }
+
+    /// Build the `sem_vm` arena and execute `zklean_semvm.sembook` natively (`R_0` or `R_15`).
+    /// A run the book refuses is `Err(ExecutionTrapped)`.
+    pub fn execute(&self, env: &HolographicEnv) -> Result<(SemExecution, BinDigest), ZoleanError> {
+        let (exec, goal_hash48) = self.execute_on(zklean_semvm_program(), env)?;
+        if exec.statement.outcome != SemOutcome::Ok {
+            return Err(ZoleanError::ExecutionTrapped(exec.statement.outcome));
+        }
+        Ok((exec, goal_hash48))
+    }
+
+    /// Build the `sem_vm` arena and run it on `prog`, returning the execution whatever its
+    /// outcome. For looking at a refused run, or at this witness under another build of the book.
+    pub fn execute_on(
+        &self,
+        prog: &SemVmProgram,
+        env: &HolographicEnv,
+    ) -> Result<(SemExecution, BinDigest), ZoleanError> {
+        let lvls = self.certify_levels()?;
+        let exprs = self.certify_exprs(&lvls)?;
+        if exprs.is_empty() {
+            return Err(ZoleanError::InvalidWitness("expr table must be non-empty".into()));
+        }
+        let ge = exprs
+            .get(self.goal_expr_idx as usize)
+            .ok_or_else(|| ZoleanError::InvalidWitness("goal_expr_idx out of bounds".into()))?;
+        let goal_hash48 = expr_hash_to_digest48(ge.expr_hash);
+
+        let lvl_leaves: Vec<[u64; 4]> = lvls.iter().map(|l| l.cert_leaf).collect();
+        let expr_leaves: Vec<[u64; 4]> = exprs.iter().map(|e| e.cert_leaf).collect();
+        let lvl_tree = MerkleTable::build(&lvl_leaves);
+        let expr_tree = MerkleTable::build(&expr_leaves);
+
+        // Determine fanout of every fact step; any step with fanout >= 2, `cls == 2` (`CTX`), or
+        // `force_cut` goes into `cutRoot` (`mode = 1`), while `fanout == 1` steps run as direct
+        // `mode = 0` `SP.call`s (0 Merkle hashes!).
+        let nf = self.facts.len();
+        let mut fanout = vec![0usize; nf];
+        if self.goal_fact_idx < nf {
+            fanout[self.goal_fact_idx] += 1;
+        }
+        for f in &self.facts {
+            for p in f.referenced_premises() {
+                if p < nf {
+                    fanout[p] += 1;
+                }
+            }
+        }
+        let mut cut_slot_of: Vec<Option<usize>> = vec![None; nf];
+        let mut cut_fact_indices: Vec<usize> = Vec::new();
+        for (i, f) in self.facts.iter().enumerate() {
+            if f.cls == 2 || f.cls == 6 || f.force_cut || fanout[i] >= 2 {
+                cut_slot_of[i] = Some(cut_fact_indices.len());
+                cut_fact_indices.push(i);
+            }
+        }
+        // Remap `CTX` (`cls == 2`) and `IS` (`cls == 6`) handles to their unique `cut_idx`!
+        let map_ctx = |g: u32| -> u32 {
+            if g == EMPTY_CTX_SENTINEL {
+                EMPTY_CTX_SENTINEL
+            } else if let Some(Some(ci)) = cut_slot_of.get(g as usize) {
+                *ci as u32
+            } else {
+                g
+            }
+        };
+        let fact_words: Vec<[u64; 4]> = self
+            .facts
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let fw0 = (f.cls as u64)
+                    | ((f.n3_or_cut as u64) << 8)
+                    | ((f.op_tag as u64) << 24)
+                    | ((f.rank as u64) << 32);
+                let g_mapped = if f.cls == 6 {
+                    cut_slot_of[i].expect("IS in cutRoot") as u32
+                } else {
+                    map_ctx(f.g_ctx)
+                };
+                let c_mapped = if f.cls == 2 {
+                    cut_slot_of[i].expect("CTX in cutRoot") as u32
+                } else {
+                    f.c_field
+                };
+                let fw1 = pack32(g_mapped as u64, c_mapped as u64);
+                let fw2 = pack32(f.a_expr as u64, f.b_expr as u64);
+                let fw3 = pack32(f.f3_lo as u64, f.f3_hi as u64);
+                [fw0, fw1, fw2, fw3]
+            })
+            .collect();
+
+        let cut_leaves: Vec<[u64; 4]> = cut_fact_indices
+            .iter()
+            .enumerate()
+            .map(|(cut_idx, &fi)| {
+                let fw = fact_words[fi];
+                ts12([DOM_FACT_CUT, cut_idx as u64, fw[0], fw[1], fw[2], fw[3], 0, 0])
+            })
+            .collect();
+        let cut_tree = MerkleTable::build(&cut_leaves);
+
+        let port_leaves: Vec<[u64; 4]> = self
+            .bus_ports
+            .iter()
+            .enumerate()
+            .map(|(slot, p)| {
+                let dir_slot = p.direction.bit() | ((slot as u64) << 1);
+                ts12([
+                    DOM_DRGLINK_B,
+                    dir_slot,
+                    p.schema,
+                    p.payload_words[0],
+                    p.payload_words[1],
+                    p.payload_words[2],
+                    p.payload_words[3],
+                    0,
+                ])
+            })
+            .collect();
+        let port_tree = MerkleTable::build(&port_leaves);
+
+        let mut ar = ArenaBuilder::new();
+        // Pre-allocate `zlHeaderPtr` (`8` cells = `16` words at fixed cell `2`) and optional
+        // `refPtr` (`11` cells = `22` words at fixed cell `10`) so `entry_arg0` is constant!
+        let zl_hdr_ptr = ar.alloc_even_words(&[0u64; 16]);
+        let ref_ptr_pre = self.reflect.map(|_| ar.alloc_even_words(&[0u64; 22]));
+        // Pre-allocate `bundlePtr` (12 cells = 24 words at an even cell):
+        let bundle_ptr = ar.alloc_even_words(&[0u64; 24]);
+        // Single shared 1-cell `open_entry` advice `(bundlePtr, 0)` used by legacy advice fields:
+        let open_adv_ptr = ar.alloc_pair(bundle_ptr, 0);
+
+        // Allocate `PointerLinkCo`-pinned certified tables (`lvlCertArr`, `exprCertArr`, `cutCertArr`):
+        let mut lvl_cert_elems = Vec::with_capacity(lvls.len());
+        for cl in &lvls {
+            let dp = ar.alloc_even_words(&[
+                cl.mword,
+                0,
+                cl.kids,
+                0,
+                cl.hash[0],
+                cl.hash[1],
+                cl.hash[2],
+                cl.hash[3],
+            ]);
+            lvl_cert_elems.push((0u64, dp));
+        }
+        let lvl_cert_arr = ar.alloc_pairs(&lvl_cert_elems);
+
+        let mut expr_cert_elems = Vec::with_capacity(exprs.len());
+        for ce in &exprs {
+            let dp = ar.alloc_even_words(&[
+                ce.mword,
+                ce.d1,
+                ce.kids,
+                ce.aux,
+                ce.expr_hash[0],
+                ce.expr_hash[1],
+                ce.expr_hash[2],
+                ce.expr_hash[3],
+            ]);
+            expr_cert_elems.push((0u64, dp));
+        }
+        let expr_cert_arr = ar.alloc_pairs(&expr_cert_elems);
+
+        let mut cut_cert_elems = Vec::with_capacity(cut_fact_indices.len());
+        for &fi in &cut_fact_indices {
+            let fp = ar.alloc_even_quad(fact_words[fi]);
+            cut_cert_elems.push((0u64, fp));
+        }
+        let cut_cert_arr = ar.alloc_pairs(&cut_cert_elems);
+
+        let mut lvl_open_cache: BTreeMap<u32, u64> = BTreeMap::new();
+        let alloc_lvl_open =
+            |_ar: &mut ArenaBuilder, _cache: &mut BTreeMap<u32, u64>, _idx: u32| -> u64 { open_adv_ptr };
+        let mut expr_open_cache: BTreeMap<u32, u64> = BTreeMap::new();
+        let alloc_expr_open =
+            |_ar: &mut ArenaBuilder, _cache: &mut BTreeMap<u32, u64>, _idx: u32| -> u64 { open_adv_ptr };
+
+        // 1. Build `lvlArr` items (`R_5: check_lvl`):
+        let mut lvl_elems = Vec::with_capacity(lvls.len());
+        for (i, cl) in lvls.iter().enumerate() {
+            let c1_adv = cl.ch1.map_or(0, |c| {
+                if matches!(self.levels[i], ZoleanLevelKind::Param(_)) {
+                    0
+                } else {
+                    alloc_lvl_open(&mut ar, &mut lvl_open_cache, c)
+                }
+            });
+            let c2_adv = cl.ch2.map_or(0, |c| alloc_lvl_open(&mut ar, &mut lvl_open_cache, c));
+            let item_ptr = ar.alloc_even_words(&[
+                pack32(i as u64, cl.mword),
+                cl.kids,
+                c1_adv,
+                c2_adv,
+            ]);
+            lvl_elems.push((5u64, item_ptr));
+        }
+        let lvl_arr = ar.alloc_pairs(&lvl_elems);
+
+        // 2. Build `exprArr` items (`R_6: check_expr_leaf` & `R_7: check_expr_node`):
+        let mut expr_elems = Vec::with_capacity(exprs.len());
+        for (i, ce) in exprs.iter().enumerate() {
+            if !ce.is_node {
+                let (lvl_adv, env_idx, env_path_ptr, env_hdr_ptr) = match ce.kind {
+                    ZoleanExprKind::Sort(u) => {
+                        (alloc_lvl_open(&mut ar, &mut lvl_open_cache, u), 0u64, 0u64, 0u64)
+                    }
+                    ZoleanExprKind::Const { ulst, is_ctor_nf, ctor_env_idx, .. } => {
+                        let la = alloc_lvl_open(&mut ar, &mut lvl_open_cache, ulst);
+                        if is_ctor_nf {
+                            let ei = ctor_env_idx.ok_or_else(|| {
+                                ZoleanError::InvalidWitness("is_ctor_nf const missing ctor_env_idx".into())
+                            })?;
+                            let raw_h = match env.entries[ei] {
+                                ZoleanEnvEntry::DeclTyping { raw_hash, .. } => raw_hash,
+                                _ => [0; 4],
+                            };
+                            let pp = ar.alloc_merkle_path(&env.path(ei));
+                            let hp = ar.alloc_even_quad(raw_h);
+                            (la, ei as u64, pp, hp)
+                        } else {
+                            (la, 0, 0, 0)
+                        }
+                    }
+                    ZoleanExprKind::OpaqueSubterm { expr_hash, env_idx, .. } => {
+                        let pp = ar.alloc_merkle_path(&env.path(env_idx));
+                        let hp = ar.alloc_even_quad(expr_hash);
+                        (0, env_idx as u64, pp, hp)
+                    }
+                    _ => (0, 0, 0, 0),
+                };
+                let item_ptr = ar.alloc_even_words(&[
+                    i as u64,
+                    ce.mword,
+                    ce.d1,
+                    ce.aux,
+                    lvl_adv,
+                    env_path_ptr,
+                    env_idx,
+                    env_hdr_ptr,
+                ]);
+                expr_elems.push((6u64, item_ptr));
+            } else {
+                let ch1 = (ce.kids & 0xFFFF_FFFF) as u32;
+                let ch2 = (ce.kids >> 32) as u32;
+                let ch3 = (ce.aux & 0xFFFF_FFFF) as u32;
+                let c1_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ch1);
+                let c2_adv = if matches!(ce.kind, ZoleanExprKind::Proj { .. }) {
+                    0
+                } else {
+                    alloc_expr_open(&mut ar, &mut expr_open_cache, ch2)
+                };
+                let c3_adv = if matches!(ce.kind, ZoleanExprKind::LetE(..)) {
+                    alloc_expr_open(&mut ar, &mut expr_open_cache, ch3)
+                } else {
+                    0
+                };
+                let item_ptr = ar.alloc_even_words(&[
+                    i as u64,
+                    ce.mword,
+                    ce.d1,
+                    ce.kids,
+                    ce.aux,
+                    c1_adv,
+                    c2_adv,
+                    c3_adv,
+                ]);
+                expr_elems.push((7u64, item_ptr));
+            }
+        }
+        let expr_arr = ar.alloc_pairs(&expr_elems);
+
+        // 3. Build `portArr` items:
+        let mut port_elems = Vec::with_capacity(self.bus_ports.len());
+        for (slot, p) in self.bus_ports.iter().enumerate() {
+            let dir_slot = p.direction.bit() | ((slot as u64) << 1);
+            let c48 = digest48_to_words(&p.commit48());
+            let p_ptr = ar.alloc_even_words(&[
+                dir_slot,
+                p.schema,
+                c48[4],
+                c48[5],
+                p.payload_words[0],
+                p.payload_words[1],
+                p.payload_words[2],
+                p.payload_words[3],
+                p.salt[0],
+                p.salt[1],
+                p.salt[2],
+                p.salt[3],
+            ]);
+            port_elems.push((0u64, p_ptr));
+        }
+        let port_arr = ar.alloc_pairs(&port_elems);
+
+        // 4. Build fact rule advice blocks (`R_8..R_11, R_14`) and `premSpecPtr`s in bottom-up order!
+        // Note: cyclic adversarial tests (`prem >= i`) also work because we pre-allocate `cut` specs first!
+        let mut cut_prem_spec_cache: Vec<u64> = vec![0; cut_fact_indices.len()];
+        for cut_idx in 0..cut_fact_indices.len() {
+            let hdr = 1u64 | ((cut_idx as u64) << 8); // `mode = 1` (`cutCertArr` lookup!)
+            cut_prem_spec_cache[cut_idx] = ar.alloc_pair(hdr, 0);
+        }
+
+        let mut fact_reg_and_adv: Vec<(u64, u64)> = vec![(0, 0); nf];
+        // Pre-allocate `direct_prem_spec[i]` cons cells so even adversarial cyclic witnesses can
+        // wire `premSpec` pointers cleanly!
+        let mut direct_prem_spec: Vec<u64> = vec![0; nf];
+        for i in 0..nf {
+            if cut_slot_of[i].is_none() {
+                direct_prem_spec[i] = ar.alloc_pair(0, 0);
+            }
+        }
+        let prem_spec_of = |p_opt: Option<usize>| -> u64 {
+            match p_opt {
+                None => 0,
+                Some(pi) => {
+                    if let Some(ci) = cut_slot_of[pi] {
+                        cut_prem_spec_cache[ci]
+                    } else {
+                        direct_prem_spec[pi]
+                    }
+                }
+            }
+        };
+
+        for (i, f) in self.facts.iter().enumerate() {
+            let fw = fact_words[i];
+            let (reg_id, adv_ptr) = match &f.rule {
+                ZoleanFactRule::CiteEnv { sub, decl_kind, env_idx, raw_hash, poly_prem } => {
+                    let hdr = (*sub as u64) | ((*decl_kind as u64) << 8);
+                    let e1_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, f.a_expr);
+                    let e2_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, f.b_expr);
+                    let ulst_a = (exprs[f.a_expr as usize].aux >> 32) as u32;
+                    let e3_adv = alloc_lvl_open(&mut ar, &mut lvl_open_cache, ulst_a);
+                    let env_pp = ar.alloc_merkle_path(&env.path(*env_idx));
+                    let raw_hp = ar.alloc_even_quad(*raw_hash);
+                    let poly_src_adv = match *poly_prem {
+                        Some(pp_idx) => {
+                            let poly_src = self.facts[pp_idx].a_expr;
+                            alloc_expr_open(&mut ar, &mut expr_open_cache, poly_src)
+                        }
+                        None => 0,
+                    };
+                    let ctor_adv = if *sub == 2 {
+                        alloc_expr_open(&mut ar, &mut expr_open_cache, f.c_field)
+                    } else {
+                        0
+                    };
+                    let ptr = ar.alloc_even_words(&[
+                        hdr,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        fw[3],
+                        prem_spec_of(*poly_prem),
+                        e1_adv,
+                        e2_adv,
+                        *env_idx as u64,
+                        env_pp,
+                        raw_hp,
+                        e3_adv,
+                        poly_src_adv,
+                        ctor_adv,
+                    ]);
+                    (8u64, ptr)
+                }
+                ZoleanFactRule::BusImportHyp { port_idx, schema } => {
+                    let hdr = 3u64 | (*schema << 16);
+                    let e2_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, f.b_expr);
+                    let port_pp = ar.alloc_merkle_path(&port_tree.path(*port_idx));
+                    let ptr = ar.alloc_even_words(&[
+                        hdr,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        fw[3],
+                        0,
+                        0,
+                        e2_adv,
+                        *port_idx as u64,
+                        port_pp,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    (8u64, ptr)
+                }
+                ZoleanFactRule::CtxNil => {
+                    let ptr = ar.alloc_even_words(&[4u64, fw[0], fw[1], fw[2], fw[3], 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                    (8u64, ptr)
+                }
+                ZoleanFactRule::CtxDecl { parent_fact } => {
+                    let ptr = ar.alloc_even_words(&[
+                        5u64,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        fw[3],
+                        prem_spec_of(Some(*parent_fact)),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    (8u64, ptr)
+                }
+                ZoleanFactRule::MemHere { ctx_fact } => {
+                    let ptr = ar.alloc_even_words(&[
+                        6u64,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        fw[3],
+                        prem_spec_of(Some(*ctx_fact)),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    (8u64, ptr)
+                }
+                ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {
+                    let ptr = ar.alloc_even_words(&[
+                        7u64,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        fw[3],
+                        prem_spec_of(Some(*ctx_fact)),
+                        prem_spec_of(Some(*prev_mem)),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    (8u64, ptr)
+                }
+                ZoleanFactRule::EqStruct { sub, p1, p2 } => {
+                    let ptr = ar.alloc_even_words(&[
+                        *sub as u64,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        prem_spec_of(*p1),
+                        prem_spec_of(*p2),
+                    ]);
+                    (9u64, ptr)
+                }
+                ZoleanFactRule::CongSubstApp {
+                    sub,
+                    lift_on_inst_eq,
+                    p1,
+                    p2,
+                    p3,
+                    e1,
+                    e2,
+                    e3,
+                    l1,
+                    l2,
+                } => {
+                    let hdr = (*sub as u64) | (u64::from(*lift_on_inst_eq) << 8);
+                    let e1_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, *e1);
+                    let e2_adv = e2.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
+                    let e3_adv = e3.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
+                    let l1_adv = l1.map_or(0, |x| alloc_lvl_open(&mut ar, &mut lvl_open_cache, x));
+                    let l2_adv = l2.map_or(0, |x| alloc_lvl_open(&mut ar, &mut lvl_open_cache, x));
+                    let ptr = ar.alloc_even_words(&[
+                        hdr,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        fw[3],
+                        prem_spec_of(*p1),
+                        prem_spec_of(*p2),
+                        prem_spec_of(*p3),
+                        e1_adv,
+                        e2_adv,
+                        e3_adv,
+                        l1_adv,
+                        l2_adv,
+                        0,
+                    ]);
+                    (10u64, ptr)
+                }
+                ZoleanFactRule::BindIota {
+                    sub,
+                    prems,
+                    step_arg_expr,
+                    e1,
+                    e2,
+                    e3,
+                    l_or_e4,
+                    imax_lvl,
+                } => {
+                    let e1_adv = e1.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
+                    let e2_adv = e2.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
+                    let e3_adv = e3.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
+                    let l_adv = match *l_or_e4 {
+                        None => 0,
+                        Some((idx, true)) => alloc_lvl_open(&mut ar, &mut lvl_open_cache, idx),
+                        Some((idx, false)) => alloc_expr_open(&mut ar, &mut expr_open_cache, idx),
+                    };
+                    let p3_word = if *sub == 11 {
+                        step_arg_expr.unwrap_or(0) as u64
+                    } else {
+                        prem_spec_of(prems[2])
+                    };
+                    let p6_word = if *sub == 8 {
+                        imax_lvl.map_or(0, |x| alloc_lvl_open(&mut ar, &mut lvl_open_cache, x))
+                    } else {
+                        prem_spec_of(prems[5])
+                    };
+                    let ptr = ar.alloc_even_words(&[
+                        *sub as u64,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        fw[3],
+                        prem_spec_of(prems[0]),
+                        prem_spec_of(prems[1]),
+                        p3_word,
+                        prem_spec_of(prems[3]),
+                        prem_spec_of(prems[4]),
+                        e1_adv,
+                        e2_adv,
+                        e3_adv,
+                        l_adv,
+                        p6_word,
+                        prem_spec_of(prems[6]),
+                    ]);
+                    (11u64, ptr)
+                }
+                ZoleanFactRule::NatArith { is_mul, ctx_prem } => {
+                    let hdr = u64::from(*is_mul);
+                    let e_l = alloc_expr_open(&mut ar, &mut expr_open_cache, f.a_expr);
+                    let e_r = alloc_expr_open(&mut ar, &mut expr_open_cache, f.b_expr);
+                    let kids_l = exprs[f.a_expr as usize].kids;
+                    let app1_idx = (kids_l & 0xFFFF_FFFF) as u32;
+                    let lit_b_idx = (kids_l >> 32) as u32;
+                    let kids_a1 = exprs[app1_idx as usize].kids;
+                    let f_idx = (kids_a1 & 0xFFFF_FFFF) as u32;
+                    let lit_a_idx = (kids_a1 >> 32) as u32;
+                    let ulst_f = (exprs[f_idx as usize].aux >> 32) as u32;
+                    let e_app1 = alloc_expr_open(&mut ar, &mut expr_open_cache, app1_idx);
+                    let e_f = alloc_expr_open(&mut ar, &mut expr_open_cache, f_idx);
+                    let l_f = alloc_lvl_open(&mut ar, &mut lvl_open_cache, ulst_f);
+                    let e_a = alloc_expr_open(&mut ar, &mut expr_open_cache, lit_a_idx);
+                    let e_b = alloc_expr_open(&mut ar, &mut expr_open_cache, lit_b_idx);
+                    let ptr = ar.alloc_even_words(&[
+                        hdr,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        e_l,
+                        e_r,
+                        e_a,
+                        e_b,
+                        e_app1,
+                        e_f,
+                        l_f,
+                        prem_spec_of(*ctx_prem),
+                    ]);
+                    (14u64, ptr)
+                }
+            };
+            fact_reg_and_adv[i] = (reg_id, adv_ptr);
+            if cut_slot_of[i].is_none() {
+                let c = direct_prem_spec[i] as usize;
+                ar.words[2 * c] = reg_id << 8; // `mode = 0` (direct `SP.call`!)
+                ar.words[2 * c + 1] = adv_ptr;
+            }
+        }
+
+        let cut_elems: Vec<(u64, u64)> = cut_fact_indices
+            .iter()
+            .map(|&fi| fact_reg_and_adv[fi])
+            .collect();
+        let cut_arr = ar.alloc_pairs(&cut_elems);
+        let arrs_ptr = ar.alloc_pairs(&[(lvl_arr, expr_arr), (cut_arr, port_arr)]);
+
+        let nat_ids_ptr = match self.nat_env_idx {
+            None => 0,
+            Some((ei, [nat_id, zero_id, succ_id, add_id, mul_id])) => {
+                let pp = ar.alloc_merkle_path(&env.path(ei));
+                let info_ptr = ar.alloc_pair(ei as u64, pp);
+                ar.alloc_pairs(&[(nat_id, zero_id), (succ_id, add_id), (mul_id, info_ptr)])
+            }
+        };
+
+        // Populate `bundlePtr` words:
+        let depths_word = (env.depth() as u64)
+            | ((lvl_tree.depth as u64) << 8)
+            | ((expr_tree.depth as u64) << 16)
+            | ((cut_tree.depth as u64) << 24)
+            | ((port_tree.depth as u64) << 32);
+        let counts_word = (lvls.len() as u64)
+            | ((exprs.len() as u64) << 16)
+            | ((cut_fact_indices.len() as u64) << 32)
+            | ((self.bus_ports.len() as u64) << 48);
+        let bw_off = (bundle_ptr as usize) * 2;
+        let em = env.merkle_root();
+        ar.words[bw_off..bw_off + 4].copy_from_slice(&em);
+        ar.words[bw_off + 4] = lvl_cert_arr;
+        ar.words[bw_off + 5] = expr_cert_arr;
+        ar.words[bw_off + 6] = cut_cert_arr;
+        ar.words[bw_off + 7] = 0;
+        ar.words[bw_off + 16..bw_off + 20].copy_from_slice(&port_tree.root);
+        ar.words[bw_off + 20] = depths_word;
+        ar.words[bw_off + 21] = counts_word;
+        ar.words[bw_off + 22] = arrs_ptr;
+        ar.words[bw_off + 23] = nat_ids_ptr;
+
+        // Populate pre-allocated `zlHeaderPtr` for `R_0: zklean_root`:
+        let er_w = digest48_to_words(&env.env_root);
+        let gh_w = digest48_to_words(&goal_hash48);
+        let goal_spec_ptr = prem_spec_of(Some(self.goal_fact_idx));
+        let goal_expr_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, self.goal_expr_idx);
+        let zh_off = (zl_hdr_ptr as usize) * 2;
+        ar.words[zh_off..zh_off + 16].copy_from_slice(&[
+            er_w[0],
+            er_w[1],
+            er_w[2],
+            er_w[3],
+            er_w[4],
+            er_w[5],
+            env.entries.len() as u64,
+            bundle_ptr,
+            gh_w[0],
+            gh_w[1],
+            gh_w[2],
+            gh_w[3],
+            gh_w[4],
+            gh_w[5],
+            goal_spec_ptr,
+            goal_expr_adv,
+        ]);
+
+        let (entry_reg, arg0, arg1, mode_flag) = match self.reflect {
+            None => (0u64, zl_hdr_ptr, 0u64, 0u64),
+            Some(ref_in) => {
+                // Unpack spine of `code_expr_idx = App(App(App(App(Code.mk, aS), aE), aN), aX)` and `goal_expr_idx = App(head, code)`:
+                let c_kids = exprs[ref_in.code_expr_idx as usize].kids;
+                let ap3 = (c_kids & 0xFFFF_FFFF) as u32;
+                let a_x = (c_kids >> 32) as u32;
+                let ap3_kids = exprs.get(ap3 as usize).map_or(0, |e| e.kids);
+                let ap2 = (ap3_kids & 0xFFFF_FFFF) as u32;
+                let a_n = (ap3_kids >> 32) as u32;
+                let ap2_kids = exprs.get(ap2 as usize).map_or(0, |e| e.kids);
+                let ap1 = (ap2_kids & 0xFFFF_FFFF) as u32;
+                let a_e = (ap2_kids >> 32) as u32;
+                let ap1_kids = exprs.get(ap1 as usize).map_or(0, |e| e.kids);
+                let mk_idx = (ap1_kids & 0xFFFF_FFFF) as u32;
+                let a_s = (ap1_kids >> 32) as u32;
+                let g_kids = exprs[ref_in.goal_expr_idx as usize].kids;
+                let head_idx = (g_kids & 0xFFFF_FFFF) as u32;
+
+                let goal_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ref_in.goal_expr_idx);
+                let code_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ref_in.code_expr_idx);
+                let ap3_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ap3);
+                let ap2_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ap2);
+                let ap1_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ap1);
+                let mk_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, mk_idx);
+                let as_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, a_s);
+                let ae_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, a_e);
+                let an_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, a_n);
+                let ax_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, a_x);
+                let head_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, head_idx);
+
+                let ref_ptr = ref_ptr_pre.expect("pre-allocated ref_ptr");
+                let rf_off = (ref_ptr as usize) * 2;
+                ar.words[rf_off..rf_off + 22].copy_from_slice(&[
+                    zl_hdr_ptr,
+                    ref_in.code_expr_idx as u64,
+                    ref_in.goal_expr_idx as u64,
+                    ref_in.floor_head_id,
+                    ref_in.code_mk_id,
+                    ref_in.act_ids[0],
+                    ref_in.act_ids[1],
+                    ref_in.act_ids[2],
+                    ref_in.act_ids[3],
+                    ref_in.act_ids[4],
+                    goal_adv,
+                    code_adv,
+                    ap3_adv,
+                    ap2_adv,
+                    ap1_adv,
+                    mk_adv,
+                    as_adv,
+                    ae_adv,
+                    an_adv,
+                    ax_adv,
+                    head_adv,
+                    0,
+                ]);
+                (15u64, ref_ptr, ref_in.cmd_word, 1u64)
+            }
+        };
+
+        let pub_ports: Vec<ZoleanBusPort> = self.bus_ports.iter().map(ZoleanBusWitness::to_public).collect();
+        let bus_acc = fold_bus_port_commits(&pub_ports);
+        let (pre_root, expected_settled) =
+            compute_zolean_roots(&env.env_root, bus_acc, &goal_hash48, mode_flag);
+
+        let fuel_limit = 1u64 << 30;
+        let exec = prog.execute(entry_reg, arg0, arg1, fuel_limit, pre_root, ar.finish())?;
+        debug_assert!(
+            exec.statement.outcome != SemOutcome::Ok || exec.statement.settled_root == expected_settled
+        );
+        Ok((exec, goal_hash48))
+    }
+
+    /// Convert any Lean-exported `ZLWIT` v1 certificate (`DEFAULT_WIT`, `zklean_upgrade.zlwit`,
+    /// `zklean_upgrade_floorref.zlwit`, `zklean_upgrade_weak.zlwit`) into a holographic 48-byte
+    /// [`HolographicEnv`] + pruned [`ZoleanWitness`]!
+    pub fn from_zlwit(
+        wit: &ZkLeanTables,
+        ctor_const_ids: &BTreeSet<u64>,
+    ) -> Result<(HolographicEnv, Self), ZoleanError> {
+        let (env_opt, witness) = Self::from_zlwit_inner(wit, None, ctor_const_ids)?;
+        Ok((env_opt.expect("built env"), witness))
+    }
+
+    /// Convert a Lean-exported `ZLWIT` v1 certificate into a pruned [`ZoleanWitness`] pinned to an
+    /// existing [`HolographicEnv`] (such as one built from a `ZLFACE` floor). Refuses any witness
+    /// that cites a declaration absent from `env`.
+    pub fn from_zlwit_in_env(
+        wit: &ZkLeanTables,
+        env: &HolographicEnv,
+        ctor_const_ids: &BTreeSet<u64>,
+    ) -> Result<Self, ZoleanError> {
+        let (_, witness) = Self::from_zlwit_inner(wit, Some(env), ctor_const_ids)?;
+        Ok(witness)
+    }
+
+    fn from_zlwit_inner(
+        wit: &ZkLeanTables,
+        pinned_env: Option<&HolographicEnv>,
+        ctor_const_ids: &BTreeSet<u64>,
+    ) -> Result<(Option<HolographicEnv>, Self), ZoleanError> {
+        let l_raw = &wit.tables[0];
+        let e_raw = &wit.tables[1];
+        let f_raw = &wit.tables[2];
+        if f_raw.is_empty() {
+            return Err(ZoleanError::InvalidWitness("empty ZLWIT fact table".into()));
+        }
+        let goal_raw_idx = f_raw.len() - 1;
+
+        // 1. Prune unreachable `F` and `E` padding rows via backward reachability from `goal_raw_idx`:
+        let mut reach_f = vec![false; f_raw.len()];
+        let mut stack_f = vec![goal_raw_idx];
+        reach_f[goal_raw_idx] = true;
+        while let Some(fi) = stack_f.pop() {
+            let (kind_opt, row) = &f_raw[fi];
+            if kind_opt.is_some() {
+                for slot in 1..=8 {
+                    let p = row[slot] as usize;
+                    if p < fi && !reach_f[p] {
+                        reach_f[p] = true;
+                        stack_f.push(p);
+                    }
+                }
+            }
+        }
+
+        let mut reach_e = vec![false; e_raw.len()];
+        for (fi, &rf) in reach_f.iter().enumerate() {
+            if !rf {
+                continue;
+            }
+            let (_, row) = &f_raw[fi];
+            for slot in 9..=12 {
+                let ei = row[slot] as usize;
+                if ei < e_raw.len() {
+                    reach_e[ei] = true;
+                }
+            }
+        }
+        for ei in (0..e_raw.len()).rev() {
+            if !reach_e[ei] {
+                continue;
+            }
+            let r = &e_raw[ei].1;
+            match r[0] {
+                4..=6 => {
+                    reach_e[r[2] as usize] = true;
+                    reach_e[r[3] as usize] = true;
+                }
+                7 => {
+                    reach_e[r[2] as usize] = true;
+                    reach_e[r[3] as usize] = true;
+                    reach_e[r[4] as usize] = true;
+                }
+                9 => {
+                    reach_e[r[2] as usize] = true;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Build `levels` table: all raw levels `0..l_raw.len()`, plus canonical `ListNil` & `ListCons` entries!
+        let mut levels = Vec::new();
+        for (_, lr) in l_raw {
+            let lk = match lr[0] {
+                0 => ZoleanLevelKind::Zero,
+                1 => ZoleanLevelKind::Succ(lr[1] as u32),
+                2 => ZoleanLevelKind::Max(lr[1] as u32, lr[2] as u32),
+                3 => ZoleanLevelKind::Imax(lr[1] as u32, lr[2] as u32),
+                t => return Err(ZoleanError::InvalidWitness(format!("unknown ZLWIT level tag {t}"))),
+            };
+            levels.push(lk);
+        }
+        let nil_ulst = levels.len() as u32;
+        levels.push(ZoleanLevelKind::ListNil);
+        let mut ulst1_cache: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut ulst2_cache: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let mut intern_ulst = |n: u64, l1: u32, l2: u32| -> u32 {
+            match n {
+                0 => nil_ulst,
+                1 => *ulst1_cache.entry(l1).or_insert_with(|| {
+                    let id = levels.len() as u32;
+                    levels.push(ZoleanLevelKind::ListCons(l1, nil_ulst));
+                    id
+                }),
+                _ => *ulst2_cache.entry((l1, l2)).or_insert_with(|| {
+                    let tail = *ulst1_cache.entry(l2).or_insert_with(|| {
+                        let id = levels.len() as u32;
+                        levels.push(ZoleanLevelKind::ListCons(l2, nil_ulst));
+                        id
+                    });
+                    let id = levels.len() as u32;
+                    levels.push(ZoleanLevelKind::ListCons(l1, tail));
+                    id
+                }),
+            }
+        };
+
+        // 3. Build `exprs` table and resolve/pre-register `ConstKind.ctor` entries!
+        let mut env_entries: Vec<ZoleanEnvEntry> = Vec::new();
+        let mut ctor_env_map: BTreeMap<u64, usize> = BTreeMap::new();
+        if let Some(env) = pinned_env {
+            for &cid in ctor_const_ids {
+                let ei = env
+                    .entries
+                    .iter()
+                    .position(|e| {
+                        matches!(
+                            e,
+                            ZoleanEnvEntry::DeclTyping {
+                                const_id,
+                                num_us: 0,
+                                decl_kind: ZoleanDeclKind::Ctor,
+                                ..
+                            } if *const_id == cid
+                        )
+                    })
+                    .ok_or_else(|| {
+                        ZoleanError::InvalidWitness(format!(
+                            "ctor const_id {cid} missing from pinned HolographicEnv"
+                        ))
+                    })?;
+                ctor_env_map.insert(cid, ei);
+            }
+        } else {
+            for &cid in ctor_const_ids {
+                let ei = env_entries.len();
+                env_entries.push(ZoleanEnvEntry::DeclTyping {
+                    const_id: cid,
+                    num_us: 0,
+                    decl_kind: ZoleanDeclKind::Ctor,
+                    raw_hash: [0; 4],
+                });
+                ctor_env_map.insert(cid, ei);
+            }
+        }
+
+        let mut e_remap: Vec<u32> = vec![u32::MAX; e_raw.len()];
+        let mut exprs: Vec<ZoleanExprKind> = Vec::new();
+        for (ei, &re) in reach_e.iter().enumerate() {
+            if !re {
+                continue;
+            }
+            let r = &e_raw[ei].1;
+            let ek = match r[0] {
+                0 => ZoleanExprKind::Bvar(r[1]),
+                1 => ZoleanExprKind::Fvar(r[1]),
+                2 => ZoleanExprKind::Sort(r[6] as u32),
+                3 => {
+                    let ulst = intern_ulst(r[5], r[6] as u32, r[7] as u32);
+                    let is_ctor = r[5] == 0 && ctor_const_ids.contains(&r[1]);
+                    ZoleanExprKind::Const {
+                        const_id: r[1],
+                        ulst,
+                        is_ctor_nf: is_ctor,
+                        ctor_env_idx: if is_ctor { ctor_env_map.get(&r[1]).copied() } else { None },
+                    }
+                }
+                4 => ZoleanExprKind::App(e_remap[r[2] as usize], e_remap[r[3] as usize]),
+                5 => ZoleanExprKind::Lam(e_remap[r[2] as usize], e_remap[r[3] as usize]),
+                6 => ZoleanExprKind::ForallE(e_remap[r[2] as usize], e_remap[r[3] as usize]),
+                7 => ZoleanExprKind::LetE(
+                    e_remap[r[2] as usize],
+                    e_remap[r[3] as usize],
+                    e_remap[r[4] as usize],
+                ),
+                8 => ZoleanExprKind::LitNat(r[1]),
+                9 => ZoleanExprKind::Proj {
+                    struct_id: r[1],
+                    field_idx: r[5],
+                    expr: e_remap[r[2] as usize],
+                },
+                t => return Err(ZoleanError::InvalidWitness(format!("unknown ZLWIT expr tag {t}"))),
+            };
+            e_remap[ei] = exprs.len() as u32;
+            exprs.push(ek);
+        }
+
+        // Certify levels & exprs once so public `'p'` rows can populate `HolographicEnv`!
+        let tmp_wit = ZoleanWitness {
+            levels: levels.clone(),
+            exprs: exprs.clone(),
+            facts: Vec::new(),
+            goal_fact_idx: 0,
+            goal_expr_idx: 0,
+            bus_ports: Vec::new(),
+            nat_env_idx: None,
+            reflect: None,
+        };
+        let cert_lvls = tmp_wit.certify_levels()?;
+        let cert_exprs = tmp_wit.certify_exprs(&cert_lvls)?;
+
+        // 4. Translate reachable `F` rows into `ZoleanFactStep`s!
+        let mut f_remap: Vec<usize> = vec![usize::MAX; f_raw.len()];
+        let mut facts: Vec<ZoleanFactStep> = Vec::new();
+        let me = |old_e: u64| -> u32 {
+            let idx = old_e as usize;
+            if idx < e_remap.len() && e_remap[idx] != u32::MAX {
+                e_remap[idx]
+            } else {
+                0
+            }
+        };
+
+        for (fi, &rf) in reach_f.iter().enumerate() {
+            if !rf {
+                continue;
+            }
+            let (kind_opt, r) = &f_raw[fi];
+            let my_new_idx = facts.len();
+            f_remap[fi] = my_new_idx;
+            let rank = (my_new_idx + 1) as u32;
+            let cls = r[0] as u8;
+            let a_e = me(r[9]);
+            let b_e = me(r[10]);
+            let c_e = me(r[11]);
+
+            if fi == goal_raw_idx {
+                // `kGoal` (`cls == 9` in `Flat.lean`): `r[1]` is `CtxNil`, `r[2]` is `(TY, r[1], pf, goalTy)` -> `R_9` `sub = 4: CloseEmptyCtx`!
+                let p_ty = f_remap[r[2] as usize];
+                let p_nil = f_remap[r[1] as usize];
+                facts.push(ZoleanFactStep {
+                    rank,
+                    cls: 1,
+                    n3_or_cut: 0,
+                    op_tag: 0,
+                    g_ctx: EMPTY_CTX_SENTINEL,
+                    c_field: 0,
+                    a_expr: a_e,
+                    b_expr: b_e,
+                    f3_lo: 0,
+                    f3_hi: 0,
+                    force_cut: false,
+                    rule: ZoleanFactRule::EqStruct {
+                        sub: 4,
+                        p1: Some(p_ty),
+                        p2: Some(p_nil),
+                    },
+                });
+                continue;
+            }
+
+            match kind_opt {
+                None => {
+                    // Public declaration citation (`cls ∈ {8=CiteTyping, 7=CiteDelta, 6=CiteRecSchema}`):
+                    let ulst_a = (cert_exprs[a_e as usize].aux >> 32) as u32;
+                    let cl_a = &cert_lvls[ulst_a as usize];
+                    let num_us = cl_a.lval as u8;
+                    let bh = cert_exprs[b_e as usize].expr_hash;
+                    let raw_hash = if num_us == 0 {
+                        bh
+                    } else {
+                        ts12([
+                            cl_a.hash[0],
+                            cl_a.hash[1],
+                            cl_a.hash[2],
+                            cl_a.hash[3],
+                            bh[0],
+                            bh[1],
+                            bh[2],
+                            bh[3],
+                        ])
+                    };
+                    let const_id = cert_exprs[a_e as usize].d1;
+                    let (sub, decl_kind, n3_or_cut, f3_lo, f3_hi) = match cls {
+                        8 => {
+                            let dk = if ctor_const_ids.contains(&const_id) {
+                                ZoleanDeclKind::Ctor
+                            } else {
+                                ZoleanDeclKind::Axiom
+                            };
+                            (0u8, dk, 0u16, 0u32, 0u32)
+                        }
+                        7 => (1u8, ZoleanDeclKind::Defn, 0u16, 0u32, 0u32),
+                        6 => {
+                            let n_before = r[13] as u16;
+                            let n_cargs = r[14] as u16;
+                            let n_keep = r[15] as u16;
+                            let n_drop = r[16] as u16;
+                            let lo = (n_before as u32) | ((n_cargs as u32) << 16);
+                            let hi = (n_keep as u32) | ((n_drop as u32) << 16);
+                            (2u8, ZoleanDeclKind::Rec, n_keep, lo, hi)
+                        }
+                        _ => {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "unexpected public fact cls {cls}"
+                            )));
+                        }
+                    };
+                    let env_entry = match sub {
+                        0 => ZoleanEnvEntry::DeclTyping { const_id, num_us, decl_kind, raw_hash },
+                        1 => ZoleanEnvEntry::DeclDelta { const_id, num_us, raw_hash },
+                        _ => ZoleanEnvEntry::RecRuleSchema {
+                            rec_id: const_id,
+                            ctor_id: cert_exprs[c_e as usize].d1,
+                            num_us,
+                            n_before_major: r[13] as u16,
+                            n_ctor_args: r[14] as u16,
+                            n_keep_pre: r[15] as u16,
+                            n_drop_params: r[16] as u16,
+                            raw_rhs_hash: raw_hash,
+                        },
+                    };
+                    let env_idx = if let Some(env) = pinned_env {
+                        env.entries
+                            .iter()
+                            .position(|e| e == &env_entry)
+                            .ok_or_else(|| {
+                                ZoleanError::InvalidWitness(
+                                    "public citation not present in pinned HolographicEnv".into(),
+                                )
+                            })?
+                    } else {
+                        let idx = env_entries.len();
+                        env_entries.push(env_entry);
+                        idx
+                    };
+                    facts.push(ZoleanFactStep {
+                        rank,
+                        cls,
+                        n3_or_cut,
+                        op_tag: 0,
+                        g_ctx: EMPTY_CTX_SENTINEL,
+                        c_field: c_e,
+                        a_expr: a_e,
+                        b_expr: b_e,
+                        f3_lo,
+                        f3_hi,
+                        force_cut: false,
+                        rule: ZoleanFactRule::CiteEnv {
+                            sub,
+                            decl_kind,
+                            env_idx,
+                            raw_hash,
+                            poly_prem: None,
+                        },
+                    });
+                }
+                Some(k) => {
+                    let g_new = if cls == 2 && r[15] == 0 {
+                        EMPTY_CTX_SENTINEL
+                    } else if cls == 2 {
+                        f_remap[r[2] as usize] as u32
+                    } else if matches!(cls, 4 | 5) {
+                        if cls == 5 { f_remap[r[2] as usize] as u32 } else { EMPTY_CTX_SENTINEL }
+                    } else {
+                        f_remap[r[1] as usize] as u32
+                    };
+                    let fp = |slot: usize| -> usize { f_remap[r[slot + 1] as usize] };
+
+                    let step = match *k {
+                        // `R_9: EqStruct`
+                        0 => ZoleanFactStep {
+                            rank,
+                            cls: 0,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::EqStruct { sub: 0, p1: Some(f_remap[r[1] as usize]), p2: None },
+                        },
+                        1 => ZoleanFactStep {
+                            rank,
+                            cls: 0,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::EqStruct { sub: 1, p1: Some(fp(1)), p2: None },
+                        },
+                        2 | 22 => ZoleanFactStep {
+                            rank,
+                            cls,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::EqStruct {
+                                sub: if *k == 2 { 2 } else { 3 },
+                                p1: Some(fp(1)),
+                                p2: Some(fp(2)),
+                            },
+                        },
+                        13 | 17 => ZoleanFactStep {
+                            rank,
+                            cls,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::EqStruct {
+                                sub: if *k == 13 { 5 } else { 6 },
+                                p1: Some(fp(1)),
+                                p2: Some(f_remap[r[1] as usize]),
+                            },
+                        },
+                        // `R_8: Context & Membership`
+                        23 => ZoleanFactStep {
+                            rank,
+                            cls: 2,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: EMPTY_CTX_SENTINEL,
+                            c_field: 0,
+                            a_expr: 0,
+                            b_expr: 0,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: true,
+                            rule: ZoleanFactRule::CtxNil,
+                        },
+                        24 | 25 => ZoleanFactStep {
+                            rank,
+                            cls: 2,
+                            n3_or_cut: r[15] as u16,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: if *k == 25 { b_e } else { 0 },
+                            f3_lo: r[13] as u32,
+                            f3_hi: r[14] as u32,
+                            force_cut: true,
+                            rule: ZoleanFactRule::CtxDecl { parent_fact: fp(1) },
+                        },
+                        26 => {
+                            let ctx_f = f_remap[r[1] as usize];
+                            let ctx_step = &facts[ctx_f];
+                            ZoleanFactStep {
+                                rank,
+                                cls: 3,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: ctx_step.a_expr,
+                                b_expr: ctx_step.b_expr,
+                                f3_lo: r[13] as u32,
+                                f3_hi: ctx_step.n3_or_cut as u32,
+                                force_cut: false,
+                                rule: ZoleanFactRule::MemHere { ctx_fact: ctx_f },
+                            }
+                        }
+                        27 => {
+                            let ctx_f = f_remap[r[1] as usize];
+                            let prev_m = fp(2);
+                            let pm_step = &facts[prev_m];
+                            ZoleanFactStep {
+                                rank,
+                                cls: 3,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: pm_step.a_expr,
+                                b_expr: pm_step.b_expr,
+                                f3_lo: r[13] as u32,
+                                f3_hi: pm_step.f3_hi,
+                                force_cut: false,
+                                rule: ZoleanFactRule::MemThere { ctx_fact: ctx_f, prev_mem: prev_m },
+                            }
+                        }
+                        // `R_10: CongSubstApp`
+                        6 | 9 => ZoleanFactStep {
+                            rank,
+                            cls: 0,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::CongSubstApp {
+                                sub: if *k == 6 { 0 } else { 1 },
+                                lift_on_inst_eq: false,
+                                p1: Some(fp(1)),
+                                p2: if *k == 6 { Some(fp(2)) } else { None },
+                                p3: None,
+                                e1: a_e,
+                                e2: Some(b_e),
+                                e3: None,
+                                l1: None,
+                                l2: None,
+                            },
+                        },
+                        10 | 16 => {
+                            let l1 = (cert_exprs[a_e as usize].aux >> 32) as u32;
+                            let l2 = (cert_exprs[b_e as usize].aux >> 32) as u32;
+                            ZoleanFactStep {
+                                rank,
+                                cls,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: 0,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::CongSubstApp {
+                                    sub: if *k == 10 { 2 } else { 3 },
+                                    lift_on_inst_eq: false,
+                                    p1: (g_new != EMPTY_CTX_SENTINEL).then_some(g_new as usize),
+                                    p2: None,
+                                    p3: None,
+                                    e1: a_e,
+                                    e2: Some(b_e),
+                                    e3: None,
+                                    l1: Some(l1),
+                                    l2: Some(l2),
+                                },
+                            }
+                        }
+                        15 => ZoleanFactStep {
+                            rank,
+                            cls: 1,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::CongSubstApp {
+                                sub: 4,
+                                lift_on_inst_eq: false,
+                                p1: Some(fp(1)),
+                                p2: None,
+                                p3: None,
+                                e1: a_e,
+                                e2: None,
+                                e3: None,
+                                l1: None,
+                                l2: None,
+                            },
+                        },
+                        18 => {
+                            let p1_f = fp(1);
+                            let p2_f = fp(2);
+                            let p3_f = fp(3);
+                            let pi_e = facts[p1_f].b_expr;
+                            let pi_body = (cert_exprs[pi_e as usize].kids >> 32) as u32;
+                            let rng_body = (cert_exprs[pi_body as usize].mword >> 16) & 0xFFFF;
+                            let use_fast = rng_body == 0 && b_e == pi_body;
+                            ZoleanFactStep {
+                                rank,
+                                cls: 1,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: 0,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::CongSubstApp {
+                                    sub: 6,
+                                    lift_on_inst_eq: false,
+                                    p1: Some(p1_f),
+                                    p2: Some(p2_f),
+                                    p3: if use_fast { None } else { Some(p3_f) },
+                                    e1: a_e,
+                                    e2: Some(pi_body),
+                                    e3: Some(pi_e),
+                                    l1: None,
+                                    l2: None,
+                                },
+                            }
+                        }
+                        51 | 52 => ZoleanFactStep {
+                            rank,
+                            cls: 4,
+                            n3_or_cut: r[15] as u16,
+                            op_tag: r[13] as u8,
+                            g_ctx: EMPTY_CTX_SENTINEL,
+                            c_field: c_e,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: r[14] as u32,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::CongSubstApp {
+                                sub: 7,
+                                lift_on_inst_eq: false,
+                                p1: None,
+                                p2: None,
+                                p3: None,
+                                e1: a_e,
+                                e2: None,
+                                e3: None,
+                                l1: None,
+                                l2: None,
+                            },
+                        },
+                        28..=40 => {
+                            let need_lift = *k == 34 && r[15] > 0;
+                            ZoleanFactStep {
+                                rank,
+                                cls: 4,
+                                n3_or_cut: r[15] as u16,
+                                op_tag: r[13] as u8,
+                                g_ctx: EMPTY_CTX_SENTINEL,
+                                c_field: c_e,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: r[14] as u32,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::CongSubstApp {
+                                    sub: 8,
+                                    lift_on_inst_eq: need_lift,
+                                    p1: if need_lift { Some(fp(1)) } else { None },
+                                    p2: None,
+                                    p3: None,
+                                    e1: a_e,
+                                    e2: Some(b_e),
+                                    e3: None,
+                                    l1: None,
+                                    l2: None,
+                                },
+                            }
+                        }
+                        41..=45 => ZoleanFactStep {
+                            rank,
+                            cls: 4,
+                            n3_or_cut: r[15] as u16,
+                            op_tag: r[13] as u8,
+                            g_ctx: EMPTY_CTX_SENTINEL,
+                            c_field: c_e,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: r[14] as u32,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::CongSubstApp {
+                                sub: 9,
+                                lift_on_inst_eq: false,
+                                p1: Some(fp(1)),
+                                p2: if *k == 45 { None } else { Some(fp(2)) },
+                                p3: if *k == 44 { Some(fp(3)) } else { None },
+                                e1: a_e,
+                                e2: Some(b_e),
+                                e3: None,
+                                l1: None,
+                                l2: None,
+                            },
+                        },
+                        // `R_11: BindIota`
+                        3 => {
+                            let ch1_l = (cert_exprs[a_e as usize].kids & 0xFFFF_FFFF) as u32;
+                            ZoleanFactStep {
+                                rank,
+                                cls: 0,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: 0,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::BindIota {
+                                    sub: 0,
+                                    prems: [
+                                        Some(fp(1)),
+                                        (g_new != EMPTY_CTX_SENTINEL).then_some(g_new as usize),
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    ],
+                                    step_arg_expr: None,
+                                    e1: Some(a_e),
+                                    e2: Some(ch1_l),
+                                    e3: None,
+                                    l_or_e4: None,
+                                    imax_lvl: None,
+                                },
+                            }
+                        }
+                        4 => ZoleanFactStep {
+                            rank,
+                            cls: 0,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::BindIota {
+                                sub: 1,
+                                prems: [
+                                    Some(fp(1)),
+                                    (g_new != EMPTY_CTX_SENTINEL).then_some(g_new as usize),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                ],
+                                step_arg_expr: None,
+                                e1: Some(a_e),
+                                e2: None,
+                                e3: None,
+                                l_or_e4: None,
+                                imax_lvl: None,
+                            },
+                        },
+                        5 => ZoleanFactStep {
+                            rank,
+                            cls: 0,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::BindIota {
+                                sub: 2,
+                                prems: [Some(fp(1)), None, None, None, None, None, None],
+                                step_arg_expr: None,
+                                e1: Some(a_e),
+                                e2: None,
+                                e3: None,
+                                l_or_e4: None,
+                                imax_lvl: None,
+                            },
+                        },
+                        7 | 8 => ZoleanFactStep {
+                            rank,
+                            cls: 0,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::BindIota {
+                                sub: 3,
+                                prems: [
+                                    Some(fp(1)),
+                                    Some(fp(2)),
+                                    Some(fp(3)),
+                                    Some(fp(4)),
+                                    Some(fp(5)),
+                                    None,
+                                    None,
+                                ],
+                                step_arg_expr: None,
+                                e1: Some(a_e),
+                                e2: None,
+                                e3: Some(b_e),
+                                l_or_e4: None,
+                                imax_lvl: None,
+                            },
+                        },
+                        11 => {
+                            let ch2_l = (cert_exprs[a_e as usize].kids >> 32) as u32;
+                            ZoleanFactStep {
+                                rank,
+                                cls: 0,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: 0,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::BindIota {
+                                    sub: 4,
+                                    prems: [Some(fp(1)), Some(fp(2)), None, None, None, None, None],
+                                    step_arg_expr: None,
+                                    e1: Some(a_e),
+                                    e2: Some(ch2_l),
+                                    e3: None,
+                                    l_or_e4: None,
+                                    imax_lvl: None,
+                                },
+                            }
+                        }
+                        12 => {
+                            let p1_f = fp(1);
+                            let sort0_e = facts[p1_f].b_expr;
+                            let lvl_s0 = (cert_exprs[sort0_e as usize].aux >> 32) as u32;
+                            ZoleanFactStep {
+                                rank,
+                                cls: 0,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: 0,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::BindIota {
+                                    sub: 5,
+                                    prems: [Some(p1_f), Some(fp(2)), Some(fp(3)), None, None, None, None],
+                                    step_arg_expr: None,
+                                    e1: None,
+                                    e2: Some(sort0_e),
+                                    e3: None,
+                                    l_or_e4: Some((lvl_s0, true)),
+                                    imax_lvl: None,
+                                },
+                            }
+                        }
+                        19 => {
+                            let p1_f = fp(1);
+                            let sort_a = facts[p1_f].b_expr;
+                            ZoleanFactStep {
+                                rank,
+                                cls: 1,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: 0,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::BindIota {
+                                    sub: 7,
+                                    prems: [
+                                        Some(p1_f),
+                                        Some(fp(2)),
+                                        Some(fp(3)),
+                                        Some(fp(4)),
+                                        Some(fp(5)),
+                                        None,
+                                        None,
+                                    ],
+                                    step_arg_expr: None,
+                                    e1: Some(a_e),
+                                    e2: Some(sort_a),
+                                    e3: Some(b_e),
+                                    l_or_e4: None,
+                                    imax_lvl: None,
+                                },
+                            }
+                        }
+                        20 => {
+                            let p1_f = fp(1);
+                            let p3_f = fp(3);
+                            let sort_a = facts[p1_f].b_expr;
+                            let sort_b = facts[p3_f].b_expr;
+                            let imax_l = (cert_exprs[b_e as usize].aux >> 32) as u32;
+                            ZoleanFactStep {
+                                rank,
+                                cls: 1,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: 0,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::BindIota {
+                                    sub: 8,
+                                    prems: [
+                                        Some(p1_f),
+                                        Some(fp(2)),
+                                        Some(p3_f),
+                                        Some(fp(4)),
+                                        None,
+                                        None,
+                                        None,
+                                    ],
+                                    step_arg_expr: None,
+                                    e1: Some(a_e),
+                                    e2: Some(sort_a),
+                                    e3: Some(b_e),
+                                    l_or_e4: Some((sort_b, false)),
+                                    imax_lvl: Some(imax_l),
+                                },
+                            }
+                        }
+                        21 => {
+                            let p1_f = fp(1);
+                            let sort_a = facts[p1_f].b_expr;
+                            ZoleanFactStep {
+                                rank,
+                                cls: 1,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: 0,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: 0,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::BindIota {
+                                    sub: 9,
+                                    prems: [
+                                        Some(p1_f),
+                                        Some(fp(2)),
+                                        Some(fp(3)),
+                                        Some(fp(4)),
+                                        Some(fp(5)),
+                                        Some(fp(6)),
+                                        Some(fp(7)),
+                                    ],
+                                    step_arg_expr: None,
+                                    e1: Some(a_e),
+                                    e2: Some(sort_a),
+                                    e3: None,
+                                    l_or_e4: None,
+                                    imax_lvl: None,
+                                },
+                            }
+                        }
+                        46 => ZoleanFactStep {
+                            rank,
+                            cls: 5,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: c_e,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::BindIota {
+                                sub: 10,
+                                prems: [Some(fp(1)), None, None, None, None, None, None],
+                                step_arg_expr: None,
+                                e1: None,
+                                e2: None,
+                                e3: None,
+                                l_or_e4: None,
+                                imax_lvl: None,
+                            },
+                        },
+                        47..=50 => {
+                            let arg_e = me(r[12]);
+                            let in_cargs = matches!(*k, 49 | 50);
+                            ZoleanFactStep {
+                                rank,
+                                cls: 5,
+                                n3_or_cut: 0,
+                                op_tag: 0,
+                                g_ctx: g_new,
+                                c_field: c_e,
+                                a_expr: a_e,
+                                b_expr: b_e,
+                                f3_lo: r[13] as u32,
+                                f3_hi: 0,
+                                force_cut: false,
+                                rule: ZoleanFactRule::BindIota {
+                                    sub: 11,
+                                    prems: [Some(fp(1)), Some(fp(2)), None, None, None, None, None],
+                                    step_arg_expr: Some(arg_e),
+                                    e1: Some(a_e),
+                                    e2: if in_cargs { Some(c_e) } else { None },
+                                    e3: Some(b_e),
+                                    l_or_e4: None,
+                                    imax_lvl: None,
+                                },
+                            }
+                        }
+                        14 => ZoleanFactStep {
+                            rank,
+                            cls: 0,
+                            n3_or_cut: 0,
+                            op_tag: 0,
+                            g_ctx: g_new,
+                            c_field: 0,
+                            a_expr: a_e,
+                            b_expr: b_e,
+                            f3_lo: 0,
+                            f3_hi: 0,
+                            force_cut: false,
+                            rule: ZoleanFactRule::BindIota {
+                                sub: 12,
+                                prems: [
+                                    Some(fp(1)),
+                                    Some(fp(2)),
+                                    (g_new != EMPTY_CTX_SENTINEL).then_some(g_new as usize),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                ],
+                                step_arg_expr: None,
+                                e1: Some(a_e),
+                                e2: None,
+                                e3: None,
+                                l_or_e4: None,
+                                imax_lvl: None,
+                            },
+                        },
+                        other => {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "unsupported ZLWIT fact kind {other}"
+                            )));
+                        }
+                    };
+                    facts.push(step);
+                }
+            }
+        }
+
+        let goal_fact_idx = facts.len() - 1;
+        let goal_expr_idx = facts[goal_fact_idx].b_expr;
+        let built_env = pinned_env.is_none().then(|| HolographicEnv::build(env_entries));
+        Ok((
+            built_env,
+            ZoleanWitness {
+                levels,
+                exprs,
+                facts,
+                goal_fact_idx,
+                goal_expr_idx,
+                bus_ports: Vec::new(),
+                nat_env_idx: None,
+                reflect: None,
+            },
+        ))
+    }
+}
+
+impl ZoleanFactStep {
+    fn referenced_premises(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        match &self.rule {
+            ZoleanFactRule::CiteEnv { poly_prem, .. } => {
+                if let Some(p) = *poly_prem {
+                    out.push(p);
+                }
+            }
+            ZoleanFactRule::BusImportHyp { .. } | ZoleanFactRule::CtxNil => {}
+            ZoleanFactRule::CtxDecl { parent_fact } => out.push(*parent_fact),
+            ZoleanFactRule::MemHere { ctx_fact } => out.push(*ctx_fact),
+            ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {
+                out.push(*ctx_fact);
+                out.push(*prev_mem);
+            }
+            ZoleanFactRule::EqStruct { sub, p1, p2 } => {
+                if *sub != 0 || self.g_ctx != EMPTY_CTX_SENTINEL {
+                    if let Some(p) = *p1 {
+                        out.push(p);
+                    }
+                }
+                let use_p2 = matches!(*sub, 2..=4)
+                    || (matches!(*sub, 5 | 6) && self.g_ctx != EMPTY_CTX_SENTINEL);
+                if use_p2 {
+                    if let Some(p) = *p2 {
+                        out.push(p);
+                    }
+                }
+            }
+            ZoleanFactRule::CongSubstApp { p1, p2, p3, .. } => {
+                for p in [*p1, *p2, *p3].into_iter().flatten() {
+                    out.push(p);
+                }
+            }
+            ZoleanFactRule::BindIota { prems, .. } => {
+                for p in prems.iter().copied().flatten() {
+                    out.push(p);
+                }
+            }
+            ZoleanFactRule::NatArith { ctx_prem, .. } => {
+                if self.g_ctx != EMPTY_CTX_SENTINEL {
+                    if let Some(p) = *ctx_prem {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+pub fn expr_hash_to_digest48(eh: [u64; 4]) -> BinDigest {
+    extend_to_digest48(eh, DOM_ZOLEAN_GOAL ^ 1, 0, 0)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Universal Rule-Hiding `ZkHolSemVm` (`zkhol_semvm.sembook`)
+// ------------------------------------------------------------------------------------------------
+
+/// Public 48-byte `HolTheoryRoot` commitment over `(Tables, axs)` (`PanZk.ZkHol`).
+#[derive(Clone, Debug)]
+pub struct HolTheory {
+    pub tables: HolTables,
+    pub tables_digest: BinDigest,
+    pub axiom_seq_hashes: Vec<[u64; 4]>,
+    merkle: MerkleTable,
+    pub theory_root: BinDigest,
+}
+
+pub fn hol_node_sem_hash(ar: &[HolNode]) -> Vec<[u64; 4]> {
+    let mut hashes: Vec<[u64; 4]> = Vec::with_capacity(ar.len());
+    for n in ar {
+        let tag = n.tag as u64;
+        let a = n.a as u64;
+        let b = n.b as usize;
+        let c = n.c as usize;
+        let ah = if matches!(n.tag, 7 | 8 | 10) { hashes[a as usize] } else { [0; 4] };
+        let bh = if matches!(n.tag, 2..=8 | 10) { hashes[b] } else { [0; 4] };
+        let ch = if matches!(n.tag, 3 | 7 | 8) { hashes[c] } else { [0; 4] };
+        let pab = if matches!(n.tag, 7 | 8 | 10) {
+            ts12([ah[0], ah[1], ah[2], ah[3], bh[0], bh[1], bh[2], bh[3]])
+        } else {
+            [0; 4]
+        };
+        let pc = if n.tag == 3 {
+            ts12([bh[0], bh[1], bh[2], bh[3], ch[0], ch[1], ch[2], ch[3]])
+        } else if matches!(n.tag, 7 | 8) {
+            ts12([pab[0], pab[1], pab[2], pab[3], ch[0], ch[1], ch[2], ch[3]])
+        } else {
+            [0; 4]
+        };
+        let scalar_a = if n.tag <= 6 { a } else { 0 };
+        let sw = if matches!(n.tag, 2 | 4..=6) {
+            bh
+        } else if n.tag == 10 {
+            pab
+        } else if matches!(n.tag, 3 | 7 | 8) {
+            pc
+        } else {
+            [0; 4]
+        };
+        hashes.push(ts12([DOM_HOL_SEM, tag, scalar_a, sw[0], sw[1], sw[2], sw[3], 0]));
+    }
+    hashes
+}
+
+pub fn hol_sequent_hash48(ar: &[HolNode], hyps: u32, concl: u32) -> BinDigest {
+    let sem = hol_node_sem_hash(ar);
+    let hs = sem[hyps as usize];
+    let cs = sem[concl as usize];
+    let lo = ts12([hs[0], hs[1], hs[2], hs[3], cs[0], cs[1], cs[2], cs[3]]);
+    expr_hash_to_digest48(lo)
+}
+
+/// Cryptographic 384-bit (`48`-byte [`BinDigest`]) `TurboShake128` digest over HOL name & string
+/// symbol tables with injective length-prefixed framing (`H-01`, zero non-cryptographic FNV-1a).
+pub fn hash_hol_tables(tb: &HolTables) -> BinDigest {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"ZHOL/TABLES/TS128/v1");
+    buf.extend_from_slice(&(tb.names.len() as u64).to_le_bytes());
+    for comps in &tb.names {
+        buf.extend_from_slice(&(comps.len() as u64).to_le_bytes());
+        for s in comps {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+    }
+    buf.extend_from_slice(&(tb.strs.len() as u64).to_le_bytes());
+    for s in &tb.strs {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    let mut out = [0u8; BIN_DIGEST_BYTES];
+    dsig_field::keccak::turboshake128(&buf, 0x1F, &mut out);
+    out
+}
+
+impl HolTheory {
+    pub fn from_dag(dag: &HolDag) -> Self {
+        let sem = hol_node_sem_hash(&dag.w.ar);
+        let axiom_seq_hashes: Vec<[u64; 4]> = dag
+            .axs
+            .iter()
+            .map(|&(ah, ac)| {
+                let hs = sem[ah as usize];
+                let cs = sem[ac as usize];
+                ts12([hs[0], hs[1], hs[2], hs[3], cs[0], cs[1], cs[2], cs[3]])
+            })
+            .collect();
+        let leaves: Vec<[u64; 4]> = if axiom_seq_hashes.is_empty() {
+            vec![[0; 4]]
+        } else {
+            axiom_seq_hashes
+                .iter()
+                .enumerate()
+                .map(|(i, sh)| ts12([DOM_HOL_LEAF, i as u64, sh[0], sh[1], sh[2], sh[3], 0, 0]))
+                .collect()
+        };
+        let merkle = MerkleTable::build(&leaves);
+        let tables_digest = hash_hol_tables(&dag.w.tb);
+        let td = digest48_to_words(&tables_digest);
+        let ns_packed = pack32(dag.w.tb.names.len() as u64, dag.w.tb.strs.len() as u64);
+        let tf = ts12([DOM_HOL_ROOT ^ 2, ns_packed, td[0], td[1], td[2], td[3], td[4], td[5]]);
+        let lo = ts12([
+            DOM_HOL_ROOT,
+            merkle.depth as u64,
+            ns_packed,
+            tf[0],
+            merkle.root[0],
+            merkle.root[1],
+            merkle.root[2],
+            merkle.root[3],
+        ]);
+        let hi = ts12([
+            DOM_HOL_ROOT ^ 1,
+            merkle.root[0],
+            merkle.root[1],
+            merkle.root[2],
+            merkle.root[3],
+            tf[1],
+            tf[2],
+            tf[3] ^ lo[0],
+        ]);
+        let w5 = (hi[1] & !0xFF) | ((merkle.depth as u64) & 0xFF);
+        let theory_root = words_to_digest48([lo[0], lo[1], lo[2], lo[3], hi[0], w5]);
+        Self {
+            tables: dag.w.tb.clone(),
+            tables_digest,
+            axiom_seq_hashes,
+            merkle,
+            theory_root,
+        }
+    }
+}
+
+/// Build the `sem_vm` arena and execute `zkhol_semvm.sembook` natively on a `PanZk.ZkHol` [`HolDag`].
+pub fn execute_hol_semvm(
+    dag: &HolDag,
+    theory: &HolTheory,
+    target_step_idx: usize,
+) -> Result<(SemExecution, BinDigest), ZoleanError> {
+    execute_hol_semvm_with_bus(dag, theory, target_step_idx, &[])
+}
+
+/// Build the `sem_vm` arena and execute `zkhol_semvm.sembook` natively with optional
+/// `DRGLINK/BUS/v1` [`BusPortDir::Export`] bus ports (`R_11: zhFoldBusSrc`).
+pub fn execute_hol_semvm_with_bus(
+    dag: &HolDag,
+    theory: &HolTheory,
+    target_step_idx: usize,
+    bus_ports: &[ZoleanBusWitness],
+) -> Result<(SemExecution, BinDigest), ZoleanError> {
+    if bus_ports.iter().any(|p| p.direction != BusPortDir::Export) {
+        return Err(ZoleanError::InvalidWitness(
+            "zkHolSemBook only permits BusPortDir::Export ports".into(),
+        ));
+    }
+    if dag.w.ar.is_empty() || dag.steps.is_empty() || target_step_idx >= dag.steps.len() {
+        return Err(ZoleanError::InvalidWitness("invalid HOL DAG sizes".into()));
+    }
+    let tree_depth = |n: usize| -> u64 {
+        if n <= 1 { 0 } else { n.next_power_of_two().trailing_zeros() as u64 }
+    };
+    let sem = hol_node_sem_hash(&dag.w.ar);
+    let node_packed: Vec<[u64; 2]> = dag.w.ar.iter().map(HolNode::pack).collect();
+    let memo_packed: Vec<(u64, u64, u64)> = dag
+        .w
+        .memo
+        .iter()
+        .map(|m| {
+            let mw0 = pack32(m.kind as u64, m.cut as u64);
+            let mw1 = pack32(m.src as u64, m.env as u64);
+            (mw0, mw1, m.dst as u64)
+        })
+        .collect();
+
+    // Build sentinel-bracketed strictly sorted `envCertArr` from `dag.w.ty_envs` and `dag.w.fv_envs`:
+    let mut env_pairs: Vec<(u64, u32)> = Vec::new();
+    for (eid, env_list) in dag.w.ty_envs.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for &(s, ty_h) in env_list {
+            if seen.insert(s) {
+                let hi = ((eid as u64) & 0x3FFF_FFFF) | 0x4000_0000;
+                env_pairs.push((pack32(s as u64, hi), ty_h));
+            }
+        }
+    }
+    for (eid, env_list) in dag.w.fv_envs.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for &(fv_h, tm_h) in env_list {
+            if seen.insert(fv_h) {
+                let hi = ((eid as u64) & 0x3FFF_FFFF) | 0x4000_0000 | 0x8000_0000;
+                env_pairs.push((pack32(fv_h as u64, hi), tm_h));
+            }
+        }
+    }
+    env_pairs.sort_by_key(|&(k, _)| k);
+    let mut all_env_rows: Vec<(u64, u64)> = Vec::with_capacity(env_pairs.len() + 2);
+    all_env_rows.push((0, 0));
+    for (k, v) in env_pairs {
+        all_env_rows.push((k, v as u64));
+    }
+    all_env_rows.push((u64::MAX, 0));
+
+    let mut ar = ArenaBuilder::new();
+    // Pre-allocate `hdrPtr` at fixed cell `2` so `entry_arg0` never leaks initial-arena size!
+    let hdr_ptr = ar.alloc_even_words(&[0u64; 16]);
+    let bundle_ptr = ar.alloc_even_words(&[0u64; 30]);
+
+    // 0. Allocate `PointerLinkCo`-pinned certified tables (`nodeCertArr`, `memoCertArr`, `stepCertArr`, `envCertArr`):
+    let mut node_cert_elems = Vec::with_capacity(dag.w.ar.len());
+    for (i, &[w0, w1]) in node_packed.iter().enumerate() {
+        let nh = sem[i];
+        let rec = ar.alloc_even_words(&[w0, w1, 0, 0, nh[0], nh[1], nh[2], nh[3]]);
+        node_cert_elems.push((0u64, rec));
+    }
+    let node_cert_arr = ar.alloc_pairs(&node_cert_elems);
+
+    let mut memo_cert_elems = Vec::with_capacity(memo_packed.len());
+    for &(mw0, mw1, dst) in &memo_packed {
+        let rec = ar.alloc_even_words(&[mw0, mw1, dst, 0]);
+        memo_cert_elems.push((0u64, rec));
+    }
+    let memo_cert_arr = ar.alloc_pairs(&memo_cert_elems);
+
+    let mut step_cert_elems = Vec::with_capacity(dag.steps.len());
+    for s in &dag.steps {
+        let rec = ar.alloc_even_words(&[s.hyps as u64, s.concl as u64, 0, 0]);
+        step_cert_elems.push((0u64, rec));
+    }
+    let step_cert_arr = ar.alloc_pairs(&step_cert_elems);
+
+    let mut env_cert_elems = Vec::with_capacity(all_env_rows.len());
+    for &(k64, val) in &all_env_rows {
+        let rec = ar.alloc_even_words(&[k64, val, 0, 0]);
+        env_cert_elems.push((0u64, rec));
+    }
+    let env_cert_arr = ar.alloc_pairs(&env_cert_elems);
+
+    // 1. `nodeArr` (`R_4: hol_node`):
+    let mut node_elems = Vec::with_capacity(dag.w.ar.len());
+    for (i, n) in dag.w.ar.iter().enumerate() {
+        let [w0, w1] = node_packed[i];
+        let bv_memo_idx = if n.tag == 8 {
+            dag.w
+                .memo
+                .iter()
+                .position(|q| q.kind == zkhol::K_BVOK && q.src == n.b && q.env == n.a && q.cut == 0)
+                .unwrap_or(0) as u64
+        } else {
+            0
+        };
+        let item_ptr = ar.alloc_even_words(&[i as u64, w0, w1, bv_memo_idx]);
+        node_elems.push((4u64, item_ptr));
+    }
+    let node_arr = ar.alloc_pairs(&node_elems);
+
+    // 2. `nodeSortArr` (`R_5: hol_sort`): sort `(w0, w1)` in strictly increasing 128-bit lex order!
+    let mut perm: Vec<usize> = (0..dag.w.ar.len()).collect();
+    perm.sort_by_key(|&i| (node_packed[i][0], node_packed[i][1]));
+    let node_sort_elems: Vec<(u64, u64)> = perm.iter().map(|&orig_idx| (0u64, orig_idx as u64)).collect();
+    let node_sort_arr = ar.alloc_pairs(&node_sort_elems);
+
+    // 3. `envArr` (`R_9: hol_env_entry`):
+    let mut env_elems = Vec::with_capacity(all_env_rows.len());
+    for (i, &(k64, val)) in all_env_rows.iter().enumerate() {
+        let item_ptr = ar.alloc_even_words(&[i as u64, k64, val, 0]);
+        env_elems.push((9u64, item_ptr));
+    }
+    let env_arr = ar.alloc_pairs(&env_elems);
+
+    // 4. `memoArr` (`R_6: hol_memo`):
+    let memo_uses = |w: &zkhol::Witness, m: &HolMRow| -> (bool, bool, bool) {
+        let sv = w.view_at(m.src);
+        let rng_gt = u64::from(w.rng_at(m.src)) > u64::from(m.cut);
+        match m.kind {
+            zkhol::K_TSUB | zkhol::K_BVOK => {
+                if !rng_gt {
+                    (false, false, false)
+                } else {
+                    match sv {
+                        HolView::App(..) => (true, true, false),
+                        HolView::Abs(..) => (true, false, false),
+                        _ => (false, false, false),
+                    }
+                }
+            }
+            zkhol::K_CLOSE | zkhol::K_NFREE | zkhol::K_FSUB => match sv {
+                HolView::App(..) => (true, true, false),
+                HolView::Abs(..) => (true, false, false),
+                _ => (false, false, false),
+            },
+            zkhol::K_TYINST => match sv {
+                HolView::TyOp1(..) => (true, false, false),
+                HolView::TyOp2(..) => (true, true, false),
+                _ => (false, false, false),
+            },
+            zkhol::K_TMINST => match sv {
+                HolView::Const(..) | HolView::Fvar(..) | HolView::Bvar(..) => (true, false, false),
+                HolView::App(..) | HolView::Abs(..) => (true, true, true),
+                _ => (false, false, false),
+            },
+            zkhol::K_MEM => match sv {
+                HolView::HCons(hd, _) => (m.env != hd, false, false),
+                _ => (false, false, false),
+            },
+            zkhol::K_SUB => match sv {
+                HolView::HCons(hd, _) => {
+                    let skip = m.cut != 0 && u64::from(hd) + 1 == u64::from(m.cut);
+                    (!skip, true, false)
+                }
+                _ => (false, false, false),
+            },
+            zkhol::K_NFREEL => match sv {
+                HolView::HCons(..) => (true, true, false),
+                _ => (false, false, false),
+            },
+            zkhol::K_MAPSUB => match sv {
+                HolView::HCons(..) => (true, true, true),
+                _ => (false, false, false),
+            },
+            _ => (false, false, false),
+        }
+    };
+
+    let mut memo_elems = Vec::with_capacity(dag.w.memo.len());
+    for (j, m) in dag.w.memo.iter().enumerate() {
+        let (u1, u2, u3) = memo_uses(&dag.w, m);
+        let flags = (u64::from(u1)) | (u64::from(u2) << 1) | (u64::from(u3) << 2);
+        let hdr = pack32(j as u64, flags);
+        let (mw0, mw1, dst) = memo_packed[j];
+        let mw2 = pack32(dst, m.m1 as u64);
+        let env_look_word = if (m.kind == zkhol::K_TYINST && matches!(dag.w.view_at(m.src), HolView::TyVar(_)))
+            || (m.kind == zkhol::K_FSUB && matches!(dag.w.view_at(m.src), HolView::Fvar(..)))
+        {
+            let is_fv = m.kind == zkhol::K_FSUB;
+            let key32 = if is_fv { m.src as u64 } else { dag.w.ar[m.src as usize].a as u64 };
+            let hi = ((m.env as u64) & 0x3FFF_FFFF)
+                | 0x4000_0000
+                | (if is_fv { 0x8000_0000 } else { 0 });
+            let qk = pack32(key32, hi);
+            match all_env_rows.binary_search_by_key(&qk, |&(k, _)| k) {
+                Ok(e_idx) => pack32(e_idx as u64, 1),
+                Err(ins_idx) => pack32((ins_idx - 1) as u64, 0),
+            }
+        } else {
+            0
+        };
+        let item_ptr = ar.alloc_even_words(&[
+            hdr,
+            mw0,
+            mw1,
+            mw2,
+            pack32(m.m2 as u64, m.m3 as u64),
+            env_look_word,
+            0,
+            0,
+        ]);
+        memo_elems.push((6u64, item_ptr));
+    }
+    let memo_arr = ar.alloc_pairs(&memo_elems);
+
+    // 5. `stepArr` (`R_7: hol_step`):
+    let mut step_elems = Vec::with_capacity(dag.steps.len());
+    for (k, s) in dag.steps.iter().enumerate() {
+        let ax_path = if s.rule == 10 {
+            ar.alloc_merkle_path(&theory.merkle.path((s.aux as usize).min(theory.merkle.layers[0].len() - 1)))
+        } else {
+            0
+        };
+        let item_ptr = ar.alloc_even_words(&[
+            k as u64,
+            pack32(s.rule as u64, s.aux as u64),
+            pack32(s.p0 as u64, s.p1 as u64),
+            pack32(s.hyps as u64, s.concl as u64),
+            pack32(s.o1 as u64, s.o2 as u64),
+            pack32(s.o3 as u64, s.o4 as u64),
+            ax_path,
+            0,
+        ]);
+        step_elems.push((7u64, item_ptr));
+    }
+    let step_arr = ar.alloc_pairs(&step_elems);
+
+    let arrs_ptr = ar.alloc_pairs(&[(node_arr, memo_arr), (step_arr, env_arr)]);
+    let sort_ptrs = ar.alloc_pairs(&[
+        (node_sort_arr, 0),
+        (dag.w.ty_envs.len() as u64, dag.w.fv_envs.len() as u64),
+    ]);
+
+    let depths_word = (theory.merkle.depth as u64)
+        | (tree_depth(dag.w.ar.len()) << 8)
+        | (tree_depth(dag.w.memo.len()) << 16)
+        | (tree_depth(dag.steps.len()) << 24)
+        | (tree_depth(all_env_rows.len()) << 32);
+    let counts_word = (dag.w.ar.len() as u64)
+        | ((dag.w.memo.len() as u64) << 16)
+        | ((dag.steps.len() as u64) << 32)
+        | ((all_env_rows.len() as u64) << 48);
+
+    let port_arr = if bus_ports.is_empty() {
+        0u64
+    } else {
+        let mut port_elems = Vec::with_capacity(bus_ports.len());
+        for (slot, p) in bus_ports.iter().enumerate() {
+            let dir_slot = p.direction.bit() | ((slot as u64) << 1);
+            let c48 = digest48_to_words(&p.commit48());
+            let p_ptr = ar.alloc_even_words(&[
+                dir_slot,
+                p.schema,
+                c48[4],
+                c48[5],
+                p.payload_words[0],
+                p.payload_words[1],
+                p.payload_words[2],
+                p.payload_words[3],
+                p.salt[0],
+                p.salt[1],
+                p.salt[2],
+                p.salt[3],
+            ]);
+            port_elems.push((0u64, p_ptr));
+        }
+        ar.alloc_pairs(&port_elems)
+    };
+
+    let bw_off = (bundle_ptr as usize) * 2;
+    let td_w = digest48_to_words(&theory.tables_digest);
+    ar.words[bw_off..bw_off + 4].copy_from_slice(&theory.merkle.root);
+    ar.words[bw_off + 4] = node_cert_arr;
+    ar.words[bw_off + 5] = memo_cert_arr;
+    ar.words[bw_off + 6] = step_cert_arr;
+    ar.words[bw_off + 7] = env_cert_arr;
+    ar.words[bw_off + 8..bw_off + 12].copy_from_slice(&[0; 4]);
+    ar.words[bw_off + 12..bw_off + 18].copy_from_slice(&td_w);
+    ar.words[bw_off + 18..bw_off + 24].copy_from_slice(&[0; 6]);
+    ar.words[bw_off + 20] = bus_ports.len() as u64;
+    ar.words[bw_off + 21] = port_arr;
+    ar.words[bw_off + 24] = dag.w.tb.names.len() as u64;
+    ar.words[bw_off + 25] = dag.w.tb.strs.len() as u64;
+    ar.words[bw_off + 26] = depths_word;
+    ar.words[bw_off + 27] = counts_word;
+    ar.words[bw_off + 28] = arrs_ptr;
+    ar.words[bw_off + 29] = sort_ptrs;
+
+    let t_step = &dag.steps[target_step_idx];
+    let goal_hash48 = hol_sequent_hash48(&dag.w.ar, t_step.hyps, t_step.concl);
+
+    let tr_w = digest48_to_words(&theory.theory_root);
+    let gh_w = digest48_to_words(&goal_hash48);
+    let th_ax_count = theory.axiom_seq_hashes.len().max(1) as u64;
+    let hd_off = (hdr_ptr as usize) * 2;
+    ar.words[hd_off..hd_off + 16].copy_from_slice(&[
+        tr_w[0],
+        tr_w[1],
+        tr_w[2],
+        tr_w[3],
+        tr_w[4],
+        tr_w[5],
+        th_ax_count,
+        bundle_ptr,
+        gh_w[0],
+        gh_w[1],
+        gh_w[2],
+        gh_w[3],
+        gh_w[4],
+        gh_w[5],
+        target_step_idx as u64,
+        0,
+    ]);
+
+    let pub_ports: Vec<ZoleanBusPort> = bus_ports.iter().map(ZoleanBusWitness::to_public).collect();
+    let bus_acc = fold_bus_port_commits(&pub_ports);
+    let (pre_root, expected_settled) =
+        compute_zolean_roots(&theory.theory_root, bus_acc, &goal_hash48, 0);
+    let prog = zkhol_semvm_program();
+    let exec = prog.execute(0, hdr_ptr, 0, 1u64 << 30, pre_root, ar.finish())?;
+    if exec.statement.outcome != SemOutcome::Ok {
+        return Err(ZoleanError::ExecutionTrapped(exec.statement.outcome));
+    }
+    debug_assert_eq!(exec.statement.settled_root, expected_settled);
+    Ok((exec, goal_hash48))
+}
+
+// ------------------------------------------------------------------------------------------------
+// First-Class `.zolean` Certificate (`ZoleanCert`) on `dsig_binfield::wire::{Writer, Reader}`
+// ------------------------------------------------------------------------------------------------
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoleanDomain {
+    ZkLean = 0,
+    ZkHol = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoleanEntryMode {
+    Theorem,
+    ReflectedUpgrade { cmd_word: u64 },
+}
+
+/// Optional `CondSClkEnvelope` smooth bucket padding envelope (Fable `T6`) hiding exact region
+/// rule histograms across different private proofs in the same complexity bucket!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoleanSmoothBucket {
+    pub region_lane_vars: Vec<u8>,
+    pub arena_log_k: u8,
+    pub hash_log_instances: u8,
+    pub fuel_bucket: u64,
+}
+
+impl ZoleanSmoothBucket {
+    pub fn to_envelope(&self) -> CondSClkEnvelope {
+        CondSClkEnvelope {
+            region_lane_vars: self.region_lane_vars.iter().map(|&v| v as usize).collect(),
+            arena: Some(ArenaShape { log_k: self.arena_log_k as usize }),
+            hash_log_instances: Some(self.hash_log_instances as usize),
+            fuel_bucket: Some(EnvelopeBucket::new(self.fuel_bucket)),
+        }
+    }
+
+    /// Standard smooth uniform-rule-hiding bucket for `ZkLean` / `ZkHol` theorem proofs (`Fable T6`
+    /// + `M-01`): activates every region (`Some(lv)` with `lv >= 3`) so rule presence never leaks,
+    /// and assigns a single shared coarse tier across all kernel rule regions (`R_8..R_11` in
+    /// `zkLeanSemBook`, `R_1..R_10` in `zkHolSemBook`) so rule histograms do not leak!
+    pub fn for_execution(prog: &SemVmProgram, exec: &SemExecution) -> Self {
+        let raw_lv = |cnt: usize| -> u8 {
+            let n = cnt.max(8).next_power_of_two();
+            (n.trailing_zeros() as u8).max(3)
+        };
+        let quant2 = |lv: u8, min_even: u8| -> u8 {
+            let v = lv.max(min_even);
+            if v.is_multiple_of(2) { v } else { v + 1 }
+        };
+        let quant3 = |lv: u8| -> u8 {
+            let v = lv.max(3);
+            v.div_ceil(3) * 3
+        };
+        let mut region_lane_vars: Vec<u8> =
+            exec.activation_counts.iter().map(|&c| raw_lv(c)).collect();
+        if region_lane_vars.len() == 17 {
+            // `zkLeanSemBook`:
+            // - Control/rare regions `{0, 3, 14, 15, 16}` quantized to coarse 3-bit tiers `{3, 6, 9, ...}`
+            // - All 4 judgement rule regions `{8, 9, 10, 11}` unified to ONE shared 2-bit tier `rule_lv`!
+            // - Table/AST/lookup regions `{1, 2, 4, 5, 6, 7, 12, 13}` unified in 2-bit tiers!
+            let rule_lv = quant2(
+                [8usize, 9, 10, 11]
+                    .into_iter()
+                    .map(|k| region_lane_vars[k])
+                    .max()
+                    .unwrap_or(4),
+                4,
+            );
+            for k in [8usize, 9, 10, 11] {
+                region_lane_vars[k] = rule_lv;
+            }
+            for k in [0usize, 3, 14, 15, 16] {
+                region_lane_vars[k] = quant3(region_lane_vars[k]);
+            }
+            for k in [1usize, 2, 4, 5, 6, 7, 12, 13] {
+                region_lane_vars[k] = quant2(region_lane_vars[k], 4);
+            }
+        } else if region_lane_vars.len() == 12 {
+            // `zkHolSemBook`: `R_0` and `R_11` at 3-bit control tier; `R_1..R_10` unified to ONE shared tier!
+            let hol_lv = quant2(
+                (1usize..=10)
+                    .map(|k| region_lane_vars[k])
+                    .max()
+                    .unwrap_or(4),
+                4,
+            );
+            region_lane_vars[0] = quant3(region_lane_vars[0]);
+            for lv in &mut region_lane_vars[1..=10] {
+                *lv = hol_lv;
+            }
+            region_lane_vars[11] = quant3(region_lane_vars[11]);
+        } else {
+            for lv in &mut region_lane_vars {
+                *lv = quant2(*lv, 4);
+            }
+        }
+        let arena_words = exec.arena_words.len().max(64).next_power_of_two();
+        let log_k = quant2(arena_words.trailing_zeros() as u8, 8);
+        let hash_n = exec.hash_ops.len().max(16).next_power_of_two();
+        let hash_log = quant2(hash_n.trailing_zeros() as u8, 6);
+        let env_tmp = CondSClkEnvelope::new(
+            region_lane_vars.iter().map(|&v| v as usize).collect(),
+            Some(ArenaShape { log_k: log_k as usize }),
+            Some(hash_log as usize),
+        );
+        let ceil_fuel = env_tmp.resolved_fuel_bucket(prog).fuel_envelope;
+        Self {
+            region_lane_vars,
+            arena_log_k: log_k,
+            hash_log_instances: hash_log,
+            fuel_bucket: ceil_fuel,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZoleanProof {
+    BinPcs(SemVmBinPcsProof),
+    Zk(SemVmZkProof),
+}
+
+/// Proof-carrying `.zolean` theorem certificate bundle on [`dsig_binfield::wire`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoleanCert {
+    pub domain: ZoleanDomain,
+    pub entry_mode: ZoleanEntryMode,
+    pub book_digest: BinDigest,
+    pub env_root: BinDigest,
+    pub goal_expr_hash: BinDigest,
+    pub bus_port_commits: Vec<ZoleanBusPort>,
+    pub smooth_bucket: Option<ZoleanSmoothBucket>,
+    pub entry_arg0: u64,
+    pub fuel_limit: u64,
+    pub ret0: u64,
+    pub fuel_remaining: u64,
+    pub proof: ZoleanProof,
+}
+
+impl ZoleanCert {
+    pub fn prove_zklean_binpcs(
+        env: &HolographicEnv,
+        wit: &ZoleanWitness,
+        target: BinTarget,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = wit.execute(env)?;
+        let prog = zklean_semvm_program();
+        let pf = prog.prove_binpcs(&exec, target, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkLean,
+            wit.entry_mode(),
+            *prog.book_digest(),
+            env.env_root,
+            goal_hash,
+            wit.public_bus_ports(),
+            None,
+            &exec.statement,
+            ZoleanProof::BinPcs(pf),
+        ))
+    }
+
+    pub fn prove_zklean_zk(
+        env: &HolographicEnv,
+        wit: &ZoleanWitness,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = wit.execute(env)?;
+        let prog = zklean_semvm_program();
+        let pf = prog.prove_zk(&exec, profile, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkLean,
+            wit.entry_mode(),
+            *prog.book_digest(),
+            env.env_root,
+            goal_hash,
+            wit.public_bus_ports(),
+            None,
+            &exec.statement,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    /// Reproducible fixed-seed variant of [`Self::prove_zklean_zk`] for differential parity tests
+    /// and deterministic benchmarks (never use in production).
+    pub fn prove_zklean_zk_with_fixed_seed_for_testing(
+        env: &HolographicEnv,
+        wit: &ZoleanWitness,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = wit.execute(env)?;
+        let prog = zklean_semvm_program();
+        let pf = prog.prove_zk_with_fixed_seed_for_testing(&exec, profile, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkLean,
+            wit.entry_mode(),
+            *prog.book_digest(),
+            env.env_root,
+            goal_hash,
+            wit.public_bus_ports(),
+            None,
+            &exec.statement,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    /// Prove in zero-knowledge WITH `CondSClkEnvelope` smooth-bucket padding (`Fable T6`),
+    /// hiding exact rule activation histograms across private proofs inside `bucket`!
+    pub fn prove_zklean_zk_oblivious(
+        env: &HolographicEnv,
+        wit: &ZoleanWitness,
+        bucket: ZoleanSmoothBucket,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = wit.execute(env)?;
+        let prog = zklean_semvm_program();
+        let env_cfg = bucket.to_envelope();
+        let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
+        let pf = prog.prove_zk_oblivious(&exec, &env_cfg, profile, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkLean,
+            wit.entry_mode(),
+            *prog.book_digest(),
+            env.env_root,
+            goal_hash,
+            wit.public_bus_ports(),
+            Some(bucket),
+            &q_stmt,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    /// Prove in zero-knowledge WITH automatic uniform smooth-bucket padding (`M-01` / `Fable T6`),
+    /// hiding rule presence and exact rule histograms across private proofs!
+    pub fn prove_zklean_zk_padded(
+        env: &HolographicEnv,
+        wit: &ZoleanWitness,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = wit.execute(env)?;
+        let prog = zklean_semvm_program();
+        let bucket = ZoleanSmoothBucket::for_execution(prog, &exec);
+        let env_cfg = bucket.to_envelope();
+        let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
+        let pf = prog.prove_zk_oblivious(&exec, &env_cfg, profile, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkLean,
+            wit.entry_mode(),
+            *prog.book_digest(),
+            env.env_root,
+            goal_hash,
+            wit.public_bus_ports(),
+            Some(bucket),
+            &q_stmt,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    pub fn prove_zkhol_binpcs(
+        dag: &HolDag,
+        theory: &HolTheory,
+        target_step_idx: usize,
+        target: BinTarget,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = execute_hol_semvm(dag, theory, target_step_idx)?;
+        let prog = zkhol_semvm_program();
+        let pf = prog.prove_binpcs(&exec, target, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkHol,
+            ZoleanEntryMode::Theorem,
+            *prog.book_digest(),
+            theory.theory_root,
+            goal_hash,
+            Vec::new(),
+            None,
+            &exec.statement,
+            ZoleanProof::BinPcs(pf),
+        ))
+    }
+
+    pub fn prove_zkhol_zk(
+        dag: &HolDag,
+        theory: &HolTheory,
+        target_step_idx: usize,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = execute_hol_semvm(dag, theory, target_step_idx)?;
+        let prog = zkhol_semvm_program();
+        let pf = prog.prove_zk(&exec, profile, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkHol,
+            ZoleanEntryMode::Theorem,
+            *prog.book_digest(),
+            theory.theory_root,
+            goal_hash,
+            Vec::new(),
+            None,
+            &exec.statement,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    /// Prove HOL derivation in zero-knowledge WITH explicit `CondSClkEnvelope` smooth-bucket padding.
+    pub fn prove_zkhol_zk_oblivious(
+        dag: &HolDag,
+        theory: &HolTheory,
+        target_step_idx: usize,
+        bucket: ZoleanSmoothBucket,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = execute_hol_semvm(dag, theory, target_step_idx)?;
+        let prog = zkhol_semvm_program();
+        let env_cfg = bucket.to_envelope();
+        let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
+        let pf = prog.prove_zk_oblivious(&exec, &env_cfg, profile, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkHol,
+            ZoleanEntryMode::Theorem,
+            *prog.book_digest(),
+            theory.theory_root,
+            goal_hash,
+            Vec::new(),
+            Some(bucket),
+            &q_stmt,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    /// Prove HOL derivation in zero-knowledge WITH automatic uniform smooth-bucket padding (`M-01`),
+    /// hiding exact region activation counts and fuel expenditure!
+    pub fn prove_zkhol_zk_padded(
+        dag: &HolDag,
+        theory: &HolTheory,
+        target_step_idx: usize,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = execute_hol_semvm(dag, theory, target_step_idx)?;
+        let prog = zkhol_semvm_program();
+        let bucket = ZoleanSmoothBucket::for_execution(prog, &exec);
+        let env_cfg = bucket.to_envelope();
+        let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
+        let pf = prog.prove_zk_oblivious(&exec, &env_cfg, profile, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkHol,
+            ZoleanEntryMode::Theorem,
+            *prog.book_digest(),
+            theory.theory_root,
+            goal_hash,
+            Vec::new(),
+            Some(bucket),
+            &q_stmt,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    /// Prove a HOL derivation in hiding zero-knowledge (`ZkPcsMode::Uniform`) while exporting its
+    /// authenticated sequent hash on `DRGLINK/BUS/v1` [`BusPortDir::Export`] ports (`R_11: zhFoldBusSrc`).
+    pub fn prove_zkhol_zk_with_bus(
+        dag: &HolDag,
+        theory: &HolTheory,
+        target_step_idx: usize,
+        bus_ports: &[ZoleanBusWitness],
+        profile: BinZkProfile,
+        caller_entropy: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = execute_hol_semvm_with_bus(dag, theory, target_step_idx, bus_ports)?;
+        let prog = zkhol_semvm_program();
+        let pf = prog.prove_zk(&exec, profile, caller_entropy)?;
+        let pub_ports: Vec<ZoleanBusPort> =
+            bus_ports.iter().map(ZoleanBusWitness::to_public).collect();
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkHol,
+            ZoleanEntryMode::Theorem,
+            *prog.book_digest(),
+            theory.theory_root,
+            goal_hash,
+            pub_ports,
+            None,
+            &exec.statement,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_exec(
+        domain: ZoleanDomain,
+        entry_mode: ZoleanEntryMode,
+        book_digest: BinDigest,
+        env_root: BinDigest,
+        goal_expr_hash: BinDigest,
+        bus_port_commits: Vec<ZoleanBusPort>,
+        smooth_bucket: Option<ZoleanSmoothBucket>,
+        stmt: &SemVmStatement,
+        proof: ZoleanProof,
+    ) -> Self {
+        Self {
+            domain,
+            entry_mode,
+            book_digest,
+            env_root,
+            goal_expr_hash,
+            bus_port_commits,
+            smooth_bucket,
+            entry_arg0: stmt.arg0,
+            fuel_limit: stmt.fuel_limit,
+            ret0: stmt.ret0,
+            fuel_remaining: stmt.fuel_out,
+            proof,
+        }
+    }
+
+    /// Check the proof against the statement the certificate itself carries: its `env_root`, its
+    /// `goal_expr_hash` and its bus ports, under the embedded `SemBook`, with `SemOutcome::Ok`.
+    ///
+    /// This is NOT a theorem check. The environment root and the goal are whatever the prover
+    /// wrote into the certificate, and `ImportHyp` ports are accepted, so the goal may rest on
+    /// hypotheses nobody has proved. Use [`Self::verify_closed`] to check a theorem; use this only
+    /// where the caller compares the statement and discharges every import itself.
+    pub fn verify_with_open_imports(
+        &self,
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<(), ZoleanError> {
+        let prog = match self.domain {
+            ZoleanDomain::ZkLean => zklean_semvm_program(),
+            ZoleanDomain::ZkHol => {
+                if self
+                    .bus_port_commits
+                    .iter()
+                    .any(|p| p.direction != BusPortDir::Export)
+                    || !matches!(self.entry_mode, ZoleanEntryMode::Theorem)
+                {
+                    return Err(ZoleanError::Codec);
+                }
+                zkhol_semvm_program()
+            }
+        };
+        if self.book_digest != *prog.book_digest() {
+            return Err(ZoleanError::BookDigestMismatch);
+        }
+        let (entry_region, arg1, mode_flag) = match self.entry_mode {
+            ZoleanEntryMode::Theorem => (0u64, 0u64, 0u64),
+            ZoleanEntryMode::ReflectedUpgrade { cmd_word } => (15u64, cmd_word, 1u64),
+        };
+        let bus_acc = fold_bus_port_commits(&self.bus_port_commits);
+        let (pre_root, settled_root) =
+            compute_zolean_roots(&self.env_root, bus_acc, &self.goal_expr_hash, mode_flag);
+        let stmt = SemVmStatement {
+            entry_region,
+            arg0: self.entry_arg0,
+            arg1,
+            fuel_limit: self.fuel_limit,
+            pre_root,
+            ret0: self.ret0,
+            fuel_out: self.fuel_remaining,
+            outcome: SemOutcome::Ok,
+            settled_root,
+        };
+        match (&self.proof, &self.smooth_bucket) {
+            (ZoleanProof::BinPcs(pf), None) => Ok(prog.verify_binpcs(&stmt, target, pf)?),
+            (ZoleanProof::BinPcs(_), Some(_)) => Err(ZoleanError::Codec),
+            (ZoleanProof::Zk(pf), None) => Ok(prog.verify_zk(&stmt, profile, pf)?),
+            (ZoleanProof::Zk(pf), Some(b)) => {
+                let env_cfg = b.to_envelope();
+                if env_cfg.region_lane_vars.len() != prog.regions().len() {
+                    return Err(ZoleanError::Codec);
+                }
+                let q_stmt = env_cfg.quantize_statement(prog, &stmt);
+                if q_stmt.fuel_out != stmt.fuel_out {
+                    return Err(ZoleanError::Codec);
+                }
+                Ok(prog.verify_zk_oblivious(&q_stmt, &env_cfg, profile, pf)?)
+            }
+        }
+    }
+
+    /// Verify this `.zolean` certificate as a **closed** theorem: the goal
+    /// `expected_goal_expr_hash` holds in the environment `expected_env_root`, with no imported
+    /// hypothesis.
+    ///
+    /// Both expected values must come from the verifier's own knowledge of the statement (a pinned
+    /// environment, a goal hash it computed or was given out of band), never from the certificate
+    /// being checked. `Export` ports are allowed; any `ImportHyp` port is refused (`C-02`).
+    pub fn verify_closed(
+        &self,
+        expected_env_root: &BinDigest,
+        expected_goal_expr_hash: &BinDigest,
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<(), ZoleanError> {
+        if self.goal_expr_hash != *expected_goal_expr_hash {
+            return Err(ZoleanError::StatementMismatch(
+                "goal_expr_hash is not the expected goal",
+            ));
+        }
+        self.verify_closed_in_env(expected_env_root, profile, target)
+    }
+
+    /// The closed check with the environment pinned and the goal left as the certificate states it.
+    /// Only for a link in a chain whose intermediate goal the verifier is not meant to know: the
+    /// chain verifier binds that goal through the bus port commitments instead.
+    fn verify_closed_in_env(
+        &self,
+        expected_env_root: &BinDigest,
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<(), ZoleanError> {
+        if self.env_root != *expected_env_root {
+            return Err(ZoleanError::StatementMismatch(
+                "env_root is not the expected environment (or theory) root",
+            ));
+        }
+        if self
+            .bus_port_commits
+            .iter()
+            .any(|p| p.direction == BusPortDir::ImportHyp)
+        {
+            return Err(ZoleanError::UpgradeRefused(
+                "closed theorem verification forbids BusPortDir::ImportHyp assumptions",
+            ));
+        }
+        self.verify_with_open_imports(profile, target)
+    }
+
+    /// Encode this `.zolean` certificate onto [`dsig_binfield::wire::Writer`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.tag(ZOLEAN_WIRE_MAGIC);
+        w.flag(self.domain as u8);
+        match self.entry_mode {
+            ZoleanEntryMode::Theorem => w.flag(0),
+            ZoleanEntryMode::ReflectedUpgrade { cmd_word } => {
+                w.flag(1);
+                w.word(cmd_word);
+            }
+        }
+        w.digest(&self.book_digest);
+        w.digest(&self.env_root);
+        w.digest(&self.goal_expr_hash);
+        w.count(self.bus_port_commits.len());
+        for bp in &self.bus_port_commits {
+            w.flag(bp.direction as u8);
+            w.word(bp.schema);
+            w.digest(&bp.commit);
+        }
+        match &self.smooth_bucket {
+            None => w.flag(0),
+            Some(b) => {
+                w.flag(1);
+                w.count(b.region_lane_vars.len());
+                for &lv in &b.region_lane_vars {
+                    w.flag(lv);
+                }
+                w.flag(b.arena_log_k);
+                w.flag(b.hash_log_instances);
+                w.word(b.fuel_bucket);
+            }
+        }
+        w.word(self.entry_arg0);
+        w.word(self.fuel_limit);
+        w.word(self.ret0);
+        w.word(self.fuel_remaining);
+        match &self.proof {
+            ZoleanProof::BinPcs(pf) => {
+                w.flag(0);
+                let pb = pf.to_bytes();
+                w.count(pb.len());
+                w.part(&pb);
+            }
+            ZoleanProof::Zk(pf) => {
+                w.flag(1);
+                let pb = pf.to_bytes();
+                w.count(pb.len());
+                w.part(&pb);
+            }
+        }
+        w.finish()
+    }
+
+    /// Decode a `.zolean` certificate encoded by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(bytes);
+        r.tag(ZOLEAN_WIRE_MAGIC)?;
+        let domain = match r.flag()? {
+            0 => ZoleanDomain::ZkLean,
+            1 => ZoleanDomain::ZkHol,
+            _ => return None,
+        };
+        let entry_mode = match r.flag()? {
+            0 => ZoleanEntryMode::Theorem,
+            1 => ZoleanEntryMode::ReflectedUpgrade { cmd_word: r.word()? },
+            _ => return None,
+        };
+        let book_digest = r.digest()?;
+        let env_root = r.digest()?;
+        let goal_expr_hash = r.digest()?;
+        let n_ports = r.count_within(256, 8 + 8 + BIN_DIGEST_BYTES)?;
+        let mut bus_port_commits = Vec::with_capacity(n_ports);
+        for _ in 0..n_ports {
+            let direction = match r.flag()? {
+                0 => BusPortDir::Export,
+                1 => BusPortDir::ImportHyp,
+                _ => return None,
+            };
+            let schema = r.word()?;
+            let commit = r.digest()?;
+            bus_port_commits.push(ZoleanBusPort { direction, schema, commit });
+        }
+        let smooth_bucket = match r.flag()? {
+            0 => None,
+            1 => {
+                let n_reg = r.count_within(64, 8)?;
+                let mut region_lane_vars = Vec::with_capacity(n_reg);
+                for _ in 0..n_reg {
+                    region_lane_vars.push(r.flag()?);
+                }
+                let arena_log_k = r.flag()?;
+                let hash_log_instances = r.flag()?;
+                let fuel_bucket = r.word()?;
+                Some(ZoleanSmoothBucket {
+                    region_lane_vars,
+                    arena_log_k,
+                    hash_log_instances,
+                    fuel_bucket,
+                })
+            }
+            _ => return None,
+        };
+        let entry_arg0 = r.word()?;
+        let fuel_limit = r.word()?;
+        let ret0 = r.word()?;
+        let fuel_remaining = r.word()?;
+        let proof = match r.flag()? {
+            0 => {
+                let plen = r.count_within(usize::MAX, 1)?;
+                let pb = r.part(plen)?;
+                ZoleanProof::BinPcs(SemVmBinPcsProof::from_bytes(pb)?)
+            }
+            1 => {
+                let plen = r.count_within(usize::MAX, 1)?;
+                let pb = r.part(plen)?;
+                ZoleanProof::Zk(SemVmZkProof::from_bytes(pb)?)
+            }
+            _ => return None,
+        };
+        r.finish()?;
+        Some(Self {
+            domain,
+            entry_mode,
+            book_digest,
+            env_root,
+            goal_expr_hash,
+            bus_port_commits,
+            smooth_bucket,
+            entry_arg0,
+            fuel_limit,
+            ret0,
+            fuel_remaining,
+            proof,
+        })
+    }
+}
+
+impl ZoleanWitness {
+    fn entry_mode(&self) -> ZoleanEntryMode {
+        match self.reflect {
+            None => ZoleanEntryMode::Theorem,
+            Some(ref_in) => ZoleanEntryMode::ReflectedUpgrade { cmd_word: ref_in.cmd_word },
+        }
+    }
+
+    fn public_bus_ports(&self) -> Vec<ZoleanBusPort> {
+        self.bus_ports.iter().map(ZoleanBusWitness::to_public).collect()
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Live Composition #1: Multi-ZKP `ModusPonens` Linking Without Revealing Private Proof Witnesses!
+// ------------------------------------------------------------------------------------------------
+
+/// Build a linker `.zolean` witness proving `⊢ Q` from two salted `DRGLINK/BUS/v1` imports:
+/// * Slot `0` (`BusImportHyp`): `⊢ P -> Q` with `salt_imp`;
+/// * Slot `1` (`BusImportHyp`): `⊢ P` with `salt_hyp`;
+/// using `R_10` (`sub = 6`: $O(1)$ `bvarRange == 0` `ModusPonens` fast path!) — **zero knowledge of
+/// Party 1's or Party 2's private proof terms**!
+pub fn build_modus_ponens_linker_witness(
+    mut levels: Vec<ZoleanLevelKind>,
+    mut exprs: Vec<ZoleanExprKind>,
+    p_expr_idx: u32,
+    q_expr_idx: u32,
+    salt_imp: [u64; 4],
+    salt_hyp: [u64; 4],
+) -> Result<ZoleanWitness, ZoleanError> {
+    if levels.is_empty() {
+        levels.push(ZoleanLevelKind::ListNil);
+    }
+    let imp_expr_idx = exprs.len() as u32;
+    exprs.push(ZoleanExprKind::ForallE(p_expr_idx, q_expr_idx));
+    // Synthetic local handles representing the imported proof terms `h_imp : P -> Q` and `h_p : P`:
+    let h_imp_expr = exprs.len() as u32;
+    exprs.push(ZoleanExprKind::Fvar(900_001));
+    let h_p_expr = exprs.len() as u32;
+    exprs.push(ZoleanExprKind::Fvar(900_002));
+    let app_expr = exprs.len() as u32;
+    exprs.push(ZoleanExprKind::App(h_imp_expr, h_p_expr));
+
+    let tmp = ZoleanWitness {
+        levels: levels.clone(),
+        exprs: exprs.clone(),
+        facts: Vec::new(),
+        goal_fact_idx: 0,
+        goal_expr_idx: q_expr_idx,
+        bus_ports: Vec::new(),
+        nat_env_idx: None,
+        reflect: None,
+    };
+    let cl = tmp.certify_levels()?;
+    let ce = tmp.certify_exprs(&cl)?;
+    if ((ce[q_expr_idx as usize].mword >> 16) & 0xFFFF) != 0 {
+        return Err(ZoleanError::InvalidWitness(
+            "consequent Q must be closed (bvarRange == 0) for ModusPonens".into(),
+        ));
+    }
+
+    let bus_ports = vec![
+        ZoleanBusWitness {
+            direction: BusPortDir::ImportHyp,
+            schema: ZOLEAN_PROP_BUS_SCHEMA,
+            payload_words: ce[imp_expr_idx as usize].expr_hash,
+            salt: salt_imp,
+        },
+        ZoleanBusWitness {
+            direction: BusPortDir::ImportHyp,
+            schema: ZOLEAN_PROP_BUS_SCHEMA,
+            payload_words: ce[p_expr_idx as usize].expr_hash,
+            salt: salt_hyp,
+        },
+    ];
+
+    let facts = vec![
+        ZoleanFactStep {
+            rank: 1,
+            cls: 1,
+            n3_or_cut: 0,
+            op_tag: 0,
+            g_ctx: EMPTY_CTX_SENTINEL,
+            c_field: 0,
+            a_expr: h_imp_expr,
+            b_expr: imp_expr_idx,
+            f3_lo: 0,
+            f3_hi: 0,
+            force_cut: false,
+            rule: ZoleanFactRule::BusImportHyp { port_idx: 0, schema: ZOLEAN_PROP_BUS_SCHEMA },
+        },
+        ZoleanFactStep {
+            rank: 2,
+            cls: 1,
+            n3_or_cut: 0,
+            op_tag: 0,
+            g_ctx: EMPTY_CTX_SENTINEL,
+            c_field: 0,
+            a_expr: h_p_expr,
+            b_expr: p_expr_idx,
+            f3_lo: 0,
+            f3_hi: 0,
+            force_cut: false,
+            rule: ZoleanFactRule::BusImportHyp { port_idx: 1, schema: ZOLEAN_PROP_BUS_SCHEMA },
+        },
+        ZoleanFactStep {
+            rank: 3,
+            cls: 1,
+            n3_or_cut: 0,
+            op_tag: 0,
+            g_ctx: EMPTY_CTX_SENTINEL,
+            c_field: 0,
+            a_expr: app_expr,
+            b_expr: q_expr_idx,
+            f3_lo: 0,
+            f3_hi: 0,
+            force_cut: false,
+            rule: ZoleanFactRule::CongSubstApp {
+                sub: 6,
+                lift_on_inst_eq: false,
+                p1: Some(0),
+                p2: Some(1),
+                p3: None,
+                e1: app_expr,
+                e2: Some(q_expr_idx),
+                e3: Some(imp_expr_idx),
+                l1: None,
+                l2: None,
+            },
+        },
+    ];
+
+    Ok(ZoleanWitness {
+        levels,
+        exprs,
+        facts,
+        goal_fact_idx: 2,
+        goal_expr_idx: q_expr_idx,
+        bus_ports,
+        nat_env_idx: None,
+        reflect: None,
+    })
+}
+
+/// Verify a 3-certificate multi-ZKP `ModusPonens` chain (`cert_imp: ⊢ P -> Q`, `cert_hyp: ⊢ P`,
+/// `cert_q: ⊢ Q`) as a proof of the goal `expected_goal_expr_hash` (the hash of `Q`) in the
+/// environment `expected_env_root`. It checks all three `.zolean` proofs, that all three are in
+/// that environment, that `cert_imp` and `cert_hyp` are closed, and that `cert_q`'s two imports
+/// are exactly their exported 48-byte `DRGLINK/BUS/v1` commitments. The verifier needs only the
+/// three bundles: neither private proof witness nor the intermediate proposition `P`.
+///
+/// What this establishes is `⊢ Q` in that environment, including whatever axioms the environment
+/// holds. A `cert_imp` or `cert_hyp` that merely cites an environment axiom is accepted, so the
+/// meaning of the result is exactly the meaning of `expected_env_root`.
+pub fn verify_linked_modus_ponens_chain(
+    cert_imp: &ZoleanCert,
+    cert_hyp: &ZoleanCert,
+    cert_q: &ZoleanCert,
+    expected_env_root: &BinDigest,
+    expected_goal_expr_hash: &BinDigest,
+    profile: BinZkProfile,
+    target: BinTarget,
+) -> Result<(), ZoleanError> {
+    if cert_imp.domain != ZoleanDomain::ZkLean
+        || cert_hyp.domain != ZoleanDomain::ZkLean
+        || cert_q.domain != ZoleanDomain::ZkLean
+    {
+        return Err(ZoleanError::LinkMismatch("all linked certificates must be ZkLean"));
+    }
+    if !matches!(cert_imp.entry_mode, ZoleanEntryMode::Theorem)
+        || !matches!(cert_hyp.entry_mode, ZoleanEntryMode::Theorem)
+        || !matches!(cert_q.entry_mode, ZoleanEntryMode::Theorem)
+    {
+        return Err(ZoleanError::LinkMismatch("linked certificates must use Theorem entry mode"));
+    }
+    if cert_q.env_root != *expected_env_root {
+        return Err(ZoleanError::StatementMismatch(
+            "linked goal certificate is not in the expected environment",
+        ));
+    }
+    if cert_q.goal_expr_hash != *expected_goal_expr_hash {
+        return Err(ZoleanError::StatementMismatch(
+            "linked goal certificate does not prove the expected goal",
+        ));
+    }
+    let exp_imp = cert_imp
+        .bus_port_commits
+        .first()
+        .filter(|p| p.direction == BusPortDir::Export)
+        .ok_or(ZoleanError::LinkMismatch("cert_imp missing Export bus port"))?;
+    let exp_hyp = cert_hyp
+        .bus_port_commits
+        .first()
+        .filter(|p| p.direction == BusPortDir::Export)
+        .ok_or(ZoleanError::LinkMismatch("cert_hyp missing Export bus port"))?;
+    if cert_q.bus_port_commits.len() != 2 {
+        return Err(ZoleanError::LinkMismatch("cert_q must carry exactly 2 ImportHyp bus ports"));
+    }
+    let imp0 = &cert_q.bus_port_commits[0];
+    let imp1 = &cert_q.bus_port_commits[1];
+    if imp0.direction != BusPortDir::ImportHyp || imp1.direction != BusPortDir::ImportHyp {
+        return Err(ZoleanError::LinkMismatch("cert_q bus ports must be ImportHyp"));
+    }
+    if imp0.schema != exp_imp.schema || imp0.commit != exp_imp.commit {
+        return Err(ZoleanError::LinkMismatch("implication 48B DRGLINK/BUS/v1 commitment mismatch"));
+    }
+    if imp1.schema != exp_hyp.schema || imp1.commit != exp_hyp.commit {
+        return Err(ZoleanError::LinkMismatch("hypothesis 48B DRGLINK/BUS/v1 commitment mismatch"));
+    }
+    cert_imp.verify_closed_in_env(expected_env_root, profile, target)?;
+    cert_hyp.verify_closed_in_env(expected_env_root, profile, target)?;
+    // `cert_q` carries the two imports matched above and nothing else, so its own statement is
+    // fully discharged here.
+    cert_q.verify_with_open_imports(profile, target)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Live Composition #2: Computation <-> Theorem Reflection (`UpgradeFloor` Execution Gate)
+// ------------------------------------------------------------------------------------------------
+
+/// Constant IDs in Lean's `PanZk.ZkLean.UpgradeFloor` (`zklean_floor.zlface`).
+pub const UPGRADE_FLOOR_HEAD_ID: u64 = 53; // `FloorStatement`
+pub const UPGRADE_WEAK_HEAD_ID: u64 = 54; // `WeakFloorStatement` (missing liveness!)
+pub const UPGRADE_CODE_MK_ID: u64 = 40; // `Code.mk`
+pub const UPGRADE_ACT_IDS: [u64; 5] = [
+    33, // 0: `Act.refuse`
+    34, // 1: `Act.close`
+    35, // 2: `Act.settle`
+    36, // 3: `Act.spendBatch`
+    37, // 4: `Act.spendIter`
+];
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UpgradeAct {
+    Refuse = 0,
+    Close = 1,
+    Settle = 2,
+    SpendBatch = 3,
+    SpendIter = 4,
+}
+
+impl UpgradeAct {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Refuse),
+            1 => Some(Self::Close),
+            2 => Some(Self::Settle),
+            3 => Some(Self::SpendBatch),
+            4 => Some(Self::SpendIter),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UpgradeCode {
+    pub on_settle: UpgradeAct,
+    pub on_close: UpgradeAct,
+    pub on_spend: UpgradeAct,
+    pub on_expired: UpgradeAct,
+}
+
+impl UpgradeCode {
+    pub const FLOOR_CODE: Self = Self {
+        on_settle: UpgradeAct::Settle,
+        on_close: UpgradeAct::Close,
+        on_spend: UpgradeAct::SpendIter,
+        on_expired: UpgradeAct::Refuse,
+    };
+
+    pub const NEW_CODE: Self = Self {
+        on_settle: UpgradeAct::Settle,
+        on_close: UpgradeAct::Close,
+        on_spend: UpgradeAct::SpendBatch,
+        on_expired: UpgradeAct::Refuse,
+    };
+
+    pub const DEAD_CODE: Self = Self {
+        on_settle: UpgradeAct::Refuse,
+        on_close: UpgradeAct::Refuse,
+        on_spend: UpgradeAct::Refuse,
+        on_expired: UpgradeAct::Refuse,
+    };
+
+    pub const BAD_CODE: Self = Self {
+        on_settle: UpgradeAct::Settle,
+        on_close: UpgradeAct::Close,
+        on_spend: UpgradeAct::SpendBatch,
+        on_expired: UpgradeAct::Settle,
+    };
+
+    pub const fn pack_cmd(self, optimize_in_vm: bool) -> u64 {
+        (if optimize_in_vm { 1u64 } else { 0u64 })
+            | ((self.on_settle as u64) << 8)
+            | ((self.on_close as u64) << 16)
+            | ((self.on_spend as u64) << 24)
+            | ((self.on_expired as u64) << 32)
+    }
+
+    pub fn from_cmd_effective(cmd_word: u64) -> Option<Self> {
+        let op = cmd_word & 0xFF;
+        let s = UpgradeAct::from_u8(((cmd_word >> 8) & 0xFF) as u8)?;
+        let e = UpgradeAct::from_u8(((cmd_word >> 16) & 0xFF) as u8)?;
+        let n_in = UpgradeAct::from_u8(((cmd_word >> 24) & 0xFF) as u8)?;
+        let x_in = UpgradeAct::from_u8(((cmd_word >> 32) & 0xFF) as u8)?;
+        match op {
+            0 => Some(Self { on_settle: s, on_close: e, on_spend: n_in, on_expired: x_in }),
+            1 => {
+                let eff_n = if n_in == UpgradeAct::SpendIter {
+                    UpgradeAct::SpendBatch
+                } else {
+                    n_in
+                };
+                Some(Self {
+                    on_settle: s,
+                    on_close: e,
+                    on_spend: eff_n,
+                    on_expired: UpgradeAct::Refuse,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabState {
+    pub live: bool,
+    pub expired: bool,
+    pub balance: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabCall {
+    Settle,
+    Close,
+    Spend(u64),
+}
+
+/// Evaluate one step of `PanZk.ZkLean.UpgradeFloor.evalStep` on `code`.
+pub fn eval_upgrade_code_step(code: UpgradeCode, st: TabState, call: TabCall) -> Option<TabState> {
+    if !st.live {
+        return None;
+    }
+    let act = if st.expired {
+        code.on_expired
+    } else {
+        match call {
+            TabCall::Settle => code.on_settle,
+            TabCall::Close => code.on_close,
+            TabCall::Spend(_) => code.on_spend,
+        }
+    };
+    match (act, call) {
+        (UpgradeAct::Refuse, _) => None,
+        (UpgradeAct::Close, TabCall::Close) => Some(TabState { live: false, expired: st.expired, balance: 0 }),
+        (UpgradeAct::Settle, TabCall::Settle) => Some(TabState { live: false, expired: st.expired, balance: st.balance }),
+        (UpgradeAct::SpendBatch, TabCall::Spend(amt)) if amt <= st.balance => {
+            Some(TabState { live: true, expired: st.expired, balance: st.balance - amt })
+        }
+        (UpgradeAct::SpendIter, TabCall::Spend(amt)) if amt <= st.balance => {
+            let mut bal = st.balance;
+            for _ in 0..amt {
+                bal -= 1;
+            }
+            Some(TabState { live: true, expired: st.expired, balance: bal })
+        }
+        _ => None,
+    }
+}
+
+pub fn upgrade_ctor_set() -> BTreeSet<u64> {
+    let mut s = BTreeSet::new();
+    s.insert(UPGRADE_CODE_MK_ID);
+    for id in UPGRADE_ACT_IDS {
+        s.insert(id);
+    }
+    s
+}
+
+/// Attach `R_15: reflect_upgrade` to a converted `UpgradeFloor` [`ZoleanWitness`].
+pub fn attach_upgrade_reflection(
+    wit: &mut ZoleanWitness,
+    cmd_word: u64,
+    floor_head_id: u64,
+) -> Result<(), ZoleanError> {
+    let goal_idx = wit.goal_expr_idx;
+    let code_idx = match wit.exprs.get(goal_idx as usize) {
+        Some(ZoleanExprKind::App(_, arg)) => *arg,
+        _ => return Err(ZoleanError::InvalidWitness("goal is not App(FloorStatement, code)".into())),
+    };
+    wit.reflect = Some(ReflectUpgradeInput {
+        cmd_word,
+        code_expr_idx: code_idx,
+        goal_expr_idx: goal_idx,
+        floor_head_id,
+        code_mk_id: UPGRADE_CODE_MK_ID,
+        act_ids: UPGRADE_ACT_IDS,
+    });
+    Ok(())
+}
+
+/// Host execution gate for `UpgradeFloor` that ONLY executes synthesized/upgraded `UpgradeCode`
+/// after verifying a hiding `.zolean` reflection certificate against the pinned 48-byte
+/// `expected_env_root` and expected `FloorStatement` goal digest!
+#[derive(Clone, Debug)]
+pub struct UpgradeFloorGate {
+    pub expected_env_root: BinDigest,
+    pub admitted_goal_hashes: BTreeMap<UpgradeCode, BinDigest>,
+}
+
+impl UpgradeFloorGate {
+    pub fn verify_and_install(
+        &self,
+        cert: &ZoleanCert,
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<UpgradeCode, ZoleanError> {
+        if cert.domain != ZoleanDomain::ZkLean {
+            return Err(ZoleanError::UpgradeRefused("wrong certificate domain"));
+        }
+        let ZoleanEntryMode::ReflectedUpgrade { cmd_word } = cert.entry_mode else {
+            return Err(ZoleanError::UpgradeRefused("certificate did not run R_15 reflect_upgrade"));
+        };
+        if cert.env_root != self.expected_env_root {
+            return Err(ZoleanError::UpgradeRefused("48B EnvRoot does not match pinned UpgradeFloor"));
+        }
+        let effective_code = UpgradeCode::from_cmd_effective(cmd_word)
+            .ok_or(ZoleanError::UpgradeRefused("malformed reflection cmd_word"))?;
+        let expected_goal = self
+            .admitted_goal_hashes
+            .get(&effective_code)
+            .ok_or(ZoleanError::UpgradeRefused("synthesized code does not inhabit FloorStatement"))?;
+        if cert.goal_expr_hash != *expected_goal {
+            return Err(ZoleanError::UpgradeRefused("goal_expr_hash does not match FloorStatement(effective_code)"));
+        }
+        cert.verify_closed(&self.expected_env_root, expected_goal, profile, target)?;
+        Ok(effective_code)
+    }
+
+    pub fn verify_and_execute_step(
+        &self,
+        cert: &ZoleanCert,
+        profile: BinZkProfile,
+        target: BinTarget,
+        st: TabState,
+        call: TabCall,
+    ) -> Result<(UpgradeCode, Option<TabState>), ZoleanError> {
+        let code = self.verify_and_install(cert, profile, target)?;
+        Ok((code, eval_upgrade_code_step(code, st, call)))
+    }
+}
+
+/// Linked `zkHOL ⟹ zkLean` `DRGLINK/BUS/v1` reflection bundle (`PanZk.ZkHol.HolToLeanBridge`):
+/// * `zkhol_cert` (`ZoleanDomain::ZkHol`): closed `zkhol_semvm.sembook` proof exporting its
+///   authenticated sequent semantic hash `[gh0..gh3]` on slot 0 (`BusPortDir::Export`);
+/// * `zklean_cert` (`ZoleanDomain::ZkLean`): `zklean_semvm.sembook` proof importing that exact
+///   48-byte `commit48` via `BusPortDir::ImportHyp` (`R_8`, `sub = 3`) and deriving the target
+///   `zkLean` theorem `goal_expr_hash` via `ModusPonens` (`R_10`, `sub = 6`).
+#[derive(Clone, Debug)]
+pub struct ZkHolToZkLeanBundle {
+    pub zkhol_cert: ZoleanCert,
+    pub zklean_cert: ZoleanCert,
+    pub shared_bus_commit48: BinDigest,
+}
+
+impl ZkHolToZkLeanBundle {
+    /// Verify both certificates and their shared 48-byte `DRGLINK/BUS/v1` commitment:
+    /// 1. `zkhol_cert.verify_closed` against `expected_hol_theory_root` & `expected_hol_goal_hash`;
+    /// 2. `zkhol_cert` exports `shared_bus_commit48` on slot `0` (`BusPortDir::Export`);
+    /// 3. `zklean_cert` matches `expected_lean_env_root` & `expected_lean_goal_hash`, imports
+    ///    `expected_bridge_imp_commit48` on slot `0` and `shared_bus_commit48` on slot `1`, and
+    ///    passes `verify_with_open_imports`.
+    pub fn verify(
+        &self,
+        expected_hol_theory_root: &BinDigest,
+        expected_hol_goal_hash: &BinDigest,
+        expected_lean_env_root: &BinDigest,
+        expected_lean_goal_hash: &BinDigest,
+        expected_bridge_imp_commit48: &BinDigest,
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<(), ZoleanError> {
+        self.zkhol_cert.verify_closed(
+            expected_hol_theory_root,
+            expected_hol_goal_hash,
+            profile,
+            target,
+        )?;
+        if self.zkhol_cert.bus_port_commits.len() != 1 {
+            return Err(ZoleanError::Codec);
+        }
+        let exp_port = &self.zkhol_cert.bus_port_commits[0];
+        if exp_port.direction != BusPortDir::Export
+            || exp_port.schema != ZOLEAN_PROP_BUS_SCHEMA
+            || exp_port.commit != self.shared_bus_commit48
+        {
+            return Err(ZoleanError::StatementMismatch(
+                "zkHol Export port does not match shared_bus_commit48",
+            ));
+        }
+
+        if self.zklean_cert.domain != ZoleanDomain::ZkLean
+            || self.zklean_cert.env_root != *expected_lean_env_root
+            || self.zklean_cert.goal_expr_hash != *expected_lean_goal_hash
+        {
+            return Err(ZoleanError::StatementMismatch(
+                "zkLean env_root or goal_expr_hash mismatch",
+            ));
+        }
+        if self.zklean_cert.bus_port_commits.len() != 2 {
+            return Err(ZoleanError::Codec);
+        }
+        let imp0 = &self.zklean_cert.bus_port_commits[0];
+        let imp1 = &self.zklean_cert.bus_port_commits[1];
+        if imp0.direction != BusPortDir::ImportHyp
+            || imp1.direction != BusPortDir::ImportHyp
+            || imp0.commit != *expected_bridge_imp_commit48
+            || imp1.commit != self.shared_bus_commit48
+        {
+            return Err(ZoleanError::StatementMismatch(
+                "zkLean ImportHyp ports do not match shared zkHol Export commit48",
+            ));
+        }
+        self.zklean_cert.verify_with_open_imports(profile, target)
+    }
+}
+
+/// Prove a higher-order / equational HOL derivation in `zkhol_semvm.sembook` and link its exported
+/// 48-byte `DRGLINK/BUS/v1` `commit48` directly into a `zklean_semvm.sembook` `.zolean` theorem
+/// certificate using fresh OS CSPRNG entropy.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_zkhol_to_zklean_bus_bridge(
+    dag: &HolDag,
+    theory: &HolTheory,
+    target_step_idx: usize,
+    mut lean_env_entries: Vec<ZoleanEnvEntry>,
+    goal_levels: Vec<ZoleanLevelKind>,
+    mut goal_exprs: Vec<ZoleanExprKind>,
+    goal_expr_idx: u32,
+    profile: BinZkProfile,
+    caller_entropy: [u8; 32],
+) -> Result<(ZkHolToZkLeanBundle, HolographicEnv, BinDigest), ZoleanError> {
+    let t_step = &dag.steps[target_step_idx];
+    let hol_goal48 = hol_sequent_hash48(&dag.w.ar, t_step.hyps, t_step.concl);
+    let gh_words = digest48_to_words(&hol_goal48);
+    let hol_seq_lo = [gh_words[0], gh_words[1], gh_words[2], gh_words[3]];
+
+    let salt_bytes = crate::fresh_zk_seed(b"panzk-zkvm/zkhol-to-zklean/bus-salt/v1", caller_entropy)
+        .map_err(|e| SemVmError::Prove(format!("OS entropy unavailable: {e}")))?;
+    let mut shared_salt = [0u64; 4];
+    let mut bridge_salt = [0u64; 4];
+    for i in 0..4 {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&salt_bytes[i * 8..(i + 1) * 8]);
+        shared_salt[i] = u64::from_le_bytes(w);
+        bridge_salt[i] = shared_salt[i] ^ 0x9E37_79B9_7F4A_7C15u64.wrapping_mul((i + 1) as u64);
+    }
+
+    let hol_export_wit = ZoleanBusWitness {
+        direction: BusPortDir::Export,
+        schema: ZOLEAN_PROP_BUS_SCHEMA,
+        payload_words: hol_seq_lo,
+        salt: shared_salt,
+    };
+    let shared_bus_commit48 = hol_export_wit.commit48();
+    let zkhol_cert = ZoleanCert::prove_zkhol_zk_with_bus(
+        dag,
+        theory,
+        target_step_idx,
+        std::slice::from_ref(&hol_export_wit),
+        profile,
+        caller_entropy,
+    )?;
+
+    // Register the reflected HOL sequent proposition as an `OpaqueSubterm` AST handle (NOT an Axiom!):
+    let opaque_env_idx = lean_env_entries.len();
+    lean_env_entries.push(ZoleanEnvEntry::OpaqueSubterm {
+        summary_lo32: 0,
+        expr_hash: hol_seq_lo,
+    });
+    let holo_env = HolographicEnv::build(lean_env_entries);
+
+    let p_expr_idx = goal_exprs.len() as u32;
+    goal_exprs.push(ZoleanExprKind::OpaqueSubterm {
+        has_fvar: false,
+        has_lparam: false,
+        is_ctor_nf: false,
+        bvar_range: 0,
+        fvb: 0,
+        expr_hash: hol_seq_lo,
+        env_idx: opaque_env_idx,
+    });
+
+    let linker_wit = build_modus_ponens_linker_witness(
+        goal_levels,
+        goal_exprs,
+        p_expr_idx,
+        goal_expr_idx,
+        bridge_salt,
+        shared_salt,
+    )?;
+    let bridge_imp_commit48 = linker_wit.bus_ports[0].commit48();
+    debug_assert_eq!(linker_wit.bus_ports[1].commit48(), shared_bus_commit48);
+
+    let zklean_cert = ZoleanCert::prove_zklean_zk(&holo_env, &linker_wit, profile, caller_entropy)?;
+
+    Ok((
+        ZkHolToZkLeanBundle {
+            zkhol_cert,
+            zklean_cert,
+            shared_bus_commit48,
+        },
+        holo_env,
+        bridge_imp_commit48,
+    ))
+}
+
+#[cfg(test)]
+#[path = "zolean_tests.rs"]
+mod tests;

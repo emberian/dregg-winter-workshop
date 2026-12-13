@@ -83,7 +83,8 @@ fn deploy_so(name: &str) -> PathBuf {
 fn send(svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair]) -> u64 {
     svm.expire_blockhash();
     let bh = svm.latest_blockhash();
-    let tx = Transaction::new(signers, Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh), bh);
+    let tx = dreggference_sdk::pool_tab::build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None)
+        .expect("build_zk_tx_auto");
     svm.send_transaction(tx)
         .unwrap_or_else(|e| panic!("tx failed: {:?}\nlogs:\n{}", e.err, e.meta.logs.join("\n")))
         .compute_units_consumed
@@ -92,7 +93,8 @@ fn send(svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair, signers: &[&Key
 fn send_err(svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair]) -> String {
     svm.expire_blockhash();
     let bh = svm.latest_blockhash();
-    let tx = Transaction::new(signers, Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh), bh);
+    let tx = dreggference_sdk::pool_tab::build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None)
+        .expect("build_zk_tx_auto");
     let failed = svm.send_transaction(tx).expect_err("expected the transaction to fail");
     format!("{:?}\n{}", failed.err, failed.meta.logs.join("\n"))
 }

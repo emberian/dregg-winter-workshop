@@ -24,14 +24,9 @@
 //! `slack = 1016071/10^6 >= 2^0.023`, `k` the challenge rounds. `Dsig.ConcreteSecurity.BinPcsPlan`
 //! states the same arithmetic over exact fractions and proves every table row.
 //!
-//! **The hiding openings** ([`crate::zk_ligero`], [`crate::zk_basefold`], [`crate::zk_pcs`]) stay at
-//! the unique-decoding radius ([`proximity_radius`]): round by round `((1 + rho)/2)^t 2^-g` plus
-//! `[BCIKS20]` Theorem 1.4's `2^a / |E|` (`2^a` the code length times the combination's degree).
-//! The profiles of ZK-Ligero and ZK-BaseFold ([`HidingTarget`]) are held to their targets in exact
-//! arithmetic ([`hiding_rbr`], [`hiding_meets`], [`least_hiding_queries`]) with the transparent
-//! table's crediting rule: all `g` grinding bits classically, `floor(g / 2)` in the QROM (Grover).
-//! `Dsig.ConcreteSecurity.BinZkPlan` states the same arithmetic; `BinZkShipped` proves every
-//! shipped row. The `f64` forms ([`rbr_bits`], [`qrom_bits`], [`classical_bits`]) report bits.
+//! **The hiding openings** ([`crate::pcs::uniform::UniformPlan`] for the slab, and [`crate::zk_pcs`]
+//! for lifted `BinExt` tables) are accounted in exact arithmetic alongside [`HidingTarget`] and
+//! [`BinZkProfile`]. The `f64` forms ([`rbr_bits`], [`qrom_bits`], [`classical_bits`]) report bits.
 
 use core::cmp::Ordering;
 
@@ -684,14 +679,45 @@ pub fn qrom_envelope_at(log_t: u64, k: usize, digest_bits: u64, eps: &Rat) -> Ra
 pub fn meets(eps: &Rat, qrom_rounds: Option<usize>) -> bool {
     match qrom_rounds {
         None => eps.le(&Rat::two_neg(192)) && classical_envelope(eps).le(&Rat::two_neg(128)),
-        Some(k) => eps.le(&Rat::two_neg(264)) && qrom_envelope(k, eps).le(&Rat::two_neg(128)),
+        Some(k) => meets_qrom_bits(eps, k, 128),
     }
+}
+
+/// Whether a round-by-round error meets a `[CDHZ25]` QROM target of `target_qrom_bits` at
+/// `t = 2^64` quantum queries and 384-bit digests (`rbr <= 2^-(target_qrom_bits + 136)` and
+/// `qrom_envelope(k, eps) <= 2^-target_qrom_bits`; at `148` bits this provides `+20`-bit headroom
+/// for `<= 2^20`-node `DagPcd` causal cones).
+pub fn meets_qrom_bits(eps: &Rat, qrom_rounds: usize, target_qrom_bits: u64) -> bool {
+    eps.le(&Rat::two_neg(target_qrom_bits + 136))
+        && qrom_envelope(qrom_rounds, eps).le(&Rat::two_neg(target_qrom_bits))
 }
 
 /// The least query count meeting the target, searched up to `MAX_QUERIES`.
 pub fn least_affine_queries(p: &Proximity, credit: u32, claims: usize, qrom_rounds: Option<usize>) -> Option<usize> {
     const MAX_QUERIES: usize = 4096;
     let ok = |t: usize| meets(&rbr(p, t, credit, claims), qrom_rounds);
+    if !ok(MAX_QUERIES) {
+        return None;
+    }
+    let (mut lo, mut hi) = (1usize, MAX_QUERIES);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ok(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    Some(hi)
+}
+
+/// The least query count meeting `target_qrom_bits` under `[CDHZ25]` at `t = 2^64` queries and
+/// 384-bit digests (`meets_qrom_bits`), searched up to `MAX_QUERIES`.
+pub fn least_affine_queries_for_qrom_bits(
+    p: &Proximity,
+    credit: u32,
+    claims: usize,
+    qrom_rounds: usize,
+    target_qrom_bits: u64,
+) -> Option<usize> {
+    const MAX_QUERIES: usize = 4096;
+    let ok = |t: usize| meets_qrom_bits(&rbr(p, t, credit, claims), qrom_rounds, target_qrom_bits);
     if !ok(MAX_QUERIES) {
         return None;
     }
@@ -723,6 +749,62 @@ pub struct HidingTarget {
 pub const EVERYDAY80: HidingTarget = HidingTarget { qrom_bits: 80, log_qrom_queries: 40, classical_bits: 104, digest_bits: 256, pow_bits: 20 };
 /// `Standard128`: 128 QROM bits at `2^64` queries, 200 classical bits, 384-bit digests, 20 grinding bits.
 pub const STANDARD128: HidingTarget = HidingTarget { qrom_bits: 128, log_qrom_queries: 64, classical_bits: 200, digest_bits: 384, pow_bits: 20 };
+/// `Qrom148`: 148 QROM bits at `2^64` queries (`+20`-bit union-bound headroom for `<= 2^20`-node
+/// `DagPcd` causal cones), 220 classical bits, 384-bit digests, 20 grinding bits.
+pub const QROM148: HidingTarget = HidingTarget { qrom_bits: 148, log_qrom_queries: 64, classical_bits: 220, digest_bits: 384, pow_bits: 20 };
+
+/// Security profile selector for hiding binary-slab proofs: maps to [`crate::pcs::BinTarget::Classical128`]
+/// (`Everyday80`), [`crate::pcs::BinTarget::Qrom128`] (`Standard128`), or
+/// [`crate::pcs::BinTarget::Qrom148`] (`Qrom148`, `+20`-bit recursive causal-cone headroom) under
+/// uniform coset `BinPcs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BinZkProfile {
+    /// Everyday classical-128 security target (`BinTarget::Classical128` under uniform coset `BinPcs`).
+    #[default]
+    Everyday80,
+    /// Full post-quantum QROM-128 security target (`BinTarget::Qrom128` under uniform coset `BinPcs`).
+    Standard128,
+    /// Headroom-hardened post-quantum QROM-148 security target (`BinTarget::Qrom148` under uniform
+    /// coset `BinPcs`: `+20`-bit union-bound headroom for `<= 2^20`-node `DagPcd` trees achieving
+    /// zero-loss 128-bit whole-tree QROM security).
+    Qrom148,
+}
+
+impl BinZkProfile {
+    /// The profile's legacy target descriptor in the shared accounting.
+    #[inline]
+    pub const fn target(self) -> HidingTarget {
+        match self {
+            Self::Everyday80 => EVERYDAY80,
+            Self::Standard128 => STANDARD128,
+            Self::Qrom148 => QROM148,
+        }
+    }
+
+    #[inline]
+    pub const fn digest_bytes(self) -> usize {
+        (self.target().digest_bits / 8) as usize
+    }
+
+    #[inline]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Everyday80 => 0,
+            Self::Standard128 => 1,
+            Self::Qrom148 => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Everyday80),
+            1 => Some(Self::Standard128),
+            2 => Some(Self::Qrom148),
+            _ => None,
+        }
+    }
+}
 
 /// The round-by-round error of `queries` queries at the unique-decoding radius of rate
 /// `2^-log_inv_rate` with `credit` grinding bits credited, and the proximity term `2^mca_log / |E|`:
@@ -877,15 +959,12 @@ mod tests {
         assert_eq!(least_hiding_queries(&STANDARD128, 3, 20, 60, 64), None);
     }
 
-    /// Pre-flip test required by `report-t1b`: every shipped transparent row, every `Standard128`
-    /// ZK-BaseFold row, `Standard128` ZK-Ligero, and every feasible `zk_pcs` shape meets its
+    /// Every shipped transparent/uniform `BinPcs` row and every feasible `zk_pcs` shape meets its
     /// security target at 384-bit digests and is tight (one query fewer misses).
     #[test]
     fn binary_rows_are_tight_at_384_bits() {
         use crate::pcs::{BinPcsParams, BinTarget, MAX_CLAIMS};
         use crate::pcs_plan::rows::BIN_PLANS;
-        use crate::zk_basefold::{challenge_rounds_of, plan_rows::ZK_BASEFOLD_PLANS};
-        use crate::zk_ligero::{BinZkProfile, LIGERO_LOG_INV_RATE, LIGERO_MCA_LOG, LIGERO_ROUNDS};
         use crate::zk_pcs::ZkPcsParams;
 
         assert_eq!(STANDARD128.digest_bits, 384);
@@ -903,30 +982,6 @@ mod tests {
             assert!(check_transparent_row(row, row.queries), "transparent row misses at 384: {row:?}");
             assert!(!check_transparent_row(row, row.queries - 1), "transparent row not tight at 384: {row:?}");
         }
-
-        let mut std_zkbf = 0usize;
-        for row in ZK_BASEFOLD_PLANS {
-            if row.profile != BinZkProfile::Standard128 {
-                continue;
-            }
-            std_zkbf += 1;
-            let rounds = challenge_rounds_of(row.code_word_vars, row.folds.len(), STANDARD128.pow_bits);
-            let mca_log = (row.code_word_vars + 3) as u64;
-            assert!(
-                hiding_meets(&STANDARD128, 3, STANDARD128.pow_bits, mca_log, rounds, row.queries),
-                "zkbf row misses at 384: {row:?}"
-            );
-            assert!(
-                !hiding_meets(&STANDARD128, 3, STANDARD128.pow_bits, mca_log, rounds, row.queries - 1),
-                "zkbf row not tight at 384: {row:?}"
-            );
-        }
-        assert_eq!(std_zkbf, 123);
-
-        let ligero_q = BinZkProfile::Standard128.queries();
-        assert_eq!(ligero_q, 307);
-        assert!(hiding_meets(&STANDARD128, LIGERO_LOG_INV_RATE, STANDARD128.pow_bits, LIGERO_MCA_LOG, LIGERO_ROUNDS, ligero_q));
-        assert!(!hiding_meets(&STANDARD128, LIGERO_LOG_INV_RATE, STANDARD128.pow_bits, LIGERO_MCA_LOG, LIGERO_ROUNDS, ligero_q - 1));
 
         let mut checked_zk_pcs = 0usize;
         for vars in 7..=52 {
@@ -954,5 +1009,48 @@ mod tests {
             assert!(theta > sqrt_rho && theta < sqrt_rho + 0.02, "{shape:?}: theta {theta}");
             assert!(p.mca.log2() - 2.0 * (LOG_FIELD as f64) < -300.0);
         }
+    }
+
+    /// `+20`-bit QROM headroom (`BinTarget::Qrom148`): every tested size (`bit_vars = 18..=26`)
+    /// achieves `>= 148.0` `[CDHZ25]` QROM bits at `t = 2^64`, is tight (one query fewer misses
+    /// 148 bits), preserves `canonical()`, and satisfies `UniformPlan::for_slab_128` at `>= 20`.
+    #[test]
+    fn qrom148_headroom_meets_148_bits_and_is_tight() {
+        use crate::pcs::uniform::UniformPlan;
+        use crate::pcs::{BinPcsParams, BinTarget, MAX_CLAIMS};
+
+        assert_eq!(BinTarget::Classical128.transcript_tag(), 0);
+        assert_eq!(BinTarget::Qrom128.transcript_tag(), 1);
+        assert_eq!(BinTarget::Qrom148.transcript_tag(), 3);
+        assert!(BinTarget::Qrom148.is_deployable());
+        assert_eq!(BinZkProfile::Qrom148.id(), 2);
+        assert_eq!(BinZkProfile::from_id(2), Some(BinZkProfile::Qrom148));
+
+        for bv in [18usize, 19, 20, 21, 22, 24, 26] {
+            let p128 = BinPcsParams::qrom_128(bv).unwrap();
+            let p148 = BinPcsParams::for_qrom_headroom(bv, 128, 20).unwrap();
+            assert_eq!(p148.target, BinTarget::Qrom148);
+            assert!(p148.qrom_bits >= 148.0, "bv={bv}: qrom_bits={}", p148.qrom_bits);
+            assert!(p148.rbr_bits >= 284.0, "bv={bv}: rbr_bits={}", p148.rbr_bits);
+            assert!(p148.queries > p128.queries, "bv={bv}: expected strictly more queries");
+            assert_eq!(p148.canonical().unwrap(), p148, "bv={bv}: canonical mismatch");
+            let prox = p148.proximity();
+            let k = p148.challenge_rounds();
+            let credit = p148.pow_bits / 2;
+            assert!(meets_qrom_bits(&rbr(&prox, p148.queries, credit, MAX_CLAIMS), k, 148));
+            assert!(!meets_qrom_bits(&rbr(&prox, p148.queries - 1, credit, MAX_CLAIMS), k, 148));
+            if bv >= 20 {
+                let uplan = UniformPlan::for_slab_128(bv, BinTarget::Qrom148).unwrap();
+                assert!(uplan.params.qrom_bits >= 148.0);
+                assert_eq!(uplan.uniform_rows, 16);
+            }
+        }
+        // Row 20 matches Lean `DagPcdQromUnionBound.qrom148Row20` (`queries = 190`).
+        let p20 = BinPcsParams::qrom_148(20).unwrap();
+        assert_eq!(p20.queries, 190);
+        // Zero-headroom budget resolves cleanly to Qrom128 (`>= 128.0`).
+        let p20_0 = BinPcsParams::for_qrom_headroom(20, 128, 0).unwrap();
+        assert_eq!(p20_0.target, BinTarget::Qrom128);
+        assert!(p20_0.qrom_bits >= 128.0);
     }
 }

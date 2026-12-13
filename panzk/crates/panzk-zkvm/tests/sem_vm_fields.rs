@@ -215,7 +215,7 @@ fn field_rows_prove_verify_and_refuse_tamper_in_hiding_mode() {
     let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
     let exec = run(&prog, 4, rounds_arena(4, 4));
     for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
-        let proof = prog.prove_zk(&exec, profile, [0x34 ^ profile.id(); 32]).unwrap();
+        let proof = prog.prove_zk_with_fixed_seed_for_testing(&exec, profile, [0x34 ^ profile.id(); 32]).unwrap();
         assert_eq!(proof.fields.len(), 1);
         prog.verify_zk(&exec.statement, profile, &proof).unwrap();
 
@@ -231,7 +231,7 @@ fn field_rows_prove_verify_and_refuse_tamper_in_hiding_mode() {
     // Field rows + adjacent loop together in hiding mode (`SimdBinExtMulCo` + `AdjacentLinkCo`).
     let adj = SemVmProgram::embedded_sumcheck_rounds_adjacent().unwrap();
     let exec_adj = run(&adj, 4, rounds_arena(4, 5));
-    let proof_adj = adj.prove_zk(&exec_adj, BinZkProfile::Everyday80, [0x35; 32]).unwrap();
+    let proof_adj = adj.prove_zk_with_fixed_seed_for_testing(&exec_adj, BinZkProfile::Everyday80, [0x35; 32]).unwrap();
     assert_eq!(proof_adj.fields.len(), 1);
     assert!(proof_adj.adjacent.is_some());
     adj.verify_zk(&exec_adj.statement, BinZkProfile::Everyday80, &proof_adj).unwrap();

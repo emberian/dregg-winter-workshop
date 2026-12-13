@@ -1,0 +1,21 @@
+[package]
+name = "zklean-wasm-bench"
+description = "Freestanding wasm32-unknown-unknown (+simd128) single-core browser prover & verifier benchmark for .zolean (Standard128 Qrom128 + Everyday80)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dsig-binfield = { workspace = true }
+dsig-slab = { workspace = true }
+panzk-zkvm = { path = "../../../crates/panzk-zkvm", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

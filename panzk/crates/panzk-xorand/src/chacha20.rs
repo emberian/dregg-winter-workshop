@@ -1,14 +1,14 @@
 //! IETF RFC 8439 `ChaCha20` stream cipher, `Poly1305` `mod (2^130 - 5)` authenticator, and
-//! composed `ChaCha20-Poly1305` AEAD on `dsig-slab` (plain [`XorAndCo`](crate::XorAndCo) and
-//! zero-knowledge [`XorAndZkCo`](crate::zk::XorAndZkCo)).
+//! composed `ChaCha20-Poly1305` AEAD on `dsig-slab` (transparent and hiding via
+//! [`XorAndCo`](crate::XorAndCo) implementing [`dsig_slab::hidden::Coprocessor`]).
 //!
 //! ### Exact Binary-Field Circuit Decomposition
-//! 1. **[`chacha20_xor_block`] (`11,264` rows, `12,160` wires -> `2^14` plain / `2^15` ZK segment)**:
+//! 1. **[`chacha20_xor_block`] (`11,264` rows, `12,160` wires -> `2^14` segment in both plain and hiding modes)**:
 //!    * Inputs (`896` bits): `key` (`256`) || `counter` (`32`) || `nonce` (`96`) || `plaintext` (`512`).
 //!    * 20 rounds (80 quarter-rounds × 4 `add32` + 16 feed-forward `add32` = `336 * 32 = 10,752` rows;
 //!      all XORs and `16, 12, 8, 7` left rotations cost `0` rows!), XORed with `plaintext` and
 //!      pinned to `512` output wires (`ciphertext`, or raw keystream when `plaintext = 0`).
-//! 2. **[`poly1305_step`] (`28,788` rows, `29,303` wires -> `2^15` plain / `2^16` ZK segment)**:
+//! 2. **[`poly1305_step`] (`28,788` rows, `29,303` wires -> `2^15` segment in both plain and hiding modes)**:
 //!    * Inputs (`515` bits): `acc_in` (`130`) || `r_raw` (`128`) || `s` (`128`) || `block` (`129`).
 //!    * Clamps the 22 RFC 8439 §2.5 zero bits of `r_raw` for free (`0` rows, leaving `106` active bits),
 //!      computes `sum = acc_in + block` (`131` rows), `prod = sum * r_clamped` (`106 * 263 = 27,878`
@@ -19,17 +19,18 @@
 //!    * Links ChaCha20 block `0`'s keystream `(r, s)` to every Poly1305 step segment via [`Wiring`]
 //!      copy constraints (`equal_run`), links the shared 256-bit `key` across all ChaCha20 blocks,
 //!      chains `acc_out -> acc_in` across Poly1305 steps, and binds public `(nonce, aad, ciphertext, tag)`
-//!      while keeping `(key, plaintext, otk)` secret (and statistically hidden in `ZkSlabProver`).
+//!      while keeping `(key, plaintext, otk)` secret (and hidden under `run_hidden` + `ZkPcsMode::Uniform`).
 
 use std::sync::OnceLock;
 
-use dsig_binfield::{BinTarget, BinTranscript};
+use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
-use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
-use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::hidden::{Coprocessor, HiddenProof};
+use dsig_slab::wiring::{Wiring, WiringProof};
+use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening};
 use dsig_slab::{Layout, SlabOpening, SlabProver, SlabVerifier};
 
-use crate::zk::{XorAndZkCo, XorAndZkProof};
+use crate::zk::{MAX_GP_RETRIES, XorAndHiddenProof};
 use crate::{Circuit, CircuitBuilder, Lin, XorAndCo, XorAndProof, const_word32, rotl_word32, xor_word32};
 
 /// `"expand 32-byte k"` in little-endian `u32` words (RFC 8439 §2.3).
@@ -541,20 +542,24 @@ impl ChaCha20Poly1305Proof {
 }
 
 /// Zero-knowledge binary-spine proof of an entire RFC 8439 ChaCha20-Poly1305 AEAD encryption + MAC
-/// (hiding the 256-bit key, the one-time Poly1305 key `(r, s)`, and the plaintext).
-#[derive(Clone, Debug)]
+/// (`run_hidden` + `ZkPcsMode::Uniform`, hiding the 256-bit key, the one-time Poly1305 key `(r, s)`,
+/// and the plaintext with zero `b = 1` blinding rows).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChaCha20Poly1305ZkProof {
-    pub chacha_proofs: Vec<XorAndZkProof>,
-    pub poly_proofs: Vec<XorAndZkProof>,
-    pub wiring_proof: WiringZkProof,
-    pub opening: ZkOpening,
+    pub chacha_proofs: Vec<XorAndHiddenProof>,
+    pub poly_proofs: Vec<XorAndHiddenProof>,
+    pub wiring_proof: HiddenProof<WiringProof>,
+    pub opening: ZkUniformOpening,
 }
 
 impl ChaCha20Poly1305ZkProof {
     pub fn byte_len(&self) -> usize {
-        let ch: usize = self.chacha_proofs.iter().map(XorAndZkProof::byte_len).sum();
-        let po: usize = self.poly_proofs.iter().map(XorAndZkProof::byte_len).sum();
-        ch + po + self.wiring_proof.byte_len() + self.opening.byte_len()
+        let ch: usize = self.chacha_proofs.iter().map(XorAndHiddenProof::byte_len).sum();
+        let po: usize = self.poly_proofs.iter().map(XorAndHiddenProof::byte_len).sum();
+        ch + po
+            + self.wiring_proof.inner().byte_len()
+            + self.wiring_proof.added_bytes()
+            + self.opening.byte_len()
     }
 }
 
@@ -846,70 +851,44 @@ pub fn verify_chacha20_poly1305(
 }
 
 fn zk_aead_layout(chacha_names: &[String], poly_names: &[String]) -> Result<Layout, String> {
-    let cvars = XorAndZkCo::segment_vars(chacha20_xor_block());
-    let pvars = XorAndZkCo::segment_vars(poly1305_step());
-    let mut seg_specs: Vec<(&str, usize)> = Vec::new();
+    let cvars = chacha20_xor_block().segment_vars();
+    let pvars = poly1305_step().segment_vars();
+    let mut seg_specs: Vec<(&str, usize)> = Vec::with_capacity(chacha_names.len() + poly_names.len());
     for n in chacha_names {
         seg_specs.push((n.as_str(), cvars));
     }
     for n in poly_names {
         seg_specs.push((n.as_str(), pvars));
     }
-    let total_bits: usize = seg_specs.iter().map(|&(_, v)| 1usize << v).sum();
-    // Ensure `layout.bit_vars() >= 17` (`bit_vars + 1 >= 18` for `ZkSlabProver`).
-    if total_bits < (1 << 17) {
-        seg_specs.push(("zk_pad", 16));
-    }
     Layout::new(&seg_specs).map_err(|e| format!("{e:?}"))
-}
-
-/// The data half of the hiding AEAD table: `rng` is first rebound to the statement and the
-/// secrets (key and plaintext), so a seed reused with other secrets draws unrelated blinds (and
-/// every later coin).
-fn aead_zk_data(
-    layout: &Layout,
-    cos: &[&XorAndZkCo<'_>],
-    wires: &[&[bool]],
-    stmt: &[u8],
-    key: &[u8; 32],
-    plaintext: &[u8],
-    rng: &mut XofRng,
-) -> Vec<u64> {
-    rng.rebind(AEAD_ZK_RNG, &[stmt, key, plaintext], &[]);
-    let mut data = vec![0u64; layout.words()];
-    for (co, ws) in cos.iter().zip(wires) {
-        co.fill(layout, ws, &mut data, rng);
-    }
-    data
 }
 
 #[cfg(test)]
 mod zk_rng_tests {
     use super::*;
 
-    /// One seed: two keys draw unrelated blinds, one key the same blinds and the same proof.
+    /// One seed: two keys draw unrelated commitment roots and proofs, while one seed with one key
+    /// and plaintext reproduces the exact same proof.
     #[test]
     fn aead_zk_blinds_are_bound_to_the_secrets() {
-        let circ = chacha20_xor_block();
-        let layout = zk_aead_layout(&["c0".to_string()], &[]).unwrap();
-        let co = XorAndZkCo::new(&layout, "c0", circ).unwrap();
-        let seg = layout.word_range(layout.id("c0").unwrap());
-        let wires = circ.eval(&vec![false; circ.inputs()]);
-        let blinds = |key: &[u8; 32]| {
-            let data = aead_zk_data(&layout, &[&co], &[&wires], b"stmt", key, b"pt", &mut XofRng::from_seed([0xC2; 32]));
-            data[seg.start + seg.len() / 2..seg.end].to_vec()
-        };
-        assert_eq!(blinds(&[1; 32]), blinds(&[1; 32]));
-        assert!(blinds(&[1; 32]).iter().zip(blinds(&[2; 32])).all(|(x, y)| *x != y), "blinds shared across keys");
-        let prove = || {
-            format!("{:?}", prove_chacha20_poly1305_zk(&[1; 32], &[3; 12], b"aad", b"plaintext", &mut XofRng::from_seed([0xC2; 32])).unwrap())
-        };
-        assert_eq!(prove(), prove(), "one seed, one key and plaintext: one proof");
+        let (_, _, p1a) =
+            prove_chacha20_poly1305_zk(&[1; 32], &[3; 12], b"aad", b"plaintext", &mut XofRng::from_seed([0xC2; 32]))
+                .unwrap();
+        let (_, _, p1b) =
+            prove_chacha20_poly1305_zk(&[1; 32], &[3; 12], b"aad", b"plaintext", &mut XofRng::from_seed([0xC2; 32]))
+                .unwrap();
+        let (_, _, p2) =
+            prove_chacha20_poly1305_zk(&[2; 32], &[3; 12], b"aad", b"plaintext", &mut XofRng::from_seed([0xC2; 32]))
+                .unwrap();
+        assert_eq!(p1a, p1b, "one seed, one key and plaintext: one proof");
+        assert_ne!(p1a.opening.commitment_root(), p2.opening.commitment_root(), "roots shared across keys");
+        assert_ne!(p1a.chacha_proofs, p2.chacha_proofs, "padded proofs shared across keys");
     }
 }
 
 /// Prove an entire RFC 8439 ChaCha20-Poly1305 AEAD encryption + Poly1305 tag in zero knowledge
-/// (`XorAndZkCo` + `WiringZk` on `ZkSlabProver`), keeping `(key, plaintext, otk)` hidden.
+/// (`XorAndCo` + `Wiring` via `run_hidden` under `ZkPcsMode::Uniform`, `Everyday80 -> Classical128`),
+/// keeping `(key, plaintext, otk)` hidden.
 pub fn prove_chacha20_poly1305_zk(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -925,13 +904,13 @@ pub fn prove_chacha20_poly1305_zk(
     let (chacha_names, poly_names) = aead_segment_names(n_enc, n_poly);
     let layout = zk_aead_layout(&chacha_names, &poly_names)?;
 
-    let chacha_cos: Vec<XorAndZkCo<'_>> = chacha_names
+    let chacha_cos: Vec<XorAndCo<'_>> = chacha_names
         .iter()
-        .map(|n| XorAndZkCo::new(&layout, n, chacha_circ).map_err(|e| format!("{e:?}")))
+        .map(|n| XorAndCo::new(&layout, n, chacha_circ).map_err(|e| format!("{e:?}")))
         .collect::<Result<_, _>>()?;
-    let poly_cos: Vec<XorAndZkCo<'_>> = poly_names
+    let poly_cos: Vec<XorAndCo<'_>> = poly_names
         .iter()
-        .map(|n| XorAndZkCo::new(&layout, n, poly_circ).map_err(|e| format!("{e:?}")))
+        .map(|n| XorAndCo::new(&layout, n, poly_circ).map_err(|e| format!("{e:?}")))
         .collect::<Result<_, _>>()?;
 
     let wiring = build_aead_wiring(
@@ -945,45 +924,59 @@ pub fn prove_chacha20_poly1305_zk(
         &tag,
         n_enc,
     );
-    let wz = WiringZk(&wiring);
     let mut shapes = Vec::with_capacity(chacha_cos.len() + poly_cos.len() + 1);
     for co in &chacha_cos {
-        shapes.push(ZkCoProver::mask_degrees(co, &layout));
+        shapes.push(co.hidden_shape(&layout).mask_shape());
     }
     for co in &poly_cos {
-        shapes.push(ZkCoProver::mask_degrees(co, &layout));
+        shapes.push(co.hidden_shape(&layout).mask_shape());
     }
-    shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
+    shapes.push(wiring.hidden_shape(&layout).mask_shape());
 
     let stmt = aead_statement_bytes(nonce, aad, &ciphertext, &tag);
-    let cos: Vec<&XorAndZkCo<'_>> = chacha_cos.iter().chain(&poly_cos).collect();
-    let wires: Vec<&[bool]> = chacha_wires.iter().chain(&poly_wires).map(Vec::as_slice).collect();
-    let data = aead_zk_data(&layout, &cos, &wires, &stmt, key, plaintext, rng);
+    rng.rebind(AEAD_ZK_RNG, &[&stmt, key, plaintext], &[]);
+    let mut data = vec![0u64; layout.words()];
+    for (co, ws) in chacha_cos.iter().zip(&chacha_wires) {
+        co.fill(&layout, ws, &mut data);
+    }
+    for (co, ws) in poly_cos.iter().zip(&poly_wires) {
+        co.fill(&layout, ws, &mut data);
+    }
 
-    let mut t = BinTranscript::new(AEAD_ZK_DOMAIN);
-    let mut prover = ZkSlabProver::commit(layout, &data, &shapes, &stmt, rng, &mut t)
+    for _ in 0..MAX_GP_RETRIES {
+        let mut t = BinTranscript::new(AEAD_ZK_DOMAIN);
+        let mut prover = ZkSlabProver::commit_uniform(
+            layout.clone(),
+            &data,
+            &shapes,
+            &stmt,
+            BinZkProfile::Everyday80,
+            rng,
+            &mut t,
+        )
         .map_err(|e| format!("{e:?}"))?;
-    let mut chacha_proofs = Vec::with_capacity(chacha_cos.len());
-    for co in &chacha_cos {
-        chacha_proofs.push(prover.run(co, rng, &mut t).map_err(|e| format!("{e:?}"))?);
+        let mut chacha_proofs = Vec::with_capacity(chacha_cos.len());
+        for co in &chacha_cos {
+            chacha_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| format!("{e:?}"))?);
+        }
+        let mut poly_proofs = Vec::with_capacity(poly_cos.len());
+        for co in &poly_cos {
+            poly_proofs.push(prover.run_hidden(co, rng, &mut t).map_err(|e| format!("{e:?}"))?);
+        }
+        let wiring_proof = prover.run_hidden(&wiring, rng, &mut t).map_err(|e| format!("{e:?}"))?;
+        match prover.open_uniform(&mut t) {
+            Ok(opening) => {
+                return Ok((
+                    ciphertext,
+                    tag,
+                    ChaCha20Poly1305ZkProof { chacha_proofs, poly_proofs, wiring_proof, opening },
+                ));
+            }
+            Err(ZkSlabError::GeneralPosition) => continue,
+            Err(e) => return Err(format!("{e:?}")),
+        }
     }
-    let mut poly_proofs = Vec::with_capacity(poly_cos.len());
-    for co in &poly_cos {
-        poly_proofs.push(prover.run(co, rng, &mut t).map_err(|e| format!("{e:?}"))?);
-    }
-    let wiring_proof = prover.run(&wz, rng, &mut t).map_err(|e| format!("{e:?}"))?;
-    let opening = prover.open(&mut t).map_err(|e| format!("{e:?}"))?;
-
-    Ok((
-        ciphertext,
-        tag,
-        ChaCha20Poly1305ZkProof {
-            chacha_proofs,
-            poly_proofs,
-            wiring_proof,
-            opening,
-        },
-    ))
+    Err("chacha20-poly1305 zk open: exceeded GeneralPosition retry limit".into())
 }
 
 /// Verify a zero-knowledge [`ChaCha20Poly1305ZkProof`] against public `(nonce, aad, ciphertext, tag)`.
@@ -1005,13 +998,13 @@ pub fn verify_chacha20_poly1305_zk(
     let (chacha_names, poly_names) = aead_segment_names(n_enc, n_poly);
     let layout = zk_aead_layout(&chacha_names, &poly_names)?;
 
-    let chacha_cos: Vec<XorAndZkCo<'_>> = chacha_names
+    let chacha_cos: Vec<XorAndCo<'_>> = chacha_names
         .iter()
-        .map(|n| XorAndZkCo::new(&layout, n, chacha_circ).map_err(|e| format!("{e:?}")))
+        .map(|n| XorAndCo::new(&layout, n, chacha_circ).map_err(|e| format!("{e:?}")))
         .collect::<Result<_, _>>()?;
-    let poly_cos: Vec<XorAndZkCo<'_>> = poly_names
+    let poly_cos: Vec<XorAndCo<'_>> = poly_names
         .iter()
-        .map(|n| XorAndZkCo::new(&layout, n, poly_circ).map_err(|e| format!("{e:?}")))
+        .map(|n| XorAndCo::new(&layout, n, poly_circ).map_err(|e| format!("{e:?}")))
         .collect::<Result<_, _>>()?;
 
     let wiring = build_aead_wiring(
@@ -1025,26 +1018,32 @@ pub fn verify_chacha20_poly1305_zk(
         tag,
         n_enc,
     );
-    let wz = WiringZk(&wiring);
     let mut shapes = Vec::with_capacity(chacha_cos.len() + poly_cos.len() + 1);
     for co in &chacha_cos {
-        shapes.push(ZkCoProver::mask_degrees(co, &layout));
+        shapes.push(co.hidden_shape(&layout).mask_shape());
     }
     for co in &poly_cos {
-        shapes.push(ZkCoProver::mask_degrees(co, &layout));
+        shapes.push(co.hidden_shape(&layout).mask_shape());
     }
-    shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
+    shapes.push(wiring.hidden_shape(&layout).mask_shape());
 
     let stmt = aead_statement_bytes(nonce, aad, ciphertext, tag);
     let mut t = BinTranscript::new(AEAD_ZK_DOMAIN);
-    let mut verifier = ZkSlabVerifier::new(layout, &shapes, &proof.opening, &stmt, &mut t)
-        .map_err(|e| format!("{e:?}"))?;
+    let mut verifier = ZkSlabVerifier::new_uniform(
+        layout,
+        &shapes,
+        &proof.opening,
+        &stmt,
+        BinZkProfile::Everyday80,
+        &mut t,
+    )
+    .map_err(|e| format!("{e:?}"))?;
     for (co, pr) in chacha_cos.iter().zip(&proof.chacha_proofs) {
-        verifier.run(co, pr, &mut t).map_err(|e| format!("{e:?}"))?;
+        verifier.run_hidden(co, pr, &mut t).map_err(|e| format!("{e:?}"))?;
     }
     for (co, pr) in poly_cos.iter().zip(&proof.poly_proofs) {
-        verifier.run(co, pr, &mut t).map_err(|e| format!("{e:?}"))?;
+        verifier.run_hidden(co, pr, &mut t).map_err(|e| format!("{e:?}"))?;
     }
-    verifier.run(&wz, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;
-    verifier.finish(&proof.opening, &mut t).map_err(|e| format!("{e:?}"))
+    verifier.run_hidden(&wiring, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;
+    verifier.finish_uniform(&proof.opening, &mut t).map_err(|e| format!("{e:?}"))
 }

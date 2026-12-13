@@ -37,21 +37,20 @@ use crate::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_field::par;
 
 use crate::accounting;
-use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot2_shared_lhs, dot_gf64, mul_add_slice, scale_slice};
+use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot2_shared_lhs, dot_gf64, mul_add_slice, mul_gf64_add_slice, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{
     BinMerkleTree, bin_canopy_root, bin_climb_path, bin_root_from_opening, hash_leaf_ext,
     hash_leaf_gf64,
 };
-use crate::poly::{StreamingEq, eq_table, mobius_gf64};
+use crate::poly::{StreamingEq, WordBitMap, eq_table, mobius_gf64, transpose64};
 use crate::transcript::BinTranscript;
 
 pub const FINAL_VARS: usize = 6;
 /// The opening descriptor's format word (`"binpcs/4"` little-endian, `notes/wire.md` 2.3 item 3).
 pub const DESCRIPTOR_VERSION: u64 = u64::from_le_bytes(*b"binpcs/4");
 
-/// `DSIG_PCS_TRACE=1` prints the wall time of each phase of [`commit`] and [`open`] (and of the
-/// hiding openings' commits and openings, [`crate::zk_basefold`], [`crate::zk_ligero`]) to stderr.
+/// `DSIG_PCS_TRACE=1` prints the wall time of each phase of [`commit`] and [`open`] to stderr.
 fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DSIG_PCS_TRACE").is_some_and(|v| v != "0"))
@@ -84,6 +83,11 @@ pub enum BinTarget {
     /// 128-bit classical ROM soundness at `t = 2^64` queries: `192` bits of round-by-round
     /// soundness.
     Classical128,
+    /// 148-bit `[CDHZ25]` multi-round QROM soundness at `t = 2^64` queries (`+20`-bit union-bound
+    /// headroom for `<= 2^20`-node recursive `DagPcd` causal cones so the whole tree retains
+    /// `>= 128`-bit QROM knowledge soundness with zero security degradation;
+    /// [`accounting::meets_qrom_bits`]).
+    Qrom148,
     /// **For comparison only. Not a security target of this crate; never deploy it.**
     ///
     /// The accounting most hash-based proof systems quote as "128-bit": round-by-round
@@ -102,14 +106,15 @@ pub enum BinTarget {
 
 impl BinTarget {
     /// The byte that binds the target into transcripts and parameter descriptors: `0` for
-    /// [`BinTarget::Classical128`] and `1` for [`BinTarget::Qrom128`] (the flag those always
-    /// absorbed), `2` for the comparison-only target.
+    /// [`BinTarget::Classical128`], `1` for [`BinTarget::Qrom128`], `2` for the comparison-only
+    /// target, and `3` for [`BinTarget::Qrom148`].
     pub const fn transcript_tag(self) -> u8 {
         match self {
             BinTarget::Classical128 => 0,
             BinTarget::Qrom128 => 1,
             #[cfg(feature = "comparison-params")]
             BinTarget::Conventional128 => 2,
+            BinTarget::Qrom148 => 3,
         }
     }
 
@@ -117,7 +122,7 @@ impl BinTarget {
     /// stands for a security claim. `false` only for the comparison-only target.
     pub const fn is_deployable(self) -> bool {
         match self {
-            BinTarget::Classical128 | BinTarget::Qrom128 => true,
+            BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 => true,
             #[cfg(feature = "comparison-params")]
             BinTarget::Conventional128 => false,
         }
@@ -274,7 +279,7 @@ impl BinPcsParams {
 
     /// The shape limits of [`Self::new_with_schedule`].
     fn check_schedule(bit_vars: usize, log_inv_rate: usize, fold_schedule: &[usize], final_vars: usize) -> Result<(), BinPcsError> {
-        if !(1..=4).contains(&log_inv_rate)
+        if !(1..=6).contains(&log_inv_rate)
             || !(FINAL_VARS..=12).contains(&final_vars)
             || !(6 + final_vars + 1..=66 - log_inv_rate).contains(&bit_vars)
             || fold_schedule.is_empty()
@@ -291,7 +296,7 @@ impl BinPcsParams {
     /// the QROM (Grover).
     fn credit(target: BinTarget, pow_bits: u32) -> u32 {
         match target {
-            BinTarget::Qrom128 => pow_bits / 2,
+            BinTarget::Qrom128 | BinTarget::Qrom148 => pow_bits / 2,
             _ => pow_bits,
         }
     }
@@ -329,6 +334,10 @@ impl BinPcsParams {
             #[cfg(feature = "comparison-params")]
             (None, BinTarget::Conventional128) => {
                 ((128.0 - pow_bits as f64) / conventional_bits_per_query(log_inv_rate)).ceil().max(1.0) as usize
+            }
+            (None, BinTarget::Qrom148) => {
+                accounting::least_affine_queries_for_qrom_bits(&prox, credit, MAX_CLAIMS, rounds, 148)
+                    .ok_or(BinPcsError::Size)?
             }
             (None, _) => accounting::least_affine_queries(&prox, credit, MAX_CLAIMS, qrom_rounds).ok_or(BinPcsError::Size)?,
         };
@@ -381,12 +390,50 @@ impl BinPcsParams {
                 let row = crate::pcs_plan::plan(bit_vars, BinTarget::Classical128).ok_or(BinPcsError::Size)?;
                 Self::new_with_schedule(bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, target, row.pow_bits)
             }
+            BinTarget::Qrom148 => {
+                let row = crate::pcs_plan::plan(bit_vars, BinTarget::Qrom128).ok_or(BinPcsError::Size)?;
+                Self::build_params(
+                    bit_vars,
+                    row.log_inv_rate,
+                    row.folds.to_vec(),
+                    row.final_vars,
+                    BinTarget::Qrom148,
+                    row.pow_bits,
+                    Some((row.agreement, row.mca_m, row.mca_d)),
+                    None,
+                )
+            }
             _ => Self::from_row(crate::pcs_plan::plan(bit_vars, target).ok_or(BinPcsError::Size)?),
         }
     }
 
     pub fn qrom_128(bit_vars: usize) -> Result<Self, BinPcsError> {
         Self::for_target(bit_vars, BinTarget::Qrom128)
+    }
+
+    /// Headroom-hardened 148-bit QROM parameters (`+20`-bit headroom for `<= 2^20`-node recursive
+    /// `DagPcd` causal cones at `T = 2^64` quantum queries).
+    pub fn qrom_148(bit_vars: usize) -> Result<Self, BinPcsError> {
+        Self::for_target(bit_vars, BinTarget::Qrom148)
+    }
+
+    /// Certified QROM parameters meeting `target_bits + max_log2_cone_nodes` QROM bits for an
+    /// acyclic `DagPcd` causal cone of size `<= 2^max_log2_cone_nodes` (returns `Qrom128` when the
+    /// required node budget is `<= 128`, `Qrom148` when `129..=148`, or `Err(BinPcsError::Size)`
+    /// if the requested target exceeds the 148-bit deployable profile).
+    pub fn for_qrom_headroom(bit_vars: usize, target_bits: u64, max_log2_cone_nodes: u8) -> Result<Self, BinPcsError> {
+        let required = target_bits.saturating_add(max_log2_cone_nodes as u64);
+        let params = if required <= 128 {
+            Self::qrom_128(bit_vars)?
+        } else if required <= 148 {
+            Self::qrom_148(bit_vars)?
+        } else {
+            return Err(BinPcsError::Size);
+        };
+        if params.qrom_bits < required as f64 {
+            return Err(BinPcsError::Size);
+        }
+        Ok(params)
     }
 
     pub fn classical_128(bit_vars: usize) -> Result<Self, BinPcsError> {
@@ -417,6 +464,23 @@ impl BinPcsParams {
                 == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
         {
             return Ok(Self::from_row(row)?.with_encoding(self.encoding));
+        }
+        if self.target == BinTarget::Qrom148
+            && let Some(row) = crate::pcs_plan::plan(self.bit_vars, BinTarget::Qrom128)
+            && (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
+                == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
+        {
+            return Ok(Self::build_params(
+                self.bit_vars,
+                row.log_inv_rate,
+                row.folds.to_vec(),
+                row.final_vars,
+                BinTarget::Qrom148,
+                row.pow_bits,
+                Some((row.agreement, row.mca_m, row.mca_d)),
+                None,
+            )?
+            .with_encoding(self.encoding));
         }
         Ok(Self::new_with_schedule(
             self.bit_vars,
@@ -694,7 +758,7 @@ pub(crate) fn bit_reversed(src: &[GF2_64]) -> Vec<GF2_64> {
     unsafe impl Sync for Dst {}
     let dst = Dst(out.as_mut_ptr());
     let tiles = 1usize << mid_bits;
-    let workers = par::threads().min(tiles);
+    let workers = if n < (1 << 16) { 1 } else { par::threads().min(tiles) };
     par::for_each_worker(workers, |w| {
         let dst = &dst;
         let mut tile = [[GF2_64::ZERO; T]; T];
@@ -725,17 +789,16 @@ pub(crate) fn bit_reversed(src: &[GF2_64]) -> Vec<GF2_64> {
 /// blocks fit in `2^FFT_CACHE_BITS` words run on one such block at a time, from the coefficients to
 /// the block's words in memory; the rest run three at a time
 /// ([`crate::clmul::additive_fft_group`]), one pass over the codeword per three layers.
-fn additive_fft(coeffs_rev: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
+pub(crate) fn additive_fft(coeffs_rev: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
     let m = coeffs_rev.len().trailing_zeros() as usize;
     let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
     additive_fft_luts(coeffs_rev, d, &luts, 0)
 }
 
 /// [`additive_fft`] with the layers' byte lookup tables given (`luts[s]` for the layer with half
-/// `2^(d - s - 1)`): the encoder of any domain whose layers' twiddles are affine in the index,
-/// such as ZK-BaseFold's coset (`zk_basefold::CosetDomain::byte_luts`). Only the layers `s >= stop`
-/// run: with `stop > 0` the result is the transform before its last `stop` layers.
-pub(crate) fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]], stop: usize) -> Vec<GF2_64> {
+/// `2^(d - s - 1)`): the encoder of any domain whose layers' twiddles are affine in the index.
+/// Only the layers `s >= stop` run: with `stop > 0` the result is the transform before its last `stop` layers.
+fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]], stop: usize) -> Vec<GF2_64> {
     let m = coeffs_rev.len().trailing_zeros() as usize;
     assert_eq!(coeffs_rev.len(), 1 << m);
     assert!(d >= m && luts.len() >= m);
@@ -749,10 +812,11 @@ pub(crate) fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_6
     // Layers `s >= s_cache` have blocks of at most `2^c` words.
     let s_cache = (d - c).min(m).max(stop.min(m));
     let mut trace = PhaseTrace::start();
-    let mut cur = par::fill_vec_aligned(n, GF2_64::ZERO, 1 << c, 1, |off, part| {
+    let mut cur = if n < (1 << 16) {
+        let mut out = vec![GF2_64::ZERO; n];
         let (mut a, mut b) = (vec![GF2_64::ZERO; 1 << c], vec![GF2_64::ZERO; 1 << c]);
-        for (i, out) in part.chunks_exact_mut(1 << c).enumerate() {
-            spread(off + (i << c), &mut a);
+        for (i, chunk) in out.chunks_exact_mut(1 << c).enumerate() {
+            spread(i << c, &mut a);
             let mut s = m;
             while s > s_cache {
                 let g = fft_layers_in_one_pass(d, s, s_cache);
@@ -760,9 +824,25 @@ pub(crate) fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_6
                 core::mem::swap(&mut a, &mut b);
                 s -= g;
             }
-            out.copy_from_slice(&a);
+            chunk.copy_from_slice(&a);
         }
-    });
+        out
+    } else {
+        par::fill_vec_aligned(n, GF2_64::ZERO, 1 << c, 1, |off, part| {
+            let (mut a, mut b) = (vec![GF2_64::ZERO; 1 << c], vec![GF2_64::ZERO; 1 << c]);
+            for (i, out) in part.chunks_exact_mut(1 << c).enumerate() {
+                spread(off + (i << c), &mut a);
+                let mut s = m;
+                while s > s_cache {
+                    let g = fft_layers_in_one_pass(d, s, s_cache);
+                    fft_pass(&a, &mut b, 0, d, s, g, luts);
+                    core::mem::swap(&mut a, &mut b);
+                    s -= g;
+                }
+                out.copy_from_slice(&a);
+            }
+        })
+    };
     dsig_field::traffic::stream(core::mem::size_of_val(coeffs_rev), n * core::mem::size_of::<GF2_64>());
     trace.lap(format_args!("fft: spread and layers {s_cache}..{m} in cache"));
     // The second buffer is made by the first pass that needs it.
@@ -771,11 +851,18 @@ pub(crate) fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_6
     while s > stop {
         let g = fft_layers_in_one_pass(d, s, stop);
         let src = &cur[..];
-        let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, luts);
-        if next.is_empty() {
-            next = par::fill_vec_aligned(n, GF2_64::ZERO, 1 << 6, 1 << 7, pass);
+        if n < (1 << 16) {
+            if next.is_empty() {
+                next = vec![GF2_64::ZERO; n];
+            }
+            fft_pass(src, &mut next, 0, d, s, g, luts);
         } else {
-            par::for_each_aligned_chunk_mut(&mut next, 1 << 6, 1 << 7, pass);
+            let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, luts);
+            if next.is_empty() {
+                next = par::fill_vec_aligned(n, GF2_64::ZERO, 1 << 6, 1 << 7, pass);
+            } else {
+                par::for_each_aligned_chunk_mut(&mut next, 1 << 6, 1 << 7, pass);
+            }
         }
         core::mem::swap(&mut cur, &mut next);
         dsig_field::traffic::pass::<GF2_64>(n, 1, 1);
@@ -930,23 +1017,180 @@ pub struct BinCommitment {
     pub root: BinDigest,
 }
 
+/// Device-resident prover state created by a [`BinPcsAccelerator`], kept opaque to `dsig-binfield`
+/// so VRAM buffers and Merkle heaps never bounce over PCIe between `commit` and `open`.
+pub trait AcceleratedBinProverState {
+    /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
+    fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest>;
+
+    /// Complete the opening after statement binding has already been absorbed into `t`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn open_after_bind(
+        &self,
+        params: &BinPcsParams,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        canopy_depth: Option<usize>,
+        t: &mut BinTranscript,
+        apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
+    ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError>;
+}
+
+/// Explicit hardware accelerator for [`commit`] and [`open`] (no silent CPU fallback when active).
+pub trait BinPcsAccelerator {
+    /// Commit `bit_words` (`1 << params.word_vars` words) on the accelerator.
+    fn commit(
+        &self,
+        params: &BinPcsParams,
+        bit_words: &[u64],
+    ) -> (BinCommitment, Box<dyn AcceleratedBinProverState>);
+
+    /// Optional hardware-accelerated exact `GF(2^64)` matrix rank on the first `n` columns of a
+    /// flat row-major `rows x cols` matrix (row `r` at `data[r * cols..(r + 1) * cols]`).
+    fn forward_rank_gf64(&self, _data: &[GF2_64], _rows: usize, _cols: usize, _n: usize) -> Option<usize> {
+        None
+    }
+}
+
+pub(super) fn try_accel_forward_rank_gf64(data: &[GF2_64], rows: usize, cols: usize, n: usize) -> Option<usize> {
+    let accel = ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().clone())?;
+    accel.forward_rank_gf64(data, rows, cols, n)
+}
+
+thread_local! {
+    static ACTIVE_BINPCS_ACCEL: core::cell::RefCell<Option<std::rc::Rc<dyn BinPcsAccelerator>>> =
+        const { core::cell::RefCell::new(None) };
+    static ACTIVE_ACCEL_STATES: core::cell::RefCell<Vec<Option<Box<dyn AcceleratedBinProverState>>>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// Thread-checked `Send + Sync` handle to a thread-local [`AcceleratedBinProverState`], keeping
+/// [`BinProverState`] `Send + Sync` (for `par::join` callers) without `unsafe` or forcing single-thread
+/// GPU device handles to implement `Send`.
+struct AccelStateHandle {
+    owner: std::thread::ThreadId,
+    slot: usize,
+}
+
+impl AccelStateHandle {
+    fn insert(state: Box<dyn AcceleratedBinProverState>) -> Self {
+        let owner = std::thread::current().id();
+        let slot = ACTIVE_ACCEL_STATES.with(|states| {
+            let mut tbl = states.borrow_mut();
+            if let Some(free_idx) = tbl.iter().position(|entry| entry.is_none()) {
+                tbl[free_idx] = Some(state);
+                free_idx
+            } else {
+                let idx = tbl.len();
+                tbl.push(Some(state));
+                idx
+            }
+        });
+        Self { owner, slot }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&dyn AcceleratedBinProverState) -> R) -> R {
+        assert_eq!(
+            std::thread::current().id(),
+            self.owner,
+            "AcceleratedBinProverState accessed from a different thread than the accelerator thread that committed it"
+        );
+        // Temporarily take the entry so nested accelerator calls on the same thread cannot double-borrow `ACTIVE_ACCEL_STATES`.
+        let state = ACTIVE_ACCEL_STATES.with(|states| {
+            states.borrow_mut()[self.slot]
+                .take()
+                .expect("AcceleratedBinProverState slot live")
+        });
+        struct Restore {
+            slot: usize,
+            state: Option<Box<dyn AcceleratedBinProverState>>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(s) = self.state.take() {
+                    ACTIVE_ACCEL_STATES.with(|states| {
+                        states.borrow_mut()[self.slot] = Some(s);
+                    });
+                }
+            }
+        }
+        let guard = Restore { slot: self.slot, state: Some(state) };
+        f(guard.state.as_deref().unwrap())
+    }
+}
+
+impl Drop for AccelStateHandle {
+    fn drop(&mut self) {
+        if std::thread::current().id() == self.owner {
+            let _ = ACTIVE_ACCEL_STATES.with(|states| {
+                let mut tbl = states.borrow_mut();
+                if self.slot < tbl.len() {
+                    tbl[self.slot].take()
+                } else {
+                    None
+                }
+            });
+        }
+    }
+}
+
+/// Run `f` with `accel` attached as the thread-local [`BinPcsAccelerator`] for [`commit`] (and
+/// therefore `UniformPlan::commit`, `SlabProver::commit`, and `ZkSlabProver::commit*`).
+///
+/// There is no silent CPU fallback: while inside this scope, every `BinPcs` commitment and its
+/// subsequent opening runs on `accel`.
+pub fn with_binpcs_accelerator<R>(accel: std::rc::Rc<dyn BinPcsAccelerator>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<std::rc::Rc<dyn BinPcsAccelerator>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            ACTIVE_BINPCS_ACCEL.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+    let prev = ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow_mut().replace(accel));
+    let _guard = Guard(prev);
+    f()
+}
+
 pub struct BinProverState {
     params: BinPcsParams,
     commitment: BinCommitment,
-    /// The committed polynomial's novel-basis (= multilinear monomial) coefficients.
+    /// The committed polynomial's novel-basis (= multilinear monomial) coefficients (empty when
+    /// `accel` holds a device-resident prover state).
     coeffs: Vec<GF2_64>,
     code0: Vec<GF2_64>,
-    tree0: BinMerkleTree,
+    tree0: Option<BinMerkleTree>,
+    accel: Option<AccelStateHandle>,
 }
 
 impl BinProverState {
+    /// Wrap an explicit device-resident [`AcceleratedBinProverState`] as a [`BinProverState`].
+    pub fn from_accelerated(
+        params: BinPcsParams,
+        commitment: BinCommitment,
+        accel: Box<dyn AcceleratedBinProverState>,
+    ) -> Self {
+        Self {
+            params,
+            commitment,
+            coeffs: Vec::new(),
+            code0: Vec::new(),
+            tree0: None,
+            accel: Some(AccelStateHandle::insert(accel)),
+        }
+    }
+
     pub fn commitment(&self) -> &BinCommitment {
         &self.commitment
     }
 
     /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
     pub fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest> {
-        self.tree0.level(depth).to_vec()
+        if let Some(accel) = &self.accel {
+            accel.with(|a| a.stage0_canopy(depth))
+        } else {
+            self.tree0.as_ref().expect("CPU tree0 present").level(depth).to_vec()
+        }
     }
 }
 
@@ -1159,9 +1403,24 @@ impl BinPcsProof {
     }
 }
 
+/// Commit a packed bit-table (`words.len() == 1 << (bit_vars - 6)`) explicitly on `accel`.
+pub fn commit_with_accelerator(
+    accel: &dyn BinPcsAccelerator,
+    params: &BinPcsParams,
+    bit_words: &[u64],
+) -> (BinCommitment, BinProverState) {
+    assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
+    let (commitment, state) = accel.commit(params, bit_words);
+    (commitment.clone(), BinProverState::from_accelerated(params.clone(), commitment, state))
+}
+
 /// Commit a packed bit-table (`words.len() == 1 << (bit_vars - 6)`).
 pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinProverState) {
     assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
+    let active = ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().clone());
+    if let Some(accel) = active {
+        return commit_with_accelerator(accel.as_ref(), params, bit_words);
+    }
     let mut trace = PhaseTrace::start();
     // The novel-basis (= multilinear monomial) coefficients, which the opening reads; the Möbius
     // transform acts on every index bit alike, so it commutes with the encoder's bit reversal.
@@ -1182,7 +1441,7 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
     let commitment = BinCommitment { root: tree0.root() };
     (
         commitment.clone(),
-        BinProverState { params: params.clone(), commitment, coeffs, code0, tree0 },
+        BinProverState { params: params.clone(), commitment, coeffs, code0, tree0: Some(tree0), accel: None },
     )
 }
 
@@ -1460,6 +1719,13 @@ impl WordClaim {
         self.terms.iter().fold(0, |m, &(i, _)| m | i)
     }
 
+    /// Return `(index_mask, dual_values)` of this word claim scaled by `scale`: the Möbius
+    /// transpose of the claim's weights over the subcube spanned by `index_mask`.
+    pub fn dual_components(&self, scale: BinExt) -> (usize, Vec<BinExt>) {
+        let wd = self.dual(scale);
+        (wd.mask, wd.values)
+    }
+
     fn dual(&self, scale: BinExt) -> WordDual {
         let mask = self.index_mask();
         let mut values = vec![BinExt::ZERO; 1 << mask.count_ones()];
@@ -1525,10 +1791,39 @@ pub struct BoundStatement {
 }
 
 impl BoundStatement {
-    /// Call only after absorbing `params.descriptor()` and `commitment.root` into the transcript
-    /// the opening continues.
-    pub fn new(params: &BinPcsParams, commitment: &BinCommitment) -> Self {
+    /// Crate-internal test-only constructor; all production callers must use [`Self::bind_with`]
+    /// so `params.descriptor_words()` and `commitment.root` cannot be omitted from the transcript (`H-08`).
+    #[cfg(test)]
+    pub(crate) fn new(params: &BinPcsParams, commitment: &BinCommitment) -> Self {
         Self { params: params.clone(), root: commitment.root }
+    }
+
+    /// Construct a [`BoundStatement`] by absorbing `params.descriptor_words()` and
+    /// `commitment.root` into `t` (with optional caller header sections before and between them).
+    pub fn bind_with(
+        params: &BinPcsParams,
+        commitment: &BinCommitment,
+        t: &mut BinTranscript,
+        params_label: &[u8],
+        root_label: &[u8],
+        absorb_before_params: impl FnOnce(&mut BinTranscript),
+        absorb_between: impl FnOnce(&mut BinTranscript),
+    ) -> Self {
+        absorb_before_params(t);
+        t.absorb_words(params_label, &params.descriptor_words());
+        absorb_between(t);
+        t.absorb_digest(root_label, &commitment.root);
+        Self { params: params.clone(), root: commitment.root }
+    }
+
+    /// The bound opening parameters.
+    pub fn params(&self) -> &BinPcsParams {
+        &self.params
+    }
+
+    /// The bound commitment root digest.
+    pub fn root(&self) -> &BinDigest {
+        &self.root
     }
 }
 
@@ -1630,12 +1925,29 @@ fn xor_messages((a, b): RoundMessage, (c, d): RoundMessage) -> RoundMessage {
 
 /// Novel-basis coefficients a round folds: the committed `GF2_64` ones (step 0), or folded `BinExt`.
 trait Coeffs: Copy + Send + Sync {
+    type Scratch: Send;
+    fn new_scratch(len: usize) -> Self::Scratch;
     /// Entry `x` of the fold `p_e + alpha p_o + beta low(Y p_o)` (`fold = Some((beta, scales))`,
     /// [`times_y_ext`]), or of the tail fold `p_e + alpha p_o`.
     fn fold_at(p: &[Self], x: usize, alpha: BinExt, fold: Option<(BinExt, &[GF2_64])>) -> BinExt;
+    /// Vectorized block fold writing `out[i] = fold_at(p, at + i, alpha, fold)` for `i in 0..out.len()`.
+    fn fold_block(
+        p: &[Self],
+        at: usize,
+        alpha: BinExt,
+        fold: Option<(BinExt, &[GF2_64])>,
+        scratch: &mut Self::Scratch,
+        out: &mut [BinExt],
+    );
 }
 
 impl Coeffs for GF2_64 {
+    type Scratch = (Vec<GF2_64>, Vec<GF2_64>);
+
+    fn new_scratch(len: usize) -> Self::Scratch {
+        (vec![GF2_64::ZERO; len], vec![GF2_64::ZERO; len])
+    }
+
     #[inline(always)]
     fn fold_at(p: &[Self], x: usize, alpha: BinExt, fold: Option<(BinExt, &[GF2_64])>) -> BinExt {
         let mut o = BinExt::from_gf64(p[2 * x]) ^ alpha.mul_gf64(p[2 * x + 1]);
@@ -1644,9 +1956,39 @@ impl Coeffs for GF2_64 {
         }
         o
     }
+
+    fn fold_block(
+        p: &[Self],
+        at: usize,
+        alpha: BinExt,
+        fold: Option<(BinExt, &[GF2_64])>,
+        scratch: &mut Self::Scratch,
+        out: &mut [BinExt],
+    ) {
+        let len = out.len();
+        let (po, t) = scratch;
+        for i in 0..len {
+            let x = at + i;
+            out[i] = BinExt::from_gf64(p[2 * x]);
+            po[i] = p[2 * x + 1];
+        }
+        mul_gf64_add_slice(alpha, &po[..len], out);
+        if let Some((beta, scales)) = fold {
+            for i in 0..len {
+                t[i] = times_y_odd_gf64(p, at + i, scales);
+            }
+            mul_gf64_add_slice(beta, &t[..len], out);
+        }
+    }
 }
 
 impl Coeffs for BinExt {
+    type Scratch = (Vec<BinExt>, Vec<BinExt>);
+
+    fn new_scratch(len: usize) -> Self::Scratch {
+        (vec![BinExt::ZERO; len], vec![BinExt::ZERO; len])
+    }
+
     #[inline(always)]
     fn fold_at(p: &[Self], x: usize, alpha: BinExt, fold: Option<(BinExt, &[GF2_64])>) -> BinExt {
         let mut o = p[2 * x] ^ (alpha * p[2 * x + 1]);
@@ -1654,6 +1996,30 @@ impl Coeffs for BinExt {
             o ^= beta * times_y_odd_ext(p, x, scales);
         }
         o
+    }
+
+    fn fold_block(
+        p: &[Self],
+        at: usize,
+        alpha: BinExt,
+        fold: Option<(BinExt, &[GF2_64])>,
+        scratch: &mut Self::Scratch,
+        out: &mut [BinExt],
+    ) {
+        let len = out.len();
+        let (po, t) = scratch;
+        for i in 0..len {
+            let x = at + i;
+            out[i] = p[2 * x];
+            po[i] = p[2 * x + 1];
+        }
+        mul_add_slice(alpha, &po[..len], out);
+        if let Some((beta, scales)) = fold {
+            for i in 0..len {
+                t[i] = times_y_odd_ext(p, at + i, scales);
+            }
+            mul_add_slice(beta, &t[..len], out);
+        }
     }
 }
 
@@ -1801,15 +2167,17 @@ fn fold_round<P: Coeffs>(
     let msg = par::fold_range(
         blocks,
         1,
-        || (zero, vec![BinExt::ZERO; len], vec![BinExt::ZERO; len], PairScratch::new(len / 2)),
-        |(acc, mut bp, mut bw, mut s), c| {
+        || (zero, vec![BinExt::ZERO; len], vec![BinExt::ZERO; len], vec![BinExt::ZERO; len], P::new_scratch(len), PairScratch::new(len / 2)),
+        |(acc, mut bp, mut bw, mut we_buf, mut p_scratch, mut s), c| {
             let at = c * len;
-            for (i, (op, ow)) in bp.iter_mut().zip(bw.iter_mut()).enumerate() {
+            P::fold_block(p, at, alpha, fold, &mut p_scratch, &mut bp);
+            for i in 0..len {
                 let x = at + i;
-                *op = P::fold_at(p, x, alpha, fold);
                 let (we, wo) = (w[2 * x], w[2 * x + 1]);
-                *ow = we ^ wo ^ (alpha * we);
+                we_buf[i] = we;
+                bw[i] = we ^ wo;
             }
+            mul_add_slice(alpha, &we_buf, &mut bw);
             // SAFETY: block `c` alone writes entries `at .. at + len <= h` of `np` and `nw`.
             unsafe {
                 out_p.put(at, &bp);
@@ -1832,9 +2200,9 @@ fn fold_round<P: Coeffs>(
                     block_message(&bp, &bw, Some(scales), first_t, &mut s)
                 }
             };
-            (xor_messages(acc, part), bp, bw, s)
+            (xor_messages(acc, part), bp, bw, we_buf, p_scratch, s)
         },
-        |(a, bp, bw, s), (b, _, _, _)| (xor_messages(a, b), bp, bw, s),
+        |(a, bp, bw, we_buf, p_scratch, s), (b, _, _, _, _, _)| (xor_messages(a, b), bp, bw, we_buf, p_scratch, s),
     )
     .0;
     // SAFETY: the blocks tile `0 .. h` and every one was written.
@@ -1927,12 +2295,11 @@ pub fn lane_evals_strided(
 /// [`lane_evals_strided`] with the row weights of `eq_hi` (`eq(z_hi, .)`, or the monomials
 /// `z_hi^c` for rows of coefficients).
 fn lane_evals_by(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Sync, eq_hi: &StreamingEq) -> Vec<[BinExt; 64]> {
-    const G: usize = 4;
     assert_eq!(n_rows, eq_hi.total_len(), "one row per point of the high cube");
     assert!(stride >= 1, "at least one word per row");
     let lo = eq_hi.lo_table();
     let lo_len = lo.len();
-    if lo_len < G {
+    if lo_len < 8 {
         let mut acc = vec![[BinExt::ZERO; 64]; stride];
         for y in 0..n_rows {
             let e = eq_hi.eval_at(y);
@@ -1947,13 +2314,15 @@ fn lane_evals_by(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Syn
         return acc;
     }
     dsig_field::traffic::stream(n_rows * stride * core::mem::size_of::<u64>(), 0);
-    let groups = lo_len / G;
-    let mut tabs = vec![[BinExt::ZERO; 1 << G]; groups];
-    for (g, tab) in tabs.iter_mut().enumerate() {
-        for m in 1usize..1 << G {
-            tab[m] = tab[m & (m - 1)] ^ lo[G * g + m.trailing_zeros() as usize];
-        }
-    }
+    let g_rows = lo_len.min(64);
+    let groups = lo_len / g_rows;
+    let maps: Vec<WordBitMap> = (0..groups)
+        .map(|g| {
+            let mut wts = [BinExt::ZERO; 64];
+            wts[..g_rows].copy_from_slice(&lo[g * g_rows..(g + 1) * g_rows]);
+            WordBitMap::new(&wts)
+        })
+        .collect();
     // Per worker: the running sums, and one block's partial sums with their nonzero flags.
     let fresh = || (vec![[BinExt::ZERO; 64]; stride], vec![[BinExt::ZERO; 64]; stride], vec![false; stride]);
     let (acc, _, _) = par::fold_range(
@@ -1968,25 +2337,36 @@ fn lane_evals_by(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Syn
             let base = blk * lo_len;
             part.iter_mut().for_each(|p| *p = [BinExt::ZERO; 64]);
             any.iter_mut().for_each(|a| *a = false);
-            for (g, tab) in tabs.iter().enumerate() {
-                let row = base + G * g;
+            for (g, map) in maps.iter().enumerate() {
+                let row = base + g_rows * g;
                 for q in 0..stride {
-                    let w: [u64; G] = core::array::from_fn(|k| word((row + k) * stride + q));
-                    if w.iter().all(|&x| x == 0) {
+                    let mut planes = [0u64; 64];
+                    let mut or_all = 0u64;
+                    for (k, slot) in planes.iter_mut().take(g_rows).enumerate() {
+                        let w = word((row + k) * stride + q);
+                        *slot = w;
+                        or_all |= w;
+                    }
+                    if or_all == 0 {
                         continue;
                     }
                     any[q] = true;
-                    for (u, slot) in part[q].iter_mut().enumerate() {
-                        let m = ((w[0] >> u) & 1) | (((w[1] >> u) & 1) << 1) | (((w[2] >> u) & 1) << 2) | (((w[3] >> u) & 1) << 3);
-                        *slot ^= tab[m as usize];
+                    transpose64(&mut planes);
+                    let dst = &mut part[q];
+                    for c in 0..8usize {
+                        let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().expect("8 planes");
+                        if chunk.iter().any(|&x| x != 0) {
+                            let vals = map.eval8(chunk);
+                            for i in 0..8 {
+                                dst[8 * c + i] ^= vals[i];
+                            }
+                        }
                     }
                 }
             }
             for q in 0..stride {
                 if any[q] {
-                    for (a, p) in acc[q].iter_mut().zip(&part[q]) {
-                        *a ^= scale * *p;
-                    }
+                    mul_add_slice(scale, &part[q], &mut acc[q]);
                 }
             }
             (acc, part, any)
@@ -2221,6 +2601,9 @@ fn open_pre_and_post(
     }
     let mut trace = PhaseTrace::start();
     bind_statement(binding, params, &state.commitment, claims, words, t)?;
+    if let Some(accel) = &state.accel {
+        return accel.with(|a| a.open_after_bind(params, claims, words, canopy_depth, t, &mut apply_pow));
+    }
     let n_words = 1usize << params.word_vars;
 
     // 1. Compute `s^(i)_u = m~(u, z^(i)_hi) = sum_c z^(i)_hi^c coeff_u(c)` for each claim `i`, from
@@ -2404,7 +2787,11 @@ fn open_pre_and_post(
         for &q in &queries {
             base_fibers.extend_from_slice(&state.code0[q * f0..(q + 1) * f0]);
         }
-        openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: state.tree0.open(&queries) });
+        openings.push(TreeOpening {
+            base_fibers,
+            ext_fibers: Vec::new(),
+            siblings: state.tree0.as_ref().expect("CPU tree0 present").open(&queries),
+        });
     }
     // Later stage openings (`BinExt` fibers): after folding stage `i`, fiber index `q` lands at codeword
     // index `q` of stage `i + 1`, inside fiber `q >> fold_{i+1}`. The verifier folds those symbols itself,
@@ -2445,7 +2832,7 @@ fn canopy_path_openings(
     let mut openings = Vec::with_capacity(params.fold_schedule.len());
     let mut canopies = Vec::with_capacity(params.fold_schedule.len());
     let f0 = 1usize << params.fold_schedule[0];
-    let tree0 = &state.tree0;
+    let tree0 = state.tree0.as_ref().expect("CPU tree0 present");
     let c0 = params.canopy_depth(tree0.num_leaves().trailing_zeros() as usize);
     let mut base_fibers = Vec::with_capacity(drawn.len() * f0);
     let mut siblings = Vec::new();
@@ -2521,8 +2908,10 @@ pub fn verify_bound(
     verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, None, t)
 }
 
-/// [`verify_with_words`] for an opening inside a proof that bound `bound` before it.
-pub fn verify_bound_with_words(
+/// [`verify_with_words`] for an opening inside a proof that bound `bound` before it (`pub(crate)`:
+/// `Binding::InProof` absorbs no external `WordClaim`, so only crate-internal callers whose
+/// `WordClaim` is derived from verifier transcript challenges may invoke it, closing `H-08`).
+pub(crate) fn verify_bound_with_words(
     bound: &BoundStatement,
     commitment: &BinCommitment,
     claims: &[(Vec<BinExt>, BinExt)],
@@ -2967,6 +3356,9 @@ impl OpenedFibers {
 
 #[path = "pcs_uniform.rs"]
 pub mod uniform;
+
+#[path = "pcs_prefix.rs"]
+pub mod prefix;
 
 #[cfg(test)]
 #[path = "pcs_verify_kat.rs"]
@@ -3513,7 +3905,7 @@ mod tests {
         code0[bad_fiber * f0 + 1] ^= GF2_64(1);
         let tree0 = crate::merkle::tree_of_gf64_fibers(0, &code0, f0);
         let comm = BinCommitment { root: tree0.root() };
-        let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, tree0 };
+        let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, tree0: Some(tree0), accel: None };
         let z: Vec<BinExt> = (0..16).map(|_| rand_ext(&mut rng)).collect();
         let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
         let (mut hit, mut missed) = (0, 0);

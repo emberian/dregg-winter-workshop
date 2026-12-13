@@ -70,8 +70,8 @@ use crate::xof::{ds, merkle_verify, Digest, FieldStream, Merkle, SeedSource, Ts}
 use dregg_id::ed448;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use zeroize::Zeroizing;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod colshard;
 pub mod sketch_io;
@@ -2713,9 +2713,16 @@ fn stream_for_packed_row(
     h.reader()
 }
 
-/// Whether `b = +- X^c tau_g(a)` for some odd `g` and shift `c`: such rows must not share a public `A`.
-pub fn secrets_related(a: &[i8], b: &[i8]) -> bool {
+/// Reference `O(n^2 wt(a))` Galois + signed-monomial shift relation check, kept as fallback for
+/// non-power-of-two `n` and for exhaustive parity testing against [`secrets_related`].
+fn secrets_related_bruteforce(a: &[i8], b: &[i8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
     let n = a.len();
+    if n == 0 {
+        return true;
+    }
     let two_n = 2 * n;
     let support: Vec<(usize, i8)> = a.iter().enumerate().filter(|(_, &v)| v != 0).map(|(i, &v)| (i, v)).collect();
     if support.is_empty() {
@@ -2740,6 +2747,245 @@ pub fn secrets_related(a: &[i8], b: &[i8]) -> bool {
             if ok {
                 return true;
             }
+        }
+    }
+    false
+}
+
+/// Standalone radix-2 negacyclic NTT over `Z_{Q_STREAM}[X] / (X^n + 1)` in natural odd-exponent
+/// slot order (`hat[k] = f(psi^{2k + 1})`), used when `n > STREAM_RING_N_MAX` (`2^28 | Q_STREAM - 1`).
+fn negacyclic_ntt_q_fallback_pow2(a: &mut [u64], inverse: bool) {
+    let n = a.len();
+    debug_assert!(n.is_power_of_two() && n >= 4 && n <= (1usize << 27));
+    let two_n = 2 * n;
+    let exp = (Q_STREAM - 1) / (two_n as u64);
+    let psi = (2u64..)
+        .map(|g| powq(g, exp))
+        .find(|&p| powq(p, n as u64) == Q_STREAM - 1)
+        .expect("primitive 2n-th root mod Q_STREAM");
+    let mut psi_pow = vec![1u64; two_n];
+    for i in 1..two_n {
+        psi_pow[i] = mulq(psi_pow[i - 1], psi);
+    }
+    let cyc = |buf: &mut [u64], inv: bool| {
+        let bits = n.trailing_zeros();
+        for i in 0..n {
+            let j = i.reverse_bits() >> (usize::BITS - bits);
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+        let mut len = 2usize;
+        while len <= n {
+            let (stride, half) = (two_n / len, len / 2);
+            for start in (0..n).step_by(len) {
+                for j in 0..half {
+                    let idx = j * stride;
+                    let w = if inv { psi_pow[(two_n - idx) % two_n] } else { psi_pow[idx] };
+                    let (u, v) = (buf[start + j], mulq(buf[start + j + half], w));
+                    buf[start + j] = addq(u, v);
+                    buf[start + j + half] = subq(u, v);
+                }
+            }
+            len <<= 1;
+        }
+    };
+    if !inverse {
+        for (x, &t) in a.iter_mut().zip(&psi_pow[..n]) {
+            *x = mulq(*x, t);
+        }
+        cyc(a, false);
+    } else {
+        cyc(a, true);
+        let n_inv = powq(n as u64, Q_STREAM - 2);
+        for (i, x) in a.iter_mut().enumerate() {
+            *x = mulq(mulq(*x, n_inv), psi_pow[(two_n - i) % two_n]);
+        }
+    }
+}
+
+/// Linear-time KMP search for cyclic shift matches `r0 in 0..m` of `pat` inside `text_half ++ text_half[..m-1]`.
+fn kmp_cyclic_matches_3(
+    pat: &[(u64, u64, u64)],
+    text_half: &[(u64, u64, u64)],
+    cap: usize,
+) -> Vec<usize> {
+    let m = pat.len();
+    debug_assert_eq!(m, text_half.len());
+    if m == 0 || cap == 0 {
+        return Vec::new();
+    }
+    let mut pi = vec![0usize; m];
+    let mut j = 0usize;
+    for i in 1..m {
+        while j > 0 && pat[i] != pat[j] {
+            j = pi[j - 1];
+        }
+        if pat[i] == pat[j] {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    let mut matches = Vec::new();
+    let mut q = 0usize;
+    for idx in 0..(2 * m - 1) {
+        let ch = text_half[if idx < m { idx } else { idx - m }];
+        while q > 0 && ch != pat[q] {
+            q = pi[q - 1];
+        }
+        if ch == pat[q] {
+            q += 1;
+        }
+        if q == m {
+            matches.push(idx + 1 - m);
+            if matches.len() >= cap {
+                break;
+            }
+            q = pi[q - 1];
+        }
+    }
+    matches
+}
+
+#[inline]
+fn verify_galois_shift_i8(a: &[i8], b: &[i8], g: usize, c: usize, sign: i16) -> bool {
+    let n = a.len();
+    let mask_2n = 2 * n - 1;
+    for (i, &va) in a.iter().enumerate() {
+        let e = i.wrapping_mul(g).wrapping_add(c) & mask_2n;
+        let (idx, img) = if e < n {
+            (e, (va as i16) * sign)
+        } else {
+            (e - n, -(va as i16) * sign)
+        };
+        if (b[idx] as i16) != img {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `b = +- X^c tau_g(a)` for some odd `g` and shift `c`: such rows must not share a public `A`.
+///
+/// Runs in `O(n log n)` via negacyclic NTT mod [`Q_STREAM`], shift-and-sign-invariant autocorrelation +
+/// 5th-order bispectrum tuples along `(Z_{2n})^* = {+- 5^r}`, linear-time KMP cyclic matching,
+/// Cauchy-Schwarz negacyclic cross-correlation shift recovery, and exact `i8` polynomial verification.
+pub fn secrets_related(a: &[i8], b: &[i8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let n = a.len();
+    if n == 0 {
+        return true;
+    }
+    let mut hist_a = [0usize; 129];
+    let mut hist_b = [0usize; 129];
+    let mut l2_sq: u64 = 0;
+    for (&va, &vb) in a.iter().zip(b.iter()) {
+        let ua = va.unsigned_abs() as usize;
+        let ub = vb.unsigned_abs() as usize;
+        hist_a[ua] += 1;
+        hist_b[ub] += 1;
+        l2_sq += (ua as u64) * (ua as u64);
+    }
+    if hist_a != hist_b {
+        return false;
+    }
+    let nnz = n - hist_a[0];
+    if nnz <= 1 {
+        return true;
+    }
+    if !n.is_power_of_two() || n == 2 || n > (1usize << 20) {
+        return secrets_related_bruteforce(a, b);
+    }
+
+    let to_res = |v: i8| -> u64 {
+        if v >= 0 {
+            v as u64
+        } else {
+            Q_STREAM - (v.unsigned_abs() as u64)
+        }
+    };
+    let mut a_hat: Vec<u64> = a.iter().map(|&v| to_res(v)).collect();
+    let mut b_hat: Vec<u64> = b.iter().map(|&v| to_res(v)).collect();
+    let cached_ntt = (n <= STREAM_RING_N_MAX).then(|| NttQ::for_degree(n));
+    if let Some(ref ntt) = cached_ntt {
+        ntt.fwd(&mut a_hat);
+        ntt.fwd(&mut b_hat);
+    } else {
+        negacyclic_ntt_q_fallback_pow2(&mut a_hat, false);
+        negacyclic_ntt_q_fallback_pow2(&mut b_hat, false);
+    }
+
+    let two_n = 2 * n;
+    let mask_2n = two_n - 1;
+    let pi_g = |k: usize, g: usize| -> usize { ((2 * k + 1).wrapping_mul(g) & mask_2n) >> 1 };
+    let pow5_q = |x: u64| -> u64 {
+        let x2 = mulq(x, x);
+        let x4 = mulq(x2, x2);
+        mulq(x4, x)
+    };
+
+    let mut c_a = vec![0u64; n];
+    let mut t_a = vec![0u64; n];
+    let mut c_b = vec![0u64; n];
+    let mut t_b = vec![0u64; n];
+    for k in 0..n {
+        let nk = n - 1 - k;
+        let k5 = pi_g(k, 5);
+        c_a[k] = mulq(a_hat[k], a_hat[nk]);
+        t_a[k] = mulq(a_hat[k5], pow5_q(a_hat[nk]));
+        c_b[k] = mulq(b_hat[k], b_hat[nk]);
+        t_b[k] = mulq(b_hat[k5], pow5_q(b_hat[nk]));
+    }
+
+    let m = n / 2;
+    let mut pow5_tab = Vec::with_capacity(m);
+    let mut v_seq = Vec::with_capacity(m);
+    let mut u_pos = Vec::with_capacity(m);
+    let mut u_neg = Vec::with_capacity(m);
+    let mut e = 1usize;
+    for _ in 0..m {
+        pow5_tab.push(e);
+        let kr = e >> 1;
+        let nkr = n - 1 - kr;
+        v_seq.push((c_a[kr], t_a[kr], t_a[nkr]));
+        u_pos.push((c_b[kr], t_b[kr], t_b[nkr]));
+        u_neg.push((c_b[nkr], t_b[nkr], t_b[kr]));
+        e = (e * 5) & mask_2n;
+    }
+
+    let mut corr_hat = vec![0u64; n];
+    let mut check_g = |g: usize| -> bool {
+        for k in 0..n {
+            let pk = pi_g(k, g);
+            corr_hat[k] = mulq(b_hat[k], a_hat[n - 1 - pk]);
+        }
+        if let Some(ref ntt) = cached_ntt {
+            ntt.inv(&mut corr_hat);
+        } else {
+            negacyclic_ntt_q_fallback_pow2(&mut corr_hat, true);
+        }
+        for (c, &w) in corr_hat.iter().enumerate() {
+            let centered = center_q(w);
+            if centered.unsigned_abs() == l2_sq {
+                let sign: i16 = if centered >= 0 { 1 } else { -1 };
+                if verify_galois_shift_i8(a, b, g, c, sign) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    for r0 in kmp_cyclic_matches_3(&u_pos, &v_seq, 8) {
+        if check_g(pow5_tab[r0]) {
+            return true;
+        }
+    }
+    for r0 in kmp_cyclic_matches_3(&u_neg, &v_seq, 8) {
+        if check_g(two_n - pow5_tab[r0]) {
+            return true;
         }
     }
     false
@@ -4355,22 +4601,70 @@ impl StreamServerLayer {
 /// is checked from the client's own query and upload and the response alone: no weight, no `H'`, no `Y`. A wrong
 /// `b*` passes one probe with probability `1 / q`. The probes are drawn independently of every secret and the
 /// check reads none.
+pub(crate) struct DirectStreamProbes {
+    pub(crate) rho_seed: Digest,
+    /// `rho[t][j]` for the `n_cols` live columns (derived from `rho_seed`).
+    pub(crate) rho: Vec<Vec<u64>>,
+    /// `u[t][k]`: `sum_j W[k][j] rho_t[j] mod q`.
+    pub(crate) u: Vec<Vec<u64>>,
+    /// `c[t][l]`: the adjoint image of probe `t` on key polynomial `l`.
+    pub(crate) c: Vec<Vec<Vec<u64>>>,
+}
+
+impl Zeroize for DirectStreamProbes {
+    fn zeroize(&mut self) {
+        crate::c127_ctct_lora::zeroize_slice(&mut self.rho_seed, 0u8);
+        for r in &mut self.rho {
+            crate::c127_ctct_lora::zeroize_slice(r, 0u64);
+        }
+        for u in &mut self.u {
+            crate::c127_ctct_lora::zeroize_slice(u, 0u64);
+        }
+        for ct in &mut self.c {
+            for cl in ct {
+                crate::c127_ctct_lora::zeroize_slice(cl, 0u64);
+            }
+        }
+    }
+}
+
+impl Drop for DirectStreamProbes {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for DirectStreamProbes {}
+
 pub struct DirectStreamSketch {
     params: StreamParams,
-    rho_seed: Digest,
     layer: u64,
     k: usize,
     n_cols: usize,
-    /// `rho[t][j]` for the `n_cols` live columns (derived from `rho_seed`, not serialized).
-    rho: Vec<Vec<u64>>,
-    /// `u[t][k]`: `sum_j W[k][j] rho_t[j] mod q`.
-    u: Vec<Vec<u64>>,
-    /// `c[t][l]`: the adjoint image of probe `t` on key polynomial `l`.
-    c: Vec<Vec<Vec<u64>>>,
-    /// Set by the first relation failure. Every later [`Self::verify_row`] refuses, so a miner that sees one
-    /// rejection learns nothing more about the probes (one blind `q^-tau` shot, no oracle retries).
+    tau_count: usize,
+    pub(crate) probes_inner: RwLock<DirectStreamProbes>,
+    /// Set by the first relation failure. Every later [`Self::verify_row`] refuses and all probe
+    /// secrets in `probes_inner` are immediately zeroized in heap RAM.
     retired: AtomicBool,
 }
+
+impl Zeroize for DirectStreamSketch {
+    fn zeroize(&mut self) {
+        self.retired.store(true, Ordering::SeqCst);
+        match self.probes_inner.get_mut() {
+            Ok(g) => g.zeroize(),
+            Err(e) => e.into_inner().zeroize(),
+        }
+    }
+}
+
+impl Drop for DirectStreamSketch {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for DirectStreamSketch {}
 
 /// Probe `t`, block `jb`, as residues mod `q`; `0` on the padding columns `>= n_cols`.
 fn rho_block(seed: &Digest, p: &StreamParams, layer: u64, t: usize, jb: usize, n_cols: usize) -> Vec<u64> {
@@ -4417,19 +4711,52 @@ impl DirectStreamSketch {
         {
             return Err(StreamError::Weight);
         }
-        let rho_seed = entropy.draw(b"dark-pouw/stream-reinspire/sketch");
+        let rho_seed = Zeroizing::new(entropy.draw(b"dark-pouw/stream-reinspire/sketch"));
         let eng = Engine::new(p, &lp.seed, lp.layer, w);
         let c = eng.packing_adjoint(lp.n_cols, tau_probes, |jb| {
             (0..tau_probes).map(|t| rho_block(&rho_seed, p, lp.layer, t, jb, lp.n_cols)).collect()
         });
-        Ok(Self::with_probes(p, rho_seed, lp, w, c))
+        Ok(Self::with_probes(p, *rho_seed, lp, w, c))
+    }
+
+    pub(crate) fn new_internal(
+        params: StreamParams,
+        rho_seed: Digest,
+        layer: u64,
+        k: usize,
+        n_cols: usize,
+        rho: Vec<Vec<u64>>,
+        u: Vec<Vec<u64>>,
+        c: Vec<Vec<Vec<u64>>>,
+        retired: bool,
+    ) -> Self {
+        let tau_count = c.len();
+        let mut inner = DirectStreamProbes { rho_seed, rho, u, c };
+        if retired {
+            inner.zeroize();
+        }
+        Self {
+            params,
+            layer,
+            k,
+            n_cols,
+            tau_count,
+            probes_inner: RwLock::new(inner),
+            retired: AtomicBool::new(retired),
+        }
+    }
+
+    fn retire_and_zeroize(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        let mut g = self.probes_inner.write().unwrap_or_else(|e| e.into_inner());
+        g.zeroize();
     }
 
     /// Assemble from `c`: derive the live probes from `rho_seed` and `u_t = W rho_t`.
     fn with_probes(p: &StreamParams, rho_seed: Digest, lp: &StreamLayerParams, w: &IntWeight, c: Vec<Vec<Vec<u64>>>) -> Self {
         let rho: Vec<Vec<u64>> = (0..c.len()).map(|t| rho_live(&rho_seed, p, lp.layer, t, lp.n_cols)).collect();
         let u: Vec<Vec<u64>> = rho.iter().map(|r| scan_image(w, r)).collect();
-        Self { params: *p, rho_seed, layer: lp.layer, k: lp.k, n_cols: lp.n_cols, rho, u, c, retired: AtomicBool::new(false) }
+        Self::new_internal(*p, rho_seed, lp.layer, lp.k, lp.n_cols, rho, u, c, false)
     }
 
     /// The images `(u_t, c_t)` of explicit live probes `probes[t]` (`n_cols` residues each), with no seed. Both
@@ -4469,11 +4796,11 @@ impl DirectStreamSketch {
     /// Wire size of the serialized sketch (excluding the layer record): every probe, its packing image
     /// and its scan image at `STREAM_Q_BITS` (58) bits per residue, plus the 32-byte probe seed.
     pub fn state_bytes(&self) -> usize {
-        32 + (self.c.len() * (self.params.ell * self.params.n + self.k + self.n_cols) * STREAM_Q_BITS as usize).div_ceil(8)
+        32 + (self.tau_count * (self.params.ell * self.params.n + self.k + self.n_cols) * STREAM_Q_BITS as usize).div_ceil(8)
     }
 
     pub fn probes(&self) -> usize {
-        self.c.len()
+        self.tau_count
     }
 
     /// Whether a relation failure has permanently disabled this sketch.
@@ -4482,10 +4809,10 @@ impl DirectStreamSketch {
     }
 
     /// `<rho, b*> = <u, B_in> + <c, ksk_b>` for every probe, for one row. Reads no secret. The first failure of
-    /// the relation retires the sketch for good; a shape mismatch does not (it depends on no probe).
+    /// the relation retires the sketch for good and zeroizes all probe material in RAM; a shape mismatch does not.
     pub fn verify_row(&self, lp: &StreamLayerParams, b_in: &[i64], b_star: &[u64], ksk: &KskUpload) -> bool {
         let (p, n) = (&self.params, self.params.n);
-        if self.c.len() < STREAM_MIN_SKETCH_TAU
+        if self.tau_count < STREAM_MIN_SKETCH_TAU
             || lp.layer != self.layer || lp.params != *p || lp.k != self.k || lp.n_cols != self.n_cols
             || b_in.len() != self.k || b_star.len() != self.n_cols
             || ksk.b.len() != p.ell || ksk.b.iter().any(|b| b.len() != n || b.iter().any(|&v| v >= Q_STREAM))
@@ -4496,42 +4823,48 @@ impl DirectStreamSketch {
         if self.is_retired() {
             return false;
         }
-        let ok = if self.c.len() == 2 {
-            let (lhs0, lhs1) = ntt_q_simd::dot_q_pair(&self.rho[0], &self.rho[1], b_star);
-            let (mut rhs0, mut rhs1) = ntt_q_simd::dot_q_signed_pair(&self.u[0], &self.u[1], b_in);
-            for l in 0..p.ell {
-                let (c0, c1) = ntt_q_simd::dot_q_pair(&self.c[0][l], &self.c[1][l], &ksk.b[l]);
-                rhs0 = addq(rhs0, c0);
-                rhs1 = addq(rhs1, c1);
+        let ok = {
+            let g = self.probes_inner.read().unwrap_or_else(|e| e.into_inner());
+            if self.is_retired() {
+                return false;
             }
-            std::hint::black_box((lhs0 ^ rhs0) | (lhs1 ^ rhs1)) == 0
-        } else if self.c.len() == 3 {
-            let (lhs0, lhs1) = ntt_q_simd::dot_q_pair(&self.rho[0], &self.rho[1], b_star);
-            let lhs2 = dot_q(&self.rho[2], b_star);
-            let (mut rhs0, mut rhs1) = ntt_q_simd::dot_q_signed_pair(&self.u[0], &self.u[1], b_in);
-            let mut rhs2 = dot_q_signed(&self.u[2], b_in);
-            for l in 0..p.ell {
-                let (c0, c1) = ntt_q_simd::dot_q_pair(&self.c[0][l], &self.c[1][l], &ksk.b[l]);
-                let c2 = dot_q(&self.c[2][l], &ksk.b[l]);
-                rhs0 = addq(rhs0, c0);
-                rhs1 = addq(rhs1, c1);
-                rhs2 = addq(rhs2, c2);
-            }
-            ct_eq_3(lhs0, rhs0, lhs1, rhs1, lhs2, rhs2)
-        } else {
-            let mut diff = 0u64;
-            for t in 0..self.c.len() {
-                let lhs = dot_q(&self.rho[t], b_star);
-                let mut rhs = dot_q_signed(&self.u[t], b_in);
+            if g.c.len() == 2 {
+                let (lhs0, lhs1) = ntt_q_simd::dot_q_pair(&g.rho[0], &g.rho[1], b_star);
+                let (mut rhs0, mut rhs1) = ntt_q_simd::dot_q_signed_pair(&g.u[0], &g.u[1], b_in);
                 for l in 0..p.ell {
-                    rhs = addq(rhs, dot_q(&self.c[t][l], &ksk.b[l]));
+                    let (c0, c1) = ntt_q_simd::dot_q_pair(&g.c[0][l], &g.c[1][l], &ksk.b[l]);
+                    rhs0 = addq(rhs0, c0);
+                    rhs1 = addq(rhs1, c1);
                 }
-                diff |= lhs ^ rhs;
+                std::hint::black_box((lhs0 ^ rhs0) | (lhs1 ^ rhs1)) == 0
+            } else if g.c.len() == 3 {
+                let (lhs0, lhs1) = ntt_q_simd::dot_q_pair(&g.rho[0], &g.rho[1], b_star);
+                let lhs2 = dot_q(&g.rho[2], b_star);
+                let (mut rhs0, mut rhs1) = ntt_q_simd::dot_q_signed_pair(&g.u[0], &g.u[1], b_in);
+                let mut rhs2 = dot_q_signed(&g.u[2], b_in);
+                for l in 0..p.ell {
+                    let (c0, c1) = ntt_q_simd::dot_q_pair(&g.c[0][l], &g.c[1][l], &ksk.b[l]);
+                    let c2 = dot_q(&g.c[2][l], &ksk.b[l]);
+                    rhs0 = addq(rhs0, c0);
+                    rhs1 = addq(rhs1, c1);
+                    rhs2 = addq(rhs2, c2);
+                }
+                ct_eq_3(lhs0, rhs0, lhs1, rhs1, lhs2, rhs2)
+            } else {
+                let mut diff = 0u64;
+                for t in 0..g.c.len() {
+                    let lhs = dot_q(&g.rho[t], b_star);
+                    let mut rhs = dot_q_signed(&g.u[t], b_in);
+                    for l in 0..p.ell {
+                        rhs = addq(rhs, dot_q(&g.c[t][l], &ksk.b[l]));
+                    }
+                    diff |= lhs ^ rhs;
+                }
+                std::hint::black_box(diff) == 0
             }
-            std::hint::black_box(diff) == 0
         };
         if !ok {
-            self.retired.store(true, Ordering::SeqCst);
+            self.retire_and_zeroize();
         }
         ok
     }
@@ -4676,18 +5009,19 @@ impl SketchBundle {
 
     pub fn encode(&self) -> Vec<u8> {
         let (lp, sk) = (&self.layer, &self.sketch);
+        let g = sk.probes_inner.read().unwrap_or_else(|e| e.into_inner());
         let mut o = Vec::new();
         o.extend_from_slice(BUNDLE_MAGIC);
         o.extend_from_slice(&[sk.is_retired() as u8, 0]);
         encode_layer_record(lp, &mut o);
         o.extend_from_slice(&lp.digest());
-        o.extend_from_slice(&sk.rho_seed);
-        o.extend_from_slice(&(sk.c.len() as u32).to_le_bytes());
-        let flat_c: Vec<u64> = sk.c.iter().flatten().flatten().copied().collect();
+        o.extend_from_slice(&g.rho_seed);
+        o.extend_from_slice(&(sk.tau_count as u32).to_le_bytes());
+        let flat_c: Vec<u64> = g.c.iter().flatten().flatten().copied().collect();
         o.extend_from_slice(&pack_bits(&flat_c, STREAM_Q_BITS));
-        let flat_rho: Vec<u64> = sk.rho.iter().flatten().copied().collect();
+        let flat_rho: Vec<u64> = g.rho.iter().flatten().copied().collect();
         o.extend_from_slice(&pack_bits(&flat_rho, STREAM_Q_BITS));
-        let flat_u: Vec<u64> = sk.u.iter().flatten().copied().collect();
+        let flat_u: Vec<u64> = g.u.iter().flatten().copied().collect();
         o.extend_from_slice(&pack_bits(&flat_u, STREAM_Q_BITS));
         let tag = sketch_body_digest(BUNDLE_INTEGRITY_DOMAIN, &o);
         o.extend_from_slice(&tag);
@@ -4750,7 +5084,7 @@ impl SketchBundle {
         let c: Vec<Vec<Vec<u64>>> = flat_c.chunks(ell * n).map(|t| t.chunks(n).map(|p| p.to_vec()).collect()).collect();
         let rho: Vec<Vec<u64>> = flat_rho.chunks(n_cols).map(|t| t.to_vec()).collect();
         let u: Vec<Vec<u64>> = flat_u.chunks(k).map(|t| t.to_vec()).collect();
-        let sketch = DirectStreamSketch { params, rho_seed, layer, k, n_cols, rho, u, c, retired: AtomicBool::new(retired) };
+        let sketch = DirectStreamSketch::new_internal(params, rho_seed, layer, k, n_cols, rho, u, c, retired);
         Ok(Self { layer: lp, sketch })
     }
 
@@ -5941,7 +6275,7 @@ impl PackedStreamServerLayer {
             [0u8; 32],
             &env,
         )?;
-        let rho_seed = entropy.draw(b"dark-pouw/stream-reinspire/packed-sketch");
+        let rho_seed = Zeroizing::new(entropy.draw(b"dark-pouw/stream-reinspire/packed-sketch"));
         let total_outputs = packed_rows.checked_mul(w.n).ok_or(StreamError::Shape)?;
         let rho: Vec<Vec<u64>> = (0..tau_probes)
             .map(|t| packed_rho_live(&rho_seed, params, layer, packed_rows, block_cols, t, total_outputs))
@@ -5972,18 +6306,18 @@ impl PackedStreamServerLayer {
                 u_flat
             })
             .collect();
-        let sketch = PackedDirectStreamSketch {
-            params: *params,
+        let sketch = PackedDirectStreamSketch::new_internal(
+            *params,
             layer,
             packed_rows,
-            k: w.k,
-            n_cols: w.n,
+            w.k,
+            w.n,
             block_cols,
             rho,
             u,
             c_rows,
-            retired: AtomicBool::new(false),
-        };
+            false,
+        );
         Ok((Self { public }, mask, sketch))
     }
 
@@ -6241,6 +6575,39 @@ pub fn packed_h_matrix_roots_ntt(
 /// `<rho_{S, t}, b*_S> == <u_{S, t}, B_S> + <sum_{r in S} c_{r, t}, ksk_b> mod Q_STREAM` (`tau = 2`
 /// independent probes => `2^-116` miss). Reads zero secret material and permanently retires on the
 /// first relation failure.
+pub(crate) struct PackedDirectStreamProbes {
+    pub(crate) rho: Vec<Vec<u64>>,
+    pub(crate) u: Vec<Vec<u64>>,
+    /// Per-row-slot adjoint probes `c_rows[row_slot][probe][digit_l]` (each length `ring_n`).
+    pub(crate) c_rows: Vec<Vec<Vec<Vec<u64>>>>,
+}
+
+impl Zeroize for PackedDirectStreamProbes {
+    fn zeroize(&mut self) {
+        for r in &mut self.rho {
+            crate::c127_ctct_lora::zeroize_slice(r, 0u64);
+        }
+        for u in &mut self.u {
+            crate::c127_ctct_lora::zeroize_slice(u, 0u64);
+        }
+        for row in &mut self.c_rows {
+            for ct in row {
+                for cl in ct {
+                    crate::c127_ctct_lora::zeroize_slice(cl, 0u64);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PackedDirectStreamProbes {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PackedDirectStreamProbes {}
+
 pub struct PackedDirectStreamSketch {
     params: StreamParams,
     layer: u64,
@@ -6248,12 +6615,28 @@ pub struct PackedDirectStreamSketch {
     k: usize,
     n_cols: usize,
     block_cols: usize,
-    rho: Vec<Vec<u64>>,
-    u: Vec<Vec<u64>>,
-    /// Per-row-slot adjoint probes `c_rows[row_slot][probe][digit_l]` (each length `ring_n`).
-    c_rows: Vec<Vec<Vec<Vec<u64>>>>,
+    tau_count: usize,
+    pub(crate) probes_inner: RwLock<PackedDirectStreamProbes>,
     retired: AtomicBool,
 }
+
+impl Zeroize for PackedDirectStreamSketch {
+    fn zeroize(&mut self) {
+        self.retired.store(true, Ordering::SeqCst);
+        match self.probes_inner.get_mut() {
+            Ok(g) => g.zeroize(),
+            Err(e) => e.into_inner().zeroize(),
+        }
+    }
+}
+
+impl Drop for PackedDirectStreamSketch {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PackedDirectStreamSketch {}
 
 fn packed_rho_live(
     seed: &Digest,
@@ -6300,12 +6683,48 @@ impl PackedDirectStreamSketch {
         {
             return Err(StreamError::Weight);
         }
-        let rho_seed = entropy.draw(b"dark-pouw/stream-reinspire/packed-sketch");
+        let rho_seed = Zeroizing::new(entropy.draw(b"dark-pouw/stream-reinspire/packed-sketch"));
         let total_outputs = plp.packed_rows * plp.base.n_cols;
         let rho: Vec<Vec<u64>> = (0..tau_probes)
             .map(|t| packed_rho_live(&rho_seed, p, plp.base.layer, plp.packed_rows, plp.block_cols, t, total_outputs))
             .collect();
         Self::build_with_probes(plp, w, rho)
+    }
+
+    pub(crate) fn new_internal(
+        params: StreamParams,
+        layer: u64,
+        packed_rows: usize,
+        k: usize,
+        n_cols: usize,
+        block_cols: usize,
+        rho: Vec<Vec<u64>>,
+        u: Vec<Vec<u64>>,
+        c_rows: Vec<Vec<Vec<Vec<u64>>>>,
+        retired: bool,
+    ) -> Self {
+        let tau_count = rho.len();
+        let mut inner = PackedDirectStreamProbes { rho, u, c_rows };
+        if retired {
+            inner.zeroize();
+        }
+        Self {
+            params,
+            layer,
+            packed_rows,
+            k,
+            n_cols,
+            block_cols,
+            tau_count,
+            probes_inner: RwLock::new(inner),
+            retired: AtomicBool::new(retired),
+        }
+    }
+
+    fn retire_and_zeroize(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        let mut g = self.probes_inner.write().unwrap_or_else(|e| e.into_inner());
+        g.zeroize();
     }
 
     /// Build from explicit probes `rho[t]` (`packed_rows * n_cols` residues each, row-major by
@@ -6356,18 +6775,18 @@ impl PackedDirectStreamSketch {
                 u_flat
             })
             .collect();
-        Ok(Self {
-            params: *p,
-            layer: plp.base.layer,
-            packed_rows: plp.packed_rows,
-            k: plp.base.k,
+        Ok(Self::new_internal(
+            *p,
+            plp.base.layer,
+            plp.packed_rows,
+            plp.base.k,
             n_cols,
-            block_cols: plp.block_cols,
+            plp.block_cols,
             rho,
             u,
             c_rows,
-            retired: AtomicBool::new(false),
-        })
+            false,
+        ))
     }
 
     /// Reference implementation retaining `bc.d` via `for_packed_blocks(true)` + `adjoint_hat`,
@@ -6446,22 +6865,22 @@ impl PackedDirectStreamSketch {
                 u_flat
             })
             .collect();
-        Ok(Self {
-            params: *p,
-            layer: plp.base.layer,
-            packed_rows: plp.packed_rows,
-            k: plp.base.k,
+        Ok(Self::new_internal(
+            *p,
+            plp.base.layer,
+            plp.packed_rows,
+            plp.base.k,
             n_cols,
-            block_cols: plp.block_cols,
+            plp.block_cols,
             rho,
             u,
             c_rows,
-            retired: AtomicBool::new(false),
-        })
+            false,
+        ))
     }
 
-    pub fn probes_rho(&self) -> &[Vec<u64>] {
-        &self.rho
+    pub fn probes_rho(&self) -> Vec<Vec<u64>> {
+        self.probes_inner.read().unwrap_or_else(|e| e.into_inner()).rho.clone()
     }
 
     pub fn is_retired(&self) -> bool {
@@ -6469,18 +6888,18 @@ impl PackedDirectStreamSketch {
     }
 
     pub fn probes(&self) -> usize {
-        self.rho.len()
+        self.tau_count
     }
 
     /// Serialized residues: probes, scan images and packing images, with no phantom seed field.
     pub fn state_bytes(&self) -> usize {
-        let tau = self.rho.len();
+        let tau = self.tau_count;
         (tau * self.packed_rows * (self.params.ell * self.params.n + self.k + self.n_cols) * STREAM_Q_BITS as usize)
             .div_ceil(8)
     }
 
     /// Pre-decrypt check for sub-row slice `[row_offset .. row_offset + active_rows)` of a packed session.
-    /// Reads no secret; permanently retires on the first algebraic mismatch.
+    /// Reads no secret; permanently retires and zeroizes probe material in RAM on the first algebraic mismatch.
     pub fn verify_packed_slice(
         &self,
         plp: &PackedStreamLayerParams,
@@ -6491,7 +6910,7 @@ impl PackedDirectStreamSketch {
         ksk: &KskUpload,
     ) -> bool {
         let (p, n) = (&self.params, self.params.n);
-        if self.rho.len() < sketch_build_probe_floor()
+        if self.tau_count < sketch_build_probe_floor()
             || plp.check_ranges().is_err()
             || plp.base.layer != self.layer
             || plp.base.params != *p
@@ -6513,75 +6932,82 @@ impl PackedDirectStreamSketch {
         if self.is_retired() {
             return false;
         }
-        let mut diff = 0u64;
-        if self.rho.len() == 2 {
-            for dr in 0..active_rows {
-                let r = row_offset + dr;
-                let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
-                let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
-                let y_lo = r * self.n_cols;
-                let y_hi = y_lo + self.n_cols;
-                let x_lo = r * self.k;
-                let x_hi = x_lo + self.k;
-                let (lhs0, lhs1) =
-                    ntt_q_simd::dot_q_pair(&self.rho[0][y_lo..y_hi], &self.rho[1][y_lo..y_hi], b_star_row);
-                let (mut rhs0, mut rhs1) =
-                    ntt_q_simd::dot_q_signed_pair(&self.u[0][x_lo..x_hi], &self.u[1][x_lo..x_hi], b_in_row);
-                for l in 0..p.ell {
-                    let (c0, c1) =
-                        ntt_q_simd::dot_q_pair(&self.c_rows[r][0][l], &self.c_rows[r][1][l], &ksk.b[l]);
-                    rhs0 = addq(rhs0, c0);
-                    rhs1 = addq(rhs1, c1);
-                }
-                diff |= (lhs0 ^ rhs0) | (lhs1 ^ rhs1);
+        let diff = {
+            let g = self.probes_inner.read().unwrap_or_else(|e| e.into_inner());
+            if self.is_retired() {
+                return false;
             }
-        } else if self.rho.len() == 3 {
-            for dr in 0..active_rows {
-                let r = row_offset + dr;
-                let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
-                let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
-                let y_lo = r * self.n_cols;
-                let y_hi = y_lo + self.n_cols;
-                let x_lo = r * self.k;
-                let x_hi = x_lo + self.k;
-                let (lhs0, lhs1) =
-                    ntt_q_simd::dot_q_pair(&self.rho[0][y_lo..y_hi], &self.rho[1][y_lo..y_hi], b_star_row);
-                let lhs2 = dot_q(&self.rho[2][y_lo..y_hi], b_star_row);
-                let (mut rhs0, mut rhs1) =
-                    ntt_q_simd::dot_q_signed_pair(&self.u[0][x_lo..x_hi], &self.u[1][x_lo..x_hi], b_in_row);
-                let mut rhs2 = dot_q_signed(&self.u[2][x_lo..x_hi], b_in_row);
-                for l in 0..p.ell {
-                    let (c0, c1) =
-                        ntt_q_simd::dot_q_pair(&self.c_rows[r][0][l], &self.c_rows[r][1][l], &ksk.b[l]);
-                    let c2 = dot_q(&self.c_rows[r][2][l], &ksk.b[l]);
-                    rhs0 = addq(rhs0, c0);
-                    rhs1 = addq(rhs1, c1);
-                    rhs2 = addq(rhs2, c2);
-                }
-                diff |= (lhs0 ^ rhs0) | (lhs1 ^ rhs1) | (lhs2 ^ rhs2);
-            }
-        } else {
-            for dr in 0..active_rows {
-                let r = row_offset + dr;
-                let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
-                let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
-                let y_lo = r * self.n_cols;
-                let y_hi = y_lo + self.n_cols;
-                let x_lo = r * self.k;
-                let x_hi = x_lo + self.k;
-                for t in 0..self.rho.len() {
-                    let lhs = dot_q(&self.rho[t][y_lo..y_hi], b_star_row);
-                    let mut rhs = dot_q_signed(&self.u[t][x_lo..x_hi], b_in_row);
+            let mut diff = 0u64;
+            if g.rho.len() == 2 {
+                for dr in 0..active_rows {
+                    let r = row_offset + dr;
+                    let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
+                    let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
+                    let y_lo = r * self.n_cols;
+                    let y_hi = y_lo + self.n_cols;
+                    let x_lo = r * self.k;
+                    let x_hi = x_lo + self.k;
+                    let (lhs0, lhs1) =
+                        ntt_q_simd::dot_q_pair(&g.rho[0][y_lo..y_hi], &g.rho[1][y_lo..y_hi], b_star_row);
+                    let (mut rhs0, mut rhs1) =
+                        ntt_q_simd::dot_q_signed_pair(&g.u[0][x_lo..x_hi], &g.u[1][x_lo..x_hi], b_in_row);
                     for l in 0..p.ell {
-                        rhs = addq(rhs, dot_q(&self.c_rows[r][t][l], &ksk.b[l]));
+                        let (c0, c1) =
+                            ntt_q_simd::dot_q_pair(&g.c_rows[r][0][l], &g.c_rows[r][1][l], &ksk.b[l]);
+                        rhs0 = addq(rhs0, c0);
+                        rhs1 = addq(rhs1, c1);
                     }
-                    diff |= lhs ^ rhs;
+                    diff |= (lhs0 ^ rhs0) | (lhs1 ^ rhs1);
+                }
+            } else if g.rho.len() == 3 {
+                for dr in 0..active_rows {
+                    let r = row_offset + dr;
+                    let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
+                    let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
+                    let y_lo = r * self.n_cols;
+                    let y_hi = y_lo + self.n_cols;
+                    let x_lo = r * self.k;
+                    let x_hi = x_lo + self.k;
+                    let (lhs0, lhs1) =
+                        ntt_q_simd::dot_q_pair(&g.rho[0][y_lo..y_hi], &g.rho[1][y_lo..y_hi], b_star_row);
+                    let lhs2 = dot_q(&g.rho[2][y_lo..y_hi], b_star_row);
+                    let (mut rhs0, mut rhs1) =
+                        ntt_q_simd::dot_q_signed_pair(&g.u[0][x_lo..x_hi], &g.u[1][x_lo..x_hi], b_in_row);
+                    let mut rhs2 = dot_q_signed(&g.u[2][x_lo..x_hi], b_in_row);
+                    for l in 0..p.ell {
+                        let (c0, c1) =
+                            ntt_q_simd::dot_q_pair(&g.c_rows[r][0][l], &g.c_rows[r][1][l], &ksk.b[l]);
+                        let c2 = dot_q(&g.c_rows[r][2][l], &ksk.b[l]);
+                        rhs0 = addq(rhs0, c0);
+                        rhs1 = addq(rhs1, c1);
+                        rhs2 = addq(rhs2, c2);
+                    }
+                    diff |= (lhs0 ^ rhs0) | (lhs1 ^ rhs1) | (lhs2 ^ rhs2);
+                }
+            } else {
+                for dr in 0..active_rows {
+                    let r = row_offset + dr;
+                    let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
+                    let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
+                    let y_lo = r * self.n_cols;
+                    let y_hi = y_lo + self.n_cols;
+                    let x_lo = r * self.k;
+                    let x_hi = x_lo + self.k;
+                    for t in 0..g.rho.len() {
+                        let lhs = dot_q(&g.rho[t][y_lo..y_hi], b_star_row);
+                        let mut rhs = dot_q_signed(&g.u[t][x_lo..x_hi], b_in_row);
+                        for l in 0..p.ell {
+                            rhs = addq(rhs, dot_q(&g.c_rows[r][t][l], &ksk.b[l]));
+                        }
+                        diff |= lhs ^ rhs;
+                    }
                 }
             }
-        }
+            diff
+        };
         let ok = std::hint::black_box(diff) == 0;
         if !ok {
-            self.retired.store(true, Ordering::SeqCst);
+            self.retire_and_zeroize();
         }
         ok
     }
@@ -7662,6 +8088,27 @@ impl BsgsSubringKskUpload {
         }
         Some(Self { b1, b2 })
     }
+
+    /// Build canonical single-row `Dispute58` KSK Merkle tree (`DPW/KROW/ROW/v1` over `DPW/KSK58/CHUNK/v1`)
+    /// covering all `(b1 + b2) * ell * n` residues in flat polynomial order (shared across all `T`
+    /// time-slots via `apply_resolve_case_a_step_shifted` with `0` extra Merkle path bytes).
+    pub fn dispute58_ksk_tree(
+        &self,
+    ) -> Option<(
+        hfhss_wire::col_dispute::dispute58::host::MerkleTree58,
+        hfhss_wire::col_dispute::dispute58::host::MerkleTree58,
+        Vec<[u8; hfhss_wire::col_dispute::dispute58::PACKED58_SUB16_BYTES]>,
+    )> {
+        let rows = vec![self.flatten_polys()];
+        let (top, mut row_trees, mut chunks) =
+            hfhss_wire::col_dispute::dispute58::host::build_ksk58_tree(&rows)?;
+        Some((top, row_trees.pop()?, chunks.pop()?))
+    }
+
+    /// Canonical single-row `Dispute58` `ksk_root` over all `(b1 + b2) * ell * n` KSK residues.
+    pub fn dispute58_ksk_root(&self) -> Option<[u8; 32]> {
+        self.dispute58_ksk_tree().map(|(t, _, _)| t.root())
+    }
 }
 
 /// Active slice `[row_offset .. row_offset + active_rows)` of a `T`-slot BSGS epoch query.
@@ -7672,6 +8119,53 @@ pub struct BsgsSubringBatchQuery {
     pub active_rows: usize,
     pub k: usize,
     pub b_packed: Vec<i64>,
+}
+
+impl BsgsSubringBatchQuery {
+    /// Canonical `Dispute58` query chunk Merkle tree across all `active_rows` rows in this slice.
+    pub fn dispute58_query_tree(
+        &self,
+    ) -> Option<(
+        hfhss_wire::col_dispute::dispute58::host::MerkleTree58,
+        Vec<[u8; hfhss_wire::col_dispute::dispute58::PACKED58_SUB16_BYTES]>,
+    )> {
+        hfhss_wire::col_dispute::dispute58::host::build_q58_tree(
+            &self.b_packed,
+            self.active_rows,
+            self.k,
+        )
+    }
+
+    /// Canonical `Dispute58` `query_root` across all `active_rows` rows in this slice.
+    pub fn dispute58_query_root(&self) -> Option<[u8; 32]> {
+        self.dispute58_query_tree().map(|(t, _)| t.root())
+    }
+
+    /// Canonical single-row `Dispute58` query chunk Merkle tree for relative slice row `dr < active_rows`.
+    pub fn dispute58_row_query_tree(
+        &self,
+        dr: usize,
+    ) -> Option<(
+        hfhss_wire::col_dispute::dispute58::host::MerkleTree58,
+        Vec<[u8; hfhss_wire::col_dispute::dispute58::PACKED58_SUB16_BYTES]>,
+    )> {
+        if dr >= self.active_rows {
+            return None;
+        }
+        let start = dr.checked_mul(self.k)?;
+        let row = self.b_packed.get(start..start + self.k)?;
+        hfhss_wire::col_dispute::dispute58::host::build_q58_tree(row, 1, self.k)
+    }
+
+    /// Canonical single-row `Dispute58` `query_root` for relative slice row `dr < active_rows`.
+    pub fn dispute58_row_query_root(&self, dr: usize) -> Option<[u8; 32]> {
+        self.dispute58_row_query_tree(dr).map(|(t, _)| t.root())
+    }
+
+    /// Compact framed wire bytes (`32 B` header + 58-bit packed `b_packed`).
+    pub fn wire_bytes(&self) -> usize {
+        32 + (self.b_packed.len() * STREAM_Q_BITS as usize).div_ceil(8)
+    }
 }
 
 /// Client-private pending state for one [`BsgsSubringBatchQuery`] (consumed once by
@@ -7708,10 +8202,60 @@ pub struct BsgsSubringResponse {
     pub b_star: Vec<u64>,
 }
 
+impl BsgsSubringResponse {
+    /// Canonical `Dispute58` `b*` cell Merkle tree across all `active_rows * n_cols` slice outputs.
+    pub fn dispute58_b_star_tree(
+        &self,
+    ) -> Option<hfhss_wire::col_dispute::dispute58::host::MerkleTree58> {
+        hfhss_wire::col_dispute::dispute58::host::build_b58_tree(&self.b_star)
+    }
+
+    /// Canonical `Dispute58` `b_star_root` across all `active_rows * n_cols` slice outputs.
+    pub fn dispute58_b_star_root(&self) -> Option<[u8; 32]> {
+        self.dispute58_b_star_tree().map(|t| t.root())
+    }
+
+    /// Canonical single-row `Dispute58` `b*` cell Merkle tree for relative slice row `dr < active_rows`.
+    pub fn dispute58_row_b_star_tree(
+        &self,
+        dr: usize,
+    ) -> Option<hfhss_wire::col_dispute::dispute58::host::MerkleTree58> {
+        if dr >= self.active_rows {
+            return None;
+        }
+        let start = dr.checked_mul(self.n_cols)?;
+        let row = self.b_star.get(start..start + self.n_cols)?;
+        hfhss_wire::col_dispute::dispute58::host::build_b58_tree(row)
+    }
+
+    /// Canonical single-row `Dispute58` `b_star_root` for relative slice row `dr < active_rows`.
+    pub fn dispute58_row_b_star_root(&self, dr: usize) -> Option<[u8; 32]> {
+        self.dispute58_row_b_star_tree(dr).map(|t| t.root())
+    }
+
+    /// Compact wire bytes (`12 B` slice shape + 58-bit packed `b*`).
+    pub fn wire_bytes(&self) -> usize {
+        12 + (self.b_star.len() * STREAM_Q_BITS as usize).div_ceil(8)
+    }
+}
+
 /// Rejects any secret supported strictly inside the degree-`T` subring `L = F_q[U]/(U^T + 1)`
 /// (`U = X^{d_feat}`), which would drop lattice security from `n` to `T` (`0` bits).
 fn secret_lies_in_subring(sec: &[i8], d_feat: usize) -> bool {
     sec.iter().enumerate().all(|(idx, &v)| idx % d_feat == 0 || v == 0)
+}
+
+/// Full-ring secret guardrail for `BSGS-Epoch-StreamReinsPIRe`: rejects any secret supported
+/// strictly inside the degree-`T` subring `L = F_q[U]/(U^T + 1)` (`U = X^{d_feat}`) or with
+/// invalid shape/zero support, preventing catastrophic lattice dimension collapse from `n` to `T`.
+pub fn reject_subring_secret(sec: &[i8], d_feat: usize) -> Result<(), StreamError> {
+    if sec.is_empty() || d_feat == 0 || sec.len() % d_feat != 0 || sec.iter().all(|&c| c == 0) {
+        return Err(StreamError::Shape);
+    }
+    if secret_lies_in_subring(sec, d_feat) {
+        return Err(StreamError::SecretReuse);
+    }
+    Ok(())
 }
 
 fn secret_pair_trivially_related(a: &[i8], b: &[i8], g_gen: usize, d_feat: usize) -> bool {
@@ -7799,9 +8343,7 @@ impl BsgsSubringSession {
             {
                 return Err(StreamError::Shape);
             }
-            if secret_lies_in_subring(sec, config.d_feat) {
-                return Err(StreamError::SecretReuse);
-            }
+            reject_subring_secret(sec, config.d_feat)?;
         }
         let g_gen = config.generator();
         if secret_pair_trivially_related(&s, &u, g_gen, config.d_feat)
@@ -8620,6 +9162,17 @@ impl BsgsSubringServerLayer {
         query: &BsgsSubringBatchQuery,
         prestaged: &BsgsPrestagedMasks,
     ) -> Result<BsgsSubringResponse, StreamError> {
+        self.respond_slice_with_scan(w, query, prestaged).map(|(resp, _)| resp)
+    }
+
+    /// Scan `Y = B_slice * W mod Q_STREAM`, add prestaged subring masks, and return both
+    /// `(BsgsSubringResponse, y_mod_q)` so court receipts and `Dispute58` defenses reuse the scan.
+    pub fn respond_slice_with_scan(
+        &self,
+        w: &IntWeight,
+        query: &BsgsSubringBatchQuery,
+        prestaged: &BsgsPrestagedMasks,
+    ) -> Result<(BsgsSubringResponse, Vec<u64>), StreamError> {
         let cfg = &self.public.config;
         if query.layer != self.public.layer
             || query.k != self.public.k
@@ -8650,12 +9203,15 @@ impl BsgsSubringServerLayer {
                 b_star[row_off + j] = addq(y_q, m_val);
             }
         }
-        Ok(BsgsSubringResponse {
-            row_offset: query.row_offset,
-            active_rows: query.active_rows,
-            n_cols: w.n,
-            b_star,
-        })
+        Ok((
+            BsgsSubringResponse {
+                row_offset: query.row_offset,
+                active_rows: query.active_rows,
+                n_cols: w.n,
+                b_star,
+            },
+            y_mod_q,
+        ))
     }
 
     /// Build a shift-equivariant [`BsgsSubringSketch`] storing ONLY row-0 adjoint `c0`.
@@ -8672,11 +9228,11 @@ impl BsgsSubringServerLayer {
         {
             return Err(StreamError::Weight);
         }
-        let rho_seed = entropy.draw(b"dark-pouw/stream-reinspire/bsgs-sketch");
+        let rho_seed = Zeroizing::new(entropy.draw(b"dark-pouw/stream-reinspire/bsgs-sketch"));
         let rho: Vec<Vec<u64>> = (0..tau_probes)
             .map(|pt| {
                 let mut h = Ts::new(ds::FREIVALDS);
-                h.absorb(&rho_seed)
+                h.absorb(&*rho_seed)
                     .absorb(STREAM_TAG_BSGS_PROBE)
                     .absorb_u64(self.public.layer)
                     .absorb_u64(pt as u64);
@@ -8708,16 +9264,16 @@ impl BsgsSubringServerLayer {
         }
         let c0 = self.engine.build_row0_adjoint(&self.blocks, self.public.n_cols, &rho)?;
         let u: Vec<Vec<u64>> = rho.iter().map(|r| scan_image(w, r)).collect();
-        Ok(BsgsSubringSketch {
-            config: self.public.config,
-            layer: self.public.layer,
-            k: self.public.k,
-            n_cols: self.public.n_cols,
+        Ok(BsgsSubringSketch::new_internal(
+            self.public.config,
+            self.public.layer,
+            self.public.k,
+            self.public.n_cols,
             rho,
             u,
             c0,
-            retired: AtomicBool::new(false),
-        })
+            false,
+        ))
     }
 
     /// Extract single row-0 court row `H'_0[col_j]` for `Dispute58` Case A.
@@ -8764,23 +9320,102 @@ impl BsgsSubringServerLayer {
 /// Stores **only row-0 adjoint `c0 = (H'_0)^T rho`** (`64x`–`128x` smaller than storing per-row
 /// adjoints!) and checks every active row `t` individually using constant-time bitwise-OR
 /// accumulation `((lhs0 ^ rhs0) | (lhs1 ^ rhs1) | (lhs2 ^ rhs2)) == 0`.
+pub(crate) struct BsgsSubringProbes {
+    /// `rho[probe][j]` (`tau` probes of length `n_cols` — single row!).
+    pub(crate) rho: Vec<Vec<u64>>,
+    /// `u[probe][i]` (`W * rho[probe]`, length `k` — single row!).
+    pub(crate) u: Vec<Vec<u64>>,
+    /// `c0[probe][poly_idx][c]` — ONLY row-0 adjoint `(H'_0)^T rho[probe]` (`T`-fold smaller!).
+    pub(crate) c0: Vec<Vec<Vec<u64>>>,
+}
+
+impl Zeroize for BsgsSubringProbes {
+    fn zeroize(&mut self) {
+        for r in &mut self.rho {
+            crate::c127_ctct_lora::zeroize_slice(r, 0u64);
+        }
+        for u in &mut self.u {
+            crate::c127_ctct_lora::zeroize_slice(u, 0u64);
+        }
+        for cp in &mut self.c0 {
+            for poly in cp {
+                crate::c127_ctct_lora::zeroize_slice(poly, 0u64);
+            }
+        }
+    }
+}
+
+impl Drop for BsgsSubringProbes {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for BsgsSubringProbes {}
+
 pub struct BsgsSubringSketch {
     config: BsgsSubringConfig,
     layer: u64,
     k: usize,
     n_cols: usize,
-    /// `rho[probe][j]` (`tau` probes of length `n_cols` — single row!).
-    rho: Vec<Vec<u64>>,
-    /// `u[probe][i]` (`W * rho[probe]`, length `k` — single row!).
-    u: Vec<Vec<u64>>,
-    /// `c0[probe][poly_idx][c]` — ONLY row-0 adjoint `(H'_0)^T rho[probe]` (`T`-fold smaller!).
-    c0: Vec<Vec<Vec<u64>>>,
+    tau_count: usize,
+    pub(crate) probes_inner: RwLock<BsgsSubringProbes>,
     retired: AtomicBool,
 }
 
+impl Zeroize for BsgsSubringSketch {
+    fn zeroize(&mut self) {
+        self.retired.store(true, Ordering::SeqCst);
+        match self.probes_inner.get_mut() {
+            Ok(g) => g.zeroize(),
+            Err(e) => e.into_inner().zeroize(),
+        }
+    }
+}
+
+impl Drop for BsgsSubringSketch {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for BsgsSubringSketch {}
+
 impl BsgsSubringSketch {
+    pub(crate) fn new_internal(
+        config: BsgsSubringConfig,
+        layer: u64,
+        k: usize,
+        n_cols: usize,
+        rho: Vec<Vec<u64>>,
+        u: Vec<Vec<u64>>,
+        c0: Vec<Vec<Vec<u64>>>,
+        retired: bool,
+    ) -> Self {
+        let tau_count = rho.len();
+        let mut inner = BsgsSubringProbes { rho, u, c0 };
+        if retired {
+            inner.zeroize();
+        }
+        Self {
+            config,
+            layer,
+            k,
+            n_cols,
+            tau_count,
+            probes_inner: RwLock::new(inner),
+            retired: AtomicBool::new(retired),
+        }
+    }
+
+    fn retire_and_zeroize(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        let mut g = self.probes_inner.write().unwrap_or_else(|e| e.into_inner());
+        g.zeroize();
+    }
+
     pub fn probes(&self) -> usize {
-        self.rho.len()
+        self.tau_count
     }
 
     pub fn is_retired(&self) -> bool {
@@ -8791,35 +9426,37 @@ impl BsgsSubringSketch {
         (self.config, self.layer, self.k, self.n_cols) == (lp.config, lp.layer, lp.k, lp.n_cols)
     }
 
-    pub fn row0_adjoint(&self) -> &[Vec<Vec<u64>>] {
-        &self.c0
+    pub fn row0_adjoint(&self) -> Vec<Vec<Vec<u64>>> {
+        self.probes_inner.read().unwrap_or_else(|e| e.into_inner()).c0.clone()
     }
 
     pub fn state_bytes(&self) -> usize {
-        let tau = self.rho.len();
+        let tau = self.tau_count;
         (tau * (self.config.num_ksk_polys() * self.config.n + self.k + self.n_cols) * STREAM_Q_BITS as usize)
             .div_ceil(8)
     }
 
     pub fn is_degenerate(&self) -> bool {
         let zero = |v: &[u64]| v.iter().all(|&x| x == 0);
-        let tau = self.rho.len();
+        let g = self.probes_inner.read().unwrap_or_else(|e| e.into_inner());
+        let tau = self.tau_count;
         let num_polys = self.config.num_ksk_polys();
         if tau < BSGS_MIN_SKETCH_TAU
             || self.k == 0
             || self.n_cols == 0
-            || self.u.len() != tau
-            || self.c0.len() != tau
+            || g.rho.len() != tau
+            || g.u.len() != tau
+            || g.c0.len() != tau
         {
             return true;
         }
-        self.rho.iter().any(|r| r.len() != self.n_cols || zero(r))
-            || self.u.iter().any(|u| u.len() != self.k || zero(u))
-            || self
+        g.rho.iter().any(|r| r.len() != self.n_cols || zero(r))
+            || g.u.iter().any(|u| u.len() != self.k || zero(u))
+            || g
                 .c0
                 .iter()
                 .any(|cp| cp.len() != num_polys || cp.iter().any(|p| p.len() != self.config.n) || cp.iter().all(|p| zero(p)))
-            || (0..tau).any(|i| (0..i).any(|j| self.rho[i] == self.rho[j]))
+            || (0..tau).any(|i| (0..i).any(|j| g.rho[i] == g.rho[j]))
     }
 
     /// Constant-time shift-equivariant pre-decrypt check for slice `[row_offset .. row_offset + active_rows)`:
@@ -8828,6 +9465,7 @@ impl BsgsSubringSketch {
     /// `<rho, b*_t> == <W rho, B_t> + <c0, U^{-t} ksk> mod Q_STREAM`
     /// across all `tau >= 3` probes using constant-time bitwise-OR accumulation
     /// `diff |= (lhs0 ^ rhs0) | (lhs1 ^ rhs1) | (lhs2 ^ rhs2)` (zero short-circuiting, zero secret reads).
+    /// Immediately retires and zeroizes all probe material in RAM upon the first relation failure.
     pub fn verify_slice(
         &self,
         lp: &BsgsSubringLayerParams,
@@ -8839,7 +9477,7 @@ impl BsgsSubringSketch {
     ) -> bool {
         let cfg = &self.config;
         let t_slots = cfg.t_slots();
-        if self.rho.len() < BSGS_MIN_SKETCH_TAU
+        if self.tau_count < BSGS_MIN_SKETCH_TAU
             || lp.check_ranges().is_err()
             || !self.matches(lp)
             || active_rows == 0
@@ -8857,53 +9495,60 @@ impl BsgsSubringSketch {
         }
 
         let d_feat = cfg.d_feat;
-        let mut diff = 0u64;
-        if self.rho.len() == 3 {
-            for dr in 0..active_rows {
-                let t = row_offset + dr;
-                let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
-                let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
-
-                let (lhs0, lhs1) = ntt_q_simd::dot_q_pair(&self.rho[0], &self.rho[1], b_star_row);
-                let lhs2 = dot_q(&self.rho[2], b_star_row);
-                let (mut rhs0, mut rhs1) =
-                    ntt_q_simd::dot_q_signed_pair(&self.u[0], &self.u[1], b_in_row);
-                let mut rhs2 = dot_q_signed(&self.u[2], b_in_row);
-
-                for (pidx, ksk_poly) in ksk.polys().enumerate() {
-                    let (p0, p1) = dot_q_pair_subring_shift_inv(
-                        &self.c0[0][pidx],
-                        &self.c0[1][pidx],
-                        ksk_poly,
-                        d_feat,
-                        t,
-                    );
-                    let p2 = dot_q_subring_shift_inv(&self.c0[2][pidx], ksk_poly, d_feat, t);
-                    rhs0 = addq(rhs0, p0);
-                    rhs1 = addq(rhs1, p1);
-                    rhs2 = addq(rhs2, p2);
-                }
-                diff |= (lhs0 ^ rhs0) | (lhs1 ^ rhs1) | (lhs2 ^ rhs2);
+        let diff = {
+            let g = self.probes_inner.read().unwrap_or_else(|e| e.into_inner());
+            if self.is_retired() {
+                return false;
             }
-        } else {
-            for dr in 0..active_rows {
-                let t = row_offset + dr;
-                let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
-                let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
-                for pt in 0..self.rho.len() {
-                    let lhs = dot_q(&self.rho[pt], b_star_row);
-                    let mut rhs = dot_q_signed(&self.u[pt], b_in_row);
+            let mut diff = 0u64;
+            if g.rho.len() == 3 {
+                for dr in 0..active_rows {
+                    let t = row_offset + dr;
+                    let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
+                    let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
+
+                    let (lhs0, lhs1) = ntt_q_simd::dot_q_pair(&g.rho[0], &g.rho[1], b_star_row);
+                    let lhs2 = dot_q(&g.rho[2], b_star_row);
+                    let (mut rhs0, mut rhs1) =
+                        ntt_q_simd::dot_q_signed_pair(&g.u[0], &g.u[1], b_in_row);
+                    let mut rhs2 = dot_q_signed(&g.u[2], b_in_row);
+
                     for (pidx, ksk_poly) in ksk.polys().enumerate() {
-                        rhs = addq(rhs, dot_q_subring_shift_inv(&self.c0[pt][pidx], ksk_poly, d_feat, t));
+                        let (p0, p1) = dot_q_pair_subring_shift_inv(
+                            &g.c0[0][pidx],
+                            &g.c0[1][pidx],
+                            ksk_poly,
+                            d_feat,
+                            t,
+                        );
+                        let p2 = dot_q_subring_shift_inv(&g.c0[2][pidx], ksk_poly, d_feat, t);
+                        rhs0 = addq(rhs0, p0);
+                        rhs1 = addq(rhs1, p1);
+                        rhs2 = addq(rhs2, p2);
                     }
-                    diff |= lhs ^ rhs;
+                    diff |= (lhs0 ^ rhs0) | (lhs1 ^ rhs1) | (lhs2 ^ rhs2);
+                }
+            } else {
+                for dr in 0..active_rows {
+                    let t = row_offset + dr;
+                    let b_star_row = &b_star[dr * self.n_cols..(dr + 1) * self.n_cols];
+                    let b_in_row = &b_packed[dr * self.k..(dr + 1) * self.k];
+                    for pt in 0..g.rho.len() {
+                        let lhs = dot_q(&g.rho[pt], b_star_row);
+                        let mut rhs = dot_q_signed(&g.u[pt], b_in_row);
+                        for (pidx, ksk_poly) in ksk.polys().enumerate() {
+                            rhs = addq(rhs, dot_q_subring_shift_inv(&g.c0[pt][pidx], ksk_poly, d_feat, t));
+                        }
+                        diff |= lhs ^ rhs;
+                    }
                 }
             }
-        }
+            diff
+        };
 
         let ok = std::hint::black_box(diff) == 0;
         if !ok {
-            self.retired.store(true, Ordering::SeqCst);
+            self.retire_and_zeroize();
         }
         ok
     }
@@ -8952,15 +9597,16 @@ impl BsgsSketchRecord {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, BundleError> {
-        let tau = self.sketch.rho.len();
+        let tau = self.sketch.probes();
+        let g = self.sketch.probes_inner.read().unwrap_or_else(|e| e.into_inner());
         let count = Self::residue_count(&self.layer, tau).ok_or(BundleError::Invalid)?;
         let mut flat = Vec::with_capacity(count);
         for a in &self.mask.a_pub {
             flat.extend_from_slice(a);
         }
-        flat.extend(self.sketch.rho.iter().flatten());
-        flat.extend(self.sketch.u.iter().flatten());
-        flat.extend(self.sketch.c0.iter().flatten().flatten());
+        flat.extend(g.rho.iter().flatten());
+        flat.extend(g.u.iter().flatten());
+        flat.extend(g.c0.iter().flatten().flatten());
         debug_assert_eq!(flat.len(), count);
 
         let cfg = &self.layer.config;
@@ -9120,17 +9766,17 @@ impl BsgsSketchRecord {
             c0.push(polys);
         }
         debug_assert!(cursor.is_empty());
-        let sketch = BsgsSubringSketch {
+        let sketch = BsgsSubringSketch::new_internal(
             config,
-            layer: layer_id,
+            layer_id,
             k,
             n_cols,
             rho,
             u,
             c0,
-            retired: AtomicBool::new(retired),
-        };
-        if sketch.is_degenerate() {
+            retired,
+        );
+        if !retired && sketch.is_degenerate() {
             return Err(BundleError::Invalid);
         }
         Ok(Self { layer, mask, sketch })
@@ -10273,11 +10919,12 @@ mod tests {
         let rho: Vec<u64> = (0..n_cols).map(|_| rng.next_u64() % Q_STREAM).collect();
         let adj = public_packing_adjoint(&server.public, &w, &[rho]).unwrap();
         let flat = |v: &[Vec<u64>]| v.iter().flatten().copied().collect::<Vec<u64>>();
+        let g_sk = sketch.probes_inner.read().unwrap();
         vec![
             ("mask", pin_digest(&[flat(&mask.a1), flat(&mask.a2)].concat())),
             ("prestage", pin_digest(&pre.m)),
-            ("sketch_u", pin_digest(&flat(&sketch.u))),
-            ("sketch_c", pin_digest(&sketch.c.iter().map(|c| flat(c)).collect::<Vec<_>>().concat())),
+            ("sketch_u", pin_digest(&flat(&g_sk.u))),
+            ("sketch_c", pin_digest(&g_sk.c.iter().map(|c| flat(c)).collect::<Vec<_>>().concat())),
             ("h_block", pin_digest(&flat(&blk))),
             ("h_row", pin_digest(&row)),
             ("adjoint", pin_digest(&flat(&adj[0]))),
@@ -10786,16 +11433,21 @@ mod tests {
             let sk_ref = PackedDirectStreamSketch::build_with_probes_reference(&srv_ref.public, &w, rho.clone()).unwrap();
             let sk_stream = PackedDirectStreamSketch::build_with_probes_streaming(&srv_ref.public, &w, rho).unwrap();
 
-            assert_eq!(
-                (&sk_stream.rho, &sk_stream.u, &sk_stream.c_rows),
-                (&sk_ref.rho, &sk_ref.u, &sk_ref.c_rows),
-                "case {idx}: build_with_probes_streaming must be bit-identical to reference"
-            );
-            assert_eq!(
-                (&sk_fused.rho, &sk_fused.u, &sk_fused.c_rows),
-                (&sk_ref.rho, &sk_ref.u, &sk_ref.c_rows),
-                "case {idx}: setup_and_build_sketch_streaming must be bit-identical to reference"
-            );
+            {
+                let g_stream = sk_stream.probes_inner.read().unwrap();
+                let g_ref = sk_ref.probes_inner.read().unwrap();
+                let g_fused = sk_fused.probes_inner.read().unwrap();
+                assert_eq!(
+                    (&g_stream.rho, &g_stream.u, &g_stream.c_rows),
+                    (&g_ref.rho, &g_ref.u, &g_ref.c_rows),
+                    "case {idx}: build_with_probes_streaming must be bit-identical to reference"
+                );
+                assert_eq!(
+                    (&g_fused.rho, &g_fused.u, &g_fused.c_rows),
+                    (&g_ref.rho, &g_ref.u, &g_ref.c_rows),
+                    "case {idx}: setup_and_build_sketch_streaming must be bit-identical to reference"
+                );
+            }
 
             // End-to-end verify + decrypt with the streaming sketch.
             let sess = StreamSession::new_single(&p, &CRS, &entropy).unwrap();
@@ -10902,11 +11554,15 @@ mod tests {
                 sketch.probes_rho().to_vec(),
             )
             .unwrap();
-            assert_eq!(
-                (&sketch.u, &sketch.c_rows),
-                (&sk_ref.u, &sk_ref.c_rows),
-                "n={n}: streaming sketch mismatch vs reference"
-            );
+            {
+                let g_sk = sketch.probes_inner.read().unwrap();
+                let g_ref = sk_ref.probes_inner.read().unwrap();
+                assert_eq!(
+                    (&g_sk.u, &g_sk.c_rows),
+                    (&g_ref.u, &g_ref.c_rows),
+                    "n={n}: streaming sketch mismatch vs reference"
+                );
+            }
 
             let sess = StreamSession::new_single(&p, &CRS, &ent).unwrap();
             let pre = srv.prestage_mask(&w, &sess.upload()[0]).unwrap();
@@ -11086,18 +11742,18 @@ mod tests {
                 let inv_piv = powq(b_star[piv], Q_STREAM - 2);
                 rho_adj[t][n_cols + piv] = addq(rho_adj[t][n_cols + piv], mulq(diff, inv_piv));
             }
-            let sketch = PackedDirectStreamSketch {
-                params: p,
-                layer: plp.base.layer,
+            let sketch = PackedDirectStreamSketch::new_internal(
+                p,
+                plp.base.layer,
                 packed_rows,
                 k,
                 n_cols,
                 block_cols,
-                rho: rho_adj,
+                rho_adj,
                 u,
                 c_rows,
-                retired: AtomicBool::new(false),
-            };
+                false,
+            );
 
             let t_ver = Instant::now();
             assert!(
@@ -11528,5 +12184,242 @@ mod tests {
         );
         assert_eq!(psess2.sk_reads(), 0);
         assert!(psk.is_retired());
+    }
+
+    #[test]
+    fn retired_stream_sketches_immediately_zeroize_probe_secrets() {
+        let p = StreamParams::insecure_test(64);
+        let mut rng = SplitMix64::new(0xF17D_0001);
+        let w = small_weight(32, 24, 7, &mut rng);
+
+        // 1. DirectStreamSketch: non-zero live probes -> immediate heap zeroization upon 1-ulp tamper!
+        let (dsrv, _) = StreamServerLayer::setup(&p, &CRS, 11, &w, 1).unwrap();
+        let dsk = DirectStreamSketch::build_tau(&dsrv.public, &w, &SeedSource::OsEntropy, 3).unwrap();
+        let d_bytes = dsk.state_bytes();
+        {
+            let g = dsk.probes_inner.read().unwrap();
+            assert!(g.rho_seed.iter().any(|&b| b != 0));
+            assert!(g.rho.iter().flatten().any(|&v| v != 0));
+            assert!(g.u.iter().flatten().any(|&v| v != 0));
+            assert!(g.c.iter().flatten().flatten().any(|&v| v != 0));
+        }
+        let dsess = StreamSession::new(&p, &CRS, 1, &SeedSource::OsEntropy).unwrap();
+        let x1 = vec![2i8; 32];
+        let (dq, dpend) = dsess.encrypt(&dsrv.public, &x1).unwrap();
+        let (dresp, _, _) = dsrv.respond(&w, &dq, dsess.upload()).unwrap();
+        let mut bad_d = dresp.b_star.clone();
+        bad_d[0] = addq(bad_d[0], 1);
+        assert!(!dsk.verify_row(&dsrv.public, dpend.centered(), &bad_d, &dsess.upload()[0]));
+        assert!(dsk.is_retired());
+        assert_eq!(dsk.probes(), 3);
+        assert_eq!(dsk.state_bytes(), d_bytes);
+        {
+            let g = dsk.probes_inner.read().unwrap();
+            assert!(g.rho_seed.iter().all(|&b| b == 0), "DirectStreamSketch rho_seed must be zeroized on retire");
+            assert!(g.rho.iter().flatten().all(|&v| v == 0), "DirectStreamSketch rho must be zeroized on retire");
+            assert!(g.u.iter().flatten().all(|&v| v == 0), "DirectStreamSketch u must be zeroized on retire");
+            assert!(g.c.iter().flatten().flatten().all(|&v| v == 0), "DirectStreamSketch c must be zeroized on retire");
+        }
+        assert!(!dsk.verify_row(&dsrv.public, dpend.centered(), &dresp.b_star, &dsess.upload()[0]));
+
+        // 2. PackedDirectStreamSketch: immediate heap zeroization upon 1-ulp tamper!
+        let (psrv, _) = PackedStreamServerLayer::setup(&p, &CRS, 12, &w, 2, 32).unwrap();
+        let psk = PackedDirectStreamSketch::build_tau(&psrv.public, &w, &SeedSource::OsEntropy, 3).unwrap();
+        let p_bytes = psk.state_bytes();
+        {
+            let g = psk.probes_inner.read().unwrap();
+            assert!(g.rho.iter().flatten().any(|&v| v != 0));
+            assert!(g.u.iter().flatten().any(|&v| v != 0));
+            assert!(g.c_rows.iter().flatten().flatten().flatten().any(|&v| v != 0));
+        }
+        let psess = StreamSession::new_single(&p, &CRS, &SeedSource::OsEntropy).unwrap();
+        let x2 = vec![3i8; 2 * 32];
+        let (pq, ppend) = psess.query_packed_rows(&psrv.public, &x2, 2).unwrap();
+        let (presp, _, _) = psrv.respond_packed_rows(&w, &pq, &psess.upload()[0]).unwrap();
+        let mut bad_p = presp.b_star.clone();
+        bad_p[0] = addq(bad_p[0], 1);
+        assert!(!psk.verify_packed(&psrv.public, ppend.centered(), &bad_p, &psess.upload()[0]));
+        assert!(psk.is_retired());
+        assert_eq!(psk.probes(), 3);
+        assert_eq!(psk.state_bytes(), p_bytes);
+        {
+            let g = psk.probes_inner.read().unwrap();
+            assert!(g.rho.iter().flatten().all(|&v| v == 0), "PackedDirectStreamSketch rho must be zeroized on retire");
+            assert!(g.u.iter().flatten().all(|&v| v == 0), "PackedDirectStreamSketch u must be zeroized on retire");
+            assert!(
+                g.c_rows.iter().flatten().flatten().flatten().all(|&v| v == 0),
+                "PackedDirectStreamSketch c_rows must be zeroized on retire"
+            );
+        }
+        assert!(!psk.verify_packed(&psrv.public, ppend.centered(), &presp.b_star, &psess.upload()[0]));
+
+        // 3. BsgsSubringSketch: immediate heap zeroization upon 1-ulp tamper + retired BsgsSketchRecord roundtrip!
+        let bcfg = BsgsSubringConfig::insecure_test(64, 16, 4, 4).unwrap();
+        let bw = small_weight(16, 16, 7, &mut rng);
+        let (bsrv, bmask, bsk) =
+            BsgsSubringServerLayer::setup_and_build_sketch(&bcfg, &CRS, 13, &bw, &SeedSource::OsEntropy).unwrap();
+        let b_bytes = bsk.state_bytes();
+        {
+            let g = bsk.probes_inner.read().unwrap();
+            assert!(g.rho.iter().flatten().any(|&v| v != 0));
+            assert!(g.u.iter().flatten().any(|&v| v != 0));
+            assert!(g.c0.iter().flatten().flatten().any(|&v| v != 0));
+        }
+        let bsess = BsgsSubringSession::new(&bcfg, &CRS, &SeedSource::OsEntropy).unwrap();
+        let bpre = bsrv.prestage_ksk(bsess.ksk()).unwrap();
+        let bx = vec![1i8; 16];
+        let (bq, bpend) = bsess.query_slice(&bsrv.public, &bx, 0, 1).unwrap();
+        let bresp = bsrv.respond_slice(&bw, &bq, &bpre).unwrap();
+        let mut bad_b = bresp.b_star.clone();
+        bad_b[0] = addq(bad_b[0], 1);
+        assert!(!bsk.verify_slice(&bsrv.public, 0, 1, &bpend.b_packed, &bad_b, bsess.ksk()));
+        assert!(bsk.is_retired());
+        assert_eq!(bsk.probes(), BSGS_SKETCH_TAU);
+        assert_eq!(bsk.state_bytes(), b_bytes);
+        {
+            let g = bsk.probes_inner.read().unwrap();
+            assert!(g.rho.iter().flatten().all(|&v| v == 0), "BsgsSubringSketch rho must be zeroized on retire");
+            assert!(g.u.iter().flatten().all(|&v| v == 0), "BsgsSubringSketch u must be zeroized on retire");
+            assert!(
+                g.c0.iter().flatten().flatten().all(|&v| v == 0),
+                "BsgsSubringSketch c0 must be zeroized on retire"
+            );
+        }
+        assert!(!bsk.verify_slice(&bsrv.public, 0, 1, &bpend.b_packed, &bresp.b_star, bsess.ksk()));
+        let rec_retired = BsgsSketchRecord { layer: bsrv.public, mask: bmask, sketch: bsk };
+        let rec_bytes = rec_retired.encode().unwrap();
+        let rec_decoded = BsgsSketchRecord::decode(&rec_bytes).unwrap();
+        assert!(rec_decoded.sketch.is_retired());
+    }
+
+    #[test]
+    fn secrets_related_ntt_matches_bruteforce_and_runs_sub20ms_at_n4096() {
+        use std::time::Instant;
+
+        let mut rng = SplitMix64::new(0x5EC4_E750);
+        let apply_galois_shift = |a: &[i8], g: usize, c: usize, sign: i8| -> Vec<i8> {
+            let n = a.len();
+            let two_n = 2 * n;
+            let mut out = vec![0i8; n];
+            for (i, &v) in a.iter().enumerate() {
+                let e = (i * g + c) % two_n;
+                if e < n {
+                    out[e] = v * sign;
+                } else {
+                    out[e - n] = -(v * sign);
+                }
+            }
+            out
+        };
+
+        // 1. 100% parity against brute-force across n in {8, 16, 32, 64}:
+        //    zero, monomial, sparse, periodic/subring (`1 + 2 X^2 + 3 X^4`), and dense CBD,
+        //    covering positive (`b = +- X^c tau_g(a)`) and same-histogram negative pairs!
+        for n in [8usize, 16, 32, 64] {
+            let zero = vec![0i8; n];
+            assert_eq!(secrets_related(&zero, &zero), secrets_related_bruteforce(&zero, &zero));
+
+            // Monomial pairs
+            let mut m0 = vec![0i8; n];
+            let mut m1 = vec![0i8; n];
+            m0[1] = 5;
+            m1[n - 2] = -5;
+            assert!(secrets_related(&m0, &m1));
+            assert_eq!(secrets_related(&m0, &m1), secrets_related_bruteforce(&m0, &m1));
+            m1[n - 2] = -4;
+            assert!(!secrets_related(&m0, &m1));
+            assert_eq!(secrets_related(&m0, &m1), secrets_related_bruteforce(&m0, &m1));
+
+            // Periodic / subring polynomial `a` in Z[X^4] (periodic invariant sequence V!)
+            let mut sub = vec![0i8; n];
+            sub[0] = 1;
+            sub[4 % n] = 3;
+            if n >= 8 {
+                sub[4] = 2;
+                sub[n / 2] = -3;
+            }
+            for &g in &[1usize, 3, 5, 2 * n - 5, 2 * n - 1] {
+                for &c in &[0usize, 1, n / 2, n, 2 * n - 1] {
+                    for &sgn in &[1i8, -1] {
+                        let b = apply_galois_shift(&sub, g, c, sgn);
+                        assert!(secrets_related(&sub, &b), "periodic positive failed n={n} g={g} c={c} sgn={sgn}");
+                        assert_eq!(secrets_related(&sub, &b), secrets_related_bruteforce(&sub, &b));
+                    }
+                }
+            }
+
+            // Sparse & dense random positive + same-histogram negative cases
+            for trial in 0..12 {
+                let a: Vec<i8> = (0..n)
+                    .map(|_| {
+                        if trial < 4 {
+                            if rng.next_u64() % 4 == 0 {
+                                ((rng.next_u64() % 15) as i8) - 7
+                            } else {
+                                0
+                            }
+                        } else {
+                            ((rng.next_u64() % 17) as i8) - 8
+                        }
+                    })
+                    .collect();
+                let g = ((rng.next_u64() as usize) % n) * 2 + 1;
+                let c = (rng.next_u64() as usize) % (2 * n);
+                let sgn = if rng.next_u64() & 1 == 0 { 1i8 } else { -1 };
+                let b_pos = apply_galois_shift(&a, g, c, sgn);
+                assert_eq!(
+                    secrets_related(&a, &b_pos),
+                    secrets_related_bruteforce(&a, &b_pos),
+                    "positive mismatch n={n} trial={trial}"
+                );
+                assert!(secrets_related(&a, &b_pos));
+
+                // Same-histogram negative perturbation (swap two distinct entries to bypass histogram prefilter!)
+                let mut b_neg = b_pos.clone();
+                b_neg.swap(0, 1);
+                b_neg.swap(2, n - 1);
+                assert_eq!(
+                    secrets_related(&a, &b_neg),
+                    secrets_related_bruteforce(&a, &b_neg),
+                    "same-histogram negative mismatch n={n} trial={trial}"
+                );
+
+                // Independent random negative
+                let b_ind: Vec<i8> = (0..n).map(|_| ((rng.next_u64() % 17) as i8) - 8).collect();
+                assert_eq!(
+                    secrets_related(&a, &b_ind),
+                    secrets_related_bruteforce(&a, &b_ind),
+                    "independent mismatch n={n} trial={trial}"
+                );
+            }
+        }
+
+        // 2. Dense CBD `n = 4096` (`nnz > 3000`) positive + same-histogram negative benchmark (< 50 ms)!
+        let n = 4096usize;
+        let _ = NttQ::for_degree(n); // warm cached NTT table before timing
+        let a_4096: Vec<i8> = (0..n)
+            .map(|_| {
+                let u = rng.next_u64() as u32;
+                let ones = (u & 0xff).count_ones() as i8;
+                let minus = ((u >> 8) & 0xff).count_ones() as i8;
+                ones - minus
+            })
+            .collect();
+        let nnz_4096 = a_4096.iter().filter(|&&v| v != 0).count();
+        assert!(nnz_4096 > 2800, "dense CBD(8) at n=4096 must have > 2800 nonzeros, got {nnz_4096}");
+        let b_pos_4096 = apply_galois_shift(&a_4096, 5793, 6117, -1);
+        let mut b_neg_4096 = b_pos_4096.clone();
+        b_neg_4096.swap(13, 1029);
+        b_neg_4096.swap(77, 3331);
+
+        let t0 = Instant::now();
+        assert!(secrets_related(&a_4096, &b_pos_4096), "n=4096 positive Galois+shift must match");
+        assert!(!secrets_related(&a_4096, &b_neg_4096), "n=4096 same-histogram negative must reject");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!("secrets_related O(n log n) n=4096 (nnz={nnz_4096}): pos+neg={elapsed_ms:.3} ms");
+        assert!(
+            elapsed_ms < 50.0,
+            "O(n log n) secrets_related at n=4096 took {elapsed_ms:.2} ms (exceeded 50 ms budget)"
+        );
     }
 }

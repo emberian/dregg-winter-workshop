@@ -52,6 +52,12 @@ structure R1csMulStep where
   depth : Nat
   deriving DecidableEq, Repr
 
+structure R1csSeal where
+  hdr : List R1csLin
+  bodyBits : List R1csLin
+  digest : List R1csLin
+  deriving DecidableEq, Repr
+
 structure R1csTape where
   numTicks : Nat
   numOrders : Nat
@@ -60,7 +66,35 @@ structure R1csTape where
   wireDepth : List Nat
   muls : List R1csMulStep
   rows : List R1csQuadRow
+  seals : List R1csSeal := []
   deriving DecidableEq, Repr
+
+/-- `TurboSHAKE256` domain byte for dark-coord seals (`dsig_field::keccak::DOMAIN_LEAF = 0x1A`). -/
+def sealDomainByte : UInt8 := 0x1A
+
+/-- Encode a `u32` limb into 4 little-endian bytes. -/
+def u32ToLeBytes (x : Nat) : List UInt8 :=
+  [UInt8.ofNat (x % 256), UInt8.ofNat ((x / 256) % 256),
+   UInt8.ofNat ((x / 65536) % 256), UInt8.ofNat ((x / 16777216) % 256)]
+
+/-- Pack LSB-first boolean values (0/1) in chunks of 8 into bytes. -/
+def bitsToLeBytes : List Nat → List UInt8
+  | b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: rest =>
+    UInt8.ofNat (b0 + 2 * b1 + 4 * b2 + 8 * b3 + 16 * b4 + 32 * b5 + 64 * b6 + 128 * b7) ::
+      bitsToLeBytes rest
+  | _ => []
+
+/-- Unpack a 50-byte digest into 13 canonical little-endian limbs (`12` `u32`s + `1` `u16`). -/
+def digestBytesToLimbs (bs : List UInt8) : List Nat :=
+  let getB (i : Nat) : Nat := (bs.getD i 0).toNat
+  ((List.range 12).map fun k =>
+    getB (4 * k) + 256 * getB (4 * k + 1) + 65536 * getB (4 * k + 2) + 16777216 * getB (4 * k + 3)) ++
+  [getB 48 + 256 * getB 49]
+
+/-- Exact `TurboSHAKE256` 50-byte seal digest unpacked to 13 limbs (`12` `u32` + `1` `u16`). -/
+def turboShakeSealLimbsOfBits (hdrLimbs : List Nat) (bodyBits : List Nat) : List Nat :=
+  let inputBytes := hdrLimbs.flatMap u32ToLeBytes ++ bitsToLeBytes bodyBits
+  digestBytesToLimbs (turboShake256List inputBytes sealDomainByte 50)
 
 def evalR1csTerms (w : Nat → Fp61) : List (Nat × Fp61) → Fp61
   | [] => Fp61.ofNat 0
@@ -73,8 +107,21 @@ def evalR1csLin (l : R1csLin) (w : Nat → Fp61) : Fp61 :=
 def evalR1csQuadRow (row : R1csQuadRow) (w : Nat → Fp61) : Bool :=
   CommRingOps.mul (evalR1csLin row.a w) (evalR1csLin row.b w) == evalR1csLin row.c w
 
+def evalR1csSeal (s : R1csSeal) (w : Nat → Fp61) : Bool :=
+  let hVals := s.hdr.map fun l => (evalR1csLin l w).val
+  let bVals := s.bodyBits.map fun l => (evalR1csLin l w).val
+  let dVals := s.digest.map fun l => (evalR1csLin l w).val
+  s.hdr.length == 8 &&
+  s.bodyBits.length % 64 == 0 &&
+  4 + s.bodyBits.length / 64 < 17 &&
+  s.digest.length == 13 &&
+  hVals.all (fun x => decide (x < 2 ^ 32)) &&
+  bVals.all (fun x => decide (x < 2)) &&
+  (dVals == turboShakeSealLimbsOfBits hVals bVals)
+
 def evalR1csTape (t : R1csTape) (w : Nat → Fp61) : Bool :=
-  t.rows.all (fun row => evalR1csQuadRow row w)
+  t.rows.all (fun row => evalR1csQuadRow row w) &&
+  t.seals.all (fun s => evalR1csSeal s w)
 
 def assignWire (w : Nat → Fp61) (idx : Nat) (v : Fp61) : Nat → Fp61 :=
   fun k => if k == idx then v else w k
@@ -470,7 +517,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
     ClearingSpec numTicks numOrders w := by
   have hp61 : p61 = 2287828610704211969 := rfl
   unfold evalR1csTape compileClearingR1cs at hSat
-  simp only [List.all_append, Bool.and_eq_true, List.all_eq_true] at hSat
+  simp only [List.all_append, List.all_nil, Bool.and_true, Bool.and_eq_true, List.all_eq_true] at hSat
   rcases hSat with ⟨⟨⟨hHdrBools, hHdrEqs⟩, hOrdAll⟩, hAggAll⟩
   -- 1. Header `pStar < numTicks` and canonical `w 0`:
   have hPStarBits : ∀ b < 16, w (2 + b) = Fp61.ofNat 0 ∨ w (2 + b) = Fp61.ofNat 1 := by
@@ -1142,18 +1189,74 @@ theorem encodeR1csMulStep_decodeR1csMulStep {cb : Dcbor.Cbor} {m : R1csMulStep}
     · cases h
   · cases h
 
+def encodeR1csSeal (s : R1csSeal) : Dcbor.Cbor :=
+  -- Key lengths: `"hdr"` (3) < `"digest"` (6) < `"body_bits"` (9)
+  .map [(rText "hdr", .array (s.hdr.map encodeR1csLin)),
+        (rText "digest", .array (s.digest.map encodeR1csLin)),
+        (rText "body_bits", .array (s.bodyBits.map encodeR1csLin))]
+
+def decodeR1csSeal : Dcbor.Cbor → Option R1csSeal
+  | .map [(k1, .array vh), (k2, .array vd), (k3, .array vb)] =>
+    if rTextEq k1 (rText "hdr") && rTextEq k2 (rText "digest") && rTextEq k3 (rText "body_bits") then
+      match Dsig.Ir.mapListOpt decodeR1csLin vh, Dsig.Ir.mapListOpt decodeR1csLin vb,
+            Dsig.Ir.mapListOpt decodeR1csLin vd with
+      | some h, some b, some d => some ⟨h, b, d⟩
+      | _, _, _ => none
+    else none
+  | _ => none
+
+theorem decodeR1csSeal_encodeR1csSeal (s : R1csSeal) :
+    decodeR1csSeal (encodeR1csSeal s) = some s := by
+  rcases s with ⟨h, b, d⟩
+  have h1 : rTextEq (rText "hdr") (rText "hdr") = true := by decide
+  have h2 : rTextEq (rText "digest") (rText "digest") = true := by decide
+  have h3 : rTextEq (rText "body_bits") (rText "body_bits") = true := by decide
+  simp [encodeR1csSeal, decodeR1csSeal, h1, h2, h3,
+    Dsig.Ir.mapListOpt_map_id encodeR1csLin decodeR1csLin decodeR1csLin_encodeR1csLin]
+
+theorem encodeR1csSeal_decodeR1csSeal {cb : Dcbor.Cbor} {s : R1csSeal}
+    (h : decodeR1csSeal cb = some s) : encodeR1csSeal s = cb := by
+  unfold decodeR1csSeal at h
+  split at h
+  · rename_i k1 vh k2 vd k3 vb
+    split at h <;> rename_i hk
+    · simp only [Bool.and_eq_true, rTextEq_iff] at hk
+      rcases hk with ⟨⟨rfl, rfl⟩, rfl⟩
+      cases hh : Dsig.Ir.mapListOpt decodeR1csLin vh <;>
+        cases hb : Dsig.Ir.mapListOpt decodeR1csLin vb <;>
+        cases hd : Dsig.Ir.mapListOpt decodeR1csLin vd <;>
+        rw [hh, hb, hd] at h <;> cases h
+      simp [encodeR1csSeal,
+        Dsig.Ir.map_eq_of_mapListOpt encodeR1csLin decodeR1csLin @encodeR1csLin_decodeR1csLin hh,
+        Dsig.Ir.map_eq_of_mapListOpt encodeR1csLin decodeR1csLin @encodeR1csLin_decodeR1csLin hb,
+        Dsig.Ir.map_eq_of_mapListOpt encodeR1csLin decodeR1csLin @encodeR1csLin_decodeR1csLin hd]
+    · cases h
+  · cases h
+
 /-- Canonical RFC 8949 §4.2.1 key-ordered `Dcbor.Cbor` encoding of `R1csTape`:
-    `"muls"` (4), `"rows"` (4), `"version"` (7), `"base_ids"` (8), `"num_ticks"` (9),
-    `"num_wires"` (9), `"num_orders"` (10), `"wire_depth"` (10). -/
+    version `1` (when `seals = []`): `"muls"` (4), `"rows"` (4), `"version"` (7), `"base_ids"` (8),
+    `"num_ticks"` (9), `"num_wires"` (9), `"num_orders"` (10), `"wire_depth"` (10);
+    version `2` (when `seals ≠ []`): inserts `"seals"` (5) between `"rows"` and `"version"`. -/
 def encodeR1csTape (t : R1csTape) : Dcbor.Cbor :=
-  .map [(rText "muls", .array (t.muls.map encodeR1csMulStep)),
-        (rText "rows", .array (t.rows.map encodeR1csQuadRow)),
-        (rText "version", .uint 1),
-        (rText "base_ids", .array (Dsig.Ir.encodeNatList t.baseIds)),
-        (rText "num_ticks", .uint t.numTicks),
-        (rText "num_wires", .uint t.numWires),
-        (rText "num_orders", .uint t.numOrders),
-        (rText "wire_depth", .array (Dsig.Ir.encodeNatList t.wireDepth))]
+  if t.seals.isEmpty then
+    .map [(rText "muls", .array (t.muls.map encodeR1csMulStep)),
+          (rText "rows", .array (t.rows.map encodeR1csQuadRow)),
+          (rText "version", .uint 1),
+          (rText "base_ids", .array (Dsig.Ir.encodeNatList t.baseIds)),
+          (rText "num_ticks", .uint t.numTicks),
+          (rText "num_wires", .uint t.numWires),
+          (rText "num_orders", .uint t.numOrders),
+          (rText "wire_depth", .array (Dsig.Ir.encodeNatList t.wireDepth))]
+  else
+    .map [(rText "muls", .array (t.muls.map encodeR1csMulStep)),
+          (rText "rows", .array (t.rows.map encodeR1csQuadRow)),
+          (rText "seals", .array (t.seals.map encodeR1csSeal)),
+          (rText "version", .uint 2),
+          (rText "base_ids", .array (Dsig.Ir.encodeNatList t.baseIds)),
+          (rText "num_ticks", .uint t.numTicks),
+          (rText "num_wires", .uint t.numWires),
+          (rText "num_orders", .uint t.numOrders),
+          (rText "wire_depth", .array (Dsig.Ir.encodeNatList t.wireDepth))]
 
 def decodeR1csTape : Dcbor.Cbor → Option R1csTape
   | .map [(k1, .array muls), (k2, .array rows), (k3, .uint 1), (k4, .array bIds),
@@ -1166,26 +1269,50 @@ def decodeR1csTape : Dcbor.Cbor → Option R1csTape
             Dsig.Ir.mapListOpt decodeR1csMulStep muls,
             Dsig.Ir.mapListOpt decodeR1csQuadRow rows with
       | some bs, some wd, some ms, some rs =>
-        some ⟨nTicks, nOrders, bs, nWires, wd, ms, rs⟩
+        some ⟨nTicks, nOrders, bs, nWires, wd, ms, rs, []⟩
       | _, _, _, _ => none
+    else none
+  | .map [(k1, .array muls), (k2, .array rows), (ks, .array seals), (k3, .uint 2), (k4, .array bIds),
+          (k5, .uint nTicks), (k6, .uint nWires), (k7, .uint nOrders), (k8, .array wDepth)] =>
+    if rTextEq k1 (rText "muls") && rTextEq k2 (rText "rows") && rTextEq ks (rText "seals") &&
+       rTextEq k3 (rText "version") && rTextEq k4 (rText "base_ids") &&
+       rTextEq k5 (rText "num_ticks") && rTextEq k6 (rText "num_wires") &&
+       rTextEq k7 (rText "num_orders") && rTextEq k8 (rText "wire_depth") then
+      match Dsig.Ir.decodeNatList bIds, Dsig.Ir.decodeNatList wDepth,
+            Dsig.Ir.mapListOpt decodeR1csMulStep muls,
+            Dsig.Ir.mapListOpt decodeR1csQuadRow rows,
+            Dsig.Ir.mapListOpt decodeR1csSeal seals with
+      | some bs, some wd, some ms, some rs, some ss =>
+        if ss.isEmpty then none else some ⟨nTicks, nOrders, bs, nWires, wd, ms, rs, ss⟩
+      | _, _, _, _, _ => none
     else none
   | _ => none
 
 theorem decodeR1csTape_encodeR1csTape (t : R1csTape) :
     decodeR1csTape (encodeR1csTape t) = some t := by
-  rcases t with ⟨nTicks, nOrders, bs, nWires, wd, ms, rs⟩
+  rcases t with ⟨nTicks, nOrders, bs, nWires, wd, ms, rs, ss⟩
   have h1 : rTextEq (rText "muls") (rText "muls") = true := by decide
   have h2 : rTextEq (rText "rows") (rText "rows") = true := by decide
+  have hs : rTextEq (rText "seals") (rText "seals") = true := by decide
   have h3 : rTextEq (rText "version") (rText "version") = true := by decide
   have h4 : rTextEq (rText "base_ids") (rText "base_ids") = true := by decide
   have h5 : rTextEq (rText "num_ticks") (rText "num_ticks") = true := by decide
   have h6 : rTextEq (rText "num_wires") (rText "num_wires") = true := by decide
   have h7 : rTextEq (rText "num_orders") (rText "num_orders") = true := by decide
   have h8 : rTextEq (rText "wire_depth") (rText "wire_depth") = true := by decide
-  simp [encodeR1csTape, decodeR1csTape, h1, h2, h3, h4, h5, h6, h7, h8,
-    Dsig.Ir.decodeNatList_encodeNatList,
-    Dsig.Ir.mapListOpt_map_id encodeR1csMulStep decodeR1csMulStep decodeR1csMulStep_encodeR1csMulStep,
-    Dsig.Ir.mapListOpt_map_id encodeR1csQuadRow decodeR1csQuadRow decodeR1csQuadRow_encodeR1csQuadRow]
+  cases ss with
+  | nil =>
+    simp [encodeR1csTape, decodeR1csTape, h1, h2, h3, h4, h5, h6, h7, h8,
+      Dsig.Ir.decodeNatList_encodeNatList,
+      Dsig.Ir.mapListOpt_map_id encodeR1csMulStep decodeR1csMulStep decodeR1csMulStep_encodeR1csMulStep,
+      Dsig.Ir.mapListOpt_map_id encodeR1csQuadRow decodeR1csQuadRow decodeR1csQuadRow_encodeR1csQuadRow]
+  | cons s rest =>
+    have hSeals := Dsig.Ir.mapListOpt_map_id encodeR1csSeal decodeR1csSeal decodeR1csSeal_encodeR1csSeal (s :: rest)
+    simp only [List.map_cons] at hSeals
+    simp [encodeR1csTape, decodeR1csTape, h1, h2, hs, h3, h4, h5, h6, h7, h8, hSeals,
+      Dsig.Ir.decodeNatList_encodeNatList,
+      Dsig.Ir.mapListOpt_map_id encodeR1csMulStep decodeR1csMulStep decodeR1csMulStep_encodeR1csMulStep,
+      Dsig.Ir.mapListOpt_map_id encodeR1csQuadRow decodeR1csQuadRow decodeR1csQuadRow_encodeR1csQuadRow]
 
 theorem encodeR1csTape_decodeR1csTape {cb : Dcbor.Cbor} {t : R1csTape}
     (h : decodeR1csTape cb = some t) : encodeR1csTape t = cb := by
@@ -1204,6 +1331,26 @@ theorem encodeR1csTape_decodeR1csTape {cb : Dcbor.Cbor} {t : R1csTape}
         Dsig.Ir.encodeNatList_decodeNatList hwd,
         Dsig.Ir.map_eq_of_mapListOpt encodeR1csMulStep decodeR1csMulStep @encodeR1csMulStep_decodeR1csMulStep hms,
         Dsig.Ir.map_eq_of_mapListOpt encodeR1csQuadRow decodeR1csQuadRow @encodeR1csQuadRow_decodeR1csQuadRow hrs]
+    · cases h
+  · rename_i k1 muls k2 rows ks seals k3 k4 bIds k5 nTicks k6 nWires k7 nOrders k8 wDepth
+    split at h <;> rename_i hk
+    · simp only [Bool.and_eq_true, rTextEq_iff] at hk
+      rcases hk with ⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+      cases hbs : Dsig.Ir.decodeNatList bIds <;>
+        cases hwd : Dsig.Ir.decodeNatList wDepth <;>
+        cases hms : Dsig.Ir.mapListOpt decodeR1csMulStep muls <;>
+        cases hrs : Dsig.Ir.mapListOpt decodeR1csQuadRow rows <;>
+        cases hss : Dsig.Ir.mapListOpt decodeR1csSeal seals <;>
+        rw [hbs, hwd, hms, hrs, hss] at h
+      all_goals try (dsimp only at h; cases h)
+      simp only [Option.some.injEq, ite_eq_right_iff] at h
+      simp at h
+      rcases h with ⟨hNeNil, rfl⟩
+      simp [encodeR1csTape, hNeNil, Dsig.Ir.encodeNatList_decodeNatList hbs,
+        Dsig.Ir.encodeNatList_decodeNatList hwd,
+        Dsig.Ir.map_eq_of_mapListOpt encodeR1csMulStep decodeR1csMulStep @encodeR1csMulStep_decodeR1csMulStep hms,
+        Dsig.Ir.map_eq_of_mapListOpt encodeR1csQuadRow decodeR1csQuadRow @encodeR1csQuadRow_decodeR1csQuadRow hrs,
+        Dsig.Ir.map_eq_of_mapListOpt encodeR1csSeal decodeR1csSeal @encodeR1csSeal_decodeR1csSeal hss]
     · cases h
   · cases h
 

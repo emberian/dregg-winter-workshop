@@ -1,87 +1,118 @@
-//! Attacks on the hiding `IntMulZkCo`: every prover message of its proof must be bound by the
-//! coprocessor's own checks or by the spine's mask-bank opening, in both batch modes.
+//! Attacks on the hiding `IntMulCo` (`run_hidden` + `ZkPcsMode::Uniform`): every prover message
+//! of its `HiddenProof<IntMulProof>` must be bound by the coprocessor's linear queries or by the
+//! spine's mask-bank opening, in both batch modes.
 
-use dsig_binfield::BinExt;
-use dsig_binfield::BinTranscript;
+use dsig_binfield::{BinExt, BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
 
-use crate::intmul::{IntMulInstance, IntMulMode, IntMulZkCo, IntMulZkProof};
+use crate::hidden::{Coprocessor, HiddenProof};
+use crate::intmul::{IntMulCo, IntMulInstance, IntMulMode, IntMulProof};
 use crate::layout::Layout;
-use crate::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
+use crate::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening};
 
 const STATEMENT: &[u8] = b"hiding-attacks-c/intmul";
 
 struct Proved {
     layout: Layout,
-    co: IntMulZkCo,
+    co: IntMulCo,
     shapes: Vec<Vec<Vec<usize>>>,
-    proof: IntMulZkProof,
-    opening: ZkOpening,
+    proof: HiddenProof<IntMulProof>,
+    opening: ZkUniformOpening,
 }
 
 fn prove(mode: IntMulMode, insts: &[IntMulInstance], seed: u8) -> Proved {
-    let layout = Layout::new(&[("m", mode.segment_vars())]).unwrap();
-    let co = IntMulZkCo::new(&layout, "m", mode).unwrap();
+    let layout = Layout::new(&[("m", IntMulCo::segment_vars(mode))]).unwrap();
+    let co = IntMulCo::new(&layout, "m", mode).unwrap();
     let mut rng = XofRng::from_seed([seed; 32]);
     let mut data = vec![0u64; layout.words()];
-    co.fill(&layout, insts, &mut data, &mut rng);
-    let shapes = vec![ZkCoProver::mask_degrees(&co, &layout)];
-    let mut t = BinTranscript::new(STATEMENT);
-    let mut sp = ZkSlabProver::commit(layout.clone(), &data, &shapes, STATEMENT, &mut rng, &mut t).unwrap();
-    let proof = sp.run(&co, &mut rng, &mut t).unwrap();
-    let opening = sp.open(&mut t).unwrap();
-    Proved { layout, co, shapes, proof, opening }
+    co.fill(&layout, insts, &mut data);
+    let shapes = vec![co.hidden_shape(&layout).mask_shape()];
+    for _ in 0..16 {
+        let mut t = BinTranscript::new(STATEMENT);
+        let mut sp = ZkSlabProver::commit_uniform(
+            layout.clone(),
+            &data,
+            &shapes,
+            STATEMENT,
+            BinZkProfile::Everyday80,
+            &mut rng,
+            &mut t,
+        )
+        .unwrap();
+        let proof = sp.run_hidden(&co, &mut rng, &mut t).unwrap();
+        match sp.open_uniform(&mut t) {
+            Ok(opening) => return Proved { layout, co, shapes, proof, opening },
+            Err(ZkSlabError::GeneralPosition) => continue,
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+    panic!("GeneralPosition retries exhausted");
 }
 
 /// The whole verification: the coprocessor, then the batch and the opening.
-fn accepts(p: &Proved, proof: &IntMulZkProof) -> bool {
+fn accepts(p: &Proved, proof: &HiddenProof<IntMulProof>) -> bool {
     let mut t = BinTranscript::new(STATEMENT);
-    let Ok(mut sv) = ZkSlabVerifier::new(p.layout.clone(), &p.shapes, &p.opening, STATEMENT, &mut t) else {
+    let Ok(mut sv) = ZkSlabVerifier::new_uniform(
+        p.layout.clone(),
+        &p.shapes,
+        &p.opening,
+        STATEMENT,
+        BinZkProfile::Everyday80,
+        &mut t,
+    ) else {
         return false;
     };
-    sv.run(&p.co, proof, &mut t).is_ok() && sv.finish(&p.opening, &mut t).is_ok()
+    sv.run_hidden(&p.co, proof, &mut t).is_ok() && sv.finish_uniform(&p.opening, &mut t).is_ok()
 }
 
-type Tamper = (String, Box<dyn Fn(&mut IntMulZkProof)>);
+type Tamper = (String, Box<dyn Fn(&mut HiddenProof<IntMulProof>)>);
 
-/// One tamper per prover-chosen value: the finals the verifier reads, every one-time-pad split of
-/// an LDE mask opening, the blinded bilinear claim, and the GKR layers' children, previous-layer
-/// LDE values and mask messages.
-fn tampers(proof: &IntMulZkProof) -> Vec<Tamper> {
+fn tampers(proof: &HiddenProof<IntMulProof>) -> Vec<Tamper> {
     let d = BinExt::basis(7);
     let mut out: Vec<Tamper> = vec![
-        ("seg_val".into(), Box::new(move |p| p.seg_val += d)),
-        ("last_ldes[0]".into(), Box::new(move |p| p.last_ldes[0] += d)),
-        ("last_ldes[1]".into(), Box::new(move |p| p.last_ldes[1] += d)),
-        ("q_hat".into(), Box::new(move |p| p.q_hat += d)),
-        ("bilin_finals[0]".into(), Box::new(move |p| p.bilin_finals[0] += d)),
-        ("bilin_finals[1]".into(), Box::new(move |p| p.bilin_finals[1] += d)),
-        ("bilin.mask_sum".into(), Box::new(move |p| p.bilin.mask_sum += d)),
-        ("bilin.mask_evals[0]".into(), Box::new(move |p| p.bilin.mask_evals[0] += d)),
-        ("linear.mask_sum".into(), Box::new(move |p| p.linear.mask_sum += d)),
-        ("linear.mask_evals[last]".into(), Box::new(move |p| *p.linear.mask_evals.last_mut().unwrap() += d)),
+        ("seg_val".into(), Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.seg_val ^= d))),
+        ("q_val".into(), Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.q_val ^= d))),
+        ("bilin_finals[0]".into(), Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.bilin_finals[0] ^= d))),
+        ("bilin_finals[1]".into(), Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.bilin_finals[1] ^= d))),
+        ("bilin[0][0]".into(), Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.bilin[0][0] ^= d))),
+        ("linear[last][0]".into(), Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.linear.last_mut().unwrap()[0] ^= d))),
     ];
-    for k in 0..proof.base_lde_splits.len() {
-        out.push((format!("base_lde_splits[{k}]"), Box::new(move |p| p.base_lde_splits[k] += d)));
-    }
-    for k in 0..proof.mul_lde_splits.len() {
-        out.push((format!("mul_lde_splits[{k}]"), Box::new(move |p| p.mul_lde_splits[k] += d)));
-    }
-    for m in 0..proof.base_gkr.layers.len() {
-        out.push((format!("base_gkr[{m}].children[0]"), Box::new(move |p| p.base_gkr.layers[m].children[0] += d)));
-        out.push((format!("base_gkr[{m}].children[1]"), Box::new(move |p| p.base_gkr.layers[m].children[1] += d)));
-        out.push((format!("base_gkr[{m}].mask_evals[0]"), Box::new(move |p| p.base_gkr.layers[m].sumcheck.mask_evals[0] += d)));
-        if proof.base_gkr.layers[m].prev_lde.is_some() {
-            out.push((format!("base_gkr[{m}].prev_lde"), Box::new(move |p| *p.base_gkr.layers[m].prev_lde.as_mut().unwrap() += d)));
+    for m in 0..proof.inner().base_gkr.layers.len() {
+        out.push((
+            format!("base_gkr[{m}].children[0]"),
+            Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.base_gkr.layers[m].children[0] ^= d)),
+        ));
+        out.push((
+            format!("base_gkr[{m}].children[1]"),
+            Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.base_gkr.layers[m].children[1] ^= d)),
+        ));
+        if !proof.inner().base_gkr.layers[m].rounds.is_empty() {
+            out.push((
+                format!("base_gkr[{m}].rounds[0][0]"),
+                Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.base_gkr.layers[m].rounds[0][0] ^= d)),
+            ));
         }
     }
-    for m in 0..proof.mul_gkr.layers.len() {
-        out.push((format!("mul_gkr[{m}].children[0]"), Box::new(move |p| p.mul_gkr.layers[m].children[0] += d)));
-        out.push((format!("mul_gkr[{m}].children[1]"), Box::new(move |p| p.mul_gkr.layers[m].children[1] += d)));
-        out.push((format!("mul_gkr[{m}].mask_evals[0]"), Box::new(move |p| p.mul_gkr.layers[m].sumcheck.mask_evals[0] += d)));
-        if proof.mul_gkr.layers[m].prev_lde.is_some() {
-            out.push((format!("mul_gkr[{m}].prev_lde"), Box::new(move |p| *p.mul_gkr.layers[m].prev_lde.as_mut().unwrap() += d)));
+    for m in 0..proof.inner().mul_gkr.layers.len() {
+        out.push((
+            format!("mul_gkr[{m}].children[0]"),
+            Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.mul_gkr.layers[m].children[0] ^= d)),
+        ));
+        out.push((
+            format!("mul_gkr[{m}].children[1]"),
+            Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.mul_gkr.layers[m].children[1] ^= d)),
+        ));
+        if !proof.inner().mul_gkr.layers[m].rounds.is_empty() {
+            out.push((
+                format!("mul_gkr[{m}].rounds[0][0]"),
+                Box::new(move |p| p.tamper_for_test(|i, _, _, _| i.mul_gkr.layers[m].rounds[0][0] ^= d)),
+            ));
         }
+    }
+    for j in 0..proof.products().len() {
+        out.push((format!("products[{j}]"), Box::new(move |p| p.tamper_for_test(|_, pr, _, _| pr[j] ^= d))));
+        out.push((format!("cross[{j}]"), Box::new(move |p| p.tamper_for_test(|_, _, cr, _| cr[j] ^= d))));
+        out.push((format!("opened[{j}]"), Box::new(move |p| p.tamper_for_test(|_, _, _, op| op[j] ^= d))));
     }
     out
 }
@@ -97,14 +128,14 @@ fn general_instances() -> Vec<IntMulInstance> {
 
 fn fixed_base_instances() -> Vec<IntMulInstance> {
     let a = [0x0FFF_FFFC_0FFF_FFFC, 0x0FFF_FFFC_0FFF_FFFF, 0];
-    [[5, 0, 0], [u64::MAX, 1, 2], [0, 0, 0], [0x1111, 0x2222, 3]].into_iter().map(|b| IntMulInstance::from_ab(a, b)).collect()
+    [[5, 0, 0], [u64::MAX, 1, 2], [0, 0, 0], [0x1111, 0x2222, 3]]
+        .into_iter()
+        .map(|b| IntMulInstance::from_ab(a, b))
+        .collect()
 }
 
-/// Each prover message, moved by one basis element with the rest of the proof honest, is refused
-/// by the coprocessor or by the spine's opening. No other test in the crate tampers with an
-/// `IntMulZkProof` on the verifier's side.
 #[test]
-fn intmul_zk_verifier_binds_every_prover_message() {
+fn intmul_hidden_verifier_binds_every_prover_message() {
     for (mode, insts) in [
         (IntMulMode::General { log_n: 2 }, general_instances()),
         (IntMulMode::FixedBase { log_n: 2 }, fixed_base_instances()),
@@ -112,7 +143,7 @@ fn intmul_zk_verifier_binds_every_prover_message() {
         let p = prove(mode, &insts, 0xC1);
         assert!(accepts(&p, &p.proof), "{mode:?}: the honest proof verifies");
         let list = tampers(&p.proof);
-        assert!(list.len() > 40, "{mode:?}: every layer and split is covered");
+        assert!(list.len() > 80, "{mode:?}: every layer and product wire is covered");
         for (name, tamper) in &list {
             let mut bad = p.proof.clone();
             tamper(&mut bad);
@@ -121,27 +152,32 @@ fn intmul_zk_verifier_binds_every_prover_message() {
     }
 }
 
-/// `FixedBase` reads the base `a` and its exponent `S_0` from the first instance only: the `a`
-/// field of every other instance is free witness, bound by no row. A caller that pins a later
-/// instance's `a` bits by wiring proves nothing about them (zkTLS pins instance 0 only).
 #[test]
 fn fixed_base_ignores_the_a_field_of_every_instance_but_the_first() {
     let mode = IntMulMode::FixedBase { log_n: 2 };
-    let layout = Layout::new(&[("m", mode.segment_vars())]).unwrap();
-    let co = IntMulZkCo::new(&layout, "m", mode).unwrap();
-    let mut rng = XofRng::from_seed([0xC2; 32]);
+    let layout = Layout::new(&[("m", IntMulCo::segment_vars(mode))]).unwrap();
+    let co = IntMulCo::new(&layout, "m", mode).unwrap();
     let mut data = vec![0u64; layout.words()];
-    co.fill(&layout, &fixed_base_instances(), &mut data, &mut rng);
-    // Instance 1's `a` bits: any value, here all ones on the 130 bits.
+    co.fill(&layout, &fixed_base_instances(), &mut data);
     for j in 0..130 {
         let pos = co.bit_position(&layout, 1, 0, j);
         data[pos / 64] |= 1 << (pos % 64);
     }
-    let shapes = vec![ZkCoProver::mask_degrees(&co, &layout)];
+    let shapes = vec![co.hidden_shape(&layout).mask_shape()];
+    let mut rng = XofRng::from_seed([0xC2; 32]);
     let mut t = BinTranscript::new(STATEMENT);
-    let mut sp = ZkSlabProver::commit(layout.clone(), &data, &shapes, STATEMENT, &mut rng, &mut t).unwrap();
-    let proof = sp.run(&co, &mut rng, &mut t).unwrap();
-    let opening = sp.open(&mut t).unwrap();
+    let mut sp = ZkSlabProver::commit_uniform(
+        layout.clone(),
+        &data,
+        &shapes,
+        STATEMENT,
+        BinZkProfile::Everyday80,
+        &mut rng,
+        &mut t,
+    )
+    .unwrap();
+    let proof = sp.run_hidden(&co, &mut rng, &mut t).unwrap();
+    let opening = sp.open_uniform(&mut t).unwrap();
     let p = Proved { layout, co, shapes, proof: proof.clone(), opening };
     assert!(accepts(&p, &proof));
 }

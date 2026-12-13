@@ -179,6 +179,20 @@ pub(crate) fn poly_eval(coeffs: &[BinExt], x: BinExt) -> BinExt {
     coeffs.iter().rev().fold(BinExt::ZERO, |acc, &c| acc * x ^ c)
 }
 
+/// Evaluation of coefficients (low first) in a linear verifier algebra at public `x`.
+pub(crate) fn poly_eval_v<V>(coeffs: &[V], x: BinExt) -> V
+where
+    V: Clone + From<BinExt> + core::ops::Add<Output = V> + core::ops::Mul<BinExt, Output = V>,
+{
+    let mut acc = V::from(BinExt::ZERO);
+    let mut pow = BinExt::ONE;
+    for c in coeffs {
+        acc = acc + c.clone() * pow;
+        pow *= x;
+    }
+    acc
+}
+
 /// The value at `x` of the quadratic with values `f0`, `f1` at `0`, `1` and leading coefficient `finf`.
 #[inline(always)]
 fn quad_at(f0: BinExt, f1: BinExt, finf: BinExt, x: BinExt) -> BinExt {
@@ -627,19 +641,95 @@ fn position_round(tables: &[[BinExt; 4]], kappa: BinExt) -> [BinExt; 4] {
     )
 }
 
+/// Prover channel for Keccak-GKR (either a plain [`BinTranscript`] or a hiding padded [`Tx`]).
+pub trait GkrChannel {
+    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt>;
+    fn draw(&mut self) -> BinExt;
+}
+
+impl GkrChannel for BinTranscript {
+    #[inline]
+    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
+        self.absorb_ext(label, vals);
+        vals.to_vec()
+    }
+
+    #[inline]
+    fn draw(&mut self) -> BinExt {
+        self.challenge_ext()
+    }
+}
+
+/// Verifier algebra for Keccak-GKR (either transparent `BinExt` or hiding `Recorder`).
+pub trait GkrAlgebra {
+    type V: Clone + From<BinExt> + core::ops::Add<Output = Self::V> + core::ops::Mul<BinExt, Output = Self::V>;
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<Self::V>;
+    fn mul(&mut self, a: Self::V, b: Self::V) -> Self::V;
+    fn zero(&mut self, x: Self::V) -> bool;
+}
+
+struct PlainGkrAlgebra;
+
+impl GkrAlgebra for PlainGkrAlgebra {
+    type V = BinExt;
+
+    #[inline]
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<BinExt> {
+        t.absorb_ext(label, sent);
+        sent.to_vec()
+    }
+
+    #[inline]
+    fn mul(&mut self, a: BinExt, b: BinExt) -> BinExt {
+        a * b
+    }
+
+    #[inline]
+    fn zero(&mut self, x: BinExt) -> bool {
+        x == BinExt::ZERO
+    }
+}
+
 /// Send a pack round `(c1, c2)` from `q(0)`, `q(1)`, `q(inf)`, bind it, and return the challenge.
-fn pack_round(t: &mut BinTranscript, out: &mut Vec<BinExt>, q0: BinExt, q1: BinExt, qinf: BinExt, value: &mut BinExt) -> BinExt {
+fn pack_round_with<C: GkrChannel>(
+    ch: &mut C,
+    out: &mut Vec<BinExt>,
+    q0: BinExt,
+    q1: BinExt,
+    qinf: BinExt,
+    value: &mut BinExt,
+) -> BinExt {
     let (c1, c2) = (q0 ^ q1 ^ qinf, qinf);
-    out.extend_from_slice(&[c1, c2]);
-    t.absorb_ext(LABEL_PACK, &[c1, c2]);
-    let x = t.challenge_ext();
+    let sent = ch.send(LABEL_PACK, &[c1, c2]);
+    out.extend_from_slice(&sent);
+    let x = ch.draw();
     *value = q0 ^ x * (c1 ^ x * c2);
     x
 }
 
+fn draw_generator_with<C: GkrChannel>(ch: &mut C) -> BinExt {
+    loop {
+        let s = ch.draw();
+        if crate::power::generates(s) {
+            return s;
+        }
+    }
+}
+
 /// Prove the layer whose output is trace layer `layer` (`1..=rounds`), given the claim on it
 /// (its `iota` already removed by the caller: `claim.value` is the claim on `chi(u)`).
+#[cfg(test)]
 pub(crate) fn prove_layer(trace: &Trace, layer: usize, shape: Shape, claim: &Claim, t: &mut BinTranscript) -> (LayerProof, Claim) {
+    prove_layer_with(trace, layer, shape, claim, t)
+}
+
+pub(crate) fn prove_layer_with<C: GkrChannel>(
+    trace: &Trace,
+    layer: usize,
+    shape: Shape,
+    claim: &Claim,
+    ch: &mut C,
+) -> (LayerProof, Claim) {
     let skip = shape.skip;
     let grid = Grid::new(skip);
     // 2. The product polynomial.
@@ -648,9 +738,9 @@ pub(crate) fn prove_layer(trace: &Trace, layer: usize, shape: Shape, claim: &Cla
     let product: Vec<BinExt> = (0..PRODUCT_BITS)
         .map(|c| per_pack.iter().zip(&eq_lo).fold(BinExt::ZERO, |a, (v, &e)| a ^ e * v[c]))
         .collect();
-    t.absorb_ext(LABEL_PRODUCT, &product);
+    let sent_product = ch.send(LABEL_PRODUCT, &product);
     // 3. The point.
-    let s = draw_generator(t);
+    let s = draw_generator_with(ch);
     let (mu, kappa) = place_weights(s, shape.pack());
     let mut value = poly_eval(&product, s);
     let basis = PowerBasis::new(s).expect("a drawn s generates the field");
@@ -677,7 +767,7 @@ pub(crate) fn prove_layer(trace: &Trace, layer: usize, shape: Shape, claim: &Cla
                 *h ^= e * sums[base + d];
             }
         }
-        let x = pack_round(t, &mut packs, h[0], h[1], h[2], &mut value);
+        let x = pack_round_with(ch, &mut packs, h[0], h[1], h[2], &mut value);
         rho_y.push(x);
         sums = sums.chunks_exact(3).map(|v| quad_at(v[0], v[1], v[2], x)).collect();
     }
@@ -691,7 +781,7 @@ pub(crate) fn prove_layer(trace: &Trace, layer: usize, shape: Shape, claim: &Cla
         let (q0, q1, qinf) = tail_round(&rows, &lin, &claim.weights, &claim.point[i + 1..], need_one);
         // The claim is `(1 + r) q(0) + r q(1)`.
         let q1 = if need_one { q1 } else { (value ^ q0 ^ r * q0) * r.inverse() };
-        let x = pack_round(t, &mut packs, q0, q1, qinf, &mut value);
+        let x = pack_round_with(ch, &mut packs, q0, q1, qinf, &mut value);
         rho_y.push(x);
         rows = fold_rows(&rows, x);
     }
@@ -712,9 +802,9 @@ pub(crate) fn prove_layer(trace: &Trace, layer: usize, shape: Shape, claim: &Cla
     let mut rho_x = Vec::with_capacity(ROW_VARS);
     for _ in 0..ROW_VARS {
         let h = position_round(&tables, kappa);
-        positions.extend_from_slice(&[h[0], h[2], h[3]]);
-        t.absorb_ext(LABEL_POSITION, &[h[0], h[2], h[3]]);
-        let x = t.challenge_ext();
+        let sent = ch.send(LABEL_POSITION, &[h[0], h[2], h[3]]);
+        positions.extend_from_slice(&sent);
+        let x = ch.draw();
         value = h[0] ^ x * (h[1] ^ x * (h[2] ^ x * h[3]));
         rho_x.push(x);
         tables = tables
@@ -724,24 +814,96 @@ pub(crate) fn prove_layer(trace: &Trace, layer: usize, shape: Shape, claim: &Cla
     }
     let [w_at, t0, t1, t2] = tables[0];
     debug_assert_eq!(value, w_at * (kappa * t0 ^ (kappa ^ t1) * t2), "the position rounds keep the claim");
-    let values = [t0, t1, t2];
-    t.absorb_ext(LABEL_VALUES, &values);
+    let sent_vals = ch.send(LABEL_VALUES, &[t0, t1, t2]);
+    let values = [sent_vals[0], sent_vals[1], sent_vals[2]];
 
     // 6. Batching and the linear map.
-    let beta = t.challenge_ext();
+    let beta = ch.draw();
     let mut weights = ChiGate::wiring_vector(&eq_table(&rho_x), beta);
     weights.truncate(STATE_BITS);
     let next = Claim { value: t0 ^ beta * (t1 ^ beta * t2), mu, point: rho_y, weights };
-    (LayerProof { product, packs, positions, values }, next)
+    (LayerProof { product: sent_product, packs, positions, values }, next)
 }
 
 /// The verifier's side of [`prove_layer`]: the claim on the layer's input, or which check failed
 /// (`true` for the product polynomial's projection, `false` for the sum-checks' end).
 pub fn verify_layer(shape: Shape, claim: &Claim, proof: &LayerProof, t: &mut BinTranscript) -> Result<Claim, bool> {
+    let (mut next, val) = verify_layer_with(shape, claim, claim.value, proof, &mut PlainGkrAlgebra, t)?;
+    next.value = val;
+    Ok(next)
+}
+
+pub(crate) fn verify_layer_with<A: GkrAlgebra>(
+    shape: Shape,
+    claim_pub: &Claim,
+    claim_val: A::V,
+    proof: &LayerProof,
+    alg: &mut A,
+    t: &mut BinTranscript,
+) -> Result<(Claim, A::V), bool> {
     // 2. The product polynomial meets the claim.
-    let pi = projection(&claim.mu);
+    let pi = projection(&claim_pub.mu);
+    let prod_v = alg.recv(t, LABEL_PRODUCT, &proof.product);
+    let projected = pi.iter().zip(&prod_v).fold(A::V::from(BinExt::ZERO), |a, (&p, u)| a + u.clone() * p);
+    if !alg.zero(projected + claim_val) {
+        return Err(true);
+    }
+    let s = draw_generator(t);
+    let (mu, kappa) = place_weights(s, shape.pack());
+    let mut value = poly_eval_v(&prod_v, s);
+    // 4. The packs.
+    let mut rho_y = Vec::with_capacity(shape.y_vars);
+    for (c, &r) in proof.packs.chunks_exact(2).zip(&claim_pub.point) {
+        let cv = alg.recv(t, LABEL_PACK, c);
+        let x = t.challenge_ext();
+        let c0 = value + (cv[0].clone() + cv[1].clone()) * r;
+        value = c0 + cv[0].clone() * x + cv[1].clone() * (x * x);
+        rho_y.push(x);
+    }
+    // 5. The positions.
+    let mut rho_x = Vec::with_capacity(ROW_VARS);
+    for c in proof.positions.chunks_exact(3) {
+        let cv = alg.recv(t, LABEL_POSITION, c);
+        let x = t.challenge_ext();
+        let c1 = value + cv[1].clone() + cv[2].clone();
+        value = cv[0].clone() + c1 * x + cv[1].clone() * (x * x) + cv[2].clone() * (x * x * x);
+        rho_x.push(x);
+    }
+    let ex = eq_table(&rho_x);
+    let w_at = dot(&claim_pub.weights, &ex[..STATE_BITS]);
+    let tv = alg.recv(t, LABEL_VALUES, &proof.values);
+    let prod12 = alg.mul(tv[1].clone() + A::V::from(kappa), tv[2].clone());
+    let rhs = (tv[0].clone() * kappa + prod12) * w_at;
+    if !alg.zero(value + rhs) {
+        return Err(false);
+    }
+    // 6.
+    let beta = t.challenge_ext();
+    let mut weights = ChiGate::wiring_vector(&ex, beta);
+    weights.truncate(STATE_BITS);
+    let next_val = tv[0].clone() + tv[1].clone() * beta + tv[2].clone() * (beta * beta);
+    Ok((Claim { value: BinExt::ZERO, mu, point: rho_y, weights }, next_val))
+}
+
+/// Deferred/holographic layer verifier: runs the exact same Fiat-Shamir transcript checks as
+/// [`verify_layer`] WITHOUT computing `eq_table(&rho_x)` (2048 entries), `dot(..., 1600)`, or
+/// `ChiGate::wiring_vector` (3200 mults). Instead it invokes `eval_w_at(rho_x)` to obtain `w_at`
+/// (either analytical `eq_prefix_1600` on the top layer or prover-supplied linear advice deferred
+/// to a carried public-matrix claim) and returns `(next_value, next_mu, rho_y, rho_x, beta)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn verify_layer_deferred(
+    shape: Shape,
+    value_in: BinExt,
+    mu_in: &[BinExt],
+    point_in: &[BinExt],
+    proof: &LayerProof,
+    t: &mut BinTranscript,
+    eval_w_at: impl FnOnce(&[BinExt; ROW_VARS]) -> BinExt,
+) -> Result<(BinExt, Vec<BinExt>, Vec<BinExt>, [BinExt; ROW_VARS], BinExt), bool> {
+    // 2. The product polynomial meets the claim.
+    let pi = projection(mu_in);
     let projected = pi.iter().zip(&proof.product).fold(BinExt::ZERO, |a, (&p, &u)| a ^ p * u);
-    if projected != claim.value {
+    if projected != value_in {
         return Err(true);
     }
     t.absorb_ext(LABEL_PRODUCT, &proof.product);
@@ -750,7 +912,7 @@ pub fn verify_layer(shape: Shape, claim: &Claim, proof: &LayerProof, t: &mut Bin
     let mut value = poly_eval(&proof.product, s);
     // 4. The packs.
     let mut rho_y = Vec::with_capacity(shape.y_vars);
-    for (c, &r) in proof.packs.chunks_exact(2).zip(&claim.point) {
+    for (c, &r) in proof.packs.chunks_exact(2).zip(point_in) {
         let (c1, c2) = (c[0], c[1]);
         let c0 = value ^ r * (c1 ^ c2);
         t.absorb_ext(LABEL_PACK, c);
@@ -759,17 +921,16 @@ pub fn verify_layer(shape: Shape, claim: &Claim, proof: &LayerProof, t: &mut Bin
         rho_y.push(x);
     }
     // 5. The positions.
-    let mut rho_x = Vec::with_capacity(ROW_VARS);
-    for c in proof.positions.chunks_exact(3) {
+    let mut rho_x = [BinExt::ZERO; ROW_VARS];
+    for (slot, c) in rho_x.iter_mut().zip(proof.positions.chunks_exact(3)) {
         let (c0, c2, c3) = (c[0], c[1], c[2]);
         let c1 = value ^ c2 ^ c3;
         t.absorb_ext(LABEL_POSITION, c);
         let x = t.challenge_ext();
         value = c0 ^ x * (c1 ^ x * (c2 ^ x * c3));
-        rho_x.push(x);
+        *slot = x;
     }
-    let ex = eq_table(&rho_x);
-    let w_at = dot(&claim.weights, &ex[..STATE_BITS]);
+    let w_at = eval_w_at(&rho_x);
     let [t0, t1, t2] = proof.values;
     if value != w_at * (kappa * t0 ^ (kappa ^ t1) * t2) {
         return Err(false);
@@ -777,9 +938,7 @@ pub fn verify_layer(shape: Shape, claim: &Claim, proof: &LayerProof, t: &mut Bin
     t.absorb_ext(LABEL_VALUES, &proof.values);
     // 6.
     let beta = t.challenge_ext();
-    let mut weights = ChiGate::wiring_vector(&ex, beta);
-    weights.truncate(STATE_BITS);
-    Ok(Claim { value: t0 ^ beta * (t1 ^ beta * t2), mu, point: rho_y, weights })
+    Ok((t0 ^ beta * (t1 ^ beta * t2), mu, rho_y, rho_x, beta))
 }
 
 /// Elements of a layer's proof: `(product, packs, positions, values)`.

@@ -44,7 +44,8 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dreggference_wire::mldsa44::mldsa44_verify;
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTarget, BinZkProfile};
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_slab::blinded_port::{
@@ -55,12 +56,21 @@ use dsig_slab::blinded_port::{
 };
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use dsig_slab::zk::ZkPcsMode;
+use panzk_zktls::pqtlsn_bridge::{
+    JORTS_EV80_PK_LEN, PQTLSN_STATEMENT_MLDSA_CONTEXT, PQTLSN_STATEMENT_SHARED_LEN, PqSeatPin,
+    PqSeatScheme, PqTlsnCommittee, PqTlsnSeatEndorsement, PqTlsnWireStatement, jorts_ev80_verify,
+    pq_seat_key_hash,
+};
 
 use crate::bushel_host::{
     AssetDelta, AuthGrant, BushelId, CapTurn, Digest50, InstanceId, PrincipalId, digest50,
     words_bytes,
 };
 use crate::dark_batch::{DarkBatchError, DarkFbaSettlement, DarkSettled, edge_flows, verify_dark_fba_settlement};
+use crate::defeasible_intent::{
+    ATOM_FILL_AUTHORIZED, DefeasiblePolicyCert, WfStatus, policy_program, status_bits,
+    verify_defeasible_policy, wf_bits,
+};
 use crate::layerless_spine::{
     ConservationK4Leg, ConservationK4Proof, EnvelopeBucket, PermutedConservationK4Proof,
     PermutedRawLeg, SpineError, TurnEnvelope, TurnProof, prove_conservation_k4_proof,
@@ -69,8 +79,13 @@ use crate::layerless_spine::{
 };
 use crate::residual_membrane::{
     CapturedMembrane, MembraneError, MembraneFillProof, MembraneFillStatement, ResidualCircuitVk,
+    SemDslMembraneFillProof, SemDslMembraneFillStatement, SemDslMembraneVk,
     prove_membrane_fill_with_mode, verify_membrane_fill_with_mode,
+    verify_semdsl_membrane_fill_with_mode,
 };
+use crate::sem_vm::{SemOutcome, SemVmStatement, SemVmZkProof};
+use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
+use crate::zolean::{BusPortDir, ZoleanCert, ZoleanDomain, ZoleanProof};
 
 /// Buyer inner port word indices matching `Dsig.Category.BlindedPortSlab.buyerLeg`.
 pub const BUYER_PORT_WORDS: [usize; 3] = [3, 4, 5];
@@ -108,6 +123,8 @@ pub enum CoReceiptError {
     DarkFba(DarkBatchError),
     /// The batch's matcher fee claim is not the fee its makers authorized.
     MatcherFee(&'static str),
+    /// Expressive `SemDsl` / `DRGLINK/BUS/v1` (`commit48`) membrane or theorem/oracle discharge failed.
+    SemBusPredicateRejected(String),
 }
 
 impl From<DarkBatchError> for CoReceiptError {
@@ -341,6 +358,604 @@ pub fn derive_handoff_port_salt(
     out
 }
 
+/// Exact 25-byte ASCII prefix binding an expressive `SemDsl` / `DRGLINK/BUS/v1` predicate pin into `r_port`.
+pub const SEM_BUS_SALT_DOMAIN_TAG: &[u8] = b"BLIND_PORT_SEM_BUS_PIN_V1";
+
+/// Mix optional [`CapHandoff`] and [`SemBusPredicatePin`] digests into `r_port`, preserving exact
+/// backward compatibility when `sem_bus_digest` is `None`.
+pub fn derive_bound_port_salt(
+    r_port_base: &PortSalt256,
+    handoff_digest: Option<&Digest50>,
+    sem_bus_digest: Option<&Digest50>,
+) -> PortSalt256 {
+    let after_handoff = match handoff_digest {
+        Some(hd) => derive_handoff_port_salt(r_port_base, hd),
+        None => *r_port_base,
+    };
+    match sem_bus_digest {
+        None => after_handoff,
+        Some(sd) => {
+            let mut preimage = Vec::with_capacity(
+                SEM_BUS_SALT_DOMAIN_TAG.len() + after_handoff.len() + sd.len(),
+            );
+            preimage.extend_from_slice(SEM_BUS_SALT_DOMAIN_TAG);
+            preimage.extend_from_slice(&after_handoff);
+            preimage.extend_from_slice(sd);
+            let mut out = [0u8; 32];
+            turboshake256(&preimage, BLIND_PORT_DOMAIN_BYTE, &mut out);
+            out
+        }
+    }
+}
+
+/// Canonical 48-byte `DRGLINK/BUS/v1` commitment derived from a `(t, N)` quorum-attested
+/// `pqtlsn/statement` v1 [`PqTlsnWireStatement`].
+pub fn pqtlsn_statement_commit48(bus_schema: u64, stmt: &PqTlsnWireStatement) -> BinDigest {
+    let d = stmt.digest();
+    let words: [u64; 4] =
+        core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * (i + 1)].try_into().unwrap()));
+    crate::bus_commit256_to_digest48(bus_schema, words)
+}
+
+/// Expressive `SemDsl` / `.zolean` / `DefeasibleReasonsAndIntention` / `pqtlsn` predicate kind
+/// pinned by a maker's [`CoReceipt`] over `DRGLINK/BUS/v1` (`48`-byte `commit48`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SemBusPredicateKind {
+    /// Any Lean-emitted `SemDsl` (`SVB6` `.sembook`) residual program proved in hiding ZK.
+    SemDslBook {
+        vk: SemDslMembraneVk,
+        required_pre_root: Option<[u64; 4]>,
+        bind_amount_to_arg0: bool,
+    },
+    /// Lean-emitted `DefeasibleReasonsAndIntention` 3-valued coalgebraic policy (`defeasible_policy.sembook`).
+    DefeasiblePolicy {
+        required_supported_mask: u64,
+    },
+    /// Closed `.zolean` theorem (`ZkLean` or `ZkHol`, zero `sorryAx`) exporting a `DRGLINK/BUS/v1` port.
+    ZoleanTheorem {
+        domain: ZoleanDomain,
+        env_root: BinDigest,
+        goal_expr_hash: BinDigest,
+    },
+    /// Post-quantum `(t, N)` notary-committee `pqtlsn/statement` v1 attested web fact.
+    PqTlsnFact {
+        committee: PqTlsnCommittee,
+        expected_server_id: [u8; 32],
+        expected_template: Option<[u8; 32]>,
+        min_timestamp: u64,
+        max_timestamp: u64,
+    },
+}
+
+/// Maker-pinned `DRGLINK/BUS/v1` (`commit48`) expressive predicate gate on a [`CoReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemBusPredicatePin {
+    pub bus_schema: u64,
+    pub required_commit48: Option<BinDigest>,
+    pub kind: SemBusPredicateKind,
+}
+
+impl SemBusPredicatePin {
+    pub fn digest(&self) -> Digest50 {
+        digest50(b"bushel.co_receipt.sem_bus_pin.v1", &[&self.to_wire_bytes()])
+    }
+
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = WireWriter::new();
+        out.raw(b"SBP1");
+        out.u64(self.bus_schema);
+        match &self.required_commit48 {
+            Some(c) => {
+                out.flag(true);
+                out.raw(c);
+            }
+            None => out.flag(false),
+        }
+        match &self.kind {
+            SemBusPredicateKind::SemDslBook { vk, required_pre_root, bind_amount_to_arg0 } => {
+                out.u8(0);
+                out.blob(&vk.to_wire_bytes());
+                match required_pre_root {
+                    Some(pr) => {
+                        out.flag(true);
+                        for &w in pr {
+                            out.u64(w);
+                        }
+                    }
+                    None => out.flag(false),
+                }
+                out.flag(*bind_amount_to_arg0);
+            }
+            SemBusPredicateKind::DefeasiblePolicy { required_supported_mask } => {
+                out.u8(1);
+                out.u64(*required_supported_mask);
+            }
+            SemBusPredicateKind::ZoleanTheorem { domain, env_root, goal_expr_hash } => {
+                out.u8(2);
+                out.u8(match domain {
+                    ZoleanDomain::ZkLean => 0,
+                    ZoleanDomain::ZkHol => 1,
+                });
+                out.raw(env_root);
+                out.raw(goal_expr_hash);
+            }
+            SemBusPredicateKind::PqTlsnFact {
+                committee,
+                expected_server_id,
+                expected_template,
+                min_timestamp,
+                max_timestamp,
+            } => {
+                out.u8(3);
+                out.usize(committee.threshold());
+                out.u32(u32::try_from(committee.size()).expect("committee size fits u32"));
+                for seat in committee.seats() {
+                    out.raw(&seat.scheme.tag_bytes());
+                    out.raw(&seat.key_hash);
+                }
+                out.raw(expected_server_id);
+                match expected_template {
+                    Some(t) => {
+                        out.flag(true);
+                        out.raw(t);
+                    }
+                    None => out.flag(false),
+                }
+                out.u64(*min_timestamp);
+                out.u64(*max_timestamp);
+            }
+        }
+        out.finish()
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = WireReader::new(bytes)?;
+        if r.take(4)? != b"SBP1" {
+            return Err(WireError::Invalid("SemBusPredicatePin magic"));
+        }
+        let bus_schema = r.u64()?;
+        let required_commit48 = if r.flag()? {
+            let c: [u8; BIN_DIGEST_BYTES] = r.arr()?;
+            Some(c)
+        } else {
+            None
+        };
+        let kind = match r.u8()? {
+            0 => {
+                let vk = SemDslMembraneVk::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?;
+                let required_pre_root = if r.flag()? {
+                    Some([r.u64()?, r.u64()?, r.u64()?, r.u64()?])
+                } else {
+                    None
+                };
+                let bind_amount_to_arg0 = r.flag()?;
+                SemBusPredicateKind::SemDslBook { vk, required_pre_root, bind_amount_to_arg0 }
+            }
+            1 => SemBusPredicateKind::DefeasiblePolicy { required_supported_mask: r.u64()? },
+            2 => {
+                let domain = match r.u8()? {
+                    0 => ZoleanDomain::ZkLean,
+                    1 => ZoleanDomain::ZkHol,
+                    _ => return Err(WireError::Invalid("ZoleanDomain tag")),
+                };
+                let env_root: [u8; BIN_DIGEST_BYTES] = r.arr()?;
+                let goal_expr_hash: [u8; BIN_DIGEST_BYTES] = r.arr()?;
+                SemBusPredicateKind::ZoleanTheorem { domain, env_root, goal_expr_hash }
+            }
+            3 => {
+                let threshold = r.usize()?;
+                let n = r.count(52, 255)?;
+                let mut seats = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let tag: [u8; 2] = r.arr()?;
+                    let scheme = PqSeatScheme::from_tag_bytes(tag)
+                        .ok_or(WireError::Invalid("PqSeatScheme tag"))?;
+                    let key_hash: Digest50 = r.arr()?;
+                    seats.push(PqSeatPin { scheme, key_hash });
+                }
+                let committee = PqTlsnCommittee::new(threshold, seats)
+                    .map_err(|_| WireError::Invalid("PqTlsnCommittee"))?;
+                let expected_server_id: [u8; 32] = r.arr()?;
+                let expected_template = if r.flag()? {
+                    let t: [u8; 32] = r.arr()?;
+                    Some(t)
+                } else {
+                    None
+                };
+                let min_timestamp = r.u64()?;
+                let max_timestamp = r.u64()?;
+                SemBusPredicateKind::PqTlsnFact {
+                    committee,
+                    expected_server_id,
+                    expected_template,
+                    min_timestamp,
+                    max_timestamp,
+                }
+            }
+            _ => return Err(WireError::Invalid("SemBusPredicateKind tag")),
+        };
+        r.end()?;
+        Ok(Self { bus_schema, required_commit48, kind })
+    }
+}
+
+/// Proof payload discharging a maker's [`SemBusPredicatePin`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SemBusDischargePayload {
+    SemDslBook {
+        stmt: SemDslMembraneFillStatement,
+        proof: SemDslMembraneFillProof,
+    },
+    DefeasiblePolicy(Box<DefeasiblePolicyCert>),
+    ZoleanTheorem(Box<ZoleanCert>),
+    PqTlsnFact {
+        wire_statement: PqTlsnWireStatement,
+        endorsements: Vec<PqTlsnSeatEndorsement>,
+    },
+}
+
+/// Verified `DRGLINK/BUS/v1` (`48`-byte `commit48`) discharge attached to a [`CounterpartyFill`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemBusPredicateDischarge {
+    pub commit48: BinDigest,
+    pub payload: SemBusDischargePayload,
+}
+
+impl SemBusPredicateDischarge {
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = WireWriter::new();
+        out.raw(b"SBD1");
+        out.raw(&self.commit48);
+        match &self.payload {
+            SemBusDischargePayload::SemDslBook { stmt, proof } => {
+                out.u8(0);
+                out.blob(&stmt.to_wire_bytes());
+                out.blob(&proof.to_wire_bytes());
+            }
+            SemBusDischargePayload::DefeasiblePolicy(cert) => {
+                out.u8(1);
+                out.u8(match cert.profile {
+                    BinZkProfile::Everyday80 => 0,
+                    BinZkProfile::Standard128 => 1,
+                    BinZkProfile::Qrom148 => 2,
+                });
+                out.raw(&cert.book_digest);
+                out.u64(cert.statement.entry_region);
+                out.u64(cert.statement.arg0);
+                out.u64(cert.statement.arg1);
+                out.u64(cert.statement.fuel_limit);
+                for w in cert.statement.pre_root {
+                    out.u64(w);
+                }
+                out.u64(cert.statement.ret0);
+                out.u64(cert.statement.fuel_out);
+                out.u64(cert.statement.outcome as u64);
+                for w in cert.statement.settled_root {
+                    out.u64(w);
+                }
+                out.u64(cert.bus_schema);
+                for w in cert.bus_commit {
+                    out.u64(w);
+                }
+                out.blob(&cert.proof.to_bytes());
+            }
+            SemBusDischargePayload::ZoleanTheorem(cert) => {
+                out.u8(2);
+                out.blob(&cert.to_bytes());
+            }
+            SemBusDischargePayload::PqTlsnFact { wire_statement, endorsements } => {
+                out.u8(3);
+                out.raw(&wire_statement.to_bytes());
+                out.u32(u32::try_from(endorsements.len()).expect("endorsements fit u32"));
+                for e in endorsements {
+                    out.usize(e.seat);
+                    out.raw(&e.scheme.tag_bytes());
+                    out.blob(&e.public_key);
+                    out.blob(&e.signature);
+                }
+            }
+        }
+        out.finish()
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = WireReader::new(bytes)?;
+        if r.take(4)? != b"SBD1" {
+            return Err(WireError::Invalid("SemBusPredicateDischarge magic"));
+        }
+        let commit48: [u8; BIN_DIGEST_BYTES] = r.arr()?;
+        let payload = match r.u8()? {
+            0 => {
+                let stmt = SemDslMembraneFillStatement::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?;
+                let proof = SemDslMembraneFillProof::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?;
+                SemBusDischargePayload::SemDslBook { stmt, proof }
+            }
+            1 => {
+                let profile = match r.u8()? {
+                    0 => BinZkProfile::Everyday80,
+                    1 => BinZkProfile::Standard128,
+                    2 => BinZkProfile::Qrom148,
+                    _ => return Err(WireError::Invalid("DefeasiblePolicyCert profile")),
+                };
+                let book_digest: [u8; BIN_DIGEST_BYTES] = r.arr()?;
+                let entry_region = r.u64()?;
+                let arg0 = r.u64()?;
+                let arg1 = r.u64()?;
+                let fuel_limit = r.u64()?;
+                let pre_root = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+                let ret0 = r.u64()?;
+                let fuel_out = r.u64()?;
+                let outcome = SemOutcome::from_u64(r.u64()?)
+                    .ok_or(WireError::Invalid("DefeasiblePolicyCert outcome"))?;
+                let settled_root = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+                let bus_schema = r.u64()?;
+                let bus_commit = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+                let proof = SemVmZkProof::from_bytes(r.blob(MAX_WIRE_BYTES)?)
+                    .ok_or(WireError::Invalid("DefeasiblePolicyCert SemVmZkProof"))?;
+                SemBusDischargePayload::DefeasiblePolicy(Box::new(DefeasiblePolicyCert {
+                    profile,
+                    book_digest,
+                    statement: SemVmStatement {
+                        entry_region,
+                        arg0,
+                        arg1,
+                        fuel_limit,
+                        pre_root,
+                        ret0,
+                        fuel_out,
+                        outcome,
+                        settled_root,
+                    },
+                    proof,
+                    bus_schema,
+                    bus_commit,
+                }))
+            }
+            2 => {
+                let cert = ZoleanCert::from_bytes(r.blob(MAX_WIRE_BYTES)?)
+                    .ok_or(WireError::Invalid("ZoleanCert"))?;
+                SemBusDischargePayload::ZoleanTheorem(Box::new(cert))
+            }
+            3 => {
+                let raw_stmt = r.take(PQTLSN_STATEMENT_SHARED_LEN)?;
+                let wire_statement = PqTlsnWireStatement::from_bytes(raw_stmt)
+                    .map_err(|_| WireError::Invalid("PqTlsnWireStatement"))?;
+                let n = r.count(16, 255)?;
+                let mut endorsements = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let seat = r.usize()?;
+                    let tag: [u8; 2] = r.arr()?;
+                    let scheme = PqSeatScheme::from_tag_bytes(tag)
+                        .ok_or(WireError::Invalid("PqSeatScheme tag"))?;
+                    let public_key = r.blob(16_384)?.to_vec();
+                    let signature = r.blob(32_768)?.to_vec();
+                    endorsements.push(PqTlsnSeatEndorsement {
+                        seat,
+                        scheme,
+                        public_key,
+                        signature,
+                    });
+                }
+                SemBusDischargePayload::PqTlsnFact { wire_statement, endorsements }
+            }
+            _ => return Err(WireError::Invalid("SemBusDischargePayload tag")),
+        };
+        r.end()?;
+        Ok(Self { commit48, payload })
+    }
+
+    /// Verify this discharge against `pin`, `traded_amount`, and `(profile, mode)`.
+    pub fn verify(
+        &self,
+        pin: &SemBusPredicatePin,
+        traded_amount: u64,
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
+    ) -> Result<(), CoReceiptError> {
+        if let Some(req) = &pin.required_commit48 {
+            if &self.commit48 != req {
+                return Err(CoReceiptError::SemBusPredicateRejected(
+                    "discharge commit48 does not match required_commit48".into(),
+                ));
+            }
+        }
+        match (&pin.kind, &self.payload) {
+            (
+                SemBusPredicateKind::SemDslBook { vk, required_pre_root, bind_amount_to_arg0 },
+                SemBusDischargePayload::SemDslBook { stmt, proof },
+            ) => {
+                if vk.bus_schema != pin.bus_schema || stmt.bus_commit48 != self.commit48 {
+                    return Err(CoReceiptError::SemBusPredicateRejected(
+                        "SemDslBook schema or commit48 mismatch".into(),
+                    ));
+                }
+                if let Some(req_pre) = required_pre_root {
+                    if &stmt.sem_statement.pre_root != req_pre {
+                        return Err(CoReceiptError::SemBusPredicateRejected(
+                            "SemDslBook pre_root mismatch".into(),
+                        ));
+                    }
+                }
+                if *bind_amount_to_arg0 && stmt.sem_statement.arg0 != traded_amount {
+                    return Err(CoReceiptError::SemBusPredicateRejected(format!(
+                        "SemDslBook arg0 {} != traded_amount {traded_amount}",
+                        stmt.sem_statement.arg0
+                    )));
+                }
+                verify_semdsl_membrane_fill_with_mode(vk, stmt, profile, mode, proof)?;
+                Ok(())
+            }
+            (
+                SemBusPredicateKind::DefeasiblePolicy { required_supported_mask },
+                SemBusDischargePayload::DefeasiblePolicy(cert),
+            ) => {
+                if cert.profile != profile || cert.bus_schema != pin.bus_schema {
+                    return Err(CoReceiptError::SemBusPredicateRejected(
+                        "DefeasiblePolicy profile or bus_schema mismatch".into(),
+                    ));
+                }
+                if cert.bus_commit48() != self.commit48 {
+                    return Err(CoReceiptError::SemBusPredicateRejected(
+                        "DefeasiblePolicy bus_commit48 mismatch".into(),
+                    ));
+                }
+                verify_defeasible_policy(cert).map_err(|e| {
+                    CoReceiptError::SemBusPredicateRejected(format!("DefeasiblePolicy rejected: {e:?}"))
+                })?;
+                let model = wf_bits(&policy_program(cert.statement.arg0, cert.statement.arg1));
+                if status_bits(model, ATOM_FILL_AUTHORIZED) != WfStatus::Supported
+                    || (model.0 & *required_supported_mask) != *required_supported_mask
+                {
+                    return Err(CoReceiptError::SemBusPredicateRejected(
+                        "DefeasiblePolicy required atoms not Supported in 3-valued VGRS model".into(),
+                    ));
+                }
+                Ok(())
+            }
+            (
+                SemBusPredicateKind::ZoleanTheorem { domain, env_root, goal_expr_hash },
+                SemBusDischargePayload::ZoleanTheorem(cert),
+            ) => {
+                if &cert.domain != domain || !matches!(cert.proof, ZoleanProof::Zk(_)) {
+                    return Err(CoReceiptError::SemBusPredicateRejected(
+                        "ZoleanTheorem domain mismatch or non-hiding proof".into(),
+                    ));
+                }
+                let target = match profile {
+                    BinZkProfile::Everyday80 => BinTarget::Classical128,
+                    BinZkProfile::Standard128 => BinTarget::Qrom128,
+                    BinZkProfile::Qrom148 => BinTarget::Qrom148,
+                };
+                cert.verify_closed(env_root, goal_expr_hash, profile, target)
+                    .map_err(|e| {
+                        CoReceiptError::SemBusPredicateRejected(format!(
+                            "ZoleanTheorem verify_closed failed: {e:?}"
+                        ))
+                    })?;
+                if *domain == ZoleanDomain::ZkLean {
+                    let exported = cert.bus_port_commits.iter().any(|p| {
+                        p.direction == BusPortDir::Export
+                            && p.schema == pin.bus_schema
+                            && p.commit == self.commit48
+                    });
+                    if !exported {
+                        return Err(CoReceiptError::SemBusPredicateRejected(
+                            "ZoleanCert does not export pinned (bus_schema, commit48)".into(),
+                        ));
+                    }
+                } else {
+                    let hol_commit = crate::bus_commit256_to_digest48(
+                        pin.bus_schema,
+                        [
+                            u64::from_le_bytes(goal_expr_hash[0..8].try_into().unwrap()),
+                            u64::from_le_bytes(goal_expr_hash[8..16].try_into().unwrap()),
+                            u64::from_le_bytes(goal_expr_hash[16..24].try_into().unwrap()),
+                            u64::from_le_bytes(goal_expr_hash[24..32].try_into().unwrap()),
+                        ],
+                    );
+                    if self.commit48 != hol_commit {
+                        return Err(CoReceiptError::SemBusPredicateRejected(
+                            "ZkHol goal commit48 mismatch".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            (
+                SemBusPredicateKind::PqTlsnFact {
+                    committee,
+                    expected_server_id,
+                    expected_template,
+                    min_timestamp,
+                    max_timestamp,
+                },
+                SemBusDischargePayload::PqTlsnFact { wire_statement, endorsements },
+            ) => {
+                if &wire_statement.server_id != expected_server_id {
+                    return Err(CoReceiptError::SemBusPredicateRejected(
+                        "PqTlsnFact server_id mismatch".into(),
+                    ));
+                }
+                if let Some(req_tmpl) = expected_template {
+                    if &wire_statement.template != req_tmpl {
+                        return Err(CoReceiptError::SemBusPredicateRejected(
+                            "PqTlsnFact template mismatch".into(),
+                        ));
+                    }
+                }
+                if wire_statement.time_unix < *min_timestamp || wire_statement.time_unix > *max_timestamp {
+                    return Err(CoReceiptError::SemBusPredicateRejected(
+                        "PqTlsnFact timestamp outside window".into(),
+                    ));
+                }
+                if endorsements.len() < committee.threshold() {
+                    return Err(CoReceiptError::SemBusPredicateRejected(
+                        "PqTlsnFact endorsements below committee threshold".into(),
+                    ));
+                }
+                let encoded = wire_statement.to_bytes();
+                let stmt_digest = wire_statement.digest();
+                let seats = committee.seats();
+                let mut prev_seat = None;
+                for e in endorsements {
+                    if prev_seat.is_some_and(|p| e.seat <= p) {
+                        return Err(CoReceiptError::SemBusPredicateRejected(
+                            "PqTlsnFact endorsements not strictly ascending".into(),
+                        ));
+                    }
+                    prev_seat = Some(e.seat);
+                    let Some(pin_seat) = seats.get(e.seat) else {
+                        return Err(CoReceiptError::SemBusPredicateRejected(
+                            "PqTlsnFact seat index out of range".into(),
+                        ));
+                    };
+                    if pin_seat.scheme != e.scheme
+                        || e.public_key.len() != e.scheme.public_key_len()
+                        || e.signature.len() != e.scheme.signature_len()
+                        || pq_seat_key_hash(e.scheme, &e.public_key) != pin_seat.key_hash
+                    {
+                        return Err(CoReceiptError::SemBusPredicateRejected(
+                            "PqTlsnFact seat key or scheme does not match committee pin".into(),
+                        ));
+                    }
+                    let sig_ok = match e.scheme {
+                        PqSeatScheme::MlDsa87 => {
+                            wire_statement.verify_mldsa87(&e.public_key, &e.signature)
+                        }
+                        PqSeatScheme::MlDsa44 => mldsa44_verify(
+                            &e.public_key,
+                            &encoded,
+                            PQTLSN_STATEMENT_MLDSA_CONTEXT,
+                            &e.signature,
+                        ),
+                        PqSeatScheme::JortsEv80 { height } => {
+                            let pk: &[u8; JORTS_EV80_PK_LEN] =
+                                e.public_key.as_slice().try_into().unwrap();
+                            jorts_ev80_verify(pk, usize::from(height), &stmt_digest, &e.signature)
+                                .is_some()
+                        }
+                    };
+                    if !sig_ok {
+                        return Err(CoReceiptError::SemBusPredicateRejected(format!(
+                            "PqTlsnFact seat {} signature invalid",
+                            e.seat
+                        )));
+                    }
+                }
+                if pqtlsn_statement_commit48(pin.bus_schema, wire_statement) != self.commit48 {
+                    return Err(CoReceiptError::SemBusPredicateRejected(
+                        "PqTlsnFact commit48 does not match attested statement".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(CoReceiptError::SemBusPredicateRejected(
+                "SemBusPredicateDischarge variant does not match SemBusPredicatePin kind".into(),
+            )),
+        }
+    }
+}
+
 /// Party A's asynchronous half-turn **Co-Receipt / Guarded Hole (`PendingForm`)**, matching
 /// `PanZk.Bushel.CoReceipt`. Carries ZERO private witness of Party A.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,6 +985,9 @@ pub struct CoReceipt {
     pub expiry_era: Option<u64>,
     /// Optional capability slot introduction bound into `port_ticket` and executed atomically on acceptance.
     pub cap_handoff: Option<CapHandoff>,
+    /// Optional expressive `SemDsl` / `.zolean` / `DefeasiblePolicy` / `pqtlsn` `DRGLINK/BUS/v1`
+    /// (`commit48`) predicate pin bound into `port_ticket` and `leg_a_statement`.
+    pub sem_bus_pin: Option<SemBusPredicatePin>,
     pub profile: BinZkProfile,
     pub mode: ZkPcsMode,
 }
@@ -396,6 +1014,8 @@ pub struct CounterpartyFill {
     pub fill_stmt: MembraneFillStatement,
     /// Real hiding `ZkSlab` proof of the filled residual `.slbc` membrane.
     pub fill_proof: MembraneFillProof,
+    /// Optional verified `DRGLINK/BUS/v1` (`commit48`) discharge satisfying [`CoReceipt::sem_bus_pin`].
+    pub sem_bus_discharge: Option<SemBusPredicateDischarge>,
 }
 
 /// Fully assembled, publicly verifiable 2-party balanced `MixedJoint` turn ready for acceptance by
@@ -434,6 +1054,7 @@ fn co_receipt_leg_a_statement(
     hole_predicate: HolePredicate,
     expiry_era: Option<u64>,
     cap_handoff_digest: Option<&Digest50>,
+    sem_bus_pin_digest: Option<&Digest50>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"panzk-zkvm/co-receipt/leg-a/v2");
@@ -467,6 +1088,10 @@ fn co_receipt_leg_a_statement(
         }
         None => out.push(0),
     }
+    if let Some(sd) = sem_bus_pin_digest {
+        out.push(1);
+        out.extend_from_slice(sd);
+    }
     out
 }
 
@@ -480,6 +1105,7 @@ fn co_receipt_leg_b_statement(
     leg_b_inner_pub_io: &[u64],
     fill_stmt: &MembraneFillStatement,
     cap_handoff_digest: Option<&Digest50>,
+    sem_bus_commit48: Option<&BinDigest>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"panzk-zkvm/co-receipt/leg-b/v2");
@@ -498,6 +1124,10 @@ fn co_receipt_leg_b_statement(
         }
         None => out.push(0),
     }
+    if let Some(c48) = sem_bus_commit48 {
+        out.push(1);
+        out.extend_from_slice(c48);
+    }
     out
 }
 
@@ -507,8 +1137,14 @@ impl CoReceipt {
         self.cap_handoff.as_ref().map(|h| h.digest(self.owner_a))
     }
 
+    /// Canonical 50-byte digest of the bound [`SemBusPredicatePin`], if any.
+    pub fn sem_bus_pin_digest(&self) -> Option<Digest50> {
+        self.sem_bus_pin.as_ref().map(SemBusPredicatePin::digest)
+    }
+
     fn leg_a_statement(&self) -> Vec<u8> {
         let hd = self.cap_handoff_digest();
+        let sd = self.sem_bus_pin_digest();
         co_receipt_leg_a_statement(
             self.owner_a,
             self.bushel_id,
@@ -523,6 +1159,7 @@ impl CoReceipt {
             self.hole_predicate,
             self.expiry_era,
             hd.as_ref(),
+            sd.as_ref(),
         )
     }
 
@@ -535,6 +1172,7 @@ impl CoReceipt {
 
 impl CounterpartyFill {
     fn leg_b_statement(&self, cap_handoff_digest: Option<&Digest50>) -> Vec<u8> {
+        let c48 = self.sem_bus_discharge.as_ref().map(|d| &d.commit48);
         co_receipt_leg_b_statement(
             self.owner_b,
             &self.pre_commit_b,
@@ -544,6 +1182,7 @@ impl CounterpartyFill {
             &self.leg_b_inner_pub_io,
             &self.fill_stmt,
             cap_handoff_digest,
+            c48,
         )
     }
 }
@@ -655,6 +1294,57 @@ pub fn create_co_receipt_parametric(
     mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<CoReceipt, CoReceiptError> {
+    create_co_receipt_parametric_with_sem_bus(
+        owner_a,
+        bushel_id,
+        instance_id,
+        pre_commit_a,
+        post_commit_a,
+        delta_a,
+        leg_a_circuit,
+        port_words_a,
+        inner_witness_a,
+        inner_pub_io_a,
+        y_port,
+        r_port,
+        membrane_vk,
+        required_c_membrane,
+        hole_predicate,
+        expiry_era,
+        cap_handoff,
+        None,
+        profile,
+        mode,
+        seed,
+    )
+}
+
+/// Parametric [`CoReceipt`] constructor binding an optional expressive `SemDsl` / `DRGLINK/BUS/v1`
+/// (`commit48`) [`SemBusPredicatePin`] into both `port_ticket` and `leg_a_statement`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_co_receipt_parametric_with_sem_bus(
+    owner_a: PrincipalId,
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    pre_commit_a: Digest50,
+    post_commit_a: Digest50,
+    delta_a: Vec<AssetDelta>,
+    leg_a_circuit: &LoadedSlabCircuit,
+    port_words_a: &[usize],
+    inner_witness_a: &[u64],
+    inner_pub_io_a: &[u64],
+    y_port: &[u64],
+    r_port: &PortSalt256,
+    membrane_vk: ResidualCircuitVk,
+    required_c_membrane: Option<Digest50>,
+    hole_predicate: HolePredicate,
+    expiry_era: Option<u64>,
+    cap_handoff: Option<CapHandoff>,
+    sem_bus_pin: Option<SemBusPredicatePin>,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<CoReceipt, CoReceiptError> {
     if y_port.is_empty() || y_port.len() > MAX_BLIND_PORT_WORDS || port_words_a.len() != y_port.len() {
         return Err(CoReceiptError::InvalidPortWidth {
             expected: y_port.len(),
@@ -662,10 +1352,9 @@ pub fn create_co_receipt_parametric(
         });
     }
     let handoff_digest = cap_handoff.as_ref().map(|h| h.digest(owner_a));
-    let effective_salt = match &handoff_digest {
-        Some(hd) => derive_handoff_port_salt(r_port, hd),
-        None => *r_port,
-    };
+    let sem_bus_digest = sem_bus_pin.as_ref().map(SemBusPredicatePin::digest);
+    let effective_salt =
+        derive_bound_port_salt(r_port, handoff_digest.as_ref(), sem_bus_digest.as_ref());
     let port_ticket = PortAnchorTicket::seal(y_port, &effective_salt)
         .ok_or(CoReceiptError::InvalidWitness("failed to seal port ticket"))?;
     let leg_a_vk = *leg_a_circuit.digest50();
@@ -683,6 +1372,7 @@ pub fn create_co_receipt_parametric(
         hole_predicate,
         expiry_era,
         handoff_digest.as_ref(),
+        sem_bus_digest.as_ref(),
     );
     let spec_a = BlindedPortLegSpec {
         side: PortSide::Left,
@@ -692,7 +1382,9 @@ pub fn create_co_receipt_parametric(
         profile,
         mode,
     };
-    let mut rng = XofRng::from_seed(seed);
+    let fresh = crate::fresh_zk_seed(b"panzk-zkvm/co_receipt/leg_a/fresh-seed/v1", seed)
+        .map_err(|e| CoReceiptError::Spine(SpineError::Circuit(format!("operating-system entropy unavailable: {e}"))))?;
+    let mut rng = XofRng::from_seed(fresh);
     let leg_a_proof = prove_blinded_port_leg(
         &spec_a,
         port_words_a,
@@ -717,9 +1409,81 @@ pub fn create_co_receipt_parametric(
         hole_predicate,
         expiry_era,
         cap_handoff,
+        sem_bus_pin,
         profile,
         mode,
     })
+}
+
+/// Create an asynchronous [`CoReceipt`] gated by an expressive `SemDsl` / `DRGLINK/BUS/v1`
+/// (`commit48`) [`SemBusPredicatePin`].
+#[allow(clippy::too_many_arguments)]
+pub fn create_co_receipt_with_sem_bus(
+    owner_a: PrincipalId,
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    pre_commit_a: Digest50,
+    post_commit_a: Digest50,
+    init_bal_a: u64,
+    port_asset: BushelId,
+    port_amount: u64,
+    port_price: u64,
+    r_port: &PortSalt256,
+    membrane_vk: ResidualCircuitVk,
+    required_c_membrane: Option<Digest50>,
+    hole_predicate: HolePredicate,
+    expiry_era: Option<u64>,
+    sem_bus_pin: SemBusPredicatePin,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<CoReceipt, CoReceiptError> {
+    if port_amount == 0 || port_amount > BUYER_SPEND_CAP || port_amount > init_bal_a {
+        return Err(CoReceiptError::InvalidWitness(
+            "port_amount must be in 1..=min(BUYER_SPEND_CAP, init_bal_a)",
+        ));
+    }
+    if port_price & 1 != 0 {
+        return Err(CoReceiptError::InvalidWitness("buyer leg requires even port_price"));
+    }
+    let y_port = [port_asset, port_amount, port_price];
+    let delta_a = vec![AssetDelta {
+        asset: port_asset,
+        delta: 0u64.wrapping_sub(port_amount),
+    }];
+    let buyer_circuit = pinned_buyer_leg_circuit()?;
+    let wit_a = [
+        init_bal_a,
+        init_bal_a - port_amount,
+        BUYER_SPEND_CAP - port_amount,
+        port_asset,
+        port_amount,
+        port_price,
+        BUYER_SPEND_CAP,
+    ];
+    create_co_receipt_parametric_with_sem_bus(
+        owner_a,
+        bushel_id,
+        instance_id,
+        pre_commit_a,
+        post_commit_a,
+        delta_a,
+        buyer_circuit,
+        &BUYER_PORT_WORDS,
+        &wit_a,
+        &[],
+        &y_port,
+        r_port,
+        membrane_vk,
+        required_c_membrane,
+        hole_predicate,
+        expiry_era,
+        None,
+        Some(sem_bus_pin),
+        profile,
+        mode,
+        seed,
+    )
 }
 
 /// **Party A — Create an Asynchronous [`CoReceipt`] with an Optional Atomic [`CapHandoff`]:**
@@ -819,11 +1583,55 @@ pub fn fill_co_receipt_parametric(
     seed_membrane: [u8; 32],
     seed_port: [u8; 32],
 ) -> Result<CounterpartyFill, CoReceiptError> {
+    fill_co_receipt_parametric_with_sem_bus(
+        co_receipt,
+        owner_b,
+        pre_commit_b,
+        post_commit_b,
+        leg_b_circuit,
+        port_words_b,
+        inner_witness_b,
+        inner_pub_io_b,
+        y_port,
+        r_port,
+        captured_membrane,
+        counterparty_holes,
+        None,
+        seed_membrane,
+        seed_port,
+    )
+}
+
+/// Parametric [`CounterpartyFill`] constructor attaching an optional verified
+/// [`SemBusPredicateDischarge`] matching [`CoReceipt::sem_bus_pin`].
+#[allow(clippy::too_many_arguments)]
+pub fn fill_co_receipt_parametric_with_sem_bus(
+    co_receipt: &CoReceipt,
+    owner_b: PrincipalId,
+    pre_commit_b: Digest50,
+    post_commit_b: Digest50,
+    leg_b_circuit: &LoadedSlabCircuit,
+    port_words_b: &[usize],
+    inner_witness_b: &[u64],
+    inner_pub_io_b: &[u64],
+    y_port: &[u64],
+    r_port: &PortSalt256,
+    captured_membrane: &CapturedMembrane,
+    counterparty_holes: &[u64],
+    sem_bus_discharge: Option<SemBusPredicateDischarge>,
+    seed_membrane: [u8; 32],
+    seed_port: [u8; 32],
+) -> Result<CounterpartyFill, CoReceiptError> {
     if y_port.len() != co_receipt.port_ticket.port_words || port_words_b.len() != y_port.len() {
         return Err(CoReceiptError::InvalidPortWidth {
             expected: co_receipt.port_ticket.port_words,
             got: port_words_b.len(),
         });
+    }
+    if co_receipt.sem_bus_pin.is_some() != sem_bus_discharge.is_some() {
+        return Err(CoReceiptError::SemBusPredicateRejected(
+            "sem_bus_pin and sem_bus_discharge presence mismatch".into(),
+        ));
     }
     if let Some(h) = &co_receipt.cap_handoff {
         if h.child.holder != owner_b {
@@ -833,10 +1641,9 @@ pub fn fill_co_receipt_parametric(
         }
     }
     let handoff_digest = co_receipt.cap_handoff_digest();
-    let effective_salt = match &handoff_digest {
-        Some(hd) => derive_handoff_port_salt(r_port, hd),
-        None => *r_port,
-    };
+    let sem_bus_digest = co_receipt.sem_bus_pin_digest();
+    let effective_salt =
+        derive_bound_port_salt(r_port, handoff_digest.as_ref(), sem_bus_digest.as_ref());
     if compute_blinded_port_anchor(y_port, &effective_salt) != co_receipt.port_ticket.anchor {
         return Err(CoReceiptError::PortAnchorMismatch);
     }
@@ -850,6 +1657,13 @@ pub fn fill_co_receipt_parametric(
     }
     let delta_b = negate_deltas(&co_receipt.delta_a)?;
     let expected_transfer_amount = single_debit(&co_receipt.delta_a).map(|(_, amt)| amt);
+    if let (Some(pin), Some(dis), Some(amt)) = (
+        &co_receipt.sem_bus_pin,
+        &sem_bus_discharge,
+        expected_transfer_amount,
+    ) {
+        dis.verify(pin, amt, co_receipt.profile, co_receipt.mode)?;
+    }
     let (fill_stmt, fill_proof) = prove_membrane_fill_with_mode(
         captured_membrane,
         counterparty_holes,
@@ -869,6 +1683,7 @@ pub fn fill_co_receipt_parametric(
         inner_pub_io_b,
         &fill_stmt,
         handoff_digest.as_ref(),
+        sem_bus_discharge.as_ref().map(|d| &d.commit48),
     );
     let spec_b = BlindedPortLegSpec {
         side: PortSide::Right,
@@ -878,7 +1693,9 @@ pub fn fill_co_receipt_parametric(
         profile: co_receipt.profile,
         mode: co_receipt.mode,
     };
-    let mut rng_b = XofRng::from_seed(seed_port);
+    let fresh_b = crate::fresh_zk_seed(b"panzk-zkvm/co_receipt/leg_b/fresh-seed/v1", seed_port)
+        .map_err(|e| CoReceiptError::Spine(SpineError::Circuit(format!("operating-system entropy unavailable: {e}"))))?;
+    let mut rng_b = XofRng::from_seed(fresh_b);
     let leg_b_proof = prove_blinded_port_leg(
         &spec_b,
         port_words_b,
@@ -897,7 +1714,57 @@ pub fn fill_co_receipt_parametric(
         leg_b_proof,
         fill_stmt,
         fill_proof,
+        sem_bus_discharge,
     })
+}
+
+/// Independently fill a [`CoReceipt`] carrying an expressive `SemDsl` / `DRGLINK/BUS/v1`
+/// (`commit48`) [`SemBusPredicatePin`].
+#[allow(clippy::too_many_arguments)]
+pub fn fill_co_receipt_with_sem_bus(
+    co_receipt: &CoReceipt,
+    owner_b: PrincipalId,
+    pre_commit_b: Digest50,
+    post_commit_b: Digest50,
+    init_bal_b: u64,
+    port_asset: BushelId,
+    port_amount: u64,
+    port_price: u64,
+    r_port: &PortSalt256,
+    captured_membrane: &CapturedMembrane,
+    counterparty_holes: &[u64],
+    sem_bus_discharge: SemBusPredicateDischarge,
+    seed_membrane: [u8; 32],
+    seed_port: [u8; 32],
+) -> Result<CounterpartyFill, CoReceiptError> {
+    if (port_asset ^ SELLER_ASSET_PREFIX) & SELLER_ASSET_PREFIX_MASK != 0 {
+        return Err(CoReceiptError::InvalidWitness(
+            "seller leg requires port_asset in 0xA55E_0000..=0xA55E_FFFF",
+        ));
+    }
+    let post_bal_b = init_bal_b
+        .checked_add(port_amount)
+        .ok_or(CoReceiptError::InvalidWitness("seller post balance overflow"))?;
+    let y_port = [port_asset, port_amount, port_price];
+    let seller_circuit = pinned_seller_leg_circuit()?;
+    let wit_b = [port_asset, port_amount, port_price, init_bal_b, post_bal_b, 0];
+    fill_co_receipt_parametric_with_sem_bus(
+        co_receipt,
+        owner_b,
+        pre_commit_b,
+        post_commit_b,
+        seller_circuit,
+        &SELLER_PORT_WORDS,
+        &wit_b,
+        &[],
+        &y_port,
+        r_port,
+        captured_membrane,
+        counterparty_holes,
+        Some(sem_bus_discharge),
+        seed_membrane,
+        seed_port,
+    )
 }
 
 /// **Party B — Independently Fill Party A's [`CoReceipt`]:**
@@ -1049,6 +1916,18 @@ pub fn verify_co_receipt_pair_with_circuits(
         &fill.fill_proof,
     )?;
     co_receipt.hole_predicate.check(&fill.fill_stmt, Some(traded_amount))?;
+
+    match (&co_receipt.sem_bus_pin, &fill.sem_bus_discharge) {
+        (None, None) => {}
+        (Some(pin), Some(dis)) => {
+            dis.verify(pin, traded_amount, co_receipt.profile, co_receipt.mode)?;
+        }
+        _ => {
+            return Err(CoReceiptError::SemBusPredicateRejected(
+                "sem_bus_pin and sem_bus_discharge presence mismatch".into(),
+            ));
+        }
+    }
 
     if let Some(h) = &co_receipt.cap_handoff {
         if h.child.holder != fill.owner_b {
@@ -1910,7 +2789,7 @@ mod tests {
     #[test]
     fn two_party_blind_co_receipt_assembly_succeeds_and_bushel_host_accepts() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::CosetBaseFold;
+        let mode = ZkPcsMode::Uniform;
         let mut rng = XofRng::from_seed([0x42; 32]);
         let r_port = sample_port_salt(&mut rng);
 
@@ -2040,7 +2919,7 @@ mod tests {
     #[test]
     fn co_receipt_rejects_mismatched_delta_wrong_hole_predicate_and_tampered_port() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Ligero;
+        let mode = ZkPcsMode::Uniform;
         let mut rng = XofRng::from_seed([0x77; 32]);
         let r_port = sample_port_salt(&mut rng);
         let cap_b = sample_captured_membrane([1_000, 2], [5, 6, 7, 8]);
@@ -2335,7 +3214,7 @@ mod tests {
         };
 
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::CosetBaseFold;
+        let mode = ZkPcsMode::Uniform;
         let mut rng = XofRng::from_seed([0x88; 32]);
         let r_port = sample_port_salt(&mut rng);
         let cap_carol = sample_captured_membrane([1_000, 2], [1, 3, 5, 7]);
@@ -2500,7 +3379,7 @@ mod tests {
         const ADMIN: PrincipalId = 10;
         const CUSTOM_BUSHEL: BushelId = 42;
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::CosetBaseFold;
+        let mode = ZkPcsMode::Uniform;
 
         let mut k = MacKeyring::new();
         k.enroll(ADMIN, [ADMIN as u8; 32]);
@@ -2700,7 +3579,7 @@ mod tests {
     #[test]
     fn four_party_multi_asset_ring_clears_in_one_batch_and_bushel_host_accepts() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::CosetBaseFold;
+        let mode = ZkPcsMode::Uniform;
         let native = 0xA55E_0001u64;
         let fee = 10;
         let anchor = [0xAB; 50];
@@ -2779,7 +3658,7 @@ mod tests {
     #[test]
     fn matcher_fee_edge_pays_exactly_what_its_maker_posted() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::CosetBaseFold;
+        let mode = ZkPcsMode::Uniform;
         let native = 0xA55E_0001u64;
         let anchor = [0xAB; 50];
         let (ring, clearing) = four_party_ring_edges(7, None, profile, mode, |t| digest50(b"fee.commit", &[&[t]]));

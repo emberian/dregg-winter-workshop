@@ -46,7 +46,7 @@ To bring one back, move its path from `exclude` to `members` and restore the fie
 
 ## Checked and kept
 
-- `dsig-v2/crates/dsig-zkstripe` is not an island: `dsig-satkat` (the `satkat-write` tooling
+- `dsig-v2/crates/dsig-calltree` is not an island: `dsig-satkat` (the `satkat-write` tooling
   binary) depends on it as a normal dependency. It stays a member.
 - `aikwua/probe/we/pir-scan` (package `pir-scan`) was already excluded before this pass.
 - `aikwua-probe`, `aikwua-we` and `aikwua-pir-scan` are not crates of this tree; `aikwua` contains

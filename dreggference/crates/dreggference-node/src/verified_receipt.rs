@@ -12,9 +12,10 @@
 //! response pays at most once.
 
 use dark_pouw::stream_reinspire::{
-    DirectStreamSketch, PackedDirectStreamSketch, PackedStreamLayerParams, PackedStreamPending,
-    PackedStreamResponse, StreamLayerParams, StreamMaskPublic, StreamPending, StreamReject,
-    StreamResponse, StreamSession,
+    BsgsPublicMask, BsgsSubringLayerParams, BsgsSubringPending, BsgsSubringResponse,
+    BsgsSubringSession, BsgsSubringSketch, DirectStreamSketch, PackedDirectStreamSketch,
+    PackedStreamLayerParams, PackedStreamPending, PackedStreamResponse, StreamLayerParams,
+    StreamMaskPublic, StreamPending, StreamReject, StreamResponse, StreamSession,
 };
 use dreggference_wire::receipt::sha256;
 use thiserror::Error;
@@ -177,6 +178,47 @@ pub fn sketch_verify_packed(
     Ok((values, token))
 }
 
+/// Wrapper binding a [`BsgsSubringResponse`] with its committed `y_root` for [`VerifiableResponse`].
+#[derive(Clone, Copy, Debug)]
+pub struct BsgsVerifiableResponse<'a> {
+    pub response: &'a BsgsSubringResponse,
+    pub y_root: [u8; 32],
+}
+
+impl VerifiableResponse for BsgsVerifiableResponse<'_> {
+    fn y_root(&self) -> [u8; 32] {
+        self.y_root
+    }
+    fn b_star(&self) -> &[u64] {
+        &self.response.b_star
+    }
+    fn b_star_root(&self) -> Option<[u8; 32]> {
+        self.response.dispute58_b_star_root()
+    }
+}
+
+/// Shift-equivariant constant-time 3-probe BSGS (`BsgsSubringSketch`) counterpart of
+/// [`sketch_verify_direct`]: verifies every active slice row individually using bitwise-OR
+/// accumulation strictly BEFORE touching destination secret `v` (`sk_reads == 0` on tamper), and
+/// returns the [`SketchVerifiedOutput`] token required before releasing any PayWord tick!
+pub fn sketch_verify_bsgs(
+    session: &BsgsSubringSession,
+    pending: BsgsSubringPending,
+    lp: &BsgsSubringLayerParams,
+    resp: &BsgsSubringResponse,
+    y_root: [u8; 32],
+    mask: &BsgsPublicMask,
+    sketch: &BsgsSubringSketch,
+) -> Result<(Vec<i64>, SketchVerifiedOutput), StreamReject> {
+    let values = session.verify_and_decrypt_slice(pending, lp, resp, mask, sketch)?;
+    if values.is_empty() {
+        return Err(StreamReject::Shape);
+    }
+    let env = BsgsVerifiableResponse { response: resp, y_root };
+    let token = SketchVerifiedOutput::new(response_fingerprint(&env), &values);
+    Ok((values, token))
+}
+
 /// A verified receipt consumed together with the sketch-verified output of the same response.
 #[derive(Debug)]
 pub struct VerifiedPayment {
@@ -202,6 +244,7 @@ mod sealed {
     pub trait SealedResponse {}
     impl SealedResponse for dark_pouw::stream_reinspire::StreamResponse {}
     impl SealedResponse for dark_pouw::stream_reinspire::PackedStreamResponse {}
+    impl SealedResponse for super::BsgsVerifiableResponse<'_> {}
     pub trait Sealed {}
     impl Sealed for crate::stream_dispute::SignedStreamReceipt {}
     impl Sealed for crate::worker_ed448::WorkerStreamReceipt {}

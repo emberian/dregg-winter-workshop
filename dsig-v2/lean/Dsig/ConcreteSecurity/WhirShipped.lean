@@ -234,7 +234,7 @@ theorem shippedUD_rom (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (h
   obtain ⟨hr, hc⟩ := of_allChecked shippedUD_checked p hp
   exact rom_le U hW hG hR p.2 (hr ▸ radOk_uniqueDecoding hP) hc
 
-/-! ## Johnson-linear (`[DKT26]` Theorem 5.12; proved for ArkLib's codes in `lean-arklib`) -/
+/-! ## Johnson-linear (`[DKT26]` Theorem 5.12; named hypothesis `DKT26_Thm5_12_JohnsonLinear_Preprint`) -/
 
 theorem shippedJL_rbr (U : Unmodelled) (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U)
     (hW : ACFY24_Thm5_2_RbrTerms U)

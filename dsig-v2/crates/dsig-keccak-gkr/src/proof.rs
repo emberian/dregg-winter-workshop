@@ -32,6 +32,10 @@ pub(crate) fn bottom_rounds(shape: Shape) -> usize {
     ROW_VARS + shape.pack_vars
 }
 
+pub fn gkr_element_count(variant: Variant, log_instances: usize) -> usize {
+    elements(variant, log_instances)
+}
+
 fn elements(variant: Variant, log_instances: usize) -> usize {
     let shape = Shape::new(log_instances, variant.mixed());
     let (a, b, c, d) = layer_shape(shape);
@@ -43,8 +47,30 @@ impl GkrProof {
         self.variant
     }
 
+    pub fn log_instances(&self) -> u8 {
+        self.log_instances
+    }
+
     pub fn num_instances(&self) -> usize {
         1 << self.log_instances
+    }
+
+    pub fn element_count(&self) -> usize {
+        self.all().count()
+    }
+
+    pub fn has_valid_shape(&self) -> bool {
+        if self.log_instances > MAX_LOG_INSTANCES {
+            return false;
+        }
+        let log = self.log_instances as usize;
+        let shape = Shape::new(log, self.variant.mixed());
+        let (a, b, c, _) = layer_shape(shape);
+        self.top.len() == boundary_len(self.variant)
+            && self.layers.len() == self.variant.gkr_rounds()
+            && self.layers.iter().all(|lp| (lp.product.len(), lp.packs.len(), lp.positions.len()) == (a, b, c))
+            && self.bottom.len() == 2 * bottom_rounds(shape)
+            && self.below.len() == boundary_len(self.variant)
     }
 
     /// The top values: the `Output` claim's, then the `Midpoint`'s when checkpointed.

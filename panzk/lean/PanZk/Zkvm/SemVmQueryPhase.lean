@@ -1187,26 +1187,46 @@ def finSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
 
 /-! ## 5. The statement (6-word root, no zero padding), entries, and `vpBook` -/
 
+def paramsDomain : UInt8 := 0x2D
 def stmtDomain : UInt8 := 0x2E
 
-/-- The bytes the statement digest hashes: `pre` (empty for `.fresh`, 200-byte aligned `DuplexState`
-for `.bound`), 48-byte `root` (six words, no zero padding), and each claim's `(z, v)` bytes. -/
-def stmtBytes (pre root : Bytes) (claims : List (List Dsig.Spine.BinPcsVerify.E × Dsig.Spine.BinPcsVerify.E)) :
+/-- Canonical LE bytes of `descriptorWordsEnc r enc` (`BinPcsParams::descriptor_words`). -/
+def paramsBytes (r : Row) (enc : OpeningEncoding) : Bytes :=
+  (descriptorWordsEnc r enc).flatMap le64
+
+/-- Deterministic 32-byte (4-word) `BinPcsParams` digest (`TurboSHAKE256` domain `0x2D`),
+baked as compile-time constants into `vpBook`'s `stmtWords` so `verify_recursive_opening_step`
+cryptographically rejects any `vpBook` compiled for mismatched `BinPcsParams`. -/
+def paramsDigest (r : Row) (enc : OpeningEncoding) : Bytes :=
+  Dsig.Emit.turboShake256List (paramsBytes r enc) paramsDomain 32
+
+/-- The 4 little-endian 64-bit words of `paramsDigest r enc`. -/
+def paramsDigestWords (r : Row) (enc : OpeningEncoding) : List (BitVec 64) :=
+  (Dsig.Spine.BinPcsVerify.chunks 8 (paramsDigest r enc)).map fun c =>
+    BitVec.ofNat 64 (Dsig.Spine.BinPcsVerify.leNat c)
+
+/-- The bytes the statement digest hashes: 32-byte `paramsDigest`, `pre` (empty for `.fresh`,
+200-byte aligned `DuplexState` for `.bound`), 48-byte `root` (six words, no zero padding), and
+each claim's `(z, v)` bytes. -/
+def stmtBytes (paramsDig pre root : Bytes) (claims : List (List Dsig.Spine.BinPcsVerify.E × Dsig.Spine.BinPcsVerify.E)) :
     Bytes :=
-  pre ++ root ++
+  paramsDig ++ pre ++ root ++
     claims.flatMap fun cl => Dsig.Spine.BinPcsVerify.extsBytes cl.1 ++ Dsig.Spine.BinPcsVerify.extBytes cl.2
 
-/-- The 32-byte statement digest exposed as the VM's `settled_root`. -/
-def stmtDigest (pre root : Bytes) (claims : List (List Dsig.Spine.BinPcsVerify.E × Dsig.Spine.BinPcsVerify.E)) :
+/-- The 32-byte statement digest exposed as the VM's `settled_root`, binding `(r, enc)`. -/
+def stmtDigest (r : Row) (enc : OpeningEncoding) (pre root : Bytes)
+    (claims : List (List Dsig.Spine.BinPcsVerify.E × Dsig.Spine.BinPcsVerify.E)) :
     Bytes :=
-  Dsig.Emit.turboShake256List (stmtBytes pre root claims) stmtDomain 32
+  Dsig.Emit.turboShake256List (stmtBytes (paramsDigest r enc) pre root claims) stmtDomain 32
 
-/-- The statement digest's four words, computed from `sp` (empty for `.fresh`, 25 words for
-`.bound`), the 6-word root at `rootPos`, and the claims at `fd.points`/`fd.values`. -/
-def stmtWords (fd : FdShape) (rootPos : Nat) (sp : List Nat) : SP (List Nat) := do
+/-- The statement digest's four words, computed from compile-time `pws = paramsDigestWords r enc`,
+`sp` (empty for `.fresh`, 25 words for `.bound`), the 6-word root at `rootPos`, and the claims at
+`fd.points`/`fd.values`. -/
+def stmtWords (pws : List (BitVec 64)) (fd : FdShape) (rootPos : Nat) (sp : List Nat) : SP (List Nat) := do
   let one ← SP.const 1#64
+  let pConsts ← pws.mapM SP.const
   let root ← streamDigest one rootPos
-  let mut m := sp ++ root
+  let mut m := pConsts ++ sp ++ root
   for i in List.range fd.K do
     let pw ← arenaWordsAt one (fd.points.getD i 0) (5 * fd.bitVars)
     let vw ← arenaWordsAt one (fd.values.getD i 0) 5
@@ -1235,14 +1255,14 @@ def runFieldHalf (rb : Nat) (fs : FcShape) (fd : FdShape) (pFC qOn : Nat) : SP U
   let _ ← SP.callC one (ids.getD 7 0) pFC z []
 
 /-- Query-phase entry for `OpeningEncoding.merged`. -/
-def qpEntryMerged (ar : TxArena) (sts : List QpStage) (fs : FcShape) (fd : FdShape) (powBits : Nat)
+def qpEntryMerged (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage) (fs : FcShape) (fd : FdShape) (powBits : Nat)
     (ck : QpChecks) (sp : List Nat) (kk : Nat) (_r : Nat) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let hdr := qpHdr ar
   let dc ← SP.const (BitVec.ofNat 64 (stmtCell ar sts.length))
   let dw ← readCells one dc 2
-  let sw ← stmtWords fd ((sts.headD default).rootPos) sp
+  let sw ← stmtWords pws fd ((sts.headD default).rootPos) sp
   let badD ← neqWords dw sw
   let nc ← SP.const (BitVec.ofNat 64 (hdr + 4 * sts.length))
   let (_, pFC) ← SP.consRead one nc
@@ -1312,7 +1332,7 @@ def assignCanopyIds (sts : List QpStage) : List CanopyStageIds × Nat := Id.run 
 /-- Query-phase entry for `OpeningEncoding.canopyPaths`.
 Per stage `s`, the 4 header cells at `hdr + 4 * s` hold:
 `(nbase, next), (nsib, pSib), (pSym, pCan), (ncan, pF)`. -/
-def qpEntryCanopy (ar : TxArena) (sts : List QpStage) (cids : List CanopyStageIds) (rb : Nat)
+def qpEntryCanopy (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage) (cids : List CanopyStageIds) (rb : Nat)
     (fs : FcShape) (fd : FdShape) (nq powBits : Nat) (ck : QpChecks)
     (sp : List Nat) (_kk : Nat) (_r : Nat) : SP Nat := do
   let one ← SP.const 1#64
@@ -1320,7 +1340,7 @@ def qpEntryCanopy (ar : TxArena) (sts : List QpStage) (cids : List CanopyStageId
   let hdr := qpHdr ar
   let dc ← SP.const (BitVec.ofNat 64 (stmtCell ar sts.length))
   let dw ← readCells one dc 2
-  let sw ← stmtWords fd ((sts.headD default).rootPos) sp
+  let sw ← stmtWords pws fd ((sts.headD default).rootPos) sp
   let badD ← neqWords dw sw
   let nc ← SP.const (BitVec.ofNat 64 (hdr + 4 * sts.length))
   let (_, pFC) ← SP.consRead one nc
@@ -1384,6 +1404,7 @@ def qpEntryCanopy (ar : TxArena) (sts : List QpStage) (cids : List CanopyStageId
 /-- The verifier program `vpBook` for row `r` and plan `p` (supports both `.merged` and
 `.canopyPaths`, and both `.fresh` and `.bound`). -/
 def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) : SemBook :=
+  let pws := paramsDigestWords r p.encoding
   let sts := qpStages r p
   let tws := Dsig.Spine.BinPcsVerify.twBases r.shape.d0 (r.shape.wordVars + 1)
   let n := sts.length
@@ -1400,7 +1421,7 @@ def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) : SemBoo
     let rb := 3 + 2 * n
     { name, hashKind := .turboShake12, rootMode := .arenaHashPtr,
       srcs := [txEntrySrc p.lanes.length p.arena p.nq .merged spOpt
-            (qpEntryMerged p.arena sts fs fd r.powBits ck),
+            (qpEntryMerged pws p.arena sts fs fd r.powBits ck),
           txSrc p.lanes.length p.bits p.powBits p.table, qSrc p.arena p.nq] ++
         ((sts.zipIdx).flatMap fun (st, s) =>
           [if s = 0 then leaf0Src p.arena tws st (n = 1) ck else leafSrc (3 + 2 * s) tws st (s + 1 = n) ck,
@@ -1418,7 +1439,7 @@ def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) : SemBoo
       [leaf] ++ can ++ path
     { name, hashKind := .turboShake12, rootMode := .arenaHashPtr,
       srcs := [txEntrySrc p.lanes.length p.arena p.nq .canopyPaths spOpt
-            (qpEntryCanopy p.arena sts cids rb fs fd p.nq r.powBits ck),
+            (qpEntryCanopy pws p.arena sts cids rb fs fd p.nq r.powBits ck),
           txSrc p.lanes.length p.bits p.powBits p.table] ++
         stageRegions ++ fieldRegions rb }
 
@@ -2203,6 +2224,611 @@ theorem verify_ok_iff (r : Row) (root : Bytes) (claims : List (List E × E)) (pf
 
 #assert_std_axioms verify_ok_iff
 
+/-! ## 7b. In-Circuit Child Sumcheck & `CarriedMatrixClaim` RLC Folding Book (`recursiveClaimFoldBook`)
+
+Verifies `K` deferred child step proofs' `BinExt` sumcheck polynomial rounds (`degree = 2` and
+`degree = 3` in both monomial and domain-node Lagrange forms), `0x30` `TurboSHAKE12` word-duplex
+Fiat–Shamir transcript replay, and `CarriedMatrixClaim` random-linear-combination (`RLC`) folding
+across `G` public-matrix groups **100% in-circuit** inside `sem_vm`, settling a 32-byte digest
+binding every child statement and every single folded root `(matrix_id, kind, r*, v*)` claim. -/
+
+/-- `5 * x = 4 * x + x` without `IntMul`. -/
+def mul5SP (x : Nat) : SP Nat := do
+  let x4 ← SP.shl x 2
+  SP.add x4 x
+
+/-- `6 * x = 4 * x + 2 * x` without `IntMul`. -/
+def mul6SP (x : Nat) : SP Nat := do
+  let x4 ← SP.shl x 2
+  let x2 ← SP.shl x 1
+  SP.add x4 x2
+
+/-- `9 * x = 8 * x + x` without `IntMul`. -/
+def mul9SP (x : Nat) : SP Nat := do
+  let x8 ← SP.shl x 3
+  SP.add x8 x
+
+/-- Allocate a 5-word `GF(2^320)` element into immutable arena cells (`hashAlloc` + `consAlloc`). -/
+def packExt5 (en : Nat) (ws : List Nat) : SP Nat := do
+  let hp ← SP.hashAlloc en (ws.getD 0 0) (ws.getD 1 0) (ws.getD 2 0) (ws.getD 3 0)
+  SP.consAlloc en hp (ws.getD 4 0)
+
+/-- Read a 5-word `GF(2^320)` element packed by `packExt5`. -/
+def unpackExt5 (en cPtr : Nat) : SP (List Nat) := do
+  let (hp, w4) ← SP.consRead en cPtr
+  let (w0, w1, w2, w3) ← SP.hashRead en hp
+  return [w0, w1, w2, w3, w4]
+
+/-- Mask set when `e` (`GF(2^320)` wire) is nonzero. -/
+def extNonZeroMask (e : Nat) : SP Nat := do
+  let ws ← SP.extToWords e
+  let o ← orAll ws
+  SP.neZero o
+
+/-- Region 1 (`rec_fold_duplex_row`, `ncarry = 30`): replays `nDuplex` blocks of the `0x30`
+unframed `TurboSHAKE12` word duplex (`BinTranscript`), carrying `st[0..24]`, absorbed word cursor
+`aCur`, squeezed block cursor `oCur`, and base pointers `(pDuplex, pAbsorbed, pSqueezed)`. -/
+def recFoldDuplexRowSrc : SemSrc := SP.regionC 1 "rec_fold_duplex_row" 1 30 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let two ← SP.const 2#64
+  let seventeen ← SP.const 17#64
+  let dom30 ← SP.const 0x30#64
+  let hi80 ← SP.const 0x8000000000000000#64
+  let fmtW ← SP.const (BitVec.ofNat 64 Dsig.Spine.BinPcsVerify.Transcript.formatWord)
+  let selfId ← SP.const 1#64
+  let idx ← SP.arg0
+  let nDuplex ← SP.arg1
+  let st ← (List.range 25).mapM SP.carryIn
+  let aCur ← SP.carryIn 25
+  let oCur ← SP.carryIn 26
+  let pDuplex ← SP.carryIn 27
+  let pAbsorbed ← SP.carryIn 28
+  let pSqueezed ← SP.carryIn 29
+
+  let dOff ← SP.shl idx 1
+  let dCell ← SP.add pDuplex dOff
+  let dw ← readCells one dCell 2
+  let resetFlag := dw.getD 0 z
+  let blkLen := dw.getD 1 z
+  let isSqueeze := dw.getD 2 z
+  let padZero := dw.getD 3 z
+
+  let okRst ← SP.ltu resetFlag two
+  let okSq ← SP.ltu isSqueeze two
+  let okLen ← SP.ltu blkLen seventeen
+  let isIdx0 ← SP.isZero idx
+  let rstMask ← SP.bit0 resetFlag
+  let notRst ← SP.isZero resetFlag
+  let badIdx0 ← SP.and isIdx0 notRst
+  let badPad0 ← SP.neZero padZero
+
+  let baseSt ← st.mapM fun w => SP.mux rstMask z w
+  let wa ← SP.add pAbsorbed aCur
+  let msg ← arenaWordsDyn one wa 16
+
+  -- On transcript reset, block must absorb `FORMAT_WORD` (`"dsig/w1\0"`) as word 0.
+  let hasWord0 ← SP.ltu z blkLen
+  let badRstEmpty ← SP.and rstMask (← SP.isZero hasWord0)
+  let badFmt ← SP.and rstMask (← neqWords [msg.getD 0 z] [fmtW])
+
+  let mut permIn : List Nat := []
+  for i in List.range 25 do
+    if i < 16 then
+      let ic ← SP.const (BitVec.ofNat 64 i)
+      let inRange ← SP.ltu ic blkLen
+      let mw ← SP.and inRange (msg.getD i z)
+      let atPad ← SP.isZero (← SP.xor ic blkLen)
+      let pw ← SP.and atPad dom30
+      let x ← SP.xor mw pw
+      let pi ← SP.xor (baseSt.getD i z) x
+      permIn := permIn ++ [pi]
+    else if i = 16 then
+      let c16 ← SP.const 16#64
+      let atPad16 ← SP.isZero (← SP.xor c16 blkLen)
+      let pw16 ← SP.and atPad16 dom30
+      let x16 ← SP.xor pw16 hi80
+      let pi16 ← SP.xor (baseSt.getD 16 z) x16
+      permIn := permIn ++ [pi16]
+    else
+      permIn := permIn ++ [baseSt.getD i z]
+
+  let out ← SP.perm permIn
+
+  let sqMask ← SP.bit0 isSqueeze
+  let oOff ← mul9SP oCur
+  let oCell ← SP.add pSqueezed oOff
+  let sqWords ← readCells sqMask oCell 9
+  let badSq ← SP.and sqMask (← neqWords sqWords ((out.take 17) ++ [z]))
+
+  let badShape ← orAll [← SP.isZero okRst, ← SP.isZero okSq, ← SP.isZero okLen,
+    badIdx0, badPad0, badRstEmpty, badFmt, badSq]
+  SP.trapIf badShape
+
+  let nextACur ← SP.add aCur blkLen
+  let nextOCur ← SP.add oCur isSqueeze
+  let idx1 ← SP.addK idx 1#64
+  let more ← SP.ltu idx1 nDuplex
+  let r ← SP.callNext more selfId idx1 nDuplex (out ++ [nextACur, nextOCur, pDuplex, pAbsorbed, pSqueezed])
+  SP.mux more r nextOCur
+
+/-- Region 2 (`rec_fold_child_row`, `ncarry = 6`): binds `nChildren` child statements and optional
+`vpBook` opening `settled_root`s against the authenticated duplex stream `pAbsorbed` and folds
+them into a 32-byte `TurboSHAKE12` chain digest. -/
+def recFoldChildRowSrc : SemSrc := SP.regionC 2 "rec_fold_child_row" 1 6 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let two ← SP.const 2#64
+  let selfId ← SP.const 2#64
+  let idx ← SP.arg0
+  let nChildren ← SP.arg1
+  let acc ← (List.range 4).mapM SP.carryIn
+  let pChildren ← SP.carryIn 4
+  let pAbsorbed ← SP.carryIn 5
+
+  let cOff ← mul5SP idx
+  let cCell ← SP.add pChildren cOff
+  let cw ← readCells one cCell 5
+  let childDig := cw.take 4
+  let vpDig := (cw.drop 4).take 4
+  let aStmtOff := cw.getD 8 z
+  let hasVpFlag := cw.getD 9 z
+
+  let okFlag ← SP.ltu hasVpFlag two
+  let vpMask ← SP.bit0 hasVpFlag
+  let badVpLink ← SP.and vpMask (← neqWords childDig vpDig)
+
+  let wa ← SP.add pAbsorbed aStmtOff
+  let streamDig ← arenaWordsDyn one wa 4
+  let badStream ← neqWords childDig streamDig
+
+  let bad ← orAll [← SP.isZero okFlag, badVpLink, badStream]
+  SP.trapIf bad
+
+  let st ← spongeState (acc ++ childDig ++ vpDig ++ [idx, hasVpFlag]) stmtDomain
+  let nextAcc := st.take 4
+  let idx1 ← SP.addK idx 1#64
+  let more ← SP.ltu idx1 nChildren
+  let fin ← SP.isZero more
+  let r ← SP.callNext more selfId idx1 nChildren (nextAcc ++ [pChildren, pAbsorbed])
+  let ptr ← SP.hashAlloc fin (nextAcc.getD 0 z) (nextAcc.getD 1 z) (nextAcc.getD 2 z) (nextAcc.getD 3 z)
+  SP.mux more r ptr
+
+/-- Region 4 (`rec_fold_sumcheck_round`, `ncarry = 9`): verifies `nRounds` rounds of a `GF(2^320)`
+sumcheck chain carrying the 5-word running claim across adjacent rows (`mode` 0: monomial deg-2
+`[c0, c2]`, 1: domain-node Lagrange deg-2 `[p(0), p(X)]`, 2: domain-node Lagrange deg-3
+`[p(0), p(X), p(X+1)]`, 3: monomial deg-3 `[c0, c2, c3]`). -/
+def recFoldSumcheckRoundSrc : SemSrc := SP.regionC 4 "rec_fold_sumcheck_round" 1 9 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let four ← SP.const 4#64
+  let selfId ← SP.const 4#64
+  let t ← SP.arg0
+  let nRounds ← SP.arg1
+  let claimW ← (List.range 5).mapM SP.carryIn
+  let mode ← SP.carryIn 5
+  let pRounds ← SP.carryIn 6
+  let pAbsorbed ← SP.carryIn 7
+  let pSqueezed ← SP.carryIn 8
+
+  let okMode ← SP.ltu mode four
+  SP.trapIf (← SP.isZero okMode)
+
+  let rCell ← SP.add pRounds t
+  let (aMsgOff, oChalWordOff) ← SP.consRead one rCell
+  let pSqWords ← SP.shl pSqueezed 1
+  let chalWa ← SP.add pSqWords oChalWordOff
+  let rW ← arenaWordsDyn one chalWa 5
+  let r ← SP.extFromWords rW
+
+  let msgWa ← SP.add pAbsorbed aMsgOff
+  let msgW ← arenaWordsDyn one msgWa 15
+  let m0 ← SP.extFromWords (msgW.take 5)
+  let m1 ← SP.extFromWords ((msgW.drop 5).take 5)
+  let m2 ← SP.extFromWords ((msgW.drop 10).take 5)
+  let claim ← SP.extFromWords claimW
+
+  -- Mode 0: `c0 + r * ((claim + c2) + r * c2)`
+  let rc2 ← SP.extMul r m1
+  let inner0 ← SP.extLin 0 [(claim, 0), (m1, 0), (rc2, 0)]
+  let rInner0 ← SP.extMul r inner0
+  let out0 ← SP.extAdd m0 rInner0
+
+  -- Mode 1: Lagrange deg-2 over `{0, 1, X}` (`c2 = scK1 * claim + scK2 * (m1 + m0)`)
+  let d10 ← SP.extAdd m1 m0
+  let c2_1 ← SP.extLinC 0 [(claim, 0, scK1), (d10, 0, scK2)]
+  let rp1 ← SP.extLin 1 [(r, 0)]
+  let c2rp1 ← SP.extMul c2_1 rp1
+  let cm1 ← SP.extAdd claim c2rp1
+  let rcm1 ← SP.extMul r cm1
+  let out1 ← SP.extAdd m0 rcm1
+
+  -- Mode 2: Lagrange deg-3 over `{0, 1, X, X + 1}`
+  let s3 ← SP.extLin 0 [(claim, 0), (m1, 0), (m2, 0)]
+  let a3 ← SP.extLinC 0 [(s3, 0, scK2)]
+  let a2 ← SP.extLinC 0 [(c2_1, 0, 1), (a3, 0, BinExt320.ofWords 3 0 0 0 0)]
+  let a1 ← SP.extLin 0 [(claim, 0), (a2, 0), (a3, 0)]
+  let ra3 ← SP.extMul r a3
+  let t2 ← SP.extAdd a2 ra3
+  let rt2 ← SP.extMul r t2
+  let t1 ← SP.extAdd a1 rt2
+  let rt1 ← SP.extMul r t1
+  let out2 ← SP.extAdd m0 rt1
+
+  -- Mode 3: Monomial deg-3 `c0 + r * ((claim + c2 + c3) + r * (c2 + r * c3))`
+  let rm2 ← SP.extMul r m2
+  let u2 ← SP.extAdd m1 rm2
+  let ru2 ← SP.extMul r u2
+  let u1 ← SP.extAdd s3 ru2
+  let ru1 ← SP.extMul r u1
+  let out3 ← SP.extAdd m0 ru1
+
+  let w0 ← SP.extToWords out0
+  let w1 ← SP.extToWords out1
+  let w2 ← SP.extToWords out2
+  let w3 ← SP.extToWords out3
+  let isM1 ← SP.isZero (← SP.xor mode (← SP.const 1#64))
+  let isM2 ← SP.isZero (← SP.xor mode (← SP.const 2#64))
+  let isM3 ← SP.isZero (← SP.xor mode (← SP.const 3#64))
+  let nextW ← (List.range 5).mapM fun k => do
+    let a ← SP.mux isM1 (w1.getD k z) (w0.getD k z)
+    let b ← SP.mux isM2 (w2.getD k z) a
+    SP.mux isM3 (w3.getD k z) b
+
+  let t1_idx ← SP.addK t 1#64
+  let more ← SP.ltu t1_idx nRounds
+  let fin ← SP.isZero more
+  let rNext ← SP.callNext more selfId t1_idx nRounds (nextW ++ [mode, pRounds, pAbsorbed, pSqueezed])
+  let packed ← packExt5 fin nextW
+  SP.mux more rNext packed
+
+/-- Region 3 (`rec_fold_sumcheck_loop`, `ncarry = 3`): verifies `nSumchecks` child sumcheck
+instances and checks each reduced evaluation `reduced == finalValA * weightB + offsetC`. -/
+def recFoldSumcheckLoopSrc : SemSrc := SP.regionC 3 "rec_fold_sumcheck_loop" 1 3 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let two ← SP.const 2#64
+  let selfId ← SP.const 3#64
+  let roundId ← SP.const 4#64
+  let idx ← SP.arg0
+  let nSumchecks ← SP.arg1
+  let pSumchecks ← SP.carryIn 0
+  let pAbsorbed ← SP.carryIn 1
+  let pSqueezed ← SP.carryIn 2
+
+  let scOff ← mul6SP idx
+  let scCell ← SP.add pSumchecks scOff
+  let sw ← readCells one scCell 6
+  let mode := sw.getD 0 z
+  let nRounds := sw.getD 1 z
+  let pRounds := sw.getD 2 z
+  let initClaimCell := sw.getD 3 z
+  let finalValAOff := sw.getD 4 z
+  let weightCell := sw.getD 5 z
+  let offsetCell := sw.getD 6 z
+  let zeroInitFlag := sw.getD 7 z
+  let aInitOff := sw.getD 8 z
+  let checkAInitFlag := sw.getD 9 z
+  let pad0 := sw.getD 10 z
+  let pad1 := sw.getD 11 z
+
+  let okRounds ← SP.ltu z nRounds
+  let okZ ← SP.ltu zeroInitFlag two
+  let okA ← SP.ltu checkAInitFlag two
+  let initW := (← readCells one initClaimCell 3).take 5
+  let zMask ← SP.bit0 zeroInitFlag
+  let badZeroInit ← SP.and zMask (← neqWords initW [z, z, z, z, z])
+  let aMask ← SP.bit0 checkAInitFlag
+  let initStreamW ← arenaWordsDyn one (← SP.add pAbsorbed aInitOff) 5
+  let badAInit ← SP.and aMask (← neqWords initW initStreamW)
+
+  let redPtr ← SP.callC one roundId z nRounds (initW ++ [mode, pRounds, pAbsorbed, pSqueezed])
+  let redW ← unpackExt5 one redPtr
+  let red ← SP.extFromWords redW
+
+  let valAW ← arenaWordsDyn one (← SP.add pAbsorbed finalValAOff) 5
+  let wtBW := (← readCells one weightCell 3).take 5
+  let offCW := (← readCells one offsetCell 3).take 5
+  let valA ← SP.extFromWords valAW
+  let wtB ← SP.extFromWords wtBW
+  let offC ← SP.extFromWords offCW
+  let prod ← SP.extMul valA wtB
+  let rhs ← SP.extAdd prod offC
+  let diff ← SP.extAdd red rhs
+  let badFin ← extNonZeroMask diff
+
+  let bad ← orAll [← SP.isZero okRounds, ← SP.isZero okZ, ← SP.isZero okA,
+    ← SP.neZero pad0, ← SP.neZero pad1, badZeroInit, badAInit, badFin]
+  SP.trapIf bad
+
+  let idx1 ← SP.addK idx 1#64
+  let more ← SP.ltu idx1 nSumchecks
+  let r ← SP.callNext more selfId idx1 nSumchecks [pSumchecks, pAbsorbed, pSqueezed]
+  SP.mux more r idx1
+
+/-- Region 7 (`rec_fold_eq_coord_row`, `ncarry = 11`): evaluates `eq(r_i, r*) = ∏_j (1 + r_i[j] + r*[j])`
+across `j = 0 .. nVars - 1` while verifying `r*[j]` against either `point_0[j]` (`checkK1Flag = 1`)
+or the `j`-th sumcheck challenge in `pSqueezed` (`checkK1Flag = 0`). -/
+def recFoldEqCoordRowSrc : SemSrc := SP.regionC 7 "rec_fold_eq_coord_row" 1 11 do
+  let one ← SP.const 1#64
+  let selfId ← SP.const 7#64
+  let j ← SP.arg0
+  let nVars ← SP.arg1
+  let prodW ← (List.range 5).mapM SP.carryIn
+  let curPtOff ← SP.carryIn 5
+  let curRStarWordOff ← SP.carryIn 6
+  let pRounds ← SP.carryIn 7
+  let checkK1Flag ← SP.carryIn 8
+  let pAbsorbed ← SP.carryIn 9
+  let pSqueezed ← SP.carryIn 10
+
+  let riW ← arenaWordsDyn one (← SP.add pAbsorbed curPtOff) 5
+  let rsW ← arenaWordsDyn one curRStarWordOff 5
+
+  let k1Mask ← SP.bit0 checkK1Flag
+  let multiMask ← SP.isZero checkK1Flag
+  let badK1 ← SP.and k1Mask (← neqWords rsW riW)
+
+  let rCell ← SP.add pRounds j
+  let (_, oChalWordOff) ← SP.consRead multiMask rCell
+  let pSqWords ← SP.shl pSqueezed 1
+  let chalW ← arenaWordsDyn multiMask (← SP.add pSqWords oChalWordOff) 5
+  let badChal ← SP.and multiMask (← neqWords rsW chalW)
+  SP.trapIf (← SP.or badK1 badChal)
+
+  let prod ← SP.extFromWords prodW
+  let ri ← SP.extFromWords riW
+  let rs ← SP.extFromWords rsW
+  let eq1 ← SP.extLin 1 [(ri, 0), (rs, 0)]
+  let nextProd ← SP.extMul prod eq1
+  let nextProdW ← SP.extToWords nextProd
+
+  let nextPtOff ← SP.addK curPtOff 5#64
+  let nextRsOff ← SP.addK curRStarWordOff 5#64
+  let j1 ← SP.addK j 1#64
+  let more ← SP.ltu j1 nVars
+  let fin ← SP.isZero more
+  let r ← SP.callNext more selfId j1 nVars
+    (nextProdW ++ [nextPtOff, nextRsOff, pRounds, checkK1Flag, pAbsorbed, pSqueezed])
+  let packed ← packExt5 fin nextProdW
+  SP.mux more r packed
+
+/-- Region 6 (`rec_fold_rlc_claim_row`, `ncarry = 27`): accumulates `Σ_i α^i v_i` and
+`Σ_i α^i eq(r_i, r*)` across `kClaims >= 2` claims of `nVars` variables without `IntMul`. -/
+def recFoldRlcClaimRowSrc : SemSrc := SP.regionC 6 "rec_fold_rlc_claim_row" 1 27 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let selfId ← SP.const 6#64
+  let eqId ← SP.const 7#64
+  let i ← SP.arg0
+  let kClaims ← SP.arg1
+  let alphaW ← (List.range 5).mapM SP.carryIn
+  let alphaPowW ← (List.range 5).mapM fun k => SP.carryIn (5 + k)
+  let rlcVW ← (List.range 5).mapM fun k => SP.carryIn (10 + k)
+  let wAtW ← (List.range 5).mapM fun k => SP.carryIn (15 + k)
+  let nVars ← SP.carryIn 20
+  let curClaimOff ← SP.carryIn 21
+  let pRStarCell ← SP.carryIn 22
+  let pRounds ← SP.carryIn 23
+  let pAbsorbed ← SP.carryIn 24
+  let pSqueezed ← SP.carryIn 25
+  let fiveNVars ← SP.carryIn 26
+
+  let valOff ← SP.add curClaimOff fiveNVars
+  let viW ← arenaWordsDyn one (← SP.add pAbsorbed valOff) 5
+  let pRsWord0 ← SP.shl pRStarCell 1
+  let eqPtr ← SP.callC one eqId z nVars
+    ([one, z, z, z, z] ++ [curClaimOff, pRsWord0, pRounds, z, pAbsorbed, pSqueezed])
+  let eqW ← unpackExt5 one eqPtr
+
+  let alpha ← SP.extFromWords alphaW
+  let alphaPow ← SP.extFromWords alphaPowW
+  let rlcV ← SP.extFromWords rlcVW
+  let wAt ← SP.extFromWords wAtW
+  let vi ← SP.extFromWords viW
+  let eqVal ← SP.extFromWords eqW
+
+  let termV ← SP.extMul alphaPow vi
+  let nextRlcV ← SP.extAdd rlcV termV
+  let termW ← SP.extMul alphaPow eqVal
+  let nextWAt ← SP.extAdd wAt termW
+  let nextAlphaPow ← SP.extMul alphaPow alpha
+
+  let nextRlcVW ← SP.extToWords nextRlcV
+  let nextWAtW ← SP.extToWords nextWAt
+  let nextAlphaPowW ← SP.extToWords nextAlphaPow
+
+  let stride ← SP.addK fiveNVars 5#64
+  let nextClaimOff ← SP.add curClaimOff stride
+  let i1 ← SP.addK i 1#64
+  let more ← SP.ltu i1 kClaims
+  let fin ← SP.isZero more
+  let r ← SP.callNext more selfId i1 kClaims
+    (alphaW ++ nextAlphaPowW ++ nextRlcVW ++ nextWAtW ++
+      [nVars, nextClaimOff, pRStarCell, pRounds, pAbsorbed, pSqueezed, fiveNVars])
+  let p1 ← packExt5 fin nextRlcVW
+  let p2 ← packExt5 fin nextWAtW
+  let pairPtr ← SP.consAlloc fin p1 p2
+  SP.mux more r pairPtr
+
+/-- Region 8 (`rec_fold_rstar_hash_row`, `ncarry = 5`): hashes all `nVars` coordinates of `r*`
+into a 4-word `TurboSHAKE12` digest so every bit of `r*` is bound into `settled_root`. -/
+def recFoldRStarHashRowSrc : SemSrc := SP.regionC 8 "rec_fold_rstar_hash_row" 1 5 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let selfId ← SP.const 8#64
+  let j ← SP.arg0
+  let nVars ← SP.arg1
+  let acc ← (List.range 4).mapM SP.carryIn
+  let curRsOff ← SP.carryIn 4
+
+  let rsW ← arenaWordsDyn one curRsOff 5
+  let st ← spongeState (acc ++ [j] ++ rsW) stmtDomain
+  let nextAcc := st.take 4
+  let nextRsOff ← SP.addK curRsOff 5#64
+  let j1 ← SP.addK j 1#64
+  let more ← SP.ltu j1 nVars
+  let fin ← SP.isZero more
+  let r ← SP.callNext more selfId j1 nVars (nextAcc ++ [nextRsOff])
+  let ptr ← SP.hashAlloc fin (nextAcc.getD 0 z) (nextAcc.getD 1 z) (nextAcc.getD 2 z) (nextAcc.getD 3 z)
+  SP.mux more r ptr
+
+/-- Region 5 (`rec_fold_group_loop`, `ncarry = 7`): verifies `nGroups` `CarriedMatrixClaim` RLC
+folding proofs in-circuit (`k = 1` exact 0-round path and `k >= 2` `nVars`-round degree-2 RLC
+sumcheck) and commits every single folded root `(matrix_id, kind, r*, v*)` claim into `groupsAcc`. -/
+def recFoldGroupLoopSrc : SemSrc := SP.regionC 5 "rec_fold_group_loop" 1 7 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let four ← SP.const 4#64
+  let selfId ← SP.const 5#64
+  let roundId ← SP.const 4#64
+  let rlcId ← SP.const 6#64
+  let eqId ← SP.const 7#64
+  let rsHashId ← SP.const 8#64
+  let g ← SP.arg0
+  let nGroups ← SP.arg1
+  let acc ← (List.range 4).mapM SP.carryIn
+  let pGroups ← SP.carryIn 4
+  let pAbsorbed ← SP.carryIn 5
+  let pSqueezed ← SP.carryIn 6
+
+  let gOff ← mul9SP g
+  let gCell ← SP.add pGroups gOff
+  let gw ← readCells one gCell 9
+  let mId := gw.take 6
+  let kindLen := gw.getD 6 z
+  let kt0 := gw.getD 7 z
+  let kt1 := gw.getD 8 z
+  let kt2 := gw.getD 9 z
+  let nVars := gw.getD 10 z
+  let kClaims := gw.getD 11 z
+  let aGroupHeadOff := gw.getD 12 z
+  let oAlphaWordOff := gw.getD 13 z
+  let pRounds := gw.getD 14 z
+  let pRStarCell := gw.getD 15 z
+  let aFoldedValOff := gw.getD 16 z
+  let pad0 := gw.getD 17 z
+
+  let okVars ← SP.ltu z nVars
+  let okClaims ← SP.ltu z kClaims
+  let okKlLo ← SP.ltu z kindLen
+  let okKlHi ← SP.ltu kindLen four
+
+  -- Verify `bind_fold_claims` header in authenticated duplex stream `pAbsorbed`.
+  let hdrW ← arenaWordsDyn one (← SP.add pAbsorbed aGroupHeadOff) 11
+  let badMid ← neqWords (hdrW.take 6) mId
+  let isKl1 ← SP.isZero (← SP.xor kindLen one)
+  let isKl2 ← SP.isZero (← SP.xor kindLen (← SP.const 2#64))
+  let isKl3 ← SP.isZero (← SP.xor kindLen (← SP.const 3#64))
+  let bKl1 ← SP.and isKl1 (← neqWords ((hdrW.drop 6).take 3) [kt0, nVars, kClaims])
+  let bKl2 ← SP.and isKl2 (← neqWords ((hdrW.drop 6).take 4) [kt0, kt1, nVars, kClaims])
+  let bKl3 ← SP.and isKl3 (← neqWords ((hdrW.drop 6).take 5) [kt0, kt1, kt2, nVars, kClaims])
+
+  let aClaimsOff ← SP.add aGroupHeadOff (← SP.addK kindLen 8#64)
+  let fiveNVars ← mul5SP nVars
+  let pRsWord0 ← SP.shl pRStarCell 1
+  let foldedValW ← arenaWordsDyn one (← SP.add pAbsorbed aFoldedValOff) 5
+
+  let isK1 ← SP.isZero (← SP.subK kClaims 1#64)
+  let isMulti ← SP.ltu one kClaims
+
+  -- `kClaims == 1`: verify `rStar == point_0` and `foldedVal == val_0`.
+  let _ ← SP.callC isK1 eqId z nVars
+    ([one, z, z, z, z] ++ [aClaimsOff, pRsWord0, pRounds, one, pAbsorbed, pSqueezed])
+  let val0Off ← SP.add aClaimsOff fiveNVars
+  let val0W ← arenaWordsDyn isK1 (← SP.add pAbsorbed val0Off) 5
+  let badK1Val ← SP.and isK1 (← neqWords foldedValW val0W)
+
+  -- `kClaims >= 2`: compute `rlcV` & `wAt` in-circuit, run `nVars`-round deg-2 sumcheck, verify final check.
+  let pSqWords ← SP.shl pSqueezed 1
+  let alphaW ← arenaWordsDyn isMulti (← SP.add pSqWords oAlphaWordOff) 5
+  let pairPtr ← SP.callC isMulti rlcId z kClaims
+    (alphaW ++ [one, z, z, z, z] ++ [z, z, z, z, z] ++ [z, z, z, z, z] ++
+      [nVars, aClaimsOff, pRStarCell, pRounds, pAbsorbed, pSqueezed, fiveNVars])
+  let (pRlc, pWAt) ← SP.consRead isMulti pairPtr
+  let rlcVW ← unpackExt5 isMulti pRlc
+  let wAtW ← unpackExt5 isMulti pWAt
+  let redPtr ← SP.callC isMulti roundId z nVars (rlcVW ++ [z, pRounds, pAbsorbed, pSqueezed])
+  let redW ← unpackExt5 isMulti redPtr
+
+  let red ← SP.extFromWords redW
+  let foldedVal ← SP.extFromWords foldedValW
+  let wAt ← SP.extFromWords wAtW
+  let rhs ← SP.extMul foldedVal wAt
+  let diff ← SP.extAdd red rhs
+  let badMultiFin ← SP.and isMulti (← extNonZeroMask diff)
+
+  let bad ← orAll [← SP.isZero okVars, ← SP.isZero okClaims, ← SP.isZero okKlLo,
+    ← SP.isZero okKlHi, ← SP.neZero pad0, badMid, bKl1, bKl2, bKl3, badK1Val, badMultiFin]
+  SP.trapIf bad
+
+  let rsDigPtr ← SP.callC one rsHashId z nVars [z, z, z, z, pRsWord0]
+  let (rd0, rd1, rd2, rd3) ← SP.hashRead one rsDigPtr
+  let st ← spongeState
+    (acc ++ mId ++ [kindLen, kt0, kt1, kt2, nVars, kClaims, rd0, rd1, rd2, rd3] ++ foldedValW)
+    stmtDomain
+  let nextAcc := st.take 4
+
+  let g1 ← SP.addK g 1#64
+  let more ← SP.ltu g1 nGroups
+  let fin ← SP.isZero more
+  let r ← SP.callNext more selfId g1 nGroups (nextAcc ++ [pGroups, pAbsorbed, pSqueezed])
+  let ptr ← SP.hashAlloc fin (nextAcc.getD 0 z) (nextAcc.getD 1 z) (nextAcc.getD 2 z) (nextAcc.getD 3 z)
+  SP.mux more r ptr
+
+/-- Region 0 (`rec_fold_entry`): top-level entry of `recursiveClaimFoldBook`. -/
+def recFoldEntrySrc : SemSrc := SP.region 0 "rec_fold_entry" 1 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let id1 ← SP.const 1#64
+  let id2 ← SP.const 2#64
+  let id3 ← SP.const 3#64
+  let id5 ← SP.const 5#64
+  let rootCell ← SP.const 6#64
+
+  let hdr ← readCells one z 5
+  let nDuplex := hdr.getD 0 z
+  let pDuplex := hdr.getD 1 z
+  let pAbsorbed := hdr.getD 2 z
+  let pSqueezed := hdr.getD 3 z
+  let nSumchecks := hdr.getD 4 z
+  let pSumchecks := hdr.getD 5 z
+  let nGroups := hdr.getD 6 z
+  let pGroups := hdr.getD 7 z
+  let nChildren := hdr.getD 8 z
+  let pChildren := hdr.getD 9 z
+
+  let okD ← SP.ltu z nDuplex
+  let okG ← SP.ltu z nGroups
+  let okC ← SP.ltu z nChildren
+
+  let _ ← SP.callC one id1 z nDuplex (List.replicate 25 z ++ [z, z, pDuplex, pAbsorbed, pSqueezed])
+  let childAccPtr ← SP.callC one id2 z nChildren [z, z, z, z, pChildren, pAbsorbed]
+  let (ca0, ca1, ca2, ca3) ← SP.hashRead one childAccPtr
+
+  let hasSc ← SP.neZero nSumchecks
+  let _ ← SP.callC hasSc id3 z nSumchecks [pSumchecks, pAbsorbed, pSqueezed]
+
+  let groupAccPtr ← SP.callC one id5 z nGroups [z, z, z, z, pGroups, pAbsorbed, pSqueezed]
+  let (ga0, ga1, ga2, ga3) ← SP.hashRead one groupAccPtr
+
+  let st ← spongeState [nChildren, nSumchecks, nGroups, ca0, ca1, ca2, ca3, ga0, ga1, ga2, ga3] stmtDomain
+  let expectedRoot := st.take 4
+  let claimedRoot ← readCells one rootCell 2
+  let badRoot ← neqWords claimedRoot expectedRoot
+  let bad ← orAll [← SP.isZero okD, ← SP.isZero okG, ← SP.isZero okC, badRoot]
+  SP.trapIf bad
+  return rootCell
+
+/-- Universal in-circuit recursive child sumcheck + `CarriedMatrixClaim` RLC folding book. -/
+def recursiveClaimFoldBook : SemBook :=
+  { name := "recursive_claim_fold"
+    hashKind := .turboShake12
+    rootMode := .arenaHashPtr
+    srcs := [recFoldEntrySrc, recFoldDuplexRowSrc, recFoldChildRowSrc, recFoldSumcheckLoopSrc,
+      recFoldSumcheckRoundSrc, recFoldGroupLoopSrc, recFoldRlcClaimRowSrc, recFoldEqCoordRowSrc,
+      recFoldRStarHashRowSrc] }
+
 /-! ## 8. Artifacts -/
 
 /-- Encode the query phase plan:
@@ -2265,5 +2891,11 @@ def emitQpArtifacts (outDir : String) (only : List String := []) : IO Unit := do
       IO.println s!"VP {name}: enc={repr p.encoding} bound={p.isBound} stages={sts.length} powBits={r.powBits} hdr={qpHdr p.arena} txLanes={p.lanes.length}"
       for rg in book.regions.drop 2 do
         IO.println s!"  region {rg.src.name}: words={rg.circuit.numWords}, andRows={rg.circuit.andRows.length}, effects={rg.effects.length}, slots={rg.nslot}, fieldRows={rg.bx.length}"
+  if only.isEmpty || only.contains "recursive_claim_fold" then
+    let rbook := recursiveClaimFoldBook
+    IO.FS.writeBinFile s!"{outDir}/recursive_claim_fold.sembook" (encodeSemBook rbook)
+    IO.println s!"RECURSIVE_CLAIM_FOLD: regions={rbook.regions.length}"
+    for rg in rbook.regions do
+      IO.println s!"  region {rg.src.name}: words={rg.circuit.numWords}, andRows={rg.circuit.andRows.length}, effects={rg.effects.length}, slots={rg.nslot}, fieldRows={rg.bx.length}"
 
 end PanZk.Zkvm.SemVmQueryPhase

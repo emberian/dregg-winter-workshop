@@ -12,7 +12,7 @@ dsig-piop = { path = "../dsig-piop" }
 dsig-agg = { path = "../dsig-agg" }
 dsig-certs = { path = "../dsig-certs" }
 dsig-realcrypto = { path = "../dsig-realcrypto" }
-dsig-zkstripe = { path = "../dsig-zkstripe" }
+dsig-calltree = { path = "../dsig-calltree" }
 
 [lints]
 workspace = true

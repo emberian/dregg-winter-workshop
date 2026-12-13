@@ -6,9 +6,11 @@ use dsig_field::poly::{eq_eval, eq_table};
 use dsig_field::transcript::WordChannel;
 
 use crate::commit::AkitaCommitment;
+use crate::fastbool::{FastBoolParams, verifier_absorb_and_sample};
 use crate::fold_rel::{
     AkitaFoldPublic, BridgeMaskClaim, build_eval_duals, build_round0_extra_traces, limb_weights,
 };
+use crate::jl::TailError;
 use crate::outer_lab::{absorb_round0_commit, verify_after_round0_jl, verify_round0_jl};
 use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
 use crate::prover::{
@@ -17,7 +19,6 @@ use crate::prover::{
 };
 use crate::ring71::{CHAL71_MAX_TRIALS, sample_deg2_71, sample_uniform71};
 use crate::sumcheck::verify_opening_sumcheck;
-use crate::jl::TailError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AkitaVerifyError {
@@ -27,6 +28,9 @@ pub enum AkitaVerifyError {
     /// A weight bound was requested for a `GeneralFp` column, which carries no norm claim.
     WeightClaimUnsupported,
     WeightBoundExceeded,
+    /// The `FastBool` 5-layer ternary projection failed its per-chain squared-norm cap `C`
+    /// or retry counter bound.
+    FastBoolNormBound,
     SumcheckFinalMismatch,
     RowEvalMismatch,
     Tail(TailError),
@@ -146,12 +150,13 @@ fn verify_open_with<T: WordChannel>(
     if !kind.has_weight_claim() && max_weight.is_some() {
         return Err(AkitaVerifyError::WeightClaimUnsupported);
     }
-    let expected_p4 = if kind == ColumnKind::Ternary { s.num_vars } else { 0 };
+    let expected_deg = if kind == ColumnKind::Ternary { 4 } else { 2 };
     if !s.supports(kind)
         || root.rank() != s.kappa_0
         || proof.weight.is_some() != kind.has_weight_claim()
-        || proof.sumcheck_msgs.len() != s.num_vars
-        || proof.sumcheck_p4.len() != expected_p4
+        || proof.fastbool_proj.is_some() != (kind == ColumnKind::Bit)
+        || proof.sumcheck_msgs.num_rounds() != s.num_vars
+        || proof.sumcheck_msgs.degree() != expected_deg
         || proof.row_evals.len() != s.m_rows
         || proof.u_v.len() != s.kappa_v
         || proof.row_fold_nonce >= CHAL71_MAX_TRIALS
@@ -170,13 +175,30 @@ fn verify_open_with<T: WordChannel>(
         tr.absorb_words(b"akita71/weight", &[wt as u64, (wt >> 64) as u64]);
     }
 
-    // 2. Opening sumcheck.
+    // 2. `FastBool` 5-layer ternary projection (for `Bit`) + MSB-first opening sumcheck.
+    let fb_checked = if let Some(ref proj) = proof.fastbool_proj {
+        let fb_params = FastBoolParams::for_num_vars(s.num_vars).ok_or(AkitaVerifyError::Shape)?;
+        let (cores, lambda) =
+            verifier_absorb_and_sample(fb_params, proj, tr).ok_or(AkitaVerifyError::FastBoolNormBound)?;
+        Some((cores, lambda, proj.dot_lambda(&lambda)))
+    } else {
+        None
+    };
+
     let (terms, tau) = sample_opening_terms(tr, kind, s.num_vars);
-    let initial_claim = terms.c_sq.mul_base(Fp::from_u128(proof.weight.unwrap_or(0))) + terms.c_eval * v_claim;
-    let (final_claim, z_star) =
-        verify_opening_sumcheck(tr, initial_claim, &proof.sumcheck_msgs, &proof.sumcheck_p4);
-    let eq_tau_z = if tau.is_empty() { Ext5::ZERO } else { eq_eval(&tau, &z_star) };
-    if terms.summand(proof.sumcheck_final, weight_at(&z_star), eq_tau_z) != final_claim {
+    let mut initial_claim = terms.c_sq.mul_base(Fp::from_u128(proof.weight.unwrap_or(0))) + terms.c_eval * v_claim;
+    if let Some((_, _, lam_dot_y)) = fb_checked {
+        initial_claim += lam_dot_y;
+    }
+    let (final_claim, z_star) = verify_opening_sumcheck(tr, initial_claim, &proof.sumcheck_msgs);
+    let aux_z = if let Some((ref cores, ref lambda, _)) = fb_checked {
+        cores.eval_weight_at(lambda, &z_star)
+    } else if !tau.is_empty() {
+        eq_eval(&tau, &z_star)
+    } else {
+        Ext5::ZERO
+    };
+    if terms.summand(proof.sumcheck_final, weight_at(&z_star), aux_z) != final_claim {
         return Err(AkitaVerifyError::SumcheckFinalMismatch);
     }
     tr.absorb_field(b"akita71/sc_final", &[proof.sumcheck_final]);

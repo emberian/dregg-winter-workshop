@@ -273,6 +273,22 @@ impl Sponge {
         Self { state: [0; 25], pos: 0, rounds }
     }
 
+    /// Snapshot `(state, pos, rounds)` for zero-alloc cursor checkpointing across cranks.
+    #[inline]
+    pub const fn raw_parts(&self) -> (State, usize, usize) {
+        (self.state, self.pos, self.rounds)
+    }
+
+    /// Restore a [`Sponge`] from `(state, pos, rounds)`; `None` if `pos >= RATE` or `rounds == 0 || rounds > 24`.
+    #[inline]
+    pub const fn from_raw_parts(state: State, pos: usize, rounds: usize) -> Option<Self> {
+        if pos < RATE && rounds > 0 && rounds <= 24 {
+            Some(Self { state, pos, rounds })
+        } else {
+            None
+        }
+    }
+
     #[inline(always)]
     fn permute_state(state: &mut State, rounds: usize) {
         if rounds == 12 {

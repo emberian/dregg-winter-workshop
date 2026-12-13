@@ -131,10 +131,38 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
     let verify_0_ms = tv0.elapsed().as_secs_f64() * 1000.0;
 
     let raw_0 = pi_0.to_bytes();
+    assert_eq!(raw_0.len() % 8, 0, "SSP1 wire proof must be 8-byte aligned");
     let dec_0 = SheetpanStepProof::from_bytes(&raw_0).expect("decode SSP1 h=0");
     assert_eq!(dec_0, pi_0);
     assert!(SheetpanStepProof::from_bytes(&raw_0[..raw_0.len() - 1]).is_none());
     assert!(SheetpanStepProof::from_bytes(&[raw_0.as_slice(), &[0u8]].concat()).is_none());
+    // Non-zero StepStmt padding byte inside SSP1 wire header must be rejected.
+    {
+        let mut bad_pad = raw_0.clone();
+        bad_pad[8 + dsig_sheetpan::STEP_STMT_BYTES] ^= 1;
+        assert!(SheetpanStepProof::from_bytes(&bad_pad).is_none());
+    }
+    // Malformed canopies (empty, truncated, or mutated digests) must be rejected by both
+    // `SheetpanStepProof::from_bytes` and `verify_sheetpan_step` (C-07).
+    {
+        let mut empty_can = pi_0.clone();
+        empty_can.canopies[0].clear();
+        assert!(SheetpanStepProof::from_bytes(&empty_can.to_bytes()).is_none());
+        assert!(verify_sheetpan_step(&vk, &empty_can).is_err());
+
+        let mut short_can = pi_0.clone();
+        short_can.canopies[1].pop();
+        assert!(SheetpanStepProof::from_bytes(&short_can.to_bytes()).is_none());
+        assert!(verify_sheetpan_step(&vk, &short_can).is_err());
+
+        let mut bad_c0 = pi_0.clone();
+        bad_c0.canopies[0][0][0] ^= 1;
+        assert!(verify_sheetpan_step(&vk, &bad_c0).is_err());
+
+        let mut bad_c1 = pi_0.clone();
+        bad_c1.canopies[1][0][0] ^= 1;
+        assert!(verify_sheetpan_step(&vk, &bad_c1).is_err());
+    }
     println!(
         "[IVC] h=0 (txs=64):  prove={prove_0_ms:.1} ms | verify={verify_0_ms:.1} ms | SSP1 verifier={} B (full w/ canopies={} B)",
         pi_0.verifier_proof_bytes(),
@@ -228,9 +256,19 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
     assert!(
         SheetpanAkitaTipProof::from_bytes(&vk, &[raw_tip.as_slice(), &[0u8]].concat()).is_none()
     );
+    {
+        let mut bad_pad = raw_tip.clone();
+        bad_pad[8 + dsig_sheetpan::STEP_STMT_BYTES] ^= 1;
+        assert!(SheetpanAkitaTipProof::from_bytes(&vk, &bad_pad).is_none());
+    }
     verify_sheetpan_akita_tip(&vk, &dec_tip).expect("verify decoded SSA1");
 
-    let akita_params = dsig_compress::SlabAkitaParams::for_layout(&vk.layout).unwrap();
+    let akita_params = dsig_sheetpan::step::sheetpan_akita_params(&vk).unwrap();
+    assert_eq!(
+        akita_params.tier(),
+        dsig_compress::SecurityTier::Standard128,
+        "SSA1 must enforce SecurityTier::Standard128 (H-05)"
+    );
     let akita_only_bytes = tip_2.akita.to_bytes(&akita_params).len();
     println!(
         "[IVC] h=2 SSA1 Akita tip: prove={akita_prove_ms:.1} ms | verify={akita_verify_ms:.1} ms | SSA1 total={} B (akita={} B, batch={} B, keccak={} B, canopy={} B, unified={} B) | ratio vs SSP1 verifier={:.2}x",

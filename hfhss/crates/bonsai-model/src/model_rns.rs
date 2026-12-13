@@ -2,16 +2,17 @@
 //! layers, SwiGLU MLP, final RMSNorm, LM head, optional `blk.64` MTP draft head, and greedy argmax — all routed
 //! through [`ProjectionBackend`] and carrying **constant-size `NV x 128 x 128` GDN recurrent state** by default!
 
-use crate::argmax::{argmax_index, CmpTables};
+use crate::argmax::CmpTables;
 use crate::attn_rns::{run_attn_mixer_with_backend, AttnLayer, KvCache2};
 use crate::backend::{LocalShareMatmul, ProjectionBackend};
-use crate::config::{BonsaiConfig, ProjDescriptor, ProjKind};
-use crate::layer::{Plan, RsqrtSite, FN, FQ, FX};
+use crate::config::BonsaiConfig;
+use crate::layer::{Plan, RsqrtSite, FX};
 use crate::layer_rns::{
-    gdn_mixer_chunkbuf_with_backend, gdn_mixer_with_backend, mlp_with_backend_eps, rmsnorm_r_eps,
-    tv, ChunkBufConfig, GdnChunkBufState, GdnPast, GdnState, MlpR, NormSite, PlanR, ProjR,
+    gdn_mixer_chunkbuf_with_backend, gdn_mixer_with_backend, mlp_with_backend_eps,
+    ChunkBufConfig, GdnChunkBufState, GdnPast, GdnState, MlpR, NormSite, PlanR, ProjR,
 };
 use crate::mtp::MtpLayerR;
+use crate::trunk::head_rmsnorm_lm_argmax_with_backend;
 use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
 use dark_3pc_core::mpc::Party;
 
@@ -169,31 +170,24 @@ pub fn step_with_hidden_and_backend(
     st.tokens += t;
 
     // ---- final norm, LM head (through ProjectionBackend), and greedy argmax on the last position ----
-    p.stage("head");
     let h = &m.head;
     let last = x.range((t - 1) * d..t * d);
-    let xn = rmsnorm_r_eps(p, &h.rs, &h.site, &last, &h.norm_w, m.cfg.rms_norm_eps); // 2^FN
-    let frot = m.cfg.hadamard_frot();
-    let f_lm_raw = FN + frot + FQ;
-    let lm_desc = ProjDescriptor {
-        layer: usize::MAX,
-        kind: ProjKind::LmHead,
-        in_dim: d,
-        out_dim: h.lm.n,
-        hadamard_block: m.cfg.hadamard_block,
-        in_frac: FN,
-        out_frac: f_lm_raw,
-        out_vb: h.logit_vb,
-        out_shift: 0,
-    };
-    let logits = backend.project(p, lm_desc, &h.lm, &xn, 1);
-    let lz = tv(p, &logits, h.logit_vb, h.logit_shift);
-    if st.debug {
-        p.open_to_client_r::<ZmExt2>("normed", FN, &xn.v);
-        p.open_to_client_r::<ZmExt2>("logits", f_lm_raw - h.logit_shift, &lz.v);
-    }
-    p.stage("argmax");
-    let idx = argmax_index(p, tabs, &lz);
+    let idx = head_rmsnorm_lm_argmax_with_backend(
+        p,
+        &m.cfg,
+        &h.rs,
+        &h.site,
+        &h.norm_w,
+        &h.lm,
+        h.logit_vb,
+        h.logit_shift,
+        &last,
+        tabs,
+        "head",
+        "argmax",
+        st.debug,
+        backend,
+    );
     p.stage("step_done");
     (idx, last)
 }

@@ -8,17 +8,20 @@
 //! 3. the cycle sum-check, ending at `r_2`;
 //! 4. the lane reduction, ending at the lane point.
 
-use dsig_binfield::poly::{eq_table, mle_eval};
+use dsig_binfield::poly::{eq_table, mle_eval, mle_eval_gf64};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::sumcheck::{bind, encode_round_evals};
 use dsig_field::{Field, par};
 
-use crate::params::{ColumnClaim, ColumnId, Init, LANE_VARS, TwistError, TwistParams};
+use crate::params::{
+    BoundaryClaim, ColumnClaim, ColumnId, Init, LANE_VARS, TwistError, TwistParams, UmemBoundaryClaims, UmemRoot,
+};
 use crate::sumcheck::{
-    E, dense_round, eq_points, lane_weight, lt_points, lt_table_first_boolean, lt_table_second_boolean, round_step,
+    E, dense_round, eq_points, lane_weight, lt_points, lt_table_first_boolean, lt_table_second_boolean,
 };
 use crate::witness::TwistWitness;
+use crate::zk::{ZkBoundaryWitness, boundary_blinding_rank};
 
 /// Which checks are in force. [`Mode::SOUND`] is the protocol; every other value is a deliberately
 /// broken variant that exists so the tests can show what each check is for.
@@ -117,6 +120,60 @@ impl TwistProof {
         out
     }
 
+    /// Total number of padded [`BinExt`] elements carried by a sound [`TwistProof`], or `None` if
+    /// `weak_init_eval` is set or any round vector has an invalid shape.
+    pub fn payload_field_count(&self) -> Option<usize> {
+        if self.weak_init_eval.is_some() {
+            return None;
+        }
+        let d = self.ra_evals.len();
+        let wide = self.orth_lhs.len();
+        let log_t = self.cycle_rounds.len();
+        if d == 0
+            || self.wa_evals.len() != d
+            || self.wa_evals2.len() != d
+            || self.orth_evals.len() != wide
+            || self.lane_rounds.len() != LANE_VARS
+            || !self.lane_rounds.iter().all(|r| r.len() == 2)
+            || self.lane_evals.len() != WORD_CLAIMS
+            || log_t == 0
+            || self.main_rounds.len() <= log_t
+        {
+            return None;
+        }
+        let log_k = self.main_rounds.len() - log_t;
+        let addr_deg = if wide == 0 { 2 } else { 3 };
+        let cycle_deg = d.checked_add(2)?;
+        let second_deg = if wide == 0 { cycle_deg } else { cycle_deg.max(3) };
+        if !self.main_rounds[..log_k].iter().all(|r| r.len() == addr_deg)
+            || !self.main_rounds[log_k..].iter().all(|r| r.len() == cycle_deg)
+            || !self.cycle_rounds.iter().all(|r| r.len() == second_deg)
+        {
+            return None;
+        }
+        let main = log_k.checked_mul(addr_deg)?.checked_add(log_t.checked_mul(cycle_deg)?)?;
+        let cycle = log_t.checked_mul(second_deg)?;
+        3usize
+            .checked_add(wide)?
+            .checked_add(self.link_evals.len())?
+            .checked_add(main)?
+            .checked_add(d.checked_mul(3)?)?
+            .checked_add(2)?
+            .checked_add(cycle)?
+            .checked_add(wide.checked_mul(2)?)?
+            .checked_add(LANE_VARS.checked_mul(2)?)?
+            .checked_add(WORD_CLAIMS)
+    }
+
+    /// Number of hidden-value products taken by the verifier for this proof's digit/one-hot shape.
+    pub fn expected_hidden_products(&self) -> Option<usize> {
+        let d = self.ra_evals.len();
+        if d == 0 || self.weak_init_eval.is_some() {
+            return None;
+        }
+        d.checked_mul(3)?.checked_sub(1)?.checked_add(self.orth_lhs.len())
+    }
+
     /// The proof as a string of field elements; its shape is fixed by the parameters. (The
     /// test-only `weak_init_eval` of a weakened variant is not part of the encoding.)
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -176,6 +233,120 @@ impl TwistProof {
     }
 }
 
+/// Public-header binding interface shared between plain [`BinTranscript`] and hiding-mode
+/// transcript wrappers (never exposes unpadded field-element absorption).
+pub trait TwistHeader {
+    fn absorb_header(&mut self, label: &[u8], bytes: &[u8]);
+    fn absorb_words(&mut self, label: &[u8], words: &[u64]);
+    fn draw_challenges(&mut self, count: usize) -> Vec<BinExt>;
+}
+
+/// Prover channel abstracting plain absorption vs. one-time-padded hiding sends.
+pub trait TwistTx {
+    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt>;
+    fn draw_challenge(&mut self) -> BinExt;
+    fn draw_challenges(&mut self, count: usize) -> Vec<BinExt>;
+}
+
+/// Verifier algebra abstracting transparent [`BinExt`] arithmetic vs. hidden linear forms.
+pub trait TwistAlgebra {
+    type V: Clone + From<BinExt> + core::ops::Add<Output = Self::V> + core::ops::Mul<BinExt, Output = Self::V>;
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<Self::V>;
+    fn mul(&mut self, a: Self::V, b: Self::V) -> Self::V;
+    fn reduce_round(&mut self, claim: Self::V, msg: &[Self::V], degree: usize, r: BinExt) -> Option<Self::V>;
+    #[must_use]
+    fn zero(&mut self, x: Self::V) -> bool;
+}
+
+struct PlainHeader<'a>(&'a mut BinTranscript);
+impl TwistHeader for PlainHeader<'_> {
+    fn absorb_header(&mut self, label: &[u8], bytes: &[u8]) {
+        self.0.absorb_header(label, bytes);
+    }
+    fn absorb_words(&mut self, label: &[u8], words: &[u64]) {
+        self.0.absorb_words(label, words);
+    }
+    fn draw_challenges(&mut self, count: usize) -> Vec<BinExt> {
+        self.0.challenge_exts(count)
+    }
+}
+
+struct PlainTx<'a>(&'a mut BinTranscript);
+impl TwistTx for PlainTx<'_> {
+    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
+        self.0.absorb_ext(label, vals);
+        vals.to_vec()
+    }
+    fn draw_challenge(&mut self) -> BinExt {
+        self.0.challenge_ext()
+    }
+    fn draw_challenges(&mut self, count: usize) -> Vec<BinExt> {
+        self.0.challenge_exts(count)
+    }
+}
+
+struct PlainAlgebra;
+impl TwistAlgebra for PlainAlgebra {
+    type V = BinExt;
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<BinExt> {
+        t.absorb_ext(label, sent);
+        sent.to_vec()
+    }
+    fn mul(&mut self, a: BinExt, b: BinExt) -> BinExt {
+        a * b
+    }
+    fn reduce_round(&mut self, claim: BinExt, msg: &[BinExt], degree: usize, r: BinExt) -> Option<BinExt> {
+        dsig_field::sumcheck::reduce_round(claim, msg, degree, r)
+    }
+    fn zero(&mut self, x: BinExt) -> bool {
+        x == BinExt::ZERO
+    }
+}
+
+/// Number of field elements sent by [`prove_with_channel`] for `params`.
+pub fn hidden_sends(params: &TwistParams) -> usize {
+    let d = params.d();
+    let wide = params.wide_columns().len();
+    let wide_bits = params.wide_bits().len();
+    3 + wide
+        + 2 * wide_bits
+        + params.log_k * params.address_round_degree()
+        + params.log_t * params.cycle_round_degree()
+        + 2 * d
+        + 1
+        + params.log_t * params.second_round_degree()
+        + d
+        + 1
+        + 2 * wide
+        + 2 * LANE_VARS
+        + WORD_CLAIMS
+}
+
+/// Number of hidden-value products taken by [`verify_with_algebra`] for `params`.
+pub fn hidden_products(params: &TwistParams) -> usize {
+    3 * params.d() - 1 + params.wide_columns().len()
+}
+
+/// Bind `params` and public `init` into `h` and draw the initial challenges `(r_prime, rho, sigma)`.
+pub fn bind_header(
+    params: &TwistParams,
+    init: &Init,
+    h: &mut impl TwistHeader,
+) -> Result<(Vec<BinExt>, Vec<BinExt>, Vec<BinExt>), TwistError> {
+    params.check()?;
+    init.require_public(params)?;
+    h.absorb_header(b"twist/params", &params.descriptor());
+    match init {
+        Init::Zero => h.absorb_header(b"twist/init", b"zero"),
+        Init::Image(words) => h.absorb_words(b"twist/init-image", words),
+        Init::Committed(_) => unreachable!("rejected by require_public"),
+    }
+    let r_prime = h.draw_challenges(params.log_t);
+    let rho = h.draw_challenges(params.log_k);
+    let sigma = h.draw_challenges(params.log_k);
+    Ok((r_prime, rho, sigma))
+}
+
 pub(crate) fn bind_statement(params: &TwistParams, init: &Init, t: &mut BinTranscript) {
     t.absorb_header(b"twist/params", &params.descriptor());
     init.absorb(t);
@@ -207,12 +378,16 @@ pub(crate) struct Batching {
 }
 
 pub(crate) fn draw_batching(params: &TwistParams, mode: Mode, t: &mut BinTranscript) -> Batching {
-    let g = t.challenge_ext();
+    draw_batching_tx(params, mode, &mut PlainTx(t))
+}
+
+fn draw_batching_tx(params: &TwistParams, mode: Mode, tx: &mut impl TwistTx) -> Batching {
+    let g = tx.draw_challenge();
     let wide = params
         .wide_columns()
         .iter()
         .map(|_| {
-            let (g1, g2) = (t.challenge_ext(), t.challenge_ext());
+            let (g1, g2) = (tx.draw_challenge(), tx.draw_challenge());
             [g1, if mode.drop_orth { E::ZERO } else { g2 }]
         })
         .collect();
@@ -220,7 +395,7 @@ pub(crate) fn draw_batching(params: &TwistParams, mode: Mode, t: &mut BinTranscr
         .wide_columns()
         .iter()
         .map(|&column| {
-            let lambdas = t.challenge_exts(params.digits[wide_digit(column).1]);
+            let lambdas = tx.draw_challenges(params.digits[wide_digit(column).1]);
             if mode.drop_link { vec![E::ZERO; lambdas.len()] } else { lambdas }
         })
         .collect();
@@ -234,6 +409,7 @@ pub(crate) fn draw_batching(params: &TwistParams, mode: Mode, t: &mut BinTranscr
 
 /// The one-hot terms' share of the first sum-check's claim: `g_1 + g_2 L_A` and the batched
 /// address-bit values per column.
+#[cfg(test)]
 pub(crate) fn wide_claim(batching: &Batching, orth_lhs: &[E], link_evals: &[E]) -> E {
     let mut claim = E::ZERO;
     let mut bits = link_evals.iter();
@@ -246,12 +422,28 @@ pub(crate) fn wide_claim(batching: &Batching, orth_lhs: &[E], link_evals: &[E]) 
     claim
 }
 
+fn wide_claim_in<A: TwistAlgebra>(batching: &Batching, orth_lhs: &[A::V], link_evals: &[A::V]) -> A::V {
+    let mut claim = A::V::from(E::ZERO);
+    let mut bits = link_evals.iter();
+    for ((g, lhs), lambdas) in batching.wide.iter().zip(orth_lhs).zip(&batching.link) {
+        claim = claim + A::V::from(g[0]) + lhs.clone() * g[1];
+        for &l in lambdas {
+            claim = claim + bits.next().expect("one value per digit bit").clone() * l;
+        }
+    }
+    claim
+}
+
 pub(crate) fn draw_orth_weights(params: &TwistParams, mode: Mode, t: &mut BinTranscript) -> Vec<E> {
+    draw_orth_weights_tx(params, mode, &mut PlainTx(t))
+}
+
+fn draw_orth_weights_tx(params: &TwistParams, mode: Mode, tx: &mut impl TwistTx) -> Vec<E> {
     params
         .wide_columns()
         .iter()
         .map(|_| {
-            let z = t.challenge_ext();
+            let z = tx.draw_challenge();
             if mode.drop_orth { E::ZERO } else { z }
         })
         .collect()
@@ -684,24 +876,29 @@ pub(crate) fn assemble_claims(params: &TwistParams, pts: &Points, proof: &TwistP
 }
 
 /// Batch the word claims `sum_u X^u lanes[c][u] = values[c]` and reduce them to one multilinear
-/// value per claim at a common lane point. Returns the round messages, the point, the values.
-pub(crate) fn prove_lanes(lanes: Vec<Vec<E>>, values: [E; WORD_CLAIMS], t: &mut BinTranscript) -> (Vec<Vec<E>>, Vec<E>, Vec<E>) {
-    let e = t.challenge_exts(WORD_CLAIMS);
-    let mut claim = e.iter().zip(&values).fold(E::ZERO, |a, (&x, &y)| a + x * y);
+/// value per claim at a common lane point. Returns `(sent_rounds, lane_point, sent_evals, clear_evals)`.
+fn prove_lanes_in(lanes: Vec<Vec<E>>, tx: &mut impl TwistTx) -> (Vec<Vec<E>>, Vec<E>, Vec<E>, Vec<E>) {
+    let e = tx.draw_challenges(WORD_CLAIMS);
     let mut tables = vec![(0..64).map(|u| E::from_gf64(GF2_64(1 << u))).collect()];
     tables.extend(lanes);
     let (mut rounds, mut point) = (Vec::with_capacity(LANE_VARS), Vec::with_capacity(LANE_VARS));
     for _ in 0..LANE_VARS {
         let msg = dense_round(&tables, 2, |v| v[0] * (e[0] * v[1] + e[1] * v[2] + e[2] * v[3] + e[3] * v[4]));
-        let (r, next) = round_step(t, b"twist/lane-round", &msg, claim).expect("degree-2 round message");
-        claim = next;
-        rounds.push(msg);
+        let sent = tx.send(b"twist/lane-round", &msg);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
         point.push(r);
         bind(&mut tables, r);
     }
     let evals: Vec<E> = (1..=WORD_CLAIMS).map(|c| tables[c][0]).collect();
-    t.absorb_ext(b"twist/lane-evals", &evals);
-    (rounds, point, evals)
+    let sent_evals = tx.send(b"twist/lane-evals", &evals);
+    (rounds, point, sent_evals, evals)
+}
+
+#[cfg(test)]
+pub(crate) fn prove_lanes(lanes: Vec<Vec<E>>, _values: [E; WORD_CLAIMS], t: &mut BinTranscript) -> (Vec<Vec<E>>, Vec<E>, Vec<E>) {
+    let (rounds, point, sent, _clear) = prove_lanes_in(lanes, &mut PlainTx(t));
+    (rounds, point, sent)
 }
 
 /// Prove that the witness columns are a consistent trace on `init`. The caller must already
@@ -716,6 +913,19 @@ pub fn prove(
     prove_mode(params, init, witness, t, Mode::SOUND)
 }
 
+/// Prove through an abstract [`TwistTx`] channel (plain or hiding-mode padded) after the caller
+/// has bound the public header with [`bind_header`]. Returns the proof (carrying sent/padded
+/// elements) and the clear claims on committed columns.
+pub fn prove_with_channel(
+    params: &TwistParams,
+    init: &Init,
+    witness: &TwistWitness,
+    initial: (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>),
+    tx: &mut impl TwistTx,
+) -> Result<(TwistProof, Vec<ColumnClaim>), TwistError> {
+    prove_with_statement_channel(params, init, witness, initial, tx, Mode::SOUND)
+}
+
 /// Check a Twist proof. The caller must already have absorbed the commitment into `t`, and must
 /// open every returned claim against it; the trace is consistent only if those openings verify.
 pub fn verify(
@@ -725,6 +935,20 @@ pub fn verify(
     t: &mut BinTranscript,
 ) -> Result<Vec<ColumnClaim>, TwistError> {
     verify_mode(params, init, proof, t, Mode::SOUND)
+}
+
+/// Verify a Twist proof in an abstract [`TwistAlgebra`] (`PlainAlgebra` or hiding `Recorder`)
+/// after the caller has bound the public header with [`bind_header`].
+#[allow(clippy::type_complexity)]
+pub fn verify_with_algebra<A: TwistAlgebra>(
+    params: &TwistParams,
+    init: &Init,
+    proof: &TwistProof,
+    initial: (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>),
+    a: &mut A,
+    t: &mut BinTranscript,
+) -> Result<Vec<(ColumnId, Vec<BinExt>, A::V)>, TwistError> {
+    verify_mode_algebra(params, init, proof, initial, a, t, Mode::SOUND)
 }
 
 pub(crate) fn prove_mode(
@@ -747,20 +971,30 @@ pub(crate) fn prove_with_statement(
     t: &mut BinTranscript,
     mode: Mode,
 ) -> Result<(TwistProof, Vec<ColumnClaim>), TwistError> {
+    let initial = bind_header(params, stated, &mut PlainHeader(t))?;
+    prove_with_statement_channel(params, init, w, initial, &mut PlainTx(t), mode)
+}
+
+fn prove_with_statement_channel(
+    params: &TwistParams,
+    init: &Init,
+    w: &TwistWitness,
+    (r_prime, rho, sigma): (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>),
+    tx: &mut impl TwistTx,
+    mode: Mode,
+) -> Result<(TwistProof, Vec<ColumnClaim>), TwistError> {
     params.check()?;
     init.require_public(params)?;
-    stated.require_public(params)?;
     w.check(params)?;
     let (kappa, tau, d) = (params.log_k, params.log_t, params.d());
+    if r_prime.len() != tau || rho.len() != kappa || sigma.len() != kappa {
+        return Err(TwistError::Shape);
+    }
     let big_t = 1usize << tau;
     let wide = params.wide_columns();
     // Cycles in the order increments accumulate.
     let at = |n: usize| if mode.swap_lt { big_t - 1 - n } else { n };
 
-    bind_statement(params, stated, t);
-    let r_prime = t.challenge_exts(tau);
-    let rho = t.challenge_exts(kappa);
-    let sigma = t.challenge_exts(kappa);
     let eqr = eq_table(&r_prime);
 
     let lanes_rv = lane_sums(&w.rv, &eqr);
@@ -793,12 +1027,10 @@ pub(crate) fn prove_with_statement(
         })
         .collect();
 
-    t.absorb_ext(b"twist/word-evals", &word_evals);
-    t.absorb_ext(b"twist/orth-lhs", &orth_lhs);
-    t.absorb_ext(b"twist/link-evals", &link_evals);
-    let batching = draw_batching(params, mode, t);
-    let mut claim = batching.read * word_evals[0] + batching.write * (word_evals[1] + word_evals[2]);
-    claim += wide_claim(&batching, &orth_lhs, &link_evals);
+    let sent_word_evals: [E; 3] = tx.send(b"twist/word-evals", &word_evals).try_into().expect("three word_evals");
+    let sent_orth_lhs = tx.send(b"twist/orth-lhs", &orth_lhs);
+    let sent_link_evals = tx.send(b"twist/link-evals", &link_evals);
+    let batching = draw_batching_tx(params, mode, tx);
 
     // ---- First sum-check, address rounds. ----
     // `read_w[j] = eq(r', j) eq(bound bits, ra_j)`, `write_w` likewise for `wa_j`, and
@@ -899,9 +1131,9 @@ pub(crate) fn prove_with_statement(
         };
         let evals: Vec<E> = (0..=addr_deg).map(|x| total(E::domain_node(x as u64))).collect();
         let msg = encode_round_evals(&evals);
-        let (r, next) = round_step(t, b"twist/main-round", &msg, claim).ok_or(TwistError::Shape)?;
-        claim = next;
-        main_rounds.push(msg);
+        let sent = tx.send(b"twist/main-round", &msg);
+        let r = tx.draw_challenge();
+        main_rounds.push(sent);
         r_addr.push(r);
 
         scale_by_bit(&mut read_w, r, |j| (w.ra[j] >> m) & 1 == 1);
@@ -962,9 +1194,9 @@ pub(crate) fn prove_with_statement(
     let mut r_cycle = Vec::with_capacity(tau);
     for _ in 0..tau {
         let msg = dense_round(&tables, params.cycle_round_degree(), summand);
-        let (r, next) = round_step(t, b"twist/main-round", &msg, claim).ok_or(TwistError::Shape)?;
-        claim = next;
-        main_rounds.push(msg);
+        let sent = tx.send(b"twist/main-round", &msg);
+        let r = tx.draw_challenge();
+        main_rounds.push(sent);
         r_cycle.push(r);
         bind(&mut tables, r);
     }
@@ -972,20 +1204,13 @@ pub(crate) fn prove_with_statement(
     let wa_evals: Vec<E> = (0..d).map(|i| tables[2 + d + i][0]).collect();
     let val_eval = tables[1][0];
     drop(tables);
-    t.absorb_ext(b"twist/ra-evals", &ra_evals);
-    t.absorb_ext(b"twist/wa-evals", &wa_evals);
-    t.absorb_ext(b"twist/val-eval", &[val_eval]);
-    let weak_init_eval = mode.free_init.then_some(init_eval);
-    if let Some(v) = weak_init_eval {
-        t.absorb_ext(b"twist/weak-init", &[v]);
-    }
+    let sent_ra_evals = tx.send(b"twist/ra-evals", &ra_evals);
+    let sent_wa_evals = tx.send(b"twist/wa-evals", &wa_evals);
+    let sent_val_eval = tx.send(b"twist/val-eval", &[val_eval])[0];
+    let weak_init_eval = mode.free_init.then(|| tx.send(b"twist/weak-init", &[init_eval])[0]);
 
     // ---- Second sum-check over the cycles: `[LT, inc, wa digits, (eq, A(rho), A(sigma))...]`. ----
-    let z = draw_orth_weights(params, mode, t);
-    let mut claim2 = val_eval + init_eval;
-    for (&zc, &lhs) in z.iter().zip(&orth_lhs) {
-        claim2 += zc * lhs;
-    }
+    let z = draw_orth_weights_tx(params, mode, tx);
     let lt = if mode.swap_lt { lt_table_second_boolean(&r_cycle) } else { lt_table_first_boolean(&r_cycle) };
     let inc_table: Vec<E> = w.inc.iter().map(|&x| E::from_gf64(GF2_64(x))).collect();
     let mut tables = vec![lt, inc_table];
@@ -1021,9 +1246,9 @@ pub(crate) fn prove_with_statement(
     let mut r2 = Vec::with_capacity(tau);
     for _ in 0..tau {
         let msg = dense_round(&tables, params.second_round_degree(), summand2);
-        let (r, next) = round_step(t, b"twist/cycle-round", &msg, claim2).ok_or(TwistError::Shape)?;
-        claim2 = next;
-        cycle_rounds.push(msg);
+        let sent = tx.send(b"twist/cycle-round", &msg);
+        let r = tx.draw_challenge();
+        cycle_rounds.push(sent);
         r2.push(r);
         bind(&mut tables, r);
     }
@@ -1032,34 +1257,103 @@ pub(crate) fn prove_with_statement(
     let orth_evals: Vec<[E; 2]> =
         (0..wide.len()).map(|a| [tables[orth_base + 1 + 2 * a][0], tables[orth_base + 2 + 2 * a][0]]).collect();
     drop(tables);
-    t.absorb_ext(b"twist/wa-evals2", &wa_evals2);
-    t.absorb_ext(b"twist/inc-eval2", &[inc_eval2]);
-    t.absorb_ext(b"twist/orth-evals", &orth_evals.concat());
+    let sent_wa_evals2 = tx.send(b"twist/wa-evals2", &wa_evals2);
+    let sent_inc_eval2 = tx.send(b"twist/inc-eval2", &[inc_eval2])[0];
+    let sent_orth_flat = tx.send(b"twist/orth-evals", &orth_evals.concat());
+    let sent_orth_evals: Vec<[E; 2]> = sent_orth_flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
 
     // ---- Lane reduction of the four word claims. ----
     let lanes_inc2 = lane_sums(&w.inc, &eq_table(&r2));
-    let word_values = [word_evals[0], word_evals[1], word_evals[2], inc_eval2];
-    let (lane_rounds, lane, lane_evals) = prove_lanes(vec![lanes_rv, lanes_wv, lanes_inc, lanes_inc2], word_values, t);
+    let (lane_rounds, lane, sent_lane_evals, clear_lane_evals) =
+        prove_lanes_in(vec![lanes_rv, lanes_wv, lanes_inc, lanes_inc2], tx);
 
-    let proof = TwistProof {
+    let clear_proof = TwistProof {
         word_evals,
         orth_lhs,
         link_evals,
-        main_rounds,
+        main_rounds: Vec::new(),
         ra_evals,
         wa_evals,
         val_eval,
-        cycle_rounds,
+        cycle_rounds: Vec::new(),
         wa_evals2,
         inc_eval2,
         orth_evals,
-        lane_rounds,
-        lane_evals,
-        weak_init_eval,
+        lane_rounds: Vec::new(),
+        lane_evals: clear_lane_evals,
+        weak_init_eval: None,
     };
     let pts = Points { r_prime, rho, sigma, r_addr, r_cycle, r2, lane };
-    let claims = assemble_claims(params, &pts, &proof);
+    let claims = assemble_claims(params, &pts, &clear_proof);
+    let proof = TwistProof {
+        word_evals: sent_word_evals,
+        orth_lhs: sent_orth_lhs,
+        link_evals: sent_link_evals,
+        main_rounds,
+        ra_evals: sent_ra_evals,
+        wa_evals: sent_wa_evals,
+        val_eval: sent_val_eval,
+        cycle_rounds,
+        wa_evals2: sent_wa_evals2,
+        inc_eval2: sent_inc_eval2,
+        orth_evals: sent_orth_evals,
+        lane_rounds,
+        lane_evals: sent_lane_evals,
+        weak_init_eval,
+    };
     Ok((proof, claims))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_claims_in<A: TwistAlgebra>(
+    params: &TwistParams,
+    pts: &Points,
+    ra_evals: &[A::V],
+    wa_evals: &[A::V],
+    wa_evals2: &[A::V],
+    orth_evals: &[[A::V; 2]],
+    link_evals: &[A::V],
+    lane_evals: &[A::V],
+) -> Vec<(ColumnId, Vec<BinExt>, A::V)> {
+    let mut claims = Vec::new();
+    let mut digit_claim = |column: ColumnId, i: usize, y: &[E], value: &A::V| {
+        let x = &pts.r_addr[digit_range(params, i)];
+        if params.is_wide(i) {
+            claims.push((column, [x, y].concat(), value.clone()));
+        } else {
+            // `A~(x, y) = 1 + x + a~(y)` for the address bit column `a`.
+            claims.push((column, y.to_vec(), value.clone() + A::V::from(E::ONE + x[0])));
+        }
+    };
+    for i in 0..params.d() {
+        digit_claim(ColumnId::Ra(i), i, &pts.r_cycle, &ra_evals[i]);
+        digit_claim(ColumnId::Wa(i), i, &pts.r_cycle, &wa_evals[i]);
+        digit_claim(ColumnId::Wa(i), i, &pts.r2, &wa_evals2[i]);
+    }
+    for (&column, evals) in params.wide_columns().iter().zip(orth_evals) {
+        let range = digit_range(params, wide_digit(column).1);
+        claims.push((column, [&pts.rho[range.clone()], &pts.r2[..]].concat(), evals[0].clone()));
+        claims.push((column, [&pts.sigma[range], &pts.r2[..]].concat(), evals[1].clone()));
+    }
+    let mut link_values = link_evals.iter();
+    for &column in &params.wide_columns() {
+        let (write, i) = wide_digit(column);
+        for b in digit_range(params, i) {
+            let column = if write { ColumnId::WaBit(b) } else { ColumnId::RaBit(b) };
+            let value = link_values.next().expect("one value per digit bit").clone();
+            claims.push((column, pts.r_prime.clone(), value));
+        }
+    }
+    let words = [
+        (ColumnId::Rv, &pts.r_prime),
+        (ColumnId::Wv, &pts.r_prime),
+        (ColumnId::Inc, &pts.r_prime),
+        (ColumnId::Inc, &pts.r2),
+    ];
+    for ((column, y), value) in words.into_iter().zip(lane_evals) {
+        claims.push((column, [&pts.lane[..], &y[..]].concat(), value.clone()));
+    }
+    claims
 }
 
 pub(crate) fn verify_mode(
@@ -1069,96 +1363,139 @@ pub(crate) fn verify_mode(
     t: &mut BinTranscript,
     mode: Mode,
 ) -> Result<Vec<ColumnClaim>, TwistError> {
+    let initial = bind_header(params, init, &mut PlainHeader(t))?;
+    let claims = verify_mode_algebra(params, init, proof, initial, &mut PlainAlgebra, t, mode)?;
+    Ok(claims.into_iter().map(|(column, point, value)| ColumnClaim { column, point, value }).collect())
+}
+
+#[allow(clippy::type_complexity)]
+fn verify_mode_algebra<A: TwistAlgebra>(
+    params: &TwistParams,
+    init: &Init,
+    proof: &TwistProof,
+    (r_prime, rho, sigma): (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>),
+    a: &mut A,
+    t: &mut BinTranscript,
+    mode: Mode,
+) -> Result<Vec<(ColumnId, Vec<BinExt>, A::V)>, TwistError> {
     params.check()?;
     init.require_public(params)?;
     if !proof.shape_ok(params) || proof.weak_init_eval.is_some() != mode.free_init {
         return Err(TwistError::Shape);
     }
     let (kappa, tau) = (params.log_k, params.log_t);
+    if r_prime.len() != tau || rho.len() != kappa || sigma.len() != kappa {
+        return Err(TwistError::Shape);
+    }
 
-    bind_statement(params, init, t);
-    let r_prime = t.challenge_exts(tau);
-    let rho = t.challenge_exts(kappa);
-    let sigma = t.challenge_exts(kappa);
-    t.absorb_ext(b"twist/word-evals", &proof.word_evals);
-    t.absorb_ext(b"twist/orth-lhs", &proof.orth_lhs);
-    t.absorb_ext(b"twist/link-evals", &proof.link_evals);
+    let word_evals = a.recv(t, b"twist/word-evals", &proof.word_evals);
+    let orth_lhs = a.recv(t, b"twist/orth-lhs", &proof.orth_lhs);
+    let link_evals = a.recv(t, b"twist/link-evals", &proof.link_evals);
     let batching = draw_batching(params, mode, t);
-    let mut claim = batching.read * proof.word_evals[0] + batching.write * (proof.word_evals[1] + proof.word_evals[2]);
-    claim += wide_claim(&batching, &proof.orth_lhs, &proof.link_evals);
+    let mut claim = word_evals[0].clone() * batching.read
+        + (word_evals[1].clone() + word_evals[2].clone()) * batching.write
+        + wide_claim_in::<A>(&batching, &orth_lhs, &link_evals);
 
     // First sum-check.
     let mut point = Vec::with_capacity(kappa + tau);
     for msg in &proof.main_rounds {
-        let (r, next) = round_step(t, b"twist/main-round", msg, claim).ok_or(TwistError::Shape)?;
-        claim = next;
+        let m = a.recv(t, b"twist/main-round", msg);
+        let r = t.challenge_ext();
+        claim = a.reduce_round(claim, &m, msg.len(), r).ok_or(TwistError::Shape)?;
         point.push(r);
     }
     let r_cycle = point.split_off(kappa);
     let r_addr = point;
-    t.absorb_ext(b"twist/ra-evals", &proof.ra_evals);
-    t.absorb_ext(b"twist/wa-evals", &proof.wa_evals);
-    t.absorb_ext(b"twist/val-eval", &[proof.val_eval]);
-    let product = |xs: &[E]| xs.iter().fold(E::ONE, |a, &x| a * x);
+    let ra_evals = a.recv(t, b"twist/ra-evals", &proof.ra_evals);
+    let wa_evals = a.recv(t, b"twist/wa-evals", &proof.wa_evals);
+    let val_eval = a.recv(t, b"twist/val-eval", &[proof.val_eval]).pop().expect("val_eval");
+    let product = |alg: &mut A, xs: &[A::V]| -> A::V {
+        let mut acc = xs[0].clone();
+        for x in &xs[1..] {
+            acc = alg.mul(acc, x.clone());
+        }
+        acc
+    };
     let (lin_r, lin_w) = wide_coefficients(params, &r_addr, &rho, &sigma, &batching);
-    let mut linear = E::ZERO;
+    let mut linear = A::V::from(E::ZERO);
     for i in 0..params.d() {
-        linear += lin_r[i] * proof.ra_evals[i] + lin_w[i] * proof.wa_evals[i];
+        linear = linear + ra_evals[i].clone() * lin_r[i] + wa_evals[i].clone() * lin_w[i];
     }
-    let rw = batching.read * product(&proof.ra_evals) + batching.write * product(&proof.wa_evals);
-    if claim != eq_points(&r_prime, &r_cycle) * (rw * proof.val_eval + linear) {
+    let prod_ra = product(a, &ra_evals);
+    let prod_wa = product(a, &wa_evals);
+    let rw = prod_ra * batching.read + prod_wa * batching.write;
+    let rw_val = a.mul(rw, val_eval.clone());
+    if !a.zero(claim + (rw_val + linear) * eq_points(&r_prime, &r_cycle)) {
         return Err(TwistError::MainSumcheck);
     }
 
     // Second sum-check.
     let init_eval = match proof.weak_init_eval {
-        Some(v) => {
-            t.absorb_ext(b"twist/weak-init", &[v]);
-            v
-        }
-        None => init.eval(&r_addr),
+        Some(v) => a.recv(t, b"twist/weak-init", &[v]).pop().expect("weak_init"),
+        None => A::V::from(init.eval(&r_addr)),
     };
     let z = draw_orth_weights(params, mode, t);
-    let mut claim2 = proof.val_eval + init_eval;
-    for (&zc, &lhs) in z.iter().zip(&proof.orth_lhs) {
-        claim2 += zc * lhs;
+    let mut claim2 = val_eval + init_eval;
+    for (&zc, lhs) in z.iter().zip(&orth_lhs) {
+        claim2 = claim2 + lhs.clone() * zc;
     }
     let mut r2 = Vec::with_capacity(tau);
     for msg in &proof.cycle_rounds {
-        let (r, next) = round_step(t, b"twist/cycle-round", msg, claim2).ok_or(TwistError::Shape)?;
-        claim2 = next;
+        let m = a.recv(t, b"twist/cycle-round", msg);
+        let r = t.challenge_ext();
+        claim2 = a.reduce_round(claim2, &m, msg.len(), r).ok_or(TwistError::Shape)?;
         r2.push(r);
     }
-    t.absorb_ext(b"twist/wa-evals2", &proof.wa_evals2);
-    t.absorb_ext(b"twist/inc-eval2", &[proof.inc_eval2]);
-    t.absorb_ext(b"twist/orth-evals", &proof.orth_evals.concat());
+    let wa_evals2 = a.recv(t, b"twist/wa-evals2", &proof.wa_evals2);
+    let inc_eval2 = a.recv(t, b"twist/inc-eval2", &[proof.inc_eval2]).pop().expect("inc_eval2");
+    let orth_flat = a.recv(t, b"twist/orth-evals", &proof.orth_evals.concat());
+    let orth_evals: Vec<[A::V; 2]> = orth_flat.chunks_exact(2).map(|c| [c[0].clone(), c[1].clone()]).collect();
     let lt = if mode.swap_lt { lt_points(&r_cycle, &r2) } else { lt_points(&r2, &r_cycle) };
-    let mut orth = E::ZERO;
-    for (&zc, evals) in z.iter().zip(&proof.orth_evals) {
-        orth += zc * evals[0] * evals[1];
+    let mut orth = A::V::from(E::ZERO);
+    for (&zc, evals) in z.iter().zip(&orth_evals) {
+        let p = a.mul(evals[0].clone(), evals[1].clone());
+        orth = orth + p * zc;
     }
-    if claim2 != product(&proof.wa_evals2) * proof.inc_eval2 * lt + eq_points(&r_prime, &r2) * orth {
+    let prod_wa2 = product(a, &wa_evals2);
+    let prod_wa2_inc = a.mul(prod_wa2, inc_eval2.clone());
+    if !a.zero(claim2 + prod_wa2_inc * lt + orth * eq_points(&r_prime, &r2)) {
         return Err(TwistError::CycleSumcheck);
     }
 
     // Lane reduction.
     let e = t.challenge_exts(WORD_CLAIMS);
-    let word_values = [proof.word_evals[0], proof.word_evals[1], proof.word_evals[2], proof.inc_eval2];
-    let mut claim3 = e.iter().zip(&word_values).fold(E::ZERO, |a, (&x, &y)| a + x * y);
+    let word_values = [word_evals[0].clone(), word_evals[1].clone(), word_evals[2].clone(), inc_eval2];
+    let mut claim3 = A::V::from(E::ZERO);
+    for (&ec, wv) in e.iter().zip(&word_values) {
+        claim3 = claim3 + wv.clone() * ec;
+    }
     let mut lane = Vec::with_capacity(LANE_VARS);
     for msg in &proof.lane_rounds {
-        let (r, next) = round_step(t, b"twist/lane-round", msg, claim3).ok_or(TwistError::Shape)?;
-        claim3 = next;
+        let m = a.recv(t, b"twist/lane-round", msg);
+        let r = t.challenge_ext();
+        claim3 = a.reduce_round(claim3, &m, msg.len(), r).ok_or(TwistError::Shape)?;
         lane.push(r);
     }
-    t.absorb_ext(b"twist/lane-evals", &proof.lane_evals);
-    let batched = e.iter().zip(&proof.lane_evals).fold(E::ZERO, |a, (&x, &y)| a + x * y);
-    if claim3 != lane_weight(&lane) * batched {
+    let lane_evals = a.recv(t, b"twist/lane-evals", &proof.lane_evals);
+    let mut batched = A::V::from(E::ZERO);
+    for (&ec, lv) in e.iter().zip(&lane_evals) {
+        batched = batched + lv.clone() * ec;
+    }
+    if !a.zero(claim3 + batched * lane_weight(&lane)) {
         return Err(TwistError::LaneSumcheck);
     }
 
     let pts = Points { r_prime, rho, sigma, r_addr, r_cycle, r2, lane };
-    Ok(assemble_claims(params, &pts, proof))
+    Ok(assemble_claims_in::<A>(
+        params,
+        &pts,
+        &ra_evals,
+        &wa_evals,
+        &wa_evals2,
+        &orth_evals,
+        &link_evals,
+        &lane_evals,
+    ))
 }
 
 /// The value a column's multilinear extension must take for `claim` to hold, computed from the
@@ -1191,6 +1528,624 @@ pub fn claim_holds(params: &TwistParams, witness: &TwistWitness, claim: &ColumnC
         }
     };
     value == claim.value
+}
+
+// ================================================================================================
+// Hiding-as-a-mode `umem` continuation Twist (`Init -> Final_Commit`, zero `b = 1` trace rows)
+// ================================================================================================
+
+/// Proof of a one-bit-digit Twist continuation turn (`Init -> Final_Commit`) suitable for both
+/// transparent and hiding-mode (`Tx::padded`) execution, with zero `b = 1` blinding half on the
+/// trace columns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwistContinuationProof {
+    pub word_evals: [BinExt; 3],
+    pub main_rounds: Vec<Vec<BinExt>>,
+    pub ra_evals: Vec<BinExt>,
+    pub wa_evals: Vec<BinExt>,
+    pub val_eval: BinExt,
+    /// `[M_init^(r_addr), B_init^(r_addr)]`, present iff `Init::Committed(_)`.
+    pub init_eval: Option<[BinExt; 2]>,
+    /// `[M_final^(r_addr), B_final^(r_addr)]`.
+    pub final_eval: [BinExt; 2],
+    pub cycle_rounds: Vec<Vec<BinExt>>,
+    pub wa_evals2: Vec<BinExt>,
+    pub inc_eval2: BinExt,
+    pub lane_rounds: Vec<Vec<BinExt>>,
+    /// `[rv, wv, inc1, inc2, final_blinded]` (5) or `+ [init_blinded]` (6 when `Init::Committed`).
+    pub lane_evals: Vec<BinExt>,
+}
+
+impl TwistContinuationProof {
+    fn shape_ok(&self, params: &TwistParams, init_committed: bool) -> bool {
+        let d = params.d();
+        if d != params.log_k {
+            return false;
+        }
+        let expected_lanes = if init_committed { WORD_CLAIMS + 2 } else { WORD_CLAIMS + 1 };
+        let rounds_ok = |rounds: &[Vec<E>], degs: &[usize]| {
+            rounds.len() == degs.len() && rounds.iter().zip(degs).all(|(m, &deg)| m.len() == deg)
+        };
+        let mut main_degs = vec![2usize; params.log_k];
+        main_degs.extend(vec![d + 2; params.log_t]);
+        rounds_ok(&self.main_rounds, &main_degs)
+            && self.ra_evals.len() == d
+            && self.wa_evals.len() == d
+            && self.init_eval.is_some() == init_committed
+            && rounds_ok(&self.cycle_rounds, &vec![d + 2; params.log_t])
+            && self.wa_evals2.len() == d
+            && rounds_ok(&self.lane_rounds, &[2; LANE_VARS])
+            && self.lane_evals.len() == expected_lanes
+    }
+
+    /// Total number of padded [`BinExt`] elements carried by a valid [`TwistContinuationProof`].
+    pub fn payload_field_count(&self) -> Option<usize> {
+        let d = self.ra_evals.len();
+        let log_t = self.cycle_rounds.len();
+        let init_committed = self.init_eval.is_some();
+        let expected_lanes = if init_committed { WORD_CLAIMS + 2 } else { WORD_CLAIMS + 1 };
+        if d == 0
+            || self.wa_evals.len() != d
+            || self.wa_evals2.len() != d
+            || self.lane_rounds.len() != LANE_VARS
+            || !self.lane_rounds.iter().all(|r| r.len() == 2)
+            || self.lane_evals.len() != expected_lanes
+            || log_t == 0
+            || self.main_rounds.len() != d.checked_add(log_t)?
+        {
+            return None;
+        }
+        let cyc_deg = d.checked_add(2)?;
+        if !self.main_rounds[..d].iter().all(|r| r.len() == 2)
+            || !self.main_rounds[d..].iter().all(|r| r.len() == cyc_deg)
+            || !self.cycle_rounds.iter().all(|r| r.len() == cyc_deg)
+        {
+            return None;
+        }
+        let main = d.checked_mul(2)?.checked_add(log_t.checked_mul(cyc_deg)?)?;
+        let cycle = log_t.checked_mul(cyc_deg)?;
+        3usize
+            .checked_add(main)?
+            .checked_add(d.checked_mul(3)?)?
+            .checked_add(4)?
+            .checked_add(if init_committed { 2 } else { 0 })?
+            .checked_add(cycle)?
+            .checked_add(LANE_VARS.checked_mul(2)?)?
+            .checked_add(expected_lanes)
+    }
+
+    /// Number of hidden-value products taken by [`verify_continuation_with_algebra`].
+    pub fn expected_hidden_products(&self) -> Option<usize> {
+        let d = self.ra_evals.len();
+        if d == 0 {
+            return None;
+        }
+        d.checked_mul(3)?.checked_sub(1)
+    }
+
+    fn elements(&self) -> Vec<E> {
+        let mut out = self.word_evals.to_vec();
+        out.extend(self.main_rounds.iter().flatten());
+        out.extend(&self.ra_evals);
+        out.extend(&self.wa_evals);
+        out.push(self.val_eval);
+        if let Some(init) = self.init_eval {
+            out.extend(init);
+        }
+        out.extend(self.final_eval);
+        out.extend(self.cycle_rounds.iter().flatten());
+        out.extend(&self.wa_evals2);
+        out.push(self.inc_eval2);
+        out.extend(self.lane_rounds.iter().flatten());
+        out.extend(&self.lane_evals);
+        out
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.exts(&self.elements());
+        w.finish()
+    }
+
+    pub fn from_bytes(params: &TwistParams, init_committed: bool, bytes: &[u8]) -> Option<Self> {
+        if params.d() != params.log_k || !bytes.len().is_multiple_of(BIN_EXT_BYTES) {
+            return None;
+        }
+        let mut r = Reader::new(bytes);
+        let mut it = r.exts(bytes.len() / BIN_EXT_BYTES)?.into_iter();
+        r.finish()?;
+        let d = params.d();
+        let mut take = |n: usize| -> Option<Vec<E>> { (0..n).map(|_| it.next()).collect() };
+        let word_evals: [E; 3] = take(3)?.try_into().ok()?;
+        let mut main_rounds = Vec::with_capacity(params.log_k + params.log_t);
+        for m in 0..params.log_k + params.log_t {
+            main_rounds.push(take(if m < params.log_k { 2 } else { d + 2 })?);
+        }
+        let ra_evals = take(d)?;
+        let wa_evals = take(d)?;
+        let val_eval = take(1)?[0];
+        let init_eval = if init_committed {
+            Some(take(2)?.try_into().ok()?)
+        } else {
+            None
+        };
+        let final_eval: [E; 2] = take(2)?.try_into().ok()?;
+        let cycle_rounds = (0..params.log_t).map(|_| take(d + 2)).collect::<Option<_>>()?;
+        let wa_evals2 = take(d)?;
+        let inc_eval2 = take(1)?[0];
+        let lane_rounds = (0..LANE_VARS).map(|_| take(2)).collect::<Option<_>>()?;
+        let expected_lanes = if init_committed { WORD_CLAIMS + 2 } else { WORD_CLAIMS + 1 };
+        let lane_evals = take(expected_lanes)?;
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            word_evals,
+            main_rounds,
+            ra_evals,
+            wa_evals,
+            val_eval,
+            init_eval,
+            final_eval,
+            cycle_rounds,
+            wa_evals2,
+            inc_eval2,
+            lane_rounds,
+            lane_evals,
+        })
+    }
+}
+
+/// Number of field elements sent by [`prove_continuation_with_channel`].
+pub fn continuation_hidden_sends(params: &TwistParams, init_committed: bool) -> usize {
+    let d = params.d();
+    let cyc_deg = d + 2;
+    let expected_lanes = if init_committed { WORD_CLAIMS + 2 } else { WORD_CLAIMS + 1 };
+    3 + params.log_k * 2
+        + 2 * params.log_t * cyc_deg
+        + 3 * d
+        + 4
+        + if init_committed { 2 } else { 0 }
+        + 2 * LANE_VARS
+        + expected_lanes
+}
+
+/// Number of hidden-value products taken by [`verify_continuation_with_algebra`].
+pub fn continuation_hidden_products(params: &TwistParams) -> usize {
+    3 * params.d() - 1
+}
+
+/// Bind one-bit-digit continuation `(params, init, final_root)` into `h` and draw `r_prime`.
+pub fn bind_continuation_header(
+    params: &TwistParams,
+    init: &Init,
+    final_root: UmemRoot,
+    h: &mut impl TwistHeader,
+) -> Result<Vec<BinExt>, TwistError> {
+    params.check()?;
+    if params.d() != params.log_k {
+        return Err(TwistError::Params("continuation requires one-bit address digits"));
+    }
+    init.check(params)?;
+    h.absorb_header(b"twist/cont-params", &params.descriptor());
+    match init {
+        Init::Zero => h.absorb_header(b"twist/init", b"zero"),
+        Init::Image(words) => h.absorb_words(b"twist/init-image", words),
+        Init::Committed(root) => h.absorb_header(b"twist/init-committed", &root.to_bytes()),
+    }
+    h.absorb_header(b"twist/final-root", &final_root.to_bytes());
+    Ok(h.draw_challenges(params.log_t))
+}
+
+fn prove_lanes_n_in(lanes: Vec<Vec<E>>, tx: &mut impl TwistTx) -> (Vec<Vec<E>>, Vec<E>, Vec<E>, Vec<E>) {
+    let n = lanes.len();
+    let e = tx.draw_challenges(n);
+    let mut tables = vec![(0..64).map(|u| E::from_gf64(GF2_64(1 << u))).collect()];
+    tables.extend(lanes);
+    let (mut rounds, mut point) = (Vec::with_capacity(LANE_VARS), Vec::with_capacity(LANE_VARS));
+    for _ in 0..LANE_VARS {
+        let msg = dense_round(&tables, 2, |v| {
+            let lin = e.iter().enumerate().fold(E::ZERO, |acc, (i, &ec)| acc + ec * v[1 + i]);
+            v[0] * lin
+        });
+        let sent = tx.send(b"twist/cont-lane-round", &msg);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
+        point.push(r);
+        bind(&mut tables, r);
+    }
+    let evals: Vec<E> = (1..=n).map(|c| tables[c][0]).collect();
+    let sent_evals = tx.send(b"twist/cont-lane-evals", &evals);
+    (rounds, point, sent_evals, evals)
+}
+
+/// Prove a one-bit-digit Twist continuation turn (`Init -> Final_Commit`) through `TwistTx`
+/// (transparent or hiding-mode padded) with zero `b = 1` trace blinding half.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_continuation_with_channel(
+    params: &TwistParams,
+    init: &Init,
+    w: &TwistWitness,
+    boundary: &ZkBoundaryWitness,
+    r_prime: Vec<BinExt>,
+    tx: &mut impl TwistTx,
+) -> Result<(TwistContinuationProof, Vec<ColumnClaim>, UmemBoundaryClaims), TwistError> {
+    params.check()?;
+    if params.d() != params.log_k {
+        return Err(TwistError::Params("continuation requires one-bit address digits"));
+    }
+    init.check(params)?;
+    w.check(params)?;
+    let k_cells = 1usize << params.log_k;
+    if boundary.init_data.len() != k_cells
+        || boundary.init_blind.len() != k_cells
+        || boundary.final_data.len() != k_cells
+        || boundary.final_blind.len() != k_cells
+    {
+        return Err(TwistError::Shape);
+    }
+    match init {
+        Init::Zero if boundary.init_data.iter().any(|&x| x != 0) => return Err(TwistError::Shape),
+        Init::Image(words) if boundary.init_data != *words => return Err(TwistError::Shape),
+        _ => {}
+    }
+    let (kappa, tau, d) = (params.log_k, params.log_t, params.d());
+    if r_prime.len() != tau {
+        return Err(TwistError::Shape);
+    }
+    let init_committed = init.is_committed();
+    let big_t = 1usize << tau;
+
+    let eqr = eq_table(&r_prime);
+    let lanes_rv = lane_sums(&w.rv, &eqr);
+    let lanes_wv = lane_sums(&w.wv, &eqr);
+    let lanes_inc = lane_sums(&w.inc, &eqr);
+    let word_evals = [word_of_lanes(&lanes_rv), word_of_lanes(&lanes_wv), word_of_lanes(&lanes_inc)];
+    let sent_word_evals: [E; 3] = tx.send(b"twist/cont-word-evals", &word_evals).try_into().expect("three word_evals");
+    let g = tx.draw_challenge();
+    let (read, write) = (E::ONE, g);
+
+    // ---- First sum-check: address rounds (`log_k`, deg 2) ----
+    let mut read_w = eqr.clone();
+    let mut write_w = eqr.clone();
+    let mut write_plain = vec![E::ONE; big_t];
+    let mut init_bound: Vec<E> = boundary.init_data.iter().map(|&x| E::from_gf64(GF2_64(x))).collect();
+    let mut main_rounds = Vec::with_capacity(kappa + tau);
+    let mut r_addr = Vec::with_capacity(kappa);
+    let order: Vec<u32> = (0..big_t as u32).collect();
+
+    for m in 0..kappa {
+        let (rd, wr) = address_round_sums(
+            &AddressRound {
+                m,
+                order: &order,
+                ra: &w.ra,
+                wa: &w.wa,
+                inc: &w.inc,
+                read_w: &read_w,
+                write_w: &write_w,
+                write_plain: &write_plain,
+                init_bound: &init_bound,
+            },
+            true,
+            true,
+        );
+        let quad = |s: &[E; 3], x: E| s[0] + (s[0] + s[1] + s[2]) * x + s[2] * x * x;
+        let evals: Vec<E> = (0..=2).map(|x| {
+            let xn = E::domain_node(x as u64);
+            read * quad(&rd, xn) + write * quad(&wr, xn)
+        }).collect();
+        let msg = encode_round_evals(&evals);
+        let sent = tx.send(b"twist/cont-main-round", &msg);
+        let r = tx.draw_challenge();
+        main_rounds.push(sent);
+        r_addr.push(r);
+        scale_by_bit(&mut read_w, r, |j| (w.ra[j] >> m) & 1 == 1);
+        scale_by_bit(&mut write_w, r, |j| (w.wa[j] >> m) & 1 == 1);
+        scale_by_bit(&mut write_plain, r, |j| (w.wa[j] >> m) & 1 == 1);
+        init_bound = dsig_binfield::poly::fold(&init_bound, r);
+    }
+    drop((read_w, write_w));
+    let init_eval_0 = init_bound[0];
+
+    // ---- First sum-check: cycle rounds (`log_t`, deg `d + 2`) ----
+    let digit_table = |addrs: &[u32], i: usize| -> Vec<E> {
+        let eq = eq_table(&r_addr[i..i + 1]);
+        par::map_range(big_t, 1 << 12, |j| eq[((addrs[j] >> i) & 1) as usize])
+    };
+    let mut val = vec![E::ZERO; big_t];
+    let mut acc = init_eval_0;
+    for j in 0..big_t {
+        val[j] = acc;
+        if w.inc[j] != 0 {
+            acc += write_plain[j].mul_gf64(GF2_64(w.inc[j]));
+        }
+    }
+    drop(write_plain);
+    let mut tables = vec![eqr, val];
+    tables.extend((0..d).map(|i| digit_table(&w.ra, i)));
+    tables.extend((0..d).map(|i| digit_table(&w.wa, i)));
+    let summand = |v: &[E]| {
+        let pr = v[2..2 + d].iter().fold(E::ONE, |a, &x| a * x);
+        let pw = v[2 + d..2 + 2 * d].iter().fold(E::ONE, |a, &x| a * x);
+        v[0] * (read * pr + write * pw) * v[1]
+    };
+    let mut r_cycle = Vec::with_capacity(tau);
+    for _ in 0..tau {
+        let msg = dense_round(&tables, d + 2, summand);
+        let sent = tx.send(b"twist/cont-main-round", &msg);
+        let r = tx.draw_challenge();
+        main_rounds.push(sent);
+        r_cycle.push(r);
+        bind(&mut tables, r);
+    }
+    let ra_evals: Vec<E> = (0..d).map(|i| tables[2 + i][0]).collect();
+    let wa_evals: Vec<E> = (0..d).map(|i| tables[2 + d + i][0]).collect();
+    let val_eval = tables[1][0];
+    drop(tables);
+    let sent_ra_evals = tx.send(b"twist/cont-ra-evals", &ra_evals);
+    let sent_wa_evals = tx.send(b"twist/cont-wa-evals", &wa_evals);
+    let sent_val_eval = tx.send(b"twist/cont-val-eval", &[val_eval])[0];
+
+    // ---- Boundary word evaluations (all padded through `tx`) ----
+    let init_blind_cells: Vec<GF2_64> = boundary.init_blind.iter().map(|&x| GF2_64(x)).collect();
+    let final_data_cells: Vec<GF2_64> = boundary.final_data.iter().map(|&x| GF2_64(x)).collect();
+    let final_blind_cells: Vec<GF2_64> = boundary.final_blind.iter().map(|&x| GF2_64(x)).collect();
+    let init_eval_1 = mle_eval_gf64(&init_blind_cells, &r_addr);
+    let final_eval_0 = mle_eval_gf64(&final_data_cells, &r_addr);
+    let final_eval_1 = mle_eval_gf64(&final_blind_cells, &r_addr);
+    let sent_init_eval = if init_committed {
+        Some(tx.send(b"twist/cont-init-eval", &[init_eval_0, init_eval_1]).try_into().expect("two init_eval"))
+    } else {
+        None
+    };
+    let sent_final_eval: [E; 2] = tx.send(b"twist/cont-final-eval", &[final_eval_0, final_eval_1]).try_into().expect("two final_eval");
+
+    // ---- Challenge `h` batching `M_final + M_init = sum_j wa * inc` + boundary blinding `b*` ----
+    let h = tx.draw_challenge();
+    let b_star = tx.draw_challenge();
+    if b_star == E::ZERO {
+        return Err(TwistError::BlindingSpan);
+    }
+
+    // ---- Second sum-check over cycles (`log_t`, deg `d + 2`) with kernel `lt(j', r_cycle) + h` ----
+    let lt = lt_table_first_boolean(&r_cycle);
+    let lt_h: Vec<E> = lt.into_iter().map(|l| l + h).collect();
+    let inc_table: Vec<E> = w.inc.iter().map(|&x| E::from_gf64(GF2_64(x))).collect();
+    let mut tables = vec![lt_h, inc_table];
+    tables.extend((0..d).map(|i| digit_table(&w.wa, i)));
+    let mut cycle_rounds = Vec::with_capacity(tau);
+    let mut r2 = Vec::with_capacity(tau);
+    for _ in 0..tau {
+        let msg = dense_round(&tables, d + 2, |v| v.iter().fold(E::ONE, |a, &x| a * x));
+        let sent = tx.send(b"twist/cont-cycle-round", &msg);
+        let r = tx.draw_challenge();
+        cycle_rounds.push(sent);
+        r2.push(r);
+        bind(&mut tables, r);
+    }
+    let inc_eval2 = tables[1][0];
+    let wa_evals2: Vec<E> = (0..d).map(|i| tables[2 + i][0]).collect();
+    drop(tables);
+    let sent_wa_evals2 = tx.send(b"twist/cont-wa-evals2", &wa_evals2);
+    let sent_inc_eval2 = tx.send(b"twist/cont-inc-eval2", &[inc_eval2])[0];
+
+    // ---- Lane reduction of `[rv, wv, inc1, inc2, final_blinded (, init_blinded)]` ----
+    let lanes_inc2 = lane_sums(&w.inc, &eq_table(&r2));
+    let eq_addr = eq_table(&r_addr);
+    let one_plus_b = E::ONE + b_star;
+    let blend_lanes = |data_w: &[u64], blind_w: &[u64]| -> Vec<E> {
+        let ld = lane_sums(data_w, &eq_addr);
+        let lb = lane_sums(blind_w, &eq_addr);
+        ld.into_iter().zip(lb).map(|(d_u, b_u)| one_plus_b * d_u + b_star * b_u).collect()
+    };
+    let mut lane_vecs = vec![lanes_rv, lanes_wv, lanes_inc, lanes_inc2, blend_lanes(&boundary.final_data, &boundary.final_blind)];
+    if init_committed {
+        lane_vecs.push(blend_lanes(&boundary.init_data, &boundary.init_blind));
+    }
+    let (lane_rounds, lane, sent_lane_evals, clear_lane_evals) = prove_lanes_n_in(lane_vecs, tx);
+    if boundary_blinding_rank(&[(&lane, &r_addr)]) != 640 {
+        return Err(TwistError::BlindingSpan);
+    }
+
+    let mut trace_claims = Vec::with_capacity(3 * d + WORD_CLAIMS);
+    for i in 0..d {
+        let off = E::ONE + r_addr[i];
+        trace_claims.push(ColumnClaim { column: ColumnId::Ra(i), point: r_cycle.clone(), value: ra_evals[i] + off });
+        trace_claims.push(ColumnClaim { column: ColumnId::Wa(i), point: r_cycle.clone(), value: wa_evals[i] + off });
+        trace_claims.push(ColumnClaim { column: ColumnId::Wa(i), point: r2.clone(), value: wa_evals2[i] + off });
+    }
+    for ((column, y), &value) in [
+        (ColumnId::Rv, &r_prime),
+        (ColumnId::Wv, &r_prime),
+        (ColumnId::Inc, &r_prime),
+        (ColumnId::Inc, &r2),
+    ]
+    .into_iter()
+    .zip(&clear_lane_evals[..WORD_CLAIMS])
+    {
+        trace_claims.push(ColumnClaim { column, point: [&lane[..], &y[..]].concat(), value });
+    }
+    let mem_point = [&lane[..], &r_addr[..], &[b_star]].concat();
+    let final_mem = BoundaryClaim { point: mem_point.clone(), value: clear_lane_evals[WORD_CLAIMS] };
+    let init_claim = init_committed.then(|| BoundaryClaim { point: mem_point, value: clear_lane_evals[WORD_CLAIMS + 1] });
+
+    let proof = TwistContinuationProof {
+        word_evals: sent_word_evals,
+        main_rounds,
+        ra_evals: sent_ra_evals,
+        wa_evals: sent_wa_evals,
+        val_eval: sent_val_eval,
+        init_eval: sent_init_eval,
+        final_eval: sent_final_eval,
+        cycle_rounds,
+        wa_evals2: sent_wa_evals2,
+        inc_eval2: sent_inc_eval2,
+        lane_rounds,
+        lane_evals: sent_lane_evals,
+    };
+    Ok((proof, trace_claims, UmemBoundaryClaims { init: init_claim, final_mem }))
+}
+
+/// Verify a one-bit-digit [`TwistContinuationProof`] in `TwistAlgebra` (`PlainAlgebra` or hiding
+/// `Recorder`), enforcing equality against the public blinded boundary claims `(expected_init, expected_final)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn verify_continuation_with_algebra<A: TwistAlgebra>(
+    params: &TwistParams,
+    init: &Init,
+    proof: &TwistContinuationProof,
+    r_prime: Vec<BinExt>,
+    expected_init: Option<&BoundaryClaim>,
+    expected_final: &BoundaryClaim,
+    a: &mut A,
+    t: &mut BinTranscript,
+) -> Result<Vec<(ColumnId, Vec<BinExt>, A::V)>, TwistError> {
+    params.check()?;
+    if params.d() != params.log_k {
+        return Err(TwistError::Params("continuation requires one-bit address digits"));
+    }
+    init.check(params)?;
+    let init_committed = init.is_committed();
+    if !proof.shape_ok(params, init_committed) || r_prime.len() != params.log_t {
+        return Err(TwistError::Shape);
+    }
+    if expected_init.is_some() != init_committed {
+        return Err(TwistError::Shape);
+    }
+    let (kappa, tau, d) = (params.log_k, params.log_t, params.d());
+
+    let word_evals = a.recv(t, b"twist/cont-word-evals", &proof.word_evals);
+    let g = t.challenge_ext();
+    let (read, write) = (E::ONE, g);
+    let mut claim = word_evals[0].clone() * read + (word_evals[1].clone() + word_evals[2].clone()) * write;
+
+    let mut point = Vec::with_capacity(kappa + tau);
+    for msg in &proof.main_rounds {
+        let m = a.recv(t, b"twist/cont-main-round", msg);
+        let r = t.challenge_ext();
+        claim = a.reduce_round(claim, &m, msg.len(), r).ok_or(TwistError::Shape)?;
+        point.push(r);
+    }
+    let r_cycle = point.split_off(kappa);
+    let r_addr = point;
+    let ra_evals = a.recv(t, b"twist/cont-ra-evals", &proof.ra_evals);
+    let wa_evals = a.recv(t, b"twist/cont-wa-evals", &proof.wa_evals);
+    let val_eval = a.recv(t, b"twist/cont-val-eval", &[proof.val_eval]).pop().expect("val_eval");
+
+    let product = |alg: &mut A, xs: &[A::V]| -> A::V {
+        let mut acc = xs[0].clone();
+        for x in &xs[1..] {
+            acc = alg.mul(acc, x.clone());
+        }
+        acc
+    };
+    let prod_ra = product(a, &ra_evals);
+    let prod_wa = product(a, &wa_evals);
+    let rw_val = a.mul(prod_ra * read + prod_wa * write, val_eval.clone());
+    if !a.zero(claim + rw_val * eq_points(&r_prime, &r_cycle)) {
+        return Err(TwistError::MainSumcheck);
+    }
+
+    let (init_eval_0, init_eval_1) = match &proof.init_eval {
+        Some(pair) => {
+            let v = a.recv(t, b"twist/cont-init-eval", pair);
+            (v[0].clone(), Some(v[1].clone()))
+        }
+        None => (A::V::from(init.eval(&r_addr)), None),
+    };
+    let final_pair = a.recv(t, b"twist/cont-final-eval", &proof.final_eval);
+    let (final_eval_0, final_eval_1) = (final_pair[0].clone(), final_pair[1].clone());
+
+    let h = t.challenge_ext();
+    let b_star = t.challenge_ext();
+    if b_star == E::ZERO {
+        return Err(TwistError::BlindingSpan);
+    }
+
+    let mut claim2 = (val_eval + init_eval_0.clone()) + (final_eval_0.clone() + init_eval_0.clone()) * h;
+    let mut r2 = Vec::with_capacity(tau);
+    for msg in &proof.cycle_rounds {
+        let m = a.recv(t, b"twist/cont-cycle-round", msg);
+        let r = t.challenge_ext();
+        claim2 = a.reduce_round(claim2, &m, msg.len(), r).ok_or(TwistError::Shape)?;
+        r2.push(r);
+    }
+    let wa_evals2 = a.recv(t, b"twist/cont-wa-evals2", &proof.wa_evals2);
+    let inc_eval2 = a.recv(t, b"twist/cont-inc-eval2", &[proof.inc_eval2]).pop().expect("inc_eval2");
+    let prod_wa2 = product(a, &wa_evals2);
+    let prod_wa2_inc = a.mul(prod_wa2, inc_eval2.clone());
+    if !a.zero(claim2 + prod_wa2_inc * (lt_points(&r2, &r_cycle) + h)) {
+        return Err(TwistError::CycleSumcheck);
+    }
+
+    let one_plus_b = E::ONE + b_star;
+    let final_blinded = final_eval_0 * one_plus_b + final_eval_1 * b_star;
+    let mut word_values = vec![
+        word_evals[0].clone(),
+        word_evals[1].clone(),
+        word_evals[2].clone(),
+        inc_eval2,
+        final_blinded,
+    ];
+    if let Some(init1) = init_eval_1 {
+        word_values.push(init_eval_0 * one_plus_b + init1 * b_star);
+    }
+    let e = t.challenge_exts(word_values.len());
+    let mut claim3 = A::V::from(E::ZERO);
+    for (&ec, wv) in e.iter().zip(&word_values) {
+        claim3 = claim3 + wv.clone() * ec;
+    }
+    let mut lane = Vec::with_capacity(LANE_VARS);
+    for msg in &proof.lane_rounds {
+        let m = a.recv(t, b"twist/cont-lane-round", msg);
+        let r = t.challenge_ext();
+        claim3 = a.reduce_round(claim3, &m, msg.len(), r).ok_or(TwistError::Shape)?;
+        lane.push(r);
+    }
+    let lane_evals = a.recv(t, b"twist/cont-lane-evals", &proof.lane_evals);
+    let mut batched = A::V::from(E::ZERO);
+    for (&ec, lv) in e.iter().zip(&lane_evals) {
+        batched = batched + lv.clone() * ec;
+    }
+    if !a.zero(claim3 + batched * lane_weight(&lane)) {
+        return Err(TwistError::LaneSumcheck);
+    }
+
+    let mem_point = [&lane[..], &r_addr[..], &[b_star]].concat();
+    if expected_final.point != mem_point {
+        return Err(TwistError::Shape);
+    }
+    if !a.zero(lane_evals[WORD_CLAIMS].clone() + A::V::from(expected_final.value)) {
+        return Err(TwistError::LaneSumcheck);
+    }
+    if let Some(exp_init) = expected_init {
+        if exp_init.point != mem_point {
+            return Err(TwistError::Shape);
+        }
+        if !a.zero(lane_evals[WORD_CLAIMS + 1].clone() + A::V::from(exp_init.value)) {
+            return Err(TwistError::LaneSumcheck);
+        }
+    }
+
+    let mut claims = Vec::with_capacity(3 * d + WORD_CLAIMS);
+    for i in 0..d {
+        let off = A::V::from(E::ONE + r_addr[i]);
+        claims.push((ColumnId::Ra(i), r_cycle.clone(), ra_evals[i].clone() + off.clone()));
+        claims.push((ColumnId::Wa(i), r_cycle.clone(), wa_evals[i].clone() + off.clone()));
+        claims.push((ColumnId::Wa(i), r2.clone(), wa_evals2[i].clone() + off));
+    }
+    for ((column, y), value) in [
+        (ColumnId::Rv, &r_prime),
+        (ColumnId::Wv, &r_prime),
+        (ColumnId::Inc, &r_prime),
+        (ColumnId::Inc, &r2),
+    ]
+    .into_iter()
+    .zip(&lane_evals[..WORD_CLAIMS])
+    {
+        claims.push((column, [&lane[..], &y[..]].concat(), value.clone()));
+    }
+    Ok(claims)
 }
 
 #[cfg(test)]

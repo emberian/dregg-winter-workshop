@@ -12,7 +12,8 @@
 //! each rule needs (children before parents, so every memo pointer is backwards), and records
 //! steps for the ten primitive rules and axioms.
 //!
-//! The circuit that checks a DAG in zero knowledge is [`crate::zkhol_circuit`].
+//! The universal rule-hiding `sem_vm` verifier that checks a DAG in zero knowledge lives in
+//! [`crate::zolean`] (`zkhol_semvm.sembook`).
 
 use std::collections::HashMap;
 

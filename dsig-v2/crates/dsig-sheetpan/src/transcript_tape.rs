@@ -190,9 +190,20 @@ impl WitnessSpan {
                 if num_exts == 0 {
                     return false;
                 }
-                (num_exts - 1) * 8 + 5
+                let Some(w) = (num_exts - 1).checked_mul(8).and_then(|v| v.checked_add(5)) else {
+                    return false;
+                };
+                w
             }
         };
+        if (self.count - 1)
+            .checked_mul(self.stream_word_stride)
+            .and_then(|d| self.stream_word_offset.checked_add(d))
+            .and_then(|v| v.checked_add(self.words_per_lane()))
+            .is_none()
+        {
+            return false;
+        }
         let Some(last) = sr
             .start
             .checked_add(self.base_word)
@@ -694,17 +705,39 @@ impl ConstWordsTable {
         let Some(sr) = layout.segments().get(self.seg.0).map(|_| layout.word_range(self.seg)) else {
             return false;
         };
+        if self.block_bits > 16 {
+            return false;
+        }
         let block = 1usize << self.block_bits;
-        if self.block_bits > 16
-            || !self.base_word.is_multiple_of(block)
-            || self.total_words > block
-            || sr.start + self.base_word + self.total_words > sr.end
-        {
+        let Some(end) = sr
+            .start
+            .checked_add(self.base_word)
+            .and_then(|v| v.checked_add(self.total_words))
+        else {
+            return false;
+        };
+        if !self.base_word.is_multiple_of(block) || self.total_words > block || end > sr.end {
             return false;
         }
         for e in &self.entries {
-            if e.word_len == 0 || e.word_offset + e.word_len > self.total_words {
+            if e.word_len == 0
+                || e.word_offset
+                    .checked_add(e.word_len)
+                    .is_none_or(|e_end| e_end > self.total_words)
+            {
                 return false;
+            }
+            for &(off, st, cnt) in &e.occurrences {
+                if cnt == 0
+                    || (cnt > 1 && st == 0)
+                    || (cnt - 1)
+                        .checked_mul(st)
+                        .and_then(|d| off.checked_add(d))
+                        .and_then(|v| v.checked_add(e.word_len))
+                        .is_none()
+                {
+                    return false;
+                }
             }
         }
         true
@@ -846,7 +879,7 @@ impl TranscriptCheckSpec {
         let Some(k_seg) = layout.segments().get(self.keccak_seg.0) else {
             return false;
         };
-        if k_seg.vars < 13 {
+        if k_seg.vars < 13 || k_seg.vars - 12 >= usize::BITS as usize {
             return false;
         }
         let max_k = 1usize << (k_seg.vars - 12);
@@ -854,11 +887,16 @@ impl TranscriptCheckSpec {
             return false;
         }
         for r in &self.pad_runs {
-            if r.count == 0
-                || r.k_words > BLOCK_WORDS
-                || (r.count > 1 && r.p_stride == 0)
-                || r.p_start + (r.count - 1) * r.p_stride >= self.t_calls
-            {
+            if r.count == 0 || r.k_words > BLOCK_WORDS || (r.count > 1 && r.p_stride == 0) {
+                return false;
+            }
+            let Some(last_p) = (r.count - 1)
+                .checked_mul(r.p_stride)
+                .and_then(|d| r.p_start.checked_add(d))
+            else {
+                return false;
+            };
+            if last_p >= self.t_calls {
                 return false;
             }
         }
@@ -1235,27 +1273,80 @@ impl SqueezeCheckSpec {
     }
 
     pub fn total_squeezed_words(&self) -> usize {
-        self.call_runs.iter().map(|r| r.count * r.used_words).sum()
+        self.call_runs
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.count.saturating_mul(r.used_words)))
     }
 
     pub fn validate(&self, layout: &Layout) -> bool {
         let Some(k_seg) = layout.segments().get(self.keccak_seg.0) else {
             return false;
         };
-        if k_seg.vars < 13 {
+        if k_seg.vars < 13 || k_seg.vars - 12 >= usize::BITS as usize {
             return false;
         }
         let max_k = 1usize << (k_seg.vars - 12);
+        let Some(max_total) = max_k.checked_mul(RATE_WORDS) else {
+            return false;
+        };
+        let mut total = 0usize;
         for r in &self.call_runs {
             if r.count == 0
                 || r.used_words == 0
                 || r.used_words > RATE_WORDS
                 || (r.count > 1 && (!r.p_stride.is_power_of_two() || r.p_stride > max_k))
-                || r.p_start + (r.count - 1) * r.p_stride >= max_k
             {
                 return false;
             }
+            let Some(last_p) = (r.count - 1)
+                .checked_mul(r.p_stride)
+                .and_then(|d| r.p_start.checked_add(d))
+            else {
+                return false;
+            };
+            if last_p >= max_k {
+                return false;
+            }
+            let Some(run_words) = r.count.checked_mul(r.used_words) else {
+                return false;
+            };
+            let Some(next_total) = total.checked_add(run_words) else {
+                return false;
+            };
+            if next_total > max_total {
+                return false;
+            }
+            total = next_total;
         }
+
+        // Enforce that `call_runs` partition `0..total` with zero holes and zero overlaps.
+        let mut lhs_seen = vec![false; total];
+        for r in &self.call_runs {
+            for t in 0..r.count {
+                let Some(base) = t
+                    .checked_mul(r.used_words)
+                    .and_then(|d| r.sqz_word_offset.checked_add(d))
+                else {
+                    return false;
+                };
+                for w in 0..r.used_words {
+                    let Some(idx) = base.checked_add(w) else {
+                        return false;
+                    };
+                    if idx >= total || lhs_seen[idx] {
+                        return false;
+                    }
+                    lhs_seen[idx] = true;
+                }
+            }
+        }
+        if lhs_seen.iter().any(|&seen| !seen) {
+            return false;
+        }
+
+        // Enforce segment bounds and that `dst_spans` partition `0..total` with zero holes/overlaps.
+        let mut rhs_seen = vec![false; total];
+        let mut rhs_count = 0usize;
         for sp in &self.dst_spans {
             let Some(dr) = layout.segments().get(sp.seg.0).map(|_| layout.word_range(sp.seg)) else {
                 return false;
@@ -1264,13 +1355,47 @@ impl SqueezeCheckSpec {
                 return false;
             }
             if sp.count > 0 {
-                let last = dr.start + sp.base_word + (sp.count - 1) * sp.stride_words + sp.elem_words;
+                let Some(last) = dr
+                    .start
+                    .checked_add(sp.base_word)
+                    .and_then(|v| v.checked_add((sp.count - 1).checked_mul(sp.stride_words)?))
+                    .and_then(|v| v.checked_add(sp.elem_words))
+                else {
+                    return false;
+                };
                 if last > dr.end {
                     return false;
                 }
+                let Some(span_words) = sp.count.checked_mul(sp.elem_words) else {
+                    return false;
+                };
+                let Some(next_rhs) = rhs_count.checked_add(span_words) else {
+                    return false;
+                };
+                if next_rhs > total {
+                    return false;
+                }
+                rhs_count = next_rhs;
+                for t in 0..sp.count {
+                    let Some(base) = t
+                        .checked_mul(sp.sqz_word_stride)
+                        .and_then(|d| sp.sqz_word_offset.checked_add(d))
+                    else {
+                        return false;
+                    };
+                    for limb in 0..sp.elem_words {
+                        let Some(idx) = base.checked_add(limb) else {
+                            return false;
+                        };
+                        if idx >= total || rhs_seen[idx] {
+                            return false;
+                        }
+                        rhs_seen[idx] = true;
+                    }
+                }
             }
         }
-        true
+        rhs_count == total && rhs_seen.iter().all(|&seen| seen)
     }
 
     pub fn append_digest_bytes(&self, out: &mut Vec<u8>) {
@@ -1785,5 +1910,123 @@ mod tests {
         let mut bad_sqz = words;
         bad_sqz[wit_start + 35 * 64] ^= 1;
         assert!(run(bad_sqz).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_overflows_and_squeeze_holes_or_overlaps() {
+        let layout = Layout::new(&[("keccak", 19), ("wit", 18)]).unwrap();
+        let k_seg = layout.id("keccak").unwrap();
+        let wit_seg = layout.id("wit").unwrap();
+
+        // ConstWordsTable: shift overflow and usize addition overflow rejected.
+        let bad_cw_shift = ConstWordsTable {
+            seg: wit_seg,
+            base_word: 0,
+            block_bits: 100,
+            total_words: 16,
+            entries: vec![],
+        };
+        assert!(!bad_cw_shift.validate(&layout));
+
+        let bad_cw_add = ConstWordsTable {
+            seg: wit_seg,
+            base_word: usize::MAX - 7,
+            block_bits: 4,
+            total_words: 16,
+            entries: vec![],
+        };
+        assert!(!bad_cw_add.validate(&layout));
+
+        let bad_cw_entry = ConstWordsTable {
+            seg: wit_seg,
+            base_word: 0,
+            block_bits: 4,
+            total_words: 16,
+            entries: vec![ConstWordsEntry {
+                word_offset: usize::MAX - 2,
+                word_len: 4,
+                occurrences: vec![(0, 0, 1)],
+            }],
+        };
+        assert!(!bad_cw_entry.validate(&layout));
+
+        // TranscriptCheckSpec: pad_run arithmetic overflow rejected.
+        let bad_ts = TranscriptCheckSpec {
+            keccak_seg: k_seg,
+            t_calls: 16,
+            pad_runs: vec![PadRun { p_start: usize::MAX, p_stride: 1, count: 2, k_words: 1 }],
+            const_runs: vec![],
+            const_words_table: None,
+            witness_spans: vec![],
+        };
+        assert!(!bad_ts.validate(&layout));
+
+        // Valid SqueezeCheckSpec covering 0..4 with 0 holes and 0 overlaps.
+        let valid_sqz = SqueezeCheckSpec {
+            keccak_seg: k_seg,
+            call_runs: vec![SqueezeCallRun { p_start: 0, p_stride: 0, count: 1, used_words: 4, sqz_word_offset: 0 }],
+            dst_spans: vec![SqueezeDstSpan {
+                sqz_word_offset: 0,
+                sqz_word_stride: 1,
+                seg: wit_seg,
+                base_word: 0,
+                stride_words: 1,
+                count: 4,
+                elem_words: 1,
+            }],
+        };
+        assert!(valid_sqz.validate(&layout));
+
+        // Hole in dst_spans (missing squeeze word 3) rejected.
+        let mut holey_rhs = valid_sqz.clone();
+        holey_rhs.dst_spans[0].count = 3;
+        assert!(!holey_rhs.validate(&layout));
+
+        // Overlap in dst_spans (words 0,1 covered twice; 2,3 omitted -> char-2 cancellation hazard) rejected.
+        let mut overlapping_rhs = valid_sqz.clone();
+        overlapping_rhs.dst_spans = vec![
+            SqueezeDstSpan {
+                sqz_word_offset: 0,
+                sqz_word_stride: 1,
+                seg: wit_seg,
+                base_word: 0,
+                stride_words: 1,
+                count: 2,
+                elem_words: 1,
+            },
+            SqueezeDstSpan {
+                sqz_word_offset: 0,
+                sqz_word_stride: 1,
+                seg: wit_seg,
+                base_word: 2,
+                stride_words: 1,
+                count: 2,
+                elem_words: 1,
+            },
+        ];
+        assert!(!overlapping_rhs.validate(&layout));
+
+        // Overlap/hole in call_runs (LHS) rejected.
+        let mut overlapping_lhs = valid_sqz.clone();
+        overlapping_lhs.call_runs = vec![
+            SqueezeCallRun { p_start: 0, p_stride: 0, count: 1, used_words: 2, sqz_word_offset: 0 },
+            SqueezeCallRun { p_start: 1, p_stride: 0, count: 1, used_words: 2, sqz_word_offset: 0 },
+        ];
+        assert!(!overlapping_lhs.validate(&layout));
+
+        // Arithmetic overflow in call_runs and dst_spans rejected.
+        let mut overflow_lhs = valid_sqz.clone();
+        overflow_lhs.call_runs[0] = SqueezeCallRun {
+            p_start: usize::MAX,
+            p_stride: 1,
+            count: 2,
+            used_words: 1,
+            sqz_word_offset: 0,
+        };
+        assert!(!overflow_lhs.validate(&layout));
+
+        let mut overflow_rhs = valid_sqz;
+        overflow_rhs.dst_spans[0].base_word = usize::MAX;
+        assert!(!overflow_rhs.validate(&layout));
     }
 }

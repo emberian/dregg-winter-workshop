@@ -5,4 +5,6 @@ import DragonsBreath.DropletSwarm
 import DragonsBreath.TwistedPauli
 import DragonsBreath.CohomologyStokes
 import DragonsBreath.PositiveCryptanalysis
+import DragonsBreath.CauchyRampAndFloors
+import DragonsBreath.OnionHybridKemGame
 import DragonsBreath.Axioms

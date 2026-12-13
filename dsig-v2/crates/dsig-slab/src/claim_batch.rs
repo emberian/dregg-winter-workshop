@@ -400,10 +400,32 @@ fn fold_word_round(sk: &[BinExt], words: &[u64], eq6: &[BinExt; 1 << LANE_VARS],
         for (i, (k, m, msg)) in part.iter_mut().enumerate() {
             let at = 2 * (off + i) * ROUND_JOB;
             fold_slice(&sk[at..at + 2 * k.len()], r, k);
-            for (j, slot) in m.iter_mut().enumerate() {
+            let mut chunks = m.chunks_exact_mut(8);
+            let mut j = 0usize;
+            for chunk in &mut chunks {
+                let w0: [u64; 8] = core::array::from_fn(|u| words[at + 2 * (j + u)]);
+                let w1: [u64; 8] = core::array::from_fn(|u| words[at + 2 * (j + u) + 1]);
+                let any0 = w0.iter().any(|&v| v != 0);
+                let any1 = w1.iter().any(|&v| v != 0);
+                match (any0, any1) {
+                    (false, false) => chunk.fill(BinExt::ZERO),
+                    (true, false) => chunk.copy_from_slice(&l0.eval8(&w0)),
+                    (false, true) => chunk.copy_from_slice(&l1.eval8(&w1)),
+                    (true, true) => {
+                        let v0 = l0.eval8(&w0);
+                        let v1 = l1.eval8(&w1);
+                        for u in 0..8 {
+                            chunk[u] = v0[u] ^ v1[u];
+                        }
+                    }
+                }
+                j += 8;
+            }
+            for slot in chunks.into_remainder() {
                 let (w0, w1) = (words[at + 2 * j], words[at + 2 * j + 1]);
                 let v0 = if w0 == 0 { BinExt::ZERO } else { l0.eval(w0) };
                 *slot = if w1 == 0 { v0 } else { v0 ^ l1.eval(w1) };
+                j += 1;
             }
             *msg = msg_of(k, m);
         }
@@ -717,6 +739,61 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
     point.push(r);
     let (mut w2, mut m2) = (par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}), par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}));
     msg = fold_word_round(&w, words, &eq6, r, &mut w2, &mut m2);
+    #[cfg(feature = "vulkan")]
+    if words_vars >= 2
+        && let Some((mut session, auto)) = crate::gpu::maybe_start_dense_gpu(&w2, &m2)
+    {
+        drop(w);
+        let mut bound = Vec::with_capacity(words_vars - 1);
+        let mut fallback_from: Option<usize> = None;
+        for i in 1..words_vars {
+            let round_msg = if i == 1 {
+                msg
+            } else {
+                match session.round_pair_products() {
+                    Ok([c0, _, c2]) => [c0, c2],
+                    Err(_) if auto => {
+                        crate::gpu::record_cpu_fallback();
+                        fallback_from = Some(i);
+                        break;
+                    }
+                    Err(e) => panic!("Vulkan dense sumcheck round failed inside with_vulkan_device scope: {e}"),
+                }
+            };
+            let (sent, next_r) = step_round(round_msg);
+            rounds.push(sent);
+            point.push(next_r);
+            bound.push(next_r);
+            if let Err(e) = session.bind_checked(next_r) {
+                if auto {
+                    crate::gpu::record_cpu_fallback();
+                    fallback_from = Some(i + 1);
+                    break;
+                }
+                panic!("Vulkan dense sumcheck bind failed inside with_vulkan_device scope: {e}");
+            }
+        }
+        crate::gpu::record_dense_session_stats(session.stats());
+        let value = match fallback_from {
+            None => session.final_m().expect("all dense word variables bound"),
+            Some(start_i) => {
+                for b in bound {
+                    w2 = dsig_binfield::poly::fold(&w2, b);
+                    m2 = dsig_binfield::poly::fold(&m2, b);
+                }
+                for _ in start_i..words_vars {
+                    let round_msg = pair_products_c02(&w2, &m2);
+                    let (sent, next_r) = step_round(round_msg);
+                    rounds.push(sent);
+                    point.push(next_r);
+                    w2 = dsig_binfield::poly::fold(&w2, next_r);
+                    m2 = dsig_binfield::poly::fold(&m2, next_r);
+                }
+                m2[0]
+            }
+        };
+        return Ok((rounds, point, value));
+    }
     // Later folds ping-pong between the halves and `w` with a quarter table for `M`.
     let (mut w4, mut m4) = (w, par::fill_vec(n / 4, BinExt::ZERO, ROUND_JOB, |_, _| {}));
     let mut len = n / 2;
@@ -813,6 +890,118 @@ fn verify_claim_batch_with_gammas<V: ClaimView + ?Sized>(
         return Err(ClaimBatchError::FinalCheck);
     }
     t.absorb_ext(LABEL_FINAL, &[proof.value]);
+    Ok((point, proof.value))
+}
+
+/// Compute prover-side tiling-weight advice `t_i = sum_{term in view.terms(z_i)} term.weight_at(r)`
+/// for each claim `(z_i, _)` at the sumcheck endpoint `r`.
+pub fn collect_tiling_advice<V: ClaimView + ?Sized>(
+    view: &V,
+    claims: &[BinClaim],
+    r: &[BinExt],
+) -> Result<Vec<BinExt>, ClaimBatchError> {
+    let n = shape(claims)?;
+    let nc = view.committed_vars();
+    if n != view.claim_vars() || r.len() != nc || nc <= LANE_VARS {
+        return Err(ClaimBatchError::Shape);
+    }
+    let words_vars = nc - LANE_VARS;
+    let mut out = Vec::with_capacity(claims.len());
+    for (z, _) in claims {
+        let mut acc = BinExt::ZERO;
+        for term in view.terms(z) {
+            if term.point.len() != words_vars {
+                return Err(ClaimBatchError::Shape);
+            }
+            acc ^= term.weight_at(r);
+        }
+        out.push(acc);
+    }
+    Ok(out)
+}
+
+/// Deferred/holographic [`verify_claim_batch_in`]: replays the exact same Fiat-Shamir transcript
+/// and degree-2 sumcheck WITHOUT calling `ClaimView::terms` or `Term::weight_at`. Instead it uses
+/// prover-supplied `tiling_vals[i]` (one field element per claim), checks
+/// `final_claim == proof.value * sum_i gamma^i * tiling_vals[i]`, and emits `claims.len()` typed
+/// [`crate::carried_public::PublicMatrixClaim`] obligations targeting `matrix_id` into `acc`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_claim_batch_deferred(
+    matrix_id: dsig_binfield::BinDigest,
+    claim_vars: usize,
+    committed_vars: usize,
+    claims: &[BinClaim],
+    proof: &ClaimBatchProof,
+    tiling_vals: &[BinExt],
+    acc: &mut dyn crate::carried_public::DeferredPublicEval,
+    t: &mut BinTranscript,
+) -> Result<BinClaim, ClaimBatchError> {
+    let n = shape(claims)?;
+    if n != claim_vars || committed_vars <= LANE_VARS || proof.rounds.len() != committed_vars || tiling_vals.len() != claims.len() {
+        return Err(ClaimBatchError::Shape);
+    }
+    let gammas = bind_claims(t, n, claims);
+    verify_claim_batch_deferred_with_gammas(matrix_id, claim_vars, committed_vars, claims, &gammas, proof, tiling_vals, acc, t)
+}
+
+/// Inside-proof deferred/holographic [`verify_claim_batch_bound_in`]: absorbs only claim count and
+/// values (requiring [`BoundClaims`]) and defers tiling-weight evaluations into `acc`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_claim_batch_bound_deferred(
+    bound: &BoundClaims,
+    matrix_id: dsig_binfield::BinDigest,
+    claim_vars: usize,
+    committed_vars: usize,
+    claims: &[BinClaim],
+    proof: &ClaimBatchProof,
+    tiling_vals: &[BinExt],
+    acc: &mut dyn crate::carried_public::DeferredPublicEval,
+    t: &mut BinTranscript,
+) -> Result<BinClaim, ClaimBatchError> {
+    let n = shape(claims)?;
+    if n != claim_vars || committed_vars <= LANE_VARS || proof.rounds.len() != committed_vars || tiling_vals.len() != claims.len() {
+        return Err(ClaimBatchError::Shape);
+    }
+    let gammas = bind_claims_bound(bound, t, claims);
+    verify_claim_batch_deferred_with_gammas(matrix_id, claim_vars, committed_vars, claims, &gammas, proof, tiling_vals, acc, t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_claim_batch_deferred_with_gammas(
+    matrix_id: dsig_binfield::BinDigest,
+    claim_vars: usize,
+    committed_vars: usize,
+    claims: &[BinClaim],
+    gammas: &[BinExt],
+    proof: &ClaimBatchProof,
+    tiling_vals: &[BinExt],
+    acc: &mut dyn crate::carried_public::DeferredPublicEval,
+    t: &mut BinTranscript,
+) -> Result<BinClaim, ClaimBatchError> {
+    let mut claim = claims.iter().zip(gammas).fold(BinExt::ZERO, |a, ((_, v), c)| a ^ (*c * *v));
+    let mut point = Vec::with_capacity(committed_vars);
+    for msg in &proof.rounds {
+        let r = send(t, *msg);
+        claim = round_eval(claim, *msg, r);
+        point.push(r);
+    }
+    let w_at = tiling_vals.iter().zip(gammas).fold(BinExt::ZERO, |a, (&tv, &g)| a ^ (g * tv));
+    if claim != proof.value * w_at {
+        return Err(ClaimBatchError::FinalCheck);
+    }
+    t.absorb_ext(LABEL_FINAL, &[proof.value]);
+    let kind = crate::carried_public::PublicMatrixKind::ClaimBatchTiling { claim_vars, committed_vars };
+    for ((z, _), &tv) in claims.iter().zip(tiling_vals) {
+        let mut full_pt = Vec::with_capacity(claim_vars + committed_vars);
+        full_pt.extend_from_slice(z);
+        full_pt.extend_from_slice(&point);
+        acc.defer(crate::carried_public::PublicMatrixClaim {
+            matrix_id,
+            kind: kind.clone(),
+            point: full_pt,
+            claimed_val: tv,
+        });
+    }
     Ok((point, proof.value))
 }
 

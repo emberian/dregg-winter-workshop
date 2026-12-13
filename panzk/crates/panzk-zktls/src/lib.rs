@@ -29,19 +29,20 @@ use core::ops::Range;
 use std::sync::OnceLock;
 
 pub use dsig_binfield::BinZkProfile;
-use dsig_binfield::zk_sumcheck::{Char2Mask, ZkSumcheckProof};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::BinTranscript;
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::Layout;
+use dsig_slab::hidden::{Coprocessor, HiddenProof};
 use dsig_slab::intmul::{
-    IntMulInstance, IntMulMode, IntMulZkCo, IntMulZkProof, clamp_poly1305_r, poly1305_steps,
+    IntMulCo, IntMulInstance, IntMulMode, IntMulProof, clamp_poly1305_r, poly1305_steps,
 };
-use dsig_slab::wiring::{Wiring, WiringZk, WiringZkProof};
+use dsig_slab::wiring::{Wiring, WiringProof};
 use dsig_slab::word_ops::{
-    ShiftOp, WordAndZkCo, WordAndZkProof, WordSystem, WordSystemComposer, add32_pair_witness,
+    ShiftOp, WordAndCo, WordAndProof, WordSystem, WordSystemComposer, add32_pair_witness,
 };
-use dsig_slab::zk::{ZkBits, ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening};
 
 pub mod aead;
 pub mod distributed_handshake;
@@ -120,11 +121,11 @@ pub const MAX_PRICE_E6: u64 = 9_999_999_999_999_999;
 /// Maximum canonical `timestamp` (`10^12 - 1`).
 pub const MAX_TIMESTAMP: i64 = 999_999_999_999;
 
-/// Domain tag for native word-spine `ChaCha20-Poly1305` transcripts (`WordAndZkCo` + `IntMulZkCo`).
-pub const ZKTLS_WORD_DOMAIN: &[u8] = b"panzk-zktls/word-chacha-poly/v1";
+/// Domain tag for native word-spine `ChaCha20-Poly1305` transcripts (`WordAndCo` + `IntMulCo`).
+pub const ZKTLS_WORD_DOMAIN: &[u8] = b"panzk-zktls/word-chacha-poly/v2";
 
 const WORD_STATEMENT_MAGIC: &[u8] = b"panzk-zktls/word-record/v1";
-const WORD_RECEIPT_MAGIC: &[u8; 8] = b"PWCP0001";
+const WORD_RECEIPT_MAGIC: &[u8; 8] = b"PWCP0002";
 const WORD_REVEAL_MAGIC: &[u8] = b"panzk-zktls/word-record/reveal/v1";
 const WORD_PRINTABLE_MAGIC: &[u8] = b"panzk-zktls/word-record/printable/v1";
 const WORD_PROVENANCE_MAGIC: &[u8] = b"panzk-zktls/word-record/provenance/v1";
@@ -234,128 +235,7 @@ impl OracleQuote {
 }
 
 // ---------------------------------------------------------------------------
-// Exact binary serialization helpers for `WordChaChaPolyReceipt`
-// ---------------------------------------------------------------------------
-
-fn write_u32(buf: &mut Vec<u8>, v: usize) {
-    let v32 = u32::try_from(v).expect("proof vector length fits in u32");
-    buf.extend_from_slice(&v32.to_le_bytes());
-}
-
-fn write_ext(buf: &mut Vec<u8>, e: BinExt) {
-    buf.extend_from_slice(&e.to_bytes());
-}
-
-fn write_ext_slice(buf: &mut Vec<u8>, xs: &[BinExt]) {
-    write_u32(buf, xs.len());
-    for &x in xs {
-        write_ext(buf, x);
-    }
-}
-
-fn write_zk_sumcheck(buf: &mut Vec<u8>, p: &ZkSumcheckProof) {
-    write_ext(buf, p.mask_sum);
-    write_u32(buf, p.rounds.len());
-    for r in &p.rounds {
-        write_ext_slice(buf, r);
-    }
-    write_ext_slice(buf, &p.mask_evals);
-}
-
-fn write_wiring_zk_proof(buf: &mut Vec<u8>, p: &WiringZkProof) {
-    write_zk_sumcheck(buf, &p.sumcheck);
-    write_ext(buf, p.value);
-}
-
-fn write_zk_opening(buf: &mut Vec<u8>, o: &ZkOpening) {
-    let bytes = o.to_bytes();
-    write_u32(buf, bytes.len());
-    buf.extend_from_slice(&bytes);
-}
-
-struct ByteReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ByteReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.pos
-    }
-
-    fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], ZkTlsError> {
-        if self.remaining() < N {
-            return Err(ZkTlsError::Serialization("unexpected EOF in receipt"));
-        }
-        let out: [u8; N] = self.bytes[self.pos..self.pos + N].try_into().unwrap();
-        self.pos += N;
-        Ok(out)
-    }
-
-    fn read_slice(&mut self, n: usize) -> Result<&'a [u8], ZkTlsError> {
-        if self.remaining() < n {
-            return Err(ZkTlsError::Serialization("unexpected EOF in receipt"));
-        }
-        let out = &self.bytes[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(out)
-    }
-
-    fn read_len(&mut self, min_elem_bytes: usize) -> Result<usize, ZkTlsError> {
-        let n = u32::from_le_bytes(self.read_exact::<4>()?) as usize;
-        let needed = n
-            .checked_mul(min_elem_bytes)
-            .ok_or(ZkTlsError::Serialization("length overflow in receipt"))?;
-        if needed > self.remaining() {
-            return Err(ZkTlsError::Serialization("length exceeds remaining receipt bytes"));
-        }
-        Ok(n)
-    }
-
-    fn read_ext(&mut self) -> Result<BinExt, ZkTlsError> {
-        Ok(BinExt::from_bytes(&self.read_exact::<BIN_EXT_BYTES>()?))
-    }
-
-    fn read_ext_vec(&mut self) -> Result<Vec<BinExt>, ZkTlsError> {
-        let n = self.read_len(BIN_EXT_BYTES)?;
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(self.read_ext()?);
-        }
-        Ok(out)
-    }
-}
-
-fn read_zk_sumcheck(r: &mut ByteReader<'_>) -> Result<ZkSumcheckProof, ZkTlsError> {
-    let mask_sum = r.read_ext()?;
-    let n_rounds = r.read_len(4)?;
-    let mut rounds = Vec::with_capacity(n_rounds);
-    for _ in 0..n_rounds {
-        rounds.push(r.read_ext_vec()?);
-    }
-    let mask_evals = r.read_ext_vec()?;
-    Ok(ZkSumcheckProof { mask_sum, rounds, mask_evals })
-}
-
-fn read_wiring_zk_proof(r: &mut ByteReader<'_>) -> Result<WiringZkProof, ZkTlsError> {
-    let sumcheck = read_zk_sumcheck(r)?;
-    let value = r.read_ext()?;
-    Ok(WiringZkProof { sumcheck, value })
-}
-
-fn read_zk_opening(r: &mut ByteReader<'_>) -> Result<ZkOpening, ZkTlsError> {
-    let len = r.read_len(1)?;
-    let slice = r.read_slice(len)?;
-    ZkOpening::from_bytes(slice)
-        .ok_or(ZkTlsError::Serialization("invalid ZkOpening bytes in receipt"))
-}
-
-// ---------------------------------------------------------------------------
-// Native Word-Spine ChaCha20-Poly1305 (`WordAndZkCo` + `IntMulZkCo` + `WiringZk`)
+// Native Word-Spine ChaCha20-Poly1305 (`WordAndCo` + `IntMulCo` + `Wiring`)
 // ---------------------------------------------------------------------------
 
 const CHACHA_CONST_0: u64 = 0x6170_7865u64 | (0x3320_646eu64 << 32);
@@ -363,8 +243,7 @@ const CHACHA_CONST_1: u64 = 0x7962_2d32u64 | (0x6b20_6574u64 << 32);
 const INTMUL_OFF_A: usize = 0;
 const INTMUL_OFF_B: usize = 130;
 const INTMUL_OFF_C: usize = 260;
-const INTMUL_BASE_PROD_VARS: usize = 8;
-const INTMUL_MUL_PROD_VARS: usize = 9;
+const MAX_GP_RETRIES: usize = 16;
 
 /// Lean-emitted RFC 8439 ChaCha20 block-0 OTK CSR `WPRG` v1 (`PanZk.ZkTls.ChaChaPolyEmit.chacha20OtkProg`).
 pub const CHACHA20_OTK_WPROG: &[u8] = include_bytes!("../artifacts/chacha20_otk.wprog");
@@ -473,229 +352,76 @@ fn pinned_chacha_poly_gadgets() -> &'static PinnedChaChaPolyGadgets {
 
 /// Post-quantum zero-knowledge native word-spine receipt for an RFC 8439 / TLS 1.3
 /// `ChaCha20-Poly1305` record, composing:
-/// * [`WordAndZkCo`]: 64-bit word-level ChaCha20 (176 rows/block) + Poly1305 `mod (2^130 - 5)`
+/// * [`WordAndCo`]: 64-bit word-level ChaCha20 (176 rows/block) + Poly1305 `mod (2^130 - 5)`
 ///   additions, quotient reduction, canonical `< 2^130 - 5` check, and final `(acc + s) mod 2^128`
 ///   tag addition;
-/// * [`IntMulZkCo`] (`IntMulMode::FixedBase`): `GF(2^320)^*` 130×130-bit unsigned integer
+/// * [`IntMulCo`] (`IntMulMode::FixedBase`): `GF(2^320)^*` 130×130-bit unsigned integer
 ///   multiplication (1 `IntMul130` per 16-byte Poly1305 block, sharing one clamped `r`);
-/// * [`WiringZk`]: pinning public `nonce`, `aad`, `ct`, `tag` and wiring ChaCha20 block-0 OTK
-///   `(r, s)` into Poly1305 — ALL inside ONE unified `ZkSpine` ([`BinZkProfile::Everyday80`] or
-///   [`BinZkProfile::Standard128`]).
+/// * [`Wiring`]: pinning public `nonce`, `aad`, `ct`, `tag` and wiring ChaCha20 block-0 OTK
+///   `(r, s)` into Poly1305 — ALL inside ONE unified hiding slab (`Uniform` `ZKU1`,
+///   [`BinZkProfile::Everyday80`] or [`BinZkProfile::Standard128`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WordChaChaPolyReceipt {
-    pub word_proof: WordAndZkProof,
-    pub intmul_proof: IntMulZkProof,
-    pub wiring_proof: WiringZkProof,
-    pub opening: ZkOpening,
+    pub word_proof: HiddenProof<WordAndProof>,
+    pub intmul_proof: HiddenProof<IntMulProof>,
+    pub wiring_proof: HiddenProof<WiringProof>,
+    pub opening: ZkUniformOpening,
 }
 
 impl WordChaChaPolyReceipt {
-    /// Security profile embedded in this receipt's [`ZkOpening`].
+    /// Security profile embedded in this receipt's [`ZkUniformOpening`].
     pub fn profile(&self) -> BinZkProfile {
         self.opening.profile()
     }
 
     pub fn byte_len(&self) -> usize {
-        self.word_proof.byte_len()
-            + self.intmul_proof.byte_len()
-            + self.wiring_proof.byte_len()
+        self.word_proof.inner().byte_len()
+            + self.word_proof.added_bytes()
+            + self.intmul_proof.inner().byte_len()
+            + self.intmul_proof.added_bytes()
+            + self.wiring_proof.inner().byte_len()
+            + self.wiring_proof.added_bytes()
             + self.opening.byte_len()
     }
 
     /// Serialize this word-spine receipt into canonical length-prefixed binary bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(self.byte_len() + 256);
-        buf.extend_from_slice(WORD_RECEIPT_MAGIC);
-        write_word_and_zk_proof(&mut buf, &self.word_proof);
-        write_intmul_zk_proof(&mut buf, &self.intmul_proof);
-        write_wiring_zk_proof(&mut buf, &self.wiring_proof);
-        write_zk_opening(&mut buf, &self.opening);
-        buf
+        let mut w = Writer::with_capacity(self.byte_len() + 256);
+        w.tag(WORD_RECEIPT_MAGIC);
+        self.word_proof.write_with(&mut w, &self.word_proof.inner().to_bytes());
+        self.intmul_proof.write_with(&mut w, &self.intmul_proof.inner().to_bytes());
+        self.wiring_proof.write_with(&mut w, &self.wiring_proof.inner().to_bytes());
+        let opening_bytes = self.opening.to_bytes();
+        w.count(opening_bytes.len());
+        w.part(&opening_bytes);
+        w.finish()
     }
 
     /// Deserialize a [`WordChaChaPolyReceipt`] from canonical bytes, rejecting invalid magic,
-    /// truncation, OOM length prefixes, corrupted [`ZkOpening`] / profile metadata, or trailing
-    /// bytes.
+    /// truncation, OOM length prefixes, corrupted [`ZkUniformOpening`] / profile metadata, or
+    /// trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ZkTlsError> {
-        let mut r = ByteReader::new(bytes);
-        let magic = r.read_exact::<8>()?;
-        if &magic != WORD_RECEIPT_MAGIC {
-            return Err(ZkTlsError::Serialization("invalid WordChaChaPolyReceipt magic"));
-        }
-        let word_proof = read_word_and_zk_proof(&mut r)?;
-        let intmul_proof = read_intmul_zk_proof(&mut r)?;
-        let wiring_proof = read_wiring_zk_proof(&mut r)?;
-        let opening = read_zk_opening(&mut r)?;
-        if r.remaining() != 0 {
-            return Err(ZkTlsError::Serialization("trailing bytes after WordChaChaPolyReceipt"));
-        }
+        let mut r = Reader::new(bytes);
+        r.tag(WORD_RECEIPT_MAGIC)
+            .ok_or(ZkTlsError::Serialization("invalid WordChaChaPolyReceipt magic"))?;
+        let word_proof = HiddenProof::read_with(&mut r, WordAndProof::from_bytes)
+            .ok_or(ZkTlsError::Serialization("invalid hidden WordAndProof in receipt"))?;
+        let intmul_proof = HiddenProof::read_with(&mut r, IntMulProof::from_bytes)
+            .ok_or(ZkTlsError::Serialization("invalid hidden IntMulProof in receipt"))?;
+        let wiring_proof = HiddenProof::read_with(&mut r, WiringProof::from_bytes)
+            .ok_or(ZkTlsError::Serialization("invalid hidden WiringProof in receipt"))?;
+        let open_len = r
+            .count_within(usize::MAX, 1)
+            .ok_or(ZkTlsError::Serialization("invalid ZkUniformOpening length in receipt"))?;
+        let open_slice = r
+            .part(open_len)
+            .ok_or(ZkTlsError::Serialization("truncated ZkUniformOpening in receipt"))?;
+        let opening = ZkUniformOpening::from_bytes(open_slice)
+            .ok_or(ZkTlsError::Serialization("invalid ZkUniformOpening bytes in receipt"))?;
+        r.finish()
+            .ok_or(ZkTlsError::Serialization("trailing bytes after WordChaChaPolyReceipt"))?;
         Ok(Self { word_proof, intmul_proof, wiring_proof, opening })
     }
-}
-
-fn write_word_and_zk_proof(buf: &mut Vec<u8>, p: &WordAndZkProof) {
-    write_zk_sumcheck(buf, &p.outer);
-    for &f in &p.finals {
-        write_ext(buf, f);
-    }
-    write_zk_sumcheck(buf, &p.inner);
-    write_ext(buf, p.seg_val);
-}
-
-fn read_word_and_zk_proof(r: &mut ByteReader<'_>) -> Result<WordAndZkProof, ZkTlsError> {
-    let outer = read_zk_sumcheck(r)?;
-    let finals = [r.read_ext()?, r.read_ext()?, r.read_ext()?];
-    let inner = read_zk_sumcheck(r)?;
-    let seg_val = r.read_ext()?;
-    Ok(WordAndZkProof { outer, finals, inner, seg_val })
-}
-
-fn intmul_proof_template() -> &'static IntMulZkProof {
-    static TEMPLATE: OnceLock<IntMulZkProof> = OnceLock::new();
-    TEMPLATE.get_or_init(|| {
-        let mode = IntMulMode::FixedBase { log_n: 2 };
-        let layout = Layout::new(&[("t", mode.segment_vars())]).expect("template layout");
-        let co = IntMulZkCo::new(&layout, "t", mode).expect("template IntMulZkCo");
-        let insts = vec![IntMulInstance::from_ab([0, 0, 0], [0, 0, 0]); 4];
-        let mut rng = XofRng::from_seed([0x5A; 32]);
-        let mut data = vec![0u64; layout.words()];
-        co.fill(&layout, &insts, &mut data, &mut rng);
-        let degrees = ZkCoProver::mask_degrees(&co, &layout);
-        let masks: Vec<Char2Mask> = degrees
-            .iter()
-            .map(|d| Char2Mask::random(d, || BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))))
-            .collect();
-        let bits = ZkBits::new(&layout, &data, &[]);
-        let mut t = BinTranscript::new(b"panzk-zktls/intmul-codec-template/v1");
-        let (proof, _, _) = co
-            .prove_zk(&bits, &masks, &mut rng, &mut t)
-            .expect("deterministic IntMulZkProof template");
-        proof
-    })
-}
-
-fn write_intmul_zk_proof(buf: &mut Vec<u8>, p: &IntMulZkProof) {
-    let write_gkr = |buf: &mut Vec<u8>, layers_len: usize, mut write_layers: Box<dyn FnMut(&mut Vec<u8>) + '_>| {
-        write_u32(buf, layers_len);
-        write_layers(buf);
-    };
-    write_gkr(
-        buf,
-        p.base_gkr.layers.len(),
-        Box::new(|buf| {
-            for layer in &p.base_gkr.layers {
-                write_zk_sumcheck(buf, &layer.sumcheck);
-                write_ext(buf, layer.children[0]);
-                write_ext(buf, layer.children[1]);
-                match layer.prev_lde {
-                    None => buf.push(0),
-                    Some(v) => {
-                        buf.push(1);
-                        write_ext(buf, v);
-                    }
-                }
-            }
-        }),
-    );
-    for &e in &p.base_lde_splits {
-        write_ext(buf, e);
-    }
-    write_gkr(
-        buf,
-        p.mul_gkr.layers.len(),
-        Box::new(|buf| {
-            for layer in &p.mul_gkr.layers {
-                write_zk_sumcheck(buf, &layer.sumcheck);
-                write_ext(buf, layer.children[0]);
-                write_ext(buf, layer.children[1]);
-                match layer.prev_lde {
-                    None => buf.push(0),
-                    Some(v) => {
-                        buf.push(1);
-                        write_ext(buf, v);
-                    }
-                }
-            }
-        }),
-    );
-    for &e in &p.mul_lde_splits {
-        write_ext(buf, e);
-    }
-    write_ext(buf, p.q_hat);
-    write_zk_sumcheck(buf, &p.bilin);
-    write_ext(buf, p.bilin_finals[0]);
-    write_ext(buf, p.bilin_finals[1]);
-    write_zk_sumcheck(buf, &p.linear);
-    write_ext(buf, p.seg_val);
-    write_ext(buf, p.last_ldes[0]);
-    write_ext(buf, p.last_ldes[1]);
-}
-
-fn read_intmul_zk_proof(r: &mut ByteReader<'_>) -> Result<IntMulZkProof, ZkTlsError> {
-    let tmpl = intmul_proof_template();
-    let mut base_gkr = tmpl.base_gkr.clone();
-    base_gkr.layers.clear();
-    let n_base = r.read_len(4)?;
-    if n_base > 32 {
-        return Err(ZkTlsError::Serialization("base_gkr layer count out of range"));
-    }
-    for _ in 0..n_base {
-        let mut layer = tmpl.base_gkr.layers[0].clone();
-        layer.sumcheck = read_zk_sumcheck(r)?;
-        layer.children = [r.read_ext()?, r.read_ext()?];
-        layer.prev_lde = match r.read_exact::<1>()?[0] {
-            0 => None,
-            1 => Some(r.read_ext()?),
-            _ => return Err(ZkTlsError::Serialization("invalid prev_lde tag in base_gkr")),
-        };
-        base_gkr.layers.push(layer);
-    }
-    let mut base_lde_splits = [BinExt::ZERO; INTMUL_BASE_PROD_VARS];
-    for slot in &mut base_lde_splits {
-        *slot = r.read_ext()?;
-    }
-
-    let mut mul_gkr = tmpl.mul_gkr.clone();
-    mul_gkr.layers.clear();
-    let n_mul = r.read_len(4)?;
-    if n_mul > 32 {
-        return Err(ZkTlsError::Serialization("mul_gkr layer count out of range"));
-    }
-    for _ in 0..n_mul {
-        let mut layer = tmpl.mul_gkr.layers[0].clone();
-        layer.sumcheck = read_zk_sumcheck(r)?;
-        layer.children = [r.read_ext()?, r.read_ext()?];
-        layer.prev_lde = match r.read_exact::<1>()?[0] {
-            0 => None,
-            1 => Some(r.read_ext()?),
-            _ => return Err(ZkTlsError::Serialization("invalid prev_lde tag in mul_gkr")),
-        };
-        mul_gkr.layers.push(layer);
-    }
-    let mut mul_lde_splits = [BinExt::ZERO; INTMUL_MUL_PROD_VARS];
-    for slot in &mut mul_lde_splits {
-        *slot = r.read_ext()?;
-    }
-
-    let q_hat = r.read_ext()?;
-    let bilin = read_zk_sumcheck(r)?;
-    let bilin_finals = [r.read_ext()?, r.read_ext()?];
-    let linear = read_zk_sumcheck(r)?;
-    let seg_val = r.read_ext()?;
-    let last_ldes = [r.read_ext()?, r.read_ext()?];
-
-    Ok(IntMulZkProof {
-        base_gkr,
-        base_lde_splits,
-        mul_gkr,
-        mul_lde_splits,
-        q_hat,
-        bilin,
-        bilin_finals,
-        linear,
-        seg_val,
-        last_ldes,
-    })
 }
 
 fn add64_witness(a: u64, b: u64, cin_bit: bool) -> (u64, u64) {
@@ -1002,8 +728,8 @@ fn build_word_chacha_poly_system(
 
 fn build_word_chacha_poly_wiring(
     spine_layout: &Layout,
-    word_co: &WordAndZkCo<'_>,
-    intmul_co: &IntMulZkCo,
+    word_co: &WordAndCo<'_>,
+    intmul_co: &IntMulCo,
     wlayout: &WordChaChaPolyLayout,
     nonce: Option<&[u8; 12]>,
     ct: &[u8],
@@ -1076,7 +802,7 @@ fn build_word_chacha_poly_wiring(
         }
     }
 
-    // 3. Wire ChaCha20 block-0 OTK `r_raw` (`otk[0..2]`) into clamped `IntMulZkCo` fixed base `a[0]`.
+    // 3. Wire ChaCha20 block-0 OTK `r_raw` (`otk[0..2]`) into clamped `IntMulCo` fixed base `a[0]`.
     for j in 0..128 {
         let dst = intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, j);
         if is_poly1305_r_bit_kept(j) {
@@ -1090,7 +816,7 @@ fn build_word_chacha_poly_wiring(
     w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, 129), false);
 
     // 4. Wire every Poly1305 step's public block words (when not aliased to `ct_words`),
-    //    `sum` (`b[k]`), and `prod` (`c[k]`) between `WordAndZkCo` and `IntMulZkCo`.
+    //    `sum` (`b[k]`), and `prod` (`c[k]`) between `WordAndCo` and `IntMulCo`.
     for (step_idx, step) in wlayout.poly_steps.iter().enumerate() {
         if let Some(pre) = &step.pre {
             if pre.blk_pinned {
@@ -1307,8 +1033,8 @@ fn check_printable_ranges(ranges: &[Range<usize>], pt_len: usize) -> Result<(), 
 }
 
 /// Prove an RFC 8439 / TLS 1.3 `ChaCha20-Poly1305` record natively on the unified word-spine
-/// (`WordAndZkCo` 64-bit ChaCha20 + Poly1305 reduction + `IntMulZkCo` `FixedBase` `IntMul130`
-/// + `WiringZk`), hiding `(key, otk, pt)` under `profile` ([`BinZkProfile::Everyday80`] or
+/// (`WordAndCo` 64-bit ChaCha20 + Poly1305 reduction + `IntMulCo` `FixedBase` `IntMul130`
+/// + `Wiring`), hiding `(key, otk, pt)` under `profile` ([`BinZkProfile::Everyday80`] or
 /// [`BinZkProfile::Standard128`]).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_tls_record_word_spine(
@@ -1425,9 +1151,9 @@ pub(crate) fn prove_word_spine_with(
     ])
     .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
 
-    let word_co = WordAndZkCo::new(&spine_layout, "word_aead", &word_sys)
+    let word_co = WordAndCo::new(&spine_layout, "word_aead", &word_sys)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-    let intmul_co = IntMulZkCo::new(&spine_layout, "poly_intmul", intmul_mode)
+    let intmul_co = IntMulCo::new(&spine_layout, "poly_intmul", intmul_mode)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
 
     // Populate the committed 64-bit witness vector for `word_sys`.
@@ -1630,49 +1356,51 @@ pub(crate) fn prove_word_spine_with(
         tag,
         reveals,
     );
-    let wz = WiringZk(&wiring);
 
     let mut data = vec![0u64; spine_layout.words()];
-    word_co.fill(&spine_layout, &words, &mut data, rng);
-    intmul_co.fill(&spine_layout, &intmul_insts, &mut data, rng);
+    word_co.fill(&spine_layout, &words, &mut data);
+    intmul_co.fill(&spine_layout, &intmul_insts, &mut data);
     debug_assert!(
         wiring.holds(&dsig_slab::Bits { layout: &spine_layout, words: &data }),
         "word-spine ChaCha20-Poly1305 wiring must hold on honest witness"
     );
 
     let shapes = vec![
-        ZkCoProver::mask_degrees(&word_co, &spine_layout),
-        ZkCoProver::mask_degrees(&intmul_co, &spine_layout),
-        ZkCoProver::mask_degrees(&wz, &spine_layout),
+        word_co.hidden_shape(&spine_layout).mask_shape(),
+        intmul_co.hidden_shape(&spine_layout).mask_shape(),
+        wiring.hidden_shape(&spine_layout).mask_shape(),
     ];
     let stated_nonce = if binding.is_some() { [0u8; 12] } else { *nonce };
     let stmt_bytes =
         word_aead_statement_bytes(&stated_nonce, aad, ct, tag, pt.len(), reveals, printable, json_hidden, binding, provenance);
-    let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
-    let mut prover = ZkSlabProver::commit_with_profile(
-        spine_layout,
-        &data,
-        &shapes,
-        &stmt_bytes,
-        profile,
-        rng,
-        &mut t,
-    )
-    .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-    let word_proof = prover
-        .run(&word_co, rng, &mut t)
+    for attempt in 0..MAX_GP_RETRIES {
+        let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
+        let mut prover = ZkSlabProver::commit_uniform(
+            spine_layout.clone(),
+            &data,
+            &shapes,
+            &stmt_bytes,
+            profile,
+            rng,
+            &mut t,
+        )
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-    let intmul_proof = prover
-        .run(&intmul_co, rng, &mut t)
-        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-    let wiring_proof = prover
-        .run(&wz, rng, &mut t)
-        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-    let opening = prover
-        .open(&mut t)
-        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-
-    Ok(WordChaChaPolyReceipt { word_proof, intmul_proof, wiring_proof, opening })
+        let word_proof = prover
+            .run_hidden(&word_co, rng, &mut t)
+            .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+        let intmul_proof = prover
+            .run_hidden(&intmul_co, rng, &mut t)
+            .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+        let wiring_proof = prover
+            .run_hidden(&wiring, rng, &mut t)
+            .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+        match prover.open_uniform(&mut t) {
+            Ok(opening) => return Ok(WordChaChaPolyReceipt { word_proof, intmul_proof, wiring_proof, opening }),
+            Err(ZkSlabError::GeneralPosition) if attempt + 1 < MAX_GP_RETRIES => continue,
+            Err(e) => return Err(ZkTlsError::Spine(format!("{e:?}"))),
+        }
+    }
+    Err(ZkTlsError::Spine("Uniform general-position retries exhausted".into()))
 }
 
 /// Verify a [`WordChaChaPolyReceipt`] against public `(nonce, aad, ct, tag, pt_len)` under the
@@ -1765,9 +1493,9 @@ pub(crate) fn verify_word_spine_with(
     ])
     .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
 
-    let word_co = WordAndZkCo::new(&spine_layout, "word_aead", &word_sys)
+    let word_co = WordAndCo::new(&spine_layout, "word_aead", &word_sys)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
-    let intmul_co = IntMulZkCo::new(&spine_layout, "poly_intmul", intmul_mode)
+    let intmul_co = IntMulCo::new(&spine_layout, "poly_intmul", intmul_mode)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
     let wiring = build_word_chacha_poly_wiring(
         &spine_layout,
@@ -1779,17 +1507,16 @@ pub(crate) fn verify_word_spine_with(
         tag,
         reveals,
     );
-    let wz = WiringZk(&wiring);
 
     let shapes = vec![
-        ZkCoProver::mask_degrees(&word_co, &spine_layout),
-        ZkCoProver::mask_degrees(&intmul_co, &spine_layout),
-        ZkCoProver::mask_degrees(&wz, &spine_layout),
+        word_co.hidden_shape(&spine_layout).mask_shape(),
+        intmul_co.hidden_shape(&spine_layout).mask_shape(),
+        wiring.hidden_shape(&spine_layout).mask_shape(),
     ];
     let stmt_bytes =
         word_aead_statement_bytes(&stated_nonce, aad, ct, tag, pt_len, reveals, printable, json_hidden, binding, provenance);
     let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
-    let mut verifier = ZkSlabVerifier::new_with_profile(
+    let mut verifier = ZkSlabVerifier::new_uniform(
         spine_layout,
         &shapes,
         &receipt.opening,
@@ -1799,16 +1526,16 @@ pub(crate) fn verify_word_spine_with(
     )
     .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
     verifier
-        .run(&word_co, &receipt.word_proof, &mut t)
+        .run_hidden(&word_co, &receipt.word_proof, &mut t)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
     verifier
-        .run(&intmul_co, &receipt.intmul_proof, &mut t)
+        .run_hidden(&intmul_co, &receipt.intmul_proof, &mut t)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
     verifier
-        .run(&wz, &receipt.wiring_proof, &mut t)
+        .run_hidden(&wiring, &receipt.wiring_proof, &mut t)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
     verifier
-        .finish(&receipt.opening, &mut t)
+        .finish_uniform(&receipt.opening, &mut t)
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))
 }
 

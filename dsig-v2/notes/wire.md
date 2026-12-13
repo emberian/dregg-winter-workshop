@@ -515,7 +515,7 @@ the 50-byte functions: **the sorted-gap nullifier tree is built with `hash_leaf`
 (`dsig-sheetpan/src/sorted_gap_nft.rs:142, :149`), with Lean circuits and pinned `SLBC`s on the
 13-word node (`SortedGapNftSlabEmit.lean:59, :771, :952`); **sheetpan's step key is a
 `hash_node`** (`step_vk_digest = hash_node(spec_digest, prog_digest)`, `circuit.rs:529`, checked
-in-circuit by the Merkle node rule and 50 of the 130 statement bytes); `dsig-zkstripe`'s receipt
+in-circuit by the Merkle node rule and 50 of the 130 statement bytes); `dsig-calltree`'s receipt
 tree and `dsig-agg`'s key digests use `MerkleTree` and `hash_leaf`. Sheetpan's circuit therefore
 needs both node shapes (48 for the opening it verifies, 50 for the nullifier tree and its key)
 or its key and nullifier tree move too; that is a decision about an application tree and I do

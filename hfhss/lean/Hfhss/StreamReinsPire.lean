@@ -1,4 +1,6 @@
 import Hfhss.TracedMatrixHss
+import Dsig.Prelude.CountingGame
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `StreamReinsPIRe-PTQ1` (`crates/dark-pouw/src/stream_reinspire.rs`)
@@ -2192,34 +2194,48 @@ theorem block_negacyclic_toeplitz_cancels_secret {d : Nat} (hd : 2 ≤ d)
       c1 - c0 = (e1 i1 - e0 i) + delta * (x1 i1 - x0 i) := by
   intro i hi i1 c0 c1; dsimp only [c0, c1, i1]; rw [hcomm i hi]; grind
 
-/-- Coin-counting probability combinators (`Spec.StreamReinsPireGame` convention). -/
-def qsum : (n : Nat) → (Fin n → Nat) → Nat
-  | 0, _ => 0
-  | n + 1, f => qsum n (fun i => f i.castSucc) + f (Fin.last n)
-
-def natAbsDiff (a b : Nat) : Nat := (a - b) + (b - a)
-
-theorem natAbsDiff_triangle (a b c : Nat) : natAbsDiff a c ≤ natAbsDiff a b + natAbsDiff b c := by
-  unfold natAbsDiff; omega
-
-theorem qsum_le_qsum {n : Nat} {f g : Fin n → Nat} (h : ∀ i, f i ≤ g i) : qsum n f ≤ qsum n g := by
-  induction n with
-  | zero => exact Nat.le_refl 0
-  | succ n ih => simp only [qsum]; have := ih (fun i => h i.castSucc); have := h (Fin.last n); omega
-
-theorem natAbsDiff_add_le (a b c d : Nat) :
-    natAbsDiff (a + c) (b + d) ≤ natAbsDiff a b + natAbsDiff c d := by unfold natAbsDiff; omega
-
-theorem natAbsDiff_qsum_le {n : Nat} (f g : Fin n → Nat) :
-    natAbsDiff (qsum n f) (qsum n g) ≤ qsum n (fun i => natAbsDiff (f i) (g i)) := by
-  induction n with
-  | zero => simp [qsum, natAbsDiff]
-  | succ n ih =>
-    simp only [qsum]
-    have := natAbsDiff_add_le (qsum n fun i => f i.castSucc) (qsum n fun i => g i.castSucc)
-      (f (Fin.last n)) (g (Fin.last n))
-    have := ih (fun i => f i.castSucc) (fun i => g i.castSucc)
+/-- **Positive Companion (`distinctA_blocks_rotation_cancellation`)** `[Mechanized]`:
+    When query 1 uses a fresh public block `a1` rather than reusing `a0`, the difference `c1 - c0`
+    retains the exact secret-dependent LWE mask `finSum (fun c => (toepNeg a1 i1 c - toepNeg a0 i1 c) * toepNeg s c 1)`. -/
+theorem distinctA_blocks_rotation_cancellation {d : Nat} (hd : 2 ≤ d)
+    (a0 a1 s e0 e1 x0 x1 : Fin d → Int) (delta : Int)
+    (hcomm0 : ∀ (i : Fin d) (hi : i.val + 1 < d),
+      finSum (fun c : Fin d => toepNeg a0 ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩) =
+      finSum (fun c : Fin d => toepNeg a0 i c * toepNeg s c ⟨0, by omega⟩)) :
+    ∀ (i : Fin d) (hi : i.val + 1 < d),
+      let i1 : Fin d := ⟨i.val + 1, hi⟩
+      let c0 := finSum (fun c : Fin d => toepNeg a0 i c * toepNeg s c ⟨0, by omega⟩) + e0 i + delta * x0 i
+      let c1 := finSum (fun c : Fin d => toepNeg a1 i1 c * toepNeg s c ⟨1, by omega⟩) + e1 i1 + delta * x1 i1
+      c1 - c0 =
+        finSum (fun c : Fin d => (toepNeg a1 i1 c - toepNeg a0 i1 c) * toepNeg s c ⟨1, by omega⟩) +
+        (e1 i1 - e0 i) + delta * (x1 i1 - x0 i) := by
+  intro i hi i1 c0 c1
+  dsimp only [c0, c1, i1]
+  rw [← hcomm0 i hi]
+  have hdiff :
+      finSum (fun c : Fin d => toepNeg a1 ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩) -
+        finSum (fun c : Fin d => toepNeg a0 ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩) =
+      finSum (fun c : Fin d =>
+        (toepNeg a1 ⟨i.val + 1, hi⟩ c - toepNeg a0 ⟨i.val + 1, hi⟩ c) * toepNeg s c ⟨1, by omega⟩) := by
+    have hneg :
+        -finSum (fun c : Fin d => toepNeg a0 ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩) =
+        finSum (fun c : Fin d => -(toepNeg a0 ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩)) :=
+      (finSum_neg _).symm
+    have hsub :
+        finSum (fun c : Fin d => toepNeg a1 ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩) -
+          finSum (fun c : Fin d => toepNeg a0 ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩) =
+        finSum (fun c : Fin d => toepNeg a1 ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩) +
+          -finSum (fun c : Fin d => toepNeg a0 ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩) := by
+      omega
+    rw [hsub, hneg, ← finSum_add]
+    apply finSum_congr
+    intro c
+    rw [Int.sub_mul]
     omega
+  rw [Int.mul_sub]
+  omega
+
+open Dsig.Prelude.CountingGame
 
 structure AutoRegInferenceGame (Sec ProbeCoin SessCoin Query Resp Plain Out : Type) where
   Cp : Nat
@@ -2431,4 +2447,319 @@ theorem dispute58_chunk16_shift_exact {T cs : Nat}
       exact congrArg (- ·) (congrArg p (Fin.ext (by
         dsimp [cIdx]; have _ := Nat.mul_le_mul_left 16 (show T * cs ≤ q_blk.val + t.val * cs by omega); omega)))
 
+/-! ## 9. Split-Key Wrap-Around Rounding: `r_Q = Δ - 1` Flip Floor vs `Δ`-Aligned `m`-Party Lagrange Exactness -/
+
+/-- Divisor-form primality corollary of `qStream58_prime` (`2 ≤ qStream58 ∧ ∀ d, d ∣ qStream58 → d = 1 ∨ d = qStream58`). -/
+theorem qStream58_dvd_one_or_self :
+    2 ≤ qStream58 ∧ ∀ d : Nat, d ∣ qStream58 → d = 1 ∨ d = qStream58 := by
+  refine ⟨qStream58_prime.1, fun d hd => ?_⟩
+  have hpos : 0 < d := Nat.pos_of_dvd_of_pos hd (by unfold qStream58; omega)
+  have hle : d ≤ qStream58 := Nat.le_of_dvd (by unfold qStream58; omega) hd
+  by_cases hd1 : d = 1
+  · exact Or.inl hd1
+  · by_cases hdq : d = qStream58
+    · exact Or.inr hdq
+    · exact False.elim (qStream58_prime.2 d (by omega) (by omega) hd)
+
+/-- Nearest-integer scaling `⌊z / Δ⌉ = ⌊(z + Δ / 2) / Δ⌋` for even scaling factor `Δ ≥ 2`. -/
+def roundDiv (Δ z : Int) : Int := (z + Δ / 2) / Δ
+
+/-- **Negative Floor (`unaligned_modulus_flips_wrapped_decrypt`):**
+    When `Q ≡ Δ - 1 (mod Δ)` (`r_Q = Δ - 1`, even `Δ ≥ 4`), wrapping partial decryptions by `k * Q`
+    shifts `roundDiv Δ` by `+k` ULPs even at zero noise `e = 0`, and shifts nearest-integer rounding
+    by `-1` ULP for any valid negative noise `e ∈ [-Δ / 2, -Δ / 2 + k)`. -/
+theorem unaligned_modulus_flips_wrapped_decrypt
+    (Δ Q m e k : Int)
+    (hΔ_pos : 4 ≤ Δ)
+    (hΔ_even : Δ % 2 = 0)
+    (hrQ : Q % Δ = Δ - 1)
+    (hk_pos : 1 ≤ k)
+    (hk_hi : k ≤ Δ / 2)
+    (he_lo : -(Δ / 2) ≤ e)
+    (he_hi : e < -(Δ / 2) + k) :
+    roundDiv Δ (Δ * m + 0 + k * Q) = m + k * (Q / Δ) + k ∧
+    roundDiv Δ (Δ * m + 0 + k * Q) ≠ m + k * (Q / Δ) ∧
+    roundDiv Δ (Δ * m + e + k * Q) = m + k * ((Q + 1) / Δ) - 1 := by
+  have hΔ_ne : Δ ≠ 0 := by omega
+  have hQ_decomp : Q = Δ * (Q / Δ) + (Δ - 1) := by
+    have := Int.emod_def Q Δ
+    omega
+  have hQ1_div : (Q + 1) / Δ = Q / Δ + 1 := by
+    have hQ1 : Q + 1 = (Q / Δ + 1) * Δ := by
+      have hmul : Δ * (Q / Δ) + Δ = (Q / Δ + 1) * Δ := by
+        rw [Int.add_mul, Int.one_mul, Int.mul_comm]
+      omega
+    rw [hQ1, Int.mul_ediv_cancel _ hΔ_ne]
+  have hkQ_expand : k * Q = k * (Q / Δ) * Δ + k * Δ - k := by
+    calc
+      k * Q = k * (Δ * (Q / Δ) + (Δ - 1)) := by rw [← hQ_decomp]
+      _ = k * (Δ * (Q / Δ)) + k * (Δ - 1) := Int.mul_add _ _ _
+      _ = k * (Q / Δ) * Δ + (k * Δ - k * 1) := by
+            rw [Int.mul_comm Δ (Q / Δ), Int.mul_assoc, Int.mul_sub]
+      _ = k * (Q / Δ) * Δ + k * Δ - k := by omega
+  have hzero_expand : Δ * m + 0 + k * Q + Δ / 2 = (Δ / 2 - k) + (m + k * (Q / Δ) + k) * Δ := by
+    have h3 : (m + k * (Q / Δ) + k) * Δ = Δ * m + k * (Q / Δ) * Δ + k * Δ := by
+      rw [Int.add_mul, Int.add_mul, Int.mul_comm m Δ]
+    omega
+  have hzero_rem : (Δ / 2 - k) / Δ = 0 := by
+    apply Int.ediv_eq_zero_of_lt <;> omega
+  constructor
+  · unfold roundDiv
+    rw [hzero_expand, Int.add_mul_ediv_right _ _ hΔ_ne, hzero_rem]
+    omega
+  constructor
+  · unfold roundDiv
+    rw [hzero_expand, Int.add_mul_ediv_right _ _ hΔ_ne, hzero_rem]
+    omega
+  · unfold roundDiv
+    rw [hQ1_div]
+    have hexpand : Δ * m + e + k * Q + Δ / 2 = (e - k + Δ / 2 + Δ) + (m + k * (Q / Δ + 1) - 1) * Δ := by
+      have h3 : (m + k * (Q / Δ + 1) - 1) * Δ = Δ * m + k * (Q / Δ) * Δ + k * Δ - Δ := by
+        calc
+          (m + k * (Q / Δ + 1) - 1) * Δ
+            = (m + (k * (Q / Δ) + k * 1) - 1) * Δ := by rw [Int.mul_add]
+          _ = (m + (k * (Q / Δ) + k * 1)) * Δ - 1 * Δ := Int.sub_mul _ _ _
+          _ = m * Δ + (k * (Q / Δ) + k * 1) * Δ - 1 * Δ := by rw [Int.add_mul]
+          _ = m * Δ + (k * (Q / Δ) * Δ + k * 1 * Δ) - 1 * Δ := by rw [Int.add_mul]
+          _ = Δ * m + k * (Q / Δ) * Δ + k * Δ - Δ := by
+                rw [Int.mul_comm m Δ, Int.mul_one, Int.one_mul]
+                omega
+      omega
+    rw [hexpand, Int.add_mul_ediv_right _ _ hΔ_ne]
+    have hrem : (e - k + Δ / 2 + Δ) / Δ = 0 := by
+      apply Int.ediv_eq_zero_of_lt <;> omega
+    omega
+
+private theorem qStream58_int_pow2_props :
+    ∀ d : Fin 29, 1 ≤ d.val →
+      (2 : Int) ≤ (2 : Int) ^ d.val ∧
+      ((2 : Int) ^ d.val) % 2 = 0 ∧
+      ((Int.ofNat qStream58 - 1) / ((2 : Int) ^ d.val)) * ((2 : Int) ^ d.val) + 1 = Int.ofNat qStream58 := by
+  decide
+
+private theorem qStream58_int_quot_dvd_ring :
+    ∀ d r : Fin 29, d.val + r.val ≤ 28 →
+      (((Int.ofNat qStream58 - 1) / ((2 : Int) ^ d.val)) / ((2 : Int) ^ r.val)) * ((2 : Int) ^ r.val)
+      = (Int.ofNat qStream58 - 1) / ((2 : Int) ^ d.val) := by
+  decide
+
+/-- **Positive Theorem (`delta_aligned_rQ_eq_one_exact_split_decrypt`):**
+    For `Q = qStream58 = 2^58 - 9 * 2^28 + 1` and `Δ = 2^d` (`1 ≤ d ≤ 28`), wrapping partial decryptions
+    by `k · Q` shifts `⌊· / Δ⌉` by the exact integer multiple `k · (Q - 1) / Δ` whenever `-Δ / 2 ≤ e + k < Δ / 2`. -/
+theorem delta_aligned_rQ_eq_one_exact_split_decrypt
+    (d : Fin 29) (hd : 1 ≤ d.val)
+    (m e k : Int)
+    (he_lo : -(((2 : Int) ^ d.val) / 2) ≤ e + k)
+    (he_hi : e + k < ((2 : Int) ^ d.val) / 2) :
+    let Δ : Int := (2 : Int) ^ d.val
+    let Q : Int := Int.ofNat qStream58
+    roundDiv Δ (Δ * m + e + k * Q) = m + k * ((Q - 1) / Δ) := by
+  intro Δ Q
+  rcases qStream58_int_pow2_props d hd with ⟨_hΔ_pos, _hΔ_even, hQ_eq⟩
+  have hΔ_ne : Δ ≠ 0 := by dsimp [Δ]; omega
+  have hQ_decomp : Q = ((Q - 1) / Δ) * Δ + 1 := hQ_eq.symm
+  unfold roundDiv
+  have hexpand : Δ * m + e + k * Q + Δ / 2 = (e + k + Δ / 2) + (m + k * ((Q - 1) / Δ)) * Δ := by
+    have hkQ : k * Q = k * (((Q - 1) / Δ) * Δ + 1) := congrArg (k * ·) hQ_decomp
+    have hkQ2 : k * (((Q - 1) / Δ) * Δ + 1) = k * ((Q - 1) / Δ) * Δ + k := by
+      rw [Int.mul_add, Int.mul_one, Int.mul_assoc]
+    have hmul : (m + k * ((Q - 1) / Δ)) * Δ = Δ * m + k * ((Q - 1) / Δ) * Δ := by
+      rw [Int.add_mul, Int.mul_comm m Δ]
+    omega
+  rw [hexpand, Int.add_mul_ediv_right _ _ hΔ_ne]
+  have hrem : (e + k + Δ / 2) / Δ = 0 := by
+    apply Int.ediv_eq_zero_of_lt
+    · dsimp [Δ] at *; omega
+    · dsimp [Δ] at *; omega
+  omega
+
+/-- Ring-modulus corollary: when `d + r ≤ 28`, `(qStream58 - 1) / 2^d` is an exact multiple of `2^r`. -/
+theorem delta_aligned_wrap_vanishes_mod_ring
+    (d r : Fin 29) (hd : 1 ≤ d.val) (hdr : d.val + r.val ≤ 28)
+    (m e k : Int)
+    (he_lo : -(((2 : Int) ^ d.val) / 2) ≤ e + k)
+    (he_hi : e + k < ((2 : Int) ^ d.val) / 2) :
+    (roundDiv ((2 : Int) ^ d.val) (((2 : Int) ^ d.val) * m + e + k * Int.ofNat qStream58)) % ((2 : Int) ^ r.val)
+    = m % ((2 : Int) ^ r.val) := by
+  rw [delta_aligned_rQ_eq_one_exact_split_decrypt d hd m e k he_lo he_hi]
+  have hquot := (qStream58_int_quot_dvd_ring d r hdr).symm
+  rw [hquot, ← Int.mul_assoc, Int.add_mul_emod_self_right]
+
+/-- Arbitrary `m`-party Shamir Lagrange / additive modular combination
+    `u = (∑_{i=0}^{m-1} λ_i · u_i) mod qStream58 ∈ [0, qStream58)`. -/
+def lagrangeModCombine (m : Nat) (lam u_share : Fin m → Int) : Int :=
+  (rangeSum m (fun i => if hi : i < m then lam ⟨i, hi⟩ * u_share ⟨i, hi⟩ else 0)) % Int.ofNat qStream58
+
+/-- Canonical modular decryption phase `(b_star - u) mod qStream58 ∈ [0, qStream58)`. -/
+def streamPhaseModQ (b_star u : Int) : Int :=
+  (b_star - u) % Int.ofNat qStream58
+
+private theorem qStream58_int_scale_ring_bounds :
+    ∀ d r : Fin 29, 1 ≤ d.val → d.val + r.val ≤ 28 →
+      (2 : Int) ≤ (2 : Int) ^ d.val ∧
+      (1 : Int) ≤ (2 : Int) ^ r.val ∧
+      ((2 : Int) ^ d.val) * ((2 : Int) ^ r.val) ≤ (2 : Int) ^ 28 ∧
+      (2 : Int) ^ 28 < Int.ofNat qStream58 := by
+  decide
+
+/-- **End-to-End `m`-Party Shamir/Additive Modular Wrap & Exact Split-Decrypt Theorem
+    (`m_share_lagrange_wrap_le_one_exact_decrypt`):**
+    Derives `k ∈ {0, 1}` modular wrap unconditionally from `m_pt ∈ [0, 2^r)` (`d + r ≤ 28`) and
+    `|e| < Δ / 2 - 1` with **zero** wrap-count hypotheses, proving `(roundDiv Δ phase) % 2^r = m_pt`! -/
+theorem m_share_lagrange_wrap_le_one_exact_decrypt
+    (d r : Fin 29) (hd : 1 ≤ d.val) (hdr : d.val + r.val ≤ 28)
+    (numParties : Nat) (lam u_share : Fin numParties → Int)
+    (b_star m_pt e : Int)
+    (hm_pt : 0 ≤ m_pt ∧ m_pt < (2 : Int) ^ r.val)
+    (hcipher :
+      b_star % Int.ofNat qStream58 =
+        (rangeSum numParties (fun i => if hi : i < numParties then lam ⟨i, hi⟩ * u_share ⟨i, hi⟩ else 0) +
+         ((2 : Int) ^ d.val) * m_pt + e) % Int.ofNat qStream58)
+    (he_abs : Int.ofNat e.natAbs < ((2 : Int) ^ d.val) / 2 - 1) :
+    let Q := Int.ofNat qStream58
+    let Δ := (2 : Int) ^ d.val
+    let M_ring := (2 : Int) ^ r.val
+    let u := lagrangeModCombine numParties lam u_share
+    let phase := streamPhaseModQ b_star u
+    0 ≤ u ∧ u < Q ∧
+    0 ≤ phase ∧ phase < Q ∧
+    ∃ k : Int,
+      (k = 0 ∨ k = 1) ∧
+      phase = Δ * m_pt + e + k * Q ∧
+      (roundDiv Δ phase) % M_ring = m_pt % M_ring ∧
+      (roundDiv Δ phase) % M_ring = m_pt := by
+  intro Q Δ M_ring u phase
+  have hQ_pos : 0 < Q := by dsimp [Q]; decide
+  rcases qStream58_int_scale_ring_bounds d r hd hdr with ⟨_hΔ_ge2, _hM_ge1, hProd_le, h28_lt_Q⟩
+  have hu_lo : 0 ≤ u := Int.emod_nonneg _ (by omega)
+  have hu_hi : u < Q := Int.emod_lt_of_pos _ hQ_pos
+  have hph_lo : 0 ≤ phase := Int.emod_nonneg _ (by omega)
+  have hph_hi : phase < Q := Int.emod_lt_of_pos _ hQ_pos
+  let S := rangeSum numParties (fun i => if hi : i < numParties then lam ⟨i, hi⟩ * u_share ⟨i, hi⟩ else 0)
+  let v := Δ * m_pt + e
+  have hphase_eq_vmod : phase = v % Q := by
+    dsimp only [phase, streamPhaseModQ, u, lagrangeModCombine, S, v, Q, Δ]
+    rw [Int.sub_emod b_star (S % Int.ofNat qStream58) (Int.ofNat qStream58),
+        Int.emod_emod_of_dvd S (Int.dvd_refl (Int.ofNat qStream58)),
+        hcipher]
+    have hsum_split : S + (((2 : Int) ^ d.val) * m_pt + e) = S + ((2 : Int) ^ d.val) * m_pt + e := by omega
+    rw [← hsum_split, ← Int.sub_emod (S + (((2 : Int) ^ d.val) * m_pt + e)) S (Int.ofNat qStream58)]
+    have hcancel : S + (((2 : Int) ^ d.val) * m_pt + e) - S = ((2 : Int) ^ d.val) * m_pt + e := by omega
+    rw [hcancel]
+  have hm_le : m_pt ≤ M_ring - 1 := by dsimp [M_ring]; omega
+  have hΔm_lo : 0 ≤ Δ * m_pt := Int.mul_nonneg (by dsimp [Δ] at *; omega) hm_pt.1
+  have hΔm_hi : Δ * m_pt ≤ Δ * M_ring - Δ := by
+    have hmul : Δ * m_pt ≤ Δ * (M_ring - 1) :=
+      Int.mul_le_mul_of_nonneg_left hm_le (by dsimp [Δ] at *; omega)
+    have hsub : Δ * (M_ring - 1) = Δ * M_ring - Δ := by rw [Int.mul_sub, Int.mul_one]
+    omega
+  have hv_lo : -Q < v := by dsimp [v, Δ, M_ring, Q] at *; omega
+  have hv_hi : v < Q := by dsimp [v, Δ, M_ring, Q] at *; omega
+  have hm_mod : m_pt % M_ring = m_pt := Int.emod_eq_of_lt hm_pt.1 hm_pt.2
+  refine ⟨hu_lo, hu_hi, hph_lo, hph_hi, ?_⟩
+  by_cases hv_nonneg : 0 ≤ v
+  · refine ⟨0, Or.inl rfl, ?_, ?_, ?_⟩
+    · have hv_mod : v % Q = v := Int.emod_eq_of_lt hv_nonneg hv_hi
+      rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+    · have hv_mod : v % Q = v := Int.emod_eq_of_lt hv_nonneg hv_hi
+      have hph0 : phase = Δ * m_pt + e + 0 * Q := by rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+      rw [hph0]
+      exact delta_aligned_wrap_vanishes_mod_ring d r hd hdr m_pt e 0
+        (by dsimp [Δ] at *; omega) (by dsimp [Δ] at *; omega)
+    · have hv_mod : v % Q = v := Int.emod_eq_of_lt hv_nonneg hv_hi
+      have hph0 : phase = Δ * m_pt + e + 0 * Q := by rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+      rw [hph0, delta_aligned_wrap_vanishes_mod_ring d r hd hdr m_pt e 0
+        (by dsimp [Δ] at *; omega) (by dsimp [Δ] at *; omega), hm_mod]
+  · refine ⟨1, Or.inr rfl, ?_, ?_, ?_⟩
+    · have hvQ_lo : 0 ≤ v + Q := by omega
+      have hvQ_hi : v + Q < Q := by omega
+      have hv_mod : v % Q = v + Q := by
+        rw [← Int.add_emod_right v Q]; exact Int.emod_eq_of_lt hvQ_lo hvQ_hi
+      rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+    · have hvQ_lo : 0 ≤ v + Q := by omega
+      have hvQ_hi : v + Q < Q := by omega
+      have hv_mod : v % Q = v + Q := by
+        rw [← Int.add_emod_right v Q]; exact Int.emod_eq_of_lt hvQ_lo hvQ_hi
+      have hph1 : phase = Δ * m_pt + e + 1 * Q := by rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+      rw [hph1]
+      exact delta_aligned_wrap_vanishes_mod_ring d r hd hdr m_pt e 1
+        (by dsimp [Δ] at *; omega) (by dsimp [Δ] at *; omega)
+    · have hvQ_lo : 0 ≤ v + Q := by omega
+      have hvQ_hi : v + Q < Q := by omega
+      have hv_mod : v % Q = v + Q := by
+        rw [← Int.add_emod_right v Q]; exact Int.emod_eq_of_lt hvQ_lo hvQ_hi
+      have hph1 : phase = Δ * m_pt + e + 1 * Q := by rw [hphase_eq_vmod, hv_mod]; dsimp [v]; omega
+      rw [hph1, delta_aligned_wrap_vanishes_mod_ring d r hd hdr m_pt e 1
+        (by dsimp [Δ] at *; omega) (by dsimp [Δ] at *; omega), hm_mod]
+
+/-- Concrete non-vacuity witness on `Everyday80` (`d = 20, r = 8`) with a `5`-party Lagrange sum `> 3 * qStream58`
+    and negative RLWE noise `e = -100` where the `k = 1` wrap branch actively fires yet recovers `m_pt = 0`! -/
+theorem m_share_lagrange_wrap_everyday80_witness :
+    let d : Fin 29 := ⟨20, by decide⟩
+    let r : Fin 29 := ⟨8, by decide⟩
+    let lam : Fin 5 → Int := fun i => Int.ofNat (i.val + 2)
+    let u_sh : Fin 5 → Int := fun _ => Int.ofNat (qStream58 - 7)
+    let S := rangeSum 5 (fun i => if hi : i < 5 then lam ⟨i, hi⟩ * u_sh ⟨i, hi⟩ else 0)
+    let m_pt : Int := 0
+    let e : Int := -100
+    let b_star : Int := (S + ((2 : Int) ^ d.val) * m_pt + e) % Int.ofNat qStream58
+    let u := lagrangeModCombine 5 lam u_sh
+    let phase := streamPhaseModQ b_star u
+    3 * Int.ofNat qStream58 < S ∧
+    phase = e + 1 * Int.ofNat qStream58 ∧
+    (roundDiv ((2 : Int) ^ d.val) phase) % ((2 : Int) ^ r.val) = m_pt := by
+  decide
+
 end Hfhss.StreamReinsPire
+
+#assert_std_axioms
+  Hfhss.StreamReinsPire.scan_extract0
+  Hfhss.StreamReinsPire.hint_extract0
+  Hfhss.StreamReinsPire.lwe_phase_eq_hint
+  Hfhss.StreamReinsPire.scan_phase
+  Hfhss.StreamReinsPire.mulNegacyclic_basis_sum
+  Hfhss.StreamReinsPire.ks_exact
+  Hfhss.StreamReinsPire.step_phase
+  Hfhss.StreamReinsPire.chain_phase
+  Hfhss.StreamReinsPire.zc_closed
+  Hfhss.StreamReinsPire.minus_key_relation
+  Hfhss.StreamReinsPire.two_mask_phase
+  Hfhss.StreamReinsPire.two_mask_decrypt
+  Hfhss.StreamReinsPire.decode_exact
+  Hfhss.StreamReinsPire.center_of_small
+  Hfhss.StreamReinsPire.no_wrap
+  Hfhss.StreamReinsPire.decode_phase
+  Hfhss.StreamReinsPire.ev80_budget
+  Hfhss.StreamReinsPire.std128_budget
+  Hfhss.StreamReinsPire.ev80_58b_budget
+  Hfhss.StreamReinsPire.std128_58b_budget
+  Hfhss.StreamReinsPire.ev80_58b_decode_exact
+  Hfhss.StreamReinsPire.std128_58b_decode_exact
+  Hfhss.StreamReinsPire.reject_reads_zero
+  Hfhss.StreamReinsPire.verdict_secret_independent
+  Hfhss.StreamReinsPire.leaky_verdict_distinguishes
+  Hfhss.StreamReinsPire.probe_adjoint
+  Hfhss.StreamReinsPire.probe_unique
+  Hfhss.StreamReinsPire.scan_probe_adjoint
+  Hfhss.StreamReinsPire.direct_complete
+  Hfhss.StreamReinsPire.direct_sound
+  Hfhss.StreamReinsPire.wrap_pair_residue
+  Hfhss.StreamReinsPire.qStream58_prime
+  Hfhss.StreamReinsPire.qStream58_dvd_one_or_self
+  Hfhss.StreamReinsPire.qStream58_mod_two_pow
+  Hfhss.StreamReinsPire.ev80_budget_58
+  Hfhss.StreamReinsPire.std128_budget_58
+  Hfhss.StreamReinsPire.galoisOddMap_bijective
+  Hfhss.StreamReinsPire.slotOrbit_bijective
+  Hfhss.StreamReinsPire.horner_ntt_slot_operator
+  Hfhss.StreamReinsPire.EpochToeplitzRlweEquiv
+  Hfhss.StreamReinsPire.block_negacyclic_toeplitz_cancels_secret
+  Hfhss.StreamReinsPire.distinctA_blocks_rotation_cancellation
+  Hfhss.StreamReinsPire.PreDecryptSketchBlocksReactionOracle
+  Hfhss.StreamReinsPire.ShiftEquivariantCourtHint
+  Hfhss.StreamReinsPire.dispute58_chunk16_shift_exact
+  Hfhss.StreamReinsPire.unaligned_modulus_flips_wrapped_decrypt
+  Hfhss.StreamReinsPire.delta_aligned_rQ_eq_one_exact_split_decrypt
+  Hfhss.StreamReinsPire.delta_aligned_wrap_vanishes_mod_ring
+  Hfhss.StreamReinsPire.m_share_lagrange_wrap_le_one_exact_decrypt
+  Hfhss.StreamReinsPire.m_share_lagrange_wrap_everyday80_witness

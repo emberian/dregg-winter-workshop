@@ -18,7 +18,7 @@ use dsig_slab::{Layout, SegId};
 
 use crate::structured::{
     LaneRef, RowBinExtLin, RowBinExtRegion, RowBinExtTerm, eq_range_sum, expand_binext_frob_weights,
-    quad_next_claim, read_quad_rounds, verify_quad_inner, write_quad_rounds,
+    read_quad_rounds, verify_quad_inner, write_quad_rounds,
 };
 use crate::transcript_tape::{geom_range_weight, pow_ext};
 
@@ -787,12 +787,6 @@ impl RingFrobGkrSpec {
 
         scale * seg_sel * acc
     }
-}
-
-/// Silence unused import if `quad_next_claim` is used only via tests/callers.
-#[allow(dead_code)]
-fn _keep_quad_next_claim() {
-    let _ = quad_next_claim;
 }
 
 #[cfg(test)]

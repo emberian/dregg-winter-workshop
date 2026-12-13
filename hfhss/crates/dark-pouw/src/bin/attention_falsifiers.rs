@@ -264,15 +264,6 @@ fn logit_bound(q_norm: &[f32], k_norm: &[f32]) -> (f64, f64) {
     (256.0 * SCALE as f64 * sig, 256.0 * SCALE as f64 * amax * bmax)
 }
 
-fn rope64(v: &mut [f32], pos: usize) {
-    for i in 0..ROPE_HALF {
-        let ang = (pos as f32) / (10_000_000.0_f64.powf((2 * i) as f64 / 64.0) as f32);
-        let (c, s, x0, x1) = (ang.cos(), ang.sin(), v[i], v[i + ROPE_HALF]);
-        v[i] = x0 * c - x1 * s;
-        v[i + ROPE_HALF] = x1 * c + x0 * s;
-    }
-}
-
 struct Model {
     layers: Vec<ClearLayer>,
     embed: Vec<f32>,
@@ -293,13 +284,13 @@ fn attn_mixer(layer: &ClearLayer, hidden: &[f32], shift: Option<&Shift>, stats: 
         let mut q = vec![0.0f32; HQ * HD];
         for h in 0..HQ {
             let mut qn = rmsnorm_zero_centred(&qgr[h * 2 * HD..h * 2 * HD + HD], q_norm, HD);
-            rope64(&mut qn, t);
+            bonsai_model::trunk::apply_partial_rope_f32(&mut qn, 1, HD, 2 * ROPE_HALF, 10_000_000.0, t, 1);
             q[h * HD..(h + 1) * HD].copy_from_slice(&qn);
         }
         let mut k = vec![0.0f32; HK * HD];
         for kh in 0..HK {
             let mut kn = rmsnorm_zero_centred(&kr[t * HK * HD + kh * HD..t * HK * HD + (kh + 1) * HD], k_norm, HD);
-            rope64(&mut kn, t);
+            bonsai_model::trunk::apply_partial_rope_f32(&mut kn, 1, HD, 2 * ROPE_HALF, 10_000_000.0, t, 1);
             k[kh * HD..(kh + 1) * HD].copy_from_slice(&kn);
         }
         (q, k)
@@ -374,13 +365,7 @@ fn attn_mixer(layer: &ClearLayer, hidden: &[f32], shift: Option<&Shift>, stats: 
 }
 
 fn mlp(layer: &ClearLayer, h1: &[f32]) -> Vec<f32> {
-    let n = h1.len() / D;
-    let (post_ln_w, gate_w, up_w, down_w) = layer.mlp_weights();
-    let x2 = rmsnorm_zero_centred(h1, post_ln_w, D);
-    let g = proj(&x2, n, gate_w, QWEN35_D_FF, D);
-    let u = proj(&x2, n, up_w, QWEN35_D_FF, D);
-    let act: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| silu(a) * b).collect();
-    let y = proj(&act, n, down_w, D, QWEN35_D_FF);
+    let y = layer.forward_swiglu_clear(h1);
     h1.iter().zip(&y).map(|(a, b)| a + b).collect()
 }
 

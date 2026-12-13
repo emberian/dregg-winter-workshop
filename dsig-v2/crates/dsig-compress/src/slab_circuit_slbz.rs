@@ -2,24 +2,22 @@
 //! `OuterLab`) prover and verifier for arbitrary Lean-emitted `SLBC` v1/v2 circuits
 //! ([`LoadedSlabCircuit`]).
 //!
-//! Connects the single-source [`LoadedSlabCircuit`] lowering in `dsig-slab` (including v2
-//! `UniformWordBlock` sublinear verifier weights, `IntMulZkCo`, shared-address tuple-batched
-//! `SelfShoutZkCo`, and `WiringZk`) directly to [`ZkSlabLaBinius71Prover`] /
-//! [`ZkSlabLaBinius71Verifier`], replacing the `ZK-Ligero` or `CosetBaseFold` polynomial
-//! commitment opening with one `SLBZ` v2 proof verified over pure 61-bit `Ring71` integer
-//! arithmetic.
+//! Connects the single-source [`LoadedSlabCircuit`] lowering in `dsig-slab` (`WordAndCo`,
+//! `IntMulCo`, tuple-batched `SelfShoutCo`, and `Wiring` via `run_hidden`, zero `b = 1` blinding
+//! half) directly to [`ZkSlabLaBinius71Prover`] / [`ZkSlabLaBinius71Verifier`].
 
 use dsig_binfield::BinTranscript;
 use dsig_field::rng::XofRng;
 use dsig_lattice_pcs::ring71::SecurityTier;
-use dsig_slab::intmul::{IntMulError, IntMulZkProof};
-use dsig_slab::self_shout::{SelfShoutError, SelfShoutZkProof};
+use dsig_slab::hidden::HiddenProof;
+use dsig_slab::intmul::{IntMulError, IntMulProof};
+use dsig_slab::self_shout::{SelfShoutError, SelfShoutProof};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError, decode_coprocessor_proofs,
     encode_coprocessor_proofs,
 };
-use dsig_slab::wiring::{WiringError, WiringZk, WiringZkProof};
-use dsig_slab::word_ops::{WordAndZkProof, WordOpsError};
+use dsig_slab::wiring::{WiringError, WiringProof};
+use dsig_slab::word_ops::{WordAndProof, WordOpsError};
 
 use crate::labinius71::{
     LaBinius71Error, SlabLaBinius71ZkParams, SlabLaBinius71ZkProof, ZkSlabLaBinius71Error,
@@ -62,8 +60,6 @@ fn map_slab_err<E>(
         ZkSlabLaBinius71Error::TableSize => ZkSlabLaBinius71Error::TableSize,
         ZkSlabLaBinius71Error::ClaimShape => ZkSlabLaBinius71Error::ClaimShape,
         ZkSlabLaBinius71Error::Commitment => ZkSlabLaBinius71Error::Commitment,
-        ZkSlabLaBinius71Error::BlindingReused => ZkSlabLaBinius71Error::BlindingReused,
-        ZkSlabLaBinius71Error::Blinding => ZkSlabLaBinius71Error::Blinding,
         ZkSlabLaBinius71Error::Masks => ZkSlabLaBinius71Error::Masks,
         ZkSlabLaBinius71Error::Slbz(x) => ZkSlabLaBinius71Error::Slbz(x),
     })
@@ -88,16 +84,32 @@ impl SlabCircuitSlbzBytes {
     }
 }
 
+fn hidden_word_bytes(p: &HiddenProof<WordAndProof>) -> usize {
+    p.inner().byte_len() + p.added_bytes()
+}
+
+fn hidden_mul_bytes(p: &HiddenProof<IntMulProof>) -> usize {
+    p.inner().byte_len() + p.added_bytes()
+}
+
+fn hidden_shout_bytes(p: &HiddenProof<SelfShoutProof>) -> usize {
+    p.inner().byte_len() + p.added_bytes()
+}
+
+fn hidden_wiring_bytes(p: &HiddenProof<WiringProof>) -> usize {
+    p.inner().byte_len() + p.added_bytes()
+}
+
 /// End-to-end zero-knowledge proof that some private witness satisfies a [`LoadedSlabCircuit`]
-/// for a public `pub_io` and `context`, with the bit-table and coprocessor `MaskBank` discharged
+/// for a public `pub_io` and `context`, with the bit-table and coprocessor pad bank discharged
 /// by a single `SLBZ` v2 (`Ring243` + `Ring71` `LNP-Lite` + `OuterLab`) proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabCircuitSlbzProof {
     pub tier: SecurityTier,
-    pub and_proof: WordAndZkProof,
-    pub mul_proof: Option<IntMulZkProof>,
-    pub shout_proofs: Vec<SelfShoutZkProof>,
-    pub wiring_proof: WiringZkProof,
+    pub and_proof: HiddenProof<WordAndProof>,
+    pub mul_proof: Option<HiddenProof<IntMulProof>>,
+    pub shout_proofs: Vec<HiddenProof<SelfShoutProof>>,
+    pub wiring_proof: HiddenProof<WiringProof>,
     pub opening: SlabLaBinius71ZkProof,
 }
 
@@ -107,22 +119,21 @@ impl SlabCircuitSlbzProof {
         let opening_bytes = self.opening.bytes(params).total();
         let wire_total = self.to_bytes(params).len();
         SlabCircuitSlbzBytes {
-            and_proof: self.and_proof.byte_len(),
-            mul_proof: self.mul_proof.as_ref().map_or(0, IntMulZkProof::byte_len),
-            shout_proofs: self.shout_proofs.iter().map(SelfShoutZkProof::byte_len).sum(),
-            wiring_proof: self.wiring_proof.byte_len(),
+            and_proof: hidden_word_bytes(&self.and_proof),
+            mul_proof: self.mul_proof.as_ref().map_or(0, hidden_mul_bytes),
+            shout_proofs: self.shout_proofs.iter().map(hidden_shout_bytes).sum(),
+            wiring_proof: hidden_wiring_bytes(&self.wiring_proof),
             slbz_opening: opening_bytes,
             wire_total,
         }
     }
 
-    /// Logical proof size in bytes (matching `SlabCircuitProof::byte_len` accounting: coprocessor
-    /// proofs plus the canonical `SLBZ` v2 opening bytes).
+    /// Logical proof size in bytes (coprocessor proofs plus the canonical `SLBZ` v2 opening bytes).
     pub fn byte_len(&self, params: &SlabLaBinius71ZkParams) -> usize {
-        self.and_proof.byte_len()
-            + self.mul_proof.as_ref().map_or(0, IntMulZkProof::byte_len)
-            + self.shout_proofs.iter().map(SelfShoutZkProof::byte_len).sum::<usize>()
-            + self.wiring_proof.byte_len()
+        hidden_word_bytes(&self.and_proof)
+            + self.mul_proof.as_ref().map_or(0, hidden_mul_bytes)
+            + self.shout_proofs.iter().map(hidden_shout_bytes).sum::<usize>()
+            + hidden_wiring_bytes(&self.wiring_proof)
             + self.opening.bytes(params).total()
     }
 
@@ -172,17 +183,13 @@ pub fn slab_circuit_slbz_params(
     tier: SecurityTier,
 ) -> Result<SlabLaBinius71ZkParams, SlabCircuitSlbzError> {
     let plan = circuit.build_plan(pub_io)?;
-    let cop_bits = slbz_cop_bits_len(&plan.layout, &plan.shapes());
+    let cop_bits = slbz_cop_bits_len(&plan.hidden_shapes());
     SlabLaBinius71ZkParams::with_tier_and_cop_bits(plan.layout.bit_vars(), cop_bits, tier)
         .ok_or(SlabCircuitSlbzError::Slab(ZkSlabLaBinius71Error::Slbz(LaBinius71Error::Shape)))
 }
 
 /// Prove `SlabCircuit.Sat pub_io witness` for any Lean-emitted `SLBC` v1/v2 circuit in end-to-end
 /// zero knowledge under `SLBZ` v2 (`Ring243` Tier-0 + `Ring71` `LNP-Lite` + `OuterLab`).
-///
-/// Refuses an unsatisfying witness before proving. Automatically re-commits with fresh randomness
-/// if the uniform-box parity rejection or Tier-0 row-fold norm check aborts, so callers never
-/// reuse a commitment or one-time parity mask across attempts.
 pub fn prove_slab_circuit_slbz_v2(
     circuit: &LoadedSlabCircuit,
     pub_io: &[u64],
@@ -193,7 +200,7 @@ pub fn prove_slab_circuit_slbz_v2(
 ) -> Result<SlabCircuitSlbzProof, SlabCircuitSlbzError> {
     circuit.check_witness(pub_io, witness)?;
     let plan = circuit.build_plan(pub_io)?;
-    let shapes = plan.shapes();
+    let shapes = plan.hidden_shapes();
     let statement = circuit.statement_bytes(pub_io, context);
 
     let mut last_err: Option<LaBinius71Error> = None;
@@ -212,12 +219,12 @@ pub fn prove_slab_circuit_slbz_v2(
         )
         .map_err(SlabCircuitSlbzError::Slab)?;
         let and_proof = prover
-            .run(&plan.word_co, rng, &mut t)
+            .run_hidden(&plan.word_co, rng, &mut t)
             .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::WordOps))?;
         let mul_proof = match &plan.mul_co {
             Some(mul) => Some(
                 prover
-                    .run(mul, rng, &mut t)
+                    .run_hidden(mul, rng, &mut t)
                     .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::IntMul))?,
             ),
             None => None,
@@ -226,12 +233,12 @@ pub fn prove_slab_circuit_slbz_v2(
         for co in &plan.shout_cos {
             shout_proofs.push(
                 prover
-                    .run(co, rng, &mut t)
+                    .run_hidden(co, rng, &mut t)
                     .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::Shout))?,
             );
         }
         let wiring_proof = prover
-            .run(&WiringZk(&plan.wiring), rng, &mut t)
+            .run_hidden(&plan.wiring, rng, &mut t)
             .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::Wiring))?;
         match prover.open(rng, &mut t) {
             Ok(opening) => {
@@ -244,9 +251,7 @@ pub fn prove_slab_circuit_slbz_v2(
                     opening,
                 });
             }
-            Err(ZkSlabLaBinius71Error::Slbz(
-                err @ (LaBinius71Error::ParityMaskRejected | LaBinius71Error::RowFoldRejected),
-            )) => {
+            Err(ZkSlabLaBinius71Error::Slbz(err @ LaBinius71Error::ParityMaskRejected)) => {
                 last_err = Some(err);
                 continue;
             }
@@ -274,7 +279,7 @@ pub fn verify_slab_circuit_slbz_v2(
     if proof.mul_proof.is_some() != plan.mul_co.is_some() || proof.shout_proofs.len() != plan.shout_cos.len() {
         return Err(SlabCircuitSlbzError::ProofShape);
     }
-    let shapes = plan.shapes();
+    let shapes = plan.hidden_shapes();
     let statement = circuit.statement_bytes(pub_io, context);
     let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
     t.absorb_small(SLAB_CIRCUIT_SLBZ_DOMAIN, &[tier as u8]);
@@ -288,20 +293,20 @@ pub fn verify_slab_circuit_slbz_v2(
     )
     .map_err(SlabCircuitSlbzError::Slab)?;
     verifier
-        .run(&plan.word_co, &proof.and_proof, &mut t)
+        .run_hidden(&plan.word_co, &proof.and_proof, &mut t)
         .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::WordOps))?;
     if let (Some(mul), Some(mul_proof)) = (&plan.mul_co, &proof.mul_proof) {
         verifier
-            .run(mul, mul_proof, &mut t)
+            .run_hidden(mul, mul_proof, &mut t)
             .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::IntMul))?;
     }
     for (co, shout_proof) in plan.shout_cos.iter().zip(&proof.shout_proofs) {
         verifier
-            .run(co, shout_proof, &mut t)
+            .run_hidden(co, shout_proof, &mut t)
             .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::Shout))?;
     }
     verifier
-        .run(&WiringZk(&plan.wiring), &proof.wiring_proof, &mut t)
+        .run_hidden(&plan.wiring, &proof.wiring_proof, &mut t)
         .map_err(|e| map_slab_err(e, SlabCircuitSlbzError::Wiring))?;
     verifier
         .finish(&proof.opening, &mut t)

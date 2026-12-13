@@ -19,7 +19,7 @@
     k((600, 60), <zv>, "panzk-zkvm", "semantic zkVM; Twist + PrefixRadixUmem", c-pz, w: 200pt, tag: off),
     k((810, 60), <zt>, "panzk-zktls", "TLS 1.3 record proofs", c-pz, tag: off),
     k((1000, 60), <pk>, "panzk-passkey", "ZK WebAuthn", c-pz, tag: off),
-    k((300, 190), <zs>, "dsig-zkstripe", "call-tree receipts, Libra + hiding WHIR", c-dsig, w: 220pt, tag: off),
+    k((300, 190), <ct>, "dsig-calltree", "call-tree receipts, Libra + hiding WHIR", c-dsig, w: 220pt, tag: off),
     k((560, 190), <cp>, "dsig-compress", "Akita / LaBRADOR outer wrap", c-dsig, w: 210pt),
     k((830, 190), <sp>, "dsig-sheetpan", "receipt-chain IVC, 64 receipts / step", c-dsig, w: 230pt, tag: opt),
     k((300, 320), <pi>, "dsig-piop", "Law #1: Lean descriptors → PIOP", c-dsig, w: 220pt),
@@ -52,7 +52,7 @@
 
     ..(
       (<vo>, <xo>), (<zv>, <sp>), (<zv>, <tw>), (<zv>, <cp>), (<zv>, <vo>), (<zv>, <zt>), (<zt>, <sl>), (<pk>, <sl>),
-      (<zs>, <pi>), (<cp>, <sl>), (<cp>, <lp>), (<sp>, <sl>), (<sp>, <cp>),
+      (<ct>, <pi>), (<cp>, <sl>), (<cp>, <lp>), (<sp>, <sl>), (<sp>, <cp>),
       (<pi>, <wh>), (<pi>, <lp>), (<sl>, <tw>), (<sl>, <rs>), (<sl>, <kg>), (<sl>, <bp>),
       (<wh>, <fd>), (<lp>, <fd>), (<tw>, <bf>), (<kg>, <bf>), (<rs>, <bf>), (<bp>, <bf>), (<bf>, <fd>),
     ).map(((a, b)) => edge(a, b, "-|>", stroke: (paint: c-dsig.lighten(30%), thickness: 1.1pt))),

@@ -68,8 +68,7 @@ fn put_params(out: &mut Vec<u8>, params: &SpineParams) {
     put_u32(out, params.tct_log2_capacity);
     out.push(params.zk_profile.id());
     out.push(match params.zk_pcs_mode {
-        ZkPcsMode::Ligero => 0,
-        ZkPcsMode::CosetBaseFold => 1,
+        ZkPcsMode::Uniform => 2,
     });
 }
 
@@ -91,8 +90,7 @@ fn get_params(d: &mut Dec<'_>) -> Result<SpineParams, SpinedError> {
         zk_profile: BinZkProfile::from_id(d.u8()?)
             .ok_or(SpinedError::Malformed("spine snapshot profile"))?,
         zk_pcs_mode: match d.u8()? {
-            0 => ZkPcsMode::Ligero,
-            1 => ZkPcsMode::CosetBaseFold,
+            2 => ZkPcsMode::Uniform,
             _ => return Err(SpinedError::Malformed("spine snapshot PCS mode")),
         },
     };

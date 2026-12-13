@@ -1,0 +1,104 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Vulkan 1.2 SPIR-V Fiat-Shamir TurboSHAKE256 Duplex Proof-of-Work grinder.
+//
+// Searches contiguous nonces `n = base_nonce + off` for `off in 0..pc.batch_size` in compact
+// `total_threads`-wide grid-stride chunks (`local_size_x = 64`), reading the 200-byte `base_state`
+// directly from L1/scalar cache (eliminating 50 VGPRs of register pressure / scratch spilling!)
+// and early-exiting uniformly once `best_offset <= chunk_base + wg_base_gid`.
+//
+// Because `off` strictly increases with both `chunk_base` and `wg_base_gid` and `best_offset`
+// monotonically decreases via `atomicMin`, every thread whose offset could beat `best_offset`
+// always executes, guaranteeing the EXACT canonical lowest winning `u64` nonce bit-for-bit.
+
+#include "include/keccak.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BaseState { uint64_t base_state[25]; };
+layout(std430, set = 0, binding = 1) coherent buffer OutMin { uint best_offset; };
+
+layout(push_constant) uniform Push {
+    uint base_lo;
+    uint base_hi;
+    uint mask_lo;
+    uint mask_hi;
+    uint batch_size;
+    uint nonce_word;
+    uint pad6;
+    uint pad7;
+} pc;
+
+shared uint sh_min;
+shared uint sh_stop;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0u) {
+        sh_min = 0xFFFFFFFFu;
+        sh_stop = 0u;
+    }
+    barrier();
+
+    uint64_t base_nonce = uint64_t(pc.base_lo) | (uint64_t(pc.base_hi) << 32);
+    uint64_t mask = uint64_t(pc.mask_lo) | (uint64_t(pc.mask_hi) << 32);
+
+    uint wg_base_gid = gl_WorkGroupID.x * 64u;
+    uint total_threads = gl_NumWorkGroups.x * 64u;
+    bool found = false;
+
+    for (uint chunk_base = 0u; chunk_base < pc.batch_size; chunk_base += total_threads) {
+        if (tid == 0u) {
+            uint cur = best_offset;
+            sh_stop = (cur <= chunk_base + wg_base_gid) ? 1u : 0u;
+        }
+        barrier();
+        if (sh_stop != 0u) {
+            break;
+        }
+
+        uint off = chunk_base + wg_base_gid + tid;
+        if (!found && off < pc.batch_size) {
+            uint64_t a[25];
+            [[unroll]] for (uint i = 0u; i < 25u; ++i) {
+                a[i] = base_state[i];
+            }
+            uint64_t cand = base_nonce + uint64_t(off);
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                if (i == pc.nonce_word) {
+                    a[i] ^= cand;
+                }
+            }
+            // Rounds 12..22 of Keccak-p[1600, 12] (first 11 rounds).
+            for (uint r = 12u; r < 23u; ++r) {
+                keccak_round(a, KECCAK_RC[r]);
+            }
+            // Final round (round 23): compute only output lane a[0] (exact match to keccak_round).
+            uint64_t c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
+            uint64_t c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
+            uint64_t c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
+            uint64_t c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
+            uint64_t c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
+            uint64_t d0 = c4 ^ rotl64(c1, 1u);
+            uint64_t d1 = c0 ^ rotl64(c2, 1u);
+            uint64_t d2 = c1 ^ rotl64(c3, 1u);
+            uint64_t b0 = a[0] ^ d0;
+            uint64_t b1 = rotl64(a[6] ^ d1, 44u);
+            uint64_t b2 = rotl64(a[12] ^ d2, 43u);
+            uint64_t out0 = b0 ^ ((~b1) & b2) ^ KECCAK_RC[23];
+            if ((out0 & mask) == 0ul) {
+                found = true;
+                atomicMin(sh_min, off);
+            }
+        }
+
+        barrier();
+        if (tid == 0u && sh_min != 0xFFFFFFFFu) {
+            atomicMin(best_offset, sh_min);
+        }
+        barrier();
+    }
+}

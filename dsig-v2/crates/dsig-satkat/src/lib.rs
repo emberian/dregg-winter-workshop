@@ -32,7 +32,7 @@ pub mod agg;
 pub mod certs;
 pub mod piop;
 pub mod realcrypto;
-pub mod zkstripe;
+pub mod calltree;
 
 /// The `0x1F`-domain TurboSHAKE256 of a rendered column file.
 pub const WITNESS_HASH_DOMAIN: u8 = 0x1F;
@@ -197,7 +197,7 @@ pub struct Entry {
 }
 
 pub fn registry() -> Vec<Entry> {
-    [piop::entries(), certs::entries(), realcrypto::entries(), agg::entries(), zkstripe::entries()].into_iter().flatten().collect()
+    [piop::entries(), certs::entries(), realcrypto::entries(), agg::entries(), calltree::entries()].into_iter().flatten().collect()
 }
 
 pub fn entry(name: &str) -> Entry {

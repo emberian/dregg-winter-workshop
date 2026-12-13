@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::BinZkProfile;
 use dsig_slab::zk::ZkPcsMode;
 
 use super::*;
@@ -392,8 +392,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
         out.extend_from_slice(&self.host_id);
         out.push(self.zk_profile.id());
         out.push(match self.zk_pcs_mode {
-            ZkPcsMode::Ligero => 0,
-            ZkPcsMode::CosetBaseFold => 1,
+            ZkPcsMode::Uniform => 2,
         });
         put_u64(&mut out, self.anchor.root_era);
         put_u64(&mut out, self.anchor.now_era);
@@ -536,8 +535,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
         out.zk_profile = BinZkProfile::from_id(d.u8()?)
             .ok_or(SpinedError::Malformed("snapshot proof profile"))?;
         out.zk_pcs_mode = match d.u8()? {
-            0 => ZkPcsMode::Ligero,
-            1 => ZkPcsMode::CosetBaseFold,
+            2 => ZkPcsMode::Uniform,
             _ => return Err(SpinedError::Malformed("snapshot PCS mode")),
         };
         if out.host_id != base.host_id

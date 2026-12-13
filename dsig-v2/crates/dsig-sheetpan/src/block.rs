@@ -43,8 +43,7 @@
 //! parent step it verified ([`prove_sheetpan_block`]), and a tip is exported only from it
 //! ([`VerifiedBlockBundle::header`], [`export_sheetpan_akita_tip`]).
 
-use dsig_binfield::BinTarget;
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::keccak::{DIGEST_BYTES, Digest, digest50_framed};
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{

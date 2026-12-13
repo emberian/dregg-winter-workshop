@@ -18,6 +18,7 @@ pub mod entropy;
 pub mod field;
 pub mod ggm;
 pub mod ole;
+pub mod qasd_matrix_pcg;
 pub mod silent_pcg;
 pub mod turboshake;
 pub mod verifiable_unlearn;

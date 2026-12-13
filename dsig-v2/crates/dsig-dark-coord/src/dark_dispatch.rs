@@ -4,8 +4,8 @@
 use crate::circuit::{Bits, Circuit, Clear, Replicated, Shares, share_word};
 use crate::committee::{Channels, Physical, Role};
 use crate::dark_fba::Epoch;
-use crate::poseidon2;
 use crate::proof;
+use crate::seal;
 use crate::witness::Fill;
 use crate::tape_loader::{Pinned, PinnedWitness};
 use crate::{Digest, Error, Proof};
@@ -142,7 +142,7 @@ fn tagged<W: Bits>(tag: u64, epoch: Epoch, slot: usize, words: &[W]) -> Vec<W> {
     v
 }
 fn digest(words: &[u64]) -> Digest {
-    poseidon2::hash_u64s(words)
+    seal::hash_u64s(words)
 }
 fn check_seal_clear(msg: &[u64], expected: &Digest, bad: u64) -> u64 {
     if &digest(msg) == expected { bad } else { bad | 1 }
@@ -191,8 +191,8 @@ impl Local<'_> {
             self.m.epoch,
             self.slot as u64,
             &self.m.prices,
-            poseidon2::unpack_digest(&self.plant)?,
-            poseidon2::unpack_digest(&self.port)?,
+            seal::unpack_digest(&self.plant),
+            seal::unpack_digest(&self.port),
         ))
     }
 
@@ -216,6 +216,7 @@ impl Local<'_> {
         for &sw in &x[1..5] {
             f.limbs(sw);
         }
+        f.seal_words(&[a.mask((1 << 38) - 1), x[1], x[2], x[3], x[4]]);
         let four = C::W::public(4);
         for v in [cap, up, down] {
             f.lt(four, v, 4);
@@ -256,6 +257,15 @@ impl Local<'_> {
             }
             prev = q;
         }
+        f.seal_words(&[
+            port[0].mask(0xFFFF_FFFF),
+            port[1].mask(0xFFFF_FFFF),
+            port[2].mask(0xFFFF_FFFF),
+            port[3],
+            port[4],
+            port[5],
+            port[6],
+        ]);
         Ok(f.out)
     }
 
@@ -511,27 +521,38 @@ fn signed_fp(v: i64) -> Fp {
     if v >= 0 { Fp::new(v as u64) } else { -Fp::new(v.unsigned_abs()) }
 }
 
-/// `LocalStmt.params`: the prices `p[t][bus]` as field elements, the plant and port digest limbs,
-/// and the permuted header states of the plant seal (five body words) and the port seal (seven).
-fn local_params(epoch: Epoch, slot: u64, prices: &[[i16; B]; T], plant: [Fp; 6], port: [Fp; 6]) -> Vec<Fp> {
+/// `LocalStmt.params`: the prices `p[t][bus]` as field elements, the 13 plant and 13 port digest
+/// limbs, and the 8 `u32` header limbs of each seal (`48` parameters total).
+fn local_params(
+    epoch: Epoch,
+    slot: u64,
+    prices: &[[i16; B]; T],
+    plant: [Fp; seal::DIGEST_LIMBS],
+    port: [Fp; seal::DIGEST_LIMBS],
+) -> Vec<Fp> {
     let mut v: Vec<Fp> = prices.iter().flatten().map(|&p| signed_fp(i64::from(p))).collect();
     v.extend(plant);
     v.extend(port);
-    v.extend(poseidon2::header_state([PLANT_TAG, epoch[0], epoch[1], slot], 5));
-    v.extend(poseidon2::header_state([PORT_TAG, epoch[0], epoch[1], slot], PORT));
+    v.extend(seal::header_limbs([PLANT_TAG, epoch[0], epoch[1], slot]));
+    v.extend(seal::header_limbs([PORT_TAG, epoch[0], epoch[1], slot]));
     v
 }
 
-/// `BalanceStmt.params`: the demand per `(period, bus)`, the gap cap, each port digest's limbs,
-/// and the permuted header state of each provider's port seal.
-fn balance_params(epoch: Epoch, demand: &[[u32; B]; T], gap: i64, digests: &[[Fp; 6]]) -> Vec<Fp> {
+/// `BalanceStmt.params`: the demand per `(period, bus)`, the gap cap, each port digest's 13 limbs,
+/// and the 8 `u32` header limbs of each provider's port seal (`7 + 21 * n` parameters total).
+fn balance_params(
+    epoch: Epoch,
+    demand: &[[u32; B]; T],
+    gap: i64,
+    digests: &[[Fp; seal::DIGEST_LIMBS]],
+) -> Vec<Fp> {
     let mut v: Vec<Fp> = demand.iter().flatten().map(|&d| Fp::new(u64::from(d))).collect();
     v.push(signed_fp(gap));
     for d in digests {
         v.extend(d);
     }
     for i in 0..digests.len() {
-        v.extend(poseidon2::header_state([PORT_TAG, epoch[0], epoch[1], i as u64], PORT));
+        v.extend(seal::header_limbs([PORT_TAG, epoch[0], epoch[1], i as u64]));
     }
     v
 }
@@ -571,7 +592,7 @@ impl PinnedWitness for Balance<'_> {
     /// The parameter values (`Dsig.DarkCoord.Dispatch.BalanceStmt.params`). `None` if a digest is
     /// malformed.
     fn param_values(&self) -> Option<Vec<Fp>> {
-        let digests = self.locals.iter().map(|loc| poseidon2::unpack_digest(&loc.port)).collect::<Option<Vec<_>>>()?;
+        let digests: Vec<_> = self.locals.iter().map(|loc| seal::unpack_digest(&loc.port)).collect();
         Some(balance_params(self.m.epoch, &self.m.demand, self.gap_cap(), &digests))
     }
 
@@ -594,6 +615,18 @@ impl PinnedWitness for Balance<'_> {
             bits(&mut out, port[2], 0, 23);
             for &sw in &port[3..PORT] {
                 out.extend([sw.mask(0xFFFF_FFFF), sw.shr(32)]);
+            }
+            for w in [
+                port[0].mask(0xFFFF_FFFF),
+                port[1].mask(0xFFFF),
+                port[2].mask((1 << 23) - 1),
+                port[3],
+                port[4],
+                port[5],
+                port[6],
+            ] {
+                bits(&mut out, w, 0, 32);
+                bits(&mut out, w, 32, 32);
             }
             cost = c.add(cost, port[1].mask(0xFFFF));
             lower = c.add(lower, port[2].mask((1 << 23) - 1));
@@ -1122,20 +1155,10 @@ mod tests {
         kat_nums(s).into_iter().map(|x| Fp::from_canonical(x as u64).unwrap()).collect()
     }
     /// The Rust parameter values and the loader's instantiation are the Lean ones
-    /// (`LocalStmt.params`, `BalanceStmt.params`, `R1csSubst.instTape`) on the emitted samples, and
-    /// `poseidon2::header_state` is `headerStateNat`.
+    /// (`LocalStmt.params`, `BalanceStmt.params`, `R1csSubst.instTape`) on the emitted samples.
     #[test]
     fn parameters_and_instantiation_match_lean() {
         let kat = include_str!("../tests/kat/dark_circuits.kat.txt");
-        let mut seen = 0;
-        for l in kat.lines().filter_map(|l| l.strip_prefix("hstate ")) {
-            let f: Vec<&str> = l.split(' ').collect();
-            let h = kat_nums(f[0]).into_iter().map(|x| x as u64).collect::<Vec<_>>();
-            let state = poseidon2::header_state([h[0], h[1], h[2], h[3]], f[1].parse().unwrap());
-            assert_eq!(state.to_vec(), kat_fp(f[2]), "{l}");
-            seen += 1;
-        }
-        assert_eq!(seen, 3);
         let inst = |stem: &str| -> [u8; 32] {
             let hex = kat.lines().find_map(|l| l.strip_prefix(&format!("inst {stem} "))).unwrap();
             crate::tape_loader::parse_pin_hex(hex).unwrap()
@@ -1145,8 +1168,8 @@ mod tests {
         let e = kat_nums(f[0]);
         let p = kat_nums(f[2]);
         let prices: [[i16; B]; T] = array::from_fn(|t| array::from_fn(|b| p[2 * t + b] as i16));
-        let plant: [Fp; 6] = kat_fp(f[3]).try_into().unwrap();
-        let port: [Fp; 6] = kat_fp(f[4]).try_into().unwrap();
+        let plant: [Fp; seal::DIGEST_LIMBS] = kat_fp(f[3]).try_into().unwrap();
+        let port: [Fp; seal::DIGEST_LIMBS] = kat_fp(f[4]).try_into().unwrap();
         let vals = local_params([e[0] as u64, e[1] as u64], f[1].parse().unwrap(), &prices, plant, port);
         assert_eq!(vals, kat_fp(f[5]));
         let c = crate::tape_loader::pinned_circuit("dark-dispatch/local/v1", 1).unwrap();
@@ -1158,7 +1181,8 @@ mod tests {
         let e = kat_nums(f[0]);
         let d = kat_nums(f[1]);
         let demand: [[u32; B]; T] = array::from_fn(|t| array::from_fn(|b| d[2 * t + b] as u32));
-        let digests: Vec<[Fp; 6]> = kat_fp(f[3]).chunks(6).map(|c| c.try_into().unwrap()).collect();
+        let digests: Vec<[Fp; seal::DIGEST_LIMBS]> =
+            kat_fp(f[3]).chunks(seal::DIGEST_LIMBS).map(|c| c.try_into().unwrap()).collect();
         let vals = balance_params([e[0] as u64, e[1] as u64], &demand, f[2].parse().unwrap(), &digests);
         assert_eq!(vals, kat_fp(f[4]));
         let c = crate::tape_loader::pinned_circuit("dark-dispatch/balance/v1", 2).unwrap();

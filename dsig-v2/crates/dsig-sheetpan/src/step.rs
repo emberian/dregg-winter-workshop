@@ -5,9 +5,10 @@
 //! the chain root on the step's Keccak coprocessor, and each step re-hashes the blocks behind
 //! `prev_state` and `genesis_state` to carry the last nullifier, balance, asset and anchor era.
 
+use dsig_binfield::merkle::bin_canopy_root;
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTranscript};
-use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
+use dsig_compress::{SecurityTier, SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::GkrProof;
 use dsig_slab::self_shout::SelfShoutProof;
@@ -19,7 +20,7 @@ use crate::circuit_layout::{
     CANOPY_DEPTH, CANOPY_LEAVES, ParentProofInput, STEP_PROTOCOL_LABEL,
 };
 use crate::receipt_step::{BushelReceipt, ReceiptChainTip, ReceiptStepError, execute_receipt_batch};
-use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_BYTES, StepStmt};
+use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_WIRE_BYTES, StepStmt};
 use crate::unified::{UnifiedStepCo, UnifiedStepProof};
 
 /// Canonical 4-byte wire tag for [`SheetpanStepProof::to_bytes`].
@@ -30,8 +31,9 @@ pub const SHEETPAN_STEP_AKITA_MAGIC: [u8; 4] = *b"SSA1";
 /// Pure-Keccak (`BinPcs` + `TurboShake12`) recursive IVC proof for one flat block-wide `SpineStep`.
 ///
 /// Carries the `SlabOpening`, the 4 coprocessor proofs (`SimdWordAndCo`, `KeccakCo`, `SelfShoutCo`,
-/// `UnifiedStepCo`), and prover-side Top-`8` Merkle canopy leaves (`canopies`) for child recursive
-/// steps. External verification ([`verify_sheetpan_step`]) does not trust or consume `canopies`.
+/// `UnifiedStepCo`), and Top-`8` Merkle canopy leaves (`canopies`) for child recursive steps.
+/// [`verify_sheetpan_step`] checks both canopy vectors against the Stage 0 and Stage 1 Merkle roots
+/// so malformed canopies cannot poison height `h + 1` or malleate block digests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetpanStepProof {
     pub stmt: StepStmt,
@@ -63,7 +65,7 @@ impl SheetpanStepProof {
     /// hint slices used only by child recursive provers).
     pub fn verifier_proof_bytes(&self) -> usize {
         COUNT_BYTES
-            + STEP_STMT_BYTES
+            + STEP_STMT_WIRE_BYTES
             + 5 * COUNT_BYTES
             + self.opening.to_bytes().len()
             + self.batch.to_bytes().len()
@@ -72,11 +74,11 @@ impl SheetpanStepProof {
             + self.unified.to_bytes().len()
     }
 
-    /// Canonical binary encoding including the prover-side Merkle canopy leaves.
+    /// Canonical 8-byte-aligned binary encoding including the Merkle canopy leaves.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.tag(&SHEETPAN_STEP_MAGIC);
-        w.part(&self.stmt.to_bytes());
+        w.part(&self.stmt.to_wire_bytes());
         for part in [
             self.opening.to_bytes(),
             self.batch.to_bytes(),
@@ -98,14 +100,17 @@ impl SheetpanStepProof {
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         r.tag(&SHEETPAN_STEP_MAGIC)?;
-        let stmt = StepStmt::from_bytes(r.part(STEP_STMT_BYTES)?)?;
+        let stmt = StepStmt::from_wire_bytes(r.part(STEP_STMT_WIRE_BYTES)?)?;
         let opening = SlabOpening::from_bytes(take_part(&mut r)?)?;
         let batch = SimdWordAndProof::from_bytes(take_part(&mut r)?)?;
         let keccak = GkrProof::from_bytes(take_part(&mut r)?)?;
         let canopy = SelfShoutProof::from_bytes(take_part(&mut r)?)?;
         let unified = UnifiedStepProof::from_bytes(take_part(&mut r)?)?;
         let mut take_canopy = || {
-            let n = r.count_within(4096, BIN_DIGEST_BYTES)?;
+            let n = r.count_within(CANOPY_LEAVES, BIN_DIGEST_BYTES)?;
+            if n != CANOPY_LEAVES {
+                return None;
+            }
             r.digests(n)
         };
         let canopies = [take_canopy()?, take_canopy()?];
@@ -131,13 +136,19 @@ pub struct SheetpanAkitaTipProof {
     pub unified: UnifiedStepProof,
 }
 
+/// Canonical [`SlabAkitaParams`] for `SSA1` chain-tip proofs: enforces [`SecurityTier::Standard128`]
+/// (`128.2`-bit quantum Core-SVP) rather than silently downgrading to `Everyday80`.
+pub fn sheetpan_akita_params(vk: &StepVk) -> Option<SlabAkitaParams> {
+    SlabAkitaParams::for_layout_with_tier(&vk.layout, SecurityTier::Standard128)
+}
+
 impl SheetpanAkitaTipProof {
-    /// Canonical binary encoding: `b"SSA1" || stmt || akita || batch || keccak || canopy || unified`.
+    /// Canonical binary encoding: `b"SSA1" || stmt(136B) || akita || batch || keccak || canopy || unified`.
     pub fn to_bytes(&self, vk: &StepVk) -> Option<Vec<u8>> {
-        let akita_params = SlabAkitaParams::for_layout(&vk.layout)?;
+        let akita_params = sheetpan_akita_params(vk)?;
         let mut w = Writer::new();
         w.tag(&SHEETPAN_STEP_AKITA_MAGIC);
-        w.part(&self.stmt.to_bytes());
+        w.part(&self.stmt.to_wire_bytes());
         for part in [
             self.akita.to_bytes(&akita_params),
             self.batch.to_bytes(),
@@ -153,10 +164,10 @@ impl SheetpanAkitaTipProof {
 
     /// Decode a canonical [`SheetpanAkitaTipProof`] against `vk`.
     pub fn from_bytes(vk: &StepVk, bytes: &[u8]) -> Option<Self> {
-        let akita_params = SlabAkitaParams::for_layout(&vk.layout)?;
+        let akita_params = sheetpan_akita_params(vk)?;
         let mut r = Reader::new(bytes);
         r.tag(&SHEETPAN_STEP_AKITA_MAGIC)?;
-        let stmt = StepStmt::from_bytes(r.part(STEP_STMT_BYTES)?)?;
+        let stmt = StepStmt::from_wire_bytes(r.part(STEP_STMT_WIRE_BYTES)?)?;
         let akita = SlabAkitaProof::from_bytes(&akita_params, take_part(&mut r)?)?;
         let batch = SimdWordAndProof::from_bytes(take_part(&mut r)?)?;
         let keccak = GkrProof::from_bytes(take_part(&mut r)?)?;
@@ -306,6 +317,20 @@ pub fn verify_sheetpan_step(vk: &StepVk, proof: &SheetpanStepProof) -> Result<()
     if proof.stmt.step_vk_digest != vk.step_vk_digest {
         return Err(StepError::Verifier("step_vk_digest mismatch".into()));
     }
+    if proof.canopies[0].len() != CANOPY_LEAVES || proof.canopies[1].len() != CANOPY_LEAVES {
+        return Err(StepError::Verifier("canopy length mismatch".into()));
+    }
+    if vk.pcs_params.fold_schedule.len() != 2 || proof.opening.pcs.inner_roots.is_empty() {
+        return Err(StepError::Verifier("unexpected PCS stage count for canopy check".into()));
+    }
+    let d0 = vk.pcs_params.word_vars + vk.pcs_params.log_inv_rate - vk.pcs_params.fold_schedule[0];
+    let d1 = d0 - vk.pcs_params.fold_schedule[1];
+    if bin_canopy_root(0, d0, &proof.canopies[0]) != Some(proof.opening.commitment.root) {
+        return Err(StepError::Verifier("stage-0 canopy root mismatch".into()));
+    }
+    if bin_canopy_root(1, d1, &proof.canopies[1]) != Some(proof.opening.pcs.inner_roots[0]) {
+        return Err(StepError::Verifier("stage-1 canopy root mismatch".into()));
+    }
     let mut t = BinTranscript::new(STEP_PROTOCOL_LABEL);
     let stmt_bytes = proof.stmt.to_bytes();
 
@@ -356,8 +381,8 @@ pub fn prove_sheetpan_akita_tip(
     let (stmt, tip, parent_input) = prepare_step_inputs(vk, genesis, prev, receipts, parent)?;
     let words = synthesize_step_witness(vk, &stmt, genesis, prev, receipts, parent_input.as_ref())?;
 
-    let akita_params = SlabAkitaParams::for_layout(&vk.layout)
-        .ok_or_else(|| StepError::Prover("SlabAkitaParams unsupported for layout".into()))?;
+    let akita_params = sheetpan_akita_params(vk)
+        .ok_or_else(|| StepError::Prover("SlabAkitaParams (Standard128) unsupported for layout".into()))?;
     let mut t = BinTranscript::new(STEP_PROTOCOL_LABEL);
     let mut rng = XofRng::from_seed(seed);
     let stmt_bytes = stmt.to_bytes();
@@ -410,8 +435,8 @@ pub fn verify_sheetpan_akita_tip(
     if proof.stmt.step_vk_digest != vk.step_vk_digest {
         return Err(StepError::Verifier("step_vk_digest mismatch".into()));
     }
-    let akita_params = SlabAkitaParams::for_layout(&vk.layout)
-        .ok_or_else(|| StepError::Verifier("SlabAkitaParams unsupported for layout".into()))?;
+    let akita_params = sheetpan_akita_params(vk)
+        .ok_or_else(|| StepError::Verifier("SlabAkitaParams (Standard128) unsupported for layout".into()))?;
     let mut t = BinTranscript::new(STEP_PROTOCOL_LABEL);
     let stmt_bytes = proof.stmt.to_bytes();
 

@@ -23,17 +23,11 @@ use dsig_binfield::poly::{eq_table, fold};
 use dsig_binfield::zk_sumcheck::RoundOracle;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, GF2_64};
 use dsig_field::Field;
-use dsig_field::par;
 
-use crate::{Buffer, Device, Error, Kernel, Step, copy_bytes_to_u32s, to_u32, u32s_as_bytes, words_as_bytes};
-
-/// Zero-copy view of `[u64; 5]` limb arrays as little-endian bytes.
-#[cfg(target_endian = "little")]
-#[inline(always)]
-fn limbs5_as_bytes(limbs: &[[u64; 5]]) -> &[u8] {
-    // SAFETY: `[u64; 5]` is 40 contiguous little-endian bytes with no padding.
-    unsafe { core::slice::from_raw_parts(limbs.as_ptr().cast::<u8>(), core::mem::size_of_val(limbs)) }
-}
+use crate::{
+    Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, copy_bytes_to_u32s,
+    to_u32, u32s_as_bytes, words_as_bytes,
+};
 
 /// Chimera GPU-to-CPU handoff threshold (`1,024` `BinExt` elements = `40 KiB` per table).
 pub const CHIMERA_CPU_TAIL_ELEMS: usize = 1024;
@@ -50,6 +44,8 @@ const MODE_CHIMERA_FOLD_ONLY: u32 = 3;
 const MODE_SUMCATS_ROUND0: u32 = 0;
 const MODE_SUMCATS_FOLD_W_BIT_K: u32 = 1;
 const MODE_SUMCATS_SWITCHOVER: u32 = 2;
+
+const FLAG_SKIP_C1: u32 = 2;
 
 const MAX_ATOMIC_GROUPS: usize = 2048;
 
@@ -81,50 +77,6 @@ fn check_sg32(dev: &Device) -> Result<(), Error> {
 #[inline]
 pub fn pair_products_to_round_evals([c0, c1, c2]: [BinExt; 3]) -> Vec<BinExt> {
     vec![c0, c1, c0 + (c0 + c1 + c2).mul_node(2) + c2.mul_node(4)]
-}
-
-#[inline]
-fn pack_binext_to_limbs(xs: &[BinExt]) -> Vec<[u64; 5]> {
-    let mut out = vec![[0u64; 5]; xs.len()];
-    if xs.len() <= (1 << 14) {
-        for (dst, e) in out.iter_mut().zip(xs) {
-            *dst = e.0.map(|g| g.0);
-        }
-    } else {
-        par::for_each_chunk_mut(&mut out, 1 << 12, |off, chunk| {
-            for (k, dst) in chunk.iter_mut().enumerate() {
-                *dst = xs[off + k].0.map(|g| g.0);
-            }
-        });
-    }
-    out
-}
-
-#[inline]
-fn unpack_binext_from_bytes(bytes: &[u8]) -> Vec<BinExt> {
-    assert!(bytes.len().is_multiple_of(BIN_EXT_BYTES));
-    let n = bytes.len() / BIN_EXT_BYTES;
-    let mut out = vec![BinExt::ZERO; n];
-    if n <= (1 << 14) {
-        for (i, slot) in out.iter_mut().enumerate() {
-            let base = i * BIN_EXT_BYTES;
-            *slot = BinExt(core::array::from_fn(|c| {
-                let off = base + 8 * c;
-                GF2_64(u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()))
-            }));
-        }
-    } else {
-        par::for_each_chunk_mut(&mut out, 1 << 12, |off, chunk| {
-            for (k, slot) in chunk.iter_mut().enumerate() {
-                let base = (off + k) * BIN_EXT_BYTES;
-                *slot = BinExt(core::array::from_fn(|c| {
-                    let b = base + 8 * c;
-                    GF2_64(u64::from_le_bytes(bytes[b..b + 8].try_into().unwrap()))
-                }));
-            }
-        });
-    }
-    out
 }
 
 #[inline]
@@ -174,8 +126,6 @@ impl Device {
         let bytes = (n as u64)
             .checked_mul(BIN_EXT_BYTES as u64)
             .ok_or_else(|| Error::Shape("binext_mul_batch byte size overflow".into()))?;
-        let a_words = pack_binext_to_limbs(a);
-        let b_words = pack_binext_to_limbs(b);
         let buf_a = self.buffer(bytes)?;
         let buf_b = self.buffer(bytes)?;
         let buf_out = self.buffer(bytes)?;
@@ -183,8 +133,8 @@ impl Device {
         let groups = sg_groups(n, 65535)?;
         let push = [to_u32(n, "count")?, MODE_MUL_BATCH, 0, 0];
         let steps = [
-            Step::Upload(&buf_a, limbs5_as_bytes(&a_words)),
-            Step::Upload(&buf_b, limbs5_as_bytes(&b_words)),
+            Step::Upload(&buf_a, binexts_as_bytes(a)),
+            Step::Upload(&buf_b, binexts_as_bytes(b)),
             Step::TimerStart,
             Step::Dispatch(
                 Kernel::SlabSumcheckBitsliced,
@@ -195,7 +145,7 @@ impl Device {
             Step::TimerStop,
             Step::Download(&buf_out, 0, bytes),
         ];
-        self.run_with(&steps, |slices| unpack_binext_from_bytes(slices[0]))
+        self.run_with(&steps, |slices| copy_bytes_to_binexts(slices[0]))
     }
 
     /// Compute one round's `pair_products` `[c0, c1, c2]` over dense `BinExt` tables `(w, m)` on
@@ -211,8 +161,6 @@ impl Device {
         }
         let pairs = w.len() / 2;
         let bytes = (w.len() as u64) * (BIN_EXT_BYTES as u64);
-        let w_words = pack_binext_to_limbs(w);
-        let m_words = pack_binext_to_limbs(m);
         let buf_w = self.buffer(bytes)?;
         let buf_m = self.buffer(bytes)?;
         let dummy = self.buffer(16)?;
@@ -220,8 +168,8 @@ impl Device {
         let groups = sg_groups(pairs, MAX_ATOMIC_GROUPS)?;
         let push = [to_u32(pairs, "pairs")?, MODE_PAIR_PRODUCTS, 0, 0];
         let steps = [
-            Step::Upload(&buf_w, limbs5_as_bytes(&w_words)),
-            Step::Upload(&buf_m, limbs5_as_bytes(&m_words)),
+            Step::Upload(&buf_w, binexts_as_bytes(w)),
+            Step::Upload(&buf_m, binexts_as_bytes(m)),
             Step::Zero(&aux, 120),
             Step::TimerStart,
             Step::Dispatch(
@@ -250,8 +198,6 @@ impl Device {
         let pairs = w.len() / 2;
         let in_bytes = (w.len() as u64) * (BIN_EXT_BYTES as u64);
         let out_bytes = (pairs as u64) * (BIN_EXT_BYTES as u64);
-        let w_words = pack_binext_to_limbs(w);
-        let m_words = pack_binext_to_limbs(m);
         let mut r_u32 = [0u32; 10];
         encode_ext_u32s(r, &mut r_u32);
 
@@ -263,8 +209,8 @@ impl Device {
         let groups = sg_groups(pairs, 65535)?;
         let push = [to_u32(pairs, "pairs")?, MODE_CHIMERA_FOLD_ONLY, 0, 0];
         let steps = [
-            Step::Upload(&buf_wi, limbs5_as_bytes(&w_words)),
-            Step::Upload(&buf_mi, limbs5_as_bytes(&m_words)),
+            Step::Upload(&buf_wi, binexts_as_bytes(w)),
+            Step::Upload(&buf_mi, binexts_as_bytes(m)),
             Step::Upload(&aux, u32s_as_bytes(&r_u32)),
             Step::TimerStart,
             Step::Dispatch(
@@ -278,7 +224,7 @@ impl Device {
             Step::Download(&buf_mo, 0, out_bytes),
         ];
         self.run_with(&steps, |slices| {
-            (unpack_binext_from_bytes(slices[0]), unpack_binext_from_bytes(slices[1]))
+            (copy_bytes_to_binexts(slices[0]), copy_bytes_to_binexts(slices[1]))
         })
     }
 
@@ -311,6 +257,7 @@ enum DenseState {
         m_next: Buffer,
         aux: Buffer,
         len: usize,
+        skip_c1: bool,
         pending_c012: Option<[BinExt; 3]>,
     },
     Cpu {
@@ -343,6 +290,27 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         m: &[BinExt],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
+        Self::start_inner(dev, w, m, tail_threshold, false)
+    }
+
+    /// Start a `Chimera` session that computes `[c0, 0, c2]` only (`-33%` GPU multiplies; for
+    /// callers such as `claim_batch` that derive `c1 = claim ^ c0`).
+    pub fn start_c02_with_threshold(
+        dev: D,
+        w: &[BinExt],
+        m: &[BinExt],
+        tail_threshold: usize,
+    ) -> Result<Self, Error> {
+        Self::start_inner(dev, w, m, tail_threshold, true)
+    }
+
+    fn start_inner(
+        dev: D,
+        w: &[BinExt],
+        m: &[BinExt],
+        tail_threshold: usize,
+        skip_c1: bool,
+    ) -> Result<Self, Error> {
         check_sg32(&dev)?;
         if w.len() != m.len() || w.len() < 2 || !w.len().is_power_of_two() {
             return Err(Error::Shape(format!(
@@ -363,8 +331,6 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         let n = w.len();
         let bytes = (n as u64) * (BIN_EXT_BYTES as u64);
         let half_bytes = ((n / 2) as u64) * (BIN_EXT_BYTES as u64);
-        let w_words = pack_binext_to_limbs(w);
-        let m_words = pack_binext_to_limbs(m);
         let w_cur = dev.buffer(bytes)?;
         let m_cur = dev.buffer(bytes)?;
         let w_next = dev.buffer(half_bytes)?;
@@ -372,8 +338,8 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         let aux = dev.buffer(160)?;
         dev.run_with(
             &[
-                Step::Upload(&w_cur, limbs5_as_bytes(&w_words)),
-                Step::Upload(&m_cur, limbs5_as_bytes(&m_words)),
+                Step::Upload(&w_cur, binexts_as_bytes(w)),
+                Step::Upload(&m_cur, binexts_as_bytes(m)),
             ],
             |_| (),
         )?;
@@ -386,10 +352,87 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 m_next,
                 aux,
                 len: n,
+                skip_c1,
                 pending_c012: None,
             },
             tail_threshold: threshold,
             stats: SumcheckStats::default(),
+        })
+    }
+
+    /// Upload `(w, m)` zero-copy to VRAM AND fuse round 0's `pair_products` (`[c0, 0, c2]`,
+    /// skipping `c1` for `-33%` multiplies) into ONE Vulkan submission.
+    pub fn start_fused_round0_with_threshold(
+        dev: D,
+        w: &[BinExt],
+        m: &[BinExt],
+        tail_threshold: usize,
+    ) -> Result<Self, Error> {
+        check_sg32(&dev)?;
+        if w.len() != m.len() || w.len() < 2 || !w.len().is_power_of_two() {
+            return Err(Error::Shape(format!(
+                "GpuDenseSumcheck requires equal power-of-two lengths >= 2, got {} and {}",
+                w.len(),
+                m.len()
+            )));
+        }
+        let threshold = tail_threshold.max(2);
+        if w.len() <= threshold {
+            return Ok(Self {
+                dev,
+                state: DenseState::Cpu { w: w.to_vec(), m: m.to_vec() },
+                tail_threshold: threshold,
+                stats: SumcheckStats::default(),
+            });
+        }
+        let n = w.len();
+        let pairs = n / 2;
+        let bytes = (n as u64) * (BIN_EXT_BYTES as u64);
+        let half_bytes = (pairs as u64) * (BIN_EXT_BYTES as u64);
+        let w_cur = dev.buffer(bytes)?;
+        let m_cur = dev.buffer(bytes)?;
+        let w_next = dev.buffer(half_bytes)?;
+        let m_next = dev.buffer(half_bytes)?;
+        let aux = dev.buffer(160)?;
+        let groups = sg_groups(pairs, MAX_ATOMIC_GROUPS)?;
+        let push = [to_u32(pairs, "pairs")?, MODE_PAIR_PRODUCTS, 0, FLAG_SKIP_C1];
+        let c012 = dev.run_with(
+            &[
+                Step::Upload(&w_cur, binexts_as_bytes(w)),
+                Step::Upload(&m_cur, binexts_as_bytes(m)),
+                Step::Zero(&aux, 120),
+                Step::TimerStart,
+                Step::Dispatch(
+                    Kernel::SlabSumcheckBitsliced,
+                    vec![&w_cur, &m_cur, &w_next, &m_next, &aux],
+                    push,
+                    groups,
+                ),
+                Step::TimerStop,
+                Step::Download(&aux, 0, 120),
+            ],
+            |slices| decode_triple_bytes(slices[0]),
+        )?;
+        let stats = SumcheckStats {
+            gpu_rounds: 1,
+            cpu_rounds: 0,
+            gpu_kernel_ms: dev.last_kernel_ms().unwrap_or(0.0),
+            bytes_downloaded: 120,
+        };
+        Ok(Self {
+            dev,
+            state: DenseState::Gpu {
+                w_cur,
+                m_cur,
+                w_next,
+                m_next,
+                aux,
+                len: n,
+                skip_c1: true,
+                pending_c012: Some(c012),
+            },
+            tail_threshold: threshold,
+            stats,
         })
     }
 
@@ -414,13 +457,14 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     /// returns the cached result already computed by the previous fused `bind` dispatch.
     pub fn round_pair_products(&mut self) -> Result<[BinExt; 3], Error> {
         match &mut self.state {
-            DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len, pending_c012 } => {
+            DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len, skip_c1, pending_c012 } => {
                 if let Some(c) = *pending_c012 {
                     return Ok(c);
                 }
                 let pairs = *len / 2;
                 let groups = sg_groups(pairs, MAX_ATOMIC_GROUPS)?;
-                let push = [to_u32(pairs, "pairs")?, MODE_PAIR_PRODUCTS, 0, 0];
+                let flags = if *skip_c1 { FLAG_SKIP_C1 } else { 0 };
+                let push = [to_u32(pairs, "pairs")?, MODE_PAIR_PRODUCTS, 0, flags];
                 let steps = [
                     Step::Zero(aux, 120),
                     Step::TimerStart,
@@ -460,14 +504,15 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
     /// `<= tail_threshold`, it folds once more on GPU and downloads the tiny tail to CPU.
     pub fn bind_checked(&mut self, r: BinExt) -> Result<(), Error> {
         let handoff = match &mut self.state {
-            DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len, pending_c012 } => {
+            DenseState::Gpu { w_cur, m_cur, w_next, m_next, aux, len, skip_c1, pending_c012 } => {
                 let next_len = *len / 2;
                 if next_len > self.tail_threshold {
                     let next_pairs = next_len / 2;
                     let mut aux_in = [0u32; 40];
                     encode_ext_u32s(r, &mut aux_in[0..10]);
                     let groups = sg_groups(next_pairs, MAX_ATOMIC_GROUPS)?;
-                    let push = [to_u32(next_pairs, "next_pairs")?, MODE_CHIMERA_FOLD_AND_PAIR, 0, 0];
+                    let flags = if *skip_c1 { FLAG_SKIP_C1 } else { 0 };
+                    let push = [to_u32(next_pairs, "next_pairs")?, MODE_CHIMERA_FOLD_AND_PAIR, 0, flags];
                     let steps = [
                         Step::Upload(aux, u32s_as_bytes(&aux_in)),
                         Step::TimerStart,
@@ -509,7 +554,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                         Step::Download(m_next, 0, tail_bytes),
                     ];
                     let (w_tail, m_tail) = self.dev.run_with(&steps, |slices| {
-                        (unpack_binext_from_bytes(slices[0]), unpack_binext_from_bytes(slices[1]))
+                        (copy_bytes_to_binexts(slices[0]), copy_bytes_to_binexts(slices[1]))
                     })?;
                     self.stats.gpu_kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
                     self.stats.bytes_downloaded += 2 * tail_bytes;
@@ -644,7 +689,6 @@ impl<D: Deref<Target = Device>> GpuBitSumcheck<D> {
         let w_bytes = (n as u64) * (BIN_EXT_BYTES as u64);
         let half_w_bytes = ((n / 2) as u64) * (BIN_EXT_BYTES as u64);
         let m_bytes = (need_u64 as u64 * 8).max(16);
-        let w_words = pack_binext_to_limbs(w);
 
         let w_cur = dev.buffer(w_bytes)?;
         let w_next = dev.buffer(half_w_bytes)?;
@@ -653,7 +697,7 @@ impl<D: Deref<Target = Device>> GpuBitSumcheck<D> {
         let aux = dev.buffer(1536)?;
         dev.run_with(
             &[
-                Step::Upload(&w_cur, limbs5_as_bytes(&w_words)),
+                Step::Upload(&w_cur, binexts_as_bytes(w)),
                 Step::Upload(&m_bits_buf, words_as_bytes(m_bits)),
             ],
             |_| (),
@@ -804,7 +848,7 @@ impl<D: Deref<Target = Device>> GpuBitSumcheck<D> {
                         Step::TimerStop,
                         Step::Download(w_next, 0, tail_bytes),
                     ];
-                    let w_tail = self.dev.run_with(&steps, |slices| unpack_binext_from_bytes(slices[0]))?;
+                    let w_tail = self.dev.run_with(&steps, |slices| copy_bytes_to_binexts(slices[0]))?;
                     self.stats.gpu_kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
                     self.stats.bytes_downloaded += tail_bytes;
 
@@ -973,7 +1017,7 @@ impl<D: Deref<Target = Device>> GpuBitSumcheck<D> {
                         Step::Download(m_next, 0, tail_bytes),
                     ];
                     let (w_tail, m_tail) = self.dev.run_with(&steps, |slices| {
-                        (unpack_binext_from_bytes(slices[0]), unpack_binext_from_bytes(slices[1]))
+                        (copy_bytes_to_binexts(slices[0]), copy_bytes_to_binexts(slices[1]))
                     })?;
                     self.stats.gpu_kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
                     self.stats.bytes_downloaded += 2 * tail_bytes;

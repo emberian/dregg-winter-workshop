@@ -53,11 +53,121 @@ fn call(state: &mut State, sigma: &[u64]) {
     keccak_p12(state);
 }
 
+#[inline(always)]
+fn call_traced(state: &mut State, sigma: &[u64], is_squeeze: bool) {
+    #[cfg(feature = "std")]
+    let was_zero = ACTIVE_DUPLEX_TAP.with(|slot| slot.borrow().is_some() && *state == [0u64; 25]);
+    call(state, sigma);
+    #[cfg(feature = "std")]
+    ACTIVE_DUPLEX_TAP.with(|slot| {
+        if let Some(tap) = slot.borrow_mut().as_mut() {
+            tap.absorbed.extend_from_slice(sigma);
+            if is_squeeze {
+                tap.squeezed.push(state[..DUPLEX_RATE].try_into().unwrap());
+            }
+            tap.calls.push(DuplexCallRecord {
+                reset: was_zero,
+                is_squeeze,
+                blk_len: sigma.len(),
+                post_state: *state,
+            });
+        }
+    });
+    #[cfg(not(feature = "std"))]
+    let _ = is_squeeze;
+}
+
 /// The mask of the low `bits` bits (`bits <= 64`).
 #[inline(always)]
 fn low_mask(bits: u32) -> u64 {
     assert!(bits <= 64, "grinding above 64 bits");
     if bits == 0 { 0 } else { u64::MAX >> (64 - bits) }
+}
+
+/// Explicit hardware accelerator for [`Duplex::find_pow_nonce`] (zero silent CPU fallback when
+/// active inside [`with_pow_accelerator`]).
+#[cfg(feature = "std")]
+pub trait PowGrindAccelerator {
+    /// Return the exact smallest `u64` nonce `n` such that XORing `n` into `base[nonce_word]` and
+    /// applying `Keccak-p[1600, 12]` produces `state[0] & low_mask(bits) == 0`.
+    fn find_pow_nonce(&self, base: &State, nonce_word: usize, bits: u32) -> u64;
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static ACTIVE_POW_ACCEL: core::cell::RefCell<Option<std::rc::Rc<dyn PowGrindAccelerator>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `accel` attached as the thread-local [`PowGrindAccelerator`] for
+/// [`Duplex::find_pow_nonce`] (whenever `workers_override` is `None`).
+#[cfg(feature = "std")]
+pub fn with_pow_accelerator<R>(accel: std::rc::Rc<dyn PowGrindAccelerator>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<std::rc::Rc<dyn PowGrindAccelerator>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            ACTIVE_POW_ACCEL.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+    let prev = ACTIVE_POW_ACCEL.with(|slot| slot.borrow_mut().replace(accel));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Recorded `0x30` word-duplex permutation call for single-source in-circuit transcript replay.
+#[cfg(feature = "std")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplexCallRecord {
+    pub reset: bool,
+    pub is_squeeze: bool,
+    pub blk_len: usize,
+    pub post_state: State,
+}
+
+/// Active `0x30` word-duplex tap capturing exact absorbed words, squeezed rate blocks, and call
+/// boundaries across [`Duplex::absorb`], [`Duplex::draw`], and [`Duplex::align`].
+#[cfg(feature = "std")]
+#[derive(Clone, Debug, Default)]
+pub struct DuplexTap {
+    pub calls: std::vec::Vec<DuplexCallRecord>,
+    pub absorbed: std::vec::Vec<u64>,
+    pub squeezed: std::vec::Vec<[u64; DUPLEX_RATE]>,
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static ACTIVE_DUPLEX_TAP: core::cell::RefCell<Option<DuplexTap>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Execute `f` while recording every `0x30` word-duplex call on the current thread.
+#[cfg(feature = "std")]
+pub fn with_duplex_tap<R>(f: impl FnOnce() -> R) -> (R, DuplexTap) {
+    struct Guard(Option<DuplexTap>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            ACTIVE_DUPLEX_TAP.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+    let prev = ACTIVE_DUPLEX_TAP.with(|slot| slot.borrow_mut().replace(DuplexTap::default()));
+    let mut guard = Guard(prev);
+    let res = f();
+    let tap = ACTIVE_DUPLEX_TAP
+        .with(|slot| slot.borrow_mut().replace(guard.0.take().unwrap_or_default()))
+        .unwrap_or_default();
+    (res, tap)
+}
+
+/// Snapshot `(flushed_absorbed_words, squeeze_blocks, total_calls)` on the active thread-local [`DuplexTap`].
+#[cfg(feature = "std")]
+pub fn duplex_tap_cursor() -> (usize, usize, usize) {
+    ACTIVE_DUPLEX_TAP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or((0, 0, 0), |t| (t.absorbed.len(), t.squeezed.len(), t.calls.len()))
+    })
 }
 
 impl Duplex {
@@ -74,7 +184,7 @@ impl Duplex {
             self.len = 0;
         }
         if self.len == DUPLEX_BLOCK {
-            call(&mut self.state, &self.pending);
+            call_traced(&mut self.state, &self.pending, false);
             self.len = 0;
         }
         self.pending[self.len] = w;
@@ -85,12 +195,12 @@ impl Duplex {
     #[inline]
     pub fn draw(&mut self) -> u64 {
         if !self.squeezing {
-            call(&mut self.state, &self.pending[..self.len]);
+            call_traced(&mut self.state, &self.pending[..self.len], true);
             self.len = 0;
             self.squeezing = true;
             self.pos = 0;
         } else if self.pos == DUPLEX_RATE {
-            call(&mut self.state, &[]);
+            call_traced(&mut self.state, &[], true);
             self.pos = 0;
         }
         let w = self.state[self.pos];
@@ -105,11 +215,23 @@ impl Duplex {
     /// a draw.
     pub fn align(&mut self) {
         if !self.squeezing && self.len > 0 {
-            call(&mut self.state, &self.pending[..self.len]);
+            call_traced(&mut self.state, &self.pending[..self.len], false);
         }
         self.squeezing = false;
         self.len = 0;
         self.pos = 0;
+    }
+
+    /// Number of un-flushed absorbed words currently pending in `self`.
+    #[inline]
+    pub const fn pending_len(&self) -> usize {
+        if self.squeezing { 0 } else { self.len }
+    }
+
+    /// Current word cursor within the active 17-word squeeze block (`None` when absorbing).
+    #[inline]
+    pub const fn squeeze_pos(&self) -> Option<usize> {
+        if self.squeezing { Some(self.pos) } else { None }
     }
 
     /// Whether the duplex is absorbing with nothing pending (as after [`Self::align`]).
@@ -183,8 +305,7 @@ impl Duplex {
 
     /// The state a grinding trial permutes, with the nonce word left zero, and the nonce's word
     /// index: the pending block after `absorb(nonce)` with the nonce in its last word, padded.
-    #[cfg(feature = "std")]
-    fn pow_base(&self) -> (State, usize) {
+    pub fn pow_base(&self) -> (State, usize) {
         let mut state = self.state;
         let (pending, k): (&[u64], usize) = if self.squeezing {
             (&[], 0)
@@ -214,6 +335,11 @@ impl Duplex {
             return 0;
         }
         let (base, k) = self.pow_base();
+        if workers_override.is_none()
+            && let Some(accel) = ACTIVE_POW_ACCEL.with(|slot| slot.borrow().clone())
+        {
+            return accel.find_pow_nonce(&base, k, bits);
+        }
         let workers = workers_override.unwrap_or_else(par::threads).max(1);
         const CHUNK: u64 = 1 << 12;
         let best = AtomicU64::new(u64::MAX);

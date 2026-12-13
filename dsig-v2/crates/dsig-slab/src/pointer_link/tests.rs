@@ -889,7 +889,7 @@ mod hiding {
         let f = fixture(1);
         let r = records::rec_fixture();
         let p = parts::fixture();
-        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+        for mode in [ZkPcsMode::Uniform] {
             for (name, layout, words, co) in [
                 ("indexed", &f.layout, &f.words, &f.co),
                 ("records", &r.layout, &r.words, &r.co),
@@ -974,7 +974,7 @@ mod hiding {
             ("product wire", &|p| p.products[0] += BinExt::ONE),
             ("opened z", &|p| p.opened[0] += BinExt::ONE),
         ];
-        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+        for mode in [ZkPcsMode::Uniform] {
             for (what, tamper) in tampers {
                 let err = harness::run_tampered(&f.layout, &f.words, &f.co, mode, Cheat::default(), tamper).unwrap_err();
                 assert!(err.starts_with("finish: "), "{mode:?} {what}: {err}");

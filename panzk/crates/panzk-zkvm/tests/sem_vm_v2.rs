@@ -565,7 +565,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         .execute(0, zk_leaf_ptr, zk_path_head, 50, [1, 1, 1, 1], zk_m_arena)
         .unwrap();
     let zk_merkle = merkle_prog
-        .prove_zk(&zk_m_exec, BinZkProfile::Everyday80, [0x56; 32])
+        .prove_zk_with_fixed_seed_for_testing(&zk_m_exec, BinZkProfile::Everyday80, [0x56; 32])
         .unwrap();
     merkle_prog
         .verify_zk(&zk_m_exec.statement, BinZkProfile::Everyday80, &zk_merkle)
@@ -595,7 +595,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         "a mutated exec link proof must be rejected by verifier"
     );
 
-    // Dynamic dispatch with `IntMulZkCo` + hiding `PointerLinkCo` + hiding word rows in ZK mode!
+    // Dynamic dispatch with `IntMulCo` + hiding `PointerLinkCo` + hiding word rows in Uniform ZK mode!
     let disp_prog = build_dynamic_dispatch_book();
     let mut d_arena = Vec::new();
     alloc_arena_cons(&mut d_arena, 0, 0);
@@ -606,7 +606,8 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     let d_exec = disp_prog.execute(0, 0x9999_AAAA, l1, 50, [3, 4, 5, 6], d_arena).unwrap();
     assert_eq!(d_exec.statement.outcome, SemOutcome::Ok);
     assert_eq!(d_exec.activation_counts, vec![3, 1, 1, 0]);
-    let zk_disp = disp_prog.prove_zk(&d_exec, BinZkProfile::Everyday80, [0x58; 32]).unwrap();
+    let zk_disp = disp_prog.prove_zk_with_fixed_seed_for_testing(&d_exec, BinZkProfile::Everyday80, [0x58; 32]).unwrap();
+    assert!(matches!(zk_disp.opening, dsig_slab::zk::ZkSlabOpening::Uniform(_)));
     assert!(zk_disp.intmul.is_some());
     assert_eq!(zk_disp.trace_shape.region_lane_vars[3], None);
     disp_prog.verify_zk(&d_exec.statement, BinZkProfile::Everyday80, &zk_disp).unwrap();
@@ -827,10 +828,10 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     assert_eq!(exec_b.activation_counts, vec![1, 0, 1, 7]);
 
     let proof_a = prog
-        .prove_zk_oblivious(&exec_a, &envelope, BinZkProfile::Everyday80, [0xA1; 32])
+        .prove_zk_oblivious_with_fixed_seed_for_testing(&exec_a, &envelope, BinZkProfile::Everyday80, [0xA1; 32])
         .unwrap();
     let proof_b = prog
-        .prove_zk_oblivious(&exec_b, &envelope, BinZkProfile::Everyday80, [0xB2; 32])
+        .prove_zk_oblivious_with_fixed_seed_for_testing(&exec_b, &envelope, BinZkProfile::Everyday80, [0xB2; 32])
         .unwrap();
 
     // Both traces produce IDENTICALLY shaped proofs across every coprocessor & opening batch!
@@ -845,8 +846,8 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     assert_eq!(proof_a.exec_link.inner().byte_len(), proof_b.exec_link.inner().byte_len());
     assert_eq!(proof_a.exec_link.added_bytes(), proof_b.exec_link.added_bytes());
     assert_eq!(proof_a.exec_link.products().len(), proof_b.exec_link.products().len());
-    assert_eq!(proof_a.wiring.byte_len(), proof_b.wiring.byte_len());
-    assert_eq!(proof_a.opening.batch.byte_len(), proof_b.opening.batch.byte_len());
+    assert_eq!(proof_a.wiring.inner().byte_len(), proof_b.wiring.inner().byte_len());
+    assert_eq!(proof_a.opening.batch_byte_len(), proof_b.opening.batch_byte_len());
     let (ca, cb) = (proof_a.exec_link.inner(), proof_b.exec_link.inner());
     assert_eq!(ca.index_rounds.len(), cb.index_rounds.len());
     assert_eq!(ca.t_vals.len(), cb.t_vals.len());
@@ -882,12 +883,12 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     );
     // 2. Execution exceeding envelope capacity rejected by prover (`7 > 4`).
     assert!(
-        prog.prove_zk_oblivious(&exec_b, &wrong_env, BinZkProfile::Everyday80, [0xC3; 32])
+        prog.prove_zk_oblivious_with_fixed_seed_for_testing(&exec_b, &wrong_env, BinZkProfile::Everyday80, [0xC3; 32])
             .is_err(),
         "execution exceeding CondSClkEnvelope MUST be rejected"
     );
     // 3. Non-oblivious proof rejected by oblivious verifier (domain + shape separation).
-    let non_obliv = prog.prove_zk(&exec_a, BinZkProfile::Everyday80, [0xD4; 32]).unwrap();
+    let non_obliv = prog.prove_zk_with_fixed_seed_for_testing(&exec_a, BinZkProfile::Everyday80, [0xD4; 32]).unwrap();
     assert!(
         prog.verify_zk_oblivious(&pub_stmt_a, &envelope, BinZkProfile::Everyday80, &non_obliv)
             .is_err(),
@@ -935,10 +936,10 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
     assert_eq!(pub_stmt_short.fuel_out, fuel_limit - bucket.fuel_envelope);
 
     let proof_short = prog
-        .prove_zk_oblivious(&exec_short, &envelope, BinZkProfile::Everyday80, [0xE1; 32])
+        .prove_zk_oblivious_with_fixed_seed_for_testing(&exec_short, &envelope, BinZkProfile::Everyday80, [0xE1; 32])
         .unwrap();
     let proof_long = prog
-        .prove_zk_oblivious(&exec_long, &envelope, BinZkProfile::Everyday80, [0xE2; 32])
+        .prove_zk_oblivious_with_fixed_seed_for_testing(&exec_long, &envelope, BinZkProfile::Everyday80, [0xE2; 32])
         .unwrap();
 
     // Identical proof shapes & coprocessor silhouettes across both secret trip counts!
@@ -949,8 +950,8 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
     assert_eq!(proof_short.regions.products().len(), proof_long.regions.products().len());
     assert_eq!(proof_short.exec_link.inner().byte_len(), proof_long.exec_link.inner().byte_len());
     assert_eq!(proof_short.exec_link.added_bytes(), proof_long.exec_link.added_bytes());
-    assert_eq!(proof_short.wiring.byte_len(), proof_long.wiring.byte_len());
-    assert_eq!(proof_short.opening.batch.byte_len(), proof_long.opening.batch.byte_len());
+    assert_eq!(proof_short.wiring.inner().byte_len(), proof_long.wiring.inner().byte_len());
+    assert_eq!(proof_short.opening.batch_byte_len(), proof_long.opening.batch_byte_len());
 
     // BOTH proofs verify against the EXACT SAME quantized public statement!
     prog.verify_zk_oblivious(&pub_stmt_short, &envelope, BinZkProfile::Everyday80, &proof_short)
@@ -966,7 +967,7 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
     // Negative control 2: tighter `EnvelopeBucket` below actual fuel spent (`15 < 20`) rejected by prover.
     let tight_env = envelope.clone().with_fuel_envelope(15);
     assert!(
-        prog.prove_zk_oblivious(&exec_long, &tight_env, BinZkProfile::Everyday80, [0xE3; 32])
+        prog.prove_zk_oblivious_with_fixed_seed_for_testing(&exec_long, &tight_env, BinZkProfile::Everyday80, [0xE3; 32])
             .is_err()
     );
     // Negative control 3: mismatched `EnvelopeBucket` rejected by verifier even with re-quantized statement.
@@ -989,7 +990,7 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let steps = vec![(false, [11, 22, 33, 44]), (true, [55, 66, 77, 88])];
     let (leaf_ptr, head, _) = build_merkle_path(&mut arena, HashSpongeKind::TurboShake12, [9, 8, 7, 6], &steps);
     let exec = merkle_prog.execute(0, leaf_ptr, head, 50, [1, 1, 1, 1], arena).unwrap();
-    let proof = merkle_prog.prove_zk(&exec, BinZkProfile::Everyday80, [0x61; 32]).unwrap();
+    let proof = merkle_prog.prove_zk_with_fixed_seed_for_testing(&exec, BinZkProfile::Everyday80, [0x61; 32]).unwrap();
     assert!(proof.arena_link.is_some() && proof.hash_link.is_some());
     merkle_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &proof).unwrap();
 
@@ -998,12 +999,12 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let mut lie = exec.clone();
     let (cell, _) = lie.arena_queries[0];
     lie.arena_words[2 * cell as usize] ^= 1 << 17;
-    let err = rejected_by(merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x62; 32]).unwrap_err());
+    let err = rejected_by(merkle_prog.prove_zk_with_fixed_seed_for_testing(&lie, BinZkProfile::Everyday80, [0x62; 32]).unwrap_err());
     assert!(err.contains("arena_link") && err.contains("Masks"), "{err}");
     // A sponge instance hashing another message: the port's `(in, out)` record is not in the table.
     let mut lie = exec.clone();
     lie.hash_ops[0].0[3] ^= 1;
-    let err = rejected_by(merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x63; 32]).unwrap_err());
+    let err = rejected_by(merkle_prog.prove_zk_with_fixed_seed_for_testing(&lie, BinZkProfile::Everyday80, [0x63; 32]).unwrap_err());
     assert!(err.contains("hash_link") && err.contains("Masks"), "{err}");
     // A dropped activation: the second activation's lane run disabled (`en = 0`, its effects at
     // their disabled values). Every lane still satisfies its region; the call that reads it finds
@@ -1012,7 +1013,7 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let mut lie = exec.clone();
     let l1 = &exec.region_lane_inputs[0][1];
     lie.region_lane_inputs[0][1] = merkle_prog.regions()[0].disabled_lane_inputs(l1[1], l1[2], l1[3]).unwrap();
-    let err = rejected_by(merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x66; 32]).unwrap_err());
+    let err = rejected_by(merkle_prog.prove_zk_with_fixed_seed_for_testing(&lie, BinZkProfile::Everyday80, [0x66; 32]).unwrap_err());
     assert!(err.contains("exec_link") && err.contains("Masks"), "{err}");
 
     // Verifier-side refusal: mutating any hiding pointer link proof is rejected.
@@ -1039,8 +1040,8 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let mut log_k = big.arena_words.len().next_power_of_two().trailing_zeros() as usize;
     log_k += log_k % 2;
     let envelope = CondSClkEnvelope::new(lanes, Some(ArenaShape { log_k }), None);
-    let pa = tree_prog.prove_zk_oblivious(&small, &envelope, BinZkProfile::Everyday80, [0x64; 32]).unwrap();
-    let pb = tree_prog.prove_zk_oblivious(&big, &envelope, BinZkProfile::Everyday80, [0x65; 32]).unwrap();
+    let pa = tree_prog.prove_zk_oblivious_with_fixed_seed_for_testing(&small, &envelope, BinZkProfile::Everyday80, [0x64; 32]).unwrap();
+    let pb = tree_prog.prove_zk_oblivious_with_fixed_seed_for_testing(&big, &envelope, BinZkProfile::Everyday80, [0x65; 32]).unwrap();
     let (la, lb) = (pa.arena_link.as_ref().unwrap(), pb.arena_link.as_ref().unwrap());
     assert_eq!(la.inner().byte_len(), lb.inner().byte_len());
     assert_eq!(la.added_bytes(), lb.added_bytes());
@@ -1052,5 +1053,44 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     );
     for (x, stmt) in [(&pa, &small.statement), (&pb, &big.statement)] {
         tree_prog.verify_zk_oblivious(&envelope.quantize_statement(&tree_prog, stmt), &envelope, BinZkProfile::Everyday80, x).unwrap();
+    }
+}
+
+#[test]
+fn sem_vm_oblivious_uniform_zkpcs_hides_branch_and_tree_depth() {
+    use dsig_slab::zk::ZkPcsMode;
+
+    // Two trees of different depth inside one `CondSClkEnvelope` proved under `ZkPcsMode::Uniform`:
+    // identical proof silhouettes across every coprocessor & opening batch, both verifying cleanly
+    // against their quantized statements (and rejected under `Ligero` or wrong profile).
+    let tree_prog = build_recursive_tree_program();
+    let run = |depth: usize, seed: u64| {
+        let mut arena = Vec::new();
+        let (root, _) = build_sample_tree(&mut arena, depth, seed);
+        tree_prog.execute(0, root, 0, 1 << 20, [1, 2, 3, 4], arena).unwrap()
+    };
+    let (small, big) = (run(1, 5), run(3, 9));
+    assert_ne!(small.activation_counts, big.activation_counts);
+    let lanes: Vec<usize> = big.activation_counts.iter().map(|&n| n.max(1).next_power_of_two().trailing_zeros() as usize).collect();
+    let mut log_k = big.arena_words.len().next_power_of_two().trailing_zeros() as usize;
+    log_k += log_k % 2;
+    let envelope = CondSClkEnvelope::new(lanes, Some(ArenaShape { log_k }), None);
+    let profile = BinZkProfile::Everyday80;
+
+    let pa = tree_prog.prove_zk_oblivious_with_mode_with_fixed_seed_for_testing(&small, &envelope, profile, ZkPcsMode::Uniform, [0x91; 32]).unwrap();
+    let pb = tree_prog.prove_zk_oblivious_with_mode_with_fixed_seed_for_testing(&big, &envelope, profile, ZkPcsMode::Uniform, [0x92; 32]).unwrap();
+    assert_eq!(pa.opening.mode(), ZkPcsMode::Uniform);
+    assert_eq!(pb.opening.mode(), ZkPcsMode::Uniform);
+    assert_eq!(pa.trace_shape, pb.trace_shape);
+    assert_eq!(pa.entry.inner().byte_len(), pb.entry.inner().byte_len());
+    assert_eq!(pa.regions.inner().byte_len(), pb.regions.inner().byte_len());
+    assert_eq!(pa.wiring.inner().byte_len(), pb.wiring.inner().byte_len());
+    assert_eq!(pa.opening.batch_byte_len(), pb.opening.batch_byte_len());
+
+    for (x, stmt) in [(&pa, &small.statement), (&pb, &big.statement)] {
+        let qstmt = envelope.quantize_statement(&tree_prog, stmt);
+        tree_prog.verify_zk_oblivious_with_mode(&qstmt, &envelope, profile, ZkPcsMode::Uniform, x).unwrap();
+        assert!(tree_prog.verify_zk_oblivious_with_mode(&qstmt, &envelope, BinZkProfile::Standard128, ZkPcsMode::Uniform, x).is_err());
+        assert!(tree_prog.verify_zk_oblivious_with_mode(stmt, &envelope, profile, ZkPcsMode::Uniform, x).is_err());
     }
 }

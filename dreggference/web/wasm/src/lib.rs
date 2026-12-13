@@ -1,0 +1,480 @@
+//! Thin browser ABI for the public WasmPool5Vault methods. All key custody,
+//! note authentication, proof generation, and proof self-checks stay in the
+//! protocol implementation; this crate only decodes and encodes linear memory.
+#![deny(warnings)]
+
+use std::sync::Mutex;
+
+use dreggference_wire::coreceipt_flash::ShieldedCoReceiptTerms;
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_NOTE_PREIMAGE_LEN};
+use dreggference_wire::pool5_joinsplit::{
+    Pool5JoinSplitRelayerTerms, POOL5_POI_BUS_SCHEMA_V1, pool5_joinsplit_memo_hash,
+};
+use dreggference_wire::pool_spend::QuadStep;
+use dsig_field::rng::XofRng;
+use dsig_slab::micro_voleith::{MicroVoleithProfile, MicroVoleithProver};
+use dsig_solana_wire::pcs::SolanaSecurityTier;
+use panzk_passkey::prf_custody::ViewingKeyScope;
+use crate::pool5_joinsplit_poi::{
+    PoiMode, Pool5PoiWitness, loaded_poi_circuit, verify_poi_micro_voleith,
+};
+use zeroize::Zeroizing;
+
+// Compile the exact protocol module without enabling unrelated native-only
+// networking features. Browser callers use the explicit-entropy entrypoint below.
+#[allow(dead_code)]
+#[path = "../../../../panzk/crates/panzk-zkvm/src/pool5_joinsplit_poi.rs"]
+mod pool5_joinsplit_poi;
+
+#[allow(dead_code)]
+fn fresh_zk_seed(_domain: &[u8], _caller_entropy: [u8; 32]) -> Result<[u8; 32], std::io::Error> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "This browser module requires explicit WebCrypto entropy",
+    ))
+}
+use panzk_passkey_wasm::pool5::{
+    Pool5DepthMode, Pool5SpendRequest, Pool5VaultInput, Pool5WalletDescriptor, WasmPool5Vault, decode_quad_path,
+    seal_pool5_discovery_memo,
+};
+
+static VAULT: Mutex<Option<WasmPool5Vault>> = Mutex::new(None);
+static RESULT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn next(&mut self) -> Result<&'a [u8], String> {
+        let (raw, rest) = self.0.split_first_chunk::<4>().ok_or("Truncated field length")?;
+        let len = u32::from_le_bytes(*raw) as usize;
+        if rest.len() < len { return Err("Truncated field body".into()); }
+        let (field, tail) = rest.split_at(len);
+        self.0 = tail;
+        Ok(field)
+    }
+
+    fn array<const N: usize>(&mut self, name: &str) -> Result<[u8; N], String> {
+        self.next()?.try_into().map_err(|_| format!("{name} must be {N} bytes"))
+    }
+
+    fn u64(&mut self, name: &str) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.array::<8>(name)?))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.0.is_empty() { Ok(()) } else { Err("Trailing request bytes".into()) }
+    }
+}
+
+fn pack(fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(fields.iter().map(|field| 4 + field.len()).sum());
+    for field in fields {
+        out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+fn respond(request: &[u8], f: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>) -> i32 {
+    match f(request) {
+        Ok(output) => {
+            *RESULT.lock().expect("result") = output;
+            0
+        }
+        Err(message) => {
+            *RESULT.lock().expect("result") = message.into_bytes();
+            1
+        }
+    }
+}
+
+unsafe fn request<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    // SAFETY: the host allocated and initialized this exact range.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+fn with_vault(f: impl FnOnce(&WasmPool5Vault) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    let guard = VAULT.lock().expect("vault");
+    let vault = guard.as_ref().ok_or("Vault is locked")?;
+    f(vault)
+}
+
+fn mode(field: &[u8]) -> Result<Pool5DepthMode, String> {
+    match field {
+        [depth] => Pool5DepthMode::from_depth(usize::from(*depth)).ok_or("Pool depth must be 2 or 12".into()),
+        _ => Err("Pool depth must be one byte".into()),
+    }
+}
+
+fn tier(field: &[u8]) -> Result<SolanaSecurityTier, String> {
+    match field {
+        [tag] => SolanaSecurityTier::from_tag(*tag).ok_or("Security tier must be 1 or 2".into()),
+        _ => Err("Security tier must be one byte".into()),
+    }
+}
+
+fn note(field: &[u8]) -> Result<DrgPool5Note, String> {
+    let preimage: &[u8; POOL5_NOTE_PREIMAGE_LEN] = field.try_into().map_err(|_| "Note must be 135 bytes")?;
+    DrgPool5Note::from_preimage(preimage).ok_or("Malformed DRGPN5 note".into())
+}
+
+fn boolean(field: &[u8]) -> Result<bool, String> {
+    match field {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => Err("Boolean field must be 0 or 1".into()),
+    }
+}
+
+fn input(fields: &mut Fields<'_>, depth: usize) -> Result<Pool5VaultInput, String> {
+    let note = note(fields.next()?)?;
+    let is_dummy = boolean(fields.next()?)?;
+    let leaf_idx = fields.u64("leaf index")?;
+    let path: Vec<QuadStep> = decode_quad_path(fields.next()?, depth)?;
+    Ok(Pool5VaultInput { note, is_dummy, leaf_idx, path })
+}
+
+fn descriptor_fields(vault: &WasmPool5Vault) -> Vec<u8> {
+    let d = vault.descriptor();
+    pack(&[&d.pk_prf, &d.guardian_policy_root, &d.owner_root, &d.receive_precommit, &d.dir_id, &d.ek_1024])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dw_alloc(len: usize) -> *mut u8 {
+    let mut buffer = Vec::<u8>::with_capacity(len.max(1));
+    let ptr = buffer.as_mut_ptr();
+    std::mem::forget(buffer);
+    ptr
+}
+
+/// # Safety
+/// `ptr` must come from `dw_alloc(len)` and remain allocated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_free(ptr: *mut u8, len: usize) {
+    for index in 0..len {
+        // SAFETY: the host returns the same initialized allocation.
+        unsafe { ptr.add(index).write_volatile(0) };
+    }
+    // SAFETY: capacity is exactly len.max(1), matching dw_alloc.
+    drop(unsafe { Vec::from_raw_parts(ptr, 0, len.max(1)) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dw_result_ptr() -> *const u8 {
+    RESULT.lock().expect("result").as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dw_result_len() -> usize {
+    RESULT.lock().expect("result").len()
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_vault_open(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |req| {
+        let mut fields = Fields(req);
+        let prf = fields.array::<32>("PRF secret")?;
+        let guardian_root = fields.array::<32>("Guardian policy root")?;
+        fields.finish()?;
+        let vault = WasmPool5Vault::open_with_policy_root(prf, guardian_root)?;
+        let output = descriptor_fields(&vault);
+        *VAULT.lock().expect("vault") = Some(vault);
+        Ok(output)
+    })
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_vault_clear(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |_req| {
+        *VAULT.lock().expect("vault") = None;
+        Ok(Vec::new())
+    })
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_descriptor(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |_req| with_vault(|vault| Ok(descriptor_fields(vault))))
+}
+
+/// Validate a public recipient descriptor, including its directory and owner bindings.
+///
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_validate_descriptor(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |req| {
+        let mut fields = Fields(req);
+        let raw = fields.next()?;
+        fields.finish()?;
+        let d = Pool5WalletDescriptor::decode(raw)?;
+        Ok(pack(&[&d.pk_prf, &d.guardian_policy_root, &d.owner_root, &d.receive_precommit, &d.dir_id, &d.ek_1024]))
+    })
+}
+
+/// Compute a public note commitment without exposing any vault secret.
+///
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_note_commitment(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |req| {
+        let mut fields = Fields(req);
+        let note = note(fields.next()?)?;
+        fields.finish()?;
+        Ok(note.commitment().to_vec())
+    })
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_export_viewing_key(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |req| {
+        let mut fields = Fields(req);
+        let scope = ViewingKeyScope {
+            scope_id: fields.array::<32>("Scope ID")?,
+            epoch_start: fields.u64("Epoch start")?,
+            epoch_end: fields.u64("Epoch end")?,
+            allow_incoming: boolean(fields.next()?)?,
+            allow_outgoing: boolean(fields.next()?)?,
+        };
+        fields.finish()?;
+        with_vault(|vault| {
+            let key = vault.export_scoped_viewing_key(scope)?;
+            Ok(pack(&[key.vk_audit(), &key.pk_prf, &key.dir_id]))
+        })
+    })
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_seal_memo(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |req| {
+        let mut fields = Fields(req);
+        let ek = fields.array::<1568>("ML-KEM encapsulation key")?;
+        let dir_id = fields.array::<32>("Directory ID")?;
+        let note_preimage = fields.array::<135>("Note preimage")?;
+        let note = DrgPool5Note::from_preimage(&note_preimage).ok_or("Malformed DRGPN5 note")?;
+        let leaf_idx = fields.u64("Leaf index")?;
+        let app_metadata = fields.next()?;
+        let seed = fields.array::<32>("Encapsulation seed")?;
+        fields.finish()?;
+        seal_pool5_discovery_memo(&ek, &dir_id, &note, leaf_idx, app_metadata, &seed)
+    })
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_scan(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |req| {
+        let mut fields = Fields(req);
+        let pool_scope = fields.array::<32>("Pool scope")?;
+        let packed = fields.next()?;
+        fields.finish()?;
+        let mut envelope_fields = Fields(packed);
+        let mut envelopes = Vec::new();
+        while !envelope_fields.0.is_empty() { envelopes.push(envelope_fields.next()?); }
+        with_vault(|vault| {
+            let found = vault.scan_pool5_discovery_memos(&pool_scope, &envelopes);
+            let records: Vec<Vec<u8>> = found.into_iter().map(|item| {
+                let memo_index = (item.memo_index as u32).to_le_bytes();
+                let preimage = item.note.preimage();
+                let leaf = item.leaf_idx.to_le_bytes();
+                pack(&[&memo_index, &preimage, &leaf, &item.commitment, &item.nullifier, &item.app_metadata])
+            }).collect();
+            let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+            Ok(pack(&refs))
+        })
+    })
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_prove_coreceipt(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |req| {
+        let mut fields = Fields(req);
+        let mode = mode(fields.next()?)?;
+        let tier = tier(fields.next()?)?;
+        let pool_root = fields.array::<32>("Pool root")?;
+        let pool_scope = fields.array::<32>("Pool scope")?;
+        let in0 = input(&mut fields, mode.depth())?;
+        let in1 = input(&mut fields, mode.depth())?;
+        let terms = ShieldedCoReceiptTerms::decode(fields.next()?).ok_or("Malformed CoReceipt terms")?;
+        let fill_secret = fields.array::<32>("Fill secret")?;
+        let order_salt = fields.array::<24>("Order salt")?;
+        let change = note(fields.next()?)?;
+        let fee = note(fields.next()?)?;
+        let binding = fields.array::<32>("Binding")?;
+        let entropy = fields.array::<32>("Prover entropy")?;
+        fields.finish()?;
+        let request = Pool5SpendRequest::create_coreceipt_order(
+            mode, tier, pool_root, pool_scope, [in0, in1], &terms, &fill_secret,
+            order_salt, change, fee, binding,
+        )?;
+        with_vault(|vault| {
+            let proof = vault.prove_spend(&request, &entropy)?;
+            let s = proof.statement;
+            let batch = 1u16.to_le_bytes();
+            let tier_tag = [proof.tier.tag()];
+            Ok(pack(&[
+                &proof.vk_digest, &proof.statements_root, &s.nf0, &s.nf1,
+                &s.cm_out[0], &s.cm_out[1], &s.cm_out[2], &s.pub_asset,
+                &s.pub_out.to_le_bytes(), &s.binding, &batch, &tier_tag, &proof.proof_bytes,
+            ]))
+        })
+    })
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_prove_joinsplit(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |req| {
+        let mut fields = Fields(req);
+        let mode = mode(fields.next()?)?;
+        let tier = tier(fields.next()?)?;
+        let pool_root = fields.array::<32>("Pool root")?;
+        let pool_scope = fields.array::<32>("Pool scope")?;
+        let asset = fields.array::<32>("Asset ID")?;
+        let in0 = input(&mut fields, mode.depth())?;
+        let bus0 = fields.array::<32>("Input 0 bus salt")?;
+        let in1 = input(&mut fields, mode.depth())?;
+        let bus1 = fields.array::<32>("Input 1 bus salt")?;
+        let out0 = note(fields.next()?)?;
+        let out1 = note(fields.next()?)?;
+        let recipient = fields.array::<32>("Recipient")?;
+        let relayer = fields.array::<32>("Relayer")?;
+        let relayer_fee = fields.u64("Relayer fee")?;
+        let public_withdraw_amount = fields.u64("Public withdrawal")?;
+        let target_chain_scope = fields.array::<32>("Target chain scope")?;
+        let packed_memos = fields.next()?;
+        let entropy = fields.array::<32>("Prover entropy")?;
+        fields.finish()?;
+        let mut memo_fields = Fields(packed_memos);
+        let mut memos = Vec::new();
+        while !memo_fields.0.is_empty() { memos.push(memo_fields.next()?); }
+        let memo_hash = pool5_joinsplit_memo_hash(&memos);
+        let relayer_terms = Pool5JoinSplitRelayerTerms {
+            recipient, relayer, relayer_fee, public_withdraw_amount, target_chain_scope, memo_hash,
+        };
+        with_vault(|vault| {
+            let (s, _out_notes, proof) = vault.prove_joinsplit(
+                mode, tier, pool_root, pool_scope, asset, [in0, in1], [bus0, bus1],
+                out0, out1, relayer_terms, &entropy,
+            )?;
+            Ok(pack(&[
+                &proof.vk_digest, &proof.statements_root, &s.pool_root, &s.pool_scope,
+                &s.nf0, &s.nf1, &s.cm_out0, &s.cm_out1, &s.pub_asset,
+                &s.public_withdraw_amount.to_le_bytes(), &s.relayer_fee.to_le_bytes(),
+                &s.relayer_recipient_binding, &s.poi_link_commit0, &s.poi_link_commit1,
+                &memo_hash, &proof.batch_count.to_le_bytes(), &[proof.security_tier], &proof.proof_bytes,
+            ]))
+        })
+    })
+}
+
+fn poi_witness(
+    fields: &mut Fields<'_>, depth: usize, pool_scope: [u8; 32],
+    clean_assoc_root: [u8; 32], bad_gap_root: [u8; 32], mode: PoiMode,
+) -> Result<Pool5PoiWitness, String> {
+    Ok(Pool5PoiWitness {
+        depth,
+        pool_scope,
+        bus_schema: POOL5_POI_BUS_SCHEMA_V1,
+        clean_assoc_root,
+        bad_gap_root,
+        mode,
+        is_dummy: boolean(fields.next()?)?,
+        note_cm: fields.array::<32>("PoI note commitment")?,
+        deposit_leaf_idx: fields.u64("PoI deposit leaf")?,
+        bus_salt: fields.array::<32>("PoI bus salt")?,
+        assoc_leaf_idx: fields.u64("Association leaf")?,
+        clean_path: decode_quad_path(fields.next()?, depth)?,
+        bad_gap_lo: fields.u64("Bad-gap lower bound")?,
+        bad_gap_hi: fields.u64("Bad-gap upper bound")?,
+        gap_slot_idx: fields.u64("Bad-gap slot")?,
+        gap_path: decode_quad_path(fields.next()?, depth)?,
+    })
+}
+
+fn prove_one_poi(
+    mut witness: Pool5PoiWitness, mut entropy: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let result = (|| {
+        let profile = MicroVoleithProfile::Qrom128;
+        let circuit = loaded_poi_circuit(witness.depth).map_err(|e| format!("{e:?}"))?;
+        let (statement, trace) = witness.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;
+        let trace = Zeroizing::new(trace);
+        let mut rng = XofRng::from_seed(entropy);
+        let proof = MicroVoleithProver::prove_slab_circuit_with_rng(
+            profile, circuit, &statement.public_words(), &trace,
+            b"panzk-zkvm/pool5-poi/v1", &mut rng,
+        ).map_err(|e| format!("{e:?}"))?;
+        verify_poi_micro_voleith(witness.depth, &statement, profile, &proof)
+            .map_err(|e| format!("PoI self-verification failed: {e:?}"))?;
+        let mode = statement.mode.as_u64().to_le_bytes();
+        let schema = statement.bus_schema.to_le_bytes();
+        let proof_bytes = proof.to_bytes();
+        Ok(pack(&[
+            &statement.pool_scope, &schema, &statement.poi_link_commit,
+            &statement.clean_assoc_root, &statement.bad_gap_root, &mode, &proof_bytes,
+        ]))
+    })();
+    witness.bus_salt.fill(0);
+    entropy.fill(0);
+    result
+}
+
+/// Prove and locally verify both linked association statements with WebCrypto entropy.
+///
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_prove_poi(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { request(ptr, len) };
+    respond(req, |req| {
+        let mut fields = Fields(req);
+        let depth = match fields.next()? {
+            [2] => 2,
+            [6] => 6,
+            [12] => 12,
+            _ => return Err("PoI depth must be 2, 6, or 12".into()),
+        };
+        let pool_scope = fields.array::<32>("Pool scope")?;
+        let clean_assoc_root = fields.array::<32>("Clean association root")?;
+        let bad_gap_root = fields.array::<32>("Bad-gap root")?;
+        let mode = match fields.next()? {
+            [0] => PoiMode::CleanInclusion,
+            [1] => PoiMode::BadGapExclusion,
+            [2] => PoiMode::Both,
+            _ => return Err("PoI mode must be 0, 1, or 2".into()),
+        };
+        let first = poi_witness(&mut fields, depth, pool_scope, clean_assoc_root, bad_gap_root, mode)?;
+        let entropy0 = fields.array::<32>("First PoI entropy")?;
+        let second = poi_witness(&mut fields, depth, pool_scope, clean_assoc_root, bad_gap_root, mode)?;
+        let entropy1 = fields.array::<32>("Second PoI entropy")?;
+        fields.finish()?;
+        let proof0 = prove_one_poi(first, entropy0)?;
+        let proof1 = prove_one_poi(second, entropy1)?;
+        Ok(pack(&[&proof0, &proof1]))
+    })
+}

@@ -4,7 +4,7 @@ import Dsig.Emit.Kat
 import Dsig.DarkCoord.ClearingR1csEmit
 import Dsig.DarkCoord.CircuitsEmit
 import Dsig.Emit.GuardrailDescriptor
-import Dsig.ZkStripe.CallTree
+import Dsig.CallTree.CallTree
 import Dsig.Emit.CertDescriptors
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
@@ -28,6 +28,7 @@ import Dsig.Emit.P256.Link
 import Dsig.Category.BlindedPortSlabEmit
 import Dsig.Coalgebra.SymbolicBisimSlabEmit
 import Dsig.Spine.SheetpanReceiptSlabEmit
+import Dsig.Crypto.QromSigAggSlabEmit
 import Dsig.Spine.SheetpanObligationDemo
 import Dsig.Compiler.SlabCircuitKat
 
@@ -48,8 +49,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`;
 * `dsig-dark-coord/descriptors/<name>.dsig.cbor` for each of
   `Dsig.DarkCoord.CircuitsEmit.darkCircuits`, and `dsig-dark-coord/tests/kat/dark_circuits.kat.txt`;
-* `dsig-zkstripe/descriptors/<name>.dsig.cbor` for each of `Dsig.ZkStripe.zkstripeDescriptors`;
-* `dsig-zkstripe/tests/kat/zkstripe_kat.txt`;
+* `dsig-calltree/descriptors/<name>.dsig.cbor` for each of `Dsig.CallTree.callTreeDescriptors`;
+* `dsig-calltree/tests/kat/calltree_kat.txt`;
 * `dsig-agg/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.Guardrail.guardrailEmittedDescriptors`;
 * `dsig-agg/tests/descriptors/<name>.dsig.cbor` for each of `wotsMerkleWiringMutants` (the
@@ -145,13 +146,13 @@ private def allArtifacts (root : System.FilePath) :
   let (darkFiles, darkReport) ← Dsig.DarkCoord.CircuitsEmit.darkCircuitArtifacts
   files := files ++ darkFiles.map fun (p, b) => (dark / p, b)
   report := report ++ darkReport
-  let zk := root / "crates" / "dsig-zkstripe"
-  for (name, desc) in Dsig.ZkStripe.zkstripeDescriptors do
+  let ct := root / "crates" / "dsig-calltree"
+  for (name, desc) in Dsig.CallTree.callTreeDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc
-    files := files ++ [(zk / "descriptors" / s!"{name}.dsig.cbor", bytes)]
+    files := files ++ [(ct / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
-  files := files ++ [(zk / "tests" / "kat" / "zkstripe_kat.txt",
-    (Kat.renderLines Dsig.ZkStripe.zkstripeKatLines).toUTF8)]
+  files := files ++ [(ct / "tests" / "kat" / "calltree_kat.txt",
+    (Kat.renderLines Dsig.CallTree.callTreeKatLines).toUTF8)]
   let agg := root / "crates" / "dsig-agg"
   for (name, desc) in Dsig.Emit.Guardrail.guardrailEmittedDescriptors do
     let (bytes, pin) ← descriptorArtifact name desc
@@ -172,6 +173,7 @@ private def allArtifacts (root : System.FilePath) :
          Dsig.Spine.SheetpanReceiptSlabEmit.slbcArtifacts),
        (root / "crates" / "dsig-sheetpan" / "tests" / "descriptors",
          Dsig.Spine.SheetpanObligationDemo.slbcTestArtifacts),
+       (agg / "descriptors", Dsig.Crypto.QromSigAggSlab.slbcArtifacts),
        (slab / "tests" / "descriptors", Dsig.Compiler.SlabCircuit.slbcKatArtifacts)] do
     for (name, bytes) in arts do
       files := files ++ [(dir / name, bytes)]

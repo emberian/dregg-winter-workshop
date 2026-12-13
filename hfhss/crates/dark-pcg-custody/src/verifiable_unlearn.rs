@@ -45,7 +45,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::dcbor::{self, Cbor};
 use crate::entropy::OsEntropy;
-use crate::field::{self, Ext5, P61};
+use crate::field::{self, Ext3, Ext5, P61};
 use crate::ggm::Seed;
 use crate::ole::{self, sample_ext5_os, sample_fps_os, PeerOleMesh};
 use crate::silent_pcg::{challenge, commit, commit_party, fp_bytes, mac_check_term};
@@ -169,6 +169,36 @@ fn verify_head(response: &[u8], pk: &CustodianPk, op: u8, realm: u64, eid: u64, 
     let sig: &[u8; SIGNATURE_LEN] = response[n..].try_into().unwrap();
     verify_ed448_strict(pk, &head_digest(op, realm, eid, role, context, &response[..n]), sig)
         .map_err(|_| invalid("invalid state head signature"))
+}
+
+pub fn query_reply_digest(realm: u64, b: u64, role: usize, state_head: &[u8; 32], u_open: &[u64]) -> [u8; 32] {
+    commit(
+        &W::default()
+            .bytes(b"plastic/query-reply/v1")
+            .u64(realm)
+            .u64(b)
+            .u8(role as u8)
+            .bytes(state_head)
+            .fps(u_open)
+            .0,
+    )
+}
+
+/// Multiply an `Ext5`-authenticated `Ext3` share `(v, m)` by a public `Ext3` weight `w`
+/// in `F_p61[X] / (X^3 + X + 1)` (`X^3 = -X - 1`, `X^4 = -X^2 - X`).
+fn ext3_mul_auth(w: Ext3, v: [u64; 3], m: [Ext5; 3]) -> (Ext3, [Ext5; 3]) {
+    let [w0, w1, w2] = w.0;
+    let val = w.mul(Ext3(v));
+    let w0_m_w2 = field::sub(w0, w2);
+    let neg_w1 = field::neg(w1);
+    let neg_w2 = field::neg(w2);
+    let neg_w12 = field::neg(field::add(w1, w2));
+    let mac = [
+        m[0].mul_base_u64(w0) + m[1].mul_base_u64(neg_w2) + m[2].mul_base_u64(neg_w1),
+        m[0].mul_base_u64(w1) + m[1].mul_base_u64(w0_m_w2) + m[2].mul_base_u64(neg_w12),
+        m[0].mul_base_u64(w2) + m[1].mul_base_u64(w1) + m[2].mul_base_u64(w0_m_w2),
+    ];
+    (val, mac)
 }
 
 pub fn dot(a: &[u64], b: &[u64]) -> u64 {
@@ -668,12 +698,12 @@ impl IngestReject {
     }
 }
 
-pub fn ingest_verdict(sigma: Ext5, zero: u64, freivalds: u64, n_x: u64) -> Option<IngestReject> {
+pub fn ingest_verdict(sigma: Ext5, zero: Ext3, freivalds: Ext3, n_x: u64) -> Option<IngestReject> {
     if sigma != Ext5::ZERO {
         Some(IngestReject::MacCheck)
-    } else if zero != 0 {
+    } else if zero != Ext3::ZERO {
         Some(IngestReject::NotBits)
-    } else if freivalds != 0 {
+    } else if freivalds != Ext3::ZERO {
         Some(IngestReject::NotGradientStep)
     } else if n_x == 0 || n_x >= 2 * STEP_DEN {
         Some(IngestReject::LossNotReduced)
@@ -687,10 +717,10 @@ pub struct UpdatePart {
     pub seed: Seed,
     pub state_commit: [u8; 32],
     pub sigma: Ext5,
-    pub zero: u64,
+    pub zero: Ext3,
     pub n_x: u64,
     pub n_u: u64,
-    pub freivalds: u64,
+    pub freivalds: Ext3,
     pub reject: Option<IngestReject>,
 }
 
@@ -721,11 +751,11 @@ pub fn ingest_transcript(realm: u64, eid: u64, b: u64, eps_commit: &[u8; 32], se
     tr
 }
 
-pub fn ingest_challenges(tr: &[u8]) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+pub fn ingest_challenges(tr: &[u8]) -> (Vec<Ext3>, Vec<Ext3>, Vec<Ext3>) {
     let mut h = challenge(tr);
-    let chi = (0..NBITS).map(|_| field::sample(&mut h)).collect();
-    let rho = (0..DK).map(|_| field::sample(&mut h)).collect();
-    let gamma = (0..DK).map(|_| field::sample(&mut h)).collect();
+    let chi = (0..NBITS).map(|_| field::sample_ext3(&mut h)).collect();
+    let rho = (0..DK).map(|_| field::sample_ext3(&mut h)).collect();
+    let gamma = (0..DK).map(|_| field::sample_ext3(&mut h)).collect();
     (chi, rho, gamma)
 }
 
@@ -739,6 +769,10 @@ fn map(entries: Vec<(&str, Cbor)>) -> Cbor {
 
 fn ext_cbor(e: Ext5) -> Cbor {
     Cbor::Array(e.0.iter().map(|c| Cbor::Uint(c.value())).collect())
+}
+
+fn ext3_cbor(e: Ext3) -> Cbor {
+    Cbor::Array(e.0.iter().map(|&c| Cbor::Uint(c)).collect())
 }
 
 fn get<'a>(m: &'a Cbor, key: &str) -> Option<&'a Cbor> {
@@ -782,6 +816,22 @@ fn get_ext(m: &Cbor, key: &str) -> Option<Ext5> {
     }
 }
 
+fn get_ext3(m: &Cbor, key: &str) -> Option<Ext3> {
+    match get(m, key)? {
+        Cbor::Array(xs) if xs.len() == 3 => {
+            let mut e = [0u64; 3];
+            for (o, x) in e.iter_mut().zip(xs) {
+                match x {
+                    Cbor::Uint(v) if *v < P61 => *o = *v,
+                    _ => return None,
+                }
+            }
+            Some(Ext3(e))
+        }
+        _ => None,
+    }
+}
+
 fn get_bytes<const N: usize>(m: &Cbor, key: &str) -> Option<[u8; N]> {
     match get(m, key)? {
         Cbor::Bytes(b) => b.as_slice().try_into().ok(),
@@ -789,22 +839,29 @@ fn get_bytes<const N: usize>(m: &Cbor, key: &str) -> Option<[u8; N]> {
     }
 }
 
-pub const UPDATE_SCHEMA: &str = "hfhss/plastic-memory/episode-update/v2";
+pub const UPDATE_SCHEMA: &str = "hfhss/plastic-memory/episode-update/v3";
 pub const ERASURE_SCHEMA: &str = "hfhss/plastic-memory/erasure/v4";
 
 impl EpisodeUpdateReceipt {
-    fn totals(&self) -> (Ext5, u64, u64, u64, u64) {
+    fn totals(&self) -> (Ext5, Ext3, Ext3, u64, u64) {
         let sigma = self.parts.iter().fold(Ext5::ZERO, |acc, p| acc + p.sigma);
         let s = |f: fn(&UpdatePart) -> u64| self.parts.iter().fold(0u64, |acc, p| field::add(acc, f(p)));
-        (sigma, s(|x| x.zero), s(|x| x.freivalds), s(|x| x.n_x), s(|x| x.n_u))
+        let s_ext3 = |f: fn(&UpdatePart) -> Ext3| self.parts.iter().fold(Ext3::ZERO, |acc, p| acc.add(f(p)));
+        (sigma, s_ext3(|x| x.zero), s_ext3(|x| x.freivalds), s(|x| x.n_x), s(|x| x.n_u))
     }
 
     pub fn verify(&self) -> Result<StepSummary, IngestReject> {
         if !(MIN_CUSTODIANS..=MAX_CUSTODIANS).contains(&self.parts.len()) {
             return Err(IngestReject::Inconsistent);
         }
-        if self.parts.iter().any(|p| [p.zero, p.n_x, p.n_u, p.freivalds].iter().any(|&v| v >= P61) ||
-            p.sigma.0.iter().any(|c| c.value() >= P61)) { return Err(IngestReject::Inconsistent); }
+        if self.parts.iter().any(|p| {
+            [p.n_x, p.n_u].iter().any(|&v| v >= P61)
+                || p.zero.0.iter().any(|&v| v >= P61)
+                || p.freivalds.0.iter().any(|&v| v >= P61)
+                || p.sigma.0.iter().any(|c| c.value() >= P61)
+        }) {
+            return Err(IngestReject::Inconsistent);
+        }
         let (sigma, zero, fr, n_x, n_u) = self.totals();
         let verdict = ingest_verdict(sigma, zero, fr, n_x);
         if self.parts.iter().any(|p| p.reject != verdict) {
@@ -835,10 +892,10 @@ impl EpisodeUpdateReceipt {
                     ("seed", Cbor::Bytes(p.seed.to_vec())),
                     ("state_commit", Cbor::Bytes(p.state_commit.to_vec())),
                     ("mac_check", ext_cbor(p.sigma)),
-                    ("bit_zero_check", Cbor::Uint(p.zero)),
+                    ("bit_zero_check", ext3_cbor(p.zero)),
                     ("x_norm2", Cbor::Uint(p.n_x)),
                     ("residual_norm2", Cbor::Uint(p.n_u)),
-                    ("freivalds", Cbor::Uint(p.freivalds)),
+                    ("freivalds", ext3_cbor(p.freivalds)),
                     ("verdict", Cbor::Uint(IngestReject::code(p.reject) as u64)),
                 ])
             })
@@ -878,10 +935,10 @@ impl EpisodeUpdateReceipt {
                 seed: get_b32(p, "seed")?,
                 state_commit: get_b32(p, "state_commit")?,
                 sigma: get_ext(p, "mac_check")?,
-                zero: get_fp(p, "bit_zero_check")?,
+                zero: get_ext3(p, "bit_zero_check")?,
                 n_x: get_fp(p, "x_norm2")?,
                 n_u: get_fp(p, "residual_norm2")?,
-                freivalds: get_fp(p, "freivalds")?,
+                freivalds: get_ext3(p, "freivalds")?,
                 reject: IngestReject::from_code(u8::try_from(get_u64(p, "verdict")?).ok()?)?,
             });
         }
@@ -1468,8 +1525,8 @@ impl PlasticCustodian {
         let tr = ingest_transcript(realm, eid, b, &eps_commit, &seeds);
         let (chi, rho, gamma) = ingest_challenges(&tr);
 
-        let (bx, by, nxx, nxy, nux, nuy, prod_b, prod_nx, prod_nu) = {
-            let total_rand = 3 * NBITS + 6 * DK;
+        let (bx, bys, nxx, nxy, nux, nuy, prod_b, prod_nx, prod_nu) = {
+            let total_rand = 7 * NBITS + 10 * DK;
             let rv = Zeroizing::new(sample_fps_os(&mut self.rng, total_rand));
             let rm_macs = rm.ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &rv)?;
             let mut off = 0;
@@ -1479,13 +1536,13 @@ impl PlasticCustodian {
                 out
             };
             let bx = take(NBITS);
-            let bx2 = take(NBITS);
-            let by = take(NBITS);
+            let bx_comp = [take(NBITS), take(NBITS), take(NBITS)];
+            let bys = [take(NBITS), take(NBITS), take(NBITS)];
             let nxx = take(DK);
-            let nxx2 = take(DK);
+            let nxx_comp = [take(DK), take(DK), take(DK)];
             let nxy = take(DK);
             let nux = take(DK);
-            let nux2 = take(DK);
+            let nux_comp = [take(DK), take(DK), take(DK)];
             let nuy = take(DK);
             debug_assert_eq!(off, total_rand);
 
@@ -1496,8 +1553,8 @@ impl PlasticCustodian {
                 alpha,
                 b,
                 &bx,
-                &bx2,
-                std::slice::from_ref(&by),
+                &bx_comp,
+                &bys,
                 b"pm/ingest-dot0",
             )?
             .ok_or_else(|| invalid("ingest triple sacrifice"))?;
@@ -1508,7 +1565,7 @@ impl PlasticCustodian {
                 alpha,
                 b,
                 &nxx,
-                &nxx2,
+                &nxx_comp,
                 std::slice::from_ref(&nxy),
                 b"pm/ingest-dot1",
             )?
@@ -1520,27 +1577,41 @@ impl PlasticCustodian {
                 alpha,
                 b,
                 &nux,
-                &nux2,
+                &nux_comp,
                 std::slice::from_ref(&nuy),
                 b"pm/ingest-dot2",
             )?
             .ok_or_else(|| invalid("ingest triple sacrifice"))?;
-            (bx, by, nxx, nxy, nux, nuy, (p_b.0[0], p_b.1[0]), (p_nx.0[0], p_nx.1[0]), (p_nu.0[0], p_nu.1[0]))
+            let pb3 = [
+                (p_b.0[0], p_b.1[0]),
+                (p_b.0[1], p_b.1[1]),
+                (p_b.0[2], p_b.1[2]),
+            ];
+            (bx, bys, nxx, nxy, nux, nuy, pb3, (p_nx.0[0], p_nx.1[0]), (p_nu.0[0], p_nu.1[0]))
         };
 
-        let w = AVec {
-            v: (0..NBITS).map(|k| field::mul(chi[k], beta.v[k])).collect(),
-            m: (0..NBITS).map(|k| beta.m[k].mul_base_u64(chi[k])).collect(),
-        };
-        // Gradient factor linear check: rho . (u_claim - u_der) + gamma . (v_claim - v_der) == 0.
+        let chi_limbs: [Vec<u64>; 3] = std::array::from_fn(|l| (0..NBITS).map(|k| chi[k].0[l]).collect());
+        let ws: [AVec; 3] = std::array::from_fn(|l| AVec {
+            v: (0..NBITS).map(|k| field::mul(chi_limbs[l][k], beta.v[k])).collect(),
+            m: (0..NBITS).map(|k| beta.m[k].mul_base_u64(chi_limbs[l][k])).collect(),
+        });
+        // Gradient factor Ext3 linear check: rho . (u_claim - u_der) + gamma . (v_claim - v_der) == 0 in Ext3.
         let du = u_claim.sub(&u_der);
         let dv = v_claim.sub(&v_der);
-        let grad_chk_v = field::add(dot(&rho, &du.v), dot(&gamma, &dv.v));
-        let grad_chk_m = ext_lincomb(&rho, &du.m) + ext_lincomb(&gamma, &dv.m);
+        let mut grad_chk_v = [0u64; 3];
+        let mut grad_chk_m = [Ext5::ZERO; 3];
+        for l in 0..3 {
+            let rho_l: Vec<u64> = (0..DK).map(|k| rho[k].0[l]).collect();
+            let gamma_l: Vec<u64> = (0..DK).map(|k| gamma[k].0[l]).collect();
+            grad_chk_v[l] = field::add(dot(&rho_l, &du.v), dot(&gamma_l, &dv.v));
+            grad_chk_m[l] = ext_lincomb(&rho_l, &du.m) + ext_lincomb(&gamma_l, &dv.m);
+        }
 
-        let ops: [(&AVec, &AVec); 6] = [
+        let ops: [(&AVec, &AVec); 8] = [
             (&beta, &bx),
-            (&w, &by),
+            (&ws[0], &bys[0]),
+            (&ws[1], &bys[1]),
+            (&ws[2], &bys[2]),
             (&x, &nxx),
             (&x, &nxy),
             (&u_der, &nux),
@@ -1571,26 +1642,50 @@ impl PlasticCustodian {
         for (o, val) in opens.iter().zip(&opened) {
             sigma += mac_check_term(&mut chi_mac, alpha, val, &o.m);
         }
-        let lin = dot(&chi, &beta.v);
         let eval_dot = |(z, mac): (u64, Ext5), xm: &AVec, ym: &AVec, eps: &[u64], del: &[u64]| {
             (
                 beaver_share(id, &xm.v, &ym.v, z, eps, del),
                 mac + ext_lincomb(del, &xm.m) + ext_lincomb(eps, &ym.m) + alpha.mul_base_u64(dot(eps, del)),
             )
         };
-        let (sq, sq_mac) = eval_dot(prod_b, &bx, &by, &opened[0], &opened[1]);
-        let zero = field::sub(lin, sq);
-        let (n_x, nx_mac) = eval_dot(prod_nx, &nxx, &nxy, &opened[2], &opened[3]);
-        let (n_u, nu_mac) = eval_dot(prod_nu, &nux, &nuy, &opened[4], &opened[5]);
-        let freivalds = grad_chk_v;
+        let mut zero_limbs = [0u64; 3];
+        let mut zero_mac = [Ext5::ZERO; 3];
+        for l in 0..3 {
+            let lin_l = dot(&chi_limbs[l], &beta.v);
+            let (sq_l, sq_mac_l) = eval_dot(prod_b[l], &bx, &bys[l], &opened[0], &opened[1 + l]);
+            zero_limbs[l] = field::sub(lin_l, sq_l);
+            zero_mac[l] = ext_lincomb(&chi_limbs[l], &beta.m) - sq_mac_l;
+        }
+        let zero = Ext3(zero_limbs);
+        let (n_x, nx_mac) = eval_dot(prod_nx, &nxx, &nxy, &opened[4], &opened[5]);
+        let (n_u, nu_mac) = eval_dot(prod_nu, &nux, &nuy, &opened[6], &opened[7]);
+        let freivalds = Ext3(grad_chk_v);
 
-        let values = [zero, n_x, n_u, freivalds];
-        let tags = [ext_lincomb(&chi, &beta.m) - sq_mac, nx_mac, nu_mac, grad_chk_m];
+        let values = [
+            zero.0[0],
+            zero.0[1],
+            zero.0[2],
+            n_x,
+            n_u,
+            freivalds.0[0],
+            freivalds.0[1],
+            freivalds.0[2],
+        ];
+        let tags = [
+            zero_mac[0],
+            zero_mac[1],
+            zero_mac[2],
+            nx_mac,
+            nu_mac,
+            grad_chk_m[0],
+            grad_chk_m[1],
+            grad_chk_m[2],
+        ];
         let all = self.mesh.commit_reveal(&mut self.rng, b"pm/ingest-scalars", &fp_bytes(&values), false)?;
-        let mut totals = [0u64; 4];
+        let mut totals = [0u64; 8];
         for bytes in all {
             let row = fp_from(&bytes)?;
-            if row.len() != 4 { return Err(invalid("ingest scalar count")); }
+            if row.len() != 8 { return Err(invalid("ingest scalar count")); }
             mtr.extend_from_slice(&commit(&bytes));
             for (total, x) in totals.iter_mut().zip(row) { *total = field::add(*total, x); }
         }
@@ -1601,8 +1696,12 @@ impl PlasticCustodian {
         let all = self.mesh.commit_reveal(&mut self.rng, b"pm/ingest-verdict", &sigma.to_bytes(), false)?;
         let mut s_t = Ext5::ZERO;
         for bytes in &all { s_t += canonical_ext(bytes)?; }
-        let mut reject = ingest_verdict(s_t, totals[0], totals[3], totals[1]);
-        if reject.is_none() && totals[2] > DK as u64 * 255 * 255 { reject = Some(IngestReject::Inconsistent); }
+        let total_zero = Ext3([totals[0], totals[1], totals[2]]);
+        let total_nx = totals[3];
+        let total_nu = totals[4];
+        let total_fr = Ext3([totals[5], totals[6], totals[7]]);
+        let mut reject = ingest_verdict(s_t, total_zero, total_fr, total_nx);
+        if reject.is_none() && total_nu > DK as u64 * 255 * 255 { reject = Some(IngestReject::Inconsistent); }
         let prev_head = rm.chain_heads[id];
         if rm.state_head() != prev_head { return Err(invalid("live ingest head changed")); }
         let mut state_commit = prev_head;
@@ -1625,10 +1724,14 @@ impl PlasticCustodian {
             .bytes(&seed)
             .bytes(&state_commit)
             .bytes(&sigma.to_bytes())
-            .u64(zero)
+            .u64(zero.0[0])
+            .u64(zero.0[1])
+            .u64(zero.0[2])
             .u64(n_x)
             .u64(n_u)
-            .u64(freivalds)
+            .u64(freivalds.0[0])
+            .u64(freivalds.0[1])
+            .u64(freivalds.0[2])
             .0;
         let context = head_context(&prev_head, &rm.chain_heads, &totals);
         let msg = head_digest(cmd::INGEST_COMMIT, realm, eid, id, &context, &reply);
@@ -1646,7 +1749,7 @@ impl PlasticCustodian {
         Ok(W::default().u64(b).0)
     }
 
-    /// Authenticated `N`-of-`N` dot-product triples `[z_j] = [<x, y_j>]` with `B61Ext5` MACs and sacrifice.
+    /// Authenticated `N`-of-`N` dot-product triples `[z_j] = [<x, y_j>]` with `B61Ext5` MACs and `Ext3` (`< 2^{-182}`) sacrifice.
     #[allow(clippy::too_many_arguments)]
     fn auth_dot_triples(
         mesh: &mut Mesh,
@@ -1655,16 +1758,19 @@ impl PlasticCustodian {
         alpha: Ext5,
         b: u64,
         x: &AVec,
-        x2: &AVec,
+        x_comp: &[AVec; 3],
         ys: &[AVec],
         domain: &[u8],
     ) -> io::Result<Option<(Vec<u64>, Vec<Ext5>)>> {
         let n = ys.len();
         let ys_refs: Vec<&[u64]> = ys.iter().map(|y| y.v.as_slice()).collect();
-        let (z1, z2) = ole.dot2_shares(mesh, rng, &x.v, &x2.v, &ys_refs)?;
-        let mut z_val = Vec::with_capacity(2 * n);
-        z_val.extend_from_slice(&z1);
-        z_val.extend_from_slice(&z2);
+        let (z_main, z_c0) = ole.dot2_shares(mesh, rng, &x.v, &x_comp[0].v, &ys_refs)?;
+        let (z_c1, z_c2) = ole.dot2_shares(mesh, rng, &x_comp[1].v, &x_comp[2].v, &ys_refs)?;
+        let mut z_val = Vec::with_capacity(4 * n);
+        z_val.extend_from_slice(&z_main);
+        z_val.extend_from_slice(&z_c0);
+        z_val.extend_from_slice(&z_c1);
+        z_val.extend_from_slice(&z_c2);
         let mut z_mac = ole.authenticate_batch(mesh, rng, alpha, &z_val)?;
 
         let chal_seed = rng.seed32();
@@ -1677,18 +1783,26 @@ impl PlasticCustodian {
             }
             tr.extend_from_slice(cs);
         }
-        let r_chal = field::sample_nonzero(&mut challenge(&tr));
+        let r_chal = field::sample_nonzero_ext3(&mut challenge(&tr));
         let d_len = x.v.len();
-        let d_sh: Vec<u64> = (0..d_len).map(|k| field::sub(field::mul(r_chal, x.v[k]), x2.v[k])).collect();
-        let d_mac: Vec<Ext5> = (0..d_len).map(|k| x.m[k].mul_base_u64(r_chal) - x2.m[k]).collect();
+        let total_d = 3 * d_len;
+        let mut d_sh = Vec::with_capacity(total_d);
+        let mut d_mac = Vec::with_capacity(total_d);
+        for l in 0..3 {
+            let rl = r_chal.0[l];
+            for k in 0..d_len {
+                d_sh.push(field::sub(field::mul(rl, x.v[k]), x_comp[l].v[k]));
+                d_mac.push(x.m[k].mul_base_u64(rl) - x_comp[l].m[k]);
+            }
+        }
         let d_all_b = mesh.commit_reveal(rng, b"pm/dot-d", &fp_bytes(&d_sh), false)?;
-        let mut d_open = vec![0u64; d_len];
+        let mut d_open = vec![0u64; total_d];
         for db in &d_all_b {
             let v = fp_from(db)?;
-            if v.len() != d_len {
+            if v.len() != total_d {
                 return Ok(None);
             }
-            for k in 0..d_len {
+            for k in 0..total_d {
                 d_open[k] = field::add(d_open[k], v[k]);
             }
         }
@@ -1696,30 +1810,45 @@ impl PlasticCustodian {
         let mut chi_mac = challenge(&tr);
         let mut sigma = mac_check_term(&mut chi_mac, alpha, &d_open, &d_mac);
         let mut chi_res = challenge(&tr);
-        chi_res.absorb_u64(0x5AC);
-        let mut c_val = 0u64;
-        let mut c_mac = Ext5::ZERO;
+        chi_res.absorb_u64(0x5AC3);
+        let mut c_val = Ext3::ZERO;
+        let mut c_mac = [Ext5::ZERO; 3];
         for j in 0..n {
-            let w = field::sample(&mut chi_res);
-            let dy_v = dot(&d_open, &ys[j].v);
-            let dy_m = ext_lincomb(&d_open, &ys[j].m);
-            let rv = field::sub(field::sub(field::mul(r_chal, z_val[j]), z_val[n + j]), dy_v);
-            let rm = z_mac[j].mul_base_u64(r_chal) - z_mac[n + j] - dy_m;
-            c_val = field::add(c_val, field::mul(w, rv));
-            c_mac += rm.mul_base_u64(w);
-        }
-        let c_all_b = mesh.commit_reveal(rng, b"pm/dot-c", &c_val.to_le_bytes(), false)?;
-        let mut c_open = 0u64;
-        for cb in &c_all_b {
-            if cb.len() != 8 {
-                return Ok(None);
+            let w = field::sample_ext3(&mut chi_res);
+            let mut rv = [0u64; 3];
+            let mut rm = [Ext5::ZERO; 3];
+            for l in 0..3 {
+                let d_l = &d_open[l * d_len..(l + 1) * d_len];
+                let dy_v = dot(d_l, &ys[j].v);
+                let dy_m = ext_lincomb(d_l, &ys[j].m);
+                let z_cl_idx = (1 + l) * n + j;
+                rv[l] = field::sub(field::sub(field::mul(r_chal.0[l], z_val[j]), z_val[z_cl_idx]), dy_v);
+                rm[l] = z_mac[j].mul_base_u64(r_chal.0[l]) - z_mac[z_cl_idx] - dy_m;
             }
-            c_open = field::add(c_open, field::decode_fp(cb)?);
+            let (wv, wm) = ext3_mul_auth(w, rv, rm);
+            c_val = c_val.add(wv);
+            for l in 0..3 {
+                c_mac[l] += wm[l];
+            }
         }
-        if c_open != 0 {
+        let c_all_b = mesh.commit_reveal(rng, b"pm/dot-c", &c_val.to_bytes(), false)?;
+        let mut c_open = Ext3::ZERO;
+        for cb in &c_all_b {
+            let part = match field::decode_ext3(cb) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            c_open = c_open.add(part);
+        }
+        if c_open != Ext3::ZERO {
             return Ok(None);
         }
-        sigma += c_mac - alpha.mul_base_u64(c_open);
+        tr.extend_from_slice(&c_open.to_bytes());
+        let mut chi_c = challenge(&tr);
+        chi_c.absorb_u64(0x5AC5);
+        for l in 0..3 {
+            sigma += field::sample_ext5(&mut chi_c) * (c_mac[l] - alpha.mul_base_u64(c_open.0[l]));
+        }
         let sig_all = mesh.commit_reveal(rng, b"pm/dot-sig", &sigma.to_bytes(), false)?;
         if sig_all.iter().try_fold(Ext5::ZERO, |acc, v| canonical_ext(v).map(|s| acc + s))? != Ext5::ZERO {
             return Ok(None);
@@ -1729,7 +1858,7 @@ impl PlasticCustodian {
         Ok(Some((z_val, z_mac)))
     }
 
-    /// Authenticated `N`-of-`N` elementwise Beaver triples `[c_k] = [a_k * b_k]` with `B61Ext5` MACs and sacrifice.
+    /// Authenticated `N`-of-`N` elementwise Beaver triples `[c_k] = [a_k * b_k]` with `B61Ext5` MACs and `Ext3` (`< 2^{-182}`) sacrifice.
     fn auth_elem_triples(
         &mut self,
         ole: &mut PeerOleMesh,
@@ -1737,16 +1866,23 @@ impl PlasticCustodian {
         b: u64,
         len: usize,
     ) -> io::Result<Option<(AVec, AVec, Vec<u64>, Vec<Ext5>)>> {
-        let rv = Zeroizing::new(sample_fps_os(&mut self.rng, 3 * len));
+        let rv = Zeroizing::new(sample_fps_os(&mut self.rng, 5 * len));
         let rm_macs = ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &rv)?;
         let a1 = Self::slice_avec(&rv, &rm_macs, 0, len);
-        let a2 = Self::slice_avec(&rv, &rm_macs, len, len);
-        let bv = Self::slice_avec(&rv, &rm_macs, 2 * len, len);
+        let a_comp = [
+            Self::slice_avec(&rv, &rm_macs, len, len),
+            Self::slice_avec(&rv, &rm_macs, 2 * len, len),
+            Self::slice_avec(&rv, &rm_macs, 3 * len, len),
+        ];
+        let bv = Self::slice_avec(&rv, &rm_macs, 4 * len, len);
 
-        let (c1, c2) = ole.elem2_shares(&mut self.mesh, &mut self.rng, &a1.v, &a2.v, &bv.v)?;
-        let mut c_val = Vec::with_capacity(2 * len);
-        c_val.extend_from_slice(&c1);
-        c_val.extend_from_slice(&c2);
+        let (c_main, c_0) = ole.elem2_shares(&mut self.mesh, &mut self.rng, &a1.v, &a_comp[0].v, &bv.v)?;
+        let (c_1, c_2) = ole.elem2_shares(&mut self.mesh, &mut self.rng, &a_comp[1].v, &a_comp[2].v, &bv.v)?;
+        let mut c_val = Vec::with_capacity(4 * len);
+        c_val.extend_from_slice(&c_main);
+        c_val.extend_from_slice(&c_0);
+        c_val.extend_from_slice(&c_1);
+        c_val.extend_from_slice(&c_2);
         let mut c_mac = ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &c_val)?;
 
         let chal_seed = self.rng.seed32();
@@ -1758,17 +1894,25 @@ impl PlasticCustodian {
             }
             tr.extend_from_slice(cs);
         }
-        let r_chal = field::sample_nonzero(&mut challenge(&tr));
-        let d_sh: Vec<u64> = (0..len).map(|k| field::sub(field::mul(r_chal, a1.v[k]), a2.v[k])).collect();
-        let d_mac: Vec<Ext5> = (0..len).map(|k| a1.m[k].mul_base_u64(r_chal) - a2.m[k]).collect();
+        let r_chal = field::sample_nonzero_ext3(&mut challenge(&tr));
+        let total_d = 3 * len;
+        let mut d_sh = Vec::with_capacity(total_d);
+        let mut d_mac = Vec::with_capacity(total_d);
+        for l in 0..3 {
+            let rl = r_chal.0[l];
+            for k in 0..len {
+                d_sh.push(field::sub(field::mul(rl, a1.v[k]), a_comp[l].v[k]));
+                d_mac.push(a1.m[k].mul_base_u64(rl) - a_comp[l].m[k]);
+            }
+        }
         let d_all_b = self.mesh.commit_reveal(&mut self.rng, b"pm/mul-d", &fp_bytes(&d_sh), false)?;
-        let mut d_open = vec![0u64; len];
+        let mut d_open = vec![0u64; total_d];
         for db in &d_all_b {
             let v = fp_from(db)?;
-            if v.len() != len {
+            if v.len() != total_d {
                 return Ok(None);
             }
-            for k in 0..len {
+            for k in 0..total_d {
                 d_open[k] = field::add(d_open[k], v[k]);
             }
         }
@@ -1776,29 +1920,43 @@ impl PlasticCustodian {
         let mut chi_mac = challenge(&tr);
         let mut sigma = mac_check_term(&mut chi_mac, alpha, &d_open, &d_mac);
         let mut chi_res = challenge(&tr);
-        chi_res.absorb_u64(0xE1E);
-        let mut chk_v = 0u64;
-        let mut chk_m = Ext5::ZERO;
+        chi_res.absorb_u64(0xE1E3);
+        let mut chk_v = Ext3::ZERO;
+        let mut chk_m = [Ext5::ZERO; 3];
         for k in 0..len {
-            let w = field::sample(&mut chi_res);
-            let rv = field::sub(field::sub(field::mul(r_chal, c_val[k]), c_val[len + k]), field::mul(d_open[k], bv.v[k]));
-            let rm = c_mac[k].mul_base_u64(r_chal) - c_mac[len + k] - bv.m[k].mul_base_u64(d_open[k]);
-            chk_v = field::add(chk_v, field::mul(w, rv));
-            chk_m += rm.mul_base_u64(w);
-        }
-        let c_all_b = self.mesh.commit_reveal(&mut self.rng, b"pm/mul-c", &chk_v.to_le_bytes(), false)?;
-        let mut c_open = 0u64;
-        for cb in &c_all_b {
-            if cb.len() != 8 {
-                return Ok(None);
+            let w = field::sample_ext3(&mut chi_res);
+            let mut rv_k = [0u64; 3];
+            let mut rm_k = [Ext5::ZERO; 3];
+            for l in 0..3 {
+                let dl_k = d_open[l * len + k];
+                let cl_idx = (1 + l) * len + k;
+                rv_k[l] = field::sub(field::sub(field::mul(r_chal.0[l], c_val[k]), c_val[cl_idx]), field::mul(dl_k, bv.v[k]));
+                rm_k[l] = c_mac[k].mul_base_u64(r_chal.0[l]) - c_mac[cl_idx] - bv.m[k].mul_base_u64(dl_k);
             }
-            let value = field::decode_fp(cb)?;
-            c_open = field::add(c_open, value);
+            let (wv, wm) = ext3_mul_auth(w, rv_k, rm_k);
+            chk_v = chk_v.add(wv);
+            for l in 0..3 {
+                chk_m[l] += wm[l];
+            }
         }
-        if c_open != 0 {
+        let c_all_b = self.mesh.commit_reveal(&mut self.rng, b"pm/mul-c", &chk_v.to_bytes(), false)?;
+        let mut c_open = Ext3::ZERO;
+        for cb in &c_all_b {
+            let part = match field::decode_ext3(cb) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            c_open = c_open.add(part);
+        }
+        if c_open != Ext3::ZERO {
             return Ok(None);
         }
-        sigma += chk_m - alpha.mul_base_u64(c_open);
+        tr.extend_from_slice(&c_open.to_bytes());
+        let mut chi_c = challenge(&tr);
+        chi_c.absorb_u64(0xE1E5);
+        for l in 0..3 {
+            sigma += field::sample_ext5(&mut chi_c) * (chk_m[l] - alpha.mul_base_u64(c_open.0[l]));
+        }
         let sig_all = self.mesh.commit_reveal(&mut self.rng, b"pm/mul-sig", &sigma.to_bytes(), false)?;
         if sum_canonical_ext(&sig_all)? != Ext5::ZERO {
             return Ok(None);
@@ -1834,6 +1992,10 @@ impl PlasticCustodian {
         let rejected = || Step::Destroy(W::default().u8(0).0);
         let b = rm.pending_query_batch.take().unwrap_or_else(|| rm.take_batch());
         let alpha = rm.alpha;
+        let state_head = rm.state_head();
+        if rm.chain_heads[id] != state_head {
+            return Err(invalid("live query head changed"));
+        }
 
         let mut qr_in = Zeroizing::new(Vec::with_capacity(DK + n_cands));
         qr_in.extend_from_slice(q_i);
@@ -1868,14 +2030,28 @@ impl PlasticCustodian {
             if self.fault == Fault::TamperQueryScore && !u_open.is_empty() {
                 u_open[0] = field::add(u_open[0], 1);
             }
-            return Ok(Step::Keep(W::default().u8(1).fps(&u_open).0));
+            let digest = query_reply_digest(realm, b, id, &state_head, &u_open);
+            let sig = self.signing_key.sign(&digest).0;
+            return Ok(Step::Keep(
+                W::default()
+                    .u8(1)
+                    .u64(b)
+                    .bytes(&state_head)
+                    .fps(&u_open)
+                    .bytes(&sig)
+                    .0,
+            ));
         }
 
-        // Step 1: Authenticated dot products [b_e] = <[V_e], [xq]> via N-of-N Beaver masks (tx, tys).
-        let dot_rand = Zeroizing::new(sample_fps_os(&mut self.rng, (2 + num_e) * DK));
+        // Step 1: Authenticated dot products [b_e] = <[V_e], [xq]> via N-of-N Beaver masks (tx, tx_comp, tys).
+        let dot_rand = Zeroizing::new(sample_fps_os(&mut self.rng, (4 + num_e) * DK));
         let dot_macs = rm.ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &dot_rand)?;
         let tx = Self::slice_avec(&dot_rand, &dot_macs, 0, DK);
-        let tx2 = Self::slice_avec(&dot_rand, &dot_macs, DK, DK);
+        let tx_comp = [
+            Self::slice_avec(&dot_rand, &dot_macs, DK, DK),
+            Self::slice_avec(&dot_rand, &dot_macs, 2 * DK, DK),
+            Self::slice_avec(&dot_rand, &dot_macs, 3 * DK, DK),
+        ];
         let mut tys = Vec::with_capacity(num_e);
         let mut open_sh = Vec::with_capacity((1 + num_e) * DK);
         let mut open_macs = Vec::with_capacity(1 + num_e);
@@ -1887,7 +2063,7 @@ impl PlasticCustodian {
         let mut a_mac = Vec::with_capacity(num_e * n_cands);
         for (ei, &eid) in eids.iter().enumerate() {
             let ep = &rm.table[&eid];
-            let ty = Self::slice_avec(&dot_rand, &dot_macs, (2 + ei) * DK, DK);
+            let ty = Self::slice_avec(&dot_rand, &dot_macs, (4 + ei) * DK, DK);
             open_sh.extend((0..DK).map(|k| field::sub(ep.v.v[k], ty.v[k])));
             open_macs.push((0..DK).map(|k| ep.v.m[k] - ty.m[k]).collect::<Vec<_>>());
             tys.push(ty);
@@ -1898,7 +2074,7 @@ impl PlasticCustodian {
         }
 
         let z_res =
-            Self::auth_dot_triples(&mut self.mesh, &mut self.rng, &mut rm.ole, alpha, b, &tx, &tx2, &tys, b"pm/q-dot")?;
+            Self::auth_dot_triples(&mut self.mesh, &mut self.rng, &mut rm.ole, alpha, b, &tx, &tx_comp, &tys, b"pm/q-dot")?;
         let Some((z_val, z_mac)) = z_res else {
             return Ok(rejected());
         };
@@ -2024,7 +2200,17 @@ impl PlasticCustodian {
         if self.fault == Fault::TamperQueryScore && !u_open.is_empty() {
             u_open[0] = field::add(u_open[0], 1);
         }
-        Ok(Step::Keep(W::default().u8(1).fps(&u_open).0))
+        let digest = query_reply_digest(realm, b, id, &state_head, &u_open);
+        let sig = self.signing_key.sign(&digest).0;
+        Ok(Step::Keep(
+            W::default()
+                .u8(1)
+                .u64(b)
+                .bytes(&state_head)
+                .fps(&u_open)
+                .bytes(&sig)
+                .0,
+        ))
     }
 
     fn revoke(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
@@ -2486,7 +2672,7 @@ impl PlasticOwner {
         let mut parts = Vec::with_capacity(n_parties);
         let (mut batch, mut eps_commit) = (0u64, [0u8; 32]);
         for (i, rep) in r.iter().enumerate() {
-            if rep.len() != 209 + SIGNATURE_LEN || [(9,32), (49,32), (89,32), (129,40)].iter()
+            if rep.len() != 241 + SIGNATURE_LEN || [(9,32), (49,32), (89,32), (129,40)].iter()
                 .any(|&(i,n)| rep[i..i+8] != u64::to_le_bytes(n)) { return Err(invalid("signed ingest framing")); }
             let mut rr = R::new(rep);
             let reject = IngestReject::from_code(rr.u8()?).ok_or_else(|| invalid("reject code"))?;
@@ -2502,21 +2688,26 @@ impl PlasticOwner {
                 seed: rr.bytes()?.try_into().map_err(|_| invalid("seed"))?,
                 state_commit: rr.bytes()?.try_into().map_err(|_| invalid("state_commit"))?,
                 sigma: canonical_ext(rr.bytes()?)?,
-                zero: rr.u64()?,
+                zero: Ext3([rr.u64()?, rr.u64()?, rr.u64()?]),
                 n_x: rr.u64()?,
                 n_u: rr.u64()?,
-                freivalds: rr.u64()?,
+                freivalds: Ext3([rr.u64()?, rr.u64()?, rr.u64()?]),
                 reject,
             });
         }
         let receipt = EpisodeUpdateReceipt { realm, episode: eid, batch, eps_commit, parts };
-        if receipt.parts.iter().any(|p| [p.zero, p.n_x, p.n_u, p.freivalds].iter().any(|&v| v >= P61)) {
+        if receipt.parts.iter().any(|p| {
+            [p.n_x, p.n_u].iter().any(|&v| v >= P61)
+                || p.zero.0.iter().any(|&v| v >= P61)
+                || p.freivalds.0.iter().any(|&v| v >= P61)
+        }) {
             return Err(invalid("noncanonical ingest scalar"));
         }
         let (_, zero, fr, nx, nu) = receipt.totals();
         let heads: Vec<[u8; 32]> = receipt.parts.iter().map(|part| part.state_commit).collect();
+        let scalar_totals = [zero.0[0], zero.0[1], zero.0[2], nx, nu, fr.0[0], fr.0[1], fr.0[2]];
         for (i, reply) in r.iter().enumerate() {
-            let context = head_context(&prev[i], &heads, &[zero, nx, nu, fr]);
+            let context = head_context(&prev[i], &heads, &scalar_totals);
             verify_head(reply, &self.custodian_pks[i], cmd::INGEST_COMMIT, realm, eid, i, &context)?;
         }
         let verdict = receipt.verify();
@@ -2567,14 +2758,38 @@ impl PlasticOwner {
             })
             .collect();
         let r = self.call_all(msgs)?;
-        let mut rs: Vec<R> = r.iter().map(|b| R::new(b)).collect();
-        for reader in &mut rs {
-            if reader.u8()? == 0 {
-                return Ok(None);
-            }
+        if r.iter().any(|rep| rep.as_slice() == [0u8]) {
+            return Ok(None);
         }
-        let us: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
-        if us[0].len() != n || us.iter().skip(1).any(|u| u != &us[0]) {
+        let prior = self.realm_commits.get(&realm).ok_or_else(|| invalid("unknown realm head"))?;
+        let expected_len = 65 + 8 * n + SIGNATURE_LEN;
+        let mut batches = Vec::with_capacity(n_parties);
+        let mut us = Vec::with_capacity(n_parties);
+        for (i, rep) in r.iter().enumerate() {
+            if rep.len() != expected_len {
+                return Err(invalid("signed query framing"));
+            }
+            let mut rr = R::new(rep);
+            if rr.u8()? != 1 {
+                return Err(invalid("query status"));
+            }
+            let b_i = rr.u64()?;
+            let head_i: [u8; 32] = rr.bytes()?.try_into().map_err(|_| invalid("query state_head"))?;
+            let u_i = rr.fps()?;
+            let sig_i: [u8; SIGNATURE_LEN] = rr.bytes()?.try_into().map_err(|_| invalid("query signature"))?;
+            if u_i.len() != n {
+                return Err(invalid("query score length"));
+            }
+            let digest = query_reply_digest(realm, b_i, i, &head_i, &u_i);
+            verify_ed448_strict(&self.custodian_pks[i], &digest, &sig_i)
+                .map_err(|_| invalid("invalid query reply signature"))?;
+            if head_i != prior[i] {
+                return Err(invalid("query state head mismatch"));
+            }
+            batches.push(b_i);
+            us.push(u_i);
+        }
+        if batches.iter().skip(1).any(|&b_i| b_i != batches[0]) || us.iter().skip(1).any(|u| u != &us[0]) {
             return Ok(None);
         }
         let mut out = Vec::with_capacity(n);
@@ -2668,6 +2883,27 @@ mod signed_head_tests {
             assert!(verify_head(&reply, &pk, op, 7, 11, 2, &prev).is_err());
         }
     }
+
+    #[test]
+    fn signatures_bind_query_replies_to_realm_batch_role_state_head_and_scores() {
+        let key = Ed448SigningKey::from_seed([9; SECRET_KEY_LEN]);
+        let pk = key.verifying_key().0;
+        let head = [0x42u8; 32];
+        let scores = [11u64, 22, 33, 44];
+        let digest = query_reply_digest(7, 13, 2, &head, &scores);
+        let sig = key.sign(&digest).0;
+        assert!(verify_ed448_strict(&pk, &digest, &sig).is_ok());
+
+        for bad_digest in [
+            query_reply_digest(8, 13, 2, &head, &scores),
+            query_reply_digest(7, 14, 2, &head, &scores),
+            query_reply_digest(7, 13, 1, &head, &scores),
+            query_reply_digest(7, 13, 2, &[0x43u8; 32], &scores),
+            query_reply_digest(7, 13, 2, &head, &[11u64, 22, 33, 45]),
+        ] {
+            assert!(verify_ed448_strict(&pk, &bad_digest, &sig).is_err());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2753,7 +2989,7 @@ mod realm_lifecycle_tests {
         assert_eq!(parse_poisoned_reply(&frame), Some(0x0102_0304_0506_0708));
         assert_eq!(frame[0], 0xFF);
         // Status bytes and reject codes of real replies are all below 0xFF.
-        for reply in [&[0u8][..], &[1], &[0; 8], &[5; 209 + SIGNATURE_LEN], &frame[..frame.len() - 1], &[frame.as_slice(), &[0]].concat()] {
+        for reply in [&[0u8][..], &[1], &[0; 8], &[5; 241 + SIGNATURE_LEN], &frame[..frame.len() - 1], &[frame.as_slice(), &[0]].concat()] {
             assert_eq!(parse_poisoned_reply(reply), None);
         }
     }

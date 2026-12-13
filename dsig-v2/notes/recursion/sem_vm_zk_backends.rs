@@ -116,7 +116,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, profile: BinZkP
     for rep in 0..prove_reps {
         eprintln!("-- rep {rep} prove");
         let t0 = Instant::now();
-        let p = prog.prove_zk(exec, profile, [0x5a; 32]).expect("prove zk");
+        let p = prog.prove_zk_with_fixed_seed_for_testing(exec, profile, [0x5a; 32]).expect("prove zk");
         best_prove = best_prove.min(t0.elapsed().as_secs_f64());
         proof = Some(p);
     }

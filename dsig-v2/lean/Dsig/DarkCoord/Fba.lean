@@ -92,14 +92,14 @@ def linEqs : List R1csLin → List R1csLin → TB → TB
 
 /-! ## 2. The templates -/
 
-def orderNumParams : Nat := 63
+def orderNumParams : Nat := 62
 /-- `d`, filled (sell, buy), demand, strict demand, supply, strict supply, earlier supply, closed
     (sell, buy). -/
 def numInputs : Nat := 10
 def numOutputs : Nat := 9
 
 def inW (np k : Nat) : R1csLin := R1csLin.wire (np + k)
-def noteW (j : Nat) : R1csLin := R1csLin.wire (22 + j)
+def noteW (j : Nat) : R1csLin := R1csLin.wire (21 + j)
 
 def headB : TB :=
   let d := unpackBits 6 TB.empty
@@ -110,7 +110,7 @@ def headB : TB :=
 def orderBody (b : TB) : List R1csLin × TB :=
   let i := inW orderNumParams
   let d := i 0
-  let pTick := R1csLin.wire 62
+  let pTick := R1csLin.wire 61
   let qty := unpackBits 16 b
   let tick := unpackBits 6 qty.2
   let buy := unpackBits 1 tick.2
@@ -134,12 +134,12 @@ def orderBody (b : TB) : List R1csLin × TB :=
   let hiTerms := (List.range 6).map (fun j => (tick.1.1.getD j R1csLin.zero, noteW (32 + j), j)) ++
     [(buyL, noteW 38, 6)]
   let lo := xorSum loTerms R1csLin.zero keys.2
-  let hi := xorSum hiTerms (linScale (Fp61.ofNat (2 ^ 7)) (R1csLin.wire 61)) lo.2
+  let hi := xorSum hiTerms (linScale (Fp61.ofNat (2 ^ 7)) (R1csLin.wire 60)) lo.2
   let b3 := linEq k0 lo.1 hi.2
   let b4 := linEq k1 hi.1 b3
   let salts := allocBases 8 b4
-  let sealed := sealFromR (paramWires 0 16)
-    (pairsFlat ([(packed, R1csLin.zero), (k0, k1)] ++ saltPairs salts.1)) (paramWires 16 6) salts.2
+  let sealed := sealFromR (paramWires 0 8)
+    (pairsFlat ([(packed, R1csLin.zero), (k0, k1)] ++ saltPairs salts.1)) (paramWires 8 13) salts.2
   let e := eligR tick.1.2 buyL d 6 sealed
   let strict := e.1.1
   let at_ := e.1.2

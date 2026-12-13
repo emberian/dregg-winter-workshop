@@ -395,19 +395,62 @@ theorem poolSpendCircuit_sat_implies_member
 
 /-! ## Pool soundness -/
 
-/-- A collision of the 256-bit truncation of one-block `TurboSHAKE256`: two distinct word
-messages under one tag, each fitting one rate block, with equal 4-word digests. -/
-def TurboShakeCollision : Prop :=
+/-- One sponge call: the domain tag and the word message it absorbs. -/
+abbrev SpongeQuery := List UInt8 × List (BitVec 64)
+
+/-- A collision of the 256-bit truncation of one-block `TurboSHAKE256` **between two of the listed
+sponge calls** `qs`: two distinct word messages under one tag, each fitting one rate block, with
+equal 4-word digests, both drawn from `qs`.
+
+The pair is taken from the finite list `qs` and never from the whole message space, so the
+predicate is false whenever the listed calls have pairwise distinct digests. In particular a
+counting argument over the message space does not prove it (`not_traceCollision_nil`,
+`not_traceCollision_singleton`). -/
+def TraceCollision (qs : List SpongeQuery) : Prop :=
   ∃ (tag : List UInt8) (a b : List (BitVec 64)),
+    (tag, a) ∈ qs ∧ (tag, b) ∈ qs ∧
     tag.length + 8 * a.length ≤ 135 ∧ tag.length + 8 * b.length ≤ 135 ∧
       a ≠ b ∧ hash32Lo tag a = hash32Lo tag b
 
-def emptyLeaf : List (BitVec 64) := List.replicate 4 0#64
+theorem TraceCollision.mono {qs qs' : List SpongeQuery} (hsub : ∀ q ∈ qs, q ∈ qs')
+    (h : TraceCollision qs) : TraceCollision qs' := by
+  obtain ⟨tag, a, b, ha, hb, la, lb, hne, heq⟩ := h
+  exact ⟨tag, a, b, hsub _ ha, hsub _ hb, la, lb, hne, heq⟩
 
-/-- A note whose leaf digest is the all-zero empty leaf. -/
-def EmptyPreimage : Prop :=
-  ∃ seed salt : List (BitVec 64),
-    seed.length = 4 ∧ salt.length = 4 ∧ noteLeaf seed salt = emptyLeaf
+/-- Two explicit calls under one tag with distinct messages and equal digests. -/
+theorem TraceCollision.pair {tag : List UInt8} {a b : List (BitVec 64)}
+    (la : tag.length + 8 * a.length ≤ 135) (lb : tag.length + 8 * b.length ≤ 135)
+    (hne : a ≠ b) (heq : hash32Lo tag a = hash32Lo tag b) :
+    TraceCollision [(tag, a), (tag, b)] :=
+  ⟨tag, a, b, List.mem_cons_self .., List.mem_cons_of_mem _ (List.mem_cons_self ..), la, lb,
+    hne, heq⟩
+
+theorem not_traceCollision_nil : ¬ TraceCollision [] := by
+  rintro ⟨_, _, _, ha, -⟩
+  exact nomatch ha
+
+theorem not_traceCollision_singleton (q : SpongeQuery) : ¬ TraceCollision [q] := by
+  rintro ⟨tag, a, b, ha, hb, -, -, hne, -⟩
+  rw [List.mem_singleton] at ha hb
+  exact hne (congrArg Prod.snd (ha.trans hb.symm))
+
+/-- A pair collision is exactly a distinct pair with equal digests: nothing else proves it. -/
+theorem traceCollision_pair_iff (tag : List UInt8) (a b : List (BitVec 64)) :
+    TraceCollision [(tag, a), (tag, b)] ↔
+      tag.length + 8 * a.length ≤ 135 ∧ tag.length + 8 * b.length ≤ 135 ∧ a ≠ b ∧
+        hash32Lo tag a = hash32Lo tag b := by
+  constructor
+  · rintro ⟨t, x, y, hx, hy, lx, ly, hne, heq⟩
+    simp only [List.mem_cons, Prod.mk.injEq, List.not_mem_nil, or_false] at hx hy
+    rcases hx with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> rcases hy with ⟨-, rfl⟩ | ⟨-, rfl⟩
+    · exact absurd rfl hne
+    · exact ⟨lx, ly, hne, heq⟩
+    · exact ⟨ly, lx, fun e => hne e.symm, heq.symm⟩
+    · exact absurd rfl hne
+  · rintro ⟨la, lb, hne, heq⟩
+    exact TraceCollision.pair la lb hne heq
+
+def emptyLeaf : List (BitVec 64) := List.replicate 4 0#64
 
 /-- Node `j` at height `k` of the 4-ary tree over the leaves `lf`. -/
 def treeNode (lf : Nat → List (BitVec 64)) : Nat → Nat → List (BitVec 64)
@@ -473,6 +516,45 @@ theorem pathIdx_lt : ∀ (ps : List QuadStep) (j : Nat), (∀ s ∈ ps, StepWF s
     show pathIdx ps (4 * j + s.1) < (j + 1) * 4 ^ (ps.length + 1)
     exact Nat.lt_of_lt_of_le h1 h2
 
+/-- The message a node call absorbs: its four children in order. -/
+def nodeMsg (c0 c1 c2 c3 : List (BitVec 64)) : List (BitVec 64) := c0 ++ (c1 ++ (c2 ++ c3))
+
+/-- The node message of one path step: `cur` inserted at position `s.1` among the siblings. -/
+def climbMsg (s : QuadStep) (cur : List (BitVec 64)) : List (BitVec 64) :=
+  if s.1 = 0 then nodeMsg cur s.2.1 s.2.2.1 s.2.2.2
+  else if s.1 = 1 then nodeMsg s.2.1 cur s.2.2.1 s.2.2.2
+  else if s.1 = 2 then nodeMsg s.2.1 s.2.2.1 cur s.2.2.2
+  else nodeMsg s.2.1 s.2.2.1 s.2.2.2 cur
+
+/-- The node calls made when a path `ps` from `L` is checked against node `j` of the tree over
+`lf`: at each level, the call the path makes and the call the tree makes at the node the path
+claims to reach. `2 * ps.length` calls. -/
+def pathQueries (lf : Nat → List (BitVec 64)) :
+    List QuadStep → List (BitVec 64) → Nat → List SpongeQuery
+  | [], _, _ => []
+  | s :: ps, L, j =>
+    [(nodeTag, climbMsg s (pathRoot ps L)),
+     (nodeTag, nodeMsg (treeNode lf ps.length (4 * j)) (treeNode lf ps.length (4 * j + 1))
+       (treeNode lf ps.length (4 * j + 2)) (treeNode lf ps.length (4 * j + 3)))] ++
+      pathQueries lf ps L (4 * j + s.1)
+
+theorem pathQueries_length (lf : Nat → List (BitVec 64)) :
+    ∀ (ps : List QuadStep) (L : List (BitVec 64)) (j : Nat),
+      (pathQueries lf ps L j).length = 2 * ps.length
+  | [], _, _ => rfl
+  | s :: ps, L, j => by
+    simp only [pathQueries, List.length_append, List.length_cons, List.length_nil,
+      pathQueries_length lf ps L (4 * j + s.1)]
+    omega
+
+/-- A depth-`d` path from `L` that reaches the root of the tree over `lf` and claims leaf slot
+`idx`, two of whose `2 * d` node calls (the path's and the tree's) collide. -/
+def PathCollision (lf : Nat → List (BitVec 64)) (d : Nat) (L : List (BitVec 64)) (idx : Nat) :
+    Prop :=
+  ∃ ps : List QuadStep,
+    ps.length = d ∧ (∀ s ∈ ps, StepWF s) ∧ pathRoot ps L = treeNode lf d 0 ∧
+      pathIdx ps 0 = idx ∧ TraceCollision (pathQueries lf ps L 0)
+
 theorem node_msg_bound {a0 a1 a2 a3 : List (BitVec 64)}
     (h0 : a0.length = 4) (h1 : a1.length = 4) (h2 : a2.length = 4) (h3 : a3.length = 4) :
     nodeTag.length + 8 * (a0 ++ (a1 ++ (a2 ++ a3))).length ≤ 135 := by
@@ -480,27 +562,28 @@ theorem node_msg_bound {a0 a1 a2 a3 : List (BitVec 64)}
   simp only [List.length_append]
   omega
 
-/-- Equal node digests have equal children, or exhibit a collision. -/
+/-- Equal node digests have equal children, or the two node calls collide. -/
 theorem quadNode_inj_or {a0 a1 a2 a3 b0 b1 b2 b3 : List (BitVec 64)}
     (ha : a0.length = 4 ∧ a1.length = 4 ∧ a2.length = 4 ∧ a3.length = 4)
     (hb : b0.length = 4 ∧ b1.length = 4 ∧ b2.length = 4 ∧ b3.length = 4)
     (h : quadNode a0 a1 a2 a3 = quadNode b0 b1 b2 b3) :
-    TurboShakeCollision ∨ (a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3) := by
+    TraceCollision [(nodeTag, nodeMsg a0 a1 a2 a3), (nodeTag, nodeMsg b0 b1 b2 b3)] ∨
+      (a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3) := by
   by_cases heq : a0 ++ (a1 ++ (a2 ++ a3)) = b0 ++ (b1 ++ (b2 ++ b3))
   · obtain ⟨e0, r0⟩ := List.append_inj heq (ha.1.trans hb.1.symm)
     obtain ⟨e1, r1⟩ := List.append_inj r0 (ha.2.1.trans hb.2.1.symm)
     obtain ⟨e2, e3⟩ := List.append_inj r1 (ha.2.2.1.trans hb.2.2.1.symm)
     exact Or.inr ⟨e0, e1, e2, e3⟩
-  · exact Or.inl ⟨nodeTag, a0 ++ (a1 ++ (a2 ++ a3)), b0 ++ (b1 ++ (b2 ++ b3)),
-      node_msg_bound ha.1 ha.2.1 ha.2.2.1 ha.2.2.2, node_msg_bound hb.1 hb.2.1 hb.2.2.1 hb.2.2.2,
-      heq, h⟩
+  · exact Or.inl (TraceCollision.pair
+      (node_msg_bound ha.1 ha.2.1 ha.2.2.1 ha.2.2.2) (node_msg_bound hb.1 hb.2.1 hb.2.2.1 hb.2.2.2)
+      heq h)
 
-/-- A path from `L` to node `j` of the tree ends at the leaf slot `pathIdx ps j`, or exhibits a
-collision. -/
+/-- A path from `L` to node `j` of the tree ends at the leaf slot `pathIdx ps j`, or two of the
+node calls of the check collide. -/
 theorem pathRoot_extract (lf : Nat → List (BitVec 64)) (hlf : ∀ j, (lf j).length = 4) :
     ∀ (ps : List QuadStep) (L : List (BitVec 64)) (j : Nat),
       L.length = 4 → (∀ s ∈ ps, StepWF s) → pathRoot ps L = treeNode lf ps.length j →
-      TurboShakeCollision ∨ L = lf (pathIdx ps j)
+      TraceCollision (pathQueries lf ps L j) ∨ L = lf (pathIdx ps j)
   | [], _, _, _, _, h => Or.inr h
   | (p, s0, s1, s2) :: ps, L, j, hL, hs, h => by
     have hwf : StepWF (p, s0, s1, s2) := hs _ (List.mem_cons_self ..)
@@ -511,84 +594,111 @@ theorem pathRoot_extract (lf : Nat → List (BitVec 64)) (hlf : ∀ j, (lf j).le
     have hps : ∀ s ∈ ps, StepWF s := fun s hs' => hs s (List.mem_cons_of_mem _ hs')
     have hX := pathRoot_length ps L hL
     have hT := treeNode_length lf hlf ps.length
+    have hhead : ∀ {m : List (BitVec 64)}, m = climbMsg (p, s0, s1, s2) (pathRoot ps L) →
+        TraceCollision [(nodeTag, m),
+          (nodeTag, nodeMsg (treeNode lf ps.length (4 * j)) (treeNode lf ps.length (4 * j + 1))
+            (treeNode lf ps.length (4 * j + 2)) (treeNode lf ps.length (4 * j + 3)))] →
+        TraceCollision (pathQueries lf ((p, s0, s1, s2) :: ps) L j) := fun hm hc => by
+      subst hm
+      exact hc.mono fun q hq => List.mem_append_left _ hq
+    have htail : TraceCollision (pathQueries lf ps L (4 * j + p)) ∨
+          L = lf (pathIdx ps (4 * j + p)) →
+        TraceCollision (pathQueries lf ((p, s0, s1, s2) :: ps) L j) ∨
+          L = lf (pathIdx ((p, s0, s1, s2) :: ps) j) := fun r =>
+      r.imp (fun hc => hc.mono fun q hq => List.mem_append_right _ hq) id
     have hp' : p = 0 ∨ p = 1 ∨ p = 2 ∨ p = 3 := by omega
     rcases hp' with rfl | rfl | rfl | rfl
     · have h' : quadNode (pathRoot ps L) s0 s1 s2 =
           quadNode (treeNode lf ps.length (4 * j)) (treeNode lf ps.length (4 * j + 1))
             (treeNode lf ps.length (4 * j + 2)) (treeNode lf ps.length (4 * j + 3)) := h
       rcases quadNode_inj_or ⟨hX, h0, h1, h2⟩ ⟨hT _, hT _, hT _, hT _⟩ h' with hc | ⟨e, -, -, -⟩
-      · exact Or.inl hc
-      · have r := pathRoot_extract lf hlf ps L (4 * j) hL hps e
-        simpa [pathIdx] using r
+      · exact Or.inl (hhead rfl hc)
+      · exact htail (pathRoot_extract lf hlf ps L (4 * j + 0) hL hps e)
     · have h' : quadNode s0 (pathRoot ps L) s1 s2 =
           quadNode (treeNode lf ps.length (4 * j)) (treeNode lf ps.length (4 * j + 1))
             (treeNode lf ps.length (4 * j + 2)) (treeNode lf ps.length (4 * j + 3)) := h
       rcases quadNode_inj_or ⟨h0, hX, h1, h2⟩ ⟨hT _, hT _, hT _, hT _⟩ h' with hc | ⟨-, e, -, -⟩
-      · exact Or.inl hc
-      · have r := pathRoot_extract lf hlf ps L (4 * j + 1) hL hps e
-        simpa [pathIdx] using r
+      · exact Or.inl (hhead rfl hc)
+      · exact htail (pathRoot_extract lf hlf ps L (4 * j + 1) hL hps e)
     · have h' : quadNode s0 s1 (pathRoot ps L) s2 =
           quadNode (treeNode lf ps.length (4 * j)) (treeNode lf ps.length (4 * j + 1))
             (treeNode lf ps.length (4 * j + 2)) (treeNode lf ps.length (4 * j + 3)) := h
       rcases quadNode_inj_or ⟨h0, h1, hX, h2⟩ ⟨hT _, hT _, hT _, hT _⟩ h' with hc | ⟨-, -, e, -⟩
-      · exact Or.inl hc
-      · have r := pathRoot_extract lf hlf ps L (4 * j + 2) hL hps e
-        simpa [pathIdx] using r
+      · exact Or.inl (hhead rfl hc)
+      · exact htail (pathRoot_extract lf hlf ps L (4 * j + 2) hL hps e)
     · have h' : quadNode s0 s1 s2 (pathRoot ps L) =
           quadNode (treeNode lf ps.length (4 * j)) (treeNode lf ps.length (4 * j + 1))
             (treeNode lf ps.length (4 * j + 2)) (treeNode lf ps.length (4 * j + 3)) := h
       rcases quadNode_inj_or ⟨h0, h1, h2, hX⟩ ⟨hT _, hT _, hT _, hT _⟩ h' with hc | ⟨-, -, -, e⟩
-      · exact Or.inl hc
-      · have r := pathRoot_extract lf hlf ps L (4 * j + 3) hL hps e
-        simpa [pathIdx] using r
+      · exact Or.inl (hhead rfl hc)
+      · exact htail (pathRoot_extract lf hlf ps L (4 * j + 3) hL hps e)
+
+/-- A depth-`d` path from `L` reaching the root of the tree over `lf` at slot `idx` either
+exhibits a `PathCollision` on that very path, or `L` is the leaf stored at `idx`. -/
+theorem member_extract (lf : Nat → List (BitVec 64)) (hlf : ∀ j, (lf j).length = 4)
+    {d : Nat} {L : List (BitVec 64)} {idx : Nat} (hL : L.length = 4)
+    (ps : List QuadStep) (hlen : ps.length = d) (hwf : ∀ s ∈ ps, StepWF s)
+    (hroot : pathRoot ps L = treeNode lf d 0) (hidx : pathIdx ps 0 = idx) :
+    PathCollision lf d L idx ∨ L = lf idx := by
+  have hroot' : pathRoot ps L = treeNode lf ps.length 0 :=
+    hroot.trans (congrArg (fun k => treeNode lf k 0) hlen.symm)
+  rcases pathRoot_extract lf hlf ps L 0 hL hwf hroot' with hc | hl
+  · exact Or.inl ⟨ps, hlen, hwf, hroot, hidx, hc⟩
+  · exact Or.inr (hidx ▸ hl)
+
+/-- If equal digests under one tag force equal messages among the listed calls, the list has no
+`TraceCollision`. -/
+theorem not_traceCollision_of_all_eq {qs : List SpongeQuery}
+    (h : ∀ q₁ ∈ qs, ∀ q₂ ∈ qs, q₁.1 = q₂.1 → hash32Lo q₁.1 q₁.2 = hash32Lo q₂.1 q₂.2 →
+      q₁.2 = q₂.2) : ¬ TraceCollision qs := by
+  rintro ⟨tag, a, b, ha, hb, -, -, hne, heq⟩
+  exact hne (h _ ha _ hb rfl heq)
 
 /-- **Pool spend soundness.** Against any pool `leaves` with root `poolRoot leaves`, a satisfying
-trace yields a one-block `TurboSHAKE256` digest collision, a note preimage of the empty leaf, or
-an occupied slot `j < 4 ^ quadDepth` holding `noteLeaf seed salt` with
-`nf = noteNullifier seed salt`. -/
+trace yields a note `(seed, salt)` with `nf = noteNullifier seed salt` and a slot
+`j < 4 ^ quadDepth` such that: the slot holds `noteLeaf seed salt`; or the note's leaf digest is
+the empty leaf; or the trace's own path to the root collides with the tree
+(`PathCollision`, a collision among the `2 * quadDepth` node calls of that path). -/
 theorem poolSpendCircuit_sound (leaves : Pool)
     (hleaves : ∀ j d, leaves j = some d → d.length = 4)
     (nf binding : List (BitVec 64)) (hnf : nf.length = 4) (hbinding : binding.length = 4)
     (w : Nat → BitVec 64)
     (h : poolSpendCircuit.Sat (poolRoot leaves ++ nf ++ binding) w) :
-    TurboShakeCollision ∨ EmptyPreimage ∨
-      ∃ (j : Nat) (seed salt : List (BitVec 64)),
-        j < 4 ^ quadDepth ∧ seed.length = 4 ∧ salt.length = 4 ∧
-        leaves j = some (noteLeaf seed salt) ∧ nf = noteNullifier seed salt := by
+    ∃ (j : Nat) (seed salt : List (BitVec 64)),
+      j < 4 ^ quadDepth ∧ seed.length = 4 ∧ salt.length = 4 ∧ nf = noteNullifier seed salt ∧
+        (PathCollision (poolLeaf leaves) quadDepth (noteLeaf seed salt) j ∨
+          noteLeaf seed salt = emptyLeaf ∨ leaves j = some (noteLeaf seed salt)) := by
   have hroot_len : (poolRoot leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) quadDepth 0
   obtain ⟨seed, salt, hseed, hsalt, hnull, ps, hlen, hwf, hroot⟩ :=
     poolSpendCircuit_sat_implies_member (poolRoot leaves) nf binding hroot_len hnf hbinding w h
-  rw [poolRoot, ← hlen] at hroot
   have hleaf_len : (noteLeaf seed salt).length = 4 := rfl
-  rcases pathRoot_extract (poolLeaf leaves) (poolLeaf_length leaves hleaves) ps _ 0
-    hleaf_len hwf hroot with hc | hl
+  have hidx : pathIdx ps 0 < 4 ^ quadDepth := by
+    have := pathIdx_lt ps 0 hwf
+    rw [hlen] at this
+    simpa using this
+  refine ⟨pathIdx ps 0, seed, salt, hidx, hseed, hsalt, hnull, ?_⟩
+  rcases member_extract (poolLeaf leaves) (poolLeaf_length leaves hleaves) hleaf_len ps hlen hwf
+    hroot rfl with hc | hl
   · exact Or.inl hc
-  · have hidx : pathIdx ps 0 < 4 ^ quadDepth := by
-      have := pathIdx_lt ps 0 hwf
-      rw [hlen] at this
-      simpa using this
-    unfold poolLeaf at hl
+  · unfold poolLeaf at hl
     cases hj : leaves (pathIdx ps 0) with
     | none =>
       rw [hj] at hl
-      dsimp only at hl
-      exact Or.inr (Or.inl ⟨seed, salt, hseed, hsalt, hl⟩)
+      exact Or.inr (Or.inl hl)
     | some d =>
       rw [hj] at hl
-      dsimp only at hl
-      rw [← hl] at hj
-      exact Or.inr (Or.inr ⟨pathIdx ps 0, seed, salt, hidx, hseed, hsalt, hj, hnull⟩)
+      exact Or.inr (Or.inr (congrArg some hl.symm))
 
 /-- **One leaf, one note.** Two different `(seed, salt)` openings of the same leaf digest are a
-collision. -/
+collision between those two note calls. -/
 theorem poolSpend_distinct_nullifiers_collision
     (seed₁ salt₁ seed₂ salt₂ : List (BitVec 64))
     (hs1 : seed₁.length = 4) (ht1 : salt₁.length = 4)
     (hs2 : seed₂.length = 4) (ht2 : salt₂.length = 4)
     (hleaf : noteLeaf seed₁ salt₁ = noteLeaf seed₂ salt₂)
     (hne : (seed₁, salt₁) ≠ (seed₂, salt₂)) :
-    TurboShakeCollision := by
+    TraceCollision [(noteTag, seed₁ ++ salt₁), (noteTag, seed₂ ++ salt₂)] := by
   have hmsg : seed₁ ++ salt₁ ≠ seed₂ ++ salt₂ := by
     intro heq
     obtain ⟨e1, e2⟩ := List.append_inj heq (hs1.trans hs2.symm)
@@ -600,17 +710,17 @@ theorem poolSpend_distinct_nullifiers_collision
   have b2 : noteTag.length + 8 * (seed₂ ++ salt₂).length ≤ 135 := by
     simp only [List.length_append]
     omega
-  exact ⟨noteTag, seed₁ ++ salt₁, seed₂ ++ salt₂, b1, b2, hmsg, hleaf⟩
+  exact TraceCollision.pair b1 b2 hmsg hleaf
 
 /-- **One leaf, one nullifier.** Two openings of the same leaf digest with different nullifiers
-are a collision. -/
+are a collision between those two note calls. -/
 theorem poolSpend_leaf_nullifier_unique
     (seed₁ salt₁ seed₂ salt₂ : List (BitVec 64))
     (hs1 : seed₁.length = 4) (ht1 : salt₁.length = 4)
     (hs2 : seed₂.length = 4) (ht2 : salt₂.length = 4)
     (hleaf : noteLeaf seed₁ salt₁ = noteLeaf seed₂ salt₂)
     (hnf : noteNullifier seed₁ salt₁ ≠ noteNullifier seed₂ salt₂) :
-    TurboShakeCollision :=
+    TraceCollision [(noteTag, seed₁ ++ salt₁), (noteTag, seed₂ ++ salt₂)] :=
   poolSpend_distinct_nullifiers_collision seed₁ salt₁ seed₂ salt₂ hs1 ht1 hs2 ht2 hleaf
     (fun e => hnf (by rw [(Prod.mk.inj e).1, (Prod.mk.inj e).2]))
 

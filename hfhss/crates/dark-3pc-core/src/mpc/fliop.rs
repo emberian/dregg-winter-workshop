@@ -490,8 +490,8 @@ impl<E: Ext3Field> ChalExt3<E> {
 
 /// Base-field (`Au2Ext`) + `Ext3` (`AuthExt3`) outputs of one gate's `Vdpf2` evaluation in one plane.
 pub(super) struct KeyFormsExt3<E: Ext3Field> {
-    /// Base-field forms: `[y, x_mac0, x_mac1, c0, ii, c1, c2, u0_zero, g_wrap, g_guard, g_flag]`.
-    pub base: [(u64, u64, u64); 11],
+    /// Base-field forms: `[y, x_mac0, x_mac1, c0, ii, c1, c2, u0_zero, g_flag]`.
+    pub base: [(u64, u64, u64); 9],
     /// `Ext3` forms: `[a0, b0, cl, al]`.
     pub ext: [AuthExt3<E>; 4],
 }
@@ -549,7 +549,7 @@ fn dot_ext3<E: Ext3Field>(u: &[u64], w: &[E]) -> E {
     E::from_limbs(acc)
 }
 
-/// Evaluate all 11 base-field and 4 `Ext3` linear forms for one spline gate in one plane (`1` `Ext3` pass).
+/// Evaluate all 9 base-field and 4 `Ext3` linear forms for one spline gate in one plane (`1` `Ext3` pass).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn key_forms_ext3<E: Ext3Field>(
     full: &[u64],
@@ -564,9 +564,10 @@ pub(super) fn key_forms_ext3<E: Ext3Field>(
     kd1: u64,
     flag_cut: usize,
 ) -> KeyFormsExt3<E> {
+    let g_lo = (kb_dpf - kb) / 2;
     let hp: Vec<u64> = (0..l).map(|e| E::Base::pow(hl, e)).collect();
     let idx: Vec<u64> = (0..kb_dpf as u64).collect();
-    let mut base = [(0u64, 0u64, 0u64); 11];
+    let mut base = [(0u64, 0u64, 0u64); 9];
     let mut ext = [AuthExt3::<E>::zero(); 4];
     for half in 0..3 {
         let comp = |m: usize| &full[(half * l + m) * kb_dpf..(half * l + m + 1) * kb_dpf];
@@ -596,19 +597,13 @@ pub(super) fn key_forms_ext3<E: Ext3Field>(
             al = al.add(ch.lam[m].mul(dot_ext3(comp(m), &ch.pw)));
         }
         let u0_zero = u0[0];
-        let wrap_end = kb_dpf - top;
-        let g_wrap = if wrap_end > 1 { sum(&u0[1..wrap_end]) } else { 0 };
-        let mut g_guard = u0[(kb_dpf - top) % kb_dpf];
-        for bp in kb + 1..kb_dpf {
-            g_guard = E::Base::add(g_guard, u0[(bp + kb_dpf - top) % kb_dpf]);
-        }
         let mut g_flag = 0u64;
-        for bp in 1..=flag_cut {
+        for bp in g_lo..(g_lo + flag_cut).min(kb_dpf) {
             g_flag = E::Base::add(g_flag, u0[(bp + kb_dpf - top) % kb_dpf]);
         }
-        let bvals = [y, x0, x1, sum(u0), dot_base::<E::Base>(u0, &idx), cm[1], cm[2], u0_zero, g_wrap, g_guard, g_flag];
+        let bvals = [y, x0, x1, sum(u0), dot_base::<E::Base>(u0, &idx), cm[1], cm[2], u0_zero, g_flag];
         let evals = [a0, b0, cl, al];
-        for k in 0..11 {
+        for k in 0..9 {
             match half {
                 0 => base[k].0 = bvals[k],
                 1 => base[k].1 = bvals[k],
@@ -672,6 +667,20 @@ pub(super) struct DeferredMacHalfOpen {
     pub mac_checked: bool,
 }
 
+/// Batched inner-product constraints `coef * sum_{s < stride} x[b*stride + s] * y[b*stride + s] + lin[b] = 0`.
+#[derive(Default, Clone, Debug)]
+struct DotProductBatch {
+    pub stride: usize,
+    pub coef: i64,
+    pub x_share: Au2Ext,
+    pub y_share: Au2Ext,
+    pub lin_share: Au2Ext,
+    pub x_clear_p: Vec<u64>,
+    pub y_clear_p: Vec<u64>,
+    pub x_clear_q: Vec<u64>,
+    pub y_clear_q: Vec<u64>,
+}
+
 /// Per-dealer bucket of accumulated degree-2 quadratic + linear constraints over `ZmExt2`.
 #[derive(Default, Clone, Debug)]
 struct DealerBucket {
@@ -687,8 +696,21 @@ struct DealerBucket {
     y_clear_p: Vec<u64>,
     x_clear_q: Vec<u64>,
     y_clear_q: Vec<u64>,
+    /// Batched inner-product relations `coef * <x_b, y_b> + lin_b = 0` (`0` intermediate product shares dealt).
+    dot_batches: Vec<DotProductBatch>,
+    /// Native `Ext3P x Ext3Q` (`Ext3Q == Ext3M61`) quadratic relations `u_i * v_i + lin_i = 0` (`3` limbs/elem),
+    /// used by `VeriFSS` 3-moment checks (`R^pos, R^sup`).
+    ext3_u_share: Au2Ext,
+    ext3_v_share: Au2Ext,
+    ext3_lin_share: Au2Ext,
+    ext3_u_clear_p: Vec<[u64; 3]>,
+    ext3_v_clear_p: Vec<[u64; 3]>,
+    ext3_u_clear_q: Vec<[u64; 3]>,
+    ext3_v_clear_q: Vec<[u64; 3]>,
     /// Pure linear zero checks `z_k = 0` (3-way `Au2Ext` shares; `0` quadratic cost).
     pure_lin: Au2Ext,
+    /// Native `Ext3P x Ext3Q` linear zero checks `z_k = 0` (`3` limbs/elem; `0` quadratic cost).
+    ext3_pure_lin: Au2Ext,
     /// Deferred `Ext3` spline key-form quadratic checks (`A_0^2 - B_0 = 0`, `C_lambda * A_0 - A_lambda = 0`).
     spline_dealer: Vec<SplineDealerWitness>,
     spline_eval: Vec<SplineEvalForms>,
@@ -699,14 +721,17 @@ struct DealerBucket {
 impl DealerBucket {
     fn is_empty(&self) -> bool {
         self.coef.is_empty()
+            && self.dot_batches.is_empty()
+            && self.ext3_u_share.len() == 0
             && self.pure_lin.len() == 0
+            && self.ext3_pure_lin.len() == 0
             && self.spline_dealer.is_empty()
             && self.spline_eval.is_empty()
             && self.mac_half_opens.is_empty()
     }
 
-    fn num_quad_terms(&self) -> usize {
-        let spline_quads: usize = if !self.spline_eval.is_empty() {
+    fn num_spline_quads(&self) -> usize {
+        if !self.spline_eval.is_empty() {
             self.spline_eval
                 .iter()
                 .map(|s| s.a0_p.len() * (1 + usize::from(s.l > 1)))
@@ -716,12 +741,23 @@ impl DealerBucket {
                 .iter()
                 .map(|s| s.alpha_p.len() * (1 + usize::from(s.l > 1)))
                 .sum()
-        };
-        self.coef.len() + spline_quads
+        }
+    }
+
+    fn num_quad_terms(&self) -> usize {
+        let dot_terms: usize = self.dot_batches.iter().map(|b| b.x_share.len()).sum();
+        let ext3_terms: usize = self.ext3_u_share.len() / 3;
+        self.coef.len() + self.num_spline_quads() + dot_terms + ext3_terms
+    }
+
+    fn num_quad_equations(&self) -> usize {
+        let dot_eqs: usize = self.dot_batches.iter().map(|b| b.lin_share.len()).sum();
+        let ext3_eqs: usize = self.ext3_u_share.len() / 3;
+        self.coef.len() + self.num_spline_quads() + dot_eqs + ext3_eqs
     }
 
     fn num_linear_terms(&self) -> usize {
-        self.pure_lin.len()
+        self.pure_lin.len() + (self.ext3_pure_lin.len() / 3)
     }
 }
 
@@ -859,6 +895,115 @@ impl FlIopBatchAccumulator {
         extend_au2_ext(&mut self.buckets[dealer].pure_lin, z);
     }
 
+    /// Push `batch` inner-product equations of uniform `stride`:
+    /// `coef * sum_{s = 0..stride} x[b*stride + s] * y[b*stride + s] + lin[b] = 0` for `b in 0..batch`,
+    /// folded directly into `dealer`'s FLIOP inner product with `0` intermediate dealt product shares.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_dot_product_checks(
+        &mut self,
+        dealer: usize,
+        me: usize,
+        stride: usize,
+        x: &Au2Ext,
+        y: &Au2Ext,
+        lin: &Au2Ext,
+        coef: i64,
+        x_clear_p: Option<&[u64]>,
+        y_clear_p: Option<&[u64]>,
+        x_clear_q: Option<&[u64]>,
+        y_clear_q: Option<&[u64]>,
+    ) {
+        let batch = lin.len();
+        if batch == 0 || stride == 0 {
+            return;
+        }
+        let total = batch * stride;
+        assert_eq!(x.len(), total);
+        assert_eq!(y.len(), total);
+        let (xcp, ycp, xcq, ycq) = if me == dealer {
+            let xp = x_clear_p.expect("FLIOP prover/dealer requires plaintext x_p");
+            let yp = y_clear_p.expect("FLIOP prover/dealer requires plaintext y_p");
+            let xq = x_clear_q.expect("FLIOP prover/dealer requires plaintext x_q");
+            let yq = y_clear_q.expect("FLIOP prover/dealer requires plaintext y_q");
+            assert_eq!(xp.len(), total);
+            assert_eq!(yp.len(), total);
+            assert_eq!(xq.len(), total);
+            assert_eq!(yq.len(), total);
+            (xp.to_vec(), yp.to_vec(), xq.to_vec(), yq.to_vec())
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+        self.buckets[dealer].dot_batches.push(DotProductBatch {
+            stride,
+            coef,
+            x_share: x.clone(),
+            y_share: y.clone(),
+            lin_share: lin.clone(),
+            x_clear_p: xcp,
+            y_clear_p: ycp,
+            x_clear_q: xcq,
+            y_clear_q: ycq,
+        });
+    }
+
+    /// Push `n` native `Ext3P x Ext3Q` (`Ext3Q == Ext3M61 = GF(M61)[X]/(X^3 - 5)`) degree-2 relations
+    /// `u_i * v_i + lin_i = 0`, where each `Ext3` share is encoded as `3` consecutive `Au2Ext` limbs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_ext3_product_checks(
+        &mut self,
+        dealer: usize,
+        me: usize,
+        u_limbs: &Au2Ext,
+        v_limbs: &Au2Ext,
+        lin_limbs: &Au2Ext,
+        u_clear_p: Option<&[[u64; 3]]>,
+        v_clear_p: Option<&[[u64; 3]]>,
+        u_clear_q: Option<&[[u64; 3]]>,
+        v_clear_q: Option<&[[u64; 3]]>,
+    ) {
+        let len3 = u_limbs.len();
+        assert_eq!(len3 % 3, 0);
+        assert_eq!(v_limbs.len(), len3);
+        assert_eq!(lin_limbs.len(), len3);
+        let n = len3 / 3;
+        if n == 0 {
+            return;
+        }
+        let bk = &mut self.buckets[dealer];
+        extend_au2_ext(&mut bk.ext3_u_share, u_limbs);
+        extend_au2_ext(&mut bk.ext3_v_share, v_limbs);
+        extend_au2_ext(&mut bk.ext3_lin_share, lin_limbs);
+        if me == dealer {
+            let up = u_clear_p.expect("FLIOP prover/dealer requires Ext3 u_clear_p");
+            let vp = v_clear_p.expect("FLIOP prover/dealer requires Ext3 v_clear_p");
+            let uq = u_clear_q.expect("FLIOP prover/dealer requires Ext3 u_clear_q");
+            let vq = v_clear_q.expect("FLIOP prover/dealer requires Ext3 v_clear_q");
+            assert_eq!(up.len(), n);
+            assert_eq!(vp.len(), n);
+            assert_eq!(uq.len(), n);
+            assert_eq!(vq.len(), n);
+            bk.ext3_u_clear_p.extend_from_slice(up);
+            bk.ext3_v_clear_p.extend_from_slice(vp);
+            bk.ext3_u_clear_q.extend_from_slice(uq);
+            bk.ext3_v_clear_q.extend_from_slice(vq);
+        }
+    }
+
+    /// Push `n` native `Ext3P x Ext3Q` linear zero checks `z_i = 0` (`3` `Au2Ext` limbs per `Ext3`).
+    pub fn push_ext3_linear_zeros(&mut self, dealer: usize, z_limbs: &Au2Ext) {
+        assert_eq!(z_limbs.len() % 3, 0);
+        if z_limbs.len() == 0 {
+            return;
+        }
+        extend_au2_ext(&mut self.buckets[dealer].ext3_pure_lin, z_limbs);
+    }
+
+    /// Push a deferred MAC-half check opening for `dealer`'s evaluators `(a, b)`, verified in Stage 1
+    /// before any FLIOP residual opening.
+    pub fn push_deferred_mac_half_check(&mut self, dealer: usize, w: Au2Ext) {
+        self.push_mac_half_open(dealer, w, true);
+    }
+
     pub(super) fn push_mac_half_open(&mut self, dealer: usize, w: Au2Ext, mac_checked: bool) {
         self.buckets[dealer].mac_half_opens.push(DeferredMacHalfOpen { w, mac_checked });
     }
@@ -938,7 +1083,9 @@ impl FlIopBatchAccumulator {
                 for sf in &bk.spline_eval {
                     msg.extend_from_slice(&sf.ch_seed);
                 }
-                if me == a && party.fire("fliop_equivocate_chal") {
+                if (me == a && party.fire("fliop_equivocate_chal"))
+                    || (me == b && party.fire("fliop_equivocate_chal_b"))
+                {
                     msg[0] ^= 0x01;
                 }
                 r1.send(d, msg);
@@ -951,6 +1098,7 @@ impl FlIopBatchAccumulator {
         let mut equivocation_err: Option<MpcError> = None;
 
         for &d in &active {
+            let (a, b) = ((d + 1) % 3, (d + 2) % 3);
             let bk = &buckets[d];
             if me == d {
                 let (ta, tb) = chal_from_ab[d].unwrap();
@@ -960,10 +1108,10 @@ impl FlIopBatchAccumulator {
                 if ma.len() != expected_len || mb.len() != expected_len {
                     equivocation_err = Some(MpcError::Wire(WireError::InvalidLength));
                 } else if ma != mb {
-                    equivocation_err = Some(MpcError::IdentifiableAbort {
-                        culprit: (d + 1) % 3,
+                    equivocation_err = Some(MpcError::UnattributedAbort {
+                        kind: AbortKind::DisputedPair(a.min(b), a.max(b)),
                         stage: party.net.stage.clone(),
-                        reason: format!("FLIOP challenge seed mismatch between evaluators for dealer {d}"),
+                        reason: format!("FLIOP challenge seed mismatch between evaluators ({a}, {b}) for dealer {d}"),
                     });
                 } else {
                     local_gamma_seed[d].copy_from_slice(&ma[..32]);
@@ -1018,7 +1166,10 @@ impl FlIopBatchAccumulator {
         for &d in &active {
             let bk = &buckets[d];
             let m_quad = bk.num_quad_terms();
+            let n_quad_eqs = bk.num_quad_equations();
             let n_pure = bk.pure_lin.len();
+            let n_ext3_pure = bk.ext3_pure_lin.len() / 3;
+            let n_total_gammas = n_quad_eqs + n_pure + n_ext3_pure;
             let sched = fliop_folding_schedule(m_quad);
             max_levels = max_levels.max(sched.len());
 
@@ -1026,9 +1177,9 @@ impl FlIopBatchAccumulator {
             // Note: if `equivocation_err` fired at `d`, `local_gamma_seed[d]` is 0, and `d` will send an abort tag.
             let mut st_p = Stream::new(&local_gamma_seed[d], "rs2e/fliop/gp", bucket_calls[d]);
             let mut st_q = Stream::new(&local_gamma_seed[d], "rs2e/fliop/gq", bucket_calls[d]);
-            let mut gamma_p = Vec::with_capacity(m_quad + n_pure);
-            let mut gamma_q = Vec::with_capacity(m_quad + n_pure);
-            for _ in 0..(m_quad + n_pure) {
+            let mut gamma_p = Vec::with_capacity(n_total_gammas);
+            let mut gamma_q = Vec::with_capacity(n_total_gammas);
+            for _ in 0..n_total_gammas {
                 gamma_p.push(Ext3P::rand(&mut st_p));
                 gamma_q.push(Ext3Q::rand(&mut st_q));
             }
@@ -1042,12 +1193,28 @@ impl FlIopBatchAccumulator {
             let mut c_auth_q = AuthExt3::<Ext3Q>::zero();
 
             // 1. Fold pure linear zeros: L* += sum gamma_k * pure_lin[k], so target C = -L* subtracts them.
-            let pure_base = m_quad;
+            let pure_base = n_quad_eqs;
             for k in 0..n_pure {
                 let lp = AuthExt3::<Ext3P>::from_base_share(bk.pure_lin.p.v[k], bk.pure_lin.p.m[k], bk.pure_lin.p_m1[k]);
                 let lq = AuthExt3::<Ext3Q>::from_base_share(bk.pure_lin.q.v[k], bk.pure_lin.q.m[k], bk.pure_lin.q_m1[k]);
                 c_auth_p = c_auth_p.sub(lp.mul_pub(gamma_p[pure_base + k]));
                 c_auth_q = c_auth_q.sub(lq.mul_pub(gamma_q[pure_base + k]));
+            }
+            let ext3_pure_base = pure_base + n_pure;
+            for k in 0..n_ext3_pure {
+                let o = 3 * k;
+                let lp = AuthExt3 {
+                    v: Ext3P([bk.ext3_pure_lin.p.v[o], bk.ext3_pure_lin.p.v[o + 1], bk.ext3_pure_lin.p.v[o + 2]]),
+                    m0: Ext3P([bk.ext3_pure_lin.p.m[o], bk.ext3_pure_lin.p.m[o + 1], bk.ext3_pure_lin.p.m[o + 2]]),
+                    m1: Ext3P([bk.ext3_pure_lin.p_m1[o], bk.ext3_pure_lin.p_m1[o + 1], bk.ext3_pure_lin.p_m1[o + 2]]),
+                };
+                let lq = AuthExt3 {
+                    v: Ext3Q([bk.ext3_pure_lin.q.v[o], bk.ext3_pure_lin.q.v[o + 1], bk.ext3_pure_lin.q.v[o + 2]]),
+                    m0: Ext3Q([bk.ext3_pure_lin.q.m[o], bk.ext3_pure_lin.q.m[o + 1], bk.ext3_pure_lin.q.m[o + 2]]),
+                    m1: Ext3Q([bk.ext3_pure_lin.q_m1[o], bk.ext3_pure_lin.q_m1[o + 1], bk.ext3_pure_lin.q_m1[o + 2]]),
+                };
+                c_auth_p = c_auth_p.sub(lp.mul_pub(gamma_p[ext3_pure_base + k]));
+                c_auth_q = c_auth_q.sub(lq.mul_pub(gamma_q[ext3_pure_base + k]));
             }
 
             // 2. Fold base-field quadratic equations: coef_j * x_j * y_j + lin_j = 0
@@ -1125,10 +1292,7 @@ impl FlIopBatchAccumulator {
                         }
                     }
                 } else {
-                    u_clear_p.resize(m_quad, Ext3P::ZERO);
-                    v_clear_p.resize(m_quad, Ext3P::ZERO);
-                    u_clear_q.resize(m_quad, Ext3Q::ZERO);
-                    v_clear_q.resize(m_quad, Ext3Q::ZERO);
+                    g_idx += bk.num_spline_quads();
                 }
             } else {
                 for sf in &bk.spline_eval {
@@ -1157,6 +1321,133 @@ impl FlIopBatchAccumulator {
                         }
                     }
                 }
+            }
+
+            // 4. Fold batched dot-product equations `coef * sum_{s < stride} x_{b,s} * y_{b,s} + lin_b = 0`.
+            for db in &bk.dot_batches {
+                let batch = db.lin_share.len();
+                let cp = FP::from_i128(db.coef as i128);
+                let cq = FQ::from_i128(db.coef as i128);
+                for b_idx in 0..batch {
+                    let gp = gamma_p[g_idx];
+                    let gq = gamma_q[g_idx];
+                    g_idx += 1;
+                    let lp = AuthExt3::<Ext3P>::from_base_share(
+                        db.lin_share.p.v[b_idx],
+                        db.lin_share.p.m[b_idx],
+                        db.lin_share.p_m1[b_idx],
+                    );
+                    let lq = AuthExt3::<Ext3Q>::from_base_share(
+                        db.lin_share.q.v[b_idx],
+                        db.lin_share.q.m[b_idx],
+                        db.lin_share.q_m1[b_idx],
+                    );
+                    c_auth_p = c_auth_p.sub(lp.mul_pub(gp));
+                    c_auth_q = c_auth_q.sub(lq.mul_pub(gq));
+                    let gcp = gp.scale_base(cp);
+                    let gcq = gq.scale_base(cq);
+                    let base = b_idx * db.stride;
+                    if me == d {
+                        if equivocation_err.is_none() {
+                            for s in 0..db.stride {
+                                u_clear_p.push(gcp.scale_base(db.x_clear_p[base + s]));
+                                v_clear_p.push(Ext3P::from_base(db.y_clear_p[base + s]));
+                                u_clear_q.push(gcq.scale_base(db.x_clear_q[base + s]));
+                                v_clear_q.push(Ext3Q::from_base(db.y_clear_q[base + s]));
+                            }
+                        }
+                    } else {
+                        for s in 0..db.stride {
+                            let idx = base + s;
+                            let xp = AuthExt3::<Ext3P>::from_base_share(
+                                db.x_share.p.v[idx],
+                                db.x_share.p.m[idx],
+                                db.x_share.p_m1[idx],
+                            );
+                            let yp = AuthExt3::<Ext3P>::from_base_share(
+                                db.y_share.p.v[idx],
+                                db.y_share.p.m[idx],
+                                db.y_share.p_m1[idx],
+                            );
+                            let xq = AuthExt3::<Ext3Q>::from_base_share(
+                                db.x_share.q.v[idx],
+                                db.x_share.q.m[idx],
+                                db.x_share.q_m1[idx],
+                            );
+                            let yq = AuthExt3::<Ext3Q>::from_base_share(
+                                db.y_share.q.v[idx],
+                                db.y_share.q.m[idx],
+                                db.y_share.q_m1[idx],
+                            );
+                            u_auth_p.push(xp.mul_pub(gcp));
+                            v_auth_p.push(yp);
+                            u_auth_q.push(xq.mul_pub(gcq));
+                            v_auth_q.push(yq);
+                        }
+                    }
+                }
+            }
+
+            // 5. Fold native `Ext3P x Ext3Q` (`VeriFSS` `Ext3M61`) quadratic equations `u_i * v_i + lin_i = 0`.
+            let n_ext3 = bk.ext3_u_share.len() / 3;
+            for i in 0..n_ext3 {
+                let gp = gamma_p[g_idx];
+                let gq = gamma_q[g_idx];
+                g_idx += 1;
+                let o = 3 * i;
+                let lp = AuthExt3 {
+                    v: Ext3P([bk.ext3_lin_share.p.v[o], bk.ext3_lin_share.p.v[o + 1], bk.ext3_lin_share.p.v[o + 2]]),
+                    m0: Ext3P([bk.ext3_lin_share.p.m[o], bk.ext3_lin_share.p.m[o + 1], bk.ext3_lin_share.p.m[o + 2]]),
+                    m1: Ext3P([bk.ext3_lin_share.p_m1[o], bk.ext3_lin_share.p_m1[o + 1], bk.ext3_lin_share.p_m1[o + 2]]),
+                };
+                let lq = AuthExt3 {
+                    v: Ext3Q([bk.ext3_lin_share.q.v[o], bk.ext3_lin_share.q.v[o + 1], bk.ext3_lin_share.q.v[o + 2]]),
+                    m0: Ext3Q([bk.ext3_lin_share.q.m[o], bk.ext3_lin_share.q.m[o + 1], bk.ext3_lin_share.q.m[o + 2]]),
+                    m1: Ext3Q([bk.ext3_lin_share.q_m1[o], bk.ext3_lin_share.q_m1[o + 1], bk.ext3_lin_share.q_m1[o + 2]]),
+                };
+                c_auth_p = c_auth_p.sub(lp.mul_pub(gp));
+                c_auth_q = c_auth_q.sub(lq.mul_pub(gq));
+                if me == d {
+                    if equivocation_err.is_none() {
+                        u_clear_p.push(gp.mul(Ext3P(bk.ext3_u_clear_p[i])));
+                        v_clear_p.push(Ext3P(bk.ext3_v_clear_p[i]));
+                        u_clear_q.push(gq.mul(Ext3Q(bk.ext3_u_clear_q[i])));
+                        v_clear_q.push(Ext3Q(bk.ext3_v_clear_q[i]));
+                    }
+                } else {
+                    let up = AuthExt3 {
+                        v: Ext3P([bk.ext3_u_share.p.v[o], bk.ext3_u_share.p.v[o + 1], bk.ext3_u_share.p.v[o + 2]]),
+                        m0: Ext3P([bk.ext3_u_share.p.m[o], bk.ext3_u_share.p.m[o + 1], bk.ext3_u_share.p.m[o + 2]]),
+                        m1: Ext3P([bk.ext3_u_share.p_m1[o], bk.ext3_u_share.p_m1[o + 1], bk.ext3_u_share.p_m1[o + 2]]),
+                    };
+                    let vp = AuthExt3 {
+                        v: Ext3P([bk.ext3_v_share.p.v[o], bk.ext3_v_share.p.v[o + 1], bk.ext3_v_share.p.v[o + 2]]),
+                        m0: Ext3P([bk.ext3_v_share.p.m[o], bk.ext3_v_share.p.m[o + 1], bk.ext3_v_share.p.m[o + 2]]),
+                        m1: Ext3P([bk.ext3_v_share.p_m1[o], bk.ext3_v_share.p_m1[o + 1], bk.ext3_v_share.p_m1[o + 2]]),
+                    };
+                    let uq = AuthExt3 {
+                        v: Ext3Q([bk.ext3_u_share.q.v[o], bk.ext3_u_share.q.v[o + 1], bk.ext3_u_share.q.v[o + 2]]),
+                        m0: Ext3Q([bk.ext3_u_share.q.m[o], bk.ext3_u_share.q.m[o + 1], bk.ext3_u_share.q.m[o + 2]]),
+                        m1: Ext3Q([bk.ext3_u_share.q_m1[o], bk.ext3_u_share.q_m1[o + 1], bk.ext3_u_share.q_m1[o + 2]]),
+                    };
+                    let vq = AuthExt3 {
+                        v: Ext3Q([bk.ext3_v_share.q.v[o], bk.ext3_v_share.q.v[o + 1], bk.ext3_v_share.q.v[o + 2]]),
+                        m0: Ext3Q([bk.ext3_v_share.q.m[o], bk.ext3_v_share.q.m[o + 1], bk.ext3_v_share.q.m[o + 2]]),
+                        m1: Ext3Q([bk.ext3_v_share.q_m1[o], bk.ext3_v_share.q_m1[o + 1], bk.ext3_v_share.q_m1[o + 2]]),
+                    };
+                    u_auth_p.push(up.mul_pub(gp));
+                    v_auth_p.push(vp);
+                    u_auth_q.push(uq.mul_pub(gq));
+                    v_auth_q.push(vq);
+                }
+            }
+            debug_assert_eq!(g_idx, n_quad_eqs);
+
+            if me == d && equivocation_err.is_some() {
+                u_clear_p.resize(m_quad, Ext3P::ZERO);
+                v_clear_p.resize(m_quad, Ext3P::ZERO);
+                u_clear_q.resize(m_quad, Ext3Q::ZERO);
+                v_clear_q.resize(m_quad, Ext3Q::ZERO);
             }
 
             if me == d {
@@ -1199,11 +1490,14 @@ impl FlIopBatchAccumulator {
             }
             for (peer, tkt) in got_flags {
                 let f = replies.take(tkt);
-                if f.len() != 1 || f[0] != 0 {
-                    return Err(MpcError::IdentifiableAbort {
-                        culprit: peer,
+                if f.len() != 1 {
+                    return Err(MpcError::Wire(WireError::InvalidLength));
+                }
+                if f[0] != 0 {
+                    return Err(MpcError::UnattributedAbort {
+                        kind: AbortKind::PeerSyncAbort { reporter: peer },
                         stage: party.net.stage.clone(),
-                        reason: format!("custodian {peer} reported FLIOP challenge equivocation"),
+                        reason: format!("custodian {peer} reported FLIOP challenge abort on sync"),
                     });
                 }
             }
@@ -1278,7 +1572,10 @@ impl FlIopBatchAccumulator {
                     let mut words = Vec::with_capacity(6);
                     words.extend_from_slice(&tp.limbs());
                     words.extend_from_slice(&tq.limbs());
-                    if me == a && level == 0 && party.fire("fliop_equivocate_tau") {
+                    if level == 0
+                        && ((me == a && party.fire("fliop_equivocate_tau"))
+                            || (me == b && party.fire("fliop_equivocate_tau_b")))
+                    {
                         words[0] = FP::add(words[0], 1);
                     }
                     tau_frames.send(d, enc_u64(&words));
@@ -1295,19 +1592,27 @@ impl FlIopBatchAccumulator {
                     continue;
                 }
                 if me == st.d {
+                    let (a, b) = ((st.d + 1) % 3, (st.d + 2) % 3);
                     let (ta, tb) = tau_from_ab[idx].unwrap();
                     let ma = tau_got.take(ta);
                     let mb = tau_got.take(tb);
                     if ma != mb {
-                        tau_err = Some(MpcError::IdentifiableAbort {
-                            culprit: (st.d + 1) % 3,
+                        tau_err = Some(MpcError::UnattributedAbort {
+                            kind: AbortKind::DisputedPair(a.min(b), a.max(b)),
                             stage: party.net.stage.clone(),
-                            reason: format!("FLIOP folding challenge tau mismatch at level {level} for dealer {}", st.d),
+                            reason: format!(
+                                "FLIOP folding challenge tau mismatch at level {level} between evaluators ({a}, {b}) for dealer {}",
+                                st.d
+                            ),
                         });
                     } else {
-                        let w = dec_words(&ma).map_err(MpcError::Wire)?;
-                        check_layout_res(&w, &[(3, P61), (3, M61)])?;
-                        local_taus[idx] = (Ext3P([w[0], w[1], w[2]]), Ext3Q([w[3], w[4], w[5]]));
+                        match dec_words(&ma).map_err(MpcError::Wire).and_then(|w| {
+                            check_layout_res(&w, &[(3, P61), (3, M61)])?;
+                            Ok(w)
+                        }) {
+                            Ok(w) => local_taus[idx] = (Ext3P([w[0], w[1], w[2]]), Ext3Q([w[3], w[4], w[5]])),
+                            Err(e) => tau_err = Some(e),
+                        }
                     }
                 }
             }
@@ -1400,35 +1705,32 @@ impl FlIopBatchAccumulator {
                     st.v_auth_q = fold_auth(&st.v_auth_q, r, &lq);
                 }
             }
-            if let Some(err) = tau_err {
-                // Notify peers cleanly via 1-byte abort frame? Even simpler: return err directly on tau mismatch;
-                // sync round below checks tau_err uniformly across all 3 parties.
-                let mut sync = RoundFrames::default();
-                for peer in 0..3 {
-                    if peer != me {
-                        sync.send(peer, vec![1u8]);
-                        let _ = sync.expect(peer);
-                    }
-                }
-                let _ = party.net.exchange_frames(sync, Traffic::Offline);
-                return Err(err);
-            } else {
+            {
                 let mut sync = RoundFrames::default();
                 let mut tkts = Vec::new();
+                let my_tau_flag = u8::from(tau_err.is_some());
                 for peer in 0..3 {
                     if peer != me {
-                        sync.send(peer, vec![0u8]);
+                        sync.send(peer, vec![my_tau_flag]);
                         tkts.push((peer, sync.expect(peer)));
                     }
                 }
                 let mut replies = party.net.exchange_frames(sync, Traffic::Offline);
+                if let Some(err) = tau_err {
+                    return Err(err);
+                }
                 for (peer, tkt) in tkts {
                     let f = replies.take(tkt);
-                    if f.len() != 1 || f[0] != 0 {
-                        return Err(MpcError::IdentifiableAbort {
-                            culprit: peer,
+                    if f.len() != 1 {
+                        return Err(MpcError::Wire(WireError::InvalidLength));
+                    }
+                    if f[0] != 0 {
+                        return Err(MpcError::UnattributedAbort {
+                            kind: AbortKind::PeerSyncAbort { reporter: peer },
                             stage: party.net.stage.clone(),
-                            reason: format!("custodian {peer} reported FLIOP tau challenge equivocation"),
+                            reason: format!(
+                                "custodian {peer} reported FLIOP tau challenge abort at level {level} on sync"
+                            ),
                         });
                     }
                 }
@@ -1589,13 +1891,16 @@ impl FlIopBatchAccumulator {
             }
         }
 
-        // Broadcast 1-byte status `(has_culprit, culprit)` so all 3 custodians exit consistently without deadlock.
+        // Broadcast 1-byte status `has_culprit` so all 3 custodians exit consistently without deadlock,
+        // without accepting unauthenticated hearsay blame from any peer.
         let mut st_frames = RoundFrames::default();
         let mut st_tkts = Vec::new();
-        let my_status = match local_culprit {
-            Some(c) => vec![1u8, c as u8],
-            None => vec![0u8, 0u8],
-        };
+        let mut my_status = vec![u8::from(local_culprit.is_some())];
+        if party.fire("fliop_false_accuse_status") {
+            my_status = vec![1u8];
+        } else if party.fire("fliop_false_accuse_status_2byte") {
+            my_status = vec![1u8, 0u8];
+        }
         for peer in 0..3 {
             if peer != me {
                 st_frames.send(peer, my_status.clone());
@@ -1614,17 +1919,23 @@ impl FlIopBatchAccumulator {
         }
         for (peer, tkt) in st_tkts {
             let b = st_got.take(tkt);
-            if b.len() != 2 {
+            if b.len() != 1 {
                 return Err(MpcError::Wire(WireError::InvalidLength));
             }
             if b[0] != 0 {
-                let c = b[1] as usize;
-                return Err(MpcError::IdentifiableAbort {
-                    culprit: if c < 3 { c } else { peer },
+                return Err(MpcError::UnattributedAbort {
+                    kind: AbortKind::PeerSyncAbort { reporter: peer },
                     stage: party.net.stage.clone(),
-                    reason: format!("FLIOP degree-2 check aborted by peer {peer} implicating dealer {c}"),
+                    reason: format!("FLIOP degree-2 check aborted on final status sync by peer {peer}"),
                 });
             }
+        }
+        if my_status.len() != 1 || my_status[0] != 0 {
+            return Err(MpcError::UnattributedAbort {
+                kind: AbortKind::PeerSyncAbort { reporter: me },
+                stage: party.net.stage.clone(),
+                reason: "FLIOP final status abort injected locally".into(),
+            });
         }
 
         let online_after = party.net.stats.values().map(|s| s.online_sent).sum::<u64>();
@@ -2000,14 +2311,18 @@ mod tests {
                 }
                 "flip_bit_dealer" | "bad_poly" => {
                     assert!(
-                        res.iter().all(|r| matches!(r, Err(MpcError::IdentifiableAbort { culprit: 0, .. }))),
-                        "{mode}: expected IdentifiableAbort(0), got {res:?}"
+                        matches!(res[1], Err(MpcError::IdentifiableAbort { culprit: 0, .. }))
+                            && matches!(res[2], Err(MpcError::IdentifiableAbort { culprit: 0, .. }))
+                            && matches!(res[0], Err(MpcError::UnattributedAbort { .. })),
+                        "{mode}: expected evaluators IdentifiableAbort(0) and dealer UnattributedAbort, got {res:?}"
                     );
                 }
                 "flip_product_dealer" => {
                     assert!(
-                        res.iter().all(|r| matches!(r, Err(MpcError::IdentifiableAbort { culprit: 1, .. }))),
-                        "{mode}: expected IdentifiableAbort(1), got {res:?}"
+                        matches!(res[0], Err(MpcError::IdentifiableAbort { culprit: 1, .. }))
+                            && matches!(res[2], Err(MpcError::IdentifiableAbort { culprit: 1, .. }))
+                            && matches!(res[1], Err(MpcError::UnattributedAbort { .. })),
+                        "{mode}: expected evaluators IdentifiableAbort(1) and dealer UnattributedAbort, got {res:?}"
                     );
                 }
                 "flip_eval_share" => {
@@ -2018,8 +2333,114 @@ mod tests {
                 }
                 "equivocate_chal" => {
                     assert!(
-                        res.iter().all(|r| matches!(r, Err(MpcError::IdentifiableAbort { .. }))),
-                        "{mode}: expected IdentifiableAbort, got {res:?}"
+                        res.iter().all(|r| matches!(r, Err(MpcError::UnattributedAbort { .. }))),
+                        "{mode}: expected UnattributedAbort on all 3 custodians, got {res:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn fliop_grief_repellence_corrupt_p2_bitflip_and_hearsay_never_blames_honest() {
+        for attack in [
+            "fliop_equivocate_chal_b",
+            "fliop_equivocate_tau_b",
+            "fliop_false_accuse_status",
+            "fliop_false_accuse_status_2byte",
+        ] {
+            let (meshes, _clients) = Mesh::local_three().unwrap();
+            let hs: Vec<_> = meshes
+                .into_iter()
+                .map(|mesh| {
+                    std::thread::spawn(move || {
+                        let id = mesh.id;
+                        let pair: [[u8; 32]; 3] =
+                            std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(attack, id, j) });
+                        let mut p = Party::new(mesh, pair, seed(attack, id, id + 10));
+                        // Corrupt P_2 tries to frame honest P_0 or honest P_1!
+                        if id == 2 {
+                            p.tamper = Some(attack.into());
+                        }
+                        let mut acc = FlIopBatchAccumulator::new();
+                        let n = 256usize;
+                        let dealer = 0usize;
+                        let (a, b) = (1usize, 2usize);
+                        let c = p.next_call();
+                        let bits_val: Vec<u64> = (0..n).map(|i| (i & 1) as u64).collect();
+                        let (bits_wire, xp, xq) = if id == dealer {
+                            let mut off = Vec::new();
+                            p.deal2_dealer_ext2::<FP>(b, a, c, &bits_val, &mut off);
+                            p.deal2_dealer_ext2::<FQ>(b, a, c, &bits_val, &mut off);
+                            p.net.exchange(vec![(a, enc_u64(&off))], &[], Traffic::Offline);
+                            (Au2Ext::zeros(n), Some(bits_val.clone()), Some(bits_val.clone()))
+                        } else {
+                            let words = if id == a {
+                                dec_words(&p.net.exchange(Vec::new(), &[dealer], Traffic::Offline).pop().unwrap())
+                                    .unwrap()
+                            } else {
+                                Vec::new()
+                            };
+                            let mut pos = 0;
+                            let (dp, dp1) = p.deal2_eval_ext2::<FP>(dealer, c, n, &words, &mut pos);
+                            let (dq, dq1) = p.deal2_eval_ext2::<FQ>(dealer, c, n, &words, &mut pos);
+                            (Au2Ext { p: dp, q: dq, p_m1: dp1, q_m1: dq1 }, None, None)
+                        };
+                        acc.push_bit_checks(dealer, id, &bits_wire, xp.as_deref(), xq.as_deref());
+                        acc.verify(&mut p)
+                    })
+                })
+                .collect();
+            let res: Vec<Result<FlIopVerifyStats, MpcError>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(
+                res.iter().all(Result::is_err),
+                "attack {attack}: all custodians must abort cleanly, got {res:?}"
+            );
+            for (party_idx, outcome) in res.iter().enumerate() {
+                if let Err(MpcError::IdentifiableAbort { culprit, .. }) = outcome {
+                    assert!(
+                        *culprit != 0 && *culprit != 1,
+                        "attack {attack}: custodian {party_idx} falsely convicted honest party {culprit}! ({res:?})"
+                    );
+                }
+            }
+            match attack {
+                "fliop_equivocate_chal_b" | "fliop_equivocate_tau_b" => {
+                    assert!(
+                        matches!(
+                            res[0],
+                            Err(MpcError::UnattributedAbort { kind: AbortKind::DisputedPair(1, 2), .. })
+                        ),
+                        "attack {attack}: dealer P_0 must report DisputedPair(1, 2), got {:?}",
+                        res[0]
+                    );
+                    assert!(
+                        matches!(
+                            res[1],
+                            Err(MpcError::UnattributedAbort { kind: AbortKind::PeerSyncAbort { reporter: 0 }, .. })
+                        ),
+                        "attack {attack}: honest P_1 must report PeerSyncAbort(0), got {:?}",
+                        res[1]
+                    );
+                }
+                "fliop_false_accuse_status" => {
+                    assert!(
+                        matches!(
+                            res[0],
+                            Err(MpcError::UnattributedAbort { kind: AbortKind::PeerSyncAbort { reporter: 2 }, .. })
+                        ) && matches!(
+                            res[1],
+                            Err(MpcError::UnattributedAbort { kind: AbortKind::PeerSyncAbort { reporter: 2 }, .. })
+                        ),
+                        "attack {attack}: honest P_0 & P_1 must report PeerSyncAbort(2), got {res:?}"
+                    );
+                }
+                "fliop_false_accuse_status_2byte" => {
+                    assert!(
+                        matches!(res[0], Err(MpcError::Wire(WireError::InvalidLength)))
+                            && matches!(res[1], Err(MpcError::Wire(WireError::InvalidLength))),
+                        "attack {attack}: malformed 2-byte [1, 0] status frame must be rejected as InvalidLength, got {res:?}"
                     );
                 }
                 _ => unreachable!(),

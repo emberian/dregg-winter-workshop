@@ -71,10 +71,10 @@ theorem eval_outForms (t : R1csTape) (p : Placed) (n k : Nat) (h : n ≤ t.baseI
 
 /-! ## 2. The chain of orders -/
 
-/-- A statement whose header states and digests have their lengths. -/
-def FbaStmt.WF (s : FbaStmt) : Prop := ∀ o ∈ s.orders, o.state.length = 16 ∧ o.digest.length = 6
+/-- A statement whose header limbs (8) and digest limbs (13) have their lengths. -/
+def FbaStmt.WF (s : FbaStmt) : Prop := ∀ o ∈ s.orders, o.state.length = 8 ∧ o.digest.length = 13
 
-theorem OrderStmt.params_length (o : OrderStmt) (tick : Nat) (h : o.state.length = 16 ∧ o.digest.length = 6) :
+theorem OrderStmt.params_length (o : OrderStmt) (tick : Nat) (h : o.state.length = 8 ∧ o.digest.length = 13) :
     (o.params tick).length = orderNumParams := by
   simp only [OrderStmt.params, List.length_map, List.length_append, h.1, h.2, bitsOf,
     List.length_range, List.length_cons, List.length_nil, orderNumParams]
@@ -103,8 +103,8 @@ theorem placeOrders_length (tick : Nat) (d : R1csLin) (h : numOutputs ≤ orderC
 
 theorem placeOrders_sound (tick : Nat) (d : R1csLin) (w : Nat → Fp61) :
     ∀ (os : List OrderStmt) (prev : List R1csLin) (next : Nat),
-      (∀ o ∈ os, o.state.length = 16 ∧ o.digest.length = 6) → prev.length = numOutputs →
-      (∀ p ∈ (placeOrders tick d os prev next).1, p.rows.all (fun r => evalR1csQuadRow r w) = true) →
+      (∀ o ∈ os, o.state.length = 8 ∧ o.digest.length = 13) → prev.length = numOutputs →
+      (∀ p ∈ (placeOrders tick d os prev next).1, placedHolds p w = true) →
       ChainOk tick (evalR1csLin d w) os (fun k => evalR1csLin (prev.getD k R1csLin.zero) w)
         ((placeOrders tick d os prev next).1.map fun p => pullL p.map w)
         (fun k => evalR1csLin ((placeOrders tick d os prev next).2.1.getD k R1csLin.zero) w)

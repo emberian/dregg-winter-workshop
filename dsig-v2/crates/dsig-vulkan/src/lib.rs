@@ -12,6 +12,10 @@
 //!   download only the root/cap on commit and gather only deduplicated Octopus siblings on open;
 //! * [`ring`]: batched `Ring71` (`Z_{p61}[X]/Phi_71(X)`) 144-slot CRT forward transforms and
 //!   Akita tier-1 commitments backed by VRAM-cached [`ring::GpuCrs`];
+//! * [`binpcs`]: Phase-F 48-byte addressed `BinMerkleTree`, `GF(2^64)` Möbius + Lin–Chung–Han
+//!   additive Reed–Solomon coset encoder, VRAM-resident BaseFold lockstep sumcheck + codeword
+//!   folding (`GF(2^64) -> GF(2^320)` & `GF(2^320) -> GF(2^320)`), and bit-exact GPU provers for
+//!   `BinPcs`, `PrefixBinPcs` (transparent, hiding, and split DA/trace), and `UniformPlan` (`ZKU1`).
 //! * [`whir`]: batched GPU WHIR Reed–Solomon LDE, 50-byte non-ZK and ZK fiber Merkle commitments,
 //!   and `Ext5` fiber folding.
 //!
@@ -25,13 +29,16 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
+pub mod binpcs;
 pub mod cpu;
 mod ffi;
+pub mod gf64_elim;
 pub mod gkr;
 pub mod keccak;
-pub mod ligero;
 pub mod m61_gemm;
 pub mod merkle;
+pub mod pointer_link;
+pub mod pow;
 pub mod radix8;
 pub mod ring;
 pub mod sumcheck;
@@ -134,13 +141,22 @@ pub(crate) enum Kernel {
     Radix8AjtaiWmma = 12,
     SlabSumcheckBitsliced = 13,
     SlabSumcatsBitsliced = 14,
-    LigeroGf2Wmma = 15,
-    M61Gemm = 16,
+    M61Gemm = 15,
+    BinMerkleLeaf = 16,
+    BinMerkleNode = 17,
+    BinPcsMobius = 18,
+    BinPcsLchFft = 19,
+    BinPcsCodeFold = 20,
+    BinPcsLaneW = 21,
+    BinPcsSumcheck = 22,
+    TurboShakePowGrind = 23,
+    Gf64PanelElim = 24,
+    PointerLinkRow = 25,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 17] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 26] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -156,8 +172,17 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 17] = [
     (include_bytes!("../shaders/radix8_ajtai_wmma.spv"), 3, Some(32), true, true),
     (include_bytes!("../shaders/slab_sumcheck_bitsliced.spv"), 5, Some(32), true, false),
     (include_bytes!("../shaders/slab_sumcats_bitsliced.spv"), 5, Some(32), true, false),
-    (include_bytes!("../shaders/ligero_gf2_wmma.spv"), 3, Some(32), true, true),
     (include_bytes!("../shaders/m61_gemm.spv"), 5, None, false, false),
+    (include_bytes!("../shaders/bin_merkle_leaf.spv"), 2, None, false, false),
+    (include_bytes!("../shaders/bin_merkle_node.spv"), 1, None, false, false),
+    (include_bytes!("../shaders/binpcs_mobius.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/binpcs_lch_fft.spv"), 3, Some(32), true, false),
+    (include_bytes!("../shaders/binpcs_code_fold.spv"), 4, Some(32), true, false),
+    (include_bytes!("../shaders/binpcs_lane_w.spv"), 5, Some(32), true, false),
+    (include_bytes!("../shaders/binpcs_sumcheck.spv"), 6, Some(32), true, false),
+    (include_bytes!("../shaders/turboshake_pow_grind.spv"), 2, None, false, false),
+    (include_bytes!("../shaders/gf64_panel_elim.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/pointer_link_row.spv"), 5, Some(32), true, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -177,7 +202,10 @@ pub struct Device {
 }
 
 /// A device-local storage buffer backed by [`Device`]'s persistent VRAM pool; returned to the
-/// pool on drop.
+/// pool on drop. A buffer leaves the pool (eviction, oversize, or dropping the [`Device`]) only
+/// after a device-side zero fill, and the host-visible staging bytes of every job are zeroed
+/// once the job's results have been read; a buffer reused from the pool within this process
+/// may still hold the previous job's contents.
 pub struct Buffer {
     eng: Rc<Engine>,
     raw: RawBuffer,
@@ -202,8 +230,11 @@ impl Buffer {
 /// One step of a [`Device::run`] job.
 pub(crate) enum Step<'a> {
     Upload(&'a Buffer, &'a [u8]),
+    UploadAt(&'a Buffer, u64, &'a [u8]),
     Zero(&'a Buffer, u64),
+    Copy(&'a Buffer, u64, &'a Buffer, u64, u64),
     Dispatch(Kernel, Vec<&'a Buffer>, [u32; 4], u32),
+    Dispatch8(Kernel, Vec<&'a Buffer>, [u32; 8], u32),
     Download(&'a Buffer, u64, u64),
     DownloadGather(&'a Buffer, &'a [u64], u64),
     TimerStart,
@@ -274,8 +305,23 @@ impl Device {
             .iter()
             .map(|s| match s {
                 Step::Upload(b, data) => Op::Upload { dst: &b.raw, offset: 0, data },
+                Step::UploadAt(b, offset, data) => Op::Upload { dst: &b.raw, offset: *offset, data },
                 Step::Zero(b, size) => Op::Fill { dst: &b.raw, offset: 0, size: *size, value: 0 },
+                Step::Copy(src, src_off, dst, dst_off, size) => Op::Copy {
+                    src: &src.raw,
+                    src_offset: *src_off,
+                    dst: &dst.raw,
+                    dst_offset: *dst_off,
+                    size: *size,
+                },
                 Step::Dispatch(k, bufs, push, groups) => {
+                    let mut p = [0u8; ffi::PUSH_BYTES];
+                    for (i, w) in push.iter().enumerate() {
+                        p[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                    Op::Dispatch { kernel: *k as usize, buffers: bufs.iter().map(|b| &b.raw).collect(), push: p, groups: *groups }
+                }
+                Step::Dispatch8(k, bufs, push, groups) => {
                     let mut p = [0u8; ffi::PUSH_BYTES];
                     for (i, w) in push.iter().enumerate() {
                         p[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
@@ -338,6 +384,41 @@ pub(crate) fn copy_bytes_to_u32s(bytes: &[u8]) -> Vec<u32> {
 pub(crate) fn words_as_bytes(words: &[u64]) -> &[u8] {
     // SAFETY: `u64` has no padding, alignment >= 1, and target is little-endian.
     unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), core::mem::size_of_val(words)) }
+}
+
+/// Zero-copy view of `GF2_64` elements (`#[repr(transparent)]` over `u64`) as little-endian bytes.
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn gf64s_as_bytes(elems: &[dsig_binfield::GF2_64]) -> &[u8] {
+    const _: () = assert!(core::mem::size_of::<dsig_binfield::GF2_64>() == 8);
+    // SAFETY: `GF2_64` is `#[repr(transparent)]` over `u64` with zero padding on little-endian.
+    unsafe { core::slice::from_raw_parts(elems.as_ptr().cast::<u8>(), core::mem::size_of_val(elems)) }
+}
+
+/// Zero-copy view of `BinExt` elements (`#[repr(transparent)]` over `[GF2_64; 5]`) as little-endian bytes.
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn binexts_as_bytes(elems: &[dsig_binfield::BinExt]) -> &[u8] {
+    const _: () = assert!(core::mem::size_of::<dsig_binfield::BinExt>() == dsig_binfield::BIN_EXT_BYTES);
+    // SAFETY: `BinExt` is `#[repr(transparent)]` over `[GF2_64; 5]` (40 contiguous bytes, zero padding).
+    unsafe { core::slice::from_raw_parts(elems.as_ptr().cast::<u8>(), core::mem::size_of_val(elems)) }
+}
+
+/// Single-`memcpy` readback of little-endian bytes into `Vec<BinExt>`.
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn copy_bytes_to_binexts(bytes: &[u8]) -> Vec<dsig_binfield::BinExt> {
+    assert!(bytes.len().is_multiple_of(dsig_binfield::BIN_EXT_BYTES));
+    let n = bytes.len() / dsig_binfield::BIN_EXT_BYTES;
+    let mut out: Vec<dsig_binfield::BinExt> = Vec::with_capacity(n);
+    if n > 0 {
+        // SAFETY: `BinExt` is `#[repr(transparent)]` over `[GF2_64; 5]` (40 initialized bytes each).
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+            out.set_len(n);
+        }
+    }
+    out
 }
 
 /// Zero-copy view of `Keccak` states (`[u64; 25]`) as little-endian bytes on little-endian targets.
@@ -425,7 +506,7 @@ mod tests {
         for (bytes, bindings, _, _, _) in KERNELS {
             let w = spirv_words(bytes);
             assert!(w.len() > 100);
-            assert!((1..=5).contains(&bindings));
+            assert!((1..=6).contains(&bindings));
         }
     }
 

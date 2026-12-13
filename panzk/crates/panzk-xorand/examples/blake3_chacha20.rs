@@ -1,5 +1,5 @@
 //! Throughput and proof-size benchmark of the binary-spine `BLAKE3` and `ChaCha20-Poly1305`
-//! coprocessors (`XorAndCo` plain and `XorAndZkCo` zero-knowledge).
+//! coprocessors (`XorAndCo` plain and `run_hidden` + `Uniform` zero-knowledge).
 //!
 //! Run with `-C target-cpu=native` so `GF(2^64)` carry-less multiplications lower to hardware
 //! `pclmulqdq` / `pmull`:
@@ -30,12 +30,11 @@ fn median(mut v: Vec<Duration>) -> Duration {
 fn bench_blake3(runs: usize) {
     let c = blake3_compress();
     println!(
-        "[blake3_compress] inputs={} rows={} wires={} plain_seg=2^{} zk_seg=2^{}",
+        "[blake3_compress] inputs={} rows={} wires={} seg=2^{}",
         c.inputs(),
         c.rows().len(),
         c.wires(),
         c.segment_vars(),
-        panzk_xorand::zk::XorAndZkCo::segment_vars(c),
     );
     let mut rng = XofRng::from_seed([0x11; 32]);
     let mut block = [0u8; 64];
@@ -82,12 +81,12 @@ fn bench_blake3(runs: usize) {
         zk_bytes = [
             proof.byte_len(),
             proof.co_proof.byte_len(),
-            proof.wiring_proof.byte_len(),
+            proof.wiring_proof.inner().byte_len() + proof.wiring_proof.added_bytes(),
             proof.opening.byte_len(),
         ];
     }
     println!(
-        "  blake3 zk    (XorAndZkCo): prove={:?} verify={:?} total={} B (co={} B, wiring={} B, opening={} B)",
+        "  blake3 zk    (run_hidden+Uniform): prove={:?} verify={:?} total={} B (co={} B, wiring={} B, opening={} B)",
         median(zk_prove),
         median(zk_verify),
         zk_bytes[0],
@@ -101,20 +100,18 @@ fn bench_chacha20_poly1305(runs: usize) {
     let ch = chacha20_xor_block();
     let po = poly1305_step();
     println!(
-        "[chacha20_xor_block] inputs={} rows={} wires={} plain_seg=2^{} zk_seg=2^{}",
+        "[chacha20_xor_block] inputs={} rows={} wires={} seg=2^{}",
         ch.inputs(),
         ch.rows().len(),
         ch.wires(),
         ch.segment_vars(),
-        panzk_xorand::zk::XorAndZkCo::segment_vars(ch),
     );
     println!(
-        "[poly1305_step]      inputs={} rows={} wires={} plain_seg=2^{} zk_seg=2^{}",
+        "[poly1305_step]      inputs={} rows={} wires={} seg=2^{}",
         po.inputs(),
         po.rows().len(),
         po.wires(),
         po.segment_vars(),
-        panzk_xorand::zk::XorAndZkCo::segment_vars(po),
     );
 
     let mut rng = XofRng::from_seed([0x22; 32]);

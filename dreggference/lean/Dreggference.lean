@@ -7,6 +7,9 @@ import Dreggference.TabEscrow
 import Dreggference.ColDispute
 import Dreggference.ZkPoolSpend
 import Dreggference.AvailabilityAndIcGames
+import Dreggference.CourtNoFramingReduction
+import Dreggference.ZivCanonicalMatmul
+import Dreggference.InterchainConservation
 
 /-!
 # Formal invariants for `dreggference`
@@ -43,4 +46,17 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   worker locks one `PayChannel` reservation) and extensive-form incentive compatibility (the
   two-sided court's subgame-perfect honesty with the payer-locked finder share, truthful asks at
   the lowest rejected ask, per-stripe `PayWord` forwarding), each with its tooth.
+- `Dreggference.CourtNoFramingReduction`: stateful multi-connection signing operator
+  (`opStep` over `.droplet`, `.connect`, `.round`) reducing any adaptive framing witness
+  accepted by `courtVerify` to an EUF-CMA signature forgery, a hash collision, or a shard-nonce
+  repeat, paired with zero-forgery/zero-collision framing separations for unpatched operators.
+- `Dreggference.ZivCanonicalMatmul`: exact IEEE-754 `bf16` (`Fl(-133, 254)`) single-RN semantics
+  and Ziv safety-margin determinacy (`ziv_fast_matches_exact_rn`, cross-hardware bit-determinism,
+  `arXiv:2611.29188` Lemma 1 binade-boundary half-width asymmetry `u/4` vs `u/2`, and negative
+  knife-edge LSB-flipping teeth justifying exact fallback on `dist ≤ err_bound`).
+- `Dreggference.InterchainConservation`: `C`-chain shielded pool + cross-chain `CoReceipt` +
+  Layerless `Spine` state machine proving global multichain value conservation
+  (`multichain_value_conserved`), universal mutual exclusion of pre-expiry target fill vs
+  post-expiry origin refund (`tooth_cannot_both_fill_target_and_refund_origin`), and negative teeth
+  rejecting post-expiry / wrong-scope solver fills and premature maker refunds.
 -/

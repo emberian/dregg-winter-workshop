@@ -160,12 +160,12 @@ fn slbz_v2_proves_verifies_and_rejects_tamper_for_slbc_v1_all_coprocessors() {
         );
 
         let mut bad_and = proof.clone();
-        bad_and.and_proof.seg_val ^= BinExt::ONE;
+        bad_and.and_proof.tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
         assert!(verify_slab_circuit_slbz_v2(&c, &pub_io, b"slbc-v1-ctx", tier, &bad_and).is_err());
 
-        let mut bad_mask_eval = proof.clone();
-        bad_mask_eval.wiring_proof.sumcheck.mask_evals[0] ^= BinExt::ONE;
-        assert!(verify_slab_circuit_slbz_v2(&c, &pub_io, b"slbc-v1-ctx", tier, &bad_mask_eval).is_err());
+        let mut bad_wiring = proof.clone();
+        bad_wiring.wiring_proof.tamper_for_test(|inner, _, _, _| inner.parts[0].value ^= BinExt::ONE);
+        assert!(verify_slab_circuit_slbz_v2(&c, &pub_io, b"slbc-v1-ctx", tier, &bad_wiring).is_err());
 
         let mut bad_cop = proof.clone();
         let cop = bad_cop.opening.u_cop_commit.as_mut().unwrap();
@@ -222,8 +222,8 @@ fn slbz_v2_proves_verifies_slbc_v2_uniform_blocks_and_randomizes_proofs() {
     assert_ne!(p1.opening.u_cop_commit, p2.opening.u_cop_commit);
     assert_ne!(p1.opening.u_zk_commit, p2.opening.u_zk_commit);
     assert_ne!(p1.opening.blinded_parity, p2.opening.blinded_parity);
-    assert_ne!(p1.and_proof.seg_val, p2.and_proof.seg_val);
-    assert_ne!(p1.wiring_proof.value, p2.wiring_proof.value);
+    assert_ne!(p1.and_proof.inner().seg_val, p2.and_proof.inner().seg_val);
+    assert_ne!(p1.wiring_proof.inner().parts[0].value, p2.wiring_proof.inner().parts[0].value);
 }
 
 #[test]

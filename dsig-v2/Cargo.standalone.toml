@@ -12,7 +12,7 @@ members = [
     "crates/dsig-lattice-pcs",
     "crates/dsig-ring-switch",
     "crates/dsig-vulkan",
-    "crates/dsig-zkstripe",
+    "crates/dsig-calltree",
     "crates/dsig-certs",
     "crates/dsig-realcrypto",
     "crates/dsig-satkat",

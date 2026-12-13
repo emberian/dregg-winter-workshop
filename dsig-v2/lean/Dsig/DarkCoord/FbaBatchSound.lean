@@ -595,21 +595,21 @@ def orderStep (d p : Nat) (op : OrderOpen) (a : Acc) : Acc :=
    addB (!op.buy && st) op.qty a.ss, addB (!op.buy && decide (op.tick < p)) op.qty a.es,
    a.cs || (!op.buy && at_ && sh), a.cb || (op.buy && at_ && sh)⟩
 
-/-- An order statement with canonical limbs. -/
+/-- An order statement with canonical limbs (`8` `u32` header limbs + `13` digest limbs). -/
 def OrderStmt.Canon (o : OrderStmt) : Prop :=
-  o.state.length = 16 ∧ o.digest.length = 6 ∧ (∀ x ∈ o.state, x < p61) ∧
+  o.state.length = 8 ∧ o.digest.length = 13 ∧ (∀ x ∈ o.state, x < p61) ∧
     (∀ x ∈ o.digest, x < p61) ∧ o.note < 2 ^ 64
 
 /-- **What one satisfied order means** (`residual`'s per-order checks): the opening is in range;
-    it is sealed to the public digest from the header-state parameters; an empty quantity forces
+    it is sealed to the public digest under `TurboSHAKE256`; an empty quantity forces
     the packed word to zero; the fill is at most the quantity; the owner key is the public note XOR
     the packed fill word; the fill is the quantity strictly inside `d`, zero outside `d` and
     outside the public tick `p`; and a marginal order (at `d`) on a side already closed by an
     earlier short marginal order is unfilled. -/
 def OrderOk (o : OrderStmt) (p d : Nat) (a : Acc) (op : OrderOpen) : Prop :=
   op.qty < 2 ^ 16 ∧ op.tick < 2 ^ 6 ∧ op.fill ≤ op.qty ∧ op.salts.length = 8 ∧
-  (∀ l < 6, o.digest.getD l 0 =
-    Guardrail.at_ Guardrail.natOps (spongeNat o.state (pairsFlat op.body)) l) ∧
+  (∀ l < 13, o.digest.getD l 0 =
+    atNat (sealLimbsNat o.state (pairsFlat op.body)) l) ∧
   (op.qty = 0 → op.packed = 0) ∧
   op.keyLo < 2 ^ 32 ∧ op.keyHi < 2 ^ 32 ∧
   op.keyLo + 2 ^ 32 * op.keyHi = o.note ^^^ (2 ^ 16 * op.packed + op.fill) ∧
@@ -639,10 +639,10 @@ set_option maxHeartbeats 4000000 in
     inputs opens to an order satisfying `OrderOk`, and its nine outputs are `orderStep d p op a`. -/
 theorem orderR_sound {v : Nat → Fp61} (h : evalR1csTape orderCircuit.tape v = true)
     {o : OrderStmt} {p d : Nat} {a : Acc} (ho : o.Canon) (hp : p < 2 ^ 7) (hd : d < 2 ^ 6)
-    (hSt : ∀ j < 16, v j = Fp61.ofNat (o.state.getD j 0))
-    (hDg : ∀ l < 6, v (16 + l) = Fp61.ofNat (o.digest.getD l 0))
-    (hNb : ∀ j < 39, v (22 + j) = Fp61.ofNat (bitAt o.note j))
-    (hTop : v 61 = Fp61.ofNat (o.note / 2 ^ 39)) (hPt : v 62 = Fp61.ofNat p)
+    (hSt : ∀ j < 8, v j = Fp61.ofNat (o.state.getD j 0))
+    (hDg : ∀ l < 13, v (8 + l) = Fp61.ofNat (o.digest.getD l 0))
+    (hNb : ∀ j < 39, v (21 + j) = Fp61.ofNat (bitAt o.note j))
+    (hTop : v 60 = Fp61.ofNat (o.note / 2 ^ 39)) (hPt : v 61 = Fp61.ofNat p)
     (hD : v orderNumParams = Fp61.ofNat d)
     (hIn : ∀ k < numOutputs, v (orderNumParams + 1 + k) = Fp61.ofNat (a.outs.getD k 0)) :
     ∃ op : OrderOpen, OrderOk o p d a op ∧
@@ -654,7 +654,7 @@ theorem orderR_sound {v : Nat → Fp61} (h : evalR1csTape orderCircuit.tape v = 
   -- the body, step by step
   let b := (allocBases (orderNumParams + numInputs) TB.empty).2
   let i := inW orderNumParams
-  let pTick := R1csLin.wire 62
+  let pTick := R1csLin.wire 61
   let qty := unpackBits 16 b
   let tick := unpackBits 6 qty.2
   let buy := unpackBits 1 tick.2
@@ -678,12 +678,12 @@ theorem orderR_sound {v : Nat → Fp61} (h : evalR1csTape orderCircuit.tape v = 
   let hiTerms := (List.range 6).map (fun j => (tick.1.1.getD j R1csLin.zero, noteW (32 + j), j)) ++
     [(buyL, noteW 38, 6)]
   let lo := xorSum loTerms R1csLin.zero keys.2
-  let hi := xorSum hiTerms (linScale (Fp61.ofNat (2 ^ 7)) (R1csLin.wire 61)) lo.2
+  let hi := xorSum hiTerms (linScale (Fp61.ofNat (2 ^ 7)) (R1csLin.wire 60)) lo.2
   let b3 := linEq k0 lo.1 hi.2
   let b4 := linEq k1 hi.1 b3
   let salts := allocBases 8 b4
   let body := [(packed, R1csLin.zero), (k0, k1)] ++ saltPairs salts.1
-  let sealed := sealFromR (paramWires 0 16) (pairsFlat body) (paramWires 16 6) salts.2
+  let sealed := sealFromR (paramWires 0 8) (pairsFlat body) (paramWires 8 13) salts.2
   let e := eligR tick.1.2 buyL (i 0) 6 sealed
   let strict := e.1.1
   let at_ := e.1.2
@@ -835,7 +835,7 @@ theorem orderR_sound {v : Nat → Fp61} (h : evalR1csTape orderCircuit.tape v = 
       obtain ⟨j, hj, rfl | rfl⟩ := ht
       · exact ⟨fBit j, hNoteBit j (by omega)⟩
       · exact ⟨qBit j, hNoteBit (16 + j) (by omega)⟩) (evalR1csLin_zero v)
-  have eTop : evalR1csLin (R1csLin.wire 61) v = Fp61.ofNat (o.note / 2 ^ 39) := by
+  have eTop : evalR1csLin (R1csLin.wire 60) v = Fp61.ofNat (o.note / 2 ^ 39) := by
     rw [evalR1csLin_wire]; exact hTop
   have eHi := xorSum_val hiTerms _ lo.2 (2 ^ 7 * (o.note / 2 ^ 39)) hHi (by
       intro t ht
@@ -919,10 +919,10 @@ theorem orderR_sound {v : Nat → Fp61} (h : evalR1csTape orderCircuit.tape v = 
     show (salts.1.map fun x => (evalR1csLin x v).val).length = 8
     rw [List.length_map]; exact allocBases_length 8 b4
   let op : OrderOpen := ⟨Q, T, B, F, LO, HI, saltV⟩
-  have hPreV : (paramWires 0 16).map (fun x => (evalR1csLin x v).val) = o.state := by
+  have hPreV : (paramWires 0 8).map (fun x => (evalR1csLin x v).val) = o.state := by
     apply List.ext_getElem (by simp [paramWires, hStL])
     intro j h1 _
-    have hj : j < 16 := by simpa [paramWires] using h1
+    have hj : j < 8 := by simpa [paramWires] using h1
     simp only [paramWires, List.getElem_map, List.getElem_range, evalR1csLin_wire, Nat.zero_add]
     rw [hSt j hj, ofNat_val_of_lt (getD_lt_of_mem (by rw [p61_val]; omega) hStLt j),
       List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega), Option.getD_some]
@@ -940,10 +940,10 @@ theorem orderR_sound {v : Nat → Fp61} (h : evalR1csTape orderCircuit.tape v = 
     show pairsFlat ([(P, 0), (LO, HI)] ++ saltPairsNat saltV) =
       pairsFlat ([(Q + 2 ^ 16 * T + 2 ^ 22 * bv B, 0), (LO, HI)] ++ saltPairsNat saltV)
     rw [hPd]
-  have hSeal : ∀ l < 6, o.digest.getD l 0 =
-      Guardrail.at_ Guardrail.natOps (spongeNat o.state (pairsFlat op.body)) l := by
+  have hSeal : ∀ l < 13, o.digest.getD l 0 =
+      atNat (sealLimbsNat o.state (pairsFlat op.body)) l := by
     intro l hl
-    have hS := sealFromR_sound (paramWires 0 16) (pairsFlat body) (paramWires 16 6) salts.2 hSe l hl
+    have hS := sealFromR_sound (paramWires 0 8) (pairsFlat body) (paramWires 8 13) salts.2 hSe l hl
     rw [paramWires_at hl, evalR1csLin_wire, hDg l hl,
       ofNat_val_of_lt (getD_lt_of_mem (by rw [p61_val]; omega) hDgLt l), hPreV, hBodyV] at hS
     exact hS
@@ -1019,14 +1019,14 @@ theorem bitsOf_getD {k x j : Nat} (h : j < k) : (bitsOf k x).getD j 0 = bitAt x 
   simp only [bitsOf, bitAt, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range h,
     Option.map_some, Option.getD_some]
 
-/-- The order parameters as values: header state, digest, note bits, the note's top, the tick. -/
-theorem params_vals {v : Nat → Fp61} {o : OrderStmt} {p : Nat} (hL : o.state.length = 16)
-    (hD : o.digest.length = 6)
+/-- The order parameters as values: header limbs (8), digest limbs (13), note bits (39), note top, tick. -/
+theorem params_vals {v : Nat → Fp61} {o : OrderStmt} {p : Nat} (hL : o.state.length = 8)
+    (hD : o.digest.length = 13)
     (hPar : ∀ j < orderNumParams, v j = (o.params p).getD j (Fp61.ofNat 0)) :
-    (∀ j < 16, v j = Fp61.ofNat (o.state.getD j 0)) ∧
-    (∀ l < 6, v (16 + l) = Fp61.ofNat (o.digest.getD l 0)) ∧
-    (∀ j < 39, v (22 + j) = Fp61.ofNat (bitAt o.note j)) ∧
-    v 61 = Fp61.ofNat (o.note / 2 ^ 39) ∧ v 62 = Fp61.ofNat p := by
+    (∀ j < 8, v j = Fp61.ofNat (o.state.getD j 0)) ∧
+    (∀ l < 13, v (8 + l) = Fp61.ofNat (o.digest.getD l 0)) ∧
+    (∀ j < 39, v (21 + j) = Fp61.ofNat (bitAt o.note j)) ∧
+    v 60 = Fp61.ofNat (o.note / 2 ^ 39) ∧ v 61 = Fp61.ofNat p := by
   have e : ∀ j < orderNumParams, v j =
       Fp61.ofNat ((o.state ++ o.digest ++ bitsOf 39 o.note ++ [o.note / 2 ^ 39, p]).getD j 0) := by
     intro j hj; rw [hPar j hj, OrderStmt.params, getD_map_ofNat']
@@ -1036,16 +1036,16 @@ theorem params_vals {v : Nat → Fp61} {o : OrderStmt} {p : Nat} (hL : o.state.l
   · intro j hj
     rw [e j (by omega), List.append_assoc, List.append_assoc, getD_app_left (by omega)]
   · intro l hl
-    rw [e (16 + l) (by omega), List.append_assoc, List.append_assoc, getD_app_right (by omega), hL,
-      getD_app_left (by omega), show 16 + l - 16 = l by omega]
+    rw [e (8 + l) (by omega), List.append_assoc, List.append_assoc, getD_app_right (by omega), hL,
+      getD_app_left (by omega), show 8 + l - 8 = l by omega]
   · intro j hj
-    rw [e (22 + j) (by omega), getD_app_left (by simp [hL, hD, lB]; omega),
+    rw [e (21 + j) (by omega), getD_app_left (by simp [hL, hD, lB]; omega),
       getD_app_right (by simp [hL, hD]), List.length_append, hL, hD,
-      show 22 + j - (16 + 6) = j by omega, bitsOf_getD hj]
-  · rw [e 61 (by omega), getD_app_right (by simp [hL, hD, lB]), List.length_append,
+      show 21 + j - (8 + 13) = j by omega, bitsOf_getD hj]
+  · rw [e 60 (by omega), getD_app_right (by simp [hL, hD, lB]), List.length_append,
       List.length_append, hL, hD, lB]
     rfl
-  · rw [e 62 (by omega), getD_app_right (by simp [hL, hD, lB]), List.length_append,
+  · rw [e 61 (by omega), getD_app_right (by simp [hL, hD, lB]), List.length_append,
       List.length_append, hL, hD, lB]
     rfl
 

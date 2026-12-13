@@ -1688,8 +1688,29 @@ impl Party {
         let xmin_ticks = (t0.x_min / t0.tick()).round() as i64;
         assert_eq!(xmin_ticks as f64 * t0.tick(), t0.x_min);
         let vb = spec.val_bits;
-        let (fb, kbits, kb, rb) = (t0.frac_bits, t0.k_bits, t0.buckets(), t0.ring_bits());
-        let (kbits_dpf, kb_dpf, rb_dpf) = (kbits + 1, 2 * kb, rb + 1);
+        let (fb, kbits, kb) = (t0.frac_bits, t0.k_bits, t0.buckets());
+        let max_t = (1i128 << (vb.saturating_sub(s))) + 4;
+        let tr_min = -max_t - xmin_ticks as i128;
+        let tr_max = max_t - xmin_ticks as i128;
+        let h_ticks = 1i128 << fb;
+        let g_lo_need = if tr_min < 0 {
+            ((-tr_min + h_ticks - 1) / h_ticks) as usize + 2
+        } else {
+            2
+        };
+        let kb_span = (kb as i128) * h_ticks;
+        let g_hi_need = if tr_max >= kb_span {
+            (((tr_max - kb_span) / h_ticks) as usize) + 3
+        } else {
+            2
+        };
+        let half_guard = g_lo_need.max(g_hi_need).max(kb / 2);
+        let max_kbits_allowed = ((MASK_BITS - s - 1) as usize).saturating_sub(fb).min(13).max(kbits + 1);
+        let kbits_dpf = (kb + 2 * half_guard).next_power_of_two().trailing_zeros() as usize;
+        let kbits_dpf = kbits_dpf.clamp(kbits + 1, max_kbits_allowed);
+        let kb_dpf = 1usize << kbits_dpf;
+        let rb_dpf = kbits_dpf + fb;
+        let g_lo = (kb_dpf - kb) / 2;
         let l = payload_len(t0);
         assert!(fb == 0 || (2..=3).contains(&l), "spline_v2_ext2_fliop: degree 1 or 2 tables only");
         assert!(fb + 2 <= 58, "spline_v2_ext2_fliop: frac bits {fb}");
@@ -1748,8 +1769,6 @@ impl Party {
 
         let mut av: Vec<u64> = qv[pidx(d, a)].iter().map(|&q| (q as u64) & rmask).collect();
         let bv: Vec<u64> = qv[pidx(d, b)].iter().map(|&q| (q as u64) & rmask).collect();
-        let qda_hi: Vec<i128> = qv[pidx(d, a)].iter().map(|&q| q >> rb_dpf).collect();
-        let qdb_hi: Vec<i128> = qv[pidx(d, b)].iter().map(|&q| q >> rb_dpf).collect();
         if me == d && n > 0 && self.fire("rs_dealer_q") {
             av[0] = (av[0] + (1u64 << fb)) & rmask;
         }
@@ -1758,19 +1777,30 @@ impl Party {
         let topf = |w: u64| w >> fb;
         let pv_top = self.pair_value_ext2(d, a, &ints(&av, &topf)).add(&self.pair_value_ext2(d, b, &ints(&bv, &topf)));
         let pv_low = self.pair_value_ext2(d, a, &ints(&av, &lowf)).add(&self.pair_value_ext2(d, b, &ints(&bv, &lowf)));
-        let pv_qhi = self.pair_value_ext2(d, a, &qda_hi).add(&self.pair_value_ext2(d, b, &qdb_hi));
 
         const CH: usize = 256;
         let chunks = n.div_ceil(CH);
-        let pad_col = |col: &[u64], q: bool| -> Vec<u64> {
-            let mut v = vec![0u64; kb_dpf];
-            for (j, &cval) in col.iter().enumerate() {
-                v[j + 1] = if q { m61_from_i128(fp_signed(cval)) } else { cval };
-            }
-            v
+        let pad_table = |t: &VecSplineTable, q: bool| -> Vec<Vec<u64>> {
+            let conv = |v: u64| if q { m61_from_i128(fp_signed(v)) } else { v };
+            let y_min = conv(t.eval_bucket_fp61(0, 0));
+            let y_max = conv(t.eval_bucket_fp61(kb - 1, if fb == 0 { 0 } else { 1i64 << fb }));
+            t.c.iter()
+                .enumerate()
+                .map(|(col_idx, col)| {
+                    let mut v = vec![0u64; kb_dpf];
+                    if col_idx == 0 {
+                        v[..g_lo].fill(y_min);
+                        v[g_lo + kb..].fill(y_max);
+                    }
+                    for (j, &cval) in col.iter().enumerate() {
+                        v[g_lo + j] = conv(cval);
+                    }
+                    v
+                })
+                .collect()
         };
-        let coef_p: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| pad_col(col, false)).collect()).collect();
-        let coef_q: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| pad_col(col, true)).collect()).collect();
+        let coef_p: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| pad_table(t, false)).collect();
+        let coef_q: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| pad_table(t, true)).collect();
         // 2 independent MAC-half masks `rho0, rho1` per call (`<= p61^-2 < 2^-121.97` forgery prob).
         const MAC_HALF_MASKS: usize = 2;
         let nd = n * nbit + MAC_HALF_MASKS;
@@ -1911,9 +1941,9 @@ impl Party {
                         rlow_q: rlow_clear_q.clone(),
                     },
                 );
-                // Linear zero checks (`c0 - 1`, `ir + K*(u0_zero - 1)`, `c1 - rlow`, `sbits - pv_low`, `g_guard`, `w - g_wrap`).
-                // At dealer `d`, `c0, u0_zero, c1, sbits, g_guard, g_wrap, zhi_wire, c2bit` are 0; only `add_const2_ext2`
-                // and `pv_top / pv_low / pv_qhi` have nonzero shares at `d`!
+                // Data-independent linear zero checks (`c0 - 1`, `ir + K*(u0_zero - 1)`, `c1 - rlow`, `sbits - pv_low`).
+                // At dealer `d`, `c0, u0_zero, c1, sbits, c2bit` are 0; only `add_const2_ext2`
+                // and `pv_top / pv_low` have nonzero shares at `d`!
                 fliop.push_linear_zeros(d, &self.add_const2_ext2(&z_n, -1));
                 fliop.push_linear_zeros(d, &self.add_const2_ext2(&pv_top, -(kb_dpf as i128)));
                 if l > 1 {
@@ -1924,10 +1954,6 @@ impl Party {
                 }
                 if fb > 0 {
                     fliop.push_linear_zeros(d, &scale_int_ext(&pv_low, -1));
-                }
-                if self.checks.range {
-                    fliop.push_linear_zeros(d, &z_n);
-                    fliop.push_linear_zeros(d, &scale_int_ext(&pv_qhi, -1));
                 }
             }
             self.spline_bound += n as u64;
@@ -1962,21 +1988,21 @@ impl Party {
         self.record_q_ext2(d, &zq, &mzq0, &mzq1);
         let pinv = p61_inv_mod_m61();
         let qab = &qv[pidx(a, b)];
-        let shift_one_bucket = 1i128 << fb;
+        let shift_guard = (g_lo as i128) << fb;
         let mod_dpf = 1i128 << rb_dpf;
         let mut hats = Vec::with_capacity(n);
-        let mut zhis = Vec::with_capacity(n);
         for i in 0..n {
             let xh = crt_centered(zp[i], zq[i], pinv);
             let cpub = if s >= 1 { output_public(xh, s) } else { xh };
-            let z_prime = cpub - xmin_ticks as i128 + shift_one_bucket - qab[i];
-            zhis.push(z_prime.div_euclid(mod_dpf));
+            let z_prime = cpub - xmin_ticks as i128 + shift_guard - qab[i];
             hats.push(z_prime.rem_euclid(mod_dpf) as u64);
         }
         if lead && n > 0 && self.fire("rs_eval_q") {
             hats[0] = (hats[0] + rmask + 1 - (1u64 << fb)) & rmask;
         }
-        let zhi_wire = self.add_pair_public_ext2(d, &Au2Ext::zeros(n), &zhis);
+        if self.checks.mac {
+            self.sig[other].extend_from_slice(&hats);
+        }
 
         let ch_seed = Stream::new(&self.pair[other], "rs2f/chseed", c).seed16();
         let chp = super::fliop::ChalExt3::<super::fliop::Ext3P>::from_seed(&ch_seed, c, kb_dpf, l);
@@ -2039,9 +2065,7 @@ impl Party {
         let c1 = extract_base(5);
         let c2 = extract_base(6);
         let u0_zero = extract_base(7);
-        let g_wrap = extract_base(8);
-        let g_guard = extract_base(9);
-        let flag = extract_base(10);
+        let flag = extract_base(8);
 
         let bits = part2_ext(&dealt, 0..n * nbit);
         let tested = self.checks.bind;
@@ -2104,11 +2128,6 @@ impl Party {
             }
             if fb > 0 {
                 fliop.push_linear_zeros(d, &sub2_ext(&sbits, &pv_low));
-            }
-            if self.checks.range {
-                fliop.push_linear_zeros(d, &g_guard);
-                let w_wire = sub2_ext(&sub2_ext(&zhi_wire, &pv_qhi), &c2bit);
-                fliop.push_linear_zeros(d, &sub2_ext(&w_wire, &g_wrap));
             }
         }
         self.spline_bound += n as u64;
@@ -4033,18 +4052,135 @@ mod tests {
                 res.iter().all(Result::is_err),
                 "fault {fault} must reject on all custodians, got {res:?}"
             );
-            if expect_identifiable {
+            if fault == "fliop_equivocate_chal" {
                 assert!(
-                    res.iter().all(|r| matches!(r, Err(MpcError::IdentifiableAbort { .. }))),
-                    "fault {fault} expected IdentifiableAbort, got {res:?}"
+                    res.iter().all(|r| matches!(r, Err(MpcError::UnattributedAbort { .. }))),
+                    "fault {fault} expected UnattributedAbort on all custodians, got {res:?}"
+                );
+            } else if expect_identifiable {
+                assert!(
+                    matches!(res[1], Err(MpcError::IdentifiableAbort { culprit: 0, .. }))
+                        && matches!(res[2], Err(MpcError::IdentifiableAbort { culprit: 0, .. }))
+                        && res[0].is_err(),
+                    "fault {fault} expected evaluators IdentifiableAbort(0) and dealer err, got {res:?}"
                 );
             } else {
                 assert!(
-                    res.iter().all(|r| matches!(r, Err(MpcError::MacCheckFailed { .. } | MpcError::IdentifiableAbort { .. }))),
-                    "fault {fault} expected MpcError::MacCheckFailed or IdentifiableAbort, got {res:?}"
+                    res.iter().all(|r| matches!(
+                        r,
+                        Err(MpcError::MacCheckFailed { .. }
+                            | MpcError::IdentifiableAbort { .. }
+                            | MpcError::UnattributedAbort { .. })
+                    )),
+                    "fault {fault} expected MacCheckFailed/IdentifiableAbort/UnattributedAbort, got {res:?}"
                 );
             }
             eprintln!("fliop tamper {fault:<24} -> {:?}", res[1].as_ref().unwrap_err());
+        }
+    }
+
+    /// Data-independent window clamping on `spline_rns_with_flag_ext2_fliop`:
+    /// extreme low (`x < x_min`) and high (`x > x_max`) outlier activations alongside in-window
+    /// activations must never frame an honest dealer (`verify_fliop_batch()` succeeds across all
+    /// 3 rotating dealers), in-window values match `predict`, and out-of-window outliers saturate
+    /// cleanly to `f(x_min)` and `f(x_max)`.
+    #[test]
+    fn fliop_spline_ext2_clamps_out_of_window_outliers_without_framing_dealer() {
+        let odd_cubic = VecSplineTable::from_fn(6, 16, 2, 46, -4.0, 8.0, |x: f64| x * x * x);
+        for (tag, tab) in [("fliop-clamp-steep", steep_table()), ("fliop-clamp-odd", odd_cubic)] {
+            let spec = Spec::one(tab.clone(), 19, 24);
+            let y_min = fp_signed(tab.eval_bucket_fp61(0, 0));
+            let y_max = fp_signed(tab.eval_bucket_fp61(tab.buckets() - 1, 1i64 << tab.frac_bits));
+            let low_outliers = [-(12i128 << 19), -((13i128) << 18)]; // -12.0, -6.5 (< -4.0)
+            let high_outliers = [(13i128) << 18, 12i128 << 19]; // +6.5, +12.0 (> +4.0)
+            let mut base_xs = Vec::new();
+            base_xs.extend_from_slice(&low_outliers);
+            base_xs.extend_from_slice(&XS_TICKS);
+            base_xs.extend_from_slice(&high_outliers);
+            let calls: Vec<Vec<i128>> = (0..3)
+                .map(|r| {
+                    base_xs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &x)| {
+                            if (2..2 + XS_TICKS.len()).contains(&i) {
+                                x + (r as i128) * 13
+                            } else {
+                                x
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let (meshes, _clients) = Mesh::local_three().unwrap();
+            let hs: Vec<_> = meshes
+                .into_iter()
+                .map(|mesh| {
+                    let spec = spec.clone();
+                    let calls = calls.clone();
+                    std::thread::spawn(move || {
+                        let id = mesh.id;
+                        let pair: [[u8; 32]; 3] =
+                            std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(tag, id, j) });
+                        let mut p = Party::new(mesh, pair, seed(tag, id, id + 10));
+                        p.begin_fliop_batch();
+                        let sp = SplineSpec {
+                            tables: &spec.tables,
+                            tab_of: None,
+                            in_frac: spec.in_frac,
+                            val_bits: spec.val_bits,
+                        };
+                        let mut ys = Vec::new();
+                        let mut call_ids = Vec::new();
+                        for xs in &calls {
+                            let xa = p.pair_value_ext2(1, 2, xs);
+                            call_ids.push(p.call);
+                            let y = p.spline_v2_ext2(&sp, &xa);
+                            ys.push(y);
+                        }
+                        let stats = p
+                            .verify_fliop_batch()
+                            .expect("out-of-window outliers must clamp cleanly without framing honest dealer");
+                        let mut opened = Vec::new();
+                        for y in &ys {
+                            let (zp, mzp0, mzp1, zq, mzq0, mzq1) = p.open2_ext2(2, y);
+                            if id != 2 {
+                                p.record_p_ext2(2, &zp, &mzp0, &mzp1);
+                                p.record_q_ext2(2, &zq, &mzq0, &mzq1);
+                                opened.push((zp, zq));
+                            }
+                        }
+                        p.try_flush().expect("clamped output MACs must verify");
+                        (call_ids, opened, stats)
+                    })
+                })
+                .collect();
+            let per: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            let pinv = p61_inv_mod_m61();
+            for (call_idx, xs) in calls.iter().enumerate() {
+                let call = per[0].0[call_idx];
+                let (zp0, zq0) = &per[0].1[call_idx];
+                let (zp1, zq1) = &per[1].1[call_idx];
+                assert_eq!(zp0, zp1);
+                assert_eq!(zq0, zq1);
+                let pr = predict(tag, call, &spec, xs);
+                for k in 0..2 {
+                    let got = crt_centered(zp0[k], zq0[k], pinv);
+                    assert_eq!(got, y_min, "{tag} call {call_idx} low outlier {k}: expected {y_min}, got {got}");
+                }
+                for j in 0..XS_TICKS.len() {
+                    let got = crt_centered(zp0[2 + j], zq0[2 + j], pinv);
+                    let want = pr[2 + j].3;
+                    assert_eq!(got, want, "{tag} call {call_idx} in-window {j}: expected {want}, got {got}");
+                }
+                for k in 0..2 {
+                    let idx = 2 + XS_TICKS.len() + k;
+                    let got = crt_centered(zp0[idx], zq0[idx], pinv);
+                    assert_eq!(got, y_max, "{tag} call {call_idx} high outlier {k}: expected {y_max}, got {got}");
+                }
+            }
+            assert!(per[0].2.soundness_error_log2 < -121.0);
         }
     }
 

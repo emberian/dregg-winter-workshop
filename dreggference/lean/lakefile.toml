@@ -9,3 +9,7 @@ globs = ["Dreggference", "Dreggference.+"]
 [[require]]
 name = "dsig"
 path = "../../dsig-v2/lean"
+
+[[lean_exe]]
+name = "emit-dreggfi-evm"
+root = "Dreggference.Evm.EmitMain"

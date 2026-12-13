@@ -333,7 +333,8 @@ impl LnpLiteShape {
         log2_ceil(2 * self.zbar_max as u128 + 1)
     }
 
-    /// Canonical descriptor bound into every transcript.
+    /// Canonical descriptor bound into every transcript (shape integers only; prefer
+    /// [`Self::descriptor_with_crs`] whenever a [`LnpLiteCrs`] is in scope).
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.push(self.tier as u8);
@@ -371,6 +372,13 @@ impl LnpLiteShape {
         }
         out.extend_from_slice(&self.tail_plan.transcript_bytes());
         out.extend_from_slice(&(self.tail_quad.chunk0 as u64).to_le_bytes());
+        out
+    }
+
+    /// Canonical descriptor binding both the shape and `crs_seed` into Fiat-Shamir transcripts.
+    pub fn descriptor_with_crs(&self, crs_seed: &[u8; 32]) -> Vec<u8> {
+        let mut out = self.descriptor();
+        out.extend_from_slice(crs_seed);
         out
     }
 
@@ -626,7 +634,13 @@ impl LnpLiteShape {
 // ---------------------------------------------------------------------------------------------
 // CRS.
 
+/// Upper bound on rejection-sampling retries in Step 2 (`zbar`) and Step 5 (masked opening) of
+/// [`prove_lnp_lite`], guaranteeing termination on malformed or out-of-bounds witnesses.
+pub const LNP_LITE_MAX_TRIALS: u32 = 256;
+
 pub struct LnpLiteCrs {
+    /// Transparent seed this CRS was expanded from (bound into every standalone and embedded transcript).
+    pub seed: [u8; 32],
     pub a1: Vec<Vec<Ring71Ntt>>,
     pub a1r: Vec<Vec<Ring71Ntt>>,
     pub a_g: Vec<Vec<Ring71Ntt>>,
@@ -668,7 +682,7 @@ impl LnpLiteCrs {
         let mut tail_seed = [0u8; 32];
         rng.fill(&mut tail_seed);
         let tail = OuterLabCrs::setup(&shape.tail_plan, tail_seed);
-        Self { a1, a1r, a_g, phi_rand, a2, a2r, b_ts, b_tv, b_w, tail }
+        Self { seed, a1, a1r, a_g, phi_rand, a2, a2r, b_ts, b_tv, b_w, tail }
     }
 }
 
@@ -1220,7 +1234,18 @@ fn commit_s(
             st.resize(base + dg * seg.rings, Ring71Coeff::ZERO);
             for t in 0..seg.rings {
                 let mut digs = vec![Ring71Coeff::ZERO; dg];
-                decompose_balanced71_into(&s[off + t], COMMIT_DIGIT_BITS, &mut digs);
+                if tamper.skip_bounds {
+                    for (k, &v) in s[off + t].0.iter().enumerate() {
+                        let mut cur = centered_fp(v);
+                        for d in &mut digs {
+                            let (dig, next) = digit_pow2(cur, COMMIT_DIGIT_BITS);
+                            d.0[k] = fp_from_signed(dig);
+                            cur = next;
+                        }
+                    }
+                } else {
+                    decompose_balanced71_into(&s[off + t], COMMIT_DIGIT_BITS, &mut digs);
+                }
                 for (d, dig) in digs.into_iter().enumerate() {
                     st[base + d * seg.rings + t] = dig;
                 }
@@ -1320,7 +1345,7 @@ pub fn prove_lnp_lite_tampered<T: WordChannel + Clone>(
         }
     }
     let mut stats = LnpLiteStats::default();
-    tr.absorb_bytes(LABEL_SHAPE, &shape.descriptor());
+    tr.absorb_bytes(LABEL_SHAPE, &shape.descriptor_with_crs(&crs.seed));
     let n_st = shape.n_st();
     let n_u = shape.reps * JL_ROWS;
     let k = shape.k_mod as i128;
@@ -1419,6 +1444,9 @@ pub fn prove_lnp_lite_tampered<T: WordChannel + Clone>(
         let zbar: Vec<i64> = pb.iter().zip(&ybar).map(|(&p, &y)| p as i64 + y).collect();
         if zbar.iter().any(|&z| z.unsigned_abs() > shape.zbar_max) {
             stats.zbar_rejections += 1;
+            if stats.zbar_rejections >= LNP_LITE_MAX_TRIALS {
+                return Err(LnpError::WitnessBound);
+            }
             continue;
         }
         absorb_ints(tr, LABEL_ZBAR, &zbar);
@@ -1496,6 +1524,9 @@ pub fn prove_lnp_lite_tampered<T: WordChannel + Clone>(
             .all(|bs| z2[bs.start..bs.start + bs.rings].iter().all(|e| e.norm_inf() <= bs.accept_max()));
         if !ok {
             stats.opening_rejections += 1;
+            if stats.opening_rejections >= LNP_LITE_MAX_TRIALS {
+                return Err(LnpError::WitnessBound);
+            }
             continue;
         }
         break (z1, z2, w_s, w_v, u_w, u, v, c);
@@ -1692,7 +1723,7 @@ pub fn verify_lnp_lite<T: WordChannel>(
     if !proof_shape_ok(shape, proof) {
         return Err(TailError::Shape);
     }
-    tr.absorb_bytes(LABEL_SHAPE, &shape.descriptor());
+    tr.absorb_bytes(LABEL_SHAPE, &shape.descriptor_with_crs(&crs.seed));
     absorb_rings(tr, LABEL_TS, &proof.u_ts);
     tr.absorb_field(LABEL_TAU, &proof.tau);
     let pi = JlMatrix::sample_reps(tr, RND_PI, shape.s_rings * DEG71, shape.reps);
@@ -2107,5 +2138,49 @@ mod tests {
             hist[uniform_below(&mut rng, 3) as usize] += 1;
         }
         assert!(hist.iter().all(|&h| (9_400..10_600).contains(&h)));
+    }
+
+    #[test]
+    fn lnp_lite_binds_crs_seed_and_caps_rejection_loops() {
+        let f = fixture(SecurityTier::Everyday80, 17);
+        assert_ne!(
+            f.shape.descriptor_with_crs(&f.crs.seed),
+            f.shape.descriptor_with_crs(&[0x99u8; 32])
+        );
+        // Standalone proof under crs1 must fail verification under crs2 (different seed).
+        let p = prove(&f, &LnpTamper::default(), 5);
+        verify(&f, &p).expect("honest verifies under matching CRS");
+        let other_crs = LnpLiteCrs::setup(&f.shape, [0x99u8; 32]);
+        let mut tr = Transcript::new(b"lnp-lite-test");
+        assert!(verify_lnp_lite(&other_crs, &f.shape, &mut tr, |_| stmt_of(&f), &p).is_err());
+
+        // Out-of-bounds witness in a `dg == 1` segment (`SEGS[1]` starts at ring 40) with
+        // `skip_bounds: true` must hit `LNP_LITE_MAX_TRIALS` and return `Err(LnpError::WitnessBound)`
+        // rather than spinning forever in Step 5.
+        let mut huge_s = f.s.clone();
+        huge_s[40].0[0] = Fp::new(1 << 40);
+        let lin = f.lin.clone();
+        let rhs = dot71(&lin, &ntt_vec(&huge_s));
+        let coeffs = centered_coeffs(&huge_s);
+        let traces: Vec<(Vec<Fp>, Fp)> = f
+            .traces
+            .iter()
+            .map(|(w, _)| {
+                let t = w.iter().zip(&coeffs).fold(Fp::ZERO, |a, (&wi, &c)| a + wi * fp_from_signed(c));
+                (w.clone(), t)
+            })
+            .collect();
+        let mut tr2 = Transcript::new(b"lnp-lite-oob");
+        let mut rng2 = XofRng::from_seed([0x44; 32]);
+        let res = prove_lnp_lite_tampered(
+            &f.crs,
+            &f.shape,
+            &mut tr2,
+            &huge_s,
+            |_| LnpStatement { lin: lin.clone(), rhs, traces: traces.clone() },
+            &mut rng2,
+            &LnpTamper { skip_bounds: true, ..LnpTamper::default() },
+        );
+        assert_eq!(res.err(), Some(LnpError::WitnessBound));
     }
 }

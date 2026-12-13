@@ -31,9 +31,6 @@
 //!
 //! Round messages are `[c0, c2]` of `g(X) = c0 + c1 X + c2 X^2`; in characteristic 2,
 //! `g(0) + g(1) = c1 + c2`, so `c1 = claim + c2`.
-//!
-//! [`WiringZk`] keeps one masked sumcheck over the whole table: its hiding needs a uniform top
-//! coordinate over the blinding half, which a block of the data half does not have.
 
 use dsig_binfield::ext::{dot, mul_slice, pair_products_c02, scale_slice};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
@@ -1401,6 +1398,7 @@ impl Wiring {
     }
 
     /// Absorb the constraints and draw the challenge weights.
+    #[cfg(test)]
     fn weights(&self, layout: &Layout, t: &mut BinTranscript) -> Result<WiringChallenges, WiringError> {
         self.weights_in(layout, &mut PublicHeader::new(t))
     }
@@ -2175,495 +2173,6 @@ impl CoVerifier for WordWiring {
     }
 }
 
-// ------------------------------------------------------------------------------------------------
-// Zero-knowledge mode
-// ------------------------------------------------------------------------------------------------
-
-/// The wiring of a zero-knowledge spine: the same identity, summed with a masked sumcheck over
-/// the whole table (the blinding half too, where `W` is zero), so its point has a uniform top
-/// coordinate and its claim is hidden by the table's blinding half
-/// ([`crate::zk::Blinding::Table`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WiringZk<'a>(pub &'a Wiring);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WiringZkProof {
-    pub sumcheck: dsig_binfield::zk_sumcheck::ZkSumcheckProof,
-    pub value: BinExt,
-}
-
-impl WiringZkProof {
-    pub fn byte_len(&self) -> usize {
-        self.sumcheck.byte_len() + dsig_binfield::BIN_EXT_BYTES
-    }
-}
-
-/// Constraints per piece of [`WiringWeights`].
-const WIRING_PIECE: usize = 1 << 14;
-
-/// One piece of work inside compact [`WiringWeights`].
-struct WeightPiece {
-    block_idx: usize,
-    start: usize,
-    end: usize,
-}
-
-/// Precomputed word-chunk profile layout for one side of a `StridedCopy` / `StridedZero`.
-enum StridedSidePlan {
-    /// Stride is a multiple of 64 bits: each chunk `(word_delta, profile_id)` applies to all `k`.
-    WordAligned { start_word: usize, word_stride: usize, chunks: Vec<(usize, usize)> },
-    /// General bit stride fallback: emits unit profiles bit-by-bit.
-    BitGeneral { start_bit: usize, stride: usize, bit_width: usize, eq_b: Vec<BinExt> },
-}
-
-enum BlockStreamPlan {
-    LegacyEqual,
-    LegacyFixed,
-    WordCopies { pid: usize },
-    FixedWords { pid: usize },
-    SubwordCopies,
-    SubwordFixed,
-    StridedCopy { src: StridedSidePlan, dst: StridedSidePlan },
-    StridedZero { side: StridedSidePlan },
-    FixedWordSlice { slice_idx: usize, pid: usize },
-}
-
-struct BlockStream {
-    hi_scale: BinExt,
-    ek: EqWeights,
-    plan: BlockStreamPlan,
-}
-
-/// Word-level streaming weights for [`WiringZk`] (`WordStreamOracle`).
-///
-/// Word-aligned 64-bit copies/constants share a single `eq(r[0..6], ·)` profile (64x fewer entries
-/// than bit-by-bit unit profiles, hitting 8-wide SIMD `ByteLut::eval8_triple` continuously), and
-/// short/unaligned runs share deduplicated per-`(bit_off, bit_width)` profiles.
-struct WiringWeights<'w> {
-    wiring: &'w Wiring,
-    ch: &'w WiringChallenges,
-    profiles: Vec<[BinExt; 64]>,
-    unit_base: Option<usize>,
-    /// Lookup `(pid0, pid1)` (`usize::MAX` if unused) for `(bit_off, len)` in `subword_*`.
-    subword_pids: Vec<(usize, usize)>,
-    streams: Vec<BlockStream>,
-    pieces: Vec<WeightPiece>,
-}
-
-impl<'w> WiringWeights<'w> {
-    fn push_profile(profiles: &mut Vec<[BinExt; 64]>, prof: [BinExt; 64]) -> usize {
-        if let Some(pos) = profiles.iter().position(|p| p == &prof) {
-            return pos;
-        }
-        let id = profiles.len();
-        profiles.push(prof);
-        id
-    }
-
-    fn ensure_units(profiles: &mut Vec<[BinExt; 64]>, unit_base: &mut Option<usize>) -> usize {
-        if let Some(base) = *unit_base {
-            return base;
-        }
-        let base = profiles.len();
-        for b in 0..64 {
-            profiles.push(core::array::from_fn(|j| BinExt::from_bit(j == b)));
-        }
-        *unit_base = Some(base);
-        base
-    }
-
-    fn build_strided_side_plan(
-        start_bit: usize,
-        stride: usize,
-        bit_width: usize,
-        eq_b: &[BinExt],
-        profiles: &mut Vec<[BinExt; 64]>,
-        unit_base: &mut Option<usize>,
-    ) -> StridedSidePlan {
-        if (stride & 63) == 0 {
-            let start_word = start_bit >> 6;
-            let word_stride = stride >> 6;
-            let mut chunks = Vec::new();
-            let mut b = 0usize;
-            while b < bit_width {
-                let abs_bit = start_bit + b;
-                let dw = (abs_bit >> 6) - start_word;
-                let bit_off = abs_bit & 63;
-                let take = (64 - bit_off).min(bit_width - b);
-                let mut prof = [BinExt::ZERO; 64];
-                for j in 0..take {
-                    prof[bit_off + j] = eq_b[b + j];
-                }
-                let pid = Self::push_profile(profiles, prof);
-                chunks.push((dw, pid));
-                b += take;
-            }
-            StridedSidePlan::WordAligned { start_word, word_stride, chunks }
-        } else {
-            Self::ensure_units(profiles, unit_base);
-            StridedSidePlan::BitGeneral { start_bit, stride, bit_width, eq_b: eq_b.to_vec() }
-        }
-    }
-
-    fn new(wiring: &'w Wiring, ch: &'w WiringChallenges) -> Self {
-        if ch.legacy_e.is_some() {
-            let profiles = (0..64).map(|b| core::array::from_fn(|j| BinExt::from_bit(j == b))).collect();
-            return Self {
-                wiring,
-                ch,
-                profiles,
-                unit_base: Some(0),
-                subword_pids: Vec::new(),
-                streams: Vec::new(),
-                pieces: Vec::new(),
-            };
-        }
-
-        let r = &ch.r;
-        let eq_r6: Option<[BinExt; 64]> = (r.len() >= 6).then(|| eq_table(&r[..6]).try_into().unwrap());
-        let mut profiles: Vec<[BinExt; 64]> = Vec::new();
-        let mut unit_base: Option<usize> = None;
-        let mut subword_pids = if !wiring.subword_copies.is_empty() || !wiring.subword_fixed.is_empty() {
-            vec![(usize::MAX, usize::MAX); 64 * 65]
-        } else {
-            Vec::new()
-        };
-        let mut register_subword = |off: usize, len: usize, profiles: &mut Vec<[BinExt; 64]>| {
-            let key = off * 65 + len;
-            if subword_pids[key].0 != usize::MAX {
-                return;
-            }
-            let eq6 = eq_r6.as_ref().unwrap();
-            let take0 = (64 - off).min(len);
-            let mut p0 = [BinExt::ZERO; 64];
-            for j in 0..take0 {
-                p0[off + j] = eq6[j];
-            }
-            let pid0 = Self::push_profile(profiles, p0);
-            let pid1 = if take0 < len {
-                let mut p1 = [BinExt::ZERO; 64];
-                for j in take0..len {
-                    p1[j - take0] = eq6[j];
-                }
-                Self::push_profile(profiles, p1)
-            } else {
-                usize::MAX
-            };
-            subword_pids[key] = (pid0, pid1);
-        };
-        for &(p, q, len) in &wiring.subword_copies {
-            register_subword(p & 63, len as usize, &mut profiles);
-            register_subword(q & 63, len as usize, &mut profiles);
-        }
-        for &(p, _, len) in &wiring.subword_fixed {
-            register_subword(p & 63, len as usize, &mut profiles);
-        }
-
-        let mut streams = Vec::with_capacity(ch.blocks.len());
-        let mut pieces = Vec::new();
-        for blk in &ch.blocks {
-            if blk.hi_scale == BinExt::ZERO {
-                continue;
-            }
-            let r_b = &r[..blk.b_vars];
-            let r_k = &r[blk.b_vars..blk.vars];
-            let ek = EqWeights::new(r_k);
-            let (count, plan) = match blk.kind {
-                BlockKind::LegacyEqual => {
-                    Self::ensure_units(&mut profiles, &mut unit_base);
-                    (wiring.equal.len(), BlockStreamPlan::LegacyEqual)
-                }
-                BlockKind::LegacyFixed => {
-                    Self::ensure_units(&mut profiles, &mut unit_base);
-                    (wiring.fixed.len(), BlockStreamPlan::LegacyFixed)
-                }
-                BlockKind::WordCopies => {
-                    let pid = Self::push_profile(&mut profiles, eq_r6.unwrap());
-                    (wiring.word_copies.len(), BlockStreamPlan::WordCopies { pid })
-                }
-                BlockKind::FixedWords => {
-                    let pid = Self::push_profile(&mut profiles, eq_r6.unwrap());
-                    (wiring.fixed_words.len(), BlockStreamPlan::FixedWords { pid })
-                }
-                BlockKind::SubwordCopies => (wiring.subword_copies.len(), BlockStreamPlan::SubwordCopies),
-                BlockKind::SubwordFixed => (wiring.subword_fixed.len(), BlockStreamPlan::SubwordFixed),
-                BlockKind::StridedCopy(idx) => {
-                    let sc = &wiring.strided_copies[idx];
-                    let eq_b = eq_table(r_b);
-                    let src = Self::build_strided_side_plan(
-                        sc.src_bit,
-                        sc.src_stride,
-                        sc.bit_width,
-                        &eq_b,
-                        &mut profiles,
-                        &mut unit_base,
-                    );
-                    let dst = Self::build_strided_side_plan(
-                        sc.dst_bit,
-                        sc.dst_stride,
-                        sc.bit_width,
-                        &eq_b,
-                        &mut profiles,
-                        &mut unit_base,
-                    );
-                    (sc.count, BlockStreamPlan::StridedCopy { src, dst })
-                }
-                BlockKind::StridedZero(idx) => {
-                    let sz = &wiring.strided_zeros[idx];
-                    let eq_b = eq_table(r_b);
-                    let side = Self::build_strided_side_plan(
-                        sz.start_bit,
-                        sz.stride,
-                        sz.bit_width,
-                        &eq_b,
-                        &mut profiles,
-                        &mut unit_base,
-                    );
-                    (sz.count, BlockStreamPlan::StridedZero { side })
-                }
-                BlockKind::FixedWordSlice(idx) => {
-                    let pid = Self::push_profile(&mut profiles, eq_r6.unwrap());
-                    (wiring.fixed_word_slices[idx].values.len(), BlockStreamPlan::FixedWordSlice { slice_idx: idx, pid })
-                }
-            };
-            let stream_idx = streams.len();
-            streams.push(BlockStream { hi_scale: blk.hi_scale, ek, plan });
-            let mut off = 0usize;
-            while off < count {
-                let end = (off + WIRING_PIECE).min(count);
-                pieces.push(WeightPiece { block_idx: stream_idx, start: off, end });
-                off = end;
-            }
-        }
-        Self { wiring, ch, profiles, unit_base, subword_pids, streams, pieces }
-    }
-
-    fn visit_strided_side(
-        side: &StridedSidePlan,
-        unit_base: Option<usize>,
-        cur: usize,
-        e_chunk: &[BinExt],
-        f: &mut impl FnMut(usize, usize, BinExt),
-    ) {
-        match side {
-            StridedSidePlan::WordAligned { start_word, word_stride, chunks } => {
-                for &(dw, pid) in chunks {
-                    let base = start_word + dw;
-                    for (j, &e) in e_chunk.iter().enumerate() {
-                        f(base + (cur + j) * word_stride, pid, e);
-                    }
-                }
-            }
-            StridedSidePlan::BitGeneral { start_bit, stride, bit_width, eq_b } => {
-                let ub = unit_base.expect("unit profiles registered");
-                for (j, &e) in e_chunk.iter().enumerate() {
-                    let base = start_bit + (cur + j) * stride;
-                    for b in 0..*bit_width {
-                        let pos = base + b;
-                        f(pos >> 6, ub + (pos & 63), e * eq_b[b]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl crate::bit_stream::WordWeights for WiringWeights<'_> {
-    fn profiles(&self) -> &[[BinExt; 64]] {
-        &self.profiles
-    }
-
-    fn pieces(&self) -> usize {
-        if self.ch.legacy_e.is_some() {
-            self.wiring.legacy_count().div_ceil(WIRING_PIECE)
-        } else {
-            self.pieces.len()
-        }
-    }
-
-    fn visit(&self, piece: usize, mut f: impl FnMut(usize, usize, BinExt)) {
-        const CHUNK: usize = 64;
-        if let Some(e_legacy) = &self.ch.legacy_e {
-            let eq = self.wiring.equal.len();
-            let range = crate::bit_stream::piece_range(piece, WIRING_PIECE, self.wiring.legacy_count());
-            let mut e_buf = [BinExt::ZERO; CHUNK];
-            let mut cur = range.start;
-            while cur < range.end {
-                let take = CHUNK.min(range.end - cur);
-                e_legacy.fill_range(cur, &mut e_buf[..take]);
-                for k in 0..take {
-                    let i = cur + k;
-                    let e = e_buf[k];
-                    if i < eq {
-                        let (p, q) = self.wiring.equal[i];
-                        f(p >> 6, p & 63, e);
-                        f(q >> 6, q & 63, e);
-                    } else {
-                        let p = self.wiring.fixed[i - eq].0;
-                        f(p >> 6, p & 63, e);
-                    }
-                }
-                cur += take;
-            }
-            return;
-        }
-
-        let wp = &self.pieces[piece];
-        let st = &self.streams[wp.block_idx];
-        let mut raw_buf = [BinExt::ZERO; CHUNK];
-        let mut e_buf = [BinExt::ZERO; CHUNK];
-        let mut cur = wp.start;
-        while cur < wp.end {
-            let take = CHUNK.min(wp.end - cur);
-            st.ek.fill_range(cur, &mut raw_buf[..take]);
-            scale_slice(st.hi_scale, &raw_buf[..take], &mut e_buf[..take]);
-            match &st.plan {
-                BlockStreamPlan::LegacyEqual => {
-                    let ub = self.unit_base.unwrap();
-                    for j in 0..take {
-                        let (p, q) = self.wiring.equal[cur + j];
-                        let e = e_buf[j];
-                        f(p >> 6, ub + (p & 63), e);
-                        f(q >> 6, ub + (q & 63), e);
-                    }
-                }
-                BlockStreamPlan::LegacyFixed => {
-                    let ub = self.unit_base.unwrap();
-                    for j in 0..take {
-                        let p = self.wiring.fixed[cur + j].0;
-                        f(p >> 6, ub + (p & 63), e_buf[j]);
-                    }
-                }
-                BlockStreamPlan::WordCopies { pid } => {
-                    let pid = *pid;
-                    for j in 0..take {
-                        f(self.wiring.word_copies[cur + j].0, pid, e_buf[j]);
-                    }
-                    for j in 0..take {
-                        f(self.wiring.word_copies[cur + j].1, pid, e_buf[j]);
-                    }
-                }
-                BlockStreamPlan::FixedWords { pid } => {
-                    let pid = *pid;
-                    for j in 0..take {
-                        f(self.wiring.fixed_words[cur + j].0, pid, e_buf[j]);
-                    }
-                }
-                BlockStreamPlan::SubwordCopies => {
-                    for j in 0..take {
-                        let (p, q, len) = self.wiring.subword_copies[cur + j];
-                        let e = e_buf[j];
-                        let (p0, p1) = self.subword_pids[(p & 63) * 65 + len as usize];
-                        f(p >> 6, p0, e);
-                        if p1 != usize::MAX {
-                            f((p >> 6) + 1, p1, e);
-                        }
-                        let (q0, q1) = self.subword_pids[(q & 63) * 65 + len as usize];
-                        f(q >> 6, q0, e);
-                        if q1 != usize::MAX {
-                            f((q >> 6) + 1, q1, e);
-                        }
-                    }
-                }
-                BlockStreamPlan::SubwordFixed => {
-                    for j in 0..take {
-                        let (p, _, len) = self.wiring.subword_fixed[cur + j];
-                        let e = e_buf[j];
-                        let (p0, p1) = self.subword_pids[(p & 63) * 65 + len as usize];
-                        f(p >> 6, p0, e);
-                        if p1 != usize::MAX {
-                            f((p >> 6) + 1, p1, e);
-                        }
-                    }
-                }
-                BlockStreamPlan::StridedCopy { src, dst } => {
-                    Self::visit_strided_side(src, self.unit_base, cur, &e_buf[..take], &mut f);
-                    Self::visit_strided_side(dst, self.unit_base, cur, &e_buf[..take], &mut f);
-                }
-                BlockStreamPlan::StridedZero { side } => {
-                    Self::visit_strided_side(side, self.unit_base, cur, &e_buf[..take], &mut f);
-                }
-                BlockStreamPlan::FixedWordSlice { slice_idx, pid } => {
-                    let fs = &self.wiring.fixed_word_slices[*slice_idx];
-                    let w0 = fs.start_bit >> 6;
-                    let pid = *pid;
-                    for j in 0..take {
-                        f(w0 + (cur + j) * fs.stride_words, pid, e_buf[j]);
-                    }
-                }
-            }
-            cur += take;
-        }
-    }
-}
-
-impl WiringZk<'_> {
-    fn vars(layout: &Layout) -> usize {
-        layout.bit_vars() + 1
-    }
-}
-
-impl crate::zk::ZkCoProver for WiringZk<'_> {
-    type Proof = WiringZkProof;
-    type Error = WiringError;
-
-    fn mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>> {
-        vec![vec![2; Self::vars(layout)]]
-    }
-
-    fn prove_zk(
-        &self,
-        table: &crate::zk::ZkBits<'_>,
-        masks: &[dsig_binfield::zk_sumcheck::Char2Mask],
-        _rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<crate::zk::ZkProved<WiringZkProof>, WiringError> {
-        let n = Self::vars(table.layout);
-        let [mask] = masks else { return Err(WiringError::Shape) };
-        t.absorb_small(LABEL, b"zk");
-        let e = self.0.weights(table.layout, t)?;
-        let target = self.0.target(&e);
-        let data = table.data_words;
-        let bits = crate::bit_stream::PackedBits::with_tail(data, data.len(), table.blind_prefix, 2 * data.len());
-        let mut oracle = crate::bit_stream::WordStreamOracle::new(bits, WiringWeights::new(self.0, &e));
-        let (sumcheck, rho) = dsig_binfield::zk_sumcheck::prove(target, &mut oracle, &vec![2; n], mask, LABEL_ROUND, t);
-        let value = oracle.final_m();
-        t.absorb_ext(LABEL_VALUE, &[value]);
-        let queries = vec![dsig_binfield::zk_sumcheck::MaskQueries { point: rho.clone(), evals: sumcheck.mask_evals.clone() }];
-        let claim = crate::zk::ZkClaim { point: rho, value, blind: crate::zk::Blinding::Table };
-        Ok((WiringZkProof { sumcheck, value }, vec![claim], queries))
-    }
-}
-
-impl crate::zk::ZkCoVerifier for WiringZk<'_> {
-    type Proof = WiringZkProof;
-    type Error = WiringError;
-
-    fn mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>> {
-        vec![vec![2; Self::vars(layout)]]
-    }
-
-    fn verify_zk(
-        &self,
-        layout: &Layout,
-        proof: &WiringZkProof,
-        t: &mut BinTranscript,
-    ) -> Result<(Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), WiringError> {
-        let n = Self::vars(layout);
-        t.absorb_small(LABEL, b"zk");
-        let e = self.0.weights(layout, t)?;
-        let target = self.0.target(&e);
-        let (rho, f_final, q) =
-            dsig_binfield::zk_sumcheck::verify(target, &proof.sumcheck, &vec![2; n], LABEL_ROUND, t).ok_or(WiringError::Shape)?;
-        t.absorb_ext(LABEL_VALUE, &[proof.value]);
-        let w = self.0.eval_weight_at_rho(&e, &rho);
-        if f_final != w * proof.value {
-            return Err(WiringError::Final);
-        }
-        let claim = crate::zk::ZkClaim { point: rho, value: proof.value, blind: crate::zk::Blinding::Table };
-        Ok((vec![claim], vec![q]))
-    }
-}
 
 #[cfg(test)]
 mod codec_tests {
@@ -2787,15 +2296,10 @@ mod word_wiring_tests {
 #[cfg(test)]
 mod compact_wiring_tests {
     use super::*;
+    use crate::hidden::harness;
     use crate::slab::{SlabProver, SlabVerifier};
-    use crate::zk::{ZkBits, ZkCoProver, ZkCoVerifier};
-    use dsig_binfield::poly::mle_eval_bits;
-    use dsig_binfield::zk_sumcheck::Char2Mask;
-    use dsig_binfield::{BinTarget, GF2_64};
-
-    fn rand_ext(rng: &mut XofRng) -> BinExt {
-        BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
-    }
+    use crate::zk::ZkPcsMode;
+    use dsig_binfield::BinTarget;
 
     fn set_bit(words: &mut [u64], pos: usize, bit: bool) {
         if bit {
@@ -2929,6 +2433,7 @@ mod compact_wiring_tests {
         let mut t = BinTranscript::new(b"compact-exact-test");
         let ch = w.weights(&layout, &mut t).unwrap();
         let mut rng = XofRng::from_seed([0x33; 32]);
+        let rand_ext = |rng: &mut XofRng| BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
         let n = layout.bit_vars();
         let mut flat_w = vec![BinExt::ZERO; 1 << n];
         w.for_each_weight(&ch, |pos, e| flat_w[pos] ^= e);
@@ -2965,35 +2470,19 @@ mod compact_wiring_tests {
         sv.run(&w, &proof, &mut tv).unwrap();
         sv.finish(&open, &mut tv).unwrap();
 
-        // Zero-knowledge mode roundtrip (directly via `WiringZk` + exact table MLE check).
-        let blind: Vec<u64> = (0..32).map(|_| rng.next_u64()).collect();
-        let n_zk = layout.bit_vars() + 1;
-        let run_zk = |data: &[u64], rng: &mut XofRng| -> Result<(), WiringError> {
-            let zbits = ZkBits::new(&layout, data, &blind);
-            let mask = Char2Mask::random(&vec![2; n_zk], || rand_ext(rng));
-            let wzk = WiringZk(&w);
-            let mut tp = BinTranscript::new(b"compact-zk");
-            let (zk_proof, claims_p, _) = wzk.prove_zk(&zbits, &[mask], rng, &mut tp)?;
-            let mut tv = BinTranscript::new(b"compact-zk");
-            let (claims_v, _) = wzk.verify_zk(&layout, &zk_proof, &mut tv)?;
-            assert_eq!(claims_p, claims_v);
-            // Verify the returned claim actually matches the table's MLE at `rho`.
-            let rho = &claims_v[0].point;
-            let mut full = data.to_vec();
-            full.resize(2 * layout.words(), 0);
-            full[layout.words()..layout.words() + blind.len()].copy_from_slice(&blind);
-            assert_eq!(claims_v[0].value, mle_eval_bits(&full, rho));
-            Ok(())
-        };
-        run_zk(&words, &mut rng).unwrap();
+        // Hiding mode roundtrip via `Wiring` + `run_hidden` + `ZkPcsMode::Uniform`.
+        harness::run(&layout, &words, &w, ZkPcsMode::Uniform, harness::Cheat::default()).unwrap();
 
-        // Every single descriptor kind catches a 1-bit tamper in both `holds` and `WiringZk::verify_zk`.
+        // Every single descriptor kind catches a 1-bit tamper in both `holds` and hiding mode.
         for (idx, &bit_pos) in tamper_bits.iter().enumerate() {
             let mut bad = words.clone();
             let flipped = !get_bit(&bad, bit_pos);
             set_bit(&mut bad, bit_pos, flipped);
             assert!(!w.holds(&Bits { layout: &layout, words: &bad }), "tamper {idx} undetected by holds()");
-            assert_eq!(run_zk(&bad, &mut rng), Err(WiringError::Final), "tamper {idx} undetected by WiringZk");
+            assert!(
+                harness::run(&layout, &bad, &w, ZkPcsMode::Uniform, harness::Cheat::default()).is_err(),
+                "tamper {idx} undetected by hiding Wiring"
+            );
         }
 
         // Out-of-bounds and overflow checks.
@@ -3136,5 +2625,42 @@ mod block_wiring_tests {
         let (proof, claims) = empty.prove(&bits, &mut XofRng::from_seed([1; 32]), &mut BinTranscript::new(b"e")).unwrap();
         assert!(proof.parts.is_empty() && claims.is_empty());
         assert_eq!(empty.verify(&layout, &proof, &mut BinTranscript::new(b"e")), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn wiring_runs_hiding_with_refusals_and_two_witnesses() {
+        use crate::hidden::harness;
+        use crate::zk::ZkPcsMode;
+
+        let layout = Layout::new(&[("a", 8), ("b", 8)]).unwrap();
+        let a = layout.word_range(layout.id("a").unwrap()).start;
+        let b = layout.word_range(layout.id("b").unwrap()).start;
+        let mut w = Wiring::default();
+        w.word_copies.push((a, b));
+        w.fixed_words.push((a + 1, 0xDEAD_BEEF_1234_5678));
+
+        let mut wa = vec![0u64; layout.words()];
+        wa[a] = 0xAAAA_BBBB_CCCC_DDDD;
+        wa[b] = wa[a];
+        wa[a + 1] = 0xDEAD_BEEF_1234_5678;
+        wa[a + 2] = 0x1111_2222_3333_4444;
+        let mut wb = wa.clone();
+        wb[a] = 0x5555_6666_7777_8888;
+        wb[b] = wb[a];
+        wb[a + 2] ^= 0xFFFF_0000_FFFF_0000;
+
+        harness::run(&layout, &wa, &w, ZkPcsMode::Uniform, harness::Cheat::default()).unwrap();
+        // Check 0 is the block-sum total check (`sum_B s_B == target`), which fails when a copy constraint is violated.
+        let mut bad = wa.clone();
+        bad[b] ^= 1;
+        harness::refusals(&layout, &bad, &w, 0);
+        // Two distinct witnesses under one view (shifted pads).
+        harness::one_view_two_witnesses(&layout, &w, &wa, &wb, &|p| {
+            p.parts
+                .iter()
+                .map(|part| part.sum)
+                .chain(p.parts.iter().flat_map(|part| part.rounds.iter().flatten().copied().chain(core::iter::once(part.value))))
+                .collect()
+        });
     }
 }

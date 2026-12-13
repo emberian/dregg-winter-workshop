@@ -156,7 +156,7 @@ fn load_validated_packed_record(
 
 /// Convert [`ScaleQuantMode`] to `(wire_mode, wire_bits)` matching `dark-pouw/stream_reinspire_constants.h`.
 pub fn scale_mode_to_wire(mode: ScaleQuantMode) -> Result<(u8, u8), InferenceError> {
-    let _ = mode.q_max()?;
+    let _ = mode.q_max().map_err(InferenceError::Gguf)?;
     match mode {
         ScaleQuantMode::ColMaxNorm7 => Ok((PTQ1_SCALE_COL_MAX_NORM7, 7)),
         ScaleQuantMode::ColMaxNorm8 => Ok((PTQ1_SCALE_COL_MAX_NORM8, 8)),

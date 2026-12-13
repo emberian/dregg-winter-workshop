@@ -9,6 +9,7 @@
 
 pub mod bond_dispute;
 pub mod coreceipt_flash;
+pub mod dreggfi_router;
 pub mod ed448_slash;
 pub mod pay_channel;
 pub mod pool_tab;
@@ -126,12 +127,12 @@ pub fn operator_vault_pda(program_id: &Address, operator: &Address) -> (Address,
     Address::find_program_address(&[seeds::OPERATOR_VAULT, operator.as_ref()], program_id)
 }
 
-/// Canonical `DRGPOOL2` anonymous Merkle pool PDA: `[b"anonpool", pool_id]`.
+/// Canonical `DRGPOOL4` anonymous Merkle pool PDA: `[b"anonpool", pool_id]`.
 pub fn anon_pool_pda(program_id: &Address, pool_id: &[u8; 32]) -> (Address, u8) {
     Address::find_program_address(&[SEED_ANON_POOL, pool_id], program_id)
 }
 
-/// Canonical `DRGPVLT2` anonymous pool SOL vault PDA: `[b"anonpool_vault", pool_id]`.
+/// Canonical `DRGPVLT4` anonymous pool SOL vault PDA: `[b"anonpool_vault", pool_id]`.
 pub fn anon_pool_vault_pda(program_id: &Address, pool_id: &[u8; 32]) -> (Address, u8) {
     Address::find_program_address(&[SEED_ANON_POOL_VAULT, pool_id], program_id)
 }
@@ -393,11 +394,11 @@ pub fn ix_advance_operator_epoch(
 }
 
 // -----------------------------------------------------------------------------------------------
-// `DRGPOOL2` Anonymous Merkle Pool & `qsag` `SPEND_ATOMIC_1TX` Instruction Builders
+// `DRGPOOL4` Anonymous Merkle Pool & `qsag` `SPEND_ATOMIC_1TX` Instruction Builders
 // -----------------------------------------------------------------------------------------------
 
-/// `INIT_ANON_POOL` (opcode `17`) creating `[b"anonpool", pool_id]` (`DRGPOOL2`) and
-/// `[b"anonpool_vault", pool_id]` (`DRGPVLT4`, pinning `args.gate`) with `depth in 1..=20` and
+/// `INIT_ANON_POOL` (opcode `17`) creating `[b"anonpool", pool_id]` (`DRGPOOL4`) and
+/// `[b"anonpool_vault", pool_id]` (`DRGPVLT4`, pinning `args.gate`) with `depth == 10` (`4^10`) and
 /// fixed `denomination` (config authority only). The gate cannot be changed afterwards.
 pub fn ix_init_anon_pool(
     program_id: &Address,

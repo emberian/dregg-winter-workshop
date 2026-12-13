@@ -8,8 +8,8 @@
 
 use crate::circuit::{Bits, Circuit, Clear, Shares, share_word};
 use crate::committee::{Channels, Physical, Role};
-use crate::poseidon2;
-use crate::proof::{self, Lin, MulStep, QuadRow, Relation, Tape};
+use crate::proof::{self, Lin, MulStep, QuadRow, Relation, SealSpec, Tape};
+use crate::seal;
 use crate::{Digest, Error, Proof};
 use dsig_field::Fp;
 use dsig_field::keccak::{hash_leaf, turboshake256};
@@ -133,25 +133,36 @@ fn check_pin(bytes: &[u8], expected_pin: &[u8; 32]) -> Result<(), Error> {
     Ok(())
 }
 
+fn parse_seal(item: &CborItem, num_wires: usize) -> Option<SealSpec> {
+    let [hdr_v, digest_v, body_v] = expect_map_keys(item, ["hdr", "digest", "body_bits"])?;
+    let CborItem::Array(raw_hdr) = hdr_v else { return None };
+    let CborItem::Array(raw_body) = body_v else { return None };
+    let CborItem::Array(raw_digest) = digest_v else { return None };
+    let hdr = raw_hdr.iter().map(|x| parse_lin(x, num_wires)).collect::<Option<Vec<_>>>()?;
+    let body_bits = raw_body.iter().map(|x| parse_lin(x, num_wires)).collect::<Option<Vec<_>>>()?;
+    let digest = raw_digest.iter().map(|x| parse_lin(x, num_wires)).collect::<Option<Vec<_>>>()?;
+    Some(SealSpec { hdr, body_bits, digest })
+}
+
 /// Parse the `encodeR1csTape` map (`Dsig.DarkCoord.ClearingR1csEmit`) into a [`Tape`], with its
 /// two shape fields `(num_ticks, num_orders)`. Every wire index is below `num_wires`, every base
 /// wire has depth `0`, every multiplication target has its recorded depth `>= 1`.
 fn parse_tape(item: &CborItem) -> Result<(Tape, usize, usize), Error> {
-    let [muls_v, rows_v, ver_v, base_v, ticks_v, wires_v, orders_v, depth_v] = expect_map_keys(
-        item,
-        [
-            "muls",
-            "rows",
-            "version",
-            "base_ids",
-            "num_ticks",
-            "num_wires",
-            "num_orders",
-            "wire_depth",
-        ],
-    )
-    .ok_or(Error::Encoding)?;
-    if parse_u64(ver_v) != Some(1) {
+    let (muls_v, rows_v, seals_opt, ver_v, base_v, ticks_v, wires_v, orders_v, depth_v, want_ver) =
+        if let Some([m, r, v, b, t, w, o, d]) = expect_map_keys(
+            item,
+            ["muls", "rows", "version", "base_ids", "num_ticks", "num_wires", "num_orders", "wire_depth"],
+        ) {
+            (m, r, None, v, b, t, w, o, d, 1u64)
+        } else if let Some([m, r, s, v, b, t, w, o, d]) = expect_map_keys(
+            item,
+            ["muls", "rows", "seals", "version", "base_ids", "num_ticks", "num_wires", "num_orders", "wire_depth"],
+        ) {
+            (m, r, Some(s), v, b, t, w, o, d, 2u64)
+        } else {
+            return Err(Error::Encoding);
+        };
+    if parse_u64(ver_v) != Some(want_ver) {
         return Err(Error::Shape);
     }
     let num_ticks = usize::try_from(parse_u64(ticks_v).ok_or(Error::Encoding)?).map_err(|_| Error::Shape)?;
@@ -200,7 +211,18 @@ fn parse_tape(item: &CborItem) -> Result<(Tape, usize, usize), Error> {
         let c = parse_lin(c_v, num_wires).ok_or(Error::Encoding)?;
         rows.push(QuadRow { a, b, c });
     }
-    let tape = Tape { base_ids, num_wires, wire_depth, muls, rows, invalid: false };
+    let mut seals = Vec::new();
+    if let Some(seals_v) = seals_opt {
+        let CborItem::Array(raw_seals) = seals_v else { return Err(Error::Encoding) };
+        if raw_seals.is_empty() {
+            return Err(Error::Shape);
+        }
+        seals.reserve(raw_seals.len());
+        for s in raw_seals {
+            seals.push(parse_seal(s, num_wires).ok_or(Error::Encoding)?);
+        }
+    }
+    let tape = Tape { base_ids, num_wires, wire_depth, muls, rows, seals, invalid: false };
     Ok((tape, num_ticks, num_orders))
 }
 
@@ -298,6 +320,16 @@ impl LoadedCircuit {
             .iter()
             .map(|r| QuadRow { a: inst_lin(&r.a, vals), b: inst_lin(&r.b, vals), c: inst_lin(&r.c, vals) })
             .collect();
+        t.seals = self
+            .tape
+            .seals
+            .iter()
+            .map(|s| SealSpec {
+                hdr: s.hdr.iter().map(|l| inst_lin(l, vals)).collect(),
+                body_bits: s.body_bits.iter().map(|l| inst_lin(l, vals)).collect(),
+                digest: s.digest.iter().map(|l| inst_lin(l, vals)).collect(),
+            })
+            .collect();
         t.invalid = self.tape.invalid;
     }
 }
@@ -309,13 +341,13 @@ pub(crate) const CIRCUITS: &[(&str, &str, usize, &[u8], &str)] = &[(
     "dark-dispatch/balance/v1",
     2,
     include_bytes!("../descriptors/dispatch_balance_2.dsig.cbor"),
-    "cf59c02aa59b747a2c4169cf9a8540c7429c2bb0b867806a7f9d4992e4441dc7",
+    "ebbbf0d7186af2307035a273e141ddd6a9c4ff6d897845c7d7bfd01b0566fcb1",
 ), (
     "dispatch_local",
     "dark-dispatch/local/v1",
     1,
     include_bytes!("../descriptors/dispatch_local.dsig.cbor"),
-    "12e167ac901629ca47427532cbc8d3587206351495215debec0d7c3c915b8694",
+    "09599fab33726f9d558e80ab546dd3e8d567cf190f564645df925bd4f234da60",
 ), (
     "fba_head",
     "dark-fba/head/v1",
@@ -327,7 +359,7 @@ pub(crate) const CIRCUITS: &[(&str, &str, usize, &[u8], &str)] = &[(
     "dark-fba/order/v1",
     1,
     include_bytes!("../descriptors/fba_order.dsig.cbor"),
-    "7d080b1bb17be5c72c70e2889f6ebb7c6082e1dbc230474c3b0868bc95d2c27a",
+    "0bc8336be95671c4570d44f7a6ea8a74130d2ac8dd1a7e13e9e877b3dc6b1dec",
 ), (
     "fba_tail",
     "dark-fba/tail/v1",
@@ -406,7 +438,7 @@ impl<W: PinnedWitness> Relation for Pinned<'_, W> {
             return Err(Error::Shape);
         }
         let words = self.0.base(c, input)?;
-        poseidon2::to_fp_vec(c, &words)
+        seal::to_fp_vec(c, &words)
     }
 }
 
@@ -488,11 +520,12 @@ mod place {
             || (r.b.terms.is_empty() && is_zero_form(&sub(&scale(r.b.c0, &r.a), &r.c)))
     }
 
-    /// `Placed`: rows and steps in target wires, fresh base wires, and the image of every
+    /// `Placed`: rows, seals, and steps in target wires, fresh base wires, and the image of every
     /// template wire.
     pub(crate) struct Placed {
         pub img: Vec<Lin>,
         pub rows: Vec<QuadRow>,
+        pub seals: Vec<SealSpec>,
         pub muls: Vec<MulStep>,
         pub base_ids: Vec<u32>,
         pub next: u32,
@@ -555,6 +588,15 @@ mod place {
             .map(|r| QuadRow { a: sb.run(&img, &r.a), b: sb.run(&img, &r.b), c: sb.run(&img, &r.c) })
             .filter(|r| !is_taut(r))
             .collect();
+        let seals = t
+            .seals
+            .iter()
+            .map(|s| SealSpec {
+                hdr: s.hdr.iter().map(|l| sb.run(&img, l)).collect(),
+                body_bits: s.body_bits.iter().map(|l| sb.run(&img, l)).collect(),
+                digest: s.digest.iter().map(|l| sb.run(&img, l)).collect(),
+            })
+            .collect();
         let muls = t
             .muls
             .iter()
@@ -566,7 +608,7 @@ mod place {
             })
             .collect();
         let base_ids = t.base_ids.iter().filter_map(|&i| fresh_of(i)).collect();
-        Placed { img, rows, muls, base_ids, next }
+        Placed { img, rows, seals, muls, base_ids, next }
     }
 
     /// `outForms`: the images of the last `k` base wires.
@@ -582,6 +624,7 @@ mod place {
         for p in parts {
             t.base_ids.extend(p.base_ids);
             t.rows.extend(p.rows);
+            t.seals.extend(p.seals);
             for mut m in p.muls {
                 let dl = |l: &Lin| l.terms.iter().map(|&(i, _)| depth.get(i as usize).copied().unwrap_or(0)).max().unwrap_or(0);
                 m.depth = dl(&m.a).max(dl(&m.b)) + 1;
@@ -614,16 +657,41 @@ pub(crate) fn tape_pin(t: &crate::proof::Tape, num_ticks: usize, num_orders: usi
         (txt("dst"), C::Uint(u64::from(m.dst))), (txt("depth"), C::Uint(u64::from(m.depth)))])).collect();
     let rows = t.rows.iter().map(|r| C::Map(vec![(txt("a"), enc_lin(&r.a)), (txt("b"), enc_lin(&r.b)),
         (txt("c"), enc_lin(&r.c))])).collect();
-    let root = C::Map(vec![
-        (txt("muls"), C::Array(muls)),
-        (txt("rows"), C::Array(rows)),
-        (txt("version"), C::Uint(1)),
-        (txt("base_ids"), nats(t.base_ids.iter().map(|&i| u64::from(i)).collect())),
-        (txt("num_ticks"), C::Uint(num_ticks as u64)),
-        (txt("num_wires"), C::Uint(t.num_wires as u64)),
-        (txt("num_orders"), C::Uint(num_orders as u64)),
-        (txt("wire_depth"), nats(t.wire_depth.iter().map(|&d| u64::from(d)).collect())),
-    ]);
+    let root = if t.seals.is_empty() {
+        C::Map(vec![
+            (txt("muls"), C::Array(muls)),
+            (txt("rows"), C::Array(rows)),
+            (txt("version"), C::Uint(1)),
+            (txt("base_ids"), nats(t.base_ids.iter().map(|&i| u64::from(i)).collect())),
+            (txt("num_ticks"), C::Uint(num_ticks as u64)),
+            (txt("num_wires"), C::Uint(t.num_wires as u64)),
+            (txt("num_orders"), C::Uint(num_orders as u64)),
+            (txt("wire_depth"), nats(t.wire_depth.iter().map(|&d| u64::from(d)).collect())),
+        ])
+    } else {
+        let seals = t
+            .seals
+            .iter()
+            .map(|s| {
+                C::Map(vec![
+                    (txt("hdr"), C::Array(s.hdr.iter().map(enc_lin).collect())),
+                    (txt("digest"), C::Array(s.digest.iter().map(enc_lin).collect())),
+                    (txt("body_bits"), C::Array(s.body_bits.iter().map(enc_lin).collect())),
+                ])
+            })
+            .collect();
+        C::Map(vec![
+            (txt("muls"), C::Array(muls)),
+            (txt("rows"), C::Array(rows)),
+            (txt("seals"), C::Array(seals)),
+            (txt("version"), C::Uint(2)),
+            (txt("base_ids"), nats(t.base_ids.iter().map(|&i| u64::from(i)).collect())),
+            (txt("num_ticks"), C::Uint(num_ticks as u64)),
+            (txt("num_wires"), C::Uint(t.num_wires as u64)),
+            (txt("num_orders"), C::Uint(num_orders as u64)),
+            (txt("wire_depth"), nats(t.wire_depth.iter().map(|&d| u64::from(d)).collect())),
+        ])
+    };
     let mut bytes = Vec::new();
     dsig_field::dcbor::encode(&root, &mut bytes);
     let mut pin = [0u8; 32];
@@ -635,15 +703,14 @@ pub(crate) fn tape_pin(t: &crate::proof::Tape, num_ticks: usize, num_orders: usi
 /// number of interface inputs, number of outputs)`. The parameters are a template's first wires,
 /// the inputs the next ones, the outputs its last base wires.
 const HEAD: (&str, usize, usize, usize) = ("dark-fba/head/v1", 0, 0, 1);
-const ORDER: (&str, usize, usize, usize) = ("dark-fba/order/v1", 63, 10, 9);
+const ORDER: (&str, usize, usize, usize) = ("dark-fba/order/v1", 62, 10, 9);
 const TAIL: (&str, usize, usize, usize) = ("dark-fba/tail/v1", 2, 10, 0);
 
 
 /// The order parameter vectors and volume are a statement `FbaBatchSound.batchR_sound` is
 /// proved for (`FbaStmt.Canon`, with `OrderStmt.params`): fewer than `2^18` orders (no 34-bit
-/// running sum wraps), a 34-bit volume, and per order 63 parameters whose 39 note bits are bits,
-/// whose note top is below `2^25` (a 64-bit note) and whose public tick, shared by every order,
-/// is below `2^7`. The header state and digest limbs are canonical as field elements.
+/// running sum wraps), a 34-bit volume, and per order 62 parameters (`8` `u32` header limbs,
+/// `13` digest limbs, `39` note bits, note top `< 2^25`, and shared public tick `< 2^7`).
 pub(crate) fn batch_stmt_wf<V: AsRef<[Fp]>>(orders: &[V], volume: u64) -> bool {
     let tick = orders.first().and_then(|v| v.as_ref().get(ORDER.1 - 1)).copied();
     orders.len() < 1 << 18
@@ -651,10 +718,13 @@ pub(crate) fn batch_stmt_wf<V: AsRef<[Fp]>>(orders: &[V], volume: u64) -> bool {
         && orders.iter().all(|v| {
             let v = v.as_ref();
             v.len() == ORDER.1
-                && v[22..61].iter().all(|b| b.value() <= 1)
-                && v[61].value() < 1 << 25
-                && v[62].value() < 1 << 7
-                && Some(v[62]) == tick
+                && v[0..8].iter().all(|h| h.value() < 1 << 32)
+                && v[8..20].iter().all(|d| d.value() < 1 << 32)
+                && v[20].value() < 1 << 16
+                && v[21..60].iter().all(|b| b.value() <= 1)
+                && v[60].value() < 1 << 25
+                && v[61].value() < 1 << 7
+                && Some(v[61]) == tick
         })
 }
 
@@ -743,7 +813,7 @@ impl<W: PinnedBatch> Relation for PinnedFba<'_, W> {
             return Err(Error::Shape);
         }
         let words = self.0.base(c, input)?;
-        poseidon2::to_fp_vec(c, &words)
+        seal::to_fp_vec(c, &words)
     }
 }
 
@@ -878,6 +948,7 @@ impl Relation for ProvedClearingRelation<'_> {
         t.wire_depth = self.loaded.tape.wire_depth.clone();
         t.muls = self.loaded.tape.muls.clone();
         t.rows = self.loaded.tape.rows.clone();
+        t.seals = self.loaded.tape.seals.clone();
         t.invalid = self.loaded.tape.invalid;
     }
 
@@ -910,7 +981,7 @@ impl Relation for ProvedClearingRelation<'_> {
             self.clear_volume,
             input,
         );
-        poseidon2::to_fp_vec(c, &words)
+        seal::to_fp_vec(c, &words)
     }
 
     fn public_wire_claims(&self) -> Vec<(u32, Fp)> {
@@ -1092,7 +1163,7 @@ mod tests {
             assert!(kat.lines().any(|l| l == want), "{want}");
         }
         assert!(pinned_circuit("dark-dispatch/balance/v1", 3).is_none());
-        // The Lean sponge (`sealWordsNat`) is `poseidon2::hash_u64s` on the emitted samples.
+        // The Lean sponge (`sealWordsNat`) is `seal::hash_u64s` on the emitted samples.
         let csv = |s: &str| -> Vec<u64> {
             if s.is_empty() { Vec::new() } else { s.split(',').map(|x| x.parse().unwrap()).collect() }
         };
@@ -1101,7 +1172,7 @@ mod tests {
             let f: Vec<&str> = l.split(' ').collect();
             let mut words = csv(f[0]);
             words.extend(csv(f[1]));
-            let limbs = poseidon2::unpack_digest(&poseidon2::hash_u64s(&words)).unwrap();
+            let limbs = seal::unpack_digest(&seal::hash_u64s(&words));
             assert_eq!(limbs.map(|x| x.value()).to_vec(), csv(f[2]), "{l}");
             seals += 1;
         }
@@ -1119,8 +1190,7 @@ mod tests {
     /// row check must reproduce it wire for wire.
     #[test]
     fn lean_clearing_kat_matches_rust_base_synthesis_completion_and_row_check() {
-        // `poseidon2_*` records belong to `poseidon2::tests`.
-        let mut lines = CLEARING_KAT.lines().filter(|l| !l.starts_with('#') && !l.starts_with("poseidon2_"));
+        let mut lines = CLEARING_KAT.lines().filter(|l| !l.starts_with('#'));
         let pin_line: Vec<&str> = lines.next().unwrap().split(' ').collect();
         assert_eq!(pin_line[..2], ["pin", "clearing_r1cs"]);
         assert_eq!(pin_line[2].parse::<usize>().unwrap(), CLEARING_R1CS_CBOR.len());

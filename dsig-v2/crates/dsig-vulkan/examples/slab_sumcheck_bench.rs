@@ -1,18 +1,13 @@
 //! Live GPU vs CPU parity & throughput benchmark for `dsig-vulkan`:
 //!   1. 32-invocation subgroup-bitsliced `GF(2^64)`/`GF(2^320)` batch multiply (`M muls/s`, `100K+` parity);
 //!   2. `Chimera` GPU-resident dense `pair_products + fold` sumcheck (`2^18..2^22`, `GB/s` & `M muls/s`);
-//!   3. `SumCATS` (`BDT-2 -> BDT-1`) + `Chimera` bit-table sumcheck (`2^20..2^24`, `GB/s` & speedup vs CPU);
-//!   4. `VK_KHR_cooperative_matrix` (`16x16x16` `INT8 -> INT32`) LSB-parity `GF(2)` GEMM, Frigo–shelat
-//!      bit contraction, and batched `ZK-Ligero(GF2^64)` LCH Additive-NTT encoding (`TOPS` & speedup vs CPU).
+//!   3. `SumCATS` (`BDT-2 -> BDT-1`) + `Chimera` bit-table sumcheck (`2^20..2^24`, `GB/s` & speedup vs CPU).
 
 use std::time::Instant;
 
-use dsig_binfield::poly::{eq_table, fold};
-use dsig_binfield::zk_ligero::{
-    BinZkProfile, ZkLigeroError, ZkLigeroParams, commit_ligero, commit_ligero_with_encoder, encode_ligero_rows_cpu,
-};
+use dsig_binfield::poly::fold;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, GF2_64};
-use dsig_field::rng::{SplitMix64, XofRng};
+use dsig_field::rng::SplitMix64;
 use dsig_vulkan::Device;
 use dsig_vulkan::sumcheck::{GpuBitSumcheck, GpuDenseSumcheck};
 
@@ -233,80 +228,5 @@ fn main() {
             stats.bytes_downloaded,
             stats.gpu_kernel_ms,
         );
-    }
-
-    // --------------------------------------------------------------------------------------------
-    // 4. VK_KHR_cooperative_matrix (16x16x16 INT8->INT32) LSB-Parity GF(2) GEMM & ZK-Ligero
-    // --------------------------------------------------------------------------------------------
-    if dev.info().has_coopmat_int8 {
-        let mut rng = SplitMix64::new(0x7000);
-        // 4a. Pure GF(2) GEMM throughput (M=1024, K=8192, N=4096 -> 68.7 GOPS over GF(2)!)
-        let (m_g, k_g, n_g) = (1024usize, 8192usize, 4096usize);
-        let a_g: Vec<u32> = (0..m_g * (k_g / 32)).map(|_| rng.next_u64() as u32).collect();
-        let b_g: Vec<u32> = (0..k_g * (n_g / 32)).map(|_| rng.next_u64() as u32).collect();
-        let _ = dev.gf2_matmul_wmma(m_g, k_g, n_g, &a_g, &b_g).unwrap();
-        let mut gemm_k = Vec::new();
-        for _ in 0..5 {
-            let _ = dev.gf2_matmul_wmma(m_g, k_g, n_g, &a_g, &b_g).unwrap();
-            gemm_k.push(dev.last_kernel_ms().unwrap_or(f64::NAN));
-        }
-        let gk = median(gemm_k);
-        let gops = 2.0 * (m_g as f64) * (k_g as f64) * (n_g as f64) / 1e9;
-        println!(
-            "[GF2 WMMA GEMM {m_g}x{k_g}x{n_g}] GOPS={gops:.2} | GPU kern={gk:.3} ms | {:.2} TOPS (GF(2) LSB-parity)",
-            gops / gk
-        );
-
-        // 4b. Frigo-shelat bit-packing contraction (64 x 2^18 x 320 mod 2) parity + timing.
-        let log_w = 18usize;
-        let words: Vec<u64> = (0..1usize << log_w).map(|_| rng.next_u64()).collect();
-        let z_hi = rand_exts(log_w, 0x8000);
-        let eq_hi = eq_table(&z_hi);
-        let t_c = Instant::now();
-        let cpu_proj = dsig_binfield::zk_bitpcs::lanes(&words, &z_hi);
-        let proj_cpu_ms = t_c.elapsed().as_secs_f64() * 1e3;
-        let t_g = Instant::now();
-        let gpu_proj = dev.frigo_shelat_bit_contraction_wmma(&words, &eq_hi).unwrap();
-        let proj_gpu_w = t_g.elapsed().as_secs_f64() * 1e3;
-        let proj_gpu_k = dev.last_kernel_ms().unwrap_or(f64::NAN);
-        assert_eq!(gpu_proj, cpu_proj, "Frigo-shelat bit-contraction WMMA parity mismatch");
-        println!(
-            "[FRIGO-SHELAT WMMA 2^{log_w} words] parity=EXACT | GPU kern={proj_gpu_k:.3} ms | GPU wall={proj_gpu_w:.2} ms | CPU={proj_cpu_ms:.2} ms"
-        );
-
-        // 4c. Batched ZK-Ligero(GF2^64) LCH Additive-NTT encoding & full commitment parity.
-        for msg_len in [16_384usize, 65_536, 262_144] {
-            let params = ZkLigeroParams::new(msg_len, BinZkProfile::Everyday80).unwrap();
-            let d = params.log_code_cols();
-            let rows_owned: Vec<Vec<GF2_64>> = (0..params.total_rows())
-                .map(|_| (0..params.row_cols).map(|_| GF2_64(rng.next_u64())).collect())
-                .collect();
-            let refs: Vec<&[GF2_64]> = rows_owned.iter().map(Vec::as_slice).collect();
-
-            let t_c = Instant::now();
-            let cpu_enc = encode_ligero_rows_cpu(&refs, d);
-            let cpu_enc_ms = t_c.elapsed().as_secs_f64() * 1e3;
-
-            let t_g = Instant::now();
-            let gpu_enc = dev.ligero_encode_rows_wmma(&refs, d).unwrap();
-            let gpu_enc_w = t_g.elapsed().as_secs_f64() * 1e3;
-            let gpu_enc_k = dev.last_kernel_ms().unwrap_or(f64::NAN);
-            assert_eq!(gpu_enc, cpu_enc, "ZK-Ligero WMMA encode mismatch at msg_len={msg_len}");
-
-            let msg: Vec<GF2_64> = (0..msg_len).map(|_| GF2_64(rng.next_u64())).collect();
-            let (c_cpu, _) = commit_ligero(&params, &msg, &mut XofRng::from_seed([0x99; 32])).unwrap();
-            let (c_gpu, _) = commit_ligero_with_encoder(&params, &msg, &mut XofRng::from_seed([0x99; 32]), |r, dd| {
-                Ok::<_, ZkLigeroError>(dev.ligero_encode_rows_wmma(r, dd).expect("WMMA encode"))
-            })
-            .unwrap();
-            assert_eq!(c_gpu, c_cpu, "ZK-Ligero commitment root mismatch at msg_len={msg_len}");
-
-            println!(
-                "[ZK-LIGERO WMMA msg={msg_len} ({}x{} -> {})] parity=EXACT (codewords + Merkle root) | GPU kern={gpu_enc_k:.3} ms | GPU wall={gpu_enc_w:.2} ms | CPU={cpu_enc_ms:.2} ms",
-                params.total_rows(),
-                params.row_cols,
-                params.code_cols,
-            );
-        }
     }
 }
