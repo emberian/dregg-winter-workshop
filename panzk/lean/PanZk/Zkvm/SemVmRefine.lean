@@ -200,7 +200,7 @@ def estep (es : ESt) : SOp → ESt
   | .hashAl ins nout => hashAlOp (ins.map es.v) nout es
   | .look c src _ a0 a1 cs => lookOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es
   | .peek c src _ n => peekOp (es.runs (es.v c)) (BitVec.ofNat 64 src) n es
-  | .tread c key tbl _ n => treadOp (es.runs (es.v c)) tbl (es.v key) n es
+  | .tread c key tbl _ n => treadOp (es.runs (es.v c)) (normTbl n tbl) (es.v key) n es
   | .extLin .. => es
   | .extMul .. => es
   | .extFromWords .. => es
@@ -1486,7 +1486,7 @@ theorem step_sim (w : Nat → BitVec 64) (st : RSt) (op : SOp) (hinv : Inv cost 
   | hashAl ins nout => exact lift (sim_hashAl w _ nout st hinv) fun es hrel => by simp only [estep, List.map_map, Function.comp_def, hrel.val]
   | look c src pos a0 a1 cs => exact lift (sim_look w _ src pos _ _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val, List.map_map, Function.comp_def]
   | peek c src pos n => exact lift (sim_peek w _ src pos n st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel]
-  | tread c key tbl pos n => exact lift (sim_tread w _ _ tbl pos n st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
+  | tread c key tbl pos n => exact lift (sim_tread w _ _ (normTbl n tbl) pos n st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
   | extLin _ _ => exact lift (sim_id w st) fun _ _ => rfl
   | extMul _ _ => exact lift (sim_id w st) fun _ _ => rfl
   | extFromWords _ => exact lift (sim_id w st) fun _ _ => rfl
@@ -2819,6 +2819,91 @@ theorem staticFact_of_lookOk (tabs : List (SemSrc × List (Nat → BitVec 64)))
     StaticFact tabs :=
   fun t ht i hi lp hlp hen => h t ht i hi lp (List.mem_filterMap.mpr ⟨_, hlp, rfl⟩) hen
 
+/-! ### One chain: where a read by position is a read by key
+
+A read by position (`SOp.peek`) holds the record of whatever valid lane sits at its row, and a
+second chain laid out after the first is as valid as the first (the outside review's forgery,
+`docs/review/2026-12-12-astra/report-t2a-ports-reads.md` finding 1). On the table of every region
+read by position the adjacent link runs its single-chain check (`dsig_slab::adjacent_link`,
+`AdjacentHost::chain`; `PortChecks.chain_link_rejects`), which certifies `ChainAt`. With the shift
+check's `AdjFact`, row `j` is then the `j`-th adjacent callee of row `0`. -/
+
+theorem mem_adjPorts {r : CompiledSemRegion} {p : Port} :
+    p ∈ r.adjPorts ↔ ∃ cp, Effect.call cp ∈ r.effects ∧ cp.adj = true ∧ p = ⟨cp.en, none, cp.vals⟩ := by
+  simp only [CompiledSemRegion.adjPorts, List.mem_flatMap]
+  constructor
+  · rintro ⟨e, he, hp⟩
+    cases e with
+    | call cp =>
+      cases ha : cp.adj
+      · simp [Effect.adjPorts, ha] at hp
+      · simp only [Effect.adjPorts, ha, ite_true, List.mem_singleton] at hp
+        exact ⟨cp, he, ha, hp⟩
+    | _ => simp [Effect.adjPorts] at hp
+  · rintro ⟨cp, he, ha, rfl⟩
+    exact ⟨_, he, by simp [Effect.adjPorts, ha]⟩
+
+/-- **What the single-chain check certifies** of a table: an enabled lane past the first follows a
+lane with an enabled adjacent port. -/
+def ChainAt (t : SemSrc × List (Nat → BitVec 64)) : Prop :=
+  ∀ (i : Nat) (_ : i < t.2.length) (hn : i + 1 < t.2.length), (t.2[i + 1] wEn).getLsbD 0 = true →
+    ∃ p ∈ (compile t.1).adjPorts, (t.2[i] p.en).getLsbD 0 = true
+
+/-- The regions a book reads by position, with repeats. -/
+def peeked (b : SemBook) : List Nat :=
+  b.srcs.flatMap fun s => ((compile s).effects.filterMap Effect.asLook).filterMap fun lp =>
+    if lp.keyed then none else some lp.src
+
+/-- **A read by position names a chain**: every region the book reads by position has a single
+adjacent call. `sem_vm` refuses any other book when it loads it (`SemVmProgram::check_static_reads`):
+with `0` adjacent ports there is no host to run the single-chain check on, and with `≥ 2` ports
+characteristic-2 `1 + sum_p en_p` would diverge from `ChainAt`. -/
+def peeksChains (b : SemBook) : Bool :=
+  (peeked b).all fun r => b.srcs.any fun s => s.regionId == r && (compile s).adjPorts.length == 1
+
+/-- **The single-chain check on every table read by position**, as `sem_vm` runs it
+(`adjacent_co`: the adjacent host of a region some read by position names is a chain host). -/
+def ChainFact (b : SemBook) (tabs : List (SemSrc × List (Nat → BitVec 64))) : Prop :=
+  ∀ t ∈ tabs, t.1.regionId ∈ peeked b → ChainAt t
+
+/-- Row `j` of a table is reached from row `0` by `j` adjacent calls: row `i`, for every `i < j`,
+has an enabled adjacent port holding the record of row `i + 1`. -/
+def ChainTo (t : SemSrc × List (Nat → BitVec 64)) : Nat → Prop
+  | 0 => True
+  | j + 1 => ChainTo t j ∧ ∃ hj : j + 1 < t.2.length, ∃ p ∈ (compile t.1).adjPorts,
+      (t.2[j] p.en).getLsbD 0 = true ∧ p.vals.map t.2[j] = (compile t.1).record.map t.2[j + 1]
+
+/-- **In a chain, position is a key.** In a table whose lanes satisfy their region's rows, under
+the shift check's fact and the single-chain check's, an enabled row `j` is reached from row `0` by
+`j` adjacent calls and every row before it is enabled: row `j` holds the `j`-th adjacent callee of
+row `0`, whatever else the prover laid out. -/
+theorem chain_position_is_key (tabs : List (SemSrc × List (Nat → BitVec 64)))
+    (t : SemSrc × List (Nat → BitVec 64)) (ht : t ∈ tabs) (h1 : 1 ≤ t.1.cost) (h64 : t.1.cost < 2 ^ 64)
+    (hSat : ∀ w ∈ t.2, (compile t.1).circuit.Sat w) (hAdj : AdjFact tabs) (hChain : ChainAt t) :
+    ∀ (j : Nat) (hj : j < t.2.length), (t.2[j] wEn).getLsbD 0 = true →
+      ChainTo t j ∧ ∀ (i : Nat) (hi : i ≤ j), (t.2[i] wEn).getLsbD 0 = true := by
+  intro j
+  induction j with
+  | zero =>
+    intro hj hen
+    refine ⟨trivial, fun i hi => ?_⟩
+    obtain rfl : i = 0 := by omega
+    exact hen
+  | succ j ih =>
+    intro hj hen
+    have hj' : j < t.2.length := by omega
+    obtain ⟨p, hp, hpen⟩ := hChain j hj' hj hen
+    obtain ⟨cp, hcp, _, rfl⟩ := mem_adjPorts.mp hp
+    have hon := (compile_call_en t.1 h1 h64 t.2[j] (hSat _ (List.getElem_mem hj'))).2 cp hcp hpen
+    have hprev : (t.2[j] wEn).getLsbD 0 = true := by rw [hon.2]; decide
+    obtain ⟨hto, hbefore⟩ := ih hj' hprev
+    obtain ⟨hnext, hv⟩ := hAdj t ht j hj' _ hp hpen
+    refine ⟨⟨hto, hnext, _, hp, hpen, hv⟩, fun i hi => ?_⟩
+    by_cases h : i ≤ j
+    · exact hbefore i h
+    · obtain rfl : i = j + 1 := by omega
+      exact hen
+
 /-! The executor's run of `staticReadsBook` on `(n, s₀) = (2, 5)` with fuel `100`: the start lane,
 two rows of the state chain and two rows of the reader (the words `jit.eval_1_vec` gives each
 lane). Row `0` of the reader reads row `1` of the chain (a shift, enabled) and row `0` (a
@@ -2870,6 +2955,59 @@ theorem tooth_keyed_read_other_lane :
         LookOk [(staticReadsStart, [wSr0]), (staticReadsTbl, [wSt1, wSt0]), (staticReadsRd, [wSd0, wSd1])]
           wSr0 0 lp := by
   unfold LookOk; decide +kernel
+
+/-- The static-reads book reads one region by position, the state chain (twice, by the reader's
+shift and its broadcast), and that region has an adjacent call. -/
+theorem staticReads_peeked : peeked staticReadsBook = [1, 1] ∧ peeksChains staticReadsBook = true := by
+  decide +kernel
+
+/-- **The run's tables meet the single-chain check**, and row `1` of the state chain is the
+adjacent callee of row `0`. -/
+theorem staticReads_one_chain :
+    ChainFact staticReadsBook staticReadsTabs ∧ ChainTo (staticReadsTbl, [wSt0, wSt1]) 1 := by
+  have hc : ChainAt (staticReadsTbl, [wSt0, wSt1]) := by unfold ChainAt; decide +kernel
+  refine ⟨fun t ht hp => ?_, ?_⟩
+  · simp only [staticReadsTabs, List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl | rfl
+    · exact absurd hp (by rw [staticReads_peeked.1]; decide +kernel)
+    · exact hc
+    · exact absurd hp (by rw [staticReads_peeked.1]; decide +kernel)
+  · exact (chain_position_is_key [(staticReadsTbl, [wSt0, wSt1])] _ List.mem_cons_self (by decide +kernel)
+      (by decide +kernel)
+      (by
+        intro w hw
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+        rcases hw with rfl | rfl <;>
+          (simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; decide +kernel))
+      (by unfold AdjFact; decide +kernel) hc 1 (by decide) (by decide +kernel)).1
+
+/-- The state chain's table with the run's chain laid out twice: the second forgery's shape. -/
+def twoChains : SemSrc × List (Nat → BitVec 64) := (staticReadsTbl, [wSt0, wSt1, wSt0, wSt1])
+
+/-- **Tooth: a second chain in the table.** Every enabled adjacent port of the doubled table holds
+its next row's record, so the shift check accepts it (`AdjFact`); the single-chain check does not
+(`ChainAt` fails at row `2`, enabled after a row that calls nothing), and without it the
+conclusion is false: row `2` is enabled and is not reached from row `0`. -/
+theorem tooth_second_chain :
+    AdjFact [twoChains] ∧ ¬ ChainAt twoChains ∧ (twoChains.2[2] wEn).getLsbD 0 = true ∧ ¬ ChainTo twoChains 2 := by
+  refine ⟨by unfold AdjFact twoChains; decide +kernel, by unfold ChainAt twoChains; decide +kernel,
+    by decide +kernel, ?_⟩
+  rintro ⟨_, _, p, hp, hen, _⟩
+  exact absurd (⟨p, hp, hen⟩ : ∃ p ∈ (compile staticReadsTbl).adjPorts, (wSt1 p.en).getLsbD 0 = true)
+    (by decide +kernel)
+
+/-- A start that reads row `0` of region `1` by position and returns its `ret0`. -/
+def peekStartSrc : SemSrc := SP.region 0 "peek_start" 1 do
+    let one ← SP.const 1#64
+    let r ← SP.peek one 1 (.row 0) 0
+    pure (r.getD 3 0)
+
+/-- **Tooth: a read by position of a region that is no chain.** A book whose start reads region `1`
+by position, where region `1` (`idSrc`) calls nothing, is not one `sem_vm` loads. -/
+theorem tooth_peek_no_chain :
+    peeked ⟨"peek_no_chain", .turboShake12, .retWord, [peekStartSrc, idSrc]⟩ = [1] ∧
+      peeksChains ⟨"peek_no_chain", .turboShake12, .retWord, [peekStartSrc, idSrc]⟩ = false := by
+  decide +kernel
 
 /-- **`book_sound_ports` on a run with static reads enabled.** The executor's run of
 `staticReadsBook` meets every hypothesis, `StaticFact` included with three enabled reads (a shift
@@ -3084,9 +3222,10 @@ theorem tooth_table_reply_pinned (r : BitVec 64) (hr : r ≠ 1#64) :
     subst hsrc
     simp only at hret hok
     rw [tblSrc_eq] at hret hok
+    have hnorm : normTbl 2 tblRows = tblRows := by decide
     have hlog : (evalSrc ⟨0, "table_read", 1, [.const 1#64, .tread 2 2 tblRows (.row 1) 2, .xor 3 4], 5, 0, 0⟩
         0#64 0#64 100#64 [] rs).log = [(.table tblRows 1#64, rs.headD [])] := by
-      simp [evalSrc, einit, estepX, estep, treadOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply]
+      simp [evalSrc, einit, estepX, estep, hnorm, treadOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply]
     have h0 := hok _ (by rw [hlog]; exact List.mem_cons_self)
     simp only [ReplyOk] at h0
     obtain ⟨j, hj, hk, hrep⟩ := h0
@@ -3096,13 +3235,102 @@ theorem tooth_table_reply_pinned (r : BitVec 64) (hr : r ≠ 1#64) :
       rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
       omega
     subst hj1
-    simp [evalSrc, einit, estepX, estep, treadOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply] at hret
+    simp [evalSrc, einit, estepX, estep, hnorm, treadOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply] at hret
     cases rs with
     | nil => simp [tblRows] at hrep
     | cons x rs' =>
       simp only [List.headD_cons] at hrep
       subst hrep
       exact hr (by simpa [tblRows] using hret.symm)
+
+theorem evalSrc_srcWithTread_congr
+    (rid : Nat) (rname : String) (cost : Nat) (preOps : List SOp) (c key : Nat)
+    (pos : StaticAt) (n : Nat) (postOps : List SOp) (ret sb nc : Nat)
+    (tbl₁ tbl₂ : List (List (BitVec 64))) (hnorm : normTbl n tbl₁ = normTbl n tbl₂)
+    (a0 a1 fuelIn : BitVec 64) (cs : List (BitVec 64)) (rs : List Reply) :
+    evalSrc (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl₁) a0 a1 fuelIn cs rs =
+    evalSrc (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl₂) a0 a1 fuelIn cs rs := by
+  have hestep : ∀ p : ESt × List BinExt320,
+      estepX p (.tread c key tbl₁ pos n) = estepX p (.tread c key tbl₂ pos n) := by
+    intro p
+    simp [estepX, estep, hnorm]
+  let init0 := einit (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc []) a0 a1 fuelIn cs rs
+  have hfold :
+      ((preOps ++ (.tread c key tbl₁ pos n :: postOps)).foldl estepX (init0, [])).1 =
+      ((preOps ++ (.tread c key tbl₂ pos n :: postOps)).foldl estepX (init0, [])).1 := by
+    simp [List.foldl_append, hestep]
+  exact congrArg (fun es : ESt =>
+    ({ ret := if es.status = 0#64 then es.v ret else 0#64
+       fuelOut := if fuelIn.toNat < cost then fuelIn else es.fuel
+       status := es.status
+       log := es.log } : Outcome)) hfold
+
+private theorem runs_bookWithTread_imp
+    (bname : String) (hk : SemHashKind) (rm : SemRootMode) (preSrcs : List SemSrc)
+    (rid : Nat) (rname : String) (cost : Nat) (preOps : List SOp) (c key : Nat) (pos : StaticAt)
+    (n : Nat) (postOps : List SOp) (ret sb nc : Nat) (postSrcs : List SemSrc)
+    (tbl₁ tbl₂ : List (List (BitVec 64))) (hnorm : normTbl n tbl₁ = normTbl n tbl₂)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (r : SRec) (calls : List SRec)
+    (h : Runs (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₁)
+          heap sponge r calls) :
+    Runs (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₂)
+      heap sponge r calls := by
+  obtain ⟨src, hsrc, hid, hlen, rs, hret, hfo, hst, hcalls, hok⟩ := h
+  simp only [bookWithTread, List.mem_append, List.mem_cons] at hsrc
+  rcases hsrc with hpre | rfl | hpost
+  · exact ⟨src, by simp [bookWithTread, hpre], hid, hlen, rs, hret, hfo, hst, hcalls, hok⟩
+  · have hev := evalSrc_srcWithTread_congr rid rname cost preOps c key pos n postOps ret sb nc tbl₁ tbl₂ hnorm
+      r.arg0 r.arg1 r.fuelIn r.carry rs
+    refine ⟨srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl₂,
+      by simp [bookWithTread], hid, hlen, rs, ?_, ?_, ?_, ?_, ?_⟩
+    · rwa [← hev]
+    · rwa [← hev]
+    · rwa [← hev]
+    · rwa [← hev]
+    · rwa [← hev]
+  · exact ⟨src, by simp [bookWithTread, hpost], hid, hlen, rs, hret, hfo, hst, hcalls, hok⟩
+
+/-- **Equal `encodeSemBook` bytes imply identical `BookSem` on public-table books** (`tbl.length < 2^32`). -/
+theorem encodeSemBook_tread_bookSem_eq
+    (bname : String) (hk : SemHashKind) (rm : SemRootMode) (preSrcs : List SemSrc)
+    (rid : Nat) (rname : String) (cost : Nat) (preOps : List SOp) (c key : Nat) (pos : StaticAt)
+    (n : Nat) (postOps : List SOp) (ret sb nc : Nat) (postSrcs : List SemSrc)
+    (tbl₁ tbl₂ : List (List (BitVec 64))) (h₁ : tbl₁.length < 2 ^ 32) (h₂ : tbl₂.length < 2 ^ 32)
+    (henc : encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₁) =
+            encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₂)) :
+    ∀ heap sponge rec,
+      BookSem (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₁) heap sponge rec ↔
+      BookSem (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₂) heap sponge rec := by
+  have hnorm := encodeSemBook_tread_normTbl_eq bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs
+    tbl₁ tbl₂ h₁ h₂ henc
+  have himp : ∀ (tA tB : List (List (BitVec 64))), normTbl n tA = normTbl n tB →
+      ∀ heap sponge rec,
+        BookSem (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tA) heap sponge rec →
+        BookSem (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tB) heap sponge rec := by
+    intro tA tB hn heap sponge rec hsem
+    induction hsem with
+    | mk r calls hrun _ ih =>
+      exact .mk r calls
+        (runs_bookWithTread_imp bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tA tB hn heap sponge r calls hrun)
+        (fun c hc => ih c hc)
+  exact fun heap sponge rec => ⟨himp tbl₁ tbl₂ hnorm heap sponge rec, himp tbl₂ tbl₁ hnorm.symm heap sponge rec⟩
+
+/-- **No two semantically distinct `SemBook` public tables share `encodeSemBook` bytes.** -/
+theorem bookSem_ne_imp_encodeSemBook_ne
+    (bname : String) (hk : SemHashKind) (rm : SemRootMode) (preSrcs : List SemSrc)
+    (rid : Nat) (rname : String) (cost : Nat) (preOps : List SOp) (c key : Nat) (pos : StaticAt)
+    (n : Nat) (postOps : List SOp) (ret sb nc : Nat) (postSrcs : List SemSrc)
+    (tbl₁ tbl₂ : List (List (BitVec 64))) (h₁ : tbl₁.length < 2 ^ 32) (h₂ : tbl₂.length < 2 ^ 32)
+    (hdiff : ∃ heap sponge rec,
+      ¬ (BookSem (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₁) heap sponge rec ↔
+         BookSem (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₂) heap sponge rec)) :
+    encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₁) ≠
+    encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₂) := by
+  intro henc
+  obtain ⟨heap, sponge, rec, hne⟩ := hdiff
+  exact hne (encodeSemBook_tread_bookSem_eq bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs
+    tbl₁ tbl₂ h₁ h₂ henc heap sponge rec)
 
 /-! ### Field values: satisfiable, and the field rows and the tail check are load-bearing -/
 
@@ -3277,6 +3505,10 @@ end PanZk.Zkvm.SemVmRefine
 
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.staticFact_of_lookOk
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_keyed_read_other_lane
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.chain_position_is_key
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.staticReads_one_chain
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_second_chain
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_peek_no_chain
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.sim_look
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_ports_satisfiable
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_perm_not_instance
@@ -3289,3 +3521,5 @@ end PanZk.Zkvm.SemVmRefine
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_coef_load_bearing
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_field_tail_load_bearing
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.log_block_ok
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.encodeSemBook_tread_bookSem_eq
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.bookSem_ne_imp_encodeSemBook_ne

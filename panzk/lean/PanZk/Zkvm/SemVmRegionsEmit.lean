@@ -1,5 +1,6 @@
 import PanZk.Zkvm.WordCompile
 import PanZk.Zkvm.BinExtRecursion
+import Dsig.Compiler.SlabCircuitCodec
 import Dsig.Compiler.SlabKeccak
 import Dsig.Tactics.StdAxioms
 
@@ -968,6 +969,31 @@ def TablePort.portVals (p : TablePort) : List Nat := [p.en, p.key] ++ p.vals
 table's end the link's record is the zero tuple, which no enabled port holds. -/
 def tableRec (tbl : List (List (BitVec 64))) (j : Nat) : List (BitVec 64) :=
   [BitVec.allOnes 64, BitVec.ofNat 64 j] ++ tbl.getD j []
+
+/-- Row `row` truncated or zero-padded to rectangular width `n`. -/
+def normRow (n : Nat) (row : List (BitVec 64)) : List (BitVec 64) :=
+  (List.range n).map fun i => row.getD i 0#64
+
+/-- Normalize a public table's rows to rectangular width `n` so both the region semantics and the
+`SVB6` encoder (`nrows` rows of `n` words) see one canonical table. -/
+def normTbl (n : Nat) (tbl : List (List (BitVec 64))) : List (List (BitVec 64)) :=
+  tbl.map (normRow n)
+
+theorem normRow_length (n : Nat) (row : List (BitVec 64)) : (normRow n row).length = n := by
+  simp [normRow]
+
+theorem normTbl_length (n : Nat) (tbl : List (List (BitVec 64))) : (normTbl n tbl).length = tbl.length := by
+  simp [normTbl]
+
+theorem normRow_idem (n : Nat) (row : List (BitVec 64)) : normRow n (normRow n row) = normRow n row := by
+  unfold normRow
+  apply List.map_congr_left
+  intro i hi
+  rw [List.mem_range] at hi
+  simp [List.getD_eq_getElem?_getD, hi]
+
+theorem normTbl_idem (n : Nat) (tbl : List (List (BitVec 64))) : normTbl n (normTbl n tbl) = normTbl n tbl := by
+  simp [normTbl, List.map_map, Function.comp_def, normRow_idem]
 
 /-- An effect of a region: what the native executor performs between stages of solving the rows,
 and the ports the pointer links check. `en` is a mask word; `alloc`'s cells are `(addr, fst, snd)`. -/
@@ -2436,7 +2462,7 @@ def stepOp (st : RSt) : SOp → RSt
   | .hashAl ins nout => opHashAl (ins.map (val st)) nout st
   | .look c src pos a0 a1 cs => opLook (val st c) src pos (val st a0) (val st a1) (cs.map (val st)) st
   | .peek c src pos n => opPeek (val st c) src pos n st
-  | .tread c key tbl pos n => opTread (val st c) (val st key) tbl pos n st
+  | .tread c key tbl pos n => opTread (val st c) (val st key) (normTbl n tbl) pos n st
   | .extLin .. => st
   | .extMul .. => st
   | .extFromWords .. => st
@@ -3673,7 +3699,8 @@ private def encodeEffect (ba : ByteArray) : Effect → ByteArray
     let ba := match p.pos with
       | .shift s => pushU32 (ba.push 0) s
       | .row r => pushU32 (ba.push 1) r
-    p.tbl.foldl (fun acc row => row.foldl (fun a x => pushU64Nat a x.toNat) acc) (pushU32 ba p.tbl.length)
+    let tbl := normTbl p.vals.length p.tbl
+    tbl.foldl (fun acc row => row.foldl (fun a x => pushU64Nat a x.toNat) acc) (pushU32 ba tbl.length)
   | .block .. => ba
 
 private def pushU16 (ba : ByteArray) (v : Nat) : ByteArray :=
@@ -3889,6 +3916,511 @@ theorem hot_regions_fit_64 :
     (SemReg.compile evalTreeSrc).circuit.numWords ≤ 64 ∧ (SemReg.compile merkleStepSrc).circuit.numWords ≤ 64 := by
   decide +kernel
 
+/-! ### 7b. Public-table `SVB6` rectangular normalization & `encodeSemBook` injectivity -/
+
+section TableCodecInjectivity
+
+open Dsig.Compiler.SlabCircuit.Slbc
+  (toL u32Bytes u64Bytes rowBytes Parser rdU32 rdU64 rdMany toL_push toL_foldl rdU32_enc rdU64_enc rdMany_enc)
+
+private theorem toL_empty : toL ByteArray.empty = [] := rfl
+
+private theorem toL_append (ba bs : ByteArray) : toL (ba ++ bs) = toL ba ++ toL bs := by
+  simp [toL, ByteArray.data_append, Array.toList_append]
+
+private theorem toL_pushU32' (ba : ByteArray) (v : Nat) : toL (pushU32 ba v) = toL ba ++ u32Bytes v := by
+  simp [pushU32, toL_push, u32Bytes]
+
+private theorem toL_pushU64Nat' (ba : ByteArray) (v : Nat) :
+    toL (pushU64Nat ba v) = toL ba ++ (u32Bytes (v % 4294967296) ++ u32Bytes (v / 4294967296)) := by
+  simp [pushU64Nat, toL_pushU32', List.append_assoc]
+
+private theorem toL_pushU64Nat_bv (ba : ByteArray) (w : BitVec 64) :
+    toL (pushU64Nat ba w.toNat) = toL ba ++ u64Bytes w := by
+  simp [pushU64Nat, toL_pushU32', u64Bytes]
+
+private theorem toL_pushBytes' (ba bs : ByteArray) :
+    toL (pushBytes ba bs) = toL ba ++ (u32Bytes bs.size ++ toL bs) := by
+  simp [pushBytes, toL_append, toL_pushU32', List.append_assoc]
+
+private theorem toL_pushString' (ba : ByteArray) (s : String) :
+    toL (pushString ba s) = toL ba ++ (u32Bytes s.toUTF8.size ++ toL s.toUTF8) :=
+  toL_pushBytes' ba s.toUTF8
+
+private theorem toL_pushU32s' (ba : ByteArray) (xs : List Nat) :
+    toL (pushU32s ba xs) = toL ba ++ xs.flatMap u32Bytes :=
+  toL_foldl u32Bytes toL_pushU32' xs ba
+
+private theorem toL_pushU32List' (ba : ByteArray) (xs : List Nat) :
+    toL (pushU32List ba xs) = toL ba ++ (u32Bytes xs.length ++ xs.flatMap u32Bytes) := by
+  unfold pushU32List
+  rw [toL_foldl u32Bytes toL_pushU32', toL_pushU32', List.append_assoc]
+
+private theorem toL_pushPort' (ba : ByteArray) (p : Port) :
+    toL (pushPort ba p) = toL ba ++ toL (pushPort ByteArray.empty p) := by
+  unfold pushPort
+  cases p.addr <;> simp [toL_push, toL_pushU32', toL_pushU32List', toL_empty, List.append_assoc]
+
+private theorem toL_pushPorts' (ba : ByteArray) (ps : List Port) :
+    toL (pushPorts ba ps) = toL ba ++ (u32Bytes ps.length ++ ps.flatMap (fun p => toL (pushPort ByteArray.empty p))) := by
+  simp [pushPorts, toL_pushU32', toL_foldl (fun p => toL (pushPort ByteArray.empty p)) toL_pushPort', List.append_assoc]
+
+private theorem toL_encodeEffect' (ba : ByteArray) (e : Effect) :
+    toL (encodeEffect ba e) = toL ba ++ toL (encodeEffect ByteArray.empty e) := by
+  have hCell : ∀ (acc : ByteArray) (c : Nat × Nat × Nat),
+      toL (pushU32s acc [c.1, c.2.1, c.2.2]) = toL acc ++ [c.1, c.2.1, c.2.2].flatMap u32Bytes :=
+    fun acc c => toL_pushU32s' acc _
+  have hRow : ∀ (acc : ByteArray) (row : List (BitVec 64)),
+      toL (row.foldl (fun a x => pushU64Nat a x.toNat) acc) = toL acc ++ rowBytes row :=
+    fun acc row => toL_foldl u64Bytes toL_pushU64Nat_bv row acc
+  cases e with
+  | call p =>
+    simp [encodeEffect, toL_push, toL_pushU32s', toL_pushU32List', toL_empty, List.append_assoc]
+  | read en addr f s =>
+    simp [encodeEffect, toL_push, toL_pushU32s', toL_empty, List.append_assoc]
+  | alloc en ptr cells =>
+    simp [encodeEffect, toL_push, toL_pushU32s', toL_foldl _ hCell, toL_empty, List.append_assoc]
+  | hash en ins outs =>
+    simp [encodeEffect, toL_push, toL_pushU32', toL_pushU32List', toL_empty, List.append_assoc]
+  | mul a b lo hi =>
+    simp [encodeEffect, toL_push, toL_pushU32s', toL_empty, List.append_assoc]
+  | field row slot =>
+    simp [encodeEffect, toL_push, toL_pushU32s', toL_empty, List.append_assoc]
+  | hashAl ins outs =>
+    simp [encodeEffect, toL_push, toL_pushU32List', toL_empty, List.append_assoc]
+  | look p =>
+    rcases p with ⟨en, src, reg, vals, pos, keyed⟩
+    cases pos <;>
+      simp [encodeEffect, toL_push, toL_pushU32', toL_pushU32s', toL_pushU32List', toL_empty, List.append_assoc]
+  | tread p =>
+    rcases p with ⟨en, key, vals, tbl, pos⟩
+    cases pos <;>
+      simp [encodeEffect, toL_push, toL_pushU32', toL_pushU32s', toL_pushU32List', toL_foldl rowBytes hRow,
+        toL_empty, List.append_assoc]
+  | block _ _ _ =>
+    simp [encodeEffect, toL_empty]
+
+private theorem toL_encodeSemRegion' (ba : ByteArray) (r : CompiledSemRegion) :
+    toL (encodeSemRegion ba r) = toL ba ++ toL (encodeSemRegion ByteArray.empty r) := by
+  unfold encodeSemRegion
+  dsimp only
+  simp [toL_pushU64Nat', toL_pushString', toL_pushBytes', toL_pushU32List', toL_pushU32',
+    toL_pushPorts', toL_foldl (fun e => toL (encodeEffect ByteArray.empty e)) toL_encodeEffect',
+    toL_empty, List.append_assoc]
+
+private def treadHdr (ba : ByteArray) (en key : Nat) (vals : List Nat) (pos : StaticAt) : ByteArray :=
+  let ba := pushU32List (pushU32s (ba.push 8) [en, key]) vals
+  match pos with
+  | .shift s => pushU32 (ba.push 0) s
+  | .row r => pushU32 (ba.push 1) r
+
+private theorem toL_encodeEffect_tread (ba : ByteArray) (p : TablePort) :
+    let tbl := normTbl p.vals.length p.tbl
+    toL (encodeEffect ba (.tread p)) =
+      toL (treadHdr ba p.en p.key p.vals p.pos) ++ (u32Bytes tbl.length ++ tbl.flatMap rowBytes) := by
+  unfold encodeEffect treadHdr
+  have hRow : ∀ (acc : ByteArray) (row : List (BitVec 64)),
+      toL (row.foldl (fun a x => pushU64Nat a x.toNat) acc) = toL acc ++ rowBytes row :=
+    fun acc row => toL_foldl u64Bytes toL_pushU64Nat_bv row acc
+  rw [toL_foldl rowBytes hRow, toL_pushU32', List.append_assoc]
+
+private def encodeBookHdr (bname : String) (hk : SemHashKind) (rm : SemRootMode) (nregs : Nat) : ByteArray :=
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x36]
+  let ba := pushU32 magic 6
+  let ba := pushString ba bname
+  let ba := ba.push (match hk with | .keccak256 => 0 | .turboShake12 => 1)
+  let ba := ba.push (match rm with | .retWord => 0 | .arenaHashPtr => 1)
+  pushU32 ba nregs
+
+private def afterTreadBytes (effPost : List Effect) (c0 : CompiledSemRegion) (sb : Nat) (ba0 : ByteArray) :
+    ByteArray :=
+  let ba := effPost.foldl encodeEffect ba0
+  let ba := pushPorts (pushPorts (pushPorts ba c0.lookupExecPorts) c0.adjPorts) c0.staticPorts
+  let ba := pushPorts (pushPorts (pushPorts ba c0.arenaPorts) c0.lookupHashPorts) c0.alignedPorts
+  pushBytes (pushU32 ba sb) (if c0.nslot = 0 then ByteArray.empty else encodeBxpr c0.slotVars c0.bx)
+
+private theorem toL_afterTreadBytes (effPost : List Effect) (c0 : CompiledSemRegion) (sb : Nat) (ba0 : ByteArray) :
+    toL (afterTreadBytes effPost c0 sb ba0) =
+      toL ba0 ++ toL (afterTreadBytes effPost c0 sb ByteArray.empty) := by
+  unfold afterTreadBytes
+  dsimp only
+  simp [toL_foldl (fun e => toL (encodeEffect ByteArray.empty e)) toL_encodeEffect',
+    toL_pushPorts', toL_pushU32', toL_pushBytes', toL_empty, List.append_assoc]
+
+/-- Prefix-free parser for an encoded rectangular public table of width `n`. -/
+def rdNormTbl (n : Nat) : Parser (List (List (BitVec 64))) := fun bs =>
+  match rdU32 bs with
+  | none => none
+  | some (nrows, bs1) => rdMany (rdMany rdU64 n) nrows bs1
+
+theorem rdNormTbl_enc (n : Nat) (tbl : List (List (BitVec 64))) (h : tbl.length < 2 ^ 32)
+    (rest : List UInt8) :
+    rdNormTbl n (u32Bytes (normTbl n tbl).length ++ (normTbl n tbl).flatMap rowBytes ++ rest) =
+      some (normTbl n tbl, rest) := by
+  have hlen : (normTbl n tbl).length < 2 ^ 32 := by simpa [normTbl_length] using h
+  have hRows := rdMany_enc (rdMany rdU64 n) rowBytes
+    (normTbl n tbl) (fun row hrow rest' => by
+      obtain ⟨orig, _, rfl⟩ := List.mem_map.mp hrow
+      have hrow_len : (normRow n orig).length = n := normRow_length n orig
+      have hInner := rdMany_enc rdU64 u64Bytes (normRow n orig)
+        (fun w _ r => rdU64_enc w r) rest'
+      rwa [hrow_len] at hInner) rest
+  simp [rdNormTbl, List.append_assoc, rdU32_enc _ _ hlen, hRows]
+
+namespace SemReg
+
+private def withEffects (es : List Effect) (st : RSt) : RSt := { st with effects := es }
+
+private theorem materialize_withEffects (l : WordLin) (st : RSt) (es : List Effect) :
+    materialize l (withEffects es st) = ((materialize l st).1, withEffects es (materialize l st).2) := by
+  unfold materialize
+  have hmat : (withEffects es st).mat = st.mat := rfl
+  rw [hmat]
+  cases bareWord? l with
+  | some _ => rfl
+  | none =>
+    cases st.mat.find? (fun m => m.1 == l) with
+    | some _ => rfl
+    | none => rfl
+
+private theorem materialize_effects (l : WordLin) (st : RSt) :
+    (materialize l st).2.effects = st.effects := by
+  have h := materialize_withEffects l st st.effects
+  have hst : withEffects st.effects st = st := by cases st; rfl
+  rw [hst] at h
+  exact congrArg (fun p => p.2.effects) h
+
+private theorem asMask_withEffects (c : WordLin) (st : RSt) (es : List Effect) :
+    asMask c (withEffects es st) = ((asMask c st).1, withEffects es (asMask c st).2) := by
+  unfold asMask
+  by_cases h1 : c.isMask = true
+  · simp [h1]
+  · by_cases h2 : c.terms = []
+    · simp [h1, h2]
+    · simp only [h1, h2, ↓reduceIte]
+      rw [materialize_withEffects]
+      rfl
+
+private theorem asId_withEffects (l : WordLin) (st : RSt) (es : List Effect) :
+    asId l (withEffects es st) = ((asId l st).1, withEffects es (asId l st).2) := by
+  unfold asId
+  by_cases h : l.allIdB = true
+  · simp [h]
+  · simp [h, materialize_withEffects]
+
+private theorem matList_withEffects : ∀ (ls : List WordLin) (st : RSt) (es : List Effect),
+    matList ls (withEffects es st) = ((matList ls st).1, withEffects es (matList ls st).2)
+  | [], _, _ => rfl
+  | l :: ls, st, es => by
+    simp only [matList, materialize_withEffects, matList_withEffects ls]
+
+private theorem enable_withEffects (c : WordLin) (st : RSt) (es : List Effect) :
+    enable c (withEffects es st) = ((enable c st).1, withEffects es (enable c st).2) := by
+  unfold enable
+  rw [asMask_withEffects]
+  generalize asMask c st = r1
+  obtain ⟨m, s1⟩ := r1
+  dsimp only
+  by_cases hm : m = WordLin.const (BitVec.allOnes 64)
+  · simp only [hm, ↓reduceIte]
+    have hok : (withEffects es s1).ok = s1.ok := rfl
+    rw [hok, materialize_withEffects]
+  · simp only [hm, ↓reduceIte]
+    have hens : (withEffects es s1).ens = s1.ens := rfl
+    have hok : (withEffects es s1).ok = s1.ok := rfl
+    rw [hens, hok]
+    cases s1.ens.find? (fun e => e.1 == s1.ok && e.2.1 == m) <;> rfl
+
+private theorem enable_effects (c : WordLin) (st : RSt) :
+    (enable c st).2.effects = st.effects := by
+  have h := enable_withEffects c st st.effects
+  have hst : withEffects st.effects st = st := by cases st; rfl
+  rw [hst] at h
+  exact congrArg (fun p => p.2.effects) h
+
+private theorem stepOp_withEffects (st : RSt) (es : List Effect) (op : SOp) :
+    stepOp (withEffects es st) op =
+      withEffects ((stepOp (withEffects [] st) op).effects ++ es) (stepOp (withEffects [] st) op) := by
+  have hval : ∀ i, val (withEffects es st) i = val st i := fun _ => rfl
+  have hval0 : ∀ i, val (withEffects [] st) i = val st i := fun _ => rfl
+  cases op <;>
+    simp only [stepOp, hval, hval0]
+  case const | xor | not | and | or | ltu | isZero | neZero =>
+    rfl
+  case shift a sop =>
+    unfold opShift; split
+    · rfl
+    · simp only [materialize_withEffects]; rfl
+  case add | sub =>
+    unfold opAdd; simp only [asId_withEffects]; rfl
+  case mul =>
+    unfold opMul; simp only [materialize_withEffects]; rfl
+  case bit0 =>
+    unfold opBit0; simp only [asMask_withEffects]; rfl
+  case mux =>
+    unfold opMux; simp only [asMask_withEffects]; rfl
+  case trap =>
+    unfold opTrap trapState; simp only [enable_withEffects]; rfl
+  case consRead =>
+    unfold opRead; simp only [enable_withEffects, materialize_withEffects]; rfl
+  case consAlloc =>
+    unfold opAlloc; simp only [enable_withEffects, materialize_withEffects]; rfl
+  case hashRead =>
+    unfold opHashRead; simp only [enable_withEffects, materialize_withEffects]; rfl
+  case hashAlloc =>
+    unfold opHashAlloc; simp only [enable_withEffects, matList_withEffects]; rfl
+  case hash =>
+    unfold opHash; simp only [enable_withEffects, matList_withEffects]; rfl
+  case call =>
+    unfold opCall callState; simp only [enable_withEffects, materialize_withEffects, matList_withEffects]; rfl
+  case hashAl =>
+    unfold opHashAl; simp only [matList_withEffects]; rfl
+  case look =>
+    unfold opLook pushVals; simp only [enable_withEffects, materialize_withEffects, matList_withEffects]; rfl
+  case peek =>
+    unfold opPeek pushVals; simp only [enable_withEffects, materialize_withEffects]; rfl
+  case tread =>
+    unfold opTread pushVals; simp only [enable_withEffects, materialize_withEffects]; rfl
+  case extLin | extMul | extFromWords | extToWords =>
+    rfl
+  case block =>
+    unfold opBlock; simp only [matList_withEffects]; rfl
+
+private theorem stepX_withEffects (sb : Nat) (p : RSt × XSt) (es : List Effect) (op : SOp) :
+    stepX sb (withEffects es p.1, p.2) op =
+      (withEffects ((stepX sb (withEffects [] p.1, p.2) op).1.effects ++ es)
+        (stepX sb (withEffects [] p.1, p.2) op).1,
+       (stepX sb (withEffects [] p.1, p.2) op).2) := by
+  cases op with
+  | extLin _ _ => rfl
+  | extMul _ _ => rfl
+  | extFromWords _ => rfl
+  | extToWords a =>
+    dsimp only [stepX]
+    cases ELin.bareSlot? (xval p.2 a) <;> rfl
+  | _ =>
+    dsimp only [stepX]
+    rw [stepOp_withEffects]
+
+private theorem foldl_stepX_withEffects (sb : Nat) :
+    ∀ (ops : List SOp) (p : RSt × XSt) (es : List Effect),
+      ops.foldl (stepX sb) (withEffects es p.1, p.2) =
+        (withEffects ((ops.foldl (stepX sb) (withEffects [] p.1, p.2)).1.effects ++ es)
+          (ops.foldl (stepX sb) (withEffects [] p.1, p.2)).1,
+         (ops.foldl (stepX sb) (withEffects [] p.1, p.2)).2)
+  | [], p, es => by simp [withEffects]
+  | op :: ops, p, es => by
+    dsimp only [List.foldl_cons]
+    rw [stepX_withEffects sb p es op]
+    let q1 := stepX sb (withEffects [] p.1, p.2) op
+    have h1 := foldl_stepX_withEffects sb ops q1 (q1.1.effects ++ es)
+    have h0 := foldl_stepX_withEffects sb ops q1 q1.1.effects
+    have hq1 : (withEffects q1.1.effects q1.1, q1.2) = q1 := by cases q1; rfl
+    rw [hq1] at h0
+    change ops.foldl (stepX sb) (withEffects (q1.1.effects ++ es) q1.1, q1.2) =
+      (withEffects ((ops.foldl (stepX sb) q1).1.effects ++ es) (ops.foldl (stepX sb) q1).1,
+       (ops.foldl (stepX sb) q1).2)
+    rw [h1, h0]
+    simp [withEffects, List.append_assoc]
+
+end SemReg
+
+/-- A region source parameterized by a public table `tbl` at a `.tread` site. -/
+def srcWithTread (rid : Nat) (rname : String) (cost : Nat) (preOps : List SOp) (c key : Nat)
+    (pos : StaticAt) (n : Nat) (postOps : List SOp) (ret sb nc : Nat)
+    (tbl : List (List (BitVec 64))) : SemSrc :=
+  { regionId := rid, name := rname, cost := cost,
+    ops := preOps ++ (.tread c key tbl pos n :: postOps),
+    ret := ret, slotBase := sb, ncarry := nc }
+
+/-- A book parameterized by a public table `tbl` at a `.tread` site inside one of its regions. -/
+def bookWithTread (bname : String) (hk : SemHashKind) (rm : SemRootMode)
+    (preSrcs : List SemSrc) (rid : Nat) (rname : String) (cost : Nat) (preOps : List SOp)
+    (c key : Nat) (pos : StaticAt) (n : Nat) (postOps : List SOp) (ret sb nc : Nat)
+    (postSrcs : List SemSrc) (tbl : List (List (BitVec 64))) : SemBook :=
+  { name := bname, hashKind := hk, rootMode := rm,
+    srcs := preSrcs ++ (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl :: postSrcs) }
+
+/-- **`encodeSemBook` uniquely determines the normalized rectangular public table `normTbl n tbl`**
+at any `.tread` site (`tbl.length < 2 ^ 32`). -/
+theorem encodeSemBook_tread_normTbl_eq
+    (bname : String) (hk : SemHashKind) (rm : SemRootMode) (preSrcs : List SemSrc)
+    (rid : Nat) (rname : String) (cost : Nat) (preOps : List SOp) (c key : Nat) (pos : StaticAt)
+    (n : Nat) (postOps : List SOp) (ret sb nc : Nat) (postSrcs : List SemSrc)
+    (tbl₁ tbl₂ : List (List (BitVec 64))) (h₁ : tbl₁.length < 2 ^ 32) (h₂ : tbl₂.length < 2 ^ 32)
+    (henc : encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₁) =
+            encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₂)) :
+    normTbl n tbl₁ = normTbl n tbl₂ := by
+  let p0 := preOps.foldl (SemReg.stepX sb) (SemReg.initSt rid cost nc, SemReg.x0)
+  let r1 := SemReg.enable (SemReg.val p0.1 c) p0.1
+  let r2 := SemReg.materialize (SemReg.val p0.1 key) r1.2
+  let outs := (List.range n).map (r2.2.next + ·)
+  let stBase : SemReg.RSt := SemReg.pushVals (outs.map WordLin.word)
+    { r2.2 with next := r2.2.next + n,
+                rows := outs.map (fun o => pinRow r1.1.2 o WordLin.zero) ++ r2.2.rows,
+                muls := r2.2.muls, effects := [] }
+  let q := postOps.foldl (SemReg.stepX sb) (SemReg.withEffects [] stBase, p0.2)
+  let tpOf (tbl : List (List (BitVec 64))) : TablePort := ⟨r1.1.1, r2.1, outs, normTbl n tbl, pos⟩
+  have houts_len : outs.length = n := by simp [outs]
+  have hr2eff : r2.2.effects = p0.1.effects :=
+    (SemReg.materialize_effects (SemReg.val p0.1 key) r1.2).trans
+      (SemReg.enable_effects (SemReg.val p0.1 c) p0.1)
+  have hrun (tbl : List (List (BitVec 64))) :
+      SemReg.run2 (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl) =
+        (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects)) q.1, q.2) := by
+    unfold SemReg.run2 srcWithTread
+    dsimp only
+    rw [List.foldl_append, List.foldl_cons]
+    change postOps.foldl (SemReg.stepX sb) (SemReg.stepX sb p0 (.tread c key tbl pos n)) = _
+    have hstep : SemReg.stepX sb p0 (.tread c key tbl pos n) =
+        (SemReg.withEffects ([Effect.tread (tpOf tbl)] ++ p0.1.effects) stBase, p0.2) := by
+      change (SemReg.pushVals (outs.map WordLin.word)
+        { r2.2 with next := r2.2.next + n,
+                    rows := outs.map (fun o => pinRow r1.1.2 o WordLin.zero) ++ r2.2.rows,
+                    muls := r2.2.muls,
+                    effects := [Effect.tread (tpOf tbl)] ++ r2.2.effects }, p0.2) = _
+      rw [hr2eff]
+      rfl
+    rw [hstep]
+    exact SemReg.foldl_stepX_withEffects sb postOps (stBase, p0.2) ([Effect.tread (tpOf tbl)] ++ p0.1.effects)
+  let c0 := SemReg.compile (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc [])
+  have hcomp (tbl : List (List (BitVec 64))) :
+      let r := SemReg.compile (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl)
+      r.src.regionId = rid ∧ r.src.name = rname ∧ r.src.cost = cost ∧ r.src.slotBase = sb ∧
+      r.circuit = c0.circuit ∧ r.record = c0.record ∧
+      r.effects = p0.1.effects.reverse ++ [Effect.tread (tpOf tbl)] ++ q.1.effects.reverse ∧
+      r.lookupExecPorts = c0.lookupExecPorts ∧ r.adjPorts = c0.adjPorts ∧
+      r.staticPorts = c0.staticPorts ∧ r.arenaPorts = c0.arenaPorts ∧
+      r.lookupHashPorts = c0.lookupHashPorts ∧ r.alignedPorts = c0.alignedPorts ∧
+      r.nslot = c0.nslot ∧ r.slotVars = c0.slotVars ∧ r.bx = c0.bx := by
+    have hr := hrun tbl
+    have hr0 := hrun []
+    have hst : (SemReg.run2 (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl)).1 =
+        SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects)) q.1 := by rw [hr]
+    have hst0 : (SemReg.run2 (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc [])).1 =
+        SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf [])] ++ p0.1.effects)) q.1 := by rw [hr0]
+    have hx : (SemReg.run2 (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl)).2 = q.2 := by rw [hr]
+    have hx0 : (SemReg.run2 (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc [])).2 = q.2 := by rw [hr0]
+    have hm := SemReg.materialize_withEffects q.1.status q.1 (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects))
+    have hm0 := SemReg.materialize_withEffects q.1.status q.1 (q.1.effects ++ ([Effect.tread (tpOf [])] ++ p0.1.effects))
+    have heff : (SemReg.compile (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl)).effects =
+        p0.1.effects.reverse ++ [Effect.tread (tpOf tbl)] ++ q.1.effects.reverse := by
+      unfold SemReg.compile
+      dsimp only
+      rw [hst]
+      change (SemReg.materialize q.1.status (SemReg.withEffects _ q.1)).2.effects.reverse = _
+      rw [hm]
+      simp [SemReg.withEffects, List.reverse_append, List.append_assoc]
+    have heff0 : c0.effects = p0.1.effects.reverse ++ [Effect.tread (tpOf [])] ++ q.1.effects.reverse := by
+      dsimp only [c0]
+      unfold SemReg.compile
+      dsimp only
+      rw [hst0]
+      change (SemReg.materialize q.1.status (SemReg.withEffects _ q.1)).2.effects.reverse = _
+      rw [hm0]
+      simp [SemReg.withEffects, List.reverse_append, List.append_assoc]
+    refine ⟨rfl, rfl, rfl, rfl, ?_, ?_, heff, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · dsimp only [c0]; unfold SemReg.compile; dsimp only; rw [hst, hst0, hx, hx0]
+      change WordCircuit.mk _ _ _ _ _ _ = WordCircuit.mk _ _ _ _ _ _
+      rw [show (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects)) q.1).status = q.1.status from rfl,
+          show (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf [])] ++ p0.1.effects)) q.1).status = q.1.status from rfl,
+          hm, hm0]
+      rfl
+    · dsimp only [c0, CompiledSemRegion.record]; unfold SemReg.compile; dsimp only
+      rw [hst, hst0]
+      change [wEn, wRegion, wArg0, wArg1, wFuelIn, _, _, _] ++ _ = [wEn, wRegion, wArg0, wArg1, wFuelIn, _, _, _] ++ _
+      rw [show (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf tbl)] ++ p0.1.effects)) q.1).status = q.1.status from rfl,
+          show (SemReg.withEffects (q.1.effects ++ ([Effect.tread (tpOf [])] ++ p0.1.effects)) q.1).status = q.1.status from rfl,
+          hm, hm0]
+      rfl
+    · simp [CompiledSemRegion.lookupExecPorts, heff, heff0, Effect.lookupExecPorts]
+    · simp [CompiledSemRegion.adjPorts, heff, heff0, Effect.adjPorts]
+    · simp [CompiledSemRegion.staticPorts, heff, heff0, Effect.staticPorts]
+    · simp [CompiledSemRegion.arenaPorts, heff, heff0, Effect.arenaPorts]
+    · simp [CompiledSemRegion.lookupHashPorts, heff, heff0, Effect.lookupHashPorts]
+    · simp [CompiledSemRegion.alignedPorts, heff, heff0, Effect.alignedPorts]
+    · dsimp only [c0]; unfold SemReg.compile; dsimp only; rw [hx, hx0]
+    · dsimp only [c0]; unfold SemReg.compile; dsimp only; rw [hx, hx0]
+    · dsimp only [c0]; unfold SemReg.compile; dsimp only; rw [hx, hx0]
+  let bookHdr : ByteArray := encodeBookHdr bname hk rm (preSrcs.length + (postSrcs.length + 1))
+  let baBeforeReg : ByteArray := (preSrcs.map SemReg.compile).foldl encodeSemRegion bookHdr
+  let effPre := p0.1.effects.reverse.filter fun e => !e.isBlock
+  let effPost := q.1.effects.reverse.filter fun e => !e.isBlock
+  let regHdr : ByteArray :=
+    let ba := pushU64Nat baBeforeReg rid
+    let ba := pushString ba rname
+    let ba := pushU64Nat ba cost
+    let ba := pushBytes ba (encodeWordCircuitWprg c0.circuit)
+    let ba := pushU32List ba c0.record
+    effPre.foldl encodeEffect (pushU32 ba (effPre.length + 1 + effPost.length))
+  let fullPref : List UInt8 := toL (treadHdr regHdr r1.1.1 r2.1 outs pos)
+  have hdecomp (tbl : List (List (BitVec 64))) :
+      ∃ suff : List UInt8,
+        toL (encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl)) =
+          fullPref ++ (u32Bytes (normTbl n tbl).length ++ (normTbl n tbl).flatMap rowBytes ++ suff) := by
+    obtain ⟨hid, hnm, hcs, hsb, hcir, hrec, heff, hle, hadj, hst, har, hlh, hal, hns, hsv, hbx⟩ := hcomp tbl
+    let r := SemReg.compile (srcWithTread rid rname cost preOps c key pos n postOps ret sb nc tbl)
+    have hbk : encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl) =
+        (postSrcs.map SemReg.compile).foldl encodeSemRegion (encodeSemRegion baBeforeReg r) := by
+      dsimp only [encodeSemBook, SemBook.regions, bookWithTread, bookHdr, encodeBookHdr, baBeforeReg, r]
+      simp [List.map_append, List.foldl_append]
+    have hPost := toL_foldl (fun reg => toL (encodeSemRegion ByteArray.empty reg)) toL_encodeSemRegion'
+      (postSrcs.map SemReg.compile) (encodeSemRegion baBeforeReg r)
+    have hflt : r.effects.filter (fun e => !e.isBlock) = effPre ++ [Effect.tread (tpOf tbl)] ++ effPost := by
+      change r.effects.filter _ = _
+      rw [heff]
+      simp [effPre, effPost, Effect.isBlock, List.filter_append, List.append_assoc]
+    have hflen : (r.effects.filter fun e => !e.isBlock).length = effPre.length + 1 + effPost.length := by
+      rw [hflt]; simp; omega
+    have hreg : encodeSemRegion baBeforeReg r =
+        afterTreadBytes effPost c0 sb (encodeEffect regHdr (.tread (tpOf tbl))) := by
+      dsimp only [encodeSemRegion, afterTreadBytes, regHdr]
+      dsimp only [r] at hid hnm hcs hsb hcir hrec hflt hflen hle hadj hst har hlh hal hns hsv hbx ⊢
+      rw [hid, hnm, hcs, hcir, hrec, hflen, hflt, hle, hadj, hst, har, hlh, hal, hsb, hns, hsv, hbx]
+      simp [List.foldl_append]
+    refine ⟨toL (afterTreadBytes effPost c0 sb ByteArray.empty) ++
+        (postSrcs.map SemReg.compile).flatMap (fun reg => toL (encodeSemRegion ByteArray.empty reg)), ?_⟩
+    rw [hbk, hPost, hreg, toL_afterTreadBytes]
+    have htr := toL_encodeEffect_tread regHdr (tpOf tbl)
+    dsimp only [tpOf] at htr
+    rw [houts_len, normTbl_idem] at htr
+    rw [htr]
+    simp [fullPref, List.append_assoc]
+  obtain ⟨suff₁, hd₁⟩ := hdecomp tbl₁
+  obtain ⟨suff₂, hd₂⟩ := hdecomp tbl₂
+  have hBytes : toL (encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₁)) =
+      toL (encodeSemBook (bookWithTread bname hk rm preSrcs rid rname cost preOps c key pos n postOps ret sb nc postSrcs tbl₂)) :=
+    congrArg toL henc
+  rw [hd₁, hd₂] at hBytes
+  have hTail : u32Bytes (normTbl n tbl₁).length ++ (normTbl n tbl₁).flatMap rowBytes ++ suff₁ =
+      u32Bytes (normTbl n tbl₂).length ++ (normTbl n tbl₂).flatMap rowBytes ++ suff₂ :=
+    List.append_cancel_left hBytes
+  have hp := congrArg (fun bs => (rdNormTbl n bs).map Prod.fst) hTail
+  rw [rdNormTbl_enc n tbl₁ h₁ suff₁, rdNormTbl_enc n tbl₂ h₂ suff₂] at hp
+  simpa using hp
+
+/-- Ragged vs rectangular 1-word public tables from `report-t2b`: previously flattened to identical
+`SVB6` bytes while returning `0` vs `10`; under `normTbl`, `codecRowsA` normalizes to
+`[[0#64], [10#64]]` and encodes distinctly from `codecRowsB = [[10#64], [20#64]]`. -/
+def codecRowsA : List (List (BitVec 64)) := [[], [10#64, 20#64]]
+def codecRowsB : List (List (BitVec 64)) := [[10#64], [20#64]]
+
+def codecSrc (tbl : List (List (BitVec 64))) : SemSrc := SP.region 0 "codec_table" 1 do
+  let one ← SP.const 1#64
+  let z0 ← SP.const 0#64
+  let v ← SP.tread one z0 tbl (.row 0) 1
+  return v.getD 0 0
+
+def codecBook (tbl : List (List (BitVec 64))) : SemBook :=
+  { name := "codec_table", hashKind := .keccak256, rootMode := .retWord,
+    srcs := [codecSrc tbl] }
+
+theorem tooth_encodeSemBook_ragged_vs_rectangular :
+    encodeSemBook (codecBook codecRowsA) ≠ encodeSemBook (codecBook codecRowsB) := by
+  decide +kernel
+
+end TableCodecInjectivity
+
 /-- Write the 2 sponge `.wprog` files, the 4 `.sementry` files and the 7 `.sembook` files into `outDir`. -/
 def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
   IO.FS.createDirAll outDir
@@ -3949,3 +4481,7 @@ end PanZk.Zkvm.SemVmRegionsEmit
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.compile_look_en
 
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.execPorts_kinds
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook_tread_normTbl_eq
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.tooth_encodeSemBook_ragged_vs_rectangular

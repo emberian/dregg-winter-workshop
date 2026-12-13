@@ -44,7 +44,7 @@ fn run(prog: &SemVmProgram, k: usize, arena: Vec<u64>) -> SemExecution {
 #[test]
 fn field_rows_sumcheck_rounds_native() {
     let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
-    let r = &prog.regions[0];
+    let r = &prog.regions()[0];
     let fb = r.field.as_ref().expect("the round region has a field system");
     assert_eq!((fb.slot_base, fb.system.slot_vars, fb.system.num_rows(), r.system.word_count), (64, 3, 2, 128));
 
@@ -81,7 +81,7 @@ fn field_rows_round_trip_binpcs_and_akita() {
 /// Prove a table with one bit of `word` of `lane` flipped, and return the coprocessor that rejects it.
 fn rejected_by(prog: &SemVmProgram, exec: &SemExecution, lane: usize, word: usize, bit: usize) -> String {
     let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
-    tbl.flip_region_word_bit(&prog.regions[0], lane, word, bit);
+    tbl.flip_region_word_bit(&prog.regions()[0], lane, word, bit);
     let p = prog.prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [0x33; 32]).unwrap();
     match prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &p) {
         Err(SemVmError::Rejected { coprocessor, .. }) => coprocessor,
@@ -93,7 +93,7 @@ fn rejected_by(prog: &SemVmProgram, exec: &SemExecution, lane: usize, word: usiz
 fn field_rows_refuse_forgeries() {
     let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
     let exec = run(&prog, 8, rounds_arena(8, 3));
-    let base = prog.regions[0].field.as_ref().unwrap().slot_base;
+    let base = prog.regions()[0].field.as_ref().unwrap().slot_base;
     let slot = |s: usize, k: usize| base + 8 * s + k;
     // Slots in order: claim, p(X) + p(0), r, K1 claim, K2 (p(X) + p(0)), m, y. The product
     // `K1 claim` feeds only field rows: a wrong product is refused by the field coprocessor.
@@ -109,7 +109,7 @@ fn field_rows_refuse_forgeries() {
 /// The cuts of region `k`'s two ranges in a table's layout: the body's words and the slots.
 fn cuts(prog: &SemVmProgram, tbl: &panzk_zkvm::sem_vm::SemPlainTable, k: usize) -> (usize, usize) {
     let parts = tbl.layout.parts(tbl.region_seg(k).unwrap());
-    let fb = prog.regions[k].field.as_ref().unwrap();
+    let fb = prog.regions()[k].field.as_ref().unwrap();
     assert!(parts.len() == 2 && fb.system.slot_vars > 0);
     (parts[0][0].live, parts[1][1].live)
 }
@@ -117,7 +117,7 @@ fn cuts(prog: &SemVmProgram, tbl: &panzk_zkvm::sem_vm::SemPlainTable, k: usize) 
 /// Whether the table with one bit of `word` of `lane` of region `k` flipped has no commitment.
 fn commit_refuses(prog: &SemVmProgram, exec: &SemExecution, k: usize, lane: usize, word: usize, bit: usize) -> bool {
     let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
-    tbl.flip_region_word_bit(&prog.regions[k], lane, word, bit);
+    tbl.flip_region_word_bit(&prog.regions()[k], lane, word, bit);
     let refused = prog.prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [0x33; 32]);
     matches!(&refused, Err(SemVmError::Prove(e)) if e.contains("Padding"))
 }
@@ -136,7 +136,7 @@ fn words_outside_a_lanes_parts_have_no_commitment() {
     ];
     let (mut gaps, mut free) = (0, 0);
     for (prog, exec) in &runs {
-        for (k, r) in prog.regions.iter().enumerate() {
+        for (k, r) in prog.regions().iter().enumerate() {
             let Some(fb) = &r.field else { continue };
             if exec.activation_counts[k] == 0 {
                 continue;
@@ -186,7 +186,7 @@ fn field_lanes_commit_their_body_and_their_live_limbs() {
     for (prog, exec) in &runs {
         let tbl = prog.assemble_plain_table(exec, false).unwrap();
         let mut field_regions = 0;
-        for (k, r) in prog.regions.iter().enumerate() {
+        for (k, r) in prog.regions().iter().enumerate() {
             let (Some(fb), Some(seg)) = (&r.field, tbl.region_seg(k)) else { continue };
             field_regions += 1;
             let block = 8 * fb.system.num_slots();

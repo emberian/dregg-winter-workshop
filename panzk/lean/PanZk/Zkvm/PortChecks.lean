@@ -48,6 +48,22 @@ host and the pointer `u ↦ u + 1` (`shiftDefect`).
 * `mle_succTab`: `succEval ρ y` is the multilinear extension in `y` of `v ↦ succEval ρ (bits v)`,
   so the verifier's `S~(ρ, ρ₂)` is the extension the lane batch's last round needs.
 
+## 2b. One chain (`AdjacentHost::chain`)
+
+A chain host's summand gains `μ' · a(u + 1) · (1 - e(u))`: `a(v)` whether lane `v` is active (`0`
+past the last lane, `nextTab`), `e(u)` the sum of lane `u`'s port enables (`chainTerm`,
+`chainDefect`).
+
+* `chain_link_rejects`: an active lane `u₀ + 1` after a lane with `e(u₀) ≠ 1` makes the defect
+  vanish on at most `(m + P + 1) / |S|` of the coins, whatever the ports hold.
+* `chain_link_complete`: if every enabled port holds the next record and every active lane past
+  the first follows a lane with `e = 1`, the defect is zero at every coin.
+* `chainDefect_eq`: it is the shift defect plus the last weight times the chain term's extension
+  at `τ`; the value `E(ρ)` the check ends with is reduced by `succ_sum` with `f = a`.
+* Teeth: `tooth_one_chain_holds`, `tooth_second_chain_breaks` (two active lanes, no port
+  enabled: zero shift defect at every coin, `tooth_second_chain_passes_the_link`, and a nonzero
+  chain defect).
+
 ## 3. Aligned link
 
 Every lane's port word equals entry `u` of the companion; per column, one value `v` at `(τ_b, ρ)`
@@ -675,6 +691,135 @@ theorem mle_succTab : ∀ (ρ y : List R), ρ.length = y.length →
 
 end Successor
 
+/-! ## 2b. One chain -/
+
+section Chain
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- The chain term of lane `u`: `a(u + 1) · (1 - e(u))`, nonzero when the next lane is active and
+the lane's enables do not sum to one. -/
+def chainTerm (m : Nat) (act e : Nat → R) (u : Nat) : R := mul (nextTab m act u) (sub one (e u))
+
+/-- Slot `s` of a chain host's defect at the row point `τ`: a port's below `P`, the chain term's
+at `P`. -/
+def chainSlot (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat) (rec : Nat → List Nat)
+    (act e : Nat → R) (τb γ τ : List R) (s : Nat) : R :=
+  if s < P then mle (fun u => mul (en s u) (portDefect τb γ (nextRec m C rec (u + 1)) (port s u))) τ
+  else mle (chainTerm m act e) τ
+
+/-- **The defect of a chain host** at the coins `(τ_b, γ, τ, μ)`, `μ` of `P + 1` weights: the
+Rust `shift_summand` of a host with `chain`, summed against `eq(τ, ·)`. -/
+def chainDefect (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat) (rec : Nat → List Nat)
+    (act e : Nat → R) (τb γ τ μ : List R) : R :=
+  sumTo (fun s => mul (μ.getD s zero) (chainSlot m P C en port rec act e τb γ τ s)) (P + 1)
+
+omit [DecidableEq R] in
+/-- The chain defect is the shift defect plus the last weight times the chain term at `τ`. -/
+theorem chainDefect_eq (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (rec : Nat → List Nat) (act e : Nat → R) (τb γ τ μ : List R) (hτ : τ.length = m) :
+    chainDefect m P C en port rec act e τb γ τ μ
+      = add (shiftDefect m P C en port rec τb γ τ μ) (mul (μ.getD P zero) (mle (chainTerm m act e) τ)) := by
+  unfold chainDefect shiftDefect lookupDefect
+  show add (sumTo (fun s => mul (μ.getD s zero) (chainSlot m P C en port rec act e τb γ τ s)) P)
+      (mul (μ.getD P zero) (chainSlot m P C en port rec act e τb γ τ P)) = _
+  congr 1
+  · refine sumTo_congr P (fun s hs => ?_)
+    show mul (μ.getD s zero) (chainSlot m P C en port rec act e τb γ τ s) = _
+    unfold chainSlot
+    rw [ite_eq_left hs, hostPt_one m τ hτ]
+  · unfold chainSlot
+    rw [ite_eq_right (Nat.lt_irrefl P)]
+
+/-- **The single-chain check rejects.** If lane `u₀ + 1` is active and the enables of lane `u₀`
+do not sum to one (no port of it is enabled), the chain defect vanishes on at most
+`(m + P + 1) · |S|^(n-1)` of the coins in `S^n`, `n = 6 + C + m + P + 1`, whatever the ports and
+records hold. -/
+theorem chain_link_rejects (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (rec : Nat → List Nat) (act e : Nat → R) (u₀ : Nat)
+    (hu : u₀ + 1 < 2 ^ m) (hact : act (u₀ + 1) ≠ zero) (he : e u₀ ≠ one) :
+    ((tuples S ((6 + C) + (m + (P + 1)))).filter (fun z => decide
+        (chainDefect m P C en port rec act e ((z.take (6 + C)).take 6) ((z.take (6 + C)).drop 6)
+          ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m) = zero))).length * S.length
+      ≤ (m + (P + 1)) * S.length ^ ((6 + C) + (m + (P + 1))) := by
+  have hterm : chainTerm m act e u₀ ≠ zero := by
+    unfold chainTerm nextTab
+    rw [ite_eq_left hu]
+    exact LawfulIntegralDomain.mul_ne_zero hact (fun h => he (eq_of_sub_eq_zero h).symm)
+  have key : ∀ cz, cz ∈ tuples S (6 + C) →
+      ((tuples S (m + (P + 1))).filter (fun s => decide (chainDefect m P C en port rec act e
+        (((cz ++ s).take (6 + C)).take 6) (((cz ++ s).take (6 + C)).drop 6)
+        (((cz ++ s).drop (6 + C)).take m) (((cz ++ s).drop (6 + C)).drop m) = zero))).length * S.length
+      ≤ (m + (P + 1)) * S.length ^ (m + (P + 1)) := by
+    intro cz hcz
+    have hlc := tuples_length S _ cz hcz
+    have hc1 : (tuples S (m + (P + 1))).filter (fun s => decide (chainDefect m P C en port rec act e
+          (((cz ++ s).take (6 + C)).take 6) (((cz ++ s).take (6 + C)).drop 6)
+          (((cz ++ s).drop (6 + C)).take m) (((cz ++ s).drop (6 + C)).drop m) = zero))
+        = (tuples S (m + (P + 1))).filter (fun s => decide (chainDefect m P C en port rec act e
+          (cz.take 6) (cz.drop 6) (s.take m) (s.drop m) = zero)) := by
+      apply List.filter_congr
+      intro s _
+      rw [← hlc, List.take_left, List.drop_left]
+    rw [hc1]
+    refine count_compose S m (P + 1) m (P + 1) (fun τ => decide (mle (chainTerm m act e) τ = zero)) _
+      (mle_zero_count S hS (chainTerm m act e) m ⟨u₀, by omega, hterm⟩) (fun τ hτ hAτ => ?_)
+    have hlτ := tuples_length S _ τ hτ
+    have hne : mle (chainTerm m act e) τ ≠ zero := fun h0 => by
+      rw [decide_eq_true h0] at hAτ; exact absurd hAτ (by decide)
+    let f : Nat → R := chainSlot m P C en port rec act e (cz.take 6) (cz.drop 6) τ
+    have hc2 : (tuples S (P + 1)).filter (fun s => decide (chainDefect m P C en port rec act e
+          (cz.take 6) (cz.drop 6) ((τ ++ s).take m) ((τ ++ s).drop m) = zero))
+        = (tuples S (P + 1)).filter (fun μ => decide (linComb zero ((List.range (P + 1)).map f) μ = zero)) := by
+      apply List.filter_congr
+      intro μ hμ
+      have h1 : (τ ++ μ).take m = τ := by rw [← hlτ, List.take_left]
+      have h2 : (τ ++ μ).drop m = μ := by rw [← hlτ, List.drop_left]
+      rw [h1, h2, linComb_range f (P + 1) μ (tuples_length S (P + 1) μ hμ)]
+      rfl
+    rw [hc2]
+    have hlen : ((List.range (P + 1)).map f).length = P + 1 := by simp
+    have hlin := lin_zero_count S hS ((List.range (P + 1)).map f)
+      ⟨f P, List.mem_map.mpr ⟨P, List.mem_range.mpr (Nat.lt_succ_self P), rfl⟩, by
+        show chainSlot m P C en port rec act e (cz.take 6) (cz.drop 6) τ P ≠ zero
+        unfold chainSlot
+        rw [ite_eq_right (Nat.lt_irrefl P)]
+        exact hne⟩
+    rw [hlen] at hlin
+    exact hlin
+  have hf : (tuples S (6 + C)).filter (fun _ => false) = [] :=
+    List.filter_eq_nil_iff.mpr (fun _ _ h => Bool.noConfusion h)
+  have h0 := count_compose S (6 + C) (m + (P + 1)) 0 (m + (P + 1)) (fun _ => false)
+    (fun z => decide (chainDefect m P C en port rec act e ((z.take (6 + C)).take 6)
+      ((z.take (6 + C)).drop 6) ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m) = zero))
+    (by rw [hf]; simp) (fun cz hcz _ => key cz hcz)
+  rwa [Nat.zero_add] at h0
+
+/-- **Completeness.** If every enabled port holds the next record and every active lane past the
+first follows a lane whose enables sum to one, the chain defect is zero at every coin. -/
+theorem chain_link_complete (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (rec : Nat → List Nat) (act e : Nat → R)
+    (hok : ∀ s u, s < P → u < 2 ^ m → en s u ≠ zero → port s u = nextRec m C rec (u + 1))
+    (hchain : ∀ u, u + 1 < 2 ^ m → act (u + 1) ≠ zero → e u = one)
+    (τb γ τ μ : List R) (hτ : τ.length = m) :
+    chainDefect m P C en port rec act e τb γ τ μ = zero := by
+  rw [chainDefect_eq m P C en port rec act e τb γ τ μ hτ,
+    shift_link_complete m P C en port rec hok τb γ τ μ hτ]
+  have hz : mle (chainTerm m act e) τ = zero := by
+    rw [mle_congr τ (w := fun _ => (zero : R)) ?_, mle_const]
+    intro u _
+    show mul (nextTab m act u) (sub one (e u)) = zero
+    unfold nextTab
+    by_cases h : u + 1 < 2 ^ m
+    · rw [ite_eq_left h]
+      by_cases ha : act (u + 1) = zero
+      · rw [ha, LawfulCommRing.zero_mul]
+      · rw [hchain u h ha, LawfulCommRing.sub_self, LawfulCommRing.mul_zero]
+    · rw [ite_eq_right h, LawfulCommRing.zero_mul]
+  rw [hz, LawfulCommRing.mul_zero, add_zero]
+
+end Chain
+
 /-! ## 3. The aligned link -/
 
 section Aligned
@@ -1284,8 +1429,44 @@ theorem tooth_shiftTab_point :
       = shiftW 3 ([2, 5] : List Int) [3, 4] false := by
   decide
 
+/-- **One chain of two lanes has zero chain defect at every coin**: both lanes active, lane 0's
+port enabled and holding lane 1's record (`tooth_chain_holds`' table). -/
+theorem tooth_one_chain_holds (τb γ τ μ : List Int) (hτ : τ.length = 1) :
+    chainDefect 1 1 1 chainEn chainPort chainRec (fun _ => 1) (chainEn 0) τb γ τ μ = zero := by
+  refine chain_link_complete 1 1 1 chainEn chainPort chainRec (fun _ => 1) (chainEn 0)
+    (fun s u hs hu hen => ?_) (fun u hu _ => ?_) τb γ τ μ hτ
+  · obtain rfl : s = 0 := by omega
+    have hu' : u = 0 ∨ u = 1 := by
+      have : (2 : Nat) ^ 1 = 2 := rfl
+      omega
+    rcases hu' with rfl | rfl
+    · decide
+    · exact absurd rfl hen
+  · obtain rfl : u = 0 := by
+      have : (2 : Nat) ^ 1 = 2 := rfl
+      omega
+    decide
+
+/-- Two active lanes and no port enabled: two chains of one lane each. -/
+def twoEn : Nat → Nat → Int := fun _ _ => 0
+
+/-- The link without the chain term accepts the two chains: no port is enabled, so the shift
+defect is zero at every coin. -/
+theorem tooth_second_chain_passes_the_link (τb γ τ μ : List Int) (hτ : τ.length = 1) :
+    shiftDefect 1 1 1 twoEn chainPort chainRec τb γ τ μ = zero :=
+  shift_link_complete 1 1 1 twoEn chainPort chainRec (fun _ _ _ _ hen => absurd rfl hen) τb γ τ μ hτ
+
+/-- **The second chain has a nonzero chain defect** at `τ = 0` (lane 0, whose next lane is active
+and which calls nothing) with the chain weight `1`. -/
+theorem tooth_second_chain_breaks :
+    chainDefect 1 1 1 twoEn chainPort chainRec (fun _ => 1) (twoEn 0) [0, 0, 0, 0, 0, 0] [1] [0] [1, 1]
+      ≠ (zero : Int) := by
+  decide
+
 end Teeth
 
+#assert_std_axioms chainDefect_eq chain_link_rejects chain_link_complete tooth_one_chain_holds
+  tooth_second_chain_passes_the_link tooth_second_chain_breaks
 #assert_std_axioms shift_link_rejects shift_link_rejects_next shift_link_rejects_last
   shift_link_complete static_link_rejects row_link_rejects cross_shift_link_rejects static_link_complete
   staticDefect_cube static_check_sound

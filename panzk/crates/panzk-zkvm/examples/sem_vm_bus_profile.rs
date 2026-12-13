@@ -84,7 +84,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
         exec.hash_ops.len()
     );
 
-    for r in &prog.regions {
+    for r in prog.regions() {
         println!(
             "  region {:<16} lane {:>4} words ({} used), {} rows (padded {}): {} exec ports, {} arena ports, {} hash ports",
             r.name,
