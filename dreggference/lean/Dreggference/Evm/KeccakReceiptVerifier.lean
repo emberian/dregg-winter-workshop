@@ -1,12 +1,13 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.Dsl
+import Dreggference.Evm.Elab
 
 /-!
 # Single-Source Pure-Keccak Post-Quantum Receipt Verifier (`Dreggference.Evm.KeccakReceiptVerifier`)
 
-Authors `KeccakReceiptVerifier` single-source in Lean 4 structured `EvmDsl` (zero `.sol`, zero `solc`),
-verifying domain-separated Keccak-256 Merkle inclusion of `(vkDigest, statementsRoot)` into a
-registrar-admitted batch root (`DRGFI/PQVERF02/{LEAF,NODE}/v1`).
+Authors `KeccakReceiptVerifier` single-source in the Lean 4 structured `Elab` / `EvmDsl` frontend
+(zero `.sol`, zero `solc`, zero raw scratch-slot numbering), verifying domain-separated Keccak-256
+Merkle inclusion of `(vkDigest, statementsRoot)` into a registrar-admitted batch root
+(`DRGFI/PQVERF02/{LEAF,NODE}/v1`).
 
 ## Storage Layout
 - Slot `0`: `initialized` (`0` = uninitialized, `1` = initialized once via `initialize(address)`)
@@ -18,7 +19,7 @@ namespace Dreggference.Evm
 
 set_option autoImplicit false
 
-open EvmDsl
+open EvmDsl Elab
 
 def receiptLeafDomainWord : Word :=
   keccak256Word (asciiBytes "DRGFI/PQVERF02/LEAF/v1")
@@ -30,105 +31,103 @@ private def krvSlotInit : Nat := 0
 private def krvSlotRegistrar : Nat := 1
 private def krvMapBatchRoots : Nat := 2
 
-private def krvRequireNonPayable : EvmStmt :=
-  require (eIsZero eCallvalue) "TransferFailed()"
-
-private def krvInitialize : EvmStmt :=
-  seqList [
-    krvRequireNonPayable,
-    requireCalldataMin 36,
-    require (eIsZero (eSload (pushNat krvSlotInit))) "InvalidConfig()",
-    decodeAbiUintToVar 160 (pushNat 4) 1,
-    require (eNe (getVar 1) (pushNat 0)) "InvalidConfig()",
-    sstore (pushNat krvSlotInit) (pushNat 1),
-    sstore (pushNat krvSlotRegistrar) (getVar 1),
-    stopOk
+def krvReceiptLeafM (vk stmts : EvmExprM) : EvmExprM :=
+  keccak_pack[
+    b32: (pushWord receiptLeafDomainWord),
+    b32: vk,
+    b32: stmts
   ]
 
-private def krvRegisterBatchRoot : EvmStmt :=
-  seqList [
-    krvRequireNonPayable,
-    requireCalldataMin 36,
-    require (eEq (eSload (pushNat krvSlotInit)) (pushNat 1)) "InvalidConfig()",
-    require (eEq eCaller (eSload (pushNat krvSlotRegistrar))) "UnauthorizedRegistrar()",
-    setVar 1 (eCalldataLoad (pushNat 4)),
-    require (eNe (getVar 1) (pushNat 0)) "ZeroBatchRoot()",
-    sstoreMap (getVar 1) krvMapBatchRoots (pushNat 1),
-    emitEvent "BatchRootRegistered(bytes32)" [getVar 1] [],
-    stopOk
+def krvReceiptNodeM (left right : EvmExprM) : EvmExprM :=
+  keccak_pack[
+    b32: (pushWord receiptNodeDomainWord),
+    b32: left,
+    b32: right
   ]
 
-private def krvReceiptLeafExpr (vk stmts : EvmStmt) : EvmStmt :=
-  eKeccakPacked [
-    .b32 (pushWord receiptLeafDomainWord),
-    .b32 vk,
-    .b32 stmts
-  ]
+def krvReceiptLeafExpr (vk stmts : EvmStmt) : EvmStmt :=
+  evm_expr { krvReceiptLeafM vk stmts }
 
-private def krvReceiptNodeExpr (left right : EvmStmt) : EvmStmt :=
-  eKeccakPacked [
-    .b32 (pushWord receiptNodeDomainWord),
-    .b32 left,
-    .b32 right
-  ]
+def krvReceiptNodeExpr (left right : EvmStmt) : EvmStmt :=
+  evm_expr { krvReceiptNodeM left right }
 
-private def krvVerifyReceipt : EvmStmt :=
-  seqList [
-    krvRequireNonPayable,
-    requireCalldataMin 132,
-    setVar 1 (eCalldataLoad (pushNat 4)),   -- vkDigest
-    setVar 2 (eCalldataLoad (pushNat 36)),  -- statementsRoot
-    setVar 3 (eCalldataLoad (pushNat 68)),  -- proofRelOff (from byte 4)
-    require
-      (eAnd (eGe (getVar 3) (pushNat 96))
-        (eAnd (eLe (getVar 3) (pushNat 0x100000))
-          (eLe (eAdd (pushNat 36) (getVar 3)) eCalldataSize)))
-      "InvalidTerms()",
-    setVar 4 (eAdd (pushNat 4) (getVar 3)),   -- proofLenOff
-    setVar 5 (eCalldataLoad (getVar 4)),       -- proofLen
-    setVar 6 (eAdd (getVar 4) (pushNat 32)),  -- proofBase
-    require
-      (eAnd (eLe (getVar 5) (pushNat 0x100000))
-        (eLe (eAdd (getVar 6) (getVar 5)) eCalldataSize))
-      "InvalidTerms()",
-    ifThenElse
-      (eOr (eIsZero (getVar 1))
-        (eOr (eIsZero (getVar 2))
-          (eLt (getVar 5) (pushNat 96))))
-      (returnWords [pushNat 0])
-      (seqList [
-        setVar 7 (eCalldataLoad (getVar 6)),                       -- batchRoot
-        setVar 8 (eCalldataLoad (eAdd (getVar 6) (pushNat 32))),   -- leafIndex
-        setVar 9 (eCalldataLoad (eAdd (getVar 6) (pushNat 64))),   -- sibRelOff
-        require
-          (eAnd (eGe (getVar 9) (pushNat 96))
-            (eLe (eAdd (getVar 9) (pushNat 32)) (getVar 5)))
-          "InvalidTerms()",
-        setVar 10 (eCalldataLoad (eAdd (getVar 6) (getVar 9))),    -- sibLen
-        require
-          (eAnd (eLe (getVar 10) (pushNat 256))
-            (eLe (eAdd (eAdd (getVar 9) (pushNat 32)) (eMul (pushNat 32) (getVar 10))) (getVar 5)))
-          "InvalidTerms()",
-        ifThenElse
-          (eIsZero (eSloadMap (getVar 7) krvMapBatchRoots))
-          (returnWords [pushNat 0])
-          (seqList [
-            setVar 11 (krvReceiptLeafExpr (getVar 1) (getVar 2)),
-            setVar 12 (eAdd (eAdd (getVar 6) (getVar 9)) (pushNat 32)),
-            setVar 13 (pushNat 0),
-            whileDo (eLt (getVar 13) (getVar 10)) (seqList [
-              setVar 14 (eCalldataLoad (getVar 12)),
-              ifThenElse (eIsZero (eAnd (getVar 8) (pushNat 1)))
-                (setVar 11 (krvReceiptNodeExpr (getVar 11) (getVar 14)))
-                (setVar 11 (krvReceiptNodeExpr (getVar 14) (getVar 11))),
-              setVar 8 (eShr (getVar 8) (pushNat 1)),
-              setVar 12 (eAdd (getVar 12) (pushNat 32)),
-              setVar 13 (eAdd (getVar 13) (pushNat 1))
-            ]),
-            returnWords [eEq (getVar 11) (getVar 7)]
-          ])
-      ])
-  ]
+evm_fn krvInitialize := {
+  require_non_payable! "TransferFailed()";
+  require_calldata_min! 36;
+  require! eIsZero (eSload (pushNat krvSlotInit)) else revert "InvalidConfig()";
+  let_abi_u160 registrar @ 4;
+  require! eNe registrar (pushNat 0) else revert "InvalidConfig()";
+  sstore[pushNat krvSlotInit] := pushNat 1;
+  sstore[pushNat krvSlotRegistrar] := registrar;
+  stop!;
+}
+
+evm_fn krvRegisterBatchRoot := {
+  require_non_payable! "TransferFailed()";
+  require_calldata_min! 36;
+  require! eEq (eSload (pushNat krvSlotInit)) (pushNat 1) else revert "InvalidConfig()";
+  require! eEq eCaller (eSload (pushNat krvSlotRegistrar)) else revert "UnauthorizedRegistrar()";
+  let_var batchRoot := cd[pushNat 4];
+  require! eNe batchRoot (pushNat 0) else revert "ZeroBatchRoot()";
+  sstore_map[krvMapBatchRoots, batchRoot] := pushNat 1;
+  emit_event! "BatchRootRegistered(bytes32)" [batchRoot] [];
+  stop!;
+}
+
+evm_fn krvVerifyReceipt := {
+  require_non_payable! "TransferFailed()";
+  require_calldata_min! 132;
+  let_var vkDigest       := cd[pushNat 4];
+  let_var statementsRoot := cd[pushNat 36];
+  let_var proofRelOff    := cd[pushNat 68];
+  require!
+    (eAnd (eGe proofRelOff (pushNat 96))
+      (eAnd (eLe proofRelOff (pushNat 0x100000))
+        (eLe (eAdd (pushNat 36) proofRelOff) eCalldataSize)))
+    else revert "InvalidTerms()";
+  let_var proofLenOff := eAdd (pushNat 4) proofRelOff;
+  let_var proofLen    := cd[proofLenOff];
+  let_var proofBase   := eAdd proofLenOff (pushNat 32);
+  require!
+    (eAnd (eLe proofLen (pushNat 0x100000))
+      (eLe (eAdd proofBase proofLen) eCalldataSize))
+    else revert "InvalidTerms()";
+  if! (eOr (eIsZero vkDigest) (eOr (eIsZero statementsRoot) (eLt proofLen (pushNat 96)))) => {
+    return_words! [pushNat 0];
+  } else {
+    let_var batchRoot := cd[proofBase];
+    let_var leafIndex := cd[eAdd proofBase (pushNat 32)];
+    let_var sibRelOff := cd[eAdd proofBase (pushNat 64)];
+    require!
+      (eAnd (eGe sibRelOff (pushNat 96))
+        (eLe (eAdd sibRelOff (pushNat 32)) proofLen))
+      else revert "InvalidTerms()";
+    let_var sibLen := cd[eAdd proofBase sibRelOff];
+    require!
+      (eAnd (eLe sibLen (pushNat 256))
+        (eLe (eAdd (eAdd sibRelOff (pushNat 32)) (eMul (pushNat 32) sibLen)) proofLen))
+      else revert "InvalidTerms()";
+    if! eIsZero (eSloadMap batchRoot krvMapBatchRoots) => {
+      return_words! [pushNat 0];
+    } else {
+      let_var curHash := krvReceiptLeafM vkDigest statementsRoot;
+      let_var cursor  := eAdd (eAdd proofBase sibRelOff) (pushNat 32);
+      let_var idx     := pushNat 0;
+      while! eLt idx sibLen => {
+        let_var sib := cd[cursor];
+        if! eIsZero (eAnd leafIndex (pushNat 1)) => {
+          curHash := krvReceiptNodeM curHash sib;
+        } else {
+          curHash := krvReceiptNodeM sib curHash;
+        }
+        leafIndex := eShr leafIndex (pushNat 1);
+        cursor    := eAdd cursor (pushNat 32);
+        idx       := eAdd idx (pushNat 1);
+      }
+      return_words! [eEq curHash batchRoot];
+    }
+  }
+}
 
 /-- Single-source structured EVM program for `KeccakReceiptVerifier`. -/
 def keccakReceiptVerifierProg : EvmProg := {
@@ -136,33 +135,33 @@ def keccakReceiptVerifierProg : EvmProg := {
   main := selectorDispatch [
     ("verifyReceipt(bytes32,bytes32,bytes)", krvVerifyReceipt),
     ("registerBatchRoot(bytes32)", krvRegisterBatchRoot),
-    ("registeredBatchRoots(bytes32)", seqList [
-      krvRequireNonPayable,
-      requireCalldataMin 36,
-      returnWords [eSloadMap (eCalldataLoad (pushNat 4)) krvMapBatchRoots]
-    ]),
-    ("receiptLeaf(bytes32,bytes32)", seqList [
-      krvRequireNonPayable,
-      requireCalldataMin 68,
-      returnWords [krvReceiptLeafExpr (eCalldataLoad (pushNat 4)) (eCalldataLoad (pushNat 36))]
-    ]),
-    ("receiptNode(bytes32,bytes32)", seqList [
-      krvRequireNonPayable,
-      requireCalldataMin 68,
-      returnWords [krvReceiptNodeExpr (eCalldataLoad (pushNat 4)) (eCalldataLoad (pushNat 36))]
-    ]),
-    ("registrar()", seqList [
-      krvRequireNonPayable,
-      returnWords [eSload (pushNat krvSlotRegistrar)]
-    ]),
-    ("RECEIPT_LEAF_DOMAIN()", seqList [
-      krvRequireNonPayable,
-      returnWords [pushWord receiptLeafDomainWord]
-    ]),
-    ("RECEIPT_NODE_DOMAIN()", seqList [
-      krvRequireNonPayable,
-      returnWords [pushWord receiptNodeDomainWord]
-    ]),
+    ("registeredBatchRoots(bytes32)", evm_block {
+      require_non_payable! "TransferFailed()";
+      require_calldata_min! 36;
+      return_words! [sload_map[krvMapBatchRoots, cd[pushNat 4]]];
+    }),
+    ("receiptLeaf(bytes32,bytes32)", evm_block {
+      require_non_payable! "TransferFailed()";
+      require_calldata_min! 68;
+      return_words! [krvReceiptLeafM cd[pushNat 4] cd[pushNat 36]];
+    }),
+    ("receiptNode(bytes32,bytes32)", evm_block {
+      require_non_payable! "TransferFailed()";
+      require_calldata_min! 68;
+      return_words! [krvReceiptNodeM cd[pushNat 4] cd[pushNat 36]];
+    }),
+    ("registrar()", evm_block {
+      require_non_payable! "TransferFailed()";
+      return_words! [sload[pushNat krvSlotRegistrar]];
+    }),
+    ("RECEIPT_LEAF_DOMAIN()", evm_block {
+      require_non_payable! "TransferFailed()";
+      return_words! [pushWord receiptLeafDomainWord];
+    }),
+    ("RECEIPT_NODE_DOMAIN()", evm_block {
+      require_non_payable! "TransferFailed()";
+      return_words! [pushWord receiptNodeDomainWord];
+    }),
     ("initialize(address)", krvInitialize)
   ] (revertErr "InvalidConfig()")
 }

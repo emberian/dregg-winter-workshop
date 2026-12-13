@@ -9,8 +9,8 @@ for every single-source DreggFi EVM contract (`dreggFiArtifacts`, enumerated in 
 `<outDir>/<name>.bin` (default `../evm/artifacts`). Foundry loads exactly these bytes via
 `vm.readFileBinary` + `vm.etch`; no Solidity compiler produces any deployed DreggFi byte.
 
-Each `.bin` is the `code` for which `VaultRefine` proves
-`evmExecFrame code env w gas = EvmProg.eval prog env w gas`.
+Each `.bin` is the `code` for which `VaultRefine` proves `emberian/jaune` refinement:
+`(Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) = (EvmProg.eval prog f.message.context s >>= Jaune.settle f)`.
 -/
 
 open Dreggference.Evm

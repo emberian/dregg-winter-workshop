@@ -1,36 +1,102 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.SemanticsMetatheory
+import Jaune
 
 /-!
-# Structured Computed-Jump-Free EVM IR, Verified Bytecode Compiler & Typed `EvmDsl`
+# Structured Computed-Jump-Free EVM IR, `Jaune`-Backed Exact-Gas Semantics & Verified Compiler
 
-Synthesizes `Blanc`'s computed-jump-free structured bytecode compilation discipline with typed
-canonical ABI decoding (`padOk` high/low dirty-bit `REVERT` guards) and big-endian scratch-memory
-packed `KECCAK256` builders:
+Replaces our earlier subset EVM semantics with `emberian/jaune` (Lean `v4.37.0-rc2`, zero-Mathlib,
+100% EEST `v21.0.2` verified across `[Byzantium, BPO2]` including Cancun EIP-1153 `TLOAD`/`TSTORE`,
+Prague, Osaka, and Amsterdam, with FIPS-202-proved `Jaune.Bytes.keccak`):
 
-1. **Structured EVM IR (`PrimOp`, `HaltOp`, `EvmStmt`, `EvmFn`, `EvmProg`):**
-   - `seq`, `ifNz`, `whileNz`, `callFn`, `halt`, `prim`.
-   - User code has **zero raw `JUMP` / `JUMPI` / `PC` instructions**; `EvmProg.compile` owns all
-     2-byte `PUSH2` jump targets, `JUMPDEST` (`0x5b`) placements, static stack-underflow freedom
-     (`checkStmtStack`), non-recursive subroutine DAG validation, EIP-170 `≤ 24,576 B` code-size
-     enforcement, and `validJumpDests` alignment.
-2. **Position-Independent Exact-Gas Evaluator (`EvmProg.eval`):**
-   - Charges the exact Cancun gas of compiler-emitted `ISZERO`/`PUSH2`/`JUMPI`/`JUMP`/`JUMPDEST`
-     glue so `CompileSound.evmCompile_sound` holds with **exact equality `=`** on `FrameResult`
-     (including remaining gas, memory, logs, returndata, persistent `storage`, and EIP-1153
-     transient `tstorage`).
-3. **Typed Combinator Layer (`EvmExpr`, canonical ABI readers, `keccakPacked`):**
-   - Automatically emits canonical upper/lower zero-bit checks on `address`, `uint128`, `uint64`,
-     `uint48`, `uint32`, `uint24`, `uint16`, `uint8`, `bytes24`, and `bytes16`.
+1. **Pure-Keccak & Word Utilities (`Word`, `keccak256Word`, `abiSelector32`, `abiEventTopic`):**
+   - Backed directly by `Jaune.Bytes.keccak` (proved equal to NIST FIPS-202 `KECCAK[512](M, 256)`
+     in `Jaune.KeccakSpec.Bytes.keccak_eq_fips`).
+2. **Structured Computed-Jump-Free EVM IR (`PrimOp`, `HaltOp`, `EvmStmt`, `EvmFn`, `EvmProg`):**
+   - Zero raw `JUMP` / `JUMPI` / `PC` in user code; `EvmProg.compile` owns all 16-bit `PUSH2` jump
+     targets, `JUMPDEST` (`0x5b`) placements, static stack-underflow freedom (`checkStmtStack`),
+     non-recursive subroutine DAG validation, and EIP-170 `≤ 24,576 B` code-size enforcement.
+3. **`Jaune`-Backed Exact-Gas Operational Evaluator (`EvmProg.eval`):**
+   - Evaluates `EvmStmt` directly over `Jaune.CallContext` and `Jaune.Frame.State`, invoking
+     `Jaune.NextOp.step`, `Jaune.HaltOp.step`, `Jaune.enter`, `Jaune.Frame.run`, `Jaune.settle`,
+     and `Jaune.resumeCaller` directly (zero bespoke opcode semantics).
+4. **High-Level Combinator Layer (`EvmDsl`):**
+   - Canonical ABI decoders, domain-separated `keccak256` packers (`eKeccakPackedAt`), EIP-1153
+     `TLOAD`/`TSTORE`, `SSTORE`/`SLOAD`, `LOG1..4`, custom-error `REVERT`, and selector dispatch.
 -/
 
 namespace Dreggference.Evm
 
 set_option autoImplicit false
 
-/-! ## 1. Structured Computed-Jump-Free EVM IR -/
+/-! ## 1. Words, Byte Codecs & `Jaune` FIPS-202 Keccak-256 -/
 
-/-- Check whether `op : UInt8` is a valid PC-free, jump-free single-byte `execCoreOpcode` byte
+abbrev Word := BitVec 256
+abbrev Addr := BitVec 160
+
+/-- EIP-170 maximum deployed runtime bytecode size (`24,576` bytes). -/
+def maxCodeSize : Nat := 24576
+
+/-- EVM maximum operand stack depth (`1024`). -/
+def maxStackDepth : Nat := 1024
+
+/-- Convert a `BitVec 256` word into a `Jaune.U256` (`Jaune.WordRepresentation.decode`). -/
+def wordToU256 (w : Word) : Jaune.U256 := Jaune.WordRepresentation.decode w
+
+/-- Convert a `Jaune.U256` into a `BitVec 256` word (`Jaune.WordRepresentation.encode`). -/
+def u256ToWord (u : Jaune.U256) : Word := Jaune.WordRepresentation.encode u
+
+/-- Pure-Lean Ethereum Keccak-256 bytes, backed by `Jaune.Bytes.keccak` (FIPS-202 verified). -/
+def keccak256Bytes (msg : List UInt8) : List UInt8 :=
+  (Jaune.Bytes.keccak msg).toBytes
+
+/-- Pure-Lean Ethereum Keccak-256 as a 256-bit big-endian word (`Jaune.Bytes.keccak`). -/
+def keccak256Word (msg : List UInt8) : Word :=
+  u256ToWord (Jaune.Bytes.keccak msg)
+
+/-- Direct re-export of `Jaune`'s NIST FIPS-202 equivalence theorem for `Bytes.keccak`. -/
+theorem keccak256_eq_fips (msg : List UInt8) :
+    Jaune.Bytes.keccak msg = Jaune.Keccak.FIPS.keccak256 msg :=
+  Jaune.Bytes.keccak_eq_fips msg
+
+/-- Convert an ASCII / UTF-8 string into raw bytes. -/
+def asciiBytes (s : String) : List UInt8 :=
+  s.toUTF8.data.toList
+
+/-- Big-endian byte list to `Nat`. -/
+def bytesToNatBE (bs : List UInt8) : Nat :=
+  bs.foldl (fun acc b => acc * 256 + b.toNat) 0
+
+/-- Big-endian byte list to 256-bit word. -/
+def bytesToWordBE (bs : List UInt8) : Word :=
+  BitVec.ofNat 256 (bytesToNatBE bs)
+
+/-- Encode `n` into exactly `width` big-endian bytes (truncating modulo `256^width`). -/
+def natToBytesBE (width n : Nat) : List UInt8 :=
+  let rec go : Nat → Nat → List UInt8 → List UInt8
+    | 0, _, acc => acc
+    | k + 1, v, acc => go k (v / 256) (UInt8.ofNat (v % 256) :: acc)
+  go width n []
+
+/-- Encode a 256-bit word into 32 big-endian bytes. -/
+def wordToBytesBE (w : Word) : List UInt8 :=
+  natToBytesBE 32 w.toNat
+
+/-- 4-byte Solidity ABI function/error selector `uint32(bytes4(keccak256(sig)))`. -/
+def abiSelector32 (sig : String) : UInt32 :=
+  let h := keccak256Bytes (asciiBytes sig)
+  UInt32.ofNat (bytesToNatBE (h.take 4))
+
+/-- Left-aligned 256-bit word with the 4-byte ABI selector in the top 32 bits (`sel << 224`). -/
+def abiSelectorLeftWord (sig : String) : Word :=
+  BitVec.ofNat 256 ((abiSelector32 sig).toNat <<< 224)
+
+/-- Full 32-byte Solidity ABI event topic `keccak256(sig)`. -/
+def abiEventTopic (sig : String) : Word :=
+  keccak256Word (asciiBytes sig)
+
+/-! ## 2. Structured Computed-Jump-Free EVM IR -/
+
+/-- Check whether `op : UInt8` is a valid PC-free, jump-free single-byte `NextOp` byte
     and return its `(pops, pushes, minDupOrSwapDepth)` static stack effect. -/
 def coreOpStackSpec (op : UInt8) : Option (Nat × Nat × Nat) :=
   if 0x80 ≤ op && op ≤ 0x8f then
@@ -44,6 +110,8 @@ def coreOpStackSpec (op : UInt8) : Option (Nat × Nat × Nat) :=
     some (2 + n, 0, 2 + n)
   else
     match op.toNat with
+    -- Ternary -> 1 (ADDMOD, MULMOD)
+    | 0x08 | 0x09 => some (3, 1, 3)
     -- Binary -> 1
     | 0x01 | 0x02 | 0x03 | 0x04 | 0x06
     | 0x10 | 0x11 | 0x12 | 0x13 | 0x14
@@ -107,7 +175,24 @@ structure EvmProg where
   main : EvmStmt
   deriving Repr
 
-/-! ## 2. Static Stack-Effect & Non-Recursive Call-DAG Verification -/
+/-! ## 3. Static Stack-Effect & Non-Recursive Call-DAG Verification -/
+
+def primOpToNextOp : PrimOp → Option Jaune.NextOp
+  | .coreOp op =>
+    if op == 0x5f then
+      some (.push [] (by decide))
+    else if isAllowedCoreOp op then
+      match Jaune.UInt8.toOpClass op with
+      | .plain => (Jaune.UInt8.toPlainOp op).map .plain
+      | .message => (Jaune.UInt8.toMessageOp op).map .message
+      | _ => none
+    else
+      none
+  | .pushBytes bs =>
+    if h : 1 ≤ bs.length ∧ bs.length ≤ 32 then
+      some (.push bs h.2)
+    else
+      none
 
 def primOpValid (p : PrimOp) : Bool :=
   match p with
@@ -150,13 +235,8 @@ def checkStmtStack (fnBound : Nat) : EvmStmt → Nat → Except String (Option N
       return none
   | .seq s1 s2, h => do
       match ← checkStmtStack fnBound s1 h with
-      | none =>
-        -- Even when `s1` always halts, verify `s2` is syntactically well-formed on dummy/unreachable
-        -- or require `s1` to be non-halting? Better: we only put `seq s1 s2` where `s1` falls through;
-        -- rejecting dead code after unconditional `halt` keeps every emitted byte statically typed!
-        .error "dead statement after unconditional halt"
-      | some hMid =>
-        checkStmtStack fnBound s2 hMid
+      | none => .error "dead statement after unconditional halt"
+      | some hMid => checkStmtStack fnBound s2 hMid
   | .ifNz thenS elseS, h =>
       if h < 1 then
         .error "ifNz requires condition on stack"
@@ -207,175 +287,247 @@ def checkProgValid (prog : EvmProg) : Except String (Option Nat) := do
   checkFnsAux prog.fns prog.fns.size
   checkStmtStack prog.fns.size prog.main 0
 
-/-! ## 3. Structured Exact-Gas Operational Evaluator (`EvmProg.eval`) -/
+/-! ## 4. Direct `Jaune`-Backed Exact-Gas Operational Evaluator (`EvmProg.eval`) -/
 
-/-- Outcome of evaluating a structured `EvmStmt` within a local stack frame. -/
+/-- Replace the operand stack in a `Jaune.Frame.State`. -/
+def setStateStack (s : Jaune.Frame.State) (stk : List Jaune.U256) : Jaune.Frame.State :=
+  s.withMachine { s.machine with stack := stk }
+
+/-- Append `hidden` placeholder words beneath the local stack so `Jaune`'s exact `1024`-slot
+    overflow checks see the physical stack depth including `[retPc] ++ callerStack`. -/
+def padHiddenStack (hidden : Nat) (s : Jaune.Frame.State) : Jaune.Frame.State :=
+  setStateStack s (s.machine.stack ++ List.replicate hidden 0)
+
+/-- Strip the trailing `hidden` placeholder words after a `Jaune` step finishes locally. -/
+def stripHiddenStack (hidden : Nat) (s : Jaune.Frame.State) : Jaune.Frame.State :=
+  setStateStack s (s.machine.stack.take (s.machine.stack.length - hidden))
+
+/-- Outcome of evaluating a structured `EvmStmt` directly over `Jaune.Frame.State`. -/
 inductive StmtResult where
-  | cont (world : WorldState) (core : CoreState)
-  | halt (res : FrameResult)
+  | cont (state : Jaune.Frame.State)
+  | halt (res : Except Jaune.Fault Jaune.Frame.Exit)
 
-def evalPrimOp (subExec : Option SubCallFn) (hiddenDepth : Nat) (p : PrimOp)
-    (env : CallEnv) (w : WorldState) (cs : CoreState) : StmtResult :=
-  let cap := maxStackDepth - hiddenDepth
-  match p with
-  | .coreOp op =>
-    if isAllowedCoreOp op then
-      match execCoreOpcode subExec cap op env w cs with
-      | none => .halt .trap
-      | some (w', cs') => .cont w' cs'
-    else
-      .halt .trap
-  | .pushBytes bs =>
-    if 1 ≤ bs.length && bs.length ≤ 32 then
-      match pushWordCap cap (bytesToWordBE bs) 3 cs with
-      | none => .halt .trap
-      | some cs' => .cont w cs'
-    else
-      .halt .trap
+/-- Execute a single `Jaune.NextOp` (including real multi-frame `CALL`/`STATICCALL` via
+    `Jaune.enter`, `Jaune.Frame.run`, `Jaune.settle`, and `Jaune.resumeCaller`). -/
+def runNextOpJaune (ctx : Jaune.CallContext) (s : Jaune.Frame.State) (n : Jaune.NextOp) :
+    StmtResult :=
+  match Jaune.NextOp.step ⟨0, ctx, s⟩ n with
+  | .exit e => .halt (.ok e)
+  | .next _ s' => .cont s'
+  | .spawn child pending _ =>
+    let res : Except Jaune.Fault Jaune.Frame.Result :=
+      match Jaune.enter child with
+      | .done result => result
+      | .run cr => Jaune.Frame.run cr >>= Jaune.settle child
+    match Jaune.resumeCaller ctx.block.rules child pending res with
+    | .error out => .halt out
+    | .ok s' => .cont s'
 
-def evalHaltOp (hop : HaltOp) (w : WorldState) (cs : CoreState) : FrameResult :=
+/-- Evaluate one `PrimOp` directly against `Jaune` at hidden stack depth `hidden`. -/
+def evalPrimOp (hidden : Nat) (p : PrimOp) (ctx : Jaune.CallContext) (s : Jaune.Frame.State) :
+    StmtResult :=
+  match primOpToNextOp p with
+  | none => .halt (.ok (.halted (.invalidOpcode .none) (padHiddenStack hidden s)))
+  | some n =>
+    match runNextOpJaune ctx (padHiddenStack hidden s) n with
+    | .halt out => .halt out
+    | .cont s' => .cont (stripHiddenStack hidden s')
+
+/-- Evaluate one terminal `HaltOp` directly against `Jaune.HaltOp.step`. -/
+def evalHaltOp (hidden : Nat) (hop : HaltOp) (ctx : Jaune.CallContext) (s : Jaune.Frame.State) :
+    Except Jaune.Fault Jaune.Frame.Exit :=
+  let sp := padHiddenStack hidden s
   match hop with
-  | .stop => .returnOut w ByteArray.empty cs.gas
-  | .invalid => .trap
-  | .returnOp =>
-    match cs.stack with
-    | offW :: szW :: _ =>
-      let off := offW.toNat
-      let sz  := szW.toNat
-      let (_, expGas) := expandMem1 cs.activeWords off sz
-      if expGas ≤ cs.gas then
-        let ret := ByteArray.mk (readSliceZeroPad cs.mem off sz).toArray
-        .returnOut w ret (cs.gas - expGas)
-      else .trap
-    | _ => .trap
-  | .revertOp =>
-    match cs.stack with
-    | offW :: szW :: _ =>
-      let off := offW.toNat
-      let sz  := szW.toNat
-      let (_, expGas) := expandMem1 cs.activeWords off sz
-      if expGas ≤ cs.gas then
-        let ret := ByteArray.mk (readSliceZeroPad cs.mem off sz).toArray
-        .revertOut ret (cs.gas - expGas)
-      else .trap
-    | _ => .trap
+  | .stop     => Jaune.HaltOp.step ctx sp .stop
+  | .returnOp => Jaune.HaltOp.step ctx sp .return_
+  | .revertOp => Jaune.HaltOp.step ctx sp .revert
+  | .invalid  => .ok (.halted (.invalidOpcode .none) sp)
 
-/-- Fuel-bounded structured loop evaluator (`whileNz`) parameterized by `evalCond` and `evalBody`. -/
-def evalWhileLoop (evalCond evalBody : WorldState → CoreState → StmtResult)
-    (hidden : Nat) : Nat → WorldState → CoreState → StmtResult
-  | 0, _, _ => .halt .trap
-  | fuel + 1, wCur, csCur =>
-    if csCur.gas < 1 then .halt .trap
-    else
-      let csEntry := { csCur with gas := csCur.gas - 1 }
-      match evalCond wCur csEntry with
+/-- Exact `Jaune` glue step for `ISZERO` (`0x15`). -/
+def stepGlueIszero (ctx : Jaune.CallContext) (s : Jaune.Frame.State) :
+    Except Jaune.Frame.Exit Jaune.Frame.State :=
+  match Jaune.PlainOp.stepCore 0 ctx s .iszero with
+  | .error (reason, s') => .error (.halted reason s')
+  | .ok s' => .ok s'
+
+/-- Exact `Jaune` glue step for 2-byte `PUSH2` (`0x61`, always enabled on every fork). -/
+def stepGluePush2 (s : Jaune.Frame.State) (w : Jaune.U256) :
+    Except Jaune.Frame.Exit Jaune.Frame.State :=
+  match s.chargeGas Jaune.Gas.veryLow with
+  | .error (reason, s') => .error (.halted reason s')
+  | .ok s1 =>
+    match s1.push w with
+    | .error (reason, s') => .error (.halted reason s')
+    | .ok s2 => .ok s2
+
+/-- Exact `Jaune` glue step for `JUMPDEST` (`0x5b`, always charges `Gas.jumpdest = 1`). -/
+def stepGlueJumpdest (s : Jaune.Frame.State) :
+    Except Jaune.Frame.Exit Jaune.Frame.State :=
+  match s.chargeGas Jaune.Gas.jumpdest with
+  | .error (reason, s') => .error (.halted reason s')
+  | .ok s' => .ok s'
+
+/-- Exact `Jaune` glue step for `JUMP` (`0x56`) to a statically verified `JUMPDEST`. -/
+def stepGlueJump (s : Jaune.Frame.State) :
+    Except Jaune.Frame.Exit Jaune.Frame.State :=
+  match s.pop with
+  | .error (reason, s') => .error (.halted reason s')
+  | .ok (_, s1) =>
+    match s1.chargeGas Jaune.Gas.mid with
+    | .error (reason, s') => .error (.halted reason s')
+    | .ok s2 => .ok s2
+
+/-- Exact `Jaune` glue step for `JUMPI` (`0x57`) to a statically verified `JUMPDEST`;
+    returns `(condWord, postState)` where `condWord = 0` falls through and `condWord ≠ 0` jumps. -/
+def stepGlueJumpi (s : Jaune.Frame.State) :
+    Except Jaune.Frame.Exit (Jaune.U256 × Jaune.Frame.State) :=
+  match s.pop with
+  | .error (reason, s') => .error (.halted reason s')
+  | .ok (_, s1) =>
+    match s1.pop with
+    | .error (reason, s') => .error (.halted reason s')
+    | .ok (cond, s2) =>
+      match s2.chargeGas Jaune.Gas.high with
+      | .error (reason, s') => .error (.halted reason s')
+      | .ok s3 => .ok (cond, s3)
+
+/-- Fuel-bounded structured `whileNz` loop evaluator directly over `Jaune.Frame.State`.
+    Each iteration executes `JUMPDEST` (1 gas), so `gasMeasure` strictly decreases each round. -/
+def evalWhileLoop (ctx : Jaune.CallContext)
+    (evalCond evalBody : Jaune.Frame.State → StmtResult)
+    (hidden : Nat) : Nat → Jaune.Frame.State → StmtResult
+  | 0, _ => .halt (.error (.internal (.invariant .none)))
+  | fuel + 1, sCur =>
+    match stepGlueJumpdest (padHiddenStack hidden sCur) with
+    | .error e => .halt (.ok e)
+    | .ok sJd =>
+      match evalCond (stripHiddenStack hidden sJd) with
       | .halt res => .halt res
-      | .cont wCond csCond =>
-        match csCond.stack with
-        | [] => .halt .trap
-        | cond :: rest =>
-          if csCond.gas < 16 || !(1 + rest.length + hidden < maxStackDepth) then
-            .halt .trap
-          else if cond == 0#256 then
-            if csCond.gas < 17 then .halt .trap
-            else .cont wCond { csCond with stack := rest, gas := csCond.gas - 17 }
-          else
-            let csBody := { csCond with stack := rest, gas := csCond.gas - 16 }
-            match evalBody wCond csBody with
-            | .halt res => .halt res
-            | .cont wAfter csAfter =>
-              if csAfter.gas < 11 || !(csAfter.stack.length + hidden < maxStackDepth) then
-                .halt .trap
+      | .cont sCond =>
+        match stepGlueIszero ctx (padHiddenStack hidden sCond) with
+        | .error e => .halt (.ok e)
+        | .ok sIz =>
+          match stepGluePush2 sIz 0 with
+          | .error e => .halt (.ok e)
+          | .ok sP2 =>
+            match stepGlueJumpi sP2 with
+            | .error e => .halt (.ok e)
+            | .ok (izCond, sJi) =>
+              if izCond = 0 then
+                -- `isZero cond = 0` ⇒ original `cond ≠ 0` ⇒ execute loop body and back-edge jump!
+                match evalBody (stripHiddenStack hidden sJi) with
+                | .halt res => .halt res
+                | .cont sAfter =>
+                  match stepGluePush2 (padHiddenStack hidden sAfter) 0 with
+                  | .error e => .halt (.ok e)
+                  | .ok sBackP2 =>
+                    match stepGlueJump sBackP2 with
+                    | .error e => .halt (.ok e)
+                    | .ok sBack =>
+                      evalWhileLoop ctx evalCond evalBody hidden fuel (stripHiddenStack hidden sBack)
               else
-                evalWhileLoop evalCond evalBody hidden fuel wAfter { csAfter with gas := csAfter.gas - 11 }
+                -- `isZero cond ≠ 0` ⇒ original `cond = 0` ⇒ jumped to exit `JUMPDEST`!
+                match stepGlueJumpdest sJi with
+                | .error e => .halt (.ok e)
+                | .ok sExit => .cont (stripHiddenStack hidden sExit)
 
-/-- Evaluate structured `EvmStmt` with subroutine call-DAG rank `fnRank` and `hiddenDepth` items
-    sitting below `cs.stack` on the physical EVM operand stack. -/
-def evalStmt (subExec : Option SubCallFn) (fns : Array EvmFn) (env : CallEnv) :
-    Nat → EvmStmt → Nat → WorldState → CoreState → StmtResult
-  | _, .skip, _, w, cs =>
-      .cont w cs
-  | _, .prim p, hidden, w, cs =>
-      evalPrimOp subExec hidden p env w cs
-  | _, .halt hop, _, w, cs =>
-      .halt (evalHaltOp hop w cs)
-  | rank, .seq s1 s2, hidden, w, cs =>
-      match evalStmt subExec fns env rank s1 hidden w cs with
-      | .halt res => .halt res
-      | .cont w1 cs1 => evalStmt subExec fns env rank s2 hidden w1 cs1
-  | rank, .ifNz thenS elseS, hidden, w, cs =>
-      match cs.stack with
-      | [] => .halt .trap
-      | cond :: rest =>
-        if cs.gas < 16 || !(1 + rest.length + hidden < maxStackDepth) then
-          .halt .trap
-        else if cond != 0#256 then
-          let csThen := { cs with stack := rest, gas := cs.gas - 16 }
-          match evalStmt subExec fns env rank thenS hidden w csThen with
-          | .halt res => .halt res
-          | .cont w1 cs1 =>
-            if cs1.gas < 12 || !(cs1.stack.length + hidden < maxStackDepth) then
-              .halt .trap
-            else
-              .cont w1 { cs1 with gas := cs1.gas - 12 }
-        else
-          if cs.gas < 17 then
-            .halt .trap
-          else
-            let csElse := { cs with stack := rest, gas := cs.gas - 17 }
-            match evalStmt subExec fns env rank elseS hidden w csElse with
+/-- Evaluate structured `EvmStmt` directly against `Jaune` with subroutine call-DAG rank `fnRank`
+    and `hidden` items sitting below `s.machine.stack` on the physical EVM operand stack. -/
+def evalStmt (fns : Array EvmFn) (ctx : Jaune.CallContext) :
+    Nat → EvmStmt → Nat → Jaune.Frame.State → StmtResult
+  | _, .skip, _, s => .cont s
+  | _, .prim p, hidden, s => evalPrimOp hidden p ctx s
+  | _, .halt hop, hidden, s => .halt (evalHaltOp hidden hop ctx s)
+  | rank, .seq s1 s2, hidden, s =>
+    match evalStmt fns ctx rank s1 hidden s with
+    | .halt res => .halt res
+    | .cont sMid => evalStmt fns ctx rank s2 hidden sMid
+  | rank, .ifNz thenS elseS, hidden, s =>
+    match stepGlueIszero ctx (padHiddenStack hidden s) with
+    | .error e => .halt (.ok e)
+    | .ok sIz =>
+      match stepGluePush2 sIz 0 with
+      | .error e => .halt (.ok e)
+      | .ok sP2 =>
+        match stepGlueJumpi sP2 with
+        | .error e => .halt (.ok e)
+        | .ok (izCond, sJi) =>
+          if izCond = 0 then
+            -- `isZero cond = 0` ⇒ original `cond ≠ 0` ⇒ THEN branch!
+            match evalStmt fns ctx rank thenS hidden (stripHiddenStack hidden sJi) with
             | .halt res => .halt res
-            | .cont w1 cs1 =>
-              if cs1.gas < 1 then .halt .trap
-              else .cont w1 { cs1 with gas := cs1.gas - 1 }
-  | rank, .whileNz condS bodyS, hidden, w, cs =>
-      evalWhileLoop
-        (evalStmt subExec fns env rank condS hidden)
-        (evalStmt subExec fns env rank bodyS hidden)
-        hidden (cs.gas + 1) w cs
-  | rank, .callFn idx, hidden, w, cs =>
-      match rank with
-      | 0 => .halt .trap
-      | r + 1 =>
-        if idx < r + 1 then
+            | .cont sThen =>
+              match stepGluePush2 (padHiddenStack hidden sThen) 0 with
+              | .error e => .halt (.ok e)
+              | .ok sJp2 =>
+                match stepGlueJump sJp2 with
+                | .error e => .halt (.ok e)
+                | .ok sJmp =>
+                  match stepGlueJumpdest sJmp with
+                  | .error e => .halt (.ok e)
+                  | .ok sJoin => .cont (stripHiddenStack hidden sJoin)
+          else
+            -- `isZero cond ≠ 0` ⇒ original `cond = 0` ⇒ ELSE branch!
+            match stepGlueJumpdest sJi with
+            | .error e => .halt (.ok e)
+            | .ok sElse0 =>
+              match evalStmt fns ctx rank elseS hidden (stripHiddenStack hidden sElse0) with
+              | .halt res => .halt res
+              | .cont sElse1 =>
+                match stepGlueJumpdest (padHiddenStack hidden sElse1) with
+                | .error e => .halt (.ok e)
+                | .ok sJoin => .cont (stripHiddenStack hidden sJoin)
+  | rank, .whileNz condS bodyS, hidden, s =>
+    evalWhileLoop ctx
+      (evalStmt fns ctx rank condS hidden)
+      (evalStmt fns ctx rank bodyS hidden)
+      hidden (s.machine.gasMeasure + 1) s
+  | rank, .callFn idx, hidden, s =>
+    match rank with
+    | 0 => .halt (.error (.internal (.invariant .none)))
+    | r + 1 =>
+      if idx < r + 1 then
         match fns[idx]? with
-        | none => .halt .trap
+        | none => .halt (.error (.internal (.invariant .none)))
         | some fn =>
-          -- PUSH2 retPc (3, +1 stack) + PUSH2 fnPc (3, +2 stack!) + JUMP (8) + fnPc JUMPDEST (1) = 15 gas
-          -- Physical stack reaches `cs.stack.length + hidden + 2` at `PUSH2 fnPc`!
-          if cs.gas < 15 || !(cs.stack.length + hidden + 1 < maxStackDepth) then
-            .halt .trap
-          else
-            let calleeHidden := hidden + 1 + cs.stack.length
-            let calleeCore : CoreState := { cs with stack := [], gas := cs.gas - 15 }
-            match evalStmt subExec fns env idx fn.body calleeHidden w calleeCore with
-            | .halt res => .halt res
-            | .cont wRet csRet =>
-              -- Callee `JUMP` (8) + caller `retPc JUMPDEST` (1) = 9 gas
-              if csRet.gas < 9 then
-                .halt .trap
-              else
-                .cont wRet { csRet with stack := cs.stack, gas := csRet.gas - 9 }
+          -- Prologue: PUSH2 retPc; PUSH2 fnPc; JUMP; (at fnPc) JUMPDEST
+          match stepGluePush2 (padHiddenStack hidden s) 0 with
+          | .error e => .halt (.ok e)
+          | .ok s1 =>
+            match stepGluePush2 s1 0 with
+            | .error e => .halt (.ok e)
+            | .ok s2 =>
+              match stepGlueJump s2 with
+              | .error e => .halt (.ok e)
+              | .ok s3 =>
+                match stepGlueJumpdest s3 with
+                | .error e => .halt (.ok e)
+                | .ok s4 =>
+                  let calleeHidden := hidden + 1 + s.machine.stack.length
+                  let calleeState := setStateStack s4 []
+                  match evalStmt fns ctx idx fn.body calleeHidden calleeState with
+                  | .halt res => .halt res
+                  | .cont sRet =>
+                    -- Epilogue: (at end of fn) JUMP (pops retPc); (at retPc) JUMPDEST
+                    match stepGlueJump (padHiddenStack calleeHidden sRet) with
+                    | .error e => .halt (.ok e)
+                    | .ok s5 =>
+                      match stepGlueJumpdest s5 with
+                      | .error e => .halt (.ok e)
+                      | .ok s6 =>
+                        .cont (setStateStack s6 s.machine.stack)
       else
-        .halt .trap
+        .halt (.error (.internal (.invariant .none)))
 
-/-- Evaluate `prog` at call-depth budget `depth`. On normal fallthrough of `prog.main`, executes
-    trailing `0x00` (`STOP`, 0 gas) returning empty returndata. -/
-def EvmProg.evalDepth (depth : Nat) (prog : EvmProg) (env : CallEnv) (w : WorldState) (gas : Nat) :
-    FrameResult :=
-  let subExec : Option SubCallFn :=
-    match depth with
-    | 0 => none
-    | d + 1 => some (evmExecFrameDepth d)
-  match evalStmt subExec prog.fns env prog.fns.size prog.main 0 w (MachineState.init gas).core with
+/-- Evaluate a complete `EvmProg` directly over `Jaune.CallContext` and `Jaune.Frame.State`.
+    On normal fallthrough of `prog.main`, executes the trailing `0x00` (`STOP`, 0 gas). -/
+def EvmProg.eval (prog : EvmProg) (ctx : Jaune.CallContext) (s : Jaune.Frame.State) :
+    Except Jaune.Fault Jaune.Frame.Exit :=
+  match evalStmt prog.fns ctx prog.fns.size prog.main 0 s with
   | .halt res => res
-  | .cont w' cs' => .returnOut w' ByteArray.empty cs'.gas
+  | .cont s' => Jaune.HaltOp.step ctx s' .stop
 
-/-- Evaluate `prog` at top-level EVM call-depth budget (`1024`). -/
-def EvmProg.eval (prog : EvmProg) (env : CallEnv) (w : WorldState) (gas : Nat) : FrameResult :=
-  EvmProg.evalDepth maxCallDepth prog env w gas
-
-/-! ## 4. Verified Bytecode Compiler (`EvmProg.compile`) -/
+/-! ## 5. Verified Bytecode Compiler (`EvmProg.compile`) -/
 
 /-- Encode a 16-bit jump target as a fixed-width 3-byte `PUSH2 hi lo` (`0x61 hi lo`). -/
 def encodePush2 (target : Nat) : List UInt8 :=
@@ -468,8 +620,7 @@ def EvmProg.compile (prog : EvmProg) : Except String ByteArray := do
     .ok (ByteArray.mk allBytes.toArray)
 
 /-- Wrap runtime bytecode in minimal standard EVM `CREATE` deployment initcode
-    (`PUSH2 len; DUP1; PUSH2 11; PUSH0; CODECOPY; PUSH0; RETURN ++ runtime`) so the same
-    verified runtime `.bin` can be deployed either via `CREATE` or `vm.etch`. -/
+    (`PUSH2 len; DUP1; PUSH2 11; PUSH0; CODECOPY; PUSH0; RETURN ++ runtime`). -/
 def wrapCreationBytecode (runtime : ByteArray) : Except String ByteArray :=
   if maxCodeSize < runtime.size then
     .error s!"runtime exceeds EIP-170 limit: {runtime.size}"
@@ -478,7 +629,7 @@ def wrapCreationBytecode (runtime : ByteArray) : Except String ByteArray :=
       encodePush2 runtime.size ++ [0x80] ++ encodePush2 11 ++ [0x5f, 0x39, 0x5f, 0xf3]
     .ok (ByteArray.mk (hdr ++ runtime.data.toList).toArray)
 
-/-! ## 5. Typed High-Level Combinator & Canonical ABI Layer (`EvmDsl`) -/
+/-! ## 6. Typed High-Level Combinator & Canonical ABI Layer (`EvmDsl`) -/
 
 namespace EvmDsl
 
@@ -504,9 +655,7 @@ def seqList : List EvmStmt → EvmStmt
   | [s] => s
   | s :: rest => .seq s (seqList rest)
 
-/-- Binary operator helper: evaluates `lhs` (+1), then `rhs` (+1), then `op` (Note: in EVM, top of
-    stack `s0` is the LAST pushed value, so to compute `lhs OP rhs` where `OP` evaluates `s0 OP s1`,
-    we evaluate `rhs` FIRST (`s1 := rhs`) and `lhs` SECOND (`s0 := lhs`)!). -/
+/-- Binary operator helper: evaluates `rhs` first (`s1`), then `lhs` (`s0`), then `op`. -/
 def binOp (op : UInt8) (lhs rhs : EvmStmt) : EvmStmt :=
   seqList [rhs, lhs, .prim (.coreOp op)]
 
@@ -518,6 +667,10 @@ def eMul (a b : EvmStmt) : EvmStmt := binOp 0x02 a b
 def eSub (a b : EvmStmt) : EvmStmt := binOp 0x03 a b
 def eDiv (a b : EvmStmt) : EvmStmt := binOp 0x04 a b
 def eMod (a b : EvmStmt) : EvmStmt := binOp 0x06 a b
+/-- Native 8-gas `ADDMOD(a, b, m) = (a + b) mod m` (`0x08`). -/
+def eAddMod (a b m : EvmStmt) : EvmStmt := seqList [m, b, a, .prim (.coreOp 0x08)]
+/-- Native 8-gas `MULMOD(a, b, m) = (a * b) mod m` (`0x09`). -/
+def eMulMod (a b m : EvmStmt) : EvmStmt := seqList [m, b, a, .prim (.coreOp 0x09)]
 def eLt  (a b : EvmStmt) : EvmStmt := binOp 0x10 a b
 def eGt  (a b : EvmStmt) : EvmStmt := binOp 0x11 a b
 def eEq  (a b : EvmStmt) : EvmStmt := binOp 0x14 a b
@@ -649,18 +802,15 @@ def returnWords (words : List EvmStmt) : EvmStmt :=
 
 def stopOk : EvmStmt := .halt .stop
 
-/-- Emit `LOG{1 + indexedTopics.length}` (`0..3` indexed parameters + `topic0 = keccak256(eventSig)`)
-    with `dataWords` ABI-encoded in scratch buffer `0x0c00`. -/
+/-- Emit `LOG{1 + indexedTopics.length}` with `dataWords` ABI-encoded in scratch buffer `0x0c00`. -/
 def emitEvent (eventSig : String) (indexedTopics : List EvmStmt) (dataWords : List EvmStmt) : EvmStmt :=
   let writes := (dataWords.zipIdx).map fun (w, i) => mstore (pushNat (0x0c00 + 32 * i)) w
   let allTopics := pushWord (abiEventTopic eventSig) :: indexedTopics
-  -- LOGn pops: s0 = off, s1 = sz, s2 = topic0, s3 = topic1, ...
-  -- So push topics in reverse order (last topic pushed first, topic0 pushed last before sz, off)!
   let pushTopicsRev := allTopics.reverse
   let logOpcode : UInt8 := UInt8.ofNat (0xa0 + allTopics.length)
   seqList (writes ++ pushTopicsRev ++ [pushNat (32 * dataWords.length), pushNat 0x0c00, .prim (.coreOp logOpcode)])
 
-/-! ### Canonical ABI Calldata Decoding (Dirty Padding Bit `REVERT` Guards!) -/
+/-! ### Canonical ABI Calldata Decoding (Dirty Padding Bit `REVERT` Guards) -/
 
 /-- Require `CALLDATASIZE >= minBytes`, reverting if calldata is truncated. -/
 def requireCalldataMin (minBytes : Nat) : EvmStmt :=
@@ -668,7 +818,7 @@ def requireCalldataMin (minBytes : Nat) : EvmStmt :=
 
 /-- Decode a right-aligned unsigned `bits`-bit ABI word (`bits ∈ {8,16,24,32,48,64,128,160}`) from
     calldata at `off` into variable `dstSlot`, immediately `REVERT`ing if any upper `(256 - bits)`
-    bits are dirty (`(val >>> bits) != 0`)! -/
+    bits are dirty (`(val >>> bits) != 0`). -/
 def decodeAbiUintToVar (bits : Nat) (off : EvmStmt) (dstSlot : Nat) : EvmStmt :=
   seqList [
     setVar dstSlot (eCalldataLoad off),
@@ -679,7 +829,7 @@ def decodeAbiBytes32ToVar (off : EvmStmt) (dstSlot : Nat) : EvmStmt :=
   setVar dstSlot (eCalldataLoad off)
 
 /-- Decode a left-aligned `bytesK` (`K ∈ {16, 24}`) ABI word from calldata at `off` into `dstSlot`,
-    immediately `REVERT`ing if any lower `(256 - 8*K)` padding bits are dirty! -/
+    immediately `REVERT`ing if any lower `(256 - 8*K)` padding bits are dirty. -/
 def decodeAbiFixedBytesToVar (byteLen : Nat) (off : EvmStmt) (dstSlot : Nat) : EvmStmt :=
   seqList [
     setVar dstSlot (eCalldataLoad off),
@@ -699,15 +849,29 @@ inductive PackedField where
   | u64   (e : EvmStmt)        -- 8B right-aligned `uint64` (`e <<< 192`)
   | u32   (e : EvmStmt)        -- 4B right-aligned `uint32` (`e <<< 224`)
 
-/-- Pack a list of `PackedField`s sequentially into scratch memory starting at `bufBase` (default
-    `0x0600`) and push their exact `KECCAK256` digest onto the operand stack! -/
+/-- Exact packed byte length of a `PackedField`. -/
+def PackedField.byteLen : PackedField → Nat
+  | .ascii tag => (asciiBytes tag).length
+  | .b32 _     => 32
+  | .b24 _     => 24
+  | .b16 _     => 16
+  | .addr _    => 20
+  | .u128 _    => 16
+  | .u64 _     => 8
+  | .u32 _     => 4
+
+/-- Exact total packed byte length of a list of `PackedField`s. -/
+def packedFieldsByteLen (fields : List PackedField) : Nat :=
+  fields.foldl (fun acc f => acc + f.byteLen) 0
+
+/-- Pack a list of `PackedField`s sequentially into scratch memory starting at `bufBase`
+    and push their exact `KECCAK256` digest onto the operand stack. -/
 def eKeccakPackedAt (bufBase : Nat) (fields : List PackedField) : EvmStmt :=
   let step (acc : List EvmStmt × Nat) (f : PackedField) : List EvmStmt × Nat :=
     let (stmts, curOff) := acc
     match f with
     | .ascii tag =>
       let bs := asciiBytes tag
-      -- Split ASCII tags of <= 32 bytes into one left-aligned 32-byte constant MSTORE!
       let padded := bs ++ List.replicate (32 - bs.length) 0
       let w := bytesToWordBE (padded.take 32)
       (stmts ++ [mstore (pushNat (bufBase + curOff)) (pushWord w)], curOff + bs.length)

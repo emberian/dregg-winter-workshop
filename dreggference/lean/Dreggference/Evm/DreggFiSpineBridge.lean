@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.DreggFiSpineBridgeFaults
+import Dreggference.Evm.Elab
 
 /-!
 # Single-Source `REVIEW_08`-Hardened `DreggFiSpineBridge` (`Dreggference.Evm.DreggFiSpineBridge`)
@@ -22,37 +23,39 @@ namespace Dreggference.Evm
 
 set_option autoImplicit false
 
-open EvmDsl
+open EvmDsl Elab
 
 /-- `initialize(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,address,uint64,uint128,uint128)`. -/
-def bridgeInitialize : EvmStmt :=
-  seqList [
-    bRequireNonPayable,
-    requireCalldataMin 324,
-    require (eIsZero (bSl bSlotInit)) "InvalidRules()",
-    decodeAbiUintToVar 160 (pushNat 196) 7,
-    decodeAbiUintToVar 64  (pushNat 228) 8,
-    decodeAbiUintToVar 128 (pushNat 260) 9,
-    decodeAbiUintToVar 128 (pushNat 292) 10,
-    whenDo (eAny [eIsZero (tipF 0), eIsZero (tipF 1), eIsZero (tipF 5), eIsZero (getVar 7),
-                  eIsZero (getVar 8), eIsZero (getVar 9), eIsZero (getVar 10)])
-      (revertErr "InvalidRules()"),
-    bSs bSlotInit (pushNat 1),
-    bSs bSlotSpineId (tipF 0),
-    bSs bSlotSpineScope (eKeccakPacked [.ascii "DRGPOOL5/SPINE/SCOPE/v1", .b32 (tipF 0), .b32 (tipF 1)]),
-    bSs bSlotProofVerifier (getVar 7),
-    bSs bSlotAdmittedVkRoot (tipF 5),
-    bSs bSlotChallengeWindow (getVar 8),
-    bSs bSlotMinAsserterBond (getVar 9),
-    bSs bSlotChallengerBond (getVar 10),
-    bSs bSlotFinalizedTipRoot (tipF 1),
-    bSs bSlotFinalizedOutboxRoot (tipF 2),
-    bSs bSlotFinalizedNftRoot (tipF 3),
-    bSs bSlotFinalizedAgentRoot (tipF 4),
-    bSs bSlotPendingStatus (pushNat 1),
-    whenDo (eNz (tipF 2)) (sstoreMap (tipF 2) bMapFinalizedOutboxRoots (pushNat 1)),
-    stopOk
-  ]
+evm_fn bridgeInitialize := {
+  require_non_payable! "TransferFailed()";
+  require_calldata_min! 324;
+  require! eIsZero (bSl bSlotInit) else revert "InvalidRules()";
+  let_abi_u160 proofVer  @ 196;
+  let_abi_u64  chWindow  @ 228;
+  let_abi_u128 minAsBond @ 260;
+  let_abi_u128 chBond    @ 292;
+  when! (eAny [eIsZero (tipF 0), eIsZero (tipF 1), eIsZero (tipF 5), eIsZero proofVer,
+               eIsZero chWindow, eIsZero minAsBond, eIsZero chBond]) => {
+    revert! "InvalidRules()";
+  }
+  sstore[pushNat bSlotInit]             := pushNat 1;
+  sstore[pushNat bSlotSpineId]          := tipF 0;
+  sstore[pushNat bSlotSpineScope]       := keccak_pack[ascii: "DRGPOOL5/SPINE/SCOPE/v1", b32: (tipF 0), b32: (tipF 1)];
+  sstore[pushNat bSlotProofVerifier]    := proofVer;
+  sstore[pushNat bSlotAdmittedVkRoot]   := tipF 5;
+  sstore[pushNat bSlotChallengeWindow]  := chWindow;
+  sstore[pushNat bSlotMinAsserterBond]  := minAsBond;
+  sstore[pushNat bSlotChallengerBond]   := chBond;
+  sstore[pushNat bSlotFinalizedTipRoot] := tipF 1;
+  sstore[pushNat bSlotFinalizedOutboxRoot] := tipF 2;
+  sstore[pushNat bSlotFinalizedNftRoot]    := tipF 3;
+  sstore[pushNat bSlotFinalizedAgentRoot]  := tipF 4;
+  sstore[pushNat bSlotPendingStatus]       := pushNat 1;
+  when! eNz (tipF 2) => {
+    sstore_map[bMapFinalizedOutboxRoots, tipF 2] := pushNat 1;
+  }
+  stop!;
+}
 
 /-- `assertSpineTip(SpineTipFields)` (payable bond). -/
 def bridgeAssertSpineTip : EvmStmt :=
@@ -60,6 +63,8 @@ def bridgeAssertSpineTip : EvmStmt :=
     bRequireInitialized,
     require (eEq (bSl bSlotPendingStatus) (pushNat 1)) "TipAlreadyPending()",
     requireCalldataMin 388,
+    -- Nomad confirmAt[0x00..00] regression defense: reject zero sentinel roots unconditionally.
+    require (eAll [eNz (tipF 2), eNz (tipF 3), eNz (tipF 4), eNz (tipF 8)]) "ZeroSentinel()",
     .callFn bFnIdxTipRoot,
     setVar 1 (getVar 47),
     require (eEq (tipF 0) (eAdd (bSl bSlotFinalizedHeight) (pushNat 1))) "InvalidTipHeight()",
@@ -261,6 +266,117 @@ def bridgeFinalizeSpineTip : EvmStmt :=
     stopOk
   ]
 
+/-- `depositDomainInflow(uint64 domainId)` (payable native-ETH inflow for `NATIVE_ASSET = 0`):
+    credits the external domain's pessimistic balance sheet (`domainNetDeposited[domainId][0]`,
+    `domainTotalInflows[domainId][0]`). -/
+def bridgeDepositDomainInflow : EvmStmt :=
+  seqList [
+    bRequireInitialized,
+    requireCalldataMin 36,
+    decodeAbiUintToVar 64 (pushNat 4) 1,
+    require (eAnd (eNz (getVar 1)) (eNz eCallvalue)) "InvalidTerms()",
+    setVar 2 (eMapSlot2 (getVar 1) (pushNat 0) bMapDomainNetDeposited),
+    setVar 3 (eAdd (eSload (getVar 2)) eCallvalue),
+    sstore (getVar 2) (getVar 3),
+    setVar 4 (eMapSlot2 (getVar 1) (pushNat 0) bMapDomainTotalInflows),
+    sstore (getVar 4) (eAdd (eSload (getVar 4)) eCallvalue),
+    emitEvent "DomainInflowRecorded(uint64,bytes32,uint128,uint128)"
+      [getVar 1, pushNat 0] [eCallvalue, getVar 3],
+    stopOk
+  ]
+
+/-- `settleSpineTipVerified(SpineTipFields,uint64,bytes32,uint8,bytes32[],bytes)`:
+    Upfront post-quantum validity settlement (`0` challenge window, `0` asserter bond, `0` watcher
+    censorship window):
+    1. Enforces non-zero sentinels (`tipRoot != 0`, `outboxRoot != 0`, `nftRoot != 0`,
+       `agentStateRoot != 0`, `validityVkDigest != 0`, `statementsRoot != 0`);
+    2. Verifies `validityVkDigest` against `admittedLaneVkRoot`;
+    3. Verifies the `PikkuFold` / `DagPcd` validity proof upfront via `STATICCALL` to
+       `proofVerifier.verifyReceipt(validityVkDigest, statementsRoot, validityProof)`;
+    4. Enforces pessimistic per-domain balance sheets (`payoutsTotal <= domainNetDeposited[sourceDomainId][0]`)
+       and treasury backing (`outboxLiability + payoutsTotal + heldChallengeBonds <= selfBalance`);
+    5. Immediately promotes finalized tip, outbox root, NFT root, agent state, and outbox liability! -/
+def bridgeSettleSpineTipVerified : EvmStmt :=
+  seqList [
+    bRequireInitialized,
+    bRequireNonPayable,
+    require (eEq (bSl bSlotPendingStatus) (pushNat 1)) "TipAlreadyPending()",
+    requireCalldataMin 548,
+    -- 1. Non-zero sentinel checks (Nomad Replica.sol confirmAt[0x00..00] regression defense!)
+    decodeAbiUintToVar 64 (pushNat 388) 2,               -- sourceDomainId
+    setVar 3 (eCalldataLoad (pushNat 420)),              -- validityVkDigest
+    decodeAbiUintToVar 8  (pushNat 452) 4,               -- vkIdx
+    require (eAll [eNz (tipF 2), eNz (tipF 3), eNz (tipF 4), eNz (tipF 8), eNz (getVar 3)])
+      "ZeroSentinel()",
+    .callFn bFnIdxTipRoot,
+    setVar 1 (getVar 47),
+    require (eEq (getVar 1) (tipF 2)) "InvalidTipRoot()",
+    require (eEq (tipF 0) (eAdd (bSl bSlotFinalizedHeight) (pushNat 1))) "InvalidTipHeight()",
+    require (eAnd (eEq (tipF 1) (bSl bSlotFinalizedTipRoot))
+      (eEq (tipF 7) (bSl bSlotFinalizedAgentRoot))) "InvalidPrevTipRoot()",
+    require (eNe (tipF 8) (tipF 7)) "InvalidTipRoot()",
+    require (eAnd (eNz (tipF 11)) (eLe (tipF 11) (pushNat bMaxBatchCount))) "InvalidBatchCount()",
+    require (eGe (tipF 10) (bSl bSlotFinalizedOutboxCount)) "InvalidTipRoot()",
+    -- Treasury backing check (C-2)
+    require
+      (eLe (eAdd (eAdd (bSl bSlotOutboxLiability) (tipF 9)) (bSl bSlotHeldChallengeBonds)) eSelfBalance)
+      "InsufficientLiability()",
+    -- 2. Pessimistic per-domain balance sheet check (blast-radius containment!)
+    whenDo (eNz (tipF 9)) (seqList [
+      require (eNz (getVar 2)) "DomainCapExceeded()",
+      setVar 8 (eMapSlot2 (getVar 2) (pushNat 0) bMapDomainNetDeposited),
+      require (eGe (eSload (getVar 8)) (tipF 9)) "DomainCapExceeded()"
+    ]),
+    -- 3. Verify `validityVkDigest` membership in `admittedLaneVkRoot` (mode 2)
+    setVar 5 (eCalldataLoad (pushNat 484)),              -- admittedVkProof rel offset (from byte 4)
+    setVar 20 (pushNat 4),
+    setVar 21 (eSub eCalldataSize (pushNat 4)),
+    setVar 9 (pushNat 1),
+    bMerkleInto 9 (eAdmittedVkLeaf (getVar 3)) (getVar 4) (getVar 5) 2 (bSl bSlotAdmittedVkRoot),
+    require (getVar 9) "InvalidValidityProof()",
+    -- 4. Decode `validityProof` bytes and verify upfront via `STATICCALL` to `proofVerifier`
+    setVar 6 (eCalldataLoad (pushNat 516)),              -- validityProof rel offset (from byte 4)
+    require (eAll [eGe (getVar 6) (pushNat 544), eLe (getVar 6) (pushNat 0x100000),
+                   eLe (eAdd (pushNat 36) (getVar 6)) eCalldataSize]) "InvalidValidityProof()",
+    setVar 10 (eCalldataLoad (eAdd (pushNat 4) (getVar 6))),   -- proofLen
+    setVar 11 (eAdd (pushNat 36) (getVar 6)),                  -- proofDataOff
+    require (eAnd (eLe (getVar 10) (pushNat 0x8000))
+      (eLe (eAdd (getVar 11) (getVar 10)) eCalldataSize)) "InvalidValidityProof()",
+    setVar 7 (eTipValidityStatementsRoot (bSl bSlotSpineScope) (getVar 2)),
+    require (eNz (getVar 7)) "ZeroSentinel()",
+    mstore (pushNat 0x1000) (pushWord (abiSelectorLeftWord "verifyReceipt(bytes32,bytes32,bytes)")),
+    mstore (pushNat 0x1004) (getVar 3),
+    mstore (pushNat 0x1024) (getVar 7),
+    mstore (pushNat 0x1044) (pushNat 96),
+    mstore (pushNat 0x1064) (getVar 10),
+    mstore (eAdd (pushNat 0x1084) (getVar 10)) (pushNat 0),
+    calldataCopy (pushNat 0x1084) (getVar 11) (getVar 10),
+    setVar 12 (eAdd (pushNat 132) (eMul (pushNat 32) (eDiv (eAdd (getVar 10) (pushNat 31)) (pushNat 32)))),
+    mstore (pushNat 0x0c00) (pushNat 0),
+    setVar 13 (eStaticCall eGas (bSl bSlotProofVerifier) (pushNat 0x1000) (getVar 12) (pushNat 0x0c00) (pushNat 32)),
+    require (eAll [getVar 13, eGe eReturndataSize (pushNat 32), eEq (eMload (pushNat 0x0c00)) (pushNat 1)])
+      "InvalidValidityProof()",
+    -- 5. Debit domain balance sheet & immediately finalize (`0` challenge window!)
+    whenDo (eNz (tipF 9)) (seqList [
+      setVar 8 (eMapSlot2 (getVar 2) (pushNat 0) bMapDomainNetDeposited),
+      sstore (getVar 8) (eSub (eSload (getVar 8)) (tipF 9)),
+      setVar 14 (eMapSlot2 (getVar 2) (pushNat 0) bMapDomainTotalOutflows),
+      sstore (getVar 14) (eAdd (eSload (getVar 14)) (tipF 9))
+    ]),
+    bSs bSlotFinalizedTipRoot (tipF 2),
+    bSs bSlotFinalizedOutboxRoot (tipF 3),
+    bSs bSlotFinalizedNftRoot (tipF 4),
+    bSs bSlotFinalizedAgentRoot (tipF 8),
+    sstoreMap (tipF 3) bMapFinalizedOutboxRoots (pushNat 1),
+    bSs bSlotOutboxLiability (eAdd (bSl bSlotOutboxLiability) (tipF 9)),
+    bSs bSlotFinalizedHeight (tipF 0),
+    bSs bSlotFinalizedOutboxCount (tipF 10),
+    bSs bSlotTipSeq (eAdd (bSl bSlotTipSeq) (pushNat 1)),
+    emitEvent "SpineTipSettledVerified(uint64,bytes32,bytes32,uint64,uint128)"
+      [tipF 0, tipF 2, tipF 3] [getVar 2, tipF 9],
+    stopOk
+  ]
+
 /-- Word `k` of an `OutboxPayoutClaim` passed as the first (static) argument. -/
 def claimW (k : Nat) : EvmStmt := tipF k
 
@@ -283,6 +399,7 @@ def bridgeFinalizeOutboxPayout : EvmStmt :=
     bRequireInitialized,
     bRequireNonPayable,
     bClaimInclusion,
+    require (eNz (claimW 0)) "ZeroSentinel()",
     require (eAnd (eIsZero (claimW 3)) (eIsZero (claimW 5))) "NotDirectPayout()",
     require (eNz (eSloadMap (claimW 0) bMapFinalizedOutboxRoots)) "UnknownOutboxRoot()",
     require (eEq (claimW 1) (bSl bSlotSpineScope)) "SpineScopeMismatch()",
@@ -309,6 +426,7 @@ def bridgeVerifyCrossChainFill : EvmStmt :=
     bClaimInclusion,
     returnWords [eAll [
       getVar 2,
+      eNz (claimW 0),
       eNz (claimW 3),
       eIsZero (claimW 7),
       eNz (eSloadMap (claimW 0) bMapFinalizedOutboxRoots),
@@ -350,29 +468,60 @@ def bridgeViewRoutes : List (String × EvmStmt) := [
   bViewMap "finalizedOutboxRoots(bytes32)" bMapFinalizedOutboxRoots,
   bViewMap "outboxNullifiers(bytes32)" bMapOutboxNullifiers,
   bViewMap "faultAnswered(bytes32)" bMapFaultAnswered,
-  ("requiredTipBond(uint128)", seqList [
-    bRequireNonPayable, requireCalldataMin 36,
-    decodeAbiUintToVar 128 (pushNat 4) 1,
-    setVar 2 (bSl bSlotMinAsserterBond),
-    whenDo (eGt (getVar 1) (getVar 2)) (setVar 2 (getVar 1)),
-    returnWords [getVar 2]]),
-  ("challengeKey(uint64,bytes32,uint8,uint16)", seqList [
-    bRequireNonPayable, requireCalldataMin 132,
-    decodeAbiUintToVar 64 (pushNat 4) 1,
-    decodeAbiUintToVar 8 (pushNat 68) 2,
-    decodeAbiUintToVar 16 (pushNat 100) 3,
-    returnWords [eChallengeKey (getVar 1) (eCalldataLoad (pushNat 36)) (getVar 2) (getVar 3)]]),
-  ("challenges(bytes32)", seqList [
-    bRequireNonPayable, requireCalldataMin 36,
-    setVar 1 (eCalldataLoad (pushNat 4)),
-    returnWords [eSloadMap (getVar 1) bMapChChallenger, eSloadMap (getVar 1) bMapChDeadline,
-                 eSloadMap (getVar 1) bMapChBond, eSloadMap (getVar 1) bMapChOpen]])
+  ("requiredTipBond(uint128)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    let_abi_u128 payoutsTotal @ 4;
+    let_var minBond := bSl bSlotMinAsserterBond;
+    when! eGt payoutsTotal minBond => { minBond := payoutsTotal; }
+    return_words! [minBond];
+  }),
+  ("challengeKey(uint64,bytes32,uint8,uint16)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 132;
+    let_abi_u64 tipSeq    @ 4;
+    let_abi_u8  faultKind @ 68;
+    let_abi_u16 laneIdx   @ 100;
+    return_words! [eChallengeKey tipSeq (eCalldataLoad (pushNat 36)) faultKind laneIdx];
+  }),
+  ("challenges(bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    let_var chKey := cd[pushNat 4];
+    return_words! [
+      sload_map[bMapChChallenger, chKey],
+      sload_map[bMapChDeadline, chKey],
+      sload_map[bMapChBond, chKey],
+      sload_map[bMapChOpen, chKey]
+    ];
+  }),
+  ("domainNetDeposited(uint64,bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 68;
+    let_abi_u64 domainId @ 4;
+    return_words! [sload[eMapSlot2 domainId (eCalldataLoad (pushNat 36)) bMapDomainNetDeposited]];
+  }),
+  ("domainTotalInflows(uint64,bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 68;
+    let_abi_u64 domainId @ 4;
+    return_words! [sload[eMapSlot2 domainId (eCalldataLoad (pushNat 36)) bMapDomainTotalInflows]];
+  }),
+  ("domainTotalOutflows(uint64,bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 68;
+    let_abi_u64 domainId @ 4;
+    return_words! [sload[eMapSlot2 domainId (eCalldataLoad (pushNat 36)) bMapDomainTotalOutflows]];
+  })
 ]
 
 /-- Single-source structured EVM program for `DreggFiSpineBridge` (empty calldata = ETH donation). -/
 def dreggFiSpineBridgeProg : EvmProg := {
   fns := #[bFnMerkle, bFnSendEth, bFnLaneLeaf, bFnTipRoot]
   main := selectorDispatch ([
+    ("settleSpineTipVerified((uint64,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint64,uint32),uint64,bytes32,uint8,bytes32[],bytes)",
+      bridgeSettleSpineTipVerified),
+    ("depositDomainInflow(uint64)", bridgeDepositDomainInflow),
     ("assertSpineTip((uint64,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint64,uint32))",
       bridgeAssertSpineTip),
     ("challengeSpineTip((uint64,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint64,uint32),uint8,uint16)",

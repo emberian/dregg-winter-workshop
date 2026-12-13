@@ -13,190 +13,221 @@ namespace Dreggference.Evm
 
 set_option autoImplicit false
 
-open EvmDsl
+open EvmDsl Elab
 
 /-- `initialize(bytes32,address,address,bytes32,bytes32,uint64)` — write-once deployment initializer. -/
-def vaultInitialize : EvmStmt :=
-  seqList [
-    vRequireNonPayable,
-    requireCalldataMin 196,
-    require (eIsZero (eSload (pushNat vSlotInit))) "InvalidConfig()",
-    setVar 1 (eCalldataLoad (pushNat 4)),      -- _poolId
-    decodeAbiUintToVar 160 (pushNat 36)  2,    -- _proofVerifier
-    decodeAbiUintToVar 160 (pushNat 68)  3,    -- _spineBridge
-    setVar 4 (eCalldataLoad (pushNat 100)),    -- _spendVkDigest
-    setVar 5 (eCalldataLoad (pushNat 132)),    -- _coreceiptFillVkDigest
-    decodeAbiUintToVar 64  (pushNat 164) 6,    -- _finalityGracePeriod
-    whenDo
-      (eOr (eIsZero (getVar 1))
-        (eOr (eIsZero (getVar 2))
-          (eOr (eIsZero (getVar 3))
-            (eOr (eIsZero (getVar 4))
-              (eOr (eIsZero (getVar 5))
-                (eEq (getVar 4) (getVar 5)))))))
-      (revertErr "InvalidConfig()"),
-    sstore (pushNat vSlotInit)          (pushNat 1),
-    sstore (pushNat vSlotPoolId)        (getVar 1),
-    sstore (pushNat vSlotPoolScope)     (eEvmPoolScope eChainId eAddress (getVar 1)),
-    sstore (pushNat vSlotProofVerifier) (getVar 2),
-    sstore (pushNat vSlotSpineBridge)   (getVar 3),
-    sstore (pushNat vSlotSpendVk)       (getVar 4),
-    sstore (pushNat vSlotFillVk)        (getVar 5),
-    sstore (pushNat vSlotFinalityGrace) (getVar 6),
-    -- Compute 4-ary empty-tree zeroHashes[0..12]
-    setVar 7 (pushNat 0),
-    sstore (pushNat vSlotZeroHashesBase) (pushNat 0),
-    setVar 8 (pushNat 1),
-    whileDo (eLe (getVar 8) (pushNat 12)) (seqList [
-      setVar 7 (eQuadNodeHash (getVar 7) (getVar 7) (getVar 7) (getVar 7)),
-      sstore (eAdd (pushNat vSlotZeroHashesBase) (getVar 8)) (getVar 7),
-      setVar 8 (eAdd (getVar 8) (pushNat 1))
-    ]),
-    sstore (pushNat vSlotCurrentRoot) (getVar 7),
-    sstoreMap (getVar 7) vMapKnownRoots (pushNat 1),
-    stopOk
-  ]
+evm_fn vaultInitialize := {
+  require_non_payable! "TransferFailed()";
+  require_calldata_min! 196;
+  require! eIsZero (eSload (pushNat vSlotInit)) else revert "InvalidConfig()";
+  let_var poolId        := cd[pushNat 4];
+  let_abi_u160 proofVer @ 36;
+  let_abi_u160 spineBr  @ 68;
+  let_var spendVk       := cd[pushNat 100];
+  let_var fillVk        := cd[pushNat 132];
+  let_abi_u64 grace     @ 164;
+  when!
+    (eOr (eIsZero poolId)
+      (eOr (eIsZero proofVer)
+        (eOr (eIsZero spineBr)
+          (eOr (eIsZero spendVk)
+            (eOr (eIsZero fillVk)
+              (eEq spendVk fillVk)))))) => {
+    revert! "InvalidConfig()";
+  }
+  sstore[pushNat vSlotInit]          := pushNat 1;
+  sstore[pushNat vSlotPoolId]        := poolId;
+  sstore[pushNat vSlotPoolScope]     := eEvmPoolScope eChainId eAddress poolId;
+  sstore[pushNat vSlotProofVerifier] := proofVer;
+  sstore[pushNat vSlotSpineBridge]   := spineBr;
+  sstore[pushNat vSlotSpendVk]       := spendVk;
+  sstore[pushNat vSlotFillVk]        := fillVk;
+  sstore[pushNat vSlotFinalityGrace] := grace;
+  -- Compute 4-ary empty-tree zeroHashes[0..12]
+  let_var zHash := pushNat 0;
+  sstore[pushNat vSlotZeroHashesBase] := pushNat 0;
+  let_var lvl := pushNat 1;
+  while! eLe lvl (pushNat 12) => {
+    zHash := eQuadNodeHash zHash zHash zHash zHash;
+    sstore[eAdd (pushNat vSlotZeroHashesBase) lvl] := zHash;
+    lvl := eAdd lvl (pushNat 1);
+  }
+  sstore[pushNat vSlotCurrentRoot] := zHash;
+  sstore_map[vMapKnownRoots, zHash] := pushNat 1;
+  stop!;
+}
 
 /-- `depositEth(bytes32,bytes32,bytes24)` (`1e80585e`). -/
-def vaultDepositEth : EvmStmt :=
-  seqList [
-    vRequireInitialized,
-    vAcquireOuterMutex,
-    requireCalldataMin 100,
-    setVar 1 (eCalldataLoad (pushNat 4)),      -- ownerRoot
-    setVar 2 (eCalldataLoad (pushNat 36)),     -- appTag
-    decodeAbiFixedBytesToVar 24 (pushNat 68) 3, -- salt (left-aligned bytes24)
-    whenDo (eOr (eIsZero eCallvalue) (eNe (eShr eCallvalue (pushNat 128)) (pushNat 0)))
-      (revertErr "ZeroAmount()"),
-    setVar 4 (eNoteCommitment (pushNat 0) eCallvalue (getVar 1) (getVar 2) (getVar 3)),
-    setVar 5 (eAdd (eSloadMap (pushNat 0) vMapVaultLiability) eCallvalue),
-    require (eIsZero (eShr (getVar 5) (pushNat 128))) "ZeroAmount()",
-    sstoreMap (pushNat 0) vMapVaultLiability (getVar 5),
-    setVar 32 (getVar 4),
-    .callFn vFnIdxInsertLeaf,
-    setVar 6 (getVar 47),
-    emitEvent "ShieldedDeposit(bytes32,uint128,uint32,bytes32)"
-      [pushNat 0, getVar 6, getVar 4]
-      [eCallvalue],
-    vReleaseOuterAndReturn [getVar 6, getVar 4]
-  ]
+evm_fn vaultDepositEth := {
+  raw! vRequireInitialized;
+  raw! vAcquireOuterMutex;
+  require_calldata_min! 100;
+  let_var ownerRoot := cd[pushNat 4];
+  let_var appTag    := cd[pushNat 36];
+  let_abi_b24 salt  @ 68;
+  when! (eOr (eIsZero eCallvalue) (eNe (eShr eCallvalue (pushNat 128)) (pushNat 0))) => {
+    revert! "ZeroAmount()";
+  }
+  let_var cm      := eNoteCommitment (pushNat 0) eCallvalue ownerRoot appTag salt;
+  let_var newLiab := eAdd (eSloadMap (pushNat 0) vMapVaultLiability) eCallvalue;
+  require! eIsZero (eShr newLiab (pushNat 128)) else revert "ZeroAmount()";
+  sstore_map[vMapVaultLiability, pushNat 0] := newLiab;
+  let_sub! leafIdx := vFnIdxInsertLeaf (cm);
+  emit_event! "ShieldedDeposit(bytes32,uint128,uint32,bytes32)"
+    [pushNat 0, leafIdx, cm]
+    [eCallvalue];
+  tstore[pushNat vTSlotOuterMutex] := pushNat 0;
+  return_words! [leafIdx, cm];
+}
 
 /-- `depositErc20(address,uint128,bytes32,bytes32,bytes24)` (`919d990c`). -/
-def vaultDepositErc20 : EvmStmt :=
-  seqList [
-    vRequireInitialized,
-    vRequireNonPayable,
-    vAcquireOuterMutex,
-    requireCalldataMin 164,
-    decodeAbiUintToVar 160      (pushNat 4)   1, -- token
-    decodeAbiUintToVar 128      (pushNat 36)  2, -- amount
-    setVar 3 (eCalldataLoad     (pushNat 68)),   -- ownerRoot
-    setVar 4 (eCalldataLoad     (pushNat 100)),  -- appTag
-    decodeAbiFixedBytesToVar 24 (pushNat 132) 5, -- salt
-    whenDo (eOr (eIsZero (getVar 1)) (eIsZero (getVar 2))) (revertErr "ZeroAmount()"),
-    setVar 32 (getVar 1),
-    setVar 33 eCaller,
-    setVar 34 (getVar 2),
-    .callFn vFnIdxPullErc20Exact,
-    setVar 6 (getVar 47), -- received
-    setVar 7 (eNoteCommitment (getVar 1) (getVar 6) (getVar 3) (getVar 4) (getVar 5)),
-    setVar 8 (eAdd (eSloadMap (getVar 1) vMapVaultLiability) (getVar 6)),
-    require (eIsZero (eShr (getVar 8) (pushNat 128))) "ZeroAmount()",
-    sstoreMap (getVar 1) vMapVaultLiability (getVar 8),
-    setVar 32 (getVar 7),
-    .callFn vFnIdxInsertLeaf,
-    setVar 9 (getVar 47),
-    emitEvent "ShieldedDeposit(bytes32,uint128,uint32,bytes32)"
-      [getVar 1, getVar 9, getVar 7]
-      [getVar 6],
-    vReleaseOuterAndReturn [getVar 9, getVar 7]
-  ]
+evm_fn vaultDepositErc20 := {
+  raw! vRequireInitialized;
+  require_non_payable! "TransferFailed()";
+  raw! vAcquireOuterMutex;
+  require_calldata_min! 164;
+  let_abi_u160 token  @ 4;
+  let_abi_u128 amount @ 36;
+  let_var ownerRoot   := cd[pushNat 68];
+  let_var appTag      := cd[pushNat 100];
+  let_abi_b24 salt    @ 132;
+  when! (eOr (eIsZero token) (eIsZero amount)) => {
+    revert! "ZeroAmount()";
+  }
+  let_sub! received := vFnIdxPullErc20Exact (token, eCaller, amount);
+  let_var cm      := eNoteCommitment token received ownerRoot appTag salt;
+  let_var newLiab := eAdd (eSloadMap token vMapVaultLiability) received;
+  require! eIsZero (eShr newLiab (pushNat 128)) else revert "ZeroAmount()";
+  sstore_map[vMapVaultLiability, token] := newLiab;
+  let_sub! leafIdx := vFnIdxInsertLeaf (cm);
+  emit_event! "ShieldedDeposit(bytes32,uint128,uint32,bytes32)"
+    [token, leafIdx, cm]
+    [received];
+  tstore[pushNat vTSlotOuterMutex] := pushNat 0;
+  return_words! [leafIdx, cm];
+}
 
 /-- Compute `spendStatementsRoot` for `SpendParams` at calldata byte `4` (`320` B). -/
 def eSpendStatementsRootAt4 : EvmStmt :=
-  eKeccakPacked [
-    .ascii "DRGPOOL5/EVM/SPEND/v1",
-    .b32  (eSload (pushNat vSlotPoolScope)),
-    .b32  (eCalldataLoad (pushNat 4)),   -- poolRoot
-    .b32  (eCalldataLoad (pushNat 36)),  -- nf0
-    .b32  (eCalldataLoad (pushNat 68)),  -- nf1
-    .b32  (eCalldataLoad (pushNat 100)), -- cmOut[0]
-    .b32  (eCalldataLoad (pushNat 132)), -- cmOut[1]
-    .b32  (eCalldataLoad (pushNat 164)), -- cmOut[2]
-    .b32  (eCalldataLoad (pushNat 196)), -- pubAsset
-    .u128 (eCalldataLoad (pushNat 228)), -- pubOut
-    .addr (eCalldataLoad (pushNat 260)), -- recipient
-    .b32  (eCalldataLoad (pushNat 292))  -- memoHash
-  ]
+  evm_expr {
+    keccak_pack[
+      ascii: "DRGPOOL5/EVM/SPEND/v1",
+      b32:  sload[pushNat vSlotPoolScope],
+      b32:  cd[pushNat 4],   -- poolRoot
+      b32:  cd[pushNat 36],  -- nf0
+      b32:  cd[pushNat 68],  -- nf1
+      b32:  cd[pushNat 100], -- cmOut[0]
+      b32:  cd[pushNat 132], -- cmOut[1]
+      b32:  cd[pushNat 164], -- cmOut[2]
+      b32:  cd[pushNat 196], -- pubAsset
+      u128: cd[pushNat 228], -- pubOut
+      addr: cd[pushNat 260], -- recipient
+      b32:  cd[pushNat 292]  -- memoHash
+    ]
+  }
 
 /-- `spendPrivate(SpendParams,bytes)` (`5db45e00`). -/
-def vaultSpendPrivate : EvmStmt :=
-  seqList [
-    vRequireInitialized,
-    vRequireNonPayable,
-    vAcquireOuterMutex,
-    requireCalldataMin 388,
-    decodeAbiUintToVar 128 (pushNat 228) 1, -- pubOut
-    decodeAbiUintToVar 160 (pushNat 260) 2, -- recipient
-    setVar 3 (eCalldataLoad (pushNat 324)), -- proofRelOff
-    require
-      (eAnd (eGe (getVar 3) (pushNat 352))
-        (eAnd (eLe (getVar 3) (pushNat 0x100000))
-          (eLe (eAdd (pushNat 36) (getVar 3)) eCalldataSize)))
-      "InvalidTerms()",
-    require (eNe (eSloadMap (eCalldataLoad (pushNat 4)) vMapKnownRoots) (pushNat 0)) "UnknownRoot()",
-    setVar 4 (eCalldataLoad (pushNat 36)), -- nf0
-    setVar 5 (eCalldataLoad (pushNat 68)), -- nf1
-    whenDo (eOr (eIsZero (getVar 4)) (eIsZero (getVar 5))) (revertErr "ZeroNullifier()"),
-    whenDo (eEq (getVar 4) (getVar 5)) (revertErr "DuplicateNullifier()"),
-    whenDo
-      (eOr (eNe (eSloadMap (getVar 4) vMapNullifiers) (pushNat 0))
-        (eNe (eSloadMap (getVar 5) vMapNullifiers) (pushNat 0)))
-      (revertErr "NullifierAlreadySpent()"),
-    setVar 32 (eSload (pushNat vSlotSpendVk)),
-    setVar 33 eSpendStatementsRootAt4,
-    setVar 34 (eAdd (pushNat 4) (getVar 3)),
-    .callFn vFnIdxVerifyProofCall,
-    require (getVar 47) "InvalidProof()",
-    sstoreMap (getVar 4) vMapNullifiers (pushNat 1),
-    sstoreMap (getVar 5) vMapNullifiers (pushNat 1),
-    whenDo (eNe (eCalldataLoad (pushNat 100)) (pushNat 0))
-      (seqList [setVar 32 (eCalldataLoad (pushNat 100)), .callFn vFnIdxInsertLeaf]),
-    whenDo (eNe (eCalldataLoad (pushNat 132)) (pushNat 0))
-      (seqList [setVar 32 (eCalldataLoad (pushNat 132)), .callFn vFnIdxInsertLeaf]),
-    whenDo (eNe (eCalldataLoad (pushNat 164)) (pushNat 0))
-      (seqList [setVar 32 (eCalldataLoad (pushNat 164)), .callFn vFnIdxInsertLeaf]),
-    setVar 6 (eCalldataLoad (pushNat 196)), -- pubAsset
-    whenDo (eGt (getVar 1) (pushNat 0)) (seqList [
-      setVar 7 (eSloadMap (getVar 6) vMapVaultLiability),
-      require (eGe (getVar 7) (getVar 1)) "InsufficientVaultLiability()",
-      sstoreMap (getVar 6) vMapVaultLiability (eSub (getVar 7) (getVar 1)),
-      setVar 32 (getVar 6),
-      setVar 33 (getVar 2),
-      setVar 34 (getVar 1),
-      .callFn vFnIdxTransferOut
-    ]),
-    emitEvent "ShieldedSpend(bytes32,bytes32,bytes32,uint128,address)"
-      [getVar 4, getVar 5, getVar 6]
-      [getVar 1, getVar 2],
-    vReleaseOuterAndStop
+evm_fn vaultSpendPrivate := {
+  raw! vRequireInitialized;
+  require_non_payable! "TransferFailed()";
+  with_tmutex! vTSlotOuterMutex, "FlashLockAlreadyOpen()" => {
+    require_calldata_min! 388;
+    let_abi_u128 pubOut    @ 228;
+    let_abi_u160 recipient @ 260;
+    let_var proofRelOff := cd[pushNat 324];
+    require!
+      (eAnd (eGe proofRelOff (pushNat 352))
+        (eAnd (eLe proofRelOff (pushNat 0x100000))
+          (eLe (eAdd (pushNat 36) proofRelOff) eCalldataSize)))
+      else revert "InvalidTerms()";
+    require! eNe (eSloadMap (eCalldataLoad (pushNat 4)) vMapKnownRoots) (pushNat 0)
+      else revert "UnknownRoot()";
+    let_var nf0 := cd[pushNat 36];
+    let_var nf1 := cd[pushNat 68];
+    when! (eOr (eIsZero nf0) (eIsZero nf1)) => { revert! "ZeroNullifier()"; }
+    when! eEq nf0 nf1 => { revert! "DuplicateNullifier()"; }
+    when! (eOr (eNe (eSloadMap nf0 vMapNullifiers) (pushNat 0))
+               (eNe (eSloadMap nf1 vMapNullifiers) (pushNat 0))) => {
+      revert! "NullifierAlreadySpent()";
+    }
+    let_sub! proofOk := vFnIdxVerifyProofCall (
+      sload[pushNat vSlotSpendVk],
+      eSpendStatementsRootAt4,
+      eAdd (pushNat 4) proofRelOff
+    );
+    require! proofOk else revert "InvalidProof()";
+    sstore_map[vMapNullifiers, nf0] := pushNat 1;
+    sstore_map[vMapNullifiers, nf1] := pushNat 1;
+    when! eNe (eCalldataLoad (pushNat 100)) (pushNat 0) => {
+      call_sub! vFnIdxInsertLeaf (cd[pushNat 100]);
+    }
+    when! eNe (eCalldataLoad (pushNat 132)) (pushNat 0) => {
+      call_sub! vFnIdxInsertLeaf (cd[pushNat 132]);
+    }
+    when! eNe (eCalldataLoad (pushNat 164)) (pushNat 0) => {
+      call_sub! vFnIdxInsertLeaf (cd[pushNat 164]);
+    }
+    let_var pubAsset := cd[pushNat 196];
+    when! eGt pubOut (pushNat 0) => {
+      let_var curLiab := sload_map[vMapVaultLiability, pubAsset];
+      require! eGe curLiab pubOut else revert "InsufficientVaultLiability()";
+      sstore_map[vMapVaultLiability, pubAsset] := eSub curLiab pubOut;
+      call_sub! vFnIdxTransferOut (pubAsset, recipient, pubOut);
+    }
+    emit_event! "ShieldedSpend(bytes32,bytes32,bytes32,uint128,address)"
+      [nf0, nf1, pubAsset]
+      [pubOut, recipient];
+  }
+  stop!;
+}
+
+/-- Disjoint-allocated nested `keccak_pack` builder for `flashFillStatementsRoot`:
+    directly embeds `eLocalCoReceiptAppTagM 68` inside the outer packed Keccak without any manual
+    `setVar` temporary hoisting — `keccakPackM` automatically assigns `[0x0600, 0x0740)` to the
+    outer hash and `[0x0740, 0x08a0)` to the inner `termsHash`, making `0x0600` scratch clobber
+    structurally impossible (`flashFillStatementsRoot_nested_disjoint`). -/
+def eFlashFillStatementsRootNestedM (minBuyReq solver : EvmExprM) : EvmExprM :=
+  keccak_pack[
+    ascii: "DRGCOREC/EVM/FILL/v1",
+    b32:  sload[pushNat vSlotPoolScope],
+    b32:  cd[pushNat 4],              -- poolRoot
+    b32:  cd[pushNat 36],             -- nullifier
+    b32:  (eLocalCoReceiptAppTagM 68), -- nested Keccak! auto-allocated at disjoint 0x0740..0x08a0
+    u128: cd[pushNat 484],            -- remSellBefore
+    u128: cd[pushNat 516],            -- soldAmount
+    u128: minBuyReq,
+    b32:  cd[pushNat 548],            -- orderOwnerRoot
+    b32:  cd[pushNat 580],            -- fillTag
+    addr: solver
   ]
+
+/-- Kernel-checked disjointness proof for `eFlashFillStatementsRootNestedM`: outer frame
+    `[0x0600, 0x0740)` and nested inner `termsHash` frame `[0x0740, 0x08a0)` never overlap and
+    both stay strictly inside the `[0x0600, 0x0c00)` Keccak scratch arena. -/
+theorem flashFillStatementsRoot_nested_disjoint :
+    traceScratchAllocs (eFlashFillStatementsRootNestedM (pushNat 0) (pushNat 0)) =
+      [{ base := 0x0600, size := 320 }, { base := 0x0740, size := 352 }] ∧
+    ScratchRegion.disjoint { base := 0x0600, size := 320 } { base := 0x0740, size := 352 } ∧
+    0x0740 + 352 ≤ scratchArenaLimit := by
+  refine ⟨by decide, Or.inl (by decide), by decide⟩
 
 /-- Compute `flashFillStatementsRoot` for `FlashFillParams` at byte `4` (`608` B; `terms` at `68`). -/
 def eFlashFillStatementsRootAt4 (termsHash minBuyReq solver : EvmStmt) : EvmStmt :=
-  eKeccakPacked [
-    .ascii "DRGCOREC/EVM/FILL/v1",
-    .b32  (eSload (pushNat vSlotPoolScope)),
-    .b32  (eCalldataLoad (pushNat 4)),   -- poolRoot
-    .b32  (eCalldataLoad (pushNat 36)),  -- nullifier
-    .b32  termsHash,
-    .u128 (eCalldataLoad (pushNat 484)), -- remSellBefore
-    .u128 (eCalldataLoad (pushNat 516)), -- soldAmount
-    .u128 minBuyReq,
-    .b32  (eCalldataLoad (pushNat 548)), -- orderOwnerRoot
-    .b32  (eCalldataLoad (pushNat 580)), -- fillTag
-    .addr solver
-  ]
+  evm_expr {
+    keccak_pack[
+      ascii: "DRGCOREC/EVM/FILL/v1",
+      b32:  sload[pushNat vSlotPoolScope],
+      b32:  cd[pushNat 4],   -- poolRoot
+      b32:  cd[pushNat 36],  -- nullifier
+      b32:  termsHash,
+      u128: cd[pushNat 484], -- remSellBefore
+      u128: cd[pushNat 516], -- soldAmount
+      u128: minBuyReq,
+      b32:  cd[pushNat 548], -- orderOwnerRoot
+      b32:  cd[pushNat 580], -- fillTag
+      addr: solver
+    ]
+  }
 
 /-- `flashBeginCoReceiptFill(FlashFillParams,bytes,address,bytes)` (`30ea47ef`) — Cancun EIP-1153 `TSTORE`! -/
 def vaultFlashBeginCoReceiptFill : EvmStmt :=
@@ -391,22 +422,23 @@ def dreggFiVaultProg : EvmProg := {
       vaultSettleOriginEscrowViaSpine),
     ("reclaimExpiredCrossChainIntent((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),bytes)",
       vaultReclaimExpiredCrossChainIntent),
-    ("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))", seqList [
-      vRequireNonPayable, requireCalldataMin 324,
-      decodeAbiUintToVar 128 (pushNat 228) 1,
-      decodeAbiUintToVar 160 (pushNat 260) 2,
-      returnWords [eSpendStatementsRootAt4]
-    ]),
-    ("flashFillStatementsRoot((bytes32,bytes32,(bytes32,bytes32,uint128,uint128,uint128,uint64,uint64,uint64,uint128,bytes32,bytes32,bytes32,bytes32),uint128,uint128,bytes32,bytes32),uint128,address)", seqList [
-      vRequireNonPayable, requireCalldataMin 676,
-      validateLocalTermsAbiAt 68 1,
-      decodeAbiUintToVar 128 (pushNat 484) 1,
-      decodeAbiUintToVar 128 (pushNat 516) 1,
-      decodeAbiUintToVar 128 (pushNat 612) 2,
-      decodeAbiUintToVar 160 (pushNat 644) 3,
-      setVar 4 (eLocalCoReceiptAppTagAt 68),
-      returnWords [eFlashFillStatementsRootAt4 (getVar 4) (getVar 2) (getVar 3)]
-    ]),
+    ("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))", evm_block {
+      require_non_payable! "TransferFailed()";
+      require_calldata_min! 324;
+      let_abi_u128 _pubOut    @ 228;
+      let_abi_u160 _recipient @ 260;
+      return_words! [eSpendStatementsRootAt4];
+    }),
+    ("flashFillStatementsRoot((bytes32,bytes32,(bytes32,bytes32,uint128,uint128,uint128,uint64,uint64,uint64,uint128,bytes32,bytes32,bytes32,bytes32),uint128,uint128,bytes32,bytes32),uint128,address)", evm_block {
+      require_non_payable! "TransferFailed()";
+      require_calldata_min! 676;
+      raw! (validateLocalTermsAbiAt 68 1);
+      let_abi_u128 _remSell   @ 484;
+      let_abi_u128 _soldAmt   @ 516;
+      let_abi_u128 minBuyReq  @ 612;
+      let_abi_u160 solver     @ 644;
+      return_words! [eFlashFillStatementsRootNestedM minBuyReq solver];
+    }),
     ("initialize(bytes32,address,address,bytes32,bytes32,uint64)", vaultInitialize)
   ] ++ vaultViewRoutes) (revertErr "InvalidConfig()")
 }
