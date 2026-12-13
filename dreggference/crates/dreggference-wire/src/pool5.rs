@@ -1193,11 +1193,20 @@ pub const fn pool5_in_stride(depth: usize) -> usize {
 pub const POOL5_OUT_STRIDE: usize = 337;
 
 pub const fn pool5_spend_words(depth: usize) -> usize {
-    47 + 2 * pool5_in_stride(depth) + 3 * POOL5_OUT_STRIDE
+    57 + 2 * pool5_in_stride(depth) + 3 * POOL5_OUT_STRIDE
 }
 
-/// Witness trace words of the production depth-12 `DRGPOOL5` `2-in / 3-out` circuit (`11,982` words).
+/// Witness trace words of the production depth-12 `DRGPOOL5` `2-in / 3-out` circuit (`11,992` words).
 pub const POOL5_DEPTH12_WORDS: usize = pool5_spend_words(POOL5_QUAD_DEPTH);
+
+#[inline]
+fn carry_nonzero_mask(diff: u64) -> (u64, u64) {
+    if diff == 0 {
+        (0, 0)
+    } else {
+        (u64::MAX << diff.trailing_zeros(), u64::MAX)
+    }
+}
 
 #[cfg(feature = "alloc")]
 impl Pool5SpendWitness {
@@ -1342,6 +1351,10 @@ impl Pool5SpendWitness {
             }
         }
 
+        if ct_eq_32(&nfs[0], &nfs[1]) {
+            return Err(Pool5Error::DuplicateNullifier);
+        }
+
         let mut cm_out = [[0u8; 32]; 3];
         let out_base_0 = 47 + 2 * stride;
         for (j, note) in self.out_notes.iter().enumerate() {
@@ -1355,6 +1368,18 @@ impl Pool5SpendWitness {
             cm_out[j] = cm;
             put32(&mut w, 16 + 4 * j, &cm);
         }
+
+        // 6. `neqNfRows` (`nf0 != nf1`, 10 words at `47 + 2 * stride + 3 * POOL5_OUT_STRIDE`):
+        let neq_base = out_base_0 + 3 * POOL5_OUT_STRIDE;
+        let mut ms = [0u64; 4];
+        for k in 0..4 {
+            let (c, m) = carry_nonzero_mask(w[8 + k] ^ w[12 + k]);
+            w[neq_base + 2 * k] = c;
+            w[neq_base + 2 * k + 1] = m;
+            ms[k] = m;
+        }
+        w[neq_base + 8] = (!ms[0]) & (!ms[1]);
+        w[neq_base + 9] = (!ms[2]) & (!ms[3]);
 
         let stmt = Pool5SpendPublic {
             pool_root: self.pool_root,
@@ -1384,13 +1409,13 @@ pub const POOL5_CONSOLIDATE_PUB_WORDS: usize = 48;
 /// Canonical verifier public-I/O block length for `POOL5_CONSOLIDATE_PUB_WORDS` (`482 B`).
 pub const POOL5_CONSOLIDATE_PUB_IO_BYTES: usize = 2 + 10 * POOL5_CONSOLIDATE_PUB_WORDS;
 
-/// Exact witness trace length of `pool5ConsolidateCircuit(depth)` (`11,889` words at `d = 2`).
+/// Exact witness trace length of `pool5ConsolidateCircuit(depth)` (`12,225` words at `d = 2`).
 pub const fn pool5_consolidate_words(depth: usize) -> usize {
-    6_369 + 2_760 * depth
+    6_705 + 2_760 * depth
 }
 
 const _: () = {
-    assert!(pool5_consolidate_words(2) == 11_889);
+    assert!(pool5_consolidate_words(2) == 12_225);
 };
 
 /// Public statement (`48` `u64` words) of `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit`.
@@ -1534,6 +1559,16 @@ impl Pool5ConsolidateWitness {
                 nfs[i] = pool5_nullifier(&self.sk_spend, &cm, inp.leaf_idx, &self.pool_scope);
             }
         }
+        for i in 0..POOL5_CONSOLIDATE_INPUTS {
+            if !self.inputs[i].active {
+                continue;
+            }
+            for j in (i + 1)..POOL5_CONSOLIDATE_INPUTS {
+                if self.inputs[j].active && ct_eq_32(&nfs[i], &nfs[j]) {
+                    return Err(Pool5Error::DuplicateNullifier);
+                }
+            }
+        }
 
         // Balanced overflow-free 8-way sum (`addNoOverflowW` tree).
         let s01 = eff[0].checked_add(eff[1]).ok_or(Pool5Error::Overflow)?;
@@ -1649,6 +1684,29 @@ impl Pool5ConsolidateWitness {
         push24(&mut w, &self.out_salt);
         let cm_out_calc = push_hash(&mut w, POOL5_NOTE_TAG, &out_note.body_bytes());
         debug_assert_eq!(cm_out_calc, cm_out);
+
+        // 6. Active pairwise distinctness (`assertPairwiseActiveNeq`, 28 * 12 = 336 words):
+        for i in 0..POOL5_CONSOLIDATE_INPUTS {
+            let en_i = if self.inputs[i].active { u64::MAX } else { 0 };
+            for j in (i + 1)..POOL5_CONSOLIDATE_INPUTS {
+                let en_j = if self.inputs[j].active { u64::MAX } else { 0 };
+                w.push(en_i & en_j);
+                let mut ms = [0u64; 4];
+                for k in 0..4 {
+                    let wi = u64::from_le_bytes(nfs[i][8 * k..8 * k + 8].try_into().unwrap());
+                    let wj = u64::from_le_bytes(nfs[j][8 * k..8 * k + 8].try_into().unwrap());
+                    let (c, m) = carry_nonzero_mask(wi ^ wj);
+                    w.push(c);
+                    w.push(m);
+                    ms[k] = m;
+                }
+                let z01 = (!ms[0]) & (!ms[1]);
+                let z23 = (!ms[2]) & (!ms[3]);
+                w.push(z01);
+                w.push(z23);
+                w.push(z01 & z23);
+            }
+        }
 
         debug_assert_eq!(w.len(), pool5_consolidate_words(self.depth));
         Ok((stmt, out_note, w))
@@ -2196,7 +2254,27 @@ mod tests {
             assert_eq!(stmt.nfs[k], [0u8; 32]);
         }
         let rows = check_wprg_v1_all_rows_sat(&wprg, &trace);
-        assert_eq!(rows, 11_997);
+        assert_eq!(rows, 12_361);
+
+        // Negative tooth C2: duplicate active note in slots 0 & 1 rejected by builder AND Lean WPRG!
+        let mut dup_inputs = inputs.clone();
+        dup_inputs[1] = dup_inputs[0].clone();
+        let dup_cons_wit = Pool5ConsolidateWitness {
+            inputs: dup_inputs,
+            ..wit.clone()
+        };
+        assert_eq!(
+            synthesize_pool5_consolidate_witness(&dup_cons_wit),
+            Err(Pool5Error::DuplicateNullifier)
+        );
+        let mut dup_nf_trace = trace.clone();
+        for k in 0..4 {
+            dup_nf_trace[12 + k] = dup_nf_trace[8 + k];
+        }
+        assert!(
+            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &dup_nf_trace)).is_err(),
+            "Lean Pool5Consolidate WPRG must reject active duplicate nullifiers"
+        );
 
         // Negative tooth 0: typed note (`app_tag != [0; 32]`) rejected by 8-to-1 consolidation!
         let mut typed_inputs = inputs.clone();
@@ -2283,5 +2361,64 @@ mod tests {
         assert_eq!(p_stmt, stmt);
         assert_eq!(p_note, out_note);
         assert_eq!(proved.security_tier, ZK_RECEIPT_TIER_STANDARD128);
+
+        // Negative tooth C1: Pool5Spend rejects duplicate input nullifiers (`nf0 == nf1`)!
+        let mut spend_dup = Pool5SpendWitness {
+            depth: 2,
+            pool_root: root,
+            pool_scope: scope,
+            tx_asset_id: asset_a,
+            in_notes: [
+                Pool5InputWitness {
+                    note: notes[0],
+                    is_dummy: false,
+                    leaf_idx: u64::from(idxs[0]),
+                    sk_spend: sk,
+                    guardian_policy_root: guard,
+                    path: inputs[0].path.clone(),
+                },
+                Pool5InputWitness {
+                    note: notes[0],
+                    is_dummy: false,
+                    leaf_idx: u64::from(idxs[0]),
+                    sk_spend: sk,
+                    guardian_policy_root: guard,
+                    path: inputs[0].path.clone(),
+                },
+            ],
+            out_notes: [
+                DrgPool5Note::standard(asset_a, 200, owner, [0xE1; 24]),
+                DrgPool5Note::standard(asset_a, 0, owner, [0xE2; 24]),
+                DrgPool5Note::standard(asset_a, 0, owner, [0xE3; 24]),
+            ],
+            pub_out: 0,
+            reveal_pub_asset_when_zero: false,
+            binding: [0xDD; 32],
+        };
+        assert_eq!(spend_dup.build_statement_and_trace(), Err(Pool5Error::DuplicateNullifier));
+        // Honest distinct inputs succeed and verify against Lean-emitted pool5_spend_d2.wprg.gz,
+        // while mutating nf1 = nf0 in the trace violates Lean WPRG rows!
+        spend_dup.in_notes[1] = Pool5InputWitness {
+            note: notes[1],
+            is_dummy: false,
+            leaf_idx: u64::from(idxs[1]),
+            sk_spend: sk,
+            guardian_policy_root: guard,
+            path: inputs[1].path.clone(),
+        };
+        spend_dup.out_notes[0].amount = 350;
+        let (_, spend_trace) = spend_dup.build_statement_and_trace().unwrap();
+        let mut spend_dec = flate2::read::GzDecoder::new(include_bytes!("../artifacts/pool5_spend_d2.wprg.gz").as_slice());
+        let mut spend_wprg = Vec::new();
+        spend_dec.read_to_end(&mut spend_wprg).unwrap();
+        let _ = check_wprg_v1_all_rows_sat(&spend_wprg, &spend_trace);
+        let mut forged_spend_trace = spend_trace.clone();
+        for k in 0..4 {
+            forged_spend_trace[12 + k] = forged_spend_trace[8 + k];
+        }
+        assert!(
+            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&spend_wprg, &forged_spend_trace)).is_err(),
+            "Lean Pool5Spend WPRG must reject nf0 == nf1"
+        );
     }
 }

@@ -64,9 +64,54 @@ abbrev Block64 :=
 /-- Abstract 1-block 64-byte -> 32-byte `TurboShake12` compression function (`SP.hash64`). -/
 abbrev Sponge64 := Block64 → Hash256
 
-/-- Collision resistance of the 1-block 64-byte `TurboShake12` compression function. -/
+/-- Deprecated global injectivity predicate (uninhabited by pigeonhole `512 → 256` bits).
+New theorems MUST use trace-scoped `SpongeInjOn H Q` / `CollisionAmong H Q` below (`REVIEW_06 H-1`). -/
 def SpongeCollisionFree (H : Sponge64) : Prop :=
   ∀ b₁ b₂ : Block64, H b₁ = H b₂ → b₁ = b₂
+
+/-- `H` is injective on the finite query set `Q` (non-vacuous trace-scoped security assumption). -/
+def SpongeInjOn (H : Sponge64) (Q : Block64 → Prop) : Prop :=
+  ∀ b₁ b₂ : Block64, Q b₁ → Q b₂ → H b₁ = H b₂ → b₁ = b₂
+
+/-- Two distinct blocks, both in `Q`, collide under `H`. With `Q` the finite blocks queried by
+a run and its statement, this is an explicit witnessable collision, never counting-vacuous. -/
+def CollisionAmong (H : Sponge64) (Q : Block64 → Prop) : Prop :=
+  ∃ b₁ b₂ : Block64, Q b₁ ∧ Q b₂ ∧ b₁ ≠ b₂ ∧ H b₁ = H b₂
+
+theorem collisionAmong_or_injOn (H : Sponge64) (Q : Block64 → Prop) :
+    CollisionAmong H Q ∨ SpongeInjOn H Q := by
+  by_cases h : SpongeInjOn H Q
+  · exact Or.inr h
+  · refine Or.inl ?_
+    unfold SpongeInjOn at h
+    have ⟨b₁, hb₁⟩ := Classical.not_forall.mp h
+    have ⟨b₂, hb₂⟩ := Classical.not_forall.mp hb₁
+    have ⟨hq₁, h₁⟩ := Classical.not_imp.mp hb₂
+    have ⟨hq₂, h₂⟩ := Classical.not_imp.mp h₁
+    have ⟨heq, hne⟩ := Classical.not_imp.mp h₂
+    exact ⟨b₁, b₂, hq₁, hq₂, hne, heq⟩
+
+/-- Monotonicity: a collision among a smaller set is one among any larger set. -/
+theorem CollisionAmong.mono {H : Sponge64} {Q Q' : Block64 → Prop}
+    (hQ : ∀ b, Q b → Q' b) (h : CollisionAmong H Q) : CollisionAmong H Q' :=
+  let ⟨b₁, b₂, h₁, h₂, hne, heq⟩ := h
+  ⟨b₁, b₂, hQ _ h₁, hQ _ h₂, hne, heq⟩
+
+/-- The 64-byte input block hashed by `hashPair H a b`. -/
+def hashPairBlock (a b : Hash256) : Block64 :=
+  (a.1, a.2.1, a.2.2.1, a.2.2.2, b.1, b.2.1, b.2.2.1, b.2.2.2)
+
+/-- Non-vacuous pair-hash injectivity under finite-set `SpongeInjOn H Q`. -/
+theorem SpongeInjOn.hashPair_inj {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q)
+    {a₁ b₁ a₂ b₂ : Hash256} (h₁ : Q (hashPairBlock a₁ b₁)) (h₂ : Q (hashPairBlock a₂ b₂))
+    (h : H (hashPairBlock a₁ b₁) = H (hashPairBlock a₂ b₂)) : a₁ = a₂ ∧ b₁ = b₂ := by
+  have hb := hH _ _ h₁ h₂ h
+  rcases a₁ with ⟨a0, a1, a2, a3⟩; rcases b₁ with ⟨b0, b1, b2, b3⟩
+  rcases a₂ with ⟨c0, c1, c2, c3⟩; rcases b₂ with ⟨d0, d1, d2, d3⟩
+  simp only [hashPairBlock, Prod.mk.injEq] at hb
+  obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩ := hb
+  subst h0 h1 h2 h3 h4 h5 h6 h7
+  exact ⟨rfl, rfl⟩
 
 def zeroHash256 : Hash256 := (0#64, 0#64, 0#64, 0#64)
 
@@ -690,6 +735,99 @@ theorem reflectsCode_upgradeFloor_sound {H : Sponge64} (hH : SpongeCollisionFree
   subst hEq
   obtain ⟨hc1, hc2, _⟩ := isCtorNF_closed env code hNF
   exact ⟨hc1, hc2, hNF, hTyped⟩
+
+/-- Salted 48-byte (`384`-bit, tagged `6#64`) `DRGLINK/BUS/v1` commitment computed by
+`R_3: bus_port_chain` (`SemVmBook.lean:979-985`, `panzk-zkvm/src/lib.rs:116-152`). -/
+def drglinkBusCommit48 (H : Sponge64) (schema : BitVec 64) (witness salt : Hash256) : Digest48 :=
+  let sh := H (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 6#64)
+  let cLo := hashPair H sh witness
+  let cHi := H (domDrgLinkA ^^^ 1#64, schema,
+    witness.1 ^^^ salt.1, witness.2.1 ^^^ salt.2.1,
+    witness.2.2.1 ^^^ salt.2.2.1, witness.2.2.2 ^^^ salt.2.2.2,
+    cLo.1, cLo.2.1)
+  ⟨cLo, cHi.1, cHi.2.1⟩
+
+/-- The two finite 64-byte sponge blocks needed to authenticate `drglinkBusCommit48` (`sh`, `cLo`). -/
+def drglinkBusCommit48Blocks (H : Sponge64) (schema : BitVec 64) (witness salt : Hash256) : List Block64 :=
+  let bSh : Block64 := (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 6#64)
+  [bSh, hashPairBlock (H bSh) witness]
+
+/-- Non-vacuous finite-`Q` injectivity of the shipped 48-byte `drglinkBusCommit48` (`REVIEW_06 H-1`). -/
+theorem drglinkBusCommit48_inj_on {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q)
+    {schema₁ schema₂ : BitVec 64} {w₁ s₁ w₂ s₂ : Hash256}
+    (hQ1 : ∀ b ∈ drglinkBusCommit48Blocks H schema₁ w₁ s₁, Q b)
+    (hQ2 : ∀ b ∈ drglinkBusCommit48Blocks H schema₂ w₂ s₂, Q b)
+    (heq : drglinkBusCommit48 H schema₁ w₁ s₁ = drglinkBusCommit48 H schema₂ w₂ s₂) :
+    schema₁ = schema₂ ∧ w₁ = w₂ ∧ s₁ = s₂ := by
+  unfold drglinkBusCommit48 at heq
+  have hlo : hashPair H (H (domDrgLinkA, domDrgLinkB, schema₁, s₁.1, s₁.2.1, s₁.2.2.1, s₁.2.2.2, 6#64)) w₁ =
+      hashPair H (H (domDrgLinkA, domDrgLinkB, schema₂, s₂.1, s₂.2.1, s₂.2.2.1, s₂.2.2.2, 6#64)) w₂ :=
+    congrArg Digest48.lo heq
+  obtain ⟨hsh, hw⟩ := hH.hashPair_inj
+    (hQ1 _ (by simp [drglinkBusCommit48Blocks]))
+    (hQ2 _ (by simp [drglinkBusCommit48Blocks])) hlo
+  have hB := hH _ _ (hQ1 _ (by simp [drglinkBusCommit48Blocks])) (hQ2 _ (by simp [drglinkBusCommit48Blocks])) hsh
+  obtain ⟨_, _, hsc, hs0, hs1, hs2, hs3, _⟩ := block64_eq hB
+  exact ⟨hsc, hw, hash256_ext hs0 hs1 hs2 hs3⟩
+
+/-- **Non-Vacuous 48-Byte `DRGLINK/BUS/v1` Collision-or-Injectivity Theorem (`REVIEW_06 H-1`).** -/
+theorem drglinkBusCommit48_or_collision (H : Sponge64)
+    (schema₁ schema₂ : BitVec 64) (w₁ s₁ w₂ s₂ : Hash256)
+    (heq : drglinkBusCommit48 H schema₁ w₁ s₁ = drglinkBusCommit48 H schema₂ w₂ s₂) :
+    CollisionAmong H (fun b => b ∈ drglinkBusCommit48Blocks H schema₁ w₁ s₁ ∨
+                               b ∈ drglinkBusCommit48Blocks H schema₂ w₂ s₂) ∨
+    (schema₁ = schema₂ ∧ w₁ = w₂ ∧ s₁ = s₂) := by
+  rcases collisionAmong_or_injOn H (fun b => b ∈ drglinkBusCommit48Blocks H schema₁ w₁ s₁ ∨
+      b ∈ drglinkBusCommit48Blocks H schema₂ w₂ s₂) with hCol | hInj
+  · exact Or.inl hCol
+  · exact Or.inr (drglinkBusCommit48_inj_on hInj (fun _ hb => Or.inl hb) (fun _ hb => Or.inr hb) heq)
+
+/-- **Non-Vacuous Multi-ZKP 48-Byte Bus-Port Linking (`modusPonens_busLink48_sound_on`, `REVIEW_06 H-1`):**
+Over the shipped 48-byte `drglinkBusCommit48` (`R_3`) and any finite query set `Q` on which `exprHash`
+is collision-free (supplied by `SemVmBookSound.exprHash_inj_on`), either a finite `CollisionAmong H Q`
+occurs or `P₁ = P₂` and `QGoal` has a closed inhabitant `HasType ⟨env, []⟩ [] (.app pfImp pfHyp) QGoal`. -/
+theorem modusPonens_busLink48_sound_on {H : Sponge64} {Q : Block64 → Prop}
+    (env : Env) (schema : BitVec 64) (P₁ P₂ QGoal pfImp pfHyp : Expr) (salt₁ salt₂ : Hash256)
+    (hQ1 : ∀ b ∈ drglinkBusCommit48Blocks H schema (exprHash H env P₁) salt₁, Q b)
+    (hQ2 : ∀ b ∈ drglinkBusCommit48Blocks H schema (exprHash H env P₂) salt₂, Q b)
+    (hExprInj : SpongeInjOn H Q → exprHash H env P₁ = exprHash H env P₂ → P₁ = P₂)
+    (hClosedQ : QGoal.bvarRange = 0)
+    (hCert1 : HasType ⟨env, []⟩ [] pfImp (.forallE P₁ QGoal))
+    (hCert2 : HasType ⟨env, []⟩ [] pfHyp P₂)
+    (hLink : drglinkBusCommit48 H schema (exprHash H env P₁) salt₁ =
+             drglinkBusCommit48 H schema (exprHash H env P₂) salt₂) :
+    CollisionAmong H Q ∨ (P₁ = P₂ ∧ HasType ⟨env, []⟩ [] (.app pfImp pfHyp) QGoal) := by
+  rcases collisionAmong_or_injOn H Q with hCol | hInj
+  · exact Or.inl hCol
+  · refine Or.inr ?_
+    obtain ⟨_, hwh, _⟩ := drglinkBusCommit48_inj_on hInj hQ1 hQ2 hLink
+    have hP : P₁ = P₂ := hExprInj hInj hwh
+    subst hP
+    have happ := HasType.app hCert1 hCert2
+    have hinst : Expr.inst1 QGoal pfHyp = QGoal := Expr.instAt_of_range_le QGoal 0 pfHyp (by omega)
+    rw [hinst] at happ
+    exact ⟨rfl, happ⟩
+
+/-- **Non-Vacuous Code-Reflection Soundness (`reflectsCode_upgradeFloor_sound_on`, `REVIEW_06 H-1`):**
+Trace-scoped `CollisionAmong H Q ∨ ...` replacement with zero `SpongeCollisionFree` hypothesis. -/
+theorem reflectsCode_upgradeFloor_sound_on {H : Sponge64} {Q : Block64 → Prop}
+    (env : Env) (floorHead : Nat) (code goal pf : Expr)
+    (hExprInj : SpongeInjOn H Q →
+      exprHash H env goal = exprHash H env (.app (.const floorHead []) code) →
+      goal = .app (.const floorHead []) code)
+    (hNF : isCtorNF env code = true)
+    (hGoalHash : exprHash H env goal = exprHash H env (.app (.const floorHead []) code))
+    (hTyped : HasType ⟨env, []⟩ [] pf goal) :
+    CollisionAmong H Q ∨
+      (code.bvarRange = 0 ∧ code.hasFVar = false ∧ isCtorNF env code = true ∧
+        HasType ⟨env, []⟩ [] pf (.app (.const floorHead []) code)) := by
+  rcases collisionAmong_or_injOn H Q with hCol | hInj
+  · exact Or.inl hCol
+  · refine Or.inr ?_
+    have hEq : goal = .app (.const floorHead []) code := hExprInj hInj hGoalHash
+    subst hEq
+    obtain ⟨hc1, hc2, _⟩ := isCtorNF_closed env code hNF
+    exact ⟨hc1, hc2, hNF, hTyped⟩
 
 end ZkLeanSpec
 
@@ -3782,15 +3920,15 @@ end PanZk.ZkLean.SemVmBook
 #assert_std_axioms PanZk.ZkLean.SemVmBook.isCtorNF_closed
 #assert_std_axioms PanZk.ZkLean.SemVmBook.tooth_unnormalized_code_reflect_rejected
 #assert_std_axioms PanZk.ZkLean.SemVmBook.tooth_defn_const_code_reflect_rejected
-#assert_std_axioms PanZk.ZkLean.SemVmBook.lvlHash_inj
-#assert_std_axioms PanZk.ZkLean.SemVmBook.lvlListHash_inj
-#assert_std_axioms PanZk.ZkLean.SemVmBook.exprHash_inj
-#assert_std_axioms PanZk.ZkLean.SemVmBook.merkleClimb_sound
+#assert_std_axioms PanZk.ZkLean.SemVmBook.collisionAmong_or_injOn
+#assert_std_axioms PanZk.ZkLean.SemVmBook.SpongeInjOn.hashPair_inj
+#assert_std_axioms PanZk.ZkLean.SemVmBook.drglinkBusCommit48_inj_on
+#assert_std_axioms PanZk.ZkLean.SemVmBook.drglinkBusCommit48_or_collision
 #assert_std_axioms PanZk.ZkLean.SemVmBook.rankedTable_sound
 #assert_std_axioms PanZk.ZkLean.SemVmBook.tooth_cyclic_derivation_unsat
 #assert_std_axioms PanZk.ZkLean.SemVmBook.tooth_self_loop_unsat
-#assert_std_axioms PanZk.ZkLean.SemVmBook.modusPonens_busLink_sound
-#assert_std_axioms PanZk.ZkLean.SemVmBook.reflectsCode_upgradeFloor_sound
+#assert_std_axioms PanZk.ZkLean.SemVmBook.modusPonens_busLink48_sound_on
+#assert_std_axioms PanZk.ZkLean.SemVmBook.reflectsCode_upgradeFloor_sound_on
 #assert_std_axioms PanZk.ZkLean.SemVmBook.strictlySorted128_nodup
 #assert_std_axioms PanZk.ZkLean.SemVmBook.zkHolSemVm_exports_sound
 #assert_std_axioms PanZk.ZkLean.SemVmBook.zkLeanSemBook_costs

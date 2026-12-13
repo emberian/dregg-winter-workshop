@@ -395,6 +395,47 @@ def expectedInstRawHash? (H : Sponge64) (env : Env) (lps : List Nat) (body : Exp
       else none
   | .opaqueExpr _ => none
 
+/-- Canonical `Nat.rec` definition body for `Nat.add : Nat → Nat → Nat` (`REVIEW_06 H-6`). -/
+def natAddBody (natId succId recId : Nat) : Expr :=
+  let natTy := Expr.const natId []
+  .lam natTy (.lam natTy
+    (.app (.app (.app (.app (.const recId [.succ .zero]) (.lam natTy natTy))
+      (.bvar 1))
+      (.lam natTy (.lam natTy (.app (.const succId []) (.bvar 0)))))
+      (.bvar 0)))
+
+/-- Canonical `Nat.rec` definition body for `Nat.mul : Nat → Nat → Nat` (`REVIEW_06 H-6`). -/
+def natMulBody (natId zeroId addId recId : Nat) (comm : Bool) : Expr :=
+  let natTy := Expr.const natId []
+  let step := if comm then .app (.app (.const addId []) (.bvar 3)) (.bvar 0)
+              else .app (.app (.const addId []) (.bvar 0)) (.bvar 3)
+  .lam natTy (.lam natTy
+    (.app (.app (.app (.app (.const recId [.succ .zero]) (.lam natTy natTy))
+      (.const zeroId []))
+      (.lam natTy (.lam natTy step)))
+      (.bvar 0)))
+
+/-- Check that `NatConfig` binds `(natId, zeroId, succId)` to `env.natIds` AND that `addId ≠ mulId`
+are monomorphic kernel definitions of type `Nat → Nat → Nat` with the canonical `Nat.rec` bodies
+for addition and multiplication (closing `REVIEW_06 H-6`). -/
+def natArithConfigOk (env : Env) (natId zeroId succId addId mulId : Nat) : Bool :=
+  (env.natIds == some (natId, zeroId, succId)) &&
+  (addId != mulId) &&
+  let natTy := Expr.const natId []
+  let binNatTy := Expr.forallE natTy (Expr.forallE natTy natTy)
+  env.consts.any fun ci =>
+    match ci.kind with
+    | .recursor ri =>
+        (ri.ind == natId) && (ri.nparams == 0) && (ri.nindices == 0) &&
+        (match env.find? addId, env.find? mulId with
+         | some ⟨_, [], tyA, .defn bodyA⟩, some ⟨_, [], tyM, .defn bodyM⟩ =>
+             (tyA == binNatTy) && (tyM == binNatTy) &&
+             (bodyA == natAddBody natId succId ci.name) &&
+             (bodyM == natMulBody natId zeroId addId ci.name false ||
+              bodyM == natMulBody natId zeroId addId ci.name true)
+         | _, _ => false)
+    | _ => false
+
 /-- Check that one `ZoleanEnvEntry` faithfully denotes a true declaration of the kernel-checked
 `env : Env` (rejecting all synthetic `.axiomDecl` entries unconditionally!). -/
 def checkEntryDenotesEnv (H : Sponge64) (env : Env) (entry : ZoleanEnvEntry)
@@ -430,8 +471,8 @@ def checkEntryDenotesEnv (H : Sponge64) (env : Env) (entry : ZoleanEnvEntry)
                | .opaqueExpr _ => false)
           | none => false
       | none => false
-  | .natConfig natId zeroId succId _ _ =>
-      env.natIds == some (natId, zeroId, succId)
+  | .natConfig natId zeroId succId addId mulId =>
+      natArithConfigOk env natId zeroId succId addId mulId
   | .opaqueSubterm summaryLo32 eh =>
       match wit with
       | .opaqueExpr subE =>
@@ -702,6 +743,48 @@ theorem tooth_mismatched_goal_hash_rejected (H : Sponge64)
     exact absurd hGH hMismatch
   · exact Bool.eq_false_iff.mpr hOk
 
+/-- **Negative Tooth #4 (`tooth_bad_natConfig_add_mul_rejected`, `REVIEW_06 H-6`):**
+Any `NatConfig` entry aliasing `addId = mulId` (such as `NatConfig { addId := Nat.mul, mulId := Nat.mul }`)
+is unconditionally rejected by `checkEntryDenotesEnv` and `validateZoleanTarget`. -/
+theorem tooth_bad_natConfig_add_mul_rejected (H : Sponge64)
+    (decls : List ValidatedDecl)
+    (pre post : List ZoleanEnvEntry)
+    (natId zeroId succId opId : Nat)
+    (wits : List EntryWitness)
+    (goalExpr : Expr)
+    (goalSortCert : TyCert × ConvCert)
+    (target : ZoleanTargetTriple) :
+    validateZoleanTarget H decls
+      (pre ++ [ZoleanEnvEntry.natConfig natId zeroId succId opId opId] ++ post)
+      wits goalExpr goalSortCert target = false := by
+  by_cases hOk : validateZoleanTarget H decls
+      (pre ++ [ZoleanEnvEntry.natConfig natId zeroId succId opId opId] ++ post)
+      wits goalExpr goalSortCert target = true
+  · unfold validateZoleanTarget at hOk
+    cases hRep : replayValidatedDecls Env.empty decls with
+    | none => simp [hRep] at hOk
+    | some env =>
+        rw [hRep] at hOk
+        simp only [Bool.and_eq_true] at hOk
+        have hDen := hOk.1.1.1.1.1.1
+        unfold checkAllEntriesDenote at hDen
+        simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hDen
+        obtain ⟨hlen, hall⟩ := hDen
+        have hIdx : pre.length < (pre ++ [ZoleanEnvEntry.natConfig natId zeroId succId opId opId] ++ post).length := by
+          simp
+        have hMemZip : (ZoleanEnvEntry.natConfig natId zeroId succId opId opId,
+            wits[pre.length]'(by omega)) ∈
+            (pre ++ [ZoleanEnvEntry.natConfig natId zeroId succId opId opId] ++ post).zip wits := by
+          have hget : ((pre ++ [ZoleanEnvEntry.natConfig natId zeroId succId opId opId] ++ post).zip wits)[pre.length]'(by
+              simp [List.length_zip]; omega) =
+              (ZoleanEnvEntry.natConfig natId zeroId succId opId opId, wits[pre.length]'(by omega)) := by
+            simp [List.getElem_zip, List.getElem_append]
+          rw [← hget]
+          exact List.getElem_mem _
+        have hBad := hall _ hMemZip
+        simp [checkEntryDenotesEnv, ZoleanEnvEntry.isSyntheticAxiomFree, natArithConfigOk] at hBad
+  · exact Bool.eq_false_iff.mpr hOk
+
 end PanZk.ZkLean.CertValidator
 
 #assert_std_axioms
@@ -713,3 +796,4 @@ end PanZk.ZkLean.CertValidator
   PanZk.ZkLean.CertValidator.tooth_synthetic_axiom_entry_rejected
   PanZk.ZkLean.CertValidator.tooth_unnormalized_supply_chain_code_rejected
   PanZk.ZkLean.CertValidator.tooth_mismatched_goal_hash_rejected
+  PanZk.ZkLean.CertValidator.tooth_bad_natConfig_add_mul_rejected

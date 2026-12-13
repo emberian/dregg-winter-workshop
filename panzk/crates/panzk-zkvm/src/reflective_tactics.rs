@@ -748,16 +748,11 @@ impl ReflectiveLinkedZoleanBundle {
         self.reflective_proof.to_bytes().len() + self.zolean_cert.to_bytes().len()
     }
 
-    /// Cryptographically verify the linked bundle against `(expected_env_root, expected_goal_hash, expected_stmt_digest)`:
-    /// 1. Recomputes `settled_root` from `(mode, sub_mode, bus_commit48)` and verifies the hiding
-    ///    `reflective_tactics.sembook` ZK proof (`ZkPcsMode::Uniform`);
-    /// 2. Authenticates `stmt_digest == expected_stmt_digest`;
-    /// 3. Verifies `zolean_cert.env_root == expected_env_root` (zero synthetic `Axiom`s) and
-    ///    `zolean_cert.goal_expr_hash == expected_goal_hash`;
-    /// 4. Checks that `zolean_cert`'s `BusPortDir::ImportHyp` slot binds the exact 48-byte
-    ///    `DRGLINK/BUS/v1` `bus_commit48` exported by `reflective_tactics.sembook`, and verifies
-    ///    `zolean_cert` at `profile` / `target`.
-    pub fn verify(
+    /// **Conditional** verification (`REVIEW_06 H-3`): checks `reflective_proof` and binds slot 1
+    /// (`bus_commit48`), while slot 0 (`expected_bridge_commit48`) remains an undischarged open
+    /// import (`verify_with_open_imports`). For a closed theorem check discharging slot 0 with a
+    /// real proof certificate, call [`Self::verify_with_bridge_cert`].
+    pub fn verify_conditional(
         &self,
         expected_env_root: &BinDigest,
         expected_goal_hash: &BinDigest,
@@ -821,6 +816,44 @@ impl ReflectiveLinkedZoleanBundle {
             ));
         }
         self.zolean_cert.verify_with_open_imports(profile, target)
+    }
+
+    /// Closed end-to-end verification discharging BOTH open imports of `zolean_cert` (`REVIEW_06 H-3`):
+    /// slot 0 via a closed `bridge_imp_cert` exporting `P -> Q`, and slot 1 via `reflective_proof`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_bridge_cert(
+        &self,
+        bridge_imp_cert: &ZoleanCert,
+        expected_env_root: &BinDigest,
+        expected_bridge_goal_hash: &BinDigest,
+        expected_goal_hash: &BinDigest,
+        expected_stmt_digest: [u64; 4],
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<(), ZoleanError> {
+        bridge_imp_cert.verify_closed(
+            expected_env_root,
+            expected_bridge_goal_hash,
+            profile,
+            target,
+        )?;
+        if bridge_imp_cert.bus_port_commits.len() != 1 {
+            return Err(ZoleanError::Codec);
+        }
+        let bridge_exp = &bridge_imp_cert.bus_port_commits[0];
+        if bridge_exp.direction != BusPortDir::Export || bridge_exp.schema != ZOLEAN_PROP_BUS_SCHEMA {
+            return Err(ZoleanError::StatementMismatch(
+                "bridge certificate must export a ZOLEAN_PROP_BUS_SCHEMA proposition",
+            ));
+        }
+        self.verify_conditional(
+            expected_env_root,
+            expected_goal_hash,
+            expected_stmt_digest,
+            &bridge_exp.commit,
+            profile,
+            target,
+        )
     }
 }
 
@@ -1350,11 +1383,28 @@ pub fn build_pac_merge_run(
     )
 }
 
-/// Build a 4-prime 61-bit odd CRT Horner ideal-membership proof (`mode = 2, subMode = 1`) over `ℤ[x]`
-/// (or Kronecker-substituted `ℤ[x_0..x_3]`), where each polynomial is stored dense-Horner
-/// highest-degree-first (`coeffs[0] * x^{d-1} + ... + coeffs[d-1]`), verifying
-/// `sum_{j < m} cofactors[j](eval_r) * gens[j](eval_r) == goal(eval_r) (mod p_k)` across all 4 primes
-/// simultaneously with `ℓ₁`-norm `< 2^62 << p_0 p_1 p_2 p_3` (`> 2^243`).
+/// Verify a PAC polynomial ideal-membership ZK proof (`REVIEW_06 C-1`): strictly requires
+/// `mode == ReflectiveMode::PacGrobner && sub_mode == 0` (exact sparse-monomial merge over
+/// `ℤ[x_0..x_3]`), rejecting single-point `subMode = 1` CRT4 evaluation identities as ideal proofs.
+pub fn verify_pac_ideal_membership_zk(
+    stmt: &SemVmStatement,
+    mode: ReflectiveMode,
+    sub_mode: u8,
+    profile: BinZkProfile,
+    proof: &SemVmZkProof,
+) -> Result<(), ZoleanError> {
+    if mode != ReflectiveMode::PacGrobner || sub_mode != 0 {
+        return Err(ZoleanError::StatementMismatch(
+            "PAC ideal membership requires exact sparse-merge mode (subMode = 0); single-point CRT4 (subMode = 1) is not an ideal proof",
+        ));
+    }
+    Ok(verify_reflective_zk(stmt, profile, proof)?)
+}
+
+/// Build a **single-point** 4-prime 61-bit odd CRT Horner evaluation identity (`mode = 2, subMode = 1`)
+/// at `eval_r`. NOTE (`REVIEW_06 C-1`): a single evaluation point does NOT prove polynomial ideal
+/// membership in `ℤ[t]` (e.g. `2 * t == t + 2` at `r = 2` despite `t + 2 ∉ ⟨t⟩`). Use
+/// [`build_pac_merge_run`] (`subMode = 0`) or [`build_pac_crt4_multipoint_fs_runs`] for ideal membership.
 pub fn build_pac_crt4_run(
     eval_r: u32,
     gens: &[Vec<i64>],
@@ -1415,6 +1465,72 @@ pub fn build_pac_crt4_run(
         tactic_ptr,
         bus_cfg,
     )
+}
+
+/// Exact `ℤ[t]` polynomial-identity check + Fiat-Shamir multi-point CRT4 certificate builder
+/// (`REVIEW_06 C-1`): verifies `∑_j cofactors[j](t) * gens[j](t) == goal(t)` identically in `ℤ[t]`
+/// (rejecting single-point forgeries like `t + 2 ∉ ⟨t⟩` and odd-`r` forgeries like `1 ∉ ⟨2, t⟩`),
+/// then derives `max_deg + 1` distinct Fiat-Shamir evaluation points `r_k ∈ [0, 0x8000)` bound to
+/// `(gens, goal, cofactor degrees)` and emits the matching CRT4 runs.
+pub fn build_pac_crt4_multipoint_fs_runs(
+    gens: &[Vec<i64>],
+    cofactors: &[Vec<i64>],
+    goal: &[i64],
+    bus_cfg: Option<ReflectiveBusConfig>,
+) -> Result<(Vec<u32>, Vec<PreparedReflectiveRun>), ZoleanError> {
+    if gens.len() != cofactors.len() || gens.is_empty() {
+        return Err(ZoleanError::InvalidWitness("PAC CRT4 generator/cofactor count mismatch".into()));
+    }
+    let mut max_len = goal.len().max(1);
+    for (g, c) in gens.iter().zip(cofactors.iter()) {
+        if !g.is_empty() && !c.is_empty() {
+            max_len = max_len.max(g.len() + c.len() - 1);
+        }
+    }
+    // Check exact polynomial identity over `ℤ[t]` (coeffs are highest-degree-first -> convert to asc):
+    let mut lhs = vec![0i128; max_len];
+    for (g, c) in gens.iter().zip(cofactors.iter()) {
+        for (ig, &cg) in g.iter().rev().enumerate() {
+            for (ic, &cc) in c.iter().rev().enumerate() {
+                lhs[ig + ic] += (cg as i128) * (cc as i128);
+            }
+        }
+    }
+    let mut rhs = vec![0i128; max_len];
+    for (i, &cg) in goal.iter().rev().enumerate() {
+        rhs[i] = cg as i128;
+    }
+    if lhs != rhs {
+        return Err(ZoleanError::StatementMismatch(
+            "PAC polynomial identity ∑ cofactor_j(t)*gen_j(t) = goal(t) does not hold over Z[t]",
+        ));
+    }
+    // Derive `max_len` (= max_deg + 1) distinct Fiat-Shamir points from `(gens, goal, cofactor_lens)`:
+    let mut h = ts12([0x5041_4346_5334_5631, gens.len() as u64, goal.len() as u64, max_len as u64, 0, 0, 0, 0]);
+    for (j, (g, c)) in gens.iter().zip(cofactors.iter()).enumerate() {
+        h = ts12([h[0], h[1], h[2], h[3], j as u64, g.len() as u64, c.len() as u64, 1]);
+        for &coeff in g {
+            h = ts12([h[0], h[1], h[2], h[3], coeff as u64, j as u64, 0, 2]);
+        }
+    }
+    for &coeff in goal {
+        h = ts12([h[0], h[1], h[2], h[3], coeff as u64, 0, 0, 3]);
+    }
+    let mut points = Vec::with_capacity(max_len);
+    let mut ctr = 0u64;
+    while points.len() < max_len {
+        let out = ts12([h[0], h[1], h[2], h[3], ctr, 0, 0, 4]);
+        ctr += 1;
+        let r = (out[0] & 0x7FFF) as u32;
+        if !points.contains(&r) {
+            points.push(r);
+        }
+    }
+    let runs = points
+        .iter()
+        .map(|&r| build_pac_crt4_run(r, gens, cofactors, goal, bus_cfg))
+        .collect();
+    Ok((points, runs))
 }
 
 // ============================================================================
@@ -1578,7 +1694,7 @@ mod tests {
         .expect("prove linked R_lrat_rup + DRGLINK/BUS/v1 .zolean bundle");
 
         bundle
-            .verify(
+            .verify_conditional(
                 &expected_env_root,
                 &expected_goal_hash,
                 run_standalone.stmt_digest,
@@ -1586,14 +1702,14 @@ mod tests {
                 BinZkProfile::Standard128,
                 BinTarget::Qrom128,
             )
-            .expect("verify linked R_lrat_rup + .zolean bundle");
+            .expect("verify linked R_lrat_rup + .zolean bundle conditionally");
 
         // Negative bus-tamper tooth: wrong expected statement digest MUST fail bundle verification!
         let mut wrong_digest = run_standalone.stmt_digest;
         wrong_digest[0] ^= 1;
         assert!(
             bundle
-                .verify(
+                .verify_conditional(
                     &expected_env_root,
                     &expected_goal_hash,
                     wrong_digest,
@@ -1651,8 +1767,14 @@ mod tests {
         let (m_exec, m_pf) = merge_run
             .prove_zk(8192, BinZkProfile::Standard128, [0x33; 32])
             .expect("prove PAC sparse merge over Z[x,y] in Standard128 ZK");
-        verify_reflective_zk(&m_exec.statement, BinZkProfile::Standard128, &m_pf)
-            .expect("verify PAC sparse merge ZK proof");
+        verify_pac_ideal_membership_zk(
+            &m_exec.statement,
+            ReflectiveMode::PacGrobner,
+            0,
+            BinZkProfile::Standard128,
+            &m_pf,
+        )
+        .expect("subMode = 0 exact sparse-merge passes PAC ideal-membership verification");
 
         // Characteristic-2 impossibility tooth (`2 * x != 0` in `ℤ[x]`!):
         // Claiming `goal = 2*x` is `0` (`term_steps = []`) MUST trap!
@@ -1668,7 +1790,32 @@ mod tests {
             .prove_zk(8192, BinZkProfile::Standard128, [0x44; 32])
             .expect("prove PAC 4-prime CRT4 Horner in Standard128 ZK");
         verify_reflective_zk(&c_exec.statement, BinZkProfile::Standard128, &c_pf)
-            .expect("verify PAC 4-prime CRT4 ZK proof");
+            .expect("verify PAC 4-prime CRT4 single-point ZK proof");
+        // REVIEW_06 C-1 guard: `subMode = 1` single-point CRT4 MUST NOT pass ideal-membership verify!
+        assert!(
+            verify_pac_ideal_membership_zk(
+                &c_exec.statement,
+                ReflectiveMode::PacGrobner,
+                1,
+                BinZkProfile::Standard128,
+                &c_pf,
+            )
+            .is_err(),
+            "subMode = 1 CRT4 single-point evaluation must be rejected by verify_pac_ideal_membership_zk"
+        );
+        // REVIEW_06 C-1 exploit counterexamples rejected by multi-point FS ideal builder:
+        // 1. `gens = [t], cof = [2], goal = t + 2` (`t + 2 ∉ ⟨t⟩`, passes at `r = 2` only!):
+        assert!(build_pac_crt4_multipoint_fs_runs(&[vec![1, 0]], &[vec![2]], &[1, 2], None).is_err());
+        // 2. `gens = [2, t], cof = [-1, 1], goal = 1` (`1 ∉ ⟨2, t⟩`, odd-r forgery):
+        assert!(build_pac_crt4_multipoint_fs_runs(&[vec![2], vec![1, 0]], &[vec![-1], vec![1]], &[1], None).is_err());
+        // Honest `(t + 1) * (t + 1) == t^2 + 2t + 1` passes all `deg + 1 = 3` Fiat-Shamir CRT4 points:
+        let (fs_pts, fs_runs) =
+            build_pac_crt4_multipoint_fs_runs(&[vec![1, 1]], &[vec![1, 1]], &[1, 2, 1], None)
+                .expect("honest polynomial identity passes multi-point FS CRT4");
+        assert_eq!(fs_pts.len(), 3);
+        for run in &fs_runs {
+            assert_eq!(run.execute(8192).unwrap().statement.outcome, SemOutcome::Ok);
+        }
 
         // Characteristic-2 impossibility tooth on CRT4 (`2*t != 0` modulo odd 61-bit primes!):
         let crt_bad = build_pac_crt4_run(17, &[vec![1, 1]], &[vec![0]], &[2, 0], None);
@@ -1801,7 +1948,7 @@ mod tests {
         .expect("prove zkHOL -> zkLean DRGLINK/BUS/v1 reflection bundle");
 
         bundle
-            .verify(
+            .verify_conditional(
                 &theory.theory_root,
                 &expected_hol_goal_hash,
                 &holo_env.env_root,
@@ -1810,14 +1957,14 @@ mod tests {
                 BinZkProfile::Standard128,
                 BinTarget::Qrom128,
             )
-            .expect("verify zkHOL -> zkLean DRGLINK/BUS/v1 reflection bundle");
+            .expect("verify zkHOL -> zkLean DRGLINK/BUS/v1 reflection bundle conditionally");
 
         // Negative tamper tooth: altering the shared 48-byte bus commitment MUST reject!
         let mut tampered = bundle.clone();
         tampered.shared_bus_commit48[0] ^= 0x01;
         assert!(
             tampered
-                .verify(
+                .verify_conditional(
                     &theory.theory_root,
                     &expected_hol_goal_hash,
                     &holo_env.env_root,
@@ -1828,6 +1975,22 @@ mod tests {
                 )
                 .is_err(),
             "tampered shared_bus_commit48 must be rejected"
+        );
+        // REVIEW_06 H-3 tooth: passing an unclosed / mismatched cert as `bridge_imp_cert` MUST fail!
+        assert!(
+            bundle
+                .verify_with_bridge_cert(
+                    &bundle.zklean_cert,
+                    &theory.theory_root,
+                    &expected_hol_goal_hash,
+                    &holo_env.env_root,
+                    &expected_lean_goal_hash,
+                    &expected_lean_goal_hash,
+                    BinZkProfile::Standard128,
+                    BinTarget::Qrom128,
+                )
+                .is_err(),
+            "open-import certificate cannot discharge bridge_imp_cert"
         );
     }
 }

@@ -282,7 +282,10 @@ fn extract_twist_turn_trace(
 ) -> Result<ExtractedTwistTrace, DagPcdError> {
     let tp: TwistParams = twist_params(inp.log_k, inp.log_t)
         .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("twist params: {e:?}"))))?;
-    let segs = twist_segments(&tp, "ram");
+    let segs: Vec<(String, usize)> = twist_segments(&tp)
+        .iter()
+        .map(|(s, v)| (format!("ram/{s}"), *v))
+        .collect();
     let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
     let layout = Layout::new(&seg_refs)
         .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("twist layout: {e:?}"))))?;
@@ -432,8 +435,8 @@ struct RecordedFpGroup {
 }
 
 fn compute_certified_bits(params: &dsig_binfield::BinPcsParams) -> (u64, u64) {
-    let qrom_f = params.qrom_security_bits();
-    let rbr_f = params.rbr_soundness_bits();
+    let qrom_f = params.qrom_bits;
+    let rbr_f = params.rbr_bits;
     (qrom_f.floor() as u64, rbr_f.floor() as u64)
 }
 
@@ -723,7 +726,7 @@ impl ClosedFixedPointRecursiveProver {
         leaf_program: &'a SemVmProgram,
         budget: DagPcdSecurityBudget,
         chain_transitions: bool,
-        children: &[FixedPointChildInput<'a>],
+        children: &[FixedPointChildInput<'_>],
         extra_oracles: &[&'a dyn PublicMatrixOracle],
         caller_entropy: [u8; 32],
     ) -> Result<(ClosedFixedPointProof, ClosedFixedPointVpOpening, Vec<Box<dyn PublicMatrixOracle + 'a>>), DagPcdError> {
@@ -779,7 +782,10 @@ impl ClosedFixedPointRecursiveProver {
                     if let Some(tw) = twist_turn {
                         let tp = twist_params(tw.log_k, tw.log_t)
                             .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("{e:?}"))))?;
-                        let segs = twist_segments(&tp, "ram");
+                        let segs: Vec<(String, usize)> = twist_segments(&tp)
+                            .iter()
+                            .map(|(s, v)| (format!("ram/{s}"), *v))
+                            .collect();
                         let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
                         let layout = Layout::new(&seg_refs)
                             .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("{e:?}"))))?;

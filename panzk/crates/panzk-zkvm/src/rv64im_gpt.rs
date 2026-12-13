@@ -48,6 +48,8 @@ pub const DOM_RV64_RAM_EV: u64 = 0x5256_3634_524D_4556;
 pub const DOM_RV64_MMAP_HI: u64 = 0x5256_3634_4D4D_4849;
 /// Domain tag `"RV64PRTL"` matching `PanZk.Zkvm.Rv64ImGptMmap.domRv64Portal`.
 pub const DOM_RV64_PORTAL: u64 = 0x5256_3634_5052_544C;
+/// Domain tag `"RV64PROG"` binding ELF text words + GPT address space + boot regs (`REVIEW_05 #6`).
+pub const DOM_RV64_PROG: u64 = 0x5256_3634_5052_4F47;
 /// Domain tag `"RV64STLD"` matching `PanZk.Zkvm.Rv64ImGptMmap.domRv64Settled`.
 pub const DOM_RV64_SETTLED: u64 = 0x5256_3634_5354_4C44;
 /// Domain tag compressing a 48-byte [`UmemRoot`] into a 256-bit `sem_vm` boundary root.
@@ -731,10 +733,57 @@ pub fn compress_rv64_umem_root(root: UmemRoot) -> [u64; 4] {
     ])
 }
 
+/// Canonical code-and-GPT statement digest matching `R_0` + `R_9` (`rv64_gpt_code_hash`) in Lean.
+pub fn compute_rv64_program_gpt_digest(
+    gpt: &GptAddressSpace,
+    boot: &Rv64BootRegs,
+) -> Result<[u64; 4], Rv64GptError> {
+    let b1 = ts12([
+        DOM_RV64_PROG,
+        gpt.root_guard,
+        gpt.root_guard_bits,
+        gpt.root_radix_bits,
+        gpt.root_rights.0,
+        gpt.slots.len() as u64,
+        boot.init_pc,
+        boot.sp,
+    ]);
+    let mut acc = ts12([b1[0], b1[1], b1[2], b1[3], boot.a1, boot.a2, boot.a3, boot.a7]);
+    for (idx, slot) in gpt.slots.iter().enumerate() {
+        let (g, gb, rb, rts, kind, n_w, backing_id) = match slot {
+            None => (0, 0, 0, 0, 0, 0, 0),
+            Some(leaf) => {
+                let (kind, n_w, backing_id) = match &leaf.backing {
+                    FrameBacking::MutableTwistRam { ram_base_word, num_words } => {
+                        (0, *num_words, *ram_base_word)
+                    }
+                    FrameBacking::MmapVerifiedProofData { words, .. } => (1, words.len() as u64, 0),
+                    FrameBacking::MmapSemanticPortal { portal_id, .. } => (2, 1, *portal_id),
+                };
+                (leaf.guard, leaf.guard_bits, leaf.radix_bits, leaf.rights.0, kind, n_w, backing_id)
+            }
+        };
+        let h1 = ts12([acc[0], acc[1], acc[2], acc[3], g, gb, rb, rts]);
+        acc = ts12([h1[0], h1[1], h1[2], h1[3], kind, n_w, idx as u64, backing_id]);
+    }
+    let text_words = match gpt.slots.get(1).and_then(|s| s.as_ref()) {
+        Some(GptCNode { backing: FrameBacking::MmapVerifiedProofData { words, .. }, .. }) => words,
+        _ => return Err(Rv64GptError::InvalidElf("GPT slot 1 must hold MmapVerifiedProofData text")),
+    };
+    let n_pairs = text_words.len().div_ceil(2);
+    for p in 0..n_pairs {
+        let cw0 = text_words[2 * p];
+        let cw1 = text_words.get(2 * p + 1).copied().unwrap_or(0);
+        acc = ts12([acc[0], acc[1], acc[2], acc[3], cw0, cw1, p as u64, 1]);
+    }
+    Ok(acc)
+}
+
 /// Exact Rust mirror of Lean `PanZk.Zkvm.Rv64ImGptMmap.rv64SettledRoot`.
 pub fn rv64_settled_root(
     pre_mem: [u64; 4],
     post_mem: [u64; 4],
+    program_gpt_digest: [u64; 4],
     ev_acc: [u64; 4],
     final_a0: u64,
     mmap_c48: &BinDigest,
@@ -760,8 +809,12 @@ pub fn rv64_settled_root(
         m_bus[0], m_bus[1], m_bus[2], m_bus[3],
         p_bus[0], p_bus[1], p_bus[2], p_bus[3],
     ]);
-    let io_h = ts12([
+    let ev_prog_h = ts12([
+        program_gpt_digest[0], program_gpt_digest[1], program_gpt_digest[2], program_gpt_digest[3],
         ev_acc[0], ev_acc[1], ev_acc[2], ev_acc[3],
+    ]);
+    let io_h = ts12([
+        ev_prog_h[0], ev_prog_h[1], ev_prog_h[2], ev_prog_h[3],
         bp_h[0], bp_h[1], bp_h[2], bp_h[3],
     ]);
     ts12([
@@ -1006,9 +1059,18 @@ pub fn trace_rv64_guest(
                     twist_events_emitted += 1;
                     (w, w)
                 }
-                FrameBacking::MmapVerifiedProofData { words, .. } => {
+                FrameBacking::MmapVerifiedProofData { words, const_id, .. } => {
+                    if *const_id != 0 && words.len() != 8 {
+                        return Err(Rv64GptError::GuestTrap(
+                            "authenticated MmapVerifiedProofData must have exactly 8 words",
+                        ));
+                    }
+                    let idx = d_res.word_idx as usize;
+                    let w = *words
+                        .get(idx)
+                        .ok_or(Rv64GptError::GuestTrap("mmap load index out of bounds"))?;
                     mmap_loads_executed += 1;
-                    (words[d_res.word_idx as usize], 0)
+                    (w, 0)
                 }
                 FrameBacking::MmapSemanticPortal { .. } => {
                     return Err(Rv64GptError::GuestTrap("cannot data-load from semantic portal"));
@@ -1369,7 +1431,24 @@ fn push_pred_app4(exprs: &mut Vec<ZoleanExprKind>, const_id: u64, ulst_nil: u32,
     cur
 }
 
-/// Build the `.zolean` [`HolographicEnv`] certifying an 8-word zero-copy `MmapVerifiedProofData` object.
+impl CertifiedMmapZoleanEnv {
+    /// True iff `self.env` contains zero synthetic `ZoleanDeclKind::Axiom` entries (`REVIEW_05 #8`).
+    pub fn is_synthetic_axiom_free(&self) -> bool {
+        !self.env.entries.iter().any(|e| {
+            matches!(
+                e,
+                ZoleanEnvEntry::DeclTyping {
+                    decl_kind: ZoleanDeclKind::Axiom,
+                    ..
+                }
+            )
+        })
+    }
+}
+
+/// Build the synthetic-axiom-free `.zolean` [`HolographicEnv`] (`ZoleanDeclKind::Defn`, zero
+/// `ZoleanDeclKind::Axiom` entries) for a verified 8-word `MmapVerifiedProofData` object.
+/// Verifiers must pin `expected_zolean_env_root` to a `CertValidator`-checked environment.
 pub fn build_certified_mmap_zolean_env(words8: &[u64; 8]) -> Result<CertifiedMmapZoleanEnv, Rv64GptError> {
     let (d_lo, _) = mmap_obj_digest48(words8);
     let levels = vec![ZoleanLevelKind::ListNil];
@@ -1399,7 +1478,7 @@ pub fn build_certified_mmap_zolean_env(words8: &[u64; 8]) -> Result<CertifiedMma
     let env = HolographicEnv::build(vec![ZoleanEnvEntry::DeclTyping {
         const_id: CERTIFIED_MMAP_THM_CONST_ID,
         num_us: 0,
-        decl_kind: ZoleanDeclKind::Axiom,
+        decl_kind: ZoleanDeclKind::Defn,
         raw_hash: obj_expr_hash,
     }]);
 
@@ -1414,11 +1493,17 @@ pub fn build_certified_mmap_zolean_env(words8: &[u64; 8]) -> Result<CertifiedMma
     })
 }
 
-/// Build the `.zolean` witness exporting `⊢ CertifiedMmapProofObj(dLo)` across salted 48-byte `DRGLINK/BUS/v1`.
+/// Build the `.zolean` witness exporting `⊢ CertifiedMmapProofObj(dLo)` across salted 48-byte
+/// `DRGLINK/BUS/v1` using non-axiom `ZoleanDeclKind::Defn` (`REVIEW_05 #8`).
 pub fn build_certified_mmap_zolean_witness(
     zenv: &CertifiedMmapZoleanEnv,
     mmap_salt: [u64; 4],
-) -> ZoleanWitness {
+) -> Result<ZoleanWitness, Rv64GptError> {
+    if !zenv.is_synthetic_axiom_free() {
+        return Err(Rv64GptError::ZoleanCertMismatch(
+            "CertifiedMmapZoleanEnv must not contain synthetic ZoleanDeclKind::Axiom entries",
+        ));
+    }
     let bus_ports = vec![ZoleanBusWitness {
         direction: BusPortDir::Export,
         schema: ZOLEAN_PROP_BUS_SCHEMA,
@@ -1440,7 +1525,7 @@ pub fn build_certified_mmap_zolean_witness(
             force_cut: false,
             rule: ZoleanFactRule::CiteEnv {
                 sub: 0,
-                decl_kind: ZoleanDeclKind::Axiom,
+                decl_kind: ZoleanDeclKind::Defn,
                 env_idx: 0,
                 raw_hash: zenv.obj_expr_hash,
                 poly_prem: None,
@@ -1461,7 +1546,7 @@ pub fn build_certified_mmap_zolean_witness(
             rule: ZoleanFactRule::EqStruct { sub: 6, p1: Some(0), p2: None },
         },
     ];
-    ZoleanWitness {
+    Ok(ZoleanWitness {
         levels: zenv.levels.clone(),
         exprs: zenv.exprs.clone(),
         facts,
@@ -1470,7 +1555,7 @@ pub fn build_certified_mmap_zolean_witness(
         bus_ports,
         nat_env_idx: None,
         reflect: None,
-    }
+    })
 }
 
 /// Twist RAM layout for the 16-word, 16-cycle `MutableTwistRam` stack/heap frame.
@@ -1492,6 +1577,7 @@ pub fn rv64_twist_layout() -> Result<(TwistParams, Layout), Rv64GptError> {
 pub struct Rv64GptMmapCert {
     pub profile: BinZkProfile,
     pub book_digest: BinDigest,
+    pub program_gpt_digest: [u64; 4],
     pub final_a0: u64,
     pub final_ev_acc: [u64; 4],
     pub sem_statement: SemVmStatement,
@@ -1669,9 +1755,11 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
     if sem_exec.statement.outcome != SemOutcome::Ok {
         return Err(Rv64GptError::CircuitTrapped(sem_exec.statement.outcome));
     }
+    let program_gpt_digest = compute_rv64_program_gpt_digest(&gpt, &boot)?;
     let expected_settled = rv64_settled_root(
         pre_mem,
         post_mem,
+        program_gpt_digest,
         trace.final_ev_acc,
         trace.final_a0,
         &mmap_bus_commit48,
@@ -1685,13 +1773,14 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
 
     // 4. Prove hiding `.zolean` certificate exporting `⊢ CertifiedMmapProofObj(dLo)` over `mmap_bus_commit48`:
     let zenv = build_certified_mmap_zolean_env(&mmap_proof_words8)?;
-    let zwit = build_certified_mmap_zolean_witness(&zenv, mmap_salt);
+    let zwit = build_certified_mmap_zolean_witness(&zenv, mmap_salt)?;
     let zseed = os_fresh_seed(SEED_DOM_ZOLEAN, caller_entropy)?;
     let zolean_mmap_cert = ZoleanCert::prove_zklean_zk(&zenv.env, &zwit, profile, zseed)?;
 
     let cert = Rv64GptMmapCert {
         profile,
         book_digest: *prog.book_digest(),
+        program_gpt_digest,
         final_a0: trace.final_a0,
         final_ev_acc: trace.final_ev_acc,
         sem_statement: sem_exec.statement,
@@ -1711,6 +1800,7 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
 /// proof, and the exact 48-byte `DRGLINK/BUS/v1` `.zolean` proof-object link!
 pub fn verify_rv64_elf_gpt_mmap_zk(
     cert: &Rv64GptMmapCert,
+    expected_program_gpt_digest: &[u64; 4],
     expected_zolean_env_root: &BinDigest,
     expected_zolean_goal_hash: &BinDigest,
     profile: BinZkProfile,
@@ -1718,6 +1808,9 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
     let prog = pinned_rv64im_gpt_program()?;
     if cert.book_digest != *prog.book_digest() {
         return Err(Rv64GptError::BookDigestMismatch);
+    }
+    if cert.program_gpt_digest != *expected_program_gpt_digest {
+        return Err(Rv64GptError::SettledRootMismatch);
     }
     if cert.sem_statement.entry_region != 0 || cert.sem_statement.outcome != SemOutcome::Ok {
         return Err(Rv64GptError::CircuitTrapped(cert.sem_statement.outcome));
@@ -1733,12 +1826,13 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
         return Err(Rv64GptError::BusPortLinkMismatch("UmemTwistCo boundary roots mismatch"));
     }
 
-    // 2. Verify `settled_root` cryptographically pins `(pre_mem, post_mem, ev_acc, final_a0, mmap_c48, portal_c48)`:
+    // 2. Verify `settled_root` cryptographically pins `(pre_mem, post_mem, program_gpt_digest, ev_acc, final_a0, mmap_c48, portal_c48)`:
     let pre_mem = compress_rv64_umem_root(cert.pre_umem_root);
     let post_mem = compress_rv64_umem_root(cert.post_umem_root);
     let expected_settled = rv64_settled_root(
         pre_mem,
         post_mem,
+        *expected_program_gpt_digest,
         cert.final_ev_acc,
         cert.final_a0,
         &cert.mmap_bus_commit48,
@@ -1867,7 +1961,7 @@ mod tests {
         init_ram[0] = 0xABCD_0001;
 
         let t0 = std::time::Instant::now();
-        let (cert, trace, zenv, _gpt) = prove_rv64_elf_gpt_mmap_zk(
+        let (cert, trace, zenv, gpt) = prove_rv64_elf_gpt_mmap_zk(
             &elf,
             mmap_proof_words8,
             1, // `PORTAL_TURBOSHAKE_POLY_MAC_V1`
@@ -1878,6 +1972,18 @@ mod tests {
             [0x77; 32],
         )
         .expect("Standard128 RV64IM + GptCNode + Mmap + Portal + Twist + Zolean must prove");
+        assert!(zenv.is_synthetic_axiom_free(), "REVIEW_05 #8: CertifiedMmapZoleanEnv must be axiom-free");
+        let expected_boot = Rv64BootRegs {
+            init_pc: text_vaddr,
+            sp: gpt.slot_vaddr(2, 0, 12),
+            a0: 42_000,
+            a1: 0,
+            a2: gpt.slot_vaddr(3, 0x42, 12),
+            a3: gpt.slot_vaddr(4, 0, 12),
+            a7: 93,
+        };
+        let expected_prog_gpt = compute_rv64_program_gpt_digest(&gpt, &expected_boot).unwrap();
+        assert_eq!(cert.program_gpt_digest, expected_prog_gpt);
         let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         // Verify architectural & zero-copy execution invariants:
@@ -1914,6 +2020,7 @@ mod tests {
         let tv = std::time::Instant::now();
         verify_rv64_elf_gpt_mmap_zk(
             &cert,
+            &expected_prog_gpt,
             &zenv.env.env_root,
             &zenv.goal_hash,
             BinZkProfile::Standard128,
@@ -1926,12 +2033,28 @@ mod tests {
             cert.sem_proof.byte_len()
         );
 
+        // REVIEW_05 #6 negative tooth: wrong expected ELF/GPT digest must be rejected!
+        let mut wrong_prog_gpt = expected_prog_gpt;
+        wrong_prog_gpt[0] ^= 1;
+        assert!(
+            verify_rv64_elf_gpt_mmap_zk(
+                &cert,
+                &wrong_prog_gpt,
+                &zenv.env.env_root,
+                &zenv.goal_hash,
+                BinZkProfile::Standard128,
+            )
+            .is_err(),
+            "mismatched expected_program_gpt_digest must be rejected"
+        );
+
         // Tampered 48-byte `DRGLINK/BUS/v1` `mmap_bus_commit48` or `portal_bus_commit48` must fail verification!
         let mut bad_mmap = cert.clone();
         bad_mmap.mmap_bus_commit48[0] ^= 1;
         assert!(
             verify_rv64_elf_gpt_mmap_zk(
                 &bad_mmap,
+                &expected_prog_gpt,
                 &zenv.env.env_root,
                 &zenv.goal_hash,
                 BinZkProfile::Standard128,
@@ -1945,6 +2068,7 @@ mod tests {
         assert!(
             verify_rv64_elf_gpt_mmap_zk(
                 &bad_portal,
+                &expected_prog_gpt,
                 &zenv.env.env_root,
                 &zenv.goal_hash,
                 BinZkProfile::Standard128,
@@ -2158,5 +2282,43 @@ mod tests {
         let trace_x0 = trace_rv64_guest(&g_x0, &boot_ok_vaddr, [0; RV64_TWIST_WORDS], 16).unwrap();
         assert_eq!(trace_x0.final_regs[0], 0);
         assert_eq!(trace_x0.final_a0, 0);
+
+        // 5. REVIEW_05 #11: 9-word `MmapVerifiedProofData` rejected by BOTH Rust tracer AND `R_0` circuit (`mNumW == 8`)!
+        let mut g_9w = g_ld.clone();
+        if let Some(Some(leaf)) = g_9w.slots.get_mut(3)
+            && let FrameBacking::MmapVerifiedProofData { words, .. } = &mut leaf.backing
+        {
+            words.push(0xBAD_9999);
+        }
+        assert!(
+            trace_rv64_guest(&g_9w, &boot_ok_vaddr, [0; RV64_TWIST_WORDS], 16).is_err(),
+            "9-word MmapVerifiedProofData must be refused by trace_rv64_guest"
+        );
+        let (cfg_9w, arena_9w) = pack_rv64_gpt_initial_arena(
+            &g_9w,
+            3,
+            None,
+            &boot_ok_vaddr,
+            [0; 4],
+            [0; 4],
+            &dummy_hints,
+        );
+        let exec_9w = prog.execute(0, cfg_9w, 0, 128, [0; 4], arena_9w).unwrap();
+        assert_eq!(
+            exec_9w.statement.outcome,
+            SemOutcome::Trap,
+            "9-word MmapVerifiedProofData must trap R_0 (mNumW == 8)"
+        );
+
+        // 6. REVIEW_05 #8: synthetic ZoleanDeclKind::Axiom env is rejected by witness builder!
+        let mut ax_env = build_certified_mmap_zolean_env(&mmap_words).unwrap();
+        ax_env.env = HolographicEnv::build(vec![ZoleanEnvEntry::DeclTyping {
+            const_id: CERTIFIED_MMAP_THM_CONST_ID,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Axiom,
+            raw_hash: ax_env.obj_expr_hash,
+        }]);
+        assert!(!ax_env.is_synthetic_axiom_free());
+        assert!(build_certified_mmap_zolean_witness(&ax_env, mmap_salt).is_err());
     }
 }

@@ -32,7 +32,9 @@ def domRv64RamEv : BitVec 64 := 0x52563634524D4556#64
 def domRv64MmapHi : BitVec 64 := 0x525636344D4D4849#64
 /-- Domain tag `"RV64PRTL"` for `MmapSemanticPortal` native accelerator & statement hashing. -/
 def domRv64Portal : BitVec 64 := 0x525636345052544C#64
-/-- Domain tag `"RV64STLD"` binding `(preMemRoot, postMemRoot, finalA0, evAcc, mmapC48, portalC48)` in `settled_root`. -/
+/-- Domain tag `"RV64PROG"` binding ELF text words + GPT address space + boot regs (`REVIEW_05 #6`). -/
+def domRv64Prog : BitVec 64 := 0x5256363450524F47#64
+/-- Domain tag `"RV64STLD"` binding `(preMemRoot, postMemRoot, progGptDigest, finalA0, evAcc, mmapC48, portalC48)` in `settled_root`. -/
 def domRv64Settled : BitVec 64 := 0x5256363453544C44#64
 /-- Canonical `.zolean` `DRGLINK/BUS/v1` proposition schema `"PROPV1"`. -/
 def schemaZoleanPropV1 : BitVec 64 := 0x000050524F505631#64
@@ -140,26 +142,28 @@ theorem rv64PredExprHashDirect_eq_exprHash (H : Sponge64) (env : PanZk.ZkLean.En
   rw [hA _ (.lit (.natVal w.2.2.1.toNat)) rfl rfl rfl rfl (by simp [isCtorNF, hNoCtor]) rfl rfl]
   rw [hA _ (.lit (.natVal w.2.2.2.toNat)) rfl rfl rfl rfl (by simp [isCtorNF, hNoCtor]) rfl rfl]
 
-/-- Final 256-bit `sem_vm` `settled_root` binding `(preMemRoot, postMemRoot, finalA0, evAcc, mmapC48, portalC48)`. -/
-def rv64SettledRoot (H : Sponge64) (preMem postMem evAcc : Hash256)
+/-- Final 256-bit `sem_vm` `settled_root` binding `(preMemRoot, postMemRoot, progGptDigest, finalA0, evAcc, mmapC48, portalC48)`. -/
+def rv64SettledRoot (H : Sponge64) (preMem postMem progDig evAcc : Hash256)
     (finalA0 : BitVec 64) (mmapC48 portalC48 : Hash384) : Hash256 :=
   let memH := hashPair H preMem postMem
   let mBus := H (domRv64Settled, finalA0,
                  mmapC48.1, mmapC48.2.1, mmapC48.2.2.1, mmapC48.2.2.2.1, mmapC48.2.2.2.2.1, mmapC48.2.2.2.2.2)
   let pBus := H (domRv64Settled ^^^ 1#64, evAcc.1 ^^^ evAcc.2.1,
                  portalC48.1, portalC48.2.1, portalC48.2.2.1, portalC48.2.2.2.1, portalC48.2.2.2.2.1, portalC48.2.2.2.2.2)
-  let ioH := hashPair H evAcc (hashPair H mBus pBus)
+  let evProgH := hashPair H progDig evAcc
+  let ioH := hashPair H evProgH (hashPair H mBus pBus)
   hashPair H memH ioH
 
 theorem rv64SettledRoot_inj {H : Sponge64} (hH : SpongeCollisionFree H)
-    {pre₁ pre₂ post₁ post₂ ev₁ ev₂ : Hash256} {a₁ a₂ : BitVec 64}
+    {pre₁ pre₂ post₁ post₂ prog₁ prog₂ ev₁ ev₂ : Hash256} {a₁ a₂ : BitVec 64}
     {m₁ m₂ p₁ p₂ : Hash384}
-    (heq : rv64SettledRoot H pre₁ post₁ ev₁ a₁ m₁ p₁ = rv64SettledRoot H pre₂ post₂ ev₂ a₂ m₂ p₂) :
-    pre₁ = pre₂ ∧ post₁ = post₂ ∧ ev₁ = ev₂ ∧ a₁ = a₂ ∧ m₁ = m₂ ∧ p₁ = p₂ := by
+    (heq : rv64SettledRoot H pre₁ post₁ prog₁ ev₁ a₁ m₁ p₁ = rv64SettledRoot H pre₂ post₂ prog₂ ev₂ a₂ m₂ p₂) :
+    pre₁ = pre₂ ∧ post₁ = post₂ ∧ prog₁ = prog₂ ∧ ev₁ = ev₂ ∧ a₁ = a₂ ∧ m₁ = m₂ ∧ p₁ = p₂ := by
   unfold rv64SettledRoot at heq
   obtain ⟨hmem, hio⟩ := hashPair_inj hH heq
   obtain ⟨hpre, hpost⟩ := hashPair_inj hH hmem
-  obtain ⟨hev, hbp⟩ := hashPair_inj hH hio
+  obtain ⟨hevProg, hbp⟩ := hashPair_inj hH hio
+  obtain ⟨hprog, hev⟩ := hashPair_inj hH hevProg
   obtain ⟨hm, hp⟩ := hashPair_inj hH hbp
   obtain ⟨_, ha, m0, m1, m2, m3, m4, m5⟩ := block64_eq (hH _ _ hm)
   obtain ⟨_, _, p0, p1, p2, p3, p4, p5⟩ := block64_eq (hH _ _ hp)
@@ -169,7 +173,7 @@ theorem rv64SettledRoot_inj {H : Sponge64} (hH : SpongeCollisionFree H)
   rcases p₂ with ⟨pb0, pb1, pb2, pb3, pb4, pb5⟩
   simp only at m0 m1 m2 m3 m4 m5 p0 p1 p2 p3 p4 p5
   subst m0 m1 m2 m3 m4 m5 p0 p1 p2 p3 p4 p5
-  exact ⟨hpre, hpost, hev, ha, rfl, rfl⟩
+  exact ⟨hpre, hpost, hprog, hev, ha, rfl, rfl⟩
 
 /-! ### `SemDsl` Hardware Primitives & Ragged `RV64IM + GptCNode + Mmap` Regions -/
 
@@ -803,28 +807,60 @@ def rv64StepProg : SemM (W .consPtr) := do
     let r ← callNextW one nextPc nextTapePtr (nextRegs31 ++ [gptRootPtr, nextEvPtr])
     return r.toConsPtr
 
+/-- **`R_9`: `rv64_gpt_code_hash` (`cost = 1`, `ncarry = 6`):**
+Hashes every GPT leaf descriptor (`mode = 0`) and every ELF text code word pair (`mode = 1`),
+binding guest code and guarded address space into `rv64SettledRoot` (`REVIEW_05 #6`). -/
+def rv64GptCodeHashProg : SemM (W .hashPtr) := do
+  let idx ← arg0W
+  let endIdx ← arg1W
+  let mode ← carryInW 0
+  let basePtr ← carryInW 1
+  let a0 ← carryInW 2; let a1 ← carryInW 3; let a2 ← carryInW 4; let a3 ← carryInW 5
+  let z ← constW 0#64; let one ← constW 1#64; let selfId ← constW 9#64
+  let more ← ltW idx endIdx
+  sem_if more then do
+    let isCode ← neZeroW mode
+    let nextH ← sem_if isCode then do
+      let p ← (basePtr +w idx)
+      let (cw0, cw1) ← consReadW p.toConsPtr
+      hash8W a0 a1 a2 a3 cw0 cw1 idx one
+    else do
+      let lp ← (basePtr +w (← shlW idx 2))
+      let (g, gb, rb, rts) ← hashReadW lp.toHashPtr
+      let (kind, dPtr, nW, _) ← hashReadW (← addKW lp 2#64).toHashPtr
+      let backingId ← muxW (← eqW kind one) z dPtr
+      let h1 ← hash8W a0 a1 a2 a3 g gb rb rts
+      hash8W h1.1 h1.2.1 h1.2.2.1 h1.2.2.2 kind nW idx backingId
+    let nextIdx ← addKW idx 1#64
+    let r ← callW selfId nextIdx endIdx [mode, basePtr, nextH.1, nextH.2.1, nextH.2.2.1, nextH.2.2.2]
+    return r.toHashPtr
+  else
+    hashAllocW a0 a1 a2 a3
+
 /-- **`R_0`: `rv64_boot_entry` (Boot Authenticator & `DRGLINK/BUS/v1` `settled_root` Pin, `cost = 3`).**
-1. Authenticates the zero-copy `MmapVerifiedProofData` object's 8 arena words against its 48-byte
-   `objDigest48` and `.zolean` `DRGLINK/BUS/v1` `busPortCommit48`;
-2. Anchors `R_1` (`rv64_step`) at physical row `0` via `callRow0W 1`;
-3. Pins `(preMemRoot, postMemRoot, finalA0, finalEvAcc, mmapBusCommit48, portalBusCommit48)` in `settled_root`. -/
+1. Authenticates the 8-word `MmapVerifiedProofData` object (`mNumW == 8`, `#11`) against `DRGLINK/BUS/v1`;
+2. Computes canonical `programGptDigest` over boot regs, all GPT slots, and all ELF text words (`R_9`, `#6`);
+3. Anchors `R_1` (`rv64_step`) at physical row `0` via `callRow0W 1` and binds everything in `settled_root`. -/
 def rv64BootEntryProg : SemM (W .hashPtr) := do
   let cfgPtr ← arg0W
   let initA0 ← arg1W
-  let z ← constW 0#64
+  let z ← constW 0#64; let one ← constW 1#64
   let (initPc, gptRootPtr, mmapSlotIdx, initTapePtr) ← hashReadW cfgPtr.toHashPtr
   let preMem ← hashReadW (← addKW cfgPtr 2#64).toHashPtr
   let postMem ← hashReadW (← addKW cfgPtr 4#64).toHashPtr
   let (initSp, initA1, initA2, initA3) ← hashReadW (← addKW cfgPtr 6#64).toHashPtr
   let (initA7, portalMetaPtr) ← consReadW (← addKW cfgPtr 8#64).toConsPtr
-  -- 1. Verify zero-copy `MmapVerifiedProofData` slot in `GptRootCNode` against 48B `DRGLINK/BUS/v1`:
+  -- 1. Authenticate GPT root + `MmapVerifiedProofData` slot (`mNumW == 8`, `#11`) against 48B `DRGLINK/BUS/v1`:
+  let (rG, rGB, rRB, rRts) ← hashReadW gptRootPtr.toHashPtr
   let gp2 ← addKW gptRootPtr 2#64
   let (leafTblPtr, numSlots, _, _) ← hashReadW gp2.toHashPtr
+  requireLtW one numSlots
   requireLtW mmapSlotIdx numSlots
   let mLeafPtr ← (leafTblPtr +w (← shlW mmapSlotIdx 2))
   let (_, _, _, mRights) ← hashReadW mLeafPtr.toHashPtr
   let (mKind, mDataPtr, mNumW, mMetaPtr) ← hashReadW (← addKW mLeafPtr 2#64).toHashPtr
-  requireEqW mKind (← constW 1#64)
+  requireEqW mKind one
+  requireEqW mNumW (← constW 8#64)
   requireEqW (← (mRights &&w (← constW protWrite))) z
   let loQ ← hashReadW mDataPtr.toHashPtr
   let hiQ ← hashReadW (← addKW mDataPtr 2#64).toHashPtr
@@ -839,6 +875,17 @@ def rv64BootEntryProg : SemM (W .hashPtr) := do
   let gotMc ← rv64BusCommit48W mSchema eh.1 eh.2.1 eh.2.2.1 eh.2.2.2 ms0 ms1 ms2 ms3
   requireEqW gotMc.1 mb0; requireEqW gotMc.2.1 mb1; requireEqW gotMc.2.2.1 mb2
   requireEqW gotMc.2.2.2.1 mb3; requireEqW gotMc.2.2.2.2.1 mb4; requireEqW gotMc.2.2.2.2.2 mb5
+  -- 1b. Hash boot config + all GPT leaves + all slot-1 ELF text words via `R_9` (`#6`):
+  let b1 ← hash8W (← constW domRv64Prog) rG rGB rRB rRts numSlots initPc initSp
+  let b2 ← hash8W b1.1 b1.2.1 b1.2.2.1 b1.2.2.2 initA1 initA2 initA3 initA7
+  let r9Id ← constW 9#64
+  let gptAccPtr ← callW r9Id z numSlots [z, leafTblPtr, b2.1, b2.2.1, b2.2.2.1, b2.2.2.2]
+  let (ga0, ga1, ga2, ga3) ← hashReadW gptAccPtr.toHashPtr
+  let (tKind, tDataPtr, tNumW, _) ← hashReadW (← addKW leafTblPtr 6#64).toHashPtr
+  requireEqW tKind one
+  let tPairs ← shrW (← addKW tNumW 1#64) 1
+  let progDigPtr ← callW r9Id z tPairs [one, tDataPtr, ga0, ga1, ga2, ga3]
+  let progDig ← hashReadW progDigPtr.toHashPtr
   -- 2. Read `portalBusCommit48` (`0` if unused, or verified by `R_6` when invoked) and launch `R_1`:
   let (_, pb0, pb1, pb2) ← hashReadW portalMetaPtr.toHashPtr
   let (pb3, pb4, pb5, _) ← hashReadW (← addKW portalMetaPtr 2#64).toHashPtr
@@ -862,7 +909,8 @@ def rv64BootEntryProg : SemM (W .hashPtr) := do
   let evMix ← (finEv.1 ^w finEv.2.1)
   let pBus ← hash8W dSt1 evMix pb0 pb1 pb2 pb3 pb4 pb5
   let bpH ← hash8W mBus.1 mBus.2.1 mBus.2.2.1 mBus.2.2.2 pBus.1 pBus.2.1 pBus.2.2.1 pBus.2.2.2
-  let ioH ← hash8W finEv.1 finEv.2.1 finEv.2.2.1 finEv.2.2.2 bpH.1 bpH.2.1 bpH.2.2.1 bpH.2.2.2
+  let evProgH ← hash8W progDig.1 progDig.2.1 progDig.2.2.1 progDig.2.2.2 finEv.1 finEv.2.1 finEv.2.2.1 finEv.2.2.2
+  let ioH ← hash8W evProgH.1 evProgH.2.1 evProgH.2.2.1 evProgH.2.2.2 bpH.1 bpH.2.1 bpH.2.2.1 bpH.2.2.2
   let stH ← hash8W memH.1 memH.2.1 memH.2.2.1 memH.2.2.2 ioH.1 ioH.2.1 ioH.2.2.1 ioH.2.2.2
   hashAllocW stH.1 stH.2.1 stH.2.2.1 stH.2.2.2
 
@@ -988,8 +1036,9 @@ def rv64PortalCallSrc   : SemSrc := SemM.region  6 "rv64_portal_call"    2 rv64P
 def rv64PortalAccelSrc  : SemSrc := SemM.region  7 "rv64_portal_accel"   1 rv64PortalAccelProg
 def rv64StaticBbDemoSrc : SemSrc :=
   SemM.region 8 "rv64_static_lifted_bb" 1 (liftRv64BasicBlockToSemDsl 0x0000_7F01_0000_0000#64 demoStaticBb)
+def rv64GptCodeHashSrc  : SemSrc := SemM.regionC 9 "rv64_gpt_code_hash"  1 6 rv64GptCodeHashProg
 
-/-- Canonical 9-region `SemBook` emitted to `artifacts/rv64im/rv64im_gpt_mmap.sembook`. -/
+/-- Canonical 10-region `SemBook` emitted to `artifacts/rv64im/rv64im_gpt_mmap.sembook`. -/
 def rv64ImGptBook : SemBook :=
   { name     := "rv64im_gpt_mmap"
     hashKind := .turboShake12
@@ -1002,7 +1051,8 @@ def rv64ImGptBook : SemBook :=
                 , rv64GptLoadStoreSrc
                 , rv64PortalCallSrc
                 , rv64PortalAccelSrc
-                , rv64StaticBbDemoSrc ] }
+                , rv64StaticBbDemoSrc
+                , rv64GptCodeHashSrc ] }
 
 /-- Canonical Lean-emitted `SVB6` binary bytes of `rv64ImGptBook`. -/
 def rv64ImGptSemBookBytes : ByteArray :=
@@ -1608,7 +1658,7 @@ Mutating any word of an `MmapVerifiedProofData` object `(lo₂, hi₂) ≠ (lo�
 theorem tooth_mmap_forged_bus_digest_rejected {H : Sponge64} (hH : SpongeCollisionFree H)
     (zEnv : PanZk.ZkLean.Env) (constId : Nat)
     (hIdLt : constId < 2 ^ 64) (hNoCtor : isCtorConst zEnv constId = false)
-    (pre post ev : Hash256) (a0 : BitVec 64) (pC48 : Hash384)
+    (pre post progDig ev : Hash256) (a0 : BitVec 64) (pC48 : Hash384)
     (lo₁ hi₁ lo₂ hi₂ s₁ s₂ : Hash256)
     (hTamper : lo₁ ≠ lo₂ ∨ hi₁ ≠ hi₂) :
     let c₁ := rv64BusCommit48 H schemaZoleanPropV1
@@ -1616,7 +1666,7 @@ theorem tooth_mmap_forged_bus_digest_rejected {H : Sponge64} (hH : SpongeCollisi
     let c₂ := rv64BusCommit48 H schemaZoleanPropV1
       (rv64PredExprHashDirect H (BitVec.ofNat 64 constId) (hashPair H lo₂ hi₂)) s₂
     c₁ ≠ c₂ ∧
-    rv64SettledRoot H pre post ev a0 c₁ pC48 ≠ rv64SettledRoot H pre post ev a0 c₂ pC48 := by
+    rv64SettledRoot H pre post progDig ev a0 c₁ pC48 ≠ rv64SettledRoot H pre post progDig ev a0 c₂ pC48 := by
   dsimp only
   have hcNe : rv64BusCommit48 H schemaZoleanPropV1
       (rv64PredExprHashDirect H (BitVec.ofNat 64 constId) (hashPair H lo₁ hi₁)) s₁ ≠
@@ -1643,7 +1693,7 @@ theorem tooth_mmap_forged_bus_digest_rejected {H : Sponge64} (hH : SpongeCollisi
       BitVec.eq_of_toNat_eq (expr_lit_natVal_eq h3.2)
     obtain ⟨hlo, hhi⟩ := hashPair_inj hH (hash256_ext_rv w0 w1 w2 w3)
     rcases hTamper with hne | hne <;> exact hne (by assumption)
-  refine ⟨hcNe, fun hst => hcNe (rv64SettledRoot_inj hH hst).2.2.2.2.1⟩
+  refine ⟨hcNe, fun hst => hcNe (rv64SettledRoot_inj hH hst).2.2.2.2.2.1⟩
 
 /-! ### Circuit-Level Negative `#tooth` Refuters on `rv64ImGptBook` Regions (`evalSrc`) -/
 
