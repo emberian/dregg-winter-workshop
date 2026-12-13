@@ -14,6 +14,8 @@ pub mod bushel_cap_fold;
 #[cfg(feature = "full")]
 pub mod bushel_host;
 #[cfg(feature = "full")]
+pub mod captp_vat;
+#[cfg(feature = "full")]
 pub mod catena_umem;
 #[cfg(feature = "full")]
 pub mod co_receipt;
@@ -38,6 +40,8 @@ pub mod layerless_spine;
 pub mod mmr;
 pub mod pancake_weld;
 #[cfg(feature = "full")]
+pub mod pool5_cell_port;
+#[cfg(feature = "full")]
 pub mod pool5_joinsplit_poi;
 #[cfg(feature = "full")]
 pub mod prefix_umem;
@@ -51,9 +55,12 @@ pub mod sem_vm;
 #[cfg(feature = "full")]
 pub mod settlement_wire;
 pub mod simd_jit;
-/// The sorted-gap nullifier tree lives in `dsig-sheetpan`, whose block proofs weld it to the
-/// receipt chain; every `panzk_zkvm::sorted_gap_nft` path resolves through this re-export.
+/// The sorted-gap nullifier tree, stateless delta-ring accumulator, and Varghese hierarchical
+/// clock wheels live in `dsig-sheetpan`, whose block proofs weld them to the receipt chain;
+/// every `panzk_zkvm::{sorted_gap_nft, stateless_gap, clock_wheel}` path resolves through here.
+pub use dsig_sheetpan::clock_wheel;
 pub use dsig_sheetpan::sorted_gap_nft;
+pub use dsig_sheetpan::stateless_gap;
 #[cfg(feature = "full")]
 pub mod spine_forks;
 #[cfg(feature = "full")]

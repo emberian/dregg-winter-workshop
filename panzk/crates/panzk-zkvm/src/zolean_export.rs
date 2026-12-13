@@ -31,10 +31,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use dsig_binfield::{BinDigest, BinZkProfile};
 
 use crate::zolean::{
-    BusPortDir, DOM_EXPR_NODE, DOM_LVL_NODE, EMPTY_CTX_SENTINEL, HolographicEnv, StdAxiomKind,
-    ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusWitness, ZoleanCert, ZoleanDeclKind, ZoleanEnvEntry,
-    ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind, ZoleanWitness,
-    build_modus_ponens_linker_witness, expr_hash_to_digest48, ts12,
+    BusPortDir, CUSTOM_IND_CONST_ID_BASE, CustomInductiveCtorWitness, CustomInductiveFieldWitness,
+    CustomInductiveOpenLink, CustomInductiveParamCtx, CustomInductiveRecInstWitness,
+    CustomInductiveWitness, DOM_EXPR_NODE, DOM_LVL_NODE, EMPTY_CTX_SENTINEL, HolographicEnv,
+    StdAxiomKind, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusWitness, ZoleanCert, ZoleanDeclKind,
+    ZoleanEnvEntry, ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind,
+    ZoleanWitness, build_modus_ponens_linker_witness, expr_hash_to_digest48, swar128_is_never_zero,
+    swar128_is_zero, swar128_leq, ts12,
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -6772,18 +6775,41 @@ impl<'a> ZoleanDerivationCompiler<'a> {
     // ---- Backward Reachability Pruning & Topological Rank Compaction ----
 
     fn finish_pruned(
-        mut self,
+        self,
         goal_fact_idx: FactIdx,
         goal_expr_idx: ExprId,
         bus_ports: Vec<ZoleanBusWitness>,
     ) -> Result<(ZoleanWitness, DerivationStats), ZoleanError> {
+        let (wit, stats, _, _, _) =
+            self.finish_pruned_multi(&[], &[], &[], goal_fact_idx, goal_expr_idx, bus_ports)?;
+        Ok((wit, stats))
+    }
+
+    fn finish_pruned_multi(
+        mut self,
+        extra_root_facts: &[FactIdx],
+        extra_root_exprs: &[ExprId],
+        extra_root_lvls: &[LvlId],
+        goal_fact_idx: FactIdx,
+        goal_expr_idx: ExprId,
+        bus_ports: Vec<ZoleanBusWitness>,
+    ) -> Result<(ZoleanWitness, DerivationStats, Vec<u32>, Vec<u32>, Vec<usize>), ZoleanError> {
         let nf = self.facts.len();
         self.stats.facts_emitted_raw = nf;
 
-        // 1. Reachable facts from `goal_fact_idx` (including `g_ctx` + all rule premises).
+        // 1. Reachable facts from `goal_fact_idx` + `extra_root_facts`.
         let mut reach_f = vec![false; nf];
-        let mut stack_f = vec![goal_fact_idx];
-        reach_f[goal_fact_idx] = true;
+        let mut stack_f = Vec::new();
+        if goal_fact_idx < nf {
+            reach_f[goal_fact_idx] = true;
+            stack_f.push(goal_fact_idx);
+        }
+        for &rf in extra_root_facts {
+            if rf < nf && !reach_f[rf] {
+                reach_f[rf] = true;
+                stack_f.push(rf);
+            }
+        }
         while let Some(fi) = stack_f.pop() {
             let f = &self.facts[fi];
             if f.g_ctx != EMPTY_CTX_SENTINEL {
@@ -6801,10 +6827,17 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             }
         }
 
-        // 2. Reachable expressions from kept facts + `goal_expr_idx`.
+        // 2. Reachable expressions from kept facts + `goal_expr_idx` + `extra_root_exprs`.
         let ne = self.arena.exprs.len();
         let mut reach_e = vec![false; ne];
-        reach_e[goal_expr_idx as usize] = true;
+        if (goal_expr_idx as usize) < ne {
+            reach_e[goal_expr_idx as usize] = true;
+        }
+        for &re in extra_root_exprs {
+            if (re as usize) < ne {
+                reach_e[re as usize] = true;
+            }
+        }
         let mark_e = |e: u32, r: &mut [bool]| {
             if (e as usize) < r.len() {
                 r[e as usize] = true;
@@ -6864,9 +6897,14 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             }
         }
 
-        // 3. Reachable levels from kept expressions + facts.
+        // 3. Reachable levels from kept expressions + facts + `extra_root_lvls`.
         let nl = self.arena.levels.len();
         let mut reach_l = vec![false; nl];
+        for &rl in extra_root_lvls {
+            if (rl as usize) < nl {
+                reach_l[rl as usize] = true;
+            }
+        }
         for (ei, &re) in reach_e.iter().enumerate() {
             if !re {
                 continue;
@@ -7093,8 +7131,18 @@ impl<'a> ZoleanDerivationCompiler<'a> {
 
         // Count cuts (`cls == 2 || force_cut || fanout >= 2`).
         let mut fanout = vec![0usize; facts.len()];
-        let new_goal_fact = f_remap[goal_fact_idx];
-        fanout[new_goal_fact] += 1;
+        let new_goal_fact = if goal_fact_idx < nf { f_remap[goal_fact_idx] } else { 0 };
+        if new_goal_fact < fanout.len() {
+            fanout[new_goal_fact] += 1;
+        }
+        for &rf in extra_root_facts {
+            if rf < nf {
+                let mapped = f_remap[rf];
+                if mapped < fanout.len() {
+                    fanout[mapped] += 1;
+                }
+            }
+        }
         for f in &facts {
             for p in fact_premises(f) {
                 if p < fanout.len() {
@@ -7124,8 +7172,1048 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             nat_env_idx: if self.used_nat_lit { self.env.nat_config } else { None },
             reflect: None,
         };
-        Ok((wit, self.stats))
+        Ok((wit, self.stats, l_remap, e_remap, f_remap))
     }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 5b. In-Circuit Custom User Inductive Compiler (`R_17 .. R_23` of `zklean_semvm.sembook`)
+// ------------------------------------------------------------------------------------------------
+
+/// Result of compiling a user-submitted `#IND / #CTOR / #REC` block + theorem against a base
+/// [`HolographicExportEnv`] that contains **zero** pre-trusted entries for the custom inductive.
+#[derive(Clone, Debug)]
+pub struct CompiledCustomInductive {
+    pub ind_name: String,
+    pub thm_name: String,
+    pub base_env_root: BinDigest,
+    pub goal_expr_hash: BinDigest,
+    pub witness: CustomInductiveWitness,
+    pub tmp_stats: DerivationStats,
+    pub ext_stats: DerivationStats,
+}
+
+fn expr_ind_free_check(arena: &DagArena, e: ExprId) -> Result<(), ZoleanError> {
+    match arena.exprs[e as usize].kind {
+        ZoleanExprKind::Bvar(_) | ZoleanExprKind::Fvar(_) | ZoleanExprKind::Sort(_) | ZoleanExprKind::LitNat(_) => Ok(()),
+        ZoleanExprKind::Const { const_id, .. } => {
+            if const_id >= CUSTOM_IND_CONST_ID_BASE {
+                Err(ZoleanError::InvalidWitness(format!(
+                    "non-positive or forbidden custom inductive occurrence (const_id {const_id})"
+                )))
+            } else {
+                Ok(())
+            }
+        }
+        ZoleanExprKind::App(f, a) | ZoleanExprKind::Lam(f, a) | ZoleanExprKind::ForallE(f, a) => {
+            expr_ind_free_check(arena, f)?;
+            expr_ind_free_check(arena, a)
+        }
+        ZoleanExprKind::LetE(t, v, b) => {
+            expr_ind_free_check(arena, t)?;
+            expr_ind_free_check(arena, v)?;
+            expr_ind_free_check(arena, b)
+        }
+        ZoleanExprKind::Proj { struct_id, expr, .. } => {
+            if struct_id >= CUSTOM_IND_CONST_ID_BASE {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "forbidden custom inductive projection (struct_id {struct_id})"
+                )));
+            }
+            expr_ind_free_check(arena, expr)
+        }
+        ZoleanExprKind::OpaqueSubterm { .. } => Err(ZoleanError::InvalidWitness(
+            "opaque subterms are forbidden in custom inductive definitions".into(),
+        )),
+    }
+}
+
+fn check_valid_ind_app(
+    arena: &DagArena,
+    e: ExprId,
+    ind_id: u64,
+    ind_ulst: LvlId,
+    np: usize,
+    ni: usize,
+    depth: usize,
+) -> Result<Vec<ExprId>, ZoleanError> {
+    let (head, args) = arena.get_app_fn_args(e);
+    match arena.exprs[head as usize].kind {
+        ZoleanExprKind::Const { const_id, ulst, .. }
+            if const_id == ind_id && arena.ulst_equiv(ulst, ind_ulst) => {}
+        _ => {
+            return Err(ZoleanError::InvalidWitness(
+                "invalid inductive application head in constructor field or result".into(),
+            ));
+        }
+    }
+    if args.len() != np + ni {
+        return Err(ZoleanError::InvalidWitness(format!(
+            "inductive application arity mismatch: expected {}, got {}",
+            np + ni,
+            args.len()
+        )));
+    }
+    for (p_idx, &arg) in args[..np].iter().enumerate() {
+        let expected_bvar = (depth + np - 1 - p_idx) as u64;
+        if arena.exprs[arg as usize].kind != ZoleanExprKind::Bvar(expected_bvar) {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "non-uniform inductive parameter argument at pos {p_idx}: expected bvar {expected_bvar}"
+            )));
+        }
+    }
+    for &idx_arg in &args[np..] {
+        expr_ind_free_check(arena, idx_arg)?;
+    }
+    Ok(args[np..].to_vec())
+}
+
+fn check_strict_pos_field(
+    arena: &DagArena,
+    e: ExprId,
+    ind_id: u64,
+    ind_ulst: LvlId,
+    np: usize,
+    ni: usize,
+    depth: usize,
+) -> Result<(bool, u16), ZoleanError> {
+    if expr_ind_free_check(arena, e).is_ok() {
+        return Ok((false, 0));
+    }
+    let mut cur = e;
+    let mut n_ys = 0u16;
+    while let ZoleanExprKind::ForallE(dom, body) = arena.exprs[cur as usize].kind {
+        // Strict positivity: left arrow domain MUST be strictly free of `ind_id`!
+        expr_ind_free_check(arena, dom)?;
+        n_ys = n_ys.checked_add(1).ok_or_else(|| {
+            ZoleanError::InvalidWitness("recursive field arrow depth overflow".into())
+        })?;
+        cur = body;
+    }
+    check_valid_ind_app(arena, cur, ind_id, ind_ulst, np, ni, depth + n_ys as usize)?;
+    Ok((true, n_ys))
+}
+
+/// Compile a brand-new user-defined custom inductive (`#IND / #CTOR / #REC`) + theorem (`#THM`)
+/// against `base_env` (which contains **zero** pre-trusted entries for `ind_name`, its constructors,
+/// or `rec_name`), producing a ready-to-prove [`CustomInductiveWitness`] for `R_23: custom_ind_root`!
+///
+/// Validates strict positivity (rejecting `(Bad -> False) -> Bad` and `Hide Bad` aliases),
+/// 2-word 128-bit SWAR universe bounds (`Type 1` in `Type 0` rejected), the `Prop` large-elimination
+/// guard (`PropBool` 2-ctor large elim rejected), and canonical `#REC` + `#RR` `ι`-reduction equations.
+pub fn compile_custom_inductive_and_theorem(
+    base_env: &HolographicExportEnv,
+    file: &LeanExportFile,
+    ind_name: &str,
+    rec_name: &str,
+    rec_motive_lvls: &[u64],
+    thm_name: &str,
+    export_salt: Option<[u64; 4]>,
+) -> Result<CompiledCustomInductive, ZoleanError> {
+    compile_custom_inductive_inner(
+        base_env,
+        file,
+        ind_name,
+        rec_name,
+        rec_motive_lvls,
+        thm_name,
+        export_salt,
+        true,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_custom_inductive_unchecked(
+    base_env: &HolographicExportEnv,
+    file: &LeanExportFile,
+    ind_name: &str,
+    rec_name: &str,
+    rec_motive_lvls: &[u64],
+    thm_name: &str,
+    export_salt: Option<[u64; 4]>,
+) -> Result<CompiledCustomInductive, ZoleanError> {
+    compile_custom_inductive_inner(
+        base_env,
+        file,
+        ind_name,
+        rec_name,
+        rec_motive_lvls,
+        thm_name,
+        export_salt,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_custom_inductive_inner(
+    base_env: &HolographicExportEnv,
+    file: &LeanExportFile,
+    ind_name: &str,
+    rec_name: &str,
+    rec_motive_lvls: &[u64],
+    thm_name: &str,
+    export_salt: Option<[u64; 4]>,
+    strict_check: bool,
+) -> Result<CompiledCustomInductive, ZoleanError> {
+    if base_env.const_id(ind_name).is_some() || base_env.const_id(rec_name).is_some() {
+        return Err(ZoleanError::InvalidWitness(format!(
+            "custom inductive '{ind_name}' or recursor '{rec_name}' already exists in base_env"
+        )));
+    }
+
+    // 1. Locate `#IND`, `#CTOR`s, and `#REC` in `file`.
+    let ind_decl = file.find_decl(ind_name).ok_or_else(|| {
+        ZoleanError::InvalidWitness(format!("custom #IND '{ind_name}' not found in .export"))
+    })?;
+    let (ind_ty_id, num_params, num_indices, ind_ctor_nids, ind_lparams) = match ind_decl {
+        ExportDecl::Inductive {
+            ty,
+            num_params,
+            num_indices,
+            all,
+            ctors,
+            is_unsafe,
+            num_nested,
+            lparams,
+            ..
+        } => {
+            if strict_check && (*is_unsafe || *num_nested != 0 || all.len() != 1) {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "custom inductive '{ind_name}' must be safe, single-type, non-nested"
+                )));
+            }
+            if lparams.len() > 3 {
+                return Err(ZoleanError::InvalidWitness(
+                    "custom inductive supports <= 3 universe parameters (2-word SWAR)".into(),
+                ));
+            }
+            if *num_indices != 0 && strict_check {
+                return Err(ZoleanError::InvalidWitness(
+                    "in-circuit custom inductive recursor currently requires num_indices == 0".into(),
+                ));
+            }
+            (*ty, *num_params as usize, *num_indices as usize, ctors.clone(), lparams.clone())
+        }
+        _ => {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "declaration '{ind_name}' is not a #IND"
+            )));
+        }
+    };
+
+    let rec_decl = file.find_decl(rec_name).ok_or_else(|| {
+        ZoleanError::InvalidWitness(format!("custom #REC '{rec_name}' not found in .export"))
+    })?;
+    let (rec_ty_id, rec_rule_ids, rec_lparams, rec_is_k) = match rec_decl {
+        ExportDecl::Recursor { ty, rules, lparams, is_k, .. } => {
+            (*ty, rules.clone(), lparams.clone(), *is_k)
+        }
+        _ => {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "declaration '{rec_name}' is not a #REC"
+            )));
+        }
+    };
+
+    let mut ctor_specs: Vec<(String, ExportExprId, usize, Vec<ExportNameId>)> =
+        Vec::with_capacity(ind_ctor_nids.len());
+    for &cid_nid in &ind_ctor_nids {
+        let cname = file.name_str(cid_nid)?.to_owned();
+        if base_env.const_id(&cname).is_some() {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "custom ctor '{cname}' already exists in base_env"
+            )));
+        }
+        let cdecl = file.find_decl(&cname).ok_or_else(|| {
+            ZoleanError::InvalidWitness(format!("custom #CTOR '{cname}' not found"))
+        })?;
+        match cdecl {
+            ExportDecl::Ctor { ty, num_fields, lparams, .. } => {
+                ctor_specs.push((cname, *ty, *num_fields as usize, lparams.clone()));
+            }
+            _ => {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "declaration '{cname}' is not a #CTOR"
+                )));
+            }
+        }
+    }
+
+    // 2. Assign strictly monotonic custom constant IDs >= CUSTOM_IND_CONST_ID_BASE:
+    //    `ind_id < rec_id < ctor_ids[0] < ... < ctor_ids[K-1]`.
+    let ind_id = CUSTOM_IND_CONST_ID_BASE;
+    let rec_id = CUSTOM_IND_CONST_ID_BASE + 1;
+    let ctor_ids: Vec<u64> = (0..ctor_specs.len())
+        .map(|r| CUSTOM_IND_CONST_ID_BASE + 2 + r as u64)
+        .collect();
+    let num_ctors = ctor_specs.len();
+    let ind_num_lparams = ind_lparams.len() as u8;
+
+    // 3. Build `tmp_env = base_env U { ind_id : ind_type }` (ZERO ctors, ZERO recursor!).
+    let mut tmp_env = base_env.clone();
+    tmp_env.name_to_const_id.insert(ind_name.to_owned(), ind_id);
+    tmp_env.const_id_to_name.insert(ind_id, ind_name.to_owned());
+    let ind_type_env = lower_export_expr(
+        file,
+        ind_ty_id,
+        &ind_lparams,
+        &tmp_env.name_to_const_id,
+        &mut tmp_env.arena,
+    )?;
+    let ind_param_lvls_env: Vec<LvlId> = (0..ind_lparams.len())
+        .map(|p| tmp_env.arena.intern_lvl(ZoleanLevelKind::Param(p as u32)))
+        .collect();
+    let ind_ulst_env = tmp_env.arena.intern_ulst(&ind_param_lvls_env);
+    let ind_ulst_h = tmp_env.arena.levels[ind_ulst_env as usize].hash256;
+    let ind_ty_h = tmp_env.arena.exprs[ind_type_env as usize].hash256;
+    let ind_raw_hash = if ind_num_lparams == 0 {
+        ind_ty_h
+    } else {
+        ts12([
+            ind_ulst_h[0],
+            ind_ulst_h[1],
+            ind_ulst_h[2],
+            ind_ulst_h[3],
+            ind_ty_h[0],
+            ind_ty_h[1],
+            ind_ty_h[2],
+            ind_ty_h[3],
+        ])
+    };
+    let tmp_ind_leaf = ZoleanEnvEntry::DeclTyping {
+        const_id: ind_id,
+        num_us: ind_num_lparams,
+        decl_kind: ZoleanDeclKind::Inductive,
+        raw_hash: ind_raw_hash,
+    };
+    let (tmp_holo, tmp_ind_idx) = base_env.holo.extend_with_single_leaf(tmp_ind_leaf.clone());
+    tmp_env.holo = tmp_holo;
+    tmp_env.decls.insert(
+        ind_id,
+        CompiledDecl {
+            name: ind_name.to_owned(),
+            const_id: ind_id,
+            num_lparams: ind_num_lparams,
+            ty: ind_type_env,
+            kind: CompiledDeclKind::Inductive(CompiledIndInfo {
+                num_params: num_params as u16,
+                num_indices: num_indices as u16,
+                ctors: ctor_ids.clone(),
+                is_rec: true,
+                rec_id: Some(rec_id),
+            }),
+        },
+    );
+    if ind_num_lparams == 0 {
+        tmp_env.typing_table.insert(
+            (ind_id, Vec::new()),
+            EnvTypingRef {
+                env_idx: tmp_ind_idx,
+                decl_kind: ZoleanDeclKind::Inductive,
+                raw_hash: ind_raw_hash,
+                inst_ty: ind_type_env,
+            },
+        );
+    }
+
+    // Symbol table containing `ind`, `rec`, and `ctors` for lowering `#REC` and `#RR` RHSs.
+    let mut full_sym = tmp_env.name_to_const_id.clone();
+    full_sym.insert(rec_name.to_owned(), rec_id);
+    for (r, (cname, _, _, _)) in ctor_specs.iter().enumerate() {
+        full_sym.insert(cname.clone(), ctor_ids[r]);
+    }
+
+    // 4. Compile `tmp_witness` derivations in `tmp_env` (strictly non-circular: no ctors/rec in env!).
+    let mut tmp_comp = ZoleanDerivationCompiler::new(&tmp_env);
+    let mut extra_facts: Vec<FactIdx> = Vec::new();
+    let mut extra_exprs: Vec<ExprId> = Vec::new();
+    let mut extra_lvls: Vec<LvlId> = Vec::new();
+
+    let ind_param_lvls: Vec<LvlId> = (0..ind_lparams.len())
+        .map(|p| tmp_comp.arena.intern_lvl(ZoleanLevelKind::Param(p as u32)))
+        .collect();
+    let ind_ulst = tmp_comp.arena.intern_ulst(&ind_param_lvls);
+    extra_lvls.push(ind_ulst);
+
+    let ind_type_expr = tmp_comp.arena.copy_expr_from(&tmp_env.arena, ind_type_env);
+    extra_exprs.push(ind_type_expr);
+    if strict_check {
+        expr_ind_free_check(&tmp_comp.arena, ind_type_expr)?;
+    }
+
+    // Derive `∅ ⊢ ind_type : Sort _` (closed via `CloseEmptyCtx` for `R_23`).
+    let (ind_sort_nil_f, _) = tmp_comp.ensure_sort(tmp_comp.ctx_nil, ind_type_expr)?;
+    let nil_f = tmp_comp.ctxs[tmp_comp.ctx_nil].fact_idx;
+    let ind_sort_ty = tmp_comp.facts[ind_sort_nil_f].b_expr;
+    let ind_type_sort_fact = tmp_comp.push_fact(ZoleanFactStep {
+        rank: 0,
+        cls: 1,
+        n3_or_cut: 0,
+        op_tag: 0,
+        g_ctx: EMPTY_CTX_SENTINEL,
+        c_field: 0,
+        a_expr: ind_type_expr,
+        b_expr: ind_sort_ty,
+        f3_lo: 0,
+        f3_hi: 0,
+        force_cut: false,
+        rule: ZoleanFactRule::EqStruct {
+            sub: 4,
+            p1: Some(ind_sort_nil_f),
+            p2: Some(nil_f),
+        },
+    });
+    extra_facts.push(ind_type_sort_fact);
+
+    // Walk `np` params + `ni` indices of `ind_type_expr` down to `Sort u_res`.
+    let mut param_ty_exprs = Vec::with_capacity(num_params);
+    let mut idx_ty_exprs = Vec::with_capacity(num_indices);
+    let mut cur_ind = ind_type_expr;
+    for _ in 0..num_params {
+        let ZoleanExprKind::ForallE(dom, body) = tmp_comp.arena.exprs[cur_ind as usize].kind else {
+            return Err(ZoleanError::InvalidWitness("ind_type too few parameter binders".into()));
+        };
+        param_ty_exprs.push(dom);
+        extra_exprs.push(dom);
+        cur_ind = body;
+    }
+    for _ in 0..num_indices {
+        let ZoleanExprKind::ForallE(dom, body) = tmp_comp.arena.exprs[cur_ind as usize].kind else {
+            return Err(ZoleanError::InvalidWitness("ind_type too few index binders".into()));
+        };
+        idx_ty_exprs.push(dom);
+        extra_exprs.push(dom);
+        cur_ind = body;
+    }
+    let ZoleanExprKind::Sort(u_res_lvl) = tmp_comp.arena.exprs[cur_ind as usize].kind else {
+        return Err(ZoleanError::InvalidWitness("ind_type does not end in Sort".into()));
+    };
+    extra_lvls.push(u_res_lvl);
+    let res_swar = tmp_comp.arena.levels[u_res_lvl as usize]
+        .swar128
+        .ok_or_else(|| ZoleanError::InvalidWitness("u_res outside 2-word SWAR domain".into()))?;
+
+    // Helper: open a bound expression under a stack of local `fvar`s (`fvars[0]` = outermost),
+    // and emit the exact `ABS_CHAIN` (`R_19 phase 2`) back to terminal `CtxNil`.
+    let open_and_build_links = |comp: &mut ZoleanDerivationCompiler,
+                                ctx_stack: &[(CtxId, u32)],
+                                bound_expr: ExprId,
+                                extra_f: &mut Vec<FactIdx>|
+     -> (ExprId, Vec<CustomInductiveOpenLink>) {
+        if comp.arena.exprs[bound_expr as usize].bvar_range == 0 {
+            return (bound_expr, Vec::new());
+        }
+        // Substitute outermost-to-innermost: `ctx_stack[0]` is highest `bvar` (`len - 1`).
+        let mut opened = bound_expr;
+        let n = ctx_stack.len();
+        for (i, &(_, fv)) in ctx_stack.iter().enumerate() {
+            let fv_e = comp.arena.intern_expr(ZoleanExprKind::Fvar(fv as u64));
+            let cut = (n - 1 - i) as u16;
+            opened = comp.arena.inst_at_pure(cut, fv_e, opened);
+        }
+        // Build `ABS_CHAIN` innermost-to-outermost (`cut = 0, 1, ..., n-1`) + terminal `CtxNil`!
+        let mut links = Vec::with_capacity(n + 1);
+        let mut cur_e = opened;
+        for (step, &(cid, fv)) in ctx_stack.iter().rev().enumerate() {
+            let (abs_f, next_e) = comp.emit_op(2, fv, 0, step as u16, cur_e);
+            let ctx_f = comp.ctxs[cid].fact_idx;
+            extra_f.push(ctx_f);
+            extra_f.push(abs_f);
+            links.push(CustomInductiveOpenLink { ctx_fact: ctx_f, abs_fact: Some(abs_f) });
+            cur_e = next_e;
+        }
+        let nil_cf = comp.ctxs[comp.ctx_nil].fact_idx;
+        extra_f.push(nil_cf);
+        links.push(CustomInductiveOpenLink { ctx_fact: nil_cf, abs_fact: None });
+        debug_assert_eq!(cur_e, bound_expr);
+        (opened, links)
+    };
+
+    // 5. Analyze all `K` constructors in `tmp_comp`, building `delta_entries[1..=K]`.
+    let mut delta_entries: Vec<ZoleanEnvEntry> = vec![tmp_ind_leaf];
+    let mut ctor_wits: Vec<CustomInductiveCtorWitness> = Vec::with_capacity(num_ctors);
+    let mut ctor_type_exprs_env: Vec<ExprId> = Vec::with_capacity(num_ctors);
+    let mut all_prop = true;
+
+    for (r, (_cname, cty_id, exp_nfields, clparams)) in ctor_specs.iter().enumerate() {
+        let ctor_id = ctor_ids[r];
+        let ctor_type_expr = lower_export_expr(
+            file,
+            *cty_id,
+            clparams,
+            &tmp_env.name_to_const_id,
+            &mut tmp_comp.arena,
+        )?;
+        extra_exprs.push(ctor_type_expr);
+        ctor_type_exprs_env.push(ctor_type_expr);
+
+        let ct_h = tmp_comp.arena.exprs[ctor_type_expr as usize].hash256;
+        let ctor_raw_hash = if ind_num_lparams == 0 {
+            ct_h
+        } else {
+            let ul_h = tmp_comp.arena.levels[ind_ulst as usize].hash256;
+            ts12([ul_h[0], ul_h[1], ul_h[2], ul_h[3], ct_h[0], ct_h[1], ct_h[2], ct_h[3]])
+        };
+        delta_entries.push(ZoleanEnvEntry::DeclTyping {
+            const_id: ctor_id,
+            num_us: ind_num_lparams,
+            decl_kind: ZoleanDeclKind::Ctor,
+            raw_hash: ctor_raw_hash,
+        });
+
+        // Peel `np` parameters.
+        let mut cur_e = ctor_type_expr;
+        let mut cur_ctx = tmp_comp.ctx_nil;
+        let mut ctx_stack: Vec<(CtxId, u32)> = Vec::new();
+        let mut param_ctxs: Vec<CustomInductiveParamCtx> = Vec::with_capacity(num_params);
+        for p_idx in 0..num_params {
+            let ZoleanExprKind::ForallE(dom, body) = tmp_comp.arena.exprs[cur_e as usize].kind else {
+                return Err(ZoleanError::InvalidWitness("ctor too few param binders".into()));
+            };
+            if dom != param_ty_exprs[p_idx] && strict_check {
+                return Err(ZoleanError::InvalidWitness("ctor param type mismatch".into()));
+            }
+            let (dom_open, links) = open_and_build_links(&mut tmp_comp, &ctx_stack, dom, &mut extra_facts);
+            let (next_ctx, fv) = tmp_comp.push_cdecl(cur_ctx, dom_open);
+            let ctx_f = tmp_comp.ctxs[next_ctx].fact_idx;
+            extra_facts.push(ctx_f);
+            param_ctxs.push(CustomInductiveParamCtx { ctx_fact: ctx_f, open_links: links });
+            ctx_stack.push((next_ctx, fv));
+            cur_ctx = next_ctx;
+            cur_e = body;
+        }
+        let init_ctx_fact = if ctx_stack.is_empty() {
+            None
+        } else {
+            Some(tmp_comp.ctxs[cur_ctx].fact_idx)
+        };
+
+        // Peel `m_r` fields.
+        let mut fields: Vec<CustomInductiveFieldWitness> = Vec::with_capacity(*exp_nfields);
+        let mut rec_fields: Vec<(u16, u16)> = Vec::new();
+        for j in 0..*exp_nfields {
+            let ZoleanExprKind::ForallE(dom, body) = tmp_comp.arena.exprs[cur_e as usize].kind else {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "ctor {r} ended early before field {j}"
+                )));
+            };
+            extra_exprs.push(dom);
+
+            let (is_rec, exp_n_ys) = match check_strict_pos_field(
+                &tmp_comp.arena,
+                dom,
+                ind_id,
+                ind_ulst,
+                num_params,
+                num_indices,
+                j,
+            ) {
+                Ok(v) => v,
+                Err(e) if strict_check => return Err(e),
+                Err(_) => (false, 0),
+            };
+            if is_rec {
+                rec_fields.push((j as u16, exp_n_ys));
+            }
+
+            let (dom_open, open_links) =
+                open_and_build_links(&mut tmp_comp, &ctx_stack, dom, &mut extra_facts);
+            let (sort_f_raw, u_j_lvl) = tmp_comp.ensure_sort(cur_ctx, dom_open)?;
+            extra_lvls.push(u_j_lvl);
+            let cur_ctx_fact = if ctx_stack.is_empty() {
+                None
+            } else {
+                Some(tmp_comp.ctxs[cur_ctx].fact_idx)
+            };
+            let field_sort_fact = if cur_ctx_fact.is_none() {
+                let s_ty = tmp_comp.facts[sort_f_raw].b_expr;
+                let cf_nil = tmp_comp.ctxs[tmp_comp.ctx_nil].fact_idx;
+                let closed = tmp_comp.push_fact(ZoleanFactStep {
+                    rank: 0,
+                    cls: 1,
+                    n3_or_cut: 0,
+                    op_tag: 0,
+                    g_ctx: EMPTY_CTX_SENTINEL,
+                    c_field: 0,
+                    a_expr: dom_open,
+                    b_expr: s_ty,
+                    f3_lo: 0,
+                    f3_hi: 0,
+                    force_cut: false,
+                    rule: ZoleanFactRule::EqStruct {
+                        sub: 4,
+                        p1: Some(sort_f_raw),
+                        p2: Some(cf_nil),
+                    },
+                });
+                extra_facts.push(closed);
+                closed
+            } else {
+                extra_facts.push(sort_f_raw);
+                sort_f_raw
+            };
+
+            let u_j_swar = tmp_comp.arena.levels[u_j_lvl as usize]
+                .swar128
+                .ok_or_else(|| ZoleanError::InvalidWitness("field level outside SWAR domain".into()))?;
+            if strict_check && !swar128_is_zero(res_swar) && !swar128_leq(u_j_swar, res_swar) {
+                return Err(ZoleanError::InvalidWitness(format!(
+                    "universe bump smuggling rejected: constructor {r} field {j} sort exceeds inductive result universe"
+                )));
+            }
+            if !swar128_is_zero(u_j_swar) {
+                all_prop = false;
+            }
+
+            // Advance context telescope only if `body` actually depends on field `j` (`bvar 0`) or
+            // we are already in a non-empty telescope and `body` has loose bvars beyond params.
+            let body_rng = tmp_comp.arena.exprs[body as usize].bvar_range as usize;
+            let need_adv = body_rng > 0 && (j + 1 < *exp_nfields) && body_rng > ctx_stack.len();
+            let next_ctx_fact = if need_adv {
+                let (nc, fv) = tmp_comp.push_cdecl(cur_ctx, dom_open);
+                let ncf = tmp_comp.ctxs[nc].fact_idx;
+                extra_facts.push(ncf);
+                ctx_stack.push((nc, fv));
+                cur_ctx = nc;
+                Some(ncf)
+            } else {
+                None
+            };
+
+            fields.push(CustomInductiveFieldWitness {
+                field_ty_expr: dom,
+                is_rec,
+                exp_n_ys,
+                in_res_idx_bit: false,
+                in_res_idx_pos: 0,
+                u_j_lvl,
+                cur_ctx_fact,
+                field_sort_fact,
+                open_links,
+                next_ctx_fact,
+            });
+            cur_e = body;
+        }
+        let ctor_res_expr = cur_e;
+        extra_exprs.push(ctor_res_expr);
+        let res_idx_exprs = match check_valid_ind_app(
+            &tmp_comp.arena,
+            ctor_res_expr,
+            ind_id,
+            ind_ulst,
+            num_params,
+            num_indices,
+            *exp_nfields,
+        ) {
+            Ok(v) => v,
+            Err(e) if strict_check => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        for &rie in &res_idx_exprs {
+            extra_exprs.push(rie);
+        }
+
+        ctor_wits.push(CustomInductiveCtorWitness {
+            ctor_id,
+            ctor_type_expr,
+            param_ctxs,
+            init_ctx_fact,
+            fields,
+            res_idx_exprs,
+            rec_fields,
+            ctor_res_expr,
+        });
+    }
+
+    // 6. Compute `small_only` (`Prop` large-elimination guard).
+    let allow_large = swar128_is_never_zero(res_swar)
+        || num_ctors == 0
+        || (num_ctors == 1 && all_prop);
+    let small_only = !allow_large;
+
+    // 7. Lower polymorphic `#REC` and `#RR` RHSs and instantiate each requested motive level!
+    let rec_ty_poly = lower_export_expr(file, rec_ty_id, &rec_lparams, &full_sym, &mut tmp_comp.arena)?;
+    let mut rec_rules_poly: Vec<(u64, u16, ExprId)> = Vec::with_capacity(num_ctors);
+    for (r, &rr_id) in rec_rule_ids.iter().enumerate() {
+        let rr = file.rec_rules.get(&rr_id).ok_or_else(|| {
+            ZoleanError::InvalidWitness(format!("missing #RR {rr_id} for {rec_name}"))
+        })?;
+        let rr_ctor_name = file.name_str(rr.ctor)?;
+        let rr_ctor_id = *full_sym.get(rr_ctor_name).ok_or_else(|| {
+            ZoleanError::InvalidWitness(format!("unknown ctor '{rr_ctor_name}' in #RR"))
+        })?;
+        if strict_check && (r >= ctor_ids.len() || rr_ctor_id != ctor_ids[r]) {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "#RR order/ctor mismatch at rule {r}"
+            )));
+        }
+        let rhs_poly = lower_export_expr(file, rr.rhs, &rec_lparams, &full_sym, &mut tmp_comp.arena)?;
+        rec_rules_poly.push((rr_ctor_id, rr.num_fields, rhs_poly));
+    }
+    if strict_check && rec_rules_poly.len() != num_ctors {
+        return Err(ZoleanError::InvalidWitness(format!(
+            "#REC '{rec_name}' expected {num_ctors} rules, got {}",
+            rec_rules_poly.len()
+        )));
+    }
+
+    let mut rec_inst_wits: Vec<CustomInductiveRecInstWitness> =
+        Vec::with_capacity(rec_motive_lvls.len());
+    let mut ext_rec_entries: Vec<(Vec<u64>, ExprId, [u64; 4], Vec<(u64, u16, ExprId, [u64; 4])>)> =
+        Vec::with_capacity(rec_motive_lvls.len());
+
+    for &mot_val in rec_motive_lvls {
+        if strict_check && small_only && mot_val != 0 {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "Prop large-elimination guard rejected motive Sort {mot_val} on multi-ctor/non-Prop inductive '{ind_name}'"
+            )));
+        }
+        let motive_lvl = tmp_comp.arena.intern_lvl_nat(mot_val);
+        extra_lvls.push(motive_lvl);
+        let rec_has_mot_param = rec_lparams.len() == ind_lparams.len() + 1;
+        if strict_check && !small_only && !rec_has_mot_param {
+            return Err(ZoleanError::InvalidWitness(
+                "large-eliminating recursor must carry 1 motive universe param".into(),
+            ));
+        }
+        let (rec_num_us, rec_ulst, rec_subst_vals, rec_subst_lvls) = if rec_has_mot_param {
+            let mut vals = vec![mot_val];
+            vals.extend(std::iter::repeat_n(0u64, ind_lparams.len()));
+            let mut lvls = vec![motive_lvl];
+            lvls.extend_from_slice(&ind_param_lvls);
+            let ul = tmp_comp.arena.intern_ulst(&lvls);
+            (lvls.len() as u8, ul, vals, lvls)
+        } else {
+            (ind_num_lparams, ind_ulst, vec![0u64; ind_lparams.len()], ind_param_lvls.clone())
+        };
+        extra_lvls.push(rec_ulst);
+
+        let rec_type_expr = tmp_comp.arena.inst_levels_expr(rec_ty_poly, &rec_subst_lvls);
+        extra_exprs.push(rec_type_expr);
+        let ul_h = tmp_comp.arena.levels[rec_ulst as usize].hash256;
+        let rt_h = tmp_comp.arena.exprs[rec_type_expr as usize].hash256;
+        let rec_raw_hash = if rec_num_us == 0 {
+            rt_h
+        } else {
+            ts12([ul_h[0], ul_h[1], ul_h[2], ul_h[3], rt_h[0], rt_h[1], rt_h[2], rt_h[3]])
+        };
+        delta_entries.push(ZoleanEnvEntry::DeclTyping {
+            const_id: rec_id,
+            num_us: rec_num_us,
+            decl_kind: ZoleanDeclKind::Rec,
+            raw_hash: rec_raw_hash,
+        });
+
+        let mut rhs_exprs = Vec::with_capacity(num_ctors);
+        let mut ext_rules_for_inst = Vec::with_capacity(num_ctors);
+        let n_keep_pre = (num_params + 1 + num_ctors) as u16;
+        let n_before_major = n_keep_pre + num_indices as u16;
+        for (r, &(rr_cid, rr_nf, rhs_poly)) in rec_rules_poly.iter().enumerate() {
+            let rhs_e = tmp_comp.arena.inst_levels_expr(rhs_poly, &rec_subst_lvls);
+            extra_exprs.push(rhs_e);
+            rhs_exprs.push(rhs_e);
+            let rh = tmp_comp.arena.exprs[rhs_e as usize].hash256;
+            let raw_rhs_hash = if rec_num_us == 0 {
+                rh
+            } else {
+                ts12([ul_h[0], ul_h[1], ul_h[2], ul_h[3], rh[0], rh[1], rh[2], rh[3]])
+            };
+            let n_ctor_args = (num_params + ctor_wits[r].fields.len()) as u16;
+            delta_entries.push(ZoleanEnvEntry::RecRuleSchema {
+                rec_id,
+                ctor_id: rr_cid,
+                num_us: rec_num_us,
+                n_before_major,
+                n_ctor_args,
+                n_keep_pre,
+                n_drop_params: num_params as u16,
+                raw_rhs_hash,
+            });
+            ext_rules_for_inst.push((rr_cid, rr_nf, rhs_e, raw_rhs_hash));
+        }
+
+        // Emit `OpLift` facts (`R_20 sub = 0`) for any constructor field with `bvarRange > j`.
+        let mut minor_lifts = Vec::with_capacity(num_ctors);
+        for (r, cw) in ctor_wits.iter().enumerate() {
+            let mut r_lifts = Vec::with_capacity(cw.fields.len());
+            for (j, fw) in cw.fields.iter().enumerate() {
+                let f_rng = tmp_comp.arena.exprs[fw.field_ty_expr as usize].bvar_range as usize;
+                if f_rng > j {
+                    let (lf, lifted_e) = tmp_comp.emit_op(1, (r + 1) as u32, 0, j as u16, fw.field_ty_expr);
+                    extra_facts.push(lf);
+                    extra_exprs.push(lifted_e);
+                    r_lifts.push(Some(lf));
+                } else {
+                    r_lifts.push(None);
+                }
+            }
+            minor_lifts.push(r_lifts);
+        }
+
+        rec_inst_wits.push(CustomInductiveRecInstWitness {
+            motive_lvl,
+            rec_ulst,
+            rec_type_expr,
+            rec_num_us,
+            rhs_exprs,
+            minor_lifts,
+        });
+        ext_rec_entries.push((rec_subst_vals, rec_type_expr, rec_raw_hash, ext_rules_for_inst));
+    }
+
+    // 8. Prune & compact `tmp_witness` and remap all indices in `CustomInductiveWitness`!
+    let tmp_arena_snapshot = tmp_comp.arena.clone();
+    let (tmp_witness, tmp_stats, l_rm, e_rm, f_rm) = tmp_comp.finish_pruned_multi(
+        &extra_facts,
+        &extra_exprs,
+        &extra_lvls,
+        ind_type_sort_fact,
+        ind_type_expr,
+        Vec::new(),
+    )?;
+    let ml = |l: LvlId| l_rm[l as usize];
+    let me = |e: ExprId| e_rm[e as usize];
+    let mf = |f: FactIdx| f_rm[f];
+
+    let mapped_ctors: Vec<CustomInductiveCtorWitness> = ctor_wits
+        .into_iter()
+        .map(|c| CustomInductiveCtorWitness {
+            ctor_id: c.ctor_id,
+            ctor_type_expr: me(c.ctor_type_expr),
+            param_ctxs: c
+                .param_ctxs
+                .into_iter()
+                .map(|pc| CustomInductiveParamCtx {
+                    ctx_fact: mf(pc.ctx_fact),
+                    open_links: pc
+                        .open_links
+                        .into_iter()
+                        .map(|lk| CustomInductiveOpenLink {
+                            ctx_fact: mf(lk.ctx_fact),
+                            abs_fact: lk.abs_fact.map(&mf),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            init_ctx_fact: c.init_ctx_fact.map(&mf),
+            fields: c
+                .fields
+                .into_iter()
+                .map(|f| CustomInductiveFieldWitness {
+                    field_ty_expr: me(f.field_ty_expr),
+                    is_rec: f.is_rec,
+                    exp_n_ys: f.exp_n_ys,
+                    in_res_idx_bit: f.in_res_idx_bit,
+                    in_res_idx_pos: f.in_res_idx_pos,
+                    u_j_lvl: ml(f.u_j_lvl),
+                    cur_ctx_fact: f.cur_ctx_fact.map(&mf),
+                    field_sort_fact: mf(f.field_sort_fact),
+                    open_links: f
+                        .open_links
+                        .into_iter()
+                        .map(|lk| CustomInductiveOpenLink {
+                            ctx_fact: mf(lk.ctx_fact),
+                            abs_fact: lk.abs_fact.map(&mf),
+                        })
+                        .collect(),
+                    next_ctx_fact: f.next_ctx_fact.map(&mf),
+                })
+                .collect(),
+            res_idx_exprs: c.res_idx_exprs.into_iter().map(&me).collect(),
+            rec_fields: c.rec_fields,
+            ctor_res_expr: me(c.ctor_res_expr),
+        })
+        .collect();
+
+    let mapped_rec_insts: Vec<CustomInductiveRecInstWitness> = rec_inst_wits
+        .into_iter()
+        .map(|ri| CustomInductiveRecInstWitness {
+            motive_lvl: ml(ri.motive_lvl),
+            rec_ulst: ml(ri.rec_ulst),
+            rec_type_expr: me(ri.rec_type_expr),
+            rec_num_us: ri.rec_num_us,
+            rhs_exprs: ri.rhs_exprs.into_iter().map(&me).collect(),
+            minor_lifts: ri
+                .minor_lifts
+                .into_iter()
+                .map(|rl| rl.into_iter().map(|opt| opt.map(&mf)).collect())
+                .collect(),
+        })
+        .collect();
+
+    // 9. Build `ext_env = base_env U delta_entries` and compile the target theorem in `ext_env`!
+    let mut ext_env = base_env.clone();
+    ext_env.name_to_const_id.insert(ind_name.to_owned(), ind_id);
+    ext_env.const_id_to_name.insert(ind_id, ind_name.to_owned());
+    ext_env.name_to_const_id.insert(rec_name.to_owned(), rec_id);
+    ext_env.const_id_to_name.insert(rec_id, rec_name.to_owned());
+    for (r, (cname, _, _, _)) in ctor_specs.iter().enumerate() {
+        ext_env.name_to_const_id.insert(cname.clone(), ctor_ids[r]);
+        ext_env.const_id_to_name.insert(ctor_ids[r], cname.clone());
+    }
+
+    let (ext_holo, delta_base) = base_env.holo.extend_with_delta_leaves(&delta_entries)?;
+    ext_env.holo = ext_holo;
+
+    // Register `ind`, `ctors`, `rec`, and `RecRuleSchema` into `ext_env`'s tables at exact `delta_base` offsets!
+    let ind_ty_ext = ext_env.arena.copy_expr_from(&tmp_arena_snapshot, ind_type_expr);
+    ext_env.decls.insert(
+        ind_id,
+        CompiledDecl {
+            name: ind_name.to_owned(),
+            const_id: ind_id,
+            num_lparams: ind_num_lparams,
+            ty: ind_ty_ext,
+            kind: CompiledDeclKind::Inductive(CompiledIndInfo {
+                num_params: num_params as u16,
+                num_indices: num_indices as u16,
+                ctors: ctor_ids.clone(),
+                is_rec: true,
+                rec_id: Some(rec_id),
+            }),
+        },
+    );
+    if ind_num_lparams == 0 {
+        ext_env.typing_table.insert(
+            (ind_id, Vec::new()),
+            EnvTypingRef {
+                env_idx: delta_base,
+                decl_kind: ZoleanDeclKind::Inductive,
+                raw_hash: ind_raw_hash,
+                inst_ty: ind_ty_ext,
+            },
+        );
+    }
+
+    for (r, (cname, _, nfields, _)) in ctor_specs.iter().enumerate() {
+        let cty_ext = ext_env.arena.copy_expr_from(&tmp_arena_snapshot, ctor_type_exprs_env[r]);
+        ext_env.decls.insert(
+            ctor_ids[r],
+            CompiledDecl {
+                name: cname.clone(),
+                const_id: ctor_ids[r],
+                num_lparams: ind_num_lparams,
+                ty: cty_ext,
+                kind: CompiledDeclKind::Ctor(CompiledCtorInfo { num_fields: *nfields as u16 }),
+            },
+        );
+        if ind_num_lparams == 0 {
+            let raw_h = match delta_entries[1 + r] {
+                ZoleanEnvEntry::DeclTyping { raw_hash, .. } => raw_hash,
+                _ => [0; 4],
+            };
+            ext_env.typing_table.insert(
+                (ctor_ids[r], Vec::new()),
+                EnvTypingRef {
+                    env_idx: delta_base + 1 + r,
+                    decl_kind: ZoleanDeclKind::Ctor,
+                    raw_hash: raw_h,
+                    inst_ty: cty_ext,
+                },
+            );
+        }
+    }
+
+    let rec_ty_ext_poly = ext_env.arena.copy_expr_from(&tmp_arena_snapshot, rec_ty_poly);
+    let compiled_rules_ext: Vec<CompiledRecRule> = rec_rules_poly
+        .iter()
+        .map(|&(cid, nf, rhs_p)| CompiledRecRule {
+            ctor_id: cid,
+            num_fields: nf,
+            rhs: ext_env.arena.copy_expr_from(&tmp_arena_snapshot, rhs_p),
+        })
+        .collect();
+    ext_env.decls.insert(
+        rec_id,
+        CompiledDecl {
+            name: rec_name.to_owned(),
+            const_id: rec_id,
+            num_lparams: rec_lparams.len() as u8,
+            ty: rec_ty_ext_poly,
+            kind: CompiledDeclKind::Recursor(CompiledRecInfo {
+                num_params: num_params as u16,
+                num_indices: num_indices as u16,
+                num_motives: 1,
+                num_minors: num_ctors as u16,
+                is_k: rec_is_k,
+                rules: compiled_rules_ext,
+                keep_pre_override: None,
+                before_major_override: None,
+            }),
+        },
+    );
+
+    let n_keep_pre = (num_params + 1 + num_ctors) as u16;
+    let n_before_major = n_keep_pre + num_indices as u16;
+    for (u_idx, (us_vals, rec_ty_e, rec_raw_h, rr_list)) in ext_rec_entries.into_iter().enumerate() {
+        let leaf_base = delta_base + 1 + num_ctors + u_idx * (1 + num_ctors);
+        let rec_ty_inst_ext = ext_env.arena.copy_expr_from(&tmp_arena_snapshot, rec_ty_e);
+        ext_env.typing_table.insert(
+            (rec_id, us_vals.clone()),
+            EnvTypingRef {
+                env_idx: leaf_base,
+                decl_kind: ZoleanDeclKind::Rec,
+                raw_hash: rec_raw_h,
+                inst_ty: rec_ty_inst_ext,
+            },
+        );
+        for (r, (rr_cid, rr_nf, rhs_e, raw_rhs_h)) in rr_list.into_iter().enumerate() {
+            let rhs_inst_ext = ext_env.arena.copy_expr_from(&tmp_arena_snapshot, rhs_e);
+            ext_env.rec_rule_table.insert(
+                (rec_id, us_vals.clone(), rr_cid),
+                EnvRecRuleRef {
+                    env_idx: leaf_base + 1 + r,
+                    raw_rhs_hash: raw_rhs_h,
+                    inst_rhs: rhs_inst_ext,
+                    n_before_major,
+                    n_ctor_args: num_params as u16 + rr_nf,
+                    n_keep_pre,
+                    n_drop_params: num_params as u16,
+                },
+            );
+        }
+    }
+
+    let compiled_thm = ZoleanDerivationCompiler::compile_poly_theorem_with_options(
+        &ext_env,
+        file,
+        thm_name,
+        &[],
+        export_salt,
+        true,
+    )?;
+
+    let witness = CustomInductiveWitness {
+        ind_id,
+        rec_id,
+        ind_ulst: ml(ind_ulst),
+        ind_num_lparams,
+        num_params: num_params as u8,
+        num_indices: num_indices as u8,
+        ind_type_expr: me(ind_type_expr),
+        u_res_lvl: ml(u_res_lvl),
+        ind_type_sort_fact: mf(ind_type_sort_fact),
+        param_ty_exprs: param_ty_exprs.into_iter().map(&me).collect(),
+        idx_ty_exprs: idx_ty_exprs.into_iter().map(&me).collect(),
+        res_swar,
+        small_only,
+        ctors: mapped_ctors,
+        rec_insts: mapped_rec_insts,
+        delta_entries,
+        tmp_witness,
+        ext_witness: compiled_thm.witness,
+    };
+
+    Ok(CompiledCustomInductive {
+        ind_name: ind_name.to_owned(),
+        thm_name: thm_name.to_owned(),
+        base_env_root: base_env.env_root(),
+        goal_expr_hash: compiled_thm.goal_expr_hash,
+        witness,
+        tmp_stats,
+        ext_stats: compiled_thm.stats,
+    })
 }
 
 fn fact_premises(f: &ZoleanFactStep) -> Vec<usize> {
@@ -9250,5 +10338,921 @@ mod tests {
             .is_err(),
             "M1 must never repair a bogus proof witness (Eq.refl 7) even when goal (2 * 3 = 6) is true!"
         );
+    }
+
+    /// Compact programmatic `.export` builder starting IDs at 10_000 (disjoint from `REAL_LEAN4_CORPUS`)
+    /// so custom-inductive tests construct exact Lean 4 `.export` declarations cleanly.
+    struct ExportSnippetBuilder {
+        buf: String,
+        next_n: u32,
+        next_u: u32,
+        next_e: u32,
+        next_rr: u32,
+    }
+
+    impl ExportSnippetBuilder {
+        fn new(prefix: &str) -> Self {
+            Self::new_at(prefix, 10_000)
+        }
+
+        fn new_at(prefix: &str, start_id: u32) -> Self {
+            let mut buf = String::from(prefix);
+            if !buf.ends_with('\n') {
+                buf.push('\n');
+            }
+            Self { buf, next_n: start_id, next_u: start_id, next_e: start_id, next_rr: start_id }
+        }
+
+        fn ns(&mut self, parent: u32, s: &str) -> u32 {
+            let id = self.next_n;
+            self.next_n += 1;
+            self.buf.push_str(&format!("{id} #NS {parent} {s}\n"));
+            id
+        }
+
+        fn u_succ(&mut self, u: u32) -> u32 {
+            let id = self.next_u;
+            self.next_u += 1;
+            self.buf.push_str(&format!("{id} #US {u}\n"));
+            id
+        }
+
+        fn bvar(&mut self, i: u64) -> u32 {
+            let id = self.next_e;
+            self.next_e += 1;
+            self.buf.push_str(&format!("{id} #EV {i}\n"));
+            id
+        }
+
+        fn sort(&mut self, u: u32) -> u32 {
+            let id = self.next_e;
+            self.next_e += 1;
+            self.buf.push_str(&format!("{id} #ES {u}\n"));
+            id
+        }
+
+        fn cnst(&mut self, name: u32, us: &[u32]) -> u32 {
+            let id = self.next_e;
+            self.next_e += 1;
+            self.buf.push_str(&format!("{id} #EC {name}"));
+            for &u in us {
+                self.buf.push_str(&format!(" {u}"));
+            }
+            self.buf.push('\n');
+            id
+        }
+
+        fn app(&mut self, f: u32, a: u32) -> u32 {
+            let id = self.next_e;
+            self.next_e += 1;
+            self.buf.push_str(&format!("{id} #EA {f} {a}\n"));
+            id
+        }
+
+        fn apps(&mut self, mut f: u32, args: &[u32]) -> u32 {
+            for &a in args {
+                f = self.app(f, a);
+            }
+            f
+        }
+
+        fn lam(&mut self, bname: u32, ty: u32, body: u32) -> u32 {
+            let id = self.next_e;
+            self.next_e += 1;
+            self.buf.push_str(&format!("{id} #EL #BD {bname} {ty} {body}\n"));
+            id
+        }
+
+        fn pi(&mut self, bname: u32, ty: u32, body: u32) -> u32 {
+            let id = self.next_e;
+            self.next_e += 1;
+            self.buf.push_str(&format!("{id} #EP #BD {bname} {ty} {body}\n"));
+            id
+        }
+
+        fn lit_nat(&mut self, n: u64) -> u32 {
+            let id = self.next_e;
+            self.next_e += 1;
+            self.buf.push_str(&format!("{id} #ELN {n}\n"));
+            id
+        }
+
+        fn rr(&mut self, ctor: u32, nfields: u16, rhs: u32) -> u32 {
+            let id = self.next_rr;
+            self.next_rr += 1;
+            self.buf.push_str(&format!("{id} #RR {ctor} {nfields} {rhs}\n"));
+            id
+        }
+
+        fn ind(&mut self, name: u32, ty: u32, np: u16, ni: u16, ctors: &[u32], is_rec: bool, lps: &[u32]) {
+            self.buf.push_str(&format!("#IND {name} {ty} {np} {ni} 1 {name} {}", ctors.len()));
+            for &c in ctors {
+                self.buf.push_str(&format!(" {c}"));
+            }
+            self.buf.push_str(&format!(" {} 0 0 0", u8::from(is_rec)));
+            for &lp in lps {
+                self.buf.push_str(&format!(" {lp}"));
+            }
+            self.buf.push('\n');
+        }
+
+        fn ctor(&mut self, name: u32, ty: u32, ind: u32, cidx: u16, np: u16, nf: u16, lps: &[u32]) {
+            self.buf.push_str(&format!("#CTOR {name} {ty} {ind} {cidx} {np} {nf}"));
+            for &lp in lps {
+                self.buf.push_str(&format!(" {lp}"));
+            }
+            self.buf.push('\n');
+        }
+
+        fn rec(
+            &mut self,
+            name: u32,
+            ty: u32,
+            ind: u32,
+            np: u16,
+            ni: u16,
+            nminors: u16,
+            rrs: &[u32],
+            lps: &[u32],
+        ) {
+            self.buf.push_str(&format!(
+                "#REC {name} {ty} 1 {ind} {np} {ni} 1 {nminors} {}",
+                rrs.len()
+            ));
+            for &r in rrs {
+                self.buf.push_str(&format!(" {r}"));
+            }
+            self.buf.push_str(" 0");
+            for &lp in lps {
+                self.buf.push_str(&format!(" {lp}"));
+            }
+            self.buf.push('\n');
+        }
+
+        fn defn(&mut self, name: u32, ty: u32, val: u32, lps: &[u32]) {
+            self.buf.push_str(&format!("#DEF {name} {ty} {val} R 1"));
+            for &lp in lps {
+                self.buf.push_str(&format!(" {lp}"));
+            }
+            self.buf.push('\n');
+        }
+
+        fn thm(&mut self, name: u32, ty: u32, val: u32) {
+            self.buf.push_str(&format!("#THM {name} {ty} {val}\n"));
+        }
+
+        fn finish(self) -> String {
+            self.buf
+        }
+    }
+
+    #[test]
+    fn zolean_custom_inductive_escrow_mynat_box_propunit_zk_e2e() {
+        use std::time::Instant;
+        use dsig_binfield::{BinTarget, BinZkProfile};
+        use crate::zolean::{ZoleanEntryMode, zklean_semvm_program};
+
+        // Base ambient environment: REAL_LEAN4_CORPUS ONLY — ZERO custom inductive entries!
+        let corpus_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse corpus");
+        let base_env = HolographicExportEnv::from_export(&corpus_file).expect("base env");
+        assert!(base_env.const_id("CustomEscrowState").is_none());
+        assert!(base_env.const_id("CustomMyNat").is_none());
+        assert!(base_env.const_id("CustomBox").is_none());
+        assert!(base_env.const_id("CustomPropUnit").is_none());
+
+        // --- HONEST #1: `inductive CustomEscrowState : Type | Open (bal : Nat) | Locked (bal deadline : Nat) | Settled` ---
+        let mut b = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        // Existing IDs in REAL_LEAN4_CORPUS:
+        // names: Eq=20, Eq.refl=26, Nat=31, Nat.succ=33, u_mot=1 (`u`), x=5, motive=28, t=29
+        // levels: 0=Zero, 5=Succ(0)=1, 1=Param(u=1)
+        // exprs: 29=Sort 0 (Prop), 64=Sort 1 (Type), 0=Sort u, 65=Nat, 71=Nat.succ
+        let n_esc = b.ns(0, "CustomEscrowState");
+        let n_open = b.ns(n_esc, "Open");
+        let n_lock = b.ns(n_esc, "Locked");
+        let n_set = b.ns(n_esc, "Settled");
+        let n_rec = b.ns(n_esc, "rec");
+        let n_thm = b.ns(0, "thm_escrow_locked_bal");
+        let e_esc = b.cnst(n_esc, &[]);
+        let e_open = b.cnst(n_open, &[]);
+        let e_lock = b.cnst(n_lock, &[]);
+        let e_set = b.cnst(n_set, &[]);
+        let e_nat = 65u32;
+        let e_type = 64u32;
+        let e_sort_u = 0u32;
+        let bv0 = b.bvar(0);
+        let bv1 = b.bvar(1);
+        let bv2 = b.bvar(2);
+        let bv3 = b.bvar(3);
+        let bv4 = b.bvar(4);
+
+        // Ctor types:
+        let ty_open = b.pi(5, e_nat, e_esc);
+        let ty_lock_1 = b.pi(5, e_nat, e_esc);
+        let ty_lock = b.pi(5, e_nat, ty_lock_1);
+        let ty_set = e_esc;
+        b.ind(n_esc, e_type, 0, 0, &[n_open, n_lock, n_set], false, &[]);
+        b.ctor(n_open, ty_open, n_esc, 0, 0, 1, &[]);
+        b.ctor(n_lock, ty_lock, n_esc, 1, 0, 2, &[]);
+        b.ctor(n_set, ty_set, n_esc, 2, 0, 0, &[]);
+
+        // Canonical `CustomEscrowState.rec.{u}`:
+        let ty_mot = b.pi(29, e_esc, e_sort_u);
+        // minor_0 (Open): forall (bal : Nat), motive (Open bal)
+        let open_bv0 = b.app(e_open, bv0);
+        let m0_ret = b.app(bv1, open_bv0);
+        let ty_m0 = b.pi(5, e_nat, m0_ret);
+        // minor_1 (Locked): forall (bal dl : Nat), motive (Locked bal dl)
+        let lock_b1_b0 = b.apps(e_lock, &[bv1, bv0]);
+        let m1_ret = b.app(bv3, lock_b1_b0);
+        let ty_m1_1 = b.pi(5, e_nat, m1_ret);
+        let ty_m1 = b.pi(5, e_nat, ty_m1_1);
+        // minor_2 (Settled): motive Settled
+        let ty_m2 = b.app(bv2, e_set);
+        // major & result: forall (t : CustomEscrowState), motive t
+        let fin_ret = b.app(bv4, bv0);
+        let rec_ty_0 = b.pi(29, e_esc, fin_ret);
+        let rec_ty_1 = b.pi(5, ty_m2, rec_ty_0);
+        let rec_ty_2 = b.pi(5, ty_m1, rec_ty_1);
+        let rec_ty_3 = b.pi(5, ty_m0, rec_ty_2);
+        let rec_ty = b.pi(28, ty_mot, rec_ty_3);
+
+        // Canonical `#RR` RHSs:
+        // Open: fun mot m0 m1 m2 bal => m0 bal  (m0 = bv3, bal = bv0)
+        let rhs0_b = b.app(bv3, bv0);
+        let rhs0_1 = b.lam(5, e_nat, rhs0_b);
+        let rhs0_2 = b.lam(5, ty_m2, rhs0_1);
+        let rhs0_3 = b.lam(5, ty_m1, rhs0_2);
+        let rhs0_4 = b.lam(5, ty_m0, rhs0_3);
+        let rhs0 = b.lam(28, ty_mot, rhs0_4);
+        // Locked: fun mot m0 m1 m2 bal dl => m1 bal dl (m1 = bv3, bal = bv1, dl = bv0)
+        let rhs1_b = b.apps(bv3, &[bv1, bv0]);
+        let rhs1_1 = b.lam(5, e_nat, rhs1_b);
+        let rhs1_2 = b.lam(5, e_nat, rhs1_1);
+        let rhs1_3 = b.lam(5, ty_m2, rhs1_2);
+        let rhs1_4 = b.lam(5, ty_m1, rhs1_3);
+        let rhs1_5 = b.lam(5, ty_m0, rhs1_4);
+        let rhs1 = b.lam(28, ty_mot, rhs1_5);
+        // Settled: fun mot m0 m1 m2 => m2 (m2 = bv0)
+        let rhs2_1 = b.lam(5, ty_m2, bv0);
+        let rhs2_2 = b.lam(5, ty_m1, rhs2_1);
+        let rhs2_3 = b.lam(5, ty_m0, rhs2_2);
+        let rhs2 = b.lam(28, ty_mot, rhs2_3);
+        let rr0 = b.rr(n_open, 1, rhs0);
+        let rr1 = b.rr(n_lock, 2, rhs1);
+        let rr2 = b.rr(n_set, 0, rhs2);
+        b.rec(n_rec, rec_ty, n_esc, 0, 0, 3, &[rr0, rr1, rr2], &[1]);
+
+        // Theorem: `@Eq.{1} Nat (CustomEscrowState.rec.{1} (fun _ => Nat) (fun b => b) (fun b _ => b) 0 (Locked 42 100)) 42 := @Eq.refl.{1} Nat 42`
+        let e_rec_1 = b.cnst(n_rec, &[5]);
+        let mot_nat = b.lam(29, e_esc, e_nat);
+        let fn_id = b.lam(5, e_nat, bv0);
+        let fn_fst_1 = b.lam(5, e_nat, bv1);
+        let fn_fst = b.lam(5, e_nat, fn_fst_1);
+        let lit0 = b.lit_nat(0);
+        let lit42 = b.lit_nat(42);
+        let lit100 = b.lit_nat(100);
+        let locked_42_100 = b.apps(e_lock, &[lit42, lit100]);
+        let lhs = b.apps(e_rec_1, &[mot_nat, fn_id, fn_fst, lit0, locked_42_100]);
+        let eq_1 = b.cnst(20, &[5]);
+        let refl_1 = b.cnst(26, &[5]);
+        let thm_ty = b.apps(eq_1, &[e_nat, lhs, lit42]);
+        let thm_pf = b.apps(refl_1, &[e_nat, lit42]);
+        b.thm(n_thm, thm_ty, thm_pf);
+
+        let escrow_file = LeanExportFile::parse(&b.finish()).expect("parse escrow");
+        let compiled_escrow = compile_custom_inductive_and_theorem(
+            &base_env,
+            &escrow_file,
+            "CustomEscrowState",
+            "CustomEscrowState.rec",
+            &[1],
+            "thm_escrow_locked_bal",
+            None,
+        )
+        .expect("compile CustomEscrowState + theorem");
+
+        let (exec_esc, goal_esc) = compiled_escrow
+            .witness
+            .execute(&base_env.holo)
+            .expect("R_23 custom_ind_root executes CustomEscrowState cleanly");
+        assert_eq!(goal_esc, compiled_escrow.goal_expr_hash);
+        assert_eq!(exec_esc.statement.entry_region, 23);
+
+        // Prove & verify real hiding `ZoleanCert` at BOTH `Everyday80` & `Standard128` + wire roundtrip!
+        let t0 = Instant::now();
+        let cert_ev80 = ZoleanCert::prove_zklean_custom_inductive_zk(
+            &base_env.holo,
+            &compiled_escrow.witness,
+            BinZkProfile::Everyday80,
+            [0x51; 32],
+        )
+        .expect("prove CustomEscrowState Everyday80");
+        let prove_ev80_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let ev80_bytes = cert_ev80.to_bytes();
+        let cert_ev80_rt = ZoleanCert::from_bytes(&ev80_bytes).expect("decode CustomEscrowState Everyday80");
+        assert_eq!(cert_ev80_rt.entry_mode, ZoleanEntryMode::CustomInductive);
+        let tv0 = Instant::now();
+        cert_ev80_rt
+            .verify_closed(
+                &base_env.env_root(),
+                &compiled_escrow.goal_expr_hash,
+                BinZkProfile::Everyday80,
+                BinTarget::Qrom128,
+            )
+            .expect("verify_closed CustomEscrowState Everyday80 against base_env ONLY");
+        let verify_ev80_ms = tv0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let cert_std128 = ZoleanCert::prove_zklean_custom_inductive_zk(
+            &base_env.holo,
+            &compiled_escrow.witness,
+            BinZkProfile::Standard128,
+            [0x52; 32],
+        )
+        .expect("prove CustomEscrowState Standard128");
+        let prove_std128_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let std128_bytes = cert_std128.to_bytes();
+        let tv1 = Instant::now();
+        cert_std128
+            .verify_closed(
+                &base_env.env_root(),
+                &compiled_escrow.goal_expr_hash,
+                BinZkProfile::Standard128,
+                BinTarget::Qrom128,
+            )
+            .expect("verify_closed CustomEscrowState Standard128 against base_env ONLY");
+        let verify_std128_ms = tv1.elapsed().as_secs_f64() * 1e3;
+
+        // Also test smooth-bucket padded ZK (`Fable T6`)!
+        let cert_pad = ZoleanCert::prove_zklean_custom_inductive_zk_padded(
+            &base_env.holo,
+            &compiled_escrow.witness,
+            BinZkProfile::Everyday80,
+            [0x53; 32],
+        )
+        .expect("prove padded CustomEscrowState");
+        cert_pad
+            .verify_closed(
+                &base_env.env_root(),
+                &compiled_escrow.goal_expr_hash,
+                BinZkProfile::Everyday80,
+                BinTarget::Qrom128,
+            )
+            .expect("verify_closed padded CustomEscrowState");
+
+        // Wrong goal hash or wrong base env root must be rejected!
+        let mut bad_goal = compiled_escrow.goal_expr_hash;
+        bad_goal[0] ^= 0xFF;
+        assert!(matches!(
+            cert_ev80_rt.verify_closed(&base_env.env_root(), &bad_goal, BinZkProfile::Everyday80, BinTarget::Qrom128),
+            Err(ZoleanError::StatementMismatch(_))
+        ));
+
+        eprintln!(
+            "[CustomEscrowState] regions={:?} | hash_ops={} | ev80={} B (prove={:.1}ms, ver={:.1}ms) | std128={} B (prove={:.1}ms, ver={:.1}ms)",
+            &exec_esc.activation_counts[17..24],
+            exec_esc.hash_ops.len(),
+            ev80_bytes.len(),
+            prove_ev80_ms,
+            verify_ev80_ms,
+            std128_bytes.len(),
+            prove_std128_ms,
+            verify_std128_ms,
+        );
+
+        // --- HONEST #2: Recursive `inductive CustomMyNat : Type | zero | succ (n : CustomMyNat)` ---
+        let mut bn = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_mn = bn.ns(0, "CustomMyNat");
+        let n_z = bn.ns(n_mn, "zero");
+        let n_s = bn.ns(n_mn, "succ");
+        let n_mn_rec = bn.ns(n_mn, "rec");
+        let n_mn_thm = bn.ns(0, "thm_mynat_double_two");
+        let e_mn = bn.cnst(n_mn, &[]);
+        let e_z = bn.cnst(n_z, &[]);
+        let e_s = bn.cnst(n_s, &[]);
+        let ty_s = bn.pi(5, e_mn, e_mn);
+        bn.ind(n_mn, 64, 0, 0, &[n_z, n_s], true, &[]);
+        bn.ctor(n_z, e_mn, n_mn, 0, 0, 0, &[]);
+        bn.ctor(n_s, ty_s, n_mn, 1, 0, 1, &[]);
+        let b0 = bn.bvar(0);
+        let b1 = bn.bvar(1);
+        let b2 = bn.bvar(2);
+        let b3 = bn.bvar(3);
+        let mn_mot = bn.pi(29, e_mn, 0);
+        let mn_m0 = bn.app(b0, e_z);
+        // succ minor: forall (n : CustomMyNat) (ih : motive n), motive (succ n)
+        let s_ih_ty = bn.app(b2, b0);
+        let s_app = bn.app(e_s, b1);
+        let s_ret = bn.app(b3, s_app);
+        let mn_m1_1 = bn.pi(5, s_ih_ty, s_ret);
+        let mn_m1 = bn.pi(5, e_mn, mn_m1_1);
+        let mn_fin = bn.app(b3, b0);
+        let mn_rt0 = bn.pi(29, e_mn, mn_fin);
+        let mn_rt1 = bn.pi(5, mn_m1, mn_rt0);
+        let mn_rt2 = bn.pi(5, mn_m0, mn_rt1);
+        let mn_rt = bn.pi(28, mn_mot, mn_rt2);
+        // rhs zero: fun mot m0 m1 => m0 (m0 = b1)
+        let rz1 = bn.lam(5, mn_m1, b1);
+        let rz2 = bn.lam(5, mn_m0, rz1);
+        let rz = bn.lam(28, mn_mot, rz2);
+        // rhs succ: fun mot m0 m1 n => m1 n (CustomMyNat.rec.{u} mot m0 m1 n)
+        let rec_u = bn.cnst(n_mn_rec, &[1]);
+        let ih_val = bn.apps(rec_u, &[b3, b2, b1, b0]);
+        let rs_body = bn.apps(b1, &[b0, ih_val]);
+        let rs1 = bn.lam(5, e_mn, rs_body);
+        let rs2 = bn.lam(5, mn_m1, rs1);
+        let rs3 = bn.lam(5, mn_m0, rs2);
+        let rs = bn.lam(28, mn_mot, rs3);
+        let rrz = bn.rr(n_z, 0, rz);
+        let rrs = bn.rr(n_s, 1, rs);
+        bn.rec(n_mn_rec, mn_rt, n_mn, 0, 0, 2, &[rrz, rrs], &[1]);
+        // Theorem: `double (succ (succ zero)) = 4`
+        let mn_rec_1 = bn.cnst(n_mn_rec, &[5]);
+        let mn_mot_nat = bn.lam(29, e_mn, 65);
+        let lit0n = bn.lit_nat(0);
+        let lit4n = bn.lit_nat(4);
+        let s1_ih = bn.app(71, b0);
+        let s2_ih = bn.app(71, s1_ih);
+        let step_1 = bn.lam(5, 65, s2_ih);
+        let step_fn = bn.lam(5, e_mn, step_1);
+        let one_mn = bn.app(e_s, e_z);
+        let two_mn = bn.app(e_s, one_mn);
+        let mn_lhs = bn.apps(mn_rec_1, &[mn_mot_nat, lit0n, step_fn, two_mn]);
+        let eq1n = bn.cnst(20, &[5]);
+        let rfl1n = bn.cnst(26, &[5]);
+        let mn_thm_ty = bn.apps(eq1n, &[65, mn_lhs, lit4n]);
+        let mn_thm_pf = bn.apps(rfl1n, &[65, lit4n]);
+        bn.thm(n_mn_thm, mn_thm_ty, mn_thm_pf);
+
+        let mynat_file = LeanExportFile::parse(&bn.finish()).expect("parse mynat");
+        let compiled_mynat = compile_custom_inductive_and_theorem(
+            &base_env,
+            &mynat_file,
+            "CustomMyNat",
+            "CustomMyNat.rec",
+            &[1],
+            "thm_mynat_double_two",
+            None,
+        )
+        .expect("compile CustomMyNat + recursive iota theorem");
+        let (exec_mn, _) = compiled_mynat
+            .witness
+            .execute(&base_env.holo)
+            .expect("R_23 executes CustomMyNat recursive IH iota cleanly");
+        let cert_mn = ZoleanCert::prove_zklean_custom_inductive_zk(
+            &base_env.holo,
+            &compiled_mynat.witness,
+            BinZkProfile::Everyday80,
+            [0x54; 32],
+        )
+        .expect("prove CustomMyNat ZK");
+        cert_mn
+            .verify_closed(
+                &base_env.env_root(),
+                &compiled_mynat.goal_expr_hash,
+                BinZkProfile::Everyday80,
+                BinTarget::Qrom128,
+            )
+            .expect("verify_closed CustomMyNat against base_env ONLY");
+        eprintln!(
+            "[CustomMyNat] regions={:?} | hash_ops={} | ev80={} B",
+            &exec_mn.activation_counts[17..24],
+            exec_mn.hash_ops.len(),
+            cert_mn.to_bytes().len(),
+        );
+
+        // --- HONEST #3: Parameterized `inductive CustomBox (α : Type) : Type | mk (x : α)` (`np = 1`, `ABS_CHAIN` + `minor_lifts`!) ---
+        let mut bx = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_box = bx.ns(0, "CustomBox");
+        let n_bmk = bx.ns(n_box, "mk");
+        let n_brec = bx.ns(n_box, "rec");
+        let n_bthm = bx.ns(0, "thm_box_get");
+        let e_box = bx.cnst(n_box, &[]);
+        let e_bmk = bx.cnst(n_bmk, &[]);
+        let xb0 = bx.bvar(0);
+        let xb1 = bx.bvar(1);
+        let xb2 = bx.bvar(2);
+        let ty_box = bx.pi(4, 64, 64);
+        let box_b1 = bx.app(e_box, xb1);
+        let ty_bmk_1 = bx.pi(5, xb0, box_b1);
+        let ty_bmk = bx.pi(4, 64, ty_bmk_1);
+        bx.ind(n_box, ty_box, 1, 0, &[n_bmk], false, &[]);
+        bx.ctor(n_bmk, ty_bmk, n_box, 0, 1, 1, &[]);
+        // `CustomBox.rec.{u} : ∀ (α : Type) (motive : CustomBox α → Sort u) (mk : ∀ (x : α), motive (CustomBox.mk α x)) (t : CustomBox α), motive t`
+        let box_b0 = bx.app(e_box, xb0);
+        let bx_mot = bx.pi(29, box_b0, 0);
+        let bmk_a_x = bx.apps(e_bmk, &[xb2, xb0]);
+        let bx_m0_ret = bx.app(xb1, bmk_a_x);
+        let bx_m0 = bx.pi(5, xb1, bx_m0_ret);
+        let box_b2 = bx.app(e_box, xb2);
+        let bx_fin = bx.app(xb2, xb0);
+        let bx_rt0 = bx.pi(29, box_b2, bx_fin);
+        let bx_rt1 = bx.pi(5, bx_m0, bx_rt0);
+        let bx_rt2 = bx.pi(28, bx_mot, bx_rt1);
+        let bx_rt = bx.pi(4, 64, bx_rt2);
+        // rhs mk: fun α mot mk x => mk x (mk = b1, x = b0)
+        let bx_rhs_b = bx.app(xb1, xb0);
+        let bx_rhs_1 = bx.lam(5, xb2, bx_rhs_b);
+        let bx_rhs_2 = bx.lam(5, bx_m0, bx_rhs_1);
+        let bx_rhs_3 = bx.lam(28, bx_mot, bx_rhs_2);
+        let bx_rhs = bx.lam(4, 64, bx_rhs_3);
+        let bx_rr = bx.rr(n_bmk, 1, bx_rhs);
+        bx.rec(n_brec, bx_rt, n_box, 1, 0, 1, &[bx_rr], &[1]);
+        let bx_rec_1 = bx.cnst(n_brec, &[5]);
+        let box_nat = bx.app(e_box, 65);
+        let bx_mot_nat = bx.lam(29, box_nat, 65);
+        let bx_id_nat = bx.lam(5, 65, xb0);
+        let lit7 = bx.lit_nat(7);
+        let bmk_nat_7 = bx.apps(e_bmk, &[65, lit7]);
+        let bx_lhs = bx.apps(bx_rec_1, &[65, bx_mot_nat, bx_id_nat, bmk_nat_7]);
+        let eq1x = bx.cnst(20, &[5]);
+        let rfl1x = bx.cnst(26, &[5]);
+        let bx_thm_ty = bx.apps(eq1x, &[65, bx_lhs, lit7]);
+        let bx_thm_pf = bx.apps(rfl1x, &[65, lit7]);
+        bx.thm(n_bthm, bx_thm_ty, bx_thm_pf);
+
+        let box_file = LeanExportFile::parse(&bx.finish()).expect("parse CustomBox");
+        let compiled_box = compile_custom_inductive_and_theorem(
+            &base_env,
+            &box_file,
+            "CustomBox",
+            "CustomBox.rec",
+            &[1],
+            "thm_box_get",
+            None,
+        )
+        .expect("compile parameterized CustomBox (np=1)");
+        compiled_box
+            .witness
+            .execute(&base_env.holo)
+            .expect("R_23 executes parameterized CustomBox (np=1, ABS_CHAIN + minor_lifts) cleanly");
+
+        // --- HONEST #4: Single-ctor `Prop` inductive `inductive CustomPropUnit : Prop | mk` (large elim allowed!) ---
+        let mut bp = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_pu = bp.ns(0, "CustomPropUnit");
+        let n_pumk = bp.ns(n_pu, "mk");
+        let n_purec = bp.ns(n_pu, "rec");
+        let n_puthm = bp.ns(0, "thm_propunit_elim");
+        let e_pu = bp.cnst(n_pu, &[]);
+        let e_pumk = bp.cnst(n_pumk, &[]);
+        let pb0 = bp.bvar(0);
+        let pb2 = bp.bvar(2);
+        bp.ind(n_pu, 29, 0, 0, &[n_pumk], false, &[]);
+        bp.ctor(n_pumk, e_pu, n_pu, 0, 0, 0, &[]);
+        let pu_mot = bp.pi(29, e_pu, 0);
+        let pu_m0 = bp.app(pb0, e_pumk);
+        let pu_fin = bp.app(pb2, pb0);
+        let pu_rt0 = bp.pi(29, e_pu, pu_fin);
+        let pu_rt1 = bp.pi(5, pu_m0, pu_rt0);
+        let pu_rt = bp.pi(28, pu_mot, pu_rt1);
+        let pu_rhs_1 = bp.lam(5, pu_m0, pb0);
+        let pu_rhs = bp.lam(28, pu_mot, pu_rhs_1);
+        let pu_rr = bp.rr(n_pumk, 0, pu_rhs);
+        bp.rec(n_purec, pu_rt, n_pu, 0, 0, 1, &[pu_rr], &[1]);
+        let pu_rec_1 = bp.cnst(n_purec, &[5]);
+        let pu_mot_nat = bp.lam(29, e_pu, 65);
+        let lit9 = bp.lit_nat(9);
+        let pu_lhs = bp.apps(pu_rec_1, &[pu_mot_nat, lit9, e_pumk]);
+        let eq1p = bp.cnst(20, &[5]);
+        let rfl1p = bp.cnst(26, &[5]);
+        let pu_thm_ty = bp.apps(eq1p, &[65, pu_lhs, lit9]);
+        let pu_thm_pf = bp.apps(rfl1p, &[65, lit9]);
+        bp.thm(n_puthm, pu_thm_ty, pu_thm_pf);
+
+        let pu_file = LeanExportFile::parse(&bp.finish()).expect("parse CustomPropUnit");
+        let compiled_pu = compile_custom_inductive_and_theorem(
+            &base_env,
+            &pu_file,
+            "CustomPropUnit",
+            "CustomPropUnit.rec",
+            &[1],
+            "thm_propunit_elim",
+            None,
+        )
+        .expect("compile 1-ctor Prop CustomPropUnit with large elimination");
+        compiled_pu
+            .witness
+            .execute(&base_env.holo)
+            .expect("R_23 permits large elimination on 1-ctor Prop CustomPropUnit");
+
+        // Ensure `zklean_semvm_program` has 24 regions (`R_0..R_23`).
+        assert_eq!(zklean_semvm_program().regions().len(), 24);
+    }
+
+    #[test]
+    fn zolean_custom_inductive_adversarial_soundness_kill_refuters() {
+        use crate::sem_vm::SemOutcome;
+        use crate::zolean::{ZoleanDeclKind, ZoleanEnvEntry, zklean_semvm_program};
+
+        // Ambient base env containing `REAL_LEAN4_CORPUS` + `False : Prop` + `Hide (α : Type) := α -> False`.
+        let mut base_b = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_false = base_b.ns(0, "TestFalse");
+        let n_frec = base_b.ns(n_false, "rec");
+        let e_false = base_b.cnst(n_false, &[]);
+        let fb0 = base_b.bvar(0);
+        let fb1 = base_b.bvar(1);
+        base_b.ind(n_false, 29, 0, 0, &[], false, &[]);
+        let f_mot = base_b.pi(29, e_false, 0);
+        let f_fin = base_b.app(fb1, fb0);
+        let f_rt0 = base_b.pi(29, e_false, f_fin);
+        let f_rt = base_b.pi(28, f_mot, f_rt0);
+        base_b.rec(n_frec, f_rt, n_false, 0, 0, 0, &[], &[1]);
+        let n_hide = base_b.ns(0, "Hide");
+        let ty_hide = base_b.pi(4, 64, 29);
+        let val_hide_b = base_b.pi(5, fb0, e_false);
+        let val_hide = base_b.lam(4, 64, val_hide_b);
+        base_b.defn(n_hide, ty_hide, val_hide, &[]);
+        let base_prefix = base_b.finish();
+        let base_file = LeanExportFile::parse(&base_prefix).expect("parse base with TestFalse + Hide");
+        let base_env = HolographicExportEnv::from_export(&base_file).expect("build base_env");
+        let prog = zklean_semvm_program();
+
+        // --- REFUTER #1a: Non-positive `inductive Bad : Type | mk : (Bad -> TestFalse) -> Bad` ---
+        let mut r1 = ExportSnippetBuilder::new_at(&base_prefix, 20_000);
+        let n_bad = r1.ns(0, "Bad");
+        let n_bmk = r1.ns(n_bad, "mk");
+        let n_brec = r1.ns(n_bad, "rec");
+        let n_bthm = r1.ns(0, "thm_bad_dummy");
+        let e_bad = r1.cnst(n_bad, &[]);
+        let e_bmk = r1.cnst(n_bmk, &[]);
+        let e_tf = r1.cnst(n_false, &[]);
+        let b0 = r1.bvar(0);
+        let b1 = r1.bvar(1);
+        let b2 = r1.bvar(2);
+        let bad_to_false = r1.pi(5, e_bad, e_tf);
+        let ty_bad_mk = r1.pi(5, bad_to_false, e_bad);
+        r1.ind(n_bad, 64, 0, 0, &[n_bmk], true, &[]);
+        r1.ctor(n_bmk, ty_bad_mk, n_bad, 0, 0, 1, &[]);
+        let bad_mot = r1.pi(29, e_bad, 0);
+        let bad_mk_b0 = r1.app(e_bmk, b0);
+        let bad_m0_ret = r1.app(b1, bad_mk_b0);
+        let bad_m0 = r1.pi(5, bad_to_false, bad_m0_ret);
+        let bad_fin = r1.app(b2, b0);
+        let bad_rt0 = r1.pi(29, e_bad, bad_fin);
+        let bad_rt1 = r1.pi(5, bad_m0, bad_rt0);
+        let bad_rt = r1.pi(28, bad_mot, bad_rt1);
+        let bad_rhs_b = r1.app(b1, b0);
+        let bad_rhs_1 = r1.lam(5, bad_to_false, bad_rhs_b);
+        let bad_rhs_2 = r1.lam(5, bad_m0, bad_rhs_1);
+        let bad_rhs = r1.lam(28, bad_mot, bad_rhs_2);
+        let bad_rr = r1.rr(n_bmk, 1, bad_rhs);
+        r1.rec(n_brec, bad_rt, n_bad, 0, 0, 1, &[bad_rr], &[1]);
+        let lit0 = r1.lit_nat(0);
+        let eq1 = r1.cnst(20, &[5]);
+        let rfl1 = r1.cnst(26, &[5]);
+        let dummy_ty = r1.apps(eq1, &[65, lit0, lit0]);
+        let dummy_pf = r1.apps(rfl1, &[65, lit0]);
+        r1.thm(n_bthm, dummy_ty, dummy_pf);
+        let bad_file = LeanExportFile::parse(&r1.finish()).expect("parse Bad");
+        assert!(
+            compile_custom_inductive_and_theorem(&base_env, &bad_file, "Bad", "Bad.rec", &[1], "thm_bad_dummy", None)
+                .is_err(),
+            "exporter must reject non-positive `(Bad -> False) -> Bad`!"
+        );
+        let mut forged_bad = compile_custom_inductive_unchecked(
+            &base_env, &bad_file, "Bad", "Bad.rec", &[1], "thm_bad_dummy", None,
+        )
+        .expect("build unchecked forged Bad witness");
+        // Try BOTH `is_rec = false` (plain) AND `is_rec = true` (recursive) hints — BOTH must trap in R_18!
+        for is_rec in [false, true] {
+            forged_bad.witness.ctors[0].fields[0].is_rec = is_rec;
+            forged_bad.witness.ctors[0].rec_fields = if is_rec { vec![(0, 1)] } else { vec![] };
+            let (exec, _) = forged_bad.witness.execute_on(prog, &base_env.holo).expect("run forged Bad");
+            assert_eq!(
+                exec.statement.outcome,
+                SemOutcome::Trap,
+                "in-circuit R_18 MUST trap on forged `(Bad -> False) -> Bad` (is_rec={is_rec})!"
+            );
+        }
+
+        // --- REFUTER #1b: Negative alias `inductive BadAlias : Type | mk : Hide BadAlias -> BadAlias` ---
+        let mut r1b = ExportSnippetBuilder::new_at(&base_prefix, 20_000);
+        let n_ba = r1b.ns(0, "BadAlias");
+        let n_bamk = r1b.ns(n_ba, "mk");
+        let n_barec = r1b.ns(n_ba, "rec");
+        let n_bathm = r1b.ns(0, "thm_ba_dummy");
+        let e_ba = r1b.cnst(n_ba, &[]);
+        let e_bamk = r1b.cnst(n_bamk, &[]);
+        let e_hide = r1b.cnst(n_hide, &[]);
+        let ba_hide = r1b.app(e_hide, e_ba);
+        let ty_ba_mk = r1b.pi(5, ba_hide, e_ba);
+        let ab0 = r1b.bvar(0);
+        let ab1 = r1b.bvar(1);
+        let ab2 = r1b.bvar(2);
+        r1b.ind(n_ba, 64, 0, 0, &[n_bamk], true, &[]);
+        r1b.ctor(n_bamk, ty_ba_mk, n_ba, 0, 0, 1, &[]);
+        let ba_mot = r1b.pi(29, e_ba, 0);
+        let ba_mk_ab0 = r1b.app(e_bamk, ab0);
+        let ba_m0_ret = r1b.app(ab1, ba_mk_ab0);
+        let ba_m0 = r1b.pi(5, ba_hide, ba_m0_ret);
+        let ba_fin = r1b.app(ab2, ab0);
+        let ba_rt0 = r1b.pi(29, e_ba, ba_fin);
+        let ba_rt1 = r1b.pi(5, ba_m0, ba_rt0);
+        let ba_rt = r1b.pi(28, ba_mot, ba_rt1);
+        let ba_rhs_b = r1b.app(ab1, ab0);
+        let ba_rhs_1 = r1b.lam(5, ba_hide, ba_rhs_b);
+        let ba_rhs_2 = r1b.lam(5, ba_m0, ba_rhs_1);
+        let ba_rhs = r1b.lam(28, ba_mot, ba_rhs_2);
+        let ba_rr = r1b.rr(n_bamk, 1, ba_rhs);
+        r1b.rec(n_barec, ba_rt, n_ba, 0, 0, 1, &[ba_rr], &[1]);
+        let lit0b = r1b.lit_nat(0);
+        let eq1b = r1b.cnst(20, &[5]);
+        let rfl1b = r1b.cnst(26, &[5]);
+        let dty_b = r1b.apps(eq1b, &[65, lit0b, lit0b]);
+        let dpf_b = r1b.apps(rfl1b, &[65, lit0b]);
+        r1b.thm(n_bathm, dty_b, dpf_b);
+        let ba_file = LeanExportFile::parse(&r1b.finish()).expect("parse BadAlias");
+        assert!(
+            compile_custom_inductive_and_theorem(&base_env, &ba_file, "BadAlias", "BadAlias.rec", &[1], "thm_ba_dummy", None)
+                .is_err(),
+            "exporter must reject `Hide BadAlias -> BadAlias`!"
+        );
+        let forged_ba = compile_custom_inductive_unchecked(
+            &base_env, &ba_file, "BadAlias", "BadAlias.rec", &[1], "thm_ba_dummy", None,
+        )
+        .expect("build unchecked forged BadAlias");
+        let (exec_ba, _) = forged_ba.witness.execute_on(prog, &base_env.holo).expect("run forged BadAlias");
+        assert_eq!(
+            exec_ba.statement.outcome,
+            SemOutcome::Trap,
+            "in-circuit R_18 MUST trap on forged `Hide BadAlias -> BadAlias`!"
+        );
+
+        // --- REFUTER #2: `PropBool : Prop | tt | ff` large elimination into `Type` (`true = false` exploit!) ---
+        let mut r2 = ExportSnippetBuilder::new_at(&base_prefix, 20_000);
+        let n_pb = r2.ns(0, "PropBool");
+        let n_tt = r2.ns(n_pb, "tt");
+        let n_ff = r2.ns(n_pb, "ff");
+        let n_pbrec = r2.ns(n_pb, "rec");
+        let n_pbthm = r2.ns(0, "thm_pb_dummy");
+        let e_pb = r2.cnst(n_pb, &[]);
+        let e_tt = r2.cnst(n_tt, &[]);
+        let e_ff = r2.cnst(n_ff, &[]);
+        let pb0 = r2.bvar(0);
+        let pb1 = r2.bvar(1);
+        let pb3 = r2.bvar(3);
+        r2.ind(n_pb, 29, 0, 0, &[n_tt, n_ff], false, &[]);
+        r2.ctor(n_tt, e_pb, n_pb, 0, 0, 0, &[]);
+        r2.ctor(n_ff, e_pb, n_pb, 1, 0, 0, &[]);
+        let pb_mot = r2.pi(29, e_pb, 0);
+        let pb_m0 = r2.app(pb0, e_tt);
+        let pb_m1 = r2.app(pb1, e_ff);
+        let pb_fin = r2.app(pb3, pb0);
+        let pb_rt0 = r2.pi(29, e_pb, pb_fin);
+        let pb_rt1 = r2.pi(5, pb_m1, pb_rt0);
+        let pb_rt2 = r2.pi(5, pb_m0, pb_rt1);
+        let pb_rt = r2.pi(28, pb_mot, pb_rt2);
+        let pb_r0_1 = r2.lam(5, pb_m1, pb1);
+        let pb_r0_2 = r2.lam(5, pb_m0, pb_r0_1);
+        let pb_r0 = r2.lam(28, pb_mot, pb_r0_2);
+        let pb_r1_1 = r2.lam(5, pb_m1, pb0);
+        let pb_r1_2 = r2.lam(5, pb_m0, pb_r1_1);
+        let pb_r1 = r2.lam(28, pb_mot, pb_r1_2);
+        let pb_rr0 = r2.rr(n_tt, 0, pb_r0);
+        let pb_rr1 = r2.rr(n_ff, 0, pb_r1);
+        r2.rec(n_pbrec, pb_rt, n_pb, 0, 0, 2, &[pb_rr0, pb_rr1], &[1]);
+        let lit0p = r2.lit_nat(0);
+        let eq1p = r2.cnst(20, &[5]);
+        let rfl1p = r2.cnst(26, &[5]);
+        let dty_p = r2.apps(eq1p, &[65, lit0p, lit0p]);
+        let dpf_p = r2.apps(rfl1p, &[65, lit0p]);
+        r2.thm(n_pbthm, dty_p, dpf_p);
+        let pb_file = LeanExportFile::parse(&r2.finish()).expect("parse PropBool");
+        assert!(
+            compile_custom_inductive_and_theorem(&base_env, &pb_file, "PropBool", "PropBool.rec", &[1], "thm_pb_dummy", None)
+                .is_err(),
+            "exporter must reject 2-ctor Prop large elimination `PropBool.rec.{{1}}`!"
+        );
+        let mut forged_pb = compile_custom_inductive_unchecked(
+            &base_env, &pb_file, "PropBool", "PropBool.rec", &[1], "thm_pb_dummy", None,
+        )
+        .expect("build unchecked forged PropBool");
+        // Both honest `small_only = true` (traps in R_21) AND lying `small_only = false` (traps in R_23) MUST trap!
+        for lie_small_only in [true, false] {
+            forged_pb.witness.small_only = lie_small_only;
+            let (exec_pb, _) = forged_pb.witness.execute_on(prog, &base_env.holo).expect("run forged PropBool");
+            assert_eq!(
+                exec_pb.statement.outcome,
+                SemOutcome::Trap,
+                "in-circuit R_21/R_23 MUST trap on forged `PropBool.rec.{{1}}` (small_only={lie_small_only})!"
+            );
+        }
+
+        // --- REFUTER #3: Universe-bump smuggling `inductive BadUniv : Type 0 | mk : Type 1 -> BadUniv` ---
+        let mut r3 = ExportSnippetBuilder::new_at(&base_prefix, 20_000);
+        let n_bu = r3.ns(0, "BadUniv");
+        let n_bumk = r3.ns(n_bu, "mk");
+        let n_burec = r3.ns(n_bu, "rec");
+        let n_buthm = r3.ns(0, "thm_bu_dummy");
+        let u2 = r3.u_succ(5); // level 2 (`Type 1` = `Sort 2`)
+        let e_type1 = r3.sort(u2);
+        let e_bu = r3.cnst(n_bu, &[]);
+        let e_bumk = r3.cnst(n_bumk, &[]);
+        let ub0 = r3.bvar(0);
+        let ub1 = r3.bvar(1);
+        let ub2 = r3.bvar(2);
+        let ty_bu_mk = r3.pi(5, e_type1, e_bu);
+        r3.ind(n_bu, 64, 0, 0, &[n_bumk], false, &[]);
+        r3.ctor(n_bumk, ty_bu_mk, n_bu, 0, 0, 1, &[]);
+        let bu_mot = r3.pi(29, e_bu, 0);
+        let bu_mk_ub0 = r3.app(e_bumk, ub0);
+        let bu_m0_ret = r3.app(ub1, bu_mk_ub0);
+        let bu_m0 = r3.pi(5, e_type1, bu_m0_ret);
+        let bu_fin = r3.app(ub2, ub0);
+        let bu_rt0 = r3.pi(29, e_bu, bu_fin);
+        let bu_rt1 = r3.pi(5, bu_m0, bu_rt0);
+        let bu_rt = r3.pi(28, bu_mot, bu_rt1);
+        let bu_rhs_b = r3.app(ub1, ub0);
+        let bu_rhs_1 = r3.lam(5, e_type1, bu_rhs_b);
+        let bu_rhs_2 = r3.lam(5, bu_m0, bu_rhs_1);
+        let bu_rhs = r3.lam(28, bu_mot, bu_rhs_2);
+        let bu_rr = r3.rr(n_bumk, 1, bu_rhs);
+        r3.rec(n_burec, bu_rt, n_bu, 0, 0, 1, &[bu_rr], &[1]);
+        let lit0u = r3.lit_nat(0);
+        let eq1u = r3.cnst(20, &[5]);
+        let rfl1u = r3.cnst(26, &[5]);
+        let dty_u = r3.apps(eq1u, &[65, lit0u, lit0u]);
+        let dpf_u = r3.apps(rfl1u, &[65, lit0u]);
+        r3.thm(n_buthm, dty_u, dpf_u);
+        let bu_file = LeanExportFile::parse(&r3.finish()).expect("parse BadUniv");
+        assert!(
+            compile_custom_inductive_and_theorem(&base_env, &bu_file, "BadUniv", "BadUniv.rec", &[1], "thm_bu_dummy", None)
+                .is_err(),
+            "exporter must reject universe-bump smuggling (`Type 1` inside `Type 0`)!"
+        );
+        let forged_bu = compile_custom_inductive_unchecked(
+            &base_env, &bu_file, "BadUniv", "BadUniv.rec", &[1], "thm_bu_dummy", None,
+        )
+        .expect("build unchecked forged BadUniv");
+        let (exec_bu, _) = forged_bu.witness.execute_on(prog, &base_env.holo).expect("run forged BadUniv");
+        assert_eq!(
+            exec_bu.statement.outcome,
+            SemOutcome::Trap,
+            "in-circuit R_19 SWAR check MUST trap on `Type 1` field inside `Type 0` inductive!"
+        );
+
+        // --- REFUTER #4: Tampered valid witness (const-ID shadowing, forged iota RHS, smuggled axiom leaf) ---
+        let mut r4 = ExportSnippetBuilder::new_at(&base_prefix, 20_000);
+        let n_ok = r4.ns(0, "GoodPair");
+        let n_omk = r4.ns(n_ok, "mk");
+        let n_orec = r4.ns(n_ok, "rec");
+        let n_othm = r4.ns(0, "thm_ok_dummy");
+        let e_ok = r4.cnst(n_ok, &[]);
+        let e_omk = r4.cnst(n_omk, &[]);
+        let ob0 = r4.bvar(0);
+        let ob1 = r4.bvar(1);
+        let ob2 = r4.bvar(2);
+        let ty_omk = r4.pi(5, 65, e_ok);
+        r4.ind(n_ok, 64, 0, 0, &[n_omk], false, &[]);
+        r4.ctor(n_omk, ty_omk, n_ok, 0, 0, 1, &[]);
+        let o_mot = r4.pi(29, e_ok, 0);
+        let o_mk_0 = r4.app(e_omk, ob0);
+        let o_m0_r = r4.app(ob1, o_mk_0);
+        let o_m0 = r4.pi(5, 65, o_m0_r);
+        let o_fin = r4.app(ob2, ob0);
+        let o_rt0 = r4.pi(29, e_ok, o_fin);
+        let o_rt1 = r4.pi(5, o_m0, o_rt0);
+        let o_rt = r4.pi(28, o_mot, o_rt1);
+        let o_rhs_b = r4.app(ob1, ob0);
+        let o_rhs_1 = r4.lam(5, 65, o_rhs_b);
+        let o_rhs_2 = r4.lam(5, o_m0, o_rhs_1);
+        let o_rhs = r4.lam(28, o_mot, o_rhs_2);
+        let o_rr = r4.rr(n_omk, 1, o_rhs);
+        r4.rec(n_orec, o_rt, n_ok, 0, 0, 1, &[o_rr], &[1]);
+        let l0 = r4.lit_nat(0);
+        let e1 = r4.cnst(20, &[5]);
+        let rf1 = r4.cnst(26, &[5]);
+        let ok_ty = r4.apps(e1, &[65, l0, l0]);
+        let ok_pf = r4.apps(rf1, &[65, l0]);
+        r4.thm(n_othm, ok_ty, ok_pf);
+        let ok_file = LeanExportFile::parse(&r4.finish()).expect("parse GoodPair");
+        let good = compile_custom_inductive_and_theorem(
+            &base_env, &ok_file, "GoodPair", "GoodPair.rec", &[1], "thm_ok_dummy", None,
+        )
+        .expect("compile GoodPair");
+        good.witness.execute(&base_env.holo).expect("honest GoodPair passes");
+
+        // 4a. Constant-ID shadowing (`ind_id = 31 < CUSTOM_IND_CONST_ID_BASE`) traps in R_23!
+        let mut w_shadow = good.witness.clone();
+        w_shadow.ind_id = 31;
+        let (ex_s, _) = w_shadow.execute_on(prog, &base_env.holo).expect("run shadow");
+        assert_eq!(ex_s.statement.outcome, SemOutcome::Trap, "R_23 must trap on ind_id < 2^48!");
+
+        // 4b. Smuggled extra axiom leaf appended to `delta_entries` traps in R_23!
+        let mut w_smuggle = good.witness.clone();
+        w_smuggle.delta_entries.push(ZoleanEnvEntry::DeclTyping {
+            const_id: 999_999,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Axiom,
+            raw_hash: [7; 4],
+        });
+        let (ex_ax, _) = w_smuggle.execute_on(prog, &base_env.holo).expect("run smuggle");
+        assert_eq!(ex_ax.statement.outcome, SemOutcome::Trap, "R_23 must trap on smuggled axiom leaf!");
+
+        // 4c. Forged `ι`-reduction RHS (`rhs_exprs[0]` swapped to `ind_type_expr`) traps in R_20!
+        let mut w_iota = good.witness.clone();
+        w_iota.rec_insts[0].rhs_exprs[0] = w_iota.ind_type_expr;
+        let (ex_io, _) = w_iota.execute_on(prog, &base_env.holo).expect("run forged iota");
+        assert_eq!(ex_io.statement.outcome, SemOutcome::Trap, "R_20 must trap on forged iota RHS!");
     }
 }
