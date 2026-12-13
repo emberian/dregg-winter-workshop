@@ -18,6 +18,7 @@ pub mod dark_fba;
 pub mod gr128_flow_fba;
 pub mod lwe_estimator;
 pub mod pq_adaptor_sig;
+pub mod pq_ptlc;
 pub mod pq_vdf;
 mod proof;
 pub mod proof_workpool;
