@@ -568,10 +568,10 @@ pub fn ix_zk_verify_crank_auto(
     };
     let (max_steps, row_chunk): (u8, Option<u16>) = if tier == ZK_RECEIPT_TIER {
         // Everyday80 (`Ext3`, 32 B Keccak): pack proven-safe pairs under 1.3M CU even on large
-        // scratch-tail circuits (`OuterEq`/`InnerEq` ~1.12M CU, `WeightFold` ~1.09M CU).
+        // `word_vars >= 14` circuits (`Pool5PayWord`, `ProductionD12` `Pool5Spend`/`JoinSplit`),
+        // keeping `Tree0Leaves` (step 9) and `Tree0Merkle` (step 10) in separate cranks.
         match step {
             5 => (2, None), // InnerFinal (~97k) + RingSwitch (~517k) = ~614k CU
-            9 => (2, None), // Tree0Leaves (~816k) + Tree0Merkle (~477k) = ~1.29M CU
             _ => (1, None),
         }
     } else {

@@ -32,8 +32,8 @@ use dreggference_wire::coreceipt_flash::{
     coreceipt_fill_d2_vk, DepositPool5NoteArgs, InitPool5Args, SettleOrRefundPool5PayWordArgs,
 };
 use dreggference_wire::pool5::{
-    pool5_scope, prove_pool5_spend, DrgPool5Note, Pool5AssetVault, Pool5InputWitness,
-    Pool5SpendWitness, Pool5State, SparsePool5Tree,
+    pool5_scope, DrgPool5Note, Pool5AssetVault, Pool5InputWitness, Pool5SpendWitness, Pool5State,
+    SparsePool5Tree, POOL5_SPEND_PUB_WORDS,
 };
 use dreggference_wire::pool5_payword::{
     pool5_payword_binding, pool5_payword_d2_vk, prove_pool5_payword_settle_os,
@@ -364,7 +364,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
     let relayer_hijack_tok = create_token22_account(&mut svm, token_mint, relayer_kp.pubkey(), 0);
     let payer_refund_wallet = Address::new_unique();
 
-    let (spend_vk_payload, spend_vk_digest) = pool5_spend_vk(Pool5DepthMode::FastTestDepth2);
+    let (spend_vk_payload, spend_vk_digest) = pool5_spend_vk(Pool5DepthMode::FastD2);
     let (_, fill_vk_digest) = coreceipt_fill_d2_vk();
     let (payword_vk_payload, payword_vk_digest) = pool5_payword_d2_vk();
     let (_, joinsplit_vk_digest) =
@@ -652,7 +652,8 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
     );
     let (payee_note_idx, _) = tree.insert(settle_stmt1.payee_proceeds_cm).unwrap();
     let (_, root_after_settle1) = tree.insert(settle_stmt1.payer_refund_cm).unwrap();
-    let pool_st = Pool5State::load(svm.get_account(&pool5_addr).unwrap().data.as_slice()).unwrap();
+    let pool_acc1 = svm.get_account(&pool5_addr).unwrap();
+    let pool_st = Pool5State::load(pool_acc1.data.as_slice()).unwrap();
     assert_eq!(pool_st.current_root(), root_after_settle1);
     assert!(svm
         .get_account(&pool5_nullifier_pda(&program_id, &pool_id, &settle_stmt1.nf).0)
@@ -784,8 +785,8 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &[&relayer_kp],
     );
     let (_, root_after_refund2) = tree.insert(refund_stmt2.payer_refund_cm).unwrap();
-    let pool_st2 =
-        Pool5State::load(svm.get_account(&pool5_addr).unwrap().data.as_slice()).unwrap();
+    let pool_acc2 = svm.get_account(&pool5_addr).unwrap();
+    let pool_st2 = Pool5State::load(pool_acc2.data.as_slice()).unwrap();
     assert_eq!(pool_st2.current_root(), root_after_refund2);
 
     // ---------------------------------------------------------------------------------------------
@@ -865,8 +866,16 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         reveal_pub_asset_when_zero: false,
         binding: gasless_order.public_statement.binding,
     };
-    let (spend_stmt, spend_proved) =
-        prove_pool5_spend(&spend_wit, SolanaSecurityTier::Everyday80, &[0xA7; 32]).unwrap();
+    let (spend_stmt, spend_trace) = spend_wit.build_statement_and_trace().unwrap();
+    let spend_pub_words: [(u16, u64); POOL5_SPEND_PUB_WORDS] =
+        core::array::from_fn(|i| (i as u16, spend_trace[i]));
+    let spend_proved = dsig_solana_wire::prover::prove_solana_slab_with_tier(
+        spend_vk_payload,
+        &spend_trace,
+        &spend_pub_words,
+        SolanaSecurityTier::Everyday80,
+        &[0xA7; 32],
+    );
     let mut spend_args = gasless_order.args;
     spend_args.nf1 = spend_stmt.nf1;
     spend_args.cm_out = spend_stmt.cm_out;
@@ -926,4 +935,355 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
     let vault_st =
         Pool5AssetVault::unpack(svm.get_account(&vault_addr).unwrap().data.as_slice()).unwrap();
     assert_eq!(vault_st.liability, 12_000 + 8_000 - 3_500);
+}
+
+#[test]
+fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
+    use dreggference_sdk::coreceipt_flash::{ix_execute_pool5_joinsplit, JoinSplitSplAccounts};
+    use dreggference_wire::pool5::{pool5_owner_root, pool5_pk_prf};
+    use dreggference_wire::pool5_joinsplit::{
+        pool5_joinsplit_memo_hash, pool5_joinsplit_vk, prove_pool5_joinsplit,
+        ExecutePool5JoinSplitArgs, Pool5JoinSplitInput, Pool5JoinSplitRelayerTerms,
+        Pool5JoinSplitWitness,
+    };
+
+    let mut svm = LiteSVM::new();
+    let program_id = Address::new_unique();
+    let verifier_id = Address::new_from_array([0xE9; 32]);
+    svm.add_program_from_file(program_id, deploy_so("dreggference_program.so"))
+        .unwrap();
+    svm.add_program_from_file(verifier_id, deploy_so("dsig_solana_sbf.so"))
+        .unwrap();
+    warp_slot(&mut svm, 200);
+
+    let authority = Keypair::new();
+    let depositor = Keypair::new();
+    let relayer_kp = Keypair::new();
+    for kp in [&authority, &depositor, &relayer_kp] {
+        svm.airdrop(&kp.pubkey(), 200 * SOL).unwrap();
+    }
+
+    let pdata = program_data_address(&program_id);
+    let mut pdata_bytes = vec![0u8; 45];
+    pdata_bytes[..4].copy_from_slice(&3u32.to_le_bytes());
+    pdata_bytes[12] = 1;
+    pdata_bytes[13..45].copy_from_slice(authority.pubkey().as_ref());
+    svm.set_account(
+        pdata,
+        Account {
+            lamports: 10_000_000,
+            data: pdata_bytes,
+            owner: loader_program_address(),
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+
+    let dregg_mint = dregg_mint_address();
+    set_token22_mint(&mut svm, dregg_mint, 6);
+    let treasury = Address::new_unique();
+    svm.airdrop(&treasury, SOL).unwrap();
+    send_meta(
+        &mut svm,
+        &[ix_init_config(
+            &program_id,
+            &authority.pubkey(),
+            &InitConfigArgs {
+                col_dispute_program_id: verifier_id.to_bytes(),
+                dregg_mint: dregg_mint.to_bytes(),
+                builder_treasury: treasury.to_bytes(),
+                treasury_bps: DEFAULT_TREASURY_BPS,
+                slash_bps: DEFAULT_SLASH_BPS,
+                unbond_slots: MIN_UNBOND_SLOTS,
+                challenge_window_slots: 16,
+                max_bond_cap: 100 * SOL,
+                min_operator_bond: SOL,
+                dregg_decimals: 6,
+            },
+        )],
+        &authority,
+        &[&authority],
+    );
+
+    let tok_prog = token_2022_program_address();
+    let usdc_mint = Address::new_unique();
+    set_token22_mint(&mut svm, usdc_mint, 6);
+    let depositor_tok = create_token22_account(&mut svm, usdc_mint, depositor.pubkey(), 50_000);
+    let recipient_wallet = Address::new_unique(); // 0 SOL gasless recipient
+    let recipient_tok = create_token22_account(&mut svm, usdc_mint, recipient_wallet, 0);
+    let relayer_tok = create_token22_account(&mut svm, usdc_mint, relayer_kp.pubkey(), 0);
+    let attacker_wallet = Address::new_unique();
+    let attacker_tok = create_token22_account(&mut svm, usdc_mint, attacker_wallet, 0);
+
+    let (_, spend_vk_digest) = pool5_spend_vk(Pool5DepthMode::FastD2);
+    let (_, fill_vk_digest) = coreceipt_fill_d2_vk();
+    let (_, payword_vk_digest) = pool5_payword_d2_vk();
+    let (js_vk_payload, js_vk_digest) = pool5_joinsplit_vk(2).unwrap();
+    let js_vk_pda =
+        upload_and_freeze_vk(&mut svm, &verifier_id, &authority, &[0xD1; 32], js_vk_payload);
+
+    let pool_id = [0x71; 32];
+    let cluster_genesis = [0x72; 32];
+    let pool_scope = pool5_scope(program_id.as_array(), &cluster_genesis, &pool_id);
+    let (pool5_addr, _) = pool5_pda(&program_id, &pool_id);
+    send_meta(
+        &mut svm,
+        &[ix_init_pool5(
+            &program_id,
+            &authority.pubkey(),
+            &InitPool5Args {
+                pool_id,
+                cluster_genesis,
+                verifier_program: verifier_id.to_bytes(),
+                spend_vk_digest: *spend_vk_digest,
+                coreceipt_fill_vk_digest: *fill_vk_digest,
+                payword_vk_digest: *payword_vk_digest,
+                joinsplit_vk_digest: *js_vk_digest,
+                depth: 2,
+                min_security_tier: ZK_RECEIPT_TIER,
+            },
+        )],
+        &authority,
+        &[&authority],
+    );
+
+    let sk = [0x41u8; 32];
+    let guard = [0x52u8; 32];
+    let owner = pool5_owner_root(&pool5_pk_prf(&sk), &guard);
+    let mut tree = SparsePool5Tree::new(2).unwrap();
+    let note0 = DrgPool5Note::standard(usdc_mint.to_bytes(), 700, owner, [0x11; 24]);
+    let note1 = DrgPool5Note::standard(usdc_mint.to_bytes(), 500, owner, [0x22; 24]);
+    for note in [note0, note1] {
+        send_meta(
+            &mut svm,
+            &[ix_deposit_pool5_note(
+                &program_id,
+                &depositor.pubkey(),
+                &pool_id,
+                &DepositPool5NoteArgs { note, decimals: 6 },
+                Some((&depositor_tok, &tok_prog)),
+            )],
+            &depositor,
+            &[&depositor],
+        );
+    }
+    let idx0 = tree.insert(note0.commitment()).unwrap().0;
+    let (idx1, root) = tree.insert(note1.commitment()).unwrap();
+
+    let env0 = [0xA0u8; 2_126];
+    let env1 = [0xA1u8; 2_126];
+    let memo_hash = pool5_joinsplit_memo_hash(&[&env0, &env1]);
+    let relayer_terms = Pool5JoinSplitRelayerTerms {
+        recipient: recipient_wallet.to_bytes(),
+        relayer: relayer_kp.pubkey().to_bytes(),
+        relayer_fee: 20,
+        public_withdraw_amount: 80,
+        target_chain_scope: pool_scope,
+        memo_hash,
+    };
+    let wit = Pool5JoinSplitWitness {
+        depth: 2,
+        pool_root: root,
+        pool_scope,
+        tx_asset_id: usdc_mint.to_bytes(),
+        inputs: [
+            Pool5JoinSplitInput {
+                is_dummy: false,
+                sk_spend: sk,
+                guardian_policy_root: guard,
+                note: note0,
+                leaf_idx: u64::from(idx0),
+                path: tree.opening(idx0).unwrap().0,
+                bus_salt: [0xB1; 32],
+            },
+            Pool5JoinSplitInput {
+                is_dummy: false,
+                sk_spend: sk,
+                guardian_policy_root: guard,
+                note: note1,
+                leaf_idx: u64::from(idx1),
+                path: tree.opening(idx1).unwrap().0,
+                bus_salt: [0xB2; 32],
+            },
+        ],
+        out_note0: DrgPool5Note::standard(usdc_mint.to_bytes(), 600, owner, [0x33; 24]),
+        out_note1: DrgPool5Note::standard(usdc_mint.to_bytes(), 500, owner, [0x44; 24]),
+        relayer_terms,
+    };
+    let (stmt, _, proved) = prove_pool5_joinsplit(&wit, SolanaSecurityTier::Everyday80).unwrap();
+    let stage = stage_and_crank_proof(
+        &mut svm,
+        &verifier_id,
+        &relayer_kp,
+        &js_vk_pda,
+        js_vk_payload,
+        &[0xE1; 32],
+        &proved.statements_root,
+        ZK_RECEIPT_TIER,
+        &proved.proof_bytes,
+    );
+    let args = ExecutePool5JoinSplitArgs::from_public(&stmt, memo_hash, 6);
+
+    // Negative 1: Relayer attempts recipient hijack -> rejected (`AnonPoolUnprovenOpen`)!
+    let hijack_err = send_err(
+        &mut svm,
+        &[ix_execute_pool5_joinsplit(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &stage,
+            &pool_id,
+            &attacker_wallet,
+            &args,
+            Some(JoinSplitSplAccounts {
+                recipient_tok: &attacker_tok,
+                relayer_tok: &relayer_tok,
+                token_program: &tok_prog,
+            }),
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    expect_custom(
+        &hijack_err,
+        DreggError::AnonPoolUnprovenOpen as u32,
+        "opcode103_recipient_hijack",
+    );
+
+    // Negative 2: Relayer attempts fee inflation (20 -> 25) -> rejected (`AnonPoolUnprovenOpen`)!
+    let mut inflated = args;
+    inflated.relayer_fee = 25;
+    let fee_err = send_err(
+        &mut svm,
+        &[ix_execute_pool5_joinsplit(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &stage,
+            &pool_id,
+            &recipient_wallet,
+            &inflated,
+            Some(JoinSplitSplAccounts {
+                recipient_tok: &recipient_tok,
+                relayer_tok: &relayer_tok,
+                token_program: &tok_prog,
+            }),
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    expect_custom(
+        &fee_err,
+        DreggError::AnonPoolUnprovenOpen as u32,
+        "opcode103_fee_inflation",
+    );
+
+    // Negative 3: Duplicate nullifier (`nf0 == nf1`) -> rejected (`Pool5Invalid`)!
+    let mut dup_nf = args;
+    dup_nf.nf1 = dup_nf.nf0;
+    let dup_err = send_err(
+        &mut svm,
+        &[ix_execute_pool5_joinsplit(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &stage,
+            &pool_id,
+            &recipient_wallet,
+            &dup_nf,
+            Some(JoinSplitSplAccounts {
+                recipient_tok: &recipient_tok,
+                relayer_tok: &relayer_tok,
+                token_program: &tok_prog,
+            }),
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    expect_custom(
+        &dup_err,
+        DreggError::Pool5Invalid as u32,
+        "opcode103_duplicate_nullifier",
+    );
+
+    // Positive: Gasless `EXECUTE_POOL5_JOINSPLIT` (opcode 103) executes atomically!
+    let meta = send_meta(
+        &mut svm,
+        &[ix_execute_pool5_joinsplit(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &stage,
+            &pool_id,
+            &recipient_wallet,
+            &args,
+            Some(JoinSplitSplAccounts {
+                recipient_tok: &recipient_tok,
+                relayer_tok: &relayer_tok,
+                token_program: &tok_prog,
+            }),
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    assert_eq!(token22_balance(&svm, &recipient_tok), 80);
+    assert_eq!(token22_balance(&svm, &relayer_tok), 20);
+    assert!(svm.get_account(&stage).is_none(), "ephemeral ZK stage closed");
+    assert!(svm
+        .get_account(&pool5_nullifier_pda(&program_id, &pool_id, &stmt.nf0).0)
+        .is_some());
+    assert!(svm
+        .get_account(&pool5_nullifier_pda(&program_id, &pool_id, &stmt.nf1).0)
+        .is_some());
+    tree.insert(stmt.cm_out0).unwrap();
+    let (_, expected_root) = tree.insert(stmt.cm_out1).unwrap();
+    let pool_acc3 = svm.get_account(&pool5_addr).unwrap();
+    let pool_st = Pool5State::load(pool_acc3.data.as_slice()).unwrap();
+    assert_eq!(pool_st.current_root(), expected_root);
+    let (vault_addr, _) = pool5_asset_vault_pda(&program_id, &pool_id, &usdc_mint.to_bytes());
+    let vault_st =
+        Pool5AssetVault::unpack(svm.get_account(&vault_addr).unwrap().data.as_slice()).unwrap();
+    assert_eq!(vault_st.liability, 1_100);
+    assert!(
+        meta.logs.iter().any(|l| l.starts_with("Program data: ")),
+        "expected DRGDISC2 sol_log_data event in logs"
+    );
+
+    // Negative 4: Replaying spent nullifiers fails (`NullifierAlreadySpent`)!
+    let stage2 = stage_and_crank_proof(
+        &mut svm,
+        &verifier_id,
+        &relayer_kp,
+        &js_vk_pda,
+        js_vk_payload,
+        &[0xE2; 32],
+        &proved.statements_root,
+        ZK_RECEIPT_TIER,
+        &proved.proof_bytes,
+    );
+    let replay_err = send_err(
+        &mut svm,
+        &[ix_execute_pool5_joinsplit(
+            &program_id,
+            &relayer_kp.pubkey(),
+            &verifier_id,
+            &stage2,
+            &pool_id,
+            &recipient_wallet,
+            &args,
+            Some(JoinSplitSplAccounts {
+                recipient_tok: &recipient_tok,
+                relayer_tok: &relayer_tok,
+                token_program: &tok_prog,
+            }),
+        )],
+        &relayer_kp,
+        &[&relayer_kp],
+    );
+    expect_custom(
+        &replay_err,
+        DreggError::NullifierAlreadySpent as u32,
+        "opcode103_double_spend_replay",
+    );
 }
