@@ -1618,6 +1618,87 @@ during era `e = 10` yet **RESURRECTS** on tick `e + 1 = 11` the moment the wheel
     · cases hEq
     · rcases hEmp with ⟨_, _, _, _, hM⟩; exact nomatch hM
 
+/-- Strict single-era positive-heartbeat verification predicate matching the production verifier:
+requires BOTH `hb.leaseExpiryEra = hb.era` AND `nowEra = hb.era` so a 1-era wheel-evicted emergency
+revocation at `e` can NEVER resurrect at `e + 1` under any heartbeat! -/
+def singleEraLeaseVerify (hb : EraHeartbeatSpec) (wheel : WheelState Nat)
+    (nowEra nowSlot : Nat) (cap : CapChainSpec) (subjectId : Nat) : Prop :=
+  hb.leaseExpiryEra = hb.era ∧
+  nowEra = hb.era ∧
+  nowSlot ≤ cap.effExpiry ∧
+  hb.credSet subjectId ∧
+  ¬ InWheel wheel ⟨nowEra + 1, subjectId⟩
+
+/-- **Single-Era Lease Anti-Resurrection Theorem (`single_era_lease_blocks_multi_era_resurrection`):**
+For EVERY heartbeat `hb` (even one claiming a multi-era window `hb.era < hb.leaseExpiryEra`),
+`singleEraLeaseVerify` unconditionally rejects any replay at `nowEra = e + 1` after era-`e`
+emergency revocation & wheel eviction! -/
+theorem single_era_lease_blocks_multi_era_resurrection
+    (hb : EraHeartbeatSpec) (wheel : WheelState Nat)
+    (hWInv : WheelInv wheel)
+    (e nowSlot subjectId : Nat) (cap : CapChainSpec)
+    (hCur : wheel.cursor = e)
+    (hHbEra : hb.era = e) :
+    let wheelRev := wheelInsert wheel ⟨e + 1, subjectId⟩
+    ¬ singleEraLeaseVerify hb wheelRev e nowSlot cap subjectId ∧
+    ¬ singleEraLeaseVerify hb (wheelTick wheelRev).1 (e + 1) nowSlot cap subjectId := by
+  have hLive : wheel.cursor < e + 1 := by omega
+  have hSpan : e + 1 < wheel.cursor + WHEEL_SPAN := by dsimp [WHEEL_SPAN]; omega
+  obtain ⟨_, hRevMem⟩ := wheelInsert_preserves_inv hWInv (e := ⟨e + 1, subjectId⟩) hLive hSpan
+  have hInRev : InWheel (wheelInsert wheel ⟨e + 1, subjectId⟩) ⟨e + 1, subjectId⟩ :=
+    (hRevMem ⟨e + 1, subjectId⟩).mpr (Or.inl rfl)
+  refine ⟨?_, ?_⟩
+  · intro hVer
+    exact hVer.2.2.2.2 hInRev
+  · intro hVer
+    have hNow : e + 1 = hb.era := hVer.2.1
+    omega
+
+/-- **Negative Multi-Era Resurrection Tooth (`tooth_multi_era_heartbeat_7_8_resurrects_evicted_revocation`):**
+Concrete `[7, 8]` era-7-revoke -> era-8-replay refuter: if the verifier allows multi-era heartbeats
+(`leaseVerify` with `hb.era = 7, hb.leaseExpiryEra = 8`) instead of `singleEraLeaseVerify`, an
+emergency revocation at era `7` is blocked in era `7`, evaporates at era `8`, and **RESURRECTS** at
+era `8` under the original `[7, 8]` heartbeat! -/
+#tooth tooth_multi_era_heartbeat_7_8_resurrects_evicted_revocation :
+    ∃ (hb : EraHeartbeatSpec) (cap : CapChainSpec),
+      hb.era = 7 ∧ hb.leaseExpiryEra = 8 ∧
+      let w0 : WheelState Nat := WheelState.empty 7
+      let wRev := wheelInsert w0 ⟨8, 42⟩
+      let wNext := (wheelTick wRev).1
+      ¬ leaseVerify hb wRev 7 50 cap 42 ∧
+      leaseVerify hb wNext 8 50 cap 42 ∧
+      ¬ singleEraLeaseVerify hb wNext 8 50 cap 42 := by
+  let hb : EraHeartbeatSpec := ⟨7, 8, by decide, fun id => id = 42⟩
+  let cap : CapChainSpec := ⟨800, 800, Nat.le_refl 800⟩
+  have hEmptyInv : WheelInv (WheelState.empty (α := Nat) 7) :=
+    ⟨fun _ _ _ => rfl, fun _ _ _ _ _ h => nomatch h⟩
+  obtain ⟨hRevInv, hMem⟩ := wheelInsert_preserves_inv hEmptyInv (e := ⟨8, 42⟩) (by decide) (by decide)
+  obtain ⟨_, _, _, _, hIn'⟩ := wheelTick_exact hRevInv
+  refine ⟨hb, cap, rfl, rfl, ?_, ?_, ?_⟩
+  · intro hVer
+    exact hVer.2.2.2.2 ((hMem ⟨8, 42⟩).mpr (Or.inl rfl))
+  · refine ⟨by decide, by decide, by decide, rfl, ?_⟩
+    rw [hIn']
+    rintro ⟨hInRev, _⟩
+    rcases (hMem ⟨9, 42⟩).mp hInRev with hEq | hEmp
+    · cases hEq
+    · rcases hEmp with ⟨_, _, _, _, hM⟩; exact nomatch hM
+  · intro hVer
+    have : (8 : Nat) = 7 := hVer.2.1
+    omega
+
+/-- `UInt64`-bounded tick semantics matching Rust `HierarchicalClockWheel::tick` (`CursorOverflow`
+at `2^64 - 1`, exact match with `wheelTick` whenever `ws.cursor + 1 < 2^64`). -/
+def wheelTickU64 {α : Type} (ws : WheelState α) : Option (WheelState α × List (WheelEntry α)) :=
+  if ws.cursor + 1 < 2 ^ 64 then some (wheelTick ws) else none
+
+theorem clock_wheel_u64_tick_exact {α : Type} (ws : WheelState α) :
+    (ws.cursor + 1 < 2 ^ 64 → wheelTickU64 ws = some (wheelTick ws)) ∧
+    (2 ^ 64 ≤ ws.cursor + 1 → wheelTickU64 ws = none) := by
+  constructor
+  · intro h; simp [wheelTickU64, h]
+  · intro h; simp [wheelTickU64, Nat.not_lt.mpr h]
+
 end Dsig.Spine.StatelessGapAndClockWheel
 
 #assert_std_axioms
@@ -1641,3 +1722,6 @@ end Dsig.Spine.StatelessGapAndClockWheel
   Dsig.Spine.StatelessGapAndClockWheel.tooth_naive_xor_wheel_cross_epoch_overflow
   Dsig.Spine.StatelessGapAndClockWheel.positive_lease_non_amplification_and_wheel_eviction_sound
   Dsig.Spine.StatelessGapAndClockWheel.tooth_unbounded_lease_resurrects_evicted_revocation
+  Dsig.Spine.StatelessGapAndClockWheel.single_era_lease_blocks_multi_era_resurrection
+  Dsig.Spine.StatelessGapAndClockWheel.tooth_multi_era_heartbeat_7_8_resurrects_evicted_revocation
+  Dsig.Spine.StatelessGapAndClockWheel.clock_wheel_u64_tick_exact

@@ -361,7 +361,7 @@ pub fn frame_view(
             siblings.push(BlindSiblingOpening { sibling_prefix: here, sibling_root: h });
             return Ok(PrefixRadixUmem::BlindSibling(h));
         }
-        let PrefixRadixUmem::Branch { left, right } = node else {
+        let PrefixRadixUmem::Branch { left, right, .. } = node else {
             return Err(PrefixUmemError::PrefixNotResolvable);
         };
         path.push(false);
@@ -382,7 +382,7 @@ pub fn frame_view(
 pub fn blind_siblings(view: &PrefixRadixUmem) -> usize {
     match view {
         PrefixRadixUmem::BlindSibling(_) => 1,
-        PrefixRadixUmem::Branch { left, right } => blind_siblings(left) + blind_siblings(right),
+        PrefixRadixUmem::Branch { left, right, .. } => blind_siblings(left) + blind_siblings(right),
         PrefixRadixUmem::Empty | PrefixRadixUmem::Leaf(_) => 0,
     }
 }

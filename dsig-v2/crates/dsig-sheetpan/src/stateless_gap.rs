@@ -296,23 +296,38 @@ impl GapWitness {
     }
 
     /// Update `self.siblings` across one single Merkle slot update `u` when `u.idx != self.slot`.
-    fn apply_sibling_update(&mut self, u: &SlotUpdateWitness) {
-        debug_assert_ne!(u.idx, self.slot);
+    fn apply_sibling_update(&mut self, u: &SlotUpdateWitness) -> Result<(), StatelessGapError> {
+        if u.idx == self.slot {
+            return Err(StatelessGapError::BatchRejected(
+                "sibling update called on witness's own slot".into(),
+            ));
+        }
+        let depth = self.siblings.len();
+        if u.siblings.len() != depth {
+            return Err(StatelessGapError::BadSiblingDepth { expected: depth, got: u.siblings.len() });
+        }
         let level = lca_level(self.slot, u.idx);
-        debug_assert!(level < self.siblings.len());
+        if level >= depth {
+            return Err(StatelessGapError::BatchRejected(format!(
+                "update index {} out of tree bounds for depth {}",
+                u.idx, depth
+            )));
+        }
         self.siblings[level] = merkle_root_from_path(u.new_leaf.hash(), u.idx, &u.siblings[..level]);
+        Ok(())
     }
 
     /// **Client Local Witness Fast-Forward (`O(batch_updates * depth)` hashes, zero tree storage):**
     /// Roll `self` forward across one committed [`GapBatchDelta`] without talking to an archive node.
     ///
-    /// - If `nf` was inserted by `delta`, returns [`StatelessGapError::FastForwardAlreadySpent`].
-    /// - If another nullifier split `self.slot`, either narrows `self.leaf` in-place (if `nf` lies
-    ///   in `(lo, nf_0)`) or migrates `(self.slot, self.leaf, self.siblings)` onto the newly
-    ///   appended tail slot containing `nf` at the exact step that tail slot is written.
-    /// - For every unrelated slot update `u`, recomputes only the single LCA sibling hash at level
-    ///   `lca_level(self.slot, u.idx)`.
+    /// **100% Transactional:** validates the complete delta shape (non-empty runs, strict ordering,
+    /// index bounds `< 2^depth`, sibling lengths, tail arithmetic) and executes on a staged copy;
+    /// `self` is mutated **only** if final post-state snapshot verification succeeds.
     pub fn fast_forward_batch(&mut self, nf: &Digest50, delta: &GapBatchDelta) -> Result<(), StatelessGapError> {
+        let depth = self.siblings.len();
+        if depth == 0 || depth > MAX_TREE_DEPTH || delta.depth != depth {
+            return Err(StatelessGapError::BadSiblingDepth { expected: depth, got: delta.depth });
+        }
         if delta.start_seq != self.snapshot_seq {
             return Err(StatelessGapError::FastForwardSeqMismatch {
                 expected: self.snapshot_seq,
@@ -324,12 +339,73 @@ impl GapWitness {
         {
             return Err(StatelessGapError::MerkleRootMismatch);
         }
-        let depth = self.siblings.len();
-        if delta.depth != depth {
-            return Err(StatelessGapError::BadSiblingDepth { expected: depth, got: delta.depth });
+        if delta.nullifiers.is_empty() {
+            return Err(StatelessGapError::BatchRejected("empty fast-forward delta".into()));
+        }
+        let cap = 1u64 << depth;
+        let expected_post_next = delta
+            .pre_next_free_idx
+            .checked_add(delta.nullifiers.len() as u64)
+            .ok_or_else(|| StatelessGapError::BatchRejected("next_free_idx overflow".into()))?;
+        if expected_post_next > cap || delta.post_next_free_idx != expected_post_next {
+            return Err(StatelessGapError::BatchRejected("invalid post_next_free_idx".into()));
         }
         if delta.nullifiers.iter().any(|k| k == nf) {
             return Err(StatelessGapError::FastForwardAlreadySpent);
+        }
+
+        // Upfront structural validation of every run & update before staging any mutation.
+        let mut prev_hi: Option<Digest50> = None;
+        let mut flat_nfs = Vec::with_capacity(delta.nullifiers.len());
+        for run in &delta.runs {
+            if run.nullifiers.is_empty() {
+                return Err(StatelessGapError::BatchRejected("empty gap run in delta".into()));
+            }
+            if run.slot >= delta.pre_next_free_idx {
+                return Err(StatelessGapError::BatchRejected("run slot >= pre_next_free_idx".into()));
+            }
+            if !run.pre_leaf.is_live() {
+                return Err(StatelessGapError::BatchRejected("run pre_leaf is not live".into()));
+            }
+            if let Some(ph) = prev_hi {
+                if cmp_digest50(&ph, &run.pre_leaf.lo) == Ordering::Greater {
+                    return Err(StatelessGapError::BatchRejected("delta runs not disjoint/ordered".into()));
+                }
+            }
+            prev_hi = Some(run.pre_leaf.hi);
+            let mut prev_k = run.pre_leaf.lo;
+            for &rn in &run.nullifiers {
+                if cmp_digest50(&rn, &KEY_MIN) != Ordering::Greater
+                    || cmp_digest50(&rn, &KEY_MAX) != Ordering::Less
+                {
+                    return Err(StatelessGapError::OutOfRangeNullifier);
+                }
+                if cmp_digest50(&prev_k, &rn) != Ordering::Less {
+                    return Err(StatelessGapError::BatchRejected("delta run strict ordering violated".into()));
+                }
+                prev_k = rn;
+                flat_nfs.push(rn);
+            }
+            if cmp_digest50(&prev_k, &run.pre_leaf.hi) != Ordering::Less {
+                return Err(StatelessGapError::BatchRejected("delta run nullifier >= pre_leaf.hi".into()));
+            }
+        }
+        if flat_nfs != delta.nullifiers {
+            return Err(StatelessGapError::BatchRejected("delta runs mismatch nullifiers list".into()));
+        }
+        if delta.updates.len() != delta.runs.len() + delta.nullifiers.len() {
+            return Err(StatelessGapError::BatchRejected("delta update count mismatch".into()));
+        }
+        for u in &delta.updates {
+            if u.siblings.len() != depth {
+                return Err(StatelessGapError::BadSiblingDepth { expected: depth, got: u.siblings.len() });
+            }
+            if u.idx >= cap {
+                return Err(StatelessGapError::BatchRejected(format!(
+                    "delta update index {} >= tree capacity {}",
+                    u.idx, cap
+                )));
+            }
         }
 
         // Determine whether our gap `self.slot` was split by a run in this batch, and if so,
@@ -342,7 +418,6 @@ impl GapWitness {
                 if cmp_digest50(nf, &run.nullifiers[0]) == Ordering::Less {
                     migrate_to_tail = None;
                 } else {
-                    // Find `k` such that `run.nullifiers[k] < nf < next_hi`.
                     let mut chosen: Option<u64> = None;
                     for (k, &rn) in run.nullifiers.iter().enumerate() {
                         let next_hi = if k + 1 < run.nullifiers.len() {
@@ -362,44 +437,50 @@ impl GapWitness {
             cursor_tail += m;
         }
 
-        // Replay the sequential slot updates of the batch.
+        // Execute on a staged copy so any verification error leaves `self` completely untouched.
+        let mut staged = self.clone();
         let mut migrated = migrate_to_tail.is_none();
         for u in &delta.updates {
-            if u.siblings.len() != depth {
-                return Err(StatelessGapError::BadSiblingDepth { expected: depth, got: u.siblings.len() });
-            }
             if !migrated {
                 if Some(u.idx) == migrate_to_tail {
-                    self.slot = u.idx;
-                    self.leaf = u.new_leaf;
-                    self.siblings.clone_from(&u.siblings);
+                    staged.slot = u.idx;
+                    staged.leaf = u.new_leaf;
+                    staged.siblings.clone_from(&u.siblings);
                     migrated = true;
                 }
-            } else if u.idx == self.slot {
-                self.leaf = u.new_leaf;
+            } else if u.idx == staged.slot {
+                staged.leaf = u.new_leaf;
             } else {
-                self.apply_sibling_update(u);
+                staged.apply_sibling_update(u)?;
             }
         }
         if !migrated {
             return Err(StatelessGapError::BatchRejected("migration tail update missing from batch".into()));
         }
 
-        self.snapshot_seq += delta.nullifiers.len() as u64;
-        self.snapshot_merkle_root = delta.post_merkle_root;
-        self.snapshot_next_free_idx = delta.post_next_free_idx;
-        self.verify_against_snapshot(depth, nf)
+        staged.snapshot_seq = staged
+            .snapshot_seq
+            .checked_add(delta.nullifiers.len() as u64)
+            .ok_or_else(|| StatelessGapError::BatchRejected("snapshot_seq overflow".into()))?;
+        staged.snapshot_merkle_root = delta.post_merkle_root;
+        staged.snapshot_next_free_idx = delta.post_next_free_idx;
+        staged.verify_against_snapshot(depth, nf)?;
+        *self = staged;
+        Ok(())
     }
 
-    /// Fast-forward across a contiguous stream of published block [`GapBatchDelta`]s.
+    /// Transactionally fast-forward across a contiguous stream of published block [`GapBatchDelta`]s.
+    /// All-or-nothing: if any delta fails, `self` is completely unchanged.
     pub fn fast_forward_many(
         &mut self,
         nf: &Digest50,
         deltas: &[GapBatchDelta],
     ) -> Result<(), StatelessGapError> {
+        let mut staged = self.clone();
         for d in deltas {
-            self.fast_forward_batch(nf, d)?;
+            staged.fast_forward_batch(nf, d)?;
         }
+        *self = staged;
         Ok(())
     }
 }
@@ -473,6 +554,31 @@ impl StatelessGapAccumulator {
             committed_merkle_root,
             next_free_idx,
             seq: 0,
+            recent_delta_ring: DeltaRing::new(),
+        })
+    }
+
+    /// Reconstruct a stateless accumulator directly from an authenticated snapshot header
+    /// `(depth, committed_merkle_root, next_free_idx, seq)`.
+    pub fn from_verified_snapshot(
+        depth: usize,
+        committed_merkle_root: Digest50,
+        next_free_idx: u64,
+        seq: u64,
+    ) -> Result<Self, StatelessGapError> {
+        if depth == 0 || depth > MAX_TREE_DEPTH {
+            return Err(StatelessGapError::InvalidDepth);
+        }
+        let cap = 1u64 << depth;
+        if next_free_idx == 0 || next_free_idx > cap {
+            return Err(StatelessGapError::BatchRejected("snapshot next_free_idx out of bounds".into()));
+        }
+        Ok(Self {
+            depth,
+            committed_gap_root: gap_root_48(&committed_merkle_root, next_free_idx),
+            committed_merkle_root,
+            next_free_idx,
+            seq,
             recent_delta_ring: DeltaRing::new(),
         })
     }
@@ -564,6 +670,75 @@ impl StatelessGapAccumulator {
         self.next_free_idx = wit.post_next_free_idx;
         self.committed_gap_root = gap_root_48(&self.committed_merkle_root, self.next_free_idx);
         Ok(GapBatchDelta::from_batch_witness(start_seq, wit))
+    }
+
+    /// Advance the stateless accumulator after an external succinct ZK batch-insertion proof
+    /// (e.g., `dsig-slab` `BatchInsertProof`) has already verified `(pre_root, pre_next_free) ->
+    /// (post_merkle_root, post_next_free_idx)` for strictly sorted `sorted_nfs`.
+    ///
+    /// Preserves the constant-RAM `DeltaRing` stale-snapshot acceptance window (`<= 4,096` deltas)
+    /// without storing any full `SortedGapTree`.
+    pub fn apply_verified_root_transition(
+        &mut self,
+        post_merkle_root: Digest50,
+        post_next_free_idx: u64,
+        sorted_nfs: &[Digest50],
+    ) -> Result<(), StatelessGapError> {
+        if sorted_nfs.is_empty() {
+            return Err(StatelessGapError::BatchRejected("empty nullifier batch".into()));
+        }
+        let expected_post = self
+            .next_free_idx
+            .checked_add(sorted_nfs.len() as u64)
+            .ok_or_else(|| StatelessGapError::BatchRejected("next_free_idx overflow".into()))?;
+        let cap = 1u64 << self.depth;
+        if expected_post > cap || post_next_free_idx != expected_post {
+            return Err(StatelessGapError::BatchRejected("post_next_free_idx mismatch".into()));
+        }
+        for (idx, nf) in sorted_nfs.iter().enumerate() {
+            if cmp_digest50(nf, &KEY_MIN) != Ordering::Greater
+                || cmp_digest50(nf, &KEY_MAX) != Ordering::Less
+            {
+                return Err(StatelessGapError::OutOfRangeNullifier);
+            }
+            if idx > 0 && cmp_digest50(&sorted_nfs[idx - 1], nf) != Ordering::Less {
+                return Err(StatelessGapError::BatchRejected("nullifiers not strictly sorted".into()));
+            }
+        }
+        let pre_gap_root = self.committed_gap_root;
+        let mut cursor_tail = self.next_free_idx;
+        for (idx, &nf) in sorted_nfs.iter().enumerate() {
+            let entry_seq = self.seq;
+            self.recent_delta_ring.push(DeltaRingEntry {
+                seq: entry_seq,
+                pre_gap_root,
+                split: GapSplitRecord {
+                    split_slot: 0,
+                    new_slot: cursor_tail,
+                    nf,
+                },
+                is_snapshot_boundary: idx == 0,
+            });
+            self.seq += 1;
+            cursor_tail += 1;
+        }
+        self.committed_merkle_root = post_merkle_root;
+        self.next_free_idx = post_next_free_idx;
+        self.committed_gap_root = gap_root_48(&self.committed_merkle_root, self.next_free_idx);
+        Ok(())
+    }
+
+    /// Check whether `nf` appears in the recent `4,096`-entry delta ring.
+    pub fn contains_in_recent_delta_ring(&self, nf: &Digest50) -> bool {
+        let oldest = self.recent_delta_ring.oldest_seq();
+        for s in oldest..self.seq {
+            if let Some(entry) = self.recent_delta_ring.get_by_seq(s) {
+                if entry.split.nf == *nf {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// **Stateless Non-Membership Verification with Stale-Snapshot Acceptance:**
@@ -881,6 +1056,39 @@ impl PrefixShardedGapAccumulator {
         self.shards[shard].apply_batch_witness(wit)
     }
 
+    /// **100% Transactional** all-shards validator commit: stages every touched shard, verifies
+    /// shard prefix routing and each batch witness, and commits all touched shards atomically
+    /// only if every shard succeeds. On any error, all shard roots and sequence counters remain
+    /// unchanged.
+    pub fn apply_shard_batches(
+        &mut self,
+        batches: &BTreeMap<usize, BatchInsertWitness>,
+    ) -> Result<BTreeMap<usize, GapBatchDelta>, StatelessGapError> {
+        let num_shards = self.shards.len();
+        let mut staged: Vec<(usize, StatelessGapAccumulator, GapBatchDelta)> =
+            Vec::with_capacity(batches.len());
+        for (&shard, wit) in batches {
+            if shard >= num_shards {
+                return Err(StatelessGapError::InvalidShardIndex { shard, num_shards });
+            }
+            for nf in &wit.statement.nullifiers {
+                let got = shard_index_for_nf(nf, self.prefix_bits)?;
+                if got != shard {
+                    return Err(StatelessGapError::WrongShard { expected: shard, got });
+                }
+            }
+            let mut shard_acc = self.shards[shard].clone();
+            let delta = shard_acc.apply_batch_witness(wit)?;
+            staged.push((shard, shard_acc, delta));
+        }
+        let mut deltas = BTreeMap::new();
+        for (shard, shard_acc, delta) in staged {
+            self.shards[shard] = shard_acc;
+            deltas.insert(shard, delta);
+        }
+        Ok(deltas)
+    }
+
     /// Verify non-membership of `nf` by routing deterministically to `shard_index_for_nf(nf, b)`.
     pub fn verify_non_membership(
         &self,
@@ -914,14 +1122,26 @@ impl PrefixShardedGapForest {
         Ok(Self { prefix_bits, trees, seqs: vec![0; count] })
     }
 
+    /// Current root and sequence number of shard `shard`.
+    pub fn shard_state(&self, shard: usize) -> Result<(Digest50, u64), StatelessGapError> {
+        let num_shards = self.trees.len();
+        let tree = self
+            .trees
+            .get(shard)
+            .ok_or(StatelessGapError::InvalidShardIndex { shard, num_shards })?;
+        Ok((tree.root(), self.seqs[shard]))
+    }
+
     pub fn witness_non_membership(&self, nf: &Digest50) -> Result<(usize, GapWitness), StatelessGapError> {
         let shard = shard_index_for_nf(nf, self.prefix_bits)?;
         let wit = GapWitness::from_tree(&self.trees[shard], nf, self.seqs[shard])?;
         Ok((shard, wit))
     }
 
-    /// Partition an arbitrary slice of nullifiers by `nf[0..b]`, sort each shard's slice, and
-    /// produce independent per-shard [`BatchInsertWitness`]es suitable for parallel proving.
+    /// **100% Transactional** parallel batch preparation: partitions `nfs` by `nf[0..b]`, stages
+    /// every touched shard's tree and sequence counter, produces and validates all per-shard
+    /// [`BatchInsertWitness`]es, and commits all staged shards atomically **only** if every shard
+    /// succeeds. On any error in any shard, zero shards are mutated.
     pub fn apply_parallel_batches(
         &mut self,
         nfs: &[Digest50],
@@ -931,11 +1151,21 @@ impl PrefixShardedGapForest {
             let shard = shard_index_for_nf(&nf, self.prefix_bits)?;
             grouped.entry(shard).or_default().push(nf);
         }
-        let mut witnesses = BTreeMap::new();
+        let mut staged: Vec<(usize, SortedGapTree, u64, BatchInsertWitness)> =
+            Vec::with_capacity(grouped.len());
         for (shard, mut shard_nfs) in grouped {
             shard_nfs.sort_by(cmp_digest50);
-            let wit = self.trees[shard].apply_batch(&shard_nfs)?;
-            self.seqs[shard] += shard_nfs.len() as u64;
+            let mut staged_tree = self.trees[shard].clone();
+            let wit = staged_tree.apply_batch(&shard_nfs)?;
+            let next_seq = self.seqs[shard]
+                .checked_add(shard_nfs.len() as u64)
+                .ok_or_else(|| StatelessGapError::BatchRejected("shard sequence overflow".into()))?;
+            staged.push((shard, staged_tree, next_seq, wit));
+        }
+        let mut witnesses = BTreeMap::new();
+        for (shard, staged_tree, next_seq, wit) in staged {
+            self.trees[shard] = staged_tree;
+            self.seqs[shard] = next_seq;
             witnesses.insert(shard, wit);
         }
         Ok(witnesses)
@@ -1124,5 +1354,82 @@ mod tests {
             sharded.verify_non_membership(&spent_s3, &wit_s3),
             Err(StatelessGapError::AlreadySpentInDeltaRing { at_seq: 0 })
         );
+    }
+
+    #[test]
+    fn parallel_shard_batches_and_validator_commit_are_transactional_on_error() {
+        let mut forest = PrefixShardedGapForest::new(3, 6).unwrap();
+        let mut sharded = PrefixShardedGapAccumulator::new(3, 6).unwrap();
+
+        // Seed shard 1 with one spent nullifier.
+        let spent_s1 = digest50_from_u64(0x0011); // shard 1
+        let seed = forest.apply_parallel_batches(&[spent_s1]).unwrap();
+        sharded.apply_shard_batches(&seed).unwrap();
+
+        let s0_before = forest.shard_state(0).unwrap();
+        let s1_before = forest.shard_state(1).unwrap();
+        let super_before = sharded.super_root();
+
+        // Valid nullifier in shard 0 + already-spent nullifier in shard 1 MUST fail atomically!
+        let valid_s0 = digest50_from_u64(0x0010); // shard 0
+        assert!(forest.apply_parallel_batches(&[valid_s0, spent_s1]).is_err());
+        assert_eq!(forest.shard_state(0).unwrap(), s0_before, "shard 0 must roll back on shard 1 error");
+        assert_eq!(forest.shard_state(1).unwrap(), s1_before, "shard 1 must remain unchanged");
+
+        // Duplicate nullifier inside shard 1 must also roll back shard 0.
+        let dup_s1 = digest50_from_u64(0x0021);
+        assert!(forest.apply_parallel_batches(&[valid_s0, dup_s1, dup_s1]).is_err());
+        assert_eq!(forest.shard_state(0).unwrap(), s0_before);
+
+        // Validator `apply_shard_batches` must also be atomic when a later shard fails.
+        let mut bad_batches = forest.apply_parallel_batches(&[valid_s0, dup_s1]).unwrap();
+        bad_batches.get_mut(&1).unwrap().post_root[0] ^= 0xFF;
+        assert!(sharded.apply_shard_batches(&bad_batches).is_err());
+        assert_eq!(sharded.super_root(), super_before);
+        assert_eq!(sharded.shard(0).unwrap().seq(), 0);
+        assert_eq!(sharded.shard(1).unwrap().seq(), 1);
+    }
+
+    #[test]
+    fn fast_forward_is_transactional_and_rejects_malformed_deltas_without_panic() {
+        let depth = 6;
+        let mut tree = SortedGapTree::new(depth).unwrap();
+        let nf_watch = digest50_from_u64(777);
+        let orig_wit = GapWitness::from_tree(&tree, &nf_watch, 0).unwrap();
+
+        let bw1 = tree.apply_batch(&[digest50_from_u64(100)]).unwrap();
+        let delta1 = GapBatchDelta::from_batch_witness(0, &bw1);
+        let bw2 = tree.apply_batch(&[digest50_from_u64(200)]).unwrap();
+        let delta2 = GapBatchDelta::from_batch_witness(1, &bw2);
+
+        // 1. Bogus post-root must fail AND leave witness completely unchanged!
+        let mut wit = orig_wit.clone();
+        let mut bogus_post = delta1.clone();
+        bogus_post.post_merkle_root[0] ^= 0xAA;
+        assert!(wit.fast_forward_batch(&nf_watch, &bogus_post).is_err());
+        assert_eq!(wit, orig_wit, "failed fast-forward must not poison witness");
+
+        // 2. Empty run targeting witness's slot must return Err, NOT panic!
+        let mut empty_run = delta1.clone();
+        empty_run.runs[0].nullifiers.clear();
+        assert!(wit.fast_forward_batch(&nf_watch, &empty_run).is_err());
+        assert_eq!(wit, orig_wit);
+
+        // 3. Out-of-bounds update index (`>= 2^depth`) must return Err, NOT panic!
+        let mut oob_upd = delta1.clone();
+        oob_upd.updates[0].idx = 1u64 << depth;
+        assert!(wit.fast_forward_batch(&nf_watch, &oob_upd).is_err());
+        assert_eq!(wit, orig_wit);
+
+        // 4. `fast_forward_many` must be all-or-nothing when delta 2 fails!
+        let mut bad_delta2 = delta2.clone();
+        bad_delta2.post_merkle_root[1] ^= 0x55;
+        assert!(wit.fast_forward_many(&nf_watch, &[delta1.clone(), bad_delta2]).is_err());
+        assert_eq!(wit, orig_wit, "failed fast_forward_many must roll back earlier deltas");
+
+        // 5. Honest retry on the uncorrupted witness succeeds!
+        wit.fast_forward_many(&nf_watch, &[delta1, delta2]).unwrap();
+        assert_eq!(wit.snapshot_seq, 2);
+        assert_eq!(wit.snapshot_merkle_root, tree.root());
     }
 }

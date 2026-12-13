@@ -23,19 +23,26 @@
 //!    [`crate::drglink_bus_commit48`] under [`SCHEMA_POOL5_CELL_VALUE_PORT_V1`].
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{Ordering, compiler_fence};
 
+use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
 use dreggference_wire::pool5::{
     pool5_nullifier, pool5_owner_root, pool5_pk_prf, DrgPool5Note, Pool5Error, SparsePool5Tree,
     POOL5_NOTE_PREIMAGE_LEN,
 };
 use dreggference_wire::pool_spend::{quad_path_root, QuadStep};
-use dsig_binfield::BinDigest;
+use dsig_binfield::{BinDigest, BinZkProfile};
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
+use dsig_slab::zk::ZkPcsMode;
 
 use crate::bushel_host::{AssetDelta, BushelId, CellId, Digest50};
 use crate::co_receipt::deltas_balanced;
-use crate::prefix_umem::PrefixUmemError;
+use crate::prefix_umem::{PrefixUmemError, VerifiedUmemTransition};
+use crate::residual_membrane::{
+    SemDslMembraneFillProof, SemDslMembraneFillStatement, SemDslMembraneVk,
+    verify_semdsl_membrane_fill_with_mode,
+};
 
 /// Canonical `DRGLINK/BUS/v1` schema ID (`"P5CELL\x00\x01"`), matching Lean
 /// `PanZk.Bushel.Pool5CellBridge.schemaPool5CellPortV1`.
@@ -50,6 +57,15 @@ pub const POOL5_CELL_PORT_PAYLOAD_DOMAIN: &[u8] = b"DRGPOOL5/CELLPORT/PAYLOAD/v1
 
 /// Domain tag chaining [`Pool5CellPortReceipt`] journal entries in [`UnifiedPool5CellLedger`].
 pub const POOL5_CELL_JOURNAL_DOMAIN: &[u8] = b"DRGPOOL5/CELLPORT/JOURNAL/v1";
+
+/// FIPS 204 `ML-DSA-44` context for verified external [`AnchorDepositReceipt`] ingress (`H-4`).
+pub const ANCHOR_DEPOSIT_MLDSA_CTX: &[u8] = b"panzk-pool5/anchor-deposit-receipt/v1";
+
+/// FIPS 204 `ML-DSA-44` context for authorized cell-turn attestations (`C-1`).
+pub const CELL_TURN_AUTH_MLDSA_CTX: &[u8] = b"panzk-pool5/authorized-cell-turn/v1";
+
+/// Canonical `DRGLINK/BUS/v1` schema binding a `SemVmBook` proof to an [`AuthorizedCellTurn`].
+pub const SCHEMA_AUTHORIZED_CELL_TURN_V1: u64 = 0x4143_5455_524E_0001;
 
 #[inline]
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -73,6 +89,7 @@ pub enum Pool5CellPortError {
     UnmappedPool5Asset([u8; 32]),
     NonStandardNote,
     ZeroCommitment,
+    DuplicateCommitment,
     ZeroNullifier,
     DuplicateNullifier,
     NullifierAlreadySpent,
@@ -93,6 +110,10 @@ pub enum Pool5CellPortError {
     OutputCommitmentMismatch,
     UmemRootMismatch,
     UnknownCell(CellId),
+    UnauthorizedCellTurn(&'static str),
+    InsufficientCellBalance(BushelId),
+    DepositReceiptRejected(&'static str),
+    DepositReceiptReplayed,
     InsufficientPoolSupply(BushelId),
     PoolFull,
     Pool5(Pool5Error),
@@ -207,7 +228,12 @@ impl std::fmt::Debug for Pool5NoteSpendInput {
 
 impl Drop for Pool5NoteSpendInput {
     fn drop(&mut self) {
-        self.sk_spend.fill(0);
+        for b in &mut self.sk_spend {
+            unsafe {
+                core::ptr::write_volatile(b, 0);
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -367,7 +393,10 @@ pub fn balancing_pool_port_deltas(
 ) -> Result<Vec<AssetDelta>, Pool5CellPortError> {
     let mut out = Vec::with_capacity(summaries.len());
     for s in summaries {
-        let mut rem = -s.cell_delta;
+        let mut rem = s
+            .cell_delta
+            .checked_neg()
+            .ok_or(Pool5CellPortError::NonNegatableDelta)?;
         if rem == 0 {
             continue;
         }
@@ -545,8 +574,9 @@ impl Pool5CellValuePort {
             in_notes_plain.push(inp.note);
         }
 
-        // 2. Validate every minted `135 B` `DRGPOOL5` output note & compute its `DRGPN5` commitment.
+        // 2. Validate every minted `135 B` `DRGPOOL5` output note & enforce unique `DRGPN5` commitments (`H-3`).
         let mut out_commitments = Vec::with_capacity(out_notes.len());
+        let mut seen_cms = HashSet::with_capacity(out_notes.len());
         for out_note in &out_notes {
             if !out_note.is_standard() {
                 return Err(Pool5CellPortError::NonStandardNote);
@@ -555,6 +585,9 @@ impl Pool5CellValuePort {
             let cm = out_note.commitment();
             if is_zero_32(&cm) {
                 return Err(Pool5CellPortError::ZeroCommitment);
+            }
+            if !seen_cms.insert(cm) {
+                return Err(Pool5CellPortError::DuplicateCommitment);
             }
             out_commitments.push(cm);
         }
@@ -645,6 +678,7 @@ impl Pool5CellValuePort {
             in_notes_plain.push(inp.note);
         }
 
+        let mut local_out_cms = HashSet::with_capacity(self.out_notes.len());
         for (out_note, claimed_cm) in self.out_notes.iter().zip(&self.out_commitments) {
             if !out_note.is_standard() {
                 return Err(Pool5CellPortError::NonStandardNote);
@@ -655,6 +689,9 @@ impl Pool5CellValuePort {
             }
             if !ct_eq_32(&derived_cm, claimed_cm) {
                 return Err(Pool5CellPortError::OutputCommitmentMismatch);
+            }
+            if !local_out_cms.insert(derived_cm) {
+                return Err(Pool5CellPortError::DuplicateCommitment);
             }
         }
 
@@ -706,6 +743,184 @@ impl Pool5CellValuePort {
     }
 }
 
+/// Verified external anchor deposit receipt gating [`UnifiedPool5CellLedger::deposit_shielded_note`]
+/// (closing `H-4` — raw unauthenticated value ingress is completely removed!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnchorDepositReceipt {
+    pub deposit_id: [u8; 32],
+    pub pool_scope: [u8; 32],
+    pub note_commitment: [u8; 32],
+    pub asset_id: [u8; 32],
+    pub amount: u64,
+    pub anchor_slot: u64,
+    pub anchor_pk: [u8; MLDSA44_PK_LEN],
+    pub anchor_sig: [u8; MLDSA44_SIG_LEN],
+}
+
+impl AnchorDepositReceipt {
+    pub fn sign_message(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(160);
+        msg.extend_from_slice(b"DRGPOOL5.ANCHOR.DEPOSIT.V1");
+        msg.extend_from_slice(&self.deposit_id);
+        msg.extend_from_slice(&self.pool_scope);
+        msg.extend_from_slice(&self.note_commitment);
+        msg.extend_from_slice(&self.asset_id);
+        msg.extend_from_slice(&self.amount.to_le_bytes());
+        msg.extend_from_slice(&self.anchor_slot.to_le_bytes());
+        msg
+    }
+
+    /// Sign a genuine external deposit receipt using an enrolled FIPS 204 `ML-DSA-44` anchor key.
+    #[cfg(any(test, feature = "cap-fold"))]
+    pub fn sign_with_mldsa44(
+        signer: &crate::captp_vat::MlDsa44VatSigner,
+        deposit_id: [u8; 32],
+        pool_scope: [u8; 32],
+        note: &DrgPool5Note,
+        anchor_slot: u64,
+    ) -> Result<Self, Pool5CellPortError> {
+        use crate::captp_vat::WormholeSigner;
+        let mut receipt = Self {
+            deposit_id,
+            pool_scope,
+            note_commitment: note.commitment(),
+            asset_id: note.asset_id,
+            amount: note.amount,
+            anchor_slot,
+            anchor_pk: signer.public_key(),
+            anchor_sig: [0u8; MLDSA44_SIG_LEN],
+        };
+        let msg = receipt.sign_message();
+        receipt.anchor_sig = signer
+            .sign(&msg, ANCHOR_DEPOSIT_MLDSA_CTX)
+            .map_err(|_| Pool5CellPortError::DepositReceiptRejected("ML-DSA-44 sign failed"))?;
+        Ok(receipt)
+    }
+}
+
+/// Cryptographic authority & state-semantics proof for an [`AuthorizedCellTurn`] (closing `C-1`):
+/// either a Lean-emitted `SVB6` `SemDsl` residual membrane proof OR a FIPS 204 `ML-DSA-44`
+/// cell-authority attestation over the exact canonical turn statement digest.
+#[derive(Clone, Debug)]
+pub enum CellTurnAuthEvidence {
+    SemVmBookProof {
+        stmt: SemDslMembraneFillStatement,
+        proof: SemDslMembraneFillProof,
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
+    },
+    MlDsa44Attestation {
+        authority_pk: [u8; MLDSA44_PK_LEN],
+        signature: [u8; MLDSA44_SIG_LEN],
+    },
+}
+
+/// Verified cell-transition object required by [`UnifiedPool5CellLedger::settle_cell_port_turn`]
+/// (closing `C-1` & `F-1`):
+/// binds `(cell_id, op_selector, pre_state_commit, post_state_commit, cell_deltas)` to BOTH a
+/// verified Merkle transition ([`VerifiedUmemTransition`]: [`BlindFrameSpine`] OR hidden
+/// [`PrivSpineCircuit`] SLBC proof) AND cryptographic cell execution authority ([`CellTurnAuthEvidence`]).
+#[derive(Clone, Debug)]
+pub struct AuthorizedCellTurn {
+    pub cell_id: CellId,
+    pub op_selector: u64,
+    pub pre_state_commit: Digest50,
+    pub post_state_commit: Digest50,
+    pub cell_deltas: Vec<AssetDelta>,
+    pub umem_transition: VerifiedUmemTransition,
+    pub auth_evidence: CellTurnAuthEvidence,
+}
+
+impl AuthorizedCellTurn {
+    /// Canonical byte message binding every field of the cell turn and its verified `Umem` spine.
+    pub fn statement_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(200 + self.cell_deltas.len() * 16);
+        out.extend_from_slice(b"DRGPOOL5.AUTHORIZED.CELL.TURN.V1");
+        out.extend_from_slice(&self.cell_id.0.to_le_bytes());
+        out.extend_from_slice(&self.cell_id.1.to_le_bytes());
+        out.extend_from_slice(&self.op_selector.to_le_bytes());
+        out.extend_from_slice(&self.pre_state_commit);
+        out.extend_from_slice(&self.post_state_commit);
+        out.extend_from_slice(&(self.cell_deltas.len() as u64).to_le_bytes());
+        for d in &self.cell_deltas {
+            out.extend_from_slice(&d.asset.to_le_bytes());
+            out.extend_from_slice(&d.delta.to_le_bytes());
+        }
+        match &self.umem_transition {
+            VerifiedUmemTransition::PublicClimb(s) => {
+                out.push(0);
+                out.extend_from_slice(&s.statement_digest());
+            }
+            VerifiedUmemTransition::HiddenPrivSpine { statement, context, .. } => {
+                out.push(1);
+                out.extend_from_slice(&statement.pre_tree_root);
+                out.extend_from_slice(&statement.post_tree_root);
+                out.extend_from_slice(&statement.binding);
+                out.extend_from_slice(&(context.len() as u64).to_le_bytes());
+                out.extend_from_slice(context);
+            }
+        }
+        out
+    }
+
+    pub fn statement_digest(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        turboshake256(&self.statement_bytes(), 0x1F, &mut out);
+        out
+    }
+
+    /// Sign an [`AuthorizedCellTurn`] using the cell's enrolled FIPS 204 `ML-DSA-44` authority key.
+    #[cfg(any(test, feature = "cap-fold"))]
+    pub fn sign_mldsa44(
+        signer: &crate::captp_vat::MlDsa44VatSigner,
+        cell_id: CellId,
+        op_selector: u64,
+        cell_deltas: Vec<AssetDelta>,
+        umem_transition: VerifiedUmemTransition,
+    ) -> Result<Self, Pool5CellPortError> {
+        use crate::captp_vat::WormholeSigner;
+        let pre_state_commit = umem_transition.pre_root();
+        let post_state_commit = umem_transition.post_root();
+        let mut turn = Self {
+            cell_id,
+            op_selector,
+            pre_state_commit,
+            post_state_commit,
+            cell_deltas,
+            umem_transition,
+            auth_evidence: CellTurnAuthEvidence::MlDsa44Attestation {
+                authority_pk: signer.public_key(),
+                signature: [0u8; MLDSA44_SIG_LEN],
+            },
+        };
+        let msg = turn.statement_bytes();
+        let sig = signer
+            .sign(&msg, CELL_TURN_AUTH_MLDSA_CTX)
+            .map_err(|_| Pool5CellPortError::UnauthorizedCellTurn("ML-DSA-44 sign failed"))?;
+        turn.auth_evidence = CellTurnAuthEvidence::MlDsa44Attestation {
+            authority_pk: signer.public_key(),
+            signature: sig,
+        };
+        Ok(turn)
+    }
+}
+
+/// Registered cell execution authority on [`UnifiedPool5CellLedger`].
+#[derive(Clone, Debug)]
+pub enum CellAuthorityPolicy {
+    SemVmBook(Box<SemDslMembraneVk>),
+    MlDsa44Key([u8; MLDSA44_PK_LEN]),
+}
+
+/// Registered cell state tracked by [`UnifiedPool5CellLedger`]: root, authority policy, and
+/// per-asset escrowed balances (`cell_bal' = cell_bal - cell_delta`, preventing unbacked mints!).
+#[derive(Clone, Debug)]
+struct RegisteredCellRecord {
+    umem_root: Digest50,
+    authority: CellAuthorityPolicy,
+    balances: BTreeMap<BushelId, u128>,
+}
+
 /// Hash-chained receipt produced when [`UnifiedPool5CellLedger`] atomically commits one
 /// [`Pool5CellValuePort`] turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -723,17 +938,24 @@ pub struct Pool5CellPortReceipt {
 }
 
 /// Unified failure-atomic host ledger coupling a real `DRGPOOL5` 4-ary `TurboSHAKE256` Merkle
-/// pool (`SparsePool5Tree` + spent nullifier set) with stateful `Bushel` / `Cell` `Umem` roots
-/// across 48-byte `DRGLINK/BUS/v1` [`Pool5CellValuePort`] turns.
+/// pool (`SparsePool5Tree` + spent nullifier set + unique commitment set + verified deposit
+/// anchors) with authorized stateful `Bushel` / `Cell` `Umem` roots and escrowed balances.
 #[derive(Clone, Debug)]
 pub struct UnifiedPool5CellLedger {
     pool_scope: [u8; 32],
     pool_tree: SparsePool5Tree,
     known_roots: Vec<[u8; 32]>,
+    known_roots_set: HashSet<[u8; 32]>,
     spent_nullifiers: HashSet<[u8; 32]>,
+    /// All note commitments ever inserted into `pool_tree` (`H-3`: forbids duplicate commitments).
+    existing_commitments: HashSet<[u8; 32]>,
+    /// Trusted FIPS 204 `ML-DSA-44` deposit anchor keys (`H-4`).
+    trusted_deposit_anchors: HashSet<[u8; MLDSA44_PK_LEN]>,
+    /// One-shot consumed external deposit receipt IDs (`H-4`).
+    consumed_deposits: HashSet<[u8; 32]>,
     registry: Pool5AssetRegistry,
     pool_supply: BTreeMap<BushelId, u128>,
-    cell_roots: BTreeMap<CellId, Digest50>,
+    cells: BTreeMap<CellId, RegisteredCellRecord>,
     journal_head: [u8; 32],
     journal: Vec<Pool5CellPortReceipt>,
 }
@@ -746,17 +968,28 @@ impl UnifiedPool5CellLedger {
     ) -> Result<Self, Pool5CellPortError> {
         let pool_tree = SparsePool5Tree::new(depth).ok_or(Pool5Error::InvalidDepth)?;
         let init_root = pool_tree.root();
+        let mut known_roots_set = HashSet::new();
+        known_roots_set.insert(init_root);
         Ok(Self {
             pool_scope,
             pool_tree,
             known_roots: vec![init_root],
+            known_roots_set,
             spent_nullifiers: HashSet::new(),
+            existing_commitments: HashSet::new(),
+            trusted_deposit_anchors: HashSet::new(),
+            consumed_deposits: HashSet::new(),
             registry,
             pool_supply: BTreeMap::new(),
-            cell_roots: BTreeMap::new(),
+            cells: BTreeMap::new(),
             journal_head: [0u8; 32],
             journal: Vec::new(),
         })
+    }
+
+    /// Enroll a trusted FIPS 204 `ML-DSA-44` anchor key authorized to sign [`AnchorDepositReceipt`]s.
+    pub fn enroll_deposit_anchor(&mut self, anchor_pk: [u8; MLDSA44_PK_LEN]) {
+        self.trusted_deposit_anchors.insert(anchor_pk);
     }
 
     pub fn pool_scope(&self) -> &[u8; 32] {
@@ -788,7 +1021,14 @@ impl UnifiedPool5CellLedger {
     }
 
     pub fn cell_root(&self, cell_id: CellId) -> Option<Digest50> {
-        self.cell_roots.get(&cell_id).copied()
+        self.cells.get(&cell_id).map(|c| c.umem_root)
+    }
+
+    pub fn cell_balance(&self, cell_id: CellId, asset: BushelId) -> u128 {
+        self.cells
+            .get(&cell_id)
+            .and_then(|c| c.balances.get(&asset).copied())
+            .unwrap_or(0)
     }
 
     pub fn journal(&self) -> &[Pool5CellPortReceipt] {
@@ -799,19 +1039,53 @@ impl UnifiedPool5CellLedger {
         self.spent_nullifiers.contains(nf)
     }
 
-    /// Register a live `Bushel` / `Cell` at its initial `PrefixRadixUmem` `Digest50` root.
-    pub fn register_cell(&mut self, cell_id: CellId, initial_umem_root: Digest50) {
-        self.cell_roots.insert(cell_id, initial_umem_root);
+    pub fn has_commitment(&self, cm: &[u8; 32]) -> bool {
+        self.existing_commitments.contains(cm)
     }
 
-    /// Shield an initial external deposit as a real `135 B` `DRGPOOL5` note commitment (`DRGPN5`),
-    /// inserting it into the 4-ary `TurboSHAKE256` tree and updating shielded pool supply.
+    /// Register a live `Bushel` / `Cell` at its initial `PrefixRadixUmem` `Digest50` root with
+    /// an explicit [`CellAuthorityPolicy`] (`SemVmBook` OR `ML-DSA-44` key) and `0` initial balance.
+    pub fn register_cell(
+        &mut self,
+        cell_id: CellId,
+        initial_umem_root: Digest50,
+        authority: CellAuthorityPolicy,
+    ) {
+        self.cells.insert(
+            cell_id,
+            RegisteredCellRecord {
+                umem_root: initial_umem_root,
+                authority,
+                balances: BTreeMap::new(),
+            },
+        );
+    }
+
+    /// Shield an external deposit ONLY when backed by a verified, unconsumed [`AnchorDepositReceipt`]
+    /// signed by an enrolled deposit anchor (`H-4`) AND a globally unique `DRGPN5` note commitment (`H-3`).
     pub fn deposit_shielded_note(
         &mut self,
         note: DrgPool5Note,
+        receipt: &AnchorDepositReceipt,
     ) -> Result<(u32, [u8; 32]), Pool5CellPortError> {
         if !note.is_standard() {
             return Err(Pool5CellPortError::NonStandardNote);
+        }
+        if !self.trusted_deposit_anchors.contains(&receipt.anchor_pk) {
+            return Err(Pool5CellPortError::DepositReceiptRejected(
+                "anchor public key is not enrolled on ledger",
+            ));
+        }
+        if self.consumed_deposits.contains(&receipt.deposit_id) {
+            return Err(Pool5CellPortError::DepositReceiptReplayed);
+        }
+        if !ct_eq_32(&receipt.pool_scope, &self.pool_scope)
+            || !ct_eq_32(&receipt.asset_id, &note.asset_id)
+            || receipt.amount != note.amount
+        {
+            return Err(Pool5CellPortError::DepositReceiptRejected(
+                "deposit receipt scope, asset, or amount mismatch",
+            ));
         }
         let asset = self
             .registry
@@ -821,6 +1095,24 @@ impl UnifiedPool5CellLedger {
         if is_zero_32(&cm) {
             return Err(Pool5CellPortError::ZeroCommitment);
         }
+        if !ct_eq_32(&receipt.note_commitment, &cm) {
+            return Err(Pool5CellPortError::DepositReceiptRejected(
+                "deposit receipt note commitment mismatch",
+            ));
+        }
+        if self.existing_commitments.contains(&cm) {
+            return Err(Pool5CellPortError::DuplicateCommitment);
+        }
+        if !mldsa44_verify(
+            &receipt.anchor_pk,
+            &receipt.sign_message(),
+            ANCHOR_DEPOSIT_MLDSA_CTX,
+            &receipt.anchor_sig,
+        ) {
+            return Err(Pool5CellPortError::DepositReceiptRejected(
+                "invalid anchor ML-DSA-44 signature on deposit receipt",
+            ));
+        }
         let next_supply = self
             .pool_supply(asset)
             .checked_add(u128::from(note.amount))
@@ -829,36 +1121,119 @@ impl UnifiedPool5CellLedger {
             .pool_tree
             .insert(cm)
             .ok_or(Pool5CellPortError::PoolFull)?;
-        self.known_roots.push(new_root);
+        self.consumed_deposits.insert(receipt.deposit_id);
+        self.existing_commitments.insert(cm);
+        if self.known_roots_set.insert(new_root) {
+            self.known_roots.push(new_root);
+        }
         self.pool_supply.insert(asset, next_supply);
         Ok((leaf_idx, new_root))
     }
 
-    /// Failure-atomically verify and settle one [`Pool5CellValuePort`] turn:
-    /// 1. Enforces `port.pre_state_commit == current_cell_root` and `port.pool_scope == self.pool_scope`.
-    /// 2. Verifies all consumed `DRGPOOL5` note witnesses, nullifier freshness, minted `135 B`
-    ///    `DRGPN5` commitments, exact per-asset conservation, `MixedJoint` delta cancellation, and
-    ///    the 48-byte `DRGLINK/BUS/v1` `bus_commit48`.
-    /// 3. Stages every pool insertion and supply update BEFORE committing so ANY error leaves
-    ///    `self` bit-for-bit unchanged.
+    /// Failure-atomically verify and settle one [`Pool5CellValuePort`] turn gated by a real
+    /// [`AuthorizedCellTurn`] (closing `C-1`, `F-1`, `H-3`, `P-4`):
+    /// 1. Enforces `port.pre_state_commit == current_cell_root`, `port.pool_scope == self.pool_scope`,
+    ///    and exact `authorized_turn` field agreement;
+    /// 2. Cryptographically verifies `authorized_turn.umem_transition` (`BlindFrameSpine` OR hidden
+    ///    `PrivSpineCircuit` SLBC proof) AND `authorized_turn.auth_evidence` (`SemDsl` / `ML-DSA-44`);
+    /// 3. Enforces cell balance solvency (`cell_bal - cell_delta >= 0`, blocking unbacked note mints!);
+    /// 4. Verifies all consumed `DRGPOOL5` note witnesses, nullifier freshness, globally unique
+    ///    minted `135 B` `DRGPN5` commitments, exact per-asset conservation, and `bus_commit48`;
+    /// 5. Stages every mutation BEFORE committing so ANY error leaves `self` bit-for-bit unchanged.
     pub fn settle_cell_port_turn(
         &mut self,
         port: &Pool5CellValuePort,
+        authorized_turn: &AuthorizedCellTurn,
         in_witnesses: &[Pool5NoteSpendInput],
         bus_salt: &[u8; 32],
     ) -> Result<Pool5CellPortReceipt, Pool5CellPortError> {
         if !ct_eq_32(&port.pool_scope, &self.pool_scope) {
             return Err(Pool5CellPortError::BusCommit48Mismatch);
         }
-        let current_root = self
-            .cell_roots
+        let cell_rec = self
+            .cells
             .get(&port.cell_id)
-            .copied()
             .ok_or(Pool5CellPortError::UnknownCell(port.cell_id))?;
-        if current_root != port.pre_state_commit {
+        if cell_rec.umem_root != port.pre_state_commit {
             return Err(Pool5CellPortError::UmemRootMismatch);
         }
+        if !self.known_roots_set.contains(&port.pool_root) {
+            return Err(Pool5CellPortError::UnknownPoolRoot);
+        }
 
+        // 1. Verify `AuthorizedCellTurn` binds exact `(cell_id, pre, post, cell_deltas)` + Merkle spine + authority!
+        if authorized_turn.cell_id != port.cell_id
+            || authorized_turn.pre_state_commit != port.pre_state_commit
+            || authorized_turn.post_state_commit != port.post_state_commit
+            || authorized_turn.cell_deltas != port.cell_deltas
+        {
+            return Err(Pool5CellPortError::UnauthorizedCellTurn(
+                "AuthorizedCellTurn fields do not match Pool5CellValuePort",
+            ));
+        }
+        if authorized_turn.umem_transition.target() != port.cell_id
+            || authorized_turn.umem_transition.pre_root() != port.pre_state_commit
+            || authorized_turn.umem_transition.post_root() != port.post_state_commit
+        {
+            return Err(Pool5CellPortError::UnauthorizedCellTurn(
+                "Umem transition target or roots do not match port",
+            ));
+        }
+        authorized_turn.umem_transition.verify()?;
+        match (&cell_rec.authority, &authorized_turn.auth_evidence) {
+            (
+                CellAuthorityPolicy::SemVmBook(vk),
+                CellTurnAuthEvidence::SemVmBookProof { stmt, proof, profile, mode },
+            ) => {
+                if stmt.vk_digest != vk.vk_digest || vk.bus_schema != SCHEMA_AUTHORIZED_CELL_TURN_V1 {
+                    return Err(Pool5CellPortError::UnauthorizedCellTurn(
+                        "SemVmBook VK digest or schema mismatch",
+                    ));
+                }
+                let turn_dig = authorized_turn.statement_digest();
+                let arg0_want = u64::from_le_bytes(turn_dig[0..8].try_into().unwrap());
+                let arg1_want = u64::from_le_bytes(turn_dig[8..16].try_into().unwrap());
+                if stmt.sem_statement.arg0 != arg0_want || stmt.sem_statement.arg1 != arg1_want {
+                    return Err(Pool5CellPortError::UnauthorizedCellTurn(
+                        "SemVmBook statement arguments do not bind AuthorizedCellTurn digest",
+                    ));
+                }
+                verify_semdsl_membrane_fill_with_mode(vk, stmt, *profile, *mode, proof).map_err(
+                    |_| {
+                        Pool5CellPortError::UnauthorizedCellTurn(
+                            "SemVmBook residual membrane proof verification failed",
+                        )
+                    },
+                )?;
+            }
+            (
+                CellAuthorityPolicy::MlDsa44Key(expected_pk),
+                CellTurnAuthEvidence::MlDsa44Attestation { authority_pk, signature },
+            ) => {
+                if authority_pk != expected_pk {
+                    return Err(Pool5CellPortError::UnauthorizedCellTurn(
+                        "cell authority public key mismatch",
+                    ));
+                }
+                if !mldsa44_verify(
+                    authority_pk,
+                    &authorized_turn.statement_bytes(),
+                    CELL_TURN_AUTH_MLDSA_CTX,
+                    signature,
+                ) {
+                    return Err(Pool5CellPortError::UnauthorizedCellTurn(
+                        "invalid ML-DSA-44 signature on AuthorizedCellTurn",
+                    ));
+                }
+            }
+            _ => {
+                return Err(Pool5CellPortError::UnauthorizedCellTurn(
+                    "CellTurnAuthEvidence kind does not match registered cell authority policy",
+                ));
+            }
+        }
+
+        // 2. Verify port commitments, nullifiers, and conservation equation.
         let pool_leg_deltas = port.verify(
             &self.registry,
             &self.known_roots,
@@ -867,7 +1242,32 @@ impl UnifiedPool5CellLedger {
             bus_salt,
         )?;
 
-        // Stage shielded supply updates and check solvency before mutating state.
+        // 3. Enforce global commitment uniqueness (`H-3`) before staging any tree mutation.
+        for &cm in &port.out_commitments {
+            if self.existing_commitments.contains(&cm) {
+                return Err(Pool5CellPortError::DuplicateCommitment);
+            }
+        }
+
+        // 4. Stage escrowed cell balance updates (`bal' = bal - cell_delta >= 0`, blocking C-1 unbacked mints!).
+        let mut staged_cell_balances = cell_rec.balances.clone();
+        for flow in &port.asset_flows {
+            let cur_bal = staged_cell_balances
+                .get(&flow.bushel_asset)
+                .copied()
+                .unwrap_or(0);
+            let cur_i128 = i128::try_from(cur_bal).map_err(|_| Pool5CellPortError::Overflow)?;
+            let next_i128 = cur_i128
+                .checked_sub(flow.cell_delta)
+                .ok_or(Pool5CellPortError::Overflow)?;
+            if next_i128 < 0 {
+                return Err(Pool5CellPortError::InsufficientCellBalance(flow.bushel_asset));
+            }
+            let next_u128 = u128::try_from(next_i128).map_err(|_| Pool5CellPortError::Overflow)?;
+            staged_cell_balances.insert(flow.bushel_asset, next_u128);
+        }
+
+        // 5. Stage shielded supply updates and check solvency before mutating state.
         let mut staged_supply = self.pool_supply.clone();
         for flow in &port.asset_flows {
             let cur = staged_supply.get(&flow.bushel_asset).copied().unwrap_or(0);
@@ -880,7 +1280,7 @@ impl UnifiedPool5CellLedger {
             staged_supply.insert(flow.bushel_asset, after_mint);
         }
 
-        // Stage 4-ary Merkle insertions for all minted `135 B` `DRGPN5` commitments.
+        // 6. Stage 4-ary Merkle insertions for all minted `135 B` `DRGPN5` commitments.
         let mut staged_tree = self.pool_tree.clone();
         let mut minted_leaves = Vec::with_capacity(port.out_commitments.len());
         let mut new_pool_root = staged_tree.root();
@@ -892,17 +1292,23 @@ impl UnifiedPool5CellLedger {
             new_pool_root = root_after;
         }
 
-        // Commit atomically (all checks & staging succeeded!).
+        // 7. Commit atomically (all checks & staging succeeded!).
         let seq = self.journal.len() as u64;
         for &nf in &port.in_nullifiers {
             self.spent_nullifiers.insert(nf);
         }
+        for &cm in &port.out_commitments {
+            self.existing_commitments.insert(cm);
+        }
         self.pool_tree = staged_tree;
-        if !minted_leaves.is_empty() {
+        if !minted_leaves.is_empty() && self.known_roots_set.insert(new_pool_root) {
             self.known_roots.push(new_pool_root);
         }
         self.pool_supply = staged_supply;
-        self.cell_roots.insert(port.cell_id, port.post_state_commit);
+        if let Some(c) = self.cells.get_mut(&port.cell_id) {
+            c.umem_root = port.post_state_commit;
+            c.balances = staged_cell_balances;
+        }
 
         let mut jbuf = Vec::with_capacity(
             POOL5_CELL_JOURNAL_DOMAIN.len() + 32 + 8 + 16 + 100 + 48 + 32,
@@ -945,10 +1351,11 @@ mod tests {
 
     use super::*;
     use crate::bushel_host::{digest50, words_bytes};
+    use crate::captp_vat::{MlDsa44VatSigner, WormholeSigner};
     use crate::layerless_bridge::FaceIdPrfShieldedIdentity;
     use crate::prefix_umem::{
-        BitPrefix, BlindFrameSpine, PrefixRadixUmem, SealCarrier, SealFunctor, UmemRegionSlot,
-        CertRegime,
+        BitPrefix, BlindFrameSpine, CertRegime, PrefixRadixUmem, SealCarrier, SealFunctor,
+        UmemRegionSlot, VerifiedUmemTransition,
     };
 
     /// Stateful Escrow / Treasury `Cell` backed by a real multi-region `PrefixRadixUmem`:
@@ -1115,15 +1522,30 @@ mod tests {
         assert_eq!(pool5_pk_prf(&carol_sk), carol.pk_prf());
 
         // Initialize stateful Escrow/Treasury Parcel Cell backed by PrefixRadixUmem.
+        let anchor_signer = MlDsa44VatSigner::from_seed([0xD0; 32]);
+        let cell_signer = MlDsa44VatSigner::from_seed([0xCE; 32]);
+        ledger.enroll_deposit_anchor(anchor_signer.public_key());
         let cell_id: CellId = (42, 7);
         let mut cell = EscrowParcelCell::new(cell_id, asset_usdc, 999);
-        ledger.register_cell(cell_id, cell.root());
+        ledger.register_cell(
+            cell_id,
+            cell.root(),
+            CellAuthorityPolicy::MlDsa44Key(cell_signer.public_key()),
+        );
 
-        // Initial shielded deposit: Alice shields 1,000 USDC into DRGPOOL5 as a 135 B DRGPN5 note.
+        // Initial shielded deposit: Alice shields 1,000 USDC via a verified `AnchorDepositReceipt` (`H-4`).
         let alice_note_0 = DrgPool5Note::standard(usdc_mint, 1_000, alice.owner_root(), [0x01; 24]);
         assert_eq!(alice_note_0.preimage().len(), 135);
+        let dep_rcpt_0 = AnchorDepositReceipt::sign_with_mldsa44(
+            &anchor_signer,
+            [0x10; 32],
+            scope,
+            &alice_note_0,
+            1,
+        )
+        .unwrap();
         let (alice_leaf_0, root_after_dep) = ledger
-            .deposit_shielded_note(alice_note_0)
+            .deposit_shielded_note(alice_note_0, &dep_rcpt_0)
             .expect("deposit Alice 1,000 note");
         assert_eq!(ledger.pool_supply(asset_usdc) + u128::from(cell.balance), 1_000);
 
@@ -1142,8 +1564,16 @@ mod tests {
             path: path_a0,
         };
         let alice_change_1 = DrgPool5Note::standard(usdc_mint, 400, alice.owner_root(), [0x02; 24]);
-        let (pre_r1, post_r1, delta_1, _spine_1) = cell.transition(600, 0);
+        let (pre_r1, post_r1, delta_1, spine_1) = cell.transition(600, 0);
         assert_eq!(delta_1.delta as i64, -600);
+        let auth_turn_1 = AuthorizedCellTurn::sign_mldsa44(
+            &cell_signer,
+            cell_id,
+            1,
+            vec![delta_1],
+            VerifiedUmemTransition::PublicClimb(spine_1),
+        )
+        .unwrap();
 
         let (port_1, salt_1, pool_deltas_1) = Pool5CellValuePort::build_from_os(
             ledger.registry(),
@@ -1165,11 +1595,12 @@ mod tests {
         assert!(deltas_balanced(&[vec![delta_1], pool_deltas_1.clone()].concat()));
 
         let rcpt_1 = ledger
-            .settle_cell_port_turn(&port_1, &[in_a0.clone()], &salt_1)
+            .settle_cell_port_turn(&port_1, &auth_turn_1, &[in_a0.clone()], &salt_1)
             .expect("settle Turn 1");
         assert_eq!(rcpt_1.minted_leaves.len(), 1);
         assert_eq!(rcpt_1.minted_leaves[0].1, alice_change_1.commitment());
         assert_eq!(cell.balance, 600);
+        assert_eq!(ledger.cell_balance(cell_id, asset_usdc), 600);
         assert_eq!(ledger.pool_supply(asset_usdc), 400);
         assert_eq!(
             ledger.pool_supply(asset_usdc) + u128::from(cell.balance),
@@ -1185,8 +1616,16 @@ mod tests {
         // -----------------------------------------------------------------------------------------
         let carol_payout_2 = DrgPool5Note::standard(usdc_mint, 320, carol.owner_root(), [0x03; 24]);
         let alice_refund_2 = DrgPool5Note::standard(usdc_mint, 130, alice.owner_root(), [0x04; 24]);
-        let (pre_r2, post_r2, delta_2, _spine_2) = cell.transition(0, 450);
+        let (pre_r2, post_r2, delta_2, spine_2) = cell.transition(0, 450);
         assert_eq!(delta_2.delta as i64, 450);
+        let auth_turn_2 = AuthorizedCellTurn::sign_mldsa44(
+            &cell_signer,
+            cell_id,
+            2,
+            vec![delta_2],
+            VerifiedUmemTransition::PublicClimb(spine_2),
+        )
+        .unwrap();
 
         let (port_2, salt_2, pool_deltas_2) = Pool5CellValuePort::build_from_os(
             ledger.registry(),
@@ -1203,7 +1642,7 @@ mod tests {
         assert!(deltas_balanced(&[vec![delta_2], pool_deltas_2].concat()));
 
         let rcpt_2 = ledger
-            .settle_cell_port_turn(&port_2, &[], &salt_2)
+            .settle_cell_port_turn(&port_2, &auth_turn_2, &[], &salt_2)
             .expect("settle Turn 2");
         assert_eq!(rcpt_2.minted_leaves.len(), 2);
         let carol_leaf_idx = rcpt_2.minted_leaves[0].0;
@@ -1281,8 +1720,16 @@ mod tests {
         };
         let bob_payout_3 = DrgPool5Note::standard(usdc_mint, 150, bob.owner_root(), [0x05; 24]);
         let carol_change_3 = DrgPool5Note::standard(usdc_mint, 120, carol.owner_root(), [0x06; 24]);
-        let (pre_r3, post_r3, delta_3, _spine_3) = cell.transition(200, 150);
+        let (pre_r3, post_r3, delta_3, spine_3) = cell.transition(200, 150);
         assert_eq!(delta_3.delta as i64, -50);
+        let auth_turn_3 = AuthorizedCellTurn::sign_mldsa44(
+            &cell_signer,
+            cell_id,
+            3,
+            vec![delta_3],
+            VerifiedUmemTransition::PublicClimb(spine_3),
+        )
+        .unwrap();
 
         let (port_3, salt_3, pool_deltas_3) = Pool5CellValuePort::build_from_os(
             ledger.registry(),
@@ -1299,7 +1746,7 @@ mod tests {
         assert!(deltas_balanced(&[vec![delta_3], pool_deltas_3].concat()));
 
         let rcpt_3 = ledger
-            .settle_cell_port_turn(&port_3, &[in_carol], &salt_3)
+            .settle_cell_port_turn(&port_3, &auth_turn_3, &[in_carol], &salt_3)
             .expect("settle Turn 3");
         assert_eq!(rcpt_3.minted_leaves.len(), 2);
         assert_eq!(cell.balance, 200);
@@ -1332,19 +1779,94 @@ mod tests {
         );
 
         let mut ledger = UnifiedPool5CellLedger::new(3, scope, registry).unwrap();
+        let anchor_signer = MlDsa44VatSigner::from_seed([0xE1; 32]);
+        let rogue_signer = MlDsa44VatSigner::from_seed([0xE2; 32]);
+        let cell_signer = MlDsa44VatSigner::from_seed([0xE3; 32]);
+        ledger.enroll_deposit_anchor(anchor_signer.public_key());
+
         let sk = [0x44u8; 32];
         let guard = [0x55u8; 32];
         let owner = pool5_owner_root(&pool5_pk_prf(&sk), &guard);
 
         let cell_id: CellId = (77, 1);
-        let pre_root = digest50(b"multi_asset_cell.pre", &[&[1u8; 8]]);
-        let post_root = digest50(b"multi_asset_cell.post", &[&[2u8; 8]]);
-        ledger.register_cell(cell_id, pre_root);
+        let tree_0 = PrefixRadixUmem::branch(
+            PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin { carrier_digest: [1; 50] }),
+            PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin { carrier_digest: [2; 50] }),
+        );
+        let tree_1 = tree_0
+            .set_at(
+                &BitPrefix::from_bits([false]),
+                PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin { carrier_digest: [3; 50] }),
+            )
+            .unwrap();
+        let tree_2 = tree_1
+            .set_at(
+                &BitPrefix::from_bits([false]),
+                PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin { carrier_digest: [4; 50] }),
+            )
+            .unwrap();
+        let pre_root = tree_0.root();
+        let post_root = tree_1.root();
+        let post_root_2 = tree_2.root();
+        ledger.register_cell(
+            cell_id,
+            pre_root,
+            CellAuthorityPolicy::MlDsa44Key(cell_signer.public_key()),
+        );
 
         let note_a = DrgPool5Note::standard(mint_a, 500, owner, [0x11; 24]);
         let note_b = DrgPool5Note::standard(mint_b, 800, owner, [0x22; 24]);
-        let (idx_a, _) = ledger.deposit_shielded_note(note_a).unwrap();
-        let (idx_b, root_ab) = ledger.deposit_shielded_note(note_b).unwrap();
+
+        // Tooth H-4: Deposit signed by an UNENROLLED rogue anchor is strictly rejected!
+        let rogue_dep = AnchorDepositReceipt::sign_with_mldsa44(
+            &rogue_signer,
+            [0xF0; 32],
+            scope,
+            &note_a,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.deposit_shielded_note(note_a, &rogue_dep),
+            Err(Pool5CellPortError::DepositReceiptRejected(_))
+        ));
+
+        let dep_a = AnchorDepositReceipt::sign_with_mldsa44(
+            &anchor_signer,
+            [0xA1; 32],
+            scope,
+            &note_a,
+            1,
+        )
+        .unwrap();
+        let dep_b = AnchorDepositReceipt::sign_with_mldsa44(
+            &anchor_signer,
+            [0xB1; 32],
+            scope,
+            &note_b,
+            2,
+        )
+        .unwrap();
+        let (idx_a, _) = ledger.deposit_shielded_note(note_a, &dep_a).unwrap();
+        // Tooth H-4b: Replaying the same deposit receipt is strictly rejected!
+        assert_eq!(
+            ledger.deposit_shielded_note(note_a, &dep_a),
+            Err(Pool5CellPortError::DepositReceiptReplayed)
+        );
+        // Tooth H-3: Depositing a duplicate commitment under a fresh receipt ID is rejected!
+        let dup_cm_dep = AnchorDepositReceipt::sign_with_mldsa44(
+            &anchor_signer,
+            [0xA2; 32],
+            scope,
+            &note_a,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            ledger.deposit_shielded_note(note_a, &dup_cm_dep),
+            Err(Pool5CellPortError::DuplicateCommitment)
+        );
+        let (idx_b, root_ab) = ledger.deposit_shielded_note(note_b, &dep_b).unwrap();
 
         let (path_a, _) = ledger.pool_tree().opening(idx_a).unwrap();
         let (path_b, _) = ledger.pool_tree().opening(idx_b).unwrap();
@@ -1362,6 +1884,52 @@ mod tests {
             guardian_policy_root: guard,
             path: path_b,
         };
+
+        // Tooth C-1: Unbacked positive cell_delta (+100 B with 0 cell balance!) MUST be rejected
+        // even with a valid signature and Merkle spine (prevents minting notes out of thin air!).
+        let unbacked_note = DrgPool5Note::standard(mint_b, 100, owner, [0x99; 24]);
+        let (unbacked_port, _) = Pool5CellValuePort::build_with_salt(
+            ledger.registry(),
+            cell_id,
+            pre_root,
+            post_root,
+            root_ab,
+            scope,
+            vec![AssetDelta { asset: asset_b, delta: 100 }],
+            &[],
+            vec![unbacked_note],
+            [0x88; 32],
+        )
+        .unwrap();
+        let unbacked_spine =
+            BlindFrameSpine::of_step(cell_id, &BitPrefix::from_bits([false]), &tree_0, &tree_1, None)
+                .unwrap();
+        let unbacked_turn = AuthorizedCellTurn::sign_mldsa44(
+            &cell_signer,
+            cell_id,
+            1,
+            vec![AssetDelta { asset: asset_b, delta: 100 }],
+            VerifiedUmemTransition::PublicClimb(unbacked_spine.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            ledger.settle_cell_port_turn(&unbacked_port, &unbacked_turn, &[], &[0x88; 32]),
+            Err(Pool5CellPortError::InsufficientCellBalance(asset_b))
+        );
+
+        // Tooth C-1b: Rogue-signed AuthorizedCellTurn is rejected!
+        let rogue_turn = AuthorizedCellTurn::sign_mldsa44(
+            &rogue_signer,
+            cell_id,
+            1,
+            vec![AssetDelta { asset: asset_b, delta: 100 }],
+            VerifiedUmemTransition::PublicClimb(unbacked_spine),
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.settle_cell_port_turn(&unbacked_port, &rogue_turn, &[], &[0x88; 32]),
+            Err(Pool5CellPortError::UnauthorizedCellTurn(_))
+        ));
 
         // Tooth 1: +1 inflation on change note strictly rejected.
         let inflated_out = DrgPool5Note::standard(mint_a, 301, owner, [0x31; 24]);
@@ -1453,10 +2021,31 @@ mod tests {
             Err(Pool5CellPortError::OwnerAuthFailed)
         );
 
-        // Honest multi-asset turn: cell absorbs 200 A (change 300 A) and releases 100 B (out 900 B).
+        // Honest multi-asset turn: cell absorbs 200 A (change 300 A) and absorbs 100 B (change 700 B).
         let out_a = DrgPool5Note::standard(mint_a, 300, owner, [0x41; 24]);
-        let out_b = DrgPool5Note::standard(mint_b, 900, owner, [0x42; 24]);
+        let out_b = DrgPool5Note::standard(mint_b, 700, owner, [0x42; 24]);
         let salt = [0xAA; 32];
+        let deltas_1 = vec![
+            AssetDelta {
+                asset: asset_a,
+                delta: (-200i64) as u64,
+            },
+            AssetDelta {
+                asset: asset_b,
+                delta: (-100i64) as u64,
+            },
+        ];
+        let spine_1 =
+            BlindFrameSpine::of_step(cell_id, &BitPrefix::from_bits([false]), &tree_0, &tree_1, None)
+                .unwrap();
+        let auth_1 = AuthorizedCellTurn::sign_mldsa44(
+            &cell_signer,
+            cell_id,
+            10,
+            deltas_1.clone(),
+            VerifiedUmemTransition::PublicClimb(spine_1),
+        )
+        .unwrap();
         let (port, pool_deltas) = Pool5CellValuePort::build_with_salt(
             ledger.registry(),
             cell_id,
@@ -1464,16 +2053,7 @@ mod tests {
             post_root,
             root_ab,
             scope,
-            vec![
-                AssetDelta {
-                    asset: asset_a,
-                    delta: (-200i64) as u64,
-                },
-                AssetDelta {
-                    asset: asset_b,
-                    delta: 100,
-                },
-            ],
+            deltas_1,
             &[inp_a.clone(), inp_b.clone()],
             vec![out_a, out_b],
             salt,
@@ -1487,7 +2067,7 @@ mod tests {
         let mut tampered_bus = port.clone();
         tampered_bus.bus_commit48[0] ^= 0x01;
         assert_eq!(
-            ledger.settle_cell_port_turn(&tampered_bus, &[inp_a.clone(), inp_b.clone()], &salt),
+            ledger.settle_cell_port_turn(&tampered_bus, &auth_1, &[inp_a.clone(), inp_b.clone()], &salt),
             Err(Pool5CellPortError::BusCommit48Mismatch)
         );
         assert_eq!(ledger.cell_root(cell_id), Some(pre_root));
@@ -1497,7 +2077,7 @@ mod tests {
         let mut tampered_cm = port.clone();
         tampered_cm.out_commitments[0][0] ^= 0x80;
         assert_eq!(
-            ledger.settle_cell_port_turn(&tampered_cm, &[inp_a.clone(), inp_b.clone()], &salt),
+            ledger.settle_cell_port_turn(&tampered_cm, &auth_1, &[inp_a.clone(), inp_b.clone()], &salt),
             Err(Pool5CellPortError::OutputCommitmentMismatch)
         );
 
@@ -1505,19 +2085,35 @@ mod tests {
         let mut bad_pre = port.clone();
         bad_pre.pre_state_commit[0] ^= 1;
         assert_eq!(
-            ledger.settle_cell_port_turn(&bad_pre, &[inp_a.clone(), inp_b.clone()], &salt),
+            ledger.settle_cell_port_turn(&bad_pre, &auth_1, &[inp_a.clone(), inp_b.clone()], &salt),
             Err(Pool5CellPortError::UmemRootMismatch)
         );
 
         // Settle honest multi-asset turn.
         ledger
-            .settle_cell_port_turn(&port, &[inp_a.clone(), inp_b.clone()], &salt)
+            .settle_cell_port_turn(&port, &auth_1, &[inp_a.clone(), inp_b.clone()], &salt)
             .expect("settle honest multi-asset turn");
         assert_eq!(ledger.pool_supply(asset_a), 300);
-        assert_eq!(ledger.pool_supply(asset_b), 900);
+        assert_eq!(ledger.pool_supply(asset_b), 700);
+        assert_eq!(ledger.cell_balance(cell_id, asset_a), 200);
+        assert_eq!(ledger.cell_balance(cell_id, asset_b), 100);
 
         // Tooth 8: Replaying already-spent nullifier on a second turn rejected.
-        let post_root_2 = digest50(b"multi_asset_cell.post2", &[&[3u8; 8]]);
+        let deltas_2 = vec![AssetDelta {
+            asset: asset_a,
+            delta: (-500i64) as u64,
+        }];
+        let spine_2 =
+            BlindFrameSpine::of_step(cell_id, &BitPrefix::from_bits([false]), &tree_1, &tree_2, None)
+                .unwrap();
+        let auth_2 = AuthorizedCellTurn::sign_mldsa44(
+            &cell_signer,
+            cell_id,
+            11,
+            deltas_2.clone(),
+            VerifiedUmemTransition::PublicClimb(spine_2),
+        )
+        .unwrap();
         let (replay_port, _) = Pool5CellValuePort::build_with_salt(
             ledger.registry(),
             cell_id,
@@ -1525,17 +2121,14 @@ mod tests {
             post_root_2,
             root_ab,
             scope,
-            vec![AssetDelta {
-                asset: asset_a,
-                delta: (-500i64) as u64,
-            }],
+            deltas_2,
             &[inp_a.clone()],
             vec![],
             [0xBB; 32],
         )
         .expect("build replay port");
         assert_eq!(
-            ledger.settle_cell_port_turn(&replay_port, &[inp_a], &[0xBB; 32]),
+            ledger.settle_cell_port_turn(&replay_port, &auth_2, &[inp_a], &[0xBB; 32]),
             Err(Pool5CellPortError::NullifierAlreadySpent)
         );
     }

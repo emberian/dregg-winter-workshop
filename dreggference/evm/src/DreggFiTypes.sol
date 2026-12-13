@@ -535,6 +535,8 @@ interface IDreggFiVault {
     error IntentNotYetExpired();
     error InvalidCrossChainClaim();
     error UnauthorizedReclaim();
+    error RefundNotRequested();
+    error RefundChallengeWindowOpen();
 
     function initialize(
         bytes32 poolId,
@@ -578,10 +580,16 @@ interface IDreggFiVault {
         uint256 leafIndex,
         bytes32[] calldata merkleProof
     ) external;
+    function requestOriginRefund(
+        DreggFiTypes.CrossChainCoReceiptTerms calldata terms,
+        bytes calldata ownerProof
+    ) external;
+    function finalizeOriginRefund(DreggFiTypes.CrossChainCoReceiptTerms calldata terms) external;
     function reclaimExpiredCrossChainIntent(
         DreggFiTypes.CrossChainCoReceiptTerms calldata terms,
         bytes calldata ownerProof
     ) external;
+    function refundDeadlines(bytes32 intentId) external view returns (uint64);
 
     function spendStatementsRoot(SpendParams calldata p) external view returns (bytes32);
     function flashFillStatementsRoot(FlashFillParams calldata p, uint128 minBuyRequired, address solver)
@@ -783,4 +791,72 @@ interface IDreggFiSpineBridge {
     function domainNetDeposited(uint64 domainId, bytes32 asset) external view returns (uint128);
     function domainTotalInflows(uint64 domainId, bytes32 asset) external view returns (uint128);
     function domainTotalOutflows(uint64 domainId, bytes32 asset) external view returns (uint128);
+}
+
+/// @notice Universal `Anchorcall` (downcall) & `Powercall` (sync/async upcall) membrane portal
+///         emitted single-source from `Dreggference.Evm.DreggPortal` (`DreggPortal.bin`).
+interface IDreggPortal {
+    struct AnchorcallFrameEvm {
+        bytes32 stateRoot;
+        uint64 era;
+        bytes32 eternalGapRoot;
+        bytes32 mortalWheelRoot;
+        bytes32 nullifier;
+        uint64 nullifierExpiryEra;
+        bytes32 emitCommit;
+        bytes32 daPayloadRoot;
+        bytes32 ptlcSignalDigest;
+        address recipient;
+        uint128 ethOutAmount;
+    }
+
+    error InvalidConfig();
+    error TransferFailed();
+    error ZeroAmount();
+    error InvalidTerms();
+    error OrderExpired();
+    error ZeroNullifier();
+    error NullifierAlreadySpent();
+    error InvalidProof();
+    error InsufficientVaultLiability();
+    error FlashLockAlreadyOpen();
+    error IntentNotOpen();
+    error IntentNotYetExpired();
+    error OfferSafetyFloorViolated();
+
+    function initialize(bytes32 portalId, address proofVerifier, bytes32 vkKernel, uint64 startEra) external;
+    function depositPortalEth() external payable;
+    function executeAnchorcall(AnchorcallFrameEvm calldata frame, bytes calldata proof) external;
+    function powercallConsumePort(
+        bytes32 classOrBookId,
+        bytes32 expectedPublicCtxHash,
+        bytes32 portDigestLo,
+        bytes16 portDigestHi,
+        bytes calldata proof
+    ) external returns (bytes32, bytes16);
+    function powercallSendAsync(
+        bytes32 targetCellOrClass,
+        bytes32 methodTag,
+        bytes32 payloadHash,
+        uint128 minReturnFloor,
+        uint64 expiryEra,
+        address callbackTarget
+    ) external payable returns (uint64 soonId, bytes32 reqPortLo, bytes16 reqPortHi);
+    function fulfillPowercall(
+        uint64 soonId,
+        bytes32 respPortLo,
+        bytes16 respPortHi,
+        bytes calldata proof
+    ) external payable;
+    function refundExpiredPowercall(uint64 soonId) external;
+
+    function portalScope() external view returns (bytes32);
+    function vkKernel() external view returns (bytes32);
+    function currentEra() external view returns (uint64);
+    function stateRoot() external view returns (bytes32);
+    function ethReserve() external view returns (uint128);
+    function nextSoonId() external view returns (uint64);
+    function nullifiers(bytes32 nf) external view returns (bool);
+    function ptlcSignals(bytes32 sig) external view returns (bool);
+    function powercallStatus(uint64 soonId) external view returns (uint8);
 }

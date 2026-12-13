@@ -847,6 +847,118 @@ theorem SameAuthority.sliceEnd {c c' : AuthCtx} (h : c.SameAuthority c') :
     c.sliceEnd = c'.sliceEnd := by
   simp only [AuthCtx.sliceEnd, h.2.1]
 
+/-- Whether `d` discharges at least one caveat of `g` for `holder` on target `t`
+under `callDigest`. -/
+def usedByGrant (d : DischargeToken) (g : AuthGrant) (holder : PrincipalId) (t : Target)
+    (callDigest : Option Dsig.Digest50) : Bool :=
+  g.caveats.any fun cav => d.discharges cav holder t callDigest
+
+/-- Whether presented discharge token `d` belongs to `c.caller` (`d.subject = c.caller`) AND is
+actually consumed by at least one caveat of `c.grant` or `c.amplifier`'s companion grant on `t`. -/
+def usedByCall (c : AuthCtx) (t : Target) (d : DischargeToken) : Bool :=
+  decide (d.subject = c.caller) &&
+    (usedByGrant d c.grant c.caller t c.callDigest ||
+      match c.amplifier with
+      | none => false
+      | some a => usedByGrant d a.companion c.caller t c.callDigest)
+
+/-- Exact subset of `c.discharges` actually used by `c`'s caveats on `t`. -/
+def usedDischarges (c : AuthCtx) (t : Target) : List DischargeToken :=
+  c.discharges.filter (c.usedByCall t)
+
+/-- Strict discharge discipline: every presented token must belong to `c.caller` and answer a
+real caveat of `c.grant` or its companion grant (blocking victim-token grief burning!). -/
+def allDischargesUsed (c : AuthCtx) (t : Target) : Bool :=
+  c.discharges.all (c.usedByCall t)
+
+/-- Consume ONLY the discharge tokens actually used by `c`'s caveats on `t`, refusing the call
+(`none`) if any presented token belongs to another subject or is unused. -/
+def consumeUsedDischarges (consumed : List DischargeKey) (c : AuthCtx) (t : Target) :
+    Option (List DischargeKey) :=
+  if c.allDischargesUsed t = true then
+    consumeDischarges consumed (c.usedDischarges t)
+  else
+    none
+
+theorem consumeUsedDischarges_eq_some {consumed consumed' : List DischargeKey} {c : AuthCtx}
+    {t : Target} (h : c.consumeUsedDischarges consumed t = some consumed') :
+    c.allDischargesUsed t = true ∧
+      consumeDischarges consumed (c.usedDischarges t) = some consumed' := by
+  unfold consumeUsedDischarges at h
+  split at h
+  · rename_i hall
+    exact ⟨hall, h⟩
+  · cases h
+
+/-- Presenting any discharge whose `subject ≠ c.caller` is refused without mutating `consumed`. -/
+theorem consumeUsedDischarges_refuses_other_subject (consumed : List DischargeKey) (c : AuthCtx)
+    (t : Target) (d : DischargeToken) (hd : d ∈ c.discharges) (hne : d.subject ≠ c.caller) :
+    c.consumeUsedDischarges consumed t = none := by
+  have hu : c.usedByCall t d = false := by
+    simp [usedByCall, hne]
+  have ha : c.allDischargesUsed t = false := by
+    cases h : c.allDischargesUsed t with
+    | false => rfl
+    | true =>
+      have h1 := List.all_eq_true.mp h d hd
+      rw [hu] at h1
+      cases h1
+  simp [consumeUsedDischarges, ha]
+
+/-- Presenting any token on a caveat-free grant (with no amplifier) is refused without burning it. -/
+theorem consumeUsedDischarges_refuses_unused_caveat_free (consumed : List DischargeKey)
+    (c : AuthCtx) (t : Target) (hNoCavs : c.grant.caveats = []) (hNoAmp : c.amplifier = none)
+    (d : DischargeToken) (hd : d ∈ c.discharges) :
+    c.consumeUsedDischarges consumed t = none := by
+  have hu : c.usedByCall t d = false := by
+    simp [usedByCall, usedByGrant, hNoCavs, hNoAmp]
+  have ha : c.allDischargesUsed t = false := by
+    cases h : c.allDischargesUsed t with
+    | false => rfl
+    | true =>
+      have h1 := List.all_eq_true.mp h d hd
+      rw [hu] at h1
+      cases h1
+  simp [consumeUsedDischarges, ha]
+
+theorem consumeUsedDischarges_monotone {consumed consumed' : List DischargeKey} {c : AuthCtx}
+    {t : Target} (h : c.consumeUsedDischarges consumed t = some consumed')
+    {k : DischargeKey} (hk : k ∈ consumed) : k ∈ consumed' :=
+  consumeDischarges_monotone (consumeUsedDischarges_eq_some h).2 hk
+
+/-- **Negative tooth (`tooth_victim_discharge_not_burned_by_caveat_free_call`):**
+A caller (`1#64`) holding a caveat-free self-grant who attaches a victim's (`subject = 2#64`)
+valid fresh discharge token is strictly refused by `consumeUsedDischarges`, preventing token
+grief-burning. -/
+#tooth tooth_victim_discharge_not_burned_by_caveat_free_call :
+    let target : Target := ⟨10#64, 20#64⟩
+    let victimTok : DischargeToken :=
+      { verifier := 99#64
+        caveatId := 7#64
+        subject := 2#64
+        targetScope := .any
+        dischargeNonce := 42#64
+        expiryEra := 100#64 }
+    let attackerCtx : AuthCtx :=
+      { caller := 1#64
+        grant := AuthGrant.self 1#64
+        target := target
+        verifiedEra := 50#64
+        amplifier := none
+        discharges := [victimTok]
+        holder_eq := rfl
+        live := by decide
+        no_wrap := by decide
+        companion_ok := fun _ h => by cases h
+        discharges_live := fun d hd => by
+          simp only [List.mem_singleton] at hd
+          subst hd
+          decide }
+    attackerCtx.consumeUsedDischarges [] target = none := by
+  intro target victimTok attackerCtx
+  exact attackerCtx.consumeUsedDischarges_refuses_other_subject [] target victimTok
+    List.mem_cons_self (by decide)
+
 end AuthCtx
 
 /-! ## `DRGRABE1` / `DRGWIBE1` Policy-Gate Binding & Non-Amplification -/
@@ -890,7 +1002,38 @@ def satisfiedBy (gate : AuthmeshPolicyGate) (consumed : List DischargeKey)
   (∀ bit : Nat, gate.requiredOpsMask.getLsbD bit = true →
     ctx.actsForSelf reqTarget bit = gate.root) ∧
   ctx.verifiedEra.toNat ≤ gate.maxEra.toNat ∧
-  ∃ consumed', consumeDischarges consumed ctx.discharges = some consumed'
+  ∃ consumed', ctx.consumeUsedDischarges consumed reqTarget = some consumed'
+
+/-- Executable transition form of `AuthmeshPolicyGate`: checks target binding, scope coverage,
+era bound, and strict used-discharge consumption, returning the updated consumed-discharge set
+atomically (closing the one-shot discharge transition seam). -/
+def stepTransition (gate : AuthmeshPolicyGate) (consumed : List DischargeKey)
+    (ctx : AuthCtx) (reqTarget : Target) (authOk : Bool) : Option (List DischargeKey) :=
+  if decide (ctx.target = reqTarget) &&
+      gate.scope.covers reqTarget &&
+      authOk &&
+      decide (ctx.verifiedEra.toNat ≤ gate.maxEra.toNat) then
+    ctx.consumeUsedDischarges consumed reqTarget
+  else
+    none
+
+theorem stepTransition_prevents_replay {gate : AuthmeshPolicyGate}
+    {consumed consumed' : List DischargeKey} {ctx : AuthCtx} {reqTarget : Target}
+    {authOk : Bool} {d : DischargeToken}
+    (h1 : gate.stepTransition consumed ctx reqTarget authOk = some consumed')
+    (hd : d ∈ ctx.discharges) :
+    gate.stepTransition consumed' ctx reqTarget authOk = none := by
+  unfold stepTransition at h1 ⊢
+  split at h1
+  · rename_i hcond
+    simp only [hcond, ↓reduceIte]
+    obtain ⟨hall, hcons⟩ := AuthCtx.consumeUsedDischarges_eq_some h1
+    have hdUsed : d ∈ ctx.usedDischarges reqTarget := by
+      simp only [AuthCtx.usedDischarges, List.mem_filter]
+      exact ⟨hd, List.all_eq_true.mp hall d hd⟩
+    have hrep := tooth_replayed_discharge_refused hcons hdUsed hdUsed rfl
+    simp [AuthCtx.consumeUsedDischarges, hall, hrep]
+  · cases h1
 
 /-- **Valid Attenuated Chain Completeness (`policyGate_satisfied_by_valid_chain`).**
 A caller holding the end of a valid attenuated chain from `gate.root` whose narrowed grant covers
@@ -918,7 +1061,8 @@ theorem policyGate_satisfied_by_valid_chain (gate : AuthmeshPolicyGate)
         hNoCavs, hOps bit hbit]
     rw [AuthCtx.actsForSelf_eq_actsFor ctx reqTarget bit hTgt]
     simp [AuthCtx.actsFor, hTgt, AuthCtx.actsForOn, hdir, hroot]
-  · simp [AuthCtx.ofChain, consumeDischarges, dischargesFresh]
+  · simp [AuthCtx.ofChain, AuthCtx.consumeUsedDischarges, AuthCtx.allDischargesUsed,
+      AuthCtx.usedDischarges, consumeDischarges, dischargesFresh]
 
 /-- **Policy Gate Non-Amplification & Rejection Tooth (`tooth_unauthorized_ctx_cannot_satisfy_policy_gate`).**
 Any `AuthCtx` fails `gate.satisfiedBy` whenever ANY of the four security invariants is broken:
@@ -933,7 +1077,7 @@ Any `AuthCtx` fails `gate.satisfiedBy` whenever ANY of the four security invaria
           ctx.actsForOn reqTarget bit ≠ gate.root) ∨
        ctx.target ≠ reqTarget ∨
        gate.maxEra.toNat < ctx.verifiedEra.toNat ∨
-       consumeDischarges consumed ctx.discharges = none) →
+       ctx.consumeUsedDischarges consumed reqTarget = none) →
       ¬ gate.satisfiedBy consumed ctx reqTarget := by
   intro gate consumed ctx reqTarget hBad hSat
   obtain ⟨hTgt, _, hAuth, hEra, ⟨consumed', hCons⟩⟩ := hSat
@@ -971,7 +1115,12 @@ end AuthmeshPolicyGate
 end PanZk.Bushel
 
 #assert_std_axioms
+  PanZk.Bushel.AuthCtx.consumeUsedDischarges_refuses_other_subject
+  PanZk.Bushel.AuthCtx.consumeUsedDischarges_refuses_unused_caveat_free
+  PanZk.Bushel.AuthCtx.consumeUsedDischarges_monotone
+  PanZk.Bushel.AuthCtx.tooth_victim_discharge_not_burned_by_caveat_free_call
   PanZk.Bushel.AuthmeshPolicyGate.policyBindingFields_injective
   PanZk.Bushel.AuthmeshPolicyGate.policyGate_satisfied_by_valid_chain
+  PanZk.Bushel.AuthmeshPolicyGate.stepTransition_prevents_replay
   PanZk.Bushel.AuthmeshPolicyGate.tooth_unauthorized_ctx_cannot_satisfy_policy_gate
   PanZk.Bushel.AuthmeshPolicyGate.tooth_outsider_cannot_unlock_authmesh_policy_gate

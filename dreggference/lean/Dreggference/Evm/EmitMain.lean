@@ -26,8 +26,12 @@ def emitOne (outDir : System.FilePath) (name : String) (prog : EvmProg) : IO Str
   | .ok code =>
     IO.FS.writeBinFile (outDir / s!"{name}.bin") code
     IO.FS.writeFile (outDir / s!"{name}.hex") (emitHexOf code ++ "\n")
+    match wrapCreationBytecode code with
+    | .error e => throw (IO.userError s!"{name}: wrapCreationBytecode failed: {e}")
+    | .ok initCode =>
+      IO.FS.writeBinFile (outDir / s!"{name}.init.bin") initCode
     let digest := emitHexOf (ByteArray.mk (keccak256Bytes code.data.toList).toArray)
-    IO.println s!"{name}: {code.size} B runtime (EIP-170 cap {maxCodeSize}) keccak256=0x{digest}"
+    IO.println s!"{name}: {code.size} B runtime (EIP-170 cap {maxCodeSize}, peakStack={progMaxStackDepth prog}) keccak256=0x{digest}"
     return s!"{name}.bin {code.size} 0x{digest}"
 
 def main (args : List String) : IO UInt32 := do

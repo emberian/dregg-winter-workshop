@@ -492,6 +492,9 @@ theorem fnsAt_of_compile {prog : EvmProg} {code : ByteArray}
     | ok mainOut =>
       rw [hMainOk] at hComp
       dsimp only at hComp
+      have hNotStk : ¬ maxStackDepth < progMaxStackDepth prog := by
+        intro hStk; simp only [hStk, ↓reduceIte] at hComp; cases hComp
+      simp only [hNotStk, ↓reduceIte] at hComp
       let mainStopSize := stmtByteSize prog.main + 1
       let fnOffsets := computeFnOffsets mainStopSize prog.fns
       let mainBytes := emitStmt fnOffsets prog.main 0 ++ [0x00]

@@ -38,6 +38,8 @@ dsig-slab = { workspace = true, features = ["test-tamper"] }
 panzk-zktls = { path = "../panzk-zktls", features = ["test-fixtures"] }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
+# Enable deterministic fixed-seed ZK provers for integration tests only (never production builds).
+panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-testing"] }
 
 [features]
 default = ["full", "cap-fold"]
@@ -58,3 +60,6 @@ vulkan = ["dsig-slab/vulkan"]
 # `BinTarget::Conventional128` in the profiling example: parameters for comparisons with systems
 # that use the conventional accounting. Never a security target (`dsig-binfield`).
 comparison-params = ["dsig-binfield/comparison-params"]
+# Opt-in reproducible fixed-seed ZK proving entry points (`*_with_fixed_seed_for_testing`) for
+# tests and deterministic benchmarks ONLY. Never enable in production!
+deterministic-testing = []

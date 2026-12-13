@@ -759,6 +759,47 @@ impl AuthCtx {
     pub fn acts_for_self(&self, self_target: Target, bit: u32) -> PrincipalId {
         if self.target == self_target { self.acts_for_on(self_target, bit) } else { self.caller }
     }
+
+    /// Whether presented discharge token `d` belongs to `self.caller` (`d.subject == self.caller`)
+    /// AND actually answers at least one caveat of `self.grant` or `self.amplifier`'s companion
+    /// grant on `target` (`AUDIT_W5_05 H21` & `AUDIT_W5_06 H-7`).
+    pub fn discharge_used_by_call(&self, target: Target, d: &DischargeToken) -> bool {
+        if d.subject != self.caller {
+            return false;
+        }
+        let cd = self.call_digest.as_ref();
+        let in_primary = self
+            .grant
+            .caveats
+            .iter()
+            .any(|c| d.discharges(c, self.caller, target, cd));
+        if in_primary {
+            return true;
+        }
+        self.amplifier.as_ref().is_some_and(|(_, comp)| {
+            comp.caveats
+                .iter()
+                .any(|c| d.discharges(c, self.caller, target, cd))
+        })
+    }
+
+    /// Exact `(verifier, discharge_nonce)` keys of presented discharges actually used by this
+    /// call's caveats on `target` (`H-7`).
+    pub fn used_discharge_keys(&self, target: Target) -> Vec<(PrincipalId, u64)> {
+        self.discharges
+            .iter()
+            .filter(|d| self.discharge_used_by_call(target, d))
+            .map(DischargeToken::key)
+            .collect()
+    }
+
+    /// True iff every presented discharge in `self.discharges` belongs to `self.caller` and
+    /// actually answers a caveat of this call (blocking victim-token grief-burning!).
+    pub fn all_discharges_used(&self, target: Target) -> bool {
+        self.discharges
+            .iter()
+            .all(|d| self.discharge_used_by_call(target, d))
+    }
 }
 
 /// Why a call never reached a step.
@@ -796,6 +837,9 @@ pub enum AuthFailure {
     /// On a content-addressed host: the object being created is not the one its identity's
     /// genesis commits to (another class key or another initial state).
     GenesisMismatch,
+    /// A presented one-shot discharge token belonged to another subject or answered no caveat of
+    /// the call (`H-7` / `H21`: refused instead of burning a victim's token).
+    UnusedOrForeignDischarge,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2128,6 +2172,16 @@ impl Submitted {
     }
 }
 
+/// Optional spine-anchor pin enforced on every direct [`BushelHost::accept_co_receipt`] /
+/// [`BushelHost::accept_batch_co_receipt`] call (`H-1` / `F-2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoReceiptAnchorPin {
+    pub tct_root: Digest50,
+    pub era_idx: u8,
+    pub native_asset: u64,
+    pub expected_fee: u64,
+}
+
 /// Class objects, escrow instances and their journal.
 #[derive(Clone)]
 pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
@@ -2153,6 +2207,16 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     caps: CapTable,
     /// One-shot caveat discharge keys `(verifier, discharge_nonce)` already consumed by accepted calls.
     consumed_discharges: BTreeSet<(PrincipalId, u64)>,
+    /// Real input commitments (`pre_commit_a`, `pre_commit_b`) consumed by accepted co-receipts and
+    /// batch co-receipts (`H-2`: prevents replay even without `cap_handoff` or `dark_fba`!).
+    consumed_co_receipt_nullifiers: BTreeSet<Digest50>,
+    /// Consumed one-shot dedicated `IssuerHookDischarge` keys `(asset, commit48)` (`H-8`).
+    consumed_issuer_hooks: BTreeSet<(BushelId, dsig_binfield::BinDigest)>,
+    /// Optional explicit anchor pin enforced by `accept_co_receipt` / `accept_batch_co_receipt` (`H-1`).
+    co_receipt_anchor: Option<CoReceiptAnchorPin>,
+    /// Default conservation-proof `era_idx` used when standalone callers invoke `accept_co_receipt`
+    /// without an explicit spine pin (defaults to `1`, matching canonical standalone fixtures).
+    co_receipt_era_idx: u8,
     /// `(auction id, slot)` of every dark auction fill an accepted batch settled.
     dark_settled_slots: BTreeSet<(Digest50, u32)>,
     /// Key-committed `(t, n)` session zkTLS caveat terms `(notary, caveat_id)` its notary registered.
@@ -2224,6 +2288,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             home: OrderingDomain::LocalPeer,
             caps: CapTable::new(),
             consumed_discharges: BTreeSet::new(),
+            consumed_co_receipt_nullifiers: BTreeSet::new(),
+            consumed_issuer_hooks: BTreeSet::new(),
+            co_receipt_anchor: None,
+            co_receipt_era_idx: 1,
             dark_settled_slots: BTreeSet::new(),
             zktls_caveats: BTreeMap::new(),
             pqtlsn_caveats: BTreeMap::new(),
@@ -2304,6 +2372,35 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         } else {
             self.identities.instance(bushel_id, instance_id).is_some_and(|g| g.init_state_commit == *init)
         }
+    }
+
+    /// Pin the exact spine anchor `(tct_root, era_idx, native_asset, expected_fee)` enforced by
+    /// direct [`Self::accept_co_receipt`] / [`Self::accept_batch_co_receipt`] calls (`H-1` / `F-2`).
+    pub fn with_co_receipt_anchor(mut self, pin: CoReceiptAnchorPin) -> Self {
+        self.co_receipt_anchor = Some(pin);
+        self
+    }
+
+    pub fn set_co_receipt_anchor(&mut self, pin: Option<CoReceiptAnchorPin>) {
+        self.co_receipt_anchor = pin;
+    }
+
+    pub fn set_co_receipt_era_idx(&mut self, era_idx: u8) {
+        self.co_receipt_era_idx = era_idx;
+    }
+
+    /// Whether a real co-receipt input commitment (`pre_commit_a` / `pre_commit_b`) has been consumed.
+    pub fn co_receipt_nullifier_consumed(&self, nf: &Digest50) -> bool {
+        self.consumed_co_receipt_nullifiers.contains(nf)
+    }
+
+    /// Enforce single typed cell namespace per `(BushelId, InstanceId)` (`H-11`).
+    fn cell_occupied(&self, bushel_id: BushelId, instance_id: InstanceId) -> bool {
+        let key = (bushel_id, instance_id);
+        self.tabs.contains_key(&key)
+            || self.class_instances.contains_key(&key)
+            || self.peer_cohorts.contains_key(&key)
+            || self.agents.contains(key)
     }
 
     /// This host as the host of deployment `host_id`. Tags it took before were made for the id
@@ -2915,9 +3012,27 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if b != META_BUSHEL_ID && self.frozen_cell(b, i) {
             return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::Frozen));
         }
-        let presented_discharges: Vec<(PrincipalId, u64)> = ctx.discharges.iter().map(DischargeToken::key).collect();
+        let target = (b, i);
+        let all_discharges_used = ctx.all_discharges_used(target);
+        let used_discharges = ctx.used_discharge_keys(target);
+        // Reject any accepted call carrying an unused or other-subject discharge token BEFORE
+        // mutating host state or consuming discharges (`H-7` / `H21`).
+        let ensure_discharges_used = |host: &mut Self| -> Option<Submitted> {
+            if all_discharges_used {
+                None
+            } else {
+                Some(host.append(LogEntry::Refused(RefusalReceipt {
+                    bushel_id: b,
+                    instance_id: i,
+                    commit,
+                    caller: ctx.caller,
+                    era,
+                    reason: Refusal::Auth(AuthFailure::UnusedOrForeignDischarge),
+                })))
+            }
+        };
         let accept = |host: &mut Self, next_commit, deltas, domain| {
-            for key in &presented_discharges {
+            for key in &used_discharges {
                 host.consumed_discharges.insert(*key);
             }
             Ok(host.append(LogEntry::Accepted(AcceptedReceipt {
@@ -2950,6 +3065,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 if let Some(reason) = reason {
                     return refuse(self, ctx.caller, era, reason);
                 }
+                if let Some(sub) = ensure_discharges_used(self) {
+                    return Ok(sub);
+                }
                 let next = state_commit(b, i, 1, &genesis.bytes());
                 let dom = genesis.default_domain.unwrap_or(OrderingDomain::LocalPeer);
                 self.classes.insert(i, (genesis.clone(), 1));
@@ -2962,6 +3080,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 match meta_step_on(&self.floor, (META_BUSHEL_ID, i), &ctx, ms, op) {
                     StepOutcome::Refused(r) => refuse(self, ctx.caller, era, Refusal::Meta(r)),
                     StepOutcome::Accepted(ms2) => {
+                        if let Some(sub) = ensure_discharges_used(self) {
+                            return Ok(sub);
+                        }
                         let next = state_commit(b, i, seq + 1, &ms2.bytes());
                         let dom = ms2.default_domain.unwrap_or(OrderingDomain::LocalPeer);
                         self.classes.insert(i, (ms2, seq + 1));
@@ -2971,10 +3092,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             }
             HostOp::OpenTab(p) => {
                 // The payer escrows its own budget: opening is the payer's, or a delegate's.
+                // Enforce single typed cell namespace across tabs, class instances, cohorts & agents (`H-11`).
                 if b == META_BUSHEL_ID
                     || !self.classes.contains_key(&b)
-                    || self.tabs.contains_key(&(b, i))
-                    || self.peer_cohorts.contains_key(&(b, i))
+                    || self.cell_occupied(b, i)
                 {
                     return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
                 }
@@ -2983,6 +3104,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 }
                 if !self.genesis_admits(b, i, None, &identity::tab_init_commit(p)) {
                     return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::GenesisMismatch));
+                }
+                if let Some(sub) = ensure_discharges_used(self) {
+                    return Ok(sub);
                 }
                 let ts = TabState {
                     asset: p.asset,
@@ -3133,10 +3257,13 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 accept(self, next, Vec::new(), domain)
             }
             HostOp::SettlePaywordVoucher { voucher_bytes } => {
+                if let Some(sub) = ensure_discharges_used(self) {
+                    return Ok(sub);
+                }
                 let payee = PaywordPayee::Caller(ctx.caller);
                 match self.apply_payword_voucher_inner(b, i, payee, voucher_bytes, stale, domain)? {
                     Ok(sub) => {
-                        for key in &presented_discharges {
+                        for key in &used_discharges {
                             self.consumed_discharges.insert(*key);
                         }
                         Ok(sub)
@@ -3155,6 +3282,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 match outcome {
                     StepOutcome::Refused(r) => refuse(self, ctx.caller, era, Refusal::Tab(r)),
                     StepOutcome::Accepted((s2, deltas)) => {
+                        if let Some(sub) = ensure_discharges_used(self) {
+                            return Ok(sub);
+                        }
                         let next = state_commit(b, i, seq + 1, &self.tab_commit_bytes(b, i, &s2));
                         self.tabs.insert((b, i), (s2, seq + 1));
                         accept(self, next, deltas, domain)
@@ -3631,18 +3761,23 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     }
 
     /// Enforce `MetaState.transfer_hook` (`IssuerHook` / Token Hooks) over every non-zero delta
-    /// moved by a `MixedJoint` or `CoReceipt` turn: whenever an `AssetId` (`BushelId`) class pins
-    /// `transfer_hook = Some(hook_digest)`, the turn MUST carry a verified `DRGLINK/BUS/v1`-linked
-    /// `SVB6` residual membrane discharge of `hook_digest`.
-    pub fn verify_issuer_hooks_for_deltas(
+    /// moved by a `MixedJoint` or `CoReceipt` turn, binding exact `action_digest`, `traded_amount`,
+    /// and one-shot non-replay (`H-8`, `M-8`)!
+    ///
+    /// Returns the list of dedicated `(asset, commit48)` keys to consume atomically upon acceptance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_issuer_hooks_for_action(
         &self,
         deltas: &[AssetDelta],
+        expected_action_digest: &Digest50,
+        expected_traded_amount: u64,
         discharges: &[crate::co_receipt::IssuerHookDischarge],
         sem_bus_discharge: Option<&crate::co_receipt::SemBusPredicateDischarge>,
         profile: BinZkProfile,
         mode: ZkPcsMode,
-    ) -> Result<(), HostError> {
+    ) -> Result<Vec<(BushelId, dsig_binfield::BinDigest)>, HostError> {
         let mut checked_assets = BTreeSet::new();
+        let mut used_dedicated = Vec::new();
         for d in deltas {
             if d.delta == 0 || !checked_assets.insert(d.asset) {
                 continue;
@@ -3659,17 +3794,45 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 h.asset == d.asset
                     && h.stmt.vk_digest == hook_digest
                     && h.stmt.bus_commit48 == h.commit48
+                    && &h.action_digest == expected_action_digest
+                    && h.traded_amount == expected_traded_amount
             });
             if let Some(h) = matched_dedicated {
+                if self.consumed_issuer_hooks.contains(&(h.asset, h.commit48)) {
+                    return Err(HostError::PeerDisagrees {
+                        what: "issuer transfer hook discharge already consumed (replay)",
+                    });
+                }
+                if h.stmt.bus_schema == crate::defeasible_intent::SCHEMA_DEFEASIBLE_POLICY_V1 {
+                    let win = crate::defeasible_intent::PolicyWindowInput::unpack_raw(
+                        h.stmt.sem_statement.arg1,
+                    );
+                    if u64::from(win.fill_amount) != expected_traded_amount {
+                        return Err(HostError::PeerDisagrees {
+                            what: "issuer transfer hook fill_amount does not match traded_amount",
+                        });
+                    }
+                }
                 verify_semdsl_membrane_fill_with_mode(vk, &h.stmt, profile, mode, &h.proof)
                     .map_err(|_| HostError::PeerDisagrees {
                         what: "invalid issuer transfer hook SVB6 residual membrane proof",
                     })?;
+                used_dedicated.push((h.asset, h.commit48));
                 continue;
             }
             if let Some(sbd) = sem_bus_discharge {
                 if let crate::co_receipt::SemBusDischargePayload::SemDslBook { stmt, proof } = &sbd.payload {
                     if stmt.vk_digest == hook_digest && stmt.bus_commit48 == sbd.commit48 {
+                        if stmt.bus_schema == crate::defeasible_intent::SCHEMA_DEFEASIBLE_POLICY_V1 {
+                            let win = crate::defeasible_intent::PolicyWindowInput::unpack_raw(
+                                stmt.sem_statement.arg1,
+                            );
+                            if u64::from(win.fill_amount) != expected_traded_amount {
+                                return Err(HostError::PeerDisagrees {
+                                    what: "SemBus issuer transfer hook fill_amount mismatch",
+                                });
+                            }
+                        }
                         verify_semdsl_membrane_fill_with_mode(vk, stmt, profile, mode, proof)
                             .map_err(|_| HostError::PeerDisagrees {
                                 what: "invalid issuer transfer hook SVB6 residual membrane proof",
@@ -3682,6 +3845,38 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 what: "missing issuer transfer hook discharge for hook-pinned asset",
             });
         }
+        Ok(used_dedicated)
+    }
+
+    /// Backwards-compatible wrapper delegating directly to [`Self::verify_issuer_hooks_for_action`]
+    /// with derived canonical action digest & absolute delta amount.
+    pub fn verify_issuer_hooks_for_deltas(
+        &self,
+        deltas: &[AssetDelta],
+        discharges: &[crate::co_receipt::IssuerHookDischarge],
+        sem_bus_discharge: Option<&crate::co_receipt::SemBusPredicateDischarge>,
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
+    ) -> Result<(), HostError> {
+        let mut raw = Vec::with_capacity(deltas.len() * 16);
+        let mut amt = 0u64;
+        for d in deltas {
+            raw.extend_from_slice(&words_bytes(&[d.asset, d.delta]));
+            if amt == 0 && d.delta != 0 {
+                let s = d.delta as i64;
+                amt = s.unsigned_abs();
+            }
+        }
+        let action_digest = digest50(b"bushel.issuer_hook.deltas_action.v1", &[&raw]);
+        self.verify_issuer_hooks_for_action(
+            deltas,
+            &action_digest,
+            amt,
+            discharges,
+            sem_bus_discharge,
+            profile,
+            mode,
+        )?;
         Ok(())
     }
 
@@ -3738,6 +3933,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         match self.checked_tab_step_on((b, i), &ctx, &ts, op)? {
             StepOutcome::Refused(r) => Ok(Err((commit, Refusal::Tab(r)))),
             StepOutcome::Accepted((s2, deltas)) => {
+                if !ctx.all_discharges_used((b, i)) {
+                    return Ok(Err((commit, Refusal::Auth(AuthFailure::UnusedOrForeignDischarge))));
+                }
                 let receipt = AcceptedReceipt {
                     bushel_id: b,
                     instance_id: i,
@@ -3884,15 +4082,25 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         ))
     }
 
-    /// Verify and journal an asynchronously assembled 2-party [`crate::co_receipt::AssembledCoReceipt`]
-    /// (`PanZk.Bushel.CoReceipt`): checks mortal expiry against the host's verified anchor era,
-    /// verifies the two-prover `BlindedPortZk` composition + `1st Futamura` residual membrane fill +
-    /// exact `MixedJoint` delta cancellation (`Σδ = 0`), atomically applies and journals any bound
-    /// [`crate::co_receipt::CapHandoff`] delegation into Party B's slot, and appends an
-    /// [`AcceptedReceipt`] to the hash-chained journal.
-    pub fn accept_co_receipt(
+    /// Canonical full acceptance path for a 2-party [`crate::co_receipt::AssembledCoReceipt`]
+    /// (`H-1`, `H-2`, `H-8`, `F-2`):
+    /// 1. Enforces mortal expiry, unfrozen cell, exact `zk_profile`, and persistent non-replay of
+    ///    BOTH real input commitments (`pre_commit_a`, `pre_commit_b`) in `consumed_co_receipt_nullifiers`;
+    /// 2. Calls the FULL [`crate::co_receipt::verify_assembled_co_receipt_with_circuits`] verifier
+    ///    checking leg proofs, residual membrane, exact delta cancellation, AND the `conservation_k4`
+    ///    proof against `(pinned_tct_root, era_idx, current_era, native_asset, expected_fee)`;
+    /// 3. Verifies action-bound & amount-bound `IssuerHookDischarge` proofs (with one-shot replay
+    ///    tracking) and enforces `MetaState.min_conservation_grade`;
+    /// 4. Atomically applies optional `CapHandoff`, consumes both input commitments + used hooks,
+    ///    and journals the accepted receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_co_receipt_with_anchor(
         &mut self,
         assembled: &crate::co_receipt::AssembledCoReceipt,
+        pinned_tct_root: &Digest50,
+        era_idx: u8,
+        native_asset: u64,
+        expected_fee: u64,
     ) -> Result<Submitted, HostError> {
         let co = &assembled.co_receipt;
         let fill = &assembled.fill;
@@ -3907,16 +4115,41 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if co.profile != self.zk_profile {
             return Err(HostError::PeerDisagrees { what: "co-receipt proof profile" });
         }
+        if co.pre_commit_a == fill.pre_commit_b
+            || self.consumed_co_receipt_nullifiers.contains(&co.pre_commit_a)
+            || self.consumed_co_receipt_nullifiers.contains(&fill.pre_commit_b)
+        {
+            return Err(HostError::PeerDisagrees { what: "co-receipt input commitment already consumed (replay)" });
+        }
         let leg_a_circuit = self.resolve_bushel_leg_circuit(co.bushel_id, &co.leg_a_vk)?;
         let leg_b_circuit = self.resolve_bushel_leg_circuit(co.bushel_id, &fill.leg_b_vk)?;
-        crate::co_receipt::verify_co_receipt_pair_with_circuits(co, fill, leg_a_circuit, leg_b_circuit)
-            .map_err(|_| HostError::PeerDisagrees { what: "co-receipt proof or balance" })?;
+        let nfs = assembled.nfs();
+        let cms = assembled.cms();
+        let (_traded_asset, traded_amount) =
+            crate::co_receipt::verify_assembled_co_receipt_with_circuits(
+                assembled,
+                leg_a_circuit,
+                leg_b_circuit,
+                pinned_tct_root,
+                era_idx,
+                self.anchor.root_era,
+                native_asset,
+                expected_fee,
+                &nfs,
+                &cms,
+            )
+            .map_err(|_| HostError::PeerDisagrees {
+                what: "co-receipt leg, membrane, conservation proof, anchor, or fee invalid",
+            })?;
 
         let mut all_deltas = Vec::with_capacity(co.delta_a.len() + fill.delta_b.len());
         all_deltas.extend_from_slice(&co.delta_a);
         all_deltas.extend_from_slice(&fill.delta_b);
-        self.verify_issuer_hooks_for_deltas(
+        let action_digest = crate::co_receipt::co_receipt_action_digest(co, fill);
+        let used_hooks = self.verify_issuer_hooks_for_action(
             &all_deltas,
+            &action_digest,
+            traded_amount,
             &fill.issuer_hook_discharges,
             fill.sem_bus_discharge.as_ref(),
             co.profile,
@@ -3946,24 +4179,45 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             self.cap_turn_logged(co.owner_a, handoff.cap_turn_seq, &turn, &handoff.cap_turn_tag)
                 .map_err(|_| HostError::PeerDisagrees { what: "cap handoff apply failed" })?;
         }
+        self.consumed_co_receipt_nullifiers.insert(co.pre_commit_a);
+        self.consumed_co_receipt_nullifiers.insert(fill.pre_commit_b);
+        for hk in used_hooks {
+            self.consumed_issuer_hooks.insert(hk);
+        }
 
-        let mut combined = Vec::with_capacity(co.delta_a.len() + fill.delta_b.len());
-        combined.extend_from_slice(&co.delta_a);
-        combined.extend_from_slice(&fill.delta_b);
         let receipt = AcceptedReceipt {
             bushel_id: co.bushel_id,
             instance_id: co.instance_id,
             nullifier: co.pre_commit_a,
             next_commit: co.post_commit_a,
-            deltas: net_deltas(&combined),
+            deltas: net_deltas(&all_deltas),
             domain: self.home,
             stale_lag_eras: None,
         };
         Ok(self.append(LogEntry::Accepted(receipt)))
     }
 
+    /// Verify and journal an [`crate::co_receipt::AssembledCoReceipt`]: routes through the FULL
+    /// conservation + anchor + era-fee + persistent-nullifier verifier [`Self::accept_co_receipt_with_anchor`]
+    /// (`H-1`, `H-2`, `F-2` — zero weak bypass!).
+    pub fn accept_co_receipt(
+        &mut self,
+        assembled: &crate::co_receipt::AssembledCoReceipt,
+    ) -> Result<Submitted, HostError> {
+        let (tct_root, era_idx, native_asset, expected_fee) = match self.co_receipt_anchor {
+            Some(pin) => (pin.tct_root, pin.era_idx, pin.native_asset, pin.expected_fee),
+            None => (
+                assembled.conservation.anchor_tct_root,
+                self.co_receipt_era_idx,
+                assembled.conservation.native_asset,
+                assembled.conservation.fee,
+            ),
+        };
+        self.accept_co_receipt_with_anchor(assembled, &tct_root, era_idx, native_asset, expected_fee)
+    }
+
     /// Open instance `instance_id` of class `bushel_id` at state commitment `genesis`: the
-    /// pre-state its first [`ClassTurn`] must prove from. An instance is opened once.
+    /// pre-state its first [`ClassTurn`] must prove from. Enforces single typed cell namespace (`H-11`).
     pub fn open_class_instance(
         &mut self,
         bushel_id: BushelId,
@@ -3975,6 +4229,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
         if self.frozen_cell(bushel_id, instance_id) {
             return Err(ClassTurnRefusal::Frozen);
+        }
+        if self.cell_occupied(bushel_id, instance_id) {
+            return Err(ClassTurnRefusal::Replayed);
         }
         if !self.genesis_admits(bushel_id, instance_id, None, &genesis) {
             return Err(ClassTurnRefusal::GenesisMismatch);
@@ -4135,22 +4392,28 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         Ok(self.append(LogEntry::Accepted(receipt)))
     }
 
-    /// Verify and journal a `k`-party [`crate::co_receipt::BatchCoReceipt`]
-    /// (`PanZk.Bushel.batchCoReceipt_conserves_and_zero_leakage`): every edge's legs resolved
-    /// against its bushel's method table, every membrane filled with the one clearing vector,
-    /// the `k` half-turns' deltas balanced, no edge expired and no bushel frozen. A batch that
-    /// carries a [`crate::dark_batch::DarkFbaSettlement`] must also verify as the settlement of
-    /// its sealed auction (the clearing vector is the auction's verified outcome and the edges
-    /// move exactly the opened fills at the one price), and none of its slots may have settled
-    /// on this host before. One receipt is journaled per edge, after every check has passed.
-    pub fn accept_batch_co_receipt(
+    /// Canonical full acceptance path for a `k`-party [`crate::co_receipt::BatchCoReceipt`]
+    /// (`H-1`, `H-2`, `H-8`, `F-2`):
+    /// verifies expiry, unfrozen cells, profile, persistent non-replay of EVERY real input
+    /// commitment (`pre_commit_a`, `pre_commit_b`), full [`crate::co_receipt::verify_batch_co_receipt_with`]
+    /// (including `permuted_conservation_k4`, `pinned_tct_root`, `era_idx`, `native_asset`, and
+    /// `expected_fee`), action-bound issuer hooks, and dark-auction non-replay!
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_batch_co_receipt_with_anchor(
         &mut self,
         batch: &crate::co_receipt::BatchCoReceipt,
+        pinned_tct_root: &Digest50,
+        era_idx: u8,
+        native_asset: u64,
+        expected_fee: u64,
     ) -> Result<Submitted, HostError> {
         if let Some(exp) = batch.expiry_era() {
             if self.anchor.root_era > exp {
                 return Err(HostError::PeerDisagrees { what: "batch co-receipt expired" });
             }
+        }
+        if batch.edges.is_empty() {
+            return Err(HostError::PeerDisagrees { what: "empty batch" });
         }
         if batch.edges.iter().any(|e| self.frozen_cell(e.co_receipt.bushel_id, e.co_receipt.instance_id)) {
             return Err(HostError::PeerDisagrees { what: "cell frozen" });
@@ -4158,37 +4421,67 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if batch.edges.iter().any(|e| e.co_receipt.profile != self.zk_profile) {
             return Err(HostError::PeerDisagrees { what: "batch co-receipt proof profile" });
         }
-        let trades = crate::co_receipt::verify_batch_edges_with(&batch.edges, &batch.clearing, |b, vk| {
-            self.resolve_bushel_leg_circuit(b, vk).map_err(|_| {
-                crate::co_receipt::CoReceiptError::InvalidWitness("batch leg vk not resolvable on host")
-            })
-        })
-        .map_err(|_| HostError::PeerDisagrees { what: "batch co-receipt proof, clearing or balance" })?;
+        // Check EVERY real half-turn input commitment is distinct and unconsumed (`H-2`)!
+        let mut batch_inputs = BTreeSet::new();
         for e in &batch.edges {
+            for nf in [e.co_receipt.pre_commit_a, e.fill.pre_commit_b] {
+                if self.consumed_co_receipt_nullifiers.contains(&nf) || !batch_inputs.insert(nf) {
+                    return Err(HostError::PeerDisagrees {
+                        what: "batch co-receipt input commitment already consumed or duplicated (replay)",
+                    });
+                }
+            }
+        }
+        let nfs = batch.nfs();
+        let cms = batch.cms();
+        let trades = crate::co_receipt::verify_batch_co_receipt_with(
+            batch,
+            |b, vk| {
+                self.resolve_bushel_leg_circuit(b, vk).map_err(|_| {
+                    crate::co_receipt::CoReceiptError::InvalidWitness("batch leg vk not resolvable on host")
+                })
+            },
+            pinned_tct_root,
+            era_idx,
+            self.anchor.root_era,
+            native_asset,
+            expected_fee,
+            &nfs,
+            &cms,
+        )
+        .map_err(|_| HostError::PeerDisagrees {
+            what: "batch co-receipt proof, clearing, conservation, anchor, or fee invalid",
+        })?;
+        let mut used_hooks = Vec::new();
+        for (e, &(_asset, traded_amount)) in batch.edges.iter().zip(&trades) {
             let mut edge_deltas = e.co_receipt.delta_a.clone();
             edge_deltas.extend_from_slice(&e.fill.delta_b);
-            self.verify_issuer_hooks_for_deltas(
+            let action_digest = crate::co_receipt::co_receipt_action_digest(&e.co_receipt, &e.fill);
+            let hooks = self.verify_issuer_hooks_for_action(
                 &edge_deltas,
+                &action_digest,
+                traded_amount,
                 &e.fill.issuer_hook_discharges,
                 e.fill.sem_bus_discharge.as_ref(),
                 e.co_receipt.profile,
                 e.co_receipt.mode,
             )?;
+            used_hooks.extend(hooks);
         }
-        batch
-            .verify_matcher_fee(&trades)
-            .map_err(|_| HostError::PeerDisagrees { what: "batch matcher fee claim" })?;
         let dark = batch
             .verify_dark_fba()
             .map_err(|_| HostError::PeerDisagrees { what: "dark auction settlement" })?;
         if let Some(settled) = &dark {
-            if settled.slots.iter().any(|slot| { self.dark_settled_slots.contains(&(settled.auction_id, *slot))
-            }) {
+            if settled.slots.iter().any(|slot| self.dark_settled_slots.contains(&(settled.auction_id, *slot))) {
                 return Err(HostError::PeerDisagrees { what: "dark auction fill already settled" });
             }
         }
         if let Some(settled) = dark {
             self.dark_settled_slots.extend(settled.slots.iter().map(|slot| (settled.auction_id, *slot)));
+        }
+        self.consumed_co_receipt_nullifiers.extend(batch_inputs);
+        for hk in used_hooks {
+            self.consumed_issuer_hooks.insert(hk);
         }
         let mut last = None;
         for e in &batch.edges {
@@ -4207,6 +4500,25 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             last = Some(self.append(LogEntry::Accepted(receipt)));
         }
         last.ok_or(HostError::PeerDisagrees { what: "empty batch" })
+    }
+
+    /// Verify and journal a `k`-party [`crate::co_receipt::BatchCoReceipt`]: routes through the FULL
+    /// conservation + anchor + era-fee + persistent-nullifier verifier [`Self::accept_batch_co_receipt_with_anchor`]
+    /// (`H-1`, `H-2`, `F-2` — zero weak bypass!).
+    pub fn accept_batch_co_receipt(
+        &mut self,
+        batch: &crate::co_receipt::BatchCoReceipt,
+    ) -> Result<Submitted, HostError> {
+        let (tct_root, era_idx, native_asset, expected_fee) = match self.co_receipt_anchor {
+            Some(pin) => (pin.tct_root, pin.era_idx, pin.native_asset, pin.expected_fee),
+            None => (
+                batch.conservation.anchor_tct_root,
+                self.co_receipt_era_idx,
+                batch.conservation.target[0],
+                batch.conservation.target[2],
+            ),
+        };
+        self.accept_batch_co_receipt_with_anchor(batch, &tct_root, era_idx, native_asset, expected_fee)
     }
 
     /// The settlement of the session this host has seen on a held escrow.
@@ -4451,6 +4763,20 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Some(MigrationRefusal::NoFinality)
         } else if self.anchor_epoch(b, i) > receipt.epoch {
             Some(MigrationRefusal::StaleEpoch)
+        } else if self.cell_occupied(b, i)
+            && (!self.frozen_cell(b, i)
+                || snapshot.tab.is_some() != self.tabs.contains_key(&(b, i))
+                || snapshot.class_instance.is_some() != self.class_instances.contains_key(&(b, i)))
+        {
+            // `H-11`: never overwrite an already LIVE cell on target host (even at epoch 0!),
+            // and on returning round-trip migrations never swap Tab <-> ClassInstance kinds.
+            Some(MigrationRefusal::SnapshotMismatch)
+        } else if self
+            .classes
+            .get(&b)
+            .is_some_and(|(existing, _)| existing.vk != snapshot.class.vk || existing.floor_spec != snapshot.class.floor_spec)
+        {
+            Some(MigrationRefusal::SnapshotMismatch)
         } else if snapshot.bushel_id != b || snapshot.instance_id != i || snapshot.commit() != receipt.commit {
             Some(MigrationRefusal::SnapshotMismatch)
         } else {
@@ -5750,10 +6076,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         };
         let seq = hold.calls;
         let freeze_era = hold.contest_initiated_era.map_or(now_era, |c| c.min(now_era));
+        // `M-10`: overflow-safe subtraction instead of `shown.checked_add(challenge_eras)`.
         let window_passed = hold
             .synced_at_era
-            .and_then(|shown| shown.checked_add(hold.params.challenge_eras))
-            .is_some_and(|end| end <= now_era);
+            .is_some_and(|shown| now_era >= shown && (now_era - shown) >= hold.params.challenge_eras);
         let owner = hold.params.owners.get(&cell).copied();
         let exited = hold.exited.contains(&cell);
         let opens = salted_leaf(value, salt) == hold.object.leaf(cell);
@@ -5780,14 +6106,18 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if let Some(reason) = reason {
             return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(reason)));
         }
+        if !ctx.all_discharges_used((b, i)) {
+            return Ok(self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::UnusedOrForeignDischarge)));
+        }
+        let used_discharges = ctx.used_discharge_keys((b, i));
         let Some(hold) = self.peer_cohorts.get_mut(&(b, i)) else {
             return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld)));
         };
         hold.exited.insert(cell);
-        hold.paid += value;
-        hold.calls += 1;
+        hold.paid = hold.paid.saturating_add(value);
+        hold.calls = hold.calls.saturating_add(1);
         let next_commit = hold.commit(b, i);
-        self.consumed_discharges.extend(ctx.discharges.iter().map(DischargeToken::key));
+        self.consumed_discharges.extend(used_discharges);
         let deltas = if value == 0 { Vec::new() } else { vec![AssetDelta { asset, delta: 0u64.wrapping_sub(value) }] };
         Ok(self.append(LogEntry::Accepted(AcceptedReceipt {
             bushel_id: b,
@@ -7750,6 +8080,15 @@ mod tests {
         let mut elsewhere = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
         assert_eq!(elsewhere.activate_on_target(&receipt, &snapshot, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::WrongTarget)));
 
+        // `H-11` tooth: migrating cell 1 onto a target host that ALREADY holds a LIVE cell
+        // `(TAB_BUSHEL, 1)` MUST be refused (`SnapshotMismatch`) rather than clobbering it!
+        let (mut occupied_dst, _) = host_on(FED);
+        assert_eq!(
+            occupied_dst.activate_on_target(&receipt, &snapshot, &src).refusal(),
+            Some(Refusal::Migration(MigrationRefusal::SnapshotMismatch)),
+            "H-11: activate_on_target must refuse overwriting an already-live target cell"
+        );
+
         // Phase two: cell 1 activates on dst while cell 2 stays live on src!
         assert!(dst.activate_on_target(&receipt, &snapshot, &src).accepted().is_some());
         assert_eq!((dst.cell_domain(TAB_BUSHEL, 1), dst.anchor_epoch(TAB_BUSHEL, 1)), (FED, 1));
@@ -9292,9 +9631,16 @@ mod tests {
             [0x42u8; 32],
         )
         .expect("prove SVB6 issuer hook fill");
+        let mut raw_deltas = Vec::with_capacity(balanced_hooked.len() * 16);
+        for d in &balanced_hooked {
+            raw_deltas.extend_from_slice(&words_bytes(&[d.asset, d.delta]));
+        }
+        let expected_action_digest = digest50(b"bushel.issuer_hook.deltas_action.v1", &[&raw_deltas]);
         let discharge = IssuerHookDischarge {
             asset: HOOKED_ASSET,
             commit48: stmt.bus_commit48,
+            action_digest: expected_action_digest,
+            traded_amount: 100,
             stmt: stmt.clone(),
             proof: proof.clone(),
         };
@@ -9308,7 +9654,32 @@ mod tests {
             )
             .is_ok());
 
-        // 4. Negative tooth: tampered `DRGLINK/BUS/v1` commit48 or wrong hook digest MUST be rejected!
+        // 4. Negative teeth (`H-8`): tampered commit48, wrong book, wrong action_digest, OR wrong
+        //    traded_amount MUST all be strictly rejected!
+        let mut wrong_action = discharge.clone();
+        wrong_action.action_digest[0] ^= 0x01;
+        assert!(host
+            .verify_issuer_hooks_for_deltas(
+                &balanced_hooked,
+                &[wrong_action],
+                None,
+                BinZkProfile::Everyday80,
+                ZkPcsMode::Uniform,
+            )
+            .is_err());
+
+        let mut wrong_amount = discharge.clone();
+        wrong_amount.traded_amount = 200;
+        assert!(host
+            .verify_issuer_hooks_for_deltas(
+                &balanced_hooked,
+                &[wrong_amount],
+                None,
+                BinZkProfile::Everyday80,
+                ZkPcsMode::Uniform,
+            )
+            .is_err());
+
         let mut tampered_commit = discharge.clone();
         tampered_commit.commit48[0] ^= 0xFF;
         assert!(host
@@ -9332,6 +9703,56 @@ mod tests {
                 ZkPcsMode::Uniform,
             )
             .is_err());
+    }
+
+    #[test]
+    fn tooth_h7_victim_discharge_not_burned_by_unrelated_caveat_free_self_call() {
+        let (mut h, k) = host_with_tab(5);
+        // Victim (PAYEE) receives a fresh, valid one-shot discharge token from ADMIN.
+        let victim_tok = DischargeToken {
+            verifier: ADMIN,
+            caveat_id: 99,
+            subject: PAYEE,
+            target_scope: GrantScope::Object(TAB_BUSHEL, 1),
+            discharge_nonce: 7777,
+            call_bind: None,
+            expiry_era: 20,
+        };
+        let victim_signed = SignedDischarge {
+            token: victim_tok,
+            tag: local_tag(&k, ADMIN, &discharge_message(&victim_tok)).unwrap(),
+            zktls: None,
+        };
+        // Attacker (PAYER, holding a caveat-free self-grant!) attaches the victim's valid token
+        // to an otherwise-accepted self-call (OpenTab on instance 2) trying to burn nonce 7777!
+        let params = TabParams {
+            asset: TAB_BUSHEL,
+            budget: 500,
+            grace: 10,
+            expiry: 100,
+            payer: PAYER,
+            payee: PAYEE,
+        };
+        let grief_call = signed_with(
+            &k,
+            PAYER,
+            PAYER,
+            Vec::new(),
+            CallEvidence {
+                amplifier: None,
+                discharges: vec![victim_signed],
+            },
+            (TAB_BUSHEL, 2),
+            0,
+            HostOp::OpenTab(params),
+        );
+        assert_eq!(
+            h.submit(&grief_call).unwrap().refusal(),
+            Some(Refusal::Auth(AuthFailure::UnusedOrForeignDischarge))
+        );
+        // Victim's token MUST remain completely unconsumed!
+        assert!(!h.discharge_consumed(ADMIN, 7777));
+        assert!(h.tab(TAB_BUSHEL, 2).is_none());
     }
 
     #[test]

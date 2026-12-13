@@ -73,12 +73,16 @@ pub const SEED_SPINE_TIP: &[u8] = b"spine_tip";
 pub const SEED_SPINE_CHALLENGE: &[u8] = b"spine_challenge";
 pub const SEED_SPINE_PAYOUT_NF: &[u8] = b"spine_payout_nf";
 pub const SEED_SPINE_DOMAIN_CAP: &[u8] = b"spine_domain_cap";
+pub const SEED_POWERCALL_PORT: &[u8] = b"powercall_port";
+pub const SEED_POWERCALL_ASYNC: &[u8] = b"powercall_async";
 
 pub const SPINE_VAULT_DISC: [u8; 8] = *b"DRGSPV02";
 pub const SPINE_TIP_DISC: [u8; 8] = *b"DRGSPT04";
 pub const SPINE_CHALLENGE_DISC: [u8; 8] = *b"DRGSPC01";
 pub const SPINE_PAYOUT_DISC: [u8; 8] = *b"DRGSPN01";
 pub const SPINE_DOMAIN_CAP_DISC: [u8; 8] = *b"DRGDOM01";
+pub const POWERCALL_PORT_DISC: [u8; 8] = *b"DRGPCP01";
+pub const POWERCALL_ASYNC_DISC: [u8; 8] = *b"DRGPCA01";
 
 /// Lanes of a block (`dsig_sheetpan::stmt::BATCH_LANES`).
 pub const SPINE_LANES: usize = 64;
@@ -150,12 +154,30 @@ pub mod ix {
     /// Deposit native SOL into a `ZkSpineVault` credited to an external domain's pessimistic
     /// [`super::DomainBalanceSheet`] (`[SEED_SPINE_DOMAIN_CAP, vault, domain_id_le8, asset]`).
     pub const DEPOSIT_DOMAIN_INFLOW: u8 = 92;
+    /// Synchronous `Powercall` CPI upcall: atomically consume a verified `.zolean`, `pqtlsn`,
+    /// `UniformBlindVC`, or `IssuerHook` port and return its `48 B` `Digest48` via return data!
+    pub const POWERCALL_CONSUME_PORT: u8 = 104;
+    /// Asynchronous `Powercall` CPI upcall: escrow attached SOL, mint outbound `DRGLINK/BUS/v1`
+    /// request port + `SoonId`, and return `soon_id_le8 || req_port_digest48` via return data!
+    pub const POWERCALL_SEND_ASYNC: u8 = 105;
+    /// Zoe-offer-safe asynchronous `Powercall` fulfillment (`return_lamports >= min_return_lamports`).
+    pub const FULFILL_POWERCALL: u8 = 106;
+    /// Permissionless timeout refund of an expired unfulfilled asynchronous `Powercall`.
+    pub const REFUND_EXPIRED_POWERCALL: u8 = 107;
+    /// Canonical 4-verb Lair -> Solana `Anchorcall` downcall (`read_roots`, `burn_nullifiers`,
+    /// `emit_commits`, `host_io`) verified against an admitted `vk_kernel`.
+    pub const EXECUTE_ANCHORCALL: u8 = 108;
 }
 
 /// Top-level opcode alias for upfront validity settlement (`91`).
 pub const OP_SETTLE_SPINE_TIP_VERIFIED: u8 = ix::SETTLE_SPINE_TIP_VERIFIED;
 /// Top-level opcode alias for pessimistic per-domain inflow recording (`92`).
 pub const OP_DEPOSIT_DOMAIN_INFLOW: u8 = ix::DEPOSIT_DOMAIN_INFLOW;
+pub const OP_POWERCALL_CONSUME_PORT: u8 = ix::POWERCALL_CONSUME_PORT;
+pub const OP_POWERCALL_SEND_ASYNC: u8 = ix::POWERCALL_SEND_ASYNC;
+pub const OP_FULFILL_POWERCALL: u8 = ix::FULFILL_POWERCALL;
+pub const OP_REFUND_EXPIRED_POWERCALL: u8 = ix::REFUND_EXPIRED_POWERCALL;
+pub const OP_EXECUTE_ANCHORCALL: u8 = ix::EXECUTE_ANCHORCALL;
 
 /// Account lists.
 pub mod accounts {
@@ -195,8 +217,12 @@ pub mod accounts {
     /// `[vault (w), tip (w), challenge (w), asserter (w), challenger (w)]`. The bond goes to the
     /// vault, the account's rent to the challenger.
     pub const CLOSE_CHALLENGE_LEN: usize = 5;
-    /// `FINALIZE_SPINE_TIP` (anyone, after the window): `[vault (w), tip (w), asserter (w)]`.
+    /// `FINALIZE_SPINE_TIP` (anyone, after the window):
+    /// - Zero-payout tip (`3`): `[vault (w), tip (w), asserter (w)]`.
+    /// - Paying tip (`4`): `[vault (w), tip (w), asserter (w), domain_cap (w)]` (`H3` domain containment).
     pub const FINALIZE_LEN: usize = 3;
+    pub const FINALIZE_CAP_LEN: usize = 4;
+    pub const FINALIZE_DOMAIN_CAP: usize = 3;
     /// `CLAIM_ZK_SPINE_OUTBOX`: `[fee_payer (signer, w), zk_stage (w), vault (w),
     /// payout_nf (w), recipient (w), zk_verifier, system]`; the fee payer wrote the stage.
     pub const CLAIM_LEN: usize = 7;
@@ -208,21 +234,65 @@ pub mod accounts {
     pub const CLAIM_ZK_VERIFIER: usize = 5;
     pub const CLAIM_SYSTEM: usize = 6;
     /// `SETTLE_SPINE_TIP_VERIFIED`:
-    /// - Zero-payout tip (`4`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier]`.
-    /// - Paying tip (`5`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier, domain_cap (w)]`.
+    /// - `DirectValidity` zero-payout (`4`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier]`.
+    /// - `DirectValidity` paying (`5`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier, domain_cap (w)]`.
+    /// - `PikkuFoldAccum` paired with a verified whole-tip `VerifiedTipCircuit` stage (`C3` guard):
+    ///   - Zero-payout (`5`): `[settler (signer, w), pkf_stage (w), vault (w), zk_verifier, tip_validity_stage (w)]`.
+    ///   - Paying (`6`): `[settler (signer, w), pkf_stage (w), vault (w), zk_verifier, domain_cap (w), tip_validity_stage (w)]`.
     pub const SETTLE_VERIFIED_BASE_LEN: usize = 4;
     pub const SETTLE_VERIFIED_CAP_LEN: usize = 5;
+    pub const SETTLE_VERIFIED_PAIRED_BASE_LEN: usize = 5;
+    pub const SETTLE_VERIFIED_PAIRED_CAP_LEN: usize = 6;
     pub const SETTLE_SETTLER: usize = 0;
     pub const SETTLE_ZK_STAGE: usize = 1;
     pub const SETTLE_VAULT: usize = 2;
     pub const SETTLE_ZK_VERIFIER: usize = 3;
     pub const SETTLE_DOMAIN_CAP: usize = 4;
+    pub const SETTLE_PAIRED_TIP_STAGE_NOPAY: usize = 4;
+    pub const SETTLE_PAIRED_TIP_STAGE_PAY: usize = 5;
     /// `DEPOSIT_DOMAIN_INFLOW`: `[depositor (signer, w), vault (w), domain_cap (w), system]`.
     pub const DEPOSIT_DOMAIN_LEN: usize = 4;
     pub const DEPOSIT_DOMAIN_DEPOSITOR: usize = 0;
     pub const DEPOSIT_DOMAIN_VAULT: usize = 1;
     pub const DEPOSIT_DOMAIN_CAP: usize = 2;
     pub const DEPOSIT_DOMAIN_SYSTEM: usize = 3;
+    /// `POWERCALL_CONSUME_PORT` (`104`): `[caller (signer, w), zk_stage (w), vault, port_nf (w), zk_verifier, system]`.
+    pub const PC_CONSUME_LEN: usize = 6;
+    pub const PC_CONSUME_CALLER: usize = 0;
+    pub const PC_CONSUME_ZK_STAGE: usize = 1;
+    pub const PC_CONSUME_VAULT: usize = 2;
+    pub const PC_CONSUME_PORT_NF: usize = 3;
+    pub const PC_CONSUME_ZK_VERIFIER: usize = 4;
+    pub const PC_CONSUME_SYSTEM: usize = 5;
+    /// `POWERCALL_SEND_ASYNC` (`105`): `[caller (signer, w), vault, powercall_escrow (w), system]`.
+    pub const PC_SEND_LEN: usize = 4;
+    pub const PC_SEND_CALLER: usize = 0;
+    pub const PC_SEND_VAULT: usize = 1;
+    pub const PC_SEND_ESCROW: usize = 2;
+    pub const PC_SEND_SYSTEM: usize = 3;
+    /// `FULFILL_POWERCALL` (`106`): `[fulfiller (signer, w), zk_stage (w), vault, powercall_escrow (w), callback_recipient (w), zk_verifier, system]`.
+    pub const PC_FULFILL_LEN: usize = 7;
+    pub const PC_FULFILL_FULFILLER: usize = 0;
+    pub const PC_FULFILL_ZK_STAGE: usize = 1;
+    pub const PC_FULFILL_VAULT: usize = 2;
+    pub const PC_FULFILL_ESCROW: usize = 3;
+    pub const PC_FULFILL_CALLBACK: usize = 4;
+    pub const PC_FULFILL_ZK_VERIFIER: usize = 5;
+    pub const PC_FULFILL_SYSTEM: usize = 6;
+    /// `REFUND_EXPIRED_POWERCALL` (`107`): `[vault, powercall_escrow (w), caller (w)]`.
+    pub const PC_REFUND_LEN: usize = 3;
+    pub const PC_REFUND_VAULT: usize = 0;
+    pub const PC_REFUND_ESCROW: usize = 1;
+    pub const PC_REFUND_CALLER: usize = 2;
+    /// `EXECUTE_ANCHORCALL` (`108`): `[relayer (signer, w), zk_stage (w), vault (w), nf_marker (w), recipient (w), zk_verifier, system]`.
+    pub const ANCHORCALL_LEN: usize = 7;
+    pub const ANCHORCALL_RELAYER: usize = 0;
+    pub const ANCHORCALL_ZK_STAGE: usize = 1;
+    pub const ANCHORCALL_VAULT: usize = 2;
+    pub const ANCHORCALL_NF_MARKER: usize = 3;
+    pub const ANCHORCALL_RECIPIENT: usize = 4;
+    pub const ANCHORCALL_ZK_VERIFIER: usize = 5;
+    pub const ANCHORCALL_SYSTEM: usize = 6;
 }
 
 /// Why a spine instruction is refused.
@@ -255,7 +325,8 @@ pub enum SpineError {
 // =================================================================================================
 
 const RULES_DOMAIN: &[u8] = b"DRGSPV02/RULES/v2";
-const TIP_DOMAIN: &[u8] = b"DRGSPT03/TIP/v3";
+const TIP_DOMAIN: &[u8] = b"DRGSPT04/TIP/v4";
+const SEAL_NF_DOMAIN: &[u8] = b"DRGSPT04/SEAL_NF/v1";
 const FOLD_DOMAIN: &[u8] = b"DRGSPT01/FOLD/v1";
 const LANE_DOMAIN: &[u8] = b"DRGSPT03/LANE/v3";
 const ADMIT_LEAF_DOMAIN: &[u8] = b"DRGSPV02/ADMIT/LEAF/v1";
@@ -271,16 +342,33 @@ const PAYOUT_SEED_DOMAIN: &[u8] = b"DRGSPV01/PAYOUT/v1";
 const PAYOUT_BINDING_DOMAIN: &[u8] = b"DRGSPV01/PAYBIND/v1";
 const VALIDITY_STMT_DOMAIN: &[u8] = b"DRGSPT05/VALIDITY/STMT/v1";
 const PKF_STMT_DOMAIN: &[u8] = b"PQPKF1/STMT/v1";
+const PC_PORT_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/PORT/v1";
+const PC_REQ_LO_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/REQ/LO/v1";
+const PC_REQ_HI_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/REQ/HI/v1";
+const PC_FULFILL_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/FULFILL/v1";
+const ANCHORCALL_SOL_DOMAIN: &[u8] = b"DRG/ANCHORCALL/SOL/v1";
 
-/// `keccak256(parts[0] || parts[1] || ...)` over at most `384` bytes, `sol_keccak256` on-chain.
+/// `keccak256(parts[0] || parts[1] || ...)` over at most `512` bytes, `sol_keccak256` on-chain.
 fn keccak_cat(parts: &[&[u8]]) -> [u8; 32] {
-    let mut buf = [0u8; 384];
+    let mut buf = [0u8; 512];
     let mut at = 0usize;
     for p in parts {
         buf[at..at + p.len()].copy_from_slice(p);
         at += p.len();
     }
     keccak256_hash(&buf[..at])
+}
+
+/// Canonical deterministic seal nullifier derived strictly from `(prev_tip_root, height)` (`H4`).
+/// Neither zero nor this deterministic value can be selected to squat a victim's future nullifier.
+pub fn deterministic_seal_nullifier(prev_tip_root: &[u8; 32], height: u64) -> [u8; 32] {
+    keccak_cat(&[SEAL_NF_DOMAIN, prev_tip_root, &height.to_le_bytes()])
+}
+
+/// Whether `nf` is an un-squattable seal nullifier for a block at `(prev_tip_root, height)`:
+/// strictly `[0u8; 32]` OR [`deterministic_seal_nullifier`]`(prev_tip_root, height)`.
+pub fn seal_nullifier_ok(nf: &[u8; 32], prev_tip_root: &[u8; 32], height: u64) -> bool {
+    is_zero(nf) || ct_eq(nf, &deterministic_seal_nullifier(prev_tip_root, height))
 }
 
 #[inline]
@@ -713,6 +801,11 @@ impl ZkSpineVault {
         if owed > spendable {
             return Err(SpineError::InvalidTip);
         }
+        // Per-domain containment (`H3`): every paying tip (optimistic OR verified) MUST name a
+        // non-zero `source_domain_id` whose `DomainBalanceSheet` is debited at finalization.
+        if fields.payouts_total > 0 && fields.source_domain_id == 0 {
+            return Err(SpineError::DomainCapExceeded);
+        }
         Ok(())
     }
 
@@ -789,10 +882,13 @@ pub struct SpineTipFields {
     pub payouts_total: u64,
     /// Payouts `outbox_root` holds: the finalized count plus one per paying lane.
     pub outbox_count: u64,
+    /// Originating external domain whose [`DomainBalanceSheet`] backs `payouts_total` (`H3`).
+    /// Must be non-zero whenever `payouts_total > 0`.
+    pub source_domain_id: u64,
 }
 
 impl SpineTipFields {
-    pub const LEN: usize = 8 + 32 * 8 + 8 + 8;
+    pub const LEN: usize = 8 + 32 * 8 + 8 + 8 + 8;
 
     pub fn to_bytes(&self) -> [u8; Self::LEN] {
         let mut o = [0u8; Self::LEN];
@@ -814,6 +910,7 @@ impl SpineTipFields {
         }
         o[264..272].copy_from_slice(&self.payouts_total.to_le_bytes());
         o[272..280].copy_from_slice(&self.outbox_count.to_le_bytes());
+        o[280..288].copy_from_slice(&self.source_domain_id.to_le_bytes());
         o
     }
 
@@ -833,6 +930,7 @@ impl SpineTipFields {
             agent_state_root: rd32(b, 232),
             payouts_total: rd64(b, 264),
             outbox_count: rd64(b, 272),
+            source_domain_id: rd64(b, 280),
         })
     }
 
@@ -864,6 +962,7 @@ pub fn spine_tip_root(f: &SpineTipFields) -> [u8; 32] {
         &f.agent_state_root,
         &f.payouts_total.to_le_bytes(),
         &f.outbox_count.to_le_bytes(),
+        &f.source_domain_id.to_le_bytes(),
     ])
 }
 
@@ -1241,10 +1340,13 @@ impl SpineLane {
                     && ct_eq(&self.prev_agent_state, &self.post_agent_state)))
     }
 
-    /// The seal rule: no key, no payout, no agent step, and it ends all three chains where the
-    /// tip says they end.
+    /// The seal rule: no key, no payout, no agent step, un-squattable seal nullifier (strictly
+    /// zero OR [`deterministic_seal_nullifier`]`(&tip.prev_tip_root, tip.height)` — forbidding
+    /// arbitrary unproved nullifier squatting, `H4`), and it ends all three chains where the tip
+    /// says they end.
     pub fn seal_ok(&self, tip: &SpineTipFields) -> bool {
         is_zero(&self.vk_digest)
+            && seal_nullifier_ok(&self.nullifier, &tip.prev_tip_root, tip.height)
             && self.payout_lamports == 0
             && is_zero(&self.payout_commitment)
             && ct_eq(&self.prev_agent_state, &self.post_agent_state)
@@ -2223,11 +2325,8 @@ pub struct SpineBlock {
 
 #[cfg(feature = "alloc")]
 impl SpineBlock {
-    /// Build the block after `finalized` (the vault at `vault`) from up to [`SPINE_SEAL_LANE`]
-    /// object lanes (the rest are fillers) and the seal nullifier, inserting the nullifiers into
-    /// `nft` and appending the payouts to `outbox` (both must mirror the finalized state). `None`
-    /// if there are too many objects, a nullifier repeats, a filler pays or carries a nullifier, or
-    /// the outbox is full.
+    /// Build the block after `finalized` (defaulting `source_domain_id = 1` when paying, `0` when
+    /// zero-payout). Delegates to [`Self::build_for_domain`].
     pub fn build(
         vault: &[u8; 32],
         finalized: &ZkSpineVault,
@@ -2236,19 +2335,43 @@ impl SpineBlock {
         nft: &mut SpineNftTree,
         outbox: &mut dyn SpineOutboxAppend,
     ) -> Option<Self> {
+        let has_payouts = objects
+            .iter()
+            .any(|o| o.payout.is_some_and(|p| p.amount_lamports > 0));
+        let source_domain_id = if has_payouts { 1 } else { 0 };
+        Self::build_for_domain(vault, finalized, source_domain_id, objects, seal_nullifier, nft, outbox)
+    }
+
+    /// **Transactional** block builder attributed to `source_domain_id`:
+    /// - Enforces un-squattable `seal_nullifier` (`[0; 32]` or [`deterministic_seal_nullifier`], `H4`);
+    /// - Enforces `source_domain_id != 0` whenever any lane pays out (`H3`);
+    /// - Validates every lane, nullifier insertion, and outbox capacity on staged state BEFORE
+    ///   mutating `nft` or `outbox` (`M13` zero partial mutation on error).
+    pub fn build_for_domain(
+        vault: &[u8; 32],
+        finalized: &ZkSpineVault,
+        source_domain_id: u64,
+        objects: &[SpineObject],
+        seal_nullifier: &[u8; 32],
+        nft: &mut SpineNftTree,
+        outbox: &mut dyn SpineOutboxAppend,
+    ) -> Option<Self> {
+        let next_height = finalized.finalized_height.checked_add(1)?;
+        let capacity = outbox_capacity(finalized.rules.outbox_rail)?;
         if objects.len() > SPINE_SEAL_LANE
             || outbox.rail() != finalized.rules.outbox_rail
             || outbox.root32() != finalized.finalized_outbox_root
             || outbox.count() != finalized.finalized_outbox_count
             || nft.state() != finalized.finalized_nft_root
+            || !seal_nullifier_ok(seal_nullifier, &finalized.finalized_tip_root, next_height)
         {
             return None;
         }
-        let prev_tip_root = finalized.finalized_tip_root;
-        let mut agent = finalized.finalized_agent_state_root;
-        let mut lanes = [SpineLane::default(); SPINE_LANES];
-        let mut gap_witnesses = [None; SPINE_LANES];
-        let mut outbox_witnesses: [Option<Vec<u8>>; SPINE_LANES] = core::array::from_fn(|_| None);
+        // Upfront validation & staging before touching caller's `nft` or `outbox` mirrors (`M13`).
+        let mut staged_nft = nft.clone();
+        let mut staged_gaps = [None; SPINE_LANES];
+        let mut staged_nft_states = [[0u8; 32]; SPINE_LANES];
+        let mut paying_count = 0u64;
         let mut payouts_total = 0u64;
         for i in 0..SPINE_LANES {
             let o = if i == SPINE_SEAL_LANE {
@@ -2260,6 +2383,34 @@ impl SpineBlock {
             if !keyed && (o.payout.is_some() || (i != SPINE_SEAL_LANE && !is_zero(&o.nullifier))) {
                 return None;
             }
+            if let Some(p) = o.payout.filter(|p| p.amount_lamports > 0) {
+                paying_count = paying_count.checked_add(1)?;
+                payouts_total = payouts_total.checked_add(p.amount_lamports)?;
+            }
+            if !is_zero(&o.nullifier) {
+                staged_gaps[i] = Some(staged_nft.insert(&o.nullifier)?);
+            }
+            staged_nft_states[i] = staged_nft.state();
+        }
+        if outbox.count().checked_add(paying_count)? > capacity {
+            return None;
+        }
+        if payouts_total > 0 && source_domain_id == 0 {
+            return None;
+        }
+
+        // All fallible preconditions validated; apply outbox appends and commit staged NFT mirror.
+        let prev_tip_root = finalized.finalized_tip_root;
+        let mut agent = finalized.finalized_agent_state_root;
+        let mut lanes = [SpineLane::default(); SPINE_LANES];
+        let mut outbox_witnesses: [Option<Vec<u8>>; SPINE_LANES] = core::array::from_fn(|_| None);
+        for i in 0..SPINE_LANES {
+            let o = if i == SPINE_SEAL_LANE {
+                SpineObject { nullifier: *seal_nullifier, ..SpineObject::default() }
+            } else {
+                objects.get(i).copied().unwrap_or_default()
+            };
+            let keyed = !is_zero(&o.vk_digest);
             let mut lane = SpineLane {
                 vk_digest: o.vk_digest,
                 nullifier: o.nullifier,
@@ -2276,19 +2427,16 @@ impl SpineBlock {
                 lane.payout_lamports = p.amount_lamports;
                 lane.payout_commitment = payout_commitment(vault, &p.recipient, p.amount_lamports, &p.payout_nonce);
             }
-            if !is_zero(&o.nullifier) {
-                gap_witnesses[i] = Some(nft.insert(&o.nullifier)?);
-            }
-            lane.post_nft_state = nft.state();
+            lane.post_nft_state = staged_nft_states[i];
             lane.post_outbox_state = outbox_state_digest(&outbox.root32(), outbox.count());
             agent = lane.post_agent_state;
-            payouts_total = payouts_total.checked_add(lane.payout_lamports)?;
             lanes[i] = lane;
         }
+        *nft = staged_nft;
         let leaves: [[u8; 32]; SPINE_LANES] = core::array::from_fn(|i| lanes[i].leaf(i as u8));
         let (receipts_commitment, lane_vk_commitment) = lane_commitments(&prev_tip_root, &leaves);
         let mut fields = SpineTipFields {
-            height: finalized.finalized_height.checked_add(1)?,
+            height: next_height,
             prev_tip_root,
             tip_root: [0u8; 32],
             outbox_root: outbox.root32(),
@@ -2299,9 +2447,10 @@ impl SpineBlock {
             agent_state_root: agent,
             payouts_total,
             outbox_count: outbox.count(),
+            source_domain_id,
         };
         fields.tip_root = spine_tip_root(&fields);
-        Some(Self { vault: *vault, fields, lanes, gap_witnesses, outbox_witnesses, leaves })
+        Some(Self { vault: *vault, fields, lanes, gap_witnesses: staged_gaps, outbox_witnesses, leaves })
     }
 
     /// Lane `i` with its Merkle path.
@@ -2575,11 +2724,30 @@ pub struct SettleSpineTipVerifiedArgs {
     pub pkf_b_acc_after: u64,
     pub pkf_cm_acc_digest: [u8; 32],
     pub pkf_u_acc_digest: [u8; 32],
+    /// Paired whole-tip validity circuit VK (`VerifiedTipCircuit`), required whenever
+    /// `receipt_mode == PikkuFoldAccum` (must be zero in `DirectValidity`, `C3` guard).
+    /// Prevents an unconstrained generic `PikkuFold` accumulator from settling arbitrary tips!
+    pub tip_validity_vk_digest: [u8; 32],
+    pub tip_vk_index: u8,
+    pub tip_vk_path: [[u8; 32]; ADMITTED_VK_DEPTH],
 }
 
 impl SettleSpineTipVerifiedArgs {
     pub const BODY_LEN: usize =
-        SpineTipFields::LEN + 32 + 1 + 32 * ADMITTED_VK_DEPTH + 8 + 1 + 1 + 4 + 8 + 32 + 32;
+        SpineTipFields::LEN
+            + 32
+            + 1
+            + 32 * ADMITTED_VK_DEPTH
+            + 8
+            + 1
+            + 1
+            + 4
+            + 8
+            + 32
+            + 32
+            + 32
+            + 1
+            + 32 * ADMITTED_VK_DEPTH;
 
     pub fn encode(&self) -> [u8; 1 + Self::BODY_LEN] {
         let mut o = [0u8; 1 + Self::BODY_LEN];
@@ -2607,6 +2775,15 @@ impl SettleSpineTipVerifiedArgs {
         o[at..at + 32].copy_from_slice(&self.pkf_cm_acc_digest);
         at += 32;
         o[at..at + 32].copy_from_slice(&self.pkf_u_acc_digest);
+        at += 32;
+        o[at..at + 32].copy_from_slice(&self.tip_validity_vk_digest);
+        at += 32;
+        o[at] = self.tip_vk_index;
+        at += 1;
+        for sib in &self.tip_vk_path {
+            o[at..at + 32].copy_from_slice(sib);
+            at += 32;
+        }
         o
     }
 
@@ -2638,6 +2815,16 @@ impl SettleSpineTipVerifiedArgs {
         let pkf_cm_acc_digest = rd32(body, at);
         at += 32;
         let pkf_u_acc_digest = rd32(body, at);
+        at += 32;
+        let tip_validity_vk_digest = rd32(body, at);
+        at += 32;
+        let tip_vk_index = body[at];
+        at += 1;
+        let mut tip_vk_path = [[0u8; 32]; ADMITTED_VK_DEPTH];
+        for sib in tip_vk_path.iter_mut() {
+            *sib = rd32(body, at);
+            at += 32;
+        }
         Some(Self {
             fields,
             validity_vk_digest,
@@ -2650,16 +2837,24 @@ impl SettleSpineTipVerifiedArgs {
             pkf_b_acc_after,
             pkf_cm_acc_digest,
             pkf_u_acc_digest,
+            tip_validity_vk_digest,
+            tip_vk_index,
+            tip_vk_path,
         })
     }
 
-    /// Derive the deterministic expected `PQVERF02` `statements_root` on-chain (rejecting zero
-    /// sentinels or malformed `PikkuFoldAccum` metadata).
+    /// Derive the deterministic expected `PQVERF02` `statements_root` for standalone
+    /// `DirectValidity` whole-tip settlement. Unconditionally rejects raw standalone
+    /// `PikkuFoldAccum` (`C3` guard — use [`Self::expected_paired_statements_roots`] when pairing
+    /// a `PikkuFold` accumulator with a verified whole-tip `VerifiedTipCircuit` stage!).
     pub fn expected_statements_root(
         &self,
         vault: &[u8; 32],
         spine_id: &[u8; 32],
     ) -> Result<[u8; 32], SpineError> {
+        if self.source_domain_id != self.fields.source_domain_id {
+            return Err(SpineError::InvalidTip);
+        }
         if is_zero(&self.validity_vk_digest)
             || is_zero(&self.fields.tip_root)
             || is_zero(&self.fields.outbox_root)
@@ -2668,41 +2863,502 @@ impl SettleSpineTipVerifiedArgs {
         {
             return Err(SpineError::ZeroSentinel);
         }
-        let stmts = match self.receipt_mode {
+        match self.receipt_mode {
             ValidityReceiptMode::DirectValidity => {
                 if self.pkf_epoch_after != 0
                     || self.pkf_b_acc_after != 0
                     || !is_zero(&self.pkf_cm_acc_digest)
                     || !is_zero(&self.pkf_u_acc_digest)
+                    || !is_zero(&self.tip_validity_vk_digest)
                 {
                     return Err(SpineError::InvalidResponse);
                 }
-                spine_tip_validity_statements_root(vault, spine_id, &self.fields, self.source_domain_id)
-            }
-            ValidityReceiptMode::PikkuFoldAccum => {
-                if self.pkf_epoch_after == 0
-                    || self.pkf_b_acc_after == 0
-                    || is_zero(&self.pkf_cm_acc_digest)
-                    || is_zero(&self.pkf_u_acc_digest)
-                {
-                    return Err(SpineError::ZeroSentinel);
-                }
-                spine_tip_pikkufold_statements_root(
+                let stmts = spine_tip_validity_statements_root(
                     vault,
                     spine_id,
                     &self.fields,
                     self.source_domain_id,
-                    self.pkf_epoch_after,
-                    self.pkf_b_acc_after,
-                    &self.pkf_cm_acc_digest,
-                    &self.pkf_u_acc_digest,
-                )
+                );
+                if is_zero(&stmts) {
+                    return Err(SpineError::ZeroSentinel);
+                }
+                Ok(stmts)
             }
-        };
-        if is_zero(&stmts) {
+            ValidityReceiptMode::PikkuFoldAccum => {
+                // Standalone unconstrained `PikkuFoldAccum` CANNOT settle `SpineTipFields` (`C3`).
+                Err(SpineError::InvalidResponse)
+            }
+        }
+    }
+
+    /// Derive BOTH expected `PQVERF02` `statements_root`s `(pkf_stmt, direct_tip_stmt)` for
+    /// paired `PikkuFoldAccum + VerifiedTipCircuit` settlement (`C3`):
+    /// requires a distinct non-zero admitted `tip_validity_vk_digest != validity_vk_digest` so a
+    /// generic PKA fold can never stand in for the whole-tip transition proof!
+    pub fn expected_paired_statements_roots(
+        &self,
+        vault: &[u8; 32],
+        spine_id: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32]), SpineError> {
+        if self.receipt_mode != ValidityReceiptMode::PikkuFoldAccum {
+            return Err(SpineError::InvalidResponse);
+        }
+        if self.source_domain_id != self.fields.source_domain_id {
+            return Err(SpineError::InvalidTip);
+        }
+        if is_zero(&self.validity_vk_digest)
+            || is_zero(&self.tip_validity_vk_digest)
+            || is_zero(&self.fields.tip_root)
+            || is_zero(&self.fields.outbox_root)
+            || is_zero(&self.fields.nft_root)
+            || is_zero(&self.fields.agent_state_root)
+            || self.pkf_epoch_after == 0
+            || self.pkf_b_acc_after == 0
+            || is_zero(&self.pkf_cm_acc_digest)
+            || is_zero(&self.pkf_u_acc_digest)
+        {
             return Err(SpineError::ZeroSentinel);
         }
-        Ok(stmts)
+        if ct_eq(&self.validity_vk_digest, &self.tip_validity_vk_digest) {
+            return Err(SpineError::InvalidResponse);
+        }
+        let tip_stmt = spine_tip_validity_statements_root(
+            vault,
+            spine_id,
+            &self.fields,
+            self.source_domain_id,
+        );
+        let pkf_stmt = spine_tip_pikkufold_statements_root(
+            vault,
+            spine_id,
+            &self.fields,
+            self.source_domain_id,
+            self.pkf_epoch_after,
+            self.pkf_b_acc_after,
+            &self.pkf_cm_acc_digest,
+            &self.pkf_u_acc_digest,
+        );
+        if is_zero(&tip_stmt) || is_zero(&pkf_stmt) {
+            return Err(SpineError::ZeroSentinel);
+        }
+        Ok((pkf_stmt, tip_stmt))
+    }
+}
+
+// =================================================================================================
+// Universal `Anchorcall` & `Powercall` Solana SBF Wire Codecs & Accounts (`104..=108`)
+// =================================================================================================
+
+/// Single-use replay marker PDA `[SEED_POWERCALL_PORT, vault, port_key]` (`DRGPCP01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowercallPortRecord {
+    pub vault: [u8; 32],
+    pub port_key: [u8; 32],
+    pub port_digest48: [u8; 48],
+    pub bump: u8,
+}
+
+impl PowercallPortRecord {
+    pub const LEN: usize = 8 + 32 + 32 + 48 + 1;
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        let d = dst.get_mut(..Self::LEN)?;
+        d[..8].copy_from_slice(&POWERCALL_PORT_DISC);
+        d[8..40].copy_from_slice(&self.vault);
+        d[40..72].copy_from_slice(&self.port_key);
+        d[72..120].copy_from_slice(&self.port_digest48);
+        d[120] = self.bump;
+        Some(())
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::LEN || src[..8] != POWERCALL_PORT_DISC {
+            return None;
+        }
+        let mut port_digest48 = [0u8; 48];
+        port_digest48.copy_from_slice(&src[72..120]);
+        Some(Self {
+            vault: rd32(src, 8),
+            port_key: rd32(src, 40),
+            port_digest48,
+            bump: src[120],
+        })
+    }
+}
+
+/// `POWERCALL_CONSUME_PORT` (`104`) body: synchronous atomic port consumption via CPI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowercallConsumePortArgs {
+    pub class_or_book_id: [u8; 32],
+    pub expected_public_ctx_hash: [u8; 32],
+    pub port_digest48: [u8; 48],
+    pub vk_index: u8,
+    pub vk_path: [[u8; 32]; ADMITTED_VK_DEPTH],
+}
+
+impl PowercallConsumePortArgs {
+    pub const BODY_LEN: usize = 32 + 32 + 48 + 1 + 32 * ADMITTED_VK_DEPTH;
+
+    pub fn encode(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut o = [0u8; 1 + Self::BODY_LEN];
+        o[0] = ix::POWERCALL_CONSUME_PORT;
+        o[1..33].copy_from_slice(&self.class_or_book_id);
+        o[33..65].copy_from_slice(&self.expected_public_ctx_hash);
+        o[65..113].copy_from_slice(&self.port_digest48);
+        o[113] = self.vk_index;
+        let mut at = 114;
+        for sib in &self.vk_path {
+            o[at..at + 32].copy_from_slice(sib);
+            at += 32;
+        }
+        o
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        let mut port_digest48 = [0u8; 48];
+        port_digest48.copy_from_slice(&body[64..112]);
+        let mut vk_path = [[0u8; 32]; ADMITTED_VK_DEPTH];
+        let mut at = 113;
+        for sib in vk_path.iter_mut() {
+            *sib = rd32(body, at);
+            at += 32;
+        }
+        Some(Self {
+            class_or_book_id: rd32(body, 0),
+            expected_public_ctx_hash: rd32(body, 32),
+            port_digest48,
+            vk_index: body[112],
+            vk_path,
+        })
+    }
+
+    pub fn port_key(&self, vault: &[u8; 32]) -> Result<[u8; 32], SpineError> {
+        if is_zero(&self.class_or_book_id)
+            || is_zero(&self.expected_public_ctx_hash)
+            || self.port_digest48.iter().all(|&b| b == 0)
+        {
+            return Err(SpineError::ZeroSentinel);
+        }
+        Ok(keccak_cat(&[
+            PC_PORT_DOMAIN,
+            vault,
+            &self.class_or_book_id,
+            &self.expected_public_ctx_hash,
+            &self.port_digest48,
+        ]))
+    }
+}
+
+/// Asynchronous `Powercall` escrow PDA `[SEED_POWERCALL_ASYNC, vault, soon_id_le8]` (`DRGPCA01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowercallAsyncEscrow {
+    pub vault: [u8; 32],
+    pub soon_id: u64,
+    pub caller: [u8; 32],
+    pub target_cell_or_class: [u8; 32],
+    pub callback_recipient: [u8; 32],
+    pub attached_lamports: u64,
+    pub min_return_lamports: u64,
+    pub expiry_slot: u64,
+    pub req_port_digest48: [u8; 48],
+    pub bump: u8,
+}
+
+impl PowercallAsyncEscrow {
+    pub const LEN: usize = 8 + 32 + 8 + 32 + 32 + 32 + 8 + 8 + 8 + 48 + 1;
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        let d = dst.get_mut(..Self::LEN)?;
+        d[..8].copy_from_slice(&POWERCALL_ASYNC_DISC);
+        d[8..40].copy_from_slice(&self.vault);
+        d[40..48].copy_from_slice(&self.soon_id.to_le_bytes());
+        d[48..80].copy_from_slice(&self.caller);
+        d[80..112].copy_from_slice(&self.target_cell_or_class);
+        d[112..144].copy_from_slice(&self.callback_recipient);
+        d[144..152].copy_from_slice(&self.attached_lamports.to_le_bytes());
+        d[152..160].copy_from_slice(&self.min_return_lamports.to_le_bytes());
+        d[160..168].copy_from_slice(&self.expiry_slot.to_le_bytes());
+        d[168..216].copy_from_slice(&self.req_port_digest48);
+        d[216] = self.bump;
+        Some(())
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::LEN || src[..8] != POWERCALL_ASYNC_DISC {
+            return None;
+        }
+        let mut req_port_digest48 = [0u8; 48];
+        req_port_digest48.copy_from_slice(&src[168..216]);
+        Some(Self {
+            vault: rd32(src, 8),
+            soon_id: rd64(src, 40),
+            caller: rd32(src, 48),
+            target_cell_or_class: rd32(src, 80),
+            callback_recipient: rd32(src, 112),
+            attached_lamports: rd64(src, 144),
+            min_return_lamports: rd64(src, 152),
+            expiry_slot: rd64(src, 160),
+            req_port_digest48,
+            bump: src[216],
+        })
+    }
+}
+
+/// `POWERCALL_SEND_ASYNC` (`105`) body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowercallSendAsyncArgs {
+    pub soon_id: u64,
+    pub target_cell_or_class: [u8; 32],
+    pub method_tag: [u8; 32],
+    pub payload_hash: [u8; 32],
+    pub attached_lamports: u64,
+    pub min_return_lamports: u64,
+    pub expiry_slot: u64,
+    pub callback_recipient: [u8; 32],
+}
+
+impl PowercallSendAsyncArgs {
+    pub const BODY_LEN: usize = 8 + 32 + 32 + 32 + 8 + 8 + 8 + 32;
+
+    pub fn encode(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut o = [0u8; 1 + Self::BODY_LEN];
+        o[0] = ix::POWERCALL_SEND_ASYNC;
+        o[1..9].copy_from_slice(&self.soon_id.to_le_bytes());
+        o[9..41].copy_from_slice(&self.target_cell_or_class);
+        o[41..73].copy_from_slice(&self.method_tag);
+        o[73..105].copy_from_slice(&self.payload_hash);
+        o[105..113].copy_from_slice(&self.attached_lamports.to_le_bytes());
+        o[113..121].copy_from_slice(&self.min_return_lamports.to_le_bytes());
+        o[121..129].copy_from_slice(&self.expiry_slot.to_le_bytes());
+        o[129..161].copy_from_slice(&self.callback_recipient);
+        o
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        Some(Self {
+            soon_id: rd64(body, 0),
+            target_cell_or_class: rd32(body, 8),
+            method_tag: rd32(body, 40),
+            payload_hash: rd32(body, 72),
+            attached_lamports: rd64(body, 104),
+            min_return_lamports: rd64(body, 112),
+            expiry_slot: rd64(body, 120),
+            callback_recipient: rd32(body, 128),
+        })
+    }
+
+    pub fn request_port_digest48(&self, vault: &[u8; 32], caller: &[u8; 32]) -> Result<[u8; 48], SpineError> {
+        if self.soon_id == 0
+            || is_zero(&self.target_cell_or_class)
+            || is_zero(&self.method_tag)
+            || is_zero(&self.callback_recipient)
+        {
+            return Err(SpineError::ZeroSentinel);
+        }
+        let lo = keccak_cat(&[
+            PC_REQ_LO_DOMAIN,
+            vault,
+            &self.soon_id.to_le_bytes(),
+            caller,
+            &self.target_cell_or_class,
+            &self.method_tag,
+            &self.payload_hash,
+            &self.attached_lamports.to_le_bytes(),
+            &self.min_return_lamports.to_le_bytes(),
+            &self.expiry_slot.to_le_bytes(),
+            &self.callback_recipient,
+        ]);
+        let hi_full = keccak_cat(&[PC_REQ_HI_DOMAIN, &lo, &self.soon_id.to_le_bytes()]);
+        let mut out = [0u8; 48];
+        out[..32].copy_from_slice(&lo);
+        out[32..48].copy_from_slice(&hi_full[..16]);
+        Ok(out)
+    }
+}
+
+/// `FULFILL_POWERCALL` (`106`) body: Zoe-offer-safe async callback fulfillment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FulfillPowercallArgs {
+    pub soon_id: u64,
+    pub return_lamports: u64,
+    pub response_port_digest48: [u8; 48],
+    pub vk_digest: [u8; 32],
+    pub vk_index: u8,
+    pub vk_path: [[u8; 32]; ADMITTED_VK_DEPTH],
+}
+
+impl FulfillPowercallArgs {
+    pub const BODY_LEN: usize = 8 + 8 + 48 + 32 + 1 + 32 * ADMITTED_VK_DEPTH;
+
+    pub fn encode(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut o = [0u8; 1 + Self::BODY_LEN];
+        o[0] = ix::FULFILL_POWERCALL;
+        o[1..9].copy_from_slice(&self.soon_id.to_le_bytes());
+        o[9..17].copy_from_slice(&self.return_lamports.to_le_bytes());
+        o[17..65].copy_from_slice(&self.response_port_digest48);
+        o[65..97].copy_from_slice(&self.vk_digest);
+        o[97] = self.vk_index;
+        let mut at = 98;
+        for sib in &self.vk_path {
+            o[at..at + 32].copy_from_slice(sib);
+            at += 32;
+        }
+        o
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        let mut response_port_digest48 = [0u8; 48];
+        response_port_digest48.copy_from_slice(&body[16..64]);
+        let mut vk_path = [[0u8; 32]; ADMITTED_VK_DEPTH];
+        let mut at = 97;
+        for sib in vk_path.iter_mut() {
+            *sib = rd32(body, at);
+            at += 32;
+        }
+        Some(Self {
+            soon_id: rd64(body, 0),
+            return_lamports: rd64(body, 8),
+            response_port_digest48,
+            vk_digest: rd32(body, 64),
+            vk_index: body[96],
+            vk_path,
+        })
+    }
+
+    pub fn statements_root(&self, vault: &[u8; 32], req_port_digest48: &[u8; 48]) -> Result<[u8; 32], SpineError> {
+        if self.soon_id == 0
+            || is_zero(&self.vk_digest)
+            || self.response_port_digest48.iter().all(|&b| b == 0)
+        {
+            return Err(SpineError::ZeroSentinel);
+        }
+        Ok(keccak_cat(&[
+            PC_FULFILL_DOMAIN,
+            vault,
+            &self.soon_id.to_le_bytes(),
+            req_port_digest48,
+            &self.response_port_digest48,
+            &self.return_lamports.to_le_bytes(),
+        ]))
+    }
+}
+
+/// `EXECUTE_ANCHORCALL` (`108`) body: canonical 4-verb Lair -> Solana Anchorcall downcall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecuteAnchorcallSolArgs {
+    pub state_root: [u8; 32],
+    pub era: u64,
+    pub eternal_gap_root: [u8; 32],
+    pub mortal_wheel_root: [u8; 32],
+    pub nullifier: [u8; 32],
+    pub nullifier_expiry_era: u64,
+    pub emit_commit: [u8; 32],
+    pub da_payload_root: [u8; 32],
+    pub ptlc_signal_digest: [u8; 32],
+    pub lamports_out: u64,
+    pub vk_kernel: [u8; 32],
+    pub vk_index: u8,
+    pub vk_path: [[u8; 32]; ADMITTED_VK_DEPTH],
+}
+
+impl ExecuteAnchorcallSolArgs {
+    pub const BODY_LEN: usize = 32 * 8 + 8 * 3 + 1 + 32 * ADMITTED_VK_DEPTH;
+
+    pub fn encode(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut o = [0u8; 1 + Self::BODY_LEN];
+        o[0] = ix::EXECUTE_ANCHORCALL;
+        let mut at = 1;
+        for f in [
+            &self.state_root,
+            &self.eternal_gap_root,
+            &self.mortal_wheel_root,
+            &self.nullifier,
+            &self.emit_commit,
+            &self.da_payload_root,
+            &self.ptlc_signal_digest,
+            &self.vk_kernel,
+        ] {
+            o[at..at + 32].copy_from_slice(f);
+            at += 32;
+        }
+        o[at..at + 8].copy_from_slice(&self.era.to_le_bytes());
+        o[at + 8..at + 16].copy_from_slice(&self.nullifier_expiry_era.to_le_bytes());
+        o[at + 16..at + 24].copy_from_slice(&self.lamports_out.to_le_bytes());
+        at += 24;
+        o[at] = self.vk_index;
+        at += 1;
+        for sib in &self.vk_path {
+            o[at..at + 32].copy_from_slice(sib);
+            at += 32;
+        }
+        o
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        let mut at = 256;
+        let era = rd64(body, at);
+        let nullifier_expiry_era = rd64(body, at + 8);
+        let lamports_out = rd64(body, at + 16);
+        at += 24;
+        let vk_index = body[at];
+        at += 1;
+        let mut vk_path = [[0u8; 32]; ADMITTED_VK_DEPTH];
+        for sib in vk_path.iter_mut() {
+            *sib = rd32(body, at);
+            at += 32;
+        }
+        Some(Self {
+            state_root: rd32(body, 0),
+            eternal_gap_root: rd32(body, 32),
+            mortal_wheel_root: rd32(body, 64),
+            nullifier: rd32(body, 96),
+            emit_commit: rd32(body, 128),
+            da_payload_root: rd32(body, 160),
+            ptlc_signal_digest: rd32(body, 192),
+            vk_kernel: rd32(body, 224),
+            era,
+            nullifier_expiry_era,
+            lamports_out,
+            vk_index,
+            vk_path,
+        })
+    }
+
+    pub fn statements_root(&self, vault: &[u8; 32], recipient: &[u8; 32]) -> Result<[u8; 32], SpineError> {
+        if is_zero(&self.state_root) || is_zero(&self.nullifier) || is_zero(&self.vk_kernel) {
+            return Err(SpineError::ZeroSentinel);
+        }
+        if self.nullifier_expiry_era != 0 && self.nullifier_expiry_era < self.era {
+            return Err(SpineError::Window);
+        }
+        Ok(keccak_cat(&[
+            ANCHORCALL_SOL_DOMAIN,
+            vault,
+            &self.vk_kernel,
+            &self.state_root,
+            &self.era.to_le_bytes(),
+            &self.eternal_gap_root,
+            &self.mortal_wheel_root,
+            &self.nullifier,
+            &self.nullifier_expiry_era.to_le_bytes(),
+            &self.emit_commit,
+            &self.da_payload_root,
+            &self.ptlc_signal_digest,
+            recipient,
+            &self.lamports_out.to_le_bytes(),
+        ]))
     }
 }
 
@@ -2758,10 +3414,14 @@ mod tests {
         SparseQuadPoolTree::new(POOL_QUAD_DEPTH).unwrap()
     }
 
+    fn seal_nf_for(v: &ZkSpineVault) -> [u8; 32] {
+        deterministic_seal_nullifier(&v.finalized_tip_root, v.finalized_height + 1)
+    }
+
     fn block() -> (SpineBlock, ZkSpineVault) {
         let v = ZkSpineVault::genesis(rules(), 1).unwrap();
         let mut nft = SpineNftTree::new();
-        let b = SpineBlock::build(&VAULT, &v, &objects(), &[0x99; 32], &mut nft, &mut pool()).unwrap();
+        let b = SpineBlock::build(&VAULT, &v, &objects(), &seal_nf_for(&v), &mut nft, &mut pool()).unwrap();
         (b, v)
     }
 
@@ -2906,7 +3566,7 @@ mod tests {
         let v = ZkSpineVault::genesis(rules_on(outbox_rail::PREFIX_SPINE_SLBC), 1).unwrap();
         let mut tree = SpineOutboxTree::new();
         assert_eq!(tree.root32(), v.finalized_outbox_root);
-        let b = SpineBlock::build(&VAULT, &v, &objects(), &[0x99; 32], &mut SpineNftTree::new(), &mut tree).unwrap();
+        let b = SpineBlock::build(&VAULT, &v, &objects(), &seal_nf_for(&v), &mut SpineNftTree::new(), &mut tree).unwrap();
         for i in 0..SPINE_LANES {
             assert_eq!(
                 verify_outbox_append_step(&VAULT, &v.rules, &b.fields, &v.finalized_outbox_state(), i as u8, &b.outbox_append_evidence(i)),
@@ -2931,7 +3591,7 @@ mod tests {
             post_agent_state: [0x99; 32],
             payout: Some(OutboxPayout { recipient: thief, amount_lamports: 900_000_000_000, payout_nonce: [1; 32] }),
         }];
-        let b = SpineBlock::build(&VAULT, &v, &fake, &[0x98; 32], &mut SpineNftTree::new(), &mut pool()).unwrap();
+        let b = SpineBlock::build(&VAULT, &v, &fake, &seal_nf_for(&v), &mut SpineNftTree::new(), &mut pool()).unwrap();
         // Internally consistent: faults 1, 2 and 4 all answer...
         assert_eq!(verify_header_fold(&b.fields, &b.header_fold_evidence()), Ok(()));
         // ...but the lane's key is not admitted, so fault 3 has no answer, whatever path is given.
@@ -2948,7 +3608,7 @@ mod tests {
         // Under an admitted key, the receipt must be for the lane's own statement: the same proof
         // does not carry another vault's, agent's, payout's or agent step's statement.
         let honest = SpineObject { vk_digest: [0xA0; 32], ..fake[0] };
-        let b = SpineBlock::build(&VAULT, &v, &[honest], &[0x98; 32], &mut SpineNftTree::new(), &mut pool()).unwrap();
+        let b = SpineBlock::build(&VAULT, &v, &[honest], &seal_nf_for(&v), &mut SpineNftTree::new(), &mut pool()).unwrap();
         let (_, stmt) = object_lane_obligation(&VAULT, &v.rules, &b.fields, 0, &b.object_answer(0, &admitted())).unwrap().unwrap();
         let lane = b.lanes[0];
         let other_agent = SpineVaultRules { agent_instance_id: 10, ..v.rules };
@@ -3042,7 +3702,7 @@ mod tests {
 
         // Step 1 re-inserting step 0's nullifier: no live gap holds it.
         let dup = [SpineObject { nullifier: [0x44; 32], ..objects()[0] }, SpineObject { nullifier: [0x44; 32], payout: pay(9, 1), ..objects()[1] }];
-        assert!(SpineBlock::build(&VAULT, &v, &dup, &[0x99; 32], &mut SpineNftTree::new(), &mut pool()).is_none());
+        assert!(SpineBlock::build(&VAULT, &v, &dup, &seal_nf_for(&v), &mut SpineNftTree::new(), &mut pool()).is_none());
         let mut t = SpineNftTree::new();
         t.insert(&[0x44; 32]).unwrap();
         assert!(t.contains(&[0x44; 32]));
@@ -3073,7 +3733,7 @@ mod tests {
         assert!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 2, &fake).is_err());
         // A filler may not carry a payout either when built.
         let filler_pays = [SpineObject { payout: pay(0, 5), ..SpineObject::default() }];
-        assert!(SpineBlock::build(&VAULT, &v, &filler_pays, &[0x99; 32], &mut SpineNftTree::new(), &mut pool()).is_none());
+        assert!(SpineBlock::build(&VAULT, &v, &filler_pays, &seal_nf_for(&v), &mut SpineNftTree::new(), &mut pool()).is_none());
         // An opening of another lane.
         assert!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 1, &b.object_answer(0, &admitted())).is_err());
     }
@@ -3095,7 +3755,7 @@ mod tests {
             v.admit_tip(&SpineTipFields { agent_state_root: b.fields.prev_agent_state_root, ..b.fields }, total),
             Err(SpineError::InvalidTip)
         );
-        let fillers = SpineBlock::build(&VAULT, &v, &[SpineObject::default()], &[0x56; 32], &mut SpineNftTree::new(), &mut pool()).unwrap();
+        let fillers = SpineBlock::build(&VAULT, &v, &[SpineObject::default()], &[0u8; 32], &mut SpineNftTree::new(), &mut pool()).unwrap();
         assert_eq!(verify_header_fold(&fillers.fields, &fillers.header_fold_evidence()), Ok(()));
         assert_eq!(v.admit_tip(&fillers.fields, 0), Err(SpineError::InvalidTip));
         let cap = outbox_capacity(outbox_rail::POOL_QUAD).unwrap();
@@ -3140,7 +3800,7 @@ mod tests {
         let v0 = ZkSpineVault::genesis(rules(), 1).unwrap();
         let mut nft = SpineNftTree::new();
         let mut tree = pool();
-        let b1 = SpineBlock::build(&VAULT, &v0, &objects(), &[0x99; 32], &mut nft, &mut tree).unwrap();
+        let b1 = SpineBlock::build(&VAULT, &v0, &objects(), &seal_nf_for(&v0), &mut nft, &mut tree).unwrap();
         let mut v1 = v0;
         let tip = SpineTipAssertion {
             vault: VAULT, seq: 1, asserter: [2; 32], height: 1, fields: b1.fields, asserted_slot: 0,
@@ -3149,7 +3809,7 @@ mod tests {
         v1.pending_tip_seq = 1;
         v1.finalize(&tip).unwrap();
         let more = [SpineObject { vk_digest: [0xA1; 32], nullifier: [0x90; 32], post_agent_state: [0x91; 32], payout: pay(7, 77) }];
-        let b2 = SpineBlock::build(&VAULT, &v1, &more, &[0x92; 32], &mut nft, &mut tree).unwrap();
+        let b2 = SpineBlock::build(&VAULT, &v1, &more, &seal_nf_for(&v1), &mut nft, &mut tree).unwrap();
         assert_eq!(b2.fields.outbox_count, 5);
         assert_eq!(b2.fields.prev_agent_state_root, [0x74; 32]);
         for i in [0usize, 1, 63] {
@@ -3160,13 +3820,13 @@ mod tests {
         }
         // Block 2 built on a fresh (rewritten) outbox instead of block 1's: refused at build, and
         // its step 0 does not start from the finalized outbox state.
-        assert!(SpineBlock::build(&VAULT, &v1, &more, &[0x92; 32], &mut SpineNftTree::new(), &mut pool()).is_none());
+        assert!(SpineBlock::build(&VAULT, &v1, &more, &seal_nf_for(&v1), &mut SpineNftTree::new(), &mut pool()).is_none());
         let mut fresh_v = v1;
         fresh_v.finalized_outbox_root = v0.finalized_outbox_root;
         fresh_v.finalized_outbox_count = 0;
         fresh_v.finalized_nft_root = nft.state();
         let mut nft2 = nft.clone();
-        let rewritten = SpineBlock::build(&VAULT, &fresh_v, &[SpineObject { nullifier: [0x93; 32], ..more[0] }], &[0x94; 32], &mut nft2, &mut pool()).unwrap();
+        let rewritten = SpineBlock::build(&VAULT, &fresh_v, &[SpineObject { nullifier: [0x93; 32], ..more[0] }], &[0u8; 32], &mut nft2, &mut pool()).unwrap();
         assert!(verify_outbox_append_step(&VAULT, &v1.rules, &rewritten.fields, &v1.finalized_outbox_state(), 0, &rewritten.outbox_append_evidence(0)).is_err());
     }
 
@@ -3327,7 +3987,30 @@ mod tests {
         assert!(!is_zero(&keyed.nullifier) && keyed.filler_ok());
         // The builder refuses to make such a block, and fault 1 catches a hand-made one.
         let squatting = [SpineObject { nullifier: [0x42; 32], ..SpineObject::default() }];
-        assert!(SpineBlock::build(&VAULT, &v, &squatting, &[0x99; 32], &mut SpineNftTree::new(), &mut pool()).is_none());
+        assert!(SpineBlock::build(&VAULT, &v, &squatting, &seal_nf_for(&v), &mut SpineNftTree::new(), &mut pool()).is_none());
+        // H4: Arbitrary unproved `seal_nullifier` squatting is refused by BOTH SpineBlock::build
+        // AND SpineLane::seal_ok / verify_header_fold!
+        let victim_nf = [0x99; 32];
+        assert!(
+            SpineBlock::build(&VAULT, &v, &objects(), &victim_nf, &mut SpineNftTree::new(), &mut pool()).is_none(),
+            "arbitrary victim seal_nullifier must be refused at build time"
+        );
+        let mut squat_seal_lanes = b.lanes;
+        squat_seal_lanes[SPINE_SEAL_LANE].nullifier = victim_nf;
+        assert!(!squat_seal_lanes[SPINE_SEAL_LANE].seal_ok(&b.fields));
+        let squat_leaves: [[u8; 32]; SPINE_LANES] =
+            core::array::from_fn(|i| squat_seal_lanes[i].leaf(i as u8));
+        let (src, slvk) = lane_commitments(&b.fields.prev_tip_root, &squat_leaves);
+        let mut sf = SpineTipFields { receipts_commitment: src, lane_vk_commitment: slvk, ..b.fields };
+        sf.tip_root = spine_tip_root(&sf);
+        let mut sev = Vec::new();
+        for l in &squat_seal_lanes {
+            sev.extend_from_slice(&l.to_bytes());
+        }
+        assert!(
+            verify_header_fold(&sf, &sev).is_err(),
+            "fault 1 header fold must reject arbitrary squatting seal_nullifier"
+        );
         let mut lanes = b.lanes;
         lanes[2].nullifier = [0x42; 32];
         let leaves: [[u8; 32]; SPINE_LANES] = core::array::from_fn(|i| lanes[i].leaf(i as u8));
@@ -3421,9 +4104,14 @@ mod tests {
             agent_state_root: [0xEE; 32],
             payouts_total: 500,
             outbox_count: 1,
+            source_domain_id: 1,
         };
         // Nomad confirmAt[0x00..00] regression: tip_root == 0 MUST be rejected with ZeroSentinel!
         assert_eq!(vault.finalize_verified(&fields, 10_000), Err(SpineError::ZeroSentinel));
+        // H3: Paying tip with source_domain_id == 0 MUST be rejected with DomainCapExceeded!
+        let mut dom0 = SpineTipFields { source_domain_id: 0, ..fields };
+        dom0.tip_root = spine_tip_root(&dom0);
+        assert_eq!(vault.admit_tip(&dom0, 10_000), Err(SpineError::DomainCapExceeded));
 
         // Valid non-zero tip settles immediately with 0 challenge window!
         fields.tip_root = spine_tip_root(&fields);
@@ -3450,8 +4138,8 @@ mod tests {
         assert_eq!(vault.pending_tip_seq, 0);
         assert!(vault.knows_outbox_root(&fields.outbox_root));
 
-        // SettleSpineTipVerifiedArgs encode/decode + PikkuFoldAccum statement binding roundtrip
-        let args = SettleSpineTipVerifiedArgs {
+        // C3: Standalone raw PikkuFoldAccum MUST be rejected by `expected_statements_root`!
+        let paired_args = SettleSpineTipVerifiedArgs {
             fields,
             validity_vk_digest: [0x99; 32],
             vk_index: 0,
@@ -3463,14 +4151,146 @@ mod tests {
             pkf_b_acc_after: 18 * 64,
             pkf_cm_acc_digest: [0x22; 32],
             pkf_u_acc_digest: [0x33; 32],
+            tip_validity_vk_digest: [0x88; 32],
+            tip_vk_index: 1,
+            tip_vk_path: [[0x44; 32]; ADMITTED_VK_DEPTH],
         };
-        let enc_args = args.encode();
+        let enc_args = paired_args.encode();
         assert_eq!(enc_args[0], OP_SETTLE_SPINE_TIP_VERIFIED);
-        assert_eq!(SettleSpineTipVerifiedArgs::decode(&enc_args[1..]), Some(args));
-        let stmts = args.expected_statements_root(&VAULT, &rules.spine_id).unwrap();
-        assert_ne!(stmts, [0u8; 32]);
-        let mut zero_vk = args;
+        assert_eq!(SettleSpineTipVerifiedArgs::decode(&enc_args[1..]), Some(paired_args));
+        assert_eq!(
+            paired_args.expected_statements_root(&VAULT, &rules.spine_id),
+            Err(SpineError::InvalidResponse),
+            "standalone unconstrained PikkuFoldAccum must never settle SpineTipFields"
+        );
+        // Paired PikkuFoldAccum + distinct whole-tip VerifiedTipCircuit VK derives BOTH statements!
+        let (pkf_stmt, tip_stmt) = paired_args
+            .expected_paired_statements_roots(&VAULT, &rules.spine_id)
+            .unwrap();
+        assert_ne!(pkf_stmt, [0u8; 32]);
+        assert_ne!(tip_stmt, [0u8; 32]);
+        assert_ne!(pkf_stmt, tip_stmt);
+        // Substituting the PKA VK as the tip-validity VK MUST be rejected!
+        let same_vk = SettleSpineTipVerifiedArgs {
+            tip_validity_vk_digest: paired_args.validity_vk_digest,
+            ..paired_args
+        };
+        assert_eq!(
+            same_vk.expected_paired_statements_roots(&VAULT, &rules.spine_id),
+            Err(SpineError::InvalidResponse)
+        );
+        // DirectValidity standalone settlement derives tip statement cleanly & rejects zero VK!
+        let direct_args = SettleSpineTipVerifiedArgs {
+            fields,
+            validity_vk_digest: [0x88; 32],
+            vk_index: 1,
+            vk_path: [[0x44; 32]; ADMITTED_VK_DEPTH],
+            source_domain_id: 1,
+            receipt_mode: ValidityReceiptMode::DirectValidity,
+            min_tier: 2,
+            pkf_epoch_after: 0,
+            pkf_b_acc_after: 0,
+            pkf_cm_acc_digest: [0u8; 32],
+            pkf_u_acc_digest: [0u8; 32],
+            tip_validity_vk_digest: [0u8; 32],
+            tip_vk_index: 0,
+            tip_vk_path: [[0u8; 32]; ADMITTED_VK_DEPTH],
+        };
+        assert_eq!(
+            direct_args.expected_statements_root(&VAULT, &rules.spine_id).unwrap(),
+            tip_stmt
+        );
+        let mut zero_vk = direct_args;
         zero_vk.validity_vk_digest = [0u8; 32];
         assert_eq!(zero_vk.expected_statements_root(&VAULT, &rules.spine_id), Err(SpineError::ZeroSentinel));
+    }
+
+    #[test]
+    fn anchorcall_and_powercall_solana_wire_codecs_round_trip_and_reject_zero_sentinels() {
+        let consume = PowercallConsumePortArgs {
+            class_or_book_id: [0x11; 32],
+            expected_public_ctx_hash: [0x22; 32],
+            port_digest48: [0x33; 48],
+            vk_index: 2,
+            vk_path: [[0x44; 32]; ADMITTED_VK_DEPTH],
+        };
+        let enc_c = consume.encode();
+        assert_eq!(enc_c[0], OP_POWERCALL_CONSUME_PORT);
+        assert_eq!(PowercallConsumePortArgs::decode(&enc_c[1..]), Some(consume));
+        assert!(consume.port_key(&VAULT).is_ok());
+        assert_eq!(
+            PowercallConsumePortArgs { port_digest48: [0; 48], ..consume }.port_key(&VAULT),
+            Err(SpineError::ZeroSentinel)
+        );
+
+        let send = PowercallSendAsyncArgs {
+            soon_id: 7,
+            target_cell_or_class: [0x55; 32],
+            method_tag: [0x66; 32],
+            payload_hash: [0x77; 32],
+            attached_lamports: 100_000,
+            min_return_lamports: 250_000,
+            expiry_slot: 9_000,
+            callback_recipient: [0x88; 32],
+        };
+        let enc_s = send.encode();
+        assert_eq!(enc_s[0], OP_POWERCALL_SEND_ASYNC);
+        assert_eq!(PowercallSendAsyncArgs::decode(&enc_s[1..]), Some(send));
+        let req_port = send.request_port_digest48(&VAULT, &[0x99; 32]).unwrap();
+        assert!(req_port.iter().any(|&b| b != 0));
+
+        let esc = PowercallAsyncEscrow {
+            vault: VAULT,
+            soon_id: 7,
+            caller: [0x99; 32],
+            target_cell_or_class: [0x55; 32],
+            callback_recipient: [0x88; 32],
+            attached_lamports: 100_000,
+            min_return_lamports: 250_000,
+            expiry_slot: 9_000,
+            req_port_digest48: req_port,
+            bump: 250,
+        };
+        let mut esc_buf = [0u8; PowercallAsyncEscrow::LEN];
+        esc.pack(&mut esc_buf).unwrap();
+        assert_eq!(PowercallAsyncEscrow::unpack(&esc_buf), Some(esc));
+
+        let ful = FulfillPowercallArgs {
+            soon_id: 7,
+            return_lamports: 250_000,
+            response_port_digest48: [0xAA; 48],
+            vk_digest: [0xBB; 32],
+            vk_index: 1,
+            vk_path: [[0xCC; 32]; ADMITTED_VK_DEPTH],
+        };
+        let enc_f = ful.encode();
+        assert_eq!(enc_f[0], OP_FULFILL_POWERCALL);
+        assert_eq!(FulfillPowercallArgs::decode(&enc_f[1..]), Some(ful));
+        assert!(ful.statements_root(&VAULT, &req_port).is_ok());
+
+        let anc = ExecuteAnchorcallSolArgs {
+            state_root: [0xD1; 32],
+            era: 10,
+            eternal_gap_root: [0xD2; 32],
+            mortal_wheel_root: [0xD3; 32],
+            nullifier: [0xD4; 32],
+            nullifier_expiry_era: 16,
+            emit_commit: [0xD5; 32],
+            da_payload_root: [0xD6; 32],
+            ptlc_signal_digest: [0xD7; 32],
+            lamports_out: 50_000,
+            vk_kernel: [0xD8; 32],
+            vk_index: 0,
+            vk_path: [[0xD9; 32]; ADMITTED_VK_DEPTH],
+        };
+        let enc_a = anc.encode();
+        assert_eq!(enc_a[0], OP_EXECUTE_ANCHORCALL);
+        assert_eq!(ExecuteAnchorcallSolArgs::decode(&enc_a[1..]), Some(anc));
+        assert!(anc.statements_root(&VAULT, &[0xEE; 32]).is_ok());
+        // Expired mortal nullifier rejected!
+        assert_eq!(
+            ExecuteAnchorcallSolArgs { nullifier_expiry_era: 9, ..anc }.statements_root(&VAULT, &[0xEE; 32]),
+            Err(SpineError::Window)
+        );
     }
 }

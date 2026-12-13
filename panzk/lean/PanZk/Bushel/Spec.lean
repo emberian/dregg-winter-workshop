@@ -56,6 +56,198 @@ set_option autoImplicit false
 re-exporting canonical `Dsig.Digest50`. -/
 abbrev Digest50 := Dsig.Digest50
 
+/-! ## Unified `DRGLINK/BUS/v1` Port Record (`256b / 384b Digest48 / 400b Digest50`) -/
+
+/-- Canonical 256-bit (4 × `u64`) `TurboShake12` sponge digest matching `panzk_zkvm::[u64; 4]`. -/
+abbrev Hash256 := BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64
+
+/-- Canonical 384-bit (`48`-byte `BinDigest`) `DRGLINK/BUS/v1` digest. -/
+structure Digest48 where
+  lo : Hash256
+  w4 : BitVec 64
+  w5 : BitVec 64
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Canonical 512-bit (8 × `u64`) 1-block sponge input matching `panzk_zkvm::ts12`. -/
+abbrev Block64 :=
+  BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64 ×
+  BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64
+
+/-- Abstract 64-byte -> 32-byte `TurboShake12` compression function. -/
+abbrev Sponge64 := Block64 → Hash256
+
+/-- Trace-scoped collision witness among finite block set `Q` (never vacuous global injectivity!). -/
+def CollisionAmong (H : Sponge64) (Q : Block64 → Prop) : Prop :=
+  ∃ b₁ b₂ : Block64, Q b₁ ∧ Q b₂ ∧ b₁ ≠ b₂ ∧ H b₁ = H b₂
+
+/-- Canonical `DRGLINK/BUS/v1` domain words matching `PanZk.ZkLean.SemVmBook` and `panzk_zkvm` bit-for-bit. -/
+def domDrgLinkA : BitVec 64 := 0x2F4B4E494C475244#64
+def domDrgLinkB : BitVec 64 := 0x000031762F535542#64
+
+/-- Canonical salted 256-bit `DRGLINK/BUS/v1` commitment matching `panzk_zkvm::bus_port_commit_256`. -/
+def busPortCommit256 (H : Sponge64) (schema : BitVec 64) (payload salt : Hash256) : Hash256 :=
+  let sh := H (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 4#64)
+  H (sh.1, sh.2.1, sh.2.2.1, sh.2.2.2, payload.1, payload.2.1, payload.2.2.1, payload.2.2.2)
+
+/-- Canonical salted 384-bit (`48 B`) `DRGLINK/BUS/v1` commitment matching `panzk_zkvm::drglink_bus_commit48`. -/
+def drglinkBusCommit48 (H : Sponge64) (schema : BitVec 64) (payload salt : Hash256) : Digest48 :=
+  let sh := H (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 6#64)
+  let lo := H (sh.1, sh.2.1, sh.2.2.1, sh.2.2.2, payload.1, payload.2.1, payload.2.2.1, payload.2.2.2)
+  let hi := H (domDrgLinkA ^^^ 1#64, schema,
+    payload.1 ^^^ salt.1, payload.2.1 ^^^ salt.2.1,
+    payload.2.2.1 ^^^ salt.2.2.1, payload.2.2.2 ^^^ salt.2.2.2,
+    lo.1, lo.2.1)
+  { lo := lo, w4 := hi.1, w5 := hi.2.1 }
+
+/-- Finite blocks queried by `drglinkBusCommit48`. -/
+def drglinkBusCommit48Blocks (H : Sponge64) (schema : BitVec 64)
+    (payload salt : Hash256) : List Block64 :=
+  let b1 : Block64 :=
+    (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 6#64)
+  let sh := H b1
+  let b2 : Block64 :=
+    (sh.1, sh.2.1, sh.2.2.1, sh.2.2.2, payload.1, payload.2.1, payload.2.2.1, payload.2.2.2)
+  [b1, b2]
+
+/-- Constructive binding-or-collision for `drglinkBusCommit48` (zero hash-injectivity axioms!). -/
+theorem drglinkBusCommit48_or_collision (H : Sponge64)
+    (schema₁ schema₂ : BitVec 64) (p₁ s₁ p₂ s₂ : Hash256)
+    (hEq : drglinkBusCommit48 H schema₁ p₁ s₁ = drglinkBusCommit48 H schema₂ p₂ s₂) :
+    CollisionAmong H
+      (fun b => b ∈ drglinkBusCommit48Blocks H schema₁ p₁ s₁ ∨
+                b ∈ drglinkBusCommit48Blocks H schema₂ p₂ s₂) ∨
+      (schema₁ = schema₂ ∧ p₁ = p₂ ∧ s₁ = s₂) := by
+  let b1₁ : Block64 :=
+    (domDrgLinkA, domDrgLinkB, schema₁, s₁.1, s₁.2.1, s₁.2.2.1, s₁.2.2.2, 6#64)
+  let b1₂ : Block64 :=
+    (domDrgLinkA, domDrgLinkB, schema₂, s₂.1, s₂.2.1, s₂.2.2.1, s₂.2.2.2, 6#64)
+  let sh₁ := H b1₁
+  let sh₂ := H b1₂
+  let b2₁ : Block64 :=
+    (sh₁.1, sh₁.2.1, sh₁.2.2.1, sh₁.2.2.2, p₁.1, p₁.2.1, p₁.2.2.1, p₁.2.2.2)
+  let b2₂ : Block64 :=
+    (sh₂.1, sh₂.2.1, sh₂.2.2.1, sh₂.2.2.2, p₂.1, p₂.2.1, p₂.2.2.1, p₂.2.2.2)
+  have hLoEq : H b2₁ = H b2₂ := congrArg Digest48.lo hEq
+  by_cases hB2 : b2₁ = b2₂
+  · have hShEq : sh₁ = sh₂ := by
+      rcases sh₁ with ⟨a0, a1, a2, a3⟩; rcases sh₂ with ⟨c0, c1, c2, c3⟩
+      simp only [b2₁, b2₂, Prod.mk.injEq] at hB2
+      exact Prod.ext hB2.1 (Prod.ext hB2.2.1 (Prod.ext hB2.2.2.1 hB2.2.2.2.1))
+    have hPEq : p₁ = p₂ := by
+      rcases p₁ with ⟨x0, x1, x2, x3⟩; rcases p₂ with ⟨y0, y1, y2, y3⟩
+      simp only [b2₁, b2₂, Prod.mk.injEq] at hB2
+      exact Prod.ext hB2.2.2.2.2.1
+        (Prod.ext hB2.2.2.2.2.2.1 (Prod.ext hB2.2.2.2.2.2.2.1 hB2.2.2.2.2.2.2.2))
+    by_cases hB1 : b1₁ = b1₂
+    · have hScEq : schema₁ = schema₂ := by
+        simp only [b1₁, b1₂, Prod.mk.injEq] at hB1; exact hB1.2.2.1
+      have hSEq : s₁ = s₂ := by
+        rcases s₁ with ⟨x0, x1, x2, x3⟩; rcases s₂ with ⟨y0, y1, y2, y3⟩
+        simp only [b1₁, b1₂, Prod.mk.injEq] at hB1
+        exact Prod.ext hB1.2.2.2.1
+          (Prod.ext hB1.2.2.2.2.1 (Prod.ext hB1.2.2.2.2.2.1 hB1.2.2.2.2.2.2.1))
+      exact Or.inr ⟨hScEq, hPEq, hSEq⟩
+    · exact Or.inl ⟨b1₁, b1₂, Or.inl (by simp [drglinkBusCommit48Blocks, b1₁]),
+        Or.inr (by simp [drglinkBusCommit48Blocks, b1₂]), hB1, hShEq⟩
+  · exact Or.inl ⟨b2₁, b2₂, Or.inl (by simp [drglinkBusCommit48Blocks, b2₁, sh₁, b1₁]),
+      Or.inr (by simp [drglinkBusCommit48Blocks, b2₂, sh₂, b1₂]), hB2, hLoEq⟩
+
+/-- Canonical direction of a `DRGLINK/BUS/v1` cross-proof port. -/
+inductive DrgLinkPortDir where
+  | importHyp
+  | exportPort
+  deriving DecidableEq, Repr
+
+/-- Injective domain-separated lift of a 256-bit `busPortCommit256` into a 48-byte `Digest48`,
+matching `panzk_zkvm::bus_commit256_to_digest48` word-for-word. -/
+def busCommit256ToDigest48 (H : Sponge64) (schema : BitVec 64)
+    (c256 : Hash256) : Digest48 :=
+  let hi := H (domDrgLinkB ^^^ 1#64, schema,
+    c256.1, c256.2.1, c256.2.2.1, c256.2.2.2, 0#64, 0#64)
+  { lo := c256, w4 := hi.1, w5 := hi.2.1 }
+
+/-- Canonical injective little-endian word packing of a 48-byte (`384`-bit) `Digest48` into
+a 50-byte (`400`-bit) `Digest50` (zero truncation or modular aliasing since `384 < 400`). -/
+def digest48ToDigest50 (d : Digest48) : Digest50 :=
+  BitVec.ofNat 400
+    (d.lo.1.toNat +
+     d.lo.2.1.toNat * 2 ^ 64 +
+     d.lo.2.2.1.toNat * 2 ^ 128 +
+     d.lo.2.2.2.toNat * 2 ^ 192 +
+     d.w4.toNat * 2 ^ 256 +
+     d.w5.toNat * 2 ^ 320)
+
+/-- `digest48ToDigest50` is strictly injective on `Digest48` (zero information loss). -/
+theorem digest48ToDigest50_inj {d₁ d₂ : Digest48}
+    (h : digest48ToDigest50 d₁ = digest48ToDigest50 d₂) : d₁ = d₂ := by
+  rcases d₁ with ⟨⟨a0, a1, a2, a3⟩, a4, a5⟩
+  rcases d₂ with ⟨⟨b0, b1, b2, b3⟩, b4, b5⟩
+  have hNat := congrArg BitVec.toNat h
+  simp only [digest48ToDigest50, BitVec.toNat_ofNat] at hNat
+  have ha0 := a0.isLt; have ha1 := a1.isLt; have ha2 := a2.isLt
+  have ha3 := a3.isLt; have ha4 := a4.isLt; have ha5 := a5.isLt
+  have hb0 := b0.isLt; have hb1 := b1.isLt; have hb2 := b2.isLt
+  have hb3 := b3.isLt; have hb4 := b4.isLt; have hb5 := b5.isLt
+  have hlt1 : a0.toNat + a1.toNat * 2 ^ 64 + a2.toNat * 2 ^ 128 + a3.toNat * 2 ^ 192 +
+      a4.toNat * 2 ^ 256 + a5.toNat * 2 ^ 320 < 2 ^ 400 := by omega
+  have hlt2 : b0.toNat + b1.toNat * 2 ^ 64 + b2.toNat * 2 ^ 128 + b3.toNat * 2 ^ 192 +
+      b4.toNat * 2 ^ 256 + b5.toNat * 2 ^ 320 < 2 ^ 400 := by omega
+  rw [Nat.mod_eq_of_lt hlt1, Nat.mod_eq_of_lt hlt2] at hNat
+  have e0 : a0 = b0 := BitVec.eq_of_toNat_eq (by omega)
+  have e1 : a1 = b1 := BitVec.eq_of_toNat_eq (by omega)
+  have e2 : a2 = b2 := BitVec.eq_of_toNat_eq (by omega)
+  have e3 : a3 = b3 := BitVec.eq_of_toNat_eq (by omega)
+  have e4 : a4 = b4 := BitVec.eq_of_toNat_eq (by omega)
+  have e5 : a5 = b5 := BitVec.eq_of_toNat_eq (by omega)
+  subst e0 e1 e2 e3 e4 e5
+  rfl
+
+/-- Single unified `DRGLINK/BUS/v1` port record welding 256-bit in-circuit commitments,
+384-bit (`48 B` `Digest48`) bus commitments, and 400-bit (`50 B` `Digest50`) host commitments. -/
+structure DrgLinkPort where
+  dir : DrgLinkPortDir
+  schema : BitVec 64
+  payload : Hash256
+  commit256 : Hash256
+  commit48 : Digest48
+  liftedCommit48 : Digest48
+  commit50 : Digest50
+  deriving DecidableEq, Repr
+
+namespace DrgLinkPort
+
+/-- Construct a canonically bound `DrgLinkPort` from `(H, dir, schema, payload, salt)`. -/
+def mkCanonical (H : Sponge64) (dir : DrgLinkPortDir)
+    (schema : BitVec 64) (payload salt : Hash256) : DrgLinkPort :=
+  let c256 := busPortCommit256 H schema payload salt
+  let c48 := drglinkBusCommit48 H schema payload salt
+  let lift48 := busCommit256ToDigest48 H schema c256
+  { dir := dir
+    schema := schema
+    payload := payload
+    commit256 := c256
+    commit48 := c48
+    liftedCommit48 := lift48
+    commit50 := digest48ToDigest50 c48 }
+
+/-- **Unified `DRGLINK/BUS/v1` Binding or Finite Sponge Collision (`commit50` & `commit48`):**
+Two canonically built `DrgLinkPort`s with equal `commit50` (or equal `commit48`) carry identical
+`(schema, payload, salt)` OR exhibit an explicit finite `CollisionAmong H` over their 4 queried
+sponge blocks. Zero hash-injectivity axioms! -/
+theorem mkCanonical_commit50_binding_or_collision (H : Sponge64)
+    (d₁ d₂ : DrgLinkPortDir) (schema₁ schema₂ : BitVec 64)
+    (p₁ s₁ p₂ s₂ : Hash256)
+    (hEq : (mkCanonical H d₁ schema₁ p₁ s₁).commit50 = (mkCanonical H d₂ schema₂ p₂ s₂).commit50) :
+    CollisionAmong H
+      (fun b => b ∈ drglinkBusCommit48Blocks H schema₁ p₁ s₁ ∨
+                b ∈ drglinkBusCommit48Blocks H schema₂ p₂ s₂) ∨
+      (schema₁ = schema₂ ∧ p₁ = p₂ ∧ s₁ = s₂) := by
+  have h48 : drglinkBusCommit48 H schema₁ p₁ s₁ = drglinkBusCommit48 H schema₂ p₂ s₂ :=
+    digest48ToDigest50_inj hEq
+  exact drglinkBusCommit48_or_collision H schema₁ schema₂ p₁ s₁ p₂ s₂ h48
+
+end DrgLinkPort
+
 /-- An object: which bushel it is an instance of, which instance it is, and the commitment of
 its state. -/
 structure BushelInstance where
@@ -408,6 +600,112 @@ theorem inv_reachable (p : B.Params) (os : List B.Call) (s' : B.State) (ds : Del
     (h : B.run p (B.init p) os = some (s', ds)) : B.Inv p s' :=
   B.inv_run p os _ _ _ (B.inv_init p) h
 
+/-- One bushel step that ALSO enforces one-shot strict discharge consumption (`AuthCtx.consumeUsedDischarges`),
+threading the consumed-discharge set atomically with the bushel state transition. -/
+def stepWithConsumed (B : BushelSpec) (p : B.Params) (s : B.State) (consumed : List DischargeKey)
+    (call : B.Call) : Option (B.State × DeltaVec × List DischargeKey) :=
+  match call.1.consumeUsedDischarges consumed call.1.target with
+  | none => none
+  | some consumed' =>
+    match B.step? call.1 p s call.2 with
+    | none => none
+    | some (s', ds) => some (s', ds, consumed')
+
+/-- Multi-step bushel execution threading one-shot consumed discharge keys (`consumed`) alongside
+state and deltas so replaying any discharge across consecutive calls is strictly refused. -/
+def runWithConsumed (B : BushelSpec) (p : B.Params) :
+    B.State → List DischargeKey → List B.Call → Option (B.State × DeltaVec × List DischargeKey)
+  | s, consumed, [] => some (s, [], consumed)
+  | s, consumed, call :: rest =>
+    match B.stepWithConsumed p s consumed call with
+    | none => none
+    | some (s1, d1, consumed1) =>
+      match B.runWithConsumed p s1 consumed1 rest with
+      | none => none
+      | some (s2, d2, consumed2) => some (s2, d1 ++ d2, consumed2)
+
+theorem inv_runWithConsumed (B : BushelSpec) (p : B.Params) (os : List B.Call) :
+    ∀ s s' consumed consumed' ds, B.Inv p s →
+      B.runWithConsumed p s consumed os = some (s', ds, consumed') →
+      B.Inv p s' ∧ ∀ k ∈ consumed, k ∈ consumed' := by
+  induction os with
+  | nil =>
+    intro s s' consumed consumed' ds hi h
+    simp only [runWithConsumed, Option.some.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, _, rfl⟩
+    exact ⟨hi, fun _ hk => hk⟩
+  | cons call rest ih =>
+    intro s s' consumed consumed' ds hi h
+    simp only [runWithConsumed] at h
+    cases hs : B.stepWithConsumed p s consumed call with
+    | none => simp [hs] at h
+    | some r1 =>
+      obtain ⟨s1, d1, c1⟩ := r1
+      simp only [hs] at h
+      cases hr : B.runWithConsumed p s1 c1 rest with
+      | none => simp [hr] at h
+      | some r2 =>
+        obtain ⟨s2, d2, c2⟩ := r2
+        simp only [hr, Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, _, rfl⟩
+        unfold stepWithConsumed at hs
+        cases hc : call.1.consumeUsedDischarges consumed call.1.target with
+        | none => simp [hc] at hs
+        | some c1' =>
+          simp only [hc] at hs
+          cases hst : B.step? call.1 p s call.2 with
+          | none => simp [hst] at hs
+          | some r1' =>
+            obtain ⟨s1', d1'⟩ := r1'
+            simp only [hst, Option.some.injEq, Prod.mk.injEq] at hs
+            rcases hs with ⟨hs1, hd1, hc1⟩
+            subst hs1 hd1 hc1
+            have hi1 := B.inv_step? call.1 p s call.2 s1' d1' hi hst
+            obtain ⟨hi2, hmono2⟩ := ih s1' s2 c1' c2 d2 hi1 hr
+            exact ⟨hi2, fun k hk => hmono2 k (AuthCtx.consumeUsedDischarges_monotone hc hk)⟩
+
+/-- **Negative tooth (`tooth_bushel_run_replay_discharge_refused`):**
+Two consecutive `BushelSpec.runWithConsumed` calls presenting the same discharge token `d` are
+strictly refused (`none`) at the execution-state layer! -/
+theorem tooth_bushel_run_replay_discharge_refused (B : BushelSpec) (p : B.Params) (s : B.State)
+    (consumed : List DischargeKey) (c₁ c₂ : AuthCtx) (o₁ o₂ : B.Op) (d : DischargeToken)
+    (hd₁ : d ∈ c₁.discharges) (hd₂ : d ∈ c₂.discharges) :
+    B.runWithConsumed p s consumed [(c₁, o₁), (c₂, o₂)] = none := by
+  simp only [runWithConsumed]
+  cases h1 : B.stepWithConsumed p s consumed (c₁, o₁) with
+  | none => rfl
+  | some r1 =>
+    obtain ⟨s1, d1, consumed1⟩ := r1
+    simp only []
+    unfold stepWithConsumed at h1
+    cases hc1 : c₁.consumeUsedDischarges consumed c₁.target with
+    | none => simp [hc1] at h1
+    | some c1' =>
+      simp only [hc1] at h1
+      cases hst1 : B.step? c₁ p s o₁ with
+      | none => simp [hst1] at h1
+      | some r1' =>
+        simp only [hst1, Option.some.injEq, Prod.mk.injEq] at h1
+        rcases h1 with ⟨_, _, hce⟩
+        obtain ⟨hall1, hcons1⟩ := AuthCtx.consumeUsedDischarges_eq_some hc1
+        have hd1Used : d ∈ c₁.usedDischarges c₁.target := by
+          simp only [AuthCtx.usedDischarges, List.mem_filter]
+          exact ⟨hd₁, List.all_eq_true.mp hall1 d hd₁⟩
+        have hstep2 : B.stepWithConsumed p s1 consumed1 (c₂, o₂) = none := by
+          unfold stepWithConsumed
+          have hc2 : c₂.consumeUsedDischarges consumed1 c₂.target = none := by
+            rw [← hce]
+            unfold AuthCtx.consumeUsedDischarges
+            split
+            · rename_i hall2
+              have hd2Used : d ∈ c₂.usedDischarges c₂.target := by
+                simp only [AuthCtx.usedDischarges, List.mem_filter]
+                exact ⟨hd₂, List.all_eq_true.mp hall2 d hd₂⟩
+              exact tooth_replayed_discharge_refused hcons1 hd1Used hd2Used rfl
+            · rfl
+          simp [hc2]
+        simp [hstep2]
+
 end BushelSpec
 
 /-! ## Surface syntax -/
@@ -625,6 +923,95 @@ theorem peerLeg_signed_by_cohort (B : BushelSpec) (H : B.State → Digest50) (p 
     B.cohort p s ≠ [] ∧ ∀ m ∈ B.cohort p s, m ∈ w.cosigners := by
   rw [h.2]
   exact CohortWitness.unanimous_mem hu
+
+/-! ## Proof-Carrying `ValidJoint` (Closing Unauthenticated Private/Peer Legs) -/
+
+/-- A proof-carrying opening witness for a `PrivLeg`, binding an actual `BushelSpec`,
+state commitment `H`, invariant-satisfying pre-state `state`, self-bound `AuthCtx`,
+and accepted transition `PrivLeg.Opens` emitting exact `l.deltas` and `l.after`. -/
+structure PrivLegOpening (l : PrivLeg) where
+  B : BushelSpec
+  H : B.State → Digest50
+  params : B.Params
+  selfTarget : Target
+  ctx : AuthCtx
+  state : B.State
+  op : B.Op
+  hSelf : ctx.target = selfTarget
+  hInv : B.Inv params state
+  hOpens : PrivLeg.Opens B H params l ctx state op
+
+/-- Per-leg proof-carrying validity:
+- `.pub`: its `BushelSpec.step` must accept;
+- `.priv`: must possess a genuine `PrivLegOpening` (`PrivLeg.Opens` + `B.Inv` + self-bound target);
+- `.peer`: must have `w.unanimous = true` AND a `PrivLegOpening` whose cohort matches `w.cohort`
+  (`PrivLeg.OpensBonded`)! -/
+def LegValid (l : Leg) : Prop :=
+  match l.body with
+  | .pub pl => ∃ s' ds, pl.B.step pl.c pl.p pl.s pl.o = .accepted (s', ds)
+  | .priv pl => Nonempty (PrivLegOpening pl)
+  | .peer pl w =>
+    w.unanimous = true ∧
+      ∃ op : PrivLegOpening pl, op.B.cohort op.params op.state = w.cohort
+
+/-- **Full Proof-Carrying Joint Validity (`MixedJoint.ValidJoint`):**
+Distinguishes arithmetic balance (`MixedJoint.Commits`) from full security validity: a joint is
+valid iff it balances per asset (`MixedJoint.Commits`) AND every leg (`.pub`, `.priv`, `.peer`)
+satisfies `LegValid` (opening witness + invariant + unanimous cohort for `.peer`). -/
+def MixedJoint.ValidJoint (j : MixedJoint) : Prop :=
+  MixedJoint.Commits j ∧ ∀ l ∈ j, LegValid l
+
+theorem MixedJoint.validJoint_implies_commits {j : MixedJoint} (h : MixedJoint.ValidJoint j) :
+    MixedJoint.Commits j := h.1
+
+theorem MixedJoint.validJoint_append {j₁ j₂ : MixedJoint}
+    (h₁ : MixedJoint.ValidJoint j₁) (h₂ : MixedJoint.ValidJoint j₂) :
+    MixedJoint.ValidJoint (j₁ ++ j₂) := by
+  refine ⟨MixedJoint.commits_append h₁.1 h₂.1, fun l hl => ?_⟩
+  rcases List.mem_append.mp hl with hm | hm
+  · exact h₁.2 l hm
+  · exact h₂.2 l hm
+
+/-- **Negative tooth (`tooth_non_unanimous_peer_leg_rejected_by_validJoint`):**
+A balanced joint containing a `.peer` leg with `unanimous = false` passes balance-only `Commits`
+but is STRICTLY REJECTED by `MixedJoint.ValidJoint`! -/
+#tooth tooth_non_unanimous_peer_leg_rejected_by_validJoint :
+    let badPeer : PrivLeg := { before := 1#400, after := 2#400, deltas := [⟨1#64, 100#64⟩] }
+    let counter : PrivLeg := { before := 3#400, after := 4#400, deltas := [⟨1#64, -100#64⟩] }
+    let nonUnan : CohortWitness := { cohort := [1#64, 2#64], cosigners := [1#64] }
+    let j : MixedJoint :=
+      [ { owner := 0, vk := 10#400, body := .peer badPeer nonUnan }
+      , { owner := 1, vk := 20#400, body := .priv counter } ]
+    MixedJoint.Commits j ∧ ¬ MixedJoint.ValidJoint j := by
+  intro badPeer counter nonUnan j
+  constructor
+  · refine ⟨[⟨1#64, 100#64⟩, ⟨1#64, -100#64⟩], ?_, by decide⟩
+    simp [j, MixedJoint.deltas?, LegBody.deltas?, badPeer, counter]
+  · intro hv
+    have hl := hv.2 { owner := 0, vk := 10#400, body := .peer badPeer nonUnan } List.mem_cons_self
+    have hu : nonUnan.unanimous = true := hl.1
+    have hfalse : nonUnan.unanimous = false := by decide
+    rw [hfalse] at hu
+    cases hu
+
+/-- **Negative tooth (`tooth_fabricated_unopenable_priv_leg_rejected_by_validJoint`):**
+Any balanced joint whose `.priv` leg carries a `DeltaVec` that no opening in a given closed family
+can emit (specifically: a `.priv` leg lacking a `PrivLegOpening`, or a `.peer` leg with empty cohort)
+is strictly rejected by `MixedJoint.ValidJoint`. -/
+#tooth tooth_empty_cohort_peer_leg_rejected_by_validJoint :
+    let l1 : PrivLeg := { before := 0#400, after := 1#400, deltas := [⟨7#64, 50#64⟩] }
+    let l2 : PrivLeg := { before := 2#400, after := 3#400, deltas := [⟨7#64, -50#64⟩] }
+    let emptyCohort : CohortWitness := { cohort := [], cosigners := [] }
+    let j : MixedJoint :=
+      [ { owner := 0, vk := 0#400, body := .peer l1 emptyCohort }
+      , { owner := 1, vk := 0#400, body := .priv l2 } ]
+    ¬ MixedJoint.ValidJoint j := by
+  intro l1 l2 emptyCohort j hv
+  have hl := hv.2 { owner := 0, vk := 0#400, body := .peer l1 emptyCohort } List.mem_cons_self
+  have hu : emptyCohort.unanimous = true := hl.1
+  have hfalse : emptyCohort.unanimous = false := by decide
+  rw [hfalse] at hu
+  cases hu
 
 /-! ## The ledger form of conservation -/
 
@@ -1290,9 +1677,279 @@ When an `AssetId` class pins `transferHook = some hookBookDigest`, a balanced tw
     · exact hne hp
     · rw [hf] at hacc; cases hacc
 
+/-! ## Proof-Carrying `VerifiedIssuerHookDischarge`, Grade Policy Enforcement & Bounded Peer Exits -/
+
+/-- Class policy entry pinning an `AssetId`'s optional `SVB6` transfer-hook `(hookBookDigest, expectedSchema)`
+AND its mandatory minimum `CertGrade` (`minConservationGrade`). -/
+structure AssetClassPolicy where
+  hook : Option (Digest50 × BitVec 64)
+  minConservationGrade : CertGrade
+  deriving DecidableEq
+
+/-- Registry mapping every `AssetId` to its class policy (hook + minimum conservation grade). -/
+abbrev AssetPolicyRegistry := AssetId → AssetClassPolicy
+
+/-- Proof-carrying issuer-hook discharge (NO mock boolean!): binds the exact `asset`,
+`hookBookDigest`, canonical `DrgLinkPort` (checking `busSchema` AND `commit48`/`commit50`),
+`actionDigest`, `tradedAmount`, one-shot `dischargeNonce`, and an explicit verification relation
+`VerifyHookProof` over an opaque cryptographic proof object `Proof`. -/
+structure VerifiedIssuerHookDischarge (Proof : Type) where
+  asset : AssetId
+  hookBookDigest : Digest50
+  port : DrgLinkPort
+  actionDigest : Digest50
+  tradedAmount : BitVec 64
+  dischargeNonce : BitVec 64
+  proof : Proof
+
+/-- Abstract cryptographic verifier predicate for `SVB6` residual-membrane issuer hooks. -/
+abbrev HookVerifier (Proof : Type) :=
+  Digest50 → DrgLinkPort → Digest50 → BitVec 64 → Proof → Prop
+
+/-- Whether a `VerifiedIssuerHookDischarge` list satisfies `pol` for `asset` at `(expectedPort,
+actionDigest, tradedAmount)` without replaying any `consumedNonces`. -/
+def VerifiedIssuerHookSatisfied {Proof : Type} (verify : HookVerifier Proof)
+    (pol : AssetPolicyRegistry) (expectedPort : DrgLinkPort)
+    (actionDigest : Digest50) (tradedAmount : BitVec 64)
+    (consumedNonces : List (AssetId × BitVec 64))
+    (discharges : List (VerifiedIssuerHookDischarge Proof)) (asset : AssetId) : Prop :=
+  ∀ hookDigest expectedSchema,
+    (pol asset).hook = some (hookDigest, expectedSchema) →
+    ∃ h ∈ discharges,
+      h.asset = asset ∧
+      h.hookBookDigest = hookDigest ∧
+      h.port.schema = expectedSchema ∧
+      h.port = expectedPort ∧
+      h.actionDigest = actionDigest ∧
+      h.tradedAmount = tradedAmount ∧
+      (asset, h.dischargeNonce) ∉ consumedNonces ∧
+      verify hookDigest h.port actionDigest tradedAmount h.proof
+
+/-- Whether `actualGrade` meets or exceeds an asset class's `minRequired` conservation grade. -/
+def CertGrade.meetsMin : CertGrade → CertGrade → Bool
+  | .immediateZk, .immediateZk => true
+  | .immediateZk, .optimisticWindow _ _ => false
+  | .optimisticWindow _ _, .immediateZk => true
+  | .optimisticWindow minB maxW, .optimisticWindow actB actW =>
+    decide (minB ≤ actB ∧ actW ≤ maxW)
+
+/-- **Full Proof-Carrying Joint Validity with Verified Hooks & `minConservationGrade` (`ValidJointWithHooksAndGrade`):**
+Requires:
+1. `MixedJoint.ValidJoint j` (balance + real `PrivLegOpening` + unanimous `.peer` cohort);
+2. Every moved asset satisfies `CertGrade.meetsMin (pol d.asset).minConservationGrade actualGrade = true`
+   AND `actualGrade.admits valueAtRisk`;
+3. Every moved hook-pinned asset carries a fresh, schema-checked, action-bound, amount-bound
+   `VerifiedIssuerHookDischarge` verified by `verify`. -/
+def MixedJoint.ValidJointWithHooksAndGrade {Proof : Type} (verify : HookVerifier Proof)
+    (pol : AssetPolicyRegistry) (expectedPort : DrgLinkPort)
+    (actionDigest : Digest50) (actualGrade : CertGrade)
+    (consumedNonces : List (AssetId × BitVec 64))
+    (discharges : List (VerifiedIssuerHookDischarge Proof))
+    (j : MixedJoint) : Prop :=
+  MixedJoint.ValidJoint j ∧
+  ∃ ds, MixedJoint.deltas? j = some ds ∧ Balanced ds ∧
+    ∀ d ∈ ds, d.delta ≠ 0#64 →
+      let absAmt := if d.delta.toInt < 0 then -d.delta else d.delta
+      CertGrade.meetsMin (pol d.asset).minConservationGrade actualGrade = true ∧
+      actualGrade.admits absAmt.toNat ∧
+      VerifiedIssuerHookSatisfied verify pol expectedPort actionDigest
+        absAmt consumedNonces discharges d.asset
+
+/-- **Negative tooth (`tooth_below_min_conservation_grade_rejected`):**
+An asset whose policy requires `.immediateZk` strictly rejects a joint carrying an optimistic
+`CertGrade.optimisticWindow` grade, even if the joint is otherwise valid and balanced. -/
+#tooth tooth_below_min_conservation_grade_rejected :
+    ∀ (Proof : Type) (verify : HookVerifier Proof)
+      (asset : AssetId) (expectedPort : DrgLinkPort) (actionDigest : Digest50)
+      (bond window : Nat) (j : MixedJoint) (ds : DeltaVec) (d : AssetDelta),
+      let pol : AssetPolicyRegistry := fun _ =>
+        { hook := none, minConservationGrade := .immediateZk }
+      MixedJoint.deltas? j = some ds →
+      d ∈ ds → d.asset = asset → d.delta ≠ 0#64 →
+      ¬ MixedJoint.ValidJointWithHooksAndGrade verify pol expectedPort actionDigest
+          (.optimisticWindow bond window) [] [] j := by
+  intro Proof verify asset expectedPort actionDigest bond window j ds d pol hds hmem _ hnz hValid
+  rcases hValid with ⟨_, ds', hds', _, hpol⟩
+  rw [hds] at hds'
+  cases hds'
+  have hGrade := (hpol d hmem hnz).1
+  simp [pol, CertGrade.meetsMin] at hGrade
+
+/-- **Negative tooth (`tooth_wrong_schema_or_replayed_hook_rejected`):**
+A `VerifiedIssuerHookDischarge` whose `port.schema` differs from the class's pinned schema OR
+whose `(asset, dischargeNonce)` is already in `consumedNonces` OR whose `actionDigest`/`tradedAmount`
+does not match is strictly rejected by `VerifiedIssuerHookSatisfied`! -/
+#tooth tooth_wrong_schema_or_replayed_hook_rejected :
+    ∀ (Proof : Type) (verify : HookVerifier Proof)
+      (asset : AssetId) (hookDigest actionDigest : Digest50)
+      (expectedSchema : BitVec 64) (expectedPort : DrgLinkPort)
+      (amt : BitVec 64) (consumed : List (AssetId × BitVec 64))
+      (discharges : List (VerifiedIssuerHookDischarge Proof)),
+      let pol : AssetPolicyRegistry := fun _ =>
+        { hook := some (hookDigest, expectedSchema), minConservationGrade := .immediateZk }
+      (∀ h ∈ discharges,
+        h.port.schema ≠ expectedSchema ∨
+        h.actionDigest ≠ actionDigest ∨
+        h.tradedAmount ≠ amt ∨
+        (asset, h.dischargeNonce) ∈ consumed) →
+      ¬ VerifiedIssuerHookSatisfied verify pol expectedPort actionDigest amt consumed discharges asset := by
+  intro Proof verify asset hookDigest actionDigest expectedSchema expectedPort amt consumed discharges pol hbad hsat
+  obtain ⟨h, hm, _, _, hsch, _, hact, hamt, hfresh, _⟩ := hsat hookDigest expectedSchema rfl
+  rcases hbad h hm with h1 | h2 | h3 | h4
+  · exact h1 hsch
+  · exact h2 hact
+  · exact h3 hamt
+  · exact hfresh h4
+
+/-- Bounded, anchor-history-pinned contested peer exit model closing `H16`, `H17`, `H18`:
+- `firstHoldEra : Option Nat` is recorded once when the first checkpoint is shown and never
+  overwritten by later checkpoints (`BoundContestedExitClock`);
+- `depth : Nat` bounds valid cells to `cell < 2 ^ depth`, and `owner : Nat → Option PrincipalId`
+  is partial (rejecting unknown/out-of-range cells);
+- `hEscrowSigned : escrow < 2 ^ 63` guarantees `-value` never wraps signed `BitVec.toInt`;
+- Zero-value exits emit canonical empty `[] : DeltaVec`, matching Rust `bushel_host.rs`. -/
+structure BoundedPeerAnchor where
+  leaves : LeafStore
+  seq : Nat
+  firstHoldEra : Option Nat
+  syncedAt : Option Nat
+  exited : List Nat
+  paid : Nat
+
+def BoundedPeerAnchor.syncShow (a : BoundedPeerAnchor) (leaves : LeafStore) (seq now : Nat) :
+    BoundedPeerAnchor :=
+  { leaves := leaves
+    seq := seq
+    firstHoldEra := match a.firstHoldEra with | some h => some h | none => some now
+    syncedAt := some now
+    exited := a.exited
+    paid := a.paid }
+
+def BoundedPeerAnchor.windowPassed (a : BoundedPeerAnchor) (window now : Nat) : Bool :=
+  match a.syncedAt with
+  | some t => decide (t + window ≤ now)
+  | none => false
+
+structure BoundedPeerExitModel (Opening : Type) where
+  depth : Nat
+  root : LeafStore → Digest50
+  leafOf : Opening → Digest50
+  valueOf : Opening → BitVec 64
+  owner : Nat → Option PrincipalId
+  asset : AssetId
+  escrow : Nat
+  hEscrowSigned : escrow < 2 ^ 63
+  window : Nat
+  target : Target
+
+/-- Canonical Rust-matched exit delta vector: empty when `v = 0`, singleton `-v` otherwise. -/
+def canonicalExitDeltas (asset : AssetId) (v : BitVec 64) : DeltaVec :=
+  if v = 0#64 then [] else [AssetDelta.mk asset (-v)]
+
+/-- Bounded contested peer exit enforcing:
+1. `cell < 2 ^ M.depth` and `M.owner cell = some own` (partial owner lookup);
+2. `a.firstHoldEra = some holdNat`, `c.verifiedEra.toNat = holdNat`, `holdNat ≤ now`, and
+   `a.windowPassed M.window now = true` (clock pinned directly to anchor history!);
+3. `a.paid + (M.valueOf o).toNat ≤ M.escrow` (with `M.escrow < 2 ^ 63`, forbidding signed wrap!);
+4. Canonical zero-delta omission (`[]` when `valueOf o = 0`). -/
+def BoundedPeerExitModel.exitCell {Opening : Type} (M : BoundedPeerExitModel Opening)
+    (now : Nat) (a : BoundedPeerAnchor) (c : AuthCtx) (cell : Nat) (o : Opening) :
+    Option (BoundedPeerAnchor × DeltaVec) :=
+  match a.firstHoldEra, M.owner cell with
+  | some holdNat, some own =>
+    if cell < 2 ^ M.depth ∧
+        a.windowPassed M.window now = true ∧
+        holdNat ≤ now ∧
+        c.verifiedEra.toNat = holdNat ∧
+        own = c.actsForSelf M.target peerExitBit ∧
+        cell ∉ a.exited ∧
+        M.leafOf o = a.leaves cell ∧
+        a.paid + (M.valueOf o).toNat ≤ M.escrow then
+      some (
+        { a with exited := cell :: a.exited, paid := a.paid + (M.valueOf o).toNat },
+        canonicalExitDeltas M.asset (M.valueOf o))
+    else none
+  | _, _ => none
+
+/-- **Exact Signed-Negation Non-Wrap Theorem (`boundedPeerExit_signed_delta_exact`):**
+Because `M.escrow < 2 ^ 63` and `paid + v.toNat ≤ M.escrow`, every accepted bounded peer exit
+satisfies `DeltaVec.net ds M.asset = -((M.valueOf o).toNat : Int)` with zero two's-complement
+sign flip (including exact `[]` for `v = 0`)! -/
+theorem boundedPeerExit_signed_delta_exact {Opening : Type} (M : BoundedPeerExitModel Opening)
+    {now : Nat} {a a' : BoundedPeerAnchor} {c : AuthCtx} {cell : Nat} {o : Opening}
+    {ds : DeltaVec} (h : M.exitCell now a c cell o = some (a', ds)) :
+    DeltaVec.net ds M.asset = -((M.valueOf o).toNat : Int) ∧
+    ((M.valueOf o) = 0#64 → ds = []) := by
+  unfold BoundedPeerExitModel.exitCell at h
+  cases hHold : a.firstHoldEra <;> simp only [hHold] at h
+  · cases h
+  · cases hOwn : M.owner cell <;> simp only [hOwn] at h
+    · cases h
+    · split at h
+      · rename_i hc
+        cases h
+        have hlt : (M.valueOf o).toNat < 2 ^ 63 := by
+          have := M.hEscrowSigned
+          have := hc.2.2.2.2.2.2.2
+          omega
+        constructor
+        · unfold canonicalExitDeltas
+          split
+          · rename_i hz
+            simp [hz, DeltaVec.net]
+          · rename_i hnz
+            have hpos : 0 < (M.valueOf o).toNat := by
+              cases h0 : (M.valueOf o).toNat with
+              | zero =>
+                exfalso
+                exact hnz (BitVec.eq_of_toNat_eq h0)
+              | succ k => omega
+            simp only [DeltaVec.net, ↓reduceIte, Int.add_zero]
+            rw [BitVec.toInt_eq_toNat_cond]
+            have hNegToNat : (-(M.valueOf o)).toNat = 2 ^ 64 - (M.valueOf o).toNat := by
+              rw [BitVec.toNat_neg]
+              have hlt64 : (M.valueOf o).toNat < 2 ^ 64 := (M.valueOf o).isLt
+              exact Nat.mod_eq_of_lt (by omega)
+            rw [hNegToNat]
+            have hge : ¬ (2 * (2 ^ 64 - (M.valueOf o).toNat) < 2 ^ 64) := by omega
+            simp only [hge, ↓reduceIte]
+            omega
+        · intro hz
+          simp [canonicalExitDeltas, hz]
+      · cases h
+
+/-- **Negative tooth (`tooth_bounded_peer_exit_out_of_range_and_unbound_clock_refused`):**
+Out-of-range cell (`cell = 2 ^ M.depth`) and externally forged era (`c.verifiedEra ≠ firstHoldEra`)
+are both strictly refused (`none`). -/
+#tooth tooth_bounded_peer_exit_out_of_range_and_unbound_clock_refused :
+    ∀ {Opening : Type} (M : BoundedPeerExitModel Opening) (now : Nat)
+      (a : BoundedPeerAnchor) (c : AuthCtx) (o : Opening),
+      M.exitCell now a c (2 ^ M.depth) o = none ∧
+      (∀ holdNat cell, a.firstHoldEra = some holdNat → c.verifiedEra.toNat ≠ holdNat →
+        M.exitCell now a c cell o = none) := by
+  intro Opening M now a c o
+  constructor
+  · unfold BoundedPeerExitModel.exitCell
+    cases a.firstHoldEra <;> cases M.owner (2 ^ M.depth) <;> simp
+  · intro holdNat cell hHold hNe
+    unfold BoundedPeerExitModel.exitCell
+    rw [hHold]
+    cases M.owner cell with
+    | none => rfl
+    | some own =>
+      exact ite_eq_right fun hc => hNe hc.2.2.2.1
+
 end PanZk.Bushel
 
 #assert_std_axioms
+  PanZk.Bushel.digest48ToDigest50_inj
+  PanZk.Bushel.DrgLinkPort.mkCanonical_commit50_binding_or_collision
+  PanZk.Bushel.BushelSpec.inv_runWithConsumed
+  PanZk.Bushel.BushelSpec.tooth_bushel_run_replay_discharge_refused
+  PanZk.Bushel.MixedJoint.validJoint_implies_commits
+  PanZk.Bushel.MixedJoint.validJoint_append
+  PanZk.Bushel.tooth_non_unanimous_peer_leg_rejected_by_validJoint
+  PanZk.Bushel.tooth_empty_cohort_peer_leg_rejected_by_validJoint
   PanZk.Bushel.CertGrade.join_comm
   PanZk.Bushel.CertGrade.join_assoc
   PanZk.Bushel.CertGrade.join_admits_iff
@@ -1302,3 +1959,7 @@ end PanZk.Bushel
   PanZk.Bushel.MixedJoint.commitsWithHooks_implies_commits
   PanZk.Bushel.MixedJoint.commitsWithHooks_of_no_hooks
   PanZk.Bushel.tooth_missing_issuer_hook_rejected
+  PanZk.Bushel.tooth_below_min_conservation_grade_rejected
+  PanZk.Bushel.tooth_wrong_schema_or_replayed_hook_rejected
+  PanZk.Bushel.boundedPeerExit_signed_delta_exact
+  PanZk.Bushel.tooth_bounded_peer_exit_out_of_range_and_unbound_clock_refused

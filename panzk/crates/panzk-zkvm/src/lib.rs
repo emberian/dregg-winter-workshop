@@ -8,6 +8,8 @@ use dsig_field::rng::XofRng;
 
 #[cfg(feature = "full")]
 pub mod agent_continuation;
+#[cfg(feature = "full")]
+pub mod anchor_powercall;
 pub mod bundle;
 #[cfg(feature = "cap-fold")]
 pub mod bushel_cap_fold;
@@ -34,6 +36,8 @@ pub mod floor_checker;
 pub mod floor_hol;
 pub mod gigacircuit_ram;
 #[cfg(feature = "full")]
+pub mod lair;
+#[cfg(feature = "full")]
 pub mod layerless_bridge;
 #[cfg(feature = "full")]
 pub mod layerless_spine;
@@ -55,6 +59,8 @@ pub mod sem_vm;
 #[cfg(feature = "full")]
 pub mod settlement_wire;
 pub mod simd_jit;
+#[cfg(feature = "full")]
+pub mod soonvar;
 /// The sorted-gap nullifier tree, stateless delta-ring accumulator, and Varghese hierarchical
 /// clock wheels live in `dsig-sheetpan`, whose block proofs weld them to the receipt chain;
 /// every `panzk_zkvm::{sorted_gap_nft, stateless_gap, clock_wheel}` path resolves through here.

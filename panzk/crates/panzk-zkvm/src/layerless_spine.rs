@@ -63,7 +63,10 @@ use crate::bushel_host::{
     HostOp, InstanceId, PaywordPayout, SignedCall, TAB_VOUCHER_WIRE_BYTES, TabCircuit, TabState,
     tab_image_cells,
 };
-use crate::clock_wheel::{ClockWheelCommit, ClockWheelError, MortalClockWheel};
+use crate::clock_wheel::{
+    CLOCK_WHEEL_SPAN, ClockWheelCommit, ClockWheelError, ClockWheelItem, MortalClockWheel,
+    MortalGapBucket,
+};
 use crate::co_receipt::{
     AssembledCoReceipt, BatchCoReceipt, CoReceiptError, verify_assembled_co_receipt_with_circuits,
     verify_batch_co_receipt_with,
@@ -72,8 +75,8 @@ use crate::spine_sheetpan::{SheetpanCursor, SpineSheetpanCheckpoint, prove_spine
 use crate::sorted_gap_nft::{
     BatchInsertProof, BatchInsertStatement, BatchInsertWitness, Digest50, GapBatchDelta, GapLeaf,
     GapNftError, GapWitness, KEY_MAX, KEY_MIN, SortedGapTree, StatelessGapAccumulator,
-    StatelessGapError, VerifiedNonMembership, cmp_digest50, merkle_root_from_path,
-    nft_state_digest, prove_batch_nullifier_insert, verify_batch_nullifier_insert,
+    StatelessGapError, VerifiedNonMembership, cmp_digest50, nft_state_digest,
+    prove_batch_nullifier_insert, verify_batch_nullifier_insert, verify_batch_witness_stateless,
 };
 
 mod snapshot;
@@ -343,27 +346,53 @@ pub const fn mortal_window_ok(
     }
 }
 
-/// Upper bound on the number of simultaneously live coarse mortal buckets
+/// Checked upper bound on the number of simultaneously live coarse mortal buckets
 /// (`PanZk.Layerless.Spine.active_mortal_buckets_le`): `max_window / bucket_stride + 1`.
-pub const fn max_active_mortal_buckets(max_window: u64, bucket_stride: u64) -> u64 {
+/// Returns `None` if `bucket_stride == 0` or the count would overflow `u64`.
+pub const fn try_max_active_mortal_buckets(max_window: u64, bucket_stride: u64) -> Option<u64> {
     if bucket_stride == 0 {
-        0
+        None
     } else {
-        (max_window / bucket_stride) + 1
+        (max_window / bucket_stride).checked_add(1)
+    }
+}
+
+/// Upper bound on the number of simultaneously live coarse mortal buckets
+/// (`PanZk.Layerless.Spine.active_mortal_buckets_le`): `max_window / bucket_stride + 1`
+/// (saturating at `u64::MAX`; prefer [`try_max_active_mortal_buckets`] on untrusted inputs).
+pub const fn max_active_mortal_buckets(max_window: u64, bucket_stride: u64) -> u64 {
+    match try_max_active_mortal_buckets(max_window, bucket_stride) {
+        Some(n) => n,
+        None if bucket_stride == 0 => 0,
+        None => u64::MAX,
+    }
+}
+
+/// Checked quantization of a desired expiry era upward to the nearest valid coarse bucket boundary
+/// (`exp % bucket_stride == 0`). Returns `None` if `bucket_stride == 0` or the aligned expiry
+/// exceeds `u64::MAX` (never returns an unaligned saturated value).
+pub const fn try_align_mortal_expiry(target_era: u64, bucket_stride: u64) -> Option<u64> {
+    if bucket_stride == 0 {
+        return None;
+    }
+    let rem = target_era % bucket_stride;
+    if rem == 0 {
+        Some(target_era)
+    } else {
+        target_era.checked_add(bucket_stride - rem)
     }
 }
 
 /// Quantize a desired expiry era upward to the nearest valid coarse bucket boundary
-/// (`exp % bucket_stride == 0`).
+/// (`exp % bucket_stride == 0`). Returns `target_era` unchanged only when `bucket_stride == 0`;
+/// prefer [`try_align_mortal_expiry`] to detect `u64::MAX` overflow explicitly.
 pub const fn align_mortal_expiry(target_era: u64, bucket_stride: u64) -> u64 {
     if bucket_stride == 0 {
         return target_era;
     }
-    let rem = target_era % bucket_stride;
-    if rem == 0 {
-        target_era
-    } else {
-        target_era.saturating_add(bucket_stride - rem)
+    match try_align_mortal_expiry(target_era, bucket_stride) {
+        Some(aligned) => aligned,
+        None => target_era - (target_era % bucket_stride),
     }
 }
 
@@ -452,6 +481,11 @@ impl MortalNullifierRing {
         self.buckets.get(&expiry_era).is_some_and(|t| t.contains_nullifier(nf))
     }
 
+    /// Check whether `nf` appears in ANY live mortal bucket.
+    pub fn contains_nullifier_any_live(&self, nf: &Digest50) -> bool {
+        self.buckets.values().any(|t| t.contains_nullifier(nf))
+    }
+
     /// Snapshot the consensus [`MortalRingCommit`] over all currently live buckets.
     pub fn commit(&self) -> MortalRingCommit {
         let buckets = self
@@ -529,6 +563,12 @@ impl StatelessSpineNullifierValidator {
         if bucket_stride == 0 {
             return Err(SpineError::InvalidParams("mortal_bucket_stride must be positive"));
         }
+        if try_max_active_mortal_buckets(max_window, bucket_stride).is_none() {
+            return Err(SpineError::InvalidParams("max_active_mortal_buckets overflow"));
+        }
+        if max_window >= CLOCK_WHEEL_SPAN.saturating_sub(1) {
+            return Err(SpineError::InvalidParams("mortal_window_eras exceeds HierarchicalClockWheel span"));
+        }
         let eternal_gap = StatelessGapAccumulator::new(nft_depth)
             .map_err(|e| SpineError::NftBatchRejected(format!("stateless gap init: {e:?}")))?;
         let mortal_wheel = MortalClockWheel::new(start_era, nft_depth)
@@ -536,9 +576,50 @@ impl StatelessSpineNullifierValidator {
         Ok(Self { eternal_gap, mortal_wheel, max_window, bucket_stride })
     }
 
+    pub(crate) fn from_verified_snapshot(
+        start_era: u64,
+        max_window: u64,
+        bucket_stride: u64,
+        nft_depth: usize,
+        eternal_root: Digest50,
+        eternal_next_free: u64,
+        mortal_buckets: BTreeMap<u64, SortedGapTree>,
+    ) -> Result<Self, SpineError> {
+        let eternal_seq = eternal_next_free.saturating_sub(1);
+        let eternal_gap = StatelessGapAccumulator::from_verified_snapshot(
+            nft_depth,
+            eternal_root,
+            eternal_next_free,
+            eternal_seq,
+        )
+        .map_err(|e| SpineError::NftBatchRejected(format!("stateless gap restore: {e:?}")))?;
+        let mut mortal_wheel = MortalClockWheel::new(start_era, nft_depth)
+            .map_err(|e| SpineError::MortalBucketRejected(format!("mortal clock wheel restore: {e:?}")))?;
+        for (expiry_era, tree) in mortal_buckets {
+            let deadline = expiry_era
+                .checked_add(1)
+                .ok_or_else(|| SpineError::MortalBucketRejected("expiry_era + 1 overflow".into()))?;
+            let seq = tree.next_free_idx().saturating_sub(1);
+            mortal_wheel
+                .restore_bucket(deadline, MortalGapBucket { expiry_era: deadline, tree, seq })
+                .map_err(|e| SpineError::MortalBucketRejected(format!("mortal bucket restore: {e:?}")))?;
+        }
+        Ok(Self { eternal_gap, mortal_wheel, max_window, bucket_stride })
+    }
+
     #[inline]
     pub fn current_era(&self) -> u64 {
         self.mortal_wheel.current_era()
+    }
+
+    #[inline]
+    pub fn max_window(&self) -> u64 {
+        self.max_window
+    }
+
+    #[inline]
+    pub fn bucket_stride(&self) -> u64 {
+        self.bucket_stride
     }
 
     #[inline]
@@ -561,13 +642,83 @@ impl StatelessSpineNullifierValidator {
         self.mortal_wheel.commit()
     }
 
+    /// Look up the live mortal bucket for spine `expiry_era` (stored at wheel deadline `expiry_era + 1`).
+    pub fn bucket_for_expiry(&self, expiry_era: u64) -> Option<&MortalGapBucket> {
+        let deadline = expiry_era.checked_add(1)?;
+        self.mortal_wheel.bucket(deadline)
+    }
+
+    /// Check whether `nf` is already spent in `expiry_era`'s live mortal bucket.
+    pub fn contains_mortal_nullifier(&self, expiry_era: u64, nf: &Digest50) -> bool {
+        self.bucket_for_expiry(expiry_era)
+            .is_some_and(|b| b.contains_nullifier(nf))
+    }
+
+    /// Check whether `nf` is already spent in **any** live mortal bucket across the clock wheel.
+    pub fn contains_mortal_nullifier_any_live(&self, nf: &Digest50) -> bool {
+        self.mortal_wheel.contains_nullifier_any_live(nf)
+    }
+
+    /// Resident leaf bytes for spine `expiry_era`'s mortal bucket (`0` once evicted).
+    pub fn bytes_for_expiry(&self, expiry_era: u64) -> usize {
+        self.bucket_for_expiry(expiry_era)
+            .map_or(0, |b| b.payload_bytes())
+    }
+
+    /// Total expired bytes retained in the clock wheel (always `0`).
+    pub fn expired_bytes(&self) -> usize {
+        self.mortal_wheel.expired_retained_bytes()
+    }
+
+    /// Canonical [`MortalRingCommit`] derived directly from all live [`MortalClockWheel`] buckets,
+    /// sorted strictly by logical spine `expiry_era = bucket.expiry_era - 1`.
+    pub fn mortal_ring_commit(&self) -> MortalRingCommit {
+        let mut buckets: Vec<MortalBucketCommit> = self
+            .mortal_wheel
+            .iter_live_buckets()
+            .filter_map(|b| {
+                let expiry_era = b.expiry_era.checked_sub(1)?;
+                Some(MortalBucketCommit {
+                    expiry_era,
+                    nft_root: b.tree.root(),
+                    nft_next_free: b.tree.next_free_idx(),
+                })
+            })
+            .collect();
+        buckets.sort_by_key(|b| b.expiry_era);
+        MortalRingCommit { buckets }
+    }
+
     /// Verify and apply an eternal run-grouped [`BatchInsertWitness`] 100% statelessly without
-    /// storing any eternal [`SortedGapTree`] leaves in RAM.
+    /// storing any eternal [`SortedGapTree`] leaves in RAM, enforcing cross-namespace disjointness
+    /// against all live mortal buckets.
     pub fn apply_eternal_batch(
         &mut self,
         wit: &BatchInsertWitness,
     ) -> Result<GapBatchDelta, StatelessGapError> {
+        for nf in &wit.statement.nullifiers {
+            if self.mortal_wheel.contains_nullifier_any_live(nf) {
+                return Err(StatelessGapError::GapNft(GapNftError::AlreadySpent));
+            }
+        }
         self.eternal_gap.apply_batch_witness(wit)
+    }
+
+    /// Advance the eternal [`StatelessGapAccumulator`] after an external succinct `SlabProof`
+    /// verification, enforcing cross-namespace disjointness against all live mortal buckets.
+    pub fn apply_eternal_slab_root(
+        &mut self,
+        post_merkle_root: Digest50,
+        post_next_free_idx: u64,
+        sorted_nfs: &[Digest50],
+    ) -> Result<(), StatelessGapError> {
+        for nf in sorted_nfs {
+            if self.mortal_wheel.contains_nullifier_any_live(nf) {
+                return Err(StatelessGapError::GapNft(GapNftError::AlreadySpent));
+            }
+        }
+        self.eternal_gap
+            .apply_verified_root_transition(post_merkle_root, post_next_free_idx, sorted_nfs)
     }
 
     /// Verify eternal non-membership against any snapshot `0 <= j <= 4,096` deltas old.
@@ -576,13 +727,15 @@ impl StatelessSpineNullifierValidator {
         nf: &Digest50,
         wit: &GapWitness,
     ) -> Result<VerifiedNonMembership, StatelessGapError> {
+        if self.mortal_wheel.contains_nullifier_any_live(nf) {
+            return Err(StatelessGapError::GapNft(GapNftError::AlreadySpent));
+        }
         self.eternal_gap.verify_non_membership(nf, wit)
     }
 
     /// Insert sorted mortal nullifiers into the hierarchical clock-wheel bucket for `expiry_era`,
-    /// enforcing `mortal_window_ok` and scheduling eviction at `deadline = expiry_era + 1` so
-    /// `expiry_era == current_era` remains live and evaporates to `0` bytes when era reaches
-    /// `expiry_era + 1`.
+    /// enforcing `mortal_window_ok`, global cross-bucket uniqueness across all live mortal buckets
+    /// and recent eternal deltas, and scheduling eviction at `deadline = expiry_era + 1`.
     pub fn insert_mortal(
         &mut self,
         expiry_era: u64,
@@ -597,6 +750,13 @@ impl StatelessSpineNullifierValidator {
                 max_window: self.max_window,
                 bucket_stride: self.bucket_stride,
             });
+        }
+        for nf in sorted_nfs {
+            if self.mortal_wheel.contains_nullifier_any_live(nf)
+                || self.eternal_gap.contains_in_recent_delta_ring(nf)
+            {
+                return Err(SpineError::NftError(GapNftError::AlreadySpent));
+            }
         }
         let deadline = expiry_era
             .checked_add(1)
@@ -693,6 +853,12 @@ impl SpineParams {
         if self.mortal_bucket_stride == 0 {
             return Err(SpineError::InvalidParams("mortal_bucket_stride must be positive"));
         }
+        if try_max_active_mortal_buckets(self.mortal_window_eras, self.mortal_bucket_stride).is_none() {
+            return Err(SpineError::InvalidParams("mortal bucket count overflows u64"));
+        }
+        if self.mortal_window_eras >= CLOCK_WHEEL_SPAN.saturating_sub(1) {
+            return Err(SpineError::InvalidParams("mortal_window_eras exceeds HierarchicalClockWheel span"));
+        }
         if self.tct_log2_capacity == 0 || self.tct_log2_capacity > MAX_TCT_LOG2_CAPACITY {
             return Err(SpineError::InvalidParams("tct_log2_capacity out of range 1..=48"));
         }
@@ -761,6 +927,100 @@ pub fn enc_nf(nk: &Digest50, rho: &Digest50) -> [u8; 102] {
 /// Derive `nf = TurboShake12("NF" || nk || rho)` (`SpineTransition.nfOf`).
 pub fn nf_of(nk: &Digest50, rho: &Digest50) -> Digest50 {
     let pre = enc_nf(nk, rho);
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&pre, DOMAIN_SPINE_HASH, &mut out);
+    out
+}
+
+/// Protocol-wide domain-separated nullifier accumulator class (`AUDIT_W5_04 #02`).
+///
+/// Cryptographically binds every note/authority nullifier to its single admissible accumulator
+/// namespace (`Eternal` vs `Mortal(aligned_expiry_era)`), making mortal↔mortal, mortal↔eternal,
+/// and post-expiry reclassification double-spends structurally impossible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NullifierClass {
+    /// Permanent bearer note nullifier anchored in [`StatelessGapAccumulator`].
+    Eternal,
+    /// Time-bounded mortal authority nullifier anchored in [`MortalClockWheel`] at `aligned_expiry_era`.
+    Mortal(u64),
+}
+
+impl NullifierClass {
+    #[inline]
+    pub const fn from_expiry(expiry_era: Option<u64>) -> Self {
+        match expiry_era {
+            None => NullifierClass::Eternal,
+            Some(exp) => NullifierClass::Mortal(exp),
+        }
+    }
+
+    #[inline]
+    pub const fn expiry_era(self) -> Option<u64> {
+        match self {
+            NullifierClass::Eternal => None,
+            NullifierClass::Mortal(exp) => Some(exp),
+        }
+    }
+
+    #[inline]
+    pub fn encode_into(self, out: &mut Vec<u8>) {
+        match self {
+            NullifierClass::Eternal => out.push(0),
+            NullifierClass::Mortal(exp) => {
+                out.push(1);
+                out.extend_from_slice(&exp.to_le_bytes());
+            }
+        }
+    }
+}
+
+const TAG_NF_CLASSED: &[u8] = b"NF_CLS_V1";
+const TAG_NF_SCOPED: &[u8] = b"NF_SCOPE_V1";
+
+/// Encode `"NF_CLS_V1" || class_tag || nk || rho` for class-bound nullifier derivation.
+pub fn enc_nf_classed(nk: &Digest50, rho: &Digest50, class: NullifierClass) -> Vec<u8> {
+    let mut out = Vec::with_capacity(TAG_NF_CLASSED.len() + 9 + 2 * DIGEST_BYTES);
+    out.extend_from_slice(TAG_NF_CLASSED);
+    class.encode_into(&mut out);
+    out.extend_from_slice(nk);
+    out.extend_from_slice(rho);
+    out
+}
+
+/// Derive a domain-separated nullifier cryptographically bound to `class`:
+/// `nf = TurboShake12("NF_CLS_V1" || class || nk || rho)`.
+/// A note created under `Mortal(E)` cannot produce a valid nullifier for `Mortal(E')` (`E' != E`)
+/// or `Eternal`, closing post-expiry reclassification permanently.
+pub fn nf_of_classed(nk: &Digest50, rho: &Digest50, class: NullifierClass) -> Digest50 {
+    let pre = enc_nf_classed(nk, rho, class);
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&pre, DOMAIN_SPINE_HASH, &mut out);
+    out
+}
+
+/// Reorg-invariant class-bound output nullifier:
+/// `nf = H("NF_CLS_V1" || class || nk || H("RHO" || nf_in_0 || j))`.
+pub fn output_nf_classed(nk: &Digest50, nf0: &Digest50, j: u8, class: NullifierClass) -> Digest50 {
+    nf_of_classed(nk, &rho_of(nf0, j), class)
+}
+
+/// Verify that `nf` is the exact domain-separated nullifier for `(nk, rho, class)`.
+#[inline]
+pub fn verify_nullifier_class_binding(
+    nk: &Digest50,
+    rho: &Digest50,
+    class: NullifierClass,
+    nf: &Digest50,
+) -> bool {
+    nf_of_classed(nk, rho, class) == *nf
+}
+
+/// Derive the canonical class-scoped nullifier tag `H("NF_SCOPE_V1" || class || raw_nf)`.
+pub fn scoped_nullifier(raw_nf: &Digest50, class: NullifierClass) -> Digest50 {
+    let mut pre = Vec::with_capacity(TAG_NF_SCOPED.len() + 9 + DIGEST_BYTES);
+    pre.extend_from_slice(TAG_NF_SCOPED);
+    class.encode_into(&mut pre);
+    pre.extend_from_slice(raw_nf);
     let mut out = [0u8; DIGEST_BYTES];
     turboshake256(&pre, DOMAIN_SPINE_HASH, &mut out);
     out
@@ -987,10 +1247,15 @@ pub fn cut_eliminate_batch<P>(
     let mut eternal_nfs = Vec::new();
     let mut mortal_nfs: BTreeMap<u64, Vec<Digest50>> = BTreeMap::new();
     let mut surviving_cms = Vec::new();
+    let mut block_seen_nfs: HashSet<Digest50> = HashSet::new();
 
     for (t_idx, turn) in turns.iter().enumerate() {
         for (slot, &nf) in turn.nfs.iter().enumerate() {
             if !cut_ins.contains(&(t_idx, slot)) {
+                // Global block-wide uniqueness across eternal AND all mortal buckets!
+                if !block_seen_nfs.insert(nf) {
+                    return Err(SpineError::NftError(GapNftError::DuplicateNullifier));
+                }
                 match turn.expiry_era {
                     None => eternal_nfs.push(nf),
                     Some(exp) => mortal_nfs.entry(exp).or_default().push(nf),
@@ -1016,34 +1281,191 @@ pub fn cut_eliminate_batch<P>(
 // 3. Era-Pinned Burned `fake_exp` Fee & Exact Signed Telescoping (`SpineTransition.lean §4`)
 // ---------------------------------------------------------------------------------------------
 
-/// Integer Taylor accumulation of `factor * e^(num / den)` with 128-step fuel, matching
-/// `PanZk.Layerless.Spine.fakeExpNat` step for step.
-pub fn fake_exp_nat(factor: u64, num: u64, den: u64) -> u64 {
-    assert!(den > 0, "fake_exp denominator must be positive");
-    let num128 = num as u128;
-    let den128 = den as u128;
-    let mut acc = (factor as u128).saturating_mul(den128);
-    let mut out: u128 = 0;
-    for i in 1u128..=128 {
-        if acc == 0 {
-            break;
-        }
-        out = out.saturating_add(acc);
-        acc = acc.saturating_mul(num128) / den128.saturating_mul(i);
+/// Minimal exact 256-bit unsigned integer (`[lo .. hi]` little-endian 64-bit limbs) used strictly
+/// so `fake_exp_nat` and `fake_exp` match Lean `PanZk.Layerless.Spine.fakeExp` unbounded `Nat`
+/// arithmetic bit-for-bit across the entire `u64 × i64 × u64` domain (including `u64::MAX` with
+/// negative exponents!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct U256([u64; 4]);
+
+impl U256 {
+    const ZERO: Self = Self([0; 4]);
+
+    #[inline]
+    const fn from_u128(v: u128) -> Self {
+        Self([v as u64, (v >> 64) as u64, 0, 0])
     }
-    (out / den128).min(u64::MAX as u128) as u64
+
+    #[inline]
+    const fn is_zero(self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    #[inline]
+    const fn cmp_val(self, other: Self) -> Ordering {
+        let mut i = 4;
+        while i > 0 {
+            i -= 1;
+            if self.0[i] < other.0[i] {
+                return Ordering::Less;
+            }
+            if self.0[i] > other.0[i] {
+                return Ordering::Greater;
+            }
+        }
+        Ordering::Equal
+    }
+
+    #[inline]
+    const fn checked_add(self, rhs: Self) -> Option<Self> {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        let mut i = 0;
+        while i < 4 {
+            let sum = (self.0[i] as u128) + (rhs.0[i] as u128) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+            i += 1;
+        }
+        if carry != 0 { None } else { Some(Self(out)) }
+    }
+
+    #[inline]
+    const fn sub_unchecked(self, rhs: Self) -> Self {
+        let mut out = [0u64; 4];
+        let mut borrow = 0u128;
+        let mut i = 0;
+        while i < 4 {
+            let a = self.0[i] as u128;
+            let b = (rhs.0[i] as u128) + borrow;
+            if a >= b {
+                out[i] = (a - b) as u64;
+                borrow = 0;
+            } else {
+                out[i] = ((1u128 << 64) + a - b) as u64;
+                borrow = 1;
+            }
+            i += 1;
+        }
+        Self(out)
+    }
+
+    #[inline]
+    const fn checked_mul_u64(self, rhs: u64) -> Option<Self> {
+        let r = rhs as u128;
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        let mut i = 0;
+        while i < 4 {
+            let prod = (self.0[i] as u128) * r + carry;
+            out[i] = prod as u64;
+            carry = prod >> 64;
+            i += 1;
+        }
+        if carry != 0 { None } else { Some(Self(out)) }
+    }
+
+    /// Exact quotient `self / divisor` for any `0 < divisor < 2^128`.
+    fn div_u128(self, divisor: u128) -> Self {
+        debug_assert!(divisor > 0);
+        let d = Self::from_u128(divisor);
+        let mut q = Self::ZERO;
+        let mut r = Self::ZERO;
+        for bit in (0..256).rev() {
+            let limb = bit / 64;
+            let shift = bit % 64;
+            let n_bit = (self.0[limb] >> shift) & 1;
+            // Shift `r` left by 1 and OR in `n_bit` (`r < d < 2^128` so `2*r + 1 < 2^129 < 2^256`).
+            let c0 = r.0[0] >> 63;
+            let c1 = r.0[1] >> 63;
+            let c2 = r.0[2] >> 63;
+            r.0[0] = (r.0[0] << 1) | n_bit;
+            r.0[1] = (r.0[1] << 1) | c0;
+            r.0[2] = (r.0[2] << 1) | c1;
+            r.0[3] = (r.0[3] << 1) | c2;
+            if r.cmp_val(d) != Ordering::Less {
+                r = r.sub_unchecked(d);
+                q.0[limb] |= 1u64 << shift;
+            }
+        }
+        q
+    }
+
+    #[inline]
+    const fn to_u128(self) -> Option<u128> {
+        if self.0[2] != 0 || self.0[3] != 0 {
+            None
+        } else {
+            Some((self.0[0] as u128) | ((self.0[1] as u128) << 64))
+        }
+    }
 }
 
-/// Signed unclamped exponential `factor * e^(x / den)` (`PanZk.Layerless.Spine.fakeExp`).
+/// Compute exact unbounded `PanZk.Layerless.Spine.fakeExpNat(factor, num, den)` if it is `<= cap`,
+/// or return `None` when the exact value strictly exceeds `cap` (`cap <= (2^64 - 1)^2 < 2^128`).
+///
+/// Because `cap < 2^128` and `den < 2^64`, the early-exit ceiling `limit = (cap + 1) * den` is
+/// `< 2^192`, so every live `acc * num < 2^192 * 2^64 = 2^256` fits in `U256` with zero overflow.
+fn fake_exp_nat_exact_capped(factor: u64, num: u64, den: u64, cap: u128) -> Option<u128> {
+    assert!(den > 0, "fake_exp denominator must be positive");
+    let den128 = den as u128;
+    // Exact threshold: `out >= (cap + 1) * den` iff `out / den > cap`.
+    let cap_plus_one = U256::from_u128(cap)
+        .checked_add(U256::from_u128(1))
+        .expect("cap < u128::MAX");
+    let limit = cap_plus_one
+        .checked_mul_u64(den)
+        .expect("(cap + 1) * den < 2^192 < 2^256");
+
+    let mut acc = U256::from_u128((factor as u128) * den128);
+    let mut out = U256::ZERO;
+    for i in 1u128..=128 {
+        if acc.is_zero() {
+            break;
+        }
+        out = match out.checked_add(acc) {
+            Some(s) if s.cmp_val(limit) == Ordering::Less => s,
+            _ => return None,
+        };
+        let next_num = acc.checked_mul_u64(num)?;
+        acc = next_num.div_u128(den128 * i);
+    }
+    let q = out.div_u128(den128).to_u128()?;
+    if q > cap { None } else { Some(q) }
+}
+
+/// Integer Taylor accumulation of `min(u64::MAX, factor * e^(num / den))` with 128-step fuel,
+/// matching `min (2^64 - 1) (PanZk.Layerless.Spine.fakeExpNat factor num den)` bit-for-bit across
+/// the entire `u64` domain.
+pub fn fake_exp_nat(factor: u64, num: u64, den: u64) -> u64 {
+    match fake_exp_nat_exact_capped(factor, num, den, u64::MAX as u128) {
+        Some(v) => v as u64,
+        None => u64::MAX,
+    }
+}
+
+/// Exact signed exponential `min(u64::MAX, factor * e^(x / den))` matching
+/// `PanZk.Layerless.Spine.fakeExp` bit-for-bit across the entire `u64 × i64 × u64` domain!
+/// For negative exponents, evaluates `factor^2 / max(1, fakeExpNat(factor, |x|, den))` using
+/// unclamped exact `U256` arithmetic (never pre-clamping the denominator to `u64::MAX`).
 pub fn fake_exp(factor: u64, x: i64, den: u64) -> u64 {
     assert!(den > 0, "fake_exp denominator must be positive");
     if x >= 0 {
         fake_exp_nat(factor, x as u64, den)
     } else {
+        if factor == 0 {
+            return 0;
+        }
         let abs_x = (-(x as i128)) as u64;
-        let denom = fake_exp_nat(factor, abs_x, den).max(1) as u128;
-        let num = (factor as u128) * (factor as u128);
-        (num / denom).min(u64::MAX as u128) as u64
+        let num_sq = (factor as u128) * (factor as u128);
+        match fake_exp_nat_exact_capped(factor, abs_x, den, num_sq) {
+            Some(denom) => {
+                let d = denom.max(1);
+                (num_sq / d).min(u64::MAX as u128) as u64
+            }
+            // Exact denominator strictly exceeds `factor^2`, so exact integer quotient is 0!
+            None => 0,
+        }
     }
 }
 
@@ -1366,13 +1788,7 @@ fn envelope_binding_bytes(
     out.extend_from_slice(anchor_tct_root);
     out.push(era_idx);
     out.push(bucket.tag());
-    match expiry_era {
-        None => out.push(0),
-        Some(exp) => {
-            out.push(1);
-            out.extend_from_slice(&exp.to_le_bytes());
-        }
-    }
+    NullifierClass::from_expiry(expiry_era).encode_into(&mut out);
     out.extend_from_slice(&(nfs.len() as u32).to_le_bytes());
     for nf in nfs {
         out.extend_from_slice(nf);
@@ -1951,8 +2367,9 @@ pub enum NftBatchProof {
     },
 }
 
-/// Stateless verification of a run-grouped [`BatchInsertWitness`] matching
-/// `PanZk.Zkvm.SortedGapNft.verifyBatchInsert` check-for-check.
+/// Stateless verification of a run-grouped [`BatchInsertWitness`] delegating directly to the
+/// single shared verifier [`verify_batch_witness_stateless`] (`dsig-sheetpan::stateless_gap`)
+/// plus the host-specific `sorted_nfs` statement equality check (zero duplicated verifier logic!).
 pub fn verify_sorted_gap_witness(
     depth: usize,
     pre_root: &Digest50,
@@ -1963,130 +2380,12 @@ pub fn verify_sorted_gap_witness(
     if sorted_nfs.is_empty() {
         return Err(SpineError::NftBatchRejected("non-empty witness supplied for empty batch".into()));
     }
-    let expected_post_next = pre_next_free
-        .checked_add(sorted_nfs.len() as u64)
-        .ok_or_else(|| SpineError::NftBatchRejected("next_free_idx overflow".into()))?;
-    let cap = 1u64.checked_shl(depth as u32).ok_or_else(|| SpineError::NftBatchRejected("bad depth".into()))?;
-    if expected_post_next > cap {
-        return Err(SpineError::NftBatchRejected("tree capacity exceeded".into()));
+    if wit.statement.nullifiers != sorted_nfs {
+        return Err(SpineError::NftBatchRejected("batch statement nullifiers mismatch".into()));
     }
-    if wit.statement.depth != depth
-        || wit.pre_root != *pre_root
-        || wit.pre_next_free_idx != pre_next_free
-        || wit.post_next_free_idx != expected_post_next
-        || wit.statement.nullifiers != sorted_nfs
-    {
-        return Err(SpineError::NftBatchRejected("batch statement header mismatch".into()));
-    }
-    if wit.statement.pre_state_digest != nft_state_digest(pre_root, pre_next_free)
-        || wit.statement.post_state_digest != nft_state_digest(&wit.post_root, expected_post_next)
-    {
-        return Err(SpineError::NftBatchRejected("NftStateDigest binding mismatch".into()));
-    }
-    // Check strict key bounds & ordering across runs and sequential Merkle chaining.
-    let mut cur_root = *pre_root;
-    let mut cur_tail = pre_next_free;
-    let mut flat_nfs = Vec::with_capacity(sorted_nfs.len());
-    let mut prev_hi: Option<Digest50> = None;
-    let mut upd_idx = 0usize;
-
-    for run in &wit.runs {
-        if run.nullifiers.is_empty() {
-            return Err(SpineError::NftBatchRejected("empty gap run".into()));
-        }
-        if run.slot >= pre_next_free {
-            return Err(SpineError::NftBatchRejected("run slot >= pre_next_free".into()));
-        }
-        if !run.pre_leaf.is_live() {
-            return Err(SpineError::NftBatchRejected("pre_leaf is not live (lo < hi)".into()));
-        }
-        if let Some(ph) = prev_hi {
-            if cmp_digest50(&ph, &run.pre_leaf.lo) == Ordering::Greater {
-                return Err(SpineError::NftBatchRejected("runs are not disjoint / ordered".into()));
-            }
-        }
-        prev_hi = Some(run.pre_leaf.hi);
-
-        // Strict chain `lo < nf_0 < ... < nf_{m-1} < hi` and `KEY_MIN < nf < KEY_MAX`.
-        let mut prev_k = run.pre_leaf.lo;
-        for &nf in &run.nullifiers {
-            if cmp_digest50(&nf, &KEY_MIN) != Ordering::Greater
-                || cmp_digest50(&nf, &KEY_MAX) != Ordering::Less
-            {
-                return Err(SpineError::NftBatchRejected("nullifier out of open range (KEY_MIN, KEY_MAX)".into()));
-            }
-            if cmp_digest50(&prev_k, &nf) != Ordering::Less {
-                return Err(SpineError::NftBatchRejected("strict gap ordering violated".into()));
-            }
-            prev_k = nf;
-            flat_nfs.push(nf);
-        }
-        if cmp_digest50(&prev_k, &run.pre_leaf.hi) != Ordering::Less {
-            return Err(SpineError::NftBatchRejected("nullifier >= pre_leaf.hi".into()));
-        }
-
-        // 1. Verify in-place slot update `(lo, hi) -> (lo, nf_0)`.
-        let head_upd = wit
-            .updates
-            .get(upd_idx)
-            .ok_or_else(|| SpineError::NftBatchRejected("missing head slot update".into()))?;
-        upd_idx += 1;
-        let expected_head = GapLeaf { lo: run.pre_leaf.lo, hi: run.nullifiers[0] };
-        if head_upd.idx != run.slot
-            || head_upd.old_leaf != run.pre_leaf
-            || head_upd.new_leaf != expected_head
-            || head_upd.old_root != cur_root
-            || head_upd.siblings.len() != depth
-        {
-            return Err(SpineError::NftBatchRejected("head slot update mismatch".into()));
-        }
-        if merkle_root_from_path(head_upd.old_leaf.hash(), head_upd.idx, &head_upd.siblings) != cur_root {
-            return Err(SpineError::NftBatchRejected("head slot old Merkle root mismatch".into()));
-        }
-        let next_root = merkle_root_from_path(head_upd.new_leaf.hash(), head_upd.idx, &head_upd.siblings);
-        if next_root != head_upd.new_root {
-            return Err(SpineError::NftBatchRejected("head slot new Merkle root mismatch".into()));
-        }
-        cur_root = next_root;
-
-        // 2. Verify monotonic tail appends `(nf_0, nf_1), ..., (nf_{m-1}, hi)` over `GapLeaf::EMPTY`.
-        let m = run.nullifiers.len();
-        for k in 0..m {
-            let tail_upd = wit
-                .updates
-                .get(upd_idx)
-                .ok_or_else(|| SpineError::NftBatchRejected("missing tail slot update".into()))?;
-            upd_idx += 1;
-            let next_hi = if k + 1 < m { run.nullifiers[k + 1] } else { run.pre_leaf.hi };
-            let expected_leaf = GapLeaf { lo: run.nullifiers[k], hi: next_hi };
-            if tail_upd.idx != cur_tail
-                || tail_upd.old_leaf != GapLeaf::EMPTY
-                || tail_upd.new_leaf != expected_leaf
-                || tail_upd.old_root != cur_root
-                || tail_upd.siblings.len() != depth
-            {
-                return Err(SpineError::NftBatchRejected("tail slot update mismatch".into()));
-            }
-            if merkle_root_from_path(GapLeaf::EMPTY.hash(), tail_upd.idx, &tail_upd.siblings) != cur_root {
-                return Err(SpineError::NftBatchRejected("tail slot old EMPTY Merkle root mismatch".into()));
-            }
-            let next_root = merkle_root_from_path(expected_leaf.hash(), tail_upd.idx, &tail_upd.siblings);
-            if next_root != tail_upd.new_root {
-                return Err(SpineError::NftBatchRejected("tail slot new Merkle root mismatch".into()));
-            }
-            cur_root = next_root;
-            cur_tail += 1;
-        }
-    }
-
-    if upd_idx != wit.updates.len()
-        || flat_nfs != sorted_nfs
-        || cur_root != wit.post_root
-        || cur_tail != expected_post_next
-    {
-        return Err(SpineError::NftBatchRejected("final root/tail/nullifier count mismatch".into()));
-    }
-    Ok((cur_root, expected_post_next))
+    verify_batch_witness_stateless(depth, pre_root, pre_next_free, wit)
+        .map_err(|e| SpineError::NftBatchRejected(format!("{e:?}")))?;
+    Ok((wit.post_root, wit.post_next_free_idx))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2282,14 +2581,24 @@ fn tip_digest_from(dpwt_block_hash: &Digest32, state: &NecessityState) -> Digest
 }
 
 /// Runnable end-to-end host for `PanZk.Layerless.SpineTransition`.
+///
+/// Uses [`StatelessSpineNullifierValidator`] (`StatelessGapAccumulator` + `MortalClockWheel`) as
+/// its live authoritative validator backend for eternal and mortal nullifiers. Full/prover hosts
+/// created via [`Self::new`] additionally keep an optional prover-side `SortedGapTree` mirror for
+/// local witness preparation; pure constant-RAM stateless validators created via
+/// [`Self::new_stateless`] keep **zero** eternal `SortedGapTree` leaves in RAM forever.
 #[derive(Clone)]
 pub struct LayerlessSpineHost<A: CallAuthenticator + Clone, F: FloorChecker + Clone> {
     chain_id: Digest32,
     params: SpineParams,
     state: NecessityState,
     tct: MmrPeaks,
-    nft_tree: SortedGapTree,
-    mortal_ring: MortalNullifierRing,
+    /// Live authoritative stateless eternal accumulator (`48 B` root + `4,096`-delta-ring) +
+    /// 4×64 [`MortalClockWheel`] with `0`-byte whole-bucket era eviction.
+    nullifier_validator: StatelessSpineNullifierValidator,
+    /// Optional prover-side eternal [`SortedGapTree`] mirror (`Some` on full/prover hosts,
+    /// `None` on constant-RAM stateless validators).
+    prover_nft_mirror: Option<SortedGapTree>,
     dpwt_chain: ChainState,
     workers: BondedWorkerSet,
     /// This validator's own clock. The producer-controlled `CheckpointBlock::now_ms` is never
@@ -2313,7 +2622,8 @@ pub struct LayerlessSpineHost<A: CallAuthenticator + Clone, F: FloorChecker + Cl
 
 impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A, F> {
     /// Construct a genesis [`LayerlessSpineHost`] initialized at `height = 0`, `era = 1`,
-    /// `cum_work = 0`, matching both `PanZk.Layerless.SpineTransition` and `dark_pouw::chain`.
+    /// `cum_work = 0`, wired to [`StatelessSpineNullifierValidator`] (`StatelessGapAccumulator` +
+    /// `MortalClockWheel`) with a prover-side eternal `SortedGapTree` mirror enabled.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         chain_id: Digest32,
@@ -2323,7 +2633,59 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         genesis_time_ms: u64,
         asert: AsertParams,
         workers: BondedWorkerSet,
+        bushel_host: BushelHost<A, F>,
+    ) -> Result<Self, SpineError> {
+        Self::new_with_mode(
+            chain_id,
+            params,
+            weight_registry_root_32,
+            initial_target,
+            genesis_time_ms,
+            asert,
+            workers,
+            bushel_host,
+            true,
+        )
+    }
+
+    /// Construct a constant-RAM **stateless** [`LayerlessSpineHost`] holding ONLY
+    /// [`StatelessSpineNullifierValidator`] (`StatelessGapAccumulator` + `MortalClockWheel`) and
+    /// **zero** eternal `SortedGapTree` leaves in RAM forever.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_stateless(
+        chain_id: Digest32,
+        params: SpineParams,
+        weight_registry_root_32: Digest32,
+        initial_target: u64,
+        genesis_time_ms: u64,
+        asert: AsertParams,
+        workers: BondedWorkerSet,
+        bushel_host: BushelHost<A, F>,
+    ) -> Result<Self, SpineError> {
+        Self::new_with_mode(
+            chain_id,
+            params,
+            weight_registry_root_32,
+            initial_target,
+            genesis_time_ms,
+            asert,
+            workers,
+            bushel_host,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_mode(
+        chain_id: Digest32,
+        params: SpineParams,
+        weight_registry_root_32: Digest32,
+        initial_target: u64,
+        genesis_time_ms: u64,
+        asert: AsertParams,
+        workers: BondedWorkerSet,
         mut bushel_host: BushelHost<A, F>,
+        keep_prover_mirror: bool,
     ) -> Result<Self, SpineError> {
         params.validate()?;
         if workers.era_length_blocks != params.era_len || workers.genesis_era != 1 {
@@ -2341,16 +2703,20 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         bushel_host.adopt_spine_domain(chain_id, params.zk_profile, params.zk_pcs_mode);
 
         let tct = MmrPeaks::new();
-        let nft_tree = SortedGapTree::new(params.nft_depth)?;
-        let mortal_ring = MortalNullifierRing::new(
+        let nullifier_validator = StatelessSpineNullifierValidator::new(
             1,
             params.mortal_window_eras,
             params.mortal_bucket_stride,
             params.nft_depth,
         )?;
+        let prover_nft_mirror = if keep_prover_mirror {
+            Some(SortedGapTree::new(params.nft_depth)?)
+        } else {
+            None
+        };
         let tct_root = tct.root();
-        let nft_root = nft_tree.root();
-        let nft_next_free = nft_tree.next_free_idx();
+        let nft_root = nullifier_validator.eternal_gap().committed_merkle_root();
+        let nft_next_free = nullifier_validator.eternal_gap().next_free_idx();
         let weight_registry_root = encode_weight_registry_root(&weight_registry_root_32);
         let state = NecessityState {
             tct_root,
@@ -2361,7 +2727,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             height: 0,
             cum_work: 0,
             weight_registry_root,
-            mortal_ring: mortal_ring.commit(),
+            mortal_ring: nullifier_validator.mortal_ring_commit(),
         };
         let dpwt_chain = ChainState::new(initial_target, genesis_time_ms, asert);
         let validator_now_ms = genesis_time_ms;
@@ -2372,8 +2738,8 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             params,
             state,
             tct,
-            nft_tree,
-            mortal_ring,
+            nullifier_validator,
+            prover_nft_mirror,
             dpwt_chain,
             workers,
             validator_now_ms,
@@ -2512,12 +2878,53 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         &self.tct
     }
 
-    pub fn nft_tree(&self) -> &SortedGapTree {
-        &self.nft_tree
+    /// `true` when this host runs in pure constant-RAM stateless mode (zero eternal `SortedGapTree`
+    /// leaves retained in RAM).
+    pub fn is_stateless(&self) -> bool {
+        self.prover_nft_mirror.is_none()
     }
 
-    pub fn mortal_ring(&self) -> &MortalNullifierRing {
-        &self.mortal_ring
+    /// Live authoritative [`StatelessSpineNullifierValidator`] (`StatelessGapAccumulator` +
+    /// `MortalClockWheel`).
+    pub fn nullifier_validator(&self) -> &StatelessSpineNullifierValidator {
+        &self.nullifier_validator
+    }
+
+    /// Compact `48 B` [`ClockWheelCommit`] authenticating the live mortal clock wheel.
+    pub fn mortal_wheel_commit(&self) -> ClockWheelCommit {
+        self.nullifier_validator.mortal_wheel_commit()
+    }
+
+    /// Compact `48 B` `StatelessGapAccumulator` root commitment for eternal nullifiers.
+    pub fn eternal_gap_root(&self) -> dsig_binfield::BinDigest {
+        self.nullifier_validator.eternal_gap_root()
+    }
+
+    /// Stateless eternal non-membership check supporting stale snapshots up to `4,096` deltas old.
+    pub fn verify_eternal_non_membership(
+        &self,
+        nf: &Digest50,
+        wit: &GapWitness,
+    ) -> Result<VerifiedNonMembership, StatelessGapError> {
+        self.nullifier_validator.verify_eternal_non_membership(nf, wit)
+    }
+
+    /// Optional prover-side eternal [`SortedGapTree`] mirror (`None` on stateless validators).
+    pub fn prover_nft_tree(&self) -> Option<&SortedGapTree> {
+        self.prover_nft_mirror.as_ref()
+    }
+
+    /// Prover-side eternal [`SortedGapTree`] mirror (panics if called on a `new_stateless` host;
+    /// use [`Self::prover_nft_tree`] or [`Self::nullifier_validator`] for stateless hosts).
+    pub fn nft_tree(&self) -> &SortedGapTree {
+        self.prover_nft_mirror
+            .as_ref()
+            .expect("stateless LayerlessSpineHost retains zero eternal SortedGapTree leaves")
+    }
+
+    /// Live [`MortalClockWheel`] backing the host's mortal nullifier buckets (`0`-byte eviction).
+    pub fn mortal_wheel(&self) -> &MortalClockWheel {
+        self.nullifier_validator.mortal_wheel()
     }
 
     pub fn dpwt_chain(&self) -> &ChainState {
@@ -2580,7 +2987,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             .ok_or(SpineError::BurnedFeeOverflow)?;
         let mut nfs = cut_eliminate_batch(&block.turns, &block.ephemeral_links)?.eternal_nfs;
         nfs.sort_by(cmp_digest50);
-        let mut tree = self.nft_tree.clone();
+        let mut tree = self
+            .prover_nft_mirror
+            .clone()
+            .ok_or_else(|| SpineError::NftBatchRejected("stateless host cannot prove sheetpan locally".into()))?;
         prove_spine_sheetpan_checkpoint(
             &self.sheetpan,
             &mut tree,
@@ -2595,7 +3005,8 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
     }
 
     /// Prepare stateless eternal + per-expiry mortal [`BatchInsertWitness`] proofs after running
-    /// intra-batch ephemeral cut-elimination without mutating the host's live trees.
+    /// intra-batch ephemeral cut-elimination without mutating the host's live trees, enforcing
+    /// global cross-namespace uniqueness across eternal and all live mortal buckets.
     pub fn prepare_block_nullifier_proofs(
         &self,
         turns: &[TurnEnvelope<A::Folded>],
@@ -2607,18 +3018,31 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         } else {
             let mut nfs = cut.eternal_nfs;
             nfs.sort_by(cmp_digest50);
-            let mut preview = self.nft_tree.clone();
+            for nf in &nfs {
+                if self.nullifier_validator.contains_mortal_nullifier_any_live(nf) {
+                    return Err(SpineError::NftError(GapNftError::AlreadySpent));
+                }
+            }
+            let mut preview = self
+                .prover_nft_mirror
+                .clone()
+                .ok_or_else(|| SpineError::NftBatchRejected("stateless host lacks prover SortedGapTree mirror".into()))?;
             let wit = preview.apply_batch(&nfs)?;
             NftBatchProof::MerkleWitness(wit)
         };
         let mut mortal_proofs = Vec::with_capacity(cut.mortal_nfs.len());
-        let mut preview_ring = self.mortal_ring.clone();
+        let mut preview_validator = self.nullifier_validator.clone();
         for (exp, mut nfs) in cut.mortal_nfs {
             if nfs.is_empty() {
                 continue;
             }
             nfs.sort_by(cmp_digest50);
-            let wit = preview_ring.insert_mortal(exp, &nfs)?;
+            for nf in &nfs {
+                if self.prover_nft_mirror.as_ref().is_some_and(|t| t.contains_nullifier(nf)) {
+                    return Err(SpineError::NftError(GapNftError::AlreadySpent));
+                }
+            }
+            let wit = preview_validator.insert_mortal(exp, &nfs)?;
             mortal_proofs.push(MortalBucketBatchProof {
                 expiry_era: exp,
                 nft_proof: NftBatchProof::MerkleWitness(wit),
@@ -2639,7 +3063,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             return Ok(NftBatchProof::Empty);
         }
         nfs.sort_by(cmp_digest50);
-        let mut preview = self.nft_tree.clone();
+        let mut preview = self
+            .prover_nft_mirror
+            .clone()
+            .ok_or_else(|| SpineError::NftBatchRejected("stateless host lacks prover SortedGapTree mirror".into()))?;
         let wit = preview.apply_batch(&nfs)?;
         Ok(NftBatchProof::MerkleWitness(wit))
     }
@@ -2664,7 +3091,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             return Err(SpineError::InvalidParams("comparison-only PCS parameters cannot be settled"));
         }
         nfs.sort_by(cmp_digest50);
-        let mut preview = self.nft_tree.clone();
+        let mut preview = self
+            .prover_nft_mirror
+            .clone()
+            .ok_or_else(|| SpineError::NftBatchRejected("stateless host lacks prover SortedGapTree mirror".into()))?;
         let wit = preview.apply_batch(&nfs)?;
         let proof = prove_batch_nullifier_insert(&wit, target, seed)?;
         Ok(NftBatchProof::SlabProof {
@@ -3243,19 +3673,22 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         };
 
         // 3b. Run intra-batch ephemeral note cut-elimination (`cut_eliminate_batch`), cancelling
-        //     authenticated `(cm, nf)` links while keeping every turn's burned fee intact.
+        //     authenticated `(cm, nf)` links while keeping every turn's burned fee intact AND
+        //     enforcing global block-wide nullifier uniqueness across eternal + all mortal buckets.
         let cut = cut_eliminate_batch(&block.turns, &block.ephemeral_links)?;
         let block_nfs = cut.eternal_nfs;
         let block_cms = cut.surviving_cms;
 
-        // 4a. Verify and stage eternal `SortedGapNft` run-grouped nullifier batch insertion.
+        // 4a. Verify and stage eternal nullifier insertion through the live authoritative
+        //     `StatelessSpineNullifierValidator` (`StatelessGapAccumulator`, constant RAM!).
         let post_nft_next_free = self
             .state
             .nft_next_free
             .checked_add(block_nfs.len() as u64)
             .ok_or_else(|| SpineError::NftBatchRejected("nft_next_free overflow".into()))?;
 
-        let mut staged_nft = self.nft_tree.clone();
+        let mut staged_validator = self.nullifier_validator.clone();
+        let mut staged_prover_mirror: Option<SortedGapTree> = None;
         let post_nft_root = if block_nfs.is_empty() {
             match &block.nft_proof {
                 NftBatchProof::Empty => self.state.nft_root,
@@ -3268,10 +3701,15 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         } else {
             let mut sorted_nfs = block_nfs.clone();
             sorted_nfs.sort_by(cmp_digest50);
-            // Reject duplicate nullifiers within the same block explicitly.
             for pair in sorted_nfs.windows(2) {
                 if pair[0] == pair[1] {
                     return Err(SpineError::NftError(GapNftError::DuplicateNullifier));
+                }
+            }
+            // Cross-namespace uniqueness: no eternal nullifier may collide with any live mortal bucket.
+            for nf in &sorted_nfs {
+                if staged_validator.contains_mortal_nullifier_any_live(nf) {
+                    return Err(SpineError::NftError(GapNftError::AlreadySpent));
                 }
             }
 
@@ -3282,17 +3720,22 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     ));
                 }
                 NftBatchProof::MerkleWitness(wit) => {
-                    let (root, next_free) = verify_sorted_gap_witness(
-                        self.params.nft_depth,
-                        &self.state.nft_root,
-                        self.state.nft_next_free,
-                        &sorted_nfs,
-                        wit,
-                    )?;
+                    if wit.statement.nullifiers != sorted_nfs {
+                        return Err(SpineError::NftBatchRejected(
+                            "eternal batch witness nullifiers mismatch block turns".into(),
+                        ));
+                    }
+                    staged_validator
+                        .apply_eternal_batch(wit)
+                        .map_err(|e| match e {
+                            StatelessGapError::GapNft(ge) => SpineError::NftError(ge),
+                            other => SpineError::NftBatchRejected(format!("{other:?}")),
+                        })?;
+                    let next_free = staged_validator.eternal_gap().next_free_idx();
                     if next_free != post_nft_next_free {
                         return Err(SpineError::NftBatchRejected("next_free_idx mismatch".into()));
                     }
-                    root
+                    staged_validator.eternal_gap().committed_merkle_root()
                 }
                 NftBatchProof::SlabProof { post_nft_root, proof, target } => {
                     let stmt = BatchInsertStatement {
@@ -3305,22 +3748,34 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         return Err(SpineError::InvalidParams("comparison-only PCS parameters cannot be settled"));
                     }
                     verify_batch_nullifier_insert(&stmt, proof, *target)?;
+                    staged_validator
+                        .apply_eternal_slab_root(*post_nft_root, post_nft_next_free, &sorted_nfs)
+                        .map_err(|e| match e {
+                            StatelessGapError::GapNft(ge) => SpineError::NftError(ge),
+                            other => SpineError::NftBatchRejected(format!("{other:?}")),
+                        })?;
                     *post_nft_root
                 }
             };
 
-            // Lockstep update of the host's SortedGapTree must reproduce the exact verified root.
-            let local_wit = staged_nft.apply_batch(&sorted_nfs)?;
-            if local_wit.post_root != verified_post_root || local_wit.post_next_free_idx != post_nft_next_free {
-                return Err(SpineError::NftBatchRejected(
-                    "local SortedGapTree root/next_free diverged from verified batch proof".into(),
-                ));
+            // Optional prover-side mirror lockstep update (skipped on stateless validators and on
+            // 0-eternal-nullifier blocks!).
+            if let Some(ref live_mirror) = self.prover_nft_mirror {
+                let mut mirror = live_mirror.clone();
+                let local_wit = mirror.apply_batch(&sorted_nfs)?;
+                if local_wit.post_root != verified_post_root || local_wit.post_next_free_idx != post_nft_next_free {
+                    return Err(SpineError::NftBatchRejected(
+                        "local SortedGapTree mirror root/next_free diverged from verified batch proof".into(),
+                    ));
+                }
+                staged_prover_mirror = Some(mirror);
             }
             verified_post_root
         };
 
-        // 4b. Verify and stage `ERA`-windowed `MortalNullifierRing` per-expiry buckets.
-        let mut staged_mortal_ring = self.mortal_ring.clone();
+        // 4b. Verify and stage `ERA`-windowed per-expiry mortal buckets directly on `MortalClockWheel`
+        //     inside `staged_validator`, enforcing global cross-namespace uniqueness against the
+        //     eternal accumulator and all live mortal buckets.
         let mut seen_mortal_eras: HashSet<u64> = HashSet::with_capacity(block.mortal_proofs.len());
         let mut mortal_proof_map: BTreeMap<u64, &NftBatchProof> = BTreeMap::new();
         for mp in &block.mortal_proofs {
@@ -3346,6 +3801,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             }
             mortal_proof_map.insert(mp.expiry_era, &mp.nft_proof);
         }
+        let eternal_mirror_ref = staged_prover_mirror.as_ref().or(self.prover_nft_mirror.as_ref());
         let mut mortal_nullifiers_inserted = 0usize;
         for (exp, mut nfs) in cut.mortal_nfs {
             if nfs.is_empty() {
@@ -3357,13 +3813,23 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     return Err(SpineError::NftError(GapNftError::DuplicateNullifier));
                 }
             }
+            // Cross-namespace check: reject any mortal nullifier already spent in the eternal
+            // tree/delta-ring OR in any live mortal bucket across the clock wheel!
+            for nf in &nfs {
+                if eternal_mirror_ref.is_some_and(|t| t.contains_nullifier(nf))
+                    || staged_validator.eternal_gap().contains_in_recent_delta_ring(nf)
+                    || staged_validator.contains_mortal_nullifier_any_live(nf)
+                {
+                    return Err(SpineError::NftError(GapNftError::AlreadySpent));
+                }
+            }
             let Some(m_proof) = mortal_proof_map.remove(&exp) else {
                 return Err(SpineError::MortalBucketRejected(format!(
                     "missing MortalBucketBatchProof for expiry era {exp}"
                 )));
             };
-            let (pre_root, pre_next_free) = match staged_mortal_ring.bucket(exp) {
-                Some(t) => (t.root(), t.next_free_idx()),
+            let (pre_root, pre_next_free) = match staged_validator.bucket_for_expiry(exp) {
+                Some(b) => (b.tree.root(), b.tree.next_free_idx()),
                 None => {
                     let g = SortedGapTree::new(self.params.nft_depth)?;
                     (g.root(), g.next_free_idx())
@@ -3407,12 +3873,12 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     *post_nft_root
                 }
             };
-            let local_wit = staged_mortal_ring.insert_mortal(exp, &nfs)?;
+            let local_wit = staged_validator.insert_mortal(exp, &nfs)?;
             if local_wit.post_root != verified_post_root
                 || local_wit.post_next_free_idx != expected_post_next
             {
                 return Err(SpineError::MortalBucketRejected(format!(
-                    "local mortal bucket {exp} root/next_free diverged from verified batch proof"
+                    "mortal clock-wheel bucket {exp} root/next_free diverged from verified batch proof"
                 )));
             }
             mortal_nullifiers_inserted += nfs.len();
@@ -3434,11 +3900,11 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         let mut staged_tct = self.tct.clone();
         let post_tct_root = staged_tct.append_batch(&block_cms);
 
-        // 6. Compute post era ring, evict expired mortal buckets down to 0 bytes on era rollover,
-        //    and build post NecessityState.
+        // 6. Compute post era ring, evict expired mortal buckets down to 0 bytes on era rollover
+        //    in `O(1)` via `MortalClockWheel`, and build post NecessityState.
         let post_era_ring = next_era_ring(&self.params, &self.state, post_tct_root, post_fee_excess);
         let evicted_mortal_buckets = if post_era_ring.era > current_era {
-            staged_mortal_ring.advance_era(post_era_ring.era)?
+            staged_validator.advance_era(post_era_ring.era)?
         } else {
             0
         };
@@ -3473,7 +3939,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             height: post_height,
             cum_work: post_cum_work,
             weight_registry_root: self.state.weight_registry_root,
-            mortal_ring: staged_mortal_ring.commit(),
+            mortal_ring: staged_validator.mortal_ring_commit(),
         };
         let post_tip_hash = tip_digest_from(&verified_dpwt.block_hash, &post_state);
         let post_sheetpan = self
@@ -3496,8 +3962,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         });
         self.dpwt_chain.apply_dpwt_checkpoint(&verified_dpwt);
         self.tct = staged_tct;
-        self.nft_tree = staged_nft;
-        self.mortal_ring = staged_mortal_ring;
+        self.nullifier_validator = staged_validator;
+        if let Some(mirror) = staged_prover_mirror {
+            self.prover_nft_mirror = Some(mirror);
+        }
         self.bushel_host = staged_bushel;
         self.state = post_state;
         self.tip_hash = post_tip_hash;
@@ -3768,7 +4236,7 @@ mod tests {
         let post_nft_root = if nfs.is_empty() {
             host.state().nft_root
         } else {
-            let mut preview = host.nft_tree.clone();
+            let mut preview = host.nft_tree().clone();
             preview.apply_batch(&nfs).unwrap().post_root
         };
         let turns_root = canonical_spine_turns_root(turns, links);
@@ -5201,8 +5669,8 @@ mod tests {
         assert_eq!(app0.evicted_mortal_buckets, 0, "bucket 2 is still live at era 2");
         assert_eq!(host.state().nft_root, eternal_root_before);
         assert!(!host.nft_tree().contains_nullifier(&m_nfs[0]));
-        assert!(host.mortal_ring().contains_nullifier(2, &m_nfs[0]));
-        assert!(host.mortal_ring().bytes_for_expiry(2) > 0);
+        assert!(host.nullifier_validator().contains_mortal_nullifier(2, &m_nfs[0]));
+        assert!(host.nullifier_validator().bytes_for_expiry(2) > 0);
 
         // 3. Double-spending `m_nfs[0]` while bucket 2 is still live at era 2 MUST be rejected!
         let anchor1 = pinned(host.state()).0;
@@ -5259,8 +5727,8 @@ mod tests {
             .expect("empty block advancing era 2 -> 3");
         assert_eq!(app1.era, 3);
         assert_eq!(app1.evicted_mortal_buckets, 1);
-        assert_eq!(host.mortal_ring().bytes_for_expiry(2), 0, "expired bucket 2 must occupy 0 bytes");
-        assert_eq!(host.mortal_ring().expired_bytes(), 0);
+        assert_eq!(host.nullifier_validator().bytes_for_expiry(2), 0, "expired bucket 2 must occupy 0 bytes");
+        assert_eq!(host.nullifier_validator().expired_bytes(), 0);
         assert!(host.state().mortal_ring.lookup(2).is_none());
 
         // 5. Attempting to replay `m_nfs[0]` with `expiry_era = Some(2)` AFTER eviction is
@@ -5599,7 +6067,7 @@ mod tests {
         assert_eq!(app.mortal_nullifiers_inserted, 2);
         assert_eq!(app.evicted_mortal_buckets, 1);
         assert_eq!(app.commitments_appended, 2);
-        assert_eq!(host.mortal_ring().bytes_for_expiry(1), 0);
+        assert_eq!(host.nullifier_validator().bytes_for_expiry(1), 0);
         assert!(host.bushel_host().verify_log());
     }
 
@@ -6142,5 +6610,212 @@ mod tests {
         assert_eq!(stateless.advance_era(33).unwrap(), 1);
         assert_eq!(stateless.mortal_wheel().live_payload_bytes(), 0);
         assert_eq!(stateless.mortal_wheel().expired_retained_bytes(), 0);
+    }
+
+    #[test]
+    fn fake_exp_negative_u64_max_exact_lean_parity_and_mortal_bounds() {
+        // Exact Lean parity at `F = u64::MAX, x = -1, den = 1`:
+        // `fakeExpNat(2^64 - 1, 1, 1) = 50_143_449_209_799_256_672`,
+        // `F^2 / 50_143_449_209_799_256_672 = 6_786_177_901_268_885_275` (~0.36788 * u64::MAX)!
+        let decayed = fake_exp(u64::MAX, -1, 1);
+        assert!(
+            decayed < u64::MAX / 2 && decayed > u64::MAX / 3,
+            "negative exponent at u64::MAX must decay to ~F/e, got {decayed}"
+        );
+        assert_eq!(decayed, 6_786_177_901_268_885_275);
+
+        // Large negative exponent decays smoothly to 0 instead of clamping denominator!
+        assert_eq!(fake_exp(u64::MAX, -100, 1), 0);
+        assert_eq!(fake_exp(u64::MAX, i64::MIN, 1), 0);
+        assert_eq!(fake_exp(0, -1, 1), 0);
+        assert_eq!(fake_exp(u64::MAX, 1, 1), u64::MAX);
+        assert_eq!(fake_exp(u64::MAX, 0, 1), u64::MAX);
+
+        // Checked mortal bucket helpers reject u64::MAX overflows cleanly (`#18`).
+        assert_eq!(try_max_active_mortal_buckets(u64::MAX, 1), None);
+        assert_eq!(try_align_mortal_expiry(u64::MAX, 16), None);
+        assert_eq!(try_align_mortal_expiry(17, 16), Some(32));
+        assert_eq!(try_align_mortal_expiry(16, 16), Some(16));
+    }
+
+    #[test]
+    fn global_nullifier_namespace_blocks_cross_bucket_eternal_mortal_and_reclassification() {
+        // 1. Cryptographic NullifierClass domain separation prevents post-expiry reclassification!
+        let nk = fresh_nf(200);
+        let nf0 = fresh_nf(201);
+        let nf_et = output_nf_classed(&nk, &nf0, 0, NullifierClass::Eternal);
+        let nf_m16 = output_nf_classed(&nk, &nf0, 0, NullifierClass::Mortal(16));
+        let nf_m32 = output_nf_classed(&nk, &nf0, 0, NullifierClass::Mortal(32));
+        assert_ne!(nf_et, nf_m16);
+        assert_ne!(nf_m16, nf_m32);
+        assert_ne!(nf_et, nf_m32);
+        let rho = rho_of(&nf0, 0);
+        assert!(verify_nullifier_class_binding(&nk, &rho, NullifierClass::Mortal(16), &nf_m16));
+        assert!(!verify_nullifier_class_binding(&nk, &rho, NullifierClass::Mortal(32), &nf_m16));
+        assert!(!verify_nullifier_class_binding(&nk, &rho, NullifierClass::Eternal, &nf_m16));
+
+        // 2. Live LayerlessSpineHost + stateless mirror parity & global cross-namespace rejection!
+        let fx = make_dpwt_fixture(0x9A7C_9001);
+        let mut params = make_spine_params();
+        params.era_len = 2;
+        params.mortal_window_eras = 32;
+        params.mortal_bucket_stride = 2;
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+
+        let mut host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            u64::MAX / 2,
+            1_000,
+            asert,
+            workers.clone(),
+            make_bushel_host_with_tab().0,
+        )
+        .unwrap();
+        let mut stateless_host = LayerlessSpineHost::new_stateless(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            u64::MAX / 2,
+            1_000,
+            asert,
+            workers,
+            make_bushel_host_with_tab().0,
+        )
+        .unwrap();
+        assert!(stateless_host.is_stateless());
+        assert_eq!(host.tip_hash(), stateless_host.tip_hash());
+
+        let anchor0 = pinned(host.state()).0;
+        let era0 = era_tag(host.state());
+        let fee0 = host.current_fee(EnvelopeBucket::Small);
+        let legs = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50 - fee0, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 9, amount: 10, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 9, amount: 10, is_output: true, same_next: false },
+        ];
+
+        // 2a. Simultaneous mortal<->mortal across different buckets (expiry 2 vs expiry 4) in ONE block:
+        let shared_nf = fresh_nf(210);
+        let turn_m2 = TurnEnvelope {
+            nfs: vec![shared_nf, fresh_nf(211)],
+            cms: vec![fresh_nf(212), fresh_nf(213)],
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: Some(2),
+            proof: TurnProof::ConservationK4(Box::new(
+                prove_conservation_k4_proof(
+                    anchor0, era0, EnvelopeBucket::Small,
+                    &[shared_nf, fresh_nf(211)], &[fresh_nf(212), fresh_nf(213)],
+                    Some(2), NATIVE_ASSET, fee0, legs, params.zk_profile, params.zk_pcs_mode, [0x91; 32],
+                ).unwrap(),
+            )),
+        };
+        let turn_m4 = TurnEnvelope {
+            nfs: vec![shared_nf, fresh_nf(214)],
+            cms: vec![fresh_nf(215), fresh_nf(216)],
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: Some(4),
+            proof: TurnProof::ConservationK4(Box::new(
+                prove_conservation_k4_proof(
+                    anchor0, era0, EnvelopeBucket::Small,
+                    &[shared_nf, fresh_nf(214)], &[fresh_nf(215), fresh_nf(216)],
+                    Some(4), NATIVE_ASSET, fee0, legs, params.zk_profile, params.zk_pcs_mode, [0x92; 32],
+                ).unwrap(),
+            )),
+        };
+        assert_eq!(
+            cut_eliminate_batch(&[turn_m2.clone(), turn_m4.clone()], &[]),
+            Err(SpineError::NftError(GapNftError::DuplicateNullifier)),
+            "same raw nullifier across two different mortal buckets in one block must be rejected"
+        );
+
+        // 2b. Simultaneous mortal<->eternal in ONE block:
+        let turn_et = TurnEnvelope {
+            nfs: vec![shared_nf, fresh_nf(217)],
+            cms: vec![fresh_nf(218), fresh_nf(219)],
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::ConservationK4(Box::new(
+                prove_conservation_k4_proof(
+                    anchor0, era0, EnvelopeBucket::Small,
+                    &[shared_nf, fresh_nf(217)], &[fresh_nf(218), fresh_nf(219)],
+                    None, NATIVE_ASSET, fee0, legs, params.zk_profile, params.zk_pcs_mode, [0x93; 32],
+                ).unwrap(),
+            )),
+        };
+        assert_eq!(
+            cut_eliminate_batch(&[turn_m2.clone(), turn_et.clone()], &[]),
+            Err(SpineError::NftError(GapNftError::DuplicateNullifier)),
+            "same raw nullifier across mortal and eternal namespaces in one block must be rejected"
+        );
+
+        // 2c. Commit `turn_m2` on BOTH full host and pure stateless host -> exact lockstep parity!
+        let (et_p0, m_p0) = host.prepare_block_nullifier_proofs(&[turn_m2.clone()], &[]).unwrap();
+        let content0 = content_commitment_for_candidate(&host, &[turn_m2.clone()], &[]);
+        let dpwt0 = mine_content_bound_useful_dpwt(
+            &fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 901, 1_500, &content0,
+        );
+        let blk0 = CheckpointBlock {
+            turns: vec![turn_m2],
+            nft_proof: et_p0,
+            mortal_proofs: m_p0,
+            ephemeral_links: Vec::new(),
+            dpwt: dpwt0,
+            now_ms: 2_000,
+        };
+        host.set_validator_clock(2_000);
+        stateless_host.set_validator_clock(2_000);
+        host.apply_checkpoint_block(&blk0).unwrap();
+        stateless_host.apply_checkpoint_block(&blk0).unwrap();
+        assert_eq!(host.tip_hash(), stateless_host.tip_hash());
+        assert_eq!(host.mortal_wheel_commit(), stateless_host.mortal_wheel_commit());
+        assert_eq!(host.eternal_gap_root(), stateless_host.eternal_gap_root());
+
+        // 2d. Across blocks: spending `shared_nf` in mortal bucket 4 OR eternal while bucket 2 is
+        //     live MUST be rejected on BOTH full and stateless hosts!
+        assert_eq!(
+            host.prepare_block_nullifier_proofs(&[turn_m4.clone()], &[]),
+            Err(SpineError::NftError(GapNftError::AlreadySpent)),
+            "cross-bucket mortal<->mortal double spend across blocks must be rejected"
+        );
+        assert_eq!(
+            host.prepare_block_nullifier_proofs(&[turn_et.clone()], &[]),
+            Err(SpineError::NftError(GapNftError::AlreadySpent)),
+            "cross-namespace mortal<->eternal double spend across blocks must be rejected"
+        );
+        // Even with a forged eternal witness prepared before block 0, stateless host rejects it!
+        let mut fake_tree = SortedGapTree::new(params.nft_depth).unwrap();
+        let mut et_nfs = turn_et.nfs.clone();
+        et_nfs.sort_by(cmp_digest50);
+        let fake_et_wit = fake_tree.apply_batch(&et_nfs).unwrap();
+        let content_bad = content_commitment_for_candidate(&host, &[turn_et.clone()], &[]);
+        let dpwt_bad = mine_content_bound_useful_dpwt(
+            &fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 902, 2_500, &content_bad,
+        );
+        let bad_blk = CheckpointBlock {
+            turns: vec![turn_et],
+            nft_proof: NftBatchProof::MerkleWitness(fake_et_wit),
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: dpwt_bad,
+            now_ms: 3_000,
+        };
+        host.set_validator_clock(3_000);
+        stateless_host.set_validator_clock(3_000);
+        assert_eq!(
+            host.apply_checkpoint_block(&bad_blk),
+            Err(SpineError::NftError(GapNftError::AlreadySpent))
+        );
+        assert_eq!(
+            stateless_host.apply_checkpoint_block(&bad_blk),
+            Err(SpineError::NftError(GapNftError::AlreadySpent))
+        );
     }
 }

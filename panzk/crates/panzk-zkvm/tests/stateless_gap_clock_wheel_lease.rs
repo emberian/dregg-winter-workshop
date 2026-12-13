@@ -261,7 +261,9 @@ fn uniform_blind_vc_positive_era_lease_and_wheel_evicted_emergency_revocation_e2
     // 1. 32-byte positive issuer era heartbeat -> 100% offline P2P verification (0 revocation list)!
     let hb_era7 = IssuerEraHeartbeat::issue(&mut issuer, era, era, cred_tree.root(), registry.root()).unwrap();
     assert_eq!(hb_era7.heartbeat_digest.len(), 32);
-    assert_eq!(hb_era7.effective_lease_expiry(leaf_cap.expiry), era);
+    let bounds = hb_era7.effective_lease_bounds(leaf_cap.expiry);
+    assert_eq!(bounds.slot_expiry, leaf_cap.expiry);
+    assert_eq!(bounds.era_expiry, era);
 
     let verified = circuit
         .verify_with_era_lease(
@@ -356,6 +358,46 @@ fn uniform_blind_vc_positive_era_lease_and_wheel_evicted_emergency_revocation_e2
         Err(UniformBlindVcError::StaleIssuerEpoch {
             got: era,
             min_expected: era + 1,
+        })
+    );
+
+    // 4. Exact `[7, 8]` era-7-revoke -> era-8-replay negative test:
+    //    Multi-era heartbeat `[7, 8]` is rejected at issuance AND at verification, blocking
+    //    resurrection of the wheel-evicted era-7 revocation at era 8!
+    assert_eq!(
+        IssuerEraHeartbeat::issue(&mut issuer, era, era + 1, cred_tree.root(), registry.root()),
+        Err(UniformBlindVcError::InvalidLeaseWindow {
+            era,
+            lease_expiry_era: era + 1,
+        })
+    );
+    let forged_hb = IssuerEraHeartbeat {
+        issuer_vk: issuer_vk.clone(),
+        era,
+        lease_expiry_era: era + 1,
+        cred_root: cred_tree.root(),
+        reg_root: registry.root(),
+        heartbeat_digest: hb_era7.heartbeat_digest,
+        signature: hb_era7.signature.clone(),
+    };
+    assert_eq!(
+        circuit.verify_with_era_lease(
+            &pres,
+            &EraLeaseVerificationPolicy {
+                expected_issuer_vk: &issuer_vk,
+                heartbeat: &forged_hb,
+                pinned_heartbeat_digest: None,
+                expected_cap_root_digest: &cap_root,
+                current_era: era + 1,
+                current_slot: 500,
+                emergency_wheel: Some(&wheel),
+                context: ctx,
+                expected_profile: BinZkProfile::Everyday80,
+            },
+        ),
+        Err(UniformBlindVcError::InvalidLeaseWindow {
+            era,
+            lease_expiry_era: era + 1,
         })
     );
 }

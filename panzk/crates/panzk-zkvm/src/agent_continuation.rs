@@ -389,7 +389,7 @@ fn frame_to(tree: &PrefixRadixUmem, open: &[BitPrefix], here: &mut Vec<bool>) ->
     });
     match tree {
         _ if !on_path => PrefixRadixUmem::BlindSibling(tree.root()),
-        PrefixRadixUmem::Branch { left, right } => {
+        PrefixRadixUmem::Branch { left, right, .. } => {
             here.push(false);
             let l = frame_to(left, open, here);
             here.pop();

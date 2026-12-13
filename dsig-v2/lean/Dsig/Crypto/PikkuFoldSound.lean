@@ -529,21 +529,21 @@ def deployedStandard128_n28 : PikkuFoldParamsSpec :=
     kappa := 6, gGroups := 17, nTrace := 6, extDeg := 8, fsBits := 384,
     tMax := 64, opBound := 18, bFresh := 16384, jlSlack := 1024 }
 
-/-- `Standard128` with 3-layer LRP (`S_JL = 32`), hitting `kappa = 4` (`n_sis = 1024`) and
-`>= 128.2b` quantum CL21 Core-SVP at `N = 2^28`. -/
+/-- `Standard128` LRP-tagged profile sized with TTRP's sound `S_JL = 1024` (`kappa = 6` at
+`N = 2^28`, `>= 128.2b` quantum CL21 Core-SVP; never under-sizing `kappa = 4` on a TTRP
+execution path!). -/
 def deployedStandard128Lrp_n28 : PikkuFoldParamsSpec :=
   { tier := .Standard128, degree := 256, modulus := q49, log2QX100 := 4899,
-    kappa := 4, gGroups := 17, nTrace := 6, extDeg := 8, fsBits := 384,
-    tMax := 64, opBound := 18, bFresh := 16384, jlSlack := 32 }
+    kappa := 6, gGroups := 17, nTrace := 6, extDeg := 8, fsBits := 384,
+    tMax := 64, opBound := 18, bFresh := 16384, jlSlack := 1024 }
 
 /-- **Deployed Parameter Instantiation Theorem**:
 * `deployedEveryday80_n28` satisfies `Everyday80` Core-SVP (`delta_0 ≤ 1.0045`, `beta ≥ 335`)
   and `beta_sis < q_49 / 2`.
-* `deployedStandard128_n28` (`kappa = 6`) and `deployedStandard128Lrp_n28` (`kappa = 4`)
+* `deployedStandard128_n28` (`kappa = 6`) and `deployedStandard128Lrp_n28` (`kappa = 6`, `S_JL = 1024`)
   BOTH satisfy `Standard128` Core-SVP (`delta_0 ≤ 1.003409`, `beta ≥ 499`) and `beta_sis < q_49 / 2`.
-* **New Finding A Falsifier**: `deployedEveryday80_n28` (`kappa = 4`, `S_JL = 1024`) strictly FAILS
-  `Standard128` Core-SVP, AND dropping `deployedStandard128_n28.kappa` from `6` to `5` ALSO FAILS
-  `Standard128` Core-SVP! -/
+* **Falsifiers**: `deployedEveryday80_n28` (`kappa = 4`, `S_JL = 1024`), dropping `kappa` to `5`,
+  AND under-sizing `kappa = 4` at `S_JL = 1024` ALL strictly FAIL `Standard128` Core-SVP! -/
 theorem deployed_n28_core_svp_and_falsifiers :
     sisRankOkPow2 deployedEveryday80_n28 .Everyday80 = true ∧
     deployedEveryday80_n28.extractedBetaSis < deployedEveryday80_n28.modulus / 2 ∧
@@ -551,6 +551,7 @@ theorem deployed_n28_core_svp_and_falsifiers :
     sisRankOkPow2 deployedStandard128_n28 .Standard128 = true ∧
     deployedStandard128_n28.extractedBetaSis < deployedStandard128_n28.modulus / 2 ∧
     sisRankOkPow2 { deployedStandard128_n28 with kappa := 5 } .Standard128 = false ∧
+    sisRankOkPow2 { deployedStandard128_n28 with kappa := 4 } .Standard128 = false ∧
     sisRankOkPow2 deployedStandard128Lrp_n28 .Standard128 = true ∧
     deployedStandard128Lrp_n28.extractedBetaSis < deployedStandard128Lrp_n28.modulus / 2 := by
   decide +kernel

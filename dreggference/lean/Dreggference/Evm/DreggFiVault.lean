@@ -32,7 +32,10 @@ evm_fn vaultInitialize := {
         (eOr (eIsZero spineBr)
           (eOr (eIsZero spendVk)
             (eOr (eIsZero fillVk)
-              (eEq spendVk fillVk)))))) => {
+              (eOr (eEq spendVk fillVk)
+                -- W5_08 #4: enforce `CHAINID < 2^64` so `.u64 eChainId` in `eEvmPoolScope`
+                -- can never truncate upper bits and collide scopes across chains!
+                (eNe (eShr eChainId (pushNat 64)) (pushNat 0)))))))) => {
     revert! "InvalidConfig()";
   }
   sstore[pushNat vSlotInit]          := pushNat 1;
@@ -405,7 +408,7 @@ def vaultFlashSettleCoReceiptFill : EvmStmt :=
 
 /-- Single-source structured EVM program for `DreggFiVault`. -/
 def dreggFiVaultProg : EvmProg := {
-  fns := #[vFnInsertLeaf, vFnPullErc20Exact, vFnTransferAssetOut, vFnVerifyProofCall]
+  fns := #[vFnInsertLeaf, vFnPullErc20Exact, vFnTransferAssetOut, vFnVerifyProofCall, vFnValidateCrossChainIntent]
   main := selectorDispatch ([
     ("flashSettleCoReceiptFill(bytes32,uint128)", vaultFlashSettleCoReceiptFill),
     ("flashBeginCoReceiptFill((bytes32,bytes32,(bytes32,bytes32,uint128,uint128,uint128,uint64,uint64,uint64,uint128,bytes32,bytes32,bytes32,bytes32),uint128,uint128,bytes32,bytes32),bytes,address,bytes)",
@@ -420,8 +423,8 @@ def dreggFiVaultProg : EvmProg := {
       vaultFillCrossChainIntentOnTarget),
     ("settleOriginEscrowViaSpine((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,address,uint128,bytes32,uint64,bytes32,bytes16),uint256,bytes32[])",
       vaultSettleOriginEscrowViaSpine),
-    ("reclaimExpiredCrossChainIntent((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),bytes)",
-      vaultReclaimExpiredCrossChainIntent),
+    ("requestOriginRefund((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),bytes)",
+      vaultRequestOriginRefund),
     ("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))", evm_block {
       require_non_payable! "TransferFailed()";
       require_calldata_min! 324;
@@ -440,7 +443,12 @@ def dreggFiVaultProg : EvmProg := {
       return_words! [eFlashFillStatementsRootNestedM minBuyReq solver];
     }),
     ("initialize(bytes32,address,address,bytes32,bytes32,uint64)", vaultInitialize)
-  ] ++ vaultViewRoutes) (revertErr "InvalidConfig()")
+  ] ++ vaultViewRoutes)
+    (ifThenElse
+      (eOr (eEq (getVar 0) (pushU32 (abiSelector32 "finalizeOriginRefund((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32))")))
+           (eEq (getVar 0) (pushU32 (abiSelector32 "reclaimExpiredCrossChainIntent((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),bytes)"))))
+      vaultFinalizeOriginRefund
+      (revertErr "InvalidConfig()"))
 }
 
 end Dreggference.Evm

@@ -2114,4 +2114,117 @@ theorem tooth_forged_ephemeral_cut_rejected (H : List UInt8 → Digest50)
   · simp [cutEliminateBatch, batchEphemeralLinkOk, batch, t0, t1, env0, env1, cyclicLink]
   · simp [cutEliminateBatch, allDistinct, goodLink]
 
+/-! ## 10. Global Domain-Separated `NullifierClass` Namespace & `fakeExp` Exact `u64::MAX` KATs -/
+
+/-- Protocol-wide nullifier accumulator class matching Rust `layerless_spine::NullifierClass`. -/
+inductive NullifierClass where
+  | eternal
+  | mortal (alignedExpiryEra : Nat)
+  deriving DecidableEq, Repr
+
+def leBytes8Class (n : Nat) : List UInt8 :=
+  [UInt8.ofNat n, UInt8.ofNat (n / 256), UInt8.ofNat (n / 256 ^ 2), UInt8.ofNat (n / 256 ^ 3),
+   UInt8.ofNat (n / 256 ^ 4), UInt8.ofNat (n / 256 ^ 5), UInt8.ofNat (n / 256 ^ 6), UInt8.ofNat (n / 256 ^ 7)]
+
+def encNullifierClass : NullifierClass → List UInt8
+  | .eternal => [0]
+  | .mortal exp => 1 :: leBytes8Class exp
+
+def encNfClassed (nk rho : Digest50) (cls : NullifierClass) : List UInt8 :=
+  ("NF_CLS_V1".toUTF8.toList) ++ encNullifierClass cls ++
+    Dsig.Digest50.toLeBytes nk ++ Dsig.Digest50.toLeBytes rho
+
+def nfOfClassed (H : List UInt8 → Digest50) (nk rho : Digest50) (cls : NullifierClass) : Digest50 :=
+  H (encNfClassed nk rho cls)
+
+def NullifierClass.inU64 : NullifierClass → Prop
+  | .eternal => True
+  | .mortal e => e < 2 ^ 64
+
+/-- Two distinct `NullifierClass`es ALWAYS produce distinct domain-separated byte encodings
+(constructive proof: tag byte `0 ≠ 1` separates eternal from mortal, and injective 8-byte LE
+encoding separates distinct mortal expiry eras!). -/
+theorem encNullifierClass_injective (c1 c2 : NullifierClass)
+    (h : encNullifierClass c1 = encNullifierClass c2)
+    (hb1 : c1.inU64) (hb2 : c2.inU64) :
+    c1 = c2 := by
+  cases c1 with
+  | eternal =>
+    cases c2 with
+    | eternal => rfl
+    | mortal e2 => simp [encNullifierClass] at h
+  | mortal e1 =>
+    cases c2 with
+    | eternal => simp [encNullifierClass] at h
+    | mortal e2 =>
+      simp only [encNullifierClass, List.cons.injEq, true_and] at h
+      have hdec : ∀ (n : Nat), n < 2 ^ 64 →
+          (leBytes8Class n).foldr (fun b acc => b.toNat + 256 * acc) 0 = n := by
+        intro n hn
+        have hByte : ∀ k : Nat, (UInt8.ofNat k).toNat = k % 256 := fun k => by
+          change (BitVec.ofNat 8 k).toNat = k % 256
+          simp
+        simp only [leBytes8Class, List.foldr, hByte]
+        omega
+      have h1 := hdec e1 hb1
+      have h2 := hdec e2 hb2
+      rw [h] at h1
+      have hEq : e1 = e2 := h1.symm.trans h2
+      subst hEq
+      rfl
+
+/-- **Global Nullifier Class Separation or Explicit Collision (`nullifier_class_disjoint_or_collision`):**
+Reclassifying a note's nullifier across two distinct `< 2^64` classes (`Eternal` vs `Mortal(E)`,
+or `Mortal(E1)` vs `Mortal(E2)`) yields distinct nullifiers OR exhibits an explicit hash collision
+on distinct preimages `encNfClassed nk rho c1 ≠ encNfClassed nk rho c2`. -/
+theorem nullifier_class_disjoint_or_collision (H : List UInt8 → Digest50)
+    (nk rho : Digest50) (c1 c2 : NullifierClass)
+    (hne : c1 ≠ c2) (hb1 : c1.inU64) (hb2 : c2.inU64) :
+    nfOfClassed H nk rho c1 ≠ nfOfClassed H nk rho c2 ∨
+      (encNfClassed nk rho c1 ≠ encNfClassed nk rho c2 ∧
+       H (encNfClassed nk rho c1) = H (encNfClassed nk rho c2)) := by
+  by_cases hEq : nfOfClassed H nk rho c1 = nfOfClassed H nk rho c2
+  · right
+    refine ⟨?_, hEq⟩
+    intro hPre
+    have hTail : encNullifierClass c1 ++ Dsig.Digest50.toLeBytes nk ++ Dsig.Digest50.toLeBytes rho =
+        encNullifierClass c2 ++ Dsig.Digest50.toLeBytes nk ++ Dsig.Digest50.toLeBytes rho := by
+      unfold encNfClassed at hPre
+      simp only [List.append_assoc] at hPre ⊢
+      exact List.append_cancel_left hPre
+    have hCls : encNullifierClass c1 = encNullifierClass c2 :=
+      List.append_cancel_right (List.append_cancel_right hTail)
+    exact hne (encNullifierClass_injective c1 c2 hCls hb1 hb2)
+  · exact Or.inl hEq
+
+/-- Global block-wide nullifier uniqueness predicate across eternal + all live mortal accumulators:
+no raw nullifier may appear twice in the block or collide with eternal or any live mortal bucket. -/
+def globalBlockNullifiersValid (eternalSpent : List Digest50)
+    (liveMortalBuckets : List (Nat × List Digest50))
+    (blockEternal : List Digest50)
+    (blockMortal : List (Nat × List Digest50)) : Prop :=
+  let allBlock := blockEternal ++ blockMortal.flatMap Prod.snd
+  allBlock.Nodup ∧
+  ∀ nf ∈ allBlock, nf ∉ eternalSpent ∧ ∀ b ∈ liveMortalBuckets, nf ∉ b.2
+
+/-- **Negative Cross-Namespace Double-Spend Tooth (`tooth_cross_namespace_double_spend_rejected`):**
+Submitting the same raw nullifier `X` in two different mortal buckets (`expiry = 16` and `32`) OR
+in both eternal and a mortal bucket violates `globalBlockNullifiersValid`! -/
+theorem tooth_cross_namespace_double_spend_rejected :
+    let X : Digest50 := 42#400
+    ¬ globalBlockNullifiersValid [] [] [] [(16, [X]), (32, [X])] ∧
+    ¬ globalBlockNullifiersValid [] [] [X] [(16, [X])] ∧
+    ¬ globalBlockNullifiersValid [] [(16, [X])] [X] [] := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [globalBlockNullifiersValid] at h
+  · intro h; simp [globalBlockNullifiersValid] at h
+  · intro h; simp [globalBlockNullifiersValid] at h
+
+/-- **Exact `u64::MAX` Negative-Exponent Fee KAT (`fakeExp_u64_max_neg_one_kat`):**
+Pins the exact Rust/Lean consensus value at `F = 2^64 - 1`, `x = -1`, `den = 1`
+(`6_786_177_901_268_885_275 ≈ F / e`), matching Rust's exact `U256` `fake_exp(u64::MAX, -1, 1)`. -/
+theorem fakeExp_u64_max_neg_one_kat :
+    fakeExp (2 ^ 64 - 1) (-1) 1 = 6786177901268885275 := by
+  decide
+
 end PanZk.Layerless.Spine

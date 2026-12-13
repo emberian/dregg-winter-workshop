@@ -163,6 +163,7 @@ fn refusal_from_code(code: [u8; 2]) -> Option<Refusal> {
         [0, 15] => Refusal::Auth(NoCapability),
         [0, 16] => Refusal::Auth(UnboundIdentity),
         [0, 17] => Refusal::Auth(GenesisMismatch),
+        [0, 18] => Refusal::Auth(UnusedOrForeignDischarge),
         [1, 0] => Refusal::Tab(TabRefusal::UnauthorizedCaller),
         [1, 1] => Refusal::Tab(TabRefusal::BudgetExceeded),
         [1, 2] => Refusal::Tab(TabRefusal::GraceNotElapsed),
@@ -471,6 +472,15 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
             out.extend_from_slice(auction);
             put_u32(&mut out, *slot);
         }
+        count(&mut out, self.consumed_co_receipt_nullifiers.len());
+        for nf in &self.consumed_co_receipt_nullifiers {
+            out.extend_from_slice(nf);
+        }
+        count(&mut out, self.consumed_issuer_hooks.len());
+        for (asset, c48) in &self.consumed_issuer_hooks {
+            put_u64(&mut out, *asset);
+            out.extend_from_slice(c48);
+        }
         count(&mut out, self.paywords.len());
         for ((bushel, instance), anchor) in &self.paywords {
             put_u64(&mut out, *bushel);
@@ -702,6 +712,24 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
             if !out.dark_settled_slots.insert((d.arr()?, d.u32()?)) {
                 return Err(SpinedError::Malformed(
                     "duplicate settled dark-auction slot",
+                ));
+            }
+        }
+        let n = get_count(&mut d, 50)?;
+        out.consumed_co_receipt_nullifiers.clear();
+        for _ in 0..n {
+            if !out.consumed_co_receipt_nullifiers.insert(d.arr()?) {
+                return Err(SpinedError::Malformed(
+                    "duplicate consumed co-receipt nullifier",
+                ));
+            }
+        }
+        let n = get_count(&mut d, 56)?;
+        out.consumed_issuer_hooks.clear();
+        for _ in 0..n {
+            if !out.consumed_issuer_hooks.insert((d.u64()?, d.arr()?)) {
+                return Err(SpinedError::Malformed(
+                    "duplicate consumed issuer hook discharge",
                 ));
             }
         }

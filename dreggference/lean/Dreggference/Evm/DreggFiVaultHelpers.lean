@@ -74,6 +74,7 @@ def vMapEscOwnerRoot          : Nat := 206
 def vMapEscBusLo              : Nat := 207
 def vMapEscBusHi              : Nat := 208
 def vMapEscStatus             : Nat := 209
+def vMapEscRefundDeadline     : Nat := 210 -- `W5_09 C2` 2-phase refund challenge deadline
 
 -- Cancun EIP-1153 transient reentrancy & `FlashFillLock` (`activeLocks[lockKey]`) slots
 def vTSlotOuterMutex          : Nat := 1
@@ -407,6 +408,15 @@ def vFnTransferAssetOut : EvmFn := {
     ])
 }
 
+/-- Maximum proof-call byte length accepted by `_verifyProofCall` (`32,768 B`), unified with
+    `DreggFiSpineBridge` so all `Standard128` `PikkuFoldVerifier` envelopes (`12,072..17,070 B`)
+    pass cleanly through `DreggFiVault` spend & flash paths (`W5_08 #12`). -/
+def vaultMaxProofBytes : Nat := 0x8000
+
+/-- Return-buffer address for `_verifyProofCall` (`0x0f00`), strictly disjoint from the
+    `0x0600..0x0bff` scratch arena AND the `0x1000..0x9084` outbound proof-call buffer! -/
+def vaultProofRetBuf : Nat := 0x0f00
+
 /-- `fn[3] = _verifyProofCall`: `var 32 = vkDigest, var 33 = statementsRoot, var 34 = proofCdLenOff`
     -> `var 47 = 1` iff `proofVerifier.verifyReceipt(vk, stmts, proof)` returned `true`. -/
 def vFnVerifyProofCall : EvmFn := {
@@ -415,7 +425,7 @@ def vFnVerifyProofCall : EvmFn := {
     require (eLe (eAdd (getVar 34) (pushNat 32)) eCalldataSize) "InvalidProof()",
     setVar 37 (eCalldataLoad (getVar 34)), -- proof.length
     require
-      (eAnd (eLe (getVar 37) (pushNat 0x1800))
+      (eAnd (eLe (getVar 37) (pushNat vaultMaxProofBytes))
         (eLe (eAdd (eAdd (getVar 34) (pushNat 32)) (getVar 37)) eCalldataSize))
       "InvalidProof()",
     mstore (pushNat 0x1000) (pushWord (abiSelectorLeftWord "verifyReceipt(bytes32,bytes32,bytes)")),
@@ -426,11 +436,26 @@ def vFnVerifyProofCall : EvmFn := {
     mstore (eAdd (pushNat 0x1084) (getVar 37)) (pushNat 0),
     calldataCopy (pushNat 0x1084) (eAdd (getVar 34) (pushNat 32)) (getVar 37),
     setVar 38 (eAdd (pushNat 132) (eMul (pushNat 32) (eDiv (eAdd (getVar 37) (pushNat 31)) (pushNat 32)))),
-    mstore (pushNat 0x3000) (pushNat 0),
-    setVar 39 (eStaticCall eGas (eSload (pushNat vSlotProofVerifier)) (pushNat 0x1000) (getVar 38) (pushNat 0x3000) (pushNat 32)),
+    mstore (pushNat vaultProofRetBuf) (pushNat 0),
+    setVar 39 (eStaticCall eGas (eSload (pushNat vSlotProofVerifier)) (pushNat 0x1000) (getVar 38) (pushNat vaultProofRetBuf) (pushNat 32)),
     setVar 47
       (eAnd (getVar 39)
-        (eAnd (eGe eReturndataSize (pushNat 32)) (eEq (eMload (pushNat 0x3000)) (pushNat 1))))
+        (eAnd (eGe eReturndataSize (pushNat 32)) (eEq (eMload (pushNat vaultProofRetBuf)) (pushNat 1))))
+  ]
+}
+
+/-- `fn[4]` index: validates `CrossChainCoReceiptTerms` ABI padding at calldata offset `4` and
+    computes `intentId = eCrossChainIntentIdAt 4` into `var 47` (shared across all 5 cross-chain
+    entrypoints to keep `DreggFiVault.bin` well below EIP-170 `24,576 B`). -/
+def vFnIdxValidateCrossChainIntent : Nat := 4
+
+/-- `fn[4] = _validateCrossChainIntentAt4`: validates `CrossChainCoReceiptTerms` at cd offset `4`
+    using subroutine-private var `36`, then writes `eCrossChainIntentIdAt 4` to `var 47`. -/
+def vFnValidateCrossChainIntent : EvmFn := {
+  name := "_validateCrossChainIntentAt4"
+  body := seqList [
+    validateCrossChainTermsAbiAt 4 36,
+    setVar 47 (eCrossChainIntentIdAt 4)
   ]
 }
 

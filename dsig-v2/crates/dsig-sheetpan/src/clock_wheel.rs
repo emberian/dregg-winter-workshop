@@ -50,7 +50,7 @@ pub const CLOCK_WHEEL_MERKLE_DEPTH: usize = 8;
 const BUCKET_EMPTY_TAG: &[u8] = b"CLOCK_BUCKET_EMPTY_V1";
 const BUCKET_HASH_TAG: &[u8] = b"CLOCK_BUCKET_HASH_V1";
 const WHEEL_NODE_TAG: &[u8] = b"CLOCK_WHEEL_NODE_V1";
-const WHEEL_COMMIT_TAG: &[u8] = b"CLOCK_WHEEL_COMMIT_V1";
+const WHEEL_COMMIT_TAG: &[u8] = b"CLOCK_WHEEL_COMMIT_V2";
 const ITEM_MORTAL_TAG: &[u8] = b"CLOCK_ITEM_MORTAL_V1";
 const ITEM_CORECEIPT_TAG: &[u8] = b"CLOCK_ITEM_CORECEIPT_V1";
 const ITEM_HOLE_TAG: &[u8] = b"CLOCK_ITEM_HOLE_V1";
@@ -133,14 +133,26 @@ fn hash_wheel_node(left: &BinDigest, right: &BinDigest) -> BinDigest {
     out
 }
 
-fn hash_wheel_commit(cursor: u64, slots_root: &BinDigest) -> BinDigest {
-    let mut msg = [0u8; 21 + 8 + BIN_DIGEST_BYTES];
+fn hash_wheel_commit(cursor: u64, slots_root: &BinDigest, live_items: usize) -> BinDigest {
+    let mut msg = [0u8; 21 + 8 + BIN_DIGEST_BYTES + 8];
     msg[..21].copy_from_slice(WHEEL_COMMIT_TAG);
     msg[21..29].copy_from_slice(&cursor.to_le_bytes());
-    msg[29..].copy_from_slice(slots_root);
+    msg[29..29 + BIN_DIGEST_BYTES].copy_from_slice(slots_root);
+    msg[29 + BIN_DIGEST_BYTES..].copy_from_slice(&(live_items as u64).to_le_bytes());
     let mut out = [0u8; BIN_DIGEST_BYTES];
     turboshake256(&msg, DOMAIN_NFT_STATE, &mut out);
     out
+}
+
+/// Smallest tick `t > cursor` at which `(level, slot)` is visited by [`HierarchicalClockWheel::tick`]:
+/// `t % 64^level == 0` and `((t >> (6 * level)) & 63) == slot`. Returns `None` on `u64` overflow.
+#[inline]
+fn next_trigger_for_slot(cursor: u64, level: usize, slot: usize) -> Option<u64> {
+    let stride = wheel_level_stride(level);
+    let q = (cursor / stride).checked_add(1)?;
+    let cur_slot = (q & 63) as usize;
+    let delta_slots = ((slot + CLOCK_WHEEL_SLOTS - cur_slot) & 63) as u64;
+    q.checked_add(delta_slots)?.checked_mul(stride)
 }
 
 /// Trait implemented by items scheduled in [`HierarchicalClockWheel`].
@@ -162,12 +174,21 @@ pub struct WheelEntry<T> {
 #[derive(Clone, Debug)]
 struct ClockBucket<T> {
     entries: Vec<WheelEntry<T>>,
+    /// Cached per-entry `item_digest()` parallel to `entries`, avoiding `O(k)` re-hashing on every
+    /// insert or cascade.
+    item_digests: Vec<BinDigest>,
     digest: BinDigest,
 }
 
 impl<T: ClockWheelItem> ClockBucket<T> {
     fn new(empty_dig: BinDigest) -> Self {
-        Self { entries: Vec::new(), digest: empty_dig }
+        Self { entries: Vec::new(), item_digests: Vec::new(), digest: empty_dig }
+    }
+
+    #[inline]
+    fn push_with_digest(&mut self, entry: WheelEntry<T>, item_dig: BinDigest) {
+        self.entries.push(entry);
+        self.item_digests.push(item_dig);
     }
 
     fn recompute_digest(&mut self, level: usize, slot: usize, empty_dig: BinDigest) {
@@ -175,11 +196,12 @@ impl<T: ClockWheelItem> ClockBucket<T> {
             self.digest = empty_dig;
             return;
         }
-        // Order-independent canonical bucket digest: sort `(deadline, item_digest)` pairs.
+        // Order-independent canonical bucket digest: sort cached `(deadline, item_digest)` pairs.
         let mut keys: Vec<(u64, BinDigest)> = self
             .entries
             .iter()
-            .map(|e| (e.deadline, e.payload.item_digest()))
+            .zip(self.item_digests.iter())
+            .map(|(e, &dig)| (e.deadline, dig))
             .collect();
         keys.sort_unstable();
 
@@ -201,7 +223,13 @@ impl<T: ClockWheelItem> ClockBucket<T> {
 
     fn take_and_reset(&mut self, empty_dig: BinDigest) -> Vec<WheelEntry<T>> {
         self.digest = empty_dig;
+        self.item_digests.clear();
         core::mem::take(&mut self.entries)
+    }
+
+    fn take_with_digests_and_reset(&mut self, empty_dig: BinDigest) -> (Vec<WheelEntry<T>>, Vec<BinDigest>) {
+        self.digest = empty_dig;
+        (core::mem::take(&mut self.entries), core::mem::take(&mut self.item_digests))
     }
 
     fn payload_bytes(&self) -> usize {
@@ -213,10 +241,11 @@ impl<T: ClockWheelItem> ClockBucket<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockWheelCommit {
     pub cursor: u64,
-    /// Single `48 B` consensus root binding `(cursor, slots_root)`.
+    /// Single `48 B` consensus root binding `(cursor, slots_root, live_items)`.
     pub root: BinDigest,
     /// `48 B` binary Merkle root over all `4 x 64 = 256` slot bucket digests.
     pub slots_root: BinDigest,
+    /// Authenticated count of live items across all `256` buckets (bound into `root`).
     pub live_items: usize,
 }
 
@@ -231,7 +260,8 @@ pub struct ClockWheelSlotProof {
 }
 
 impl ClockWheelSlotProof {
-    /// Verify this bucket proof against `commit` in `O(1)` (`8` hashes).
+    /// Verify this bucket proof against `commit` in `O(1)` (`8` hashes), authenticating `cursor`,
+    /// `slots_root`, AND `live_items`.
     pub fn verify(&self, commit: &ClockWheelCommit) -> bool {
         if self.level >= CLOCK_WHEEL_LEVELS || self.slot >= CLOCK_WHEEL_SLOTS {
             return false;
@@ -246,7 +276,8 @@ impl ClockWheelSlotProof {
             };
             idx >>= 1;
         }
-        cur == commit.slots_root && hash_wheel_commit(commit.cursor, &cur) == commit.root
+        cur == commit.slots_root
+            && hash_wheel_commit(commit.cursor, &cur, commit.live_items) == commit.root
     }
 }
 
@@ -371,13 +402,14 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
         self.total_evictions
     }
 
-    /// Canonical `48 B` commitment over the wheel cursor and all `4 x 64` bucket digests.
+    /// Canonical `48 B` commitment over the wheel cursor, all `4 x 64` bucket digests, and
+    /// `live_items`.
     #[inline]
     pub fn commit(&self) -> ClockWheelCommit {
         let slots_root = self.merkle.root();
         ClockWheelCommit {
             cursor: self.cursor,
-            root: hash_wheel_commit(self.cursor, &slots_root),
+            root: hash_wheel_commit(self.cursor, &slots_root, self.live_items),
             slots_root,
             live_items: self.live_items,
         }
@@ -425,11 +457,20 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
         Ok(&self.buckets[level][slot].entries)
     }
 
-    /// **`O(1)` Schedule / Insert** via XOR-MSB wheel level selection + `O(1)` 6-hash Merkle update.
+    /// Iterate over every currently live [`WheelEntry`] across all `4 x 64` buckets.
+    pub fn iter_live_entries(&self) -> impl Iterator<Item = &WheelEntry<T>> {
+        self.buckets
+            .iter()
+            .flat_map(|lvl| lvl.iter())
+            .flat_map(|b| b.entries.iter())
+    }
+
+    /// **`O(1)` Schedule / Insert** via XOR-MSB wheel level selection + `O(1)` 8-hash Merkle update.
     pub fn schedule(&mut self, deadline: u64, payload: T) -> Result<(usize, usize), ClockWheelError> {
         let (level, slot) = select_wheel_level_and_slot(self.cursor, deadline)?;
+        let item_dig = payload.item_digest();
         let bucket = &mut self.buckets[level][slot];
-        bucket.entries.push(WheelEntry { deadline, payload });
+        bucket.push_with_digest(WheelEntry { deadline, payload }, item_dig);
         bucket.recompute_digest(level, slot, self.empty_dig);
         let dig = bucket.digest;
         self.merkle.set_slot_digest(level, slot, dig);
@@ -437,8 +478,11 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
         Ok((level, slot))
     }
 
-    /// **`O(1)` Upsert** an item in the unique `(level, slot)` for `deadline`: if an existing entry
-    /// matches `matcher`, mutates it in place via `updater`; otherwise inserts `creator()`.
+    /// **100% Transactional `O(1)` Upsert** in the unique `(level, slot)` for `deadline`:
+    /// if an existing entry matches `matcher`, runs `updater` on a staged clone and commits it
+    /// **only** on `Ok`; otherwise creates and updates a fresh payload and inserts it only on `Ok`.
+    /// On `Err`, live payload, bucket digest, Merkle root, and `live_items` remain bit-for-bit
+    /// unchanged.
     pub fn upsert<R, E, M, C, U>(
         &mut self,
         deadline: u64,
@@ -447,6 +491,7 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
         updater: U,
     ) -> Result<R, E>
     where
+        T: Clone,
         E: From<ClockWheelError>,
         M: Fn(&WheelEntry<T>) -> bool,
         C: FnOnce() -> Result<T, E>,
@@ -454,12 +499,18 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
     {
         let (level, slot) = select_wheel_level_and_slot(self.cursor, deadline)?;
         let bucket = &mut self.buckets[level][slot];
-        let result = if let Some(existing) = bucket.entries.iter_mut().find(|e| matcher(e)) {
-            updater(&mut existing.payload)?
+        let result = if let Some(pos) = bucket.entries.iter().position(&matcher) {
+            let mut staged = bucket.entries[pos].payload.clone();
+            let res = updater(&mut staged)?;
+            let new_dig = staged.item_digest();
+            bucket.entries[pos].payload = staged;
+            bucket.item_digests[pos] = new_dig;
+            res
         } else {
             let mut fresh = creator()?;
             let res = updater(&mut fresh)?;
-            bucket.entries.push(WheelEntry { deadline, payload: fresh });
+            let new_dig = fresh.item_digest();
+            bucket.push_with_digest(WheelEntry { deadline, payload: fresh }, new_dig);
             self.live_items += 1;
             res
         };
@@ -472,7 +523,8 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
     /// **`O(1)` Amortized Tick Advance (`cursor -> cursor + 1`) & Whole-Bucket `0`-Byte Eviction:**
     ///
     /// - Cascades higher level `L ∈ {3, 2, 1}` ONLY when `new_cursor % 64^L == 0`;
-    /// - Re-inserts live cascaded items (`deadline > new_cursor`) into strictly lower levels `L' < L`;
+    /// - Groups cascaded items by destination bucket and recomputes each affected destination
+    ///   bucket's digest and Merkle path **once** (`O(k log k)` instead of `O(k^2 log k)`);
     /// - Evicts all items with `deadline == new_cursor` and resets Level-0 slot `new_cursor & 63`
     ///   to `0` bytes!
     pub fn tick(&mut self) -> Result<TickOutcome<T>, ClockWheelError> {
@@ -482,6 +534,8 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
         let mut evicted = Vec::new();
         let mut cascaded_items = 0usize;
         let mut highest_cascade_level = 0usize;
+        let mut dirty_flags = [[false; CLOCK_WHEEL_SLOTS]; CLOCK_WHEEL_LEVELS];
+        let mut dirty_coords: Vec<(usize, usize)> = Vec::new();
 
         // Cascade from highest triggered level down to level 1 (only when `new_cursor % 64^L == 0`).
         for level in (1..CLOCK_WHEEL_LEVELS).rev() {
@@ -491,10 +545,11 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
                     highest_cascade_level = level;
                 }
                 let slot = ((new_cursor >> (CLOCK_WHEEL_BITS_PER_LEVEL * level as u32)) & 63) as usize;
-                let drained = self.buckets[level][slot].take_and_reset(self.empty_dig);
-                if !drained.is_empty() {
+                let (drained_entries, drained_digests) =
+                    self.buckets[level][slot].take_with_digests_and_reset(self.empty_dig);
+                if !drained_entries.is_empty() {
                     self.merkle.set_slot_digest(level, slot, self.empty_dig);
-                    for entry in drained {
+                    for (entry, item_dig) in drained_entries.into_iter().zip(drained_digests.into_iter()) {
                         if entry.deadline <= new_cursor {
                             self.live_items -= 1;
                             self.total_evictions += 1;
@@ -506,17 +561,25 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
                                 dst_lvl < level,
                                 "cascaded item must move to a strictly lower wheel level"
                             );
-                            let dst = &mut self.buckets[dst_lvl][dst_slot];
-                            dst.entries.push(entry);
-                            dst.recompute_digest(dst_lvl, dst_slot, self.empty_dig);
-                            let dig = dst.digest;
-                            self.merkle.set_slot_digest(dst_lvl, dst_slot, dig);
+                            self.buckets[dst_lvl][dst_slot].push_with_digest(entry, item_dig);
+                            if !dirty_flags[dst_lvl][dst_slot] {
+                                dirty_flags[dst_lvl][dst_slot] = true;
+                                dirty_coords.push((dst_lvl, dst_slot));
+                            }
                             cascaded_items += 1;
                             self.total_cascades += 1;
                         }
                     }
                 }
             }
+        }
+
+        // Recompute each cascaded destination bucket's digest and Merkle path once!
+        for (dst_lvl, dst_slot) in dirty_coords {
+            let dst = &mut self.buckets[dst_lvl][dst_slot];
+            dst.recompute_digest(dst_lvl, dst_slot, self.empty_dig);
+            let dig = dst.digest;
+            self.merkle.set_slot_digest(dst_lvl, dst_slot, dig);
         }
 
         // Whole-bucket `O(1)` Level-0 eviction to `0` bytes!
@@ -540,8 +603,31 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
         })
     }
 
+    /// Find the smallest tick `t > self.cursor` at which any non-empty bucket triggers a cascade
+    /// or Level-0 eviction.
+    fn next_non_empty_trigger(&self) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for level in 0..CLOCK_WHEEL_LEVELS {
+            for slot in 0..CLOCK_WHEEL_SLOTS {
+                if !self.buckets[level][slot].entries.is_empty() {
+                    if let Some(t) = next_trigger_for_slot(self.cursor, level, slot) {
+                        best = Some(match best {
+                            Some(cur) => cur.min(t),
+                            None => t,
+                        });
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// Monotonically advance `cursor` to `target_cursor`, returning all evicted items.
-    /// If `target_cursor - cursor >= CLOCK_WHEEL_SPAN`, wipes all `256` slots in `O(1)` (`256` ops).
+    ///
+    /// - If `live_items == 0`, advances in `O(1)` (zero tick iterations even across `2^24 - 1` ticks);
+    /// - If `target_cursor - cursor >= CLOCK_WHEEL_SPAN`, wipes all `256` slots in `O(1)` (`256` ops);
+    /// - Otherwise fast-skips empty spans directly between non-empty cascade/eviction triggers,
+    ///   producing bit-for-bit identical state, evictions, and cascade counts to single-stepping!
     pub fn advance_to(&mut self, target_cursor: u64) -> Result<Vec<WheelEntry<T>>, ClockWheelError> {
         if target_cursor < self.cursor {
             return Err(ClockWheelError::CursorRegression {
@@ -550,6 +636,10 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
             });
         }
         if target_cursor == self.cursor {
+            return Ok(Vec::new());
+        }
+        if self.live_items == 0 {
+            self.cursor = target_cursor;
             return Ok(Vec::new());
         }
         let mut all_evicted = Vec::new();
@@ -570,8 +660,18 @@ impl<T: ClockWheelItem> HierarchicalClockWheel<T> {
             return Ok(all_evicted);
         }
         while self.cursor < target_cursor {
-            let outcome = self.tick()?;
-            all_evicted.extend(outcome.evicted);
+            match self.next_non_empty_trigger() {
+                Some(next_t) if next_t <= target_cursor => {
+                    // Every tick in `(self.cursor, next_t)` hits only empty slots across all levels.
+                    self.cursor = next_t - 1;
+                    let outcome = self.tick()?;
+                    all_evicted.extend(outcome.evicted);
+                }
+                _ => {
+                    self.cursor = target_cursor;
+                    break;
+                }
+            }
         }
         Ok(all_evicted)
     }
@@ -691,6 +791,19 @@ impl MortalClockWheel {
         )
     }
 
+    /// Restore an authenticated live [`MortalGapBucket`] directly at `deadline` (used when
+    /// deserializing snapshots). Rejects expired, out-of-horizon, wrong-depth, or duplicate entries.
+    pub fn restore_bucket(&mut self, deadline: u64, bucket: MortalGapBucket) -> Result<(), ClockWheelError> {
+        if bucket.tree.depth() != self.nft_depth || bucket.expiry_era != deadline {
+            return Err(ClockWheelError::GapNft(GapNftError::InvalidDepth));
+        }
+        if self.bucket(deadline).is_some() {
+            return Err(ClockWheelError::GapNft(GapNftError::DuplicateNullifier));
+        }
+        self.wheel.schedule(deadline, bucket)?;
+        Ok(())
+    }
+
     /// Look up the [`MortalGapBucket`] for `expiry_era` in `O(1)`.
     pub fn bucket(&self, expiry_era: u64) -> Option<&MortalGapBucket> {
         let entries = self.wheel.entries_for_deadline(expiry_era).ok()?;
@@ -703,6 +816,24 @@ impl MortalClockWheel {
     /// Check whether `nf` is already spent in `expiry_era`'s mortal bucket in `O(1)` bucket lookup.
     pub fn contains_nullifier(&self, expiry_era: u64, nf: &Digest50) -> bool {
         self.bucket(expiry_era).is_some_and(|b| b.contains_nullifier(nf))
+    }
+
+    /// Check whether `nf` is already spent in **any** currently live mortal bucket across the wheel
+    /// (enforcing global cross-bucket uniqueness).
+    pub fn contains_nullifier_any_live(&self, nf: &Digest50) -> bool {
+        self.wheel
+            .iter_live_entries()
+            .any(|e| e.payload.contains_nullifier(nf))
+    }
+
+    /// Iterate over all currently live [`MortalGapBucket`]s in the wheel.
+    pub fn iter_live_buckets(&self) -> impl Iterator<Item = &MortalGapBucket> {
+        self.wheel.iter_live_entries().map(|e| &e.payload)
+    }
+
+    /// Resident leaf payload bytes for `expiry_era`'s bucket (`0` once evicted).
+    pub fn bytes_for_expiry(&self, expiry_era: u64) -> usize {
+        self.bucket(expiry_era).map_or(0, |b| b.payload_bytes())
     }
 
     /// Advance the era clock by 1, evicting all buckets with `expiry_era == new_era` to `0` bytes.
@@ -928,5 +1059,71 @@ mod tests {
         assert_eq!(ev_rest.len(), 1);
         assert_eq!(mw.live_payload_bytes(), 0);
         assert_eq!(mw.expired_retained_bytes(), 0);
+    }
+
+    #[test]
+    fn upsert_rollback_authenticated_live_items_and_fast_skip_parity() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct TestPayload(u64);
+        impl ClockWheelItem for TestPayload {
+            fn item_digest(&self) -> BinDigest {
+                let mut out = [0u8; BIN_DIGEST_BYTES];
+                out[..8].copy_from_slice(&self.0.to_le_bytes());
+                out
+            }
+            fn payload_bytes(&self) -> usize {
+                8
+            }
+        }
+
+        // 1. Transactional upsert: failing updater that mutates payload MUST roll back completely.
+        let mut w = HierarchicalClockWheel::<TestPayload>::new(10);
+        w.schedule(25, TestPayload(111)).unwrap();
+        let commit_before = w.commit();
+        let err: Result<(), ClockWheelError> = w.upsert(
+            25,
+            |e| e.deadline == 25,
+            || Ok(TestPayload(0)),
+            |p| {
+                p.0 = 999; // hostile in-place mutation before error
+                Err(ClockWheelError::CursorOverflow)
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(w.commit(), commit_before);
+        assert_eq!(w.entries_for_deadline(25).unwrap()[0].payload, TestPayload(111));
+
+        // 2. Authenticated `live_items` in ClockWheelCommit: tampering `live_items` invalidates proofs.
+        let (lvl, slot) = select_wheel_level_and_slot(10, 25).unwrap();
+        let proof = w.slot_proof(lvl, slot).unwrap();
+        assert!(proof.verify(&commit_before));
+        let mut forged = commit_before;
+        forged.live_items = 999;
+        assert!(!proof.verify(&forged), "live_items must be authenticated in ClockWheelCommit.root");
+
+        // 3. Fast-skip `advance_to` parity with single-stepping across multi-level cascades & empty spans.
+        let mut w_fast = HierarchicalClockWheel::<TestPayload>::new(0);
+        let mut w_step = HierarchicalClockWheel::<TestPayload>::new(0);
+        for (idx, &dl) in [1u64, 63, 64, 65, 4_096, 4_100, 4_160, 4_161].iter().enumerate() {
+            w_fast.schedule(dl, TestPayload(idx as u64)).unwrap();
+            w_step.schedule(dl, TestPayload(idx as u64)).unwrap();
+        }
+        let ev_fast = w_fast.advance_to(4_200).unwrap();
+        let mut ev_step = Vec::new();
+        while w_step.cursor() < 4_200 {
+            ev_step.extend(w_step.tick().unwrap().evicted);
+        }
+        assert_eq!(ev_fast, ev_step);
+        assert_eq!(w_fast.commit(), w_step.commit());
+        assert_eq!(w_fast.total_cascades(), w_step.total_cascades());
+
+        // 4. Empty-wheel / sparse `CLOCK_WHEEL_SPAN - 1` advance completes in O(1) without 16M loops!
+        let mut w_huge = HierarchicalClockWheel::<TestPayload>::new(0);
+        assert!(w_huge.advance_to(CLOCK_WHEEL_SPAN - 1).unwrap().is_empty());
+        assert_eq!(w_huge.cursor(), CLOCK_WHEEL_SPAN - 1);
+        w_huge.schedule(CLOCK_WHEEL_SPAN + 50, TestPayload(42)).unwrap();
+        let ev_cross = w_huge.advance_to(CLOCK_WHEEL_SPAN + 50).unwrap();
+        assert_eq!(ev_cross.len(), 1);
+        assert_eq!(ev_cross[0].payload, TestPayload(42));
     }
 }

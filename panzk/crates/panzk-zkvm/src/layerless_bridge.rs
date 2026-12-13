@@ -263,6 +263,34 @@ impl CrossAnchorBusLink {
         Ok(link)
     }
 
+    /// Construct a bridge-ready [`CrossAnchorBusLink`] from a [`Pool5CellValuePort`] PLUS its
+    /// matching verified `DRGPOOL5` fill terms `(sell_mint, buy_mint, sold_amount, min_buy_required)`
+    /// (`F-3`: populates `pool5_c_bus32` so `Pool5CellValuePort` can enter `bridge_cross_anchor_fill`!).
+    pub fn from_pool5_cell_port_with_fill(
+        port: &Pool5CellValuePort,
+        bus_salt: [u8; 32],
+        sell_mint: &[u8; 32],
+        buy_mint: &[u8; 32],
+        sold_amount: u64,
+        min_buy_required: u64,
+    ) -> Result<Self, LayerlessBridgeError> {
+        let link = Self::with_salt_bytes(
+            port.bus_schema,
+            port.payload_words,
+            bus_salt,
+            Some((sell_mint, buy_mint, sold_amount, min_buy_required)),
+        )?;
+        if link.commit48 != port.bus_commit48
+            || link.commit256 != port.bus_commit256
+            || link.lifted_commit48 != port.lifted_commit48
+        {
+            return Err(LayerlessBridgeError::CrossAnchorBusMismatch(
+                "CrossAnchorBusLink does not match Pool5CellValuePort DRGLINK/BUS/v1 commitments",
+            ));
+        }
+        Ok(link)
+    }
+
     /// Re-derive all four commitments from `(schema_id, payload_words, bus_salt)` and check exact
     /// agreement with `expected_pool5_terms`.
     pub fn verify_integrity(
@@ -708,6 +736,13 @@ impl ZkSpineOutboxSettlement {
                 "statements_root does not match SpineOutboxClaim".into(),
             ));
         }
+        // `M-11`: re-encode and verify canonical `claim_ix_body` equality before proof verification!
+        let expected_body = encode_spine_claim_body(&self.claim);
+        if self.claim_ix_body != expected_body {
+            return Err(LayerlessBridgeError::SpineOutbox(
+                "claim_ix_body does not canonically encode claim".into(),
+            ));
+        }
         let circuit = pinned_prefix_spine_d4_circuit()?;
         let pub_io = self.claim.public_words(program_id);
         let ctx = [PROTOCOL_SPINE_OUTBOX_ZK, &self.claim_ix_body[..]].concat();
@@ -776,7 +811,13 @@ impl LayerlessBridgeSolver {
                 "expected TurnProof::BatchCoReceipt",
             ));
         };
-        let sub = bushel_host.accept_batch_co_receipt(batch)?;
+        let sub = bushel_host.accept_batch_co_receipt_with_anchor(
+            batch,
+            &anchor_tct_root,
+            era_idx,
+            self.native_spine_asset,
+            burned_fee,
+        )?;
         if sub.accepted().is_none() {
             return Err(LayerlessBridgeError::CrossAnchorBusMismatch(
                 "BushelHost refused DarkFba BatchCoReceipt",
@@ -813,7 +854,13 @@ impl LayerlessBridgeSolver {
                 "expected TurnProof::BatchCoReceipt",
             ));
         };
-        let sub = bushel_host.accept_batch_co_receipt(batch)?;
+        let sub = bushel_host.accept_batch_co_receipt_with_anchor(
+            batch,
+            &anchor_tct_root,
+            era_idx,
+            self.native_spine_asset,
+            burned_fee,
+        )?;
         if sub.accepted().is_none() {
             return Err(LayerlessBridgeError::CrossAnchorBusMismatch(
                 "BushelHost refused matcher-fee BatchCoReceipt",
@@ -920,14 +967,22 @@ impl LayerlessBridgeSolver {
         }
         let traded_asset = d.asset;
         let traded_amount = 0u64.wrapping_sub(d.delta);
-
-        // Verify cross-anchor `DRGLINK/BUS/v1` `commit48` agreement when the CoReceipt carries a SemBus gate:
-        if let Some(dis) = &fill.sem_bus_discharge {
-            if &dis.commit48 != bus_link.commit48() && &dis.commit48 != bus_link.lifted_commit48() {
-                return Err(LayerlessBridgeError::CrossAnchorBusMismatch(
-                    "CounterpartyFill SemBus commit48 does not match CrossAnchorBusLink",
-                ));
-            }
+        // `H-9`: establish economic equality between off-chain co-receipt `traded_amount` and
+        // Solana `DRGPOOL5` `sold_amount`, and require mandatory `SemBusPredicateDischarge`!
+        if traded_amount != sold_amount {
+            return Err(LayerlessBridgeError::CrossAnchorBusMismatch(
+                "off-chain CoReceipt traded_amount does not equal DRGPOOL5 sold_amount",
+            ));
+        }
+        let dis = fill.sem_bus_discharge.as_ref().ok_or(
+            LayerlessBridgeError::CrossAnchorBusMismatch(
+                "cross-anchor fill requires mandatory SemBusPredicateDischarge",
+            ),
+        )?;
+        if &dis.commit48 != bus_link.commit48() && &dis.commit48 != bus_link.lifted_commit48() {
+            return Err(LayerlessBridgeError::CrossAnchorBusMismatch(
+                "CounterpartyFill SemBus commit48 does not match CrossAnchorBusLink",
+            ));
         }
         let c_bus32 = bus_link.pool5_c_bus32().ok_or(
             LayerlessBridgeError::CrossAnchorBusMismatch(
@@ -1057,7 +1112,13 @@ impl LayerlessBridgeSolver {
                 "expected TurnProof::CoReceipt",
             ));
         };
-        let sub = bushel_host.accept_co_receipt(assembled)?;
+        let sub = bushel_host.accept_co_receipt_with_anchor(
+            assembled,
+            &anchor_tct_root,
+            era_idx,
+            self.native_spine_asset,
+            burned_fee,
+        )?;
         if sub.accepted().is_none() {
             return Err(LayerlessBridgeError::CrossAnchorBusMismatch(
                 "BushelHost refused cross-anchor AssembledCoReceipt",
