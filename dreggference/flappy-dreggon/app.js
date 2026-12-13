@@ -41,6 +41,47 @@ const TILE_PX = 44; // 12 * 44 = 528 px arena height
 const MM_CELL = 28; // Mapmaker cell size (64 * 28 = 1792 px)
 const MM_TOP_RULER = 24;
 
+const MICRO_DRG_SCALE = 1_000_000n;
+const U64_MAX = 18_446_744_073_709_551_615n;
+
+/**
+ * Exact BigInt decimal parser for DRG -> micro-DRG (`W5_10 #23`):
+ * never passes through IEEE-754 Number, validates canonical syntax and `0 <= micro <= u64::MAX`.
+ */
+function parseDrgToMicroDrg(raw) {
+  const s = String(raw ?? "").trim();
+  if (!/^\d+(?:\.\d{1,6})?$/.test(s)) {
+    throw new Error(`Invalid DRG amount "${s}" (expected canonical non-negative decimal with <= 6 decimals)`);
+  }
+  const [wholeStr, fracStr = ""] = s.split(".");
+  const fracPadded = fracStr.padEnd(6, "0");
+  const micro = BigInt(wholeStr) * MICRO_DRG_SCALE + BigInt(fracPadded);
+  if (micro < 0n || micro > U64_MAX) {
+    throw new Error("DRG amount exceeds u64::MAX atomic micro-DRG units");
+  }
+  return micro;
+}
+
+/** Exact BigInt formatter for atomic micro-DRG -> canonical DRG decimal string (`W5_10 #23`). */
+function formatMicroDrg(microRaw) {
+  const micro = typeof microRaw === "bigint" ? microRaw : BigInt(String(microRaw ?? "0"));
+  const whole = micro / MICRO_DRG_SCALE;
+  const rem = micro % MICRO_DRG_SCALE;
+  if (rem === 0n) return whole.toString();
+  const frac = rem.toString().padStart(6, "0").replace(/0+$/, "");
+  return `${whole.toString()}.${frac}`;
+}
+
+const domTextCache = new WeakMap();
+function setTextIfChanged(node, val) {
+  if (!node) return;
+  const s = String(val);
+  if (domTextCache.get(node) !== s) {
+    node.textContent = s;
+    domTextCache.set(node, s);
+  }
+}
+
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
@@ -110,12 +151,13 @@ class FlappyWasm {
   }
 
   loadBuiltin(presetId, fogEnabled, bountyEnabled, bountyMicroDrg) {
+    const micro = typeof bountyMicroDrg === "bigint" ? bountyMicroDrg : BigInt(bountyMicroDrg);
     return this.withSeed32((seedPtr) => {
       const rc = this.exports.fd_load_builtin(
         presetId,
         fogEnabled ? 1 : 0,
         bountyEnabled ? 1 : 0,
-        BigInt(bountyMicroDrg),
+        micro,
         seedPtr,
       );
       return this.readResultJson(rc);
@@ -130,12 +172,26 @@ class FlappyWasm {
   }
 
   setBounty(enabled, bountyMicroDrg) {
-    const rc = this.exports.fd_set_bounty(enabled ? 1 : 0, BigInt(bountyMicroDrg));
-    return this.readResultJson(rc);
+    const micro = typeof bountyMicroDrg === "bigint" ? bountyMicroDrg : BigInt(bountyMicroDrg);
+    return this.withSeed32((seedPtr) => {
+      const rc = this.exports.fd_set_bounty(enabled ? 1 : 0, micro, seedPtr);
+      return this.readResultJson(rc);
+    });
+  }
+
+  /** Atomic lockstep physics + Fog-of-War Merkle + Causal VOLE step (`FD-05`). */
+  stepFrame(flap) {
+    const rc = this.exports.fd_step_frame(flap ? 1 : 0);
+    if (rc < 0) {
+      throw new Error(this.readResultText() || "Atomic stepFrame failed");
+    }
+    return rc === 1;
   }
 
   stepPhysics(flap) {
-    return this.exports.fd_step_physics(flap ? 1 : 0) === 1;
+    const rc = this.exports.fd_step_physics(flap ? 1 : 0);
+    if (rc < 0) throw new Error(this.readResultText() || "stepPhysics failed");
+    return rc === 1;
   }
 
   stepCausalVole() {
@@ -215,6 +271,10 @@ class FlappyWasm {
       this.readResultJson(vrc);
       return { ...data, proveMs, verifyMs };
     });
+  }
+
+  exportSealedProof() {
+    return this.readResultJson(this.exports.fd_export_sealed_proof());
   }
 
   verifyTamperedScore(score) {
@@ -394,6 +454,9 @@ const el = {
   bountyAppTag: document.getElementById("bounty-app-tag"),
   bountyNoteCm: document.getElementById("bounty-note-cm"),
   btnSealProof: document.getElementById("btn-seal-proof"),
+  btnExportProof: document.getElementById("btn-export-proof"),
+  btnClaimBounty: document.getElementById("btn-claim-bounty"),
+  inputClaimUrl: document.getElementById("input-claim-url"),
   btnTamperScore: document.getElementById("btn-tamper-score"),
   proofResult: document.getElementById("proof-result"),
   prStatusBadge: document.getElementById("pr-status-badge"),
@@ -406,6 +469,7 @@ const el = {
   prBounty: document.getElementById("pr-bounty"),
   prTape: document.getElementById("pr-tape"),
   prAttest: document.getElementById("pr-attest"),
+  claimResult: document.getElementById("claim-result"),
   tamperResult: document.getElementById("tamper-result"),
 
   // Mapmaker
@@ -428,14 +492,24 @@ const gctx = el.gameCanvas.getContext("2d");
 const mmctx = el.mmCanvas.getContext("2d");
 
 // ============================================================================
-// Sync & UI Updates
+// Sync & UI Updates (once per rendered frame, dirty-checked DOM writes, #30)
 // ============================================================================
-function syncBuffersFromWasm() {
+function syncPlayBuffersFromWasm() {
   hud = wasm.getHud();
   visibleTiles = wasm.readVisibleTiles();
-  editorTiles = wasm.readEditorTiles();
   ashTimers = wasm.readAshTimers();
   collectedCrystals = wasm.readCollectedCrystals();
+}
+
+function syncBuffersFromWasm(includeEditor = false) {
+  syncPlayBuffersFromWasm();
+  if (includeEditor || activeTab === "mapmaker") {
+    try {
+      editorTiles = wasm.readEditorTiles();
+    } catch {
+      // Withheld during active Fog-of-War play (`FD-08`).
+    }
+  }
 }
 
 function resetRunUIState() {
@@ -449,48 +523,53 @@ function resetRunUIState() {
   prevRevealedCols = hud.revealedCols;
   el.proofResult.classList.add("hidden");
   el.tamperResult.classList.add("hidden");
+  el.claimResult.classList.add("hidden");
   el.voleCheatOut.classList.add("hidden");
   el.keeperCheatOut.classList.add("hidden");
   el.btnTamperScore.disabled = true;
+  el.btnExportProof.disabled = true;
+  el.btnClaimBounty.disabled = true;
   el.endOverlay.classList.add("hidden");
   el.startOverlay.classList.remove("hidden");
-  el.overlayTitle.textContent = hud.dungeonName;
+  setTextIfChanged(el.overlayTitle, hud.dungeonName);
   updateHudDom();
-  refreshMapmakerExport();
+  if (!hud.fogEnabled || activeTab === "mapmaker") {
+    refreshMapmakerExport();
+  }
 }
 
 function updateHudDom() {
   if (!hud) return;
-  el.hdrFps.textContent = fpsEma.toFixed(1);
-  el.hdrVoleUs.textContent = `${avgVoleUs.toFixed(1)} µs`;
-  el.hdrVerifiedTicks.textContent = String(hud.voleTicksVerified);
+  setTextIfChanged(el.hdrFps, fpsEma.toFixed(1));
+  setTextIfChanged(el.hdrVoleUs, `${avgVoleUs.toFixed(1)} µs`);
+  setTextIfChanged(el.hdrVerifiedTicks, hud.voleTicksVerified);
 
-  el.cvAvgUs.textContent = `${avgVoleUs.toFixed(1)} µs/tick`;
-  el.cvLastUs.textContent = `${Math.round(avgVoleUs > 0 ? 1_000_000 / avgVoleUs : 0).toLocaleString()} Hz cap`;
-  el.cvTicks.textContent = String(hud.voleTicksVerified);
-  el.cvGates.textContent = String(hud.voleTotalGates);
-  el.cvBitmap.textContent = `seq ${hud.bitmapHighWater} (${hud.bitmapTail0.slice(-6)})`;
-  el.cvPktBytes.textContent = `${hud.voleLastPacketBytes} B`;
-  el.cvRoot.textContent = shortHex(hud.causalVoleRoot);
+  setTextIfChanged(el.cvAvgUs, `${avgVoleUs.toFixed(1)} µs/tick`);
+  setTextIfChanged(el.cvLastUs, `${Math.round(avgVoleUs > 0 ? 1_000_000 / avgVoleUs : 0).toLocaleString()} Hz cap`);
+  setTextIfChanged(el.cvTicks, hud.voleTicksVerified);
+  setTextIfChanged(el.cvGates, hud.voleTotalGates);
+  setTextIfChanged(el.cvBitmap, `seq ${hud.bitmapHighWater} (${hud.bitmapTail0.slice(-6)})`);
+  setTextIfChanged(el.cvPktBytes, `${hud.voleLastPacketBytes} B`);
+  setTextIfChanged(el.cvRoot, shortHex(hud.causalVoleRoot));
   el.cvRoot.title = hud.causalVoleRoot;
 
-  el.badgeFogState.textContent = hud.fogEnabled ? `FOG R=${hud.visionRadius}` : "OPEN MAP";
+  setTextIfChanged(el.badgeFogState, hud.fogEnabled ? `FOG R=${hud.visionRadius}` : "OPEN MAP");
   el.badgeFogState.className = hud.fogEnabled ? "pill pill-gold" : "pill pill-cyan";
-  el.fogRevealed.textContent = `${hud.revealedCols} / ${GRID_W}`;
-  el.fogVerified.textContent = String(hud.merkleRevealsVerified);
-  el.fogProofBytes.textContent = `${hud.lastProofBytes} B`;
-  el.fogRejects.textContent = String(hud.merkleRejects);
-  el.fogRoot.textContent = shortHex(hud.dungeonRoot);
+  setTextIfChanged(el.fogRevealed, `${hud.revealedCols} / ${GRID_W}`);
+  setTextIfChanged(el.fogVerified, hud.merkleRevealsVerified);
+  setTextIfChanged(el.fogProofBytes, `${hud.lastProofBytes} B`);
+  setTextIfChanged(el.fogRejects, hud.merkleRejects);
+  setTextIfChanged(el.fogRoot, shortHex(hud.dungeonRoot));
   el.fogRoot.title = hud.dungeonRoot;
 
-  const drgVal = Math.round(hud.bountyAmount / 1_000_000);
-  el.lblBountyDrg.textContent = String(drgVal);
-  el.bountyAppTag.textContent = shortHex(hud.bountyAppTag);
+  const drgStr = formatMicroDrg(hud.bountyAmountStr ?? hud.bountyAmount);
+  setTextIfChanged(el.lblBountyDrg, drgStr);
+  setTextIfChanged(el.bountyAppTag, shortHex(hud.bountyAppTag));
   el.bountyAppTag.title = hud.bountyAppTag;
-  el.bountyNoteCm.textContent = shortHex(hud.bountyNoteCommit);
+  setTextIfChanged(el.bountyNoteCm, shortHex(hud.bountyNoteCommit));
   el.bountyNoteCm.title = hud.bountyNoteCommit;
 
-  el.mmRoot.textContent = hud.editorRoot;
+  setTextIfChanged(el.mmRoot, hud.editorRoot);
   el.customBadge.classList.toggle("hidden", hud.presetId !== 99);
   for (const btn of el.presetBtns) {
     btn.classList.toggle("active", Number(btn.dataset.preset) === hud.presetId);
@@ -507,15 +586,20 @@ function showEndOverlay() {
   el.endCrystals.textContent = `${hud.crystals}/${hud.totalCrystals}`;
   el.endPortals.textContent = String(hud.portalsUsed);
   el.endVoleUs.textContent = `${avgVoleUs.toFixed(1)} µs`;
-  el.endBountyStatus.textContent = cleared && hud.bountyEnabled ? `CLAIM ${Math.round(hud.bountyAmount / 1_000_000)} DRG` : "LOCKED";
+  const drgStr = formatMicroDrg(hud.bountyAmountStr ?? hud.bountyAmount);
+  el.endBountyStatus.textContent = cleared && hud.bountyEnabled ? `SEAL TO CLAIM ${drgStr} DRG` : "LOCKED";
   el.endBountyStatus.style.color = cleared && hud.bountyEnabled ? "var(--gold)" : "var(--text-dim)";
   el.endOverlay.classList.remove("hidden");
 }
 
 function refreshMapmakerExport() {
-  const exp = wasm.exportLevelCode();
-  el.mmRoot.textContent = exp.editorRoot;
-  el.txtLevelCode.value = exp.levelCode;
+  try {
+    const exp = wasm.exportLevelCode();
+    el.mmRoot.textContent = exp.editorRoot;
+    el.txtLevelCode.value = exp.levelCode;
+  } catch {
+    // Level export withheld during active Fog-of-War play (`FD-08`).
+  }
 }
 
 // ============================================================================
@@ -574,28 +658,29 @@ function triggerFlapInput() {
   queuedFlap = true;
 }
 
-function stepOneFrame(forceFlap = null) {
+/** Execute ONE atomic lockstep physics + causal VOLE substep (no JSON parse / DOM write, #30). */
+function stepSubstepCore(forceFlap = null) {
   if (!wasm || !hud || hud.status !== STATUS.RUNNING) return false;
 
   const flap = forceFlap !== null ? forceFlap : (queuedFlap || (autopilotOn && computeAutopilotFlap()));
   queuedFlap = false;
 
-  const advanced = wasm.stepPhysics(flap);
-  if (!advanced) return false;
-
-  // Time ONLY the pure Rust-WASM GF(2^320) QuickSilver Causal VOLE prove + verify!
   const tv0 = performance.now();
-  wasm.stepCausalVole();
+  const advanced = wasm.stepFrame(flap);
   const voleUs = (performance.now() - tv0) * 1000;
+  if (!advanced) return false;
 
   lastVoleUs = voleUs;
   voleSamplesUs.push(voleUs);
   if (voleSamplesUs.length > 60) voleSamplesUs.shift();
   avgVoleUs = voleSamplesUs.reduce((a, b) => a + b, 0) / voleSamplesUs.length;
+  return true;
+}
 
-  syncBuffersFromWasm();
+/** Sync play buffers + emit juice + update HUD once per rendered frame (`W5_10 #30`). */
+function syncAndRenderFrameEffects() {
+  syncPlayBuffersFromWasm();
 
-  // Visual juice & optional synth cues
   const wx = hud.xQ16 / 65536;
   const wy = hud.yQ16 / 65536;
   if (hud.events & EVT.FLAP) {
@@ -637,6 +722,11 @@ function stepOneFrame(forceFlap = null) {
   }
 
   updateHudDom();
+}
+
+function stepOneFrame(forceFlap = null) {
+  if (!stepSubstepCore(forceFlap)) return false;
+  syncAndRenderFrameEffects();
   return true;
 }
 
@@ -1241,10 +1331,16 @@ function tickLoop(ts) {
   if (activeTab === "play" && !armed && hud && hud.status === STATUS.RUNNING) {
     accumMs += dt;
     let substeps = 0;
+    let advancedAny = false;
     while (accumMs >= FIXED_DT_MS && substeps < 3) {
-      stepOneFrame();
+      if (!stepSubstepCore()) break;
+      advancedAny = true;
       accumMs -= FIXED_DT_MS;
       substeps++;
+    }
+    if (advancedAny) {
+      // Sync WASM buffers & update HUD ONCE per rendered RAF frame (`W5_10 #30`).
+      syncAndRenderFrameEffects();
     }
   } else {
     accumMs = 0;
@@ -1255,7 +1351,7 @@ function tickLoop(ts) {
   } else {
     renderMapmaker();
   }
-  el.hdrFps.textContent = fpsEma.toFixed(1);
+  setTextIfChanged(el.hdrFps, fpsEma.toFixed(1));
   requestAnimationFrame(tickLoop);
 }
 
@@ -1281,39 +1377,103 @@ function loadPreset(presetId, overrideFog = null) {
   currentPreset = presetId;
   const fog = overrideFog !== null ? overrideFog : (presetId === 2 ? true : el.chkFog.checked);
   el.chkFog.checked = fog;
-  const bountyDrg = Math.max(0, parseInt(el.inputBountyDrg.value, 10) || 250);
-  wasm.loadBuiltin(presetId, fog, el.chkBounty.checked, bountyDrg * 1_000_000);
-  syncBuffersFromWasm();
+  let microDrg = 250n * MICRO_DRG_SCALE;
+  try {
+    microDrg = parseDrgToMicroDrg(el.inputBountyDrg.value || "250");
+  } catch {
+    el.inputBountyDrg.value = "250";
+  }
+  const bountyOn = el.chkBounty.checked && microDrg > 0n;
+  el.chkBounty.checked = bountyOn;
+  wasm.loadBuiltin(presetId, fog, bountyOn, bountyOn ? microDrg : 0n);
+  syncBuffersFromWasm(!fog);
   resetRunUIState();
 }
 
 function runSealProof() {
   if (!wasm) return;
-  const profileId = parseInt(el.selProfile.value, 10) || 0;
-  const res = wasm.sealRunProof(profileId);
+  const profileId = parseInt(el.selProfile.value, 10);
+  const res = wasm.sealRunProof(Number.isNaN(profileId) ? 2 : profileId);
   lastSealedProof = res;
 
   el.proofResult.classList.remove("hidden");
   el.tamperResult.classList.add("hidden");
+  el.claimResult.classList.add("hidden");
   el.btnTamperScore.disabled = false;
+  el.btnExportProof.disabled = false;
+  el.btnClaimBounty.disabled = !res.bountyClaimable;
 
-  el.prStatusBadge.textContent = res.verified ? "VERIFIED PASS" : "FAILED";
+  el.prStatusBadge.textContent = res.verified ? "VERIFIED PASS (LOCAL)" : "FAILED";
   el.prStatusBadge.className = res.verified ? "pill pill-green" : "pill pill-danger";
   el.prProfileLbl.textContent = `${res.profile} · ${res.rbrBits.map((b) => Math.round(b)).join("/")}b RBR`;
-  el.prBytes.textContent = `${res.proofBytes.toLocaleString()} B`;
+  el.prBytes.textContent = `${res.proofBytes.toLocaleString()} B (${res.wireBytes.toLocaleString()} B wire)`;
   el.prProveMs.textContent = `${res.proveMs.toFixed(2)} ms`;
   el.prVerifyMs.textContent = `${res.verifyMs.toFixed(2)} ms`;
   el.prQrom.textContent = res.qromBits > 0
     ? `${res.qromBits.toFixed(1)}b QROM`
     : `${Math.min(...res.rbrBits).toFixed(0)}b RBR`;
   el.prScore.textContent = `${res.finalScore} (${res.cleared ? "CLEARED" : "PARTIAL"})`;
+  const drgStr = formatMicroDrg(res.bountyAmountStr ?? res.bountyAmount);
   el.prBounty.textContent = res.bountyClaimable
-    ? `CLAIMABLE (${Math.round(res.bountyAmount / 1_000_000)} DRG)`
+    ? `WITNESS READY (${drgStr} DRG — submit to claim)`
     : "LOCKED (not cleared)";
   el.prBounty.style.color = res.bountyClaimable ? "var(--gold)" : "var(--text-dim)";
   el.prTape.textContent = shortHex(res.inputTapeCommit);
   el.prAttest.textContent = shortHex(res.attestationDigest);
   return res;
+}
+
+async function exportPortableProof() {
+  if (!wasm || !lastSealedProof) return null;
+  const bundle = wasm.exportSealedProof();
+  const payload = JSON.stringify(bundle, null, 2);
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(payload).catch(() => {});
+  }
+  el.claimResult.classList.remove("hidden");
+  el.claimResult.className = "probe-out reject-ok";
+  el.claimResult.textContent =
+    `Exported ${bundle.format} portable proof (${bundle.wireBytes.toLocaleString()} B, nullifier ${shortHex(bundle.bountyNullifier)})`;
+  return bundle;
+}
+
+async function submitBountyClaim(overrideUrl = null) {
+  if (!wasm || !lastSealedProof) return null;
+  const bundle = wasm.exportSealedProof();
+  const endpoint = (overrideUrl || el.inputClaimUrl?.value || "http://127.0.0.1:47920/v1/flappy/bounty").trim();
+  el.claimResult.classList.remove("hidden");
+  el.claimResult.className = "probe-out";
+  el.claimResult.textContent = `Submitting FDRP0002 proof to ${endpoint}…`;
+  try {
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "claim",
+        dungeon_root_hex: bundle.dungeonRoot,
+        escrow_id_hex: bundle.escrowId,
+        prover_pk_commit_hex: bundle.proverPkCommit,
+        proof_hex: bundle.proofHex,
+      }),
+    });
+    const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+    if (!resp.ok || !data.claimed) {
+      el.claimResult.className = "probe-out";
+      el.claimResult.textContent = `Claim rejected (HTTP ${resp.status}): ${data.error || "unconfirmed"}`;
+      return { ok: false, status: resp.status, data };
+    }
+    el.claimResult.className = "probe-out reject-ok";
+    el.claimResult.textContent =
+      `CONFIRMED CLAIM TX ${data.claim_tx_id} · nullifier ${shortHex(data.bounty_nullifier_hex)}`;
+    el.prBounty.textContent = `SETTLED (${formatMicroDrg(data.bounty_amount_str ?? data.bounty_amount)} DRG)`;
+    el.prBounty.style.color = "var(--green)";
+    el.btnClaimBounty.disabled = true;
+    return { ok: true, status: resp.status, data };
+  } catch (err) {
+    el.claimResult.className = "probe-out";
+    el.claimResult.textContent = `Endpoint unreachable (${endpoint}): ${err.message || err}`;
+    return { ok: false, error: String(err) };
+  }
 }
 
 function runTamperScore9999() {
@@ -1348,10 +1508,20 @@ function wireEvents() {
   });
 
   el.chkBounty.addEventListener("change", () => {
-    const bountyDrg = Math.max(0, parseInt(el.inputBountyDrg.value, 10) || 250);
-    wasm.setBounty(el.chkBounty.checked, bountyDrg * 1_000_000);
-    syncBuffersFromWasm();
-    updateHudDom();
+    try {
+      const microDrg = parseDrgToMicroDrg(el.inputBountyDrg.value || "250");
+      const enable = el.chkBounty.checked && microDrg > 0n;
+      el.chkBounty.checked = enable;
+      if (hud && hud.tick > 0) {
+        // Bounty terms lock at run genesis (`FD-04`); start a fresh run with new terms.
+        wasm.restartRun(el.chkFog.checked);
+      }
+      wasm.setBounty(enable, enable ? microDrg : 0n);
+      syncPlayBuffersFromWasm();
+      updateHudDom();
+    } catch (err) {
+      el.mmShareStatus.textContent = `Bounty error: ${err.message}`;
+    }
   });
 
   el.btnAutopilot.addEventListener("click", () => {
@@ -1420,6 +1590,8 @@ function wireEvents() {
   });
 
   el.btnSealProof.addEventListener("click", () => runSealProof());
+  el.btnExportProof.addEventListener("click", () => { exportPortableProof(); });
+  el.btnClaimBounty.addEventListener("click", () => { submitBountyClaim(); });
   el.btnTamperScore.addEventListener("click", () => runTamperScore9999());
 
   // Mapmaker wiring
@@ -1473,12 +1645,20 @@ function wireEvents() {
   });
 
   el.btnApplyBounty.addEventListener("click", () => {
-    const drg = Math.max(0, parseInt(el.inputBountyDrg.value, 10) || 0);
-    el.chkBounty.checked = drg > 0;
-    wasm.setBounty(drg > 0, drg * 1_000_000);
-    syncBuffersFromWasm();
-    updateHudDom();
-    el.mmShareStatus.textContent = `Bound ${drg} DRG DRGPOOL5 CoReceipt escrow`;
+    try {
+      const microDrg = parseDrgToMicroDrg(el.inputBountyDrg.value || "0");
+      const enable = microDrg > 0n;
+      el.chkBounty.checked = enable;
+      if (hud && hud.tick > 0) {
+        wasm.restartRun(el.chkFog.checked);
+      }
+      wasm.setBounty(enable, microDrg);
+      syncPlayBuffersFromWasm();
+      updateHudDom();
+      el.mmShareStatus.textContent = `Bound ${formatMicroDrg(microDrg)} DRG (${microDrg} µDRG) DRGPOOL5 CoReceipt escrow`;
+    } catch (err) {
+      el.mmShareStatus.textContent = `Invalid bounty amount: ${err.message}`;
+    }
   });
 
   el.btnCopyCode.addEventListener("click", async () => {
@@ -1538,10 +1718,13 @@ async function main() {
       renderArena();
       return { stepped, hud, avgVoleUs };
     },
-    sealProof: (profileId = 0) => {
+    sealProof: (profileId = 2) => {
       el.selProfile.value = String(profileId);
       return runSealProof();
     },
+    exportProof: () => exportPortableProof(),
+    claimBounty: (url) => submitBountyClaim(url),
+    parseDrgToMicroDrg,
     tamperScore: (score = 9999) => runTamperScore9999(),
     testKeeperCheat: () => {
       el.btnTestKeeper.click();
@@ -1559,5 +1742,8 @@ async function main() {
 
 main().catch((err) => {
   console.error("Flappy DREGGon boot failed:", err);
-  document.body.innerHTML = `<pre style="color:#ff5577;padding:24px">Flappy DREGGon WASM init failed:\n${err.stack || err}</pre>`;
+  const pre = document.createElement("pre");
+  pre.style.cssText = "color:#ff5577;padding:24px";
+  pre.textContent = `Flappy DREGGon WASM init failed:\n${err && err.stack ? err.stack : String(err)}`;
+  document.body.replaceChildren(pre);
 });

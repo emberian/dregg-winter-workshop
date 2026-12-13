@@ -66,20 +66,37 @@ pub const EVT_CRASH: u32 = 1 << 8;
 pub struct TickTransition {
     pub tick: u64,
     pub flap: u8,
+    pub in_updraft: u8,
+    pub in_downdraft: u8,
     pub vy_prev: i32,
     pub vy_base: i32,
+    pub accel: i32,
+    pub vy_unclamped: i32,
+    pub clamp_hi: u8,
+    pub clamp_lo: u8,
     pub delta_vy: i32,
     pub vy_next: i32,
     pub y_prev: i32,
+    pub y_integrated: i32,
     pub dy_applied: i32,
     pub y_next: i32,
     pub x_prev: i32,
+    pub x_integrated: i32,
     pub dx_applied: i32,
     pub x_next: i32,
+    pub warp_active: u8,
+    pub warp_dest_x: i32,
+    pub warp_dest_y: i32,
+    pub hit_crystal: u8,
+    pub hit_clear: u8,
+    pub hit_crash: u8,
+    pub col_gained: u32,
     pub score_prev: u32,
     pub score_next: u32,
     pub events: u32,
+    pub prev_status: RunStatus,
     pub status: RunStatus,
+    pub prev_state_digest: [u8; 32],
     pub state_digest: [u8; 32],
 }
 
@@ -199,6 +216,8 @@ impl PhysicsState {
         let y_prev = self.y_q16;
         let x_prev = self.x_q16;
         let score_prev = self.score;
+        let prev_status = self.status;
+        let prev_state_digest = self.state_digest;
         let mut events = if flap { EVT_FLAP } else { 0 };
 
         // 1. Flap impulse + gravity + thermal wind fields.
@@ -216,12 +235,16 @@ impl PhysicsState {
         }
 
         let vy_unclamped = vy_base.saturating_add(accel);
+        let clamp_hi = u8::from(vy_unclamped > MAX_FALL_VY_Q16);
+        let clamp_lo = u8::from(vy_unclamped < MAX_RISE_VY_Q16);
         let vy_next = vy_unclamped.clamp(MAX_RISE_VY_Q16, MAX_FALL_VY_Q16);
         let delta_vy = vy_next.wrapping_sub(vy_base);
 
         // 2. Integrate position.
-        let mut x_next = x_prev.saturating_add(VX_Q16);
-        let mut y_next = y_prev.saturating_add(vy_next);
+        let x_integrated = x_prev.saturating_add(VX_Q16);
+        let y_integrated = y_prev.saturating_add(vy_next);
+        let mut x_next = x_integrated;
+        let mut y_next = y_integrated;
 
         self.vy_q16 = vy_next;
         self.x_q16 = x_next;
@@ -251,9 +274,17 @@ impl PhysicsState {
             }
         }
 
+        let mut hit_crystal = 0u8;
+        let mut warp_active = 0u8;
+        let mut warp_dest_x = 0i32;
+        let mut warp_dest_y = 0i32;
+        let mut hit_clear_flag = 0u8;
+        let mut hit_crash_flag = 0u8;
+
         // 4. Bounds check (ceiling / floor).
         if y_next - HITBOX_HALF_H_Q16 < 0 || y_next + HITBOX_HALF_H_Q16 >= (GRID_H as i32) * ONE_Q16 {
             self.status = RunStatus::Dead;
+            hit_crash_flag = 1;
             events |= EVT_CRASH;
         }
 
@@ -275,6 +306,7 @@ impl PhysicsState {
                             if !self.is_crystal_collected(c, r) {
                                 self.mark_crystal_collected(c, r);
                                 self.crystals_collected += 1;
+                                hit_crystal = hit_crystal.saturating_add(1);
                                 self.score = self.score.saturating_add(100);
                                 events |= EVT_CRYSTAL;
                             }
@@ -309,6 +341,9 @@ impl PhysicsState {
                 self.last_warp_from = (x_next, y_next);
                 x_next = ((dc as i32) << 16) + (ONE_Q16 / 2);
                 y_next = ((dr as i32) << 16) + (ONE_Q16 / 2);
+                warp_active = 1;
+                warp_dest_x = x_next;
+                warp_dest_y = y_next;
                 self.x_q16 = x_next;
                 self.y_q16 = y_next;
                 self.last_warp_to = (x_next, y_next);
@@ -319,23 +354,27 @@ impl PhysicsState {
                 // Momentum `vy_q16` is intentionally preserved across DRGLINK wormholes!
             } else if hit_exit {
                 self.status = RunStatus::Cleared;
+                hit_clear_flag = 1;
                 self.score = self.score.saturating_add(500);
                 events |= EVT_CLEAR;
             } else if hit_fatal {
                 self.status = RunStatus::Dead;
+                hit_crash_flag = 1;
                 events |= EVT_CRASH;
             }
         }
 
         // 6. Monotonic forward progress score (+2 per newly cleared column) + end-of-map clear.
         let new_col = (x_next >> 16).clamp(0, (GRID_W - 1) as i32) as u32;
+        let mut col_gained = 0u32;
         if new_col > self.max_col_reached && self.status != RunStatus::Dead {
-            let gained = new_col - self.max_col_reached;
+            col_gained = new_col - self.max_col_reached;
             self.max_col_reached = new_col;
-            self.score = self.score.saturating_add(gained * 2);
+            self.score = self.score.saturating_add(col_gained * 2);
         }
         if self.status == RunStatus::Running && x_next >= ((GRID_W as i32 - 1) << 16) {
             self.status = RunStatus::Cleared;
+            hit_clear_flag = 1;
             self.score = self.score.saturating_add(500);
             events |= EVT_CLEAR;
         }
@@ -348,35 +387,52 @@ impl PhysicsState {
         let dy_applied = y_next.wrapping_sub(y_prev);
 
         // 7. Chain deterministic per-tick state digest.
-        let mut h = TurboShake256::new(TS256_DOMAIN);
-        h.absorb(b"FLAPPY_DREGGON/TICK/v1");
-        h.absorb(&self.state_digest);
-        h.absorb_u64(seq);
-        h.absorb(&[flap_bit, self.status as u8]);
-        h.absorb_u32(x_next as u32);
-        h.absorb_u32(y_next as u32);
-        h.absorb_u32(vy_next as u32);
-        h.absorb_u32(self.score);
-        h.absorb_u32(events);
-        h.squeeze(&mut self.state_digest);
+        self.state_digest = compute_tick_state_digest(
+            &prev_state_digest,
+            seq,
+            flap_bit,
+            self.status,
+            x_next,
+            y_next,
+            vy_next,
+            self.score,
+            events,
+        );
 
         Some(TickTransition {
             tick: seq,
             flap: flap_bit,
+            in_updraft: u8::from(in_updraft),
+            in_downdraft: u8::from(in_downdraft),
             vy_prev,
             vy_base,
+            accel,
+            vy_unclamped,
+            clamp_hi,
+            clamp_lo,
             delta_vy,
             vy_next,
             y_prev,
+            y_integrated,
             dy_applied,
             y_next,
             x_prev,
+            x_integrated,
             dx_applied,
             x_next,
+            warp_active,
+            warp_dest_x,
+            warp_dest_y,
+            hit_crystal,
+            hit_clear: hit_clear_flag,
+            hit_crash: hit_crash_flag,
+            col_gained,
             score_prev,
             score_next: self.score,
             events,
+            prev_status,
             status: self.status,
+            prev_state_digest,
             state_digest: self.state_digest,
         })
     }
@@ -401,10 +457,37 @@ impl PhysicsState {
     }
 }
 
-fn compute_genesis_digest(dungeon_root: &[u8; 32]) -> [u8; 32] {
+pub fn compute_genesis_digest(dungeon_root: &[u8; 32]) -> [u8; 32] {
     let mut h = TurboShake256::new(TS256_DOMAIN);
     h.absorb(b"FLAPPY_DREGGON/GENESIS/v1");
     h.absorb(dungeon_root);
+    let mut out = [0u8; 32];
+    h.squeeze(&mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_tick_state_digest(
+    prev_state_digest: &[u8; 32],
+    seq: u64,
+    flap_bit: u8,
+    status: RunStatus,
+    x_next: i32,
+    y_next: i32,
+    vy_next: i32,
+    score: u32,
+    events: u32,
+) -> [u8; 32] {
+    let mut h = TurboShake256::new(TS256_DOMAIN);
+    h.absorb(b"FLAPPY_DREGGON/TICK/v1");
+    h.absorb(prev_state_digest);
+    h.absorb_u64(seq);
+    h.absorb(&[flap_bit & 1, status as u8]);
+    h.absorb_u32(x_next as u32);
+    h.absorb_u32(y_next as u32);
+    h.absorb_u32(vy_next as u32);
+    h.absorb_u32(score);
+    h.absorb_u32(events);
     let mut out = [0u8; 32];
     h.squeeze(&mut out);
     out
