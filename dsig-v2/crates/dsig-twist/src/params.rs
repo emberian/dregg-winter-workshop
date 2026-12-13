@@ -1,6 +1,7 @@
 //! Parameters, column names, the initial memory and the error type.
 
 use dsig_binfield::poly::mle_eval_gf64;
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTranscript, GF2_64};
 
 /// Largest supported one-hot digit width (a digit column has `2^width` bits per cycle).
@@ -213,9 +214,9 @@ pub enum Init {
 pub enum UmemRoot {
     /// 32-byte digest (`Everyday80` profile).
     D32([u8; 32]),
-    /// A digest of the binary system's trees ([`BinDigest`]: `Standard128` / `QROM-128` profile,
-    /// including `ZkBitPcs` and `ZkBaseFold`).
-    D50(BinDigest),
+    /// 48-byte digest of the binary system's trees ([`BinDigest`]: `Standard128` / `QROM-128`
+    /// profile, including `ZkBitPcs` and `ZkBaseFold`).
+    D48(BinDigest),
 }
 
 const _: () = assert!(BIN_DIGEST_BYTES <= u8::MAX as usize);
@@ -223,33 +224,34 @@ const _: () = assert!(BIN_DIGEST_BYTES <= u8::MAX as usize);
 impl UmemRoot {
     /// The wire tag of [`UmemRoot::D32`]: its digest's width in bytes.
     pub const TAG_D32: u8 = 32;
-    /// The wire tag of [`UmemRoot::D50`]: its digest's width in bytes, [`BIN_DIGEST_BYTES`].
-    pub const TAG_D50: u8 = BIN_DIGEST_BYTES as u8;
+    /// The wire tag of [`UmemRoot::D48`]: its digest's width in bytes, [`BIN_DIGEST_BYTES`].
+    pub const TAG_D48: u8 = BIN_DIGEST_BYTES as u8;
 
     #[inline]
     pub const fn tag(self) -> u8 {
         match self {
             Self::D32(_) => Self::TAG_D32,
-            Self::D50(_) => Self::TAG_D50,
+            Self::D48(_) => Self::TAG_D48,
         }
     }
 
-    /// The width of the digest a wire tag announces, `None` for an unknown tag.
+    /// The width of the digest a wire tag announces, `None` for an unknown tag (including legacy `50`).
     #[inline]
     pub const fn digest_len(tag: u8) -> Option<usize> {
         match tag {
             Self::TAG_D32 => Some(32),
-            Self::TAG_D50 => Some(BIN_DIGEST_BYTES),
+            Self::TAG_D48 => Some(BIN_DIGEST_BYTES),
             _ => None,
         }
     }
 
-    /// Absorb the wire tag under `tag_label`, then the digest under `root_label`.
-    pub(crate) fn absorb(self, t: &mut BinTranscript, tag_label: &[u8], root_label: &[u8]) {
+    /// Absorb the wire tag as one word under `tag_label`, then the digest (four words for `D32`,
+    /// six words for `D48`) under `root_label`.
+    pub fn absorb(self, t: &mut BinTranscript, tag_label: &[u8], root_label: &[u8]) {
         t.absorb_small(tag_label, &[self.tag()]);
         match self {
             Self::D32(d) => t.absorb_digest32(root_label, &d),
-            Self::D50(d) => t.absorb_digest(root_label, &d),
+            Self::D48(d) => t.absorb_digest(root_label, &d),
         }
     }
 
@@ -257,27 +259,37 @@ impl UmemRoot {
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Self::D32(b) => b.as_slice(),
-            Self::D50(b) => b.as_slice(),
+            Self::D48(b) => b.as_slice(),
+        }
+    }
+
+    pub fn write_to(&self, w: &mut Writer) {
+        w.flag(self.tag());
+        match self {
+            Self::D32(d) => w.part(d),
+            Self::D48(d) => w.digest(d),
+        }
+    }
+
+    pub fn read_from(r: &mut Reader<'_>) -> Option<Self> {
+        match r.flag()? {
+            Self::TAG_D32 => Some(Self::D32(r.part(32)?.try_into().ok()?)),
+            Self::TAG_D48 => Some(Self::D48(r.digest()?)),
+            _ => None,
         }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + self.as_bytes().len());
-        out.push(self.tag());
-        out.extend_from_slice(self.as_bytes());
-        out
+        let mut w = Writer::with_capacity(COUNT_BYTES + self.as_bytes().len());
+        self.write_to(&mut w);
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let tag = bytes.first().copied()?;
-        let end = 1 + Self::digest_len(tag)?;
-        if bytes.len() != end {
-            return None;
-        }
-        match tag {
-            Self::TAG_D32 => bytes[1..end].try_into().ok().map(Self::D32),
-            _ => bytes[1..end].try_into().ok().map(Self::D50),
-        }
+        let mut r = Reader::new(bytes);
+        let root = Self::read_from(&mut r)?;
+        r.finish()?;
+        Some(root)
     }
 }
 
@@ -295,15 +307,17 @@ impl UmemBoundary {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = self.init_root.to_bytes();
-        out.extend_from_slice(&self.final_root.to_bytes());
-        out
+        let mut w = Writer::with_capacity(2 * COUNT_BYTES + self.init_root.as_bytes().len() + self.final_root.as_bytes().len());
+        self.init_root.write_to(&mut w);
+        self.final_root.write_to(&mut w);
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let init_len = 1 + UmemRoot::digest_len(bytes.first().copied()?)?;
-        let init_root = UmemRoot::from_bytes(bytes.get(..init_len)?)?;
-        let final_root = UmemRoot::from_bytes(bytes.get(init_len..)?)?;
+        let mut r = Reader::new(bytes);
+        let init_root = UmemRoot::read_from(&mut r)?;
+        let final_root = UmemRoot::read_from(&mut r)?;
+        r.finish()?;
         Some(Self { init_root, final_root })
     }
 }

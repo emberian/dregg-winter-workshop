@@ -337,7 +337,8 @@ const C22: Shape = Shape {
 fn run_shape(sh: &Shape) -> (SemVmProgram, SemExecution, TxPlan, Vec<u64>, Vec<Vec<u64>>, usize) {
     let k = kat(sh.name);
     let params = BinPcsParams::for_target(sh.bits, sh.target).unwrap();
-    assert_eq!(params.descriptor(), k.desc, "{}: the row", sh.name);
+    let desc_bytes: Vec<u8> = params.descriptor_words().into_iter().flat_map(u64::to_le_bytes).collect();
+    assert_eq!(desc_bytes, k.desc, "{}: the row", sh.name);
     let (stream, native) = replay(&k, &params);
     let plan = tx_plan(sh.plan);
     let qs = queries(&sampled(&native, &plan));

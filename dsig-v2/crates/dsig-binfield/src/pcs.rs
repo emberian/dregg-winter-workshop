@@ -40,12 +40,15 @@ use crate::accounting;
 use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot2_shared_lhs, dot_gf64, mul_add_slice, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{
-    BinMerkleTree, bin_climb_path, bin_root_from_opening, hash_leaf_ext, hash_leaf_gf64,
+    BinMerkleTree, bin_canopy_root, bin_climb_path, bin_root_from_opening, hash_leaf_ext,
+    hash_leaf_gf64,
 };
 use crate::poly::{StreamingEq, eq_table, mobius_gf64};
 use crate::transcript::BinTranscript;
 
 pub const FINAL_VARS: usize = 6;
+/// The opening descriptor's format word (`"binpcs/4"` little-endian, `notes/wire.md` 2.3 item 3).
+pub const DESCRIPTOR_VERSION: u64 = u64::from_le_bytes(*b"binpcs/4");
 
 /// `DSIG_PCS_TRACE=1` prints the wall time of each phase of [`commit`] and [`open`] (and of the
 /// hiding openings' commits and openings, [`crate::zk_basefold`], [`crate::zk_ligero`]) to stderr.
@@ -135,6 +138,17 @@ pub enum OpeningEncoding {
     /// query is checked alone and every count is a function of the shape, for proofs a program
     /// verifies.
     CanopyPaths,
+}
+
+impl OpeningEncoding {
+    /// The word that binds the encoding into [`BinPcsParams::descriptor_words`]: `0` merged,
+    /// `1` canopy paths (`notes/wire.md` 2.3 item 3).
+    pub const fn descriptor_tag(self) -> u64 {
+        match self {
+            OpeningEncoding::Merged => 0,
+            OpeningEncoding::CanopyPaths => 1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -321,6 +335,8 @@ impl BinPcsParams {
         let rbr = accounting::rbr(&prox, queries, credit, MAX_CLAIMS);
         let rbr_qrom = accounting::rbr(&prox, queries, pow_bits / 2, MAX_CLAIMS);
         let rbr_classical = accounting::rbr(&prox, queries, pow_bits, MAX_CLAIMS);
+        let d0 = word_vars + log_inv_rate;
+        assert!(d0 + 1 <= 64, "coset offset X^d0 must fit in GF(2^64)");
         Ok(Self {
             bit_vars,
             word_vars,
@@ -331,7 +347,7 @@ impl BinPcsParams {
             queries,
             target,
             pow_bits,
-            domain_offset: 0,
+            domain_offset: 1u64 << d0,
             encoding: OpeningEncoding::Merged,
             agreement: prox.agreement,
             mca_m: prox.m,
@@ -400,9 +416,9 @@ impl BinPcsParams {
             && (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
                 == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
         {
-            return Ok(Self::from_row(row)?.on_coset(self.domain_offset)?.with_encoding(self.encoding));
+            return Ok(Self::from_row(row)?.with_encoding(self.encoding));
         }
-        Self::new_with_schedule(
+        Ok(Self::new_with_schedule(
             self.bit_vars,
             self.log_inv_rate,
             self.fold_schedule.clone(),
@@ -410,8 +426,7 @@ impl BinPcsParams {
             self.target,
             self.pow_bits,
         )?
-        .on_coset(self.domain_offset)
-        .map(|p| p.with_encoding(self.encoding))
+        .with_encoding(self.encoding))
     }
 
     /// These parameters with the Merkle openings in `encoding`.
@@ -426,23 +441,8 @@ impl BinPcsParams {
         (self.queries.next_power_of_two().trailing_zeros() as usize).min(height)
     }
 
-    /// These parameters with the code evaluated on the coset `offset + span(1, X, .., X^(d0 - 1))`
-    /// (`offset` an element of `GF(2^64)` in the polynomial basis), `0` for the subspace. A
-    /// nonzero offset must have a bit at `d0` or above: then no point of the domain lies in
-    /// `span(1, .., X^(d0 - 1))`, so none of a point's first `d0` normalized coordinates
-    /// `What_t` is `0` or `1`. The code is a Reed-Solomon code of the same length and dimension
-    /// on another evaluation set; the proximity analysis takes those two numbers only
-    /// ([`accounting::proximity`]), so the query count and the levels are the subspace's. The
-    /// sum-check, the messages and the proof's size do not depend on the offset.
-    pub fn on_coset(mut self, offset: u64) -> Result<Self, BinPcsError> {
-        if offset != 0 && offset >> (self.word_vars + self.log_inv_rate) == 0 {
-            return Err(BinPcsError::Size);
-        }
-        self.domain_offset = offset;
-        Ok(self)
-    }
-
-    /// The evaluation domain's bases and offsets for `max_steps` steps ([`Subspaces`]).
+    /// The evaluation domain's bases and offsets for `max_steps` steps ([`Subspaces`]) on the
+    /// coset `X^d0 + span(1, X, .., X^(d0 - 1))`.
     pub fn subspaces(&self, max_steps: usize) -> Subspaces {
         Subspaces::on_coset(self.word_vars + self.log_inv_rate, max_steps, GF2_64(self.domain_offset))
     }
@@ -480,30 +480,38 @@ impl BinPcsParams {
     }
 
     /// The bytes of [`BinPcsProof::to_bytes`] for `claims` claims, given what the query phase
-    /// opened in each stage (`opened[i]`: distinct fibers and Merkle siblings of tree `i`) and
-    /// whether the grinding nonce is nonzero (the trailer is omitted for a zero nonce).
-    pub fn proof_bytes(&self, claims: usize, opened: &[OpenedCounts], nonzero_nonce: bool) -> ProofBytes {
+    /// opened in each stage (`opened[i]`: opened fibers and Merkle path siblings of tree `i`).
+    /// The `pow_nonce` word is always present on the wire (`_nonzero_nonce` is ignored).
+    pub fn proof_bytes(&self, claims: usize, opened: &[OpenedCounts], _nonzero_nonce: bool) -> ProofBytes {
         assert_eq!(opened.len(), self.fold_schedule.len(), "one count per stage");
         let fibers = opened.iter().map(|o| o.fibers as f64).collect();
         let siblings = opened.iter().map(|o| o.siblings as f64).collect();
-        self.bytes_with(claims, fibers, siblings, if nonzero_nonce { 1.0 } else { 0.0 })
+        self.bytes_with(claims, fibers, siblings)
     }
 
-    /// The expected bytes of a proof for `claims` claims: [`Self::proof_bytes`] at the expected
-    /// distinct fibers and Merkle siblings of `queries` uniform samples (with replacement) of the
-    /// stage-0 fiber index, which land uniformly in every later stage
-    /// ([`accounting::expected_distinct`], [`accounting::expected_siblings`]). The trailer is counted whenever the
-    /// opening grinds (a zero nonce has probability `2^-pow_bits`).
+    /// The expected bytes of a proof for `claims` claims: in [`OpeningEncoding::Merged`], at the
+    /// expected distinct fibers and Merkle siblings of `queries` uniform samples (with
+    /// replacement); in [`OpeningEncoding::CanopyPaths`], at the exact fixed per-stage counts of
+    /// `queries` drawn paths and `2^c_s` canopy digests.
     pub fn expected_proof_bytes(&self, claims: usize) -> ProofBytes {
         let q = self.queries as f64;
         let bits = self.stage_leaf_bits();
-        let fibers = bits.iter().map(|&h| accounting::expected_distinct(1 << h, q)).collect();
-        let siblings = bits.iter().map(|&h| accounting::expected_siblings(1 << h, q)).collect();
-        self.bytes_with(claims, fibers, siblings, if self.pow_bits > 0 { 1.0 } else { 0.0 })
+        let (fibers, siblings) = match self.encoding {
+            OpeningEncoding::Merged => (
+                bits.iter().map(|&h| accounting::expected_distinct(1 << h, q)).collect(),
+                bits.iter().map(|&h| accounting::expected_siblings(1 << h, q)).collect(),
+            ),
+            OpeningEncoding::CanopyPaths => (
+                vec![q; bits.len()],
+                bits.iter().map(|&h| q * (h - self.canopy_depth(h)) as f64).collect(),
+            ),
+        };
+        self.bytes_with(claims, fibers, siblings)
     }
 
-    fn bytes_with(&self, claims: usize, fibers: Vec<f64>, siblings: Vec<f64>, trailer: f64) -> ProofBytes {
+    fn bytes_with(&self, claims: usize, fibers: Vec<f64>, siblings: Vec<f64>) -> ProofBytes {
         const DIGEST: f64 = BIN_DIGEST_BYTES as f64;
+        let count = COUNT_BYTES as f64;
         let ext = BIN_EXT_BYTES as f64;
         let stages = self.fold_schedule.len();
         let fiber_bytes = (0..stages)
@@ -512,39 +520,47 @@ impl BinPcsParams {
                 if i == 0 { symbols * 8.0 } else { (symbols - fibers[i - 1]) * ext }
             })
             .collect();
+        let (canopy_counts, canopy_bytes) = match self.encoding {
+            OpeningEncoding::Merged => (0, vec![0.0; stages]),
+            OpeningEncoding::CanopyPaths => (
+                stages,
+                self.stage_leaf_bits()
+                    .into_iter()
+                    .map(|h| (1usize << self.canopy_depth(h)) as f64 * DIGEST)
+                    .collect(),
+            ),
+        };
         ProofBytes {
-            framing: 4.0 * (6 + 3 * stages) as f64,
+            framing: count * (7 + 3 * stages + canopy_counts) as f64,
             lane_evals: (claims * 64) as f64 * ext,
             sumcheck: (2 * self.word_vars + 2 * self.total_folds()) as f64 * ext,
             inner_roots: (stages - 1) as f64 * DIGEST,
             final_coeffs: ((1usize << self.final_vars) + 1) as f64 * ext,
             fibers: fiber_bytes,
-            siblings: siblings.iter().map(|s| s * DIGEST).collect(),
-            pow_trailer: 12.0 * trailer,
+            siblings: siblings.iter().zip(canopy_bytes).map(|(&s, c)| s * DIGEST + c).collect(),
+            pow_trailer: 8.0,
         }
     }
 
-    /// Every integer of the shape, for binding into a transcript: size, rate, first fold, query
-    /// count, target, grinding bits, final size and the schedule, and then the domain offset when
-    /// the domain is a coset (the schedule's length is in the bytes, so the two forms never meet).
-    pub fn descriptor(&self) -> Vec<u8> {
-        let mut out = b"dsig-binpcs/v3".to_vec();
-        for x in [self.bit_vars, self.log_inv_rate, self.fold, self.queries, self.target.transcript_tag() as usize] {
-            out.extend_from_slice(&(x as u64).to_le_bytes());
-        }
-        out.extend_from_slice(&(self.pow_bits as u64).to_le_bytes());
-        out.extend_from_slice(&(self.final_vars as u64).to_le_bytes());
-        out.extend_from_slice(&(self.fold_schedule.len() as u64).to_le_bytes());
-        for &k in &self.fold_schedule {
-            out.extend_from_slice(&(k as u64).to_le_bytes());
-        }
-        if self.domain_offset != 0 {
-            out.extend_from_slice(b"/coset");
-            out.extend_from_slice(&self.domain_offset.to_le_bytes());
-        }
-        if self.encoding == OpeningEncoding::CanopyPaths {
-            out.extend_from_slice(b"/canopy");
-        }
+    /// Every integer of the shape as 64-bit words (`notes/wire.md` 2.3 item 3), for binding into a
+    /// transcript: `DESCRIPTOR_VERSION` (`"binpcs/4"`), `bit_vars`, `log_inv_rate`, `queries`,
+    /// `target.transcript_tag()`, `pow_bits`, `final_vars`, `encoding`, `domain_offset`,
+    /// `fold_schedule.len()`, then each fold of `fold_schedule`.
+    pub fn descriptor_words(&self) -> Vec<u64> {
+        let mut out = Vec::with_capacity(10 + self.fold_schedule.len());
+        out.extend_from_slice(&[
+            DESCRIPTOR_VERSION,
+            self.bit_vars as u64,
+            self.log_inv_rate as u64,
+            self.queries as u64,
+            self.target.transcript_tag() as u64,
+            self.pow_bits as u64,
+            self.final_vars as u64,
+            self.encoding.descriptor_tag(),
+            self.domain_offset,
+            self.fold_schedule.len() as u64,
+        ]);
+        out.extend(self.fold_schedule.iter().map(|&k| k as u64));
         out
     }
 }
@@ -568,11 +584,13 @@ pub struct Subspaces {
 }
 
 impl Subspaces {
-    pub fn new(d: usize, max_steps: usize) -> Self {
-        Self::on_coset(d, max_steps, GF2_64::ZERO)
+    /// The canonical coset domain `X^d + span(1, X, .., X^(d - 1))` (`d < 64`).
+    pub fn coset(d: usize, max_steps: usize) -> Self {
+        assert!(d + 1 <= 64, "coset offset X^d must fit in GF(2^64)");
+        Self::on_coset(d, max_steps, GF2_64(1u64 << d))
     }
 
-    /// The domain `offset + span(1, X, .., X^(d - 1))`: [`Self::new`] at offset zero.
+    /// The domain `offset + span(1, X, .., X^(d - 1))`.
     pub fn on_coset(d: usize, max_steps: usize, offset: GF2_64) -> Self {
         let mut basis: Vec<GF2_64> = (0..d).map(|i| GF2_64(1u64 << i)).collect();
         let mut twiddle_basis = Vec::with_capacity(max_steps);
@@ -951,9 +969,21 @@ impl OpenedCounts {
     }
 
     /// The counts of each stage when the stage-0 fiber indices `sampled` (with repeats, in any
-    /// order) are queried: the opening's own sort, dedup and shift per stage, and the siblings
-    /// [`BinMerkleTree::open`] sends (a node's sibling, unless that sibling is itself on a path).
+    /// order) are queried: in [`OpeningEncoding::Merged`], the opening's own sort, dedup and shift
+    /// per stage, and the siblings [`BinMerkleTree::open`] sends; in
+    /// [`OpeningEncoding::CanopyPaths`], `sampled.len()` fibers and `sampled.len() * (h - c)` path
+    /// siblings per stage.
     pub fn of_queries(params: &BinPcsParams, sampled: &[usize]) -> Vec<Self> {
+        if params.encoding == OpeningEncoding::CanopyPaths {
+            return params
+                .stage_leaf_bits()
+                .into_iter()
+                .map(|h| {
+                    let c = params.canopy_depth(h);
+                    Self { fibers: sampled.len(), siblings: sampled.len() * (h - c) }
+                })
+                .collect();
+        }
         let mut q: Vec<usize> = sampled.to_vec();
         let mut out = Vec::with_capacity(params.fold_schedule.len());
         for (i, &h) in params.stage_leaf_bits().iter().enumerate() {
@@ -1030,9 +1060,6 @@ pub struct TreeOpening {
     pub siblings: Vec<BinDigest>,
 }
 
-const POW_TRAILER_MAGIC: &[u8; 4] = b"BPOW";
-const CANOPY_TRAILER_MAGIC: &[u8; 4] = b"BCAN";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BinPcsProof {
     /// Per claim, the 64 Ring-Switching lane evaluations `s_u = m~(u, z_hi)`.
@@ -1079,17 +1106,11 @@ impl BinPcsProof {
             w.count(op.siblings.len());
             w.digests(&op.siblings);
         }
-        if self.pow_nonce != 0 {
-            w.tag(POW_TRAILER_MAGIC);
-            w.word(self.pow_nonce);
-        }
-        if !self.canopies.is_empty() {
-            w.tag(CANOPY_TRAILER_MAGIC);
-            w.count(self.canopies.len());
-            for canopy in &self.canopies {
-                w.count(canopy.len());
-                w.digests(canopy);
-            }
+        w.word(self.pow_nonce);
+        w.count(self.canopies.len());
+        for canopy in &self.canopies {
+            w.count(canopy.len());
+            w.digests(canopy);
         }
         w.finish()
     }
@@ -1123,23 +1144,15 @@ impl BinPcsProof {
             let siblings = r.digests(ns)?;
             openings.push(TreeOpening { base_fibers, ext_fibers, siblings });
         }
-        let mut pow_nonce = 0;
-        if r.optional_tag(POW_TRAILER_MAGIC) {
-            pow_nonce = r.word()?;
-            if pow_nonce == 0 {
+        let pow_nonce = r.word()?;
+        let n_can = r.count_within(64, COUNT_BYTES + BIN_DIGEST_BYTES)?;
+        let mut canopies = Vec::with_capacity(n_can);
+        for _ in 0..n_can {
+            let n = r.count_within(1 << 20, BIN_DIGEST_BYTES)?;
+            if n == 0 {
                 return None;
             }
-        }
-        let mut canopies = Vec::new();
-        if r.optional_tag(CANOPY_TRAILER_MAGIC) {
-            let n_stages = r.count_within(64, COUNT_BYTES)?;
-            if n_stages == 0 {
-                return None;
-            }
-            for _ in 0..n_stages {
-                let n = r.count_within(1 << 20, BIN_DIGEST_BYTES)?;
-                canopies.push(r.digests(n)?);
-            }
+            canopies.push(r.digests(n)?);
         }
         r.finish()?;
         Some(Self { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies })
@@ -1164,7 +1177,7 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
     drop(coeffs_rev);
     trace.lap(format_args!("commit: additive fft to 2^{d0}"));
     let f0 = 1usize << params.fold_schedule[0];
-    let tree0 = crate::merkle::tree_of_gf64_fibers(&code0, f0);
+    let tree0 = crate::merkle::tree_of_gf64_fibers(0, &code0, f0);
     trace.lap(format_args!("commit: merkle tree of 2^{} leaves of {f0} words", d0 - params.fold_schedule[0]));
     let commitment = BinCommitment { root: tree0.root() };
     (
@@ -1527,9 +1540,13 @@ enum Binding<'a> {
     InProof(&'a BoundStatement),
 }
 
-/// The statement of an opening under `binding`. Inside a proof the bound parameters and root must
-/// be the opening's; the bytes absorbed are still the bare opening's (they change at the flip,
-/// wire.md 9.3).
+/// The statement of an opening under `binding` (`notes/wire.md` 2.3):
+/// - [`Binding::Bare`] absorbs the descriptor words, the claim count, each claim's point and value,
+///   any word claim (term count, index and coefficient words, value), and finally the commitment
+///   root (six words).
+/// - [`Binding::InProof`] checks that `b` matches `params` and `commitment.root`, absorbs nothing
+///   of the statement, and flushes the pending block via [`BinTranscript::align`] so the opening
+///   always begins on a block boundary.
 fn bind_statement(
     binding: Binding<'_>,
     params: &BinPcsParams,
@@ -1543,17 +1560,22 @@ fn bind_statement(
     {
         return Err(BinPcsError::Shape);
     }
-    bind_pcs_statement(params, commitment, claims, words, t)
+    validate_pcs_claims(params, claims, words)?;
+    match binding {
+        Binding::Bare => bind_pcs_statement(params, commitment, claims, words, t),
+        Binding::InProof(_) => {
+            t.align();
+            Ok(())
+        }
+    }
 }
 
-fn bind_pcs_statement(
+fn validate_pcs_claims(
     params: &BinPcsParams,
-    commitment: &BinCommitment,
     claims: &[(Vec<BinExt>, BinExt)],
     words: Option<&WordClaim>,
-    t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    if claims.is_empty() || claims.len() > 1024 || claims.iter().any(|(z, _)| z.len() != params.bit_vars) {
+    if claims.is_empty() || claims.len() > MAX_CLAIMS || claims.iter().any(|(z, _)| z.len() != params.bit_vars) {
         return Err(BinPcsError::Claims);
     }
     if let Some(wc) = words
@@ -1563,8 +1585,18 @@ fn bind_pcs_statement(
     {
         return Err(BinPcsError::Claims);
     }
-    t.absorb_header(b"binpcs/params", &params.descriptor());
-    t.absorb_digest(b"binpcs/root0", &commitment.root);
+    Ok(())
+}
+
+fn bind_pcs_statement(
+    params: &BinPcsParams,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    validate_pcs_claims(params, claims, words)?;
+    t.absorb_words(b"binpcs/params", &params.descriptor_words());
     t.absorb_count(b"binpcs/num_claims", claims.len());
     for (z, v) in claims {
         t.absorb_ext(b"binpcs/point", z);
@@ -1580,6 +1612,7 @@ fn bind_pcs_statement(
         t.absorb_words(b"binpcs/word_terms", &terms);
         t.absorb_ext(b"binpcs/word_value", &[wc.value]);
     }
+    t.absorb_digest(b"binpcs/root0", &commitment.root);
     Ok(())
 }
 
@@ -2121,17 +2154,17 @@ fn open_inner_internal(
     t: &mut BinTranscript,
 ) -> Result<(BinPcsProof, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError> {
     open_pre_and_post(binding, params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
-        if pow_bits > 0 {
-            let nonce = t_pre.find_pow_nonce(b"binpcs/pow", pow_bits, None);
-            t_pre.absorb_word(b"binpcs/pow", nonce);
-            let w = t_pre.draw_word();
-            if (w & ((1u64 << pow_bits) - 1)) != 0 {
-                return Err(BinPcsError::Pow);
-            }
-            Ok((nonce, Vec::new()))
+        let nonce = if pow_bits > 0 {
+            t_pre.find_pow_nonce(b"binpcs/pow", pow_bits, None)
         } else {
-            Ok((0, Vec::new()))
+            0
+        };
+        t_pre.absorb_word(b"binpcs/pow", nonce);
+        let w = t_pre.draw_word();
+        if pow_bits > 0 && (w & ((1u64 << pow_bits) - 1)) != 0 {
+            return Err(BinPcsError::Pow);
         }
+        Ok((nonce, Vec::new()))
     })
     .map(|(p, _, c, coins)| (p, c, coins))
 }
@@ -2305,7 +2338,7 @@ fn open_pre_and_post(
             let code_ext = fold_code(src, stage_first, &stage_coins, &subs);
             trace.lap(format_args!("open: stage {stage_idx}, {k_fold} code folds"));
             let next_fold = params.fold_schedule[stage_idx + 1];
-            let tree = crate::merkle::tree_of_ext_fibers(&code_ext, 1 << next_fold);
+            let tree = crate::merkle::tree_of_ext_fibers((stage_idx + 1) as u64, &code_ext, 1 << next_fold);
             if let Some(depth) = canopy_depth {
                 canopies.push(tree.level(depth).to_vec());
             }
@@ -2594,17 +2627,18 @@ fn verify_inner(
         return Err(BinPcsError::Sumcheck);
     }
 
-    // Verify optional pre-query `[HKKTW26]` PoW grinding or external consensus PoW before sampling queries.
+    // Verify pre-query `[HKKTW26]` PoW grinding or external consensus PoW before sampling queries
+    // (`notes/wire.md` 2.4): the internal route always absorbs `pow_nonce` (`0` when `pow_bits == 0`)
+    // and draws the grinding word.
     match external_pow {
         None => {
-            if params.pow_bits > 0 {
-                t.absorb_word(b"binpcs/pow", proof.pow_nonce);
-                let w = t.draw_word();
-                if (w & ((1u64 << params.pow_bits) - 1)) != 0 {
-                    return Err(BinPcsError::Pow);
-                }
-            } else if proof.pow_nonce != 0 {
+            if params.pow_bits == 0 && proof.pow_nonce != 0 {
                 return Err(BinPcsError::Shape);
+            }
+            t.absorb_word(b"binpcs/pow", proof.pow_nonce);
+            let w = t.draw_word();
+            if params.pow_bits > 0 && (w & ((1u64 << params.pow_bits) - 1)) != 0 {
+                return Err(BinPcsError::Pow);
             }
         }
         Some(ext) => {
@@ -2642,13 +2676,26 @@ fn verify_inner(
     for (stage_idx, stage) in fibers.stages.iter().enumerate() {
         let k_fold = params.fold_schedule[stage_idx];
         let width = 1usize << k_fold;
+        let tree_id = stage_idx as u64;
         let leaf_digests: Vec<(usize, BinDigest)> = if stage_idx == 0 {
-            stage.queries.iter().zip(proof.openings[0].base_fibers.chunks_exact(width)).map(|(&q, f)| (q, hash_leaf_gf64(f))).collect()
+            stage
+                .queries
+                .iter()
+                .zip(proof.openings[0].base_fibers.chunks_exact(width))
+                .map(|(&q, f)| (q, hash_leaf_gf64(0, q as u64, f)))
+                .collect()
         } else {
-            stage.queries.iter().zip(stage.fibers.chunks_exact(width)).map(|(&q, f)| (q, hash_leaf_ext(f))).collect()
+            stage
+                .queries
+                .iter()
+                .zip(stage.fibers.chunks_exact(width))
+                .map(|(&q, f)| (q, hash_leaf_ext(tree_id, q as u64, f)))
+                .collect()
         };
         let expected_root = if stage_idx == 0 { commitment.root } else { proof.inner_roots[stage_idx - 1] };
-        if bin_root_from_opening(d_cur - k_fold, &leaf_digests, &proof.openings[stage_idx].siblings).as_ref() != Some(&expected_root) {
+        if bin_root_from_opening(tree_id, d_cur - k_fold, &leaf_digests, &proof.openings[stage_idx].siblings).as_ref()
+            != Some(&expected_root)
+        {
             return Err(BinPcsError::Merkle { tree: stage_idx });
         }
         d_cur -= k_fold;
@@ -2730,7 +2777,7 @@ fn verify_canopy_paths(
         }
         fiber_len.push(len);
         let expected = if s == 0 { commitment.root } else { proof.inner_roots[s - 1] };
-        if check_on("canopy root") && BinMerkleTree::new(proof.canopies[s].clone()).root() != expected {
+        if check_on("canopy root") && bin_canopy_root(s as u64, h, &proof.canopies[s]) != Some(expected) {
             return Err(BinPcsError::Merkle { tree: s });
         }
     }
@@ -2747,10 +2794,14 @@ fn verify_canopy_paths(
         let fibers = OpenedFibers::rebuild_openings(params, &one, vec![q], fold_challenges, subs)?;
         for (s, stage) in fibers.stages.iter().enumerate() {
             let at = stage.queries[0];
-            let leaf = if s == 0 { hash_leaf_gf64(&one[0].base_fibers) } else { hash_leaf_ext(&stage.fibers) };
+            let leaf = if s == 0 {
+                hash_leaf_gf64(0, at as u64, &one[0].base_fibers)
+            } else {
+                hash_leaf_ext(s as u64, at as u64, &stage.fibers)
+            };
             let path_len = heights[s] - params.canopy_depth(heights[s]);
             let path = &proof.openings[s].siblings[j * path_len..(j + 1) * path_len];
-            if check_on("canopy path") && bin_climb_path(at, leaf, path) != proof.canopies[s][at >> path_len] {
+            if check_on("canopy path") && bin_climb_path(s as u64, at, leaf, path) != proof.canopies[s][at >> path_len] {
                 return Err(BinPcsError::Merkle { tree: s });
             }
         }
@@ -2931,8 +2982,8 @@ mod tests {
                 let unique = accounting::least_queries(log_inv_rate, d0, |q| {
                     let rbr = accounting::rbr_bits(q, log_inv_rate, 0.0, d0);
                     match target {
-                        BinTarget::Qrom128 => accounting::qrom_bits(rbr, p.challenge_rounds(), 64.0, 400.0) >= 128.0,
-                        _ => accounting::classical_bits(rbr, 400.0) >= 128.0,
+                        BinTarget::Qrom128 => accounting::qrom_bits(rbr, p.challenge_rounds(), 64.0, 384.0) >= 128.0,
+                        _ => accounting::classical_bits(rbr, 384.0) >= 128.0,
                     }
                 })
                 .unwrap();
@@ -2951,7 +3002,7 @@ mod tests {
         let evals: Vec<GF2_64> = (0..128).map(|_| GF2_64(rng.next_u64())).collect();
         let mut coeffs = bit_reversed(&evals);
         mobius_gf64(&mut coeffs);
-        let subs = Subspaces::new(9, 8);
+        let subs = Subspaces::coset(9, 8);
         let code0 = additive_fft(&coeffs, 9, &subs);
         let r: Vec<BinExt> = (0..7).map(|_| rand_ext(&mut rng)).collect();
         let coins: Vec<(BinExt, BinExt)> = r.iter().map(|&ri| (ri, BinExt::ZERO)).collect();
@@ -2968,7 +3019,7 @@ mod tests {
     #[test]
     fn fiber_folds_are_the_stepwise_folds() {
         let mut rng = SplitMix64::new(0xF1BE);
-        let subs = Subspaces::new(11, 10);
+        let subs = Subspaces::coset(11, 10);
         let code0: Vec<GF2_64> = (0..1usize << 11).map(|_| GF2_64(rng.next_u64())).collect();
         let coins: Vec<(BinExt, BinExt)> = (0..8).map(|_| (rand_ext(&mut rng), rand_ext(&mut rng))).collect();
         let stepwise = |from: usize, k: usize| -> Vec<BinExt> {
@@ -2993,7 +3044,7 @@ mod tests {
         let mut rng = SplitMix64::new(0x71E5);
         for m in [1usize, 3, 6, 9] {
             let d = m + 2;
-            let subs = Subspaces::new(d, m + 2);
+            let subs = Subspaces::coset(d, m + 2);
             let p: Vec<BinExt> = (0..1usize << m).map(|_| rand_ext(&mut rng)).collect();
             let scales = subs.times_y_scales(0, m);
             let mut yp = times_y(&p, &scales);
@@ -3013,7 +3064,7 @@ mod tests {
             };
             let (cp, cy) = (code(&p), code(&yp));
             for i in 0..1usize << d {
-                assert_eq!(cy[i], cp[i].mul_gf64(GF2_64(i as u64)), "m {m} point {i}");
+                assert_eq!(cy[i], cp[i].mul_gf64(subs.point(0, i)), "m {m} point {i}");
             }
         }
     }
@@ -3026,7 +3077,7 @@ mod tests {
         // Tables of several fold blocks, so that the first `t` of a block reads other blocks' ends.
         let mut rng = SplitMix64::new(0xF05E);
         let m = 15usize;
-        let subs = Subspaces::new(m + 2, m + 1);
+        let subs = Subspaces::coset(m + 2, m + 1);
         let coeffs: Vec<GF2_64> = (0..1usize << m).map(|_| GF2_64(rng.next_u64())).collect();
         let w0: Vec<BinExt> = (0..1usize << m).map(|_| rand_ext(&mut rng)).collect();
         let message = |p: &[BinExt], w: &[BinExt], scales: Option<&[GF2_64]>| -> RoundMessage {
@@ -3078,7 +3129,7 @@ mod tests {
         let mut rng = SplitMix64::new(0xC0F0);
         let (m, r) = (8usize, 2usize);
         let d0 = m + r;
-        let subs = Subspaces::new(d0, m + 1);
+        let subs = Subspaces::coset(d0, m + 1);
         let words: Vec<GF2_64> = (0..1usize << m).map(|_| GF2_64(rng.next_u64())).collect();
         let mut coeffs = words.clone();
         mobius_gf64(&mut coeffs);
@@ -3122,7 +3173,7 @@ mod tests {
         for (m, r) in [(0, 1), (1, 1), (3, 2), (6, 1), (9, 4), (12, 2), (13, 1), (14, 3), (15, 2), (16, 1), (13, 4)] {
             let d = m + r;
             let coeffs: Vec<GF2_64> = (0..1usize << m).map(|_| GF2_64(rng.next_u64())).collect();
-            let subs = Subspaces::new(d, m);
+            let subs = Subspaces::coset(d, m);
             assert_eq!(additive_fft(&bit_reversed(&coeffs), d, &subs), one_layer_per_pass(&coeffs, d, &subs), "m = {m}, rate 2^-{r}");
         }
     }
@@ -3298,7 +3349,7 @@ mod tests {
         assert!(merged.fold_schedule.len() >= 2, "{:?}", merged.fold_schedule);
         let params = merged.clone().with_encoding(OpeningEncoding::CanopyPaths);
         assert_eq!(params.canonical().unwrap(), params);
-        assert_ne!(params.descriptor(), merged.descriptor());
+        assert_ne!(params.descriptor_words(), merged.descriptor_words());
         let table = |rng: &mut SplitMix64| -> Vec<u64> { (0..1 << params.word_vars).map(|_| rng.next_u64()).collect() };
         let words = table(&mut rng);
         let (comm, state) = commit(&params, &words);
@@ -3437,7 +3488,7 @@ mod tests {
         let bad_fiber = 37 % fibers;
         let mut code0 = honest.code0.clone();
         code0[bad_fiber * f0 + 1] ^= GF2_64(1);
-        let tree0 = crate::merkle::tree_of_gf64_fibers(&code0, f0);
+        let tree0 = crate::merkle::tree_of_gf64_fibers(0, &code0, f0);
         let comm = BinCommitment { root: tree0.root() };
         let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, tree0 };
         let z: Vec<BinExt> = (0..16).map(|_| rand_ext(&mut rng)).collect();
@@ -3513,7 +3564,7 @@ mod tests {
             assert!(p.conventional_rbr_bits() >= 128.0);
             // This crate's accounting of the same parameters misses its own target by far.
             assert!(p.classical_bits < 100.0, "{}", p.classical_bits);
-            assert_ne!(p.descriptor(), c.descriptor());
+            assert_ne!(p.descriptor_words(), c.descriptor_words());
             assert_eq!(p.canonical().unwrap(), p);
         }
 
@@ -3556,10 +3607,14 @@ mod tests {
         let (proof, canopies) = open_with_canopy(&params, &state, &claims, 4, &mut BinTranscript::new(b"pow-int")).unwrap();
         assert_eq!(canopies.len(), params.fold_schedule.len());
         // Verify canopy roots equal commitment.root and inner_roots.
+        let heights = params.stage_leaf_bits();
         for (stage, can) in canopies.iter().enumerate() {
             let expected_root = if stage == 0 { comm.root } else { proof.inner_roots[stage - 1] };
-            let tree = BinMerkleTree::new(can.clone());
-            assert_eq!(tree.root(), expected_root, "canopy root stage {stage}");
+            assert_eq!(
+                bin_canopy_root(stage as u64, heights[stage], can),
+                Some(expected_root),
+                "canopy root stage {stage}"
+            );
         }
         let wire = proof.to_bytes();
         assert_eq!(BinPcsProof::from_bytes(&wire).unwrap(), proof);
@@ -3681,5 +3736,267 @@ mod tests {
         for (g, w) in got.iter().zip(&want) {
             assert_eq!(*g, BinExt::ONE ^ *w);
         }
+    }
+
+    /// Largest shipped `d0 = 60` (`bit_vars = 64, log_inv_rate = 2`) keeps `d0 + 1 <= 64` and its
+    /// coset subspaces construct cleanly.
+    #[test]
+    fn largest_shipped_coset_fits_in_gf64() {
+        let p = BinPcsParams::for_target(64, BinTarget::Classical128).unwrap();
+        let d0 = p.word_vars + p.log_inv_rate;
+        assert!(d0 + 1 <= 64, "d0 = {d0}");
+        assert_eq!(p.domain_offset, 1u64 << d0);
+        let subs = p.subspaces(p.word_vars + 1);
+        assert!(subs.point(0, 0).0 >= 1u64 << d0);
+    }
+
+    /// Exact byte formula (`proof_bytes` and `expected_proof_bytes` for canopy paths) matches
+    /// `BinPcsProof::to_bytes().len()` across 1- and 2-stage shapes, both encodings, 1 and 2
+    /// claims, and `pow_bits = 0` vs `pow_bits > 0`.
+    #[test]
+    fn proof_bytes_formula_matches_serialized_bytes_for_merged_and_canopy() {
+        let mut rng = SplitMix64::new(0xB17E_512E);
+        for (bit_vars, target) in [(13usize, BinTarget::Classical128), (17, BinTarget::Classical128), (22, BinTarget::Classical128), (18, BinTarget::Qrom128)] {
+            let base = BinPcsParams::for_target(bit_vars, target).unwrap();
+            let words: Vec<u64> = (0..1usize << base.word_vars).map(|_| rng.next_u64()).collect();
+            for encoding in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
+                let params = base.clone().with_encoding(encoding);
+                let (comm, state) = commit(&params, &words);
+                for n_claims in [1usize, 2] {
+                    let claims: Vec<(Vec<BinExt>, BinExt)> = (0..n_claims)
+                        .map(|_| {
+                            let z: Vec<BinExt> = (0..bit_vars).map(|_| rand_ext(&mut rng)).collect();
+                            let v = mle_eval_bits(&words, &z);
+                            (z, v)
+                        })
+                        .collect();
+                    let proof = open(&params, &state, &claims, &mut BinTranscript::new(b"size-check")).unwrap();
+                    let wire = proof.to_bytes();
+                    assert_eq!(wire.len() % 8, 0, "word-aligned proof");
+                    assert_eq!(BinPcsProof::from_bytes(&wire).as_ref(), Some(&proof));
+                    verify(&params, &comm, &claims, &proof, &mut BinTranscript::new(b"size-check")).unwrap();
+                    let counts = OpenedCounts::of(&params, &proof);
+                    let exact = params.proof_bytes(n_claims, &counts, proof.pow_nonce != 0).total();
+                    assert_eq!(exact, wire.len() as f64, "bit_vars={bit_vars} {encoding:?} claims={n_claims}");
+                    if encoding == OpeningEncoding::CanopyPaths {
+                        let expected = params.expected_proof_bytes(n_claims).total();
+                        assert_eq!(expected, wire.len() as f64, "canopy expected_proof_bytes is exact");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pre-flip test required by `report-t1b`: mutating one descriptor field, the encoding, the
+    /// domain offset, the claim set, the context/program string, or the protocol mode (bare vs
+    /// bound, internal vs external PoW) produces pairwise distinct aligned transcript states.
+    #[test]
+    fn header_separates_target_encoding_domain_program_and_protocol_mode() {
+        let mut rng = SplitMix64::new(0x4EAD_5E9A);
+        let base = BinPcsParams::new_with_schedule(16, 3, vec![2, 2], 6, BinTarget::Classical128, 8).unwrap();
+        let words: Vec<u64> = (0..1usize << base.word_vars).map(|_| rng.next_u64()).collect();
+        let (comm, _) = commit(&base, &words);
+        let z0: Vec<BinExt> = (0..16).map(|_| rand_ext(&mut rng)).collect();
+        let z1: Vec<BinExt> = (0..16).map(|_| rand_ext(&mut rng)).collect();
+        let v0 = mle_eval_bits(&words, &z0);
+        let v1 = mle_eval_bits(&words, &z1);
+        let claims1 = vec![(z0.clone(), v0)];
+        let claims2 = vec![(z0.clone(), v0), (z1.clone(), v1)];
+        let wc = WordClaim { terms: vec![(3, BinExt::ONE)], value: BinExt::from_gf64(GF2_64(words[3])) };
+
+        let bare_state = |ctx: &[u8], p: &BinPcsParams, c: &BinCommitment, cl: &[(Vec<BinExt>, BinExt)], w: Option<&WordClaim>| -> [u64; 25] {
+            let mut t = BinTranscript::new(ctx);
+            bind_pcs_statement(p, c, cl, w, &mut t).unwrap();
+            t.align();
+            *t.state()
+        };
+
+        let mut states: Vec<(&str, [u64; 25])> = Vec::new();
+        states.push(("baseline", bare_state(b"prog-a", &base, &comm, &claims1, None)));
+        states.push(("program-context", bare_state(b"prog-b", &base, &comm, &claims1, None)));
+        states.push(("target", bare_state(b"prog-a", &BinPcsParams { target: BinTarget::Qrom128, ..base.clone() }, &comm, &claims1, None)));
+        states.push(("encoding", bare_state(b"prog-a", &base.clone().with_encoding(OpeningEncoding::CanopyPaths), &comm, &claims1, None)));
+        states.push(("domain-offset", bare_state(b"prog-a", &BinPcsParams { domain_offset: base.domain_offset << 1, ..base.clone() }, &comm, &claims1, None)));
+        states.push(("log-inv-rate", bare_state(b"prog-a", &BinPcsParams { log_inv_rate: base.log_inv_rate + 1, ..base.clone() }, &comm, &claims1, None)));
+        states.push(("queries", bare_state(b"prog-a", &BinPcsParams { queries: base.queries + 1, ..base.clone() }, &comm, &claims1, None)));
+        states.push(("pow-bits", bare_state(b"prog-a", &BinPcsParams { pow_bits: base.pow_bits + 1, ..base.clone() }, &comm, &claims1, None)));
+        states.push(("final-vars", bare_state(b"prog-a", &BinPcsParams { final_vars: base.final_vars + 1, ..base.clone() }, &comm, &claims1, None)));
+        states.push(("fold-schedule", bare_state(b"prog-a", &BinPcsParams { fold_schedule: vec![3, 1], ..base.clone() }, &comm, &claims1, None)));
+        let mut alt_z = z0.clone();
+        alt_z[0] ^= BinExt::ONE;
+        states.push(("claim-point", bare_state(b"prog-a", &base, &comm, &[(alt_z, v0)], None)));
+        states.push(("claim-value", bare_state(b"prog-a", &base, &comm, &[(z0.clone(), v0 ^ BinExt::ONE)], None)));
+        states.push(("claim-count", bare_state(b"prog-a", &base, &comm, &claims2, None)));
+        states.push(("word-claim", bare_state(b"prog-a", &base, &comm, &claims1, Some(&wc))));
+        let mut alt_comm = comm.clone();
+        alt_comm.root[0] ^= 1;
+        states.push(("root", bare_state(b"prog-a", &base, &alt_comm, &claims1, None)));
+
+        // Bound mode (`Binding::InProof`): slab-style header (descriptor + statement + root) vs bare.
+        let bound_state = {
+            let mut t = BinTranscript::new(b"prog-a");
+            t.absorb_words(b"params", &base.descriptor_words());
+            t.absorb_header(b"stmt", b"slab-statement");
+            t.absorb_digest(b"root", &comm.root);
+            let b = BoundStatement::new(&base, &comm);
+            bind_statement(Binding::InProof(&b), &base, &comm, &claims1, None, &mut t).unwrap();
+            assert!(t.is_aligned());
+            *t.state()
+        };
+        states.push(("bound-in-proof", bound_state));
+
+        // Internal PoW vs nonempty external PoW header on the same pre-PoW state.
+        let int_vs_ext = |ext: Option<&[u8]>| -> [u64; 25] {
+            let mut t = BinTranscript::new(b"prog-a");
+            bind_pcs_statement(&base, &comm, &claims1, None, &mut t).unwrap();
+            match ext {
+                None => t.absorb_word(b"pow", 42),
+                Some(h) => t.absorb_header(b"ext_pow", h),
+            }
+            let _ = t.draw_word();
+            t.align();
+            *t.state()
+        };
+        let st_int = int_vs_ext(None);
+        let st_ext = int_vs_ext(Some(b"consensus-parent-header"));
+        assert_ne!(st_int, st_ext, "internal nonce vs external PoW header");
+
+        for i in 0..states.len() {
+            for j in (i + 1)..states.len() {
+                assert_ne!(
+                    states[i].1, states[j].1,
+                    "header collision between {} and {}",
+                    states[i].0, states[j].0
+                );
+            }
+        }
+    }
+
+    /// Pre-flip test required by `report-t1b`: canopy-path openings reject wrong canopy/sibling
+    /// lengths, reordered canopy digests, reordered path siblings, reordered query fibers, wrong
+    /// fiber values, and wrong siblings.
+    #[test]
+    fn canopy_paths_reject_wrong_length_order_fiber_and_sibling() {
+        let mut rng = SplitMix64::new(0xCA40_9911);
+        let params = BinPcsParams::for_target(22, BinTarget::Classical128)
+            .unwrap()
+            .with_encoding(OpeningEncoding::CanopyPaths);
+        let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+        let (comm, state) = commit(&params, &words);
+        let z: Vec<BinExt> = (0..22).map(|_| rand_ext(&mut rng)).collect();
+        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+        let ctx = b"canopy-reject";
+        let proof = open(&params, &state, &claims, &mut BinTranscript::new(ctx)).unwrap();
+        let check = |p: &BinPcsProof| verify(&params, &comm, &claims, p, &mut BinTranscript::new(ctx));
+        check(&proof).unwrap();
+
+        // 1. Wrong lengths: canopy missing/extra, sibling missing/extra, stage canopy vector missing.
+        for mutate in [
+            |p: &mut BinPcsProof| { p.canopies[0].pop(); },
+            |p: &mut BinPcsProof| { p.canopies[0].push([0u8; BIN_DIGEST_BYTES]); },
+            |p: &mut BinPcsProof| { p.openings[0].siblings.pop(); },
+            |p: &mut BinPcsProof| { p.openings[0].siblings.push([0u8; BIN_DIGEST_BYTES]); },
+            |p: &mut BinPcsProof| { p.canopies.pop(); },
+        ] {
+            let mut bad = proof.clone();
+            mutate(&mut bad);
+            assert_eq!(check(&bad), Err(BinPcsError::Shape));
+        }
+
+        // 2. Wrong canopy order: swap two distinct canopy nodes in stage 0.
+        let swap_can = (1..proof.canopies[0].len())
+            .find(|&i| proof.canopies[0][i] != proof.canopies[0][0])
+            .expect("distinct canopy nodes");
+        let mut bad = proof.clone();
+        bad.canopies[0].swap(0, swap_can);
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }));
+
+        // 3. Wrong sibling order within query 0's path.
+        let h0 = params.stage_leaf_bits()[0];
+        let path_len = h0 - params.canopy_depth(h0);
+        assert!(path_len >= 2);
+        let swap_sib = (1..path_len)
+            .find(|&i| proof.openings[0].siblings[i] != proof.openings[0].siblings[0])
+            .expect("distinct path siblings");
+        let mut bad = proof.clone();
+        bad.openings[0].siblings.swap(0, swap_sib);
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }));
+
+        // 4. Wrong query order: swap query 0 and query 1 (both their stage-0 fibers and paths).
+        let f0 = 1usize << params.fold_schedule[0];
+        let q_other = (1..params.queries)
+            .find(|&j| proof.openings[0].base_fibers[j * f0..(j + 1) * f0] != proof.openings[0].base_fibers[..f0])
+            .expect("distinct queried fibers");
+        let mut bad = proof.clone();
+        for u in 0..f0 {
+            bad.openings[0].base_fibers.swap(u, q_other * f0 + u);
+        }
+        for u in 0..path_len {
+            bad.openings[0].siblings.swap(u, q_other * path_len + u);
+        }
+        assert!(matches!(check(&bad), Err(BinPcsError::Merkle { .. }) | Err(BinPcsError::FinalPoly)));
+
+        // 5. Wrong fiber symbol and wrong sibling digest.
+        let mut bad = proof.clone();
+        bad.openings[0].base_fibers[0] ^= GF2_64(1);
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }));
+
+        let mut bad = proof.clone();
+        bad.openings[0].siblings[0][0] ^= 1;
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }));
+    }
+
+    /// Binding regression for bound openings (`brief-g-pcs.md` item 8):
+    /// 1. Pending words absorbed before `open_bound` are flushed into the aligned 25-word state,
+    ///    so verifying from `BinTranscript::from_aligned_state` succeeds while changing one pending
+    ///    word before `verify_bound` is refused.
+    /// 2. Tooth: skipping `align()` on the handoff state (resuming from the unaligned state words,
+    ///    which have not yet permuted the pending words) refuses the honest proof!
+    #[test]
+    fn bound_opening_alignment_binds_pending_words() {
+        let mut rng = SplitMix64::new(0xA116_4BD0);
+        let params = BinPcsParams::for_target(14, BinTarget::Classical128).unwrap();
+        let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+        let (comm, state) = commit(&params, &words);
+        let z: Vec<BinExt> = (0..14).map(|_| rand_ext(&mut rng)).collect();
+        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+        let bound = BoundStatement::new(&params, &comm);
+
+        let prefix = |pending_last: u64| -> BinTranscript {
+            let mut t = BinTranscript::new(b"slab-bound-align");
+            t.absorb_words(b"params", &params.descriptor_words());
+            t.absorb_digest(b"root", &comm.root);
+            // Draw a challenge, then absorb 3 pending words (< 16, so they sit in `pending` until `align()`).
+            let _ = t.challenge_ext();
+            t.absorb_words(b"pending", &[11, 22, pending_last]);
+            assert!(!t.is_aligned());
+            t
+        };
+
+        let mut tp = prefix(33);
+        // Snapshot the unaligned 25 state words BEFORE `open_bound` calls `t.align()`.
+        let unaligned_state = *tp.state();
+        let mut aligned_snapshot = tp.clone();
+        aligned_snapshot.align();
+        let aligned_state = *aligned_snapshot.state();
+        assert_ne!(unaligned_state, aligned_state, "pending words must change the aligned state");
+
+        let proof = open_bound(&bound, &state, &claims, &mut tp).unwrap();
+
+        // Honest verifier with the same pending words accepts.
+        let mut tv_ok = prefix(33);
+        verify_bound(&bound, &comm, &claims, &proof, &mut tv_ok).unwrap();
+
+        // Verifier program resuming from the 25 aligned state words accepts.
+        let mut tv_resumed = BinTranscript::from_aligned_state(aligned_state);
+        verify_bound(&bound, &comm, &claims, &proof, &mut tv_resumed).unwrap();
+
+        // One pending word changed before the bound opening is refused!
+        let mut tv_bad_pending = prefix(34);
+        assert!(verify_bound(&bound, &comm, &claims, &proof, &mut tv_bad_pending).is_err());
+
+        // Tooth: without `align()` (handing over `unaligned_state`), verification fails!
+        let mut tv_no_align = BinTranscript::from_aligned_state(unaligned_state);
+        assert!(verify_bound(&bound, &comm, &claims, &proof, &mut tv_no_align).is_err());
     }
 }

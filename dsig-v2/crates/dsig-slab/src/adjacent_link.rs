@@ -968,14 +968,14 @@ mod tests {
         let anchor = (vec![BinExt::ZERO; layout.bit_vars()], BinExt::from_bit(table[0] & 1 == 1));
         let mut t = BinTranscript::new(b"adj");
         let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
-        sp.push_claims([anchor.clone()]).unwrap();
+        sp.push_claims([anchor.clone()], &mut t).unwrap();
         // `check = false` is the mutation: the adjacent link is run by neither side.
         let proof = if check { Some(sp.run(&co, &mut XofRng::from_seed([1; 32]), &mut t).map_err(|e| format!("{e:?}"))?) } else { None };
         let opening = sp.open(&mut t).map_err(|e| format!("{e:?}"))?;
         let proof = proof.map(|p| AdjacentLinkProof::from_bytes(&p.to_bytes()).unwrap());
         let mut t = BinTranscript::new(b"adj");
         let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
-        sv.push_claims([anchor]).unwrap();
+        sv.push_claims([anchor], &mut t).unwrap();
         if let Some(proof) = &proof {
             sv.run(&co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
         }
@@ -1112,13 +1112,13 @@ mod tests {
         let anchor = (vec![BinExt::ZERO; layout.bit_vars()], BinExt::from_bit(table[0] & 1 == 1));
         let mut t = BinTranscript::new(b"static");
         let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
-        sp.push_claims([anchor.clone()]).unwrap();
+        sp.push_claims([anchor.clone()], &mut t).unwrap();
         let proof = if check { Some(sp.run(&co, &mut XofRng::from_seed([1; 32]), &mut t).map_err(|e| format!("{e:?}"))?) } else { None };
         let opening = sp.open(&mut t).map_err(|e| format!("{e:?}"))?;
         let proof = proof.map(|p| AdjacentLinkProof::from_bytes(&p.to_bytes()).unwrap());
         let mut t = BinTranscript::new(b"static");
         let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
-        sv.push_claims([anchor]).unwrap();
+        sv.push_claims([anchor], &mut t).unwrap();
         if let Some(proof) = &proof {
             sv.run(&co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
         }

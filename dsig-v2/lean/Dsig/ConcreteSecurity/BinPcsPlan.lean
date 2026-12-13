@@ -21,8 +21,8 @@ model in `Dsig.Spine.Batch` is stated over.
 * the round-by-round error `binPcsRbrErrorPow` at `l` list members and `1024` claims (the most
   `bind_pcs_statement` accepts): `max(l (K - 1)/q, 319 l/q, 2 l/q, theta^t 2^-credit + mca/q^2)`;
 * the grinding credit: the full `powBits` classically, `⌊powBits / 2⌋` in the QROM;
-* `Classical128`: `classicalRomEnvelope` (`t eps + 4 t^2 / 2^400` at `t = 2^64`) at most `2^-128`;
-* `Qrom128`: `qromEnvelope k` (`slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^400)`) at most
+* `Classical128`: `classicalRomEnvelope` (`t eps + 4 t^2 / 2^384` at `t = 2^64`) at most `2^-128`;
+* `Qrom128`: `qromEnvelope k` (`slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^384)`) at most
   `2^-128`, with `k = Row.challengeRounds`, the same function of the shape as
   `BinPcsParams::challenge_rounds_of`.
 

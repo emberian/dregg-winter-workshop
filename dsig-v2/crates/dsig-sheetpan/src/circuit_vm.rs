@@ -498,7 +498,7 @@ pub fn compile_parent_verifier_vm(
     // 4d. `Radix4FftGkrSpec` (`5` layers, `35` deg-4 monomial rounds).
     let fg_spec = spec.fft_gkr.as_ref().expect("step fft_gkr spec");
     let (r4fft_r_coeffs, r4fft_coeffs_val) = {
-        let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+        let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let mut r_cur = slots.r4fft_r0.clone();
         let mut v_cur = slots.r4fft_cw_val;
         for l in 0..STEP_R4FFT_LAYERS {

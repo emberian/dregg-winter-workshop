@@ -171,7 +171,7 @@ fn fc_butterfly_matches_final_codeword_layers() {
     use dsig_binfield::BinExt;
     use dsig_binfield::GF2_64;
     use dsig_binfield::pcs::Subspaces;
-    let subs = Subspaces::new(24, 22);
+    let subs = Subspaces::coset(24, 22);
     let row = |sd: u64| -> u64 {
         let mut cur: Vec<BinExt> = (0..16u64)
             .map(|i| {

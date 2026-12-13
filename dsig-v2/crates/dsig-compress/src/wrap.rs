@@ -27,8 +27,9 @@ use dsig_lattice_pcs::verifier::{AkitaVerifyError, verify_open_linear_with_mask}
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, PaddingError};
 
 use dsig_slab::claim_batch::{
-    BinClaim, ClaimBatchError, ClaimBatchProof, ClaimView, Identity, prove_claim_batch, prove_claim_batch_in,
-    verify_claim_batch, verify_claim_batch_in,
+    BinClaim, BoundClaims, ClaimBatchError, ClaimBatchProof, ClaimView, Identity, prove_claim_batch,
+    prove_claim_batch_bound_in, prove_claim_batch_in, verify_claim_batch,
+    verify_claim_batch_bound_in, verify_claim_batch_in,
 };
 use crate::bridge::{
     BIN_BITS, BridgeError, BridgeProof, prove_bridge_with_masks, sample_bridge_masks, verify_bridge,
@@ -661,6 +662,17 @@ pub fn prove_slab_akita(
     claims: &[Claim],
     t: &mut BinTranscript,
 ) -> Result<SlabAkitaProof, WrapError> {
+    prove_slab_akita_inner(params, table, commit, claims, None, t)
+}
+
+fn prove_slab_akita_inner(
+    params: &SlabAkitaParams,
+    table: &Bits<'_>,
+    commit: SlabAkitaCommitState,
+    claims: &[Claim],
+    bound: Option<&BoundClaims>,
+    t: &mut BinTranscript,
+) -> Result<SlabAkitaProof, WrapError> {
     params.check()?;
     if table.layout.committed_vars() != params.bit_vars
         || table.words.len() != table.layout.words()
@@ -674,7 +686,10 @@ pub fn prove_slab_akita(
     t.absorb_header(LABEL_SPINE_OPEN, &commit.state.root().to_wire_bytes());
     let SlabAkitaCommitState { state, dense } = commit;
     let words = dense.as_deref().unwrap_or(table.words);
-    let (batch, point) = prove_claim_batch_in(table.layout, words, claims, t)?;
+    let (batch, point) = match bound {
+        Some(b) => prove_claim_batch_bound_in(b, table.layout, words, claims, t)?,
+        None => prove_claim_batch_in(table.layout, words, claims, t)?,
+    };
     let (root, value, opening, (bridge, form_val)) = state
         .open_once(
             &params.akita,
@@ -718,6 +733,18 @@ pub fn verify_slab_akita_in<V: ClaimView + ?Sized>(
     proof: &SlabAkitaProof,
     t: &mut BinTranscript,
 ) -> Result<(), WrapError> {
+    verify_slab_akita_inner(params, view, expected_root, claims, None, proof, t)
+}
+
+fn verify_slab_akita_inner<V: ClaimView + ?Sized>(
+    params: &SlabAkitaParams,
+    view: &V,
+    expected_root: &AkitaCommitment,
+    claims: &[Claim],
+    bound: Option<&BoundClaims>,
+    proof: &SlabAkitaProof,
+    t: &mut BinTranscript,
+) -> Result<(), WrapError> {
     params.check()?;
     if &proof.root != expected_root {
         return Err(WrapError::RootMismatch);
@@ -731,7 +758,10 @@ pub fn verify_slab_akita_in<V: ClaimView + ?Sized>(
     }
     t.absorb_header(LABEL_SPINE_OPEN, &params.descriptor());
     t.absorb_header(LABEL_SPINE_OPEN, &proof.root.to_wire_bytes());
-    let (point, value) = verify_claim_batch_in(view, claims, &proof.batch, t)?;
+    let (point, value) = match bound {
+        Some(b) => verify_claim_batch_bound_in(b, view, claims, &proof.batch, t)?,
+        None => verify_claim_batch_in(view, claims, &proof.batch, t)?,
+    };
     let form = verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t)?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
     verify_open_linear_with_mask(
@@ -755,6 +785,7 @@ pub struct SlabAkitaProver {
     words: Vec<u64>,
     commit: SlabAkitaCommitState,
     claims: Vec<Claim>,
+    bound_claims: BoundClaims,
     runs: usize,
 }
 
@@ -775,7 +806,7 @@ impl SlabAkitaProver {
         t.absorb_header(LABEL_SPINE_STATEMENT, statement);
         let bits = Bits { layout: &layout, words: &words };
         let commit = commit_slab_akita(&params, &bits, rng, t)?;
-        Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
+        Ok(Self { params, layout, words, commit, claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -796,15 +827,18 @@ impl SlabAkitaProver {
         Ok(proof)
     }
 
-    /// Append additional externally produced claims (for example from a wiring check).
-    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
-        self.claims.extend(claims);
+    /// Append additional externally produced claims (for example from a wiring check), absorbing
+    /// their count, points and values into `t` before returning (`wire.md` §2.3, §9.5).
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>, t: &mut BinTranscript) {
+        let added: Vec<Claim> = claims.into_iter().collect();
+        self.bound_claims.bind_external(&added, t);
+        self.claims.extend(added);
     }
 
     /// Discharge all collected claims into one compressed [`SlabAkitaProof`].
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabAkitaProof, WrapError> {
         let bits = Bits { layout: &self.layout, words: &self.words };
-        prove_slab_akita(&self.params, &bits, self.commit, &self.claims, t)
+        prove_slab_akita_inner(&self.params, &bits, self.commit, &self.claims, Some(&self.bound_claims), t)
     }
 }
 
@@ -814,6 +848,7 @@ pub struct SlabAkitaVerifier {
     layout: Layout,
     root: AkitaCommitment,
     claims: Vec<Claim>,
+    bound_claims: BoundClaims,
     runs: usize,
 }
 
@@ -831,7 +866,7 @@ impl SlabAkitaVerifier {
         }
         t.absorb_header(LABEL_SPINE_STATEMENT, statement);
         bind_slab_akita(&params, root, t)?;
-        Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
+        Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
     pub fn root(&self) -> &AkitaCommitment {
@@ -847,9 +882,12 @@ impl SlabAkitaVerifier {
         Ok(())
     }
 
-    /// Append additional externally verified claims.
-    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
-        self.claims.extend(claims);
+    /// Append additional externally verified claims, absorbing their count, points and values into
+    /// `t` before returning (`wire.md` §2.3, §9.5).
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>, t: &mut BinTranscript) {
+        let added: Vec<Claim> = claims.into_iter().collect();
+        self.bound_claims.bind_external(&added, t);
+        self.claims.extend(added);
     }
 
     /// Verify `opening` against the bound root and every recorded claim.
@@ -857,6 +895,6 @@ impl SlabAkitaVerifier {
         if opening.root != self.root {
             return Err(WrapError::RootMismatch);
         }
-        verify_slab_akita_in(&self.params, &self.layout, &self.root, &self.claims, opening, t)
+        verify_slab_akita_inner(&self.params, &self.layout, &self.root, &self.claims, Some(&self.bound_claims), opening, t)
     }
 }

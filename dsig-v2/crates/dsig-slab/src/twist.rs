@@ -456,8 +456,8 @@ impl UmemTwistZk {
         for seg in [self.inner.addr, self.inner.rv, self.inner.wv, self.inner.inc] {
             bytes.extend_from_slice(&(seg.0 as u64).to_le_bytes());
         }
-        bytes.extend_from_slice(&self.final_root.to_bytes());
         t.absorb_header(LABEL, &bytes);
+        self.final_root.absorb(t, LABEL, LABEL);
     }
 }
 
@@ -570,9 +570,7 @@ fn turn_transcript(turn_idx: usize, boundary: &dsig_twist::UmemBoundary) -> BinT
 fn boundary_opening_transcript(root_idx: usize, root: dsig_twist::UmemRoot) -> BinTranscript {
     let mut t = BinTranscript::new(b"dsig-slab/umem-boundary-open/v1");
     t.absorb_word(b"root-idx", root_idx as u64);
-    // The root's tag byte and digest in one message, a header string until the flip, which
-    // absorbs the tag as one word and the digest as six (wire.md 9.5).
-    t.absorb_header(b"root", &root.to_bytes());
+    root.absorb(&mut t, b"root-tag", b"root");
     t
 }
 

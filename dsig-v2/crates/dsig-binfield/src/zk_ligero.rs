@@ -202,11 +202,11 @@ pub enum ZkLigeroError {
 // Variable-digest (32B / 50B) TurboSHAKE256 Octopus Merkle tree
 // ================================================================================================
 
-/// Fixed-width Merkle root matching [`BinZkProfile`] (`32 B` for `Everyday80`, `50 B` for `Standard128`).
+/// Fixed-width Merkle root matching [`BinZkProfile`] (`32 B` for `Everyday80`, `48 B` for `Standard128`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LigeroRoot {
     D32(Digest32),
-    D50(BinDigest),
+    D48(BinDigest),
 }
 
 impl LigeroRoot {
@@ -216,7 +216,7 @@ impl LigeroRoot {
     pub fn absorb_into(&self, t: &mut BinTranscript, label: &[u8]) {
         match self {
             Self::D32(d) => t.absorb_digest32(label, d),
-            Self::D50(d) => t.absorb_digest(label, d),
+            Self::D48(d) => t.absorb_digest(label, d),
         }
     }
 
@@ -224,7 +224,7 @@ impl LigeroRoot {
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Self::D32(d) => d,
-            Self::D50(d) => d,
+            Self::D48(d) => d,
         }
     }
 
@@ -232,7 +232,7 @@ impl LigeroRoot {
     pub const fn profile(&self) -> BinZkProfile {
         match self {
             Self::D32(_) => BinZkProfile::Everyday80,
-            Self::D50(_) => BinZkProfile::Standard128,
+            Self::D48(_) => BinZkProfile::Standard128,
         }
     }
 
@@ -240,7 +240,7 @@ impl LigeroRoot {
     pub const fn byte_len(&self) -> usize {
         match self {
             Self::D32(_) => DIGEST32_BYTES,
-            Self::D50(_) => BIN_DIGEST_BYTES,
+            Self::D48(_) => BIN_DIGEST_BYTES,
         }
     }
 }
@@ -259,14 +259,16 @@ fn hash_leaf_gf64_32(values: &[GF2_64], salt: &[u8]) -> Digest32 {
     out
 }
 
-/// [`hash_leaf_gf64_32`] at the binary system's digest width ([`BIN_DIGEST_BYTES`]), `Standard128`'s.
+/// [`hash_leaf_gf64_32`] at the binary system's addressed digest width ([`BIN_DIGEST_BYTES`],
+/// stage `tree = 0`, column `col_idx`), `Standard128`'s.
 #[inline]
-fn hash_leaf_gf64_bin(values: &[GF2_64], salt: &[u8]) -> BinDigest {
+fn hash_leaf_gf64_bin(col_idx: u64, values: &[GF2_64], salt: &[u8]) -> BinDigest {
     let mut sponge = Sponge::new(12);
     for v in values {
         sponge.absorb(&v.to_bytes());
     }
     sponge.absorb(salt);
+    sponge.absorb_u64(crate::merkle::bin_leaf_addr(0, col_idx));
     let mut out = [0u8; BIN_DIGEST_BYTES];
     sponge.finalize_into(DOMAIN_LEAF, &mut out);
     out
@@ -274,34 +276,47 @@ fn hash_leaf_gf64_bin(values: &[GF2_64], salt: &[u8]) -> BinDigest {
 
 enum LigeroMerkle {
     M32(MerkleTree32),
-    M50(BinMerkleTree),
+    M48(BinMerkleTree),
 }
 
 /// Absorb a horizontal strip of `take <= 16` columns of `code_rows`, each followed by its salt
-/// (`salt_bytes / 8` lanes from `salts`), simultaneously with 4-way SIMD `keccak_p12_batch`,
-/// reading rows sequentially in cache with zero heap allocations. Equal to
-/// [`hash_leaf_gf64_32`] / [`hash_leaf_gf64_bin`] column by column.
-fn hash_columns_states(code_rows: &[Vec<GF2_64>], salts: &[u8], salt_bytes: usize, col_off: usize, states: &mut [State]) {
+/// (`salt_bytes / 8` lanes from `salts`) and, for `Standard128`, its trailing leaf-address word,
+/// simultaneously with SIMD `keccak_p12_batch`, reading rows sequentially in cache with zero heap
+/// allocations. Equal to [`hash_leaf_gf64_32`] / [`hash_leaf_gf64_bin`] column by column.
+fn hash_columns_states(
+    profile: BinZkProfile,
+    code_rows: &[Vec<GF2_64>],
+    salts: &[u8],
+    salt_bytes: usize,
+    col_off: usize,
+    states: &mut [State],
+) {
     const RATE_LANES: usize = 17; // 136 bytes / 8 bytes per u64 lane
     debug_assert!(salt_bytes.is_multiple_of(8));
     let n_rows = code_rows.len();
-    let total = n_rows + salt_bytes / 8;
+    let salt_words = salt_bytes / 8;
+    let addr_words = usize::from(profile == BinZkProfile::Standard128);
+    let total = n_rows + salt_words + addr_words;
     let take = states.len();
     for st in states.iter_mut() {
         *st = [0u64; 25];
     }
-    // Word `idx` of the leaf input: a code row, then the salt's lanes.
+    // Word `idx` of the leaf input: a code row, then the salt's lanes, then (Standard128) the leaf address.
     let absorb_lane = |states: &mut [State], lane: usize, idx: usize| {
         if idx < n_rows {
             let row = &code_rows[idx][col_off..col_off + take];
             for k in 0..take {
                 states[k][lane] ^= row[k].0;
             }
-        } else {
+        } else if idx < n_rows + salt_words {
             let s = 8 * (idx - n_rows);
             for k in 0..take {
                 let off = (col_off + k) * salt_bytes + s;
                 states[k][lane] ^= u64::from_le_bytes(salts[off..off + 8].try_into().unwrap());
+            }
+        } else {
+            for k in 0..take {
+                states[k][lane] ^= crate::merkle::bin_leaf_addr(0, (col_off + k) as u64);
             }
         }
     };
@@ -337,7 +352,7 @@ impl LigeroMerkle {
                     let mut i = 0usize;
                     while i < chunk.len() {
                         let take = CHUNK.min(chunk.len() - i);
-                        hash_columns_states(code_rows, salts, salt_bytes, off + i, &mut states[..take]);
+                        hash_columns_states(profile, code_rows, salts, salt_bytes, off + i, &mut states[..take]);
                         for k in 0..take {
                             for lane in 0..4 {
                                 chunk[i + k][8 * lane..8 * lane + 8]
@@ -356,20 +371,14 @@ impl LigeroMerkle {
                     let mut i = 0usize;
                     while i < chunk.len() {
                         let take = CHUNK.min(chunk.len() - i);
-                        hash_columns_states(code_rows, salts, salt_bytes, off + i, &mut states[..take]);
+                        hash_columns_states(profile, code_rows, salts, salt_bytes, off + i, &mut states[..take]);
                         for k in 0..take {
-                            for lane in 0..6 {
-                                chunk[i + k][8 * lane..8 * lane + 8]
-                                    .copy_from_slice(&states[k][lane].to_le_bytes());
-                            }
-                            let tail = states[k][6].to_le_bytes();
-                            chunk[i + k][48] = tail[0];
-                            chunk[i + k][49] = tail[1];
+                            crate::merkle::squeeze_bin_digest(&states[k], &mut chunk[i + k]);
                         }
                         i += take;
                     }
                 });
-                Self::M50(BinMerkleTree::from_heap_nodes(nodes))
+                Self::M48(BinMerkleTree::from_heap_nodes(0, nodes))
             }
         }
     }
@@ -377,14 +386,14 @@ impl LigeroMerkle {
     fn root(&self) -> LigeroRoot {
         match self {
             Self::M32(t) => LigeroRoot::D32(t.root()),
-            Self::M50(t) => LigeroRoot::D50(t.root()),
+            Self::M48(t) => LigeroRoot::D48(t.root()),
         }
     }
 
     fn open(&self, indices: &[usize]) -> Vec<u8> {
         match self {
             Self::M32(t) => t.open(indices),
-            Self::M50(t) => {
+            Self::M48(t) => {
                 let sibs = t.open(indices);
                 let mut out = Vec::with_capacity(sibs.len() * BIN_DIGEST_BYTES);
                 for d in sibs {
@@ -419,17 +428,17 @@ fn verify_merkle_columns(
                 indices.iter().enumerate().map(|(k, &j)| (j, hash_leaf_gf64_32(col(k), salt(k)))).collect();
             root_from_opening32(height, &leaves, siblings) == Some(root)
         }
-        LigeroRoot::D50(root) => {
+        LigeroRoot::D48(root) => {
             if !siblings.len().is_multiple_of(BIN_DIGEST_BYTES) {
                 return false;
             }
             let leaves: Vec<(usize, BinDigest)> =
-                indices.iter().enumerate().map(|(k, &j)| (j, hash_leaf_gf64_bin(col(k), salt(k)))).collect();
+                indices.iter().enumerate().map(|(k, &j)| (j, hash_leaf_gf64_bin(j as u64, col(k), salt(k)))).collect();
             let sibs: Vec<BinDigest> = siblings
                 .chunks_exact(BIN_DIGEST_BYTES)
                 .map(|c| c.try_into().unwrap())
                 .collect();
-            bin_root_from_opening(height, &leaves, &sibs) == Some(root)
+            bin_root_from_opening(0, height, &leaves, &sibs) == Some(root)
         }
     }
 }
@@ -2195,8 +2204,8 @@ mod tests {
                     BinZkProfile::Everyday80 => LigeroRoot::D32(
                         MerkleTree32::from_leaves(code_cols, |j| hash_leaf_gf64_32(&col(j), &salts[j * sb..(j + 1) * sb])).root(),
                     ),
-                    BinZkProfile::Standard128 => LigeroRoot::D50(
-                        BinMerkleTree::from_leaves(code_cols, |j| hash_leaf_gf64_bin(&col(j), &salts[j * sb..(j + 1) * sb])).root(),
+                    BinZkProfile::Standard128 => LigeroRoot::D48(
+                        BinMerkleTree::from_leaves(0, code_cols, |j| hash_leaf_gf64_bin(j as u64, &col(j), &salts[j * sb..(j + 1) * sb])).root(),
                     ),
                 };
                 assert_eq!(simd, scalar, "{profile:?} n_rows={n_rows}");

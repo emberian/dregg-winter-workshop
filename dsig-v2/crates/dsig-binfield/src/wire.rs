@@ -1,8 +1,10 @@
 //! The bytes of the binary system's proofs: one writer and one reader, so that a change of the
 //! format (wire.md section 9.3) is a change of the primitives here.
 //!
-//! Every element is little-endian: a [`GF2_64`] is 8 bytes, a [`BinExt`] [`BIN_EXT_BYTES`], a
-//! digest of the binary system's trees [`BIN_DIGEST_BYTES`], a count [`COUNT_BYTES`]. A sum-check
+//! A proof is whole little-endian words (wire.md 9.3): a [`GF2_64`] is one word, a [`BinExt`]
+//! five, a digest of the binary system's trees six ([`BIN_DIGEST_BYTES`]), a count one
+//! ([`COUNT_BYTES`]), a flag one word holding a value below 256, a tag (a part's name of at most
+//! eight bytes) one word, zero-padded. A sum-check
 //! transcript `rounds: &[Vec<BinExt>]` is the count of rounds, the width, then the rounds' elements
 //! round by round; the width is `0` exactly when there are no rounds.
 
@@ -10,7 +12,15 @@ use crate::merkle::{BIN_DIGEST_BYTES, BinDigest};
 use crate::{BIN_EXT_BYTES, BinExt, GF2_64};
 
 /// The bytes of a count or a length.
-pub const COUNT_BYTES: usize = 4;
+pub const COUNT_BYTES: usize = 8;
+
+/// A tag as its word: the bytes zero-padded (a tag is at most eight bytes).
+fn tag_word(t: &[u8]) -> [u8; 8] {
+    assert!(t.len() <= 8, "a tag is at most one word");
+    let mut w = [0u8; 8];
+    w[..t.len()].copy_from_slice(t);
+    w
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Writer(Vec<u8>);
@@ -24,9 +34,8 @@ impl Writer {
         Self(Vec::with_capacity(bytes))
     }
 
-    /// Panics on a count of `2^32` or more, which no prover in the tree emits.
     pub fn count(&mut self, n: usize) {
-        self.0.extend_from_slice(&u32::try_from(n).expect("count below 2^32").to_le_bytes());
+        self.word(n as u64);
     }
 
     pub fn word(&mut self, w: u64) {
@@ -66,14 +75,14 @@ impl Writer {
         rounds.iter().for_each(|r| self.exts(r));
     }
 
-    /// A one-byte marker: whether an optional part follows, or which variant does.
+    /// A marker, one word: whether an optional part follows, or which variant does.
     pub fn flag(&mut self, b: u8) {
-        self.0.push(b);
+        self.word(b as u64);
     }
 
-    /// A fixed marker that names a part (a wire tag, a trailer's magic).
+    /// A fixed marker that names a part (a wire tag), one word.
     pub fn tag(&mut self, t: &[u8]) {
-        self.0.extend_from_slice(t);
+        self.0.extend_from_slice(&tag_word(t));
     }
 
     /// A part already encoded by its own writer.
@@ -111,7 +120,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn count(&mut self) -> Option<usize> {
-        Some(u32::from_le_bytes(self.take(COUNT_BYTES)?.try_into().ok()?) as usize)
+        usize::try_from(self.word()?).ok()
     }
 
     /// A count at most `limit` whose items, of at least `item_bytes` each, fit the bytes left.
@@ -165,18 +174,19 @@ impl<'a> Reader<'a> {
         (0..count).map(|_| self.exts(width)).collect()
     }
 
+    /// A flag word; a word of 256 or more is refused.
     pub fn flag(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
+        u8::try_from(self.word()?).ok()
     }
 
     /// Consume the tag `t`, or fail.
     pub fn tag(&mut self, t: &[u8]) -> Option<()> {
-        (self.take(t.len())? == t).then_some(())
+        (self.take(8)? == tag_word(t)).then_some(())
     }
 
-    /// Consume the tag `t` if the bytes left start with it.
+    /// Consume the tag `t` if the bytes left start with its word.
     pub fn optional_tag(&mut self, t: &[u8]) -> bool {
-        match self.0.strip_prefix(t) {
+        match self.0.strip_prefix(&tag_word(t)[..]) {
             Some(rest) => {
                 self.0 = rest;
                 true
@@ -222,7 +232,8 @@ mod tests {
         w.rounds(&[vec![ext(3), ext(4)], vec![ext(5), ext(6)]]);
         w.flag(1);
         let bytes = w.finish();
-        assert_eq!(bytes.len(), 4 + 4 + 8 + 8 + 2 * BIN_EXT_BYTES + BIN_DIGEST_BYTES + 8 + 4 * BIN_EXT_BYTES + 1);
+        assert_eq!(bytes.len(), 8 + 8 + 8 + 8 + 2 * BIN_EXT_BYTES + BIN_DIGEST_BYTES + 16 + 4 * BIN_EXT_BYTES + 8);
+        assert_eq!(bytes.len() % 8, 0, "a proof is whole words");
 
         let read = |bytes: &[u8]| -> Option<()> {
             let mut r = Reader::new(bytes);
@@ -242,7 +253,11 @@ mod tests {
         let mut bad = bytes.clone();
         bad[0] ^= 1;
         assert_eq!(read(&bad), None);
-        assert_eq!(Reader::new(&3u32.to_le_bytes()).count_within(2, 1), None);
-        assert_eq!(Reader::new(&[&3u32.to_le_bytes()[..], &[0, 0]].concat()).count_within(9, 1), None);
+        assert_eq!(Reader::new(&3u64.to_le_bytes()).count_within(2, 1), None);
+        assert_eq!(Reader::new(&[&3u64.to_le_bytes()[..], &[0, 0]].concat()).count_within(9, 1), None);
+        // A flag word above 255 and a tag word with a byte after the tag are refused.
+        assert_eq!(Reader::new(&256u64.to_le_bytes()).flag(), None);
+        assert_eq!(Reader::new(b"TAG1\0\0\0\x01").tag(b"TAG1"), None);
+        assert!(!Reader::new(b"TAG1\0\0\0\x01").optional_tag(b"TAG1"));
     }
 }

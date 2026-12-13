@@ -100,7 +100,8 @@ impl Kat {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        self.lines.push(format!("case {name} {} {} {} {cl} {} {v}", hex(protocol), hex(&params.descriptor()), hex(root), hex(bytes)));
+        let desc_bytes: Vec<u8> = params.descriptor_words().into_iter().flat_map(u64::to_le_bytes).collect();
+        self.lines.push(format!("case {name} {} {} {} {cl} {} {v}", hex(protocol), hex(&desc_bytes), hex(root), hex(bytes)));
         self.verdicts.insert(v.clone());
         v
     }
@@ -159,7 +160,7 @@ impl Kat {
         assert_eq!(self.proof(inst, "openings_short", |q| { q.openings.pop(); }), "shape");
         assert_eq!(self.bytes(inst, "truncated", |b| { b.pop(); }), "decode");
         assert_eq!(self.bytes(inst, "trailing", |b| b.push(0)), "decode");
-        assert_eq!(self.bytes(inst, "zero_nonce_trailer", |b| b.extend_from_slice(b"BPOW\0\0\0\0\0\0\0\0")), "decode");
+        assert_eq!(self.bytes(inst, "trailing_word", |b| b.extend_from_slice(&[0u8; 8])), "decode");
         assert_eq!(self.bytes(inst, "count_overflow", |b| b[0] = 0xff), "decode");
         assert_eq!(self.claims(inst, "claims_empty", |c| c.clear()), "claims");
         assert_eq!(self.claims(inst, "claims_short", |c| { c[0].0.pop(); }), "claims");
@@ -188,7 +189,7 @@ impl Kat {
         assert_eq!(self.proof(inst, "inner_base", |q| q.openings[1].base_fibers.push(GF2_64(0))), "shape");
         assert_eq!(self.proof(inst, "inner_root", |q| q.inner_roots[0][0] ^= 1), "sumcheck");
         assert!(!inst.proof.openings[1].siblings.is_empty());
-        assert_eq!(self.proof(inst, "sibling1", |q| q.openings[1].siblings[0][49] ^= 0x80), "merkle:1");
+        assert_eq!(self.proof(inst, "sibling1", |q| q.openings[1].siblings[0][BIN_DIGEST_BYTES - 1] ^= 0x80), "merkle:1");
         assert_eq!(self.proof(inst, "nonce", |q| q.pow_nonce ^= 1), "pow");
     }
 
@@ -205,7 +206,7 @@ impl Kat {
         let bad = 37 % (honest.code0.len() / f0);
         let mut code0 = honest.code0.clone();
         code0[bad * f0 + 1] ^= GF2_64(1);
-        let tree0 = crate::merkle::tree_of_gf64_fibers(&code0, f0);
+        let tree0 = crate::merkle::tree_of_gf64_fibers(0, &code0, f0);
         let comm = BinCommitment { root: tree0.root() };
         let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, tree0 };
         let claims = random_claims(&mut rng, &words, 16, 1);

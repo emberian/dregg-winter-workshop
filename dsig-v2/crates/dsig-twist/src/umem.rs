@@ -10,11 +10,11 @@
 //!
 //! * **Disjoint-Coset Interleaved ZK BaseFold (`commit_umem_basefold` / `open_umem_basefold` /
 //!   `verify_umem_basefold`)**: works for every `log_k >= 3` (`bit_vars >= 10`), supports both
-//!   `BinZkProfile::Everyday80` (32-byte root) and `BinZkProfile::Standard128` (50-byte QROM-128
+//!   `BinZkProfile::Everyday80` (32-byte root) and `BinZkProfile::Standard128` (48-byte QROM-128
 //!   root), and opens multiple claims (e.g. Turn `t`'s `FinalMem` + Turn `t+1`'s `InitMem`) in ONE
 //!   single zero-knowledge opening without reusing any commitment mask.
 //! * **Ring-Switch `ZkBitPcs` (`commit_umem_bitpcs` / `open_umem_bitpcs` / `verify_umem_bitpcs`)**:
-//!   direct `QROM-128` 50-byte `dsig_binfield::zk_bitpcs` commitment for `log_k >= 11` (`bit_vars >= 18`).
+//!   direct `QROM-128` 48-byte `dsig_binfield::zk_bitpcs` commitment for `log_k >= 11` (`bit_vars >= 18`).
 
 use dsig_binfield::zk_basefold::{
     ZkBaseFoldCommitment, ZkBaseFoldError, ZkBaseFoldParams, ZkBaseFoldProof, ZkBaseFoldProverState, ZkDigest,
@@ -96,7 +96,7 @@ impl UmemMemory {
 fn root_from_basefold(c: &ZkBaseFoldCommitment) -> UmemRoot {
     match c.root {
         ZkDigest::D32(d) => UmemRoot::D32(d),
-        ZkDigest::D50(d) => UmemRoot::D50(d),
+        ZkDigest::D48(d) => UmemRoot::D48(d),
     }
 }
 
@@ -105,8 +105,8 @@ fn basefold_from_root(root: UmemRoot, profile: BinZkProfile) -> Result<ZkBaseFol
         (UmemRoot::D32(d), BinZkProfile::Everyday80) => {
             Ok(ZkBaseFoldCommitment { profile, root: ZkDigest::D32(d) })
         }
-        (UmemRoot::D50(d), BinZkProfile::Standard128) => {
-            Ok(ZkBaseFoldCommitment { profile, root: ZkDigest::D50(d) })
+        (UmemRoot::D48(d), BinZkProfile::Standard128) => {
+            Ok(ZkBaseFoldCommitment { profile, root: ZkDigest::D48(d) })
         }
         _ => Err(UmemError::BoundaryMismatch),
     }
@@ -208,7 +208,7 @@ pub fn verify_umem_basefold(
     Ok(verify_zk_basefold(&params, &commitment, &raw, proof, t)?)
 }
 
-/// Prover state for a hiding `ZkBitPcs` (`QROM-128`, 50-byte root) `umem` memory commitment.
+/// Prover state for a hiding `ZkBitPcs` (`QROM-128`, 48-byte root) `umem` memory commitment.
 ///
 /// Requires `6 + log_k + 1 >= 18` (`log_k >= 11`). Consumed on [`open_umem_bitpcs`].
 pub struct UmemBitPcsState {
@@ -240,7 +240,7 @@ pub fn commit_umem_bitpcs(
     let params = ZkBitParams::qrom_128(umem_bit_vars(log_k)).map_err(ZkBitError::Pcs)?;
     let packed = memory.packed_words();
     let pcs = zk_bitpcs::commit(&params, &packed, || BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))));
-    let root = UmemRoot::D50(pcs.commitment().0.root);
+    let root = UmemRoot::D48(pcs.commitment().0.root);
     Ok((root, UmemBitPcsState { memory, root, pcs }))
 }
 
@@ -263,7 +263,7 @@ pub fn verify_umem_bitpcs(
     proof: &ZkBitProof,
     t: &mut BinTranscript,
 ) -> Result<(), UmemError> {
-    let UmemRoot::D50(digest) = root else {
+    let UmemRoot::D48(digest) = root else {
         return Err(UmemError::BoundaryMismatch);
     };
     let params = ZkBitParams::qrom_128(umem_bit_vars(log_k)).map_err(ZkBitError::Pcs)?;

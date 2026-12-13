@@ -1,13 +1,13 @@
-import Dsig.Emit.TurboShake
+import Dsig.Emit.Duplex
 import Dsig.ConcreteSecurity.BinPcsShipped
 
 /-!
 # `Dsig.Spine.BinPcsVerify` — the transparent `BinPcs` verifier, computing on proof bytes
 
-A total model of `verify` in `crates/dsig-binfield/src/pcs.rs` (descriptor `dsig-binpcs/v3`), run
-on the bytes the Rust writes: `BinPcsParams::descriptor`, the commitment root, the claims and
+A total model of `verify` in `crates/dsig-binfield/src/pcs.rs` (descriptor `binpcs/4`), run
+on the bytes the Rust writes: `BinPcsParams::descriptor_words`, the commitment root, the claims and
 `BinPcsProof::to_bytes`. Every value the Rust derives from its transcript is derived here the same
-way, over the TurboSHAKE256 duplex of `dsig_field::Transcript` (`Dsig.Emit.TurboShake`), and every
+way, over the word duplex of `dsig_field::Duplex` (`Dsig.Emit.Duplex`), and every
 check `verify_inner` makes is made here in the same order with the same refusal (`Err`).
 
 * `decodeProof` is `BinPcsProof::from_bytes`; `verifyDescriptor` reads the descriptor and takes
@@ -82,54 +82,69 @@ def dedupSorted : List Nat → List Nat
   | a :: tl@(b :: _) => if a == b then dedupSorted tl else a :: dedupSorted tl
   | xs => xs
 
-/-! ## The transcript (`dsig_field::Transcript`, `BinTranscript`) -/
+/-! ## The transcript (`dsig_field::Duplex`, `BinTranscript`) -/
 
-/-- The duplex: the sponge state and its position in the rate, and the unread bytes of the last
-squeezed block (`buffer[used..]`). -/
+/-- The word duplex transcript: `Keccak-p[1600, 12]` at capacity 512, 16 message words a call. -/
 structure Transcript where
-  st : KeccakState
-  pos : Nat
-  buf : Bytes
+  d : Dsig.Emit.Duplex.Duplex
 
 namespace Transcript
 
-def absorbRaw (t : Transcript) (data : Bytes) : Transcript :=
-  let p := absorbByteList data t.st t.pos
-  ⟨p.1, p.2, t.buf⟩
+/-- `"dsig/w1\0"` read as a little-endian `u64` (`BinTranscript::FORMAT_WORD`). -/
+def formatWord : Nat := leNat (lbl "dsig/w1" ++ [0])
 
-/-- `absorb(label, data)`: `len(label) | label | len(data) | data`, and the buffer is spent. -/
-def absorb (t : Transcript) (label data : Bytes) : Transcript :=
-  { t.absorbRaw (le64 label.length ++ label ++ le64 data.length ++ data) with buf := [] }
+/-- `BinTranscript::absorb_word`. -/
+def absorbWord (t : Transcript) (w : Nat) : Transcript :=
+  ⟨Dsig.Emit.Duplex.absorb t.d (UInt64.ofNat w)⟩
 
-/-- `refill`: `TurboSHAKE256(absorbed, 0x1C, 136)` from a copy of the sponge, then
-`"squeeze" | block` absorbed. -/
-def refill (t : Transcript) : Transcript :=
-  let block := squeezeByteList 136 0 (keccakP12 (xorByteKs (xorByteKs t.st t.pos 0x1C) (keccakRate - 1) 0x80))
-  { t.absorbRaw (lbl "squeeze" ++ block) with buf := block }
+/-- `BinTranscript::absorb_words`. -/
+def absorbWords (t : Transcript) (ws : List Nat) : Transcript :=
+  ws.foldl absorbWord t
 
-/-- `next_u64`. -/
-def nextU64 (t : Transcript) : Nat × Transcript :=
-  let t := if t.buf.length < 8 then t.refill else t
-  (leNat (t.buf.take 8), { t with buf := t.buf.drop 8 })
+/-- `Duplex::absorb_bytes`: one length word, then the bytes zero-padded to little-endian words. -/
+def absorbBytes (t : Transcript) (bs : Bytes) : Transcript :=
+  (t.absorbWord bs.length).absorbWords ((chunks 8 bs).map leNat)
 
-/-- `BinTranscript::challenge_ext`: five words, `c₀` first. -/
+/-- `Duplex::align`: permute pending words if absorbing and non-empty, drop unread output. -/
+def align (t : Transcript) : Transcript :=
+  let d := t.d
+  let d := if !d.squeezing && !d.pending.isEmpty then d.doCall d.pending else d
+  ⟨{ d with pending := [], squeezing := false, pos := 0 }⟩
+
+/-- `Duplex::absorb_digest48`: six little-endian words. -/
+def absorbDigest48 (t : Transcript) (d : Bytes) : Transcript :=
+  t.absorbWords ((List.range 6).map fun i => leNat ((d.drop (8 * i)).take 8))
+
+/-- `BinTranscript::absorb_ext` for one element: five limb words, `c₀` first. -/
+def absorbExt (t : Transcript) (a : E) : Transcript :=
+  t.absorbWords (a.1.map (·.val))
+
+/-- `BinTranscript::absorb_ext` for a slice of elements. -/
+def absorbExts (t : Transcript) (as : List E) : Transcript :=
+  as.foldl absorbExt t
+
+/-- `BinTranscript::draw_word`. -/
+def drawWord (t : Transcript) : Nat × Transcript :=
+  let (w, d) := Dsig.Emit.Duplex.draw t.d
+  (w.toNat, ⟨d⟩)
+
+/-- `BinTranscript::challenge_ext`: five drawn words, `c₀` first. -/
 def challengeExt (t : Transcript) : E × Transcript :=
-  let (a, t) := t.nextU64
-  let (b, t) := t.nextU64
-  let (c, t) := t.nextU64
-  let (d, t) := t.nextU64
-  let (e, t) := t.nextU64
+  let (a, t) := t.drawWord
+  let (b, t) := t.drawWord
+  let (c, t) := t.drawWord
+  let (d, t) := t.drawWord
+  let (e, t) := t.drawWord
   (BinExt320.ofWords a b c d e, t)
 
-/-- `challenge_index(bits)`: no squeeze for `bits = 0`. -/
+/-- `BinTranscript::challenge_index(bits)`: the low `bits` bits of one drawn word. -/
 def challengeIndex (t : Transcript) (bits : Nat) : Nat × Transcript :=
-  if bits = 0 then (0, t) else
-  let (w, t) := t.nextU64
-  (w % 2 ^ bits, t)
+  let (w, t) := t.drawWord
+  (if bits = 0 then 0 else w % 2 ^ bits, t)
 
-/-- `BinTranscript::new(protocol)`. -/
-def new (protocol : Bytes) : Transcript :=
-  (⟨{}, 0, []⟩ : Transcript).absorb (lbl "dsig-v2/bin-transcript") protocol
+/-- `BinTranscript::new(context)`. -/
+def new (context : Bytes) : Transcript :=
+  ((⟨Dsig.Emit.Duplex.init⟩ : Transcript).absorbWord formatWord).absorbBytes context
 
 end Transcript
 
@@ -153,6 +168,7 @@ structure Proof where
   final : List E
   openings : List Opening
   nonce : Nat
+  canopies : List (List Bytes)
 
 /-- A parser over the unread bytes. -/
 abbrev Dec (α : Type) := Bytes → Option (α × Bytes)
@@ -172,10 +188,14 @@ def ret {α : Type} (a : α) : Dec α := fun s => some (a, s)
 
 def fmap {α β : Type} (f : α → β) (p : Dec α) : Dec β := bnd p fun a => ret (f a)
 
-/-- A `u32` length that fits its protocol limit and the bytes left (`count`). -/
+def word : Dec Nat := fmap leNat (take 8)
+
+/-- A `u64` length that fits its protocol limit and the bytes left (`Reader::count_within`). -/
 def count (limit item : Nat) : Dec Nat := fun s =>
-  match take 4 s with
-  | some (b, s) => let n := leNat b; if n ≤ limit ∧ n ≤ s.length / item then some (n, s) else none
+  match take 8 s with
+  | some (b, s) =>
+    let n := leNat b
+    if n ≤ limit ∧ n ≤ s.length / max item 1 then some (n, s) else none
   | none => none
 
 def many {α : Type} (p : Dec α) : Nat → Dec (List α)
@@ -193,26 +213,28 @@ def vec {α : Type} (limit item : Nat) (p : Dec α) : Dec (List α) := bnd (coun
 def opening : Dec Opening :=
   bnd (vec (2 ^ 20) 8 gf) fun base =>
   bnd (vec (2 ^ 20) 40 ext) fun ext =>
-  fmap (⟨base, ext, ·⟩) (vec (2 ^ 20) 50 (take 50))
+  fmap (⟨base, ext, ·⟩) (vec (2 ^ 20) 48 (take 48))
+
+def canopy : Dec (List Bytes) :=
+  bnd (count (2 ^ 20) 48) fun n =>
+  if n = 0 then fun _ => none else many (take 48) n
 
 end Dec
 
 /-- `BinPcsProof::from_bytes`. -/
 def decodeProof (bytes : Bytes) : Option Proof :=
-  let body : Dec (Proof) :=
+  let body : Dec Proof :=
     Dec.bnd (Dec.vec 1024 (64 * 40) (Dec.many Dec.ext 64)) fun lanes =>
     Dec.bnd (Dec.vec 64 80 Dec.pair) fun sumcheck =>
     Dec.bnd (Dec.vec 64 80 Dec.pair) fun terms =>
-    Dec.bnd (Dec.vec 64 50 (Dec.take 50)) fun roots =>
+    Dec.bnd (Dec.vec 64 48 (Dec.take 48)) fun roots =>
     Dec.bnd (Dec.vec 4097 40 Dec.ext) fun final =>
-    Dec.fmap (fun openings => ⟨lanes, sumcheck, terms, roots, final, openings, 0⟩) (Dec.vec 64 12 Dec.opening)
+    Dec.bnd (Dec.vec 64 24 Dec.opening) fun openings =>
+    Dec.bnd Dec.word fun nonce =>
+    Dec.fmap (⟨lanes, sumcheck, terms, roots, final, openings, nonce, ·⟩) (Dec.vec 64 56 Dec.canopy)
   match body bytes with
   | some (pf, []) => some pf
-  | some (pf, rest) =>
-    if rest.length = 12 ∧ rest.take 4 = lbl "BPOW" ∧ leNat (rest.drop 4) ≠ 0 then
-      some { pf with nonce := leNat (rest.drop 4) }
-    else none
-  | none => none
+  | _ => none
 
 /-! ## The parameters: a plan-table row -/
 
@@ -224,16 +246,23 @@ def wordVars (r : Row) : Nat := r.shape.wordVars
 def totalFolds (r : Row) : Nat := r.shape.totalFolds
 def d0 (r : Row) : Nat := r.shape.d0
 
-/-- `BinPcsParams::descriptor`. -/
+/-- `"binpcs/4"` read as a little-endian `u64` (`pcs::DESCRIPTOR_VERSION`). -/
+def descriptorVersion : Nat := leNat (lbl "binpcs/4")
+
+/-- `BinPcsParams::descriptor_words` at a plan-table row (merged encoding `0`, coset offset `2^d0`). -/
+def descriptorWords (r : Row) : List Nat :=
+  [descriptorVersion, r.bitVars, r.logInvRate, r.queries, tag r.target, r.powBits, r.finalVars,
+    0, 2 ^ d0 r, r.folds.length] ++ r.folds
+
+/-- `descriptor_words` serialized as little-endian 64-bit words. -/
 def descriptor (r : Row) : Bytes :=
-  lbl "dsig-binpcs/v3" ++
-    ([r.bitVars, r.logInvRate, r.folds.headD 0, r.queries, tag r.target, r.powBits, r.finalVars,
-      r.folds.length] ++ r.folds).flatMap le64
+  (descriptorWords r).flatMap le64
 
 /-- The row a descriptor names (its size and target), if the plan table has one. -/
 def rowOf (desc : Bytes) : Option Row :=
-  let bitVars := leNat ((desc.drop 14).take 8)
-  let t := leNat ((desc.drop 46).take 8)
+  if desc.length % 8 != 0 || desc.length < 80 then none else
+  let bitVars := leNat ((desc.drop 8).take 8)
+  let t := leNat ((desc.drop 32).take 8)
   shippedRows.find? fun r => r.bitVars == bitVars && tag r.target == t
 
 /-! ## Binary-field helpers -/
@@ -362,29 +391,38 @@ def mleEval (v : List E) : List E → E
 
 /-! ## The additive code (`Subspaces`, `final_codeword`, `fold_pair`) -/
 
-def twBasesGo : Nat → List GF2_64 → List (List GF2_64)
-  | 0, _ => []
-  | n + 1, basis =>
+/-- Per step of `Subspaces::on_coset`: `(offsets[step], twiddle_basis[step])`. -/
+abbrev Subspaces := Array (GF2_64 × List GF2_64)
+
+def twBasesGo : Nat → List GF2_64 → GF2_64 → List (GF2_64 × List GF2_64)
+  | 0, _, _ => []
+  | n + 1, basis, shift =>
     let g := GF2_64.inv (basis.headD zero)
     let tw := basis.tail.map fun b => mul b g
-    tw :: twBasesGo n (tw.map fun w => add (mul w w) w)
+    let o := mul shift g
+    (o, tw) :: twBasesGo n (tw.map fun w => add (mul w w) w) (add (mul o o) o)
 
-/-- `Subspaces::new(d, steps)`: the normalized twiddle bases of the steps. -/
-def twBases (d steps : Nat) : Array (List GF2_64) :=
-  (twBasesGo steps ((List.range d).map xPow)).toArray
+/-- `Subspaces::on_coset(d, steps, offset)`: the step offsets and normalized twiddle bases. -/
+def twBasesOnCoset (d steps : Nat) (offset : GF2_64) : Subspaces :=
+  (twBasesGo steps ((List.range d).map xPow) offset).toArray
 
-/-- `Subspaces::twiddle(step, j)`: the sum of the step's basis over the bits of `j`. -/
-def twiddle (tws : Array (List GF2_64)) (step j : Nat) : GF2_64 :=
-  ((tws.getD step []).zipIdx).foldl (fun acc (t, i) => if j.testBit i then add acc t else acc) zero
+/-- `Subspaces::coset(d, steps)`: the canonical coset `X^d + span(1, X, …, X^(d - 1))`. -/
+def twBases (d steps : Nat) : Subspaces :=
+  twBasesOnCoset d steps (xPow d)
+
+/-- `Subspaces::twiddle(step, j)`: the step's offset plus the basis elements at the set bits of `j`. -/
+def twiddle (tws : Subspaces) (step j : Nat) : GF2_64 :=
+  let (o, tw) := tws.getD step (zero, [])
+  (tw.zipIdx).foldl (fun acc (t, i) => if j.testBit i then add acc t else acc) o
 
 /-- `Subspaces::point(step, idx)`. -/
-def point (tws : Array (List GF2_64)) (step idx : Nat) : GF2_64 :=
+def point (tws : Subspaces) (step idx : Nat) : GF2_64 :=
   add (GF2_64.ofNat (idx % 2)) (twiddle tws step (idx / 2))
 
 def bitRev (x bits : Nat) : Nat :=
   (List.range bits).foldl (fun acc i => if x.testBit i then acc ||| 2 ^ (bits - 1 - i) else acc) 0
 
-def fcLayer (tws : Array (List GF2_64)) (step half : Nat) (cur : Array E) : Array E :=
+def fcLayer (tws : Subspaces) (step half : Nat) (cur : Array E) : Array E :=
   (List.range cur.size).toArray.map fun i =>
     let base := i / (2 * half) * (2 * half)
     let p := i % (2 * half)
@@ -394,8 +432,8 @@ def fcLayer (tws : Array (List GF2_64)) (step half : Nat) (cur : Array E) : Arra
     if p % 2 = 0 then lo else add lo o
 
 /-- `final_codeword`: the final polynomial (`2^finalVars` low coefficients and the high one) on
-the step-`totalFolds` domain of `2^(finalVars + logInvRate)` points. -/
-def finalCodeword (r : Row) (tws : Array (List GF2_64)) (fc : List E) : Array E :=
+the step-`totalFolds` coset domain of `2^(finalVars + logInvRate)` points. -/
+def finalCodeword (r : Row) (tws : Subspaces) (fc : List E) : Array E :=
   let vars := r.finalVars + 1
   let dF := r.finalVars + r.logInvRate
   let rep := 2 ^ (dF - vars)
@@ -408,7 +446,7 @@ def finalCodeword (r : Row) (tws : Array (List GF2_64)) (fc : List E) : Array E 
 def foldPair (lo hi : E) (x y : GF2_64) (a b : E) : E :=
   add lo (mul (add (add (ofLimb0 x) a) (mulG b y)) (add lo hi))
 
-def foldFiberGo (tws : Array (List GF2_64)) (fc : Array (E × E)) (q k step : Nat) :
+def foldFiberGo (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat) :
     Nat → Nat → Array E → Array E
   | 0, _, cur => cur
   | n + 1, loc, cur =>
@@ -419,48 +457,60 @@ def foldFiberGo (tws : Array (List GF2_64)) (fc : Array (E × E)) (q k step : Na
         (twiddle tws (step + loc) (baseJ + u)) (point tws (step + loc + 1) (baseJ + u)) a b)
 
 /-- `fold_fiber`: a fiber of `2^k` symbols at fiber index `q` folded by the stage's challenges. -/
-def foldFiber (tws : Array (List GF2_64)) (fc : Array (E × E)) (q k step : Nat) (fiber : List E) : E :=
+def foldFiber (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat) (fiber : List E) : E :=
   (foldFiberGo tws fc q k step k 0 fiber.toArray).getD 0 zero
 
-/-! ## Merkle multi-openings (`root_from_opening`) -/
+/-! ## Addressed 48-byte Merkle multi-openings (`bin_root_from_opening`) -/
 
-def hashLeafGf (vals : List GF2_64) : Bytes := turboShake256List (vals.flatMap gfBytes) 0x1A 50
-def hashLeafExt (vals : List E) : Bytes := turboShake256List (extsBytes vals) 0x1A 50
-def hashNode (l r : Bytes) : Bytes := turboShake256List (l ++ r) 0x1B 50
+/-- `bin_leaf_addr(tree, index) = (tree << 56) | index` as little-endian bytes. -/
+def leafAddr (tree idx : Nat) : Bytes := le64 (((tree % 256) <<< 56) ||| idx)
 
-/-- A lone node climbs with the next sibling. -/
-def climbOne (n : Nat) (d : Bytes) : List Bytes → Option ((Nat × Bytes) × List Bytes)
+def hashLeafGf (tree idx : Nat) (vals : List GF2_64) : Bytes :=
+  turboShake256List (vals.flatMap gfBytes ++ leafAddr tree idx) 0x1A 48
+
+def hashLeafExt (tree idx : Nat) (vals : List E) : Bytes :=
+  turboShake256List (extsBytes vals ++ leafAddr tree idx) 0x1A 48
+
+def hashNode (tree lvl idx : Nat) (l r : Bytes) : Bytes :=
+  turboShake256List (l ++ r ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B 48
+
+/-- A lone node at heap index `n` climbs to level `lvl` (`half = 2 ^ (h - lvl)`) with the next sibling. -/
+def climbOne (tree lvl half n : Nat) (d : Bytes) : List Bytes → Option ((Nat × Bytes) × List Bytes)
   | [] => none
-  | s :: ss => some ((n / 2, if n % 2 == 0 then hashNode d s else hashNode s d), ss)
+  | s :: ss =>
+    let p := n / 2
+    some ((p, if n % 2 == 0 then hashNode tree lvl (p - half) d s else hashNode tree lvl (p - half) s d), ss)
 
-/-- One level of the climb: a node with its partner, or with the next sibling. -/
-def climb : List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
+/-- One level `lvl` (`half = 2 ^ (h - lvl)`) of the climb: a node with its partner, or with the next sibling. -/
+def climb (tree lvl half : Nat) : List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
   | [], sibs => some ([], sibs)
-  | [(n, d)], sibs => (climbOne n d sibs).map fun (x, s) => ([x], s)
+  | [(n, d)], sibs => (climbOne tree lvl half n d sibs).map fun (x, s) => ([x], s)
   | (n, d) :: tl@((m, e) :: rest), sibs =>
-    if m == n ^^^ 1 then (climb rest sibs).map fun (l, s) => ((n / 2, hashNode d e) :: l, s)
-    else match climbOne n d sibs with
-      | some (x, s) => (climb tl s).map fun (l, s) => (x :: l, s)
+    if m == n ^^^ 1 then
+      let p := n / 2
+      (climb tree lvl half rest sibs).map fun (l, s) => ((p, hashNode tree lvl (p - half) d e) :: l, s)
+    else match climbOne tree lvl half n d sibs with
+      | some (x, s) => (climb tree lvl half tl s).map fun (l, s) => (x :: l, s)
       | none => none
 
-def climbAll : Nat → List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
-  | 0, level, sibs => some (level, sibs)
-  | n + 1, level, sibs => match climb level sibs with
-    | some (level, sibs) => climbAll n level sibs
+def climbAll (tree : Nat) : Nat → Nat → List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
+  | 0, _, level, sibs => some (level, sibs)
+  | rem + 1, lvl, level, sibs => match climb tree lvl (2 ^ rem) level sibs with
+    | some (level, sibs) => climbAll tree rem (lvl + 1) level sibs
     | none => none
 
 def increasing : List Nat → Bool
   | a :: tl@(b :: _) => a < b && increasing tl
   | _ => true
 
-/-- `root_from_opening(height, leaves, siblings)`. -/
-def rootFromOpening (h : Nat) (leaves : List (Nat × Bytes)) (sibs : List Bytes) : Option Bytes :=
+/-- `bin_root_from_opening(tree, height, leaves, siblings)`. -/
+def rootFromOpening (tree h : Nat) (leaves : List (Nat × Bytes)) (sibs : List Bytes) : Option Bytes :=
   if leaves.isEmpty || !increasing (leaves.map (·.1)) then none
   else if h = 0 then
     if leaves.length = 1 ∧ (leaves.headD (0, [])).1 = 0 ∧ sibs.isEmpty then some (leaves.headD (0, [])).2
     else none
   else if 64 ≤ h ∨ ((leaves.getLast?.map (·.1)).getD 0) >>> h ≠ 0 then none
-  else match climbAll h (leaves.map fun (i, d) => (2 ^ h + i, d)) sibs with
+  else match climbAll tree h 1 (leaves.map fun (i, d) => (2 ^ h + i, d)) sibs with
     | some (level, []) => some (level.headD (0, [])).2
     | _ => none
 
@@ -504,7 +554,7 @@ def fill : List Nat → List (Nat × E) → List E → List E
 
 /-- The stages after `0`: per stage its queried fibers and their symbols, then the last stage's
 queries and folds. -/
-def rebuildGo (tws : Array (List GF2_64)) (fc : Array (E × E)) (pf : Proof) :
+def rebuildGo (tws : Subspaces) (fc : Array (E × E)) (pf : Proof) :
     List Nat → Nat → Nat → List Nat → List E → Except Err (List (List Nat × List E) × List Nat × List E)
   | [], _, _, prev, folds => .ok ([], prev, folds)
   | k :: ks, s, step, prev, folds =>
@@ -520,8 +570,8 @@ def rebuildGo (tws : Array (List GF2_64)) (fc : Array (E × E)) (pf : Proof) :
 /-- The Merkle check of the stages after `0`, tree `s` at height `h - k`. -/
 def merkleGo (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List E) → Except Err Unit
   | k :: ks, s, d, (qs, fibers) :: rest =>
-    let leaves := qs.zip ((chunks (2 ^ k) fibers).map hashLeafExt)
-    if rootFromOpening (d - k) leaves (pf.openings.getD s default).sibs != some (pf.roots.getD (s - 1) [])
+    let leaves := (qs.zip (chunks (2 ^ k) fibers)).map fun (q, f) => (q, hashLeafExt s q f)
+    if rootFromOpening s (d - k) leaves (pf.openings.getD s default).sibs != some (pf.roots.getD (s - 1) [])
     then .error (.merkle s) else merkleGo pf ks (s + 1) (d - k) rest
   | _, _, _, _ => .ok ()
 
@@ -543,7 +593,8 @@ def queryPhase (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fi
   match rebuildGo tws fc pf r.folds.tail 1 f0 qs folds0 with
   | .error e => .error e
   | .ok (stages, lastQ, lastFolds) =>
-    if rootFromOpening (d0 r - f0) (qs.zip (base.map hashLeafGf)) op0.sibs != some root then .error (.merkle 0)
+    let leaves0 := (qs.zip base).map fun (q, f) => (q, hashLeafGf 0 q f)
+    if rootFromOpening 0 (d0 r - f0) leaves0 op0.sibs != some root then .error (.merkle 0)
     else match merkleGo pf r.folds.tail 1 (d0 r - f0) stages with
     | .error e => .error e
     | .ok () =>
@@ -552,8 +603,8 @@ def queryPhase (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fi
 /-! ## The transcript's coins -/
 
 /-- What the transcript draws: `eta`, `alpha`, a pair per round of the sum-check (a fold round's
-`(alpha_j, beta_j)`, a tail round's `(r_j, 0)`), the grinding word (`0` without grinding) and the
-sampled stage-`0` fiber indices. -/
+`(alpha_j, beta_j)`, a tail round's `(r_j, 0)`), the grinding word and the sampled stage-`0` fiber
+indices. -/
 structure Coins where
   eta : E
   alpha : E
@@ -561,13 +612,16 @@ structure Coins where
   powWord : Nat
   qIdx : List Nat
 
-/-- `bind_pcs_statement`'s absorbs. -/
+/-- `bind_pcs_statement` (bare opening, without a word claim): descriptor words, claim count,
+each claim's point and value, then the commitment root. -/
 def bindStatement (r : Row) (root : Bytes) (claims : List (Claim E)) (t : Transcript) : Transcript :=
-  let t := t.absorb (lbl "binpcs/params") (descriptor r)
-  let t := t.absorb (lbl "binpcs/root0") root
-  let t := t.absorb (lbl "binpcs/num_claims") (le64 claims.length)
-  claims.foldl (fun t cl =>
-    (t.absorb (lbl "binpcs/point") (extsBytes cl.1)).absorb (lbl "binpcs/value") (extBytes cl.2)) t
+  let t := (t.absorbWords (descriptorWords r)).absorbWord claims.length
+  let t := claims.foldl (fun t cl => (t.absorbExts cl.1).absorbExt cl.2) t
+  t.absorbDigest48 root
+
+/-- `bind_statement` for an opening inside a proof (`Binding::InProof`): align to a block boundary
+and absorb nothing of the statement. -/
+def bindBound (t : Transcript) : Transcript := t.align
 
 def runRounds (f : Nat → Transcript → (E × E) × Transcript) : Nat → Nat → Transcript → List (E × E) × Transcript
   | _, 0, t => ([], t)
@@ -580,8 +634,7 @@ def runRounds (f : Nat → Transcript → (E × E) × Transcript) : Nat → Nat 
 def foldRound (pf : Proof) (i : Nat) (t : Transcript) : (E × E) × Transcript :=
   let (c0, c2) := pf.sumcheck.getD i (zero, zero)
   let (e0, e1) := pf.terms.getD i (zero, zero)
-  let t := (t.absorb (lbl "binpcs/sumcheck") (extsBytes [c0, c2])).absorb (lbl "binpcs/fold_terms")
-    (extsBytes [e0, e1])
+  let t := (t.absorbExts [c0, c2]).absorbExts [e0, e1]
   let (a, t) := t.challengeExt
   let (b, t) := t.challengeExt
   ((a, b), t)
@@ -589,7 +642,7 @@ def foldRound (pf : Proof) (i : Nat) (t : Transcript) : (E × E) × Transcript :
 /-- `sumcheck_challenge`: round `i`'s `(c0, c2)`, then `r`. -/
 def tailRound (pf : Proof) (i : Nat) (t : Transcript) : (E × E) × Transcript :=
   let (c0, c2) := pf.sumcheck.getD i (zero, zero)
-  let (r, t) := (t.absorb (lbl "binpcs/sumcheck") (extsBytes [c0, c2])).challengeExt
+  let (r, t) := (t.absorbExts [c0, c2]).challengeExt
   ((r, zero), t)
 
 /-- The fold rounds stage by stage, an inner root absorbed after every stage but the last. -/
@@ -597,7 +650,7 @@ def foldStages (pf : Proof) (nStages : Nat) : List Nat → Nat → Nat → Trans
   | [], _, _, t => ([], t)
   | k :: ks, s, i, t =>
     let (xs, t) := runRounds (foldRound pf) i k t
-    let t := if s + 1 < nStages then t.absorb (lbl "binpcs/inner_root") (pf.roots.getD s []) else t
+    let t := if s + 1 < nStages then t.absorbDigest48 (pf.roots.getD s []) else t
     let (ys, t) := foldStages pf nStages ks (s + 1) (i + k) t
     (xs ++ ys, t)
 
@@ -608,16 +661,16 @@ def sampleQueries (bits : Nat) : Nat → Transcript → List Nat × Transcript
     let (qs, t) := sampleQueries bits n t
     (q :: qs, t)
 
-/-- The transcript of `verify_inner`, replayed from `t`. -/
+/-- The transcript of `verify_inner` (bare, internal PoW), replayed from `t`. -/
 def coins (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) : Coins :=
   let t := bindStatement r root claims t
-  let t := pf.lanes.foldl (fun t s => t.absorb (lbl "binpcs/lanes") (extsBytes s)) t
+  let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
   let (eta, t) := t.challengeExt
   let (alpha, t) := t.challengeExt
   let (fs, t) := foldStages pf r.folds.length r.folds 0 0 t
-  let t := t.absorb (lbl "binpcs/final") (extsBytes pf.final)
+  let t := t.absorbExts pf.final
   let (ts, t) := runRounds (tailRound pf) (totalFolds r) r.finalVars t
-  let (w, t) := if 0 < r.powBits then (t.absorb (lbl "binpcs/pow") (le64 pf.nonce)).nextU64 else (0, t)
+  let (w, t) := (t.absorbWord pf.nonce).drawWord
   let (qs, _) := sampleQueries (d0 r - r.folds.headD 0) r.queries t
   ⟨eta, alpha, fs ++ ts, w, qs⟩
 
@@ -701,8 +754,9 @@ def verify (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : 
   let c := coins r root claims pf t
   if !colsOk claims pf then .error .ringSwitch else
   if !sumcheckOk r claims pf c then .error .sumcheck else
-  if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
   if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
+  if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
+  if !pf.canopies.isEmpty then .error .shape else
   queryPhase r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
 
 /-- `BinPcsProof::from_bytes` and then `verify` at the parameters the descriptor names, which must
@@ -820,6 +874,7 @@ theorem verify_accept_binPcsVerifyAt (r : Row) (root : Bytes) (claims : List (Cl
   rename_i hcols
   split at h; · exact absurd h (by simp)
   rename_i hsc
+  split at h; · exact absurd h (by simp)
   split at h; · exact absurd h (by simp)
   rename_i hpow
   split at h; · exact absurd h (by simp)

@@ -45,7 +45,7 @@ use dsig_field::sumcheck::encode_round_evals;
 use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, Tx};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use dsig_binfield::wire::{Reader, Writer};
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
 const LABEL: &[u8] = b"dsig-spine/word-ops";
@@ -4412,7 +4412,7 @@ impl RaggedSimdWordAndProof {
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
-        let k = r.count_within(usize::MAX, 4 * BIN_EXT_BYTES + 4)?;
+        let k = r.count_within(usize::MAX, 4 * BIN_EXT_BYTES + COUNT_BYTES)?;
         if k == 0 {
             return None;
         }
@@ -5732,12 +5732,12 @@ mod tests {
         assert_eq!(dec, proof);
         assert!(RaggedSimdWordAndProof::from_bytes(&raw[..raw.len() - 1]).is_none());
         assert!(RaggedSimdWordAndProof::from_bytes(&[raw.as_slice(), &[0]].concat()).is_none());
-        let k_off = 8 + 19 * 3 * BIN_EXT_BYTES;
+        let k_off = 2 * COUNT_BYTES + 19 * 3 * BIN_EXT_BYTES;
         let mut zero_k = raw.clone();
-        zero_k[k_off..k_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        zero_k[k_off..k_off + COUNT_BYTES].copy_from_slice(&0u64.to_le_bytes());
         assert!(RaggedSimdWordAndProof::from_bytes(&zero_k).is_none());
-        let mut huge_k = raw[..k_off + 4].to_vec();
-        huge_k[k_off..k_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut huge_k = raw[..k_off + COUNT_BYTES].to_vec();
+        huge_k[k_off..k_off + COUNT_BYTES].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(RaggedSimdWordAndProof::from_bytes(&huge_k).is_none());
 
         let mut tv = BinTranscript::new(b"test-ragged-simd-word-and");

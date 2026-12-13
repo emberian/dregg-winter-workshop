@@ -154,11 +154,11 @@ theorem sheetpan_binPcs_pow_opening_sound : sheetpanRow.OpeningSound :=
 
 /-- **Explicit `Q`-query union bound (`sheetpan_q_query_union_bound`)**:
 over `Q_ro ≤ 2^64` RO queries across `H + 1` IVC heights, the single-step classical budget
-`Q_ro · rbr + 4 Q_ro^2 / 2^400` is at most `2^-128`, and the `(H + 1)`-height union
+`Q_ro · rbr + 4 Q_ro^2 / 2^384` is at most `2^-128`, and the `(H + 1)`-height union
 `(H + 1) · Q_ro · rbr` at most `(H + 1) · 2^-128`. -/
 theorem sheetpan_q_query_union_bound (H Q_ro : Nat) (hQ : Q_ro ≤ 2 ^ 64) :
     (⟨Q_ro, 1, Nat.one_pos⟩ : Frac) * sheetpanRow.rbr +
-      ⟨4 * Q_ro ^ 2, 2 ^ 400, Nat.two_pow_pos 400⟩ ≤ Frac.twoNeg 128 ∧
+      ⟨4 * Q_ro ^ 2, 2 ^ 384, Nat.two_pow_pos 384⟩ ≤ Frac.twoNeg 128 ∧
     (⟨(H + 1) * Q_ro, 1, Nat.one_pos⟩ : Frac) * sheetpanRow.rbr ≤
       (⟨H + 1, 1, Nat.one_pos⟩ : Frac) * Frac.twoNeg 128 := by
   constructor
@@ -167,8 +167,8 @@ theorem sheetpan_q_query_union_bound (H Q_ro : Nat) (hQ : Q_ro ≤ 2 ^ 64) :
       have : (⟨Q_ro, 1, Nat.one_pos⟩ : Frac) ≤ ⟨2 ^ 64, 1, Nat.one_pos⟩ := by
         rw [Frac.le_def]; exact Nat.mul_le_mul_right 1 hQ
       exact frac_mul_le_mul this (Frac.le_refl _)
-    have h2 : (⟨4 * Q_ro ^ 2, 2 ^ 400, Nat.two_pow_pos 400⟩ : Frac) ≤
-        ⟨4 * (2 ^ 64) ^ 2, 2 ^ 400, Nat.two_pow_pos 400⟩ := by
+    have h2 : (⟨4 * Q_ro ^ 2, 2 ^ 384, Nat.two_pow_pos 384⟩ : Frac) ≤
+        ⟨4 * (2 ^ 64) ^ 2, 2 ^ 384, Nat.two_pow_pos 384⟩ := by
       rw [Frac.le_def]
       apply Nat.mul_le_mul_right
       apply Nat.mul_le_mul_left

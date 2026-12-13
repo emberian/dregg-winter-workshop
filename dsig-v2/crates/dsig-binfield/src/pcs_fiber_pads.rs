@@ -84,20 +84,17 @@ impl Shape {
         rows.flat_map(|u| (0..self.row_len()).map(move |y| (u, y))).map(|(u, y)| self.word(u, y)).collect()
     }
     fn subspaces(&self) -> Subspaces {
-        Subspaces::new(self.d0(), self.k + 1)
+        Subspaces::on_coset(self.d0(), self.k + 1, GF2_64::ZERO)
     }
     fn point(&self, domain: Domain, idx: usize) -> GF2_64 {
         GF2_64(idx as u64 | self.offset(domain))
     }
-    /// The opening's parameter for the domain ([`BinPcsParams::on_coset`]).
     fn offset(&self, domain: Domain) -> u64 {
         if domain == Domain::Coset { 1 << self.d0() } else { 0 }
     }
-    /// One stage of fold `f0`, then the final polynomial.
-    fn params(&self, domain: Domain) -> BinPcsParams {
+    /// One stage of fold `f0`, then the final polynomial (on the coset `X^d0 + U^(0)`).
+    fn params(&self) -> BinPcsParams {
         BinPcsParams::new_with_schedule(self.k + 6, self.log_inv_rate, vec![self.f0], self.k - self.f0, BinTarget::Classical128, 0)
-            .unwrap()
-            .on_coset(self.offset(domain))
             .unwrap()
     }
 }
@@ -247,13 +244,8 @@ fn complement(sh: &Shape, words: &[usize]) -> Vec<usize> {
 /// (the opening's `domain_offset`).
 #[test]
 fn the_model_is_the_opening() {
-    model_is_the_opening(Domain::Subspace);
-    model_is_the_opening(Domain::Coset);
-}
-
-fn model_is_the_opening(domain: Domain) {
     let sh = Shape { k: 10, log_inv_rate: 2, f0: 4, s: 3 };
-    let params = sh.params(domain);
+    let params = sh.params();
     let mut rng = SplitMix64::new(0x51be);
     let table: Vec<u64> = (0..1 << sh.k).map(|_| rng.next_u64()).collect();
     let z: Vec<BinExt> = (0..sh.k + 6).map(|_| rand_ext(&mut rng)).collect();
@@ -275,6 +267,8 @@ fn model_is_the_opening(domain: Domain) {
         sumcheck_challenge(&mut t, &mut claim, *msg);
     });
     assert_eq!(params.pow_bits, 0);
+    t.absorb_word(b"binpcs/pow", proof.pow_nonce);
+    let _ = t.draw_word();
     let mut queries: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(sh.d0() - sh.f0)).collect();
     queries.sort_unstable();
     queries.dedup();
@@ -288,7 +282,7 @@ fn model_is_the_opening(domain: Domain) {
         assert_eq!([r[2], r[3]], proof.fold_terms[i]);
     }
     assert_eq!(stage_one, proof.final_coeffs);
-    let symbols = view(&sh, &subs, &coins, &fiber_weights(&sh, &subs, domain, &queries), FIBERS, &table);
+    let symbols = view(&sh, &subs, &coins, &fiber_weights(&sh, &subs, Domain::Coset, &queries), FIBERS, &table);
     assert_eq!(symbols, proof.openings[0].base_fibers);
     assert!(queries.iter().any(|&q| q < sh.message_columns()), "this proof opens inside the first 2^k points");
 }
@@ -303,17 +297,15 @@ fn the_coset_code_is_the_table_at_the_shifted_points() {
     let mut rng = SplitMix64::new(0xc05e7);
     let table: Vec<u64> = (0..1 << sh.k).map(|_| rng.next_u64()).collect();
     let subs = sh.subspaces();
-    for domain in [Domain::Subspace, Domain::Coset] {
-        let (_, state) = commit(&sh.params(domain), &table);
-        for idx in 0..1usize << sh.d0() {
-            let wt = symbol_weights(&subs, sh.point(domain, idx), sh.k);
-            let want = wt.iter().zip(&table).fold(GF2_64::ZERO, |acc, (&w, &t)| acc ^ (w * GF2_64(t)));
-            assert_eq!(state.code0[idx], want, "{domain:?} symbol {idx}");
-        }
+    let (_, state) = commit(&sh.params(), &table);
+    for idx in 0..1usize << sh.d0() {
+        let wt = symbol_weights(&subs, sh.point(Domain::Coset, idx), sh.k);
+        let want = wt.iter().zip(&table).fold(GF2_64::ZERO, |acc, (&w, &t)| acc ^ (w * GF2_64(t)));
+        assert_eq!(state.code0[idx], want, "coset symbol {idx}");
     }
     let (d0, steps) = (sh.d0(), sh.k + 1);
     let coset = Subspaces::on_coset(d0, steps, GF2_64(1 << d0));
-    let larger = Subspaces::new(d0 + 1, steps);
+    let larger = Subspaces::on_coset(d0 + 1, steps, GF2_64::ZERO);
     for step in 0..steps {
         for idx in 0..1usize << (d0 - step) {
             assert_eq!(coset.point(step, idx), larger.point(step, idx | (1 << (d0 - step))), "step {step} index {idx}");
@@ -327,10 +319,8 @@ fn the_coset_code_is_the_table_at_the_shifted_points() {
             assert!(all_steps.point(step, idx).0 > 1, "step {step} index {idx}");
         }
     }
-    // An offset inside the subspace is refused: it would permute the same domain.
-    assert_eq!(sh.params(Domain::Subspace).on_coset(1 << (d0 - 1)), Err(BinPcsError::Size));
-    assert_ne!(sh.params(Domain::Coset).descriptor(), sh.params(Domain::Subspace).descriptor());
-    assert_eq!(sh.params(Domain::Coset).canonical().unwrap(), sh.params(Domain::Coset));
+    assert_eq!(sh.params().domain_offset, 1u64 << d0);
+    assert_eq!(sh.params().canonical().unwrap(), sh.params());
 }
 
 /// A claim on the committed words ([`WordClaim`]) beside two evaluation claims, on both domains:
@@ -362,8 +352,8 @@ fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
     let eq = crate::poly::eq_table(&r);
     assert_eq!(words.mle(&r), words.terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ (w * eq[i])));
 
-    for domain in [Domain::Subspace, Domain::Coset] {
-        let params = sh.params(domain);
+    {
+        let params = sh.params();
         let (commitment, state) = commit(&params, &table);
         let claims = eval_claims(&table, &mut rng);
         let proof = open_with_words(&params, &state, &claims, &words, &mut BinTranscript::new(b"word-claim")).unwrap();
@@ -388,8 +378,8 @@ fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
         assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Sumcheck), "index");
         assert_eq!(check(&params, None), Err(BinPcsError::Sumcheck), "no word claim");
         assert!(verify_with_words(&params, &commitment, &claims, &words, &plain, &mut BinTranscript::new(b"word-claim")).is_err(), "a proof without it");
-        let other = sh.params(if domain == Domain::Coset { Domain::Subspace } else { Domain::Coset });
-        assert!(check(&other, Some(&words)).is_err(), "the other domain");
+        let non_coset = BinPcsParams { domain_offset: 0, ..params.clone() };
+        assert_eq!(check(&non_coset, Some(&words)), Err(BinPcsError::Shape), "non-coset domain refused");
         let mut out_of_range = words.clone();
         out_of_range.terms[0].0 = 1 << sh.k;
         assert_eq!(check(&params, Some(&out_of_range)), Err(BinPcsError::Claims));
@@ -399,7 +389,7 @@ fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
         let mut lie = table.clone();
         lie[words.terms[0].0] ^= 1;
         let (_, lie_state) = commit(&params, &lie);
-        let forged_state = BinProverState { params: params.clone(), commitment: commitment.clone(), coeffs: lie_state.coeffs, code0: state.code0.clone(), tree0: crate::merkle::tree_of_gf64_fibers(&state.code0, 1 << sh.f0) };
+        let forged_state = BinProverState { params: params.clone(), commitment: commitment.clone(), coeffs: lie_state.coeffs, code0: state.code0.clone(), tree0: crate::merkle::tree_of_gf64_fibers(0, &state.code0, 1 << sh.f0) };
         let lie_claims = eval_claims(&lie, &mut rng);
         let lie_words = WordClaim { value: value_of(&lie, &words.terms), terms: words.terms.clone() };
         assert_ne!(lie_words.value, words.value);
@@ -407,13 +397,13 @@ fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
         assert_eq!(
             verify_with_words(&params, &commitment, &lie_claims, &lie_words, &forged, &mut BinTranscript::new(b"word-claim")),
             Err(BinPcsError::FinalPoly),
-            "{domain:?}: the committed code is not the code of the table the sum-check ran on"
+            "the committed code is not the code of the table the sum-check ran on"
         );
     }
 }
 
 fn opening_bytes(op: &TreeOpening) -> usize {
-    12 + 8 * op.base_fibers.len() + BIN_EXT_BYTES * op.ext_fibers.len() + crate::merkle::BIN_DIGEST_BYTES * op.siblings.len()
+    3 * crate::wire::COUNT_BYTES + 8 * op.base_fibers.len() + BIN_EXT_BYTES * op.ext_fibers.len() + crate::merkle::BIN_DIGEST_BYTES * op.siblings.len()
 }
 
 /// Fiber by fiber: can the pads of a layout take the fiber to any value, whatever the data? One
@@ -608,7 +598,7 @@ fn where_the_general_position_check_passes_elimination_explains_the_whole_view()
     for (seed, masks) in [(21u64, 9usize), (22, 9), (23, 10)] {
         let mut rng = SplitMix64::new(seed);
         let coins = Coins::random(&sh, &mut rng);
-        let plan = uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: masks, pad_bits: sh.s };
+        let plan = uniform::UniformPlan { params: sh.params(), uniform_rows: masks, pad_bits: sh.s };
         let (claims, oc) = opening_coins(&coins, &columns);
         assert!(plan.general_position(&claims, None, &oc), "seed {seed}, {masks} rows");
         let data_rows = sh.rows() - masks;
@@ -631,7 +621,7 @@ fn the_general_position_check_refuses_degenerate_coins_and_short_layouts() {
     let sh = Shape { k: 11, log_inv_rate: 2, f0: 4, s: 3 };
     let mut rng = SplitMix64::new(77);
     let coins = Coins::random(&sh, &mut rng);
-    let plan = |rows: usize| uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: rows, pad_bits: sh.s };
+    let plan = |rows: usize| uniform::UniformPlan { params: sh.params(), uniform_rows: rows, pad_bits: sh.s };
     let columns: Vec<usize> = vec![3, 100, 200, 300, 400, 500];
     let (claims, oc) = opening_coins(&coins, &columns);
     assert!(plan(9).general_position(&claims, None, &oc));
@@ -715,7 +705,7 @@ fn random_opening(plan: &uniform::UniformPlan, claims: usize, with_words: bool, 
 #[test]
 fn the_transposed_rounds_are_the_rounds_of_the_first_stage() {
     let sh = Shape { k: 11, log_inv_rate: 2, f0: 4, s: 3 };
-    let plan = uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: 9, pad_bits: sh.s };
+    let plan = uniform::UniformPlan { params: sh.params(), uniform_rows: 9, pad_bits: sh.s };
     let subs = plan.params.subspaces(sh.k + 1);
     let mut rng = SplitMix64::new(0x7a);
     for (n_claims, with_words, vars) in [(1usize, false, 5usize), (1, true, 8), (2, false, 9), (3, true, 11)] {
@@ -758,7 +748,7 @@ fn the_family_is_in_the_kernel_and_its_views_are_the_first_stage() {
         (Shape { k: 11, log_inv_rate: 2, f0: 4, s: 3 }, 10, 1, true, 42),
         (Shape { k: 12, log_inv_rate: 2, f0: 4, s: 3 }, 11, 2, true, 43),
     ] {
-        let plan = uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: masks, pad_bits: sh.s };
+        let plan = uniform::UniformPlan { params: sh.params(), uniform_rows: masks, pad_bits: sh.s };
         let mut rng = SplitMix64::new(seed);
         let (claims, words, coins) = random_opening(&plan, n_claims, with_words, 6, &mut rng);
         let family = plan.family(&claims, words.as_ref(), &coins).expect("general position");
@@ -847,7 +837,7 @@ fn uniform_round_trip(bits: usize, uniform_rows: usize) {
             commitment: commitment.clone(),
             coeffs: lie_state.coeffs,
             code0: state.code0.clone(),
-            tree0: crate::merkle::tree_of_gf64_fibers(&state.code0, plan.rows()),
+            tree0: crate::merkle::tree_of_gf64_fibers(0, &state.code0, plan.rows()),
         };
         let lie_claims = vec![(z.clone(), crate::poly::mle_eval_bits(&lie, &z))];
         let lie_words = WordClaim { value: words.terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(lie[i]))), terms: words.terms.clone() };
@@ -948,7 +938,7 @@ fn route_i_failure_rate_at_small_shapes() {
     let trials = env_or("ROUTE_I_TRIALS", 1000);
     for (k, masks, n_claims, with_words) in [(11usize, 9usize, 1usize, false), (11, 10, 1, true), (12, 11, 2, true)] {
         let sh = Shape { k, log_inv_rate: 2, f0: 4, s: 3 };
-        let plan = uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: masks, pad_bits: sh.s };
+        let plan = uniform::UniformPlan { params: sh.params(), uniform_rows: masks, pad_bits: sh.s };
         let mut rng = SplitMix64::new(0x51a11 + masks as u64);
         let (mut failures, mut millis) = (0usize, 0.0f64);
         for opened in 1..=8 {

@@ -11,7 +11,7 @@ use dsig_binfield::poly::{eq_eval, eq_table, fold, mle_eval, mle_eval_bits};
 use dsig_binfield::zk_bitpcs::{self, ZkBitCommitment, ZkBitParams, ZkBitProof};
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, dense_queries, sumcheck_queries};
 use dsig_binfield::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof};
-use dsig_binfield::wire::{Reader, Writer};
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
@@ -171,7 +171,7 @@ pub struct ZkKeccakProof {
 
 impl ZkKeccakProof {
     pub fn byte_len(&self) -> usize {
-        2 + BIN_EXT_BYTES + self.layers.iter().map(ZkKeccakLayerProof::byte_len).sum::<usize>()
+        2 * COUNT_BYTES + BIN_EXT_BYTES + self.layers.iter().map(ZkKeccakLayerProof::byte_len).sum::<usize>()
     }
 
     /// Encode this masked GKR proof into its fixed-shape canonical byte representation.

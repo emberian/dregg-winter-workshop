@@ -136,10 +136,8 @@ pub fn hash_prog_words(words: &[u64]) -> Digest {
     out
 }
 
-/// Pack a `left` and a `right` digest, seven words each (word 6 holds bytes 48 and 49), into the
-/// 17-word Keccak rate input of the node hash. One circuit layout serves two widths that are both
-/// 50 bytes today: the parent's Merkle nodes ([`BIN_DIGEST_BYTES`], [`bin_hash_node`]) and the
-/// step key `hash_node(spec_digest, prog_digest)` ([`DIGEST_BYTES`]).
+/// Pack a `left` and a `right` 50-byte application digest, seven words each (word 6 holds bytes
+/// 48 and 49), into the 17-word Keccak rate input of the step key `hash_node(spec_digest, prog_digest)`.
 #[inline]
 fn pack_hash_node_input(left: &[u64; 7], right: &[u64; 7]) -> [u64; 25] {
     let mut st = [0u64; 25];
@@ -149,6 +147,27 @@ fn pack_hash_node_input(left: &[u64; 7], right: &[u64; 7]) -> [u64; 25] {
         st[7 + k] = (right[k] >> 48) | (right[k + 1] << 16);
     }
     st[12] = (right[5] >> 48) | ((right[6] & 0xFFFF) << 16) | ((DOMAIN_NODE as u64) << 32);
+    st[16] = 0x80u64 << 56;
+    st
+}
+
+/// Six little-endian words of a 48-byte binary-system digest ([`BinDigest`]).
+#[inline]
+fn bin_digest_to_words(d: &BinDigest) -> [u64; 6] {
+    core::array::from_fn(|w| u64::from_le_bytes(d[8 * w..8 * w + 8].try_into().unwrap()))
+}
+
+/// Pack a `left` and a `right` 48-byte binary-system digest (six words each) and the node address
+/// `(tree, level, index)` into the 17-word Keccak rate input of [`bin_hash_node`].
+#[inline]
+fn pack_bin_hash_node_input(tree: u64, level: usize, index: u64, left: &[u64; 6], right: &[u64; 6]) -> [u64; 25] {
+    let mut st = [0u64; 25];
+    st[..6].copy_from_slice(left);
+    st[6..12].copy_from_slice(right);
+    st[12] = tree;
+    st[13] = level as u64;
+    st[14] = index;
+    st[15] = DOMAIN_NODE as u64;
     st[16] = 0x80u64 << 56;
     st
 }
@@ -411,7 +430,7 @@ impl StepVk {
         let kp = KeccakPlan::build(t_abs, t_refill, n_prog);
 
         // 3. Build ALL 6 `StructWordRegion`s (`keccak`, `words`, `wf_reg`, `cq_reg`, `cq_tail_reg`, `bshout_ind`).
-        let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+        let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
 
         let word_regions = build_word_regions(&segs, &kp, &subs, const_bytes_words, pw_lanes);
@@ -2454,12 +2473,12 @@ pub fn synthesize_step_witness(
 
         let spec_dw = digest_to_words(&vk.spec_digest);
         let prog_dw = digest_to_words(&vk.prog_digest);
-        let r0_dw = digest_to_words(&parent.opening.commitment.root);
-        let r1_dw = digest_to_words(&parent.opening.pcs.inner_roots[0]);
+        let r0_dw = bin_digest_to_words(&parent.opening.commitment.root);
+        let r1_dw = bin_digest_to_words(&parent.opening.pcs.inner_roots[0]);
         sw[SW_DIGESTS_LANE * 32..SW_DIGESTS_LANE * 32 + 7].copy_from_slice(&spec_dw);
         sw[SW_DIGESTS_LANE * 32 + 7..SW_DIGESTS_LANE * 32 + 14].copy_from_slice(&prog_dw);
-        sw[SW_ROOTS_LANE * 32..SW_ROOTS_LANE * 32 + 7].copy_from_slice(&r0_dw);
-        sw[SW_ROOTS_LANE * 32 + 7..SW_ROOTS_LANE * 32 + 14].copy_from_slice(&r1_dw);
+        sw[SW_ROOTS_LANE * 32..SW_ROOTS_LANE * 32 + 6].copy_from_slice(&r0_dw);
+        sw[SW_ROOTS_LANE * 32 + 7..SW_ROOTS_LANE * 32 + 13].copy_from_slice(&r1_dw);
 
         let pvk_in = pack_hash_node_input(&spec_dw, &prog_dw);
         sw[SW_PVK_IN_LANE * 32..SW_PVK_IN_LANE * 32 + 13].copy_from_slice(&pvk_in[..13]);
@@ -2532,8 +2551,8 @@ pub fn synthesize_step_witness(
         k_out[kp.t_abs + k] = trace.recorded.squeeze_outputs[k];
     }
     // 6b. Leaf0 (`4` blocks) & Leaf1 (`5` blocks) + bottom Merkle0 (`9` levels) & Merkle1 (`5` levels).
-    let mut m0_top_digests = vec![[0u64; 7]; STEP_Q];
-    let mut m1_top_digests = vec![[0u64; 7]; STEP_Q];
+    let mut m0_top_digests = vec![[0u64; 6]; STEP_Q];
+    let mut m1_top_digests = vec![[0u64; 6]; STEP_Q];
     for q in 0..STEP_Q {
         // Leaf0 (`64` `GF2_64` words = `512` bytes, `DOMAIN_LEAF = 0x1A` at byte 104 of b3).
         let f0 = &fibers0[q];
@@ -2560,17 +2579,17 @@ pub fn synthesize_step_witness(
         keccak_p(&mut st, 12);
         k_out[kp.k_leaf0_b3 + q] = st;
 
-        let mut cur0: [u64; 7] = core::array::from_fn(|w| if w < 6 { st[w] } else { st[6] & 0xFFFF });
+        let mut cur0: [u64; 6] = core::array::from_fn(|w| st[w]);
         for lvl in 0..STEP_MERKLE0_LEVELS {
-            let sib = digest_to_words(&sibs0[q][lvl]);
+            let sib = bin_digest_to_words(&sibs0[q][lvl]);
             let is_right = ((pos0s[q] >> lvl) & 1) == 1;
             let (left, right) = if is_right { (&sib, &cur0) } else { (&cur0, &sib) };
-            let mut m_st = pack_hash_node_input(left, right);
+            let mut m_st = pack_bin_hash_node_input(0, lvl + 1, (pos0s[q] >> (lvl + 1)) as u64, left, right);
             let p = kp.m0_perm(lvl, q);
             k_in[p] = m_st;
             keccak_p(&mut m_st, 12);
             k_out[p] = m_st;
-            cur0 = core::array::from_fn(|w| if w < 6 { m_st[w] } else { m_st[6] & 0xFFFF });
+            cur0 = core::array::from_fn(|w| m_st[w]);
         }
         m0_top_digests[q] = cur0;
 
@@ -2601,17 +2620,17 @@ pub fn synthesize_step_witness(
         keccak_p(&mut st1, 12);
         k_out[kp.k_leaf1_b4 + q] = st1;
 
-        let mut cur1: [u64; 7] = core::array::from_fn(|w| if w < 6 { st1[w] } else { st1[6] & 0xFFFF });
+        let mut cur1: [u64; 6] = core::array::from_fn(|w| st1[w]);
         for lvl in 0..STEP_MERKLE1_LEVELS {
-            let sib = digest_to_words(&sibs1[q][lvl]);
+            let sib = bin_digest_to_words(&sibs1[q][lvl]);
             let is_right = ((pos1s[q] >> lvl) & 1) == 1;
             let (left, right) = if is_right { (&sib, &cur1) } else { (&cur1, &sib) };
-            let mut m_st = pack_hash_node_input(left, right);
+            let mut m_st = pack_bin_hash_node_input(1, lvl + 1, (pos1s[q] >> (lvl + 1)) as u64, left, right);
             let p = kp.m1_perm(lvl, q);
             k_in[p] = m_st;
             keccak_p(&mut m_st, 12);
             k_out[p] = m_st;
-            cur1 = core::array::from_fn(|w| if w < 6 { m_st[w] } else { m_st[6] & 0xFFFF });
+            cur1 = core::array::from_fn(|w| m_st[w]);
         }
         m1_top_digests[q] = cur1;
     }
@@ -2629,13 +2648,13 @@ pub fn synthesize_step_witness(
             k_out[z] = pad_out;
         }
         for i in 0..256usize {
-            let (left_d, right_d) = if i < 128 {
-                (&parent.canopies[0][2 * i], &parent.canopies[0][2 * i + 1])
+            let (tree, lvl, idx, left_d, right_d) = if i < 128 {
+                (0u64, STEP_MERKLE0_LEVELS + 1, i as u64, &parent.canopies[0][2 * i], &parent.canopies[0][2 * i + 1])
             } else {
                 let j = i - 128;
-                (&parent.canopies[1][2 * j], &parent.canopies[1][2 * j + 1])
+                (1u64, STEP_MERKLE1_LEVELS + 1, j as u64, &parent.canopies[1][2 * j], &parent.canopies[1][2 * j + 1])
             };
-            let mut st = pack_hash_node_input(&digest_to_words(left_d), &digest_to_words(right_d));
+            let mut st = pack_bin_hash_node_input(tree, lvl, idx, &bin_digest_to_words(left_d), &bin_digest_to_words(right_d));
             k_in[c0 + 256 + i] = st;
             keccak_p(&mut st, 12);
             k_out[c0 + 256 + i] = st;
@@ -2643,9 +2662,17 @@ pub fn synthesize_step_witness(
         for i in (2..256usize).rev() {
             let lo = k_out[c0 + 2 * i];
             let ro = k_out[c0 + 2 * i + 1];
-            let lw: [u64; 7] = core::array::from_fn(|w| if w < 6 { lo[w] } else { lo[6] & 0xFFFF });
-            let rw: [u64; 7] = core::array::from_fn(|w| if w < 6 { ro[w] } else { ro[6] & 0xFFFF });
-            let mut st = pack_hash_node_input(&lw, &rw);
+            let lw: [u64; 6] = core::array::from_fn(|w| lo[w]);
+            let rw: [u64; 6] = core::array::from_fn(|w| ro[w]);
+            let depth_from_root = usize::BITS as usize - 1 - i.leading_zeros() as usize;
+            let half = 1usize << (depth_from_root - 1);
+            let (tree, base_lvl, idx) = if (i & half) == 0 {
+                (0u64, STEP_MERKLE0_LEVELS, (i - (1 << depth_from_root)) as u64)
+            } else {
+                (1u64, STEP_MERKLE1_LEVELS, (i - (1 << depth_from_root) - half) as u64)
+            };
+            let lvl = base_lvl + (crate::circuit_layout::CANOPY_DEPTH + 1 - depth_from_root);
+            let mut st = pack_bin_hash_node_input(tree, lvl, idx, &lw, &rw);
             k_in[c0 + i] = st;
             keccak_p(&mut st, 12);
             k_out[c0 + i] = st;
@@ -2707,18 +2734,18 @@ pub fn synthesize_step_witness(
         let cw_seg = &mut words[layout.word_range(segs.canopy)];
         write_planar_cw(cw_seg, STEP_D_FINAL, cw);
         for (i, d) in parent.canopies[0].iter().enumerate() {
-            let dw = digest_to_words(d);
-            cw_seg[CANOPY0_ARENA_BASE + 8 * i..CANOPY0_ARENA_BASE + 8 * i + 7].copy_from_slice(&dw);
+            let dw = bin_digest_to_words(d);
+            cw_seg[CANOPY0_ARENA_BASE + 8 * i..CANOPY0_ARENA_BASE + 8 * i + 6].copy_from_slice(&dw);
         }
         for (i, d) in parent.canopies[1].iter().enumerate() {
-            let dw = digest_to_words(d);
-            cw_seg[CANOPY1_ARENA_BASE + 8 * i..CANOPY1_ARENA_BASE + 8 * i + 7].copy_from_slice(&dw);
+            let dw = bin_digest_to_words(d);
+            cw_seg[CANOPY1_ARENA_BASE + 8 * i..CANOPY1_ARENA_BASE + 8 * i + 6].copy_from_slice(&dw);
         }
         cw_seg[CANOPY_PROG_BASE..CANOPY_PROG_BASE + vk.prog_words.len()].copy_from_slice(&vk.prog_words);
     }
 
     // 8. Fill `fold0` (`Layer0BaseFoldLayout`) & `S_WORDS` twiddle lanes + `alg_main` (`Layer1BaseFoldLayout`)!
-    let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+    let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
     let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
     let alphas0: [BinExt; 6] = trace.pcs_r_prime[0..6].try_into().unwrap();
     let alphas1: [BinExt; 4] = trace.pcs_r_prime[6..10].try_into().unwrap();
@@ -3377,11 +3404,11 @@ fn extract_stage0_openings(
     let op = &parent.opening.pcs.openings[0];
     // Genesis dummy parent has 1 zero fiber & empty siblings -> fill canonical zero-tree paths!
     if op.siblings.is_empty() && op.base_fibers.len() == 64 && op.base_fibers.iter().all(|&x| x == GF2_64::ZERO) {
-        let mut h = hash_leaf_gf64(&[GF2_64::ZERO; 64]);
+        let mut h = hash_leaf_gf64(0, 0, &[GF2_64::ZERO; 64]);
         let mut zero_sibs = [[0u8; BIN_DIGEST_BYTES]; STEP_MERKLE0_LEVELS];
-        for s in &mut zero_sibs {
+        for (lvl, s) in zero_sibs.iter_mut().enumerate() {
             *s = h;
-            h = bin_hash_node(&h, &h);
+            h = bin_hash_node(0, (lvl + 1) as u32, 0, &h, &h);
         }
         return Ok((vec![[GF2_64::ZERO; 64]; pos0s.len()], vec![zero_sibs; pos0s.len()]));
     }
@@ -3396,12 +3423,12 @@ fn extract_stage0_openings(
     let mut leaf_hashes: BTreeMap<usize, BinDigest> = BTreeMap::new();
     for (idx, &pos) in unique.iter().enumerate() {
         let fib: [GF2_64; 64] = op.base_fibers[idx * 64..(idx + 1) * 64].try_into().unwrap();
-        leaf_hashes.insert(pos, hash_leaf_gf64(&fib));
+        leaf_hashes.insert(pos, hash_leaf_gf64(0, pos as u64, &fib));
         fiber_map.insert(pos, fib);
     }
 
     // Walk Octopus levels `0..STEP_HEIGHT0`, recording every queried node's sibling at levels `0..STEP_MERKLE0_LEVELS`!
-    let sib_map = reconstruct_octopus_siblings(&leaf_hashes, &op.siblings, crate::circuit_layout::STEP_HEIGHT0, STEP_MERKLE0_LEVELS)?;
+    let sib_map = reconstruct_octopus_siblings(0, &leaf_hashes, &op.siblings, crate::circuit_layout::STEP_HEIGHT0, STEP_MERKLE0_LEVELS)?;
     let fibers = pos0s.iter().map(|p| fiber_map[p]).collect();
     let sibs = pos0s
         .iter()
@@ -3423,11 +3450,11 @@ fn extract_stage1_openings(
 ) -> Result<(Vec<[BinExt; 16]>, Vec<[BinDigest; STEP_MERKLE1_LEVELS]>), StepError> {
     let op = &parent.opening.pcs.openings[1];
     if op.siblings.is_empty() && op.ext_fibers.len() == 16 && op.ext_fibers.iter().all(|&x| x == BinExt::ZERO) {
-        let mut h = hash_leaf_ext(&[BinExt::ZERO; 16]);
+        let mut h = hash_leaf_ext(1, 0, &[BinExt::ZERO; 16]);
         let mut zero_sibs = [[0u8; BIN_DIGEST_BYTES]; STEP_MERKLE1_LEVELS];
-        for s in &mut zero_sibs {
+        for (lvl, s) in zero_sibs.iter_mut().enumerate() {
             *s = h;
-            h = bin_hash_node(&h, &h);
+            h = bin_hash_node(1, (lvl + 1) as u32, 0, &h, &h);
         }
         return Ok((vec![[BinExt::ZERO; 16]; pos1s.len()], vec![zero_sibs; pos1s.len()]));
     }
@@ -3435,7 +3462,7 @@ fn extract_stage1_openings(
     let mut unique0: Vec<usize> = pos0s.to_vec();
     unique0.sort_unstable();
     unique0.dedup();
-    let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+    let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
     let rebuilt = OpenedFibers::rebuild(pcs_params, &parent.opening.pcs, unique0, fold_challenges, &subs)
         .map_err(|_| StepError::BadParent("Stage 1 ext_fibers length mismatch"))?;
     let stage1 = &rebuilt.stages[1];
@@ -3449,11 +3476,11 @@ fn extract_stage1_openings(
     let mut leaf_hashes: BTreeMap<usize, BinDigest> = BTreeMap::new();
     for (&pos, fib) in unique.iter().zip(stage1.fibers.chunks_exact(16)) {
         let fib: [BinExt; 16] = fib.try_into().unwrap();
-        leaf_hashes.insert(pos, hash_leaf_ext(&fib));
+        leaf_hashes.insert(pos, hash_leaf_ext(1, pos as u64, &fib));
         fiber_map.insert(pos, fib);
     }
 
-    let sib_map = reconstruct_octopus_siblings(&leaf_hashes, &op.siblings, crate::circuit_layout::STEP_HEIGHT1, STEP_MERKLE1_LEVELS)?;
+    let sib_map = reconstruct_octopus_siblings(1, &leaf_hashes, &op.siblings, crate::circuit_layout::STEP_HEIGHT1, STEP_MERKLE1_LEVELS)?;
     let fibers = pos1s.iter().map(|p| fiber_map[p]).collect();
     let sibs = pos1s
         .iter()
@@ -3465,6 +3492,7 @@ fn extract_stage1_openings(
 /// Replay `dsig_binfield::merkle::root_from_opening` level-by-level, returning `sib_map[lvl][node_idx] = sibling_digest`
 /// for `lvl in 0..keep_levels`!
 fn reconstruct_octopus_siblings(
+    tree: u64,
     leaf_hashes: &BTreeMap<usize, BinDigest>,
     siblings: &[BinDigest],
     height: usize,
@@ -3501,7 +3529,7 @@ fn reconstruct_octopus_siblings(
                 if (idx & 1) == 0 { (d, sd, sd) } else { (sd, d, sd) }
             };
             let _ = sib_d;
-            next.push((idx >> 1, bin_hash_node(&left, &right)));
+            next.push((idx >> 1, bin_hash_node(tree, (lvl + 1) as u32, (idx >> 1) as u64, &left, &right)));
         }
         layer = next;
     }
@@ -3524,7 +3552,7 @@ mod tests {
     fn final_codeword_is_low_codeword_plus_high_coordinate() {
         let params = build_step_pcs_params();
         assert_eq!(params.queries, STEP_Q);
-        let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+        let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let mut rng = dsig_field::rng::SplitMix64::new(0xF1A1);
         let coeffs: Vec<BinExt> = (0..(1usize << STEP_FINAL_VARS) + 1)
             .map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64()))))
@@ -3570,7 +3598,7 @@ mod tests {
         let pw_words = pw_lanes.next_multiple_of(16);
         let n_prog = (const_bytes_words + pw_words + geom.max_consts() * 8) / 16;
         let kp = KeccakPlan::build(t_abs, t_refill, n_prog);
-        let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+        let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
         let word_regions = build_word_regions(&segs, &kp, &subs, const_bytes_words, pw_lanes);
         let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs);

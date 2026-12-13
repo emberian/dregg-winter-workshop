@@ -195,13 +195,13 @@ fn the_opening_batches_its_claims_and_rejects_what_does_not_hold() {
     let prove = |claims: &[(Vec<BinExt>, BinExt)]| {
         let mut t = BinTranscript::new(b"spine-batch");
         let mut p = SlabProver::commit(layout.clone(), words.clone(), TARGET, b"stmt", &mut t).unwrap();
-        p.push_claims(claims.iter().cloned()).unwrap();
+        p.push_claims(claims.iter().cloned(), &mut t).unwrap();
         p.open(&mut t).unwrap()
     };
     let verify = |claims: &[(Vec<BinExt>, BinExt)], opening: &SlabOpening| {
         let mut t = BinTranscript::new(b"spine-batch");
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
-        v.push_claims(claims.iter().cloned()).unwrap();
+        v.push_claims(claims.iter().cloned(), &mut t).unwrap();
         v.finish(opening, &mut t)
     };
 
@@ -230,7 +230,7 @@ fn the_opening_batches_its_claims_and_rejects_what_does_not_hold() {
     other.commitment.root[0] ^= 1;
     let mut t = BinTranscript::new(b"spine-batch");
     let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
-    v.push_claims(claims.iter().cloned()).unwrap();
+    v.push_claims(claims.iter().cloned(), &mut t).unwrap();
     assert_eq!(v.finish(&other, &mut t), Err(OpeningError::Commitment));
 
     // A false claim, proved as if true, on the honest table.
@@ -249,6 +249,82 @@ fn the_opening_batches_its_claims_and_rejects_what_does_not_hold() {
     more.push(claims[1].clone());
     assert!(verify(&more, &opening).is_err());
     verify(&more, &prove(&more)).unwrap();
+}
+
+/// External claim points pushed through `push_claims` are absorbed where they enter, so neither
+/// the single-claim unbatched inside-proof opening nor the batched inside-proof opening accepts an
+/// opening proved for one external point `z_a` when verified against another external point `z_b`
+/// of the same length (even when both points evaluate to the same true value `0` on the all-zero
+/// table, where values alone would be identical!).
+#[test]
+fn external_claim_points_are_bound_before_an_inside_opening() {
+    use dsig_slab::SlabOpening;
+    let mut rng = XofRng::from_seed([0x41; 32]);
+    let layout = Layout::new(&[("a", 13)]).unwrap();
+    // On the all-zero table, every point has true value `0`, so value-only absorption cannot
+    // distinguish `z0` from `z1`: only point binding in `push_claims` refuses the point swap.
+    let words = vec![0u64; layout.words()];
+    let rand_pt = |rng: &mut XofRng| -> Vec<BinExt> {
+        (0..layout.bit_vars()).map(|_| BinExt::from_gf64(dsig_binfield::GF2_64(rng.next_u64()))).collect()
+    };
+    let (z0, z1) = (rand_pt(&mut rng), rand_pt(&mut rng));
+    assert_ne!(z0, z1);
+
+    let prove = |claims: &[(Vec<BinExt>, BinExt)]| -> SlabOpening {
+        let mut t = BinTranscript::new(b"spine-ext-points");
+        let mut p = SlabProver::commit(layout.clone(), words.clone(), TARGET, b"stmt", &mut t).unwrap();
+        p.push_claims(claims.iter().cloned(), &mut t).unwrap();
+        p.open(&mut t).unwrap()
+    };
+    let verify = |claims: &[(Vec<BinExt>, BinExt)], opening: &SlabOpening| {
+        let mut t = BinTranscript::new(b"spine-ext-points");
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
+        v.push_claims(claims.iter().cloned(), &mut t).unwrap();
+        v.finish(opening, &mut t)
+    };
+
+    // 1. Single external claim on an untiled layout (no claim batch runs; `pcs::open_bound` binds nothing).
+    let single = [(z0.clone(), BinExt::ZERO)];
+    let single_swapped = [(z1.clone(), BinExt::ZERO)];
+    let single_opening = prove(&single);
+    assert!(single_opening.batch.is_none());
+    verify(&single, &single_opening).unwrap();
+    assert!(verify(&single_swapped, &single_opening).is_err(), "single external claim point swap must be refused");
+
+    // 2. Multiple external claims (inside-proof `BoundClaims` batch absorbs count + values only;
+    //    `push_claims` absorbed the points on entry): adaptive false-claim forgery on `m(x) = eq(x, 0)`
+    //    (`words[0] = 1`, rest `0`). Without point absorption before `gamma`, a prover probing `gamma`
+    //    from `(count = 2, v0 = 1, v1 = 1)` chooses `z1 = (1, 0..0)` (`m~(z1) = 0 != 1`, false) and
+    //    `z0 = (gamma, 0..0)` (`m~(z0) = 1 ^ gamma != 1`, false) so `m~(z0) ^ gamma * m~(z1) == 1 ^ gamma`
+    //    matches `v0 ^ gamma * v1` identically over `{0,1}^n`!
+    let mut indicator = vec![0u64; layout.words()];
+    indicator[0] = 1;
+    let n = layout.bit_vars();
+    let gamma_probe = {
+        let mut tp = BinTranscript::new(b"spine-ext-adaptive");
+        let _ = SlabProver::commit(layout.clone(), indicator.clone(), TARGET, b"stmt", &mut tp).unwrap();
+        tp.absorb_count(b"head", 2);
+        tp.absorb_ext(b"val", &[BinExt::ONE]);
+        tp.absorb_ext(b"val", &[BinExt::ONE]);
+        tp.challenge_ext()
+    };
+    let mut z0_false = vec![BinExt::ZERO; n];
+    z0_false[0] = gamma_probe;
+    let mut z1_false = vec![BinExt::ZERO; n];
+    z1_false[0] = BinExt::ONE;
+    assert_ne!(dsig_binfield::poly::mle_eval_bits(&indicator, &z0_false), BinExt::ONE);
+    assert_ne!(dsig_binfield::poly::mle_eval_bits(&indicator, &z1_false), BinExt::ONE);
+    let adaptive_false = [(z0_false, BinExt::ONE), (z1_false, BinExt::ONE)];
+    let forged_opening = {
+        let mut t = BinTranscript::new(b"spine-ext-adaptive");
+        let mut p = SlabProver::commit(layout.clone(), indicator, TARGET, b"stmt", &mut t).unwrap();
+        p.push_claims(adaptive_false.iter().cloned(), &mut t).unwrap();
+        p.open(&mut t).unwrap()
+    };
+    let mut tv = BinTranscript::new(b"spine-ext-adaptive");
+    let mut v = SlabVerifier::new(layout.clone(), &forged_opening.commitment, TARGET, b"stmt", &mut tv).unwrap();
+    v.push_claims(adaptive_false, &mut tv).unwrap();
+    assert!(v.finish(&forged_opening, &mut tv).is_err(), "adaptive false-claim point forgery must be refused");
 }
 
 #[test]

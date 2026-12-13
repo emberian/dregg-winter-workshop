@@ -11,7 +11,7 @@
 //!   Merkle tree ([`dsig_binfield::zk_ligero`]).
 //! * **Security profiles.** Defaults to [`BinZkProfile::Everyday80`] (80 bits QROM at `t = 2^40`:
 //!   `32 B` `TurboSHAKE256` Merkle, 20-bit PoW, 191 Ligero queries at rate `1/8`), with
-//!   [`BinZkProfile::Standard128`] (128 bits QROM at `t = 2^64`: `50 B` Merkle, 20-bit PoW, 307
+//!   [`BinZkProfile::Standard128`] (128 bits QROM at `t = 2^64`: `48 B` Merkle, 20-bit PoW, 307
 //!   Ligero queries) available side-by-side via
 //!   [`ZkSlabProver::commit_with_profile`] and [`ZkSlabVerifier::new_with_profile`]. Verifiers
 //!   always enforce their configured profile and reject any downgrade attempt.
@@ -47,7 +47,10 @@ use dsig_binfield::zk_ligero::{
 };
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, sumcheck_queries};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle};
-use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
+#[cfg(test)]
+use dsig_binfield::BIN_DIGEST_BYTES;
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::keccak::DIGEST32_BYTES;
 use dsig_field::Field;
 use dsig_field::par;
@@ -679,7 +682,23 @@ pub struct BatchSumcheckProof {
 
 impl BatchSumcheckProof {
     pub fn byte_len(&self) -> usize {
-        BIN_EXT_BYTES + 4 + self.rounds.len() * (2 * BIN_EXT_BYTES)
+        BIN_EXT_BYTES + COUNT_BYTES + self.rounds.len() * (2 * BIN_EXT_BYTES)
+    }
+
+    fn write_to(&self, w: &mut Writer) {
+        w.ext(self.mask_sum);
+        w.count(self.rounds.len());
+        for r in &self.rounds {
+            w.exts(r);
+        }
+    }
+
+    fn read_from(r: &mut Reader<'_>) -> Option<Self> {
+        let mask_sum = r.ext()?;
+        let n_rounds = r.count_within(64, 2 * BIN_EXT_BYTES)?;
+        let flat = r.exts(2 * n_rounds)?;
+        let rounds = flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+        Some(Self { mask_sum, rounds })
     }
 }
 
@@ -812,65 +831,49 @@ impl ZkOpening {
     }
 
     pub fn byte_len(&self) -> usize {
-        Self::WIRE_TAG.len()
-            + 1
+        COUNT_BYTES
+            + COUNT_BYTES
             + self.commitment.0.root.byte_len()
             + self.batch.byte_len()
             + BIN_EXT_BYTES
             + self.trace.byte_len()
     }
 
-    /// Canonical bounded little-endian encoding of a zero-knowledge spine opening.
+    /// Canonical bounded little-endian word encoding of a zero-knowledge spine opening (`ZKO2`).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.byte_len());
-        out.extend_from_slice(Self::WIRE_TAG);
-        out.push(self.profile.id());
-        out.extend_from_slice(self.commitment.root_bytes());
-        out.extend_from_slice(&self.batch.mask_sum.to_bytes());
-        out.extend_from_slice(&(self.batch.rounds.len() as u32).to_le_bytes());
-        for &[c0, c2] in &self.batch.rounds {
-            out.extend_from_slice(&c0.to_bytes());
-            out.extend_from_slice(&c2.to_bytes());
+        let mut w = Writer::with_capacity(self.byte_len());
+        w.tag(Self::WIRE_TAG);
+        w.flag(self.profile.id());
+        match self.commitment.0.root {
+            LigeroRoot::D32(d) => w.part(&d),
+            LigeroRoot::D48(d) => w.digest(&d),
         }
-        out.extend_from_slice(&self.mu_blind.to_bytes());
-        self.trace.write_into(&mut out);
+        self.batch.write_to(&mut w);
+        w.ext(self.mu_blind);
+        w.part(&self.trace.to_bytes());
+        let out = w.finish();
+        debug_assert_eq!(out.len(), self.byte_len());
         out
     }
 
     /// Decode one complete zero-knowledge spine opening, checking every length prefix against
     /// remaining wire bytes before allocating.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        fn take<'a>(inp: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            let (head, tail) = inp.split_at_checked(n)?;
-            *inp = tail;
-            Some(head)
-        }
-        fn take_ext(inp: &mut &[u8]) -> Option<BinExt> {
-            Some(BinExt::from_bytes(take(inp, BIN_EXT_BYTES)?.try_into().ok()?))
-        }
-
-        let mut input = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
-        let profile = BinZkProfile::from_id(take(&mut input, 1)?[0])?;
+        let mut r = Reader::new(bytes);
+        r.tag(Self::WIRE_TAG)?;
+        let profile = BinZkProfile::from_id(r.flag()?)?;
         let root = match profile {
-            BinZkProfile::Everyday80 => LigeroRoot::D32(take(&mut input, DIGEST32_BYTES)?.try_into().ok()?),
-            BinZkProfile::Standard128 => LigeroRoot::D50(take(&mut input, BIN_DIGEST_BYTES)?.try_into().ok()?),
+            BinZkProfile::Everyday80 => LigeroRoot::D32(r.part(DIGEST32_BYTES)?.try_into().ok()?),
+            BinZkProfile::Standard128 => LigeroRoot::D48(r.digest()?),
         };
         let commitment = ZkTraceCommitment(ZkLigeroCommitment { profile, root });
-        let mask_sum = take_ext(&mut input)?;
-        let n_rounds = u32::from_le_bytes(take(&mut input, 4)?.try_into().ok()?) as usize;
-        if n_rounds > 64 || n_rounds > input.len() / (2 * BIN_EXT_BYTES) {
+        let batch = BatchSumcheckProof::read_from(&mut r)?;
+        let mu_blind = r.ext()?;
+        let trace = ZkTraceProof::from_bytes(r.rest())?;
+        if trace.ligero.digest_bytes as usize != profile.digest_bytes() {
             return None;
         }
-        let mut rounds = Vec::with_capacity(n_rounds);
-        for _ in 0..n_rounds {
-            rounds.push([take_ext(&mut input)?, take_ext(&mut input)?]);
-        }
-        let mu_blind = take_ext(&mut input)?;
-        let trace = ZkTraceProof::read_from(&mut input)?;
-        if trace.ligero.digest_bytes as usize != profile.digest_bytes() || !input.is_empty() {
-            return None;
-        }
-        Some(Self { profile, commitment, batch: BatchSumcheckProof { mask_sum, rounds }, mu_blind, trace })
+        Some(Self { profile, commitment, batch, mu_blind, trace })
     }
 }
 
@@ -899,28 +902,27 @@ impl ZkCosetBaseFoldOpening {
     }
 
     pub fn byte_len(&self) -> usize {
-        Self::WIRE_TAG.len()
-            + 1
+        COUNT_BYTES
+            + COUNT_BYTES
             + self.commitment.root.as_bytes().len()
             + self.batch.byte_len()
             + BIN_EXT_BYTES
             + self.basefold.byte_len()
     }
 
-    /// Canonical bounded little-endian encoding of a `CosetZkBaseFold` slab opening (`ZKB1`).
+    /// Canonical bounded little-endian word encoding of a `CosetZkBaseFold` slab opening (`ZKB1`).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.byte_len());
-        out.extend_from_slice(Self::WIRE_TAG);
-        out.push(self.profile.id());
-        out.extend_from_slice(self.commitment.root.as_bytes());
-        out.extend_from_slice(&self.batch.mask_sum.to_bytes());
-        out.extend_from_slice(&(self.batch.rounds.len() as u32).to_le_bytes());
-        for &[c0, c2] in &self.batch.rounds {
-            out.extend_from_slice(&c0.to_bytes());
-            out.extend_from_slice(&c2.to_bytes());
+        let mut w = Writer::with_capacity(self.byte_len());
+        w.tag(Self::WIRE_TAG);
+        w.flag(self.profile.id());
+        match self.commitment.root {
+            ZkDigest::D32(d) => w.part(&d),
+            ZkDigest::D48(d) => w.digest(&d),
         }
-        out.extend_from_slice(&self.mu_blind.to_bytes());
-        out.extend_from_slice(&self.basefold.to_bytes());
+        self.batch.write_to(&mut w);
+        w.ext(self.mu_blind);
+        w.part(&self.basefold.to_bytes());
+        let out = w.finish();
         debug_assert_eq!(out.len(), self.byte_len());
         out
     }
@@ -928,37 +930,21 @@ impl ZkCosetBaseFoldOpening {
     /// Decode one `CosetZkBaseFold` slab opening (`ZKB1`), checking every length prefix against
     /// remaining wire bytes before allocating.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        fn take<'a>(inp: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            let (head, tail) = inp.split_at_checked(n)?;
-            *inp = tail;
-            Some(head)
-        }
-        fn take_ext(inp: &mut &[u8]) -> Option<BinExt> {
-            Some(BinExt::from_bytes(take(inp, BIN_EXT_BYTES)?.try_into().ok()?))
-        }
-
-        let mut input = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
-        let profile = BinZkProfile::from_id(take(&mut input, 1)?[0])?;
+        let mut r = Reader::new(bytes);
+        r.tag(Self::WIRE_TAG)?;
+        let profile = BinZkProfile::from_id(r.flag()?)?;
         let root = match profile {
-            BinZkProfile::Everyday80 => ZkDigest::D32(take(&mut input, DIGEST32_BYTES)?.try_into().ok()?),
-            BinZkProfile::Standard128 => ZkDigest::D50(take(&mut input, BIN_DIGEST_BYTES)?.try_into().ok()?),
+            BinZkProfile::Everyday80 => ZkDigest::D32(r.part(DIGEST32_BYTES)?.try_into().ok()?),
+            BinZkProfile::Standard128 => ZkDigest::D48(r.digest()?),
         };
         let commitment = ZkBaseFoldCommitment { profile, root };
-        let mask_sum = take_ext(&mut input)?;
-        let n_rounds = u32::from_le_bytes(take(&mut input, 4)?.try_into().ok()?) as usize;
-        if n_rounds > 64 || n_rounds > input.len() / (2 * BIN_EXT_BYTES) {
-            return None;
-        }
-        let mut rounds = Vec::with_capacity(n_rounds);
-        for _ in 0..n_rounds {
-            rounds.push([take_ext(&mut input)?, take_ext(&mut input)?]);
-        }
-        let mu_blind = take_ext(&mut input)?;
-        let basefold = ZkBaseFoldProof::from_bytes(input)?;
+        let batch = BatchSumcheckProof::read_from(&mut r)?;
+        let mu_blind = r.ext()?;
+        let basefold = ZkBaseFoldProof::from_bytes(r.rest())?;
         if basefold.profile != profile {
             return None;
         }
-        Some(Self { profile, commitment, batch: BatchSumcheckProof { mask_sum, rounds }, mu_blind, basefold })
+        Some(Self { profile, commitment, batch, mu_blind, basefold })
     }
 }
 
@@ -1010,9 +996,10 @@ impl ZkSlabOpening {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.starts_with(ZkOpening::WIRE_TAG.as_slice()) {
+        let mut r = Reader::new(bytes);
+        if r.optional_tag(ZkOpening::WIRE_TAG) {
             ZkOpening::from_bytes(bytes).map(Self::Ligero)
-        } else if bytes.starts_with(ZkCosetBaseFoldOpening::WIRE_TAG.as_slice()) {
+        } else if r.optional_tag(ZkCosetBaseFoldOpening::WIRE_TAG) {
             ZkCosetBaseFoldOpening::from_bytes(bytes).map(Self::CosetBaseFold)
         } else {
             None
@@ -1097,7 +1084,7 @@ impl ZkSlabProver {
         self.pcs_state.mode()
     }
 
-    /// The Merkle commitment root bytes (`32 B` for `Everyday80`, `50 B` for `Standard128`),
+    /// The Merkle commitment root bytes (`32 B` for `Everyday80`, `48 B` for `Standard128`),
     /// bound before the first challenge and suitable as an external commitment for cross-engine linking.
     #[inline]
     pub fn commitment_root(&self) -> Vec<u8> {
@@ -1476,7 +1463,7 @@ fn bind_statement(t: &mut BinTranscript, commitment: &ZkSlabCommitment, statemen
         t.absorb_header(LABEL_STATEMENT, LABEL_PCS_MODE_COSET_BASEFOLD);
     }
     t.absorb_header(LABEL_STATEMENT, statement);
-    t.absorb_header(LABEL_STATEMENT, &layout.descriptor());
+    t.absorb_words(LABEL_STATEMENT, &layout.descriptor_words());
     t.absorb_small(LABEL_STATEMENT, &[profile.id()]);
     commitment.absorb_root(t);
 }
@@ -1981,7 +1968,7 @@ mod tests {
         for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
             let root = match profile {
                 BinZkProfile::Everyday80 => LigeroRoot::D32([1u8; DIGEST32_BYTES]),
-                BinZkProfile::Standard128 => LigeroRoot::D50([2u8; BIN_DIGEST_BYTES]),
+                BinZkProfile::Standard128 => LigeroRoot::D48([2u8; BIN_DIGEST_BYTES]),
             };
             let opening = ZkOpening {
                 profile,
@@ -2021,12 +2008,13 @@ mod tests {
         }
 
         // OOM length header in batch rounds rejected before allocation.
-        for huge in [u32::MAX, 1u32 << 28, 1_000_000] {
-            let mut bad = b"ZKO2".to_vec();
-            bad.push(BinZkProfile::Everyday80.id());
-            bad.extend_from_slice(&[0u8; DIGEST32_BYTES + BIN_EXT_BYTES]);
-            bad.extend_from_slice(&huge.to_le_bytes());
-            assert_eq!(ZkOpening::from_bytes(&bad), None);
+        for huge in [u64::MAX, u32::MAX as u64, 1u64 << 28, 1_000_000, 65] {
+            let mut w = Writer::new();
+            w.tag(b"ZKO2");
+            w.flag(BinZkProfile::Everyday80.id());
+            w.part(&[0u8; DIGEST32_BYTES + BIN_EXT_BYTES]);
+            w.word(huge);
+            assert_eq!(ZkOpening::from_bytes(&w.finish()), None);
         }
     }
 

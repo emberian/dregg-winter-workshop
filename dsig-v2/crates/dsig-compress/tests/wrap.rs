@@ -895,3 +895,184 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     );
     verify_slab_akita(&params, &swapped_low.root, &vclaims_atk, &swapped_low, &mut tv_low_swap).unwrap();
 }
+
+/// Finding F-1 regression: bare `prove_claim_batch` / `verify_claim_batch`, standalone
+/// `prove_slab_akita` / `verify_slab_akita`, `SlabAkitaProver::push_claims`, and Tier-0
+/// `submit_tier0_folded_opening` / `verify_aggregated_labinius71_subset` all bind external claim
+/// points before drawing `gamma`, defeating the adaptive false-claim point-selection forgery where
+/// a prover sees `gamma` after `(v0 = 1, v1 = 1)` on `m(x) = eq(x, 0)` and picks false points
+/// `z0 = (gamma, 0..0)` (`m~(z0) = 1 ^ gamma != 1`) and `z1 = (1, 0..0)` (`m~(z1) = 0 != 1`)
+/// satisfying `m~(z0) ^ gamma * m~(z1) == 1 ^ gamma == v0 ^ gamma * v1`.
+#[test]
+fn bare_claim_batch_and_tier0_bind_external_claim_points() {
+    use dsig_compress::labinius71::{
+        AggregatedLaBinius71Params, aggregate_labinius71_into_single_outer_lab,
+        bind_tier0_for_aggregation, commit_tier0_for_aggregation, submit_tier0_folded_opening,
+        verify_aggregated_labinius71_subset,
+    };
+    use dsig_compress::{
+        SlabAkitaParams, SlabAkitaProver, SlabAkitaVerifier, commit_slab_akita, prove_claim_batch,
+        prove_slab_akita, verify_claim_batch, verify_slab_akita,
+    };
+    use dsig_field::transcript::Transcript;
+    use dsig_slab::{Bits, Layout};
+
+    let mut rng = XofRng::from_seed([0xA7; 32]);
+    let layout = Layout::new(&[("seg", 13)]).unwrap();
+    let n = layout.bit_vars();
+    // `m(x) = eq(x, 0)`: `m~(z[0], 0..0) = 1 ^ z[0]`.
+    let mut table_words = vec![0u64; layout.words()];
+    table_words[0] = 1;
+    let bits = Bits { layout: &layout, words: &table_words };
+
+    let false_claims_for_gamma = |gamma: BinExt| -> Vec<(Vec<BinExt>, BinExt)> {
+        let mut z0 = vec![BinExt::ZERO; n];
+        z0[0] = gamma;
+        let mut z1 = vec![BinExt::ZERO; n];
+        z1[0] = BinExt::ONE;
+        assert_ne!(dsig_binfield::poly::mle_eval_bits(&table_words, &z0), BinExt::ONE);
+        assert_ne!(dsig_binfield::poly::mle_eval_bits(&table_words, &z1), BinExt::ONE);
+        vec![(z0, BinExt::ONE), (z1, BinExt::ONE)]
+    };
+
+    // 1. Standalone bare `prove_claim_batch` / `verify_claim_batch`: honest claims pass; adaptive
+    //    false claims solved for an unbound `gamma` are refused by `FinalCheck` (and accepted if
+    //    `bind_claims` omits `z`!).
+    let honest = vec![(vec![BinExt::ZERO; n], BinExt::ONE), (vec![BinExt::ONE; n], BinExt::ZERO)];
+    let (hbatch, _) = prove_claim_batch(&table_words, &honest, &mut BinTranscript::new(b"f1-bare-ok")).unwrap();
+    verify_claim_batch(&honest, &hbatch, &mut BinTranscript::new(b"f1-bare-ok")).unwrap();
+
+    let gamma_bare = {
+        let mut probe = BinTranscript::new(b"f1-bare-atk");
+        probe.absorb_words(b"head", &[n as u64, 2]);
+        probe.absorb_ext(b"v", &[BinExt::ONE]);
+        probe.absorb_ext(b"v", &[BinExt::ONE]);
+        probe.challenge_ext()
+    };
+    let forged_claims = false_claims_for_gamma(gamma_bare);
+    let (fbatch, _) = prove_claim_batch(&table_words, &forged_claims, &mut BinTranscript::new(b"f1-bare-atk")).unwrap();
+    assert!(
+        verify_claim_batch(&forged_claims, &fbatch, &mut BinTranscript::new(b"f1-bare-atk")).is_err(),
+        "bare verify_claim_batch must refuse adaptive false-claim point forgery"
+    );
+
+    // 2. Standalone `prove_slab_akita` AND wrapper `SlabAkitaProver::push_claims`.
+    let akita = SlabAkitaParams::for_layout(&layout).unwrap();
+    let mut tp = BinTranscript::new(b"f1-akita-bare");
+    let cstate = commit_slab_akita(&akita, &bits, &mut rng, &mut tp).unwrap();
+    let root = cstate.root().clone();
+    let gamma_akita = {
+        let mut probe = tp.clone();
+        probe.absorb_header(b"open", &akita.descriptor());
+        probe.absorb_header(b"open", &root.to_wire_bytes());
+        probe.absorb_words(b"head", &[n as u64, 2]);
+        probe.absorb_ext(b"v", &[BinExt::ONE]);
+        probe.absorb_ext(b"v", &[BinExt::ONE]);
+        probe.challenge_ext()
+    };
+    let akita_forged = false_claims_for_gamma(gamma_akita);
+    let proof_bare = prove_slab_akita(&akita, &bits, cstate, &akita_forged, &mut tp).unwrap();
+    let mut tv = BinTranscript::new(b"f1-akita-bare");
+    dsig_compress::bind_slab_akita(&akita, &root, &mut tv).unwrap();
+    assert!(
+        verify_slab_akita(&akita, &root, &akita_forged, &proof_bare, &mut tv).is_err(),
+        "standalone verify_slab_akita must refuse adaptive false-claim point forgery"
+    );
+
+    let mut tp_w = BinTranscript::new(b"f1-akita-wrap");
+    let mut sp = SlabAkitaProver::commit(akita.clone(), layout.clone(), table_words.clone(), b"stmt", &mut rng, &mut tp_w).unwrap();
+    let wroot = sp.root().clone();
+    let gamma_wrap = {
+        let mut probe = tp_w.clone();
+        probe.absorb_header(b"open", &akita.descriptor());
+        probe.absorb_header(b"open", &wroot.to_wire_bytes());
+        probe.absorb_count(b"head", 2);
+        probe.absorb_ext(b"v", &[BinExt::ONE]);
+        probe.absorb_ext(b"v", &[BinExt::ONE]);
+        probe.challenge_ext()
+    };
+    let wrap_forged = false_claims_for_gamma(gamma_wrap);
+    sp.push_claims(wrap_forged.clone(), &mut tp_w);
+    let proof_wrap = sp.open(&mut tp_w).unwrap();
+    let mut tv_w = BinTranscript::new(b"f1-akita-wrap");
+    let mut sv = SlabAkitaVerifier::new(akita, layout.clone(), &wroot, b"stmt", &mut tv_w).unwrap();
+    sv.push_claims(wrap_forged, &mut tv_w);
+    assert!(
+        sv.finish(&proof_wrap, &mut tv_w).is_err(),
+        "SlabAkitaVerifier::push_claims must refuse adaptive false-claim point forgery"
+    );
+
+    // 3. Tier-0 client aggregation (`submit_tier0_folded_opening` / `verify_aggregated_labinius71_subset`).
+    let agg_params = AggregatedLaBinius71Params::new(n, 2).unwrap();
+    let mut tc0 = BinTranscript::new(b"f1-tier0-c0");
+    let mut tc1 = BinTranscript::new(b"f1-tier0-c1");
+    let c0 = commit_tier0_for_aggregation(&agg_params, &bits, &mut tc0).unwrap();
+    let c1 = commit_tier0_for_aggregation(&agg_params, &bits, &mut tc1).unwrap();
+    let (r0, r1) = (c0.root().clone(), c1.root().clone());
+    let gamma_tier0 = {
+        let mut probe = tc0.clone();
+        probe.absorb_header(b"open", &agg_params.descriptor());
+        probe.absorb_header(b"open", &r0.to_wire_bytes());
+        probe.absorb_words(b"head", &[n as u64, 2]);
+        probe.absorb_ext(b"v", &[BinExt::ONE]);
+        probe.absorb_ext(b"v", &[BinExt::ONE]);
+        probe.challenge_ext()
+    };
+    let tier0_forged = false_claims_for_gamma(gamma_tier0);
+    let sub0_forged = submit_tier0_folded_opening(&agg_params, &bits, c0, &tier0_forged, &mut tc0).unwrap();
+    let sub1_honest = submit_tier0_folded_opening(&agg_params, &bits, c1, &honest, &mut tc1).unwrap();
+
+    let mut agg_trs = {
+        let mut t0 = BinTranscript::new(b"f1-tier0-c0");
+        let mut t1 = BinTranscript::new(b"f1-tier0-c1");
+        bind_tier0_for_aggregation(&agg_params, &r0, &mut t0).unwrap();
+        bind_tier0_for_aggregation(&agg_params, &r1, &mut t1).unwrap();
+        [t0, t1]
+    };
+    assert!(
+        aggregate_labinius71_into_single_outer_lab(
+            &agg_params,
+            vec![sub0_forged, sub1_honest],
+            &[tier0_forged.as_slice(), honest.as_slice()],
+            &mut agg_trs,
+            &mut Transcript::new(b"f1-tier0-agg"),
+        )
+        .is_err(),
+        "Tier-0 aggregator/verifier must refuse adaptive false-claim point forgery"
+    );
+
+    // Positive control: honest claims aggregate and verify cleanly.
+    let mut tc0_ok = BinTranscript::new(b"f1-tier0-c0-ok");
+    let mut tc1_ok = BinTranscript::new(b"f1-tier0-c1-ok");
+    let c0_ok = commit_tier0_for_aggregation(&agg_params, &bits, &mut tc0_ok).unwrap();
+    let c1_ok = commit_tier0_for_aggregation(&agg_params, &bits, &mut tc1_ok).unwrap();
+    let (r0_ok, r1_ok) = (c0_ok.root().clone(), c1_ok.root().clone());
+    let s0_ok = submit_tier0_folded_opening(&agg_params, &bits, c0_ok, &honest, &mut tc0_ok).unwrap();
+    let s1_ok = submit_tier0_folded_opening(&agg_params, &bits, c1_ok, &honest, &mut tc1_ok).unwrap();
+    let make_ok_trs = || {
+        let mut t0 = BinTranscript::new(b"f1-tier0-c0-ok");
+        let mut t1 = BinTranscript::new(b"f1-tier0-c1-ok");
+        bind_tier0_for_aggregation(&agg_params, &r0_ok, &mut t0).unwrap();
+        bind_tier0_for_aggregation(&agg_params, &r1_ok, &mut t1).unwrap();
+        [t0, t1]
+    };
+    let mut trs_a = make_ok_trs();
+    let agg_ok = aggregate_labinius71_into_single_outer_lab(
+        &agg_params,
+        vec![s0_ok, s1_ok],
+        &[honest.as_slice(), honest.as_slice()],
+        &mut trs_a,
+        &mut Transcript::new(b"f1-tier0-agg-ok"),
+    )
+    .unwrap();
+    let mut trs_v = make_ok_trs();
+    verify_aggregated_labinius71_subset(
+        &agg_params,
+        &[r0_ok, r1_ok],
+        &[honest.as_slice(), honest.as_slice()],
+        &agg_ok,
+        &mut trs_v,
+        &mut Transcript::new(b"f1-tier0-agg-ok"),
+    )
+    .unwrap();
+}

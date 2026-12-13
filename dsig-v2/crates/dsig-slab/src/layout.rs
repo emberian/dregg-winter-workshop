@@ -489,6 +489,46 @@ impl Layout {
         s.offset / 64..(s.offset + (1 << s.vars)) / 64
     }
 
+    /// Canonical word encoding of the layout, absorbed in the proof's header (`wire.md` §2.3):
+    /// `[bit_vars, segments.len()]`, per segment `[name_len, name_words.., vars, offset]`, then
+    /// `is_tiled` (`0` or `1`), and when tiled per segment its parts (`u64::MAX, parts.len()` when
+    /// `parts.len() > 1`) and per part `[axes.len(), (vars, live, pad_tag)..]`.
+    pub fn descriptor_words(&self) -> Vec<u64> {
+        let mut out = vec![self.bit_vars as u64, self.segments.len() as u64];
+        for s in &self.segments {
+            out.push(s.name.len() as u64);
+            for chunk in s.name.as_bytes().chunks(8) {
+                let mut w = [0u8; 8];
+                w[..chunk.len()].copy_from_slice(chunk);
+                out.push(u64::from_le_bytes(w));
+            }
+            out.push(s.vars as u64);
+            out.push(s.offset as u64);
+        }
+        out.push(u64::from(self.is_tiled()));
+        if self.is_tiled() {
+            for parts in &self.parts {
+                if parts.len() > 1 {
+                    out.push(u64::MAX);
+                    out.push(parts.len() as u64);
+                }
+                for axes in parts {
+                    out.push(axes.len() as u64);
+                    for a in axes {
+                        out.push(a.vars as u64);
+                        out.push(a.live as u64);
+                        out.push(match a.pad {
+                            Pad::Zero => 0,
+                            Pad::Repeat => 1,
+                            Pad::Only => 2,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Canonical bytes, absorbed with the commitment. A tiled layout appends every segment's axes
     /// (for a segment of several parts: an all-ones count, the number of parts, each part's axes).
     pub fn descriptor(&self) -> Vec<u8> {
@@ -742,6 +782,7 @@ mod tests {
         let w = Layout::tiled(&[("a", &[Axis::whole(1)]), ("b", &[Axis::whole(6)]), ("c", &[]), ("d", &[Axis::whole(6)])]).unwrap();
         assert_eq!(w, l);
         assert_eq!(w.descriptor(), l.descriptor());
+        assert_eq!(w.descriptor_words(), l.descriptor_words());
     }
 
     #[test]
@@ -1026,10 +1067,19 @@ mod tests {
         let plain = Layout::tiled(&[("region", &axes)]).unwrap();
         assert_eq!(one, plain);
         assert_eq!(one.descriptor(), plain.descriptor());
+        assert_eq!(one.descriptor_words(), plain.descriptor_words());
         // A second part is bound: the descriptor differs from the body's alone.
         let body = Layout::tiled(&[("region", &[Axis::zero(7, 37), lanes])]).unwrap();
         let both = with_body(37).unwrap();
         assert_eq!((body.bit_vars(), body.segment(SegId(0))), (both.bit_vars(), both.segment(SegId(0))));
         assert_ne!(body.descriptor(), both.descriptor());
+        assert_ne!(body.descriptor_words(), both.descriptor_words());
+        // `Pad::Zero`, `Pad::Repeat`, and `Pad::Only` produce pairwise distinct descriptor words.
+        let pz = Layout::tiled(&[("s", &[Axis::zero(3, 5)])]).unwrap();
+        let pr = Layout::tiled(&[("s", &[Axis::repeat(3, 5)])]).unwrap();
+        let po = Layout::tiled(&[("s", &[Axis::only(3, 5)])]).unwrap();
+        assert_ne!(pz.descriptor_words(), pr.descriptor_words());
+        assert_ne!(pz.descriptor_words(), po.descriptor_words());
+        assert_ne!(pr.descriptor_words(), po.descriptor_words());
     }
 }

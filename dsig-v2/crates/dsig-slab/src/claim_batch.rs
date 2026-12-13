@@ -208,11 +208,48 @@ impl ClaimBatchProof {
     }
 }
 
-/// Absorb the claims and draw the batching coefficients `gamma^0, gamma^1, ...`.
+/// Evidence that every external claim point reaching an inside-proof claim batch was absorbed into
+/// the Fiat–Shamir transcript on entry (`push_claims`), while coprocessor claims have points
+/// derived by the verifier from earlier transcript challenges (`wire.md` §2.3, §9.5).
+///
+/// Mirrors [`dsig_binfield::pcs::BoundStatement`]: standalone/bare callers of [`prove_claim_batch`]
+/// and [`verify_claim_batch`] have no [`BoundClaims`] and therefore absorb `(num_vars, count, points, values)`.
+pub struct BoundClaims(());
+
+impl BoundClaims {
+    /// Start an inside-proof claim accumulator before any external claims have entered.
+    pub fn empty() -> Self {
+        Self(())
+    }
+
+    /// Absorb an externally supplied batch of claims `(count, each point, each value)` into `t`
+    /// where they enter (`push_claims`).
+    pub fn bind_external(&mut self, claims: &[BinClaim], t: &mut BinTranscript) {
+        t.absorb_count(LABEL_HEAD, claims.len());
+        for (z, v) in claims {
+            t.absorb_ext(LABEL_POINT, z);
+            t.absorb_ext(LABEL_VALUE, &[*v]);
+        }
+    }
+}
+
+/// Absorb the claims (bare: `num_vars`, count, points and values) and draw `gamma^0, gamma^1, ...`.
 fn bind_claims(t: &mut BinTranscript, num_vars: usize, claims: &[BinClaim]) -> Vec<BinExt> {
     t.absorb_words(LABEL_HEAD, &[num_vars as u64, claims.len() as u64]);
     for (z, v) in claims {
         t.absorb_ext(LABEL_POINT, z);
+        t.absorb_ext(LABEL_VALUE, &[*v]);
+    }
+    let gamma = t.challenge_ext();
+    core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma)).take(claims.len()).collect()
+}
+
+/// Absorb an inside-proof claim batch's count and values (points were either derived from earlier
+/// transcript challenges by a coprocessor or absorbed on entry by [`BoundClaims::bind_external`])
+/// and draw `gamma^0, gamma^1, ...`.
+fn bind_claims_bound(_bound: &BoundClaims, t: &mut BinTranscript, claims: &[BinClaim]) -> Vec<BinExt> {
+    t.absorb_count(LABEL_HEAD, claims.len());
+    for (_, v) in claims {
         t.absorb_ext(LABEL_VALUE, &[*v]);
     }
     let gamma = t.challenge_ext();
@@ -398,7 +435,47 @@ pub fn prove_claim_batch_in<V: ClaimView + ?Sized>(
         return Err(ClaimBatchError::Shape);
     }
     let gammas = bind_claims(t, n, claims);
-    let terms = expand(view, claims, &gammas)?;
+    prove_claim_batch_with_gammas(view, words, claims, &gammas, t)
+}
+
+/// Inside-proof [`prove_claim_batch`]: absorbs only the claim count and values (requiring
+/// [`BoundClaims`] as evidence that any external points were bound on entry).
+pub fn prove_claim_batch_bound(
+    bound: &BoundClaims,
+    words: &[u64],
+    claims: &[BinClaim],
+    t: &mut BinTranscript,
+) -> Result<(ClaimBatchProof, Vec<BinExt>), ClaimBatchError> {
+    prove_claim_batch_bound_in(bound, &Identity(shape(claims)?), words, claims, t)
+}
+
+/// Inside-proof [`prove_claim_batch_in`]: absorbs only the claim count and values (requiring
+/// [`BoundClaims`] as evidence that any external points were bound on entry).
+pub fn prove_claim_batch_bound_in<V: ClaimView + ?Sized>(
+    bound: &BoundClaims,
+    view: &V,
+    words: &[u64],
+    claims: &[BinClaim],
+    t: &mut BinTranscript,
+) -> Result<(ClaimBatchProof, Vec<BinExt>), ClaimBatchError> {
+    let n = shape(claims)?;
+    let nc = view.committed_vars();
+    if n != view.claim_vars() || nc <= LANE_VARS || words.len() != 1usize << (nc - LANE_VARS) {
+        return Err(ClaimBatchError::Shape);
+    }
+    let gammas = bind_claims_bound(bound, t, claims);
+    prove_claim_batch_with_gammas(view, words, claims, &gammas, t)
+}
+
+fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
+    view: &V,
+    words: &[u64],
+    claims: &[BinClaim],
+    gammas: &[BinExt],
+    t: &mut BinTranscript,
+) -> Result<(ClaimBatchProof, Vec<BinExt>), ClaimBatchError> {
+    let nc = view.committed_vars();
+    let terms = expand(view, claims, gammas)?;
     let mut rounds = Vec::with_capacity(nc);
     let mut point = Vec::with_capacity(nc);
 
@@ -505,8 +582,48 @@ pub fn verify_claim_batch_in<V: ClaimView + ?Sized>(
         return Err(ClaimBatchError::Shape);
     }
     let gammas = bind_claims(t, n, claims);
-    let terms = expand(view, claims, &gammas)?;
-    let mut claim = claims.iter().zip(&gammas).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
+    verify_claim_batch_with_gammas(view, claims, &gammas, proof, t)
+}
+
+/// Inside-proof [`verify_claim_batch`]: absorbs only the claim count and values (requiring
+/// [`BoundClaims`] as evidence that any external points were bound on entry).
+pub fn verify_claim_batch_bound(
+    bound: &BoundClaims,
+    claims: &[BinClaim],
+    proof: &ClaimBatchProof,
+    t: &mut BinTranscript,
+) -> Result<BinClaim, ClaimBatchError> {
+    verify_claim_batch_bound_in(bound, &Identity(shape(claims)?), claims, proof, t)
+}
+
+/// Inside-proof [`verify_claim_batch_in`]: absorbs only the claim count and values (requiring
+/// [`BoundClaims`] as evidence that any external points were bound on entry).
+pub fn verify_claim_batch_bound_in<V: ClaimView + ?Sized>(
+    bound: &BoundClaims,
+    view: &V,
+    claims: &[BinClaim],
+    proof: &ClaimBatchProof,
+    t: &mut BinTranscript,
+) -> Result<BinClaim, ClaimBatchError> {
+    let n = shape(claims)?;
+    let nc = view.committed_vars();
+    if n != view.claim_vars() || nc <= LANE_VARS || proof.rounds.len() != nc {
+        return Err(ClaimBatchError::Shape);
+    }
+    let gammas = bind_claims_bound(bound, t, claims);
+    verify_claim_batch_with_gammas(view, claims, &gammas, proof, t)
+}
+
+fn verify_claim_batch_with_gammas<V: ClaimView + ?Sized>(
+    view: &V,
+    claims: &[BinClaim],
+    gammas: &[BinExt],
+    proof: &ClaimBatchProof,
+    t: &mut BinTranscript,
+) -> Result<BinClaim, ClaimBatchError> {
+    let nc = view.committed_vars();
+    let terms = expand(view, claims, gammas)?;
+    let mut claim = claims.iter().zip(gammas).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
     let mut point = Vec::with_capacity(nc);
     for msg in &proof.rounds {
         let r = send(t, *msg);

@@ -140,7 +140,7 @@ fn absorb_seam_commitments(
                 return Err(SeamError::Shape);
             }
             t.absorb_small(C_BIN_LABEL, &[1]);
-            t.absorb_header(C_BIN_LABEL, &bp.descriptor());
+            t.absorb_words(C_BIN_LABEL, &bp.descriptor_words());
             t.absorb_digest(C_BIN_LABEL, &cb.root);
         }
         None => t.absorb_small(C_BIN_LABEL, &[0]),

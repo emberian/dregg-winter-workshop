@@ -264,12 +264,12 @@ pub struct ZkProverState {
     tree: BinMerkleTree,
 }
 
-fn leaf_digest(f1: &[BinExt], f2: &[BinExt], salt: BinExt) -> BinDigest {
+fn leaf_digest(index: u64, f1: &[BinExt], f2: &[BinExt], salt: BinExt) -> BinDigest {
     let mut leaf = Vec::with_capacity(2 * f1.len() + 1);
     leaf.extend_from_slice(f1);
     leaf.extend_from_slice(f2);
     leaf.push(salt);
-    hash_leaf_ext(&leaf)
+    hash_leaf_ext(0, index, &leaf)
 }
 
 /// Commit `message` (`2^vars` values) with pads, mask and salts from `sample`.
@@ -290,9 +290,12 @@ pub fn commit(params: &ZkPcsParams, message: &[BinExt], mut sample: impl FnMut()
     let (f1, f2) = (affine_ntt(&p1, params.d0(), &dom, 0), affine_ntt(&p2, params.d0(), &dom, 0));
     let w = 1usize << params.fold_schedule[0];
     let salts: Vec<BinExt> = (0..f1.len() / w).map(|_| sample()).collect();
-    let tree = BinMerkleTree::new(bin_hash_leaves(salts.len(), |j| {
-        leaf_digest(&f1[j * w..(j + 1) * w], &f2[j * w..(j + 1) * w], salts[j])
-    }));
+    let tree = BinMerkleTree::new(
+        0,
+        bin_hash_leaves(0, salts.len(), |_, j| {
+            leaf_digest(j as u64, &f1[j * w..(j + 1) * w], &f2[j * w..(j + 1) * w], salts[j])
+        }),
+    );
     let commitment = ZkCommitment { root: tree.root() };
     (commitment.clone(), ZkProverState { params: params.clone(), commitment, p1, p2, f1, f2, salts, tree })
 }
@@ -645,7 +648,8 @@ pub fn open_structured(state: ZkProverState, queries: &[Query], t: &mut BinTrans
         }
         if stage + 1 < params.fold_schedule.len() {
             let w = 1usize << params.fold_schedule[stage + 1];
-            let tree_inner = BinMerkleTree::new(hash_leaves_ext_batch(&code, w));
+            let tree_id = (stage + 1) as u64;
+            let tree_inner = BinMerkleTree::new(tree_id, hash_leaves_ext_batch(tree_id, &code, w));
             t.absorb_digest(b"zkpcs/inner-root", &tree_inner.root());
             inner_roots.push(tree_inner.root());
             inner_codes.push((code.clone(), tree_inner, params.fold_schedule[stage + 1]));
@@ -765,12 +769,12 @@ pub fn verify_structured(params: &ZkPcsParams, commitment: &ZkCommitment, querie
     let mut targets = Vec::with_capacity(queries_idx.len());
     for (i, &q) in queries_idx.iter().enumerate() {
         let (a, b) = (&op.fibers1[i * w0..(i + 1) * w0], &op.fibers2[i * w0..(i + 1) * w0]);
-        leaves.push((q, leaf_digest(a, b, op.salts[i])));
+        leaves.push((q, leaf_digest(q as u64, a, b, op.salts[i])));
         let g: Vec<BinExt> = a.iter().zip(b).map(|(&x, &y)| (alpha * x) ^ y).collect();
         targets.push((q, fold_fiber(g, q, 0, &challenges, &dom)));
     }
     let height = params.d0() - params.fold_schedule[0];
-    if bin_root_from_opening(height, &leaves, &op.siblings) != Some(commitment.root) {
+    if bin_root_from_opening(0, height, &leaves, &op.siblings) != Some(commitment.root) {
         return Err(BinPcsError::Merkle { tree: 0 });
     }
     let mut step0 = params.fold_schedule[0];
@@ -792,10 +796,10 @@ pub fn verify_structured(params: &ZkPcsParams, commitment: &ZkCommitment, querie
                     return Err(BinPcsError::FoldConsistency { tree: stage + 1 });
                 }
             }
-            leaves.push((q, hash_leaf_ext(fiber)));
+            leaves.push((q, hash_leaf_ext((stage + 1) as u64, q as u64, fiber)));
             new_targets.push((q, fold_fiber(fiber.to_vec(), q, step0, &challenges, &dom)));
         }
-        if bin_root_from_opening(d_cur - k, &leaves, &inner.siblings) != Some(proof.inner_roots[stage]) {
+        if bin_root_from_opening((stage + 1) as u64, d_cur - k, &leaves, &inner.siblings) != Some(proof.inner_roots[stage]) {
             return Err(BinPcsError::Merkle { tree: stage + 1 });
         }
         targets = new_targets;

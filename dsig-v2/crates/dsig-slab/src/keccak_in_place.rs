@@ -385,7 +385,7 @@ mod tests {
         let anchor = (vec![BinExt::ZERO; layout.bit_vars()], BinExt::from_bit(words[0] & 1 == 1));
         let mut t = BinTranscript::new(b"in-place");
         let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
-        sp.push_claims([anchor.clone()]).unwrap();
+        sp.push_claims([anchor.clone()], &mut t).unwrap();
         let mut rng = XofRng::from_seed([3; 32]);
         // `check = false` is the mutation: the coprocessor is run by neither side.
         let proof = if check { Some(sp.run(&co, &mut rng, &mut t).map_err(|e| format!("{e:?}"))?) } else { None };
@@ -393,7 +393,7 @@ mod tests {
         let proof = proof.map(|p| KeccakInPlaceProof::from_bytes(&p.to_bytes()).unwrap());
         let mut t = BinTranscript::new(b"in-place");
         let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).map_err(|e| format!("{e:?}"))?;
-        sv.push_claims([anchor]).unwrap();
+        sv.push_claims([anchor], &mut t).unwrap();
         if let Some(p) = &proof {
             sv.run(&co, p, &mut t).map_err(|e| format!("{e:?}"))?;
         }

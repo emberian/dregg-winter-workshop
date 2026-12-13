@@ -144,7 +144,7 @@ pub fn eval_additive_fft_layers(
 ) -> Vec<Vec<BinExt>> {
     assert_eq!(final_coeffs.len(), 1usize << final_vars);
     let d_final = final_vars + log_inv_rate;
-    let subs = Subspaces::new(d0, total_folds + final_vars);
+    let subs = Subspaces::coset(d0, total_folds + final_vars);
     let rep = 1usize << log_inv_rate;
     let mut cur = vec![BinExt::ZERO; 1 << d_final];
     for blk in 0..(1usize << final_vars) {
@@ -347,7 +347,7 @@ impl CoProver for AdditiveFftCo {
         t.absorb_ext(LABEL_FFT_CW_BIT_VAL, &[cw_bit_val]);
 
         // GKR layers `s = 0 .. final_vars`: reduce `T_s~(r_s)` to `T_{s+1}~(r_{s+1})`.
-        let subs = Subspaces::new(self.d0, self.total_folds + self.final_vars);
+        let subs = Subspaces::coset(self.d0, self.total_folds + self.final_vars);
         let x2 = BinExt::domain_node(2);
         let x3 = BinExt::domain_node(3);
 
@@ -489,7 +489,7 @@ impl CoVerifier for AdditiveFftCo {
             return Err(AdditiveFftError::CwBitFinal);
         }
 
-        let subs = Subspaces::new(self.d0, self.total_folds + self.final_vars);
+        let subs = Subspaces::coset(self.d0, self.total_folds + self.final_vars);
         let mut r_cur = r0.clone();
         let mut v_cur = proof.cw_val;
         for (s, lp) in proof.layers.iter().enumerate() {
@@ -757,7 +757,7 @@ impl Radix4FftGkrSpec {
         });
         t.absorb_ext(LABEL_R4FFT_CW_VAL, &[cw_val]);
 
-        let subs = Subspaces::new(self.d0, self.total_folds + self.final_vars);
+        let subs = Subspaces::coset(self.d0, self.total_folds + self.final_vars);
         let eval_nodes = [BinExt::domain_node(2), BinExt::domain_node(3), BinExt::domain_node(4)];
 
         let mut r_cur = r0.clone();
@@ -888,7 +888,7 @@ impl Radix4FftGkrSpec {
         let r0 = t.challenge_exts(d_final);
         t.absorb_ext(LABEL_R4FFT_CW_VAL, &[proof.cw_val]);
 
-        let subs = Subspaces::new(self.d0, self.total_folds + self.final_vars);
+        let subs = Subspaces::coset(self.d0, self.total_folds + self.final_vars);
         let mut r_cur = r0.clone();
         let mut v_cur = proof.cw_val;
 

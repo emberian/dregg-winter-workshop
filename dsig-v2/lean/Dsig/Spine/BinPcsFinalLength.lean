@@ -60,7 +60,7 @@ theorem forall_mem_map_range {n : Nat} {f : Nat → E} (hf : ∀ u, f u = zero) 
   obtain ⟨u, _, rfl⟩ := Array.mem_map.mp hx
   exact hf u
 
-theorem foldFiberGo_zero (tws : Array (List GF2_64)) (fc : Array (E × E)) (q k step : Nat) :
+theorem foldFiberGo_zero (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat) :
     ∀ (n loc : Nat) (cur : Array E), (∀ i, cur.getD i zero = zero) →
       ∀ i, (foldFiberGo tws fc q k step n loc cur).getD i zero = zero
   | 0, _, _, h => h
@@ -70,14 +70,14 @@ theorem foldFiberGo_zero (tws : Array (List GF2_64)) (fc : Array (E × E)) (q k 
     intro u
     rw [h, h, foldPair_zero]
 
-theorem foldFiber_zero (tws : Array (List GF2_64)) (fc : Array (E × E)) (q k step : Nat)
+theorem foldFiber_zero (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat)
     (fiber : List E) (hf : ∀ x ∈ fiber, x = zero) : foldFiber tws fc q k step fiber = zero := by
   unfold foldFiber
   refine foldFiberGo_zero tws fc q k step k 0 _ ?_ 0
   intro i
   exact getD_of_forall (fun x hx => hf x (List.mem_toArray.mp hx)) i
 
-theorem fcLayer_zero (tws : Array (List GF2_64)) (step half : Nat) (cur : Array E)
+theorem fcLayer_zero (tws : Subspaces) (step half : Nat) (cur : Array E)
     (h : ∀ i, cur.getD i zero = zero) : ∀ i, (fcLayer tws step half cur).getD i zero = zero := by
   refine getD_of_forall (forall_mem_map_range fun u => ?_)
   dsimp only
@@ -86,7 +86,7 @@ theorem fcLayer_zero (tws : Array (List GF2_64)) (step half : Nat) (cur : Array 
   · rfl
   · rw [add_zero]
 
-theorem foldl_fcLayer_zero (tws : Array (List GF2_64)) (step : Nat) (dF : Nat) :
+theorem foldl_fcLayer_zero (tws : Subspaces) (step : Nat) (dF : Nat) :
     ∀ (ss : List Nat) (cur : Array E), (∀ i, cur.getD i zero = zero) →
       ∀ i, (ss.foldl (fun cur s => fcLayer tws (step + s) (2 ^ (dF - s - 1)) cur) cur).getD i zero = zero
   | [], _, h => h
@@ -94,7 +94,7 @@ theorem foldl_fcLayer_zero (tws : Array (List GF2_64)) (step : Nat) (dF : Nat) :
 
 /-- A final polynomial whose coefficients are all zero encodes to the zero word, whatever its
 length: `finalCodeword` reads a missing coefficient as zero. -/
-theorem finalCodeword_zero (r : Row) (tws : Array (List GF2_64)) (fc : List E)
+theorem finalCodeword_zero (r : Row) (tws : Subspaces) (fc : List E)
     (hfc : ∀ x ∈ fc, x = zero) (i : Nat) : (finalCodeword r tws fc).getD i zero = zero := by
   unfold finalCodeword
   refine foldl_fcLayer_zero tws (totalFolds r) (r.finalVars + r.logInvRate) _ _ ?_ i
@@ -111,25 +111,25 @@ theorem row13_mem : row13 ∈ shippedRows := List.mem_cons_self
 
 /-- Every one of the `128` stage-`0` fibers opened, each two zero symbols, no siblings. -/
 def zeroPf : Proof :=
-  ⟨[], [], [], [], [], [⟨List.replicate 256 zero, [], []⟩], 0⟩
+  ⟨[], [], [], [], [], [⟨List.replicate 256 zero, [], []⟩], 0, []⟩
 
-/-- The leaves of the all-zero stage-`0` tree, each the hash of two zero symbols. -/
-def zeroLeaves : List (Nat × Bytes) := (List.range 128).map fun i => (i, hashLeafGf [zero, zero])
+/-- The leaves of the all-zero stage-`0` tree, each the addressed hash of two zero symbols. -/
+def zeroLeaves : List (Nat × Bytes) := (List.range 128).map fun i => (i, hashLeafGf 0 i [zero, zero])
 
 /-- The root of the all-zero stage-`0` tree of height `7`. -/
-def zeroRoot : Bytes := (rootFromOpening 7 zeroLeaves []).getD []
+def zeroRoot : Bytes := (rootFromOpening 0 7 zeroLeaves []).getD []
 
-/-- The full frontier climbs to a root whatever the leaf digest is: the climb pairs siblings by
+/-- The full frontier climbs to a root whatever the leaf digests are: the climb pairs siblings by
 index only. -/
-theorem rootFromOpening_full (d : Bytes) :
-    (rootFromOpening 7 ((List.range 128).map fun i => (i, d)) []).isSome = true := by
+theorem rootFromOpening_full (f : Nat → Bytes) :
+    (rootFromOpening 0 7 ((List.range 128).map fun i => (i, f i)) []).isSome = true := by
   simp [rootFromOpening, climbAll, climb, increasing, List.range_succ]
 
-theorem rootFromOpening_zero : rootFromOpening 7 zeroLeaves [] = some zeroRoot := by
-  have h := rootFromOpening_full (hashLeafGf [zero, zero])
+theorem rootFromOpening_zero : rootFromOpening 0 7 zeroLeaves [] = some zeroRoot := by
+  have h := rootFromOpening_full (fun i => hashLeafGf 0 i [zero, zero])
   unfold zeroRoot zeroLeaves
   revert h
-  cases rootFromOpening 7 ((List.range 128).map fun i => (i, hashLeafGf [zero, zero])) [] with
+  cases rootFromOpening 0 7 ((List.range 128).map fun i => (i, hashLeafGf 0 i [zero, zero])) [] with
   | none => intro h; exact absurd h (by decide)
   | some v => intro _; rfl
 
@@ -157,11 +157,11 @@ set_option maxRecDepth 20000 in
 theorem queryPhase_zero (rFold : List (E × E)) (hr : rFold.length = 1) (fin : List E)
     (hfin : ∀ x ∈ fin, x = zero) :
     queryPhase row13 zeroRoot zeroPf rFold fin (List.range 128) = .ok () := by
-  have hleaves : (List.range 128).zip ((List.replicate 128 [(zero : GF2_64), zero]).map hashLeafGf) =
-      zeroLeaves := by
-    have h := zip_replicate (hashLeafGf [zero, zero]) (List.range 128)
+  have hleaves : (((List.range 128).zip (List.replicate 128 [(zero : GF2_64), zero])).map
+      fun (q, f) => (q, hashLeafGf 0 q f)) = zeroLeaves := by
+    have h := zip_replicate [(zero : GF2_64), zero] (List.range 128)
     rw [List.length_range] at h
-    rw [List.map_replicate, h]; rfl
+    rw [h, List.map_map]; rfl
   unfold queryPhase
   dsimp only
   rw [dedup_range]
