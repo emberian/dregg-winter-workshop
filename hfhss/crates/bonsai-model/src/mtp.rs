@@ -10,14 +10,17 @@
 //!    `AttnV`, `AttnO`, `MlpGate`, `MlpUp`, `MlpDown` through [`ProjectionBackend`]).
 //! 4. Apply `shared_head_norm` and the shared `lm_head` ([`ProjKind::LmHead`]) to produce draft logits / argmax.
 
-use crate::argmax::{argmax_index, CmpTables};
+use crate::argmax::CmpTables;
 use crate::attn_rns::{run_attn_mixer_with_backend, AttnLayer, KvCache2};
 use crate::backend::{ClearProjectionBackend, LocalClearMatmul, LocalShareMatmul, ProjectionBackend};
 use crate::config::{BonsaiConfig, MtpConfig, ProjDescriptor, ProjKind};
 use crate::layer::{RsqrtSite, FN, FQ, FX};
-use crate::layer_rns::{mlp_with_backend_eps, rmsnorm_r_eps, tv, MlpR, NormSite, ProjR};
-use crate::model::{rmsnorm, silu, PackedTernary, Proj};
+use crate::layer_rns::{mlp_with_backend_eps, rmsnorm_r_eps, MlpR, NormSite, ProjR};
+use crate::model::{PackedTernary, Proj};
 use crate::model_rns::HeadR;
+use crate::trunk::{
+    clear_proj_desc, head_rmsnorm_lm_argmax_with_backend, rmsnorm_eps, swiglu_mlp_clear_cfg,
+};
 use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
 use dark_3pc_core::mpc::Party;
 
@@ -38,7 +41,7 @@ pub struct MtpLayer<P = PackedTernary> {
 
 /// Cleartext MTP forward step (routing `eh_proj`, `mlp_gate`, `mlp_up`, `mlp_down`, `lm_head` through `backend`):
 /// returns `(mtp_hidden, logits_last)`.
-pub fn run_mtp_clear<P: Proj, B: ClearProjectionBackend>(
+pub fn run_mtp_clear<P: Proj, B: ClearProjectionBackend + ?Sized>(
     mtp: &MtpLayer<P>,
     lm_head: &P,
     embed_next: &[f32],
@@ -48,67 +51,49 @@ pub fn run_mtp_clear<P: Proj, B: ClearProjectionBackend>(
 ) -> (Vec<f32>, Vec<f32>) {
     let d = mtp.cfg.hidden_size;
     let hb = mtp.mtp_cfg.hadamard_block;
+    let eps = mtp.cfg.rms_norm_eps;
     assert_eq!(embed_next.len(), t * d);
     assert_eq!(hidden_prev.len(), t * d);
 
-    let en = rmsnorm(embed_next, &mtp.enorm, d);
-    let hn = rmsnorm(hidden_prev, &mtp.hnorm, d);
+    let en = rmsnorm_eps(embed_next, &mtp.enorm, d, eps);
+    let hn = rmsnorm_eps(hidden_prev, &mtp.hnorm, d, eps);
     let mut eh_in = Vec::with_capacity(t * 2 * d);
     for r in 0..t {
         eh_in.extend_from_slice(&en[r * d..(r + 1) * d]);
         eh_in.extend_from_slice(&hn[r * d..(r + 1) * d]);
     }
-    let eh_desc = ProjDescriptor {
-        layer: mtp.mtp_cfg.layer_index,
-        kind: ProjKind::MtpEh,
-        in_dim: 2 * d,
-        out_dim: d,
-        hadamard_block: hb,
-        in_frac: FN,
-        out_frac: FX,
-        out_vb: 47,
-        out_shift: 0,
-    };
-    let fused = backend.project_clear(eh_desc, &mtp.eh_proj, &eh_in, t);
+    let eh_desc = clear_proj_desc(mtp.mtp_cfg.layer_index, ProjKind::MtpEh, 2 * d, d, hb);
+    let fused = backend.project_clear_rotated(eh_desc, &mtp.eh_proj, &eh_in, t);
 
-    // Full attention mixer on `blk.64`
+    // Full attention mixer on MTP block
     let attn_out = crate::attn_rns::attn_reference(&mtp.attn, &fused, t);
     let h1: Vec<f32> = attn_out.h1.iter().map(|&v| v as f32).collect();
 
-    // SwiGLU MLP on `blk.64`
-    let xn2 = rmsnorm(&h1, &mtp.mlp_ln_post, d);
-    let f_desc = |kind: ProjKind, in_dim: usize, out_dim: usize| ProjDescriptor {
-        layer: mtp.mtp_cfg.layer_index,
-        kind,
-        in_dim,
-        out_dim,
-        hadamard_block: hb,
-        in_frac: FN,
-        out_frac: FX,
-        out_vb: 47,
-        out_shift: 0,
-    };
-    let gt = backend.project_clear(f_desc(ProjKind::MlpGate, d, mtp.cfg.intermediate_size), &mtp.mlp_gate, &xn2, t);
-    let up = backend.project_clear(f_desc(ProjKind::MlpUp, d, mtp.cfg.intermediate_size), &mtp.mlp_up, &xn2, t);
-    let act: Vec<f32> = gt.iter().zip(&up).map(|(&g, &u)| (silu(g as f64) * u as f64) as f32).collect();
-    let dn = backend.project_clear(f_desc(ProjKind::MlpDown, mtp.cfg.intermediate_size, d), &mtp.mlp_down, &act, t);
-    let hidden: Vec<f32> = h1.iter().zip(&dn).map(|(&a, &b)| a + b).collect();
+    // SwiGLU MLP on MTP block (canonical trunk helper)
+    let hidden = swiglu_mlp_clear_cfg(
+        mtp.mtp_cfg.layer_index,
+        &mtp.cfg,
+        &mtp.mlp_ln_post,
+        &mtp.mlp_gate,
+        &mtp.mlp_up,
+        &mtp.mlp_down,
+        &h1,
+        t,
+        backend,
+        &mut None,
+    );
 
     // Final shared head norm + LM head on last token
     let last = &hidden[(t - 1) * d..t * d];
-    let last_norm = rmsnorm(last, &mtp.shared_head_norm, d);
-    let lm_desc = ProjDescriptor {
-        layer: usize::MAX,
-        kind: ProjKind::LmHead,
-        in_dim: d,
-        out_dim: mtp.cfg.vocab_size,
-        hadamard_block: mtp.cfg.hadamard_block,
-        in_frac: FN,
-        out_frac: FX,
-        out_vb: 47,
-        out_shift: 0,
-    };
-    let logits = backend.project_clear(lm_desc, lm_head, &last_norm, 1);
+    let last_norm = rmsnorm_eps(last, &mtp.shared_head_norm, d, eps);
+    let lm_desc = clear_proj_desc(
+        usize::MAX,
+        ProjKind::LmHead,
+        d,
+        lm_head.rows(),
+        mtp.cfg.hadamard_block,
+    );
+    let logits = backend.project_clear_rotated(lm_desc, lm_head, &last_norm, 1);
     (hidden, logits)
 }
 
@@ -197,26 +182,23 @@ pub fn run_mtp_with_backend<B: ProjectionBackend<ZmExt2> + ?Sized>(
     let hidden = mlp_with_backend_eps(p, &mtp.mlp, &h1, t, eps, false, backend);
 
     // 4. Shared head norm + LM head (`ProjKind::LmHead`) + greedy argmax on the last position.
-    p.stage("mtp_head");
     let last = hidden.range((t - 1) * d..t * d);
-    let xn = rmsnorm_r_eps(p, &mtp.rs_head, &mtp.site_head, &last, &mtp.shared_head_norm, eps); // 2^FN
-    let frot_head = mtp.cfg.hadamard_frot();
-    let f_lm_raw = FN + frot_head + FQ;
-    let lm_desc = ProjDescriptor {
-        layer: usize::MAX,
-        kind: ProjKind::LmHead,
-        in_dim: d,
-        out_dim: head.lm.n,
-        hadamard_block: mtp.cfg.hadamard_block,
-        in_frac: FN,
-        out_frac: f_lm_raw,
-        out_vb: head.logit_vb,
-        out_shift: 0,
-    };
-    let logits = backend.project(p, lm_desc, &head.lm, &xn, 1);
-    let lz = tv(p, &logits, head.logit_vb, head.logit_shift);
-    p.stage("mtp_argmax");
-    let idx = argmax_index(p, tabs, &lz);
+    let idx = head_rmsnorm_lm_argmax_with_backend(
+        p,
+        &mtp.cfg,
+        &mtp.rs_head,
+        &mtp.site_head,
+        &mtp.shared_head_norm,
+        &head.lm,
+        head.logit_vb,
+        head.logit_shift,
+        &last,
+        tabs,
+        "mtp_head",
+        "mtp_argmax",
+        false,
+        backend,
+    );
     p.stage("mtp_done");
     (idx, hidden)
 }

@@ -613,6 +613,192 @@ pub fn eval_vec_spline_layer_3pc(
     Ok(((ys, views, kb), stats))
 }
 
+// =================================================================================================
+// Direct-to-RSS Single-Traversal Vector Spline over `M61 = 2^61 - 1` (`0` Post-Eval Reshare Comm)
+// =================================================================================================
+
+use crate::rns_trunc::{m61_add, m61_from_i128, m61_mul, m61_neg, M61};
+use crate::rss_direct_fss::{
+    rss_direct_dpf_eval_full, rss_direct_dpf_gen, FssRing, Rss3PcKeygenParty, Rss3PcKeygenStats,
+    RssBitShare, RssDirectDpfKey, RssShare,
+};
+
+impl VecSplineTable {
+    /// Convert this table's centered signed fixed-point coefficients to `M61 = 2^61 - 1`.
+    pub fn coeffs_m61(&self) -> Vec<Vec<u64>> {
+        self.c
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&y| {
+                        let signed = if y <= P61 / 2 { y as i128 } else { -((P61 - y) as i128) };
+                        m61_from_i128(signed)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Decode a centered `M61` fixed-point output at `Q_{out_bits}`.
+    pub fn decode_m61(&self, y: u64) -> f64 {
+        let s = if y <= M61 / 2 { y as i64 } else { -((M61 - y) as i64) };
+        s as f64 / (2f64).powi(self.out_bits as i32)
+    }
+
+    fn recombine_coeffs_m61(&self, hl: u64) -> Vec<u64> {
+        let d = self.degree;
+        let mut hp = vec![1u64; d + 1];
+        for i in 1..=d {
+            hp[i] = m61_mul(hp[i - 1], hl);
+        }
+        let mut out = Vec::with_capacity((d + 1) * (d + 2) / 2);
+        for m in 0..=d {
+            for j in m..=d {
+                let v = m61_mul(binom(j, m), hp[j - m]);
+                out.push(if m % 2 == 1 { m61_neg(v) } else { v });
+            }
+        }
+        out
+    }
+}
+
+/// Deal a single-traversal direct-to-RSS vector-payload DPF key triple `[k0, k1, k2]` over `M61`
+/// for `(1, r_low, ..., r_low^d) * [i == -r_top]`.
+pub fn vspline_rss_direct_deal_m61(
+    table: &VecSplineTable,
+    r_full: u32,
+    root_seeds: [[u8; 16]; 3],
+    rng_seed: [u8; 32],
+) -> [RssDirectDpfKey; 3] {
+    let k = table.buckets();
+    let r_full = r_full & table.ring_mask();
+    let r_top = (r_full >> table.frac_bits) as usize;
+    let r_low = (r_full & ((1u32 << table.frac_bits) - 1)) as u64;
+    let alpha = ((k - r_top) & (k - 1)) as u64;
+    let mut beta = vec![1u64; table.payload_len()];
+    for m in 1..beta.len() {
+        beta[m] = m61_mul(beta[m - 1], r_low);
+    }
+    rss_direct_dpf_gen(table.k_bits, alpha, &beta, FssRing::M61, root_seeds, rng_seed, true)
+}
+
+/// Dealer-free 3PC distributed message-passing generation of a direct-to-RSS vector-payload DPF
+/// spline correlation over `M61` (`(1, r_low, ..., r_low^d) * [i == (-r_top) mod K]`).
+///
+/// Each party `p in 0..3` executes in an isolated thread receiving ONLY its `(2, 3)` binary RSS bit
+/// shares `r_full_bits_lsb[p]` (`table.ring_bits()` bits), its own `root_seeds[p]`, and its two
+/// pairwise PRZS seeds, exchanging real wire messages without ANY party reconstructing `r_full`,
+/// `r_top`, `alpha`, `r_low`, `beta`, or peers' `root_seed`s.
+pub fn vspline_rss_direct_dkg_3pc_m61(
+    table: &VecSplineTable,
+    r_full_bits_lsb: [Vec<RssBitShare>; 3],
+    root_seeds: [[u8; 16]; 3],
+    pair_seeds: [[u8; 32]; 3],
+) -> ([RssDirectDpfKey; 3], [RssShare; 3], Rss3PcKeygenStats) {
+    let ring_bits = table.ring_bits();
+    let frac_bits = table.frac_bits;
+    let k_bits = table.k_bits;
+    let degree = table.degree;
+    let [p0, p1, p2] = Rss3PcKeygenParty::spawn_connected_triple(pair_seeds);
+    let [rb0, rb1, rb2] = r_full_bits_lsb;
+
+    let run_one = |mut p: Rss3PcKeygenParty, my_bits: Vec<RssBitShare>, own_root: [u8; 16]| {
+        assert_eq!(my_bits.len(), ring_bits);
+        let me = p.party;
+        let r_low_bits = &my_bits[0..frac_bits];
+        let r_top_bits = &my_bits[frac_bits..ring_bits];
+
+        // 1. `alpha = (-r_top) mod 2^k_bits` in binary RSS.
+        let alpha_bits = p.binary_neg_mod2n(r_top_bits);
+
+        // 2. Convert `r_low` bits to `M61` RSS and full mask bits to `Z_{2^64}` RSS.
+        let low_m61 = p.b2a_ring_batch(r_low_bits, FssRing::M61);
+        let mut r_low_rss = RssShare::default();
+        for (j, &b) in low_m61.iter().enumerate() {
+            r_low_rss = r_low_rss.add(b.scale(1u64 << j, FssRing::M61), FssRing::M61);
+        }
+
+        let all_z64 = p.b2a_ring_batch(&my_bits, FssRing::Z2_64);
+        let mut r_mask_z64 = RssShare::default();
+        for (j, &b) in all_z64.iter().enumerate() {
+            r_mask_z64 = r_mask_z64.add(b.scale(1u64 << j, FssRing::Z2_64), FssRing::Z2_64);
+        }
+
+        // 3. Payload powers `(1, r_low, ..., r_low^degree)` over `M61`.
+        let one_m61 = match me {
+            0 => RssShare { s0: 1, s1: 0 },
+            1 => RssShare { s0: 0, s1: 0 },
+            2 => RssShare { s0: 0, s1: 1 },
+            _ => unreachable!(),
+        };
+        let mut beta_rss = Vec::with_capacity(degree + 1);
+        beta_rss.push(one_m61);
+        if degree >= 1 {
+            beta_rss.push(r_low_rss);
+        }
+        for m in 2..=degree {
+            let prev = beta_rss[m - 1];
+            let next_pw = p.mul_ring_batch(&[prev], &[r_low_rss], FssRing::M61)[0];
+            beta_rss.push(next_pw);
+        }
+
+        // 4. Distributed 3PC direct-to-RSS DPF keygen with early termination (`leaf_bits = 3`).
+        let key = p.keygen_dpf(k_bits, &alpha_bits, &beta_rss, FssRing::M61, own_root, true);
+        (key, r_mask_z64, p.rounds, p.bytes_sent)
+    };
+
+    let (r0, r1, r2) = std::thread::scope(|s| {
+        let h0 = s.spawn(move || run_one(p0, rb0, root_seeds[0]));
+        let h1 = s.spawn(move || run_one(p1, rb1, root_seeds[1]));
+        let h2 = s.spawn(move || run_one(p2, rb2, root_seeds[2]));
+        (h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap())
+    });
+
+    let stats = Rss3PcKeygenStats {
+        domain_bits: k_bits,
+        rounds_per_party: [r0.2, r1.2, r2.2],
+        bytes_sent_per_party: [r0.3, r1.3, r2.3],
+    };
+    ([r0.0, r1.0, r2.0], [r0.1, r1.1, r2.1], stats)
+}
+
+/// Evaluate one party's direct-to-RSS vector spline share over `M61` in a single GGM traversal:
+/// directly outputs a valid `(2, 3)` `RssShare` with **0 post-eval reshare communication**.
+pub fn vspline_rss_direct_eval_share_m61(
+    table: &VecSplineTable,
+    coeffs_m61: &[Vec<u64>],
+    key: &RssDirectDpfKey,
+    hat: u32,
+) -> RssShare {
+    let k = table.buckets();
+    let l = table.payload_len();
+    assert_eq!((key.domain_bits, key.payload_len, key.ring), (table.k_bits, l, FssRing::M61));
+    let full = rss_direct_dpf_eval_full(key);
+    let hat = hat & table.ring_mask();
+    let hat_top = (hat >> table.frac_bits) as usize;
+    let hl = (hat & ((1u32 << table.frac_bits) - 1)) as u64;
+    let coef = table.recombine_coeffs_m61(hl);
+    let mut y = RssShare::default();
+    let mut idx = 0;
+    for m in 0..l {
+        let v = &full[m * k..(m + 1) * k];
+        for j in m..l {
+            let mut dot0 = 0u64;
+            let mut dot1 = 0u64;
+            let tab = &coeffs_m61[j];
+            for i in 0..k {
+                let c = tab[(i + hat_top) & (k - 1)];
+                dot0 = m61_add(dot0, m61_mul(v[i].s0, c));
+                dot1 = m61_add(dot1, m61_mul(v[i].s1, c));
+            }
+            let s_mj = RssShare { s0: dot0, s1: dot1 };
+            y = y.add(s_mj.scale(coef[idx], FssRing::M61), FssRing::M61);
+            idx += 1;
+        }
+    }
+    y
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,5 +958,72 @@ mod tests {
         assert_ne!(new(&kb), new(&kb2), "the two-key digest does");
         let seed = [7u8; 16];
         assert_ne!(OneHotBatch::derive(&seed, 0, &new(&kb), 256).chi, OneHotBatch::derive(&seed, 0, &new(&kb2), 256).chi);
+    }
+
+    #[test]
+    fn direct_rss_vector_spline_m61_reconstructs_silu_zero_reshare() {
+        for table in [VecSplineTable::quad256(-8.0, 16.0, silu), VecSplineTable::cubic64(-8.0, 16.0, silu)] {
+            let sup = table.sup_error(silu);
+            let cm = table.coeffs_m61();
+            for (gi, &x) in [-7.25f64, -2.5, -0.1, 0.0, 0.75, 3.3, 6.9].iter().enumerate() {
+                let xr = table.encode_ring(x);
+                let r_full = ((gi as u32).wrapping_mul(0x1_3579) ^ 0x2_468a) & table.ring_mask();
+                let hat = xr.wrapping_add(r_full) & table.ring_mask();
+                let keys = vspline_rss_direct_deal_m61(
+                    &table,
+                    r_full,
+                    [[gi as u8 + 1; 16], [gi as u8 + 2; 16], [gi as u8 + 3; 16]],
+                    [gi as u8 + 9; 32],
+                );
+                let sh: [RssShare; 3] = std::array::from_fn(|p| {
+                    vspline_rss_direct_eval_share_m61(&table, &cm, &keys[p], hat)
+                });
+                let rec = RssShare::reconstruct(&sh, FssRing::M61).expect("direct RSS spline must be consistent");
+                let xq = table.x_min + (xr as f64) * table.tick();
+                let got = table.decode_m61(rec);
+                assert!((got - silu(xq)).abs() <= sup + 1e-12, "gate {gi} x={x} got={got}");
+            }
+        }
+    }
+
+    #[test]
+    fn vspline_rss_direct_dkg_3pc_m61_distributed_reconstructs_silu_with_wrap() {
+        let pair_seeds = [[0x51; 32], [0x62; 32], [0x73; 32]];
+        // Test cubic64 (18-bit ring, k_bits=6, degree=3) and quad-small (k_bits=5, frac_bits=10, degree=2)
+        // across inputs including wraparound `xr + r_full >= 2^ring_bits`!
+        let tables = [
+            VecSplineTable::from_fn(5, 10, 2, 36, -8.0, 16.0, silu),
+            VecSplineTable::cubic64(-8.0, 16.0, silu),
+        ];
+        for table in tables {
+            let sup = table.sup_error(silu);
+            let cm = table.coeffs_m61();
+            let ring_bits = table.ring_bits();
+            let ring_mask = table.ring_mask();
+            for (gi, &x) in [-6.8f64, -1.25, 0.0, 2.4, 6.5].iter().enumerate() {
+                let xr = table.encode_ring(x);
+                // Pick a large `r_full` near `ring_mask` so `xr + r_full >= 2^ring_bits` wraps past 0!
+                let r_full = (ring_mask - (gi as u32 * 137 + 19)) & ring_mask;
+                let r_bits = RssBitShare::share_u64_bits(r_full as u64, ring_bits, [0x90 + gi as u8; 32]);
+                let (keys, r_mask_sh, stats) = vspline_rss_direct_dkg_3pc_m61(
+                    &table,
+                    r_bits,
+                    [[gi as u8 + 11; 16], [gi as u8 + 22; 16], [gi as u8 + 33; 16]],
+                    pair_seeds,
+                );
+                assert!(stats.rounds_per_party[0] > 0 && stats.bytes_sent_per_party[0] > 0);
+                let r_rec = (RssShare::reconstruct(&r_mask_sh, FssRing::Z2_64).unwrap() as u32) & ring_mask;
+                assert_eq!(r_rec, r_full);
+
+                let hat = xr.wrapping_add(r_rec) & ring_mask;
+                let sh: [RssShare; 3] = std::array::from_fn(|p| {
+                    vspline_rss_direct_eval_share_m61(&table, &cm, &keys[p], hat)
+                });
+                let rec = RssShare::reconstruct(&sh, FssRing::M61).unwrap();
+                let xq = table.x_min + (xr as f64) * table.tick();
+                let got = table.decode_m61(rec);
+                assert!((got - silu(xq)).abs() <= sup + 1e-12, "3pc dkg gate {gi} x={x} got={got}");
+            }
+        }
     }
 }

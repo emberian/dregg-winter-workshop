@@ -1,0 +1,306 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// Subgroup-32 bitsliced Lin-Chung-Han Novel-Basis Additive Reed-Solomon Coset Encoder over
+// GF(2^64), supporting arbitrary coset `domain_offset` and batched rows (`num_rows = 1` for
+// monolithic BinPcs, `L` for PrefixBinPcs, `5` for BinExt Stage-1 codeword re-encoding).
+//
+// Modes:
+//   0: Spread + bit-reverse from `src` (`num_rows * 2^m`) + LDS-fused layers `m - 1 .. s_stop`
+//      inside 1024-word tiles (`2^c`, `c = min(d, 10)`), writing to `dst` (`num_rows * 2^d`).
+//   1: Global 1-layer radix-2 LCH butterfly at layer `s = pc.s_top` (`half >= 32`).
+//   2: Global 2-layer radix-4 LCH butterfly at layers `s_top, s_top - 1` (`half >= 32`).
+//   3: Global 3-layer radix-8 LCH butterfly at layers `s_top, s_top - 1, s_top - 2` (`half >= 32`).
+
+#include "include/binext_bitsliced.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint64_t src[]; };
+layout(std430, set = 0, binding = 1) buffer Dst { uint64_t dst[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tw { uint64_t tw_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint num_rows;
+    uint m;
+    uint d;
+    uint s_top;  // Mode 0: s_stop; Modes 1/2/3: top layer index `s`
+    uint pad5;
+    uint pad6;
+    uint pad7;
+} pc;
+
+shared uint64_t sh_a[1024];
+shared uint64_t sh_b[1024];
+
+uint64_t eval_twiddle(uint step, uint j) {
+    uint base = step * 32u;
+    uint64_t acc = tw_buf[base];
+    uint x = j;
+    while (x != 0u) {
+        uint b = findLSB(x);
+        acc ^= tw_buf[base + 1u + b];
+        x &= x - 1u;
+    }
+    return acc;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lid = gl_SubgroupInvocationID;
+
+    if (pc.mode == 0u) {
+        uint c = min(pc.d, 10u);
+        uint tile_len = 1u << c;
+        uint tiles_per_row = 1u << (pc.d - c);
+        uint tile_mask = tiles_per_row - 1u;
+        uint total_tiles = pc.num_rows * tiles_per_row;
+        uint dm = pc.d - pc.m;
+        uint pairs = tile_len >> 1u;
+
+        for (uint tile = gl_WorkGroupID.x; tile < total_tiles; tile += gl_NumWorkGroups.x) {
+            uint row = tile >> (pc.d - c);
+            uint tile_in_row = tile & tile_mask;
+            uint off = tile_in_row << c;
+            uint src_row_base = row << pc.m;
+
+            for (uint k = tid; k < tile_len; k += 128u) {
+                uint coeff_rev = (off + k) >> dm;
+                uint coeff_idx = (pc.m == 0u) ? 0u : (bitfieldReverse(coeff_rev) >> (32u - pc.m));
+                sh_a[k] = src[src_row_base + coeff_idx];
+            }
+            barrier();
+
+            bool flip = false;
+            for (int si = int(pc.m) - 1; si >= int(pc.s_top); --si) {
+                uint s = uint(si);
+                uint half_bits = pc.d - s - 1u;
+                uint half_sz = 1u << half_bits;
+                uint half_mask = half_sz - 1u;
+
+                for (uint p_base = (tid & ~31u); p_base < pairs; p_base += 128u) {
+                    uint p = p_base + lid;
+                    bool act = (p < pairs);
+                    uint b = act ? (p >> half_bits) : 0u;
+                    uint j = act ? (p & half_mask) : 0u;
+                    uint base = b << (half_bits + 1u);
+                    uint64_t e = act ? (flip ? sh_b[base + j] : sh_a[base + j]) : 0ul;
+                    uint64_t o = act ? (flip ? sh_b[base + half_sz + j] : sh_a[base + half_sz + j]) : 0ul;
+                    uint64_t tw = act ? eval_twiddle(s, j) : 0ul;
+                    uint64_t prod = bs_gf64_mul_nat(tw, o);
+                    if (act) {
+                        uint64_t lo = e ^ prod;
+                        if (!flip) {
+                            sh_b[base + 2u * j] = lo;
+                            sh_b[base + 2u * j + 1u] = lo ^ o;
+                        } else {
+                            sh_a[base + 2u * j] = lo;
+                            sh_a[base + 2u * j + 1u] = lo ^ o;
+                        }
+                    }
+                }
+                barrier();
+                flip = !flip;
+            }
+
+            uint dst_base = (row << pc.d) + off;
+            if (!flip) {
+                for (uint k = tid; k < tile_len; k += 128u) {
+                    dst[dst_base + k] = sh_a[k];
+                }
+            } else {
+                for (uint k = tid; k < tile_len; k += 128u) {
+                    dst[dst_base + k] = sh_b[k];
+                }
+            }
+            barrier();
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // 1-layer radix-2 global butterfly (`half >= 32`).
+        uint s = pc.s_top;
+        uint half_bits = pc.d - s - 1u;
+        uint half_sz = 1u << half_bits;
+        uint half_mask = half_sz - 1u;
+        uint chunks_per_row = 1u << (pc.d - 1u - 5u); // number of 32-element j-chunks per row
+        uint total_chunks = pc.num_rows * chunks_per_row;
+        uint chunk_mask = chunks_per_row - 1u;
+        uint row_shift = pc.d - 6u;
+
+        for (uint ch = gl_WorkGroupID.x * 4u + sg; ch < total_chunks; ch += gl_NumWorkGroups.x * 4u) {
+            uint row = ch >> row_shift;
+            uint p_base = (ch & chunk_mask) << 5u;
+            uint b = p_base >> half_bits;
+            uint j_base = p_base & half_mask;
+            uint j = j_base + lid;
+            uint base = (row << pc.d) + (b << (half_bits + 1u));
+
+            uint64_t e = src[base + j];
+            uint64_t o = src[base + half_sz + j];
+            uint64_t tw = eval_twiddle(s, j);
+            uint64_t lo = e ^ bs_gf64_mul_nat(tw, o);
+
+            uint sh_off = sg * 64u;
+            sh_a[sh_off + 2u * lid] = lo;
+            sh_a[sh_off + 2u * lid + 1u] = lo ^ o;
+            subgroupBarrier();
+            uint dst_base = base + 2u * j_base;
+            dst[dst_base + lid] = sh_a[sh_off + lid];
+            dst[dst_base + 32u + lid] = sh_a[sh_off + 32u + lid];
+            subgroupBarrier();
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // 2-layer radix-4 global butterfly for layers `(s, s - 1)`, `H = 2^(d - s - 1) >= 32`.
+        uint s = pc.s_top;
+        uint h_bits = pc.d - s - 1u;
+        uint h = 1u << h_bits;
+        uint h_mask = h - 1u;
+        uint chunks_per_row = 1u << (pc.d - 2u - 5u);
+        uint total_chunks = pc.num_rows * chunks_per_row;
+        uint chunk_mask = chunks_per_row - 1u;
+        uint row_shift = pc.d - 7u;
+        uint64_t b1_0 = tw_buf[(s - 1u) * 32u + 1u];
+
+        for (uint ch = gl_WorkGroupID.x * 4u + sg; ch < total_chunks; ch += gl_NumWorkGroups.x * 4u) {
+            uint row = ch >> row_shift;
+            uint p_base = (ch & chunk_mask) << 5u;
+            uint b2 = p_base >> h_bits;
+            uint j_base = p_base & h_mask;
+            uint j = j_base + lid;
+            uint base = (row << pc.d) + (b2 << (h_bits + 2u));
+
+            uint64_t a0 = src[base + j];
+            uint64_t a1 = src[base + h + j];
+            uint64_t a2 = src[base + 2u * h + j];
+            uint64_t a3 = src[base + 3u * h + j];
+
+            // Layer s
+            uint64_t tw0 = eval_twiddle(s, j);
+            uint tw0l = bs_transpose32(uint(tw0));
+            uint tw0h = bs_transpose32(uint(tw0 >> 32));
+
+            uint o1l, o1h, p1l, p1h;
+            bs_gf64_mul(tw0l, tw0h, bs_transpose32(uint(a1)), bs_transpose32(uint(a1 >> 32)), p1l, p1h);
+            uint64_t u0 = a0 ^ (uint64_t(bs_transpose32(p1l)) | (uint64_t(bs_transpose32(p1h)) << 32));
+            uint64_t u1 = u0 ^ a1;
+
+            bs_gf64_mul(tw0l, tw0h, bs_transpose32(uint(a3)), bs_transpose32(uint(a3 >> 32)), o1l, o1h);
+            uint64_t v0 = a2 ^ (uint64_t(bs_transpose32(o1l)) | (uint64_t(bs_transpose32(o1h)) << 32));
+            uint64_t v1 = v0 ^ a3;
+
+            // Layer s - 1
+            uint64_t tw10 = eval_twiddle(s - 1u, 2u * j);
+            uint64_t tw11 = tw10 ^ b1_0;
+            uint64_t y0 = u0 ^ bs_gf64_mul_nat(tw10, v0);
+            uint64_t y1 = y0 ^ v0;
+            uint64_t y2 = u1 ^ bs_gf64_mul_nat(tw11, v1);
+            uint64_t y3 = y2 ^ v1;
+
+            uint sh_off = sg * 128u;
+            sh_a[sh_off + 4u * lid + 0u] = y0;
+            sh_a[sh_off + 4u * lid + 1u] = y1;
+            sh_a[sh_off + 4u * lid + 2u] = y2;
+            sh_a[sh_off + 4u * lid + 3u] = y3;
+            subgroupBarrier();
+            uint dst_base = base + 4u * j_base;
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                dst[dst_base + q * 32u + lid] = sh_a[sh_off + q * 32u + lid];
+            }
+            subgroupBarrier();
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // 3-layer radix-8 global butterfly for layers `(s, s - 1, s - 2)`, `H = 2^(d - s - 1) >= 32`.
+        uint s = pc.s_top;
+        uint h_bits = pc.d - s - 1u;
+        uint h = 1u << h_bits;
+        uint h_mask = h - 1u;
+        uint chunks_per_row = 1u << (pc.d - 3u - 5u);
+        uint total_chunks = pc.num_rows * chunks_per_row;
+        uint chunk_mask = chunks_per_row - 1u;
+        uint row_shift = pc.d - 8u;
+        uint64_t b1_0 = tw_buf[(s - 1u) * 32u + 1u];
+        uint64_t b2_0 = tw_buf[(s - 2u) * 32u + 1u];
+        uint64_t b2_1 = tw_buf[(s - 2u) * 32u + 2u];
+
+        for (uint ch = gl_WorkGroupID.x * 4u + sg; ch < total_chunks; ch += gl_NumWorkGroups.x * 4u) {
+            uint row = ch >> row_shift;
+            uint p_base = (ch & chunk_mask) << 5u;
+            uint b3 = p_base >> h_bits;
+            uint j_base = p_base & h_mask;
+            uint j = j_base + lid;
+            uint base = (row << pc.d) + (b3 << (h_bits + 3u));
+
+            uint64_t a[8];
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                a[k] = src[base + k * h + j];
+            }
+
+            // Layer s (reuse transposed twiddle `tw0` across all 4 pairs!)
+            uint64_t tw0 = eval_twiddle(s, j);
+            uint tw0l = bs_transpose32(uint(tw0));
+            uint tw0h = bs_transpose32(uint(tw0 >> 32));
+            uint64_t u[8];
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                uint64_t o = a[2u * k + 1u];
+                uint pl, ph;
+                bs_gf64_mul(tw0l, tw0h, bs_transpose32(uint(o)), bs_transpose32(uint(o >> 32)), pl, ph);
+                uint64_t lo = a[2u * k] ^ (uint64_t(bs_transpose32(pl)) | (uint64_t(bs_transpose32(ph)) << 32));
+                u[2u * k] = lo;
+                u[2u * k + 1u] = lo ^ o;
+            }
+
+            // Layer s - 1 (reuse transposed `tw10` and `tw11` across both pairs!)
+            uint64_t tw10 = eval_twiddle(s - 1u, 2u * j);
+            uint64_t tw11 = tw10 ^ b1_0;
+            uint tw10l = bs_transpose32(uint(tw10));
+            uint tw10h = bs_transpose32(uint(tw10 >> 32));
+            uint tw11l = bs_transpose32(uint(tw11));
+            uint tw11h = bs_transpose32(uint(tw11 >> 32));
+            uint64_t v[8];
+            [[unroll]] for (uint blk = 0u; blk < 2u; ++blk) {
+                uint off = blk * 4u;
+                uint pl, ph;
+                bs_gf64_mul(tw10l, tw10h, bs_transpose32(uint(u[off + 2u])), bs_transpose32(uint(u[off + 2u] >> 32)), pl, ph);
+                uint64_t y0 = u[off + 0u] ^ (uint64_t(bs_transpose32(pl)) | (uint64_t(bs_transpose32(ph)) << 32));
+                v[off + 0u] = y0;
+                v[off + 1u] = y0 ^ u[off + 2u];
+
+                bs_gf64_mul(tw11l, tw11h, bs_transpose32(uint(u[off + 3u])), bs_transpose32(uint(u[off + 3u] >> 32)), pl, ph);
+                uint64_t y2 = u[off + 1u] ^ (uint64_t(bs_transpose32(pl)) | (uint64_t(bs_transpose32(ph)) << 32));
+                v[off + 2u] = y2;
+                v[off + 3u] = y2 ^ u[off + 3u];
+            }
+
+            // Layer s - 2
+            uint64_t tw20 = eval_twiddle(s - 2u, 4u * j);
+            uint64_t tw2[4] = uint64_t[4](tw20, tw20 ^ b2_0, tw20 ^ b2_1, tw20 ^ b2_0 ^ b2_1);
+            uint sh_off = sg * 256u;
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                uint64_t lo = v[q] ^ bs_gf64_mul_nat(tw2[q], v[4u + q]);
+                sh_a[sh_off + 8u * lid + 2u * q] = lo;
+                sh_a[sh_off + 8u * lid + 2u * q + 1u] = lo ^ v[4u + q];
+            }
+            subgroupBarrier();
+            uint dst_base = base + 8u * j_base;
+            [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                dst[dst_base + q * 32u + lid] = sh_a[sh_off + q * 32u + lid];
+            }
+            subgroupBarrier();
+        }
+    }
+}

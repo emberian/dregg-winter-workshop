@@ -48,13 +48,14 @@ use hfhss_wire::col_dispute::sha256_matrix::{
 };
 use std::time::Instant;
 
+pub use bonsai_model::hadamard::{
+    f16_to_f32, signed_fwht_f32, signed_fwht_fp61, BonsaiPacked, GROUP, HADAMARD_BLOCK,
+};
 pub const PRIMES5: [u32; 5] = [251, 241, 239, 233, 229];
 pub const Q5: u64 = 251 * 241 * 239 * 233 * 229; // 771,400,770,593 (~2^39.489)
 pub const H5: u64 = (Q5 - 1) / 2;
 pub const D_LWE5: usize = crate::compact_mlwe::D_LWE;
 pub const SAMPLE_CAP5: u64 = 1 << 16;
-pub const HADAMARD_BLOCK: usize = 1024;
-pub const GROUP: usize = 128;
 pub const TILE_R5: usize = 128;
 /// Largest admissible per-call decryption failure probability (`log2`, union over all entries).
 pub const DEC5_FAIL_LOG2_MAX: f64 = -64.0;
@@ -129,133 +130,8 @@ impl Crt5 {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Rotation
+// Weights (rotation, f16, and BonsaiPacked re-exported from `bonsai_model::hadamard`)
 // ---------------------------------------------------------------------------------------------------------
-
-#[inline]
-fn sub_p61_local(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { a + P61 - b }
-}
-
-/// In-place `x <- H_block (signs * x)` over `Fp61` (unnormalized Sylvester order), blockwise along `x`.
-/// Linear, so applying it to every custodian's additive share yields shares of the rotated vector.
-pub fn signed_fwht_fp61(x: &mut [u64], signs: &[i8], block: usize) {
-    assert!(block.is_power_of_two() && x.len() % block == 0 && signs.len() == x.len());
-    for (v, &s) in x.iter_mut().zip(signs) {
-        if s < 0 && *v != 0 {
-            *v = P61 - *v;
-        }
-    }
-    for blk in x.chunks_exact_mut(block) {
-        let mut h = 1;
-        while h < block {
-            for base in (0..block).step_by(2 * h) {
-                for i in base..base + h {
-                    let (a, b) = (blk[i], blk[i + h]);
-                    blk[i] = add_p61(a, b);
-                    blk[i + h] = sub_p61_local(a, b);
-                }
-            }
-            h *= 2;
-        }
-    }
-}
-
-/// In-place `x <- H_block (signs * x) / sqrt(block)` in `f32` (the Bonsai runtime rotation).
-pub fn signed_fwht_f32(x: &mut [f32], signs: &[i8], block: usize) {
-    assert!(block.is_power_of_two() && x.len() % block == 0 && signs.len() == x.len());
-    for (v, &s) in x.iter_mut().zip(signs) {
-        if s < 0 {
-            *v = -*v;
-        }
-    }
-    let norm = 1.0 / (block as f32).sqrt();
-    for blk in x.chunks_exact_mut(block) {
-        let mut h = 1;
-        while h < block {
-            for base in (0..block).step_by(2 * h) {
-                for i in base..base + h {
-                    let (a, b) = (blk[i], blk[i + h]);
-                    blk[i] = a + b;
-                    blk[i + h] = a - b;
-                }
-            }
-            h *= 2;
-        }
-        for v in blk.iter_mut() {
-            *v *= norm;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Weights
-// ---------------------------------------------------------------------------------------------------------
-
-#[inline]
-pub fn f16_to_f32(h: u16) -> f32 {
-    let sign = ((h >> 15) as u32) << 31;
-    let exp = ((h >> 10) & 0x1f) as u32;
-    let man = (h & 0x3ff) as u32;
-    let bits = if exp == 0 {
-        if man == 0 {
-            sign
-        } else {
-            let mut e = 127 - 15 + 1;
-            let mut m = man;
-            while m & 0x400 == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7f80_0000 | (man << 13)
-    } else {
-        sign | ((exp + 127 - 15) << 23) | (man << 13)
-    };
-    f32::from_bits(bits)
-}
-
-/// One Bonsai MLX affine-2-bit projection exactly as stored: `rows x cols` (output x input), 16 codes per
-/// `u32` word (lane `j` = bits `2j..2j+2`), FP16 `scales` and `biases` per `(row, 128-group)`.
-pub struct BonsaiPacked<'a> {
-    pub rows: usize,
-    pub cols: usize,
-    pub words: &'a [u32],
-    pub scales: &'a [u16],
-    pub biases: &'a [u16],
-}
-
-impl BonsaiPacked<'_> {
-    /// Ternary codes `t = q - 1` (row-major `rows x cols`) and `f32` group scales; rejects anything that is not
-    /// exactly ternary (`code 3`, or `bias != -scale`).
-    pub fn ternary(&self) -> Result<(Vec<i8>, Vec<f32>), String> {
-        let (n, k) = (self.rows, self.cols);
-        if k % GROUP != 0 || self.words.len() != n * k / 16 || self.scales.len() != n * k / GROUP || self.biases.len() != self.scales.len() {
-            return Err("Bonsai tensor shapes do not match".into());
-        }
-        for (&s, &b) in self.scales.iter().zip(self.biases) {
-            if s ^ 0x8000 != b && !(s & 0x7fff == 0 && b & 0x7fff == 0) {
-                return Err("bias != -scale: not a ternary affine block".into());
-            }
-        }
-        let rows = par_map(n, |r| {
-            let mut out = vec![0i8; k];
-            for (w, &word) in self.words[r * k / 16..(r + 1) * k / 16].iter().enumerate() {
-                for lane in 0..16 {
-                    out[16 * w + lane] = ((word >> (2 * lane)) & 3) as i8 - 1;
-                }
-            }
-            out
-        });
-        let codes = rows.concat();
-        if codes.iter().any(|&c| c > 1) {
-            return Err("code 3 present: not ternary".into());
-        }
-        Ok((codes, self.scales.iter().map(|&h| f16_to_f32(h)).collect()))
-    }
-}
 
 /// Integer weight `W_int in [-127, 127]^{K x N}` (row-major, input-major) with per-column float scales.
 #[derive(Clone)]

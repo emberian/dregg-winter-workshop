@@ -512,12 +512,10 @@ meeting `jlCodeCert`, `err* ≤ (8/3) n (m + 1/2)^3 / (rho_- |E|)` with `rho_- =
 challenges, `t = m + 1/2`), in the form `schedule.rs` charges it (`Regime::JohnsonLinear`), here at
 the agreement `theta` of the analysis rather than at the calculator's `f64` agreement.
 
-For Reed-Solomon codes over `GF(p^5)` both halves are proved: the list half is the Johnson bound
-(`DsigReal.WhirJohnson.rsList_johnson` in `lean-real`, `DsigArk.Johnson.arkList_johnson` in
-`lean-arklib`), and the agreement half, for the mutual correlated agreement error of ArkLib
-(`CoreDefinitions.mcaError` of the affine line generator), follows from ArkLib's kernel-checked
-proof of the theorem, `ReedSolomon.johnson_lineMCA_probability` with
-`HiddenDerivative.johnsonE0_lt_closed` (`DsigArk.JL.arkModel_DKT26` in `lean-arklib`). -/
+For Reed-Solomon codes over `GF(p^5)`, the list half is the Johnson bound
+(`DsigReal.WhirJohnson.rsList_johnson` in `lean-real`), while the agreement half corresponds to
+upstream ArkLib's `ReedSolomon.johnson_lineMCA_probability` with
+`HiddenDerivative.johnsonE0_lt_closed` and remains a named hypothesis here. -/
 def DKT26_Thm5_12_JohnsonLinear_Preprint (U : Unmodelled) : Prop :=
   (∀ (d : Nat) (rho sHi : Frac) (j : Nat), 0 < rho.num → rho ≤ sHi * sHi → 1 ≤ j →
     U.list d rho (johnsonTheta sHi j) ≤ johnsonList rho j)

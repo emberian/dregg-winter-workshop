@@ -28,6 +28,7 @@
 pub mod bridge;
 pub mod labinius71;
 pub mod leanxmss;
+pub mod qrom_agg;
 pub mod slab_circuit_slbz;
 pub mod wrap;
 
@@ -61,6 +62,16 @@ pub use labinius71::{
     verify_slab_labinius71, verify_slab_labinius71_zk,
 };
 pub use dsig_lattice_pcs::ring71::SecurityTier;
+pub use qrom_agg::{
+    CompactQuorumSlbzProof, JORTS_SINGLE_WRAP_MAX_SIGS, QromLaBinius71BatchProof,
+    QromStandard128ShardedProof, QromStandard128WrapProof, QromWrapBytes, QromWrapError,
+    STANDARD128_BRIDGE_L2, compact_quorum_slbz_standard128_params, jorts_standard128_params_for,
+    leanxmss_standard128_params_for, prove_compact_quorum_slbz_standard128,
+    prove_jorts_labinius71_standard128, prove_jorts_standard128_batch,
+    prove_jorts_standard128_wrapped, prove_jorts_standard128_wrapped_traced,
+    verify_compact_quorum_slbz_standard128, verify_jorts_labinius71_standard128,
+    verify_jorts_standard128_batch, verify_jorts_standard128_wrapped,
+};
 pub use slab_circuit_slbz::{
     SLAB_CIRCUIT_SLBZ_MAGIC, SlabCircuitSlbzBytes, SlabCircuitSlbzError, SlabCircuitSlbzProof,
     prove_slab_circuit_slbz_v2, slab_circuit_slbz_params, verify_slab_circuit_slbz_v2,

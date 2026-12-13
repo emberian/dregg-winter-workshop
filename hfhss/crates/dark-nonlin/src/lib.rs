@@ -17,6 +17,7 @@ pub mod rbits3;
 pub mod rns_trunc;
 pub mod pro_rata;
 pub mod rmsnorm;
+pub mod rss_direct_fss;
 pub mod spdz;
 pub mod spline3pc;
 pub mod spline64;

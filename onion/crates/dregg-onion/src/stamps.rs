@@ -21,7 +21,7 @@
 //! - **Unlinkable Zero-Knowledge Spend (128-bit QROM Soundness):**
 //!   At spend time the client reveals only `(root, batch_id, root_sig, nullifier, zk_proof)` where
 //!   `nullifier = TurboSHAKE256("DRGSTMP2/NULLIF/v1" || epoch || relay_tier || auth_ticks || secret)`
-//!   and `zk_proof` is a `SlabCircuitProof` (`BinZkProfile::Standard128`, `ZkPcsMode::CosetBaseFold`)
+//!   and `zk_proof` is a `SlabCircuitProof` (`BinZkProfile::Standard128`, `ZkPcsMode::Uniform`)
 //!   proving that a hidden 256-bit `secret` and 16-level Merkle path open to `root` and derive
 //!   `nullifier` under the public `(epoch, relay_id, tier, auth_ticks)`. By the Lean theorems
 //!   `onionStamp_batch_sound`, `onionStamp_distinct_nullifiers_collision`, and
@@ -104,7 +104,7 @@ const ZK_CONTEXT_TAG: &[u8] = b"DRGSTMP2/ZK/v1";
 
 /// 128-bit QROM post-quantum soundness profile and polylogarithmic verifier PCS.
 const STAMP_ZK_PROFILE: BinZkProfile = BinZkProfile::Standard128;
-const STAMP_ZK_PCS_MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
+const STAMP_ZK_PCS_MODE: ZkPcsMode = ZkPcsMode::Uniform;
 
 /// Circuit layout constants matching `PanZk.Authmesh.OnionStampSlabEmit`.
 const LF_C: usize = 14;

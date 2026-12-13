@@ -11,34 +11,46 @@
 //! [`crate::keccak::KeccakCo`] keeps its instances in a segment of its own, so with a port in a
 //! region every state is committed twice (the region's words and the segment) and a link
 //! ([`crate::aligned_link::AlignedLinkCo`]) says they agree. Here the GKR's two boundary tables are
-//! *defined* as the hosts' words, and its claims are reduced to claims on the hosts:
+//! *defined* as the hosts' words, and its claims are reduced to claims on the hosts via **ports as
+//! rows / bilinear gather**:
 //!
 //! * the GKR ends in `In~(r_b, r_w, r_i) = v` (and the same for `Out`), `r_b` the 6 bit variables,
 //!   `r_w` the 5 word variables of a state, `r_i` the instance variables;
 //! * the instance table is the blocks side by side, so its extension is
-//!   `sum_blocks eq(r_i[lv..], off / 2^lv) X_block~(r_b, r_w, r_i[..lv])` plus the padding's
-//!   `(1 - sum_blocks eq(..)) Z~(r_b, r_w)` (`Z = Keccak-p(0)` for `Out`, `0` for `In`);
-//! * per host the prover sends each port word's value `x_j~(r_b, r_i[..lv])` (the host folded at its
-//!   lane point once), the verifier checks the sum above with `X_block~ = sum_j eq(r_w, j) x_j~`,
-//!   and the values of a host are batched into one claim on it
+//!   `sum_h Val_h + (1 - sum_blocks eq(..)) Z~(r_b, r_w)` (`Z = Keccak-p(0)` for `Out`, `0` for `In`),
+//!   where each host's contribution folds all of its ports `p` and all 25 state words `j` at once:
+//!   `Val_h = sum_{p < P_h} w_{h, p} sum_{j < 25} eq(r_w, j) Host_h~(r_b, word(p, j), r_i[..lv_h])`,
+//!   with `w_{h, p} = eq(r_i[lv_h..], off_{h, p} / 2^lv_h)`;
+//! * per boundary claim the prover sends **one** field element `Val_h` per host (constant in the
+//!   number of ports `P_h`, instead of `25 * P_h` words per host), the verifier checks
+//!   `sum_h Val_h + pad_term = v`, and each host's single gathered claim (`BilinearGather`) is
+//!   reduced by one degree-2 sum-check over the lane's bit and word variables
 //!   ([`PointerLinkCo::prove_batch`]).
 //!
-//! The reduction is an identity (Lean `PanZk.Zkvm.PortChecks.mle_blocks`): if every claim on the
-//! hosts is true, the GKR's boundary claims are claims about the hosts' words, so the GKR's
-//! soundness is about them. The batches add their sum-check errors.
+//! The reduction is an identity (Lean `PanZk.Zkvm.PortChecks.mle_blocks` +
+//! `Dsig.Piop.PointerLink.mle_gather`): if every claim on the hosts is true, the GKR's boundary
+//! claims are claims about the hosts' words, so the GKR's soundness is about them. The batches add
+//! their sum-check errors.
+
+use std::collections::HashMap;
 
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::keccak::keccak_p;
-use dsig_field::poly::{eq_eval, eq_table};
+use dsig_field::poly::{eq_at_index, eq_table};
 use dsig_field::rng::XofRng;
-use dsig_keccak_gkr::{Boundary, GkrError, GkrProof, ROW_VARS, State, Variant};
+use dsig_keccak_gkr::{
+    Boundary, GkrAlgebra, GkrChannel, GkrError, GkrProof, ROW_VARS, State, Variant, gkr_element_count, prove_with_r0,
+    verify_with_r0,
+};
 
+use crate::adjacent_link::BilinearGather;
+use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, Val};
 use crate::layout::{Layout, SegId};
-use crate::pointer_link::{BIT_VARS, ClaimBatchProof, PointerLinkCo, SegClaims, bits_point, fold_shared};
+use crate::pointer_link::{BIT_VARS, ClaimBatchProof, PointerLinkCo, SegClaims, fold_shared};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use dsig_binfield::wire::{Reader, Writer};
 
-const LABEL: &[u8] = b"dsig-spine/keccak-in-place/v1";
+const LABEL: &[u8] = b"dsig-spine/keccak-in-place/v2";
 const STATEMENT: &[u8] = b"dsig-spine/keccak-in-place";
 const LABEL_VALUES: &[u8] = b"dsig-spine/keccak-in-place/values";
 
@@ -85,13 +97,18 @@ pub struct KeccakInPlaceCo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeccakInPlaceProof {
     pub gkr: GkrProof,
-    /// Per boundary claim (in the GKR's order), per host, per port, the 25 word values.
+    /// Per boundary claim (in the GKR's order), one gathered field value per host.
     pub vals: Vec<Vec<BinExt>>,
     /// Per boundary claim, per host.
     pub batches: Vec<ClaimBatchProof>,
 }
 
 impl KeccakInPlaceProof {
+    /// Bytes of the serialized proof (GKR + gathered boundary values + host word batches).
+    pub fn byte_len(&self) -> usize {
+        self.to_bytes().len()
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         let gkr = self.gkr.to_bytes();
@@ -194,7 +211,7 @@ impl KeccakInPlaceCo {
         self
     }
 
-    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(), KeccakInPlaceError> {
+    fn bind_header(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(), KeccakInPlaceError> {
         self.check(layout)?;
         let mut desc: Vec<u64> = if self.described { vec![u64::from(self.variant.tag()), self.hosts.len() as u64] } else { Vec::new() };
         for h in self.hosts.iter().filter(|_| self.described) {
@@ -207,47 +224,121 @@ impl KeccakInPlaceCo {
         Ok(())
     }
 
+    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(), KeccakInPlaceError> {
+        self.bind_header(layout, &mut PublicHeader::new(t))
+    }
+
     /// The words of a port for a boundary table.
     fn words(p: &PermPort, table: Boundary) -> &[usize] {
         if table == Boundary::Input { &p.in_words } else { &p.out_words }
     }
 
-    /// The claims on host `h` at the lane point `lane`, with the sent values.
-    fn host_claims(h: &PermHost, table: Boundary, r_b: &[BinExt], lane: &[BinExt], vals: &[BinExt]) -> SegClaims {
-        let wv = h.stride_vars - BIT_VARS;
-        let claims = h
-            .ports
-            .iter()
-            .flat_map(|p| Self::words(p, table).iter())
-            .zip(vals)
-            .map(|(&w, &v)| (r_b.iter().copied().chain(bits_point(w, wv)).collect(), v))
-            .collect();
-        SegClaims { seg: h.seg, vars: h.lane_vars + h.stride_vars, lo: h.stride_vars, shared: lane.to_vec(), claims }
-    }
-
-    /// `In~` or `Out~` of the instance table at `point` from the hosts' values (`vals[h]`, port-major).
-    fn combine(&self, blocks: &[Block], n: usize, table: Boundary, point: &[BinExt], vals: &[Vec<BinExt>]) -> BinExt {
-        let (r_b, r_w, r_i) = (&point[..BIT_VARS], &point[BIT_VARS..ROW_VARS], &point[ROW_VARS..]);
-        let eq_w = eq_table(r_w);
-        let mut acc = BinExt::ZERO;
-        let mut weight = BinExt::ZERO;
+    /// Per-host port block selector weights `w_{h, p} = eq(r_i[lv_h..], off_{h, p} >> lv_h)` and
+    /// their sum `total_weight = sum_b w_b`.
+    fn block_weights(&self, blocks: &[Block], n: usize, r_i: &[BinExt]) -> (Vec<Vec<BinExt>>, BinExt) {
+        let mut by_lv_count: HashMap<usize, usize> = HashMap::new();
+        for b in blocks {
+            *by_lv_count.entry(self.hosts[b.host].lane_vars).or_insert(0) += 1;
+        }
+        let mut eq_hi_tables: HashMap<usize, Vec<BinExt>> = HashMap::new();
+        for (&lv, &cnt) in &by_lv_count {
+            let hi = n - lv;
+            if cnt * hi > (1usize << hi) {
+                eq_hi_tables.insert(lv, eq_table(&r_i[lv..]));
+            }
+        }
+        let mut host_weights: Vec<Vec<BinExt>> = self.hosts.iter().map(|h| vec![BinExt::ZERO; h.ports.len()]).collect();
+        let mut total_weight = BinExt::ZERO;
         for b in blocks {
             let lv = self.hosts[b.host].lane_vars;
-            let w = eq_eval(&r_i[lv..], &bits_point(b.off >> lv, n - lv));
-            let v = &vals[b.host][b.port * STATE_WORDS..(b.port + 1) * STATE_WORDS];
-            acc ^= w * v.iter().zip(&eq_w).fold(BinExt::ZERO, |s, (&x, &e)| s ^ (x * e));
-            weight ^= w;
+            let idx = b.off >> lv;
+            let w = match eq_hi_tables.get(&lv) {
+                Some(tab) => tab[idx],
+                None => eq_at_index(&r_i[lv..], idx),
+            };
+            host_weights[b.host][b.port] = w;
+            total_weight ^= w;
         }
-        if table == Boundary::Output {
-            let mut z: State = [0; STATE_WORDS];
-            keccak_p(&mut z, rounds_of(self.variant));
-            let eq_b = eq_table(r_b);
-            let zv = z.iter().zip(&eq_w).fold(BinExt::ZERO, |s, (&x, &e)| {
-                s ^ (e * (0..64).fold(BinExt::ZERO, |a, i| if x >> i & 1 == 1 { a ^ eq_b[i] } else { a }))
-            });
-            acc ^= (BinExt::ONE ^ weight) * zv;
+        (host_weights, total_weight)
+    }
+
+    /// Padding term `(1 - total_weight) * Z~(r_b, r_w)` (`Z = Keccak-p(0)` for `Output`, `0` for `Input`).
+    fn pad_term(&self, table: Boundary, r_b: &[BinExt], eq_w: &[BinExt], total_weight: BinExt) -> BinExt {
+        if table != Boundary::Output || total_weight == BinExt::ONE {
+            return BinExt::ZERO;
         }
-        acc
+        let mut z: State = [0; STATE_WORDS];
+        keccak_p(&mut z, rounds_of(self.variant));
+        let eq_b = eq_table(r_b);
+        let zv = z.iter().zip(eq_w).fold(BinExt::ZERO, |s, (&x, &e)| {
+            s ^ (e * (0..64).fold(BinExt::ZERO, |a, i| if x >> i & 1 == 1 { a ^ eq_b[i] } else { a }))
+        });
+        (BinExt::ONE ^ total_weight) * zv
+    }
+
+    /// The single gathered claim on host `h` at lane point `lane = r_i[..lv]` combining all ports
+    /// of `h` and all 25 state words via [`BilinearGather`].
+    fn host_claims<V: Val>(
+        h: &PermHost,
+        table: Boundary,
+        r_b: &[BinExt],
+        eq_w: &[BinExt],
+        port_weights: &[BinExt],
+        lane: &[BinExt],
+        val: V,
+    ) -> SegClaims<V, BilinearGather> {
+        let mut words = Vec::with_capacity(h.ports.len() * STATE_WORDS);
+        for p in &h.ports {
+            words.extend_from_slice(Self::words(p, table));
+        }
+        let gather = BilinearGather {
+            low: r_b.to_vec(),
+            row_w: port_weights.to_vec(),
+            col_w: eq_w[..STATE_WORDS].to_vec(),
+            words,
+        };
+        SegClaims {
+            seg: h.seg,
+            vars: h.lane_vars + h.stride_vars,
+            lo: h.stride_vars,
+            shared: lane.to_vec(),
+            claims: vec![(gather, val)],
+        }
+    }
+}
+
+struct TxGkrChannel<'a, 'b>(&'a mut Tx<'b>);
+
+impl GkrChannel for TxGkrChannel<'_, '_> {
+    #[inline]
+    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
+        self.0.send(label, vals)
+    }
+
+    #[inline]
+    fn draw(&mut self) -> BinExt {
+        self.0.draw_challenge()
+    }
+}
+
+struct AlgGkrWrap<'a, A>(&'a mut A);
+
+impl<A: Algebra> GkrAlgebra for AlgGkrWrap<'_, A> {
+    type V = A::V;
+
+    #[inline]
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<Self::V> {
+        self.0.recv(t, label, sent)
+    }
+
+    #[inline]
+    fn mul(&mut self, a: Self::V, b: Self::V) -> Self::V {
+        self.0.mul(a, b)
+    }
+
+    #[inline]
+    fn zero(&mut self, x: Self::V) -> bool {
+        self.0.zero(x)
     }
 }
 
@@ -255,10 +346,36 @@ impl CoProver for KeccakInPlaceCo {
     type Proof = KeccakInPlaceProof;
     type Error = KeccakInPlaceError;
 
-    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(KeccakInPlaceProof, Vec<Claim>), KeccakInPlaceError> {
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(KeccakInPlaceProof, Vec<Claim>), KeccakInPlaceError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl Coprocessor for KeccakInPlaceCo {
+    type Proof = KeccakInPlaceProof;
+    type Error = KeccakInPlaceError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        let (_, n) = self.blocks();
+        let gkr_sends = gkr_element_count(self.variant, n);
+        let batch_sends: usize = self.hosts.iter().map(|h| 2 * h.stride_vars + 1).sum();
+        let sends = gkr_sends + 2 * (self.hosts.len() + batch_sends);
+        HiddenShape {
+            sends,
+            products: self.variant.gkr_rounds(),
+        }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(KeccakInPlaceProof, Vec<Claim>), KeccakInPlaceError> {
         let layout = table.layout;
-        self.bind(layout, t)?;
-        let (blocks, n) = self.blocks();
+        let (blocks, n, r0) = tx.bind_public_header(|h| {
+            self.bind_header(layout, h)?;
+            let (blocks, n) = self.blocks();
+            h.absorb_small(b"keccak-bin-gkr/params", &[self.variant.tag(), n as u8]);
+            h.absorb_header(b"keccak-bin-gkr/statement-boundary", STATEMENT);
+            let r0 = h.draw_challenges(ROW_VARS + n);
+            Ok((blocks, n, r0))
+        })?;
         let mut inputs: Vec<State> = vec![[0; STATE_WORDS]; 1 << n];
         for b in &blocks {
             let h = &self.hosts[b.host];
@@ -269,38 +386,146 @@ impl CoProver for KeccakInPlaceCo {
                 inputs[b.off + u] = core::array::from_fn(|j| seg[u * lw + p.in_words[j]]);
             }
         }
-        let (boundary, gkr) = dsig_keccak_gkr::prove(self.variant, STATEMENT, &inputs, t);
+        let (boundary, gkr) = prove_with_r0(self.variant, &inputs, &r0, &mut TxGkrChannel(tx));
         let mut all_vals = Vec::with_capacity(boundary.claims.len());
-        let mut batches = Vec::new();
-        let mut claims = Vec::new();
+        let mut batches = Vec::with_capacity(boundary.claims.len() * self.hosts.len());
+        let mut claims = Vec::with_capacity(boundary.claims.len() * self.hosts.len());
         for c in &boundary.claims {
-            let (r_b, r_i) = (&c.point[..BIT_VARS], &c.point[ROW_VARS..]);
+            let (r_b, r_w, r_i) = (&c.point[..BIT_VARS], &c.point[BIT_VARS..ROW_VARS], &c.point[ROW_VARS..]);
             let eq_b = eq_table(r_b);
+            let eq_w = eq_table(r_w);
+            let (host_weights, _) = self.block_weights(&blocks, n, r_i);
             let mut folded = Vec::with_capacity(self.hosts.len());
-            let mut vals: Vec<Vec<BinExt>> = Vec::with_capacity(self.hosts.len());
-            for h in &self.hosts {
+            let mut true_vals = Vec::with_capacity(self.hosts.len());
+            for (hi, h) in self.hosts.iter().enumerate() {
                 let lane = &r_i[..h.lane_vars];
                 let m = fold_shared(table.segment(h.seg), h.lane_vars + h.stride_vars, h.stride_vars, lane);
-                vals.push(
-                    h.ports
-                        .iter()
-                        .flat_map(|p| Self::words(p, c.table).iter())
-                        .map(|&w| eq_b.iter().enumerate().fold(BinExt::ZERO, |acc, (b, &e)| acc ^ (e * m[(w << BIT_VARS) | b])))
-                        .collect(),
-                );
+                let host_val = h.ports.iter().zip(&host_weights[hi]).fold(BinExt::ZERO, |acc, (p, &wp)| {
+                    if wp == BinExt::ZERO {
+                        return acc;
+                    }
+                    let port_val = Self::words(p, c.table).iter().zip(&eq_w[..STATE_WORDS]).fold(BinExt::ZERO, |s, (&wd, &ew)| {
+                        let wv = eq_b.iter().enumerate().fold(BinExt::ZERO, |a, (b, &eb)| a ^ (eb * m[(wd << BIT_VARS) | b]));
+                        s ^ (ew * wv)
+                    });
+                    acc ^ (wp * port_val)
+                });
+                true_vals.push(host_val);
                 folded.push(m);
             }
-            let flat: Vec<BinExt> = vals.iter().flatten().copied().collect();
-            t.absorb_ext(LABEL_VALUES, &flat);
-            for ((h, v), m) in self.hosts.iter().zip(&vals).zip(folded) {
-                let g = Self::host_claims(h, c.table, r_b, &r_i[..h.lane_vars], v);
-                let (batch, claim) = PointerLinkCo::prove_batch(table, &g, Some(m), t);
+            let sent_vals = tx.send(LABEL_VALUES, &true_vals);
+            for (((hi, h), &val), m) in self.hosts.iter().enumerate().zip(&true_vals).zip(folded) {
+                let g = Self::host_claims(h, c.table, r_b, &eq_w, &host_weights[hi], &r_i[..h.lane_vars], val);
+                let (batch, claim) = PointerLinkCo::prove_batch_in(table, &g, Some(m), tx);
                 batches.push(batch);
                 claims.push(claim);
             }
-            all_vals.push(flat);
+            all_vals.push(sent_vals);
         }
         Ok((KeccakInPlaceProof { gkr, vals: all_vals, batches }, claims))
+    }
+
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &KeccakInPlaceProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, KeccakInPlaceError> {
+        self.bind(layout, t)?;
+        let (blocks, n) = self.blocks();
+        let r0 = dsig_keccak_gkr::bind_and_draw_r0(self.variant, 1 << n, STATEMENT, t).map_err(KeccakInPlaceError::Gkr)?;
+        let boundary = verify_with_r0(self.variant, 1 << n, &r0, &proof.gkr, &mut AlgGkrWrap(a), t)
+            .map_err(KeccakInPlaceError::Gkr)?;
+        self.verify_boundaries_in(layout, &blocks, n, &boundary, proof, a, t)
+    }
+}
+
+impl KeccakInPlaceCo {
+    /// Compute prover-side GKR linear/iota advice for deferred verification of `proof`.
+    pub fn collect_deferred_advice(
+        &self,
+        layout: &Layout,
+        proof: &KeccakInPlaceProof,
+        t: &mut BinTranscript,
+    ) -> Result<(Vec<Claim>, dsig_keccak_gkr::KeccakDeferredAdvice), KeccakInPlaceError> {
+        self.bind(layout, t)?;
+        let (blocks, n) = self.blocks();
+        let (boundary, advice) = dsig_keccak_gkr::collect_deferred_advice(self.variant, 1 << n, STATEMENT, &proof.gkr, t)
+            .map_err(KeccakInPlaceError::Gkr)?;
+        let claims = self.verify_boundaries(layout, &blocks, n, &boundary, proof, t)?;
+        Ok((claims, advice))
+    }
+
+    /// Deferred/holographic verifier for [`KeccakInPlaceCo`]: verifies the inner Keccak-GKR in
+    /// deferred mode (deferring all `theta + rho + pi` linear contractions and `iota` inner
+    /// products into `acc`), then checks the gathered host boundary values and host word batches.
+    pub fn verify_deferred(
+        &self,
+        layout: &Layout,
+        proof: &KeccakInPlaceProof,
+        advice: &dsig_keccak_gkr::KeccakDeferredAdvice,
+        acc: &mut dyn crate::carried_public::DeferredPublicEval,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<Claim>, KeccakInPlaceError> {
+        self.bind(layout, t)?;
+        let (blocks, n) = self.blocks();
+        let (boundary, obligations) =
+            dsig_keccak_gkr::verify_deferred(self.variant, 1 << n, STATEMENT, &proof.gkr, advice, t)
+                .map_err(KeccakInPlaceError::Gkr)?;
+        crate::carried_public::defer_keccak_obligations(&obligations, acc);
+        self.verify_boundaries(layout, &blocks, n, &boundary, proof, t)
+    }
+
+    fn verify_boundaries(
+        &self,
+        layout: &Layout,
+        blocks: &[Block],
+        n: usize,
+        boundary: &[dsig_keccak_gkr::BoundaryClaim],
+        proof: &KeccakInPlaceProof,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<Claim>, KeccakInPlaceError> {
+        self.verify_boundaries_in(layout, blocks, n, boundary, proof, &mut Plain, t)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn verify_boundaries_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        blocks: &[Block],
+        n: usize,
+        boundary: &[dsig_keccak_gkr::BoundaryClaim<A::V>],
+        proof: &KeccakInPlaceProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, KeccakInPlaceError> {
+        if boundary.len() != proof.vals.len()
+            || proof.batches.len() != boundary.len() * self.hosts.len()
+            || proof.vals.iter().any(|v| v.len() != self.hosts.len())
+            || boundary.iter().any(|c| c.table == Boundary::Midpoint || c.point.len() != ROW_VARS + n)
+        {
+            return Err(KeccakInPlaceError::ProofShape);
+        }
+        let mut claims = Vec::with_capacity(boundary.len() * self.hosts.len());
+        let mut batches = proof.batches.iter();
+        for (c, vals) in boundary.iter().zip(&proof.vals) {
+            let (r_b, r_w, r_i) = (&c.point[..BIT_VARS], &c.point[BIT_VARS..ROW_VARS], &c.point[ROW_VARS..]);
+            let eq_w = eq_table(r_w);
+            let (host_weights, total_weight) = self.block_weights(blocks, n, r_i);
+            let pad = self.pad_term(c.table, r_b, &eq_w, total_weight);
+            let hv = a.recv(t, LABEL_VALUES, vals);
+            let combined = hv.iter().fold(A::V::from(pad), |acc, v| acc + v.clone());
+            if !a.zero(combined + c.value.clone()) {
+                return Err(KeccakInPlaceError::Boundary);
+            }
+            for ((hi, h), val) in self.hosts.iter().enumerate().zip(hv) {
+                let g = Self::host_claims(h, c.table, r_b, &eq_w, &host_weights[hi], &r_i[..h.lane_vars], val);
+                let b = batches.next().ok_or(KeccakInPlaceError::ProofShape)?;
+                claims.push(PointerLinkCo::verify_batch_in(a, layout, &g, b, t).map_err(|_| KeccakInPlaceError::BatchFinal)?);
+            }
+        }
+        Ok(claims)
     }
 }
 
@@ -309,39 +534,7 @@ impl CoVerifier for KeccakInPlaceCo {
     type Error = KeccakInPlaceError;
 
     fn verify(&self, layout: &Layout, proof: &KeccakInPlaceProof, t: &mut BinTranscript) -> Result<Vec<Claim>, KeccakInPlaceError> {
-        self.bind(layout, t)?;
-        let (blocks, n) = self.blocks();
-        let boundary = dsig_keccak_gkr::verify(self.variant, 1 << n, STATEMENT, &proof.gkr, t).map_err(KeccakInPlaceError::Gkr)?;
-        let per_host: Vec<usize> = self.hosts.iter().map(|h| h.ports.len() * STATE_WORDS).collect();
-        let total: usize = per_host.iter().sum();
-        if boundary.len() != proof.vals.len()
-            || proof.batches.len() != boundary.len() * self.hosts.len()
-            || proof.vals.iter().any(|v| v.len() != total)
-            || boundary.iter().any(|c| c.table == Boundary::Midpoint || c.point.len() != ROW_VARS + n)
-        {
-            return Err(KeccakInPlaceError::ProofShape);
-        }
-        let mut claims = Vec::new();
-        let mut batches = proof.batches.iter();
-        for (c, flat) in boundary.iter().zip(&proof.vals) {
-            let mut vals = Vec::with_capacity(self.hosts.len());
-            let mut at = 0;
-            for &k in &per_host {
-                vals.push(flat[at..at + k].to_vec());
-                at += k;
-            }
-            if self.combine(&blocks, n, c.table, &c.point, &vals) != c.value {
-                return Err(KeccakInPlaceError::Boundary);
-            }
-            t.absorb_ext(LABEL_VALUES, flat);
-            let (r_b, r_i) = (&c.point[..BIT_VARS], &c.point[ROW_VARS..]);
-            for (h, v) in self.hosts.iter().zip(&vals) {
-                let g = Self::host_claims(h, c.table, r_b, &r_i[..h.lane_vars], v);
-                let b = batches.next().ok_or(KeccakInPlaceError::ProofShape)?;
-                claims.push(PointerLinkCo::verify_batch(layout, &g, b, t).map_err(|_| KeccakInPlaceError::BatchFinal)?);
-            }
-        }
-        Ok(claims)
+        self.verify_in(layout, proof, &mut Plain, t)
     }
 }
 
@@ -434,5 +627,113 @@ mod tests {
         let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).unwrap();
         sv.run(&co, &p, &mut t).unwrap();
         sv.finish(&opening, &mut t).unwrap();
+    }
+
+    /// 24 permutation ports in a single host (with padding up to 32 instances): boundary `vals`
+    /// stays at 1 field element per boundary (80 B total vs 48,000 B before gather folding), and
+    /// forging one bit in port 23 is rejected.
+    #[test]
+    fn keccak_in_place_24_ports_uses_single_gather_claim() {
+        let np = 24usize;
+        // `24 * 50 = 1200` words fits inside `2^11 = 2048` words (`stride_vars = 6 + 11 = 17`).
+        let (lv, stride, lw) = (1usize, 17usize, 2048usize);
+        let layout = Layout::new(&[("host", lv + stride)]).unwrap();
+        let mut words = vec![0u64; layout.words()];
+        let mut ports = Vec::with_capacity(np);
+        for p in 0..np {
+            let in_base = p * 50;
+            let out_base = in_base + 25;
+            ports.push(PermPort {
+                in_words: (in_base..in_base + 25).collect(),
+                out_words: (out_base..out_base + 25).collect(),
+            });
+            for u in 0..1usize << lv {
+                let mut s: State = core::array::from_fn(|j| ((p * 100 + u) as u64 + 1).wrapping_mul(0x517cc1b727220a95) ^ j as u64);
+                words[u * lw + in_base..u * lw + in_base + 25].copy_from_slice(&s);
+                keccak_p(&mut s, 12);
+                words[u * lw + out_base..u * lw + out_base + 25].copy_from_slice(&s);
+            }
+        }
+        let co = KeccakInPlaceCo::new(&layout, Variant::TurboShake12, vec![PermHost { seg: SegId(0), lane_vars: lv, stride_vars: stride, ports }]).unwrap();
+        let mut t = BinTranscript::new(b"k24");
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"", &mut t).unwrap();
+        let proof = sp.run(&co, &mut XofRng::from_seed([11; 32]), &mut t).unwrap();
+        let opening = sp.open(&mut t).unwrap();
+        // Constant 1 gathered value per boundary (2 total) and 1 batch per boundary (2 total)!
+        assert_eq!(proof.vals.len(), 2);
+        assert_eq!(proof.vals[0].len(), 1);
+        assert_eq!(proof.vals[1].len(), 1);
+        assert_eq!(proof.batches.len(), 2);
+        let mut tv = BinTranscript::new(b"k24");
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"", &mut tv).unwrap();
+        sv.run(&co, &proof, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
+
+        // Tampering with the single gathered boundary value fails `Boundary`.
+        let mut bad_pf = proof.clone();
+        bad_pf.vals[0][0] ^= BinExt::ONE;
+        let mut tv_bad = BinTranscript::new(b"k24");
+        let mut sv_bad = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"", &mut tv_bad).unwrap();
+        assert!(matches!(sv_bad.run(&co, &bad_pf, &mut tv_bad), Err(crate::slab::SlabError::Coprocessor(KeccakInPlaceError::Boundary))));
+
+        // Forging one bit of port 23's output in lane 1 is caught end-to-end.
+        let mut forged = words;
+        forged[lw + 23 * 50 + 25 + 12] ^= 1 << 7;
+        let mut tf = BinTranscript::new(b"k24-forged");
+        let mut spf = SlabProver::commit(layout.clone(), forged, BinTarget::Classical128, b"", &mut tf).unwrap();
+        let pff = spf.run(&co, &mut XofRng::from_seed([12; 32]), &mut tf).unwrap();
+        let openf = spf.open(&mut tf).unwrap();
+        let mut tvf = BinTranscript::new(b"k24-forged");
+        let mut svf = SlabVerifier::new(layout, &openf.commitment, BinTarget::Classical128, b"", &mut tvf).unwrap();
+        let res = svf.run(&co, &pff, &mut tvf).and_then(|()| svf.finish(&openf, &mut tvf).map_err(crate::slab::SlabError::from));
+        assert!(res.is_err(), "forged port 23 output must be rejected");
+    }
+
+    #[test]
+    fn keccak_in_place_hiding_mode_accepts_simulates_and_refuses_lie() {
+        use crate::hidden::harness::{Cheat, false_checks_are_refused, one_view_two_witnesses, run as run_hid, run_tampered};
+        use crate::zk::ZkPcsMode;
+
+        let (layout, wa, co) = setup(|_, _| {});
+        let (_, wb, _) = setup(|w, l| {
+            let start = l.word_range(SegId(0)).start;
+            let mut s: State = core::array::from_fn(|j| (j as u64 + 777).wrapping_mul(0x517c_c1b7_2722_0a95));
+            w[start..start + 25].copy_from_slice(&s);
+            keccak_p(&mut s, 12);
+            w[start + 32..start + 57].copy_from_slice(&s);
+        });
+        run_hid(&layout, &wa, &co, ZkPcsMode::Uniform, Cheat::default()).unwrap();
+        one_view_two_witnesses(&layout, &co, &wa, &wb, &|pf| {
+            let mut out = Vec::new();
+            out.extend_from_slice(pf.gkr.top());
+            for l in pf.gkr.layers() {
+                out.extend_from_slice(&l.product);
+                out.extend_from_slice(&l.packs);
+                out.extend_from_slice(&l.positions);
+                out.extend_from_slice(&l.values);
+            }
+            out.extend_from_slice(pf.gkr.bottom());
+            out.extend_from_slice(pf.gkr.below());
+            for (vals, bs) in pf.vals.iter().zip(pf.batches.chunks_exact(co.hosts.len())) {
+                out.extend_from_slice(vals);
+                for b in bs {
+                    for r in &b.rounds {
+                        out.extend_from_slice(r);
+                    }
+                    out.push(b.value);
+                }
+            }
+            out
+        });
+
+        let (_, forged, _) = setup(|w, l| w[l.word_range(SegId(1)).start + 3 * 128 + 96 + 7] ^= 1 << 40);
+        assert_eq!(run_hid(&layout, &forged, &co, ZkPcsMode::Uniform, Cheat::default()).unwrap_err(), "prove: Masks");
+        false_checks_are_refused(&layout, &forged, &co, ZkPcsMode::Uniform).unwrap();
+        assert!(
+            run_tampered(&layout, &wa, &co, ZkPcsMode::Uniform, Cheat::default(), &|pf| {
+                pf.tamper_for_test(|inner, _, _, _| inner.vals[0][0] ^= BinExt::ONE);
+            })
+            .is_err()
+        );
     }
 }

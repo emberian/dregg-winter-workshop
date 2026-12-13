@@ -38,7 +38,9 @@
 //! `nonlinear_falsifiers --mode picard [--prompts 2] [--tokens 6] [--threads N] [--json PATH]`.
 //! Qwen from `QWEN35_SNAPSHOT_DIR` or the HF cache; Bonsai from `BONSAI27B_DIR`.
 
-use dark_pouw::bonsai_ternary_pouw::{f16_to_f32, signed_fwht_f32, BonsaiPacked, IntWeight, GROUP, HADAMARD_BLOCK};
+use bonsai_model::hadamard::{signed_fwht_f32, HADAMARD_BLOCK};
+use bonsai_model::model::{embed_rows_from, f32s, rmsnorm, TernaryProj, D as BD, I as BI};
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::limb_gemm::{gemm_at_w, transpose};
 use dark_pouw::par::{num_threads, par_map, set_num_threads};
 use dark_pouw::qwen35_clear::{proj_f32_rm, rmsnorm_zero_centred, silu, ClearLayer, EMBED_TENSOR, FINAL_NORM_TENSOR};
@@ -404,73 +406,10 @@ fn qwen_lut(json: &mut Vec<String>) -> Result<(), String> {
 }
 
 // ------------------------------------------------------------------------------------------------------------------
-// Bonsai 27B layer 0
+// Bonsai 27B layer 0 (reuses canonical `bonsai_model::model::{TernaryProj, embed_rows_from, rmsnorm}`)
 // ------------------------------------------------------------------------------------------------------------------
 
-const BD: usize = 5120;
-const BI: usize = 17408;
 const BLAYER: &str = "language_model.model.layers.0.";
-const BEMBED: &str = "language_model.model.embed_tokens.";
-
-fn u32s(b: &[u8]) -> Vec<u32> {
-    b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-}
-fn u16s(b: &[u8]) -> Vec<u16> {
-    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
-}
-fn f32s(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-}
-
-struct BProj {
-    codes: Vec<i8>,
-    scales: Vec<f32>,
-    signs: Vec<i8>,
-    rows: usize,
-    cols: usize,
-}
-
-impl BProj {
-    fn load(sh: &SafetensorsShard, name: &str, rows: usize, cols: usize) -> Result<Self, String> {
-        let rd = |s: &str| sh.read_raw(&format!("{BLAYER}{name}.{s}"));
-        let (words, scales, biases) = (u32s(&rd("weight")?), u16s(&rd("scales")?), u16s(&rd("biases")?));
-        let signs = f32s(&rd("signs")?).iter().map(|&s| if s < 0.0 { -1 } else { 1 }).collect();
-        let (codes, scales) = BonsaiPacked { rows, cols, words: &words, scales: &scales, biases: &biases }.ternary()?;
-        Ok(Self { codes, scales, signs, rows, cols })
-    }
-    fn dense(&self) -> Vec<f32> {
-        let g = self.cols / GROUP;
-        par_map(self.rows, |r| (0..self.cols).map(|c| self.codes[r * self.cols + c] as f32 * self.scales[r * g + c / GROUP]).collect::<Vec<f32>>()).concat()
-    }
-}
-
-fn bonsai_embed(sh: &SafetensorsShard, ids: &[u32]) -> Result<Vec<f32>, String> {
-    let rows: Vec<usize> = ids.iter().map(|&i| i as usize).collect();
-    let words = u32s(&sh.read_rows_raw(&format!("{BEMBED}weight"), &rows)?);
-    let scales = u16s(&sh.read_rows_raw(&format!("{BEMBED}scales"), &rows)?);
-    let biases = u16s(&sh.read_rows_raw(&format!("{BEMBED}biases"), &rows)?);
-    let signs: Vec<i8> = f32s(&sh.read_raw(&format!("{BEMBED}signs"))?).iter().map(|&s| if s < 0.0 { -1 } else { 1 }).collect();
-    let g = BD / GROUP;
-    let mut out = vec![0f32; ids.len() * BD];
-    let ones = vec![1i8; BD];
-    for r in 0..ids.len() {
-        let row = &mut out[r * BD..(r + 1) * BD];
-        for (w, &word) in words[r * BD / 16..(r + 1) * BD / 16].iter().enumerate() {
-            for lane in 0..16 {
-                let c = 16 * w + lane;
-                let q = ((word >> (2 * lane)) & 3) as f32;
-                row[c] = q * f16_to_f32(scales[r * g + c / GROUP]) + f16_to_f32(biases[r * g + c / GROUP]);
-            }
-        }
-        signed_fwht_f32(row, &ones, HADAMARD_BLOCK);
-        for (v, &s) in row.iter_mut().zip(&signs) {
-            if s < 0 {
-                *v = -*v;
-            }
-        }
-    }
-    Ok(out)
-}
 
 fn cos_rel(a: &[f32], b: &[f32]) -> (f64, f64) {
     let (mut ab, mut aa, mut bb, mut dd) = (0f64, 0f64, 0f64, 0f64);
@@ -489,8 +428,11 @@ fn bonsai_lut(json: &mut Vec<String>) -> Result<(), String> {
     let esh = SafetensorsShard::open(&dir.join("embed_tokens.safetensors"))?;
     let tok = QwenBpeTokenizer::from_file(&dir.join("tokenizer.json"))?;
     let ln_post = f32s(&sh.read_raw(&format!("{BLAYER}post_attention_layernorm.weight"))?);
-    let (gate, up, down) = (BProj::load(&sh, "mlp.gate_proj", BI, BD)?, BProj::load(&sh, "mlp.up_proj", BI, BD)?, BProj::load(&sh, "mlp.down_proj", BD, BI)?);
-    let (wg, wu, wd) = (gate.dense(), up.dense(), down.dense());
+    let (gate, up, down) = (
+        TernaryProj::load(&sh, "mlp.gate_proj", BI, BD)?,
+        TernaryProj::load(&sh, "mlp.up_proj", BI, BD)?,
+        TernaryProj::load(&sh, "mlp.down_proj", BD, BI)?,
+    );
     let lq = 12;
     let ig = IntWeight::from_ternary("gate", &gate.codes, &gate.scales, BI, BD, lq);
     let iu = IntWeight::from_ternary("up", &up.codes, &up.scales, BI, BD, lq);
@@ -498,13 +440,8 @@ fn bonsai_lut(json: &mut Vec<String>) -> Result<(), String> {
     let int = IntMlp::new(BD, BI, ig.w.clone(), ig.col_scale.clone(), iu.w.clone(), iu.col_scale.clone());
     // `x = RMSNorm(h) * ln_post`, rotated into the weights' Hadamard basis.
     let norm_rot = |h: &[f32], t: usize| -> Vec<f32> {
-        let mut xn = vec![0f32; t * BD];
+        let mut xn = rmsnorm(h, &ln_post, BD);
         for r in 0..t {
-            let row = &h[r * BD..(r + 1) * BD];
-            let inv = 1.0 / ((row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / BD as f64 + 1e-6).sqrt());
-            for j in 0..BD {
-                xn[r * BD + j] = (row[j] as f64 * inv) as f32 * ln_post[j];
-            }
             signed_fwht_f32(&mut xn[r * BD..(r + 1) * BD], &gate.signs, HADAMARD_BLOCK);
         }
         xn
@@ -527,11 +464,11 @@ fn bonsai_lut(json: &mut Vec<String>) -> Result<(), String> {
             })
             .concat()
         } else {
-            proj_f32_rm(&a, t, &wd, BD, BI)
+            down.apply(&a, t)
         }
     };
     let calib = tok.encode(CALIB_TEXT)?;
-    let xc = norm_rot(&bonsai_embed(&esh, &calib)?, calib.len());
+    let xc = norm_rot(&embed_rows_from(&esh, &calib)?, calib.len());
     let xmax = xc.iter().fold(0f32, |a, &v| a.max(v.abs()));
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let smax_for = |s_x: f32| -> f32 {
@@ -542,9 +479,9 @@ fn bonsai_lut(json: &mut Vec<String>) -> Result<(), String> {
     println!("bonsai layer 0: calibration {} tokens, max|x| {xmax:.4}", calib.len());
     let ids: Vec<u32> = EVAL_TEXTS.iter().map(|t| tok.encode(t)).collect::<Result<Vec<_>, _>>()?.concat();
     let t = ids.len();
-    let x = norm_rot(&bonsai_embed(&esh, &ids)?, t);
-    let g = proj_f32_rm(&x, t, &wg, BI, BD);
-    let u = proj_f32_rm(&x, t, &wu, BI, BD);
+    let x = norm_rot(&embed_rows_from(&esh, &ids)?, t);
+    let g = gate.apply(&x, t);
+    let u = up.apply(&x, t);
     let act_ref: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| silu(a) * b).collect();
     let y_ref = down_of(&act_ref, t, false);
     for (var, hr) in CONFIGS.into_iter().filter(|c| c.0 != Variant::Ref) {

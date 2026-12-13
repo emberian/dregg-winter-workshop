@@ -23,7 +23,9 @@
 //! operand word and `65` records of [`MUL_RECORD_WORDS`] words, then the flat-read auxiliaries,
 //! then per block `count` instances of a power-of-two aligned run of auxiliaries.
 
-use crate::field::{EXT3_BYTES, Ext3};
+#[cfg(test)]
+use crate::field::EXT3_BYTES;
+use crate::field::{Ext3, SlabExt};
 use crate::wprg::{LeanShiftOp, MAX_ROW_VARS, MAX_WORD_VARS, WprgView};
 
 pub const SLBC_MAGIC: &[u8; 4] = b"SLBC";
@@ -1233,67 +1235,72 @@ impl LowerSink for SlirChecker<'_> {
 // Closed-form block sums (verifier side; `ws` is a caller-owned scratch byte region).
 // ---------------------------------------------------------------------------------------------
 
-#[inline(always)]
-fn ws_rd(b: &[u8], off: usize) -> Ext3 {
-    Ext3::from_bytes(b[off..off + EXT3_BYTES].try_into().unwrap())
-}
-
-#[inline(always)]
-fn ws_wr(b: &mut [u8], off: usize, v: Ext3) {
-    b[off..off + EXT3_BYTES].copy_from_slice(&v.to_bytes());
+/// Generic `eq(r, idx)` on the hypercube over [`SlabExt`]: zero when `idx` has bits beyond `r.len()`.
+#[inline]
+pub fn eq_at_index_in_range_f<F: SlabExt>(r: &[F], idx: usize) -> F {
+    if r.len() < usize::BITS as usize && (idx >> r.len()) != 0 {
+        return F::ZERO;
+    }
+    crate::field::eq_at_index_f(r, idx)
 }
 
 /// `eq(r, idx)` on the hypercube: zero when `idx` has bits beyond `r.len()`.
 #[inline]
 pub fn eq_at_index_in_range(r: &[Ext3], idx: usize) -> Ext3 {
-    if r.len() < usize::BITS as usize && (idx >> r.len()) != 0 {
-        return Ext3::ZERO;
-    }
-    crate::field::eq_at_index(r, idx)
+    eq_at_index_in_range_f(r, idx)
 }
 
-/// `sum_{x < limit} eq(a, x)` in `O(a.len())` multiplications.
-pub fn eq_prefix_sum(a: &[Ext3], limit: usize) -> Ext3 {
+/// Generic `sum_{x < limit} eq(a, x)` in `O(a.len())` multiplications over [`SlabExt`].
+pub fn eq_prefix_sum_f<F: SlabExt>(a: &[F], limit: usize) -> F {
     let n = a.len();
     if limit == 0 {
-        return Ext3::ZERO;
+        return F::ZERO;
     }
     if n < usize::BITS as usize && limit >= (1usize << n) {
-        return Ext3::ONE;
+        return F::ONE;
     }
-    let mut prefix = Ext3::ONE;
-    let mut acc = Ext3::ZERO;
+    let mut prefix = F::ONE;
+    let mut acc = F::ZERO;
     for k in (0..n).rev() {
         if (limit >> k) & 1 == 1 {
-            acc ^= prefix * (Ext3::ONE ^ a[k]);
+            acc ^= prefix * (F::ONE ^ a[k]);
             prefix *= a[k];
         } else {
-            prefix *= Ext3::ONE ^ a[k];
+            prefix *= F::ONE ^ a[k];
         }
     }
     acc
 }
 
-/// `sum_{r < count} eq(r_r, r) * sum_k bit_w[k] * bit(idx_base + r, k)` by a carry automaton
-/// over the 64 bit positions, with `bit_w` the 64 `Ext3` entries at `ws[w_off..]`.
-pub fn eval_index_bit_sum(r_r: &[Ext3], count: usize, idx_base: usize, ws: &[u8], w_off: usize) -> Ext3 {
+/// `sum_{x < limit} eq(a, x)` in `O(a.len())` multiplications.
+pub fn eq_prefix_sum(a: &[Ext3], limit: usize) -> Ext3 {
+    eq_prefix_sum_f(a, limit)
+}
+
+/// Generic `sum_{r < count} eq(r_r, r) * sum_k bit_w[k] * bit(idx_base + r, k)` over [`SlabExt`].
+pub fn eval_index_bit_sum_f<F: SlabExt>(
+    r_r: &[F],
+    count: usize,
+    idx_base: usize,
+    ws: &[u8],
+    w_off: usize,
+) -> F {
     if count == 0 {
-        return Ext3::ZERO;
+        return F::ZERO;
     }
     let iv = r_r.len();
     let idx = idx_base as u64;
-    // State `(carry, cmp)`: `cmp = 1` while the low bits of `r` are `>= ` those of `count`.
     let full = iv < usize::BITS as usize && count >= (1usize << iv);
-    let mut weight = [[Ext3::ZERO; 2]; 2];
-    let mut acc = [[Ext3::ZERO; 2]; 2];
-    weight[0][if full { 0 } else { 1 }] = Ext3::ONE;
+    let mut weight = [[F::ZERO; 2]; 2];
+    let mut acc = [[F::ZERO; 2]; 2];
+    weight[0][if full { 0 } else { 1 }] = F::ONE;
     for k in 0..64 {
-        let bw = ws_rd(ws, w_off + k * EXT3_BYTES);
+        let bw = F::read_le(ws, w_off + k * F::BYTES);
         let bk = ((idx >> k) & 1) as usize;
-        let mut nw = [[Ext3::ZERO; 2]; 2];
-        let mut na = [[Ext3::ZERO; 2]; 2];
+        let mut nw = [[F::ZERO; 2]; 2];
+        let mut na = [[F::ZERO; 2]; 2];
         if k < iv {
-            let rw = [Ext3::ONE ^ r_r[k], r_r[k]];
+            let rw = [F::ONE ^ r_r[k], r_r[k]];
             let ck = (count >> k) & 1;
             for carry in 0..2 {
                 for cmp in 0..2 {
@@ -1336,6 +1343,103 @@ pub fn eval_index_bit_sum(r_r: &[Ext3], count: usize, idx_base: usize, ws: &[u8]
     acc[0][0] ^ acc[1][0]
 }
 
+/// `sum_{r < count} eq(r_r, r) * sum_k bit_w[k] * bit(idx_base + r, k)` by a carry automaton
+/// over the 64 bit positions, with `bit_w` the 64 `Ext3` entries at `ws[w_off..]`.
+pub fn eval_index_bit_sum(r_r: &[Ext3], count: usize, idx_base: usize, ws: &[u8], w_off: usize) -> Ext3 {
+    eval_index_bit_sum_f(r_r, count, idx_base, ws, w_off)
+}
+
+/// Generic carry-automaton evaluation over [`SlabExt`].
+#[allow(clippy::too_many_arguments)]
+pub fn affine_cluster_sum_f<F: SlabExt>(
+    ws: &mut [u8],
+    off: usize,
+    r_r: &[F],
+    count: usize,
+    rho_hi: &[F],
+    base_hi: usize,
+    s_odd: usize,
+    d_len: usize,
+) -> Option<F> {
+    let iv = r_r.len();
+    if count == 0 || d_len == 0 || d_len > DP_CAP || iv > rho_hi.len() {
+        return None;
+    }
+    let arr = |k: usize| off + k * DP_CAP * F::BYTES;
+    let at = |k: usize, c: usize| arr(k) + c * F::BYTES;
+    let full = iv < usize::BITS as usize && count == (1usize << iv);
+    let (mut ge, mut ge_n, mut lt, mut lt_n) = (0usize, 1usize, 2usize, 3usize);
+    let mut len = d_len;
+    if !full {
+        ws[arr(lt)..arr(lt) + len * F::BYTES].fill(0);
+    }
+    for k in 0..iv {
+        let bk = (base_hi >> k) & 1;
+        let (r0, r1) = (F::ONE ^ r_r[k], r_r[k]);
+        let (w0, w1) = (F::ONE ^ rho_hi[k], rho_hi[k]);
+        let wt = [[r0 * w0, r0 * w1], [r1 * w0, r1 * w1]];
+        let next_len = ((len + s_odd) >> 1) + 1;
+        if next_len > DP_CAP {
+            return None;
+        }
+        ws[arr(ge_n)..arr(ge_n) + next_len * F::BYTES].fill(0);
+        if !full {
+            ws[arr(lt_n)..arr(lt_n) + next_len * F::BYTES].fill(0);
+        }
+        let ck = (count >> k) & 1;
+        for c in 0..len {
+            let s0 = bk + c;
+            let s1 = s0 + s_odd;
+            let v_ge = F::read_le(ws, at(ge, c));
+            if full {
+                if v_ge.is_zero() {
+                    continue;
+                }
+                let x0 = F::read_le(ws, at(ge_n, s0 >> 1)) ^ (v_ge * wt[0][s0 & 1]);
+                x0.write_le(ws, at(ge_n, s0 >> 1));
+                let x1 = F::read_le(ws, at(ge_n, s1 >> 1)) ^ (v_ge * wt[1][s1 & 1]);
+                x1.write_le(ws, at(ge_n, s1 >> 1));
+                continue;
+            }
+            let v_lt = F::read_le(ws, at(lt, c));
+            if v_lt.is_zero() && v_ge.is_zero() {
+                continue;
+            }
+            let both = v_lt ^ v_ge;
+            let add = |ws: &mut [u8], dst: usize, slot: usize, v: F, w: F| {
+                if !v.is_zero() {
+                    let x = F::read_le(ws, at(dst, slot)) ^ (v * w);
+                    x.write_le(ws, at(dst, slot));
+                }
+            };
+            let (w_lo, w_hi) = (wt[0][s0 & 1], wt[1][s1 & 1]);
+            if ck == 1 {
+                add(ws, lt_n, s0 >> 1, both, w_lo);
+                add(ws, lt_n, s1 >> 1, v_lt, w_hi);
+                add(ws, ge_n, s1 >> 1, v_ge, w_hi);
+            } else {
+                add(ws, lt_n, s0 >> 1, v_lt, w_lo);
+                add(ws, ge_n, s0 >> 1, v_ge, w_lo);
+                add(ws, ge_n, s1 >> 1, both, w_hi);
+            }
+        }
+        core::mem::swap(&mut ge, &mut ge_n);
+        core::mem::swap(&mut lt, &mut lt_n);
+        len = next_len;
+    }
+    let tail = &rho_hi[iv..];
+    let hi_base = base_hi >> iv;
+    let src = if full { ge } else { lt };
+    let mut acc = F::ZERO;
+    for c in 0..len {
+        let v = F::read_le(ws, at(src, c));
+        if !v.is_zero() {
+            acc ^= v * eq_at_index_in_range_f(tail, hi_base + c);
+        }
+    }
+    Some(acc)
+}
+
 /// Carry-automaton evaluation of
 /// `sum_d init[d] * sum_{r < count} eq(r_r, r) * eq(rho_hi, base_hi + d + r * s_odd)`.
 ///
@@ -1353,86 +1457,7 @@ pub fn affine_cluster_sum(
     s_odd: usize,
     d_len: usize,
 ) -> Option<Ext3> {
-    let iv = r_r.len();
-    if count == 0 || d_len == 0 || d_len > DP_CAP || iv > rho_hi.len() {
-        return None;
-    }
-    let arr = |k: usize| off + k * DP_CAP * EXT3_BYTES;
-    let at = |k: usize, c: usize| arr(k) + c * EXT3_BYTES;
-    let full = iv < usize::BITS as usize && count == (1usize << iv);
-    // Arrays: `ge_cur = 0`, `ge_nxt = 1`, `lt_cur = 2`, `lt_nxt = 3` (`ge` alone when `full`).
-    let (mut ge, mut ge_n, mut lt, mut lt_n) = (0usize, 1usize, 2usize, 3usize);
-    let mut len = d_len;
-    if !full {
-        ws[arr(lt)..arr(lt) + len * EXT3_BYTES].fill(0);
-    }
-    for k in 0..iv {
-        let bk = (base_hi >> k) & 1;
-        let (r0, r1) = (Ext3::ONE ^ r_r[k], r_r[k]);
-        let (w0, w1) = (Ext3::ONE ^ rho_hi[k], rho_hi[k]);
-        let wt = [[r0 * w0, r0 * w1], [r1 * w0, r1 * w1]];
-        let next_len = ((len + s_odd) >> 1) + 1;
-        if next_len > DP_CAP {
-            return None;
-        }
-        ws[arr(ge_n)..arr(ge_n) + next_len * EXT3_BYTES].fill(0);
-        if !full {
-            ws[arr(lt_n)..arr(lt_n) + next_len * EXT3_BYTES].fill(0);
-        }
-        let ck = (count >> k) & 1;
-        for c in 0..len {
-            let s0 = bk + c;
-            let s1 = s0 + s_odd;
-            let v_ge = ws_rd(ws, at(ge, c));
-            if full {
-                if v_ge.is_zero() {
-                    continue;
-                }
-                let x0 = ws_rd(ws, at(ge_n, s0 >> 1)) ^ (v_ge * wt[0][s0 & 1]);
-                ws_wr(ws, at(ge_n, s0 >> 1), x0);
-                let x1 = ws_rd(ws, at(ge_n, s1 >> 1)) ^ (v_ge * wt[1][s1 & 1]);
-                ws_wr(ws, at(ge_n, s1 >> 1), x1);
-                continue;
-            }
-            let v_lt = ws_rd(ws, at(lt, c));
-            if v_lt.is_zero() && v_ge.is_zero() {
-                continue;
-            }
-            let both = v_lt ^ v_ge;
-            let add = |ws: &mut [u8], dst: usize, slot: usize, v: Ext3, w: Ext3| {
-                if !v.is_zero() {
-                    let x = ws_rd(ws, at(dst, slot)) ^ (v * w);
-                    ws_wr(ws, at(dst, slot), x);
-                }
-            };
-            let (w_lo, w_hi) = (wt[0][s0 & 1], wt[1][s1 & 1]);
-            if ck == 1 {
-                // `r`'s bit `0 < 1` makes it smaller; bit `1 == 1` keeps the comparison.
-                add(ws, lt_n, s0 >> 1, both, w_lo);
-                add(ws, lt_n, s1 >> 1, v_lt, w_hi);
-                add(ws, ge_n, s1 >> 1, v_ge, w_hi);
-            } else {
-                // `r`'s bit `0 == 0` keeps the comparison; bit `1 > 0` makes it larger.
-                add(ws, lt_n, s0 >> 1, v_lt, w_lo);
-                add(ws, ge_n, s0 >> 1, v_ge, w_lo);
-                add(ws, ge_n, s1 >> 1, both, w_hi);
-            }
-        }
-        core::mem::swap(&mut ge, &mut ge_n);
-        core::mem::swap(&mut lt, &mut lt_n);
-        len = next_len;
-    }
-    let tail = &rho_hi[iv..];
-    let hi_base = base_hi >> iv;
-    let src = if full { ge } else { lt };
-    let mut acc = Ext3::ZERO;
-    for c in 0..len {
-        let v = ws_rd(ws, at(src, c));
-        if !v.is_zero() {
-            acc ^= v * eq_at_index_in_range(tail, hi_base + c);
-        }
-    }
-    Some(acc)
+    affine_cluster_sum_f(ws, off, r_r, count, rho_hi, base_hi, s_odd, d_len)
 }
 
 #[cfg(test)]

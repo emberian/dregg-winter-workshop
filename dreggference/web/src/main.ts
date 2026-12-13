@@ -1,0 +1,736 @@
+import {
+  DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean, objectNumber,
+  objectString, objectValue,
+} from "./api";
+import type { JsonObject } from "./api";
+import {
+  base64ToBytes, bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
+  asArrayBuffer, hexToBytes, parseDecimal, randomBytes, textBytes,
+} from "./encoding";
+import { associationWitness, readNetworkStatus, readSync } from "./sync";
+import type { AssetInfo, AssetKey, NetworkInfo, SyncInfo } from "./sync";
+import {
+  VaultWasm, associationProofToJson, descriptorFromBytes, encodeCoReceiptTerms,
+  makeStandardNote, spendProofToJson,
+} from "./vault";
+import type {
+  DiscoveredNote, PoiWitnessInput, QuadPathStep, VaultInput, WalletDescriptor,
+} from "./vault";
+import {
+  createDemoPasskey, createHardwarePasskey, demoPasskeyAvailable, unlockHardwarePasskey,
+} from "./webauthn_prf";
+
+function byId<T extends HTMLElement>(id: string): T {
+  const element = document.getElementById(id);
+  if (!element) throw new Error(`Missing application element: ${id}`);
+  return element as T;
+}
+
+function input(id: string): HTMLInputElement { return byId<HTMLInputElement>(id); }
+function select(id: string): HTMLSelectElement { return byId<HTMLSelectElement>(id); }
+function textarea(id: string): HTMLTextAreaElement { return byId<HTMLTextAreaElement>(id); }
+function button(id: string): HTMLButtonElement { return byId<HTMLButtonElement>(id); }
+function setText(id: string, value: string): void { byId(id).textContent = value; }
+
+function shortHash(bytes: Uint8Array): string {
+  const hex = bytesToHex(bytes);
+  return `${hex.slice(0, 10)}…${hex.slice(-8)}`;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "Unexpected application error.";
+}
+
+let toastTimer = 0;
+function toast(message: string, error = false): void {
+  const element = byId("toast");
+  element.textContent = message;
+  element.classList.toggle("error", error);
+  element.hidden = false;
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { element.hidden = true; }, error ? 9000 : 4500);
+}
+
+function setBusy(element: HTMLButtonElement, busy: boolean): void {
+  element.disabled = busy;
+  element.classList.toggle("is-busy", busy);
+  element.setAttribute("aria-busy", String(busy));
+}
+
+interface ResultContent {
+  title: string;
+  fields?: [string, string][];
+  signature?: string;
+  output?: string;
+  error?: boolean;
+}
+
+function showResult(id: string, content: ResultContent): void {
+  const container = byId(id);
+  const fragment = document.createDocumentFragment();
+  const title = document.createElement("div");
+  title.className = "result-title";
+  title.textContent = `${content.error ? "×" : "✓"} ${content.title}`;
+  fragment.append(title);
+  if (content.fields?.length) {
+    const list = document.createElement("dl");
+    list.className = "result-kv";
+    for (const [key, value] of content.fields) {
+      const term = document.createElement("dt");
+      const detail = document.createElement("dd");
+      term.textContent = key;
+      detail.textContent = value;
+      list.append(term, detail);
+    }
+    fragment.append(list);
+  }
+  if (content.signature) {
+    const link = document.createElement("a");
+    link.className = "explorer-link";
+    link.href = explorerTransactionUrl(content.signature);
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "View confirmed Devnet transaction ↗";
+    fragment.append(link);
+  }
+  if (content.output) {
+    const output = document.createElement("pre");
+    output.textContent = content.output;
+    fragment.append(output);
+  }
+  container.classList.toggle("error", content.error === true);
+  container.classList.toggle("success", content.error !== true);
+  container.replaceChildren(fragment);
+  container.hidden = false;
+}
+
+const api = new DreggFiApi(configuredApiBase());
+const modulePromise = VaultWasm.load();
+modulePromise.catch(() => undefined);
+
+let network: NetworkInfo | undefined;
+let syncState: SyncInfo | undefined;
+let vault: VaultWasm | undefined;
+let descriptor: WalletDescriptor | undefined;
+let credentialId = "";
+const notes = new Map<string, DiscoveredNote>();
+let spentNullifiers = new Set<string>();
+
+interface PaywordChannel {
+  tabId: Uint8Array;
+  payRoot: Uint8Array;
+  nextTick: number;
+  maxTicks: number;
+  unitPrice: bigint;
+}
+let paywordChannel: PaywordChannel | undefined;
+
+function updateNetworkPresence(online: boolean): void {
+  byId("network-dot").className = `status-dot ${online ? "online" : "offline"}`;
+  setText("network-label", online ? "DEVNET · CONNECTED" : "DEVNET · UNAVAILABLE");
+  document.querySelectorAll(".live-tag .status-dot").forEach((dot) => { dot.className = `status-dot ${online ? "online" : "offline"}`; });
+}
+
+function renderNetwork(): void {
+  if (!network) return;
+  setText("hero-pool-root", network.poolRoot ? shortHash(network.poolRoot) : "Not initialized");
+  byId("hero-pool-root").setAttribute("title", network.poolRoot ? bytesToHex(network.poolRoot) : "");
+  setText("hero-leaf-count", network.leafCount.toLocaleString());
+  setText("hero-spine-tip", network.spineTip.toLocaleString());
+  setText("network-program", network.programId ? `Program ${network.programId.slice(0, 5)}…${network.programId.slice(-4)}` : "DreggFi Devnet Program");
+  const link = byId<HTMLAnchorElement>("program-link");
+  if (network.programId && /^[1-9A-HJ-NP-Za-km-z]{32,64}$/.test(network.programId)) {
+    link.href = `https://explorer.solana.com/address/${encodeURIComponent(network.programId)}?cluster=devnet`;
+  }
+  renderRecentTransactions();
+  renderBalances();
+}
+
+function renderRecentTransactions(): void {
+  const container = byId("recent-transactions");
+  const value = objectValue(network?.raw, "recent_txs");
+  if (!Array.isArray(value) || value.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty-state";
+    empty.textContent = "No recent daemon activity.";
+    container.replaceChildren(empty);
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  for (const entry of value.slice(-6).reverse()) {
+    const signature = objectString(entry, "tx_signature", "signature");
+    if (!signature) continue;
+    try {
+      const link = document.createElement("a");
+      link.className = "transaction-link";
+      link.href = explorerTransactionUrl(signature);
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      const label = document.createElement("span");
+      label.textContent = objectString(entry, "kind", "type", "label") ?? "Devnet transaction";
+      const hash = document.createElement("span");
+      hash.textContent = `${signature.slice(0, 6)}…↗`;
+      link.append(label, hash);
+      fragment.append(link);
+    } catch { /* Ignore malformed daemon history entries. */ }
+  }
+  container.replaceChildren(fragment);
+}
+
+async function refreshStatus(showError = false): Promise<boolean> {
+  try {
+    network = readNetworkStatus(await api.status());
+    updateNetworkPresence(true);
+    renderNetwork();
+    return true;
+  } catch (error) {
+    updateNetworkPresence(false);
+    if (showError) toast(errorMessage(error), true);
+    return false;
+  }
+}
+
+function requireVault(): { vault: VaultWasm; descriptor: WalletDescriptor } {
+  if (!vault || !descriptor) throw new Error("Unlock your passkey vault first.");
+  return { vault, descriptor };
+}
+
+function requireAsset(key: AssetKey): AssetInfo {
+  const asset = network?.assets[key];
+  if (!asset) throw new Error(`The daemon has not announced a Devnet ${key} asset.`);
+  return asset;
+}
+
+function requirePool(): { root: Uint8Array; scope: Uint8Array; depth: number } {
+  if (!network?.poolRoot || !network.poolScope) throw new Error("Synchronize first: the daemon must provide current_pool_root and pool_scope.");
+  return { root: network.poolRoot, scope: network.poolScope, depth: network.poolDepth };
+}
+
+function isZero(bytes: Uint8Array): boolean { return bytes.every((byte) => byte === 0); }
+
+function availableNotes(asset: AssetInfo): DiscoveredNote[] {
+  return [...notes.values()].filter((note) =>
+    isZero(note.appTag) && bytesToHex(note.assetId) === bytesToHex(asset.id) && !spentNullifiers.has(bytesToHex(note.nullifier)),
+  );
+}
+
+function renderBalances(): void {
+  for (const key of ["wsol", "usdc", "dregg"] as const) {
+    const asset = network?.assets[key];
+    const total = asset ? availableNotes(asset).reduce((sum, note) => sum + note.amount, 0n) : 0n;
+    setText(`balance-${key}`, asset ? formatUnits(total, asset.decimals) : "0");
+  }
+  const sellKey = select("swap-sell-asset").value as AssetKey;
+  const asset = network?.assets[sellKey];
+  const total = asset ? availableNotes(asset).reduce((sum, note) => sum + note.amount, 0n) : 0n;
+  setText("swap-sell-available", asset ? `Available ${formatUnits(total, asset.decimals)} ${asset.symbol}` : "Available —");
+}
+
+async function syncNotes(): Promise<void> {
+  requireVault();
+  const syncButton = button("refresh-sync");
+  setBusy(syncButton, true);
+  try {
+    const raw = await api.sync(0);
+    const next = readSync(raw);
+    if (!network) throw new Error("Connect to the daemon before scanning notes.");
+    network = {
+      ...network,
+      poolRoot: next.poolRoot ?? network.poolRoot,
+      poolScope: next.poolScope ?? network.poolScope,
+      poolDepth: next.poolDepth ?? network.poolDepth,
+      leafCount: next.leafCount ?? network.leafCount,
+      spineTip: next.spineTip ?? network.spineTip,
+      cleanAssociationRoot: next.cleanAssociationRoot ?? network.cleanAssociationRoot,
+      badGapRoot: next.badGapRoot ?? network.badGapRoot,
+    };
+    const { vault: activeVault } = requireVault();
+    const { scope } = requirePool();
+    const started = performance.now();
+    const found = activeVault.scan(scope, next.envelopes);
+    for (const note of found) notes.set(bytesToHex(note.commitment), note);
+    spentNullifiers = next.spentNullifiers;
+    syncState = next;
+    const elapsed = performance.now() - started;
+    setText("scan-status-text", `${next.envelopes.length} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms · ${notes.size} total this session`);
+    byId("scan-status").querySelector(".status-dot")?.classList.add("online");
+    renderNetwork();
+  } finally {
+    setBusy(syncButton, false);
+  }
+}
+
+async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
+  const activeButton = button(kind === "create" ? "create-passkey" : kind === "existing" ? "unlock-passkey" : "demo-passkey");
+  setBusy(activeButton, true);
+  let secret: ReturnType<typeof createDemoPasskey> | undefined;
+  try {
+    secret = kind === "create" ? await createHardwarePasskey() : kind === "existing" ? await unlockHardwarePasskey() : createDemoPasskey();
+    const module = await modulePromise;
+    const opened = await module.open(secret.prf);
+    vault = module;
+    descriptor = opened;
+    credentialId = secret.credentialId;
+    notes.clear();
+    spentNullifiers = new Set();
+    paywordChannel = undefined;
+    byId("workspace").hidden = false;
+    byId("locked-actions").hidden = true;
+    byId("unlocked-identity").hidden = false;
+    setText("identity-short", shortHash(opened.ownerRoot));
+    setText("custody-badge", secret.demo ? "DEVNET DEMO" : "HARDWARE PRF");
+    setText("receiving-address", `dreggfi5:${bytesToBase64Url(opened.raw)}`);
+    setText("owner-root", bytesToHex(opened.ownerRoot));
+    byId("owner-root").setAttribute("title", bytesToHex(opened.ownerRoot));
+    setText("credential-id", credentialId);
+    setText("ai-channel-state", "Not opened");
+    setText("ai-tick-state", "Next tick 1");
+    toast(secret.demo ? "Demo vault open. Hardware PRF is not in use." : "Hardware passkey vault unlocked.");
+    await syncNotes();
+  } catch (error) {
+    if (vault) {
+      try { vault.clear(); } catch { /* Preserve the original failure. */ }
+    }
+    vault = undefined;
+    descriptor = undefined;
+    byId("workspace").hidden = true;
+    byId("locked-actions").hidden = false;
+    byId("unlocked-identity").hidden = true;
+    toast(errorMessage(error), true);
+  } finally {
+    secret?.prf.fill(0);
+    setBusy(activeButton, false);
+  }
+}
+
+function lockWallet(): void {
+  if (vault) vault.clear();
+  vault = undefined;
+  descriptor = undefined;
+  credentialId = "";
+  notes.clear();
+  spentNullifiers = new Set();
+  syncState = undefined;
+  paywordChannel = undefined;
+  byId("workspace").hidden = true;
+  byId("locked-actions").hidden = false;
+  byId("unlocked-identity").hidden = true;
+  textarea("send-recipient").value = "";
+  toast("Vault locked. In-memory spend custody cleared.");
+}
+
+function zeroPath(depth: number): QuadPathStep[] {
+  return Array.from({ length: depth }, () => ({
+    position: 0,
+    siblings: [new Uint8Array(32), new Uint8Array(32), new Uint8Array(32)] as [Uint8Array, Uint8Array, Uint8Array],
+  }));
+}
+
+function selectInputs(asset: AssetInfo, required: bigint): { inputs: [VaultInput, VaultInput]; real: DiscoveredNote[] } {
+  const { descriptor: activeDescriptor } = requireVault();
+  const { depth } = requirePool();
+  const candidates = availableNotes(asset).sort((left, right) => left.amount === right.amount ? 0 : left.amount > right.amount ? -1 : 1);
+  const real: DiscoveredNote[] = [];
+  let total = 0n;
+  for (const note of candidates) {
+    if (real.length >= 2 || total >= required) break;
+    const path = syncState?.paths.get(note.leafIndex.toString());
+    if (!path) throw new Error(`No Merkle path was returned for leaf ${note.leafIndex}. Rescan before spending.`);
+    real.push(note);
+    total += note.amount;
+  }
+  if (total < required) throw new Error(`Insufficient spendable ${asset.symbol}: a 2×2 proof needs two notes covering the amount and fee.`);
+  const realInputs = real.map((note): VaultInput => ({
+    note: note.preimage, isDummy: false, leafIndex: note.leafIndex,
+    path: syncState!.paths.get(note.leafIndex.toString())!,
+  }));
+  while (realInputs.length < 2) {
+    realInputs.push({
+      note: makeStandardNote(asset.id, 0n, activeDescriptor.ownerRoot), isDummy: true, leafIndex: 0n, path: zeroPath(depth),
+    });
+  }
+  return { inputs: realInputs as [VaultInput, VaultInput], real };
+}
+
+function responseSignature(response: JsonObject): string | undefined {
+  return objectString(response, "tx_signature", "signature", "transaction_signature");
+}
+
+async function faucet(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const submit = button("faucet-submit");
+  setBusy(submit, true);
+  try {
+    const { descriptor: activeDescriptor } = requireVault();
+    const key = select("faucet-asset").value as AssetKey;
+    const asset = requireAsset(key);
+    const amount = parseDecimal(input("faucet-amount").value, asset.decimals, "Faucet amount");
+    const response = await api.faucet(bytesToHex(activeDescriptor.ownerRoot), key, amount.toString());
+    const signature = responseSignature(response);
+    showResult("faucet-result", {
+      title: `${asset.symbol} faucet & shield submitted`,
+      fields: [
+        ["Amount", `${formatUnits(amount, asset.decimals)} ${asset.symbol}`],
+        ["Leaf index", objectString(response, "leaf_index", "leaf_idx") ?? "Returned by next sync"],
+        ["Pool root", objectString(response, "pool_root", "current_pool_root") ?? "Returned by next sync"],
+      ],
+      ...(signature ? { signature } : {}),
+    });
+    await refreshStatus();
+    try { await syncNotes(); } catch (error) { toast(`Shielded, but scan failed: ${errorMessage(error)}`, true); }
+  } catch (error) {
+    showResult("faucet-result", { title: "Faucet request failed", output: errorMessage(error), error: true });
+  } finally {
+    setBusy(submit, false);
+  }
+}
+
+async function currentSlot(): Promise<bigint> {
+  if (network?.currentSlot !== undefined) return network.currentSlot;
+  if (!network?.rpcUrl) throw new Error("The daemon status needs current_slot or rpc_url to time a Dutch auction.");
+  const response = await fetch(network.rpcUrl, {
+    method: "POST", headers: { "Content-Type": "application/json" }, credentials: "omit", referrerPolicy: "no-referrer",
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [{ commitment: "confirmed" }] }),
+  });
+  if (!response.ok) throw new Error(`Solana getSlot returned HTTP ${response.status}.`);
+  const payload = await response.json() as JsonObject;
+  const slot = objectNumber(payload, "result");
+  if (slot === undefined || !Number.isSafeInteger(slot)) throw new Error("Solana getSlot returned an invalid slot.");
+  return BigInt(slot);
+}
+
+async function swap(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const submit = button("swap-submit");
+  setBusy(submit, true);
+  showResult("swap-result", { title: "Building and self-verifying the CoReceipt proof…" });
+  let fillSecret: Uint8Array | undefined;
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  try {
+    const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
+    const sell = requireAsset(select("swap-sell-asset").value as AssetKey);
+    const buy = requireAsset(select("swap-buy-asset").value as AssetKey);
+    if (sell.key === buy.key) throw new Error("Sell and buy assets must differ.");
+    const totalSell = parseDecimal(input("swap-sell-amount").value, sell.decimals, "Sell amount");
+    const endMinBuy = parseDecimal(input("swap-min-out").value, buy.decimals, "Final minimum buy");
+    const startMinBuy = parseDecimal(input("swap-start-out").value, buy.decimals, "Opening minimum buy");
+    if (startMinBuy < endMinBuy) throw new Error("A Dutch auction opening floor must be at least its final floor.");
+    const fee = parseDecimal(input("swap-fee").value, sell.decimals, "Relayer fee", true);
+    if (fee > 0n && !network?.relayerOwnerRoot) throw new Error("The daemon must provide relayer_owner_root for a shielded fee note.");
+    const { inputs } = selectInputs(sell, totalSell + fee);
+    const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
+    const { root, scope, depth } = requirePool();
+    const startSlot = await currentSlot();
+    const durationSeconds = BigInt(input("swap-duration").value);
+    const endSlot = startSlot + durationSeconds * 5n / 2n;
+    const termsInput = {
+      sellMint: sell.id, buyMint: buy.id, totalSell, startMinBuy, endMinBuy,
+      auctionStartSlot: startSlot, auctionEndSlot: endSlot, expirySlot: endSlot + 1200n,
+      minLot: 1n, receivePrecommit: activeDescriptor.receivePrecommit,
+      ownerRoot: activeDescriptor.ownerRoot, nonce: randomBytes(32),
+    };
+    const terms = encodeCoReceiptTerms(termsInput);
+    fillSecret = randomBytes(32);
+    const change = makeStandardNote(sell.id, inputTotal - totalSell - fee, activeDescriptor.ownerRoot);
+    const feeNote = makeStandardNote(sell.id, fee, network?.relayerOwnerRoot ?? activeDescriptor.ownerRoot);
+    const proof = activeVault.proveCoReceipt({
+      depth, tier: 2, poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
+      orderSalt: randomBytes(24), changeNote: change, feeNote, binding: randomBytes(32), entropy: randomBytes(32),
+    });
+    const response = await api.swap({
+      ownerRoot5: bytesToHex(activeDescriptor.ownerRoot),
+      receive_descriptor: bytesToBase64(activeDescriptor.raw),
+      sell_asset: sell.key, buy_asset: buy.key,
+      terms: {
+        sell_mint: sell.mint, buy_mint: buy.mint, total_sell: totalSell.toString(),
+        start_min_buy: startMinBuy.toString(), end_min_buy: endMinBuy.toString(),
+        auction_start_slot: startSlot.toString(), auction_end_slot: endSlot.toString(), expiry_slot: (endSlot + 1200n).toString(),
+        min_lot: "1", receive_precommit: bytesToHex(activeDescriptor.receivePrecommit),
+        owner_root: bytesToHex(activeDescriptor.ownerRoot), nonce: bytesToHex(termsInput.nonce),
+      },
+      terms_bytes: bytesToBase64(terms), fill_secret: bytesToHex(fillSecret),
+      coreceipt_proof: spendProofToJson(proof, depth),
+      allow_dark_cow_netting: input("swap-netting").checked,
+      settlement_mode: "atomic_flash_swap",
+    });
+    const soldAmount = objectString(response, "sold_amount") ?? totalSell.toString();
+    const delivered = objectString(response, "buy_delivered") ?? "0";
+    const price = Number(formatUnits(BigInt(delivered), buy.decimals)) / Number(formatUnits(BigInt(soldAmount), sell.decimals));
+    showResult("swap-result", {
+      title: "Atomic FlashBegin → Swap → FlashSettle executed",
+      fields: [
+        ["Sold", `${formatUnits(BigInt(soldAmount), sell.decimals)} ${sell.symbol}`],
+        ["Buy delivered", `${formatUnits(BigInt(delivered), buy.decimals)} ${buy.symbol}`],
+        ["Execution price", `${Number.isFinite(price) ? price.toFixed(8) : "—"} ${buy.symbol} / ${sell.symbol}`],
+        ["BuyProceedsNote", objectString(response, "buy_proceeds_cm") ?? "Pending scan"],
+        ["Route", input("swap-netting").checked ? "Dark CoW checked first" : "External atomic route"],
+      ],
+      ...(responseSignature(response) ? { signature: responseSignature(response)! } : {}),
+    });
+    fillSecret.fill(0);
+    await refreshStatus();
+    try { await syncNotes(); } catch (error) { toast(`Swap settled; note scan failed: ${errorMessage(error)}`, true); }
+  } catch (error) {
+    showResult("swap-result", { title: "Swap intent was not settled", output: errorMessage(error), error: true });
+  } finally {
+    fillSecret?.fill(0);
+    setBusy(submit, false);
+  }
+}
+
+function readNoteAmount(preimage: Uint8Array): bigint {
+  return u64ToBigInt(preimage.slice(39, 47));
+}
+
+function u64ToBigInt(bytes: Uint8Array): bigint {
+  return new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true);
+}
+
+function decodeReceivingAddress(value: string): WalletDescriptor {
+  const trimmed = value.trim();
+  const encoded = trimmed.startsWith("dreggfi5:") ? trimmed.slice(9) : trimmed;
+  if (encoded.startsWith("0x") || /^[0-9a-fA-F]{3456}$/.test(encoded)) return descriptorFromBytes(hexToBytes(encoded));
+  return descriptorFromBytes(base64ToBytes(encoded));
+}
+
+async function send(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const submit = button("send-submit");
+  setBusy(submit, true);
+  setText("poi-status", "PROVING");
+  showResult("send-result", { title: "Sealing memos and proving the 2×2 JoinSplit…" });
+  let busSalts: [Uint8Array, Uint8Array] | undefined;
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  try {
+    const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
+    const asset = requireAsset(select("send-asset").value as AssetKey);
+    const recipient = activeVault.validateDescriptor(decodeReceivingAddress(textarea("send-recipient").value).raw);
+    const amount = parseDecimal(input("send-amount").value, asset.decimals, "Send amount");
+    const fee = parseDecimal(input("send-fee").value, asset.decimals, "Relayer fee", true);
+    const { inputs, real } = selectInputs(asset, amount + fee);
+    const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
+    const { root, scope, depth } = requirePool();
+    if (!network?.relayer) throw new Error("The daemon status must provide its relayer_pubkey.");
+    const out0 = makeStandardNote(asset.id, amount, recipient.ownerRoot);
+    const out1 = makeStandardNote(asset.id, inputTotal - amount - fee, activeDescriptor.ownerRoot);
+    const nextLeaf = BigInt(network.leafCount);
+    const memos = [
+      activeVault.sealMemo(recipient, out0, nextLeaf),
+      activeVault.sealMemo(activeDescriptor, out1, nextLeaf + 1n),
+    ];
+    busSalts = [randomBytes(32), randomBytes(32)];
+    const activeBusSalts = busSalts;
+    const joinSplitStarted = performance.now();
+    const proof = activeVault.proveJoinSplit({
+      depth, tier: 2, poolRoot: root, poolScope: scope, assetId: asset.id, inputs, busSalts,
+      outNotes: [out0, out1], recipient: new Uint8Array(32), relayer: network.relayer,
+      relayerFee: fee, publicWithdrawAmount: 0n, targetChainScope: scope, memos, entropy: randomBytes(32),
+    });
+    const joinSplitMs = performance.now() - joinSplitStarted;
+    const poiStarted = performance.now();
+    const poiDepth = syncState?.poiDepth ?? 2;
+    if (!network.cleanAssociationRoot || !network.badGapRoot) throw new Error("The daemon must provide clean_assoc_root and bad_gap_root.");
+    const witnesses = inputs.map((item, index): PoiWitnessInput => {
+      const realNote = real[index];
+      if (!realNote) {
+        const dummy = associationWitness([], undefined, true, activeBusSalts[index]!, poiDepth);
+        return { ...dummy, noteCommitment: activeVault.noteCommitment(item.note) };
+      }
+      return associationWitness(syncState?.associationWitnesses ?? [], realNote, false, activeBusSalts[index]!, poiDepth);
+    }) as [PoiWitnessInput, PoiWitnessInput];
+    const poiMode = select("poi-mode").value as "CleanInclusion" | "BadGapExclusion" | "Both";
+    const poiProofs = activeVault.provePoi({
+      depth: poiDepth, poolScope: scope, cleanAssociationRoot: network.cleanAssociationRoot,
+      badGapRoot: network.badGapRoot, mode: poiMode, witnesses, entropy: [randomBytes(32), randomBytes(32)],
+    });
+    poiProofs.forEach((poi, index) => {
+      const expected = proof.statement[`poi_link_commit${index}`];
+      if (poi.statement.poi_link_commit !== expected) throw new Error(`PoI link ${index} does not match the JoinSplit statement.`);
+    });
+    const poiMs = performance.now() - poiStarted;
+    if (poiMs >= 75) toast(`PoI verified locally, but missed the <75 ms target: ${poiMs.toFixed(1)} ms.`, true);
+    const settlementMode = input('settlement-layerless').checked ? "layerless_spine" : "direct_l1";
+    const response = await api.relayJoinSplit({
+      joinsplit: spendProofToJson(proof, depth),
+      memo_hash: bytesToHex(proof.memoHash),
+      drgdisc2_memos: memos.map(bytesToBase64),
+      association_proofs: poiProofs.map(associationProofToJson),
+      poi_mode: poiMode, settlement_mode: settlementMode,
+      relayer_fee: fee.toString(), public_withdraw_amount: "0",
+      expected_leaf_index: nextLeaf.toString(),
+    });
+    const verified = objectBoolean(response, "poi_verified") === true;
+    setText("poi-status", verified ? "VERIFIED" : "NOT VERIFIED");
+    byId("poi-status").className = `badge ${verified ? "success" : "failure"}`;
+    showResult("send-result", {
+      title: verified ? "Private send settled · Proof-of-Innocence verified" : "Relay response received · PoI not verified",
+      fields: [
+        ["Amount", `${formatUnits(amount, asset.decimals)} ${asset.symbol}`],
+        ["JoinSplit wall time", `${joinSplitMs.toFixed(1)} ms`],
+        ["PoI wall time", `${poiMs.toFixed(1)} ms · CleanInclusion / BadGapExclusion`],
+        ["Settlement", objectString(response, "settlement_mode") ?? settlementMode],
+        ["Gas paid by browser", "0 SOL"],
+      ],
+      ...(responseSignature(response) ? { signature: responseSignature(response)! } : {}),
+      error: !verified,
+    });
+    await refreshStatus();
+    try { await syncNotes(); } catch (error) { toast(`Send settled; note scan failed: ${errorMessage(error)}`, true); }
+  } catch (error) {
+    setText("poi-status", "NOT VERIFIED");
+    byId("poi-status").className = "badge failure";
+    showResult("send-result", { title: "Private send was not settled", output: errorMessage(error), error: true });
+  } finally {
+    busSalts?.forEach((salt) => salt.fill(0));
+    setBusy(submit, false);
+  }
+}
+
+async function inference(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const submit = button("ai-submit");
+  setBusy(submit, true);
+  showResult("ai-result", { title: "Emitting one monotonic PayWord tick…" });
+  try {
+    const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
+    const { scope } = requirePool();
+    const unitPrice = parseDecimal(input("ai-unit-price").value, 6, "Tick unit price");
+    const maxTicks = Number(input("ai-max-ticks").value);
+    if (!Number.isInteger(maxTicks) || maxTicks < 1 || maxTicks > 65535) throw new Error("Maximum ticks must be between 1 and 65,535.");
+    if (!paywordChannel || paywordChannel.maxTicks !== maxTicks || paywordChannel.unitPrice !== unitPrice) {
+      const tabId = randomBytes(32);
+      const payRoot = activeVault.openPaywordTab(tabId, scope, maxTicks, unitPrice);
+      paywordChannel = { tabId, payRoot, nextTick: 1, maxTicks, unitPrice };
+      setText("ai-channel-state", `Open · ${shortHash(payRoot)}`);
+    }
+    const channel = paywordChannel;
+    if (channel.nextTick > channel.maxTicks) throw new Error("This PayWord channel is exhausted. Increase maximum ticks to open a new one.");
+    const tick = activeVault.emitPaywordTick(channel.tabId, channel.nextTick);
+    channel.nextTick += 1;
+    setText("ai-tick-state", `Next tick ${channel.nextTick} / ${channel.maxTicks}`);
+    const response = await api.paywordInference({
+      tick_frame: bytesToBase64(tick.wire), tick: tick.tick,
+      tab_id: bytesToHex(tick.tabId), allowance_id: bytesToHex(tick.allowanceId),
+      pay_root: bytesToHex(channel.payRoot), chain_id: bytesToHex(scope),
+      max_ticks: channel.maxTicks, unit_price: channel.unitPrice.toString(),
+      ownerRoot5: bytesToHex(activeDescriptor.ownerRoot), receive_precommit: bytesToHex(activeDescriptor.receivePrecommit),
+      model: select("ai-model").value, prompt: textarea("ai-prompt").value, prove: "stapled",
+    });
+    const verified = objectBoolean(response, "receipt_verified", "verified")
+      ?? objectBoolean(objectValue(response, "receipt"), "verified", "receipt_verified")
+      ?? false;
+    const output = objectString(response, "token_output", "output", "response", "text") ?? "The daemon returned no token output.";
+    const receipt = objectValue(response, "receipt");
+    showResult("ai-result", {
+      title: verified ? "Inference received · stapled receipt verified" : "Inference received · receipt not verified",
+      fields: [
+        ["Tick", String(tick.tick)], ["Payment", `${formatUnits(channel.unitPrice, 6)} USDC`],
+        ["Model", select("ai-model").value], ["Receipt", verified ? "Verified" : "Not verified"],
+      ],
+      ...(responseSignature(response) ? { signature: responseSignature(response)! } : {}),
+      output: receipt === undefined ? output : `${output}\n\nReceipt\n${JSON.stringify(receipt, null, 2)}`,
+      error: !verified,
+    });
+  } catch (error) {
+    showResult("ai-result", { title: "Inference request failed", output: errorMessage(error), error: true });
+  } finally {
+    setBusy(submit, false);
+  }
+}
+
+function activateTab(name: string): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((tab) => {
+    const active = tab.dataset.tab === name;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+    byId(`panel-${tab.dataset.tab}`).hidden = !active;
+  });
+}
+
+function reverseSwap(): void {
+  const sell = select("swap-sell-asset");
+  const buy = select("swap-buy-asset");
+  const previous = sell.value;
+  sell.value = buy.value;
+  buy.value = previous;
+  renderBalances();
+}
+
+function normalizeSwapAssets(changed: "sell" | "buy"): void {
+  const sell = select("swap-sell-asset");
+  const buy = select("swap-buy-asset");
+  if (sell.value === buy.value) {
+    const other = sell.value === "wsol" ? "usdc" : "wsol";
+    if (changed === "sell") buy.value = other; else sell.value = other;
+  }
+  renderBalances();
+}
+
+async function exportAuditKey(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  try {
+    const { vault: activeVault } = requireVault();
+    const label = input("audit-label").value.trim();
+    if (!label) throw new Error("Name the auditor or disclosure scope.");
+    const scopeDigest = new Uint8Array(await crypto.subtle.digest("SHA-256", asArrayBuffer(textBytes(`DreggFi audit scope: ${label}`))));
+    const start = BigInt(input("audit-start").value);
+    const end = BigInt(input("audit-end").value);
+    const exported = activeVault.exportScopedViewingKey({
+      scope_id: bytesToHex(scopeDigest), epoch_start: start.toString(), epoch_end: end.toString(),
+      allow_incoming: input("audit-incoming").checked, allow_outgoing: input("audit-outgoing").checked,
+    });
+    const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `dreggfi-vk-audit-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "scoped"}.json`;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    byId<HTMLDialogElement>("audit-dialog").close();
+    toast("Scoped read-only viewing key exported. No spend authority included.");
+  } catch (error) {
+    toast(errorMessage(error), true);
+  }
+}
+
+button("create-passkey").addEventListener("click", () => void unlock("create"));
+button("unlock-passkey").addEventListener("click", () => void unlock("existing"));
+button("demo-passkey").addEventListener("click", () => void unlock("demo"));
+button("demo-passkey").hidden = !demoPasskeyAvailable();
+button("lock-wallet").addEventListener("click", lockWallet);
+button("refresh-sync").addEventListener("click", () => void syncNotes().catch((error) => toast(errorMessage(error), true)));
+button("copy-address").addEventListener("click", () => void navigator.clipboard.writeText(byId("receiving-address").textContent ?? "").then(() => toast("Stealth descriptor copied.")).catch((error) => toast(errorMessage(error), true)));
+byId("faucet-form").addEventListener("submit", (event) => void faucet(event));
+byId("swap-form").addEventListener("submit", (event) => void swap(event));
+byId("send-form").addEventListener("submit", (event) => void send(event));
+byId("ai-form").addEventListener("submit", (event) => void inference(event));
+byId("audit-form").addEventListener("submit", (event) => void exportAuditKey(event));
+button("open-audit-export").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").showModal());
+button("close-audit").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").close());
+button("swap-direction").addEventListener("click", reverseSwap);
+select("swap-sell-asset").addEventListener("change", () => normalizeSwapAssets("sell"));
+select("swap-buy-asset").addEventListener("change", () => normalizeSwapAssets("buy"));
+select("faucet-asset").addEventListener("change", () => {
+  const key = select("faucet-asset").value;
+  input("faucet-amount").value = key === "usdc" ? "25" : key === "wsol" ? "0.25" : "100";
+});
+document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((tab) => {
+  tab.addEventListener("click", () => activateTab(tab.dataset.tab!));
+  tab.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const tabs = [...document.querySelectorAll<HTMLButtonElement>("[data-tab]")];
+    const current = tabs.indexOf(tab);
+    const next = tabs[(current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length]!;
+    event.preventDefault();
+    next.focus();
+    activateTab(next.dataset.tab!);
+  });
+});
+byId("endpoint-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const url = new URL(window.location.href);
+  url.searchParams.set("api", input("endpoint-input").value.trim());
+  window.location.assign(url);
+});
+input("endpoint-input").value = api.baseUrl;
+void refreshStatus(true);

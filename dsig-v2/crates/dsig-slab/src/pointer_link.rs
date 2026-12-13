@@ -53,9 +53,11 @@
 //!    are `lambda` and `lambda2` drawn (drawn earlier they let the prover shift `access` and `rv`
 //!    against each other and forge any lookup), and for each host
 //!
-//!        sum_x eq(tau_k, x) [ mu_k en (prod_i e_i~(r_i) + lambda2 V)
-//!                             + lambda sum_i alpha_i e_i~(r_i) e_i~(1 + r_i) ]
-//!          = access_k + lambda2 rv_k + lambda live_k sum_i alpha_i pi_{w_i}(r_i)
+//!    ```text
+//!    sum_x eq(tau_k, x) [ mu_k en (prod_i e_i~(r_i) + lambda2 V)
+//!                         + lambda sum_i alpha_i e_i~(r_i) e_i~(1 + r_i) ]
+//!      = access_k + lambda2 rv_k + lambda live_k sum_i alpha_i pi_{w_i}(r_i)
+//!    ```
 //!
 //!    with `pi_w(x) = prod_h x_h (1 + x_h)` and `live_k = sum_{p < P} eq(tau_k[..port_vars], p)`,
 //!    the weight of the rows that are ports. The `lambda` part is the batched mirror one-hot check
@@ -81,13 +83,14 @@
 
 use std::collections::HashMap;
 
+use dsig_binfield::ext::{dot, pair_products_c02, scale_slice, weighted_pair_products_01inf};
 use dsig_binfield::pcs::lane_evals_strided;
-use dsig_binfield::poly::{WordBitMap, eq_at_index};
+use dsig_binfield::poly::{StreamingEq, WordBitMap, eq_at_index};
 use dsig_binfield::{BinExt, BinTranscript};
+use dsig_field::Field;
 use dsig_field::par;
-use dsig_field::poly::{eq_at_index as eq_index, eq_eval, eq_table, fold};
+use dsig_field::poly::{eq_at_index as eq_index, eq_eval, eq_table, fold, interpolate_at};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{pair_products, prove_multivariate_with};
 
 use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, Val};
 use crate::layout::{Layout, SegId};
@@ -195,18 +198,30 @@ impl LinkTarget {
         self.columns() + usize::from(self.indexed)
     }
 
-    /// `(w, first_k)`: the entry variables (at least 1) and the first entry of each part. Parts
-    /// are placed largest first (ties in order), so each `first_k` is a multiple of `2^w_k`.
-    pub fn placement(&self) -> (usize, Vec<usize>) {
+    /// Fallible checked placement: rejects any part with `entry_vars >= 64` or total entry count
+    /// overflowing `usize`, avoiding shift/add overflow panics before validation (`M-02`).
+    pub fn try_placement(&self) -> Option<(usize, Vec<usize>)> {
         let mut order: Vec<usize> = (0..self.parts.len()).collect();
         order.sort_by_key(|&k| core::cmp::Reverse(self.parts[k].entry_vars));
         let mut first = vec![0usize; self.parts.len()];
         let mut next = 0usize;
         for k in order {
+            let ev = self.parts[k].entry_vars;
+            if ev >= usize::BITS as usize {
+                return None;
+            }
+            let len = 1usize.checked_shl(ev as u32)?;
             first[k] = next;
-            next += 1 << self.parts[k].entry_vars;
+            next = next.checked_add(len)?;
         }
-        (next.next_power_of_two().trailing_zeros().max(1) as usize, first)
+        let padded = next.checked_next_power_of_two()?;
+        Some((padded.trailing_zeros().max(1) as usize, first))
+    }
+
+    /// `(w, first_k)`: the entry variables (at least 1) and the first entry of each part. Parts
+    /// are placed largest first (ties in order), so each `first_k` is a multiple of `2^w_k`.
+    pub fn placement(&self) -> (usize, Vec<usize>) {
+        self.try_placement().expect("LinkTarget entry_vars < 64 and total entries fit usize")
     }
 
     /// `w`: entries of the target, and bits of a pointer.
@@ -222,7 +237,9 @@ impl LinkTarget {
 
     pub(crate) fn fits(&self, layout: &Layout) -> bool {
         let nc = self.columns();
-        !self.parts.is_empty() && self.parts.iter().all(|p| p.columns.len() == nc && p.fits(layout)) && self.entry_vars() <= 32
+        !self.parts.is_empty()
+            && self.parts.iter().all(|p| p.columns.len() == nc && p.fits(layout))
+            && self.try_placement().is_some_and(|(w, _)| w <= 32)
     }
 
     pub(crate) fn describe(&self, desc: &mut Vec<u64>) {
@@ -593,16 +610,22 @@ pub(crate) fn fold_shared(seg: &[u64], vars: usize, lo: usize, shared: &[BinExt]
 /// `h(x_2)` of a degree-2 round from its pair products `[h(0), h(1), c2]`, with
 /// `c2 = sum (a0 + a1)(m0 + m1)` the leading coefficient: `h(0) + x_2 (h(0) + h(1) + c2) + x_2^2 c2`.
 pub(crate) fn at_node2([h0, h1, c2]: [BinExt; 3]) -> BinExt {
-    let x2 = <BinExt as dsig_field::Field>::domain_node(2);
-    h0 ^ (x2 * (h0 ^ h1 ^ c2)) ^ (x2 * x2 * c2)
+    h0 ^ (h0 ^ h1 ^ c2).mul_node(2) ^ c2.mul_node(4)
 }
 
-/// The index sum-check `sum_j access(j) M(j)`: the messages of [`prove_multivariate_with`] on
+/// `h(x_2)` from `(claim, h(0), c2)` where `claim = h(0) + h(1)` (`0` clmuls).
+#[inline(always)]
+fn at_node2_claim(claim: BinExt, h0: BinExt, c2: BinExt) -> BinExt {
+    h0 ^ (claim ^ c2).mul_node(2) ^ c2.mul_node(4)
+}
+
+/// The index sum-check `sum_j access(j) M(j)`: the messages of `prove_multivariate_with` on
 /// `[access, M]` with `f = v0 v1` and degree 2, `[h(0), h(x_2)]` at the domain node `x_2`.
 /// Round 0 reads only the pairs `pairs` where `access` can be nonzero and their entries' words
 /// ([`EntryWords::round0`]), and builds `M` folded at `r_0` from the words
-/// ([`EntryWords::fold0`]): `M` itself is never materialized. The later rounds run one SIMD
-/// pass of pair products each. Returns the point and `[access~(r), M~(r)]`.
+/// ([`EntryWords::fold0`]): `M` itself is never materialized. The later rounds run one 2-mul SIMD
+/// `pair_products_c02` pass each (`-33%` clmuls vs 3-mul `pair_products`). Returns the point and
+/// `[access~(r), M~(r)]`.
 fn prove_index(
     access: Vec<BinExt>,
     pairs: &[usize],
@@ -610,19 +633,427 @@ fn prove_index(
     mut send: impl FnMut(&[BinExt]) -> BinExt,
 ) -> (Vec<BinExt>, [BinExt; 2]) {
     let sums = entries.round0(&access, pairs);
+    let mut claim = sums[0] ^ sums[1];
     let r0 = send(&[sums[0], at_node2(sums)]);
+    claim = sums[0] ^ (r0 * ((claim ^ sums[2]) ^ (r0 * sums[2])));
     let mut point = vec![r0];
     let mut a = fold_pairs_sparse(&access, pairs, r0);
     drop(access);
     let mut m = entries.fold0(r0);
+    #[cfg(feature = "vulkan")]
+    if a.len() > 1
+        && let Some((mut session, auto)) = crate::gpu::maybe_start_pointer_link_batch_gpu(&a, &m)
+    {
+        let rem_rounds = a.len().trailing_zeros() as usize;
+        let mut bound = Vec::with_capacity(rem_rounds);
+        let mut fallback_from: Option<usize> = None;
+        for i in 0..rem_rounds {
+            let [h0, _, c2] = match session.round_pair_products() {
+                Ok(c) => c,
+                Err(_) if auto => {
+                    crate::gpu::record_cpu_fallback();
+                    fallback_from = Some(i);
+                    break;
+                }
+                Err(e) => panic!("Vulkan PointerLinkCo index sumcheck round failed inside with_vulkan_device scope: {e}"),
+            };
+            let r = send(&[h0, at_node2_claim(claim, h0, c2)]);
+            claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+            point.push(r);
+            bound.push(r);
+            if let Err(e) = session.bind_checked(r) {
+                if auto {
+                    crate::gpu::record_cpu_fallback();
+                    fallback_from = Some(i + 1);
+                    break;
+                }
+                panic!("Vulkan PointerLinkCo index sumcheck bind failed inside with_vulkan_device scope: {e}");
+            }
+        }
+        crate::gpu::record_dense_session_stats(session.stats());
+        if let Some(start_i) = fallback_from {
+            for b in bound {
+                a = fold(&a, b);
+                m = fold(&m, b);
+            }
+            for _ in start_i..rem_rounds {
+                let [h0, c2] = pair_products_c02(&a, &m);
+                let r = send(&[h0, at_node2_claim(claim, h0, c2)]);
+                claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+                a = fold(&a, r);
+                m = fold(&m, r);
+                point.push(r);
+            }
+            return (point, [a[0], m[0]]);
+        }
+        let (a_fin, m_fin) = session.final_wm().expect("all index variables bound");
+        return (point, [a_fin, m_fin]);
+    }
     while a.len() > 1 {
-        let sums = pair_products(&a, &m);
-        let r = send(&[sums[0], at_node2(sums)]);
+        let [h0, c2] = pair_products_c02(&a, &m);
+        let r = send(&[h0, at_node2_claim(claim, h0, c2)]);
+        claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
         a = fold(&a, r);
         m = fold(&m, r);
         point.push(r);
     }
     (point, [a[0], m[0]])
+}
+
+/// Fill `w_buf` with `eq(tau_rest, base..base + w_buf.len())` from a `StreamingEq`.
+#[inline]
+fn fill_streaming_eq(eq: &StreamingEq, base: usize, w_buf: &mut [BinExt]) {
+    let lo_len = eq.lo_len();
+    let mut done = 0usize;
+    while done < w_buf.len() {
+        let pos = base + done;
+        let off = pos % lo_len;
+        let take = (lo_len - off).min(w_buf.len() - done);
+        let scale = eq.block_scale(pos / lo_len);
+        if scale == BinExt::ZERO {
+            w_buf[done..done + take].fill(BinExt::ZERO);
+        } else {
+            scale_slice(scale, &eq.lo_table()[off..off + take], &mut w_buf[done..done + take]);
+        }
+        done += take;
+    }
+}
+
+/// Parallel vectorized Gruen row sum-check over `eq(tau, row) * (mu * en * (prod chunk_i + lambda2 * V)
+/// + lambda * sum alpha_i * chunk_i * mirror_i)`:
+/// * factors `eq(tau, .)` out via Gruen (0 `eq_table` materialization, degree `d + 1` inner evals),
+/// * pre-scales `V <- lambda2 * V` once before round 0 (`0` `lambda2` muls inside sumcheck),
+/// * evaluates degree-2 mirror checks via SIMD [`weighted_pair_products`] + odd dot (pulling
+///   `alpha_i` outside the pair loop),
+/// * uses `0-clmul` `mul_node(u)` for interpolation nodes `u = 2..=d+1` and recovers `Q(1)` from
+///   the running claim on rounds `1..`, emitting bit-for-bit identical `LABEL_ROW` messages.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn prove_row_sumcheck_gruen(
+    tau: &[BinExt],
+    mu: BinExt,
+    lambda: BinExt,
+    lambda2: BinExt,
+    alpha: &[BinExt],
+    mut en: Vec<BinExt>,
+    v_comb: Vec<BinExt>,
+    mut chunks: Vec<Vec<BinExt>>,
+    mut mirrors: Vec<Vec<BinExt>>,
+    tx: &mut Tx<'_>,
+) -> (Vec<Vec<BinExt>>, Vec<BinExt>, BinExt, BinExt, Vec<BinExt>, Vec<BinExt>) {
+    let vars = tau.len();
+    let d = chunks.len();
+    let q_deg = d + 1;
+    let row_deg = (d + 2).max(3);
+    debug_assert_eq!(row_deg, q_deg + 1);
+
+    let mut v_scaled = vec![BinExt::ZERO; v_comb.len()];
+    scale_slice(lambda2, &v_comb, &mut v_scaled);
+    drop(v_comb);
+
+    let mut rounds = Vec::with_capacity(vars);
+    let mut point = Vec::with_capacity(vars);
+    let mut k_pref = BinExt::ONE;
+    let mut u_claim = BinExt::ZERO;
+    // Constant `en == 1` across all rows is preserved under every multilinear fold (`1 + r*(1+1) = 1`),
+    // letting us skip `en` folds/multiplies and collapse degree `d <= 2` row checks to pure SIMD.
+    let en_all_one = en.iter().all(|&x| x == BinExt::ONE);
+
+    #[cfg(feature = "vulkan")]
+    let mut gpu_row = if vars >= 2 {
+        crate::gpu::maybe_start_pointer_link_row_gpu(
+            &v_scaled,
+            &chunks,
+            &mirrors,
+            if en_all_one { None } else { Some(&en) },
+            &tau[1..],
+        )
+    } else {
+        None
+    };
+
+    let threads = par::threads().max(1);
+    for round in 0..vars {
+        let tau_t = tau[round];
+        let need_u1 = round == 0 || tau_t == BinExt::ZERO;
+
+        #[cfg(feature = "vulkan")]
+        let gpu_eval = gpu_row.as_mut().map(|(sess, _)| sess.take_round_eval());
+        #[cfg(feature = "vulkan")]
+        let round_was_gpu = gpu_eval.is_some();
+
+        let (e_acc, m_acc) = {
+            #[cfg(feature = "vulkan")]
+            let pre = gpu_eval;
+            #[cfg(not(feature = "vulkan"))]
+            let pre: Option<(Vec<BinExt>, Vec<[BinExt; 3]>)> = None;
+            if let Some(ev) = pre {
+                ev
+            } else {
+                let pairs = v_scaled.len() / 2;
+                let eq = StreamingEq::new(&tau[round + 1..]);
+                let blk_pairs = (pairs / (threads * 2)).clamp(64, 512).min(pairs).max(1);
+                let blocks = pairs.div_ceil(blk_pairs);
+                par::fold_range(
+                    blocks,
+                    1,
+                    || {
+                        (
+                            vec![BinExt::ZERO; q_deg + 1],
+                            vec![[BinExt::ZERO; 3]; d],
+                            vec![BinExt::ZERO; blk_pairs],
+                            vec![BinExt::ZERO; d],
+                            vec![BinExt::ZERO; d],
+                            vec![BinExt::ZERO; if d == 1 && !en_all_one { 2 * blk_pairs } else { 0 }],
+                        )
+                    },
+                    |(mut e_sum, mut m_sum, mut w_buf, mut c0s, mut dcs, mut cv_buf), blk| {
+                        let start = blk * blk_pairs;
+                        let n = (pairs - start).min(blk_pairs);
+                        fill_streaming_eq(&eq, start, &mut w_buf[..n]);
+                        let lo = 2 * start;
+                        let hi = 2 * (start + n);
+
+                        for i in 0..d {
+                            let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &chunks[i][lo..hi], &mirrors[i][lo..hi]);
+                            m_sum[i][0] ^= p0;
+                            m_sum[i][1] ^= p1;
+                            m_sum[i][2] ^= pinf;
+                        }
+
+                        if en_all_one && d == 2 {
+                            let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &chunks[0][lo..hi], &chunks[1][lo..hi]);
+                            let (mut v0_sum, mut v1_sum) = (BinExt::ZERO, BinExt::ZERO);
+                            for j in 0..n {
+                                let wj = w_buf[j];
+                                v0_sum ^= wj * v_scaled[lo + 2 * j];
+                                v1_sum ^= wj * v_scaled[lo + 2 * j + 1];
+                            }
+                            let dp = p0 ^ p1;
+                            let dv = v0_sum ^ v1_sum;
+                            e_sum[0] ^= p0 ^ v0_sum;
+                            e_sum[1] ^= p1 ^ v1_sum;
+                            for u in 2..=q_deg {
+                                let nu = u as u64;
+                                let xu = BinExt::domain_node(nu);
+                                let pu = p0 ^ dp.mul_node(nu) ^ ((xu * (BinExt::ONE ^ xu)) * pinf);
+                                let vu = v0_sum ^ dv.mul_node(nu);
+                                e_sum[u] ^= pu ^ vu;
+                            }
+                        } else if en_all_one && d == 1 {
+                            let (mut s0, mut s1) = (BinExt::ZERO, BinExt::ZERO);
+                            for j in 0..n {
+                                let wj = w_buf[j];
+                                s0 ^= wj * (chunks[0][lo + 2 * j] ^ v_scaled[lo + 2 * j]);
+                                s1 ^= wj * (chunks[0][lo + 2 * j + 1] ^ v_scaled[lo + 2 * j + 1]);
+                            }
+                            let ds = s0 ^ s1;
+                            e_sum[0] ^= s0;
+                            e_sum[1] ^= s1;
+                            for u in 2..=q_deg {
+                                e_sum[u] ^= s0 ^ ds.mul_node(u as u64);
+                            }
+                        } else if !en_all_one && d == 1 {
+                            for k in 0..2 * n {
+                                cv_buf[k] = chunks[0][lo + k] ^ v_scaled[lo + k];
+                            }
+                            let [p0, p1, pinf] = weighted_pair_products_01inf(&w_buf[..n], &en[lo..hi], &cv_buf[..2 * n]);
+                            let dp = p0 ^ p1;
+                            e_sum[0] ^= p0;
+                            e_sum[1] ^= p1;
+                            for u in 2..=q_deg {
+                                let nu = u as u64;
+                                let xu = BinExt::domain_node(nu);
+                                e_sum[u] ^= p0 ^ dp.mul_node(nu) ^ ((xu * (BinExt::ONE ^ xu)) * pinf);
+                            }
+                        } else {
+                            for j in 0..n {
+                                let wj = w_buf[j];
+                                if wj == BinExt::ZERO {
+                                    continue;
+                                }
+                                let idx = lo + 2 * j;
+                                let (en0, en1) = if en_all_one {
+                                    (BinExt::ONE, BinExt::ONE)
+                                } else {
+                                    (en[idx], en[idx + 1])
+                                };
+                                if en0 == BinExt::ZERO && en1 == BinExt::ZERO {
+                                    continue;
+                                }
+                                let (v0, v1) = (v_scaled[idx], v_scaled[idx + 1]);
+                                let (den, dv) = (en0 ^ en1, v0 ^ v1);
+                                let mut prod0 = BinExt::ONE;
+                                let mut prod1 = BinExt::ONE;
+                                for i in 0..d {
+                                    let c0 = chunks[i][idx];
+                                    let c1 = chunks[i][idx + 1];
+                                    c0s[i] = c0;
+                                    dcs[i] = c0 ^ c1;
+                                    prod0 *= c0;
+                                    if need_u1 {
+                                        prod1 *= c1;
+                                    }
+                                }
+                                if en0 == BinExt::ONE && den == BinExt::ZERO {
+                                    e_sum[0] ^= wj * (prod0 ^ v0);
+                                    if need_u1 {
+                                        e_sum[1] ^= wj * (prod1 ^ v1);
+                                    }
+                                    for u in 2..=q_deg {
+                                        let nu = u as u64;
+                                        let v_u = v0 ^ dv.mul_node(nu);
+                                        let mut prod_u = c0s[0] ^ dcs[0].mul_node(nu);
+                                        for i in 1..d {
+                                            prod_u *= c0s[i] ^ dcs[i].mul_node(nu);
+                                        }
+                                        e_sum[u] ^= wj * (prod_u ^ v_u);
+                                    }
+                                } else {
+                                    if en0 != BinExt::ZERO {
+                                        e_sum[0] ^= wj * (if en0 == BinExt::ONE { prod0 ^ v0 } else { en0 * (prod0 ^ v0) });
+                                    }
+                                    if need_u1 && en1 != BinExt::ZERO {
+                                        e_sum[1] ^= wj * (if en1 == BinExt::ONE { prod1 ^ v1 } else { en1 * (prod1 ^ v1) });
+                                    }
+                                    for u in 2..=q_deg {
+                                        let nu = u as u64;
+                                        let en_u = en0 ^ den.mul_node(nu);
+                                        let v_u = v0 ^ dv.mul_node(nu);
+                                        let mut prod_u = c0s[0] ^ dcs[0].mul_node(nu);
+                                        for i in 1..d {
+                                            prod_u *= c0s[i] ^ dcs[i].mul_node(nu);
+                                        }
+                                        e_sum[u] ^= wj * (en_u * (prod_u ^ v_u));
+                                    }
+                                }
+                            }
+                        }
+                        (e_sum, m_sum, w_buf, c0s, dcs, cv_buf)
+                    },
+                    |(mut ea, mut ma, w_buf, c0s, dcs, cv_buf), (eb, mb, _, _, _, _)| {
+                        for (x, y) in ea.iter_mut().zip(&eb) {
+                            *x ^= *y;
+                        }
+                        for (x, y) in ma.iter_mut().zip(&mb) {
+                            x[0] ^= y[0];
+                            x[1] ^= y[1];
+                            x[2] ^= y[2];
+                        }
+                        (ea, ma, w_buf, c0s, dcs, cv_buf)
+                    },
+                )
+                .pipe_row()
+            }
+        };
+
+        // Combine degree-2 mirror polynomial across chunks (pulling `alpha[i]` outside pair sum).
+        let (mut m0, mut m1, mut minf) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+        for i in 0..d {
+            let ai = alpha[i];
+            m0 ^= ai * m_acc[i][0];
+            m1 ^= ai * m_acc[i][1];
+            minf ^= ai * m_acc[i][2];
+        }
+        let dm = m0 ^ m1;
+
+        let mut q_evals = vec![BinExt::ZERO; q_deg + 1];
+        q_evals[0] = (mu * e_acc[0]) ^ (lambda * m0);
+        q_evals[1] = if need_u1 {
+            (mu * e_acc[1]) ^ (lambda * m1)
+        } else {
+            (u_claim ^ ((BinExt::ONE ^ tau_t) * q_evals[0])) * tau_t.inverse()
+        };
+        for u in 2..=q_deg {
+            let xu = BinExt::domain_node(u as u64);
+            let mu_val = m0 ^ (xu * dm) ^ ((xu * (BinExt::ONE ^ xu)) * minf);
+            q_evals[u] = (mu * e_acc[u]) ^ (lambda * mu_val);
+        }
+        let q_top = interpolate_at(&q_evals, BinExt::domain_node(row_deg as u64));
+
+        let one_tau = BinExt::ONE ^ tau_t;
+        let mut msg = Vec::with_capacity(row_deg);
+        msg.push(k_pref * one_tau * q_evals[0]);
+        for u in 2..=q_deg {
+            msg.push(k_pref * (one_tau ^ BinExt::domain_node(u as u64)) * q_evals[u]);
+        }
+        msg.push(k_pref * (one_tau ^ BinExt::domain_node(row_deg as u64)) * q_top);
+
+        let sent = tx.send(LABEL_ROW, &msg);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
+        point.push(r);
+
+        u_claim = interpolate_at(&q_evals, r);
+        k_pref *= one_tau ^ r;
+
+        #[cfg(feature = "vulkan")]
+        if round_was_gpu {
+            let next_tau_rest = if round + 2 <= vars { &tau[round + 2..] } else { &[] };
+            let next_need_u1 = round + 1 < vars && tau[round + 1] == BinExt::ZERO;
+            let (mut sess, auto) = gpu_row.take().expect("gpu_row live");
+            match sess.bind_and_advance(r, next_tau_rest, next_need_u1) {
+                Ok(None) => {
+                    gpu_row = Some((sess, auto));
+                }
+                Ok(Some(tail)) => {
+                    crate::gpu::record_pointer_link_row_stats(sess.stats());
+                    v_scaled = tail.v_scaled;
+                    chunks = tail.chunks;
+                    mirrors = tail.mirrors;
+                    if let Some(en_tail) = tail.en {
+                        en = en_tail;
+                    }
+                }
+                Err(_) if auto => {
+                    crate::gpu::record_cpu_fallback();
+                    crate::gpu::record_pointer_link_row_stats(sess.stats());
+                    for &prev_r in &point {
+                        if !en_all_one {
+                            en = fold(&en, prev_r);
+                        }
+                        v_scaled = fold(&v_scaled, prev_r);
+                        for c in &mut chunks {
+                            *c = fold(c, prev_r);
+                        }
+                        for m in &mut mirrors {
+                            *m = fold(m, prev_r);
+                        }
+                    }
+                }
+                Err(e) => panic!(
+                    "Vulkan PointerLinkCo row sumcheck bind failed inside with_vulkan_device scope: {e}"
+                ),
+            }
+            continue;
+        }
+
+        if !en_all_one {
+            en = fold(&en, r);
+        }
+        v_scaled = fold(&v_scaled, r);
+        for c in &mut chunks {
+            *c = fold(c, r);
+        }
+        for m in &mut mirrors {
+            *m = fold(m, r);
+        }
+    }
+
+    let en_val = if en_all_one { BinExt::ONE } else { en[0] };
+    let v_val = if lambda2 != BinExt::ZERO { v_scaled[0] * lambda2.inverse() } else { BinExt::ZERO };
+    let chunk_vals: Vec<BinExt> = chunks.into_iter().map(|c| c[0]).collect();
+    let mirror_vals: Vec<BinExt> = mirrors.into_iter().map(|m| m[0]).collect();
+    (rounds, point, en_val, v_val, chunk_vals, mirror_vals)
+}
+
+trait RowFoldOut<A, B> {
+    fn pipe_row(self) -> (A, B);
+}
+impl<A, B, C, D, E, F> RowFoldOut<A, B> for (A, B, C, D, E, F) {
+    #[inline(always)]
+    fn pipe_row(self) -> (A, B) {
+        (self.0, self.1)
+    }
 }
 
 /// `access` folded at `r0` where only the pairs `pairs` can be nonzero.
@@ -747,7 +1178,7 @@ impl<'a> EntryWords<'a> {
     }
 
     /// `M` folded at `r0`, `(1 + r0) M(2y) + r0 M(2y + 1)`, from the words: two scaled tables per
-    /// coordinate, no field multiplication per entry.
+    /// coordinate evaluated 8 words at a time via [`WordBitMap::eval8`], no field multiplication per entry.
     pub(crate) fn fold0(&self, r0: BinExt) -> Vec<BinExt> {
         let (l0, l1) = (self.luts(BinExt::ONE ^ r0), self.luts(r0));
         let ncol = self.t.columns();
@@ -760,17 +1191,52 @@ impl<'a> EntryWords<'a> {
                 continue;
             }
             par::for_each_chunk_mut(&mut m[f >> 1..(f >> 1) + (1 << (p.entry_vars - 1))], 1 << 11, |off, out| {
-                for (i, o) in out.iter_mut().enumerate() {
+                let mut chunks = out.chunks_exact_mut(8);
+                let mut i = 0usize;
+                for chunk in &mut chunks {
+                    for c in 0..ncol {
+                        let w0: [u64; 8] = core::array::from_fn(|u| seg[p.word_of(c, 2 * (off + i + u))]);
+                        let w1: [u64; 8] = core::array::from_fn(|u| seg[p.word_of(c, 2 * (off + i + u) + 1)]);
+                        if w0.iter().any(|&v| v != 0) {
+                            let ev = l0[c].eval8(&w0);
+                            for u in 0..8 {
+                                chunk[u] ^= ev[u];
+                            }
+                        }
+                        if w1.iter().any(|&v| v != 0) {
+                            let ev = l1[c].eval8(&w1);
+                            for u in 0..8 {
+                                chunk[u] ^= ev[u];
+                            }
+                        }
+                    }
+                    i += 8;
+                }
+                for o in chunks.into_remainder() {
                     let j = 2 * (off + i);
                     *o ^= entry(&l0, j) ^ entry(&l1, j + 1);
+                    i += 1;
                 }
             });
         }
         if self.t.indexed {
             par::for_each_chunk_mut(&mut m, 1 << 12, |off, out| {
-                for (i, o) in out.iter_mut().enumerate() {
+                let mut chunks = out.chunks_exact_mut(8);
+                let mut i = 0usize;
+                for chunk in &mut chunks {
+                    let w0: [u64; 8] = core::array::from_fn(|u| (2 * (off + i + u)) as u64);
+                    let w1: [u64; 8] = core::array::from_fn(|u| (2 * (off + i + u) + 1) as u64);
+                    let e0 = l0[ncol].eval8(&w0);
+                    let e1 = l1[ncol].eval8(&w1);
+                    for u in 0..8 {
+                        chunk[u] ^= e0[u] ^ e1[u];
+                    }
+                    i += 8;
+                }
+                for o in chunks.into_remainder() {
                     let j = 2 * (off + i);
                     *o ^= l0[ncol].eval(j as u64) ^ l1[ncol].eval(j as u64 + 1);
+                    i += 1;
                 }
             });
         }
@@ -823,7 +1289,11 @@ impl PointerLinkCo {
     }
 
     pub fn new(layout: &Layout, target: LinkTarget, hosts: Vec<LinkHost>) -> Result<Self, PointerLinkError> {
-        let widths = Self::chunk_widths(target.entry_vars()).ok_or(PointerLinkError::Segment)?;
+        if target.parts.iter().any(|p| p.entry_vars >= 64) {
+            return Err(PointerLinkError::Segment);
+        }
+        let (entry_vars, _) = target.try_placement().ok_or(PointerLinkError::Segment)?;
+        let widths = Self::chunk_widths(entry_vars).ok_or(PointerLinkError::Segment)?;
         let co = Self { target, hosts, widths, described: true };
         co.check(layout)?;
         Ok(co)
@@ -1028,6 +1498,7 @@ impl PointerLinkCo {
     }
 
     /// `m`: the segment's [`fold_shared`] at the claims' shared block, when the caller has it.
+    #[cfg(test)]
     pub(crate) fn prove_batch<L: Weight>(
         table: &Bits<'_>,
         g: &SegClaims<BinExt, L>,
@@ -1037,8 +1508,9 @@ impl PointerLinkCo {
         Self::prove_batch_in(table, g, m, &mut Tx::plain(t))
     }
 
-    /// [`Self::prove_batch`] on a channel ([`crate::hidden`]): the rounds and the value are sent
-    /// through `tx`, and the proof carries them as sent. The claim's value is the true one.
+    /// Batch-prove segment claims on a channel ([`crate::hidden`]): runs vectorized SIMD
+    /// [`pair_products_c02`] (sending the exact `[h(0), h(x_2)]` rounds through `tx`). The claim's
+    /// value is the true one.
     pub(crate) fn prove_batch_in<L: Weight>(
         table: &Bits<'_>,
         g: &SegClaims<BinExt, L>,
@@ -1046,15 +1518,88 @@ impl PointerLinkCo {
         tx: &mut Tx<'_>,
     ) -> (ClaimBatchProof, Claim) {
         let beta = tx.draw_challenge();
-        let m = m.unwrap_or_else(|| fold_shared(table.segment(g.seg), g.vars, g.lo, &g.shared));
-        let mut rounds = Vec::with_capacity(g.free_vars());
-        let (x, fin) =
-            prove_multivariate_with(vec![g.weights(beta), m], 2, |v: &[BinExt]| v[0] * v[1], tx.rounds(LABEL_BATCH, &mut rounds));
-        let value = tx.send(LABEL_BATCH_FINAL, &[fin[1]])[0];
-        let claim = (table.layout.lift(g.seg, &g.point(&x)), fin[1]);
-        (ClaimBatchProof { rounds, value }, claim)
+        let mut m = m.unwrap_or_else(|| fold_shared(table.segment(g.seg), g.vars, g.lo, &g.shared));
+        let mut w = g.weights(beta);
+        let free = g.free_vars();
+        let mut rounds = Vec::with_capacity(free);
+        let mut x = Vec::with_capacity(free);
+        let mut claim = g.target(beta);
+        #[cfg(feature = "vulkan")]
+        if free >= 2
+            && let Some((mut session, auto)) = crate::gpu::maybe_start_pointer_link_batch_gpu(&w, &m)
+        {
+            let mut bound = Vec::with_capacity(free);
+            let mut fallback_from: Option<usize> = None;
+            for i in 0..free {
+                let [h0, _, c2] = match session.round_pair_products() {
+                    Ok(c) => c,
+                    Err(_) if auto => {
+                        crate::gpu::record_cpu_fallback();
+                        fallback_from = Some(i);
+                        break;
+                    }
+                    Err(e) => panic!(
+                        "Vulkan PointerLinkCo claim-batch round failed inside with_vulkan_device scope: {e}"
+                    ),
+                };
+                let sent = tx.send(LABEL_BATCH, &[h0, at_node2_claim(claim, h0, c2)]);
+                let r = tx.draw_challenge();
+                rounds.push(sent);
+                x.push(r);
+                bound.push(r);
+                claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+                if let Err(e) = session.bind_checked(r) {
+                    if auto {
+                        crate::gpu::record_cpu_fallback();
+                        fallback_from = Some(i + 1);
+                        break;
+                    }
+                    panic!(
+                        "Vulkan PointerLinkCo claim-batch bind failed inside with_vulkan_device scope: {e}"
+                    );
+                }
+            }
+            crate::gpu::record_dense_session_stats(session.stats());
+            let m_fin = match fallback_from {
+                None => session.final_m().expect("all batch free variables bound"),
+                Some(start_i) => {
+                    for b in bound {
+                        w = fold(&w, b);
+                        m = fold(&m, b);
+                    }
+                    for _ in start_i..free {
+                        let [h0, c2] = pair_products_c02(&w, &m);
+                        let sent = tx.send(LABEL_BATCH, &[h0, at_node2_claim(claim, h0, c2)]);
+                        let r = tx.draw_challenge();
+                        rounds.push(sent);
+                        x.push(r);
+                        claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+                        w = fold(&w, r);
+                        m = fold(&m, r);
+                    }
+                    m[0]
+                }
+            };
+            let value = tx.send(LABEL_BATCH_FINAL, &[m_fin])[0];
+            let claim_out = (table.layout.lift(g.seg, &g.point(&x)), m_fin);
+            return (ClaimBatchProof { rounds, value }, claim_out);
+        }
+        for _ in 0..free {
+            let [h0, c2] = pair_products_c02(&w, &m);
+            let sent = tx.send(LABEL_BATCH, &[h0, at_node2_claim(claim, h0, c2)]);
+            let r = tx.draw_challenge();
+            rounds.push(sent);
+            x.push(r);
+            claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+            w = fold(&w, r);
+            m = fold(&m, r);
+        }
+        let value = tx.send(LABEL_BATCH_FINAL, &[m[0]])[0];
+        let claim_out = (table.layout.lift(g.seg, &g.point(&x)), m[0]);
+        (ClaimBatchProof { rounds, value }, claim_out)
     }
 
+    #[cfg(test)]
     pub(crate) fn verify_batch<L: Weight>(
         layout: &Layout,
         g: &SegClaims<BinExt, L>,
@@ -1064,7 +1609,7 @@ impl PointerLinkCo {
         Self::verify_batch_in(&mut Plain, layout, g, b, t)
     }
 
-    /// [`Self::verify_batch`] in the mode of `a` ([`crate::hidden`]).
+    /// Batch-verify segment claims in the mode of `a` ([`crate::hidden`]).
     pub(crate) fn verify_batch_in<A: Algebra, L: Weight>(
         a: &mut A,
         layout: &Layout,
@@ -1147,7 +1692,6 @@ impl Coprocessor for PointerLinkCo {
 
         // The coordinates of a port, compressed, and the entries its pointer selects.
         let coord_luts: Vec<WordBitMap> = coins.gamma.iter().map(|&g| scaled_lut(&eq_b, g)).collect();
-        let lut_b = scaled_lut(&eq_b, BinExt::ONE);
         let port_value =
             |lw: &[u64], port: &LinkPort| port.coord_words().zip(&coord_luts).fold(BinExt::ZERO, |acc, (x, l)| acc ^ l.eval(lw[x]));
         let mut rv = BinExt::ZERO;
@@ -1229,87 +1773,134 @@ impl Coprocessor for PointerLinkCo {
                 (eq_table(ri), eq_table(&ri.iter().map(|&x| BinExt::ONE ^ x).collect::<Vec<_>>()))
             })
             .collect();
-        // Every host's row tables and shares first: the shares are sent, and absorbed, before
-        // `lambda` and `lambda2` are drawn (see `draw_row_coins`).
+        // Every host's compact row tables (`en`, pre-combined `v_comb`, `chunk[0..d]`, `mirror[0..d]`)
+        // and shares first — never materializing `eq(tau_k, .)` or `nc` separate coordinate tables —
+        // absorbed before `lambda` and `lambda2` are drawn (see `draw_row_coins`).
         let mut row_tables = Vec::with_capacity(self.hosts.len());
         for (k, h) in self.hosts.iter().enumerate() {
             let host = table.segment(h.seg);
             let ptrs = table.segment(h.ptr_seg);
             let (lane_words, pv) = (1usize << (h.stride_vars - BIT_VARS), h.port_vars());
             let rows = 1usize << h.row_vars();
-            // The row tables: `eq(tau_k, .)`, `en`, the coordinates, the chunk forms, the mirror
-            // forms. Row `port | lane << pv`; a row of no port has no `en` and no coordinates.
-            let (o_coord, o_chunk, o_mirror) = (2, 2 + nc, 2 + nc + d);
-            let mut tabs = vec![vec![BinExt::ZERO; rows]; o_mirror + d];
-            dsig_field::traffic::stream(((lane_words << h.lane_vars) + rows) * 8, (tabs.len() - 1) * rows * core::mem::size_of::<BinExt>());
-            tabs[0] = eq_table(&coins.tau[k]);
-            // Runs of lanes in parallel, each with its slice of every column after the first
-            // (`cols[c - 1]` is column `c`).
+            let mut en_col = vec![BinExt::ZERO; rows];
+            let mut v_col = vec![BinExt::ZERO; rows];
+            let mut chunks: Vec<Vec<BinExt>> = (0..d).map(|_| vec![BinExt::ZERO; rows]).collect();
+            let mut mirrors: Vec<Vec<BinExt>> = (0..d).map(|_| vec![BinExt::ZERO; rows]).collect();
+            dsig_field::traffic::stream(
+                ((lane_words << h.lane_vars) + rows) * 8,
+                (2 + 2 * d) * rows * core::mem::size_of::<BinExt>(),
+            );
             const LANE_RUN: usize = 256;
             let run = LANE_RUN << pv;
-            let mut jobs: Vec<Vec<&mut [BinExt]>> = (0..rows.div_ceil(run)).map(|_| Vec::with_capacity(tabs.len() - 1)).collect();
-            for col in tabs[1..].iter_mut() {
+            let n_jobs = rows.div_ceil(run);
+            let mut jobs: Vec<(&mut [BinExt], &mut [BinExt], Vec<&mut [BinExt]>, Vec<&mut [BinExt]>)> = en_col
+                .chunks_mut(run)
+                .zip(v_col.chunks_mut(run))
+                .map(|(e, v)| (e, v, Vec::with_capacity(d), Vec::with_capacity(d)))
+                .collect();
+            for col in &mut chunks {
                 for (job, part) in jobs.iter_mut().zip(col.chunks_mut(run)) {
-                    job.push(part);
+                    job.2.push(part);
                 }
             }
-            par::for_each_chunk_mut(&mut jobs, 1, |first, part| {
-                for (j, cols) in part.iter_mut().enumerate() {
+            for col in &mut mirrors {
+                for (job, part) in jobs.iter_mut().zip(col.chunks_mut(run)) {
+                    job.3.push(part);
+                }
+            }
+            debug_assert_eq!(jobs.len(), n_jobs);
+            let eq_tau_k = StreamingEq::new(&coins.tau[k]);
+            let mu_k = coins.mu[k];
+            let mut job_shares = vec![(BinExt::ZERO, BinExt::ZERO); n_jobs];
+            let mut job_pairs: Vec<_> = jobs.into_iter().zip(job_shares.iter_mut()).collect();
+            par::for_each_chunk_mut(&mut job_pairs, 1, |first, part| {
+                for (j, ((en_s, v_s, ch_s, mi_s), share_out)) in part.iter_mut().enumerate() {
                     let base = (first + j) * run;
-                    for i in 0..cols[0].len() {
+                    let (mut sa, mut sr) = (BinExt::ZERO, BinExt::ZERO);
+                    for i in 0..en_s.len() {
                         let row = base + i;
+                        let mut en_on = false;
                         if let Some(port) = h.ports.get(row & ((1 << pv) - 1)) {
                             let lw = &host[(row >> pv) * lane_words..((row >> pv) + 1) * lane_words];
-                            cols[0][i] = BinExt::from_bit(lw[port.en_word] & 1 == 1);
-                            for (c, x) in port.coord_words().enumerate() {
-                                cols[o_coord - 1 + c][i] = lut_b.eval(lw[x]);
-                            }
+                            en_on = lw[port.en_word] & 1 == 1;
+                            en_s[i] = BinExt::from_bit(en_on);
+                            v_s[i] = port_value(lw, port);
                         }
                         let pw = ptrs[row];
+                        let mut prod = BinExt::ONE;
                         for (q, (e_r, e_1r)) in chunk_eqs.iter().enumerate() {
                             let chunk = (pw >> self.chunk_offset(q)) & chunk_mask(self.widths[q]);
-                            cols[o_chunk - 1 + q][i] = compress(e_r, chunk);
-                            cols[o_mirror - 1 + q][i] = compress(e_1r, chunk);
+                            let cv = compress(e_r, chunk);
+                            ch_s[q][i] = cv;
+                            mi_s[q][i] = compress(e_1r, chunk);
+                            if en_on {
+                                prod *= cv;
+                            }
+                        }
+                        if en_on {
+                            let wgt = eq_tau_k.eval_at(row) * mu_k;
+                            sa ^= wgt * prod;
+                            sr ^= wgt * v_s[i];
                         }
                     }
+                    **share_out = (sa, sr);
                 }
             });
-            drop(jobs);
-            // The host's shares of `access~(r)` and `rv`: sums over the rows, split in parallel.
-            let (share_access, share_rv) = par::fold_range(
-                rows,
-                run,
-                || (BinExt::ZERO, BinExt::ZERO),
-                |(mut share_access, mut share_rv), row| {
-                    if tabs[1][row] != BinExt::ZERO {
-                        let wgt = tabs[0][row] * coins.mu[k];
-                        share_access ^= wgt * (0..d).fold(BinExt::ONE, |acc, i| acc * tabs[o_chunk + i][row]);
-                        share_rv ^= wgt * (0..nc).fold(BinExt::ZERO, |acc, c| acc ^ (coins.gamma[c] * tabs[o_coord + c][row]));
-                    }
-                    (share_access, share_rv)
-                },
-                |(a, b), (c, e)| (a ^ c, b ^ e),
-            );
+            drop(job_pairs);
+            let (share_access, share_rv) =
+                job_shares.into_iter().fold((BinExt::ZERO, BinExt::ZERO), |(a, b), (c, e)| (a ^ c, b ^ e));
             let sent_shares = tx.send(LABEL_SHARES, &[share_access, share_rv]);
-            row_tables.push((tabs, sent_shares[0], sent_shares[1]));
+            row_tables.push((en_col, v_col, chunks, mirrors, sent_shares[0], sent_shares[1]));
         }
         coins.lambda = tx.draw_challenge();
         coins.lambda2 = tx.draw_challenge();
         lap("link/row-tables");
         let mut hosts = Vec::with_capacity(self.hosts.len());
-        for (k, (h, (tabs, share_access, share_rv))) in self.hosts.iter().zip(row_tables).enumerate() {
-            let mut row_rounds = Vec::with_capacity(h.row_vars());
-            let (point, fin) = prove_multivariate_with(
-                tabs,
-                self.row_degree(),
-                |v: &[BinExt]| v[0] * self.row_summand(&mut Plain, &coins, k, &v[1..]),
-                tx.rounds(LABEL_ROW, &mut row_rounds),
+        for (k, (h, (en_col, v_col, chunks, mirrors, share_access, share_rv))) in
+            self.hosts.iter().zip(row_tables).enumerate()
+        {
+            let (row_rounds, point, en_val, v_val, chunk_vals, mirror_vals) = prove_row_sumcheck_gruen(
+                &coins.tau[k],
+                coins.mu[k],
+                coins.lambda,
+                coins.lambda2,
+                &coins.alpha[k],
+                en_col,
+                v_col,
+                chunks,
+                mirrors,
+                tx,
             );
-            let vals = &fin[1..];
-            let sent_vals = tx.send(LABEL_ROW_FINALS, vals);
+            // Recover per-coordinate finals directly from `m_host` (which `host_batch` reuses!),
+            // avoiding `nc` full row tables and their `fold` passes.
+            let (pi, rho) = point.split_at(h.port_vars());
+            let eq_pi = eq_table(pi);
+            let m_host = fold_shared(table.segment(h.seg), h.lane_vars + h.stride_vars, h.stride_vars, rho);
+            let mut coords_vals = vec![BinExt::ZERO; nc];
+            for (p_idx, port) in h.ports.iter().enumerate() {
+                let ep = eq_pi[p_idx];
+                if ep == BinExt::ZERO {
+                    continue;
+                }
+                for (c, w_idx) in port.coord_words().enumerate() {
+                    let base = w_idx << BIT_VARS;
+                    coords_vals[c] ^= ep * dot(&eq_b, &m_host[base..base + 64]);
+                }
+            }
+            debug_assert_eq!(
+                coords_vals.iter().zip(&coins.gamma).fold(BinExt::ZERO, |acc, (&v, &g)| acc ^ (v * g)),
+                v_val
+            );
+
+            let mut vals = Vec::with_capacity(1 + nc + 2 * d);
+            vals.push(en_val);
+            vals.extend_from_slice(&coords_vals);
+            vals.extend_from_slice(&chunk_vals);
+            vals.extend_from_slice(&mirror_vals);
+            let sent_vals = tx.send(LABEL_ROW_FINALS, &vals);
             lap("link/row-sumcheck");
-            let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, vals);
-            let (host_batch, hc) = Self::prove_batch_in(table, &host_g, None, tx);
+            let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, &vals);
+            let (host_batch, hc) = Self::prove_batch_in(table, &host_g, Some(m_host), tx);
             let (ptr_batch, pc) = Self::prove_batch_in(table, &ptr_g, None, tx);
             claims.extend([hc, pc]);
             hosts.push(HostLinkProof {
@@ -1395,3 +1986,31 @@ impl Coprocessor for PointerLinkCo {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod entry_vars_guard_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_link_rejects_entry_vars_ge_64_without_shift_overflow_panic() {
+        let layout = Layout::new(&[("target", 12), ("host", 12), ("ptrs", 12)]).unwrap();
+        let bad_target = LinkTarget::records(vec![TargetPart {
+            seg: SegId(0),
+            entry_vars: 64,
+            slot_vars: 6,
+            columns: vec![0],
+        }]);
+        assert!(bad_target.try_placement().is_none());
+        let host = LinkHost {
+            seg: SegId(1),
+            lane_vars: 2,
+            stride_vars: 10,
+            ptr_seg: SegId(2),
+            ports: vec![LinkPort { en_word: 0, addr_word: None, val_words: vec![0] }],
+        };
+        assert_eq!(
+            PointerLinkCo::new(&layout, bad_target, vec![host]),
+            Err(PointerLinkError::Segment)
+        );
+    }
+}

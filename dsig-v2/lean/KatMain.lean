@@ -8,6 +8,7 @@ import Dsig.Emit.Aes128GcmPtFalsifiers
 import Dsig.Emit.Aes128GcmPtFalsifiersGates
 import Dsig.Emit.Aes128GcmPtFalsifiersLinks
 import Dsig.Spine.BinPcsVerifyKat
+import Dsig.Spine.UniformZkByteVerifyKat
 
 /-!
 `dsig-kats [PREFIX...]`: run the executable known-answer and falsifier checks, compiled.
@@ -24,7 +25,8 @@ def checks : List (String × (Unit → Bool)) :=
   Dsig.Piop.PiopKat.kats_PiopKat ++ Dsig.Piop.PiopZkKat.kats_PiopZkKat ++
   kats_Aes128GcmFalsifiers ++ kats_Aes128GcmFalsifiersGates ++ kats_Aes128GcmFalsifiersLinks ++
   kats_Aes128GcmFalsifiersGhBool ++ kats_Aes128GcmPtFalsifiers ++ kats_Aes128GcmPtFalsifiersGates ++
-  kats_Aes128GcmPtFalsifiersLinks ++ Dsig.Spine.BinPcsVerifyKat.kats_BinPcsVerifyKat
+  kats_Aes128GcmPtFalsifiersLinks ++ Dsig.Spine.BinPcsVerifyKat.kats_BinPcsVerifyKat ++
+  Dsig.Spine.UniformZkByteVerifyKat.kats_UniformZkByteVerifyKat
 
 def main (args : List String) : IO UInt32 := do
   let sel := checks.filter fun (n, _) => args.isEmpty || args.any (n.startsWith ·)

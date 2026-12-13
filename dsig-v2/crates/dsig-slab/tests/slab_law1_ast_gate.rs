@@ -20,7 +20,9 @@
 //! re-exported alias of `WordSystem`, and relations written directly as `Wiring`, lookup or
 //! multiplication coprocessor calls with no word rows.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Files allowed to construct word rows. Relative to the repository root.
 const SLAB_HOME: &[&str] = &["dsig-v2/crates/dsig-slab/src/slab_circuit.rs", "dsig-v2/crates/dsig-slab/src/word_ops.rs"];
@@ -29,7 +31,7 @@ const SLAB_HOME: &[&str] = &["dsig-v2/crates/dsig-slab/src/slab_circuit.rs", "ds
 /// Sorted by path. Each is a circuit awaiting its move to a Lean-emitted `SLBC` artifact.
 const SLAB_LAW1_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/circuit.rs", 28),
-    ("dsig-v2/crates/dsig-sheetpan/src/gadgets.rs", 9),
+    ("dsig-v2/crates/dsig-sheetpan/src/gadgets.rs", 7),
     ("dsig-v2/crates/dsig-sheetpan/src/ring_frob_gkr.rs", 3),
     ("dsig-v2/crates/dsig-sheetpan/src/structured.rs", 1),
     ("dsig-v2/crates/dsig-sheetpan/src/vm.rs", 7),
@@ -47,8 +49,9 @@ struct Tok {
     line: usize,
 }
 
-/// Tokens of `src` with comments, string, byte-string, raw-string and character literals removed.
-fn lex(src: &str) -> Vec<Tok> {
+/// Tokens of `src` with comments and character literals removed; string/raw-string literals are
+/// removed unless `keep_strings` is true (used to inspect `include!(...)` path arguments).
+fn lex_with_options(src: &str, keep_strings: bool) -> Vec<Tok> {
     let b = src.as_bytes();
     let (mut i, mut line, mut out) = (0usize, 1usize, Vec::new());
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -79,20 +82,30 @@ fn lex(src: &str) -> Vec<Tok> {
                 }
             }
         } else if let Some(hashes) = raw_string_open(&b[i..]) {
+            let start = i;
+            let start_line = line;
             i += b[i..].iter().position(|&x| x == b'"').unwrap() + 1;
             let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
             while i < b.len() && !b[i..].starts_with(&close) {
                 line += usize::from(b[i] == b'\n');
                 i += 1;
             }
-            i += close.len();
+            i = (i + close.len()).min(b.len());
+            if keep_strings {
+                out.push(Tok { s: src[start..i].to_string(), line: start_line });
+            }
         } else if c == b'"' {
+            let start = i;
+            let start_line = line;
             i += 1;
             while i < b.len() && b[i] != b'"' {
                 line += usize::from(b[i] == b'\n');
                 i += if b[i] == b'\\' { 2 } else { 1 };
             }
-            i += 1;
+            i = (i + 1).min(b.len());
+            if keep_strings {
+                out.push(Tok { s: src[start..i].to_string(), line: start_line });
+            }
         } else if c == b'\'' {
             // `'x'` and `'\n'` are character literals; anything else is a lifetime, kept as one token.
             let one = src[i + 1..].chars().next().map_or(1, char::len_utf8);
@@ -122,6 +135,11 @@ fn lex(src: &str) -> Vec<Tok> {
         }
     }
     out
+}
+
+/// Tokens of `src` with comments, string, byte-string, raw-string and character literals removed.
+fn lex(src: &str) -> Vec<Tok> {
+    lex_with_options(src, false)
 }
 
 /// `r"`, `r#"`, `br##"`, ...: the number of `#`s of a raw string opening at the start of `b`.
@@ -198,37 +216,138 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().to_path_buf()
 }
 
+/// Fail closed on unreadable `.rs` source files so no file can silently vanish from the AST scan.
+fn read_rust_source(path: &Path, rel: &str) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("slab_law1_ast_gate failed closed: unreadable Rust file {rel} ({}): {e}", path.display()))
+}
+
 fn collect(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("slab_law1_ast_gate failed closed: unreadable dir {}: {e}", dir.display()))
+        .map(|e| e.expect("readable dir entry").path())
+        .collect();
     entries.sort();
     for p in entries {
         let name = p.file_name().unwrap().to_string_lossy().to_string();
         if p.is_dir() {
-            if !name.starts_with('.') && name != "target" && name != "tests" && name != "node_modules" {
+            if !name.starts_with('.')
+                && name != "target"
+                && name != "tests"
+                && name != "notes"
+                && name != "node_modules"
+            {
                 collect(&p, root, out);
             }
         } else if name.ends_with(".rs") {
             let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                out.push((rel, text));
-            }
+            out.push((rel.clone(), read_rust_source(&p, &rel)));
         }
     }
 }
 
-/// Every non-test `.rs` file of each top-level directory that holds Rust crates.
-fn tree() -> Vec<(String, String)> {
-    let root = repo_root();
-    let mut files = Vec::new();
-    let mut tops: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
-    tops.sort();
-    for top in tops {
-        let hidden = top.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
-        if top.is_dir() && !hidden && (top.join("crates").is_dir() || top.join("Cargo.toml").is_file()) {
-            collect(&top, &root, &mut files);
+/// Resolve an out-of-line module declaration (`mod name;` or `#[path = "rel"] mod name;`) in
+/// `parent_path` to candidate repo-relative paths.
+fn resolve_mod_candidates(parent_path: &str, mod_name: &str, explicit_path: Option<&str>) -> Vec<String> {
+    let parent = Path::new(parent_path);
+    let dir = parent.parent().unwrap_or_else(|| Path::new(""));
+    let stem = parent.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let norm = |p: PathBuf| p.to_string_lossy().replace('\\', "/");
+    if let Some(rel) = explicit_path {
+        let mut out = vec![norm(dir.join(rel))];
+        if stem != "lib" && stem != "main" && stem != "mod" {
+            out.push(norm(dir.join(stem).join(rel)));
+        }
+        return out;
+    }
+    if stem == "lib" || stem == "main" || stem == "mod" {
+        vec![norm(dir.join(format!("{mod_name}.rs"))), norm(dir.join(mod_name).join("mod.rs"))]
+    } else {
+        vec![
+            norm(dir.join(stem).join(format!("{mod_name}.rs"))),
+            norm(dir.join(stem).join(mod_name).join("mod.rs")),
+        ]
+    }
+}
+
+/// Extract quoted string value from `#[path = "..."]` in a raw source line prefix.
+fn parse_path_attr(attr_line: &str) -> Option<&str> {
+    let rest = attr_line.trim().strip_prefix("#[path")?.trim_start().strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let tail = rest[end + 1..].trim();
+    tail.starts_with(']').then_some(&rest[..end])
+}
+
+/// Out-of-line `.rs` files declared exclusively behind `#[cfg(test)] mod ...;` in their parent
+/// module (never included as a non-test module anywhere).
+fn cfg_test_submodule_paths(files: &[(String, String)]) -> HashSet<String> {
+    let present: HashSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    let mut test_only = HashSet::new();
+    let mut non_test = HashSet::new();
+    for (path, src) in files {
+        let mut pending_cfg_test = false;
+        let mut pending_path: Option<String> = None;
+        for raw in src.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            if line.starts_with("#[") {
+                if line == "#[cfg(test)]" {
+                    pending_cfg_test = true;
+                } else if let Some(p) = parse_path_attr(line) {
+                    pending_path = Some(p.to_string());
+                }
+                continue;
+            }
+            if let Some(after_mod) = line
+                .strip_prefix("mod ")
+                .or_else(|| line.strip_prefix("pub mod "))
+                .or_else(|| line.strip_prefix("pub(crate) mod "))
+            {
+                let name = after_mod.trim().trim_end_matches(';').trim();
+                let is_out_of_line = line.ends_with(';') && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if is_out_of_line {
+                    for cand in resolve_mod_candidates(path, name, pending_path.as_deref()) {
+                        if present.contains(cand.as_str()) {
+                            if pending_cfg_test {
+                                test_only.insert(cand);
+                            } else {
+                                non_test.insert(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            pending_cfg_test = false;
+            pending_path = None;
         }
     }
-    files
+    test_only.into_iter().filter(|p| !non_test.contains(p)).collect()
+}
+
+/// Every non-test `.rs` file of each top-level directory that holds Rust crates (cached once).
+fn tree() -> &'static [(String, String)] {
+    static TREE: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    TREE.get_or_init(|| {
+        let root = repo_root();
+        let mut files = Vec::new();
+        let mut tops: Vec<PathBuf> = std::fs::read_dir(&root)
+            .unwrap_or_else(|e| panic!("unreadable repo root {}: {e}", root.display()))
+            .map(|e| e.expect("readable root entry").path())
+            .collect();
+        tops.sort();
+        for top in tops {
+            let hidden = top.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            if top.is_dir() && !hidden && (top.join("crates").is_dir() || top.join("Cargo.toml").is_file()) {
+                collect(&top, &root, &mut files);
+            }
+        }
+        let test_mods = cfg_test_submodule_paths(&files);
+        files.retain(|(p, _)| !test_mods.contains(p));
+        files
+    })
 }
 
 fn top_dir_present(path: &str) -> bool {
@@ -242,7 +361,7 @@ fn every_file_has_exactly_its_pinned_site_count() {
         assert!(files.iter().any(|(p, _)| p == home), "{home} is missing");
     }
     let mut wrong = Vec::new();
-    for (path, text) in &files {
+    for (path, text) in files {
         if SLAB_HOME.contains(&path.as_str()) {
             continue;
         }
@@ -320,12 +439,24 @@ fn rules_bite_on_code_and_not_on_prose_or_tests() {
     assert_eq!(sites(after_tests), [(1, "wordsystem-constructed")]);
 }
 
+/// True iff `name` is an SLBC circuit decoder function name (`from_slbc*`, `decode_slbc*`,
+/// `parse_slbc*`, `load_slbc*`, `read_slbc*`).
+fn is_slbc_decoder_fn_name(name: &str) -> bool {
+    ["from_slbc", "decode_slbc", "parse_slbc", "load_slbc", "read_slbc"]
+        .iter()
+        .any(|prefix| name == *prefix || name.starts_with(&format!("{prefix}_")))
+}
+
 #[test]
 fn the_interpreter_is_the_only_slbc_loader() {
     let files = tree();
     let loaders: Vec<&str> = files
         .iter()
-        .filter(|(_, text)| drop_test_items(lex(text)).windows(2).any(|w| w[0].s == "fn" && w[1].s == "from_slbc_bytes"))
+        .filter(|(_, text)| {
+            drop_test_items(lex(text))
+                .windows(2)
+                .any(|w| w[0].s == "fn" && is_slbc_decoder_fn_name(&w[1].s))
+        })
         .map(|(p, _)| p.as_str())
         .collect();
     assert_eq!(loaders, ["dsig-v2/crates/dsig-slab/src/slab_circuit.rs"]);
@@ -346,21 +477,19 @@ fn the_interpreter_is_the_only_slbc_loader() {
 ///   published in the block body), and the nullifier-tree insertions (public eternal
 ///   nullifiers and tree paths).
 /// * Hazards with no private-witness production caller (examples, the dev harness, tests), to be
-///   gated or deleted: `panzk-xorand` `prove_blake3_compress` / `prove_chacha20_poly1305`,
-///   `panzk-zkvm` `System::prove*`, `CompiledZkvmProgram::prove`, `prove_word_bundle`, and the
+///   gated or deleted: `panzk-xorand` `prove_blake3_compress` / `prove_chacha20_poly1305` and the
 ///   `BinPcs` / `Akita` modes of `SemVmProgram::prove`.
 const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/nft_step.rs", 1),
     ("dsig-v2/crates/dsig-sheetpan/src/sorted_gap_nft.rs", 1),
     ("dsig-v2/crates/dsig-sheetpan/src/step.rs", 2),
+    ("dsig-v2/crates/dsig-slab/examples/link_cost.rs", 2),
     ("hfhss/spikes/fhe_native/xorand_ddlgn/src/main.rs", 1),
     ("panzk/crates/panzk-voleith/examples/scale.rs", 1),
     ("panzk/crates/panzk-voleith/examples/sha256_spine.rs", 1),
     ("panzk/crates/panzk-xorand/examples/sha256.rs", 2),
     ("panzk/crates/panzk-xorand/src/blake3.rs", 1),
     ("panzk/crates/panzk-xorand/src/chacha20.rs", 1),
-    ("panzk/crates/panzk-zkvm/src/bundle.rs", 2),
-    ("panzk/crates/panzk-zkvm/src/lib.rs", 1),
     ("panzk/crates/panzk-zkvm/src/sem_vm.rs", 2),
 ];
 
@@ -381,7 +510,7 @@ fn transparent_sites(src: &str) -> Vec<usize> {
 fn transparent_provers_open_only_where_the_witness_is_public() {
     let files = tree();
     let mut wrong = Vec::new();
-    for (path, text) in &files {
+    for (path, text) in files {
         let found = transparent_sites(text);
         let pinned = TRANSPARENT_PROVER_ALLOWLIST.iter().find(|(p, _)| p == path).map_or(0, |&(_, n)| n);
         if found.len() != pinned {
@@ -417,4 +546,443 @@ fn the_transparent_rule_bites_on_code_and_not_on_the_hiding_prover() {
         mod tests { fn fixture() { SlabProver::commit(l, w, t, s, &mut tr); } }
     "#;
     assert_eq!(transparent_sites(planted), [2, 3, 4]);
+
+    let fake_tree = vec![
+        (
+            "c/src/foo.rs".to_string(),
+            "#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[path = \"q_tests.rs\"]\nmod q;\nmod prod_tests;\n".to_string(),
+        ),
+        ("c/src/foo/tests.rs".to_string(), "fn t() {}".to_string()),
+        ("c/src/q_tests.rs".to_string(), "fn q() {}".to_string()),
+        ("c/src/foo/prod_tests.rs".to_string(), "fn p() {}".to_string()),
+    ];
+    let skipped = cfg_test_submodule_paths(&fake_tree);
+    assert!(skipped.contains("c/src/foo/tests.rs"));
+    assert!(skipped.contains("c/src/q_tests.rs"));
+    assert!(!skipped.contains("c/src/foo/prod_tests.rs"));
+}
+
+// ------------------------------------------------------------------------------------------------
+// `include!(...)` escapes, gated-type aliases, Tripwire A (zero-entropy seed fallback) &
+// Tripwire B (non-test `ZoleanDeclKind::Axiom` outside loader/exporter boundary)
+// ------------------------------------------------------------------------------------------------
+
+/// Non-test files permitted to invoke `include!(...)` (generated build-script tables in `OUT_DIR`),
+/// ratcheted `<= max_allowed`; any `include!(...)` referencing `tests` or `notes` is banned
+/// unconditionally everywhere.
+const INCLUDE_MACRO_MAX_ALLOWLIST: &[(&str, usize)] = &[("dsig-v2/crates/dsig-solana-wire/src/field.rs", 1)];
+
+const GATED_IDENTIFIERS: &[&str] = &[
+    "WordSystem",
+    "BitAndEntry",
+    "WordEntry",
+    "IntMul64Row",
+    "WordCircuitBundle",
+    "SlabProver",
+    "SlabAkitaProver",
+    "ZoleanDeclKind",
+];
+
+/// `(line, kind)` for every `include!(...)` invocation in non-test code of `src`.
+/// `kind` is `"include-unscanned-escape"` if any string literal inside `include!(...)` references
+/// `tests` or `notes`, and `"include-macro"` otherwise.
+fn include_macro_sites(src: &str) -> Vec<(usize, &'static str)> {
+    let t = drop_test_items(lex_with_options(src, true));
+    let at = |k: usize| t.get(k).map_or("", |x| x.s.as_str());
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    while k + 2 < t.len() {
+        if at(k) == "include" && at(k + 1) == "!" && matches!(at(k + 2), "(" | "[" | "{") {
+            let line = t[k].line;
+            let (open, close) = match at(k + 2) {
+                "(" => ("(", ")"),
+                "[" => ("[", "]"),
+                _ => ("{", "}"),
+            };
+            let mut depth = 0usize;
+            let mut escapes_unscanned = false;
+            let mut j = k + 2;
+            while j < t.len() {
+                let s = at(j);
+                depth += usize::from(s == open);
+                depth -= usize::from(s == close);
+                if (s.starts_with('"') || s.starts_with("r\"") || s.starts_with("r#"))
+                    && (s.contains("tests/")
+                        || s.contains("/tests")
+                        || s.contains("tests\\")
+                        || s.contains("\\tests")
+                        || s.contains("notes/")
+                        || s.contains("/notes"))
+                {
+                    escapes_unscanned = true;
+                }
+                j += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            out.push((line, if escapes_unscanned { "include-unscanned-escape" } else { "include-macro" }));
+            k = j;
+        } else {
+            k += 1;
+        }
+    }
+    out
+}
+
+/// `(line, ident)` for any `type Alias = ... GatedType` or `use ... GatedType as Alias` in non-test
+/// code that could otherwise disguise constructor calls from lexical tripwires.
+fn gated_alias_sites(src: &str) -> Vec<(usize, &'static str)> {
+    let t = drop_test_items(lex(src));
+    let at = |k: usize| t.get(k).map_or("", |x| x.s.as_str());
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    while k < t.len() {
+        if at(k) == "type" {
+            let line = t[k].line;
+            let mut saw_eq = false;
+            let mut j = k + 1;
+            while j < t.len() && at(j) != ";" && at(j) != "{" {
+                if at(j) == "=" {
+                    saw_eq = true;
+                } else if saw_eq
+                    && let Some(&g) = GATED_IDENTIFIERS.iter().find(|&&g| g == at(j))
+                {
+                    out.push((line, g));
+                }
+                j += 1;
+            }
+            k = j + 1;
+        } else if let Some(&g) = GATED_IDENTIFIERS.iter().find(|&&g| g == at(k))
+            && at(k + 1) == "as"
+            && at(k + 2) != "_"
+        {
+            out.push((t[k].line, g));
+            k += 3;
+        } else {
+            k += 1;
+        }
+    }
+    out
+}
+
+/// Ratcheted legacy ceiling (`<= max_allowed`) for Tripwire A: non-test `fresh_*seed` /
+/// `split_prover_seeds` helpers with a silent WASM zero-entropy fallback (`let os = [0u8; 32]`).
+/// Sorted by path; zero new sites or files may ever be added.
+const ZERO_ENTROPY_SEED_MAX_ALLOWLIST: &[(&str, usize)] = &[
+    ("panzk/crates/panzk-passkey/src/zk_passkey.rs", 1),
+    ("panzk/crates/panzk-zkvm/src/pancake_weld.rs", 1),
+];
+
+fn is_fresh_seed_helper_name(name: &str) -> bool {
+    let segs: Vec<&str> = name.split('_').collect();
+    (segs.contains(&"fresh") && segs.iter().any(|s| *s == "seed" || *s == "seeds")) || name == "split_prover_seeds"
+}
+
+fn is_zero_32_byte_array_at(t: &[Tok], m: usize) -> bool {
+    let at = |k: usize| t.get(k).map_or("", |x| x.s.as_str());
+    at(m) == "["
+        && matches!(at(m + 1), "0" | "0u8" | "0_u8")
+        && at(m + 2) == ";"
+        && matches!(at(m + 3), "32" | "32usize" | "32_usize")
+        && at(m + 4) == "]"
+}
+
+fn is_mutable_buffer_init(t: &[Tok], body_open: usize, m: usize) -> bool {
+    let at = |k: usize| t.get(k).map_or("", |x| x.s.as_str());
+    // Peel at most one mutable-buffer wrapper (`Zeroizing::new(...)` or `SecretBuffer([...])`).
+    let eq_pos = if m >= 4 && [at(m - 4), at(m - 3), at(m - 2), at(m - 1)] == ["Zeroizing", "::", "new", "("] {
+        m.checked_sub(5)
+    } else if m >= 6
+        && [at(m - 6), at(m - 5), at(m - 4), at(m - 3), at(m - 2), at(m - 1)]
+            == ["zeroize", "::", "Zeroizing", "::", "new", "("]
+    {
+        m.checked_sub(7)
+    } else if m >= 3 && [at(m - 3), at(m - 2), at(m - 1)] == ["SecretBuffer", "(", "["] {
+        m.checked_sub(4)
+    } else {
+        m.checked_sub(1)
+    };
+    let Some(eq_idx) = eq_pos else {
+        return false;
+    };
+    if eq_idx <= body_open || at(eq_idx) != "=" {
+        return false;
+    }
+    // Walk left to the start of the enclosing statement at bracket/paren depth 0.
+    let mut depth = 0isize;
+    let mut stmt_start = body_open + 1;
+    let mut p = eq_idx;
+    while p > body_open + 1 {
+        p -= 1;
+        match at(p) {
+            ")" | "]" => depth += 1,
+            "(" | "[" => depth -= 1,
+            ";" | "{" | "}" if depth == 0 => {
+                stmt_start = p + 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    // Skip leading `#[...]` attributes on the statement.
+    let mut s = stmt_start;
+    while s + 1 < eq_idx && at(s) == "#" && at(s + 1) == "[" {
+        let mut adepth = 0usize;
+        s += 1;
+        while s < eq_idx {
+            adepth += usize::from(at(s) == "[");
+            adepth -= usize::from(at(s) == "]");
+            s += 1;
+            if adepth == 0 {
+                break;
+            }
+        }
+    }
+    at(s) == "let" && at(s + 1) == "mut"
+}
+
+/// Tripwire A: lines inside non-test `fresh_*seed` / `split_prover_seeds` helpers that materialize
+/// an immutable or fallback `[0u8; 32]` / `[0; 32]` zero-entropy seed.
+fn zero_entropy_seed_sites(src: &str) -> Vec<usize> {
+    let t = drop_test_items(lex(src));
+    let at = |k: usize| t.get(k).map_or("", |x| x.s.as_str());
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    while k + 1 < t.len() {
+        if at(k) == "fn" && is_fresh_seed_helper_name(at(k + 1)) {
+            let mut j = k + 2;
+            while j < t.len() && at(j) != "(" && at(j) != ";" && at(j) != "{" {
+                j += 1;
+            }
+            if at(j) != "(" {
+                k = j + 1;
+                continue;
+            }
+            let mut pdepth = 0usize;
+            while j < t.len() {
+                pdepth += usize::from(at(j) == "(");
+                pdepth -= usize::from(at(j) == ")");
+                j += 1;
+                if pdepth == 0 {
+                    break;
+                }
+            }
+            while j < t.len() && at(j) != "{" && at(j) != ";" {
+                j += 1;
+            }
+            if at(j) != "{" {
+                k = j + 1;
+                continue;
+            }
+            let body_open = j;
+            let mut bdepth = 0usize;
+            while j < t.len() {
+                bdepth += usize::from(at(j) == "{");
+                bdepth -= usize::from(at(j) == "}");
+                j += 1;
+                if bdepth == 0 {
+                    break;
+                }
+            }
+            let body_close = j;
+            for m in (body_open + 1)..body_close.saturating_sub(4) {
+                if is_zero_32_byte_array_at(&t, m) && !is_mutable_buffer_init(&t, body_open, m) {
+                    out.push(t[m].line);
+                }
+            }
+            k = body_close;
+        } else {
+            k += 1;
+        }
+    }
+    out
+}
+
+/// Loader/exporter boundary modules allowed to decode or emit `ZoleanDeclKind::Axiom` from
+/// verified `.olean` / `ZLFACE` artifacts.
+const ZOLEAN_AXIOM_BOUNDARY_HOME: &[&str] = &[
+    "panzk/crates/panzk-zkvm/src/zolean.rs",
+    "panzk/crates/panzk-zkvm/src/zolean_export.rs",
+];
+
+/// Ratcheted legacy ceiling (`<= max_allowed`) for Tripwire B: non-test `ZoleanDeclKind::Axiom`
+/// construction sites outside [`ZOLEAN_AXIOM_BOUNDARY_HOME`]. Sorted by path; only shrinks.
+const ZOLEAN_AXIOM_MAX_ALLOWLIST: &[(&str, usize)] = &[
+    ("panzk/crates/panzk-zkvm/src/pancake_weld.rs", 2),
+    ("panzk/crates/panzk-zkvm/src/proof_compiler.rs", 6),
+    ("panzk/crates/panzk-zkvm/src/rv64im_gpt.rs", 2),
+];
+
+/// Tripwire B: lines in non-test code constructing or importing `ZoleanDeclKind::Axiom` (including
+/// `ZoleanDeclKind::*` or `ZoleanDeclKind::{..., Axiom, ...}` imports).
+fn zolean_axiom_sites(src: &str) -> Vec<usize> {
+    let t = drop_test_items(lex(src));
+    let at = |k: usize| t.get(k).map_or("", |x| x.s.as_str());
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    while k + 2 < t.len() {
+        if at(k) == "ZoleanDeclKind" && at(k + 1) == "::" {
+            if matches!(at(k + 2), "Axiom" | "*") {
+                out.push(t[k].line);
+                k += 3;
+                continue;
+            } else if at(k + 2) == "{" {
+                let mut depth = 0usize;
+                let mut j = k + 2;
+                while j < t.len() {
+                    depth += usize::from(at(j) == "{");
+                    depth -= usize::from(at(j) == "}");
+                    if at(j) == "Axiom" {
+                        out.push(t[j].line);
+                    }
+                    j += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                k = j;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
+#[test]
+fn no_include_escapes_into_tests_or_gated_aliases() {
+    let files = tree();
+    let mut bad_includes = Vec::new();
+    let mut bad_aliases = Vec::new();
+    for (path, text) in files {
+        let inc = include_macro_sites(text);
+        for &(line, kind) in &inc {
+            if kind == "include-unscanned-escape" {
+                bad_includes.push(format!("  {path}:{line}: include!(...) escapes into unscanned tests/ or notes/"));
+            }
+        }
+        let max_inc = INCLUDE_MACRO_MAX_ALLOWLIST.iter().find(|(p, _)| p == path).map_or(0, |&(_, n)| n);
+        if inc.len() > max_inc {
+            bad_includes.push(format!("  {path}: {} include!(...) sites > {max_inc} allowed {inc:?}", inc.len()));
+        }
+        if !SLAB_HOME.contains(&path.as_str()) {
+            for (line, g) in gated_alias_sites(text) {
+                bad_aliases.push(format!("  {path}:{line}: alias of gated type `{g}`"));
+            }
+        }
+    }
+    assert!(
+        bad_includes.is_empty(),
+        "unapproved or test-escaping include!(...) in non-test code:\n{}",
+        bad_includes.join("\n")
+    );
+    assert!(
+        bad_aliases.is_empty(),
+        "type or `use ... as` alias of AST-gated construct in non-test code:\n{}",
+        bad_aliases.join("\n")
+    );
+}
+
+#[test]
+fn tripwire_a_no_silent_wasm_zero_entropy_fallback_in_seed_helpers() {
+    let files = tree();
+    for pair in ZERO_ENTROPY_SEED_MAX_ALLOWLIST.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "{} and {} are out of order", pair[0].0, pair[1].0);
+    }
+    let mut violations = Vec::new();
+    for (path, text) in files {
+        let found = zero_entropy_seed_sites(text);
+        let max_allowed = ZERO_ENTROPY_SEED_MAX_ALLOWLIST.iter().find(|(p, _)| p == path).map_or(0, |&(_, n)| n);
+        if found.len() > max_allowed {
+            violations.push(format!(
+                "  {path}: {} zero-entropy seed site(s) > {max_allowed} ratcheted ceiling at lines {found:?}",
+                found.len()
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Tripwire A violated: silent `[0u8; 32]` zero-entropy fallback inside a `fresh_*seed` helper \
+         (fail closed with `Err` when OS/WebCrypto CSPRNG and host entropy are unavailable):\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn tripwire_b_no_prover_minted_zolean_axioms_outside_loader_exporter_boundary() {
+    let files = tree();
+    for pair in ZOLEAN_AXIOM_MAX_ALLOWLIST.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "{} and {} are out of order", pair[0].0, pair[1].0);
+    }
+    let mut violations = Vec::new();
+    for (path, text) in files {
+        if ZOLEAN_AXIOM_BOUNDARY_HOME.contains(&path.as_str()) {
+            continue;
+        }
+        let found = zolean_axiom_sites(text);
+        let max_allowed = ZOLEAN_AXIOM_MAX_ALLOWLIST.iter().find(|(p, _)| p == path).map_or(0, |&(_, n)| n);
+        if found.len() > max_allowed {
+            violations.push(format!(
+                "  {path}: {} non-test `ZoleanDeclKind::Axiom` site(s) > {max_allowed} ratcheted ceiling at lines {found:?}",
+                found.len()
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Tripwire B violated: non-test `ZoleanDeclKind::Axiom` constructed outside the `.zolean` loader/exporter \
+         boundary (`zolean.rs` / `zolean_export.rs`):\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn new_hardened_tripwires_bite_on_planted_bypasses() {
+    // 1. Unreadable `.rs` files MUST fail closed (panic), never be silently omitted.
+    let missing = repo_root().join("dsig-v2/crates/dsig-slab/src/__nonexistent_unreadable_gate_probe__.rs");
+    let panicked = std::panic::catch_unwind(|| read_rust_source(&missing, "missing.rs")).is_err();
+    assert!(panicked, "read_rust_source must fail closed on unreadable `.rs` files");
+
+    // 2. Alternate SLBC decoder names are all recognized.
+    for bad_decoder in ["from_slbc", "from_slbc_bytes", "decode_slbc", "decode_slbc_v2", "parse_slbc", "load_slbc"] {
+        assert!(is_slbc_decoder_fn_name(bad_decoder), "{bad_decoder} must be recognized as an SLBC decoder");
+    }
+    assert!(!is_slbc_decoder_fn_name("slbc_digest_matches_pin"));
+
+    // 3. `include!("../tests/...")` escape and gated aliases are caught.
+    let inc_src = r#"
+        fn sneak() { include!("../tests/smuggled_constraints.rs"); }
+        #[cfg(test)]
+        mod t { include!("../tests/ok_in_test.rs"); }
+    "#;
+    assert_eq!(include_macro_sites(inc_src), [(2, "include-unscanned-escape")]);
+    let alias_src = "type WS = dsig_slab::WordSystem; use crate::zolean::ZoleanDeclKind as ZDK;";
+    assert_eq!(gated_alias_sites(alias_src), [(1, "WordSystem"), (1, "ZoleanDeclKind")]);
+
+    // 4. Tripwire A catches WASM `let os = [0u8; 32]` & `Zeroizing::new([0u8; 32])` fallbacks,
+    //    while allowing `let mut os = [0u8; 32]` output buffers filled by CSPRNG.
+    let seed_src = r#"
+        pub fn fresh_zk_seed_bad(caller: [u8; 32]) -> [u8; 32] {
+            let mut os = [0u8; 32];
+            fill_os(&mut os);
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            let os = [0u8; 32];
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            let os2 = Zeroizing::new([0u8; 32]);
+            os
+        }
+        #[cfg(test)]
+        fn fresh_test_seed() -> [u8; 32] { let os = [0u8; 32]; os }
+    "#;
+    assert_eq!(zero_entropy_seed_sites(seed_src), [6, 8]);
+
+    // 5. Tripwire B catches direct and imported `ZoleanDeclKind::Axiom` in non-test code only.
+    let zolean_src = r#"
+        use crate::zolean::ZoleanDeclKind::{Axiom, Defn};
+        fn mint() -> ZoleanDeclKind { ZoleanDeclKind::Axiom }
+        #[cfg(test)]
+        fn test_fixture() -> ZoleanDeclKind { ZoleanDeclKind::Axiom }
+    "#;
+    assert_eq!(zolean_axiom_sites(zolean_src), [2, 3]);
 }

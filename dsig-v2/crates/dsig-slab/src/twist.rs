@@ -18,10 +18,13 @@
 //! One cycle reads cell `ra`, giving `rv`, then writes `wv` to cell `wa`. A read-only cycle is
 //! one with `wa = ra` and `wv = rv`; a system makes it so with [`crate::wiring`].
 
-use dsig_binfield::BinTranscript;
+use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
-use dsig_twist::{ColumnClaim, ColumnId, Init, TwistError, TwistParams, TwistProof, TwistWitness};
+use dsig_twist::{
+    ColumnClaim, ColumnId, Init, TwistAlgebra, TwistError, TwistHeader, TwistParams, TwistProof, TwistTx, TwistWitness,
+};
 
+use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 
@@ -136,26 +139,118 @@ impl TwistCo {
         }
     }
 
-    fn lift(&self, layout: &Layout, claim: &ColumnClaim) -> Result<Claim, TwistError> {
-        if claim.point.len() != self.params.column_vars(claim.column) {
+    fn lift_point(&self, layout: &Layout, column: ColumnId, point: &[BinExt]) -> Result<Vec<BinExt>, TwistError> {
+        if point.len() != self.params.column_vars(column) {
             return Err(TwistError::Shape);
         }
-        let point = match claim.column {
-            ColumnId::Ra(i) | ColumnId::RaBit(i) => layout.lift_sub(self.addr, &claim.point, i),
-            ColumnId::Wa(i) | ColumnId::WaBit(i) => layout.lift_sub(self.addr, &claim.point, self.params.log_k + i),
-            ColumnId::Rv => layout.lift(self.rv, &claim.point),
-            ColumnId::Wv => layout.lift(self.wv, &claim.point),
-            ColumnId::Inc => layout.lift(self.inc, &claim.point),
-        };
-        Ok((point, claim.value))
+        Ok(match column {
+            ColumnId::Ra(i) | ColumnId::RaBit(i) => layout.lift_sub(self.addr, point, i),
+            ColumnId::Wa(i) | ColumnId::WaBit(i) => layout.lift_sub(self.addr, point, self.params.log_k + i),
+            ColumnId::Rv => layout.lift(self.rv, point),
+            ColumnId::Wv => layout.lift(self.wv, point),
+            ColumnId::Inc => layout.lift(self.inc, point),
+        })
     }
 
-    fn bind(&self, t: &mut BinTranscript) {
+    fn lift(&self, layout: &Layout, claim: &ColumnClaim) -> Result<Claim, TwistError> {
+        Ok((self.lift_point(layout, claim.column, &claim.point)?, claim.value))
+    }
+
+    fn bind_header(&self, h: &mut PublicHeader<'_>) {
         let mut bytes = self.params.descriptor();
         for seg in [self.addr, self.rv, self.wv, self.inc] {
             bytes.extend_from_slice(&(seg.0 as u64).to_le_bytes());
         }
-        t.absorb_header(LABEL, &bytes);
+        h.absorb_header(LABEL, &bytes);
+    }
+}
+
+struct HeaderBridge<'a, 'b>(&'a mut PublicHeader<'b>);
+impl TwistHeader for HeaderBridge<'_, '_> {
+    fn absorb_header(&mut self, label: &[u8], bytes: &[u8]) {
+        self.0.absorb_header(label, bytes);
+    }
+    fn absorb_words(&mut self, label: &[u8], words: &[u64]) {
+        self.0.absorb_words(label, words);
+    }
+    fn draw_challenges(&mut self, count: usize) -> Vec<BinExt> {
+        self.0.draw_challenges(count)
+    }
+}
+
+struct TxBridge<'a, 'b>(&'a mut Tx<'b>);
+impl TwistTx for TxBridge<'_, '_> {
+    fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
+        self.0.send(label, vals)
+    }
+    fn draw_challenge(&mut self) -> BinExt {
+        self.0.draw_challenge()
+    }
+    fn draw_challenges(&mut self, count: usize) -> Vec<BinExt> {
+        self.0.draw_challenges(count)
+    }
+}
+
+struct AlgebraBridge<'a, A: Algebra>(&'a mut A);
+impl<A: Algebra> TwistAlgebra for AlgebraBridge<'_, A> {
+    type V = A::V;
+    fn recv(&mut self, t: &mut BinTranscript, label: &[u8], sent: &[BinExt]) -> Vec<Self::V> {
+        self.0.recv(t, label, sent)
+    }
+    fn mul(&mut self, a: Self::V, b: Self::V) -> Self::V {
+        self.0.mul(a, b)
+    }
+    fn reduce_round(&mut self, claim: Self::V, msg: &[Self::V], degree: usize, r: BinExt) -> Option<Self::V> {
+        self.0.reduce_round(claim, msg, degree, r)
+    }
+    fn zero(&mut self, x: Self::V) -> bool {
+        self.0.zero(x)
+    }
+}
+
+/// One implementation for the transparent and hiding modes ([`crate::hidden`]): no `b = 1`
+/// blinding halves on the four RAM segments and no `log_t >= 10` minimum cycle floor. Every
+/// Twist round message, address/value/increment evaluation, and lane evaluation is padded by the
+/// slab's mask bank under [`crate::zk::ZkSlabProver::run_hidden`], running natively on `Uniform`.
+impl Coprocessor for TwistCo {
+    type Proof = TwistProof;
+    type Error = TwistError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        HiddenShape {
+            sends: dsig_twist::hidden_sends(&self.params),
+            products: dsig_twist::hidden_products(&self.params),
+        }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(TwistProof, Vec<Claim>), TwistError> {
+        let initial = tx.bind_public_header(|h| {
+            self.bind_header(h);
+            dsig_twist::bind_header(&self.params, &self.init, &mut HeaderBridge(h))
+        })?;
+        let (proof, claims) =
+            dsig_twist::prove_with_channel(&self.params, &self.init, &self.witness(table), initial, &mut TxBridge(tx))?;
+        let claims = claims.iter().map(|c| self.lift(table.layout, c)).collect::<Result<_, _>>()?;
+        Ok((proof, claims))
+    }
+
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &TwistProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, TwistError> {
+        let initial = {
+            let mut ph = PublicHeader::new(t);
+            self.bind_header(&mut ph);
+            dsig_twist::bind_header(&self.params, &self.init, &mut HeaderBridge(&mut ph))?
+        };
+        let claims = dsig_twist::verify_with_algebra(&self.params, &self.init, proof, initial, &mut AlgebraBridge(a), t)?;
+        claims
+            .into_iter()
+            .map(|(col, pt, val)| Ok((self.lift_point(layout, col, &pt)?, val)))
+            .collect()
     }
 }
 
@@ -165,11 +260,8 @@ impl CoProver for TwistCo {
 
     /// Proves the trace the table holds. If that trace is not consistent the proof is one the
     /// verifier rejects, or its claims are false of the table.
-    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(TwistProof, Vec<Claim>), TwistError> {
-        self.bind(t);
-        let (proof, claims) = dsig_twist::prove(&self.params, &self.init, &self.witness(table), t)?;
-        let claims = claims.iter().map(|c| self.lift(table.layout, c)).collect::<Result<_, _>>()?;
-        Ok((proof, claims))
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(TwistProof, Vec<Claim>), TwistError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
     }
 }
 
@@ -178,204 +270,7 @@ impl CoVerifier for TwistCo {
     type Error = TwistError;
 
     fn verify(&self, layout: &Layout, proof: &TwistProof, t: &mut BinTranscript) -> Result<Vec<Claim>, TwistError> {
-        self.bind(t);
-        let claims = dsig_twist::verify(&self.params, &self.init, proof, t)?;
-        claims.iter().map(|c| self.lift(layout, c)).collect()
-    }
-}
-
-// ------------------------------------------------------------------------------------------------
-// Zero-knowledge mode
-// ------------------------------------------------------------------------------------------------
-
-/// Twist in zero knowledge ([`dsig_twist::zk`]) on the zero-knowledge spine. Every column gets
-/// one more variable `b`, right after its cycle bits; its `b = 1` half holds uniform bits no
-/// relation reads.
-///
-/// | segment | variables | bit `index` |
-/// | --- | --- | --- |
-/// | `rv`, `wv`, `inc` | `7 + log_t` | bit `u` of cycle `j`, half `b`, at `u + 64 j + 64 T b` |
-/// | `addr` | `log_t + 1 + c` | cycle `j` of address column `col`, half `b`, at `j + T b + 2 T col` |
-///
-/// Each claim [`dsig_twist::zk::prove_zk`] returns is on a column's `b`-extended point and
-/// becomes a [`crate::zk::Blinding::Segment`] claim whose blinding coordinate is `b` and whose
-/// span is the column's other coordinates. The two claims on `wa_i` and the two on `inc` share a
-/// region and need joint rank `640` (`check_regions`), so `2^log_t >= 640` (the address claims)
-/// and in practice `log_t >= 10`. `prove_zk` itself checks the increment column's three
-/// functionals jointly (`TwistError::BlindingSpan`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TwistZkCo {
-    pub params: TwistParams,
-    pub init: Init,
-    pub addr: SegId,
-    pub rv: SegId,
-    pub wv: SegId,
-    pub inc: SegId,
-}
-
-/// `(suffix, variables)` of the four zero-knowledge segments, in the order `addr, rv, wv, inc`.
-pub fn zk_segments(p: &TwistParams) -> [(&'static str, usize); 4] {
-    let word = 7 + p.log_t;
-    let cols = (2 * p.log_k).next_power_of_two().trailing_zeros() as usize;
-    [("addr", p.log_t + 1 + cols.max(6usize.saturating_sub(p.log_t + 1))), ("rv", word), ("wv", word), ("inc", word)]
-}
-
-impl TwistZkCo {
-    pub fn new(layout: &Layout, prefix: &str, params: TwistParams, init: Init) -> Result<Self, TwistError> {
-        if params.d() != params.log_k {
-            return Err(TwistError::Params("the spine places one-bit address digits only"));
-        }
-        let mut ids = [SegId(0); 4];
-        for (slot, (suffix, vars)) in ids.iter_mut().zip(zk_segments(&params)) {
-            match layout.id(&format!("{prefix}/{suffix}")) {
-                Some(id) if layout.segment(id).vars == vars => *slot = id,
-                _ => return Err(TwistError::Shape),
-            }
-        }
-        let [addr, rv, wv, inc] = ids;
-        Ok(Self { params, init, addr, rv, wv, inc })
-    }
-
-    fn cycles(&self) -> usize {
-        1 << self.params.log_t
-    }
-
-    /// Table position of bit `bit` of `column` in cycle `cycle`, half `b` (`b = false` is the
-    /// trace).
-    pub fn position(&self, layout: &Layout, column: ColumnId, cycle: usize, bit: usize, b: bool) -> usize {
-        let t = self.cycles();
-        assert!(cycle < t, "cycle in range");
-        match column {
-            ColumnId::Ra(i) | ColumnId::Wa(i) | ColumnId::RaBit(i) | ColumnId::WaBit(i) => {
-                assert!(i < self.params.log_k && bit == 0, "address bit in range");
-                let col = if matches!(column, ColumnId::Wa(_) | ColumnId::WaBit(_)) { self.params.log_k + i } else { i };
-                layout.position(self.addr, cycle + t * b as usize + 2 * t * col)
-            }
-            ColumnId::Rv | ColumnId::Wv | ColumnId::Inc => {
-                assert!(bit < 64, "bit of a 64-bit word");
-                let seg = match column {
-                    ColumnId::Rv => self.rv,
-                    ColumnId::Wv => self.wv,
-                    _ => self.inc,
-                };
-                layout.position(seg, bit + 64 * cycle + 64 * t * b as usize)
-            }
-        }
-    }
-
-    fn write(&self, layout: &Layout, w: &TwistWitness, b: bool, words: &mut [u64]) -> Result<(), TwistError> {
-        let t = self.cycles();
-        if [w.ra.len(), w.rv.len(), w.wa.len(), w.wv.len(), w.inc.len()] != [t; 5] {
-            return Err(TwistError::Shape);
-        }
-        let mut set = |p: usize, bit: bool| words[p / 64] = (words[p / 64] & !(1 << (p % 64))) | ((bit as u64) << (p % 64));
-        for j in 0..t {
-            for (column, word) in [(ColumnId::Rv, w.rv[j]), (ColumnId::Wv, w.wv[j]), (ColumnId::Inc, w.inc[j])] {
-                for u in 0..64 {
-                    set(self.position(layout, column, j, u, b), (word >> u) & 1 == 1);
-                }
-            }
-            for i in 0..self.params.log_k {
-                for (column, a) in [(ColumnId::Ra(i), w.ra[j]), (ColumnId::Wa(i), w.wa[j])] {
-                    set(self.position(layout, column, j, 0, b), (a >> i) & 1 == 1);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Write the trace into the `b = 0` halves and uniform bits into the `b = 1` halves of the
-    /// table's data half `words`.
-    pub fn fill(&self, layout: &Layout, trace: &TwistWitness, words: &mut [u64], rng: &mut XofRng) -> Result<(), TwistError> {
-        let zk = dsig_twist::ZkWitness::random(&self.params, trace.clone(), || rng.next_u64());
-        self.write(layout, &zk.data, false, words)?;
-        self.write(layout, &zk.blind, true, words)
-    }
-
-    fn read(&self, table: &crate::zk::ZkBits<'_>, b: bool) -> TwistWitness {
-        let t = self.cycles();
-        let word = |column: ColumnId, j: usize| (0..64).fold(0u64, |a, u| a | ((table.bit(self.position(table.layout, column, j, u, b)) as u64) << u));
-        let address = |column: fn(usize) -> ColumnId, j: usize| {
-            (0..self.params.log_k).fold(0u32, |a, i| a | ((table.bit(self.position(table.layout, column(i), j, 0, b)) as u32) << i))
-        };
-        TwistWitness {
-            ra: (0..t).map(|j| address(ColumnId::Ra, j)).collect(),
-            rv: (0..t).map(|j| word(ColumnId::Rv, j)).collect(),
-            wa: (0..t).map(|j| address(ColumnId::Wa, j)).collect(),
-            wv: (0..t).map(|j| word(ColumnId::Wv, j)).collect(),
-            inc: (0..t).map(|j| word(ColumnId::Inc, j)).collect(),
-        }
-    }
-
-    fn lift(&self, layout: &Layout, claim: &ColumnClaim) -> Result<crate::zk::ZkClaim, TwistError> {
-        let vars = self.params.column_vars(claim.column) + 1;
-        if claim.point.len() != vars {
-            return Err(TwistError::Shape);
-        }
-        let mut point = match claim.column {
-            ColumnId::Ra(i) | ColumnId::RaBit(i) => layout.lift_sub(self.addr, &claim.point, i),
-            ColumnId::Wa(i) | ColumnId::WaBit(i) => layout.lift_sub(self.addr, &claim.point, self.params.log_k + i),
-            ColumnId::Rv => layout.lift(self.rv, &claim.point),
-            ColumnId::Wv => layout.lift(self.wv, &claim.point),
-            ColumnId::Inc => layout.lift(self.inc, &claim.point),
-        };
-        point.push(dsig_binfield::BinExt::ZERO);
-        let b = vars - 1;
-        Ok(crate::zk::ZkClaim { point, value: claim.value, blind: crate::zk::Blinding::Segment { coord: b, span: 0..b } })
-    }
-
-    fn bind(&self, t: &mut BinTranscript) {
-        let mut bytes = b"zk".to_vec();
-        bytes.extend_from_slice(&self.params.descriptor());
-        for seg in [self.addr, self.rv, self.wv, self.inc] {
-            bytes.extend_from_slice(&(seg.0 as u64).to_le_bytes());
-        }
-        t.absorb_header(LABEL, &bytes);
-    }
-}
-
-impl crate::zk::ZkCoProver for TwistZkCo {
-    type Proof = dsig_twist::ZkTwistProof;
-    type Error = TwistError;
-
-    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
-        dsig_twist::mask_degrees(&self.params).to_vec()
-    }
-
-    fn prove_zk(
-        &self,
-        table: &crate::zk::ZkBits<'_>,
-        masks: &[dsig_binfield::zk_sumcheck::Char2Mask],
-        _rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<crate::zk::ZkProved<dsig_twist::ZkTwistProof>, TwistError> {
-        let masks: &[dsig_binfield::zk_sumcheck::Char2Mask; 3] = masks.try_into().map_err(|_| TwistError::Shape)?;
-        self.bind(t);
-        let witness = dsig_twist::ZkWitness { data: self.read(table, false), blind: self.read(table, true) };
-        let (proof, claims, queries) = dsig_twist::prove_zk(&self.params, &self.init, &witness, masks, t)?;
-        let claims = claims.iter().map(|c| self.lift(table.layout, c)).collect::<Result<_, _>>()?;
-        Ok((proof, claims, queries.to_vec()))
-    }
-}
-
-impl crate::zk::ZkCoVerifier for TwistZkCo {
-    type Proof = dsig_twist::ZkTwistProof;
-    type Error = TwistError;
-
-    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
-        dsig_twist::mask_degrees(&self.params).to_vec()
-    }
-
-    fn verify_zk(
-        &self,
-        layout: &Layout,
-        proof: &dsig_twist::ZkTwistProof,
-        t: &mut BinTranscript,
-    ) -> Result<(Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), TwistError> {
-        self.bind(t);
-        let (claims, queries) = dsig_twist::verify_zk(&self.params, &self.init, proof, t)?;
-        let claims = claims.iter().map(|c| self.lift(layout, c)).collect::<Result<_, _>>()?;
-        Ok((claims, queries.to_vec()))
+        self.verify_in(layout, proof, &mut Plain, t)
     }
 }
 
@@ -383,30 +278,34 @@ impl crate::zk::ZkCoVerifier for TwistZkCo {
 // Zero-knowledge committed `umem` continuation chaining (`Init_Commit -> Final_Commit`)
 // ------------------------------------------------------------------------------------------------
 
-/// Proof emitted by [`UmemTwistZk`] on a hiding slab: the Twist continuation proof plus the
-/// verifier-checked boundary claims against `init_root` (when `Init::Committed`) and `final_root`.
+/// Proof emitted by [`UmemTwistCo`] on a hiding slab via [`crate::zk::ZkSlabProver::run_hidden`]:
+/// the sealed hiding Twist continuation proof plus the verifier-checked blinded boundary claims
+/// against `init_root` (when `Init::Committed`) and `final_root`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UmemTwistSlabProof {
-    pub twist: dsig_twist::ZkContinuationProof,
+    pub twist: crate::hidden::HiddenProof<dsig_twist::TwistContinuationProof>,
     pub final_root: dsig_twist::UmemRoot,
     pub init_claim: Option<dsig_twist::BoundaryClaim>,
     pub final_claim: dsig_twist::BoundaryClaim,
 }
 
-/// Zero-knowledge `umem` Twist continuation coprocessor on [`crate::zk::ZkSlabProver`] /
-/// [`crate::zk::ZkSlabVerifier`].
+/// Zero-knowledge `umem` Twist continuation coprocessor on [`crate::zk::ZkSlabProver::run_hidden`] /
+/// [`crate::zk::ZkSlabVerifier::run_hidden`], sharing [`TwistCo`]'s unblinded trace segments
+/// (`segments(params)`) with zero `b = 1` trace blinding half.
 ///
 /// Chains `Turn 1.final_root == Turn 2.init_root` with `O(log K)` verifier time, full
 /// zero-knowledge memory privacy, and zero in-circuit boundary hashing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UmemTwistZk {
-    pub inner: TwistZkCo,
+#[derive(Clone, Debug)]
+pub struct UmemTwistCo {
+    inner: TwistCo,
     pub final_root: dsig_twist::UmemRoot,
     /// Prover-only blinded `(init, final)` memory witness (`None` on verifier instances).
     pub boundary_witness: Option<dsig_twist::ZkBoundaryWitness>,
+    /// Populated by `prove_in` on prover instances and pre-populated by `for_verifier` on verifiers.
+    boundary_claims: core::cell::RefCell<Option<dsig_twist::UmemBoundaryClaims>>,
 }
 
-impl UmemTwistZk {
+impl UmemTwistCo {
     /// Prover instance binding `init` (`Zero`, `Image`, or `Init::Committed(init_root)`) to
     /// `final_root` with blinded boundary witness `boundary_witness`.
     pub fn for_prover(
@@ -417,21 +316,36 @@ impl UmemTwistZk {
         final_root: dsig_twist::UmemRoot,
         boundary_witness: dsig_twist::ZkBoundaryWitness,
     ) -> Result<Self, TwistError> {
-        let inner = TwistZkCo::new(layout, prefix, params, init)?;
-        Ok(Self { inner, final_root, boundary_witness: Some(boundary_witness) })
+        let inner = TwistCo::new(layout, prefix, params, init)?;
+        Ok(Self {
+            inner,
+            final_root,
+            boundary_witness: Some(boundary_witness),
+            boundary_claims: core::cell::RefCell::new(None),
+        })
     }
 
-    /// Verifier instance binding `init` to `final_root` (requires no cleartext memory when
-    /// `Init::Committed`).
+    /// Verifier instance binding `init` to `final_root` and the proof's stated boundary claims.
     pub fn for_verifier(
         layout: &Layout,
         prefix: &str,
         params: TwistParams,
         init: Init,
         final_root: dsig_twist::UmemRoot,
+        expected_claims: dsig_twist::UmemBoundaryClaims,
     ) -> Result<Self, TwistError> {
-        let inner = TwistZkCo::new(layout, prefix, params, init)?;
-        Ok(Self { inner, final_root, boundary_witness: None })
+        let inner = TwistCo::new(layout, prefix, params, init)?;
+        Ok(Self {
+            inner,
+            final_root,
+            boundary_witness: None,
+            boundary_claims: core::cell::RefCell::new(Some(expected_claims)),
+        })
+    }
+
+    /// Boundary claims populated during [`Coprocessor::prove_in`].
+    pub fn boundary_claims(&self) -> Option<dsig_twist::UmemBoundaryClaims> {
+        self.boundary_claims.borrow().clone()
     }
 
     /// The `(init_root, final_root)` boundary when `init` is `Init::Committed`.
@@ -442,86 +356,92 @@ impl UmemTwistZk {
         }
     }
 
-    pub fn fill(&self, layout: &Layout, trace: &TwistWitness, words: &mut [u64], rng: &mut XofRng) -> Result<(), TwistError> {
-        self.inner.fill(layout, trace, words, rng)
+    pub fn fill(&self, layout: &Layout, trace: &TwistWitness, words: &mut [u64]) -> Result<(), TwistError> {
+        self.inner.fill(layout, trace, words)
     }
 
-    pub fn position(&self, layout: &Layout, column: ColumnId, cycle: usize, bit: usize, b: bool) -> usize {
-        self.inner.position(layout, column, cycle, bit, b)
+    pub fn position(&self, layout: &Layout, column: ColumnId, cycle: usize, bit: usize) -> usize {
+        self.inner.position(layout, column, cycle, bit)
     }
 
-    fn bind(&self, t: &mut BinTranscript) {
-        let mut bytes = b"umem-zk".to_vec();
+    fn bind_header(&self, h: &mut PublicHeader<'_>) {
+        let mut bytes = b"umem-cont".to_vec();
         bytes.extend_from_slice(&self.inner.params.descriptor());
         for seg in [self.inner.addr, self.inner.rv, self.inner.wv, self.inner.inc] {
             bytes.extend_from_slice(&(seg.0 as u64).to_le_bytes());
         }
-        t.absorb_header(LABEL, &bytes);
-        self.final_root.absorb(t, LABEL, LABEL);
+        h.absorb_header(LABEL, &bytes);
     }
 }
 
-impl crate::zk::ZkCoProver for UmemTwistZk {
-    type Proof = UmemTwistSlabProof;
+impl Coprocessor for UmemTwistCo {
+    type Proof = dsig_twist::TwistContinuationProof;
     type Error = TwistError;
 
-    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
-        dsig_twist::mask_degrees(&self.inner.params).to_vec()
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        HiddenShape {
+            sends: dsig_twist::continuation_hidden_sends(&self.inner.params, self.inner.init.is_committed()),
+            products: dsig_twist::continuation_hidden_products(&self.inner.params),
+        }
     }
 
-    fn prove_zk(
+    fn prove_in(
         &self,
-        table: &crate::zk::ZkBits<'_>,
-        masks: &[dsig_binfield::zk_sumcheck::Char2Mask],
+        table: &Bits<'_>,
         _rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<crate::zk::ZkProved<UmemTwistSlabProof>, TwistError> {
-        let masks: &[dsig_binfield::zk_sumcheck::Char2Mask; 3] = masks.try_into().map_err(|_| TwistError::Shape)?;
+        tx: &mut Tx<'_>,
+    ) -> Result<(dsig_twist::TwistContinuationProof, Vec<Claim>), TwistError> {
         let bw = self.boundary_witness.as_ref().ok_or(TwistError::Shape)?;
-        self.bind(t);
-        let witness = dsig_twist::ZkWitness { data: self.inner.read(table, false), blind: self.inner.read(table, true) };
-        let (twist, trace_claims, bclaims, queries) =
-            dsig_twist::prove_zk_continuation(&self.inner.params, &self.inner.init, self.final_root, &witness, bw, masks, t)?;
+        let r_prime = tx.bind_public_header(|h| {
+            self.bind_header(h);
+            dsig_twist::bind_continuation_header(&self.inner.params, &self.inner.init, self.final_root, &mut HeaderBridge(h))
+        })?;
+        let witness = self.inner.witness(table);
+        let (proof, trace_claims, bclaims) = dsig_twist::prove_continuation_with_channel(
+            &self.inner.params,
+            &self.inner.init,
+            &witness,
+            bw,
+            r_prime,
+            &mut TxBridge(tx),
+        )?;
+        *self.boundary_claims.borrow_mut() = Some(bclaims);
         let claims = trace_claims.iter().map(|c| self.inner.lift(table.layout, c)).collect::<Result<_, _>>()?;
-        let proof = UmemTwistSlabProof {
-            twist,
-            final_root: self.final_root,
-            init_claim: bclaims.init,
-            final_claim: bclaims.final_mem,
-        };
-        Ok((proof, claims, queries.to_vec()))
-    }
-}
-
-impl crate::zk::ZkCoVerifier for UmemTwistZk {
-    type Proof = UmemTwistSlabProof;
-    type Error = TwistError;
-
-    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
-        dsig_twist::mask_degrees(&self.inner.params).to_vec()
+        Ok((proof, claims))
     }
 
-    fn verify_zk(
+    fn verify_in<A: Algebra>(
         &self,
         layout: &Layout,
-        proof: &UmemTwistSlabProof,
+        proof: &dsig_twist::TwistContinuationProof,
+        a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<(Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), TwistError> {
-        if proof.final_root != self.final_root {
-            return Err(TwistError::Shape);
-        }
-        self.bind(t);
-        let (trace_claims, bclaims, queries) =
-            dsig_twist::verify_zk_continuation(&self.inner.params, &self.inner.init, self.final_root, &proof.twist, t)?;
-        if proof.init_claim != bclaims.init || proof.final_claim != bclaims.final_mem {
-            return Err(TwistError::Shape);
-        }
-        let claims = trace_claims.iter().map(|c| self.inner.lift(layout, c)).collect::<Result<_, _>>()?;
-        Ok((claims, queries.to_vec()))
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, TwistError> {
+        let bclaims = self.boundary_claims.borrow().clone().ok_or(TwistError::Shape)?;
+        let r_prime = {
+            let mut ph = PublicHeader::new(t);
+            self.bind_header(&mut ph);
+            dsig_twist::bind_continuation_header(&self.inner.params, &self.inner.init, self.final_root, &mut HeaderBridge(&mut ph))?
+        };
+        let claims = dsig_twist::verify_continuation_with_algebra(
+            &self.inner.params,
+            &self.inner.init,
+            proof,
+            r_prime,
+            bclaims.init.as_ref(),
+            &bclaims.final_mem,
+            &mut AlgebraBridge(a),
+            t,
+        )?;
+        claims
+            .into_iter()
+            .map(|(col, pt, val)| Ok((self.inner.lift_point(layout, col, &pt)?, val)))
+            .collect()
     }
 }
 
-/// One zero-knowledge `ZkSlab` turn proved with [`UmemTwistZk`] between committed `boundary` roots.
+/// One zero-knowledge `ZkSlab` turn proved with [`UmemTwistCo`] (`run_hidden` + `Uniform`)
+/// between committed `boundary` roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UmemTurnProof {
     pub boundary: dsig_twist::UmemBoundary,
@@ -531,12 +451,12 @@ pub struct UmemTurnProof {
 
 /// A multi-turn zero-knowledge `umem` continuation chain (`R_0 -> R_1 -> ... -> R_S`) where every
 /// adjacent pair satisfies `turns[i].boundary.final_root == turns[i + 1].boundary.init_root`, and
-/// every boundary root `R_s` is opened at most once via hiding `ZkBaseFold` (`O(log K)` verifier).
+/// every boundary root `R_s` is opened at most once via hiding `UniformPlan` (`O(log K)` verifier).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UmemChainProof {
     pub roots: Vec<dsig_twist::UmemRoot>,
     pub turns: Vec<UmemTurnProof>,
-    pub boundary_openings: Vec<dsig_binfield::zk_basefold::ZkBaseFoldProof>,
+    pub boundary_openings: Vec<dsig_twist::UmemOpening>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -561,24 +481,27 @@ impl From<dsig_twist::UmemError> for UmemChainError {
 }
 
 fn turn_transcript(turn_idx: usize, boundary: &dsig_twist::UmemBoundary) -> BinTranscript {
-    let mut t = BinTranscript::new(b"dsig-slab/umem-twist-turn/v1");
+    let mut t = BinTranscript::new(b"dsig-slab/umem-twist-turn/v2");
     t.absorb_word(b"turn-idx", turn_idx as u64);
     boundary.absorb(&mut t);
     t
 }
 
 fn boundary_opening_transcript(root_idx: usize, root: dsig_twist::UmemRoot) -> BinTranscript {
-    let mut t = BinTranscript::new(b"dsig-slab/umem-boundary-open/v1");
+    let mut t = BinTranscript::new(b"dsig-slab/umem-boundary-open/v2");
     t.absorb_word(b"root-idx", root_idx as u64);
     root.absorb(&mut t, b"root-tag", b"root");
     t
 }
 
-/// Prove one standalone `ZkSlab` turn of a `umem` continuation between `init_state` and `final_state`.
+const UMEM_MAX_GP_RETRIES: usize = 16;
+
+/// Prove one standalone `ZkSlab` turn of a `umem` continuation between `init_state` and `final_state`
+/// via [`UmemTwistCo`] + `run_hidden` + [`crate::zk::ZkPcsMode::Uniform`].
 ///
 /// Leaves both `init_state` and `final_state` unconsumed so a suspended turn can wait for an
 /// external tool call (e.g. `zkML` or `zkTLS`) and resume Turn 2 from `final_state` before
-/// discharging each boundary root in ONE hiding `open_umem_basefold` opening.
+/// discharging each boundary root in ONE hiding `open_umem_uniform` opening.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_umem_turn(
     layout: &Layout,
@@ -586,9 +509,9 @@ pub fn prove_umem_turn(
     params: &TwistParams,
     turn_idx: usize,
     trace: &TwistWitness,
-    init_state: &dsig_twist::UmemBaseFoldState,
-    final_state: &dsig_twist::UmemBaseFoldState,
-    profile: dsig_binfield::zk_ligero::BinZkProfile,
+    init_state: &dsig_twist::UmemUniformState,
+    final_state: &dsig_twist::UmemUniformState,
+    profile: dsig_binfield::BinZkProfile,
     mode: crate::zk::ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<UmemTurnProof, UmemChainError> {
@@ -599,7 +522,7 @@ pub fn prove_umem_turn(
         final_data: final_state.memory().data.clone(),
         final_blind: final_state.memory().blind.clone(),
     };
-    let co = UmemTwistZk::for_prover(
+    let co = UmemTwistCo::for_prover(
         layout,
         prefix,
         params.clone(),
@@ -608,23 +531,38 @@ pub fn prove_umem_turn(
         bw,
     )?;
     let mut words = vec![0u64; layout.words()];
-    co.fill(layout, trace, &mut words, rng)?;
-    let shapes = vec![crate::zk::ZkCoProver::mask_degrees(&co, layout)];
-    let mut t = turn_transcript(turn_idx, &boundary);
-    let mut prover = crate::zk::ZkSlabProver::commit_with_mode(
-        layout.clone(),
-        &words,
-        &shapes,
-        &boundary.to_bytes(),
-        profile,
-        mode,
-        rng,
-        &mut t,
-    )
-    .map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
-    let twist = prover.run(&co, rng, &mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
-    let opening = prover.open_slab(&mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
-    Ok(UmemTurnProof { boundary, twist, opening })
+    co.fill(layout, trace, &mut words)?;
+    let shapes = vec![co.hidden_shape(layout).mask_shape()];
+    for _ in 0..UMEM_MAX_GP_RETRIES {
+        let mut t = turn_transcript(turn_idx, &boundary);
+        let mut prover = crate::zk::ZkSlabProver::commit_with_mode(
+            layout.clone(),
+            &words,
+            &shapes,
+            &boundary.to_bytes(),
+            profile,
+            mode,
+            rng,
+            &mut t,
+        )
+        .map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
+        let twist_proof = prover.run_hidden(&co, rng, &mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
+        match prover.open_slab(&mut t) {
+            Ok(opening) => {
+                let bclaims = co.boundary_claims().ok_or(UmemChainError::Shape)?;
+                let twist = UmemTwistSlabProof {
+                    twist: twist_proof,
+                    final_root: boundary.final_root,
+                    init_claim: bclaims.init,
+                    final_claim: bclaims.final_mem,
+                };
+                return Ok(UmemTurnProof { boundary, twist, opening });
+            }
+            Err(crate::zk::ZkSlabError::GeneralPosition) => continue,
+            Err(e) => return Err(UmemChainError::Slab(format!("{e:?}"))),
+        }
+    }
+    Err(UmemChainError::Slab("GeneralPosition".into()))
 }
 
 /// Verify one `ZkSlab` turn of a `umem` continuation against its stated [`dsig_twist::UmemBoundary`].
@@ -637,17 +575,25 @@ pub fn verify_umem_turn(
     params: &TwistParams,
     turn_idx: usize,
     turn: &UmemTurnProof,
-    profile: dsig_binfield::zk_ligero::BinZkProfile,
+    profile: dsig_binfield::BinZkProfile,
     mode: crate::zk::ZkPcsMode,
 ) -> Result<(), UmemChainError> {
-    let co = UmemTwistZk::for_verifier(
+    if turn.twist.final_root != turn.boundary.final_root {
+        return Err(UmemChainError::Shape);
+    }
+    let expected_claims = dsig_twist::UmemBoundaryClaims {
+        init: turn.twist.init_claim.clone(),
+        final_mem: turn.twist.final_claim.clone(),
+    };
+    let co = UmemTwistCo::for_verifier(
         layout,
         prefix,
         params.clone(),
         Init::Committed(turn.boundary.init_root),
         turn.boundary.final_root,
+        expected_claims,
     )?;
-    let shapes = vec![crate::zk::ZkCoVerifier::mask_degrees(&co, layout)];
+    let shapes = vec![co.hidden_shape(layout).mask_shape()];
     let mut t = turn_transcript(turn_idx, &turn.boundary);
     let mut verifier = crate::zk::ZkSlabVerifier::new_with_mode(
         layout.clone(),
@@ -659,13 +605,13 @@ pub fn verify_umem_turn(
         &mut t,
     )
     .map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
-    verifier.run(&co, &turn.twist, &mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
+    verifier.run_hidden(&co, &turn.twist.twist, &mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
     verifier.finish_slab(&turn.opening, &mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))
 }
 
 /// Prove a complete multi-turn `umem` continuation chain over `(init_mem, turn_traces, post_mems)`
 /// (`post_mems.len() == turn_traces.len() >= 1`), chaining `Turn i.final_root == Turn (i+1).init_root`
-/// with one hiding `ZkBaseFold` opening per committed memory snapshot.
+/// with one hiding `UniformPlan` opening per committed memory snapshot.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_umem_chain(
     layout: &Layout,
@@ -674,7 +620,7 @@ pub fn prove_umem_chain(
     init_mem: Vec<u64>,
     turn_traces: &[TwistWitness],
     post_mems: Vec<Vec<u64>>,
-    profile: dsig_binfield::zk_ligero::BinZkProfile,
+    profile: dsig_binfield::BinZkProfile,
     mode: crate::zk::ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<UmemChainProof, UmemChainError> {
@@ -682,34 +628,47 @@ pub fn prove_umem_chain(
     if n_turns == 0 || post_mems.len() != n_turns {
         return Err(UmemChainError::Shape);
     }
-    let mut states = Vec::with_capacity(n_turns + 1);
-    let mut roots = Vec::with_capacity(n_turns + 1);
-    let (r0, st0) = dsig_twist::commit_umem_basefold(params.log_k, init_mem, profile, rng)?;
-    roots.push(r0);
-    states.push(st0);
-    for mem in post_mems {
-        let (r, st) = dsig_twist::commit_umem_basefold(params.log_k, mem, profile, rng)?;
-        roots.push(r);
-        states.push(st);
-    }
-    let mut turns = Vec::with_capacity(n_turns);
-    for s in 0..n_turns {
-        let turn = prove_umem_turn(layout, prefix, params, s, &turn_traces[s], &states[s], &states[s + 1], profile, mode, rng)?;
-        turns.push(turn);
-    }
-    let mut boundary_openings = Vec::with_capacity(n_turns + 1);
-    for (s, st) in states.into_iter().enumerate() {
-        let mut claims = Vec::with_capacity(2);
-        if s > 0 {
-            claims.push(turns[s - 1].twist.final_claim.clone());
+    for _ in 0..UMEM_MAX_GP_RETRIES {
+        let mut states = Vec::with_capacity(n_turns + 1);
+        let mut roots = Vec::with_capacity(n_turns + 1);
+        let (r0, st0) = dsig_twist::commit_umem_uniform(params.log_k, init_mem.clone(), profile, rng)?;
+        roots.push(r0);
+        states.push(st0);
+        for mem in &post_mems {
+            let (r, st) = dsig_twist::commit_umem_uniform(params.log_k, mem.clone(), profile, rng)?;
+            roots.push(r);
+            states.push(st);
         }
-        if s < n_turns {
-            claims.push(turns[s].twist.init_claim.clone().ok_or(UmemChainError::Shape)?);
+        let mut turns = Vec::with_capacity(n_turns);
+        for s in 0..n_turns {
+            let turn = prove_umem_turn(layout, prefix, params, s, &turn_traces[s], &states[s], &states[s + 1], profile, mode, rng)?;
+            turns.push(turn);
         }
-        let mut t = boundary_opening_transcript(s, roots[s]);
-        boundary_openings.push(dsig_twist::open_umem_basefold(st, &claims, &mut t)?);
+        let mut boundary_openings = Vec::with_capacity(n_turns + 1);
+        let mut hit_gp = false;
+        for (s, st) in states.into_iter().enumerate() {
+            let mut claims = Vec::with_capacity(2);
+            if s > 0 {
+                claims.push(turns[s - 1].twist.final_claim.clone());
+            }
+            if s < n_turns {
+                claims.push(turns[s].twist.init_claim.clone().ok_or(UmemChainError::Shape)?);
+            }
+            let mut t = boundary_opening_transcript(s, roots[s]);
+            match dsig_twist::open_umem_uniform(st, &claims, &mut t) {
+                Ok(op) => boundary_openings.push(op),
+                Err(dsig_twist::UmemError::GeneralPosition) => {
+                    hit_gp = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !hit_gp {
+            return Ok(UmemChainProof { roots, turns, boundary_openings });
+        }
     }
-    Ok(UmemChainProof { roots, turns, boundary_openings })
+    Err(UmemChainError::Umem(dsig_twist::UmemError::GeneralPosition))
 }
 
 /// Verify a complete multi-turn `umem` continuation chain in `O(S * log K)` boundary time with
@@ -719,7 +678,7 @@ pub fn verify_umem_chain(
     prefix: &str,
     params: &TwistParams,
     proof: &UmemChainProof,
-    profile: dsig_binfield::zk_ligero::BinZkProfile,
+    profile: dsig_binfield::BinZkProfile,
     mode: crate::zk::ZkPcsMode,
 ) -> Result<(), UmemChainError> {
     let n_turns = proof.turns.len();
@@ -742,7 +701,7 @@ pub fn verify_umem_chain(
             claims.push(proof.turns[s].twist.init_claim.clone().ok_or(UmemChainError::Shape)?);
         }
         let mut t = boundary_opening_transcript(s, proof.roots[s]);
-        dsig_twist::verify_umem_basefold(
+        dsig_twist::verify_umem_uniform(
             params.log_k,
             proof.roots[s],
             &claims,
@@ -752,4 +711,80 @@ pub fn verify_umem_chain(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hidden::harness::{self, Cheat};
+    use crate::zk::ZkPcsMode;
+    use dsig_twist::Op;
+
+    fn twist_sent_in_order(p: &TwistProof) -> Vec<BinExt> {
+        let mut out = p.word_evals.to_vec();
+        out.extend(&p.orth_lhs);
+        out.extend(&p.link_evals);
+        out.extend(p.main_rounds.iter().flatten().copied());
+        out.extend(&p.ra_evals);
+        out.extend(&p.wa_evals);
+        out.push(p.val_eval);
+        out.extend(p.cycle_rounds.iter().flatten().copied());
+        out.extend(&p.wa_evals2);
+        out.push(p.inc_eval2);
+        out.extend(p.orth_evals.iter().flatten().copied());
+        out.extend(p.lane_rounds.iter().flatten().copied());
+        out.extend(&p.lane_evals);
+        out
+    }
+
+    fn make_ops(log_k: usize, log_t: usize, salt: u64) -> Vec<Op> {
+        let k_size = 1u32 << log_k;
+        let t_size = 1usize << log_t;
+        let mut ops = Vec::with_capacity(t_size);
+        for j in 0..t_size {
+            let cell = (j as u32) % k_size;
+            if j % 3 == 0 {
+                ops.push(Op::Write(cell, salt.wrapping_mul(j as u64 + 1) ^ 0xA5A5_5A5A_1234_5678));
+            } else {
+                ops.push(Op::Read(cell));
+            }
+        }
+        ops
+    }
+
+    #[test]
+    fn twist_co_runs_hiding_across_all_pcs_modes_with_refusals_and_two_witnesses() {
+        let p = params(4, 5).unwrap(); // 16 cells, 32 cycles (far below TwistZkCo's old 1024-cycle floor!)
+        let names: Vec<(String, usize)> = segments(&p).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
+        let specs: Vec<(&str, usize)> = names.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let layout = Layout::new(&specs).unwrap();
+        let co = TwistCo::new(&layout, "ram", p.clone(), Init::Zero).unwrap();
+
+        let (wa_tr, _) = TwistWitness::execute_ops(&p, &Init::Zero, &make_ops(4, 5, 0x1111_2222)).unwrap();
+        let (wb_tr, _) = TwistWitness::execute_ops(&p, &Init::Zero, &make_ops(4, 5, 0x9999_8888)).unwrap();
+        let mut wa = vec![0u64; layout.words()];
+        let mut wb = vec![0u64; layout.words()];
+        co.fill(&layout, &wa_tr, &mut wa).unwrap();
+        co.fill(&layout, &wb_tr, &mut wb).unwrap();
+
+        let mode = ZkPcsMode::Uniform;
+        let proof = harness::run(&layout, &wa, &co, mode, Cheat::default())
+            .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        assert_eq!(twist_sent_in_order(proof.inner()).len(), co.hidden_shape(&layout).sends);
+        assert_eq!(proof.products().len(), co.hidden_shape(&layout).products);
+        let err = harness::run_tampered(&layout, &wa, &co, mode, Cheat::default(), &|hp| {
+            hp.tamper_for_test(|inner, _, _, _| inner.inc_eval2 ^= BinExt::ONE);
+        })
+        .unwrap_err();
+        assert!(err.starts_with("finish: "), "{mode:?}: {err}");
+
+        // Two-witness view-equivalence under shifted pads (exercises 4-digit chained products!).
+        harness::one_view_two_witnesses(&layout, &co, &wa, &wb, &twist_sent_in_order);
+
+        // Refusal teeth + check-off control on a forged read value bit (check 0 = MainSumcheck).
+        let mut bad = wa.clone();
+        let bit_pos = co.position(&layout, ColumnId::Rv, 7, 13);
+        bad[bit_pos / 64] ^= 1 << (bit_pos % 64);
+        harness::refusals(&layout, &bad, &co, 0);
+    }
 }

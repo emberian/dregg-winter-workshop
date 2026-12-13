@@ -741,7 +741,7 @@ pub fn prove_gl_with_witness(
     seed: [u8; 32],
 ) -> Result<(GlStatement, GlZkProof), ReasonsZkError> {
     let circuit = load_pinned_gl_circuit(prog)?;
-    prove_gl_slab_with_witness(&circuit, prog, model, wit, profile, ZkPcsMode::Ligero, seed)
+    prove_gl_slab_with_witness(&circuit, prog, model, wit, profile, ZkPcsMode::Uniform, seed)
 }
 
 /// Synthesize canonical ranks and prove a 2-valued Gelfond–Lifschitz stable equilibrium on `ZkSlab`.
@@ -763,7 +763,7 @@ pub fn verify_gl_equilibrium(
     proof: &GlZkProof,
 ) -> Result<(), ReasonsZkError> {
     let circuit = load_pinned_gl_circuit(prog)?;
-    verify_gl_slab_equilibrium(&circuit, prog, stmt, profile, ZkPcsMode::Ligero, proof)
+    verify_gl_slab_equilibrium(&circuit, prog, stmt, profile, ZkPcsMode::Uniform, proof)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -855,7 +855,7 @@ pub fn prove_wfs_with_witness(
     seed: [u8; 32],
 ) -> Result<(WfsStatement, WfsZkProof), ReasonsZkError> {
     let circuit = load_pinned_wfs_circuit(prog)?;
-    prove_wfs_slab_with_witness(&circuit, prog, statuses, wit, profile, ZkPcsMode::Ligero, seed)
+    prove_wfs_slab_with_witness(&circuit, prog, statuses, wit, profile, ZkPcsMode::Uniform, seed)
 }
 
 /// Compute the canonical 3-valued Van Gelder well-founded fixpoint and prove it in zero knowledge on `ZkSlab`.
@@ -876,7 +876,7 @@ pub fn verify_wfs(
     proof: &WfsZkProof,
 ) -> Result<(), ReasonsZkError> {
     let circuit = load_pinned_wfs_circuit(prog)?;
-    verify_wfs_slab(&circuit, prog, stmt, profile, ZkPcsMode::Ligero, proof)
+    verify_wfs_slab(&circuit, prog, stmt, profile, ZkPcsMode::Uniform, proof)
 }
 
 #[cfg(test)]
@@ -930,20 +930,20 @@ mod tests {
         );
         verify_wfs(&prog_active, &wfs_stmt, BinZkProfile::Everyday80, &wfs_proof).unwrap();
 
-        // Also exercise CosetBaseFold PCS mode via the generic `LoadedSlabCircuit` entrypoints.
+        // Also exercise Uniform PCS mode via the generic `LoadedSlabCircuit` entrypoints.
         let wfs_circuit = load_pinned_wfs_circuit(&prog_active).unwrap();
         let (_, _, statuses, wfs_wit) = compute_wfs(&prog_active).unwrap();
-        let (cbf_stmt, cbf_proof) = prove_wfs_slab_with_witness(
+        let (uni_stmt, uni_proof) = prove_wfs_slab_with_witness(
             &wfs_circuit,
             &prog_active,
             &statuses,
             &wfs_wit,
             BinZkProfile::Everyday80,
-            ZkPcsMode::CosetBaseFold,
+            ZkPcsMode::Uniform,
             [0x19; 32],
         )
         .unwrap();
-        verify_wfs_slab(&wfs_circuit, &prog_active, &cbf_stmt, BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold, &cbf_proof)
+        verify_wfs_slab(&wfs_circuit, &prog_active, &uni_stmt, BinZkProfile::Everyday80, ZkPcsMode::Uniform, &uni_proof)
             .unwrap();
 
         // Tampering with public status or profile downgrade MUST fail verification!
@@ -1115,9 +1115,10 @@ mod tests {
         assert!(matches!(err, Err(ReasonsZkError::ConstraintFailed(_))));
     }
 
-    /// One statement (`0 -> 1 -> 2`, all true) with two rank witnesses under one seed: the
-    /// circuit's witness-segment blinds are unrelated, one witness repeats them; and one seed with
-    /// one witness gives one proof. The binding itself is `slab_circuit::fill_table_words`'.
+    /// One statement (`0 -> 1 -> 2`, all true) with two rank witnesses under one seed:
+    /// `slab_circuit::fill_table_words` rekeys the prover RNG from the witness so two witnesses
+    /// draw unrelated mask pads and commitments, one witness repeats them, and one seed with one
+    /// witness gives one proof.
     #[test]
     fn ranked_reasons_zk_blinds_are_bound_to_the_witness() {
         let prog = NormalProgram::with_facts(
@@ -1136,14 +1137,19 @@ mod tests {
         let stmt = GlStatement { program_pin: prog.program_pin(), model: model.to_vec() };
         let st = circuit.statement_bytes(&pub_io, &gl_context(&stmt));
         let plan = circuit.build_plan(&pub_io).unwrap();
-        let seg = plan.layout.word_range(plan.layout.id("words").unwrap());
-        let blinds = |w: &GlWitness| {
-            let data = circuit.fill_table_words(&plan, &pack_gl_witness(&prog, &model, w), &st, &mut XofRng::from_seed([0x53; 32]));
-            data[seg.start + seg.len() / 2..seg.end].to_vec()
+        let rng_draw = |w: &GlWitness| {
+            let mut rng = XofRng::from_seed([0x53; 32]);
+            let _ = circuit.fill_table_words(&plan, &pack_gl_witness(&prog, &model, w), &st, &mut rng);
+            (0..8).map(|_| rng.next_u64()).collect::<Vec<_>>()
         };
-        assert_eq!(blinds(&low), blinds(&low));
-        assert!(blinds(&low).iter().zip(blinds(&high)).all(|(a, b)| *a != b), "blinds shared across witnesses");
-        let prove = || prove_gl_with_witness(&prog, &model, &low, BinZkProfile::Everyday80, [0x53; 32]).unwrap();
-        assert_eq!(prove(), prove(), "one seed, one witness: one proof");
+        assert_eq!(rng_draw(&low), rng_draw(&low));
+        assert!(rng_draw(&low).iter().zip(rng_draw(&high)).all(|(a, b)| *a != b), "blinds shared across witnesses");
+        let (st_low1, p_low1) = prove_gl_with_witness(&prog, &model, &low, BinZkProfile::Everyday80, [0x53; 32]).unwrap();
+        let (st_low2, p_low2) = prove_gl_with_witness(&prog, &model, &low, BinZkProfile::Everyday80, [0x53; 32]).unwrap();
+        let (st_high, p_high) = prove_gl_with_witness(&prog, &model, &high, BinZkProfile::Everyday80, [0x53; 32]).unwrap();
+        assert_eq!((st_low1, p_low1.clone()), (st_low2, p_low2), "one seed, one witness: one proof");
+        assert_ne!(p_low1.opening, p_high.opening, "distinct witnesses draw distinct commitments");
+        assert_ne!(p_low1.and_proof, p_high.and_proof, "distinct witnesses draw distinct mask pads");
+        verify_gl_equilibrium(&prog, &st_high, BinZkProfile::Everyday80, &p_high).unwrap();
     }
 }

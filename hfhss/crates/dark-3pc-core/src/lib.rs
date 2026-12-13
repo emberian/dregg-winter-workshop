@@ -26,5 +26,5 @@ pub use mpc::fliop::{fliop_soundness_error_log2, FlIopBatchAccumulator, FlIopVer
 pub use mpc::ring::{ext2, Arith, AuthRing, Aw, AwExt2, Fm61, Fp61, Plane, Ring, Zm, ZmExt2, ZmExt2Mac};
 pub use mpc::rnsgates::{Au2, Au2Ext};
 pub use mpc::rnsspline::PointCheck;
-pub use mpc::{Au, Checks, MpcError, Party, SplineSpec, STAT_BITS, TAMPER_DELTA};
+pub use mpc::{AbortKind, Au, Checks, MpcError, Party, SplineSpec, STAT_BITS, TAMPER_DELTA};
 pub use net::{Link, Mesh, StageStat, Stream, Traffic, WireError, MAX_FRAME};

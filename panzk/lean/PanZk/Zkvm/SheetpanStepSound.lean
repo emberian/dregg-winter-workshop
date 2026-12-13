@@ -434,13 +434,13 @@ theorem sheetpan_ivc_unreachable_accept_bound
     badAt rootOf vk g cur H hunreach hstep Q_ro (2 ^ 184) hbad
 
 /-- **Explicit `Q_ro`-query classical-128 union budget (`sheetpan_ivc_q_query_union_budget`)**:
-For `Q_ro ≤ 2^64` RO queries and `H + 1` IVC steps over `400`-bit `TurboSHAKE256` digests, the
-single-step classical ROM budget `Q_ro · rbr + 4 Q_ro^2 / 2^400 ≤ 2^-128` and the `(H + 1)`-height
+For `Q_ro ≤ 2^64` RO queries and `H + 1` IVC steps over `384`-bit `TurboSHAKE256` digests, the
+single-step classical ROM budget `Q_ro · rbr + 4 Q_ro^2 / 2^384 ≤ 2^-128` and the `(H + 1)`-height
 RBR union budget `(H + 1) · Q_ro · rbr ≤ (H + 1) · 2^-128`, `rbr` the step's round-by-round error
 (`Dsig.Spine.sheetpan_q_query_union_bound`). -/
 theorem sheetpan_ivc_q_query_union_budget (H Q_ro : Nat) (hQ : Q_ro ≤ 2 ^ 64) :
     (⟨Q_ro, 1, Nat.one_pos⟩ : Frac) * sheetpanRow.rbr +
-      ⟨4 * Q_ro ^ 2, 2 ^ 400, Nat.two_pow_pos 400⟩ ≤ Frac.twoNeg 128 ∧
+      ⟨4 * Q_ro ^ 2, 2 ^ 384, Nat.two_pow_pos 384⟩ ≤ Frac.twoNeg 128 ∧
     (⟨(H + 1) * Q_ro, 1, Nat.one_pos⟩ : Frac) * sheetpanRow.rbr ≤
       (⟨H + 1, 1, Nat.one_pos⟩ : Frac) * Frac.twoNeg 128 :=
   sheetpan_q_query_union_bound H Q_ro hQ

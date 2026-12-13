@@ -46,6 +46,7 @@ use crate::config::{BonsaiConfig, ProjDescriptor, ProjKind};
 use crate::hadamard::{signed_fwht_ring, HADAMARD_BLOCK};
 use crate::layer::{Ancestry, IntProj, Plan, RsqrtSite, FCW, FDW, FGW, FN, FNW, FQ, FROT, FX, TREE_ROOT};
 use crate::model::*;
+use crate::trunk::{proj_r_from_packed_cfg, qi};
 use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_3pc_core::mpc::ring::{linear, Arith, AuthRing, Aw, Fm61, Fp61, ZmExt2};
 use dark_3pc_core::mpc::ringmpc::MaskedOperand;
@@ -195,11 +196,6 @@ impl BlockRing for ZmExt2 {
     }
 }
 
-/// Integer `round(v 2^frac)` (`layer::qint` before its reduction into a field).
-fn qi(v: f64, frac: u32) -> i128 {
-    (v * (2f64).powi(frac as i32)).round() as i128
-}
-
 /// One public ternary projection in the plane-wise form: codes, integer group scales `round(s 2^16)` (`IntProj`'s
 /// field values as integers), rotation signs.
 pub struct ProjR {
@@ -222,6 +218,10 @@ impl ProjR {
         let codes = Codes::pack(&p.codes);
         p.codes = Vec::new();
         Self { n: p.n, k: p.k, codes, q: p.q.iter().map(|&x| fp_signed(x)).collect(), signs: p.signs.clone() }
+    }
+    /// Convert a [`PackedTernary`] projection into [`ProjR`] applying `cfg.hadamard_scale_adjust()`.
+    pub fn from_packed_cfg(p: PackedTernary, cfg: &BonsaiConfig) -> Self {
+        proj_r_from_packed_cfg(p, cfg)
     }
 }
 

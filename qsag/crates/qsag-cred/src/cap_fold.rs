@@ -73,7 +73,7 @@ const DOM_CAP_REVOKE: &[u8] = b"QSAG.CAPFOLD.REVOKE/v1";
 const DOM_CAP_PRESENT: &[u8] = b"QSAG.CAPFOLD.PRESENT/v1";
 const CONTEXT_TAG: &[u8] = b"qsag-cred/cap-fold/v1";
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
-const PCS_MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
+const PCS_MODE: ZkPcsMode = ZkPcsMode::Uniform;
 
 // Word layout of `capFoldSlabCircuit` (Lean `rootC`, `stRec`, `stDg`, `hb`, `lvB` and the
 // per-hop offsets).
@@ -885,9 +885,8 @@ mod tests {
         assert!(c.check(&st, &w).is_err());
     }
 
-    /// Two chains under one seed draw unrelated witness-segment blinds (the binding is
-    /// `slab_circuit::fill_table_words`'), one chain the same; and one seed with one chain gives
-    /// one proof.
+    /// Two chains under one seed rekey the prover RNG differently (`slab_circuit::fill_table_words`),
+    /// one chain repeats the same draws; and one seed with one chain gives one proof.
     #[test]
     fn presentation_blinds_are_bound_to_the_chain() {
         let c = CapFoldCircuit::load().unwrap();
@@ -896,10 +895,10 @@ mod tests {
             let chain = CapChain { root: wd.root, hops: wd.chain.clone() };
             let (w, st) = c.witness(&chain, &wd.registry).unwrap();
             let plan = c.circuit.build_plan(&st.pub_io()).unwrap();
-            let seg = plan.layout.word_range(plan.layout.id("words").unwrap());
             let stb = c.circuit.statement_bytes(&st.pub_io(), &proof_context(b"ctx"));
-            let data = c.circuit.fill_table_words(&plan, &w, &stb, &mut XofRng::from_seed([0x54; 32]));
-            data[seg.start + seg.len() / 2..seg.end].to_vec()
+            let mut rng = XofRng::from_seed([0x54; 32]);
+            let _ = c.circuit.fill_table_words(&plan, &w, &stb, &mut rng);
+            (0..8).map(|_| rng.next_u64()).collect::<Vec<_>>()
         };
         assert_eq!(blinds(2), blinds(2));
         assert!(blinds(2).iter().zip(blinds(1)).all(|(a, b)| *a != b), "blinds shared across chains");

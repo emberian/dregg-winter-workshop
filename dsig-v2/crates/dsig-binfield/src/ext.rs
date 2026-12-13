@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::clmul::{SimdLevel, simd_level};
-use crate::clmul::{clmul_u64, clmul_window};
+use crate::clmul::{clmul_imul, clmul_u64};
 use crate::gf64::{GF2_64, reduce128};
 
 /// Encoded byte width of a [`BinExt`] element (`5 * 8 = 40` bytes).
@@ -21,8 +21,11 @@ pub const BIN_EXT_BYTES: usize = 40;
 pub const BIN_FIELD_BITS: f64 = 320.0;
 
 /// An element `c0 + c1 Y + c2 Y^2 + c3 Y^3 + c4 Y^4` of `GF(2^320)`.
+#[repr(transparent)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct BinExt(pub [GF2_64; 5]);
+
+const _: () = assert!(core::mem::size_of::<BinExt>() == BIN_EXT_BYTES && core::mem::align_of::<BinExt>() == 8);
 
 impl fmt::Debug for BinExt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -243,6 +246,70 @@ unsafe fn weighted_pair_products_with<K: Backend>(
 }
 
 #[inline(always)]
+unsafe fn weighted_pair_products_01inf_with<K: Backend>(
+    w: &[BinExt],
+    a: &[BinExt],
+    b: &[BinExt],
+) -> [BinExt; 3] {
+    unsafe {
+        let (mut c0, mut c1, mut c2) = (K::zero(), K::zero(), K::zero());
+        for ((wj, p), q) in w.iter().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
+            let v0 = K::reduce(K::mul(&p[0], &q[0]));
+            let v1 = K::reduce(K::mul(&p[1], &q[1]));
+            let v2 = K::reduce(K::mul(&xor_limbs(&p[0], &p[1]), &xor_limbs(&q[0], &q[1])));
+            c0 = K::add(c0, K::mul(wj, &v0));
+            c1 = K::add(c1, K::mul(wj, &v1));
+            c2 = K::add(c2, K::mul(wj, &v2));
+        }
+        [K::reduce(c0), K::reduce(c1), K::reduce(c2)]
+    }
+}
+
+#[inline(always)]
+unsafe fn weighted_zerocheck_t0_tinf_with<K: Backend>(
+    w: &[BinExt],
+    a: &[BinExt],
+    b: &[BinExt],
+    c: &[BinExt],
+) -> [BinExt; 2] {
+    unsafe {
+        let (mut c0, mut c2) = (K::zero(), K::zero());
+        for (((wj, p), q), r) in w.iter().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)).zip(c.chunks_exact(2)) {
+            let v0 = xor_limbs(&K::reduce(K::mul(&p[0], &q[0])), &r[0]);
+            let v2 = K::reduce(K::mul(&xor_limbs(&p[0], &p[1]), &xor_limbs(&q[0], &q[1])));
+            c0 = K::add(c0, K::mul(wj, &v0));
+            c2 = K::add(c2, K::mul(wj, &v2));
+        }
+        [K::reduce(c0), K::reduce(c2)]
+    }
+}
+
+#[inline(always)]
+unsafe fn weighted_diff_products_with<K: Backend>(
+    w: &[BinExt],
+    a: &[BinExt],
+    b: &[BinExt],
+) -> BinExt {
+    unsafe {
+        let mut c2 = K::zero();
+        for ((wj, p), q) in w.iter().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
+            let v2 = K::reduce(K::mul(&xor_limbs(&p[0], &p[1]), &xor_limbs(&q[0], &q[1])));
+            c2 = K::add(c2, K::mul(wj, &v2));
+        }
+        K::reduce(c2)
+    }
+}
+
+#[inline(always)]
+unsafe fn mul_gf64_add_with<K: Backend>(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
+    unsafe {
+        for (d, g) in dst.iter_mut().zip(src) {
+            *d = xor_limbs(d, &K::reduce(K::mul_gf64(&s, g.0)));
+        }
+    }
+}
+
+#[inline(always)]
 unsafe fn fold_gf64_with<K: Backend>(src: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
     unsafe {
         for (out, p) in dst.iter_mut().zip(src.chunks_exact(2)) {
@@ -413,6 +480,27 @@ macro_rules! kernels {
                 unsafe { weighted_pair_products_with::<$backend>(w, a, b) }
             }
             $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn weighted_pair_products_01inf(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+                unsafe { weighted_pair_products_01inf_with::<$backend>(w, a, b) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn weighted_zerocheck_t0_tinf(
+                w: &[BinExt],
+                a: &[BinExt],
+                b: &[BinExt],
+                c: &[BinExt],
+            ) -> [BinExt; 2] {
+                unsafe { weighted_zerocheck_t0_tinf_with::<$backend>(w, a, b, c) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn weighted_diff_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> BinExt {
+                unsafe { weighted_diff_products_with::<$backend>(w, a, b) }
+            }
+            $(#[target_feature(enable = $feature)])?
+            pub(super) unsafe fn mul_gf64_add(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
+                unsafe { mul_gf64_add_with::<$backend>(s, src, dst) }
+            }
+            $(#[target_feature(enable = $feature)])?
             pub(super) unsafe fn fold_gf64(src: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
                 unsafe { fold_gf64_with::<$backend>(src, r, dst) }
             }
@@ -485,7 +573,7 @@ macro_rules! dispatch {
     }};
 }
 
-/// Software carryless products ([`clmul_window`]) and reductions ([`reduce128`]).
+/// Software constant-time carryless products ([`clmul_imul`]) and reductions ([`reduce128`]).
 struct Portable;
 
 impl Backend for Portable {
@@ -500,15 +588,15 @@ impl Backend for Portable {
     }
     #[inline(always)]
     unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
-        karatsuba5(&a.0, &b.0, clmul_window)
+        karatsuba5(&a.0, &b.0, clmul_imul)
     }
     #[inline(always)]
     unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
-        a.0.map(|c| clmul_window(c.0, s))
+        a.0.map(|c| clmul_imul(c.0, s))
     }
     #[inline(always)]
     unsafe fn square(a: &BinExt) -> Self::Acc {
-        let s = a.0.map(|c| clmul_window(c.0, c.0));
+        let s = a.0.map(|c| clmul_imul(c.0, c.0));
         [s[0] ^ s[4], s[3], s[1] ^ s[4], s[3] ^ s[4], s[2]]
     }
     #[inline(always)]
@@ -1602,6 +1690,121 @@ mod avx512_vpclmul {
     }
 
     #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    pub(super) unsafe fn weighted_pair_products_01inf(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+        let pairs = w.len();
+        let (mut c0_4, mut c1_4, mut c2_4) = unsafe { (zero4(), zero4(), zero4()) };
+        let mut j = 0usize;
+        while j + 4 <= pairs {
+            let w4 = unsafe { load4_contiguous(w.as_ptr().add(j)) };
+            let wp = unsafe { precomp_ext4(w4) };
+            let (ae, ao) = unsafe { load4_pairs(a.as_ptr().add(2 * j)) };
+            let (be, bo) = unsafe { load4_pairs(b.as_ptr().add(2 * j)) };
+            let v0 = reduce4(unsafe { mul4(ae, be) });
+            let v1 = reduce4(unsafe { mul4(ao, bo) });
+            let v2 = reduce4(unsafe { mul4(xor_ext4(ae, ao), xor_ext4(be, bo)) });
+            c0_4 = unsafe { add4(c0_4, mul4_precomp(v0, &wp)) };
+            c1_4 = unsafe { add4(c1_4, mul4_precomp(v1, &wp)) };
+            c2_4 = unsafe { add4(c2_4, mul4_precomp(v2, &wp)) };
+            j += 4;
+        }
+        let (mut c0, mut c1, mut c2) = (hxor_acc4(c0_4), hxor_acc4(c1_4), hxor_acc4(c2_4));
+        while j < pairs {
+            let v0 = reduce5_single(mul_unreduced_single(&a[2 * j], &b[2 * j]));
+            let v1 = reduce5_single(mul_unreduced_single(&a[2 * j + 1], &b[2 * j + 1]));
+            let v2 = reduce5_single(mul_unreduced_single(
+                &super::xor_limbs(&a[2 * j], &a[2 * j + 1]),
+                &super::xor_limbs(&b[2 * j], &b[2 * j + 1]),
+            ));
+            c0 = add_single(c0, mul_unreduced_single(&w[j], &v0));
+            c1 = add_single(c1, mul_unreduced_single(&w[j], &v1));
+            c2 = add_single(c2, mul_unreduced_single(&w[j], &v2));
+            j += 1;
+        }
+        [reduce5_single(c0), reduce5_single(c1), reduce5_single(c2)]
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    pub(super) unsafe fn weighted_zerocheck_t0_tinf(
+        w: &[BinExt],
+        a: &[BinExt],
+        b: &[BinExt],
+        c: &[BinExt],
+    ) -> [BinExt; 2] {
+        let pairs = w.len();
+        let (mut c0_4, mut c2_4) = unsafe { (zero4(), zero4()) };
+        let mut j = 0usize;
+        while j + 4 <= pairs {
+            let w4 = unsafe { load4_contiguous(w.as_ptr().add(j)) };
+            let wp = unsafe { precomp_ext4(w4) };
+            let (ae, ao) = unsafe { load4_pairs(a.as_ptr().add(2 * j)) };
+            let (be, bo) = unsafe { load4_pairs(b.as_ptr().add(2 * j)) };
+            let (ce, _) = unsafe { load4_pairs(c.as_ptr().add(2 * j)) };
+            let v0 = unsafe { xor_ext4(reduce4(mul4(ae, be)), ce) };
+            let v2 = reduce4(unsafe { mul4(xor_ext4(ae, ao), xor_ext4(be, bo)) });
+            c0_4 = unsafe { add4(c0_4, mul4_precomp(v0, &wp)) };
+            c2_4 = unsafe { add4(c2_4, mul4_precomp(v2, &wp)) };
+            j += 4;
+        }
+        let (mut c0, mut c2) = (hxor_acc4(c0_4), hxor_acc4(c2_4));
+        while j < pairs {
+            let v0 = super::xor_limbs(&reduce5_single(mul_unreduced_single(&a[2 * j], &b[2 * j])), &c[2 * j]);
+            let v2 = reduce5_single(mul_unreduced_single(
+                &super::xor_limbs(&a[2 * j], &a[2 * j + 1]),
+                &super::xor_limbs(&b[2 * j], &b[2 * j + 1]),
+            ));
+            c0 = add_single(c0, mul_unreduced_single(&w[j], &v0));
+            c2 = add_single(c2, mul_unreduced_single(&w[j], &v2));
+            j += 1;
+        }
+        [reduce5_single(c0), reduce5_single(c2)]
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    pub(super) unsafe fn weighted_diff_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> BinExt {
+        let pairs = w.len();
+        let mut c2_4 = unsafe { zero4() };
+        let mut j = 0usize;
+        while j + 4 <= pairs {
+            let w4 = unsafe { load4_contiguous(w.as_ptr().add(j)) };
+            let (ae, ao) = unsafe { load4_pairs(a.as_ptr().add(2 * j)) };
+            let (be, bo) = unsafe { load4_pairs(b.as_ptr().add(2 * j)) };
+            let v2 = reduce4(unsafe { mul4(xor_ext4(ae, ao), xor_ext4(be, bo)) });
+            c2_4 = unsafe { add4(c2_4, mul4(v2, w4)) };
+            j += 4;
+        }
+        let mut c2 = hxor_acc4(c2_4);
+        while j < pairs {
+            let v2 = reduce5_single(mul_unreduced_single(
+                &super::xor_limbs(&a[2 * j], &a[2 * j + 1]),
+                &super::xor_limbs(&b[2 * j], &b[2 * j + 1]),
+            ));
+            c2 = add_single(c2, mul_unreduced_single(&w[j], &v2));
+            j += 1;
+        }
+        reduce5_single(c2)
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    pub(super) unsafe fn mul_gf64_add(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
+        let n = dst.len();
+        let s4 = unsafe { broadcast_ext4(&s) };
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let vg = unsafe { load_gf64_dup4(src.as_ptr().add(i)) };
+            let cur = unsafe { load4_contiguous(dst.as_ptr().add(i)) };
+            let prod = reduce4(unsafe { mul_gf64_4(s4, vg) });
+            let out = unsafe { xor_ext4(cur, prod) };
+            unsafe { store4_contiguous(dst.as_mut_ptr().add(i), out) };
+            i += 4;
+        }
+        while i < n {
+            let prod = reduce5_single(mul_gf64_unreduced_single(&s, src[i].0));
+            dst[i] = super::xor_limbs(&dst[i], &prod);
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
     pub(super) unsafe fn fold(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
         let n = dst.len();
         let rp = unsafe { precomp_scalar4(&r) };
@@ -2136,6 +2339,27 @@ mod pmull {
         unsafe { weighted_pair_products_with::<Pmull>(w, a, b) }
     }
     #[target_feature(enable = "aes")]
+    pub(super) unsafe fn weighted_pair_products_01inf(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+        unsafe { weighted_pair_products_01inf_with::<Pmull>(w, a, b) }
+    }
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn weighted_zerocheck_t0_tinf(
+        w: &[BinExt],
+        a: &[BinExt],
+        b: &[BinExt],
+        c: &[BinExt],
+    ) -> [BinExt; 2] {
+        unsafe { weighted_zerocheck_t0_tinf_with::<Pmull>(w, a, b, c) }
+    }
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn weighted_diff_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> BinExt {
+        unsafe { weighted_diff_products_with::<Pmull>(w, a, b) }
+    }
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn mul_gf64_add(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
+        unsafe { mul_gf64_add_with::<Pmull>(s, src, dst) }
+    }
+    #[target_feature(enable = "aes")]
     pub(super) unsafe fn fold_gf64(src: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
         unsafe { fold_gf64_with::<Pmull>(src, r, dst) }
     }
@@ -2592,6 +2816,41 @@ pub fn weighted_pair_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinE
     dispatch!(weighted_pair_products(w, a, b))
 }
 
+/// `[sum w[j] a[2j] b[2j], sum w[j] a[2j+1] b[2j+1], sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]`
+/// in one SIMD pass with shared weight precomputation (`90` clmuls/pair).
+pub fn weighted_pair_products_01inf(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+    assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len());
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 6 * w.len() as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 90 * w.len() as u64);
+    dispatch!(weighted_pair_products_01inf(w, a, b))
+}
+
+/// `[sum w[j] (a[2j] b[2j] + c[2j]), sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])]` with lazy outer
+/// accumulation (`60` clmuls/pair; `T_0` and `T_inf` of a Gruen degree-3 zerocheck round).
+pub fn weighted_zerocheck_t0_tinf(w: &[BinExt], a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> [BinExt; 2] {
+    assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len() && c.len() == 2 * w.len());
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 4 * w.len() as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 60 * w.len() as u64);
+    dispatch!(weighted_zerocheck_t0_tinf(w, a, b, c))
+}
+
+/// `sum w[j] (a[2j]+a[2j+1]) (b[2j]+b[2j+1])` with lazy outer accumulation (`30` clmuls/pair;
+/// round-0 `T_inf` of a Gruen degree-3 zerocheck where `q_0 = q_1 = 0`).
+pub fn weighted_diff_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> BinExt {
+    assert!(a.len() == 2 * w.len() && b.len() == 2 * w.len());
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * w.len() as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * w.len() as u64);
+    dispatch!(weighted_diff_products(w, a, b))
+}
+
+/// `dst[i] ^= s.mul_gf64(src[i])` (`5` clmuls/element, vectorized across all SIMD tiers).
+pub fn mul_gf64_add_slice(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
+    assert_eq!(src.len(), dst.len());
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, dst.len() as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * dst.len() as u64);
+    dispatch!(mul_gf64_add(s, src, dst))
+}
+
 /// Multilinear fold `dst[j] = src[2j] + r (src[2j] + src[2j + 1])` for `GF(2^64)` inputs.
 pub fn fold_gf64_slice(src: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
     assert_eq!(src.len(), 2 * dst.len());
@@ -2809,6 +3068,38 @@ mod tests {
                         sum(&mut (0..half).map(|j| schoolbook_mul(b[j], schoolbook_mul(a[2 * j] + a[2 * j + 1], b[2 * j] + b[2 * j + 1])))),
                     ];
                     assert_eq!($m::weighted_pair_products(&b[..half], &a, &b), want_wpp, "{name} weighted_pair_products");
+                    let want_wpp01 = [
+                        want_wpp[0],
+                        sum(&mut (0..half).map(|j| schoolbook_mul(b[j], schoolbook_mul(a[2 * j + 1], b[2 * j + 1])))),
+                        want_wpp[1],
+                    ];
+                    assert_eq!(
+                        $m::weighted_pair_products_01inf(&b[..half], &a, &b),
+                        want_wpp01,
+                        "{name} weighted_pair_products_01inf"
+                    );
+                    let want_wzc = [
+                        sum(&mut (0..half).map(|j| schoolbook_mul(b[j], schoolbook_mul(a[2 * j], b[2 * j]) ^ a[2 * j]))),
+                        want_wpp[1],
+                    ];
+                    assert_eq!(
+                        $m::weighted_zerocheck_t0_tinf(&b[..half], &a, &b, &a),
+                        want_wzc,
+                        "{name} weighted_zerocheck_t0_tinf"
+                    );
+                    assert_eq!(
+                        $m::weighted_diff_products(&b[..half], &a, &b),
+                        want_wpp[1],
+                        "{name} weighted_diff_products"
+                    );
+                    let mut out_mga = a.clone();
+                    $m::mul_gf64_add(s, &g, &mut out_mga);
+                    let want_mga: Vec<BinExt> = a
+                        .iter()
+                        .zip(&g)
+                        .map(|(&ai, &gi)| ai ^ schoolbook_mul(s, BinExt::from_gf64(gi)))
+                        .collect();
+                    assert_eq!(out_mga, want_mga, "{name} mul_gf64_add");
                     let want_fg64: Vec<BinExt> = (0..half).map(|j| BinExt::from_gf64(g[2 * j]) + schoolbook_mul(s, BinExt::from_gf64(g[2 * j] + g[2 * j + 1]))).collect();
                     let mut out_fg64 = vec![BinExt::ZERO; half];
                     $m::fold_gf64(&g, s, &mut out_fg64);

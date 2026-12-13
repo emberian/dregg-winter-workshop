@@ -75,8 +75,7 @@ use dark_pouw::chain::{AsertParams, BondedWorkerSet, VerifiedDpwtCheckpoint};
 use dregg_tab::TAB_VOUCHER_WIRE_BYTES;
 use dregg_tab::vault::{PayChannel, UserVault};
 use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, mldsa44_verify};
-use dsig_binfield::BinTarget;
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::keccak::digest50_framed;
 use dsig_slab::slab_circuit::SlabBatchProof;
 use dsig_slab::zk::ZkPcsMode;
@@ -779,8 +778,7 @@ fn put_applied_checkpoint(out: &mut Vec<u8>, applied: &AppliedCheckpoint) {
     put_u64(out, applied.proofs.height);
     out.push(applied.proofs.profile.id());
     out.push(match applied.proofs.mode {
-        ZkPcsMode::Ligero => 0,
-        ZkPcsMode::CosetBaseFold => 1,
+        ZkPcsMode::Uniform => 2,
     });
     out.extend_from_slice(&applied.proofs.transcript);
     put_u64(out, applied.proofs.turns as u64);
@@ -818,8 +816,7 @@ fn get_applied_checkpoint(d: &mut Dec<'_>) -> Result<AppliedCheckpoint, SpinedEr
     let proof_height = d.u64()?;
     let profile = BinZkProfile::from_id(d.u8()?).ok_or(SpinedError::Malformed("proof profile"))?;
     let mode = match d.u8()? {
-        0 => ZkPcsMode::Ligero,
-        1 => ZkPcsMode::CosetBaseFold,
+        2 => ZkPcsMode::Uniform,
         _ => return Err(SpinedError::Malformed("PCS mode")),
     };
     let transcript = d.arr()?;
@@ -939,7 +936,7 @@ pub struct SpinedGenesisWorker {
 }
 
 /// Everything a daemon's genesis state is a function of. The proof profile is fixed at
-/// [`BinZkProfile::Standard128`] over [`ZkPcsMode::CosetBaseFold`].
+/// [`BinZkProfile::Standard128`] over [`ZkPcsMode::Uniform`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpinedGenesis {
     pub chain_id: [u8; 32],
@@ -1032,7 +1029,7 @@ impl SpinedGenesis {
             nft_depth: self.nft_depth as usize,
             tct_log2_capacity: self.tct_log2_capacity,
             zk_profile: BinZkProfile::Standard128,
-            zk_pcs_mode: ZkPcsMode::CosetBaseFold,
+            zk_pcs_mode: ZkPcsMode::Uniform,
         }
     }
 
@@ -3080,7 +3077,7 @@ mod tests {
             7,
             None,
             BinZkProfile::Standard128,
-            ZkPcsMode::CosetBaseFold,
+            ZkPcsMode::Uniform,
             |tag| crate::bushel_host::digest50(b"spined.test.commit", &[&[tag]]),
         );
         let single_env: TurnEnvelope = assemble_co_receipt_turn(
@@ -3154,7 +3151,7 @@ mod tests {
         let shared_proof = prove_permuted_conservation_k4_batch(
             &members,
             BinZkProfile::Standard128,
-            ZkPcsMode::CosetBaseFold,
+            ZkPcsMode::Uniform,
             [0x53; 32],
         )
         .unwrap();

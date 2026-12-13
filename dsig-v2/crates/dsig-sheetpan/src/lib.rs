@@ -88,4 +88,4 @@ pub use step::{
     prove_sheetpan_step, prove_sheetpan_akita_tip, prove_sheetpan_step_from_witness, verify_sheetpan_step,
     verify_sheetpan_akita_tip,
 };
-pub use stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_BYTES, STEP_STMT_WORDS, StepStmt};
+pub use stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_BYTES, STEP_STMT_WIRE_BYTES, STEP_STMT_WORDS, StepStmt};

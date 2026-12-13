@@ -1,0 +1,13 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = []
+test = "test"
+optimizer = true
+optimizer_runs = 10000
+via_ir = true
+evm_version = "cancun"
+# The contracts under test are the Lean-emitted runtime bytecode in artifacts/*.bin
+# (`lake exe emit-dreggfi-evm`), loaded with vm.readFileBinary + vm.etch.
+fs_permissions = [{ access = "read", path = "./artifacts" }]
+gas_reports = ["*"]

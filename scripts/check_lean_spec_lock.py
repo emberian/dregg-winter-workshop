@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Spec-lock, Lean anti-cheat and protected-constructions gate.
 
-    python3 scripts/check_lean_spec_lock.py --check              # all three source gates
+    python3 scripts/check_lean_spec_lock.py --check              # all source gates (+ MetaM artifact gate on built trees)
     python3 scripts/check_lean_spec_lock.py --lock <relpath>...  # record/refresh a spec hash
     python3 scripts/check_lean_spec_lock.py --axioms [<root>...] # #print-axioms gate (built trees)
+    python3 scripts/check_lean_spec_lock.py --artifacts [<pkg>.] # MetaM kernel-type artifact->semantics gate (built trees)
+    python3 scripts/check_lean_spec_lock.py --self-test          # negative-probe self-test of MetaM ArtifactGate
     python3 scripts/check_lean_spec_lock.py --kats [<exe>...]    # compiled known-answer checks
     python3 scripts/check_lean_spec_lock.py --tighten            # drop baseline slack that vanished
 
@@ -38,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -46,7 +49,18 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 STATE = REPO / "scripts" / "lean_spec_locks.json"
 AXIOM_GATE = REPO / "scripts" / "lean_axiom_gate" / "AxiomGate.lean"
+ARTIFACT_GATE = REPO / "scripts" / "lean_artifact_gate" / "ArtifactGate.lean"
 SKIP_DIRS = {".lake", "build", "lake-packages", ".git"}
+
+
+def find_lake() -> str | None:
+    found = shutil.which("lake")
+    if found:
+        return found
+    elan_lake = Path.home() / ".elan" / "bin" / "lake"
+    if elan_lake.is_file():
+        return str(elan_lake)
+    return None
 
 
 def load_state() -> dict:
@@ -261,10 +275,11 @@ def check_constructions(state: dict) -> list[str]:
     return errors
 
 
-# ---------------------------------------------------------------- axioms (built trees)
+# ---------------------------------------------------------------- axioms & artifact gate (built trees)
 
 
 def run_axioms(state: dict, only: list[str]) -> list[str]:
+    lake_bin = find_lake() or "lake"
     errors = []
     roots = state["axiom_roots"]
     if only:
@@ -273,7 +288,7 @@ def run_axioms(state: dict, only: list[str]) -> list[str]:
             return [f"axioms: no axiom_roots entry matches {only}"]
     for r in roots:
         pkg = REPO / r["package"]
-        cmd = ["lake", "env", "lean", "--run", str(AXIOM_GATE), r["module"], *r.get("prefixes", [])]
+        cmd = [lake_bin, "env", "lean", "--run", str(AXIOM_GATE), r["module"], *r.get("prefixes", [])]
         proc = subprocess.run(cmd, cwd=pkg, capture_output=True, text=True)
         out = (proc.stdout + proc.stderr).strip()
         print(out)
@@ -283,12 +298,13 @@ def run_axioms(state: dict, only: list[str]) -> list[str]:
 
 
 def run_kats(state: dict, only: list[str]) -> list[str]:
+    lake_bin = find_lake() or "lake"
     errors = []
     exes = [k for k in state.get("kat_exes", []) if not only or k["exe"] in only or k["package"] in only]
     if only and not exes:
         return [f"kats: no kat_exes entry matches {only}"]
     for k in exes:
-        proc = subprocess.run(["lake", "exe", k["exe"]], cwd=REPO / k["package"], capture_output=True, text=True)
+        proc = subprocess.run([lake_bin, "exe", k["exe"]], cwd=REPO / k["package"], capture_output=True, text=True)
         out = (proc.stdout + proc.stderr).strip()
         print(out)
         if proc.returncode != 0:
@@ -296,14 +312,126 @@ def run_kats(state: dict, only: list[str]) -> list[str]:
     return errors
 
 
+def run_artifact_self_test() -> list[str]:
+    if not ARTIFACT_GATE.is_file():
+        return [f"artifact-gate: {rel(ARTIFACT_GATE)} is missing"]
+    lake_bin = find_lake()
+    if lake_bin is None:
+        return ["artifact-gate: `lake` binary not found on PATH or ~/.elan/bin/lake"]
+    cwd = REPO / "panzk" / "lean" if (REPO / "panzk" / "lean").is_dir() else REPO
+    proc = subprocess.run(
+        [lake_bin, "env", "lean", "--run", str(ARTIFACT_GATE), "--self-test"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+    )
+    out = (proc.stdout + proc.stderr).strip()
+    if out:
+        print(out)
+    if proc.returncode != 0:
+        return [f"artifact-gate --self-test failed (rc={proc.returncode})"]
+    return []
+
+
+def check_artifact_theorems(
+    state: dict,
+    only: list[str] | None = None,
+    require_built: bool = False,
+) -> tuple[list[str], int]:
+    entries = state.get("artifact_theorems", [])
+    if only:
+        entries = [
+            e
+            for e in entries
+            if e.get("package") in only or e.get("module") in only or e.get("theorem") in only
+        ]
+        if not entries:
+            return [f"artifact-gate: no artifact_theorems entry matches {only}"], 0
+
+    if not ARTIFACT_GATE.is_file():
+        return [f"artifact-gate: {rel(ARTIFACT_GATE)} is missing"], 0
+
+    errors: list[str] = []
+    by_pkg: dict[str, list[dict]] = {}
+    for idx, entry in enumerate(entries):
+        pkg = entry.get("package", "").strip()
+        mod = entry.get("module", "").strip()
+        thm = entry.get("theorem", "").strip()
+        art = entry.get("artifact_const", "").strip()
+        tgt = entry.get("target_const", "").strip()
+        if not (pkg and mod and thm and art and tgt):
+            errors.append(f"artifact-gate: entry #{idx} has empty required field(s): {entry}")
+            continue
+        if art == tgt:
+            errors.append(f"artifact-gate: {thm}: artifact_const and target_const must be distinct ({art})")
+            continue
+        pkg_dir = REPO / pkg
+        if not pkg_dir.is_dir():
+            errors.append(f"artifact-gate: {thm}: package dir {pkg} does not exist")
+            continue
+        src_path = pkg_dir / Path(*mod.split(".")).with_suffix(".lean")
+        if not src_path.is_file():
+            errors.append(f"artifact-gate: {thm}: module source {rel(src_path)} does not exist")
+            continue
+        by_pkg.setdefault(pkg, []).append(entry)
+
+    if errors:
+        return errors, 0
+
+    lake_bin = find_lake()
+    checked = 0
+    for pkg, pkg_entries in sorted(by_pkg.items()):
+        pkg_dir = REPO / pkg
+        olean_root = pkg_dir / ".lake" / "build" / "lib" / "lean"
+        built_entries: list[dict] = []
+        missing_oleans: list[str] = []
+        for e in pkg_entries:
+            olean_p = olean_root / Path(*e["module"].split(".")).with_suffix(".olean")
+            if olean_p.is_file():
+                built_entries.append(e)
+            else:
+                missing_oleans.append(rel(olean_p))
+        if missing_oleans:
+            if require_built:
+                uniq_missing = list(dict.fromkeys(missing_oleans))
+                errors.append(
+                    f"artifact-gate: {pkg} missing compiled .olean(s): {', '.join(uniq_missing)} "
+                    "(build Lean package first)"
+                )
+                continue
+            print(
+                f"artifact-gate: {pkg}: {len(pkg_entries) - len(built_entries)} manifest entries schema-valid "
+                f"(skipping .olean MetaM check on unbuilt module(s) on this host; run --artifacts on built tree)"
+            )
+        if not built_entries:
+            continue
+        if lake_bin is None:
+            errors.append(f"artifact-gate: `lake` binary not found to inspect {pkg}/.lake/build")
+            continue
+        mods = list(dict.fromkeys(e["module"] for e in built_entries))
+        triples = [f"{e['theorem']}:{e['artifact_const']}:{e['target_const']}" for e in built_entries]
+        cmd = [lake_bin, "env", "lean", "--run", str(ARTIFACT_GATE), ",".join(mods), *triples]
+        proc = subprocess.run(cmd, cwd=pkg_dir, capture_output=True, text=True)
+        out = (proc.stdout + proc.stderr).strip()
+        if out:
+            print(out)
+        if proc.returncode != 0:
+            errors.append(f"artifact-gate: {pkg} MetaM verification failed (rc={proc.returncode})")
+        else:
+            checked += len(built_entries)
+    return errors, checked
+
+
 # ---------------------------------------------------------------- main
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--check", action="store_true", help="spec locks + anti-cheat scan + protected constructions")
+    ap.add_argument("--check", action="store_true", help="spec locks + anti-cheat scan + protected constructions + artifact gate")
     ap.add_argument("--lock", nargs="+", metavar="RELPATH", help="record the SHA-256 of these Lean spec files")
     ap.add_argument("--axioms", nargs="*", metavar="ROOT", help="run the axiom gate on built trees (all axiom_roots if none named)")
+    ap.add_argument("--artifacts", nargs="*", metavar="TARGET", help="run the MetaM artifact->semantics gate on built trees")
+    ap.add_argument("--self-test", action="store_true", help="run MetaM ArtifactGate negative-probe self-test (catches Theatre of Teeth)")
     ap.add_argument("--kats", nargs="*", metavar="EXE", help="run the compiled known-answer checks (all kat_exes if none named)")
     ap.add_argument("--tighten", action="store_true", help="lower anti-cheat baseline caps to what the tree now has")
     args = ap.parse_args()
@@ -313,24 +441,38 @@ def main() -> int:
         return do_lock(state, args.lock)
     if args.tighten:
         return do_tighten(state)
-    if not args.check and args.axioms is None and args.kats is None:
+    if (
+        not args.check
+        and args.axioms is None
+        and args.artifacts is None
+        and not args.self_test
+        and args.kats is None
+    ):
         args.check = True
 
     errors: list[str] = []
+    if args.self_test:
+        errors += run_artifact_self_test()
     if args.check:
         errors += check_spec_locks(state)
         ac_errors, slack = check_anticheat(state)
         errors += ac_errors
         errors += check_constructions(state)
+        art_errors, art_checked = check_artifact_theorems(state, require_built=False)
+        errors += art_errors
         for s in slack:
             print(s)
         print(
             f"spec-lock: {len(state['spec_locks'])} specs, "
             f"anticheat: {len(state['anticheat']['roots'])} roots / {len(state['anticheat']['exceptions'])} baseline exceptions, "
-            f"constructions: {len(state['protected_constructions'])} entries"
+            f"constructions: {len(state['protected_constructions'])} entries, "
+            f"artifact-theorems: {len(state.get('artifact_theorems', []))} manifest ({art_checked} .olean-verified)"
         )
     if args.axioms is not None:
         errors += run_axioms(state, args.axioms)
+    if args.artifacts is not None:
+        art_errors, _ = check_artifact_theorems(state, only=args.artifacts, require_built=True)
+        errors += art_errors
     if args.kats is not None:
         errors += run_kats(state, args.kats)
 

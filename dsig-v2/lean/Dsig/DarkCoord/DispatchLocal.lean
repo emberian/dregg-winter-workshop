@@ -88,8 +88,8 @@ def plantR (b : TB) : PlantH × TB :=
   let m1 := unpackBits 8 m0.2
   let salts := allocBases 8 m1.2
   let p : PlantH := ⟨bus.1.2, fields.1, avail.1.map (·.2), m0.1, m1.1⟩
-  let sealed := sealFromR (paramWires 18 16) (pairsFlat ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1))
-    (paramWires 6 6) salts.2
+  let sealed := sealFromR (paramWires 32 8) (pairsFlat ([(p.packedLo, p.packedHi)] ++ saltPairs salts.1))
+    (paramWires 6 13) salts.2
   let four := R1csLin.constNat 4
   let v1 := notLtR four p.cap sealed
   let v2 := notLtR four p.up v1
@@ -210,7 +210,7 @@ def periodsR (p : PlantH) (costs dp : List R1csLin) : List Nat → PeriodAcc →
     let r := periodR p costs dp acc t b
     periodsR p costs dp ts r.1 r.2
 
-def localNumParams : Nat := 50
+def localNumParams : Nat := 48
 
 /-- The local relation. -/
 def localB : TB :=
@@ -223,10 +223,10 @@ def localB : TB :=
   let dpL := dp.1.map (·.2)
   let periods := periodsR p costs.1 dpL (List.range 3) ⟨p.initial, R1csLin.zero, R1csLin.zero⟩ dp.2
   let lower := lookupR p.initBits (dpL.take 5) periods.2
-  sealFromR (paramWires 34 16)
+  sealFromR (paramWires 40 8)
     (pairsFlat ([(periods.1.inj, R1csLin.zero), (periods.1.cost, R1csLin.zero), (lower.1, R1csLin.zero)] ++
       saltPairs salts.1))
-    (paramWires 12 6) lower.2
+    (paramWires 19 13) lower.2
 
 def localCircuit : R1csCircuit :=
   { name := "dark-dispatch/local/v1".toByteArray.data.toList

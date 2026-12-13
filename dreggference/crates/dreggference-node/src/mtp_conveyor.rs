@@ -38,6 +38,21 @@ pub enum VerifyMode {
     RejectionSampling { temperature: f32, seed: u64 },
 }
 
+impl VerifyMode {
+    /// Select one token from `logits` under this verification policy (greedy argmax or
+    /// categorical sample at `temperature`).
+    #[inline]
+    pub fn pick_token(self, logits: &[f32], rng: &mut SplitMix64) -> Result<u32, InferenceError> {
+        match self {
+            Self::Greedy => Ok(argmax_f32(logits)),
+            Self::RejectionSampling { temperature, .. } => {
+                let probs = softmax_f64(logits, temperature)?;
+                Ok(sample_categorical_f64(&probs, rng))
+            }
+        }
+    }
+}
+
 /// Configuration for the `T <= 8` MTP speculative conveyor.
 #[derive(Clone, Debug)]
 pub struct MtpConveyorConfig {
@@ -454,13 +469,7 @@ impl Blk64MtpDrafter {
     }
 
     fn pick_draft_token(&mut self, logits: &[f32]) -> Result<u32, InferenceError> {
-        match self.verify_mode {
-            VerifyMode::Greedy => Ok(argmax_f32(logits)),
-            VerifyMode::RejectionSampling { temperature, .. } => {
-                let probs = softmax_f64(logits, temperature)?;
-                Ok(sample_categorical_f64(&probs, &mut self.rng))
-            }
-        }
+        self.verify_mode.pick_token(logits, &mut self.rng)
     }
 }
 
@@ -642,10 +651,10 @@ impl<D: BonsaiProjectionBackend> ModelDraftHead<D> {
         cfg: &MtpConveyorConfig,
     ) -> Result<Self, InferenceError> {
         cfg.validate()?;
-        let draft_state = if cfg.use_exact_fp32_gdn {
+        let draft_state = if cfg.use_exact_fp32_gdn && !draft_model.uses_power_retention() {
             BonsaiModelState::new_exact_fp32(&draft_model.config)
         } else {
-            BonsaiModelState::new_chunkbuf(&draft_model.config, cfg.run_cfg.try_chunk_buf_config()?)
+            BonsaiModelState::new_for_model(&draft_model, cfg.run_cfg.try_chunk_buf_config()?)
         };
         let seed = match cfg.verify_mode {
             VerifyMode::Greedy => 0x4452_4146_5448_0001,
@@ -669,13 +678,7 @@ impl<D: BonsaiProjectionBackend> ModelDraftHead<D> {
     }
 
     fn pick_draft_token(&mut self, logits: &[f32]) -> Result<u32, InferenceError> {
-        match self.verify_mode {
-            VerifyMode::Greedy => Ok(argmax_f32(logits)),
-            VerifyMode::RejectionSampling { temperature, .. } => {
-                let probs = softmax_f64(logits, temperature)?;
-                Ok(sample_categorical_f64(&probs, &mut self.rng))
-            }
-        }
+        self.verify_mode.pick_token(logits, &mut self.rng)
     }
 }
 
@@ -1077,10 +1080,10 @@ impl<'a, B: BonsaiProjectionBackend, D: SpeculativeDrafter<B>> MtpSpeculativeCon
         if cfg.run_cfg.stream_lm_head {
             backend.prepare_weight(&model.lm_head)?;
         }
-        let state = if cfg.use_exact_fp32_gdn {
+        let state = if cfg.use_exact_fp32_gdn && !model.uses_power_retention() {
             BonsaiModelState::new_exact_fp32(&model.config)
         } else {
-            BonsaiModelState::new_chunkbuf(&model.config, cfg.run_cfg.try_chunk_buf_config()?)
+            BonsaiModelState::new_for_model(&model, cfg.run_cfg.try_chunk_buf_config()?)
         };
         let seed = match cfg.verify_mode {
             VerifyMode::Greedy => 0x5645_5249_4659_0001,
@@ -1135,13 +1138,7 @@ impl<'a, B: BonsaiProjectionBackend, D: SpeculativeDrafter<B>> MtpSpeculativeCon
             return Ok((None, last_logits));
         }
 
-        let first_tok = match self.cfg.verify_mode {
-            VerifyMode::Greedy => argmax_f32(&last_logits),
-            VerifyMode::RejectionSampling { temperature, .. } => {
-                let probs = softmax_f64(&last_logits, temperature)?;
-                sample_categorical_f64(&probs, &mut self.rng)
-            }
-        };
+        let first_tok = self.cfg.verify_mode.pick_token(&last_logits, &mut self.rng)?;
         self.pending_token = Some(first_tok);
         self.pending_hidden = last_hidden;
 

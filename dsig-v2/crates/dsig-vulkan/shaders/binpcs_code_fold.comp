@@ -1,0 +1,232 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// VRAM-resident multi-step BaseFold affine codeword folder (dsig_binfield::pcs::fold_code):
+// folds `k_fold` (`1..=8`) consecutive steps `(alpha_t, beta_t)` starting at `first_step`
+// entirely in LDS (`5 KiB`), writing zero intermediate codewords to VRAM:
+//   Mode 0: Stage-0 `GF(2^64)` codeword (`2^k` u64s/fiber) -> `BinExt` (`10` u32s/symbol)
+//   Mode 1: Inner-stage `BinExt` codeword (`2^k` BinExts/fiber) -> `BinExt`
+//
+// Each pair `(lo, hi)` at points `(x, x + 1)` folds to:
+//   lo ^ ((BinExt(x) ^ alpha ^ beta.mul_gf64(y)) * (lo ^ hi))
+// where `x = tw(step, j)`, `y = (j & 1) ^ tw(step + 1, j >> 1)`.
+
+#include "include/binext_bitsliced.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint src_u32[]; };
+layout(std430, set = 0, binding = 1) buffer Dst { uint dst_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Tw { uint64_t tw_buf[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Coins { uint coins_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;       // 0 = GF(2^64) -> BinExt, 1 = BinExt -> BinExt
+    uint n_out;      // output symbols = n_in >> k_fold
+    uint first_step; // starting BaseFold step index
+    uint k_fold;     // 1..=8
+    uint pad4;
+    uint pad5;
+    uint pad6;
+    uint pad7;
+} pc;
+
+shared uint sh_ext[128 * 10];
+
+uint64_t eval_twiddle(uint step, uint j) {
+    uint base = step * 32u;
+    uint64_t acc = tw_buf[base];
+    uint x = j;
+    while (x != 0u) {
+        uint b = findLSB(x);
+        acc ^= tw_buf[base + 1u + b];
+        x &= x - 1u;
+    }
+    return acc;
+}
+
+void load_coin(uint t, out uint a_lo[5], out uint a_hi[5], out uint b_lo[5], out uint b_hi[5]) {
+    uint base = t * 20u;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        a_lo[c] = coins_u32[base + 2u * c];
+        a_hi[c] = coins_u32[base + 2u * c + 1u];
+        b_lo[c] = coins_u32[base + 10u + 2u * c];
+        b_hi[c] = coins_u32[base + 10u + 2u * c + 1u];
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint k = pc.k_fold;
+    uint pairs0 = 1u << (k - 1u);
+    uint pairs0_mask = pairs0 - 1u;
+    uint fibers_per_wg = 128u >> (k - 1u);
+    uint total_wgs = (pc.n_out + fibers_per_wg - 1u) / fibers_per_wg;
+
+    for (uint wg = gl_WorkGroupID.x; wg < total_wgs; wg += gl_NumWorkGroups.x) {
+        uint o_base = wg * fibers_per_wg;
+
+        // Step t = 0: all 128 threads active (4 full wave32s).
+        {
+            uint f = tid >> (k - 1u);
+            uint q = tid & pairs0_mask;
+            uint o = o_base + f;
+            bool act = (o < pc.n_out);
+            uint j = (o << (k - 1u)) | q;
+
+            uint64_t x = act ? eval_twiddle(pc.first_step, j) : 0ul;
+            uint64_t y = act ? (uint64_t(j & 1u) ^ eval_twiddle(pc.first_step + 1u, j >> 1u)) : 0ul;
+
+            uint a_lo[5], a_hi[5], b_lo[5], b_hi[5];
+            load_coin(0u, a_lo, a_hi, b_lo, b_hi);
+
+            // comb = BinExt(x) ^ alpha_0 ^ beta_0.mul_gf64(y) (in bitsliced form).
+            uint yl = bs_transpose32(uint(y));
+            uint yh = bs_transpose32(uint(y >> 32));
+            uint comb_lo[5], comb_hi[5];
+            bs_binext_scalar_mul_gf64(b_lo, b_hi, yl, yh, comb_lo, comb_hi);
+            // Add natural BinExt(x) ^ alpha_0 after transposing comb? Faster: add in natural OR bitsliced!
+            // Transpose comb to natural once, XOR with (x ^ alpha_0), then transpose back? Even faster:
+            // add bitsliced `x` and `alpha_0` directly! Wait: `alpha_0` is uniform, so bit `lid` of
+            // `alpha_0` is `0u - ((a_lo[c] >> lid) & 1u)` across all 32 lanes!
+            uint lid = gl_SubgroupInvocationID;
+            comb_lo[0] ^= bs_transpose32(uint(x));
+            comb_hi[0] ^= bs_transpose32(uint(x >> 32));
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                comb_lo[c] ^= 0u - ((a_lo[c] >> lid) & 1u);
+                comb_hi[c] ^= 0u - ((a_hi[c] >> lid) & 1u);
+            }
+
+            uint res_lo[5], res_hi[5];
+            if (pc.mode == 0u) {
+                uint lo0 = act ? src_u32[4u * j + 0u] : 0u;
+                uint lo1 = act ? src_u32[4u * j + 1u] : 0u;
+                uint hi0 = act ? src_u32[4u * j + 2u] : 0u;
+                uint hi1 = act ? src_u32[4u * j + 3u] : 0u;
+                uint dl = bs_transpose32(lo0 ^ hi0);
+                uint dh = bs_transpose32(lo1 ^ hi1);
+                bs_binext_mul_gf64(comb_lo, comb_hi, dl, dh, res_lo, res_hi);
+                bs_transpose_binext(res_lo, res_hi);
+                res_lo[0] ^= lo0;
+                res_hi[0] ^= lo1;
+            } else {
+                uint lo_l[5], lo_h[5], dl[5], dh[5];
+                uint idx_lo = (2u * j) * 10u;
+                uint idx_hi = (2u * j + 1u) * 10u;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    uint ll = act ? src_u32[idx_lo + 2u * c] : 0u;
+                    uint lh = act ? src_u32[idx_lo + 2u * c + 1u] : 0u;
+                    uint hl = act ? src_u32[idx_hi + 2u * c] : 0u;
+                    uint hh = act ? src_u32[idx_hi + 2u * c + 1u] : 0u;
+                    lo_l[c] = ll;
+                    lo_h[c] = lh;
+                    dl[c] = bs_transpose32(ll ^ hl);
+                    dh[c] = bs_transpose32(lh ^ hh);
+                }
+                bs_binext_mul(comb_lo, comb_hi, dl, dh, res_lo, res_hi);
+                bs_transpose_binext(res_lo, res_hi);
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    res_lo[c] ^= lo_l[c];
+                    res_hi[c] ^= lo_h[c];
+                }
+            }
+
+            if (k == 1u) {
+                if (act) {
+                    uint dst_off = o * 10u;
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        dst_u32[dst_off + 2u * c] = res_lo[c];
+                        dst_u32[dst_off + 2u * c + 1u] = res_hi[c];
+                    }
+                }
+                continue;
+            }
+            uint sh_off = tid * 10u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                sh_ext[sh_off + 2u * c] = res_lo[c];
+                sh_ext[sh_off + 2u * c + 1u] = res_hi[c];
+            }
+            barrier();
+        }
+
+        // Steps t = 1 .. k - 1 in LDS.
+        for (uint t = 1u; t < k; ++t) {
+            uint active_pairs = 128u >> t;
+            uint sub_shift = k - 1u - t;
+            uint sub_mask = (1u << sub_shift) - 1u;
+            uint res_lo[5], res_hi[5];
+
+            if ((tid & ~31u) < active_pairs) {
+                bool act = (tid < active_pairs);
+                uint f = act ? (tid >> sub_shift) : 0u;
+                uint q = act ? (tid & sub_mask) : 0u;
+                uint o = o_base + f;
+                act = act && (o < pc.n_out);
+                uint j = (o << sub_shift) | q;
+
+                uint64_t x = act ? eval_twiddle(pc.first_step + t, j) : 0ul;
+                uint64_t y = act ? (uint64_t(j & 1u) ^ eval_twiddle(pc.first_step + t + 1u, j >> 1u)) : 0ul;
+
+                uint a_lo[5], a_hi[5], b_lo[5], b_hi[5];
+                load_coin(t, a_lo, a_hi, b_lo, b_hi);
+
+                uint yl = bs_transpose32(uint(y));
+                uint yh = bs_transpose32(uint(y >> 32));
+                uint comb_lo[5], comb_hi[5];
+                bs_binext_scalar_mul_gf64(b_lo, b_hi, yl, yh, comb_lo, comb_hi);
+                uint lid = gl_SubgroupInvocationID;
+                comb_lo[0] ^= bs_transpose32(uint(x));
+                comb_hi[0] ^= bs_transpose32(uint(x >> 32));
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    comb_lo[c] ^= 0u - ((a_lo[c] >> lid) & 1u);
+                    comb_hi[c] ^= 0u - ((a_hi[c] >> lid) & 1u);
+                }
+
+                uint lo_l[5], lo_h[5], dl[5], dh[5];
+                uint idx_lo = act ? ((2u * tid) * 10u) : 0u;
+                uint idx_hi = act ? ((2u * tid + 1u) * 10u) : 0u;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    uint ll = act ? sh_ext[idx_lo + 2u * c] : 0u;
+                    uint lh = act ? sh_ext[idx_lo + 2u * c + 1u] : 0u;
+                    uint hl = act ? sh_ext[idx_hi + 2u * c] : 0u;
+                    uint hh = act ? sh_ext[idx_hi + 2u * c + 1u] : 0u;
+                    lo_l[c] = ll;
+                    lo_h[c] = lh;
+                    dl[c] = bs_transpose32(ll ^ hl);
+                    dh[c] = bs_transpose32(lh ^ hh);
+                }
+                bs_binext_mul(comb_lo, comb_hi, dl, dh, res_lo, res_hi);
+                bs_transpose_binext(res_lo, res_hi);
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    res_lo[c] ^= lo_l[c];
+                    res_hi[c] ^= lo_h[c];
+                }
+            }
+            barrier();
+            if (t + 1u < k) {
+                if (tid < active_pairs) {
+                    uint sh_off = tid * 10u;
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        sh_ext[sh_off + 2u * c] = res_lo[c];
+                        sh_ext[sh_off + 2u * c + 1u] = res_hi[c];
+                    }
+                }
+                barrier();
+            } else {
+                if (tid < fibers_per_wg && (o_base + tid) < pc.n_out) {
+                    uint dst_off = (o_base + tid) * 10u;
+                    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                        dst_u32[dst_off + 2u * c] = res_lo[c];
+                        dst_u32[dst_off + 2u * c + 1u] = res_hi[c];
+                    }
+                }
+                barrier();
+            }
+        }
+    }
+}

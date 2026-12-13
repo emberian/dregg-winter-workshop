@@ -7,13 +7,21 @@ description = "Rust client SDK, PDA helpers, and LiteSVM SBF VM test harness for
 
 [dependencies]
 dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
+dsig-dark-coord = { workspace = true }
+dsig-field = { workspace = true, features = ["std"] }
+dsig-realcrypto = { workspace = true }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+panzk-passkey = { workspace = true }
+panzk-zktls = { workspace = true }
+panzk-zkvm = { workspace = true }
 solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
 solana-compute-budget-interface = "~3.1.0"
 solana-instruction = "~3.5.0"
-solana-message = "4.2.4"
+solana-message = { version = "4.2.4", features = ["wincode"] }
 solana-signer = "3.0.1"
 solana-system-interface = "3.2.0"
-solana-transaction = { version = "4.1.5", features = ["verify"] }
+solana-transaction = { version = "4.1.5", features = ["verify", "wincode"] }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 dragons-breath-condenser = { path = "../../../dragons-breath/crates/dragons-breath-condenser" }
@@ -21,8 +29,10 @@ dragons-breath-core = { path = "../../../dragons-breath/crates/dragons-breath-co
 dreggference-node = { path = "../dreggference-node", features = ["litesvm-harness"] }
 dsig-solana-sbf = { path = "../../../dsig-v2/crates/dsig-solana-sbf", features = ["std"] }
 ed25519-dalek = "2.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 litesvm = "0.18.3"
 litesvm-token = { version = "0.18.3", features = ["token-2022"] }
+panzk-passkey-wasm = { path = "../../../panzk/crates/panzk-passkey-wasm" }
 qsag-cred = { workspace = true }
 share-fountain = { path = "../../../hfhss/crates/share-fountain" }
 solana-account = "4.3.0"

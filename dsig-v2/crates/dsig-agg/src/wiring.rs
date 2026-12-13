@@ -261,6 +261,10 @@ fn emit(runs: &mut Runs, pool: &mut Vec<u8>, first: usize, start: usize, len: us
 /// call has `expect`, and every non-final block's output is marked `next`. The equations these
 /// columns select are the descriptor's ([`relation`]).
 fn public_columns(calls: &[Call], instances: usize) -> Result<WiringPub, WiringError> {
+    public_columns_with_pad(calls, instances, 0x01)
+}
+
+fn public_columns_with_pad(calls: &[Call], instances: usize, pad_byte: u8) -> Result<WiringPub, WiringError> {
     let mut copies = vec![0u32; calls.len()];
     for (ci, call) in calls.iter().enumerate() {
         for s in &call.data {
@@ -296,7 +300,7 @@ fn public_columns(calls: &[Call], instances: usize) -> Result<WiringPub, WiringE
         // `pad10*1`: always public bytes after the message.
         let mut pad = [0u8; RATE];
         let pad_len = padded - n;
-        pad[0] ^= 0x01;
+        pad[0] ^= pad_byte;
         pad[pad_len - 1] ^= 0x80;
         pieces.clear();
         for seg in &call.data {
@@ -519,7 +523,17 @@ impl ConstLut<'_> {
 }
 
 fn analyze(rel: &Relation, calls: &[Call], instances: usize, consts: Option<(ConstLut<'_>, &[BinExt])>) -> Result<(Layout, BinExt), WiringError> {
-    let columns = public_columns(calls, instances)?;
+    analyze_with_pad(rel, calls, instances, 0x01, consts)
+}
+
+fn analyze_with_pad(
+    rel: &Relation,
+    calls: &[Call],
+    instances: usize,
+    pad_byte: u8,
+    consts: Option<(ConstLut<'_>, &[BinExt])>,
+) -> Result<(Layout, BinExt), WiringError> {
+    let columns = public_columns_with_pad(calls, instances, pad_byte)?;
     // Members by `(lane, byte mask)`, at `lane * 256 + mask`.
     let mut by_key: Vec<Vec<(u32, bool)>> = vec![Vec::new(); LANES * 256];
     let mut digest: [DigestFamily; 2] = Default::default();
@@ -640,7 +654,14 @@ impl Tables {
 }
 
 fn bind_statement(t: &mut BinTranscript, rel: &Relation, calls: &[Call], instances: usize) -> Vec<BinExt> {
+    bind_statement_with_pad(t, rel, calls, instances, 0x01)
+}
+
+fn bind_statement_with_pad(t: &mut BinTranscript, rel: &Relation, calls: &[Call], instances: usize, pad_byte: u8) -> Vec<BinExt> {
     t.absorb_digest32(b"wiring/lean-descriptor", rel.pin());
+    if pad_byte != 0x01 {
+        t.absorb_small(b"wiring/pad-byte", &[pad_byte]);
+    }
     let mut bytes = Vec::with_capacity(16 + 64 * calls.len());
     bytes.extend_from_slice(&(instances as u64).to_le_bytes());
     bytes.extend_from_slice(&(calls.len() as u64).to_le_bytes());
@@ -894,9 +915,20 @@ pub fn prove(
     instances: usize,
     t: &mut BinTranscript,
 ) -> Result<(WiringProof, (Vec<BinExt>, BinExt)), WiringError> {
-    prove_with(wots_merkle_relation(), calls, words, instances, t)
+    prove_with_pad(wots_merkle_relation(), calls, words, instances, 0x01, t)
 }
 
+/// [`prove`] for pure `TurboSHAKE256` (`0x1F` domain separator, `Keccak-p[1600, 12]`) sponge calls.
+pub fn prove_turboshake(
+    calls: &[Call],
+    words: &[u64],
+    instances: usize,
+    t: &mut BinTranscript,
+) -> Result<(WiringProof, (Vec<BinExt>, BinExt)), WiringError> {
+    prove_with_pad(wots_merkle_relation(), calls, words, instances, 0x1F, t)
+}
+
+#[cfg(test)]
 fn prove_with(
     rel: &Relation,
     calls: &[Call],
@@ -904,12 +936,23 @@ fn prove_with(
     instances: usize,
     t: &mut BinTranscript,
 ) -> Result<(WiringProof, (Vec<BinExt>, BinExt)), WiringError> {
+    prove_with_pad(rel, calls, words, instances, 0x01, t)
+}
+
+fn prove_with_pad(
+    rel: &Relation,
+    calls: &[Call],
+    words: &[u64],
+    instances: usize,
+    pad_byte: u8,
+    t: &mut BinTranscript,
+) -> Result<(WiringProof, (Vec<BinExt>, BinExt)), WiringError> {
     if !instances.is_power_of_two() || words.len() != 2 * instances * WORDS_PER_STATE {
         return Err(WiringError::TableShape);
     }
-    let s = bind_statement(t, rel, calls, instances);
+    let s = bind_statement_with_pad(t, rel, calls, instances, pad_byte);
     let tab = Tables::new(&s, true);
-    let (layout, constant) = analyze(rel, calls, instances, Some((ConstLut::Byte(&tab.byte_lut), &tab.eq_hi)))?;
+    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((ConstLut::Byte(&tab.byte_lut), &tab.eq_hi)))?;
     let g_count = layout.families();
     let rows_hi = 2 * instances;
     let n_hi = rows_hi.trailing_zeros() as usize;
@@ -1011,9 +1054,20 @@ pub fn verify(
     proof: &WiringProof,
     t: &mut BinTranscript,
 ) -> Result<(Vec<BinExt>, BinExt), WiringError> {
-    verify_with(wots_merkle_relation(), calls, instances, proof, t)
+    verify_with_pad(wots_merkle_relation(), calls, instances, proof, 0x01, t)
 }
 
+/// [`verify`] for pure `TurboSHAKE256` (`0x1F` domain separator, `Keccak-p[1600, 12]`) sponge calls.
+pub fn verify_turboshake(
+    calls: &[Call],
+    instances: usize,
+    proof: &WiringProof,
+    t: &mut BinTranscript,
+) -> Result<(Vec<BinExt>, BinExt), WiringError> {
+    verify_with_pad(wots_merkle_relation(), calls, instances, proof, 0x1F, t)
+}
+
+#[cfg(test)]
 fn verify_with(
     rel: &Relation,
     calls: &[Call],
@@ -1021,12 +1075,23 @@ fn verify_with(
     proof: &WiringProof,
     t: &mut BinTranscript,
 ) -> Result<(Vec<BinExt>, BinExt), WiringError> {
+    verify_with_pad(rel, calls, instances, proof, 0x01, t)
+}
+
+fn verify_with_pad(
+    rel: &Relation,
+    calls: &[Call],
+    instances: usize,
+    proof: &WiringProof,
+    pad_byte: u8,
+    t: &mut BinTranscript,
+) -> Result<(Vec<BinExt>, BinExt), WiringError> {
     if !instances.is_power_of_two() {
         return Err(WiringError::TableShape);
     }
-    let s = bind_statement(t, rel, calls, instances);
+    let s = bind_statement_with_pad(t, rel, calls, instances, pad_byte);
     let tab = Tables::new(&s, false);
-    let (layout, constant) = analyze(rel, calls, instances, Some((ConstLut::Nibble(&tab.nibble_lut), &tab.eq_hi)))?;
+    let (layout, constant) = analyze_with_pad(rel, calls, instances, pad_byte, Some((ConstLut::Nibble(&tab.nibble_lut), &tab.eq_hi)))?;
     let n_hi = (2 * instances).trailing_zeros() as usize;
     if proof.hi_rounds.len() != n_hi || proof.family_evals.len() != layout.families() || proof.lo_rounds.len() != ROW_VARS {
         return Err(WiringError::ProofShape);

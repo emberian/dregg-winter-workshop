@@ -788,7 +788,8 @@ mod tests {
         let mut tp = BinTranscript::new(b"x");
         let (proof, _) = co.prove(&Bits { layout: &layout, words: &words }, &mut XofRng::from_seed([0; 32]), &mut tp).unwrap();
         let bytes = proof.to_bytes();
-        assert_eq!(bytes.len(), 8 + 40 * 3 * c.row_vars() + 3 * 40 + 8 + 40 * 2 * c.segment_vars() + 40);
+        let hdr = 2 * dsig_binfield::wire::COUNT_BYTES;
+        assert_eq!(bytes.len(), hdr + 40 * 3 * c.row_vars() + 3 * 40 + hdr + 40 * 2 * c.segment_vars() + 40);
         assert_eq!(XorAndProof::from_bytes(&bytes), Some(proof));
         assert_eq!(XorAndProof::from_bytes(&bytes[1..]), None);
     }
@@ -948,8 +949,10 @@ mod tests {
             // Proof shapes are functions of the statement alone.
             let s = bt.circuit.segment_vars();
             let r = (bt.circuit.rows().len() + bt.asserts.len()).next_power_of_two().trailing_zeros() as usize;
-            assert_eq!(p.simd.len(), 8 + 40 * 3 * (LANES_LOG + r) + 120 + 8 + 40 * 2 * s + 40);
-            assert_eq!(p.wiring.len(), 4 + 40 * (2 * n + 1));
+            let hdr = 2 * dsig_binfield::wire::COUNT_BYTES;
+            assert_eq!(p.simd.len(), hdr + 40 * 3 * (LANES_LOG + r) + 120 + hdr + 40 * 2 * s + 40);
+            let wp = WiringProof::from_bytes(&p.wiring).expect("wiring proof decodes");
+            assert_eq!(p.wiring.len(), wp.wire_len());
             // Per-component minimum over runs.
             let mut best = [Duration::MAX; 6];
             for _ in 0..9 {
@@ -1060,15 +1063,15 @@ mod tests {
         lie[0] ^= 1;
         assert!(WiringProof::from_bytes(&lie).is_none(), "part count disagrees with the length");
         // A golden vector of the layout: one block part with `sum = 0`, one round `c0 = 1`,
-        // `c2 = basis(64)`, and `value = 0`: `u32 parts | u32 rounds | sum | c0 | c2 | value`.
+        // `c2 = basis(64)`, and `value = 0`: `u64 parts | u64 rounds | sum | c0 | c2 | value`.
         let golden = WiringProof {
             parts: vec![WiringPart { sum: BinExt::ZERO, rounds: vec![[BinExt::ONE, BinExt::basis(64)]], value: BinExt::ZERO }],
         };
-        let mut want = vec![0u8; 4 + 4 + 4 * 40];
+        let mut want = vec![0u8; 8 + 8 + 4 * 40];
         want[0] = 1;
-        want[4] = 1;
-        want[8 + 40] = 1;
-        want[8 + 80 + 8] = 1;
+        want[8] = 1;
+        want[16 + 40] = 1;
+        want[16 + 80 + 8] = 1;
         assert_eq!(golden.to_bytes(), want);
         assert_eq!(WiringProof::from_bytes(&want), Some(golden));
     }

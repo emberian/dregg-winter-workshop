@@ -130,12 +130,12 @@ pub const MIN_DISPUTE_WINDOW_SLOTS: u64 = 1_500;
 pub const MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS: u64 = 16;
 /// Settlement cushion after a `Dispute58` verdict (`150` slots).
 pub const COURT_SETTLE_CUSHION_SLOTS: u64 = 150;
-/// Longest `Dispute58` case (three worker turns, four challenger turns) plus the settlement
-/// cushion (`30,390` slots = `~3.4 h`).
+/// Longest `Dispute58` case (up to four worker turns and five challenger turns for 3-round
+/// production `Everyday80`/`Standard128` BSGS Case A narrowing) plus the settlement cushion.
 pub const COURT_WINDOW_SLOTS: u64 = MAX_CASE_SLOTS + COURT_SETTLE_CUSHION_SLOTS;
 /// Finality and clock-skew safety margin (`6,000` slots).
 pub const UNBOND_SAFETY_SLOTS: u64 = 6_000;
-/// Strict protocol floor on `unbond_slots` (`50,790` slots = `~5.6 h`).
+/// Strict protocol floor on `unbond_slots`.
 pub const MIN_UNBOND_SLOTS: u64 =
     DEFAULT_DISPUTE_OPEN_SLOTS + COURT_WINDOW_SLOTS + UNBOND_SAFETY_SLOTS;
 
@@ -145,8 +145,8 @@ const _: () = {
     assert!(
         MIN_UNBOND_SLOTS
             >= DEFAULT_DISPUTE_OPEN_SLOTS
-                + 3 * WORKER_ROUND_TIMEOUT_SLOTS
-                + 4 * ROUND_TIMEOUT_SLOTS
+                + 4 * WORKER_ROUND_TIMEOUT_SLOTS
+                + 5 * ROUND_TIMEOUT_SLOTS
                 + UNBOND_SAFETY_SLOTS
     );
     assert!(COURT_WINDOW_SLOTS >= MAX_CASE_SLOTS);
@@ -320,6 +320,15 @@ pub enum DreggError {
     CoReceiptAtomicPairMissing = 100,
     /// Linked `PQMMRA02` `.zolean` theorem / `pqtlsn` oracle verification or `DRGLINK/BUS/v1` binding failed.
     CoReceiptMmrLinkFailed = 101,
+    /// `PQVERF02` receipt or `PQMMRA02` link security tier is strictly below the pool's minimum required tier (`Standard128`).
+    ZkTierDowngrade = 102,
+    /// `INIT_POOL5` verifying-key digests are zero or not pairwise distinct (one circuit's
+    /// receipts would be accepted as another statement's).
+    Pool5VkDigestInvalid = 103,
+    /// `DRGPAYW/v1` shielded PayWord settlement terms, mode, or dual-note invariants invalid.
+    PayWordInvalid = 104,
+    /// `SETTLE_OR_REFUND_POOL5_PAYWORD` payer refund (`settle_mode == 1`, `k == 0`) submitted before `expiry_slot`.
+    PayWordRefundBeforeExpiry = 105,
 }
 
 impl From<crate::pool5::Pool5Error> for DreggError {
@@ -334,9 +343,13 @@ impl From<crate::pool5::Pool5Error> for DreggError {
             Pool5Error::InsufficientVaultFunds => Self::AnonPoolInsufficientVaultFunds,
             Pool5Error::Overflow => Self::ArithmeticOverflow,
             Pool5Error::MintMismatch => Self::MintMismatch,
+            Pool5Error::ZeroVkDigest | Pool5Error::VkDigestsNotDistinct => {
+                Self::Pool5VkDigestInvalid
+            }
             Pool5Error::ConservationViolation
             | Pool5Error::AssetMismatch
-            | Pool5Error::PublicAssetMismatch => Self::Pool5ConservationFailed,
+            | Pool5Error::PublicAssetMismatch
+            | Pool5Error::NonStandardNoteInSpend => Self::Pool5ConservationFailed,
             _ => Self::Pool5Invalid,
         }
     }
@@ -356,6 +369,21 @@ impl From<crate::coreceipt_flash::CoReceiptFlashError> for DreggError {
             CoReceiptFlashError::Overflow => Self::ArithmeticOverflow,
             CoReceiptFlashError::Pool5(pe) => Self::from(pe),
             _ => Self::CoReceiptInvalid,
+        }
+    }
+}
+
+impl From<crate::pool5_payword::Pool5PayWordError> for DreggError {
+    #[inline]
+    fn from(e: crate::pool5_payword::Pool5PayWordError) -> Self {
+        use crate::pool5_payword::Pool5PayWordError;
+        match e {
+            Pool5PayWordError::RefundBeforeExpiry => Self::PayWordRefundBeforeExpiry,
+            Pool5PayWordError::SettlerNotAuthorized => Self::Unauthorized,
+            Pool5PayWordError::Overflow => Self::ArithmeticOverflow,
+            Pool5PayWordError::VerificationFailed => Self::AnonPoolUnprovenOpen,
+            Pool5PayWordError::Pool5(pe) => Self::from(pe),
+            _ => Self::PayWordInvalid,
         }
     }
 }
@@ -423,7 +451,6 @@ impl From<crate::anon_pool::AnonPoolError> for DreggError {
         use crate::anon_pool::AnonPoolError;
         match e {
             AnonPoolError::ZeroPoolId
-            | AnonPoolError::TreeKindMismatch
             | AnonPoolError::InvalidDepth
             | AnonPoolError::InvalidDenomination
             | AnonPoolError::UnpinnedQsagProgram
@@ -443,6 +470,7 @@ impl From<crate::anon_pool::AnonPoolError> for DreggError {
             AnonPoolError::SpendReceiptMissing
             | AnonPoolError::SpendReceiptVkMismatch
             | AnonPoolError::SpendReceiptStatementMismatch => Self::AnonPoolUnprovenOpen,
+            AnonPoolError::SpendReceiptTierDowngrade => Self::ZkTierDowngrade,
         }
     }
 }

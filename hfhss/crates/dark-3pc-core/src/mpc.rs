@@ -63,14 +63,32 @@ mod pcgcorr;
 mod dfgates;
 pub mod rss;
 
+/// Grief-repellent abort classification when a protocol deviation is detected without
+/// first-hand non-repudiable cryptographic evidence pinpointing a single culprit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbortKind {
+    /// Conflicting pairwise messages from `(a, b)` received by a third custodian who did not author
+    /// the shared secret (cannot convict either `a` or `b` without non-repudiable signatures).
+    DisputedPair(usize, usize),
+    /// A peer reported an abort on a synchronization channel without self-proving cryptographic evidence.
+    PeerSyncAbort { reporter: usize },
+}
+
 /// Structured active-malicious abort / verification error for `dark-3pc-core`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MpcError {
-    /// Identifiable abort pinpointing the deviating custodian (e.g., FLIOP prover/dealer whose
-    /// quadratic bit, carry, one-hot, payload, or proof-polynomial check failed with valid `Ext2`
-    /// MACs, or an equivocating challenge sender).
+    /// Identifiable abort pinpointing the deviating custodian from first-hand cryptographic evidence
+    /// (e.g., FLIOP prover/dealer whose quadratic bit, carry, one-hot, payload, or proof-polynomial
+    /// check failed with valid `Ext2` MACs).
     IdentifiableAbort {
         culprit: usize,
+        stage: String,
+        reason: String,
+    },
+    /// Grief-repellent abort where a deviation is detected without non-repudiable evidence
+    /// implicating a single custodian (never accuses or convicts an honest party).
+    UnattributedAbort {
+        kind: AbortKind,
         stage: String,
         reason: String,
     },
@@ -90,6 +108,9 @@ impl std::fmt::Display for MpcError {
         match self {
             MpcError::IdentifiableAbort { culprit, stage, reason } => {
                 write!(f, "identifiable abort (culprit custodian {culprit}, stage {stage}): {reason}")
+            }
+            MpcError::UnattributedAbort { kind, stage, reason } => {
+                write!(f, "unattributed abort ({kind:?}, stage {stage}): {reason}")
             }
             MpcError::MacCheckFailed { me, peer, stage, flush } => {
                 write!(f, "custodian {me}: MAC check with custodian {peer} failed (stage {stage}, flush {flush})")

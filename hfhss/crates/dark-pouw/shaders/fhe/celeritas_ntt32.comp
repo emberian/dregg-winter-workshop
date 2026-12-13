@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Celeritas (arXiv:2612.06132) Compressed Shoup + Parity-Factored 30-bit uint32 Negacyclic NTT/INTT.
+//
+// Global twiddle table traffic is cut by 75.0% relative to standard Shoup (`ntt32.comp`):
+//   - Standard Shoup stores `(w, ws)` (2 u32s) for every index `0..n` in forward and inverse = `4n` u32s/prime.
+//   - Here we store ONLY the Shoup quotient `ws = floor(w * 2^32 / p)` (1 u32) for EVEN indices `2k`
+//     (`n/2` u32s forward + `n/2` u32s inverse = `n` u32s/prime) plus two 4th-root constants
+//     `(i_fwd, i_fwd_s, i_inv, i_inv_s)` loaded once per workgroup into registers!
+//   - For `0 < w < p < 2^30` (odd prime `p`), `w` is reconstructed on-the-fly in-register via
+//     `w = mulhi32(ws, p) + 1`, amortized across radix-4 butterflies and all `S = 2^logs` lines in LDS.
+//   - Odd-index twiddles satisfy `tw[2k + 1] = tw[2k] * psi^{n/2} mod p`, applied by pre-multiplying
+//     the butterfly operand by the register-resident 4th root `(i_fwd, i_fwd_s)` / `(i_inv, i_inv_s)`
+//     before reusing `(w_even, ws_even)` — zero divisions, zero extra global loads, bit-for-bit identical
+//     canonical output to standard Cooley-Tukey / Gentleman-Sande Harvey NTT (`ntt32.comp` & CPU `FastNtt`).
+//
+// Table block layout per prime at offset `pb` (u32 units):
+//   +0 p   +1 ninv_s (Compressed Shoup quotient of n^{-1} mod p)
+//   +2 i_fwd  +3 i_fwd_s  (psi^{n/2} mod p and its 32-bit Shoup quotient)
+//   +4 i_inv  +5 i_inv_s  (psi^{-n/2} mod p and its 32-bit Shoup quotient)
+//   +8          .. +8 + n/2     forward even-index Shoup quotients `ws[2k]`
+//   +8 + n/2    .. +8 + n       inverse even-index Shoup quotients `iws[2k]`
+//
+// Mode bits: bit 0 = inverse, bit 1 = column mode.
+#version 450
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Data { uint d[]; };
+layout(set = 0, binding = 1) readonly buffer Tab { uint tab[]; };
+layout(push_constant) uniform Push {
+    uint n;
+    uint logn;
+    uint mode; // bit 0: inverse, bit 1: column mode
+    uint pb;
+    uint base;
+    uint gx;
+    uint groups;
+    uint logs;
+} pc;
+
+shared uint sm[8192];
+
+#define CTAB_P 0u
+#define CTAB_NINVS 1u
+#define CTAB_IFWD 2u
+#define CTAB_IFWDS 3u
+#define CTAB_IINV 4u
+#define CTAB_IINVS 5u
+#define CTAB_TW 8u
+
+// Recover exact nonzero twiddle `0 < w < p < 2^30` from its Shoup quotient `ws = floor(w 2^32 / p)`.
+uint recover_w32(uint ws, uint p) {
+    uint hi, lo;
+    umulExtended(ws, p, hi, lo);
+    return hi + 1u;
+}
+
+// x * w mod p in [0, 2p) for any x < 2^32, with ws = floor(w 2^32 / p).
+uint mul_lazy32(uint x, uint w, uint ws, uint p) {
+    uint q, ql;
+    umulExtended(x, ws, q, ql);
+    return x * w - q * p;
+}
+
+void bfly_fwd(inout uint u, inout uint v, uint w, uint ws, uint p, uint p2) {
+    uint uu = u >= p2 ? u - p2 : u;
+    uint vv = mul_lazy32(v, w, ws, p);
+    u = uu + vv;
+    v = uu + p2 - vv;
+}
+
+void bfly_fwd_odd(inout uint u, inout uint v, uint w_even, uint ws_even, uint i_r, uint i_rs, uint p, uint p2) {
+    uint uu = u >= p2 ? u - p2 : u;
+    uint vt = mul_lazy32(v, i_r, i_rs, p);
+    uint vv = mul_lazy32(vt, w_even, ws_even, p);
+    u = uu + vv;
+    v = uu + p2 - vv;
+}
+
+void bfly_inv(inout uint u, inout uint v, uint w, uint ws, uint p, uint p2) {
+    uint s = u + v;
+    uint diff = u + p2 - v;
+    u = s >= p2 ? s - p2 : s;
+    v = mul_lazy32(diff, w, ws, p);
+}
+
+void bfly_inv_odd(inout uint u, inout uint v, uint w_even, uint ws_even, uint i_r, uint i_rs, uint p, uint p2) {
+    uint s = u + v;
+    uint diff = u + p2 - v;
+    u = s >= p2 ? s - p2 : s;
+    uint dt = mul_lazy32(diff, i_r, i_rs, p);
+    v = mul_lazy32(dt, w_even, ws_even, p);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.y * pc.gx + gl_WorkGroupID.x;
+    if (g >= pc.groups) {
+        return;
+    }
+    if (pc.logn < 2u || pc.logn > 13u || pc.logs > 13u || (pc.logn + pc.logs) > 13u || pc.n != (1u << pc.logn) || ((pc.n << pc.logs) > 8192u)) {
+        return;
+    }
+    if ((pc.mode & 2u) != 0u && pc.logs > pc.logn) {
+        return;
+    }
+    uint n = pc.n, hn = n >> 1, S = 1u << pc.logs, cm = S - 1u;
+    bool inverse = (pc.mode & 1u) != 0u;
+    uint a0, estride, cstride;
+    if ((pc.mode & 2u) != 0u) {
+        uint per = n >> pc.logs;
+        uint l = g / per, zs = g - l * per;
+        a0 = pc.base + l * n * n + (zs << pc.logs);
+        estride = n;
+        cstride = 1u;
+    } else {
+        a0 = pc.base + (g << pc.logs) * n;
+        estride = 1u;
+        cstride = n;
+    }
+    uint total = n << pc.logs, bfs = hn << pc.logs;
+    uint p = tab[pc.pb + CTAB_P], p2 = p << 1;
+    for (uint q = tid; q < total; q += 256u) {
+        uint a = a0 + (q >> pc.logs) * estride + (q & cm) * cstride;
+        sm[q] = d[a];
+    }
+    memoryBarrierShared();
+    barrier();
+    if (!inverse) {
+        uint tw = pc.pb + CTAB_TW;
+        uint i_fwd = tab[pc.pb + CTAB_IFWD], i_fwds = tab[pc.pb + CTAB_IFWDS];
+        uint lt = pc.logn - 1u, m = 1u;
+        if ((pc.logn & 1u) != 0u) {
+            // tw[1] = psi^{n/2} = i_fwd: zero global twiddle loads!
+            uint t = 1u << lt;
+            for (uint q = tid; q < bfs; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
+                uint j = b & (t - 1u);
+                uint iu = (j << pc.logs) + c, iv = iu + (t << pc.logs);
+                uint u = sm[iu], v = sm[iv];
+                bfly_fwd(u, v, i_fwd, i_fwds, p, p2);
+                sm[iu] = u;
+                sm[iv] = v;
+            }
+            memoryBarrierShared();
+            barrier();
+            m = 2u;
+            lt -= 1u;
+        }
+        uint quads = (n >> 2) << pc.logs;
+        while (m < n) {
+            uint t = 1u << (lt - 1u);
+            for (uint q = tid; q < quads; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
+                uint I = b >> (lt - 1u), j = b & (t - 1u);
+                uint e0 = 4u * I * t + j;
+                uint i0 = (e0 << pc.logs) + c, i1 = ((e0 + t) << pc.logs) + c;
+                uint i2 = ((e0 + 2u * t) << pc.logs) + c, i3 = ((e0 + 3u * t) << pc.logs) + c;
+                uint x0 = sm[i0], x1 = sm[i1], x2 = sm[i2], x3 = sm[i3];
+                uint ma = m + I;
+                uint wsa = tab[tw + (ma >> 1)];
+                uint wa = recover_w32(wsa, p);
+                if ((ma & 1u) == 0u) {
+                    bfly_fwd(x0, x2, wa, wsa, p, p2);
+                    bfly_fwd(x1, x3, wa, wsa, p, p2);
+                } else {
+                    bfly_fwd_odd(x0, x2, wa, wsa, i_fwd, i_fwds, p, p2);
+                    bfly_fwd_odd(x1, x3, wa, wsa, i_fwd, i_fwds, p, p2);
+                }
+                // mb = 2*ma (even) and mb + 1 = 2*ma + 1 (odd): share ONE 32-bit load `wsb`!
+                uint wsb = tab[tw + ma];
+                uint wb = recover_w32(wsb, p);
+                bfly_fwd(x0, x1, wb, wsb, p, p2);
+                bfly_fwd_odd(x2, x3, wb, wsb, i_fwd, i_fwds, p, p2);
+                sm[i0] = x0;
+                sm[i1] = x1;
+                sm[i2] = x2;
+                sm[i3] = x3;
+            }
+            memoryBarrierShared();
+            barrier();
+            m <<= 2;
+            lt = lt >= 2u ? lt - 2u : 0u;
+        }
+        for (uint q = tid; q < total; q += 256u) {
+            uint x = sm[q];
+            x = x >= p2 ? x - p2 : x;
+            d[a0 + (q >> pc.logs) * estride + (q & cm) * cstride] = x >= p ? x - p : x;
+        }
+    } else {
+        uint tw = pc.pb + CTAB_TW + hn;
+        uint i_inv = tab[pc.pb + CTAB_IINV], i_invs = tab[pc.pb + CTAB_IINVS];
+        uint lt = 0u, m = hn, quads = (n >> 2) << pc.logs;
+        for (; m >= 2u; m >>= 2) {
+            uint t = 1u << lt;
+            for (uint q = tid; q < quads; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
+                uint I = b >> lt, j = b & (t - 1u);
+                uint e0 = 4u * I * t + j;
+                uint i0 = (e0 << pc.logs) + c, i1 = ((e0 + t) << pc.logs) + c;
+                uint i2 = ((e0 + 2u * t) << pc.logs) + c, i3 = ((e0 + 3u * t) << pc.logs) + c;
+                uint x0 = sm[i0], x1 = sm[i1], x2 = sm[i2], x3 = sm[i3];
+                // ma = m + 2*I = 2*mb (even) and ma + 1 = 2*mb + 1 (odd): share ONE 32-bit load!
+                uint mb = (m >> 1) + I;
+                uint wsa = tab[tw + mb];
+                uint wa = recover_w32(wsa, p);
+                bfly_inv(x0, x1, wa, wsa, p, p2);
+                bfly_inv_odd(x2, x3, wa, wsa, i_inv, i_invs, p, p2);
+                uint wsb = tab[tw + (mb >> 1)];
+                uint wb = recover_w32(wsb, p);
+                if ((mb & 1u) == 0u) {
+                    bfly_inv(x0, x2, wb, wsb, p, p2);
+                    bfly_inv(x1, x3, wb, wsb, p, p2);
+                } else {
+                    bfly_inv_odd(x0, x2, wb, wsb, i_inv, i_invs, p, p2);
+                    bfly_inv_odd(x1, x3, wb, wsb, i_inv, i_invs, p, p2);
+                }
+                sm[i0] = x0;
+                sm[i1] = x1;
+                sm[i2] = x2;
+                sm[i3] = x3;
+            }
+            memoryBarrierShared();
+            barrier();
+            lt += 2u;
+        }
+        if (m == 1u) {
+            uint t = 1u << lt;
+            for (uint q = tid; q < bfs; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
+                uint j = b & (t - 1u);
+                uint iu = (j << pc.logs) + c, iv = iu + (t << pc.logs);
+                uint u = sm[iu], v = sm[iv];
+                bfly_inv(u, v, i_inv, i_invs, p, p2);
+                sm[iu] = u;
+                sm[iv] = v;
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+        uint nis = tab[pc.pb + CTAB_NINVS];
+        uint ni = recover_w32(nis, p);
+        for (uint q = tid; q < total; q += 256u) {
+            uint x = mul_lazy32(sm[q], ni, nis, p);
+            x = x >= p2 ? x - p2 : x;
+            d[a0 + (q >> pc.logs) * estride + (q & cm) * cstride] = x >= p ? x - p : x;
+        }
+    }
+}

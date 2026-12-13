@@ -133,6 +133,18 @@ impl BinTranscript {
         self.0.state()
     }
 
+    /// Number of pending un-flushed absorbed words in the underlying [`Duplex`].
+    #[inline]
+    pub const fn pending_len(&self) -> usize {
+        self.0.pending_len()
+    }
+
+    /// Current word position in the active 17-word squeeze block (`None` when absorbing).
+    #[inline]
+    pub const fn squeeze_pos(&self) -> Option<usize> {
+        self.0.squeeze_pos()
+    }
+
     /// The next drawn word.
     #[inline]
     pub fn draw_word(&mut self) -> u64 {
@@ -167,6 +179,13 @@ impl BinTranscript {
     #[inline]
     pub fn challenge_bytes32(&mut self) -> [u8; 32] {
         WordChannel::challenge_bytes32(self)
+    }
+
+    /// The padded `Keccak-p[1600, 12]` base state and nonce word index (`0..16`) for
+    /// [`Self::find_pow_nonce`].
+    #[inline]
+    pub fn pow_base(&self) -> (State, usize) {
+        self.0.pow_base()
     }
 
     /// The smallest nonce `n` such that absorbing `n` (as [`Self::absorb_word`]) and drawing one

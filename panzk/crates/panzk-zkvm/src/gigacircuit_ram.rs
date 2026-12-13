@@ -1,0 +1,1213 @@
+//! Gigacircuit Tree-Cancelled Sparse-Dictionary Mutable `TwistCo` RAM Across Parallel Shards
+//! (`PanZk.Zkvm.GigacircuitSparseRam` -> `gigacircuit_sparse_ram_shard.sembook` &
+//! `gigacircuit_sparse_ram_merge.sembook`).
+//!
+//! Eliminates the distributed `(addr, timestamp)` merge-sort wall at Gigacircuit scale:
+//! - Each parallel shard `s` executes mutable read/write RAM locally on its touched 64-bit address
+//!   set `D_s` (`|D_s| <= shard_steps`) backed in zero-knowledge by hiding `Qrom148` [`UmemTwistCo`]
+//!   + `gigacircuit_sparse_ram_shard.sembook`, summarizing its boundary as a strictly sorted sparse
+//!   dictionary `(pre_dict_s, post_dict_s)`.
+//! - Internal `DagPcd` binary-tree nodes merge `(L, R)` in `O(|D_L| + |D_R|)` linear two-pointer
+//!   time (`0` global timestamp sorting, worker memory bounded by touched boundary addresses),
+//!   algebraically cancelling internal handoffs `a ∈ post_L ∩ pre_R` (`post_L[a] == pre_R[a]`) in
+//!   the `GF(2^320)` (`BinExt`) UFD rational grand-product accumulator `Acc_N = Acc_L * Acc_R`
+//!   inside `gigacircuit_sparse_ram_merge.sembook` while trapping on stale reads or duplicate keys.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use dsig_binfield::{BinDigest, BinExt, GF2_64};
+use dsig_field::Field;
+use dsig_field::keccak::keccak_p;
+use dsig_field::rng::XofRng;
+use dsig_slab::Layout;
+use dsig_slab::carried_public::PublicMatrixOracle;
+use dsig_slab::twist::{
+    UmemChainProof, params as twist_params, prove_umem_chain, segments as twist_segments,
+    verify_umem_chain,
+};
+use dsig_slab::zk::ZkPcsMode;
+use dsig_twist::{Init, Op as TwistOp, TwistParams, TwistWitness, UmemRoot};
+
+use crate::dag_pcd::{DagPcdError, DagPcdSecurityBudget};
+use crate::fixed_point_recursion::{
+    ChildTwistTurnInput, ClosedFixedPointProof, ClosedFixedPointRecursiveProver,
+    FixedPointChildInput,
+};
+use crate::sem_vm::{SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof};
+use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
+use crate::{fresh_zk_seed, ts12};
+
+/// Single-source Lean-emitted `gigacircuit_sparse_ram_shard.sembook`.
+pub const GIGACIRCUIT_SPARSE_RAM_SHARD_SEMBOOK: &[u8] =
+    include_bytes!("../artifacts/sem_vm/gigacircuit_sparse_ram_shard.sembook");
+
+/// Single-source Lean-emitted `gigacircuit_sparse_ram_merge.sembook`.
+pub const GIGACIRCUIT_SPARSE_RAM_MERGE_SEMBOOK: &[u8] =
+    include_bytes!("../artifacts/sem_vm/gigacircuit_sparse_ram_merge.sembook");
+
+/// Canonical `DRGLINK/BUS/v1` schema `"GIGARAM1"` matching `PanZk.Zkvm.GigacircuitSparseRam.schemaGigaRamBus`.
+pub const SCHEMA_GIGA_RAM_BUS: u64 = 0x314D_4152_4147_4947;
+/// Domain tag `"GIGASUM1"` matching `PanZk.Zkvm.GigacircuitSparseRam.domGigaSummary`.
+pub const DOM_GIGA_SUMMARY: u64 = 0x314D_5553_4147_4947;
+/// Domain tag `"GIGAUMEM"` compressing a 48-byte [`UmemRoot`] into a 256-bit shard boundary root.
+pub const DOM_GIGA_UMEM_COMPRESS: u64 = 0x4D45_4D55_4147_4947;
+
+pub fn embedded_gigacircuit_shard_program() -> Result<&'static SemVmProgram, SemVmError> {
+    static PROG: OnceLock<SemVmProgram> = OnceLock::new();
+    if let Some(p) = PROG.get() {
+        return Ok(p);
+    }
+    let loaded = SemVmProgram::from_lean_book_bytes(GIGACIRCUIT_SPARSE_RAM_SHARD_SEMBOOK)?;
+    Ok(PROG.get_or_init(|| loaded))
+}
+
+pub fn embedded_gigacircuit_merge_program() -> Result<&'static SemVmProgram, SemVmError> {
+    static PROG: OnceLock<SemVmProgram> = OnceLock::new();
+    if let Some(p) = PROG.get() {
+        return Ok(p);
+    }
+    let loaded = SemVmProgram::from_lean_book_bytes(GIGACIRCUIT_SPARSE_RAM_MERGE_SEMBOOK)?;
+    Ok(PROG.get_or_init(|| loaded))
+}
+
+fn digest48_to_words(d: &BinDigest) -> [u64; 6] {
+    core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap()))
+}
+
+fn ext_to_words(e: BinExt) -> [u64; 5] {
+    e.0.map(|l| l.0)
+}
+
+fn words_to_ext(w: [u64; 5]) -> BinExt {
+    BinExt(w.map(GF2_64))
+}
+
+/// Compress a 48-byte `UmemTwistCo` [`UmemRoot`] into a canonical 256-bit (`4 × u64`) root.
+pub fn compress_giga_umem_root(root: UmemRoot) -> [u64; 4] {
+    let mut words = [0u64; 6];
+    for (i, chunk) in root.as_bytes().chunks_exact(8).enumerate().take(6) {
+        words[i] = u64::from_le_bytes(chunk.try_into().unwrap());
+    }
+    ts12([
+        DOM_GIGA_UMEM_COMPRESS,
+        u64::from(root.tag()),
+        words[0],
+        words[1],
+        words[2],
+        words[3],
+        words[4],
+        words[5],
+    ])
+}
+
+/// Domain-separated per-node seed derivation (closing freestanding wasm entropy-reuse hazards).
+fn derive_node_seed(domain: &[u8], node_id: u64, caller_entropy: [u8; 32]) -> Result<[u8; 32], DagPcdError> {
+    let mut tag = Vec::with_capacity(domain.len() + 8);
+    tag.extend_from_slice(domain);
+    tag.extend_from_slice(&node_id.to_le_bytes());
+    fresh_zk_seed(&tag, caller_entropy).map_err(|e| DagPcdError::Entropy(e.to_string()))
+}
+
+fn sample_node_salt4(domain: &[u8], node_id: u64, caller_entropy: [u8; 32]) -> Result<[u64; 4], DagPcdError> {
+    let seed = derive_node_seed(domain, node_id, caller_entropy)?;
+    let mut rng = XofRng::from_seed(seed);
+    Ok(core::array::from_fn(|_| rng.next_u64()))
+}
+
+/// Paired sparse `(addr, pre_val, post_val)` boundary entry for one touched 64-bit address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparseBoundarySlot {
+    pub addr: u64,
+    pub pre_val: u64,
+    pub post_val: u64,
+}
+
+/// Local mutable RAM operation executed within one parallel shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SparseRamOp {
+    Read { addr: u64, val: u64 },
+    Write { addr: u64, val: u64 },
+}
+
+/// Specification of one parallel mutable-RAM shard (`|slots| <= shard_steps`, `addr` strictly sorted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GigacircuitShardSpec {
+    pub shard_index: usize,
+    pub slots: Vec<SparseBoundarySlot>,
+    pub ops: Vec<SparseRamOp>,
+}
+
+/// Compute `preDict` and `postDict` 256-bit `TurboSHAKE12` chain digests matching Lean `gigaShardDictRowSrc`
+/// and `gigaMergeDigestRowSrc`.
+pub fn sparse_dict_digests(slots: &[SparseBoundarySlot]) -> ([u64; 4], [u64; 4]) {
+    let mut pre_d = [0u64; 4];
+    let mut post_d = [0u64; 4];
+    for (idx, s) in slots.iter().enumerate() {
+        pre_d = ts12([pre_d[0], pre_d[1], pre_d[2], pre_d[3], s.addr, s.pre_val, idx as u64, 1]);
+        post_d = ts12([post_d[0], post_d[1], post_d[2], post_d[3], s.addr, s.post_val, idx as u64, 2]);
+    }
+    (pre_d, post_d)
+}
+
+/// Compute `gigaSummary256(start_idx, end_idx, pre_dig, post_dig)` matching Lean `gigaSummary256SP`.
+pub fn giga_summary_256(start_idx: u64, end_idx: u64, pre_d: [u64; 4], post_d: [u64; 4]) -> [u64; 4] {
+    let dr = ts12([
+        pre_d[0], pre_d[1], pre_d[2], pre_d[3],
+        post_d[0], post_d[1], post_d[2], post_d[3],
+    ]);
+    ts12([DOM_GIGA_SUMMARY, start_idx, end_idx, dr[0], dr[1], dr[2], dr[3], 0])
+}
+
+/// Evaluate `γ + α · addr + α² · val` in `GF(2^320)` matching Lean `ramFactorSP`.
+#[inline]
+pub fn ram_ufd_factor(alpha: BinExt, gamma: BinExt, addr: u64, val: u64) -> BinExt {
+    let a2 = alpha * alpha;
+    gamma ^ alpha.mul_gf64(GF2_64(addr)) ^ a2.mul_gf64(GF2_64(val))
+}
+
+/// Two-pointer `O(|D_L| + |D_R|)` sparse boundary merge with `0` global timestamp sorting
+/// (`PanZk.Zkvm.GigacircuitSparseRam.mergeBoundarySlots`).
+pub fn merge_sparse_boundaries(
+    left: &[SparseBoundarySlot],
+    right: &[SparseBoundarySlot],
+) -> Result<(Vec<SparseBoundarySlot>, Vec<[u64; 6]>), DagPcdError> {
+    for w in left.windows(2) {
+        if w[0].addr >= w[1].addr {
+            return Err(DagPcdError::ComplianceTrap("duplicate or unsorted address in left shard boundary"));
+        }
+    }
+    for w in right.windows(2) {
+        if w[0].addr >= w[1].addr {
+            return Err(DagPcdError::ComplianceTrap("duplicate or unsorted address in right shard boundary"));
+        }
+    }
+    let mut merged = Vec::with_capacity(left.len() + right.len());
+    let mut rows = Vec::with_capacity(left.len() + right.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        let (l, r) = (left[i], right[j]);
+        if l.addr < r.addr {
+            merged.push(l);
+            rows.push([l.addr, 1, l.pre_val, 0, 0, l.post_val]);
+            i += 1;
+        } else if r.addr < l.addr {
+            merged.push(r);
+            rows.push([r.addr, 2, r.pre_val, 0, 0, r.post_val]);
+            j += 1;
+        } else {
+            if l.post_val != r.pre_val {
+                return Err(DagPcdError::ComplianceTrap(
+                    "cross-shard stale read / post_L[addr] != pre_R[addr] failed tree cancellation",
+                ));
+            }
+            merged.push(SparseBoundarySlot {
+                addr: l.addr,
+                pre_val: l.pre_val,
+                post_val: r.post_val,
+            });
+            rows.push([l.addr, 3, l.pre_val, l.post_val, r.pre_val, r.post_val]);
+            i += 1;
+            j += 1;
+        }
+    }
+    while i < left.len() {
+        let l = left[i];
+        merged.push(l);
+        rows.push([l.addr, 1, l.pre_val, 0, 0, l.post_val]);
+        i += 1;
+    }
+    while j < right.len() {
+        let r = right[j];
+        merged.push(r);
+        rows.push([r.addr, 2, r.pre_val, 0, 0, r.post_val]);
+        j += 1;
+    }
+    Ok((merged, rows))
+}
+
+/// Verified hiding `Qrom148` proof of one parallel mutable-RAM leaf shard (`UmemTwistCo` +
+/// `gigacircuit_sparse_ram_shard.sembook`).
+#[derive(Clone, Debug)]
+pub struct GigacircuitLeafShardProof {
+    pub shard_index: usize,
+    pub budget: DagPcdSecurityBudget,
+    pub log_k: usize,
+    pub log_t: usize,
+    pub pre_umem_root: UmemRoot,
+    pub post_umem_root: UmemRoot,
+    pub umem_chain: UmemChainProof,
+    pub pre_dict_digest: [u64; 4],
+    pub post_dict_digest: [u64; 4],
+    pub export_bus_port: ZoleanBusPort,
+    pub sem_statement: SemVmStatement,
+    pub sem_zk_proof: SemVmZkProof,
+}
+
+/// Private witness passed from a leaf or internal merge node to its parent in the `DagPcd` tree.
+#[derive(Clone, Debug)]
+pub struct GigacircuitNodeWitness {
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub slots: Vec<SparseBoundarySlot>,
+    pub pre_dict_digest: [u64; 4],
+    pub post_dict_digest: [u64; 4],
+    pub export_salt: [u64; 4],
+    pub export_bus_port: ZoleanBusPort,
+}
+
+/// Verified hiding `Qrom148` proof of an internal `DagPcd` binary-tree merge node
+/// (`gigacircuit_sparse_ram_merge.sembook`).
+#[derive(Clone, Debug)]
+pub struct GigacircuitMergeNodeProof {
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub budget: DagPcdSecurityBudget,
+    pub left_bus_port: ZoleanBusPort,
+    pub right_bus_port: ZoleanBusPort,
+    pub export_bus_port: ZoleanBusPort,
+    pub pre_dict_digest: [u64; 4],
+    pub post_dict_digest: [u64; 4],
+    pub sem_statement: SemVmStatement,
+    pub sem_zk_proof: SemVmZkProof,
+}
+
+/// Complete binary `DagPcd` tree proof of a multi-shard mutable-RAM execution (`0` global timestamp sort!).
+#[derive(Clone, Debug)]
+pub struct GigacircuitTreeProof {
+    pub budget: DagPcdSecurityBudget,
+    pub leaves: Vec<GigacircuitLeafShardProof>,
+    pub merge_levels: Vec<Vec<GigacircuitMergeNodeProof>>,
+    pub root_slots: Vec<SparseBoundarySlot>,
+    pub root_pre_dict_digest: [u64; 4],
+    pub root_post_dict_digest: [u64; 4],
+    pub root_bus_port: ZoleanBusPort,
+}
+
+fn shard_twist_layout(num_slots: usize, num_ops: usize) -> Result<( usize, usize, TwistParams, Layout ), DagPcdError> {
+    let log_k = (num_slots.max(4)).next_power_of_two().trailing_zeros() as usize;
+    let log_t = (num_ops.max(4)).next_power_of_two().trailing_zeros() as usize;
+    let tp = twist_params(log_k, log_t)
+        .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("twist params: {e:?}"))))?;
+    let segs = twist_segments(&tp, "ram");
+    let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+    let layout = Layout::new(&seg_refs)
+        .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("twist layout: {e:?}"))))?;
+    Ok((log_k, log_t, tp, layout))
+}
+
+fn shard_settled_root(pre_umem: [u64; 4], post_umem: [u64; 4], bus48: &BinDigest) -> [u64; 4] {
+    let bw = digest48_to_words(bus48);
+    let um_h = ts12([
+        pre_umem[0], pre_umem[1], pre_umem[2], pre_umem[3],
+        post_umem[0], post_umem[1], post_umem[2], post_umem[3],
+    ]);
+    ts12([um_h[0], um_h[1], bw[0], bw[1], bw[2], bw[3], bw[4], bw[5]])
+}
+
+fn merge_settled_root(
+    l_start: u64,
+    r_end: u64,
+    l_bus: &BinDigest,
+    r_bus: &BinDigest,
+    out_bus: &BinDigest,
+) -> [u64; 4] {
+    let lb = digest48_to_words(l_bus);
+    let rb = digest48_to_words(r_bus);
+    let ob = digest48_to_words(out_bus);
+    let b_mid = ts12([l_start, r_end, lb[0], lb[1], rb[0], rb[1], ob[0], ob[1]]);
+    ts12([b_mid[0], b_mid[1], b_mid[2], b_mid[3], ob[2], ob[3], ob[4], ob[5]])
+}
+
+/// Gigacircuit Sparse-Dictionary Mutable-RAM Sharder & Binary `DagPcd` Tree-Cancellation Engine.
+pub struct GigacircuitSparseRamSharder;
+
+impl GigacircuitSparseRamSharder {
+    /// Partition a global mutable-RAM RMW trace into `S = ceil(ops.len() / max_ops_per_shard)`
+    /// parallel shards (`0` global `(addr, timestamp)` merge-sort: each shard builds only its own
+    /// compact touched-address dictionary `D_s` with `|D_s| <= max_ops_per_shard`!).
+    pub fn partition_ram_trace(
+        initial_ram: &BTreeMap<u64, u64>,
+        ops: &[SparseRamOp],
+        max_ops_per_shard: usize,
+    ) -> Result<(Vec<GigacircuitShardSpec>, BTreeMap<u64, u64>), DagPcdError> {
+        if ops.is_empty() || max_ops_per_shard == 0 {
+            return Err(DagPcdError::EmptyBatch);
+        }
+        let mut live_ram = initial_ram.clone();
+        let mut specs = Vec::new();
+        for (shard_index, chunk) in ops.chunks(max_ops_per_shard).enumerate() {
+            // Locally collect touched addresses `D_s` (`|D_s| <= chunk.len()`, strictly sorted via BTreeMap!).
+            let mut local_pre: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut local_cur: BTreeMap<u64, u64> = BTreeMap::new();
+            for op in chunk {
+                match *op {
+                    SparseRamOp::Read { addr, val } => {
+                        let cur = if let Some(&v) = local_cur.get(&addr) {
+                            v
+                        } else {
+                            let pre = live_ram.get(&addr).copied().unwrap_or(0);
+                            local_pre.insert(addr, pre);
+                            local_cur.insert(addr, pre);
+                            pre
+                        };
+                        if cur != val {
+                            return Err(DagPcdError::ComplianceTrap(
+                                "local RAM read observed unexpected/stale value during trace partition",
+                            ));
+                        }
+                    }
+                    SparseRamOp::Write { addr, val } => {
+                        if !local_pre.contains_key(&addr) {
+                            let pre = live_ram.get(&addr).copied().unwrap_or(0);
+                            local_pre.insert(addr, pre);
+                        }
+                        local_cur.insert(addr, val);
+                    }
+                }
+            }
+            let mut slots = Vec::with_capacity(local_pre.len());
+            for (&addr, &pre_val) in &local_pre {
+                let post_val = local_cur[&addr];
+                live_ram.insert(addr, post_val);
+                slots.push(SparseBoundarySlot { addr, pre_val, post_val });
+            }
+            specs.push(GigacircuitShardSpec {
+                shard_index,
+                slots,
+                ops: chunk.to_vec(),
+            });
+        }
+        Ok((specs, live_ram))
+    }
+
+    /// Prove one parallel mutable-RAM shard in hiding `Qrom148` (or `budget`-certified) ZK:
+    /// 1. Proves local mutable RAM execution `(init_local_mem -> final_local_mem)` via hiding
+    ///    [`UmemTwistCo`] (`prove_umem_chain` under `ZkPcsMode::Uniform`),
+    /// 2. Proves `gigacircuit_sparse_ram_shard.sembook` in hiding `SemVmZkProof`, enforcing strict
+    ///    ascending address order (`prev_addr < addr`), local RMW consistency, `UmemRoot` binding,
+    ///    `GF(2^320)` UFD rational accumulator `Acc_s * P_pre == P_post`, and salted 48-byte
+    ///    `DRGLINK/BUS/v1` export commitment!
+    pub fn prove_leaf_shard_zk(
+        spec: &GigacircuitShardSpec,
+        budget: DagPcdSecurityBudget,
+        caller_entropy: [u8; 32],
+    ) -> Result<(GigacircuitLeafShardProof, GigacircuitNodeWitness), DagPcdError> {
+        if spec.slots.is_empty() || spec.ops.is_empty() {
+            return Err(DagPcdError::EmptyBatch);
+        }
+        for w in spec.slots.windows(2) {
+            if w[0].addr >= w[1].addr {
+                return Err(DagPcdError::ComplianceTrap(
+                    "duplicate or unsorted address within shard boundary dictionary",
+                ));
+            }
+        }
+        let profile = budget.node_zk_profile()?;
+        let (log_k, log_t, tp, twist_layout) = shard_twist_layout(spec.slots.len(), spec.ops.len())?;
+        let num_cells = 1usize << log_k;
+        let num_cycles = 1usize << log_t;
+
+        let mut addr_to_slot = BTreeMap::new();
+        let mut init_mem = vec![0u64; num_cells];
+        let mut final_mem = vec![0u64; num_cells];
+        for (idx, s) in spec.slots.iter().enumerate() {
+            addr_to_slot.insert(s.addr, idx);
+            init_mem[idx] = s.pre_val;
+            final_mem[idx] = s.post_val;
+        }
+
+        // Build `TwistOp` schedule + per-slot linked RMW operation descriptors for `giga_shard_op_row`.
+        let mut twist_ops = Vec::with_capacity(num_cycles);
+        let mut slot_op_indices: Vec<Vec<usize>> = vec![Vec::new(); spec.slots.len()];
+        let mut cur_vals: Vec<u64> = spec.slots.iter().map(|s| s.pre_val).collect();
+        let mut op_records: Vec<[u64; 8]> = Vec::with_capacity(spec.ops.len());
+
+        for (op_idx, op) in spec.ops.iter().enumerate() {
+            match *op {
+                SparseRamOp::Read { addr, val } => {
+                    let &slot = addr_to_slot
+                        .get(&addr)
+                        .ok_or(DagPcdError::ComplianceTrap("op address missing from shard slots"))?;
+                    let cur_v = cur_vals[slot];
+                    if cur_v != val {
+                        return Err(DagPcdError::ComplianceTrap("shard read value mismatch"));
+                    }
+                    let is_first = u64::from(slot_op_indices[slot].is_empty());
+                    slot_op_indices[slot].push(op_idx);
+                    twist_ops.push(TwistOp::Read(slot as u32));
+                    op_records.push([0, slot as u64, addr, val, cur_v, is_first, 0, 0]);
+                }
+                SparseRamOp::Write { addr, val } => {
+                    let &slot = addr_to_slot
+                        .get(&addr)
+                        .ok_or(DagPcdError::ComplianceTrap("op address missing from shard slots"))?;
+                    let cur_v = cur_vals[slot];
+                    cur_vals[slot] = val;
+                    let is_first = u64::from(slot_op_indices[slot].is_empty());
+                    slot_op_indices[slot].push(op_idx);
+                    twist_ops.push(TwistOp::Write(slot as u32, val));
+                    op_records.push([1, slot as u64, addr, val, cur_v, is_first, 0, 0]);
+                }
+            }
+        }
+        while twist_ops.len() < num_cycles {
+            twist_ops.push(TwistOp::Read(0));
+        }
+        for (slot, indices) in slot_op_indices.iter().enumerate() {
+            if indices.is_empty() || cur_vals[slot] != spec.slots[slot].post_val {
+                return Err(DagPcdError::ComplianceTrap(
+                    "untouched slot in sparse shard dictionary or post_val mismatch",
+                ));
+            }
+        }
+
+        // 1. Prove hiding `UmemTwistCo` turn (`pre_umem_root -> post_umem_root`)!
+        let (twist_wit, twist_post) = TwistWitness::execute_ops(&tp, &Init::Image(init_mem.clone()), &twist_ops)
+            .map_err(|e| DagPcdError::SemVm(SemVmError::Prove(format!("Twist trace: {e:?}"))))?;
+        debug_assert_eq!(twist_post, final_mem);
+        let twist_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/twist-leaf/v1", spec.shard_index as u64, caller_entropy)?;
+        let mut twist_rng = XofRng::from_seed(twist_seed);
+        let umem_chain = prove_umem_chain(
+            &twist_layout,
+            "ram",
+            &tp,
+            init_mem,
+            &[twist_wit],
+            vec![final_mem],
+            profile,
+            ZkPcsMode::Uniform,
+            &mut twist_rng,
+        )
+        .map_err(|e| DagPcdError::SemVm(SemVmError::Prove(format!("UmemTwistCo prove: {e:?}"))))?;
+        let pre_umem_root = umem_chain.roots[0];
+        let post_umem_root = umem_chain.roots[1];
+        let pre_umem = compress_giga_umem_root(pre_umem_root);
+        let post_umem = compress_giga_umem_root(post_umem_root);
+
+        // 2. Compute Fiat–Shamir `(α, γ)` & `Acc_s` matching `gigaShardEntrySrc`!
+        let (pre_d, post_d) = sparse_dict_digests(&spec.slots);
+        let mut fs_st = [0u64; 25];
+        fs_st[0] = spec.shard_index as u64;
+        fs_st[1] = spec.slots.len() as u64;
+        fs_st[2..6].copy_from_slice(&pre_umem);
+        fs_st[6..10].copy_from_slice(&post_umem);
+        fs_st[10..14].copy_from_slice(&pre_d);
+        fs_st[14..18].copy_from_slice(&post_d);
+        fs_st[18] = 0x1F;
+        fs_st[19] = 0x8000_0000_0000_0000;
+        keccak_p(&mut fs_st, 12);
+        let alpha = words_to_ext(fs_st[0..5].try_into().unwrap());
+        let gamma = words_to_ext(fs_st[5..10].try_into().unwrap());
+
+        let mut pre_prod = BinExt::ONE;
+        let mut post_prod = BinExt::ONE;
+        for s in &spec.slots {
+            pre_prod *= ram_ufd_factor(alpha, gamma, s.addr, s.pre_val);
+            post_prod *= ram_ufd_factor(alpha, gamma, s.addr, s.post_val);
+        }
+        if pre_prod == BinExt::ZERO {
+            return Err(DagPcdError::BoundaryZeroDenominator { shard_index: spec.shard_index });
+        }
+        let acc_s = post_prod * pre_prod.inverse();
+
+        let export_salt = sample_node_salt4(
+            b"panzk-zkvm/gigacircuit/leaf-bus-salt/v1",
+            spec.shard_index as u64,
+            caller_entropy,
+        )?;
+        let summary = giga_summary_256(spec.shard_index as u64, (spec.shard_index + 1) as u64, pre_d, post_d);
+        let export_port = ZoleanBusWitness {
+            direction: BusPortDir::Export,
+            schema: SCHEMA_GIGA_RAM_BUS,
+            payload_words: summary,
+            salt: export_salt,
+        }
+        .to_public();
+        let settled_root = shard_settled_root(pre_umem, post_umem, &export_port.commit);
+
+        // 3. Build arena for `gigacircuit_sparse_ram_shard.sembook` (`rootCell = 20`, words `40..44`).
+        let mut arena = vec![0u64; 44];
+        arena[8..12].copy_from_slice(&pre_umem);
+        arena[12..16].copy_from_slice(&post_umem);
+        arena[16..20].copy_from_slice(&export_salt);
+        arena[20..26].copy_from_slice(&digest48_to_words(&export_port.commit));
+        arena[40..44].copy_from_slice(&settled_root);
+
+        let p_chal = arena.len() / 2;
+        arena.extend_from_slice(&fs_st[0..10]);
+        let p_acc = arena.len() / 2;
+        arena.extend_from_slice(&ext_to_words(acc_s));
+        arena.push(0);
+        let p_ops = arena.len() / 2;
+        for indices in &slot_op_indices {
+            for (pos, &oi) in indices.iter().enumerate() {
+                if pos + 1 == indices.len() {
+                    op_records[oi][6] = 1;
+                    op_records[oi][7] = 0;
+                } else {
+                    let next_oi = indices[pos + 1];
+                    op_records[oi][6] = 0;
+                    op_records[oi][7] = (p_ops + 4 * next_oi) as u64;
+                }
+            }
+        }
+        for rec in &op_records {
+            arena.extend_from_slice(rec);
+        }
+        let p_dict = arena.len() / 2;
+        for (slot, s) in spec.slots.iter().enumerate() {
+            let first_cell = p_ops + 4 * slot_op_indices[slot][0];
+            arena.extend_from_slice(&[s.addr, s.pre_val, s.post_val, first_cell as u64]);
+        }
+        arena[0..7].copy_from_slice(&[
+            spec.shard_index as u64,
+            spec.slots.len() as u64,
+            p_dict as u64,
+            spec.ops.len() as u64,
+            p_ops as u64,
+            p_chal as u64,
+            p_acc as u64,
+        ]);
+        arena.resize(arena.len() + 32, 0);
+
+        let prog = embedded_gigacircuit_shard_program()?;
+        let exec = prog.execute(0, 0, 0, 1 << 26, [0; 4], arena)?;
+        if exec.statement.outcome != SemOutcome::Ok {
+            return Err(DagPcdError::ComplianceTrap("gigacircuit_sparse_ram_shard.sembook trapped"));
+        }
+        debug_assert_eq!(exec.statement.settled_root, settled_root);
+        let sem_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/leaf-semvm/v1", spec.shard_index as u64, caller_entropy)?;
+        let sem_zk_proof = prog.prove_zk(&exec, profile, sem_seed)?;
+
+        let wit = GigacircuitNodeWitness {
+            start_idx: spec.shard_index,
+            end_idx: spec.shard_index + 1,
+            slots: spec.slots.clone(),
+            pre_dict_digest: pre_d,
+            post_dict_digest: post_d,
+            export_salt,
+            export_bus_port: export_port.clone(),
+        };
+        Ok((
+            GigacircuitLeafShardProof {
+                shard_index: spec.shard_index,
+                budget,
+                log_k,
+                log_t,
+                pre_umem_root,
+                post_umem_root,
+                umem_chain,
+                pre_dict_digest: pre_d,
+                post_dict_digest: post_d,
+                export_bus_port: export_port,
+                sem_statement: exec.statement,
+                sem_zk_proof,
+            },
+            wit,
+        ))
+    }
+
+    /// Merge left child `L` and right child `R` in-circuit inside `gigacircuit_sparse_ram_merge.sembook`
+    /// under `budget` (`Qrom148`), algebraically cancelling `a ∈ post_L ∩ pre_R` (`post_L[a] == pre_R[a]`)
+    /// in `GF(2^320)` with `0` global timestamp sorting!
+    pub fn prove_merge_node_zk(
+        left: &GigacircuitNodeWitness,
+        right: &GigacircuitNodeWitness,
+        budget: DagPcdSecurityBudget,
+        node_tag: u64,
+        caller_entropy: [u8; 32],
+    ) -> Result<(GigacircuitMergeNodeProof, GigacircuitNodeWitness), DagPcdError> {
+        if left.start_idx >= left.end_idx || left.end_idx != right.start_idx || right.start_idx >= right.end_idx {
+            return Err(DagPcdError::StatementMismatch("non-contiguous left/right shard intervals in tree merge"));
+        }
+        let (merged_slots, merge_rows) = merge_sparse_boundaries(&left.slots, &right.slots)?;
+        if merge_rows.is_empty() {
+            return Err(DagPcdError::EmptyBatch);
+        }
+        let (out_pre_d, out_post_d) = sparse_dict_digests(&merged_slots);
+        let profile = budget.node_zk_profile()?;
+
+        let lb_w = digest48_to_words(&left.export_bus_port.commit);
+        let rb_w = digest48_to_words(&right.export_bus_port.commit);
+        let mut fs_st = [0u64; 25];
+        fs_st[0..6].copy_from_slice(&lb_w);
+        fs_st[6..12].copy_from_slice(&rb_w);
+        fs_st[12..16].copy_from_slice(&left.pre_dict_digest);
+        fs_st[16..20].copy_from_slice(&right.post_dict_digest);
+        fs_st[20] = 0x1F;
+        fs_st[21] = 0x8000_0000_0000_0000;
+        keccak_p(&mut fs_st, 12);
+        let alpha = words_to_ext(fs_st[0..5].try_into().unwrap());
+        let gamma = words_to_ext(fs_st[5..10].try_into().unwrap());
+
+        let eval_acc = |slots: &[SparseBoundarySlot]| -> Result<BinExt, DagPcdError> {
+            let mut pre = BinExt::ONE;
+            let mut post = BinExt::ONE;
+            for s in slots {
+                pre *= ram_ufd_factor(alpha, gamma, s.addr, s.pre_val);
+                post *= ram_ufd_factor(alpha, gamma, s.addr, s.post_val);
+            }
+            if pre == BinExt::ZERO {
+                return Err(DagPcdError::BoundaryZeroDenominator { shard_index: left.start_idx });
+            }
+            Ok(post * pre.inverse())
+        };
+        let acc_l = eval_acc(&left.slots)?;
+        let acc_r = eval_acc(&right.slots)?;
+        let acc_n = eval_acc(&merged_slots)?;
+        debug_assert_eq!(acc_l * acc_r, acc_n, "UFD tree-cancellation Acc_L * Acc_R == Acc_N");
+
+        let out_salt = sample_node_salt4(b"panzk-zkvm/gigacircuit/merge-bus-salt/v1", node_tag, caller_entropy)?;
+        let out_summary = giga_summary_256(left.start_idx as u64, right.end_idx as u64, out_pre_d, out_post_d);
+        let out_port = ZoleanBusWitness {
+            direction: BusPortDir::Export,
+            schema: SCHEMA_GIGA_RAM_BUS,
+            payload_words: out_summary,
+            salt: out_salt,
+        }
+        .to_public();
+        let settled_root = merge_settled_root(
+            left.start_idx as u64,
+            right.end_idx as u64,
+            &left.export_bus_port.commit,
+            &right.export_bus_port.commit,
+            &out_port.commit,
+        );
+
+        // Build arena (`rootCell = 34`, words `68..72`).
+        let mut arena = vec![0u64; 72];
+        arena[8..12].copy_from_slice(&left.pre_dict_digest);
+        arena[12..16].copy_from_slice(&left.post_dict_digest);
+        arena[16..20].copy_from_slice(&right.pre_dict_digest);
+        arena[20..24].copy_from_slice(&right.post_dict_digest);
+        arena[24..28].copy_from_slice(&left.export_salt);
+        arena[28..32].copy_from_slice(&right.export_salt);
+        arena[32..36].copy_from_slice(&out_salt);
+        arena[36..42].copy_from_slice(&lb_w);
+        arena[42..48].copy_from_slice(&rb_w);
+        arena[48..54].copy_from_slice(&digest48_to_words(&out_port.commit));
+        arena[68..72].copy_from_slice(&settled_root);
+
+        let p_chal = arena.len() / 2;
+        arena.extend_from_slice(&fs_st[0..10]);
+        let p_accs = arena.len() / 2;
+        arena.extend_from_slice(&ext_to_words(acc_l));
+        arena.extend_from_slice(&ext_to_words(acc_r));
+        arena.extend_from_slice(&ext_to_words(acc_n));
+        arena.push(0);
+        let p_rows = arena.len() / 2;
+        for row in &merge_rows {
+            arena.extend_from_slice(row);
+        }
+        arena[0..8].copy_from_slice(&[
+            left.start_idx as u64,
+            left.end_idx as u64,
+            right.start_idx as u64,
+            right.end_idx as u64,
+            merge_rows.len() as u64,
+            p_rows as u64,
+            p_chal as u64,
+            p_accs as u64,
+        ]);
+        arena.resize(arena.len() + 32, 0);
+
+        let prog = embedded_gigacircuit_merge_program()?;
+        let exec = prog.execute(0, 0, 0, 1 << 26, [0; 4], arena)?;
+        if exec.statement.outcome != SemOutcome::Ok {
+            return Err(DagPcdError::ComplianceTrap("gigacircuit_sparse_ram_merge.sembook trapped"));
+        }
+        debug_assert_eq!(exec.statement.settled_root, settled_root);
+        let sem_seed = derive_node_seed(b"panzk-zkvm/gigacircuit/merge-semvm/v1", node_tag, caller_entropy)?;
+        let sem_zk_proof = prog.prove_zk(&exec, profile, sem_seed)?;
+
+        let out_wit = GigacircuitNodeWitness {
+            start_idx: left.start_idx,
+            end_idx: right.end_idx,
+            slots: merged_slots,
+            pre_dict_digest: out_pre_d,
+            post_dict_digest: out_post_d,
+            export_salt: out_salt,
+            export_bus_port: out_port.clone(),
+        };
+        Ok((
+            GigacircuitMergeNodeProof {
+                start_idx: left.start_idx,
+                end_idx: right.end_idx,
+                budget,
+                left_bus_port: left.export_bus_port.clone(),
+                right_bus_port: right.export_bus_port.clone(),
+                export_bus_port: out_port,
+                pre_dict_digest: out_pre_d,
+                post_dict_digest: out_post_d,
+                sem_statement: exec.statement,
+                sem_zk_proof,
+            },
+            out_wit,
+        ))
+    }
+
+    /// Prove a complete multi-shard mutable-RAM RMW continuation across a binary `DagPcd` tree
+    /// under `budget` (`Qrom148`), with `0` global timestamp sorting!
+    pub fn prove_ram_tree_zk(
+        specs: &[GigacircuitShardSpec],
+        budget: DagPcdSecurityBudget,
+        caller_entropy: [u8; 32],
+    ) -> Result<GigacircuitTreeProof, DagPcdError> {
+        if specs.is_empty() {
+            return Err(DagPcdError::EmptyBatch);
+        }
+        let mut leaves = Vec::with_capacity(specs.len());
+        let mut cur_wits = Vec::with_capacity(specs.len());
+        for (i, spec) in specs.iter().enumerate() {
+            if spec.shard_index != i {
+                return Err(DagPcdError::StatementMismatch("non-sequential shard_index in prove_ram_tree_zk"));
+            }
+            let (leaf_pf, wit) = Self::prove_leaf_shard_zk(spec, budget, caller_entropy)?;
+            leaves.push(leaf_pf);
+            cur_wits.push(wit);
+        }
+
+        let mut merge_levels = Vec::new();
+        let mut node_tag = 10_000u64;
+        while cur_wits.len() > 1 {
+            let mut level_pfs = Vec::new();
+            let mut next_wits = Vec::with_capacity(cur_wits.len().div_ceil(2));
+            for pair in cur_wits.chunks(2) {
+                if pair.len() == 2 {
+                    let (mpf, mwit) = Self::prove_merge_node_zk(&pair[0], &pair[1], budget, node_tag, caller_entropy)?;
+                    node_tag += 1;
+                    level_pfs.push(mpf);
+                    next_wits.push(mwit);
+                } else {
+                    next_wits.push(pair[0].clone());
+                }
+            }
+            merge_levels.push(level_pfs);
+            cur_wits = next_wits;
+        }
+        let root = cur_wits.pop().unwrap();
+        Ok(GigacircuitTreeProof {
+            budget,
+            leaves,
+            merge_levels,
+            root_slots: root.slots,
+            root_pre_dict_digest: root.pre_dict_digest,
+            root_post_dict_digest: root.post_dict_digest,
+            root_bus_port: root.export_bus_port,
+        })
+    }
+
+    /// Verify a complete [`GigacircuitTreeProof`] against `expected_budget` (`Qrom148`), enforcing
+    /// every leaf's hiding `UmemTwistCo` proof, every leaf's `gigacircuit_sparse_ram_shard.sembook`
+    /// proof, every internal node's `gigacircuit_sparse_ram_merge.sembook` proof, and exact
+    /// 48-byte `DRGLINK/BUS/v1` commitments up the binary `DagPcd` tree!
+    pub fn verify_ram_tree_zk(
+        tree: &GigacircuitTreeProof,
+        expected_budget: DagPcdSecurityBudget,
+    ) -> Result<(), DagPcdError> {
+        if tree.leaves.is_empty() {
+            return Err(DagPcdError::EmptyBatch);
+        }
+        if tree.budget != expected_budget {
+            return Err(DagPcdError::StatementMismatch("tree security budget mismatch"));
+        }
+        let profile = expected_budget.node_zk_profile()?;
+        let shard_prog = embedded_gigacircuit_shard_program()?;
+        let merge_prog = embedded_gigacircuit_merge_program()?;
+
+        let mut cur_frontier: Vec<(usize, usize, ZoleanBusPort)> = Vec::with_capacity(tree.leaves.len());
+        for (i, leaf) in tree.leaves.iter().enumerate() {
+            if leaf.shard_index != i || leaf.budget != expected_budget {
+                return Err(DagPcdError::StatementMismatch("leaf shard index or budget mismatch"));
+            }
+            if leaf.export_bus_port.direction != BusPortDir::Export
+                || leaf.export_bus_port.schema != SCHEMA_GIGA_RAM_BUS
+            {
+                return Err(DagPcdError::BusLinkMismatch("invalid leaf GIGARAM1 bus port"));
+            }
+            let tp = twist_params(leaf.log_k, leaf.log_t)
+                .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("{e:?}"))))?;
+            let segs = twist_segments(&tp, "ram");
+            let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            let layout = Layout::new(&seg_refs)
+                .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("{e:?}"))))?;
+            verify_umem_chain(&layout, "ram", &tp, &leaf.umem_chain, profile, ZkPcsMode::Uniform)
+                .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("UmemTwistCo verify: {e:?}"))))?;
+            if leaf.umem_chain.roots.len() != 2
+                || leaf.umem_chain.roots[0] != leaf.pre_umem_root
+                || leaf.umem_chain.roots[1] != leaf.post_umem_root
+            {
+                return Err(DagPcdError::BusLinkMismatch("UmemTwistCo roots mismatch leaf shard roots"));
+            }
+            let pre_umem = compress_giga_umem_root(leaf.pre_umem_root);
+            let post_umem = compress_giga_umem_root(leaf.post_umem_root);
+            let want_settled = shard_settled_root(pre_umem, post_umem, &leaf.export_bus_port.commit);
+            let st = &leaf.sem_statement;
+            if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 || st.settled_root != want_settled {
+                return Err(DagPcdError::StatementMismatch("leaf shard statement pins or settled_root mismatch"));
+            }
+            shard_prog.verify_zk(st, profile, &leaf.sem_zk_proof)?;
+            cur_frontier.push((i, i + 1, leaf.export_bus_port.clone()));
+        }
+
+        for level in &tree.merge_levels {
+            let mut pf_iter = level.iter();
+            let mut next_frontier = Vec::with_capacity(cur_frontier.len().div_ceil(2));
+            for pair in cur_frontier.chunks(2) {
+                if pair.len() == 2 {
+                    let mpf = pf_iter
+                        .next()
+                        .ok_or(DagPcdError::BusLinkMismatch("missing merge proof at tree level"))?;
+                    if mpf.budget != expected_budget
+                        || mpf.start_idx != pair[0].0
+                        || pair[0].1 != pair[1].0
+                        || mpf.end_idx != pair[1].1
+                    {
+                        return Err(DagPcdError::StatementMismatch("merge node interval or budget mismatch"));
+                    }
+                    if mpf.left_bus_port != pair[0].2
+                        || mpf.right_bus_port != pair[1].2
+                        || mpf.export_bus_port.direction != BusPortDir::Export
+                        || mpf.export_bus_port.schema != SCHEMA_GIGA_RAM_BUS
+                    {
+                        return Err(DagPcdError::BusLinkMismatch("merge node DRGLINK/BUS/v1 edge mismatch"));
+                    }
+                    let want_settled = merge_settled_root(
+                        mpf.start_idx as u64,
+                        mpf.end_idx as u64,
+                        &mpf.left_bus_port.commit,
+                        &mpf.right_bus_port.commit,
+                        &mpf.export_bus_port.commit,
+                    );
+                    let st = &mpf.sem_statement;
+                    if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 || st.settled_root != want_settled {
+                        return Err(DagPcdError::StatementMismatch("merge node settled_root mismatch"));
+                    }
+                    merge_prog.verify_zk(st, profile, &mpf.sem_zk_proof)?;
+                    next_frontier.push((mpf.start_idx, mpf.end_idx, mpf.export_bus_port.clone()));
+                } else {
+                    next_frontier.push(pair[0].clone());
+                }
+            }
+            if pf_iter.next().is_some() {
+                return Err(DagPcdError::BusLinkMismatch("extraneous merge proof at tree level"));
+            }
+            cur_frontier = next_frontier;
+        }
+
+        if cur_frontier.len() != 1
+            || cur_frontier[0].0 != 0
+            || cur_frontier[0].1 != tree.leaves.len()
+            || cur_frontier[0].2 != tree.root_bus_port
+        {
+            return Err(DagPcdError::BusLinkMismatch("tree root frontier mismatch"));
+        }
+        let (want_pre_d, want_post_d) = sparse_dict_digests(&tree.root_slots);
+        if tree.root_pre_dict_digest != want_pre_d || tree.root_post_dict_digest != want_post_d {
+            return Err(DagPcdError::StatementMismatch("root sparse dictionary digest mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Weld a verified [`GigacircuitTreeProof`] (both its leaf `SemVmZkProof`s AND their companion
+    /// `UmemTwistCo` `Twist` turn proofs!) across a depth-2 recursive tree of
+    /// [`ClosedFixedPointRecursiveProver::prove_step_zk`] (`fixed_point_semvm_verifier.sembook`
+    /// self-verifying two depth-1 `ClosedFixedPointProof`s!), collapsing the entire multi-shard
+    /// mutable-RAM execution down to **ONE constant-arity `Qrom148` [`ClosedFixedPointProof`]**!
+    pub fn fold_leaves_into_closed_fixed_point_zk<'a>(
+        tree: &'a GigacircuitTreeProof,
+        caller_entropy: [u8; 32],
+    ) -> Result<(ClosedFixedPointProof, Vec<Box<dyn PublicMatrixOracle + 'a>>), DagPcdError> {
+        Self::verify_ram_tree_zk(tree, tree.budget)?;
+        let leaf_prog = embedded_gigacircuit_shard_program()?;
+        let mid = tree.leaves.len() / 2;
+        if mid == 0 {
+            let l0 = &tree.leaves[0];
+            let c0 = FixedPointChildInput::Leaf {
+                program: leaf_prog,
+                statement: &l0.sem_statement,
+                zk_proof: &l0.sem_zk_proof,
+                pre_state: l0.pre_dict_digest,
+                post_state: l0.post_dict_digest,
+                vp_settled_root: None,
+                twist_turn: Some(ChildTwistTurnInput {
+                    log_k: l0.log_k,
+                    log_t: l0.log_t,
+                    turn_idx: 0,
+                    turn_proof: &l0.umem_chain.turns[0],
+                }),
+            };
+            let (fp, _, oracles) = ClosedFixedPointRecursiveProver::prove_step_zk(
+                leaf_prog,
+                tree.budget,
+                false,
+                &[c0],
+                &[],
+                caller_entropy,
+            )?;
+            return Ok((fp, oracles));
+        }
+
+        let mk_leaf_inputs = |slice: &'a [GigacircuitLeafShardProof]| -> Vec<FixedPointChildInput<'a>> {
+            slice
+                .iter()
+                .map(|l| FixedPointChildInput::Leaf {
+                    program: leaf_prog,
+                    statement: &l.sem_statement,
+                    zk_proof: &l.sem_zk_proof,
+                    pre_state: l.pre_dict_digest,
+                    post_state: l.post_dict_digest,
+                    vp_settled_root: None,
+                    twist_turn: Some(ChildTwistTurnInput {
+                        log_k: l.log_k,
+                        log_t: l.log_t,
+                        turn_idx: 0,
+                        turn_proof: &l.umem_chain.turns[0],
+                    }),
+                })
+                .collect()
+        };
+
+        // Depth-1 left & right fixed-point proofs (verifying leaf `SemVmZkProof`s + `Twist` turns in-circuit!):
+        let left_inputs = mk_leaf_inputs(&tree.leaves[..mid]);
+        let right_inputs = mk_leaf_inputs(&tree.leaves[mid..]);
+        let ent_l = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-left/v1", 1, caller_entropy)?;
+        let ent_r = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-right/v1", 2, caller_entropy)?;
+        let (fp_left, _, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
+            leaf_prog,
+            tree.budget,
+            false,
+            &left_inputs,
+            &[],
+            ent_l,
+        )?;
+        let (fp_right, _, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
+            leaf_prog,
+            tree.budget,
+            false,
+            &right_inputs,
+            &[],
+            ent_r,
+        )?;
+
+        // Depth-2 CLOSED FIXED-POINT SELF-RECURSION: `fixed_point_semvm_verifier.sembook` verifies
+        // TWO `Qrom148` `SemVmZkProof`s of ITSELF (`is_recursive == 1`) in-circuit!
+        let rec_inputs = [
+            FixedPointChildInput::Recursive {
+                child_fixed_point: &fp_left,
+                vp_settled_root: None,
+            },
+            FixedPointChildInput::Recursive {
+                child_fixed_point: &fp_right,
+                vp_settled_root: None,
+            },
+        ];
+        let ent_root = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-root/v1", 3, caller_entropy)?;
+        let (fp_root, _, oracles) = ClosedFixedPointRecursiveProver::prove_step_zk(
+            leaf_prog,
+            tree.budget,
+            false,
+            &rec_inputs,
+            &[],
+            ent_root,
+        )?;
+        Ok((fp_root, oracles))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixed_point_recursion::fixed_point_semvm_verifier_program;
+
+    #[test]
+    fn gigacircuit_sparse_ram_qrom148_tree_cancellation_and_depth2_fixed_point_self_recursion() {
+        let a0: u64 = 0x0000_1000_0000_0040;
+        let a1: u64 = 0x0000_7FFF_8000_0108;
+        let a2: u64 = 0x1234_5678_9ABC_DEF0;
+        let a3: u64 = 0xDEAD_BEEF_CAFE_0008;
+
+        let mut init_ram = BTreeMap::new();
+        init_ram.insert(a0, 100);
+        init_ram.insert(a1, 200);
+
+        // 16 RMW operations partitioned across 4 parallel shards (4 ops/shard, 0 global timestamp sort):
+        let ops = vec![
+            // Shard 0: mutates a0 (100 -> 125 -> 150) and a1 (200 -> 250)
+            SparseRamOp::Read { addr: a0, val: 100 },
+            SparseRamOp::Write { addr: a0, val: 125 },
+            SparseRamOp::Write { addr: a0, val: 150 },
+            SparseRamOp::Write { addr: a1, val: 250 },
+            // Shard 1: reads a0=150 from Shard 0, writes a0=999, initializes & reads a2=777
+            SparseRamOp::Read { addr: a0, val: 150 },
+            SparseRamOp::Write { addr: a0, val: 999 },
+            SparseRamOp::Write { addr: a2, val: 777 },
+            SparseRamOp::Read { addr: a2, val: 777 },
+            // Shard 2: reads a1=250 from Shard 0 (untouched by Shard 1!), writes a1=500, mutates a2 (777 -> 888)
+            SparseRamOp::Read { addr: a1, val: 250 },
+            SparseRamOp::Write { addr: a1, val: 500 },
+            SparseRamOp::Read { addr: a2, val: 777 },
+            SparseRamOp::Write { addr: a2, val: 888 },
+            // Shard 3: reads latest (a0=999, a1=500, a2=888), writes sum 2387 to a3, updates a0
+            SparseRamOp::Read { addr: a0, val: 999 },
+            SparseRamOp::Read { addr: a1, val: 500 },
+            SparseRamOp::Read { addr: a2, val: 888 },
+            SparseRamOp::Write { addr: a3, val: 999 + 500 + 888 },
+        ];
+
+        let (specs, final_ram) =
+            GigacircuitSparseRamSharder::partition_ram_trace(&init_ram, &ops, 4).expect("partition");
+        assert_eq!(specs.len(), 4);
+        assert_eq!(final_ram[&a0], 999);
+        assert_eq!(final_ram[&a1], 500);
+        assert_eq!(final_ram[&a2], 888);
+        assert_eq!(final_ram[&a3], 2387);
+
+        // 1. Prove & verify 4-shard mutable-RAM binary `DagPcd` tree in hiding `Qrom148` ZK!
+        let budget = DagPcdSecurityBudget::ZERO_LOSS_128_1M;
+        let tree = GigacircuitSparseRamSharder::prove_ram_tree_zk(&specs, budget, [0x42; 32])
+            .expect("prove 4-shard Qrom148 Gigacircuit sparse-RAM tree");
+        assert_eq!(tree.leaves.len(), 4);
+        assert_eq!(tree.merge_levels.len(), 2);
+        // Root boundary dictionary contains ONLY the 4 distinct touched addresses (< 16 total ops!):
+        assert_eq!(tree.root_slots.len(), 4);
+        assert_eq!(
+            tree.root_slots,
+            vec![
+                SparseBoundarySlot { addr: a0, pre_val: 100, post_val: 999 },
+                SparseBoundarySlot { addr: a1, pre_val: 200, post_val: 500 },
+                SparseBoundarySlot { addr: a2, pre_val: 0, post_val: 888 },
+                SparseBoundarySlot { addr: a3, pre_val: 0, post_val: 2387 },
+            ]
+        );
+        GigacircuitSparseRamSharder::verify_ram_tree_zk(&tree, budget)
+            .expect("verify 4-shard Qrom148 Gigacircuit sparse-RAM tree");
+
+        // 2. Depth-2 Closed Fixed-Point Self-Recursion (`fixed_point_semvm_verifier` verifying two
+        //    `Qrom148` proofs of ITSELF, which in turn verified all 4 leaf `SemVmZkProof`s + `Twist` turns!):
+        let (fp_root, oracles) =
+            GigacircuitSparseRamSharder::fold_leaves_into_closed_fixed_point_zk(&tree, [0x77; 32])
+                .expect("depth-2 closed fixed-point Qrom148 proof");
+        let oracle_refs: Vec<&dyn PublicMatrixOracle> = oracles.iter().map(|b| b.as_ref()).collect();
+        let leaf_prog = embedded_gigacircuit_shard_program().unwrap();
+
+        // Confirm `fixed_point_semvm_verifier` itself exercised all multi-coprocessor families
+        // (`RaggedSimdWordAnd`, `SimdBinExtMul`, `PointerLink`, `AdjacentLink`, `KeccakInPlace`,
+        // `CompanionWordAnd`, `AlignedLink`, `Wiring`, `Channel`)!
+        assert!(fp_root.zk_proof.regions.inner().num_regions() >= 10);
+        assert!(!fp_root.zk_proof.fields.is_empty());
+        assert!(fp_root.zk_proof.arena_link.is_some());
+        assert!(fp_root.zk_proof.adjacent.is_some());
+        assert!(fp_root.zk_proof.perm.is_some());
+        assert!(!fp_root.zk_proof.companions.is_empty());
+        assert!(fp_root.zk_proof.aligned.is_some());
+        assert_eq!(fp_root.zk_proof.channels.len(), 1);
+
+        ClosedFixedPointRecursiveProver::verify_fixed_point_zk(
+            &fp_root,
+            leaf_prog.book_digest(),
+            budget,
+            fp_root.pre_state,
+            fp_root.post_state,
+            &oracle_refs,
+        )
+        .expect("constant-arity depth-2 Qrom148 fixed-point proof verifies");
+
+        // Negative checks on `ClosedFixedPointProof`:
+        let mut tampered_fp = fp_root.clone();
+        tampered_fp.post_state[0] ^= 1;
+        assert!(
+            ClosedFixedPointRecursiveProver::verify_fixed_point_zk(
+                &tampered_fp,
+                leaf_prog.book_digest(),
+                budget,
+                fp_root.pre_state,
+                tampered_fp.post_state,
+                &oracle_refs,
+            )
+            .is_err(),
+            "tampered post_state must fail settled_root check"
+        );
+        let low_budget = DagPcdSecurityBudget::new(128, 0);
+        assert!(
+            ClosedFixedPointRecursiveProver::verify_fixed_point_zk(
+                &fp_root,
+                leaf_prog.book_digest(),
+                low_budget,
+                fp_root.pre_state,
+                fp_root.post_state,
+                &oracle_refs,
+            )
+            .is_err(),
+            "budget mismatch must fail closed"
+        );
+
+        // 3. Negative Tooth A: Stale cross-shard read (`Shard 1` reads stale `a0 = 100` after `Shard 0` wrote `a0 = 150`)!
+        let stale_right = vec![SparseBoundarySlot { addr: a0, pre_val: 100, post_val: 999 }];
+        assert!(
+            merge_sparse_boundaries(&specs[0].slots, &stale_right).is_err(),
+            "stale cross-shard read must fail merge_sparse_boundaries"
+        );
+        // Also verify in-circuit `gigacircuit_sparse_ram_merge.sembook` deterministically TRAPS (`SemOutcome::Trap`)
+        // when fed a `BothLR` (`prov = 3`) row with `midL = 150 != midR = 100`!
+        let merge_prog = embedded_gigacircuit_merge_program().unwrap();
+        let mut bad_merge_arena = vec![0u64; 128];
+        bad_merge_arena[0..8].copy_from_slice(&[0, 1, 1, 2, 1, 46, 36, 42]);
+        // Row at cell 46 (word 92): `[addr=a0, prov=3 (BothLR), preV=100, midL=150, midR=100, postV=999]`
+        bad_merge_arena[92..98].copy_from_slice(&[a0, 3, 100, 150, 100, 999]);
+        let bad_merge_exec = merge_prog.execute(0, 0, 0, 1 << 20, [0; 4], bad_merge_arena).unwrap();
+        assert_eq!(
+            bad_merge_exec.statement.outcome,
+            SemOutcome::Trap,
+            "gigacircuit_sparse_ram_merge.sembook must trap in-circuit on stale read midL != midR"
+        );
+
+        // 4. Negative Tooth B: Duplicate address within shard boundary dictionary traps both Rust & in-circuit!
+        let dup_spec = GigacircuitShardSpec {
+            shard_index: 0,
+            slots: vec![
+                SparseBoundarySlot { addr: a0, pre_val: 100, post_val: 125 },
+                SparseBoundarySlot { addr: a0, pre_val: 125, post_val: 150 },
+            ],
+            ops: vec![
+                SparseRamOp::Write { addr: a0, val: 125 },
+                SparseRamOp::Write { addr: a0, val: 150 },
+            ],
+        };
+        assert!(
+            GigacircuitSparseRamSharder::prove_leaf_shard_zk(&dup_spec, budget, [0x11; 32]).is_err(),
+            "duplicate within-shard boundary address must be rejected"
+        );
+        let mut bad_shard_arena = vec![0u64; 128];
+        // Header: `sIdx=0, nDict=2, pDict=30, nOps=1, pOps=26, pChal=22, pAcc=25`
+        bad_shard_arena[0..7].copy_from_slice(&[0, 2, 30, 1, 26, 22, 25]);
+        // Op at cell 26 (word 52): `slot=0, isF=1` and cell 34 (word 68): `slot=1, isF=1`
+        bad_shard_arena[52..60].copy_from_slice(&[1, 0, a0, 125, 100, 1, 1, 0]);
+        bad_shard_arena[68..76].copy_from_slice(&[1, 1, a0, 150, 125, 1, 1, 0]);
+        // Duplicate `a0` at `pDict = 30` (words 60..68):
+        bad_shard_arena[60..68].copy_from_slice(&[a0, 100, 125, 26, a0, 125, 150, 34]);
+        let bad_shard_exec = leaf_prog.execute(0, 0, 0, 1 << 20, [0; 4], bad_shard_arena).unwrap();
+        assert_eq!(
+            bad_shard_exec.statement.outcome,
+            SemOutcome::Trap,
+            "gigacircuit_sparse_ram_shard.sembook must trap in-circuit on duplicate within-shard address"
+        );
+
+        // 5. Negative Tooth C: `fixed_point_semvm_verifier.sembook` traps in-circuit on degraded
+        //    `Qrom148` budget header (`target=128, headroom=20` with `reqProf=1 (Standard128)` downgrade)!
+        let fp_prog = fixed_point_semvm_verifier_program().unwrap();
+        let mut bad_fp_arena = vec![0u64; 128];
+        // `targetBits=128, headroomBits=20 => reqQrom=148 > 128`, but `reqProf=1, reqTag=1` (downgrade!):
+        bad_fp_arena[0..16].copy_from_slice(&[128, 20, 1, 1, 1, 30, 64, 40, 1, 50, 1, 55, 0, 0, 1, 58]);
+        // Minimal valid 1-block duplex reset with `FORMAT_WORD` so Region 1 succeeds and Region 0/3 catches downgrade:
+        bad_fp_arena[60..64].copy_from_slice(&[1, 1, 0, 0]);
+        bad_fp_arena[64] = dsig_binfield::transcript::FORMAT_WORD;
+        let bad_fp_exec = fp_prog.execute(0, 0, 0, 1 << 20, [0; 4], bad_fp_arena).unwrap();
+        assert_eq!(
+            bad_fp_exec.statement.outcome,
+            SemOutcome::Trap,
+            "fixed_point_semvm_verifier.sembook must trap in-circuit on Qrom148 profile downgrade"
+        );
+    }
+}

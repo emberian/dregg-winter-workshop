@@ -24,7 +24,7 @@
 //! without the verifier of this proof learning the regions: whoever holds the opening
 //! `(salt, pre_region, post_region)` recomputes it.
 
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::{digest50_to_words, words_to_digest50};
 use dsig_field::rng::XofRng;
 use dsig_slab::blinded_port::{TURBOSHAKE12_COMMIT_WORDS, turboshake12_commit_trace};
@@ -54,7 +54,7 @@ pub const UMEM_BIND_TAG: &[u8] = b"PZK.UMEM.BIND/v1";
 const CONTEXT_TAG: &[u8] = b"panzk-zkvm/prefix-spine/v1";
 /// The default proof parameters of a `PrivLeg` frame.
 pub const PRIV_SPINE_PROFILE: BinZkProfile = BinZkProfile::Standard128;
-pub const PRIV_SPINE_PCS_MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
+pub const PRIV_SPINE_PCS_MODE: ZkPcsMode = ZkPcsMode::Uniform;
 
 // Word layout of `prefixSpineSlabCircuit` (Lean `leafW`, `saltW`, `sC`, `bC`, `lvBase`, `lvlW`,
 // `sdB` and the per-side offsets).

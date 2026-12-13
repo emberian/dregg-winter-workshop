@@ -1,0 +1,131 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Batched GF(2^64) Mobius/zeta transform + layout utility passes for BinPcs / PrefixBinPcs:
+//   Mode 0: In-place LDS block Mobius (bits 0..min(m, 11)) over `num_rows` rows of `2^m` u64 words.
+//   Mode 1: In-place global column Mobius for `k` (`1..=4`) bits starting at `b0` (`b0 >= 11`).
+//   Mode 2: Pack queried PrefixBinPcs Stage-0 fibers from row-major `data[r * n_leaves + q]` into
+//           contiguous `out_buf[qi * num_rows + r]` (`aux[qi] = q`).
+//   Mode 3: Interleave 5 GF(2^64) limb codewords `data[l * n + i]` -> BinExt `out_buf[i * 5 + l]`.
+//   Mode 4: Deinterleave BinExt `data[i * 5 + l]` -> 5 GF(2^64) limb rows `out_buf[l * n + i]`.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Data { uint64_t data[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Aux { uint64_t aux[]; };
+layout(std430, set = 0, binding = 2) buffer Out { uint64_t out_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint num_rows; // or `n` for Modes 3/4
+    uint m;        // log2(row_len) for Modes 0/1; n_leaves for Mode 2
+    uint b0;       // start bit for Mode 1; num_q for Mode 2
+    uint k_bits;   // bits per pass (1..=4) for Mode 1
+    uint pad5;
+    uint pad6;
+    uint pad7;
+} pc;
+
+shared uint64_t sh[2048];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        uint blk_bits = min(pc.m, 11u);
+        uint blk_len = 1u << blk_bits;
+        uint blocks_per_row = 1u << (pc.m - blk_bits);
+        uint total_blocks = pc.num_rows * blocks_per_row;
+        for (uint blk = gl_WorkGroupID.x; blk < total_blocks; blk += gl_NumWorkGroups.x) {
+            uint base = blk << blk_bits;
+            for (uint i = tid; i < blk_len; i += 256u) {
+                sh[i] = data[base + i];
+            }
+            barrier();
+            uint pairs = blk_len >> 1u;
+            for (uint half_sz = 1u; half_sz < blk_len; half_sz <<= 1u) {
+                uint half_mask = half_sz - 1u;
+                for (uint p = tid; p < pairs; p += 256u) {
+                    uint lo = ((p & ~half_mask) << 1u) | (p & half_mask);
+                    sh[lo | half_sz] ^= sh[lo];
+                }
+                barrier();
+            }
+            for (uint i = tid; i < blk_len; i += 256u) {
+                data[base + i] = sh[i];
+            }
+            barrier();
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint k = pc.k_bits;
+        uint cnt = 1u << k;
+        uint b0 = pc.b0;
+        uint low_mask = (1u << b0) - 1u;
+        uint g_bits = pc.m - k;
+        uint g_mask = (1u << g_bits) - 1u;
+        uint total_groups = pc.num_rows << g_bits;
+        uint stride = gl_NumWorkGroups.x * 256u;
+        for (uint gid = gl_GlobalInvocationID.x; gid < total_groups; gid += stride) {
+            uint row = gid >> g_bits;
+            uint g = gid & g_mask;
+            uint lo = g & low_mask;
+            uint hi = g >> b0;
+            uint base = (row << pc.m) + (hi << (b0 + k)) + lo;
+            uint64_t v[16];
+            for (uint t = 0u; t < cnt; ++t) {
+                v[t] = data[base + (t << b0)];
+            }
+            for (uint h = 1u; h < cnt; h <<= 1u) {
+                for (uint t = 0u; t < cnt; ++t) {
+                    if ((t & h) != 0u) {
+                        v[t] ^= v[t ^ h];
+                    }
+                }
+            }
+            for (uint t = 0u; t < cnt; ++t) {
+                data[base + (t << b0)] = v[t];
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint num_q = pc.b0;
+        uint l_rows = pc.num_rows;
+        uint n_leaves = pc.m;
+        uint total = num_q * l_rows;
+        uint stride = gl_NumWorkGroups.x * 256u;
+        for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride) {
+            uint qi = idx / l_rows;
+            uint r = idx - qi * l_rows;
+            uint q = uint(aux[qi]);
+            out_buf[idx] = data[r * n_leaves + q];
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        uint n = pc.num_rows;
+        uint stride = gl_NumWorkGroups.x * 256u;
+        for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+            [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+                out_buf[i * 5u + l] = data[l * n + i];
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        uint n = pc.num_rows;
+        uint stride = gl_NumWorkGroups.x * 256u;
+        for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+            [[unroll]] for (uint l = 0u; l < 5u; ++l) {
+                out_buf[l * n + i] = data[i * 5u + l];
+            }
+        }
+    }
+}

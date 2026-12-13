@@ -7,10 +7,12 @@
 //! * **Zero-knowledge composed proof ([`zk_passkey::ZkPasskeySystem`]):** the binary half
 //!   ([`binary_half::BinaryHalf`]: the lowered glue, SHA-256 compressions and the
 //!   reachability-pruned `clientDataJSON` DFA for any valid origin and
-//!   `1 <= prefix_len < cdj_len <= 512`) is proved on the `GF(2^64)` `ZkSlab` spine and linked to
-//!   native `Circle-P256` ECDSA by a 3-repetition `GF(2^128)` Frigo–shelat MAC over only the 768
-//!   interface bits `(qx, qy, e)`, under fresh one-time-padded MAC masks. This is the crate's one
-//!   proof engine; [`zk_passkey::STANDARD128_PROOF_BUDGET_BYTES`] is its proof-size budget.
+//!   `1 <= prefix_len < cdj_len <= 512`) is proved on the `GF(2^64)` `ZkSlab` spine via
+//!   `run_hidden` + `ZkPcsMode::Uniform` (single coset `BinPcs` opening, zero `b = 1` blinding
+//!   rows) and linked to native `Circle-P256` ECDSA by a 3-repetition `GF(2^128)` Frigo–shelat MAC
+//!   over only the 768 interface bits `(qx, qy, e)`, under fresh one-time-padded MAC masks. This is
+//!   the crate's one proof engine; [`zk_passkey::STANDARD128_PROOF_BUDGET_BYTES`] is its
+//!   proof-size budget.
 #![deny(warnings)]
 pub mod schedule;
 pub mod json;

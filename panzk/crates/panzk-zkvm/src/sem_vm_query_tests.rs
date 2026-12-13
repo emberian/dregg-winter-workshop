@@ -235,18 +235,23 @@ fn kat_of(
 
 /// The `sem_vm` proof of `recursive_tree` depth `depth`, and the `BinPcs` opening inside it under
 /// `encoding` with its aligned 25-word `DuplexState` (`SemVmProgram::binpcs_opening_input_with_encoding`).
-fn tree_opening(depth: usize, encoding: OpeningEncoding) -> (BinPcsParams, Kat, BinTranscript) {
+fn tree_opening(depth: usize, encoding: OpeningEncoding) -> (dsig_binfield::pcs::BoundStatement, Kat, BinTranscript) {
     let (prog, e) = tree_run(depth);
     let proof = prog.prove_binpcs_with_encoding(&e, BinTarget::Classical128, encoding, [0x5a; 32]).unwrap();
-    let (p, claims, state) = prog.binpcs_opening_input_with_encoding(&e.statement, BinTarget::Classical128, encoding, &proof).unwrap();
+    let (bound, claims, state) = prog.binpcs_opening_bound_with_encoding(&e.statement, BinTarget::Classical128, encoding, &proof).unwrap();
     let t = BinTranscript::from_aligned_state(state);
-    let k = kat_of(Vec::new(), &p, &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some(state));
-    let bound = dsig_binfield::pcs::BoundStatement::new(&p, &proof.opening.commitment);
+    let k = kat_of(Vec::new(), bound.params(), &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some(state));
     dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
-    (p, k, t)
+    (bound, k, t)
 }
 
 fn tree_run(depth: usize) -> (SemVmProgram, SemExecution) {
+    tree_run_with_pre(depth, [1, 2, 3, 4])
+}
+
+/// [`tree_run`] with the statement's `pre_root` set to `pre`: the same trace shape (so the same
+/// vp book applies to its opening) under a different statement and so a different opening.
+fn tree_run_with_pre(depth: usize, pre: [u64; 4]) -> (SemVmProgram, SemExecution) {
     fn cons(a: &mut Vec<u64>, x: u64, y: u64) -> u64 {
         let p = (a.len() / 2) as u64;
         a.extend([x, y]);
@@ -264,7 +269,7 @@ fn tree_run(depth: usize) -> (SemVmProgram, SemExecution) {
     let prog = SemVmProgram::embedded_recursive_tree().unwrap();
     let mut arena = Vec::new();
     let root = tree(&mut arena, depth, 0x1234_5678_9ABC_DEF0);
-    let e = prog.execute(0, root, 0, 1 << 40, [1, 2, 3, 4], arena).unwrap();
+    let e = prog.execute(0, root, 0, 1 << 40, pre, arena).unwrap();
     (prog, e)
 }
 
@@ -289,8 +294,7 @@ fn tree_opening_moved(depth: usize, encoding: OpeningEncoding) -> Kat {
     t.absorb_header(b"moved", &[1, 2, 3, 4, 5]);
     let claims = sv.opening_claims(&opening, &mut t).unwrap();
     assert!(t.is_aligned());
-    let bound = dsig_binfield::pcs::BoundStatement::new(sv.params(), &opening.commitment);
-    dsig_binfield::pcs::verify_bound(&bound, &opening.commitment, &claims, &opening.pcs, &mut t.clone()).unwrap();
+    dsig_binfield::pcs::verify_bound(sv.bound_statement(), &opening.commitment, &claims, &opening.pcs, &mut t.clone()).unwrap();
     kat_of(Vec::new(), sv.params(), &opening.commitment.root, &claims, &opening.pcs, Some(*t.state()))
 }
 
@@ -299,7 +303,8 @@ fn tree_opening_moved(depth: usize, encoding: OpeningEncoding) -> Kat {
 fn tree_opening_probe() {
     let d: usize = std::env::var("TREE_DEPTH").map(|x| x.parse().unwrap()).unwrap_or(13);
     for enc in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
-        let (p, k, _) = tree_opening(d, enc);
+        let (bound, k, _) = tree_opening(d, enc);
+        let p = bound.params();
         println!("tree {d} ({enc:?}): bit_vars {} folds {:?} claims {} proof {} B",
             p.bit_vars, p.fold_schedule, k.claims.len(), k.proof.len());
     }
@@ -401,11 +406,16 @@ fn bound_claims_cell(qp: &QpPlan) -> usize {
     bound_root_cell(qp) + 3
 }
 
-/// `SemVmQueryPhase.stmtDigest`: TurboSHAKE256 (domain `0x2E`, 32 bytes) of the aligned 25-word
-/// starting state (for `.bound` openings), the 48-byte (6-word) root with no zero padding, and
-/// each claim's `(z, v)` bytes.
+/// `SemVmQueryPhase.stmtDigest`: TurboSHAKE256 (domain `0x2E`, 32 bytes) of the 32-byte
+/// `paramsDigest` (`0x2D` hash of `k.desc`), the aligned 25-word starting state (for `.bound`
+/// openings), the 48-byte (6-word) root with no zero padding, and each claim's `(z, v)` bytes.
 fn stmt_digest(k: &Kat) -> [u64; 4] {
-    let mut m: Vec<u8> = k.bound_state.map_or(Vec::new(), |st| st.iter().flat_map(|w| w.to_le_bytes()).collect());
+    let mut pd = [0u8; 32];
+    dsig_field::keccak::turboshake256(&k.desc, DOMAIN_BINPCS_PARAMS, &mut pd);
+    let mut m: Vec<u8> = pd.to_vec();
+    if let Some(st) = k.bound_state {
+        m.extend(st.iter().flat_map(|w| w.to_le_bytes()));
+    }
     m.extend_from_slice(&k.root);
     for (z, v) in &k.claims {
         m.extend_from_slice(z);
@@ -848,19 +858,19 @@ fn reference(sh: &Shape) -> Kat {
     }
 }
 
-fn t13_merged() -> &'static (Kat, BinTranscript) {
-    static T13: std::sync::OnceLock<(Kat, BinTranscript)> = std::sync::OnceLock::new();
+fn t13_merged() -> &'static (Kat, BinTranscript, dsig_binfield::pcs::BoundStatement) {
+    static T13: std::sync::OnceLock<(Kat, BinTranscript, dsig_binfield::pcs::BoundStatement)> = std::sync::OnceLock::new();
     T13.get_or_init(|| {
-        let (_, k, t) = tree_opening(13, OpeningEncoding::Merged);
-        (k, t)
+        let (bound, k, t) = tree_opening(13, OpeningEncoding::Merged);
+        (k, t, bound)
     })
 }
 
-fn t13_canopy() -> &'static (Kat, BinTranscript) {
-    static T13C: std::sync::OnceLock<(Kat, BinTranscript)> = std::sync::OnceLock::new();
+fn t13_canopy() -> &'static (Kat, BinTranscript, dsig_binfield::pcs::BoundStatement) {
+    static T13C: std::sync::OnceLock<(Kat, BinTranscript, dsig_binfield::pcs::BoundStatement)> = std::sync::OnceLock::new();
     T13C.get_or_init(|| {
-        let (_, k, t) = tree_opening(13, OpeningEncoding::CanopyPaths);
-        (k, t)
+        let (bound, k, t) = tree_opening(13, OpeningEncoding::CanopyPaths);
+        (k, t, bound)
     })
 }
 
@@ -1229,10 +1239,284 @@ fn query_phase_measure() {
         let tv = t1.elapsed().as_secs_f64() * 1e3;
         let ops_v = delta(b);
         let pb = proof.to_bytes();
-        println!("proof {} B (opening {} B)", pb.len(), proof.opening.to_bytes().len());
+        println!("proof {} B (opening {} B, adjacent {} B, perm {} B)",
+            pb.len(),
+            proof.opening.to_bytes().len(),
+            proof.inner.adjacent.as_ref().map_or(0, |a| a.to_bytes().len()),
+            proof.inner.perm.as_ref().map_or(0, |p| p.to_bytes().len()),
+        );
         println!("prove ops: {ops_p}");
         println!("verify ops: {ops_v}");
         println!("prove_ms {tp:.1} verify_ms {tv:.2}");
+    }
+}
+
+/// Measure real `sem_vm` verifier `opcount` before/after carried public-matrix claims & folding on
+/// `vp_c13, vp_c17, vp_c22, vp_c27` (`VP_SHAPES`, default `c22`): compares eager verification vs
+/// deferred verification (`RaggedSimdWordAndCo::verify_deferred`, `KeccakInPlaceCo::verify_deferred`,
+/// `SlabVerifier::finish_deferred`) + `fold_public_matrix_claims` + `decide_public_matrix_claim`.
+#[test]
+#[ignore]
+fn query_phase_carried_measure() {
+    use dsig_field::opcount::snapshot;
+    use dsig_slab::carried_public::{
+        CarriedMatrixAccumulator, ClaimBatchTilingOracle, KeccakIotaOracle, KeccakThetaRhoPiOracle,
+        PublicMatrixOracle, WordSystemConstOracle, WordSystemWiringOracle,
+        prove_fold_public_matrix_claims,
+    };
+
+    let names = std::env::var("VP_SHAPES").unwrap_or_else(|_| "c22".into());
+    for sh in names.split(',').map(shape) {
+        let (r, _, _) = honest(sh);
+        let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
+        let proof = r.prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
+        let trace_shape = &proof.trace_shape;
+        let layout = r.prog.build_plain_layout(trace_shape).unwrap();
+        let pcs_params = BinPcsParams::for_target(layout.committed_vars(), BinTarget::Classical128).unwrap();
+        let stmt_bytes = r.prog.statement_bytes(&e.statement, trace_shape);
+
+        let entry = load_entry_system(r.prog.root_mode, false);
+        let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys).unwrap();
+        let regions_co = r.prog.build_ragged_regions_co(&layout, trace_shape).unwrap();
+        let field_cos = r.prog.field_cos(&layout, trace_shape).unwrap();
+        let arena_link = r.prog.build_link(LinkKind::Arena, &layout, &entry, trace_shape).unwrap();
+        let hash_link = r.prog.build_link(LinkKind::Hash, &layout, &entry, trace_shape).unwrap();
+        let exec_co = r.prog.exec_link(&layout, &entry, trace_shape).unwrap();
+        let wide_cos = r.prog.wide_exec_links(&layout, &entry, trace_shape).unwrap();
+        let adjacent_co = r.prog.adjacent_co(&layout, trace_shape).unwrap();
+        let perm_co = r.prog.perm_co(&layout, trace_shape).unwrap();
+        let wiring_co = r.prog.build_plain_wiring(&layout, &entry, &e.statement, trace_shape).unwrap();
+
+        // --- Pass 1: Eager verification with per-phase opcount ---
+        let mut t = BinTranscript::new(PROTOCOL_BINPCS);
+        let b_total = snapshot();
+        let mut sv = SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params.clone(), &stmt_bytes, &mut t).unwrap();
+        sv.run(&entry_co, &proof.inner.entry, &mut t).unwrap();
+        let mut reg_advice_opt = None;
+        let mut reg_eager = 0u64;
+        sv.run_custom(&mut t, |l, tr| {
+            let (_, adv) = regions_co.collect_deferred_advice(l, &proof.inner.regions, &mut tr.clone()).unwrap();
+            reg_advice_opt = Some(adv);
+            let b_reg_only = snapshot();
+            let res = regions_co.verify(l, &proof.inner.regions, tr);
+            reg_eager = snapshot()[0] - b_reg_only[0];
+            res
+        })
+        .unwrap();
+        let reg_advice = reg_advice_opt.unwrap();
+        for (co, p) in field_cos.iter().zip(&proof.inner.fields) {
+            sv.run(co, p, &mut t).unwrap();
+        }
+        if let (Some(co), Some(p)) = (&arena_link, &proof.inner.arena_link) {
+            sv.run(co, p, &mut t).unwrap();
+        }
+        if let (Some(co), Some(p)) = (&hash_link, &proof.inner.hash_link) {
+            sv.run(co, p, &mut t).unwrap();
+        }
+        sv.run(&exec_co, &proof.inner.exec_link, &mut t).unwrap();
+        for (co, p) in wide_cos.iter().zip(&proof.inner.wide_exec_links) {
+            sv.run(co, p, &mut t).unwrap();
+        }
+        let b_adj = snapshot();
+        if let (Some(co), Some(p)) = (&adjacent_co, &proof.inner.adjacent) {
+            sv.run(co, p, &mut t).unwrap();
+        }
+        let a_adj = snapshot();
+        let mut perm_adv_opt = None;
+        let mut perm_eager_muls = 0u64;
+        let mut perm_eager_p12 = 0u64;
+        if let (Some(co), Some(p)) = (&perm_co, &proof.inner.perm) {
+            sv.run_custom(&mut t, |l, tr| {
+                let (_, adv) = co.collect_deferred_advice(l, p, &mut tr.clone()).unwrap();
+                perm_adv_opt = Some(adv);
+                let bp = snapshot();
+                let res = co.verify(l, p, tr);
+                let ap = snapshot();
+                perm_eager_muls = ap[0] - bp[0];
+                perm_eager_p12 = ap[5] - bp[5];
+                res
+            })
+            .unwrap();
+        }
+        sv.run(&wiring_co, &proof.inner.wiring, &mut t).unwrap();
+        let tiling_advice = sv.collect_tiling_advice(&proof.opening, &mut t.clone()).unwrap();
+        let b_cb = snapshot();
+        let eager_open_claims = sv.opening_claims(&proof.opening, &mut t).unwrap();
+        let a_cb = snapshot();
+        dsig_binfield::pcs::verify_bound(sv.bound_statement(), &proof.opening.commitment, &eager_open_claims, &proof.opening.pcs, &mut t).unwrap();
+        let a_total = snapshot();
+        // Clean total eager run (verify_binpcs includes coprocessor construction; eager_prebuilt matches deferred setup).
+        let b_clean = snapshot();
+        r.prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();
+        let a_clean = snapshot();
+        let mut te = BinTranscript::new(PROTOCOL_BINPCS);
+        let b_eager_pre = snapshot();
+        let mut sve = SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params.clone(), &stmt_bytes, &mut te).unwrap();
+        sve.run(&entry_co, &proof.inner.entry, &mut te).unwrap();
+        sve.run(&regions_co, &proof.inner.regions, &mut te).unwrap();
+        for (co, p) in field_cos.iter().zip(&proof.inner.fields) {
+            sve.run(co, p, &mut te).unwrap();
+        }
+        if let (Some(co), Some(p)) = (&arena_link, &proof.inner.arena_link) {
+            sve.run(co, p, &mut te).unwrap();
+        }
+        if let (Some(co), Some(p)) = (&hash_link, &proof.inner.hash_link) {
+            sve.run(co, p, &mut te).unwrap();
+        }
+        sve.run(&exec_co, &proof.inner.exec_link, &mut te).unwrap();
+        for (co, p) in wide_cos.iter().zip(&proof.inner.wide_exec_links) {
+            sve.run(co, p, &mut te).unwrap();
+        }
+        if let (Some(co), Some(p)) = (&adjacent_co, &proof.inner.adjacent) {
+            sve.run(co, p, &mut te).unwrap();
+        }
+        if let (Some(co), Some(p)) = (&perm_co, &proof.inner.perm) {
+            sve.run(co, p, &mut te).unwrap();
+        }
+        sve.run(&wiring_co, &proof.inner.wiring, &mut te).unwrap();
+        let eager_pre_claims = sve.opening_claims(&proof.opening, &mut te).unwrap();
+        dsig_binfield::pcs::verify_bound(sve.bound_statement(), &proof.opening.commitment, &eager_pre_claims, &proof.opening.pcs, &mut te).unwrap();
+        let a_eager_pre = snapshot();
+        let _ = (b_total, a_total);
+
+        // Precompute fixed public-matrix IDs (program constants, computed once on load).
+        let region_ids = regions_co.matrix_ids();
+        let tiling_oracle = ClaimBatchTilingOracle::new(&layout);
+        let tiling_id = tiling_oracle.matrix_id();
+
+        // --- Pass 2: Deferred verification (carried public-matrix claims) ---
+        let mut acc = CarriedMatrixAccumulator::new();
+        let mut td = BinTranscript::new(PROTOCOL_BINPCS);
+        let b_def_total = snapshot();
+        let mut svd = SlabVerifier::new_with_params(layout.clone(), &proof.opening.commitment, pcs_params.clone(), &stmt_bytes, &mut td).unwrap();
+        svd.run(&entry_co, &proof.inner.entry, &mut td).unwrap();
+        let b_reg_def = snapshot();
+        svd.run_custom(&mut td, |l, tr| regions_co.verify_deferred(l, &proof.inner.regions, &region_ids, &reg_advice, &mut acc, tr))
+            .unwrap();
+        let reg_def = snapshot()[0] - b_reg_def[0];
+        for (co, p) in field_cos.iter().zip(&proof.inner.fields) {
+            svd.run(co, p, &mut td).unwrap();
+        }
+        if let (Some(co), Some(p)) = (&arena_link, &proof.inner.arena_link) {
+            svd.run(co, p, &mut td).unwrap();
+        }
+        if let (Some(co), Some(p)) = (&hash_link, &proof.inner.hash_link) {
+            svd.run(co, p, &mut td).unwrap();
+        }
+        svd.run(&exec_co, &proof.inner.exec_link, &mut td).unwrap();
+        for (co, p) in wide_cos.iter().zip(&proof.inner.wide_exec_links) {
+            svd.run(co, p, &mut td).unwrap();
+        }
+        if let (Some(co), Some(p)) = (&adjacent_co, &proof.inner.adjacent) {
+            svd.run(co, p, &mut td).unwrap();
+        }
+        let b_perm_def = snapshot();
+        if let (Some(co), Some(p)) = (&perm_co, &proof.inner.perm) {
+            let adv = perm_adv_opt.as_ref().unwrap();
+            svd.run_custom(&mut td, |l, tr| co.verify_deferred(l, p, adv, &mut acc, tr)).unwrap();
+        }
+        let perm_def = snapshot()[0] - b_perm_def[0];
+        svd.run(&wiring_co, &proof.inner.wiring, &mut td).unwrap();
+        let b_cb_def = snapshot();
+        let def_open_claims = svd.opening_claims_deferred(tiling_id, &proof.opening, &tiling_advice, &mut acc, &mut td).unwrap();
+        let cb_def = snapshot()[0] - b_cb_def[0];
+        assert_eq!(def_open_claims, eager_open_claims);
+        dsig_binfield::pcs::verify_bound(svd.bound_statement(), &proof.opening.commitment, &def_open_claims, &proof.opening.pcs, &mut td).unwrap();
+        let a_def_total = snapshot();
+
+        // --- Pass 3: Fold all carried claims per matrix_id -> 1 root claim each, and decide! ---
+        let acc_len = acc.len();
+        let mut pending = acc.into_grouped_by_matrix();
+        let keccak_lin_oracle = KeccakThetaRhoPiOracle::new();
+        let keccak_iota_oracle = KeccakIotaOracle::new();
+        let reg_wiring_oracles: Vec<WordSystemWiringOracle<'_>> =
+            regions_co.regions.iter().map(|rg| WordSystemWiringOracle::new(rg.system)).collect();
+        let reg_const_oracles: Vec<WordSystemConstOracle<'_>> =
+            regions_co.regions.iter().map(|rg| WordSystemConstOracle::new(rg.system)).collect();
+
+        let mut fold_verify_muls = 0u64;
+        let mut fold_verify_p12 = 0u64;
+        let mut fold_tiling_muls = 0u64;
+        let mut fold_keccak_muls = 0u64;
+        let mut fold_region_muls = 0u64;
+        let mut folded_roots = 0usize;
+        let pending_ids: Vec<_> = pending.matrix_ids().copied().collect();
+        for mid in &pending_ids {
+            let (oracle, bucket): (&dyn PublicMatrixOracle, u8) = if *mid == tiling_id {
+                (&tiling_oracle, 0)
+            } else if *mid == keccak_lin_oracle.matrix_id() {
+                (&keccak_lin_oracle, 1)
+            } else if *mid == keccak_iota_oracle.matrix_id() {
+                (&keccak_iota_oracle, 1)
+            } else if let Some(o) = reg_wiring_oracles.iter().find(|o| o.matrix_id() == *mid) {
+                (o, 2)
+            } else if let Some(o) = reg_const_oracles.iter().find(|o| o.matrix_id() == *mid) {
+                (o, 2)
+            } else {
+                panic!("unknown matrix_id");
+            };
+            let (fpf, _) =
+                prove_fold_public_matrix_claims(oracle, pending.claims_for(mid), &mut BinTranscript::new(b"fold")).unwrap();
+            let bf = snapshot();
+            pending.fold(mid, &fpf, &mut BinTranscript::new(b"fold")).unwrap();
+            let af = snapshot();
+            let dm = af[0] - bf[0];
+            fold_verify_muls += dm;
+            fold_verify_p12 += af[5] - bf[5];
+            match bucket {
+                0 => fold_tiling_muls += dm,
+                1 => fold_keccak_muls += dm,
+                _ => fold_region_muls += dm,
+            }
+            pending.decide(oracle).expect("root decider accepts real vp claim");
+            folded_roots += 1;
+        }
+
+        let pb = proof.to_bytes();
+        println!("=== CARRIED-MEASURE vp {} ===", sh.name);
+        println!(
+            "proof {} B (opening {} B, adjacent {} B, perm {} B)",
+            pb.len(),
+            proof.opening.to_bytes().len(),
+            proof.inner.adjacent.as_ref().map_or(0, |a| a.to_bytes().len()),
+            proof.inner.perm.as_ref().map_or(0, |p| p.to_bytes().len()),
+        );
+        println!(
+            "EAGER (verify_binpcs): extmul={} p12={}",
+            a_clean[0] - b_clean[0],
+            a_clean[5] - b_clean[5],
+        );
+        println!(
+            "EAGER (pre-built cos): extmul={} p12={} (adjacent: extmul={} p12={}, perm: extmul={} p12={}, regions: {}, claim_batch: {})",
+            a_eager_pre[0] - b_eager_pre[0],
+            a_eager_pre[5] - b_eager_pre[5],
+            a_adj[0] - b_adj[0],
+            a_adj[5] - b_adj[5],
+            perm_eager_muls,
+            perm_eager_p12,
+            reg_eager,
+            a_cb[0] - b_cb[0],
+        );
+        println!(
+            "DEFERRED (pre-built):  extmul={} p12={} (regions: {}, perm_def: {}, claim_batch_def: {})",
+            a_def_total[0] - b_def_total[0],
+            a_def_total[5] - b_def_total[5],
+            reg_def,
+            perm_def,
+            cb_def,
+        );
+        println!(
+            "FOLD ({} claims -> {} roots): fold_verify extmul={} (tiling={}, keccak={}, regions={}) p12={} | DEFERRED+FOLD total extmul={} p12={}",
+            acc_len,
+            folded_roots,
+            fold_verify_muls,
+            fold_tiling_muls,
+            fold_keccak_muls,
+            fold_region_muls,
+            fold_verify_p12,
+            (a_def_total[0] - b_def_total[0]) + fold_verify_muls,
+            (a_def_total[5] - b_def_total[5]) + fold_verify_p12,
+        );
     }
 }
 
@@ -1324,13 +1608,11 @@ fn verifier_program_at_the_2_27_row() {
 
 #[test]
 fn verifier_program_on_the_opening_of_a_sem_vm_proof() {
-    let t = &t13_merged().1;
+    let (_, t, bound) = t13_merged();
     accept_and_refuse(&T13, |k, pf| {
-        let p = params_of(&T13);
         let root: BinDigest = k.root.clone().try_into().unwrap();
         let comm = dsig_binfield::BinCommitment { root };
-        let bound = dsig_binfield::pcs::BoundStatement::new(&p, &comm);
-        dsig_binfield::pcs::verify_bound(&bound, &comm, &claims_of(k), pf, &mut t.clone()).is_ok()
+        dsig_binfield::pcs::verify_bound(bound, &comm, &claims_of(k), pf, &mut t.clone()).is_ok()
     });
     let (r, _, _) = honest(&T13);
     let mut adv = r.adv.clone();
@@ -1430,13 +1712,11 @@ fn canopy_paths_multi_stage_accepts_and_refuses_tampers() {
 /// the same book.
 #[test]
 fn verifier_program_canopy_on_the_opening_of_a_sem_vm_proof() {
-    let t = &t13_canopy().1;
+    let (_, t, bound) = t13_canopy();
     accept_and_refuse(&T13_CANOPY, |k, pf| {
-        let p = params_of(&T13_CANOPY);
         let root: BinDigest = k.root.clone().try_into().unwrap();
         let comm = dsig_binfield::BinCommitment { root };
-        let bound = dsig_binfield::pcs::BoundStatement::new(&p, &comm);
-        dsig_binfield::pcs::verify_bound(&bound, &comm, &claims_of(k), pf, &mut t.clone()).is_ok()
+        dsig_binfield::pcs::verify_bound(bound, &comm, &claims_of(k), pf, &mut t.clone()).is_ok()
     });
     // Mutating the starting sponge traps.
     let (r, _, _) = honest(&T13_CANOPY);
@@ -1456,4 +1736,173 @@ fn verifier_program_canopy_on_the_opening_of_a_sem_vm_proof() {
     assert_eq!(em.statement.outcome, SemOutcome::Ok);
     assert_eq!(em.statement.settled_root, stmt_digest(&moved));
     assert_eq!(em.activation_counts, canopy_expected_activations(&rm.plan, &rm.qp, &params_of(&T13_CANOPY), pf_m.lane_evals.len()));
+}
+
+/// **Composition verifier (`SemVmProgram::verify_recursive_opening_step`)**: the child's native
+/// prefix, the `vp_t13` book's proof that the child's in-proof opening verifies, and the link
+/// `settled_root == stmtDigest(state, root, claims)` are checked in one call, and the carried
+/// public-matrix obligations are bound into the parent transcript and handed to the parent
+/// accumulator. Refuses: one flipped `settled_root` bit; an honest vp proof composed with
+/// another valid child proof of the same shape; and a tampered carried claim fails its fold.
+#[test]
+fn recursive_opening_step_composes_prefix_vp_proof_and_statement_link() {
+    use dsig_field::rng::SplitMix64;
+    use dsig_slab::carried_public::{
+        CarriedMatrixAccumulator, DenseMatrixOracle, PublicMatrixClaim, PublicMatrixOracle, prove_fold_public_matrix_claims,
+    };
+
+    let target = BinTarget::Classical128;
+    let (child, e) = tree_run(13);
+    let child_proof = child.prove_binpcs_with_encoding(&e, target, OpeningEncoding::Merged, [0x5a; 32]).unwrap();
+    let (r, _, _) = honest(&T13);
+    let ve = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
+    assert_eq!(ve.statement.outcome, SemOutcome::Ok);
+    let vp_mode = SemOpeningMode::BinPcs(target);
+    let vp_proof = r.prog.prove(&ve, vp_mode, [0x77; 32]).unwrap();
+    let step = RecursiveOpeningStep {
+        child_stmt: &e.statement,
+        child_target: target,
+        child_encoding: OpeningEncoding::Merged,
+        child_proof: &child_proof,
+        vp_book: &r.prog,
+        vp_stmt: &ve.statement,
+        vp_mode,
+        vp_proof: &vp_proof,
+    };
+
+    // Two real obligations on a fixed public matrix, carried from the child's level.
+    let mut rng = SplitMix64::new(0xC0FFEE);
+    let mut ext = || BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    let oracle = DenseMatrixOracle::new(b"recursive-step-test", (0..1 << 4).map(|_| ext()).collect());
+    let mid = oracle.matrix_id();
+    let claims: Vec<PublicMatrixClaim> = (0..2)
+        .map(|_| {
+            let point: Vec<BinExt> = (0..4).map(|_| ext()).collect();
+            let claimed_val = oracle.eval(&point);
+            PublicMatrixClaim { matrix_id: mid, kind: oracle.kind(), point, claimed_val }
+        })
+        .collect();
+    let carried = |cs: &[PublicMatrixClaim]| {
+        let mut a = CarriedMatrixAccumulator::new();
+        a.extend(cs.iter().cloned());
+        a
+    };
+
+    // Honest step: accepted, digest is the model's stmtDigest, obligations fold and decide.
+    let mut parent_acc = CarriedMatrixAccumulator::new();
+    let mut parent_t = BinTranscript::new(b"parent");
+    let d = child.verify_recursive_opening_step(&step, carried(&claims), &mut parent_acc, &mut parent_t).unwrap();
+    assert_eq!(d, ve.statement.settled_root);
+    assert_eq!(d, stmt_digest(&reference(&T13)), "production digest is the Lean stmtDigest");
+    assert_eq!(parent_acc.len(), 2, "the obligations travel to the parent");
+    let mut pending = parent_acc.into_claims();
+    let (fpf, _) = prove_fold_public_matrix_claims(&oracle, pending.claims_for(&mid), &mut parent_t.clone()).unwrap();
+    pending.fold(&mid, &fpf, &mut parent_t.clone()).unwrap();
+    pending.decide(&oracle).unwrap();
+
+    // Hiding `ZkPcsMode::Uniform` ZK proving & recursive verification of `vpBook` (`AlignedLinkCo`
+    // + companion `KeccakInPlaceCo` via `run_hidden`) under BOTH `Everyday80` AND `Standard128`!
+    for (profile, seed_b) in [
+        (BinZkProfile::Everyday80, 0x78u8),
+        (BinZkProfile::Standard128, 0x79u8),
+    ] {
+        let zk_mode = SemOpeningMode::Zk(profile);
+        let vp_zk_proof = r.prog.prove(&ve, zk_mode, [seed_b; 32]).unwrap();
+        r.prog.verify(&ve.statement, zk_mode, &vp_zk_proof).unwrap();
+        let mut acc_zk_ok = CarriedMatrixAccumulator::new();
+        let mut t_zk_ok = BinTranscript::new(b"parent-zk");
+        let d_zk = child
+            .verify_recursive_opening_step(
+                &RecursiveOpeningStep {
+                    vp_mode: zk_mode,
+                    vp_proof: &vp_zk_proof,
+                    ..step
+                },
+                carried(&claims),
+                &mut acc_zk_ok,
+                &mut t_zk_ok,
+            )
+            .unwrap();
+        assert_eq!(d_zk, d, "hiding {profile:?} vpBook settles the exact parameter-pinned digest");
+        assert_eq!(acc_zk_ok.len(), 2);
+        acc_zk_ok.discard_on_error();
+    }
+
+    let zk_mode = SemOpeningMode::Zk(BinZkProfile::Everyday80);
+    let mut acc_zk = CarriedMatrixAccumulator::new();
+    // A transparent proof handed in under the hiding mode is refused by the backend match.
+    assert!(child
+        .verify_recursive_opening_step(
+            &RecursiveOpeningStep { vp_mode: zk_mode, ..step },
+            CarriedMatrixAccumulator::new(),
+            &mut acc_zk,
+            &mut BinTranscript::new(b"parent"),
+        )
+        .is_err());
+
+    // Parameter-pinning tooth: an honest `vpBook` compiled for mismatched `BinPcsParams`
+    // (`T13_CANOPY`, same 27-bit Classical128 tree_run(13) program but `CanopyPaths` encoding)
+    // settles a disjoint `paramsDigest`-pinned `settled_root` and is cryptographically rejected!
+    let (r_can, _, _) = honest(&T13_CANOPY);
+    let ve_can = exec(&r_can.prog, lay_out(r_can.tx_arena.clone(), &r_can.qp, &r_can.adv));
+    assert_eq!(ve_can.statement.outcome, SemOutcome::Ok);
+    let vp_can_proof = r_can.prog.prove(&ve_can, vp_mode, [0x7A; 32]).unwrap();
+    let mut acc_param = CarriedMatrixAccumulator::new();
+    let err_param = child
+        .verify_recursive_opening_step(
+            &RecursiveOpeningStep {
+                vp_book: &r_can.prog,
+                vp_stmt: &ve_can.statement,
+                vp_proof: &vp_can_proof,
+                ..step
+            },
+            carried(&claims),
+            &mut acc_param,
+            &mut BinTranscript::new(b"parent"),
+        )
+        .expect_err("mismatched BinPcsParams vpBook must be rejected by params_digest pin");
+    assert!(matches!(err_param, SemVmError::InvalidStatement(_)), "{err_param:?}");
+    assert!(acc_param.is_empty());
+
+    // 1. One flipped settled_root bit: refused, nothing carried, parent transcript untouched.
+    let mut bad = ve.statement.clone();
+    bad.settled_root[2] ^= 1 << 9;
+    let mut acc1 = CarriedMatrixAccumulator::new();
+    let mut t1 = BinTranscript::new(b"parent");
+    let err = child
+        .verify_recursive_opening_step(&RecursiveOpeningStep { vp_stmt: &bad, ..step }, carried(&claims), &mut acc1, &mut t1)
+        .expect_err("flipped settled_root");
+    assert!(matches!(err, SemVmError::InvalidStatement(_)), "{err:?}");
+    assert!(acc1.is_empty());
+    assert_eq!(t1.challenge_ext(), BinTranscript::new(b"parent").challenge_ext(), "parent transcript untouched");
+
+    // 2. Each proof valid on its own, composed across different openings: refused by the link.
+    let (child2, e2) = tree_run_with_pre(13, [9, 8, 7, 6]);
+    let child2_proof = child2.prove_binpcs_with_encoding(&e2, target, OpeningEncoding::Merged, [0x5a; 32]).unwrap();
+    child2.verify_binpcs(&e2.statement, target, &child2_proof).unwrap();
+    r.prog.verify(&ve.statement, vp_mode, &vp_proof).unwrap();
+    let mut acc2 = CarriedMatrixAccumulator::new();
+    let err = child2
+        .verify_recursive_opening_step(
+            &RecursiveOpeningStep { child_stmt: &e2.statement, child_proof: &child2_proof, ..step },
+            carried(&claims),
+            &mut acc2,
+            &mut BinTranscript::new(b"parent"),
+        )
+        .expect_err("vp proof of another opening");
+    assert!(matches!(err, SemVmError::InvalidStatement(_)), "{err:?}");
+    assert!(acc2.is_empty());
+
+    // 3. One carried claim tampered by one bit: the step binds it (other parent state) and the
+    // fold over the parent transcript refuses it.
+    let mut forged = claims.clone();
+    forged[1].claimed_val.0[0].0 ^= 1;
+    let mut acc3 = CarriedMatrixAccumulator::new();
+    let mut t3 = BinTranscript::new(b"parent");
+    child.verify_recursive_opening_step(&step, carried(&forged), &mut acc3, &mut t3).unwrap();
+    assert_ne!(t3.clone().challenge_ext(), parent_t.clone().challenge_ext(), "the carried claims are in the parent transcript");
+    let mut pending3 = acc3.into_claims();
+    let (fpf3, _) = prove_fold_public_matrix_claims(&oracle, pending3.claims_for(&mid), &mut t3.clone()).unwrap();
+    assert!(pending3.fold(&mid, &fpf3, &mut t3.clone()).is_err(), "tampered carried claim fails its fold");
+    pending3.discard_on_error();
 }

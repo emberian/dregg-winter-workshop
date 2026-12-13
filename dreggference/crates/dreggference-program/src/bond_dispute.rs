@@ -12,8 +12,8 @@
 //! read or written: the receipt binds the worker's `OperatorBond` owner key directly.
 
 use dreggference_wire::col_dispute::dispute58::{
-    off as d58_off, op as d58_op, Dispute58Status, CHALLENGER_BOND_LAMPORTS, DISPUTE58_MAGIC,
-    DISPUTE58_STATE_LEN, MAX_STREAM_ROWS,
+    decode_packed_m_rows, off as d58_off, op as d58_op, Dispute58Status, CHALLENGER_BOND_LAMPORTS,
+    DISPUTE58_MAGIC, DISPUTE58_STATE_LEN, MAX_STREAM_ROWS,
 };
 use dreggference_wire::col_dispute::{COL_DISPUTE_MAX_N, TILE};
 use dreggference_wire::protocol::{
@@ -282,8 +282,11 @@ pub(crate) fn admit_receipt(
     if args.client_pubkey == [0u8; 32] || args.client_pubkey == bond.operator {
         return Err(err(DreggError::Unauthorized));
     }
-    if args.m_rows == 0
-        || (args.m_rows as usize) > MAX_STREAM_ROWS
+    let Ok((active_rows, _bsgs_shift)) = decode_packed_m_rows(args.m_rows) else {
+        return Err(err(DreggError::StreamDisputeInvalid));
+    };
+    if active_rows == 0
+        || (active_rows as usize) > MAX_STREAM_ROWS
         || args.query_root == [0u8; 32]
         || args.y_root == [0u8; 32]
         || args.b_star_root == [0u8; 32]

@@ -9,7 +9,6 @@ pub(crate) trait Bits: Copy + Default {
     fn mask(self, mask: u64) -> Self;
     fn shl(self, n: u32) -> Self;
     fn shr(self, n: u32) -> Self;
-    #[cfg(test)]
     fn rol(self, n: u32) -> Self;
 }
 impl Bits for u64 {
@@ -28,7 +27,6 @@ impl Bits for u64 {
     fn shr(self, n: u32) -> Self {
         self >> n
     }
-    #[cfg(test)]
     fn rol(self, n: u32) -> Self {
         self.rotate_left(n)
     }
@@ -52,7 +50,6 @@ impl<W: Bits> Bits for Shares<W> {
     fn shr(self, n: u32) -> Self {
         Self(self.0.map(|w| w.shr(n)))
     }
-    #[cfg(test)]
     fn rol(self, n: u32) -> Self {
         Self(self.0.map(|w| w.rol(n)))
     }
@@ -245,8 +242,7 @@ pub(crate) fn share_word(x: u64, rng: &mut XofRng) -> Shares<u64> {
     Shares([a, b, x ^ a ^ b])
 }
 
-/// Domain-separated fixed word encoding, one rate block, 400 output bits.
-#[cfg(test)]
+/// Domain-separated fixed word encoding, one rate block (`TurboSHAKE256`, `DOMAIN_LEAF = 0x1A`), 400 output bits.
 pub(crate) fn seal<C: Circuit>(c: &mut C, words: &[C::W]) -> [C::W; 7] {
     use dsig_field::keccak::{PI_SRC, RC, RHO};
     assert!(words.len() < 17);

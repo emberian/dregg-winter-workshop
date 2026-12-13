@@ -467,6 +467,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-calltree"
+version = "0.1.0"
+dependencies = [
+ "dsig-agg",
+ "dsig-field",
+ "dsig-piop",
+]
+
+[[package]]
 name = "dsig-catena"
 version = "0.1.0"
 dependencies = [
@@ -596,11 +605,11 @@ name = "dsig-satkat"
 version = "0.1.0"
 dependencies = [
  "dsig-agg",
+ "dsig-calltree",
  "dsig-certs",
  "dsig-field",
  "dsig-piop",
  "dsig-realcrypto",
- "dsig-zkstripe",
 ]
 
 [[package]]
@@ -641,15 +650,6 @@ version = "0.1.0"
 dependencies = [
  "dsig-field",
  "dsig-vulkan",
-]
-
-[[package]]
-name = "dsig-zkstripe"
-version = "0.1.0"
-dependencies = [
- "dsig-agg",
- "dsig-field",
- "dsig-piop",
 ]
 
 [[package]]

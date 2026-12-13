@@ -20,9 +20,11 @@
 //! - [`distributed`]: one custodian of a 3-host deployment over the authenticated TCP mesh.
 
 pub mod algebraic;
+pub mod algebraic_mpc;
 pub mod argmax;
 pub mod attn_rns;
 pub mod backend;
+pub mod co_stapled_mpc;
 pub mod config;
 pub mod distributed;
 pub mod fast_lm_head;
@@ -35,6 +37,7 @@ pub mod model_full;
 pub mod model_rns;
 pub mod mtp;
 pub mod provision;
+pub mod trunk;
 
 pub use algebraic::{
     apply_norm_mode, decode_ptq1_0_matrix, decode_q4_0_matrix, encode_ptq1_0_matrix, f32_to_f16,
@@ -45,10 +48,28 @@ pub use algebraic::{
     AttnKvState, CrossLangParityReport, EmbeddingStorage, GoldenParityBundle,
     PowerRetentionChunkState, StockGdnState,
 };
+pub use algebraic_mpc::{
+    build_synthetic_bonsai_2b_algebraic3_24l, run_algebraic3_2seat_mpc,
+    run_algebraic3_2seat_mpc_with_fixed_seed_for_testing, run_algebraic3_3pc_rss,
+    run_algebraic3_3pc_rss_with_fixed_seed_for_testing, run_algebraic3_mtp_3pc_rss,
+    run_algebraic3_mtp_3pc_rss_with_fixed_seed_for_testing, wan_round_projections, Algebraic2SeatError, AlgebraicMpcMetrics,
+    AlgebraicMpcOutput, AlgebraicTamper, CompiledAlgebraicModel, WanProjectionRow, ALG_FRAC,
+    BPMAX_U_FRAC,
+};
 pub use backend::{
     ClearProjectionBackend, DropletFleetBackend, DropletFleetExecutor, LocalClearMatmul, LocalShareMatmul,
     OverrideProjection, ProjectionBackend, ShareFountainBackend, ShareFountainExecutor, ShareFountainRegime,
     StreamReinsPIReBackend, StreamReinsPIReExecutor, M31, M61,
+};
+pub use co_stapled_mpc::{
+    compute_encrypted_output_commitment, compute_model_weights_digest,
+    decrypt_verified_client_output, derive_stapled_crs_seed, run_algebraic3_2seat_co_stapled,
+    run_algebraic3_2seat_co_stapled_audited, run_algebraic3_3pc_co_stapled,
+    run_algebraic3_3pc_co_stapled_audited, verify_confidential_stapled_receipt,
+    ClientEncryptedInferencePayload, ClientStapledSecret, ClientVerifiedInferenceOutput,
+    CoStapledBundle, CoStapledError, CoStapledFault, CoStapledTelemetry, CoStapledVerifyError,
+    CoStapledWitnessMode, ConfidentialStapledReceipt, CustodianClientPadView,
+    CO_STAPLED_MAX_RECEIPT_BYTES, CO_STAPLED_NUM_CLAIMS,
 };
 pub use config::{
     AlgebraicProfile, BonsaiConfig, FfnMode, LayerKind, MixerMode, MtpConfig, NormMode, NormPolicy,
@@ -63,6 +84,7 @@ pub use layer_rns::{
 pub use model_rns::{step, step_with_backend, step_with_hidden_and_backend, AttnMixer, AttnRns, HeadR, LayerR, ModelR, ModelState};
 pub use mtp::{run_mtp_clear, run_mtp_r, run_mtp_with_backend, MtpLayer, MtpLayerR};
 pub use provision::Correlations;
+pub use trunk::{BonsaiTrunk, TrunkCache};
 
 /// Pre-flush chunk snapshot captured lazily inside [`ChunkBufSpecTrace`] strictly when a
 /// speculative step crosses an oblivious `W`-step chunk flush boundary.
@@ -393,7 +415,6 @@ mod tests {
     use crate::layer::{IntProj, Plan, RsqrtSite, FCW, FDW, FGW, FN, FNW, FQ, FX};
     use crate::layer_rns::{gdn_mixer_chunkbuf_r, gdn_mixer_r};
     use crate::model::{PackedTernary, TernaryProj};
-    use dark_3pc_core::mpc::ring::linear::Codes;
     use dark_3pc_core::mpc::ring::{Arith, Aw, ZmExt2};
     use dark_3pc_core::mpc::{fp_from_i128, Party};
     use dark_3pc_core::net::{Mesh, Stream};
@@ -464,10 +485,7 @@ mod tests {
     }
 
     fn synth_proj_r(cfg: &BonsaiConfig, seed: u64, rows: usize, cols: usize, scale: f32) -> ProjR {
-        let p = synth_packed(seed, rows, cols, scale);
-        let adj = cfg.hadamard_scale_adjust();
-        let q = p.scales.iter().map(|&s| (s as f64 * adj * (1u64 << FQ) as f64).round() as i128).collect();
-        ProjR { n: rows, k: cols, codes: Codes::Packed(p.words), q, signs: p.signs }
+        ProjR::from_packed_cfg(synth_packed(seed, rows, cols, scale), cfg)
     }
 
     fn synth_gdn_plan_and_planr(cfg: &BonsaiConfig, layer: usize) -> (Plan, PlanR) {
@@ -1689,5 +1707,200 @@ mod tests {
             "gdn_v_grouped=true vs false must produce distinct ssm_out outputs: cos={}",
             cos_f64(&attn_g, &attn_t)
         );
+    }
+
+    fn synth_gdn_clear_layer(cfg: &BonsaiConfig, seed: u64) -> model::Layer0<PackedTernary> {
+        let (d, inter, nv, hd, val_dim, qkv_dim, conv_k) = (
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.linear_num_value_heads,
+            cfg.linear_head_dim,
+            cfg.val_dim(),
+            cfg.qkv_dim(),
+            cfg.linear_conv_kernel_dim,
+        );
+        let mut st = Stream::new(&[seed as u8 + 11; 32], "synth/clear_gdn", seed);
+        let mut next_f = |scale: f32| -> f32 { ((st.below(1001) as f32) / 500.0 - 1.0) * scale };
+        let gate = synth_packed(seed + 4, inter, d, 0.03);
+        let mut up = synth_packed(seed + 5, inter, d, 0.03);
+        up.signs = gate.signs.clone();
+        model::Layer0 {
+            ln_in: vec![1.0; d],
+            ln_post: vec![1.0; d],
+            qkv: synth_packed(seed + 1, qkv_dim, d, 0.03),
+            z: synth_packed(seed + 2, val_dim, d, 0.03),
+            a: model::Dense { w: (0..nv * d).map(|_| next_f(0.05)).collect(), rows: nv, cols: d },
+            b: model::Dense { w: (0..nv * d).map(|_| next_f(0.05)).collect(), rows: nv, cols: d },
+            conv: (0..qkv_dim * conv_k).map(|j| if j % conv_k == conv_k - 1 { 0.5 } else { next_f(0.1) }).collect(),
+            a_log: (0..nv).map(|h| -1.0 + 0.1 * h as f32).collect(),
+            dt_bias: vec![-0.25; nv],
+            norm_w: vec![1.0; hd],
+            out: synth_packed(seed + 3, d, val_dim, 0.03),
+            gate,
+            up,
+            down: synth_packed(seed + 6, d, inter, 0.03),
+            gdn_v_grouped: cfg.gdn_v_grouped,
+        }
+    }
+
+    fn synth_attn_clear_block(cfg: &BonsaiConfig, seed: u64) -> (model::AttnRef<PackedTernary>, model::Mlp<PackedTernary>) {
+        let (d, inter, ahd) = (cfg.hidden_size, cfg.intermediate_size, cfg.head_dim);
+        let attn = model::AttnRef {
+            ln_in: vec![1.0; d],
+            q: synth_packed(seed + 1, cfg.attn_q_rows(), d, 0.03),
+            k: synth_packed(seed + 2, cfg.attn_kv_dim(), d, 0.03),
+            v: synth_packed(seed + 3, cfg.attn_kv_dim(), d, 0.03),
+            o: synth_packed(seed + 4, d, cfg.attn_o_dim(), 0.03),
+            q_norm: vec![1.0; ahd],
+            k_norm: vec![1.0; ahd],
+        };
+        let gate = synth_packed(seed + 5, inter, d, 0.03);
+        let mut up = synth_packed(seed + 6, inter, d, 0.03);
+        up.signs = gate.signs.clone();
+        let mlp = model::Mlp {
+            ln_post: vec![1.0; d],
+            gate,
+            up,
+            down: synth_packed(seed + 7, d, inter, 0.03),
+        };
+        (attn, mlp)
+    }
+
+    /// Proves unified [`BonsaiTrunk`] delivers:
+    /// 1. Bit-exact layer-0 parity with [`model::reference_forward_cfg`];
+    /// 2. Bit-exact chunked [`TrunkCache`] parity (`[3, 2, 1]`) vs one-pass [`BonsaiTrunk::forward_full`]
+    ///    across all 4 hybrid layers (3 GDN + 1 full GQA) and final logits;
+    /// 3. Full [`ClearProjectionBackend`] coverage across every trunk + MTP + LM-head [`ProjKind`];
+    /// 4. Fused [`fast_lm_head`] quantized argmax/top-K parity with full FP32 `forward_full`;
+    /// 5. Exact 24-layer `2B` (`H_512`) and 64-layer `27B` (`H_1024`) schedule geometry.
+    #[test]
+    fn unified_bonsai_trunk_chunked_bit_exact_backend_seam_mtp_and_fast_lm_head() {
+        struct RecordingClearBackend {
+            inner: LocalClearMatmul,
+            seen: BTreeSet<ProjKind>,
+        }
+        impl ClearProjectionBackend for RecordingClearBackend {
+            fn project_clear(&mut self, desc: ProjDescriptor, proj: &dyn model::DynProj, x: &[f32], t: usize) -> Vec<f32> {
+                self.seen.insert(desc.kind);
+                self.inner.project_clear(desc, proj, x, t)
+            }
+        }
+
+        let cfg = BonsaiConfig::tiny_test();
+        let d = cfg.hidden_size;
+        let mut layers = Vec::with_capacity(cfg.num_layers);
+        for i in 0..cfg.num_layers {
+            if cfg.is_full_attention(i) {
+                let (a, f) = synth_attn_clear_block(&cfg, 200 + i as u64 * 20);
+                layers.push(trunk::Block::Attn(a, f));
+            } else {
+                layers.push(trunk::Block::Gdn(synth_gdn_clear_layer(&cfg, 100 + i as u64 * 20)));
+            }
+        }
+        let mtp_cfg = cfg.mtp.clone().unwrap();
+        let mtp = MtpLayer {
+            cfg: cfg.clone(),
+            mtp_cfg: mtp_cfg.clone(),
+            enorm: vec![1.0; d],
+            hnorm: vec![1.0; d],
+            eh_proj: synth_packed(700, d, 2 * d, 0.03),
+            attn: synth_attn_layer(&cfg, mtp_cfg.layer_index),
+            mlp_ln_post: vec![1.0; d],
+            mlp_gate: synth_packed(701, cfg.intermediate_size, d, 0.03),
+            mlp_up: synth_packed(702, cfg.intermediate_size, d, 0.03),
+            mlp_down: synth_packed(703, d, cfg.intermediate_size, 0.03),
+            shared_head_norm: vec![1.0; d],
+        };
+        let lm_head = synth_packed(900, cfg.vocab_size, d, 0.05);
+        let model = BonsaiTrunk::from_parts(cfg.clone(), layers, vec![1.0; d], lm_head, Some(mtp));
+        assert!(model.packed_bytes() > 0);
+
+        let t = 6usize;
+        let x0: Vec<f32> = (0..t * d)
+            .map(|i| (((i * 2654435761usize) % 997) as f32 / 498.5 - 1.0) * 0.5)
+            .collect();
+
+        // 1. One-pass full forward matches `reference_forward_cfg` bit-for-bit on layer 0!
+        let full = model.forward_full(&x0, t);
+        let trunk::Block::Gdn(ref l0) = model.layers[0] else { panic!("layer 0 must be GDN") };
+        let r0 = model::reference_forward_cfg(&cfg, l0, &x0, t);
+        assert_eq!(full.residuals[0], r0.y, "BonsaiTrunk layer 0 must match reference_forward_cfg bit-for-bit");
+
+        // 2. Chunked execution `[3, 2, 1]` through `TrunkCache` + `RecordingClearBackend` matches one-pass bit-for-bit!
+        let mut cache = TrunkCache::new(&model);
+        let mut rec = RecordingClearBackend { inner: LocalClearMatmul, seen: BTreeSet::new() };
+        let mut chunk_res: Vec<Vec<f32>> = vec![Vec::new(); cfg.num_layers];
+        let mut last_hidden = Vec::new();
+        let mut last_logits = Vec::new();
+        for (s, e) in [(0, 3), (3, 5), (5, 6)] {
+            let logits_from = if e == t { e - s - 1 } else { e - s };
+            let out = model.forward_chunk_with_backend(
+                &mut cache,
+                &x0[s * d..e * d],
+                e - s,
+                logits_from,
+                true,
+                None,
+                &mut rec,
+            );
+            for (acc, y) in chunk_res.iter_mut().zip(out.residuals) {
+                acc.extend(y);
+            }
+            if e == t {
+                last_hidden = out.hidden;
+                last_logits = out.logits;
+            }
+        }
+        assert_eq!(cache.pos, t);
+        for i in 0..cfg.num_layers {
+            assert_eq!(chunk_res[i], full.residuals[i], "layer {i}: chunked BonsaiTrunk diverged from one-pass");
+        }
+        assert_eq!(last_logits, full.logits_last, "chunked logits diverged from one-pass");
+
+        // 3. MTP forward routes `MtpEh` + MLP + `LmHead` through the same `ClearProjectionBackend`!
+        let (mtp_h, mtp_logits) = model
+            .forward_mtp_with_backend(&x0[..d], &last_hidden, 1, &mut rec)
+            .expect("MTP head present");
+        assert_eq!(mtp_h.len(), d);
+        assert_eq!(mtp_logits.len(), cfg.vocab_size);
+        let expected_kinds: BTreeSet<ProjKind> = [
+            ProjKind::GdnQkv,
+            ProjKind::GdnZ,
+            ProjKind::GdnOut,
+            ProjKind::AttnQ,
+            ProjKind::AttnK,
+            ProjKind::AttnV,
+            ProjKind::AttnO,
+            ProjKind::MlpGate,
+            ProjKind::MlpUp,
+            ProjKind::MlpDown,
+            ProjKind::MtpEh,
+            ProjKind::LmHead,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(rec.seen, expected_kinds, "every Bonsai projection kind must flow through ClearProjectionBackend");
+
+        // 4. Fused zero-alloc `fast_lm_head` quantized argmax/top-K parity against exact FP32 logits.
+        let (fp_best, fp_margin) = trunk::argmax_margin(&full.logits_last);
+        let (q_best, q_val) = model.lm_head_argmax_quantized(&last_hidden, 10);
+        let q_topk = model.lm_head_topk_quantized(&last_hidden, 10, 4);
+        assert_eq!(q_topk.len(), 4);
+        assert_eq!(q_topk[0].0, q_best);
+        assert!((q_topk[0].1 - q_val).abs() < 1e-6);
+        if fp_margin > 0.05 {
+            assert_eq!(q_best, fp_best, "10-bit quantized fast_lm_head argmax must match FP32 winner");
+        }
+
+        // 5. Verify 24L 2B (H_512 + blk.24 MTP) and 64L 27B (H_1024 + blk.64 MTP) schedule invariants.
+        for (cfg_full, exp_layers, exp_gdn, exp_attn, exp_mtp_idx) in [
+            (BonsaiConfig::bonsai_2b_with_mtp(), 24usize, 18usize, 6usize, 24usize),
+            (BonsaiConfig::bonsai_27b(), 64usize, 48usize, 16usize, 64usize),
+        ] {
+            assert_eq!(cfg_full.num_layers, exp_layers);
+            assert_eq!(cfg_full.num_gdn_layers(), exp_gdn);
+            assert_eq!(cfg_full.num_full_attention_layers(), exp_attn);
+            assert_eq!(cfg_full.mtp.as_ref().unwrap().layer_index, exp_mtp_idx);
+        }
     }
 }

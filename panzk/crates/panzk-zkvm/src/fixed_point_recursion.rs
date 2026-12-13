@@ -1,0 +1,1181 @@
+//! Closed Fixed-Point In-Circuit `SemVmZkProof` Multi-Coprocessor & `UniformPlan` Verifier
+//! (`PanZk.Zkvm.FixedPointSemVmVerifier` -> `fixed_point_semvm_verifier.sembook`).
+//!
+//! Moves multi-coprocessor word-duplex Fiat–Shamir transcript orchestration, `UniformPlan` shape &
+//! hiding validation (`J == 16`, `2^pad_bits - queries >= 5`, `check_shape(1, queries)`, and
+//! `Qrom148` `[CDHZ25]` headroom), child `SemVmStatement` & `BinPcs` opening statement digest
+//! reconstruction, salted 48-byte `DRGLINK/BUS/v1` `vpBook` port linking, and `CarriedMatrixClaim`
+//! RLC folding **single-source into Lean 4 `SemDsl`** — producing **one** hiding `Qrom148`
+//! [`SemVmZkProof`] whose public statement has constant fixed arity independent of recursion depth.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use dsig_binfield::{BinDigest, BinExt, BinTarget, BinTranscript, BinZkProfile, GF2_64};
+use dsig_field::duplex::{DuplexTap, duplex_tap_cursor, with_duplex_tap};
+use dsig_field::keccak::{DOMAIN_SEM_STATEMENT, turboshake256};
+use dsig_field::rng::XofRng;
+use dsig_slab::Layout;
+use dsig_slab::carried_public::{
+    CarriedMatrixAccumulator, CarriedMatrixError, ClaimBatchTilingOracle, KeccakIotaOracle,
+    KeccakThetaRhoPiOracle, PublicMatrixClaim, PublicMatrixFoldProof, PublicMatrixKind,
+    PublicMatrixOracle, WordSystemConstOracle, WordSystemWiringOracle,
+    fold_public_matrix_claims, prove_fold_public_matrix_claims,
+};
+use dsig_slab::hidden::{Coprocessor, run_coprocessor_verifier};
+use dsig_slab::twist::{UmemTurnProof, params as twist_params, segments as twist_segments, UmemTwistCo};
+use dsig_twist::{Init, TwistParams, UmemBoundaryClaims};
+
+use crate::dag_pcd::{DagPcdError, DagPcdSecurityBudget, FoldedMatrixGroupSummary};
+use crate::sem_vm::{
+    ExtractedChildZkTrace, ExtractedCoprocessorStep, SemChannelPort, SemChannelSpec, SemOutcome,
+    SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof,
+};
+use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
+use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
+
+/// Single-source Lean-emitted `fixed_point_semvm_verifier.sembook`
+/// (`PanZk.Zkvm.FixedPointSemVmVerifier.fixedPointSemVmVerifierBook`).
+pub const FIXED_POINT_SEMVM_VERIFIER_SEMBOOK: &[u8] =
+    include_bytes!("../artifacts/sem_vm/fixed_point_semvm_verifier.sembook");
+
+/// Domain constant `"SEMFPVK1"` matching `PanZk.Zkvm.FixedPointSemVmVerifier.domFpVk`.
+pub const DOM_FP_VK: u64 = 0x314B_5650_464D_4553;
+/// Domain constant `"SEMFPST1"` matching `PanZk.Zkvm.FixedPointSemVmVerifier.domFpSettled`.
+pub const DOM_FP_SETTLED: u64 = 0x3154_5350_464D_4553;
+/// `DRGLINK/BUS/v1` schema `"FPVPBUS1"` linking reconstructed `BinPcs` opening digests to `vpBook`.
+pub const SCHEMA_FP_VP_BUS: u64 = 0x3153_5542_5056_5046;
+
+fn digest48_to_words(d: &BinDigest) -> [u64; 6] {
+    core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap()))
+}
+
+fn ext_to_words(e: BinExt) -> [u64; 5] {
+    e.0.map(|l| l.0)
+}
+
+fn words_to_ext(w: [u64; 5]) -> BinExt {
+    BinExt(w.map(GF2_64))
+}
+
+fn ts256_words(words: &[u64], domain: u8) -> [u64; 4] {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut out = [0u8; 32];
+    turboshake256(&bytes, domain, &mut out);
+    core::array::from_fn(|i| u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().unwrap()))
+}
+
+fn kind_tag_words(kind: &PublicMatrixKind) -> Vec<u64> {
+    match *kind {
+        PublicMatrixKind::ClaimBatchTiling { claim_vars, committed_vars } => {
+            vec![1, claim_vars as u64, committed_vars as u64]
+        }
+        PublicMatrixKind::KeccakThetaRhoPi => vec![2],
+        PublicMatrixKind::KeccakIota => vec![3],
+        PublicMatrixKind::WordSystemWiring { row_vars, word_vars } => {
+            vec![4, row_vars as u64, word_vars as u64]
+        }
+        PublicMatrixKind::WordSystemConst { row_vars } => vec![5, row_vars as u64],
+        PublicMatrixKind::Custom { num_vars } => vec![6, num_vars as u64],
+    }
+}
+
+fn sample_salt4(domain: &[u8], caller_entropy: [u8; 32]) -> Result<[u64; 4], DagPcdError> {
+    let seed = fresh_zk_seed(domain, caller_entropy).map_err(|e| DagPcdError::Entropy(e.to_string()))?;
+    let mut rng = XofRng::from_seed(seed);
+    Ok(core::array::from_fn(|_| rng.next_u64()))
+}
+
+/// Pack `(target_bits, max_log2_cone_nodes, req_profile_id, req_target_tag)` matching `fpEntrySrc`.
+pub fn encode_budget_word(budget: DagPcdSecurityBudget) -> Result<(u64, BinZkProfile, BinTarget), DagPcdError> {
+    let profile = budget.node_zk_profile()?;
+    let target = budget.node_target()?;
+    let bw = (budget.target_bits as u64)
+        | ((budget.max_log2_cone_nodes as u64) << 16)
+        | ((profile.id() as u64) << 32)
+        | ((target.transcript_tag() as u64) << 40);
+    Ok((bw, profile, target))
+}
+
+/// Compute `vkPair` (`4` words) binding `(self_book_digest, leaf_book_digest, budget_word)`.
+pub fn fixed_point_vk_pair(
+    self_book_digest: &BinDigest,
+    leaf_book_digest: &BinDigest,
+    budget_word: u64,
+) -> [u64; 4] {
+    let sb = digest48_to_words(self_book_digest);
+    let lb = digest48_to_words(leaf_book_digest);
+    let sv = ts12([DOM_FP_VK, budget_word, sb[0], sb[1], sb[2], sb[3], sb[4], sb[5]]);
+    let lv = ts12([DOM_FP_VK ^ 1, budget_word, lb[0], lb[1], lb[2], lb[3], lb[4], lb[5]]);
+    ts12([sv[0], sv[1], sv[2], sv[3], lv[0], lv[1], lv[2], lv[3]])
+}
+
+/// Deterministic 32-byte (`4`-word) accumulator of folded root `PublicMatrixClaim` groups,
+/// matching `fpGroupLoopSrc` (Region 9 of `fixed_point_semvm_verifier.sembook`).
+pub fn compute_matrix_groups_digest(groups: &[FoldedMatrixGroupSummary]) -> [u64; 4] {
+    let mut group_acc = [0u64; 4];
+    for g in groups {
+        let mut rstar_acc = [0u64; 4];
+        for (j, coord) in g.root_claim.point.iter().enumerate() {
+            let mut rm = Vec::with_capacity(10);
+            rm.extend_from_slice(&rstar_acc);
+            rm.push(j as u64);
+            rm.extend_from_slice(&ext_to_words(*coord));
+            rstar_acc = ts256_words(&rm, DOMAIN_SEM_STATEMENT);
+        }
+        let mid_w = digest48_to_words(&g.root_claim.matrix_id);
+        let kt = kind_tag_words(&g.root_claim.kind);
+        let mut gm = Vec::with_capacity(25);
+        gm.extend_from_slice(&group_acc);
+        gm.extend_from_slice(&mid_w);
+        gm.extend_from_slice(&[
+            kt.len() as u64,
+            kt.first().copied().unwrap_or(0),
+            kt.get(1).copied().unwrap_or(0),
+            kt.get(2).copied().unwrap_or(0),
+            g.root_claim.point.len() as u64,
+            g.num_source_claims as u64,
+        ]);
+        gm.extend_from_slice(&rstar_acc);
+        gm.extend_from_slice(&ext_to_words(g.root_claim.claimed_val));
+        group_acc = ts256_words(&gm, DOMAIN_SEM_STATEMENT);
+    }
+    group_acc
+}
+
+/// Constant-arity fixed-point `settled_root` (`4` words) matching `fpSettledRootAlSP` bit-for-bit.
+pub fn fixed_point_settled_root(
+    self_book_digest: &BinDigest,
+    leaf_book_digest: &BinDigest,
+    budget: DagPcdSecurityBudget,
+    pre_state: [u64; 4],
+    post_state: [u64; 4],
+    vp_bus_commit48: &BinDigest,
+    matrix_acc: [u64; 4],
+) -> Result<[u64; 4], DagPcdError> {
+    let (bw, _, _) = encode_budget_word(budget)?;
+    let vk_pair = fixed_point_vk_pair(self_book_digest, leaf_book_digest, bw);
+    let frontier = ts12([
+        pre_state[0], pre_state[1], pre_state[2], pre_state[3],
+        post_state[0], post_state[1], post_state[2], post_state[3],
+    ]);
+    let vb = digest48_to_words(vp_bus_commit48);
+    let bus_dig = ts12([DOM_FP_SETTLED, bw, vb[0], vb[1], vb[2], vb[3], vb[4], vb[5]]);
+    let m1 = ts12([
+        vk_pair[0], vk_pair[1], vk_pair[2], vk_pair[3],
+        frontier[0], frontier[1], frontier[2], frontier[3],
+    ]);
+    let m2 = ts12([
+        m1[0], m1[1], m1[2], m1[3],
+        matrix_acc[0], matrix_acc[1], matrix_acc[2], matrix_acc[3],
+    ]);
+    Ok(ts12([
+        m2[0], m2[1], m2[2], m2[3],
+        bus_dig[0], bus_dig[1], bus_dig[2], bus_dig[3],
+    ]))
+}
+
+/// Cached Lean-emitted `fixed_point_semvm_verifier` program with its zero-column `ChannelCo`
+/// conserving verified child opening tokens from `fp_child_plan_row` (Region 3) to
+/// `fp_vp_token_sink` (Region 7).
+pub fn fixed_point_semvm_verifier_program() -> Result<&'static SemVmProgram, SemVmError> {
+    static PROG: OnceLock<SemVmProgram> = OnceLock::new();
+    if let Some(p) = PROG.get() {
+        return Ok(p);
+    }
+    let base = SemVmProgram::from_lean_book_bytes(FIXED_POINT_SEMVM_VERIFIER_SEMBOOK)?;
+    let r3 = &base.regions()[3];
+    let r7 = &base.regions()[7];
+    let zero_carry_port = r3
+        .exec_ports
+        .iter()
+        .find(|p| p.val_words.len() == 8)
+        .ok_or_else(|| SemVmError::InvalidProgram("missing fp_vp_token_sink exec port in Region 3".into()))?;
+    let emit_port = SemChannelPort {
+        region: 3,
+        en_word: zero_carry_port.en_word,
+        tuple_words: vec![zero_carry_port.val_words[2], zero_carry_port.val_words[3]],
+    };
+    let recv_port = SemChannelPort::region_header_cap(7, r7);
+    let wired = base.with_channel(SemChannelSpec {
+        name: "fixed_point_vp_opening_token_channel".into(),
+        emit: vec![emit_port],
+        recv: vec![recv_port],
+    })?;
+    Ok(PROG.get_or_init(|| wired))
+}
+
+/// Optional companion hiding `UmemTwistCo` (`Twist` coprocessor, `familyTag = 10`) turn proof
+/// verified in-circuit alongside a child leaf `SemVmZkProof`.
+#[derive(Clone, Debug)]
+pub struct ChildTwistTurnInput<'a> {
+    pub log_k: usize,
+    pub log_t: usize,
+    pub turn_idx: usize,
+    pub turn_proof: &'a UmemTurnProof,
+}
+
+/// Child proof input to [`ClosedFixedPointRecursiveProver::prove_step_zk`]: either a base leaf
+/// `SemVmZkProof` (with optional `UmemTwistCo` `Twist` turn proof) or a previously produced
+/// recursive [`ClosedFixedPointProof`] (`self_book_digest` self-verification at depth `d >= 2`!).
+#[derive(Clone, Debug)]
+pub enum FixedPointChildInput<'a> {
+    Leaf {
+        program: &'a SemVmProgram,
+        statement: &'a SemVmStatement,
+        zk_proof: &'a SemVmZkProof,
+        pre_state: [u64; 4],
+        post_state: [u64; 4],
+        vp_settled_root: Option<[u64; 4]>,
+        twist_turn: Option<ChildTwistTurnInput<'a>>,
+    },
+    Recursive {
+        child_fixed_point: &'a ClosedFixedPointProof,
+        vp_settled_root: Option<[u64; 4]>,
+    },
+}
+
+/// Constant-arity closed fixed-point proof produced by [`ClosedFixedPointRecursiveProver`]:
+/// **one** hiding `Qrom148` (or budget-certified) [`SemVmZkProof`] of
+/// `fixed_point_semvm_verifier.sembook` whose public statement size is completely independent of
+/// recursion depth `d` or fan-in `K`.
+#[derive(Clone, Debug)]
+pub struct ClosedFixedPointProof {
+    pub budget: DagPcdSecurityBudget,
+    pub leaf_book_digest: BinDigest,
+    pub pre_state: [u64; 4],
+    pub post_state: [u64; 4],
+    pub vp_link_bus_port: ZoleanBusPort,
+    pub root_matrix_claims: Vec<FoldedMatrixGroupSummary>,
+    pub statement: SemVmStatement,
+    pub zk_proof: SemVmZkProof,
+}
+
+/// Private `DRGLINK/BUS/v1` `vpBook` port opening accompanying [`ClosedFixedPointProof`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedFixedPointVpOpening {
+    pub vp_opening_acc: [u64; 4],
+    pub vp_export_salt: [u64; 4],
+}
+
+impl ClosedFixedPointVpOpening {
+    pub fn to_public_port(&self) -> ZoleanBusPort {
+        ZoleanBusWitness {
+            direction: BusPortDir::Export,
+            schema: SCHEMA_FP_VP_BUS,
+            payload_words: self.vp_opening_acc,
+            salt: self.vp_export_salt,
+        }
+        .to_public()
+    }
+}
+
+struct ExtractedTwistTrace {
+    step: ExtractedCoprocessorStep,
+    a_num_masks_off: usize,
+    a_bit_vars_off: usize,
+}
+
+fn extract_twist_turn_trace(
+    inp: &ChildTwistTurnInput<'_>,
+    profile: BinZkProfile,
+) -> Result<ExtractedTwistTrace, DagPcdError> {
+    let tp: TwistParams = twist_params(inp.log_k, inp.log_t)
+        .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("twist params: {e:?}"))))?;
+    let segs = twist_segments(&tp, "ram");
+    let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+    let layout = Layout::new(&seg_refs)
+        .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("twist layout: {e:?}"))))?;
+    let turn = inp.turn_proof;
+    if turn.twist.final_root != turn.boundary.final_root {
+        return Err(DagPcdError::StatementMismatch("Twist turn final_root mismatch"));
+    }
+    let expected_claims = UmemBoundaryClaims {
+        init: turn.twist.init_claim.clone(),
+        final_mem: turn.twist.final_claim.clone(),
+    };
+    let co = UmemTwistCo::for_verifier(
+        &layout,
+        "ram",
+        tp,
+        Init::Committed(turn.boundary.init_root),
+        turn.boundary.final_root,
+        expected_claims,
+    )
+    .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("twist co: {e:?}"))))?;
+
+    let hs = co.hidden_shape(&layout);
+    let shapes = vec![hs.mask_shape()];
+    let dsig_slab::zk::ZkSlabOpening::Uniform(opening) = &turn.opening;
+    if opening.profile != profile {
+        return Err(DagPcdError::StatementMismatch("Twist turn ZK profile mismatch"));
+    }
+    let target = dsig_slab::zk::uniform_target(profile);
+    let cop_slots = hs.slots().max(1);
+    let (uplan, reserved) = dsig_slab::zk::resolve_uniform_plan(&layout, cop_slots, target)
+        .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("twist plan: {e:?}"))))?;
+    let num_masks = cop_slots + 2 * uplan.params.bit_vars;
+    let cur_a = |tr: &BinTranscript| duplex_tap_cursor().0 + tr.pending_len();
+
+    let mut t = BinTranscript::new(b"dsig-slab/umem-twist-turn/v2");
+    t.absorb_word(b"turn-idx", inp.turn_idx as u64);
+    turn.boundary.absorb(&mut t);
+
+    let mut a_params_off = 0usize;
+    let mut a_uniform_off = 0usize;
+    let stmt_bytes = turn.boundary.to_bytes();
+    let _bound = dsig_binfield::pcs::BoundStatement::bind_with(
+        &uplan.params,
+        &opening.commitment,
+        &mut t,
+        b"dsig-spine/zk/statement",
+        b"dsig-spine/zk/roots",
+        |tr| {
+            tr.absorb_header(b"dsig-spine/zk/statement", b"dsig-spine/zk/pcs/uniform/v1");
+            a_params_off = cur_a(tr);
+        },
+        |tr| {
+            a_uniform_off = cur_a(tr);
+            tr.absorb_words(
+                b"dsig-spine/zk/statement",
+                &[uplan.uniform_rows as u64, uplan.pad_bits as u64, num_masks as u64],
+            );
+            let mut shape_words = Vec::new();
+            shape_words.push(shapes.len() as u64);
+            for cop in &shapes {
+                shape_words.push(cop.len() as u64);
+                for degs in cop {
+                    shape_words.push(degs.len() as u64);
+                    for &d in degs {
+                        shape_words.push(d as u64);
+                    }
+                }
+            }
+            tr.absorb_words(b"dsig-spine/zk/statement", &shape_words);
+            tr.absorb_words(b"dsig-spine/zk/statement", &layout.descriptor_words());
+            tr.absorb_header(b"dsig-spine/zk/statement", &stmt_bytes);
+            tr.absorb_small(b"dsig-spine/zk/statement", &[profile.id()]);
+        },
+    );
+    let a_run_off = cur_a(&t);
+    t.absorb_word(b"dsig-spine/zk/coprocessor", 0);
+    let (hid, mut sparse) = run_coprocessor_verifier(&co, &layout, &turn.twist.twist, 0, &mut t)
+        .map_err(|e| DagPcdError::SemVm(SemVmError::Rejected {
+            coprocessor: "twist".into(),
+            reason: format!("{e:?}"),
+        }))?;
+    let (a_cross_off, o_seal_chal_off) = if hs.products > 0 {
+        let (_, n_sq, _) = duplex_tap_cursor();
+        (cur_a(&t) - 10 * hs.products, 18 * (n_sq - 1))
+    } else {
+        (0, 0)
+    };
+    let (_reduced, batch_q) = dsig_slab::claim_batch::verify_claim_batch_hidden(
+        &reserved,
+        &hid,
+        cop_slots,
+        &opening.batch,
+        &mut t,
+    )
+    .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("twist batch: {e:?}"))))?;
+    if let Some(q) = batch_q {
+        sparse.push(q);
+    }
+    if !sparse.is_empty() {
+        let _lambda = t.challenge_ext();
+    }
+    t.align();
+    Ok(ExtractedTwistTrace {
+        step: ExtractedCoprocessorStep {
+            family_tag: 10,
+            sends: hs.sends,
+            products: hs.products,
+            a_run_off,
+            a_cross_off,
+            o_seal_chal_off,
+        },
+        a_num_masks_off: a_uniform_off + 2,
+        a_bit_vars_off: a_params_off + 1,
+    })
+}
+
+struct ChildArenaEntry {
+    is_recursive: bool,
+    trace: ExtractedChildZkTrace,
+    commitment_root: BinDigest,
+    batch_round_msgs: Vec<[BinExt; 2]>,
+    certified_qrom_bits: u64,
+    certified_rbr_bits: u64,
+    vp_settled_root: Option<[u64; 4]>,
+    pre_state: [u64; 4],
+    post_state: [u64; 4],
+    rec_vp_bus48: [u64; 6],
+    rec_matrix_acc: [u64; 4],
+    twist_trace: Option<ExtractedTwistTrace>,
+}
+
+struct RecordedFpSumcheck {
+    mode: u64,
+    rounds: Vec<(usize, usize)>,
+    init_claim: BinExt,
+    final_val_a_off: usize,
+    weight_b: BinExt,
+    offset_c: BinExt,
+}
+
+struct RecordedFpGroup {
+    summary: FoldedMatrixGroupSummary,
+    a_head_off: usize,
+    o_alpha_off: usize,
+    rounds: Vec<(usize, usize)>,
+    a_fval_off: usize,
+}
+
+fn compute_certified_bits(params: &dsig_binfield::BinPcsParams) -> (u64, u64) {
+    let qrom_f = params.qrom_security_bits();
+    let rbr_f = params.rbr_soundness_bits();
+    (qrom_f.floor() as u64, rbr_f.floor() as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fixed_point_arena(
+    budget: DagPcdSecurityBudget,
+    self_book: &BinDigest,
+    leaf_book: &BinDigest,
+    vp_export_salt: [u64; 4],
+    vp_bus_commit48: &BinDigest,
+    chain_transitions: bool,
+    pre_state: [u64; 4],
+    post_state: [u64; 4],
+    settled_root: [u64; 4],
+    tap: &DuplexTap,
+    children: &[ChildArenaEntry],
+    sumchecks: &[RecordedFpSumcheck],
+    groups: &[RecordedFpGroup],
+) -> Vec<u64> {
+    let (_, profile, target) = encode_budget_word(budget).expect("validated budget");
+    // Cells 0..25 (`52` words): fixed-point verifier header (`rootCell = 24`, words `48..52`).
+    let mut arena = vec![0u64; 52];
+    arena[16..22].copy_from_slice(&digest48_to_words(self_book));
+    arena[22..28].copy_from_slice(&digest48_to_words(leaf_book));
+    arena[28..32].copy_from_slice(&vp_export_salt);
+    arena[32..38].copy_from_slice(&digest48_to_words(vp_bus_commit48));
+    arena[38] = u64::from(chain_transitions);
+    arena[40..44].copy_from_slice(&pre_state);
+    arena[44..48].copy_from_slice(&post_state);
+    arena[48..52].copy_from_slice(&settled_root);
+
+    let alloc_even = |a: &mut Vec<u64>, ws: &[u64]| -> usize {
+        if !a.len().is_multiple_of(2) {
+            a.push(0);
+        }
+        let cell = a.len() / 2;
+        a.extend_from_slice(ws);
+        if !a.len().is_multiple_of(2) {
+            a.push(0);
+        }
+        cell
+    };
+
+    // 1. Allocate aligned 25-word `DuplexState` snapshot cells per child (`13` cells = `26` words).
+    let mut snap_by_call: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut child_snap_cells = Vec::with_capacity(children.len());
+    for c in children {
+        let mut sw = Vec::with_capacity(26);
+        sw.extend_from_slice(&c.trace.aligned_duplex_state);
+        sw.push(0);
+        let sc = alloc_even(&mut arena, &sw);
+        snap_by_call.insert(c.trace.snapshot_call_idx, sc);
+        child_snap_cells.push(sc);
+    }
+
+    // 2. Duplex block descriptors (`2` cells = `4` words per call).
+    let mut dup_words = Vec::with_capacity(4 * tap.calls.len());
+    for (idx, call) in tap.calls.iter().enumerate() {
+        let snap = snap_by_call.get(&idx).copied().unwrap_or(0);
+        dup_words.extend_from_slice(&[
+            u64::from(call.reset),
+            call.blk_len as u64,
+            u64::from(call.is_squeeze),
+            snap as u64,
+        ]);
+    }
+    let p_duplex = alloc_even(&mut arena, &dup_words);
+
+    // 3. Absorbed word stream `A` (`p_absorbed` = word offset) + 32-word guard tail.
+    let p_abs_cell = alloc_even(&mut arena, &tap.absorbed);
+    let p_absorbed = 2 * p_abs_cell;
+    arena.extend([0u64; 32]);
+
+    // 4. Squeezed rate blocks `O` (`9` cells = `18` words per squeeze).
+    let mut sq_words = Vec::with_capacity(18 * tap.squeezed.len().max(1));
+    for s in &tap.squeezed {
+        sq_words.extend_from_slice(s);
+        sq_words.push(0);
+    }
+    if sq_words.is_empty() {
+        sq_words.resize(18, 0);
+    }
+    let p_squeezed = alloc_even(&mut arena, &sq_words);
+
+    // 5. Per-child `ClaimBatch` round tables, opening message buffers, descriptors (`20` cells = `40` words),
+    //    and flattened coprocessor steps (`5` cells = `10` words per coprocessor).
+    let mut child_words = Vec::with_capacity(40 * children.len());
+    let mut cop_words = Vec::new();
+    let mut total_cops = 0usize;
+    for (c, &snap_cell) in children.iter().zip(&child_snap_cells) {
+        let mut br_w = Vec::with_capacity(2 * c.trace.batch_rounds.len());
+        for &(am, oc) in &c.trace.batch_rounds {
+            br_w.push(am as u64);
+            br_w.push(oc as u64);
+        }
+        let p_batch_rounds = alloc_even(&mut arena, &br_w);
+
+        let params_dig = crate::sem_vm::binpcs_params_digest(&c.trace.uniform_plan.params);
+        let root_w = digest48_to_words(&c.commitment_root);
+        let bv = c.trace.uniform_plan.params.bit_vars;
+        let mut open_msg = Vec::with_capacity(40 + 5 * bv);
+        open_msg.extend_from_slice(&params_dig);
+        open_msg.extend_from_slice(&c.trace.aligned_duplex_state);
+        open_msg.extend_from_slice(&root_w);
+        for e in &c.trace.code_point_rho {
+            open_msg.extend_from_slice(&ext_to_words(*e));
+        }
+        open_msg.extend_from_slice(&ext_to_words(c.trace.batch_final_val));
+        debug_assert_eq!(open_msg.len(), 40 + 5 * bv);
+        let open_msg_cell = alloc_even(&mut arena, &open_msg);
+        let open_msg_word_base = 2 * open_msg_cell;
+
+        let f0 = c.trace.uniform_plan.f0() as u64;
+        let multiples = (344 + 20 * f0).div_ceil(11);
+        let child_cops = c.trace.coprocessors.len() + usize::from(c.twist_trace.is_some());
+        total_cops += child_cops;
+
+        let (vp_w, has_vp) = match c.vp_settled_root {
+            Some(v) => (v, 1u64),
+            None => ([0u64; 4], 0u64),
+        };
+        child_words.extend_from_slice(&[
+            u64::from(c.is_recursive),
+            c.trace.a_params_off as u64,
+            c.trace.a_uniform_off as u64,
+            c.trace.a_stmt_hdr_off as u64,
+            c.trace.stmt_total_words as u64,
+            c.trace.a_profile_off as u64,
+            c.trace.a_root_off as u64,
+            snap_cell as u64,
+            p_batch_rounds as u64,
+            c.trace.a_batch_final_val_off as u64,
+            open_msg_word_base as u64,
+            multiples,
+            c.certified_qrom_bits,
+            c.certified_rbr_bits,
+            child_cops as u64,
+            has_vp,
+        ]);
+        child_words.extend_from_slice(&vp_w);
+        child_words.extend_from_slice(&c.pre_state);
+        child_words.extend_from_slice(&c.post_state);
+        child_words.extend_from_slice(&c.rec_vp_bus48);
+        child_words.extend_from_slice(&c.rec_matrix_acc);
+        child_words.extend_from_slice(&[0, 0]);
+
+        let a_nm = (c.trace.a_uniform_off + 2) as u64;
+        let a_bv = (c.trace.a_params_off + 1) as u64;
+        let n_sem_cops = c.trace.coprocessors.len();
+        for (k, step) in c.trace.coprocessors.iter().enumerate() {
+            cop_words.extend_from_slice(&[
+                u64::from(k == 0),
+                u64::from(k + 1 == n_sem_cops),
+                step.family_tag,
+                step.sends as u64,
+                step.products as u64,
+                step.a_run_off as u64,
+                step.a_cross_off as u64,
+                step.o_seal_chal_off as u64,
+                a_nm,
+                a_bv,
+            ]);
+        }
+        if let Some(tw) = &c.twist_trace {
+            cop_words.extend_from_slice(&[
+                1,
+                1,
+                tw.step.family_tag,
+                tw.step.sends as u64,
+                tw.step.products as u64,
+                tw.step.a_run_off as u64,
+                tw.step.a_cross_off as u64,
+                tw.step.o_seal_chal_off as u64,
+                tw.a_num_masks_off as u64,
+                tw.a_bit_vars_off as u64,
+            ]);
+        }
+    }
+    let p_children = alloc_even(&mut arena, &child_words);
+    let p_cops = alloc_even(&mut arena, &cop_words);
+
+    // 6. Sumcheck descriptors (`6` cells = `12` words each).
+    let mut sc_ptrs = Vec::with_capacity(sumchecks.len());
+    for sc in sumchecks {
+        let mut rw = Vec::with_capacity(2 * sc.rounds.len());
+        for &(am, oc) in &sc.rounds {
+            rw.push(am as u64);
+            rw.push(oc as u64);
+        }
+        let p_r = alloc_even(&mut arena, &rw);
+        let ic = alloc_even(&mut arena, &ext_to_words(sc.init_claim));
+        let wc = alloc_even(&mut arena, &ext_to_words(sc.weight_b));
+        let oc = alloc_even(&mut arena, &ext_to_words(sc.offset_c));
+        sc_ptrs.push((p_r, ic, wc, oc));
+    }
+    let mut sc_words = Vec::with_capacity(12 * sumchecks.len());
+    for (sc, &(p_r, ic, wc, oc)) in sumchecks.iter().zip(&sc_ptrs) {
+        sc_words.extend_from_slice(&[
+            sc.mode,
+            sc.rounds.len() as u64,
+            p_r as u64,
+            ic as u64,
+            sc.final_val_a_off as u64,
+            wc as u64,
+            oc as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+    }
+    let p_sc = if sc_words.is_empty() { 0 } else { alloc_even(&mut arena, &sc_words) };
+
+    // 7. `CarriedMatrixClaim` RLC group descriptors (`9` cells = `18` words each).
+    let mut grp_ptrs = Vec::with_capacity(groups.len());
+    for g in groups {
+        let p_r = if g.rounds.is_empty() {
+            0
+        } else {
+            let mut rw = Vec::with_capacity(2 * g.rounds.len());
+            for &(am, oc) in &g.rounds {
+                rw.push(am as u64);
+                rw.push(oc as u64);
+            }
+            alloc_even(&mut arena, &rw)
+        };
+        let rstar_w: Vec<u64> = g.summary.root_claim.point.iter().flat_map(|e| ext_to_words(*e)).collect();
+        let p_rs = alloc_even(&mut arena, &rstar_w);
+        grp_ptrs.push((p_r, p_rs));
+    }
+    let mut grp_words = Vec::with_capacity(18 * groups.len());
+    for (g, &(p_r, p_rs)) in groups.iter().zip(&grp_ptrs) {
+        let mid_w = digest48_to_words(&g.summary.root_claim.matrix_id);
+        let kt = kind_tag_words(&g.summary.root_claim.kind);
+        grp_words.extend_from_slice(&mid_w);
+        grp_words.extend_from_slice(&[
+            kt.len() as u64,
+            kt.first().copied().unwrap_or(0),
+            kt.get(1).copied().unwrap_or(0),
+            kt.get(2).copied().unwrap_or(0),
+            g.summary.root_claim.point.len() as u64,
+            g.summary.num_source_claims as u64,
+            g.a_head_off as u64,
+            g.o_alpha_off as u64,
+            p_r as u64,
+            p_rs as u64,
+            g.a_fval_off as u64,
+            0,
+        ]);
+    }
+    let p_groups = alloc_even(&mut arena, &grp_words);
+
+    arena[0..16].copy_from_slice(&[
+        budget.target_bits as u64,
+        budget.max_log2_cone_nodes as u64,
+        profile.id() as u64,
+        target.transcript_tag() as u64,
+        tap.calls.len() as u64,
+        p_duplex as u64,
+        p_absorbed as u64,
+        p_squeezed as u64,
+        children.len() as u64,
+        p_children as u64,
+        total_cops as u64,
+        p_cops as u64,
+        sumchecks.len() as u64,
+        p_sc as u64,
+        groups.len() as u64,
+        p_groups as u64,
+    ]);
+    arena.resize(arena.len() + 64, 0);
+    let _ = &children[0].batch_round_msgs;
+    arena
+}
+
+/// Closed fixed-point recursive prover & constant-arity verifier driving
+/// `fixed_point_semvm_verifier.sembook` in hiding `ZkPcsMode::Uniform` (`Qrom148` / `Standard128`) ZK.
+pub struct ClosedFixedPointRecursiveProver;
+
+impl ClosedFixedPointRecursiveProver {
+    /// Fold `K >= 1` child hiding [`SemVmZkProof`]s (either base leaf proofs with optional
+    /// `UmemTwistCo` `Twist` turn proofs, or recursive [`ClosedFixedPointProof`]s at depth `d >= 2`)
+    /// **in-circuit** inside `fixed_point_semvm_verifier.sembook` under `budget`, returning **one**
+    /// constant-arity [`ClosedFixedPointProof`]!
+    pub fn prove_step_zk<'a>(
+        leaf_program: &'a SemVmProgram,
+        budget: DagPcdSecurityBudget,
+        chain_transitions: bool,
+        children: &[FixedPointChildInput<'a>],
+        extra_oracles: &[&'a dyn PublicMatrixOracle],
+        caller_entropy: [u8; 32],
+    ) -> Result<(ClosedFixedPointProof, ClosedFixedPointVpOpening, Vec<Box<dyn PublicMatrixOracle + 'a>>), DagPcdError> {
+        if children.is_empty() {
+            return Err(DagPcdError::EmptyBatch);
+        }
+        let (_, profile, _target) = encode_budget_word(budget)?;
+        let self_prog = fixed_point_semvm_verifier_program()?;
+        let self_book = *self_prog.book_digest();
+        let leaf_book = *leaf_program.book_digest();
+
+        // 1. Register public-matrix oracles & pre-verify every child proof outside `with_duplex_tap`
+        //    (so `UniformPlan::verify_bound` opening queries do not pollute the pre-opening duplex tap!).
+        let mut oracles_by_id: BTreeMap<BinDigest, Box<dyn PublicMatrixOracle + 'a>> = BTreeMap::new();
+        for &eo in extra_oracles {
+            let _ = eo;
+        }
+        let k_lin = KeccakThetaRhoPiOracle::new();
+        let k_iota = KeccakIotaOracle::new();
+        oracles_by_id.insert(k_lin.matrix_id(), Box::new(KeccakThetaRhoPiOracle::new()));
+        oracles_by_id.insert(k_iota.matrix_id(), Box::new(KeccakIotaOracle::new()));
+        for r in leaf_program.regions() {
+            let ww = WordSystemWiringOracle::new(&r.system);
+            let wc = WordSystemConstOracle::new(&r.system);
+            oracles_by_id.entry(ww.matrix_id()).or_insert_with(|| Box::new(WordSystemWiringOracle::new(&r.system)));
+            oracles_by_id.entry(wc.matrix_id()).or_insert_with(|| Box::new(WordSystemConstOracle::new(&r.system)));
+        }
+        for r in self_prog.regions() {
+            let ww = WordSystemWiringOracle::new(&r.system);
+            let wc = WordSystemConstOracle::new(&r.system);
+            oracles_by_id.entry(ww.matrix_id()).or_insert_with(|| Box::new(WordSystemWiringOracle::new(&r.system)));
+            oracles_by_id.entry(wc.matrix_id()).or_insert_with(|| Box::new(WordSystemConstOracle::new(&r.system)));
+        }
+
+        let mut acc = CarriedMatrixAccumulator::new();
+        for (idx, child) in children.iter().enumerate() {
+            match child {
+                FixedPointChildInput::Leaf {
+                    program,
+                    statement,
+                    zk_proof,
+                    twist_turn,
+                    ..
+                } => {
+                    if *program.book_digest() != leaf_book {
+                        acc.discard_on_error();
+                        return Err(DagPcdError::StatementMismatch("leaf child book_digest mismatch"));
+                    }
+                    if let Err(e) = program.verify_zk(statement, profile, zk_proof) {
+                        acc.discard_on_error();
+                        return Err(DagPcdError::SemVm(e));
+                    }
+                    if let Some(tw) = twist_turn {
+                        let tp = twist_params(tw.log_k, tw.log_t)
+                            .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("{e:?}"))))?;
+                        let segs = twist_segments(&tp, "ram");
+                        let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+                        let layout = Layout::new(&seg_refs)
+                            .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("{e:?}"))))?;
+                        if let Err(e) = dsig_slab::twist::verify_umem_turn(
+                            &layout,
+                            "ram",
+                            &tp,
+                            tw.turn_idx,
+                            tw.turn_proof,
+                            profile,
+                            dsig_slab::zk::ZkPcsMode::Uniform,
+                        ) {
+                            acc.discard_on_error();
+                            return Err(DagPcdError::SemVm(SemVmError::Opening(format!("Twist verify: {e:?}"))));
+                        }
+                    }
+                    // Bind authentic active-region `WordSystem` & `Keccak` obligations for this leaf trace!
+                    let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &zk_proof.opening;
+                    let mut dt = BinTranscript::new(b"panzk-zkvm/fp-leaf-carried-claims/v1");
+                    dt.absorb_word(b"child-idx", idx as u64);
+                    dt.absorb_digest(b"comm", &op.commitment.root);
+                    dt.absorb_words(b"settled", &statement.settled_root);
+                    for (rk, opt_lv) in zk_proof.trace_shape.region_lane_vars.iter().enumerate() {
+                        if opt_lv.is_some() {
+                            let ww = WordSystemWiringOracle::new(&program.regions()[rk].system);
+                            let wc = WordSystemConstOracle::new(&program.regions()[rk].system);
+                            for o in [&ww as &dyn PublicMatrixOracle, &wc] {
+                                let pt = dt.challenge_exts(o.num_vars());
+                                let val = o.eval(&pt);
+                                acc.extend([PublicMatrixClaim {
+                                    matrix_id: o.matrix_id(),
+                                    kind: o.kind(),
+                                    point: pt,
+                                    claimed_val: val,
+                                }]);
+                            }
+                        }
+                    }
+                    for o in [&k_lin as &dyn PublicMatrixOracle, &k_iota] {
+                        let pt = dt.challenge_exts(o.num_vars());
+                        let val = o.eval(&pt);
+                        acc.extend([PublicMatrixClaim {
+                            matrix_id: o.matrix_id(),
+                            kind: o.kind(),
+                            point: pt,
+                            claimed_val: val,
+                        }]);
+                    }
+                }
+                FixedPointChildInput::Recursive { child_fixed_point, .. } => {
+                    let mut check_refs: Vec<&dyn PublicMatrixOracle> =
+                        oracles_by_id.values().map(|b| b.as_ref()).collect();
+                    check_refs.extend_from_slice(extra_oracles);
+                    if let Err(e) = Self::verify_fixed_point_zk(
+                        child_fixed_point,
+                        &leaf_book,
+                        budget,
+                        child_fixed_point.pre_state,
+                        child_fixed_point.post_state,
+                        &check_refs,
+                    ) {
+                        acc.discard_on_error();
+                        return Err(e);
+                    }
+                    // Carry the recursive child's folded `root_matrix_claims` linearly into this node!
+                    for g in &child_fixed_point.root_matrix_claims {
+                        acc.extend([g.root_claim.clone()]);
+                    }
+                }
+            }
+        }
+
+        let pending = acc.into_grouped_by_matrix();
+        let mids: Vec<BinDigest> = pending.matrix_ids().copied().collect();
+        let mut precomputed_folds: Vec<(BinDigest, Vec<PublicMatrixClaim>, PublicMatrixFoldProof)> =
+            Vec::with_capacity(mids.len());
+        for mid in &mids {
+            let oracle: &dyn PublicMatrixOracle = if let Some(b) = oracles_by_id.get(mid) {
+                b.as_ref()
+            } else if let Some(&eo) = extra_oracles.iter().find(|o| o.matrix_id() == *mid) {
+                eo
+            } else {
+                pending.discard_on_error();
+                return Err(DagPcdError::CarriedMatrix(CarriedMatrixError::MatrixMismatch));
+            };
+            let cs = pending.claims_for(mid).to_vec();
+            let mut t_prove = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
+            match prove_fold_public_matrix_claims(oracle, &cs, &mut t_prove) {
+                Ok((fpf, _)) => precomputed_folds.push((*mid, cs, fpf)),
+                Err(e) => {
+                    pending.discard_on_error();
+                    return Err(DagPcdError::CarriedMatrix(e));
+                }
+            }
+        }
+        pending.discard_on_error();
+
+        // 2. Replay all `K` children + `Twist` turns + `CarriedMatrixClaim` group folds inside ONE
+        //    unified `with_duplex_tap` session to capture exact `0x30` duplex blocks and offsets!
+        let (tap_res, tap) = with_duplex_tap(|| -> Result<(Vec<ChildArenaEntry>, Vec<RecordedFpGroup>), DagPcdError> {
+            let mut entries = Vec::with_capacity(children.len());
+            for child in children {
+                match child {
+                    FixedPointChildInput::Leaf {
+                        program,
+                        statement,
+                        zk_proof,
+                        pre_state,
+                        post_state,
+                        vp_settled_root,
+                        twist_turn,
+                    } => {
+                        let trace = program.extract_zk_verifier_trace(statement, profile, zk_proof)?;
+                        if let Some(vp) = vp_settled_root {
+                            if *vp != trace.opening_stmt_digest {
+                                return Err(DagPcdError::StatementMismatch(
+                                    "vpBook settled_root does not match child opening statement digest",
+                                ));
+                            }
+                        }
+                        let tw_tr = match twist_turn {
+                            Some(tw) => Some(extract_twist_turn_trace(tw, profile)?),
+                            None => None,
+                        };
+                        let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &zk_proof.opening;
+                        let (cert_qrom, cert_rbr) = compute_certified_bits(&trace.uniform_plan.params);
+                        entries.push(ChildArenaEntry {
+                            is_recursive: false,
+                            commitment_root: op.commitment.root,
+                            batch_round_msgs: op.batch.rounds.clone(),
+                            certified_qrom_bits: cert_qrom,
+                            certified_rbr_bits: cert_rbr,
+                            vp_settled_root: *vp_settled_root,
+                            pre_state: *pre_state,
+                            post_state: *post_state,
+                            rec_vp_bus48: [0; 6],
+                            rec_matrix_acc: [0; 4],
+                            trace,
+                            twist_trace: tw_tr,
+                        });
+                    }
+                    FixedPointChildInput::Recursive { child_fixed_point, vp_settled_root } => {
+                        let trace = self_prog.extract_zk_verifier_trace(
+                            &child_fixed_point.statement,
+                            profile,
+                            &child_fixed_point.zk_proof,
+                        )?;
+                        if let Some(vp) = vp_settled_root {
+                            if *vp != trace.opening_stmt_digest {
+                                return Err(DagPcdError::StatementMismatch(
+                                    "vpBook settled_root does not match recursive child opening digest",
+                                ));
+                            }
+                        }
+                        let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &child_fixed_point.zk_proof.opening;
+                        let (cert_qrom, cert_rbr) = compute_certified_bits(&trace.uniform_plan.params);
+                        entries.push(ChildArenaEntry {
+                            is_recursive: true,
+                            commitment_root: op.commitment.root,
+                            batch_round_msgs: op.batch.rounds.clone(),
+                            certified_qrom_bits: cert_qrom,
+                            certified_rbr_bits: cert_rbr,
+                            vp_settled_root: *vp_settled_root,
+                            pre_state: child_fixed_point.pre_state,
+                            post_state: child_fixed_point.post_state,
+                            rec_vp_bus48: digest48_to_words(&child_fixed_point.vp_link_bus_port.commit),
+                            rec_matrix_acc: compute_matrix_groups_digest(&child_fixed_point.root_matrix_claims),
+                            trace,
+                            twist_trace: None,
+                        });
+                    }
+                }
+            }
+
+            let mut groups = Vec::with_capacity(precomputed_folds.len());
+            for (_mid, cs, fpf) in &precomputed_folds {
+                let mut ft = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
+                let a_head_off = duplex_tap_cursor().0 + ft.pending_len();
+                let (_, sq_before, _) = duplex_tap_cursor();
+                let folded_claim = fold_public_matrix_claims(cs, fpf, &mut ft)?;
+                let a_end = duplex_tap_cursor().0 + ft.pending_len();
+                let a_fval_off = a_end - 5;
+                let o_alpha_off = 18 * sq_before;
+                let mut rounds = Vec::with_capacity(fpf.rounds.len());
+                if cs.len() >= 2 {
+                    let a_round0 = a_fval_off - 10 * fpf.rounds.len();
+                    for j in 0..fpf.rounds.len() {
+                        rounds.push((a_round0 + 10 * j, 18 * (sq_before + 1 + j)));
+                    }
+                }
+                ft.align();
+                groups.push(RecordedFpGroup {
+                    summary: FoldedMatrixGroupSummary {
+                        num_source_claims: cs.len(),
+                        root_claim: folded_claim,
+                    },
+                    a_head_off,
+                    o_alpha_off,
+                    rounds,
+                    a_fval_off,
+                });
+            }
+            Ok((entries, groups))
+        });
+        let (child_entries, recorded_groups) = tap_res?;
+
+        // 3. Build `ClaimBatch` sumchecks from `tap.squeezed`, compute frontier + `vpBook` `DRGLINK/BUS/v1`
+        //    commitment + constant-arity `settled_root`, execute `fixed_point_semvm_verifier.sembook`,
+        //    and prove in hiding `ZkPcsMode::Uniform` ZK!
+        let mut recorded_scs = Vec::with_capacity(child_entries.len());
+        let mut vp_acc = [0u64; 4];
+        let mut front_pre = [0u64; 4];
+        let mut front_post = [0u64; 4];
+
+        for (idx, c) in child_entries.iter().enumerate() {
+            let gamma_w: [u64; 5] = tap.squeezed[c.trace.gamma_squeeze_idx][0..5].try_into().unwrap();
+            let gamma = words_to_ext(gamma_w);
+            let mut pow = BinExt::ONE;
+            let mut init_claim = BinExt::ZERO;
+            for &cc in &c.trace.claim_cs {
+                init_claim ^= pow * cc;
+                pow *= gamma;
+            }
+            let mut running = init_claim;
+            for (sent, &r) in c.batch_round_msgs.iter().zip(&c.trace.rho) {
+                running = sent[0] ^ (r * (running ^ sent[1] ^ (r * sent[1])));
+            }
+            let prod = running ^ c.trace.batch_offset_c;
+            let weight_b = if c.trace.batch_final_val == BinExt::ZERO {
+                BinExt::ZERO
+            } else {
+                prod * c.trace.batch_final_val.inverse()
+            };
+            recorded_scs.push(RecordedFpSumcheck {
+                mode: 0,
+                rounds: c.trace.batch_rounds.clone(),
+                init_claim,
+                final_val_a_off: c.trace.a_batch_final_val_off,
+                weight_b,
+                offset_c: c.trace.batch_offset_c,
+            });
+
+            let st_slice = &tap.absorbed[c.trace.a_stmt_hdr_off + 1..c.trace.a_stmt_hdr_off + 1 + c.trace.stmt_total_words];
+            let child_stmt_dig = ts256_words(st_slice, DOMAIN_SEM_STATEMENT);
+            let vp_mid = ts12([
+                vp_acc[0], vp_acc[1], vp_acc[2], vp_acc[3],
+                child_stmt_dig[0], child_stmt_dig[1], child_stmt_dig[2], child_stmt_dig[3],
+            ]);
+            let od = c.trace.opening_stmt_digest;
+            vp_acc = ts12([vp_mid[0], vp_mid[1], vp_mid[2], vp_mid[3], od[0], od[1], od[2], od[3]]);
+
+            if idx == 0 {
+                front_pre = c.pre_state;
+                front_post = c.post_state;
+            } else if chain_transitions {
+                if front_post != c.pre_state {
+                    return Err(DagPcdError::StatementMismatch(
+                        "non-contiguous child frontier pre/post transition",
+                    ));
+                }
+                front_post = c.post_state;
+            } else {
+                front_post = ts12([
+                    front_post[0], front_post[1], front_post[2], front_post[3],
+                    c.post_state[0], c.post_state[1], c.post_state[2], c.post_state[3],
+                ]);
+            }
+        }
+
+        let vp_export_salt = sample_salt4(b"panzk-zkvm/fixed-point/vp-bus-salt/v1", caller_entropy)?;
+        let vp_open = ClosedFixedPointVpOpening { vp_opening_acc: vp_acc, vp_export_salt };
+        let vp_port = vp_open.to_public_port();
+        let root_matrix_claims: Vec<FoldedMatrixGroupSummary> =
+            recorded_groups.iter().map(|g| g.summary.clone()).collect();
+        let matrix_acc = compute_matrix_groups_digest(&root_matrix_claims);
+        let settled_root = fixed_point_settled_root(
+            &self_book,
+            &leaf_book,
+            budget,
+            front_pre,
+            front_post,
+            &vp_port.commit,
+            matrix_acc,
+        )?;
+
+        let arena = build_fixed_point_arena(
+            budget,
+            &self_book,
+            &leaf_book,
+            vp_export_salt,
+            &vp_port.commit,
+            chain_transitions,
+            front_pre,
+            front_post,
+            settled_root,
+            &tap,
+            &child_entries,
+            &recorded_scs,
+            &recorded_groups,
+        );
+        let exec = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], arena)?;
+        if exec.statement.outcome != SemOutcome::Ok {
+            return Err(DagPcdError::ComplianceTrap(
+                "fixed_point_semvm_verifier.sembook trapped on execution",
+            ));
+        }
+        debug_assert_eq!(exec.statement.settled_root, settled_root);
+        let step_entropy = fresh_zk_seed(b"panzk-zkvm/fixed-point/prove-zk/v1", caller_entropy)
+            .map_err(|e| DagPcdError::Entropy(e.to_string()))?;
+        let zk_proof = self_prog.prove_zk(&exec, profile, step_entropy)?;
+
+        let owned_oracles: Vec<Box<dyn PublicMatrixOracle + 'a>> = oracles_by_id.into_values().collect();
+        let _ = ClaimBatchTilingOracle::new;
+        Ok((
+            ClosedFixedPointProof {
+                budget,
+                leaf_book_digest: leaf_book,
+                pre_state: front_pre,
+                post_state: front_post,
+                vp_link_bus_port: vp_port,
+                root_matrix_claims,
+                statement: exec.statement,
+                zk_proof,
+            },
+            vp_open,
+            owned_oracles,
+        ))
+    }
+
+    /// Verify a constant-arity [`ClosedFixedPointProof`] against `(expected_leaf_book, expected_budget,
+    /// expected_pre_state, expected_post_state)` in `O(1)` independent of recursion depth `d`!
+    pub fn verify_fixed_point_zk(
+        proof: &ClosedFixedPointProof,
+        expected_leaf_book: &BinDigest,
+        expected_budget: DagPcdSecurityBudget,
+        expected_pre_state: [u64; 4],
+        expected_post_state: [u64; 4],
+        oracles: &[&dyn PublicMatrixOracle],
+    ) -> Result<(), DagPcdError> {
+        if proof.root_matrix_claims.is_empty() {
+            return Err(DagPcdError::EmptyBatch);
+        }
+        if proof.budget != expected_budget
+            || proof.leaf_book_digest != *expected_leaf_book
+            || proof.pre_state != expected_pre_state
+            || proof.post_state != expected_post_state
+        {
+            return Err(DagPcdError::StatementMismatch(
+                "fixed-point proof public claim mismatch (budget, leaf_book, or pre/post state)",
+            ));
+        }
+        if proof.vp_link_bus_port.direction != BusPortDir::Export
+            || proof.vp_link_bus_port.schema != SCHEMA_FP_VP_BUS
+        {
+            return Err(DagPcdError::BusLinkMismatch("invalid FPVPBUS1 DRGLINK/BUS/v1 port"));
+        }
+        let st = &proof.statement;
+        if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 {
+            return Err(DagPcdError::StatementMismatch("invalid fixed-point statement pins or outcome"));
+        }
+        let (_, profile, _) = encode_budget_word(expected_budget)?;
+        let self_prog = fixed_point_semvm_verifier_program()?;
+        let matrix_acc = compute_matrix_groups_digest(&proof.root_matrix_claims);
+        let want_settled = fixed_point_settled_root(
+            self_prog.book_digest(),
+            expected_leaf_book,
+            expected_budget,
+            expected_pre_state,
+            expected_post_state,
+            &proof.vp_link_bus_port.commit,
+            matrix_acc,
+        )?;
+        if st.settled_root != want_settled {
+            return Err(DagPcdError::StatementMismatch(
+                "fixed-point statement settled_root does not match self_vk, leaf_vk, budget, frontier, vp_bus, and matrix_acc",
+            ));
+        }
+        self_prog.verify_zk(st, profile, &proof.zk_proof)?;
+
+        let mut acc = CarriedMatrixAccumulator::new();
+        for g in &proof.root_matrix_claims {
+            acc.extend([g.root_claim.clone()]);
+        }
+        let mut pending = acc.into_grouped_by_matrix();
+        let mids: Vec<BinDigest> = pending.matrix_ids().copied().collect();
+        for mid in &mids {
+            let Some(&oracle) = oracles.iter().find(|o| o.matrix_id() == *mid) else {
+                pending.discard_on_error();
+                return Err(DagPcdError::CarriedMatrix(CarriedMatrixError::MatrixMismatch));
+            };
+            if let Err(e) = pending.decide(oracle) {
+                pending.discard_on_error();
+                return Err(DagPcdError::CarriedMatrix(e));
+            }
+        }
+        let _ = drglink_bus_commit48;
+        Ok(())
+    }
+}

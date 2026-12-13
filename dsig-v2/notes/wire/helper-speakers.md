@@ -42,7 +42,7 @@ These are single definitions used by both sides; changing them in place changes 
 
 | shared item | definition | binary users | prime-field users |
 |---|---|---|---|
-| `Transcript` (framing, `refill`, `"squeeze"` re-absorb, 136-byte buffer) | `dsig-v2/crates/dsig-field/src/transcript.rs:22-210` | `BinTranscript(Transcript)` newtype, `dsig-v2/crates/dsig-binfield/src/transcript.rs:10`; every method forwards (lines 29-71) | `dsig-whir`, `dsig-piop`, `dsig-lattice-pcs`, `dsig-hypergraph`, `dsig-circle-p256`, `dsig-dark-coord`, `dsig-certs`, `dsig-zkstripe`, `dsig-satkat`, `dsig-agg/src/guardrail_envelope.rs`, `panzk-zkvm/src/zkml_oracle.rs:313` |
+| `Transcript` (framing, `refill`, `"squeeze"` re-absorb, 136-byte buffer) | `dsig-v2/crates/dsig-field/src/transcript.rs:22-210` | `BinTranscript(Transcript)` newtype, `dsig-v2/crates/dsig-binfield/src/transcript.rs:10`; every method forwards (lines 29-71) | `dsig-whir`, `dsig-piop`, `dsig-lattice-pcs`, `dsig-hypergraph`, `dsig-circle-p256`, `dsig-dark-coord`, `dsig-certs`, `dsig-calltree`, `dsig-satkat`, `dsig-agg/src/guardrail_envelope.rs`, `panzk-zkvm/src/zkml_oracle.rs:313` |
 | challenge sampling `FromXof::from_transcript` | trait `dsig-field/src/field.rs:150`; `BinExt` impl `dsig-binfield/src/ext.rs:2526-2530` (5 x `GF2_64`), `GF2_64` impl `dsig-binfield/src/gf64.rs:269` (`next_u64`) | all `challenge_ext/gf64` | `Fp`/`Ext5` impls `dsig-field/src/field.rs:193,243` |
 | generic sum-check rounds on `&mut Transcript` | `dsig-field/src/sumcheck.rs:45 prover_round`, `:57 verifier_round`, `:73 verify_rounds`, `:344 transcript_channel`, `:358 prove_multivariate`, `:373 prove_product` | via `t.inner_mut()`: `dsig-slab/src/{binext_mul.rs:1248,1576; channel.rs:1342; circuit.rs:323,337; intmul.rs:1133; keccak.rs:391; pointer_link.rs:1139,1237,1282,1307; self_shout.rs:488,506,531,548,571,577,589,605; shout.rs:613,649,752,769}`, `dsig-twist/src/sumcheck.rs:16`, `dsig-sheetpan/src/{bshout.rs:338,369,421,431; fft_gkr.rs:504; ring_frob_gkr.rs:626; structured.rs:1383,2238; unified.rs:1554}`, `panzk-xorand/src/{lib.rs:978,1000; simd.rs:517,527}` | `dsig-piop`, `dsig-hypergraph`, `dsig-field/src/libra.rs:191-240` |
 | proof-of-work nonce search with the framing header baked in (`len(label) | label | 8u64`) | `dsig-field/src/transcript.rs:148-200` (header at 153-156) | `dsig-binfield/src/pcs.rs:1840` (`binpcs/pow`), `dsig-binfield/examples/binpcs_plan_table.rs:194` | `dsig-whir/src/verifier.rs:96,577` (`whir/pow`) |
@@ -84,7 +84,7 @@ A binary-only format has to decide what these do:
 | dsig-v2/dsig-twist | 7 (Bin 7, prime 0) | 66 | 34 | 25 | 16 | 37 | 3 | 0 | 2 |
 | dsig-v2/dsig-vulkan | 1 (Bin 1, prime 0) | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
 | dsig-v2/dsig-whir | 7 (Bin 0, prime 7) | 48 | 42 | 0 | 16 | 23 | 2 | 3 | 3 |
-| dsig-v2/dsig-zkstripe | 1 (Bin 0, prime 1) | 4 | 0 | 0 | 4 | 0 | 1 | 0 | 1 |
+| dsig-v2/dsig-calltree | 1 (Bin 0, prime 1) | 4 | 0 | 0 | 4 | 0 | 1 | 0 | 1 |
 | hfhss/hfhss-wire | 1 (Bin 0, prime 1) | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
 | panzk/panzk-passkey | 1 (Bin 1, prime 0) | 4 | 1 | 2 | 1 | 0 | 0 | 0 | 0 |
 | panzk/panzk-xorand | 3 (Bin 3, prime 0) | 25 | 16 | 10 | 4 | 13 | 4 | 0 | 1 |
@@ -334,7 +334,7 @@ whose real absorbs are the six `u64`s at `:260-266`; `dsig-slab/src/twist.rs:566
 | src/verifier.rs | prime | 14 | 7 | 0 | **BYTES**(3): 26 b"whir/params" <- `&params.descriptor()`; 27 b"whir/commitment" <- `&commitment.to_bytes()`; 361 50-byte digest b"whir/root" / **VEC?**(5): 30 b"whir/claim-point" <- `z`; 315 b"whir/claim-point" <- `z` … / **SPONGE**(2): 570 clone; 584 clone / **POW**(3): 72 b"whir/pow"; 96 find_pow_nonce; 577 find_pow_nonce / **BIGABS?**(2): 26 b"whir/params" <- `&params.descriptor()`; 27 b"whir/commitment" <- `&commitment.to_bytes()` |
 | tests/whir.rs | prime | 2 | 0 | 0 | **BYTES**(2): 20 b"context" <- `b"caller context"`; 274 b"context" <- `b"another context"` |
 
-### dsig-v2/dsig-zkstripe
+### dsig-v2/dsig-calltree
 
 | file | type | absorb | chal | indirect | flags |
 |---|---|---|---|---|---|

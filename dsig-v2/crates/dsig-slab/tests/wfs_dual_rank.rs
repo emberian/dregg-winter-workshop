@@ -10,7 +10,7 @@
 //! * `3: adminA <- adminB`, `4: adminB <- adminA` (circular positive cycle -> `F*`),
 //! * `5: conflictA <- ~conflictB`, `6: conflictB <- ~conflictA` (even negative cycle -> `U*`).
 
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 use dsig_slab::zk::ZkPcsMode;
@@ -140,56 +140,59 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
     assert_eq!(pub_io, vec![1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
     circuit.check_witness(&pub_io, &witness).expect("honest WFS(P) satisfies SLBC v2 circuit");
 
-    // End-to-end hiding ZkSlab proof & verification on CosetBaseFold + SLP1 wire roundtrip.
+    // End-to-end hiding ZkSlab proof & verification on Uniform + SLP1 wire roundtrip.
     let mut rng = XofRng::from_seed([0xD7; 32]);
-    let proof = prove_slab_circuit(
-        &circuit,
-        &pub_io,
-        &witness,
-        b"reasons/wfs-dual-rank/v1",
-        BinZkProfile::Everyday80,
-        ZkPcsMode::CosetBaseFold,
-        &mut rng,
-    )
-    .expect("prove honest WFS(P) on ZkSlab");
-    let proof_bytes = proof.to_bytes();
-    let decoded = SlabCircuitProof::from_bytes(&proof_bytes).expect("decode SLP1 proof");
-    verify_slab_circuit(
-        &circuit,
-        &pub_io,
-        b"reasons/wfs-dual-rank/v1",
-        BinZkProfile::Everyday80,
-        ZkPcsMode::CosetBaseFold,
-        &decoded,
-    )
-    .expect("verify honest WFS(P) on ZkSlab");
+    let mode = ZkPcsMode::Uniform;
+    {
+        let proof = prove_slab_circuit(
+            &circuit,
+            &pub_io,
+            &witness,
+            b"reasons/wfs-dual-rank/v1",
+            BinZkProfile::Everyday80,
+            mode,
+            &mut rng,
+        )
+        .expect("prove honest WFS(P) on ZkSlab");
+        let proof_bytes = proof.to_bytes();
+        let decoded = SlabCircuitProof::from_bytes(&proof_bytes).expect("decode SLP1 proof");
+        verify_slab_circuit(
+            &circuit,
+            &pub_io,
+            b"reasons/wfs-dual-rank/v1",
+            BinZkProfile::Everyday80,
+            mode,
+            &decoded,
+        )
+        .expect("verify honest WFS(P) on ZkSlab");
 
-    // Verifier rejects a forged pub_io claiming adminA=T or conflictA=T against the honest proof.
-    let mut forged_pub_admin = pub_io.clone();
-    forged_pub_admin[6] = 1;
-    forged_pub_admin[7] = 0;
-    assert!(verify_slab_circuit(
-        &circuit,
-        &forged_pub_admin,
-        b"reasons/wfs-dual-rank/v1",
-        BinZkProfile::Everyday80,
-        ZkPcsMode::CosetBaseFold,
-        &decoded,
-    )
-    .is_err());
+        // Verifier rejects a forged pub_io claiming adminA=T or conflictA=T against the honest proof.
+        let mut forged_pub_admin = pub_io.clone();
+        forged_pub_admin[6] = 1;
+        forged_pub_admin[7] = 0;
+        assert!(verify_slab_circuit(
+            &circuit,
+            &forged_pub_admin,
+            b"reasons/wfs-dual-rank/v1",
+            BinZkProfile::Everyday80,
+            mode,
+            &decoded,
+        )
+        .is_err());
 
-    let mut forged_pub_conflict = pub_io.clone();
-    forged_pub_conflict[10] = 1;
-    forged_pub_conflict[13] = 1;
-    assert!(verify_slab_circuit(
-        &circuit,
-        &forged_pub_conflict,
-        b"reasons/wfs-dual-rank/v1",
-        BinZkProfile::Everyday80,
-        ZkPcsMode::CosetBaseFold,
-        &decoded,
-    )
-    .is_err());
+        let mut forged_pub_conflict = pub_io.clone();
+        forged_pub_conflict[10] = 1;
+        forged_pub_conflict[13] = 1;
+        assert!(verify_slab_circuit(
+            &circuit,
+            &forged_pub_conflict,
+            b"reasons/wfs-dual-rank/v1",
+            BinZkProfile::Everyday80,
+            mode,
+            &decoded,
+        )
+        .is_err());
+    }
 
     let ranks = [0u64, 1, 2, 3, u64::MAX - 1, u64::MAX];
 

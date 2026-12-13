@@ -43,6 +43,9 @@ def pullL (f : Nat → R1csLin) (w : Nat → Fp61) : Nat → Fp61 := fun i => ev
 def substRowL (f : Nat → R1csLin) (r : R1csQuadRow) : R1csQuadRow :=
   ⟨substLinL f r.a, substLinL f r.b, substLinL f r.c⟩
 
+def substSealL (f : Nat → R1csLin) (s : R1csSeal) : R1csSeal :=
+  ⟨s.hdr.map (substLinL f), s.bodyBits.map (substLinL f), s.digest.map (substLinL f)⟩
+
 private theorem ofNat0 : Fp61.ofNat 0 = (CommRingOps.zero : Fp61) := rfl
 
 theorem substLinL_fold (f : Nat → R1csLin) (w : Nat → Fp61) :
@@ -65,6 +68,13 @@ theorem evalR1csLin_substLinL (f : Nat → R1csLin) (l : R1csLin) (w : Nat → F
 theorem evalR1csQuadRow_substRowL (f : Nat → R1csLin) (r : R1csQuadRow) (w : Nat → Fp61) :
     evalR1csQuadRow (substRowL f r) w = evalR1csQuadRow r (pullL f w) := by
   simp only [substRowL, evalR1csQuadRow, evalR1csLin_substLinL]
+
+theorem evalR1csSeal_substSealL (f : Nat → R1csLin) (s : R1csSeal) (w : Nat → Fp61) :
+    evalR1csSeal (substSealL f s) w = evalR1csSeal s (pullL f w) := by
+  simp only [substSealL, evalR1csSeal, List.length_map, List.map_map]
+  have hfn : (fun l => (evalR1csLin l w).val) ∘ substLinL f = fun l => (evalR1csLin l (pullL f w)).val := by
+    funext l; simp [Function.comp, evalR1csLin_substLinL]
+  rw [hfn]
 
 /-! ## 2. Tautological rows -/
 
@@ -172,10 +182,11 @@ def imageStep (t : R1csTape) (p : Placement)
 def placeImages (t : R1csTape) (p : Placement) : Array R1csLin × Array (Option Nat) × Nat :=
   (List.range (max t.numWires (p.params.length + p.inputs.length))).foldl (imageStep t p) (#[], #[], p.start)
 
-/-- A placed template: its rows and steps in target wires, and its fresh base wires. -/
+/-- A placed template: its rows, seals and steps in target wires, and its fresh base wires. -/
 structure Placed where
   map : Nat → R1csLin
   rows : List R1csQuadRow
+  seals : List R1csSeal
   muls : List R1csMulStep
   baseIds : List Nat
   next : Nat
@@ -186,13 +197,23 @@ def place (t : R1csTape) (p : Placement) : Placed :=
   let fresh := fun i => st.2.1.getD i none
   { map := f
     rows := placeRows f t.rows
+    seals := t.seals.map (substSealL f)
     muls := t.muls.filterMap fun m => (fresh m.dst).map fun j => ⟨j, substLinL f m.a, substLinL f m.b, 0⟩
     baseIds := t.baseIds.filterMap fresh
     next := st.2.2 }
 
+def placedHolds (p : Placed) (w : Nat → Fp61) : Bool :=
+  p.rows.all (fun r => evalR1csQuadRow r w) &&
+  p.seals.all (fun s => evalR1csSeal s w)
+
 theorem evalRows_place (t : R1csTape) (p : Placement) (w : Nat → Fp61) :
-    (place t p).rows.all (fun r => evalR1csQuadRow r w) = evalR1csTape t (pullL (place t p).map w) :=
-  evalRows_placeRows _ _ w
+    placedHolds (place t p) w = evalR1csTape t (pullL (place t p).map w) := by
+  unfold placedHolds evalR1csTape place
+  simp only [evalRows_placeRows, List.all_map]
+  congr 1
+  apply List.all_congr rfl
+  intro s
+  simp only [Function.comp, evalR1csSeal_substSealL]
 
 /-! ### The images of parameters and inputs -/
 
@@ -277,12 +298,16 @@ def depthPass (numWires : Nat) (muls : List R1csMulStep) : List R1csMulStep × L
 def assemble (parts : List Placed) (numWires : Nat) : R1csTape :=
   let d := depthPass numWires (parts.flatMap (·.muls))
   { numTicks := 0, numOrders := parts.length, baseIds := parts.flatMap (·.baseIds),
-    numWires := numWires, wireDepth := d.2, muls := d.1, rows := parts.flatMap (·.rows) }
+    numWires := numWires, wireDepth := d.2, muls := d.1, rows := parts.flatMap (·.rows),
+    seals := parts.flatMap (·.seals) }
 
-/-- **Composition**: the assembled tape holds at `w` exactly when every placed part's rows do. -/
+/-- **Composition**: the assembled tape holds at `w` exactly when every placed part's rows and seals do. -/
 theorem evalR1csTape_assemble (parts : List Placed) (numWires : Nat) (w : Nat → Fp61) :
     evalR1csTape (assemble parts numWires) w = true ↔
-      ∀ p ∈ parts, p.rows.all (fun r => evalR1csQuadRow r w) = true := by
-  simp only [evalR1csTape, assemble, List.all_flatMap, List.all_eq_true]
+      ∀ p ∈ parts, placedHolds p w = true := by
+  simp only [evalR1csTape, assemble, placedHolds, Bool.and_eq_true, List.all_flatMap, List.all_eq_true]
+  constructor
+  · rintro ⟨hR, hS⟩ p hp; exact ⟨hR p hp, hS p hp⟩
+  · intro h; exact ⟨fun p hp => (h p hp).1, fun p hp => (h p hp).2⟩
 
 end Dsig.DarkCoord

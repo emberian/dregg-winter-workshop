@@ -21,7 +21,7 @@
 //! `(num_rows, chain_rows)` shape ([`pinned_gate_shapes`]) and run by `dsig_slab::slab_circuit`.
 //! No constraint is written here: this module fills the witness and names the public words.
 
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::{DIGEST_BYTES, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_slab::blinded_port::{digest50_pub_words, salt_words, turboshake12_commit_trace};
@@ -655,9 +655,8 @@ mod tests {
         .expect("honest split-vault upgrade satisfies floor and ready-exit liveness");
 
         for (profile, mode) in [
-            (BinZkProfile::Everyday80, ZkPcsMode::Ligero),
-            (BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold),
-            (BinZkProfile::Standard128, ZkPcsMode::CosetBaseFold),
+            (BinZkProfile::Everyday80, ZkPcsMode::Uniform),
+            (BinZkProfile::Standard128, ZkPcsMode::Uniform),
         ] {
             let spec = SymbolicUpgradeFloorSpec {
                 floor_limit,
@@ -703,7 +702,7 @@ mod tests {
             chain_rows: true,
             upgrade_commit,
             profile: BinZkProfile::Everyday80,
-            mode: ZkPcsMode::CosetBaseFold,
+            mode: ZkPcsMode::Uniform,
         };
 
         // 1. Honest witness simulator refuses `new_limit = floor_limit + 1`.
@@ -767,7 +766,7 @@ mod tests {
             chain_rows: true,
             upgrade_commit,
             profile: BinZkProfile::Everyday80,
-            mode: ZkPcsMode::Ligero,
+            mode: ZkPcsMode::Uniform,
         };
 
         // 1. Honest simulator refuses `u64` wraparound deposit `(u64::MAX - 10) + 20`.
@@ -832,7 +831,7 @@ mod tests {
             chain_rows: true,
             upgrade_commit: dead_commit,
             profile: BinZkProfile::Everyday80,
-            mode: ZkPcsMode::CosetBaseFold,
+            mode: ZkPcsMode::Uniform,
         };
         let dead_wit = SymbolicUpgradeWitness {
             new_limit,

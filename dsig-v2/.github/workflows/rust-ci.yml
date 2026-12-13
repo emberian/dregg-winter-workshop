@@ -28,7 +28,7 @@ jobs:
           - dsig-lattice-pcs
           - dsig-ring-switch
           - dsig-vulkan
-          - dsig-zkstripe
+          - dsig-calltree
           - dsig-certs
           - dsig-realcrypto
           - dsig-satkat

@@ -24,13 +24,15 @@
 //!    No constraint is authored here: this module only specializes, packs witness words, and
 //!    delegates proving/verification to `dsig_slab::slab_circuit`.
 
-use dsig_binfield::BinZkProfile;
-use dsig_field::keccak::{DIGEST_BYTES, Digest as Digest50, RC, digest50_to_words, round as keccak_round, turboshake256};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinZkProfile};
+use dsig_field::keccak::{DIGEST_BYTES, Digest as Digest50, RC, digest50_framed, digest50_to_words, round as keccak_round, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
 use dsig_slab::zk::ZkPcsMode;
+
+use crate::sem_vm::{SemOutcome, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof};
 
 const PROTOCOL_MEMBRANE: &[u8] = b"panzk-zkvm/residual-membrane/v2";
 
@@ -559,6 +561,8 @@ const SLBC_VAULT_CAVEAT_FLOOR200: &[u8] =
     include_bytes!("../descriptors/futamura_membrane_vault_caveat_floor200.slbc");
 const SLBC_LCNF_MULTIBLOCK_XOR_EQ: &[u8] =
     include_bytes!("../descriptors/futamura_membrane_lcnf_multiblock_xor_eq.slbc");
+const SLBC_DARK_FBA_CLEARING_H10: &[u8] =
+    include_bytes!("../descriptors/futamura_membrane_dark_fba_h10.slbc");
 
 pub(crate) fn canonical_vault_caveat_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
     let tables = vec![vec![5, 10, 25, 50], vec![1, 2, 3, 5]];
@@ -610,6 +614,50 @@ fn canonical_lcnf_multiblock_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
     )
 }
 
+/// 10-hole Dark FBA uniform-price clearing membrane matching
+/// `Dsig.Compiler.DarkFbaMembraneEmit.darkFbaClearingSpec` (`pub_static = [256]`):
+/// - `hidden[0]`: `min_price_minus_1` (`0` for buyers; `ask - 1` for sellers)
+/// - `hidden[1]`: `max_price_plus_1` (`bid + 1` for buyers; `u64::MAX` for sellers)
+/// - `holes[0..10]`: `dark_clearing_vector` (`[price, tick, volume, auction_id[0..7]]`)
+pub fn canonical_dark_fba_clearing_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
+    let lo_ok = MembraneExpr::bin_op(
+        WordLcnfBinOp::Ltu64,
+        MembraneExpr::HiddenState(0),
+        MembraneExpr::Hole(0),
+    );
+    let hi_ok = MembraneExpr::bin_op(
+        WordLcnfBinOp::Ltu64,
+        MembraneExpr::Hole(0),
+        MembraneExpr::HiddenState(1),
+    );
+    let tick_ok = MembraneExpr::bin_op(
+        WordLcnfBinOp::Ltu64,
+        MembraneExpr::Hole(1),
+        MembraneExpr::PubStatic(0),
+    );
+    let vol_ok = MembraneExpr::bin_op(
+        WordLcnfBinOp::Ltu64,
+        MembraneExpr::Const64(0),
+        MembraneExpr::Hole(2),
+    );
+    let ok = MembraneExpr::bin_op(
+        WordLcnfBinOp::And64,
+        MembraneExpr::bin_op(WordLcnfBinOp::And64, lo_ok, hi_ok),
+        MembraneExpr::bin_op(WordLcnfBinOp::And64, tick_ok, vol_ok),
+    );
+    let cleared_quote =
+        MembraneExpr::bin_op(WordLcnfBinOp::Mul64, MembraneExpr::Hole(0), MembraneExpr::Hole(2));
+    (
+        vec![],
+        BushelMembraneSpec {
+            num_pub_static: 1,
+            num_hidden_state: 2,
+            num_holes: 10,
+            outputs: vec![ok, cleared_quote],
+        },
+    )
+}
+
 fn lookup_pinned_residual_slbc(
     tables: &[Vec<u64>],
     num_hidden_state: usize,
@@ -618,12 +666,14 @@ fn lookup_pinned_residual_slbc(
 ) -> Option<&'static [u8]> {
     let (vt, vs) = canonical_vault_caveat_spec();
     let (lt, ls) = canonical_lcnf_multiblock_spec();
+    let (dt, ds) = canonical_dark_fba_clearing_spec();
     let target_xor = 0x1000_0000_0000_0000u64 ^ 0xDEAD_BEEF_CAFE_BABEu64;
 
-    let candidates: [(&[Vec<u64>], &BushelMembraneSpec, &[u64], &'static [u8]); 3] = [
+    let candidates: [(&[Vec<u64>], &BushelMembraneSpec, &[u64], &'static [u8]); 4] = [
         (&vt, &vs, &[0u64, 0x3, 100], SLBC_VAULT_CAVEAT_ACTIVE),
         (&vt, &vs, &[0u64, 0x3, 200], SLBC_VAULT_CAVEAT_FLOOR200),
         (&lt, &ls, &[target_xor], SLBC_LCNF_MULTIBLOCK_XOR_EQ),
+        (&dt, &ds, &[256u64], SLBC_DARK_FBA_CLEARING_H10),
     ];
 
     for (cand_tables, cand_spec, cand_pub, slbc) in candidates {
@@ -1245,7 +1295,12 @@ pub fn prove_membrane_fill_with_mode(
         outputs,
     };
     let pub_io = membrane_pub_io(&stmt);
-    let mut rng = XofRng::from_seed(seed);
+    let fresh = crate::fresh_zk_seed(b"panzk-zkvm/residual_membrane/fresh-seed/v1", seed)
+        .map_err(|e| MembraneError::Rejected {
+            coprocessor: "rng",
+            reason: format!("operating-system entropy unavailable: {e}"),
+        })?;
+    let mut rng = XofRng::from_seed(fresh);
     let proof = prove_slab_circuit(&vk.circuit, &pub_io, &witness, &membrane_context(&stmt), profile, mode, &mut rng)
         .map_err(MembraneError::Circuit)?;
     Ok((stmt, proof))
@@ -1286,7 +1341,7 @@ pub fn prove_membrane_fill(
     profile: BinZkProfile,
     seed: [u8; 32],
 ) -> Result<(MembraneFillStatement, MembraneFillProof), MembraneError> {
-    prove_membrane_fill_with_mode(captured, counterparty_holes, profile, ZkPcsMode::Ligero, seed)
+    prove_membrane_fill_with_mode(captured, counterparty_holes, profile, ZkPcsMode::Uniform, seed)
 }
 
 /// **Verify a Counterparty Membrane Fill Proof (`verify_membrane_fill`)** against public
@@ -1297,7 +1352,378 @@ pub fn verify_membrane_fill(
     profile: BinZkProfile,
     proof: &MembraneFillProof,
 ) -> Result<(), MembraneError> {
-    verify_membrane_fill_with_mode(vk, stmt, profile, ZkPcsMode::Ligero, proof)
+    verify_membrane_fill_with_mode(vk, stmt, profile, ZkPcsMode::Uniform, proof)
+}
+
+// =================================================================================================
+// Expressive `SemDsl` (`SVB6` `.sembook`) + `DRGLINK/BUS/v1` (`commit48`) Residual Membranes
+// =================================================================================================
+
+/// Public verifying key (`vk_semdsl`) of a `SemDsl` (`SVB6` `.sembook`) residual membrane.
+///
+/// Backed by a Lean-emitted `SemVmProgram` book (`PanZk.Zkvm.SemDsl`), guaranteed **100%
+/// independent** of the maker's private `initial_arena`, `pre_root`, and `membrane_salt`.
+#[derive(Clone, Debug)]
+pub struct SemDslMembraneVk {
+    pub entry_region: usize,
+    pub fuel_limit: u64,
+    pub bus_schema: u64,
+    pub book_digest: BinDigest,
+    pub vk_digest: Digest50,
+    sembook_bytes: Vec<u8>,
+    program: SemVmProgram,
+}
+
+impl PartialEq for SemDslMembraneVk {
+    fn eq(&self, other: &Self) -> bool {
+        self.entry_region == other.entry_region
+            && self.fuel_limit == other.fuel_limit
+            && self.bus_schema == other.bus_schema
+            && self.book_digest == other.book_digest
+            && self.vk_digest == other.vk_digest
+            && self.sembook_bytes == other.sembook_bytes
+    }
+}
+
+impl Eq for SemDslMembraneVk {}
+
+impl SemDslMembraneVk {
+    /// Load a Lean-emitted `SVB6` `SemDsl` `.sembook` and pin `(entry_region, fuel_limit, bus_schema)`.
+    pub fn from_sembook_bytes(
+        sembook_bytes: &[u8],
+        entry_region: usize,
+        fuel_limit: u64,
+        bus_schema: u64,
+    ) -> Result<Self, MembraneError> {
+        if fuel_limit == 0 {
+            return Err(MembraneError::Rejected {
+                coprocessor: "semdsl-vk",
+                reason: "fuel_limit must be positive".into(),
+            });
+        }
+        let program = SemVmProgram::from_lean_book_bytes(sembook_bytes).map_err(|e| {
+            MembraneError::Rejected {
+                coprocessor: "semdsl-book",
+                reason: format!("SemVmProgram decode failed: {e:?}"),
+            }
+        })?;
+        if entry_region >= program.regions().len() {
+            return Err(MembraneError::Rejected {
+                coprocessor: "semdsl-vk",
+                reason: "entry_region out of bounds".into(),
+            });
+        }
+        let book_digest = *program.book_digest();
+        let entry_le = (entry_region as u64).to_le_bytes();
+        let fuel_le = fuel_limit.to_le_bytes();
+        let schema_le = bus_schema.to_le_bytes();
+        let vk_digest = digest50_framed(
+            b"panzk-zkvm/semdsl-membrane/vk/v1",
+            &[&book_digest, &entry_le, &fuel_le, &schema_le],
+        );
+        Ok(Self {
+            entry_region,
+            fuel_limit,
+            bus_schema,
+            book_digest,
+            vk_digest,
+            sembook_bytes: sembook_bytes.to_vec(),
+            program,
+        })
+    }
+
+    pub fn sembook_bytes(&self) -> &[u8] {
+        &self.sembook_bytes
+    }
+
+    pub fn program(&self) -> &SemVmProgram {
+        &self.program
+    }
+
+    /// Canonical bounded `SMV1` wire encoding.
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = WireWriter::new();
+        out.raw(b"SMV1");
+        out.usize(self.entry_region);
+        out.u64(self.fuel_limit);
+        out.u64(self.bus_schema);
+        out.blob(&self.sembook_bytes);
+        out.finish()
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = WireReader::new(bytes)?;
+        if r.take(4)? != b"SMV1" {
+            return Err(WireError::Invalid("SemDsl membrane vk magic"));
+        }
+        let entry_region = r.usize()?;
+        let fuel_limit = r.u64()?;
+        let bus_schema = r.u64()?;
+        let sembook_bytes = r.blob(MAX_WIRE_BYTES)?;
+        r.end()?;
+        Self::from_sembook_bytes(sembook_bytes, entry_region, fuel_limit, bus_schema)
+            .map_err(|_| WireError::Invalid("SemDsl membrane vk decode"))
+    }
+}
+
+/// Captured two-boundary `SemDsl` residual membrane:
+/// publishes `(vk_semdsl, c_membrane)` and keeps `(initial_arena, membrane_salt)` private.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedSemDslMembrane {
+    pub vk_semdsl: SemDslMembraneVk,
+    pub c_membrane: Digest50,
+    pub pre_root: [u64; 4],
+    initial_arena: Vec<u64>,
+    membrane_salt: [u64; 4],
+}
+
+impl CapturedSemDslMembrane {
+    pub fn initial_arena(&self) -> &[u64] {
+        &self.initial_arena
+    }
+
+    pub fn membrane_salt(&self) -> &[u64; 4] {
+        &self.membrane_salt
+    }
+}
+
+/// Capture an expressive `SemDsl` (`SVB6`) residual membrane committing `initial_arena` into
+/// `C_membrane = TurboShake12("MEMBRANE_V1" || initial_arena || membrane_salt)`.
+pub fn capture_semdsl_membrane(
+    sembook_bytes: &[u8],
+    entry_region: usize,
+    fuel_limit: u64,
+    bus_schema: u64,
+    pre_root: [u64; 4],
+    initial_arena: &[u64],
+    membrane_salt: [u64; 4],
+) -> Result<CapturedSemDslMembrane, MembraneError> {
+    let vk_semdsl =
+        SemDslMembraneVk::from_sembook_bytes(sembook_bytes, entry_region, fuel_limit, bus_schema)?;
+    let c_membrane = commit_membrane_state(initial_arena, &membrane_salt);
+    Ok(CapturedSemDslMembrane {
+        vk_semdsl,
+        c_membrane,
+        pre_root,
+        initial_arena: initial_arena.to_vec(),
+        membrane_salt,
+    })
+}
+
+/// Public statement of a filled `SemDsl` residual membrane bound to a 48-byte `DRGLINK/BUS/v1`
+/// `bus_commit48` ([`BinDigest`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemDslMembraneFillStatement {
+    pub vk_digest: Digest50,
+    pub c_membrane: Digest50,
+    pub bus_schema: u64,
+    pub bus_commit48: BinDigest,
+    pub sem_statement: SemVmStatement,
+}
+
+impl SemDslMembraneFillStatement {
+    /// Project into [`MembraneFillStatement`] (`outputs = [1, ret0, settled_root[0..4]]`,
+    /// `counterparty_holes = [arg0, arg1]`) for uniform [`crate::co_receipt::HolePredicate`] checks.
+    pub fn to_membrane_fill_statement(&self) -> MembraneFillStatement {
+        let s = &self.sem_statement;
+        MembraneFillStatement {
+            vk_digest: self.vk_digest,
+            c_membrane: self.c_membrane,
+            counterparty_holes: vec![s.arg0, s.arg1],
+            outputs: vec![
+                u64::from(s.outcome == SemOutcome::Ok),
+                s.ret0,
+                s.settled_root[0],
+                s.settled_root[1],
+                s.settled_root[2],
+                s.settled_root[3],
+            ],
+        }
+    }
+
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = WireWriter::new();
+        out.raw(b"SMS1");
+        out.raw(&self.vk_digest);
+        out.raw(&self.c_membrane);
+        out.u64(self.bus_schema);
+        out.raw(&self.bus_commit48);
+        out.u64(self.sem_statement.entry_region);
+        out.u64(self.sem_statement.arg0);
+        out.u64(self.sem_statement.arg1);
+        out.u64(self.sem_statement.fuel_limit);
+        for w in self.sem_statement.pre_root {
+            out.u64(w);
+        }
+        out.u64(self.sem_statement.ret0);
+        out.u64(self.sem_statement.fuel_out);
+        out.u64(self.sem_statement.outcome as u64);
+        for w in self.sem_statement.settled_root {
+            out.u64(w);
+        }
+        out.finish()
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = WireReader::new(bytes)?;
+        if r.take(4)? != b"SMS1" {
+            return Err(WireError::Invalid("SemDsl membrane statement magic"));
+        }
+        let vk_digest = r.arr()?;
+        let c_membrane = r.arr()?;
+        let bus_schema = r.u64()?;
+        let bus_commit48: [u8; BIN_DIGEST_BYTES] = r.arr()?;
+        let entry_region = r.u64()?;
+        let arg0 = r.u64()?;
+        let arg1 = r.u64()?;
+        let fuel_limit = r.u64()?;
+        let pre_root = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+        let ret0 = r.u64()?;
+        let fuel_out = r.u64()?;
+        let outcome = SemOutcome::from_u64(r.u64()?)
+            .ok_or(WireError::Invalid("SemDsl membrane SemOutcome"))?;
+        let settled_root = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+        r.end()?;
+        Ok(Self {
+            vk_digest,
+            c_membrane,
+            bus_schema,
+            bus_commit48,
+            sem_statement: SemVmStatement {
+                entry_region,
+                arg0,
+                arg1,
+                fuel_limit,
+                pre_root,
+                ret0,
+                fuel_out,
+                outcome,
+                settled_root,
+            },
+        })
+    }
+}
+
+/// Hiding `SemVmZkProof` (`SVZ7`) of a counterparty `SemDsl` residual membrane fill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemDslMembraneFillProof {
+    pub zk_proof: SemVmZkProof,
+}
+
+impl SemDslMembraneFillProof {
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        self.zk_proof.to_bytes()
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        SemVmZkProof::from_bytes(bytes)
+            .map(|zk_proof| Self { zk_proof })
+            .ok_or(WireError::Invalid("SemDsl membrane SemVmZkProof"))
+    }
+}
+
+/// Execute and prove a hiding `SemDsl` residual membrane fill, binding `settled_root` into a
+/// 48-byte `DRGLINK/BUS/v1` commitment (`bus_commit256_to_digest48`).
+pub fn prove_semdsl_membrane_fill_with_mode(
+    captured: &CapturedSemDslMembrane,
+    arg0: u64,
+    arg1: u64,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<(SemDslMembraneFillStatement, SemDslMembraneFillProof), MembraneError> {
+    let vk = &captured.vk_semdsl;
+    let exec = vk
+        .program
+        .execute(
+            vk.entry_region as u64,
+            arg0,
+            arg1,
+            vk.fuel_limit,
+            captured.pre_root,
+            captured.initial_arena.clone(),
+        )
+        .map_err(|e: SemVmError| MembraneError::Rejected {
+            coprocessor: "semdsl-exec",
+            reason: format!("{e:?}"),
+        })?;
+    if exec.statement.outcome != SemOutcome::Ok {
+        return Err(MembraneError::Rejected {
+            coprocessor: "semdsl-outcome",
+            reason: format!("SemDsl membrane trapped or ran out of fuel: {:?}", exec.statement.outcome),
+        });
+    }
+    let fresh = crate::fresh_zk_seed(b"panzk-zkvm/semdsl_membrane/fresh-seed/v1", seed).map_err(|e| {
+        MembraneError::Rejected {
+            coprocessor: "rng",
+            reason: format!("operating-system entropy unavailable: {e}"),
+        }
+    })?;
+    let zk_proof = vk
+        .program
+        .prove_zk_with_mode(&exec, profile, mode, fresh)
+        .map_err(|e| MembraneError::Rejected {
+            coprocessor: "semdsl-prove",
+            reason: format!("{e:?}"),
+        })?;
+    let bus_commit48 =
+        crate::bus_commit256_to_digest48(vk.bus_schema, exec.statement.settled_root);
+    let stmt = SemDslMembraneFillStatement {
+        vk_digest: vk.vk_digest,
+        c_membrane: captured.c_membrane,
+        bus_schema: vk.bus_schema,
+        bus_commit48,
+        sem_statement: exec.statement,
+    };
+    Ok((stmt, SemDslMembraneFillProof { zk_proof }))
+}
+
+/// Verify a hiding `SemDsl` residual membrane fill proof and its 48-byte `DRGLINK/BUS/v1` binding.
+pub fn verify_semdsl_membrane_fill_with_mode(
+    vk: &SemDslMembraneVk,
+    stmt: &SemDslMembraneFillStatement,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    proof: &SemDslMembraneFillProof,
+) -> Result<(), MembraneError> {
+    if stmt.vk_digest != vk.vk_digest {
+        return Err(MembraneError::Rejected {
+            coprocessor: "semdsl-vk",
+            reason: "vk_digest mismatch".into(),
+        });
+    }
+    if stmt.bus_schema != vk.bus_schema {
+        return Err(MembraneError::Rejected {
+            coprocessor: "semdsl-bus",
+            reason: "bus_schema mismatch".into(),
+        });
+    }
+    let s = &stmt.sem_statement;
+    if s.entry_region != vk.entry_region as u64 || s.fuel_limit != vk.fuel_limit {
+        return Err(MembraneError::Rejected {
+            coprocessor: "semdsl-statement",
+            reason: "entry_region or fuel_limit mismatch".into(),
+        });
+    }
+    if s.outcome != SemOutcome::Ok {
+        return Err(MembraneError::Rejected {
+            coprocessor: "semdsl-outcome",
+            reason: "SemDsl membrane outcome is not Ok".into(),
+        });
+    }
+    let expected_commit48 = crate::bus_commit256_to_digest48(vk.bus_schema, s.settled_root);
+    if stmt.bus_commit48 != expected_commit48 {
+        return Err(MembraneError::Rejected {
+            coprocessor: "semdsl-bus",
+            reason: "bus_commit48 does not match settled_root".into(),
+        });
+    }
+    vk.program
+        .verify_zk_with_mode(s, profile, mode, &proof.zk_proof)
+        .map_err(|e| MembraneError::Rejected {
+            coprocessor: "semdsl-verify",
+            reason: format!("{e:?}"),
+        })
 }
 
 #[cfg(test)]
@@ -1383,22 +1809,22 @@ mod tests {
         assert_eq!(stmt.outputs, vec![1, 325]);
         verify_membrane_fill(&captured.vk_residual, &stmt, BinZkProfile::Everyday80, &proof).unwrap();
 
-        // Also exercise CosetBaseFold PCS mode!
-        let (stmt_cbf, proof_cbf) = prove_membrane_fill_with_mode(
+        // Also exercise Standard128 + Uniform PCS mode!
+        let (stmt_std, proof_std) = prove_membrane_fill_with_mode(
             &captured,
             &holes_active,
-            BinZkProfile::Everyday80,
-            ZkPcsMode::CosetBaseFold,
+            BinZkProfile::Standard128,
+            ZkPcsMode::Uniform,
             [0xA2; 32],
         )
         .unwrap();
-        assert_eq!(stmt_cbf.outputs, vec![1, 325]);
+        assert_eq!(stmt_std.outputs, vec![1, 325]);
         verify_membrane_fill_with_mode(
             &captured.vk_residual,
-            &stmt_cbf,
-            BinZkProfile::Everyday80,
-            ZkPcsMode::CosetBaseFold,
-            &proof_cbf,
+            &stmt_std,
+            BinZkProfile::Standard128,
+            ZkPcsMode::Uniform,
+            &proof_std,
         )
         .unwrap();
 

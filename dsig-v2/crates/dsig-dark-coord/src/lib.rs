@@ -16,9 +16,15 @@ pub mod committee;
 pub mod dark_dispatch;
 pub mod dark_fba;
 pub mod gr128_flow_fba;
-mod poseidon2;
+pub mod pq_adaptor_sig;
+pub mod pq_vdf;
 mod proof;
+pub mod proof_workpool;
+pub mod rlwe_ipfe;
+mod seal;
+pub mod sec_gated_release;
 pub mod tape_loader;
+pub mod vole_psi;
 mod witness;
 
 pub use dsig_field::keccak::Digest;

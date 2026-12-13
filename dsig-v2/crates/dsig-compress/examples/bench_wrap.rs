@@ -194,7 +194,12 @@ fn main() {
                     "           stages: gkr {gkr_ms:.1} + batch {batch_ms:.1} + bridge parity {bridge_ms:.1} + lattice opening (including bridge weight) {open_ms:.1} ms"
                 );
                 let o = &decoded.opening;
-                let sc_b = (o.sumcheck_msgs.len() * 3 + o.sumcheck_p4.len() + 1) * 40 + 17;
+                let fb_b = if o.fastbool_proj.is_some() {
+                    dsig_lattice_pcs::fastbool::FASTBOOL_PROJ_WIRE_BYTES
+                } else {
+                    0
+                };
+                let sc_b = fb_b + o.sumcheck_msgs.wire_bytes() + 40 + 17;
                 let row_b = o.row_evals.len() * 40;
                 let uv_b = o.u_v.len() * RING71_WIRE_BYTES;
                 let mut lab_t_b = 0usize;

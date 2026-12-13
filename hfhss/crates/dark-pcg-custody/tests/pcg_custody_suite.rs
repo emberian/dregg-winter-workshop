@@ -118,7 +118,7 @@ fn sum3(v: [&[u64]; 3], k: usize) -> u64 {
 
 #[test]
 fn silent_triples_are_correct_and_authenticated() {
-    let (c, pp) = three_custodians();
+    let (mut c, pp) = three_custodians();
     let t: [TripleShare; 3] = std::array::from_fn(|i| c[i].triples(&pp, 5).unwrap());
     let alpha = c[0].alpha_share() + c[1].alpha_share() + c[2].alpha_share();
     for k in 0..RING_N {
@@ -132,8 +132,10 @@ fn silent_triples_are_correct_and_authenticated() {
     for i in 0..3 {
         assert_eq!(t[i].x.rep.own, t[(i + 1) % 3].x.rep.prev);
     }
-    let t2: [TripleShare; 3] = std::array::from_fn(|i| c[i].triples(&pp, 6).unwrap());
-    assert_eq!(sacrifice_check(&c, &t, &t2), Ok(()));
+    let comp: Vec<Ext3CompanionShare> = (0..3).map(|i| c[i].companion_triples(&pp, 6).unwrap()).collect();
+    let session_id = [0x5Au8; 32];
+    assert_eq!(sacrifice_check(&mut c, &session_id, &t, comp), Ok(()));
+    assert_eq!(c[0].companion_triples(&pp, 6).err(), Some(PcgError::Punctured(6)));
 }
 
 #[test]
@@ -158,14 +160,118 @@ fn direct_stream_scales_with_exact_len_and_pair_known_auth() {
 
 #[test]
 fn sacrifice_and_mac_catch_tampering() {
-    let (c, pp) = three_custodians();
-    let mk = |b| -> [TripleShare; 3] { std::array::from_fn(|i| c[i].triples_len(&pp, b, 256).unwrap()) };
-    let mut t = mk(9);
+    let (mut c, pp) = three_custodians();
+    let mk = |c: &[CustodianPcg; 3], b| -> [TripleShare; 3] {
+        std::array::from_fn(|i| c[i].triples_len(&pp, b, 256).unwrap())
+    };
+    let mk_comp = |c: &[CustodianPcg; 3], b| -> Vec<Ext3CompanionShare> {
+        (0..3).map(|i| c[i].companion_triples_ext3(&pp, b, 256).unwrap()).collect()
+    };
+    let sid1 = [0x11u8; 32];
+    let mut t = mk(&c, 9);
     t[1].z[123] = field::add(t[1].z[123], 1);
-    assert_eq!(sacrifice_check(&c, &t, &mk(10)), Err(PcgError::TripleCheck));
-    let mut t = mk(9);
+    let comp10 = mk_comp(&c, 10);
+    assert_eq!(sacrifice_check(&mut c, &sid1, &t, comp10), Err(PcgError::TripleCheck));
+    // Companion batch 10 is burned even on failed sacrifice!
+    assert_eq!(c[1].companion_triples_ext3(&pp, 10, 256).err(), Some(PcgError::Punctured(10)));
+
+    let sid2 = [0x22u8; 32];
+    let mut t = mk(&c, 9);
     t[2].x.val[77] = field::add(t[2].x.val[77], 3);
-    assert_eq!(sacrifice_check(&c, &t, &mk(10)), Err(PcgError::MacCheck));
+    let comp11 = mk_comp(&c, 11);
+    assert_eq!(sacrifice_check(&mut c, &sid2, &t, comp11), Err(PcgError::MacCheck));
+    assert_eq!(c[2].companion_triples_ext3(&pp, 11, 256).err(), Some(PcgError::Punctured(11)));
+}
+
+#[test]
+fn salted_ext3_sacrifice_rejects_rushing_commit_tamper_and_burns_companion_batch() {
+    let mut rng = OsEntropy::open().unwrap();
+    let session_id = rng.seed32();
+    let n_parties = 5usize;
+    let mut commits = Vec::with_capacity(n_parties);
+    let mut openings = Vec::with_capacity(n_parties);
+    for i in 0..n_parties {
+        let salt = rng.seed32();
+        let coin_share = rng.seed32();
+        commits.push(SacrificeCoinCommit::commit(&session_id, i, &salt, &coin_share));
+        openings.push(SacrificeCoinOpening {
+            party_id: i,
+            salt,
+            coin_share,
+        });
+    }
+    let (r_ok, _) = verify_sacrifice_commits_and_derive_ext3(&session_id, &commits, &openings)
+        .expect("honest salted openings must verify");
+    assert_ne!(r_ok, field::Ext3::ZERO);
+
+    // 1) Rushing / tampered coin_share after committing fails with CommitMismatch.
+    let mut bad_coin = openings.clone();
+    bad_coin[2].coin_share[0] ^= 0x01;
+    assert_eq!(
+        verify_sacrifice_commits_and_derive_ext3(&session_id, &commits, &bad_coin),
+        Err(PcgError::CommitMismatch)
+    );
+
+    // 2) Tampered salt fails with CommitMismatch.
+    let mut bad_salt = openings.clone();
+    bad_salt[0].salt[31] ^= 0x80;
+    assert_eq!(
+        verify_sacrifice_commits_and_derive_ext3(&session_id, &commits, &bad_salt),
+        Err(PcgError::CommitMismatch)
+    );
+
+    // 3) Tampered party_id (cross-party replay) fails with CommitMismatch.
+    let mut bad_pid = openings.clone();
+    bad_pid[1].party_id = 2;
+    assert_eq!(
+        verify_sacrifice_commits_and_derive_ext3(&session_id, &commits, &bad_pid),
+        Err(PcgError::CommitMismatch)
+    );
+
+    // 4) Cross-session replay (mismatched session_id) fails with CommitMismatch.
+    let mut wrong_session = session_id;
+    wrong_session[0] ^= 0xFF;
+    assert_eq!(
+        verify_sacrifice_commits_and_derive_ext3(&wrong_session, &commits, &openings),
+        Err(PcgError::CommitMismatch)
+    );
+
+    // 5) Companion batch_id is permanently punctured on every custodian after sacrifice_check,
+    //    and companion z / x tampering is caught under 183-bit Ext3 challenges.
+    let (mut c, pp) = three_custodians();
+    let t: [TripleShare; 3] = std::array::from_fn(|i| c[i].triples_len(&pp, 100, 128).unwrap());
+    let comp: Vec<Ext3CompanionShare> = (0..3)
+        .map(|i| c[i].companion_triples_ext3(&pp, 101, 128).unwrap())
+        .collect();
+    assert_eq!(sacrifice_check(&mut c, &session_id, &t, comp), Ok(()));
+    for i in 0..3 {
+        assert_eq!(
+            c[i].companion_triples_ext3(&pp, 101, 128).err(),
+            Some(PcgError::Punctured(101))
+        );
+        assert_eq!(
+            c[i].triples_len(&pp, 101, 128).err(),
+            Some(PcgError::Punctured(101))
+        );
+    }
+    // Primary batch 100 survives unpunctured!
+    let t_still_ok: [TripleShare; 3] = std::array::from_fn(|i| c[i].triples_len(&pp, 100, 128).unwrap());
+    let mut bad_comp_z: Vec<Ext3CompanionShare> = (0..3)
+        .map(|i| c[i].companion_triples_ext3(&pp, 102, 128).unwrap())
+        .collect();
+    bad_comp_z[0].z[2][17] = field::add(bad_comp_z[0].z[2][17], 1);
+    assert_eq!(
+        sacrifice_check(&mut c, &session_id, &t_still_ok, bad_comp_z),
+        Err(PcgError::TripleCheck)
+    );
+    let mut bad_comp_x: Vec<Ext3CompanionShare> = (0..3)
+        .map(|i| c[i].companion_triples_ext3(&pp, 103, 128).unwrap())
+        .collect();
+    bad_comp_x[1].x[1].val[9] = field::add(bad_comp_x[1].x[1].val[9], 5);
+    assert_eq!(
+        sacrifice_check(&mut c, &session_id, &t_still_ok, bad_comp_x),
+        Err(PcgError::MacCheck)
+    );
 }
 
 #[test]
@@ -206,12 +312,15 @@ fn generalized_cnf_committees_triples_macs_dots_and_sacrifice() {
         (7, 3, 64),
         (64, 1, 16),
     ] {
-        let (c, pp, _) = n_custodians(n_parties, threshold);
+        let (mut c, pp, _) = n_custodians(n_parties, threshold);
         assert_eq!(c.len(), n_parties);
         let alpha = c.iter().fold(Ext5::ZERO, |acc, p| acc + p.alpha_share());
 
         let t: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 11, len).unwrap()).collect();
-        let t2: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 12, len).unwrap()).collect();
+        let comp12: Vec<Ext3CompanionShare> = c
+            .iter()
+            .map(|p| p.companion_triples_ext3(&pp, 12, len).unwrap())
+            .collect();
 
         let xs: Vec<&[u64]> = t.iter().map(|s| s.x.val.as_slice()).collect();
         let ys: Vec<&[u64]> = t.iter().map(|s| s.y.val.as_slice()).collect();
@@ -246,15 +355,29 @@ fn generalized_cnf_committees_triples_macs_dots_and_sacrifice() {
             assert_eq!(m_sum, alpha.mul_base_u64(v), "pair_known_auth mac for ({threshold}, {n_parties}) subset {pair}");
         }
 
-        // N-party sacrifice accepts honest triples and rejects tampering.
-        assert_eq!(sacrifice_check(&c, &t, &t2), Ok(()));
+        // N-party salted Ext3 sacrifice accepts honest triples, burns companion batch, and rejects tampering.
+        let sid = [n_parties as u8; 32];
+        assert_eq!(sacrifice_check(&mut c, &sid, &t, comp12), Ok(()));
+        assert_eq!(
+            c[0].companion_triples_ext3(&pp, 12, len).err(),
+            Some(PcgError::Punctured(12))
+        );
+
         let mut bad_z: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 11, len).unwrap()).collect();
         bad_z[n_parties - 1].z[len / 2] = field::add(bad_z[n_parties - 1].z[len / 2], 1);
-        assert_eq!(sacrifice_check(&c, &bad_z, &t2), Err(PcgError::TripleCheck));
+        let comp13: Vec<Ext3CompanionShare> = c
+            .iter()
+            .map(|p| p.companion_triples_ext3(&pp, 13, len).unwrap())
+            .collect();
+        assert_eq!(sacrifice_check(&mut c, &sid, &bad_z, comp13), Err(PcgError::TripleCheck));
 
         let mut bad_x: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 11, len).unwrap()).collect();
         bad_x[n_parties / 2].x.val[0] = field::add(bad_x[n_parties / 2].x.val[0], 7);
-        assert_eq!(sacrifice_check(&c, &bad_x, &t2), Err(PcgError::MacCheck));
+        let comp14: Vec<Ext3CompanionShare> = c
+            .iter()
+            .map(|p| p.companion_triples_ext3(&pp, 14, len).unwrap())
+            .collect();
+        assert_eq!(sacrifice_check(&mut c, &sid, &bad_x, comp14), Err(PcgError::MacCheck));
     }
 }
 

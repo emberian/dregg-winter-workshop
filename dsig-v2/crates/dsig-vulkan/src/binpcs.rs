@@ -1,0 +1,2963 @@
+//! Phase-F 48-byte addressed `BinMerkleTree`, `GF(2^64)` Möbius + Lin–Chung–Han additive
+//! Reed–Solomon coset encoder, and VRAM-resident BaseFold lockstep sumcheck + codeword folding
+//! GPU provers for `BinPcs`, `PrefixBinPcs` (transparent, hiding, and split DA/trace), and
+//! `UniformPlan` (`ZKU1`).
+//!
+//! Zero silent CPU fallbacks: every GPU entry point requires a Vulkan device with `shaderInt64`
+//! and compute subgroup size 32 (`VK_EXT_subgroup_size_control`), returning a typed [`Error`]
+//! otherwise. Commitments, transcripts, and proof bytes are 100% bit-for-bit identical to the
+//! CPU reference provers in `dsig-binfield`.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use dsig_binfield::merkle::{BIN_DIGEST_BYTES, BinDigest};
+use dsig_binfield::pcs::prefix::{
+    AcceleratedPrefixProverState, PrefixBinPcs, PrefixBinPcsAccelerator, PrefixBinPcsProof,
+    PrefixHidingError, PrefixOpeningCoins, PrefixProverState, SplitPrefixBinPcsProof,
+    SplitPrefixCommitment, TREE_SPLIT_TRACE, bind_split_statement_for_open,
+};
+use dsig_binfield::pcs::uniform::{UniformError, UniformPlan};
+use dsig_binfield::pcs::{
+    AcceleratedBinProverState, BinCommitment, BinPcsAccelerator, BinPcsError, BinPcsParams,
+    BinPcsProof, BinProverState, BoundStatement, OpeningCoins, OpeningEncoding, Subspaces,
+    TreeOpening, WordClaim, powers_alpha,
+};
+use dsig_binfield::poly::{StreamingEq, eq_table};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+
+use crate::merkle::{check_open_indices, octopus_sibling_nodes};
+use crate::{Buffer, Device, Error, Kernel, Step, copy_bytes_to_u32s, copy_bytes_to_words, to_u32, u32s_as_bytes, words_as_bytes};
+
+/// Exact byte stride of a Phase-F 48-byte addressed binary Merkle digest (`6` `u64` words, zero padding).
+pub(crate) const BIN_DIGEST_STRIDE_BYTES: usize = BIN_DIGEST_BYTES;
+/// Cached upper-tree cap (`2048` nodes = `96 KiB`, top 10 levels kept in host RAM).
+const CAP_NODES: usize = 2048;
+/// Sumcheck GPU-to-CPU handoff threshold (`1024` `BinExt` elements = `40 KiB` per table).
+const GPU_SUMCHECK_TAIL_ELEMS: usize = 1024;
+/// Maximum workgroups for atomicXor reduction kernels (balances occupancy vs atomic contention).
+const MAX_ATOMIC_GROUPS: usize = 2048;
+
+const MODE_MOBIUS_LDS: u32 = 0;
+const MODE_MOBIUS_GLOBAL: u32 = 1;
+const MODE_PACK_PREFIX_FIBERS: u32 = 2;
+const MODE_INTERLEAVE_EXT: u32 = 3;
+const MODE_DEINTERLEAVE_EXT: u32 = 4;
+
+const MODE_LANE_EVALS: u32 = 0;
+const MODE_BUILD_W_SINGLE: u32 = 1;
+const MODE_ACCUM_U: u32 = 2;
+const MODE_APPLY_PHI_INPLACE: u32 = 3;
+const MODE_ADD_WORD_DUAL: u32 = 4;
+
+const MODE_SC_MSG_GF64: u32 = 0;
+const MODE_SC_FOLD_GF64: u32 = 1;
+const MODE_SC_MSG_EXT: u32 = 2;
+const MODE_SC_FOLD_EXT: u32 = 3;
+const MODE_SC_ROW_MSG_GF64: u32 = 4;
+const MODE_SC_ROW_FOLD_GF64: u32 = 5;
+const MODE_SC_ROW_MSG_EXT: u32 = 6;
+const MODE_SC_ROW_FOLD_EXT: u32 = 7;
+
+#[inline(always)]
+fn check_sg32(dev: &Device) -> Result<(), Error> {
+    if !dev.info().has_subgroup_size_control_32 {
+        return Err(Error::Unsupported(
+            "VK_EXT_subgroup_size_control (compute subgroup size 32) not supported on this GPU",
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn groups_capped(dev: &Device, want: usize) -> Result<u32, Error> {
+    let cap = (dev.info().max_work_group_count_x as usize).min(65535).max(1);
+    to_u32(want.clamp(1, cap), "workgroups")
+}
+
+#[inline]
+fn atomic_groups(dev: &Device, items: usize, elems_per_wg: usize) -> Result<u32, Error> {
+    let cap = (dev.info().max_work_group_count_x as usize).min(MAX_ATOMIC_GROUPS).max(1);
+    to_u32(items.div_ceil(elems_per_wg).clamp(1, cap), "atomic workgroups")
+}
+
+#[inline]
+fn unpack_bin_digests(bytes: &[u8]) -> Vec<BinDigest> {
+    assert!(bytes.len().is_multiple_of(BIN_DIGEST_STRIDE_BYTES));
+    bytes
+        .chunks_exact(BIN_DIGEST_STRIDE_BYTES)
+        .map(|chunk| chunk.try_into().unwrap())
+        .collect()
+}
+
+#[inline]
+fn encode_ext_u32(e: BinExt, dst: &mut [u32]) {
+    for c in 0..5 {
+        let v = e.0[c].0;
+        dst[2 * c] = v as u32;
+        dst[2 * c + 1] = (v >> 32) as u32;
+    }
+}
+
+#[inline]
+fn decode_ext_u32(words: &[u32], idx: usize) -> BinExt {
+    let base = 10 * idx;
+    BinExt(core::array::from_fn(|c| {
+        let lo = words[base + 2 * c] as u64;
+        let hi = words[base + 2 * c + 1] as u64;
+        GF2_64(lo | (hi << 32))
+    }))
+}
+
+#[inline]
+fn pack_exts_u32(xs: &[BinExt]) -> Vec<u32> {
+    let mut out = vec![0u32; xs.len() * 10];
+    for (i, &e) in xs.iter().enumerate() {
+        encode_ext_u32(e, &mut out[10 * i..10 * i + 10]);
+    }
+    out
+}
+
+#[inline]
+fn unpack_exts_bytes(bytes: &[u8]) -> Vec<BinExt> {
+    assert!(bytes.len().is_multiple_of(BIN_EXT_BYTES));
+    bytes
+        .chunks_exact(BIN_EXT_BYTES)
+        .map(|chunk| {
+            BinExt(core::array::from_fn(|c| {
+                let off = 8 * c;
+                GF2_64(u64::from_le_bytes(chunk[off..off + 8].try_into().unwrap()))
+            }))
+        })
+        .collect()
+}
+
+#[inline]
+fn pack_gf64_words(xs: &[GF2_64]) -> Vec<u64> {
+    xs.iter().map(|x| x.0).collect()
+}
+
+/// Pack `Subspaces` bases and coset offsets for `0..steps` into stride-32 `u64` entries:
+/// `out[s * 32 + 0] = offsets[s]`, `out[s * 32 + 1 + i] = twiddle_basis[s][i]`.
+pub(crate) fn pack_subspaces(subs: &Subspaces, steps: usize) -> Vec<u64> {
+    let mut out = vec![0u64; steps.max(1) * 32];
+    for s in 0..steps {
+        let base = s * 32;
+        out[base] = subs.twiddle(s, 0).0;
+        let basis = subs.step_basis(s);
+        assert!(basis.len() <= 31, "Subspaces dimension exceeds 31-bit GPU index range");
+        for (i, &b) in basis.iter().enumerate() {
+            out[base + 1 + i] = b.0;
+        }
+    }
+    out
+}
+
+/// Pack the 51.2 KiB (`80 x 16 x 10` `u32`) 4-bit nibble lookup table for `phi_alpha(x)`.
+fn pack_phi_nibble_lut(pows: &[BinExt; 320]) -> Vec<u32> {
+    let mut out = vec![0u32; 80 * 16 * 10];
+    for nib_g in 0..80usize {
+        let base_bit = 4 * nib_g;
+        let mut tab = [BinExt::ZERO; 16];
+        for v in 1..16usize {
+            tab[v] = tab[v & (v - 1)] ^ pows[base_bit + v.trailing_zeros() as usize];
+        }
+        for (v, &e) in tab.iter().enumerate() {
+            let off = (nib_g * 16 + v) * 10;
+            encode_ext_u32(e, &mut out[off..off + 10]);
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------------------------------------
+// Phase-F 48-Byte Addressed GPU Merkle Tree (`BinMerkleTree`, `TREE = 0..S-1`, `0x80`)
+// ------------------------------------------------------------------------------------------------
+
+/// A VRAM-resident Phase-F 48-byte addressed `TurboSHAKE256` Merkle tree, bit-identical to
+/// `dsig_binfield::merkle::BinMerkleTree`.
+pub struct GpuBinMerkleTree {
+    pub(crate) buffer: Buffer,
+    pub(crate) tree_id: u64,
+    pub(crate) leaves: usize,
+    pub(crate) root: BinDigest,
+    pub(crate) cap: Vec<BinDigest>,
+}
+
+impl GpuBinMerkleTree {
+    #[inline]
+    pub fn tree(&self) -> u64 {
+        self.tree_id
+    }
+
+    #[inline]
+    pub fn root(&self) -> BinDigest {
+        self.root
+    }
+
+    #[inline]
+    pub fn num_leaves(&self) -> usize {
+        self.leaves
+    }
+
+    /// The `2^min(depth, height)` canopy nodes `depth` levels below the root, left to right.
+    pub fn level(&self, dev: &Device, depth: usize) -> Result<Vec<BinDigest>, Error> {
+        let height = self.leaves.trailing_zeros() as usize;
+        let d = depth.min(height);
+        let start = 1usize << d;
+        let end = 2usize << d;
+        if end <= self.cap.len() {
+            return Ok(self.cap[start..end].to_vec());
+        }
+        let off = (start * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let len = ((end - start) * BIN_DIGEST_STRIDE_BYTES) as u64;
+        dev.run_with(&[Step::Download(&self.buffer, off, len)], |slices| unpack_bin_digests(slices[0]))
+    }
+
+    /// Gather only the Steiner/Octopus-deduplicated 48-byte sibling digests for sorted, strictly
+    /// increasing `indices` (`< 100 KiB` over PCIe instead of downloading the full node heap).
+    pub fn open(&self, dev: &Device, indices: &[usize]) -> Result<Vec<BinDigest>, Error> {
+        check_open_indices(self.leaves, indices)?;
+        let sib_nodes = octopus_sibling_nodes(self.leaves, indices);
+        if sib_nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.gather_nodes(dev, &sib_nodes)
+    }
+
+    /// Gather per-query canopy-path siblings (for `OpeningEncoding::CanopyPaths`) for `drawn`
+    /// indices (preserving drawn order & repeats) stopping `depth` levels below the root, in ONE
+    /// batched PCIe gather submission.
+    pub fn paths(&self, dev: &Device, drawn: &[usize], depth: usize) -> Result<Vec<BinDigest>, Error> {
+        let height = self.leaves.trailing_zeros() as usize;
+        let d = depth.min(height);
+        let path_len = height - d;
+        if path_len == 0 || drawn.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut nodes = Vec::with_capacity(drawn.len() * path_len);
+        for &idx in drawn {
+            if idx >= self.leaves {
+                return Err(Error::Shape(format!("leaf index {idx} >= {}", self.leaves)));
+            }
+            let mut node = self.leaves + idx;
+            for _ in d..height {
+                nodes.push(node ^ 1);
+                node /= 2;
+            }
+        }
+        self.gather_nodes(dev, &nodes)
+    }
+
+    /// Download leaf digests at arbitrary `indices` (preserving order).
+    pub fn leaf_digests(&self, dev: &Device, indices: &[usize]) -> Result<Vec<BinDigest>, Error> {
+        if indices.iter().any(|&i| i >= self.leaves) {
+            return Err(Error::Shape("leaf index exceeds the leaf count".into()));
+        }
+        let nodes: Vec<usize> = indices.iter().map(|&i| self.leaves + i).collect();
+        self.gather_nodes(dev, &nodes)
+    }
+
+    /// Download the full `2 * leaves` heap into host RAM (testing / diagnostics).
+    pub fn download_all(&self, dev: &Device) -> Result<Vec<BinDigest>, Error> {
+        let bytes = (2 * self.leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
+        dev.run_with(&[Step::Download(&self.buffer, 0, bytes)], |slices| unpack_bin_digests(slices[0]))
+    }
+
+    fn gather_nodes(&self, dev: &Device, nodes: &[usize]) -> Result<Vec<BinDigest>, Error> {
+        let mut remote_offsets: Vec<u64> = Vec::new();
+        for &node in nodes {
+            if node >= self.cap.len() {
+                remote_offsets.push((node * BIN_DIGEST_STRIDE_BYTES) as u64);
+            }
+        }
+        if remote_offsets.is_empty() {
+            return Ok(nodes.iter().map(|&n| self.cap[n]).collect());
+        }
+        let remote = dev.run_with(
+            &[Step::DownloadGather(&self.buffer, &remote_offsets, BIN_DIGEST_STRIDE_BYTES as u64)],
+            |slices| unpack_bin_digests(slices[0]),
+        )?;
+        let mut r_it = remote.into_iter();
+        let mut out = Vec::with_capacity(nodes.len());
+        for &node in nodes {
+            if node < self.cap.len() {
+                out.push(self.cap[node]);
+            } else {
+                out.push(r_it.next().expect("gathered sibling"));
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn append_bin_merkle_dispatches<'a>(
+    dev: &Device,
+    steps: &mut Vec<Step<'a>>,
+    rows: &'a Buffer,
+    nodes: &'a Buffer,
+    leaves: usize,
+    leaf_words: usize,
+    tree_id: u64,
+    row_stride: usize,
+) -> Result<(), Error> {
+    if tree_id >= 256 {
+        return Err(Error::Shape(format!("binary Merkle tree_id {tree_id} >= 256")));
+    }
+    if leaves == 0 || !leaves.is_power_of_two() || leaf_words == 0 {
+        return Err(Error::Shape(format!("invalid binary Merkle shape: leaves={leaves}, leaf_words={leaf_words}")));
+    }
+    steps.push(Step::Dispatch(
+        Kernel::BinMerkleLeaf,
+        vec![rows, nodes],
+        [
+            to_u32(leaves, "leaves")?,
+            to_u32(leaf_words, "leaf_words")?,
+            tree_id as u32,
+            to_u32(row_stride, "row_stride")?,
+        ],
+        groups_capped(dev, leaves.div_ceil(64))?,
+    ));
+    let mut width = leaves / 2;
+    let mut level = 1u32;
+    while width >= 1 {
+        let w32 = to_u32(width, "merkle width")?;
+        steps.push(Step::Dispatch(
+            Kernel::BinMerkleNode,
+            vec![nodes],
+            [w32, w32, tree_id as u32, level],
+            groups_capped(dev, width.div_ceil(64))?,
+        ));
+        width /= 2;
+        level += 1;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------
+// Möbius + LCH Additive-RS Coset Dispatches
+// ------------------------------------------------------------------------------------------------
+
+fn append_mobius_dispatches<'a>(
+    dev: &Device,
+    steps: &mut Vec<Step<'a>>,
+    data: &'a Buffer,
+    dummy: &'a Buffer,
+    num_rows: usize,
+    m: usize,
+) -> Result<(), Error> {
+    if m == 0 || num_rows == 0 {
+        return Ok(());
+    }
+    let blk_bits = m.min(11);
+    let total_blocks = num_rows << (m - blk_bits);
+    steps.push(Step::Dispatch8(
+        Kernel::BinPcsMobius,
+        vec![data, dummy, dummy],
+        [
+            MODE_MOBIUS_LDS,
+            to_u32(num_rows, "num_rows")?,
+            to_u32(m, "m")?,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        groups_capped(dev, total_blocks)?,
+    ));
+    let mut b0 = 11usize;
+    while b0 < m {
+        let k = (m - b0).min(4);
+        let total_groups = num_rows << (m - k);
+        steps.push(Step::Dispatch8(
+            Kernel::BinPcsMobius,
+            vec![data, dummy, dummy],
+            [
+                MODE_MOBIUS_GLOBAL,
+                to_u32(num_rows, "num_rows")?,
+                to_u32(m, "m")?,
+                to_u32(b0, "b0")?,
+                to_u32(k, "k_bits")?,
+                0,
+                0,
+                0,
+            ],
+            groups_capped(dev, total_groups.div_ceil(256))?,
+        ));
+        b0 += k;
+    }
+    Ok(())
+}
+
+/// Append LCH Additive-RS FFT dispatches over `num_rows` rows (`2^m` novel-basis coeffs -> `2^d`
+/// evaluations). Returns `false` if final codeword lands in `buf_a`, `true` if in `buf_b`.
+#[allow(clippy::too_many_arguments)]
+fn append_lch_fft_dispatches<'a>(
+    dev: &Device,
+    steps: &mut Vec<Step<'a>>,
+    coeffs: &'a Buffer,
+    buf_a: &'a Buffer,
+    buf_b: Option<&'a Buffer>,
+    tw_buf: &'a Buffer,
+    num_rows: usize,
+    m: usize,
+    d: usize,
+) -> Result<bool, Error> {
+    let c = d.min(10);
+    let s_cache = if d > c { (d - c).min(m) } else { 0 };
+    let total_tiles = num_rows << (d - c);
+    steps.push(Step::Dispatch8(
+        Kernel::BinPcsLchFft,
+        vec![coeffs, buf_a, tw_buf],
+        [
+            0u32,
+            to_u32(num_rows, "num_rows")?,
+            to_u32(m, "m")?,
+            to_u32(d, "d")?,
+            to_u32(s_cache, "s_cache")?,
+            0,
+            0,
+            0,
+        ],
+        groups_capped(dev, total_tiles)?,
+    ));
+    let mut s = s_cache;
+    let mut flip = false;
+    while s > 0 {
+        let b_buf = buf_b.expect("ping-pong FFT buffer required when s_cache > 0");
+        let g = s.min(3);
+        let s_top = s - 1;
+        let total_chunks = num_rows << (d - g - 5);
+        let (src, dst) = if !flip { (buf_a, b_buf) } else { (b_buf, buf_a) };
+        steps.push(Step::Dispatch8(
+            Kernel::BinPcsLchFft,
+            vec![src, dst, tw_buf],
+            [
+                g as u32,
+                to_u32(num_rows, "num_rows")?,
+                to_u32(m, "m")?,
+                to_u32(d, "d")?,
+                to_u32(s_top, "s_top")?,
+                0,
+                0,
+                0,
+            ],
+            groups_capped(dev, total_chunks.div_ceil(4))?,
+        ));
+        flip = !flip;
+        s -= g;
+    }
+    Ok(flip)
+}
+
+#[inline]
+fn fft_needs_pingpong(m: usize, d: usize) -> bool {
+    let c = d.min(10);
+    d > c && (d - c).min(m) > 0
+}
+
+// ------------------------------------------------------------------------------------------------
+// Direct Device Kernel APIs (BinMerkleTree, Möbius, LCH FFT, BaseFold Code Fold)
+// ------------------------------------------------------------------------------------------------
+
+impl Device {
+    /// Build a VRAM-resident Phase-F 48-byte addressed [`GpuBinMerkleTree`] directly over an
+    /// already device-resident `rows` buffer (`row_stride == 0` for fiber-major, `leaves` for
+    /// row-major Prefix codewords).
+    pub fn bin_merkle_tree_from_buffer(
+        &self,
+        tree_id: u64,
+        rows: &Buffer,
+        leaves: usize,
+        leaf_words: usize,
+        row_stride: usize,
+    ) -> Result<GpuBinMerkleTree, Error> {
+        if leaves == 0 || !leaves.is_power_of_two() || leaf_words == 0 {
+            return Err(Error::Shape(format!(
+                "invalid binary Merkle shape: leaves={leaves}, leaf_words={leaf_words}"
+            )));
+        }
+        let need_words: u64 = if row_stride == 0 {
+            (leaves as u64)
+                .checked_mul(leaf_words as u64)
+                .ok_or(Error::Vulkan(crate::VulkanError::OutOfBounds))?
+        } else {
+            if row_stride < leaves {
+                return Err(Error::Shape(format!(
+                    "strided binary Merkle row_stride {row_stride} < leaves {leaves}"
+                )));
+            }
+            ((leaf_words - 1) as u64)
+                .checked_mul(row_stride as u64)
+                .and_then(|base| base.checked_add(leaves as u64))
+                .ok_or(Error::Vulkan(crate::VulkanError::OutOfBounds))?
+        };
+        let need_bytes = need_words
+            .checked_mul(8)
+            .ok_or(Error::Vulkan(crate::VulkanError::OutOfBounds))?;
+        if need_bytes > rows.size() {
+            return Err(Error::Vulkan(crate::VulkanError::OutOfBounds));
+        }
+        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let nodes = self.buffer(node_bytes)?;
+        let cap_count = (2 * leaves).min(CAP_NODES);
+        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let mut steps = vec![
+            Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
+            Step::TimerStart,
+        ];
+        append_bin_merkle_dispatches(self, &mut steps, rows, &nodes, leaves, leaf_words, tree_id, row_stride)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&nodes, 0, cap_bytes));
+        let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
+        drop(steps);
+        let root = cap[1];
+        Ok(GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap })
+    }
+
+    /// Build a VRAM-resident 48-byte addressed [`GpuBinMerkleTree`] over `GF2_64` fibers.
+    pub fn bin_merkle_tree_gf64(
+        &self,
+        tree_id: u64,
+        values: &[GF2_64],
+        width: usize,
+    ) -> Result<GpuBinMerkleTree, Error> {
+        if width == 0 || !values.len().is_multiple_of(width) {
+            return Err(Error::Shape(format!("{} GF2_64s not divisible by width {width}", values.len())));
+        }
+        let leaves = values.len() / width;
+        let raw = pack_gf64_words(values);
+        let rows = self.buffer((raw.len() * 8) as u64)?;
+        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let nodes = self.buffer(node_bytes)?;
+        let cap_count = (2 * leaves).min(CAP_NODES);
+        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let mut steps = vec![
+            Step::Upload(&rows, words_as_bytes(&raw)),
+            Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
+            Step::TimerStart,
+        ];
+        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width, tree_id, 0)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&nodes, 0, cap_bytes));
+        let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
+        drop(steps);
+        let root = cap[1];
+        Ok(GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap })
+    }
+
+    /// Build a VRAM-resident 48-byte addressed [`GpuBinMerkleTree`] over `BinExt` fibers.
+    pub fn bin_merkle_tree_ext(
+        &self,
+        tree_id: u64,
+        values: &[BinExt],
+        width: usize,
+    ) -> Result<GpuBinMerkleTree, Error> {
+        if width == 0 || !values.len().is_multiple_of(width) {
+            return Err(Error::Shape(format!("{} BinExts not divisible by width {width}", values.len())));
+        }
+        let leaves = values.len() / width;
+        let raw = pack_exts_u32(values);
+        let rows = self.buffer((raw.len() * 4) as u64)?;
+        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let nodes = self.buffer(node_bytes)?;
+        let cap_count = (2 * leaves).min(CAP_NODES);
+        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let mut steps = vec![
+            Step::Upload(&rows, u32s_as_bytes(&raw)),
+            Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
+            Step::TimerStart,
+        ];
+        append_bin_merkle_dispatches(self, &mut steps, &rows, &nodes, leaves, width * 5, tree_id, 0)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&nodes, 0, cap_bytes));
+        let cap = self.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
+        drop(steps);
+        let root = cap[1];
+        Ok(GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap })
+    }
+
+    /// Evaluate the `GF(2^64)` binary Möbius transform on `words` (`2^m` words) on the GPU.
+    pub fn binpcs_mobius_gf64(&self, words: &[u64]) -> Result<Vec<GF2_64>, Error> {
+        if words.is_empty() || !words.len().is_power_of_two() {
+            return Err(Error::Shape(format!("mobius length {} must be a power of two", words.len())));
+        }
+        let m = words.len().trailing_zeros() as usize;
+        let bytes = (words.len() * 8) as u64;
+        let buf = self.buffer(bytes)?;
+        let dummy = self.buffer(16)?;
+        let mut steps = vec![Step::Upload(&buf, words_as_bytes(words)), Step::TimerStart];
+        append_mobius_dispatches(self, &mut steps, &buf, &dummy, 1, m)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&buf, 0, bytes));
+        let out_words = self.run_with(&steps, |slices| copy_bytes_to_words(slices[0]))?;
+        Ok(out_words.into_iter().map(GF2_64).collect())
+    }
+
+    /// Evaluate the Lin–Chung–Han additive Reed–Solomon coset encoder (`2^m` novel-basis
+    /// coefficients -> `2^d` `GF2_64` codeword symbols) on the GPU.
+    pub fn binpcs_additive_fft(
+        &self,
+        coeffs: &[GF2_64],
+        d: usize,
+        subs: &Subspaces,
+    ) -> Result<Vec<GF2_64>, Error> {
+        check_sg32(self)?;
+        if coeffs.is_empty() || !coeffs.len().is_power_of_two() {
+            return Err(Error::Shape("coeffs length must be a power of two".into()));
+        }
+        let m = coeffs.len().trailing_zeros() as usize;
+        if d < m || d > 28 {
+            return Err(Error::Shape(format!("invalid FFT shape m={m}, d={d}")));
+        }
+        let raw = pack_gf64_words(coeffs);
+        let tw = pack_subspaces(subs, m);
+        let coeffs_buf = self.buffer((raw.len() * 8) as u64)?;
+        let tw_buf = self.buffer((tw.len() * 8) as u64)?;
+        let code_bytes = (1u64 << d) * 8;
+        let buf_a = self.buffer(code_bytes)?;
+        let buf_b = if fft_needs_pingpong(m, d) { Some(self.buffer(code_bytes)?) } else { None };
+        let mut steps = vec![
+            Step::Upload(&coeffs_buf, words_as_bytes(&raw)),
+            Step::Upload(&tw_buf, words_as_bytes(&tw)),
+            Step::TimerStart,
+        ];
+        let in_b = append_lch_fft_dispatches(
+            self,
+            &mut steps,
+            &coeffs_buf,
+            &buf_a,
+            buf_b.as_ref(),
+            &tw_buf,
+            1,
+            m,
+            d,
+        )?;
+        steps.push(Step::TimerStop);
+        let final_buf = if in_b { buf_b.as_ref().unwrap() } else { &buf_a };
+        steps.push(Step::Download(final_buf, 0, code_bytes));
+        let out = self.run_with(&steps, |slices| copy_bytes_to_words(slices[0]))?;
+        Ok(out.into_iter().map(GF2_64).collect())
+    }
+
+    /// Fold a Stage-0 `GF2_64` codeword by `steps` (`k in 1..=8`) into a `BinExt` codeword on GPU.
+    pub fn binpcs_fold_code_base(
+        &self,
+        code0: &[GF2_64],
+        first: usize,
+        fold_steps: &[(BinExt, BinExt)],
+        subs: &Subspaces,
+    ) -> Result<Vec<BinExt>, Error> {
+        check_sg32(self)?;
+        let k = fold_steps.len();
+        if !(1..=8).contains(&k) || code0.is_empty() || !code0.len().is_multiple_of(1 << k) {
+            return Err(Error::Shape(format!("invalid base code fold: len={}, k={k}", code0.len())));
+        }
+        let n_out = code0.len() >> k;
+        let raw = pack_gf64_words(code0);
+        let tw = pack_subspaces(subs, first + k + 1);
+        let coins = pack_fold_coins(fold_steps);
+        let src_buf = self.buffer((raw.len() * 8) as u64)?;
+        let dst_bytes = (n_out * BIN_EXT_BYTES) as u64;
+        let dst_buf = self.buffer(dst_bytes)?;
+        let tw_buf = self.buffer((tw.len() * 8) as u64)?;
+        let coins_buf = self.buffer((coins.len() * 4) as u64)?;
+        let fibers_per_wg = 128usize >> (k - 1);
+        let groups = groups_capped(self, n_out.div_ceil(fibers_per_wg))?;
+        let steps = [
+            Step::Upload(&src_buf, words_as_bytes(&raw)),
+            Step::Upload(&tw_buf, words_as_bytes(&tw)),
+            Step::Upload(&coins_buf, u32s_as_bytes(&coins)),
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::BinPcsCodeFold,
+                vec![&src_buf, &dst_buf, &tw_buf, &coins_buf],
+                [0u32, to_u32(n_out, "n_out")?, to_u32(first, "first")?, k as u32, 0, 0, 0, 0],
+                groups,
+            ),
+            Step::TimerStop,
+            Step::Download(&dst_buf, 0, dst_bytes),
+        ];
+        self.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))
+    }
+
+    /// Fold an inner-stage `BinExt` codeword by `steps` (`k in 1..=8`) into a `BinExt` codeword on GPU.
+    pub fn binpcs_fold_code_ext(
+        &self,
+        code: &[BinExt],
+        first: usize,
+        fold_steps: &[(BinExt, BinExt)],
+        subs: &Subspaces,
+    ) -> Result<Vec<BinExt>, Error> {
+        check_sg32(self)?;
+        let k = fold_steps.len();
+        if !(1..=8).contains(&k) || code.is_empty() || !code.len().is_multiple_of(1 << k) {
+            return Err(Error::Shape(format!("invalid ext code fold: len={}, k={k}", code.len())));
+        }
+        let n_out = code.len() >> k;
+        let raw = pack_exts_u32(code);
+        let tw = pack_subspaces(subs, first + k + 1);
+        let coins = pack_fold_coins(fold_steps);
+        let src_buf = self.buffer((raw.len() * 4) as u64)?;
+        let dst_bytes = (n_out * BIN_EXT_BYTES) as u64;
+        let dst_buf = self.buffer(dst_bytes)?;
+        let tw_buf = self.buffer((tw.len() * 8) as u64)?;
+        let coins_buf = self.buffer((coins.len() * 4) as u64)?;
+        let fibers_per_wg = 128usize >> (k - 1);
+        let groups = groups_capped(self, n_out.div_ceil(fibers_per_wg))?;
+        let steps = [
+            Step::Upload(&src_buf, u32s_as_bytes(&raw)),
+            Step::Upload(&tw_buf, words_as_bytes(&tw)),
+            Step::Upload(&coins_buf, u32s_as_bytes(&coins)),
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::BinPcsCodeFold,
+                vec![&src_buf, &dst_buf, &tw_buf, &coins_buf],
+                [1u32, to_u32(n_out, "n_out")?, to_u32(first, "first")?, k as u32, 0, 0, 0, 0],
+                groups,
+            ),
+            Step::TimerStop,
+            Step::Download(&dst_buf, 0, dst_bytes),
+        ];
+        self.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))
+    }
+}
+
+fn pack_fold_coins(fold_steps: &[(BinExt, BinExt)]) -> Vec<u32> {
+    let mut out = vec![0u32; fold_steps.len() * 20];
+    for (t, &(alpha, beta)) in fold_steps.iter().enumerate() {
+        encode_ext_u32(alpha, &mut out[t * 20..t * 20 + 10]);
+        encode_ext_u32(beta, &mut out[t * 20 + 10..t * 20 + 20]);
+    }
+    out
+}
+
+fn pack_sumcheck_params(alpha: BinExt, beta: BinExt, scales: &[GF2_64]) -> Vec<u32> {
+    let mut out = vec![0u32; 20 + 64 * 2];
+    encode_ext_u32(alpha, &mut out[0..10]);
+    encode_ext_u32(beta, &mut out[10..20]);
+    for (r, &sc) in scales.iter().take(64).enumerate() {
+        out[20 + 2 * r] = sc.0 as u32;
+        out[20 + 2 * r + 1] = (sc.0 >> 32) as u32;
+    }
+    out
+}
+
+fn decode_sc_msg(bytes: &[u8]) -> ([BinExt; 2], [BinExt; 2]) {
+    let w = copy_bytes_to_u32s(bytes);
+    ([decode_ext_u32(&w, 0), decode_ext_u32(&w, 1)], [decode_ext_u32(&w, 2), decode_ext_u32(&w, 3)])
+}
+
+// ------------------------------------------------------------------------------------------------
+// CPU Tail Helpers (Exact Match to `dsig_binfield::pcs` for `n <= GPU_SUMCHECK_TAIL_ELEMS`)
+// ------------------------------------------------------------------------------------------------
+
+#[inline(always)]
+fn times_y_odd_ext_cpu(p: &[BinExt], x: usize, scales: &[GF2_64]) -> BinExt {
+    if x == 0 {
+        return BinExt::ZERO;
+    }
+    let r = x.trailing_zeros() as usize;
+    let s = p[2 * x - 1] ^ p[2 * (x + (1 << r) - 1) + 1];
+    if r == 0 { s } else { s.mul_gf64(scales[r]) }
+}
+
+fn cpu_round_msg(p: &[BinExt], w: &[BinExt], scales: Option<&[GF2_64]>) -> ([BinExt; 2], [BinExt; 2]) {
+    let pairs = p.len() / 2;
+    let (mut c0, mut c2, mut e0, mut e1) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+    for x in 0..pairs {
+        let pe = p[2 * x];
+        let po = p[2 * x + 1];
+        let we = w[2 * x];
+        let ws = we ^ w[2 * x + 1];
+        c0 ^= pe * ws;
+        c2 ^= po * we;
+        if let Some(sc) = scales {
+            let t = times_y_odd_ext_cpu(p, x, sc);
+            e0 ^= t * ws;
+            e1 ^= t * we;
+        }
+    }
+    ([c0, c2], [e0, e1])
+}
+
+fn cpu_fold_round(
+    p: &[BinExt],
+    w: &[BinExt],
+    alpha: BinExt,
+    fold: Option<(BinExt, &[GF2_64])>,
+    next_scales: Option<&[GF2_64]>,
+    compute_next: bool,
+) -> (Vec<BinExt>, Vec<BinExt>, ([BinExt; 2], [BinExt; 2])) {
+    let pairs = p.len() / 2;
+    let mut np = vec![BinExt::ZERO; pairs];
+    let mut nw = vec![BinExt::ZERO; pairs];
+    for x in 0..pairs {
+        let mut o = p[2 * x] ^ (alpha * p[2 * x + 1]);
+        if let Some((beta, sc)) = fold {
+            o ^= beta * times_y_odd_ext_cpu(p, x, sc);
+        }
+        np[x] = o;
+        let we = w[2 * x];
+        nw[x] = (we ^ w[2 * x + 1]) ^ (alpha * we);
+    }
+    let msg = if compute_next {
+        cpu_round_msg(&np, &nw, next_scales)
+    } else {
+        ([BinExt::ZERO; 2], [BinExt::ZERO; 2])
+    };
+    (np, nw, msg)
+}
+
+#[inline]
+fn sumcheck_challenge(t: &mut BinTranscript, claim: &mut BinExt, [c0, c2]: [BinExt; 2]) -> BinExt {
+    let c1 = *claim ^ c2;
+    t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
+    let r = t.challenge_ext();
+    *claim = c0 ^ (r * (c1 ^ (r * c2)));
+    r
+}
+
+#[inline]
+fn fold_challenge(
+    t: &mut BinTranscript,
+    claim: &mut BinExt,
+    [c0, c2]: [BinExt; 2],
+    [e0, e1]: [BinExt; 2],
+) -> (BinExt, BinExt) {
+    let c1 = *claim ^ c2;
+    t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
+    t.absorb_ext(b"binpcs/fold_terms", &[e0, e1]);
+    let alpha = t.challenge_ext();
+    let beta = t.challenge_ext();
+    *claim = c0 ^ (alpha * (c1 ^ (alpha * c2))) ^ (beta * (e0 ^ (alpha * e1)));
+    (alpha, beta)
+}
+
+fn for_each_inner_symbol(
+    fibers: &[usize],
+    k: usize,
+    known: &[usize],
+    mut f: impl FnMut(usize, usize, Option<usize>),
+) {
+    let width = 1usize << k;
+    let mut at = 0usize;
+    for (idx, &q) in fibers.iter().enumerate() {
+        for off in 0..width {
+            let pos = (q << k) | off;
+            while at < known.len() && known[at] < pos {
+                at += 1;
+            }
+            let elided = at < known.len() && known[at] == pos;
+            f(idx, off, elided.then_some(at));
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Telemetry + VRAM-Resident `BinPcs` GPU Prover State & Accelerator
+// ------------------------------------------------------------------------------------------------
+
+/// Cumulative GPU telemetry recorded by [`GpuBinPcsAccelerator`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BinPcsGpuStats {
+    pub commits: usize,
+    pub opens: usize,
+    pub prefix_commits: usize,
+    pub prefix_opens: usize,
+    pub gpu_kernel_ms: f64,
+    pub pow_grinds: usize,
+    pub pow_gpu_kernel_ms: f64,
+    pub gf64_rank_calls: usize,
+    pub gf64_rank_gpu_kernel_ms: f64,
+}
+
+/// VRAM-resident prover state for monolithic `BinPcs` / `UniformPlan`: holds `coeffs`, `code0`,
+/// `tree0`, and subspace twiddles in device-local VRAM with zero host codeword copies.
+pub struct GpuBinProverState {
+    dev: Rc<Device>,
+    stats: Rc<Cell<BinPcsGpuStats>>,
+    params: BinPcsParams,
+    commitment: BinCommitment,
+    coeffs_buf: Buffer,
+    code0_buf: Buffer,
+    tree0: GpuBinMerkleTree,
+    tw_buf: Buffer,
+}
+
+impl GpuBinProverState {
+    #[inline]
+    pub fn commitment(&self) -> &BinCommitment {
+        &self.commitment
+    }
+
+    #[inline]
+    pub fn params(&self) -> &BinPcsParams {
+        &self.params
+    }
+
+    fn record_kernel_ms(&self) {
+        if let Some(ms) = self.dev.last_kernel_ms() {
+            let mut s = self.stats.get();
+            s.gpu_kernel_ms += ms;
+            self.stats.set(s);
+        }
+    }
+
+    /// Compute one claim's 64 Ring-Switching lane evaluations directly from VRAM `coeffs_buf`.
+    fn gpu_lane_evals(&self, z_hi: &[BinExt]) -> Result<[BinExt; 64], Error> {
+        let mono = StreamingEq::new_monomial(z_hi);
+        let lo_len = mono.lo_len();
+        let n_words = 1usize << self.params.word_vars;
+        let n_blocks = n_words / lo_len;
+        let eq_lo_u32 = pack_exts_u32(mono.lo_table());
+        let mut scales = Vec::with_capacity(n_blocks);
+        for blk in 0..n_blocks {
+            scales.push(mono.block_scale(blk));
+        }
+        let scales_u32 = pack_exts_u32(&scales);
+        let eq_buf = self.dev.buffer((eq_lo_u32.len() * 4) as u64)?;
+        let sc_buf = self.dev.buffer((scales_u32.len() * 4) as u64)?;
+        let out_buf = self.dev.buffer((64 * BIN_EXT_BYTES) as u64)?;
+        let dummy = self.dev.buffer(16)?;
+        let groups = atomic_groups(&self.dev, n_blocks, 1)?;
+        let steps = [
+            Step::Upload(&eq_buf, u32s_as_bytes(&eq_lo_u32)),
+            Step::Upload(&sc_buf, u32s_as_bytes(&scales_u32)),
+            Step::Zero(&out_buf, (64 * BIN_EXT_BYTES) as u64),
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::BinPcsLaneW,
+                vec![&self.coeffs_buf, &eq_buf, &sc_buf, &out_buf, &dummy],
+                [MODE_LANE_EVALS, to_u32(n_blocks, "n_blocks")?, to_u32(lo_len, "lo_len")?, 0, 0, 0, 0, 0],
+                groups,
+            ),
+            Step::TimerStop,
+            Step::Download(&out_buf, 0, (64 * BIN_EXT_BYTES) as u64),
+        ];
+        let vec_out = self.dev.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?;
+        self.record_kernel_ms();
+        Ok(vec_out.try_into().expect("64 lane evals"))
+    }
+
+    /// Build `W^(c)` directly in VRAM, add optional sparse `WordDual`, and compute Round 0's
+    /// sumcheck message `[c0, c2, e0, e1]` + `coeffs[n_words - 1]` in one submission!
+    fn gpu_build_w_and_round0(
+        &self,
+        claims: &[(Vec<BinExt>, BinExt)],
+        eta_pows: &[BinExt],
+        pows: &[BinExt; 320],
+        word_dual: Option<&(usize, Vec<BinExt>)>,
+        scales0: &[GF2_64],
+    ) -> Result<(Buffer, ([BinExt; 2], [BinExt; 2]), GF2_64), Error> {
+        let n_words = 1usize << self.params.word_vars;
+        let w_bytes = (n_words * BIN_EXT_BYTES) as u64;
+        let w_buf = self.dev.buffer(w_bytes)?;
+        let phi_lut = pack_phi_nibble_lut(pows);
+        let phi_buf = self.dev.buffer((phi_lut.len() * 4) as u64)?;
+        let dummy = self.dev.buffer(16)?;
+
+        // Prepare claim tables (`eq_lo`, `scaled_block_scales`) up front so all uploads live in one submission.
+        let mut eq_bufs = Vec::with_capacity(claims.len());
+        let mut sc_bufs = Vec::with_capacity(claims.len());
+        let mut eq_data = Vec::with_capacity(claims.len());
+        let mut sc_data = Vec::with_capacity(claims.len());
+        let mut lo_vars_list = Vec::with_capacity(claims.len());
+        for ((z, _), &ep) in claims.iter().zip(eta_pows) {
+            let mono = StreamingEq::new_monomial(&z[6..]);
+            let lo_vars = mono.lo_vars();
+            let lo_len = mono.lo_len();
+            let n_blocks = n_words / lo_len;
+            let eq_u32 = pack_exts_u32(mono.lo_table());
+            let mut scales = Vec::with_capacity(n_blocks);
+            for blk in 0..n_blocks {
+                scales.push(ep * mono.block_scale(blk));
+            }
+            let sc_u32 = pack_exts_u32(&scales);
+            eq_bufs.push(self.dev.buffer((eq_u32.len() * 4) as u64)?);
+            sc_bufs.push(self.dev.buffer((sc_u32.len() * 4) as u64)?);
+            eq_data.push(eq_u32);
+            sc_data.push(sc_u32);
+            lo_vars_list.push(lo_vars);
+        }
+
+        let wd_packed: Option<(usize, Vec<u32>, Buffer)> = match word_dual {
+            Some((mask, vals)) if !vals.is_empty() => {
+                let u32s = pack_exts_u32(vals);
+                let buf = self.dev.buffer((u32s.len() * 4) as u64)?;
+                Some((*mask, u32s, buf))
+            }
+            _ => None,
+        };
+
+        let sc_params = pack_sumcheck_params(BinExt::ZERO, BinExt::ZERO, scales0);
+        let params_buf = self.dev.buffer((sc_params.len() * 4) as u64)?;
+        let out_msg_buf = self.dev.buffer((4 * BIN_EXT_BYTES) as u64)?;
+
+        let mut steps: Vec<Step<'_>> = Vec::new();
+        steps.push(Step::Upload(&phi_buf, u32s_as_bytes(&phi_lut)));
+        for i in 0..claims.len() {
+            steps.push(Step::Upload(&eq_bufs[i], u32s_as_bytes(&eq_data[i])));
+            steps.push(Step::Upload(&sc_bufs[i], u32s_as_bytes(&sc_data[i])));
+        }
+        if let Some((_, u32s, buf)) = &wd_packed {
+            steps.push(Step::Upload(buf, u32s_as_bytes(u32s)));
+        }
+        steps.push(Step::Upload(&params_buf, u32s_as_bytes(&sc_params)));
+        steps.push(Step::Zero(&out_msg_buf, (4 * BIN_EXT_BYTES) as u64));
+        if claims.len() > 1 {
+            steps.push(Step::Zero(&w_buf, w_bytes));
+        }
+        steps.push(Step::TimerStart);
+
+        let w_groups = groups_capped(&self.dev, n_words.div_ceil(64))?;
+        if claims.len() == 1 {
+            steps.push(Step::Dispatch8(
+                Kernel::BinPcsLaneW,
+                vec![&dummy, &eq_bufs[0], &sc_bufs[0], &w_buf, &phi_buf],
+                [
+                    MODE_BUILD_W_SINGLE,
+                    to_u32(n_words, "n_words")?,
+                    lo_vars_list[0] as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                w_groups,
+            ));
+        } else {
+            for i in 0..claims.len() {
+                steps.push(Step::Dispatch8(
+                    Kernel::BinPcsLaneW,
+                    vec![&dummy, &eq_bufs[i], &sc_bufs[i], &w_buf, &phi_buf],
+                    [
+                        MODE_ACCUM_U,
+                        to_u32(n_words, "n_words")?,
+                        lo_vars_list[i] as u32,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    w_groups,
+                ));
+            }
+            steps.push(Step::Dispatch8(
+                Kernel::BinPcsLaneW,
+                vec![&dummy, &dummy, &dummy, &w_buf, &phi_buf],
+                [MODE_APPLY_PHI_INPLACE, to_u32(n_words, "n_words")?, 0, 0, 0, 0, 0, 0],
+                w_groups,
+            ));
+        }
+        if let Some((mask, u32s, buf)) = &wd_packed {
+            let wd_len = u32s.len() / 10;
+            steps.push(Step::Dispatch8(
+                Kernel::BinPcsLaneW,
+                vec![&dummy, &dummy, &dummy, &w_buf, buf],
+                [
+                    MODE_ADD_WORD_DUAL,
+                    to_u32(wd_len, "wd_len")?,
+                    to_u32(*mask, "wd_mask")?,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                groups_capped(&self.dev, wd_len.div_ceil(64))?,
+            ));
+        }
+        let pairs0 = n_words / 2;
+        steps.push(Step::Dispatch8(
+            Kernel::BinPcsSumcheck,
+            vec![&self.coeffs_buf, &w_buf, &dummy, &dummy, &params_buf, &out_msg_buf],
+            [MODE_SC_MSG_GF64, to_u32(pairs0, "pairs0")?, 1u32, 0, 0, 0, 0, 0],
+            atomic_groups(&self.dev, pairs0, 128)?,
+        ));
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&out_msg_buf, 0, (4 * BIN_EXT_BYTES) as u64));
+        steps.push(Step::Download(&self.coeffs_buf, ((n_words - 1) * 8) as u64, 8));
+
+        let (msg, last_coeff) = self.dev.run_with(&steps, |slices| {
+            let msg = decode_sc_msg(slices[0]);
+            let last_u64 = u64::from_le_bytes(slices[1][..8].try_into().unwrap());
+            (msg, GF2_64(last_u64))
+        })?;
+        self.record_kernel_ms();
+        Ok((w_buf, msg, last_coeff))
+    }
+
+    /// Fold one stage's VRAM codeword into the next stage's VRAM codeword and build its 48-byte
+    /// addressed `GpuBinMerkleTree` in ONE submission, downloading ONLY the upper cap (`<= 96 KiB`).
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_fold_stage_and_commit_tree(
+        &self,
+        src_code: &Buffer,
+        is_ext_src: bool,
+        n_in: usize,
+        first_step: usize,
+        stage_coins: &[(BinExt, BinExt)],
+        tree_id: u64,
+        next_fold: usize,
+    ) -> Result<(Buffer, GpuBinMerkleTree), Error> {
+        let k = stage_coins.len();
+        let n_out = n_in >> k;
+        let next_width = 1usize << next_fold;
+        let leaves = n_out / next_width;
+        let dst_bytes = (n_out * BIN_EXT_BYTES) as u64;
+        let dst_code = self.dev.buffer(dst_bytes)?;
+        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let nodes = self.dev.buffer(node_bytes)?;
+        let coins = pack_fold_coins(stage_coins);
+        let coins_buf = self.dev.buffer((coins.len() * 4) as u64)?;
+        let cap_count = (2 * leaves).min(CAP_NODES);
+        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let fibers_per_wg = 128usize >> (k - 1);
+        let fold_groups = groups_capped(&self.dev, n_out.div_ceil(fibers_per_wg))?;
+
+        let mut steps = vec![
+            Step::Upload(&coins_buf, u32s_as_bytes(&coins)),
+            Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::BinPcsCodeFold,
+                vec![src_code, &dst_code, &self.tw_buf, &coins_buf],
+                [
+                    if is_ext_src { 1u32 } else { 0u32 },
+                    to_u32(n_out, "n_out")?,
+                    to_u32(first_step, "first_step")?,
+                    k as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                fold_groups,
+            ),
+        ];
+        append_bin_merkle_dispatches(
+            &self.dev,
+            &mut steps,
+            &dst_code,
+            &nodes,
+            leaves,
+            next_width * 5,
+            tree_id,
+            0,
+        )?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&nodes, 0, cap_bytes));
+        let cap = self.dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
+        self.record_kernel_ms();
+        drop(steps);
+        let root = cap[1];
+        Ok((dst_code, GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap }))
+    }
+
+    fn open_after_bind_impl(
+        &self,
+        params: &BinPcsParams,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        canopy_depth: Option<usize>,
+        t: &mut BinTranscript,
+        apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
+    ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), Error> {
+        let n_words = 1usize << params.word_vars;
+        let d0 = params.word_vars + params.log_inv_rate;
+        let subs = params.subspaces(params.word_vars + 1);
+        let total_folds = params.total_folds();
+
+        // 1. Lane evaluations directly from VRAM `coeffs_buf`.
+        let mut lane_evals = Vec::with_capacity(claims.len());
+        for (z, _) in claims {
+            let s_vec = self.gpu_lane_evals(&z[6..])?;
+            t.absorb_ext(b"binpcs/lanes", &s_vec);
+            lane_evals.push(s_vec);
+        }
+
+        let eta = t.challenge_ext();
+        let alpha = t.challenge_ext();
+        let mut coins = OpeningCoins {
+            eta,
+            ring_alpha: alpha,
+            folds: Vec::with_capacity(total_folds),
+            queries: Vec::new(),
+        };
+        let pows = powers_alpha(alpha);
+        let mut eta_pows = Vec::with_capacity(claims.len());
+        let mut cur_eta = BinExt::ONE;
+        for _ in 0..claims.len() {
+            eta_pows.push(cur_eta);
+            cur_eta *= eta;
+        }
+        let mut combined_s = [BinExt::ZERO; 64];
+        for (s, &ep) in lane_evals.iter().zip(&eta_pows) {
+            for u in 0..64 {
+                combined_s[u] ^= ep * s[u];
+            }
+        }
+        let mut sigma = BinExt::ZERO;
+        for k in 0..320 {
+            let mut ck = 0u64;
+            for u in 0..64 {
+                ck |= combined_s[u].bit(k) << u;
+            }
+            sigma ^= pows[k].mul_gf64(GF2_64(ck));
+        }
+        let word_dual = words.map(|wc| {
+            sigma ^= cur_eta * wc.value;
+            wc.dual_components(cur_eta)
+        });
+
+        // 2. Build W^(c) in VRAM + compute Round 0 message.
+        let scales_at = |step: usize| subs.times_y_scales(step + 1, params.word_vars - step - 1);
+        let mut scales = scales_at(0);
+        let (w0_buf, mut msg, last_coeff0) =
+            self.gpu_build_w_and_round0(claims, &eta_pows, &pows, word_dual.as_ref(), &scales)?;
+
+        let mut claim = sigma;
+        let mut sumcheck = Vec::with_capacity(params.word_vars);
+        let mut fold_terms = Vec::with_capacity(total_folds);
+        let mut inner_roots = Vec::with_capacity(params.fold_schedule.len() - 1);
+        let mut inner_stages: Vec<(Buffer, GpuBinMerkleTree, usize)> =
+            Vec::with_capacity(params.fold_schedule.len() - 1);
+        let mut canopies: Vec<Vec<BinDigest>> =
+            Vec::with_capacity(if canopy_depth.is_some() { params.fold_schedule.len() } else { 0 });
+        if let Some(depth) = canopy_depth {
+            canopies.push(self.tree0.level(&self.dev, depth)?);
+        }
+
+        // Track VRAM-resident `(p, w)` until size drops to `<= GPU_SUMCHECK_TAIL_ELEMS`, then
+        // hand off seamlessly to CPU for the tiny tail.
+        let mut cur_n = n_words;
+        let mut p_vram: Option<Buffer> = None; // None at step == 0 => use `&self.coeffs_buf`
+        let mut w_vram: Option<Buffer> = Some(w0_buf);
+        let mut top_elem = BinExt::from_gf64(last_coeff0);
+        let mut p_cpu: Vec<BinExt> = Vec::new();
+        let mut w_cpu: Vec<BinExt> = Vec::new();
+        let mut on_cpu = false;
+
+        let dummy = self.dev.buffer(16)?;
+        let out_msg_buf = self.dev.buffer((4 * BIN_EXT_BYTES) as u64)?;
+        let mut high = BinExt::ZERO;
+        let mut step = 0usize;
+        let mut cur_code_len = 1usize << d0;
+
+        for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
+            let stage_first = step;
+            let mut stage_coins = Vec::with_capacity(k_fold);
+            for _ in 0..k_fold {
+                let m = params.word_vars - step - 1;
+                let (c, e) = msg;
+                sumcheck.push(c);
+                fold_terms.push(e);
+                let (a_fold, b_fold) = fold_challenge(t, &mut claim, c, e);
+                stage_coins.push((a_fold, b_fold));
+                coins.folds.push((a_fold, b_fold));
+                let top = if on_cpu { p_cpu[p_cpu.len() - 1] } else { top_elem };
+                high ^= b_fold * top.mul_gf64(scales[m]);
+
+                let next_scales = (step + 1 < total_folds).then(|| scales_at(step + 1));
+                let next_is_fold = next_scales.is_some();
+                let compute_next = next_is_fold || params.final_vars > 0;
+                let half = cur_n / 2;
+
+                if !on_cpu {
+                    let fold_params = pack_sumcheck_params(a_fold, b_fold, &scales);
+                    let fparams_buf = self.dev.buffer((fold_params.len() * 4) as u64)?;
+                    let next_bytes = (half * BIN_EXT_BYTES) as u64;
+                    let p_next = self.dev.buffer(next_bytes)?;
+                    let w_next = self.dev.buffer(next_bytes)?;
+                    let p_src = p_vram.as_ref().unwrap_or(&self.coeffs_buf);
+                    let w_src = w_vram.as_ref().expect("w_vram live");
+                    let fold_mode = if step == 0 { MODE_SC_FOLD_GF64 } else { MODE_SC_FOLD_EXT };
+                    let fold_groups = groups_capped(&self.dev, half.div_ceil(128))?;
+
+                    if half <= GPU_SUMCHECK_TAIL_ELEMS || !compute_next {
+                        // Fold on GPU and download the tiny `<= 40 KiB` tail to CPU!
+                        let steps = [
+                            Step::Upload(&fparams_buf, u32s_as_bytes(&fold_params)),
+                            Step::TimerStart,
+                            Step::Dispatch8(
+                                Kernel::BinPcsSumcheck,
+                                vec![p_src, w_src, &p_next, &w_next, &fparams_buf, &dummy],
+                                [fold_mode, to_u32(half, "half")?, 1u32, 0, 0, 0, 0, 0],
+                                fold_groups,
+                            ),
+                            Step::TimerStop,
+                            Step::Download(&p_next, 0, next_bytes),
+                            Step::Download(&w_next, 0, next_bytes),
+                        ];
+                        (p_cpu, w_cpu) = self.dev.run_with(&steps, |slices| {
+                            (unpack_exts_bytes(slices[0]), unpack_exts_bytes(slices[1]))
+                        })?;
+                        self.record_kernel_ms();
+                        p_vram = None;
+                        w_vram = None;
+                        on_cpu = true;
+                        msg = if compute_next {
+                            cpu_round_msg(&p_cpu, &w_cpu, next_scales.as_deref())
+                        } else {
+                            ([BinExt::ZERO; 2], [BinExt::ZERO; 2])
+                        };
+                    } else {
+                        // Stay 100% VRAM-resident: FOLD + NEXT MSG in ONE command buffer,
+                        // downloading ONLY `160 B + 40 B = 200 B`!
+                        let msg_scales = next_scales.as_deref().unwrap_or(&[]);
+                        let msg_params = pack_sumcheck_params(BinExt::ZERO, BinExt::ZERO, msg_scales);
+                        let mparams_buf = self.dev.buffer((msg_params.len() * 4) as u64)?;
+                        let next_pairs = half / 2;
+                        let steps = [
+                            Step::Upload(&fparams_buf, u32s_as_bytes(&fold_params)),
+                            Step::Upload(&mparams_buf, u32s_as_bytes(&msg_params)),
+                            Step::Zero(&out_msg_buf, (4 * BIN_EXT_BYTES) as u64),
+                            Step::TimerStart,
+                            Step::Dispatch8(
+                                Kernel::BinPcsSumcheck,
+                                vec![p_src, w_src, &p_next, &w_next, &fparams_buf, &dummy],
+                                [fold_mode, to_u32(half, "half")?, 1u32, 0, 0, 0, 0, 0],
+                                fold_groups,
+                            ),
+                            Step::Dispatch8(
+                                Kernel::BinPcsSumcheck,
+                                vec![&p_next, &w_next, &dummy, &dummy, &mparams_buf, &out_msg_buf],
+                                [
+                                    MODE_SC_MSG_EXT,
+                                    to_u32(next_pairs, "next_pairs")?,
+                                    u32::from(next_is_fold),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                ],
+                                atomic_groups(&self.dev, next_pairs, 128)?,
+                            ),
+                            Step::TimerStop,
+                            Step::Download(&out_msg_buf, 0, (4 * BIN_EXT_BYTES) as u64),
+                            Step::Download(&p_next, ((half - 1) * BIN_EXT_BYTES) as u64, BIN_EXT_BYTES as u64),
+                        ];
+                        (msg, top_elem) = self.dev.run_with(&steps, |slices| {
+                            (decode_sc_msg(slices[0]), unpack_exts_bytes(slices[1])[0])
+                        })?;
+                        self.record_kernel_ms();
+                        p_vram = Some(p_next);
+                        w_vram = Some(w_next);
+                    }
+                } else {
+                    (p_cpu, w_cpu, msg) = cpu_fold_round(
+                        &p_cpu,
+                        &w_cpu,
+                        a_fold,
+                        Some((b_fold, &scales)),
+                        next_scales.as_deref(),
+                        compute_next,
+                    );
+                }
+
+                if let Some(ns) = next_scales {
+                    scales = ns;
+                }
+                cur_n = half;
+                step += 1;
+            }
+
+            // Stage codeword fold + inner 48-byte addressed Merkle tree in VRAM!
+            if stage_idx + 1 < params.fold_schedule.len() {
+                let next_fold = params.fold_schedule[stage_idx + 1];
+                let (src_buf, is_ext_src) = match inner_stages.last() {
+                    None => (&self.code0_buf, false),
+                    Some((buf, _, _)) => (buf, true),
+                };
+                let (code_next, tree_next) = self.gpu_fold_stage_and_commit_tree(
+                    src_buf,
+                    is_ext_src,
+                    cur_code_len,
+                    stage_first,
+                    &stage_coins,
+                    (stage_idx + 1) as u64,
+                    next_fold,
+                )?;
+                cur_code_len >>= k_fold;
+                if let Some(depth) = canopy_depth {
+                    canopies.push(tree_next.level(&self.dev, depth)?);
+                }
+                let root = tree_next.root();
+                t.absorb_digest(b"binpcs/inner_root", &root);
+                inner_roots.push(root);
+                inner_stages.push((code_next, tree_next, next_fold));
+            }
+        }
+
+        // Download `(p, w)` if final_vars > 10 kept them in VRAM (e.g. final_vars = 11 or 12).
+        if !on_cpu {
+            let rem_bytes = (cur_n * BIN_EXT_BYTES) as u64;
+            let p_src = p_vram.as_ref().expect("p_vram live");
+            let w_src = w_vram.as_ref().expect("w_vram live");
+            (p_cpu, w_cpu) = self.dev.run_with(
+                &[Step::Download(p_src, 0, rem_bytes), Step::Download(w_src, 0, rem_bytes)],
+                |slices| (unpack_exts_bytes(slices[0]), unpack_exts_bytes(slices[1])),
+            )?;
+            drop((p_vram, w_vram));
+        }
+
+        let mut final_coeffs = p_cpu.clone();
+        final_coeffs.push(high);
+        t.absorb_ext(b"binpcs/final", &final_coeffs);
+        for i in 0..params.final_vars {
+            let (c, _) = msg;
+            sumcheck.push(c);
+            let r = sumcheck_challenge(t, &mut claim, c);
+            (p_cpu, w_cpu, msg) = cpu_fold_round(&p_cpu, &w_cpu, r, None, None, i + 1 < params.final_vars);
+        }
+        debug_assert!(words.is_some() || claim == p_cpu[0] * w_cpu[0], "GPU sumcheck final check");
+
+        // PoW grinding (identical closure to `dsig-binfield::pcs::open_pre_and_post`, accelerated on GPU).
+        let pow_accel = Rc::new(GpuBinPcsAccelerator {
+            dev: self.dev.clone(),
+            stats: self.stats.clone(),
+        });
+        let (pow_nonce, ext_pow) = dsig_field::duplex::with_pow_accelerator(pow_accel, || {
+            apply_pow(t, params.pow_bits)
+        })
+        .map_err(|e| Error::Shape(format!("pow failed: {e:?}")))?;
+
+        // 4. Query phase: gather ONLY queried fibers & Merkle siblings from VRAM!
+        let top_fiber_bits = d0 - params.fold_schedule[0];
+        let drawn: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+        let mut queries = drawn.clone();
+        queries.sort_unstable();
+        queries.dedup();
+        coins.queries.clone_from(&queries);
+
+        if params.encoding == OpeningEncoding::CanopyPaths {
+            let (openings, path_canopies) = self.gather_canopy_paths(params, &inner_stages, &drawn)?;
+            let mut s = self.stats.get();
+            s.opens += 1;
+            self.stats.set(s);
+            return Ok((
+                BinPcsProof {
+                    lane_evals,
+                    sumcheck,
+                    fold_terms,
+                    inner_roots,
+                    final_coeffs,
+                    openings,
+                    pow_nonce,
+                    canopies: path_canopies,
+                },
+                ext_pow,
+                canopies,
+                coins,
+            ));
+        }
+
+        let mut openings = Vec::with_capacity(params.fold_schedule.len());
+        // Stage 0: gather queried `GF2_64` fibers + Octopus siblings from VRAM.
+        {
+            let f0 = 1usize << params.fold_schedule[0];
+            let fiber_bytes = (f0 * 8) as u64;
+            let offsets: Vec<u64> = queries.iter().map(|&q| (q as u64) * fiber_bytes).collect();
+            let base_fibers: Vec<GF2_64> = self
+                .dev
+                .run_with(&[Step::DownloadGather(&self.code0_buf, &offsets, fiber_bytes)], |slices| {
+                    copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect()
+                })?;
+            let siblings = self.tree0.open(&self.dev, &queries)?;
+            openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings });
+        }
+        // Inner stages `1..S-1`: gather ONLY non-elided `BinExt` symbols + Octopus siblings from VRAM!
+        let mut stage_queries = queries;
+        for (code_buf, tree, k_fold) in &inner_stages {
+            let mut next_q: Vec<usize> = stage_queries.iter().map(|&q| q >> *k_fold).collect();
+            next_q.dedup();
+            let width = 1usize << *k_fold;
+            let mut sym_offsets = Vec::with_capacity(next_q.len() * width - stage_queries.len());
+            for_each_inner_symbol(&next_q, *k_fold, &stage_queries, |idx, off, elided| {
+                if elided.is_none() {
+                    let pos = next_q[idx] * width + off;
+                    sym_offsets.push((pos * BIN_EXT_BYTES) as u64);
+                }
+            });
+            let ext_fibers = if sym_offsets.is_empty() {
+                Vec::new()
+            } else {
+                self.dev.run_with(
+                    &[Step::DownloadGather(code_buf, &sym_offsets, BIN_EXT_BYTES as u64)],
+                    |slices| unpack_exts_bytes(slices[0]),
+                )?
+            };
+            let siblings = tree.open(&self.dev, &next_q)?;
+            openings.push(TreeOpening { base_fibers: Vec::new(), ext_fibers, siblings });
+            stage_queries = next_q;
+        }
+
+        let mut s = self.stats.get();
+        s.opens += 1;
+        self.stats.set(s);
+
+        Ok((
+            BinPcsProof {
+                lane_evals,
+                sumcheck,
+                fold_terms,
+                inner_roots,
+                final_coeffs,
+                openings,
+                pow_nonce,
+                canopies: Vec::new(),
+            },
+            ext_pow,
+            canopies,
+            coins,
+        ))
+    }
+
+    fn gather_canopy_paths(
+        &self,
+        params: &BinPcsParams,
+        inner_stages: &[(Buffer, GpuBinMerkleTree, usize)],
+        drawn: &[usize],
+    ) -> Result<(Vec<TreeOpening>, Vec<Vec<BinDigest>>), Error> {
+        let mut openings = Vec::with_capacity(params.fold_schedule.len());
+        let mut canopies = Vec::with_capacity(params.fold_schedule.len());
+
+        let f0 = 1usize << params.fold_schedule[0];
+        let c0 = params.canopy_depth(self.tree0.num_leaves().trailing_zeros() as usize);
+        let fiber0_bytes = (f0 * 8) as u64;
+        let offsets0: Vec<u64> = drawn.iter().map(|&q| (q as u64) * fiber0_bytes).collect();
+        let base_fibers: Vec<GF2_64> = self
+            .dev
+            .run_with(&[Step::DownloadGather(&self.code0_buf, &offsets0, fiber0_bytes)], |slices| {
+                copy_bytes_to_words(slices[0]).into_iter().map(GF2_64).collect()
+            })?;
+        let siblings0 = self.tree0.paths(&self.dev, drawn, c0)?;
+        openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: siblings0 });
+        canopies.push(self.tree0.level(&self.dev, c0)?);
+
+        let mut prev: Vec<usize> = drawn.to_vec();
+        for (code_buf, tree, k) in inner_stages {
+            let width = 1usize << *k;
+            let c = params.canopy_depth(tree.num_leaves().trailing_zeros() as usize);
+            let mut sym_offsets = Vec::with_capacity(drawn.len() * (width - 1));
+            let mut next_drawn = Vec::with_capacity(drawn.len());
+            for &q in &prev {
+                let fiber = q >> *k;
+                let folded = q & (width - 1);
+                for off in 0..width {
+                    if off != folded {
+                        sym_offsets.push(((fiber * width + off) * BIN_EXT_BYTES) as u64);
+                    }
+                }
+                next_drawn.push(fiber);
+            }
+            let ext_fibers = if sym_offsets.is_empty() {
+                Vec::new()
+            } else {
+                self.dev.run_with(
+                    &[Step::DownloadGather(code_buf, &sym_offsets, BIN_EXT_BYTES as u64)],
+                    |slices| unpack_exts_bytes(slices[0]),
+                )?
+            };
+            let siblings = tree.paths(&self.dev, &next_drawn, c)?;
+            openings.push(TreeOpening { base_fibers: Vec::new(), ext_fibers, siblings });
+            canopies.push(tree.level(&self.dev, c)?);
+            prev = next_drawn;
+        }
+        Ok((openings, canopies))
+    }
+}
+
+impl AcceleratedBinProverState for GpuBinProverState {
+    fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest> {
+        self.tree0.level(&self.dev, depth).expect("Vulkan stage0_canopy failed")
+    }
+
+    fn open_after_bind(
+        &self,
+        params: &BinPcsParams,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        canopy_depth: Option<usize>,
+        t: &mut BinTranscript,
+        apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
+    ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError> {
+        match self.open_after_bind_impl(params, claims, words, canopy_depth, t, apply_pow) {
+            Ok(out) => Ok(out),
+            Err(e) => panic!("Vulkan BinPcs opening failed inside explicit GPU accelerator (no silent CPU fallback): {e}"),
+        }
+    }
+}
+
+/// Explicit Vulkan GPU accelerator implementing both [`BinPcsAccelerator`] and
+/// [`PrefixBinPcsAccelerator`] with cumulative kernel telemetry and zero silent CPU fallback.
+#[derive(Clone)]
+pub struct GpuBinPcsAccelerator {
+    dev: Rc<Device>,
+    stats: Rc<Cell<BinPcsGpuStats>>,
+}
+
+impl GpuBinPcsAccelerator {
+    /// Construct an explicit GPU accelerator bound to `dev`. Returns `Err(Error::Unsupported)`
+    /// if the device lacks compute subgroup size 32 (`VK_EXT_subgroup_size_control`).
+    pub fn new(dev: Rc<Device>) -> Result<Self, Error> {
+        check_sg32(&dev)?;
+        Ok(Self { dev, stats: Rc::new(Cell::new(BinPcsGpuStats::default())) })
+    }
+
+    #[inline]
+    pub fn device(&self) -> &Rc<Device> {
+        &self.dev
+    }
+
+    #[inline]
+    pub fn stats(&self) -> BinPcsGpuStats {
+        self.stats.get()
+    }
+
+    /// Commit `bit_words` on the GPU, returning a typed `Result` (zero panic, zero fallback).
+    pub fn commit_checked(
+        &self,
+        params: &BinPcsParams,
+        bit_words: &[u64],
+    ) -> Result<(BinCommitment, GpuBinProverState), Error> {
+        check_sg32(&self.dev)?;
+        let Some(&fold0) = params.fold_schedule.first() else {
+            return Err(Error::Shape("BinPcsParams fold_schedule is empty".into()));
+        };
+        let d0 = params
+            .word_vars
+            .checked_add(params.log_inv_rate)
+            .filter(|&d| d < 32)
+            .ok_or_else(|| Error::Shape(format!("BinPcsParams codeword exponent out of GPU range: word_vars={}, log_inv_rate={}", params.word_vars, params.log_inv_rate)))?;
+        if fold0 > d0 {
+            return Err(Error::Shape(format!("fold_schedule[0]={fold0} exceeds d0={d0}")));
+        }
+        let expected_words = 1usize
+            .checked_shl(params.word_vars as u32)
+            .ok_or_else(|| Error::Shape(format!("word_vars={} overflows usize", params.word_vars)))?;
+        if bit_words.len() != expected_words {
+            return Err(Error::Shape(format!(
+                "bit_words length {} != 2^{} = {expected_words}",
+                bit_words.len(),
+                params.word_vars
+            )));
+        }
+        let m = params.word_vars;
+        let f0 = 1usize << fold0;
+        let leaves = (1usize << d0) / f0;
+        let subs = params.subspaces(params.word_vars + 1);
+        let tw = pack_subspaces(&subs, params.word_vars + 1);
+
+        let coeffs_bytes = (expected_words * 8) as u64;
+        let code_bytes = (1u64 << d0) * 8;
+        let node_bytes = (2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
+        let cap_count = (2 * leaves).min(CAP_NODES);
+        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+
+        let coeffs_buf = self.dev.buffer(coeffs_bytes)?;
+        let code_a = self.dev.buffer(code_bytes)?;
+        let code_b = if fft_needs_pingpong(m, d0) { Some(self.dev.buffer(code_bytes)?) } else { None };
+        let nodes_buf = self.dev.buffer(node_bytes)?;
+        let tw_buf = self.dev.buffer((tw.len() * 8) as u64)?;
+        let dummy = self.dev.buffer(16)?;
+
+        let mut steps = vec![
+            Step::Upload(&coeffs_buf, words_as_bytes(bit_words)),
+            Step::Upload(&tw_buf, words_as_bytes(&tw)),
+            Step::Zero(&nodes_buf, BIN_DIGEST_STRIDE_BYTES as u64),
+            Step::TimerStart,
+        ];
+        append_mobius_dispatches(&self.dev, &mut steps, &coeffs_buf, &dummy, 1, m)?;
+        let in_b = append_lch_fft_dispatches(
+            &self.dev,
+            &mut steps,
+            &coeffs_buf,
+            &code_a,
+            code_b.as_ref(),
+            &tw_buf,
+            1,
+            m,
+            d0,
+        )?;
+        let code_ref = if in_b { code_b.as_ref().unwrap() } else { &code_a };
+        append_bin_merkle_dispatches(&self.dev, &mut steps, code_ref, &nodes_buf, leaves, f0, 0, 0)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&nodes_buf, 0, cap_bytes));
+
+        let cap = self.dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
+        drop(steps);
+        let kernel_ms = self.dev.last_kernel_ms().unwrap_or(0.0);
+        let mut s = self.stats.get();
+        s.commits += 1;
+        s.gpu_kernel_ms += kernel_ms;
+        self.stats.set(s);
+
+        let code0_buf = if in_b { code_b.unwrap() } else { code_a };
+        let root = cap[1];
+        let commitment = BinCommitment { root };
+        let tree0 = GpuBinMerkleTree { buffer: nodes_buf, tree_id: 0, leaves, root, cap };
+        let state = GpuBinProverState {
+            dev: self.dev.clone(),
+            stats: self.stats.clone(),
+            params: params.clone(),
+            commitment: commitment.clone(),
+            coeffs_buf,
+            code0_buf,
+            tree0,
+            tw_buf,
+        };
+        Ok((commitment, state))
+    }
+
+    /// Commit `bit_words` on the GPU and wrap directly as a [`BinProverState`].
+    pub fn commit_binpcs(
+        &self,
+        params: &BinPcsParams,
+        bit_words: &[u64],
+    ) -> Result<(BinCommitment, BinProverState), Error> {
+        let (com, st) = self.commit_checked(params, bit_words)?;
+        Ok((com.clone(), BinProverState::from_accelerated(params.clone(), com, Box::new(st))))
+    }
+
+    /// Commit a `UniformPlan` (`J = 16` coset hiding) table on the GPU, returning a typed `Result`.
+    pub fn commit_uniform(
+        &self,
+        plan: &UniformPlan,
+        table: &[u64],
+        mut uniform: impl FnMut() -> u64,
+    ) -> Result<(BinCommitment, BinProverState), Error> {
+        let Some(&fold0) = plan.params.fold_schedule.first() else {
+            return Err(Error::Shape("UniformPlan fold_schedule is empty".into()));
+        };
+        if plan.params.word_vars >= 32 || fold0 > plan.params.word_vars {
+            return Err(Error::Shape(format!(
+                "invalid UniformPlan shape: word_vars={}, f0={fold0}",
+                plan.params.word_vars
+            )));
+        }
+        let expected = 1usize << plan.params.word_vars;
+        if table.len() != expected {
+            return Err(Error::Shape(format!("uniform table length {} != {expected}", table.len())));
+        }
+        let mut code_order = vec![0u64; table.len()];
+        for (i, &w) in table.iter().enumerate() {
+            code_order[plan.code_index(i)] = if plan.is_uniform(i) { uniform() } else { w };
+        }
+        self.commit_binpcs(&plan.params, &code_order)
+    }
+}
+
+impl dsig_field::duplex::PowGrindAccelerator for GpuBinPcsAccelerator {
+    fn find_pow_nonce(&self, base: &dsig_field::keccak::State, nonce_word: usize, bits: u32) -> u64 {
+        match self.dev.turboshake_pow_grind(base, nonce_word, bits) {
+            Ok((nonce, ms)) => {
+                let mut s = self.stats.get();
+                s.pow_grinds += 1;
+                s.pow_gpu_kernel_ms += ms;
+                self.stats.set(s);
+                nonce
+            }
+            Err(e) => panic!(
+                "Vulkan TurboSHAKE256 PoW grinding failed inside explicit GPU accelerator (no silent CPU fallback): {e}"
+            ),
+        }
+    }
+}
+
+impl BinPcsAccelerator for GpuBinPcsAccelerator {
+    fn commit(
+        &self,
+        params: &BinPcsParams,
+        bit_words: &[u64],
+    ) -> (BinCommitment, Box<dyn AcceleratedBinProverState>) {
+        match self.commit_checked(params, bit_words) {
+            Ok((com, state)) => (com, Box::new(state)),
+            Err(e) => panic!("Vulkan BinPcs commit failed inside explicit GPU accelerator (no silent CPU fallback): {e}"),
+        }
+    }
+
+    fn forward_rank_gf64(&self, data: &[GF2_64], rows: usize, cols: usize, n: usize) -> Option<usize> {
+        match self.dev.gf64_forward_rank(data, rows, cols, n) {
+            Ok((rk, ms)) => {
+                let mut s = self.stats.get();
+                s.gf64_rank_calls += 1;
+                s.gf64_rank_gpu_kernel_ms += ms;
+                self.stats.set(s);
+                Some(rk)
+            }
+            Err(e) => panic!(
+                "Vulkan GF(2^64) panel elimination failed inside explicit GPU accelerator (no silent CPU fallback): {e}"
+            ),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// VRAM-Resident `PrefixBinPcs` (Transparent, Hiding, and Split-DA/Trace with `TREE_SPLIT_TRACE`)
+// ------------------------------------------------------------------------------------------------
+
+/// VRAM-resident prover state for Row-Interleaved [`PrefixBinPcs`]: stores ONLY the `L` active
+/// rows' coefficients (`L * 2^m` u64s) and row-major codewords (`L * 2^{d_row}` u64s) plus the
+/// 48-byte addressed Stage-0 Merkle tree in device VRAM.
+pub struct GpuPrefixProverState {
+    dev: Rc<Device>,
+    stats: Rc<Cell<BinPcsGpuStats>>,
+    plan: PrefixBinPcs,
+    commitment: BinCommitment,
+    row_coeffs_buf: Buffer,
+    row_codes_buf: Buffer,
+    tree0: GpuBinMerkleTree,
+    tw_stage1_buf: Buffer,
+}
+
+impl GpuPrefixProverState {
+    #[inline]
+    pub fn plan(&self) -> &PrefixBinPcs {
+        &self.plan
+    }
+
+    #[inline]
+    pub fn commitment(&self) -> &BinCommitment {
+        &self.commitment
+    }
+}
+
+/// Early-frozen VRAM-resident DA half of a split-commitment [`PrefixBinPcs`] (`tree_id = 0`).
+pub struct GpuSplitDaState {
+    dev: Rc<Device>,
+    stats: Rc<Cell<BinPcsGpuStats>>,
+    plan: PrefixBinPcs,
+    da_rows: usize,
+    da_root: BinDigest,
+    da_coeffs_buf: Buffer,
+    da_codes_buf: Buffer,
+    da_tree: GpuBinMerkleTree,
+    tw_stage1_buf: Buffer,
+}
+
+impl GpuSplitDaState {
+    #[inline]
+    pub fn da_root(&self) -> BinDigest {
+        self.da_root
+    }
+
+    #[inline]
+    pub fn da_rows(&self) -> usize {
+        self.da_rows
+    }
+}
+
+/// Combined VRAM-resident split-commitment [`PrefixBinPcs`] prover state (`tree_id = 0` for DA,
+/// `TREE_SPLIT_TRACE = 0x80` for trace).
+pub struct GpuSplitPrefixProverState {
+    dev: Rc<Device>,
+    stats: Rc<Cell<BinPcsGpuStats>>,
+    plan: PrefixBinPcs,
+    da_rows: usize,
+    trace_rows: usize,
+    commitment: SplitPrefixCommitment,
+    row_coeffs_buf: Buffer,
+    da_codes_buf: Buffer,
+    trace_codes_buf: Buffer,
+    da_tree: GpuBinMerkleTree,
+    trace_tree: GpuBinMerkleTree,
+    tw_stage1_buf: Buffer,
+}
+
+impl GpuSplitPrefixProverState {
+    #[inline]
+    pub fn commitment(&self) -> SplitPrefixCommitment {
+        self.commitment
+    }
+}
+
+/// Encode `num_rows` rows (`num_rows * 2^m` u64s) in VRAM into `(coeffs_buf, row_codes_buf, tree, tw_buf)`
+/// under `tree_id` (`0` or `TREE_SPLIT_TRACE = 0x80`) in ONE Vulkan submission.
+fn commit_prefix_rows_gpu(
+    dev: &Device,
+    stats: &Cell<BinPcsGpuStats>,
+    plan: &PrefixBinPcs,
+    tree_id: u64,
+    num_rows: usize,
+    row_words_flat: &[u64],
+) -> Result<(Buffer, Buffer, GpuBinMerkleTree, Buffer), Error> {
+    check_sg32(dev)?;
+    let m = plan.row_word_vars();
+    let rw = plan.row_words();
+    if row_words_flat.len() != num_rows * rw || num_rows == 0 {
+        return Err(Error::Shape(format!(
+            "prefix row words length {} != {num_rows} * {rw}",
+            row_words_flat.len()
+        )));
+    }
+    let d_row = plan.row_code_bits();
+    let n_leaves = 1usize << d_row;
+    let subs = plan.stage1_subspaces();
+    let tw = pack_subspaces(&subs, m + 1);
+
+    let coeffs_bytes = (num_rows * rw * 8) as u64;
+    let codes_bytes = (num_rows * n_leaves * 8) as u64;
+    let node_bytes = (2 * n_leaves * BIN_DIGEST_STRIDE_BYTES) as u64;
+    let cap_count = (2 * n_leaves).min(CAP_NODES);
+    let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+
+    let row_coeffs_buf = dev.buffer(coeffs_bytes)?;
+    let code_a = dev.buffer(codes_bytes)?;
+    let code_b = if fft_needs_pingpong(m, d_row) { Some(dev.buffer(codes_bytes)?) } else { None };
+    let nodes_buf = dev.buffer(node_bytes)?;
+    let tw_buf = dev.buffer((tw.len() * 8) as u64)?;
+    let dummy = dev.buffer(16)?;
+
+    let mut steps = vec![
+        Step::Upload(&row_coeffs_buf, words_as_bytes(row_words_flat)),
+        Step::Upload(&tw_buf, words_as_bytes(&tw)),
+        Step::Zero(&nodes_buf, BIN_DIGEST_STRIDE_BYTES as u64),
+        Step::TimerStart,
+    ];
+    append_mobius_dispatches(dev, &mut steps, &row_coeffs_buf, &dummy, num_rows, m)?;
+    let in_b = append_lch_fft_dispatches(
+        dev,
+        &mut steps,
+        &row_coeffs_buf,
+        &code_a,
+        code_b.as_ref(),
+        &tw_buf,
+        num_rows,
+        m,
+        d_row,
+    )?;
+    let code_ref = if in_b { code_b.as_ref().unwrap() } else { &code_a };
+    // Row-major hashing directly over `code_ref` (`row_stride = n_leaves`), ZERO transpose!
+    append_bin_merkle_dispatches(dev, &mut steps, code_ref, &nodes_buf, n_leaves, num_rows, tree_id, n_leaves)?;
+    steps.push(Step::TimerStop);
+    steps.push(Step::Download(&nodes_buf, 0, cap_bytes));
+
+    let cap = dev.run_with(&steps, |slices| unpack_bin_digests(slices[0]))?;
+    drop(steps);
+    let kernel_ms = dev.last_kernel_ms().unwrap_or(0.0);
+    let mut s = stats.get();
+    s.prefix_commits += 1;
+    s.gpu_kernel_ms += kernel_ms;
+    stats.set(s);
+
+    let row_codes_buf = if in_b { code_b.unwrap() } else { code_a };
+    let root = cap[1];
+    let tree = GpuBinMerkleTree { buffer: nodes_buf, tree_id, leaves: n_leaves, root, cap };
+    Ok((row_coeffs_buf, row_codes_buf, tree, tw_buf))
+}
+
+/// Pack queried `L`-symbol fibers from row-major VRAM buffer `row_codes[r * n_leaves + q]` in ONE
+/// contiguous DMA via `BinPcsMobius` Mode 2.
+fn gather_prefix_fibers_gpu(
+    dev: &Device,
+    row_codes: &Buffer,
+    num_rows: usize,
+    n_leaves: usize,
+    queries: &[usize],
+) -> Result<Vec<GF2_64>, Error> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let q_u64: Vec<u64> = queries.iter().map(|&q| q as u64).collect();
+    let q_buf = dev.buffer((q_u64.len() * 8) as u64)?;
+    let total = queries.len() * num_rows;
+    let out_bytes = (total * 8) as u64;
+    let out_buf = dev.buffer(out_bytes)?;
+    let steps = [
+        Step::Upload(&q_buf, words_as_bytes(&q_u64)),
+        Step::Dispatch8(
+            Kernel::BinPcsMobius,
+            vec![row_codes, &q_buf, &out_buf],
+            [
+                MODE_PACK_PREFIX_FIBERS,
+                to_u32(num_rows, "num_rows")?,
+                to_u32(n_leaves, "n_leaves")?,
+                to_u32(queries.len(), "num_q")?,
+                0,
+                0,
+                0,
+                0,
+            ],
+            groups_capped(dev, total.div_ceil(256))?,
+        ),
+        Step::Download(&out_buf, 0, out_bytes),
+    ];
+    let words = dev.run_with(&steps, |slices| copy_bytes_to_words(slices[0]))?;
+    Ok(words.into_iter().map(GF2_64).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_prefix_core_gpu(
+    dev: &Device,
+    stats: &Cell<BinPcsGpuStats>,
+    plan: &PrefixBinPcs,
+    row_coeffs_buf: &Buffer,
+    tw_stage1_buf: &Buffer,
+    mut gather_stage0: impl FnMut(&[usize]) -> Result<(Vec<GF2_64>, Vec<BinDigest>), Error>,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    t: &mut BinTranscript,
+) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), Error> {
+    let params = plan.params();
+    let f0 = plan.f0();
+    let m = plan.row_word_vars();
+    let rw = plan.row_words();
+    let total_rows = plan.total_rows();
+    let d_row = plan.row_code_bits();
+    let l = plan.active_row_count();
+    let dummy = dev.buffer(16)?;
+    let out_msg_buf = dev.buffer((4 * BIN_EXT_BYTES) as u64)?;
+
+    let add_ms = |dev: &Device| {
+        if let Some(ms) = dev.last_kernel_ms() {
+            let mut s = stats.get();
+            s.gpu_kernel_ms += ms;
+            stats.set(s);
+        }
+    };
+
+    // 1. Ring-switching lane evaluations directly from VRAM `row_coeffs_buf` (active rows ONLY!).
+    let mut lane_evals = Vec::with_capacity(claims.len());
+    for (z, _) in claims {
+        let eq_row = eq_table(&z[6 + m..]);
+        let mono_col = StreamingEq::new_monomial(&z[6..6 + m]);
+        let lo_len = mono_col.lo_len();
+        let blocks_per_row = rw / lo_len;
+        let eq_lo_u32 = pack_exts_u32(mono_col.lo_table());
+        let mut scales = Vec::with_capacity(l * blocks_per_row);
+        for &u in plan.active_rows() {
+            let rs = eq_row[u];
+            for b in 0..blocks_per_row {
+                scales.push(rs * mono_col.block_scale(b));
+            }
+        }
+        let sc_u32 = pack_exts_u32(&scales);
+        let eq_buf = dev.buffer((eq_lo_u32.len() * 4) as u64)?;
+        let sc_buf = dev.buffer((sc_u32.len() * 4) as u64)?;
+        let out_lanes = dev.buffer((64 * BIN_EXT_BYTES) as u64)?;
+        let n_blocks = l * blocks_per_row;
+        let steps = [
+            Step::Upload(&eq_buf, u32s_as_bytes(&eq_lo_u32)),
+            Step::Upload(&sc_buf, u32s_as_bytes(&sc_u32)),
+            Step::Zero(&out_lanes, (64 * BIN_EXT_BYTES) as u64),
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::BinPcsLaneW,
+                vec![row_coeffs_buf, &eq_buf, &sc_buf, &out_lanes, &dummy],
+                [MODE_LANE_EVALS, to_u32(n_blocks, "n_blocks")?, to_u32(lo_len, "lo_len")?, 0, 0, 0, 0, 0],
+                atomic_groups(dev, n_blocks, 1)?,
+            ),
+            Step::TimerStop,
+            Step::Download(&out_lanes, 0, (64 * BIN_EXT_BYTES) as u64),
+        ];
+        let s_vec: [BinExt; 64] = dev
+            .run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?
+            .try_into()
+            .expect("64 lane evals");
+        add_ms(dev);
+        t.absorb_ext(b"prfpcs/lanes", &s_vec);
+        lane_evals.push(s_vec);
+    }
+
+    let eta = t.challenge_ext();
+    let alpha = t.challenge_ext();
+    let pows = powers_alpha(alpha);
+    let mut eta_pows = Vec::with_capacity(claims.len());
+    let mut cur_eta = BinExt::ONE;
+    for _ in 0..claims.len() {
+        eta_pows.push(cur_eta);
+        cur_eta *= eta;
+    }
+    let mut combined_s = [BinExt::ZERO; 64];
+    for (s, &ep) in lane_evals.iter().zip(&eta_pows) {
+        for u in 0..64 {
+            combined_s[u] ^= ep * s[u];
+        }
+    }
+    let mut sigma = BinExt::ZERO;
+    for k in 0..320 {
+        let mut ck = 0u64;
+        for u in 0..64 {
+            ck |= combined_s[u].bit(k) << u;
+        }
+        sigma ^= pows[k].mul_gf64(GF2_64(ck));
+    }
+    if let Some(wc) = words {
+        sigma ^= cur_eta * wc.value;
+    }
+
+    // 2. Build all `total_rows * rw` Stage-0 dual weights directly in VRAM!
+    let total_words = total_rows * rw;
+    let w_bytes = (total_words * BIN_EXT_BYTES) as u64;
+    let w_rows_buf = dev.buffer(w_bytes)?;
+    let phi_lut = pack_phi_nibble_lut(&pows);
+    let phi_buf = dev.buffer((phi_lut.len() * 4) as u64)?;
+    let mut eq_bufs = Vec::with_capacity(claims.len());
+    let mut sc_bufs = Vec::with_capacity(claims.len());
+    let mut eq_data = Vec::with_capacity(claims.len());
+    let mut sc_data = Vec::with_capacity(claims.len());
+    let mut lo_vars_list = Vec::with_capacity(claims.len());
+    for ((z, _), &ep) in claims.iter().zip(&eta_pows) {
+        let eq_row = eq_table(&z[6 + m..]);
+        let mono_col = StreamingEq::new_monomial(&z[6..6 + m]);
+        let lo_vars = mono_col.lo_vars();
+        let blocks_per_row = rw / mono_col.lo_len();
+        let eq_u32 = pack_exts_u32(mono_col.lo_table());
+        let mut scales = Vec::with_capacity(total_rows * blocks_per_row);
+        for &er in &eq_row {
+            let rs = ep * er;
+            for b in 0..blocks_per_row {
+                scales.push(rs * mono_col.block_scale(b));
+            }
+        }
+        let sc_u32 = pack_exts_u32(&scales);
+        eq_bufs.push(dev.buffer((eq_u32.len() * 4) as u64)?);
+        sc_bufs.push(dev.buffer((sc_u32.len() * 4) as u64)?);
+        eq_data.push(eq_u32);
+        sc_data.push(sc_u32);
+        lo_vars_list.push(lo_vars);
+    }
+
+    // Split optional `WordClaim` by row index `u = idx >> m`.
+    let mut row_wd_uploads: Vec<(usize, usize, Vec<u32>, Buffer)> = Vec::new();
+    if let Some(wc) = words {
+        let mut by_row: Vec<Vec<(usize, BinExt)>> = vec![Vec::new(); total_rows];
+        let col_mask = rw - 1;
+        for &(idx, w) in &wc.terms {
+            by_row[idx >> m].push((idx & col_mask, w));
+        }
+        for (u, terms) in by_row.into_iter().enumerate() {
+            if !terms.is_empty() {
+                let (mask, vals) = WordClaim { terms, value: BinExt::ZERO }.dual_components(cur_eta);
+                let u32s = pack_exts_u32(&vals);
+                let buf = dev.buffer((u32s.len() * 4) as u64)?;
+                row_wd_uploads.push((u, mask, u32s, buf));
+            }
+        }
+    }
+
+    // Build `row_slot[0..total_rows]` (`0xFFFFFFFFu` for dead rows) for Stage-0 Round 0.
+    let mut row_slot_params = vec![0u32; 20 + total_rows];
+    for slot in &mut row_slot_params[20..] {
+        *slot = u32::MAX;
+    }
+    for (r_idx, &u) in plan.active_rows().iter().enumerate() {
+        row_slot_params[20 + u] = r_idx as u32;
+    }
+    let row_slot_buf = dev.buffer((row_slot_params.len() * 4) as u64)?;
+
+    let mut steps: Vec<Step<'_>> = Vec::new();
+    steps.push(Step::Upload(&phi_buf, u32s_as_bytes(&phi_lut)));
+    for i in 0..claims.len() {
+        steps.push(Step::Upload(&eq_bufs[i], u32s_as_bytes(&eq_data[i])));
+        steps.push(Step::Upload(&sc_bufs[i], u32s_as_bytes(&sc_data[i])));
+    }
+    for (_, _, u32s, buf) in &row_wd_uploads {
+        steps.push(Step::Upload(buf, u32s_as_bytes(u32s)));
+    }
+    steps.push(Step::Upload(&row_slot_buf, u32s_as_bytes(&row_slot_params)));
+    steps.push(Step::Zero(&out_msg_buf, (4 * BIN_EXT_BYTES) as u64));
+    if claims.len() > 1 {
+        steps.push(Step::Zero(&w_rows_buf, w_bytes));
+    }
+    steps.push(Step::TimerStart);
+
+    let w_groups = groups_capped(dev, total_words.div_ceil(64))?;
+    if claims.len() == 1 {
+        steps.push(Step::Dispatch8(
+            Kernel::BinPcsLaneW,
+            vec![&dummy, &eq_bufs[0], &sc_bufs[0], &w_rows_buf, &phi_buf],
+            [MODE_BUILD_W_SINGLE, to_u32(total_words, "total_words")?, lo_vars_list[0] as u32, 0, 0, 0, 0, 0],
+            w_groups,
+        ));
+    } else {
+        for i in 0..claims.len() {
+            steps.push(Step::Dispatch8(
+                Kernel::BinPcsLaneW,
+                vec![&dummy, &eq_bufs[i], &sc_bufs[i], &w_rows_buf, &phi_buf],
+                [MODE_ACCUM_U, to_u32(total_words, "total_words")?, lo_vars_list[i] as u32, 0, 0, 0, 0, 0],
+                w_groups,
+            ));
+        }
+        steps.push(Step::Dispatch8(
+            Kernel::BinPcsLaneW,
+            vec![&dummy, &dummy, &dummy, &w_rows_buf, &phi_buf],
+            [MODE_APPLY_PHI_INPLACE, to_u32(total_words, "total_words")?, 0, 0, 0, 0, 0, 0],
+            w_groups,
+        ));
+    }
+    for (u, mask, u32s, buf) in &row_wd_uploads {
+        let wd_len = u32s.len() / 10;
+        steps.push(Step::Dispatch8(
+            Kernel::BinPcsLaneW,
+            vec![&dummy, &dummy, &dummy, &w_rows_buf, buf],
+            [
+                MODE_ADD_WORD_DUAL,
+                to_u32(wd_len, "wd_len")?,
+                to_u32(*mask, "wd_mask")?,
+                to_u32(u * rw, "row_off")?,
+                0,
+                0,
+                0,
+                0,
+            ],
+            groups_capped(dev, wd_len.div_ceil(64))?,
+        ));
+    }
+    // Stage-0 Round 0 row-binding message (`[c0, c2]`).
+    let pairs0 = (total_rows / 2) * rw;
+    steps.push(Step::Dispatch8(
+        Kernel::BinPcsSumcheck,
+        vec![row_coeffs_buf, &w_rows_buf, &dummy, &dummy, &row_slot_buf, &out_msg_buf],
+        [MODE_SC_ROW_MSG_GF64, to_u32(pairs0, "pairs0")?, to_u32(rw, "rw")?, 0, 0, 0, 0, 0],
+        atomic_groups(dev, pairs0, 128)?,
+    ));
+    steps.push(Step::TimerStop);
+    steps.push(Step::Download(&out_msg_buf, 0, (4 * BIN_EXT_BYTES) as u64));
+
+    let mut row_msg = dev.run_with(&steps, |slices| decode_sc_msg(slices[0]).0)?;
+    add_ms(dev);
+    drop(steps);
+    drop((eq_bufs, sc_bufs, row_wd_uploads, phi_buf));
+
+    // Run `f0` Stage-0 pure multilinear row-binding rounds in VRAM!
+    let mut claim = sigma;
+    let mut stage0_sumcheck = Vec::with_capacity(f0);
+    let mut r_row = Vec::with_capacity(f0);
+    let mut p_rows_vram: Option<Buffer> = None;
+    let mut w_rows_vram: Buffer = w_rows_buf;
+
+    for round in 0..f0 {
+        stage0_sumcheck.push(row_msg);
+        let r = sumcheck_challenge(t, &mut claim, row_msg);
+        r_row.push(r);
+
+        let row_pairs = 1usize << (f0 - 1 - round);
+        let elems_out = row_pairs * rw;
+        let out_bytes = (elems_out * BIN_EXT_BYTES) as u64;
+        let p_next = dev.buffer(out_bytes)?;
+        let w_next = dev.buffer(out_bytes)?;
+
+        let mut fparams = if round == 0 {
+            row_slot_params.clone()
+        } else {
+            vec![0u32; 20]
+        };
+        encode_ext_u32(r, &mut fparams[0..10]);
+        let fparams_buf = dev.buffer((fparams.len() * 4) as u64)?;
+        let fold_mode = if round == 0 { MODE_SC_ROW_FOLD_GF64 } else { MODE_SC_ROW_FOLD_EXT };
+        let p_src = p_rows_vram.as_ref().unwrap_or(row_coeffs_buf);
+
+        let mut rsteps = vec![
+            Step::Upload(&fparams_buf, u32s_as_bytes(&fparams)),
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::BinPcsSumcheck,
+                vec![p_src, &w_rows_vram, &p_next, &w_next, &fparams_buf, &dummy],
+                [fold_mode, to_u32(elems_out, "elems_out")?, to_u32(rw, "rw")?, 0, 0, 0, 0, 0],
+                groups_capped(dev, elems_out.div_ceil(128))?,
+            ),
+        ];
+        if round + 1 < f0 {
+            let next_pairs = (row_pairs / 2) * rw;
+            rsteps.insert(1, Step::Zero(&out_msg_buf, (4 * BIN_EXT_BYTES) as u64));
+            rsteps.push(Step::Dispatch8(
+                Kernel::BinPcsSumcheck,
+                vec![&p_next, &w_next, &dummy, &dummy, &fparams_buf, &out_msg_buf],
+                [MODE_SC_ROW_MSG_EXT, to_u32(next_pairs, "next_pairs")?, to_u32(rw, "rw")?, 0, 0, 0, 0, 0],
+                atomic_groups(dev, next_pairs, 128)?,
+            ));
+            rsteps.push(Step::TimerStop);
+            rsteps.push(Step::Download(&out_msg_buf, 0, (4 * BIN_EXT_BYTES) as u64));
+            row_msg = dev.run_with(&rsteps, |slices| decode_sc_msg(slices[0]).0)?;
+        } else {
+            rsteps.push(Step::TimerStop);
+            dev.run_with(&rsteps, |_| ())?;
+        }
+        add_ms(dev);
+        p_rows_vram = Some(p_next);
+        w_rows_vram = w_next;
+    }
+
+    // 3. Stage 1..S-1 BaseFold over the `m = word_vars - f0` column variables in VRAM!
+    let subs_stage1 = plan.stage1_subspaces();
+    let tail_schedule = &params.fold_schedule[1..];
+    let col_folds: usize = tail_schedule.iter().sum();
+
+    let mut inner_roots = Vec::with_capacity(tail_schedule.len());
+    let mut inner_stages: Vec<(Buffer, GpuBinMerkleTree, usize)> =
+        Vec::with_capacity(tail_schedule.len());
+    let mut stage_folds = Vec::with_capacity(col_folds);
+    let mut col_sumcheck = Vec::with_capacity(m);
+    let mut fold_terms = Vec::with_capacity(col_folds);
+    let mut high = BinExt::ZERO;
+
+    let p_stage1_vram = p_rows_vram.expect("folded p_cur in VRAM");
+    let w_stage1_vram = w_rows_vram;
+
+    // Encode Stage-1 `code1` (`2^{d_row}` BinExts) directly from VRAM `p_stage1_vram` via 5-limb
+    // `BinPcsLchFft` + interleave + 48B `BinMerkleTree` (`tree_id = 1`) in ONE submission!
+    if let Some(&first_inner_fold) = tail_schedule.first() {
+        let n_code1 = 1usize << d_row;
+        let leaves1 = n_code1 >> first_inner_fold;
+        let width1 = 1usize << first_inner_fold;
+        let limbs_in = dev.buffer((5 * rw * 8) as u64)?;
+        let limbs_a = dev.buffer((5 * n_code1 * 8) as u64)?;
+        let limbs_b = if fft_needs_pingpong(m, d_row) {
+            Some(dev.buffer((5 * n_code1 * 8) as u64)?)
+        } else {
+            None
+        };
+        let code1_buf = dev.buffer((n_code1 * BIN_EXT_BYTES) as u64)?;
+        let nodes1_buf = dev.buffer((2 * leaves1 * BIN_DIGEST_STRIDE_BYTES) as u64)?;
+        let cap_count = (2 * leaves1).min(CAP_NODES);
+        let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+
+        let mut csteps = vec![
+            Step::Zero(&nodes1_buf, BIN_DIGEST_STRIDE_BYTES as u64),
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::BinPcsMobius,
+                vec![&p_stage1_vram, &dummy, &limbs_in],
+                [MODE_DEINTERLEAVE_EXT, to_u32(rw, "rw")?, 0, 0, 0, 0, 0, 0],
+                groups_capped(dev, rw.div_ceil(256))?,
+            ),
+        ];
+        let in_b = append_lch_fft_dispatches(
+            dev,
+            &mut csteps,
+            &limbs_in,
+            &limbs_a,
+            limbs_b.as_ref(),
+            tw_stage1_buf,
+            5,
+            m,
+            d_row,
+        )?;
+        let limbs_final = if in_b { limbs_b.as_ref().unwrap() } else { &limbs_a };
+        csteps.push(Step::Dispatch8(
+            Kernel::BinPcsMobius,
+            vec![limbs_final, &dummy, &code1_buf],
+            [MODE_INTERLEAVE_EXT, to_u32(n_code1, "n_code1")?, 0, 0, 0, 0, 0, 0],
+            groups_capped(dev, n_code1.div_ceil(256))?,
+        ));
+        append_bin_merkle_dispatches(
+            dev,
+            &mut csteps,
+            &code1_buf,
+            &nodes1_buf,
+            leaves1,
+            width1 * 5,
+            1,
+            0,
+        )?;
+        csteps.push(Step::TimerStop);
+        csteps.push(Step::Download(&nodes1_buf, 0, cap_bytes));
+
+        let cap1 = dev.run_with(&csteps, |slices| unpack_bin_digests(slices[0]))?;
+        add_ms(dev);
+        drop(csteps);
+        let root1 = cap1[1];
+        t.absorb_digest(b"prfpcs/inner_root", &root1);
+        inner_roots.push(root1);
+        inner_stages.push((
+            code1_buf,
+            GpuBinMerkleTree { buffer: nodes1_buf, tree_id: 1, leaves: leaves1, root: root1, cap: cap1 },
+            first_inner_fold,
+        ));
+    }
+
+    // Column BaseFold lockstep sumcheck over `(p_stage1_vram, w_stage1_vram)`!
+    let scales_at = |step: usize| subs_stage1.times_y_scales(step + 1, m - step - 1);
+    let mut scales = if col_folds > 0 { scales_at(0) } else { Vec::new() };
+    let mut cur_n = rw;
+    let mut p_vram: Option<Buffer> = Some(p_stage1_vram);
+    let mut w_vram: Option<Buffer> = Some(w_stage1_vram);
+    let mut p_cpu: Vec<BinExt> = Vec::new();
+    let mut w_cpu: Vec<BinExt> = Vec::new();
+    let mut on_cpu = false;
+    let mut top_elem = BinExt::ZERO;
+    let mut msg: ([BinExt; 2], [BinExt; 2]);
+
+    if cur_n <= GPU_SUMCHECK_TAIL_ELEMS {
+        let bytes = (cur_n * BIN_EXT_BYTES) as u64;
+        (p_cpu, w_cpu) = dev.run_with(
+            &[
+                Step::Download(p_vram.as_ref().unwrap(), 0, bytes),
+                Step::Download(w_vram.as_ref().unwrap(), 0, bytes),
+            ],
+            |slices| (unpack_exts_bytes(slices[0]), unpack_exts_bytes(slices[1])),
+        )?;
+        p_vram = None;
+        w_vram = None;
+        on_cpu = true;
+        msg = cpu_round_msg(&p_cpu, &w_cpu, if col_folds > 0 { Some(scales.as_slice()) } else { None });
+    } else {
+        let mparams = pack_sumcheck_params(BinExt::ZERO, BinExt::ZERO, &scales);
+        let mparams_buf = dev.buffer((mparams.len() * 4) as u64)?;
+        let pairs = cur_n / 2;
+        let steps = [
+            Step::Upload(&mparams_buf, u32s_as_bytes(&mparams)),
+            Step::Zero(&out_msg_buf, (4 * BIN_EXT_BYTES) as u64),
+            Step::TimerStart,
+            Step::Dispatch8(
+                Kernel::BinPcsSumcheck,
+                vec![
+                    p_vram.as_ref().unwrap(),
+                    w_vram.as_ref().unwrap(),
+                    &dummy,
+                    &dummy,
+                    &mparams_buf,
+                    &out_msg_buf,
+                ],
+                [MODE_SC_MSG_EXT, to_u32(pairs, "pairs")?, u32::from(col_folds > 0), 0, 0, 0, 0, 0],
+                atomic_groups(dev, pairs, 128)?,
+            ),
+            Step::TimerStop,
+            Step::Download(&out_msg_buf, 0, (4 * BIN_EXT_BYTES) as u64),
+            Step::Download(
+                p_vram.as_ref().unwrap(),
+                ((cur_n - 1) * BIN_EXT_BYTES) as u64,
+                BIN_EXT_BYTES as u64,
+            ),
+        ];
+        (msg, top_elem) = dev.run_with(&steps, |slices| {
+            (decode_sc_msg(slices[0]), unpack_exts_bytes(slices[1])[0])
+        })?;
+        add_ms(dev);
+    }
+
+    let mut step = 0usize;
+    let mut cur_code_len = 1usize << d_row;
+    for (inner_idx, &k_fold) in tail_schedule.iter().enumerate() {
+        let stage_first = step;
+        let mut stage_coins = Vec::with_capacity(k_fold);
+        for _ in 0..k_fold {
+            let cur_m = m - step - 1;
+            let (c, e) = msg;
+            col_sumcheck.push(c);
+            fold_terms.push(e);
+            let (a_fold, b_fold) = fold_challenge(t, &mut claim, c, e);
+            stage_coins.push((a_fold, b_fold));
+            stage_folds.push((a_fold, b_fold));
+            let top = if on_cpu { p_cpu[p_cpu.len() - 1] } else { top_elem };
+            high ^= b_fold * top.mul_gf64(scales[cur_m]);
+            let next_scales = (step + 1 < col_folds).then(|| scales_at(step + 1));
+            let next_is_fold = next_scales.is_some();
+            let compute_next = next_is_fold || params.final_vars > 0;
+            let half = cur_n / 2;
+
+            if !on_cpu {
+                let fparams = pack_sumcheck_params(a_fold, b_fold, &scales);
+                let fparams_buf = dev.buffer((fparams.len() * 4) as u64)?;
+                let next_bytes = (half * BIN_EXT_BYTES) as u64;
+                let p_next = dev.buffer(next_bytes)?;
+                let w_next = dev.buffer(next_bytes)?;
+                let fold_groups = groups_capped(dev, half.div_ceil(128))?;
+
+                if half <= GPU_SUMCHECK_TAIL_ELEMS || !compute_next {
+                    let steps = [
+                        Step::Upload(&fparams_buf, u32s_as_bytes(&fparams)),
+                        Step::TimerStart,
+                        Step::Dispatch8(
+                            Kernel::BinPcsSumcheck,
+                            vec![
+                                p_vram.as_ref().unwrap(),
+                                w_vram.as_ref().unwrap(),
+                                &p_next,
+                                &w_next,
+                                &fparams_buf,
+                                &dummy,
+                            ],
+                            [MODE_SC_FOLD_EXT, to_u32(half, "half")?, 1u32, 0, 0, 0, 0, 0],
+                            fold_groups,
+                        ),
+                        Step::TimerStop,
+                        Step::Download(&p_next, 0, next_bytes),
+                        Step::Download(&w_next, 0, next_bytes),
+                    ];
+                    (p_cpu, w_cpu) = dev.run_with(&steps, |slices| {
+                        (unpack_exts_bytes(slices[0]), unpack_exts_bytes(slices[1]))
+                    })?;
+                    add_ms(dev);
+                    p_vram = None;
+                    w_vram = None;
+                    on_cpu = true;
+                    msg = if compute_next {
+                        cpu_round_msg(&p_cpu, &w_cpu, next_scales.as_deref())
+                    } else {
+                        ([BinExt::ZERO; 2], [BinExt::ZERO; 2])
+                    };
+                } else {
+                    let mparams = pack_sumcheck_params(BinExt::ZERO, BinExt::ZERO, next_scales.as_deref().unwrap_or(&[]));
+                    let mparams_buf = dev.buffer((mparams.len() * 4) as u64)?;
+                    let next_pairs = half / 2;
+                    let steps = [
+                        Step::Upload(&fparams_buf, u32s_as_bytes(&fparams)),
+                        Step::Upload(&mparams_buf, u32s_as_bytes(&mparams)),
+                        Step::Zero(&out_msg_buf, (4 * BIN_EXT_BYTES) as u64),
+                        Step::TimerStart,
+                        Step::Dispatch8(
+                            Kernel::BinPcsSumcheck,
+                            vec![
+                                p_vram.as_ref().unwrap(),
+                                w_vram.as_ref().unwrap(),
+                                &p_next,
+                                &w_next,
+                                &fparams_buf,
+                                &dummy,
+                            ],
+                            [MODE_SC_FOLD_EXT, to_u32(half, "half")?, 1u32, 0, 0, 0, 0, 0],
+                            fold_groups,
+                        ),
+                        Step::Dispatch8(
+                            Kernel::BinPcsSumcheck,
+                            vec![&p_next, &w_next, &dummy, &dummy, &mparams_buf, &out_msg_buf],
+                            [MODE_SC_MSG_EXT, to_u32(next_pairs, "next_pairs")?, u32::from(next_is_fold), 0, 0, 0, 0, 0],
+                            atomic_groups(dev, next_pairs, 128)?,
+                        ),
+                        Step::TimerStop,
+                        Step::Download(&out_msg_buf, 0, (4 * BIN_EXT_BYTES) as u64),
+                        Step::Download(&p_next, ((half - 1) * BIN_EXT_BYTES) as u64, BIN_EXT_BYTES as u64),
+                    ];
+                    (msg, top_elem) = dev.run_with(&steps, |slices| {
+                        (decode_sc_msg(slices[0]), unpack_exts_bytes(slices[1])[0])
+                    })?;
+                    add_ms(dev);
+                    p_vram = Some(p_next);
+                    w_vram = Some(w_next);
+                }
+            } else {
+                (p_cpu, w_cpu, msg) = cpu_fold_round(
+                    &p_cpu,
+                    &w_cpu,
+                    a_fold,
+                    Some((b_fold, &scales)),
+                    next_scales.as_deref(),
+                    compute_next,
+                );
+            }
+            if let Some(ns) = next_scales {
+                scales = ns;
+            }
+            cur_n = half;
+            step += 1;
+        }
+
+        if inner_idx + 1 < tail_schedule.len() {
+            let next_fold = tail_schedule[inner_idx + 1];
+            let tree_id = (inner_idx + 2) as u64;
+            let src_buf = &inner_stages.last().expect("prev stage code").0;
+            let n_out = cur_code_len >> k_fold;
+            let next_width = 1usize << next_fold;
+            let leaves = n_out / next_width;
+            let dst_code = dev.buffer((n_out * BIN_EXT_BYTES) as u64)?;
+            let nodes = dev.buffer((2 * leaves * BIN_DIGEST_STRIDE_BYTES) as u64)?;
+            let coins = pack_fold_coins(&stage_coins);
+            let coins_buf = dev.buffer((coins.len() * 4) as u64)?;
+            let cap_count = (2 * leaves).min(CAP_NODES);
+            let cap_bytes = (cap_count * BIN_DIGEST_STRIDE_BYTES) as u64;
+            let fibers_per_wg = 128usize >> (k_fold - 1);
+
+            let mut fsteps = vec![
+                Step::Upload(&coins_buf, u32s_as_bytes(&coins)),
+                Step::Zero(&nodes, BIN_DIGEST_STRIDE_BYTES as u64),
+                Step::TimerStart,
+                Step::Dispatch8(
+                    Kernel::BinPcsCodeFold,
+                    vec![src_buf, &dst_code, tw_stage1_buf, &coins_buf],
+                    [1u32, to_u32(n_out, "n_out")?, to_u32(stage_first, "stage_first")?, k_fold as u32, 0, 0, 0, 0],
+                    groups_capped(dev, n_out.div_ceil(fibers_per_wg))?,
+                ),
+            ];
+            append_bin_merkle_dispatches(dev, &mut fsteps, &dst_code, &nodes, leaves, next_width * 5, tree_id, 0)?;
+            fsteps.push(Step::TimerStop);
+            fsteps.push(Step::Download(&nodes, 0, cap_bytes));
+            let cap = dev.run_with(&fsteps, |slices| unpack_bin_digests(slices[0]))?;
+            add_ms(dev);
+            drop(fsteps);
+            let root = cap[1];
+            t.absorb_digest(b"prfpcs/inner_root", &root);
+            inner_roots.push(root);
+            inner_stages.push((
+                dst_code,
+                GpuBinMerkleTree { buffer: nodes, tree_id, leaves, root, cap },
+                next_fold,
+            ));
+            cur_code_len = n_out;
+        }
+    }
+
+    if !on_cpu {
+        let bytes = (cur_n * BIN_EXT_BYTES) as u64;
+        (p_cpu, w_cpu) = dev.run_with(
+            &[
+                Step::Download(p_vram.as_ref().unwrap(), 0, bytes),
+                Step::Download(w_vram.as_ref().unwrap(), 0, bytes),
+            ],
+            |slices| (unpack_exts_bytes(slices[0]), unpack_exts_bytes(slices[1])),
+        )?;
+        drop((p_vram, w_vram));
+    }
+
+    let mut final_coeffs = p_cpu.clone();
+    final_coeffs.push(high);
+    t.absorb_ext(b"prfpcs/final", &final_coeffs);
+    for i in 0..params.final_vars {
+        let (c, _) = msg;
+        col_sumcheck.push(c);
+        let r = sumcheck_challenge(t, &mut claim, c);
+        (p_cpu, w_cpu, msg) = cpu_fold_round(&p_cpu, &w_cpu, r, None, None, i + 1 < params.final_vars);
+    }
+    debug_assert_eq!(claim, p_cpu[0] * w_cpu[0], "GPU prefix sumcheck final check");
+
+    let pow_nonce = if params.pow_bits > 0 {
+        let (base, nonce_word) = t.pow_base();
+        let (nonce, ms) = dev.turboshake_pow_grind(&base, nonce_word, params.pow_bits)?;
+        let mut s = stats.get();
+        s.pow_grinds += 1;
+        s.pow_gpu_kernel_ms += ms;
+        stats.set(s);
+        t.absorb_word(b"prfpcs/pow", nonce);
+        let w = t.draw_word();
+        if (w & ((1u64 << params.pow_bits) - 1)) != 0 {
+            return Err(Error::Shape("prefix PoW check failed".into()));
+        }
+        nonce
+    } else {
+        t.absorb_word(b"prfpcs/pow", 0);
+        let _ = t.draw_word();
+        0
+    };
+
+    let mut queries: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(d_row)).collect();
+    queries.sort_unstable();
+    queries.dedup();
+
+    let mut openings = Vec::with_capacity(params.fold_schedule.len());
+    let (base_fibers, siblings0) = gather_stage0(&queries)?;
+    openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: siblings0 });
+
+    let mut stage_queries = queries.clone();
+    for (code_buf, tree, k_fold) in &inner_stages {
+        let mut next_q: Vec<usize> = stage_queries.iter().map(|&q| q >> *k_fold).collect();
+        next_q.dedup();
+        let width = 1usize << *k_fold;
+        let mut sym_offsets = Vec::with_capacity(next_q.len() * width - stage_queries.len());
+        for_each_inner_symbol(&next_q, *k_fold, &stage_queries, |idx, off, elided| {
+            if elided.is_none() {
+                sym_offsets.push(((next_q[idx] * width + off) * BIN_EXT_BYTES) as u64);
+            }
+        });
+        let ext_fibers = if sym_offsets.is_empty() {
+            Vec::new()
+        } else {
+            dev.run_with(
+                &[Step::DownloadGather(code_buf, &sym_offsets, BIN_EXT_BYTES as u64)],
+                |slices| unpack_exts_bytes(slices[0]),
+            )?
+        };
+        let siblings = tree.open(dev, &next_q)?;
+        openings.push(TreeOpening { base_fibers: Vec::new(), ext_fibers, siblings });
+        stage_queries = next_q;
+    }
+
+    let mut s = stats.get();
+    s.prefix_opens += 1;
+    stats.set(s);
+
+    Ok((
+        PrefixBinPcsProof {
+            lane_evals,
+            stage0_sumcheck,
+            col_sumcheck,
+            fold_terms,
+            inner_roots,
+            final_coeffs,
+            openings,
+            pow_nonce,
+        },
+        PrefixOpeningCoins { eta, ring_alpha: alpha, r_row, stage_folds, queries },
+    ))
+}
+
+impl AcceleratedPrefixProverState for GpuPrefixProverState {
+    fn open_after_bind(
+        &self,
+        plan: &PrefixBinPcs,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
+        let l = plan.active_row_count();
+        let n_leaves = plan.row_code_len();
+        match open_prefix_core_gpu(
+            &self.dev,
+            &self.stats,
+            plan,
+            &self.row_coeffs_buf,
+            &self.tw_stage1_buf,
+            |queries| {
+                let fibers = gather_prefix_fibers_gpu(&self.dev, &self.row_codes_buf, l, n_leaves, queries)?;
+                let sibs = self.tree0.open(&self.dev, queries)?;
+                Ok((fibers, sibs))
+            },
+            claims,
+            words,
+            t,
+        ) {
+            Ok(out) => Ok(out),
+            Err(e) => panic!("Vulkan PrefixBinPcs opening failed inside explicit GPU accelerator (no silent CPU fallback): {e}"),
+        }
+    }
+}
+
+impl PrefixBinPcsAccelerator for GpuBinPcsAccelerator {
+    fn commit_active_rows(
+        &self,
+        plan: &PrefixBinPcs,
+        active_words: &[u64],
+    ) -> Result<(BinCommitment, Box<dyn AcceleratedPrefixProverState>), BinPcsError> {
+        let l = plan.active_row_count();
+        let (row_coeffs_buf, row_codes_buf, tree0, tw_stage1_buf) =
+            match commit_prefix_rows_gpu(&self.dev, &self.stats, plan, 0, l, active_words) {
+                Ok(v) => v,
+                Err(e) => panic!("Vulkan PrefixBinPcs commit failed inside explicit GPU accelerator (no silent CPU fallback): {e}"),
+            };
+        let commitment = BinCommitment { root: tree0.root() };
+        Ok((
+            commitment.clone(),
+            Box::new(GpuPrefixProverState {
+                dev: self.dev.clone(),
+                stats: self.stats.clone(),
+                plan: plan.clone(),
+                commitment,
+                row_coeffs_buf,
+                row_codes_buf,
+                tree0,
+                tw_stage1_buf,
+            }),
+        ))
+    }
+}
+
+impl GpuBinPcsAccelerator {
+    /// Commit a transparent [`PrefixBinPcs`] on the GPU with typed `Result` (zero panic, zero fallback).
+    pub fn prefix_commit(
+        &self,
+        plan: &PrefixBinPcs,
+        live_words: &[u64],
+    ) -> Result<(BinCommitment, PrefixProverState), Error> {
+        if plan.uniform_rows() != 0 {
+            return Err(Error::Shape("prefix_commit requires transparent plan (uniform_rows == 0)".into()));
+        }
+        let l = plan.active_row_count();
+        let (row_coeffs_buf, row_codes_buf, tree0, tw_stage1_buf) =
+            commit_prefix_rows_gpu(&self.dev, &self.stats, plan, 0, l, live_words)?;
+        let commitment = BinCommitment { root: tree0.root() };
+        let state = GpuPrefixProverState {
+            dev: self.dev.clone(),
+            stats: self.stats.clone(),
+            plan: plan.clone(),
+            commitment: commitment.clone(),
+            row_coeffs_buf,
+            row_codes_buf,
+            tree0,
+            tw_stage1_buf,
+        };
+        Ok((commitment.clone(), PrefixProverState::from_accelerated(plan.clone(), commitment, Box::new(state))))
+    }
+
+    /// Commit a `UniformPlan`-compatible hiding [`PrefixBinPcs`] on the GPU with typed `Result`.
+    pub fn prefix_commit_hiding(
+        &self,
+        plan: &PrefixBinPcs,
+        live_data_words: &[u64],
+        mut uniform: impl FnMut() -> u64,
+    ) -> Result<(BinCommitment, PrefixProverState), Error> {
+        if plan.uniform_rows() == 0 {
+            return Err(Error::Shape("prefix_commit_hiding requires uniform_rows > 0".into()));
+        }
+        let rw = plan.row_words();
+        let pad_words = 1usize << plan.pad_bits();
+        if live_data_words.len() != plan.live_data_rows() * rw {
+            return Err(Error::Shape("live_data_words length mismatch".into()));
+        }
+        let l = plan.active_row_count();
+        let mut flat = Vec::with_capacity(l * rw);
+        let mut data_cursor = 0usize;
+        for &u in plan.active_rows() {
+            if plan.uniform_row_indices().binary_search(&u).is_ok() {
+                for _ in 0..rw {
+                    flat.push(uniform());
+                }
+            } else {
+                let start = flat.len();
+                flat.extend_from_slice(&live_data_words[data_cursor * rw..(data_cursor + 1) * rw]);
+                data_cursor += 1;
+                for slot in &mut flat[start..start + pad_words] {
+                    *slot = uniform();
+                }
+            }
+        }
+        let (row_coeffs_buf, row_codes_buf, tree0, tw_stage1_buf) =
+            commit_prefix_rows_gpu(&self.dev, &self.stats, plan, 0, l, &flat)?;
+        let commitment = BinCommitment { root: tree0.root() };
+        let state = GpuPrefixProverState {
+            dev: self.dev.clone(),
+            stats: self.stats.clone(),
+            plan: plan.clone(),
+            commitment: commitment.clone(),
+            row_coeffs_buf,
+            row_codes_buf,
+            tree0,
+            tw_stage1_buf,
+        };
+        Ok((commitment.clone(), PrefixProverState::from_accelerated(plan.clone(), commitment, Box::new(state))))
+    }
+
+    /// Split-commitment Phase 1 (early-freeze DA tree, `tree_id = 0`) on the GPU.
+    pub fn prefix_commit_split_da(
+        &self,
+        plan: &PrefixBinPcs,
+        da_rows: usize,
+        da_words: &[u64],
+    ) -> Result<(BinDigest, GpuSplitDaState), Error> {
+        if plan.uniform_rows() != 0 || da_rows == 0 || da_rows >= plan.live_data_rows() {
+            return Err(Error::Shape("invalid split DA shape".into()));
+        }
+        let (da_coeffs_buf, da_codes_buf, da_tree, tw_stage1_buf) =
+            commit_prefix_rows_gpu(&self.dev, &self.stats, plan, 0, da_rows, da_words)?;
+        let da_root = da_tree.root();
+        Ok((
+            da_root,
+            GpuSplitDaState {
+                dev: self.dev.clone(),
+                stats: self.stats.clone(),
+                plan: plan.clone(),
+                da_rows,
+                da_root,
+                da_coeffs_buf,
+                da_codes_buf,
+                da_tree,
+                tw_stage1_buf,
+            },
+        ))
+    }
+
+    /// Split-commitment Phase 2 (trace tree, `TREE_SPLIT_TRACE = 0x80`) on the GPU, joining
+    /// VRAM-resident DA and trace coefficients with zero PCIe bounce.
+    pub fn prefix_commit_split_trace(
+        &self,
+        da: GpuSplitDaState,
+        trace_words: &[u64],
+    ) -> Result<(SplitPrefixCommitment, GpuSplitPrefixProverState), Error> {
+        let trace_rows = da.plan.live_data_rows() - da.da_rows;
+        let (trace_coeffs_buf, trace_codes_buf, trace_tree, _) = commit_prefix_rows_gpu(
+            &da.dev,
+            &da.stats,
+            &da.plan,
+            TREE_SPLIT_TRACE,
+            trace_rows,
+            trace_words,
+        )?;
+        let rw_bytes = (da.plan.row_words() * 8) as u64;
+        let da_bytes = (da.da_rows as u64) * rw_bytes;
+        let tr_bytes = (trace_rows as u64) * rw_bytes;
+        let row_coeffs_buf = da.dev.buffer(da_bytes + tr_bytes)?;
+        da.dev.run_with(
+            &[
+                Step::Copy(&da.da_coeffs_buf, 0, &row_coeffs_buf, 0, da_bytes),
+                Step::Copy(&trace_coeffs_buf, 0, &row_coeffs_buf, da_bytes, tr_bytes),
+            ],
+            |_| (),
+        )?;
+        let commitment = SplitPrefixCommitment { da_root: da.da_root, trace_root: trace_tree.root() };
+        Ok((
+            commitment,
+            GpuSplitPrefixProverState {
+                dev: da.dev,
+                stats: da.stats,
+                plan: da.plan,
+                da_rows: da.da_rows,
+                trace_rows,
+                commitment,
+                row_coeffs_buf,
+                da_codes_buf: da.da_codes_buf,
+                trace_codes_buf,
+                da_tree: da.da_tree,
+                trace_tree,
+                tw_stage1_buf: da.tw_stage1_buf,
+            },
+        ))
+    }
+
+    /// Open a split-commitment `(da_root, trace_root)` VRAM-resident state in ONE shared Stage-1..S-1
+    /// `Qrom128` BaseFold opening.
+    pub fn prefix_open_split(
+        &self,
+        state: &GpuSplitPrefixProverState,
+        claims: &[(Vec<BinExt>, BinExt)],
+        t: &mut BinTranscript,
+    ) -> Result<SplitPrefixBinPcsProof, Error> {
+        bind_split_statement_for_open(&state.plan, state.da_rows, &state.commitment, claims, t)
+            .map_err(|e| Error::Shape(format!("split statement bind failed: {e:?}")))?;
+        let n_leaves = state.plan.row_code_len();
+        let da_l = state.da_rows;
+        let tr_l = state.trace_rows;
+        let mut trace_siblings = Vec::new();
+        let (inner, _) = open_prefix_core_gpu(
+            &state.dev,
+            &state.stats,
+            &state.plan,
+            &state.row_coeffs_buf,
+            &state.tw_stage1_buf,
+            |queries| {
+                let da_f = gather_prefix_fibers_gpu(&state.dev, &state.da_codes_buf, da_l, n_leaves, queries)?;
+                let tr_f = gather_prefix_fibers_gpu(&state.dev, &state.trace_codes_buf, tr_l, n_leaves, queries)?;
+                let mut combined = Vec::with_capacity(queries.len() * (da_l + tr_l));
+                for qi in 0..queries.len() {
+                    combined.extend_from_slice(&da_f[qi * da_l..(qi + 1) * da_l]);
+                    combined.extend_from_slice(&tr_f[qi * tr_l..(qi + 1) * tr_l]);
+                }
+                trace_siblings = state.trace_tree.open(&state.dev, queries)?;
+                let da_sibs = state.da_tree.open(&state.dev, queries)?;
+                Ok((combined, da_sibs))
+            },
+            claims,
+            None,
+            t,
+        )?;
+        Ok(SplitPrefixBinPcsProof { inner, trace_siblings })
+    }
+
+    /// Open a hiding [`PrefixProverState`] on the GPU, certifying `general_position_hiding`.
+    pub fn prefix_open_hiding(
+        &self,
+        state: &PrefixProverState,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), PrefixHidingError> {
+        dsig_binfield::pcs::prefix::open_prefix_hiding(state, claims, words, t)
+    }
+
+    /// Open a `UniformPlan` (`J = 16` coset hiding) GPU-committed state (bare or bound).
+    pub fn uniform_open_bound(
+        &self,
+        plan: &UniformPlan,
+        bound: &BoundStatement,
+        state: &BinProverState,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<BinPcsProof, UniformError> {
+        plan.open_bound(bound, state, claims, words, t)
+    }
+}

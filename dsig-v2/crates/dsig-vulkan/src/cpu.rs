@@ -247,9 +247,18 @@ pub fn salted_merkle_tree_words(words: &[u64], leaf_words: usize, tree_salt: Dig
     }))
 }
 
-/// First non-canonical word, as the GPU kernels report it.
+/// First non-canonical `Fp` word (`>= p61 = 2^61 - 2^54 + 1`), as the GPU kernels report it.
 pub fn validate_canonical(words: &[u64]) -> Result<(), Error> {
-    let bad: Vec<usize> = words.iter().enumerate().filter(|(_, w)| **w >= P).map(|(i, _)| i).collect();
+    validate_below(words, P)
+}
+
+/// First non-canonical Mersenne-61 word (`>= 2^61 - 1`), for the [`crate::m61_gemm`] kernels.
+pub fn validate_canonical_m61(words: &[u64]) -> Result<(), Error> {
+    validate_below(words, crate::m61_gemm::M61_PRIME)
+}
+
+fn validate_below(words: &[u64], modulus: u64) -> Result<(), Error> {
+    let bad: Vec<usize> = words.iter().enumerate().filter(|(_, w)| **w >= modulus).map(|(i, _)| i).collect();
     match bad.first() {
         None => Ok(()),
         Some(&index) => Err(Error::NonCanonical { index, count: bad.len() }),
@@ -506,8 +515,8 @@ fn m61_gemm_terms(
 ) -> Result<Vec<u64>, Error> {
     for &(a, b) in terms {
         crate::m61_gemm::check_gemm_shape(m, k, n, a.len(), b.len(), ytrans)?;
-        validate_canonical(a)?;
-        validate_canonical(b)?;
+        validate_canonical_m61(a)?;
+        validate_canonical_m61(b)?;
     }
     let out_len = m.checked_mul(n).ok_or_else(|| Error::Shape("M*N overflows usize".into()))?;
     Ok(par::map_range(out_len, 256, |idx| {

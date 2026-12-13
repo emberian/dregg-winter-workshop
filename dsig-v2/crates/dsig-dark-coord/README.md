@@ -19,10 +19,11 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    run as separate processes over Unix domain sockets
    (`dark_fba::isolated_roles::public_proof_from_three_independent_socket_roles`,
    `dark_fba::isolated_roles::active_tamper_in_collaborative_prover_aborts_before_producing_proof`).
-2. **Commitments (`src/poseidon2.rs`).** Inputs and settlement notes are sealed with width-16
-   Poseidon2 over `Fp` into a 50-byte digest: six canonical `Fp` limbs plus a 16-bit
-   TurboSHAKE256 tag. The round constants and permutation are checked against the Lean
-   permutation through the Lean-emitted KAT.
+2. **Commitments (`src/seal.rs`).** Inputs and settlement notes are sealed with domain-separated
+   RFC 9861 `TurboSHAKE256` (`Keccak-p[1600, 12]`, `DOMAIN_LEAF = 0x1A`) into a 50-byte digest
+   (unpacked as 12 `u32` + 1 `u16` canonical limbs). The seal is checked inside replicated boolean
+   MPC at admission and expanded into 12-round `Keccak-p[1600, 12]` R1CS rows (`expand_seals`)
+   matching Lean (`Dsig.DarkCoord.R1csBuilder.sealWordsNat` / `expandKeccakSealR`).
 3. **Dark frequent batch auction (`src/dark_fba.rs`).** Each trader secret-shares a bounded order
    histogram across the custodians next to a sealed input commitment. Local aggregation sends no
    bytes between custodians; the MPC crossing opens only the clearing tuple `(tick*, volume*)` and
@@ -40,11 +41,9 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    (converted once each to the boolean domain), and three one-hot sketches
    `s_j^2 - z t_j = -Σ_{a<b} x_a x_b (r_ja - r_jb)^2` under challenge rows drawn after the
    admission log closes. Each sketch vanishes on a vector with two or more nonzero cells with
-   probability at most `2/p`, plus `1/p` for its mask. This costs O(1) MPC multiplications per
-   order, independent of the price grid: 90,335 nonlinear gates for the 64-order bench book
-   (pinned by `admission_gate_count_of_the_bench_book`), about 1,417 per order and mostly
-   the Poseidon2 seal check, against 552,902 (8,639 per order) for the per-cell check it
-   replaced (measured at `8d66f89~1`). The falsifiers: an order split into two half-orders keeps
+   probability at most `2/p`, plus `1/p` for its mask. This costs O(1) MPC gates per
+   order, independent of the price grid (pinned by `admission_gate_count_of_the_bench_book`),
+   with `TurboSHAKE256` (`Keccak-p[1600, 12]`) boolean seal verification replacing algebraic sponges. The falsifiers: an order split into two half-orders keeps
    both moments and is refused only by the sketch (with the sketch dropped, the book clears
    volume 2 instead of 3); a one-hot vector at the wrong tick is refused only by the first
    moment; at a sell at tick 0 only the total binds the quantity.
@@ -122,9 +121,9 @@ The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
   sketches to the third) would carry `O(log K)` bytes. Not built.
 - **Optimization by certificate.** Running a fixed-step solver (Sinkhorn or Chambolle-Pock) in
   MPC for dispatch and accepting only a vertex with a checked duality certificate. Not built.
-- **Every relation emitted from Lean.** The batch-auction relation, the Poseidon2 seal rows and the
-  gadgets are still written in Rust (`proof.rs` `Tape`, `gadgets.rs`, `BatchRelation::synthesize`;
-  items M1-M4 of [`notes/law1-inventory.md`](../../notes/law1-inventory.md)).
+- **Every relation emitted from Lean.** All batch-auction, dispatch, and clearing R1CS templates
+  are emitted from Lean (`Dsig.DarkCoord.*`) and loaded by pin (`tape_loader.rs`), with compact
+  `TurboSHAKE256` seals expanded deterministically into 12-round `Keccak-p[1600, 12]` rows.
 - **Dispatch at real sizes.** The dispatch circuits are fixed at three periods and two buses.
 - **Settlement privacy.** Which accounts settle, fee payment and submission timing are not hidden
   by fixed-size note commitments; that needs a shielded settlement pool and relayer.

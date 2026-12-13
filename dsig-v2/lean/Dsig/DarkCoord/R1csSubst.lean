@@ -46,6 +46,9 @@ def substLin (f : WireMap) (l : R1csLin) : R1csLin :=
 def substRow (f : WireMap) (r : R1csQuadRow) : R1csQuadRow :=
   ⟨substLin f r.a, substLin f r.b, substLin f r.c⟩
 
+def substSeal (f : WireMap) (s : R1csSeal) : R1csSeal :=
+  ⟨s.hdr.map (substLin f), s.bodyBits.map (substLin f), s.digest.map (substLin f)⟩
+
 theorem substTerms_eval (f : WireMap) (w : Nat → Fp61) :
     ∀ ts : List (Nat × Fp61),
       CommRingOps.add (substTerms f ts).1 (evalR1csTerms w (substTerms f ts).2) =
@@ -72,7 +75,14 @@ theorem evalR1csQuadRow_substRow (f : WireMap) (r : R1csQuadRow) (w : Nat → Fp
     evalR1csQuadRow (substRow f r) w = evalR1csQuadRow r (pull f w) := by
   simp only [substRow, evalR1csQuadRow, evalR1csLin_substLin]
 
-/-- The rows and multiplication steps of `t` through `f`, with the target's base wires, wire
+theorem evalR1csSeal_substSeal (f : WireMap) (s : R1csSeal) (w : Nat → Fp61) :
+    evalR1csSeal (substSeal f s) w = evalR1csSeal s (pull f w) := by
+  simp only [substSeal, evalR1csSeal, List.length_map, List.map_map]
+  have hfn : (fun l => (evalR1csLin l w).val) ∘ substLin f = fun l => (evalR1csLin l (pull f w)).val := by
+    funext l; simp [Function.comp, evalR1csLin_substLin]
+  rw [hfn]
+
+/-- The rows, seals and multiplication steps of `t` through `f`, with the target's base wires, wire
     count and depths given. -/
 def substTape (f : WireMap) (t : R1csTape) (baseIds : List Nat) (numWires : Nat)
     (wireDepth : List Nat) : R1csTape :=
@@ -80,16 +90,17 @@ def substTape (f : WireMap) (t : R1csTape) (baseIds : List Nat) (numWires : Nat)
     wireDepth := wireDepth,
     muls := t.muls.map fun m =>
       ⟨match f m.dst with | .inr j => j | .inl _ => m.dst, substLin f m.a, substLin f m.b, m.depth⟩
-    rows := t.rows.map (substRow f) }
+    rows := t.rows.map (substRow f)
+    seals := t.seals.map (substSeal f) }
 
 /-- **Substitution is sound and complete for satisfaction.** -/
 theorem evalR1csTape_substTape (f : WireMap) (t : R1csTape) (baseIds : List Nat) (numWires : Nat)
     (wireDepth : List Nat) (w : Nat → Fp61) :
     evalR1csTape (substTape f t baseIds numWires wireDepth) w = evalR1csTape t (pull f w) := by
   simp only [evalR1csTape, substTape, List.all_map]
-  apply List.all_congr rfl
-  intro r
-  simp only [Function.comp, evalR1csQuadRow_substRow]
+  congr 1
+  · apply List.all_congr rfl; intro r; simp only [Function.comp, evalR1csQuadRow_substRow]
+  · apply List.all_congr rfl; intro s; simp only [Function.comp, evalR1csSeal_substSeal]
 
 /-! ## Parameters -/
 
@@ -127,13 +138,18 @@ theorem paramEnv_lt {vals : List Fp61} {w : Nat → Fp61} {i : Nat} (h : i < val
 def appendTape (t₁ t₂ : R1csTape) (baseIds : List Nat) (numWires : Nat) (wireDepth : List Nat) :
     R1csTape :=
   { numTicks := t₁.numTicks, numOrders := t₁.numOrders, baseIds := baseIds, numWires := numWires,
-    wireDepth := wireDepth, muls := t₁.muls ++ t₂.muls, rows := t₁.rows ++ t₂.rows }
+    wireDepth := wireDepth, muls := t₁.muls ++ t₂.muls, rows := t₁.rows ++ t₂.rows,
+    seals := t₁.seals ++ t₂.seals }
 
 theorem evalR1csTape_appendTape (t₁ t₂ : R1csTape) (baseIds : List Nat) (numWires : Nat)
     (wireDepth : List Nat) (w : Nat → Fp61) :
     evalR1csTape (appendTape t₁ t₂ baseIds numWires wireDepth) w =
       (evalR1csTape t₁ w && evalR1csTape t₂ w) := by
   simp only [evalR1csTape, appendTape, List.all_append]
+  cases t₁.rows.all (fun row => evalR1csQuadRow row w) <;>
+    cases t₂.rows.all (fun row => evalR1csQuadRow row w) <;>
+    cases t₁.seals.all (fun s => evalR1csSeal s w) <;>
+    cases t₂.seals.all (fun s => evalR1csSeal s w) <;> rfl
 
 /-! ## Indexing parameter lists -/
 
@@ -198,7 +214,8 @@ def composeTape (parts : List (R1csTape × WireMap)) (links : List (Nat × Nat))
   { numTicks := 0, numOrders := parts.length, baseIds := baseIds, numWires := numWires,
     wireDepth := wireDepth,
     muls := parts.flatMap fun p => (substTape p.2 p.1 [] 0 []).muls,
-    rows := (parts.flatMap fun p => p.1.rows.map (substRow p.2)) ++ links.map linkRow }
+    rows := (parts.flatMap fun p => p.1.rows.map (substRow p.2)) ++ links.map linkRow,
+    seals := parts.flatMap fun p => p.1.seals.map (substSeal p.2) }
 
 /-- **Composition**: the composed tape holds at `w` exactly when every part holds at the
     assignment its map pulls back from `w`, and every link's two wires are equal. -/
@@ -209,16 +226,20 @@ theorem evalR1csTape_composeTape (parts : List (R1csTape × WireMap)) (links : L
   simp only [evalR1csTape, composeTape, List.all_append, Bool.and_eq_true, List.all_eq_true,
     List.mem_flatMap, List.mem_map]
   constructor
+  · rintro ⟨⟨hP, hL⟩, hS⟩
+    refine ⟨fun p hp => ⟨fun r hr => ?_, fun s hs => ?_⟩,
+      fun l hl => (evalR1csQuadRow_linkRow l w).mp (hL _ ⟨l, hl, rfl⟩)⟩
+    · rw [← evalR1csQuadRow_substRow]; exact hP _ ⟨p, hp, r, hr, rfl⟩
+    · rw [← evalR1csSeal_substSeal]; exact hS _ ⟨p, hp, s, hs, rfl⟩
   · rintro ⟨hP, hL⟩
-    refine ⟨fun p hp r hr => ?_, fun l hl => (evalR1csQuadRow_linkRow l w).mp (hL _ ⟨l, hl, rfl⟩)⟩
-    rw [← evalR1csQuadRow_substRow]
-    exact hP _ ⟨p, hp, r, hr, rfl⟩
-  · rintro ⟨hP, hL⟩
-    refine ⟨?_, ?_⟩
+    refine ⟨⟨?_, ?_⟩, ?_⟩
     · rintro _ ⟨p, hp, r, hr, rfl⟩
       rw [evalR1csQuadRow_substRow]
-      exact hP p hp r hr
+      exact (hP p hp).1 r hr
     · rintro _ ⟨l, hl, rfl⟩
       exact (evalR1csQuadRow_linkRow l w).mpr (hL l hl)
+    · rintro _ ⟨p, hp, s, hs, rfl⟩
+      rw [evalR1csSeal_substSeal]
+      exact (hP p hp).2 s hs
 
 end Dsig.DarkCoord

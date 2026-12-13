@@ -26,6 +26,7 @@ pub mod c127_glu_leapfrog;
 pub mod c127_gpu;
 pub mod c127_gpu_uplift;
 pub mod cbor;
+pub mod celeritas_ntt;
 pub mod chain;
 pub mod cheater;
 pub mod coheld5;

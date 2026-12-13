@@ -4,7 +4,7 @@
 //! Token-2022 `$DREGG`, or SPL) settled by `sol_keccak256` `PayWord` preimage chains, `UserVault` deposits paying any payee through
 //! closeable `PayChannel`s settled by one Merkle `PayWord` proof, `Dispute58` bond-direct slashing and the
 //! non-interactive column-scan slash, both gated on an on-chain `ML-DSA-44` receipt
-//! verification, `DRGPOOL2`/`DRGPNUL1`
+//! verification, `DRGPOOL4`/`DRGPOOL5`/`DRGPNUL1`
 //! unlinkable anonymous Merkle pools, and on-chain `Ed448` operator identity with multi-transaction
 //! `Ed448` fraud slashing, and the keyless `ZkSpineVault` treasury of an operatorless spine with its
 //! optimistic respond-or-slash `SpineTip` bridge.

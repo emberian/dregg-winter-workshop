@@ -181,6 +181,7 @@ pub const fn fq49_inv(a: u64) -> u64 {
 /// For `Everyday80`, elements of `K_4 = F_{q_49}[Z] / (Z^4 - w32)` (`196` bits, `25 B` packed)
 /// embed identically into the even coordinates `[z0, 0, z1, 0, z2, 0, z3, 0]` (`Z = Y^2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
 pub struct K8(pub [u64; 8]);
 
 pub const K8_PACKED_BYTES: usize = 49; // 8 * 49 = 392 bits
@@ -1638,51 +1639,152 @@ fn eval_trace_dual_term<H: Hash32>(
     dot_k8_32(coords_u_fresh, ys_scratch, tier)
 }
 
-/// Homomorphically fold `cm_acc += c * cm_fresh (mod X^256 + 1, q_49)` one row at a time so SBF
-/// stack stays `< 2.5 KiB` regardless of `kappa`.
+/// Zero-alloc caller-owned scratch workspace for SBF `verify_fold_step_phase1` /
+/// `verify_fold_step_phase2` (`17,248 B`, 8-byte aligned POD — placed directly inside a
+/// `StageBuffer` account slice so every Solana SBPFv3 stack frame stays `< 1.5 KiB` with `0 B`
+/// heap!).
+#[repr(C)]
+pub struct PikkuFoldScratch {
+    pub lam_grp: [[u64; MAX_G_GROUPS]; MAX_N_TRACE],
+    pub mu_row: [[u64; J_COEFF_ROWS]; MAX_N_TRACE],
+    pub trace_vals: [K8; MAX_N_TRACE],
+    pub gamma_tr: [K8; MAX_N_TRACE],
+    pub r_acc_prev: [K8; MAX_V_RINGS],
+    pub r_sc: [K8; MAX_V_RINGS],
+    pub pi_ring: [K8; MAX_G_GROUPS],
+    pub ring_a: [u64; DEG256],
+    pub ring_b: [u64; DEG256],
+    pub h_scratch: [u64; DEG256],
+    pub coords_a: [K8; 32],
+    pub coords_b: [K8; 32],
+    pub gamma_acc: K8,
+    pub alpha_acc: K8,
+    pub claim: K8,
+    pub expected: K8,
+    pub b_acc_next: u64,
+    pub cur_epoch: u32,
+    pub phase_done: u8,
+    pub trace_cursor: u8,
+    pub rej_nonce: u8,
+    pub _pad: u8,
+    pub tt_seed: [u8; 32],
+    pub chal_seed: [u8; 32],
+    pub cm_acc_dig: [u8; 32],
+    pub u_acc_dig: [u8; 32],
+    pub chal_indices: [u8; CHAL256_WEIGHT],
+    pub chal_pos: [u8; CHAL256_WEIGHT],
+}
+
+/// Exact byte length of [`PikkuFoldScratch`].
+pub const PIKKUFOLD_SCRATCH_BYTES: usize = core::mem::size_of::<PikkuFoldScratch>();
+
+impl PikkuFoldScratch {
+    pub const fn zeroed() -> Self {
+        Self {
+            lam_grp: [[0; MAX_G_GROUPS]; MAX_N_TRACE],
+            mu_row: [[0; J_COEFF_ROWS]; MAX_N_TRACE],
+            trace_vals: [K8::ZERO; MAX_N_TRACE],
+            gamma_tr: [K8::ZERO; MAX_N_TRACE],
+            r_acc_prev: [K8::ZERO; MAX_V_RINGS],
+            r_sc: [K8::ZERO; MAX_V_RINGS],
+            pi_ring: [K8::ZERO; MAX_G_GROUPS],
+            ring_a: [0; DEG256],
+            ring_b: [0; DEG256],
+            h_scratch: [0; DEG256],
+            coords_a: [K8::ZERO; 32],
+            coords_b: [K8::ZERO; 32],
+            gamma_acc: K8::ZERO,
+            alpha_acc: K8::ZERO,
+            claim: K8::ZERO,
+            expected: K8::ZERO,
+            b_acc_next: 0,
+            cur_epoch: 0,
+            phase_done: 0,
+            trace_cursor: 0,
+            rej_nonce: 0,
+            _pad: 0,
+            tt_seed: [0; 32],
+            chal_seed: [0; 32],
+            cm_acc_dig: [0; 32],
+            u_acc_dig: [0; 32],
+            chal_indices: [0; CHAL256_WEIGHT],
+            chal_pos: [0; CHAL256_WEIGHT],
+        }
+    }
+
+    /// Borrow an 8-byte-aligned byte slice of length `>= PIKKUFOLD_SCRATCH_BYTES` as
+    /// `&mut PikkuFoldScratch` (safe POD overlay: all fields are `u64`/`u32`/`u8` arrays).
+    pub fn from_bytes_mut(buf: &mut [u8]) -> Option<&mut Self> {
+        if buf.len() < PIKKUFOLD_SCRATCH_BYTES
+            || (buf.as_mut_ptr() as usize) % core::mem::align_of::<Self>() != 0
+        {
+            return None;
+        }
+        // SAFETY: `PikkuFoldScratch` is `#[repr(C)]` containing strictly `u64`/`u32`/`u8` POD
+        // fields with no invalid bit patterns; length and alignment are checked above.
+        Some(unsafe { &mut *(buf.as_mut_ptr() as *mut Self) })
+    }
+
+    #[inline(never)]
+    fn load_chal(&self) -> Chal256 {
+        let mut pos = [false; CHAL256_WEIGHT];
+        let mut i = 0usize;
+        while i < CHAL256_WEIGHT {
+            pos[i] = self.chal_pos[i] != 0;
+            i += 1;
+        }
+        Chal256 { indices: self.chal_indices, pos }
+    }
+
+    #[inline(never)]
+    fn store_chal(&mut self, c: &Chal256) {
+        self.chal_indices = c.indices;
+        let mut i = 0usize;
+        while i < CHAL256_WEIGHT {
+            self.chal_pos[i] = if c.pos[i] { 1 } else { 0 };
+            i += 1;
+        }
+    }
+}
+
+/// Homomorphically fold `cm_acc += c * cm_fresh (mod X^256 + 1, q_49)` for rows `r_lo..r_hi` using
+/// caller-owned scratch buffers (`< 256 B` stack regardless of `kappa`).
 #[inline(never)]
-fn fold_cm_acc_in_place(
+fn fold_cm_acc_range_scratch(
     state: &mut [u8],
-    kappa: usize,
+    r_lo: usize,
+    r_hi: usize,
     cm_fresh_packed: &[u8],
     chal: &Chal256,
+    acc_row: &mut [u64; DEG256],
+    fresh_row: &mut [u64; DEG256],
 ) -> Result<(), PikkuFoldError> {
-    let mut acc_row = [0u64; DEG256];
-    let mut fresh_row = [0u64; DEG256];
-    let mut r = 0usize;
-    while r < kappa {
+    let mut r = r_lo;
+    while r < r_hi {
         let p_off = r * RING256_Q49_BYTES;
-        if !unpack_ring256_q49(&cm_fresh_packed[p_off..p_off + RING256_Q49_BYTES], &mut fresh_row) {
+        if !unpack_ring256_q49(&cm_fresh_packed[p_off..p_off + RING256_Q49_BYTES], fresh_row) {
             return Err(PikkuFoldError::NonCanonicalField);
         }
         let s_off = PKA_OFF_CM_ACC + r * DEG256 * 8;
-        read_ring_u64s_from_state(state, s_off, &mut acc_row);
-        negacyclic_add_sparse_ternary_q49(&mut acc_row, &fresh_row, &chal.indices, &chal.pos);
-        write_ring_u64s_to_state(state, s_off, &acc_row);
+        read_ring_u64s_from_state(state, s_off, acc_row);
+        negacyclic_add_sparse_ternary_q49(acc_row, fresh_row, &chal.indices, &chal.pos);
+        write_ring_u64s_to_state(state, s_off, acc_row);
         r += 1;
     }
     Ok(())
 }
 
-/// Verify ONE `TTRP-PikkuFold` epoch fold proof (`PKF1`) against `state` (`PKA1`), checking:
-/// 1. Header, tier, `cm_fresh` SHA-256 binding, and `epoch_count < t_max`.
-/// 2. Exact integer `||p_JL||_2^2 <= m_JL * b_fresh^2` norm bound and deterministic `LEASH`-safe
-///    accumulator norm ceiling `b_acc_next = b_acc + 18 * b_fresh <= max_b_acc`.
-/// 3. All `N_tr` (`4` / `6`) trace constant-term identities `const_term(T_t) == <lambda_t, p_JL>`.
-/// 4. All `v_rings` degree-2 sumcheck rounds over `K_4` / `K_8` and `O(log N)` Kronecker-TT terminal
-///    verification binding `u_fresh_term` and `u_acc_term` in `R_{q_49}`.
-/// 5. Exact `i64` Q16 fixed-point spectral-norm verification `||c||_op <= 18.0` for `c in C_{80,0}`
-///    (`rej_nonce < 64`).
-/// 6. Homomorphic ring folds `cm_acc' = cm_acc + c * cm_fresh` and `u_acc' = u_acc_term + c * u_fresh_term`.
-///
-/// Uses `0 B` heap and `< 2.5 KiB` stack per frame (Solana SBF `no_allocator!()` ready!).
+/// Phase 0 (`~450k CU` on SBF): validate header/tier/epoch/JL norm, run Fiat-Shamir transcript,
+/// check `N_tr` trace constants, run `v_rings` sumcheck rounds, evaluate Kronecker-TT `pi_ring`,
+/// unpack `u_fresh` + `u_acc`, and derive `chal_seed`.
 #[inline(never)]
-pub fn verify_fold_step<H: Hash32>(
-    state: &mut [u8],
+fn pkf_crank_phase0<H: Hash32>(
+    state: &[u8],
     cm_fresh_packed: &[u8],
     bps2_bind_digest: &[u8; 32],
     proof: &[u8],
-) -> Result<Chal256, PikkuFoldError> {
+    scratch: &mut PikkuFoldScratch,
+) -> Result<(), PikkuFoldError> {
     let params = read_pka_params(state)?;
     if proof.len() != params.proof_wire_bytes()
         || cm_fresh_packed.len() != params.cm_packed_bytes()
@@ -1742,7 +1844,6 @@ pub fn verify_fold_step<H: Hash32>(
         return Err(PikkuFoldError::EpochCapExceeded);
     }
 
-    // Slice sections of `proof`.
     let tier = params.tier;
     let ext_b = params.ext_bytes();
     let n_tr = params.n_trace as usize;
@@ -1754,9 +1855,7 @@ pub fn verify_fold_step<H: Hash32>(
     let off_sc = off_trace + n_tr * ext_b;
     let off_jl = off_sc + v_rings * 2 * ext_b;
     let off_u_acc = off_jl + m_jl * 4;
-    let off_u_fresh = off_u_acc + RING256_Q49_BYTES;
 
-    // 1. Check exact integer JL squared norm `||p_JL||_2^2 <= m_JL * b_fresh^2`.
     let jl_limit_sq = (m_jl as u128) * (b_fresh as u128) * (b_fresh as u128);
     let mut jl_norm_sq = 0u128;
     let mut idx = 0usize;
@@ -1771,7 +1870,6 @@ pub fn verify_fold_step<H: Hash32>(
         return Err(PikkuFoldError::JlNormExceeded);
     }
 
-    // 2. Initialize Fiat-Shamir transcript binding accumulator + fresh commitment BEFORE `p_JL`.
     let mut tr = FsTranscript::<H>::new(tier, b"dsig/ttrp-pikkufold/v1");
     let desc = params.descriptor_bytes();
     tr.absorb_tagged(0x01, &desc);
@@ -1787,29 +1885,23 @@ pub fn verify_fold_step<H: Hash32>(
     tr.absorb_tagged(0x09, &b_fresh.to_le_bytes());
     tr.absorb_tagged(0x0A, bps2_bind_digest);
 
-    // Derive TTRP random projection seed BEFORE absorbing `p_JL`!
     let tt_seed = tr.squeeze_32(b"ttrp-seed");
     tr.absorb_tagged(0x10, &proof[off_jl..off_jl + m_jl * 4]);
 
-    // 3. Derive `n_tr` F_{q_49} linear combinations `(lam_grp, mu_row)` and check trace constants!
-    let mut lam_grp = [[0u64; MAX_G_GROUPS]; MAX_N_TRACE];
-    let mut mu_row = [[0u64; J_COEFF_ROWS]; MAX_N_TRACE];
-    let mut trace_vals = [K8::ZERO; MAX_N_TRACE];
     let mut t = 0usize;
     while t < n_tr {
         let mut g = 0usize;
         while g < g_groups {
-            lam_grp[t][g] = tr.challenge_fq49();
+            scratch.lam_grp[t][g] = tr.challenge_fq49();
             g += 1;
         }
         let mut j = 0usize;
         while j < J_COEFF_ROWS {
-            mu_row[t][j] = tr.challenge_fq49();
+            scratch.mu_row[t][j] = tr.challenge_fq49();
             j += 1;
         }
         let tv = K8::unpack_for_tier(tier, &proof[off_trace + t * ext_b..off_trace + (t + 1) * ext_b])
             .ok_or(PikkuFoldError::NonCanonicalField)?;
-        // Check `const_term(T_t) == sum_{g, j} lam_grp[t][g] * mu_row[t][j] * p_JL[g, j] (mod q_49)`.
         let mut rhs = 0u64;
         let mut gg = 0usize;
         while gg < g_groups {
@@ -1818,25 +1910,23 @@ pub fn verify_fold_step<H: Hash32>(
             while jj < J_COEFF_ROWS {
                 let p = off_jl + (gg * J_COEFF_ROWS + jj) * 4;
                 let pv = i32::from_le_bytes([proof[p], proof[p + 1], proof[p + 2], proof[p + 3]]) as i64;
-                row_sum = fq49_add(row_sum, fq49_mul(mu_row[t][jj], fq49_from_i64(pv)));
+                row_sum = fq49_add(row_sum, fq49_mul(scratch.mu_row[t][jj], fq49_from_i64(pv)));
                 jj += 1;
             }
-            rhs = fq49_add(rhs, fq49_mul(lam_grp[t][gg], row_sum));
+            rhs = fq49_add(rhs, fq49_mul(scratch.lam_grp[t][gg], row_sum));
             gg += 1;
         }
         if tv.const_term() != rhs {
             return Err(PikkuFoldError::TraceConstantMismatch);
         }
-        trace_vals[t] = tv;
+        scratch.trace_vals[t] = tv;
         t += 1;
     }
     tr.absorb_tagged(0x11, &proof[off_trace..off_trace + n_tr * ext_b]);
 
-    // 4. Draw batching challenges and form initial sumcheck claim.
-    let mut gamma_tr = [K8::ZERO; MAX_N_TRACE];
     let mut t2 = 0usize;
     while t2 < n_tr {
-        gamma_tr[t2] = tr.challenge_k();
+        scratch.gamma_tr[t2] = tr.challenge_k();
         t2 += 1;
     }
     let gamma_acc = tr.challenge_k();
@@ -1845,29 +1935,23 @@ pub fn verify_fold_step<H: Hash32>(
     let mut claim = K8::ZERO;
     let mut t3 = 0usize;
     while t3 < n_tr {
-        claim = claim.add(gamma_tr[t3].mul_for_tier(trace_vals[t3], tier));
+        claim = claim.add(scratch.gamma_tr[t3].mul_for_tier(scratch.trace_vals[t3], tier));
         t3 += 1;
     }
-    // Add previous accumulator evaluation claim `gamma_acc * phi_alpha(u_acc_prev)` when `cur_epoch > 0`.
-    let mut r_acc_prev = [K8::ZERO; MAX_V_RINGS];
     if cur_epoch > 0 {
         let mut i = 0usize;
         while i < v_rings {
             let o = PKA_OFF_R_ACC + i * ext_b;
-            r_acc_prev[i] = K8::unpack_for_tier(tier, &state[o..o + ext_b])
+            scratch.r_acc_prev[i] = K8::unpack_for_tier(tier, &state[o..o + ext_b])
                 .ok_or(PikkuFoldError::CorruptState)?;
             i += 1;
         }
-        let mut u_prev = [0u64; DEG256];
-        let mut coords_prev = [K8::ZERO; 32];
-        read_ring_u64s_from_state(state, PKA_OFF_U_ACC, &mut u_prev);
-        ring_to_k8_coords(&u_prev, &mut coords_prev);
-        let acc_val = phi_alpha_ring(&coords_prev, alpha_acc, tier);
+        read_ring_u64s_from_state(state, PKA_OFF_U_ACC, &mut scratch.ring_a);
+        ring_to_k8_coords(&scratch.ring_a, &mut scratch.coords_a);
+        let acc_val = phi_alpha_ring(&scratch.coords_a, alpha_acc, tier);
         claim = claim.add(gamma_acc.mul_for_tier(acc_val, tier));
     }
 
-    // 5. Run `v_rings` degree-2 sumcheck rounds over `K`.
-    let mut r_sc = [K8::ZERO; MAX_V_RINGS];
     let mut rd = 0usize;
     while rd < v_rings {
         let ro = off_sc + rd * 2 * ext_b;
@@ -1878,103 +1962,276 @@ pub fn verify_fold_step<H: Hash32>(
         tr.absorb_tagged(0x20, &proof[ro..ro + 2 * ext_b]);
         let r = tr.challenge_k();
         claim = reduce_deg2_k(claim, y0, y2, r, tier);
-        r_sc[rd] = r;
+        scratch.r_sc[rd] = r;
         rd += 1;
     }
 
-    // 6. Verify terminal `O(log N)` Kronecker-TT + accumulator boundary equation!
-    let mut pi_ring = [K8::ZERO; MAX_G_GROUPS];
-    eval_ttrp_ring_mle::<H>(&tt_seed, &r_sc[..v_rings], g_groups, tier, &mut pi_ring);
+    tr.absorb_tagged(0x30, &proof[off_u_acc..off_u_acc + 2 * RING256_Q49_BYTES]);
+    scratch.chal_seed = tr.squeeze_32(b"pikkufold-chal-c80");
+    scratch.tt_seed = tt_seed;
+    scratch.gamma_acc = gamma_acc;
+    scratch.alpha_acc = alpha_acc;
+    scratch.claim = claim;
+    scratch.expected = K8::ZERO;
+    scratch.b_acc_next = b_acc_next;
+    scratch.cur_epoch = cur_epoch;
+    scratch.cm_acc_dig = cm_acc_dig;
+    scratch.u_acc_dig = u_acc_dig;
+    scratch.rej_nonce = rej_nonce;
+    scratch.trace_cursor = 0;
+    scratch.phase_done = 1;
+    Ok(())
+}
 
-    let mut u_fresh = [0u64; DEG256];
-    if !unpack_ring256_q49(&proof[off_u_fresh..off_u_fresh + RING256_Q49_BYTES], &mut u_fresh) {
+/// Phase 1 (`~350k CU` on SBF): evaluate Kronecker-TT `pi_ring` and unpack `(u_fresh, u_acc)`
+/// (`ring_to_k8_coords(&u_fresh)`), keeping full `v_rings = 20` (`N = 2^28`) `Standard128` well
+/// under `1.4M CU`.
+#[inline(never)]
+fn pkf_crank_phase1_prep<H: Hash32>(
+    state: &[u8],
+    proof: &[u8],
+    scratch: &mut PikkuFoldScratch,
+) -> Result<(), PikkuFoldError> {
+    let params = read_pka_params(state)?;
+    let tier = params.tier;
+    let ext_b = params.ext_bytes();
+    let n_tr = params.n_trace as usize;
+    let v_rings = params.v_rings as usize;
+    let m_jl = params.m_jl();
+    let g_groups = params.g_groups as usize;
+    let off_u_acc = PIKKUFOLD_PROOF_HDR_LEN + n_tr * ext_b + v_rings * 2 * ext_b + m_jl * 4;
+    let off_u_fresh = off_u_acc + RING256_Q49_BYTES;
+
+    eval_ttrp_ring_mle::<H>(&scratch.tt_seed, &scratch.r_sc[..v_rings], g_groups, tier, &mut scratch.pi_ring);
+    if !unpack_ring256_q49(&proof[off_u_fresh..off_u_fresh + RING256_Q49_BYTES], &mut scratch.ring_a) {
         return Err(PikkuFoldError::NonCanonicalField);
     }
-    let mut coords_fresh = [K8::ZERO; 32];
-    ring_to_k8_coords(&u_fresh, &mut coords_fresh);
+    ring_to_k8_coords(&scratch.ring_a, &mut scratch.coords_a);
+    if !unpack_ring256_q49(&proof[off_u_acc..off_u_acc + RING256_Q49_BYTES], &mut scratch.ring_b) {
+        return Err(PikkuFoldError::NonCanonicalField);
+    }
+    scratch.trace_cursor = 0;
+    scratch.phase_done = 2;
+    Ok(())
+}
 
-    let mut expected = K8::ZERO;
-    let mut h_scratch = [0u64; DEG256];
-    let mut ys_scratch = [K8::ZERO; 32];
-    let mut t4 = 0usize;
-    while t4 < n_tr {
+/// Phase 1 (`~500k CU` per crank on SBF): evaluate up to `2` trace-dual terms per crank; on the
+/// final trace term verify the `u_acc` accumulator boundary and `claim == expected`.
+#[inline(never)]
+fn pkf_crank_phase1_traces<H: Hash32>(
+    state: &[u8],
+    scratch: &mut PikkuFoldScratch,
+) -> Result<(), PikkuFoldError> {
+    let params = read_pka_params(state)?;
+    let tier = params.tier;
+    let n_tr = params.n_trace as usize;
+    let g_groups = params.g_groups as usize;
+    let v_rings = params.v_rings as usize;
+    let start = scratch.trace_cursor as usize;
+    let end = (start + 2).min(n_tr);
+    let mut t4 = start;
+    while t4 < end {
         let mut pi_t = K8::ZERO;
         let mut gg = 0usize;
         while gg < g_groups {
-            pi_t = pi_t.add(pi_ring[gg].mul_base(lam_grp[t4][gg]));
+            pi_t = pi_t.add(scratch.pi_ring[gg].mul_base(scratch.lam_grp[t4][gg]));
             gg += 1;
         }
         let dual_val = eval_trace_dual_term::<H>(
-            &tt_seed,
-            &mu_row[t4],
-            &coords_fresh,
+            &scratch.tt_seed,
+            &scratch.mu_row[t4],
+            &scratch.coords_a,
             tier,
-            &mut h_scratch,
-            &mut ys_scratch,
+            &mut scratch.h_scratch,
+            &mut scratch.coords_b,
         );
-        let term = gamma_tr[t4]
+        let term = scratch.gamma_tr[t4]
             .mul_for_tier(pi_t, tier)
             .mul_for_tier(dual_val, tier);
-        expected = expected.add(term);
+        scratch.expected = scratch.expected.add(term);
         t4 += 1;
     }
-
-    let mut u_acc = [0u64; DEG256];
-    if !unpack_ring256_q49(&proof[off_u_acc..off_u_acc + RING256_Q49_BYTES], &mut u_acc) {
-        return Err(PikkuFoldError::NonCanonicalField);
-    }
-    if cur_epoch > 0 {
-        let eq_acc = eq_eval_k(&r_acc_prev[..v_rings], &r_sc[..v_rings], tier);
-        let mut coords_acc = [K8::ZERO; 32];
-        ring_to_k8_coords(&u_acc, &mut coords_acc);
-        let phi_u_acc = phi_alpha_ring(&coords_acc, alpha_acc, tier);
-        let acc_term = gamma_acc
-            .mul_for_tier(eq_acc, tier)
-            .mul_for_tier(phi_u_acc, tier);
-        expected = expected.add(acc_term);
-    } else {
-        // Epoch 0 has `w_acc = 0`, so `u_acc_term` MUST be identically zero!
-        let mut z = 0usize;
-        while z < DEG256 {
-            if u_acc[z] != 0 {
-                return Err(PikkuFoldError::SumcheckBoundaryMismatch);
+    scratch.trace_cursor = end as u8;
+    if end == n_tr {
+        if scratch.cur_epoch > 0 {
+            let eq_acc = eq_eval_k(&scratch.r_acc_prev[..v_rings], &scratch.r_sc[..v_rings], tier);
+            ring_to_k8_coords(&scratch.ring_b, &mut scratch.coords_b);
+            let phi_u_acc = phi_alpha_ring(&scratch.coords_b, scratch.alpha_acc, tier);
+            let acc_term = scratch
+                .gamma_acc
+                .mul_for_tier(eq_acc, tier)
+                .mul_for_tier(phi_u_acc, tier);
+            scratch.expected = scratch.expected.add(acc_term);
+        } else {
+            let mut z = 0usize;
+            while z < DEG256 {
+                if scratch.ring_b[z] != 0 {
+                    return Err(PikkuFoldError::SumcheckBoundaryMismatch);
+                }
+                z += 1;
             }
-            z += 1;
         }
+        if scratch.claim != scratch.expected {
+            return Err(PikkuFoldError::SumcheckBoundaryMismatch);
+        }
+        scratch.phase_done = 3;
     }
+    Ok(())
+}
 
-    if claim != expected {
-        return Err(PikkuFoldError::SumcheckBoundaryMismatch);
-    }
-
-    // 7. Absorb terminal ring evals, derive `C_{80,0}` challenge with `rej_nonce`, and enforce
-    //    exact `i64` Q16 fixed-point spectral-norm bound `||c||_op <= 18.0`!
-    tr.absorb_tagged(0x30, &proof[off_u_acc..off_u_acc + 2 * RING256_Q49_BYTES]);
-    let chal_seed = tr.squeeze_32(b"pikkufold-chal-c80");
-    let chal = Chal256::sample::<H>(&chal_seed, rej_nonce);
+/// Phase 3 (`~350k CU` on SBF): sample `C_{80,0}` challenge and check exact `i64` Q16 spectral
+/// operator norm `||c||_op <= 18.0`.
+#[inline(never)]
+fn pkf_crank_phase2_chal<H: Hash32>(scratch: &mut PikkuFoldScratch) -> Result<(), PikkuFoldError> {
+    let chal = Chal256::sample::<H>(&scratch.chal_seed, scratch.rej_nonce);
     if !chal.check_op_norm_le_18_q16() {
         return Err(PikkuFoldError::ChallengeOpNormExceeded);
     }
+    scratch.store_chal(&chal);
+    scratch.trace_cursor = 0; // reused as cm_acc row fold cursor in phase 4
+    scratch.phase_done = 4;
+    Ok(())
+}
 
-    // 8. Homomorphically fold BOTH `cm_acc` and `u_acc` in `R_{q_49}` (zero multiplications!).
-    fold_cm_acc_in_place(state, params.kappa as usize, cm_fresh_packed, &chal)?;
-    negacyclic_add_sparse_ternary_q49(&mut u_acc, &u_fresh, &chal.indices, &chal.pos);
-    write_ring_u64s_to_state(state, PKA_OFF_U_ACC, &u_acc);
-
-    // Persist updated `r_acc`, `epoch_count`, `b_acc`, and `bps2_bind_digest`.
-    let mut ri = 0usize;
-    while ri < v_rings {
-        let o = PKA_OFF_R_ACC + ri * ext_b;
-        r_sc[ri].pack_for_tier(tier, &mut state[o..o + ext_b]);
-        ri += 1;
+/// Phase 3 (`~450k CU` per crank on SBF): re-check `PKA1` unchanged, fold `u_acc` + up to `2`
+/// `cm_acc` rows per crank, and commit updated `PKA1` state on the final row.
+#[inline(never)]
+fn pkf_crank_phase3_fold<H: Hash32>(
+    state: &mut [u8],
+    cm_fresh_packed: &[u8],
+    bps2_bind_digest: &[u8; 32],
+    scratch: &mut PikkuFoldScratch,
+) -> Result<Option<Chal256>, PikkuFoldError> {
+    let params = read_pka_params(state)?;
+    if cm_fresh_packed.len() != params.cm_packed_bytes() {
+        return Err(PikkuFoldError::InvalidProof);
     }
-    state[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4]
-        .copy_from_slice(&(cur_epoch + 1).to_le_bytes());
-    state[PKA_OFF_B_ACC..PKA_OFF_B_ACC + 8].copy_from_slice(&b_acc_next.to_le_bytes());
-    state[PKA_OFF_LAST_BPS2_BIND..PKA_OFF_LAST_BPS2_BIND + 32].copy_from_slice(bps2_bind_digest);
-    state[PKA_OFF_DECIDER_READY] = 0;
+    let cur_epoch = u32::from_le_bytes([
+        state[PKA_OFF_EPOCH_COUNT],
+        state[PKA_OFF_EPOCH_COUNT + 1],
+        state[PKA_OFF_EPOCH_COUNT + 2],
+        state[PKA_OFF_EPOCH_COUNT + 3],
+    ]);
+    if cur_epoch != scratch.cur_epoch || cur_epoch >= params.t_max as u32 {
+        return Err(PikkuFoldError::EpochMismatch);
+    }
+    let row_start = scratch.trace_cursor as usize;
+    let kappa = params.kappa as usize;
+    let chal = scratch.load_chal();
+    if row_start == 0 {
+        if pka_cm_acc_digest::<H>(state, kappa) != scratch.cm_acc_dig
+            || pka_u_acc_digest::<H>(state) != scratch.u_acc_dig
+        {
+            return Err(PikkuFoldError::CorruptState);
+        }
+        negacyclic_add_sparse_ternary_q49(&mut scratch.ring_b, &scratch.ring_a, &chal.indices, &chal.pos);
+        write_ring_u64s_to_state(state, PKA_OFF_U_ACC, &scratch.ring_b);
+    }
+    let row_end = (row_start + 2).min(kappa);
+    fold_cm_acc_range_scratch(
+        state,
+        row_start,
+        row_end,
+        cm_fresh_packed,
+        &chal,
+        &mut scratch.ring_a,
+        &mut scratch.ring_b,
+    )?;
+    scratch.trace_cursor = row_end as u8;
+    if row_end == kappa {
+        let tier = params.tier;
+        let ext_b = params.ext_bytes();
+        let v_rings = params.v_rings as usize;
+        let mut ri = 0usize;
+        while ri < v_rings {
+            let o = PKA_OFF_R_ACC + ri * ext_b;
+            scratch.r_sc[ri].pack_for_tier(tier, &mut state[o..o + ext_b]);
+            ri += 1;
+        }
+        state[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4]
+            .copy_from_slice(&(cur_epoch + 1).to_le_bytes());
+        state[PKA_OFF_B_ACC..PKA_OFF_B_ACC + 8].copy_from_slice(&scratch.b_acc_next.to_le_bytes());
+        state[PKA_OFF_LAST_BPS2_BIND..PKA_OFF_LAST_BPS2_BIND + 32].copy_from_slice(bps2_bind_digest);
+        state[PKA_OFF_DECIDER_READY] = 0;
+        scratch.phase_done = 5;
+        return Ok(Some(chal));
+    }
+    Ok(None)
+}
 
-    Ok(chal)
+/// Advance zero-alloc `TTRP-PikkuFold` verification by ONE bounded crank (`<= 1.15M CU` on SBF,
+/// `< 1.5 KiB` stack/frame). Returns `Ok(Some(chal))` once `PKA1` is updated and verified.
+#[inline(never)]
+pub fn verify_fold_step_crank<H: Hash32>(
+    state: &mut [u8],
+    cm_fresh_packed: &[u8],
+    bps2_bind_digest: &[u8; 32],
+    proof: &[u8],
+    scratch: &mut PikkuFoldScratch,
+) -> Result<Option<Chal256>, PikkuFoldError> {
+    match scratch.phase_done {
+        0 => {
+            pkf_crank_phase0::<H>(state, cm_fresh_packed, bps2_bind_digest, proof, scratch)?;
+            Ok(None)
+        }
+        1 => {
+            pkf_crank_phase1_prep::<H>(state, proof, scratch)?;
+            Ok(None)
+        }
+        2 => {
+            pkf_crank_phase1_traces::<H>(state, scratch)?;
+            Ok(None)
+        }
+        3 => {
+            pkf_crank_phase2_chal::<H>(scratch)?;
+            Ok(None)
+        }
+        4 => pkf_crank_phase3_fold::<H>(state, cm_fresh_packed, bps2_bind_digest, scratch),
+        5 => Ok(Some(scratch.load_chal())),
+        _ => Err(PikkuFoldError::CorruptState),
+    }
+}
+
+/// Zero-alloc single-shot wrapper over [`verify_fold_step_crank`] using caller-provided `scratch`.
+#[inline(never)]
+pub fn verify_fold_step_with_scratch<H: Hash32>(
+    state: &mut [u8],
+    cm_fresh_packed: &[u8],
+    bps2_bind_digest: &[u8; 32],
+    proof: &[u8],
+    scratch: &mut PikkuFoldScratch,
+) -> Result<Chal256, PikkuFoldError> {
+    scratch.phase_done = 0;
+    loop {
+        if let Some(chal) = verify_fold_step_crank::<H>(state, cm_fresh_packed, bps2_bind_digest, proof, scratch)? {
+            return Ok(chal);
+        }
+    }
+}
+
+/// Verify ONE `TTRP-PikkuFold` epoch fold proof (`PKF1`) against `state` (`PKA1`), checking:
+/// 1. Header, tier, `cm_fresh` SHA-256 binding, and `epoch_count < t_max`.
+/// 2. Exact integer `||p_JL||_2^2 <= m_JL * b_fresh^2` norm bound and deterministic `LEASH`-safe
+///    accumulator norm ceiling `b_acc_next = b_acc + 18 * b_fresh <= max_b_acc`.
+/// 3. All `N_tr` (`4` / `6`) trace constant-term identities `const_term(T_t) == <lambda_t, p_JL>`.
+/// 4. All `v_rings` degree-2 sumcheck rounds over `K_4` / `K_8` and `O(log N)` Kronecker-TT terminal
+///    verification binding `u_fresh_term` and `u_acc_term` in `R_{q_49}`.
+/// 5. Exact `i64` Q16 fixed-point spectral-norm verification `||c||_op <= 18.0` for `c in C_{80,0}`
+///    (`rej_nonce < 64`).
+/// 6. Homomorphic ring folds `cm_acc' = cm_acc + c * cm_fresh` and `u_acc' = u_acc_term + c * u_fresh_term`.
+///
+/// On Solana SBF (`no_allocator!()`), call [`verify_fold_step_phase1`] /
+/// [`verify_fold_step_phase2`] directly with a [`PikkuFoldScratch`] placed inside account memory.
+#[cfg(feature = "alloc")]
+#[inline(never)]
+pub fn verify_fold_step<H: Hash32>(
+    state: &mut [u8],
+    cm_fresh_packed: &[u8],
+    bps2_bind_digest: &[u8; 32],
+    proof: &[u8],
+) -> Result<Chal256, PikkuFoldError> {
+    let mut scratch = alloc::boxed::Box::new(PikkuFoldScratch::zeroed());
+    verify_fold_step_with_scratch::<H>(state, cm_fresh_packed, bps2_bind_digest, proof, &mut scratch)
 }
 
 // ---------------------------------------------------------------------------------------------

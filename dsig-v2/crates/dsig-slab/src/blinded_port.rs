@@ -28,7 +28,7 @@
 //! Formally paired with Lean 4 modules `Dsig.Category.BlindedPortZk` (composition and hiding) and
 //! `Dsig.Category.BlindedPortSlabEmit` (the circuits and `SlabCircuit.Sat` implies the relation).
 
-use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::{DIGEST_BYTES, RATE, RC, round, turboshake256};
 use dsig_field::rng::XofRng;
 
@@ -375,9 +375,8 @@ mod tests {
         let wit_b = seller_witness(3_000_000, &y_port);
 
         for (profile, mode) in [
-            (BinZkProfile::Everyday80, ZkPcsMode::Ligero),
-            (BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold),
-            (BinZkProfile::Standard128, ZkPcsMode::CosetBaseFold),
+            (BinZkProfile::Everyday80, ZkPcsMode::Uniform),
+            (BinZkProfile::Standard128, ZkPcsMode::Uniform),
         ] {
             let spec_a = spec(PortSide::Left, &buyer, b"buyer-leg-v1", profile, mode);
             let spec_b = spec(PortSide::Right, &seller, b"seller-leg-v1", profile, mode);
@@ -406,7 +405,7 @@ mod tests {
 
         let wit_a = buyer_witness(100_000, &y_port);
         let wit_b = seller_witness(500_000, &y_port);
-        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold);
+        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::Uniform);
         let spec_a = spec(PortSide::Left, &buyer, b"unlink-a", profile, mode);
         let spec_b = spec(PortSide::Right, &seller, b"unlink-b", profile, mode);
 
@@ -437,7 +436,7 @@ mod tests {
         let wit_a1 = buyer_witness(80_000, &y1);
         let wit_b1 = seller_witness(10_000, &y1);
         let wit_b2 = seller_witness(10_000, &y2);
-        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::Ligero);
+        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::Uniform);
         let spec_a = spec(PortSide::Left, &buyer, b"splice-a", profile, mode);
         let spec_b = spec(PortSide::Right, &seller, b"splice-b", profile, mode);
 
@@ -485,7 +484,9 @@ mod tests {
 
         // 5. Tampering with a proof field element is rejected.
         let mut tampered_pa = pa1.clone();
-        tampered_pa.wiring_proof.value ^= dsig_binfield::BinExt::ONE;
+        tampered_pa
+            .wiring_proof
+            .tamper_for_test(|inner, _, _, _| inner.parts[0].value ^= dsig_binfield::BinExt::ONE);
         assert!(verify_blinded_port_composition(&c1, &spec_a, &tampered_pa, &spec_b, &pb1).is_err());
     }
 }

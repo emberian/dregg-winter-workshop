@@ -41,6 +41,25 @@ impl GgmKey {
         Self { depth, nodes: vec![Node { level: 0, prefix: 0, seed: root }] }
     }
 
+    /// Construct a punctured `GgmKey` directly from the `depth` co-path sibling seeds recovered
+    /// via 2-party 1-out-of-2 OT along `punctured_x`, without the receiver ever holding `root`.
+    pub fn from_copath_siblings(depth: u32, punctured_x: u64, siblings: &[(u32, u64, Seed)]) -> Self {
+        assert!(depth >= 1 && depth <= 63);
+        assert!(punctured_x < (1u64 << depth));
+        assert_eq!(siblings.len(), depth as usize, "co-path must contain exactly one sibling per level");
+        let mut nodes = Vec::with_capacity(depth as usize);
+        for (lvl, &(level, prefix, seed)) in siblings.iter().enumerate() {
+            let lvl_u32 = lvl as u32;
+            assert_eq!(level, lvl_u32 + 1, "co-path level mismatch at {lvl}");
+            let expected_sib = (punctured_x >> (depth - 1 - lvl_u32)) ^ 1;
+            assert_eq!(prefix, expected_sib, "co-path prefix must be off-path sibling of punctured_x");
+            nodes.push(Node { level, prefix, seed });
+        }
+        let key = Self { depth, nodes };
+        debug_assert!(key.eval(punctured_x).is_none());
+        key
+    }
+
     pub fn depth(&self) -> u32 {
         self.depth
     }

@@ -56,7 +56,7 @@ fp61-and-descriptors §1.27).
 | | family | field (table / challenge) | hash and Merkle | commitment | where it runs | what sits on it |
 |---|---|---|---|---|---|---|
 | B | binary slab | `GF(2^64)` words / `GF(2^320)` | TurboSHAKE256, 50-byte (and 32-byte) Octopus Merkle trees | `BinPcs` (transparent); ZK-Ligero, coset ZK-BaseFold, Diamond `zk_pcs`/`zk_bitpcs` (hiding) | off chain | panzk machines and step relations, onion stamps, cap-fold, sheetpan IVC, `dsig-agg` signature aggregation, passkey binary half |
-| F | `Fp61` + WHIR | `Fp61` / `Ext5` | same TurboSHAKE256 Merkle and transcript; Poseidon2 in circuits | WHIR (single, pair, staggered, Round-0), hiding WHIR | off chain | three provers: descriptor PIOP (`dsig-piop`), open-hypergraph optic prover, dark-coord Spartan; guardrail, zkstripe, certs, realcrypto, zkML |
+| F | `Fp61` + WHIR | `Fp61` / `Ext5` | same TurboSHAKE256 Merkle and transcript; Poseidon2 in circuits | WHIR (single, pair, staggered, Round-0), hiding WHIR | off chain | three provers: descriptor PIOP (`dsig-piop`), open-hypergraph optic prover, dark-coord Spartan; guardrail, calltree, certs, realcrypto, zkML |
 | L | Ring71 lattice | `Fp61[X]/Phi_71 = GF(p61^70)`; Tier-0 `R_243`; PikkuFold `R_q49` | `dsig_field` transcript (PikkuFold: SHA-256) | Akita 2-tier, OuterLab (LaBRADOR), LNP-Lite | off chain | wraps that replace the slab's opening: Akita `SPA1`, `SLB1`, `SLBZ`/`SLZ2`, `SLBA` |
 | C | Circle-P256 | circle group of `F_p256`; `Fp256` / `Fp256Ext2` | not established | hiding Circle-BaseFold | off chain | P-256 ECDSA for the passkey |
 | S | SolanaKeccakSlab | Wiedemann tower `GF(2^16) ⊂ GF(2^64) ⊂ GF(2^192)` | Keccak-256 (`sol_keccak256`), 32-byte Merkle | unique-decoding ZK BaseFold, E80 only | on chain (Solana) | pool spend, spine-vault object lanes, outbox payouts |
@@ -177,7 +177,7 @@ Each cell lists constructions as `name [use; Lean]`. Cells the surveys leave emp
 
 ### Program or statement
 - **B**: `SLBC` statements: onion stamp, cap-fold, prefix-spine climb, permuted conservation, salted cell op, residual membranes, receipt circuits, sorted-gap lanes, certs ranked reasons and bisim, blinded-port legs [P; rel per artifact] · tab step `WPRG` [P] · conservation kernel `WPRG` [P, also on S] · zkTLS gadgets [?; rel per gadget, chaining in Rust] · WebAuthn `SLBC` [N] · leanXMSS / SPHINCS / XMSS / QUASI verification [?; mirror of parameters, pinned] (panzk-machines-and-apps §1.11–1.13, §1.17; slab-and-coprocessors §1.25, §1.26)
-- **F**: realcrypto SHA-256 [P via the slab] · AES-GCM, P-256, ML-DSA-65 [T; rel] · guardrail turn [P (keygate); rel, chain theorem vacuous] · NFA absence [P (keygate); rel] · zkstripe [T] · aikwua telemetry [N] · kernel receipts, chained training [P] · certs Datalog, Horn, Farkas, ... [?; rel] (fp61-and-descriptors §1.20–1.24; consumers-and-paths C16, C22)
+- **F**: realcrypto SHA-256 [P via the slab] · AES-GCM, P-256, ML-DSA-65 [T; rel] · guardrail turn [P (keygate); rel, chain theorem vacuous] · NFA absence [P (keygate); rel] · calltree [T] · aikwua telemetry [N] · kernel receipts, chained training [P] · certs Datalog, Horn, Farkas, ... [?; rel] (fp61-and-descriptors §1.20–1.24; consumers-and-paths C16, C22)
 - **C**: passkey-linked ECDSA [P] (fp61-and-descriptors §1.25)
 - **S**: `poolSpendCircuit` [P; rel about the emitted artifact] · `prefixSpineSlabCircuit 4` [P; rel] (consumers-and-paths C11, C14)
 - **Q**: Hem K-to-1 aggregation [P (`qsag-quorum`, CLI)] · zk-Hem multisig, migration [?] (wraps-recursion-chain §1.24, §1.25)
@@ -197,7 +197,7 @@ Each cell lists constructions as `name [use; Lean]`. Cells the surveys leave emp
 
 ### Host protocol
 - **B**: onion stamps, cap-fold, blinded port, sheetpan block bundle [T], Bushel host and layerless spine [P], passkey delegation [P], zkTLS host protocols [?] (consumers-and-paths C17, C21; wraps-recursion-chain §1.17; panzk-machines-and-apps §1.18–1.21)
-- **F**: guardrail envelope [P], zkstripe receipts [T], dual committed seam [T], symphony tick Keccak discharge [?] (fp61-and-descriptors §1.14, §1.24; slab-and-coprocessors §1.24, §1.27)
+- **F**: guardrail envelope [P], calltree receipts [T], dual committed seam [T], symphony tick Keccak discharge [?] (fp61-and-descriptors §1.14, §1.24; slab-and-coprocessors §1.24, §1.27)
 - **C**: passkey composition [P] (panzk-machines-and-apps §1.19)
 - **S**: spine vault, pool spend, outbox [P] (consumers-and-paths C11, C13, C14)
 
@@ -579,7 +579,7 @@ tier. Each path fixes one profile, one opening and one chain of Lean statements 
   `wiring.rs`, `dsig-twist` protocol/zk/umem, keccak-gkr layer/zk, `dsig-agg` wiring/quasi/guardrail/threshold;
   27 `Twist*.lean` beyond docs; whether each coprocessor absorbs its public configuration
   (slab-and-coprocessors header, §3.7).
-- **`Fp61` family**: `lean/Dsig/Emit/**` statements; `Hypergraph`, `DarkCoord`, `ZkStripe` Lean; prover bodies
+- **`Fp61` family**: `lean/Dsig/Emit/**` statements; `Hypergraph`, `DarkCoord`, `CallTree` Lean; prover bodies
   (`zk.rs`, `unified.rs`, `pair.rs`, weld, dark FBA, `gr128_flow_fba`, ECDSA); `notes/law1-inventory.md`;
   whether `panzk-zkvm` needs hiding on its `Fp61` SHA-256 segment (fp61-and-descriptors "Not reached").
 - **Wraps and chain**: bodies of `labinius71.rs`, `outer_lab.rs`, `lnp_lite.rs`, `pikkufold.rs`, the sheetpan

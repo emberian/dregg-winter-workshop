@@ -821,3 +821,240 @@ fn standalone_open_dispute_rejects_missing_or_tampered_worker_signature() {
     );
     assert_eq!(c.state().len(), DISPUTE58_STATE_LEN);
 }
+
+/// Regression test (`F1.2a`) executing the compiled SBPFv3 `dreggference_col_dispute.so` on LiteSVM:
+/// verifies that BSGS `CaseASubringShift` metadata packed into `m_rows` is stored in `DISPUTE58_STATE`
+/// and honored by SBF `op::RESOLVE_CASE_A_STEP`:
+/// 1. An HONEST BSGS worker at `slice_offset > 0` (`Everyday80 n=2048, d_feat=32, slice_offset=17,
+///    row_t=2 -> t_abs=19`, hitting both non-wrapping and negacyclic wraparound chunks!) has EVERY
+///    SBF `OP_RESOLVE_CASE_A_STEP` rejected with `StepMatchesHonest` (`Custom(113)`) and reaches
+///    `Dispute58Status::ExonerateWorker` — never falsely slashed!
+/// 2. A CHEATING BSGS worker at the same non-zero `slice_offset = 17` (`t_abs = 19`) is convicted
+///    by SBF `OP_RESOLVE_CASE_A_STEP` (`SlashWorker`, `CaseAStepFault`) under `50,000 CU` and `1,232 B` MTU.
+#[test]
+fn svm_bsgs_shifted_case_a_exonerates_honest_and_slashes_cheater() {
+    let ring_n = 2048usize;
+    let d_feat = 32usize;
+    let ell = 8usize;
+    let case_a_len = ell * ring_n; // 16,384 (Everyday80)
+    let steps = case_a_len / SUB_CHUNK; // 1,024 steps
+    let chunks_per_poly = ring_n / SUB_CHUNK; // 128
+    let chunks_per_step = d_feat / SUB_CHUNK; // 2
+    let active_rows = 4usize;
+    let slice_offset = 17usize; // slots 17..21 (non-zero!)
+    let dim_k = 128usize;
+    let dim_n = 128usize;
+
+    let shift = CaseASubringShift {
+        ring_n,
+        d_feat,
+        slice_offset,
+    };
+    let packed_m_rows = encode_packed_m_rows(active_rows as u32, Some(shift))
+        .expect("Everyday80 BSGS shift packs cleanly into m_rows");
+    assert_eq!(decode_packed_m_rows(packed_m_rows), Ok((active_rows as u32, Some(shift))));
+
+    let mut seed = 0xB565_5BF1u64;
+    let mut rnd = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 6) % Q_STREAM
+    };
+    let h0_cols: Vec<Vec<u64>> = (0..dim_n)
+        .map(|_| (0..case_a_len).map(|_| rnd()).collect())
+        .collect();
+    // Single shared KSK upload (row 0 serves all slice rows via 16-chunk shift remap).
+    let ksk_row0: Vec<u64> = (0..case_a_len).map(|_| rnd()).collect();
+    let (h_mat_tree, h_col_trees, h_col_chunks) = build_h_mat_tree(&h0_cols).unwrap();
+    let (ksk_top, ksk_row_trees, ksk_row_chunks) =
+        build_ksk58_tree(std::slice::from_ref(&ksk_row0)).unwrap();
+
+    let (row_t, col_j) = (2usize, 37usize);
+    let t_abs = slice_offset + row_t; // 19
+    let cell = row_t * dim_n + col_j;
+    let y: Vec<u64> = (0..active_rows * dim_n)
+        .map(|i| (i as u64 * 4999 + 11) % Q_STREAM)
+        .collect();
+    let honest_dots: Vec<u64> = (0..steps)
+        .map(|s| {
+            let (s_ksk, negated) =
+                remap_case_a_subring_chunk16(s, chunks_per_poly, chunks_per_step, t_abs).unwrap();
+            let h: [u64; SUB_CHUNK] = h0_cols[col_j][s * SUB_CHUNK..(s + 1) * SUB_CHUNK]
+                .try_into()
+                .unwrap();
+            let k: [u64; SUB_CHUNK] = ksk_row0[s_ksk * SUB_CHUNK..(s_ksk + 1) * SUB_CHUNK]
+                .try_into()
+                .unwrap();
+            eval_case_a_sub16_signed(&h, &k, negated)
+        })
+        .collect();
+    let (honest_prefix, honest_coarse) = build_prefix_coarse_q58(&honest_dots);
+    let honest_pack = *honest_prefix.last().unwrap();
+
+    // --- Part 1: HONEST BSGS worker at slice_offset = 17, row_t = 2 (t_abs = 19) -> EXONERATED! ---
+    let mut b_star_honest = y.clone();
+    b_star_honest[cell] = addq58(y[cell], honest_pack);
+    let y_tree = build_y58_tree(&y).unwrap();
+    let b_tree_h = build_b58_tree(&b_star_honest).unwrap();
+
+    let mut c_honest = Court::new();
+    let roots_h = [
+        [0x57; 32],
+        h_mat_tree.root(),
+        [0x51; 32],
+        ksk_top.root(),
+        y_tree.root(),
+        b_tree_h.root(),
+    ];
+    let args_h = open_args(
+        ScaleMode::ColMaxNorm7Int,
+        [0xB1; 32],
+        c_honest.worker.pubkey().to_bytes(),
+        roots_h,
+        [packed_m_rows, dim_k as u32, dim_n as u32, case_a_len as u32],
+        (row_t as u32, col_j as u32, b_star_honest[cell]),
+        &b_tree_h.prove_bytes(cell),
+    );
+    open_prefunded(&mut c_honest, args_h);
+    assert_eq!(read_case_a_shift(&c_honest.state()), Ok(Some(shift)));
+
+    let mut a = vec![op::WORKER_OPEN_Y];
+    a.extend(y[cell].to_le_bytes());
+    a.extend(y_tree.prove_bytes(cell));
+    c_honest.send("WORKER_OPEN_Y", true, c_honest.role(true), a);
+
+    // Shared 1-row ksk_root => ksk_row_path is empty (`d_k = 0`).
+    let mut a = vec![op::SELECT_CASE, CaseKind::CaseAPacking as u8];
+    a.extend(h_col_trees[col_j].root());
+    a.extend(ksk_row_trees[0].root());
+    a.extend(h_mat_tree.prove_bytes(col_j));
+    c_honest.send("SELECT_CASE(A-BSGS)", false, c_honest.role(false), a);
+
+    // Worker posts honest coarse sums; challenger picks chunk 3 (steps 96..128, which spans the
+    // negacyclic wrap boundary `q_blk + 38 >= 128` -> `q_blk >= 90`!).
+    let mut coarse_ix = vec![op::WORKER_POST_COARSE];
+    for &v in &honest_coarse {
+        coarse_ix.extend(v.to_le_bytes());
+    }
+    c_honest.send("WORKER_POST_COARSE", true, c_honest.role(true), coarse_ix);
+
+    let c_star_h = 3usize; // steps 96..128 (ALL wrap around negacyclically for t_abs=19, shift=38!)
+    let mut pick_ix = vec![op::CHALLENGER_PICK_CHUNK];
+    pick_ix.extend((c_star_h as u32).to_le_bytes());
+    c_honest.send("CHALLENGER_PICK_CHUNK", false, c_honest.role(false), pick_ix);
+
+    let fine_h = extract_fine_slice_q58(&honest_prefix, steps, c_star_h);
+    let mut fine_ix = vec![op::WORKER_POST_FINE];
+    for &v in &fine_h {
+        fine_ix.extend(v.to_le_bytes());
+    }
+    c_honest.send("WORKER_POST_FINE", true, c_honest.role(true), fine_ix);
+
+    // Challenger tries to slash honest worker on BOTH a wrapping step (`s = 96`, negated=true)
+    // and another step (`s = 127`, negated=true) -> SBF court MUST reject with StepMatchesHonest!
+    for s_local in [0usize, 15, 31] {
+        let s = c_star_h * FINE_STEPS + s_local;
+        let (s_ksk, negated) =
+            remap_case_a_subring_chunk16(s, chunks_per_poly, chunks_per_step, t_abs).unwrap();
+        assert!(negated, "chunk 3 at t_abs=19 exercises negacyclic wraparound");
+        let mut res_ix = vec![op::RESOLVE_CASE_A_STEP, s_local as u8];
+        res_ix.extend(h_col_chunks[col_j][s]);
+        res_ix.extend(ksk_row_chunks[0][s_ksk]);
+        res_ix.extend(h_col_trees[col_j].prove_bytes(s));
+        res_ix.extend(ksk_row_trees[0].prove_bytes(s_ksk));
+        let tx = c_honest.tx_ixs(
+            false,
+            &[Instruction {
+                program_id: COURT,
+                accounts: c_honest.role(false),
+                data: res_ix,
+            }],
+        );
+        let err = c_honest
+            .svm
+            .send_transaction(tx)
+            .expect_err("honest BSGS shifted Case A worker MUST NOT be slashed on SBF");
+        assert!(
+            format!("{:?}", err.err).contains("Custom(113)"),
+            "expected StepMatchesHonest (Custom(113)), got {:?}",
+            err.err
+        );
+    }
+
+    // Advance clock past challenger's step deadline -> CLAIM_TIMEOUT exonerates honest worker!
+    let deadline = u64::from_le_bytes(
+        c_honest.state()[off::DEADLINE_SLOT..off::DEADLINE_SLOT + 8]
+            .try_into()
+            .unwrap(),
+    );
+    c_honest.svm.warp_to_slot(deadline + 1);
+    c_honest.send("CLAIM_TIMEOUT(Exon)", true, c_honest.role(true), vec![op::CLAIM_TIMEOUT]);
+    assert_eq!(
+        c_honest.state()[off::STATUS],
+        Dispute58Status::ExonerateWorker as u8,
+        "honest BSGS worker at slice_offset=17 must be EXONERATED on SBF"
+    );
+
+    // --- Part 2: CHEATING BSGS worker at slice_offset = 17, row_t = 2 (t_abs = 19) -> SLASHED! ---
+    let mut b_star_bad = b_star_honest.clone();
+    b_star_bad[cell] = addq58(b_star_bad[cell], 1);
+    let b_tree_bad = build_b58_tree(&b_star_bad).unwrap();
+    let bad_step = 105usize; // inside chunk 3 (wrapping step, negated = true!)
+    let mut fake_dots = honest_dots.clone();
+    fake_dots[bad_step] = addq58(fake_dots[bad_step], 1);
+    let (fake_prefix, fake_coarse) = build_prefix_coarse_q58(&fake_dots);
+
+    let mut c_bad = Court::new();
+    let roots_bad = [
+        [0x57; 32],
+        h_mat_tree.root(),
+        [0x51; 32],
+        ksk_top.root(),
+        y_tree.root(),
+        b_tree_bad.root(),
+    ];
+    let args_bad = open_args(
+        ScaleMode::ColMaxNorm7Int,
+        [0xB2; 32],
+        c_bad.worker.pubkey().to_bytes(),
+        roots_bad,
+        [packed_m_rows, dim_k as u32, dim_n as u32, case_a_len as u32],
+        (row_t as u32, col_j as u32, b_star_bad[cell]),
+        &b_tree_bad.prove_bytes(cell),
+    );
+    open_prefunded(&mut c_bad, args_bad);
+
+    let mut a = vec![op::WORKER_OPEN_Y];
+    a.extend(y[cell].to_le_bytes());
+    a.extend(y_tree.prove_bytes(cell));
+    c_bad.send("WORKER_OPEN_Y", true, c_bad.role(true), a);
+
+    let mut a = vec![op::SELECT_CASE, CaseKind::CaseAPacking as u8];
+    a.extend(h_col_trees[col_j].root());
+    a.extend(ksk_row_trees[0].root());
+    a.extend(h_mat_tree.prove_bytes(col_j));
+    c_bad.send("SELECT_CASE(A-BSGS)", false, c_bad.role(false), a);
+
+    let c_star = run_coarse_fine(&mut c_bad, &fake_prefix, &fake_coarse, &honest_coarse, steps);
+    let honest_fine = extract_fine_slice_q58(&honest_prefix, steps, c_star);
+    let s_local =
+        find_first_bad_fine_step(&read_onchain_fine_sums(&c_bad.state()).unwrap(), &honest_fine)
+            .unwrap();
+    let s = c_star * FINE_STEPS + s_local;
+    assert_eq!(s, bad_step);
+    let (s_ksk, negated) =
+        remap_case_a_subring_chunk16(s, chunks_per_poly, chunks_per_step, t_abs).unwrap();
+    assert!(negated);
+
+    let mut res_ix = vec![op::RESOLVE_CASE_A_STEP, s_local as u8];
+    res_ix.extend(h_col_chunks[col_j][s]);
+    res_ix.extend(ksk_row_chunks[0][s_ksk]);
+    res_ix.extend(h_col_trees[col_j].prove_bytes(s));
+    res_ix.extend(ksk_row_trees[0].prove_bytes(s_ksk));
+    c_bad.send("RESOLVE_CASE_A_STEP(BSGS)", false, c_bad.role(false), res_ix);
+    assert_eq!(c_bad.state()[off::STATUS], Dispute58Status::SlashWorker as u8);
+    assert_eq!(c_bad.state()[off::FAULT_KIND], FaultKind::CaseAStepFault as u8);
+    close_slashed(&mut c_bad);
+    c_bad.report("Dispute58 BSGS Shifted Case A (Everyday80 n=2048, slice_offset=17, t_abs=19):");
+}

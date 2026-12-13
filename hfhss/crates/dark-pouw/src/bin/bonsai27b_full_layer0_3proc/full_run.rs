@@ -10,7 +10,7 @@ use super::model::*;
 use super::model_rns::{step, traffic, AttnRns, HeadR, LayerR, ModelR, ModelState};
 use bonsai_model::config::BonsaiConfig;
 use bonsai_model::hadamard::HADAMARD_BLOCK;
-use super::mpc::ring::linear::Codes;
+use bonsai_model::trunk::proj_r_from_packed;
 use super::mpc::ring::{Arith, Aw, ZmExt2};
 use super::mpc::Party;
 use super::net::*;
@@ -22,8 +22,7 @@ use std::time::Instant;
 pub const VOCAB: usize = 248320;
 
 fn proj_of(p: PackedTernary) -> ProjR {
-    let q = p.scales.iter().map(|&s| (s as f64 * (1u64 << layer::FQ) as f64).round() as i128).collect();
-    ProjR { n: p.rows, k: p.cols, codes: Codes::Packed(p.words), q, signs: p.signs }
+    proj_r_from_packed(p, 1.0).0
 }
 
 fn mlp_of(layer_idx: usize, m: Mlp<PackedTernary>) -> MlpR {

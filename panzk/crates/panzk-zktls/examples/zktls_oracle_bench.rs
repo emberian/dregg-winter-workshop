@@ -1,5 +1,5 @@
 //! Release benchmark for `panzk-zktls`: word-spine `ChaCha20-Poly1305` record proofs
-//! (`WordAndZkCo` ChaCha20 + `IntMul130` Poly1305) at `Everyday80` and `Standard128`, and the
+//! (`WordAndCo` ChaCha20 + `IntMul130` Poly1305) at `Everyday80` and `Standard128`, and the
 //! notarized oracle receipt (proxy `ML-DSA-44` attestation, public header window) at
 //! `Standard128`: prove and verify latency and exact proof bytes.
 
@@ -71,9 +71,9 @@ fn bench_word_spine_record(
             cold_v_ms,
             warm_iters,
             warm_v / warm_iters as f64,
-            receipt.word_proof.byte_len(),
-            receipt.intmul_proof.byte_len(),
-            receipt.wiring_proof.byte_len(),
+            receipt.word_proof.inner().byte_len() + receipt.word_proof.added_bytes(),
+            receipt.intmul_proof.inner().byte_len() + receipt.intmul_proof.added_bytes(),
+            receipt.wiring_proof.inner().byte_len() + receipt.wiring_proof.added_bytes(),
             receipt.opening.byte_len(),
             receipt.byte_len(),
             wire.len(),

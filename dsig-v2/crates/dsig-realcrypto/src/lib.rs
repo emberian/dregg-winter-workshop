@@ -9,6 +9,8 @@
 //! * [`aes128_gcm`]: FIPS 197 AES-128 and NIST SP 800-38D GCM (GHASH over `GF(2^128)`).
 //! * [`mldsa65`]: FIPS 204 ML-DSA-65 verification (SHAKE via [`dsig_field::keccak`]).
 //! * [`p256_ecdsa`]: FIPS 186-5 ECDSA verification over P-256 (`secp256r1`).
+//! * [`cut_the_hash`]: General-`(t, N)` pure-Keccak `Cut-the-Hash` threshold hash signing
+//!   (`JortsKeccak` + NIST FIPS 205 `SLH-DSA-SHAKE-128s/128f`) and crash-safe `CutTheHashBeltLatch`.
 //!
 //! The circuit witness modules require the default `std` feature. The KEM remains available under
 //! `default-features = false, features = ["alloc"]`, with OS randomness gated on `std`.
@@ -23,6 +25,8 @@ extern crate alloc;
 pub mod aes128_gcm;
 #[cfg(feature = "std")]
 pub mod aes128_gcm_circuit;
+#[cfg(feature = "std")]
+pub mod cut_the_hash;
 #[cfg(feature = "std")]
 pub mod mldsa65;
 #[cfg(feature = "std")]

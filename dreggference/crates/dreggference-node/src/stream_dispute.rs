@@ -9,8 +9,9 @@
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
     extract_h_prime_block_ntt, extract_packed_h_prime_rows_ntt, ksk_upload_dispute58_root,
-    ksk_upload_dispute58_tree, KskUpload, PackedStreamBatchQuery, PackedStreamResponse, ScanRecord,
-    StreamParams, StreamQuery, StreamReject, StreamResponse,
+    ksk_upload_dispute58_tree, BsgsSubringBatchQuery, BsgsSubringConfig, BsgsSubringKskUpload,
+    BsgsSubringResponse, BsgsSubringServerLayer, KskUpload, PackedStreamBatchQuery,
+    PackedStreamResponse, ScanRecord, StreamParams, StreamQuery, StreamReject, StreamResponse,
 };
 use dregg_id::ed448::{
     Ed448Signature, Ed448VerifyingKey, Ed448VerifyStatus, ED448_VERIFY_CURSOR_LEN,
@@ -35,21 +36,25 @@ use dreggference_wire::receipt::{
     OpenBondDisputeArgs, OpenBondDisputeArgsRef, StreamReceipt,
 };
 use dreggference_wire::col_dispute::dispute58::host::{
-    build_b58_tree, build_h_mat_tree, build_prefix_coarse_q58, build_w_mat_tree_from_ptq1_tiles,
-    build_y58_tree, encode_u64_le_vec, extract_fine_slice_q58, find_first_bad_coarse_chunk,
-    find_first_bad_fine_step, read_onchain_coarse_sums, read_onchain_fine_sums, sha256v,
-    MerkleTree58,
+    build_b58_tree, build_h_mat_tree, build_prefix_coarse_q58, build_prefix_coarse_window_q58,
+    build_w_mat_tree_from_ptq1_tiles,
+    build_y58_tree, case_a_shifted_step_dots, encode_u64_le_vec, extract_fine_slice_q58,
+    find_first_bad_coarse_chunk, find_first_bad_fine_step, read_onchain_coarse_sums,
+    read_onchain_fine_sums, sha256v, MerkleTree58,
 };
 use dreggference_wire::col_dispute::dispute58::{
     addq58, apply_challenger_pick_chunk, apply_claim_timeout, apply_open_b_star,
-    apply_resolve_case_a_step, apply_resolve_case_b_step, apply_select_case, apply_worker_open_y,
-    apply_worker_post_coarse, apply_worker_post_fine, check_state_magic, ed25519_y_is_canonical,
-    eval_case_a_sub16, eval_case_b_sub16, extract_open_ed25519_sig, init_dispute_state, off,
-    op as d58_op, open_statement_body, open_statement_message, reduce_q58_i128,
-    standalone_open_seed_digest, subq58, verify_b_star_opening, CaseKind, Dispute58Error,
-    Dispute58Status, FaultKind, OpenDisputeParams, ScaleMode, DISPUTE58_CLOSED_MAGIC,
-    DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, FINE_STEPS, OPEN_STMT_BODY_LEN,
-    OPEN_STMT_MSG_LEN, PACKED58_SUB16_BYTES, ROUND_TIMEOUT_SLOTS, SUB_CHUNK,
+    apply_resolve_case_a_step, apply_resolve_case_b_step,
+    apply_select_case, apply_worker_open_y, apply_worker_post_coarse, apply_worker_post_fine,
+    check_state_magic, decode_packed_m_rows, ed25519_y_is_canonical, encode_packed_m_rows,
+    eval_case_a_sub16, eval_case_b_sub16,
+    extract_open_ed25519_sig, global_picked_chunk, init_dispute_state, off, op as d58_op,
+    open_statement_body,
+    open_statement_message, read_case_a_shift, reduce_q58_i128, remap_case_a_subring_chunk16,
+    standalone_open_seed_digest, subq58, tree_depth, verify_b_star_opening, CaseASubringShift,
+    CaseKind, Dispute58Error, Dispute58Status, FaultKind, OpenDisputeParams, ScaleMode,
+    DISPUTE58_CLOSED_MAGIC, DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, FINE_STEPS,
+    OPEN_STMT_BODY_LEN, OPEN_STMT_MSG_LEN, PACKED58_SUB16_BYTES, ROUND_TIMEOUT_SLOTS, SUB_CHUNK,
     WORKER_ROUND_TIMEOUT_SLOTS,
 };
 use dreggference_wire::col_dispute::{PTQ1_BLOCK_BYTES, TILE};
@@ -114,10 +119,32 @@ impl SignedStreamQueryAuth {
             .ok_or_else(|| "failed to build Dispute58 query_root".to_string())?;
         let ksk_root = ksk_upload_dispute58_root(upload)
             .ok_or_else(|| "failed to build Dispute58 ksk_root".to_string())?;
+        Ok(Self::sign_roots(
+            channel,
+            seq,
+            query_root,
+            ksk_root,
+            min_slot,
+            fee,
+            client_sk,
+        ))
+    }
+
+    /// Sign a canonical `DRGCHN/QAUTH/v1` directly over precomputed `(query_root, ksk_root)`
+    /// (shared by direct, packed, and BSGS subring query authentications).
+    pub fn sign_roots(
+        channel: [u8; 32],
+        seq: u64,
+        query_root: [u8; 32],
+        ksk_root: [u8; 32],
+        min_slot: u64,
+        fee: u64,
+        client_sk: &SigningKey,
+    ) -> Self {
         let msg = qauth_message(&channel, seq, &query_root, &ksk_root, min_slot, fee);
         let client_pubkey = client_sk.verifying_key().to_bytes();
         let signature = client_sk.sign(&msg).to_bytes();
-        Ok(Self {
+        Self {
             channel,
             seq,
             query_root,
@@ -126,7 +153,7 @@ impl SignedStreamQueryAuth {
             fee,
             client_pubkey,
             signature,
-        })
+        }
     }
 
     pub fn message(&self) -> [u8; dreggference_wire::receipt::QAUTH_MESSAGE_LEN] {
@@ -342,6 +369,34 @@ impl StreamWorkerDefense {
         let bytes = encode_u64_le_vec(&fine);
         (fine, bytes)
     }
+}
+
+/// Build an honest [`StreamWorkerDefense`] for a BSGS subring slice execution so `CourtWatcher`
+/// can automatically defend both Case B and shifted Case A disputes against BSGS receipts.
+pub fn build_bsgs_stream_defense(
+    query: &BsgsSubringBatchQuery,
+    ksk: &BsgsSubringKskUpload,
+    dim_n: usize,
+    y_row_major: Vec<u64>,
+    y_tree: MerkleTree58,
+) -> Result<StreamWorkerDefense, String> {
+    if query.active_rows == 0 || query.k == 0 || dim_n == 0 {
+        return Err("invalid BSGS defense dimensions".into());
+    }
+    if query.b_packed.len() != query.active_rows * query.k
+        || y_row_major.len() != query.active_rows * dim_n
+    {
+        return Err("BSGS defense slice length mismatch".into());
+    }
+    Ok(StreamWorkerDefense {
+        m_rows: query.active_rows,
+        dim_k: query.k,
+        dim_n,
+        query_b: query.b_packed.clone(),
+        ksk_rows: vec![ksk.flatten_polys()],
+        y_row_major,
+        y_tree,
+    })
 }
 
 /// Produce a canonical signed 58-bit `StreamReceipt` and honest `StreamWorkerDefense` directly
@@ -878,7 +933,11 @@ impl<'a> StreamDisputeChallenger<'a> {
     ) -> Option<(usize, Vec<u8>)> {
         let posted = read_onchain_coarse_sums(onchain_state)?;
         let dots = self.honest_dots(case, row_t, col_j)?;
-        let (_, honest_coarse) = build_prefix_coarse_q58(&dots);
+        let (_, honest_coarse) = build_prefix_coarse_window_q58(
+            &dots,
+            onchain_state[off::COARSE_LEVEL],
+            onchain_state[off::SUPER_CHUNK],
+        );
         let c_star = find_first_bad_coarse_chunk(&posted, &honest_coarse)?;
         Some((c_star, (c_star as u32).to_le_bytes().to_vec()))
     }
@@ -1806,7 +1865,11 @@ impl<'a> StreamDisputeChallenger<'a> {
                         challenger,
                         "CHALLENGER_PICK_CHUNK",
                     )?;
-                    picked_chunk = Some(c_star);
+                    if st[off::COARSE_LEVEL] == 0 {
+                        let super_base = (st[off::SUPER_CHUNK] as usize)
+                            * dreggference_wire::col_dispute::dispute58::MAX_COARSE_CHUNKS;
+                        picked_chunk = Some(super_base + c_star);
+                    }
                 }
                 Dispute58Status::FinePosted => {
                     let c_star = picked_chunk
@@ -2175,10 +2238,11 @@ fn recover_court_progress(
 
     let coarse_count = st[off::COARSE_COUNT] as usize;
     let total_steps = state_u32(st, off::TOTAL_STEPS) as usize;
-    let chain_picked = state_u32(st, off::PICKED_CHUNK) as usize;
+    let chain_local = state_u32(st, off::PICKED_CHUNK) as usize;
+    let chain_picked = global_picked_chunk(st);
     if coarse_count == 0
         || total_steps == 0
-        || chain_picked >= coarse_count
+        || chain_local >= coarse_count
         || fine_count == 0
         || fine_count > FINE_STEPS
     {
@@ -2266,9 +2330,26 @@ fn court_worker_dots(
         Some(CaseKind::CaseBMatmul) => defense
             .case_b_dots(row_t, &model.w_col_blocks[col_j], model.scale_mode, model.scale_shift_s)
             .ok_or_else(|| "case_b_dots failed".to_string())?,
-        Some(CaseKind::CaseAPacking) => defense
-            .case_a_dots(row_t, &model.h_cols[col_j])
-            .ok_or_else(|| "case_a_dots failed".to_string())?,
+        Some(CaseKind::CaseAPacking) => {
+            if let Some(sh) =
+                read_case_a_shift(st).map_err(|e| format!("read_case_a_shift: {e:?}"))?
+            {
+                let ksk_row = defense
+                    .ksk_rows
+                    .first()
+                    .ok_or_else(|| "missing BSGS shared ksk_row0 in defense".to_string())?;
+                let t_abs = sh
+                    .slice_offset
+                    .checked_add(row_t)
+                    .ok_or_else(|| "BSGS t_abs overflow".to_string())?;
+                case_a_shifted_step_dots(&model.h_cols[col_j], ksk_row, sh.ring_n, sh.d_feat, t_abs)
+                    .ok_or_else(|| "case_a_shifted_step_dots failed".to_string())?
+            } else {
+                defense
+                    .case_a_dots(row_t, &model.h_cols[col_j])
+                    .ok_or_else(|| "case_a_dots failed".to_string())?
+            }
+        }
         _ => return Err("Dispute58 case has no selected case kind".into()),
     };
     if let Some(lie_step) = lie_step {
@@ -2314,7 +2395,8 @@ fn worker_court_move<E: DisputeTxExecutor + ?Sized>(
         }
         Dispute58Status::WaitingWorkerCoarse => {
             let dots = court_worker_dots(defense, model, st, lie_step)?;
-            let (_, coarse, _) = StreamWorkerDefense::post_coarse_args(&dots);
+            let (_, coarse) =
+                build_prefix_coarse_window_q58(&dots, st[off::COARSE_LEVEL], st[off::SUPER_CHUNK]);
             court_send(
                 exec,
                 log,
@@ -2325,8 +2407,8 @@ fn worker_court_move<E: DisputeTxExecutor + ?Sized>(
         }
         Dispute58Status::WaitingWorkerFine => {
             let dots = court_worker_dots(defense, model, st, lie_step)?;
-            let (prefix, _, _) = StreamWorkerDefense::post_coarse_args(&dots);
-            let c_star = state_u32(st, off::PICKED_CHUNK) as usize;
+            let (prefix, _) = build_prefix_coarse_window_q58(&dots, 0, 0);
+            let c_star = global_picked_chunk(st);
             let (fine, _) = StreamWorkerDefense::post_fine_args(&prefix, dots.len(), c_star);
             court_send(
                 exec,
@@ -2993,7 +3075,8 @@ impl Dispute58CourtProcessor {
         let ksk_root: [u8; 32] = args[163..195].try_into().unwrap();
         let y_root: [u8; 32] = args[195..227].try_into().unwrap();
         let b_star_root: [u8; 32] = args[227..259].try_into().unwrap();
-        let m_rows = u32::from_le_bytes(args[259..263].try_into().unwrap());
+        let raw_m_rows = u32::from_le_bytes(args[259..263].try_into().unwrap());
+        let (active_rows, _) = decode_packed_m_rows(raw_m_rows)?;
         let dim_k = u32::from_le_bytes(args[263..267].try_into().unwrap());
         let dim_n = u32::from_le_bytes(args[267..271].try_into().unwrap());
         let case_a_len = u32::from_le_bytes(args[271..275].try_into().unwrap());
@@ -3004,7 +3087,7 @@ impl Dispute58CourtProcessor {
         verify_b_star_opening(
             sha256v,
             &b_star_root,
-            m_rows,
+            active_rows,
             dim_n,
             row_t,
             col_j,
@@ -3045,7 +3128,7 @@ impl Dispute58CourtProcessor {
                 ksk_root,
                 y_root,
                 b_star_root,
-                m_rows,
+                m_rows: raw_m_rows,
                 dim_k,
                 dim_n,
                 case_a_len,
@@ -4355,6 +4438,502 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
     }
 }
 
+// =================================================================================================
+// Single-Root 16-Chunk-Shifted `Dispute58` Case A Court for `BSGS-Epoch-StreamReinsPIRe` (`8x4`)
+// =================================================================================================
+
+/// Canonical single-root (`H'_0`) `Dispute58` model commitments for `BSGS-Epoch-StreamReinsPIRe`.
+///
+/// Unlike legacy `PackedModelCommitments` (which must commit `R` distinct `H'_{W, packed, r}`
+/// roots), `BSGS-Epoch-StreamReinsPIRe` is shift-equivariant under `U = X^{d_feat}` (`d_feat = 32`
+/// = `2 * SUB_CHUNK`): **ONE single row-0 matrix root `h_mat_root = H'_0`** authenticates ALL
+/// `T in {64, 128}` time-slots via 16-chunk remapping (`apply_resolve_case_a_step_shifted`) with
+/// **0 extra Merkle path bytes**!
+#[derive(Clone, Debug)]
+pub struct BsgsModelCommitments {
+    pub dim_k: usize,
+    pub dim_n: usize,
+    pub config: BsgsSubringConfig,
+    pub case_a_len: usize,
+    pub scale_mode: ScaleMode,
+    pub scale_shift_s: i8,
+    pub w_mat_tree: MerkleTree58,
+    pub w_col_trees: Vec<MerkleTree58>,
+    pub w_col_blocks: Vec<Vec<[u8; PTQ1_BLOCK_BYTES]>>,
+    /// Single row-0 `H'_0` 2-level Merkle tree matching on-chain `h_mat_root` across all `0..T`.
+    pub h0_mat_tree: MerkleTree58,
+    pub h0_col_trees: Vec<MerkleTree58>,
+    pub h0_col_chunks: Vec<Vec<[u8; PACKED58_SUB16_BYTES]>>,
+    pub h0_cols: Vec<Vec<u64>>,
+}
+
+impl BsgsModelCommitments {
+    /// Build single-root (`H'_0`) `Dispute58` commitments from `.ptq1` tiles and extracted row-0
+    /// `H'_0` columns (`dim_n` columns, each of length `(b1 + b2) * ell * n`).
+    pub fn from_ptq1_and_h0_cols(
+        ptq1_tiles: &[u8],
+        dim_k: usize,
+        dim_n: usize,
+        config: BsgsSubringConfig,
+        h0_cols: Vec<Vec<u64>>,
+    ) -> Result<Self, String> {
+        config.validate().map_err(|e| format!("invalid BsgsSubringConfig: {e:?}"))?;
+        let case_a_len = config.num_ksk_polys() * config.n;
+        if h0_cols.len() != dim_n || h0_cols.iter().any(|c| c.len() != case_a_len) {
+            return Err(format!(
+                "BSGS H'_0 shape mismatch: expected {dim_n} cols of length {case_a_len}"
+            ));
+        }
+        let (w_mat_tree, w_col_trees, w_col_blocks) =
+            build_w_mat_tree_from_ptq1_tiles(ptq1_tiles, dim_k, dim_n, true)
+                .ok_or_else(|| "failed to build Dispute58 W matrix tree".to_string())?;
+        let (h0_mat_tree, h0_col_trees, h0_col_chunks) = build_h_mat_tree(&h0_cols)
+            .ok_or_else(|| "failed to build BSGS single-root H'_0 matrix tree".to_string())?;
+        Ok(Self {
+            dim_k,
+            dim_n,
+            config,
+            case_a_len,
+            scale_mode: ScaleMode::ColMaxNorm7Int,
+            scale_shift_s: 0,
+            w_mat_tree,
+            w_col_trees,
+            w_col_blocks,
+            h0_mat_tree,
+            h0_col_trees,
+            h0_col_chunks,
+            h0_cols,
+        })
+    }
+
+    /// Build single-root (`H'_0`) `Dispute58` commitments directly from a compiled [`BsgsSubringServerLayer`].
+    pub fn from_ptq1_and_server_layer(
+        ptq1_tiles: &[u8],
+        server: &BsgsSubringServerLayer,
+    ) -> Result<Self, String> {
+        let dim_k = server.public.k;
+        let dim_n = server.public.n_cols;
+        let mut h0_cols = Vec::with_capacity(dim_n);
+        for j in 0..dim_n {
+            let col = server
+                .extract_h0_col(j)
+                .map_err(|e| format!("extract_h0_col({j}): {e:?}"))?;
+            h0_cols.push(col);
+        }
+        Self::from_ptq1_and_h0_cols(ptq1_tiles, dim_k, dim_n, server.public.config, h0_cols)
+    }
+
+    /// Build single-root (`H'_0`) `Dispute58` commitments directly from raw Bonsai `PTQ1_0` GGUF blocks.
+    pub fn from_bonsai_ptq1_bsgs(
+        raw_gguf_blocks: &[u8],
+        server: &BsgsSubringServerLayer,
+    ) -> Result<Self, String> {
+        let (ptq1_tiles, _stats) =
+            crate::gguf_import::transcode_tensor(raw_gguf_blocks, server.public.k, server.public.n_cols)
+                .map_err(|e| format!("transcode_tensor for BSGS Dispute58: {e}"))?;
+        Self::from_ptq1_and_server_layer(&ptq1_tiles, server)
+    }
+
+    #[inline]
+    pub fn w_mat_root(&self) -> [u8; 32] {
+        self.w_mat_tree.root()
+    }
+
+    /// The single row-0 `H'_0` matrix root matching `h_mat_root` on chain for EVERY time-slot `0..T`.
+    #[inline]
+    pub fn h_mat_root(&self) -> [u8; 32] {
+        self.h0_mat_tree.root()
+    }
+
+    #[inline]
+    pub const fn t_slots(&self) -> usize {
+        self.config.t_slots()
+    }
+}
+
+/// Complete single-root 16-chunk-shifted `Dispute58` Case A court outcome for a BSGS slice.
+#[derive(Clone, Debug)]
+pub struct BsgsCaseACourtOutcome {
+    pub slice_offset: usize,
+    pub row_t: usize,
+    pub t_abs: usize,
+    pub col_j: usize,
+    pub h_mat_root: [u8; 32],
+    pub ksk_root: [u8; 32],
+    pub picked_chunk: usize,
+    pub s_local: Option<usize>,
+    pub s_global: Option<usize>,
+    pub s_ksk: Option<usize>,
+    pub negated: Option<bool>,
+    /// Exact byte length of `OP_RESOLVE_CASE_A_STEP` payload (`1 + 2*116 + 2*d_hk*32`).
+    pub resolve_args_bytes: usize,
+    /// Extra Merkle path bytes over unshifted Case A — ALWAYS `0` for every `t_abs in 0..T`!
+    pub extra_merkle_path_bytes: usize,
+    pub verdict: Verdict,
+    pub fault_kind: FaultKind,
+}
+
+/// Single-root 16-chunk-shifted `Dispute58` Case A challenger for `BSGS-Epoch-StreamReinsPIRe`.
+pub struct BsgsStreamDisputeChallenger<'a> {
+    pub model: &'a BsgsModelCommitments,
+    pub query: BsgsSubringBatchQuery,
+    pub ksk: BsgsSubringKskUpload,
+    pub ksk_flat: Vec<u64>,
+    pub ksk_top_tree: MerkleTree58,
+    pub ksk_row_tree: MerkleTree58,
+    pub ksk_chunks: Vec<[u8; PACKED58_SUB16_BYTES]>,
+    pub response: BsgsSubringResponse,
+    pub b_star_tree: MerkleTree58,
+}
+
+impl<'a> BsgsStreamDisputeChallenger<'a> {
+    pub fn new(
+        model: &'a BsgsModelCommitments,
+        query: &BsgsSubringBatchQuery,
+        ksk: &BsgsSubringKskUpload,
+        response: &BsgsSubringResponse,
+    ) -> Result<Self, String> {
+        if query.k != model.dim_k
+            || response.n_cols != model.dim_n
+            || query.row_offset != response.row_offset
+            || query.active_rows != response.active_rows
+            || query.active_rows == 0
+            || query.row_offset + query.active_rows > model.t_slots()
+            || !ksk.is_canonical(&model.config)
+        {
+            return Err("BSGS challenger shape or KSK mismatch".into());
+        }
+        let (ksk_top_tree, ksk_row_tree, ksk_chunks) = ksk
+            .dispute58_ksk_tree()
+            .ok_or_else(|| "failed to build BSGS Dispute58 KSK tree".to_string())?;
+        let b_star_tree = response
+            .dispute58_b_star_tree()
+            .ok_or_else(|| "failed to build BSGS Dispute58 b* tree".to_string())?;
+        Ok(Self {
+            model,
+            query: query.clone(),
+            ksk: ksk.clone(),
+            ksk_flat: ksk.flatten_polys(),
+            ksk_top_tree,
+            ksk_row_tree,
+            ksk_chunks,
+            response: response.clone(),
+            b_star_tree,
+        })
+    }
+
+    pub fn honest_y_cell(&self, dr: usize, col_j: usize) -> Option<u64> {
+        let dots = eval_case_b_column_dots(
+            &self.query.b_packed,
+            self.model.dim_k,
+            dr,
+            self.model.w_col_blocks.get(col_j)?,
+            self.model.scale_mode,
+            self.model.scale_shift_s,
+        )?;
+        let (_, coarse) = build_prefix_coarse_q58(&dots);
+        coarse.last().copied()
+    }
+
+    /// Exact shifted Case A packing value `<H'_0[col_j], U^{-(slice_offset + dr)} ksk> mod Q_STREAM`
+    /// evaluated strictly from the single row-0 `H'_0` column via 16-chunk shift remapping.
+    pub fn honest_packing_cell(&self, dr: usize, col_j: usize) -> Option<u64> {
+        let h0 = self.model.h0_cols.get(col_j)?;
+        let t_abs = self.query.row_offset.checked_add(dr)?;
+        let dots = case_a_shifted_step_dots(
+            h0,
+            &self.ksk_flat,
+            self.model.config.n,
+            self.model.config.d_feat,
+            t_abs,
+        )?;
+        let (_, coarse) = build_prefix_coarse_q58(&dots);
+        coarse.last().copied()
+    }
+
+    /// Locate the first slice cell `(dr, col_j)` whose `b*` disagrees with honest `Y + <H'_0, U^{-t_abs} ksk>`.
+    pub fn locate_bad_cell(&self) -> Option<(usize, usize)> {
+        for dr in 0..self.query.active_rows {
+            for col_j in 0..self.model.dim_n {
+                let y_h = self.honest_y_cell(dr, col_j)?;
+                let p_h = self.honest_packing_cell(dr, col_j)?;
+                if self.response.b_star[dr * self.model.dim_n + col_j] != addq58(y_h, p_h) {
+                    return Some((dr, col_j));
+                }
+            }
+        }
+        None
+    }
+
+    /// Build exact single-root shifted `OP_RESOLVE_CASE_A_STEP` payload for `(dr, col_j, c_star, s_local)`.
+    ///
+    /// Returns `(args_bytes, s_ksk, negated)` where `args_bytes.len() == 1 + 2 * 116 + 2 * d_hk * 32`
+    /// (**0 extra Merkle path bytes** for EVERY `t_abs = slice_offset + dr in 0..T`!).
+    pub fn build_case_a_shifted_resolve_args(
+        &self,
+        dr: usize,
+        col_j: usize,
+        c_star: usize,
+        s_local: usize,
+    ) -> Result<(Vec<u8>, usize, bool), String> {
+        let s = c_star * FINE_STEPS + s_local;
+        let chunks_per_poly = self.model.config.n / SUB_CHUNK;
+        let chunks_per_step = self.model.config.d_feat / SUB_CHUNK;
+        let t_abs = self.query.row_offset + dr;
+        let (s_ksk, negated) =
+            remap_case_a_subring_chunk16(s, chunks_per_poly, chunks_per_step, t_abs)
+                .ok_or_else(|| format!("invalid subring shift remap at s={s}, t_abs={t_abs}"))?;
+        let h_chunk = self
+            .model
+            .h0_col_chunks
+            .get(col_j)
+            .and_then(|c| c.get(s))
+            .ok_or_else(|| format!("H'_0 chunk ({col_j}, {s}) out of range"))?;
+        let k_chunk = self
+            .ksk_chunks
+            .get(s_ksk)
+            .ok_or_else(|| format!("KSK chunk {s_ksk} out of range"))?;
+        let h_path = self.model.h0_col_trees[col_j].prove_bytes(s);
+        let k_path = self.ksk_row_tree.prove_bytes(s_ksk);
+        let mut args = Vec::with_capacity(1 + 2 * PACKED58_SUB16_BYTES + h_path.len() + k_path.len());
+        args.push(s_local as u8);
+        args.extend_from_slice(h_chunk);
+        args.extend_from_slice(k_chunk);
+        args.extend_from_slice(&h_path);
+        args.extend_from_slice(&k_path);
+        Ok((args, s_ksk, negated))
+    }
+
+    /// Drive the full single-root 16-chunk-shifted 2-round `(Coarse, Fine)` `Dispute58` Case A
+    /// court (`apply_resolve_case_a_step_shifted`) using ONE single row-0 `h_mat_root` (`H'_0`)
+    /// and ONE `ksk_root` with **0 extra Merkle path bytes** across all `t_abs in 0..T`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn drive_case_a_single_root_dispute58(
+        &self,
+        receipt_digest: [u8; 32],
+        challenger: [u8; 32],
+        worker: [u8; 32],
+        worker_y_slice: &[u64],
+        start_slot: u64,
+        strategy: WorkerCourtStrategy,
+        explicit_cell: Option<(usize, usize)>,
+    ) -> Result<BsgsCaseACourtOutcome, String> {
+        let (dr, col_j) = match explicit_cell {
+            Some(c) => c,
+            None => self
+                .locate_bad_cell()
+                .ok_or_else(|| "no disagreeing cell in BsgsSubringResponse".to_string())?,
+        };
+        if dr >= self.query.active_rows || col_j >= self.model.dim_n {
+            return Err("BSGS disputed cell out of bounds".into());
+        }
+        let y_tree = build_y58_tree(worker_y_slice)
+            .ok_or_else(|| "failed to build BSGS y_tree".to_string())?;
+        let query_root = self
+            .query
+            .dispute58_query_root()
+            .ok_or_else(|| "failed to build BSGS query_root".to_string())?;
+        let h_mat_root = self.model.h_mat_root();
+        let ksk_root = self.ksk_top_tree.root();
+        let b_star_root = self.b_star_tree.root();
+        let cell = dr * self.model.dim_n + col_j;
+        let b_star_val = self.response.b_star[cell];
+
+        let b_star_path = self.b_star_tree.prove_bytes(cell);
+        verify_b_star_opening(
+            sha256v,
+            &b_star_root,
+            self.query.active_rows as u32,
+            self.model.dim_n as u32,
+            dr as u32,
+            col_j as u32,
+            b_star_val,
+            &b_star_path,
+        )
+        .map_err(|e| format!("verify_b_star_opening: {e:?}"))?;
+
+        let shift = CaseASubringShift {
+            ring_n: self.model.config.n,
+            d_feat: self.model.config.d_feat,
+            slice_offset: self.query.row_offset,
+        };
+        let packed_m_rows = encode_packed_m_rows(self.query.active_rows as u32, Some(shift))
+            .ok_or_else(|| "failed to pack BSGS CaseASubringShift into m_rows".to_string())?;
+        let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+        init_dispute_state(
+            &mut st,
+            &OpenDisputeParams {
+                scale_mode: self.model.scale_mode,
+                scale_shift_s: self.model.scale_shift_s,
+                bump: 0,
+                receipt_digest,
+                challenger,
+                worker,
+                source_record: [0u8; 32],
+                w_matrix_root: self.model.w_mat_root(),
+                h_matrix_root: h_mat_root,
+                query_root,
+                ksk_root,
+                y_root: y_tree.root(),
+                b_star_root,
+                m_rows: packed_m_rows,
+                dim_k: self.model.dim_k as u32,
+                dim_n: self.model.dim_n as u32,
+                case_a_len: self.model.case_a_len as u32,
+            },
+            Some((dr as u32, col_j as u32, b_star_val)),
+            start_slot,
+        )
+        .map_err(|e| format!("init_dispute_state: {e:?}"))?;
+
+        let y_val = worker_y_slice[cell];
+        let mut open_y = Vec::with_capacity(8 + y_tree.depth * 32);
+        open_y.extend_from_slice(&y_val.to_le_bytes());
+        open_y.extend_from_slice(&y_tree.prove_bytes(cell));
+        apply_worker_open_y(sha256v, &mut st, &open_y, start_slot + 2)
+            .map_err(|e| format!("apply_worker_open_y: {e:?}"))?;
+
+        // Select Case A against the SINGLE row-0 h_mat_root (`H'_0`) and single ksk_row_root (row 0)!
+        let mut sel = Vec::new();
+        sel.push(CaseKind::CaseAPacking as u8);
+        sel.extend_from_slice(&self.model.h0_col_trees[col_j].root());
+        sel.extend_from_slice(&self.ksk_row_tree.root());
+        sel.extend_from_slice(&self.model.h0_mat_tree.prove_bytes(col_j));
+        sel.extend_from_slice(&self.ksk_top_tree.prove_bytes(0));
+        apply_select_case(sha256v, &mut st, &sel, start_slot + 3)
+            .map_err(|e| format!("apply_select_case(CaseA): {e:?}"))?;
+
+        let t_abs = self.query.row_offset + dr;
+        let honest_dots = case_a_shifted_step_dots(
+            &self.model.h0_cols[col_j],
+            &self.ksk_flat,
+            self.model.config.n,
+            self.model.config.d_feat,
+            t_abs,
+        )
+        .ok_or_else(|| "case_a_shifted_step_dots failed".to_string())?;
+        let total_steps = honest_dots.len();
+        let target_sum = subq58(b_star_val, y_val);
+        let (honest_prefix, _) = build_prefix_coarse_window_q58(&honest_dots, 0, 0);
+        let honest_total = *honest_prefix.last().unwrap_or(&0);
+        let lie_step = match strategy {
+            WorkerCourtStrategy::BestDefense { lie_step } => lie_step.min(total_steps.saturating_sub(1)),
+            WorkerCourtStrategy::WithholdY
+            | WorkerCourtStrategy::WithholdCoarse
+            | WorkerCourtStrategy::WithholdFine => 0,
+        };
+        let mut worker_dots = honest_dots.clone();
+        if target_sum != honest_total {
+            let delta = subq58(target_sum, honest_total);
+            worker_dots[lie_step] = addq58(worker_dots[lie_step], delta);
+        }
+        let (worker_prefix, _) = build_prefix_coarse_window_q58(&worker_dots, 0, 0);
+        let mut slot_cursor = start_slot + 4;
+        while check_state_magic(&st).map_err(|e| format!("status: {e:?}"))?
+            == Dispute58Status::WaitingWorkerCoarse
+        {
+            let lvl = st[off::COARSE_LEVEL];
+            let sup = st[off::SUPER_CHUNK];
+            let (_, honest_coarse) = build_prefix_coarse_window_q58(&honest_dots, lvl, sup);
+            let (_, worker_coarse) = build_prefix_coarse_window_q58(&worker_dots, lvl, sup);
+            let coarse_bytes = encode_u64_le_vec(&worker_coarse);
+            apply_worker_post_coarse(&mut st, &coarse_bytes, slot_cursor)
+                .map_err(|e| format!("apply_worker_post_coarse: {e:?}"))?;
+            slot_cursor += 1;
+            let pick = find_first_bad_coarse_chunk(&honest_coarse, &worker_coarse).unwrap_or(0);
+            apply_challenger_pick_chunk(&mut st, &(pick as u32).to_le_bytes(), slot_cursor)
+                .map_err(|e| format!("apply_challenger_pick_chunk: {e:?}"))?;
+            slot_cursor += 1;
+        }
+        let c_star = global_picked_chunk(&st);
+
+        let fine_vals = extract_fine_slice_q58(&worker_prefix, total_steps, c_star);
+        let honest_fine = extract_fine_slice_q58(&honest_prefix, total_steps, c_star);
+        let fine_bytes = encode_u64_le_vec(&fine_vals);
+        apply_worker_post_fine(&mut st, &fine_bytes, slot_cursor)
+            .map_err(|e| format!("apply_worker_post_fine: {e:?}"))?;
+        slot_cursor += 1;
+
+        let expected_unshifted_bytes = 1 + 2 * PACKED58_SUB16_BYTES + 2 * tree_depth(total_steps) * 32;
+
+        if let Some(s_local) = find_first_bad_fine_step(&fine_vals, &honest_fine) {
+            let (res_args, s_ksk, negated) =
+                self.build_case_a_shifted_resolve_args(dr, col_j, c_star, s_local)?;
+            let resolve_args_bytes = res_args.len();
+            apply_resolve_case_a_step(sha256v, &mut st, &res_args, slot_cursor)
+                .map_err(|e| format!("apply_resolve_case_a_step(shifted): {e:?}"))?;
+            let status = check_state_magic(&st).map_err(|e| format!("status: {e:?}"))?;
+            let fault_kind = decode_fault_kind(st[off::FAULT_KIND]).unwrap_or(FaultKind::None);
+            let verdict = match status {
+                Dispute58Status::SlashWorker => Verdict::SlashWorker,
+                Dispute58Status::ExonerateWorker => Verdict::ExonerateWorker,
+                other => return Err(format!("unexpected terminal BSGS dispute status: {other:?}")),
+            };
+            Ok(BsgsCaseACourtOutcome {
+                slice_offset: self.query.row_offset,
+                row_t: dr,
+                t_abs,
+                col_j,
+                h_mat_root,
+                ksk_root,
+                picked_chunk: c_star,
+                s_local: Some(s_local),
+                s_global: Some(c_star * FINE_STEPS + s_local),
+                s_ksk: Some(s_ksk),
+                negated: Some(negated),
+                resolve_args_bytes,
+                extra_merkle_path_bytes: resolve_args_bytes.saturating_sub(expected_unshifted_bytes),
+                verdict,
+                fault_kind,
+            })
+        } else {
+            // Honest worker: every step in chunk c_star MUST return StepMatchesHonest!
+            let mut measured_bytes = expected_unshifted_bytes;
+            for s_local in 0..fine_vals.len() {
+                let (res_args, _, _) =
+                    self.build_case_a_shifted_resolve_args(dr, col_j, c_star, s_local)?;
+                measured_bytes = res_args.len();
+                let err = apply_resolve_case_a_step(
+                    sha256v,
+                    &mut st,
+                    &res_args,
+                    slot_cursor,
+                )
+                .expect_err("honest BSGS shifted Case A step must never slash worker");
+                if err != Dispute58Error::StepMatchesHonest {
+                    return Err(format!(
+                        "expected StepMatchesHonest on honest BSGS step {s_local}, got {err:?}"
+                    ));
+                }
+            }
+            apply_claim_timeout(&mut st, slot_cursor + ROUND_TIMEOUT_SLOTS + 1)
+                .map_err(|e| format!("apply_claim_timeout(Exonerate): {e:?}"))?;
+            let status = check_state_magic(&st).map_err(|e| format!("status: {e:?}"))?;
+            let verdict = match status {
+                Dispute58Status::ExonerateWorker => Verdict::ExonerateWorker,
+                other => return Err(format!("expected ExonerateWorker, got {other:?}")),
+            };
+            Ok(BsgsCaseACourtOutcome {
+                slice_offset: self.query.row_offset,
+                row_t: dr,
+                t_abs,
+                col_j,
+                h_mat_root,
+                ksk_root,
+                picked_chunk: c_star,
+                s_local: None,
+                s_global: None,
+                s_ksk: None,
+                negated: None,
+                resolve_args_bytes: measured_bytes,
+                extra_merkle_path_bytes: measured_bytes.saturating_sub(expected_unshifted_bytes),
+                verdict,
+                fault_kind: FaultKind::None,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5641,6 +6220,98 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(out_h.court_outcome.verdict, Verdict::ExonerateWorker);
+        }
+    }
+
+    #[test]
+    fn bsgs_single_root_case_a_dispute58_zero_extra_path_bytes_slash_and_exonerate() {
+        use dark_pouw::stream_reinspire::{BsgsSubringConfig, BsgsSubringServerLayer, BsgsSubringSession};
+        use dark_pouw::xof::SeedSource;
+
+        let dim_k = 128usize;
+        let dim_n = 128usize;
+        let cfg = BsgsSubringConfig::insecure_test(256, 32, 8, 4).unwrap(); // T = 8 time-slots, 8x4 BSGS
+        let crs = [0x5Au8; 32];
+        let mut ptq1_tiles = vec![0x55u8; dim_n * 29];
+        ptq1_tiles[dim_n * 28..].fill(1u8);
+        let ptq_worker = crate::inference::Ptq1MatrixWorker::new_with_k(4, dim_k as u32, dim_n as u32)
+            .unwrap()
+            .with_weight_tiles(ptq1_tiles.clone())
+            .unwrap();
+        let iw = ptq_worker.to_int_weight("bsgs-dispute").unwrap();
+        let (srv, _mask) = BsgsSubringServerLayer::setup(&cfg, &crs, 7, &iw).unwrap();
+        let model = BsgsModelCommitments::from_ptq1_and_server_layer(&ptq1_tiles, &srv).unwrap();
+
+        let session = BsgsSubringSession::new(&cfg, &crs, &SeedSource::OsEntropy).unwrap();
+        let prestaged = srv.prestage_ksk(session.ksk()).unwrap();
+
+        // Slice at non-zero row_offset = 4 covering 4 MTP rows (t_abs in 4..8, hitting both
+        // non-wrapping and negacyclic wrap-around chunks under ONE single h_mat_root!).
+        let active_rows = 4usize;
+        let row_offset = 4usize;
+        let x: Vec<i8> = (0..active_rows * dim_k)
+            .map(|i| (((i * 19 + 3) % 7) as i8) - 3)
+            .collect();
+        let (query, _pending) = session
+            .query_slice(&srv.public, &x, row_offset, active_rows)
+            .unwrap();
+        let (honest_resp, honest_y) = srv
+            .respond_slice_with_scan(&iw, &query, &prestaged)
+            .unwrap();
+
+        let chal_honest =
+            BsgsStreamDisputeChallenger::new(&model, &query, session.ksk(), &honest_resp).unwrap();
+        assert_eq!(chal_honest.locate_bad_cell(), None);
+
+        // 1. Honest worker exoneration across non-zero t_abs = 6 (row_offset=4, dr=2) using single H'_0 root.
+        let out_honest = chal_honest
+            .drive_case_a_single_root_dispute58(
+                [0xA1u8; 32],
+                [0xB1u8; 32],
+                [0xC1u8; 32],
+                &honest_y,
+                2_000,
+                WorkerCourtStrategy::BestDefense { lie_step: 0 },
+                Some((2, 13)),
+            )
+            .unwrap();
+        assert_eq!(out_honest.verdict, Verdict::ExonerateWorker);
+        assert_eq!(out_honest.h_mat_root, model.h_mat_root());
+        assert_eq!(out_honest.t_abs, 6);
+        assert_eq!(out_honest.extra_merkle_path_bytes, 0);
+
+        // 2. Case A tamper on t_abs = 5 (dr = 1) at a NON-wrapping step (q_blk = 0 -> 0 + 10 < 16, negated = false)
+        //    and at a WRAPPING step (q_blk = 10 -> 10 + 10 >= 16, negated = true)!
+        let mut resp_bad = honest_resp.clone();
+        let bad_dr = 1usize;
+        let bad_col = 19usize;
+        let bad_cell = bad_dr * dim_n + bad_col;
+        resp_bad.b_star[bad_cell] = addq58(resp_bad.b_star[bad_cell], 1);
+        let chal_bad =
+            BsgsStreamDisputeChallenger::new(&model, &query, session.ksk(), &resp_bad).unwrap();
+        assert_eq!(chal_bad.locate_bad_cell(), Some((bad_dr, bad_col)));
+
+        for (lie_step, expect_negated) in [(0usize, false), (10usize, true)] {
+            let out = chal_bad
+                .drive_case_a_single_root_dispute58(
+                    [0xA2u8; 32],
+                    [0xB2u8; 32],
+                    [0xC2u8; 32],
+                    &honest_y,
+                    2_100 + lie_step as u64,
+                    WorkerCourtStrategy::BestDefense { lie_step },
+                    None,
+                )
+                .unwrap();
+            assert_eq!(out.verdict, Verdict::SlashWorker);
+            assert_eq!(out.fault_kind, FaultKind::CaseAStepFault);
+            assert_eq!(out.h_mat_root, model.h_mat_root());
+            assert_eq!(out.t_abs, row_offset + bad_dr);
+            assert_eq!(out.negated, Some(expect_negated));
+            assert_eq!(
+                out.extra_merkle_path_bytes, 0,
+                "single-root 16-chunk-shifted BSGS Case A must add 0 extra Merkle path bytes"
+            );
         }
     }
 }

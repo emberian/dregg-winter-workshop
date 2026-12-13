@@ -13,17 +13,22 @@
 //! that account.
 
 use dreggference_wire::anon_pool::{
-    OpenAnonPoolTabArgs, PoolOpenClaim, ZK_MAX_CHUNK, ZK_OP_CLOSE_STAGE, ZK_OP_FREEZE_STAGE,
-    ZK_OP_FREEZE_VK, ZK_OP_INIT_STAGE, ZK_OP_INIT_VK, ZK_OP_VERIFY_CRANK, ZK_OP_WRITE_STAGE,
-    ZK_OP_WRITE_VK, ZK_PHASE_FROZEN, ZK_PHASE_VERIFIED, ZK_RECEIPT_TIER, ZK_STAGE_PAYLOAD_OFF,
-    ZK_STAGE_PHASE_OFF, ZK_STAGE_SEED, ZK_VK_PHASE_OFF, ZK_VK_SEED,
+    OpenAnonPoolTabArgs, PoolOpenClaim, ZK_MAX_CHUNK, ZK_MAX_CHUNK_LEGACY, ZK_MAX_CHUNK_V1,
+    ZK_OP_CLOSE_STAGE, ZK_OP_FREEZE_STAGE, ZK_OP_FREEZE_VK, ZK_OP_INIT_STAGE, ZK_OP_INIT_VK,
+    ZK_OP_VERIFY_CRANK, ZK_OP_WRITE_STAGE, ZK_OP_WRITE_VK, ZK_PHASE_FROZEN, ZK_PHASE_VERIFIED,
+    ZK_RECEIPT_TIER, ZK_STAGE_PAYLOAD_OFF, ZK_STAGE_PHASE_OFF, ZK_STAGE_SEED, ZK_VK_PHASE_OFF,
+    ZK_VK_SEED,
 };
 use dreggference_wire::pool_spend::POOL_SPEND_STAGE_TAIL_BYTES;
 use dreggference_wire::receipt::sha256;
 use dreggference_wire::tab_escrow::{pool_payword_id, tab_chain_id, OpenPqTabArgs, PoolTabTerms};
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
+use solana_message::v1::{self as msg_v1, TransactionConfig as V1TransactionConfig};
+use solana_message::{Hash, Message as LegacyMessage, VersionedMessage};
+use solana_signer::{signers::Signers, SignerError};
 use solana_system_interface::program as system_program;
+use solana_transaction::versioned::VersionedTransaction;
 
 use crate::ed448_slash::node_id_pda;
 use crate::pq_tab::pq_tab_pda;
@@ -247,20 +252,27 @@ pub fn ix_zk_init_vk(
     )
 }
 
-fn zk_chunk_writes(
+/// Legacy / v0 Solana transaction serialized packet limit (`1,232 B`).
+pub const SOLANA_LEGACY_TX_MAX_BYTES: usize = 1_232;
+/// Solana SIMD-0385 v1 transaction serialized packet limit (`4,096 B`).
+pub const SOLANA_V1_TX_MAX_BYTES: usize = msg_v1::MAX_TRANSACTION_SIZE;
+
+fn zk_chunk_writes_with_chunk(
     verifier: &Address,
     writer: &Address,
     target: &Address,
     opcode: u8,
     bytes: &[u8],
+    max_chunk: usize,
 ) -> Vec<Instruction> {
+    let step = max_chunk.clamp(1, ZK_MAX_CHUNK);
     bytes
-        .chunks(ZK_MAX_CHUNK)
+        .chunks(step)
         .enumerate()
         .map(|(i, chunk)| {
             let mut data = Vec::with_capacity(5 + chunk.len());
             data.push(opcode);
-            data.extend_from_slice(&((i * ZK_MAX_CHUNK) as u32).to_le_bytes());
+            data.extend_from_slice(&((i * step) as u32).to_le_bytes());
             data.extend_from_slice(chunk);
             zk_ix(
                 verifier,
@@ -271,15 +283,38 @@ fn zk_chunk_writes(
         .collect()
 }
 
-/// The in-order writes of a verifying-key `payload`, one per transaction.
+/// The in-order writes of a verifying-key `payload`, one per Solana v1 (`4,096 B`) transaction
+/// (`ZK_MAX_CHUNK_V1 = 3,800 B` per chunk, `4.13x` fewer txs than legacy `920 B` MTU).
 pub fn ixs_zk_write_vk(
     verifier: &Address,
     writer: &Address,
     salt: &[u8; 32],
     payload: &[u8],
 ) -> Vec<Instruction> {
+    ixs_zk_write_vk_with_chunk(verifier, writer, salt, payload, ZK_MAX_CHUNK_V1)
+}
+
+/// The in-order writes of a verifying-key `payload` sized for legacy / v0 `1,232 B` transactions
+/// (`ZK_MAX_CHUNK_LEGACY = 920 B` per chunk).
+pub fn ixs_zk_write_vk_legacy(
+    verifier: &Address,
+    writer: &Address,
+    salt: &[u8; 32],
+    payload: &[u8],
+) -> Vec<Instruction> {
+    ixs_zk_write_vk_with_chunk(verifier, writer, salt, payload, ZK_MAX_CHUNK_LEGACY)
+}
+
+/// The in-order writes of a verifying-key `payload` using an explicit `max_chunk` (`1..=3,800`).
+pub fn ixs_zk_write_vk_with_chunk(
+    verifier: &Address,
+    writer: &Address,
+    salt: &[u8; 32],
+    payload: &[u8],
+    max_chunk: usize,
+) -> Vec<Instruction> {
     let vk = zk_vk_pda(verifier, writer, salt);
-    zk_chunk_writes(verifier, writer, &vk, ZK_OP_WRITE_VK, payload)
+    zk_chunk_writes_with_chunk(verifier, writer, &vk, ZK_OP_WRITE_VK, payload, max_chunk)
 }
 
 /// Validate and freeze a fully written verifying key. A large key takes several calls: repeat
@@ -296,14 +331,14 @@ pub fn ix_zk_freeze_vk(verifier: &Address, writer: &Address, salt: &[u8; 32]) ->
 }
 
 /// Create the stage of one proof (`proof_len` bytes) of the single statement `statements_root`
-/// (`PoolOpenClaim::spend_statements_root`) under the frozen key `vk`. `writer` funds its rent and
-/// gets all of it back when the open (or [`ix_zk_close_stage`]) closes the stage.
-pub fn ix_zk_init_stage(
+/// under the frozen key `vk` at explicit security `tier` (`1` = `Everyday80`, `2` = `Standard128`).
+pub fn ix_zk_init_stage_with_tier(
     verifier: &Address,
     writer: &Address,
     vk: &Address,
     salt: &[u8; 32],
     statements_root: &[u8; 32],
+    tier: u8,
     proof_len: u32,
 ) -> Instruction {
     let mut data = Vec::with_capacity(72);
@@ -311,7 +346,7 @@ pub fn ix_zk_init_stage(
     data.extend_from_slice(salt);
     data.extend_from_slice(statements_root);
     data.extend_from_slice(&1u16.to_le_bytes());
-    data.push(ZK_RECEIPT_TIER);
+    data.push(tier);
     data.extend_from_slice(&proof_len.to_le_bytes());
     zk_ix(
         verifier,
@@ -325,13 +360,50 @@ pub fn ix_zk_init_stage(
     )
 }
 
+/// Create the stage of one proof (`proof_len` bytes) of the single statement `statements_root`
+/// (`PoolOpenClaim::spend_statements_root`) under the frozen key `vk`. `writer` funds its rent and
+/// gets all of it back when the open (or [`ix_zk_close_stage`]) closes the stage.
+pub fn ix_zk_init_stage(
+    verifier: &Address,
+    writer: &Address,
+    vk: &Address,
+    salt: &[u8; 32],
+    statements_root: &[u8; 32],
+    proof_len: u32,
+) -> Instruction {
+    ix_zk_init_stage_with_tier(
+        verifier,
+        writer,
+        vk,
+        salt,
+        statements_root,
+        ZK_RECEIPT_TIER,
+        proof_len,
+    )
+}
+
+/// Maximum pure-grow `OP_WRITE_STAGE` (`5 B`) instructions packed into one Solana transaction
+/// (`16 * 10,240 B = 163.84 KiB` stage growth per transaction in `< 25k CU`!).
+pub const MAX_PURE_GROW_IXS_PER_TX: usize = 16;
+
 /// Grow the stage by one resize step (`10,240` bytes) towards its full size without writing.
 /// The first proof write needs the stage to reach `ZK_STAGE_PAYLOAD_OFF + ZK_MAX_CHUNK` bytes, and
 /// the freeze needs its full size.
 pub fn ix_zk_grow_stage(verifier: &Address, writer: &Address, stage: &Address) -> Instruction {
+    ix_zk_grow_stage_tagged(verifier, writer, stage, u32::MAX)
+}
+
+/// Tagged pure-grow `OP_WRITE_STAGE` (`5 B` instruction data) so up to
+/// [`MAX_PURE_GROW_IXS_PER_TX`] resize steps can be packed into a single transaction.
+pub fn ix_zk_grow_stage_tagged(
+    verifier: &Address,
+    writer: &Address,
+    stage: &Address,
+    tag: u32,
+) -> Instruction {
     let mut data = Vec::with_capacity(5);
     data.push(ZK_OP_WRITE_STAGE);
-    data.extend_from_slice(&u32::MAX.to_le_bytes());
+    data.extend_from_slice(&tag.to_le_bytes());
     zk_ix(
         verifier,
         vec![AccountMeta::new(*writer, true), AccountMeta::new(*stage, false)],
@@ -339,15 +411,103 @@ pub fn ix_zk_grow_stage(verifier: &Address, writer: &Address, stage: &Address) -
     )
 }
 
-/// The in-order writes of `proof` into `stage`, one per transaction. Each also grows the stage
-/// by one resize step.
+/// Pack `grow_steps` pure-grow `OP_WRITE_STAGE` instructions into transactions of up to
+/// [`MAX_PURE_GROW_IXS_PER_TX`] (`16`) instructions each (`16x` fewer grow transactions!).
+pub fn ixs_zk_grow_stage_packed(
+    verifier: &Address,
+    writer: &Address,
+    stage: &Address,
+    grow_steps: usize,
+) -> Vec<Vec<Instruction>> {
+    let mut txs = Vec::with_capacity(grow_steps.div_ceil(MAX_PURE_GROW_IXS_PER_TX));
+    let mut idx = 0u32;
+    while (idx as usize) < grow_steps {
+        let end = ((idx as usize) + MAX_PURE_GROW_IXS_PER_TX).min(grow_steps) as u32;
+        let mut batch = Vec::with_capacity((end - idx) as usize);
+        for t in idx..end {
+            batch.push(ix_zk_grow_stage_tagged(verifier, writer, stage, u32::MAX - t));
+        }
+        txs.push(batch);
+        idx = end;
+    }
+    txs
+}
+
+/// The in-order writes of `proof` into `stage`, one per Solana v1 (`4,096 B`) transaction
+/// (`ZK_MAX_CHUNK_V1 = 3,800 B` per chunk, `4.13x` fewer txs than legacy `920 B` MTU).
+/// Each write also grows the stage by one `10,240 B` resize step.
 pub fn ixs_zk_write_stage(
     verifier: &Address,
     writer: &Address,
     stage: &Address,
     proof: &[u8],
 ) -> Vec<Instruction> {
-    zk_chunk_writes(verifier, writer, stage, ZK_OP_WRITE_STAGE, proof)
+    ixs_zk_write_stage_with_chunk(verifier, writer, stage, proof, ZK_MAX_CHUNK_V1)
+}
+
+/// The in-order writes of `proof` into `stage` sized for legacy / v0 `1,232 B` transactions
+/// (`ZK_MAX_CHUNK_LEGACY = 920 B` per chunk).
+pub fn ixs_zk_write_stage_legacy(
+    verifier: &Address,
+    writer: &Address,
+    stage: &Address,
+    proof: &[u8],
+) -> Vec<Instruction> {
+    ixs_zk_write_stage_with_chunk(verifier, writer, stage, proof, ZK_MAX_CHUNK_LEGACY)
+}
+
+/// The in-order writes of `proof` into `stage` using an explicit `max_chunk` (`1..=3,800`).
+pub fn ixs_zk_write_stage_with_chunk(
+    verifier: &Address,
+    writer: &Address,
+    stage: &Address,
+    proof: &[u8],
+    max_chunk: usize,
+) -> Vec<Instruction> {
+    zk_chunk_writes_with_chunk(verifier, writer, stage, ZK_OP_WRITE_STAGE, proof, max_chunk)
+}
+
+/// Compile and sign a Solana SIMD-0385 v1 (`4,096 B`) [`VersionedTransaction`] with optional
+/// inline compute-unit limit (`V1TransactionConfig`), eliminating separate ComputeBudget overhead.
+pub fn build_zk_tx_v1<T: Signers + ?Sized>(
+    ixs: &[Instruction],
+    payer: &Address,
+    signers: &T,
+    recent_blockhash: Hash,
+    compute_unit_limit: Option<u32>,
+) -> Result<VersionedTransaction, SignerError> {
+    // In SIMD-0385 `v1::TransactionConfig`, omitted fields default to 0, so always set both
+    // compute unit limit (default 200k) and loaded accounts data size limit (64 MiB default).
+    let cfg = V1TransactionConfig::empty()
+        .with_compute_unit_limit(compute_unit_limit.unwrap_or(200_000))
+        .with_loaded_accounts_data_size_limit(64 * 1024 * 1024);
+    let msg = msg_v1::Message::try_compile_with_config(payer, ixs, recent_blockhash, cfg)
+        .map_err(|_| SignerError::InvalidInput("v1 message compilation failed".to_string()))?;
+    VersionedTransaction::try_new(VersionedMessage::V1(msg), signers)
+}
+
+/// Compile and sign a [`VersionedTransaction`], choosing legacy (`<= 1,232 B`) when the payload
+/// fits inside the legacy MTU (and no inline v1 config is needed) and automatically upgrading to
+/// Solana SIMD-0385 v1 (`<= 4,096 B`) for larger payloads (e.g., `3,800 B` `OP_WRITE_STAGE` /
+/// `OP_WRITE_VK` chunks).
+pub fn build_zk_tx_auto<T: Signers + ?Sized>(
+    ixs: &[Instruction],
+    payer: &Address,
+    signers: &T,
+    recent_blockhash: Hash,
+    compute_unit_limit: Option<u32>,
+) -> Result<VersionedTransaction, SignerError> {
+    let raw_data_bytes: usize = ixs.iter().map(|ix| ix.data.len()).sum();
+    if raw_data_bytes <= ZK_MAX_CHUNK_LEGACY && compute_unit_limit.is_none() {
+        let legacy = LegacyMessage::new_with_blockhash(ixs, Some(payer), &recent_blockhash);
+        // Quick conservative serialized bound check (`1 + 64 * sigs + message.serialize().len()`).
+        let msg_v = VersionedMessage::Legacy(legacy);
+        let est_packet = 1 + (msg_v.header().num_required_signatures as usize) * 64 + msg_v.serialize().len();
+        if est_packet <= SOLANA_LEGACY_TX_MAX_BYTES {
+            return VersionedTransaction::try_new(msg_v, signers);
+        }
+    }
+    build_zk_tx_v1(ixs, payer, signers, recent_blockhash, compute_unit_limit)
 }
 
 /// Freeze a fully written, full-size stage for verification.
@@ -388,6 +548,37 @@ pub fn ix_zk_verify_crank(
         vec![AccountMeta::new_readonly(*vk, false), AccountMeta::new(*stage, false)],
         data,
     )
+}
+
+/// Choose a compute-budget-packed `(max_steps, row_chunk)` `OP_VERIFY_CRANK` instruction from the
+/// live `StageBuffer` account bytes (`stage[136]` = tier, `stage[138]` = crank step) so every
+/// crank transaction uses the `1,400,000 CU` ceiling cleanly without overflowing!
+pub fn ix_zk_verify_crank_auto(
+    verifier: &Address,
+    vk: &Address,
+    stage: &Address,
+    stage_data: &[u8],
+) -> Instruction {
+    let tier = stage_data.get(136).copied().unwrap_or(ZK_RECEIPT_TIER);
+    let phase = stage_data.get(ZK_STAGE_PHASE_OFF).copied().unwrap_or(ZK_PHASE_FROZEN);
+    let step = if phase == ZK_PHASE_FROZEN {
+        0u8 // STEP_OUTER
+    } else {
+        stage_data.get(138).copied().unwrap_or(0)
+    };
+    let (max_steps, row_chunk): (u8, Option<u16>) = if tier == ZK_RECEIPT_TIER {
+        // Everyday80 (`Ext3`, 32 B Keccak): pack proven-safe pairs under 1.3M CU even on large
+        // scratch-tail circuits (`OuterEq`/`InnerEq` ~1.12M CU, `WeightFold` ~1.09M CU).
+        match step {
+            5 => (2, None), // InnerFinal (~97k) + RingSwitch (~517k) = ~614k CU
+            9 => (2, None), // Tree0Leaves (~816k) + Tree0Merkle (~477k) = ~1.29M CU
+            _ => (1, None),
+        }
+    } else {
+        // Standard128 (`Ext5`, 48 B double-Keccak): each chunk is already tuned near 1.0–1.25M CU.
+        (1, None)
+    };
+    ix_zk_verify_crank(verifier, vk, stage, max_steps, row_chunk)
 }
 
 /// Abandon a stage in any phase, returning all of its rent to `writer`.

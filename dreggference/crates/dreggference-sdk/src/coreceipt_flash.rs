@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Client & Solver SDK for `DRGPOOL5` multi-asset shielded notes, rolling partial-fill atomic
 //! flash-settled `CoReceipt`s (`FLASH_BEGIN_CORECEIPT_FILL` / `FLASH_SETTLE_CORECEIPT_FILL`),
-//! instant private owner cancel / post-expiry reclaim (`CANCEL_OR_RECLAIM_CORECEIPT`), and
-//! `PQMMRA02` multi-ZKP `DRGLINK/BUS/v1` bus-port linking.
+//! instant private owner cancel / post-expiry reclaim (`CANCEL_OR_RECLAIM_CORECEIPT`),
+//! `PQMMRA02` multi-ZKP `DRGLINK/BUS/v1` bus-port linking, and gasless `Pool5JoinSplit`
+//! relayer execution (`EXECUTE_POOL5_JOINSPLIT`).
 
 use dreggference_wire::anon_pool::SEED_POOL_NULLIFIER;
 use dreggference_wire::coreceipt_flash::{
     CancelOrReclaimCoReceiptArgs, DepositPool5NoteArgs, FlashBeginCoReceiptFillArgs,
-    FlashSettleCoReceiptFillArgs, InitPool5Args, LinkedMmrLinkArgs, SpendPool5PrivateArgs,
-    MAX_MMR_SIBLINGS, SEED_CORECEIPT_FLASH,
+    FlashSettleCoReceiptFillArgs, InitPool5Args, LinkedMmrLinkArgs,
+    SettleOrRefundPool5PayWordArgs, SpendPool5PrivateArgs, MAX_MMR_SIBLINGS, SEED_CORECEIPT_FLASH,
 };
 use dreggference_wire::pool5::{SEED_POOL5, SEED_POOL5_TOKEN_VAULT, SEED_POOL5_VAULT};
+use dreggference_wire::pool5_joinsplit::ExecutePool5JoinSplitArgs;
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -284,7 +286,7 @@ pub fn ix_cancel_or_reclaim_coreceipt(
     spl: Option<(&Address, &Address)>, // (recipient_tok, token_prog)
 ) -> Instruction {
     let (pool5, _) = pool5_pda(program_id, pool_id);
-    let (vault, _) = pool5_asset_vault_pda(program_id, pool_id, &args.public_mint);
+    let (vault, _) = pool5_asset_vault_pda(program_id, pool_id, &args.terms.sell_mint);
     let (nf_pda, _) = pool5_nullifier_pda(program_id, pool_id, &args.nullifier);
     let mut accounts = vec![
         AccountMeta::new(*fee_payer, true),
@@ -297,14 +299,108 @@ pub fn ix_cancel_or_reclaim_coreceipt(
         AccountMeta::new_readonly(system_program::ID, false),
     ];
     if let Some((recipient_tok, token_prog)) = spl {
-        let (vault_tok, _) = pool5_token_vault_pda(program_id, pool_id, &args.public_mint);
+        let (vault_tok, _) = pool5_token_vault_pda(program_id, pool_id, &args.terms.sell_mint);
         accounts.push(AccountMeta::new_readonly(
-            Address::new_from_array(args.public_mint),
+            Address::new_from_array(args.terms.sell_mint),
             false,
         ));
         accounts.push(AccountMeta::new(vault_tok, false));
         accounts.push(AccountMeta::new(*recipient_tok, false));
         accounts.push(AccountMeta::new_readonly(*token_prog, false));
+    }
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data: args.encode_bytes().to_vec(),
+    }
+}
+
+/// Build `SETTLE_OR_REFUND_POOL5_PAYWORD` (opcode `102`) for payee tick settlement (`settle_mode = 0`)
+/// or post-expiry payer refund (`settle_mode = 1`, `now_slot >= expiry_slot`), binding
+/// `(recipient, recipient_tok, memo_hash)` deterministically on-chain.
+#[allow(clippy::too_many_arguments)]
+pub fn ix_settle_or_refund_pool5_payword(
+    program_id: &Address,
+    fee_payer: &Address,
+    zk_verifier_program: &Address,
+    zk_stage: &Address,
+    pool_id: &[u8; 32],
+    recipient: &Address,
+    args: &SettleOrRefundPool5PayWordArgs,
+    recipient_tok: Option<&Address>,
+) -> Instruction {
+    let (pool5, _) = pool5_pda(program_id, pool_id);
+    let (nf_pda, _) = pool5_nullifier_pda(program_id, pool_id, &args.nullifier);
+    let mut accounts = vec![
+        AccountMeta::new(*fee_payer, true),
+        AccountMeta::new(*zk_stage, false),
+        AccountMeta::new(pool5, false),
+        AccountMeta::new(nf_pda, false),
+        AccountMeta::new(*recipient, false),
+        AccountMeta::new_readonly(*zk_verifier_program, false),
+        AccountMeta::new_readonly(system_program::ID, false),
+    ];
+    if let Some(tok) = recipient_tok {
+        accounts.push(AccountMeta::new_readonly(*tok, false));
+    }
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data: args.encode_bytes().to_vec(),
+    }
+}
+
+/// SPL token accounts of an `EXECUTE_POOL5_JOINSPLIT` public flow.
+#[derive(Clone, Copy, Debug)]
+pub struct JoinSplitSplAccounts<'a> {
+    /// Token account owned by the proof-bound recipient.
+    pub recipient_tok: &'a Address,
+    /// Token account owned by the relayer (receives `relayer_fee`).
+    pub relayer_tok: &'a Address,
+    pub token_program: &'a Address,
+}
+
+/// Build `EXECUTE_POOL5_JOINSPLIT` (opcode `103`): gasless `2-in / 2-out` `Pool5JoinSplit`.
+///
+/// `relayer` signs, pays gas and nullifier rent, and earns the in-circuit `relayer_fee`; the proof
+/// binds `relayer` and `recipient`, so neither can be substituted. Pass `spl` when the public flow
+/// (`public_withdraw_amount + relayer_fee > 0`) is in an SPL / Token-2022 asset.
+#[allow(clippy::too_many_arguments)]
+pub fn ix_execute_pool5_joinsplit(
+    program_id: &Address,
+    relayer: &Address,
+    zk_verifier_program: &Address,
+    zk_stage: &Address,
+    pool_id: &[u8; 32],
+    recipient: &Address,
+    args: &ExecutePool5JoinSplitArgs,
+    spl: Option<JoinSplitSplAccounts<'_>>,
+) -> Instruction {
+    let (pool5, _) = pool5_pda(program_id, pool_id);
+    let (vault, _) = pool5_asset_vault_pda(program_id, pool_id, &args.pub_asset);
+    let (nf0, _) = pool5_nullifier_pda(program_id, pool_id, &args.nf0);
+    let (nf1, _) = pool5_nullifier_pda(program_id, pool_id, &args.nf1);
+    let mut accounts = vec![
+        AccountMeta::new(*relayer, true),
+        AccountMeta::new(*zk_stage, false),
+        AccountMeta::new(pool5, false),
+        AccountMeta::new(vault, false),
+        AccountMeta::new(nf0, false),
+        AccountMeta::new(nf1, false),
+        AccountMeta::new(*recipient, false),
+        AccountMeta::new_readonly(*zk_verifier_program, false),
+        AccountMeta::new_readonly(system_program::ID, false),
+    ];
+    if let Some(s) = spl {
+        let (vault_tok, _) = pool5_token_vault_pda(program_id, pool_id, &args.pub_asset);
+        accounts.push(AccountMeta::new_readonly(
+            Address::new_from_array(args.pub_asset),
+            false,
+        ));
+        accounts.push(AccountMeta::new(vault_tok, false));
+        accounts.push(AccountMeta::new(*s.recipient_tok, false));
+        accounts.push(AccountMeta::new(*s.relayer_tok, false));
+        accounts.push(AccountMeta::new_readonly(*s.token_program, false));
     }
     Instruction {
         program_id: *program_id,
@@ -377,7 +473,8 @@ mod tests {
     use super::*;
     use dreggference_wire::anon_pool::ZK_RECEIPT_TIER;
     use dreggference_wire::coreceipt_flash::{
-        coreceipt_fill_bus_port, ShieldedCoReceiptTerms,
+        bus_port_commitment, coreceipt_fill_bus_words_80b, ShieldedCoReceiptTerms,
+        SCHEMA_CORECEIPT_FILL_V1,
     };
 
     #[test]
@@ -408,16 +505,20 @@ mod tests {
             linked_context_digest: [0xA3; 32],
             nonce: [0xA4; 32],
         };
-        let c_bus =
-            coreceipt_fill_bus_port(&NATIVE_SOL_MINT, &buy_mint, 500_000, 1_000_000, 100, &[0xBB; 32])
-                .unwrap();
+        let fill_secret = [0xD1; 32];
+        let bus_payload = coreceipt_fill_bus_words_80b(&NATIVE_SOL_MINT, &buy_mint, 500_000, 1_000_000);
+        let c_bus = bus_port_commitment(SCHEMA_CORECEIPT_FILL_V1, &bus_payload, &[0xBB; 32]).unwrap();
+        let buy_proceeds_cm = terms.buy_proceeds_note(1_005_000, &fill_secret, &[0xC2; 32]).commitment();
+        let remainder_cm = terms.remainder_note(&fill_secret, 500_000, &[0xC2; 32]).commitment();
         let begin_args = FlashBeginCoReceiptFillArgs {
             pool_root: [0xC1; 32],
             nullifier: [0xC2; 32],
             terms,
             rem_sell_before: 1_000_000,
             sold_amount: 500_000,
-            proceeds_salt: [0xC3; 24],
+            buy_delivered: 1_005_000,
+            buy_proceeds_cm,
+            remainder_cm,
             bus_port_commit: c_bus,
             sell_decimals: 0,
             mmr_link: Some(LinkedMmrLinkArgs {
@@ -454,5 +555,117 @@ mod tests {
             raw_ix_bytes < 700,
             "flash begin+settle ix data ({raw_ix_bytes} B) leaves > 3.3 KiB of a 4,096 B v1 tx for DEX swap CPIs!"
         );
+        let v1_msg = solana_message::v1::Message::try_compile_with_config(
+            &solver,
+            &ixs,
+            solana_message::Hash::default(),
+            solana_message::v1::TransactionConfig::empty()
+                .with_compute_unit_limit(1_400_000)
+                .with_loaded_accounts_data_size_limit(64 * 1024 * 1024),
+        )
+        .expect("flash fill bundle compiles as Solana SIMD-0385 v1 message");
+        let serialized_tx_bytes = 64 + solana_message::VersionedMessage::V1(v1_msg).serialize().len();
+        assert!(
+            serialized_tx_bytes <= solana_message::v1::MAX_TRANSACTION_SIZE,
+            "serialized v1 tx ({serialized_tx_bytes} B) exceeds 4,096 B v1 ceiling"
+        );
+        assert!(
+            solana_message::v1::MAX_TRANSACTION_SIZE - serialized_tx_bytes >= 2_800,
+            "expected >= 2.8 KiB headroom for DEX swap CPIs, got {} B",
+            solana_message::v1::MAX_TRANSACTION_SIZE - serialized_tx_bytes
+        );
+    }
+
+    #[test]
+    fn settle_or_refund_pool5_payword_ix_roundtrip_and_binding() {
+        use dreggference_wire::coreceipt_flash::{accounts as acc, OP_SETTLE_OR_REFUND_POOL5_PAYWORD};
+        use dreggference_wire::pool5_payword::{
+            pool5_payword_binding, PAYWORD_SETTLE_MODE_REFUND, PAYWORD_SETTLE_MODE_TICKS,
+        };
+
+        let prog = Address::new_from_array([0x11; 32]);
+        let relayer = Address::new_from_array([0x22; 32]);
+        let verifier = Address::new_from_array([0x33; 32]);
+        let stage = Address::new_from_array([0x44; 32]);
+        let recipient = Address::new_from_array([0x55; 32]);
+        let recipient_tok = Address::new_from_array([0x66; 32]);
+        let pool_id = [0x77; 32];
+        let scope = [0x88; 32];
+
+        let args = SettleOrRefundPool5PayWordArgs {
+            pool_root: [0xA1; 32],
+            nullifier: [0xA2; 32],
+            payee_proceeds_cm: [0xA3; 32],
+            payer_refund_cm: [0xA4; 32],
+            expiry_slot: 1_000,
+            settle_mode: PAYWORD_SETTLE_MODE_TICKS,
+            memo_hash: [0xA5; 32],
+        };
+        let ix_sol = ix_settle_or_refund_pool5_payword(
+            &prog,
+            &relayer,
+            &verifier,
+            &stage,
+            &pool_id,
+            &recipient,
+            &args,
+            None,
+        );
+        assert_eq!(ix_sol.data[0], OP_SETTLE_OR_REFUND_POOL5_PAYWORD);
+        assert_eq!(ix_sol.accounts.len(), acc::PAYWORD_SOL_LEN);
+        assert_eq!(
+            SettleOrRefundPool5PayWordArgs::decode(&ix_sol.data[1..]).unwrap(),
+            args
+        );
+
+        let ix_spl = ix_settle_or_refund_pool5_payword(
+            &prog,
+            &relayer,
+            &verifier,
+            &stage,
+            &pool_id,
+            &recipient,
+            &args,
+            Some(&recipient_tok),
+        );
+        assert_eq!(ix_spl.accounts.len(), acc::PAYWORD_SPL_LEN);
+        assert_eq!(ix_spl.accounts[acc::PAYWORD_RECIPIENT_TOK].pubkey, recipient_tok);
+
+        // Recipient / token-account substitution changes deterministic binding & statements_root:
+        let b_honest = pool5_payword_binding(
+            prog.as_array(),
+            &pool_id,
+            &scope,
+            args.expiry_slot,
+            args.settle_mode,
+            recipient.as_array(),
+            recipient_tok.as_array(),
+            &args.memo_hash,
+        );
+        let b_hijack = pool5_payword_binding(
+            prog.as_array(),
+            &pool_id,
+            &scope,
+            args.expiry_slot,
+            args.settle_mode,
+            relayer.as_array(),
+            recipient_tok.as_array(),
+            &args.memo_hash,
+        );
+        assert_ne!(b_honest, b_hijack);
+        assert_ne!(
+            args.to_public(scope, b_honest).statements_root(),
+            args.to_public(scope, b_hijack).statements_root()
+        );
+
+        // Refund slot gate enforced before expiry:
+        let refund_args = SettleOrRefundPool5PayWordArgs {
+            payee_proceeds_cm: [0u8; 32],
+            settle_mode: PAYWORD_SETTLE_MODE_REFUND,
+            ..args
+        };
+        let refund_pub = refund_args.to_public(scope, b_honest);
+        assert!(refund_pub.check_onchain_invariants(999).is_err());
+        assert!(refund_pub.check_onchain_invariants(1_000).is_ok());
     }
 }

@@ -341,6 +341,9 @@ impl dsig_lattice_pcs::prover::LinearForm for BridgeClaim {
 
     fn weights(&self) -> Vec<Ext5> { self.weights() }
     fn weight_at(&self, z: &[Ext5]) -> Ext5 { self.weight_at(z) }
+    fn factored_weights(&self) -> Option<(Vec<Ext5>, Vec<Ext5>)> {
+        Some((alpha_combined_table(&self.r_u, &self.eta), self.slice_weights()))
+    }
 }
 
 impl BridgeClaim {

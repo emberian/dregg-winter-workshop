@@ -62,6 +62,7 @@ impl ZkTlsOracleCaveat {
         let profile: u8 = match self.profile {
             BinZkProfile::Everyday80 => 0,
             BinZkProfile::Standard128 => 1,
+            BinZkProfile::Qrom148 => 2,
         };
         let request_flag = [u8::from(self.expected_request_commitment.is_some())];
         let request = self.expected_request_commitment.unwrap_or([0u8; 32]);
@@ -249,6 +250,7 @@ impl ZkTlsSessionOracleCaveat {
         let profile: u8 = match self.profile {
             BinZkProfile::Everyday80 => 0,
             BinZkProfile::Standard128 => 1,
+            BinZkProfile::Qrom148 => 2,
         };
         let mut request = [0u8; 33];
         if let Some(commitment) = self.expected_request_commitment {
@@ -433,6 +435,7 @@ impl PqTlsnOracleCaveat {
         let profile: u8 = match self.profile {
             BinZkProfile::Everyday80 => 0,
             BinZkProfile::Standard128 => 1,
+            BinZkProfile::Qrom148 => 2,
         };
         let mut request = [0u8; 33];
         if let Some(commitment) = self.expected_request_commitment {

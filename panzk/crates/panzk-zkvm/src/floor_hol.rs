@@ -1,5 +1,6 @@
 //! The bushel upgrade gate of `PanZk.ZkLean.UpgradeFloor`, stated in HOL with no axioms, and its
-//! primitive-rule derivation, for the zkHOL circuit ([`crate::zkhol_circuit`]).
+//! primitive-rule derivation, proved through the universal rule-hiding `ZkHolSemVm` verifier
+//! ([`crate::zolean`], `zkhol_semvm.sembook`) under `ZkPcsMode::Uniform`.
 //!
 //! **What HOL without axioms can state.** Its theorems are equations true under every
 //! interpretation of the constants. There is no `∃` (it is defined from `ε`), no `∨`, no
@@ -21,28 +22,79 @@
 //! **Against `zkLean`.** Three things of the Lean statement have no counterpart here: the new
 //! step is part of the public equation (no `∃` to hide it behind); the batch spend needs
 //! induction on `k`, so its case is not in the table; and the refusal disjunct cannot be
-//! stated, so every case must equal the floor's result. The public shape of a zkHOL circuit
-//! also carries the rule of every step.
+//! stated, so every case must equal the floor's result. Unlike legacy per-shape circuit unrolling,
+//! the universal `zkhol_semvm.sembook` hides the derivation's rule sequence and step tape in zero
+//! knowledge behind the 48-byte `HolTheory` root and 48-byte semantic sequent digest.
 //!
 //! The regression of the Lean model (an expired tab still spends) has different normal forms,
 //! and [`upgrade_gate_dag`] refuses to build a derivation for it.
 
 use crate::zkhol::{Builder, Dag, View};
-use crate::zkhol_circuit::{ZkHolCircuit, ZkHolError, shape_for};
+use crate::zolean::{
+    HolTheory, ZoleanCert, ZoleanDomain, ZoleanEntryMode, ZoleanError, ZoleanProof,
+    hol_sequent_hash48, zkhol_semvm_program,
+};
+use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
 use std::collections::HashMap;
 
-/// `ZHSH` v1 bytes of the shape of [`upgrade_gate_dag`]`(GateStep::New)`, exporting its last step.
-pub const UPGRADE_SHAPE: &[u8] = include_bytes!("../artifacts/zkhol_upgrade.zhsh");
-/// `SLBC` v1 bytes Lean emits for [`UPGRADE_SHAPE`] (`panzk/lean/ZkHolSlabEmit.lean`).
-pub const UPGRADE_SLBC: &[u8] = include_bytes!("../artifacts/zkhol_upgrade.slbc");
-pub const UPGRADE_SHAPE_SHA256: &str = "0b44a6ace00d995bf4a0eaea47330b2818f8b98fa6956d92fcfed2a426081c7f";
-pub const UPGRADE_SLBC_SHA256: &str = "a4f497a42f721ebcddbfd64ef4deaa6d52c267a4d68912a84a0813c0c903f044";
+/// Universal rule-hiding `zkhol_semvm.sembook` statement for a HOL upgrade gate: the 48-byte
+/// `HolTheory` root (name/string tables + axioms) and the 48-byte semantic sequent digest.
+#[derive(Clone, Debug)]
+pub struct HolGateStatement {
+    pub theory: HolTheory,
+    pub goal_hash: BinDigest,
+}
 
-/// The zkHOL circuit of the gate, checked against its pins and against the derivation's shape.
-pub fn upgrade_gate_circuit() -> Result<ZkHolCircuit, ZkHolError> {
-    let (d, target) = upgrade_gate_dag(GateStep::New).map_err(ZkHolError::Check)?;
-    let (shape, _) = shape_for(&d, target);
-    ZkHolCircuit::pinned(shape, UPGRADE_SHAPE, UPGRADE_SLBC, UPGRADE_SHAPE_SHA256, UPGRADE_SLBC_SHA256)
+impl HolGateStatement {
+    /// Extract the universal statement `(theory_root, goal_hash)` for exporting step `target` of `d`.
+    pub fn from_dag(d: &Dag, target: u32) -> Result<Self, ZoleanError> {
+        let step = d
+            .steps
+            .get(target as usize)
+            .ok_or_else(|| ZoleanError::InvalidWitness("HOL target step out of bounds".into()))?;
+        let theory = HolTheory::from_dag(d);
+        let goal_hash = hol_sequent_hash48(&d.w.ar, step.hyps, step.concl);
+        Ok(Self { theory, goal_hash })
+    }
+
+    /// Prove that step `target` of `d` derives this statement in rule-hiding zero knowledge on
+    /// `zkhol_semvm.sembook` (`ZkPcsMode::Uniform`).
+    pub fn prove(
+        &self,
+        d: &Dag,
+        target: u32,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<ZoleanCert, ZoleanError> {
+        let got = Self::from_dag(d, target)?;
+        if got.theory.theory_root != self.theory.theory_root || got.goal_hash != self.goal_hash {
+            return Err(ZoleanError::InvalidWitness(
+                "HOL DAG does not derive this gate's statement".into(),
+            ));
+        }
+        ZoleanCert::prove_zkhol_zk_padded(d, &self.theory, target as usize, profile, seed)
+    }
+
+    /// Verify a hiding zero-knowledge `.zolean` certificate against this gate statement and `profile`.
+    pub fn verify(&self, cert: &ZoleanCert, profile: BinZkProfile) -> Result<(), ZoleanError> {
+        if cert.domain != ZoleanDomain::ZkHol
+            || !matches!(cert.entry_mode, ZoleanEntryMode::Theorem)
+            || !matches!(cert.proof, ZoleanProof::Zk(_))
+            || cert.smooth_bucket.is_none()
+        {
+            return Err(ZoleanError::UpgradeRefused("expected padded hiding ZkHol .zolean certificate"));
+        }
+        if cert.book_digest != *zkhol_semvm_program().book_digest() {
+            return Err(ZoleanError::BookDigestMismatch);
+        }
+        cert.verify_closed(&self.theory.theory_root, &self.goal_hash, profile, BinTarget::Qrom128)
+    }
+}
+
+/// The universal `zkhol_semvm.sembook` statement of the bushel upgrade gate (`GateStep::New`).
+pub fn upgrade_gate_statement() -> Result<HolGateStatement, ZoleanError> {
+    let (d, target) = upgrade_gate_dag(GateStep::New).map_err(ZoleanError::InvalidWitness)?;
+    HolGateStatement::from_dag(&d, target)
 }
 
 /// `⊢ t = nf(t)` by β-normalization, with the primitive rules only.
@@ -275,17 +327,8 @@ pub fn upgrade_gate_dag(step: GateStep) -> Result<(Dag, u32), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zkhol::check_dag;
-
-    /// Writes the `ZHSH` bytes of the gate's shape to `$ZKHOL_SHAPE_OUT`, the input of the Lean
-    /// emitter for `zkhol_upgrade.slbc`.
-    #[test]
-    #[ignore]
-    fn floor_hol_write_shape() {
-        let (d, target) = upgrade_gate_dag(GateStep::New).unwrap();
-        let out = std::env::var("ZKHOL_SHAPE_OUT").expect("ZKHOL_SHAPE_OUT");
-        std::fs::write(out, crate::zkhol_circuit::shape_for(&d, target).0.to_bytes()).unwrap();
-    }
+    use crate::zkhol::{check_dag, sample_dag};
+    use dsig_slab::zk::ZkPcsMode;
 
     #[test]
     fn floor_hol_gate_derives_and_the_regression_does_not() {
@@ -297,5 +340,32 @@ mod tests {
         println!("floor hol: {} steps, {} arena rows, {} memo rows", d.steps.len(), d.w.ar.len(), d.w.memo.len());
         assert!(upgrade_gate_dag(GateStep::Regression).is_err());
         assert!(upgrade_gate_dag(GateStep::Dead).is_err());
+    }
+
+    #[test]
+    fn floor_hol_gate_proves_and_verifies_on_universal_zkhol_semvm() {
+        let (d, target) = upgrade_gate_dag(GateStep::New).unwrap();
+        let gate = upgrade_gate_statement().expect("universal HOL upgrade gate statement");
+        let cert = gate
+            .prove(&d, target, BinZkProfile::Standard128, [0x42; 32])
+            .expect("prove HOL upgrade gate on zkhol_semvm.sembook");
+        let ZoleanProof::Zk(ref pf) = cert.proof else { panic!("expected hiding Zk proof") };
+        assert_eq!(pf.opening.mode(), ZkPcsMode::Uniform);
+        let wire = cert.to_bytes();
+        println!("floor hol universal zkhol_semvm cert (Standard128 Uniform): {} B", wire.len());
+        let dec = ZoleanCert::from_bytes(&wire).expect("decode .zolean HOL cert");
+        gate.verify(&dec, BinZkProfile::Standard128)
+            .expect("verify HOL upgrade gate .zolean cert");
+        assert!(
+            gate.verify(&dec, BinZkProfile::Everyday80).is_err(),
+            "profile mismatch must be rejected"
+        );
+
+        // A genuine proof of a different sequent (`sample_dag`) is refused by this gate.
+        let (sd, slast) = sample_dag();
+        assert!(gate.prove(&sd, slast, BinZkProfile::Standard128, [0x43; 32]).is_err());
+        let other = HolGateStatement::from_dag(&sd, slast).unwrap();
+        let other_cert = other.prove(&sd, slast, BinZkProfile::Standard128, [0x44; 32]).unwrap();
+        assert!(gate.verify(&other_cert, BinZkProfile::Standard128).is_err());
     }
 }

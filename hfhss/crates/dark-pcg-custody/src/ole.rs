@@ -356,10 +356,129 @@ fn hash_bytes(data: &[u8]) -> [u8; 32] {
     h.digest32()
 }
 
-struct BaseReceiverPending {
+pub(crate) struct BaseReceiverPending {
     delta_bits: Zeroizing<[u8; BASE_OTS]>,
     r_ntts: Vec<Zeroizing<[u64; RLWE_N]>>,
     pk0_hash: [u8; 32],
+}
+
+fn sample_short_poly_xof(xof: &mut TurboShake256) -> Zeroizing<[u64; RLWE_N]> {
+    let mut raw = Zeroizing::new(vec![0u8; RLWE_N * 4]);
+    xof.squeeze(&mut raw);
+    let mut poly = Zeroizing::new([0u64; RLWE_N]);
+    for (i, chunk) in raw.chunks_exact(4).enumerate() {
+        let lo = u16::from_le_bytes([chunk[0], chunk[1]]) as i64;
+        let hi = u16::from_le_bytes([chunk[2], chunk[3]]) as i64;
+        poly[i] = field::from_i64(lo - hi);
+    }
+    poly
+}
+
+pub(crate) fn base_ot_receiver_round1_xof(
+    xof: &mut TurboShake256,
+    crs_seed: &[u8; 32],
+    iknp_sender_id: usize,
+    iknp_receiver_id: usize,
+) -> (BaseReceiverPending, Vec<u8>) {
+    let (a_ntt, u_ntts) = expand_rlwe_crs(crs_seed, iknp_sender_id, iknp_receiver_id);
+    let mut rand_bytes = Zeroizing::new([0u8; BASE_OTS / 8]);
+    xof.squeeze(&mut *rand_bytes);
+    let mut delta_bits = Zeroizing::new([0u8; BASE_OTS]);
+    for k in 0..BASE_OTS {
+        delta_bits[k] = (rand_bytes[k / 8] >> (k % 8)) & 1;
+    }
+
+    let mut r_ntts = Vec::with_capacity(BASE_OTS);
+    let mut msg = Vec::with_capacity(BASE_OTS * RLWE_N * 8);
+    for k in 0..BASE_OTS {
+        let mut r_k = sample_short_poly_xof(xof);
+        let mut e_k = sample_short_poly_xof(xof);
+        ntt(&mut r_k);
+        ntt(&mut e_k);
+        for i in 0..RLWE_N {
+            let y_i = field::add(field::mul(a_ntt[i], r_k[i]), e_k[i]);
+            let pk0_i = if delta_bits[k] == 0 { y_i } else { field::sub(u_ntts[k][i], y_i) };
+            msg.extend_from_slice(&pk0_i.to_le_bytes());
+        }
+        r_ntts.push(r_k);
+    }
+    let pk0_hash = hash_bytes(&msg);
+    (BaseReceiverPending { delta_bits, r_ntts, pk0_hash }, msg)
+}
+
+pub(crate) fn base_ot_sender_round2_xof(
+    xof: &mut TurboShake256,
+    crs_seed: &[u8; 32],
+    iknp_sender_id: usize,
+    iknp_receiver_id: usize,
+    pk0_msg: &[u8],
+) -> io::Result<(IknpReceiver, Vec<u8>)> {
+    if pk0_msg.len() != BASE_OTS * RLWE_N * 8 {
+        return Err(invalid("invalid RLWE OT pk0 message length"));
+    }
+    let pk0_words = field::decode_fps(pk0_msg)?;
+    let pk0_hash = hash_bytes(pk0_msg);
+    let (a_ntt, u_ntts) = expand_rlwe_crs(crs_seed, iknp_sender_id, iknp_receiver_id);
+
+    let mut seeds = Zeroizing::new([[[0u8; 32]; 2]; BASE_OTS]);
+    let mut ct_msg = Vec::with_capacity(BASE_OTS * 2 * (RLWE_N + OT_SEED_BITS) * 8);
+    let half_q = P61 / 2;
+
+    for k in 0..BASE_OTS {
+        let pk0_ntt = &pk0_words[k * RLWE_N..(k + 1) * RLWE_N];
+        let mut pk1_ntt = [0u64; RLWE_N];
+        for i in 0..RLWE_N {
+            pk1_ntt[i] = field::sub(u_ntts[k][i], pk0_ntt[i]);
+        }
+        for branch in 0..2usize {
+            let pk_ntt = if branch == 0 { pk0_ntt } else { &pk1_ntt[..] };
+            let mut raw_m = Zeroizing::new([0u8; 32]);
+            xof.squeeze(&mut *raw_m);
+            seeds[k][branch] = derive_base_ot_seed(&pk0_hash, iknp_sender_id, iknp_receiver_id, k, branch as u8, &raw_m);
+
+            let mut s = sample_short_poly_xof(xof);
+            let mut e1 = sample_short_poly_xof(xof);
+            let e2 = sample_short_poly_xof(xof);
+            ntt(&mut s);
+            ntt(&mut e1);
+
+            let mut prod = Zeroizing::new([0u64; RLWE_N]);
+            for i in 0..RLWE_N {
+                let c1_i = field::add(field::mul(a_ntt[i], s[i]), e1[i]);
+                ct_msg.extend_from_slice(&c1_i.to_le_bytes());
+                prod[i] = field::mul(pk_ntt[i], s[i]);
+            }
+            intt(&mut prod);
+            for bit_idx in 0..OT_SEED_BITS {
+                let bit = (raw_m[bit_idx / 8] >> (bit_idx % 8)) & 1;
+                let m_scaled = if bit == 1 { half_q } else { 0 };
+                let c2_i = field::add(field::add(prod[bit_idx], e2[bit_idx]), m_scaled);
+                ct_msg.extend_from_slice(&c2_i.to_le_bytes());
+            }
+        }
+    }
+
+    Ok((
+        IknpReceiver {
+            seeds,
+            seq: 0,
+            iknp_sender_id,
+            iknp_receiver_id,
+            pending_rows: Vec::new(),
+            pending_bits: Vec::new(),
+            fault_columns: 0,
+        },
+        ct_msg,
+    ))
+}
+
+pub(crate) fn base_ot_receiver_finish_pub(
+    pending: BaseReceiverPending,
+    iknp_sender_id: usize,
+    iknp_receiver_id: usize,
+    ct_msg: &[u8],
+) -> io::Result<IknpSender> {
+    base_ot_receiver_finish(pending, iknp_sender_id, iknp_receiver_id, ct_msg)
 }
 
 fn base_ot_receiver_round1(
@@ -709,6 +828,62 @@ impl IknpSender {
         Ok((meta, rows))
     }
 
+    /// KOS15-verified arbitrary-bit-count OT-extension sender expansion returning `(meta, delta, q_rows)`.
+    /// Each row `idx` satisfies `q_rows[idx] ^ (choice_bit[idx] * delta) == t_rows[idx]`.
+    pub(crate) fn expand_raw_bits(
+        &mut self,
+        m_bits: usize,
+        u_msg: &[u8],
+    ) -> io::Result<(u64, u128, Zeroizing<Vec<u128>>)> {
+        let m_ext = m_bits + KOS_CHECK_ROWS;
+        let n_blocks = m_ext.div_ceil(64);
+        let cols_len = BASE_OTS * n_blocks * 8;
+        if u_msg.len() != 8 + cols_len + 32 || u_msg[..8] != KOS_FRAME_TAG {
+            return Err(invalid("invalid KOS15 raw-bit extension framing"));
+        }
+        let u_body = &u_msg[8..];
+        let (cols_bytes, tail) = u_body.split_at(cols_len);
+        let x = u128::from_le_bytes(tail[..16].try_into().unwrap());
+        let t = u128::from_le_bytes(tail[16..].try_into().unwrap());
+        let seq = self.seq;
+        self.seq += 1;
+        let meta = meta_word(self.iknp_sender_id, self.iknp_receiver_id, seq);
+
+        let cols: [Zeroizing<Vec<u64>>; BASE_OTS] = std::array::from_fn(|col| {
+            let mut g = expand_prg_u64s(&self.seeds[col], self.iknp_sender_id, self.iknp_receiver_id, seq, col, n_blocks);
+            if ((self.delta >> col) & 1) == 1 {
+                let u_slice = &cols_bytes[col * n_blocks * 8..(col + 1) * n_blocks * 8];
+                for (w, chunk) in g.iter_mut().zip(u_slice.chunks_exact(8)) {
+                    *w ^= u64::from_le_bytes(chunk.try_into().unwrap());
+                }
+            }
+            let delta_b = ((self.delta >> col) & 1) as u8;
+            ratchet_seed(&mut self.seeds[col], meta, col, delta_b);
+            g
+        });
+
+        let mut rows = transpose_columns_to_rows(&cols, m_ext);
+        let mut chi = kos_chi_stream(self.iknp_sender_id, self.iknp_receiver_id, seq, m_ext, cols_bytes);
+        let mut acc = Gf128Acc::default();
+        for &q_row in rows.iter() {
+            acc.add_product(q_row, next_chi(&mut chi));
+        }
+        let mut q = acc.reduce();
+        let mut expected = t ^ gf128_mul(self.delta, x);
+        let consistent = q == expected;
+        q.zeroize();
+        expected.zeroize();
+        if !consistent {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                KosCheckFailed { iknp_sender_id: self.iknp_sender_id, iknp_receiver_id: self.iknp_receiver_id },
+            ));
+        }
+        rows[m_bits..].zeroize();
+        rows.truncate(m_bits);
+        Ok((meta, self.delta, rows))
+    }
+
     fn copee_send(&mut self, alpha_i: Ext5, n_elems: usize, u_msg: &[u8]) -> io::Result<(Vec<Ext5>, Vec<u8>)> {
         let (meta, q_rows) = self.expand_rows(n_elems, u_msg)?;
         let delta = self.delta;
@@ -904,6 +1079,64 @@ impl IknpReceiver {
         self.pending_rows.clear();
         self.pending_rows.extend_from_slice(&rows[..m_bits]);
         (meta, u_msg)
+    }
+
+    /// KOS15-checked arbitrary-bit-count OT-extension receiver preparation returning `(meta, u_msg, t_rows)`.
+    pub(crate) fn prepare_raw_bits(
+        &mut self,
+        mask_xof: &mut TurboShake256,
+        choice_bits: &[bool],
+    ) -> (u64, Vec<u8>, Zeroizing<Vec<u128>>) {
+        let m_bits = choice_bits.len();
+        let m_ext = m_bits + KOS_CHECK_ROWS;
+        let n_blocks = m_ext.div_ceil(64);
+
+        let mut b_words = Zeroizing::new(vec![0u64; n_blocks]);
+        let mut mask_bits = Zeroizing::new([0u8; KOS_CHECK_ROWS / 8]);
+        mask_xof.squeeze(&mut *mask_bits);
+        for k in 0..KOS_CHECK_ROWS {
+            let idx = m_bits + k;
+            b_words[idx / 64] |= (((mask_bits[k / 8] >> (k % 8)) & 1) as u64) << (idx % 64);
+        }
+        for (idx, &bit) in choice_bits.iter().enumerate() {
+            if bit {
+                b_words[idx / 64] |= 1u64 << (idx % 64);
+            }
+        }
+
+        let seq = self.seq;
+        self.seq += 1;
+        let meta = meta_word(self.iknp_sender_id, self.iknp_receiver_id, seq);
+
+        let cols_len = BASE_OTS * n_blocks * 8;
+        let mut u_msg = Vec::with_capacity(8 + cols_len + 32);
+        u_msg.extend_from_slice(&KOS_FRAME_TAG);
+        let t_cols: [Zeroizing<Vec<u64>>; BASE_OTS] = std::array::from_fn(|col| {
+            let t0 = expand_prg_u64s(&self.seeds[col][0], self.iknp_sender_id, self.iknp_receiver_id, seq, col, n_blocks);
+            let t1 = expand_prg_u64s(&self.seeds[col][1], self.iknp_sender_id, self.iknp_receiver_id, seq, col, n_blocks);
+            for w in 0..n_blocks {
+                let u_w = t0[w] ^ t1[w] ^ b_words[w];
+                u_msg.extend_from_slice(&u_w.to_le_bytes());
+            }
+            ratchet_seed(&mut self.seeds[col][0], meta, col, 0);
+            ratchet_seed(&mut self.seeds[col][1], meta, col, 1);
+            t0
+        });
+
+        let mut rows = transpose_columns_to_rows(&t_cols, m_ext);
+        let mut chi = kos_chi_stream(self.iknp_sender_id, self.iknp_receiver_id, seq, m_ext, &u_msg[8..]);
+        let mut acc = Gf128Acc::default();
+        let mut x = 0u128;
+        for (idx, &t_row) in rows.iter().enumerate() {
+            let chi_j = next_chi(&mut chi);
+            acc.add_product(t_row, chi_j);
+            x ^= chi_j & 0u128.wrapping_sub(((b_words[idx / 64] >> (idx % 64)) & 1) as u128);
+        }
+        u_msg.extend_from_slice(&x.to_le_bytes());
+        u_msg.extend_from_slice(&acc.reduce().to_le_bytes());
+        rows[m_bits..].zeroize();
+        rows.truncate(m_bits);
+        (meta, u_msg, rows)
     }
 
     fn clear_pending(&mut self) {

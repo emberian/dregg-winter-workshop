@@ -1,5 +1,9 @@
 {
   "spec_locks": {
+    "dragons-breath/lean/DragonsBreath/CauchyRampAndFloors.lean": "f9663b5fa7022907a42ec31b1b6ed4513dea426fb5c7ad06a972207cf8d03d15",
+    "dragons-breath/lean/DragonsBreath/OnionHybridKemGame.lean": "80b17a5e2107e881e5c7fab85bae933f8a9f524d6fca0048dca5f3d416fef0e6",
+    "dreggference/lean/Dreggference/ColDispute.lean": "765e0225bfa4e8de9690e9621cd169c655f3b6579c80468efcaa20f53cb723e8",
+    "dreggference/lean/Dreggference/CourtNoFramingReduction.lean": "c11653e9bae9bf0a348f830c4f988a0667423a2948f0d0ef0b8a5cc61d717cd5",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean": "f2a306b5cb9af080ba3607b5277a0ea581565b08d587d45d55784de60670e2ae",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "382a9f21554b5fe95878b12c5fff46acf5217778eb302096c9404937e7f7e002",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean": "ddb9451fa830236086e6c9ba4a0a4c85c53c36687855944c70fc4ad2073048b6",
@@ -25,6 +29,10 @@
     "dsig-v2/lean/Dsig/Spine/ClaimBatch.lean": "61031cd83de00b6727b3ca55284d86f6dad6042e7f7cbf2602fddd3e8033ee1d",
     "dsig-v2/lean/Dsig/Spine/Tiling.lean": "4035c9eaf3170609ec70e727ffcfab14e4fa4f0488187271582137f27b7a1374",
     "dsig-v2/lean/Dsig/Spine/WiringBlocks.lean": "b10c066bd83561ce8b8f961cb31f6986b8e80c1ba3cd1dfa5af7dcda75be3237",
+    "hfhss/lean/Hfhss/PreDecryptSketch.lean": "516c55b9987332361e1a028793d9aeb2a07eda36c21d7bf218d512010f9df5dc",
+    "hfhss/lean/Hfhss/StreamReinsPire.lean": "955a9fdb23b9b77087ef56b7931322daf422d76c122a4a0498e5638e5c14f9bf",
+    "hfhss/lean/Hfhss/StreamReinsPireGame.lean": "668d415971c2e87e94be0168bbd1ebf10194be97b98203a67fb3d9f181fa374d",
+    "hfhss/lean/Hfhss/ThresholdQuorumPhaseSim.lean": "9fde6ca7b8ca44f438dc2e5451e3a47360abfb4c10179aabea122d4bd6ac72c2",
     "panzk/lean/PanZk/Bushel/CommonsMindModel.lean": "e5c4396616087ce750fb9e6322c292e6d8eeadd0705de0010f86a8f928afb6b2",
     "panzk/lean/PanZk/Bushel/IdealVatWorld.lean": "f676568682a4eb0ef657bfd68e162a95183af6fe2a1c657812dd4f40a9c835f1",
     "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "a64e3a5e5400fe6e19cafae9fceb964d83461a8632d073c5e206395b023eafac",
@@ -32,7 +40,7 @@
     "panzk/lean/PanZk/Bushel/UmemPcm.lean": "d4bba43cc0b3aee95cda7e49f3ec92ff4923371df6a1c5c9ade40ed90f6f8057",
     "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "d558614985ac610efcd26d8d9a5657ed3f53d6692f24b2818ca41bd59fa13841",
     "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "af795cd168bd9e518c5675e76d7b4b92ad8367f607a0c1eaf34b6b028f63d7ce",
-    "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "7ed8ba65cd0df7f1d83109d5e2023f9c5e471b1bda53736751e443f990343209",
+    "panzk/lean/PanZk/Zkvm/SemVmRefine.lean": "f6e348c672e54ca55ce819f3c3fedb199be784de586e6127597cd6a7c45e2757",
     "veil/CommonsMind.lean": "5a808e82090e1122218c39051bab60cfae44fd6e513115248033575c382efe74"
   },
   "anticheat": {
@@ -41,8 +49,8 @@
       "dsig-v2/lean",
       "hfhss/lean",
       "dreggference/lean",
+      "dragons-breath/lean",
       "qsag/lean",
-      "lean/Spec",
       "veil"
     ],
     "tokens": [
@@ -194,12 +202,12 @@
       "module": "Dreggference"
     },
     {
-      "package": "qsag/lean",
-      "module": "Qsag"
+      "package": "dragons-breath/lean",
+      "module": "DragonsBreath"
     },
     {
-      "package": "lean",
-      "module": "Spec"
+      "package": "qsag/lean",
+      "module": "Qsag"
     },
     {
       "package": "veil",
@@ -210,6 +218,99 @@
     {
       "package": "dsig-v2/lean",
       "exe": "dsig-kats"
+    }
+  ],
+  "artifact_theorems": [
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.ZkLean.SemVmBookLeafBounds",
+      "theorem": "PanZk.ZkLean.SemVmBookSound.zlCheckExprLeafSrc_index_bounds",
+      "artifact_const": "PanZk.ZkLean.SemVmBook.zlCheckExprLeafSrc",
+      "target_const": "PanZk.ZkLean.SemVmBookSound.ValidLeafIndex"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.ZkLean.SemVmBookSound",
+      "theorem": "PanZk.ZkLean.SemVmBookSound.zkHolSemBook_regions_sound",
+      "artifact_const": "PanZk.ZkLean.SemVmBook.zkHolSemBook",
+      "target_const": "PanZk.HolMeta.Deriv"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.ZkLean.SemVmBookSound",
+      "theorem": "PanZk.ZkLean.SemVmBookSound.zlBuildTableTreeSrc_eval_sound",
+      "artifact_const": "PanZk.ZkLean.SemVmBook.zlBuildTableTreeSrc",
+      "target_const": "PanZk.ZkLean.SemVmBookSound.ValidBuildTableTree"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.ZkLean.SemVmBookSound",
+      "theorem": "PanZk.ZkLean.SemVmBookSound.zlCheckStructuralSrc_eval_sound",
+      "artifact_const": "PanZk.ZkLean.SemVmBook.zlCheckCongSubstAppSrc",
+      "target_const": "PanZk.ZkLean.SemVmBookSound.ValidStructuralStep"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.ZkLean.SemVmBookSound",
+      "theorem": "PanZk.ZkLean.SemVmBookSound.zlCheckDefeqSrc_eval_sound",
+      "artifact_const": "PanZk.ZkLean.SemVmBook.zlCheckBindIotaSrc",
+      "target_const": "PanZk.ZkLean.SemVmBookSound.ValidBindIotaStep"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Zkvm.SemBookWP",
+      "theorem": "PanZk.Zkvm.SemBookWP.certArenaSumBook_sound",
+      "artifact_const": "PanZk.Zkvm.SemBookWP.certArenaSumBook",
+      "target_const": "PanZk.Zkvm.SemBookWP.CertifiedTable"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Zkvm.SemDsl",
+      "theorem": "PanZk.Zkvm.SemDsl.compiled_showcase_circuit_sound",
+      "artifact_const": "PanZk.Zkvm.SemDsl.vaultDispatchSrc",
+      "target_const": "PanZk.Zkvm.SemDsl.VaultDispatchSpec"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Zkvm.EqSatAndCfgBooks",
+      "theorem": "PanZk.Zkvm.EqSatAndCfgBooks.eqSatBook_sound",
+      "artifact_const": "PanZk.Zkvm.EqSatAndCfgBooks.eqSatBook",
+      "target_const": "PanZk.Zkvm.EqSatAndCfgBooks.TermEquiv"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Zkvm.EqSatAndCfgBooks",
+      "theorem": "PanZk.Zkvm.EqSatAndCfgBooks.lcrsCfgBook_sound",
+      "artifact_const": "PanZk.Zkvm.EqSatAndCfgBooks.lcrsCfgSemBook",
+      "target_const": "PanZk.Zkvm.EqSatAndCfgBooks.InCfgLang"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Authmesh.Pool5SpendSlabEmit",
+      "theorem": "PanZk.Authmesh.Pool5Spend.pool5SpendCircuit_sound",
+      "artifact_const": "PanZk.Authmesh.Pool5Spend.pool5SpendCircuit",
+      "target_const": "PanZk.Authmesh.Pool5Spend.ValidInput5"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Authmesh.CoReceiptFillSlabEmit",
+      "theorem": "PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit_sound",
+      "artifact_const": "PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit",
+      "target_const": "PanZk.Authmesh.CoReceiptFill.ValidCoReceiptFill"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Authmesh.Pool5ConsolidateSlabEmit",
+      "theorem": "PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit_sound",
+      "artifact_const": "PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit",
+      "target_const": "PanZk.Authmesh.Pool5Consolidate.ValidPool5Consolidate"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Authmesh.UniformBlindVcSlabEmit",
+      "theorem": "PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit_sound",
+      "artifact_const": "PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit",
+      "target_const": "PanZk.Authmesh.UniformBlindVc.ValidUniformBlindVc"
     }
   ]
 }

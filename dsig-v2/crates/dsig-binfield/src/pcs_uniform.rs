@@ -102,10 +102,188 @@ impl From<BinPcsError> for UniformError {
     }
 }
 
+/// Flat contiguous row-major matrix over `GF(2^64)` (`rows * cols` elements, zero nested heap
+/// allocations) with SIMD carryless row-XOR-FMA elimination.
+pub(super) struct FlatMatrix {
+    pub(super) data: Vec<GF2_64>,
+    pub(super) rows: usize,
+    pub(super) cols: usize,
+}
+
+impl FlatMatrix {
+    pub(super) fn zeros(rows: usize, cols: usize) -> Self {
+        Self { data: vec![GF2_64::ZERO; rows * cols], rows, cols }
+    }
+
+    #[inline]
+    fn row(&self, r: usize) -> &[GF2_64] {
+        let start = r * self.cols;
+        &self.data[start..start + self.cols]
+    }
+
+    #[inline]
+    fn row_mut(&mut self, r: usize) -> &mut [GF2_64] {
+        let start = r * self.cols;
+        &mut self.data[start..start + self.cols]
+    }
+
+    /// Swap rows `a` and `b` in-place from column `from_col` onward (zero allocations).
+    #[inline]
+    fn swap_rows_from(&mut self, a: usize, b: usize, from_col: usize) {
+        if a == b {
+            return;
+        }
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        let cols = self.cols;
+        let (top, bot) = self.data.split_at_mut(hi * cols);
+        top[lo * cols + from_col..(lo + 1) * cols].swap_with_slice(&mut bot[from_col..cols]);
+    }
+
+    /// Forward elimination on the first `n` columns to reduced echelon form using SIMD carryless
+    /// row-XOR-FMA (`crate::clmul::gf64_mul_add_slice`) and zero row clones; returns the pivot
+    /// column of each leading row.
+    fn eliminate(&mut self, n: usize) -> Vec<usize> {
+        let rows = self.rows;
+        let cols = self.cols;
+        let mut pivots = Vec::with_capacity(rows.min(n));
+        for c in 0..n {
+            let r = pivots.len();
+            if r == rows {
+                break;
+            }
+            let Some(p) = (r..rows).find(|&i| self.data[i * cols + c] != GF2_64::ZERO) else {
+                continue;
+            };
+            self.swap_rows_from(r, p, c);
+            let inv = self.data[r * cols + c].inverse();
+            crate::clmul::gf64_scale_slice(&mut self.data[r * cols + c..(r + 1) * cols], inv);
+
+            // Split around pivot row `r` so `lead` is borrowed without cloning while eliminating
+            // all rows above and below `r`. Avoid per-column thread barriers on small matrices.
+            let (before_and_lead, after) = self.data.split_at_mut((r + 1) * cols);
+            let (before, lead_full) = before_and_lead.split_at_mut(r * cols);
+            let lead = &lead_full[c..cols];
+            for row in before.chunks_exact_mut(cols) {
+                let f = row[c];
+                if f != GF2_64::ZERO {
+                    crate::clmul::gf64_mul_add_slice(&mut row[c..cols], lead, f);
+                }
+            }
+            for row in after.chunks_exact_mut(cols) {
+                let f = row[c];
+                if f != GF2_64::ZERO {
+                    crate::clmul::gf64_mul_add_slice(&mut row[c..cols], lead, f);
+                }
+            }
+            pivots.push(c);
+        }
+        pivots
+    }
+
+    /// Right-looking blocked (`B = 32`) forward Gaussian elimination over `GF(2^64)` returning
+    /// the exact rank on the first `n` columns.
+    ///
+    /// Factors each 32-column panel in L1 cache while storing multipliers in-place in the
+    /// eliminated pivot columns, then updates the trailing submatrix in a single cache-friendly
+    /// parallel pass per panel (`<= ceil(n / 32)` dispatches instead of `n`).
+    pub(super) fn forward_rank(&mut self, n: usize) -> usize {
+        const BLOCK: usize = 32;
+        let rows = self.rows;
+        let cols = self.cols;
+        if rows >= BLOCK
+            && n >= BLOCK
+            && rows.saturating_mul(cols).saturating_mul(n) >= (1 << 18)
+            && let Some(rk) = try_accel_forward_rank_gf64(&self.data, rows, cols, n)
+        {
+            return rk;
+        }
+        let mut r = 0usize;
+        let mut c0 = 0usize;
+        let mut panel_cols = [0usize; BLOCK];
+
+        while c0 < n && r < rows {
+            let c_end = (c0 + BLOCK).min(n);
+            let r0 = r;
+            let mut cnt = 0usize;
+
+            for c in c0..c_end {
+                if r == rows {
+                    break;
+                }
+                let Some(p) = (r..rows).find(|&i| self.data[i * cols + c] != GF2_64::ZERO) else {
+                    continue;
+                };
+                self.swap_rows_from(r, p, c0);
+
+                // Bring pivot row `r`'s trailing columns `[c_end..cols]` up to date against the
+                // `cnt` earlier pivots of this panel before scaling row `r`.
+                if cnt > 0 && c_end < cols {
+                    let (prev_pivs, cur_and_rest) = self.data.split_at_mut(r * cols);
+                    let cur_row = &mut cur_and_rest[..cols];
+                    for (k, &pc) in panel_cols[..cnt].iter().enumerate() {
+                        let f = cur_row[pc];
+                        if f != GF2_64::ZERO {
+                            let piv = &prev_pivs[(r0 + k) * cols + c_end..(r0 + k + 1) * cols];
+                            crate::clmul::gf64_mul_add_slice(&mut cur_row[c_end..cols], piv, f);
+                        }
+                    }
+                }
+
+                let inv = self.data[r * cols + c].inverse();
+                let (top, after) = self.data.split_at_mut((r + 1) * cols);
+                let lead_full = &mut top[r * cols..(r + 1) * cols];
+                crate::clmul::gf64_scale_slice(&mut lead_full[c..cols], inv);
+                let lead_panel = &lead_full[c + 1..c_end];
+
+                // Eliminate only the remaining panel columns `(c + 1)..c_end` below row `r`,
+                // preserving the multiplier `f = row[c]` in-place for the blocked trailing update.
+                if c + 1 < c_end {
+                    for row in after.chunks_exact_mut(cols) {
+                        let f = row[c];
+                        if f != GF2_64::ZERO {
+                            crate::clmul::gf64_mul_add_slice(&mut row[c + 1..c_end], lead_panel, f);
+                        }
+                    }
+                }
+                panel_cols[cnt] = c;
+                cnt += 1;
+                r += 1;
+            }
+
+            // Blocked trailing-matrix update on `[c_end..cols]` for all remaining rows `r..rows`.
+            if cnt > 0 && r < rows && c_end < cols {
+                let (piv_block_all, trailing) = self.data.split_at_mut(r * cols);
+                let piv_block = &piv_block_all[r0 * cols..r * cols];
+                let pcs = &panel_cols[..cnt];
+                let update_band = |band: &mut [GF2_64]| {
+                    for row in band.chunks_exact_mut(cols) {
+                        for (k, &pc) in pcs.iter().enumerate() {
+                            let f = row[pc];
+                            if f != GF2_64::ZERO {
+                                let piv = &piv_block[k * cols + c_end..(k + 1) * cols];
+                                crate::clmul::gf64_mul_add_slice(&mut row[c_end..cols], piv, f);
+                            }
+                        }
+                    }
+                };
+                let work = (rows - r) * (cols - c_end) * cnt;
+                if work >= (1 << 17) && (rows - r) >= 32 {
+                    par::for_each_aligned_chunk_mut(trailing, cols, 16, |_, part| update_band(part));
+                } else {
+                    update_band(trailing);
+                }
+            }
+            c0 = c_end;
+        }
+        r
+    }
+}
+
 /// Forward elimination of `rows` on their first `n` columns to reduced echelon form; the pivot
-/// column of each leading row.
+/// column of each leading row. Uses zero-clone `split_at_mut` borrowing and SIMD carryless
+/// row-XOR-FMA (`crate::clmul::gf64_mul_add_slice`).
 pub(super) fn eliminate(rows: &mut [Vec<GF2_64>], n: usize) -> Vec<usize> {
-    let mut pivots = Vec::new();
+    let mut pivots = Vec::with_capacity(rows.len().min(n));
     for c in 0..n {
         let r = pivots.len();
         if r == rows.len() {
@@ -114,12 +292,20 @@ pub(super) fn eliminate(rows: &mut [Vec<GF2_64>], n: usize) -> Vec<usize> {
         let Some(p) = (r..rows.len()).find(|&i| rows[i][c] != GF2_64::ZERO) else { continue };
         rows.swap(r, p);
         let inv = rows[r][c].inverse();
-        rows[r][c..].iter_mut().for_each(|v| *v = *v * inv);
-        let lead = rows[r].clone();
-        for (i, row) in rows.iter_mut().enumerate() {
+        crate::clmul::gf64_scale_slice(&mut rows[r][c..], inv);
+        let (before_and_lead, after) = rows.split_at_mut(r + 1);
+        let (before, lead_slot) = before_and_lead.split_at_mut(r);
+        let lead = &lead_slot[0][c..];
+        for row in before.iter_mut() {
             let f = row[c];
-            if i != r && f != GF2_64::ZERO {
-                row[c..].iter_mut().zip(&lead[c..]).for_each(|(a, &b)| *a ^= f * b);
+            if f != GF2_64::ZERO {
+                crate::clmul::gf64_mul_add_slice(&mut row[c..], lead, f);
+            }
+        }
+        for row in after.iter_mut() {
+            let f = row[c];
+            if f != GF2_64::ZERO {
+                crate::clmul::gf64_mul_add_slice(&mut row[c..], lead, f);
             }
         }
         pivots.push(c);
@@ -127,9 +313,9 @@ pub(super) fn eliminate(rows: &mut [Vec<GF2_64>], n: usize) -> Vec<usize> {
     pivots
 }
 
-/// A basis of `{x : rows x = 0}` for `rows` with `n` columns.
-fn null_space(mut rows: Vec<Vec<GF2_64>>, n: usize) -> Vec<Vec<GF2_64>> {
-    let pivots = eliminate(&mut rows, n);
+/// A basis of `{x : mat x = 0}` for a flat `m x n` matrix `mat`.
+fn null_space_flat(mut mat: FlatMatrix, n: usize) -> Vec<Vec<GF2_64>> {
+    let pivots = mat.eliminate(n);
     let mut is_pivot = vec![false; n];
     pivots.iter().for_each(|&c| is_pivot[c] = true);
     (0..n)
@@ -138,7 +324,7 @@ fn null_space(mut rows: Vec<Vec<GF2_64>>, n: usize) -> Vec<Vec<GF2_64>> {
             let mut x = vec![GF2_64::ZERO; n];
             x[free] = GF2_64::ONE;
             for (i, &c) in pivots.iter().enumerate() {
-                x[c] = rows[i][free];
+                x[c] = mat.row(i)[free];
             }
             x
         })
@@ -252,7 +438,8 @@ pub(super) fn stage_rounds_transpose(
         let we: Vec<BinExt> = (0..h).map(|x| w[2 * x]).collect();
         let ws: Vec<BinExt> = (0..h).map(|x| w[2 * x] ^ w[2 * x + 1]).collect();
         let entries = if t == 0 { len } else { 2 * h };
-        let next = par::map_range(4 + held.len(), 1, |f| {
+        let count = 4 + held.len();
+        let build_row = |f: usize| -> Vec<BinExt> {
             (0..entries)
                 .map(|i| {
                     let idx = if t == 0 { index(i) } else { i };
@@ -268,49 +455,100 @@ pub(super) fn stage_rounds_transpose(
                     }
                 })
                 .collect()
-        });
+        };
+        let next = if count * entries < (1 << 15) {
+            (0..count).map(build_row).collect()
+        } else {
+            par::map_range(count, 1, build_row)
+        };
         held = next;
     }
     held
 }
 
-/// Vectors over `GF(2^64)` in echelon form, in the order they were added: `rows[i]` is zero
-/// before its pivot `pivots[i]`, one there, and zero at the pivots of the rows before it.
-#[derive(Default)]
+/// Flat contiguous row-major vectors over `GF(2^64)` in echelon form: row `i` sits at
+/// `data[i * cols..(i + 1) * cols]`, is zero before its pivot `pivots[i]`, one there, and zero at
+/// every earlier row's pivot. Eliminates all per-row heap allocations and uses SIMD carryless
+/// row-XOR-FMA (`crate::clmul::gf64_mul_add_slice`).
 struct Echelon {
-    rows: Vec<Vec<GF2_64>>,
+    data: Vec<GF2_64>,
+    cols: usize,
     pivots: Vec<usize>,
 }
 
 impl Echelon {
-    fn rank(&self) -> usize {
-        self.rows.len()
+    fn with_capacity(cols: usize, cap_rows: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(cols * cap_rows),
+            cols,
+            pivots: Vec::with_capacity(cap_rows),
+        }
     }
 
-    /// `v` less its components on `rows[from..]`.
+    #[inline]
+    fn rank(&self) -> usize {
+        self.pivots.len()
+    }
+
+    /// `v` less its components on rows `from..self.rank()`.
+    #[inline]
     fn reduce(&self, from: usize, v: &mut [GF2_64]) {
-        for (row, &c) in self.rows[from..].iter().zip(&self.pivots[from..]) {
+        let cols = self.cols;
+        for (idx, &c) in self.pivots[from..].iter().enumerate() {
             let f = v[c];
             if f != GF2_64::ZERO {
-                v[c..].iter_mut().zip(&row[c..]).for_each(|(a, &b)| *a ^= f * b);
+                let r = from + idx;
+                let row = &self.data[r * cols..(r + 1) * cols];
+                crate::clmul::gf64_mul_add_slice(&mut v[c..cols], &row[c..cols], f);
             }
         }
     }
 
-    /// Add the vectors of `batch` to the span; how many were outside it. Each is reduced by the
-    /// rows there are on its own, then by the rows the batch adds, in turn.
-    fn extend(&mut self, mut batch: Vec<Vec<GF2_64>>) -> usize {
+    /// Add one row `v` (length `self.cols`) to the span, returning `true` if independent.
+    #[inline]
+    fn push_row(&mut self, v: &mut [GF2_64]) -> bool {
+        self.reduce(0, v);
+        self.insert_reduced(v)
+    }
+
+    #[inline]
+    fn insert_reduced(&mut self, v: &mut [GF2_64]) -> bool {
+        if let Some(c) = v.iter().position(|&x| x != GF2_64::ZERO) {
+            let inv = v[c].inverse();
+            crate::clmul::gf64_scale_slice(&mut v[c..], inv);
+            self.data.extend_from_slice(v);
+            self.pivots.push(c);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Add a flat contiguous batch of `batch_rows` rows (`batch.len() == batch_rows * self.cols`)
+    /// to the span; returns how many were independent. Bypasses worker-pool wakeup for small
+    /// batches (`< 2^17` word-ops).
+    fn extend_flat(&mut self, batch: &mut [GF2_64], batch_rows: usize) -> usize {
+        let cols = self.cols;
+        debug_assert_eq!(batch.len(), batch_rows * cols);
         let before = self.rank();
-        let this = &*self;
-        par::for_each_chunk_mut(&mut batch, 1, |_, part| part.iter_mut().for_each(|v| this.reduce(0, v)));
-        for mut v in batch {
-            self.reduce(before, &mut v);
-            if let Some(c) = v.iter().position(|&x| x != GF2_64::ZERO) {
-                let inv = v[c].inverse();
-                v[c..].iter_mut().for_each(|x| *x = *x * inv);
-                self.rows.push(v);
-                self.pivots.push(c);
+        if before > 0 {
+            let work = before.saturating_mul(batch_rows).saturating_mul(cols);
+            if work < (1 << 18) || batch_rows < 8 {
+                for row in batch.chunks_exact_mut(cols) {
+                    self.reduce(0, row);
+                }
+            } else {
+                let this = &*self;
+                par::for_each_aligned_chunk_mut(batch, cols, 4, |_, part| {
+                    for row in part.chunks_exact_mut(cols) {
+                        this.reduce(0, row);
+                    }
+                });
             }
+        }
+        for row in batch.chunks_exact_mut(cols) {
+            self.reduce(before, row);
+            self.insert_reduced(row);
         }
         self.rank() - before
     }
@@ -331,25 +569,37 @@ pub(super) struct Family {
     pub(super) vw: Vec<Vec<GF2_64>>,
     /// The members `sigma V w^e`, `(generator, e)`, in the order the check takes them.
     pub(super) members: Vec<(usize, usize)>,
-    /// `unit[v vw.len() + i]`: the lanes and first-stage rounds, as words, of the table with
-    /// `vw[i]` in uniform row `v`.
-    unit: Vec<Vec<GF2_64>>,
+    /// Flat row-major `(j * vw.len()) x unit_stride` matrix: row `v * vw.len() + i` holds the
+    /// lanes and first-stage rounds, as words, of the table with `vw[i]` in uniform row `v`.
+    unit: Vec<GF2_64>,
+    unit_stride: usize,
 }
 
 impl Family {
-    /// The lanes (`320` words a claim) and first-stage rounds (`20` words a round) of member
-    /// `m`: the combination of the unit rows' that its rows are.
-    pub(super) fn view(&self, m: usize) -> Vec<GF2_64> {
+    /// Write the lanes (`320` words a claim) and first-stage rounds (`20` words a round) of
+    /// member `m` into `out` (`out.len() == self.unit_stride`), zero-allocation SIMD FMA.
+    pub(super) fn view_into(&self, m: usize, out: &mut [GF2_64]) {
+        let stride = self.unit_stride;
+        debug_assert_eq!(out.len(), stride);
+        out.fill(GF2_64::ZERO);
         let (g, e) = self.members[m];
         let (sigma, d) = &self.generators[g];
         let j = self.weights.len();
-        let mut out = vec![GF2_64::ZERO; self.unit[0].len()];
+        let vw_len = self.vw.len();
         for (at, &s) in sigma[..d * j].iter().enumerate() {
             if s != GF2_64::ZERO {
-                let unit = &self.unit[(at % j) * self.vw.len() + e + at / j];
-                out.iter_mut().zip(unit).for_each(|(a, &b)| *a ^= s * b);
+                let row_idx = (at % j) * vw_len + e + at / j;
+                let unit = &self.unit[row_idx * stride..(row_idx + 1) * stride];
+                crate::clmul::gf64_mul_add_slice(out, unit, s);
             }
         }
+    }
+
+    /// The lanes (`320` words a claim) and first-stage rounds (`20` words a round) of member
+    /// `m`: the combination of the unit rows' that its rows are.
+    pub(super) fn view(&self, m: usize) -> Vec<GF2_64> {
+        let mut out = vec![GF2_64::ZERO; self.unit_stride];
+        self.view_into(m, &mut out);
         out
     }
 }
@@ -360,19 +610,9 @@ impl UniformPlan {
     /// past its pad block (`pad_bits < row_bits`), and a feasible `general_position` shape for one
     /// claim at `params.queries`.
     pub fn from_params(params: BinPcsParams, uniform_rows: usize) -> Result<Self, BinPcsError> {
-        let canonical = params.canonical()?;
-        if params != canonical {
-            return Err(BinPcsError::Shape);
-        }
         let pad_bits = (params.queries + 2).next_power_of_two().trailing_zeros() as usize;
         let plan = Self { params, uniform_rows, pad_bits };
-        if uniform_rows < MIN_UNIFORM_ROWS_128
-            || uniform_rows >= plan.rows()
-            || pad_bits >= plan.row_bits()
-            || plan.check_shape(1, plan.params.queries).is_none()
-        {
-            return Err(BinPcsError::Size);
-        }
+        plan.validate()?;
         Ok(plan)
     }
 
@@ -394,19 +634,49 @@ impl UniformPlan {
 
     /// 128-bit hiding plan (`J = 16`) for slab tables of `2^bit_vars` bits: uses the shipped
     /// [`BinPcsParams::for_target`] row for every size that fits its pad block (`bit_vars >= 20`),
-    /// and for `bit_vars == 19` (where the shipped rate-`1/8` row has `128` queries, filling the
-    /// whole `256`-word row) falls back to the canonical rate-`1/16`, `f0 = 5`, `final_vars = 8`,
-    /// `pow_bits = 8` shape so small `2^17`-bit hiding payloads fit in `2^19` bits
-    /// (`hiding.md` §5.2).
+    /// and certified lower-rate micro-shapes (`J = 16`, exact `[CWYZ26]` + `[CDHZ25]` accounting)
+    /// below `2^20`:
+    ///
+    /// * `bit_vars == 19`, `Classical128`: rate `1/16`, `f0 = 5`, `final_vars = 8`, `pow_bits = 8`
+    ///   (`pad_bits = 7`, `2,048` data words = `2^17` bits, `hiding.md` §5.2).
+    /// * `bit_vars == 19`, `Qrom128`: rate `1/32` (`log_inv_rate = 5`), `f0 = 5`, `final_vars = 8`,
+    ///   `pow_bits = 8` (`pad_bits = 7`, `2,048` data words, `qrom_bits >= 128.0`), lowering small
+    ///   `Standard128` circuits from `2^20` to `2^19` bits.
+    /// * `bit_vars == 18`, `Classical128`: rate `1/64` (`log_inv_rate = 6`), `f0 = 5`,
+    ///   `final_vars = 7`, `pow_bits = 21` (`pad_bits = 6`, `queries <= 59`, `2^6 - queries >= 5`
+    ///   for full 320-bit `BinExt` per-row pad-kernel span, `1,024` data words = `2^16` bits,
+    ///   `classical_bits >= 128.0`), halving table size and trimming ~30% proof bytes for tiny
+    ///   circuits.
+    ///
+    /// Note on `bit_vars <= 17` (and `bit_vars == 18` under `Qrom128`): with `J = 16` uniform rows,
+    /// `f0 >= 5` forces `row_bits = bit_vars - 6 - f0 <= 6` (`<= 64` words/row), where
+    /// `check_shape(1, q)` requires `q + 43 <= 2^row_bits` (`bit_vars = 16` cannot satisfy even
+    /// `q = 1`; `bit_vars = 17` forces `q <= 21`, at most `63` RBR bits at rate `1/64`), so no
+    /// `log_inv_rate <= 6` hiding opening meets 128-bit security below `bit_vars = 18`
+    /// (`Classical128`) or `bit_vars = 19` (`Qrom128`).
     pub fn for_slab_128(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
         if let Ok(plan) = Self::default_128(bit_vars, target) {
             return Ok(plan);
         }
-        if bit_vars == 19 {
-            let params = BinPcsParams::new_with_schedule(19, 4, vec![5], 8, target, 8)?;
-            return Self::from_params(params, MIN_UNIFORM_ROWS_128);
+        match (bit_vars, target) {
+            (19, BinTarget::Classical128) => {
+                let params = BinPcsParams::new_with_schedule(19, 4, vec![5], 8, target, 8)?;
+                Self::from_params(params, MIN_UNIFORM_ROWS_128)
+            }
+            (19, BinTarget::Qrom128 | BinTarget::Qrom148) => {
+                let params = BinPcsParams::new_with_schedule(19, 5, vec![5], 8, target, 8)?;
+                Self::from_params(params, MIN_UNIFORM_ROWS_128)
+            }
+            (18, BinTarget::Classical128) => {
+                // `pow_bits = 21` yields `queries = 59 <= 64 - 5`, leaving `>= 5` spare pad words
+                // per data row so every single data row's `pad_null` spans full `BinExt = GF(2^64)^5`
+                // (`320` bits of hiding behind every unopened stage-0 Merkle sibling AND full
+                // claim-batch residual coverage in whole-proof zero knowledge).
+                let params = BinPcsParams::new_with_schedule(18, 6, vec![5], 7, target, 21)?;
+                Self::from_params(params, MIN_UNIFORM_ROWS_128)
+            }
+            _ => Err(BinPcsError::Size),
         }
-        Err(BinPcsError::Size)
     }
 
     /// Toy/test constructor allowing `uniform_rows >= MIN_UNIFORM_ROWS_TOY` (`8`) for comparative
@@ -489,14 +759,17 @@ impl UniformPlan {
     }
 
     /// Commit `table` (table indices; the caller's words, anything at the plan's): the plan's
-    /// words are drawn from `uniform`, one call a word.
+    /// words are drawn from `uniform`, one call a word, and the temporary secret `code_order`
+    /// buffer is wiped before returning.
     pub fn commit(&self, table: &[u64], mut uniform: impl FnMut() -> u64) -> (BinCommitment, BinProverState) {
         assert_eq!(table.len(), 1 << self.params.word_vars, "packed bit word count");
         let mut code_order = vec![0u64; table.len()];
         for (i, &w) in table.iter().enumerate() {
             code_order[self.code_index(i)] = if self.is_uniform(i) { uniform() } else { w };
         }
-        commit(&self.params, &code_order)
+        let res = commit(&self.params, &code_order);
+        wipe_words_ct(&mut code_order);
+        res
     }
 
     /// Open evaluation claims (points of the table, in table order) and a claim on the table's
@@ -507,6 +780,39 @@ impl UniformPlan {
     /// Returns [`UniformError::InfeasibleShape`] immediately (before opening or mutating `t`) when
     /// the layout cannot accommodate `claims.len()` at `self.params.queries`, so callers retrying
     /// on [`UniformError::GeneralPosition`] never spin on an infeasible shape.
+    /// Validate all structural, hiding (`uniform_rows >= MIN_UNIFORM_ROWS_128`, `uniform_rows < rows()`,
+    /// `pad_bits < 64`, `pad_bits < row_bits`), and deployable-target invariants (`H-08`).
+    pub fn validate(&self) -> Result<(), BinPcsError> {
+        self.validate_with_min_rows(MIN_UNIFORM_ROWS_128)
+    }
+
+    fn validate_with_min_rows(&self, min_rows: usize) -> Result<(), BinPcsError> {
+        if !self.params.target.is_deployable() {
+            return Err(BinPcsError::Shape);
+        }
+        let canonical = self.params.canonical()?;
+        if self.params != canonical || self.params.fold_schedule.is_empty() {
+            return Err(BinPcsError::Shape);
+        }
+        let f0 = self.f0();
+        if f0 >= usize::BITS as usize || self.params.word_vars < f0 {
+            return Err(BinPcsError::Size);
+        }
+        let rows = 1usize << f0;
+        let row_bits = self.params.word_vars - f0;
+        if self.uniform_rows < min_rows
+            || self.uniform_rows >= rows
+            || self.pad_bits >= 64
+            || self.pad_bits >= row_bits
+        {
+            return Err(BinPcsError::Size);
+        }
+        if self.check_shape(1, self.params.queries).is_none() {
+            return Err(BinPcsError::Size);
+        }
+        Ok(())
+    }
+
     pub fn open(
         &self,
         state: &BinProverState,
@@ -514,6 +820,19 @@ impl UniformPlan {
         words: Option<&WordClaim>,
         t: &mut BinTranscript,
     ) -> Result<BinPcsProof, UniformError> {
+        self.validate()?;
+        self.open_inner(None, state, claims, words, t).map(|(p, _)| p)
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_toy_for_test(
+        &self,
+        state: &BinProverState,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<BinPcsProof, UniformError> {
+        self.validate_with_min_rows(MIN_UNIFORM_ROWS_TOY)?;
         self.open_inner(None, state, claims, words, t).map(|(p, _)| p)
     }
 
@@ -528,6 +847,7 @@ impl UniformPlan {
         words: Option<&WordClaim>,
         t: &mut BinTranscript,
     ) -> Result<BinPcsProof, UniformError> {
+        self.validate()?;
         self.open_inner(Some(bound), state, claims, words, t).map(|(p, _)| p)
     }
 
@@ -540,6 +860,7 @@ impl UniformPlan {
         words: Option<&WordClaim>,
         t: &mut BinTranscript,
     ) -> Result<(BinPcsProof, OpeningCoins), UniformError> {
+        self.validate()?;
         self.open_inner(Some(bound), state, claims, words, t)
     }
 
@@ -562,17 +883,44 @@ impl UniformPlan {
         }
         let claims = self.code_claims(claims);
         let words = words.map(|w| self.code_words(w));
+        let mut t_try = t.clone();
         let (proof, coins) = match bound {
-            Some(b) => open_bound_with_coins(b, state, &claims, words.as_ref(), t)?,
-            None => open_with_coins(&self.params, state, &claims, words.as_ref(), t)?,
+            Some(b) => open_bound_with_coins(b, state, &claims, words.as_ref(), &mut t_try)?,
+            None => open_with_coins(&self.params, state, &claims, words.as_ref(), &mut t_try)?,
         };
         if !self.general_position(&claims, words.as_ref(), &coins) {
             return Err(UniformError::GeneralPosition);
         }
+        *t = t_try;
         Ok((proof, coins))
     }
 
     pub fn verify(
+        &self,
+        commitment: &BinCommitment,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        proof: &BinPcsProof,
+        t: &mut BinTranscript,
+    ) -> Result<(), BinPcsError> {
+        self.validate()?;
+        self.verify_inner_unchecked(commitment, claims, words, proof, t)
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_toy_for_test(
+        &self,
+        commitment: &BinCommitment,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        proof: &BinPcsProof,
+        t: &mut BinTranscript,
+    ) -> Result<(), BinPcsError> {
+        self.validate_with_min_rows(MIN_UNIFORM_ROWS_TOY)?;
+        self.verify_inner_unchecked(commitment, claims, words, proof, t)
+    }
+
+    fn verify_inner_unchecked(
         &self,
         commitment: &BinCommitment,
         claims: &[(Vec<BinExt>, BinExt)],
@@ -603,6 +951,7 @@ impl UniformPlan {
         proof: &BinPcsProof,
         t: &mut BinTranscript,
     ) -> Result<(), BinPcsError> {
+        self.validate()?;
         if claims.iter().any(|(z, _)| z.len() != self.params.bit_vars) {
             return Err(BinPcsError::Claims);
         }
@@ -636,43 +985,50 @@ impl UniformPlan {
         (col_bits <= self.row_bits()).then_some((deg, multiples, col_bits))
     }
 
-    /// The matrix of `sum_v (c_v0 + c_v1 w) e_v(w)` on `e` of degree below `n`, as `5 (n + 1)` rows
-    /// over `GF(2^64)` on the `J n` coefficients `e_(d, v)` (column `d J + v`).
-    fn pencil(weights: &[(BinExt, BinExt)], n: usize) -> Vec<Vec<GF2_64>> {
+    /// The flat matrix of `sum_v (c_v0 + c_v1 w) e_v(w)` on `e` of degree below `n`, as
+    /// `5 (n + 1)` rows over `GF(2^64)` on the `J n` coefficients `e_(d, v)` (column `d J + v`).
+    fn pencil_flat(weights: &[(BinExt, BinExt)], n: usize) -> FlatMatrix {
         let j = weights.len();
-        let mut rows = vec![vec![GF2_64::ZERO; j * n]; 5 * (n + 1)];
+        let cols = j * n;
+        let mut mat = FlatMatrix::zeros(5 * (n + 1), cols);
         for d in 0..n {
             for (v, (c0, c1)) in weights.iter().enumerate() {
+                let col = d * j + v;
                 for l in 0..5 {
-                    rows[5 * d + l][d * j + v] = c0.0[l];
-                    rows[5 * (d + 1) + l][d * j + v] = c1.0[l];
+                    mat.data[(5 * d + l) * cols + col] = c0.0[l];
+                    mat.data[(5 * (d + 1) + l) * cols + col] = c1.0[l];
                 }
             }
         }
-        rows
+        mat
     }
 
     /// Generators of the syzygies of the pencil of degree below `deg`: at each bound, the
-    /// syzygies ([`null_space`] of [`Self::pencil`]) that the generators of lower bounds, times
-    /// powers of `w`, do not give.
+    /// syzygies ([`null_space_flat`] of [`Self::pencil_flat`]) that the generators of lower bounds,
+    /// times powers of `w`, do not give.
     fn syzygy_generators(weights: &[(BinExt, BinExt)], deg: usize) -> Vec<(Vec<GF2_64>, usize)> {
         let j = weights.len();
         let mut generators: Vec<(Vec<GF2_64>, usize)> = Vec::new();
         for bound in 1..=deg {
-            let mut known = Echelon::default();
-            let shifted = generators
-                .iter()
-                .flat_map(|(sigma, d)| {
-                    (0..=bound - d).map(move |a| {
-                        let mut v = vec![GF2_64::ZERO; j * bound];
-                        v[a * j..(a + d) * j].copy_from_slice(&sigma[..d * j]);
-                        v
-                    })
-                })
-                .collect();
-            known.extend(shifted);
-            for sigma in null_space(Self::pencil(weights, bound), j * bound) {
-                if known.extend(vec![sigma.clone()]) == 1 {
+            let width = j * bound;
+            let mut known = Echelon::with_capacity(width, width);
+            let shifted_count: usize = generators.iter().map(|(_, d)| bound - d + 1).sum();
+            if shifted_count > 0 {
+                let mut shifted = vec![GF2_64::ZERO; shifted_count * width];
+                let mut row_i = 0usize;
+                for (sigma, d) in &generators {
+                    for a in 0..=bound - d {
+                        let dst = &mut shifted[row_i * width..(row_i + 1) * width];
+                        dst[a * j..(a + d) * j].copy_from_slice(&sigma[..d * j]);
+                        row_i += 1;
+                    }
+                }
+                known.extend_flat(&mut shifted, shifted_count);
+            }
+            let mut scratch = vec![GF2_64::ZERO; width];
+            for sigma in null_space_flat(Self::pencil_flat(weights, bound), width) {
+                scratch.copy_from_slice(&sigma);
+                if known.push_row(&mut scratch) {
                     generators.push((sigma, bound));
                 }
             }
@@ -719,8 +1075,8 @@ impl UniformPlan {
 
         // Step 2 of the header: the pencil reaches every polynomial at the least degree it can.
         let n0 = 5usize.div_ceil(j - 5);
-        let mut reach = Self::pencil(&weights, n0);
-        if eliminate(&mut reach, j * n0).len() != 5 * (n0 + 1) {
+        let mut reach = Self::pencil_flat(&weights, n0);
+        if reach.forward_rank(j * n0) != 5 * (n0 + 1) {
             return None;
         }
         let generators = Self::syzygy_generators(&weights, deg);
@@ -732,9 +1088,14 @@ impl UniformPlan {
         let cols = 1usize << col_bits;
         let scales = subs.times_y_scales(f0, col_bits);
         let times_w = |p: &[GF2_64]| -> Vec<GF2_64> {
-            let lifted: Vec<BinExt> = p.iter().map(|&x| BinExt::from_gf64(x)).collect();
-            debug_assert_eq!(times_y_high(&lifted, &scales), BinExt::ZERO, "the product stays below the last column");
-            times_y(&lifted, &scales).iter().map(|e| e.0[0]).collect()
+            let mut out = vec![GF2_64::ZERO; p.len()];
+            debug_assert_eq!(p[p.len() - 1], GF2_64::ZERO, "the product stays below the last column");
+            for x in 1..p.len() {
+                let r = x.trailing_zeros() as usize;
+                let diff = p[x - 1] ^ p[x + (1usize << r) - 1];
+                out[x] = if r == 0 { diff } else { diff * scales[r] };
+            }
+            out
         };
         // `vw[i] = V(w) w^i`, `V = prod_o (w - w_o)` over the opened fibers.
         let mut v = vec![GF2_64::ZERO; cols];
@@ -742,7 +1103,8 @@ impl UniformPlan {
         for &o in &coins.queries {
             let w_o = subs.point(f0, o);
             let shifted = times_w(&v);
-            v.iter_mut().zip(&shifted).for_each(|(a, &b)| *a = (*a * w_o) ^ b);
+            crate::clmul::gf64_scale_slice(&mut v, w_o);
+            v.iter_mut().zip(&shifted).for_each(|(a, &b)| *a ^= b);
         }
         let mut vw = vec![v];
         for _ in 1..multiples + deg - 1 {
@@ -750,17 +1112,23 @@ impl UniformPlan {
             vw.push(next);
         }
 
-        // The view of `vw[i]` in uniform row `v`. Its lanes at a claim's point are those of the
-        // column vector at the point's column coordinates, times the row's monomial.
-        let mut unit: Vec<Vec<GF2_64>> = vec![Vec::with_capacity(320 * claims.len() + 20 * f0); j * vw.len()];
-        for (z, _) in claims {
+        // The view of `vw[i]` in uniform row `v`, stored flat in a single `(j * vw.len()) x stride`
+        // row-major buffer. Its lanes at a claim's point are those of the column vector at the
+        // point's column coordinates, times the row's monomial.
+        let unit_stride = 320 * claims.len() + 20 * f0;
+        let unit_rows = j * vw.len();
+        let mut unit = vec![GF2_64::ZERO; unit_rows * unit_stride];
+        for (c_idx, (z, _)) in claims.iter().enumerate() {
             let columns = StreamingEq::new_monomial(&z[6 + f0..6 + f0 + col_bits]);
             let lanes: Vec<[BinExt; 64]> = vw.iter().map(|p| lane_evals_by(cols, 1, |c| p[c].0, &columns)[0]).collect();
-            for (v, into) in unit.chunks_exact_mut(vw.len()).enumerate() {
+            let lane_off = 320 * c_idx;
+            for v in 0..j {
                 let u = rows - j + v;
-                let row = (0..f0).filter(|t| (u >> t) & 1 == 1).fold(BinExt::ONE, |acc, t| acc * z[6 + t]);
-                for (out, s) in into.iter_mut().zip(&lanes) {
-                    out.extend(pack_lanes(&s.map(|x| x * row)));
+                let row_mono = (0..f0).filter(|t| (u >> t) & 1 == 1).fold(BinExt::ONE, |acc, t| acc * z[6 + t]);
+                for (i, s) in lanes.iter().enumerate() {
+                    let row_start = (v * vw.len() + i) * unit_stride + lane_off;
+                    let packed = pack_lanes(&s.map(|x| x * row_mono));
+                    unit[row_start..row_start + 320].copy_from_slice(&packed);
                 }
             }
         }
@@ -768,13 +1136,32 @@ impl UniformPlan {
         // coefficients end at its degree.
         let (weight, _) = first_round(&vec![GF2_64::ZERO; cols << f0], &monos_of(col_bits), &phi, &subs.times_y_scales(1, f0 + col_bits - 1), dual.as_ref());
         let on_rows = stage_rounds_transpose(weight, folds, &subs, j * cols, |i| ((i % cols) << f0) | (rows - j + i / cols));
-        let rounds: Vec<Vec<GF2_64>> = par::map_range(unit.len(), 1, |at| {
-            let (v, i) = (at / vw.len(), at % vw.len());
-            let len = (coins.queries.len() + i + 1).min(cols);
-            on_rows.iter().flat_map(|b| dot_gf64(&b[v * cols..v * cols + len], &vw[i][..len]).0).collect()
-        });
-        unit.iter_mut().zip(rounds).for_each(|(u, r)| u.extend(r));
-        Some(Family { weights, generators, vw, members, unit })
+        let rounds_off = 320 * claims.len();
+        let vw_len = vw.len();
+        let q_len = coins.queries.len();
+        let fill_round = |at: usize, dst_row: &mut [GF2_64]| {
+            let (v, i) = (at / vw_len, at % vw_len);
+            let len = (q_len + i + 1).min(cols);
+            let mut pos = rounds_off;
+            for b in &on_rows {
+                let d = dot_gf64(&b[v * cols..v * cols + len], &vw[i][..len]);
+                dst_row[pos..pos + 5].copy_from_slice(&d.0);
+                pos += 5;
+            }
+        };
+        if unit_rows * on_rows.len() * cols < (1 << 17) {
+            for (at, row) in unit.chunks_exact_mut(unit_stride).enumerate() {
+                fill_round(at, row);
+            }
+        } else {
+            par::for_each_aligned_chunk_mut(&mut unit, unit_stride, 8, |off, part| {
+                let base = off / unit_stride;
+                for (k, row) in part.chunks_exact_mut(unit_stride).enumerate() {
+                    fill_round(base + k, row);
+                }
+            });
+        }
+        Some(Family { weights, generators, vw, members, unit, unit_stride })
     }
 
     /// Whether the coins of an opening are in general position for this layout: the two ranks of
@@ -788,41 +1175,55 @@ impl UniformPlan {
         // five independent words. On tables that leave the polynomial and the word claim alone
         // the lanes and rounds span `need - 5` words at most, and the family has to span all of that.
         let need = 320 * claims.len() + 20 * self.f0();
-        let mut span = Echelon::default();
-        let members: Vec<usize> = (0..family.members.len()).collect();
-        for batch in members.chunks(64) {
-            span.extend(par::map_range(batch.len(), 1, |i| family.view(batch[i])));
-            if span.rank() >= need - 5 {
-                return span.rank() == need - 5;
-            }
+        let target_rank = need - 5;
+        let total = family.members.len();
+        if total < target_rank {
+            return false;
         }
-        false
+        let mut mat = FlatMatrix::zeros(total, need);
+        if total * need < (1 << 16) {
+            for (i, dst) in mat.data.chunks_exact_mut(need).enumerate() {
+                family.view_into(i, dst);
+            }
+        } else {
+            par::for_each_aligned_chunk_mut(&mut mat.data, need, 8, |off, part| {
+                let row_base = off / need;
+                for (k, dst) in part.chunks_exact_mut(need).enumerate() {
+                    family.view_into(row_base + k, dst);
+                }
+            });
+        }
+        mat.forward_rank(need) == target_rank
     }
 }
 
-/// Right-inverse of a full-row-rank `m x n` matrix `rows` (`m <= n`) over `GF(2^64)`:
+#[inline(never)]
+fn wipe_words_ct(buf: &mut [u64]) {
+    for w in buf {
+        // SAFETY: `w` is a valid mutable reference.
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Right-inverse of a full-row-rank `m x n` flat matrix `mat` (`m <= n`) over `GF(2^64)`:
 /// returns `inv` (`n x m`, stored as `n` rows of length `m` — i.e. `x[col] = sum_r inv[col][r] * rhs[r]`)
-/// such that `rows * x == rhs`, or `None` if `rows` has rank `< m`.
-fn right_inverse(rows: &[Vec<GF2_64>], n: usize) -> Option<Vec<Vec<GF2_64>>> {
-    let m = rows.len();
-    let mut aug: Vec<Vec<GF2_64>> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let mut v = Vec::with_capacity(n + m);
-            v.extend_from_slice(&row[..n]);
-            v.resize(n + m, GF2_64::ZERO);
-            v[n + i] = GF2_64::ONE;
-            v
-        })
-        .collect();
-    let pivots = eliminate(&mut aug, n);
+/// such that `mat * x == rhs`, or `None` if `mat` has rank `< m`.
+fn right_inverse_flat(mat: &FlatMatrix) -> Option<Vec<Vec<GF2_64>>> {
+    let (m, n) = (mat.rows, mat.cols);
+    let aug_cols = n + m;
+    let mut aug = FlatMatrix::zeros(m, aug_cols);
+    for i in 0..m {
+        aug.row_mut(i)[..n].copy_from_slice(mat.row(i));
+        aug.data[i * aug_cols + n + i] = GF2_64::ONE;
+    }
+    let pivots = aug.eliminate(n);
     if pivots.len() != m {
         return None;
     }
     let mut inv = vec![vec![GF2_64::ZERO; m]; n];
     for (r, &p) in pivots.iter().enumerate() {
-        inv[p].copy_from_slice(&aug[r][n..]);
+        inv[p].copy_from_slice(&aug.row(r)[n..]);
     }
     Some(inv)
 }
@@ -915,9 +1316,12 @@ impl UniformShiftSolver {
                 eq
             })
             .collect();
-        let pad_mat: Vec<Vec<GF2_64>> = fiber_eqs.iter().map(|row| row[..pad_len].to_vec()).collect();
-        let pad_rinv = right_inverse(&pad_mat, pad_len)?;
-        let pad_null = null_space(pad_mat, pad_len);
+        let mut pad_mat = FlatMatrix::zeros(fiber_eqs.len(), pad_len);
+        for (i, row) in fiber_eqs.iter().enumerate() {
+            pad_mat.row_mut(i).copy_from_slice(&row[..pad_len]);
+        }
+        let pad_rinv = right_inverse_flat(&pad_mat)?;
+        let pad_null = null_space_flat(pad_mat, pad_len);
 
         // Step 2 precomputation: `V(w)` in step-`f0` novel basis of length `row_len`, and `R_pencil`.
         let row_scales = subs.times_y_scales(f0, row_bits);
@@ -927,11 +1331,12 @@ impl UniformShiftSolver {
             let w_o = subs.point(f0, o);
             let lifted: Vec<BinExt> = v_poly.iter().map(|&x| BinExt::from_gf64(x)).collect();
             let shifted: Vec<GF2_64> = times_y(&lifted, &row_scales).iter().map(|e| e.0[0]).collect();
-            v_poly.iter_mut().zip(&shifted).for_each(|(a, &b)| *a = (*a * w_o) ^ b);
+            crate::clmul::gf64_scale_slice(&mut v_poly, w_o);
+            v_poly.iter_mut().zip(&shifted).for_each(|(a, &b)| *a ^= b);
         }
         let n0 = 5usize.div_ceil(j - 5);
-        let pencil_mat = UniformPlan::pencil(&family.weights, n0);
-        let pencil_rinv = right_inverse(&pencil_mat, j * n0)?;
+        let pencil_mat = UniformPlan::pencil_flat(&family.weights, n0);
+        let pencil_rinv = right_inverse_flat(&pencil_mat)?;
 
         // Step 3 precomputation: augmented echelon of `family.view(m)` up to rank `need - 5`.
         let need = 320 * claims.len() + 20 * f0;
@@ -944,7 +1349,7 @@ impl UniformShiftSolver {
                 let p = *p;
                 let f = v[p];
                 if f != GF2_64::ZERO {
-                    v[p..].iter_mut().zip(&row[p..]).for_each(|(a, &b)| *a ^= f * b);
+                    crate::clmul::gf64_mul_add_slice(&mut v[p..], &row[p..], f);
                     for &(rm, rc) in rcomb {
                         if let Some(slot) = comb.iter_mut().find(|(idx, _)| *idx == rm) {
                             slot.1 ^= f * rc;
@@ -956,7 +1361,7 @@ impl UniformShiftSolver {
             }
             if let Some(p) = v.iter().position(|&x| x != GF2_64::ZERO) {
                 let inv = v[p].inverse();
-                v[p..].iter_mut().for_each(|x| *x = *x * inv);
+                crate::clmul::gf64_scale_slice(&mut v[p..], inv);
                 comb.retain(|(_, c)| *c != GF2_64::ZERO);
                 comb.iter_mut().for_each(|(_, c)| *c = *c * inv);
                 lr_rows.push((v, p, comb));
@@ -1103,7 +1508,7 @@ impl UniformShiftSolver {
             let p = *p;
             let f = lr[p];
             if f != GF2_64::ZERO {
-                lr[p..].iter_mut().zip(&row[p..]).for_each(|(a, &b)| *a ^= f * b);
+                crate::clmul::gf64_mul_add_slice(&mut lr[p..], &row[p..], f);
                 for &(rm, rc) in rcomb {
                     member_scales[rm] ^= f * rc;
                 }
@@ -1461,5 +1866,238 @@ mod tests {
             assert!(kr.iter().flatten().all(|&x| x == BinExt::ZERO));
             assert!(kp.iter().all(|&x| x == BinExt::ZERO));
         }
+
+        // H-08 negative regression: malformed `UniformPlan` fields (`uniform_rows < 16`,
+        // `uniform_rows > rows()`, `pad_bits >= 64`) MUST be rejected without panicking in
+        // `open`, `verify`, and `verify_bound`!
+        let mut low_rows = plan.clone();
+        low_rows.uniform_rows = MIN_UNIFORM_ROWS_128 - 1;
+        assert_eq!(low_rows.open(&state_a, &claims, None, &mut BinTranscript::new(b"bad")), Err(UniformError::Pcs(BinPcsError::Size)));
+        assert_eq!(low_rows.verify(&comm_a, &claims, None, &proof_a, &mut BinTranscript::new(b"bad")), Err(BinPcsError::Size));
+        assert_eq!(low_rows.verify_bound(&bound_v, &comm_a, &claims, None, &proof_a, &mut BinTranscript::new(b"bad")), Err(BinPcsError::Size));
+
+        let mut huge_rows = plan.clone();
+        huge_rows.uniform_rows = plan.rows() + 1;
+        assert_eq!(huge_rows.open(&state_a, &claims, None, &mut BinTranscript::new(b"bad")), Err(UniformError::Pcs(BinPcsError::Size)));
+        assert_eq!(huge_rows.verify(&comm_a, &claims, None, &proof_a, &mut BinTranscript::new(b"bad")), Err(BinPcsError::Size));
+        assert_eq!(huge_rows.verify_bound(&bound_v, &comm_a, &claims, None, &proof_a, &mut BinTranscript::new(b"bad")), Err(BinPcsError::Size));
+
+        let mut huge_pad = plan.clone();
+        huge_pad.pad_bits = 64;
+        assert_eq!(huge_pad.open(&state_a, &claims, None, &mut BinTranscript::new(b"bad")), Err(UniformError::Pcs(BinPcsError::Size)));
+        assert_eq!(huge_pad.verify(&comm_a, &claims, None, &proof_a, &mut BinTranscript::new(b"bad")), Err(BinPcsError::Size));
+        assert_eq!(huge_pad.verify_bound(&bound_v, &comm_a, &claims, None, &proof_a, &mut BinTranscript::new(b"bad")), Err(BinPcsError::Size));
+    }
+
+    #[cfg(feature = "comparison-params")]
+    #[test]
+    fn uniform_plan_rejects_non_deployable_conventional128() {
+        assert_eq!(
+            UniformPlan::default_128(20, BinTarget::Conventional128),
+            Err(BinPcsError::Shape)
+        );
+        let conv_params = BinPcsParams::for_target(20, BinTarget::Conventional128).unwrap();
+        let forged = UniformPlan {
+            params: conv_params,
+            uniform_rows: MIN_UNIFORM_ROWS_128,
+            pad_bits: 7,
+        };
+        assert_eq!(forged.validate(), Err(BinPcsError::Shape));
+    }
+
+    /// Reference scalar nested-Vec elimination (the pre-SIMD baseline) for differential testing
+    /// and speedup measurement against [`FlatMatrix::eliminate`].
+    fn eliminate_scalar_ref(rows: &mut [Vec<GF2_64>], n: usize) -> Vec<usize> {
+        let mut pivots = Vec::new();
+        for c in 0..n {
+            let r = pivots.len();
+            if r == rows.len() {
+                break;
+            }
+            let Some(p) = (r..rows.len()).find(|&i| rows[i][c] != GF2_64::ZERO) else { continue };
+            rows.swap(r, p);
+            let inv = rows[r][c].inverse();
+            rows[r][c..].iter_mut().for_each(|v| *v = *v * inv);
+            let lead = rows[r].clone();
+            for (i, row) in rows.iter_mut().enumerate() {
+                let f = row[c];
+                if i != r && f != GF2_64::ZERO {
+                    row[c..].iter_mut().zip(&lead[c..]).for_each(|(a, &b)| *a ^= f * b);
+                }
+            }
+            pivots.push(c);
+        }
+        pivots
+    }
+
+    #[test]
+    fn flat_simd_eliminate_matches_scalar_and_micro_shapes_roundtrip() {
+        use std::time::Instant;
+
+        // 1. Differential correctness + timing on a 256 x 272 GF(2^64) matrix.
+        let mut rng = SplitMix64::new(0xE11A_51AD);
+        let (m, n) = (256usize, 272usize);
+        let mut scalar_rows: Vec<Vec<GF2_64>> = (0..m)
+            .map(|_| (0..n).map(|_| GF2_64(rng.next_u64())).collect())
+            .collect();
+        let mut flat = FlatMatrix::zeros(m, n);
+        for (i, row) in scalar_rows.iter().enumerate() {
+            flat.row_mut(i).copy_from_slice(row);
+        }
+
+        let t0 = Instant::now();
+        let piv_scalar = eliminate_scalar_ref(&mut scalar_rows, n);
+        let dt_scalar = t0.elapsed();
+
+        let t1 = Instant::now();
+        let piv_flat = flat.eliminate(n);
+        let dt_flat = t1.elapsed();
+
+        assert_eq!(piv_flat, piv_scalar);
+        for (i, row) in scalar_rows.iter().enumerate() {
+            assert_eq!(flat.row(i), row.as_slice(), "row {i} mismatch");
+        }
+
+        // Also test blocked `forward_rank` on a 451x420 general_position-sized matrix (with a
+        // rank-5 deficiency, matching the exact codimension-5 general_position check!).
+        let (gm, gn) = (451usize, 420usize);
+        let mut gp_scalar: Vec<Vec<GF2_64>> = (0..gm)
+            .map(|i| {
+                let mut row: Vec<GF2_64> = (0..gn).map(|_| GF2_64(rng.next_u64())).collect();
+                if i >= 415 {
+                    row = (0..gn).map(|c| GF2_64::ZERO ^ GF2_64(if c == 0 { 0 } else { 0 })).collect();
+                }
+                row
+            })
+            .collect();
+        // Force last 36 rows to be random linear combos of the first 415 rows (exact rank = 415).
+        for i in 415..gm {
+            let a = GF2_64(rng.next_u64());
+            let b = GF2_64(rng.next_u64());
+            let r0 = i % 200;
+            let r1 = (i * 7 + 13) % 415;
+            for c in 0..gn {
+                gp_scalar[i][c] = a * gp_scalar[r0][c] ^ b * gp_scalar[r1][c];
+            }
+        }
+        let mut gp_flat = FlatMatrix::zeros(gm, gn);
+        for (i, row) in gp_scalar.iter().enumerate() {
+            gp_flat.row_mut(i).copy_from_slice(row);
+        }
+        let ts = Instant::now();
+        let rk_scalar = eliminate_scalar_ref(&mut gp_scalar, gn).len();
+        let dt_gp_scalar = ts.elapsed();
+        let tf = Instant::now();
+        let rk_flat = gp_flat.forward_rank(gn);
+        let dt_gp_flat = tf.elapsed();
+        assert_eq!(rk_flat, 415);
+        assert_eq!(rk_flat, rk_scalar);
+
+        eprintln!(
+            "[bench] eliminate {m}x{n}: scalar={:.2}ms flat+SIMD={:.2}ms ({:.2}x) | gp-rank {gm}x{gn}: scalar={:.2}ms blocked-SIMD={:.2}ms ({:.2}x)",
+            dt_scalar.as_secs_f64() * 1e3,
+            dt_flat.as_secs_f64() * 1e3,
+            dt_scalar.as_secs_f64() / dt_flat.as_secs_f64().max(1e-9),
+            dt_gp_scalar.as_secs_f64() * 1e3,
+            dt_gp_flat.as_secs_f64() * 1e3,
+            dt_gp_scalar.as_secs_f64() / dt_gp_flat.as_secs_f64().max(1e-9),
+        );
+
+        // 2. Certified sub-2^20 micro-shapes: 18/Classical128 (rate 1/64, pad_bits=6) and
+        //    19/Qrom128 (rate 1/32, pad_bits=7); 16 and 17 honestly return Err(Size).
+        for bv in [16usize, 17] {
+            assert_eq!(UniformPlan::for_slab_128(bv, BinTarget::Classical128), Err(BinPcsError::Size));
+            assert_eq!(UniformPlan::for_slab_128(bv, BinTarget::Qrom128), Err(BinPcsError::Size));
+        }
+
+        let cases = [
+            (18usize, BinTarget::Classical128, 6usize, 6usize, 1024usize),
+            (19usize, BinTarget::Classical128, 4usize, 7usize, 2048usize),
+            (19usize, BinTarget::Qrom128, 5usize, 7usize, 2048usize),
+            (20usize, BinTarget::Qrom128, 3usize, 8usize, 4096usize),
+        ];
+        for (bv, target, want_rate, want_pad, want_data) in cases {
+            let plan = UniformPlan::for_slab_128(bv, target)
+                .unwrap_or_else(|e| panic!("bv={bv} {target:?}: {e:?}"));
+            assert_eq!(plan.uniform_rows, MIN_UNIFORM_ROWS_128);
+            assert_eq!(plan.params.log_inv_rate, want_rate, "bv={bv} {target:?}");
+            assert_eq!(plan.pad_bits, want_pad, "bv={bv} {target:?}");
+            assert_eq!(plan.data_words(), want_data, "bv={bv} {target:?}");
+            assert!(
+                (1usize << plan.pad_bits) - plan.params.queries >= 5,
+                "bv={bv} {target:?}: need >= 5 spare pad words/row for full BinExt pad-kernel span"
+            );
+            assert_eq!(plan.params.canonical().unwrap(), plan.params);
+            if target == BinTarget::Qrom128 {
+                assert!(plan.params.qrom_bits >= 128.0);
+            } else {
+                assert!(plan.params.classical_bits >= 128.0);
+            }
+
+            let n_words = 1usize << plan.params.word_vars;
+            let data: Vec<u64> = (0..n_words).map(|i| if plan.is_uniform(i) { 0 } else { rng.next_u64() }).collect();
+            let mut u_seed = SplitMix64::new(0x7700 + bv as u64);
+            let tc = Instant::now();
+            let (comm, state) = plan.commit(&data, || u_seed.next_u64());
+            let dt_commit = tc.elapsed();
+
+            let mut u_seed = SplitMix64::new(0x7700 + bv as u64);
+            let full: Vec<u64> = (0..n_words).map(|i| if plan.is_uniform(i) { u_seed.next_u64() } else { data[i] }).collect();
+            let z: Vec<BinExt> = (0..plan.params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+            let claims = vec![(z.clone(), crate::poly::mle_eval_bits(&full, &z))];
+
+            let to = Instant::now();
+            let (proof, coins) = plan
+                .open_inner(None, &state, &claims, None, &mut BinTranscript::new(b"micro-shape"))
+                .expect("general position");
+            let dt_open = to.elapsed();
+
+            let tv = Instant::now();
+            plan.verify(&comm, &claims, None, &proof, &mut BinTranscript::new(b"micro-shape")).unwrap();
+            let dt_verify = tv.elapsed();
+
+            let tgp = Instant::now();
+            assert!(plan.general_position(&plan.code_claims(&claims), None, &coins));
+            let dt_gp = tgp.elapsed();
+
+            let proof_bytes = proof.to_bytes().len();
+            eprintln!(
+                "[bench] UniformPlan bv={bv} {target:?} rate=1/{} q={} data_w={} | commit={:.2}ms open={:.2}ms (gp={:.2}ms) verify={:.2}ms size={} B ({:.1} KiB)",
+                1usize << plan.params.log_inv_rate,
+                plan.params.queries,
+                plan.data_words(),
+                dt_commit.as_secs_f64() * 1e3,
+                dt_open.as_secs_f64() * 1e3,
+                dt_gp.as_secs_f64() * 1e3,
+                dt_verify.as_secs_f64() * 1e3,
+                proof_bytes,
+                proof_bytes as f64 / 1024.0,
+            );
+        }
+    }
+
+    #[test]
+    fn open_errors_leave_caller_transcript_untouched() {
+        let plan = UniformPlan::for_slab_128(18, BinTarget::Classical128).unwrap();
+        let n_words = 1usize << plan.params.word_vars;
+        let data = vec![0u64; n_words];
+        let mut u_seed = SplitMix64::new(0x1234);
+        let (_comm, state) = plan.commit(&data, || u_seed.next_u64());
+
+        // Malformed claim length and infeasible claim count must leave `t` untouched.
+        let mut t = BinTranscript::new(b"transactional-open");
+        let expected_challenge = t.clone().challenge_ext();
+        assert_eq!(
+            plan.open(&state, &[(vec![BinExt::ZERO; 3], BinExt::ZERO)], None, &mut t),
+            Err(UniformError::Pcs(BinPcsError::Claims))
+        );
+        assert_eq!(t.clone().challenge_ext(), expected_challenge);
+
+        let many_claims = vec![(vec![BinExt::ZERO; 18], BinExt::ZERO); 64];
+        assert_eq!(
+            plan.open(&state, &many_claims, None, &mut t),
+            Err(UniformError::InfeasibleShape)
+        );
+        assert_eq!(t.challenge_ext(), expected_challenge);
     }
 }

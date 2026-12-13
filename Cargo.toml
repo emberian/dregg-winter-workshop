@@ -13,7 +13,7 @@ members = [
     "dsig-v2/crates/dsig-lattice-pcs",
     "dsig-v2/crates/dsig-ring-switch",
     "dsig-v2/crates/dsig-vulkan",
-    "dsig-v2/crates/dsig-zkstripe",
+    "dsig-v2/crates/dsig-calltree",
     "dsig-v2/crates/dsig-certs",
     "dsig-v2/crates/dsig-realcrypto",
     "dsig-v2/crates/dsig-satkat",
@@ -40,7 +40,6 @@ members = [
     "qsag/crates/qsag-quorum",
 
     # panzk (edition 2024)
-    "panzk/crates/panzk-app-glue",
     "panzk/crates/panzk-passkey-wasm",
     "panzk/crates/panzk-passkey",
     "panzk/crates/panzk-passkey-vectors",
@@ -48,11 +47,13 @@ members = [
     "panzk/crates/panzk-xorand",
     "panzk/crates/panzk-zktls",
     "panzk/crates/panzk-zkvm",
+    "panzk/benchmarks/zklean_reproducible/wasm-bench",
 
     # hfhss (edition 2021)
     "hfhss/crates/bonsai-lora",
     "hfhss/crates/bonsai-model",
     "hfhss/crates/dark-3pc-core",
+    "hfhss/crates/dark-fhe-active",
     "hfhss/crates/dark-nonlin",
     "hfhss/crates/dark-pcg-custody",
     "hfhss/crates/dark-pouw",
@@ -107,7 +108,6 @@ exclude = [
     "aikwua/probe/we/pir-scan",
     # Archived research islands (no callers here; build standalone with --manifest-path): docs/ARCHIVED_CRATES.md
     "aikwua/crates/aikwua-telemetry",
-    "hfhss/crates/dark-fhe-active",
     "hfhss/crates/witness-enc",
 ]
 
@@ -143,7 +143,7 @@ dsig-hypergraph = { path = "dsig-v2/crates/dsig-hypergraph" }
 dsig-lattice-pcs = { path = "dsig-v2/crates/dsig-lattice-pcs" }
 dsig-ring-switch = { path = "dsig-v2/crates/dsig-ring-switch" }
 dsig-vulkan = { path = "dsig-v2/crates/dsig-vulkan" }
-dsig-zkstripe = { path = "dsig-v2/crates/dsig-zkstripe" }
+dsig-calltree = { path = "dsig-v2/crates/dsig-calltree" }
 dsig-certs = { path = "dsig-v2/crates/dsig-certs" }
 dsig-realcrypto = { path = "dsig-v2/crates/dsig-realcrypto" }
 dsig-satkat = { path = "dsig-v2/crates/dsig-satkat" }
@@ -167,7 +167,6 @@ qsag-cred = { path = "qsag/crates/qsag-cred", default-features = false }
 qsag-policy = { path = "qsag/crates/qsag-policy", default-features = false }
 qsag-quorum = { path = "qsag/crates/qsag-quorum", default-features = false }
 
-panzk-app-glue = { path = "panzk/crates/panzk-app-glue" }
 panzk-passkey-wasm = { path = "panzk/crates/panzk-passkey-wasm" }
 panzk-passkey = { path = "panzk/crates/panzk-passkey" }
 panzk-passkey-vectors = { path = "panzk/crates/panzk-passkey-vectors" }

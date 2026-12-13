@@ -47,6 +47,9 @@ import Hfhss.StreamReinsPire
 import Hfhss.ConcreteSecurity.Shipped.StreamReinsPire58
 import Hfhss.Dec5Cryptanalysis
 import Hfhss.ConsensusTicketSound
+import Hfhss.StreamReinsPireGame
+import Hfhss.PreDecryptSketch
+import Hfhss.ThresholdQuorumPhaseSim
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -976,3 +979,53 @@ and zero custom `axiom` declarations.
 #assert_std_axioms Hfhss.ConsensusTicketSound.dpwt_consensus_independent_of_custodian_escrow
 
 #assert_std_axioms Hfhss.ConsensusTicketSound.dpwt_public_verify_sound_or_collision
+
+-- Consolidated StreamReinsPIRe split-key Lagrange wrap, IND-CPA game, Shamir quorum & exact-phase simulation
+
+#assert_std_axioms Hfhss.StreamReinsPire.distinctA_blocks_rotation_cancellation
+
+#assert_std_axioms Hfhss.StreamReinsPire.unaligned_modulus_flips_wrapped_decrypt
+
+#assert_std_axioms Hfhss.StreamReinsPire.delta_aligned_rQ_eq_one_exact_split_decrypt
+
+#assert_std_axioms Hfhss.StreamReinsPire.delta_aligned_wrap_vanishes_mod_ring
+
+#assert_std_axioms Hfhss.StreamReinsPire.m_share_lagrange_wrap_le_one_exact_decrypt
+
+#assert_std_axioms Hfhss.StreamReinsPire.m_share_lagrange_wrap_everyday80_witness
+
+#assert_std_axioms Hfhss.StreamReinsPireGame.stream_reins_pire_ind_cpa_two_hop
+
+#assert_std_axioms Hfhss.StreamReinsPireGame.stream_reins_pire_break_witness
+
+#assert_std_axioms Hfhss.StreamReinsPireGame.stream_reins_pire_ind_cpa_eps
+
+#assert_std_axioms Hfhss.StreamReinsPireGame.uniformShift_fin2
+
+#assert_std_axioms Hfhss.StreamReinsPireGame.tooth_reused_A_e_distinguishes
+
+#assert_std_axioms Hfhss.StreamReinsPireGame.tooth_noiseless_circular_ksk_recovers_key
+
+#assert_std_axioms Hfhss.PreDecryptSketch.public_two_probe_sketch_admits_nonzero_forger
+
+#assert_std_axioms Hfhss.PreDecryptSketch.public_two_probe_sketch_forger_mod5
+
+#assert_std_axioms Hfhss.PreDecryptSketch.public_two_probe_sketch_forger_q_stream
+
+#assert_std_axioms Hfhss.PreDecryptSketch.shamir_t_collusion_perfect_privacy
+
+#assert_std_axioms Hfhss.PreDecryptSketch.shamir_t_collusion_perfect_privacy_q_stream
+
+#assert_std_axioms Hfhss.PreDecryptSketch.scrape_dual_screen_completeness_and_soundness
+
+#assert_std_axioms Hfhss.PreDecryptSketch.berlekamp_welch_inband_unique_decode_and_blame
+
+#assert_std_axioms Hfhss.PreDecryptSketch.vendor_operator_domain_cap_survives_full_break
+
+#assert_std_axioms Hfhss.PreDecryptSketch.reply_mask_pad_budget_sharp
+
+#assert_std_axioms Hfhss.PreDecryptSketch.reply_mask_reuse_leaks_linear_diff
+
+#assert_std_axioms Hfhss.ThresholdQuorumPhaseSim.threshold_quorum_phase_simulation
+
+#assert_std_axioms Hfhss.ThresholdQuorumPhaseSim.threshold_quorum_phase_simulation_q_stream_1_3_1

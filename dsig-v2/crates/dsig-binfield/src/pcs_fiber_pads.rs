@@ -389,7 +389,7 @@ fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
         let mut lie = table.clone();
         lie[words.terms[0].0] ^= 1;
         let (_, lie_state) = commit(&params, &lie);
-        let forged_state = BinProverState { params: params.clone(), commitment: commitment.clone(), coeffs: lie_state.coeffs, code0: state.code0.clone(), tree0: crate::merkle::tree_of_gf64_fibers(0, &state.code0, 1 << sh.f0) };
+        let forged_state = BinProverState { params: params.clone(), commitment: commitment.clone(), coeffs: lie_state.coeffs, code0: state.code0.clone(), tree0: Some(crate::merkle::tree_of_gf64_fibers(0, &state.code0, 1 << sh.f0)), accel: None };
         let lie_claims = eval_claims(&lie, &mut rng);
         let lie_words = WordClaim { value: value_of(&lie, &words.terms), terms: words.terms.clone() };
         assert_ne!(lie_words.value, words.value);
@@ -821,14 +821,36 @@ fn uniform_round_trip(bits: usize, uniform_rows: usize) {
         let free: Vec<usize> = (0..1usize << k).filter(|&i| !plan.is_uniform(i)).take(40).collect();
         let terms: Vec<(usize, BinExt)> = free.iter().map(|&i| (i, rand_ext(&mut rng))).collect();
         let words = WordClaim { value: terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(full[i]))), terms };
-        let proof = plan.open(&state, &claims, Some(&words), &mut BinTranscript::new(b"uniform")).expect("general position");
-        plan.verify(&commitment, &claims, Some(&words), &proof, &mut BinTranscript::new(b"uniform")).unwrap();
+        let toy = uniform_rows < uniform::MIN_UNIFORM_ROWS_128;
+        let proof = if toy {
+            assert_eq!(
+                plan.open(&state, &claims, Some(&words), &mut BinTranscript::new(b"uniform")),
+                Err(uniform::UniformError::Pcs(BinPcsError::Size))
+            );
+            plan.open_toy_for_test(&state, &claims, Some(&words), &mut BinTranscript::new(b"uniform")).expect("general position")
+        } else {
+            plan.open(&state, &claims, Some(&words), &mut BinTranscript::new(b"uniform")).expect("general position")
+        };
+        let do_verify = |c: &[(Vec<BinExt>, BinExt)], w: Option<&WordClaim>, p: &BinPcsProof| {
+            if toy {
+                plan.verify_toy_for_test(&commitment, c, w, p, &mut BinTranscript::new(b"uniform"))
+            } else {
+                plan.verify(&commitment, c, w, p, &mut BinTranscript::new(b"uniform"))
+            }
+        };
+        if toy {
+            assert_eq!(
+                plan.verify(&commitment, &claims, Some(&words), &proof, &mut BinTranscript::new(b"uniform")),
+                Err(BinPcsError::Size)
+            );
+        }
+        do_verify(&claims, Some(&words), &proof).unwrap();
         let mut bad = claims.clone();
         bad[0].1 ^= BinExt::ONE;
-        assert_eq!(plan.verify(&commitment, &bad, Some(&words), &proof, &mut BinTranscript::new(b"uniform")), Err(BinPcsError::RingSwitch));
+        assert_eq!(do_verify(&bad, Some(&words), &proof), Err(BinPcsError::RingSwitch));
         let mut bad = words.clone();
         bad.value ^= BinExt::ONE;
-        assert_eq!(plan.verify(&commitment, &claims, Some(&bad), &proof, &mut BinTranscript::new(b"uniform")), Err(BinPcsError::Sumcheck));
+        assert_eq!(do_verify(&claims, Some(&bad), &proof), Err(BinPcsError::Sumcheck));
 
         // The committed table does not satisfy the claim: `lie` differs from it in one data word
         // the claim reads, the claims are true of `lie`, and the code and tree opened are the
@@ -842,14 +864,19 @@ fn uniform_round_trip(bits: usize, uniform_rows: usize) {
             commitment: commitment.clone(),
             coeffs: lie_state.coeffs,
             code0: state.code0.clone(),
-            tree0: crate::merkle::tree_of_gf64_fibers(0, &state.code0, plan.rows()),
+            tree0: Some(crate::merkle::tree_of_gf64_fibers(0, &state.code0, plan.rows())),
+            accel: None,
         };
         let lie_claims = vec![(z.clone(), crate::poly::mle_eval_bits(&lie, &z))];
         let lie_words = WordClaim { value: words.terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(lie[i]))), terms: words.terms.clone() };
         assert_ne!(lie_words.value, words.value);
-        let forged = plan.open(&forged_state, &lie_claims, Some(&lie_words), &mut BinTranscript::new(b"uniform")).expect("general position");
+        let forged = if toy {
+            plan.open_toy_for_test(&forged_state, &lie_claims, Some(&lie_words), &mut BinTranscript::new(b"uniform")).expect("general position")
+        } else {
+            plan.open(&forged_state, &lie_claims, Some(&lie_words), &mut BinTranscript::new(b"uniform")).expect("general position")
+        };
         assert_eq!(
-            plan.verify(&commitment, &lie_claims, Some(&lie_words), &forged, &mut BinTranscript::new(b"uniform")),
+            do_verify(&lie_claims, Some(&lie_words), &forged),
             Err(BinPcsError::FinalPoly),
             "the committed code is not the code of the table the sum-check ran on"
         );

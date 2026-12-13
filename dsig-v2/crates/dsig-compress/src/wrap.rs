@@ -6,8 +6,10 @@
 //!    (`c' = c + 2 * m`, with fresh OS-random `m` bound inside `root`) leaving one linear form
 //!    on the committed bits plus a mask evaluation claim;
 //! 3. [`dsig_lattice_pcs::prover::prove_open_linear_with_mask`]: both claims and booleanity are
-//!    opened on the `Ring71` root commitment with `>= 128`-bit Module-SIS soundness
-//!    (`delta_0 <= 1.0045` on every tier and round).
+//!    opened on the `Ring71` root commitment under `SecurityTier::Everyday80` by default
+//!    (`delta_0 <= 1.0045`, `beta = 335`, `97.8`-bit classical / `86.1`-bit quantum Core-SVP;
+//!    `SecurityTier::Standard128` uses `delta_0 <= 1.003409`, `beta = 499`, `145.7`-bit classical /
+//!    `128.2`-bit quantum Core-SVP).
 //!
 //! CRS expansion is cached in a process-wide [`OnceLock`] so repeated parameter lookups and
 //! verifications incur zero CRS setup overhead.
@@ -15,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::keccak::{RC, State, keccak_f, round};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::{Boundary, GkrError, GkrProof, ROW_VARS, Variant, boundary_words, stacked_boundary_words};
@@ -23,6 +25,7 @@ use dsig_lattice_pcs::commit::{AkitaCommitment, AkitaMaskedProverState, commit_b
 use dsig_lattice_pcs::fold_rel::BridgeMaskClaim;
 use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
 use dsig_lattice_pcs::prover::AkitaProof;
+use dsig_lattice_pcs::ring71::SecurityTier;
 use dsig_lattice_pcs::verifier::{AkitaVerifyError, verify_open_linear_with_mask};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, PaddingError};
 
@@ -58,16 +61,16 @@ const LABEL_SPINE_OPEN: &[u8] = b"dsig-compress/spine-akita/open";
 const LABEL_SPINE_STATEMENT: &[u8] = b"dsig-compress/spine-akita/statement";
 const LABEL_SPINE_RUN: &[u8] = b"dsig-compress/spine-akita/run";
 
-fn cached_akita(bit_vars: usize, mask_counts: usize) -> Option<Arc<AkitaParams>> {
-    type AkitaCache = Mutex<HashMap<(usize, usize), Arc<AkitaParams>>>;
+fn cached_akita(bit_vars: usize, mask_counts: usize, tier: SecurityTier) -> Option<Arc<AkitaParams>> {
+    type AkitaCache = Mutex<HashMap<(usize, usize, SecurityTier), Arc<AkitaParams>>>;
     static CACHE: OnceLock<AkitaCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(existing) = cache.lock().unwrap().get(&(bit_vars, mask_counts)).cloned() {
+    if let Some(existing) = cache.lock().unwrap().get(&(bit_vars, mask_counts, tier)).cloned() {
         return Some(existing);
     }
-    let built = Arc::new(AkitaParams::setup_norm1_with_mask(bit_vars, mask_counts, CRS_SEED)?);
+    let built = Arc::new(AkitaParams::setup_norm1_with_mask_for_tier(bit_vars, mask_counts, tier, CRS_SEED)?);
     let mut guard = cache.lock().unwrap();
-    Some(guard.entry((bit_vars, mask_counts)).or_insert_with(|| built.clone()).clone())
+    Some(guard.entry((bit_vars, mask_counts, tier)).or_insert_with(|| built.clone()).clone())
 }
 
 /// Public parameters of a wrap over `instances` permutations.
@@ -106,8 +109,24 @@ impl WrapParams {
         Self::for_variant(Variant::Keccak24, instances, l2)
     }
 
-    /// Parameters for `variant` with the bridge sending blinded counts for `2^l2` slices.
+    /// Parameters for `variant` with the bridge sending blinded counts for `2^l2` slices
+    /// (`Everyday80` default tier).
     pub fn for_variant(variant: Variant, instances: usize, l2: usize) -> Option<Self> {
+        Self::for_variant_with_tier(variant, instances, l2, SecurityTier::Everyday80)
+    }
+
+    /// Parameters with the default bridge split and an explicit [`SecurityTier`], for the 24-layer GKR.
+    pub fn with_tier(instances: usize, tier: SecurityTier) -> Option<Self> {
+        Self::for_variant_with_tier(Variant::Keccak24, instances, DEFAULT_BRIDGE_L2, tier)
+    }
+
+    /// Parameters for `variant` with the bridge sending blinded counts for `2^l2` slices at `tier`.
+    pub fn for_variant_with_tier(
+        variant: Variant,
+        instances: usize,
+        l2: usize,
+        tier: SecurityTier,
+    ) -> Option<Self> {
         if !instances.is_power_of_two() || instances < 2 {
             return None;
         }
@@ -120,8 +139,13 @@ impl WrapParams {
             return None;
         }
         let mask_counts = BIN_BITS << l2;
-        let akita = cached_akita(bit_vars, mask_counts)?;
+        let akita = cached_akita(bit_vars, mask_counts, tier)?;
         Some(Self { variant, instances, io_vars, bit_vars, bridge_l1: bit_vars - l2, akita })
+    }
+
+    /// Security tier of the underlying `Ring71` `AkitaParams`.
+    pub fn tier(&self) -> SecurityTier {
+        self.akita.shape.tier
     }
 
     /// Whether the committed table carries the midpoint states (the checkpointed GKR).
@@ -467,24 +491,61 @@ pub struct SlabAkitaParams {
 }
 
 impl SlabAkitaParams {
-    /// Build parameters for a `2^bit_vars`-bit table using [`DEFAULT_SLAB_BRIDGE_L2`] (`l2 = 0`).
+    /// Build parameters for a `2^bit_vars`-bit table using [`DEFAULT_SLAB_BRIDGE_L2`] (`l2 = 0`)
+    /// at the default [`SecurityTier::Everyday80`] tier.
     pub fn new(bit_vars: usize) -> Option<Self> {
-        Self::with_bridge_l2(bit_vars, DEFAULT_SLAB_BRIDGE_L2)
+        Self::with_bridge_l2_for_tier(bit_vars, DEFAULT_SLAB_BRIDGE_L2, SecurityTier::Everyday80)
     }
 
-    /// Build parameters directly from a `dsig-slab` [`Layout`], for its committed table.
+    /// Build parameters for a `2^bit_vars`-bit table at an explicit [`SecurityTier`].
+    pub fn new_for_tier(bit_vars: usize, tier: SecurityTier) -> Option<Self> {
+        Self::with_bridge_l2_for_tier(bit_vars, DEFAULT_SLAB_BRIDGE_L2, tier)
+    }
+
+    /// Build parameters directly from a `dsig-slab` [`Layout`], for its committed table
+    /// (`Everyday80` default tier).
     pub fn for_layout(layout: &Layout) -> Option<Self> {
         Self::new(layout.committed_vars())
     }
 
-    /// Build parameters with explicit bridge slice count `2^l2` (`320 * 2^l2` blinded counts).
+    /// Build parameters directly from a `dsig-slab` [`Layout`] at an explicit [`SecurityTier`].
+    pub fn for_layout_with_tier(layout: &Layout, tier: SecurityTier) -> Option<Self> {
+        Self::new_for_tier(layout.committed_vars(), tier)
+    }
+
+    /// Build parameters directly from a `dsig-slab` [`Layout`] matching a deployable [`BinTarget`]:
+    /// every 128-bit target (`Classical128` / `Qrom128`) enforces [`SecurityTier::Standard128`]
+    /// (`128.2`-bit quantum Core-SVP), never silently downgrading to `Everyday80`.
+    pub fn for_layout_for_target(layout: &Layout, target: BinTarget) -> Option<Self> {
+        if !target.is_deployable() {
+            return None;
+        }
+        let tier = match target {
+            BinTarget::Classical128 | BinTarget::Qrom128 | BinTarget::Qrom148 => SecurityTier::Standard128,
+            _ => return None,
+        };
+        Self::for_layout_with_tier(layout, tier)
+    }
+
+    /// Build parameters with explicit bridge slice count `2^l2` (`320 * 2^l2` blinded counts)
+    /// at the default [`SecurityTier::Everyday80`] tier.
     pub fn with_bridge_l2(bit_vars: usize, l2: usize) -> Option<Self> {
+        Self::with_bridge_l2_for_tier(bit_vars, l2, SecurityTier::Everyday80)
+    }
+
+    /// Build parameters with explicit bridge slice count `2^l2` and [`SecurityTier`].
+    pub fn with_bridge_l2_for_tier(bit_vars: usize, l2: usize, tier: SecurityTier) -> Option<Self> {
         if l2 > bit_vars || crate::bridge::check_split(bit_vars, bit_vars - l2).is_err() {
             return None;
         }
         let mask_counts = BIN_BITS << l2;
-        let akita = cached_akita(bit_vars, mask_counts)?;
+        let akita = cached_akita(bit_vars, mask_counts, tier)?;
         Some(Self { bit_vars, bridge_l1: bit_vars - l2, akita })
+    }
+
+    /// Security tier of the underlying `Ring71` `AkitaParams`.
+    pub fn tier(&self) -> SecurityTier {
+        self.akita.shape.tier
     }
 
     pub fn bridge_l2(&self) -> usize {

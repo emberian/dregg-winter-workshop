@@ -6,7 +6,16 @@
 //! weights of this pack (already `1 + w`), and the pack's Hadamard folding: every rotated projection reads
 //! `H_1024 (signs * x) / 32`, the embedding rows are inverse-rotated (`runtime/runtime.py`).
 
+use crate::backend::LocalClearMatmul;
+use crate::config::BonsaiConfig;
 use crate::hadamard::{f16_to_f32, signed_fwht_f32, BonsaiPacked, GROUP, HADAMARD_BLOCK};
+use crate::trunk::{
+    conv1d_silu_cfg, embed_rows_cfg, gated_delta_cfg, gated_rmsnorm_silu_cfg, l2norm_qk_split_cfg,
+    rmsnorm_eps, swiglu_mlp_clear_traced_cfg, u16s, u32s,
+};
+pub use crate::trunk::{
+    cosine, f32s, layer_prefix, read_f32_named, rmsnorm, sigmoid, signs_i8, silu, softplus,
+};
 use dark_3pc_core::par::par_map;
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
 use std::path::Path;
@@ -22,12 +31,6 @@ pub const QKV: usize = 2 * KEY_DIM + VAL_DIM; // 10240
 pub const CONV_K: usize = 4;
 pub const EPS: f64 = 1e-6;
 const LAYER: &str = "language_model.model.layers.0.";
-const EMBED: &str = "language_model.model.embed_tokens.";
-
-/// Tensor-name prefix of decoder layer `i` in the pack's `model.safetensors`.
-pub fn layer_prefix(i: usize) -> String {
-    format!("language_model.model.layers.{i}.")
-}
 
 pub const PROMPT: &str = "Three custodians each hold a random-looking share of this sentence. Explain in one paragraph why none of them alone can read it, and what the gated delta rule does with each token.";
 
@@ -42,22 +45,6 @@ pub fn chat_render(system: Option<&str>, user: &str) -> String {
     s.push_str(user);
     s.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n");
     s
-}
-
-pub fn f32s(raw: &[u8]) -> Vec<f32> {
-    raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
-}
-
-fn u16s(raw: &[u8]) -> Vec<u16> {
-    raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
-}
-
-fn u32s(raw: &[u8]) -> Vec<u32> {
-    raw.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
-}
-
-pub fn signs_i8(v: &[f32]) -> Vec<i8> {
-    v.iter().map(|&s| if s < 0.0 { -1 } else { 1 }).collect()
 }
 
 /// Ternary Bonsai projection `W[n, k] = codes[n, k] * scales[n, k / 128]`, input rotation `signs`.
@@ -322,51 +309,58 @@ fn read_f32(sh: &SafetensorsShard, name: &str, n: usize) -> Result<Vec<f32>, Str
     read_f32_named(sh, &format!("{LAYER}{name}"), n)
 }
 
-/// A whole `F32` tensor of `n` values.
-pub fn read_f32_named(sh: &SafetensorsShard, name: &str, n: usize) -> Result<Vec<f32>, String> {
-    let v = f32s(&sh.read_raw(name)?);
-    if v.len() != n {
-        return Err(format!("{name}: {} values, expected {n}", v.len()));
-    }
-    Ok(v)
-}
-
 /// `layer_types[i]` of the 64-layer pack: every fourth layer (`i % 4 == 3`) is full attention.
 pub fn is_full_attention(i: usize) -> bool {
     i % 4 == 3
 }
 
 impl<P: Proj> Layer0<P> {
-    /// Gated-DeltaNet layer `i` of `sh` (the pack's `model.safetensors`, or `layer0_real.safetensors` for `i = 0`)
-    /// with its projections as `P`.
-    pub fn load_layer_as(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
-        if is_full_attention(i) {
+    /// Config-driven Gated-DeltaNet layer `i` loader supporting 2B, 27B, or custom [`BonsaiConfig`].
+    pub fn load_layer_cfg(cfg: &BonsaiConfig, sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        if cfg.is_full_attention(i) {
             return Err(format!("layer {i} is a full-attention layer, not Gated-DeltaNet"));
         }
+        let (d, inter, nv, hd, val_dim, qkv_dim, conv_k) = (
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.linear_num_value_heads,
+            cfg.linear_head_dim,
+            cfg.val_dim(),
+            cfg.qkv_dim(),
+            cfg.linear_conv_kernel_dim,
+        );
         let pre = layer_prefix(i);
         let f = |name: &str, n: usize| read_f32_named(sh, &format!("{pre}{name}"), n);
         let pr = |name: &str, rows: usize, cols: usize| P::load_named(sh, &format!("{pre}{name}"), rows, cols);
         let m = Self {
-            ln_in: f("input_layernorm.weight", D)?,
-            ln_post: f("post_attention_layernorm.weight", D)?,
-            qkv: pr("linear_attn.in_proj_qkv", QKV, D)?,
-            z: pr("linear_attn.in_proj_z", VAL_DIM, D)?,
-            a: Dense { w: f("linear_attn.in_proj_a.weight", NV * D)?, rows: NV, cols: D },
-            b: Dense { w: f("linear_attn.in_proj_b.weight", NV * D)?, rows: NV, cols: D },
-            conv: f("linear_attn.conv1d.weight", QKV * CONV_K)?,
-            a_log: f("linear_attn.A_log", NV)?,
-            dt_bias: f("linear_attn.dt_bias", NV)?,
-            norm_w: f("linear_attn.norm.weight", HD)?,
-            out: pr("linear_attn.out_proj", D, VAL_DIM)?,
-            gate: pr("mlp.gate_proj", I, D)?,
-            up: pr("mlp.up_proj", I, D)?,
-            down: pr("mlp.down_proj", D, I)?,
-            gdn_v_grouped: false,
+            ln_in: f("input_layernorm.weight", d)?,
+            ln_post: f("post_attention_layernorm.weight", d)?,
+            qkv: pr("linear_attn.in_proj_qkv", qkv_dim, d)?,
+            z: pr("linear_attn.in_proj_z", val_dim, d)?,
+            a: Dense { w: f("linear_attn.in_proj_a.weight", nv * d)?, rows: nv, cols: d },
+            b: Dense { w: f("linear_attn.in_proj_b.weight", nv * d)?, rows: nv, cols: d },
+            conv: f("linear_attn.conv1d.weight", qkv_dim * conv_k)?,
+            a_log: f("linear_attn.A_log", nv)?,
+            dt_bias: f("linear_attn.dt_bias", nv)?,
+            norm_w: f("linear_attn.norm.weight", hd)?,
+            out: pr("linear_attn.out_proj", d, val_dim)?,
+            gate: pr("mlp.gate_proj", inter, d)?,
+            up: pr("mlp.up_proj", inter, d)?,
+            down: pr("mlp.down_proj", d, inter)?,
+            gdn_v_grouped: cfg.gdn_v_grouped,
         };
         if m.gate.signs() != m.up.signs() {
             return Err(format!("layer {i}: gate/up rotations differ"));
         }
         Ok(m)
+    }
+
+    /// Gated-DeltaNet layer `i` of `sh` (27B MLX `model.safetensors`, or `layer0_real.safetensors` for `i = 0`)
+    /// with its projections as `P`.
+    pub fn load_layer_as(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        let mut cfg = BonsaiConfig::bonsai_27b();
+        cfg.gdn_v_grouped = false;
+        Self::load_layer_cfg(&cfg, sh, i)
     }
 }
 
@@ -416,18 +410,23 @@ pub struct Mlp<P = TernaryProj> {
 }
 
 impl<P: Proj> Mlp<P> {
-    pub fn load_as(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+    pub fn load_cfg(cfg: &BonsaiConfig, sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        let (d, inter) = (cfg.hidden_size, cfg.intermediate_size);
         let pre = layer_prefix(i);
         let m = Self {
-            ln_post: read_f32_named(sh, &format!("{pre}post_attention_layernorm.weight"), D)?,
-            gate: P::load_named(sh, &format!("{pre}mlp.gate_proj"), I, D)?,
-            up: P::load_named(sh, &format!("{pre}mlp.up_proj"), I, D)?,
-            down: P::load_named(sh, &format!("{pre}mlp.down_proj"), D, I)?,
+            ln_post: read_f32_named(sh, &format!("{pre}post_attention_layernorm.weight"), d)?,
+            gate: P::load_named(sh, &format!("{pre}mlp.gate_proj"), inter, d)?,
+            up: P::load_named(sh, &format!("{pre}mlp.up_proj"), inter, d)?,
+            down: P::load_named(sh, &format!("{pre}mlp.down_proj"), d, inter)?,
         };
         if m.gate.signs() != m.up.signs() {
             return Err(format!("layer {i}: gate/up rotations differ"));
         }
         Ok(m)
+    }
+
+    pub fn load_as(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        Self::load_cfg(&BonsaiConfig::bonsai_27b(), sh, i)
     }
 }
 
@@ -452,21 +451,27 @@ pub struct AttnRef<P = TernaryProj> {
 }
 
 impl<P: Proj> AttnRef<P> {
-    pub fn load_as(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
-        if !is_full_attention(i) {
+    pub fn load_cfg(cfg: &BonsaiConfig, sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        let is_mtp = cfg.mtp.as_ref().is_some_and(|m| m.layer_index == i);
+        if !is_mtp && !cfg.is_full_attention(i) {
             return Err(format!("layer {i} is a Gated-DeltaNet layer, not full attention"));
         }
+        let d = cfg.hidden_size;
         let pre = layer_prefix(i);
         let pr = |name: &str, rows: usize, cols: usize| P::load_named(sh, &format!("{pre}self_attn.{name}"), rows, cols);
         Ok(Self {
-            ln_in: read_f32_named(sh, &format!("{pre}input_layernorm.weight"), D)?,
-            q: pr("q_proj", ATTN_Q_ROWS, D)?,
-            k: pr("k_proj", ATTN_KV_DIM, D)?,
-            v: pr("v_proj", ATTN_KV_DIM, D)?,
-            o: pr("o_proj", D, ATTN_O_DIM)?,
-            q_norm: read_f32_named(sh, &format!("{pre}self_attn.q_norm.weight"), ATTN_HD)?,
-            k_norm: read_f32_named(sh, &format!("{pre}self_attn.k_norm.weight"), ATTN_HD)?,
+            ln_in: read_f32_named(sh, &format!("{pre}input_layernorm.weight"), d)?,
+            q: pr("q_proj", cfg.attn_q_rows(), d)?,
+            k: pr("k_proj", cfg.attn_kv_dim(), d)?,
+            v: pr("v_proj", cfg.attn_kv_dim(), d)?,
+            o: pr("o_proj", d, cfg.attn_o_dim())?,
+            q_norm: read_f32_named(sh, &format!("{pre}self_attn.q_norm.weight"), cfg.head_dim)?,
+            k_norm: read_f32_named(sh, &format!("{pre}self_attn.k_norm.weight"), cfg.head_dim)?,
         })
+    }
+
+    pub fn load_as(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        Self::load_cfg(&BonsaiConfig::bonsai_27b(), sh, i)
     }
 }
 
@@ -479,54 +484,7 @@ pub fn embed_rows(dir: &Path, ids: &[u32]) -> Result<Vec<f32>, String> {
 /// [`embed_rows`] from an open shard holding `language_model.model.embed_tokens.*` (the split embedding file or the
 /// pack's `model.safetensors`).
 pub fn embed_rows_from(sh: &SafetensorsShard, ids: &[u32]) -> Result<Vec<f32>, String> {
-    let rows: Vec<usize> = ids.iter().map(|&i| i as usize).collect();
-    let words = u32s(&sh.read_rows_raw(&format!("{EMBED}weight"), &rows)?);
-    let scales = u16s(&sh.read_rows_raw(&format!("{EMBED}scales"), &rows)?);
-    let biases = u16s(&sh.read_rows_raw(&format!("{EMBED}biases"), &rows)?);
-    let signs = signs_i8(&f32s(&sh.read_raw(&format!("{EMBED}signs"))?));
-    let g = D / GROUP;
-    let mut out = vec![0f32; ids.len() * D];
-    let ones = vec![1i8; D];
-    for r in 0..ids.len() {
-        let row = &mut out[r * D..(r + 1) * D];
-        for (w, &word) in words[r * D / 16..(r + 1) * D / 16].iter().enumerate() {
-            for lane in 0..16 {
-                let c = 16 * w + lane;
-                let q = ((word >> (2 * lane)) & 3) as f32;
-                row[c] = q * f16_to_f32(scales[r * g + c / GROUP]) + f16_to_f32(biases[r * g + c / GROUP]);
-            }
-        }
-        signed_fwht_f32(row, &ones, HADAMARD_BLOCK);
-        for (v, &s) in row.iter_mut().zip(&signs) {
-            if s < 0 {
-                *v = -*v;
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub fn silu(x: f64) -> f64 {
-    x / (1.0 + (-x).exp())
-}
-
-pub fn sigmoid(x: f64) -> f64 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-pub fn softplus(x: f64) -> f64 {
-    if x > 20.0 { x } else { x.exp().ln_1p() }
-}
-
-pub fn rmsnorm(x: &[f32], w: &[f32], dim: usize) -> Vec<f32> {
-    let mut out = vec![0f32; x.len()];
-    for (xr, or) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
-        let inv = 1.0 / (xr.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / dim as f64 + EPS).sqrt();
-        for ((o, &v), &g) in or.iter_mut().zip(xr).zip(w) {
-            *o = (v as f64 * inv * g as f64) as f32;
-        }
-    }
-    out
+    embed_rows_cfg(sh, &BonsaiConfig::bonsai_27b(), ids)
 }
 
 /// Every intermediate of the reference forward (row-major `t x width`).
@@ -553,19 +511,7 @@ pub struct RefOut {
 
 /// Causal depthwise conv1d (zero initial state) over `QKV` channels, then SiLU.
 pub fn conv_silu(m: &Layer0, qkv: &[f32], t: usize) -> Vec<f32> {
-    let mut out = vec![0f32; t * QKV];
-    for r in 0..t {
-        for ch in 0..QKV {
-            let mut s = 0f64;
-            for j in 0..CONV_K {
-                if let Some(src) = (r + j).checked_sub(CONV_K - 1) {
-                    s += qkv[src * QKV + ch] as f64 * m.conv[ch * CONV_K + j] as f64;
-                }
-            }
-            out[r * QKV + ch] = silu(s) as f32;
-        }
-    }
-    out
+    conv1d_silu_cfg(qkv, None, &m.conv, t, QKV, CONV_K, None)
 }
 
 /// Reorder a gated GDN readout from tiled value-head order (`r * nk + kh`) to grouped order
@@ -600,86 +546,79 @@ pub fn reorder_gdn_v_for_ssm_out(
 
 /// Gated delta rule, recurrent form from `S_0 = 0`; tiled value head `h` reads key head `h % NK`.
 pub fn gated_delta(q: &[f32], k: &[f32], v: &[f32], beta: &[f32], g: &[f32], t: usize) -> Vec<f32> {
-    let mut core = vec![0f32; t * VAL_DIM];
-    for h in 0..NV {
-        let kh = h % NK;
-        let mut st = vec![0f64; HD * HD]; // st[i * HD + j], i over key dim, j over value dim
-        for r in 0..t {
-            let qt = &q[r * KEY_DIM + kh * HD..r * KEY_DIM + (kh + 1) * HD];
-            let kt = &k[r * KEY_DIM + kh * HD..r * KEY_DIM + (kh + 1) * HD];
-            let vt = &v[r * VAL_DIM + h * HD..r * VAL_DIM + (h + 1) * HD];
-            let dec = (g[r * NV + h] as f64).exp();
-            let bt = beta[r * NV + h] as f64;
-            for s in st.iter_mut() {
-                *s *= dec;
-            }
-            let mut kv = [0f64; HD];
-            for i in 0..HD {
-                for j in 0..HD {
-                    kv[j] += st[i * HD + j] * kt[i] as f64;
-                }
-            }
-            let delta: [f64; HD] = std::array::from_fn(|j| (vt[j] as f64 - kv[j]) * bt);
-            for i in 0..HD {
-                for j in 0..HD {
-                    st[i * HD + j] += kt[i] as f64 * delta[j];
-                }
-            }
-            for j in 0..HD {
-                let mut o = 0f64;
-                for i in 0..HD {
-                    o += st[i * HD + j] * qt[i] as f64;
-                }
-                core[r * VAL_DIM + h * HD + j] = o as f32;
-            }
-        }
+    let mut s = vec![0f64; NV * HD * HD];
+    gated_delta_cfg(q, k, v, beta, g, t, NK, NV, HD, &mut s)
+}
+
+/// Config-driven single-GDN-layer reference forward routed through [`crate::trunk`]'s canonical
+/// kernels (`conv1d_silu_cfg`, `l2norm_qk_split_cfg`, `gated_delta_cfg`, `gated_rmsnorm_silu_cfg`,
+/// `swiglu_mlp_clear_traced_cfg`), returning every intermediate in [`RefOut`].
+pub fn reference_forward_cfg<P: Proj>(cfg: &BonsaiConfig, m: &Layer0<P>, x0: &[f32], t: usize) -> RefOut {
+    let (d, nk, nv, hd, qkv_dim, conv_k, hb, eps) = (
+        cfg.hidden_size,
+        cfg.linear_num_key_heads,
+        cfg.linear_num_value_heads,
+        cfg.linear_head_dim,
+        cfg.qkv_dim(),
+        cfg.linear_conv_kernel_dim,
+        cfg.hadamard_block,
+        cfg.rms_norm_eps,
+    );
+    let xn1 = rmsnorm_eps(x0, &m.ln_in, d, eps);
+    let qkv = m.qkv.apply_rotated_block(&xn1, t, hb);
+    let z = m.z.apply_rotated_block(&xn1, t, hb);
+    let a = m.a.apply(&xn1, t);
+    let b = m.b.apply(&xn1, t);
+    let conv_act = conv1d_silu_cfg(&qkv, None, &m.conv, t, qkv_dim, conv_k, None);
+    let (q, k, v) = l2norm_qk_split_cfg(&conv_act, t, nk, nv, hd, eps, None, None);
+    let beta: Vec<f32> = b.iter().map(|&x| sigmoid(x as f64) as f32).collect();
+    let g: Vec<f32> = (0..t * nv)
+        .map(|i| (-(m.a_log[i % nv] as f64).exp() * softplus(a[i] as f64 + m.dt_bias[i % nv] as f64)) as f32)
+        .collect();
+    let mut s = vec![0f64; nv * hd * hd];
+    let core = gated_delta_cfg(&q, &k, &v, &beta, &g, t, nk, nv, hd, &mut s);
+    let gated = gated_rmsnorm_silu_cfg(&core, &z, &m.norm_w, hd, eps, None);
+    let gated_out = reorder_gdn_v_for_ssm_out(&gated, t, nk, nv, hd, m.gdn_v_grouped);
+    let attn = m.out.apply_rotated_block(&gated_out, t, hb);
+    let h1: Vec<f32> = x0.iter().zip(&attn).map(|(&a, &b)| a + b).collect();
+    let mlp = swiglu_mlp_clear_traced_cfg(
+        0,
+        cfg,
+        &m.ln_post,
+        &m.gate,
+        &m.up,
+        &m.down,
+        &h1,
+        t,
+        &mut LocalClearMatmul,
+        &mut None,
+    );
+    RefOut {
+        t,
+        x0: x0.to_vec(),
+        xn1,
+        qkv,
+        conv_act,
+        q,
+        k,
+        beta,
+        g,
+        core,
+        gated,
+        attn,
+        h1,
+        xn2: mlp.xn2,
+        gate: mlp.gate,
+        act: mlp.act,
+        down: mlp.down,
+        y: mlp.y,
     }
-    core
 }
 
 pub fn reference_forward(m: &Layer0, x0: &[f32], t: usize) -> RefOut {
-    let xn1 = rmsnorm(x0, &m.ln_in, D);
-    let qkv = m.qkv.apply_rotated(&xn1, t);
-    let z = m.z.apply_rotated(&xn1, t);
-    let a = m.a.apply(&xn1, t);
-    let b = m.b.apply(&xn1, t);
-    let conv_act = conv_silu(m, &qkv, t);
-    let (mut q, mut k, mut v) = (vec![0f32; t * KEY_DIM], vec![0f32; t * KEY_DIM], vec![0f32; t * VAL_DIM]);
-    for r in 0..t {
-        let row = &conv_act[r * QKV..(r + 1) * QKV];
-        q[r * KEY_DIM..(r + 1) * KEY_DIM].copy_from_slice(&row[..KEY_DIM]);
-        k[r * KEY_DIM..(r + 1) * KEY_DIM].copy_from_slice(&row[KEY_DIM..2 * KEY_DIM]);
-        v[r * VAL_DIM..(r + 1) * VAL_DIM].copy_from_slice(&row[2 * KEY_DIM..]);
-        for h in 0..NK {
-            for (vec, scale) in [(&mut q, 1.0 / (HD as f64).sqrt()), (&mut k, 1.0)] {
-                let s = &mut vec[r * KEY_DIM + h * HD..r * KEY_DIM + (h + 1) * HD];
-                let inv = 1.0 / (s.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() + EPS).sqrt();
-                for x in s.iter_mut() {
-                    *x = (*x as f64 * inv * scale) as f32;
-                }
-            }
-        }
-    }
-    let beta: Vec<f32> = b.iter().map(|&x| sigmoid(x as f64) as f32).collect();
-    let g: Vec<f32> = (0..t * NV).map(|i| (-(m.a_log[i % NV] as f64).exp() * softplus(a[i] as f64 + m.dt_bias[i % NV] as f64)) as f32).collect();
-    let core = gated_delta(&q, &k, &v, &beta, &g, t);
-    let mut gated = core.clone();
-    for (cr, zr) in gated.chunks_exact_mut(HD).zip(z.chunks_exact(HD)) {
-        let inv = 1.0 / (cr.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / HD as f64 + EPS).sqrt();
-        for ((c, &w), &zg) in cr.iter_mut().zip(&m.norm_w).zip(zr) {
-            *c = (*c as f64 * inv * w as f64 * silu(zg as f64)) as f32;
-        }
-    }
-    let gated_out = reorder_gdn_v_for_ssm_out(&gated, t, NK, NV, HD, m.gdn_v_grouped);
-    let attn = m.out.apply_rotated(&gated_out, t);
-    let h1: Vec<f32> = x0.iter().zip(&attn).map(|(&a, &b)| a + b).collect();
-    let xn2 = rmsnorm(&h1, &m.ln_post, D);
-    let gate = m.gate.apply_rotated(&xn2, t);
-    let up = m.up.apply_rotated(&xn2, t);
-    let act: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| (silu(g as f64) * u as f64) as f32).collect();
-    let down = m.down.apply_rotated(&act, t);
-    let y: Vec<f32> = h1.iter().zip(&down).map(|(&a, &b)| a + b).collect();
-    RefOut { t, x0: x0.to_vec(), xn1, qkv, conv_act, q, k, beta, g, core, gated, attn, h1, xn2, gate, act, down, y }
+    let mut cfg = BonsaiConfig::bonsai_27b();
+    cfg.gdn_v_grouped = m.gdn_v_grouped;
+    reference_forward_cfg(&cfg, m, x0, t)
 }
 
 /// Root path of token `i` (`parents[i] < i`, `u32::MAX` for none), from the first token to `i`.
@@ -695,10 +634,10 @@ pub fn root_path(parents: &[u32], i: usize) -> Vec<usize> {
 }
 
 /// Reference forward of a token forest (a prompt chain and a draft tree in one batch): every token's row is the last
-/// row of [`reference_forward`]'s chain recurrences run over that token's root path alone. The per-token stages (norms,
-/// projections, gates, MLP) are computed once per token; the conv and the gated delta rule, the only stages that mix
-/// tokens, run [`conv_silu`] and [`gated_delta`] on the gathered path. Nothing here knows about pairs or masks.
+/// row of [`reference_forward`]'s chain recurrences run over that token's root path alone.
 pub fn reference_forward_tree(m: &Layer0, x0: &[f32], parents: &[u32]) -> RefOut {
+    let mut cfg = BonsaiConfig::bonsai_27b();
+    cfg.gdn_v_grouped = m.gdn_v_grouped;
     let t = parents.len();
     let xn1 = rmsnorm(x0, &m.ln_in, D);
     let qkv = m.qkv.apply_rotated(&xn1, t);
@@ -706,31 +645,25 @@ pub fn reference_forward_tree(m: &Layer0, x0: &[f32], parents: &[u32]) -> RefOut
     let a = m.a.apply(&xn1, t);
     let b = m.b.apply(&xn1, t);
     let beta: Vec<f32> = b.iter().map(|&x| sigmoid(x as f64) as f32).collect();
-    let g: Vec<f32> = (0..t * NV).map(|i| (-(m.a_log[i % NV] as f64).exp() * softplus(a[i] as f64 + m.dt_bias[i % NV] as f64)) as f32).collect();
-    let gather = |v: &[f32], w: usize, path: &[usize]| -> Vec<f32> { path.iter().flat_map(|&r| v[r * w..(r + 1) * w].iter().copied()).collect() };
+    let g: Vec<f32> = (0..t * NV)
+        .map(|i| (-(m.a_log[i % NV] as f64).exp() * softplus(a[i] as f64 + m.dt_bias[i % NV] as f64)) as f32)
+        .collect();
+    let gather = |v: &[f32], w: usize, path: &[usize]| -> Vec<f32> {
+        path.iter().flat_map(|&r| v[r * w..(r + 1) * w].iter().copied()).collect()
+    };
     let rows = par_map(t, |i| {
         let path = root_path(parents, i);
         let l = path.len();
         let ca = conv_silu(m, &gather(&qkv, QKV, &path), l);
-        let (mut q, mut k, mut v) = (vec![0f32; l * KEY_DIM], vec![0f32; l * KEY_DIM], vec![0f32; l * VAL_DIM]);
-        for r in 0..l {
-            let row = &ca[r * QKV..(r + 1) * QKV];
-            q[r * KEY_DIM..(r + 1) * KEY_DIM].copy_from_slice(&row[..KEY_DIM]);
-            k[r * KEY_DIM..(r + 1) * KEY_DIM].copy_from_slice(&row[KEY_DIM..2 * KEY_DIM]);
-            v[r * VAL_DIM..(r + 1) * VAL_DIM].copy_from_slice(&row[2 * KEY_DIM..]);
-            for h in 0..NK {
-                for (vec, scale) in [(&mut q, 1.0 / (HD as f64).sqrt()), (&mut k, 1.0)] {
-                    let s = &mut vec[r * KEY_DIM + h * HD..r * KEY_DIM + (h + 1) * HD];
-                    let inv = 1.0 / (s.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() + EPS).sqrt();
-                    for x in s.iter_mut() {
-                        *x = (*x as f64 * inv * scale) as f32;
-                    }
-                }
-            }
-        }
+        let (q, k, v) = l2norm_qk_split_cfg(&ca, l, NK, NV, HD, EPS, None, None);
         let core = gated_delta(&q, &k, &v, &gather(&beta, NV, &path), &gather(&g, NV, &path), l);
         let last = l - 1;
-        (ca[last * QKV..l * QKV].to_vec(), q[last * KEY_DIM..l * KEY_DIM].to_vec(), k[last * KEY_DIM..l * KEY_DIM].to_vec(), core[last * VAL_DIM..l * VAL_DIM].to_vec())
+        (
+            ca[last * QKV..l * QKV].to_vec(),
+            q[last * KEY_DIM..l * KEY_DIM].to_vec(),
+            k[last * KEY_DIM..l * KEY_DIM].to_vec(),
+            core[last * VAL_DIM..l * VAL_DIM].to_vec(),
+        )
     });
     let (mut conv_act, mut q, mut k, mut core) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (c, qq, kk, co) in rows {
@@ -739,31 +672,40 @@ pub fn reference_forward_tree(m: &Layer0, x0: &[f32], parents: &[u32]) -> RefOut
         k.extend(kk);
         core.extend(co);
     }
-    let mut gated = core.clone();
-    for (cr, zr) in gated.chunks_exact_mut(HD).zip(z.chunks_exact(HD)) {
-        let inv = 1.0 / (cr.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / HD as f64 + EPS).sqrt();
-        for ((c, &w), &zg) in cr.iter_mut().zip(&m.norm_w).zip(zr) {
-            *c = (*c as f64 * inv * w as f64 * silu(zg as f64)) as f32;
-        }
-    }
+    let gated = gated_rmsnorm_silu_cfg(&core, &z, &m.norm_w, HD, EPS, None);
     let gated_out = reorder_gdn_v_for_ssm_out(&gated, t, NK, NV, HD, m.gdn_v_grouped);
     let attn = m.out.apply_rotated(&gated_out, t);
     let h1: Vec<f32> = x0.iter().zip(&attn).map(|(&a, &b)| a + b).collect();
-    let xn2 = rmsnorm(&h1, &m.ln_post, D);
-    let gate = m.gate.apply_rotated(&xn2, t);
-    let up = m.up.apply_rotated(&xn2, t);
-    let act: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| (silu(g as f64) * u as f64) as f32).collect();
-    let down = m.down.apply_rotated(&act, t);
-    let y: Vec<f32> = h1.iter().zip(&down).map(|(&a, &b)| a + b).collect();
-    RefOut { t, x0: x0.to_vec(), xn1, qkv, conv_act, q, k, beta, g, core, gated, attn, h1, xn2, gate, act, down, y }
-}
-
-pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
-    for (&x, &y) in a.iter().zip(b) {
-        ab += x as f64 * y as f64;
-        aa += (x as f64).powi(2);
-        bb += (y as f64).powi(2);
+    let mlp = swiglu_mlp_clear_traced_cfg(
+        0,
+        &cfg,
+        &m.ln_post,
+        &m.gate,
+        &m.up,
+        &m.down,
+        &h1,
+        t,
+        &mut LocalClearMatmul,
+        &mut None,
+    );
+    RefOut {
+        t,
+        x0: x0.to_vec(),
+        xn1,
+        qkv,
+        conv_act,
+        q,
+        k,
+        beta,
+        g,
+        core,
+        gated,
+        attn,
+        h1,
+        xn2: mlp.xn2,
+        gate: mlp.gate,
+        act: mlp.act,
+        down: mlp.down,
+        y: mlp.y,
     }
-    ab / (aa.sqrt() * bb.sqrt()).max(1e-300)
 }

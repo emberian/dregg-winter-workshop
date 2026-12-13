@@ -1,0 +1,1056 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Zero-alloc `#![no_std]` Interchain / Multichain Post-Quantum `DreggFi` Codec & Settlement Engine
+//! (`Solana DRGPOOL5 <-> Layerless Spine <-> EVM DreggFiVault <-> pqtlsn GramPredicateAttestation`).
+//!
+//! Bit-exact ABI and pure-Keccak-256 hash parity with `dreggference/evm/src/{DreggFiTypes.sol,
+//! DreggFiVault.sol, DreggFiSpineBridge.sol}` and `PanZk.ZkLean.SemVmBook` (`DRGLINK/BUS/v1` `commit48`).
+
+#[cfg(feature = "alloc")]
+use alloc::collections::{BTreeMap, BTreeSet};
+
+use dsig_field::keccak::{keccak_p12, State};
+
+use crate::anon_pool::keccak256_hash;
+use crate::pool5::pool5_scope;
+
+/// Native ETH / native asset sentinel (`[0u8; 32]`), matching `DreggFiTypes.NATIVE_ASSET` and `NATIVE_SOL_MINT`.
+pub const INTERCHAIN_NATIVE_ASSET: [u8; 32] = [0u8; 32];
+
+/// Pure-Keccak 4-ary EVM shielded note tree depth (`4^12 = 16,777,216` notes, matching `DRGPOOL5`).
+pub const EVM_QUAD_DEPTH: usize = 12;
+
+/// Canonical `DRGLINK/BUS/v1` first domain word (`"DRGLINK/"` LE), matching `panzk_zkvm::DOM_DRGLINK_A`.
+pub const DOM_DRGLINK_A: u64 = 0x2F4B_4E49_4C47_5244;
+/// Canonical `DRGLINK/BUS/v1` second domain word (`"BUS/v1\0\0"` LE), matching `panzk_zkvm::DOM_DRGLINK_B`.
+pub const DOM_DRGLINK_B: u64 = 0x0000_3176_2F53_5542;
+
+/// Domain separators matching `DreggFiTypes.sol` byte-for-byte.
+pub const EVM_POOL_SCOPE_DOMAIN: &[u8] = b"DRGPOOL5/EVM/SCOPE/v1";
+pub const SPINE_SCOPE_DOMAIN: &[u8] = b"DRGPOOL5/SPINE/SCOPE/v1";
+pub const PQTLSN_SCOPE_DOMAIN: &[u8] = b"DRGPOOL5/PQTLSN/SCOPE/v1";
+pub const EVM_NOTE_TAG: &[u8; 7] = b"DRGPN5K";
+pub const EVM_QUAD_NODE_TAG: &[u8; 7] = b"DRGQN5K";
+pub const EVM_NULLIFIER_TAG: &[u8; 7] = b"DRGNF5K";
+pub const EVM_PROCEEDS_SALT_DOMAIN: &[u8] = b"DRGCOREC/EVM/PSALT/v1";
+pub const EVM_REMAINDER_SALT_DOMAIN: &[u8] = b"DRGCOREC/EVM/RSALT/v1";
+pub const EVM_LOCAL_TERMS_DOMAIN: &[u8] = b"DRGCOREC/EVM/TERMS/v1";
+pub const XC_TERMS_DOMAIN: &[u8] = b"DRGXC/TERMS/v1";
+pub const XC_FILLKEY_DOMAIN: &[u8] = b"DRGXC/FILLKEY/v1";
+pub const EVM_SPINE_TIP_DOMAIN: &[u8] = b"DRGSPT04/EVM/TIP/v1";
+pub const EVM_OUTBOX_LEAF_DOMAIN: &[u8] = b"DRGSPV02/EVM/OUTBOX/v1";
+pub const EVM_MERKLE_NODE_DOMAIN: &[u8] = b"DRGSPV02/EVM/NODE/v1";
+pub const PQTLSN_GRAM_PREDICATE_DOMAIN: &[u8] = b"DRGFI/PQTLSN/GRAM/v1";
+
+/// Settlement rail / chain family identifier.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainKind {
+    Evm = 1,
+    Solana = 2,
+    LayerlessSpine = 3,
+    PqTlsnRail = 4,
+}
+
+/// Errors raised by cross-chain `CoReceipt` validation, `pqtlsn` predicate matching, and settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterchainError {
+    InvalidTerms,
+    ScopeMismatch,
+    OrderExpired,
+    NotYetExpired,
+    ShortfallBuyDelivered,
+    ProceedsCommitmentMismatch,
+    BusCommitMismatch,
+    UnknownOutboxRoot,
+    OutboxNonceAlreadySpent,
+    InvalidMerkleProof,
+    IntentAlreadyExists,
+    IntentNotOpen,
+    IntentAlreadySettled,
+    FillAfterExpiry,
+    InvalidTipRoot,
+    Overflow,
+}
+
+#[inline]
+fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+#[inline]
+fn is_zero_bytes(b: &[u8]) -> bool {
+    let mut acc = 0u8;
+    for &x in b {
+        acc |= x;
+    }
+    acc == 0
+}
+
+#[inline]
+fn keccak_cat_512(parts: &[&[u8]]) -> [u8; 32] {
+    let mut buf = [0u8; 512];
+    let mut at = 0usize;
+    for p in parts {
+        buf[at..at + p.len()].copy_from_slice(p);
+        at += p.len();
+    }
+    keccak256_hash(&buf[..at])
+}
+
+// -------------------------------------------------------------------------------------------------
+// Chain & Pool Scope Constructors (Disjoint Domain Prefixes)
+// -------------------------------------------------------------------------------------------------
+
+/// Domain-separated EVM `DreggFiVault` `poolScope`, bit-identical to `DreggFiTypes.evmPoolScope`:
+/// `keccak256("DRGPOOL5/EVM/SCOPE/v1" || chain_id_be8 || vault_addr_20 || pool_id_32)`.
+pub fn evm_pool_scope(chain_id: u64, vault_addr: &[u8; 20], pool_id: &[u8; 32]) -> [u8; 32] {
+    keccak_cat_512(&[EVM_POOL_SCOPE_DOMAIN, &chain_id.to_be_bytes(), vault_addr, pool_id])
+}
+
+/// Canonical Solana `DRGPOOL5` `pool_scope` (reuses `crate::pool5::pool5_scope`).
+pub fn solana_pool_scope(
+    program_id: &[u8; 32],
+    cluster_genesis: &[u8; 32],
+    pool_id: &[u8; 32],
+) -> [u8; 32] {
+    pool5_scope(program_id, cluster_genesis, pool_id)
+}
+
+/// Domain-separated Layerless Spine scope, bit-identical to `DreggFiSpineBridge.spineScope`:
+/// `keccak256("DRGPOOL5/SPINE/SCOPE/v1" || spine_id_32 || genesis_tip_root_32)`.
+pub fn layerless_spine_scope(spine_id: &[u8; 32], genesis_tip_root: &[u8; 32]) -> [u8; 32] {
+    keccak_cat_512(&[SPINE_SCOPE_DOMAIN, spine_id, genesis_tip_root])
+}
+
+/// Domain-separated `pqtlsn` off-chain fiat settlement rail scope (Wise / SEPA / bank API):
+/// `keccak256("DRGPOOL5/PQTLSN/SCOPE/v1" || committee_digest_32 || server_id_32)`.
+pub fn pqtlsn_rail_scope(committee_digest: &[u8; 32], server_id: &[u8; 32]) -> [u8; 32] {
+    keccak_cat_512(&[PQTLSN_SCOPE_DOMAIN, committee_digest, server_id])
+}
+
+/// Encode a 20-byte EVM ERC-20 address as a 32-byte canonical asset ID (left-padded with 12 zeros,
+/// bit-identical to `DreggFiTypes.assetFromToken`).
+pub fn evm_asset_from_token(token_addr: &[u8; 20]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[12..32].copy_from_slice(token_addr);
+    out
+}
+
+// -------------------------------------------------------------------------------------------------
+// Pure-Keccak EVM `DRGPOOL5`-Compatible Note, 4-ary Tree, Nullifier & B1-Hardened Salts
+// -------------------------------------------------------------------------------------------------
+
+/// `DRGPOOL5`-compatible shielded note for EVM pure-Keccak custody (`amount: u128` fits both
+/// 18-decimal wei and Solana 64-bit lamports/SPL units losslessly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvmDreggFiNote {
+    pub asset: [u8; 32],
+    pub amount: u128,
+    pub owner_root: [u8; 32],
+    pub app_tag: [u8; 32],
+    pub salt: [u8; 24],
+}
+
+impl EvmDreggFiNote {
+    /// Bit-identical to `DreggFiTypes.noteCommitment`.
+    pub fn commitment(&self) -> [u8; 32] {
+        keccak_cat_512(&[
+            EVM_NOTE_TAG,
+            &self.asset,
+            &self.amount.to_be_bytes(),
+            &self.owner_root,
+            &self.app_tag,
+            &self.salt,
+        ])
+    }
+}
+
+/// Bit-identical to `DreggFiTypes.quadNodeHash`.
+pub fn evm_quad_node_hash(children: &[[u8; 32]; 4]) -> [u8; 32] {
+    keccak_cat_512(&[EVM_QUAD_NODE_TAG, &children[0], &children[1], &children[2], &children[3]])
+}
+
+/// Empty-subtree roots `zeros[0..=EVM_QUAD_DEPTH]` matching `DreggFiVault.zeroHashes`.
+pub fn evm_quad_zero_hashes() -> [[u8; 32]; EVM_QUAD_DEPTH + 1] {
+    let mut zeros = [[0u8; 32]; EVM_QUAD_DEPTH + 1];
+    let mut lvl = 1;
+    while lvl <= EVM_QUAD_DEPTH {
+        zeros[lvl] = evm_quad_node_hash(&[zeros[lvl - 1]; 4]);
+        lvl += 1;
+    }
+    zeros
+}
+
+/// Bit-identical to `DreggFiTypes.noteNullifier`.
+pub fn evm_note_nullifier(
+    sk_or_fill_key: &[u8; 32],
+    cm: &[u8; 32],
+    leaf_index: u64,
+    pool_scope: &[u8; 32],
+) -> [u8; 32] {
+    keccak_cat_512(&[EVM_NULLIFIER_TAG, sk_or_fill_key, cm, &leaf_index.to_be_bytes(), pool_scope])
+}
+
+/// B1-hardened deterministic 24-byte proceeds salt, bit-identical to `DreggFiTypes.deriveProceedsSalt`.
+pub fn evm_derive_proceeds_salt(
+    fill_tag: &[u8; 32],
+    nullifier: &[u8; 32],
+    pool_scope: &[u8; 32],
+) -> [u8; 24] {
+    let h = keccak_cat_512(&[EVM_PROCEEDS_SALT_DOMAIN, fill_tag, nullifier, pool_scope]);
+    let mut out = [0u8; 24];
+    out.copy_from_slice(&h[0..24]);
+    out
+}
+
+/// Deterministic 24-byte remainder salt, bit-identical to `DreggFiTypes.deriveRemainderSalt`.
+pub fn evm_derive_remainder_salt(
+    nullifier: &[u8; 32],
+    rem_after: u128,
+    pool_scope: &[u8; 32],
+) -> [u8; 24] {
+    let h = keccak_cat_512(&[EVM_REMAINDER_SALT_DOMAIN, nullifier, &rem_after.to_be_bytes(), pool_scope]);
+    let mut out = [0u8; 24];
+    out.copy_from_slice(&h[0..24]);
+    out
+}
+
+/// Local EVM `CoReceipt` terms matching `DreggFiTypes.LocalCoReceiptTerms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvmLocalCoReceiptTerms {
+    pub sell_asset: [u8; 32],
+    pub buy_asset: [u8; 32],
+    pub total_sell: u128,
+    pub start_min_buy: u128,
+    pub end_min_buy: u128,
+    pub auction_start: u64,
+    pub auction_end: u64,
+    pub expiry_timestamp: u64,
+    pub min_lot: u128,
+    pub receive_precommit: [u8; 32],
+    pub owner_root: [u8; 32],
+    pub bus_port_commit: [u8; 32],
+    pub nonce: [u8; 32],
+}
+
+impl EvmLocalCoReceiptTerms {
+    /// Bit-identical to `DreggFiTypes.localCoReceiptAppTag`.
+    pub fn app_tag(&self) -> [u8; 32] {
+        keccak_cat_512(&[
+            EVM_LOCAL_TERMS_DOMAIN,
+            &self.sell_asset,
+            &self.buy_asset,
+            &self.total_sell.to_be_bytes(),
+            &self.start_min_buy.to_be_bytes(),
+            &self.end_min_buy.to_be_bytes(),
+            &self.auction_start.to_be_bytes(),
+            &self.auction_end.to_be_bytes(),
+            &self.expiry_timestamp.to_be_bytes(),
+            &self.min_lot.to_be_bytes(),
+            &self.receive_precommit,
+            &self.owner_root,
+            &self.bus_port_commit,
+            &self.nonce,
+        ])
+    }
+
+    /// Exact integer ceiling Dutch-auction floor matching `DreggFiTypes.minBuyForFill`.
+    pub fn min_buy_for_fill(&self, sold: u128, now_ts: u64) -> Result<u128, InterchainError> {
+        if ct_eq_slice(&self.sell_asset, &self.buy_asset)
+            || self.total_sell == 0
+            || self.end_min_buy == 0
+            || self.start_min_buy < self.end_min_buy
+            || self.min_lot == 0
+            || self.min_lot > self.total_sell
+            || self.auction_start > self.auction_end
+            || self.auction_end > self.expiry_timestamp
+            || is_zero_bytes(&self.receive_precommit)
+            || is_zero_bytes(&self.owner_root)
+            || is_zero_bytes(&self.nonce)
+        {
+            return Err(InterchainError::InvalidTerms);
+        }
+        if now_ts > self.expiry_timestamp {
+            return Err(InterchainError::OrderExpired);
+        }
+        if sold == 0 || sold > self.total_sell {
+            return Err(InterchainError::InvalidTerms);
+        }
+        let full_floor: u128 = if now_ts <= self.auction_start || self.auction_start == self.auction_end {
+            self.start_min_buy
+        } else if now_ts >= self.auction_end {
+            self.end_min_buy
+        } else {
+            let elapsed = u128::from(now_ts - self.auction_start);
+            let span = u128::from(self.auction_end - self.auction_start);
+            let drop = self.start_min_buy - self.end_min_buy;
+            self.start_min_buy - (drop.checked_mul(elapsed).ok_or(InterchainError::Overflow)? / span)
+        };
+        let num = sold.checked_mul(full_floor).ok_or(InterchainError::Overflow)?;
+        let ceil_buy = num
+            .checked_add(self.total_sell - 1)
+            .ok_or(InterchainError::Overflow)?
+            / self.total_sell;
+        Ok(ceil_buy)
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Canonical `DRGLINK/BUS/v1` `commit48` Bridge (Bit-Exact Parity with `panzk-zkvm` / Lean SemVmBook)
+// -------------------------------------------------------------------------------------------------
+
+/// Single-block 64-byte `TurboShake12` sponge (`domain = 0x1F`, `rounds = 12`), bit-identical to
+/// `panzk_zkvm::ts12`.
+#[inline]
+pub fn ts12_words(inputs: [u64; 8]) -> [u64; 4] {
+    let mut st: State = [0u64; 25];
+    st[..8].copy_from_slice(&inputs);
+    st[8] = 0x1F;
+    st[16] = 1u64 << 63;
+    keccak_p12(&mut st);
+    [st[0], st[1], st[2], st[3]]
+}
+
+#[inline]
+fn words_to_digest48(words: [u64; 6]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    for i in 0..6 {
+        out[8 * i..8 * i + 8].copy_from_slice(&words[i].to_le_bytes());
+    }
+    out
+}
+
+/// Salted 384-bit (`48 B`) `DRGLINK/BUS/v1` commitment, bit-identical to
+/// `panzk_zkvm::drglink_bus_commit48` and `PanZk.ZkLean.SemVmBook`!
+pub fn drglink_bus_commit48(schema: u64, payload: [u64; 4], salt: [u64; 4]) -> [u8; 48] {
+    let sh = ts12_words([
+        DOM_DRGLINK_A,
+        DOM_DRGLINK_B,
+        schema,
+        salt[0],
+        salt[1],
+        salt[2],
+        salt[3],
+        6,
+    ]);
+    let c_lo = ts12_words([
+        sh[0],
+        sh[1],
+        sh[2],
+        sh[3],
+        payload[0],
+        payload[1],
+        payload[2],
+        payload[3],
+    ]);
+    let c_hi = ts12_words([
+        DOM_DRGLINK_A ^ 1,
+        schema,
+        payload[0] ^ salt[0],
+        payload[1] ^ salt[1],
+        payload[2] ^ salt[2],
+        payload[3] ^ salt[3],
+        c_lo[0],
+        c_lo[1],
+    ]);
+    words_to_digest48([c_lo[0], c_lo[1], c_lo[2], c_lo[3], c_hi[0], c_hi[1]])
+}
+
+/// Split a `48 B` `DRGLINK/BUS/v1` commitment into `(lo32, hi16)` for Solidity calldata.
+pub fn split_commit48(c: &[u8; 48]) -> ([u8; 32], [u8; 16]) {
+    let mut lo = [0u8; 32];
+    let mut hi = [0u8; 16];
+    lo.copy_from_slice(&c[0..32]);
+    hi.copy_from_slice(&c[32..48]);
+    (lo, hi)
+}
+
+/// Join `(lo32, hi16)` from Solidity calldata back into a `48 B` `DRGLINK/BUS/v1` commitment.
+pub fn join_commit48(lo: &[u8; 32], hi: &[u8; 16]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    out[0..32].copy_from_slice(lo);
+    out[32..48].copy_from_slice(hi);
+    out
+}
+
+// -------------------------------------------------------------------------------------------------
+// Cross-Chain `CoReceipt` Terms (`Solana <-> Layerless Spine <-> EVM <-> pqtlsn`)
+// -------------------------------------------------------------------------------------------------
+
+/// Canonical cross-chain `CoReceipt` terms shared bit-for-bit between Solana `DRGPOOL5`, Layerless
+/// Spine, EVM `DreggFiVault`, and `pqtlsn` off-chain fiat rails!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrossChainCoReceiptTerms {
+    pub origin_chain_scope: [u8; 32],
+    pub target_chain_scope: [u8; 32],
+    pub origin_nullifier: [u8; 32],
+    pub sell_asset: [u8; 32],
+    pub sell_amount: u128,
+    pub buy_asset: [u8; 32],
+    pub min_buy_amount: u128,
+    pub receive_precommit: [u8; 32],
+    pub owner_root: [u8; 32],
+    pub target_proceeds_cm: [u8; 32],
+    pub expiry_timestamp: u64,
+    pub drglink_bus_commit48: [u8; 48],
+    pub nonce: [u8; 32],
+}
+
+impl CrossChainCoReceiptTerms {
+    /// Exact canonical packed byte length (`384 B`, matching Solidity `abi.encodePacked` field order).
+    pub const LEN: usize = 32 * 9 + 16 * 2 + 8 + 48;
+
+    pub fn validate(&self) -> Result<(), InterchainError> {
+        if is_zero_bytes(&self.origin_chain_scope)
+            || is_zero_bytes(&self.target_chain_scope)
+            || ct_eq_slice(&self.origin_chain_scope, &self.target_chain_scope)
+            || is_zero_bytes(&self.origin_nullifier)
+            || self.sell_amount == 0
+            || self.min_buy_amount == 0
+            || is_zero_bytes(&self.receive_precommit)
+            || is_zero_bytes(&self.owner_root)
+            || self.expiry_timestamp == 0
+            || is_zero_bytes(&self.nonce)
+        {
+            return Err(InterchainError::InvalidTerms);
+        }
+        Ok(())
+    }
+
+    /// Encode in exact Solidity `abi.encodePacked` big-endian field layout (`384 B`).
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        let mut p = 0usize;
+        out[p..p + 32].copy_from_slice(&self.origin_chain_scope);
+        p += 32;
+        out[p..p + 32].copy_from_slice(&self.target_chain_scope);
+        p += 32;
+        out[p..p + 32].copy_from_slice(&self.origin_nullifier);
+        p += 32;
+        out[p..p + 32].copy_from_slice(&self.sell_asset);
+        p += 32;
+        out[p..p + 16].copy_from_slice(&self.sell_amount.to_be_bytes());
+        p += 16;
+        out[p..p + 32].copy_from_slice(&self.buy_asset);
+        p += 32;
+        out[p..p + 16].copy_from_slice(&self.min_buy_amount.to_be_bytes());
+        p += 16;
+        out[p..p + 32].copy_from_slice(&self.receive_precommit);
+        p += 32;
+        out[p..p + 32].copy_from_slice(&self.owner_root);
+        p += 32;
+        out[p..p + 32].copy_from_slice(&self.target_proceeds_cm);
+        p += 32;
+        out[p..p + 8].copy_from_slice(&self.expiry_timestamp.to_be_bytes());
+        p += 8;
+        out[p..p + 48].copy_from_slice(&self.drglink_bus_commit48);
+        p += 48;
+        out[p..p + 32].copy_from_slice(&self.nonce);
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::LEN {
+            return None;
+        }
+        fn take32(src: &[u8], p: &mut usize) -> [u8; 32] {
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&src[*p..*p + 32]);
+            *p += 32;
+            a
+        }
+        let mut p = 0usize;
+        let origin_chain_scope = take32(src, &mut p);
+        let target_chain_scope = take32(src, &mut p);
+        let origin_nullifier = take32(src, &mut p);
+        let sell_asset = take32(src, &mut p);
+        let sell_amount = u128::from_be_bytes(src[p..p + 16].try_into().ok()?);
+        p += 16;
+        let buy_asset = take32(src, &mut p);
+        let min_buy_amount = u128::from_be_bytes(src[p..p + 16].try_into().ok()?);
+        p += 16;
+        let receive_precommit = take32(src, &mut p);
+        let owner_root = take32(src, &mut p);
+        let target_proceeds_cm = take32(src, &mut p);
+        let expiry_timestamp = u64::from_be_bytes(src[p..p + 8].try_into().ok()?);
+        p += 8;
+        let mut drglink_bus_commit48 = [0u8; 48];
+        drglink_bus_commit48.copy_from_slice(&src[p..p + 48]);
+        p += 48;
+        let nonce = take32(src, &mut p);
+        Some(Self {
+            origin_chain_scope,
+            target_chain_scope,
+            origin_nullifier,
+            sell_asset,
+            sell_amount,
+            buy_asset,
+            min_buy_amount,
+            receive_precommit,
+            owner_root,
+            target_proceeds_cm,
+            expiry_timestamp,
+            drglink_bus_commit48,
+            nonce,
+        })
+    }
+
+    /// Canonical `32 B` `intentId`, bit-identical to `DreggFiTypes.crossChainIntentId`.
+    pub fn intent_id(&self) -> [u8; 32] {
+        let enc = self.encode();
+        keccak_cat_512(&[XC_TERMS_DOMAIN, &enc])
+    }
+
+    /// Canonical `32 B` `fillKey`, bit-identical to `DreggFiTypes.crossChainFillKey`.
+    pub fn fill_key(&self) -> [u8; 32] {
+        let id = self.intent_id();
+        keccak_cat_512(&[XC_FILLKEY_DOMAIN, &id, &self.target_chain_scope])
+    }
+
+    /// Deterministic B1-hardened target EVM `BuyProceedsNote` commitment for `buy_delivered`.
+    pub fn expected_evm_target_proceeds_cm(&self, buy_delivered: u128) -> [u8; 32] {
+        let fk = self.fill_key();
+        let salt = evm_derive_proceeds_salt(&fk, &self.origin_nullifier, &self.target_chain_scope);
+        EvmDreggFiNote {
+            asset: self.buy_asset,
+            amount: buy_delivered,
+            owner_root: self.receive_precommit,
+            app_tag: [0u8; 32],
+            salt,
+        }
+        .commitment()
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// `pqtlsn` `GramPredicateAttestation` (Wise / SEPA Fiat Settlement Discharge over `DRGLINK/BUS/v1`)
+// -------------------------------------------------------------------------------------------------
+
+/// Post-quantum `(t, N)` notary-committee `pqtlsn` HTTPS predicate attestation discharging an
+/// off-chain fiat payment (e.g., Wise / SEPA instant transfer) against a `CrossChainCoReceiptTerms`
+/// via matching 48-byte `DRGLINK/BUS/v1` commitment!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GramPredicateAttestation {
+    pub committee_digest: [u8; 32],
+    pub server_id: [u8; 32],
+    pub template_hash: [u8; 32],
+    pub predicate_id: u64,
+    pub amount_minor_units: u128,
+    pub currency_iso3: [u8; 4],
+    pub payment_ref_hash: [u8; 32],
+    pub attested_timestamp: u64,
+    pub bus_schema: u64,
+    pub bus_salt: [u64; 4],
+}
+
+impl GramPredicateAttestation {
+    pub fn rail_scope(&self) -> [u8; 32] {
+        pqtlsn_rail_scope(&self.committee_digest, &self.server_id)
+    }
+
+    pub fn statement_digest(&self) -> [u8; 32] {
+        keccak_cat_512(&[
+            PQTLSN_GRAM_PREDICATE_DOMAIN,
+            &self.committee_digest,
+            &self.server_id,
+            &self.template_hash,
+            &self.predicate_id.to_be_bytes(),
+            &self.amount_minor_units.to_be_bytes(),
+            &self.currency_iso3,
+            &self.payment_ref_hash,
+            &self.attested_timestamp.to_be_bytes(),
+        ])
+    }
+
+    /// Canonical 48-byte `DRGLINK/BUS/v1` commitment derived from `statement_digest` and `bus_salt`.
+    pub fn drglink_bus_commit48(&self) -> [u8; 48] {
+        let d = self.statement_digest();
+        let payload: [u64; 4] = [
+            u64::from_le_bytes(d[0..8].try_into().unwrap()),
+            u64::from_le_bytes(d[8..16].try_into().unwrap()),
+            u64::from_le_bytes(d[16..24].try_into().unwrap()),
+            u64::from_le_bytes(d[24..32].try_into().unwrap()),
+        ];
+        drglink_bus_commit48(self.bus_schema, payload, self.bus_salt)
+    }
+
+    /// Verify that this `pqtlsn` fiat attestation legally discharges `terms` before expiry.
+    pub fn verify_against_terms(
+        &self,
+        terms: &CrossChainCoReceiptTerms,
+    ) -> Result<(), InterchainError> {
+        terms.validate()?;
+        if !ct_eq_slice(&self.rail_scope(), &terms.target_chain_scope) {
+            return Err(InterchainError::ScopeMismatch);
+        }
+        if self.attested_timestamp > terms.expiry_timestamp {
+            return Err(InterchainError::FillAfterExpiry);
+        }
+        if self.amount_minor_units < terms.min_buy_amount {
+            return Err(InterchainError::ShortfallBuyDelivered);
+        }
+        let commit48 = self.drglink_bus_commit48();
+        if !ct_eq_slice(&commit48, &terms.drglink_bus_commit48) {
+            return Err(InterchainError::BusCommitMismatch);
+        }
+        Ok(())
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// EVM `DreggFiSpineBridge` Tip & Outbox Parity + Interchain Settlement Verifier
+// -------------------------------------------------------------------------------------------------
+
+/// Bit-exact Rust twin of `DreggFiTypes.SpineTipFields`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvmSpineTipFields {
+    pub height: u64,
+    pub prev_tip_root: [u8; 32],
+    pub tip_root: [u8; 32],
+    pub outbox_root: [u8; 32],
+    pub nft_root: [u8; 32],
+    pub receipts_commitment: [u8; 32],
+    pub lane_vk_commitment: [u8; 32],
+    pub prev_agent_state_root: [u8; 32],
+    pub agent_state_root: [u8; 32],
+    pub payouts_total: u128,
+    pub outbox_count: u64,
+    pub batch_count: u32,
+}
+
+impl EvmSpineTipFields {
+    /// Bit-identical to `DreggFiTypes.spineTipRoot`.
+    pub fn compute_tip_root(&self) -> [u8; 32] {
+        keccak_cat_512(&[
+            EVM_SPINE_TIP_DOMAIN,
+            &self.height.to_be_bytes(),
+            &self.prev_tip_root,
+            &self.outbox_root,
+            &self.nft_root,
+            &self.receipts_commitment,
+            &self.lane_vk_commitment,
+            &self.prev_agent_state_root,
+            &self.agent_state_root,
+            &self.payouts_total.to_be_bytes(),
+            &self.outbox_count.to_be_bytes(),
+            &self.batch_count.to_be_bytes(),
+        ])
+    }
+
+    pub fn with_computed_root(mut self) -> Self {
+        self.tip_root = self.compute_tip_root();
+        self
+    }
+
+    pub fn root_matches(&self) -> bool {
+        ct_eq_slice(&self.tip_root, &self.compute_tip_root())
+    }
+}
+
+/// Bit-exact Rust twin of `DreggFiTypes.OutboxPayoutClaim`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvmOutboxPayoutClaim {
+    pub outbox_root: [u8; 32],
+    pub spine_scope: [u8; 32],
+    pub target_chain_scope: [u8; 32],
+    pub intent_id: [u8; 32],
+    pub fill_key: [u8; 32],
+    pub asset: [u8; 32],
+    pub recipient: [u8; 20],
+    pub amount: u128,
+    pub payout_nonce: [u8; 32],
+    pub fill_timestamp: u64,
+    pub drglink_bus_commit48: [u8; 48],
+}
+
+impl EvmOutboxPayoutClaim {
+    /// Bit-identical to `DreggFiTypes.outboxLeafHash`.
+    pub fn leaf_hash(&self) -> [u8; 32] {
+        let (lo, hi) = split_commit48(&self.drglink_bus_commit48);
+        keccak_cat_512(&[
+            EVM_OUTBOX_LEAF_DOMAIN,
+            &self.spine_scope,
+            &self.target_chain_scope,
+            &self.intent_id,
+            &self.fill_key,
+            &self.asset,
+            &self.recipient,
+            &self.amount.to_be_bytes(),
+            &self.payout_nonce,
+            &self.fill_timestamp.to_be_bytes(),
+            &lo,
+            &hi,
+        ])
+    }
+
+    /// Verify Keccak binary Merkle proof against `self.outbox_root` (bit-identical to `DreggFiTypes.verifyBinaryMerkle`).
+    pub fn verify_merkle_proof(&self, leaf_index: u64, siblings: &[[u8; 32]]) -> bool {
+        let mut cur = self.leaf_hash();
+        let mut idx = leaf_index;
+        for sib in siblings {
+            cur = if (idx & 1) == 0 {
+                evm_merkle_node_hash(&cur, sib)
+            } else {
+                evm_merkle_node_hash(sib, &cur)
+            };
+            idx >>= 1;
+        }
+        ct_eq_slice(&cur, &self.outbox_root)
+    }
+}
+
+/// Bit-identical to `DreggFiTypes.merkleNodeHash`.
+pub fn evm_merkle_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    keccak_cat_512(&[EVM_MERKLE_NODE_DOMAIN, left, right])
+}
+
+/// Draw `24` fresh random bytes from the OS CSPRNG (`/dev/urandom`) for shielded note salts.
+#[cfg(feature = "std")]
+pub fn fresh_os_salt24() -> std::io::Result<[u8; 24]> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    let mut out = [0u8; 24];
+    f.read_exact(&mut out)?;
+    Ok(out)
+}
+
+/// Stateful cross-chain settlement verifier enforcing mutual exclusion between target-chain solver
+/// settlement and post-expiry origin-chain maker refund across Solana, Layerless Spine, EVM, and `pqtlsn`.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+pub struct InterchainSettlementVerifier {
+    pub spine_scope: [u8; 32],
+    pub finality_grace_period: u64,
+    pub finalized_outbox_roots: BTreeSet<[u8; 32]>,
+    pub spent_outbox_nonces: BTreeSet<[u8; 32]>,
+    pub escrows: BTreeMap<[u8; 32], (CrossChainCoReceiptTerms, EscrowLifecycle)>,
+    pub filled_on_target: BTreeSet<[u8; 32]>,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscrowLifecycle {
+    Open,
+    SettledToSolver,
+    RefundedToMaker,
+}
+
+#[cfg(feature = "alloc")]
+impl InterchainSettlementVerifier {
+    pub fn new(spine_scope: [u8; 32], finality_grace_period: u64) -> Self {
+        Self {
+            spine_scope,
+            finality_grace_period,
+            finalized_outbox_roots: BTreeSet::new(),
+            spent_outbox_nonces: BTreeSet::new(),
+            escrows: BTreeMap::new(),
+            filled_on_target: BTreeSet::new(),
+        }
+    }
+
+    pub fn record_finalized_tip(&mut self, tip: &EvmSpineTipFields) -> Result<(), InterchainError> {
+        if !tip.root_matches() {
+            return Err(InterchainError::InvalidTipRoot);
+        }
+        self.finalized_outbox_roots.insert(tip.outbox_root);
+        Ok(())
+    }
+
+    pub fn escrow_on_origin(
+        &mut self,
+        terms: CrossChainCoReceiptTerms,
+        now_ts: u64,
+    ) -> Result<[u8; 32], InterchainError> {
+        terms.validate()?;
+        if terms.expiry_timestamp <= now_ts {
+            return Err(InterchainError::OrderExpired);
+        }
+        let id = terms.intent_id();
+        if self.escrows.contains_key(&id) {
+            return Err(InterchainError::IntentAlreadyExists);
+        }
+        self.escrows.insert(id, (terms, EscrowLifecycle::Open));
+        Ok(id)
+    }
+
+    /// Settle an origin-chain escrow (Solana `DRGPOOL5` or EVM `DreggFiVault`) using a finalized
+    /// Layerless Spine outbox Merkle proof of pre-expiry target fill (EVM, Solana, or `pqtlsn`!).
+    pub fn settle_origin_escrow_via_spine(
+        &mut self,
+        terms: &CrossChainCoReceiptTerms,
+        claim: &EvmOutboxPayoutClaim,
+        leaf_index: u64,
+        merkle_proof: &[[u8; 32]],
+    ) -> Result<(), InterchainError> {
+        let id = terms.intent_id();
+        let Some((esc_terms, status)) = self.escrows.get(&id).copied() else {
+            return Err(InterchainError::IntentNotOpen);
+        };
+        if status != EscrowLifecycle::Open {
+            return Err(InterchainError::IntentNotOpen);
+        }
+        if !self.finalized_outbox_roots.contains(&claim.outbox_root) {
+            return Err(InterchainError::UnknownOutboxRoot);
+        }
+        if !ct_eq_slice(&claim.spine_scope, &self.spine_scope) {
+            return Err(InterchainError::ScopeMismatch);
+        }
+        if self.spent_outbox_nonces.contains(&claim.payout_nonce) {
+            return Err(InterchainError::OutboxNonceAlreadySpent);
+        }
+        if !ct_eq_slice(&claim.intent_id, &id)
+            || !ct_eq_slice(&claim.fill_key, &esc_terms.fill_key())
+            || !ct_eq_slice(&claim.target_chain_scope, &esc_terms.target_chain_scope)
+        {
+            return Err(InterchainError::ScopeMismatch);
+        }
+        if claim.fill_timestamp > esc_terms.expiry_timestamp {
+            return Err(InterchainError::FillAfterExpiry);
+        }
+        if !ct_eq_slice(&claim.drglink_bus_commit48, &esc_terms.drglink_bus_commit48) {
+            return Err(InterchainError::BusCommitMismatch);
+        }
+        if !claim.verify_merkle_proof(leaf_index, merkle_proof) {
+            return Err(InterchainError::InvalidMerkleProof);
+        }
+
+        self.spent_outbox_nonces.insert(claim.payout_nonce);
+        self.filled_on_target.insert(id);
+        self.escrows.insert(id, (esc_terms, EscrowLifecycle::SettledToSolver));
+        Ok(())
+    }
+
+    /// Reclaim an expired origin-chain escrow strictly after `expiry + finality_grace_period`
+    /// and ONLY if no pre-expiry target fill has settled via the Layerless Spine.
+    pub fn reclaim_expired_origin_escrow(
+        &mut self,
+        terms: &CrossChainCoReceiptTerms,
+        now_ts: u64,
+    ) -> Result<(), InterchainError> {
+        let id = terms.intent_id();
+        let Some((esc_terms, status)) = self.escrows.get(&id).copied() else {
+            return Err(InterchainError::IntentNotOpen);
+        };
+        if status != EscrowLifecycle::Open {
+            return Err(InterchainError::IntentNotOpen);
+        }
+        let deadline = esc_terms
+            .expiry_timestamp
+            .checked_add(self.finality_grace_period)
+            .ok_or(InterchainError::Overflow)?;
+        if now_ts <= deadline {
+            return Err(InterchainError::NotYetExpired);
+        }
+        if self.filled_on_target.contains(&id) {
+            return Err(InterchainError::IntentAlreadySettled);
+        }
+        self.escrows.insert(id, (esc_terms, EscrowLifecycle::RefundedToMaker));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex32(b: &[u8; 32]) -> alloc::string::String {
+        let mut s = alloc::string::String::with_capacity(66);
+        s.push_str("0x");
+        for &x in b {
+            use core::fmt::Write as _;
+            let _ = write!(&mut s, "{x:02x}");
+        }
+        s
+    }
+
+    fn hex24(b: &[u8; 24]) -> alloc::string::String {
+        let mut s = alloc::string::String::with_capacity(50);
+        s.push_str("0x");
+        for &x in b {
+            use core::fmt::Write as _;
+            let _ = write!(&mut s, "{x:02x}");
+        }
+        s
+    }
+
+    #[test]
+    fn evm_canonical_hash_parity_vectors() {
+        let mut pool_id = [0u8; 32];
+        pool_id[28..32].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        let vault_addr = [0x11u8; 20];
+        let scope = evm_pool_scope(8453, &vault_addr, &pool_id);
+
+        let mut asset = [0u8; 32];
+        asset[31] = 0xAA;
+        let mut owner_root = [0u8; 32];
+        owner_root[31] = 0xBB;
+        let mut app_tag = [0u8; 32];
+        app_tag[31] = 0xCC;
+        let mut salt = [0u8; 24];
+        salt[23] = 0xDD;
+
+        let note = EvmDreggFiNote {
+            asset,
+            amount: 1_000_000,
+            owner_root,
+            app_tag,
+            salt,
+        };
+        let cm = note.commitment();
+        let qn = evm_quad_node_hash(&[cm, [0u8; 32], [0u8; 32], [0u8; 32]]);
+
+        let mut sk = [0u8; 32];
+        sk[31] = 0xEE;
+        let nf = evm_note_nullifier(&sk, &cm, 42, &scope);
+
+        let mut fill_tag = [0u8; 32];
+        fill_tag[31] = 0x55;
+        let p_salt = evm_derive_proceeds_salt(&fill_tag, &nf, &scope);
+        let r_salt = evm_derive_remainder_salt(&nf, 500_000, &scope);
+
+        // Bit-exact cross-language parity constants also asserted in dreggference/evm/test/DreggFiVault.t.sol!
+        assert_eq!(hex32(&scope), "0xd8cd5fc91d394c15975661f0ef90187a4f60e1f8268e02c2a8ebccb93b38846b");
+        assert_eq!(hex32(&cm), "0x5d98435e7f9e0a7daaefd610c4c72af2668e4c2d731202136934e96a5c70e5fe");
+        assert_eq!(hex32(&qn), "0x958aedb28f1017f62e7cb50e3df80b1124d354f90660569e6eeca36b9c0d8b3e");
+        assert_eq!(hex32(&nf), "0x085cb5302ebc5b13a2f0c03d37e5edae50c2e1aa72683cbddf79b1615dadd810");
+        assert_eq!(hex24(&p_salt), "0x3cf6a5d7da07060eafc3c0717cfe2647967223a312fac8b2");
+        assert_eq!(hex24(&r_salt), "0x4dae46d35d79e42ca1f7a6981ba8096b2db540b8c1d95044");
+
+        // Deterministic round-trip of zero hashes depth 12.
+        let zeros = evm_quad_zero_hashes();
+        assert_eq!(zeros[0], [0u8; 32]);
+        assert_eq!(zeros[1], evm_quad_node_hash(&[[0u8; 32]; 4]));
+    }
+
+    #[test]
+    fn solana_to_evm_and_pqtlsn_interchain_settlement_and_mutual_exclusion() {
+        let sol_scope = solana_pool_scope(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
+        let evm_scope = evm_pool_scope(8453, &[0x44; 20], &[0x55; 32]);
+        let spine_scope = layerless_spine_scope(&[0x66; 32], &[0x77; 32]);
+
+        let bus_commit48 = drglink_bus_commit48(3, [10, 20, 30, 40], [1, 2, 3, 4]);
+        let mut terms = CrossChainCoReceiptTerms {
+            origin_chain_scope: sol_scope,
+            target_chain_scope: evm_scope,
+            origin_nullifier: [0x88; 32],
+            sell_asset: INTERCHAIN_NATIVE_ASSET,
+            sell_amount: 5_000_000_000, // 5 SOL
+            buy_asset: evm_asset_from_token(&[0x99; 20]),
+            min_buy_amount: 1_000_000_000, // 1,000 USDC
+            receive_precommit: [0xAA; 32],
+            owner_root: [0xBB; 32],
+            target_proceeds_cm: [0u8; 32],
+            expiry_timestamp: 1_700_003_600,
+            drglink_bus_commit48: bus_commit48,
+            nonce: [0xCC; 32],
+        };
+        terms.target_proceeds_cm = terms.expected_evm_target_proceeds_cm(terms.min_buy_amount);
+
+        // Wire round-trip parity (384 B exact).
+        let enc = terms.encode();
+        assert_eq!(CrossChainCoReceiptTerms::decode(&enc), Some(terms));
+
+        let mut verifier = InterchainSettlementVerifier::new(spine_scope, 7_200);
+        let id = verifier.escrow_on_origin(terms, 1_700_000_000).unwrap();
+
+        let claim_base = EvmOutboxPayoutClaim {
+            outbox_root: [0u8; 32],
+            spine_scope,
+            target_chain_scope: evm_scope,
+            intent_id: id,
+            fill_key: terms.fill_key(),
+            asset: INTERCHAIN_NATIVE_ASSET,
+            recipient: [0x50; 20],
+            amount: 0,
+            payout_nonce: [0xD1; 32],
+            fill_timestamp: 1_700_001_000, // strictly before expiry
+            drglink_bus_commit48: bus_commit48,
+        };
+        let leaf = claim_base.leaf_hash();
+        let sib = [0xEE; 32];
+        let outbox_root = evm_merkle_node_hash(&leaf, &sib);
+        let mut claim = claim_base;
+        claim.outbox_root = outbox_root;
+
+        let tip = EvmSpineTipFields {
+            height: 1,
+            prev_tip_root: [0x77; 32],
+            tip_root: [0u8; 32],
+            outbox_root,
+            nft_root: [0x12; 32],
+            receipts_commitment: [0x34; 32],
+            lane_vk_commitment: [0x56; 32],
+            prev_agent_state_root: [0x78; 32],
+            agent_state_root: [0x9A; 32],
+            payouts_total: 0,
+            outbox_count: 1000,
+            batch_count: 1000,
+        }
+        .with_computed_root();
+        verifier.record_finalized_tip(&tip).unwrap();
+
+        // Tooth: post-expiry fill timestamp rejected!
+        let mut late_claim = claim;
+        late_claim.fill_timestamp = terms.expiry_timestamp + 1;
+        assert_eq!(
+            verifier.settle_origin_escrow_via_spine(&terms, &late_claim, 0, &[sib]),
+            Err(InterchainError::FillAfterExpiry)
+        );
+
+        // Valid settlement succeeds!
+        verifier.settle_origin_escrow_via_spine(&terms, &claim, 0, &[sib]).unwrap();
+
+        // Mutual exclusion tooth: maker CANNOT reclaim after solver settled!
+        assert_eq!(
+            verifier.reclaim_expired_origin_escrow(&terms, terms.expiry_timestamp + 10_000),
+            Err(InterchainError::IntentNotOpen)
+        );
+
+        // Now test pqtlsn GramPredicateAttestation (Wise/SEPA fiat settlement)!
+        let gram = GramPredicateAttestation {
+            committee_digest: [0xA1; 32],
+            server_id: [0xA2; 32],
+            template_hash: [0xA3; 32],
+            predicate_id: 7,
+            amount_minor_units: 250_00, // EUR 250.00
+            currency_iso3: *b"EUR\0",
+            payment_ref_hash: [0xA4; 32],
+            attested_timestamp: 1_700_002_000,
+            bus_schema: 3,
+            bus_salt: [11, 22, 33, 44],
+        };
+        let fiat_terms = CrossChainCoReceiptTerms {
+            origin_chain_scope: evm_scope,
+            target_chain_scope: gram.rail_scope(),
+            origin_nullifier: [0xF1; 32],
+            sell_asset: INTERCHAIN_NATIVE_ASSET,
+            sell_amount: 100_000_000_000_000_000, // 0.1 ETH
+            buy_asset: [0xF2; 32],
+            min_buy_amount: 250_00,
+            receive_precommit: [0xF3; 32],
+            owner_root: [0xF4; 32],
+            target_proceeds_cm: [0u8; 32],
+            expiry_timestamp: 1_700_003_600,
+            drglink_bus_commit48: gram.drglink_bus_commit48(),
+            nonce: [0xF5; 32],
+        };
+        gram.verify_against_terms(&fiat_terms).unwrap();
+
+        // 1-bit tamper in drglink_bus_commit48 MUST fail!
+        let mut tampered = fiat_terms;
+        tampered.drglink_bus_commit48[47] ^= 1;
+        assert_eq!(gram.verify_against_terms(&tampered), Err(InterchainError::BusCommitMismatch));
+
+        // Expired attestation MUST fail!
+        let mut late_gram = gram;
+        late_gram.attested_timestamp = fiat_terms.expiry_timestamp + 1;
+        assert_eq!(late_gram.verify_against_terms(&fiat_terms), Err(InterchainError::FillAfterExpiry));
+    }
+}

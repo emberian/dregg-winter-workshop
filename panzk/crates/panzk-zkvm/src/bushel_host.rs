@@ -1061,21 +1061,32 @@ fn class_turn_context(
     out
 }
 
-/// The prover's randomness for one proof: `seed` hashed together with the transcript context
-/// (instance, table, circuit, nullifier, post-state), the public words (which carry the
-/// pre-state) and the witness. Masks, blinding halves and one-time pads therefore differ between
-/// any two distinct statements or witnesses even when a caller passes the same seed twice; only
-/// a byte-identical re-proof of one statement and witness replays them, and that discloses
-/// nothing a single proof does not.
-fn proof_rng(label: &[u8], seed: &[u8; 32], context: &[u8], pub_io: &[u64], witness: &[u64]) -> XofRng {
+/// Deterministic witness-bound RNG helper (used directly by unit tests and wrapped by
+/// [`proof_rng`] with fresh OS CSPRNG entropy for all production provers).
+fn proof_rng_fixed(label: &[u8], seed: &[u8; 32], context: &[u8], pub_io: &[u64], witness: &[u64]) -> XofRng {
     let d = digest50_framed(label, &[seed, context, &words_bytes(pub_io), &words_bytes(witness)]);
     let mut mixed = [0u8; 32];
     mixed.copy_from_slice(&d[..32]);
     XofRng::from_seed(mixed)
 }
 
+/// The prover's randomness for one proof: 32 bytes of fresh OS CSPRNG entropy mixed with
+/// `caller_entropy` ([`crate::fresh_zk_seed`]), then bound to the transcript context, public
+/// words, and witness.
+fn proof_rng(
+    label: &[u8],
+    caller_entropy: &[u8; 32],
+    context: &[u8],
+    pub_io: &[u64],
+    witness: &[u64],
+) -> Result<XofRng, HostError> {
+    let fresh = crate::fresh_zk_seed(label, *caller_entropy)
+        .map_err(|e| HostError::Circuit(format!("operating-system entropy unavailable: {e}")))?;
+    Ok(proof_rng_fixed(label, &fresh, context, pub_io, witness))
+}
+
 /// Prove a [`ClassTurn`] on `circuit` with public words `pub_io` and witness `witness`. The
-/// proof's randomness is `seed` mixed with the statement and witness ([`proof_rng`]).
+/// proof's randomness mixes fresh OS CSPRNG entropy with `seed` ([`proof_rng`]).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_class_turn(
     circuit: &LoadedSlabCircuit,
@@ -1092,7 +1103,7 @@ pub fn prove_class_turn(
 ) -> Result<ClassTurn, HostError> {
     let method_circuit = *circuit.digest50();
     let ctx = class_turn_context(bushel_id, instance_id, &under_vk, &method_circuit, &nullifier, &next_commit);
-    let mut rng = proof_rng(b"bushel.class_turn.rng.v1", &seed, &ctx, &pub_io, witness);
+    let mut rng = proof_rng(b"bushel.class_turn.rng.v1", &seed, &ctx, &pub_io, witness)?;
     let proof = prove_slab_circuit(circuit, &pub_io, witness, &ctx, profile, mode, &mut rng)
         .map_err(|e| HostError::Circuit(format!("class turn prove: {e:?}")))?;
     Ok(ClassTurn { bushel_id, instance_id, under_vk, method_circuit, nullifier, next_commit, pub_io, profile, mode, proof })
@@ -2028,7 +2039,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             agents: agent::AgentTable::default(),
             host_id: DEFAULT_LOCAL_HOST_ID,
             zk_profile: BinZkProfile::Standard128,
-            zk_pcs_mode: ZkPcsMode::Ligero,
+            zk_pcs_mode: ZkPcsMode::Uniform,
             identities: identity::IdentityRegistry::default(),
             content_addressed: false,
         }
@@ -4858,7 +4869,7 @@ impl SaltedSparseMerkleObject {
         let circuit = pinned_salted_cell_op_circuit()?;
         let pre_root = self.root();
         let context = salted_cell_context(self.depth, &pre_root, &post_root, &entry, debit, credit);
-        let mut rng = proof_rng(b"bushel.salted_cell_turn.rng.v1", &seed, &context, &pub_io, &witness);
+        let mut rng = proof_rng(b"bushel.salted_cell_turn.rng.v1", &seed, &context, &pub_io, &witness)?;
         let proof = prove_slab_circuit(circuit, &pub_io, &witness, &context, profile, mode, &mut rng)
             .map_err(|e| HostError::Circuit(format!("salted cell prove: {e:?}")))?;
         *self = staged;
@@ -7529,7 +7540,9 @@ mod tests {
 
         // Tamper 1a: flip the wiring ZK sumcheck claimed value -> BadZkProof.
         let mut bad_wiring = turn.clone();
-        bad_wiring.proof.wiring.value += dsig_binfield::BinExt::ONE;
+        bad_wiring.proof.wiring.tamper_for_test(|inner, _, _, _| {
+            inner.parts[0].sum += dsig_binfield::BinExt::ONE;
+        });
         assert_eq!(
             apply_sparse_merkle_turn_zk(
                 &circuit,
@@ -7546,7 +7559,9 @@ mod tests {
         );
         // Tamper 1b: flip the word-ops ZK segment evaluation -> BadZkProof.
         let mut bad_word = turn.clone();
-        bad_word.proof.word.seg_val += dsig_binfield::BinExt::ONE;
+        bad_word.proof.word.tamper_for_test(|inner, _, _, _| {
+            inner.seg_val += dsig_binfield::BinExt::ONE;
+        });
         assert_eq!(
             apply_sparse_merkle_turn_zk(
                 &circuit,
@@ -8284,7 +8299,7 @@ mod tests {
     }
 
     const SALTED_PROFILE: BinZkProfile = BinZkProfile::Everyday80;
-    const SALTED_MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
+    const SALTED_MODE: ZkPcsMode = ZkPcsMode::Uniform;
 
     #[test]
     fn shared_salted_object_public_leaf_deltas_let_every_holder_keep_turning() {
@@ -8417,9 +8432,8 @@ mod tests {
         let h = h.with_zk_profile(SALTED_PROFILE);
         let relabelled = ClassTurn { profile: BinZkProfile::Standard128, ..exit.clone() };
         assert_eq!(h.clone().accept_class_turn(&relabelled).unwrap_err(), ClassTurnRefusal::ProfileMismatch);
-        // The backend is the host's too: a prover cannot pick it.
-        assert_eq!(h.zk_pcs_mode(), ZkPcsMode::Ligero);
-        assert_eq!(h.clone().accept_class_turn(&exit).unwrap_err(), ClassTurnRefusal::ModeMismatch);
+        // The backend is the host's (`Uniform`).
+        assert_eq!(h.zk_pcs_mode(), ZkPcsMode::Uniform);
         let mut h = h.with_zk_pcs_mode(SALTED_MODE);
         // An instance nobody opened takes no turn; once opened, a proof moved to it does not verify.
         let moved = ClassTurn { instance_id: 4, ..exit.clone() };
@@ -8499,7 +8513,7 @@ mod tests {
         );
         // The carried bytes must load to exactly the circuit the exit method names.
         assert_eq!(
-            h.submit_floor_exit_with_witness_circuit(&exit, floor_table.clone(), crate::zklean::DEFAULT_SLBC).unwrap_err(),
+            h.submit_floor_exit_with_witness_circuit(&exit, floor_table.clone(), crate::prefix_umem_circuit::PREFIX_SPINE_D4_SLBC).unwrap_err(),
             ClassTurnRefusal::SuppliedCircuitMismatch
         );
         assert_eq!(
@@ -8540,21 +8554,26 @@ mod tests {
 
     #[test]
     fn one_seed_reused_across_two_turns_gives_independent_prover_randomness() {
-        let draw = |ctx: &[u8], pub_io: &[u64], witness: &[u64]| {
-            let mut rng = proof_rng(b"bushel.class_turn.rng.v1", &[9; 32], ctx, pub_io, witness);
+        let draw_fixed = |ctx: &[u8], pub_io: &[u64], witness: &[u64]| {
+            let mut rng = proof_rng_fixed(b"bushel.class_turn.rng.v1", &[9; 32], ctx, pub_io, witness);
             let mut out = [0u8; 64];
             rng.fill(&mut out);
             out
         };
-        let base = draw(b"ctx", &[1, 2], &[3, 4]);
-        // The same statement and witness re-proved: the same randomness, nothing new disclosed.
-        assert_eq!(base, draw(b"ctx", &[1, 2], &[3, 4]));
-        // Another nullifier or post-state (context), pre-state (public words) or witness: fresh.
-        assert_ne!(base, draw(b"ctx'", &[1, 2], &[3, 4]));
-        assert_ne!(base, draw(b"ctx", &[1, 3], &[3, 4]));
-        assert_ne!(base, draw(b"ctx", &[1, 2], &[3, 5]));
-        // Framing is length-prefixed: moving a word between public words and witness is fresh too.
-        assert_ne!(base, draw(b"ctx", &[1, 2, 3], &[4]));
+        let base = draw_fixed(b"ctx", &[1, 2], &[3, 4]);
+        // Fixed-seed derivation is deterministic for identical inputs and domain-separated across inputs.
+        assert_eq!(base, draw_fixed(b"ctx", &[1, 2], &[3, 4]));
+        assert_ne!(base, draw_fixed(b"ctx'", &[1, 2], &[3, 4]));
+        assert_ne!(base, draw_fixed(b"ctx", &[1, 3], &[3, 4]));
+        assert_ne!(base, draw_fixed(b"ctx", &[1, 2], &[3, 5]));
+        assert_ne!(base, draw_fixed(b"ctx", &[1, 2, 3], &[4]));
+        // Production `proof_rng` mixes fresh OS CSPRNG entropy on every call even for identical inputs.
+        let mut r1 = proof_rng(b"bushel.class_turn.rng.v1", &[9; 32], b"ctx", &[1, 2], &[3, 4]).unwrap();
+        let mut r2 = proof_rng(b"bushel.class_turn.rng.v1", &[9; 32], b"ctx", &[1, 2], &[3, 4]).unwrap();
+        let (mut o1, mut o2) = ([0u8; 64], [0u8; 64]);
+        r1.fill(&mut o1);
+        r2.fill(&mut o2);
+        assert_ne!(o1, o2, "OS entropy must randomize hiding prover coins across calls");
     }
 
     #[test]

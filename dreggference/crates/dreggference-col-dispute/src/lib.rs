@@ -7,10 +7,11 @@
 #![no_std]
 
 use hfhss_wire::col_dispute::dispute58::{
-    apply_challenger_pick_chunk, apply_claim_timeout, apply_open_b_star, apply_resolve_case_a_step,
-    apply_resolve_case_b_step, apply_select_case, apply_worker_open_y, apply_worker_post_coarse,
-    apply_worker_post_fine, check_state_magic, ed25519_ix_verifies_open_statement_with,
-    ed25519_y_is_canonical, init_dispute_state, off, op, open_statement_message,
+    apply_challenger_pick_chunk, apply_claim_timeout, apply_open_b_star,
+    apply_resolve_case_a_step_shifted, apply_resolve_case_b_step, apply_select_case,
+    apply_worker_open_y, apply_worker_post_coarse, apply_worker_post_fine, check_state_magic,
+    decode_packed_m_rows, ed25519_ix_verifies_open_statement_with, ed25519_y_is_canonical,
+    init_dispute_state, off, op, open_statement_message, read_case_a_shift,
     standalone_open_seed_digest, validate_open_params, verify_b_star_opening, Dispute58Error,
     Dispute58Status, OpenDisputeParams, ScaleMode, CHALLENGER_BOND_LAMPORTS, DISPUTE58_CLOSED_MAGIC,
     DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, ED25519_PROGRAM_ID, OPEN_STMT_BODY_LEN,
@@ -238,7 +239,8 @@ fn handle_open(
     let ksk_root = r_32(args, 163);
     let y_root = r_32(args, 195);
     let b_star_root = r_32(args, 227);
-    let m_rows = r_u32(args, 259);
+    let raw_m_rows = r_u32(args, 259);
+    let (active_rows, _shift) = decode_packed_m_rows(raw_m_rows).map_err(map_err)?;
     let dim_k = r_u32(args, 263);
     let dim_n = r_u32(args, 267);
     let case_a_len = r_u32(args, 271);
@@ -254,7 +256,7 @@ fn handle_open(
         verify_b_star_opening(
             sha256,
             &b_star_root,
-            m_rows,
+            active_rows,
             dim_n,
             row_t,
             col_j,
@@ -302,7 +304,7 @@ fn handle_open(
         ksk_root,
         y_root,
         b_star_root,
-        m_rows,
+        m_rows: raw_m_rows,
         dim_k,
         dim_n,
         case_a_len,
@@ -630,7 +632,9 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
             require_role_signer(pda, challenger, id, off::CHALLENGER)?;
             let now_slot = Clock::get()?.slot;
             let mut dst = pda.try_borrow_mut()?;
-            apply_resolve_case_a_step(sha256, &mut dst, args, now_slot).map_err(map_err)
+            let shift = read_case_a_shift(&dst).map_err(map_err)?;
+            apply_resolve_case_a_step_shifted(sha256, &mut dst, args, shift, now_slot)
+                .map_err(map_err)
         }
         op::CLAIM_TIMEOUT => {
             let [pda, caller] = accounts else {

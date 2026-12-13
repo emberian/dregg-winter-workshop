@@ -1,7 +1,9 @@
 //! Outer-committed `LaBRADOR` + exact-`l_2` tail over `Ring71 = Z_{p61}[X] / Phi_71(X)`.
 //!
-//! Combines three ingredients to reach `< 64 KiB` outer proofs with `>= 128`-bit Module-SIS
-//! soundness (`delta_0 <= 1.0045` on every inner and outer commitment matrix):
+//! Combines three ingredients to reach `< 64 KiB` outer proofs with exact Core-SVP Module-SIS
+//! sizing matching [`SecurityTier`] (`SecurityTier::Everyday80` default: `delta_0 <= 1.0045`,
+//! `beta = 335`, `97.8`-bit classical / `86.1`-bit quantum Core-SVP; `SecurityTier::Standard128`:
+//! `delta_0 <= 1.003409`, `beta = 499`, `145.7`-bit classical / `128.2`-bit quantum Core-SVP):
 //!
 //! 1. **Field-ring single-lane folding (`Ring71 = GF(p61^70)`)**:
 //!    Each round splits the witness `u` into `r` blocks `u_0, ..., u_{r-1}` and folds with
@@ -25,7 +27,9 @@
 //!    operator-norm ceiling (`CHAL71_OP2_CEIL = 113 >= 46 + 8*sqrt(70)`) + Cauchy-Schwarz over
 //!    the `r` blocks (`Dsig.Crypto.OuterLabSound`), the inner Module-SIS residual has lift norm at
 //!    most `B_z_proven + sqrt(1 + (r - 1) * 113^2) * 16 B_in / sqrt(30)`, and every rank (`rank_a`,
-//!    `rank_o`) is sized via [`sis_rank_ring71`] so `delta_0 <= 1.0045`.
+//!    `rank_o`) is sized via [`sis_rank_ring71_for_tier`] so `delta_0 <= tier.max_delta0_f64()`
+//!    (`Everyday80`: `delta_0 <= 1.0045`, `beta = 335`; `Standard128`: `delta_0 <= 1.003409`,
+//!    `beta = 499`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -107,7 +111,7 @@ pub struct OuterRoundPlan {
     pub arity: usize,
     /// Block width `ceil(n_in / arity)`.
     pub bw: usize,
-    /// Inner commitment matrix `A` rank (`delta_0(beta_a_sq, rank_a) <= 1.0045`).
+    /// Inner commitment matrix `A` rank (`delta_0(beta_a_sq, rank_a) <= tier.max_delta0_f64()`).
     pub rank_a: usize,
     /// If true, inner commitments `t` are decomposed and outer-committed into `u_1`.
     pub commit_t: bool,
@@ -336,14 +340,27 @@ pub fn estimate_outer_lab_bytes(plan: &OuterLabPlan) -> usize {
 }
 
 impl OuterLabPlan {
-    /// Choose the byte-optimal [`SecurityTier::Everyday80`] (`delta_0 <= 1.0045`, `beta = 350`)
-    /// schedule for an initial witness of `n0` rings with squared `l_2` bound `in_bound_sq`.
+    /// Evaluate an explicit `LEASH`-safe schedule `[(arity, commit_t, commit_h, digit_bits)]` for `tier`.
+    pub fn from_schedule_for_tier(
+        n0: usize,
+        in_bound_sq: u128,
+        spec: &[(usize, bool, bool, u32)],
+        tier: SecurityTier,
+    ) -> Option<Self> {
+        eval_schedule_for_tier(n0, in_bound_sq, spec, tier)
+    }
+
+    /// Choose the byte-optimal [`SecurityTier::Everyday80`] (`delta_0 <= 1.0045`, `beta = 335`,
+    /// `97.8`-bit classical / `86.1`-bit quantum Core-SVP) schedule for an initial witness of `n0`
+    /// rings with squared `l_2` bound `in_bound_sq`.
     pub fn build(n0: usize, in_bound_sq: u128) -> Option<Self> {
         Self::build_for_tier(n0, in_bound_sq, SecurityTier::Everyday80)
     }
 
     /// Choose the byte-optimal `LEASH`-safe schedule targeting `tier`
-    /// (`Everyday80`: `delta_0 <= 1.0045`, `Standard128`: `delta_0 <= 1.003409`).
+    /// (`Everyday80`: `delta_0 <= 1.0045`, `beta = 335`, `97.8`-bit classical / `86.1`-bit quantum
+    /// Core-SVP; `Standard128`: `delta_0 <= 1.003409`, `beta = 499`, `145.7`-bit classical /
+    /// `128.2`-bit quantum Core-SVP).
     pub fn build_for_tier(n0: usize, in_bound_sq: u128, tier: SecurityTier) -> Option<Self> {
         let mut best: Option<(usize, Self)> = None;
         let mut consider = |spec: &[(usize, bool, bool, u32)]| {
@@ -1858,6 +1875,147 @@ pub fn verify_outer_lab<T: WordChannel>(
         lane[i].add(&comb)
     });
     verify_after_round0_jl(crs, plan, tr, lane, rhs, proof, quad)
+}
+
+/// Deterministically expand `n0` initial `Ring71Ntt` lane elements from `(lane_seed, statement_digest)`,
+/// matching [`crate::outer_lab_nostd`] bit-for-bit.
+pub fn expand_seeded_lane(
+    lane_seed: &[u8; 32],
+    statement_digest: &[u8; 32],
+    n0: usize,
+) -> Vec<Ring71Ntt> {
+    let mut ltr = dsig_field::transcript::Transcript::new(crate::outer_lab_nostd::OLB_SEEDED_LANE_DOMAIN);
+    ltr.absorb(b"lane-seed", lane_seed);
+    ltr.absorb(b"stmt", statement_digest);
+    let mut rng = XofRng::from_seed(ltr.challenge_bytes32());
+    (0..n0)
+        .map(|_| Ring71Coeff(core::array::from_fn(|_| rng.fp())).to_ntt())
+        .collect()
+}
+
+/// Encode a canonical `OLB1` wire payload `[header || OuterLabProof::to_bytes()]` verifiable
+/// directly by the zero-alloc `#![no_std]` Solana SBF verifier in [`crate::outer_lab_nostd`].
+pub fn encode_olb1_payload(
+    plan: &OuterLabPlan,
+    crs_seed: &[u8; 32],
+    lane_seed: &[u8; 32],
+    statement_digest: &[u8; 32],
+    rhs: &Ring71Coeff,
+    proof: &OuterLabProof,
+) -> Vec<u8> {
+    let proof_bytes = proof.to_bytes();
+    let hdr_len = crate::outer_lab_nostd::OLB_HEADER_FIXED_BYTES + 4 * plan.rounds.len();
+    let mut out = Vec::with_capacity(hdr_len + proof_bytes.len());
+    out.extend_from_slice(&crate::outer_lab_nostd::OLB_MAGIC);
+    out.push(plan.tier as u8);
+    out.push(plan.rounds.len() as u8);
+    out.extend_from_slice(&[0u8; 2]);
+    out.extend_from_slice(&(plan.n0 as u32).to_le_bytes());
+    out.extend_from_slice(&plan.in_bound_sq.to_le_bytes());
+    out.extend_from_slice(crs_seed);
+    out.extend_from_slice(lane_seed);
+    out.extend_from_slice(statement_digest);
+    out.extend_from_slice(&rhs.to_wire_bytes());
+    for rp in &plan.rounds {
+        out.push(rp.arity as u8);
+        out.push(rp.commit_t as u8);
+        out.push(rp.commit_h as u8);
+        out.push(rp.digit_bits as u8);
+    }
+    debug_assert_eq!(out.len(), hdr_len);
+    out.extend_from_slice(&proof_bytes);
+    out
+}
+
+/// Seeded `Ring71 OuterLab` prover producing an `OLB1` proof payload verifiable bit-for-bit by
+/// both [`verify_outer_lab_seeded`] and the zero-alloc `#![no_std]` SBF cursor verifier
+/// [`crate::outer_lab_nostd::olab_verify_crank_step`].
+pub fn prove_outer_lab_seeded(
+    plan: &OuterLabPlan,
+    crs_seed: [u8; 32],
+    lane_seed: [u8; 32],
+    statement_digest: [u8; 32],
+    witness: Vec<Ring71Coeff>,
+) -> Result<(Ring71Coeff, OuterLabProof, Vec<u8>), ProveError> {
+    let crs = OuterLabCrs::setup(plan, crs_seed);
+    let mut lane = expand_seeded_lane(&lane_seed, &statement_digest, plan.n0);
+    let w_ntt: Vec<Ring71Ntt> = witness.iter().map(Ring71Coeff::to_ntt).collect();
+    let rhs_orig = dot71(&lane, &w_ntt);
+
+    let mut tr = dsig_field::transcript::Transcript::new(
+        crate::outer_lab_nostd::OLB_SEEDED_TRANSCRIPT_DOMAIN,
+    );
+    tr.absorb(b"olab/seeded/crs", &crs_seed);
+    tr.absorb(b"olab/seeded/lane", &lane_seed);
+    tr.absorb(b"olab/seeded/stmt", &statement_digest);
+    tr.absorb(b"olab/seeded/rhs", &rhs_orig.to_wire_bytes());
+
+    let committed = commit_round0(&crs, plan, &mut tr, witness);
+    let (jl0, ws) = prove_round0_jl(plan, &mut tr, &committed, |_| Vec::new())?;
+    lane.resize(committed.u_ntt.len(), Ring71Ntt::ZERO);
+    let mut rhs = rhs_orig;
+    let gammas: [[Fp; 3]; JL_COPIES] = core::array::from_fn(|t| {
+        let g = sample_deg2_71(&mut tr, b"olab/jl_gamma", &round_label(0, 0x100 + t));
+        rhs = rhs.add(&mul_deg2_71(&jl0.trace_elems[t], &g));
+        g
+    });
+    let len = lane.len();
+    lane = par::map_range(len, 8, |i| {
+        let mut acc = [0u128; DEG71];
+        for t in 0..JL_COPIES {
+            let chunk: &[Fp; DEG71] = ws[t][i * DEG71..(i + 1) * DEG71].try_into().unwrap();
+            let c = Ring71Coeff::coeff_dual(chunk);
+            add_mul_deg2_acc(&mut acc, &c, &gammas[t]);
+        }
+        let comb = Ring71Coeff(acc.map(Fp::from_u128)).to_ntt();
+        lane[i].add(&comb)
+    });
+    let proof = prove_after_round0_jl(&crs, plan, &mut tr, committed, jl0, lane, rhs, None)?;
+    let olb1 = encode_olb1_payload(plan, &crs_seed, &lane_seed, &statement_digest, &rhs_orig, &proof);
+    Ok((rhs_orig, proof, olb1))
+}
+
+/// Host reference verifier matching [`prove_outer_lab_seeded`] and [`crate::outer_lab_nostd`].
+pub fn verify_outer_lab_seeded(
+    plan: &OuterLabPlan,
+    crs_seed: [u8; 32],
+    lane_seed: [u8; 32],
+    statement_digest: [u8; 32],
+    rhs_orig: Ring71Coeff,
+    proof: &OuterLabProof,
+) -> Result<(), TailError> {
+    let crs = OuterLabCrs::setup(plan, crs_seed);
+    let mut lane = expand_seeded_lane(&lane_seed, &statement_digest, plan.n0);
+    let mut tr = dsig_field::transcript::Transcript::new(
+        crate::outer_lab_nostd::OLB_SEEDED_TRANSCRIPT_DOMAIN,
+    );
+    tr.absorb(b"olab/seeded/crs", &crs_seed);
+    tr.absorb(b"olab/seeded/lane", &lane_seed);
+    tr.absorb(b"olab/seeded/stmt", &statement_digest);
+    tr.absorb(b"olab/seeded/rhs", &rhs_orig.to_wire_bytes());
+
+    absorb_round0_commit(plan, &mut tr, proof)?;
+    let ws = verify_round0_jl(plan, &mut tr, &proof.rounds[0].jl, |_| Vec::new())?;
+    let rp0 = plan.rounds[0];
+    lane.resize(rp0.arity * rp0.bw, Ring71Ntt::ZERO);
+    let mut rhs = rhs_orig;
+    let gammas: [[Fp; 3]; JL_COPIES] = core::array::from_fn(|t| {
+        let g = sample_deg2_71(&mut tr, b"olab/jl_gamma", &round_label(0, 0x100 + t));
+        rhs = rhs.add(&mul_deg2_71(&proof.rounds[0].jl.trace_elems[t], &g));
+        g
+    });
+    let len = lane.len();
+    lane = par::map_range(len, 8, |i| {
+        let mut acc = [0u128; DEG71];
+        for t in 0..JL_COPIES {
+            let chunk: &[Fp; DEG71] = ws[t][i * DEG71..(i + 1) * DEG71].try_into().unwrap();
+            let c = Ring71Coeff::coeff_dual(chunk);
+            add_mul_deg2_acc(&mut acc, &c, &gammas[t]);
+        }
+        let comb = Ring71Coeff(acc.map(Fp::from_u128)).to_ntt();
+        lane[i].add(&comb)
+    });
+    verify_after_round0_jl(&crs, plan, &mut tr, lane, rhs, proof, None)
 }
 
 #[cfg(test)]

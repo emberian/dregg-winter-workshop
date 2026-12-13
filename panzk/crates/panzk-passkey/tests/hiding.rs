@@ -8,9 +8,11 @@
 
 use std::time::Instant;
 
+use dsig_binfield::BinExt;
 use dsig_circle_p256::CircleLinkedProof;
 use dsig_realcrypto::p256_ecdsa::{Modulus, N as P256_N, ProjectivePoint, U256, divrem_wide, inv_mod, verify_prehash};
 use dsig_realcrypto::sha256::sha256;
+use dsig_slab::zk::set_force_general_position_fails_for_test;
 use panzk_passkey::statement::{Assertion, Statement};
 use panzk_passkey::statement::{COSE_CONSTANTS, COSE_X, COSE_Y};
 use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
@@ -181,8 +183,8 @@ fn unified_spine_and_circle_p256_passkey_hides_twin_and_rejects_mutations() {
 
             let sz = proof.size_breakdown();
             let ceiling = match profile {
-                PasskeyProfile::Everyday80 => 220_000,
-                PasskeyProfile::Standard128 => 360_000,
+                PasskeyProfile::Everyday80 => 185_000,
+                PasskeyProfile::Standard128 => 280_000,
             };
             assert!(
                 sz.total_bytes < ceiling,
@@ -251,6 +253,30 @@ fn unified_spine_and_circle_p256_passkey_hides_twin_and_rejects_mutations() {
         spliced.p256 = proofs[1].p256.clone();
         spliced.macs = proofs[1].macs;
         assert!(sys.verify_spine_with_profile(&stmt, profile, &spliced).is_err());
+
+        // Tampered `run_hidden` binary coprocessor payloads and product wires rejected.
+        let mut bad_rows_inner = proofs[0].clone();
+        bad_rows_inner.bin_rows.tamper_for_test(|inner, _, _, _| inner.as_mut_slice_for_test()[0] ^= BinExt::ONE);
+        assert!(sys.verify_spine_with_profile(&stmt, profile, &bad_rows_inner).is_err());
+
+        let mut bad_rows_prod = proofs[0].clone();
+        bad_rows_prod.bin_rows.tamper_for_test(|_, products, _, _| products[0] ^= BinExt::ONE);
+        assert!(sys.verify_spine_with_profile(&stmt, profile, &bad_rows_prod).is_err());
+
+        let mut bad_lin = proofs[0].clone();
+        bad_lin.bin_linear.tamper_for_test(|inner, _, _, _| inner.as_mut_slice_for_test()[0] ^= BinExt::ONE);
+        assert!(sys.verify_spine_with_profile(&stmt, profile, &bad_lin).is_err());
+
+        // Forced `GeneralPosition` header-restart retry draws fresh uniform words + Circle-P256 coins
+        // producing a new binary root and verifying cleanly.
+        set_force_general_position_fails_for_test(1);
+        let retried = sys
+            .prove_spine_with_profile(&stmt, &pair[0], profile, [0x40; 32])
+            .expect("GeneralPosition header restart succeeds");
+        assert_ne!(retried.bin_opening.commitment_root(), proofs[0].bin_opening.commitment_root());
+        assert_ne!(circle_root(&retried.p256), circle_root(&proofs[0].p256));
+        sys.verify_spine_with_profile(&stmt, profile, &retried)
+            .expect("retried proof verifies");
 
         // Wrong key_commitment or origin rejected.
         let mut bad_stmt = stmt.clone();

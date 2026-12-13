@@ -22,5 +22,12 @@ dsig-vulkan = { path = "../dsig-vulkan", optional = true }
 dsig-whir = { path = "../dsig-whir" }
 dsig-hypergraph = { path = "../dsig-hypergraph" }
 
-[lints]
-workspace = true
+# The workspace lint set, plus `target_os = "solana"` as an expected cfg for SBF scratch paths.
+[lints.rust]
+unknown_lints = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"

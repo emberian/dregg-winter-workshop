@@ -9,8 +9,14 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+wasm-bindgen = ["dep:wasm-bindgen"]
+
 [dependencies]
 dregg-tab = { workspace = true, features = ["alloc"] }
+dreggference-wire = { workspace = true, features = ["alloc"] }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
 panzk-passkey = { path = "../panzk-passkey" }
 panzk-xorand = { path = "../panzk-xorand" }
 qsag-core = { workspace = true }
@@ -20,6 +26,12 @@ ed25519-dalek = { version = "3", default-features = false }
 # DRGSNAP2 TEE quorum enclave identities: hybrid strict Ed448 (`dregg-id`) + FIPS 204 ML-DSA-87.
 dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false, features = ["alloc"] }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zeroize = { workspace = true }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

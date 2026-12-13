@@ -108,7 +108,10 @@ use crate::config::{BonsaiConfig, ProjDescriptor, ProjKind};
 use crate::hadamard::{signed_fwht_f32, GROUP};
 use crate::layer::{RsqrtSite, FX};
 use crate::layer_rns::{rsqrt_wide_r, ProjR};
-use crate::model::{f32s, sigmoid, PackedTernary};
+use crate::model::{sigmoid, PackedTernary};
+use crate::trunk::{
+    apply_partial_rope_f64, layer_prefix, proj_r_from_packed, qi, read_layer_f32, rmsnorm_eps,
+};
 use dark_3pc_core::mpc::ring::linear::{self, Codes};
 use dark_3pc_core::mpc::ring::{Arith, AuthRing, Aw, Fm61, Fp61, Plane, ZmExt2};
 use dark_3pc_core::mpc::ringmpc::MaskedOperand;
@@ -146,31 +149,13 @@ const FO: u32 = 20;
 
 type W = Aw<ZmExt2>;
 
-/// Integer `round(v 2^frac)`.
-fn qi(v: f64, frac: u32) -> i128 {
-    (v * (2f64).powi(frac as i32)).round() as i128
-}
-
 fn ceil_log2(v: f64) -> u32 {
     assert!(v > 0.0);
     v.log2().ceil().max(0.0) as u32
 }
 
-/// `language_model.model.layers.{layer}.{name}` of the full MLX checkpoint.
-fn tname(layer: usize, name: &str) -> String {
-    format!("language_model.model.layers.{layer}.{name}")
-}
-
 fn load_proj(sh: &SafetensorsShard, layer: usize, name: &str, rows: usize, cols: usize) -> Result<PackedTernary, String> {
-    PackedTernary::load_named(sh, &tname(layer, name), rows, cols)
-}
-
-fn load_f32(sh: &SafetensorsShard, layer: usize, name: &str, n: usize) -> Result<Vec<f32>, String> {
-    let v = f32s(&sh.read_raw(&tname(layer, name))?);
-    if v.len() != n {
-        return Err(format!("{name}: {} values, expected {n}", v.len()));
-    }
-    Ok(v)
+    PackedTernary::load_named(sh, &format!("{}{name}", layer_prefix(layer)), rows, cols)
 }
 
 /// Public weights of one full-attention layer's mixer (27B, 2B, MTP `blk.64`, or synthetic), with its fixed-point plan.
@@ -189,13 +174,6 @@ pub struct AttnLayer {
     pub v_scales: Vec<f32>,
     pub o_scales: Vec<f32>,
     pub plan: AttnPlan,
-}
-
-fn packed_to_proj_r(p: PackedTernary, scale_adj: f64) -> (ProjR, Vec<f32>) {
-    let q: Vec<i128> = p.scales.iter().map(|&s| qi(s as f64 * scale_adj, 16)).collect();
-    let scales = p.scales;
-    let pr = ProjR { n: p.rows, k: p.cols, codes: Codes::Packed(p.words), q, signs: p.signs };
-    (pr, scales)
 }
 
 fn apply_proj_r_f32(proj: &ProjR, scales: &[f32], x: &[f32], t: usize, hadamard_block: usize) -> Vec<f32> {
@@ -253,9 +231,9 @@ impl AttnLayer {
         if !is_mtp && !cfg.is_full_attention(layer) {
             return Err(format!("layer {layer} is a linear-attention layer"));
         }
-        let ln_in = load_f32(sh, layer, "input_layernorm.weight", cfg.hidden_size)?;
-        let q_norm = load_f32(sh, layer, "self_attn.q_norm.weight", cfg.head_dim)?;
-        let k_norm = load_f32(sh, layer, "self_attn.k_norm.weight", cfg.head_dim)?;
+        let ln_in = read_layer_f32(sh, layer, "input_layernorm.weight", cfg.hidden_size)?;
+        let q_norm = read_layer_f32(sh, layer, "self_attn.q_norm.weight", cfg.head_dim)?;
+        let k_norm = read_layer_f32(sh, layer, "self_attn.k_norm.weight", cfg.head_dim)?;
         let q = load_proj(sh, layer, "self_attn.q_proj", cfg.attn_q_rows(), cfg.hidden_size)?;
         let k = load_proj(sh, layer, "self_attn.k_proj", cfg.attn_kv_dim(), cfg.hidden_size)?;
         let v = load_proj(sh, layer, "self_attn.v_proj", cfg.attn_kv_dim(), cfg.hidden_size)?;
@@ -280,10 +258,10 @@ impl AttnLayer {
     ) -> Self {
         let plan = AttnPlan::new_cfg(&cfg, &ln_in, &q_norm, &k_norm, &q, &k, max_ctx, cal);
         let adj = cfg.hadamard_scale_adjust();
-        let (q, q_scales) = packed_to_proj_r(q, adj);
-        let (k, k_scales) = packed_to_proj_r(k, adj);
-        let (v, v_scales) = packed_to_proj_r(v, adj);
-        let (o, o_scales) = packed_to_proj_r(o, adj);
+        let (q, q_scales) = proj_r_from_packed(q, adj);
+        let (k, k_scales) = proj_r_from_packed(k, adj);
+        let (v, v_scales) = proj_r_from_packed(v, adj);
+        let (o, o_scales) = proj_r_from_packed(o, adj);
         Self { cfg, layer, ln_in, q_norm, k_norm, q, k, v, o, q_scales, k_scales, v_scales, o_scales, plan }
     }
 
@@ -305,14 +283,7 @@ fn inv_freq_cfg(i: usize, rot_dim: usize, theta: f64) -> f64 {
 
 /// Config-driven partial RoPE of one head vector at position `pos` (`traditional = False`: pairs `(i, i + rot_dim / 2)`).
 pub fn rope_f64_cfg(x: &mut [f64], pos: usize, rot_dim: usize, theta: f64) {
-    let half = rot_dim / 2;
-    for i in 0..half {
-        let a = pos as f64 * inv_freq_cfg(i, rot_dim, theta);
-        let (c, s) = (a.cos(), a.sin());
-        let (x1, x2) = (x[i], x[i + half]);
-        x[i] = x1 * c - x2 * s;
-        x[i + half] = x2 * c + x1 * s;
-    }
+    apply_partial_rope_f64(x, pos, rot_dim, theta);
 }
 
 /// Default 27B/2B (`rot_dim = 64`, `theta = 1e7`) RoPE helper.
@@ -411,7 +382,7 @@ pub fn attn_core_f64(q_raw: &[f64], k_raw: &[f64], v: &[f64], qn: &[f32], kn: &[
 pub fn attn_reference(w: &AttnLayer, x0: &[f32], t: usize) -> AttnRef {
     let cfg = &w.cfg;
     let (d, nh, ahd, qg, od, hb) = (cfg.hidden_size, cfg.num_attention_heads, cfg.head_dim, cfg.attn_q_rows(), cfg.attn_o_dim(), cfg.hadamard_block);
-    let xn = crate::model::rmsnorm(x0, &w.ln_in, d);
+    let xn = rmsnorm_eps(x0, &w.ln_in, d, cfg.rms_norm_eps);
     let qg_v = apply_proj_r_f32(&w.q, &w.q_scales, &xn, t, hb);
     let kr = apply_proj_r_f32(&w.k, &w.k_scales, &xn, t, hb);
     let vr = apply_proj_r_f32(&w.v, &w.v_scales, &xn, t, hb);

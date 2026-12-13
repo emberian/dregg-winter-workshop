@@ -2,7 +2,7 @@
 //! Zero-alloc `#![no_std]` `DRGPOOL5` multi-asset variable-amount shielded note, deployment-bound
 //! `111 B` nullifier, `2-in / 3-out` overflow-free conservation, `app_tag` dispatch (standard
 //! notes, shielded `PayWord` channels with shielded `refund_precommit`, and stateful partial-fill
-//! `ShieldedCoReceipt` notes), zero-copy depth-12 4-ary `TurboSHAKE256` pool state (`10,032 B`),
+//! `ShieldedCoReceipt` notes), zero-copy depth-12 4-ary `TurboSHAKE256` pool state (`10,096 B`),
 //! and single-source witness builder matching `PanZk.Authmesh.Pool5Spend.pool5SpendCircuit`.
 //!
 //! # One-Block `135-Byte` Multi-Asset Variable-Amount Note
@@ -26,7 +26,12 @@ use alloc::vec::Vec;
 
 use dsig_field::keccak::{keccak_p12, round, State, RC12};
 
-use crate::anon_pool::{keccak256_hash, CHECKPOINT_INTERVAL, CHECKPOINT_ROOTS_CAP};
+use crate::anon_pool::{
+    keccak256_hash, CHECKPOINT_INTERVAL, CHECKPOINT_ROOTS_CAP, ZK_RECEIPT_TIER,
+    ZK_RECEIPT_TIER_STANDARD128,
+};
+use crate::pool5_payword::Pool5PayWordChannelTerms;
+pub use crate::pool5_joinsplit::*;
 #[cfg(feature = "alloc")]
 use crate::pool_spend::QuadStep;
 use crate::pool_spend::{quad_node_hash, POOL_HASH_DOMAIN, POOL_NODE_TAG};
@@ -53,6 +58,8 @@ pub const POOL5_PK_TAG: &[u8; 14] = b"DRGPOOL5/PK/v1";
 pub const POOL5_OWNER_TAG: &[u8; 9] = b"DRGOWN/v1";
 /// Exact `17 B` domain prefix of deployment-bound `pool_scope` (`"DRGPOOL5/SCOPE/v1"`).
 pub const POOL5_SCOPE_DOMAIN: &[u8; 17] = b"DRGPOOL5/SCOPE/v1";
+/// Exact `17 B` domain prefix of deterministic on-chain `SPEND_POOL5_PRIVATE` recipient binding.
+pub const POOL5_SPEND_BIND_DOMAIN: &[u8; 17] = b"DRGPOOL5/SPEND/v1";
 /// Domain prefix of a shielded `PayWord` channel `app_tag`.
 pub const POOL5_PAYWORD_APP_DOMAIN: &[u8; 10] = b"DRGPAYW/v1";
 /// Domain prefix of a stateful partial-fill `ShieldedCoReceipt` `app_tag`.
@@ -255,6 +262,35 @@ pub fn pool5_scope(
     keccak256_hash(&buf)
 }
 
+/// Deterministic `32 B` `SPEND_POOL5_PRIVATE` recipient & memo binding computed identically by
+/// the prover and on-chain in `spend_pool5_private`, preventing relayer recipient substitution:
+/// `keccak256("DRGPOOL5/SPEND/v1" || program_id || pool_id || recipient || recipient_tok || decimals || memo_hash)`.
+pub fn pool5_spend_binding(
+    program_id: &[u8; 32],
+    pool_id: &[u8; 32],
+    recipient: &[u8; 32],
+    recipient_tok: &[u8; 32],
+    decimals: u8,
+    memo_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = [0u8; 17 + 32 * 5 + 1];
+    let mut p = 0usize;
+    buf[p..p + 17].copy_from_slice(POOL5_SPEND_BIND_DOMAIN);
+    p += 17;
+    buf[p..p + 32].copy_from_slice(program_id);
+    p += 32;
+    buf[p..p + 32].copy_from_slice(pool_id);
+    p += 32;
+    buf[p..p + 32].copy_from_slice(recipient);
+    p += 32;
+    buf[p..p + 32].copy_from_slice(recipient_tok);
+    p += 32;
+    buf[p] = decimals;
+    p += 1;
+    buf[p..p + 32].copy_from_slice(memo_hash);
+    keccak256_hash(&buf)
+}
+
 /// Exact `135-Byte` single-rate-block multi-asset variable-amount `DRGPOOL5` shielded note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrgPool5Note {
@@ -354,48 +390,14 @@ pub fn pool5_nullifier(
 // `app_tag` Dispatch: Standard Notes, Shielded `PayWord` Channels, Stateful `ShieldedCoReceipt`s
 // -------------------------------------------------------------------------------------------------
 
-/// Terms committed inside a shielded `PayWord` channel note's `app_tag` (`DRGPAYW/v1`), binding
-/// a shielded `refund_precommit` so unclaimed balance auto-redeposits as a shielded `DRGPOOL5` note
-/// on expiry without ever exposing a public `refund_owner` wallet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pool5PayWordTerms {
-    /// Root `H^{max_ticks}(pay_seed)` of the `DTIK0001` `PayWord` hash chain.
-    pub pay_root: [u8; 32],
-    /// Digest of `(worker_ed448_id, model_id, max_ticks, unit_price, expiry_slot)`.
-    pub terms_hash: [u8; 32],
-    /// Precommitted shielded owner root receiving unclaimed channel balance on expiry.
-    pub refund_precommit: [u8; 32],
-}
-
-impl Pool5PayWordTerms {
-    /// Canonical `32 B` `app_tag = keccak256("DRGPAYW/v1" || pay_root || terms_hash || refund_precommit)`.
-    pub fn app_tag(&self) -> [u8; 32] {
-        let mut buf = [0u8; 10 + 32 + 32 + 32];
-        buf[0..10].copy_from_slice(POOL5_PAYWORD_APP_DOMAIN);
-        buf[10..42].copy_from_slice(&self.pay_root);
-        buf[42..74].copy_from_slice(&self.terms_hash);
-        buf[74..106].copy_from_slice(&self.refund_precommit);
-        keccak256_hash(&buf)
-    }
-
-    /// Construct the shielded refund note minted automatically upon channel expiry for `refund_amount`.
-    pub fn shielded_refund_note(
-        &self,
-        asset_id: [u8; 32],
-        refund_amount: u64,
-        refund_salt: [u8; 24],
-    ) -> DrgPool5Note {
-        DrgPool5Note::standard(asset_id, refund_amount, self.refund_precommit, refund_salt)
-    }
-}
-
 /// Dispatch classification for a `DRGPOOL5` note's `app_tag`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool5AppTag {
     /// Standard shielded multi-asset value note (`app_tag == [0u8; 32]`).
     Standard,
-    /// Shielded `PayWord` streaming channel with shielded `refund_precommit`.
-    ShieldedPayWord(Pool5PayWordTerms),
+    /// Shielded `PayWord` streaming channel; the `app_tag` is exactly
+    /// [`Pool5PayWordChannelTerms::app_tag`], the one the settlement circuit recomputes.
+    ShieldedPayWord(Pool5PayWordChannelTerms),
     /// Stateful partial-fill `ShieldedCoReceipt` note (`app_tag == DRGCOREC/v1(...)`).
     ShieldedCoReceipt { app_tag: [u8; 32] },
 }
@@ -445,12 +447,49 @@ pub enum Pool5Error {
     ConservationViolation,
     AssetMismatch,
     PublicAssetMismatch,
+    /// Typed note (`app_tag != [0; 32]`) cannot be spent or consolidated through standard `sk_spend` circuits.
+    NonStandardNoteInSpend,
     OwnerRootMismatch,
     LeafIndexOutOfRange,
     MerklePathMismatch,
     InsufficientVaultFunds,
     PoolIdMismatch,
     MintMismatch,
+    /// A pool verifying-key digest is all-zero.
+    ZeroVkDigest,
+    /// Two pool verifying-key digests are equal, so a receipt for one circuit would be accepted
+    /// as a proof of the other circuit's statement.
+    VkDigestsNotDistinct,
+}
+
+/// Check the verifying-key digests pinned at pool initialisation: each nonzero, and pairwise
+/// distinct across `(spend, coreceipt_fill, payword, joinsplit)`. The four circuits prove disjoint
+/// statements; a pool that aliases any pair accepts one circuit's receipts for another instruction.
+pub fn check_pool5_vk_digests(
+    spend_vk_digest: &[u8; 32],
+    coreceipt_fill_vk_digest: &[u8; 32],
+    payword_vk_digest: &[u8; 32],
+    joinsplit_vk_digest: &[u8; 32],
+) -> Result<(), Pool5Error> {
+    let digests = [
+        spend_vk_digest,
+        coreceipt_fill_vk_digest,
+        payword_vk_digest,
+        joinsplit_vk_digest,
+    ];
+    for d in digests {
+        if is_zero_32(d) {
+            return Err(Pool5Error::ZeroVkDigest);
+        }
+    }
+    for i in 0..digests.len() {
+        for j in i + 1..digests.len() {
+            if ct_eq_32(digests[i], digests[j]) {
+                return Err(Pool5Error::VkDigestsNotDistinct);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Public statement of one `2-in / 3-out` `DRGPOOL5` shielded spend (`37` `u64` words), matching
@@ -571,10 +610,10 @@ pub fn check_pool5_conservation(
 }
 
 // -------------------------------------------------------------------------------------------------
-// Zero-Copy On-Chain `DRGPOOL5` State (`10,032 B`, Depth `12`) & Per-Asset Vault (`DRGPVLT5`)
+// Zero-Copy On-Chain `DRGPOOL5` State (`10,096 B`, Depth `12`) & Per-Asset Vault (`DRGPVLT5`)
 // -------------------------------------------------------------------------------------------------
 
-/// Byte offsets of the packed `DRGPOOL5` multi-asset 4-ary Merkle pool account (`10,032 B`).
+/// Byte offsets of the packed `DRGPOOL5` multi-asset 4-ary Merkle pool account (`10,096 B`).
 pub mod pool5_off {
     pub const DISC: usize = 0; // 8
     pub const POOL_ID: usize = 8; // 32
@@ -582,20 +621,23 @@ pub mod pool5_off {
     pub const VERIFIER_PROGRAM: usize = 72; // 32
     pub const SPEND_VK_DIGEST: usize = 104; // 32
     pub const CORECEIPT_FILL_VK_DIGEST: usize = 136; // 32
-    pub const DEPTH: usize = 168; // 1
-    pub const BUMP: usize = 169; // 1
-    pub const RESERVED: usize = 170; // 2 (zero)
-    pub const NEXT_LEAF_INDEX: usize = 172; // 4 (u32)
-    pub const FRONTIER: usize = 176; // POOL5_QUAD_DEPTH * 96 = 1,152 B
+    pub const PAYWORD_VK_DIGEST: usize = 168; // 32
+    pub const JOINSPLIT_VK_DIGEST: usize = 200; // 32
+    pub const DEPTH: usize = 232; // 1
+    pub const BUMP: usize = 233; // 1
+    pub const MIN_SECURITY_TIER: usize = 234; // 1 (1 = Everyday80, 2 = Standard128)
+    pub const RESERVED: usize = 235; // 1 (zero)
+    pub const NEXT_LEAF_INDEX: usize = 236; // 4 (u32)
+    pub const FRONTIER: usize = 240; // POOL5_QUAD_DEPTH * 96 = 1,152 B
     pub const RECENT_ROOTS: usize = FRONTIER + super::POOL5_QUAD_DEPTH * 96; // 208 * 32 = 6,656 B
     pub const CHECKPOINT_ROOTS: usize = RECENT_ROOTS + super::POOL5_RECENT_ROOTS_CAP * 32; // 64 * 32 = 2,048 B
 }
 
-/// Exact packed `DRGPOOL5` account size (`10,032 B`, under the `10,240 B` `create_account` CPI cap).
+/// Exact packed `DRGPOOL5` account size (`10,096 B`, under the `10,240 B` `create_account` CPI cap).
 pub const POOL5_STATE_LEN: usize = pool5_off::CHECKPOINT_ROOTS + CHECKPOINT_ROOTS_CAP * 32;
 
 const _: () = {
-    assert!(POOL5_STATE_LEN == 10_032);
+    assert!(POOL5_STATE_LEN == 10_096);
     assert!(POOL5_STATE_LEN <= 10_240);
 };
 
@@ -607,11 +649,16 @@ pub struct Pool5Params {
     pub verifier_program: [u8; 32],
     pub spend_vk_digest: [u8; 32],
     pub coreceipt_fill_vk_digest: [u8; 32],
+    pub payword_vk_digest: [u8; 32],
+    /// Verifying-key digest of the gasless `2-in / 2-out` `Pool5JoinSplit` circuit (opcode `103`).
+    pub joinsplit_vk_digest: [u8; 32],
     pub depth: u8,
     pub bump: u8,
+    /// Minimum accepted `PQVERF02` receipt tier (`1` = `Everyday80`, `2` = `Standard128`).
+    pub min_security_tier: u8,
 }
 
-/// Zero-copy view over a `DRGPOOL5` multi-asset 4-ary `TurboSHAKE256` pool account (`10,032 B`).
+/// Zero-copy view over a `DRGPOOL5` multi-asset 4-ary `TurboSHAKE256` pool account (`10,096 B`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5State<D> {
     data: D,
@@ -632,8 +679,14 @@ impl<D: AsRef<[u8]>> Pool5State<D> {
             || is_zero_32(arr32(b, pool5_off::VERIFIER_PROGRAM))
             || is_zero_32(arr32(b, pool5_off::SPEND_VK_DIGEST))
             || is_zero_32(arr32(b, pool5_off::CORECEIPT_FILL_VK_DIGEST))
-            || b[pool5_off::RESERVED..pool5_off::NEXT_LEAF_INDEX] != [0u8; 2]
+            || is_zero_32(arr32(b, pool5_off::PAYWORD_VK_DIGEST))
+            || is_zero_32(arr32(b, pool5_off::JOINSPLIT_VK_DIGEST))
+            || b[pool5_off::RESERVED] != 0
         {
+            return None;
+        }
+        let tier = b[pool5_off::MIN_SECURITY_TIER];
+        if tier != ZK_RECEIPT_TIER && tier != ZK_RECEIPT_TIER_STANDARD128 {
             return None;
         }
         let depth = b[pool5_off::DEPTH];
@@ -678,6 +731,16 @@ impl<D: AsRef<[u8]>> Pool5State<D> {
     }
 
     #[inline]
+    pub fn payword_vk_digest(&self) -> &[u8; 32] {
+        arr32(self.bytes(), pool5_off::PAYWORD_VK_DIGEST)
+    }
+
+    #[inline]
+    pub fn joinsplit_vk_digest(&self) -> &[u8; 32] {
+        arr32(self.bytes(), pool5_off::JOINSPLIT_VK_DIGEST)
+    }
+
+    #[inline]
     pub fn depth(&self) -> u8 {
         self.bytes()[pool5_off::DEPTH]
     }
@@ -685,6 +748,12 @@ impl<D: AsRef<[u8]>> Pool5State<D> {
     #[inline]
     pub fn bump(&self) -> u8 {
         self.bytes()[pool5_off::BUMP]
+    }
+
+    /// Minimum accepted `PQVERF02` security tier (`1` = `Everyday80`, `2` = `Standard128`).
+    #[inline]
+    pub fn min_security_tier(&self) -> u8 {
+        self.bytes()[pool5_off::MIN_SECURITY_TIER]
     }
 
     #[inline]
@@ -796,14 +865,22 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> Pool5State<D> {
         if is_zero_32(&p.cluster_genesis) {
             return Err(Pool5Error::ZeroClusterGenesis);
         }
-        if is_zero_32(&p.verifier_program)
-            || is_zero_32(&p.spend_vk_digest)
-            || is_zero_32(&p.coreceipt_fill_vk_digest)
-        {
+        if is_zero_32(&p.verifier_program) {
             return Err(Pool5Error::InvalidSpendGate);
         }
+        check_pool5_vk_digests(
+            &p.spend_vk_digest,
+            &p.coreceipt_fill_vk_digest,
+            &p.payword_vk_digest,
+            &p.joinsplit_vk_digest,
+        )?;
         if p.depth == 0 || usize::from(p.depth) > POOL5_QUAD_DEPTH {
             return Err(Pool5Error::InvalidDepth);
+        }
+        if p.min_security_tier != ZK_RECEIPT_TIER
+            && p.min_security_tier != ZK_RECEIPT_TIER_STANDARD128
+        {
+            return Err(Pool5Error::InvalidSpendGate);
         }
         let b = data.as_mut();
         if b.len() != POOL5_STATE_LEN || b[pool5_off::DISC..pool5_off::DISC + 8] != [0u8; 8] {
@@ -820,8 +897,13 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> Pool5State<D> {
             .copy_from_slice(&p.spend_vk_digest);
         b[pool5_off::CORECEIPT_FILL_VK_DIGEST..pool5_off::CORECEIPT_FILL_VK_DIGEST + 32]
             .copy_from_slice(&p.coreceipt_fill_vk_digest);
+        b[pool5_off::PAYWORD_VK_DIGEST..pool5_off::PAYWORD_VK_DIGEST + 32]
+            .copy_from_slice(&p.payword_vk_digest);
+        b[pool5_off::JOINSPLIT_VK_DIGEST..pool5_off::JOINSPLIT_VK_DIGEST + 32]
+            .copy_from_slice(&p.joinsplit_vk_digest);
         b[pool5_off::DEPTH] = p.depth;
         b[pool5_off::BUMP] = p.bump;
+        b[pool5_off::MIN_SECURITY_TIER] = p.min_security_tier;
         b[pool5_off::RECENT_ROOTS..pool5_off::RECENT_ROOTS + 32]
             .copy_from_slice(&POOL5_QUAD_ZERO_HASHES[usize::from(p.depth)]);
         Ok(Self { data })
@@ -1194,6 +1276,9 @@ impl Pool5SpendWitness {
             if inp.leaf_idx >= max_idx {
                 return Err(Pool5Error::LeafIndexOutOfRange);
             }
+            if !inp.is_dummy && !inp.note.is_standard() {
+                return Err(Pool5Error::NonStandardNoteInSpend);
+            }
             let b = 47 + stride * i;
             w[b] = if inp.is_dummy { u64::MAX } else { 0 };
             put32(&mut w, b + 1, &inp.sk_spend);
@@ -1285,6 +1370,360 @@ impl Pool5SpendWitness {
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// Single-Source `8-to-1` `DRGPOOL5` Dust Consolidation (`PanZk.Authmesh.Pool5Consolidate`)
+// -------------------------------------------------------------------------------------------------
+
+/// Number of input note slots in `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit` (`8`).
+pub const POOL5_CONSOLIDATE_INPUTS: usize = 8;
+
+/// Number of public `u64` words in `pool5ConsolidateCircuit` (`48` words):
+/// `pool_root(4) || pool_scope(4) || nf0..nf7(32) || cm_out(4) || binding(4)`.
+pub const POOL5_CONSOLIDATE_PUB_WORDS: usize = 48;
+
+/// Canonical verifier public-I/O block length for `POOL5_CONSOLIDATE_PUB_WORDS` (`482 B`).
+pub const POOL5_CONSOLIDATE_PUB_IO_BYTES: usize = 2 + 10 * POOL5_CONSOLIDATE_PUB_WORDS;
+
+/// Exact witness trace length of `pool5ConsolidateCircuit(depth)` (`11,889` words at `d = 2`).
+pub const fn pool5_consolidate_words(depth: usize) -> usize {
+    6_369 + 2_760 * depth
+}
+
+const _: () = {
+    assert!(pool5_consolidate_words(2) == 11_889);
+};
+
+/// Public statement (`48` `u64` words) of `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pool5ConsolidatePublic {
+    pub pool_root: [u8; 32],
+    pub pool_scope: [u8; 32],
+    pub nfs: [[u8; 32]; POOL5_CONSOLIDATE_INPUTS],
+    pub cm_out: [u8; 32],
+    pub binding: [u8; 32],
+}
+
+impl Pool5ConsolidatePublic {
+    /// Canonical `48` public `u64` words matching `Pool5ConsolidatePubWires.toPubIo`.
+    pub fn public_words(&self) -> [u64; POOL5_CONSOLIDATE_PUB_WORDS] {
+        fn push32(out: &mut [u64; POOL5_CONSOLIDATE_PUB_WORDS], cur: &mut usize, src: &[u8; 32]) {
+            for i in 0..4 {
+                out[*cur] = u64::from_le_bytes(src[8 * i..8 * i + 8].try_into().unwrap());
+                *cur += 1;
+            }
+        }
+        let mut out = [0u64; POOL5_CONSOLIDATE_PUB_WORDS];
+        let mut cur = 0usize;
+        push32(&mut out, &mut cur, &self.pool_root);
+        push32(&mut out, &mut cur, &self.pool_scope);
+        for nf in &self.nfs {
+            push32(&mut out, &mut cur, nf);
+        }
+        push32(&mut out, &mut cur, &self.cm_out);
+        push32(&mut out, &mut cur, &self.binding);
+        debug_assert_eq!(cur, POOL5_CONSOLIDATE_PUB_WORDS);
+        out
+    }
+
+    /// Canonical verifier public-I/O encoding: `count_le16 || (idx_le16 || val_le64) * 48`.
+    pub fn public_io(&self) -> [u8; POOL5_CONSOLIDATE_PUB_IO_BYTES] {
+        let words = self.public_words();
+        let mut out = [0u8; POOL5_CONSOLIDATE_PUB_IO_BYTES];
+        out[0..2].copy_from_slice(&(POOL5_CONSOLIDATE_PUB_WORDS as u16).to_le_bytes());
+        for (i, w) in words.iter().enumerate() {
+            let at = 2 + 10 * i;
+            out[at..at + 2].copy_from_slice(&(i as u16).to_le_bytes());
+            out[at + 2..at + 10].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    /// Verifier `PQVERF02` statements root (`keccak256(1_le16 || keccak256(public_io))`).
+    pub fn statements_root(&self) -> [u8; 32] {
+        let mut buf = [0u8; 2 + 32];
+        buf[0..2].copy_from_slice(&1u16.to_le_bytes());
+        buf[2..34].copy_from_slice(&keccak256_hash(&self.public_io()));
+        keccak256_hash(&buf)
+    }
+}
+
+/// One masked input slot for `8-to-1` `DRGPOOL5` dust consolidation.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pool5ConsolidateInput {
+    /// `true` for a real note authenticated in `pool_root`; `false` for a dummy padding slot
+    /// (contributes `0` and emits an all-zero nullifier without burning a real nullifier).
+    pub active: bool,
+    pub note: DrgPool5Note,
+    pub leaf_idx: u64,
+    pub path: Vec<QuadStep>,
+}
+
+#[cfg(feature = "alloc")]
+impl Pool5ConsolidateInput {
+    /// Construct an inactive dummy padding slot (`active = false`, `amount = 0`, `leaf_idx = 0`).
+    pub fn dummy(depth: usize, owner_root: [u8; 32], salt: [u8; 24]) -> Self {
+        Self {
+            active: false,
+            note: DrgPool5Note::standard([0u8; 32], 0, owner_root, salt),
+            leaf_idx: 0,
+            path: alloc::vec![
+                QuadStep {
+                    position: 0,
+                    siblings: [[0u8; 32]; 3],
+                };
+                depth
+            ],
+        }
+    }
+}
+
+/// Complete witness of an `8-to-1` `DRGPOOL5` dust consolidation matching
+/// `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit` (`SlabDsl` / `SlabM`).
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pool5ConsolidateWitness {
+    pub depth: usize,
+    pub pool_root: [u8; 32],
+    pub pool_scope: [u8; 32],
+    pub tx_asset_id: [u8; 32],
+    pub sk_spend: [u8; 32],
+    pub guardian_policy_root: [u8; 32],
+    pub inputs: [Pool5ConsolidateInput; POOL5_CONSOLIDATE_INPUTS],
+    pub out_salt: [u8; 24],
+    pub binding: [u8; 32],
+}
+
+#[cfg(feature = "alloc")]
+impl Pool5ConsolidateWitness {
+    /// Validate asset uniformity, ownership, membership, and overflow-free 8-way conservation,
+    /// materializing `(Pool5ConsolidatePublic, consolidated_note, witness_trace)` with zero magic
+    /// word offsets matching `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateM`.
+    pub fn build_statement_and_trace(
+        &self,
+    ) -> Result<(Pool5ConsolidatePublic, DrgPool5Note, Vec<u64>), Pool5Error> {
+        if self.depth == 0 || self.depth > POOL5_QUAD_DEPTH {
+            return Err(Pool5Error::InvalidDepth);
+        }
+        let pk_prf = pool5_pk_prf(&self.sk_spend);
+        let owner_root = pool5_owner_root(&pk_prf, &self.guardian_policy_root);
+        let max_idx = 1u64 << (2 * self.depth);
+
+        let mut eff = [0u64; POOL5_CONSOLIDATE_INPUTS];
+        let mut nfs = [[0u8; 32]; POOL5_CONSOLIDATE_INPUTS];
+
+        for (i, inp) in self.inputs.iter().enumerate() {
+            if inp.path.len() != self.depth {
+                return Err(Pool5Error::MerklePathMismatch);
+            }
+            if inp.leaf_idx >= max_idx {
+                return Err(Pool5Error::LeafIndexOutOfRange);
+            }
+            if inp.active {
+                if !ct_eq_32(&inp.note.asset_id, &self.tx_asset_id) {
+                    return Err(Pool5Error::AssetMismatch);
+                }
+                if !inp.note.is_standard() {
+                    return Err(Pool5Error::NonStandardNoteInSpend);
+                }
+                if !ct_eq_32(&inp.note.owner_root, &owner_root) {
+                    return Err(Pool5Error::OwnerRootMismatch);
+                }
+                eff[i] = inp.note.amount;
+                let cm = inp.note.commitment();
+                nfs[i] = pool5_nullifier(&self.sk_spend, &cm, inp.leaf_idx, &self.pool_scope);
+            }
+        }
+
+        // Balanced overflow-free 8-way sum (`addNoOverflowW` tree).
+        let s01 = eff[0].checked_add(eff[1]).ok_or(Pool5Error::Overflow)?;
+        let s23 = eff[2].checked_add(eff[3]).ok_or(Pool5Error::Overflow)?;
+        let s45 = eff[4].checked_add(eff[5]).ok_or(Pool5Error::Overflow)?;
+        let s67 = eff[6].checked_add(eff[7]).ok_or(Pool5Error::Overflow)?;
+        let s03 = s01.checked_add(s23).ok_or(Pool5Error::Overflow)?;
+        let s47 = s45.checked_add(s67).ok_or(Pool5Error::Overflow)?;
+        let total_amt = s03.checked_add(s47).ok_or(Pool5Error::Overflow)?;
+
+        let out_note =
+            DrgPool5Note::standard(self.tx_asset_id, total_amt, owner_root, self.out_salt);
+        let cm_out = out_note.commitment();
+        let stmt = Pool5ConsolidatePublic {
+            pool_root: self.pool_root,
+            pool_scope: self.pool_scope,
+            nfs,
+            cm_out,
+            binding: self.binding,
+        };
+
+        // Sequential `SlabM` cursor — zero hardcoded magic offsets!
+        let mut w = Vec::with_capacity(pool5_consolidate_words(self.depth));
+        let push32 = |w: &mut Vec<u64>, v: &[u8; 32]| {
+            for i in 0..4 {
+                w.push(u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap()));
+            }
+        };
+        let push24 = |w: &mut Vec<u64>, v: &[u8; 24]| {
+            for i in 0..3 {
+                w.push(u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap()));
+            }
+        };
+        let push_hash = |w: &mut Vec<u64>, tag: &[u8], body: &[u8]| -> [u8; 32] {
+            let mut st = absorb_one_block(tag, body);
+            w.extend_from_slice(&st);
+            for &rc in &RC12 {
+                round(&mut st, rc);
+                w.extend_from_slice(&st);
+            }
+            limbs_to_32(&st, 0)
+        };
+
+        // 1. Public statement (`48` words):
+        w.extend_from_slice(&stmt.public_words());
+
+        // 2. Shared private owner & asset (`12 + 325 + 325 = 662` words):
+        push32(&mut w, &self.sk_spend);
+        push32(&mut w, &self.guardian_policy_root);
+        push32(&mut w, &self.tx_asset_id);
+        let pk_out = push_hash(&mut w, POOL5_PK_TAG, &self.sk_spend);
+        debug_assert_eq!(pk_out, pk_prf);
+        let mut own_body = [0u8; 64];
+        own_body[0..32].copy_from_slice(&pk_prf);
+        own_body[32..64].copy_from_slice(&self.guardian_policy_root);
+        let own_out = push_hash(&mut w, POOL5_OWNER_TAG, &own_body);
+        debug_assert_eq!(own_out, owner_root);
+
+        // 3. Eight masked input slots (`consolidateInputW`):
+        for (i, inp) in self.inputs.iter().enumerate() {
+            w.push(if inp.active { u64::MAX } else { 0 });
+            push32(&mut w, &inp.note.asset_id);
+            w.push(inp.note.amount);
+            push32(&mut w, &inp.note.app_tag);
+            push24(&mut w, &inp.note.salt);
+            w.push(inp.leaf_idx);
+            w.push(eff[i]);
+
+            // Circuit always feeds shared `owner_root` into the slot's note commitment sponge.
+            let slot_note = DrgPool5Note {
+                owner_root,
+                ..inp.note
+            };
+            let cm_in = push_hash(&mut w, POOL5_NOTE_TAG, &slot_note.body_bytes());
+
+            let mut nf_body = [0u8; 104];
+            nf_body[0..32].copy_from_slice(&self.sk_spend);
+            nf_body[32..64].copy_from_slice(&cm_in);
+            nf_body[64..72].copy_from_slice(&inp.leaf_idx.to_le_bytes());
+            nf_body[72..104].copy_from_slice(&self.pool_scope);
+            let nf_calc = push_hash(&mut w, POOL5_NULLIFIER_TAG, &nf_body);
+            if inp.active {
+                debug_assert_eq!(nf_calc, nfs[i]);
+            }
+
+            let mut cur = cm_in;
+            for (t, step) in inp.path.iter().enumerate() {
+                let expected_pos = ((inp.leaf_idx >> (2 * t)) & 3) as u8;
+                if (step.position & 3) != expected_pos {
+                    return Err(Pool5Error::MerklePathMismatch);
+                }
+                for p in 0..4u8 {
+                    w.push(if p == expected_pos { u64::MAX } else { 0 });
+                }
+                let children = step.children(&cur);
+                let mut nd_body = [0u8; 128];
+                for (p, child) in children.iter().enumerate() {
+                    push32(&mut w, child);
+                    nd_body[32 * p..32 * (p + 1)].copy_from_slice(child);
+                }
+                cur = push_hash(&mut w, POOL_NODE_TAG, &nd_body);
+            }
+            if inp.active && !ct_eq_32(&cur, &self.pool_root) {
+                return Err(Pool5Error::MerklePathMismatch);
+            }
+        }
+
+        // 4. Balanced overflow-free addition tree (`7` words):
+        w.extend_from_slice(&[s01, s23, s45, s67, s03, s47, total_amt]);
+
+        // 5. Consolidated `135 B` standard output note (`outAppTag = 0`, `outSalt`, `cmOut`):
+        w.extend_from_slice(&[0u64; 4]);
+        push24(&mut w, &self.out_salt);
+        let cm_out_calc = push_hash(&mut w, POOL5_NOTE_TAG, &out_note.body_bytes());
+        debug_assert_eq!(cm_out_calc, cm_out);
+
+        debug_assert_eq!(w.len(), pool5_consolidate_words(self.depth));
+        Ok((stmt, out_note, w))
+    }
+}
+
+/// Synthesize the single-source `PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit`
+/// public statement, consolidated output note, and exact witness trace.
+#[cfg(feature = "alloc")]
+pub fn synthesize_pool5_consolidate_witness(
+    wit: &Pool5ConsolidateWitness,
+) -> Result<(Pool5ConsolidatePublic, DrgPool5Note, Vec<u64>), Pool5Error> {
+    wit.build_statement_and_trace()
+}
+
+/// Single-source Lean-emitted depth-2 `8-to-1` `DRGPOOL5` dust consolidation `WPRG` v1 circuit
+/// (`11,889` words, `11,965` AND rows, `48` public words), gzip-compressed.
+#[cfg(feature = "std")]
+pub static POOL5_CONSOLIDATE_D2_WPRG_GZ: &[u8] =
+    include_bytes!("../artifacts/pool5_consolidate_d2.wprg.gz");
+
+#[cfg(feature = "std")]
+static POOL5_CONSOLIDATE_D2_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> =
+    std::sync::OnceLock::new();
+
+/// Lazily decompress and return the cached `(vk_payload, vk_digest)` of `pool5ConsolidateCircuit 2`.
+#[cfg(feature = "std")]
+pub fn pool5_consolidate_d2_vk() -> &'static (Vec<u8>, [u8; 32]) {
+    POOL5_CONSOLIDATE_D2_VK.get_or_init(|| {
+        use std::io::Read;
+        let mut dec = flate2::read::GzDecoder::new(POOL5_CONSOLIDATE_D2_WPRG_GZ);
+        let mut wprg = Vec::with_capacity(2_650_000);
+        dec.read_to_end(&mut wprg)
+            .expect("embedded Lean pool5_consolidate_d2.wprg.gz must decompress");
+        dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[])
+    })
+}
+
+/// Synthesize the `8-to-1` `DRGPOOL5` consolidation witness, generate a `dsig-solana-wire` HVZK
+/// proof (`Everyday80` or `Standard128`), and locally self-verify it against the pinned Lean VK.
+#[cfg(feature = "std")]
+pub fn prove_pool5_consolidate(
+    wit: &Pool5ConsolidateWitness,
+    tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+    entropy: &[u8; 32],
+) -> Result<(Pool5ConsolidatePublic, DrgPool5Note, dsig_solana_wire::prover::ProvedSlab), Pool5Error>
+{
+    if wit.depth != 2 {
+        return Err(Pool5Error::InvalidDepth);
+    }
+    if is_zero_32(entropy) {
+        return Err(Pool5Error::InvalidSpendGate);
+    }
+    let (stmt, out_note, trace) = synthesize_pool5_consolidate_witness(wit)?;
+    let (vk_payload, vk_digest) = pool5_consolidate_d2_vk();
+    let pub_raw = stmt.public_words();
+    let mut pub_words = [(0u16, 0u64); POOL5_CONSOLIDATE_PUB_WORDS];
+    for (i, &word) in pub_raw.iter().enumerate() {
+        pub_words[i] = (i as u16, word);
+    }
+    let proved = dsig_solana_wire::prover::prove_solana_slab_with_tier(
+        vk_payload,
+        &trace,
+        &pub_words,
+        tier,
+        entropy,
+    );
+    if proved.vk_digest != *vk_digest || proved.statements_root != stmt.statements_root() {
+        return Err(Pool5Error::InvalidSpendGate);
+    }
+    dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk_payload, &proved, tier)
+        .map_err(|_| Pool5Error::ConservationViolation)?;
+    Ok((stmt, out_note, proved))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1348,8 +1787,11 @@ mod tests {
             verifier_program: [0x30; 32],
             spend_vk_digest: [0x40; 32],
             coreceipt_fill_vk_digest: [0x50; 32],
+            payword_vk_digest: [0x60; 32],
+            joinsplit_vk_digest: [0x70; 32],
             depth: POOL5_QUAD_DEPTH as u8,
             bump: 254,
+            min_security_tier: ZK_RECEIPT_TIER_STANDARD128,
         };
         let mut onchain = Pool5State::new_boxed(&params).unwrap();
         let mut sparse = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
@@ -1399,16 +1841,58 @@ mod tests {
     }
 
     #[test]
+    fn init_rejects_zero_or_equal_vk_digests() {
+        let good = Pool5Params {
+            pool_id: [0x10; 32],
+            cluster_genesis: [0x20; 32],
+            verifier_program: [0x30; 32],
+            spend_vk_digest: [0x40; 32],
+            coreceipt_fill_vk_digest: [0x50; 32],
+            payword_vk_digest: [0x60; 32],
+            joinsplit_vk_digest: [0x70; 32],
+            depth: 2,
+            bump: 254,
+            min_security_tier: ZK_RECEIPT_TIER,
+        };
+        assert!(Pool5State::new_boxed(&good).is_ok());
+        let same = Pool5Params { coreceipt_fill_vk_digest: good.spend_vk_digest, ..good };
+        assert_eq!(Pool5State::new_boxed(&same).err(), Some(Pool5Error::VkDigestsNotDistinct));
+        let same_pw_spend = Pool5Params { payword_vk_digest: good.spend_vk_digest, ..good };
+        assert_eq!(Pool5State::new_boxed(&same_pw_spend).err(), Some(Pool5Error::VkDigestsNotDistinct));
+        let same_pw_fill = Pool5Params { payword_vk_digest: good.coreceipt_fill_vk_digest, ..good };
+        assert_eq!(Pool5State::new_boxed(&same_pw_fill).err(), Some(Pool5Error::VkDigestsNotDistinct));
+        let zero_spend = Pool5Params { spend_vk_digest: [0; 32], ..good };
+        assert_eq!(Pool5State::new_boxed(&zero_spend).err(), Some(Pool5Error::ZeroVkDigest));
+        let zero_fill = Pool5Params { coreceipt_fill_vk_digest: [0; 32], ..good };
+        assert_eq!(Pool5State::new_boxed(&zero_fill).err(), Some(Pool5Error::ZeroVkDigest));
+        let zero_payword = Pool5Params { payword_vk_digest: [0; 32], ..good };
+        assert_eq!(Pool5State::new_boxed(&zero_payword).err(), Some(Pool5Error::ZeroVkDigest));
+        let zero_js = Pool5Params { joinsplit_vk_digest: [0; 32], ..good };
+        assert_eq!(Pool5State::new_boxed(&zero_js).err(), Some(Pool5Error::ZeroVkDigest));
+        let js_spend = Pool5Params { joinsplit_vk_digest: good.spend_vk_digest, ..good };
+        assert_eq!(Pool5State::new_boxed(&js_spend).err(), Some(Pool5Error::VkDigestsNotDistinct));
+        let js_pw = Pool5Params { joinsplit_vk_digest: good.payword_vk_digest, ..good };
+        assert_eq!(Pool5State::new_boxed(&js_pw).err(), Some(Pool5Error::VkDigestsNotDistinct));
+        let js_fill = Pool5Params { joinsplit_vk_digest: good.coreceipt_fill_vk_digest, ..good };
+        assert_eq!(Pool5State::new_boxed(&js_fill).err(), Some(Pool5Error::VkDigestsNotDistinct));
+    }
+
+    #[test]
     fn payword_app_tag_and_witness_builder_roundtrip() {
         let sk0 = [0x12u8; 32];
         let g0 = [0x34u8; 32];
         let own0 = pool5_owner_root(&pool5_pk_prf(&sk0), &g0);
         let asset = [0xAAu8; 32];
-        let pw_terms = Pool5PayWordTerms {
-            pay_root: [0x51; 32],
-            terms_hash: [0x52; 32],
-            refund_precommit: own0,
-        };
+        let chan_secret = [0x53u8; 32];
+        let pw_terms = Pool5PayWordChannelTerms::open_from_seed(
+            &[0x51; 32],
+            4,
+            100,
+            1_000,
+            [0x52; 32],
+            own0,
+        )
+        .unwrap();
         let in_note0 = DrgPool5Note::standard(asset, 1000, own0, [0x01; 24]);
         let dummy_note = DrgPool5Note::standard([0xFF; 32], 99999, own0, [0x02; 24]);
 
@@ -1424,13 +1908,9 @@ mod tests {
             };
             POOL5_QUAD_DEPTH
         ];
-        let out_payword = DrgPool5Note {
-            asset_id: asset,
-            amount: 400,
-            owner_root: own0,
-            app_tag: pw_terms.app_tag(),
-            salt: [0x03; 24],
-        };
+        let out_payword = pw_terms.channel_note(asset, 400, &chan_secret, [0x03; 24]);
+        assert_eq!(out_payword.app_tag, pw_terms.app_tag());
+        assert_eq!(out_payword.owner_root, pw_terms.note_owner_root(&chan_secret));
         assert!(Pool5AppTag::ShieldedPayWord(pw_terms).matches_note(&out_payword));
         let out_change = DrgPool5Note::standard(asset, 550, own0, [0x04; 24]);
         let out_relayer = DrgPool5Note::standard(asset, 10, [0x99; 32], [0x05; 24]);
@@ -1472,9 +1952,9 @@ mod tests {
         assert_eq!(stmt.cm_out[1], out_change.commitment());
         assert_eq!(stmt.cm_out[2], out_relayer.commitment());
         assert_eq!(stmt.nf0, pool5_nullifier(&sk0, &in_note0.commitment(), u64::from(idx0), &scope));
-        // Shielded refund note uses refund_precommit directly as owner_root.
-        let refund = pw_terms.shielded_refund_note(asset, 120, [0x09; 24]);
-        assert_eq!(refund.owner_root, pw_terms.refund_precommit);
+        // The refund note is a standard note owned by the payer's refund root.
+        let refund = pw_terms.payer_refund_note(asset, 120, [0x09; 24]);
+        assert_eq!(refund.owner_root, pw_terms.payer_refund_owner_root);
         assert!(refund.is_standard());
     }
 
@@ -1596,7 +2076,7 @@ mod tests {
         let (stmt1, trace1) = wit_private.build_statement_and_trace().unwrap();
         assert_eq!(stmt1.pub_asset, [0u8; 32]);
         let rows1 = check_wprg_v1_all_rows_sat(&wprg, &trace1);
-        assert_eq!(rows1, 12_059);
+        assert_eq!(rows1, 12_067);
 
         // Case 2: 1 real + 1 dummy input (with distinct asset & huge amount ignored!), pub_out = 400.
         let dummy_path = alloc::vec![
@@ -1638,6 +2118,170 @@ mod tests {
         let (stmt2, trace2) = wit_dummy_pub.build_statement_and_trace().unwrap();
         assert_eq!(stmt2.pub_asset, asset);
         let rows2 = check_wprg_v1_all_rows_sat(&wprg, &trace2);
-        assert_eq!(rows2, 12_059);
+        assert_eq!(rows2, 12_067);
+
+        // Negative tooth: standard Pool5Spend MUST reject non-zero app_tag (1-Note-1-Nullifier Law)!
+        let mut typed_wit = wit_dummy_pub;
+        typed_wit.in_notes[0].note.app_tag = [0xAB; 32];
+        assert_eq!(
+            typed_wit.build_statement_and_trace(),
+            Err(Pool5Error::NonStandardNoteInSpend)
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn pool5_consolidate_d2_lean_wprg_parity_and_negative_teeth() {
+        use std::io::Read;
+        let mut dec = flate2::read::GzDecoder::new(POOL5_CONSOLIDATE_D2_WPRG_GZ);
+        let mut wprg = Vec::new();
+        dec.read_to_end(&mut wprg)
+            .expect("decompress pool5_consolidate_d2.wprg.gz");
+
+        let sk = [0x17u8; 32];
+        let guard = [0x28u8; 32];
+        let owner = pool5_owner_root(&pool5_pk_prf(&sk), &guard);
+        let asset_a = [0xA1u8; 32];
+        let asset_b = [0xB2u8; 32];
+        let scope = pool5_scope(&[0x77; 32], &[0x88; 32], &[0x99; 32]);
+
+        let mut tree = SparsePool5Tree::new(2).unwrap();
+        let amounts = [100u64, 250, 50, 700, 125];
+        let mut notes = Vec::new();
+        let mut idxs = Vec::new();
+        for (i, &amt) in amounts.iter().enumerate() {
+            let n = DrgPool5Note::standard(asset_a, amt, owner, [0x10 + i as u8; 24]);
+            let (idx, _) = tree.insert(n.commitment()).unwrap();
+            notes.push(n);
+            idxs.push(idx);
+        }
+        let foreign_note = DrgPool5Note::standard(asset_b, 999, owner, [0xEE; 24]);
+        let (foreign_idx, root) = tree.insert(foreign_note.commitment()).unwrap();
+
+        let inputs: [Pool5ConsolidateInput; 8] = core::array::from_fn(|i| {
+            if i < notes.len() {
+                let (path, _) = tree.opening(idxs[i]).unwrap();
+                Pool5ConsolidateInput {
+                    active: true,
+                    note: notes[i],
+                    leaf_idx: u64::from(idxs[i]),
+                    path,
+                }
+            } else {
+                Pool5ConsolidateInput::dummy(2, owner, [0x90 + i as u8; 24])
+            }
+        });
+
+        let wit = Pool5ConsolidateWitness {
+            depth: 2,
+            pool_root: root,
+            pool_scope: scope,
+            tx_asset_id: asset_a,
+            sk_spend: sk,
+            guardian_policy_root: guard,
+            inputs: inputs.clone(),
+            out_salt: [0xF1; 24],
+            binding: [0xCC; 32],
+        };
+        let (stmt, out_note, trace) = synthesize_pool5_consolidate_witness(&wit).unwrap();
+        assert_eq!(out_note.amount, 1_225);
+        assert_eq!(out_note.asset_id, asset_a);
+        assert_eq!(out_note.owner_root, owner);
+        assert_eq!(stmt.cm_out, out_note.commitment());
+        // Dummy slots 5..8 must emit all-zero nullifiers without burning any real nullifier!
+        for k in 0..5 {
+            assert_ne!(stmt.nfs[k], [0u8; 32]);
+        }
+        for k in 5..8 {
+            assert_eq!(stmt.nfs[k], [0u8; 32]);
+        }
+        let rows = check_wprg_v1_all_rows_sat(&wprg, &trace);
+        assert_eq!(rows, 11_997);
+
+        // Negative tooth 0: typed note (`app_tag != [0; 32]`) rejected by 8-to-1 consolidation!
+        let mut typed_inputs = inputs.clone();
+        typed_inputs[0].note.app_tag = [0xCD; 32];
+        let typed_cons_wit = Pool5ConsolidateWitness {
+            inputs: typed_inputs,
+            ..wit.clone()
+        };
+        assert_eq!(
+            synthesize_pool5_consolidate_witness(&typed_cons_wit),
+            Err(Pool5Error::NonStandardNoteInSpend)
+        );
+        // Also verify mutating app_tag word in an active slot directly violates Lean WPRG rows!
+        let mut forged_app_trace = trace.clone();
+        // Offset of slot 0 appTag: 48 pub + 12 (sk,guard,asset) + 650 (pk,own sponges) + 6 (en,asset,amt) = 716
+        forged_app_trace[716] ^= 1;
+        assert!(
+            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &forged_app_trace)).is_err(),
+            "Lean Pool5Consolidate WPRG must reject active input with non-zero app_tag"
+        );
+
+        // Negative tooth 1: cross-asset consolidation rejected!
+        let mut cross_inputs = inputs.clone();
+        let (foreign_path, _) = tree.opening(foreign_idx).unwrap();
+        cross_inputs[5] = Pool5ConsolidateInput {
+            active: true,
+            note: foreign_note,
+            leaf_idx: u64::from(foreign_idx),
+            path: foreign_path,
+        };
+        let cross_wit = Pool5ConsolidateWitness {
+            inputs: cross_inputs,
+            ..wit.clone()
+        };
+        assert_eq!(
+            synthesize_pool5_consolidate_witness(&cross_wit),
+            Err(Pool5Error::AssetMismatch)
+        );
+
+        // Negative tooth 2: 64-bit overflow rejected!
+        let mut ov_tree = SparsePool5Tree::new(2).unwrap();
+        let n_max = DrgPool5Note::standard(asset_a, u64::MAX, owner, [0xD1; 24]);
+        let n_one = DrgPool5Note::standard(asset_a, 1, owner, [0xD2; 24]);
+        let (i0, _) = ov_tree.insert(n_max.commitment()).unwrap();
+        let (i1, ov_root) = ov_tree.insert(n_one.commitment()).unwrap();
+        let (p0, _) = ov_tree.opening(i0).unwrap();
+        let (p1, _) = ov_tree.opening(i1).unwrap();
+        let mut ov_inputs: [Pool5ConsolidateInput; 8] =
+            core::array::from_fn(|k| Pool5ConsolidateInput::dummy(2, owner, [k as u8; 24]));
+        ov_inputs[0] = Pool5ConsolidateInput {
+            active: true,
+            note: n_max,
+            leaf_idx: u64::from(i0),
+            path: p0,
+        };
+        ov_inputs[1] = Pool5ConsolidateInput {
+            active: true,
+            note: n_one,
+            leaf_idx: u64::from(i1),
+            path: p1,
+        };
+        let ov_wit = Pool5ConsolidateWitness {
+            pool_root: ov_root,
+            inputs: ov_inputs,
+            ..wit.clone()
+        };
+        assert_eq!(
+            synthesize_pool5_consolidate_witness(&ov_wit),
+            Err(Pool5Error::Overflow)
+        );
+
+        // Negative tooth 3: mutating public cm_out in trace violates Lean WPRG rows!
+        let mut bad_trace = trace;
+        bad_trace[40] ^= 1;
+        assert!(std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &bad_trace)).is_err());
+
+        // Real Standard128 prove + self-verify roundtrip of 8-to-1 consolidation!
+        let (p_stmt, p_note, proved) = prove_pool5_consolidate(
+            &wit,
+            dsig_solana_wire::pcs::SolanaSecurityTier::Standard128,
+            &[0x5E; 32],
+        )
+        .unwrap();
+        assert_eq!(p_stmt, stmt);
+        assert_eq!(p_note, out_note);
+        assert_eq!(proved.security_tier, ZK_RECEIPT_TIER_STANDARD128);
     }
 }

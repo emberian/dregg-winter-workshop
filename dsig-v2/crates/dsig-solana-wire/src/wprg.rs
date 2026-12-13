@@ -1,18 +1,24 @@
 //! Zero-copy `#![no_std]` reader for Lean-emitted 36-byte `WPRG` v1 word circuits and optional
 //! `ShoutRead` public lookup table specs (`WprgVk` PDA payload).
 
-use crate::field::{Ext3, mle_u64_with_eq};
+use crate::field::{EXT3_BYTES, EXT5_BYTES, Ext3, mle_u64_with_eq};
+use crate::pcs::TIER_STANDARD128;
 use crate::slbc::{SLBC_MAGIC, SlbcVk};
 
 pub const WPRG_MAGIC: &[u8; 4] = b"WPRG";
 pub const WPRG_VERSION: u32 = 1;
 pub const WPRG_HEADER_BYTES: usize = 36;
 
-/// Maximum supported witness words per statement (`2^13 = 8,192`).
-pub const MAX_WORD_VARS: usize = 13;
+/// Maximum supported witness words per statement (`2^14 = 16,384`, covering `DRGPOOL5` depth-12
+/// `11,982`-word spends).
+pub const MAX_WORD_VARS: usize = 14;
+/// Minimum `Everyday80` word-index variables (`2^8 = 256 >= 192` bits to mask `Ext3` ring-switch).
 pub const MIN_WORD_VARS: usize = 8;
-/// Maximum supported `WordAndRow`s per statement (`2^13 = 8,192`).
-pub const MAX_ROW_VARS: usize = 13;
+/// Minimum `Standard128` word-index variables (`2^9 = 512 >= 320` bits to mask `Ext5` ring-switch).
+pub const MIN_WORD_VARS_S128: usize = 9;
+/// Maximum supported `WordAndRow`s per statement (`2^14 = 16,384`, covering `DRGPOOL5` depth-12
+/// `12,059`-row spends).
+pub const MAX_ROW_VARS: usize = 14;
 /// Floor of [`WprgView::row_vars`] and `SlbcVk::row_vars` (`16` rows). Zero knowledge depends on
 /// it: each outer zerocheck final is masked by `64 << blind_row_vars` blind bits, which must be
 /// able to cover a `GF(2^192)` element; the prover checks the span on every proof.
@@ -352,6 +358,18 @@ impl<'a> WprgView<'a> {
         if v < MIN_WORD_VARS { MIN_WORD_VARS } else { v }
     }
 
+    /// Word-index variable count for security tier `tier`: `>= 8` for `Everyday80` (`256 >= 192`
+    /// blind bits for `Ext3`), `>= 9` for `Standard128` (`512 >= 320` blind bits for `Ext5`).
+    #[inline]
+    pub const fn word_vars_for_tier(&self, tier: u8) -> usize {
+        let v = self.word_vars();
+        if tier == TIER_STANDARD128 && v < MIN_WORD_VARS_S128 {
+            MIN_WORD_VARS_S128
+        } else {
+            v
+        }
+    }
+
     /// Whether this circuit's `eq` tables exceed the fixed stage scratch, so that its stage
     /// carries a scratch tail of [`Self::scratch_tail_bytes`] bytes after the proof.
     #[inline]
@@ -371,15 +389,26 @@ impl<'a> WprgView<'a> {
         1usize << self.word_vars().max(FIXED_SCRATCH_VARS)
     }
 
-    /// Bytes of scratch tail a stage of this circuit carries after its proof: the row and word
-    /// `eq` tables plus the `(side, shift op)` weight buckets. Zero for circuits that fit the
-    /// fixed scratch.
+    /// Bytes of scratch tail a stage of this circuit carries after its proof for `Everyday80`
+    /// (`Ext3 = 24 B`): the row and word `eq` tables plus the `(side, shift op)` weight buckets.
+    /// Zero for circuits that fit the fixed scratch.
     #[inline]
     pub fn scratch_tail_bytes(&self) -> usize {
         if !self.needs_scratch_tail() {
             return 0;
         }
-        (self.row_table_entries() + self.word_table_entries() + WEIGHT_BUCKETS) * 24
+        (self.row_table_entries() + self.word_table_entries() + WEIGHT_BUCKETS) * EXT3_BYTES
+    }
+
+    /// Bytes of scratch tail a stage of this circuit carries after its proof for `tier`
+    /// (`* 24 B` for `Everyday80`, `* 40 B` for `Standard128`).
+    #[inline]
+    pub fn scratch_tail_bytes_for_tier(&self, tier: u8) -> usize {
+        if !self.needs_scratch_tail() {
+            return 0;
+        }
+        let elem_bytes = if tier == TIER_STANDARD128 { EXT5_BYTES } else { EXT3_BYTES };
+        (self.row_table_entries() + self.word_table_entries() + WEIGHT_BUCKETS) * elem_bytes
     }
 
     /// Row-index variable count, at least [`MIN_ROW_VARS`] (the outer finals' blinding needs it).

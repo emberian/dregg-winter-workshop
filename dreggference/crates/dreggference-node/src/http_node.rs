@@ -21,11 +21,15 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    default_packed_block_cols, derive_epoch_stream_crs, ksk_upload_dispute58_root,
-    packed_h_matrix_roots_ntt, KskUpload,
-    PackedPrestagedMask, PackedStreamServerLayer, PrestagedMask, StreamLayerParams,
-    StreamMaskPublic, StreamParams, StreamResponse, StreamServerLayer, STREAM_RING_N_MAX,
+    default_packed_block_cols, derive_epoch_stream_crs, ksk_upload_dispute58_root, pack_bits,
+    packed_h_matrix_roots_ntt, unpack_bits, BsgsPrestagedMasks, BsgsPublicMask,
+    BsgsSubringBatchQuery, BsgsSubringConfig, BsgsSubringKskUpload, BsgsSubringLayerParams,
+    BsgsSubringServerLayer, KskUpload, PackedPrestagedMask,
+    PackedStreamServerLayer, PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams,
+    StreamResponse, StreamServerLayer, STREAM_Q_BITS, STREAM_RING_N_MAX,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+use dark_pouw::stream_reinspire::Q_STREAM;
 use dregg_id::ed448::{
     Ed448Signature, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
     SIGNATURE_LEN as ED448_SIGNATURE_LEN,
@@ -35,9 +39,7 @@ use dreggference_sdk::pq_tab::{
     ix_claim_pq_tab_ticks, pq_tab_claim_checkpoints, pq_tab_pda, TabPayees, TabToken,
 };
 use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
-use dreggference_wire::anon_pool::{
-    spend_ticket_nonce, AnonPoolState, PoolNullifierRecord, PoolTree,
-};
+use dreggference_wire::anon_pool::{spend_ticket_nonce, AnonPoolState, PoolNullifierRecord};
 use dreggference_wire::pool_spend::POOL_QUAD_DEPTH;
 use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
 use dreggference_wire::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS;
@@ -47,7 +49,9 @@ use dreggference_wire::tab_escrow::{
 use dreggference_wire::col_dispute::dispute58::host::{
     build_w_mat_tree_from_ptq1_tiles, build_y58_tree,
 };
-use dreggference_wire::col_dispute::dispute58::{off, ScaleMode, DISPUTE58_STATE_LEN};
+use dreggference_wire::col_dispute::dispute58::{
+    encode_packed_m_rows, off, CaseASubringShift, ScaleMode, DISPUTE58_STATE_LEN,
+};
 use dreggference_wire::tab_voucher::{
     AllowanceId, TabId, TabTickFrame, TabTickVerifier, TabTickVoucher,
 };
@@ -86,9 +90,9 @@ use crate::inference::{
 };
 use crate::court_watcher::{CaseDefenseSource, CourtWatcher, CourtWatcherConfig};
 use crate::stream_dispute::{
-    packed_batch_defense,
-    build_stream_receipt_and_defense, produce_packed_row_d58_sigs_and_defenses,
-    PackedModelCommitments, SignedStreamReceipt, StreamModelCommitments, StreamWorkerDefense,
+    build_bsgs_stream_defense, build_stream_receipt_and_defense, packed_batch_defense,
+    produce_packed_row_d58_sigs_and_defenses, PackedModelCommitments, SignedStreamReceipt,
+    StreamModelCommitments, StreamWorkerDefense,
 };
 use crate::worker_ed448::{WorkerQueryAuth, WorkerSignerError, WorkerStreamReceipt};
 pub use crate::worker_signer::WorkerEd448PersistentConfig;
@@ -809,10 +813,10 @@ pub struct PoolMerkleProofResponse {
     pub spend_ticket_nonce_hex: String,
     pub merkle_sibs_hex: Vec<String>,
     pub merkle_dirs: Vec<bool>,
-    /// `true` when `pool_root_hex` is a `DRGPOOL2` checkpoint root (`4,096`-deposit lifetime).
+    /// `true` when `pool_root_hex` is a checkpoint root (`4,096`-deposit lifetime).
     #[serde(default)]
     pub is_checkpoint_root: bool,
-    /// Newest `DRGPOOL2` checkpoint root covering `leaf_index`, if one has been reached.
+    /// Newest checkpoint root covering `leaf_index`, if one has been reached.
     #[serde(default)]
     pub checkpoint_root_hex: Option<String>,
     /// Live head root of the pool at response time.
@@ -1253,6 +1257,284 @@ impl<V: Clone> PackedGeometryCache<V> {
     }
 }
 
+/// Wire payload for `POST /v1/stream/bsgs_session`: stage one acyclic `8x4` BSGS subring
+/// session (`BsgsSubringKskUpload`) packing up to `T = 64` (`n = 2048`) or `T = 128` (`n = 4096`)
+/// time-slots under one upload (`50.5x–101.1x` fewer key-switch digit NTTs).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BsgsSessionStageRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub matrix_idx: usize,
+    /// Base64 of `BsgsSubringKskUpload::to_bytes(&bsgs_config)`.
+    pub ksk_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_slot: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_sig_hex: Option<String>,
+}
+
+/// Response payload for `POST /v1/stream/bsgs_session`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BsgsSessionStageResponse {
+    pub session_id: String,
+    pub matrix_idx: usize,
+    pub ring_n: usize,
+    pub d_feat: usize,
+    pub b1: usize,
+    pub b2: usize,
+    pub t_slots: usize,
+    pub k: usize,
+    pub n_cols: usize,
+    pub delta_bits: u32,
+    pub msg_abs_max: i64,
+    pub col_l1_max: u64,
+    pub col_l2sq_max: u64,
+    pub noise_bound: u64,
+    pub w_digest_hex: String,
+    pub mask_digest_hex: String,
+    pub w_mat_root_hex: String,
+    /// Single row-0 `H'_0` Dispute58 matrix root authenticating ALL `T` time-slots (`0` extra Merkle path bytes!).
+    pub h0_mat_root_hex: String,
+    pub ksk_root_hex: String,
+    pub case_a_len: u32,
+    /// Base64 of 58-bit packed single public decryption mask `A_pub`.
+    pub a_pub_b64: String,
+    pub digit_ntt_speedup_vs_s4_r8: f64,
+}
+
+impl BsgsSessionStageResponse {
+    /// Reconstruct `(BsgsSubringLayerParams, BsgsPublicMask)` verified against the expected
+    /// `(config, crs, layer_id)` on the client.
+    pub fn to_layer_and_mask(
+        &self,
+        expected_cfg: &BsgsSubringConfig,
+        expected_crs: &[u8; 32],
+        expected_layer: u64,
+    ) -> Result<(BsgsSubringLayerParams, BsgsPublicMask), NodeError> {
+        if self.ring_n != expected_cfg.n
+            || self.d_feat != expected_cfg.d_feat
+            || self.b1 != expected_cfg.b1
+            || self.b2 != expected_cfg.b2
+            || self.t_slots != expected_cfg.t_slots()
+        {
+            return Err(NodeError::Serialization(
+                "worker BSGS config disagrees with client config".into(),
+            ));
+        }
+        let w_digest = hex_decode_fixed::<32>(&self.w_digest_hex).map_err(NodeError::Serialization)?;
+        let mask_digest =
+            hex_decode_fixed::<32>(&self.mask_digest_hex).map_err(NodeError::Serialization)?;
+        let out_blocks = self.n_cols.div_ceil(expected_cfg.d_feat);
+        let lp = BsgsSubringLayerParams {
+            config: *expected_cfg,
+            seed: *expected_crs,
+            layer: expected_layer,
+            k: self.k,
+            n_cols: self.n_cols,
+            k_tiles: self.k.div_ceil(expected_cfg.d_feat),
+            out_blocks,
+            delta_bits: self.delta_bits,
+            msg_abs_max: self.msg_abs_max,
+            col_l1_max: self.col_l1_max,
+            col_l2sq_max: self.col_l2sq_max,
+            noise_bound: self.noise_bound,
+            w_digest,
+            mask_digest,
+        };
+        lp.check_ranges()
+            .map_err(|e| NodeError::Serialization(format!("invalid BSGS layer params: {e:?}")))?;
+        let raw_mask = BASE64
+            .decode(&self.a_pub_b64)
+            .map_err(|e| NodeError::Serialization(format!("a_pub_b64 decode: {e}")))?;
+        let flat = unpack_bits(&raw_mask, STREAM_Q_BITS, out_blocks * expected_cfg.n)
+            .ok_or_else(|| NodeError::Serialization("truncated BSGS A_pub mask".into()))?;
+        let a_pub: Vec<Vec<u64>> = flat.chunks_exact(expected_cfg.n).map(|c| c.to_vec()).collect();
+        let mask = BsgsPublicMask { a_pub };
+        if !mask.is_canonical(expected_cfg.n, out_blocks)
+            || mask.digest(expected_cfg, expected_crs, expected_layer, &w_digest) != mask_digest
+        {
+            return Err(NodeError::Serialization(
+                "worker BSGS A_pub mask does not match mask_digest".into(),
+            ));
+        }
+        Ok((lp, mask))
+    }
+}
+
+/// Request payload for `POST /v1/stream/bsgs_query`: execute slice `[row_offset .. row_offset + active_rows)`
+/// against a prestaged BSGS subring session.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BsgsQueryRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub matrix_idx: usize,
+    pub row_offset: usize,
+    pub active_rows: usize,
+    pub b_packed: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_hex: Option<String>,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub fee: u64,
+    #[serde(default)]
+    pub min_slot: u64,
+    /// Mandatory Ed448 `WorkerQueryAuth` hex (`WORKER_QAUTH_WIRE_BYTES`) binding
+    /// `(tab, seq, query_root, ksk_root, min_slot, fee)` before BSGS execution or receipt signing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qauth_hex: Option<String>,
+}
+
+/// Response payload for `POST /v1/stream/bsgs_query`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BsgsQueryResponse {
+    pub session_id: String,
+    pub matrix_idx: usize,
+    pub row_offset: usize,
+    pub active_rows: usize,
+    pub n_cols: usize,
+    pub b_star: Vec<u64>,
+    pub y_root_hex: String,
+    pub b_star_root_hex: String,
+    pub h0_mat_root_hex: String,
+    pub ksk_root_hex: String,
+    pub worker_ed25519_hex: String,
+    /// Base64 of canonical signed `SignedStreamReceipt::to_bytes()` (Ed25519 + ML-DSA-44).
+    pub signed_receipt_b64: String,
+}
+
+/// Pre-committed single-use server VRF seed commitment returned by `GET /v1/chat/vrf_commit`
+/// strictly before client prompts (`F1.1c`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatVrfCommitResponse {
+    pub vrf_seq: u64,
+    pub model: String,
+    pub model_commitment_hex: String,
+    pub vrf_server_commit_hex: String,
+    pub prove_modes: Vec<String>,
+}
+
+/// OpenAI-compatible chat message for `POST /v1/chat/completions`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// OpenAI-compatible chat completions request (`POST /v1/chat/completions`) with `--prove=stapled`
+/// (`prove_mode: "stapled"`) support for Four-Russians ternary sumcheck + 1-uniform VRF proofs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatCompletionsRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub temperature_q16: Option<u32>,
+    /// Proof mode: `"none"` (default) or `"stapled"` (attaches self-verifying `DRGSTPL1` bundle).
+    #[serde(default)]
+    pub prove_mode: Option<String>,
+    /// Single-use VRF commitment sequence number returned by `GET /v1/chat/vrf_commit`
+    /// (REQUIRED when `prove_mode == "stapled"`).
+    #[serde(default)]
+    pub vrf_seq: Option<u64>,
+    /// Client 32-byte VRF nonce (hex) bound into the 1-uniform `TurboSHAKE256` inverse-CDF draw
+    /// (REQUIRED and non-zero when `prove_mode == "stapled"`).
+    #[serde(default)]
+    pub client_nonce_hex: Option<String>,
+    #[serde(default)]
+    pub step_index: Option<u64>,
+    #[serde(default)]
+    pub include_ziv_bf16_cert: Option<bool>,
+    /// Ship every projection's `PTQ1_0` group-scale table inside the stapled bundle. Off by
+    /// default: a whole-pass verifier holds the model and resolves the tables by `scale_commit`.
+    #[serde(default)]
+    pub include_scale_tables: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatCompletionChoice {
+    pub index: usize,
+    pub message: ChatMessage,
+    pub finish_reason: String,
+}
+
+/// Response payload for `POST /v1/chat/completions` carrying optional stapled `DRGSTPL1` proof.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatCompletionsResponse {
+    pub id: String,
+    pub object: String,
+    pub model: String,
+    pub prove_mode: String,
+    pub selected_token: u32,
+    pub choices: Vec<ChatCompletionChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_commitment_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf_server_commit_hex: Option<String>,
+    /// Base64 of canonical `b"DRGSTPL1"` [`crate::verifiable_math::StapledInferenceBundle`] for step 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stapled_bundle_b64: Option<String>,
+    /// Base64 `b"DRGSTPL1"` bundles for all generated steps when `max_tokens > 1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_bundles_b64: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ziv_bf16_cert: Option<crate::verifiable_math::ZivFreivaldsRoundingCert>,
+}
+
+/// Startup-cached stapled model weights + `Standard128` `Akita` commitments (`0` per-request weight re-hashing).
+struct CachedStapledModel {
+    model_name: String,
+    model: Arc<crate::bonsai_engine::BonsaiGgufModel>,
+    shared_cache: crate::bonsai_engine::SharedStapledWeightCache,
+    model_commitment: [u8; 32],
+}
+
+/// Lazily-cached matrix-0 fallback `PackedFourRussiansTernary` + `Akita` commitment.
+struct CachedStapledMatrix0 {
+    packed: Arc<bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary>,
+    weight_commit: bonsai_model::four_russians_sumcheck::WeightCommitment,
+    model_commitment: [u8; 32],
+}
+
+const MAX_PENDING_VRF_COMMITS: usize = 4096;
+
+fn derive_ephemeral_vrf_nonce(master_seed: &[u8; 32], vrf_seq: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("dreggference/http/vrf-ephemeral-nonce/v1");
+    h.update(master_seed);
+    h.update(&vrf_seq.to_le_bytes());
+    h.finalize().into()
+}
+
+pub(crate) fn derive_substep_vrf_nonce(ephemeral_nonce: &[u8; 32], sub_step: usize) -> [u8; 32] {
+    if sub_step == 0 {
+        return *ephemeral_nonce;
+    }
+    let mut h = blake3::Hasher::new_derive_key("dreggference/http/vrf-substep-nonce/v1");
+    h.update(ephemeral_nonce);
+    h.update(&(sub_step as u64).to_le_bytes());
+    h.finalize().into()
+}
+
+struct BsgsMatrixServer {
+    layer: BsgsSubringServerLayer,
+    mask: BsgsPublicMask,
+    w_mat_root: [u8; 32],
+    h0_mat_root: [u8; 32],
+    case_a_len: u32,
+}
+
+struct StagedBsgsSession {
+    config: BsgsSubringConfig,
+    ksk: BsgsSubringKskUpload,
+    ksk_root: [u8; 32],
+    prestaged: Mutex<BTreeMap<usize, Arc<BsgsPrestagedMasks>>>,
+    prestage_lock: Mutex<()>,
+    used_slots: Mutex<BTreeMap<usize, Vec<bool>>>,
+}
+
 struct MatrixSlot {
     weights: Ptq1MatrixWorker,
     stream: Option<Arc<StreamReinsPireServer>>,
@@ -1261,6 +1543,8 @@ struct MatrixSlot {
     packed: Mutex<PackedGeometryCache<Arc<PackedMatrixServer>>>,
     /// Serializes expensive geometry construction and rechecks the cache after waiting.
     packed_build: Mutex<()>,
+    bsgs: Mutex<Option<Arc<BsgsMatrixServer>>>,
+    bsgs_build: Mutex<()>,
 }
 
 struct StagedSession {
@@ -1409,6 +1693,68 @@ impl<S> SessionTable<S> {
             },
         );
         Ok(())
+    }
+
+    /// Charge `extra_bytes` of lazily prestaged matrix masks to an existing staged session,
+    /// enforcing both per-tab (`MAX_SESSION_BYTES_PER_TAB`) and global (`MAX_SESSION_BYTES_TOTAL`)
+    /// byte quotas and shedding other LRU victims (never evicting `key` itself).
+    fn charge_extra_bytes(
+        &mut self,
+        tab: &TabId,
+        session_id: &str,
+        extra_bytes: usize,
+    ) -> Result<(), String> {
+        let key = (*tab, session_id.to_string());
+        let Some(cur_slot_bytes) = self.slots.get(&key).map(|s| s.bytes) else {
+            return Err("unknown staged session_id".into());
+        };
+        if cur_slot_bytes.saturating_add(extra_bytes) > MAX_SESSION_BYTES_PER_TAB
+            || cur_slot_bytes.saturating_add(extra_bytes) > MAX_SESSION_BYTES_TOTAL
+        {
+            return Err(format!(
+                "staged session would reserve {} bytes, above per-tab/global byte budget",
+                cur_slot_bytes.saturating_add(extra_bytes)
+            ));
+        }
+        while self.bytes_of_tab(tab).saturating_add(extra_bytes) > MAX_SESSION_BYTES_PER_TAB {
+            let victim = self
+                .of_tab(tab)
+                .filter(|(k, _)| *k != &key)
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(old) => self.remove(&old),
+                None => {
+                    return Err("per-tab staged-session byte budget exhausted".into());
+                }
+            }
+        }
+        while self.bytes.saturating_add(extra_bytes) > MAX_SESSION_BYTES_TOTAL {
+            let victim = self
+                .of_tab(&UNBILLED_TAB)
+                .filter(|(k, _)| *k != &key)
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    self.order
+                        .values()
+                        .find(|k| *k != &key)
+                        .cloned()
+                });
+            match victim {
+                Some(old) => self.remove(&old),
+                None => {
+                    return Err("global staged-session byte budget exhausted".into());
+                }
+            }
+        }
+        if let Some(slot) = self.slots.get_mut(&key) {
+            slot.bytes = slot.bytes.saturating_add(extra_bytes);
+            self.bytes = self.bytes.saturating_add(extra_bytes);
+            Ok(())
+        } else {
+            Err("staged session disappeared while charging quota".into())
+        }
     }
 }
 
@@ -1875,9 +2221,19 @@ struct WorkerState {
     #[cfg(any(test, feature = "fault-injection"))]
     cheat_cell: Mutex<Option<(usize, usize)>>,
     #[cfg(any(test, feature = "fault-injection"))]
+    bsgs_cheat_cell: Mutex<Option<(usize, usize)>>,
+    #[cfg(any(test, feature = "fault-injection"))]
     packed_cheat: Mutex<PackedCheatMode>,
+    bsgs_config: BsgsSubringConfig,
     sessions: Mutex<SessionTable<StagedSession>>,
     packed_sessions: Mutex<SessionTable<StagedPackedSession>>,
+    bsgs_sessions: Mutex<SessionTable<StagedBsgsSession>>,
+    stapled_model: Mutex<Option<Arc<CachedStapledModel>>>,
+    stapled_matrix0_cache: Mutex<Option<Arc<CachedStapledMatrix0>>>,
+    /// OS-seeded master VRF secret used only to derive single-use per-request nonces (`H(seed || seq)`).
+    vrf_master_seed: Mutex<[u8; 32]>,
+    vrf_next_seq: AtomicU64,
+    vrf_issued_commits: Mutex<BTreeMap<u64, ([u8; 32], bonsai_model::four_russians_sumcheck::VrfServerCommitment)>>,
     /// `Dispute58` defenses of answered queries, in a bounded FIFO by `(tab, seq)`.
     packed_defense_cache: Mutex<DefenseCache>,
     defense_journal: Option<Mutex<DefenseJournal>>,
@@ -2876,6 +3232,28 @@ impl WorkerState {
                     }
                 }
             }
+            if let Some(bsgs_srv) = slot.bsgs.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                if bsgs_srv.h0_mat_root == h_root {
+                    let mut h0_cols = Vec::with_capacity(dim_n);
+                    for j in 0..dim_n {
+                        h0_cols.push(
+                            bsgs_srv
+                                .layer
+                                .extract_h0_col(j)
+                                .map_err(|e| format!("BSGS extract_h0_col({j}): {e:?}"))?,
+                        );
+                    }
+                    let model = StreamModelCommitments::from_ptq1_and_h_cols(
+                        slot.weights.weight_tiles(),
+                        dim_k,
+                        dim_n,
+                        h0_cols,
+                    )?;
+                    if model.h_mat_root() == h_root {
+                        return Ok(Some((defense, model)));
+                    }
+                }
+            }
             let unpacked_model_fits = bundle_rows == 1 || matches!(place, DefenseSlot::Batch { .. });
             if let (true, Some(srv)) = (unpacked_model_fits, slot.stream.as_ref()) {
                 let h_cols = StreamModelCommitments::extract_all_h_prime_rows_ntt(
@@ -3749,6 +4127,8 @@ impl WorkerHttpServer {
                 w_mat_root,
                 packed: Mutex::new(PackedGeometryCache::new()),
                 packed_build: Mutex::new(()),
+                bsgs: Mutex::new(None),
+                bsgs_build: Mutex::new(()),
             });
         }
         let mroot = manifest_root(sha256, &manifest_entries)
@@ -3758,6 +4138,17 @@ impl WorkerHttpServer {
             Some(path) => PayChannelRegistry::open(path).map_err(NodeError::Http)?,
             None => PayChannelRegistry::new(),
         };
+        let bsgs_config = if stream_params.n >= 4096 {
+            BsgsSubringConfig::standard128()
+        } else if stream_params.n == 2048 {
+            BsgsSubringConfig::everyday80()
+        } else {
+            let d_feat = if stream_params.n >= 64 { 32 } else { 16 };
+            let (b1, b2) = if d_feat == 32 { (8, 4) } else { (4, 4) };
+            BsgsSubringConfig::insecure_test(stream_params.n, d_feat, b1, b2)
+                .unwrap_or_else(|_| BsgsSubringConfig::everyday80())
+        };
+        let vrf_master_seed = dark_pouw::xof::SeedSource::OsEntropy.draw(b"dreggference/http/vrf-master-seed");
         let state = Arc::new(WorkerState {
             program_id: cfg.program_id,
             model_id: cfg.model_id,
@@ -3780,9 +4171,18 @@ impl WorkerHttpServer {
             #[cfg(any(test, feature = "fault-injection"))]
             cheat_cell: Mutex::new(None),
             #[cfg(any(test, feature = "fault-injection"))]
+            bsgs_cheat_cell: Mutex::new(None),
+            #[cfg(any(test, feature = "fault-injection"))]
             packed_cheat: Mutex::new(PackedCheatMode::None),
+            bsgs_config,
             sessions: Mutex::new(SessionTable::new()),
             packed_sessions: Mutex::new(SessionTable::new()),
+            bsgs_sessions: Mutex::new(SessionTable::new()),
+            stapled_model: Mutex::new(None),
+            stapled_matrix0_cache: Mutex::new(None),
+            vrf_master_seed: Mutex::new(vrf_master_seed),
+            vrf_next_seq: AtomicU64::new(1),
+            vrf_issued_commits: Mutex::new(BTreeMap::new()),
             packed_defense_cache: Mutex::new(packed_defense_cache),
             defense_journal,
             tab_journal: Mutex::new(None),
@@ -4080,6 +4480,77 @@ impl WorkerHttpServer {
         *self.state.cheat_cell.lock().unwrap_or_else(|e| e.into_inner()) = cell;
     }
 
+    /// Corrupt `b*[dr, col]` by `+1 mod Q_STREAM` in `/v1/stream/bsgs_query` replies (`None`: honest).
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn set_bsgs_cheat_cell(&self, cell: Option<(usize, usize)>) {
+        *self.state.bsgs_cheat_cell.lock().unwrap_or_else(|e| e.into_inner()) = cell;
+    }
+
+    /// Active `BSGS-Epoch-StreamReinsPIRe` configuration hosted on `/v1/stream/bsgs_{session,query}`.
+    pub fn bsgs_config(&self) -> BsgsSubringConfig {
+        self.state.bsgs_config
+    }
+
+    #[cfg(test)]
+    pub fn dispute58_defense_for_case_state(
+        &self,
+        st: &[u8],
+    ) -> Result<Option<(StreamWorkerDefense, StreamModelCommitments)>, String> {
+        self.state.dispute58_defense_for_case(st)
+    }
+
+    #[cfg(test)]
+    pub fn bsgs_session_bytes(&self) -> usize {
+        self.state
+            .bsgs_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes
+    }
+
+    /// Attach a [`crate::bonsai_engine::BonsaiGgufModel`] for `/v1/chat/completions` (`prove_mode: "stapled"`),
+    /// pre-packing and `Standard128` `Akita`-committing every `PTQ1_0` projection (including `lm_head`)
+    /// ONCE at attach/startup time so HTTP requests incur `0` per-request weight re-hashing!
+    pub fn attach_stapled_model(
+        &self,
+        model_name: impl Into<String>,
+        model: Arc<crate::bonsai_engine::BonsaiGgufModel>,
+    ) -> Result<[u8; 32], NodeError> {
+        let all_weights = model.worker_weights(false, true);
+        let (shared_cache, model_commitment, _proj_count) =
+            crate::bonsai_engine::precommit_stapled_model_weights(&all_weights)
+                .map_err(NodeError::Inference)?;
+        *self.state.stapled_model.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(CachedStapledModel {
+                model_name: model_name.into(),
+                model,
+                shared_cache,
+                model_commitment,
+            }));
+        Ok(model_commitment)
+    }
+
+    /// Pin the worker's master VRF seed (never revealed directly; each `GET /v1/chat/vrf_commit`
+    /// derives a fresh single-use ephemeral nonce `H(master_seed || vrf_seq)`).
+    pub fn set_vrf_master_seed(&self, master_seed: [u8; 32]) {
+        *self.state.vrf_master_seed.lock().unwrap_or_else(|e| e.into_inner()) = master_seed;
+        self.state.vrf_issued_commits.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Adversarial fault-injection helper: silently replace the server's secret ephemeral VRF nonce
+    /// for an already-issued `vrf_seq` so tests verify that clients detect server VRF rerolls!
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn tamper_issued_vrf_nonce(&self, vrf_seq: u64, forged_nonce: [u8; 32]) {
+        let mut map = self
+            .state
+            .vrf_issued_commits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&vrf_seq) {
+            entry.0 = forged_nonce;
+        }
+    }
+
     /// Configure adversarial fault injection for packed multi-row `OP_QUERY_PACKED_COMPACT` calls.
     #[cfg(any(test, feature = "fault-injection"))]
     pub fn set_packed_cheat_mode(&self, mode: PackedCheatMode) {
@@ -4137,7 +4608,7 @@ impl WorkerHttpServer {
         self.state.signer.sign_commitment(receipt)
     }
 
-    /// Start the worker HTTP server and register a `DRGPOOL2` anonymous Merkle pool in one call.
+    /// Start the worker HTTP server and register a `DRGPOOL4` anonymous Merkle pool in one call.
     pub fn start_with_anon_pool(
         bind_addr: &str,
         cfg: WorkerServerConfig,
@@ -4148,7 +4619,7 @@ impl WorkerHttpServer {
         Ok(srv)
     }
 
-    /// Register a `DRGPOOL2` anonymous Merkle pool hosted on `/v1/pool/{deposit,merkle-proof,open-tab}`.
+    /// Register a `DRGPOOL4` anonymous Merkle pool hosted on `/v1/pool/{deposit,merkle-proof,open-tab}`.
     pub fn register_anon_pool(&self, policy: AnonPoolPolicyConfig) -> Result<Address, NodeError> {
         let pool_id = policy.pool_id;
         let ledger = AnonPoolLedger::new(
@@ -4934,8 +5405,918 @@ fn handle_worker_json_req(
         ("GET", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_query(state, query_str),
         ("POST", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_post(state, body),
         ("POST", "/v1/pool/open-tab") => handle_pool_open_tab(state, body),
+        ("POST", "/v1/stream/bsgs_session") => handle_bsgs_session(state, body),
+        ("POST", "/v1/stream/bsgs_query") => handle_bsgs_query(state, body),
+        ("GET", "/v1/chat/vrf_commit") => handle_chat_vrf_commit(state),
+        ("POST", "/v1/chat/completions") => handle_chat_completions(state, body),
         _ => ("404 Not Found", err_json("not found")),
     }
+}
+
+fn get_or_build_bsgs_server(
+    state: &WorkerState,
+    matrix_idx: usize,
+) -> Result<Arc<BsgsMatrixServer>, String> {
+    let slot = state.matrix(matrix_idx)?;
+    if let Some(existing) = slot.bsgs.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(existing);
+    }
+    let _guard = slot.bsgs_build.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = slot.bsgs.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(existing);
+    }
+    let iw = slot
+        .int_weight
+        .as_ref()
+        .ok_or_else(|| format!("matrix {matrix_idx} has no IntWeight for BSGS"))?;
+    let (layer, mask) = BsgsSubringServerLayer::setup(
+        &state.bsgs_config,
+        &state.stream_crs,
+        matrix_idx as u64,
+        iw,
+    )
+    .map_err(|e| format!("BsgsSubringServerLayer::setup: {e:?}"))?;
+    let mut h0_cols = Vec::with_capacity(layer.public.n_cols);
+    for j in 0..layer.public.n_cols {
+        h0_cols.push(
+            layer
+                .extract_h0_col(j)
+                .map_err(|e| format!("extract_h0_col({j}): {e:?}"))?,
+        );
+    }
+    let (h0_mat_tree, _, _) = dreggference_wire::col_dispute::dispute58::host::build_h_mat_tree(&h0_cols)
+        .ok_or_else(|| "failed to build BSGS H'_0 matrix root".to_string())?;
+    let w_mat_root = slot.w_mat_root.unwrap_or([0u8; 32]);
+    let case_a_len = (state.bsgs_config.num_ksk_polys() * state.bsgs_config.n) as u32;
+    let built = Arc::new(BsgsMatrixServer {
+        layer,
+        mask,
+        w_mat_root,
+        h0_mat_root: h0_mat_tree.root(),
+        case_a_len,
+    });
+    *slot.bsgs.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&built));
+    Ok(built)
+}
+
+fn handle_bsgs_session(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: BsgsSessionStageRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    if req.session_id.is_empty() || req.session_id.len() > 128 {
+        return ("400 Bad Request", err_json("invalid session_id length"));
+    }
+    let ksk_bytes = match BASE64.decode(&req.ksk_b64) {
+        Ok(b) => b,
+        Err(e) => return ("400 Bad Request", err_json(format!("ksk_b64 decode: {e}"))),
+    };
+    let Some(ksk) = BsgsSubringKskUpload::from_bytes(&ksk_bytes, &state.bsgs_config) else {
+        return (
+            "400 Bad Request",
+            err_json("malformed or non-canonical BsgsSubringKskUpload for worker BSGS config"),
+        );
+    };
+    let Some(ksk_root) = ksk.dispute58_ksk_root() else {
+        return ("400 Bad Request", err_json("failed to build BSGS ksk_root"));
+    };
+
+    let bind = match (&req.tab_hex, &req.payer_sig_hex, req.min_slot) {
+        (Some(th), Some(sh), Some(min_slot)) => {
+            let tab = match hex_decode_fixed::<32>(th) {
+                Ok(t) => t,
+                Err(e) => return ("400 Bad Request", err_json(e)),
+            };
+            let sig = match hex_decode_fixed::<64>(sh) {
+                Ok(s) => s,
+                Err(e) => return ("400 Bad Request", err_json(e)),
+            };
+            Some(SessionBind {
+                tab,
+                min_slot,
+                proof: SessionProof::Payer(sig),
+            })
+        }
+        (None, None, None) => None,
+        _ => {
+            return (
+                "400 Bad Request",
+                err_json("partial BSGS session bind (provide tab_hex, min_slot, and payer_sig_hex together)"),
+            );
+        }
+    };
+    let tab = match state.claimed_session_tab(bind.as_ref()) {
+        Ok(t) => t,
+        Err(e) => return ("403 Forbidden", err_json(e)),
+    };
+    if let Some(ref b) = bind {
+        if let Err(e) = state.admit_session(&req.session_id, &ksk_root, b) {
+            return ("403 Forbidden", err_json(e));
+        }
+    }
+
+    let srv = match get_or_build_bsgs_server(state, req.matrix_idx) {
+        Ok(s) => s,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let prestaged = match srv.layer.prestage_ksk(&ksk) {
+        Ok(p) => Arc::new(p),
+        Err(e) => return ("500 Internal Server Error", err_json(format!("prestage_ksk: {e:?}"))),
+    };
+    let mut pre_map = BTreeMap::new();
+    pre_map.insert(req.matrix_idx, prestaged);
+    let byte_charge = ksk.wire_bytes(&state.bsgs_config)
+        + srv.layer.public.out_blocks * state.bsgs_config.n * 8;
+    let staged = Arc::new(StagedBsgsSession {
+        config: state.bsgs_config,
+        ksk,
+        ksk_root,
+        prestaged: Mutex::new(pre_map),
+        prestage_lock: Mutex::new(()),
+        used_slots: Mutex::new(BTreeMap::new()),
+    });
+    if let Err(e) = state
+        .bsgs_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(tab, req.session_id.clone(), ksk_root, staged, byte_charge)
+    {
+        return ("429 Too Many Requests", err_json(e));
+    }
+
+    let lp = &srv.layer.public;
+    let mut flat_mask = Vec::with_capacity(lp.out_blocks * state.bsgs_config.n);
+    for poly in &srv.mask.a_pub {
+        flat_mask.extend_from_slice(poly);
+    }
+    let resp = BsgsSessionStageResponse {
+        session_id: req.session_id,
+        matrix_idx: req.matrix_idx,
+        ring_n: lp.config.n,
+        d_feat: lp.config.d_feat,
+        b1: lp.config.b1,
+        b2: lp.config.b2,
+        t_slots: lp.t_slots(),
+        k: lp.k,
+        n_cols: lp.n_cols,
+        delta_bits: lp.delta_bits,
+        msg_abs_max: lp.msg_abs_max,
+        col_l1_max: lp.col_l1_max,
+        col_l2sq_max: lp.col_l2sq_max,
+        noise_bound: lp.noise_bound,
+        w_digest_hex: hex_encode(&lp.w_digest),
+        mask_digest_hex: hex_encode(&lp.mask_digest),
+        w_mat_root_hex: hex_encode(&srv.w_mat_root),
+        h0_mat_root_hex: hex_encode(&srv.h0_mat_root),
+        ksk_root_hex: hex_encode(&ksk_root),
+        case_a_len: srv.case_a_len,
+        a_pub_b64: BASE64.encode(pack_bits(&flat_mask, STREAM_Q_BITS)),
+        digit_ntt_speedup_vs_s4_r8: lp.config.digit_ntt_speedup_vs_s4_r8(lp.n_cols),
+    };
+    ("200 OK", serde_json::to_vec(&resp).unwrap())
+}
+
+fn handle_bsgs_query(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: BsgsQueryRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let tab = match &req.tab_hex {
+        Some(th) => match hex_decode_fixed::<32>(th) {
+            Ok(t) => t,
+            Err(e) => return ("400 Bad Request", err_json(e)),
+        },
+        None => UNBILLED_TAB,
+    };
+    let Some(staged) = state
+        .bsgs_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tab, &req.session_id)
+    else {
+        return ("404 Not Found", err_json("unknown BSGS session_id"));
+    };
+    let srv = match get_or_build_bsgs_server(state, req.matrix_idx) {
+        Ok(s) => s,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let slot = match state.matrix(req.matrix_idx) {
+        Ok(s) => s,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let Some(ref iw) = slot.int_weight else {
+        return ("500 Internal Server Error", err_json("matrix lacks IntWeight"));
+    };
+    let t_slots = staged.config.t_slots();
+    if req.active_rows == 0 || req.row_offset >= t_slots || req.active_rows > t_slots - req.row_offset {
+        return ("400 Bad Request", err_json("BSGS slice row_offset/active_rows out of range"));
+    }
+
+    // Validate slot freshness, fee floor, query_root, and mandatory QAUTH BEFORE billing,
+    // burning time-slots, prestaging masks, or executing any BSGS compute (`F1.2b`).
+    let issued_slot = match state.checked_receipt_slot(req.min_slot) {
+        Ok(s) => s,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let minimum_fee = state
+        .fee_per_prompt
+        .saturating_mul((req.active_rows.max(1)) as u64);
+    let fee = req.fee.max(minimum_fee);
+    if req.fee < minimum_fee {
+        return (
+            "402 Payment Required",
+            err_json(format!(
+                "BSGS query fee {} below worker minimum {minimum_fee} for {} rows",
+                req.fee, req.active_rows
+            )),
+        );
+    }
+    let query = BsgsSubringBatchQuery {
+        layer: srv.layer.public.layer,
+        row_offset: req.row_offset,
+        active_rows: req.active_rows,
+        k: srv.layer.public.k,
+        b_packed: req.b_packed,
+    };
+    let Some(query_root) = query.dispute58_query_root() else {
+        return ("400 Bad Request", err_json("non-canonical BSGS query residues"));
+    };
+    let Some(ref qauth_hex) = req.qauth_hex else {
+        return (
+            "401 Unauthorized",
+            err_json("BSGS query requires signed Ed448 WorkerQueryAuth (qauth_hex)"),
+        );
+    };
+    let qauth_bytes = match decode_hex_vec(qauth_hex) {
+        Ok(b) => b,
+        Err(e) => return ("401 Unauthorized", err_json(format!("invalid qauth_hex: {e}"))),
+    };
+    let Some(auth) = WorkerQueryAuth::from_bytes(&qauth_bytes) else {
+        return ("401 Unauthorized", err_json("malformed Ed448 WorkerQueryAuth"));
+    };
+    if !auth.verify() {
+        return ("401 Unauthorized", err_json("invalid Ed448 WorkerQueryAuth signature"));
+    }
+    if auth.channel != tab
+        || auth.seq != req.seq
+        || auth.query_root != query_root
+        || auth.ksk_root != staged.ksk_root
+        || auth.min_slot != req.min_slot
+        || auth.fee != fee
+    {
+        return (
+            "401 Unauthorized",
+            err_json("WorkerQueryAuth metadata mismatch against BSGS query"),
+        );
+    }
+
+    // Escrow debit + seq/in-flight/qauth_key gate (`TabCharge` auto-refunds on any later error).
+    let charge = match state.charge_tab(&tab, req.seq, fee, Some(&auth.client_pubkey.0)) {
+        Ok(c) => c,
+        Err((status, msg)) => return (status, err_json(msg)),
+    };
+
+    // Meter every lazily prestaged BSGS matrix against `SessionTable` byte quotas BEFORE
+    // allocating `BsgsPrestagedMasks` (`F1.2c`).
+    let prestaged = {
+        let existing = staged
+            .prestaged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.matrix_idx)
+            .cloned();
+        match existing {
+            Some(p) => p,
+            None => {
+                let _pre_guard = staged.prestage_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let recheck = staged
+                    .prestaged
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&req.matrix_idx)
+                    .cloned();
+                if let Some(p) = recheck {
+                    p
+                } else {
+                    let extra_bytes = srv.layer.public.out_blocks * state.bsgs_config.n * 8;
+                    if let Err(e) = state
+                        .bsgs_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .charge_extra_bytes(&tab, &req.session_id, extra_bytes)
+                    {
+                        return ("429 Too Many Requests", err_json(e));
+                    }
+                    match srv.layer.prestage_ksk(&staged.ksk) {
+                        Ok(p) => {
+                            let arc = Arc::new(p);
+                            staged
+                                .prestaged
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(req.matrix_idx, Arc::clone(&arc));
+                            arc
+                        }
+                        Err(e) => {
+                            return (
+                                "500 Internal Server Error",
+                                err_json(format!("prestage_ksk: {e:?}")),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Enforce disjoint time-slot discipline ONLY after auth + escrow + quota checks pass.
+    {
+        let mut used_map = staged.used_slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = used_map
+            .entry(req.matrix_idx)
+            .or_insert_with(|| vec![false; t_slots]);
+        for t in req.row_offset..req.row_offset + req.active_rows {
+            if slots[t] {
+                return (
+                    "409 Conflict",
+                    err_json(format!("BSGS time-slot {t} already consumed in session")),
+                );
+            }
+        }
+        for t in req.row_offset..req.row_offset + req.active_rows {
+            slots[t] = true;
+        }
+    }
+
+    #[allow(unused_mut)]
+    let (mut bsgs_resp, y_mod_q) = match srv.layer.respond_slice_with_scan(iw, &query, &prestaged) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(format!("respond_slice: {e:?}"))),
+    };
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    if let Some((dr, col)) = *state.bsgs_cheat_cell.lock().unwrap_or_else(|e| e.into_inner()) {
+        let idx = (dr % bsgs_resp.active_rows) * bsgs_resp.n_cols + (col % bsgs_resp.n_cols);
+        bsgs_resp.b_star[idx] = (bsgs_resp.b_star[idx] + 1) % Q_STREAM;
+    }
+
+    let Some(b_star_root) = bsgs_resp.dispute58_b_star_root() else {
+        return ("500 Internal Server Error", err_json("non-canonical BSGS b*"));
+    };
+    let Some(y_tree) = build_y58_tree(&y_mod_q) else {
+        return ("500 Internal Server Error", err_json("non-canonical BSGS Y"));
+    };
+    let y_root = y_tree.root();
+    let defense = match build_bsgs_stream_defense(&query, &staged.ksk, bsgs_resp.n_cols, y_mod_q, y_tree) {
+        Ok(d) => d,
+        Err(e) => return ("500 Internal Server Error", err_json(e)),
+    };
+
+    // Encode `(ring_n, d_feat, slice_offset)` into `StreamReceipt.m_rows` so on-chain SBF
+    // `Dispute58` Case A runs shifted (`F1.2a`) and never falsely slashes honest BSGS operators!
+    let Some(packed_m_rows) = encode_packed_m_rows(
+        bsgs_resp.active_rows as u32,
+        Some(CaseASubringShift {
+            ring_n: staged.config.n,
+            d_feat: staged.config.d_feat,
+            slice_offset: bsgs_resp.row_offset,
+        }),
+    ) else {
+        return ("500 Internal Server Error", err_json("invalid BSGS shift metadata for receipt"));
+    };
+    let worker_pk = state.signer.public_keys().ed25519;
+    let receipt = dreggference_wire::receipt::StreamReceipt {
+        tab,
+        model_id: state.model_id,
+        matrix_idx: req.matrix_idx as u32,
+        seq: req.seq,
+        issued_slot,
+        fee,
+        m_rows: packed_m_rows,
+        query_root,
+        ksk_root: staged.ksk_root,
+        y_root,
+        b_star_root,
+        worker: worker_pk,
+    };
+    // Retain Dispute58 defense BEFORE signing/returning the receipt (`F1.2b`), matching `execute_query`.
+    if let Err(e) = state.cache_defenses(tab, req.seq, issued_slot, vec![defense]) {
+        return ("500 Internal Server Error", err_json(e));
+    }
+    let signed = match state.signer.sign_stream_receipt(receipt) {
+        Ok(s) => s,
+        Err(e) => return ("500 Internal Server Error", err_json(format!("sign receipt: {e}"))),
+    };
+    if let Some(mut charge) = charge {
+        if let Err(e) = charge.persist() {
+            return ("500 Internal Server Error", err_json(e));
+        }
+        charge.keep();
+    }
+    state.packed_queries_served.fetch_add(1, Ordering::Relaxed);
+
+    let out = BsgsQueryResponse {
+        session_id: req.session_id,
+        matrix_idx: req.matrix_idx,
+        row_offset: bsgs_resp.row_offset,
+        active_rows: bsgs_resp.active_rows,
+        n_cols: bsgs_resp.n_cols,
+        b_star: bsgs_resp.b_star,
+        y_root_hex: hex_encode(&y_root),
+        b_star_root_hex: hex_encode(&b_star_root),
+        h0_mat_root_hex: hex_encode(&srv.h0_mat_root),
+        ksk_root_hex: hex_encode(&staged.ksk_root),
+        worker_ed25519_hex: hex_encode(&worker_pk),
+        signed_receipt_b64: BASE64.encode(signed.to_bytes()),
+    };
+    ("200 OK", serde_json::to_vec(&out).unwrap())
+}
+
+fn get_or_init_stapled_matrix0(state: &WorkerState) -> Result<Arc<CachedStapledMatrix0>, String> {
+    if let Some(cached) = state
+        .stapled_matrix0_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Ok(cached);
+    }
+    let slot = state.matrix(0)?;
+    let iw = slot
+        .int_weight
+        .as_ref()
+        .ok_or_else(|| "worker has no hosted PTQ1_0 weights for stapled proving".to_string())?;
+    let trits: Vec<i8> = iw
+        .w
+        .iter()
+        .map(|&v| if v > 0 { 1 } else if v < 0 { -1 } else { 0 })
+        .collect();
+    // IntWeight is K x N; PackedFourRussiansTernary is rows(N) x cols(K).
+    let mut wt = vec![0i8; iw.n * iw.k];
+    for r in 0..iw.n {
+        for c in 0..iw.k {
+            wt[r * iw.k + c] = trits[c * iw.n + r];
+        }
+    }
+    let packed = Arc::new(
+        bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary::from_trits(
+            iw.n, iw.k, &wt,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let weight_commit = packed.commitment();
+    let model_commitment =
+        crate::verifiable_math::compute_stapled_model_commitment(&[("matrix.0.weight", weight_commit)]);
+    let entry = Arc::new(CachedStapledMatrix0 {
+        packed,
+        weight_commit,
+        model_commitment,
+    });
+    let mut guard = state
+        .stapled_matrix0_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Arc::clone(existing));
+    }
+    *guard = Some(Arc::clone(&entry));
+    Ok(entry)
+}
+
+fn current_stapled_model_commitment(state: &WorkerState) -> Result<(String, [u8; 32]), String> {
+    if let Some(cached) = state
+        .stapled_model
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Ok((cached.model_name.clone(), cached.model_commitment));
+    }
+    let m0 = get_or_init_stapled_matrix0(state)?;
+    Ok(("Ternary-Bonsai-2-2B".to_string(), m0.model_commitment))
+}
+
+fn issue_single_use_vrf_commit(
+    state: &WorkerState,
+) -> (u64, bonsai_model::four_russians_sumcheck::VrfServerCommitment) {
+    let seq = state.vrf_next_seq.fetch_add(1, Ordering::Relaxed);
+    let master = *state
+        .vrf_master_seed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ephemeral_nonce = derive_ephemeral_vrf_nonce(&master, seq);
+    let server_commit =
+        bonsai_model::four_russians_sumcheck::VrfServerCommitment::commit(&ephemeral_nonce);
+    let mut issued = state
+        .vrf_issued_commits
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while issued.len() >= MAX_PENDING_VRF_COMMITS {
+        let Some(&oldest_seq) = issued.keys().next() else {
+            break;
+        };
+        issued.remove(&oldest_seq);
+    }
+    issued.insert(seq, (ephemeral_nonce, server_commit));
+    (seq, server_commit)
+}
+
+/// Prompt digest bound into a chat completion's stapled step chain: the request's messages, so
+/// a client can recompute it without the tokenizer.
+pub fn chat_messages_prompt_digest(messages: &[ChatMessage]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("DRGSTPL1/chat-messages/v1");
+    for msg in messages {
+        h.update(msg.role.as_bytes());
+        h.update(&[0u8]);
+        h.update(msg.content.as_bytes());
+        h.update(&[0u8]);
+    }
+    h.finalize().into()
+}
+
+/// Chat template the worker tokenizes; a replaying client tokenizes the same string.
+pub fn format_chat_messages_for_tokenizer(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        out.push_str("<|im_start|>");
+        out.push_str(&msg.role);
+        out.push('\n');
+        out.push_str(&msg.content);
+        out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>assistant\n");
+    out
+}
+
+fn handle_chat_vrf_commit(state: &WorkerState) -> (&'static str, Vec<u8>) {
+    let (model, model_commitment) = match current_stapled_model_commitment(state) {
+        Ok(v) => v,
+        Err(e) => return ("503 Service Unavailable", err_json(e)),
+    };
+    let (vrf_seq, server_commit) = issue_single_use_vrf_commit(state);
+    let resp = ChatVrfCommitResponse {
+        vrf_seq,
+        model,
+        model_commitment_hex: hex_encode(&model_commitment),
+        vrf_server_commit_hex: hex_encode(&server_commit.0),
+        prove_modes: vec!["none".to_string(), "stapled".to_string()],
+    };
+    ("200 OK", serde_json::to_vec(&resp).unwrap())
+}
+
+fn handle_chat_completions(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: ChatCompletionsRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let prove_mode = match req.prove_mode.as_deref() {
+        Some(s) => match crate::verifiable_math::ProveMode::parse(s) {
+            Ok(m) => m,
+            Err(e) => return ("400 Bad Request", err_json(e)),
+        },
+        None => crate::verifiable_math::ProveMode::None,
+    };
+    let temperature_q16 = req.temperature_q16.unwrap_or(65_536);
+    let step_index = req.step_index.unwrap_or(0);
+    let max_tokens = req.max_tokens.unwrap_or(1).clamp(1, 16);
+
+    // `F1.1c`: under `--prove=stapled`, require a fresh non-zero `client_nonce_hex` AND a
+    // valid single-use `vrf_seq` previously issued by `GET /v1/chat/vrf_commit` (never a
+    // static boot-time nonce or static default client nonce!).
+    let client_nonce = match &req.client_nonce_hex {
+        Some(h) => match hex_decode_fixed::<32>(h) {
+            Ok(n) => {
+                if prove_mode == crate::verifiable_math::ProveMode::Stapled && n == [0u8; 32] {
+                    return (
+                        "400 Bad Request",
+                        err_json("client_nonce_hex must be a fresh non-zero 32-byte nonce for prove_mode=stapled"),
+                    );
+                }
+                n
+            }
+            Err(e) => return ("400 Bad Request", err_json(e)),
+        },
+        None => {
+            if prove_mode == crate::verifiable_math::ProveMode::Stapled {
+                return (
+                    "400 Bad Request",
+                    err_json("client_nonce_hex is required for prove_mode=stapled"),
+                );
+            }
+            dark_pouw::xof::SeedSource::OsEntropy.draw(b"dreggference/chat/unproved-client-nonce")
+        }
+    };
+
+    let (server_nonce, server_commit) = if prove_mode == crate::verifiable_math::ProveMode::Stapled {
+        let Some(vseq) = req.vrf_seq else {
+            return (
+                "400 Bad Request",
+                err_json("vrf_seq from GET /v1/chat/vrf_commit is required for prove_mode=stapled"),
+            );
+        };
+        let Some((nonce, _issued_commit)) = state
+            .vrf_issued_commits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&vseq)
+        else {
+            return (
+                "409 Conflict",
+                err_json(format!(
+                    "unknown or already-consumed vrf_seq={vseq}; fetch a fresh GET /v1/chat/vrf_commit"
+                )),
+            );
+        };
+        let commit = bonsai_model::four_russians_sumcheck::VrfServerCommitment::commit(&nonce);
+        (nonce, commit)
+    } else {
+        let nonce = dark_pouw::xof::SeedSource::OsEntropy.draw(b"dreggference/chat/unproved-server-nonce");
+        let commit = bonsai_model::four_russians_sumcheck::VrfServerCommitment::commit(&nonce);
+        (nonce, commit)
+    };
+
+    let formatted_prompt = format_chat_messages_for_tokenizer(&req.messages);
+    let prompt_digest = chat_messages_prompt_digest(&req.messages);
+
+    // Optional Ziv canonical single-RN bf16 MatMul certificate when requested.
+    let ziv_cert = if req.include_ziv_bf16_cert.unwrap_or(false) {
+        let a_bf16: Vec<crate::verifiable_math::Bf16> = (0..16)
+            .map(|i| {
+                let v = (prompt_digest[i % 32] as i32 - 128) as f64 / 64.0;
+                crate::verifiable_math::Bf16::from_f64_rn(v).unwrap_or(crate::verifiable_math::Bf16::ZERO)
+            })
+            .collect();
+        let b_bf16: Vec<crate::verifiable_math::Bf16> = (0..16 * 8)
+            .map(|i| {
+                let v = (((i * 29 + 7) % 17) as f64 - 8.0) / 8.0;
+                crate::verifiable_math::Bf16::from_f64_rn(v).unwrap_or(crate::verifiable_math::Bf16::ZERO)
+            })
+            .collect();
+        crate::verifiable_math::ziv_canonical_bf16_matmul(
+            &a_bf16,
+            &b_bf16,
+            None,
+            1,
+            16,
+            8,
+            crate::verifiable_math::ZivAccumMode::F64,
+        )
+        .ok()
+        .map(|o| o.cert)
+    } else {
+        None
+    };
+
+    let attached = state.stapled_model.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (selected_token, reply_text, stapled_bundle, step_bundles, model_commit_opt) = if let Some(cached) = attached {
+        // `F1.1e`: real message tokenization via model vocabulary (never a 2-token hash slice!).
+        let prompt_tokens = cached.model.tokenize_text(&formatted_prompt);
+        let cfg = crate::bonsai_engine::BonsaiRunConfig::default();
+        let mut model_state = crate::bonsai_engine::BonsaiModelState::new_for_model(
+            &cached.model,
+            cfg.chunk_buf_config(),
+        );
+        if prove_mode == crate::verifiable_math::ProveMode::Stapled {
+            let mut backend = crate::bonsai_engine::StapledBonsaiBackend::with_shared_cache(
+                crate::bonsai_engine::ClearFp32Backend::default(),
+                cached.model_name.clone(),
+                cfg.act_bits,
+                None,
+                Arc::clone(&cached.shared_cache),
+                cached.model_commitment,
+            );
+            backend.elide_scale_tables = !req.include_scale_tables.unwrap_or(false);
+            let mut chain = crate::verifiable_math::StapledStepChain::new(prompt_digest);
+            let mut generated_tokens = Vec::with_capacity(max_tokens);
+            let mut bundles = Vec::with_capacity(max_tokens);
+            for sub_step in 0..max_tokens {
+                let input_toks: Vec<u32> = if sub_step == 0 {
+                    prompt_tokens.clone()
+                } else {
+                    vec![*generated_tokens.last().unwrap()]
+                };
+                let sub_nonce = derive_substep_vrf_nonce(&server_nonce, sub_step);
+                let sub_commit =
+                    bonsai_model::four_russians_sumcheck::VrfServerCommitment::commit(&sub_nonce);
+                let pass = match crate::bonsai_engine::run_stapled_bonsai_pass(
+                    &cached.model,
+                    &mut backend,
+                    &mut model_state,
+                    &input_toks,
+                    &chain,
+                    temperature_q16,
+                    client_nonce,
+                    sub_commit,
+                    sub_nonce,
+                    step_index.saturating_add(sub_step as u64),
+                    if sub_step == 0 { ziv_cert.clone() } else { None },
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return ("500 Internal Server Error", err_json(e)),
+                };
+                chain.advance(step_index.saturating_add(sub_step as u64), pass.bundle.selected_token);
+                generated_tokens.push(pass.bundle.selected_token);
+                bundles.push(pass.bundle);
+            }
+            let first_tok = generated_tokens[0];
+            let first_bundle = bundles[0].clone();
+            let extra_bundles = if bundles.len() > 1 { bundles } else { Vec::new() };
+            let text = cached
+                .model
+                .decode_tokens_lossy(&generated_tokens)
+                .unwrap_or_else(|| {
+                    generated_tokens
+                        .iter()
+                        .map(|t| format!("tok:{t}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+            (
+                first_tok,
+                text,
+                Some(first_bundle),
+                extra_bundles,
+                Some(cached.model_commitment),
+            )
+        } else {
+            let mut clear = crate::bonsai_engine::ClearFp32Backend::default();
+            let mut generated_tokens = Vec::with_capacity(max_tokens);
+            for sub_step in 0..max_tokens {
+                let input_toks: Vec<u32> = if sub_step == 0 {
+                    prompt_tokens.clone()
+                } else {
+                    vec![*generated_tokens.last().unwrap()]
+                };
+                let (_last_hidden, logits) = match crate::bonsai_engine::forward_tokens(
+                    &cached.model,
+                    &mut clear,
+                    &mut model_state,
+                    &input_toks,
+                    false,
+                    Some((crate::gguf_import::ScaleQuantMode::ColMaxNorm7, cfg.act_bits)),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return ("500 Internal Server Error", err_json(e)),
+                };
+                let tok = crate::verifiable_math::sample_verifiable_token(
+                    &logits,
+                    &client_nonce,
+                    step_index.saturating_add(sub_step as u64),
+                    temperature_q16,
+                );
+                generated_tokens.push(tok);
+            }
+            let first_tok = generated_tokens[0];
+            let text = cached
+                .model
+                .decode_tokens_lossy(&generated_tokens)
+                .unwrap_or_else(|| {
+                    generated_tokens
+                        .iter()
+                        .map(|t| format!("tok:{t}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+            (first_tok, text, None, Vec::new(), None)
+        }
+    } else {
+        // Cached matrix-0 fallback path when serving raw PTQ1_0 matrices without full GGUF trunk.
+        let m0 = match get_or_init_stapled_matrix0(state) {
+            Ok(c) => c,
+            Err(e) => return ("503 Service Unavailable", err_json(e)),
+        };
+        let x_i64: Vec<i64> = (0..m0.packed.cols())
+            .map(|c| i64::from(prompt_digest[c % 32] as i8))
+            .collect();
+        let y_i128 = m0.packed.cleartext_gemv_i128(&x_i64);
+        let logit_scale_bits = 0.01f32.to_bits();
+        if prove_mode == crate::verifiable_math::ProveMode::Stapled {
+            let model_commit = m0.model_commitment;
+            let x_fp: Vec<_> = x_i64
+                .iter()
+                .map(|&v| bonsai_model::four_russians_sumcheck::fp_from_i64(v))
+                .collect();
+            let y_fp: Vec<_> = y_i128
+                .iter()
+                .map(|&v| bonsai_model::four_russians_sumcheck::fp_from_i128(v))
+                .collect();
+            let chain = crate::verifiable_math::StapledStepChain::new(prompt_digest);
+            let mut tr = bonsai_model::four_russians_sumcheck::FourRussiansTranscript::new(
+                crate::verifiable_math::STAPLED_BUNDLE_DOMAIN,
+            );
+            crate::verifiable_math::absorb_stapled_bundle_header(
+                &mut tr,
+                &model_commit,
+                &prompt_digest,
+                &chain.digest(),
+                step_index,
+                temperature_q16,
+                1,
+                ziv_cert.as_ref(),
+            );
+            tr.absorb_bytes(b"layer_name", b"matrix.0.weight");
+            let proof = match bonsai_model::four_russians_sumcheck::prove_matmul_sumcheck(
+                &mut tr,
+                &m0.packed,
+                m0.weight_commit,
+                &x_fp,
+                &y_fp,
+                1,
+            ) {
+                Ok(p) => p,
+                Err(e) => return ("500 Internal Server Error", err_json(e)),
+            };
+            let logits = match crate::verifiable_math::derive_logits_from_final_projection(
+                &proof,
+                logit_scale_bits,
+            ) {
+                Ok(l) => l,
+                Err(e) => return ("500 Internal Server Error", err_json(e)),
+            };
+            let probs = match crate::verifiable_math::quantize_logits_to_vrf_probs(
+                &logits,
+                temperature_q16,
+            ) {
+                Ok(p) => p,
+                Err(e) => return ("500 Internal Server Error", err_json(e)),
+            };
+            let tree = match bonsai_model::four_russians_sumcheck::ProbMerkleSumTree::build(&probs) {
+                Ok(t) => t,
+                Err(e) => return ("500 Internal Server Error", err_json(e)),
+            };
+            let vrf_sample = match bonsai_model::four_russians_sumcheck::prove_vrf_inverse_cdf(
+                &tree,
+                client_nonce,
+                server_commit,
+                server_nonce,
+                crate::verifiable_math::stapled_vrf_binding_digest(
+                    &model_commit,
+                    &chain.digest(),
+                    temperature_q16,
+                ),
+                step_index,
+            ) {
+                Ok(v) => v,
+                Err(e) => return ("500 Internal Server Error", err_json(e)),
+            };
+            let tok = vrf_sample.token_id as u32;
+            let bundle = crate::verifiable_math::StapledInferenceBundle {
+                version: crate::verifiable_math::STAPLED_BUNDLE_VERSION,
+                model_name: req.model.clone(),
+                model_commitment: model_commit,
+                domain: crate::verifiable_math::STAPLED_BUNDLE_DOMAIN.to_vec(),
+                step_index,
+                prompt_digest,
+                step_chain_digest: chain.digest(),
+                temperature_q16,
+                logit_scale_f32_bits: logit_scale_bits,
+                expected_projection_count: 1,
+                selected_token: tok,
+                projections: vec![crate::verifiable_math::StapledProjectionRecord {
+                    layer_name: "matrix.0.weight".to_string(),
+                    proof,
+                }],
+                layer_links: Vec::new(),
+                vrf_sample,
+                ziv_cert: ziv_cert.clone(),
+            };
+            (tok, format!("tok:{tok}"), Some(bundle), Vec::new(), Some(model_commit))
+        } else {
+            let logits: Vec<f32> = y_i128.iter().map(|&v| (v as f32) * 0.01).collect();
+            let tok = crate::verifiable_math::sample_verifiable_token(
+                &logits,
+                &client_nonce,
+                step_index,
+                temperature_q16,
+            );
+            (tok, format!("tok:{tok}"), None, Vec::new(), None)
+        }
+    };
+
+    let resp = ChatCompletionsResponse {
+        id: format!("drgchat-{step_index}-{}", hex_encode(&prompt_digest[..6])),
+        object: "chat.completion".to_string(),
+        model: req.model,
+        prove_mode: prove_mode.as_str().to_string(),
+        selected_token,
+        choices: vec![ChatCompletionChoice {
+            index: 0,
+            message: ChatMessage {
+                role: "assistant".to_string(),
+                content: reply_text,
+            },
+            finish_reason: "stop".to_string(),
+        }],
+        model_commitment_hex: model_commit_opt.map(|m| hex_encode(&m)),
+        vrf_server_commit_hex: stapled_bundle.as_ref().map(|_| hex_encode(&server_commit.0)),
+        stapled_bundle_b64: stapled_bundle.as_ref().map(|b| BASE64.encode(b.to_bytes())),
+        step_bundles_b64: step_bundles
+            .iter()
+            .map(|b| BASE64.encode(b.to_bytes()))
+            .collect(),
+        ziv_bf16_cert: ziv_cert,
+    };
+    ("200 OK", serde_json::to_vec(&resp).unwrap())
 }
 
 fn get_pool_ledger(
@@ -5029,13 +6410,13 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
             leaf_index,
             candidate_root,
             candidate_quad_root,
-            candidate.quad_state().next_leaf_index(),
+            candidate.state().next_leaf_index(),
             deposit_ix,
-            guard.state().depth(),
-            guard.quad_state().denomination(),
+            guard.delegation_depth(),
+            guard.state().denomination(),
+            guard.delegation_current_root(),
             guard.state().current_root(),
-            guard.quad_state().current_root(),
-            guard.quad_state().next_leaf_index(),
+            guard.state().next_leaf_index(),
         )
     };
 
@@ -5106,8 +6487,8 @@ fn respond_pool_merkle_proof(
         );
     };
     let quad_proof = guard.quad_merkle_proof_detailed(leaf_index);
-    let depth = guard.state().depth();
-    let denomination = guard.quad_state().denomination();
+    let depth = guard.delegation_depth();
+    let denomination = guard.state().denomination();
     drop(guard);
 
     let (
@@ -5484,8 +6865,7 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
             match rpc.get_account_info(&pool_pda) {
                 Ok(Some(info)) if info.owner == state.program_id => {
                     let valid = AnonPoolState::load_strict(info.data.as_slice()).is_some_and(|chain| {
-                        chain.tree() == PoolTree::TurboShakeQuad
-                            && chain.pool_id() == &pool_id
+                        chain.pool_id() == &pool_id
                             && chain.depth() == POOL_QUAD_DEPTH as u8
                             && chain.is_known_root(&onchain_quad_root)
                     });
@@ -6260,6 +7640,165 @@ impl HttpWorkerClient {
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
+
+    /// Stage one acyclic `8x4` BSGS subring epoch session (`POST /v1/stream/bsgs_session`).
+    pub fn stage_bsgs_session(
+        &self,
+        req: &BsgsSessionStageRequest,
+    ) -> Result<BsgsSessionStageResponse, NodeError> {
+        self.agent
+            .post(&format!("{}/v1/stream/bsgs_session", self.base_url))
+            .send_json(req)
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    /// Execute one BSGS epoch slice `[row_offset .. row_offset + active_rows)` (`POST /v1/stream/bsgs_query`).
+    pub fn query_bsgs_slice(
+        &self,
+        req: &BsgsQueryRequest,
+    ) -> Result<BsgsQueryResponse, NodeError> {
+        self.agent
+            .post(&format!("{}/v1/stream/bsgs_query", self.base_url))
+            .send_json(req)
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    /// Fetch the worker's pre-committed `VrfServerCommitment` and static `model_commitment`
+    /// (`GET /v1/chat/vrf_commit`) strictly BEFORE submitting a `--prove=stapled` chat completion.
+    pub fn chat_vrf_commit(&self) -> Result<ChatVrfCommitResponse, NodeError> {
+        self.agent
+            .get(&format!("{}/v1/chat/vrf_commit", self.base_url))
+            .call()
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    /// Submit an OpenAI-compatible chat completion (`POST /v1/chat/completions`), optionally with
+    /// `prove_mode: Some("stapled")` to receive a self-verifying `b"DRGSTPL1"` bundle.
+    pub fn chat_completions(
+        &self,
+        req: &ChatCompletionsRequest,
+    ) -> Result<ChatCompletionsResponse, NodeError> {
+        self.agent
+            .post(&format!("{}/v1/chat/completions", self.base_url))
+            .send_json(req)
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    /// Verify an already-received `prove_mode: "stapled"` [`ChatCompletionsResponse`] by
+    /// whole-pass replay of every generated step, strictly BEFORE releasing a PayWord tick
+    /// (`0` ticks burned on a `selected_token`, temperature, chain or proof mismatch).
+    ///
+    /// `replay` must be fresh for this request, built from the client's own copy of the model
+    /// (so the model commitment is the client's, not the worker's advertised one), the request's
+    /// messages tokenized through [`format_chat_messages_for_tokenizer`], and
+    /// [`chat_messages_prompt_digest`].
+    pub fn verify_chat_response_and_pay(
+        req: &ChatCompletionsRequest,
+        resp: ChatCompletionsResponse,
+        replay: &mut crate::bonsai_engine::StapledReplayVerifier<'_>,
+        expected_client_nonce: [u8; 32],
+        expected_server_commit: bonsai_model::four_russians_sumcheck::VrfServerCommitment,
+        payer: &mut crate::bonsai_engine::TabTickSession,
+    ) -> Result<(ChatCompletionsResponse, Vec<crate::verifiable_math::StapledVerdict>), NodeError> {
+        fn decode(
+            b64: &str,
+            what: &str,
+        ) -> Result<crate::verifiable_math::StapledInferenceBundle, NodeError> {
+            let wire = BASE64
+                .decode(b64)
+                .map_err(|e| NodeError::Serialization(format!("{what}: {e}")))?;
+            crate::verifiable_math::StapledInferenceBundle::from_bytes(&wire)
+                .map_err(|e| NodeError::Serialization(format!("{what}: {e}")))
+        }
+        let Some(ref b64) = resp.stapled_bundle_b64 else {
+            payer.record_tamper_blocked();
+            return Err(NodeError::Http(
+                "worker omitted stapled_bundle_b64 for prove_mode=stapled".into(),
+            ));
+        };
+        let first = decode(b64, "stapled_bundle_b64")?;
+        let step_index = req.step_index.unwrap_or(0);
+        let expected_temp = req.temperature_q16.unwrap_or(65_536);
+        if first.selected_token != resp.selected_token {
+            payer.record_tamper_blocked();
+            return Err(NodeError::Http(
+                "chat response selected_token disagrees with DRGSTPL1 bundle".into(),
+            ));
+        }
+        let mut steps = vec![first];
+        for (sub_step, extra_b64) in resp.step_bundles_b64.iter().enumerate() {
+            let b = decode(extra_b64, &format!("step_bundles_b64[{sub_step}]"))?;
+            if sub_step == 0 {
+                if b != steps[0] {
+                    payer.record_tamper_blocked();
+                    return Err(NodeError::Http(
+                        "step_bundles_b64[0] differs from stapled_bundle_b64".into(),
+                    ));
+                }
+            } else {
+                steps.push(b);
+            }
+        }
+        let first_server_nonce = steps[0].vrf_sample.server_nonce;
+        let mut verdicts = Vec::with_capacity(steps.len());
+        for (sub_step, b) in steps.iter().enumerate() {
+            let server_commit = if sub_step == 0 {
+                expected_server_commit
+            } else {
+                bonsai_model::four_russians_sumcheck::VrfServerCommitment::commit(
+                    &derive_substep_vrf_nonce(&first_server_nonce, sub_step),
+                )
+            };
+            match replay.verify_next_step(
+                b,
+                expected_client_nonce,
+                server_commit,
+                step_index.saturating_add(sub_step as u64),
+                expected_temp,
+            ) {
+                Ok(v) => verdicts.push(v),
+                Err(err) => {
+                    payer.record_tamper_blocked();
+                    return Err(NodeError::Http(format!(
+                        "stapled proof rejected before PayWord tick release (step {sub_step}): {err}"
+                    )));
+                }
+            }
+        }
+        payer
+            .release_stapled_verified_tick(&verdicts[0])
+            .map_err(NodeError::Inference)?;
+        Ok((resp, verdicts))
+    }
+
+    /// Submit a `prove_mode: "stapled"` `/v1/chat/completions` request and verify it with
+    /// [`Self::verify_chat_response_and_pay`] (whole-pass replay) before releasing a PayWord tick.
+    pub fn chat_completions_verified_and_pay(
+        &self,
+        req: &ChatCompletionsRequest,
+        replay: &mut crate::bonsai_engine::StapledReplayVerifier<'_>,
+        expected_client_nonce: [u8; 32],
+        expected_server_commit: bonsai_model::four_russians_sumcheck::VrfServerCommitment,
+        payer: &mut crate::bonsai_engine::TabTickSession,
+    ) -> Result<(ChatCompletionsResponse, Vec<crate::verifiable_math::StapledVerdict>), NodeError> {
+        let resp = self.chat_completions(req)?;
+        Self::verify_chat_response_and_pay(
+            req,
+            resp,
+            replay,
+            expected_client_nonce,
+            expected_server_commit,
+            payer,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -6546,10 +8085,8 @@ mod tests {
     use dark_pouw::xof::SeedSource;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use dreggference_wire::anon_pool::{
-        blake3_compress_pair, encode_qsag_spend_atomic_1tx, redelegation_ticket_nonce,
-        verify_merkle_inclusion_with, OpenAnonPoolTabArgs, PoolSpendGate, ANON_POOL_DEPTH,
-        ANON_POOL_FAST_DEPTH, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES,
-        QSAG_PROFILE_EV80_1TX,
+        encode_qsag_spend_atomic_1tx, redelegation_ticket_nonce, OpenAnonPoolTabArgs,
+        PoolSpendGate, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES, QSAG_PROFILE_EV80_1TX,
     };
     use dreggference_wire::protocol::ix as proto_ix;
     use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature as P256Sig, SigningKey as P256Sk};
@@ -6573,6 +8110,31 @@ mod tests {
 
     /// The `OperatorId` every pool-serving worker of these tests is configured with.
     const TEST_WORKER_ED448_ID: [u8; 32] = [0x72; 32];
+
+    /// Verify a binary `BLAKE3` `DRGDEL02` passkey delegation Merkle opening against `expected_root`.
+    fn verify_blake3_delegation_inclusion(
+        leaf: &[u8; 32],
+        sibs: &[[u8; 32]],
+        dirs: &[bool],
+        expected_root: &[u8; 32],
+    ) -> bool {
+        if sibs.len() != dirs.len() {
+            return false;
+        }
+        let mut cur = *leaf;
+        for (sib, &is_right) in sibs.iter().zip(dirs.iter()) {
+            let mut cat = [0u8; 64];
+            if is_right {
+                cat[..32].copy_from_slice(sib);
+                cat[32..].copy_from_slice(&cur);
+            } else {
+                cat[..32].copy_from_slice(&cur);
+                cat[32..].copy_from_slice(sib);
+            }
+            cur = *blake3::hash(&cat).as_bytes();
+        }
+        cur == *expected_root
+    }
 
     /// The payer session of the escrow `passkey`'s spend of `pool_id` opens for `refund_owner`
     /// to `worker`: 100 ticks, expiring 10,000 slots after `slot`, with `payer_pq_root` bound
@@ -6788,7 +8350,7 @@ mod tests {
         let pool_id = [0x42u8; 32];
         let denomination = 100_000_000u64;
         let qsag_vault = [0x33u8; 32];
-        let depth = ANON_POOL_FAST_DEPTH as u8;
+        let depth = 10u8;
 
         let srv = WorkerHttpServer::start_with_anon_pool(
             "127.0.0.1:0",
@@ -6897,12 +8459,11 @@ mod tests {
         let pool_root = hex_decode_fixed::<32>(&proof_resp.pool_root_hex).unwrap();
         let spend_nonce = hex_decode_fixed::<32>(&proof_resp.spend_ticket_nonce_hex).unwrap();
         assert_eq!(spend_nonce, spend_ticket_nonce(&pool_id));
-        assert!(verify_merkle_inclusion_with(
+        assert!(verify_blake3_delegation_inclusion(
             &leaf_1,
             &sibs,
             &proof_resp.merkle_dirs,
             &pool_root,
-            blake3_compress_pair,
         ));
 
         // 4. Prove real D=10 `panzk-passkey` `PoolDelegationBundle` bound to a fresh unlinkable channel.
@@ -6941,7 +8502,7 @@ mod tests {
         assert!(
             bundle
                 .verify_in(
-                    ANON_POOL_FAST_DEPTH,
+                    usize::from(depth),
                     &pool_id,
                     &DelegationDeployment::new(program_id.to_bytes(), [0xF0; 32]),
                 )
@@ -7386,7 +8947,7 @@ mod tests {
         let worker_kp = Keypair::new();
         let pool_id = [0x99u8; 32];
         let denomination = 250_000_000u64;
-        let depth = ANON_POOL_DEPTH as u8;
+        let depth = 20u8;
 
         let srv = WorkerHttpServer::start_with_anon_pool(
             "127.0.0.1:0",
@@ -7519,7 +9080,7 @@ mod tests {
         let worker_kp = Keypair::new();
         let pool_id = [0x58u8; 32];
         let denomination = 50_000_000u64;
-        let depth = ANON_POOL_FAST_DEPTH as u8;
+        let depth = 10u8;
 
         let srv = WorkerHttpServer::start_with_anon_pool(
             "127.0.0.1:0",
@@ -7589,28 +9150,35 @@ mod tests {
         // automatically return `checkpoint_root_covering(5)` with a matching historical opening!
         let proof_5 = client.pool_merkle_proof(&pool_id, 5).unwrap();
         assert!(proof_5.is_checkpoint_root);
+        assert!(proof_5.quad_is_checkpoint_root);
         let root_5 = hex_decode_fixed::<32>(&proof_5.pool_root_hex).unwrap();
         let ckpt_5 = hex_decode_fixed::<32>(proof_5.checkpoint_root_hex.as_deref().unwrap()).unwrap();
         let head_69 = hex_decode_fixed::<32>(proof_5.current_root_hex.as_deref().unwrap()).unwrap();
+        let quad_root_5 = hex_decode_fixed::<32>(proof_5.quad_pool_root_hex.as_deref().unwrap()).unwrap();
+        let quad_ckpt_5 =
+            hex_decode_fixed::<32>(proof_5.quad_checkpoint_root_hex.as_deref().unwrap()).unwrap();
+        let quad_head_69 =
+            hex_decode_fixed::<32>(proof_5.quad_current_root_hex.as_deref().unwrap()).unwrap();
         assert_eq!(root_5, ckpt_5);
         assert_ne!(root_5, head_69);
+        assert_eq!(quad_root_5, quad_ckpt_5);
+        assert_ne!(quad_root_5, quad_head_69);
         assert_eq!(
             srv.anon_pool_state(&pool_id)
                 .unwrap()
                 .checkpoint_root_covering(5),
-            Some(root_5)
+            Some(quad_root_5)
         );
         let sibs_5: Vec<[u8; 32]> = proof_5
             .merkle_sibs_hex
             .iter()
             .map(|h| hex_decode_fixed::<32>(h).unwrap())
             .collect();
-        assert!(verify_merkle_inclusion_with(
+        assert!(verify_blake3_delegation_inclusion(
             &ckpt_leaf,
             &sibs_5,
             &proof_5.merkle_dirs,
             &root_5,
-            blake3_compress_pair,
         ));
 
         // Leaf 66 is NOT yet under a checkpoint: `/v1/pool/merkle-proof` falls back to fast-ring head.
@@ -7621,8 +9189,8 @@ mod tests {
         assert_eq!(root_66, head_69);
 
         // Attacker floods RECENT_ROOTS_CAP + 8 deposits while the browser is proving:
-        // the fast ring completely forgets both `head_69` and `root_5`, but `root_5` stays valid
-        // in the checkpoint ring!
+        // the fast ring completely forgets both `quad_head_69` and `quad_root_5`, but
+        // `quad_root_5` (and binary `root_5`) stay valid in their checkpoint rings!
         for j in 0..(RECENT_ROOTS_CAP as u32 + 8) {
             let mut l = [0u8; 32];
             l[..4].copy_from_slice(&(10_000 + j).to_le_bytes());
@@ -7631,12 +9199,12 @@ mod tests {
         }
         let pool_after_flood = srv.anon_pool_state(&pool_id).unwrap();
         assert!(
-            !pool_after_flood.is_known_root(&head_69),
-            "fast-ring head_69 must be evicted after > 224 flood deposits"
+            !pool_after_flood.is_known_root(&quad_head_69),
+            "fast-ring quad_head_69 must be evicted after > RECENT_ROOTS_CAP flood deposits"
         );
         assert!(
-            pool_after_flood.is_known_root(&root_5),
-            "checkpoint root_5 must survive fast-ring eviction flood"
+            pool_after_flood.is_known_root(&quad_root_5),
+            "DRGPOOL4 checkpoint quad_root_5 must survive fast-ring eviction flood"
         );
 
         // Prover finishes proving against `root_5` and opens over HTTP -> succeeds!
@@ -8471,7 +10039,7 @@ mod tests {
     /// `QuadStep` path.
     #[test]
     fn http_anon_pool_deposit_confirms_against_real_drgpool4_rpc_and_rejects_drgpool2() {
-        use dreggference_wire::anon_pool::{AnonPoolParams, ANON_POOL_FAST_DEPTH};
+        use dreggference_wire::anon_pool::AnonPoolParams;
         use dreggference_wire::pool_spend::{quad_path_root, QuadStep};
         use dreggference_wire::protocol::NATIVE_SOL_MINT;
 
@@ -8547,7 +10115,7 @@ mod tests {
             },
             AnonPoolPolicyConfig {
                 pool_id,
-                depth: ANON_POOL_FAST_DEPTH as u8,
+                depth: 10u8,
                 denomination,
                 qsag_vault: [0u8; 32],
                 qsag_program_id: None,
@@ -8571,26 +10139,8 @@ mod tests {
             qsag_profile: None,
         };
 
-        // 1. Dead binary `DRGPOOL2` bytes on chain MUST NOT confirm.
-        let mut legacy_bin = AnonPoolState::new_boxed(&AnonPoolParams {
-            pool_id,
-            payment_mint: NATIVE_SOL_MINT,
-            denomination,
-            qsag_vault: [0u8; 32],
-            qsag_program: [0u8; 32],
-            depth: ANON_POOL_FAST_DEPTH as u8,
-            bump: pool_bump,
-        })
-        .unwrap();
-        legacy_bin.insert_leaf(leaf_0).unwrap();
-        *rpc_account_bytes.lock().unwrap() = Some(legacy_bin.as_bytes().to_vec());
-        let r_bin = client.pool_deposit(&dep_req).unwrap();
-        assert!(!r_bin.confirmed, "dead binary DRGPOOL2 account must be rejected");
-        assert_eq!(srv.anon_pool_quad_state(&pool_id).unwrap().next_leaf_index(), 0);
-
-        // 2. Real on-chain 10,006 B 4-ary `TurboSHAKE256` `DRGPOOL4` bytes (matching op 17/18)
-        //    MUST confirm cleanly!
-        let mut onchain_quad = AnonPoolState::new_boxed_quad(&AnonPoolParams {
+        // Build the real on-chain 10,006 B 4-ary `TurboSHAKE256` `DRGPOOL4` account (op 17/18).
+        let mut onchain_quad = AnonPoolState::new_boxed(&AnonPoolParams {
             pool_id,
             payment_mint: NATIVE_SOL_MINT,
             denomination,
@@ -8600,8 +10150,19 @@ mod tests {
             bump: pool_bump,
         })
         .unwrap();
-        let (idx_q, quad_root) = onchain_quad.insert_leaf_quad(leaf_0).unwrap();
+        let (idx_q, quad_root) = onchain_quad.insert_leaf(leaf_0).unwrap();
         assert_eq!(idx_q, 0);
+
+        // 1. Dead legacy `DRGPOOL2` discriminator bytes on chain MUST NOT confirm.
+        let mut legacy_drgpool2 = onchain_quad.as_bytes().to_vec();
+        legacy_drgpool2[..8].copy_from_slice(b"DRGPOOL2");
+        *rpc_account_bytes.lock().unwrap() = Some(legacy_drgpool2);
+        let r_bin = client.pool_deposit(&dep_req).unwrap();
+        assert!(!r_bin.confirmed, "dead legacy DRGPOOL2 account must be rejected");
+        assert_eq!(srv.anon_pool_quad_state(&pool_id).unwrap().next_leaf_index(), 0);
+
+        // 2. Real on-chain 10,006 B 4-ary `TurboSHAKE256` `DRGPOOL4` bytes (matching op 17/18)
+        //    MUST confirm cleanly!
         *rpc_account_bytes.lock().unwrap() = Some(onchain_quad.as_bytes().to_vec());
         let r_quad = client.pool_deposit(&dep_req).unwrap();
         assert!(r_quad.confirmed, "real DRGPOOL4 on-chain account must confirm");
@@ -8633,5 +10194,1124 @@ mod tests {
         stop_rpc.store(true, Ordering::Relaxed);
         drop(srv);
         rpc_thread.join().unwrap();
+    }
+
+    #[test]
+    fn http_bsgs_session_and_query_end_to_end_and_tamper_blocks_payword_with_zero_sk_reads() {
+        use dark_pouw::stream_reinspire::{
+            BsgsSubringResponse, BsgsSubringServerLayer, BsgsSubringSession, BSGS_SKETCH_TAU,
+        };
+        use dark_pouw::xof::SeedSource;
+
+        let dim_k = 128u32;
+        let dim_n = 128u32;
+        let worker_kp = Keypair::new();
+        let cfg = WorkerServerConfig {
+            program_id: Address::new_unique(),
+            model_id: 77,
+            worker_keypair: worker_kp,
+            weights: tiny_worker_weights(),
+            extra_matrices: Vec::new(),
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(256)),
+            cluster_genesis: [0u8; 32],
+            crs_epoch: 0,
+            fee_per_prompt: 0,
+            rpc_url: None,
+            ed448_signer: None,
+            defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+        };
+        let srv = WorkerHttpServer::start("127.0.0.1:0", cfg).unwrap();
+        let client = HttpWorkerClient::new(srv.base_url());
+        let bsgs_cfg = srv.bsgs_config();
+        assert_eq!((bsgs_cfg.n, bsgs_cfg.d_feat, bsgs_cfg.t_slots()), (256, 32, 8));
+
+        // Client derives local IntWeight + 3-probe shift-equivariant row-0 sketch from weights.
+        let local_w = tiny_worker_weights();
+        let iw = local_w.to_int_weight("bsgs-http").unwrap();
+        let (local_srv, local_mask, sketch) = BsgsSubringServerLayer::setup_and_build_sketch(
+            &bsgs_cfg,
+            &STREAM_CRS,
+            0,
+            &iw,
+            &SeedSource::OsEntropy,
+        )
+        .unwrap();
+        assert_eq!(sketch.probes(), BSGS_SKETCH_TAU);
+
+        // 1. Stage ONE BSGS epoch session covering T = 8 time-slots (`POST /v1/stream/bsgs_session`).
+        let session = BsgsSubringSession::new(&bsgs_cfg, &STREAM_CRS, &SeedSource::OsEntropy).unwrap();
+        let stage_resp = client
+            .stage_bsgs_session(&BsgsSessionStageRequest {
+                session_id: "bsgs-ep-1".to_string(),
+                matrix_idx: 0,
+                ksk_b64: BASE64.encode(session.ksk().to_bytes(&bsgs_cfg)),
+                tab_hex: None,
+                min_slot: None,
+                payer_sig_hex: None,
+            })
+            .unwrap();
+        let (lp, mask) = stage_resp.to_layer_and_mask(&bsgs_cfg, &STREAM_CRS, 0).unwrap();
+        assert_eq!(lp, local_srv.public);
+        assert_eq!(mask, local_mask);
+        assert_eq!(stage_resp.t_slots, 8);
+
+        // 2. Execute TWO disjoint multi-row MTP slices (`[0..2)` and `[2..5)`) on the SAME session!
+        let mut tab = crate::bonsai_engine::TabTickSession::ephemeral_os_seeded(16, 50).unwrap();
+        let client_sk = ed25519_dalek::SigningKey::from_bytes(&[0x44u8; 32]);
+        let client_qauth_sk = Ed448SigningKey::from_seed([0x45u8; 57]);
+        let worker_pk = srv.worker_ed25519_pubkey();
+        let worker_pq_pin = srv.worker_public_keys().mldsa44_pk_hash();
+        let ksk_root = session.ksk().dispute58_ksk_root().unwrap();
+
+        let mut last_shifted_receipt: Option<(SignedStreamReceipt, BsgsSubringResponse, [u8; 32], usize)> = None;
+        for (seq, (row_offset, active_rows)) in [(0usize, 2usize), (2usize, 3usize)].into_iter().enumerate() {
+            let x: Vec<i8> = (0..active_rows * dim_k as usize)
+                .map(|i| (((i * 11 + seq) % 5) as i8) - 2)
+                .collect();
+            let (q, pending) = session.query_slice(&lp, &x, row_offset, active_rows).unwrap();
+            let q_root = q.dispute58_query_root().unwrap();
+            if seq == 0 {
+                // Negative F1.2b: Unauthenticated POST /v1/stream/bsgs_query (missing qauth_hex) MUST be
+                // rejected with HTTP 401 and must NOT burn time-slots or emit any signed receipt!
+                let unauth_err = client
+                    .query_bsgs_slice(&BsgsQueryRequest {
+                        session_id: "bsgs-ep-1".to_string(),
+                        matrix_idx: 0,
+                        row_offset,
+                        active_rows,
+                        b_packed: q.b_packed.clone(),
+                        tab_hex: None,
+                        seq: 0,
+                        fee: 0,
+                        min_slot: 100,
+                        qauth_hex: None,
+                    })
+                    .expect_err("unauthenticated /v1/stream/bsgs_query MUST fail with 401 Unauthorized");
+                assert!(unauth_err.to_string().contains("401"), "{unauth_err}");
+
+                // Negative F1.2b(2): Tampered QAUTH signature MUST also fail with HTTP 401 without
+                // burning server slots `[0..2)`!
+                let mut forged_qauth = WorkerQueryAuth::sign(
+                    UNBILLED_TAB,
+                    0,
+                    q_root,
+                    ksk_root,
+                    100,
+                    0,
+                    &client_qauth_sk,
+                );
+                forged_qauth.signature.0[0] ^= 0xFF;
+                let forged_err = client
+                    .query_bsgs_slice(&BsgsQueryRequest {
+                        session_id: "bsgs-ep-1".to_string(),
+                        matrix_idx: 0,
+                        row_offset,
+                        active_rows,
+                        b_packed: q.b_packed.clone(),
+                        tab_hex: None,
+                        seq: 0,
+                        fee: 0,
+                        min_slot: 100,
+                        qauth_hex: Some(hex_encode(&forged_qauth.to_bytes())),
+                    })
+                    .expect_err("forged QAUTH on /v1/stream/bsgs_query MUST fail with 401");
+                assert!(forged_err.to_string().contains("401"), "{forged_err}");
+            }
+            let auth = crate::stream_dispute::SignedStreamQueryAuth::sign_roots(
+                UNBILLED_TAB,
+                seq as u64,
+                q_root,
+                ksk_root,
+                100,
+                0,
+                &client_sk,
+            );
+            let qauth = WorkerQueryAuth::sign(
+                UNBILLED_TAB,
+                seq as u64,
+                q_root,
+                ksk_root,
+                100,
+                0,
+                &client_qauth_sk,
+            );
+            let qresp = client
+                .query_bsgs_slice(&BsgsQueryRequest {
+                    session_id: "bsgs-ep-1".to_string(),
+                    matrix_idx: 0,
+                    row_offset,
+                    active_rows,
+                    b_packed: q.b_packed.clone(),
+                    tab_hex: None,
+                    seq: seq as u64,
+                    fee: 0,
+                    min_slot: 100,
+                    qauth_hex: Some(hex_encode(&qauth.to_bytes())),
+                })
+                .unwrap();
+            let receipt_bytes = BASE64.decode(&qresp.signed_receipt_b64).unwrap();
+            let signed_rcpt = SignedStreamReceipt::from_bytes(&receipt_bytes).unwrap();
+            let expected_packed_m_rows = encode_packed_m_rows(
+                active_rows as u32,
+                Some(CaseASubringShift {
+                    ring_n: bsgs_cfg.n,
+                    d_feat: bsgs_cfg.d_feat,
+                    slice_offset: row_offset,
+                }),
+            )
+            .unwrap();
+            assert_eq!(signed_rcpt.receipt.m_rows, expected_packed_m_rows);
+            let bsgs_resp = BsgsSubringResponse {
+                row_offset: qresp.row_offset,
+                active_rows: qresp.active_rows,
+                n_cols: qresp.n_cols,
+                b_star: qresp.b_star,
+            };
+            let y_root = hex_decode_fixed::<32>(&qresp.y_root_hex).unwrap();
+            let env = crate::verified_receipt::BsgsVerifiableResponse {
+                response: &bsgs_resp,
+                y_root,
+            };
+            let expected = crate::verified_receipt::ReceiptExpectation {
+                expected_worker_pk: worker_pk,
+                expected_model_id: 77,
+                expected_matrix_idx: 0,
+                expected_m_rows: expected_packed_m_rows,
+                non_zero_mldsa44_pin: worker_pq_pin,
+                max_slot_skew: 16,
+            };
+            let vr = crate::verified_receipt::VerifiedReceipt::verify(
+                &signed_rcpt,
+                expected,
+                &auth,
+                &env,
+                &crate::slot_clock::SlotClock::manual(100),
+            )
+            .unwrap();
+            let (clear, sk_pass) = crate::verified_receipt::sketch_verify_bsgs(
+                &session,
+                pending,
+                &lp,
+                &bsgs_resp,
+                y_root,
+                &mask,
+                &sketch,
+            )
+            .unwrap();
+            // Exact integer matmul parity check!
+            for r in 0..active_rows {
+                for j in 0..dim_n as usize {
+                    let mut want = 0i64;
+                    for i in 0..dim_k as usize {
+                        want += i64::from(x[r * dim_k as usize + i]) * i64::from(iw.w[i * dim_n as usize + j]);
+                    }
+                    assert_eq!(clear[r * dim_n as usize + j], want);
+                }
+            }
+            tab.release_verified_tick(vr, sk_pass).unwrap();
+            if row_offset > 0 {
+                last_shifted_receipt = Some((signed_rcpt, bsgs_resp, y_root, row_offset));
+            }
+        }
+        assert_eq!(tab.released_ticks(), 2);
+        assert_eq!(session.sk_reads(), 2);
+
+        // 2b. Verify F1.2b CourtWatcher defense retention: open a Dispute58 state on the shifted
+        //     BSGS receipt (row_offset = 2) and confirm `dispute58_defense_for_case` resolves
+        //     `slot.bsgs` and retains the exact `y_mod_q` defense!
+        {
+            use dreggference_wire::col_dispute::dispute58::{init_dispute_state, OpenDisputeParams};
+            let (rcpt, resp_s, y_r, row_off) = last_shifted_receipt.unwrap();
+            let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+            init_dispute_state(
+                &mut st,
+                &OpenDisputeParams {
+                    bump: 0,
+                    scale_mode: ScaleMode::ColMaxNorm7Int,
+                    scale_shift_s: 0,
+                    receipt_digest: rcpt.receipt.digest(sha256),
+                    worker: worker_pk,
+                    challenger: [0x99; 32],
+                    source_record: [0u8; 32],
+                    w_matrix_root: hex_decode_fixed::<32>(&stage_resp.w_mat_root_hex).unwrap(),
+                    h_matrix_root: hex_decode_fixed::<32>(&stage_resp.h0_mat_root_hex).unwrap(),
+                    query_root: rcpt.receipt.query_root,
+                    ksk_root: rcpt.receipt.ksk_root,
+                    y_root: y_r,
+                    b_star_root: rcpt.receipt.b_star_root,
+                    m_rows: rcpt.receipt.m_rows,
+                    dim_k,
+                    dim_n,
+                    case_a_len: stage_resp.case_a_len,
+                },
+                Some((1, 5, resp_s.b_star[dim_n as usize + 5])),
+                200,
+            )
+            .unwrap();
+            let (def, model_c) = srv
+                .dispute58_defense_for_case_state(&st)
+                .unwrap()
+                .expect("worker MUST retain BSGS defense for CourtWatcher automatic defense");
+            assert_eq!(def.m_rows, 3);
+            assert_eq!(def.y_tree.root(), y_r);
+            assert_eq!(
+                model_c.h_mat_root(),
+                hex_decode_fixed::<32>(&stage_resp.h0_mat_root_hex).unwrap()
+            );
+            assert_eq!(
+                dreggference_wire::col_dispute::dispute58::read_case_a_shift(&st).unwrap(),
+                Some(CaseASubringShift {
+                    ring_n: bsgs_cfg.n,
+                    d_feat: bsgs_cfg.d_feat,
+                    slice_offset: row_off,
+                })
+            );
+        }
+
+        // 3. Arm worker tamper on slice `[5..7)` -> constant-time 3-probe sketch rejects BEFORE
+        //    decryption (`sk_reads` stays 2, delta == 0!) and BEFORE PayWord tick release (`released_ticks` stays 2!).
+        srv.set_bsgs_cheat_cell(Some((1, 7)));
+        let x_bad: Vec<i8> = vec![1i8; 2 * dim_k as usize];
+        let (q_bad, pending_bad) = session.query_slice(&lp, &x_bad, 5, 2).unwrap();
+        let qauth_bad = WorkerQueryAuth::sign(
+            UNBILLED_TAB,
+            2,
+            q_bad.dispute58_query_root().unwrap(),
+            ksk_root,
+            100,
+            0,
+            &client_qauth_sk,
+        );
+        let qresp_bad = client
+            .query_bsgs_slice(&BsgsQueryRequest {
+                session_id: "bsgs-ep-1".to_string(),
+                matrix_idx: 0,
+                row_offset: 5,
+                active_rows: 2,
+                b_packed: q_bad.b_packed,
+                tab_hex: None,
+                seq: 2,
+                fee: 0,
+                min_slot: 100,
+                qauth_hex: Some(hex_encode(&qauth_bad.to_bytes())),
+            })
+            .unwrap();
+        let bsgs_resp_bad = BsgsSubringResponse {
+            row_offset: qresp_bad.row_offset,
+            active_rows: qresp_bad.active_rows,
+            n_cols: qresp_bad.n_cols,
+            b_star: qresp_bad.b_star,
+        };
+        let y_root_bad = hex_decode_fixed::<32>(&qresp_bad.y_root_hex).unwrap();
+        let reads_before = session.sk_reads();
+        let err = crate::verified_receipt::sketch_verify_bsgs(
+            &session,
+            pending_bad,
+            &lp,
+            &bsgs_resp_bad,
+            y_root_bad,
+            &mask,
+            &sketch,
+        )
+        .expect_err("tampered HTTP BSGS slice must fail pre-decrypt 3-probe sketch");
+        assert_eq!(err, dark_pouw::stream_reinspire::StreamReject::Direct);
+        assert_eq!(session.sk_reads(), reads_before, "sk_reads delta MUST be 0 on tamper");
+        assert!(sketch.is_retired(), "burned BSGS sketch must immediately retire");
+        tab.record_tamper_blocked();
+        assert_eq!(tab.released_ticks(), 2, "0 ticks released for tampered BSGS slice");
+        assert_eq!(tab.blocked_on_tamper(), 1);
+    }
+
+    #[test]
+    fn http_bsgs_lazy_multi_matrix_prestage_is_metered_and_paid_worker_rejects_unbilled() {
+        use dark_pouw::stream_reinspire::BsgsSubringSession;
+        use dark_pouw::xof::SeedSource;
+
+        // 1. Multi-matrix worker (2 matrices) meters lazy matrix-1 prestage into `bsgs_sessions.bytes` (`F1.2c`).
+        let cfg = WorkerServerConfig {
+            program_id: Address::new_unique(),
+            model_id: 78,
+            worker_keypair: Keypair::new(),
+            weights: tiny_worker_weights(),
+            extra_matrices: vec![tiny_worker_weights()],
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(256)),
+            cluster_genesis: [0u8; 32],
+            crs_epoch: 0,
+            fee_per_prompt: 0,
+            rpc_url: None,
+            ed448_signer: None,
+            defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+        };
+        let srv = WorkerHttpServer::start("127.0.0.1:0", cfg).unwrap();
+        let client = HttpWorkerClient::new(srv.base_url());
+        let bsgs_cfg = srv.bsgs_config();
+        let session = BsgsSubringSession::new(&bsgs_cfg, &STREAM_CRS, &SeedSource::OsEntropy).unwrap();
+        let stage = client
+            .stage_bsgs_session(&BsgsSessionStageRequest {
+                session_id: "bsgs-multi".to_string(),
+                matrix_idx: 0,
+                ksk_b64: BASE64.encode(session.ksk().to_bytes(&bsgs_cfg)),
+                tab_hex: None,
+                min_slot: None,
+                payer_sig_hex: None,
+            })
+            .unwrap();
+        let bytes_after_m0 = srv.bsgs_session_bytes();
+        let (lp0, _) = stage.to_layer_and_mask(&bsgs_cfg, &STREAM_CRS, 0).unwrap();
+        let ksk_root = session.ksk().dispute58_ksk_root().unwrap();
+        let qauth_sk = Ed448SigningKey::from_seed([0x51u8; 57]);
+        let x: Vec<i8> = vec![1i8; 128];
+        let (q1, _) = session.query_slice(&lp0, &x, 0, 1).unwrap();
+        let qauth1 = WorkerQueryAuth::sign(
+            UNBILLED_TAB,
+            1,
+            q1.dispute58_query_root().unwrap(),
+            ksk_root,
+            100,
+            0,
+            &qauth_sk,
+        );
+        let _ = client
+            .query_bsgs_slice(&BsgsQueryRequest {
+                session_id: "bsgs-multi".to_string(),
+                matrix_idx: 1,
+                row_offset: 0,
+                active_rows: 1,
+                b_packed: q1.b_packed,
+                tab_hex: None,
+                seq: 1,
+                fee: 0,
+                min_slot: 100,
+                qauth_hex: Some(hex_encode(&qauth1.to_bytes())),
+            })
+            .unwrap();
+        let bytes_after_m1 = srv.bsgs_session_bytes();
+        assert!(
+            bytes_after_m1 > bytes_after_m0,
+            "lazy matrix-1 BSGS prestage MUST charge SessionTable bytes ({bytes_after_m0} -> {bytes_after_m1})"
+        );
+        // Unit check that SessionTable::charge_extra_bytes rejects over-budget growth!
+        let mut table: SessionTable<u32> = SessionTable::new();
+        table.insert(UNBILLED_TAB, "s".into(), [1; 32], Arc::new(1), 1024).unwrap();
+        assert!(
+            table
+                .charge_extra_bytes(&UNBILLED_TAB, "s", MAX_SESSION_BYTES_PER_TAB)
+                .is_err(),
+            "SessionTable::charge_extra_bytes MUST enforce MAX_SESSION_BYTES_PER_TAB"
+        );
+
+        // 2. Paid worker (`fee_per_prompt > 0`) MUST refuse unbilled `/v1/stream/bsgs_query` with 402!
+        let paid_cfg = WorkerServerConfig {
+            program_id: Address::new_unique(),
+            model_id: 79,
+            worker_keypair: Keypair::new(),
+            weights: tiny_worker_weights(),
+            extra_matrices: Vec::new(),
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(256)),
+            cluster_genesis: [0u8; 32],
+            crs_epoch: 0,
+            fee_per_prompt: 100,
+            rpc_url: None,
+            ed448_signer: None,
+            defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+        };
+        let paid_srv = WorkerHttpServer::start("127.0.0.1:0", paid_cfg).unwrap();
+        let paid_client = HttpWorkerClient::new(paid_srv.base_url());
+        // Unbilled staging on a paid worker is refused by claimed_session_tab (`403`)!
+        let err_stage = paid_client
+            .stage_bsgs_session(&BsgsSessionStageRequest {
+                session_id: "unbilled".to_string(),
+                matrix_idx: 0,
+                ksk_b64: BASE64.encode(session.ksk().to_bytes(&bsgs_cfg)),
+                tab_hex: None,
+                min_slot: None,
+                payer_sig_hex: None,
+            })
+            .expect_err("paid worker MUST refuse unbilled BSGS session staging");
+        assert!(err_stage.to_string().contains("403"), "{err_stage}");
+    }
+
+    #[test]
+    fn http_chat_completions_prove_stapled_end_to_end_and_tamper_blocks_payword() {
+        let mut seed = 0xC4A7_57A9u64;
+        let model = Arc::new(crate::bonsai_engine::tests::synth_bonsai_model(false, &mut seed));
+        let cfg = WorkerServerConfig {
+            program_id: Address::new_unique(),
+            model_id: 88,
+            worker_keypair: Keypair::new(),
+            weights: tiny_worker_weights(),
+            extra_matrices: Vec::new(),
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(256)),
+            cluster_genesis: [0u8; 32],
+            crs_epoch: 0,
+            fee_per_prompt: 0,
+            rpc_url: None,
+            ed448_signer: None,
+            defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+        };
+        let srv = WorkerHttpServer::start("127.0.0.1:0", cfg).unwrap();
+        let attached_commit = srv
+            .attach_stapled_model("Ternary-Bonsai-2-2B", Arc::clone(&model))
+            .unwrap();
+        srv.set_vrf_master_seed([0x6Du8; 32]);
+        let client = HttpWorkerClient::new(srv.base_url());
+
+        // 1. Two consecutive `GET /v1/chat/vrf_commit` MUST return distinct single-use
+        //    `vrf_seq` and distinct `vrf_server_commit_hex` while reusing cached `model_commitment`.
+        let vrf_info = client.chat_vrf_commit().unwrap();
+        let vrf_info_2 = client.chat_vrf_commit().unwrap();
+        assert_eq!(vrf_info.model, "Ternary-Bonsai-2-2B");
+        assert_ne!(vrf_info.vrf_seq, vrf_info_2.vrf_seq);
+        assert_ne!(vrf_info.vrf_server_commit_hex, vrf_info_2.vrf_server_commit_hex);
+        let expected_model_commit = hex_decode_fixed::<32>(&vrf_info.model_commitment_hex).unwrap();
+        assert_eq!(expected_model_commit, attached_commit);
+        let expected_server_commit = bonsai_model::four_russians_sumcheck::VrfServerCommitment(
+            hex_decode_fixed::<32>(&vrf_info.vrf_server_commit_hex).unwrap(),
+        );
+
+        // 1b. Negative (`F1.1c`): omitting `client_nonce_hex` on `prove_mode: "stapled"` -> 400!
+        let missing_nonce_req = ChatCompletionsRequest {
+            model: "Ternary-Bonsai-2-2B".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "Missing client nonce must fail".to_string(),
+            }],
+            max_tokens: Some(1),
+            temperature_q16: Some(65_536),
+            prove_mode: Some("stapled".to_string()),
+            vrf_seq: Some(vrf_info.vrf_seq),
+            client_nonce_hex: None,
+            step_index: Some(0),
+            include_ziv_bf16_cert: Some(false),
+            include_scale_tables: None,
+        };
+        let err_missing = client
+            .chat_completions(&missing_nonce_req)
+            .expect_err("omitting client_nonce_hex under prove_mode=stapled MUST be rejected");
+        assert!(err_missing.to_string().contains("400"), "{err_missing}");
+
+        // 2. Client requests `POST /v1/chat/completions` with `prove_mode: "stapled"` + Ziv bf16 cert.
+        let client_nonce = [0x91u8; 32];
+        let req = ChatCompletionsRequest {
+            model: "Ternary-Bonsai-2-2B".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "Verify this ternary inference step!".to_string(),
+            }],
+            max_tokens: Some(1),
+            temperature_q16: Some(65_536),
+            prove_mode: Some("stapled".to_string()),
+            vrf_seq: Some(vrf_info.vrf_seq),
+            client_nonce_hex: Some(hex_encode(&client_nonce)),
+            step_index: Some(0),
+            include_ziv_bf16_cert: Some(true),
+            include_scale_tables: None,
+        };
+        // The client replays with its own commitment of the model, never the advertised one.
+        let committed = crate::bonsai_engine::StapledReplayModel::commit(&model).unwrap();
+        assert_eq!(committed.model_commitment(), expected_model_commit);
+        let run_cfg = crate::bonsai_engine::BonsaiRunConfig::default();
+        let fresh_replay = |r: &ChatCompletionsRequest| {
+            let tokens = model.tokenize_text(&format_chat_messages_for_tokenizer(&r.messages));
+            crate::bonsai_engine::StapledReplayVerifier::new(
+                &committed,
+                &run_cfg,
+                &tokens,
+                chat_messages_prompt_digest(&r.messages),
+            )
+            .unwrap()
+        };
+        let mut tab = crate::bonsai_engine::TabTickSession::ephemeral_os_seeded(16, 25).unwrap();
+        let mut replay = fresh_replay(&req);
+        let (resp, verdicts) = client
+            .chat_completions_verified_and_pay(
+                &req,
+                &mut replay,
+                client_nonce,
+                expected_server_commit,
+                &mut tab,
+            )
+            .unwrap();
+        assert_eq!(resp.prove_mode, "stapled");
+        assert_eq!(verdicts.len(), 1);
+        assert!(verdicts[0].proves_whole_pass());
+        assert_eq!(resp.selected_token, verdicts[0].selected_token());
+        let bundle = crate::verifiable_math::StapledInferenceBundle::from_bytes(
+            &BASE64.decode(resp.stapled_bundle_b64.as_deref().unwrap()).unwrap(),
+        )
+        .unwrap();
+        // Includes `lm_head`, so the final logits and VRF probabilities are proved; the scale
+        // tables stayed with the worker.
+        assert_eq!(bundle.projections.len(), model.worker_weights(false, true).len());
+        assert!(bundle.projections.iter().all(|r| !r.proof.ships_scale_table()));
+        assert!(resp.ziv_bf16_cert.is_some());
+        assert_eq!(tab.released_ticks(), 1);
+        assert_eq!(tab.blocked_on_tamper(), 0);
+
+        // 2b. Negative (`F1.1c`): replaying the consumed `vrf_seq` MUST return 409 Conflict!
+        let err_replay = client
+            .chat_completions(&req)
+            .expect_err("replaying consumed single-use vrf_seq MUST be rejected with 409");
+        assert!(err_replay.to_string().contains("409"), "{err_replay}");
+
+        // 3. Server attempts to silently reroll its VRF server nonce for `vrf_info_2` AFTER
+        //    committing -> client refuses verification and releases 0 PayWord ticks!
+        let expected_server_commit_2 = bonsai_model::four_russians_sumcheck::VrfServerCommitment(
+            hex_decode_fixed::<32>(&vrf_info_2.vrf_server_commit_hex).unwrap(),
+        );
+        srv.tamper_issued_vrf_nonce(vrf_info_2.vrf_seq, [0xEEu8; 32]);
+        let mut req2 = req.clone();
+        req2.vrf_seq = Some(vrf_info_2.vrf_seq);
+        let mut replay2 = fresh_replay(&req2);
+        let err = client
+            .chat_completions_verified_and_pay(
+                &req2,
+                &mut replay2,
+                client_nonce,
+                expected_server_commit_2, // Client holds the ORIGINAL pre-committed server_commit!
+                &mut tab,
+            )
+            .expect_err("rerolled server VRF nonce MUST be refused before PayWord tick release");
+        assert!(err.to_string().contains("stapled proof rejected"), "{err}");
+        assert_eq!(tab.released_ticks(), 1, "0 PayWord ticks released on VRF reroll");
+        assert_eq!(tab.blocked_on_tamper(), 1);
+
+        // 4. Negative (`F1.1e`): a tampered response claiming a different `selected_token` than
+        //    its valid `DRGSTPL1` bundle MUST fail BEFORE releasing a PayWord tick (0 ticks burned!).
+        let mut bad_resp = resp.clone();
+        bad_resp.selected_token ^= 1;
+        let mut replay4 = fresh_replay(&req);
+        let err_mismatch = HttpWorkerClient::verify_chat_response_and_pay(
+            &req,
+            bad_resp,
+            &mut replay4,
+            client_nonce,
+            expected_server_commit,
+            &mut tab,
+        )
+        .expect_err("selected_token mismatch MUST fail BEFORE burning a PayWord tick");
+        assert!(err_mismatch.to_string().contains("selected_token disagrees"), "{err_mismatch}");
+        assert_eq!(tab.released_ticks(), 1, "0 PayWord ticks burned on selected_token mismatch");
+        assert_eq!(tab.blocked_on_tamper(), 2);
+
+        // 4b. The same valid response replayed against a different conversation is refused.
+        let mut other_req = req.clone();
+        other_req.messages[0].content.push('?');
+        let mut replay_other = fresh_replay(&other_req);
+        assert!(HttpWorkerClient::verify_chat_response_and_pay(
+            &req,
+            resp.clone(),
+            &mut replay_other,
+            client_nonce,
+            expected_server_commit,
+            &mut tab,
+        )
+        .is_err());
+        assert_eq!(tab.released_ticks(), 1);
+        assert_eq!(tab.blocked_on_tamper(), 3);
+
+        // 5. Multi-token (`max_tokens = 2`) proves & replays EVERY generated step!
+        let vrf_info_3 = client.chat_vrf_commit().unwrap();
+        let expected_server_commit_3 = bonsai_model::four_russians_sumcheck::VrfServerCommitment(
+            hex_decode_fixed::<32>(&vrf_info_3.vrf_server_commit_hex).unwrap(),
+        );
+        let mut req3 = req.clone();
+        req3.vrf_seq = Some(vrf_info_3.vrf_seq);
+        req3.max_tokens = Some(2);
+        let mut replay3 = fresh_replay(&req3);
+        let (resp3, verdicts3) = client
+            .chat_completions_verified_and_pay(
+                &req3,
+                &mut replay3,
+                client_nonce,
+                expected_server_commit_3,
+                &mut tab,
+            )
+            .unwrap();
+        assert_eq!(verdicts3.len(), 2);
+        assert!(verdicts3.iter().all(|v| v.proves_whole_pass()));
+        assert_eq!(resp3.step_bundles_b64.len(), 2);
+        assert_eq!(tab.released_ticks(), 2);
+    }
+
+    #[test]
+    fn http_chat_completions_algebraic3_prove_stapled_end_to_end_and_tamper_blocks_shielded_payword() {
+        use std::time::Instant;
+        use dark_pouw::xof::SeedSource;
+
+        // 1. Export a real `Algebraic3` GGUF v3 (`ChunkedPowerRetentionP2` + `BpMaxP4` +
+        //    `BilinearGlu` + `TaperNorm`) and reload it through `BonsaiGgufModel::load`.
+        let dir = tempfile::tempdir().unwrap();
+        let gguf_path = dir.path().join("bonsai_algebraic3_http.gguf");
+        let mut seed = 0xA16E_4779u64;
+        let synth = crate::bonsai_engine::tests::synth_algebraic3_model(false, &mut seed);
+        let _ref_alg = crate::bonsai_engine::tests::export_model_as_algebraic_gguf(&synth, &gguf_path);
+        let model = Arc::new(crate::bonsai_engine::BonsaiGgufModel::load(&gguf_path, false).unwrap());
+        assert!(model.is_algebraic());
+        assert!(model.uses_power_retention());
+
+        let cfg = WorkerServerConfig {
+            program_id: Address::new_unique(),
+            model_id: 89,
+            worker_keypair: Keypair::new(),
+            weights: tiny_worker_weights(),
+            extra_matrices: Vec::new(),
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(256)),
+            cluster_genesis: [0u8; 32],
+            crs_epoch: 0,
+            fee_per_prompt: 0,
+            rpc_url: None,
+            ed448_signer: None,
+            defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+        };
+        let srv = WorkerHttpServer::start("127.0.0.1:0", cfg).unwrap();
+        let attached_commit = srv
+            .attach_stapled_model("Bonsai-2B-Algebraic3", Arc::clone(&model))
+            .unwrap();
+        let client = HttpWorkerClient::new(srv.base_url());
+
+        let committed = crate::bonsai_engine::StapledReplayModel::commit(&model).unwrap();
+        assert_eq!(committed.model_commitment(), attached_commit);
+        let run_cfg = crate::bonsai_engine::BonsaiRunConfig::default();
+        fn fresh_replay<'a>(
+            model: &crate::bonsai_engine::BonsaiGgufModel,
+            m: &'a crate::bonsai_engine::StapledReplayModel<'a>,
+            run_cfg: &crate::bonsai_engine::BonsaiRunConfig,
+            r: &ChatCompletionsRequest,
+        ) -> crate::bonsai_engine::StapledReplayVerifier<'a> {
+            let tokens = model.tokenize_text(&format_chat_messages_for_tokenizer(&r.messages));
+            crate::bonsai_engine::StapledReplayVerifier::new(
+                m,
+                run_cfg,
+                &tokens,
+                chat_messages_prompt_digest(&r.messages),
+            )
+            .unwrap()
+        }
+
+        // 2. Live HTTP `/v1/chat/completions` (`--prove=stapled`, `max_tokens=2`, scale tables
+        //    elided by default) metered with OS-seeded `DRGPOOL5` `ShieldedPayWord`!
+        let vrf_info = client.chat_vrf_commit().unwrap();
+        assert_eq!(vrf_info.model, "Bonsai-2B-Algebraic3");
+        let expected_server_commit = bonsai_model::four_russians_sumcheck::VrfServerCommitment(
+            hex_decode_fixed::<32>(&vrf_info.vrf_server_commit_hex).unwrap(),
+        );
+        let client_nonce = SeedSource::OsEntropy.draw(b"http-alg3-stapled/client-nonce");
+        let req = ChatCompletionsRequest {
+            model: "Bonsai-2B-Algebraic3".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "Run Algebraic3 PowerRetention+BpMaxP4+BilinearGlu stapled!".to_string(),
+            }],
+            max_tokens: Some(2),
+            temperature_q16: Some(65_536),
+            prove_mode: Some("stapled".to_string()),
+            vrf_seq: Some(vrf_info.vrf_seq),
+            client_nonce_hex: Some(hex_encode(&client_nonce)),
+            step_index: Some(0),
+            include_ziv_bf16_cert: Some(false),
+            include_scale_tables: None,
+        };
+
+        let mut shielded_tab =
+            crate::bonsai_engine::TabTickSession::ephemeral_shielded_pool5_os_seeded(16, 50, 10_000)
+                .unwrap();
+        assert!(shielded_tab.is_shielded_pool5());
+
+        let t_http = Instant::now();
+        let raw_resp = client.chat_completions(&req).unwrap();
+        let http_prove_ms = t_http.elapsed().as_secs_f64() * 1e3;
+
+        let t_verify = Instant::now();
+        let mut replay = fresh_replay(&model, &committed, &run_cfg, &req);
+        let (resp, verdicts) = HttpWorkerClient::verify_chat_response_and_pay(
+            &req,
+            raw_resp,
+            &mut replay,
+            client_nonce,
+            expected_server_commit,
+            &mut shielded_tab,
+        )
+        .unwrap();
+        let verify_replay_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+
+        assert_eq!(resp.prove_mode, "stapled");
+        assert_eq!(verdicts.len(), 2);
+        assert!(verdicts.iter().all(|v| v.proves_whole_pass()));
+        assert_eq!(resp.step_bundles_b64.len(), 2);
+        let b0_wire = BASE64.decode(resp.stapled_bundle_b64.as_deref().unwrap()).unwrap();
+        let b0 = crate::verifiable_math::StapledInferenceBundle::from_bytes(&b0_wire).unwrap();
+        assert_eq!(b0.projections.len(), model.worker_weights(false, true).len());
+        assert!(b0.projections.iter().all(|r| !r.proof.ships_scale_table()));
+        assert_eq!(shielded_tab.released_ticks(), 1);
+        assert_eq!(shielded_tab.verified_ticks(), 1);
+        assert_eq!(shielded_tab.accrued_payout().unwrap(), 50);
+        assert_eq!(shielded_tab.blocked_on_tamper(), 0);
+        eprintln!(
+            "HTTP Algebraic3 --prove=stapled (2 steps, {} projs/step, elided scales): http_prove={http_prove_ms:.1}ms replay_verify={verify_replay_ms:.1}ms step0_bundle={}B",
+            b0.projections.len(),
+            b0_wire.len()
+        );
+
+        // 3. Negative: cross-regime replay against stock Bonsai (identical `PTQ1_0` weights &
+        //    `model_commitment`) MUST fail and release 0 `ShieldedPayWord` ticks!
+        let mut stock_twin = (*model).clone();
+        stock_twin.algebraic = bonsai_model::AlgebraicProfile::stock(&stock_twin.config);
+        for lw in &mut stock_twin.layers {
+            lw.attn_norm_mode = bonsai_model::NormMode::RmsNorm;
+            lw.post_norm_mode = bonsai_model::NormMode::RmsNorm;
+            lw.ffn_mode = bonsai_model::FfnMode::SwiGlu;
+            lw.mixer_mode = match lw.mixer {
+                crate::bonsai_engine::BonsaiMixerWeights::Gdn(_) => bonsai_model::MixerMode::Gdn,
+                crate::bonsai_engine::BonsaiMixerWeights::FullAttn(_) => bonsai_model::MixerMode::SoftmaxGqa,
+            };
+        }
+        let stock_committed = crate::bonsai_engine::StapledReplayModel::commit(&stock_twin).unwrap();
+        assert_eq!(stock_committed.model_commitment(), committed.model_commitment());
+        let mut stock_replay = fresh_replay(&model, &stock_committed, &run_cfg, &req);
+        let cross_err = HttpWorkerClient::verify_chat_response_and_pay(
+            &req,
+            resp.clone(),
+            &mut stock_replay,
+            client_nonce,
+            expected_server_commit,
+            &mut shielded_tab,
+        )
+        .expect_err("stock verifier MUST reject Algebraic3 stapled HTTP response");
+        assert!(cross_err.to_string().contains("stapled proof rejected"), "{cross_err}");
+        assert_eq!(shielded_tab.released_ticks(), 1, "0 ShieldedPayWord ticks burned on cross-regime mismatch");
+        assert_eq!(shielded_tab.blocked_on_tamper(), 1);
+
+        // 4. Negative: worker rerolls pre-committed VRF nonce -> client blocks BEFORE releasing tick!
+        let vrf_info_2 = client.chat_vrf_commit().unwrap();
+        let expected_server_commit_2 = bonsai_model::four_russians_sumcheck::VrfServerCommitment(
+            hex_decode_fixed::<32>(&vrf_info_2.vrf_server_commit_hex).unwrap(),
+        );
+        srv.tamper_issued_vrf_nonce(vrf_info_2.vrf_seq, [0xD3u8; 32]);
+        let mut req2 = req.clone();
+        req2.vrf_seq = Some(vrf_info_2.vrf_seq);
+        req2.max_tokens = Some(1);
+        let mut replay2 = fresh_replay(&model, &committed, &run_cfg, &req2);
+        let err_reroll = client
+            .chat_completions_verified_and_pay(
+                &req2,
+                &mut replay2,
+                client_nonce,
+                expected_server_commit_2,
+                &mut shielded_tab,
+            )
+            .expect_err("rerolled VRF nonce on Algebraic3 MUST fail before releasing ShieldedPayWord tick");
+        assert!(err_reroll.to_string().contains("stapled proof rejected"), "{err_reroll}");
+        assert_eq!(shielded_tab.released_ticks(), 1);
+        assert_eq!(shielded_tab.blocked_on_tamper(), 2);
+    }
+
+    #[test]
+    fn http_bsgs_everyday80_8x4_epoch_pir_case_a_defense_and_shielded_payword() {
+        use std::time::Instant;
+        use dark_pouw::stream_reinspire::{
+            BsgsSubringConfig, BsgsSubringResponse, BsgsSubringServerLayer, BsgsSubringSession,
+            BSGS_SKETCH_TAU,
+        };
+        use dark_pouw::xof::SeedSource;
+
+        let dim_k = 128u32;
+        let dim_n = 128u32;
+        // Non-toy production `Everyday80` (`n = 2048, d_feat = 32, 8x4 BSGS, T = 64` time-slots)!
+        let cfg = WorkerServerConfig {
+            program_id: Address::new_unique(),
+            model_id: 91,
+            worker_keypair: Keypair::new(),
+            weights: tiny_worker_weights(),
+            extra_matrices: Vec::new(),
+            security: SecurityTier::Everyday80,
+            stream_params_override: None,
+            cluster_genesis: [0u8; 32],
+            crs_epoch: 0,
+            fee_per_prompt: 0,
+            rpc_url: None,
+            ed448_signer: None,
+            defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+        };
+        let srv = WorkerHttpServer::start("127.0.0.1:0", cfg).unwrap();
+        let client = HttpWorkerClient::new(srv.base_url());
+        let bsgs_cfg = srv.bsgs_config();
+        assert_eq!(bsgs_cfg, BsgsSubringConfig::everyday80());
+        assert_eq!((bsgs_cfg.n, bsgs_cfg.d_feat, bsgs_cfg.b1, bsgs_cfg.b2, bsgs_cfg.t_slots()), (2048, 32, 8, 4, 64));
+
+        let local_w = tiny_worker_weights();
+        let iw = local_w.to_int_weight("bsgs-ev80-http").unwrap();
+        let (local_srv, local_mask, sketch) = BsgsSubringServerLayer::setup_and_build_sketch(
+            &bsgs_cfg,
+            &STREAM_CRS,
+            0,
+            &iw,
+            &SeedSource::OsEntropy,
+        )
+        .unwrap();
+        assert_eq!(sketch.probes(), BSGS_SKETCH_TAU);
+
+        // 1. Stage ONE real `Everyday80` 8x4 BSGS epoch (`T = 64` slots).
+        let session = BsgsSubringSession::new(&bsgs_cfg, &STREAM_CRS, &SeedSource::OsEntropy).unwrap();
+        let ksk_bytes = session.ksk().to_bytes(&bsgs_cfg);
+        let t_stage = Instant::now();
+        let stage_resp = client
+            .stage_bsgs_session(&BsgsSessionStageRequest {
+                session_id: "bsgs-ev80-ep-1".to_string(),
+                matrix_idx: 0,
+                ksk_b64: BASE64.encode(&ksk_bytes),
+                tab_hex: None,
+                min_slot: None,
+                payer_sig_hex: None,
+            })
+            .unwrap();
+        let stage_ms = t_stage.elapsed().as_secs_f64() * 1e3;
+        let (lp, mask) = stage_resp.to_layer_and_mask(&bsgs_cfg, &STREAM_CRS, 0).unwrap();
+        assert_eq!(lp, local_srv.public);
+        assert_eq!(mask, local_mask);
+        assert_eq!(stage_resp.t_slots, 64);
+
+        // 2. Run two disjoint multi-row slices (`[0..4)` and `[4..10)`) gated by `ShieldedPayWord`!
+        let mut shielded_tab =
+            crate::bonsai_engine::TabTickSession::ephemeral_shielded_pool5_os_seeded(64, 75, 20_000)
+                .unwrap();
+        let client_sk = ed25519_dalek::SigningKey::from_bytes(
+            &SeedSource::OsEntropy.draw(b"http-bsgs-ev80/client-ed25519"),
+        );
+        let mut ed448_seed = [0u8; 57];
+        let s_hi = SeedSource::OsEntropy.draw(b"http-bsgs-ev80/qauth-hi");
+        let s_lo = SeedSource::OsEntropy.draw(b"http-bsgs-ev80/qauth-lo");
+        ed448_seed[..32].copy_from_slice(&s_hi);
+        ed448_seed[32..].copy_from_slice(&s_lo[..25]);
+        let client_qauth_sk = Ed448SigningKey::from_seed(ed448_seed);
+        let worker_pk = srv.worker_ed25519_pubkey();
+        let worker_pq_pin = srv.worker_public_keys().mldsa44_pk_hash();
+        let ksk_root = session.ksk().dispute58_ksk_root().unwrap();
+
+        let mut slice_timings_ms = Vec::new();
+        let mut shifted_receipt = None;
+        for (seq, (row_offset, active_rows)) in [(0usize, 4usize), (4usize, 6usize)].into_iter().enumerate() {
+            let x: Vec<i8> = (0..active_rows * dim_k as usize)
+                .map(|i| (((i * 13 + seq * 7) % 5) as i8) - 2)
+                .collect();
+            let (q, pending) = session.query_slice(&lp, &x, row_offset, active_rows).unwrap();
+            let q_root = q.dispute58_query_root().unwrap();
+            let auth = crate::stream_dispute::SignedStreamQueryAuth::sign_roots(
+                UNBILLED_TAB,
+                seq as u64,
+                q_root,
+                ksk_root,
+                200,
+                0,
+                &client_sk,
+            );
+            let qauth = WorkerQueryAuth::sign(
+                UNBILLED_TAB,
+                seq as u64,
+                q_root,
+                ksk_root,
+                200,
+                0,
+                &client_qauth_sk,
+            );
+            let t_q = Instant::now();
+            let qresp = client
+                .query_bsgs_slice(&BsgsQueryRequest {
+                    session_id: "bsgs-ev80-ep-1".to_string(),
+                    matrix_idx: 0,
+                    row_offset,
+                    active_rows,
+                    b_packed: q.b_packed,
+                    tab_hex: None,
+                    seq: seq as u64,
+                    fee: 0,
+                    min_slot: 200,
+                    qauth_hex: Some(hex_encode(&qauth.to_bytes())),
+                })
+                .unwrap();
+            slice_timings_ms.push(t_q.elapsed().as_secs_f64() * 1e3);
+
+            let signed_rcpt =
+                SignedStreamReceipt::from_bytes(&BASE64.decode(&qresp.signed_receipt_b64).unwrap())
+                    .unwrap();
+            let expected_packed_m_rows = encode_packed_m_rows(
+                active_rows as u32,
+                Some(CaseASubringShift {
+                    ring_n: bsgs_cfg.n,
+                    d_feat: bsgs_cfg.d_feat,
+                    slice_offset: row_offset,
+                }),
+            )
+            .unwrap();
+            assert_eq!(signed_rcpt.receipt.m_rows, expected_packed_m_rows);
+            let bsgs_resp = BsgsSubringResponse {
+                row_offset: qresp.row_offset,
+                active_rows: qresp.active_rows,
+                n_cols: qresp.n_cols,
+                b_star: qresp.b_star,
+            };
+            let y_root = hex_decode_fixed::<32>(&qresp.y_root_hex).unwrap();
+            let env = crate::verified_receipt::BsgsVerifiableResponse {
+                response: &bsgs_resp,
+                y_root,
+            };
+            let expected = crate::verified_receipt::ReceiptExpectation {
+                expected_worker_pk: worker_pk,
+                expected_model_id: 91,
+                expected_matrix_idx: 0,
+                expected_m_rows: expected_packed_m_rows,
+                non_zero_mldsa44_pin: worker_pq_pin,
+                max_slot_skew: 16,
+            };
+            let vr = crate::verified_receipt::VerifiedReceipt::verify(
+                &signed_rcpt,
+                expected,
+                &auth,
+                &env,
+                &crate::slot_clock::SlotClock::manual(200),
+            )
+            .unwrap();
+            let (clear, sk_pass) = crate::verified_receipt::sketch_verify_bsgs(
+                &session,
+                pending,
+                &lp,
+                &bsgs_resp,
+                y_root,
+                &mask,
+                &sketch,
+            )
+            .unwrap();
+            for r in 0..active_rows {
+                for j in 0..dim_n as usize {
+                    let mut want = 0i64;
+                    for i in 0..dim_k as usize {
+                        want += i64::from(x[r * dim_k as usize + i]) * i64::from(iw.w[i * dim_n as usize + j]);
+                    }
+                    assert_eq!(clear[r * dim_n as usize + j], want);
+                }
+            }
+            shielded_tab.release_verified_tick(vr, sk_pass).unwrap();
+            if row_offset > 0 {
+                shifted_receipt = Some((signed_rcpt, bsgs_resp, y_root, row_offset));
+            }
+        }
+        assert_eq!(shielded_tab.released_ticks(), 2);
+        assert_eq!(shielded_tab.accrued_payout().unwrap(), 150);
+        assert_eq!(session.sk_reads(), 2);
+        eprintln!(
+            "HTTP Everyday80 8x4 BsgsSubringEngine (n=2048, d_feat=32, T=64, 128x128): ksk={}B stage={stage_ms:.1}ms slice[0..4]={:.1}ms slice[4..10]={:.1}ms speedup={:.1}x",
+            ksk_bytes.len(),
+            slice_timings_ms[0],
+            slice_timings_ms[1],
+            stage_resp.digit_ntt_speedup_vs_s4_r8
+        );
+
+        // 3. Verify `CaseASubringShift` defense retention for shifted slice `[4..10)`.
+        {
+            use dreggference_wire::col_dispute::dispute58::{init_dispute_state, OpenDisputeParams};
+            let (rcpt, resp_s, y_r, row_off) = shifted_receipt.unwrap();
+            let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+            init_dispute_state(
+                &mut st,
+                &OpenDisputeParams {
+                    bump: 0,
+                    scale_mode: ScaleMode::ColMaxNorm7Int,
+                    scale_shift_s: 0,
+                    receipt_digest: rcpt.receipt.digest(sha256),
+                    worker: worker_pk,
+                    challenger: [0xA7; 32],
+                    source_record: [0u8; 32],
+                    w_matrix_root: hex_decode_fixed::<32>(&stage_resp.w_mat_root_hex).unwrap(),
+                    h_matrix_root: hex_decode_fixed::<32>(&stage_resp.h0_mat_root_hex).unwrap(),
+                    query_root: rcpt.receipt.query_root,
+                    ksk_root: rcpt.receipt.ksk_root,
+                    y_root: y_r,
+                    b_star_root: rcpt.receipt.b_star_root,
+                    m_rows: rcpt.receipt.m_rows,
+                    dim_k,
+                    dim_n,
+                    case_a_len: stage_resp.case_a_len,
+                },
+                Some((2, 9, resp_s.b_star[2 * dim_n as usize + 9])),
+                250,
+            )
+            .unwrap();
+            let (def, model_c) = srv
+                .dispute58_defense_for_case_state(&st)
+                .unwrap()
+                .expect("Everyday80 BSGS worker MUST retain CaseASubringShift defense");
+            assert_eq!(def.m_rows, 6);
+            assert_eq!(def.y_tree.root(), y_r);
+            assert_eq!(
+                model_c.h_mat_root(),
+                hex_decode_fixed::<32>(&stage_resp.h0_mat_root_hex).unwrap()
+            );
+            assert_eq!(
+                dreggference_wire::col_dispute::dispute58::read_case_a_shift(&st).unwrap(),
+                Some(CaseASubringShift {
+                    ring_n: 2048,
+                    d_feat: 32,
+                    slice_offset: row_off,
+                })
+            );
+        }
+
+        // 4. Arm worker tamper on slice `[10..12)` -> pre-decrypt 3-probe sketch rejects with
+        //    `sk_reads` delta == 0 and 0 `ShieldedPayWord` ticks released!
+        srv.set_bsgs_cheat_cell(Some((1, 7)));
+        let x_bad = vec![1i8; 2 * dim_k as usize];
+        let (q_bad, pending_bad) = session.query_slice(&lp, &x_bad, 10, 2).unwrap();
+        let qauth_bad = WorkerQueryAuth::sign(
+            UNBILLED_TAB,
+            2,
+            q_bad.dispute58_query_root().unwrap(),
+            ksk_root,
+            200,
+            0,
+            &client_qauth_sk,
+        );
+        let qresp_bad = client
+            .query_bsgs_slice(&BsgsQueryRequest {
+                session_id: "bsgs-ev80-ep-1".to_string(),
+                matrix_idx: 0,
+                row_offset: 10,
+                active_rows: 2,
+                b_packed: q_bad.b_packed,
+                tab_hex: None,
+                seq: 2,
+                fee: 0,
+                min_slot: 200,
+                qauth_hex: Some(hex_encode(&qauth_bad.to_bytes())),
+            })
+            .unwrap();
+        let bsgs_resp_bad = BsgsSubringResponse {
+            row_offset: qresp_bad.row_offset,
+            active_rows: qresp_bad.active_rows,
+            n_cols: qresp_bad.n_cols,
+            b_star: qresp_bad.b_star,
+        };
+        let y_root_bad = hex_decode_fixed::<32>(&qresp_bad.y_root_hex).unwrap();
+        let reads_before = session.sk_reads();
+        let err = crate::verified_receipt::sketch_verify_bsgs(
+            &session,
+            pending_bad,
+            &lp,
+            &bsgs_resp_bad,
+            y_root_bad,
+            &mask,
+            &sketch,
+        )
+        .expect_err("tampered Everyday80 HTTP BSGS slice must fail pre-decrypt 3-probe sketch");
+        assert_eq!(err, dark_pouw::stream_reinspire::StreamReject::Direct);
+        assert_eq!(session.sk_reads(), reads_before, "sk_reads delta MUST be 0 on tamper");
+        assert!(sketch.is_retired());
+        shielded_tab.record_tamper_blocked();
+        assert_eq!(shielded_tab.released_ticks(), 2);
+        assert_eq!(shielded_tab.blocked_on_tamper(), 1);
     }
 }

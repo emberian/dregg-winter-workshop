@@ -520,7 +520,21 @@ impl<E: ShareFountainExecutor> ProjectionBackend<ZmExt2> for ShareFountainBacken
 
 /// Cleartext projection backend trait (`f32` activations -> `f32` outputs) for reference & client engines.
 pub trait ClearProjectionBackend {
+    /// Evaluate `y = x W^T` on input rows `x` (`t x desc.in_dim`). For [`crate::model::PackedTernary`] /
+    /// [`crate::model::TernaryProj`], `x` is already Hadamard-rotated; for [`crate::algebraic::AlgebraicPtq1Proj`],
+    /// the projection rotates internally.
     fn project_clear(&mut self, desc: ProjDescriptor, proj: &dyn crate::model::DynProj, x: &[f32], t: usize) -> Vec<f32>;
+
+    /// Apply signed block Walsh-Hadamard rotation (`desc.hadamard_block`, `proj.signs_dyn()`) to
+    /// unrotated input rows `x` (`t x desc.in_dim`), then delegate to [`Self::project_clear`].
+    fn project_clear_rotated(&mut self, desc: ProjDescriptor, proj: &dyn crate::model::DynProj, x: &[f32], t: usize) -> Vec<f32> {
+        let k = proj.cols_dyn();
+        let mut xr = x.to_vec();
+        for r in 0..t {
+            crate::hadamard::signed_fwht_f32(&mut xr[r * k..(r + 1) * k], proj.signs_dyn(), desc.hadamard_block);
+        }
+        self.project_clear(desc, proj, &xr, t)
+    }
 }
 
 /// Default cleartext local matmul backend (calls the weight's own Hadamard + ternary matvec).

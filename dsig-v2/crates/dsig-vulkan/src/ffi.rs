@@ -101,8 +101,8 @@ const VK_ACCESS_HOST_READ_BIT: u32 = 8192;
 
 const FEATURE_SHADER_INT64_INDEX: usize = 40;
 const MAX_SETS: u32 = 1024;
-const MAX_BINDINGS: usize = 5;
-pub(crate) const PUSH_BYTES: usize = 16;
+const MAX_BINDINGS: usize = 6;
+pub(crate) const PUSH_BYTES: usize = 32;
 
 type VkInstance = *mut c_void;
 type VkPhysicalDevice = *mut c_void;
@@ -754,7 +754,7 @@ impl RawBuffer {
     }
 }
 
-const MAX_POOL_BYTES: u64 = 2 << 30;
+const MAX_POOL_BYTES: u64 = 3 << 30;
 
 struct BufferPool {
     free: Vec<RawBuffer>,
@@ -766,6 +766,24 @@ struct Staging {
     memory: VkDeviceMemory,
     size: u64,
     mapped: *mut u8,
+    /// Bytes `[0, dirty)` of the mapping may still hold a job's uploads or downloads.
+    dirty: u64,
+}
+
+impl Staging {
+    /// Zero the bytes a job left in the host-visible mapping (uploaded witness words, downloaded
+    /// results), so they do not outlive the job that needed them.
+    ///
+    /// # Safety
+    /// No submission may be using the staging buffer, and no slice into it may be live.
+    unsafe fn wipe(&mut self) {
+        if self.dirty > 0 && !self.mapped.is_null() {
+            // SAFETY: `mapped` covers `size >= dirty` bytes of host-coherent memory owned by us.
+            unsafe { core::ptr::write_bytes(self.mapped, 0, self.dirty.min(self.size) as usize) };
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        self.dirty = 0;
+    }
 }
 
 pub(crate) struct Engine {
@@ -795,6 +813,7 @@ pub(crate) struct Engine {
 pub(crate) enum Op<'a> {
     Upload { dst: &'a RawBuffer, offset: u64, data: &'a [u8] },
     Fill { dst: &'a RawBuffer, offset: u64, size: u64, value: u32 },
+    Copy { src: &'a RawBuffer, src_offset: u64, dst: &'a RawBuffer, dst_offset: u64, size: u64 },
     Dispatch { kernel: usize, buffers: Vec<&'a RawBuffer>, push: [u8; PUSH_BYTES], groups: u32 },
     Download { src: &'a RawBuffer, offset: u64, len: u64 },
     DownloadGather { src: &'a RawBuffer, offsets: &'a [u64], elem_len: u64 },
@@ -1270,7 +1289,7 @@ impl Engine {
             fence: 0,
             query_pool: 0,
             pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0 }),
-            staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut() }),
+            staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 }),
             owns_instance: false,
             info,
         };
@@ -1493,20 +1512,82 @@ impl Engine {
         Ok(raw)
     }
 
+    /// Return `b` to the pool. Buffers that leave the pool (too large to keep, or evicted to
+    /// stay under [`MAX_POOL_BYTES`]) are zeroed on the device before their memory goes back to
+    /// the driver, so a later allocation, possibly another process's, cannot read their contents.
     pub(crate) fn release_buffer(&self, b: RawBuffer) {
         let mut pool = self.pool.borrow_mut();
         if b.size > MAX_POOL_BYTES {
             drop(pool);
-            self.destroy_buffer(&b);
+            self.wipe_and_destroy(&[b]);
             return;
         }
+        let mut evicted = Vec::new();
         while pool.free_bytes + b.size > MAX_POOL_BYTES && !pool.free.is_empty() {
             let old = pool.free.remove(0);
             pool.free_bytes -= old.size;
-            self.destroy_buffer(&old);
+            evicted.push(old);
         }
         pool.free_bytes += b.size;
         pool.free.push(b);
+        drop(pool);
+        if !evicted.is_empty() {
+            self.wipe_and_destroy(&evicted);
+        }
+    }
+
+    /// Zero `bufs` on the device in one submission (`vkCmdFillBuffer`), wait for it, then destroy
+    /// them. Never called while a job is recording or in flight: buffers are released only
+    /// outside [`Self::run_with`] or from its `map_out`, after the job's fence. If the fill
+    /// cannot be submitted the buffers are destroyed anyway (the device is then lost or idle).
+    fn wipe_and_destroy(&self, bufs: &[RawBuffer]) {
+        let _ = self.fill_zero(bufs);
+        for b in bufs {
+            self.destroy_buffer(b);
+        }
+    }
+
+    fn fill_zero(&self, bufs: &[RawBuffer]) -> Result<(), VulkanError> {
+        if bufs.is_empty() {
+            return Ok(());
+        }
+        let d = self.device;
+        let f = &self.fns;
+        let cmd = self.cmd;
+        // SAFETY: no submission is in flight (see `wipe_and_destroy`); every handle is live.
+        unsafe {
+            check("vkResetCommandPool", (f.reset_command_pool)(d, self.cmd_pool, 0))?;
+            let bi = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: null(),
+            };
+            check("vkBeginCommandBuffer", (f.begin_command_buffer)(cmd, &bi))?;
+            for b in bufs {
+                (f.cmd_fill_buffer)(cmd, b.buffer, 0, VK_WHOLE_SIZE, 0);
+            }
+            check("vkEndCommandBuffer", (f.end_command_buffer)(cmd))?;
+            let si = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: null(),
+                p_wait_dst_stage_mask: null(),
+                command_buffer_count: 1,
+                p_command_buffers: &cmd,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: null(),
+            };
+            check("vkResetFences", (f.reset_fences)(d, 1, &self.fence))?;
+            check("vkQueueSubmit", (f.queue_submit)(self.queue, 1, &si, self.fence))?;
+            let rc = (f.wait_for_fences)(d, 1, &self.fence, 1, u64::MAX);
+            if rc != VK_SUCCESS {
+                let _ = (f.device_wait_idle)(d);
+                return Err(VulkanError::Vk { op: "vkWaitForFences", code: rc });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn pool_stats(&self) -> (usize, u64) {
@@ -1530,11 +1611,12 @@ impl Engine {
         if st.buffer != 0 {
             // SAFETY: no submission is in flight between jobs.
             unsafe {
+                st.wipe();
                 (self.fns.unmap_memory)(self.device, st.memory);
                 (self.fns.destroy_buffer)(self.device, st.buffer, null());
                 (self.fns.free_memory)(self.device, st.memory, null());
             }
-            *st = Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut() };
+            *st = Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut(), dirty: 0 };
         }
         let want = size.next_power_of_two().max(1 << 20);
         let (buffer, memory, got) = self.alloc(
@@ -1553,7 +1635,7 @@ impl Engine {
             }
             return Err(VulkanError::Vk { op: "vkMapMemory", code: rc });
         }
-        *st = Staging { buffer, memory, size: got, mapped: ptr.cast() };
+        *st = Staging { buffer, memory, size: got, mapped: ptr.cast(), dirty: 0 };
         Ok(())
     }
 
@@ -1576,6 +1658,11 @@ impl Engine {
                     }
                     0
                 }
+                Op::Copy { src, src_offset, dst, dst_offset, size } => {
+                    src.check_range(*src_offset, *size)?;
+                    dst.check_range(*dst_offset, *size)?;
+                    0
+                }
                 Op::Download { src, offset, len } => {
                     src.check_range(*offset, *len)?;
                     *len
@@ -1596,7 +1683,20 @@ impl Engine {
             return Err(VulkanError::TooManyDispatches(sets_need as usize));
         }
         self.ensure_staging(staging_need.max(256))?;
-        let st = self.staging.borrow();
+        // RAII guard ensures mapped host-visible staging memory is zeroized even if command
+        // recording, submission, wait, or `map_out` returns early with `?` or unwinds.
+        struct StagingWipeGuard<'a>(std::cell::RefMut<'a, Staging>);
+        impl Drop for StagingWipeGuard<'_> {
+            fn drop(&mut self) {
+                // SAFETY: every exit path either never submitted the command buffer or waited
+                // for fence/device idle before dropping this guard.
+                unsafe {
+                    self.0.wipe();
+                }
+            }
+        }
+        let mut st_guard = StagingWipeGuard(self.staging.borrow_mut());
+        let st = &mut *st_guard.0;
         let d = self.device;
         let f = &self.fns;
         let cmd = self.cmd;
@@ -1633,6 +1733,7 @@ impl Engine {
                 match op {
                     Op::Upload { dst, offset, data } => {
                         core::ptr::copy_nonoverlapping(data.as_ptr(), st.mapped.add(cursor as usize), data.len());
+                        st.dirty = st.dirty.max(cursor + data.len() as u64);
                         if !data.is_empty() {
                             let region = VkBufferCopy { src_offset: cursor, dst_offset: *offset, size: data.len() as u64 };
                             (f.cmd_copy_buffer)(cmd, st.buffer, dst.buffer, 1, &region);
@@ -1641,6 +1742,12 @@ impl Engine {
                     }
                     Op::Fill { dst, offset, size, value } => {
                         (f.cmd_fill_buffer)(cmd, dst.buffer, *offset, *size, *value);
+                    }
+                    Op::Copy { src, src_offset, dst, dst_offset, size } => {
+                        if *size > 0 {
+                            let region = VkBufferCopy { src_offset: *src_offset, dst_offset: *dst_offset, size: *size };
+                            (f.cmd_copy_buffer)(cmd, src.buffer, dst.buffer, 1, &region);
+                        }
                     }
                     Op::Download { src, offset, len } => {
                         if *len > 0 {
@@ -1726,6 +1833,7 @@ impl Engine {
                 }
             }
             check("vkEndCommandBuffer", (f.end_command_buffer)(cmd))?;
+            st.dirty = st.dirty.max(cursor);
             let si = VkSubmitInfo {
                 s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 p_next: null(),
@@ -1752,11 +1860,15 @@ impl Engine {
                 check("vkGetQueryPoolResults", rc)?;
                 kernel_ns = Some(ts[1].wrapping_sub(ts[0]) as f64 * period);
             }
-            let borrowed: Vec<&[u8]> = downloads_at
-                .iter()
-                .map(|&(at, len)| std::slice::from_raw_parts(st.mapped.add(at as usize), len as usize))
-                .collect();
-            Ok(map_out(&borrowed, kernel_ns))
+            let out = {
+                let borrowed: Vec<&[u8]> = downloads_at
+                    .iter()
+                    .map(|&(at, len)| std::slice::from_raw_parts(st.mapped.add(at as usize), len as usize))
+                    .collect();
+                map_out(&borrowed, kernel_ns)
+            };
+            drop(st_guard);
+            Ok(out)
         }
     }
 }
@@ -1768,12 +1880,15 @@ impl Drop for Engine {
             let d = self.device;
             let f = &self.fns;
             let _ = (f.device_wait_idle)(d);
-            for b in self.pool.get_mut().free.drain(..) {
+            let pooled: Vec<RawBuffer> = self.pool.get_mut().free.drain(..).collect();
+            let _ = self.fill_zero(&pooled);
+            for b in pooled {
                 (f.destroy_buffer)(d, b.buffer, null());
                 (f.free_memory)(d, b.memory, null());
             }
             let st = self.staging.get_mut();
             if st.buffer != 0 {
+                st.wipe();
                 (f.unmap_memory)(d, st.memory);
                 (f.destroy_buffer)(d, st.buffer, null());
                 (f.free_memory)(d, st.memory, null());

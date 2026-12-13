@@ -113,14 +113,14 @@ impl Device {
         mode: GemmMode,
     ) -> Result<Vec<u64>, Error> {
         check_gemm_shape(m, k, n, a0.len(), b0.len(), ytrans)?;
-        crate::cpu::validate_canonical(a0)?;
-        crate::cpu::validate_canonical(b0)?;
+        crate::cpu::validate_canonical_m61(a0)?;
+        crate::cpu::validate_canonical_m61(b0)?;
         let empty = &[][..];
         let (a1, b1) = second.unwrap_or((empty, empty));
         if second.is_some() {
             check_gemm_shape(m, k, n, a1.len(), b1.len(), ytrans)?;
-            crate::cpu::validate_canonical(a1)?;
-            crate::cpu::validate_canonical(b1)?;
+            crate::cpu::validate_canonical_m61(a1)?;
+            crate::cpu::validate_canonical_m61(b1)?;
         }
 
         let out_words = m.checked_mul(n).ok_or_else(|| Error::Shape("M*N overflows usize".into()))?;
@@ -232,5 +232,10 @@ mod tests {
             crate::cpu::m61_gemm_words(m, k, n, &a0, &b0, false),
             Err(Error::NonCanonical { index: 2, count: 1 })
         ));
+        // Words in `[p61, M61)` are canonical Mersenne-61 elements (`p61 = 2^61 - 2^54 + 1` is
+        // the other field of this crate) and must be accepted.
+        a0[2] = dsig_field::fp::P;
+        a0[3] = M61_PRIME - 2;
+        assert!(crate::cpu::m61_gemm_words(m, k, n, &a0, &b0, false).is_ok());
     }
 }

@@ -1,5 +1,6 @@
 //! BLAKE3 compression and multi-chunk Merkle-tree hashing as an XOR-AND circuit on `dsig-slab`
-//! (both plain [`XorAndCo`](crate::XorAndCo) and zero-knowledge [`XorAndZkCo`](crate::zk::XorAndZkCo)).
+//! (both transparent and hiding via [`XorAndCo`](crate::XorAndCo) implementing
+//! [`dsig_slab::hidden::Coprocessor`]).
 //!
 //! ### Exact ARX Decomposition over `GF(2)`
 //! A single BLAKE3 compression (`compress(cv, block_words, counter, block_len, flags) -> [u32; 16]`)
@@ -11,17 +12,18 @@
 //!   totalling `56 * 6 * 32 = 10,752` ARX rows, plus `512` single-wire output pins so every bit of
 //!   the 16-word (`64`-byte) output state is directly addressable by `Wiring` (`output_wire(j)`):
 //!   `11,264` rows and `12,160` total wires, fitting in a single **`2^14`** (`16,384`-bit) spine
-//!   segment (`2^15` in zero-knowledge mode) — half the table size of SHA-256!
+//!   segment in both transparent and hiding modes — half the table size of SHA-256!
 
 use std::sync::OnceLock;
 
-use dsig_binfield::{BinTarget, BinTranscript};
+use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
-use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
-use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::hidden::{Coprocessor, HiddenProof};
+use dsig_slab::wiring::{Wiring, WiringProof};
+use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening};
 use dsig_slab::{Layout, SlabOpening, SlabProver, SlabVerifier};
 
-use crate::zk::{XorAndZkCo, XorAndZkProof};
+use crate::zk::{MAX_GP_RETRIES, XorAndHiddenProof};
 use crate::{Circuit, CircuitBuilder, Lin, XorAndCo, XorAndProof, const_word32, rotr_word32, xor_word32};
 
 /// BLAKE3 initialization vector (same eight `u32` words as SHA-256 `H0`).
@@ -448,11 +450,11 @@ pub fn blake3_chaining_words(bits: &[bool]) -> [u32; 8] {
 }
 
 // ---------------------------------------------------------------------------
-// High-level Spine Provers / Verifiers (Plain `XorAndCo` & Hiding `XorAndZkCo`)
+// High-level Spine Provers / Verifiers (Transparent & Hiding `run_hidden` + `Uniform`)
 // ---------------------------------------------------------------------------
 
 const BLAKE3_SPINE_DOMAIN: &[u8] = b"panzk-xorand/blake3-spine";
-const BLAKE3_ZK_DOMAIN: &[u8] = b"panzk-xorand/blake3-zk-spine";
+const BLAKE3_ZK_DOMAIN: &[u8] = b"panzk-xorand/blake3-zk-spine/v2";
 /// The label under which the hiding BLAKE3 prover binds its generator to what it proves.
 const BLAKE3_ZK_RNG: &[u8] = b"panzk-xorand/blake3-zk-spine/prover-rng/v1";
 
@@ -492,17 +494,24 @@ impl Blake3SpineProof {
     }
 }
 
-/// Zero-knowledge binary-spine proof that a hidden 64-byte block compresses under BLAKE3 to `digest`.
-#[derive(Clone, Debug)]
+/// Zero-knowledge binary-spine proof that a hidden 64-byte block compresses under BLAKE3 to `digest`
+/// (`run_hidden` + `ZkPcsMode::Uniform`, zero `b = 1` blinding rows).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blake3ZkSpineProof {
-    pub co_proof: XorAndZkProof,
-    pub wiring_proof: WiringZkProof,
-    pub opening: ZkOpening,
+    pub co_proof: XorAndHiddenProof,
+    pub wiring_proof: HiddenProof<WiringProof>,
+    pub opening: ZkUniformOpening,
 }
+
+const _: () = dsig_slab::zk::assert_hiding::<HiddenProof<WiringProof>>();
+const _: () = dsig_slab::zk::assert_hiding::<ZkUniformOpening>();
 
 impl Blake3ZkSpineProof {
     pub fn byte_len(&self) -> usize {
-        self.co_proof.byte_len() + self.wiring_proof.byte_len() + self.opening.byte_len()
+        self.co_proof.byte_len()
+            + self.wiring_proof.inner().byte_len()
+            + self.wiring_proof.added_bytes()
+            + self.opening.byte_len()
     }
 }
 
@@ -594,14 +603,11 @@ pub fn verify_blake3_compress(
 
 fn zk_blake3_layout() -> Result<Layout, String> {
     let circuit = blake3_compress();
-    let vars = XorAndZkCo::segment_vars(circuit);
-    // `ZkSlabProver` requires `layout.bit_vars() + 1 >= 18`, so `vars = 15` pairs with a `2^16`
-    // (`[15, 15, 16]` -> `2^17` data bits -> `2^18` hiding bits) minimal layout.
-    Layout::new(&[("blake3", vars), ("pad0", vars), ("pad1", vars + 1)]).map_err(|e| format!("{e:?}"))
+    Layout::new(&[("blake3", circuit.segment_vars())]).map_err(|e| format!("{e:?}"))
 }
 
-/// Prove one BLAKE3 compression in zero knowledge (`XorAndZkCo` + `WiringZk` on `ZkSlabProver`),
-/// keeping the 64-byte block witness statistically hidden.
+/// Prove one BLAKE3 compression in zero knowledge (`XorAndCo` + `Wiring` via `run_hidden` under
+/// `ZkPcsMode::Uniform`, `Everyday80 -> Classical128`), keeping the 64-byte block witness hidden.
 pub fn prove_blake3_compress_zk(
     cv: &[u32; 8],
     secret_block: &[u8; 64],
@@ -612,61 +618,61 @@ pub fn prove_blake3_compress_zk(
 ) -> Result<([u8; 32], Blake3ZkSpineProof), String> {
     let circuit = blake3_compress();
     let layout = zk_blake3_layout()?;
-    let co = XorAndZkCo::new(&layout, "blake3", circuit).map_err(|e| format!("{e:?}"))?;
+    let co = XorAndCo::new(&layout, "blake3", circuit).map_err(|e| format!("{e:?}"))?;
     let block_words = words_from_le_block(secret_block);
     let wires = circuit.eval(&blake3_inputs(cv, &block_words, counter, block_len, flags));
     let digest = digest_bytes(&blake3_chaining_words(&circuit.output_bits(&wires)));
 
     let mut wiring = Wiring::default();
     fix_blake3_public_statement(&mut wiring, |w| co.position(&layout, w), circuit, cv, counter, block_len, flags, &digest);
-    let wz = WiringZk(&wiring);
     let shapes = vec![
-        ZkCoProver::mask_degrees(&co, &layout),
-        ZkCoProver::mask_degrees(&wz, &layout),
+        co.hidden_shape(&layout).mask_shape(),
+        wiring.hidden_shape(&layout).mask_shape(),
     ];
 
     let stmt = blake3_statement_bytes(cv, counter, block_len, flags, &digest);
-    let data = blake3_zk_data(&layout, &co, &wires, &stmt, secret_block, rng);
-    let mut t = BinTranscript::new(BLAKE3_ZK_DOMAIN);
-    let mut prover = ZkSlabProver::commit(layout, &data, &shapes, &stmt, rng, &mut t)
-        .map_err(|e| format!("{e:?}"))?;
-    let co_proof = prover.run(&co, rng, &mut t).map_err(|e| format!("{e:?}"))?;
-    let wiring_proof = prover.run(&wz, rng, &mut t).map_err(|e| format!("{e:?}"))?;
-    let opening = prover.open(&mut t).map_err(|e| format!("{e:?}"))?;
-    Ok((digest, Blake3ZkSpineProof { co_proof, wiring_proof, opening }))
-}
-
-/// The data half of the hiding table: `rng` is first rebound to the statement and the secret
-/// block, so a seed reused with another block draws unrelated blinds (and every later coin).
-fn blake3_zk_data(layout: &Layout, co: &XorAndZkCo<'_>, wires: &[bool], stmt: &[u8], secret_block: &[u8; 64], rng: &mut XofRng) -> Vec<u64> {
-    rng.rebind(BLAKE3_ZK_RNG, &[stmt, secret_block], &[]);
+    rng.rebind(BLAKE3_ZK_RNG, &[&stmt, secret_block], &[]);
     let mut data = vec![0u64; layout.words()];
-    co.fill(layout, wires, &mut data, rng);
-    data
+    co.fill(&layout, &wires, &mut data);
+
+    for _ in 0..MAX_GP_RETRIES {
+        let mut t = BinTranscript::new(BLAKE3_ZK_DOMAIN);
+        let mut prover = ZkSlabProver::commit_uniform(
+            layout.clone(),
+            &data,
+            &shapes,
+            &stmt,
+            BinZkProfile::Everyday80,
+            rng,
+            &mut t,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let co_proof = prover.run_hidden(&co, rng, &mut t).map_err(|e| format!("{e:?}"))?;
+        let wiring_proof = prover.run_hidden(&wiring, rng, &mut t).map_err(|e| format!("{e:?}"))?;
+        match prover.open_uniform(&mut t) {
+            Ok(opening) => return Ok((digest, Blake3ZkSpineProof { co_proof, wiring_proof, opening })),
+            Err(ZkSlabError::GeneralPosition) => continue,
+            Err(e) => return Err(format!("{e:?}")),
+        }
+    }
+    Err("blake3 zk open: exceeded GeneralPosition retry limit".into())
 }
 
 #[cfg(test)]
 mod zk_rng_tests {
     use super::*;
 
-    /// One seed: two secret blocks (same public statement shape) draw unrelated blinds, one
-    /// block draws the same blinds and gives the same proof.
+    /// One seed: two secret blocks draw unrelated commitment roots and proofs, while one seed
+    /// with one block reproduces the exact same proof.
     #[test]
     fn blake3_zk_blinds_are_bound_to_the_secret_block() {
-        let circuit = blake3_compress();
-        let layout = zk_blake3_layout().unwrap();
-        let co = XorAndZkCo::new(&layout, "blake3", circuit).unwrap();
-        let seg = layout.word_range(layout.id("blake3").unwrap());
-        let blinds = |block: &[u8; 64]| {
-            let wires = circuit.eval(&blake3_inputs(&[1; 8], &words_from_le_block(block), 0, 64, 0));
-            let data = blake3_zk_data(&layout, &co, &wires, b"stmt", block, &mut XofRng::from_seed([0xB3; 32]));
-            data[seg.start + seg.len() / 2..seg.end].to_vec()
-        };
         let (a, b) = ([7u8; 64], [8u8; 64]);
-        assert_eq!(blinds(&a), blinds(&a));
-        assert!(blinds(&a).iter().zip(blinds(&b)).all(|(x, y)| *x != y), "blinds shared across blocks");
-        let prove = || format!("{:?}", prove_blake3_compress_zk(&[1; 8], &a, 0, 64, 0, &mut XofRng::from_seed([0xB3; 32])).unwrap());
-        assert_eq!(prove(), prove(), "one seed, one block: one proof");
+        let (_, pa1) = prove_blake3_compress_zk(&[1; 8], &a, 0, 64, 0, &mut XofRng::from_seed([0xB3; 32])).unwrap();
+        let (_, pa2) = prove_blake3_compress_zk(&[1; 8], &a, 0, 64, 0, &mut XofRng::from_seed([0xB3; 32])).unwrap();
+        let (_, pb) = prove_blake3_compress_zk(&[1; 8], &b, 0, 64, 0, &mut XofRng::from_seed([0xB3; 32])).unwrap();
+        assert_eq!(pa1, pa2, "one seed, one block: one proof");
+        assert_ne!(pa1.opening.commitment_root(), pb.opening.commitment_root(), "roots shared across blocks");
+        assert_ne!(pa1.co_proof, pb.co_proof, "padded proofs shared across blocks");
     }
 }
 
@@ -681,20 +687,26 @@ pub fn verify_blake3_compress_zk(
 ) -> Result<(), String> {
     let circuit = blake3_compress();
     let layout = zk_blake3_layout()?;
-    let co = XorAndZkCo::new(&layout, "blake3", circuit).map_err(|e| format!("{e:?}"))?;
+    let co = XorAndCo::new(&layout, "blake3", circuit).map_err(|e| format!("{e:?}"))?;
     let mut wiring = Wiring::default();
     fix_blake3_public_statement(&mut wiring, |w| co.position(&layout, w), circuit, cv, counter, block_len, flags, digest);
-    let wz = WiringZk(&wiring);
     let shapes = vec![
-        ZkCoProver::mask_degrees(&co, &layout),
-        ZkCoProver::mask_degrees(&wz, &layout),
+        co.hidden_shape(&layout).mask_shape(),
+        wiring.hidden_shape(&layout).mask_shape(),
     ];
 
     let stmt = blake3_statement_bytes(cv, counter, block_len, flags, digest);
     let mut t = BinTranscript::new(BLAKE3_ZK_DOMAIN);
-    let mut verifier = ZkSlabVerifier::new(layout, &shapes, &proof.opening, &stmt, &mut t)
-        .map_err(|e| format!("{e:?}"))?;
-    verifier.run(&co, &proof.co_proof, &mut t).map_err(|e| format!("{e:?}"))?;
-    verifier.run(&wz, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;
-    verifier.finish(&proof.opening, &mut t).map_err(|e| format!("{e:?}"))
+    let mut verifier = ZkSlabVerifier::new_uniform(
+        layout,
+        &shapes,
+        &proof.opening,
+        &stmt,
+        BinZkProfile::Everyday80,
+        &mut t,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    verifier.run_hidden(&co, &proof.co_proof, &mut t).map_err(|e| format!("{e:?}"))?;
+    verifier.run_hidden(&wiring, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;
+    verifier.finish_uniform(&proof.opening, &mut t).map_err(|e| format!("{e:?}"))
 }

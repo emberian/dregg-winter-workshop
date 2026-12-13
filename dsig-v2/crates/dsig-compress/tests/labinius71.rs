@@ -706,11 +706,11 @@ fn labinius71_zk_slbz_bytes_and_timing_bit_vars_16_18_20() {
                 let t_o = Instant::now();
                 match sp.open_with_stats(&mut rng, &mut tp) {
                     Ok((proof, stats)) => break (proof, stats, pw, pb, ps, commit_ms, t_o.elapsed().as_secs_f64() * 1e3),
-                    Err(LaBinius71Error::ParityMaskRejected | LaBinius71Error::RowFoldRejected) => {
+                    Err(LaBinius71Error::ParityMaskRejected) => {
                         attempt += 1;
-                        assert!(attempt < 4, "parity-mask / row-fold rejection repeated {attempt} times");
+                        assert!(attempt < 4, "parity-mask rejection repeated {attempt} times");
                     }
-                    Err(e) => panic!("open failed: {e:?}"),
+                    Err(e) => panic!("open failed (RowFoldRejected must never occur on honest witness): {e:?}"),
                 }
             };
             let wire = proof.to_bytes(&params);

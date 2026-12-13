@@ -2,7 +2,7 @@
 //! `final_codeword` (`2^{final_vars + log_inv_rate}` `BinExt` elements) equals the Lin–Chung–Han
 //! Additive FFT of `final_coeffs` (`2^{final_vars}` `BinExt` slots) on `U^(total_folds)`.
 
-use crate::structured::{expand_binext_frob_weights, expand_gf64_frob_weights};
+use crate::structured::{expand_binext_frob_weights, expand_gf64_frob_weights, quad_next_claim};
 use dsig_binfield::ext::pair_products_c02;
 use dsig_binfield::pcs::Subspaces;
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
@@ -206,11 +206,6 @@ fn beta_512_table() -> Vec<BinExt> {
         }
     }
     w
-}
-
-#[inline]
-fn quad_next_claim(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
-    c0 ^ (r * ((claim ^ c2) ^ (c2 * r)))
 }
 
 fn prove_quad_9(mut w: Vec<BinExt>, mut m: Vec<BinExt>, label: &[u8], t: &mut BinTranscript) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {

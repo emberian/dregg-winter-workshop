@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 import PanZk.Authmesh.PoolSpendSlabEmit
 
 /-!
@@ -30,9 +31,10 @@ soundness proof (`0 sorry`) for `DRGPOOL5`:
   with verified `owner_root`, `note5Commit`, `note5Nullifier` at `leafIdx = pathIdx`, and depth-`d`
   4-ary membership in `poolRoot`; or dummy contributing `0`), three output notes with verified
   `note5Commit` over `txAsset`, exact natural-number conservation, and `pubOut ≠ 0 → pubAsset = txAsset`.
-* `pool5SpendCircuit_sound`: against any pool `leaves`, satisfaction yields `TurboShakeCollision`,
-  `EmptyPreimage5`, or `ValidPool5Spend` where every non-dummy input occupies an actual slot
-  `j = leafIdx < 4 ^ d` in `leaves`.
+* `pool5SpendCircuit_sound`: against any pool `leaves`, satisfaction yields a conserved spend
+  whose every non-dummy input is `SlotResolved`: it occupies the slot `leafIdx < 4 ^ d` in
+  `leaves`, or its commitment is the empty leaf, or its own authentication path collides with the
+  tree (`PathCollision`, scoped to the `2 * d` node calls of that path).
 * `pool5_distinct_note_openings_collision` & `pool5_scope_separation_collision`: note-commitment
   binding and cross-deployment (`pool_scope`) domain separation.
 -/
@@ -44,7 +46,7 @@ open PanZk.Authmesh.OnionStamp (boolRow boolRow_sat)
 open PanZk.Authmesh.PoolSpend (hashRows hashRows_sound hashOut hash32Lo nodeTag poolDomain
   quadNode QuadStep StepWF climb climb_zero climb_one climb_two climb_three pathRoot pathRoot_length
   treeNode treeNode_length pathIdx pathIdx_lt pathRoot_extract Pool poolLeaf poolLeaf_length
-  TurboShakeCollision emptyLeaf list4_congr eqWord_sat_iff onehot_some encodeSlabCircuitWprg
+  SpongeQuery TraceCollision TraceCollision.pair PathCollision member_extract emptyLeaf list4_congr eqWord_sat_iff onehot_some encodeSlabCircuitWprg
   wprgTotalTerms)
 
 set_option autoImplicit false
@@ -126,11 +128,39 @@ def QuadMemberAt (d : Nat) (root leaf : List (BitVec 64)) (idx : Nat) : Prop :=
 def pool5Root (d : Nat) (leaves : Pool) : List (BitVec 64) :=
   treeNode (poolLeaf leaves) d 0
 
-/-- A `DRGPOOL5` note whose commitment collides with the all-zero empty leaf. -/
-def EmptyPreimage5 : Prop :=
-  ∃ (asset owner appTag salt : List (BitVec 64)) (amt : BitVec 64),
-    asset.length = 4 ∧ owner.length = 4 ∧ appTag.length = 4 ∧ salt.length = 3 ∧
-      note5Commit asset amt owner appTag salt = emptyLeaf
+/-- The outcome of authenticating commitment `cm` at slot `idx` against the pool `leaves`:
+the slot holds `cm`; or `cm` is the all-zero empty leaf; or the authentication path itself
+collides with the tree (`PathCollision`: a collision among the `2 * d` node calls made by that
+path and by the tree along it). -/
+def SlotResolved (d : Nat) (leaves : Pool) (cm : List (BitVec 64)) (idx : Nat) : Prop :=
+  PathCollision (poolLeaf leaves) d cm idx ∨ cm = emptyLeaf ∨ leaves idx = some cm
+
+/-- Depth-`d` membership of `cm` at `idx` under `pool5Root d leaves` resolves the slot. -/
+theorem slotResolved_of_member (d : Nat) (leaves : Pool)
+    (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
+    {cm : List (BitVec 64)} {idx : Nat} (hcm : cm.length = 4)
+    (hm : QuadMemberAt d (pool5Root d leaves) cm idx) : SlotResolved d leaves cm idx := by
+  obtain ⟨ps, hplen, hpwf, hproot, hpidx⟩ := hm
+  rcases member_extract (poolLeaf leaves) (poolLeaf_length leaves hleaves) hcm ps hplen hpwf
+    hproot hpidx with hc | hl
+  · exact Or.inl hc
+  · unfold poolLeaf at hl
+    cases hj : leaves idx with
+    | none =>
+      rw [hj] at hl
+      exact Or.inr (Or.inl hl)
+    | some leaf =>
+      rw [hj] at hl
+      exact Or.inr (Or.inr (hj.trans (congrArg some hl.symm)))
+
+/-- Without a path collision and with a non-empty commitment, a resolved slot is occupied. -/
+theorem SlotResolved.occupied {d : Nat} {leaves : Pool} {cm : List (BitVec 64)} {idx : Nat}
+    (h : SlotResolved d leaves cm idx) (hnc : ¬ PathCollision (poolLeaf leaves) d cm idx)
+    (hne : cm ≠ emptyLeaf) : leaves idx = some cm := by
+  rcases h with hc | he | hs
+  · exact absurd hc hnc
+  · exact absurd he hne
+  · exact hs
 
 /-! ## Word Layout (Bit-Identical to `dreggference_wire::pool5::Pool5SpendWitness`) -/
 
@@ -245,6 +275,8 @@ def input5Rows (d i : Nat) : List SlabAndRow :=
   (List.range 4).map (fun k =>
     ⟨SlabLin.not (SlabLin.word dummyW),
      (SlabLin.word (b + 9 + k)).xor (SlabLin.word (37 + k)), SlabLin.zero⟩) ++
+  (List.range 4).map (fun k =>
+    ⟨SlabLin.not (SlabLin.word dummyW), SlabLin.word (b + 14 + k), SlabLin.zero⟩) ++
   [SlabAndRow.eqLin (SlabLin.shift leafIdxW (.srl (UInt8.ofNat (2 * d)))) SlabLin.zero] ++
   (List.range d).flatMap (lvl5Rows d i) ++
   (List.range 4).map (fun k =>
@@ -532,6 +564,7 @@ structure ValidInput5 (d : Nat) (poolRoot poolScope nf txAsset : List (BitVec 64
     (note5Commit asset amt (ownerRoot5 (pkPrf5 skSpend) guardRoot) appTag salt) leafIdx poolScope
   heff : effAmt = if isDummy then 0#64 else amt
   hrealAsset : isDummy = false → asset = txAsset
+  hrealStandard : isDummy = false → appTag = List.replicate 4 0#64
   hrealMember : isDummy = false →
     QuadMemberAt d poolRoot
       (note5Commit asset amt (ownerRoot5 (pkPrf5 skSpend) guardRoot) appTag salt) leafIdx.toNat
@@ -552,7 +585,7 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
   let b := inB d i
   unfold input5Rows at h
   simp only [forall_mem_append', forall_mem_singleton', forall_mem_map_range] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hdum, hpk⟩, hown⟩, hcm⟩, hnf⟩, hnfEq⟩, heffRow⟩, hassetRow⟩, htopZero⟩, hlvl⟩, hrootRow⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hdum, hpk⟩, hown⟩, hcm⟩, hnf⟩, hnfEq⟩, heffRow⟩, hassetRow⟩, happZeroRow⟩, htopZero⟩, hlvl⟩, hrootRow⟩ := h
   have hpkS := hashRows_sound _ _ _ _ w hpk
   have hpkEq : w4 w (b + 322) = pkPrf5 (w4 w (b + 1)) :=
     list4_congr (hpkS 0 (by decide)) (hpkS 1 (by decide)) (hpkS 2 (by decide)) (hpkS 3 (by decide))
@@ -612,7 +645,7 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
   rcases hdb with hreal | hdummy
   · -- Real input (`dummy = 0`, `~~~dummy = allOnes`).
     refine ⟨⟨false, w4 w (b + 1), w4 w (b + 5), w4 w (b + 9), w (b + 13), w4 w (b + 14),
-      w3 w (b + 18), w (b + 21), rfl, rfl, rfl, rfl, rfl, hlt4d, hnfEq', ?_, ?_, ?_⟩⟩
+      w3 w (b + 18), w (b + 21), rfl, rfl, rfl, rfl, rfl, hlt4d, hnfEq', ?_, ?_, ?_, ?_⟩⟩
     · unfold SlabAndRow.Sat at heffRow
       simp only [eval_not, eval_word, hreal, BitVec.not_zero, BitVec.allOnes_and,
         BitVec.xor_eq_zero_iff] at heffRow
@@ -625,6 +658,13 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
           BitVec.xor_eq_zero_iff] at hr
         exact hr
       exact list4_congr (fa 0 (by decide)) (fa 1 (by decide)) (fa 2 (by decide)) (fa 3 (by decide))
+    · intro _
+      have ft : ∀ k, k < 4 → w (b + 14 + k) = 0#64 := fun k hk => by
+        have hr := happZeroRow k hk
+        rw [andZero_sat_iff] at hr
+        simp only [eval_not, eval_word, hreal, BitVec.not_zero, BitVec.allOnes_and] at hr
+        exact hr
+      exact list4_congr (ft 0 (by decide)) (ft 1 (by decide)) (ft 2 (by decide)) (ft 3 (by decide))
     · intro _
       have fr : ∀ k, k < 4 → w (curW5 d i d k) = w k := fun k hk => by
         have hr := hrootRow k hk
@@ -639,7 +679,7 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
   · -- Dummy input (`dummy = allOnes`, `~~~dummy = 0`, `effAmt = 0`).
     refine ⟨⟨true, w4 w (b + 1), w4 w (b + 5), w4 w (b + 9), w (b + 13), w4 w (b + 14),
       w3 w (b + 18), w (b + 21), rfl, rfl, rfl, rfl, rfl, hlt4d, hnfEq', ?_,
-      (fun h => nomatch h), (fun h => nomatch h)⟩⟩
+      (fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h)⟩⟩
     unfold SlabAndRow.Sat at heffRow
     simp only [eval_not, eval_word, hdummy, BitVec.not_allOnes, BitVec.zero_and,
       BitVec.zero_xor] at heffRow
@@ -745,46 +785,23 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
   exact ⟨w4 w 37, w 42, w 43, w (outB d 0), w (outB d 1), w (outB d 2),
     rfl, dIn0, dIn1, ⟨dOut0⟩, ⟨dOut1⟩, ⟨dOut2⟩, hBal, hPubNz⟩
 
-/-- Extract an occupied slot in `leaves` from a `ValidInput5` witness against `pool5Root d leaves`,
-or produce a `TurboShakeCollision` / `EmptyPreimage5`. -/
+/-- A non-dummy `ValidInput5` witness against `pool5Root d leaves` resolves its slot. -/
 theorem validInput5_extract_slot (d : Nat) (leaves : Pool)
     (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
     {poolScope nf txAsset : List (BitVec 64)} {effAmt : BitVec 64}
-    (vin : ValidInput5 d (pool5Root d leaves) poolScope nf txAsset effAmt) :
-    TurboShakeCollision ∨ EmptyPreimage5 ∨
-      (vin.isDummy = false →
-        leaves vin.leafIdx.toNat =
-          some (note5Commit vin.asset vin.amt
-            (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)) := by
-  by_cases hdum : vin.isDummy = false
-  · obtain ⟨ps, hplen, hpwf, hproot, hpidx⟩ := vin.hrealMember hdum
-    have hcmLen : (note5Commit vin.asset vin.amt
-        (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt).length = 4 := rfl
-    have hproot' : pathRoot ps (note5Commit vin.asset vin.amt
-        (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt) =
-        treeNode (poolLeaf leaves) ps.length 0 :=
-      hproot.trans (congrArg (fun k => treeNode (poolLeaf leaves) k 0) hplen.symm)
-    rcases pathRoot_extract (poolLeaf leaves) (poolLeaf_length leaves hleaves) ps _ 0
-        hcmLen hpwf hproot' with hc | hl
-    · exact Or.inl hc
-    · rw [hpidx] at hl
-      unfold poolLeaf at hl
-      cases hj : leaves vin.leafIdx.toNat with
-      | none =>
-        rw [hj] at hl
-        dsimp only at hl
-        exact Or.inr (Or.inl ⟨vin.asset, ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot,
-          vin.appTag, vin.salt, vin.amt, vin.hasset, rfl, vin.happ, vin.hsalt, hl⟩)
-      | some leaf =>
-        rw [hj] at hl
-        dsimp only at hl
-        exact Or.inr (Or.inr fun _ => congrArg some hl.symm)
-  · exact Or.inr (Or.inr fun h => absurd h hdum)
+    (vin : ValidInput5 d (pool5Root d leaves) poolScope nf txAsset effAmt)
+    (hreal : vin.isDummy = false) :
+    SlotResolved d leaves
+      (note5Commit vin.asset vin.amt
+        (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt)
+      vin.leafIdx.toNat :=
+  slotResolved_of_member d leaves hleaves rfl (vin.hrealMember hreal)
 
 /-- **Pool soundness (`DRGPOOL5`):** Against any pool `leaves` with root `pool5Root d leaves`,
-a satisfying trace yields a one-block `TurboSHAKE256` collision, an empty-leaf preimage, or a
-fully conserved `2-in / 3-out` multi-asset spend whose non-dummy inputs occupy actual slots
-`leafIdx < 4 ^ d` in `leaves`. -/
+a satisfying trace yields a fully conserved `2-in / 3-out` multi-asset spend whose every
+non-dummy input is `SlotResolved` at its own `leafIdx < 4 ^ d`: the slot holds the input's
+commitment, or that commitment is the empty leaf, or the input's own authentication path
+collides with the tree. -/
 theorem pool5SpendCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
     (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
     (poolScope nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset binding : List (BitVec 64))
@@ -796,48 +813,45 @@ theorem pool5SpendCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
     (h : (pool5SpendCircuit d).Sat
       (pool5Root d leaves ++ poolScope ++ nf0 ++ nf1 ++ cmOut0 ++ cmOut1 ++ cmOut2 ++
         pubAsset ++ [pubOut] ++ binding) w) :
-    TurboShakeCollision ∨ EmptyPreimage5 ∨
-      ∃ (txAsset : List (BitVec 64)) (eff0 eff1 o0 o1 o2 : BitVec 64)
-        (v0 : ValidInput5 d (pool5Root d leaves) poolScope nf0 txAsset eff0)
-        (v1 : ValidInput5 d (pool5Root d leaves) poolScope nf1 txAsset eff1),
-        txAsset.length = 4 ∧
-        (v0.isDummy = false →
-          leaves v0.leafIdx.toNat =
-            some (note5Commit v0.asset v0.amt
-              (ownerRoot5 (pkPrf5 v0.skSpend) v0.guardRoot) v0.appTag v0.salt)) ∧
-        (v1.isDummy = false →
-          leaves v1.leafIdx.toNat =
-            some (note5Commit v1.asset v1.amt
-              (ownerRoot5 (pkPrf5 v1.skSpend) v1.guardRoot) v1.appTag v1.salt)) ∧
-        Nonempty (ValidOutput5 txAsset cmOut0 o0) ∧
-        Nonempty (ValidOutput5 txAsset cmOut1 o1) ∧
-        Nonempty (ValidOutput5 txAsset cmOut2 o2) ∧
-        eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
-        (pubOut ≠ 0#64 → pubAsset = txAsset) := by
+    ∃ (txAsset : List (BitVec 64)) (eff0 eff1 o0 o1 o2 : BitVec 64)
+      (v0 : ValidInput5 d (pool5Root d leaves) poolScope nf0 txAsset eff0)
+      (v1 : ValidInput5 d (pool5Root d leaves) poolScope nf1 txAsset eff1),
+      txAsset.length = 4 ∧
+      (v0.isDummy = false →
+        SlotResolved d leaves
+          (note5Commit v0.asset v0.amt
+            (ownerRoot5 (pkPrf5 v0.skSpend) v0.guardRoot) v0.appTag v0.salt)
+          v0.leafIdx.toNat) ∧
+      (v1.isDummy = false →
+        SlotResolved d leaves
+          (note5Commit v1.asset v1.amt
+            (ownerRoot5 (pkPrf5 v1.skSpend) v1.guardRoot) v1.appTag v1.salt)
+          v1.leafIdx.toNat) ∧
+      Nonempty (ValidOutput5 txAsset cmOut0 o0) ∧
+      Nonempty (ValidOutput5 txAsset cmOut1 o1) ∧
+      Nonempty (ValidOutput5 txAsset cmOut2 o2) ∧
+      eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
+      (pubOut ≠ 0#64 → pubAsset = txAsset) := by
   have hRootLen : (pool5Root d leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
   obtain ⟨txAsset, eff0, eff1, o0, o1, o2, htx, ⟨v0⟩, ⟨v1⟩, vo0, vo1, vo2, hbal, hpub⟩ :=
     pool5SpendCircuit_sat_implies_valid d hd (pool5Root d leaves) poolScope nf0 nf1
       cmOut0 cmOut1 cmOut2 pubAsset binding pubOut hRootLen hScope hNf0 hNf1
       hCm0 hCm1 hCm2 hPubA hBind w h
-  rcases validInput5_extract_slot d leaves hleaves v0 with hc | he | hs0
-  · exact Or.inl hc
-  · exact Or.inr (Or.inl he)
-  · rcases validInput5_extract_slot d leaves hleaves v1 with hc | he | hs1
-    · exact Or.inl hc
-    · exact Or.inr (Or.inl he)
-    · exact Or.inr (Or.inr ⟨txAsset, eff0, eff1, o0, o1, o2, v0, v1, htx, hs0, hs1,
-        vo0, vo1, vo2, hbal, hpub⟩)
+  exact ⟨txAsset, eff0, eff1, o0, o1, o2, v0, v1, htx,
+    validInput5_extract_slot d leaves hleaves v0, validInput5_extract_slot d leaves hleaves v1,
+    vo0, vo1, vo2, hbal, hpub⟩
 
 /-- **One commitment, one note.** Two distinct `DRGPOOL5` note tuples with equal `135 B`
-commitments exhibit a one-block `TurboSHAKE256` collision. -/
+commitments are a one-block `TurboSHAKE256` collision between those two commitment calls. -/
 theorem pool5_distinct_note_openings_collision
     (a1 o1 t1 s1 a2 o2 t2 s2 : List (BitVec 64)) (v1 v2 : BitVec 64)
     (ha1 : a1.length = 4) (ho1 : o1.length = 4) (ht1 : t1.length = 4) (hs1 : s1.length = 3)
     (ha2 : a2.length = 4) (ho2 : o2.length = 4) (ht2 : t2.length = 4) (hs2 : s2.length = 3)
     (hcm : note5Commit a1 v1 o1 t1 s1 = note5Commit a2 v2 o2 t2 s2)
     (hne : (a1, v1, o1, t1, s1) ≠ (a2, v2, o2, t2, s2)) :
-    TurboShakeCollision := by
+    TraceCollision
+      [(note5Tag, note5Words a1 v1 o1 t1 s1), (note5Tag, note5Words a2 v2 o2 t2 s2)] := by
   have hmsg : note5Words a1 v1 o1 t1 s1 ≠ note5Words a2 v2 o2 t2 s2 := by
     intro heq
     unfold note5Words at heq
@@ -849,34 +863,100 @@ theorem pool5_distinct_note_openings_collision
     exact hne (by rw [ea, ev, eo, et, es])
   have b1 := pool5Note_msg_bytes a1 o1 t1 s1 v1 ha1 ho1 ht1 hs1
   have b2 := pool5Note_msg_bytes a2 o2 t2 s2 v2 ha2 ho2 ht2 hs2
-  exact ⟨note5Tag, note5Words a1 v1 o1 t1 s1, note5Words a2 v2 o2 t2 s2,
-    by omega, by omega, hmsg, hcm⟩
+  exact TraceCollision.pair (by omega) (by omega) hmsg hcm
 
 /-- **Cross-deployment nullifier separation:** spending the same note under two distinct
 `pool_scope`s (e.g., distinct `cluster_genesis` or `program_id`) produces equal nullifiers only
-via a one-block `TurboSHAKE256` collision. -/
+via a one-block `TurboSHAKE256` collision between those two nullifier calls. -/
 theorem pool5_scope_separation_collision
     (sk cm sc1 sc2 : List (BitVec 64)) (idx : BitVec 64)
     (hsk : sk.length = 4) (hcm : cm.length = 4) (hs1 : sc1.length = 4) (hs2 : sc2.length = 4)
     (hneq : sc1 ≠ sc2)
     (hnf : note5Nullifier sk cm idx sc1 = note5Nullifier sk cm idx sc2) :
-    TurboShakeCollision := by
+    TraceCollision
+      [(nf5Tag, sk ++ cm ++ [idx] ++ sc1), (nf5Tag, sk ++ cm ++ [idx] ++ sc2)] := by
   have hmsg : sk ++ cm ++ [idx] ++ sc1 ≠ sk ++ cm ++ [idx] ++ sc2 := by
     intro heq
     obtain ⟨_, esc⟩ := List.append_inj heq (by simp [hsk, hcm])
     exact hneq esc
   have b1 := pool5Nullifier_msg_bytes sk cm sc1 idx hsk hcm hs1
   have b2 := pool5Nullifier_msg_bytes sk cm sc2 idx hsk hcm hs2
-  exact ⟨nf5Tag, sk ++ cm ++ [idx] ++ sc1, sk ++ cm ++ [idx] ++ sc2,
-    by omega, by omega, hmsg, hnf⟩
+  exact TraceCollision.pair (by omega) (by omega) hmsg hnf
+
+/-! ## Negative Falsifiability Teeth (1-Note-1-Nullifier: Typed Notes Refused by Standard Spend) -/
+
+/-- **Negative Typed-Note Tooth (`tooth_spend_typed_note_unsat`):**
+No non-dummy input witness of `pool5SpendCircuit` may carry a non-zero `appTag` (e.g., a
+`ShieldedCoReceipt` or `PayWord` note): standard `sk_spend` spends strictly consume standard
+`appTag = [0, 0, 0, 0]` notes only, enforcing the 1-Note-1-Nullifier Law. -/
+theorem tooth_spend_typed_note_unsat {d : Nat}
+    {poolRoot poolScope nf txAsset : List (BitVec 64)} {effAmt : BitVec 64}
+    (vin : ValidInput5 d poolRoot poolScope nf txAsset effAmt)
+    (hreal : vin.isDummy = false)
+    (htyped : vin.appTag ≠ List.replicate 4 0#64) : False :=
+  htyped (vin.hrealStandard hreal)
+
+/-- **Pool-Level Typed-Note Rejection (`tooth_spend_typed_note_pool_collision`):**
+If a `DRGPOOL5` leaf at `vin.leafIdx` commits to a typed note (`appTag ≠ [0, 0, 0, 0]`, such as
+a `ShieldedCoReceipt` order or partial-fill remainder note), spending that leaf as a non-dummy
+input of `pool5SpendCircuit` is a one-block `TurboSHAKE256` collision between the input's
+commitment call and the stored note's commitment call. -/
+theorem tooth_spend_typed_note_pool_collision {d : Nat} {leaves : Pool}
+    {poolScope nf txAsset : List (BitVec 64)} {effAmt : BitVec 64}
+    (vin : ValidInput5 d (pool5Root d leaves) poolScope nf txAsset effAmt)
+    (hreal : vin.isDummy = false)
+    (hslot : leaves vin.leafIdx.toNat =
+      some (note5Commit vin.asset vin.amt
+        (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt))
+    (a own tag salt : List (BitVec 64)) (amt : BitVec 64)
+    (ha : a.length = 4) (ho : own.length = 4) (ht : tag.length = 4) (hs : salt.length = 3)
+    (hLeaf : leaves vin.leafIdx.toNat = some (note5Commit a amt own tag salt))
+    (htyped : tag ≠ List.replicate 4 0#64) :
+    TraceCollision
+      [(note5Tag, note5Words vin.asset vin.amt
+          (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt),
+       (note5Tag, note5Words a amt own tag salt)] := by
+  have hcm : note5Commit vin.asset vin.amt
+      (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt =
+      note5Commit a amt own tag salt :=
+    Option.some.inj (hslot.symm.trans hLeaf)
+  have hzero : vin.appTag = List.replicate 4 0#64 := vin.hrealStandard hreal
+  exact pool5_distinct_note_openings_collision
+    vin.asset (ownerRoot5 (pkPrf5 vin.skSpend) vin.guardRoot) vin.appTag vin.salt
+    a own tag salt vin.amt amt
+    vin.hasset rfl vin.happ vin.hsalt ha ho ht hs hcm
+    (fun heq => htyped ((congrArg (fun x => x.2.2.2.1) heq).symm.trans hzero))
 
 /-! ## `WPRG` v1 Emission -/
 
 /-- Production depth-12 `DRGPOOL5` `2-in / 3-out` circuit (`11,982` words, `37` public words). -/
 def pool5SpendCircuit12 : SlabCircuit := pool5SpendCircuit pool5Depth
 
+/-- Canonical `WPRG` v1 bytes of `pool5SpendCircuit d` (`37` public words at offset `0`). -/
+def pool5SpendWprgAt (d : Nat) : ByteArray :=
+  encodeSlabCircuitWprg (pool5SpendCircuit d) 37 0 37
+
 /-- `WPRG` v1 bytes of `pool5SpendCircuit12`. -/
 def pool5SpendWprg : ByteArray :=
-  encodeSlabCircuitWprg pool5SpendCircuit12 37 0 37
+  pool5SpendWprgAt pool5Depth
+
+/-- Emit `pool5SpendWprgAt d` to `outPath`. -/
+def emitPool5SpendWprg (d : Nat) (outPath : String) : IO Unit := do
+  let c := pool5SpendCircuit d
+  let bytes := pool5SpendWprgAt d
+  IO.FS.writeBinFile outPath bytes
+  IO.println s!"pool5-spend d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
 end PanZk.Authmesh.Pool5Spend
+
+#assert_std_axioms
+  PanZk.Authmesh.Pool5Spend.pool5Note_msg_bytes
+  PanZk.Authmesh.Pool5Spend.pool5Nullifier_msg_bytes
+  PanZk.Authmesh.Pool5Spend.ownerRoot5_msg_bytes
+  PanZk.Authmesh.Pool5Spend.pool5SpendCircuit_sat_implies_valid
+  PanZk.Authmesh.Pool5Spend.slotResolved_of_member
+  PanZk.Authmesh.Pool5Spend.pool5SpendCircuit_sound
+  PanZk.Authmesh.Pool5Spend.pool5_distinct_note_openings_collision
+  PanZk.Authmesh.Pool5Spend.pool5_scope_separation_collision
+  PanZk.Authmesh.Pool5Spend.tooth_spend_typed_note_unsat
+  PanZk.Authmesh.Pool5Spend.tooth_spend_typed_note_pool_collision

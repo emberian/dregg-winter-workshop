@@ -25,7 +25,6 @@ use dark_3pc_core::mpc::ring::linear::Codes;
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
 use serde::{Deserialize, Serialize};
 
-use crate::attn_rns::rope_f64_cfg;
 use crate::backend::{ClearProjectionBackend, LocalClearMatmul};
 use crate::config::{
     AlgebraicProfile, BonsaiConfig, FfnMode, LayerKind, MixerMode, MtpConfig, NormMode, NormPolicy,
@@ -34,7 +33,7 @@ use crate::config::{
 use crate::fast_lm_head::{
     apply_gguf_col_quant_argmax_fast, apply_gguf_col_quant_rows_fast, apply_gguf_col_quant_topk_fast,
     apply_gguf_fp32_argmax_fast, apply_gguf_fp32_rows_fast, apply_gguf_fp32_topk_fast,
-    GgufWeightQuant, GgufWeightView, ScaleQuantMode,
+    decode_ptq1_trit_block, decode_q4_0_block, GgufWeightQuant, GgufWeightView, ScaleQuantMode,
 };
 use crate::hadamard::{f16_to_f32, signed_fwht_f32, GROUP};
 use crate::layer::{FN, FQ, FX};
@@ -46,10 +45,9 @@ pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q4_0: u32 = 2;
 pub const GGML_TYPE_PTQ1_0: u32 = 143;
 
-pub const PTQ1_0_BLOCK_ELEMS: usize = 128;
-pub const PTQ1_0_BLOCK_BYTES: usize = 28;
-pub const Q4_0_BLOCK_ELEMS: usize = 32;
-pub const Q4_0_BLOCK_BYTES: usize = 18;
+pub use crate::fast_lm_head::{
+    PTQ1_0_BLOCK_BYTES, PTQ1_0_BLOCK_ELEMS, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMS,
+};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_VERSION: u32 = 3;
@@ -103,17 +101,7 @@ pub fn f32_to_f16(val: f32) -> u16 {
 #[inline]
 pub fn unpack_ptq1_0_block(raw: &[u8; PTQ1_0_BLOCK_BYTES]) -> ([i8; PTQ1_0_BLOCK_ELEMS], f32) {
     let mut trits = [0i8; PTQ1_0_BLOCK_ELEMS];
-    let powers = [1u8, 3, 9, 27, 81];
-    let mut idx = 0usize;
-    for (strip, planes) in [(&raw[..16], 5usize), (&raw[16..24], 5), (&raw[24..26], 4)] {
-        for &power in &powers[..planes] {
-            for &b in strip {
-                let digit = b.wrapping_mul(power);
-                trits[idx] = (((u16::from(digit) * 3) >> 8) as i16 - 1) as i8;
-                idx += 1;
-            }
-        }
-    }
+    decode_ptq1_trit_block(&raw[..26], &mut trits);
     let scale = f16_to_f32(u16::from_le_bytes([raw[26], raw[27]]));
     (trits, scale)
 }
@@ -206,15 +194,14 @@ pub fn decode_q4_0_matrix(raw: &[u8], k: usize, n: usize) -> Result<Vec<f32>, St
         return Err(format!("Q4_0 byte len {} != expected {expected}", raw.len()));
     }
     let mut out = vec![0f32; n * k];
+    let mut nibs = [0i8; Q4_0_BLOCK_ELEMS];
     for row in 0..n {
         for bl in 0..kb {
             let blk = &raw[(row * kb + bl) * Q4_0_BLOCK_BYTES..][..Q4_0_BLOCK_BYTES];
-            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let d = decode_q4_0_block(blk, &mut nibs);
             let dst = &mut out[row * k + bl * Q4_0_BLOCK_ELEMS..][..Q4_0_BLOCK_ELEMS];
-            for j in 0..16 {
-                let b = blk[2 + j];
-                dst[j] = (((b & 0x0F) as i8 - 8) as f32) * d;
-                dst[16 + j] = (((b >> 4) as i8 - 8) as f32) * d;
+            for j in 0..Q4_0_BLOCK_ELEMS {
+                dst[j] = f32::from(nibs[j]) * d;
             }
         }
     }
@@ -776,17 +763,7 @@ pub fn apply_norm_mode(x: &[f32], w: &[f32], dim: usize, eps: f64, mode: NormMod
             }
             out
         }
-        NormMode::RmsNorm => {
-            let mut out = vec![0f32; x.len()];
-            for (xr, or) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
-                let ss: f64 = xr.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-                let inv = 1.0 / (ss / (dim as f64) + eps).sqrt();
-                for ((o, &v), &g) in or.iter_mut().zip(xr).zip(w) {
-                    *o = (f64::from(v) * inv * f64::from(g)) as f32;
-                }
-            }
-            out
-        }
+        NormMode::RmsNorm => crate::trunk::rmsnorm_eps(x, w, dim, eps),
     }
 }
 
@@ -823,23 +800,9 @@ fn dense_linear_f32(x: &[f32], w: &[f32], rows: usize, in_dim: usize, out_dim: u
     out
 }
 
+#[inline]
 fn apply_partial_rope_f32(x: &mut [f32], rows: usize, heads: usize, head_dim: usize, rot_dim: usize, theta: f64, pos0: usize) {
-    if rot_dim == 0 {
-        return;
-    }
-    let mut tmp = vec![0f64; head_dim];
-    for r in 0..rows {
-        for h in 0..heads {
-            let base = (r * heads + h) * head_dim;
-            for d in 0..head_dim {
-                tmp[d] = f64::from(x[base + d]);
-            }
-            rope_f64_cfg(&mut tmp, pos0 + r, rot_dim, theta);
-            for d in 0..head_dim {
-                x[base + d] = tmp[d] as f32;
-            }
-        }
-    }
+    crate::trunk::apply_partial_rope_f32(x, heads, head_dim, rot_dim, theta, pos0, rows);
 }
 
 // ---------------------------------------------------------------------------
@@ -2986,8 +2949,14 @@ pub struct CrossLangParityReport {
 /// Load a `GoldenParityBundle` JSON exported by Python `bonsai_algebraic.verify_parity`, execute the
 /// referenced `PTQ1_0` GGUF natively in Rust [`AlgebraicBonsaiModel`], and verify `< tol` parity!
 pub fn verify_golden_parity_json(json_path: &Path, tol: f32) -> Result<CrossLangParityReport, String> {
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(format!("invalid parity tolerance tol={tol}"));
+    }
     let raw = std::fs::read_to_string(json_path).map_err(|e| format!("read {}: {e}", json_path.display()))?;
     let bundle: GoldenParityBundle = serde_json::from_str(&raw).map_err(|e| format!("parse golden JSON: {e}"))?;
+    if bundle.token_ids.is_empty() {
+        return Err("golden parity bundle token_ids must not be empty".into());
+    }
     let model = AlgebraicBonsaiModel::load_from_gguf(Path::new(&bundle.gguf_path))?;
 
     let mut st = model.new_state();
@@ -2996,38 +2965,80 @@ pub fn verify_golden_parity_json(json_path: &Path, tol: f32) -> Result<CrossLang
     let d = model.config.hidden_size;
     let v = model.config.vocab_size;
 
-    let last_hidden = &out.hidden[(t - 1) * d..t * d];
-    let hidden_last_max_diff = last_hidden
-        .iter()
-        .zip(&bundle.expected_hidden_last)
-        .map(|(&a, &b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let checked_max_diff = |got: &[f32], exp: &[f32], label: &str| -> Result<f32, String> {
+        if got.len() != exp.len() {
+            return Err(format!("{label} length mismatch: got {}, expected {}", got.len(), exp.len()));
+        }
+        if exp.is_empty() {
+            return Err(format!("{label} expected vector must not be empty"));
+        }
+        let mut mx = 0.0f32;
+        for (idx, (&a, &b)) in got.iter().zip(exp).enumerate() {
+            if !a.is_finite() || !b.is_finite() {
+                return Err(format!("{label}[{idx}] non-finite value: got={a}, expected={b}"));
+            }
+            let diff = (a - b).abs();
+            if !diff.is_finite() {
+                return Err(format!("{label}[{idx}] non-finite diff"));
+            }
+            if diff > mx {
+                mx = diff;
+            }
+        }
+        Ok(mx)
+    };
 
+    let last_hidden = &out.hidden[(t - 1) * d..t * d];
+    let hidden_last_max_diff =
+        checked_max_diff(last_hidden, &bundle.expected_hidden_last, "expected_hidden_last")?;
+
+    if bundle.expected_logits_all.len() != t {
+        return Err(format!(
+            "expected_logits_all row count {} != token count {t}",
+            bundle.expected_logits_all.len()
+        ));
+    }
     let mut logits_all_max_diff = 0.0f32;
     for (r, exp_row) in bundle.expected_logits_all.iter().enumerate() {
         let got_row = &out.logits[r * v..(r + 1) * v];
-        for (&a, &b) in got_row.iter().zip(exp_row) {
-            logits_all_max_diff = logits_all_max_diff.max((a - b).abs());
+        let row_diff = checked_max_diff(got_row, exp_row, "expected_logits_all")?;
+        if row_diff > logits_all_max_diff {
+            logits_all_max_diff = row_diff;
         }
     }
 
     let mut mtp_logits_last_max_diff = 0.0f32;
     if let Some(ref exp_mtp) = bundle.expected_mtp_logits_last {
+        if t < 2 {
+            return Err("expected_mtp_logits_last requires at least 2 tokens".into());
+        }
         let mut mtp_kv = AttnKvState::default();
         let mtp_out = model.forward_mtp(&mut mtp_kv, &bundle.token_ids[1..], &out.hidden[..(t - 1) * d], 0)?;
         let sub_t = t - 1;
         let got_mtp_last = &mtp_out.logits[(sub_t - 1) * v..sub_t * v];
-        for (&a, &b) in got_mtp_last.iter().zip(exp_mtp) {
-            mtp_logits_last_max_diff = mtp_logits_last_max_diff.max((a - b).abs());
-        }
+        mtp_logits_last_max_diff = checked_max_diff(got_mtp_last, exp_mtp, "expected_mtp_logits_last")?;
     }
 
     // Multi-step stateful `trunk_state` + `mtp_kv` parity check across advancing `pos0`!
+    if bundle.stateful_mtp_chunks.is_some() != bundle.expected_stateful_mtp_logits_all.is_some() {
+        return Err("stateful_mtp_chunks and expected_stateful_mtp_logits_all must be provided together".into());
+    }
     let mut stateful_mtp_max_diff = 0.0f32;
     if let (Some(ref chunks), Some(ref exp_rows)) = (
         &bundle.stateful_mtp_chunks,
         &bundle.expected_stateful_mtp_logits_all,
     ) {
+        if chunks.is_empty() || t < 2 || chunks.contains(&0) {
+            return Err("invalid stateful_mtp_chunks".into());
+        }
+        let total_stepped: usize = chunks.iter().sum();
+        if total_stepped != t - 1 || exp_rows.len() != t - 1 {
+            return Err(format!(
+                "stateful_mtp_chunks sum {total_stepped} / rows {} != t - 1 ({})",
+                exp_rows.len(),
+                t - 1
+            ));
+        }
         let mut st_inc = model.new_state();
         let mut inc_hidden = Vec::with_capacity(t * d);
         let c0 = chunks[0];
@@ -3054,8 +3065,9 @@ pub fn verify_golden_parity_json(json_path: &Path, tol: f32) -> Result<CrossLang
         assert_eq!(mtp_kv.seq_len, t - 1, "stateful mtp_kv.seq_len must match total stepped MTP tokens");
         for (r, exp_row) in exp_rows.iter().enumerate() {
             let got_row = &got_mtp_all[r * v..(r + 1) * v];
-            for (&a, &b) in got_row.iter().zip(exp_row) {
-                stateful_mtp_max_diff = stateful_mtp_max_diff.max((a - b).abs());
+            let row_diff = checked_max_diff(got_row, exp_row, "expected_stateful_mtp_logits_all")?;
+            if row_diff > stateful_mtp_max_diff {
+                stateful_mtp_max_diff = row_diff;
             }
         }
     }

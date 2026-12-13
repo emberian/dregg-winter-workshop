@@ -582,13 +582,13 @@ fn poisoned_updates_are_rejected_and_leave_state_untouched() {
     bad.parts[2].n_x = field::add(bad.parts[2].n_x, 3 * STEP_DEN);
     assert_eq!(bad.verify(), Err(IngestReject::Inconsistent));
     let mut bad = ok.receipt.clone();
-    bad.parts[0].zero = field::add(bad.parts[0].zero, 1);
+    bad.parts[0].zero = bad.parts[0].zero.add(field::Ext3::from_base(1));
     assert_eq!(bad.verify(), Err(IngestReject::Inconsistent));
     let mut bad = ok.receipt.clone();
     for p in bad.parts.iter_mut() {
         p.reject = Some(IngestReject::NotBits);
     }
-    bad.parts[1].zero = field::add(bad.parts[1].zero, 9);
+    bad.parts[1].zero = bad.parts[1].zero.add(field::Ext3::from_base(9));
     assert_eq!(bad.verify(), Err(IngestReject::NotBits));
     let mut enc = ok.receipt.to_dcbor();
     let last = enc.len() - 1;

@@ -7,9 +7,9 @@
 //! royalty, protocol treasury fee, worker payout with `$DREGG` bond auto-compounding).
 
 use dreggference_wire::anon_pool::{
-    check_spend_receipt, AnonPoolState, OpenAnonPoolTabArgs, PoolNullifierRecord, PoolOpenClaim,
-    PoolSpendGate, POOL_VAULT_STATE_LEN, SEED_ANON_POOL, SEED_POOL_NULLIFIER,
-    ZK_OP_FINALIZE_EPHEMERAL_CLOSE,
+    check_spend_receipt_min_tier, AnonPoolState, OpenAnonPoolTabArgs, PoolNullifierRecord,
+    PoolOpenClaim, PoolSpendGate, POOL_VAULT_STATE_LEN, SEED_ANON_POOL, SEED_POOL_NULLIFIER,
+    ZK_OP_FINALIZE_EPHEMERAL_CLOSE, ZK_RECEIPT_TIER,
 };
 use dreggference_wire::protocol::{
     compute_payment_split, DreggError, ModelRecord, OperatorBond, PaymentSplit, ProtocolConfig,
@@ -633,7 +633,7 @@ pub(crate) fn refund_token_vault(
 }
 
 // =================================================================================================
-// `DRGPOOL2` unlinkable escrow opening (`OPEN_ANON_POOL_TAB`, opcode `19`)
+// `DRGPOOL4` unlinkable escrow opening (`OPEN_ANON_POOL_TAB`, opcode `19`)
 // =================================================================================================
 
 /// Consume the verified pool-spend proof for `claim`: invoke the pinned verifier's zero-rent
@@ -666,13 +666,15 @@ fn require_spend_receipt(
     )?;
     let returned =
         pinocchio::cpi::get_return_data().ok_or(err(DreggError::AnonPoolUnprovenOpen))?;
-    check_spend_receipt(
+    check_spend_receipt_min_tier(
         gate,
         claim,
         program.as_array(),
+        ZK_RECEIPT_TIER,
         returned.program_id().as_array(),
         returned.as_slice(),
     )
+    .map(|_| ())
     .map_err(|e| err(DreggError::from(e)))
 }
 
@@ -883,7 +885,7 @@ fn finalize_open_anon_pool_tab(
     })
 }
 
-/// Open an unlinkable SOL `DRGTAB01` escrow directly from a `DRGPOOL2` anonymous pool vault,
+/// Open an unlinkable SOL `DRGTAB01` escrow directly from a `DRGPOOL4` anonymous pool vault,
 /// creating the `[b"poolnull", pool_id, nullifier]` [`PoolNullifierRecord`] PDA and funding the
 /// escrow with `pool.denomination` lamports (zero link between depositor / `qsag` vault and the
 /// escrow). The escrow's committed payer is `refund_owner`.

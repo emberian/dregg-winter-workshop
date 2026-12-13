@@ -685,7 +685,9 @@ quantum bound (`dsig-binfield/src/accounting.rs`).
   second committed oracle and the out-of-domain sample [E, the coordinating session's]. Its
   `sqrt(log N)` result is for accumulation and at `2^24` is not below its own rate-1/4 Merkle
   accumulation (about 5k hashes a step, against 4,416 permutations to verify our whole `2^27`
-  opening). **Verdict: the Merkle-opening format is not designed around it.** The idea worth
+  opening). **Verdict: the Merkle-opening format is not designed around it** (nor is standalone
+  mutable dynamic state, where `AjtaiVerkle71` and single-tree `OpeningEncoding::CanopyPaths` in
+  `wire.md` §3.3 strictly dominate 2026/2790's two-oracle + OOD construction). The idea worth
   keeping is the one of section 4.1 (c): reduce a check to a claim the surrounding protocol
   batches or carries.
 * **Flock** (2026/1329): section 4.4; measured 252k Keccak a second on 10 threads of an M4 Max,

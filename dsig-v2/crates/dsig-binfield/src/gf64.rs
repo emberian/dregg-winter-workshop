@@ -59,8 +59,11 @@ pub const fn reduce128(x: u128) -> u64 {
 }
 
 /// An element of `GF(2^64) = GF(2)[X] / (X^64 + X^4 + X^3 + X + 1)`.
+#[repr(transparent)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GF2_64(pub u64);
+
+const _: () = assert!(core::mem::size_of::<GF2_64>() == 8 && core::mem::align_of::<GF2_64>() == 8);
 
 impl fmt::Debug for GF2_64 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

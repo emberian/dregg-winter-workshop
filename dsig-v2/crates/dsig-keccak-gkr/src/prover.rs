@@ -10,7 +10,7 @@ use dsig_field::keccak::State;
 use dsig_field::keccak::RC;
 use dsig_field::par;
 
-use crate::layer::{Claim, Shape, iota_shift, prove_layer};
+use crate::layer::{Claim, GkrChannel, Shape, iota_shift, prove_layer_with};
 use crate::layout::{ROW_VARS, ROWS, STATE_BITS, Trace, Variant, stacked_boundary_words};
 use crate::proof::GkrProof;
 use crate::sumcheck::fold_instances_bitsliced;
@@ -109,6 +109,33 @@ pub fn prove(
     (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
 }
 
+/// Prove `Keccak-p` on `inputs` (`inputs.len()` a power of two) from a caller-bound initial GKR
+/// point `r0` over [`GkrChannel`] `ch`. `GkrProof` carries the sent (possibly padded) messages,
+/// while `BoundaryStates` carries the true unpadded boundary evaluations.
+pub fn prove_with_r0<C: GkrChannel>(
+    variant: Variant,
+    inputs: &[State],
+    r0: &[BinExt],
+    ch: &mut C,
+) -> (BoundaryStates, GkrProof) {
+    let (trace, outputs, midpoints) = Trace::build(variant, inputs);
+    let (proof, top_point, bottom_point, true_top, true_below) =
+        prove_trace_with_r0(variant, &trace, r0, ch);
+    let claims = if variant.mixed() {
+        vec![
+            BoundaryClaim { table: Boundary::Output, point: top_point.clone(), value: true_top[1] },
+            BoundaryClaim { table: Boundary::Midpoint, point: top_point.clone(), value: true_top[0] },
+            BoundaryClaim { table: Boundary::Midpoint, point: bottom_point.clone(), value: true_below[1] },
+            BoundaryClaim { table: Boundary::Input, point: bottom_point.clone(), value: true_below[0] },
+        ]
+    } else {
+        vec![
+            BoundaryClaim { table: Boundary::Output, point: top_point.clone(), value: true_top[0] },
+            BoundaryClaim { table: Boundary::Input, point: bottom_point.clone(), value: true_below[0] },
+        ]
+    };
+    (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
+}
 /// Commit `inputs` and `outputs` into one 1-bit-per-bit `TurboSHAKE400` Merkle tree (`BinPcs`),
 /// prove the batched Keccak GKR (binding `(target, commitment.root)` before squeezing challenges),
 /// and discharge both `Input` and `Output` boundary claims in a single `BinPcs` opening.
@@ -194,36 +221,59 @@ pub(crate) fn prove_trace_inner(
     let log_halves = total_halves.trailing_zeros() as usize;
     let mixed = variant.mixed();
     let log_instances = log_halves - mixed as usize;
+    let n = ROW_VARS + log_halves;
+    bind_params(transcript, variant, log_instances, boundary_statement);
+    let r0 = transcript.challenge_exts(n);
+    let (proof, top_pt, bot_pt, _, _) = prove_trace_with_r0(variant, trace, &r0, transcript);
+    (proof, top_pt, bot_pt)
+}
+
+#[allow(clippy::type_complexity)]
+fn prove_trace_with_r0<C: GkrChannel>(
+    variant: Variant,
+    trace: &Trace,
+    r0: &[BinExt],
+    ch: &mut C,
+) -> (GkrProof, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
+    let total_halves = trace.total_halves;
+    let log_halves = total_halves.trailing_zeros() as usize;
+    let mixed = variant.mixed();
+    let log_instances = log_halves - mixed as usize;
     let count = 1usize << log_instances;
     let n = ROW_VARS + log_halves;
+    assert_eq!(r0.len(), n);
     let shape = Shape::new(log_instances, mixed);
     let rounds = trace.rounds;
 
-    bind_params(transcript, variant, log_instances, boundary_statement);
-    let r0 = transcript.challenge_exts(n);
     let eval_at = |layer: usize, start: usize, len: usize, pt: &[BinExt]| -> BinExt {
         let v = fold_instances_bitsliced(trace, layer, start, len, &pt[ROW_VARS..]);
         mle_eval(&v, &pt[..ROW_VARS])
     };
-    let top = if mixed {
+    let true_top = if mixed {
         let p = &r0[..n - 1];
         vec![eval_at(rounds, 0, count, p), eval_at(rounds, count, count, p)]
     } else {
-        vec![eval_at(rounds, 0, count, &r0)]
+        vec![eval_at(rounds, 0, count, r0)]
     };
-    transcript.absorb_ext(b"keccak-gkr/top", &top);
-    let top_point = if mixed { r0[..n - 1].to_vec() } else { r0.clone() };
-    let mut claim = first_claim(&r0, shape, combine_halves(&top, r0[n - 1]));
+    let sent_top = ch.send(b"keccak-gkr/top", &true_top);
+    let top_point = if mixed { r0[..n - 1].to_vec() } else { r0.to_vec() };
+    let mut claim = first_claim(r0, shape, combine_halves(&true_top, r0[n - 1]));
 
     let mut layers = Vec::with_capacity(rounds);
     for l in (1..=rounds).rev() {
         claim.value ^= iota_shift(&claim, &layer_rcs(variant, l));
-        let (lp, next) = prove_layer(trace, l, shape, &claim, transcript);
+        let (lp, next) = prove_layer_with(trace, l, shape, &claim, ch);
         layers.push(lp);
         claim = next;
     }
-    let (bottom, below, bottom_point) = prove_inputs(trace, shape, mixed, &claim, transcript);
-    (GkrProof { variant, log_instances: log_instances as u8, top, layers, bottom, below }, top_point, bottom_point)
+    let (bottom, sent_below, true_below, bottom_point) = prove_inputs_with(trace, shape, mixed, &claim, ch);
+    (
+        GkrProof { variant, log_instances: log_instances as u8, top: sent_top, layers, bottom, below: sent_below },
+        top_point,
+        bottom_point,
+        true_top,
+        true_below,
+    )
 }
 
 /// The claim the layers start from: the multilinear extension of the top layer at `r0`
@@ -239,13 +289,13 @@ pub fn first_claim(r0: &[BinExt], shape: Shape, value: BinExt) -> Claim {
 /// fold the packs at the claim's pack point (the segment apart), then a sum-check over the
 /// positions and places of `mu(i) w(j) F(i, j)`. Returns the rounds, the boundary values
 /// (`Input`, then `Midpoint` when checkpointed) and the point.
-fn prove_inputs(
+fn prove_inputs_with<C: GkrChannel>(
     trace: &Trace,
     shape: Shape,
     mixed: bool,
     claim: &Claim,
-    t: &mut BinTranscript,
-) -> (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
+    ch: &mut C,
+) -> (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
     let rest = if mixed { &claim.point[..shape.y_vars - 1] } else { &claim.point[..] };
     let segments = 1 + mixed as usize;
     let tables: Vec<Vec<BinExt>> = (0..segments).map(|seg| pack_fold(trace, shape, seg, rest)).collect();
@@ -263,9 +313,9 @@ fn prove_inputs(
     for _ in 0..ROW_VARS + shape.pack_vars {
         let [c0, c2] = dsig_binfield::ext::pair_products_c02(&wt, &f);
         let c1 = value ^ c2;
-        rounds.extend_from_slice(&[c0, c2]);
-        t.absorb_ext(LABEL_INPUT_ROUND, &[c0, c2]);
-        let x = t.challenge_ext();
+        let sent = ch.send(LABEL_INPUT_ROUND, &[c0, c2]);
+        rounds.extend_from_slice(&sent);
+        let x = ch.draw();
         value = c0 ^ x * (c1 ^ x * c2);
         rho.push(x);
         wt = fold(&wt, x);
@@ -274,11 +324,11 @@ fn prove_inputs(
             *p = fold(p, x);
         }
     }
-    let below: Vec<BinExt> = parts.iter().map(|p| p[0]).collect();
+    let true_below: Vec<BinExt> = parts.iter().map(|p| p[0]).collect();
     debug_assert_eq!(value, wt[0] * f[0], "the input rounds keep the claim");
-    t.absorb_ext(LABEL_INPUT_VALUES, &below);
+    let sent_below = ch.send(LABEL_INPUT_VALUES, &true_below);
     let point = rho.into_iter().chain(rest.iter().copied()).collect();
-    (rounds, below, point)
+    (rounds, sent_below, true_below, point)
 }
 
 pub(crate) const LABEL_INPUT_ROUND: &[u8] = b"keccak-gkr/input";

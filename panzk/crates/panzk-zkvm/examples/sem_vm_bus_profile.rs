@@ -32,6 +32,7 @@
 use std::time::Instant;
 
 use dsig_binfield::{BinTarget, BinZkProfile};
+use dsig_slab::zk::ZkPcsMode;
 use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemVmBinPcsProof, SemVmProgram, SemVmZkProof};
 
 fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
@@ -74,7 +75,7 @@ fn merkle_path(arena: &mut Vec<u64>, depth: usize) -> (u64, u64) {
     (leaf_ptr, next)
 }
 
-fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, target: BinTarget) {
+fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk_mode: Option<ZkPcsMode>, target: BinTarget) {
     println!("\n=== {label} ===");
     println!(
         "activations {:?}, arena words {}, arena queries {}, hash ops {}",
@@ -122,19 +123,23 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
     }
 
     dsig_field::par::trace_reset();
-    if zk {
-        zk_table_report(prog, exec);
+    if let Some(mode) = zk_mode {
+        let profile = match target {
+            BinTarget::Qrom128 => BinZkProfile::Standard128,
+            _ => BinZkProfile::Everyday80,
+        };
+        zk_table_report(prog, exec, mode);
         let t0 = Instant::now();
         let traffic0 = dsig_field::traffic::snapshot();
-        let proof = prog.prove_zk(exec, BinZkProfile::Everyday80, [0x5a; 32]).expect("prove zk");
+        let proof = prog.prove_zk_with_mode_with_fixed_seed_for_testing(exec, profile, mode, [0x5a; 32]).expect("prove zk");
         let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
         let traffic = dsig_field::traffic::snapshot().since(traffic0);
         let t1 = Instant::now();
-        prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &proof).expect("verify zk");
+        prog.verify_zk_with_mode(&exec.statement, profile, mode, &proof).expect("verify zk");
         let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
         zk_bytes_report(&proof);
         println!("digest {}", hex(&dsig_field::keccak::keccak256(format!("{proof:?}").as_bytes())));
-        println!("zk prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
+        println!("zk ({mode:?}, {profile:?}) prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
         println!("traffic {traffic}");
         print_par_trace();
         return;
@@ -167,8 +172,8 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
 /// blinding rows; a `*_blind` segment is blinding; every other segment is witness; the rest of
 /// the table is padding. The hiding table is committed whole (no tiling), and the spine doubles
 /// it with a `b = 1` half that is zero past its sparse prefix.
-fn zk_table_report(prog: &SemVmProgram, exec: &SemExecution) {
-    let layout = prog.zk_layout(exec).expect("zk layout");
+fn zk_table_report(prog: &SemVmProgram, exec: &SemExecution, mode: ZkPcsMode) {
+    let layout = prog.zk_layout_with_mode(exec, mode).expect("zk layout");
     let total = 1u64 << layout.bit_vars();
     let (mut data, mut blind) = (0u64, 0u64);
     for s in layout.segments() {
@@ -235,13 +240,17 @@ fn zk_bytes_report(p: &SemVmZkProof) {
         ("regions", p.regions.inner().byte_len() + p.regions.added_bytes()),
         ("fields", p.fields.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
         ("keccak", p.keccak.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
-        ("intmul", p.intmul.as_ref().map_or(0, |x| x.byte_len())),
+        ("intmul", p.intmul.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("exec_link", p.exec_link.inner().byte_len() + p.exec_link.added_bytes()),
         ("wide_exec", p.wide_exec_links.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
         ("arena_link", p.arena_link.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("hash_link", p.hash_link.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("adjacent", p.adjacent.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
-        ("wiring", p.wiring.byte_len()),
+        ("perm", p.perm.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
+        ("companions", p.companions.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
+        ("aligned", p.aligned.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
+        ("wiring", p.wiring.inner().byte_len() + p.wiring.added_bytes()),
+        ("channels", p.channels.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
     ];
     let total = p.byte_len();
     println!("zk proof {total} B:");
@@ -252,7 +261,11 @@ fn zk_bytes_report(p: &SemVmZkProof) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let zk = args.iter().any(|a| a == "zk");
+    let zk_mode = if args.iter().any(|a| a == "zk" || a == "uniform") {
+        Some(ZkPcsMode::Uniform)
+    } else {
+        None
+    };
     let target = if args.iter().any(|a| a == "qrom") {
         BinTarget::Qrom128
     } else if args.iter().any(|a| a == "conventional") {
@@ -274,7 +287,7 @@ fn main() {
             let mut arena = Vec::new();
             let root = sample_tree(&mut arena, depth, 0x1234_5678_9ABC_DEF0);
             let exec = prog.execute(0, root, 0, 1 << 40, [1, 2, 3, 4], arena).expect("execute");
-            report(&format!("tree depth {depth}"), &prog, &exec, zk, target);
+            report(&format!("tree depth {depth}"), &prog, &exec, zk_mode, target);
         }
     }
     if which == "merkle" || which == "both" {
@@ -283,7 +296,7 @@ fn main() {
             let mut arena = Vec::new();
             let (leaf, head) = merkle_path(&mut arena, depth);
             let exec = prog.execute(0, leaf, head, 1 << 40, [5, 6, 7, 8], arena).expect("execute");
-            report(&format!("merkle depth {depth}"), &prog, &exec, zk, target);
+            report(&format!("merkle depth {depth}"), &prog, &exec, zk_mode, target);
         }
     }
 }

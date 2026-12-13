@@ -20,8 +20,8 @@
 //! coefficients), so its increments are the per-step accepted lengths. Closing that needs the committed length hidden
 //! (secret positions) or a fixed-advance commit policy; neither is part of this module.
 
-use crate::bonsai_ternary_pouw::{f16_to_f32, signed_fwht_f32, BonsaiPacked, GROUP, HADAMARD_BLOCK};
-use crate::par::par_map;
+use bonsai_model::hadamard::{f16_to_f32, BonsaiPacked, GROUP, HADAMARD_BLOCK};
+use bonsai_model::model::{PackedTernary, Proj};
 
 /// Default verify batch size: a depth-4 / branch-2 tree of eight rows.
 pub const DEFAULT_T: usize = 8;
@@ -34,16 +34,10 @@ pub const DEFAULT_BRANCH: usize = 2;
 // The head
 // =====================================================================================================================
 
-/// A ternary projection `W[j, c] = t[j, c] s[j, c / 128]`, `vocab x hidden`, two bits per weight (the pack's own words:
-/// `words[j * hidden / 16 + w]` holds inputs `16 w .. 16 w + 16` of output `j`, lane `l` at bits `2l, 2l + 1`,
-/// `code = t + 1`), group scales in `f32` (the pack's `f16`, widened), and the input rotation `H_1024 (signs * x) / 32`
-/// applied like every other projection of the model. A `5120 x 248,320` head is `318 MB` of words plus `32 MB` of scales.
+/// A ternary projection `W[j, c] = t[j, c] s[j, c / 128]`, `vocab x hidden`, backed directly by
+/// canonical [`bonsai_model::model::PackedTernary`] + SIMD [`bonsai_model::fast_lm_head`].
 pub struct EdgeHeadWeights {
-    words: Vec<u32>,
-    scales: Vec<f32>,
-    signs: Vec<i8>,
-    vocab: usize,
-    hidden: usize,
+    inner: PackedTernary,
 }
 
 impl EdgeHeadWeights {
@@ -68,7 +62,15 @@ impl EdgeHeadWeights {
         if p.words.iter().any(|&w| w & (w >> 1) & 0x5555_5555 != 0) {
             return Err("code 3 present: not ternary".into());
         }
-        Ok(Self { words: p.words.to_vec(), scales: p.scales.iter().map(|&h| f16_to_f32(h)).collect(), signs: signs.to_vec(), vocab: n, hidden: k })
+        Ok(Self {
+            inner: PackedTernary {
+                words: p.words.to_vec(),
+                scales: p.scales.iter().map(|&h| f16_to_f32(h)).collect(),
+                signs: signs.to_vec(),
+                rows: n,
+                cols: k,
+            },
+        })
     }
 
     /// From ternary codes (`vocab x hidden`, row-major, in `{-1, 0, 1}`) and `f32` group scales (`vocab x hidden / 128`).
@@ -83,92 +85,53 @@ impl EdgeHeadWeights {
             .chunks_exact(16)
             .map(|lane| lane.iter().enumerate().fold(0u32, |w, (l, &c)| w | (((c + 1) as u32) << (2 * l))))
             .collect();
-        Ok(Self { words, scales: scales.to_vec(), signs: signs.to_vec(), vocab, hidden })
+        Ok(Self {
+            inner: PackedTernary {
+                words,
+                scales: scales.to_vec(),
+                signs: signs.to_vec(),
+                rows: vocab,
+                cols: hidden,
+            },
+        })
     }
 
     pub fn vocab(&self) -> usize {
-        self.vocab
+        self.inner.rows
     }
 
     pub fn hidden(&self) -> usize {
-        self.hidden
+        self.inner.cols
     }
 
     /// Bytes held (words, scales, signs).
     pub fn bytes(&self) -> usize {
-        4 * self.words.len() + 4 * self.scales.len() + self.signs.len()
+        self.inner.bytes()
     }
 
     /// Ternary weights of output row `j`, in `{-1, 0, 1}`.
     pub fn row_codes(&self, j: usize, out: &mut [i8]) {
-        assert_eq!(out.len(), self.hidden);
-        let wpr = self.hidden / 16;
-        for (w, &word) in self.words[j * wpr..(j + 1) * wpr].iter().enumerate() {
-            for lane in 0..16 {
-                out[16 * w + lane] = ((word >> (2 * lane)) & 3) as i8 - 1;
-            }
-        }
+        self.inner.row_codes(j, out);
     }
 
-    /// `y = x W^T` for already-rotated `x` (`t x hidden`): group sums in `f32`, groups combined in `f64` (the arithmetic of
-    /// the model's other projections, bit for bit).
+    /// `y = x W^T` for already-rotated `x` (`t x hidden`), delegating to canonical SIMD
+    /// [`PackedTernary::apply`].
     pub fn apply(&self, x: &[f32], t: usize) -> Vec<f32> {
-        assert_eq!(x.len(), t * self.hidden);
-        let (n, k, g) = (self.vocab, self.hidden, self.hidden / GROUP);
-        let blocks = par_map(n.div_ceil(64), |cb| {
-            let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
-            let mut out = vec![0f32; t * (n1 - n0)];
-            let mut cr = vec![0i8; k];
-            for j in n0..n1 {
-                self.row_codes(j, &mut cr);
-                let sr = &self.scales[j * g..(j + 1) * g];
-                for r in 0..t {
-                    let xr = &x[r * k..(r + 1) * k];
-                    let mut acc = 0f64;
-                    for gi in 0..g {
-                        let mut s = 0f32;
-                        for c in gi * GROUP..(gi + 1) * GROUP {
-                            s += cr[c] as f32 * xr[c];
-                        }
-                        acc += s as f64 * sr[gi] as f64;
-                    }
-                    out[r * (n1 - n0) + (j - n0)] = acc as f32;
-                }
-            }
-            out
-        });
-        let mut y = vec![0f32; t * n];
-        for (cb, blk) in blocks.into_iter().enumerate() {
-            let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
-            for r in 0..t {
-                y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
-            }
-        }
-        y
+        self.inner.apply(x, t)
     }
 
     /// Rotate each row (`H_1024 (signs * x) / 32`), then [`EdgeHeadWeights::apply`].
     pub fn apply_rotated(&self, x: &[f32], t: usize) -> Vec<f32> {
-        assert_eq!(x.len(), t * self.hidden);
-        let mut xr = x.to_vec();
-        for r in 0..t {
-            signed_fwht_f32(&mut xr[r * self.hidden..(r + 1) * self.hidden], &self.signs, HADAMARD_BLOCK);
-        }
-        self.apply(&xr, t)
+        self.inner.apply_rotated(x, t)
     }
 }
 
-/// `x / sqrt(mean(x^2) + eps) * w` per row (`w` as stored: the pack keeps `1 + w`).
+/// `x / sqrt(mean(x^2) + eps) * w` per row (`w` as stored: the pack keeps `1 + w`),
+/// delegating to canonical [`bonsai_model::trunk::rmsnorm_eps`].
 pub fn rmsnorm_rows(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let d = w.len();
     assert!(d > 0 && x.len() % d == 0);
-    let mut out = Vec::with_capacity(x.len());
-    for row in x.chunks_exact(d) {
-        let ms = row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / d as f64;
-        let inv = 1.0 / (ms + eps as f64).sqrt();
-        out.extend(row.iter().zip(w).map(|(&v, &g)| (v as f64 * inv * g as f64) as f32));
-    }
-    out
+    bonsai_model::trunk::rmsnorm_eps(x, w, d, f64::from(eps))
 }
 
 /// The client's output head: optional final RMSNorm, then the rotated ternary projection, then local `argmax` / `top-k`.
@@ -504,24 +467,24 @@ mod tests {
 
     /// The dense reference: expand the pack with the repo's own `BonsaiPacked::ternary`, rotate with the repo's rotation.
     fn dense_logits(f: &Fixture, x: &[f32], t: usize) -> (Vec<f32>, Vec<f64>) {
+        use bonsai_model::hadamard::signed_fwht_f32;
+        use bonsai_model::model::TernaryProj;
         let (codes, scales) = BonsaiPacked { rows: f.vocab, cols: f.hidden, words: &f.words, scales: &f.s16, biases: &f.b16 }.ternary().unwrap();
         assert_eq!(codes, f.codes);
         let g = f.hidden / GROUP;
-        let (mut exact, mut wide) = (Vec::new(), Vec::new());
+        let exact = TernaryProj {
+            codes: codes.clone(),
+            scales: scales.clone(),
+            signs: f.signs.clone(),
+            rows: f.vocab,
+            cols: f.hidden,
+        }
+        .apply_rotated(x, t);
+        let mut wide = Vec::with_capacity(t * f.vocab);
         for r in 0..t {
             let mut xr = x[r * f.hidden..(r + 1) * f.hidden].to_vec();
             signed_fwht_f32(&mut xr, &f.signs, HADAMARD_BLOCK);
             for j in 0..f.vocab {
-                // The projections' arithmetic: group sums in f32, groups combined in f64.
-                let mut acc = 0f64;
-                for gi in 0..g {
-                    let mut s = 0f32;
-                    for c in gi * GROUP..(gi + 1) * GROUP {
-                        s += codes[j * f.hidden + c] as f32 * xr[c];
-                    }
-                    acc += s as f64 * scales[j * g + gi] as f64;
-                }
-                exact.push(acc as f32);
                 // The mathematical value: W x in f64 with no intermediate rounding.
                 wide.push((0..f.hidden).map(|c| codes[j * f.hidden + c] as f64 * scales[j * g + c / GROUP] as f64 * xr[c] as f64).sum::<f64>());
             }
@@ -543,7 +506,7 @@ mod tests {
             assert!(worst < 1e-3, "{worst} from the f64 value");
             // from_ternary builds the same words.
             let w2 = EdgeHeadWeights::from_ternary(&f.codes, &f.scales, &f.signs, vocab, hidden).unwrap();
-            assert_eq!(w2.words, head.weights.words);
+            assert_eq!(w2.inner.words, head.weights.inner.words);
             assert_eq!(head.argmax_rows(&x, t), got.chunks(vocab).map(argmax).collect::<Vec<_>>());
         }
     }

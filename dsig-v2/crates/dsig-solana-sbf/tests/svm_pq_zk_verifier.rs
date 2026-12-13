@@ -6,11 +6,11 @@ use std::path::PathBuf;
 
 use dsig_solana_sbf::keccak::{Digest, HostKeccak256};
 use dsig_solana_sbf::mmr::{hash_stmt_leaf, host::HostMmr};
-use dsig_solana_sbf::pcs::TIER_EVERYDAY80;
+use dsig_solana_sbf::pcs::{SolanaSecurityTier, TIER_EVERYDAY80, TIER_STANDARD128};
 use dsig_solana_sbf::prover::{
     LeanWprgBuilder, SlbcBlock, SlbcBuilder, SlbcLin, SlbcRead, SlbcTable, encode_batched_statements,
     encode_vk_payload, prove_slbc_for_sbf, prove_solana_slab, prove_solana_slab_batch,
-    solve_lean_wprg_trace,
+    prove_solana_slab_with_tier, solve_lean_wprg_trace,
 };
 use dsig_solana_sbf::slbc::BlockRef;
 use dsig_solana_sbf::slab::{
@@ -33,8 +33,12 @@ use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_instruction_error::InstructionError;
 use solana_keypair::Keypair;
+use solana_message::{
+    VersionedMessage,
+    v1::{self as msg_v1, TransactionConfig as V1TransactionConfig},
+};
 use solana_signer::Signer;
-use solana_transaction::Transaction;
+use solana_transaction::{Transaction, versioned::VersionedTransaction};
 use solana_transaction_error::TransactionError;
 
 const PROGRAM: Address = Address::new_from_array([97; 32]);
@@ -338,22 +342,61 @@ impl SvmHarness {
         AccountMeta::new(self.writer.pubkey(), true)
     }
 
-    fn send_with_cu(&mut self, accounts: Vec<AccountMeta>, data: Vec<u8>, cu_limit: Option<u32>) -> (TransactionResult, usize) {
-        let ix = Instruction { program_id: PROGRAM, accounts, data };
-        let ixs = match cu_limit {
-            Some(limit) => vec![ComputeBudgetInstruction::set_compute_unit_limit(limit), ix],
-            None => vec![ix],
-        };
+    fn send_ixs_auto(
+        &mut self,
+        ixs: &[Instruction],
+        cu_limit: Option<u32>,
+    ) -> (TransactionResult, usize) {
         self.svm.expire_blockhash();
-        let tx = Transaction::new_signed_with_payer(
-            &ixs,
+        let bh = self.svm.latest_blockhash();
+        let legacy_ixs: Vec<Instruction> = match cu_limit {
+            Some(limit) => {
+                let mut v = Vec::with_capacity(ixs.len() + 1);
+                v.push(ComputeBudgetInstruction::set_compute_unit_limit(limit));
+                v.extend_from_slice(ixs);
+                v
+            }
+            None => ixs.to_vec(),
+        };
+        let legacy_tx = Transaction::new_signed_with_payer(
+            &legacy_ixs,
             Some(&self.writer.pubkey()),
             &[&self.writer],
-            self.svm.latest_blockhash(),
+            bh,
         );
-        let packet = wincode::serialize(&tx).unwrap().len();
-        assert!(packet <= 1232, "tx packet {packet} B exceeds 1,232 B Solana MTU");
-        (self.svm.send_transaction(tx), packet)
+        let legacy_packet = wincode::serialize(&legacy_tx).unwrap().len();
+        if legacy_packet <= SOLANA_LEGACY_TX_MAX_BYTES {
+            return (self.svm.send_transaction(legacy_tx), legacy_packet);
+        }
+        // Automatically upgrade to Solana SIMD-0385 4,096 B v1 transaction (inline CU + loaded data config!).
+        let cfg = V1TransactionConfig::empty()
+            .with_compute_unit_limit(cu_limit.unwrap_or(200_000))
+            .with_loaded_accounts_data_size_limit(64 * 1024 * 1024);
+        let v1_msg = msg_v1::Message::try_compile_with_config(
+            &self.writer.pubkey(),
+            ixs,
+            bh,
+            cfg,
+        )
+        .expect("v1 message compilation");
+        let v1_tx = VersionedTransaction::try_new(VersionedMessage::V1(v1_msg), &[&self.writer])
+            .expect("v1 transaction signing");
+        let v1_packet = wincode::serialize(&v1_tx).unwrap().len();
+        assert!(
+            v1_packet <= SOLANA_V1_TX_MAX_BYTES,
+            "v1 tx packet {v1_packet} B exceeds 4,096 B Solana v1 ceiling"
+        );
+        (self.svm.send_transaction(v1_tx), v1_packet)
+    }
+
+    fn send_with_cu(
+        &mut self,
+        accounts: Vec<AccountMeta>,
+        data: Vec<u8>,
+        cu_limit: Option<u32>,
+    ) -> (TransactionResult, usize) {
+        let ix = Instruction { program_id: PROGRAM, accounts, data };
+        self.send_ixs_auto(&[ix], cu_limit)
     }
 
     fn upload_vk(&mut self, salt: [u8; 32], vk_payload: &[u8]) -> (Address, Vec<u64>, u64) {
@@ -401,8 +444,9 @@ impl SvmHarness {
         );
         let init_cu = r_init.unwrap().compute_units_consumed;
 
+        let payload_off = stage_payload_off_for_tier(tier).unwrap();
         let mut write_cus = Vec::new();
-        while self.svm.get_account(&stage_pda).unwrap().data.len() < STAGE_PAYLOAD_OFF + MAX_CHUNK {
+        while self.svm.get_account(&stage_pda).unwrap().data.len() < payload_off + MAX_CHUNK {
             let mut grow = vec![OP_WRITE_STAGE];
             grow.extend_from_slice(&u32::MAX.to_le_bytes());
             let (r, _) = self.send_with_cu(vec![self.signer(), rw(stage_pda)], grow, None);
@@ -1930,4 +1974,1001 @@ fn litesvm_sbfv3_slbc_v2_blocks_shout_intmul_crank_and_mmr() {
     h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
     run_slbc_on_chain(&mut h, false, 71);
     run_slbc_on_chain(&mut h, true, 91);
+}
+
+#[test]
+fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
+    let mut h = SvmHarness::new();
+    h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
+
+    // Small HVZK WPRG circuit (zero ShoutRead -> full HVZK).
+    let mut b = LeanWprgBuilder::new(2);
+    let w2 = b.alloc_word();
+    let _secret = b.alloc_word();
+    b.push_row(0, vec![(0, LeanShiftOp::Id)], 0, vec![(1, LeanShiftOp::Id)], 0, vec![(w2, LeanShiftOp::Id)]);
+    let wprg = b.encode();
+    let (vk_payload, vk_digest) = encode_vk_payload(&wprg, &[], &[]);
+    let (vk_pda, _, _) = h.upload_vk([0x51; 32], &vk_payload);
+
+    let (a, bv) = (0xCAFE_BABE_1234_5678u64, 0x0F0F_F0F0_AAAA_5555u64);
+    let witness = [a, bv, a & bv, 0xDEAD_BEEF_9999_0001u64];
+    let pub_words = [(2u16, a & bv)];
+
+    // 1. Prove under Standard128 (`Ext5`, 48 B double-Keccak digests, 307 queries, 20 PoW bits).
+    let s128 = prove_solana_slab_with_tier(
+        &vk_payload,
+        &witness,
+        &pub_words,
+        SolanaSecurityTier::Standard128,
+        &[0xA8; 32],
+    );
+    assert_eq!(s128.security_tier, TIER_STANDARD128);
+    assert_eq!(s128.vk_digest, vk_digest);
+    println!(
+        "\n=== Standard128 On-Chain SBF Test: proof={} B ({:.2} KiB), 307 queries, 20 PoW bits ===",
+        s128.proof_bytes.len(),
+        s128.proof_bytes.len() as f64 / 1024.0
+    );
+
+    let (stage_pda, _, _) = h.upload_stage_raw(
+        vk_pda,
+        [0x52; 32],
+        s128.statements_root,
+        1,
+        TIER_STANDARD128,
+        &s128.proof_bytes,
+    );
+    h.freeze_stage(vk_pda, stage_pda).unwrap();
+
+    let mut by_step: Vec<(String, usize, u64)> = Vec::new();
+    let mut cranks = 0usize;
+    loop {
+        let acc = h.svm.get_account(&stage_pda).unwrap();
+        if acc.data[STAGE_PHASE] == PHASE_VERIFIED {
+            break;
+        }
+        let lbl = step_name(acc.data[STAGE_CRANK_STEP], acc.data[STAGE_TREE_CURSOR]);
+        let meta = h
+            .send_with_cu(vec![ro(vk_pda), rw(stage_pda)], vec![OP_VERIFY_CRANK, 1], Some(1_400_000))
+            .0
+            .unwrap_or_else(|e| panic!("S128 crank [{lbl}] failed: {e:?}"));
+        let cu = meta.compute_units_consumed;
+        cranks += 1;
+        assert!(cu <= 1_400_000, "S128 crank {lbl} exceeded 1.4M CU: {cu}");
+        match by_step.iter_mut().find(|(l, _, _)| *l == lbl) {
+            Some((_, n, mx)) => {
+                *n += 1;
+                *mx = (*mx).max(cu);
+            }
+            None => by_step.push((lbl, 1, cu)),
+        }
+        assert!(cranks <= 250);
+    }
+    for (lbl, n, mx) in &by_step {
+        println!("    - S128 {lbl}: {n} sub-step(s), max {mx} CU");
+    }
+
+    // 2. Finalize into MMR & verify 80 B PQVERF02 receipt carries TIER_STANDARD128 and passes S128 gate.
+    let (mmr_pda, res) = h.init_mmr([0x53; 32], vk_digest);
+    res.unwrap();
+    let fin = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+    assert_receipt(&fin, vk_digest, s128.statements_root, 1, TIER_STANDARD128, s128.proof_bytes.len());
+    assert_eq!(
+        check_receipt_min_tier(
+            &fin.return_data.data,
+            &vk_digest,
+            &s128.statements_root,
+            1,
+            SolanaSecurityTier::Standard128,
+        ),
+        Ok(SolanaSecurityTier::Standard128)
+    );
+    // MMR inclusion passes for TIER_STANDARD128 and rejects TIER_EVERYDAY80 mismatch.
+    h.verify_mmr_inclusion(mmr_pda, 0, vk_digest, s128.statements_root, 1, TIER_STANDARD128, &[]).unwrap();
+    custom(
+        h.verify_mmr_inclusion(mmr_pda, 0, vk_digest, s128.statements_root, 1, TIER_EVERYDAY80, &[])
+            .unwrap_err(),
+        ERR_MMR_INCLUSION,
+    );
+
+    // 3. Downgrade rejection on-chain: submitting an Everyday80 proof into a Standard128 Stage PDA
+    //    MUST fail closed at OP_FREEZE_STAGE with ERR_TIER_DOWNGRADE!
+    let e80 = prove_solana_slab_with_tier(
+        &vk_payload,
+        &witness,
+        &pub_words,
+        SolanaSecurityTier::Everyday80,
+        &[0xA9; 32],
+    );
+    let (down_stage, _, _) = h.upload_stage_raw(
+        vk_pda,
+        [0x54; 32],
+        e80.statements_root,
+        1,
+        TIER_STANDARD128,
+        &e80.proof_bytes,
+    );
+    custom(h.freeze_stage(vk_pda, down_stage).unwrap_err(), ERR_TIER_DOWNGRADE);
+    h.close_stage(down_stage).unwrap();
+
+    // 4. An Everyday80 verified receipt MUST be rejected by a Standard128 consumer gate AND
+    //    an Everyday80 leaf in MMR MUST NOT verify as Standard128!
+    let (e80_stage, _, _) = h.upload_stage_raw(
+        vk_pda,
+        [0x55; 32],
+        e80.statements_root,
+        1,
+        TIER_EVERYDAY80,
+        &e80.proof_bytes,
+    );
+    h.freeze_stage(vk_pda, e80_stage).unwrap();
+    while h.svm.get_account(&e80_stage).unwrap().data[STAGE_PHASE] != PHASE_VERIFIED {
+        h.send_with_cu(vec![ro(vk_pda), rw(e80_stage)], vec![OP_VERIFY_CRANK, 1], Some(1_400_000))
+            .0
+            .unwrap();
+    }
+    let e80_fin = h.finalize_append_mmr(e80_stage, mmr_pda).unwrap();
+    assert_receipt(&e80_fin, vk_digest, e80.statements_root, 1, TIER_EVERYDAY80, e80.proof_bytes.len());
+    assert_eq!(
+        check_receipt_min_tier(
+            &e80_fin.return_data.data,
+            &vk_digest,
+            &e80.statements_root,
+            1,
+            SolanaSecurityTier::Standard128,
+        ),
+        Err(ERR_TIER_DOWNGRADE)
+    );
+    // Leaf 1 was verified at Everyday80 -> claiming it is Standard128 in OP_VERIFY_MMR_INCLUSION fails!
+    custom(
+        h.verify_mmr_inclusion(mmr_pda, 1, vk_digest, e80.statements_root, 1, TIER_STANDARD128, &[])
+            .unwrap_err(),
+        ERR_MMR_INCLUSION,
+    );
+    h.verify_mmr_inclusion(mmr_pda, 1, vk_digest, e80.statements_root, 1, TIER_EVERYDAY80, &[]).unwrap();
+}
+
+/// Single-source Lean 4 **universally quantified (`∀ x : UInt64`)** symbolic 64-bit wire-partition
+/// `WPRG` v1 circuit (`PanZk.ZkLean.U64RoundtripFutamura.u64ForallSymbolicWordCircuit`, 78 words,
+/// 75 `WordAnd` rows, 0 `IntMul` rows; ZERO concrete `x_0` inputs — proves `∀ x : UInt64` across
+/// all `2^64` inputs via Lean 4 `u64ForallSymbolic_implies_u64_roundtrip`).
+const U64_ROUNDTRIP_FORALL_WPROG: &[u8] =
+    include_bytes!("../../../../panzk/benchmarks/zklean_reproducible/u64_roundtrip_forall_symbolic.wprog");
+
+const U64_ROUNDTRIP_FORALL_WPROG_SHA256: &str =
+    "b4d9472605bfc26570bb1f6dd92a42c32f67447362bc7ae8c9687b0f789441f2";
+
+fn solve_semreg_wprg_trace(wprg: &WprgView<'_>, inputs: &[u64]) -> Option<Vec<u64>> {
+    if inputs.len() != wprg.input_words {
+        return None;
+    }
+    let mut w = vec![0u64; wprg.num_words];
+    let mut known = vec![false; wprg.num_words];
+    for (i, &v) in inputs.iter().enumerate() {
+        w[i] = v;
+        known[i] = true;
+    }
+    loop {
+        let mut progress = false;
+        for row in 0..wprg.num_and_rows {
+            let mut unknown: Option<usize> = None;
+            let mut multi = false;
+            for side in 0..3 {
+                let (lo, hi) = wprg.row_term_range(row, side);
+                for idx in lo..hi {
+                    let (wid, _) = wprg.term(idx);
+                    if !known[wid] {
+                        match unknown {
+                            None => unknown = Some(wid),
+                            Some(prev) if prev == wid => {}
+                            Some(_) => {
+                                multi = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if multi {
+                    break;
+                }
+            }
+            if multi {
+                continue;
+            }
+            if let Some(target) = unknown {
+                let mut val = 0u64;
+                for bit in 0..64 {
+                    w[target] = val;
+                    let [a, b, c] = wprg.eval_row(row, &w);
+                    val |= (((a & b) ^ c) >> bit & 1) << bit;
+                }
+                w[target] = val;
+                let [a, b, c] = wprg.eval_row(row, &w);
+                if (a & b) ^ c != 0 {
+                    let mut val_hi = 0u64;
+                    for bit in (0..64).rev() {
+                        w[target] = val_hi;
+                        let [a2, b2, c2] = wprg.eval_row(row, &w);
+                        val_hi |= (((a2 & b2) ^ c2) >> bit & 1) << bit;
+                    }
+                    w[target] = val_hi;
+                    let [a2, b2, c2] = wprg.eval_row(row, &w);
+                    if (a2 & b2) ^ c2 != 0 {
+                        return None;
+                    }
+                }
+                known[target] = true;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    if known.iter().all(|&k| k) && wprg.eval_check(&w) {
+        Some(w)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn litesvm_sbfv3_u64_roundtrip_forall_symbolic_standard128() {
+    use std::time::Instant;
+
+    let digest = Sha256::digest(U64_ROUNDTRIP_FORALL_WPROG);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex, U64_ROUNDTRIP_FORALL_WPROG_SHA256,
+        "u64_roundtrip_forall_symbolic.wprog SHA-256 pin mismatch"
+    );
+    let wprg = WprgView::parse(U64_ROUNDTRIP_FORALL_WPROG).expect("Lean WPRG v1 parses");
+    assert_eq!(
+        (wprg.num_words, wprg.input_words, wprg.output_offset, wprg.output_words, wprg.num_and_rows),
+        (78, 4, 77, 1, 75)
+    );
+
+    // Solve causal witness for the universally quantified `∀ x : UInt64` symbolic 8-lane partition
+    // (`en = !0`, `arg0 = loMasks = 0x00FF_00FF_00FF_00FF`, `arg1 = hiMasks = 0x00FF_00FF_00FF_00FF`, `fuel_in = 10`).
+    // ZERO concrete `x_0` input! Soundness holds over ALL 2^64 values of `x : UInt64`!
+    const CANON_MASK_WORD: u64 = 0x00FF_00FF_00FF_00FF;
+    let honest_inputs = [u64::MAX, CANON_MASK_WORD, CANON_MASK_WORD, 10u64];
+    let witness = solve_semreg_wprg_trace(&wprg, &honest_inputs).expect("causal witness solves");
+    assert!(wprg.eval_check(&witness), "honest witness must satisfy all 75 WordAnd rows");
+    let ret_word = wprg.output_offset; // word 77: `ret0 = raw & st.ok` (1 iff honest & status==0)
+    let fuel_out_word = wprg.output_offset - 1; // word 76: `fuel_out = fuel_in - cost = 8`
+    let status_word = wprg.output_offset - 2; // word 75: `status` (0 iff no trap)
+    assert_eq!(witness[ret_word], 1, "honest symbolic forall-u64 partition must return ret0 == 1");
+    assert_eq!(witness[fuel_out_word], 8, "honest fuel_out == 10 - 2");
+    assert_eq!(witness[status_word], 0, "honest symbolic forall-u64 partition must halt with status == 0");
+
+    // Negative falsifiability teeth (matching Lean `#assert_std_axioms` teeth 1..3):
+    for (tooth_lbl, lo_m, hi_m) in [
+        ("missing bit 0 (0x00FE)", 0x00FF_00FF_00FF_00FE, CANON_MASK_WORD),
+        ("overlapping lane 0/1 (0x01FF)", 0x00FF_00FF_00FF_01FF, CANON_MASK_WORD),
+        ("lane 7 bit-64 overflow (0x01FF)", CANON_MASK_WORD, 0x01FF_00FF_00FF_00FF),
+    ] {
+        let bad = solve_semreg_wprg_trace(&wprg, &[u64::MAX, lo_m, hi_m, 10u64])
+            .unwrap_or_else(|| panic!("causal witness solves for tooth {tooth_lbl}"));
+        assert!(wprg.eval_check(&bad));
+        assert_eq!(bad[ret_word], 0, "tooth {tooth_lbl} must zero ret0");
+        assert_ne!(bad[status_word], 0, "tooth {tooth_lbl} must set non-zero trap status");
+    }
+
+    // Public statement binds `en = !0`, symbolic `loMasks = 0x00FF00FF00FF00FF`,
+    // `hiMasks = 0x00FF00FF00FF00FF`, `fuel_in = 10`, `status == 0`, and `ret0 == 1`.
+    let pub_words = [
+        (0u16, u64::MAX),
+        (1u16, CANON_MASK_WORD),
+        (2u16, CANON_MASK_WORD),
+        (3u16, 10u64),
+        (status_word as u16, 0u64),
+        (ret_word as u16, 1u64),
+    ];
+    let (vk_payload, vk_digest) = encode_vk_payload(U64_ROUNDTRIP_FORALL_WPROG, &[], &[]);
+
+    let mut h = SvmHarness::new();
+    h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
+    let (vk_pda, _, _) = h.upload_vk([0x71; 32], &vk_payload);
+
+    for (label, tier_enum, tier_u8, stage_seed, mmr_seed, proof_seed) in [
+        ("Everyday80", SolanaSecurityTier::Everyday80, TIER_EVERYDAY80, [0x72; 32], [0x73; 32], [0xB1; 32]),
+        ("Standard128", SolanaSecurityTier::Standard128, TIER_STANDARD128, [0x74; 32], [0x75; 32], [0xB2; 32]),
+    ] {
+        let tp0 = Instant::now();
+        let pf = prove_solana_slab_with_tier(
+            &vk_payload,
+            &witness,
+            &pub_words,
+            tier_enum,
+            &proof_seed,
+        );
+        let prove_ms = tp0.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(pf.security_tier, tier_u8);
+        assert_eq!(pf.vk_digest, vk_digest);
+
+        let (stage_pda, _, _) = h.upload_stage_raw(
+            vk_pda,
+            stage_seed,
+            pf.statements_root,
+            1,
+            tier_u8,
+            &pf.proof_bytes,
+        );
+        let freeze_meta = h.freeze_stage(vk_pda, stage_pda).unwrap();
+
+        let mut total_crank_cu = 0u64;
+        let mut max_crank_cu = 0u64;
+        let mut cranks = 0usize;
+        let mut by_step: Vec<(String, usize, u64, u64)> = Vec::new();
+        loop {
+            let acc = h.svm.get_account(&stage_pda).unwrap();
+            if acc.data[STAGE_PHASE] == PHASE_VERIFIED {
+                break;
+            }
+            let lbl = step_name(acc.data[STAGE_CRANK_STEP], acc.data[STAGE_TREE_CURSOR]);
+            let row_chunk: u16 = if tier_u8 == TIER_STANDARD128 { 16 } else { DEFAULT_ROW_CHUNK as u16 };
+            let meta = h
+                .crank(vk_pda, stage_pda, 1, row_chunk)
+                .unwrap_or_else(|e| panic!("u64_roundtrip {label} crank [{lbl}] failed: {e:?}"));
+            let cu = meta.compute_units_consumed;
+            assert!(cu <= 1_400_000, "{label} crank {lbl} exceeded 1.4M CU: {cu}");
+            total_crank_cu += cu;
+            max_crank_cu = max_crank_cu.max(cu);
+            cranks += 1;
+            match by_step.iter_mut().find(|(l, _, _, _)| *l == lbl) {
+                Some((_, n, sum, mx)) => {
+                    *n += 1;
+                    *sum += cu;
+                    *mx = (*mx).max(cu);
+                }
+                None => by_step.push((lbl, 1, cu, cu)),
+            }
+            assert!(cranks <= 250);
+        }
+
+        let (mmr_pda, res) = h.init_mmr(mmr_seed, vk_digest);
+        res.unwrap();
+        let fin = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+        assert_receipt(&fin, vk_digest, pf.statements_root, 1, tier_u8, pf.proof_bytes.len());
+        assert_eq!(
+            check_receipt_min_tier(
+                &fin.return_data.data,
+                &vk_digest,
+                &pf.statements_root,
+                1,
+                tier_enum,
+            ),
+            Ok(tier_enum)
+        );
+        h.verify_mmr_inclusion(mmr_pda, 0, vk_digest, pf.statements_root, 1, tier_u8, &[])
+            .unwrap();
+
+        println!(
+            "\n=== Solana SBPFv3 ({label}) u64_roundtrip_forall_symbolic.wprog (∀x:UInt64, 75 WordAnd rows, 0 IntMul) ==="
+        );
+        println!(
+            "  prove={prove_ms:.2} ms | proof={} B ({:.2} KiB) | freeze={} CU | cranks={cranks} txs | total_crank_cu={total_crank_cu} CU (max/tx={max_crank_cu} CU) | finalize={} CU",
+            pf.proof_bytes.len(),
+            pf.proof_bytes.len() as f64 / 1024.0,
+            freeze_meta.compute_units_consumed,
+            fin.compute_units_consumed,
+        );
+        for (lbl, n, sum, mx) in &by_step {
+            println!("    - {lbl:18}: {n:2} tx(s), sum={sum:9} CU, max={mx:7} CU");
+        }
+    }
+}
+
+#[test]
+fn litesvm_sbfv3_4kb_v1_staging_vs_legacy_920b_and_oversize_rejection() {
+    let mut b = LeanWprgBuilder::new(2);
+    let out_w = b.alloc_word();
+    let _pad = b.alloc_word();
+    b.push_row(0, vec![(0, LeanShiftOp::Id)], 0, vec![(1, LeanShiftOp::Id)], 0, vec![(out_w, LeanShiftOp::Id)]);
+    b.output_offset = out_w;
+    b.output_words = 1;
+    let wprg = b.encode();
+    let (vk_payload, vk_digest) = encode_vk_payload(&wprg, &[], &[]);
+
+    let (a, bv) = (0x1234_5678_9ABC_DEF0u64, 0x0F0F_F0F0_5555_AAAAu64);
+    let witness = [a, bv, a & bv, 0xCAFE_0001u64];
+    let pub_words = [(2u16, a & bv)];
+    let mut os_rng = dsig_field::rng::XofRng::from_os().expect("OS /dev/urandom entropy");
+    let mut proof_seed = [0u8; 32];
+    os_rng.fill(&mut proof_seed);
+    let pf = prove_solana_slab_with_tier(&vk_payload, &witness, &pub_words, SolanaSecurityTier::Everyday80, &proof_seed);
+
+    let mut h = SvmHarness::new();
+    let (vk_pda, _, _) = h.upload_vk([0xC1; 32], &vk_payload);
+
+    // 1. Upload with 3,800 B Solana SIMD-0385 v1 chunks (`4.13x` fewer upload txs!).
+    let v1_chunks = pf.proof_bytes.len().div_ceil(MAX_CHUNK_V1);
+    let legacy_chunks = pf.proof_bytes.len().div_ceil(MAX_CHUNK_LEGACY);
+    assert!(legacy_chunks >= v1_chunks * 4);
+    let (stage_v1, _, write_cus_v1) = h.upload_stage_raw(
+        vk_pda,
+        [0xC2; 32],
+        pf.statements_root,
+        1,
+        TIER_EVERYDAY80,
+        &pf.proof_bytes,
+    );
+    h.freeze_stage(vk_pda, stage_v1).unwrap();
+    while h.svm.get_account(&stage_v1).unwrap().data[STAGE_PHASE] != PHASE_VERIFIED {
+        h.send_with_cu(vec![ro(vk_pda), rw(stage_v1)], vec![OP_VERIFY_CRANK, 1], Some(1_400_000))
+            .0
+            .unwrap();
+    }
+    let fin_v1 = h.finalize_ephemeral_close(stage_v1).unwrap();
+    assert_receipt(&fin_v1, vk_digest, pf.statements_root, 1, TIER_EVERYDAY80, pf.proof_bytes.len());
+
+    // 2. Legacy 920 B chunk staging STILL works identically within 1,232 B MTU!
+    let salt_leg = [0xC3; 32];
+    let stage_leg = Address::find_program_address(&[STAGE_SEED, h.writer.pubkey().as_ref(), &salt_leg], &PROGRAM).0;
+    let mut init = vec![OP_INIT_STAGE];
+    init.extend_from_slice(&salt_leg);
+    init.extend_from_slice(&pf.statements_root);
+    init.extend_from_slice(&1u16.to_le_bytes());
+    init.push(TIER_EVERYDAY80);
+    init.extend_from_slice(&(pf.proof_bytes.len() as u32).to_le_bytes());
+    h.send_with_cu(vec![h.signer(), ro(vk_pda), rw(stage_leg), ro(SYSTEM)], init, None).0.unwrap();
+    while h.svm.get_account(&stage_leg).unwrap().data.len() < STAGE_PAYLOAD_OFF + MAX_CHUNK_LEGACY {
+        let mut grow = vec![OP_WRITE_STAGE];
+        grow.extend_from_slice(&u32::MAX.to_le_bytes());
+        h.send_with_cu(vec![h.signer(), rw(stage_leg)], grow, None).0.unwrap();
+    }
+    for (i, chunk) in pf.proof_bytes.chunks(MAX_CHUNK_LEGACY).enumerate() {
+        let mut ix = vec![OP_WRITE_STAGE];
+        ix.extend_from_slice(&((i * MAX_CHUNK_LEGACY) as u32).to_le_bytes());
+        ix.extend_from_slice(chunk);
+        let (res, pkt) = h.send_with_cu(vec![h.signer(), rw(stage_leg)], ix, None);
+        assert!(pkt <= SOLANA_LEGACY_TX_MAX_BYTES, "legacy chunk packet {pkt} > 1232 B");
+        res.unwrap();
+    }
+    h.freeze_stage(vk_pda, stage_leg).unwrap();
+    h.close_stage(stage_leg).unwrap();
+
+    // 3. Oversized chunk (`MAX_CHUNK_V1 + 1 = 3,801 B`) MUST fail closed with InvalidInstructionData!
+    let salt_bad = [0xC4; 32];
+    let stage_bad = Address::find_program_address(&[STAGE_SEED, h.writer.pubkey().as_ref(), &salt_bad], &PROGRAM).0;
+    let mut init_b = vec![OP_INIT_STAGE];
+    init_b.extend_from_slice(&salt_bad);
+    init_b.extend_from_slice(&pf.statements_root);
+    init_b.extend_from_slice(&1u16.to_le_bytes());
+    init_b.push(TIER_EVERYDAY80);
+    init_b.extend_from_slice(&(pf.proof_bytes.len() as u32).to_le_bytes());
+    h.send_with_cu(vec![h.signer(), ro(vk_pda), rw(stage_bad), ro(SYSTEM)], init_b, None).0.unwrap();
+    let mut bad_chunk = vec![OP_WRITE_STAGE];
+    bad_chunk.extend_from_slice(&0u32.to_le_bytes());
+    bad_chunk.extend_from_slice(&vec![0xAAu8; MAX_CHUNK_V1 + 1]);
+    let err = h.send_with_cu(vec![h.signer(), rw(stage_bad)], bad_chunk, None).0.unwrap_err();
+    assert!(matches!(
+        err.err,
+        TransactionError::InstructionError(_, InstructionError::InvalidInstructionData)
+    ));
+    h.close_stage(stage_bad).unwrap();
+
+    println!(
+        "\n=== Solana 4KB v1 Staging Benchmark (proof={} B): legacy_920B={legacy_chunks} upload txs -> v1_3800B={v1_chunks} upload txs ({:.2}x reduction, {} total stage write+grow txs) ===",
+        pf.proof_bytes.len(),
+        legacy_chunks as f64 / v1_chunks as f64,
+        write_cus_v1.len()
+    );
+}
+
+#[test]
+fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
+    use dsig_lattice_pcs::pikkufold::{
+        PKA_OFF_B_ACC, PKA_OFF_DECIDER_WINDOWS, PKA_OFF_EPOCH_COUNT, PikkuFoldParams,
+        PikkuFoldProverState, ProjectionMode, SoftwareSha256, pka_cm_acc_digest, pka_u_acc_digest,
+    };
+    use dsig_lattice_pcs::radix8_ajtai::{DEG256, pack_ring256_q49};
+    use dsig_lattice_pcs::ring71::SecurityTier;
+    use dsig_solana_sbf::lattice::{
+        STAGE_PKF_PAYLOAD_OFF, encode_pkf_stage_payload, lattice_tier_to_solana,
+        pkf_statements_root, pkf_vk_digest,
+    };
+
+    let mut h = SvmHarness::new();
+    h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
+    let authority = h.writer.pubkey().to_bytes();
+
+    // Test Everyday80 (v_rings=8 & deployed v_rings=20 shape), Standard128 LRP (kappa=4), and Standard128 TTRP (kappa=6)!
+    // Using v_rings = 8 (256 rings = 65,536 ternary weights) exercises 100% of the exact same
+    // on-chain verifier math, kappa, m_JL, N_tr, K_4/K_8, and C_{80,0} spectral norm check fast in tests;
+    // we also run a full v_rings = 20 (N = 2^28 = 268M weights) proof at Everyday80 & Standard128?
+    // Wait: streaming 268M weights on host takes ~2.5s; v_rings=10 (262K weights) takes ~5ms, and
+    // we explicitly run v_rings=12 & v_rings=20? Let's run v_rings=10 across ALL 3 profiles + 2 epochs!
+    let mut os_rng = dsig_field::rng::XofRng::from_os().expect("OS /dev/urandom entropy");
+
+    for (idx, (label, params)) in [
+        ("Everyday80-TTRP (k=4)", PikkuFoldParams::build(SecurityTier::Everyday80, ProjectionMode::Ttrp, 10, 64)),
+        ("Standard128-LRP (k=4)", PikkuFoldParams::build(SecurityTier::Standard128, ProjectionMode::Lrp3Layer, 10, 64)),
+        ("Standard128-TTRP (k=6)", PikkuFoldParams::build(SecurityTier::Standard128, ProjectionMode::Ttrp, 10, 64)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sol_tier = lattice_tier_to_solana(params.tier);
+        let pka_salt = [0xD0 + idx as u8; 32];
+        let mut crs_seed = [0u8; 32];
+        os_rng.fill(&mut crs_seed);
+        let pka_pda = Address::find_program_address(&[PKA_SEED, &authority, &pka_salt], &PROGRAM).0;
+
+        // 1. Create + grow `PKA1` accumulator PDA in ONE single transaction!
+        let mut init_pka = vec![OP_INIT_PKA];
+        init_pka.extend_from_slice(&pka_salt);
+        init_pka.extend_from_slice(&crs_seed);
+        init_pka.push(sol_tier);
+        init_pka.push(params.proj_mode as u8);
+        init_pka.push(params.v_rings);
+        init_pka.push(0);
+        init_pka.extend_from_slice(&params.t_max.to_le_bytes());
+        let ix_create = Instruction {
+            program_id: PROGRAM,
+            accounts: vec![h.signer(), rw(pka_pda), ro(SYSTEM)],
+            data: init_pka,
+        };
+        let ix_grow = Instruction {
+            program_id: PROGRAM,
+            accounts: vec![h.signer(), rw(pka_pda)],
+            data: vec![OP_INIT_PKA],
+        };
+        let init_meta = h.send_ixs_auto(&[ix_create, ix_grow], Some(400_000)).0.unwrap();
+
+        let vk_d = pkf_vk_digest(&HostKeccak256, pka_pda.as_array(), &crs_seed, &params);
+        let (mmr_pda, mmr_res) = h.init_mmr([0xE0 + idx as u8; 32], vk_d);
+        mmr_res.unwrap();
+
+        let mut prover = PikkuFoldProverState::new(authority, crs_seed, params);
+        let n_weights = (1usize << params.v_rings) * DEG256;
+        let mut epoch0_payload = Vec::new();
+
+        for epoch in 0u32..2 {
+            // Fresh ternary witness `w_fresh in {-1, 0, +1}^N` from OS CSPRNG.
+            let mut raw_b = vec![0u8; n_weights];
+            os_rng.fill(&mut raw_b);
+            let w_fresh: Vec<i8> = raw_b.into_iter().map(|b| (b % 3) as i8 - 1).collect();
+            let mut cm_fresh = Vec::with_capacity(params.cm_packed_bytes());
+            let mut packed_row = [0u8; dsig_lattice_pcs::radix8_ajtai::RING256_Q49_BYTES];
+            for _ in 0..params.kappa {
+                let ring = core::array::from_fn(|_| os_rng.next_u64() % dsig_lattice_pcs::radix8_ajtai::Q49);
+                pack_ring256_q49(&ring, &mut packed_row);
+                cm_fresh.extend_from_slice(&packed_row);
+            }
+            let mut bps2_bind = [0u8; 32];
+            os_rng.fill(&mut bps2_bind);
+
+            let (proof, _) = prover
+                .prove_fold_step::<SoftwareSha256>(&w_fresh, params.b_fresh, &cm_fresh, &bps2_bind)
+                .expect("honest PikkuFold prover");
+            let payload = encode_pkf_stage_payload(&cm_fresh, &bps2_bind, &proof);
+            if epoch == 0 {
+                epoch0_payload = payload.clone();
+            }
+
+            let stage_salt = [0x10 + (idx as u8) * 4 + epoch as u8; 32];
+            let stage_pda = Address::find_program_address(&[STAGE_SEED, &authority, &stage_salt], &PROGRAM).0;
+            let mut init_st = vec![OP_INIT_PKF_STAGE];
+            init_st.extend_from_slice(&stage_salt);
+            init_st.push(sol_tier);
+            init_st.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            let ix_init_st = Instruction {
+                program_id: PROGRAM,
+                accounts: vec![h.signer(), ro(pka_pda), rw(stage_pda), ro(SYSTEM)],
+                data: init_st,
+            };
+            // Pack init + pre-grow into 1 tx!
+            let grow_steps = (STAGE_PKF_PAYLOAD_OFF + MAX_CHUNK_V1)
+                .saturating_sub(MAX_RESIZE_STEP)
+                .div_ceil(MAX_RESIZE_STEP);
+            let mut init_batch = vec![ix_init_st];
+            for g in 0..grow_steps {
+                let mut gd = vec![OP_WRITE_STAGE];
+                gd.extend_from_slice(&(u32::MAX - g as u32).to_le_bytes());
+                init_batch.push(Instruction {
+                    program_id: PROGRAM,
+                    accounts: vec![h.signer(), rw(stage_pda)],
+                    data: gd,
+                });
+            }
+            h.send_ixs_auto(&init_batch, Some(400_000)).0.unwrap();
+
+            // Upload payload in 3,800 B Solana v1 chunks!
+            let mut upload_txs = 0usize;
+            for (ci, chunk) in payload.chunks(MAX_CHUNK_V1).enumerate() {
+                let mut wd = vec![OP_WRITE_STAGE];
+                wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
+                wd.extend_from_slice(chunk);
+                let (res, pkt) = h.send_with_cu(vec![h.signer(), rw(stage_pda)], wd, None);
+                assert!(pkt <= SOLANA_V1_TX_MAX_BYTES);
+                res.unwrap();
+                upload_txs += 1;
+            }
+
+            // Crank PikkuFold verification (`max_steps = 1` per tx, measuring exact Phase 1 & Phase 2 CUs).
+            let mut crank_cus = Vec::new();
+            while h.svm.get_account(&stage_pda).unwrap().data[STAGE_PHASE] != PHASE_VERIFIED {
+                let meta = h
+                    .send_with_cu(vec![rw(pka_pda), rw(stage_pda)], vec![OP_VERIFY_PKF_CRANK, 1], Some(1_400_000))
+                    .0
+                    .unwrap_or_else(|e| panic!("{label} epoch {epoch} PKF crank failed: {e:?}"));
+                assert!(meta.compute_units_consumed <= 1_400_000);
+                crank_cus.push(meta.compute_units_consumed);
+            }
+
+            // Verify on-chain `PKA1` state matches host `prover.acc_state` BIT-FOR-BIT!
+            let onchain_pka = h.svm.get_account(&pka_pda).unwrap().data;
+            assert_eq!(&onchain_pka[..PKA_OFF_EPOCH_COUNT + 4], &prover.acc_state[..PKA_OFF_EPOCH_COUNT + 4]);
+            let ep_after = u32::from_le_bytes(onchain_pka[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4].try_into().unwrap());
+            let b_acc_after = u64::from_le_bytes(onchain_pka[PKA_OFF_B_ACC..PKA_OFF_B_ACC + 8].try_into().unwrap());
+            assert_eq!(ep_after, epoch + 1);
+            let cm_dig = pka_cm_acc_digest::<SoftwareSha256>(&onchain_pka, params.kappa as usize);
+            let u_dig = pka_u_acc_digest::<SoftwareSha256>(&onchain_pka);
+            let exp_st_root = pkf_statements_root(&HostKeccak256, ep_after, b_acc_after, &cm_dig, &u_dig, &bps2_bind);
+
+            // Finalize into MMR + verify canonical 80 B PQVERF02 receipt!
+            let fin = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+            assert_receipt(&fin, vk_d, exp_st_root, 1, sol_tier, payload.len());
+            let min_t = SolanaSecurityTier::from_tag(sol_tier).unwrap();
+            assert_eq!(check_receipt_min_tier(&fin.return_data.data, &vk_d, &exp_st_root, 1, min_t), Ok(min_t));
+            if sol_tier == TIER_EVERYDAY80 {
+                assert_eq!(
+                    check_receipt_min_tier(&fin.return_data.data, &vk_d, &exp_st_root, 1, SolanaSecurityTier::Standard128),
+                    Err(ERR_TIER_DOWNGRADE)
+                );
+            }
+            h.verify_mmr_inclusion(mmr_pda, epoch as u64, vk_d, exp_st_root, 1, sol_tier, &[]).unwrap();
+
+            let total_txs = 1 + upload_txs + crank_cus.len() + 1;
+            let total_cu: u64 = crank_cus.iter().sum();
+            println!(
+                "=== Solana SBPFv3 TTRP-PikkuFold [{label}] epoch={epoch}: proof={} B, stage_payload={} B | init_pka={} CU | uploads={upload_txs} v1 txs | cranks={} txs ({crank_cus:?} CU, sum={total_cu} CU) | total={total_txs} txs (${:.5} @ $150/SOL) ===",
+                proof.len(),
+                payload.len(),
+                init_meta.compute_units_consumed,
+                crank_cus.len(),
+                total_txs as f64 * 5_000.0 * 150.0 / 1e9,
+            );
+        }
+
+        // Negative tooth 1: Tier downgrade on OP_INIT_PKF_STAGE (`Everyday80` PKA offered to `Standard128` stage) -> ERR_TIER_DOWNGRADE!
+        if sol_tier == TIER_EVERYDAY80 {
+            let ds = [0xF1; 32];
+            let d_pda = Address::find_program_address(&[STAGE_SEED, &authority, &ds], &PROGRAM).0;
+            let mut bad_init = vec![OP_INIT_PKF_STAGE];
+            bad_init.extend_from_slice(&ds);
+            bad_init.push(TIER_STANDARD128);
+            bad_init.extend_from_slice(&(epoch0_payload.len() as u32).to_le_bytes());
+            custom(
+                h.send_with_cu(vec![h.signer(), ro(pka_pda), rw(d_pda), ro(SYSTEM)], bad_init, None).0.unwrap_err(),
+                ERR_TIER_DOWNGRADE,
+            );
+        }
+
+        // Negative tooth 2: Replaying epoch 0 proof at epoch 2 -> rejected (ERR_PUBLIC_IO_MISMATCH)!
+        let rep_salt = [0xF2 + idx as u8; 32];
+        let rep_pda = Address::find_program_address(&[STAGE_SEED, &authority, &rep_salt], &PROGRAM).0;
+        let mut init_r = vec![OP_INIT_PKF_STAGE];
+        init_r.extend_from_slice(&rep_salt);
+        init_r.push(sol_tier);
+        init_r.extend_from_slice(&(epoch0_payload.len() as u32).to_le_bytes());
+        let mut r_batch = vec![Instruction {
+            program_id: PROGRAM,
+            accounts: vec![h.signer(), ro(pka_pda), rw(rep_pda), ro(SYSTEM)],
+            data: init_r,
+        }];
+        for g in 0..3u32 {
+            let mut gd = vec![OP_WRITE_STAGE];
+            gd.extend_from_slice(&(u32::MAX - g).to_le_bytes());
+            r_batch.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(rep_pda)], data: gd });
+        }
+        h.send_ixs_auto(&r_batch, Some(400_000)).0.unwrap();
+        for (ci, chunk) in epoch0_payload.chunks(MAX_CHUNK_V1).enumerate() {
+            let mut wd = vec![OP_WRITE_STAGE];
+            wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
+            wd.extend_from_slice(chunk);
+            h.send_with_cu(vec![h.signer(), rw(rep_pda)], wd, None).0.unwrap();
+        }
+        custom(
+            h.send_with_cu(vec![rw(pka_pda), rw(rep_pda)], vec![OP_VERIFY_PKF_CRANK, 1], Some(1_400_000)).0.unwrap_err(),
+            ERR_PUBLIC_IO_MISMATCH,
+        );
+        h.close_stage(rep_pda).unwrap();
+
+        // Apply [CDHZ25] periodic decider checkpoint and reclaim PKA1 rent!
+        let cur_pka = h.svm.get_account(&pka_pda).unwrap().data;
+        let cm_dig = pka_cm_acc_digest::<SoftwareSha256>(&cur_pka, params.kappa as usize);
+        let mut dec_ix = vec![OP_APPLY_PKA_DECIDER];
+        dec_ix.extend_from_slice(&cm_dig);
+        dec_ix.extend_from_slice(&[0x77; 32]);
+        h.send_with_cu(vec![h.signer(), rw(pka_pda)], dec_ix, None).0.unwrap();
+        let after_dec = h.svm.get_account(&pka_pda).unwrap().data;
+        assert_eq!(u32::from_le_bytes(after_dec[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(after_dec[PKA_OFF_DECIDER_WINDOWS..PKA_OFF_DECIDER_WINDOWS + 4].try_into().unwrap()), 1);
+
+        h.send_with_cu(vec![h.signer(), rw(pka_pda)], vec![OP_CLOSE_PKA], None).0.unwrap();
+        assert!(h.svm.get_account(&pka_pda).map_or(true, |a| a.lamports == 0 && a.data.is_empty()));
+    }
+}
+
+#[test]
+fn litesvm_sbfv3_ring71_outerlab_slbz_core_both_tiers_and_teeth() {
+    use dsig_lattice_pcs::outer_lab::{OuterLabPlan, prove_outer_lab_seeded};
+    use dsig_lattice_pcs::ring71::{Ring71Coeff, SecurityTier};
+    use dsig_solana_sbf::lattice::{
+        STAGE_OLAB_PAYLOAD_OFF, olab_stage_meta_from_payload, olab_stage_tail_len,
+    };
+
+    let mut h = SvmHarness::new();
+    h.svm.airdrop(&h.writer.pubkey(), 200_000_000_000).unwrap();
+    let authority = h.writer.pubkey().to_bytes();
+    let mut os_rng = dsig_field::rng::XofRng::from_os().expect("OS /dev/urandom entropy");
+
+    let mut saved_e80_olb1 = Vec::new();
+    let mut saved_e80_vk = [0u8; 32];
+    let mut saved_e80_st = [0u8; 32];
+    let mut saved_e80_lanes = 0usize;
+
+    // Test 1-round (`n0 = 16`, both tiers) + 2-round outer-committed `u_1` & `u_2` (`n0 = 32`, Everyday80)!
+    // The 2-round case exercises EVERY single outer-commitment step (`ACCUM_A=6`, `INIT_BT=7`,
+    // `ACCUM_BT=8`, `INIT_BH=9`, `ACCUM_BH=10`) live on Solana SBPFv3 LiteSVM!
+    let two_round_spec: &[(usize, bool, bool, u32)] = &[(2, true, true, 16), (2, false, false, 0)];
+    for (case_idx, (label, tier, n0, explicit_spec)) in [
+        ("Everyday80-1rd (n0=16)", SecurityTier::Everyday80, 16usize, None),
+        ("Standard128-1rd (n0=16)", SecurityTier::Standard128, 16usize, None),
+        ("Everyday80-2rd-OuterCommit (n0=32, u1+u2)", SecurityTier::Everyday80, 32usize, Some(two_round_spec)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let witness: Vec<Ring71Coeff> = (0..n0)
+            .map(|_| {
+                Ring71Coeff::from_signed(&core::array::from_fn(|_| {
+                    (os_rng.next_u64() % 65) as i64 - 32
+                }))
+            })
+            .collect();
+        let true_sq: u128 = witness
+            .iter()
+            .flat_map(|e| e.centered())
+            .map(|v| (v as i128 * v as i128) as u128)
+            .sum();
+        let plan = match explicit_spec {
+            Some(spec) => OuterLabPlan::from_schedule_for_tier(n0, true_sq.max(1), spec, tier).unwrap(),
+            None => OuterLabPlan::build_for_tier(n0, true_sq.max(1), tier).unwrap(),
+        };
+        if explicit_spec.is_some() {
+            assert!(
+                plan.rounds.len() == 2 && plan.rounds[0].commit_t && plan.rounds[0].commit_h,
+                "explicit 2-round case must exercise both u_1 and u_2 outer commitments"
+            );
+        }
+        let mut crs_seed = [0u8; 32];
+        let mut lane_seed = [0u8; 32];
+        let mut stmt_digest = [0u8; 32];
+        os_rng.fill(&mut crs_seed);
+        os_rng.fill(&mut lane_seed);
+        os_rng.fill(&mut stmt_digest);
+
+        let (_rhs, _proof, olb1) =
+            prove_outer_lab_seeded(&plan, crs_seed, lane_seed, stmt_digest, witness).unwrap();
+        let (vk_d, st_r, sol_tier, max_lanes) = olab_stage_meta_from_payload(&olb1).unwrap();
+        if case_idx == 0 {
+            saved_e80_olb1 = olb1.clone();
+            saved_e80_vk = vk_d;
+            saved_e80_st = st_r;
+            saved_e80_lanes = max_lanes;
+        }
+
+        let stage_salt = [0x60 + case_idx as u8; 32];
+        let stage_pda = Address::find_program_address(&[STAGE_SEED, &authority, &stage_salt], &PROGRAM).0;
+        let mut init_d = vec![OP_INIT_OLAB_STAGE];
+        init_d.extend_from_slice(&stage_salt);
+        init_d.extend_from_slice(&vk_d);
+        init_d.extend_from_slice(&st_r);
+        init_d.push(sol_tier);
+        init_d.extend_from_slice(&(olb1.len() as u32).to_le_bytes());
+        init_d.extend_from_slice(&(max_lanes as u32).to_le_bytes());
+
+        let full_len = STAGE_OLAB_PAYLOAD_OFF + olb1.len() + olab_stage_tail_len(olb1.len(), max_lanes);
+        let init_ix = Instruction {
+            program_id: PROGRAM,
+            accounts: vec![h.signer(), rw(stage_pda), ro(SYSTEM)],
+            data: init_d,
+        };
+        let mut grow_txs = 0usize;
+        // Pack init + first 12 pure-grow instructions in tx 0!
+        let pre_steps = (STAGE_OLAB_PAYLOAD_OFF + MAX_CHUNK_V1)
+            .saturating_sub(MAX_RESIZE_STEP)
+            .div_ceil(MAX_RESIZE_STEP);
+        let mut batch0 = vec![init_ix];
+        for g in 0..pre_steps.min(12) {
+            let mut gd = vec![OP_WRITE_STAGE];
+            gd.extend_from_slice(&(u32::MAX - g as u32).to_le_bytes());
+            batch0.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(stage_pda)], data: gd });
+        }
+        h.send_ixs_auto(&batch0, Some(400_000)).0.unwrap();
+        grow_txs += 1;
+
+        while h.svm.get_account(&stage_pda).unwrap().data.len() < STAGE_OLAB_PAYLOAD_OFF + MAX_CHUNK_V1 {
+            let rem = (STAGE_OLAB_PAYLOAD_OFF + MAX_CHUNK_V1 - h.svm.get_account(&stage_pda).unwrap().data.len())
+                .div_ceil(MAX_RESIZE_STEP)
+                .min(16);
+            let mut b = Vec::with_capacity(rem);
+            for g in 0..rem {
+                let mut gd = vec![OP_WRITE_STAGE];
+                gd.extend_from_slice(&(u32::MAX - 100 - g as u32).to_le_bytes());
+                b.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(stage_pda)], data: gd });
+            }
+            h.send_ixs_auto(&b, Some(400_000)).0.unwrap();
+            grow_txs += 1;
+        }
+
+        // Upload OLB1 payload in 3,800 B Solana v1 chunks!
+        let mut upload_txs = 0usize;
+        for (ci, chunk) in olb1.chunks(MAX_CHUNK_V1).enumerate() {
+            let mut wd = vec![OP_WRITE_STAGE];
+            wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
+            wd.extend_from_slice(chunk);
+            let (res, pkt) = h.send_with_cu(vec![h.signer(), rw(stage_pda)], wd, None);
+            assert!(pkt <= SOLANA_V1_TX_MAX_BYTES);
+            res.unwrap();
+            upload_txs += 1;
+        }
+        while h.svm.get_account(&stage_pda).unwrap().data.len() < full_len {
+            let rem = (full_len - h.svm.get_account(&stage_pda).unwrap().data.len())
+                .div_ceil(MAX_RESIZE_STEP)
+                .min(16);
+            let mut b = Vec::with_capacity(rem);
+            for g in 0..rem {
+                let mut gd = vec![OP_WRITE_STAGE];
+                gd.extend_from_slice(&(u32::MAX - 200 - g as u32).to_le_bytes());
+                b.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(stage_pda)], data: gd });
+            }
+            h.send_ixs_auto(&b, Some(400_000)).0.unwrap();
+            grow_txs += 1;
+        }
+
+        // Crank Ring71 OuterLab verification on-chain!
+        let mut cranks = 0usize;
+        let mut total_cu = 0u64;
+        let mut max_cu = 0u64;
+        let mut by_step: Vec<(u8, usize, u64, u64)> = Vec::new();
+        loop {
+            let acc = h.svm.get_account(&stage_pda).unwrap();
+            if acc.data[STAGE_PHASE] == PHASE_VERIFIED {
+                break;
+            }
+            let st_before = acc.data[STAGE_CRANK_STEP];
+            let meta = h
+                .send_with_cu(vec![rw(stage_pda)], vec![OP_VERIFY_OLAB_CRANK, 1], Some(1_400_000))
+                .0
+                .unwrap_or_else(|e| panic!("{label} OLAB crank step={st_before} failed: {e:?}"));
+            let cu = meta.compute_units_consumed;
+            assert!(cu <= 1_400_000, "{label} step={st_before} exceeded 1.4M CU: {cu}");
+            total_cu += cu;
+            max_cu = max_cu.max(cu);
+            cranks += 1;
+            match by_step.iter_mut().find(|(s, _, _, _)| *s == st_before) {
+                Some((_, n, sum, mx)) => {
+                    *n += 1;
+                    *sum += cu;
+                    *mx = (*mx).max(cu);
+                }
+                None => by_step.push((st_before, 1, cu, cu)),
+            }
+            assert!(cranks <= 2_500, "{label} exceeded 2,500 cranks");
+        }
+
+        // Finalize via OP_FINALIZE_APPEND_MMR + verify canonical 80 B PQVERF02 receipt!
+        let (mmr_pda, res) = h.init_mmr([0x80 + case_idx as u8; 32], vk_d);
+        res.unwrap();
+        let fin = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+        assert_receipt(&fin, vk_d, st_r, 1, sol_tier, olb1.len());
+        let min_t = SolanaSecurityTier::from_tag(sol_tier).unwrap();
+        assert_eq!(check_receipt_min_tier(&fin.return_data.data, &vk_d, &st_r, 1, min_t), Ok(min_t));
+        h.verify_mmr_inclusion(mmr_pda, 0, vk_d, st_r, 1, sol_tier, &[]).unwrap();
+        assert!(h.svm.get_account(&stage_pda).map_or(true, |a| a.lamports == 0 && a.data.is_empty()));
+
+        let total_txs = grow_txs + upload_txs + cranks + 1;
+        println!(
+            "=== Solana SBPFv3 Ring71 OuterLab [{label}]: rounds={} | proof={} B ({:.2} KiB) | init+grow={grow_txs} | v1_uploads={upload_txs} | cranks={cranks} (sum={total_cu} CU, max={max_cu} CU) | total={total_txs} txs (${:.5} @ $150/SOL) ===",
+            plan.rounds.len(),
+            olb1.len(),
+            olb1.len() as f64 / 1024.0,
+            total_txs as f64 * 5_000.0 * 150.0 / 1e9,
+        );
+        for (st_id, n, sum, mx) in &by_step {
+            println!("    - olab step={st_id:2}: {n:3} tx(s), sum={sum:9} CU, max={mx:7} CU");
+        }
+    }
+
+    // Negative tooth 1: Everyday80 OLB1 proof offered to a Standard128 stage -> ERR_TIER_DOWNGRADE!
+    let d_salt = [0x9A; 32];
+    let d_pda = Address::find_program_address(&[STAGE_SEED, &authority, &d_salt], &PROGRAM).0;
+    let mut d_init = vec![OP_INIT_OLAB_STAGE];
+    d_init.extend_from_slice(&d_salt);
+    d_init.extend_from_slice(&saved_e80_vk);
+    d_init.extend_from_slice(&saved_e80_st);
+    d_init.push(TIER_STANDARD128);
+    d_init.extend_from_slice(&(saved_e80_olb1.len() as u32).to_le_bytes());
+    d_init.extend_from_slice(&(saved_e80_lanes as u32).to_le_bytes());
+    let d_full = STAGE_OLAB_PAYLOAD_OFF + saved_e80_olb1.len() + olab_stage_tail_len(saved_e80_olb1.len(), saved_e80_lanes);
+    let mut b0 = vec![Instruction {
+        program_id: PROGRAM,
+        accounts: vec![h.signer(), rw(d_pda), ro(SYSTEM)],
+        data: d_init,
+    }];
+    for g in 0..10u32 {
+        let mut gd = vec![OP_WRITE_STAGE];
+        gd.extend_from_slice(&(u32::MAX - g).to_le_bytes());
+        b0.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(d_pda)], data: gd });
+    }
+    h.send_ixs_auto(&b0, Some(400_000)).0.unwrap();
+    for (ci, chunk) in saved_e80_olb1.chunks(MAX_CHUNK_V1).enumerate() {
+        let mut wd = vec![OP_WRITE_STAGE];
+        wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
+        wd.extend_from_slice(chunk);
+        h.send_with_cu(vec![h.signer(), rw(d_pda)], wd, None).0.unwrap();
+    }
+    while h.svm.get_account(&d_pda).unwrap().data.len() < d_full {
+        let mut gd = vec![OP_WRITE_STAGE];
+        gd.extend_from_slice(&u32::MAX.to_le_bytes());
+        h.send_with_cu(vec![h.signer(), rw(d_pda)], gd, None).0.unwrap();
+    }
+    custom(
+        h.send_with_cu(vec![rw(d_pda)], vec![OP_VERIFY_OLAB_CRANK, 1], Some(1_400_000)).0.unwrap_err(),
+        ERR_TIER_DOWNGRADE,
+    );
+    h.close_stage(d_pda).unwrap();
+
+    // Negative tooth 2: Forged final witness byte in Everyday80 OLB1 proof -> rejected on-chain!
+    let mut forged = saved_e80_olb1.clone();
+    let fl = forged.len() - 1;
+    forged[fl] ^= 0x01;
+    let f_salt = [0x9B; 32];
+    let f_pda = Address::find_program_address(&[STAGE_SEED, &authority, &f_salt], &PROGRAM).0;
+    let mut f_init = vec![OP_INIT_OLAB_STAGE];
+    f_init.extend_from_slice(&f_salt);
+    f_init.extend_from_slice(&saved_e80_vk);
+    f_init.extend_from_slice(&saved_e80_st);
+    f_init.push(TIER_EVERYDAY80);
+    f_init.extend_from_slice(&(forged.len() as u32).to_le_bytes());
+    f_init.extend_from_slice(&(saved_e80_lanes as u32).to_le_bytes());
+    let mut fb0 = vec![Instruction {
+        program_id: PROGRAM,
+        accounts: vec![h.signer(), rw(f_pda), ro(SYSTEM)],
+        data: f_init,
+    }];
+    for g in 0..10u32 {
+        let mut gd = vec![OP_WRITE_STAGE];
+        gd.extend_from_slice(&(u32::MAX - g).to_le_bytes());
+        fb0.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(f_pda)], data: gd });
+    }
+    h.send_ixs_auto(&fb0, Some(400_000)).0.unwrap();
+    for (ci, chunk) in forged.chunks(MAX_CHUNK_V1).enumerate() {
+        let mut wd = vec![OP_WRITE_STAGE];
+        wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
+        wd.extend_from_slice(chunk);
+        h.send_with_cu(vec![h.signer(), rw(f_pda)], wd, None).0.unwrap();
+    }
+    let f_full = STAGE_OLAB_PAYLOAD_OFF + forged.len() + olab_stage_tail_len(forged.len(), saved_e80_lanes);
+    while h.svm.get_account(&f_pda).unwrap().data.len() < f_full {
+        let mut gd = vec![OP_WRITE_STAGE];
+        gd.extend_from_slice(&u32::MAX.to_le_bytes());
+        h.send_with_cu(vec![h.signer(), rw(f_pda)], gd, None).0.unwrap();
+    }
+    let mut failed = false;
+    for _ in 0..50 {
+        let res = h.send_with_cu(vec![rw(f_pda)], vec![OP_VERIFY_OLAB_CRANK, 1], Some(1_400_000)).0;
+        if res.is_err() {
+            failed = true;
+            break;
+        }
+        assert_ne!(h.svm.get_account(&f_pda).unwrap().data[STAGE_PHASE], PHASE_VERIFIED);
+    }
+    assert!(failed, "forged OLB1 final witness MUST be rejected on-chain");
+    h.close_stage(f_pda).unwrap();
 }

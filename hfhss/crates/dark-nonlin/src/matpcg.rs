@@ -87,6 +87,10 @@ pub struct Params {
 }
 
 impl Params {
+    /// Production 128-bit security preset (`c = 2`, `t = 128` non-coset Fisher–Yates permuted points).
+    pub fn production_128bit(m: usize, e: usize) -> Self {
+        Self { m, e, c: 2, t: 128, split: None }
+    }
     pub fn independent(m: usize, e: usize, c: usize, t: usize) -> Self {
         Self { m, e, c, t, split: None }
     }
@@ -224,26 +228,155 @@ impl CtrPrg {
     }
 }
 
-/// A weight-`t` regular element: entry `u` is `(index, coefficient)` with `index` in block `u`.
+/// Build an exact bijective Fisher–Yates permutation `pi : [0, len) -> [0, len)` from `seed`.
+pub fn fisher_yates_prp(len: usize, seed: &[u8; 16]) -> Vec<u32> {
+    assert!(len <= (1usize << 22), "Fisher-Yates table capped at 2^22 entries");
+    let mut prg = CtrPrg::new(seed);
+    let mut perm: Vec<u32> = (0..len as u32).collect();
+    for i in (1..len).rev() {
+        let bound = (i + 1) as u128;
+        // Unbiased Lemire/rejection range draw from 128-bit AES-CTR block.
+        let thresh = u128::MAX - (u128::MAX % bound);
+        let r = loop {
+            let w = prg.block();
+            if w < thresh {
+                break (w % bound) as usize;
+            }
+        };
+        perm.swap(i, r);
+    }
+    perm
+}
+
+/// Domain-preserving 10-round balanced/cycle-walking Feistel PRP for very large domains (`cbits > 21`)
+/// so `cbits` up to `30` remain bijective and subgroup-free in `O(1)` memory.
+fn feistel_prp_index(cbits: usize, seed: &[u8; 16], x: usize) -> usize {
+    debug_assert!(cbits >= 2 && cbits <= 30);
+    let dom = 1usize << cbits;
+    debug_assert!(x < dom);
+    let a_bits = cbits / 2;
+    let b_bits = cbits - a_bits;
+    let a_mask = (1usize << a_bits) - 1;
+    let b_mask = (1usize << b_bits) - 1;
+    let aes = Aes128::new(seed);
+    let mut cur = x;
+    loop {
+        let mut l = cur & a_mask;
+        let mut r = (cur >> a_bits) & b_mask;
+        for round in 0..10u8 {
+            let mut blk = [0u8; 16];
+            blk[0] = round;
+            blk[1] = cbits as u8;
+            blk[4..8].copy_from_slice(&(r as u32).to_le_bytes());
+            let mut arr = [blk];
+            aes.encrypt_blocks(&mut arr);
+            let f = (u64::from_le_bytes(arr[0][0..8].try_into().unwrap()) as usize) & a_mask;
+            let new_l = l ^ f;
+            // Swap with unequal-half modular fold when `a_bits != b_bits` (`b_bits = a_bits + 1`).
+            let mut blk2 = [0u8; 16];
+            blk2[0] = round | 0x80;
+            blk2[1] = cbits as u8;
+            blk2[4..8].copy_from_slice(&(new_l as u32).to_le_bytes());
+            let mut arr2 = [blk2];
+            aes.encrypt_blocks(&mut arr2);
+            let f2 = (u64::from_le_bytes(arr2[0][0..8].try_into().unwrap()) as usize) & b_mask;
+            l = new_l;
+            r ^= f2;
+        }
+        cur = l | (r << a_bits);
+        if cur < dom {
+            return cur;
+        }
+    }
+}
+
+fn canonical_prp_seed(cbits: usize, lo: usize) -> [u8; 16] {
+    let mut s = *b"matpcg/fy-prp/v1";
+    s[14] ^= cbits as u8;
+    s[15] ^= lo as u8;
+    s
+}
+
+/// Check that every `n x n` matrix tile in `mats` (`slots * n * n` entries over `Fp61`) has
+/// nonzero determinant (`det Psi(a_hat_l) != 0 mod P61`) via exact Gaussian elimination.
+pub fn all_matrix_tiles_invertible_fp61(n: usize, mats: &[u64]) -> bool {
+    assert!(n >= 1 && mats.len() % (n * n) == 0);
+    let nn = n * n;
+    let mut scratch = vec![0u64; nn];
+    for tile in mats.chunks_exact(nn) {
+        scratch.copy_from_slice(tile);
+        for col in 0..n {
+            let Some(piv_row) = (col..n).find(|&r| scratch[r * n + col] != 0) else {
+                return false;
+            };
+            if piv_row != col {
+                for j in col..n {
+                    scratch.swap(col * n + j, piv_row * n + j);
+                }
+            }
+            let piv_inv = fp61_pow(scratch[col * n + col], P61 - 2);
+            for r in (col + 1)..n {
+                let factor = fp61_mul(scratch[r * n + col], piv_inv);
+                if factor == 0 {
+                    continue;
+                }
+                scratch[r * n + col] = 0;
+                for j in (col + 1)..n {
+                    let sub = fp61_mul(factor, scratch[col * n + j]);
+                    scratch[r * n + j] = fp61_sub(scratch[r * n + j], sub);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A weight-`t` Fisher–Yates-permuted sparse element: `t` distinct coordinates with zero subgroup-coset alignment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sparse(pub Vec<(usize, u64)>);
 
 impl Sparse {
-    /// Regular weight-`t` noise on the subgroup of `G` free on slot bits `free = (lo, len)` (zero elsewhere):
-    /// the subgroup's `2^(2m + len)` indices are cut into `t` consecutive blocks with one nonzero each.
-    pub fn regular_in(p: &Params, free: (usize, usize), prg: &mut CtrPrg) -> Self {
+    /// Sample `t` distinct non-coset-aligned coordinates in the subgroup of `G` free on slot bits
+    /// `free = (lo, len)` by mapping each regular block sample `(u << bb) | offset` through `perm`
+    /// (a public Fisher–Yates PRP over `[0, 2^(2m + len))`) before embedding into `G`.
+    pub fn permuted_in(p: &Params, free: (usize, usize), perm: Option<&[u32]>, prg: &mut CtrPrg) -> Self {
         let (lo, len) = free;
         let cbits = 2 * p.m + len;
         let bb = cbits - p.t_bits();
         let ij = (1usize << (2 * p.m)) - 1;
+        let owned_perm = if perm.is_none() && cbits <= 21 {
+            Some(fisher_yates_prp(1usize << cbits, &canonical_prp_seed(cbits, lo)))
+        } else {
+            None
+        };
+        let perm_ref = perm.or(owned_perm.as_deref());
+        let fallback_seed = canonical_prp_seed(cbits, lo);
         Sparse(
             (0..p.t)
                 .map(|u| {
-                    let c = (u << bb) | (prg.block() as usize & ((1 << bb) - 1));
+                    let raw_c = (u << bb) | (prg.block() as usize & ((1 << bb) - 1));
+                    let c = match perm_ref {
+                        Some(pi) => pi[raw_c] as usize,
+                        None => {
+                            if cbits == 0 {
+                                0
+                            } else if cbits == 1 {
+                                raw_c ^ 1
+                            } else {
+                                feistel_prp_index(cbits, &fallback_seed, raw_c)
+                            }
+                        }
+                    };
                     (((c >> (2 * p.m)) << (lo + 2 * p.m)) | (c & ij), prg.nonzero_fp())
                 })
                 .collect(),
         )
+    }
+
+    /// Regular-weight-`t` noise permuted across the free subgroup via Fisher–Yates PRP so the
+    /// support has zero subgroup-coset annihilator structure (`F1.3a`).
+    pub fn regular_in(p: &Params, free: (usize, usize), prg: &mut CtrPrg) -> Self {
+        Self::permuted_in(p, free, None, prg)
     }
     pub fn regular(p: &Params, prg: &mut CtrPrg) -> Self {
         Self::regular_in(p, (0, p.e), prg)
@@ -784,14 +917,19 @@ pub fn spfss_eval_add(g: &AesGgm, lay: &Layout, half: &SpfssHalf, out: &mut [u64
 // Keys, Gen, Expand
 // ------------------------------------------------------------------------------------------------------
 
-/// Public parameters: `Psi(a_b)` (left) and `Psi(a'_b)` (right) for `b = 1 .. c - 1`, uniform in the left and
-/// right sample's subgroup algebra, expanded from a public seed; `a_0 = a'_0 = 1`.
+/// Public parameters: invertible `Psi(a_b)` (left) and `Psi(a'_b)` (right) for `b = 1 .. c - 1`
+/// (`det Psi(a_hat_l) != 0 mod P61` verified on every `n x n` matrix tile!), plus public Fisher–Yates
+/// coordinate PRPs destroying subgroup-coset alignment (`F1.3a`).
 pub struct Public {
     pub p: Params,
     pub a_left: Vec<Vec<u64>>,
     pub a_right: Vec<Vec<u64>>,
     /// `Psi` of the left `a_b` over the left subgroup alone ([`Params::left_compact`]): one matrix per `(r, i)`.
     pub a_left_compact: Vec<Vec<u64>>,
+    /// Optional precomputed Fisher–Yates PRP over the left free subgroup (`cbits <= 21`).
+    pub perm_left: Option<Vec<u32>>,
+    /// Optional precomputed Fisher–Yates PRP over the right free subgroup (`cbits <= 21`).
+    pub perm_right: Option<Vec<u32>>,
     pub layout: Layout,
 }
 
@@ -800,15 +938,42 @@ impl Public {
         p.validate().expect("matpcg params");
         let mut prg = CtrPrg::new(&seed);
         let pc = p.left_compact();
+        let pr_compact = Params::independent(p.m, p.right_free().1, p.c, p.t);
         let (mut a_left, mut a_left_compact) = (Vec::new(), Vec::new());
         for _ in 1..p.c {
-            let u = uniform_in(&p, p.left_free(), &mut prg);
-            a_left_compact.push(psi(&pc, &p.to_left_compact_dense(&u)));
+            let (u, pac) = loop {
+                let cand = uniform_in(&p, p.left_free(), &mut prg);
+                let pac = psi(&pc, &p.to_left_compact_dense(&cand));
+                if all_matrix_tiles_invertible_fp61(p.n(), &pac) {
+                    break (cand, pac);
+                }
+            };
+            a_left_compact.push(pac);
             a_left.push(psi(&p, &u));
         }
-        let a_right = (1..p.c).map(|_| psi(&p, &uniform_in(&p, p.right_free(), &mut prg))).collect();
+        let mut a_right = Vec::with_capacity(p.c - 1);
+        for _ in 1..p.c {
+            let par = loop {
+                let cand = uniform_in(&p, p.right_free(), &mut prg);
+                let (rlo, rlen) = p.right_free();
+                let mut r_dense = vec![0u64; 1usize << (2 * p.m + rlen)];
+                for (c_idx, dst) in r_dense.iter_mut().enumerate() {
+                    let g = ((c_idx >> (2 * p.m)) << (rlo + 2 * p.m)) | (c_idx & ((1 << (2 * p.m)) - 1));
+                    *dst = cand[g];
+                }
+                let pr_psi = psi(&pr_compact, &r_dense);
+                if all_matrix_tiles_invertible_fp61(p.n(), &pr_psi) {
+                    break psi(&p, &cand);
+                }
+            };
+            a_right.push(par);
+        }
+        let l_cbits = 2 * p.m + p.left_free().1;
+        let r_cbits = 2 * p.m + p.right_free().1;
+        let perm_left = (l_cbits <= 21).then(|| fisher_yates_prp(1usize << l_cbits, &canonical_prp_seed(l_cbits, p.left_free().0)));
+        let perm_right = (r_cbits <= 21).then(|| fisher_yates_prp(1usize << r_cbits, &canonical_prp_seed(r_cbits, p.right_free().0)));
         let layout = Layout::new(&p, prg.block() as u64);
-        Self { p, a_left, a_right, a_left_compact, layout }
+        Self { p, a_left, a_right, a_left_compact, perm_left, perm_right, layout }
     }
     fn al(&self, b: usize) -> Option<&[u64]> {
         if b == 0 { None } else { Some(&self.a_left[b - 1]) }
@@ -954,7 +1119,13 @@ pub fn gen3_with_right(pb: &Public, er: &[Vec<Sparse>; 3], dealer_seed: [u8; 16]
     let p = &pb.p;
     let g = AesGgm::new();
     let mut prg = CtrPrg::new(&dealer_seed);
-    let el: Vec<Vec<Sparse>> = (0..3).map(|_| (0..p.c).map(|_| Sparse::regular_in(p, p.left_free(), &mut prg)).collect()).collect();
+    let el: Vec<Vec<Sparse>> = (0..3)
+        .map(|_| {
+            (0..p.c)
+                .map(|_| Sparse::permuted_in(p, p.left_free(), pb.perm_left.as_deref(), &mut prg))
+                .collect()
+        })
+        .collect();
     let mut keys: Vec<PartyKey> =
         (0..3).map(|id| PartyKey { id, p: *p, e_left: el[id].clone(), e_right: er[id].clone(), pairs: Vec::new() }).collect();
     for (lo, hi) in [(0, 1), (0, 2), (1, 2)] {
@@ -1424,5 +1595,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn public_matrix_tiles_are_all_invertible_and_singular_rejected() {
+        for p in [Params::independent(2, 3, 3, 4), Params::weights(2, 2, 1, 1, 2, 4)] {
+            let pb = Public::new(p, [42; 16]);
+            for al in &pb.a_left {
+                assert!(all_matrix_tiles_invertible_fp61(p.n(), al), "left multiplier tile singular");
+            }
+            for ar in &pb.a_right {
+                assert!(all_matrix_tiles_invertible_fp61(p.n(), ar), "right multiplier tile singular");
+            }
+        }
+        // Negative check: zeroing one row in one tile makes determinant 0 and is rejected.
+        let p = Params::independent(2, 1, 2, 2);
+        let pb = Public::new(p, [43; 16]);
+        let mut bad = pb.a_left[0].clone();
+        let n = p.n();
+        for c in 0..n {
+            bad[n * n + 2 * n + c] = 0;
+        }
+        assert!(!all_matrix_tiles_invertible_fp61(n, &bad));
+    }
+
+    #[test]
+    fn fisher_yates_permuted_sparse_shatters_subgroup_coset_annihilator() {
+        // Verify that Fisher-Yates PRP is a true bijection and scatters block indices across cosets
+        // so the TATTLER2 F1.3a subgroup annihilator K^\perp no longer collapses block bits 1..b-1.
+        let p = Params::independent(2, 4, 2, 4); // |G| = 2^8 = 256, t = 4, b = 6
+        let perm = fisher_yates_prp(p.len(), &canonical_prp_seed(p.bits(), 0));
+        let mut sorted = perm.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..p.len() as u32).collect::<Vec<_>>(), "Fisher-Yates must be a bijection");
+
+        // Compare K^\perp = {(v << 6) | c : v < 4, c < 2} WHT evaluations of two vectors that share
+        // the exact same block LSBs (alpha_{u, 0}) and weights, differing ONLY in higher block bit r = 2!
+        let b = 6usize;
+        let weights = [17u64, 93, 1021, 55555];
+        let base_offs = [0b00_0001usize, 0b00_0000, 0b00_0001, 0b00_0000];
+        let alt_offs = [0b00_0101usize, 0b00_0100, 0b00_0101, 0b00_0100]; // same bit 0, flipped bit 2!
+        let eval_k_perp = |use_prp: bool, offs: &[usize; 4]| -> Vec<u64> {
+            let idxs: Vec<usize> = (0..4)
+                .map(|u| {
+                    let raw = (u << b) | offs[u];
+                    if use_prp { perm[raw] as usize } else { raw }
+                })
+                .collect();
+            let mut out = Vec::with_capacity(8);
+            for v in 0..4usize {
+                for c in 0..2usize {
+                    let k = (v << b) | c;
+                    let mut sum = 0u64;
+                    for u in 0..4 {
+                        let sign_neg = ((k & idxs[u]).count_ones() & 1) == 1;
+                        sum = if sign_neg { fp61_sub(sum, weights[u]) } else { fp61_add(sum, weights[u]) };
+                    }
+                    out.push(sum);
+                }
+            }
+            out
+        };
+        // Unpermuted coset blocks collapse identically on K^\perp (the F1.3a vulnerability):
+        assert_eq!(eval_k_perp(false, &base_offs), eval_k_perp(false, &alt_offs));
+        // Fisher-Yates permuted coordinates break K^\perp invariance!
+        assert_ne!(eval_k_perp(true, &base_offs), eval_k_perp(true, &alt_offs));
     }
 }

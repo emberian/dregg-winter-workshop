@@ -769,7 +769,7 @@ impl ChainClient for RpcChainClient {
             let bh = self.get_latest_blockhash()?;
             let msg = Message::new_with_blockhash(&ixs, Some(&payer.pubkey()), &bh);
             let mut tx = Transaction::new_unsigned(msg);
-            tx.try_sign(signers, bh).map_err(|e| ChainError::Signing(e.to_string()))?;
+            tx.try_sign(signers, bh.clone()).map_err(|e| ChainError::Signing(e.to_string()))?;
             let wire = bincode::serialize(&tx)
                 .map_err(|e| ChainError::Decode(format!("serialize tx: {e}")))?;
             let b64 = BASE64.encode(wire);

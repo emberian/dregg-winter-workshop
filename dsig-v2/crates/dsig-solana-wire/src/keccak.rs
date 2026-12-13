@@ -1,8 +1,16 @@
 //! Native Solana `sol_keccak256` syscall oracle with bit-for-bit identical pure-Rust Keccak-256
 //! (`0x01` Keccak padding, `r = 136`, `c = 64`) fallback on host targets.
 
-/// 32-byte Keccak-256 digest.
+/// 32-byte Keccak-256 digest (`Everyday80`).
 pub type Digest = [u8; 32];
+
+/// 48-byte (`384`-bit) domain-separated double-Keccak-256 digest (`Standard128`).
+pub type Digest48 = [u8; 48];
+
+/// Byte width of an `Everyday80` Keccak-256 digest (`32 B`).
+pub const DIGEST32_BYTES: usize = 32;
+/// Byte width of a `Standard128` double-Keccak-256 digest (`48 B`, `384` bits).
+pub const DIGEST48_BYTES: usize = 48;
 
 /// Hash oracle interface shared identically between on-chain SBF (`SolKeccak256`) and host
 /// (`HostKeccak256`).
@@ -12,6 +20,40 @@ pub trait Keccak256Oracle {
 
     /// Hash multiple byte slices in order without requiring heap concatenation.
     fn keccak256_slices(&self, slices: &[&[u8]]) -> Digest;
+
+    /// Domain-separated `384`-bit (`48 B`) digest built strictly from two native `keccak256` calls:
+    /// `keccak256(0x00 || data) || keccak256(0x01 || data)[..16]`.
+    #[inline]
+    fn keccak384(&self, data: &[u8]) -> Digest48 {
+        let d0 = self.keccak256_slices(&[&[0x00u8], data]);
+        let d1 = self.keccak256_slices(&[&[0x01u8], data]);
+        let mut out = [0u8; DIGEST48_BYTES];
+        out[..32].copy_from_slice(&d0);
+        out[32..48].copy_from_slice(&d1[..16]);
+        out
+    }
+
+    /// Domain-separated `384`-bit (`48 B`) digest over up to `7` slices (zero heap allocation).
+    #[inline]
+    fn keccak384_slices(&self, slices: &[&[u8]]) -> Digest48 {
+        assert!(slices.len() <= 7);
+        let mut s0: [&[u8]; 8] = [&[]; 8];
+        let mut s1: [&[u8]; 8] = [&[]; 8];
+        s0[0] = &[0x00u8];
+        s1[0] = &[0x01u8];
+        let mut i = 0;
+        while i < slices.len() {
+            s0[i + 1] = slices[i];
+            s1[i + 1] = slices[i];
+            i += 1;
+        }
+        let d0 = self.keccak256_slices(&s0[..slices.len() + 1]);
+        let d1 = self.keccak256_slices(&s1[..slices.len() + 1]);
+        let mut out = [0u8; DIGEST48_BYTES];
+        out[..32].copy_from_slice(&d0);
+        out[32..48].copy_from_slice(&d1[..16]);
+        out
+    }
 }
 
 /// Solana SBF native `sol_keccak256` syscall backend (`target_os = "solana"`).
@@ -98,41 +140,81 @@ const RC: [u64; 24] = [
     0x8000_0000_8000_8008,
 ];
 
-const RHO: [u32; 24] = [
-    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
-];
+#[inline(always)]
+const fn keccak_round(a: &mut [u64; 25], rc: u64) {
+    let c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
+    let c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
+    let c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
+    let c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
+    let c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
 
-const PI: [usize; 24] = [
-    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
-];
+    let d0 = c4 ^ c1.rotate_left(1);
+    let d1 = c0 ^ c2.rotate_left(1);
+    let d2 = c1 ^ c3.rotate_left(1);
+    let d3 = c2 ^ c4.rotate_left(1);
+    let d4 = c3 ^ c0.rotate_left(1);
+
+    let b00 = a[0] ^ d0;
+    let b01 = (a[6] ^ d1).rotate_left(44);
+    let b02 = (a[12] ^ d2).rotate_left(43);
+    let b03 = (a[18] ^ d3).rotate_left(21);
+    let b04 = (a[24] ^ d4).rotate_left(14);
+    let b05 = (a[3] ^ d3).rotate_left(28);
+    let b06 = (a[9] ^ d4).rotate_left(20);
+    let b07 = (a[10] ^ d0).rotate_left(3);
+    let b08 = (a[16] ^ d1).rotate_left(45);
+    let b09 = (a[22] ^ d2).rotate_left(61);
+    let b10 = (a[1] ^ d1).rotate_left(1);
+    let b11 = (a[7] ^ d2).rotate_left(6);
+    let b12 = (a[13] ^ d3).rotate_left(25);
+    let b13 = (a[19] ^ d4).rotate_left(8);
+    let b14 = (a[20] ^ d0).rotate_left(18);
+    let b15 = (a[4] ^ d4).rotate_left(27);
+    let b16 = (a[5] ^ d0).rotate_left(36);
+    let b17 = (a[11] ^ d1).rotate_left(10);
+    let b18 = (a[17] ^ d2).rotate_left(15);
+    let b19 = (a[23] ^ d3).rotate_left(56);
+    let b20 = (a[2] ^ d2).rotate_left(62);
+    let b21 = (a[8] ^ d3).rotate_left(55);
+    let b22 = (a[14] ^ d4).rotate_left(39);
+    let b23 = (a[15] ^ d0).rotate_left(41);
+    let b24 = (a[21] ^ d1).rotate_left(2);
+
+    a[0] = b00 ^ ((!b01) & b02) ^ rc;
+    a[1] = b01 ^ ((!b02) & b03);
+    a[2] = b02 ^ ((!b03) & b04);
+    a[3] = b03 ^ ((!b04) & b00);
+    a[4] = b04 ^ ((!b00) & b01);
+
+    a[5] = b05 ^ ((!b06) & b07);
+    a[6] = b06 ^ ((!b07) & b08);
+    a[7] = b07 ^ ((!b08) & b09);
+    a[8] = b08 ^ ((!b09) & b05);
+    a[9] = b09 ^ ((!b05) & b06);
+
+    a[10] = b10 ^ ((!b11) & b12);
+    a[11] = b11 ^ ((!b12) & b13);
+    a[12] = b12 ^ ((!b13) & b14);
+    a[13] = b13 ^ ((!b14) & b10);
+    a[14] = b14 ^ ((!b10) & b11);
+
+    a[15] = b15 ^ ((!b16) & b17);
+    a[16] = b16 ^ ((!b17) & b18);
+    a[17] = b17 ^ ((!b18) & b19);
+    a[18] = b18 ^ ((!b19) & b15);
+    a[19] = b19 ^ ((!b15) & b16);
+
+    a[20] = b20 ^ ((!b21) & b22);
+    a[21] = b21 ^ ((!b22) & b23);
+    a[22] = b22 ^ ((!b23) & b24);
+    a[23] = b23 ^ ((!b24) & b20);
+    a[24] = b24 ^ ((!b20) & b21);
+}
 
 #[inline]
-fn keccak_f1600(st: &mut [u64; 25]) {
+pub(crate) fn keccak_f1600(st: &mut [u64; 25]) {
     for &rc in &RC {
-        let mut c = [0u64; 5];
-        for x in 0..5 {
-            c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
-        }
-        for x in 0..5 {
-            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
-            for y in 0..5 {
-                st[x + 5 * y] ^= d;
-            }
-        }
-        let mut cur = st[1];
-        for i in 0..24 {
-            let next = st[PI[i]];
-            st[PI[i]] = cur.rotate_left(RHO[i]);
-            cur = next;
-        }
-        for y in 0..5 {
-            let base = 5 * y;
-            let t = [st[base], st[base + 1], st[base + 2], st[base + 3], st[base + 4]];
-            for x in 0..5 {
-                st[base + x] = t[x] ^ ((!t[(x + 1) % 5]) & t[(x + 2) % 5]);
-            }
-        }
-        st[0] ^= rc;
+        keccak_round(st, rc);
     }
 }
 
@@ -216,6 +298,12 @@ pub fn host_keccak256(data: &[u8]) -> Digest {
     HostKeccak256.keccak256(data)
 }
 
+/// Convenience helper for host `384`-bit (`48 B`) domain-separated double-Keccak-256 digests.
+#[inline]
+pub fn host_keccak384(data: &[u8]) -> Digest48 {
+    HostKeccak256.keccak384(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +344,11 @@ mod tests {
         }
         let split = HostKeccak256.keccak256_slices(&[&input[..1], &input[1..137], &input[137..]]);
         assert_eq!(split, dsig_field::keccak::keccak256(&input));
+
+        // 48-byte S128 double-Keccak-256 matches slice splitting and is domain-separated from keccak256.
+        let d48 = host_keccak384(&input);
+        let d48_split = HostKeccak256.keccak384_slices(&[&input[..1], &input[1..137], &input[137..]]);
+        assert_eq!(d48, d48_split);
+        assert_ne!(&d48[..32], &host_keccak256(&input)[..]);
     }
 }

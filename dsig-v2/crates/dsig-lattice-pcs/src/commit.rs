@@ -58,10 +58,24 @@ impl AkitaCommitment {
     }
 }
 
+/// Packed bit/trit representation retained on [`AkitaProverState`] so opening sumcheck and
+/// `FastBool` forward projections run directly on 64-bit words without repacking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackedWitness {
+    /// General `Fp61` witness (or raw adversarial limb witness): no packed-word representation.
+    None,
+    /// Packed `{0, 1}` bits (`N / 64` little-endian `u64` words).
+    Bits(Vec<u64>),
+    /// Packed `{-1, 0, +1}` trits (`pos[w] & neg[w] == 0`, each `N / 64` little-endian `u64` words).
+    Ternary { pos: Vec<u64>, neg: Vec<u64> },
+}
+
 /// Prover commitment state retaining the 2-tier `Ring71` tree for `O(N)` opening.
 pub struct AkitaProverState {
     pub kind: ColumnKind,
     pub evals: Vec<Fp>,
+    /// Packed 64-bit bit/trit words for `FastBool` & packed-word early sumcheck rounds.
+    pub packed: PackedWitness,
     /// Leaf witness limbs indexed `[row][limb * n_col + col]`.
     pub leaf_limbs: Vec<Vec<Ring71Coeff>>,
     /// Tier-1 row commitments `[row][kappa_1]`.
@@ -116,6 +130,7 @@ pub(crate) fn finish_root(
     params: &AkitaParams,
     kind: ColumnKind,
     evals: Vec<Fp>,
+    packed: PackedWitness,
     leaf_limbs: Vec<Vec<Ring71Coeff>>,
     tier1: Vec<Vec<Ring71Coeff>>,
     mask_raw: Vec<i64>,
@@ -160,6 +175,7 @@ pub(crate) fn finish_root(
     AkitaProverState {
         kind,
         evals,
+        packed,
         leaf_limbs,
         tier1,
         g_t,
@@ -272,10 +288,21 @@ fn commit_bits_packed_inner(
         tier1.push(c);
         total_adds += a;
     }
-    let evals: Vec<Fp> = (0..shape.num_scalars())
-        .map(|idx| Fp::from(((words[idx >> 6] >> (idx & 63)) & 1) == 1))
-        .collect();
-    finish_root(params, ColumnKind::Bit, evals, leaf_limbs, tier1, masks, blinder_seed, 0, total_adds)
+    let evals: Vec<Fp> = par::map_range(shape.num_scalars(), 8192, |idx| {
+        Fp::from(((words[idx >> 6] >> (idx & 63)) & 1) == 1)
+    });
+    finish_root(
+        params,
+        ColumnKind::Bit,
+        evals,
+        PackedWitness::Bits(words.to_vec()),
+        leaf_limbs,
+        tier1,
+        masks,
+        blinder_seed,
+        0,
+        total_adds,
+    )
 }
 
 /// Commit a sparse `{0, 1}` vector given ONLY its nonzero indices `ones` in `0..N`:
@@ -293,6 +320,7 @@ pub fn commit_sparse_ones(
     let kappa_1 = shape.kappa_1;
 
     let mut evals = vec![Fp::ZERO; n];
+    let mut words = vec![0u64; shape.num_rings()];
     let mut leaf_limbs: Vec<Vec<Ring71Coeff>> = (0..m_rows).map(|_| vec![Ring71Coeff::ZERO; n_col]).collect();
     let mut acc: Vec<Vec<[u128; IDX71]>> = (0..m_rows).map(|_| vec![[0u128; IDX71]; kappa_1]).collect();
     let mut total_adds = 0usize;
@@ -305,6 +333,7 @@ pub fn commit_sparse_ones(
         evals[idx] = Fp::ONE;
         let ring_idx = idx >> 6;
         let k = idx & 63;
+        words[ring_idx] |= 1u64 << k;
         let row = ring_idx >> shape.l_col;
         let col = ring_idx & (n_col - 1);
         leaf_limbs[row][col].0[k] = Fp::ONE;
@@ -332,7 +361,18 @@ pub fn commit_sparse_ones(
         })
         .collect();
 
-    finish_root(params, ColumnKind::Bit, evals, leaf_limbs, tier1, Vec::new(), blinder_seed, 0, total_adds)
+    finish_root(
+        params,
+        ColumnKind::Bit,
+        evals,
+        PackedWitness::Bits(words),
+        leaf_limbs,
+        tier1,
+        Vec::new(),
+        blinder_seed,
+        0,
+        total_adds,
+    )
 }
 
 fn decompose_fp_rows(params: &AkitaParams, evals: &[Fp]) -> Vec<Vec<Ring71Coeff>> {
@@ -371,7 +411,18 @@ pub fn commit_fp_int16(
     let leaf_limbs = decompose_fp_rows(params, evals);
     let tier1 = commit_slices_tiled_int16(&params.a_coeff, &leaf_limbs, Kernel::best());
     let muls = shape.m_rows * GENERAL_LIMBS * shape.n_col * shape.kappa_1;
-    finish_root(params, ColumnKind::GeneralFp, evals.to_vec(), leaf_limbs, tier1, Vec::new(), blinder_seed, muls, 0)
+    finish_root(
+        params,
+        ColumnKind::GeneralFp,
+        evals.to_vec(),
+        PackedWitness::None,
+        leaf_limbs,
+        tier1,
+        Vec::new(),
+        blinder_seed,
+        muls,
+        0,
+    )
 }
 
 /// Compute a general field commitment using the `Ring71` CRT transforms.
@@ -390,7 +441,18 @@ pub fn commit_fp_ntt(
         params.a_ntt.iter().map(|arow| dot71(&arow[..ntt_vec.len()], &ntt_vec)).collect()
     });
     let muls = shape.m_rows * GENERAL_LIMBS * shape.n_col * shape.kappa_1;
-    finish_root(params, ColumnKind::GeneralFp, evals.to_vec(), leaf_limbs, tier1, Vec::new(), blinder_seed, muls, 0)
+    finish_root(
+        params,
+        ColumnKind::GeneralFp,
+        evals.to_vec(),
+        PackedWitness::None,
+        leaf_limbs,
+        tier1,
+        Vec::new(),
+        blinder_seed,
+        muls,
+        0,
+    )
 }
 
 /// Complete a general `Fp61` [`AkitaProverState`] from externally computed (e.g. GPU-accelerated)
@@ -408,7 +470,18 @@ pub fn commit_fp_with_tier1(
     assert_eq!(tier1.len(), shape.m_rows, "tier1 row count");
     let leaf_limbs = decompose_fp_rows(params, evals);
     let muls = shape.m_rows * GENERAL_LIMBS * shape.n_col * shape.kappa_1;
-    finish_root(params, ColumnKind::GeneralFp, evals.to_vec(), leaf_limbs, tier1, Vec::new(), blinder_seed, muls, 0)
+    finish_root(
+        params,
+        ColumnKind::GeneralFp,
+        evals.to_vec(),
+        PackedWitness::None,
+        leaf_limbs,
+        tier1,
+        Vec::new(),
+        blinder_seed,
+        muls,
+        0,
+    )
 }
 
 /// Test helper: commit raw custom limb polynomials directly (used by adversarial mutation tests).
@@ -426,5 +499,16 @@ pub fn commit_raw_limbs(
         let ntt_vec: Vec<Ring71Ntt> = leaf_limbs[row].iter().map(Ring71Coeff::to_ntt).collect();
         params.a_ntt.iter().map(|arow| dot71(&arow[..ntt_vec.len()], &ntt_vec)).collect()
     });
-    finish_root(params, kind, evals, leaf_limbs, tier1, Vec::new(), blinder_seed, 0, 0)
+    finish_root(
+        params,
+        kind,
+        evals,
+        PackedWitness::None,
+        leaf_limbs,
+        tier1,
+        Vec::new(),
+        blinder_seed,
+        0,
+        0,
+    )
 }

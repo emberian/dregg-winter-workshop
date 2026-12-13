@@ -64,6 +64,12 @@ pub const EXT3_BYTES: usize = 24;
 /// Bit width of [`Ext3`] (`192` bits).
 pub const EXT3_BITS: usize = 192;
 
+/// Encoded byte width of an [`Ext5`] element (`5 * 8 = 40` bytes).
+pub const EXT5_BYTES: usize = 40;
+
+/// Bit width of [`Ext5`] (`320` bits).
+pub const EXT5_BITS: usize = 320;
+
 /// Exact branchless `T_4 = GF(2^16)` multiplication (0 branches, 0 modulo, 0 `nz` mask).
 #[inline(always)]
 pub fn gf16_mul(a: u16, b: u16) -> u16 {
@@ -91,8 +97,9 @@ pub fn gf16_inv(a: u16) -> u16 {
     exp_at_byte(65535 * 2 - log_byte_off(a))
 }
 
-/// `T_5 = GF(2^32)` Karatsuba multiplication over `T_4` (`#[inline(never)]`, 0 stack spills!).
-#[inline(never)]
+/// `T_5 = GF(2^32)` Karatsuba multiplication over `T_4` (non-inlined on SBF, 0 stack spills!).
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
 fn gf32_mul(a: u32, b: u32) -> u32 {
     let a0 = a as u16;
     let a1 = (a >> 16) as u16;
@@ -116,7 +123,8 @@ fn gf32_mul(a: u32, b: u32) -> u32 {
 
 /// Pre-logged `T_5 = GF(2^32)` Karatsuba multiply taking all 3 pre-logged byte offsets directly
 /// in `SBPFv3` argument registers `r1..r4` (39 instructions, zero stack spills!).
-#[inline(never)]
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
 fn pre_gf32_mul(l0: usize, l1: usize, lm: usize, b: u32) -> u32 {
     let b0 = b as u16;
     let b1 = (b >> 16) as u16;
@@ -171,7 +179,8 @@ fn gf32_inv(a: u32) -> u32 {
 }
 
 /// `T_6 = GF(2^64)` Karatsuba multiplication over `T_5` (`3` calls to `gf32_mul`).
-#[inline(never)]
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
 pub fn gf64_mul(a: u64, b: u64) -> u64 {
     let (a0, a1) = (a as u32, (a >> 32) as u32);
     let (b0, b1) = (b as u32, (b >> 32) as u32);
@@ -184,7 +193,8 @@ pub fn gf64_mul(a: u64, b: u64) -> u64 {
 }
 
 /// `T_6 = GF(2^64)` squaring: 4 `LOG16` loads + 7 immediate-offset `EXP16` loads (57 insns, 0 spills!).
-#[inline(never)]
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
 pub fn gf64_square(a: u64) -> u64 {
     let w0 = a as u16;
     let w1 = (a >> 16) as u16;
@@ -213,7 +223,8 @@ pub fn gf64_square(a: u64) -> u64 {
 }
 
 /// Exact `T_6` Frobenius `a^(2^16)` exploiting `w^(2^16) == w` for all `w in T_4 = GF(2^16)`!
-#[inline(never)]
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
 pub fn gf64_frob16(a: u64) -> u64 {
     let w0 = a as u16;
     let w1 = (a >> 16) as u16;
@@ -250,7 +261,8 @@ pub fn gf64_frob32(a: u64) -> u64 {
 }
 
 /// `T_6 = GF(2^64)` exact inverse via conjugate norm over `T_5`.
-#[inline(never)]
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
 pub fn gf64_inv(a: u64) -> u64 {
     if a == 0 {
         return 0;
@@ -321,7 +333,8 @@ pub struct PreMulGf64 {
 }
 
 impl PreMulGf64 {
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn new(a: GF2_64) -> Self {
         let (a0, a1) = (a.0 as u32, (a.0 >> 32) as u32);
         let am = a0 ^ a1;
@@ -344,7 +357,8 @@ impl PreMulGf64 {
     }
 
     /// Multiply this pre-logged `GF2_64` by `b` (`3` register-passed `pre_gf32_mul` calls!).
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_u64(&self, b: u64) -> u64 {
         let (b0, b1) = (b as u32, (b >> 32) as u32);
         let p0 = pre_gf32_mul(self.logs[0] as usize, self.logs[1] as usize, self.logs[2] as usize, b0);
@@ -373,7 +387,8 @@ pub struct PreMulExt3 {
 }
 
 impl PreMulExt3 {
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn new(a: Ext3) -> Self {
         let [a0, a1, a2] = a.0;
         Self {
@@ -389,7 +404,8 @@ impl PreMulExt3 {
     }
 
     /// Multiply this pre-logged `Ext3` by `rhs` (skips all 54 `LOG16` loads of `self`!).
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul(&self, rhs: Ext3) -> Ext3 {
         let [b0, b1, b2] = rhs.0;
         let d0 = self.f[0].mul_u64(b0);
@@ -402,7 +418,8 @@ impl PreMulExt3 {
     }
 
     /// Multiply this pre-logged `Ext3` by a `GF2_64` scalar (uses `f[0..3]` only).
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_gf64(&self, s: GF2_64) -> Ext3 {
         Ext3([self.f[0].mul_u64(s.0), self.f[1].mul_u64(s.0), self.f[2].mul_u64(s.0)])
     }
@@ -421,7 +438,8 @@ pub struct PreFoldExt3 {
 }
 
 impl PreFoldExt3 {
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn new(r: Ext3) -> Self {
         let [r0, r1, r2] = r.0;
         Self {
@@ -435,7 +453,8 @@ impl PreFoldExt3 {
     }
 
     /// Evaluate `lo ^ ((r ^ tw) * (lo ^ hi))` reusing pre-logged `(r1, r2, r1 ^ r2)`.
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn fold_pair(&self, lo: Ext3, hi: Ext3, tw: GF2_64) -> Ext3 {
         let [b0, b1, b2] = (lo ^ hi).0;
         let a0 = self.r0 ^ tw.0;
@@ -449,7 +468,8 @@ impl PreFoldExt3 {
     }
 
     /// Evaluate `Ext3::from_gf64(m0) ^ (r ^ tw).mul_gf64(m0 ^ m1)` reusing pre-logged `(r1, r2)`.
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn fold_pair_gf64(&self, m0: GF2_64, m1: GF2_64, tw: GF2_64) -> Ext3 {
         let dm = m0.0 ^ m1.0;
         let a0 = self.r0 ^ tw.0;
@@ -582,7 +602,8 @@ impl Ext3 {
     }
 
     /// Karatsuba-3 multiplication over `T_6[Y] / (Y^3 + Y + 1)` (`6` `gf64_mul` = `54` `T_4` table muls).
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_t(self, rhs: Self) -> Self {
         let [a0, a1, a2] = self.0;
         let [b0, b1, b2] = rhs.0;
@@ -596,7 +617,8 @@ impl Ext3 {
     }
 
     /// Multiply by a base-field scalar `s in T_6`, pre-logging `s` ONCE across all 3 limbs.
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_gf64(self, s: GF2_64) -> Self {
         let pre = PreMulGf64::new(s);
         Self([pre.mul_u64(self.0[0]), pre.mul_u64(self.0[1]), pre.mul_u64(self.0[2])])
@@ -629,7 +651,8 @@ impl Ext3 {
     }
 
     /// Squaring in `Ext3`: `(a0 + a1 Y + a2 Y^2)^2 = a0^2 + a2^2 Y + (a1^2 + a2^2) Y^2`.
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn square(self) -> Self {
         let s0 = gf64_square(self.0[0]);
         let s1 = gf64_square(self.0[1]);
@@ -638,7 +661,8 @@ impl Ext3 {
     }
 
     /// Exact Frobenius `a^(2^16)` in `Ext3` (`16 ≡ 1 (mod 3)` => `Y^(2^16) = Y^2`, `(Y^2)^(2^16) = Y + Y^2`).
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn frob16(self) -> Self {
         let s0 = gf64_frob16(self.0[0]);
         let s1 = gf64_frob16(self.0[1]);
@@ -647,7 +671,8 @@ impl Ext3 {
     }
 
     /// Exact Frobenius `a^(2^32)` in `Ext3` (`32 ≡ 2 (mod 3)` => `Y^(2^32) = Y + Y^2`, `(Y^2)^(2^32) = Y`).
-    #[inline(never)]
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
     pub fn frob32(self) -> Self {
         let s0 = gf64_frob32(self.0[0]);
         let s1 = gf64_frob32(self.0[1]);
@@ -741,9 +766,872 @@ impl MulAssign for Ext3 {
     }
 }
 
+/// Element `c0 + c1 Y + c2 Y^2 + c3 Y^3 + c4 Y^4` of `Ext5 = T_6[Y] / (Y^5 + Y^2 + 1)`
+/// (`|Ext5| = 2^320`, `40 B`; irreducible over `T_6 = GF(2^64)` since `gcd(5, 64) = 1`).
+///
+/// Challenge field for `SolanaSecurityTier::Standard128` (`>= 128.48` `[CDHZ25]` QROM bits at
+/// `t = 2^64` queries and `>= 210.83` classical ROM bits at `t = 2^64` queries), reusing the exact
+/// same `T_6` `LOG16` / `EXP16` `.rodata` tables with zero extra static tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Ext5(pub [u64; 5]);
+
+impl Ext5 {
+    pub const ZERO: Self = Self([0, 0, 0, 0, 0]);
+    pub const ONE: Self = Self([1, 0, 0, 0, 0]);
+    /// `X_0` (`X_0^2 + X_0 + 1 = 0`, so `X_0 * (X_0 + 1) == 1`).
+    pub const X0: Self = Self([2, 0, 0, 0, 0]);
+    pub const X0_PLUS_ONE: Self = Self([3, 0, 0, 0, 0]);
+    pub const Y: Self = Self([0, 1, 0, 0, 0]);
+
+    #[inline(always)]
+    pub const fn from_gf64(x: GF2_64) -> Self {
+        Self([x.0, 0, 0, 0, 0])
+    }
+
+    #[inline(always)]
+    pub const fn from_bit(b: bool) -> Self {
+        Self([b as u64, 0, 0, 0, 0])
+    }
+
+    #[inline(always)]
+    pub const fn is_zero(self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3] | self.0[4]) == 0
+    }
+
+    #[inline(always)]
+    pub const fn xor_c(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] ^ rhs.0[0],
+            self.0[1] ^ rhs.0[1],
+            self.0[2] ^ rhs.0[2],
+            self.0[3] ^ rhs.0[3],
+            self.0[4] ^ rhs.0[4],
+        ])
+    }
+
+    /// 14-multiply Karatsuba `(2 + 3)` multiplication in `T_6[Y] / (Y^5 + Y^2 + 1)`.
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn mul_t(self, rhs: Self) -> Self {
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = rhs.0;
+
+        let l0 = gf64_mul(a0, b0);
+        let l2 = gf64_mul(a1, b1);
+        let l1 = gf64_mul(a0 ^ a1, b0 ^ b1) ^ l0 ^ l2;
+
+        let h0 = gf64_mul(a2, b2);
+        let d3 = gf64_mul(a3, b3);
+        let h4 = gf64_mul(a4, b4);
+        let h1 = gf64_mul(a2 ^ a3, b2 ^ b3) ^ h0 ^ d3;
+        let h2 = gf64_mul(a2 ^ a4, b2 ^ b4) ^ h0 ^ h4 ^ d3;
+        let h3 = gf64_mul(a3 ^ a4, b3 ^ b4) ^ d3 ^ h4;
+
+        let (s0, s1) = (a0 ^ a2, a1 ^ a3);
+        let (t0, t1) = (b0 ^ b2, b1 ^ b3);
+        let q0 = gf64_mul(s0, t0);
+        let q1 = gf64_mul(s1, t1);
+        let m1 = gf64_mul(s0 ^ s1, t0 ^ t1) ^ q0 ^ q1;
+        let m2 = gf64_mul(s0 ^ a4, t0 ^ b4) ^ q0 ^ h4 ^ q1;
+        let m3 = gf64_mul(s1 ^ a4, t1 ^ b4) ^ q1 ^ h4;
+
+        let c0 = q0 ^ l0 ^ h0;
+        let c1 = m1 ^ l1 ^ h1;
+        let c2 = m2 ^ l2 ^ h2;
+        let c3 = m3 ^ h3;
+
+        let r0 = l0;
+        let r1 = l1;
+        let r2 = l2 ^ c0;
+        let r3 = c1;
+        let r4 = c2 ^ h0;
+        let r5 = c3 ^ h1;
+        let r6 = h2;
+        let r7 = h3;
+        let r8 = h4;
+
+        Self([r0 ^ r5 ^ r8, r1 ^ r6, r2 ^ r5 ^ r7 ^ r8, r3 ^ r6 ^ r8, r4 ^ r7])
+    }
+
+    /// Multiply by a base-field scalar `s in T_6`, pre-logging `s` ONCE across all 5 limbs.
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn mul_gf64(self, s: GF2_64) -> Self {
+        let pre = PreMulGf64::new(s);
+        Self([
+            pre.mul_u64(self.0[0]),
+            pre.mul_u64(self.0[1]),
+            pre.mul_u64(self.0[2]),
+            pre.mul_u64(self.0[3]),
+            pre.mul_u64(self.0[4]),
+        ])
+    }
+
+    #[inline(always)]
+    pub const fn mul_x0(self) -> Self {
+        Self([
+            mul_x0_u64(self.0[0]),
+            mul_x0_u64(self.0[1]),
+            mul_x0_u64(self.0[2]),
+            mul_x0_u64(self.0[3]),
+            mul_x0_u64(self.0[4]),
+        ])
+    }
+    #[inline(always)]
+    pub const fn mul_x1(self) -> Self {
+        Self([
+            mul_x1_u64(self.0[0]),
+            mul_x1_u64(self.0[1]),
+            mul_x1_u64(self.0[2]),
+            mul_x1_u64(self.0[3]),
+            mul_x1_u64(self.0[4]),
+        ])
+    }
+    #[inline(always)]
+    pub const fn mul_x2(self) -> Self {
+        Self([
+            mul_x2_u64(self.0[0]),
+            mul_x2_u64(self.0[1]),
+            mul_x2_u64(self.0[2]),
+            mul_x2_u64(self.0[3]),
+            mul_x2_u64(self.0[4]),
+        ])
+    }
+    #[inline(always)]
+    pub const fn mul_x3(self) -> Self {
+        Self([
+            mul_x3_u64(self.0[0]),
+            mul_x3_u64(self.0[1]),
+            mul_x3_u64(self.0[2]),
+            mul_x3_u64(self.0[3]),
+            mul_x3_u64(self.0[4]),
+        ])
+    }
+    #[inline(always)]
+    pub const fn mul_x4(self) -> Self {
+        Self([
+            mul_x4_u64(self.0[0]),
+            mul_x4_u64(self.0[1]),
+            mul_x4_u64(self.0[2]),
+            mul_x4_u64(self.0[3]),
+            mul_x4_u64(self.0[4]),
+        ])
+    }
+    #[inline(always)]
+    pub const fn mul_x5(self) -> Self {
+        Self([
+            mul_x5_u64(self.0[0]),
+            mul_x5_u64(self.0[1]),
+            mul_x5_u64(self.0[2]),
+            mul_x5_u64(self.0[3]),
+            mul_x5_u64(self.0[4]),
+        ])
+    }
+
+    /// Squaring in `Ext5`: `sum c_i^2 Y^{2i} mod (Y^5 + Y^2 + 1)` (`5` `gf64_square`s).
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn square(self) -> Self {
+        let s0 = gf64_square(self.0[0]);
+        let s1 = gf64_square(self.0[1]);
+        let s2 = gf64_square(self.0[2]);
+        let s3 = gf64_square(self.0[3]);
+        let s4 = gf64_square(self.0[4]);
+        Self([s0 ^ s4, s3, s1 ^ s4, s3 ^ s4, s2])
+    }
+
+    /// Exact Frobenius `a^(2^16)` in `Ext5` (`16 ≡ 1 (mod 5)` => `Y^(2^16) = Y^2`).
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn frob16(self) -> Self {
+        let s0 = gf64_frob16(self.0[0]);
+        let s1 = gf64_frob16(self.0[1]);
+        let s2 = gf64_frob16(self.0[2]);
+        let s3 = gf64_frob16(self.0[3]);
+        let s4 = gf64_frob16(self.0[4]);
+        Self([s0 ^ s4, s3, s1 ^ s4, s3 ^ s4, s2])
+    }
+
+    /// Exact Frobenius `a^(2^32)` in `Ext5` (`32 ≡ 2 (mod 5)` => `Y^(2^32) = Y^4`).
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn frob32(self) -> Self {
+        let s0 = gf64_frob32(self.0[0]);
+        let s1 = gf64_frob32(self.0[1]);
+        let s2 = gf64_frob32(self.0[2]);
+        let s3 = gf64_frob32(self.0[3]);
+        let s4 = gf64_frob32(self.0[4]);
+        Self([s0 ^ s2 ^ s4, s3 ^ s4, s2 ^ s3, s2 ^ s3 ^ s4, s1 ^ s4])
+    }
+
+    /// Relative Frobenius `a^(2^64)` over `T_6` (`64 ≡ 4 (mod 5)` => `Y^(2^64) = Y^16 = Y^4 + Y^3 + Y + 1`).
+    #[inline(always)]
+    pub const fn frob1(self) -> Self {
+        let [a0, a1, a2, a3, a4] = self.0;
+        Self([a0 ^ a1 ^ a3, a1 ^ a2 ^ a3, a4, a1, a1 ^ a3])
+    }
+
+    /// Multiplicative inverse in `Ext5` (`0^-1 = 0`) via 5-conjugate norm in `T_6`.
+    pub fn inverse(self) -> Self {
+        if self.is_zero() {
+            return Self::ZERO;
+        }
+        let f1 = self.frob1();
+        let f2 = f1.frob1();
+        let f3 = f2.frob1();
+        let f4 = f3.frob1();
+        let conj = (f1 * f2) * (f3 * f4);
+        let norm = GF2_64((self * conj).0[0]);
+        conj.mul_gf64(norm.inverse())
+    }
+
+    #[inline(always)]
+    pub const fn to_bytes(self) -> [u8; EXT5_BYTES] {
+        let b0 = self.0[0].to_le_bytes();
+        let b1 = self.0[1].to_le_bytes();
+        let b2 = self.0[2].to_le_bytes();
+        let b3 = self.0[3].to_le_bytes();
+        let b4 = self.0[4].to_le_bytes();
+        [
+            b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7],
+            b1[0], b1[1], b1[2], b1[3], b1[4], b1[5], b1[6], b1[7],
+            b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7],
+            b3[0], b3[1], b3[2], b3[3], b3[4], b3[5], b3[6], b3[7],
+            b4[0], b4[1], b4[2], b4[3], b4[4], b4[5], b4[6], b4[7],
+        ]
+    }
+
+    #[inline(always)]
+    pub const fn from_bytes(b: &[u8; EXT5_BYTES]) -> Self {
+        Self([
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+            u64::from_le_bytes([b[32], b[33], b[34], b[35], b[36], b[37], b[38], b[39]]),
+        ])
+    }
+}
+
+impl BitXor for Ext5 {
+    type Output = Self;
+    #[inline(always)]
+    fn bitxor(self, rhs: Self) -> Self {
+        self.xor_c(rhs)
+    }
+}
+impl BitXorAssign for Ext5 {
+    #[inline(always)]
+    fn bitxor_assign(&mut self, rhs: Self) {
+        self.0[0] ^= rhs.0[0];
+        self.0[1] ^= rhs.0[1];
+        self.0[2] ^= rhs.0[2];
+        self.0[3] ^= rhs.0[3];
+        self.0[4] ^= rhs.0[4];
+    }
+}
+impl Add for Ext5 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        self.xor_c(rhs)
+    }
+}
+impl AddAssign for Ext5 {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        *self ^= rhs;
+    }
+}
+impl Mul for Ext5 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        self.mul_t(rhs)
+    }
+}
+impl MulAssign for Ext5 {
+    #[inline(always)]
+    fn mul_assign(&mut self, rhs: Self) {
+        *self = self.mul_t(rhs);
+    }
+}
+
+/// Pre-logged fixed [`Ext5`] multiplier storing all 14 Karatsuba `GF2_64` factors (`504 B`).
+#[derive(Clone, Copy, Debug)]
+pub struct PreMulExt5 {
+    f: [PreMulGf64; 14],
+}
+
+impl PreMulExt5 {
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn new(a: Ext5) -> Self {
+        let [a0, a1, a2, a3, a4] = a.0;
+        let (s0, s1) = (a0 ^ a2, a1 ^ a3);
+        Self {
+            f: [
+                PreMulGf64::new(GF2_64(a0)),
+                PreMulGf64::new(GF2_64(a1)),
+                PreMulGf64::new(GF2_64(a0 ^ a1)),
+                PreMulGf64::new(GF2_64(a2)),
+                PreMulGf64::new(GF2_64(a3)),
+                PreMulGf64::new(GF2_64(a4)),
+                PreMulGf64::new(GF2_64(a2 ^ a3)),
+                PreMulGf64::new(GF2_64(a2 ^ a4)),
+                PreMulGf64::new(GF2_64(a3 ^ a4)),
+                PreMulGf64::new(GF2_64(s0)),
+                PreMulGf64::new(GF2_64(s1)),
+                PreMulGf64::new(GF2_64(s0 ^ s1)),
+                PreMulGf64::new(GF2_64(s0 ^ a4)),
+                PreMulGf64::new(GF2_64(s1 ^ a4)),
+            ],
+        }
+    }
+
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn mul(&self, rhs: Ext5) -> Ext5 {
+        let [b0, b1, b2, b3, b4] = rhs.0;
+        let l0 = self.f[0].mul_u64(b0);
+        let l2 = self.f[1].mul_u64(b1);
+        let l1 = self.f[2].mul_u64(b0 ^ b1) ^ l0 ^ l2;
+
+        let h0 = self.f[3].mul_u64(b2);
+        let d3 = self.f[4].mul_u64(b3);
+        let h4 = self.f[5].mul_u64(b4);
+        let h1 = self.f[6].mul_u64(b2 ^ b3) ^ h0 ^ d3;
+        let h2 = self.f[7].mul_u64(b2 ^ b4) ^ h0 ^ h4 ^ d3;
+        let h3 = self.f[8].mul_u64(b3 ^ b4) ^ d3 ^ h4;
+
+        let (t0, t1) = (b0 ^ b2, b1 ^ b3);
+        let q0 = self.f[9].mul_u64(t0);
+        let q1 = self.f[10].mul_u64(t1);
+        let m1 = self.f[11].mul_u64(t0 ^ t1) ^ q0 ^ q1;
+        let m2 = self.f[12].mul_u64(t0 ^ b4) ^ q0 ^ h4 ^ q1;
+        let m3 = self.f[13].mul_u64(t1 ^ b4) ^ q1 ^ h4;
+
+        let c0 = q0 ^ l0 ^ h0;
+        let c1 = m1 ^ l1 ^ h1;
+        let c2 = m2 ^ l2 ^ h2;
+        let c3 = m3 ^ h3;
+
+        let r0 = l0;
+        let r1 = l1;
+        let r2 = l2 ^ c0;
+        let r3 = c1;
+        let r4 = c2 ^ h0;
+        let r5 = c3 ^ h1;
+        let r6 = h2;
+        let r7 = h3;
+        let r8 = h4;
+
+        Ext5([r0 ^ r5 ^ r8, r1 ^ r6, r2 ^ r5 ^ r7 ^ r8, r3 ^ r6 ^ r8, r4 ^ r7])
+    }
+}
+
+/// Pre-logged BaseFold fold-challenge helper for [`Ext5`] (`364 B`), caching the 9 `tw`-invariant
+/// Karatsuba factors across all fibers of a Merkle stage.
+#[derive(Clone, Copy, Debug)]
+pub struct PreFoldExt5 {
+    r: [u64; 5],
+    /// `[a1, a2, a3, a4, a2^a3, a2^a4, a3^a4, a1^a3, a1^a3^a4]`.
+    f: [PreMulGf64; 9],
+}
+
+impl PreFoldExt5 {
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn new(r: Ext5) -> Self {
+        let [_, a1, a2, a3, a4] = r.0;
+        let s1 = a1 ^ a3;
+        Self {
+            r: r.0,
+            f: [
+                PreMulGf64::new(GF2_64(a1)),
+                PreMulGf64::new(GF2_64(a2)),
+                PreMulGf64::new(GF2_64(a3)),
+                PreMulGf64::new(GF2_64(a4)),
+                PreMulGf64::new(GF2_64(a2 ^ a3)),
+                PreMulGf64::new(GF2_64(a2 ^ a4)),
+                PreMulGf64::new(GF2_64(a3 ^ a4)),
+                PreMulGf64::new(GF2_64(s1)),
+                PreMulGf64::new(GF2_64(s1 ^ a4)),
+            ],
+        }
+    }
+
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn fold_pair(&self, lo: Ext5, hi: Ext5, tw: GF2_64) -> Ext5 {
+        let [b0, b1, b2, b3, b4] = (lo ^ hi).0;
+        let a0 = self.r[0] ^ tw.0;
+        let [_, a1, a2, a3, a4] = self.r;
+        let s0 = a0 ^ a2;
+        let s1 = a1 ^ a3;
+
+        let l0 = gf64_mul(a0, b0);
+        let l2 = self.f[0].mul_u64(b1);
+        let l1 = gf64_mul(a0 ^ a1, b0 ^ b1) ^ l0 ^ l2;
+
+        let h0 = self.f[1].mul_u64(b2);
+        let d3 = self.f[2].mul_u64(b3);
+        let h4 = self.f[3].mul_u64(b4);
+        let h1 = self.f[4].mul_u64(b2 ^ b3) ^ h0 ^ d3;
+        let h2 = self.f[5].mul_u64(b2 ^ b4) ^ h0 ^ h4 ^ d3;
+        let h3 = self.f[6].mul_u64(b3 ^ b4) ^ d3 ^ h4;
+
+        let (t0, t1) = (b0 ^ b2, b1 ^ b3);
+        let q0 = gf64_mul(s0, t0);
+        let q1 = self.f[7].mul_u64(t1);
+        let m1 = gf64_mul(s0 ^ s1, t0 ^ t1) ^ q0 ^ q1;
+        let m2 = gf64_mul(s0 ^ a4, t0 ^ b4) ^ q0 ^ h4 ^ q1;
+        let m3 = self.f[8].mul_u64(t1 ^ b4) ^ q1 ^ h4;
+
+        let c0 = q0 ^ l0 ^ h0;
+        let c1 = m1 ^ l1 ^ h1;
+        let c2 = m2 ^ l2 ^ h2;
+        let c3 = m3 ^ h3;
+
+        let r0 = l0;
+        let r1 = l1;
+        let r2 = l2 ^ c0;
+        let r3 = c1;
+        let r4 = c2 ^ h0;
+        let r5 = c3 ^ h1;
+        let r6 = h2;
+        let r7 = h3;
+        let r8 = h4;
+
+        Ext5([
+            lo.0[0] ^ r0 ^ r5 ^ r8,
+            lo.0[1] ^ r1 ^ r6,
+            lo.0[2] ^ r2 ^ r5 ^ r7 ^ r8,
+            lo.0[3] ^ r3 ^ r6 ^ r8,
+            lo.0[4] ^ r4 ^ r7,
+        ])
+    }
+
+    #[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn fold_pair_gf64(&self, m0: GF2_64, m1: GF2_64, tw: GF2_64) -> Ext5 {
+        let dm = m0.0 ^ m1.0;
+        let a0 = self.r[0] ^ tw.0;
+        Ext5([
+            m0.0 ^ gf64_mul(a0, dm),
+            self.f[0].mul_u64(dm),
+            self.f[1].mul_u64(dm),
+            self.f[2].mul_u64(dm),
+            self.f[3].mul_u64(dm),
+        ])
+    }
+}
+
+/// Extension field over `T_6 = GF(2^64)` shared generically between `Everyday80` ([`Ext3`]) and
+/// `Standard128` ([`Ext5`]).
+pub trait SlabExt:
+    Copy
+    + Default
+    + PartialEq
+    + Eq
+    + core::fmt::Debug
+    + BitXor<Output = Self>
+    + BitXorAssign
+    + Mul<Output = Self>
+    + MulAssign
+{
+    const BYTES: usize;
+    const LIMBS: usize;
+    const BITS: usize;
+    /// Number of low hypercube variables indexing the limb slots of the HVZK inner-sumcheck mask
+    /// (`2` for 3 limbs -> `2^8 = 256` slots; `3` for 5 limbs -> `2^9 = 512` slots).
+    const MASK_LIMB_VARS: usize;
+    const ZERO: Self;
+    const ONE: Self;
+    const X0: Self;
+    const X0_PLUS_ONE: Self;
+
+    type PreMul: Copy;
+    type PreFold: Copy;
+
+    fn from_gf64(x: GF2_64) -> Self;
+    fn from_bit(b: bool) -> Self;
+    fn is_zero(self) -> bool;
+    fn limb(self, idx: usize) -> u64;
+    fn limb_basis(limb: usize) -> Self;
+    fn mul_gf64(self, s: GF2_64) -> Self;
+    fn mul_pre_gf64(self, pre: &PreMulGf64) -> Self;
+    fn mul_x0(self) -> Self;
+    fn mul_x1(self) -> Self;
+    fn mul_x2(self) -> Self;
+    fn mul_x3(self) -> Self;
+    fn mul_x4(self) -> Self;
+    fn mul_x5(self) -> Self;
+    fn square(self) -> Self;
+    fn frob16(self) -> Self;
+    fn frob32(self) -> Self;
+    fn inverse(self) -> Self;
+    fn read_le(buf: &[u8], off: usize) -> Self;
+    fn write_le(self, buf: &mut [u8], off: usize);
+    fn from_challenge_bytes(raw: &[u8]) -> Self;
+    fn pre_mul(self) -> Self::PreMul;
+    fn pre_mul_apply(pre: &Self::PreMul, rhs: Self) -> Self;
+    fn pre_fold(self) -> Self::PreFold;
+    fn pre_fold_pair(pre: &Self::PreFold, lo: Self, hi: Self, tw: GF2_64) -> Self;
+    fn pre_fold_pair_gf64(pre: &Self::PreFold, m0: GF2_64, m1: GF2_64, tw: GF2_64) -> Self;
+    fn fold_pair_direct(lo: Self, hi: Self, tw: GF2_64, r: Self) -> Self;
+}
+
+impl SlabExt for Ext3 {
+    const BYTES: usize = EXT3_BYTES;
+    const LIMBS: usize = 3;
+    const BITS: usize = EXT3_BITS;
+    const MASK_LIMB_VARS: usize = 2;
+    const ZERO: Self = Ext3::ZERO;
+    const ONE: Self = Ext3::ONE;
+    const X0: Self = Ext3::X0;
+    const X0_PLUS_ONE: Self = Ext3::X0_PLUS_ONE;
+
+    type PreMul = PreMulExt3;
+    type PreFold = PreFoldExt3;
+
+    #[inline(always)]
+    fn from_gf64(x: GF2_64) -> Self { Ext3::from_gf64(x) }
+    #[inline(always)]
+    fn from_bit(b: bool) -> Self { Ext3::from_bit(b) }
+    #[inline(always)]
+    fn is_zero(self) -> bool { Ext3::is_zero(self) }
+    #[inline(always)]
+    fn limb(self, idx: usize) -> u64 { self.0[idx] }
+    #[inline(always)]
+    fn limb_basis(limb: usize) -> Self {
+        let mut v = [0u64; 3];
+        v[limb] = 1;
+        Ext3(v)
+    }
+    #[inline(always)]
+    fn mul_gf64(self, s: GF2_64) -> Self { Ext3::mul_gf64(self, s) }
+    #[inline(always)]
+    fn mul_pre_gf64(self, pre: &PreMulGf64) -> Self {
+        Ext3([pre.mul_u64(self.0[0]), pre.mul_u64(self.0[1]), pre.mul_u64(self.0[2])])
+    }
+    #[inline(always)]
+    fn mul_x0(self) -> Self { Ext3::mul_x0(self) }
+    #[inline(always)]
+    fn mul_x1(self) -> Self { Ext3::mul_x1(self) }
+    #[inline(always)]
+    fn mul_x2(self) -> Self { Ext3::mul_x2(self) }
+    #[inline(always)]
+    fn mul_x3(self) -> Self { Ext3::mul_x3(self) }
+    #[inline(always)]
+    fn mul_x4(self) -> Self { Ext3::mul_x4(self) }
+    #[inline(always)]
+    fn mul_x5(self) -> Self { Ext3::mul_x5(self) }
+    #[inline(always)]
+    fn square(self) -> Self { Ext3::square(self) }
+    #[inline(always)]
+    fn frob16(self) -> Self { Ext3::frob16(self) }
+    #[inline(always)]
+    fn frob32(self) -> Self { Ext3::frob32(self) }
+    #[inline(always)]
+    fn inverse(self) -> Self { Ext3::inverse(self) }
+    #[inline(always)]
+    fn read_le(buf: &[u8], off: usize) -> Self {
+        assert!(off + EXT3_BYTES <= buf.len());
+        // SAFETY: bounds checked above; unaligned little-endian u64 reads are sound on SBF/host/WASM.
+        unsafe {
+            let p = buf.as_ptr().add(off).cast::<u64>();
+            Ext3([
+                u64::from_le(core::ptr::read_unaligned(p)),
+                u64::from_le(core::ptr::read_unaligned(p.add(1))),
+                u64::from_le(core::ptr::read_unaligned(p.add(2))),
+            ])
+        }
+    }
+    #[inline(always)]
+    fn write_le(self, buf: &mut [u8], off: usize) {
+        assert!(off + EXT3_BYTES <= buf.len());
+        // SAFETY: bounds checked above.
+        unsafe {
+            let p = buf.as_mut_ptr().add(off).cast::<u64>();
+            core::ptr::write_unaligned(p, self.0[0].to_le());
+            core::ptr::write_unaligned(p.add(1), self.0[1].to_le());
+            core::ptr::write_unaligned(p.add(2), self.0[2].to_le());
+        }
+    }
+    #[inline(always)]
+    fn from_challenge_bytes(raw: &[u8]) -> Self {
+        Ext3::from_bytes(raw[..EXT3_BYTES].try_into().unwrap())
+    }
+    #[inline(always)]
+    fn pre_mul(self) -> Self::PreMul { PreMulExt3::new(self) }
+    #[inline(always)]
+    fn pre_mul_apply(pre: &Self::PreMul, rhs: Self) -> Self { pre.mul(rhs) }
+    #[inline(always)]
+    fn pre_fold(self) -> Self::PreFold { PreFoldExt3::new(self) }
+    #[inline(always)]
+    fn pre_fold_pair(pre: &Self::PreFold, lo: Self, hi: Self, tw: GF2_64) -> Self {
+        pre.fold_pair(lo, hi, tw)
+    }
+    #[inline(always)]
+    fn pre_fold_pair_gf64(pre: &Self::PreFold, m0: GF2_64, m1: GF2_64, tw: GF2_64) -> Self {
+        pre.fold_pair_gf64(m0, m1, tw)
+    }
+    #[inline(always)]
+    fn fold_pair_direct(lo: Self, hi: Self, tw: GF2_64, r: Self) -> Self {
+        let coeff = Ext3([r.0[0] ^ tw.0, r.0[1], r.0[2]]);
+        lo ^ (coeff * (lo ^ hi))
+    }
+}
+
+impl SlabExt for Ext5 {
+    const BYTES: usize = EXT5_BYTES;
+    const LIMBS: usize = 5;
+    const BITS: usize = EXT5_BITS;
+    const MASK_LIMB_VARS: usize = 3;
+    const ZERO: Self = Ext5::ZERO;
+    const ONE: Self = Ext5::ONE;
+    const X0: Self = Ext5::X0;
+    const X0_PLUS_ONE: Self = Ext5::X0_PLUS_ONE;
+
+    type PreMul = PreMulExt5;
+    type PreFold = PreFoldExt5;
+
+    #[inline(always)]
+    fn from_gf64(x: GF2_64) -> Self { Ext5::from_gf64(x) }
+    #[inline(always)]
+    fn from_bit(b: bool) -> Self { Ext5::from_bit(b) }
+    #[inline(always)]
+    fn is_zero(self) -> bool { Ext5::is_zero(self) }
+    #[inline(always)]
+    fn limb(self, idx: usize) -> u64 { self.0[idx] }
+    #[inline(always)]
+    fn limb_basis(limb: usize) -> Self {
+        let mut v = [0u64; 5];
+        v[limb] = 1;
+        Ext5(v)
+    }
+    #[inline(always)]
+    fn mul_gf64(self, s: GF2_64) -> Self { Ext5::mul_gf64(self, s) }
+    #[inline(always)]
+    fn mul_pre_gf64(self, pre: &PreMulGf64) -> Self {
+        Ext5([
+            pre.mul_u64(self.0[0]),
+            pre.mul_u64(self.0[1]),
+            pre.mul_u64(self.0[2]),
+            pre.mul_u64(self.0[3]),
+            pre.mul_u64(self.0[4]),
+        ])
+    }
+    #[inline(always)]
+    fn mul_x0(self) -> Self { Ext5::mul_x0(self) }
+    #[inline(always)]
+    fn mul_x1(self) -> Self { Ext5::mul_x1(self) }
+    #[inline(always)]
+    fn mul_x2(self) -> Self { Ext5::mul_x2(self) }
+    #[inline(always)]
+    fn mul_x3(self) -> Self { Ext5::mul_x3(self) }
+    #[inline(always)]
+    fn mul_x4(self) -> Self { Ext5::mul_x4(self) }
+    #[inline(always)]
+    fn mul_x5(self) -> Self { Ext5::mul_x5(self) }
+    #[inline(always)]
+    fn square(self) -> Self { Ext5::square(self) }
+    #[inline(always)]
+    fn frob16(self) -> Self { Ext5::frob16(self) }
+    #[inline(always)]
+    fn frob32(self) -> Self { Ext5::frob32(self) }
+    #[inline(always)]
+    fn inverse(self) -> Self { Ext5::inverse(self) }
+    #[inline(always)]
+    fn read_le(buf: &[u8], off: usize) -> Self {
+        assert!(off + EXT5_BYTES <= buf.len());
+        // SAFETY: bounds checked above.
+        unsafe {
+            let p = buf.as_ptr().add(off).cast::<u64>();
+            Ext5([
+                u64::from_le(core::ptr::read_unaligned(p)),
+                u64::from_le(core::ptr::read_unaligned(p.add(1))),
+                u64::from_le(core::ptr::read_unaligned(p.add(2))),
+                u64::from_le(core::ptr::read_unaligned(p.add(3))),
+                u64::from_le(core::ptr::read_unaligned(p.add(4))),
+            ])
+        }
+    }
+    #[inline(always)]
+    fn write_le(self, buf: &mut [u8], off: usize) {
+        assert!(off + EXT5_BYTES <= buf.len());
+        // SAFETY: bounds checked above.
+        unsafe {
+            let p = buf.as_mut_ptr().add(off).cast::<u64>();
+            core::ptr::write_unaligned(p, self.0[0].to_le());
+            core::ptr::write_unaligned(p.add(1), self.0[1].to_le());
+            core::ptr::write_unaligned(p.add(2), self.0[2].to_le());
+            core::ptr::write_unaligned(p.add(3), self.0[3].to_le());
+            core::ptr::write_unaligned(p.add(4), self.0[4].to_le());
+        }
+    }
+    #[inline(always)]
+    fn from_challenge_bytes(raw: &[u8]) -> Self {
+        Ext5::from_bytes(raw[..EXT5_BYTES].try_into().unwrap())
+    }
+    #[inline(always)]
+    fn pre_mul(self) -> Self::PreMul { PreMulExt5::new(self) }
+    #[inline(always)]
+    fn pre_mul_apply(pre: &Self::PreMul, rhs: Self) -> Self { pre.mul(rhs) }
+    #[inline(always)]
+    fn pre_fold(self) -> Self::PreFold { PreFoldExt5::new(self) }
+    #[inline(always)]
+    fn pre_fold_pair(pre: &Self::PreFold, lo: Self, hi: Self, tw: GF2_64) -> Self {
+        pre.fold_pair(lo, hi, tw)
+    }
+    #[inline(always)]
+    fn pre_fold_pair_gf64(pre: &Self::PreFold, m0: GF2_64, m1: GF2_64, tw: GF2_64) -> Self {
+        pre.fold_pair_gf64(m0, m1, tw)
+    }
+    #[inline(always)]
+    fn fold_pair_direct(lo: Self, hi: Self, tw: GF2_64, r: Self) -> Self {
+        let coeff = Ext5([r.0[0] ^ tw.0, r.0[1], r.0[2], r.0[3], r.0[4]]);
+        lo ^ (coeff * (lo ^ hi))
+    }
+}
+
+/// Generic characteristic-2 quadratic sumcheck update over [`SlabExt`].
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+pub fn quad_next_claim_f<F: SlabExt>(claim: F, c0: F, c2: F, r: F) -> F {
+    c0 ^ (r * ((claim ^ c2) ^ (r * c2)))
+}
+
+/// Generic characteristic-2 degree-3 sumcheck update on `{0, 1, X_0, X_0 + 1}` over [`SlabExt`].
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+pub fn deg3_next_claim_f<F: SlabExt>(claim: F, g0: F, g2: F, g3: F, r: F) -> F {
+    let g1 = claim ^ g0;
+    let r1 = r ^ F::ONE;
+    let r2 = r ^ F::X0;
+    let r3 = r ^ F::X0_PLUS_ONE;
+    let p01 = r * r1;
+    let p23 = r2 * r3;
+    let a = (g0 * r1) ^ (g1 * r);
+    let b = (g2 * r3) ^ (g3 * r2);
+    (a * p23) ^ (b * p01)
+}
+
+#[inline]
+pub fn eq_eval_f<F: SlabExt>(a: &[F], b: &[F]) -> F {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = F::ONE;
+    for i in 0..a.len() {
+        acc *= F::ONE ^ a[i] ^ b[i];
+    }
+    acc
+}
+
+#[inline]
+pub fn eq_at_index_f<F: SlabExt>(r: &[F], idx: usize) -> F {
+    let mut acc = F::ONE;
+    for (bit, &ri) in r.iter().enumerate() {
+        acc *= if ((idx >> bit) & 1) == 1 { ri } else { F::ONE ^ ri };
+    }
+    acc
+}
+
+pub fn fill_eq_table_f<F: SlabExt>(r: &[F], out: &mut [F]) {
+    let len = 1usize << r.len();
+    debug_assert!(out.len() >= len);
+    out[0] = F::ONE;
+    for (var, &rv) in r.iter().enumerate() {
+        let half = 1usize << var;
+        if half >= 4 {
+            let pre = rv.pre_mul();
+            for i in 0..half {
+                let cur = out[i];
+                let hi = F::pre_mul_apply(&pre, cur);
+                out[i + half] = hi;
+                out[i] = cur ^ hi;
+            }
+        } else {
+            for i in 0..half {
+                let cur = out[i];
+                let hi = cur * rv;
+                out[i + half] = hi;
+                out[i] = cur ^ hi;
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+pub fn prefix_eq_dot_f<F: SlabExt>(tau: &[F], r: &[F], count: usize) -> F {
+    debug_assert_eq!(tau.len(), r.len());
+    let vars = tau.len();
+    if count == 0 {
+        return F::ZERO;
+    }
+    if count >= (1usize << vars) {
+        let mut prod = F::ONE;
+        for j in 0..vars {
+            prod *= F::ONE ^ tau[j] ^ r[j];
+        }
+        return prod;
+    }
+    let mut full = [F::ONE; 24];
+    for j in 0..vars {
+        full[j + 1] = full[j] * (F::ONE ^ tau[j] ^ r[j]);
+    }
+    let mut acc = F::ZERO;
+    let mut hi_prefix = F::ONE;
+    for bit in (0..vars).rev() {
+        let b = (count >> bit) & 1;
+        let t_b = tau[bit];
+        let r_b = r[bit];
+        let f0 = (F::ONE ^ t_b) * (F::ONE ^ r_b);
+        let f1 = t_b * r_b;
+        if b == 1 {
+            acc ^= hi_prefix * f0 * full[bit];
+            hi_prefix *= f1;
+        } else {
+            hi_prefix *= f0;
+        }
+    }
+    acc
+}
+
+#[inline]
+pub fn mle_u64_with_eq_f<F: SlabExt>(mut word: u64, eq_j: &[F]) -> F {
+    let mut acc = F::ZERO;
+    while word != 0 {
+        let j = word.trailing_zeros() as usize;
+        acc ^= eq_j[j];
+        word &= word - 1;
+    }
+    acc
+}
+
+pub fn xor_transform_f<F: SlabExt>(a: &mut [F]) {
+    let n = a.len();
+    debug_assert!(n.is_power_of_two());
+    let mut step = 1usize;
+    while step < n {
+        let chunk = step << 1;
+        let mut base = 0usize;
+        while base < n {
+            for i in 0..step {
+                let hi = a[base + step + i];
+                a[base + step + i] = hi ^ a[base + i];
+            }
+            base += chunk;
+        }
+        step = chunk;
+    }
+}
+
 /// Characteristic-2 quadratic sumcheck update: `g(r)` given `g(0) = c0`, leading coeff `c2`,
 /// and `g(0) + g(1) = claim`.
-#[inline(never)]
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
 pub fn quad_next_claim(claim: Ext3, c0: Ext3, c2: Ext3, r: Ext3) -> Ext3 {
     c0 ^ (r * ((claim ^ c2) ^ (r * c2)))
 }
@@ -751,7 +1639,8 @@ pub fn quad_next_claim(claim: Ext3, c0: Ext3, c2: Ext3, r: Ext3) -> Ext3 {
 /// Characteristic-2 degree-3 sumcheck update on canonical Wiedemann-tower nodes `{0, 1, X_0, X_0 + 1}`
 /// given `[g(0), g(X_0), g(X_0 + 1)]` and `g(1) = claim ^ g(0)`.
 /// Because `X_0 * (X_0 + 1) == 1` in `T_1 ⊂ T_6`, all four Lagrange denominators equal `1`.
-#[inline(never)]
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
 pub fn deg3_next_claim(claim: Ext3, g0: Ext3, g2: Ext3, g3: Ext3, r: Ext3) -> Ext3 {
     let g1 = claim ^ g0;
     let r1 = r ^ Ext3::ONE;
@@ -813,7 +1702,8 @@ pub fn fill_eq_table(r: &[Ext3], out: &mut [Ext3]) {
 }
 
 /// Evaluate `sum_{i = 0}^{count - 1} eq(tau, i) * eq(r, i)` in `O(vars)` multiplications.
-#[inline(never)]
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
 pub fn prefix_eq_dot(tau: &[Ext3], r: &[Ext3], count: usize) -> Ext3 {
     debug_assert_eq!(tau.len(), r.len());
     let vars = tau.len();
@@ -861,8 +1751,8 @@ pub fn mle_u64_with_eq(mut word: u64, eq_j: &[Ext3]) -> Ext3 {
     acc
 }
 
-/// Maximum supported codeword domain dimension `d0 = code_word_vars + log_inv_rate` (`<= 18`).
-pub const MAX_COSET_D: usize = 18;
+/// Maximum supported codeword domain dimension `d0 = code_word_vars + log_inv_rate` (`<= 19`).
+pub const MAX_COSET_D: usize = 19;
 
 /// Zero-alloc Disjoint Affine Coset domain `beta + span(e_0, ..., e_{d - 1})` over `T_6 = GF(2^64)`.
 #[derive(Clone, Copy, Debug)]
@@ -1203,6 +2093,94 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ext5_field_axioms_frobenius_premul_and_prefold() {
+        fn ref_ext5_mul(a: Ext5, b: Ext5) -> Ext5 {
+            let mut prod = [0u64; 9];
+            for i in 0..5 {
+                for j in 0..5 {
+                    prod[i + j] ^= gf64_mul(a.0[i], b.0[j]);
+                }
+            }
+            for k in (5..9).rev() {
+                let v = prod[k];
+                prod[k - 5] ^= v;
+                prod[k - 3] ^= v;
+            }
+            Ext5([prod[0], prod[1], prod[2], prod[3], prod[4]])
+        }
+
+        let mut s = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s
+        };
+
+        // Check relative Frobenius 5-cycle on Y: Y^(2^64)^5 == Y.
+        let mut y_pow = Ext5::Y;
+        for _ in 0..64 {
+            y_pow = y_pow.square();
+        }
+        assert_eq!(y_pow, Ext5::Y.frob1());
+        assert_ne!(y_pow, Ext5::Y);
+        let mut cyc = Ext5::Y;
+        for _ in 0..5 {
+            cyc = cyc.frob1();
+        }
+        assert_eq!(cyc, Ext5::Y);
+
+        for _ in 0..40 {
+            let a = Ext5([next(), next(), next(), next(), next()]);
+            let b = Ext5([next(), next(), next(), next(), next()]);
+            let c = Ext5([next(), next(), next(), next(), next()]);
+            let s64 = GF2_64(next());
+
+            assert_eq!(a * b, ref_ext5_mul(a, b));
+            assert_eq!(a * b, b * a);
+            assert_eq!(a * (b ^ c), (a * b) ^ (a * c));
+            assert_eq!(a * a, a.square());
+            assert_eq!((a ^ b).square(), a.square() ^ b.square());
+
+            let mut e16 = a;
+            for _ in 0..16 {
+                e16 = e16.square();
+            }
+            assert_eq!(a.frob16(), e16);
+            let mut e32 = e16;
+            for _ in 0..16 {
+                e32 = e32.square();
+            }
+            assert_eq!(a.frob32(), e32);
+            let mut e64 = e32;
+            for _ in 0..32 {
+                e64 = e64.square();
+            }
+            assert_eq!(a.frob1(), e64);
+
+            assert_eq!(PreMulExt5::new(a).mul(b), a * b);
+            let pf = PreFoldExt5::new(a);
+            assert_eq!(pf.fold_pair(b, c, s64), Ext5::fold_pair_direct(b, c, s64, a));
+            let m0 = GF2_64(b.0[0]);
+            let m1 = GF2_64(c.0[0]);
+            assert_eq!(
+                pf.fold_pair_gf64(m0, m1, s64),
+                Ext5::fold_pair_direct(Ext5::from_gf64(m0), Ext5::from_gf64(m1), s64, a)
+            );
+            if !a.is_zero() {
+                assert_eq!(a * a.inverse(), Ext5::ONE);
+            }
+            let raw = a.to_bytes();
+            assert_eq!(Ext5::from_bytes(&raw), a);
+            let eval_g = |x: Ext5| a ^ (x * (b ^ (x * (c ^ (x * Ext5([1, 2, 3, 4, 5]))))));
+            let g0 = eval_g(Ext5::ZERO);
+            let g1 = eval_g(Ext5::ONE);
+            let g2 = eval_g(Ext5::X0);
+            let g3 = eval_g(Ext5::X0_PLUS_ONE);
+            let r = Ext5([next(), next(), next(), next(), next()]);
+            assert_eq!(deg3_next_claim_f(g0 ^ g1, g0, g2, g3, r), eval_g(r));
         }
     }
 }

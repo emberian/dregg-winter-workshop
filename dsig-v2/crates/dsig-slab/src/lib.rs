@@ -14,13 +14,11 @@
 //! * [`pointer_link`], [`adjacent_link`], [`aligned_link`]: the three ways a port of a lane is
 //!   connected to a record elsewhere: a lookup through a committed pointer, the record of the next
 //!   lane (a shift check), and entry `u` of a companion table in lane `u` (two evaluation claims).
-//! * [`word_ops`]: contiguous CSR [`WordSystem`] (`WPRG` binary codec), transparent [`WordAndCo`],
-//!   rank-1 lane-collapsed [`SimdWordAndCo`], ragged multi-region [`RaggedSimdWordAndCo`], and
-//!   hiding `WordAndZkCo`.
-//! * [`intmul`]: 130x130->260 (and 64x64->128) Frobenius integer multiplication ([`IntMulCo`] and
-//!   `IntMulZkCo`).
+//! * [`word_ops`]: contiguous CSR [`WordSystem`] (`WPRG` binary codec), [`WordAndCo`],
+//!   rank-1 lane-collapsed [`SimdWordAndCo`], and ragged multi-region [`RaggedSimdWordAndCo`].
+//! * [`intmul`]: 130x130->260 (and 64x64->128) Frobenius integer multiplication ([`IntMulCo`]).
 //! * [`self_shout`]: read-only lookups into a committed write-once arena segment, no Twist
-//!   ([`SelfShoutCo`] and [`SelfShoutZkCo`]).
+//!   ([`SelfShoutCo`]).
 //! * [`channel`]: zero-extra-column char-2 UFD multiplicative multiset channels ([`ChannelCo`]).
 //! * [`piop`]: a `dsig-piop` descriptor whose committed columns are bit columns of a segment,
 //!   its `Ext5` evaluation claims bridged by [`dsig_ring_switch::bitz_bridge`].
@@ -47,6 +45,7 @@ pub mod aligned_link;
 pub mod binext_mul;
 mod bit_stream;
 pub mod blinded_port;
+pub mod carried_public;
 pub mod channel;
 pub mod claim_batch;
 pub mod circuit;
@@ -60,6 +59,7 @@ pub mod intmul;
 pub mod keccak;
 pub mod keccak_in_place;
 pub mod layout;
+pub mod micro_voleith;
 pub mod piop;
 pub mod pointer_link;
 pub mod self_shout;
@@ -77,6 +77,15 @@ pub use binext_mul::{
     SLOT_BIT_VARS, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof, apply_frob,
     tilde_beta_frob,
 };
+pub use carried_public::{
+    CarriedMatrixAccumulator, CarriedMatrixError, ClaimBatchTilingOracle, DeferredPublicEval, DenseMatrixOracle,
+    KeccakIotaOracle, KeccakThetaRhoPiOracle, PendingMatrixClaims, PublicMatrixClaim, PublicMatrixFoldProof,
+    PublicMatrixKind,
+    PublicMatrixOracle, WordSystemConstOracle, WordSystemWiringOracle, claim_batch_tiling_matrix_id,
+    custom_matrix_id, decide_public_matrix_claim, defer_keccak_obligations, fold_public_matrix_claims,
+    keccak_iota_matrix_id, keccak_theta_rho_pi_matrix_id, prove_fold_public_matrix_claims,
+    word_system_const_matrix_id, word_system_wiring_matrix_id,
+};
 pub use channel::{
     ChannelCo, ChannelError, ChannelPort, ChannelProof, RaggedChannelCo, RaggedGpLayer,
     RaggedGrandProductProof, prove_ragged_grand_product, verify_ragged_grand_product,
@@ -84,12 +93,15 @@ pub use channel::{
 pub use intmul::{IntMulCo, IntMulProof, mul_u64_to_u128};
 pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
 pub use layout::{Axis, Layout, LayoutError, Pad, PaddingError, SegId, Segment};
+pub use micro_voleith::{
+    MicroVoleithError, MicroVoleithProfile, MicroVoleithProof, MicroVoleithProver,
+};
 pub use pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof, TargetPart};
-pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof, ShoutDigitBase};
+pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, ShoutDigitBase};
 pub use slab_circuit::{
-    LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError, SlabCircuitPlan,
-    SlabCircuitProof, decode_coprocessor_proofs, encode_coprocessor_proofs, prove_slab_circuit,
-    verify_slab_circuit,
+    LoadedSlabCircuit, SLAB_CIRCUIT_DEFAULT_PCS_MODE, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError,
+    SlabCircuitPlan, SlabCircuitProof, decode_coprocessor_proofs, encode_coprocessor_proofs,
+    prove_slab_circuit, verify_slab_circuit,
 };
 pub use slab::{Bits, Claim, CoProver, CoVerifier, OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
 pub use wiring::{Wiring, WiringError, WiringPart, WiringProof, WordWiring, WordWiringProof};
@@ -99,10 +111,9 @@ pub use word_ops::{
     WordSystemComposer,
 };
 pub use zk::{
-    Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkCosetBaseFoldOpening, ZkOpening,
-    ZkPcsMode, ZkProved, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier,
+    ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening,
 };
-/// Salted, hiding binary-table slab prover over [`dsig_binfield::zk_bitpcs`] and [`dsig_binfield::zk_pcs`].
+/// Hiding binary-table slab prover over coset `BinPcs` uniform-row openings (`UniformPlan`).
 pub type HidingSlabProver = ZkSlabProver;
 /// Verifier corresponding to [`HidingSlabProver`].
 pub type HidingSlabVerifier = ZkSlabVerifier;

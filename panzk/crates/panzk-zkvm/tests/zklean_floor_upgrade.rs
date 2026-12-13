@@ -1,15 +1,19 @@
-//! `BushelHost` upgrades gated by floor checkers that verify zero-knowledge proofs: ZkLean proofs
-//! of `PanZk.ZkLean.UpgradeFloor.FloorStatement code` (the code refines the floor and keeps every
-//! tab live), and zkHOL proofs of the same gate's case table.
+//! `BushelHost` upgrades gated by floor checkers that verify hiding zero-knowledge `.zolean`
+//! proofs (`ZkPcsMode::Uniform`): ZkLean proofs of `PanZk.ZkLean.UpgradeFloor.FloorStatement code`
+//! on `zklean_semvm.sembook` + `UpgradeFloorGate` (`R_15: reflect_upgrade`), and universal
+//! rule-hiding zkHOL proofs of the same gate's case table on `zkhol_semvm.sembook`.
 
 use dsig_binfield::BinZkProfile;
-use dsig_realcrypto::sha256::sha256;
+use dsig_slab::zk::ZkPcsMode;
 use panzk_zkvm::bushel_host::*;
 use panzk_zkvm::floor_checker::*;
-use panzk_zkvm::floor_hol::{GateStep, upgrade_gate_dag};
+use panzk_zkvm::floor_hol::{GateStep, HolGateStatement, upgrade_gate_dag};
 use panzk_zkvm::zkhol::sample_dag;
-use panzk_zkvm::zkhol_circuit::ZkHolCircuit;
-use panzk_zkvm::zklean::{self, ZkLeanCircuit, ZkLeanTables, parse_zlpub};
+use panzk_zkvm::zklean::{self, ZkLeanTables, parse_zlpub};
+use panzk_zkvm::zolean::{
+    UpgradeCode, ZoleanProof, ZoleanWitness, ZKHOL_SEMVM_SEMBOOK, ZKLEAN_SEMVM_SEMBOOK,
+    attach_upgrade_reflection, upgrade_ctor_set, UPGRADE_FLOOR_HEAD_ID,
+};
 use std::time::Instant;
 
 const ADMIN: PrincipalId = 10;
@@ -26,26 +30,19 @@ fn text(name: &str) -> String {
     String::from_utf8(artifact(name)).unwrap()
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn pinned(stem: &str) -> (ZkLeanCircuit, Vec<u64>, ZkLeanTables) {
-    let slbc = artifact(&format!("{stem}.slbc"));
-    let prog = text(&format!("{stem}.zlprog"));
-    let c = ZkLeanCircuit::pinned(&slbc, &prog, &hex(&sha256(&slbc)), &hex(&sha256(prog.as_bytes()))).unwrap();
+fn statement_tables(stem: &str) -> (Vec<u64>, ZkLeanTables) {
     let pub_io = parse_zlpub(&text(&format!("{stem}.zlpub"))).unwrap();
     let tab = ZkLeanTables::parse(&text(&format!("{stem}.zlwit"))).unwrap();
     assert_eq!(tab.pub_io, pub_io);
-    (c, pub_io, tab)
+    (pub_io, tab)
 }
 
 /// The weakened floor (`WeakFloorStatement`: the expiry guard dropped), admitting the statement
 /// about the regression `badCode`, with the tables of its genuine proof.
 fn weak_floor() -> (ZkLeanFloor, ZkLeanTables) {
     let mut f = ZkLeanFloor::new(&text("zklean_floor_weak.zlface")).unwrap();
-    let (c, pub_io, tab) = pinned("zklean_upgrade_weak");
-    f.admit(c, pub_io).unwrap();
+    let (pub_io, tab) = statement_tables("zklean_upgrade_weak");
+    f.admit_pub_io(pub_io).unwrap();
     (f, tab)
 }
 
@@ -64,6 +61,21 @@ fn dead_code(floor: &ZkLeanFloor, new: &Digest50) -> CodeTerm {
     assert_eq!(args.len(), 4, "Code.mk takes four acts");
     let refuse = args[3].clone();
     (0..4).fold(head.clone(), |f, _| CodeTerm::App(Box::new(f), Box::new(refuse.clone())))
+}
+
+fn assert_uniform_zk(cert: &FloorCert) {
+    assert!(
+        cert.proof.smooth_bucket.is_some(),
+        "floor cert must carry smooth_bucket padding so rule histograms do not leak (M-01)"
+    );
+    let ZoleanProof::Zk(ref pf) = cert.proof.proof else {
+        panic!("expected hiding Zk proof in FloorCert");
+    };
+    assert_eq!(pf.opening.mode(), ZkPcsMode::Uniform, "floor cert must use ZkPcsMode::Uniform (ZKU1)");
+    assert!(
+        pf.trace_shape.region_lane_vars.iter().all(Option::is_some),
+        "padded floor cert must activate every region so rule presence never leaks"
+    );
 }
 
 fn keyring() -> MacKeyring {
@@ -173,9 +185,10 @@ fn upgrade_flow<F: FloorChecker>(checker: F, floor_spec: Digest50, genesis: &Flo
     assert!(h.verify_log());
 }
 
-/// The floor's two statements fill traces that satisfy their pinned circuits and name two
-/// different codes; the regression's tables satisfy only the weakened floor's circuit; statements
-/// over another interface, and damaged tables, are refused.
+/// The floor's two statements execute cleanly on universal `zklean_semvm.sembook` under ONE shared
+/// 48-byte `HolographicEnv` root (`R_15: reflect_upgrade` + `UpgradeFloorGate`); the regression's
+/// tables satisfy only the weakened floor; statements over another interface and damaged witnesses
+/// are refused.
 #[test]
 fn zklean_upgrade_gate_trace_satisfies_pinned_circuit() {
     let floor = ZkLeanFloor::upgrade_gate().expect("pinned upgrade gate");
@@ -183,86 +196,120 @@ fn zklean_upgrade_gate_trace_satisfies_pinned_circuit() {
     assert_ne!(new, own, "the floor's own code is other code");
     assert_eq!(code_commitment(&floor.statement(&new).unwrap().code), new, "the commitment is the code's");
     assert_ne!(floor.circuit_for(&new), floor.circuit_for(&own));
+    assert_eq!(floor.statement(&new).unwrap().upgrade_code, Some(UpgradeCode::NEW_CODE));
+    assert_eq!(floor.statement(&own).unwrap().upgrade_code, Some(UpgradeCode::FLOOR_CODE));
     let dead = code_commitment(&dead_code(&floor, &new));
     assert!(floor.statement(&dead).is_none(), "dead code has no statement");
+
     let tab = ZkLeanTables::parse(&text("zklean_upgrade.zlwit")).unwrap();
     let s = floor.statement(&new).unwrap();
     assert_eq!(tab.pub_io, s.pub_io, "the witness proves the pinned statement");
     let t0 = Instant::now();
-    let words = s.circuit.witness(&tab).unwrap();
-    s.circuit.check(&s.pub_io, &words).unwrap();
+    let (matched, wit) = floor.witness_for(&tab).unwrap();
+    assert_eq!(matched.commitment, new);
+    let (exec, goal_hash) = wit.execute(&floor.env).unwrap();
+    assert_eq!(goal_hash, s.goal_hash);
     println!(
-        "zklean upgrade gate: {} words, {} public words, slbc {} B, zlwit {} B, fill+check {:?}",
-        words.len(),
-        s.pub_io.len(),
-        zklean::UPGRADE_SLBC.len(),
+        "zklean upgrade gate (zolean sem_vm): {} arena words, {} hash ops, 48B env_root, sembook {} B, zlwit {} B, convert+exec {:?}",
+        exec.arena_words.len(),
+        exec.hash_ops.len(),
+        ZKLEAN_SEMVM_SEMBOOK.len(),
         text("zklean_upgrade.zlwit").len(),
         t0.elapsed()
     );
-    let (_, _, own_tab) = pinned("zklean_upgrade_floorref");
-    let so = floor.statement(&own).unwrap();
-    let own_words = so.circuit.witness(&own_tab).unwrap();
-    so.circuit.check(&so.pub_io, &own_words).unwrap();
-    assert!(s.circuit.check(&s.pub_io, &own_words).is_err(), "a proof about the floor's code is not one about the new code");
+
+    let (_, own_tab) = statement_tables("zklean_upgrade_floorref");
+    let (matched_own, mut own_wit) = floor.witness_for(&own_tab).unwrap();
+    assert_eq!(matched_own.commitment, own);
+    let (_, own_goal_hash) = own_wit.execute(&floor.env).unwrap();
+    assert_eq!(own_goal_hash, floor.statement(&own).unwrap().goal_hash);
+    assert_ne!(own_goal_hash, s.goal_hash);
+    // Attempting to reflect `NEW_CODE` against `FLOOR_CODE`'s proof traps in `R_15`.
+    attach_upgrade_reflection(&mut own_wit, UpgradeCode::NEW_CODE.pack_cmd(false), UPGRADE_FLOOR_HEAD_ID).unwrap();
+    assert!(
+        own_wit.execute(&floor.env).is_err(),
+        "a proof about the floor's code cannot reflect the new code"
+    );
 
     let (weak, weak_tab) = weak_floor();
-    let ws = &weak.statements()[0];
-    let weak_words = ws.circuit.witness(&weak_tab).unwrap();
-    ws.circuit.check(&ws.pub_io, &weak_words).unwrap();
+    let (ws, weak_wit) = weak.witness_for(&weak_tab).unwrap();
+    let (_, weak_goal_hash) = weak_wit.execute(&weak.env).unwrap();
+    assert_eq!(weak_goal_hash, ws.goal_hash);
     assert_ne!(weak.digest, floor.digest);
-    // The regression's trace, offered as the floor's: the public words differ.
-    assert!(s.circuit.check(&s.pub_io, &weak_words).is_err());
+    assert_ne!(weak.env.env_root, floor.env.env_root);
+    // The regression's witness, offered to the real floor: refused!
+    assert!(floor.witness_for(&weak_tab).is_err());
     assert!(floor.certify(&weak_tab, METHODS, [4; 32]).is_err());
     // A statement over the weakened interface is not one over the floor.
     let mut f2 = ZkLeanFloor::new(zklean::FLOOR_FACE).unwrap();
-    let (wc, wp, _) = pinned("zklean_upgrade_weak");
-    assert!(f2.admit(wc, wp).is_err());
+    let (wp, _) = statement_tables("zklean_upgrade_weak");
+    assert!(f2.admit_pub_io(wp).is_err());
     // A goal moved to an interface expression, and a goal moved to the code term itself.
-    let (c, mut p, _) = pinned("zklean_upgrade");
+    let (mut p, _) = statement_tables("zklean_upgrade");
     let g = p.len() - 1;
     p[g] = 1;
-    assert!(f2.admit(c, p).is_err());
-    let (c, mut p, _) = pinned("zklean_upgrade");
+    assert!(f2.admit_pub_io(p).is_err());
+    let (mut p, _) = statement_tables("zklean_upgrade");
     p[g] -= 1;
-    assert!(f2.admit(c, p).is_err());
-    // The goal row claiming the goal of another public expression, and a private fact row whose
-    // conclusion is rewritten.
+    assert!(f2.admit_pub_io(p).is_err());
+
+    // Negative soundness teeth on tampered proof witnesses:
+    // 1. Goal row claiming the goal of another expression traps in `zklean_semvm.sembook`.
     let cap = tab.tables[2].len();
     let mut bad = tab.clone();
     bad.tables[2][cap - 1].1[10] = bad.tables[2][cap - 1].1[9];
-    assert!(s.circuit.witness(&bad).is_ok_and(|w| s.circuit.check(&s.pub_io, &w).is_err()));
-    let r = (0..cap).rev().find(|&r| bad.tables[2][r].0 == Some(18)).expect("an application typing row");
+    let bad_wit = ZoleanWitness::from_zlwit_in_env(&bad, &floor.env, &upgrade_ctor_set()).unwrap();
+    assert!(bad_wit.execute(&floor.env).is_err(), "forged goal row must trap");
+    // 2. Private application-typing row whose conclusion is rewritten traps.
+    let r = (0..cap).rev().find(|&r| tab.tables[2][r].0 == Some(18)).expect("an application typing row");
     let mut bad = tab.clone();
     bad.tables[2][r].1[10] = bad.tables[2][r].1[9];
-    assert!(s.circuit.witness(&bad).is_ok_and(|w| s.circuit.check(&s.pub_io, &w).is_err()));
-    // A keep row whose expression has a loose bound variable at its cutoff.
-    let keep = 51;
-    let rk = (0..cap).find(|&r| tab.tables[2][r].0 == Some(keep)).expect("a keep row");
-    let mut bad = tab.clone();
-    let h = bad.tables[2][rk].1[9] as usize;
-    bad.tables[1][h].1[8] = bad.tables[2][rk].1[15] + 1;
-    assert!(s.circuit.witness(&bad).is_ok_and(|w| s.circuit.check(&s.pub_io, &w).is_err()));
+    let bad_wit = ZoleanWitness::from_zlwit_in_env(&bad, &floor.env, &upgrade_ctor_set()).unwrap();
+    assert!(bad_wit.execute(&floor.env).is_err(), "forged TyApp conclusion must trap");
+    // 3. Keep row whose expression has a loose bound variable at or above its cutoff traps.
+    let mut bad_wit = wit.clone();
+    let keep_idx = bad_wit
+        .facts
+        .iter()
+        .position(|f| {
+            f.op_tag <= 1
+                && matches!(f.rule, panzk_zkvm::zolean::ZoleanFactRule::CongSubstApp { sub: 7, .. })
+        })
+        .expect("an Inst/Lift OpKeep row");
+    let bvar_expr = bad_wit.exprs.len() as u32;
+    let cut = bad_wit.facts[keep_idx].n3_or_cut as u64;
+    bad_wit.exprs.push(panzk_zkvm::zolean::ZoleanExprKind::Bvar(cut));
+    bad_wit.facts[keep_idx].a_expr = bvar_expr;
+    bad_wit.facts[keep_idx].b_expr = bvar_expr;
+    bad_wit.facts[keep_idx].force_cut = true;
+    if let panzk_zkvm::zolean::ZoleanFactRule::CongSubstApp { ref mut e1, .. } = bad_wit.facts[keep_idx].rule {
+        *e1 = bvar_expr;
+    }
+    assert!(bad_wit.execute(&floor.env).is_err(), "OpKeep with loose bvar at cutoff must trap");
 }
 
-/// The full upgrade flow on the real ZkLean gate: a class registered with the floor's own code,
-/// upgraded to the new code.
+/// The full upgrade flow on the real ZkLean gate (`zklean_semvm.sembook` + `UpgradeFloorGate` on
+/// `ZkPcsMode::Uniform`): a class registered with the floor's own code, upgraded to the new code.
 #[test]
 fn zklean_floor_gates_bushel_upgrades() {
     let floor = ZkLeanFloor::upgrade_gate().unwrap();
     let floor_spec = floor.digest;
     let (new, own) = codes(&floor);
     let tab = ZkLeanTables::parse(&text("zklean_upgrade.zlwit")).unwrap();
-    let (_, _, own_tab) = pinned("zklean_upgrade_floorref");
+    let (_, own_tab) = statement_tables("zklean_upgrade_floorref");
     let t0 = Instant::now();
     let genesis = floor.certify(&own_tab, METHODS, [1; 32]).unwrap();
-    println!("zklean floor proof (floor code): {} B, prove {:?}", genesis.proof.byte_len(), t0.elapsed());
+    assert_uniform_zk(&genesis);
+    println!("zklean floor proof (floor code, Uniform): {} B, prove {:?}", genesis.proof.to_bytes().len(), t0.elapsed());
     assert_eq!(genesis.table, table_naming(floor.circuit_for(&own), METHODS), "the table names the code, not the proof");
     let t0 = Instant::now();
     let upgrade = floor.certify(&tab, METHODS, [2; 32]).unwrap();
-    println!("zklean floor proof (new code): {} B, prove {:?}", upgrade.proof.byte_len(), t0.elapsed());
+    assert_uniform_zk(&upgrade);
+    println!("zklean floor proof (new code, Uniform): {} B, prove {:?}", upgrade.proof.to_bytes().len(), t0.elapsed());
     assert_eq!(upgrade.table, table_naming(floor.circuit_for(&new), METHODS));
     let (weak, weak_tab) = weak_floor();
     let weak_cert = weak.certify(&weak_tab, METHODS, [3; 32]).unwrap();
+    assert_uniform_zk(&weak_cert);
     let rebound = FloorCert { table: upgrade.table.clone(), proof: weak_cert.proof.clone() };
     let dead = table_naming(floor.circuit_for(&code_commitment(&dead_code(&floor, &new))), METHODS);
     let dead_cert = FloorCert { table: dead, proof: upgrade.proof.clone() };
@@ -271,7 +318,7 @@ fn zklean_floor_gates_bushel_upgrades() {
     let bytes = upgrade.to_bytes();
     let t1 = Instant::now();
     assert!(checker.check(&table_digest(&upgrade.table), &floor_spec, &bytes));
-    println!("zklean floor cert: {} B, decode+verify {:?}", bytes.len(), t1.elapsed());
+    println!("zklean floor cert (Uniform): {} B, decode+verify {:?}", bytes.len(), t1.elapsed());
     upgrade_flow(
         checker,
         floor_spec,
@@ -289,13 +336,13 @@ fn zklean_floor_gates_bushel_upgrades() {
 /// statement (`∀ n, Nat.rec … n = n`) stands in as a floor.
 #[test]
 fn zklean_floor_checker_verifies_and_binds() {
-    let c = ZkLeanCircuit::default_pinned().unwrap();
     let tab = ZkLeanTables::parse(zklean::DEFAULT_WIT).unwrap();
-    let floor = ZkLeanFloor::single(zklean::DEFAULT_SLBC, c, tab.pub_io.clone());
+    let floor = ZkLeanFloor::single(&tab).unwrap();
     let digest = floor.digest;
     let t0 = Instant::now();
     let cert = floor.certify(&tab, METHODS, [5; 32]).unwrap();
     let tp = t0.elapsed();
+    assert_uniform_zk(&cert);
     let bytes = cert.to_bytes();
     assert_eq!(FloorCert::from_bytes(&bytes).as_ref(), Some(&cert));
     let mut checker = ZkLeanFloorChecker::new();
@@ -303,7 +350,7 @@ fn zklean_floor_checker_verifies_and_binds() {
     let vk = table_digest(&cert.table);
     let t1 = Instant::now();
     assert!(checker.check(&vk, &digest, &bytes));
-    println!("zklean floor cert: {} B, prove {tp:?}, decode+verify {:?}", bytes.len(), t1.elapsed());
+    println!("zklean floor cert (default, Uniform): {} B, prove {tp:?}, decode+verify {:?}", bytes.len(), t1.elapsed());
     assert!(!checker.check(&vk, &[0; 50], &bytes), "an unknown floor");
     assert!(!checker.check(&[0; 50], &digest, &bytes), "another vk");
     assert!(!checker.check(&vk, &digest, &bytes[..bytes.len() - 1]), "a truncated certificate");
@@ -318,10 +365,12 @@ fn zklean_floor_checker_verifies_and_binds() {
 #[test]
 fn zklean_floor_checker_refuses_a_certificate_of_another_profile() {
     let tab = ZkLeanTables::parse(zklean::DEFAULT_WIT).unwrap();
-    let floor = || ZkLeanFloor::single(zklean::DEFAULT_SLBC, ZkLeanCircuit::default_pinned().unwrap(), tab.pub_io.clone());
+    let floor = || ZkLeanFloor::single(&tab).unwrap();
     let digest = floor().digest;
     let weak = floor().certify_with_profile(BinZkProfile::Everyday80, &tab, METHODS, [6; 32]).unwrap();
     let strong = floor().certify(&tab, METHODS, [7; 32]).unwrap();
+    assert_uniform_zk(&weak);
+    assert_uniform_zk(&strong);
     assert_eq!(weak.table, strong.table);
     let vk = table_digest(&weak.table);
 
@@ -337,35 +386,118 @@ fn zklean_floor_checker_refuses_a_certificate_of_another_profile() {
     assert!(!everyday.check(&vk, &digest, &strong.to_bytes()), "a Standard128 certificate at an Everyday80 checker");
 }
 
-/// The full upgrade flow with zkHOL proofs of the gate's case table.
+/// The full upgrade flow with universal rule-hiding zkHOL proofs (`zkhol_semvm.sembook` on
+/// `ZkPcsMode::Uniform`) of the gate's case table.
 #[test]
 fn zkhol_floor_gates_bushel_upgrades() {
-    let floor = ZkHolFloor::upgrade_gate().expect("pinned zkHOL gate");
+    let floor = ZkHolFloor::upgrade_gate().expect("universal zkHOL gate");
     let floor_spec = floor.digest;
     let (d, target) = upgrade_gate_dag(GateStep::New).unwrap();
     assert!(upgrade_gate_dag(GateStep::Regression).is_err(), "the regression has no derivation");
     assert!(upgrade_gate_dag(GateStep::Dead).is_err(), "the dead step has no derivation");
     println!(
-        "zkhol upgrade gate: {} steps, {} arena rows, {} memo rows, {} words, slbc {} B",
+        "zkhol upgrade gate (universal sembook): {} steps, {} arena rows, {} memo rows, sembook {} B",
         d.steps.len(),
         d.w.ar.len(),
         d.w.memo.len(),
-        floor.circuit.num_words(),
-        panzk_zkvm::floor_hol::UPGRADE_SLBC.len()
+        ZKHOL_SEMVM_SEMBOOK.len()
     );
     let t0 = Instant::now();
     let genesis = floor.certify(&d, target, METHODS, [1; 32]).unwrap();
     let tp = t0.elapsed();
+    assert_uniform_zk(&genesis);
     let mut checker = ZkHolFloorChecker::new();
     checker.add(ZkHolFloor::upgrade_gate().unwrap());
     let t1 = Instant::now();
     assert!(checker.check(&table_digest(&genesis.table), &floor_spec, &genesis.to_bytes()));
-    println!("zkhol floor proof: {} B, prove {tp:?}, decode+verify {:?}", genesis.proof.byte_len(), t1.elapsed());
+    println!("zkhol floor proof (Uniform): {} B, prove {tp:?}, decode+verify {:?}", genesis.proof.to_bytes().len(), t1.elapsed());
     let upgrade = floor.certify(&d, target, METHODS, [2; 32]).unwrap();
+    assert_uniform_zk(&upgrade);
     // A genuine proof of another sequent (the sample derivation), bound to this floor's name.
-    let other = ZkHolCircuit::default_pinned().unwrap();
     let (sd, last) = sample_dag();
-    let proof = other.prove_with(ZKHOL_FLOOR_CONTEXT, FLOOR_PROFILE, &sd, last, [3; 32]).unwrap();
+    let other = HolGateStatement::from_dag(&sd, last).unwrap();
+    let proof = other.prove(&sd, last, FLOOR_PROFILE, [3; 32]).unwrap();
     let rebound = FloorCert { table: table_naming(floor.circuit_name(), METHODS), proof };
     upgrade_flow(checker, floor_spec, &genesis, &upgrade, &[("a proof of another sequent", rebound)]);
+}
+
+/// `[C-02]` & `[M-01]` adversarial refuter: a 1-step `G ⊢ G` `BusPortDir::ImportHyp` circular ZK
+/// certificate AND an unpadded histogram-leaking ZK certificate are both rejected by
+/// `ZkLeanFloorChecker` and `UpgradeFloorGate`.
+#[test]
+fn zklean_floor_checker_rejects_circular_import_hyp_and_unpadded_proofs() {
+    use panzk_zkvm::zolean::{
+        BusPortDir, ZoleanBusWitness, ZoleanCert, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep,
+        EMPTY_CTX_SENTINEL, ZOLEAN_PROP_BUS_SCHEMA,
+    };
+
+    let floor = ZkLeanFloor::upgrade_gate().unwrap();
+    let floor_spec = floor.digest;
+    let (new, _) = codes(&floor);
+    let tab = ZkLeanTables::parse(&text("zklean_upgrade.zlwit")).unwrap();
+    let (_, mut wit) = floor.witness_for(&tab).unwrap();
+
+    // 1. Unpadded (`smooth_bucket = None`) proof of the real statement is rejected by `ZkLeanFloorChecker` (`M-01`):
+    let unpadded_proof =
+        ZoleanCert::prove_zklean_zk(&floor.env, &wit, BinZkProfile::Everyday80, [0xA1; 32]).unwrap();
+    let unpadded_cert = FloorCert {
+        table: table_naming(floor.circuit_for(&new), METHODS),
+        proof: unpadded_proof,
+    };
+    let vk = table_digest(&unpadded_cert.table);
+    let mut checker = ZkLeanFloorChecker::with_profile_for_testing(BinZkProfile::Everyday80);
+    checker.add(ZkLeanFloor::upgrade_gate().unwrap());
+    assert!(
+        !checker.check(&vk, &floor_spec, &unpadded_cert.to_bytes()),
+        "[M-01] ZkLeanFloorChecker must reject unpadded histogram-leaking proofs"
+    );
+
+    // 2. 1-step circular `G ⊢ G` `BusPortDir::ImportHyp` padded ZK proof (`C-02`) is rejected by BOTH
+    //    `UpgradeFloorGate` and `ZkLeanFloorChecker`:
+    let goal_idx = wit.goal_expr_idx;
+    let goal_hash = wit.compute_goal_hash().unwrap();
+    let gw = panzk_zkvm::zolean::digest48_to_words(&goal_hash);
+    let goal_eh = [gw[0], gw[1], gw[2], gw[3]];
+    let fake_pf = wit.exprs.len() as u32;
+    wit.exprs.push(ZoleanExprKind::Fvar(888_888));
+    wit.facts = vec![ZoleanFactStep {
+        rank: 1,
+        cls: 1,
+        n3_or_cut: 0,
+        op_tag: 0,
+        g_ctx: EMPTY_CTX_SENTINEL,
+        c_field: 0,
+        a_expr: fake_pf,
+        b_expr: goal_idx,
+        f3_lo: 0,
+        f3_hi: 0,
+        force_cut: false,
+        rule: ZoleanFactRule::BusImportHyp { port_idx: 0, schema: ZOLEAN_PROP_BUS_SCHEMA },
+    }];
+    wit.goal_fact_idx = 0;
+    wit.bus_ports = vec![ZoleanBusWitness {
+        direction: BusPortDir::ImportHyp,
+        schema: ZOLEAN_PROP_BUS_SCHEMA,
+        payload_words: goal_eh,
+        salt: [0xC201, 0xC202, 0xC203, 0xC204],
+    }];
+    let circular_proof =
+        ZoleanCert::prove_zklean_zk_padded(&floor.env, &wit, BinZkProfile::Everyday80, [0xC2; 32])
+            .expect("open-assumption proving succeeds");
+    assert!(
+        floor
+            .upgrade_floor_gate()
+            .unwrap()
+            .verify_and_install(&circular_proof, BinZkProfile::Everyday80, dsig_binfield::BinTarget::Qrom128)
+            .is_err(),
+        "[C-02] UpgradeFloorGate must reject circular ImportHyp proof"
+    );
+    let circular_cert = FloorCert {
+        table: table_naming(floor.circuit_for(&new), METHODS),
+        proof: circular_proof,
+    };
+    assert!(
+        !checker.check(&vk, &floor_spec, &circular_cert.to_bytes()),
+        "[C-02] ZkLeanFloorChecker must reject circular ImportHyp proof"
+    );
 }

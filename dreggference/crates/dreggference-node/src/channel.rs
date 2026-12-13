@@ -7,7 +7,7 @@
 //!   leaves the process.
 //! - [`PqTabWorker`]: pins a [`TabTickVerifier`] to the `416 B` escrow account read back from the
 //!   chain and turns its highest voucher into permissionless `CLAIM_PQ_TAB_TICKS` checkpoints.
-//! - [`AnonPoolLedger`]: the `DRGPOOL2` anonymous-pool coordinator, which funds such an escrow with
+//! - [`AnonPoolLedger`]: the `DRGPOOL4` anonymous-pool coordinator, which funds such an escrow with
 //!   `OPEN_ANON_POOL_TAB`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,8 +31,8 @@ use dreggference_sdk::{
 };
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, spend_ticket_nonce, AnonPoolError, AnonPoolParams, AnonPoolState,
-    OpenAnonPoolTabArgs, PoolNullifierRecord, PoolOpenClaim, PoolSpendGate, PoolTree,
-    PoolVaultState, SparseAnonPoolTree,
+    OpenAnonPoolTabArgs, PoolNullifierRecord, PoolOpenClaim, PoolSpendGate, PoolVaultState,
+    CHECKPOINT_INTERVAL, CHECKPOINT_ROOTS_CAP, RECENT_ROOTS_CAP,
 };
 use dreggference_wire::pool_spend::{QuadStep, SparseQuadPoolTree, POOL_QUAD_DEPTH};
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
@@ -1114,7 +1114,7 @@ pub fn absolute_voucher(verifier: &TabTickVerifier, settled_tick: u32) -> TabTic
 }
 
 // -----------------------------------------------------------------------------------------------
-// `DRGPOOL2` Anonymous Merkle Pool Coordinator (`AnonPoolState` + `PoolNullifierRecord` + `panzk-passkey`)
+// `DRGPOOL4` Anonymous Merkle Pool Coordinator (`AnonPoolState` + `PoolNullifierRecord` + `panzk-passkey`)
 // -----------------------------------------------------------------------------------------------
 
 /// Maximum serialized `DRGDEL02` v4 [`PoolDelegationBundle`] accepted over HTTP (`768 KiB`).
@@ -1197,7 +1197,7 @@ pub fn pool_open_worker_terms(
     Ok(())
 }
 
-/// Configuration for hosting a `DRGPOOL2` anonymous Merkle pool on a `dreggference-node`.
+/// Configuration for hosting a `DRGPOOL4` anonymous Merkle pool on a `dreggference-node`.
 #[derive(Clone, Debug)]
 pub struct AnonPoolPolicyConfig {
     pub pool_id: [u8; 32],
@@ -1217,7 +1217,7 @@ pub struct AnonPoolPolicyConfig {
     pub worker_ed448_id: [u8; 32],
 }
 
-/// A `DRGTAB01` escrow opened from a `DRGPOOL2` anonymous pool: its address, the full terms it
+/// A `DRGTAB01` escrow opened from a `DRGPOOL4` anonymous pool: its address, the full terms it
 /// was opened with (from which the serving worker builds its `TabTickVerifier`), and the spend
 /// that funded it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1239,7 +1239,7 @@ pub enum AnonPoolOpenError {
     NullifierAlreadySpent,
     #[error("DepthMismatch: pool bundle depth {got} does not match expected {expected}")]
     DepthMismatch { expected: u8, got: usize },
-    #[error("UnknownRoot: pool_root is not held in the DRGPOOL2 root rings")]
+    #[error("UnknownRoot: pool_root is not held in the DRGPOOL4 / delegation root rings")]
     UnknownRoot,
     #[error("PoolIdMismatch: bundle pool_id does not match pinned pool")]
     PoolIdMismatch,
@@ -1333,10 +1333,186 @@ pub struct AnonPoolQuadMerkleProof {
     pub current_root: [u8; 32],
 }
 
-/// Authoritative off-chain anonymous pool coordinator mirroring the on-chain 4-ary
-/// `TurboSHAKE256` `DRGPOOL4` account (`quad_state` + `SparseQuadPoolTree`) alongside the
-/// binary `DRGDEL02` delegation tree (`state` + `SparseAnonPoolTree`), `PoolVaultState`
-/// conservation tracking, and `PoolNullifierRecord` double-spend protection.
+/// Maximum depth of the host-only binary `BLAKE3` passkey delegation tree (`DRGDEL02`).
+const MAX_DELEGATION_TREE_DEPTH: usize = 20;
+
+/// Single-chunk `BLAKE3` compression of `left || right` matching `panzk-passkey` `DRGDEL02`.
+fn blake3_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut cat = [0u8; 64];
+    cat[..32].copy_from_slice(left);
+    cat[32..].copy_from_slice(right);
+    *blake3::hash(&cat).as_bytes()
+}
+
+/// Host-only binary `BLAKE3` sparse Merkle tree with fast (`RECENT_ROOTS_CAP`) and checkpoint
+/// (`CHECKPOINT_ROOTS_CAP` every `CHECKPOINT_INTERVAL` deposits) root rings for off-chain
+/// `panzk-passkey` `DRGDEL02` delegation bundles. Authoritative on-chain pool state lives
+/// exclusively in the canonical 4-ary `TurboSHAKE256` `DRGPOOL4` [`AnonPoolState`].
+#[derive(Clone)]
+struct PasskeyDelegationTree {
+    depth: usize,
+    next_leaf_index: u32,
+    zeros: [[u8; 32]; MAX_DELEGATION_TREE_DEPTH + 1],
+    nodes: BTreeMap<(usize, u32), [u8; 32]>,
+    recent_roots: Vec<[u8; 32]>,
+    recent_head: usize,
+    checkpoint_roots: Vec<[u8; 32]>,
+    checkpoint_head: usize,
+}
+
+impl PasskeyDelegationTree {
+    fn new(depth: usize) -> Result<Self, AnonPoolError> {
+        if depth == 0 || depth > MAX_DELEGATION_TREE_DEPTH {
+            return Err(AnonPoolError::InvalidDepth);
+        }
+        let mut zeros = [[0u8; 32]; MAX_DELEGATION_TREE_DEPTH + 1];
+        for lvl in 1..=depth {
+            zeros[lvl] = blake3_pair(&zeros[lvl - 1], &zeros[lvl - 1]);
+        }
+        let empty_root = zeros[depth];
+        Ok(Self {
+            depth,
+            next_leaf_index: 0,
+            zeros,
+            nodes: BTreeMap::new(),
+            recent_roots: vec![empty_root],
+            recent_head: 0,
+            checkpoint_roots: Vec::new(),
+            checkpoint_head: 0,
+        })
+    }
+
+    fn depth_u8(&self) -> u8 {
+        self.depth as u8
+    }
+
+    fn node(&self, level: usize, index: u32) -> [u8; 32] {
+        self.nodes
+            .get(&(level, index))
+            .copied()
+            .unwrap_or(self.zeros[level])
+    }
+
+    fn current_root(&self) -> [u8; 32] {
+        self.recent_roots[self.recent_head]
+    }
+
+    fn insert(&mut self, leaf: [u8; 32]) -> Result<(u32, [u8; 32]), AnonPoolError> {
+        let cap = 1u64 << self.depth;
+        if u64::from(self.next_leaf_index) >= cap {
+            return Err(AnonPoolError::PoolFull);
+        }
+        let idx = self.next_leaf_index;
+        self.nodes.insert((0, idx), leaf);
+        let mut cur = leaf;
+        let mut pos = idx;
+        for lvl in 0..self.depth {
+            let sib = self.node(lvl, pos ^ 1);
+            cur = if (pos & 1) == 0 {
+                blake3_pair(&cur, &sib)
+            } else {
+                blake3_pair(&sib, &cur)
+            };
+            pos >>= 1;
+            self.nodes.insert((lvl + 1, pos), cur);
+        }
+        self.next_leaf_index = idx + 1;
+        if self.recent_roots.len() < RECENT_ROOTS_CAP {
+            self.recent_head = self.recent_roots.len();
+            self.recent_roots.push(cur);
+        } else {
+            self.recent_head = (self.recent_head + 1) % RECENT_ROOTS_CAP;
+            self.recent_roots[self.recent_head] = cur;
+        }
+        if self.next_leaf_index % CHECKPOINT_INTERVAL == 0 {
+            if self.checkpoint_roots.len() < CHECKPOINT_ROOTS_CAP {
+                self.checkpoint_head = self.checkpoint_roots.len();
+                self.checkpoint_roots.push(cur);
+            } else {
+                self.checkpoint_head = (self.checkpoint_head + 1) % CHECKPOINT_ROOTS_CAP;
+                self.checkpoint_roots[self.checkpoint_head] = cur;
+            }
+        }
+        Ok((idx, cur))
+    }
+
+    fn is_known_root(&self, root: &[u8; 32]) -> bool {
+        if *root == [0u8; 32] {
+            return false;
+        }
+        self.recent_roots.iter().any(|r| r == root)
+            || self.checkpoint_roots.iter().any(|r| r == root)
+    }
+
+    fn checkpoint_deposit_count_covering(&self, leaf_index: u32) -> Option<u32> {
+        let n = self.next_leaf_index;
+        let made = n / CHECKPOINT_INTERVAL;
+        if leaf_index >= n || leaf_index / CHECKPOINT_INTERVAL + 1 > made {
+            return None;
+        }
+        Some(made * CHECKPOINT_INTERVAL)
+    }
+
+    fn checkpoint_root_covering(&self, leaf_index: u32) -> Option<[u8; 32]> {
+        self.checkpoint_deposit_count_covering(leaf_index)?;
+        Some(self.checkpoint_roots[self.checkpoint_head])
+    }
+
+    fn opening(&self, index: u32) -> Option<(Vec<[u8; 32]>, Vec<bool>)> {
+        if index >= self.next_leaf_index {
+            return None;
+        }
+        let mut sibs = Vec::with_capacity(self.depth);
+        let mut dirs = Vec::with_capacity(self.depth);
+        let mut pos = index;
+        for lvl in 0..self.depth {
+            sibs.push(self.node(lvl, pos ^ 1));
+            dirs.push((pos & 1) == 1);
+            pos >>= 1;
+        }
+        Some((sibs, dirs))
+    }
+
+    fn node_at_prefix(&self, prefix_len: u32, level: usize, index: u32) -> [u8; 32] {
+        let p = u64::from(prefix_len);
+        let start = u64::from(index) << level;
+        if start >= p {
+            return self.zeros[level];
+        }
+        let end = (u64::from(index) + 1) << level;
+        if end <= p {
+            return self.node(level, index);
+        }
+        let left = self.node_at_prefix(prefix_len, level - 1, index * 2);
+        let right = self.node_at_prefix(prefix_len, level - 1, index * 2 + 1);
+        blake3_pair(&left, &right)
+    }
+
+    fn opening_at(
+        &self,
+        index: u32,
+        prefix_len: u32,
+    ) -> Option<(Vec<[u8; 32]>, Vec<bool>, [u8; 32])> {
+        if prefix_len > self.next_leaf_index || index >= prefix_len {
+            return None;
+        }
+        let mut sibs = Vec::with_capacity(self.depth);
+        let mut dirs = Vec::with_capacity(self.depth);
+        let mut pos = index;
+        for lvl in 0..self.depth {
+            sibs.push(self.node_at_prefix(prefix_len, lvl, pos ^ 1));
+            dirs.push((pos & 1) == 1);
+            pos >>= 1;
+        }
+        let root = self.node_at_prefix(prefix_len, self.depth, 0);
+        Some((sibs, dirs, root))
+    }
+}
+
+/// Authoritative off-chain anonymous pool coordinator mirroring the canonical on-chain 4-ary
+/// `TurboSHAKE256` `DRGPOOL4` account (`state` + `SparseQuadPoolTree`), alongside the host-only
+/// binary `BLAKE3` `DRGDEL02` passkey delegation index, `PoolVaultState` conservation tracking,
+/// and `PoolNullifierRecord` double-spend protection.
 #[derive(Clone)]
 pub struct AnonPoolLedger {
     program_id: Address,
@@ -1346,15 +1522,15 @@ pub struct AnonPoolLedger {
     payer: Address,
     policy: AnonPoolPolicyConfig,
     rp_id_hash: [u8; 32],
-    /// Authoritative mirror of the on-chain `DRGPOOL4` 4-ary `TurboSHAKE256` account (`10,006 B`,
+    /// Canonical mirror of the on-chain `DRGPOOL4` 4-ary `TurboSHAKE256` account (`10,006 B`,
     /// `depth == POOL_QUAD_DEPTH`).
-    quad_state: AnonPoolState<Box<[u8]>>,
+    state: AnonPoolState<Box<[u8]>>,
     /// Sparse 4-ary `TurboSHAKE256` mirror producing `DRGPOOL4` `QuadStep` openings for `op 19`.
     quad_tree: SparseQuadPoolTree,
-    /// Binary `sol_blake3` delegation tree for `panzk-passkey` `DRGDEL02` bundles.
-    state: AnonPoolState<Box<[u8]>>,
+    /// Host-only binary `BLAKE3` tree & root rings for off-chain `panzk-passkey` `DRGDEL02`
+    /// delegation bundles.
+    delegation_tree: PasskeyDelegationTree,
     vault: PoolVaultState<Box<[u8]>>,
-    tree: SparseAnonPoolTree,
     spent_nullifiers: BTreeMap<[u8; 32], PoolNullifierRecord>,
     in_flight_nullifiers: BTreeSet<[u8; 32]>,
     tabs_by_nym: BTreeMap<[u8; 32], AnonPoolTabBinding>,
@@ -1398,7 +1574,7 @@ impl AnonPoolLedger {
         let qsag_program = policy
             .qsag_program_id
             .map_or([0u8; 32], |program| program.to_bytes());
-        let quad_state = AnonPoolState::new_boxed_quad(&AnonPoolParams {
+        let state = AnonPoolState::new_boxed(&AnonPoolParams {
             pool_id: policy.pool_id,
             payment_mint: NATIVE_SOL_MINT,
             denomination: policy.denomination,
@@ -1409,19 +1585,9 @@ impl AnonPoolLedger {
         })?;
         let quad_tree =
             SparseQuadPoolTree::new(POOL_QUAD_DEPTH).ok_or(AnonPoolError::InvalidDepth)?;
-        debug_assert_eq!(quad_state.current_root(), quad_tree.root());
-        let state = AnonPoolState::new_boxed(&AnonPoolParams {
-            pool_id: policy.pool_id,
-            payment_mint: NATIVE_SOL_MINT,
-            denomination: policy.denomination,
-            qsag_vault: policy.qsag_vault,
-            qsag_program,
-            depth: policy.depth,
-            bump: pool_bump,
-        })?;
+        debug_assert_eq!(state.current_root(), quad_tree.root());
+        let delegation_tree = PasskeyDelegationTree::new(usize::from(policy.depth))?;
         let vault = PoolVaultState::new_boxed(&policy.pool_id, vault_bump, &policy.spend_gate)?;
-        let tree = SparseAnonPoolTree::new(usize::from(policy.depth))?;
-        debug_assert_eq!(state.current_root(), tree.root());
         let rp_id_hash = sha256(&[&policy.rp_id]);
         Ok(Self {
             program_id,
@@ -1431,11 +1597,10 @@ impl AnonPoolLedger {
             payer,
             policy,
             rp_id_hash,
-            quad_state,
-            quad_tree,
             state,
+            quad_tree,
+            delegation_tree,
             vault,
-            tree,
             spent_nullifiers: BTreeMap::new(),
             in_flight_nullifiers: BTreeSet::new(),
             tabs_by_nym: BTreeMap::new(),
@@ -1465,35 +1630,43 @@ impl AnonPoolLedger {
         *self.state.pool_id()
     }
 
+    /// Canonical 4-ary `TurboSHAKE256` `DRGPOOL4` state matching on-chain op `17`/`18`/`19`.
     pub fn state(&self) -> &AnonPoolState<Box<[u8]>> {
         &self.state
     }
 
-    /// Authoritative 4-ary `TurboSHAKE256` `DRGPOOL4` state matching on-chain op `17`/`18`/`19`.
+    /// Alias for [`Self::state`] (the canonical 4-ary `TurboSHAKE256` `DRGPOOL4` state).
     pub fn quad_state(&self) -> &AnonPoolState<Box<[u8]>> {
-        &self.quad_state
+        &self.state
     }
 
-    /// Validate live on-chain RPC account bytes of `pool_pda` against this ledger's 4-ary
-    /// `TurboSHAKE256` `DRGPOOL4` header and root rings (refusing legacy `DRGPOOL2` accounts,
-    /// mismatched parameters, wrong leaf index, or mismatched root history).
+    /// Configured depth of the off-chain binary `DRGDEL02` passkey delegation tree.
+    pub fn delegation_depth(&self) -> u8 {
+        self.delegation_tree.depth_u8()
+    }
+
+    /// Live head root of the off-chain binary `DRGDEL02` passkey delegation tree.
+    pub fn delegation_current_root(&self) -> [u8; 32] {
+        self.delegation_tree.current_root()
+    }
+
+    /// Validate live on-chain RPC account bytes of `pool_pda` against this ledger's canonical
+    /// 4-ary `TurboSHAKE256` `DRGPOOL4` header and root rings (refusing legacy `DRGPOOL2`
+    /// accounts, mismatched parameters, wrong leaf index, or mismatched root history).
     pub fn confirm_onchain_quad_state(&self, account_data: &[u8]) -> bool {
         let Some(chain) = AnonPoolState::load_strict(account_data) else {
             return false;
         };
-        if chain.tree() != PoolTree::TurboShakeQuad {
+        if chain.header() != self.state.header() {
             return false;
         }
-        if chain.header() != self.quad_state.header() {
-            return false;
-        }
-        let expected_root = self.quad_state.current_root();
+        let expected_root = self.state.current_root();
         chain.current_root() == expected_root
             && chain.is_known_root(&expected_root)
-            && chain.root_count() == self.quad_state.root_count()
-            && chain.checkpoint_count() == self.quad_state.checkpoint_count()
-            && chain.recent_roots().eq(self.quad_state.recent_roots())
-            && chain.checkpoint_roots().eq(self.quad_state.checkpoint_roots())
+            && chain.root_count() == self.state.root_count()
+            && chain.checkpoint_count() == self.state.checkpoint_count()
+            && chain.recent_roots().eq(self.state.recent_roots())
+            && chain.checkpoint_roots().eq(self.state.checkpoint_roots())
     }
 
     pub fn vault(&self) -> &PoolVaultState<Box<[u8]>> {
@@ -1580,8 +1753,8 @@ impl AnonPoolLedger {
         };
 
         let (idx_q, root_q) = self
-            .quad_state
-            .insert_leaf_quad(id_leaf)
+            .state
+            .insert_leaf(id_leaf)
             .map_err(AnonPoolOpenError::Pool)?;
         let (idx_qt, root_qt) = self
             .quad_tree
@@ -1589,17 +1762,11 @@ impl AnonPoolLedger {
             .ok_or(AnonPoolOpenError::Pool(AnonPoolError::PoolFull))?;
         debug_assert_eq!(idx_q, idx_qt);
         debug_assert_eq!(root_q, root_qt);
-        let (idx_p, root_p) = self
-            .state
-            .insert_leaf(id_leaf)
-            .map_err(AnonPoolOpenError::Pool)?;
-        let (idx_t, root_t) = self
-            .tree
+        let (idx_d, root_d) = self
+            .delegation_tree
             .insert(id_leaf)
             .map_err(AnonPoolOpenError::Pool)?;
-        debug_assert_eq!(idx_p, idx_q);
-        debug_assert_eq!(idx_p, idx_t);
-        debug_assert_eq!(root_p, root_t);
+        debug_assert_eq!(idx_d, idx_q);
         let liability = self
             .vault
             .liability_lamports()
@@ -1608,21 +1775,22 @@ impl AnonPoolLedger {
         self.vault.set_liability_lamports(liability);
         self.vault
             .set_total_deposits(self.vault.total_deposits().saturating_add(1));
-        Ok((idx_p, root_p, deposit_ix))
+        Ok((idx_d, root_d, deposit_ix))
     }
 
-    /// Generate the `O(D)` `sol_blake3` Merkle inclusion proof for `leaf_index`, automatically
-    /// targeting [`AnonPoolState::checkpoint_root_covering`] once a checkpoint covers `leaf_index`
-    /// (`4,096`-deposit eviction resistance) and falling back to [`AnonPoolState::current_root`]
-    /// before the next `64`-deposit checkpoint.
+    /// Generate the `O(D)` binary `BLAKE3` Merkle inclusion proof for `leaf_index` against the
+    /// off-chain `DRGDEL02` delegation tree, automatically targeting the covering `64`-deposit
+    /// checkpoint root once available (`4,096`-deposit eviction resistance) and falling back to
+    /// the current head root otherwise.
     pub fn merkle_proof_detailed(&self, leaf_index: u32) -> Option<AnonPoolMerkleProof> {
-        let current_root = self.state.current_root();
+        let current_root = self.delegation_tree.current_root();
         if let (Some(ckpt_n), Some(ckpt_root)) = (
-            self.state.checkpoint_deposit_count_covering(leaf_index),
-            self.state.checkpoint_root_covering(leaf_index),
+            self.delegation_tree
+                .checkpoint_deposit_count_covering(leaf_index),
+            self.delegation_tree.checkpoint_root_covering(leaf_index),
         ) {
             let (merkle_sibs, merkle_dirs, opened_root) =
-                self.tree.opening_at(leaf_index, ckpt_n)?;
+                self.delegation_tree.opening_at(leaf_index, ckpt_n)?;
             debug_assert_eq!(opened_root, ckpt_root);
             Some(AnonPoolMerkleProof {
                 merkle_sibs,
@@ -1633,7 +1801,7 @@ impl AnonPoolLedger {
                 current_root,
             })
         } else {
-            let (merkle_sibs, merkle_dirs) = self.tree.opening(leaf_index)?;
+            let (merkle_sibs, merkle_dirs) = self.delegation_tree.opening(leaf_index)?;
             Some(AnonPoolMerkleProof {
                 merkle_sibs,
                 merkle_dirs,
@@ -1645,7 +1813,7 @@ impl AnonPoolLedger {
         }
     }
 
-    /// Generate the `O(D)` `sol_blake3` Merkle inclusion proof `(merkle_sibs, merkle_dirs, root)`
+    /// Generate the `O(D)` binary `BLAKE3` Merkle inclusion proof `(merkle_sibs, merkle_dirs, root)`
     /// for `leaf_index` (preferring `checkpoint_root_covering(leaf_index)` once available).
     pub fn merkle_proof(&self, leaf_index: u32) -> Option<(Vec<[u8; 32]>, Vec<bool>, [u8; 32])> {
         let p = self.merkle_proof_detailed(leaf_index)?;
@@ -1653,13 +1821,13 @@ impl AnonPoolLedger {
     }
 
     /// Generate the 4-ary `TurboSHAKE256` `DRGPOOL4` inclusion proof for `leaf_index`, targeting
-    /// [`AnonPoolState::checkpoint_root_covering`] on `quad_state` once available and falling back
+    /// [`AnonPoolState::checkpoint_root_covering`] on `state` once available and falling back
     /// to [`AnonPoolState::current_root`].
     pub fn quad_merkle_proof_detailed(&self, leaf_index: u32) -> Option<AnonPoolQuadMerkleProof> {
-        let current_root = self.quad_state.current_root();
+        let current_root = self.state.current_root();
         if let (Some(ckpt_n), Some(ckpt_root)) = (
-            self.quad_state.checkpoint_deposit_count_covering(leaf_index),
-            self.quad_state.checkpoint_root_covering(leaf_index),
+            self.state.checkpoint_deposit_count_covering(leaf_index),
+            self.state.checkpoint_root_covering(leaf_index),
         ) {
             let (path, opened_root) = self.quad_tree.opening_at(leaf_index, ckpt_n)?;
             debug_assert_eq!(opened_root, ckpt_root);
@@ -1719,7 +1887,7 @@ impl AnonPoolLedger {
         self.in_flight_nullifiers.insert(claim.nullifier);
         Ok(PendingPoolOpen {
             bundle,
-            depth: usize::from(self.state.depth()),
+            depth: usize::from(self.delegation_tree.depth_u8()),
             pool_id,
             deployment: self.deployment(),
             prepared,
@@ -1752,7 +1920,11 @@ impl AnonPoolLedger {
             return Err(AnonPoolOpenError::InsufficientVaultFunds);
         }
         bundle
-            .verify_in(usize::from(self.state.depth()), &pool_id, &self.deployment())
+            .verify_in(
+                usize::from(self.delegation_tree.depth_u8()),
+                &pool_id,
+                &self.deployment(),
+            )
             .map_err(|e| AnonPoolOpenError::ZkProofRejected(format!("{e:?}")))?;
         Ok(self.prepared_open(&v, current_slot))
     }
@@ -1898,7 +2070,7 @@ impl AnonPoolLedger {
 
         // Fail-closed pool pinning checks BEFORE expensive proof verification.
         let pool_id = *self.state.pool_id();
-        let depth = self.state.depth();
+        let depth = self.delegation_tree.depth_u8();
         let denomination = self.state.denomination();
         let qsag_vault = *self.state.qsag_vault();
         if bundle.pool.pool_id != pool_id {
@@ -1916,7 +2088,7 @@ impl AnonPoolLedger {
         {
             return Err(AnonPoolOpenError::InvalidSpendTicketNonce);
         }
-        if !self.state.is_known_root(&bundle.pool.pool_root) {
+        if !self.delegation_tree.is_known_root(&bundle.pool.pool_root) {
             return Err(AnonPoolOpenError::UnknownRoot);
         }
         if self.spent_nullifiers.contains_key(&bundle.pool.nullifier) {
@@ -2005,25 +2177,10 @@ impl AnonPoolLedger {
             channel_pda,
             amount: denomination,
         };
-        self.state
-            .verify_open_claim(&claim, self.spent_nullifiers.contains_key(&claim.nullifier))
-            .map_err(|e| match e {
-                AnonPoolError::NullifierAlreadySpent => AnonPoolOpenError::NullifierAlreadySpent,
-                AnonPoolError::DepthMismatch => AnonPoolOpenError::DepthMismatch {
-                    expected: depth,
-                    got: usize::from(claim.depth),
-                },
-                AnonPoolError::UnknownRoot => AnonPoolOpenError::UnknownRoot,
-                AnonPoolError::PoolIdMismatch => AnonPoolOpenError::PoolIdMismatch,
-                AnonPoolError::InvalidSpendTicketNonce => {
-                    AnonPoolOpenError::InvalidSpendTicketNonce
-                }
-                AnonPoolError::DenominationMismatch => AnonPoolOpenError::DenominationMismatch {
-                    expected: denomination,
-                    got: claim.amount,
-                },
-                other => AnonPoolOpenError::Pool(other),
-            })?;
+        self.verify_delegation_open_claim(
+            &claim,
+            self.spent_nullifiers.contains_key(&claim.nullifier),
+        )?;
 
         let verified = VerifiedPoolBundle {
             claim,
@@ -2035,6 +2192,51 @@ impl AnonPoolLedger {
         Ok((bundle, verified))
     }
 
+    fn verify_delegation_open_claim(
+        &self,
+        claim: &PoolOpenClaim,
+        already_spent: bool,
+    ) -> Result<(), AnonPoolOpenError> {
+        if already_spent {
+            return Err(AnonPoolOpenError::NullifierAlreadySpent);
+        }
+        let pool_id = *self.state.pool_id();
+        if claim.pool_id != pool_id {
+            return Err(AnonPoolOpenError::PoolIdMismatch);
+        }
+        let depth = self.delegation_tree.depth_u8();
+        if claim.depth != depth {
+            return Err(AnonPoolOpenError::DepthMismatch {
+                expected: depth,
+                got: usize::from(claim.depth),
+            });
+        }
+        if !self.delegation_tree.is_known_root(&claim.pool_root) {
+            return Err(AnonPoolOpenError::UnknownRoot);
+        }
+        let expected_nonce = spend_ticket_nonce(&pool_id);
+        if claim.ticket_nonce != expected_nonce || claim.ticket_nonce == claim.channel_pda {
+            return Err(AnonPoolOpenError::InvalidSpendTicketNonce);
+        }
+        if claim.nullifier == [0u8; 32] {
+            return Err(AnonPoolOpenError::Pool(AnonPoolError::ZeroNullifier));
+        }
+        if claim.chan_nym == [0u8; 32] {
+            return Err(AnonPoolOpenError::Pool(AnonPoolError::ZeroChanNym));
+        }
+        if claim.channel_pda == [0u8; 32] {
+            return Err(AnonPoolOpenError::Pool(AnonPoolError::ZeroChannelPda));
+        }
+        let denomination = self.state.denomination();
+        if claim.amount != denomination {
+            return Err(AnonPoolOpenError::DenominationMismatch {
+                expected: denomination,
+                got: claim.amount,
+            });
+        }
+        Ok(())
+    }
+
     /// Atomically commit a [`PreparedAnonPoolOpen`] into the pool nullifier set & vault ledger.
     pub fn commit_open_tab(
         &mut self,
@@ -2043,12 +2245,7 @@ impl AnonPoolLedger {
         let already_spent = self
             .spent_nullifiers
             .contains_key(&prepared.claim.nullifier);
-        self.state
-            .verify_open_claim(&prepared.claim, already_spent)
-            .map_err(|e| match e {
-                AnonPoolError::NullifierAlreadySpent => AnonPoolOpenError::NullifierAlreadySpent,
-                other => AnonPoolOpenError::Pool(other),
-            })?;
+        self.verify_delegation_open_claim(&prepared.claim, already_spent)?;
         let liability = self
             .vault
             .liability_lamports()

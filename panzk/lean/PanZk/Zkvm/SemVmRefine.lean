@@ -197,6 +197,7 @@ def estep (es : ESt) : SOp → ESt
   | .hashAlloc c v0 v1 v2 v3 => allocOp (es.runs (es.v c)) [(es.v v0, es.v v1), (es.v v2, es.v v3)] es
   | .hash c ins => hashOp (es.runs (es.v c)) (ins.map es.v) es
   | .call c k a0 a1 cs _ => callOp (es.runs (es.v c)) (es.v k) (es.v a0) (es.v a1) (cs.map es.v) es
+  | .callRow0 c src a0 a1 cs => callOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es
   | .hashAl ins nout => hashAlOp (ins.map es.v) nout es
   | .look c src _ a0 a1 cs => lookOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es
   | .peek c src _ n => peekOp (es.runs (es.v c)) (BitVec.ofNat 64 src) n es
@@ -1020,9 +1021,9 @@ theorem sim_hash (w : Nat → BitVec 64) (c : WordLin) (ins : List WordLin) (st 
     · simp [hashOp, ESt.pushAll, ESt.ask, hrs]
 
 theorem sim_call (w : Nat → BitVec 64) (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : RSt)
-    (hinv : Inv cost st) (hen : w wEn = BitVec.allOnes 64) :
-    Mono st (opCall c k a0 a1 cs adj st) ∧ (RowsSat (opCall c k a0 a1 cs adj st).rows w →
-      StepSim w st (opCall c k a0 a1 cs adj st)
+    (hinv : Inv cost st) (hen : w wEn = BitVec.allOnes 64) (row0 : Option Nat := none) :
+    Mono st (opCall c k a0 a1 cs adj st row0) ∧ (RowsSat (opCall c k a0 a1 cs adj st row0).rows w →
+      StepSim w st (opCall c k a0 a1 cs adj st row0)
         (callOp (runsW w st c) (k.eval w) (a0.eval w) (a1.eval w) (cs.map fun l => l.eval w))) := by
   obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
   obtain ⟨i2, g2, v2⟩ := materialize_spec k _ i1
@@ -1081,11 +1082,11 @@ theorem sim_call (w : Nat → BitVec 64) (c k a0 a1 : WordLin) (cs : List WordLi
                         borrowRow (WordLin.word fw) (WordLin.word (S.next + 1)) (S.next + 3),
                         WordAndRow.eqLin (WordLin.shift (S.next + 3) (.srl 63)) WordLin.zero,
                         borrowRow WordLin.zero (WordLin.word (S.next + 2)) (S.next + 4)] ++ S.rows,
-               effects := [Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2, cw, adj⟩] ++ S.effects,
+               effects := [Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2, cw, adj, row0⟩] ++ S.effects,
                ok := S.ok.xorC (WordLin.shift (S.next + 4) (.sar 63)),
                status := S.status.xorC (WordLin.word (S.next + 2)),
                fuel := WordLin.word (S.next + 1) }).effects =
-      [Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2, cw, adj⟩] ++ st.effects := by
+      [Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2, cw, adj, row0⟩] ++ st.effects := by
     simp [pushVal, g.effects]
   refine ⟨_, he, fun es T hrel hrs => ?_⟩
   cases hb : runsW w st c with
@@ -1095,7 +1096,7 @@ theorem sim_call (w : Nat → BitVec 64) (c k a0 a1 : WordLin) (cs : List WordLi
     have hr1 := pinRow_sat p1 henL
     have hr2 := pinRow_sat0 p2 henL
     simp only [WordLin.eval_word] at hr1
-    have hq : portQR w (Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2, cw, adj⟩) = none := by
+    have hq : portQR w (Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2, cw, adj, row0⟩) = none := by
       simp [portQR, hen1, maskOf_false]
     simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
       List.filterMap_nil, List.map_nil] at hrs
@@ -1108,7 +1109,7 @@ theorem sim_call (w : Nat → BitVec 64) (c k a0 a1 : WordLin) (cs : List WordLi
   | true =>
     rw [hb] at hen1 henL
     have h0 := runs_status hb
-    have hq : portQR w (Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2, cw, adj⟩) =
+    have hq : portQR w (Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2, cw, adj, row0⟩) =
         some (.call (k.eval w) (a0.eval w) (a1.eval w) es.fuel (cs.map fun l => l.eval w),
           [w S.next, w (S.next + 1), w (S.next + 2)]) := by
       simp [portQR, hen1, maskOf_true, hkw, ha0, ha1, hfw, hrel.fuel, hcw]
@@ -1483,6 +1484,7 @@ theorem step_sim (w : Nat → BitVec 64) (st : RSt) (op : SOp) (hinv : Inv cost 
   | hashAlloc c v0 v1 v2 v3 => exact lift (sim_hashAlloc w _ _ _ _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
   | hash c ins => exact lift (sim_hash w _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, List.map_map, Function.comp_def, hrel.val]
   | call c k a0 a1 cs adj => exact lift (sim_call w _ _ _ _ _ adj st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val, List.map_map, Function.comp_def]
+  | callRow0 c src a0 a1 cs => exact lift (sim_call w _ _ _ _ _ false st hinv hen (some src)) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val, WordLin.eval_const, List.map_map, Function.comp_def]
   | hashAl ins nout => exact lift (sim_hashAl w _ nout st hinv) fun es hrel => by simp only [estep, List.map_map, Function.comp_def, hrel.val]
   | look c src pos a0 a1 cs => exact lift (sim_look w _ src pos _ _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val, List.map_map, Function.comp_def]
   | peek c src pos n => exact lift (sim_peek w _ src pos n st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel]
@@ -2448,14 +2450,20 @@ def AdjFact (tabs : List (SemSrc × List (Nat → BitVec 64))) : Prop :=
   ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ p ∈ (compile t.1).adjPorts, (t.2[i] p.en).getLsbD 0 = true →
     ∃ hj : i + 1 < t.2.length, p.vals.map t.2[i] = (compile t.1).record.map t.2[i + 1]
 
-/-- **What the static links certify**: in every table, an enabled static read of row `i` holds the
-record of row `pos.rowOf i` (`i + s`, or the fixed row `r`) of the table of its source region,
-which exists. -/
+/-- **What the static links certify**: in every table,
+1. every enabled static read of row `i` holds the record of row `pos.rowOf i` (`i + s`, or fixed
+   row `r`) of its source region's table, which exists; and
+2. every enabled row-0 anchored call (`CallPort.row0 = some target`, `adj = false`) holds the
+   record of physical row `0` of region `target`'s table, which exists. -/
 def StaticFact (tabs : List (SemSrc × List (Nat → BitVec 64))) : Prop :=
-  ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ lp, Effect.look lp ∈ (compile t.1).effects →
+  (∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ lp, Effect.look lp ∈ (compile t.1).effects →
     (t.2[i] lp.en).getLsbD 0 = true →
     ∃ t' ∈ tabs, t'.1.regionId = lp.src ∧ ∃ hj : lp.pos.rowOf i < t'.2.length,
-      lp.portVals.map t.2[i] = (compile t'.1).record.map t'.2[lp.pos.rowOf i]
+      lp.portVals.map t.2[i] = (compile t'.1).record.map t'.2[lp.pos.rowOf i]) ∧
+  (∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ cp target, Effect.call cp ∈ (compile t.1).effects →
+    cp.adj = false → cp.row0 = some target → (t.2[i] cp.en).getLsbD 0 = true →
+    ∃ t' ∈ tabs, t'.1.regionId = target ∧ ∃ hj : 0 < t'.2.length,
+      cp.vals.map t.2[i] = (compile t'.1).record.map t'.2[0])
 
 /-- **What the static links against public tables certify** (`dsig_slab::adjacent_link`, a
 `RecordSource::Public` source): an enabled table read in row `i` of its region's table holds the
@@ -2494,15 +2502,17 @@ theorem adjacent_gives_hExec (tabs : List (SemSrc × List (Nat → BitVec 64))) 
   obtain ⟨hj, hv⟩ := h t ht i hi p hp hen
   exact ⟨(t.1, t.2[i + 1]), mem_tableLanes.mpr ⟨t, ht, i + 1, hj, rfl⟩, hv⟩
 
-/-- **The static links give `hExec` on the static reads.** -/
+/-- **The static links give `hExec` on static reads and row-0 calls.** -/
 theorem static_gives_hExec (tabs : List (SemSrc × List (Nat → BitVec 64))) (h : StaticFact tabs) :
     ∀ l ∈ tableLanes tabs, ∀ p ∈ (compile l.1).staticPorts, (l.2 p.en).getLsbD 0 = true →
       ∃ m ∈ tableLanes tabs, p.vals.map l.2 = (compile m.1).record.map m.2 := by
   intro l hl p hp hen
   obtain ⟨t, ht, i, hi, rfl⟩ := mem_tableLanes.mp hl
-  obtain ⟨lp, hlp, rfl⟩ := mem_staticPorts.mp hp
-  obtain ⟨t', ht', _, hj, hv⟩ := h t ht i hi lp hlp hen
-  exact ⟨(t'.1, t'.2[lp.pos.rowOf i]), mem_tableLanes.mpr ⟨t', ht', _, hj, rfl⟩, hv⟩
+  rcases mem_staticPorts.mp hp with ⟨lp, hlp, rfl⟩ | ⟨cp, target, hcp, ha, hr, rfl⟩
+  · obtain ⟨t', ht', _, hj, hv⟩ := h.1 t ht i hi lp hlp hen
+    exact ⟨(t'.1, t'.2[lp.pos.rowOf i]), mem_tableLanes.mpr ⟨t', ht', _, hj, rfl⟩, hv⟩
+  · obtain ⟨t', ht', _, hj, hv⟩ := h.2 t ht i hi cp target hcp ha hr hen
+    exact ⟨(t'.1, t'.2[0]), mem_tableLanes.mpr ⟨t', ht', 0, hj, rfl⟩, hv⟩
 
 /-- **The table links give `book_sound`'s `hTable`**: an enabled read's key is the index of the
 row it holds, so its words are the row its key names. -/
@@ -2645,7 +2655,7 @@ theorem tooth_static_wrong_row (rsrc rdr : SemSrc) (ws vs : List (Nat → BitVec
       lp.portVals.map vs[i] ≠ (compile rsrc).record.map ws[lp.pos.rowOf i]) :
     ¬ StaticFact [(rsrc, ws), (rdr, vs)] := by
   intro h
-  obtain ⟨t', ht', hid, hj, hv⟩ := h (rdr, vs) (by simp) i hi lp hlp hen
+  obtain ⟨t', ht', hid, hj, hv⟩ := h.1 (rdr, vs) (by simp) i hi lp hlp hen
   simp only [List.mem_cons, List.not_mem_nil, or_false] at ht'
   rcases ht' with rfl | rfl
   · exact hne hj hv
@@ -2763,13 +2773,18 @@ theorem tooth_book_sound_ports_satisfiable :
       rcases ht with rfl | rfl
       · rw [hadj.1] at hp; exact absurd hp (by simp)
       · rw [hadj.2] at hp; exact absurd hp (by simp))
-    (by
-      intro t ht i hi lp hlp
-      have hm := mem_staticPorts.mpr ⟨lp, hlp, rfl⟩
+    ⟨fun t ht i hi lp hlp => by
+      have hm := mem_staticPorts.mpr (Or.inl ⟨lp, hlp, rfl⟩)
       simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
       rcases ht with rfl | rfl
       · rw [hsp.1] at hm; exact absurd hm (by simp)
-      · rw [hsp.2] at hm; exact absurd hm (by simp))
+      · rw [hsp.2] at hm; exact absurd hm (by simp),
+     fun t ht i hi cp target hcp ha hr => by
+      have hm := mem_staticPorts.mpr (Or.inr ⟨cp, target, hcp, ha, hr, rfl⟩)
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+      rcases ht with rfl | rfl
+      · rw [hsp.1] at hm; exact absurd hm (by simp)
+      · rw [hsp.2] at hm; exact absurd hm (by simp)⟩
     (by
       intro l hl
       rcases hmem l hl with rfl | rfl <;> decide +kernel)
@@ -2806,18 +2821,34 @@ def Effect.asLook : Effect → Option LookPort
   | .look lp => some lp
   | _ => none
 
+/-- The row-0 anchored call of an effect, if it is one. -/
+def Effect.asCallRow0 : Effect → Option (CallPort × Nat)
+  | .call cp => if !cp.adj then cp.row0.map (cp, ·) else none
+  | _ => none
+
 /-- `StaticFact`'s obligation for one read of row `i` holding the words `w`. -/
 def LookOk (tabs : List (SemSrc × List (Nat → BitVec 64))) (w : Nat → BitVec 64) (i : Nat) (lp : LookPort) : Prop :=
   (w lp.en).getLsbD 0 = true →
     ∃ t' ∈ tabs, t'.1.regionId = lp.src ∧ ∃ hj : lp.pos.rowOf i < t'.2.length,
       lp.portVals.map w = (compile t'.1).record.map t'.2[lp.pos.rowOf i]
 
-/-- `StaticFact` read by its reads, a form the kernel decides on a concrete table. -/
+/-- `StaticFact`'s obligation for one row-0 anchored call holding the words `w`. -/
+def CallRow0Ok (tabs : List (SemSrc × List (Nat → BitVec 64))) (w : Nat → BitVec 64)
+    (ct : CallPort × Nat) : Prop :=
+  (w ct.1.en).getLsbD 0 = true →
+    ∃ t' ∈ tabs, t'.1.regionId = ct.2 ∧ ∃ hj : 0 < t'.2.length,
+      ct.1.vals.map w = (compile t'.1).record.map t'.2[0]
+
+/-- `StaticFact` read by its reads and row-0 calls, a form the kernel decides on a concrete table. -/
 theorem staticFact_of_lookOk (tabs : List (SemSrc × List (Nat → BitVec 64)))
-    (h : ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length),
-      ∀ lp ∈ (compile t.1).effects.filterMap Effect.asLook, LookOk tabs t.2[i] i lp) :
+    (h : (∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length),
+      ∀ lp ∈ (compile t.1).effects.filterMap Effect.asLook, LookOk tabs t.2[i] i lp) ∧
+      (∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length),
+      ∀ ct ∈ (compile t.1).effects.filterMap Effect.asCallRow0, CallRow0Ok tabs t.2[i] ct)) :
     StaticFact tabs :=
-  fun t ht i hi lp hlp hen => h t ht i hi lp (List.mem_filterMap.mpr ⟨_, hlp, rfl⟩) hen
+  ⟨fun t ht i hi lp hlp hen => h.1 t ht i hi lp (List.mem_filterMap.mpr ⟨_, hlp, rfl⟩) hen,
+   fun t ht i hi cp target hcp ha hr hen =>
+     h.2 t ht i hi (cp, target) (List.mem_filterMap.mpr ⟨_, hcp, by simp [Effect.asCallRow0, ha, hr]⟩) hen⟩
 
 /-! ### One chain: where a read by position is a read by key
 
@@ -2854,17 +2885,42 @@ def peeked (b : SemBook) : List Nat :=
   b.srcs.flatMap fun s => ((compile s).effects.filterMap Effect.asLook).filterMap fun lp =>
     if lp.keyed then none else some lp.src
 
-/-- **A read by position names a chain**: every region the book reads by position has a single
-adjacent call. `sem_vm` refuses any other book when it loads it (`SemVmProgram::check_static_reads`):
-with `0` adjacent ports there is no host to run the single-chain check on, and with `≥ 2` ports
-characteristic-2 `1 + sum_p en_p` would diverge from `ChainAt`. -/
-def peeksChains (b : SemBook) : Bool :=
-  (peeked b).all fun r => b.srcs.any fun s => s.regionId == r && (compile s).adjPorts.length == 1
+/-- Regions performing cross-region unkeyed `StaticAt.shift` reads (their own physical row `u`
+determines target row `u + s`, so they must be single-port chains anchored at row `0`). -/
+def shiftReaders (b : SemBook) : List Nat :=
+  b.srcs.filterMap fun s =>
+    let hasCrossShift := ((compile s).effects.filterMap Effect.asLook).any fun lp =>
+      !lp.keyed && lp.src != s.regionId && match lp.pos with | .shift _ => true | .row _ => false
+    if hasCrossShift then some s.regionId else none
 
-/-- **The single-chain check on every table read by position**, as `sem_vm` runs it
-(`adjacent_co`: the adjacent host of a region some read by position names is a chain host). -/
+/-- Every region whose table must satisfy `ChainAt` (`AdjacentHost::chain`): every region read by
+position plus every cross-region unkeyed shift reader. -/
+def chainedRegions (b : SemBook) : List Nat :=
+  peeked b ++ shiftReaders b
+
+/-- Whether region `r` has its physical row `0` anchored by a `callRow0` call or keyed `.row 0`
+static read from some region of `b`. -/
+def hasRow0Anchor (b : SemBook) (r : Nat) : Bool :=
+  b.srcs.any fun s =>
+    ((compile s).effects.filterMap Effect.asCallRow0).any (fun ct => ct.2 == r) ||
+    ((compile s).effects.filterMap Effect.asLook).any (fun lp => lp.keyed && lp.src == r && lp.pos == .row 0)
+
+/-- **A read by position names a chain, and every cross-region shift reader is a chain**: mirrors
+`SemVmProgram::check_static_reads` (`adj_ports.len() == 1`, aligning char-2 `1 + sum_p en_p` with
+`ChainAt`). -/
+def peeksChains (b : SemBook) : Bool :=
+  (chainedRegions b).all fun r => b.srcs.any fun s => s.regionId == r && (compile s).adjPorts.length == 1
+
+/-- **Every cross-region shift reader has its physical row `0` origin anchored** (by `callRow0` or
+a keyed `.row 0` pin), blocking an uncalled single-chain prefix `D[0] -> ... -> D[k]` where the
+caller lands on `D[k]` via `ExecLookup`. -/
+def originAnchored (b : SemBook) : Bool :=
+  (shiftReaders b).all (hasRow0Anchor b)
+
+/-- **The single-chain check on every peeked source and cross-region shift reader**, as `sem_vm`
+runs it (`adjacent_co`: `read_by_position(k) || shifts_by_position_across_regions(k)`). -/
 def ChainFact (b : SemBook) (tabs : List (SemSrc × List (Nat → BitVec 64))) : Prop :=
-  ∀ t ∈ tabs, t.1.regionId ∈ peeked b → ChainAt t
+  ∀ t ∈ tabs, t.1.regionId ∈ chainedRegions b → ChainAt t
 
 /-- Row `j` of a table is reached from row `0` by `j` adjacent calls: row `i`, for every `i < j`,
 has an enabled adjacent port holding the record of row `i + 1`. -/
@@ -2905,13 +2961,15 @@ theorem chain_position_is_key (tabs : List (SemSrc × List (Nat → BitVec 64)))
       exact hen
 
 /-! The executor's run of `staticReadsBook` on `(n, s₀) = (2, 5)` with fuel `100`: the start lane,
-two rows of the state chain and two rows of the reader (the words `jit.eval_1_vec` gives each
-lane). Row `0` of the reader reads row `1` of the chain (a shift, enabled) and row `0` (a
-broadcast); row `1` reads row `0` (its shift is disabled); the start's keyed read on `(0, 2, 5)`
-holds row `0`, the chain's head. -/
+two rows of the state chain and two rows of the reader. Row `0` of the reader reads row `1` of the
+chain (a shift, enabled) and row `0` (a broadcast); row `1` reads row `0` (its shift is disabled);
+the start's two `SP.callRow0` calls anchor row `0` of region `1` (`(0, 2, 5)`) AND row `0` of
+region `2` (`(0, 2, 0)`). -/
 
 def wSr0 : Nat → BitVec 64 :=
-  wOf [BitVec.allOnes 64, 2#64, 5#64, 100#64, 0#64, 3#64, BitVec.allOnes 64, 1#64, 99#64, 5#64, 97#64, 0#64, 0#64, 0#64, BitVec.allOnes 64, 2#64, 10680138878943919125#64, 95#64, 0#64, 30#64, 0#64, BitVec.allOnes 64, 99#64, 5#64, 97#64, 0#64, 18446744073709551584#64, 0#64, 95#64, 10680138878943919125#64]
+  wOf [BitVec.allOnes 64, 2#64, 5#64, 100#64, 0#64, 3#64, BitVec.allOnes 64, 18446744073709551614#64,
+    0#64, 0#64, BitVec.allOnes 64, 1#64, 99#64, 5#64, 97#64, 0#64, 0#64, 0#64, BitVec.allOnes 64, 2#64,
+    10680138878943919125#64, 95#64, 0#64, 30#64, 0#64, 0#64, 95#64, 10680138878943919125#64]
 
 def wSt0 : Nat → BitVec 64 :=
   wOf [BitVec.allOnes 64, 0#64, 2#64, 99#64, 1#64, 0#64, BitVec.allOnes 64, 5#64, 1#64, 18446744073709551614#64, 11400714819323198485#64, BitVec.allOnes 64, 10680138878943919125#64, 98#64, 10680138878943919125#64, 97#64, 0#64, 1#64, 0#64, 0#64, 97#64, 5#64]
@@ -2940,38 +2998,66 @@ theorem staticReads_reads_enabled :
       ((wSd0 lp.en).getLsbD 0, (wSd1 lp.en).getLsbD 0)) = [(true, false), (true, true)] := by
   decide +kernel
 
-/-- The start's read is keyed: four oracles, found at row `0`. -/
-theorem staticReads_start_read_keyed :
-    ((compile staticReadsStart).effects.filterMap Effect.asLook).map
-      (fun lp => (lp.keyed, lp.oracles.length, lp.pos)) = [(true, 4, .row 0)] := by
+/-- Both start calls are row-0 anchored (`SP.callRow0`), pinning both producer row `0` (region 1)
+and reader row `0` (region 2) with zero unanchored `ExecLookup` calls. -/
+theorem staticReads_start_row0_calls :
+    (((compile staticReadsStart).effects.filterMap Effect.asCallRow0).map Prod.snd) = [1, 2] ∧
+    (compile staticReadsStart).lookupExecPorts = [] := by
   decide +kernel
 
-/-- **Tooth: a keyed read refuses another lane at its row.** With the chain's two rows exchanged,
-row `0` holds a valid lane on other inputs (`(1, 2, s₁)`), and `StaticFact`'s obligation for the
-start's keyed read fails: its port holds the start's own `(0, 2, 5)` where the record holds the
-lane's inputs. -/
+/-- **Tooth: row-0 calls refuse displaced lanes at row `0` of EITHER producer OR reader.**
+Swapping producer rows `[wSt1, wSt0]` OR swapping reader rows `[wSd1, wSd0]` fails `CallRow0Ok`
+(and therefore `StaticFact`), closing both producer-head and reader-origin displacement. -/
 theorem tooth_keyed_read_other_lane :
-    ¬ ∀ lp ∈ (compile staticReadsStart).effects.filterMap Effect.asLook,
-        LookOk [(staticReadsStart, [wSr0]), (staticReadsTbl, [wSt1, wSt0]), (staticReadsRd, [wSd0, wSd1])]
-          wSr0 0 lp := by
-  unfold LookOk; decide +kernel
+    (¬ ∀ ct ∈ (compile staticReadsStart).effects.filterMap Effect.asCallRow0,
+        CallRow0Ok [(staticReadsStart, [wSr0]), (staticReadsTbl, [wSt1, wSt0]), (staticReadsRd, [wSd0, wSd1])]
+          wSr0 ct) ∧
+    (¬ ∀ ct ∈ (compile staticReadsStart).effects.filterMap Effect.asCallRow0,
+        CallRow0Ok [(staticReadsStart, [wSr0]), (staticReadsTbl, [wSt0, wSt1]), (staticReadsRd, [wSd1, wSd0])]
+          wSr0 ct) := by
+  unfold CallRow0Ok; decide +kernel
 
-/-- The static-reads book reads one region by position, the state chain (twice, by the reader's
-shift and its broadcast), and that region has an adjacent call. -/
-theorem staticReads_peeked : peeked staticReadsBook = [1, 1] ∧ peeksChains staticReadsBook = true := by
+/-- `staticReadsBook` reads region 1 by position, has region 2 as a cross-region shift reader,
+both regions are single-port chains (`peeksChains = true`), and region 2's row-0 origin is anchored
+(`originAnchored = true`). -/
+theorem staticReads_peeked :
+    peeked staticReadsBook = [1, 1] ∧ shiftReaders staticReadsBook = [2] ∧
+    peeksChains staticReadsBook = true ∧ originAnchored staticReadsBook = true := by
   decide +kernel
 
-/-- **The run's tables meet the single-chain check**, and row `1` of the state chain is the
-adjacent callee of row `0`. -/
+/-- **Tooth: a cross-region shift book whose reader is called via unanchored `ExecLookup` instead
+of `SP.callRow0` is rejected by `originAnchored`.** Even though `peeksChains` holds (`ChainAt` on
+both producer and reader), `originAnchored` is `false` when start uses `SP.callC` on region `2`. -/
+def unanchoredStaticReadsStart : SemSrc := SP.region 0 "static_reads_unanchored_start" 1 do
+    let one ← SP.const 1#64
+    let rdId ← SP.const 2#64
+    let z ← SP.const 0#64
+    let n ← SP.arg0
+    let s0 ← SP.arg1
+    let _ ← SP.callRow0 one 1 z n [s0]
+    SP.callC one rdId z n [z]
+
+def unanchoredStaticReadsBook : SemBook :=
+  { name := "static_reads_unanchored", hashKind := .turboShake12, rootMode := .retWord,
+    srcs := [unanchoredStaticReadsStart, staticReadsTbl, staticReadsRd] }
+
+theorem tooth_unanchored_shift_reader_refused :
+    peeksChains unanchoredStaticReadsBook = true ∧ originAnchored unanchoredStaticReadsBook = false := by
+  decide +kernel
+
+/-- **The run's tables meet the single-chain check on BOTH producer and reader**, and row `1` of
+both chains is the adjacent callee of row `0`. -/
 theorem staticReads_one_chain :
-    ChainFact staticReadsBook staticReadsTabs ∧ ChainTo (staticReadsTbl, [wSt0, wSt1]) 1 := by
-  have hc : ChainAt (staticReadsTbl, [wSt0, wSt1]) := by unfold ChainAt; decide +kernel
-  refine ⟨fun t ht hp => ?_, ?_⟩
+    ChainFact staticReadsBook staticReadsTabs ∧ ChainTo (staticReadsTbl, [wSt0, wSt1]) 1 ∧
+      ChainTo (staticReadsRd, [wSd0, wSd1]) 1 := by
+  have hcT : ChainAt (staticReadsTbl, [wSt0, wSt1]) := by unfold ChainAt; decide +kernel
+  have hcD : ChainAt (staticReadsRd, [wSd0, wSd1]) := by unfold ChainAt; decide +kernel
+  refine ⟨fun t ht hp => ?_, ?_, ?_⟩
   · simp only [staticReadsTabs, List.mem_cons, List.not_mem_nil, or_false] at ht
     rcases ht with rfl | rfl | rfl
-    · exact absurd hp (by rw [staticReads_peeked.1]; decide +kernel)
-    · exact hc
-    · exact absurd hp (by rw [staticReads_peeked.1]; decide +kernel)
+    · exact absurd hp (by decide +kernel)
+    · exact hcT
+    · exact hcD
   · exact (chain_position_is_key [(staticReadsTbl, [wSt0, wSt1])] _ List.mem_cons_self (by decide +kernel)
       (by decide +kernel)
       (by
@@ -2979,7 +3065,15 @@ theorem staticReads_one_chain :
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
         rcases hw with rfl | rfl <;>
           (simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; decide +kernel))
-      (by unfold AdjFact; decide +kernel) hc 1 (by decide) (by decide +kernel)).1
+      (by unfold AdjFact; decide +kernel) hcT 1 (by decide) (by decide +kernel)).1
+  · exact (chain_position_is_key [(staticReadsRd, [wSd0, wSd1])] _ List.mem_cons_self (by decide +kernel)
+      (by decide +kernel)
+      (by
+        intro w hw
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+        rcases hw with rfl | rfl <;>
+          (simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; decide +kernel))
+      (by unfold AdjFact; decide +kernel) hcD 1 (by decide) (by decide +kernel)).1
 
 /-- The state chain's table with the run's chain laid out twice: the second forgery's shape. -/
 def twoChains : SemSrc × List (Nat → BitVec 64) := (staticReadsTbl, [wSt0, wSt1, wSt0, wSt1])
@@ -3040,7 +3134,8 @@ theorem tooth_static_reads_satisfiable :
       intro l hl
       rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> decide +kernel)
     (by unfold AdjFact staticReadsTabs; decide +kernel)
-    (staticFact_of_lookOk _ (by unfold LookOk staticReadsTabs; decide +kernel))
+    (staticFact_of_lookOk _ ⟨by unfold LookOk staticReadsTabs; decide +kernel,
+      by unfold CallRow0Ok staticReadsTabs; decide +kernel⟩)
     (by
       intro l hl
       rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> decide +kernel)
@@ -3180,7 +3275,7 @@ theorem tooth_table_read_satisfiable :
       intro l hl
       rcases hmem l hl with rfl; decide +kernel)
     (by unfold AdjFact; decide +kernel)
-    (staticFact_of_lookOk _ (by unfold LookOk; decide +kernel))
+    (staticFact_of_lookOk _ ⟨by unfold LookOk; decide +kernel, by unfold CallRow0Ok; decide +kernel⟩)
     (by
       intro l hl
       rcases hmem l hl with rfl; decide +kernel)
@@ -3504,7 +3599,9 @@ end PanZk.Zkvm.SemVmRefine
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.table_gives_hTable
 
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.staticFact_of_lookOk
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.staticReads_start_row0_calls
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_keyed_read_other_lane
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_unanchored_shift_reader_refused
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.chain_position_is_key
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.staticReads_one_chain
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_second_chain

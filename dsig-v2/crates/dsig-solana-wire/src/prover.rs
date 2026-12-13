@@ -1,11 +1,15 @@
-//! Host-side `SolanaKeccakSlab` v2 prover (`std` feature): builds single-instance (`B = 1`) and
-//! algebraically batched (`B = 2^{log_b}`, `1 <= B <= 8`) Lean `WPRG` + `ShoutRead` + `PublicIO`
-//! proofs over the Wiedemann binary tower `GF(2^16) ⊂ GF(2^64) ⊂ GF(2^192)` and Keccak-256
-//! (`sol_keccak256`-identical) with parallel `[HKKTW26]` PoW grinding and HVZK BaseFold openings.
+//! Host & Browser-WASM `SolanaKeccakSlab` v2 prover (`std` feature): builds single-instance
+//! (`B = 1`) and algebraically batched (`B = 2^{log_b}`, `1 <= B <= 8`) Lean `WPRG` + `ShoutRead`
+//! + `PublicIO` proofs over both:
+//! * [`SolanaSecurityTier::Everyday80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests,
+//!   `195` queries, `16` PoW bits), and
+//! * [`SolanaSecurityTier::Standard128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle
+//!   digests, `307` queries, `20` PoW bits; `>= 128.48` QROM bits at `t = 2^64`).
 //!
-//! Every blinding value (blind words, pads, mask coefficients, `omega`, Stage-0 salts) comes from a
-//! `ProverTape` keyed by the caller's 32 bytes of entropy ([`os_entropy`] in production), so a
-//! proof hides its witness only as well as that entropy is secret and fresh.
+//! Uses row-local 6-bit-round outer zerocheck, op-bucketed 6-bit-round inner sumcheck, fused
+//! step-0 BaseFold folding, and streaming `O(log N)`-RAM Stage-0 Merkle commitment/opening so
+//! even depth-12 `DRGPOOL5` (`11,982` words, `word_vars = 14`, `m = 16`) proves in `< 35 MiB`
+//! peak heap on both native hosts and `wasm32-unknown-unknown`.
 
 extern crate std;
 
@@ -15,26 +19,30 @@ use std::vec::Vec;
 use dsig_field::rng::XofRng;
 
 use crate::field::{
-    CosetDomain, Ext3, GF2_64, bit_reverse, eq_at_index, fill_eq_table, mle_u64_with_eq,
-    xor_transform_ext3,
+    CosetDomain, Ext3, Ext5, GF2_64, PreMulGf64, SlabExt, eq_at_index_f, fill_eq_table_f,
+    mle_u64_with_eq_f, xor_transform_f,
 };
-use crate::keccak::{Digest, HostKeccak256, host_keccak256};
+use crate::keccak::{
+    DIGEST32_BYTES, DIGEST48_BYTES, Digest, HostKeccak256, host_keccak256, keccak_f1600,
+};
 use crate::pcs::{
-    BaseFoldParams, MAX_QUERIES, STAGE0_SALT_BYTES, eval_phi, fold_pair, hash_inner_leaf_4,
-    hash_merkle_node, hash_stage0_leaf,
+    BaseFoldParams, MAX_QUERIES_S128, STAGE0_SALT_BYTES, STAGE0_SALT_BYTES_S128,
+    SolanaSecurityTier, eval_phi_f, hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node,
+    hash_merkle_node_s128, hash_stage0_leaf, hash_stage0_leaf_s128,
 };
 use crate::slab::*;
-use crate::transcript::KeccakTranscript;
-use crate::wire::MAX_BATCH_COUNT;
 use crate::slbc::{
     BlockRef, LRow, LSide, LowerSink, SLBC_MAGIC, SLIR_MAGIC, SLIR_VERSION, SlbcError, SlbcHeader,
     SlbcVk, ceil_log2, lower_and_rows, lower_tail, slir_layout,
 };
+use crate::transcript::{KeccakTranscript, KeccakTranscript48, SlabTranscript};
+use crate::wire::*;
 use crate::wprg::{LeanShiftOp, VkView, WprgView};
 
-/// 32 bytes of operating-system randomness (`/dev/urandom`, as `dsig_field::rng::XofRng::from_os`)
-/// for the `entropy` argument of [`prove_solana_slab`], [`prove_solana_slab_batch`] and
-/// [`prove_slbc_for_sbf`]. Fixed entropy is for reproducible test vectors only.
+/// 32 bytes of operating-system randomness (`/dev/urandom`) for the `entropy` argument of
+/// [`prove_solana_slab`], [`prove_solana_slab_with_tier`], [`prove_solana_slab_batch`], and
+/// [`prove_slbc_for_sbf`]. On `wasm32`, callers MUST supply 32 bytes from `crypto.getRandomValues`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn os_entropy() -> std::io::Result<[u8; 32]> {
     use std::io::Read;
     let mut e = [0u8; 32];
@@ -42,27 +50,35 @@ pub fn os_entropy() -> std::io::Result<[u8; 32]> {
     Ok(e)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn os_entropy() -> std::io::Result<[u8; 32]> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "wasm32 target has no /dev/urandom; supply 32 bytes from crypto.getRandomValues",
+    ))
+}
+
 const TAPE_DOMAIN: &[u8] = b"dsig-solana-wire/prover-tape/v1";
 
 /// The random tape of one proving attempt: TurboSHAKE256 ([`XofRng`]) keyed by
-/// `keccak256(TAPE_DOMAIN | entropy | vk_digest | statements_root | witness_digest | attempt)`.
-///
-/// Keying by the statement and the witness as well as the entropy hedges a repeated or constant
-/// `entropy`: proofs of distinct witnesses never share a tape, so the joint linear system that
-/// recovers witnesses from proofs sharing one (the HVZK audit's R-1) does not arise.
+/// `keccak256(TAPE_DOMAIN | entropy | tier | vk_digest | statements_root | witness_digest | attempt)`.
 pub(crate) struct ProverTape(XofRng);
 
 impl ProverTape {
     fn derive(
         entropy: &[u8; 32],
+        tier: u8,
         vk_digest: &Digest,
         statements_root: &Digest,
         witness_digest: &Digest,
         attempt: u64,
     ) -> Self {
-        let mut key_in = Vec::with_capacity(TAPE_DOMAIN.len() + 4 * 32 + 8);
+        let mut key_in = Vec::with_capacity(TAPE_DOMAIN.len() + 1 + 4 * 32 + 8);
         key_in.extend_from_slice(TAPE_DOMAIN);
         key_in.extend_from_slice(entropy);
+        if tier != crate::pcs::TIER_EVERYDAY80 {
+            key_in.push(tier);
+        }
         key_in.extend_from_slice(vk_digest);
         key_in.extend_from_slice(statements_root);
         key_in.extend_from_slice(witness_digest);
@@ -77,45 +93,235 @@ impl ProverTape {
         v
     }
 
+    fn next_seed32(&mut self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[8 * i..8 * i + 8].copy_from_slice(&self.next_u64().to_le_bytes());
+        }
+        out
+    }
+
     pub fn next_ext3(&mut self) -> Ext3 {
         Ext3([self.next_u64(), self.next_u64(), self.next_u64()])
     }
 
-    pub fn next_salt(&mut self) -> [u8; STAGE0_SALT_BYTES] {
-        let mut out = [0u8; STAGE0_SALT_BYTES];
-        out[0..8].copy_from_slice(&self.next_u64().to_le_bytes());
-        out[8..16].copy_from_slice(&self.next_u64().to_le_bytes());
-        out
+    pub fn next_ext5(&mut self) -> Ext5 {
+        Ext5([
+            self.next_u64(),
+            self.next_u64(),
+            self.next_u64(),
+            self.next_u64(),
+            self.next_u64(),
+        ])
     }
 }
 
-/// Complete Merkle tree storing all levels bottom-up for Octopus-deduplicated opening emission.
-struct MerkleTree {
-    levels: Vec<Vec<Digest>>,
+/// Fixed-size digest buffer holding either `32 B` (`Everyday80`) or `48 B` (`Standard128`).
+type DigBuf = [u8; DIGEST48_BYTES];
+
+trait ProverTier: Sync {
+    type F: SlabExt + Send + Sync;
+    type T: SlabTranscript<Self::F>;
+
+    const TIER: SolanaSecurityTier;
+    const DIGEST_BYTES: usize;
+    const SALT_BYTES: usize;
+
+    fn params(wv_total: usize) -> Option<BaseFoldParams>;
+    fn next_elem(tape: &mut ProverTape) -> Self::F;
+    fn push_elem(elem: Self::F, out: &mut Vec<u8>);
+    fn hash_stage0(m0: GF2_64, m1: GF2_64, w0: Self::F, w1: Self::F, salt: &[u8]) -> DigBuf;
+    fn hash_inner4(vals: &[Self::F; 4]) -> DigBuf;
+    fn hash_node(level: u8, parent_idx: u32, left: &DigBuf, right: &DigBuf) -> DigBuf;
+    #[cfg(test)]
+    fn record_inner_round(f: [Self::F; 2], c: [Self::F; 2], w: [Self::F; 2], m: [Self::F; 2], r: Self::F);
+    #[cfg(test)]
+    fn forge_mask_sum_override() -> Option<Self::F>;
 }
 
-impl MerkleTree {
-    fn build(leaves: Vec<Digest>) -> Self {
-        assert!(leaves.len().is_power_of_two());
+struct ProverE80;
+
+impl ProverTier for ProverE80 {
+    type F = Ext3;
+    type T = KeccakTranscript;
+
+    const TIER: SolanaSecurityTier = SolanaSecurityTier::Everyday80;
+    const DIGEST_BYTES: usize = DIGEST32_BYTES;
+    const SALT_BYTES: usize = STAGE0_SALT_BYTES;
+
+    #[inline]
+    fn params(wv_total: usize) -> Option<BaseFoldParams> {
+        BaseFoldParams::everyday80(wv_total)
+    }
+
+    #[inline]
+    fn next_elem(tape: &mut ProverTape) -> Ext3 {
+        tape.next_ext3()
+    }
+
+    #[inline]
+    fn push_elem(elem: Ext3, out: &mut Vec<u8>) {
+        out.extend_from_slice(&elem.to_bytes());
+    }
+
+    #[inline]
+    fn hash_stage0(m0: GF2_64, m1: GF2_64, w0: Ext3, w1: Ext3, salt: &[u8]) -> DigBuf {
+        let mut out = [0u8; DIGEST48_BYTES];
+        let s: &[u8; STAGE0_SALT_BYTES] = salt[..STAGE0_SALT_BYTES].try_into().unwrap();
+        out[..DIGEST32_BYTES].copy_from_slice(&hash_stage0_leaf(&HostKeccak256, m0, m1, w0, w1, s));
+        out
+    }
+
+    #[inline]
+    fn hash_inner4(vals: &[Ext3; 4]) -> DigBuf {
+        let mut out = [0u8; DIGEST48_BYTES];
+        out[..DIGEST32_BYTES].copy_from_slice(&hash_inner_leaf_4(&HostKeccak256, vals));
+        out
+    }
+
+    #[inline]
+    fn hash_node(level: u8, parent_idx: u32, left: &DigBuf, right: &DigBuf) -> DigBuf {
+        let mut out = [0u8; DIGEST48_BYTES];
+        let l: &Digest = left[..DIGEST32_BYTES].try_into().unwrap();
+        let r: &Digest = right[..DIGEST32_BYTES].try_into().unwrap();
+        out[..DIGEST32_BYTES].copy_from_slice(&hash_merkle_node(&HostKeccak256, level, parent_idx, l, r));
+        out
+    }
+
+    #[cfg(test)]
+    fn record_inner_round(f: [Ext3; 2], c: [Ext3; 2], w: [Ext3; 2], m: [Ext3; 2], r: Ext3) {
+        hvzk_tests::INNER_TRACE.with(|tr| {
+            tr.borrow_mut().push(hvzk_tests::RoundTrace { f, c, w, m, r });
+        });
+    }
+
+    #[cfg(test)]
+    fn forge_mask_sum_override() -> Option<Ext3> {
+        hvzk_tests::FORGE_MASK_SUM.with(|f| f.get())
+    }
+}
+
+struct ProverS128;
+
+impl ProverTier for ProverS128 {
+    type F = Ext5;
+    type T = KeccakTranscript48;
+
+    const TIER: SolanaSecurityTier = SolanaSecurityTier::Standard128;
+    const DIGEST_BYTES: usize = DIGEST48_BYTES;
+    const SALT_BYTES: usize = STAGE0_SALT_BYTES_S128;
+
+    #[inline]
+    fn params(wv_total: usize) -> Option<BaseFoldParams> {
+        BaseFoldParams::standard128(wv_total)
+    }
+
+    #[inline]
+    fn next_elem(tape: &mut ProverTape) -> Ext5 {
+        tape.next_ext5()
+    }
+
+    #[inline]
+    fn push_elem(elem: Ext5, out: &mut Vec<u8>) {
+        out.extend_from_slice(&elem.to_bytes());
+    }
+
+    #[inline]
+    fn hash_stage0(m0: GF2_64, m1: GF2_64, w0: Ext5, w1: Ext5, salt: &[u8]) -> DigBuf {
+        let s: &[u8; STAGE0_SALT_BYTES_S128] = salt[..STAGE0_SALT_BYTES_S128].try_into().unwrap();
+        hash_stage0_leaf_s128(&HostKeccak256, m0, m1, w0, w1, s)
+    }
+
+    #[inline]
+    fn hash_inner4(vals: &[Ext5; 4]) -> DigBuf {
+        hash_inner_leaf_4_s128(&HostKeccak256, vals)
+    }
+
+    #[inline]
+    fn hash_node(level: u8, parent_idx: u32, left: &DigBuf, right: &DigBuf) -> DigBuf {
+        hash_merkle_node_s128(&HostKeccak256, level, parent_idx, left, right)
+    }
+
+    #[cfg(test)]
+    fn record_inner_round(_f: [Ext5; 2], _c: [Ext5; 2], _w: [Ext5; 2], _m: [Ext5; 2], _r: Ext5) {}
+
+    #[cfg(test)]
+    fn forge_mask_sum_override() -> Option<Ext5> {
+        None
+    }
+}
+
+/// Complete Merkle tree for smaller inner BaseFold stages (`O(2^h * DIGEST_BYTES)` packed bytes).
+struct MerkleTree<P: ProverTier> {
+    levels: Vec<Vec<u8>>,
+    _marker: core::marker::PhantomData<P>,
+}
+
+impl<P: ProverTier> MerkleTree<P> {
+    fn build(leaves: Vec<u8>) -> Self {
+        let d = P::DIGEST_BYTES;
+        assert!(leaves.len() % d == 0);
+        let n_leaves = leaves.len() / d;
+        assert!(n_leaves.is_power_of_two());
         let mut levels = vec![leaves];
         let mut lvl_idx = 0u8;
-        while levels.last().unwrap().len() > 1 {
+        while levels.last().unwrap().len() > d {
             let prev = levels.last().unwrap();
-            let mut next = Vec::with_capacity(prev.len() / 2);
-            for (p, pair) in prev.chunks_exact(2).enumerate() {
-                next.push(hash_merkle_node(&HostKeccak256, lvl_idx, p as u32, &pair[0], &pair[1]));
+            let pairs = prev.len() / (2 * d);
+            let mut next = vec![0u8; pairs * d];
+            #[cfg(not(target_arch = "wasm32"))]
+            if pairs >= 2_048 {
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8);
+                let chunk_pairs = pairs.div_ceil(n_threads);
+                std::thread::scope(|s| {
+                    for (tid, out_chunk) in next.chunks_mut(chunk_pairs * d).enumerate() {
+                        let p_start = tid * chunk_pairs;
+                        let count = out_chunk.len() / d;
+                        s.spawn(move || {
+                            let mut lbuf = [0u8; DIGEST48_BYTES];
+                            let mut rbuf = [0u8; DIGEST48_BYTES];
+                            for k in 0..count {
+                                let p = p_start + k;
+                                let off = p * 2 * d;
+                                lbuf[..d].copy_from_slice(&prev[off..off + d]);
+                                rbuf[..d].copy_from_slice(&prev[off + d..off + 2 * d]);
+                                let h = P::hash_node(lvl_idx, p as u32, &lbuf, &rbuf);
+                                out_chunk[k * d..(k + 1) * d].copy_from_slice(&h[..d]);
+                            }
+                        });
+                    }
+                });
+                levels.push(next);
+                lvl_idx += 1;
+                continue;
+            }
+            let mut lbuf = [0u8; DIGEST48_BYTES];
+            let mut rbuf = [0u8; DIGEST48_BYTES];
+            for p in 0..pairs {
+                let off = p * 2 * d;
+                lbuf[..d].copy_from_slice(&prev[off..off + d]);
+                rbuf[..d].copy_from_slice(&prev[off + d..off + 2 * d]);
+                let h = P::hash_node(lvl_idx, p as u32, &lbuf, &rbuf);
+                next[p * d..(p + 1) * d].copy_from_slice(&h[..d]);
             }
             levels.push(next);
             lvl_idx += 1;
         }
-        Self { levels }
+        Self { levels, _marker: core::marker::PhantomData }
     }
 
-    fn root(&self) -> Digest {
-        self.levels.last().unwrap()[0]
+    fn root(&self) -> DigBuf {
+        let d = P::DIGEST_BYTES;
+        let mut out = [0u8; DIGEST48_BYTES];
+        out[..d].copy_from_slice(&self.levels.last().unwrap()[..d]);
+        out
     }
 
     fn emit_octopus_siblings(&self, sorted_unique_indices: &[usize], out: &mut Vec<u8>) {
+        let d = P::DIGEST_BYTES;
         let height = self.levels.len() - 1;
         let mut cur: Vec<usize> = sorted_unique_indices.to_vec();
         for lvl in 0..height {
@@ -130,7 +336,7 @@ impl MerkleTree {
                     i += 2;
                 } else {
                     let sib = idx ^ 1;
-                    out.extend_from_slice(&nodes[sib]);
+                    out.extend_from_slice(&nodes[sib * d..(sib + 1) * d]);
                     next.push(parent);
                     i += 1;
                 }
@@ -138,6 +344,402 @@ impl MerkleTree {
             cur = next;
         }
         debug_assert_eq!(cur, vec![0]);
+    }
+}
+
+#[inline]
+fn next_salt_from_xof(rng: &mut XofRng, out: &mut [u8]) {
+    for chunk in out.chunks_exact_mut(8) {
+        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+    }
+}
+
+/// Stage-0 subtree cache height (`2^4 = 16` leaves per subtree -> `<= 1.0 MiB` upper tree at
+/// `Everyday80` / `<= 1.5 MiB` at `Standard128` for `m = 16`, cutting Stage-0 opening hashing by
+/// `~55x–86x` while eliminating 2x redundant LCH coset encoding!).
+const STAGE0_SUBTREE_H: usize = 4;
+
+#[inline]
+fn subtree_salts_rng(salts_seed: [u8; 32], subtree_idx: usize) -> XofRng {
+    let mut seed = salts_seed;
+    let idx_bytes = (subtree_idx as u64).to_le_bytes();
+    for i in 0..8 {
+        seed[i] ^= idx_bytes[i];
+    }
+    XofRng::from_seed(seed)
+}
+
+/// Compact upper Stage-0 Merkle tree storing levels `subtree_h..=height` (`<= 1.5 MiB` at `d0 = 19`).
+struct Stage0UpperTree<P: ProverTier> {
+    subtree_h: usize,
+    levels: Vec<Vec<u8>>,
+    _marker: core::marker::PhantomData<P>,
+}
+
+impl<P: ProverTier> Stage0UpperTree<P> {
+    fn root(&self) -> DigBuf {
+        let d = P::DIGEST_BYTES;
+        let mut out = [0u8; DIGEST48_BYTES];
+        out[..d].copy_from_slice(&self.levels.last().unwrap()[..d]);
+        out
+    }
+}
+
+/// Hash all `16`-leaf subtrees inside one `2^m` coset block `u` into `sub_roots_u`.
+#[allow(clippy::too_many_arguments)]
+fn hash_stage0_block_subtrees<P: ProverTier>(
+    blk_m: &[GF2_64],
+    blk_w: &[P::F],
+    u: usize,
+    leaves_per_block: usize,
+    subtree_h: usize,
+    salts_seed: [u8; 32],
+    sub_roots_u: &mut [u8],
+) {
+    let d = P::DIGEST_BYTES;
+    let subtree_leaves = 1usize << subtree_h;
+    let st_base = (u * leaves_per_block) >> subtree_h;
+    let st_count = leaves_per_block >> subtree_h;
+    let mut salt = [0u8; STAGE0_SALT_BYTES_S128];
+    let mut buf = [[0u8; DIGEST48_BYTES]; 16];
+    for st_local in 0..st_count {
+        let st = st_base + st_local;
+        let mut s_rng = subtree_salts_rng(salts_seed, st);
+        for local in 0..subtree_leaves {
+            let ql = (st_local << subtree_h) + local;
+            next_salt_from_xof(&mut s_rng, &mut salt[..P::SALT_BYTES]);
+            buf[local] = P::hash_stage0(
+                blk_m[2 * ql],
+                blk_m[2 * ql + 1],
+                blk_w[2 * ql],
+                blk_w[2 * ql + 1],
+                &salt[..P::SALT_BYTES],
+            );
+        }
+        let mut len = subtree_leaves;
+        for lvl in 0..subtree_h {
+            let pairs = len >> 1;
+            let parent_base = st << (subtree_h - 1 - lvl);
+            for k in 0..pairs {
+                buf[k] = P::hash_node(lvl as u8, (parent_base + k) as u32, &buf[2 * k], &buf[2 * k + 1]);
+            }
+            len = pairs;
+        }
+        sub_roots_u[st_local * d..(st_local + 1) * d].copy_from_slice(&buf[0][..d]);
+    }
+}
+
+/// Encode the Stage-0 disjoint-coset codewords and cache `code_m` (`<= 4 MiB`), optional `code_w`
+/// (`<= 12 MiB` when `keep_code_w`), and the compact upper Merkle tree starting at level
+/// `STAGE0_SUBTREE_H` (`<= 1.5 MiB`).
+///
+/// When `keep_code_w == false` (`Standard128` at `m = 16`, where `code_w` would be `20 MiB`),
+/// streams `2.5 MiB` `blk_w` slices instead of allocating `code_w` so total peak heap stays
+/// strictly `< 35 MiB` (well below the `45 MiB` browser WASM budget!).
+fn build_stage0_cache<P: ProverTier>(
+    p_m_coeffs: &[GF2_64],
+    omega_coeffs: &[P::F],
+    d0: usize,
+    dom: &CosetDomain,
+    n_leaves0: usize,
+    salts_seed: [u8; 32],
+    keep_code_w: bool,
+) -> (Vec<GF2_64>, Option<Vec<P::F>>, Stage0UpperTree<P>) {
+    let block_m = p_m_coeffs.len();
+    let m = block_m.trailing_zeros() as usize;
+    let n_blocks = 1usize << (d0 - m);
+    let leaves_per_block = block_m >> 1;
+    let height = n_leaves0.trailing_zeros() as usize;
+    let subtree_h = STAGE0_SUBTREE_H.min(height);
+    let subtree_leaves = 1usize << subtree_h;
+    debug_assert!(leaves_per_block >= subtree_leaves && subtree_leaves <= 16);
+    let n_subtrees = n_leaves0 >> subtree_h;
+    let st_count = leaves_per_block >> subtree_h;
+    let d = P::DIGEST_BYTES;
+
+    let mut code_m = vec![GF2_64::ZERO; 1usize << d0];
+    let mut sub_roots = vec![0u8; n_subtrees * d];
+
+    let code_w_opt = if keep_code_w {
+        let mut code_w = vec![P::F::ZERO; 1usize << d0];
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::thread::scope(|s| {
+                for (u, ((cm_u, cw_u), sr_u)) in code_m
+                    .chunks_mut(block_m)
+                    .zip(code_w.chunks_mut(block_m))
+                    .zip(sub_roots.chunks_mut(st_count * d))
+                    .enumerate()
+                {
+                    s.spawn(move || {
+                        encode_coset_block_gf64(p_m_coeffs, u, dom, cm_u);
+                        encode_coset_block_ext(omega_coeffs, u, dom, cw_u);
+                        hash_stage0_block_subtrees::<P>(
+                            cm_u,
+                            cw_u,
+                            u,
+                            leaves_per_block,
+                            subtree_h,
+                            salts_seed,
+                            sr_u,
+                        );
+                    });
+                }
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            for u in 0..n_blocks {
+                let off = u * block_m;
+                let sr_off = u * st_count * d;
+                encode_coset_block_gf64(p_m_coeffs, u, dom, &mut code_m[off..off + block_m]);
+                encode_coset_block_ext(omega_coeffs, u, dom, &mut code_w[off..off + block_m]);
+                hash_stage0_block_subtrees::<P>(
+                    &code_m[off..off + block_m],
+                    &code_w[off..off + block_m],
+                    u,
+                    leaves_per_block,
+                    subtree_h,
+                    salts_seed,
+                    &mut sub_roots[sr_off..sr_off + st_count * d],
+                );
+            }
+        }
+        Some(code_w)
+    } else {
+        // Stream `blk_w` (`2.5 MiB` per worker, capped at 4 workers -> `<= 10 MiB` transient) so
+        // `S128 m=16` never materializes the `20 MiB` `code_w` buffer!
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let workers = n_blocks.min(4);
+            let blocks_per_worker = n_blocks.div_ceil(workers);
+            std::thread::scope(|s| {
+                for (wid, (cm_grp, sr_grp)) in code_m
+                    .chunks_mut(blocks_per_worker * block_m)
+                    .zip(sub_roots.chunks_mut(blocks_per_worker * st_count * d))
+                    .enumerate()
+                {
+                    let u_start = wid * blocks_per_worker;
+                    s.spawn(move || {
+                        let mut blk_w = vec![P::F::ZERO; block_m];
+                        for (local_u, (cm_u, sr_u)) in cm_grp
+                            .chunks_mut(block_m)
+                            .zip(sr_grp.chunks_mut(st_count * d))
+                            .enumerate()
+                        {
+                            let u = u_start + local_u;
+                            encode_coset_block_gf64(p_m_coeffs, u, dom, cm_u);
+                            encode_coset_block_ext(omega_coeffs, u, dom, &mut blk_w);
+                            hash_stage0_block_subtrees::<P>(
+                                cm_u,
+                                &blk_w,
+                                u,
+                                leaves_per_block,
+                                subtree_h,
+                                salts_seed,
+                                sr_u,
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut blk_w = vec![P::F::ZERO; block_m];
+            for u in 0..n_blocks {
+                let off = u * block_m;
+                let sr_off = u * st_count * d;
+                encode_coset_block_gf64(p_m_coeffs, u, dom, &mut code_m[off..off + block_m]);
+                encode_coset_block_ext(omega_coeffs, u, dom, &mut blk_w);
+                hash_stage0_block_subtrees::<P>(
+                    &code_m[off..off + block_m],
+                    &blk_w,
+                    u,
+                    leaves_per_block,
+                    subtree_h,
+                    salts_seed,
+                    &mut sub_roots[sr_off..sr_off + st_count * d],
+                );
+            }
+        }
+        None
+    };
+
+    let mut levels = Vec::with_capacity(height - subtree_h + 1);
+    levels.push(sub_roots);
+    let mut lvl = subtree_h;
+    let mut lbuf = [0u8; DIGEST48_BYTES];
+    let mut rbuf = [0u8; DIGEST48_BYTES];
+    while levels.last().unwrap().len() > d {
+        let prev = levels.last().unwrap();
+        let pairs = prev.len() / (2 * d);
+        let mut next = vec![0u8; pairs * d];
+        #[cfg(not(target_arch = "wasm32"))]
+        if pairs >= 2_048 {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8);
+            let chunk_pairs = pairs.div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for (tid, out_chunk) in next.chunks_mut(chunk_pairs * d).enumerate() {
+                    let p_start = tid * chunk_pairs;
+                    let count = out_chunk.len() / d;
+                    s.spawn(move || {
+                        let mut lb = [0u8; DIGEST48_BYTES];
+                        let mut rb = [0u8; DIGEST48_BYTES];
+                        for k in 0..count {
+                            let p = p_start + k;
+                            let off = p * 2 * d;
+                            lb[..d].copy_from_slice(&prev[off..off + d]);
+                            rb[..d].copy_from_slice(&prev[off + d..off + 2 * d]);
+                            let h = P::hash_node(lvl as u8, p as u32, &lb, &rb);
+                            out_chunk[k * d..(k + 1) * d].copy_from_slice(&h[..d]);
+                        }
+                    });
+                }
+            });
+            levels.push(next);
+            lvl += 1;
+            continue;
+        }
+        for p in 0..pairs {
+            let off = p * 2 * d;
+            lbuf[..d].copy_from_slice(&prev[off..off + d]);
+            rbuf[..d].copy_from_slice(&prev[off + d..off + 2 * d]);
+            let h = P::hash_node(lvl as u8, p as u32, &lbuf, &rbuf);
+            next[p * d..(p + 1) * d].copy_from_slice(&h[..d]);
+        }
+        levels.push(next);
+        lvl += 1;
+    }
+
+    (code_m, code_w_opt, Stage0UpperTree { subtree_h, levels, _marker: core::marker::PhantomData })
+}
+
+/// Emit opened Stage-0 leaf fibers and exact Octopus-deduplicated Merkle siblings using the cached
+/// `(code_m, code_w)` codewords and [`Stage0UpperTree`], re-hashing ONLY the `<= q` touched
+/// `16`-leaf subtrees instead of all `262,144` leaves (`~55x–86x` fewer opening hashes!).
+#[allow(clippy::too_many_arguments)]
+fn emit_stage0_openings_and_octopus_cached<P: ProverTier>(
+    code_m: &[GF2_64],
+    code_w: Option<&[P::F]>,
+    omega_coeffs: Option<&[P::F]>,
+    dom: &CosetDomain,
+    n_leaves0: usize,
+    salts_seed: [u8; 32],
+    upper: &Stage0UpperTree<P>,
+    active: &[usize],
+    proof: &mut Vec<u8>,
+) {
+    let height = n_leaves0.trailing_zeros() as usize;
+    let subtree_h = upper.subtree_h;
+    let subtree_leaves = 1usize << subtree_h;
+    let d = P::DIGEST_BYTES;
+
+    let mut needed: Vec<Vec<usize>> = Vec::with_capacity(height);
+    let mut cur_active = active.to_vec();
+    for _ in 0..height {
+        let mut lvl_need = Vec::new();
+        let mut next = Vec::with_capacity(cur_active.len());
+        let mut i = 0usize;
+        while i < cur_active.len() {
+            let idx = cur_active[i];
+            let parent = idx >> 1;
+            if (idx & 1) == 0 && i + 1 < cur_active.len() && cur_active[i + 1] == idx + 1 {
+                next.push(parent);
+                i += 2;
+            } else {
+                lvl_need.push(idx ^ 1);
+                next.push(parent);
+                i += 1;
+            }
+        }
+        needed.push(lvl_need);
+        cur_active = next;
+    }
+    debug_assert_eq!(cur_active, vec![0]);
+
+    let mut need_pos_lo = vec![0usize; subtree_h];
+    let mut saved_lo: Vec<Vec<DigBuf>> =
+        (0..subtree_h).map(|l| Vec::with_capacity(needed[l].len())).collect();
+
+    // When `code_w` was folded in-place to cap `S128 m=16` peak heap `< 45 MiB`, lazily re-encode
+    // only the touched `2^m` blocks of `omega_coeffs` into a single `2.5 MiB` scratch buffer.
+    let block_m = omega_coeffs.map_or(0, |c| c.len());
+    let leaves_per_block = block_m >> 1;
+    let mut blk_w = if code_w.is_none() { vec![P::F::ZERO; block_m] } else { Vec::new() };
+    let mut cached_u: Option<usize> = None;
+
+    let mut salt = [0u8; STAGE0_SALT_BYTES_S128];
+    let mut buf = [[0u8; DIGEST48_BYTES]; 16];
+    let mut a_pos = 0usize;
+
+    while a_pos < active.len() {
+        let st = active[a_pos] >> subtree_h;
+        if code_w.is_none() {
+            let u = (st << subtree_h) / leaves_per_block;
+            if cached_u != Some(u) {
+                encode_coset_block_ext(omega_coeffs.unwrap(), u, dom, &mut blk_w);
+                cached_u = Some(u);
+            }
+        }
+        let mut s_rng = subtree_salts_rng(salts_seed, st);
+        for local in 0..subtree_leaves {
+            let q = (st << subtree_h) + local;
+            next_salt_from_xof(&mut s_rng, &mut salt[..P::SALT_BYTES]);
+            let m0 = code_m[2 * q];
+            let m1 = code_m[2 * q + 1];
+            let (w0, w1) = match code_w {
+                Some(cw) => (cw[2 * q], cw[2 * q + 1]),
+                None => {
+                    let ql = q % leaves_per_block;
+                    (blk_w[2 * ql], blk_w[2 * ql + 1])
+                }
+            };
+            if a_pos < active.len() && active[a_pos] == q {
+                proof.extend_from_slice(&m0.to_bytes());
+                proof.extend_from_slice(&m1.to_bytes());
+                P::push_elem(w0, proof);
+                P::push_elem(w1, proof);
+                proof.extend_from_slice(&salt[..P::SALT_BYTES]);
+                a_pos += 1;
+            }
+            buf[local] = P::hash_stage0(m0, m1, w0, w1, &salt[..P::SALT_BYTES]);
+        }
+        for lvl in 0..subtree_h {
+            let len = subtree_leaves >> lvl;
+            let base_idx = st << (subtree_h - lvl);
+            while need_pos_lo[lvl] < needed[lvl].len()
+                && needed[lvl][need_pos_lo[lvl]] < base_idx + len
+            {
+                let sib = needed[lvl][need_pos_lo[lvl]];
+                debug_assert!(sib >= base_idx);
+                saved_lo[lvl].push(buf[sib - base_idx]);
+                need_pos_lo[lvl] += 1;
+            }
+            let pairs = len >> 1;
+            let parent_base = base_idx >> 1;
+            for k in 0..pairs {
+                buf[k] = P::hash_node(lvl as u8, (parent_base + k) as u32, &buf[2 * k], &buf[2 * k + 1]);
+            }
+        }
+        debug_assert_eq!(&buf[0][..d], &upper.levels[0][st * d..(st + 1) * d]);
+    }
+    debug_assert_eq!(a_pos, active.len());
+
+    for lvl in 0..subtree_h {
+        debug_assert_eq!(saved_lo[lvl].len(), needed[lvl].len());
+        for sib in &saved_lo[lvl] {
+            proof.extend_from_slice(&sib[..d]);
+        }
+    }
+    for lvl in subtree_h..height {
+        let nodes = &upper.levels[lvl - subtree_h];
+        for &sib in &needed[lvl] {
+            proof.extend_from_slice(&nodes[sib * d..(sib + 1) * d]);
+        }
     }
 }
 
@@ -160,64 +762,81 @@ fn mobius_gf64(a: &mut [GF2_64]) {
     }
 }
 
-/// Evaluate `2^m` LCH novel-basis `GF(2^64)` coefficients on disjoint coset `dom` at step 0.
-fn coset_fft_gf64(coeffs: &[GF2_64], d: usize, dom: &CosetDomain) -> Vec<GF2_64> {
-    let m = coeffs.len().trailing_zeros() as usize;
-    let n = 1usize << d;
-    let mut cur: Vec<GF2_64> = (0..n).map(|k| coeffs[bit_reverse(k >> (d - m), m)]).collect();
-    let mut next = vec![GF2_64::ZERO; n];
+/// Evaluate one independent `2^m` block `u` (`code[u*2^m .. (u+1)*2^m]`) of the disjoint-coset LCH
+/// codeword in-place inside `out[..2^m]` from Möbius-transformed `GF(2^64)` coefficients `coeffs`.
+fn encode_coset_block_gf64(coeffs: &[GF2_64], u: usize, dom: &CosetDomain, out: &mut [GF2_64]) {
+    let block_m = coeffs.len();
+    let m = block_m.trailing_zeros() as usize;
+    out.copy_from_slice(coeffs);
     for s in (0..m).rev() {
-        let half_bits = d - s - 1;
-        let half = 1usize << half_bits;
-        let half_mask = half - 1;
-        let block = half << 1;
-        for p in 0..(n / 2) {
-            let group = p >> half_bits;
-            let j = p & half_mask;
-            let base = group * block;
-            let tw = dom.twiddle(s, p);
-            let o = cur[base + half + j];
-            let lo = cur[base + j] ^ (o * tw);
-            next[2 * p] = lo;
-            next[2 * p + 1] = lo ^ o;
+        let half = 1usize << s;
+        let n_local = 1usize << (m - s - 1);
+        let j_base = u << (m - s - 1);
+        for local_j in 0..n_local {
+            let tw = dom.twiddle(s, j_base | local_j);
+            let base = local_j << (s + 1);
+            if half >= 4 {
+                let pre = PreMulGf64::new(tw);
+                for g in 0..half {
+                    let o = out[base + half + g];
+                    let lo = out[base + g] ^ pre.mul(o);
+                    out[base + g] = lo;
+                    out[base + half + g] = lo ^ o;
+                }
+            } else {
+                for g in 0..half {
+                    let o = out[base + half + g];
+                    let lo = out[base + g] ^ (o * tw);
+                    out[base + g] = lo;
+                    out[base + half + g] = lo ^ o;
+                }
+            }
         }
-        core::mem::swap(&mut cur, &mut next);
     }
-    cur
 }
 
-/// Evaluate `2^m` LCH novel-basis `Ext3` coefficients on disjoint coset `dom` at step 0.
-fn coset_fft_ext3(coeffs: &[Ext3], d: usize, dom: &CosetDomain) -> Vec<Ext3> {
-    let m = coeffs.len().trailing_zeros() as usize;
-    let n = 1usize << d;
-    let mut cur: Vec<Ext3> = (0..n).map(|k| coeffs[bit_reverse(k >> (d - m), m)]).collect();
-    let mut next = vec![Ext3::ZERO; n];
+/// Evaluate one independent `2^m` block `u` (`code[u*2^m .. (u+1)*2^m]`) of the disjoint-coset LCH
+/// codeword in-place inside `out[..2^m]` from `xor_transform_f` [`SlabExt`] coefficients `coeffs`.
+fn encode_coset_block_ext<F: SlabExt>(coeffs: &[F], u: usize, dom: &CosetDomain, out: &mut [F]) {
+    let block_m = coeffs.len();
+    let m = block_m.trailing_zeros() as usize;
+    out.copy_from_slice(coeffs);
     for s in (0..m).rev() {
-        let half_bits = d - s - 1;
-        let half = 1usize << half_bits;
-        let half_mask = half - 1;
-        let block = half << 1;
-        for p in 0..(n / 2) {
-            let group = p >> half_bits;
-            let j = p & half_mask;
-            let base = group * block;
-            let tw = dom.twiddle(s, p);
-            let o = cur[base + half + j];
-            let lo = cur[base + j] ^ o.mul_gf64(tw);
-            next[2 * p] = lo;
-            next[2 * p + 1] = lo ^ o;
+        let half = 1usize << s;
+        let n_local = 1usize << (m - s - 1);
+        let j_base = u << (m - s - 1);
+        for local_j in 0..n_local {
+            let tw = dom.twiddle(s, j_base | local_j);
+            let base = local_j << (s + 1);
+            if half >= 4 {
+                let pre = PreMulGf64::new(tw);
+                for g in 0..half {
+                    let o = out[base + half + g];
+                    let lo = out[base + g] ^ o.mul_pre_gf64(&pre);
+                    out[base + g] = lo;
+                    out[base + half + g] = lo ^ o;
+                }
+            } else {
+                for g in 0..half {
+                    let o = out[base + half + g];
+                    let lo = out[base + g] ^ o.mul_gf64(tw);
+                    out[base + g] = lo;
+                    out[base + half + g] = lo ^ o;
+                }
+            }
         }
-        core::mem::swap(&mut cur, &mut next);
     }
-    cur
 }
 
-fn fold_ext3_vec(v: &[Ext3], r: Ext3) -> Vec<Ext3> {
-    v.chunks_exact(2).map(|p| p[0] ^ (r * (p[0] ^ p[1]))).collect()
+fn fold_ext_vec<F: SlabExt>(v: &[F], r: F) -> Vec<F> {
+    let pre = r.pre_mul();
+    v.chunks_exact(2)
+        .map(|p| p[0] ^ F::pre_mul_apply(&pre, p[0] ^ p[1]))
+        .collect()
 }
 
-fn quad_round_msg(a: &[Ext3], b: &[Ext3]) -> [Ext3; 2] {
-    let (mut c0, mut c2) = (Ext3::ZERO, Ext3::ZERO);
+fn quad_round_msg<F: SlabExt>(a: &[F], b: &[F]) -> [F; 2] {
+    let (mut c0, mut c2) = (F::ZERO, F::ZERO);
     for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
         c0 ^= p[0] * q[0];
         c2 ^= (p[0] ^ p[1]) * (q[0] ^ q[1]);
@@ -225,38 +844,69 @@ fn quad_round_msg(a: &[Ext3], b: &[Ext3]) -> [Ext3; 2] {
     [c0, c2]
 }
 
-/// Parallel multi-threaded `[HKKTW26]` Keccak-256 PoW grinder on host.
-fn grind_pow_host(t: &KeccakTranscript, pow_bits: u32) -> u64 {
+/// Pre-packed single-block Keccak-256 PoW template (`state_bytes` in `{32, 48}`, `domain` in
+/// `{b"POW1", b"POW2"}`). Avoids per-nonce byte copying and zero-filling in the hot PoW loop.
+#[inline]
+fn pow_template(state: &[u8], domain: &[u8; 4]) -> ([u64; 25], usize, u64) {
+    debug_assert!(state.len() == 32 || state.len() == 48);
+    let k = state.len() / 8;
+    let mut base = [0u64; 25];
+    for i in 0..k {
+        base[i] = u64::from_le_bytes(state[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    let dom_u32 = u32::from_le_bytes(*domain) as u64;
+    base[k] = dom_u32;
+    base[k + 1] = 0x01u64 << 32;
+    base[16] = 0x80u64 << 56;
+    (base, k, dom_u32)
+}
+
+#[inline(always)]
+fn pow_template_ok(base: &[u64; 25], k: usize, dom_u32: u64, nonce: u64, pow_bits: u32) -> bool {
+    let mut st = *base;
+    st[k] = dom_u32 | (nonce << 32);
+    st[k + 1] = (nonce >> 32) | (0x01u64 << 32);
+    keccak_f1600(&mut st);
+    st[0].trailing_zeros() >= pow_bits
+}
+
+/// Deterministic minimal-nonce `[HKKTW26]` Keccak-256 PoW grinder.
+///
+/// For `pow_bits <= 18` (`<= 2^18` hashes, `< 0.5 ms` native), runs directly on the caller thread
+/// without OS thread-spawn overhead. For heavier `pow_bits > 18` (`Standard128`), searches across
+/// worker threads and returns the strictly minimal winning nonce so proofs are 100% deterministic
+/// given `(witness, entropy)`.
+#[cfg(not(target_arch = "wasm32"))]
+fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
     if pow_bits == 0 {
         return 0;
     }
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let (base, k, dom_u32) = pow_template(state, domain);
+    if pow_bits <= 18 {
+        let mut nonce = 0u64;
+        loop {
+            if pow_template_ok(&base, k, dom_u32, nonce, pow_bits) {
+                return nonce;
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
     let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(24);
-    let found = AtomicBool::new(false);
-    let winner = AtomicU64::new(0);
-    let state = t.state;
+    let best = AtomicU64::new(u64::MAX);
     std::thread::scope(|s| {
         for tid in 0..n_threads {
-            let found_ref = &found;
-            let winner_ref = &winner;
+            let best_ref = &best;
             s.spawn(move || {
-                let mut frame = [0u8; 44];
-                frame[..32].copy_from_slice(&state);
-                frame[32..36].copy_from_slice(b"POW1");
                 let mut nonce = tid as u64;
                 let stride = n_threads as u64;
                 let mut iter = 0u32;
                 loop {
-                    if (iter & 0x3FFF) == 0 && found_ref.load(Ordering::Relaxed) {
+                    if (iter & 0x1FFF) == 0 && nonce >= best_ref.load(Ordering::Relaxed) {
                         return;
                     }
-                    frame[36..44].copy_from_slice(&nonce.to_le_bytes());
-                    let d = host_keccak256(&frame);
-                    let lo = u64::from_le_bytes(d[0..8].try_into().unwrap());
-                    if lo.trailing_zeros() >= pow_bits {
-                        if !found_ref.swap(true, Ordering::SeqCst) {
-                            winner_ref.store(nonce, Ordering::SeqCst);
-                        }
+                    if pow_template_ok(&base, k, dom_u32, nonce, pow_bits) {
+                        best_ref.fetch_min(nonce, Ordering::SeqCst);
                         return;
                     }
                     nonce = nonce.wrapping_add(stride);
@@ -265,26 +915,44 @@ fn grind_pow_host(t: &KeccakTranscript, pow_bits: u32) -> u64 {
             });
         }
     });
-    winner.load(Ordering::SeqCst)
+    best.load(Ordering::SeqCst)
 }
 
-/// Check `GF(2)`-span of `{eq(rho_w, w)}_{w < 2^wv}` equals `Ext3` (`192` bits) for exact HVZK.
-fn eq_spans_gf192(rho_w: &[Ext3]) -> bool {
-    let n = 1usize << rho_w.len();
-    let mut eq = vec![Ext3::ZERO; n];
-    fill_eq_table(rho_w, &mut eq);
-    let mut basis: Vec<([u64; 3], usize)> = Vec::with_capacity(192);
+#[cfg(target_arch = "wasm32")]
+fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
+    if pow_bits == 0 {
+        return 0;
+    }
+    let (base, k, dom_u32) = pow_template(state, domain);
+    let mut nonce = 0u64;
+    loop {
+        if pow_template_ok(&base, k, dom_u32, nonce, pow_bits) {
+            return nonce;
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+}
+
+/// Check `GF(2)`-span of `{eq(vars, x)}_{x < 2^k}` equals `F` (`192` bits for `Ext3`, `320` for `Ext5`).
+fn eq_spans_ext<F: SlabExt>(vars: &[F]) -> bool {
+    let n = 1usize << vars.len();
+    let mut eq = vec![F::ZERO; n];
+    fill_eq_table_f(vars, &mut eq);
+    let mut basis: Vec<([u64; 5], usize)> = Vec::with_capacity(F::BITS);
     for e in eq {
-        let mut x = e.0;
+        let mut x = [0u64; 5];
+        for l in 0..F::LIMBS {
+            x[l] = e.limb(l);
+        }
         for &(b, p) in &basis {
             if ((x[p / 64] >> (p % 64)) & 1) == 1 {
-                x[0] ^= b[0];
-                x[1] ^= b[1];
-                x[2] ^= b[2];
+                for l in 0..F::LIMBS {
+                    x[l] ^= b[l];
+                }
             }
         }
         let mut piv = None;
-        for limb in 0..3 {
+        for limb in 0..F::LIMBS {
             if x[limb] != 0 {
                 piv = Some(limb * 64 + x[limb].trailing_zeros() as usize);
                 break;
@@ -292,7 +960,7 @@ fn eq_spans_gf192(rho_w: &[Ext3]) -> bool {
         }
         if let Some(p) = piv {
             basis.push((x, p));
-            if basis.len() == 192 {
+            if basis.len() == F::BITS {
                 return true;
             }
         }
@@ -300,12 +968,9 @@ fn eq_spans_gf192(rho_w: &[Ext3]) -> bool {
     false
 }
 
-/// Whether the blind weights `{eq(r_rows_lo, i) eq(r_j, j)}` of an outer final span `GF(2^192)`
-/// over `GF(2)`, i.e. whether the final is uniformly masked. Impossible below two blind row
-/// variables (`64 << 1 < 192` weights), which `wprg::MIN_ROW_VARS` rules out.
-fn outer_finals_masked(r_j: &[Ext3], r_rows_lo: &[Ext3]) -> bool {
-    let vars: Vec<Ext3> = r_j.iter().chain(r_rows_lo).copied().collect();
-    eq_spans_gf192(&vars)
+fn outer_finals_masked<F: SlabExt>(r_j: &[F], r_rows_lo: &[F]) -> bool {
+    let vars: Vec<F> = r_j.iter().chain(r_rows_lo).copied().collect();
+    eq_spans_ext(&vars)
 }
 
 /// Encode public I/O word constraints `[(word_idx, value)]` into canonical bytes and return `(bytes, digest)`.
@@ -344,7 +1009,8 @@ pub fn encode_vk_payload(
     shout_pairs: &[(u16, u16)],
     shout_table: &[u64],
 ) -> (Vec<u8>, Digest) {
-    let mut out = Vec::with_capacity(4 + wprg_bytes.len() + 4 + 4 * shout_pairs.len() + 8 * shout_table.len());
+    let mut out =
+        Vec::with_capacity(4 + wprg_bytes.len() + 4 + 4 * shout_pairs.len() + 8 * shout_table.len());
     out.extend_from_slice(&(wprg_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(wprg_bytes);
     if shout_pairs.is_empty() {
@@ -369,13 +1035,7 @@ pub fn encode_vk_payload(
     (out, digest)
 }
 
-/// Execute a `PanZk.Zkvm.WordCompile.compileWordRegion` circuit on its input words, producing the
-/// full word trace.
-///
-/// Compiled rows are causal: row `r` defines word `input_words + r`, which occurs unshifted in
-/// `C` and otherwise only left-shifted, so each bit is fixed from bit `0` upward by the residual
-/// `(A & B) ^ C` of the row. Returns `None` if the circuit does not have this shape or a row is
-/// left unsatisfied.
+/// Execute a `PanZk.Zkvm.WordCompile.compileWordRegion` circuit on its input words.
 pub fn solve_lean_wprg_trace(wprg: &WprgView<'_>, inputs: &[u64]) -> Option<Vec<u64>> {
     if inputs.len() != wprg.input_words || wprg.num_words != wprg.input_words + wprg.num_and_rows {
         return None;
@@ -399,61 +1059,53 @@ pub fn solve_lean_wprg_trace(wprg: &WprgView<'_>, inputs: &[u64]) -> Option<Vec<
     Some(w)
 }
 
-/// The HVZK mask polynomial of the inner sumcheck (see `slab.rs`):
-/// `g(x) = a_0 prod_l x_l + sum_i (d_i + c_i x_i^2) prod_{l != i} x_l`.
-pub(crate) struct InnerMask {
-    a0: Ext3,
-    d: Vec<Ext3>,
-    c: Vec<Ext3>,
+/// The HVZK mask polynomial of the inner sumcheck over [`SlabExt`].
+pub(crate) struct InnerMask<F: SlabExt> {
+    a0: F,
+    d: Vec<F>,
+    c: Vec<F>,
 }
 
-impl InnerMask {
-    /// `coeffs` in slot order: `a_0`, `d_0..d_n`, `c_0..c_n`.
-    pub(crate) fn new(coeffs: &[Ext3], n: usize) -> Self {
+impl<F: SlabExt> InnerMask<F> {
+    pub(crate) fn new(coeffs: &[F], n: usize) -> Self {
         assert_eq!(coeffs.len(), zk_mask_coeff_count(n));
         Self { a0: coeffs[0], d: coeffs[1..1 + n].to_vec(), c: coeffs[1 + n..].to_vec() }
     }
 
-    /// `sum_{x in {0,1}^n} g(x) = a_0 + sum_i c_i` (the `d_i` cancel in characteristic 2).
-    pub(crate) fn hypercube_sum(&self) -> Ext3 {
+    pub(crate) fn hypercube_sum(&self) -> F {
         self.c.iter().fold(self.a0, |acc, &c| acc ^ c)
     }
 }
 
-/// Run the inner sumcheck on `W M + lambda g`. `round(c0, c2)` publishes one round message and
-/// returns its challenge. Returns `(rho, M(rho), g(rho))`.
-pub(crate) fn masked_inner_sumcheck(
-    mut w_tbl: Vec<Ext3>,
-    mut m_tbl: Vec<Ext3>,
-    mask: &InnerMask,
-    lambda: Ext3,
-    mut round: impl FnMut(Ext3, Ext3) -> Ext3,
-) -> (Vec<Ext3>, Ext3, Ext3) {
+/// Run the inner sumcheck on `W M + lambda g` (used directly in tests and as reference).
+#[cfg(test)]
+pub(crate) fn masked_inner_sumcheck<F: SlabExt>(
+    mut w_tbl: Vec<F>,
+    mut m_tbl: Vec<F>,
+    mask: &InnerMask<F>,
+    lambda: F,
+    mut round: impl FnMut(F, F) -> F,
+) -> (Vec<F>, F, F) {
     let n = mask.d.len();
     assert_eq!(w_tbl.len(), 1usize << n);
     let mut rho = Vec::with_capacity(n);
-    // `p = prod_{l<k} rho_l`; `acc = sum_{i<k} u_i(rho_i) prod_{l<k, l != i} rho_l`.
-    let (mut p, mut acc) = (Ext3::ONE, Ext3::ZERO);
+    let (mut p, mut acc) = (F::ONE, F::ZERO);
     for k in 0..n {
         let [f0, f2] = quad_round_msg(&w_tbl, &m_tbl);
         let c0 = f0 ^ (lambda * p * mask.d[k]);
         let c2 = f2 ^ (lambda * p * mask.c[k]);
         let r = round(c0, c2);
-        #[cfg(test)]
-        hvzk_tests::INNER_TRACE.with(|tr| {
-            let (w, m) = ([w_tbl[0], w_tbl[1]], [m_tbl[0], m_tbl[1]]);
-            tr.borrow_mut().push(hvzk_tests::RoundTrace { f: [f0, f2], c: [c0, c2], w, m, r })
-        });
         rho.push(r);
         acc = (r * acc) ^ (p * (mask.d[k] ^ (mask.c[k] * r * r)));
         p *= r;
-        w_tbl = fold_ext3_vec(&w_tbl, r);
-        m_tbl = fold_ext3_vec(&m_tbl, r);
+        w_tbl = fold_ext_vec(&w_tbl, r);
+        m_tbl = fold_ext_vec(&m_tbl, r);
     }
     (rho, m_tbl[0], (mask.a0 * p) ^ acc)
 }
 
 /// Output of the host prover: canonical v2 binary proof + digests for Solana instructions.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvedSlab {
     pub proof_bytes: Vec<u8>,
     pub vk_digest: Digest,
@@ -462,22 +1114,777 @@ pub struct ProvedSlab {
     pub security_tier: u8,
 }
 
-/// Prove a single (`B = 1`) Lean `WPRG` + optional `ShoutRead` + `PublicIO` statement under `Everyday80`,
-/// blinded from `entropy` (see `ProverTape`; [`os_entropy`] for production).
+impl ProvedSlab {
+    /// Security tier enum of this proof.
+    pub fn tier(&self) -> Option<SolanaSecurityTier> {
+        SolanaSecurityTier::from_tag(self.security_tier)
+    }
+}
+
+/// Verify a [`ProvedSlab`] locally using the exact `#![no_std]` cranked verifier (`verify_crank_step`)
+/// that executes on Solana `SBPFv3`.
+pub fn verify_solana_slab_host(vk_payload: &[u8], proved: &ProvedSlab) -> Result<(), u32> {
+    let vk = VkView::parse(vk_payload).ok_or(ERR_INVALID_VK)?;
+    let tier = proved.security_tier;
+    let payload_off = stage_payload_off_for_tier(tier).ok_or(ERR_PROOF_FORMAT)?;
+    let tail_len = vk.wprg.scratch_tail_bytes_for_tier(tier);
+    let p = &proved.proof_bytes;
+    let mut stage = vec![0u8; payload_off + p.len() + tail_len];
+    stage[0..8].copy_from_slice(STAGE_MAGIC);
+    stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&proved.vk_digest);
+    stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&proved.statements_root);
+    stage[STAGE_TIER] = tier;
+    stage[STAGE_PHASE] = PHASE_FROZEN;
+    stage[STAGE_PROOF_LEN..STAGE_WRITTEN].copy_from_slice(&(p.len() as u32).to_le_bytes());
+    stage[STAGE_BATCH_COUNT..STAGE_RESERVED].copy_from_slice(&proved.batch_count.to_le_bytes());
+    stage[STAGE_TAIL_LEN..STAGE_MERKLE_LVL].copy_from_slice(&(tail_len as u32).to_le_bytes());
+    stage[payload_off..payload_off + p.len()].copy_from_slice(p);
+    let mut cranks = 0usize;
+    loop {
+        if verify_crank_step(&HostKeccak256, &vk, &mut stage, 0)? {
+            return Ok(());
+        }
+        cranks += 1;
+        if cranks > 25_000 {
+            return Err(ERR_PROOF_FORMAT);
+        }
+    }
+}
+
+/// Verify a [`ProvedSlab`] locally while enforcing a minimum [`SolanaSecurityTier`].
+/// Refuses any `Everyday80 -> Standard128` downgrade with [`ERR_TIER_DOWNGRADE`] before cranking.
+pub fn verify_solana_slab_host_min_tier(
+    vk_payload: &[u8],
+    proved: &ProvedSlab,
+    min_tier: SolanaSecurityTier,
+) -> Result<SolanaSecurityTier, u32> {
+    let actual = SolanaSecurityTier::from_tag(proved.security_tier).ok_or(ERR_PROOF_FORMAT)?;
+    if !actual.satisfies(min_tier) {
+        return Err(ERR_TIER_DOWNGRADE);
+    }
+    verify_solana_slab_host(vk_payload, proved)?;
+    Ok(actual)
+}
+
+/// Prove a single (`B = 1`) Lean `WPRG` + optional `ShoutRead` + `PublicIO` statement under `Everyday80`.
 pub fn prove_solana_slab(
     vk_payload: &[u8],
     witness: &[u64],
     pub_words: &[(u16, u64)],
     entropy: &[u8; 32],
 ) -> ProvedSlab {
-    prove_solana_slab_batch(vk_payload, &[witness], &[pub_words], entropy)
+    prove_solana_slab_batch_with_tier(
+        vk_payload,
+        &[witness],
+        &[pub_words],
+        SolanaSecurityTier::Everyday80,
+        entropy,
+    )
 }
 
-/// Prove `B = 2^{log_b}` (`1 <= B <= 8`) independent statements of the same frozen `WprgVk` inside
-/// ONE unified `SolanaKeccakSlab` v2 proof sharing ONE outer zerocheck, ONE `ShoutRead` GKR + table
-/// check, ONE Ring-Switch, and ONE 190-query Disjoint-Coset `ZkBaseFold` opening, blinded from
-/// `entropy` (see `ProverTape`; [`os_entropy`] for production).
+/// Prove a single (`B = 1`) statement under an explicit [`SolanaSecurityTier`] (`Everyday80` or `Standard128`).
+pub fn prove_solana_slab_with_tier(
+    vk_payload: &[u8],
+    witness: &[u64],
+    pub_words: &[(u16, u64)],
+    tier: SolanaSecurityTier,
+    entropy: &[u8; 32],
+) -> ProvedSlab {
+    prove_solana_slab_batch_with_tier(vk_payload, &[witness], &[pub_words], tier, entropy)
+}
+
+/// Prove `B = 2^{log_b}` (`1 <= B <= 8`) independent statements under `Everyday80`.
 pub fn prove_solana_slab_batch(
+    vk_payload: &[u8],
+    witnesses: &[&[u64]],
+    pub_words_batch: &[&[(u16, u64)]],
+    entropy: &[u8; 32],
+) -> ProvedSlab {
+    prove_solana_slab_batch_with_tier(
+        vk_payload,
+        witnesses,
+        pub_words_batch,
+        SolanaSecurityTier::Everyday80,
+        entropy,
+    )
+}
+
+/// Prove `B = 2^{log_b}` (`1 <= B <= 8`) independent statements under an explicit
+/// [`SolanaSecurityTier`] (`Everyday80` or `Standard128`).
+pub fn prove_solana_slab_batch_with_tier(
+    vk_payload: &[u8],
+    witnesses: &[&[u64]],
+    pub_words_batch: &[&[(u16, u64)]],
+    tier: SolanaSecurityTier,
+    entropy: &[u8; 32],
+) -> ProvedSlab {
+    match tier {
+        SolanaSecurityTier::Everyday80 => {
+            prove_solana_slab_batch_tier::<ProverE80>(vk_payload, witnesses, pub_words_batch, entropy)
+        }
+        SolanaSecurityTier::Standard128 => {
+            prove_solana_slab_batch_tier::<ProverS128>(vk_payload, witnesses, pub_words_batch, entropy)
+        }
+    }
+}
+
+/// Compute `shift_bilinear(op, eq_r_j, eq_rho_j)` over [`SlabExt`].
+fn shift_bilinear_f<F: SlabExt>(op: LeanShiftOp, eq_r_j: &[F; 64], eq_rho_j: &[F; 64]) -> F {
+    let mut acc = F::ZERO;
+    for dst in 0..64 {
+        if let Some(src) = op.src_bit(dst) {
+            acc ^= eq_r_j[dst] * eq_rho_j[src];
+        }
+    }
+    acc
+}
+
+/// Row-local 6-bit-round outer zerocheck (`s = 0..6`) followed by the remaining `rv_total + 1`
+/// rounds over the compact `2^{rv_total + 1}` folded table (`53x` less RAM than the `2^{6+rv+1}` table!).
+#[allow(clippy::too_many_arguments)]
+fn run_outer_zerocheck<P: ProverTier>(
+    t: &mut P::T,
+    proof: &mut Vec<u8>,
+    rows: &[HostRow],
+    data_words: &[u64],
+    blind_words: &[u64],
+    batch_count: usize,
+    wv_s: usize,
+    rv_s: usize,
+    rv_total: usize,
+    mv: usize,
+    quad_stride: usize,
+) -> (Vec<P::F>, [P::F; 3]) {
+    let h = HostKeccak256;
+    let single_words = 1usize << wv_s;
+    let mut tau_j = [P::F::ZERO; 6];
+    let mut tau_i = vec![P::F::ZERO; rv_s];
+    let mut tau_b = vec![P::F::ZERO; batch_count.trailing_zeros() as usize];
+    t.fill_chal(&h, &mut tau_j);
+    t.fill_chal(&h, &mut tau_i);
+    t.fill_chal(&h, &mut tau_b);
+
+    let mut eq_tau_j = [P::F::ZERO; 64];
+    fill_eq_table_f(&tau_j, &mut eq_tau_j);
+    let mut eq_tau_i = vec![P::F::ZERO; 1usize << rv_s];
+    fill_eq_table_f(&tau_i, &mut eq_tau_i);
+    let mut eq_tau_b = vec![P::F::ZERO; batch_count];
+    fill_eq_table_f(&tau_b, &mut eq_tau_b);
+
+    let active_rows = batch_count << rv_s;
+    let mut row_u64 = vec![[0u64; 3]; active_rows];
+    let mut e_row = vec![P::F::ZERO; active_rows];
+    for inst in 0..batch_count {
+        let inst_words = &data_words[inst * single_words..(inst + 1) * single_words];
+        let etb = eq_tau_b[inst];
+        for (i, row) in rows.iter().enumerate() {
+            let idx = (inst << rv_s) | i;
+            row_u64[idx] = eval_host_row(row, inst_words);
+            e_row[idx] = etb * eq_tau_i[i];
+        }
+    }
+
+    let outer_vars = 6 + rv_total + 1;
+    let mut r_outer = Vec::with_capacity(outer_vars);
+    let mut eq_j: Vec<P::F> = eq_tau_j.to_vec();
+
+    // Round s = 0 (j_0): exact `(da & db)` identity since `(va & vb) ^ vc == 0` on every row.
+    {
+        let mut acc = [P::F::ZERO; 32];
+        for idx in 0..active_rows {
+            let [va, vb, _] = row_u64[idx];
+            if (va | vb) == 0 {
+                continue;
+            }
+            let da = (va ^ (va >> 1)) & 0x5555_5555_5555_5555;
+            let db = (vb ^ (vb >> 1)) & 0x5555_5555_5555_5555;
+            let mut m = da & db;
+            if m == 0 {
+                continue;
+            }
+            let ei = e_row[idx];
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                acc[b >> 1] ^= ei;
+                m &= m - 1;
+            }
+        }
+        let g0 = P::F::ZERO;
+        let (mut g2, mut g3) = (P::F::ZERO, P::F::ZERO);
+        for k in 0..32 {
+            let (e0, e1) = (eq_j[2 * k], eq_j[2 * k + 1]);
+            let de = e0 ^ e1;
+            let ex = e0 ^ de.mul_x0();
+            g2 ^= ex * acc[k];
+            g3 ^= (ex ^ de) * acc[k];
+        }
+        P::push_elem(g0, proof);
+        P::push_elem(g2, proof);
+        P::push_elem(g3, proof);
+        t.absorb_elems(&h, TAG_OUTER_RD, &[g0, g2, g3]);
+        let r0 = t.challenge(&h);
+        r_outer.push(r0);
+        eq_j = fold_ext_vec(&eq_j, r0);
+    }
+
+    // Round s = 1 (j_1): 256-entry nibble histogram (`0` field muls per row!).
+    {
+        let r0 = r_outer[0];
+        let tbl2 = [P::F::ZERO, P::F::ONE ^ r0, r0, P::F::ONE];
+        let mut lut0 = [P::F::ZERO; 256];
+        let mut lut2 = [P::F::ZERO; 256];
+        let mut lut3 = [P::F::ZERO; 256];
+        for an in 0..16usize {
+            let a0 = tbl2[an & 3];
+            let a1 = tbl2[an >> 2];
+            let da = a0 ^ a1;
+            let ax = a0 ^ da.mul_x0();
+            let ax1 = ax ^ da;
+            for bn in 0..16usize {
+                let cn = an & bn;
+                let b0 = tbl2[bn & 3];
+                let b1 = tbl2[bn >> 2];
+                let c0 = tbl2[cn & 3];
+                let c1 = tbl2[cn >> 2];
+                let (db, dc) = (b0 ^ b1, c0 ^ c1);
+                let (bx, cx) = (b0 ^ db.mul_x0(), c0 ^ dc.mul_x0());
+                let (bx1, cx1) = (bx ^ db, cx ^ dc);
+                let key = (an << 4) | bn;
+                lut0[key] = (a0 * b0) ^ c0;
+                lut2[key] = (ax * bx) ^ cx;
+                lut3[key] = (ax1 * bx1) ^ cx1;
+            }
+        }
+        let mut hist = vec![P::F::ZERO; 16 * 256];
+        for idx in 0..active_rows {
+            let [va, vb, _] = row_u64[idx];
+            if (va | vb) == 0 {
+                continue;
+            }
+            let ei = e_row[idx];
+            for k in 0..16 {
+                let an = ((va >> (4 * k)) & 0xF) as usize;
+                let bn = ((vb >> (4 * k)) & 0xF) as usize;
+                let key = (an << 4) | bn;
+                if key != 0 {
+                    hist[k * 256 + key] ^= ei;
+                }
+            }
+        }
+        let (mut g0, mut g2, mut g3) = (P::F::ZERO, P::F::ZERO, P::F::ZERO);
+        for k in 0..16 {
+            let (mut s0, mut s2, mut s3) = (P::F::ZERO, P::F::ZERO, P::F::ZERO);
+            let base = k * 256;
+            for key in 1..256 {
+                let w = hist[base + key];
+                if !w.is_zero() {
+                    s0 ^= w * lut0[key];
+                    s2 ^= w * lut2[key];
+                    s3 ^= w * lut3[key];
+                }
+            }
+            let (e0, e1) = (eq_j[2 * k], eq_j[2 * k + 1]);
+            let de = e0 ^ e1;
+            let ex = e0 ^ de.mul_x0();
+            g0 ^= e0 * s0;
+            g2 ^= ex * s2;
+            g3 ^= (ex ^ de) * s3;
+        }
+        P::push_elem(g0, proof);
+        P::push_elem(g2, proof);
+        P::push_elem(g3, proof);
+        t.absorb_elems(&h, TAG_OUTER_RD, &[g0, g2, g3]);
+        let r1 = t.challenge(&h);
+        r_outer.push(r1);
+        eq_j = fold_ext_vec(&eq_j, r1);
+    }
+
+    // Rounds s = 2, 3, 4, 5 (half_j = 8, 4, 2, 1): byte-LUT chunk evaluation, 0 heap for a/b/c.
+    for s in 2..6usize {
+        let half_j = 1usize << (5 - s);
+        let width = 1usize << s;
+        let eq_prev_len = width;
+        let mut eq_prev = vec![P::F::ZERO; eq_prev_len];
+        fill_eq_table_f(&r_outer[..s], &mut eq_prev);
+
+        // Build 16-entry nibble LUT (s=2) or 256-entry byte LUTs (s=3..5).
+        let n_bytes = (width + 7) / 8;
+        let mut byte_luts: Vec<[P::F; 256]> = vec![[P::F::ZERO; 256]; n_bytes];
+        if s == 2 {
+            for nib in 0..16usize {
+                let mut acc = P::F::ZERO;
+                for bit in 0..4 {
+                    if ((nib >> bit) & 1) == 1 {
+                        acc ^= eq_prev[bit];
+                    }
+                }
+                byte_luts[0][nib] = acc;
+            }
+        } else {
+            for b_idx in 0..n_bytes {
+                let base_bit = b_idx * 8;
+                for byte in 0..256usize {
+                    let mut acc = P::F::ZERO;
+                    for bit in 0..8 {
+                        if ((byte >> bit) & 1) == 1 {
+                            acc ^= eq_prev[base_bit + bit];
+                        }
+                    }
+                    byte_luts[b_idx][byte] = acc;
+                }
+            }
+        }
+
+        let eval_chunk = |word: u64, chunk_idx: usize| -> P::F {
+            let shifted = word >> (chunk_idx * width);
+            if s == 2 {
+                byte_luts[0][(shifted & 0xF) as usize]
+            } else {
+                let mut acc = P::F::ZERO;
+                for b_idx in 0..n_bytes {
+                    acc ^= byte_luts[b_idx][((shifted >> (8 * b_idx)) & 0xFF) as usize];
+                }
+                acc
+            }
+        };
+
+        let mut e0v = [P::F::ZERO; 8];
+        let mut exv = [P::F::ZERO; 8];
+        let mut ex1v = [P::F::ZERO; 8];
+        for k in 0..half_j {
+            let (e0, e1) = (eq_j[2 * k], eq_j[2 * k + 1]);
+            let de = e0 ^ e1;
+            let ex = e0 ^ de.mul_x0();
+            e0v[k] = e0;
+            exv[k] = ex;
+            ex1v[k] = ex ^ de;
+        }
+
+        let (mut g0, mut g2, mut g3) = (P::F::ZERO, P::F::ZERO, P::F::ZERO);
+        for idx in 0..active_rows {
+            let [va, vb, vc] = row_u64[idx];
+            if (va | vb | vc) == 0 {
+                continue;
+            }
+            let (mut r0, mut r2, mut r3) = (P::F::ZERO, P::F::ZERO, P::F::ZERO);
+            for k in 0..half_j {
+                let a0 = eval_chunk(va, 2 * k);
+                let a1 = eval_chunk(va, 2 * k + 1);
+                let b0 = eval_chunk(vb, 2 * k);
+                let b1 = eval_chunk(vb, 2 * k + 1);
+                let c0 = eval_chunk(vc, 2 * k);
+                let c1 = eval_chunk(vc, 2 * k + 1);
+                r0 ^= e0v[k] * ((a0 * b0) ^ c0);
+                let (da, db, dc) = (a0 ^ a1, b0 ^ b1, c0 ^ c1);
+                let (ax, bx, cx) = (a0 ^ da.mul_x0(), b0 ^ db.mul_x0(), c0 ^ dc.mul_x0());
+                r2 ^= exv[k] * ((ax * bx) ^ cx);
+                r3 ^= ex1v[k] * (((ax ^ da) * (bx ^ db)) ^ (cx ^ dc));
+            }
+            let ei = e_row[idx];
+            g0 ^= ei * r0;
+            g2 ^= ei * r2;
+            g3 ^= ei * r3;
+        }
+        P::push_elem(g0, proof);
+        P::push_elem(g2, proof);
+        P::push_elem(g3, proof);
+        t.absorb_elems(&h, TAG_OUTER_RD, &[g0, g2, g3]);
+        let r_s = t.challenge(&h);
+        r_outer.push(r_s);
+        eq_j = fold_ext_vec(&eq_j, r_s);
+    }
+
+    // Materialize the compact `2^{rv_total + 1}` folded tables after all 6 bit rounds!
+    let mut eq_r_j = [P::F::ZERO; 64];
+    fill_eq_table_f(&r_outer[0..6], &mut eq_r_j);
+    let ej_dot = eq_j[0];
+    let outer_tail_size = 1usize << (rv_total + 1);
+    let rb1_base = 1usize << rv_total;
+    let mut e_tbl = vec![P::F::ZERO; outer_tail_size];
+    let mut a_tbl = vec![P::F::ZERO; outer_tail_size];
+    let mut b_tbl = vec![P::F::ZERO; outer_tail_size];
+    let mut c_tbl = vec![P::F::ZERO; outer_tail_size];
+
+    for idx in 0..active_rows {
+        e_tbl[idx] = e_row[idx] * ej_dot;
+        let [va, vb, vc] = row_u64[idx];
+        a_tbl[idx] = mle_u64_with_eq_f(va, &eq_r_j);
+        b_tbl[idx] = mle_u64_with_eq_f(vb, &eq_r_j);
+        c_tbl[idx] = mle_u64_with_eq_f(vc, &eq_r_j);
+    }
+    drop(row_u64);
+    drop(e_row);
+
+    for i in 0..(1usize << mv) {
+        a_tbl[rb1_base | i] = mle_u64_with_eq_f(blind_words[i], &eq_r_j);
+        b_tbl[rb1_base | i] = mle_u64_with_eq_f(blind_words[quad_stride + i], &eq_r_j);
+        c_tbl[rb1_base | i] = mle_u64_with_eq_f(blind_words[2 * quad_stride + i], &eq_r_j);
+    }
+
+    for _ in 6..outer_vars {
+        let half = e_tbl.len() / 2;
+        let (mut g0, mut g2, mut g3) = (P::F::ZERO, P::F::ZERO, P::F::ZERO);
+        for k in 0..half {
+            let (e0, e1) = (e_tbl[2 * k], e_tbl[2 * k + 1]);
+            let (a0, a1) = (a_tbl[2 * k], a_tbl[2 * k + 1]);
+            let (b0, b1) = (b_tbl[2 * k], b_tbl[2 * k + 1]);
+            let (c0, c1) = (c_tbl[2 * k], c_tbl[2 * k + 1]);
+            g0 ^= e0 * ((a0 * b0) ^ c0);
+            let (de, da, db, dc) = (e0 ^ e1, a0 ^ a1, b0 ^ b1, c0 ^ c1);
+            let ex = e0 ^ de.mul_x0();
+            let ax = a0 ^ da.mul_x0();
+            let bx = b0 ^ db.mul_x0();
+            let cx = c0 ^ dc.mul_x0();
+            g2 ^= ex * ((ax * bx) ^ cx);
+            g3 ^= (ex ^ de) * (((ax ^ da) * (bx ^ db)) ^ (cx ^ dc));
+        }
+        P::push_elem(g0, proof);
+        P::push_elem(g2, proof);
+        P::push_elem(g3, proof);
+        t.absorb_elems(&h, TAG_OUTER_RD, &[g0, g2, g3]);
+        let r = t.challenge(&h);
+        r_outer.push(r);
+        e_tbl = fold_ext_vec(&e_tbl, r);
+        a_tbl = fold_ext_vec(&a_tbl, r);
+        b_tbl = fold_ext_vec(&b_tbl, r);
+        c_tbl = fold_ext_vec(&c_tbl, r);
+    }
+    (r_outer, [a_tbl[0], b_tbl[0], c_tbl[0]])
+}
+
+/// Op-bucketed 6-bit-round inner sumcheck (`s = 0..6`), then materialized `2^{wv_total + 1}`
+/// word+b sumcheck (`40x` less RAM and `20x` faster than materializing `2^{6 + wv_total + 1}`!).
+#[allow(clippy::too_many_arguments)]
+fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
+    t: &mut P::T,
+    proof: &mut Vec<u8>,
+    vk: &VkView<'_>,
+    rows: &[HostRow],
+    data_words: &[u64],
+    blind_words: &[u64],
+    pub_words_batch: &[&[(u16, u64)]],
+    batch_count: usize,
+    wv_s: usize,
+    wv_total: usize,
+    rv_s: usize,
+    mv: usize,
+    quad_stride: usize,
+    r_j: &[P::F],
+    r_i: &[P::F],
+    r_b: &[P::F],
+    r_rows: &[P::F],
+    r_rb: P::F,
+    scale_data: P::F,
+    pad_tail: P::F,
+    gamma_word: P::F,
+    tau_k_shout: &[P::F],
+    tau_j_shout: &[P::F; 6],
+    r_gkr_b: &[P::F],
+    r_gkr_k: &[P::F],
+    tau_j_pub: &[P::F; 6],
+    eta_pub: P::F,
+    eta_batch: P::F,
+    beta_sv: P::F,
+    beta_sa: P::F,
+    beta_shi: P::F,
+    beta_pub: P::F,
+    mask: &InnerMask<P::F>,
+    zk_lambda: P::F,
+) -> (Vec<P::F>, P::F, P::F) {
+    let h = HostKeccak256;
+    let half_words = 1usize << wv_total;
+    let mut eq_r_j = [P::F::ZERO; 64];
+    fill_eq_table_f(r_j, &mut eq_r_j);
+    let mut eq_r_i = vec![P::F::ZERO; 1usize << rv_s];
+    fill_eq_table_f(r_i, &mut eq_r_i);
+    let mut eq_r_b = vec![P::F::ZERO; batch_count];
+    fill_eq_table_f(r_b, &mut eq_r_b);
+    let g2 = gamma_word * gamma_word;
+
+    // Discover occurring shift ops (`<= 512`, typically `<= 30` in Keccak/WPRG circuits).
+    let mut op_slot_map = [u16::MAX; 512];
+    let mut ops_list: Vec<LeanShiftOp> = Vec::new();
+    // Always reserve slot 0 for `LeanShiftOp::Id` so we accumulate Id words into one dense vector!
+    let id_bucket = LeanShiftOp::Id.bucket().unwrap();
+    let id_slot = (id_bucket.0 as usize) * 64 + id_bucket.1 as usize;
+    op_slot_map[id_slot] = 0;
+    ops_list.push(LeanShiftOp::Id);
+
+    for (_, sides) in rows {
+        for side in sides {
+            for &(_, op) in side {
+                if let Some((tag, amt)) = op.bucket() {
+                    let s_idx = (tag as usize) * 64 + amt as usize;
+                    if op_slot_map[s_idx] == u16::MAX {
+                        op_slot_map[s_idx] = ops_list.len() as u16;
+                        ops_list.push(LeanShiftOp::decode(tag, amt).unwrap());
+                    }
+                }
+            }
+        }
+    }
+    let num_ops = ops_list.len();
+
+    // Build `(F_list, G_list)` pairs of 64-element vectors for rounds `0..6`.
+    // Indices `0..num_ops`: WPRG shift ops (index 0 = Id).
+    let mut g_ops: Vec<[P::F; 64]> = vec![[P::F::ZERO; 64]; num_ops];
+    let mut id_coeff = vec![P::F::ZERO; half_words];
+
+    #[inline(always)]
+    fn scatter_word<F: SlabExt>(word: u64, coeff: F, dst: &mut [F; 64]) {
+        let mut x = word;
+        while x != 0 {
+            let u = x.trailing_zeros() as usize;
+            dst[u] ^= coeff;
+            x &= x - 1;
+        }
+    }
+
+    for inst in 0..batch_count {
+        let inst_scale = scale_data * eq_r_b[inst];
+        for (i, (_, sides)) in rows.iter().enumerate() {
+            let ei = inst_scale * eq_r_i[i];
+            let coeffs = [ei, ei * gamma_word, ei * g2];
+            for (side, &coeff) in coeffs.iter().enumerate() {
+                for &(w, op) in &sides[side] {
+                    let Some((tag, amt)) = op.bucket() else { continue };
+                    let k = op_slot_map[(tag as usize) * 64 + amt as usize] as usize;
+                    let w_tot = (inst << wv_s) | w;
+                    if k == 0 {
+                        id_coeff[w_tot] ^= coeff;
+                    } else {
+                        scatter_word(data_words[w_tot], coeff, &mut g_ops[k]);
+                    }
+                }
+            }
+        }
+    }
+    for w_tot in 0..half_words {
+        let c = id_coeff[w_tot];
+        if !c.is_zero() {
+            scatter_word(data_words[w_tot], c, &mut g_ops[0]);
+        }
+    }
+
+    // Blinding half (`b = 1`): shares `F = eq_r_j` (`op = Id`), so fold directly into `g_ops[0]`!
+    let mut eq_r_rows_lo = vec![P::F::ZERO; 1usize << mv];
+    fill_eq_table_f(&r_rows[..mv], &mut eq_r_rows_lo);
+    let scale_blind = r_rb * pad_tail;
+    for i in 0..(1usize << mv) {
+        let si = scale_blind * eq_r_rows_lo[i];
+        scatter_word(blind_words[i], si, &mut g_ops[0]);
+        scatter_word(blind_words[quad_stride + i], gamma_word * si, &mut g_ops[0]);
+        scatter_word(blind_words[2 * quad_stride + i], g2 * si, &mut g_ops[0]);
+    }
+
+    let mut f_pairs: Vec<Vec<P::F>> = Vec::with_capacity(num_ops + 4);
+    let mut g_pairs: Vec<Vec<P::F>> = Vec::with_capacity(num_ops + 4);
+    for (k, &op) in ops_list.iter().enumerate() {
+        let mut f_op = vec![P::F::ZERO; 64];
+        for dst in 0..64 {
+            if let Some(src) = op.src_bit(dst) {
+                f_op[src] ^= eq_r_j[dst];
+            }
+        }
+        f_pairs.push(f_op);
+        g_pairs.push(g_ops[k].to_vec());
+    }
+
+    // Public I/O pair (`F_pub = eq_tau_j_pub`).
+    let mut eq_jp = [P::F::ZERO; 64];
+    fill_eq_table_f(tau_j_pub, &mut eq_jp);
+    let mut g_pub = [P::F::ZERO; 64];
+    let mut eta_b_pow = P::F::ONE;
+    for (inst, pub_words) in pub_words_batch.iter().enumerate() {
+        let mut eta_p_pow = P::F::ONE;
+        for &(w_idx, _) in *pub_words {
+            let w_tot = (inst << wv_s) | (w_idx as usize);
+            let sc = beta_pub * eta_b_pow * eta_p_pow;
+            scatter_word(data_words[w_tot], sc, &mut g_pub);
+            eta_p_pow *= eta_pub;
+        }
+        eta_b_pow *= eta_batch;
+    }
+    f_pairs.push(eq_jp.to_vec());
+    g_pairs.push(g_pub.to_vec());
+
+    // Optional ShoutRead pairs (`F_sv`, `F_sa`, `F_shi`).
+    let mut eq_js = [P::F::ZERO; 64];
+    if vk.shout.enabled() {
+        let rvars_s = vk.shout.read_vars();
+        let log_t = vk.shout.log_table;
+        fill_eq_table_f(tau_j_shout, &mut eq_js);
+        let mut f_sa = vec![P::F::ZERO; 64];
+        for b in 0..log_t {
+            f_sa[b] = eq_at_index_f(r_gkr_b, b);
+        }
+        let mut f_shi = vec![P::F::ZERO; 64];
+        f_shi[log_t..64].copy_from_slice(&eq_js[log_t..64]);
+
+        let mut g_sv = [P::F::ZERO; 64];
+        let mut g_sa = [P::F::ZERO; 64];
+        let mut g_shi = [P::F::ZERO; 64];
+        for inst in 0..batch_count {
+            for k in 0..vk.shout.num_reads {
+                let (aw, vw) = vk.shout.read_pair(k);
+                let k_tot = (inst << rvars_s) | k;
+                let aw_tot = (inst << wv_s) | aw;
+                let vw_tot = (inst << wv_s) | vw;
+                let ek_tau = eq_at_index_f(tau_k_shout, k_tot);
+                let ek_gkr = eq_at_index_f(r_gkr_k, k_tot);
+                scatter_word(data_words[vw_tot], beta_sv * ek_tau, &mut g_sv);
+                scatter_word(data_words[aw_tot], beta_sa * ek_gkr, &mut g_sa);
+                scatter_word(data_words[aw_tot], beta_shi * ek_tau, &mut g_shi);
+            }
+        }
+        f_pairs.push(eq_js.to_vec());
+        g_pairs.push(g_sv.to_vec());
+        f_pairs.push(f_sa);
+        g_pairs.push(g_sa.to_vec());
+        f_pairs.push(f_shi);
+        g_pairs.push(g_shi.to_vec());
+    }
+
+    // Run bit-folding rounds `0..6` directly on `(f_pairs, g_pairs)`.
+    let n = mask.d.len();
+    let mut rho = Vec::with_capacity(n);
+    let (mut p, mut acc) = (P::F::ONE, P::F::ZERO);
+    for k in 0..6 {
+        let (mut f0, mut f2) = (P::F::ZERO, P::F::ZERO);
+        for (fv, gv) in f_pairs.iter().zip(&g_pairs) {
+            let [p0, p2] = quad_round_msg(fv, gv);
+            f0 ^= p0;
+            f2 ^= p2;
+        }
+        let c0 = f0 ^ (zk_lambda * p * mask.d[k]);
+        let c2 = f2 ^ (zk_lambda * p * mask.c[k]);
+        P::push_elem(c0, proof);
+        P::push_elem(c2, proof);
+        t.absorb_elems(&h, TAG_INNER_RD, &[c0, c2]);
+        let r = t.challenge(&h);
+        #[cfg(test)]
+        P::record_inner_round([f0, f2], [c0, c2], [P::F::ZERO; 2], [P::F::ZERO; 2], r);
+        rho.push(r);
+        acc = (r * acc) ^ (p * (mask.d[k] ^ (mask.c[k] * r * r)));
+        p *= r;
+        for fv in &mut f_pairs {
+            *fv = fold_ext_vec(fv, r);
+        }
+        for gv in &mut g_pairs {
+            *gv = fold_ext_vec(gv, r);
+        }
+    }
+    drop(f_pairs);
+    drop(g_pairs);
+
+    // Materialize compact `w_tbl` and `m_tbl` of length `2 * half_words` (`2^{wv_total + 1}`).
+    let mut eq_rho_j = [P::F::ZERO; 64];
+    fill_eq_table_f(&rho[0..6], &mut eq_rho_j);
+
+    let sb_vals: Vec<P::F> = ops_list.iter().map(|&op| shift_bilinear_f(op, &eq_r_j, &eq_rho_j)).collect();
+    let sb_id = sb_vals[0];
+
+    let mut w_tbl = vec![P::F::ZERO; 2 * half_words];
+    let pre_sb_id = sb_id.pre_mul();
+    for w_tot in 0..half_words {
+        if !id_coeff[w_tot].is_zero() {
+            w_tbl[w_tot] = P::F::pre_mul_apply(&pre_sb_id, id_coeff[w_tot]);
+        }
+    }
+    drop(id_coeff);
+
+    for inst in 0..batch_count {
+        let inst_scale = scale_data * eq_r_b[inst];
+        for (i, (_, sides)) in rows.iter().enumerate() {
+            let ei = inst_scale * eq_r_i[i];
+            let coeffs = [ei, ei * gamma_word, ei * g2];
+            for (side, &coeff) in coeffs.iter().enumerate() {
+                for &(w, op) in &sides[side] {
+                    let Some((tag, amt)) = op.bucket() else { continue };
+                    let k = op_slot_map[(tag as usize) * 64 + amt as usize] as usize;
+                    if k != 0 {
+                        let w_tot = (inst << wv_s) | w;
+                        w_tbl[w_tot] ^= coeff * sb_vals[k];
+                    }
+                }
+            }
+        }
+    }
+
+    // Blinding half (`b = 1`).
+    let blind_scale = scale_blind * sb_id;
+    for i in 0..(1usize << mv) {
+        let si = blind_scale * eq_r_rows_lo[i];
+        w_tbl[half_words + i] ^= si;
+        w_tbl[half_words + quad_stride + i] ^= gamma_word * si;
+        w_tbl[half_words + 2 * quad_stride + i] ^= g2 * si;
+    }
+
+    // Public I/O weights (`b = 0`).
+    let pub_j_dot = crate::field::eq_eval_f(tau_j_pub, &rho[0..6]);
+    let mut eta_b_pow = P::F::ONE;
+    for (inst, pub_words) in pub_words_batch.iter().enumerate() {
+        let mut eta_p_pow = P::F::ONE;
+        for &(w_idx, _) in *pub_words {
+            let w_tot = (inst << wv_s) | (w_idx as usize);
+            w_tbl[w_tot] ^= beta_pub * pub_j_dot * eta_b_pow * eta_p_pow;
+            eta_p_pow *= eta_pub;
+        }
+        eta_b_pow *= eta_batch;
+    }
+
+    // Optional ShoutRead weights (`b = 0`).
+    if vk.shout.enabled() {
+        let rvars_s = vk.shout.read_vars();
+        let log_t = vk.shout.log_table;
+        let eq_js_rho = crate::field::eq_eval_f(tau_j_shout, &rho[0..6]);
+        let mut lo_bit_dot = P::F::ZERO;
+        let mut hi_bit_dot = eq_js_rho;
+        for b in 0..log_t {
+            lo_bit_dot ^= eq_at_index_f(r_gkr_b, b) * eq_rho_j[b];
+            hi_bit_dot ^= eq_js[b] * eq_rho_j[b];
+        }
+        for inst in 0..batch_count {
+            for k in 0..vk.shout.num_reads {
+                let (aw, vw) = vk.shout.read_pair(k);
+                let k_tot = (inst << rvars_s) | k;
+                let aw_tot = (inst << wv_s) | aw;
+                let vw_tot = (inst << wv_s) | vw;
+                let ek_tau = eq_at_index_f(tau_k_shout, k_tot);
+                let ek_gkr = eq_at_index_f(r_gkr_k, k_tot);
+                w_tbl[vw_tot] ^= beta_sv * ek_tau * eq_js_rho;
+                w_tbl[aw_tot] ^= (beta_sa * ek_gkr * lo_bit_dot) ^ (beta_shi * ek_tau * hi_bit_dot);
+            }
+        }
+    }
+
+    let mut m_tbl = Vec::with_capacity(2 * half_words);
+    for &word in data_words.iter().chain(blind_words) {
+        m_tbl.push(mle_u64_with_eq_f(word, &eq_rho_j));
+    }
+
+    // Remaining `wv_total + 1` inner sumcheck rounds (`k = 6..n`).
+    for k in 6..n {
+        let [f0, f2] = quad_round_msg(&w_tbl, &m_tbl);
+        let c0 = f0 ^ (zk_lambda * p * mask.d[k]);
+        let c2 = f2 ^ (zk_lambda * p * mask.c[k]);
+        P::push_elem(c0, proof);
+        P::push_elem(c2, proof);
+        t.absorb_elems(&h, TAG_INNER_RD, &[c0, c2]);
+        let r = t.challenge(&h);
+        #[cfg(test)]
+        P::record_inner_round([f0, f2], [c0, c2], [w_tbl[0], w_tbl[1]], [m_tbl[0], m_tbl[1]], r);
+        rho.push(r);
+        acc = (r * acc) ^ (p * (mask.d[k] ^ (mask.c[k] * r * r)));
+        p *= r;
+        w_tbl = fold_ext_vec(&w_tbl, r);
+        m_tbl = fold_ext_vec(&m_tbl, r);
+    }
+
+    (rho, m_tbl[0], (mask.a0 * p) ^ acc)
+}
+
+fn prove_solana_slab_batch_tier<P: ProverTier>(
     vk_payload: &[u8],
     witnesses: &[&[u64]],
     pub_words_batch: &[&[(u16, u64)]],
@@ -489,11 +1896,11 @@ pub fn prove_solana_slab_batch(
     let log_b = batch_count.trailing_zeros() as usize;
 
     let vk = VkView::parse(vk_payload).expect("valid VK payload");
-    let rows = host_rows(&vk);
+    let mut rows = Some(host_rows(&vk));
     for inst in 0..batch_count {
         let w = witnesses[inst];
         assert_eq!(w.len(), vk.wprg.num_words);
-        assert!(host_rows_hold(&rows, w), "witness[{inst}] must satisfy every AND row");
+        assert!(host_rows_hold(rows.as_ref().unwrap(), w), "witness[{inst}] must satisfy every AND row");
         assert!(vk.shout.eval_check(w), "witness[{inst}] must satisfy ShoutRead table lookups");
         for &(w_idx, val) in pub_words_batch[inst] {
             assert_eq!(w[w_idx as usize], val, "witness[{inst}] must satisfy PublicIO word {w_idx}");
@@ -502,21 +1909,23 @@ pub fn prove_solana_slab_batch(
 
     let vk_digest = host_keccak256(vk_payload);
     let (pub_blocks, statements_root) = encode_batched_statements(pub_words_batch);
-    let wv_s = vk.wprg.word_vars();
+    let wv_s = vk.wprg.word_vars_for_tier(P::TIER.tag());
     let rv_s = vk.row_vars();
     let wv_total = wv_s + log_b;
     let rv_total = rv_s + log_b;
-    let params = BaseFoldParams::everyday80(wv_total).expect("supported word_vars_total in 8..=13");
+    let params = P::params(wv_total).expect("supported word_vars_total in 8..=14");
     let m = params.code_word_vars;
     let d0 = params.d0();
     let h = HostKeccak256;
     let dom = CosetDomain::disjoint(d0, m);
 
-    let single_words = 1usize << wv_s;
     let half_words = 1usize << wv_total;
-    // Each outer final carries `64 << mv` blind bits, which must be able to cover `GF(2^192)`.
     let mv = rv_total.min(wv_total - 2);
-    assert!(64usize << mv >= 192, "outer finals cannot be blinded with {mv} blind row variables");
+    assert!(
+        64usize << mv >= P::F::BITS,
+        "outer finals cannot be blinded with {mv} blind row variables for {}-bit field",
+        P::F::BITS
+    );
 
     let mut witness_bytes = Vec::with_capacity(8 * batch_count * vk.wprg.num_words);
     for w in witnesses {
@@ -527,7 +1936,14 @@ pub fn prove_solana_slab_batch(
 
     let mut attempt = 0u64;
     loop {
-        let mut rng = ProverTape::derive(entropy, &vk_digest, &statements_root, &witness_digest, attempt);
+        let mut rng = ProverTape::derive(
+            entropy,
+            P::TIER.tag(),
+            &vk_digest,
+            &statements_root,
+            &witness_digest,
+            attempt,
+        );
         attempt += 1;
 
         let mut data_words = vec![0u64; half_words];
@@ -537,7 +1953,7 @@ pub fn prove_solana_slab_batch(
         }
         let blind_words: Vec<u64> = (0..half_words).map(|_| rng.next_u64()).collect();
 
-        // Build `P_M[0..2^m]`: lower half `M` (`b = 0` then `b = 1`), upper subcube `P_r` uniform pads.
+        // Build `P_M[0..2^m]`: lower half `M` (`b = 0` then `b = 1`), HVZK mask block, upper pads.
         let mut p_m = vec![GF2_64::ZERO; 1usize << m];
         for i in 0..half_words {
             p_m[i] = GF2_64(data_words[i]);
@@ -547,47 +1963,50 @@ pub fn prove_solana_slab_batch(
         for slot in &mut p_m[pad_start..] {
             *slot = GF2_64(rng.next_u64());
         }
-        // HVZK inner-sumcheck mask coefficients (see `slab.rs`), three limbs each, below the pads.
         let inner_vars = 6 + wv_total + 1;
-        let mask_coeffs: Vec<Ext3> = (0..zk_mask_coeff_count(inner_vars)).map(|_| rng.next_ext3()).collect();
+        let mask_coeffs: Vec<P::F> = (0..zk_mask_coeff_count(inner_vars))
+            .map(|_| P::next_elem(&mut rng))
+            .collect();
         let mask_off = zk_mask_offset(m);
-        assert!(half_words << 1 <= mask_off && mask_off + ZK_MASK_SLOTS <= pad_start);
+        assert!(half_words << 1 <= mask_off && mask_off + P::F::LIMBS * ZK_MASK_MAX_COEFFS <= pad_start);
         for (v, coeff) in mask_coeffs.iter().enumerate() {
-            for limb in 0..3 {
-                p_m[mask_off + ((limb << 6) | v)] = GF2_64(coeff.0[limb]);
+            for limb in 0..P::F::LIMBS {
+                p_m[mask_off + ((limb << 6) | v)] = GF2_64(coeff.limb(limb));
             }
         }
-        let omega: Vec<Ext3> = (0..(1usize << m)).map(|_| rng.next_ext3()).collect();
+        let omega: Vec<P::F> = (0..(1usize << m)).map(|_| P::next_elem(&mut rng)).collect();
+        let salts_seed = rng.next_seed32();
 
-        // Encode `P_M` and `omega` on disjoint coset `e_d0 + span(e_0, ..., e_{d0-1})`.
+        // Compute Stage-0 coset codewords and upper Merkle tree ONCE (avoiding 3x LCH butterfly
+        // encoding and 2x full Stage-0 Merkle hashing!). When `code_w > 16 MiB` (`S128` at `m=16`),
+        // stream `blk_w` (`2.5 MiB`) instead of holding `20 MiB` `code_w` so peak heap stays `< 35 MiB`.
+        let keep_code_w = (1usize << d0) * P::F::BYTES <= 16 * 1024 * 1024;
         let mut p_m_coeffs = p_m.clone();
         mobius_gf64(&mut p_m_coeffs);
-        let code_m = coset_fft_gf64(&p_m_coeffs, d0, &dom);
-
         let mut omega_coeffs = omega.clone();
-        xor_transform_ext3(&mut omega_coeffs);
-        let code_omega = coset_fft_ext3(&omega_coeffs, d0, &dom);
+        xor_transform_f(&mut omega_coeffs);
 
-        // Build Stage-0 Merkle tree (`fold_0 = 1`, 2 symbols per leaf + 16 B salt).
         let n_leaves0 = params.stage0_leaves();
-        let salts0: Vec<[u8; STAGE0_SALT_BYTES]> = (0..n_leaves0).map(|_| rng.next_salt()).collect();
-        let leaves0: Vec<Digest> = (0..n_leaves0)
-            .map(|q| {
-                hash_stage0_leaf(
-                    &h,
-                    code_m[2 * q],
-                    code_m[2 * q + 1],
-                    code_omega[2 * q],
-                    code_omega[2 * q + 1],
-                    &salts0[q],
-                )
-            })
-            .collect();
-        let tree0 = MerkleTree::build(leaves0);
-        let root0 = tree0.root();
+        let (code_m, code_w_opt, upper_tree) = build_stage0_cache::<P>(
+            &p_m_coeffs,
+            &omega_coeffs,
+            d0,
+            &dom,
+            n_leaves0,
+            salts_seed,
+            keep_code_w,
+        );
+        drop(p_m_coeffs);
+        let omega_coeffs_opt = if keep_code_w {
+            drop(omega_coeffs);
+            None
+        } else {
+            Some(omega_coeffs)
+        };
+        let root0 = upper_tree.root();
 
         // Assemble v2 proof header + batched public I/O blocks.
-        let mut proof = Vec::with_capacity(108_000);
+        let mut proof = Vec::with_capacity(if P::DIGEST_BYTES == 48 { 280_000 } else { 120_000 });
         proof.extend_from_slice(PROOF_MAGIC);
         proof.push(PROOF_VERSION);
         proof.push(params.security_tier);
@@ -596,128 +2015,58 @@ pub fn prove_solana_slab_batch(
         proof.push(log_b as u8);
         proof.push(0u8);
         proof.extend_from_slice(&(pub_blocks.len() as u16).to_le_bytes());
-        proof.extend_from_slice(&root0);
+        proof.extend_from_slice(&root0[..P::DIGEST_BYTES]);
         proof.extend_from_slice(&pub_blocks);
 
-        let mut t = KeccakTranscript::new(&h, b"solana-keccak-slab");
-        t.absorb_digest(&h, TAG_VK, &vk_digest);
-        t.absorb_digest(&h, TAG_PUB_IO, &statements_root);
-        t.absorb_u64(&h, TAG_BATCH, batch_count as u64);
-        t.absorb(&h, TAG_PARAMS, &params.descriptor());
-        t.absorb_digest(&h, TAG_ROOT0, &root0);
+        let mut t = P::T::init(&h, b"solana-keccak-slab");
+        t.absorb_bytes(&h, TAG_VK, &vk_digest);
+        t.absorb_bytes(&h, TAG_PUB_IO, &statements_root);
+        t.absorb_u64_val(&h, TAG_BATCH, batch_count as u64);
+        t.absorb_bytes(&h, TAG_PARAMS, &params.descriptor());
+        t.absorb_bytes(&h, TAG_ROOT0, &root0[..P::DIGEST_BYTES]);
 
-        // 1. WPRG Outer Zerocheck (`6 + rv_s + log_b + 1` degree-3 rounds on Wiedemann nodes `{0, 1, X_0, X_0+1}`).
-        let mut tau_j = [Ext3::ZERO; 6];
-        let mut tau_i = vec![Ext3::ZERO; rv_s];
-        let mut tau_b = vec![Ext3::ZERO; log_b];
-        t.fill_challenges(&h, &mut tau_j);
-        t.fill_challenges(&h, &mut tau_i);
-        t.fill_challenges(&h, &mut tau_b);
-
-        let mut eq_tau_j = [Ext3::ZERO; 64];
-        fill_eq_table(&tau_j, &mut eq_tau_j);
-        let mut eq_tau_i = vec![Ext3::ZERO; 1usize << rv_s];
-        fill_eq_table(&tau_i, &mut eq_tau_i);
-        let mut eq_tau_b = vec![Ext3::ZERO; batch_count];
-        fill_eq_table(&tau_b, &mut eq_tau_b);
-
-        let outer_vars = 6 + rv_total + 1;
-        let outer_size = 1usize << outer_vars;
         let sub_total = wv_total - 2;
         let quad_stride = 1usize << sub_total;
 
-        let mut e_tbl = vec![Ext3::ZERO; outer_size];
-        let mut a_tbl = vec![Ext3::ZERO; outer_size];
-        let mut b_tbl = vec![Ext3::ZERO; outer_size];
-        let mut c_tbl = vec![Ext3::ZERO; outer_size];
-
-        for inst in 0..batch_count {
-            let inst_words = &data_words[inst * single_words..(inst + 1) * single_words];
-            let etb = eq_tau_b[inst];
-            for (i, row) in rows.iter().enumerate() {
-                let [va, vb, vc] = eval_host_row(row, inst_words);
-                let base = (inst << (rv_s + 6)) | (i << 6);
-                let eti = etb * eq_tau_i[i];
-                for j in 0..64 {
-                    e_tbl[base | j] = eti * eq_tau_j[j];
-                    a_tbl[base | j] = Ext3::from_bit(((va >> j) & 1) == 1);
-                    b_tbl[base | j] = Ext3::from_bit(((vb >> j) & 1) == 1);
-                    c_tbl[base | j] = Ext3::from_bit(((vc >> j) & 1) == 1);
-                }
-            }
-        }
-        let rb1_base = 1usize << (6 + rv_total);
-        for i in 0..(1usize << mv) {
-            let base = rb1_base | (i << 6);
-            let ba = blind_words[i];
-            let bb = blind_words[quad_stride + i];
-            let bc = blind_words[2 * quad_stride + i];
-            for j in 0..64 {
-                a_tbl[base | j] = Ext3::from_bit(((ba >> j) & 1) == 1);
-                b_tbl[base | j] = Ext3::from_bit(((bb >> j) & 1) == 1);
-                c_tbl[base | j] = Ext3::from_bit(((bc >> j) & 1) == 1);
-            }
-        }
-
-        let mut r_outer = Vec::with_capacity(outer_vars);
-        for _ in 0..outer_vars {
-            let half = e_tbl.len() / 2;
-            let (mut g0, mut g2, mut g3) = (Ext3::ZERO, Ext3::ZERO, Ext3::ZERO);
-            for k in 0..half {
-                let (e0, e1) = (e_tbl[2 * k], e_tbl[2 * k + 1]);
-                let (a0, a1) = (a_tbl[2 * k], a_tbl[2 * k + 1]);
-                let (b0, b1) = (b_tbl[2 * k], b_tbl[2 * k + 1]);
-                let (c0, c1) = (c_tbl[2 * k], c_tbl[2 * k + 1]);
-                g0 ^= e0 * ((a0 * b0) ^ c0);
-                let (de, da, db, dc) = (e0 ^ e1, a0 ^ a1, b0 ^ b1, c0 ^ c1);
-                let ex = e0 ^ de.mul_x0();
-                let ax = a0 ^ da.mul_x0();
-                let bx = b0 ^ db.mul_x0();
-                let cx = c0 ^ dc.mul_x0();
-                g2 ^= ex * ((ax * bx) ^ cx);
-                let ex1 = ex ^ de;
-                let ax1 = ax ^ da;
-                let bx1 = bx ^ db;
-                let cx1 = cx ^ dc;
-                g3 ^= ex1 * ((ax1 * bx1) ^ cx1);
-            }
-            proof.extend_from_slice(&g0.to_bytes());
-            proof.extend_from_slice(&g2.to_bytes());
-            proof.extend_from_slice(&g3.to_bytes());
-            t.absorb_ext3(&h, TAG_OUTER_RD, &[g0, g2, g3]);
-            let r = t.challenge_ext3(&h);
-            r_outer.push(r);
-            e_tbl = fold_ext3_vec(&e_tbl, r);
-            a_tbl = fold_ext3_vec(&a_tbl, r);
-            b_tbl = fold_ext3_vec(&b_tbl, r);
-            c_tbl = fold_ext3_vec(&c_tbl, r);
-        }
-        let finals = [a_tbl[0], b_tbl[0], c_tbl[0]];
+        // 1. WPRG Outer Zerocheck (streaming 6 bit rounds -> compact `2^{rv_total + 1}` tail).
+        let (r_outer, finals) = run_outer_zerocheck::<P>(
+            &mut t,
+            &mut proof,
+            rows.as_ref().unwrap(),
+            &data_words,
+            &blind_words,
+            batch_count,
+            wv_s,
+            rv_s,
+            rv_total,
+            mv,
+            quad_stride,
+        );
         for f in finals {
-            proof.extend_from_slice(&f.to_bytes());
+            P::push_elem(f, &mut proof);
         }
-        t.absorb_ext3(&h, TAG_OUTER_FIN, &finals);
-        let gamma_word = t.challenge_nonzero_ext3(&h);
+        t.absorb_elems(&h, TAG_OUTER_FIN, &finals);
+        let gamma_word = t.challenge_nonzero(&h);
 
         let r_j = &r_outer[0..6];
         let r_i = &r_outer[6..6 + rv_s];
         let r_b = &r_outer[6 + rv_s..6 + rv_total];
         let r_rows = &r_outer[6..6 + rv_total];
         let r_rb = r_outer[6 + rv_total];
-        if r_rb.is_zero() || r_rb == Ext3::ONE {
+        if r_rb.is_zero() || r_rb == P::F::ONE {
             continue;
         }
-        // Each final is `(1 + r_rb) data + r_rb pad_tail sum_{i,j} eq(r_rows_lo, i) eq(r_j, j) blind(i, j)`:
-        // uniform given the data exactly when `pad_tail != 0` and those weights span `GF(2^192)`.
-        let pad_tail = r_rows[mv..rv_total].iter().fold(Ext3::ONE, |acc, &x| acc * (Ext3::ONE ^ x));
+        let pad_tail = r_rows[mv..rv_total]
+            .iter()
+            .fold(P::F::ONE, |acc, &x| acc * (P::F::ONE ^ x));
         if pad_tail.is_zero() || !outer_finals_masked(r_j, &r_rows[..mv]) {
             continue;
         }
-        let scale_data = Ext3::ONE ^ r_rb;
+        let scale_data = P::F::ONE ^ r_rb;
 
-        // 2. Optional batched ShoutRead sub-protocol (`num_reads_s * B` reads into ONE shared table).
+        // 2. Optional batched ShoutRead sub-protocol.
         let mut tau_k_shout = Vec::new();
-        let mut tau_j_shout = [Ext3::ZERO; 6];
+        let mut tau_j_shout = [P::F::ZERO; 6];
         let mut r_gkr_b = Vec::new();
         let mut r_gkr_k = Vec::new();
         if vk.shout.enabled() {
@@ -726,50 +2075,50 @@ pub fn prove_solana_slab_batch(
             let num_reads_total = vk.shout.num_reads * batch_count;
             let log_t = vk.shout.log_table;
             let depth = vk.shout.gkr_depth();
-            tau_k_shout = vec![Ext3::ZERO; rvars_total];
-            t.fill_challenges(&h, &mut tau_k_shout);
-            t.fill_challenges(&h, &mut tau_j_shout);
+            tau_k_shout = vec![P::F::ZERO; rvars_total];
+            t.fill_chal(&h, &mut tau_k_shout);
+            t.fill_chal(&h, &mut tau_j_shout);
 
-            let mut eq_tk = vec![Ext3::ZERO; 1usize << rvars_total];
-            fill_eq_table(&tau_k_shout, &mut eq_tk);
-            let mut eq_tj = [Ext3::ZERO; 64];
-            fill_eq_table(&tau_j_shout, &mut eq_tj);
+            let mut eq_tk = vec![P::F::ZERO; 1usize << rvars_total];
+            fill_eq_table_f(&tau_k_shout, &mut eq_tk);
+            let mut eq_tj = [P::F::ZERO; 64];
+            fill_eq_table_f(&tau_j_shout, &mut eq_tj);
 
-            let mut v_read = Ext3::ZERO;
-            let mut e_vec = vec![Ext3::ZERO; 1usize << log_t];
+            let mut v_read = P::F::ZERO;
+            let mut e_vec = vec![P::F::ZERO; 1usize << log_t];
             for inst in 0..batch_count {
                 for k in 0..vk.shout.num_reads {
                     let (aw, vw) = vk.shout.read_pair(k);
                     let k_tot = (inst << rvars_s) | k;
                     let aw_tot = (inst << wv_s) | aw;
                     let vw_tot = (inst << wv_s) | vw;
-                    v_read ^= eq_tk[k_tot] * mle_u64_with_eq(data_words[vw_tot], &eq_tj);
+                    v_read ^= eq_tk[k_tot] * mle_u64_with_eq_f(data_words[vw_tot], &eq_tj);
                     e_vec[data_words[aw_tot] as usize] ^= eq_tk[k_tot];
                 }
             }
-            proof.extend_from_slice(&v_read.to_bytes());
-            t.absorb_ext3(&h, TAG_SHOUT_VREAD, &[v_read]);
+            P::push_elem(v_read, &mut proof);
+            t.absorb_elems(&h, TAG_SHOUT_VREAD, &[v_read]);
 
-            let mut t_vec: Vec<Ext3> = (0..(1usize << log_t))
-                .map(|ti| mle_u64_with_eq(vk.shout.table_entry(ti), &eq_tj))
+            let mut t_vec: Vec<P::F> = (0..(1usize << log_t))
+                .map(|ti| mle_u64_with_eq_f(vk.shout.table_entry(ti), &eq_tj))
                 .collect();
             let mut r_t = Vec::with_capacity(log_t);
             for _ in 0..log_t {
                 let [c0, c2] = quad_round_msg(&t_vec, &e_vec);
-                proof.extend_from_slice(&c0.to_bytes());
-                proof.extend_from_slice(&c2.to_bytes());
-                t.absorb_ext3(&h, TAG_SHOUT_T_RD, &[c0, c2]);
-                let r = t.challenge_ext3(&h);
+                P::push_elem(c0, &mut proof);
+                P::push_elem(c2, &mut proof);
+                t.absorb_elems(&h, TAG_SHOUT_T_RD, &[c0, c2]);
+                let r = t.challenge(&h);
                 r_t.push(r);
-                t_vec = fold_ext3_vec(&t_vec, r);
-                e_vec = fold_ext3_vec(&e_vec, r);
+                t_vec = fold_ext_vec(&t_vec, r);
+                e_vec = fold_ext_vec(&e_vec, r);
             }
             let ek_val = e_vec[0];
-            proof.extend_from_slice(&ek_val.to_bytes());
-            t.absorb_ext3(&h, TAG_SHOUT_EK, &[ek_val]);
+            P::push_elem(ek_val, &mut proof);
+            t.absorb_elems(&h, TAG_SHOUT_EK, &[ek_val]);
 
-            let mut layers: Vec<Vec<Ext3>> = vec![Vec::new(); depth + 1];
-            let mut leaves = vec![Ext3::ZERO; num_reads_total * log_t];
+            let mut layers: Vec<Vec<P::F>> = vec![Vec::new(); depth + 1];
+            let mut leaves = vec![P::F::ZERO; num_reads_total * log_t];
             for inst in 0..batch_count {
                 for k in 0..vk.shout.num_reads {
                     let (aw, _) = vk.shout.read_pair(k);
@@ -777,7 +2126,7 @@ pub fn prove_solana_slab_batch(
                     let addr = data_words[(inst << wv_s) | aw];
                     for b in 0..log_t {
                         let bit = ((addr >> b) & 1) == 1;
-                        leaves[(k_tot << depth) | b] = (Ext3::ONE ^ r_t[b]) ^ Ext3::from_bit(bit);
+                        leaves[(k_tot << depth) | b] = (P::F::ONE ^ r_t[b]) ^ P::F::from_bit(bit);
                     }
                 }
             }
@@ -790,15 +2139,15 @@ pub fn prove_solana_slab_batch(
             let mut cur_z = tau_k_shout.clone();
             for layer in 0..depth {
                 let child = &layers[layer + 1];
-                let mut left_v: Vec<Ext3> = child.chunks_exact(2).map(|p| p[0]).collect();
-                let mut right_v: Vec<Ext3> = child.chunks_exact(2).map(|p| p[1]).collect();
-                let mut eq_z = vec![Ext3::ZERO; 1usize << cur_z.len()];
-                fill_eq_table(&cur_z, &mut eq_z);
+                let mut left_v: Vec<P::F> = child.chunks_exact(2).map(|p| p[0]).collect();
+                let mut right_v: Vec<P::F> = child.chunks_exact(2).map(|p| p[1]).collect();
+                let mut eq_z = vec![P::F::ZERO; 1usize << cur_z.len()];
+                fill_eq_table_f(&cur_z, &mut eq_z);
 
                 let mut r_layer = Vec::with_capacity(cur_z.len());
                 for _ in 0..cur_z.len() {
                     let half = eq_z.len() / 2;
-                    let (mut g0, mut g2, mut g3) = (Ext3::ZERO, Ext3::ZERO, Ext3::ZERO);
+                    let (mut g0, mut g2, mut g3) = (P::F::ZERO, P::F::ZERO, P::F::ZERO);
                     for k in 0..half {
                         let (e0, e1) = (eq_z[2 * k], eq_z[2 * k + 1]);
                         let (l0, l1) = (left_v[2 * k], left_v[2 * k + 1]);
@@ -811,21 +2160,21 @@ pub fn prove_solana_slab_batch(
                         g2 ^= ex * lx * rx;
                         g3 ^= (ex ^ de) * (lx ^ dl) * (rx ^ dr);
                     }
-                    proof.extend_from_slice(&g0.to_bytes());
-                    proof.extend_from_slice(&g2.to_bytes());
-                    proof.extend_from_slice(&g3.to_bytes());
-                    t.absorb_ext3(&h, TAG_SHOUT_GKR_RD, &[g0, g2, g3]);
-                    let r = t.challenge_ext3(&h);
+                    P::push_elem(g0, &mut proof);
+                    P::push_elem(g2, &mut proof);
+                    P::push_elem(g3, &mut proof);
+                    t.absorb_elems(&h, TAG_SHOUT_GKR_RD, &[g0, g2, g3]);
+                    let r = t.challenge(&h);
                     r_layer.push(r);
-                    eq_z = fold_ext3_vec(&eq_z, r);
-                    left_v = fold_ext3_vec(&left_v, r);
-                    right_v = fold_ext3_vec(&right_v, r);
+                    eq_z = fold_ext_vec(&eq_z, r);
+                    left_v = fold_ext_vec(&left_v, r);
+                    right_v = fold_ext_vec(&right_v, r);
                 }
                 let (lv, rv_elem) = (left_v[0], right_v[0]);
-                proof.extend_from_slice(&lv.to_bytes());
-                proof.extend_from_slice(&rv_elem.to_bytes());
-                t.absorb_ext3(&h, TAG_SHOUT_GKR_LR, &[lv, rv_elem]);
-                let chal = t.challenge_ext3(&h);
+                P::push_elem(lv, &mut proof);
+                P::push_elem(rv_elem, &mut proof);
+                t.absorb_elems(&h, TAG_SHOUT_GKR_LR, &[lv, rv_elem]);
+                let chal = t.challenge(&h);
                 let mut next_z = Vec::with_capacity(r_layer.len() + 1);
                 next_z.push(chal);
                 next_z.extend_from_slice(&r_layer);
@@ -836,155 +2185,86 @@ pub fn prove_solana_slab_batch(
         }
 
         // 3. Batched Public I/O challenges.
-        let mut tau_j_pub = [Ext3::ZERO; 6];
-        t.fill_challenges(&h, &mut tau_j_pub);
-        let eta_pub = t.challenge_nonzero_ext3(&h);
-        let eta_batch = t.challenge_nonzero_ext3(&h);
+        let mut tau_j_pub = [P::F::ZERO; 6];
+        t.fill_chal(&h, &mut tau_j_pub);
+        let eta_pub = t.challenge_nonzero(&h);
+        let eta_batch = t.challenge_nonzero(&h);
 
-        // 4. Unified Inner Sumcheck (`6 + wv_total + 1` degree-2 rounds on `M`).
-        let beta_sv = t.challenge_nonzero_ext3(&h);
-        let beta_sa = t.challenge_nonzero_ext3(&h);
-        let beta_shi = t.challenge_nonzero_ext3(&h);
-        let beta_pub = t.challenge_nonzero_ext3(&h);
-
-        let inner_size = 1usize << inner_vars;
-        let b1_off = half_words << 6;
-        let mut w_tbl = vec![Ext3::ZERO; inner_size];
-
-        let mut eq_r_j = [Ext3::ZERO; 64];
-        fill_eq_table(r_j, &mut eq_r_j);
-        let mut eq_r_i = vec![Ext3::ZERO; 1usize << rv_s];
-        fill_eq_table(r_i, &mut eq_r_i);
-        let mut eq_r_b = vec![Ext3::ZERO; batch_count];
-        fill_eq_table(r_b, &mut eq_r_b);
-        let g2 = gamma_word * gamma_word;
-
-        // Data half (`b = 0`): batched WPRG transpose weights.
-        for inst in 0..batch_count {
-            let inst_scale = scale_data * eq_r_b[inst];
-            for (i, (_, sides)) in rows.iter().enumerate() {
-                let ei = inst_scale * eq_r_i[i];
-                let coeffs = [ei, ei * gamma_word, ei * g2];
-                for (side, &coeff) in coeffs.iter().enumerate() {
-                    for &(w, op) in &sides[side] {
-                        let base = ((inst << wv_s) | w) << 6;
-                        for dst_bit in 0..64 {
-                            if let Some(src_bit) = op.src_bit(dst_bit) {
-                                w_tbl[base | src_bit] ^= coeff * eq_r_j[dst_bit];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Blinding half (`b = 1`): WPRG blinding quadrants 0, 1, 2 across unified `r_rows`.
-        let mut eq_r_rows_lo = vec![Ext3::ZERO; 1usize << mv];
-        fill_eq_table(&r_rows[..mv], &mut eq_r_rows_lo);
-        let scale_blind = r_rb * pad_tail;
-        for i in 0..(1usize << mv) {
-            let si = scale_blind * eq_r_rows_lo[i];
-            let base_a = b1_off | (i << 6);
-            let base_b = b1_off | ((quad_stride + i) << 6);
-            let base_c = b1_off | ((2 * quad_stride + i) << 6);
-            for j in 0..64 {
-                let wij = si * eq_r_j[j];
-                w_tbl[base_a | j] ^= wij;
-                w_tbl[base_b | j] ^= gamma_word * wij;
-                w_tbl[base_c | j] ^= g2 * wij;
-            }
-        }
-
-        // Data half (`b = 0`): batched ShoutRead weights.
-        if vk.shout.enabled() {
-            let rvars_s = vk.shout.read_vars();
-            let log_t = vk.shout.log_table;
-            let mut eq_js = [Ext3::ZERO; 64];
-            fill_eq_table(&tau_j_shout, &mut eq_js);
-            for inst in 0..batch_count {
-                for k in 0..vk.shout.num_reads {
-                    let (aw, vw) = vk.shout.read_pair(k);
-                    let k_tot = (inst << rvars_s) | k;
-                    let aw_tot = (inst << wv_s) | aw;
-                    let vw_tot = (inst << wv_s) | vw;
-                    let ek_tau = eq_at_index(&tau_k_shout, k_tot);
-                    let ek_gkr = eq_at_index(&r_gkr_k, k_tot);
-                    for j in 0..64 {
-                        w_tbl[(vw_tot << 6) | j] ^= beta_sv * ek_tau * eq_js[j];
-                    }
-                    for b in 0..log_t {
-                        w_tbl[(aw_tot << 6) | b] ^= beta_sa * ek_gkr * eq_at_index(&r_gkr_b, b);
-                    }
-                    for j in log_t..64 {
-                        w_tbl[(aw_tot << 6) | j] ^= beta_shi * ek_tau * eq_js[j];
-                    }
-                }
-            }
-        }
-
-        // Data half (`b = 0`): batched Public I/O weights.
-        let mut eq_jp = [Ext3::ZERO; 64];
-        fill_eq_table(&tau_j_pub, &mut eq_jp);
-        let mut eta_b_pow = Ext3::ONE;
-        for (inst, pub_words) in pub_words_batch.iter().enumerate() {
-            let mut eta_p_pow = Ext3::ONE;
-            for &(w_idx, _) in *pub_words {
-                let base = ((inst << wv_s) | (w_idx as usize)) << 6;
-                let sc = beta_pub * eta_b_pow * eta_p_pow;
-                for j in 0..64 {
-                    w_tbl[base | j] ^= sc * eq_jp[j];
-                }
-                eta_p_pow *= eta_pub;
-            }
-            eta_b_pow *= eta_batch;
-        }
-
-        let mut m_tbl = Vec::with_capacity(inner_size);
-        for &word in data_words.iter().chain(&blind_words) {
-            for j in 0..64 {
-                m_tbl.push(Ext3::from_bit(((word >> j) & 1) == 1));
-            }
-        }
+        // 4. Unified Inner Sumcheck (bucketed 6 bit rounds -> compact `2^{wv_total + 1}` tail).
+        let beta_sv = t.challenge_nonzero(&h);
+        let beta_sa = t.challenge_nonzero(&h);
+        let beta_shi = t.challenge_nonzero(&h);
+        let beta_pub = t.challenge_nonzero(&h);
 
         let mask = InnerMask::new(&mask_coeffs, inner_vars);
         let mask_sum = mask.hypercube_sum();
-        // Test-only cheat: publish `G + e` for the mask sum (then fix up `g(rho)` below).
         #[cfg(test)]
-        let forge_e = hvzk_tests::FORGE_MASK_SUM.with(|f| f.get());
+        let forge_e = P::forge_mask_sum_override();
         #[cfg(test)]
-        let mask_sum = mask_sum ^ forge_e.unwrap_or(Ext3::ZERO);
-        proof.extend_from_slice(&mask_sum.to_bytes());
-        t.absorb_ext3(&h, TAG_ZK_MASK_SUM, &[mask_sum]);
-        let zk_lambda = t.challenge_nonzero_ext3(&h);
+        let mask_sum = mask_sum ^ forge_e.unwrap_or(P::F::ZERO);
+        P::push_elem(mask_sum, &mut proof);
+        t.absorb_elems(&h, TAG_ZK_MASK_SUM, &[mask_sum]);
+        let zk_lambda = t.challenge_nonzero(&h);
 
-        let (rho, seg_val, mask_eval) =
-            masked_inner_sumcheck(w_tbl, m_tbl, &mask, zk_lambda, |c0, c2| {
-                proof.extend_from_slice(&c0.to_bytes());
-                proof.extend_from_slice(&c2.to_bytes());
-                t.absorb_ext3(&h, TAG_INNER_RD, &[c0, c2]);
-                t.challenge_ext3(&h)
-            });
-        proof.extend_from_slice(&seg_val.to_bytes());
-        t.absorb_ext3(&h, TAG_SEG_VAL, &[seg_val]);
-        // The cheat's `e` reaches the verifier's last inner claim as `lambda e prod rho`; claiming
-        // `g(rho) + e prod rho` passes the inner check, so only the `g(rho)` binding can catch it.
+        let (rho, seg_val, mask_eval) = run_masked_inner_sumcheck_low_ram::<P>(
+            &mut t,
+            &mut proof,
+            &vk,
+            rows.as_ref().unwrap(),
+            &data_words,
+            &blind_words,
+            pub_words_batch,
+            batch_count,
+            wv_s,
+            wv_total,
+            rv_s,
+            mv,
+            quad_stride,
+            r_j,
+            r_i,
+            r_b,
+            r_rows,
+            r_rb,
+            scale_data,
+            pad_tail,
+            gamma_word,
+            &tau_k_shout,
+            &tau_j_shout,
+            &r_gkr_b,
+            &r_gkr_k,
+            &tau_j_pub,
+            eta_pub,
+            eta_batch,
+            beta_sv,
+            beta_sa,
+            beta_shi,
+            beta_pub,
+            &mask,
+            zk_lambda,
+        );
+        P::push_elem(seg_val, &mut proof);
+        t.absorb_elems(&h, TAG_SEG_VAL, &[seg_val]);
         #[cfg(test)]
-        let mask_eval = mask_eval ^ forge_e.map_or(Ext3::ZERO, |e| rho.iter().fold(e, |acc, &r| acc * r));
-        proof.extend_from_slice(&mask_eval.to_bytes());
-        t.absorb_ext3(&h, TAG_ZK_MASK_EVAL, &[mask_eval]);
+        let mask_eval =
+            mask_eval ^ forge_e.map_or(P::F::ZERO, |e| rho.iter().fold(e, |acc, &r| acc * r));
+        P::push_elem(mask_eval, &mut proof);
+        t.absorb_elems(&h, TAG_ZK_MASK_EVAL, &[mask_eval]);
 
         let rho_w = &rho[6..6 + wv_total];
         let rho_b = rho[6 + wv_total];
-        // A zero challenge would make the mask's `P_k` vanish; resample (probability `2^-192`).
-        if rho_b.is_zero() || rho_b == Ext3::ONE || !eq_spans_gf192(rho_w) || rho.iter().any(|r| r.is_zero()) {
+        if rho_b.is_zero()
+            || rho_b == P::F::ONE
+            || !eq_spans_ext(rho_w)
+            || rho.iter().any(|r| r.is_zero())
+        {
             continue;
         }
 
-        // 5. Wiedemann-Tower Galois–Vandermonde Ring-Switching (`s[0..64]` hidden unconditionally).
+        // 5. Wiedemann-Tower Galois–Vandermonde Ring-Switching.
         let z_hi = &rho[6..6 + wv_total + 1];
-        let mut eq_zhi = vec![Ext3::ZERO; 1usize << (wv_total + 1)];
-        fill_eq_table(z_hi, &mut eq_zhi);
-        let mut s_vec = [Ext3::ZERO; 64];
+        let mut eq_zhi = vec![P::F::ZERO; 1usize << (wv_total + 1)];
+        fill_eq_table_f(z_hi, &mut eq_zhi);
+        let mut s_vec = [P::F::ZERO; 64];
         for (y, &word) in data_words.iter().chain(&blind_words).enumerate() {
             let ey = eq_zhi[y];
             let mut bits = word;
@@ -996,102 +2276,352 @@ pub fn prove_solana_slab_batch(
         }
         let s_start = proof.len();
         for su in s_vec {
-            proof.extend_from_slice(&su.to_bytes());
+            P::push_elem(su, &mut proof);
         }
-        t.absorb(&h, TAG_RS_S, &proof[s_start..]);
-        let alpha_rs = t.challenge_nonzero_ext3(&h);
-        let zk_mu = t.challenge_nonzero_ext3(&h);
+        // No `continue` remains after the span check above; free circuit rows and witness words
+        // before BaseFold allocates `w_rs`, `p_gamma`, `code_cur`, and inner Merkle trees.
+        drop(rows.take());
+        drop(data_words);
+        drop(blind_words);
+        t.absorb_bytes(&h, TAG_RS_S, &proof[s_start..]);
+        let alpha_rs = t.challenge_nonzero(&h);
+        let zk_mu = t.challenge_nonzero(&h);
 
         // 6. Interleaved mask fold + Lockstep BaseFold sumcheck & Merkle commitments.
-        // Weight: ring switch on `M`, plus `mu * L` on the HVZK mask block.
-        let mut w_rs = vec![Ext3::ZERO; 1usize << m];
-        for y in 0..(1usize << (wv_total + 1)) {
-            w_rs[y] = eval_phi(alpha_rs, eq_zhi[y]);
-        }
-        let mut mono = [Ext3::ZERO; ZK_MASK_MAX_COEFFS];
-        zk_mask_monomials(&rho, &mut mono);
-        for v in 0..mask_coeffs.len() {
-            for limb in 0..3 {
-                w_rs[mask_off + ((limb << 6) | v)] = zk_mu * zk_mask_limb_basis(limb) * mono[v];
+        let mut w_rs = vec![P::F::ZERO; 1usize << m];
+        let active_y = 1usize << (wv_total + 1);
+        #[cfg(not(target_arch = "wasm32"))]
+        if active_y >= 2_048 {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8);
+            let chunk = active_y.div_ceil(n_threads);
+            let eq_ref = &eq_zhi[..active_y];
+            std::thread::scope(|s| {
+                for (w_chunk, eq_chunk) in w_rs[..active_y].chunks_mut(chunk).zip(eq_ref.chunks(chunk)) {
+                    s.spawn(move || {
+                        for (dst, &ez) in w_chunk.iter_mut().zip(eq_chunk) {
+                            *dst = eval_phi_f(alpha_rs, ez);
+                        }
+                    });
+                }
+            });
+        } else {
+            for y in 0..active_y {
+                w_rs[y] = eval_phi_f(alpha_rs, eq_zhi[y]);
             }
         }
-        let mut mask_claim = Ext3::ZERO;
+        #[cfg(target_arch = "wasm32")]
+        for y in 0..active_y {
+            w_rs[y] = eval_phi_f(alpha_rs, eq_zhi[y]);
+        }
+        drop(eq_zhi);
+        let mut mono = [P::F::ZERO; ZK_MASK_MAX_COEFFS];
+        zk_mask_monomials_f(&rho, &mut mono);
+        for v in 0..mask_coeffs.len() {
+            for limb in 0..P::F::LIMBS {
+                w_rs[mask_off + ((limb << 6) | v)] = zk_mu * P::F::limb_basis(limb) * mono[v];
+            }
+        }
+        let mut mask_claim = P::F::ZERO;
         for (om, wr) in omega.iter().zip(&w_rs) {
             mask_claim ^= *om * *wr;
         }
-        proof.extend_from_slice(&mask_claim.to_bytes());
-        t.absorb_ext3(&h, TAG_BF_MASK, &[mask_claim]);
-        let gamma_bf = t.challenge_nonzero_ext3(&h);
+        P::push_elem(mask_claim, &mut proof);
+        t.absorb_elems(&h, TAG_BF_MASK, &[mask_claim]);
+        let gamma_bf = t.challenge_nonzero(&h);
 
-        let mut p_gamma: Vec<Ext3> = p_m
+        let pre_gamma_bf = gamma_bf.pre_mul();
+        let mut p_gamma: Vec<P::F> = p_m
             .iter()
             .zip(&omega)
-            .map(|(&pm, &om)| Ext3::from_gf64(pm) ^ (gamma_bf * om))
+            .map(|(&pm, &om)| P::F::from_gf64(pm) ^ P::F::pre_mul_apply(&pre_gamma_bf, om))
             .collect();
-        let mut code_cur: Vec<Ext3> = code_m
-            .iter()
-            .zip(&code_omega)
-            .map(|(&cm, &co)| Ext3::from_gf64(cm) ^ (gamma_bf * co))
-            .collect();
+        drop(p_m);
+        drop(omega);
 
         let total_folds = params.total_folds();
-        let mut inner_trees: Vec<(Vec<Ext3>, MerkleTree)> = Vec::new();
+        let mut inner_trees: Vec<(Vec<P::F>, MerkleTree<P>)> = Vec::with_capacity(params.num_trees - 1);
         let mut tree_idx = 0usize;
         let mut next_commit_step = params.fold_schedule[0];
+        let mut code_cur: Option<Vec<P::F>> = None;
 
         for step in 0..total_folds {
             let [c0, c2] = quad_round_msg(&p_gamma, &w_rs);
-            proof.extend_from_slice(&c0.to_bytes());
-            proof.extend_from_slice(&c2.to_bytes());
-            t.absorb_ext3(&h, TAG_BF_RD, &[c0, c2]);
-            let r = t.challenge_ext3(&h);
+            P::push_elem(c0, &mut proof);
+            P::push_elem(c2, &mut proof);
+            t.absorb_elems(&h, TAG_BF_RD, &[c0, c2]);
+            let r = t.challenge(&h);
 
-            p_gamma = fold_ext3_vec(&p_gamma, r);
-            w_rs = fold_ext3_vec(&w_rs, r);
-            code_cur = (0..code_cur.len() / 2)
-                .map(|j| fold_pair(code_cur[2 * j], code_cur[2 * j + 1], dom.twiddle(step, j), r))
-                .collect();
+            p_gamma = fold_ext_vec(&p_gamma, r);
+            w_rs = fold_ext_vec(&w_rs, r);
+            let pre_r = r.pre_fold();
+            let next_code: Vec<P::F> = if step == 0 {
+                if let Some(cw) = code_w_opt.as_deref() {
+                    let mut folded = vec![P::F::ZERO; n_leaves0];
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if n_leaves0 >= 8_192 {
+                        let n_threads = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(4)
+                            .min(8);
+                        let chunk = n_leaves0.div_ceil(n_threads);
+                        let dom_ref = &dom;
+                        let cm_ref = &code_m;
+                        std::thread::scope(|s| {
+                            for (tid, out_chunk) in folded.chunks_mut(chunk).enumerate() {
+                                let j_start = tid * chunk;
+                                s.spawn(move || {
+                                    let pre_r_local = r.pre_fold();
+                                    let pre_g_local = gamma_bf.pre_mul();
+                                    for (k, dst) in out_chunk.iter_mut().enumerate() {
+                                        let j = j_start + k;
+                                        let tw = dom_ref.twiddle(0, j);
+                                        let fm = P::F::pre_fold_pair_gf64(
+                                            &pre_r_local,
+                                            cm_ref[2 * j],
+                                            cm_ref[2 * j + 1],
+                                            tw,
+                                        );
+                                        let fw = P::F::pre_fold_pair(
+                                            &pre_r_local,
+                                            cw[2 * j],
+                                            cw[2 * j + 1],
+                                            tw,
+                                        );
+                                        *dst = fm ^ P::F::pre_mul_apply(&pre_g_local, fw);
+                                    }
+                                });
+                            }
+                        });
+                    } else {
+                        for (j, dst) in folded.iter_mut().enumerate() {
+                            let tw = dom.twiddle(0, j);
+                            let fm =
+                                P::F::pre_fold_pair_gf64(&pre_r, code_m[2 * j], code_m[2 * j + 1], tw);
+                            let fw = P::F::pre_fold_pair(&pre_r, cw[2 * j], cw[2 * j + 1], tw);
+                            *dst = fm ^ P::F::pre_mul_apply(&pre_gamma_bf, fw);
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    for (j, dst) in folded.iter_mut().enumerate() {
+                        let tw = dom.twiddle(0, j);
+                        let fm =
+                            P::F::pre_fold_pair_gf64(&pre_r, code_m[2 * j], code_m[2 * j + 1], tw);
+                        let fw = P::F::pre_fold_pair(&pre_r, cw[2 * j], cw[2 * j + 1], tw);
+                        *dst = fm ^ P::F::pre_mul_apply(&pre_gamma_bf, fw);
+                    }
+                    folded
+                } else {
+                    // Stream `omega_coeffs` per block (`<= 4` workers × `2.5 MiB` transient) while
+                    // reading cached `code_m` so `S128 m=16` peak heap stays strictly `< 45 MiB`!
+                    let oc = omega_coeffs_opt.as_deref().unwrap();
+                    let block_m = 1usize << m;
+                    let n_blocks = 1usize << (d0 - m);
+                    let leaves_per_block = block_m >> 1;
+                    let mut folded = vec![P::F::ZERO; n_leaves0];
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let workers = n_blocks.min(4);
+                        let blocks_per_worker = n_blocks.div_ceil(workers);
+                        let dom_ref = &dom;
+                        let cm_ref = &code_m;
+                        std::thread::scope(|s| {
+                            for (wid, out_grp) in
+                                folded.chunks_mut(blocks_per_worker * leaves_per_block).enumerate()
+                            {
+                                let u_start = wid * blocks_per_worker;
+                                s.spawn(move || {
+                                    let pre_r_local = r.pre_fold();
+                                    let pre_g_local = gamma_bf.pre_mul();
+                                    let mut blk_w = vec![P::F::ZERO; block_m];
+                                    for (local_u, out_blk) in
+                                        out_grp.chunks_mut(leaves_per_block).enumerate()
+                                    {
+                                        let u = u_start + local_u;
+                                        encode_coset_block_ext(oc, u, dom_ref, &mut blk_w);
+                                        let j_base = u * leaves_per_block;
+                                        for (jl, dst) in out_blk.iter_mut().enumerate() {
+                                            let j = j_base + jl;
+                                            let tw = dom_ref.twiddle(0, j);
+                                            let fm = P::F::pre_fold_pair_gf64(
+                                                &pre_r_local,
+                                                cm_ref[2 * j],
+                                                cm_ref[2 * j + 1],
+                                                tw,
+                                            );
+                                            let fw = P::F::pre_fold_pair(
+                                                &pre_r_local,
+                                                blk_w[2 * jl],
+                                                blk_w[2 * jl + 1],
+                                                tw,
+                                            );
+                                            *dst = fm ^ P::F::pre_mul_apply(&pre_g_local, fw);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let mut blk_w = vec![P::F::ZERO; block_m];
+                        for u in 0..n_blocks {
+                            encode_coset_block_ext(oc, u, &dom, &mut blk_w);
+                            let j_base = u * leaves_per_block;
+                            for jl in 0..leaves_per_block {
+                                let j = j_base + jl;
+                                let tw = dom.twiddle(0, j);
+                                let fm = P::F::pre_fold_pair_gf64(
+                                    &pre_r,
+                                    code_m[2 * j],
+                                    code_m[2 * j + 1],
+                                    tw,
+                                );
+                                let fw = P::F::pre_fold_pair(
+                                    &pre_r,
+                                    blk_w[2 * jl],
+                                    blk_w[2 * jl + 1],
+                                    tw,
+                                );
+                                folded[j] = fm ^ P::F::pre_mul_apply(&pre_gamma_bf, fw);
+                            }
+                        }
+                    }
+                    folded
+                }
+            } else {
+                let prev: &[P::F] = match &code_cur {
+                    Some(v) => v.as_slice(),
+                    None => inner_trees.last().unwrap().0.as_slice(),
+                };
+                let half_n = prev.len() / 2;
+                let mut folded = vec![P::F::ZERO; half_n];
+                #[cfg(not(target_arch = "wasm32"))]
+                if half_n >= 8_192 {
+                    let n_threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(8);
+                    let chunk = half_n.div_ceil(n_threads);
+                    let dom_ref = &dom;
+                    std::thread::scope(|s| {
+                        for (tid, out_chunk) in folded.chunks_mut(chunk).enumerate() {
+                            let j_start = tid * chunk;
+                            s.spawn(move || {
+                                let pre_r_local = r.pre_fold();
+                                for (k, dst) in out_chunk.iter_mut().enumerate() {
+                                    let j = j_start + k;
+                                    *dst = P::F::pre_fold_pair(
+                                        &pre_r_local,
+                                        prev[2 * j],
+                                        prev[2 * j + 1],
+                                        dom_ref.twiddle(step, j),
+                                    );
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for (j, dst) in folded.iter_mut().enumerate() {
+                        *dst = P::F::pre_fold_pair(&pre_r, prev[2 * j], prev[2 * j + 1], dom.twiddle(step, j));
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                for (j, dst) in folded.iter_mut().enumerate() {
+                    *dst = P::F::pre_fold_pair(&pre_r, prev[2 * j], prev[2 * j + 1], dom.twiddle(step, j));
+                }
+                folded
+            };
+            code_cur = Some(next_code);
 
             if step + 1 == next_commit_step && tree_idx + 1 < params.num_trees {
                 tree_idx += 1;
-                let leaves: Vec<Digest> = code_cur
-                    .chunks_exact(4)
-                    .map(|ch| hash_inner_leaf_4(&h, &[ch[0], ch[1], ch[2], ch[3]]))
-                    .collect();
-                let tree = MerkleTree::build(leaves);
+                let committed = code_cur.take().unwrap();
+                let n_inner_leaves = committed.len() / 4;
+                let d_bytes = P::DIGEST_BYTES;
+                let mut leaves = vec![0u8; n_inner_leaves * d_bytes];
+                #[cfg(not(target_arch = "wasm32"))]
+                if n_inner_leaves >= 2_048 {
+                    let n_threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(8);
+                    let chunk = n_inner_leaves.div_ceil(n_threads);
+                    let com_ref = &committed;
+                    std::thread::scope(|s| {
+                        for (tid, out_chunk) in leaves.chunks_mut(chunk * d_bytes).enumerate() {
+                            let l_start = tid * chunk;
+                            let count = out_chunk.len() / d_bytes;
+                            s.spawn(move || {
+                                for k in 0..count {
+                                    let i = (l_start + k) * 4;
+                                    let dig = P::hash_inner4(&[
+                                        com_ref[i],
+                                        com_ref[i + 1],
+                                        com_ref[i + 2],
+                                        com_ref[i + 3],
+                                    ]);
+                                    out_chunk[k * d_bytes..(k + 1) * d_bytes]
+                                        .copy_from_slice(&dig[..d_bytes]);
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for (k, ch) in committed.chunks_exact(4).enumerate() {
+                        let dig = P::hash_inner4(&[ch[0], ch[1], ch[2], ch[3]]);
+                        leaves[k * d_bytes..(k + 1) * d_bytes].copy_from_slice(&dig[..d_bytes]);
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                for (k, ch) in committed.chunks_exact(4).enumerate() {
+                    let dig = P::hash_inner4(&[ch[0], ch[1], ch[2], ch[3]]);
+                    leaves[k * d_bytes..(k + 1) * d_bytes].copy_from_slice(&dig[..d_bytes]);
+                }
+                let tree = MerkleTree::<P>::build(leaves);
                 let root_t = tree.root();
-                proof.extend_from_slice(&root_t);
-                t.absorb_digest(&h, TAG_BF_ROOT, &root_t);
-                inner_trees.push((code_cur.clone(), tree));
+                proof.extend_from_slice(&root_t[..P::DIGEST_BYTES]);
+                t.absorb_bytes(&h, TAG_BF_ROOT, &root_t[..P::DIGEST_BYTES]);
+                inner_trees.push((committed, tree));
                 next_commit_step += params.fold_schedule[tree_idx];
             }
         }
+        drop(code_cur);
 
         let mut final_coeffs = p_gamma;
-        xor_transform_ext3(&mut final_coeffs);
+        xor_transform_f(&mut final_coeffs);
         let fc_start = proof.len();
         for &c in &final_coeffs {
-            proof.extend_from_slice(&c.to_bytes());
+            P::push_elem(c, &mut proof);
         }
-        t.absorb(&h, TAG_BF_FINAL, &proof[fc_start..]);
+        t.absorb_bytes(&h, TAG_BF_FINAL, &proof[fc_start..]);
 
-        // 7. PoW grinding + sorted deduplicated Stage-0 & inner Octopus openings.
-        let pow_nonce = grind_pow_host(&t, params.pow_bits);
+        // 7. PoW grinding + streaming Stage-0 & inner Octopus openings.
+        let pow_nonce = grind_pow_generic(t.state_slice(), P::T::pow_domain(), params.pow_bits);
         proof.extend_from_slice(&pow_nonce.to_le_bytes());
-        assert!(t.verify_pow(&h, params.pow_bits, pow_nonce));
+        assert!(t.check_pow(&h, params.pow_bits, pow_nonce));
 
-        let mut q_buf = [0u32; MAX_QUERIES];
-        let unique_q = t.sample_sorted_unique_queries(&h, params.stage0_leaves(), params.queries, &mut q_buf);
+        let mut q_buf = [0u32; MAX_QUERIES_S128];
+        let unique_q = t.sample_queries(&h, params.stage0_leaves(), params.queries, &mut q_buf);
         let mut active: Vec<usize> = q_buf[..unique_q].iter().map(|&q| q as usize).collect();
 
-        for &q in &active {
-            proof.extend_from_slice(&code_m[2 * q].to_bytes());
-            proof.extend_from_slice(&code_m[2 * q + 1].to_bytes());
-            proof.extend_from_slice(&code_omega[2 * q].to_bytes());
-            proof.extend_from_slice(&code_omega[2 * q + 1].to_bytes());
-            proof.extend_from_slice(&salts0[q]);
-        }
-        tree0.emit_octopus_siblings(&active, &mut proof);
+        emit_stage0_openings_and_octopus_cached::<P>(
+            &code_m,
+            code_w_opt.as_deref(),
+            omega_coeffs_opt.as_deref(),
+            &dom,
+            n_leaves0,
+            salts_seed,
+            &upper_tree,
+            &active,
+            &mut proof,
+        );
+        drop(code_m);
+        drop(code_w_opt);
+        drop(omega_coeffs_opt);
+        drop(upper_tree);
 
         for (stage_code, stage_tree) in &inner_trees {
             let mut next_active = Vec::with_capacity(active.len());
@@ -1105,7 +2635,7 @@ pub fn prove_solana_slab_batch(
                 }
                 for slot in 0..4 {
                     if !present[slot] {
-                        proof.extend_from_slice(&stage_code[4 * fib + slot].to_bytes());
+                        P::push_elem(stage_code[4 * fib + slot], &mut proof);
                     }
                 }
                 next_active.push(fib);
@@ -1124,8 +2654,7 @@ pub fn prove_solana_slab_batch(
     }
 }
 
-/// Host builder for a canonical 36-byte Lean `WPRG` v1 binary circuit (exact mirror of
-/// `PanZk.Zkvm.WordCompile.encodeWordCircuitWprg`).
+/// Host builder for a canonical 36-byte Lean `WPRG` v1 binary circuit.
 pub struct LeanWprgBuilder {
     pub num_words: usize,
     pub input_words: usize,
@@ -1157,7 +2686,6 @@ impl LeanWprgBuilder {
         self.rows.push(([ca, cb, cc], [ta, tb, tc]));
     }
 
-    /// Encode into exact 36-byte-header Lean `WPRG` v1 format.
     pub fn encode(&self) -> Vec<u8> {
         let num_and_rows = self.rows.len();
         let num_lins = 3 * num_and_rows;
@@ -1200,10 +2728,8 @@ impl LeanWprgBuilder {
     }
 }
 
-/// One unrolled AND row: side constants and `(word, op)` terms.
 pub type HostRow = ([u64; 3], [Vec<(usize, LeanShiftOp)>; 3]);
 
-/// `(A, B, C)` of `row` on `words`.
 pub fn eval_host_row(row: &HostRow, words: &[u64]) -> [u64; 3] {
     let (consts, sides) = row;
     let mut out = *consts;
@@ -1215,7 +2741,6 @@ pub fn eval_host_row(row: &HostRow, words: &[u64]) -> [u64; 3] {
     out
 }
 
-/// Every row satisfies `(A & B) ^ C = 0` on `words`.
 pub fn host_rows_hold(rows: &[HostRow], words: &[u64]) -> bool {
     rows.iter().all(|row| {
         let [a, b, c] = eval_host_row(row, words);
@@ -1233,9 +2758,6 @@ fn decode_terms(bytes: &[u8]) -> Vec<(u32, LeanShiftOp)> {
         .collect()
 }
 
-/// Every row `0..row_span` of a circuit as the prover's outer zerocheck sees it: a `WPRG`
-/// circuit's rows, or an `SLBC` circuit's flat rows at `flat_base + i` and every block instance
-/// row at `row_base | (r << tpl_vars) | t`, with the padding rows empty.
 pub fn host_rows(vk: &VkView<'_>) -> Vec<HostRow> {
     let empty = || ([0u64; 3], [Vec::new(), Vec::new(), Vec::new()]);
     let flat_row = |i: usize| -> HostRow {
@@ -1278,7 +2800,6 @@ pub fn host_rows(vk: &VkView<'_>) -> Vec<HostRow> {
     rows
 }
 
-/// Row-major CSR of lowered rows, as `WPRG` and `SLIR` block records store them.
 #[derive(Default)]
 struct CsrRows {
     consts: Vec<u64>,
@@ -1325,7 +2846,6 @@ struct BlockRec {
     rows: CsrRows,
 }
 
-/// [`LowerSink`] writing the canonical `SLIR` of a lowering walk.
 #[derive(Default)]
 struct SlirBuilder {
     flat: CsrRows,
@@ -1357,8 +2877,7 @@ impl LowerSink for SlirBuilder {
     }
 }
 
-/// Encode the Solana VK payload `[slbc_len: u32][SLBC][SLIR]` of a Lean `SLBC` v1/v2 circuit and
-/// return `(payload, vk_digest)`. The payload passes the same check `OP_FREEZE_VK` runs.
+/// Encode the Solana VK payload `[slbc_len: u32][SLBC][SLIR]` of a Lean `SLBC` v1/v2 circuit.
 pub fn encode_slbc_vk_payload(slbc: &[u8]) -> Result<(Vec<u8>, Digest), SlbcError> {
     let hdr = SlbcHeader::parse(slbc)?;
     let mut sink = SlirBuilder::default();
@@ -1432,7 +2951,6 @@ pub fn encode_slbc_vk_payload(slbc: &[u8]) -> Result<(Vec<u8>, Digest), SlbcErro
     Ok((out, digest))
 }
 
-/// One template or flat row side with its terms decoded.
 #[derive(Clone)]
 struct HostSide {
     konst: u64,
@@ -1445,7 +2963,6 @@ fn host_side(s: &LSide<'_>) -> HostSide {
     HostSide { konst: s.constant(), terms }
 }
 
-/// Fix word `target` bit by bit from bit `0` so that `eval(words)` satisfies its AND row.
 fn solve_def(w: &mut [u64], target: usize, eval: impl Fn(&[u64]) -> [u64; 3]) {
     let mut val = 0u64;
     for bit in 0..64 {
@@ -1456,8 +2973,6 @@ fn solve_def(w: &mut [u64], target: usize, eval: impl Fn(&[u64]) -> [u64; 3]) {
     w[target] = val;
 }
 
-/// [`LowerSink`] solving the extended witness: every defining row in walk order, flat rows when
-/// emitted and block rows instance by instance at the end of their block.
 struct WitnessSolver {
     w: Vec<u64>,
     open: Option<(u32, u32, Vec<BlockRef>, Vec<([HostSide; 3], Option<u32>)>)>,
@@ -1514,8 +3029,6 @@ impl LowerSink for WitnessSolver {
     }
 }
 
-/// Extend a Lean witness (`numWords` words) to the lowered circuit's witness: address and operand
-/// projections, bit-select and multiplexer words, and the `IntMul` Horner records.
 pub fn extend_slbc_witness(slbc: &[u8], lean: &[u64]) -> Result<Vec<u64>, SlbcError> {
     let hdr = SlbcHeader::parse(slbc)?;
     if lean.len() != hdr.num_words {
@@ -1530,13 +3043,10 @@ pub fn extend_slbc_witness(slbc: &[u8], lean: &[u64]) -> Result<Vec<u64>, SlbcEr
     Ok(solver.w)
 }
 
-/// Why [`prove_slbc_for_sbf`] produced no proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlbcProveError {
     Circuit(SlbcError),
-    /// No witnesses, more than [`MAX_BATCH_COUNT`], or not a power of two.
     BatchSize,
-    /// Witness `k` has the wrong length or violates the circuit (`Sat` fails).
     Unsatisfied(usize),
 }
 
@@ -1546,20 +3056,26 @@ impl From<SlbcError> for SlbcProveError {
     }
 }
 
-/// A `SolanaKeccakSlab` proof of `B` statements of one `SLBC` circuit, with its VK payload and
-/// the pinned public words of each statement (the circuit's `pubIoWords`, in order).
 pub struct SlbcSbfProof {
     pub vk_payload: Vec<u8>,
     pub proved: ProvedSlab,
     pub pub_words: Vec<Vec<(u16, u64)>>,
 }
 
-/// Prove `B = lean_witnesses.len()` (`1, 2, 4` or `8`) satisfying Lean witnesses of one `SLBC`
-/// v1/v2 circuit as one `SolanaKeccakSlab` proof that the `#![no_std]` crank verifies against the
-/// payload from [`encode_slbc_vk_payload`], blinded from `entropy` ([`os_entropy`] for production).
+/// Prove `B` statements of one `SLBC` v1/v2 circuit under `Everyday80`.
 pub fn prove_slbc_for_sbf(
     slbc: &[u8],
     lean_witnesses: &[&[u64]],
+    entropy: &[u8; 32],
+) -> Result<SlbcSbfProof, SlbcProveError> {
+    prove_slbc_for_sbf_with_tier(slbc, lean_witnesses, SolanaSecurityTier::Everyday80, entropy)
+}
+
+/// Prove `B` statements of one `SLBC` v1/v2 circuit under an explicit [`SolanaSecurityTier`].
+pub fn prove_slbc_for_sbf_with_tier(
+    slbc: &[u8],
+    lean_witnesses: &[&[u64]],
+    tier: SolanaSecurityTier,
     entropy: &[u8; 32],
 ) -> Result<SlbcSbfProof, SlbcProveError> {
     let b = lean_witnesses.len();
@@ -1588,12 +3104,10 @@ pub fn prove_slbc_for_sbf(
     }
     let ext_refs: Vec<&[u64]> = exts.iter().map(Vec::as_slice).collect();
     let pub_refs: Vec<&[(u16, u64)]> = pub_words.iter().map(Vec::as_slice).collect();
-    let proved = prove_solana_slab_batch(&vk_payload, &ext_refs, &pub_refs, entropy);
+    let proved = prove_solana_slab_batch_with_tier(&vk_payload, &ext_refs, &pub_refs, tier, entropy);
     Ok(SlbcSbfProof { vk_payload, proved, pub_words })
 }
 
-/// One linear form `constant ^ XOR_k op_k(word_k)` of an [`SlbcBuilder`] circuit (terms index
-/// codes inside a block template).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlbcLin {
     pub constant: u64,
@@ -1609,15 +3123,12 @@ impl SlbcLin {
     }
 }
 
-/// `SLBC` `ShoutTable`: `2^addr_bits` rows of `tuple` words, public constants (row-major) or a
-/// witness slice starting at word `off`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlbcTable {
     Public { addr_bits: u32, tuple: u32, rows: Vec<u64> },
     Witness { addr_bits: u32, tuple: u32, off: u32 },
 }
 
-/// `SLBC` `ShoutRead`: `table[addr]` equals `vals` (one form per tuple word).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlbcRead {
     pub table: u32,
@@ -1625,7 +3136,6 @@ pub struct SlbcRead {
     pub vals: Vec<SlbcLin>,
 }
 
-/// `SLBC` v2 `UniformRowBlock`: `count` instances of template AND rows and reads over `refs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlbcBlock {
     pub count: u32,
@@ -1635,9 +3145,6 @@ pub struct SlbcBlock {
     pub reads: Vec<SlbcRead>,
 }
 
-/// Host builder for Lean `SLBC` bytes in the layout `Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc`
-/// writes (v1 without blocks, v2 with). Encoding does not validate: [`encode_slbc_vk_payload`]
-/// does, exactly as the loader on chain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlbcBuilder {
     pub num_words: u32,
@@ -1714,15 +3221,15 @@ impl SlbcBuilder {
 
 #[cfg(test)]
 mod hvzk_tests {
-    //! GLM audit S-1: the inner sumcheck must not publish a deterministic functional of the witness.
     use super::*;
-    use crate::field::quad_next_claim;
-    use crate::slab::{verify_crank_step, zk_mask_limb_basis, zk_mask_monomials, zk_mask_weight_mle};
-    use crate::wire::*;
+    use crate::field::{eq_at_index, fill_eq_table, quad_next_claim};
+    use crate::pcs::{TIER_EVERYDAY80, TIER_STANDARD128};
+    use crate::slab::{
+        verify_crank_step, zk_mask_limb_basis, zk_mask_monomials, zk_mask_weight_mle,
+        zk_mask_weight_mle_f,
+    };
     use core::cell::{Cell, RefCell};
 
-    /// One inner round as the prover saw it: unmasked `(f0, f2)`, published `(c0, c2)`, and the
-    /// first two entries of the weight and word tables before the fold.
     #[derive(Clone, Copy)]
     pub(super) struct RoundTrace {
         pub f: [Ext3; 2],
@@ -1734,9 +3241,7 @@ mod hvzk_tests {
 
     std::thread_local! {
         pub(super) static INNER_TRACE: RefCell<Vec<RoundTrace>> = const { RefCell::new(Vec::new()) };
-        /// Every word the prover drew from its tape, in order, across attempts.
         pub(super) static TAPE_TRACE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-        /// Makes the prover publish `G + e` and the matching unbound `g(rho)` (see the prover).
         pub(super) static FORGE_MASK_SUM: Cell<Option<Ext3>> = const { Cell::new(None) };
     }
 
@@ -1748,11 +3253,10 @@ mod hvzk_tests {
         INNER_TRACE.with(|tr| core::mem::take(&mut *tr.borrow_mut()))
     }
 
-    /// Brute-force `g(x)` on any point (the polynomial as written, `x_i^2` included).
-    fn g_at(mask: &InnerMask, x: &[Ext3]) -> Ext3 {
+    fn g_at<F: SlabExt>(mask: &InnerMask<F>, x: &[F]) -> F {
         let n = x.len();
         let prod_except = |skip: Option<usize>| {
-            (0..n).filter(|&l| Some(l) != skip).fold(Ext3::ONE, |acc, l| acc * x[l])
+            (0..n).filter(|&l| Some(l) != skip).fold(F::ONE, |acc, l| acc * x[l])
         };
         let mut v = mask.a0 * prod_except(None);
         for i in 0..n {
@@ -1761,7 +3265,6 @@ mod hvzk_tests {
         v
     }
 
-    /// Test data (not prover randomness): a tape keyed by `tag` alone.
     fn ext_rng(tag: u8) -> ProverTape {
         ProverTape(XofRng::from_seed([tag; 32]))
     }
@@ -1776,7 +3279,6 @@ mod hvzk_tests {
         let mask = InnerMask::new(&coeffs, n);
         let lambda = rng.next_ext3();
 
-        // `G` against the brute-force hypercube sum.
         let mut g_sum = Ext3::ZERO;
         for x in 0..1usize << n {
             let pt: Vec<Ext3> = (0..n).map(|i| Ext3::from_bit((x >> i) & 1 == 1)).collect();
@@ -1796,19 +3298,19 @@ mod hvzk_tests {
         });
         let _ = take_trace();
         assert_eq!(rho, challenges);
-        assert_eq!(g_eval, g_at(&mask, &rho), "g(rho) from the round recurrence");
+        assert_eq!(g_eval, g_at(&mask, &rho));
         let mut mono = [Ext3::ZERO; ZK_MASK_MAX_COEFFS];
         zk_mask_monomials(&rho, &mut mono);
         let via_mono = coeffs.iter().zip(&mono).fold(Ext3::ZERO, |acc, (&c, &mv)| acc ^ (c * mv));
-        assert_eq!(g_eval, via_mono, "g(rho) as the committed-coefficient dot product");
+        assert_eq!(g_eval, via_mono);
         let mut eq_rho = vec![Ext3::ZERO; 1 << n];
         fill_eq_table(&rho, &mut eq_rho);
         let w_rho = w.iter().zip(&eq_rho).fold(Ext3::ZERO, |acc, (&a, &e)| acc ^ (a * e));
-        assert_eq!(claim, (w_rho * seg) ^ (lambda * g_eval), "chain ends at W(rho) M(rho) + lambda g(rho)");
+        assert_eq!(claim, (w_rho * seg) ^ (lambda * g_eval));
     }
 
     #[test]
-    fn mask_weight_mle_matches_dense_fold_and_limb_packing() {
+    fn mask_weight_mle_matches_dense_fold_and_limb_packing_for_ext3_and_ext5() {
         let mut rng = ext_rng(0xFA);
         let n = 15;
         let rho: Vec<Ext3> = (0..n).map(|_| rng.next_ext3()).collect();
@@ -1825,16 +3327,38 @@ mod hvzk_tests {
             }
         }
         let direct = coeffs.iter().zip(&mono).fold(Ext3::ZERO, |acc, (&c, &mv)| acc ^ (c * mv));
-        assert_eq!(packed, direct, "three GF(2^64) limbs against Y^limb weights rebuild the Ext3 dot");
+        assert_eq!(packed, direct);
         let r8: Vec<Ext3> = (0..8).map(|_| rng.next_ext3()).collect();
         let mut cur = dense_w;
         for &r in &r8 {
-            cur = fold_ext3_vec(&cur, r);
+            cur = fold_ext_vec(&cur, r);
         }
         assert_eq!(cur[0], zk_mask_weight_mle(&rho, &r8));
+
+        // Ext5 (5 limbs in 512 slots, 9 low fold vars).
+        let rho5: Vec<Ext5> = (0..n).map(|_| rng.next_ext5()).collect();
+        let coeffs5: Vec<Ext5> = (0..zk_mask_coeff_count(n)).map(|_| rng.next_ext5()).collect();
+        let mut mono5 = [Ext5::ZERO; ZK_MASK_MAX_COEFFS];
+        zk_mask_monomials_f(&rho5, &mut mono5);
+        let mut dense_w5 = vec![Ext5::ZERO; 512];
+        let mut packed5 = Ext5::ZERO;
+        for (v, c) in coeffs5.iter().enumerate() {
+            for limb in 0..5 {
+                let s = (limb << 6) | v;
+                dense_w5[s] = Ext5::limb_basis(limb) * mono5[v];
+                packed5 ^= Ext5::from_gf64(GF2_64(c.0[limb])) * dense_w5[s];
+            }
+        }
+        let direct5 = coeffs5.iter().zip(&mono5).fold(Ext5::ZERO, |acc, (&c, &mv)| acc ^ (c * mv));
+        assert_eq!(packed5, direct5);
+        let r9: Vec<Ext5> = (0..9).map(|_| rng.next_ext5()).collect();
+        let mut cur5 = dense_w5;
+        for &r in &r9 {
+            cur5 = fold_ext_vec(&cur5, r);
+        }
+        assert_eq!(cur5[0], zk_mask_weight_mle_f(&rho5, &r9));
     }
 
-    /// `w2 = w0 & w1` (public) plus a secret word `w3` that no row reads, as in the audit's toy.
     fn secret_word_circuit() -> Vec<u8> {
         let mut b = LeanWprgBuilder::new(2);
         let w2 = b.alloc_word();
@@ -1847,36 +3371,36 @@ mod hvzk_tests {
         host_verify_at(vk_payload, proof).map_err(|(_, e)| e)
     }
 
-    /// Crank to the end; on rejection, the step that rejected and its error code.
     fn host_verify_at(vk_payload: &[u8], proof: &ProvedSlab) -> Result<(), (u8, u32)> {
         let vk = VkView::parse(vk_payload).expect("payload parses");
+        let tier = proof.security_tier;
+        let payload_off = stage_payload_off_for_tier(tier).ok_or((0, ERR_PROOF_FORMAT))?;
+        let tail_len = vk.wprg.scratch_tail_bytes_for_tier(tier);
         let p = &proof.proof_bytes;
-        let mut stage = vec![0u8; STAGE_PAYLOAD_OFF + p.len() + vk.wprg.scratch_tail_bytes()];
+        let mut stage = vec![0u8; payload_off + p.len() + tail_len];
         stage[0..8].copy_from_slice(STAGE_MAGIC);
         stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&proof.vk_digest);
         stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&proof.statements_root);
-        stage[STAGE_TIER] = proof.security_tier;
+        stage[STAGE_TIER] = tier;
         stage[STAGE_PHASE] = PHASE_FROZEN;
         stage[STAGE_PROOF_LEN..STAGE_WRITTEN].copy_from_slice(&(p.len() as u32).to_le_bytes());
         stage[STAGE_BATCH_COUNT..STAGE_RESERVED].copy_from_slice(&proof.batch_count.to_le_bytes());
-        stage[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + p.len()].copy_from_slice(p);
+        stage[STAGE_TAIL_LEN..STAGE_MERKLE_LVL].copy_from_slice(&(tail_len as u32).to_le_bytes());
+        stage[payload_off..payload_off + p.len()].copy_from_slice(p);
         let mut n = 0;
         loop {
             let step = stage[STAGE_CRANK_STEP];
-            match verify_crank_step(&HostKeccak256, &vk, &mut stage, DEFAULT_ROW_CHUNK) {
+            match verify_crank_step(&HostKeccak256, &vk, &mut stage, 0) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => return Err((step, e)),
             }
             n += 1;
-            assert!(n < 20_000);
+            assert!(n < 25_000);
         }
         Ok(())
     }
 
-    /// The audit's attack: from the last inner round, `c0 * W(rho', 0)^-1` is `M_data(rho')`, and a
-    /// 4-bit secret is read off by matching candidates. The test checks the attack against the
-    /// unmasked message (it works there, so the test has teeth) and against the published one.
     #[test]
     fn s1_last_inner_round_no_longer_reveals_the_data_half() {
         let wprg = secret_word_circuit();
@@ -1892,27 +3416,21 @@ mod hvzk_tests {
                 let trace = take_trace();
                 host_verify(&vk_payload, &proved).expect("masked proof verifies");
 
-                // The proof may have been retried; the last `inner_vars` rounds are the published ones.
                 let vk = VkView::parse(&vk_payload).unwrap();
                 let wv = vk.wprg.word_vars();
                 let n = 6 + wv + 1;
                 let rounds = &trace[trace.len() - n..];
                 let last = rounds[n - 1];
-                // Every round is masked.
                 for r in rounds {
-                    assert!(r.c[0] != r.f[0] && r.c[1] != r.f[1], "a published round equals its unmasked message");
+                    assert!(r.c[0] != r.f[0] && r.c[1] != r.f[1]);
                 }
-                // Ground truth: the folded data entry `M_data(rho')`.
                 let m_data = last.m[0];
-                assert_eq!(last.f[0], last.w[0] * m_data, "the unmasked c0 is exactly W * M_data (the leak)");
+                assert_eq!(last.f[0], last.w[0] * m_data);
                 let estimate_unmasked = last.f[0] * last.w[0].inverse();
                 let estimate = last.c[0] * last.w[0].inverse();
                 assert_eq!(estimate_unmasked, m_data);
-                assert_ne!(estimate, m_data, "published c0 still yields M_data(rho')");
+                assert_ne!(estimate, m_data);
 
-                // Enumerate the 4-bit secret: candidates differ from the truth only in bits 0..3 of word 3.
-                // `M_data(rho')` is linear in the bits, so a candidate's value is the truth plus the
-                // difference bits weighted by `eq(rho_j, bit) * eq(rho_w, word)`; `rho'` is public.
                 let rho_vals: Vec<Ext3> = rounds.iter().map(|r| r.r).collect();
                 let word_eq = eq_at_index(&rho_vals[6..6 + wv], secret_word);
                 let mut matches_unmasked = Vec::new();
@@ -1931,12 +3449,11 @@ mod hvzk_tests {
                         matches_published.push(cand);
                     }
                 }
-                assert_eq!(matches_unmasked, vec![secret], "unmasked message recovers the secret");
-                assert!(matches_published.is_empty(), "published message matches candidate(s) {matches_published:?}");
+                assert_eq!(matches_unmasked, vec![secret]);
+                assert!(matches_published.is_empty());
                 residuals.push(last.c[0] ^ last.f[0]);
             }
         }
-        // The residual is fresh prover randomness: no two proofs share it.
         let mut sorted: Vec<[u64; 3]> = residuals.iter().map(|r| r.0).collect();
         sorted.sort();
         sorted.dedup();
@@ -1960,8 +3477,6 @@ mod hvzk_tests {
         assert!(zk_mask_coeff_count(n) <= ZK_MASK_MAX_COEFFS);
     }
 
-    /// Prove the secret-word circuit with secret `secret` under `entropy`; return the proof and
-    /// every word the prover drew from its tape.
     fn prove_secret(secret: u64, entropy: &[u8; 32]) -> (Vec<u8>, ProvedSlab, Vec<u64>) {
         let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
         let (a, b) = (0xF0F0_1234_5678_9ABCu64, 0x0FF0_FFFF_0000_1111u64);
@@ -1974,32 +3489,24 @@ mod hvzk_tests {
         (vk_payload, proved, tape)
     }
 
-    /// Positions at which two tapes drew the same word (over their common prefix).
     fn shared_words(x: &[u64], y: &[u64]) -> usize {
         x.iter().zip(y).filter(|(a, b)| a == b).count()
     }
 
-    /// Audit R-1: the tape was `SplitMix64(u64 seed)`, so one constant seed gave every proof the same
-    /// blind words, pads, mask coefficients, `omega` and salts, and ten such proofs determine all ten
-    /// witnesses from Stage-0 bytes. The tape is now keyed by entropy, statement and witness:
-    /// * one witness under two entropies: no tape word in common, and the proofs differ;
-    /// * two witnesses of one statement under ONE entropy (the audit's constant-seed caller): no
-    ///   tape word in common, so there is no shared unknown for the joint system to solve for;
-    /// * same entropy, witness and statement: byte-identical proofs (fixed test vectors stay fixed).
     #[test]
     fn r1_tape_is_fresh_per_entropy_and_per_witness() {
         let (_, p1, t1) = prove_secret(0xDEAD_BEEF_0000_0005, &[0x11; 32]);
         let (_, p2, t2) = prove_secret(0xDEAD_BEEF_0000_0005, &[0x22; 32]);
-        assert!(t1.len() > 4096 && t2.len() > 4096, "the tape covers blind words, pads, mask, omega, salts");
-        assert_eq!(shared_words(&t1, &t2), 0, "two entropies share tape words");
+        assert!(t1.len() > 4096 && t2.len() > 4096);
+        assert_eq!(shared_words(&t1, &t2), 0);
         assert_eq!(p1.statements_root, p2.statements_root);
         let root0 = PROOF_HEADER_BYTES - 32..PROOF_HEADER_BYTES;
-        assert_ne!(p1.proof_bytes[root0.clone()], p2.proof_bytes[root0.clone()], "Stage-0 roots coincide");
+        assert_ne!(p1.proof_bytes[root0.clone()], p2.proof_bytes[root0.clone()]);
 
         let (_, q1, u1) = prove_secret(0xDEAD_BEEF_0000_0005, &[0x33; 32]);
         let (_, q2, u2) = prove_secret(0xDEAD_BEEF_0000_000B, &[0x33; 32]);
-        assert_eq!(q1.statements_root, q2.statements_root, "one public statement, two secret witnesses");
-        assert_eq!(shared_words(&u1, &u2), 0, "one entropy gave two witnesses a shared tape");
+        assert_eq!(q1.statements_root, q2.statements_root);
+        assert_eq!(shared_words(&u1, &u2), 0);
 
         let (_, again, t1_again) = prove_secret(0xDEAD_BEEF_0000_0005, &[0x11; 32]);
         assert_eq!(t1_again, t1);
@@ -2013,11 +3520,6 @@ mod hvzk_tests {
         assert_ne!(e1, [0; 32]);
     }
 
-    /// Audit R-2/R-4: `g(rho)` is published after the last inner round, so the inner check alone
-    /// accepts any claim the prover can solve for. The cheat publishes `G + e` and
-    /// `g(rho) + e prod rho`, which passes `STEP_INNER_FINAL` exactly; the `mu * g(rho)` term of the
-    /// ring-switch target against the committed mask's `mu * L` weight must reject it in
-    /// `STEP_BF_WFINAL`.
     #[test]
     fn r2_unbound_mask_evaluation_is_rejected_by_the_ring_switch_binding() {
         let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
@@ -2031,7 +3533,6 @@ mod hvzk_tests {
             assert_eq!(
                 host_verify_at(&vk_payload, &forged),
                 Err((STEP_BF_WFINAL, ERR_BASEFOLD_SUMCHECK)),
-                "a forged g(rho) passed the inner sumcheck and must die at the binding"
             );
         }
         let honest = prove_solana_slab(&vk_payload, &witness, &[(2, a & b)], &[0x40; 32]);
@@ -2039,25 +3540,157 @@ mod hvzk_tests {
         host_verify_at(&vk_payload, &honest).expect("the same statement proves honestly");
     }
 
-    /// Audit R-5: an outer final is masked by `64 << mv` blind bits (`mv = min(rv, wv - 2)`), so it
-    /// leaks below `mv = 2` whatever the challenges. `row_vars` floors at `MIN_ROW_VARS`, a
-    /// one-row circuit sits on that floor, and the prover's per-proof span check holds there.
     #[test]
     fn r5_row_floor_is_what_masks_the_outer_finals() {
         use crate::wprg::MIN_ROW_VARS;
         let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
         let vk = VkView::parse(&vk_payload).unwrap();
         assert_eq!(vk.wprg.num_and_rows, 1);
-        assert_eq!(vk.row_vars(), MIN_ROW_VARS, "a one-row circuit sits on the floor");
+        assert_eq!(vk.row_vars(), MIN_ROW_VARS);
         let mv = vk.row_vars().min(vk.wprg.word_vars() - 2);
 
         let mut rng = ext_rng(0x55);
         let r: Vec<Ext3> = (0..6 + MIN_ROW_VARS).map(|_| rng.next_ext3()).collect();
         for blind_rows in 0..2 {
-            assert!(!outer_finals_masked(&r[..6], &r[6..6 + blind_rows]), "{} weights spanned GF(2^192)", 64 << blind_rows);
+            assert!(!outer_finals_masked(&r[..6], &r[6..6 + blind_rows]));
         }
         assert!(outer_finals_masked(&r[..6], &r[6..6 + mv]));
-        // And a proof at the floor goes through the prover's check (it would loop on a VK below it).
         prove_secret(3, &[0x66; 32]);
+    }
+
+    /// Standard128 (`Ext5`, `48 B` digests, `307` queries, `20` PoW bits): round-trip positive,
+    /// batching (`B = 2`), SLBC round-trip, downgrade rejection (`E80 -> S128`), header-flip tamper
+    /// rejection, and HVZK witness-hiding tape independence!
+    #[test]
+    fn standard128_roundtrip_downgrade_rejection_and_hvzk_hiding() {
+        let (vk_payload, vk_digest) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
+        let (a, b) = (0xF0F0_1234_5678_9ABCu64, 0x0FF0_FFFF_0000_1111u64);
+        let w_s1 = [a, b, a & b, 0xDEAD_BEEF_0000_0001];
+        let w_s2 = [a, b, a & b, 0xDEAD_BEEF_0000_0002];
+
+        // 1. Positive S128 single proof (`B = 1`).
+        let _ = take_tape();
+        let s128_1 = prove_solana_slab_with_tier(
+            &vk_payload,
+            &w_s1,
+            &[(2, a & b)],
+            SolanaSecurityTier::Standard128,
+            &[0x91; 32],
+        );
+        let tape_1 = take_tape();
+        assert_eq!(s128_1.security_tier, TIER_STANDARD128);
+        assert_eq!(s128_1.proof_bytes[5], TIER_STANDARD128);
+        assert_eq!(
+            verify_solana_slab_host_min_tier(&vk_payload, &s128_1, SolanaSecurityTier::Standard128),
+            Ok(SolanaSecurityTier::Standard128)
+        );
+        // S128 proof also satisfies an Everyday80 minimum requirement.
+        assert_eq!(
+            verify_solana_slab_host_min_tier(&vk_payload, &s128_1, SolanaSecurityTier::Everyday80),
+            Ok(SolanaSecurityTier::Standard128)
+        );
+
+        // 2. HVZK witness hiding for S128: distinct witnesses under the SAME entropy have zero
+        //    shared tape words and distinct 48-byte Stage-0 roots.
+        let s128_2 = prove_solana_slab_with_tier(
+            &vk_payload,
+            &w_s2,
+            &[(2, a & b)],
+            SolanaSecurityTier::Standard128,
+            &[0x91; 32],
+        );
+        let tape_2 = take_tape();
+        assert_eq!(s128_1.statements_root, s128_2.statements_root);
+        assert_eq!(shared_words(&tape_1, &tape_2), 0);
+        assert_ne!(&s128_1.proof_bytes[12..60], &s128_2.proof_bytes[12..60]);
+        verify_solana_slab_host(&vk_payload, &s128_2).unwrap();
+
+        // 3. Downgrade rejection: Everyday80 proof MUST be refused when Standard128 is required!
+        let e80 = prove_solana_slab_with_tier(
+            &vk_payload,
+            &w_s1,
+            &[(2, a & b)],
+            SolanaSecurityTier::Everyday80,
+            &[0x92; 32],
+        );
+        assert_eq!(e80.security_tier, TIER_EVERYDAY80);
+        verify_solana_slab_host(&vk_payload, &e80).unwrap();
+        assert_eq!(
+            verify_solana_slab_host_min_tier(&vk_payload, &e80, SolanaSecurityTier::Standard128),
+            Err(ERR_TIER_DOWNGRADE)
+        );
+
+        // 4. Forged tier header downgrade attack: relabeling an E80 proof as S128 fails verification.
+        let mut spoofed = e80.clone();
+        spoofed.security_tier = TIER_STANDARD128;
+        assert_eq!(host_verify(&vk_payload, &spoofed), Err(ERR_TIER_DOWNGRADE));
+        spoofed.proof_bytes[5] = TIER_STANDARD128;
+        assert!(host_verify(&vk_payload, &spoofed).is_err());
+
+        // 5. Receipt minimum-tier gate refuses E80 -> S128 downgrade!
+        let make_receipt = |tier: u8, proof_len: u32| -> [u8; RECEIPT_BYTES] {
+            let mut r = [0u8; RECEIPT_BYTES];
+            r[0..8].copy_from_slice(RECEIPT_MAGIC);
+            r[RECEIPT_VK_DIGEST..RECEIPT_STATEMENTS_ROOT].copy_from_slice(&vk_digest);
+            r[RECEIPT_STATEMENTS_ROOT..RECEIPT_BATCH_COUNT].copy_from_slice(&e80.statements_root);
+            r[RECEIPT_BATCH_COUNT..RECEIPT_TIER].copy_from_slice(&1u16.to_le_bytes());
+            r[RECEIPT_TIER] = tier;
+            r[RECEIPT_PROOF_LEN..RECEIPT_BYTES].copy_from_slice(&proof_len.to_le_bytes());
+            r
+        };
+        let r_e80 = make_receipt(TIER_EVERYDAY80, e80.proof_bytes.len() as u32);
+        let r_s128 = make_receipt(TIER_STANDARD128, s128_1.proof_bytes.len() as u32);
+        assert_eq!(
+            check_receipt_min_tier(&r_e80, &vk_digest, &e80.statements_root, 1, SolanaSecurityTier::Standard128),
+            Err(ERR_TIER_DOWNGRADE)
+        );
+        assert_eq!(
+            check_receipt_min_tier(&r_s128, &vk_digest, &s128_1.statements_root, 1, SolanaSecurityTier::Standard128),
+            Ok(SolanaSecurityTier::Standard128)
+        );
+        assert_eq!(
+            check_receipt_min_tier(&r_s128, &vk_digest, &s128_1.statements_root, 1, SolanaSecurityTier::Everyday80),
+            Ok(SolanaSecurityTier::Standard128)
+        );
+
+        // 6. Batched `B = 2` Standard128 proof round-trip!
+        let s128_b2 = prove_solana_slab_batch_with_tier(
+            &vk_payload,
+            &[&w_s1, &w_s2],
+            &[&[(2, a & b)], &[(2, a & b)]],
+            SolanaSecurityTier::Standard128,
+            &[0x93; 32],
+        );
+        assert_eq!(s128_b2.batch_count, 2);
+        verify_solana_slab_host_min_tier(&vk_payload, &s128_b2, SolanaSecurityTier::Standard128).unwrap();
+
+        // 7. Single-byte tamper in S128 proof body rejected.
+        let mut tampered = s128_1.clone();
+        let last = tampered.proof_bytes.len() - 17;
+        tampered.proof_bytes[last] ^= 0x01;
+        assert!(verify_solana_slab_host(&vk_payload, &tampered).is_err());
+
+        // 8. SLBC v2 Standard128 round-trip!
+        let slbc = SlbcBuilder {
+            num_words: 4,
+            pub_words: vec![2],
+            and_rows: vec![[SlbcLin::word(0), SlbcLin::word(1), SlbcLin::word(2)]],
+            ..Default::default()
+        }
+        .encode();
+        let slbc_s128 = prove_slbc_for_sbf_with_tier(
+            &slbc,
+            &[&w_s1],
+            SolanaSecurityTier::Standard128,
+            &[0x94; 32],
+        )
+        .unwrap();
+        assert_eq!(slbc_s128.proved.security_tier, TIER_STANDARD128);
+        verify_solana_slab_host_min_tier(
+            &slbc_s128.vk_payload,
+            &slbc_s128.proved,
+            SolanaSecurityTier::Standard128,
+        )
+        .unwrap();
     }
 }

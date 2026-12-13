@@ -1,30 +1,33 @@
 [package]
 name = "panzk-zkvm"
-description = "The first vertical slice of the semantic zkVM: a compiled Pancake function, a Twist RAM and a SHA-256 coprocessor on one committed bit table"
+description = "Semantic zkVM (`sem_vm`), Lean-emitted `WPRG` word bundles, `.zolean` proof-carrying certificates, and the Bushel / layerless settlement spine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "panzk-spined"
+required-features = ["full"]
+
 [dependencies]
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
-dsig-piop = { workspace = true }
 dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 dsig-compress = { workspace = true }
 dsig-sheetpan = { workspace = true }
 dsig-twist = { workspace = true }
 dsig-hypergraph = { workspace = true }
-dsig-dark-coord = { workspace = true }
-dark-pouw = { workspace = true }
-dregg-tab = { workspace = true, features = ["alloc"] }
-dreggference-wire = { workspace = true, features = ["alloc"] }
-panzk-xorand = { path = "../panzk-xorand" }
-panzk-voleith = { path = "../panzk-voleith" }
-panzk-app-glue = { path = "../panzk-app-glue" }
-panzk-zktls = { path = "../panzk-zktls" }
+dsig-dark-coord = { workspace = true, optional = true }
+dark-pouw = { workspace = true, optional = true }
+dregg-tab = { workspace = true, features = ["alloc"], optional = true }
+dreggference-wire = { workspace = true, features = ["alloc"], optional = true }
+panzk-zktls = { path = "../panzk-zktls", optional = true }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["custom"] }
 
 [dev-dependencies]
 # Test-only tamper hook on `dsig_slab::hidden::HiddenProof` for verifier refusal tests.
@@ -36,11 +39,20 @@ dregg-id = { path = "../../../identity/crates/dregg-id" }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
 
 [features]
-default = ["cap-fold"]
+default = ["full", "cap-fold"]
+# Full native feature set (PoUW/spine/BushelHost/zkTLS/dark-batch); disable via
+# `default-features = false` for freestanding `wasm32-unknown-unknown` `sem_vm`/`.zolean` builds.
+full = [
+    "dep:dark-pouw",
+    "dep:dsig-dark-coord",
+    "dep:dregg-tab",
+    "dep:dreggference-wire",
+    "dep:panzk-zktls",
+]
 # `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
-cap-fold = ["dep:qsag-cred"]
-# Send large `ZkSlab` sumchecks and `ZK-Ligero` commitments to a Vulkan device when one is present
-# (`dsig_slab::gpu`); proofs are byte-identical to the CPU's.
+cap-fold = ["full", "dep:qsag-cred"]
+# Explicit Vulkan GPU acceleration (`dsig_slab::gpu`) for `BinPcs` / `PrefixBinPcs` /
+# `UniformPlan` (`ZKU1`) and `ZkSlab` sumchecks; proofs are bit-identical to the CPU prover.
 vulkan = ["dsig-slab/vulkan"]
 # `BinTarget::Conventional128` in the profiling example: parameters for comparisons with systems
 # that use the conventional accounting. Never a security target (`dsig-binfield`).

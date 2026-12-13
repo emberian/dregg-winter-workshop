@@ -7,12 +7,11 @@ import Dsig.DarkCoord.Fba
 the clearing tape: one `R1csCircuit` per relation and shape under
 `crates/dsig-dark-coord/descriptors/<name>.dsig.cbor`, and the known-answer file
 `crates/dsig-dark-coord/tests/kat/dark_circuits.kat.txt`: pins; `sealWordsNat` on sample words
-(compared with `poseidon2::hash_u64s`); `headerStateNat` on sample headers (compared with
-`poseidon2::header_state`); and the parameter vectors `LocalStmt.params` / `BalanceStmt.params`
-of sample statements (compared with the Rust relations' parameter values), the pins of those
-statements' instantiated tapes (compared with the Rust loader's instantiation), and the pins of
-sample batch-auction tapes (`Fba.batchTape` at two and three orders, compared with the Rust
-composition of the three pinned `Fba` templates).
+(compared with `seal::hash_u64s`, pure `TurboSHAKE256`); the parameter vectors
+`LocalStmt.params` / `BalanceStmt.params` of sample statements (compared with the Rust relations'
+parameter values), the pins of those statements' instantiated tapes (compared with the Rust loader's
+instantiation), and the pins of sample batch-auction tapes (`Fba.batchTape` at two and three orders,
+compared with the Rust composition of the three pinned `Fba` templates).
 -/
 
 namespace Dsig.DarkCoord.CircuitsEmit
@@ -56,31 +55,27 @@ def sealCases : List (List Nat × List Nat) :=
 
 def sealKatLines : List String :=
   sealCases.map fun (hdr, body) =>
-    s!"seal {csv hdr} {csv body} {csv ((sealWordsNat (limbPairs hdr) (limbPairs body)).take 6)}"
-
-/-- Sample header states `(header words, body length)`, compared with `poseidon2::header_state`. -/
-def stateCases : List (List Nat × Nat) :=
-  [([0x554301, 4, 7, 1], 5), ([0x554302, 2026, 18446744073709551615, 65534], 7), ([0x46424101, 1, 2, 3], 6)]
-
-def stateKatLines : List String :=
-  stateCases.map fun (hdr, len) => s!"hstate {csv hdr} {len} {csv (headerStateNat (limbPairs hdr) len)}"
+    s!"seal {csv hdr} {csv body} {csv (sealWordsNat (limbPairs hdr) (limbPairs body))}"
 
 private def intCsv (xs : List Int) : String :=
   match xs with
   | [] => ""
   | x :: rest => rest.foldl (fun acc y => acc ++ "," ++ toString y) (toString x)
 
-/-- A sample local statement: epoch words `[4, 7]`, slot `1`, prices, digest limbs. -/
+/-- A sample local statement: epoch words `[4, 7]`, slot `1`, prices, 13-limb digest vectors. -/
 def localSample : Dispatch.LocalStmt :=
   { epoch := [4, 0, 7, 0], slot := 1,
     price := fun t bus => ([[3, -4], [-12, 4], [9, 7]].getD t []).getD bus 0,
-    plant := [1, 2, 3, 4, 5, 6], port := [7, 8, 9, 10, 11, 12] }
+    plant := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+    port := [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33] }
 
 /-- A sample two-provider balance statement: epoch words `[2026, 2^64 - 1]`, demand, a negative
-    gap cap, digest limbs. -/
+    gap cap, 13-limb digest vectors. -/
 def balanceSample : Dispatch.BalanceStmt :=
   { epoch := [2026, 0, 4294967295, 4294967295], demand := [1, 0, 0, 1, 1, 0],
-    gap := CommRingOps.neg (Fp61.ofNat 5), digests := [[1, 2, 3, 4, 5, 6], [11, 12, 13, 14, 15, 16]] }
+    gap := CommRingOps.neg (Fp61.ofNat 5),
+    digests := [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+                [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]] }
 
 def paramKatLines : List String :=
   [s!"params dispatch_local 4,7 1 {intCsv ((List.range 6).map fun k => localSample.price (k / 2) (k % 2))} " ++
@@ -97,14 +92,18 @@ def instKatLines : List String :=
 /-- Sample batch statements `(epoch, tick, volume, notes, digests)`: two orders at a positive
     volume and three at none. -/
 def fbaCases : List (List Nat × Nat × Nat × List Nat × List (List Nat)) :=
-  [([7, 9], 3, 5, [0x5a5a5a5a5a5a5a5a, 18446744073709551615], [[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]]),
+  [([7, 9], 3, 5, [0x5a5a5a5a5a5a5a5a, 18446744073709551615],
+     [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+      [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]]),
    ([2026, 18446744073709551615], 64, 0, [0, 1, 0x123456789abcdef0],
-     [[11, 12, 13, 14, 15, 16], [21, 22, 23, 24, 25, 26], [31, 32, 33, 34, 35, 36]])]
+     [[11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+      [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33],
+      [31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43]])]
 
 def fbaStmt (epoch : List Nat) (tick volume : Nat) (notes : List Nat) (digests : List (List Nat)) :
     Fba.FbaStmt :=
   { orders := (notes.zip digests).zipIdx.map fun ((note, dg), slot) =>
-      { state := headerStateNat (limbPairs ([Fba.orderTag] ++ epoch ++ [slot])) 6, digest := dg, note := note }
+      { state := pairsFlat (limbPairs ([Fba.orderTag] ++ epoch ++ [slot])), digest := dg, note := note }
     tick := tick, volume := volume }
 
 /-- Pins of the sample batch tapes (`Fba.batchTape`), compared with the Rust composition of the
@@ -126,7 +125,7 @@ def darkCircuitArtifacts :
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
     pins := pins ++ [s!"pin {name} {bytes.size} {pin}"]
   let kat := ["# Lean-computed known-answer vectors (written by `lake exe dsig-emit`; do not edit)."] ++
-    pins ++ sealKatLines ++ stateKatLines ++ paramKatLines ++ instKatLines ++ fbaKatLines
+    pins ++ sealKatLines ++ paramKatLines ++ instKatLines ++ fbaKatLines
   files := files ++ [(System.FilePath.mk "tests" / "kat" / "dark_circuits.kat.txt",
     (String.join (kat.map (· ++ "\n"))).toUTF8)]
   pure (files, report)

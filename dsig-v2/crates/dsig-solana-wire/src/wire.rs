@@ -1,13 +1,18 @@
 //! Wire format, PDA layouts, receipts, MMR accumulator layout, opcodes, and error codes for `dsig-solana-sbf`.
 
-use crate::field::EXT3_BYTES;
-use crate::pcs::{BaseFoldParams, MAX_QUERIES, STAGE0_SALT_BYTES};
+use crate::field::{EXT3_BYTES, EXT5_BYTES};
+use crate::keccak::{DIGEST32_BYTES, DIGEST48_BYTES, Digest};
+use crate::pcs::{
+    BaseFoldParams, MAX_QUERIES, MAX_QUERIES_S128, STAGE0_SALT_BYTES, STAGE0_SALT_BYTES_S128,
+    SolanaSecurityTier, TIER_EVERYDAY80, TIER_STANDARD128,
+};
 use crate::wprg::{MAX_ROW_VARS, MAX_SHOUT_LOG_T, MAX_SHOUT_READS};
 
 /// PDA seed prefixes.
 pub const VK_SEED: &[u8] = b"pq-wprg-vk";
 pub const STAGE_SEED: &[u8] = b"pq-zk-stage";
 pub const MMR_SEED: &[u8] = b"pq-zk-mmr";
+pub const PKA_SEED: &[u8] = b"pq-pkf-acc";
 
 /// Account and return-data magic headers (8 bytes each).
 pub const VK_MAGIC: &[u8; 8] = b"WPRGVK01";
@@ -39,6 +44,20 @@ pub const OP_VERIFY_MMR_INCLUSION: u8 = 11;
 pub const OP_CLOSE_VK: u8 = 12;
 /// The MMR's `authority` closes a `StatementMmrAccumulator` PDA and takes back its rent.
 pub const OP_CLOSE_MMR: u8 = 13;
+/// Create (or grow) a `PKA1` `TTRP-PikkuFold` epoch accumulator PDA (`[PKA_SEED, authority, salt]`).
+pub const OP_INIT_PKA: u8 = 14;
+/// Create a `StageBuffer` (`STAGE_KIND_PIKKUFOLD`) bound to a `PKA1` accumulator PDA for a `PKF1` fold proof.
+pub const OP_INIT_PKF_STAGE: u8 = 15;
+/// Execute `1..=2` zero-alloc `TTRP-PikkuFold` verification steps (`sol_sha256`), updating `PKA1` and marking `PHASE_VERIFIED`.
+pub const OP_VERIFY_PKF_CRANK: u8 = 16;
+/// Apply a `[CDHZ25]` straight-line periodic decider checkpoint on `PKA1` (signed by `authority`).
+pub const OP_APPLY_PKA_DECIDER: u8 = 17;
+/// `authority` closes a `PKA1` epoch accumulator PDA and reclaims 100% of its rent.
+pub const OP_CLOSE_PKA: u8 = 18;
+/// Create a `StageBuffer` (`STAGE_KIND_OUTERLAB`) for a `Ring71 OuterLab` (`OLB1`) proof.
+pub const OP_INIT_OLAB_STAGE: u8 = 19;
+/// Advance zero-alloc `Ring71 OuterLab` verification (`<= 1.4M CU/tx`), marking `PHASE_VERIFIED` on completion.
+pub const OP_VERIFY_OLAB_CRANK: u8 = 20;
 
 /// `OP_INIT_MMR` data: `opcode || namespace || pinned_vk_digest`. The signer of the instruction
 /// becomes the accumulator's authority (see [`mmr_seeds`]).
@@ -71,31 +90,61 @@ pub fn mmr_seeds<'a>(
     [MMR_SEED, authority, namespace, pinned_vk_digest]
 }
 
-/// Maximum chunk size per `OP_WRITE_VK` / `OP_WRITE_STAGE` transaction (fits cleanly within 1,232 B MTU).
-pub const MAX_CHUNK: usize = 920;
+/// Legacy / v0 Solana transaction serialized packet ceiling (`PACKET_DATA_SIZE = 1,232 B`).
+pub const SOLANA_LEGACY_TX_MAX_BYTES: usize = 1_232;
+/// Solana SIMD-0385 v1 transaction serialized packet ceiling (`4,096 B`).
+pub const SOLANA_V1_TX_MAX_BYTES: usize = 4_096;
+
+/// Maximum chunk size per `OP_WRITE_VK` / `OP_WRITE_STAGE` transaction under legacy / v0
+/// `1,232 B` MTU (`PACKET_DATA_SIZE`).
+pub const MAX_CHUNK_LEGACY: usize = 920;
+
+/// Maximum chunk size per `OP_WRITE_VK` / `OP_WRITE_STAGE` transaction under Solana SIMD-0385
+/// `4,096 B` v1 transactions (`4.13x` fewer upload transactions than legacy `920 B` MTU).
+pub const MAX_CHUNK_V1: usize = 3_800;
+
+/// Maximum accepted chunk size per `OP_WRITE_VK` / `OP_WRITE_STAGE` instruction (`MAX_CHUNK_V1`).
+/// Both legacy `<= 920 B` chunks and v1 `<= 3,800 B` chunks are accepted on-chain.
+pub const MAX_CHUNK: usize = MAX_CHUNK_V1;
+
+/// Select the canonical upload chunk size for Solana v1 (`3,800 B`) vs legacy/v0 (`920 B`) callers.
+#[inline]
+pub const fn max_chunk_for_v1(use_v1: bool) -> usize {
+    if use_v1 {
+        MAX_CHUNK_V1
+    } else {
+        MAX_CHUNK_LEGACY
+    }
+}
 
 /// Maximum single-instruction account growth permitted by Solana runtime.
 pub const MAX_RESIZE_STEP: usize = 10_240;
 
-/// Maximum supported VK payload size (`1 MiB`).
-pub const MAX_VK_BYTES: usize = 1_048_576;
+/// Maximum supported VK payload size (`4 MiB`, covering `DRGPOOL5` depth-12 `2.6 MiB` `WPRG` and
+/// spine-outbox VKs cleanly under Solana's `10 MiB` PDA cap).
+pub const MAX_VK_BYTES: usize = 4_194_304;
 
 /// Terms `OP_FREEZE_VK` validates per call. A VK with at most this many terms freezes in one
 /// call; a larger one takes one call per chunk and a last call that hashes it.
 pub const FREEZE_VK_TERM_CHUNK: usize = 65_536;
 
-/// Maximum supported proof payload size (`640 KiB`). The compile-time bound below includes
-/// maximum public I/O, outer/inner sumchecks, ShoutRead GKR, all openings, and the conservative
-/// `queries * tree_height` Merkle-sibling ceiling at `m = 15`; it is not a lucky-sample estimate.
+/// Maximum supported `Everyday80` proof payload size (`640 KiB`). The compile-time bound below
+/// includes maximum public I/O, outer/inner sumchecks, ShoutRead GKR, all openings, and the
+/// conservative `queries * tree_height` Merkle-sibling ceiling at `m = 16` (`word_vars = 14`).
 pub const MAX_PROOF_BYTES: usize = 655_360;
 
+/// Maximum supported `Standard128` proof payload size (`1.5 MiB`, covering `m = 16`, `Ext5 = 40 B`,
+/// `48 B` digests, `307` queries, and conservative worst-case Merkle sibling count).
+pub const MAX_PROOF_BYTES_S128: usize = 1_572_864;
+
 const fn conservative_proof_bytes_upper_bound() -> usize {
-    let p = match BaseFoldParams::everyday80(13) {
+    let p = match BaseFoldParams::everyday80(14) {
         Some(p) => p,
-        None => panic!("Everyday80 m=15 parameters must exist"),
+        None => panic!("Everyday80 m=16 parameters must exist"),
     };
     let q = MAX_QUERIES;
     let ext = EXT3_BYTES;
+    let dig = DIGEST32_BYTES;
     let header_and_pub = 44 + MAX_BATCH_COUNT * (2 + 10 * 64);
     let outer_vars = 6 + MAX_ROW_VARS + MAX_LOG_BATCH + 1;
     let outer = outer_vars * 3 * ext + 3 * ext;
@@ -106,24 +155,62 @@ const fn conservative_proof_bytes_upper_bound() -> usize {
         + MAX_SHOUT_LOG_T * 2 * ext
         + shout_gkr_rounds * 3 * ext
         + shout_depth * 2 * ext;
-    // Round messages, `seg_val`, and the HVZK mask's sum `G` and evaluation `g(rho)`.
     let inner = (6 + p.word_vars + 1) * 2 * ext + 3 * ext;
     let ring_switch_and_mask = 64 * ext + ext;
     let basefold = p.total_folds() * 2 * ext
-        + (p.num_trees - 1) * 32
+        + (p.num_trees - 1) * dig
         + (1usize << p.final_vars) * ext
         + 8;
     let stage0_height = p.d0() - p.fold_schedule[0];
-    let stage0 = q * (2 * 8 + 2 * ext + STAGE0_SALT_BYTES + stage0_height * 32);
+    let stage0 = q * (2 * 8 + 2 * ext + STAGE0_SALT_BYTES + stage0_height * dig);
 
     let mut inner_openings = 0usize;
     let mut domain_vars = p.d0() - p.fold_schedule[0];
     let mut tree = 1usize;
     while tree < p.num_trees {
-        // Each active four-element fiber opens at most three missing Ext3 values. Sibling paths
-        // are bounded by one digest per initial query per level (deduplication only lowers this).
         let height = domain_vars - 2;
-        inner_openings += q * (3 * ext + height * 32);
+        inner_openings += q * (3 * ext + height * dig);
+        if tree + 1 < p.num_trees {
+            domain_vars -= p.fold_schedule[tree];
+        }
+        tree += 1;
+    }
+    header_and_pub + outer + shout + inner + ring_switch_and_mask + basefold + stage0 + inner_openings
+}
+
+const fn conservative_proof_bytes_upper_bound_s128() -> usize {
+    let p = match BaseFoldParams::standard128(14) {
+        Some(p) => p,
+        None => panic!("Standard128 m=16 parameters must exist"),
+    };
+    let q = MAX_QUERIES_S128;
+    let ext = EXT5_BYTES;
+    let dig = DIGEST48_BYTES;
+    let header_and_pub = 60 + MAX_BATCH_COUNT * (2 + 10 * 64);
+    let outer_vars = 6 + MAX_ROW_VARS + MAX_LOG_BATCH + 1;
+    let outer = outer_vars * 3 * ext + 3 * ext;
+    let shout_rvars = MAX_SHOUT_READS.trailing_zeros() as usize + MAX_LOG_BATCH;
+    let shout_depth = MAX_SHOUT_LOG_T;
+    let shout_gkr_rounds = shout_depth * (2 * shout_rvars + shout_depth - 1) / 2;
+    let shout = 2 * ext
+        + MAX_SHOUT_LOG_T * 2 * ext
+        + shout_gkr_rounds * 3 * ext
+        + shout_depth * 2 * ext;
+    let inner = (6 + p.word_vars + 1) * 2 * ext + 3 * ext;
+    let ring_switch_and_mask = 64 * ext + ext;
+    let basefold = p.total_folds() * 2 * ext
+        + (p.num_trees - 1) * dig
+        + (1usize << p.final_vars) * ext
+        + 8;
+    let stage0_height = p.d0() - p.fold_schedule[0];
+    let stage0 = q * (2 * 8 + 2 * ext + STAGE0_SALT_BYTES_S128 + stage0_height * dig);
+
+    let mut inner_openings = 0usize;
+    let mut domain_vars = p.d0() - p.fold_schedule[0];
+    let mut tree = 1usize;
+    while tree < p.num_trees {
+        let height = domain_vars - 2;
+        inner_openings += q * (3 * ext + height * dig);
         if tree + 1 < p.num_trees {
             domain_vars -= p.fold_schedule[tree];
         }
@@ -210,11 +297,56 @@ pub const STAGE_TAIL_LEN: usize = STAGE_RESERVED;
 pub const STAGE_MERKLE_LVL: usize = STAGE_TAIL_LEN + 4;
 /// Nodes at the current level of the tree being verified (`u16`); `0` before its leaves are hashed.
 pub const STAGE_MERKLE_COUNT: usize = STAGE_MERKLE_LVL + 1;
+/// Verifier backend tag inside the fixed `168 B` `StageBuffer` header (`0` = `SolanaKeccakSlab`,
+/// `1` = `TTRP-PikkuFold`, `2` = `Ring71 OuterLab`).
+pub const STAGE_KIND: usize = STAGE_MERKLE_COUNT + 2;
+pub const STAGE_KIND_SLAB: u8 = 0;
+pub const STAGE_KIND_PIKKUFOLD: u8 = 1;
+pub const STAGE_KIND_OUTERLAB: u8 = 2;
 pub const STAGE_STATE_OFF: usize = 168;
-pub const STAGE_STATE_BYTES: usize = 2_432;
+/// Persistent crank state for `Everyday80` (`2,496 B`). `STAGE_PAYLOAD_OFF` stays `31_272 B`.
+pub const STAGE_STATE_BYTES: usize = 2_496;
 pub const STAGE_SCRATCH_OFF: usize = STAGE_STATE_OFF + STAGE_STATE_BYTES;
-pub const STAGE_SCRATCH_BYTES: usize = 28_672;
+pub const STAGE_SCRATCH_BYTES: usize = 28_608;
 pub const STAGE_PAYLOAD_OFF: usize = STAGE_SCRATCH_OFF + STAGE_SCRATCH_BYTES;
+
+/// Persistent crank state and scratch workspace for `Standard128` (`Ext5 = 40 B`, `48 B` digests,
+/// `307` queries). Fixed `168 B` header (including `STAGE_TIER = 136`, `STAGE_PHASE = 137`) is
+/// identical across both tiers.
+pub const STAGE_STATE_BYTES_S128: usize = 4_096;
+pub const STAGE_SCRATCH_OFF_S128: usize = STAGE_STATE_OFF + STAGE_STATE_BYTES_S128;
+pub const STAGE_SCRATCH_BYTES_S128: usize = 56_320;
+pub const STAGE_PAYLOAD_OFF_S128: usize = STAGE_SCRATCH_OFF_S128 + STAGE_SCRATCH_BYTES_S128;
+
+/// Payload byte offset inside `StageBuffer` for `tier` (`31_272` for `Everyday80`, `60_584` for `Standard128`).
+#[inline]
+pub const fn stage_payload_off_for_tier(tier: u8) -> Option<usize> {
+    match tier {
+        TIER_EVERYDAY80 => Some(STAGE_PAYLOAD_OFF),
+        TIER_STANDARD128 => Some(STAGE_PAYLOAD_OFF_S128),
+        _ => None,
+    }
+}
+
+/// Scratch workspace byte offset inside `StageBuffer` for `tier`.
+#[inline]
+pub const fn stage_scratch_off_for_tier(tier: u8) -> Option<usize> {
+    match tier {
+        TIER_EVERYDAY80 => Some(STAGE_SCRATCH_OFF),
+        TIER_STANDARD128 => Some(STAGE_SCRATCH_OFF_S128),
+        _ => None,
+    }
+}
+
+/// Maximum accepted proof byte length for `tier`.
+#[inline]
+pub const fn max_proof_bytes_for_tier(tier: u8) -> Option<usize> {
+    match tier {
+        TIER_EVERYDAY80 => Some(MAX_PROOF_BYTES),
+        TIER_STANDARD128 => Some(MAX_PROOF_BYTES_S128),
+        _ => None,
+    }
+}
 
 /// Custom program error codes.
 pub const ERR_INVALID_VK: u32 = 1;
@@ -235,12 +367,52 @@ pub const ERR_NOT_VERIFIED: u32 = 15;
 pub const ERR_VK_MISMATCH: u32 = 16;
 pub const ERR_INVALID_MMR: u32 = 17;
 pub const ERR_MMR_INCLUSION: u32 = 18;
+/// Proof or receipt security tier is strictly below the consumer's minimum required tier
+/// (e.g., an `Everyday80` receipt offered to a `Standard128`-only vault).
+pub const ERR_TIER_DOWNGRADE: u32 = 19;
+
+/// Validate an `80 B` `PQVERF02` `VerifiedProofReceipt` against `(expected_vk_digest,
+/// expected_statements_root, expected_batch_count)` and enforce `actual_tier >= min_tier`,
+/// refusing any `Everyday80 -> Standard128` downgrade with [`ERR_TIER_DOWNGRADE`].
+pub fn check_receipt_min_tier(
+    receipt: &[u8],
+    expected_vk_digest: &Digest,
+    expected_statements_root: &Digest,
+    expected_batch_count: u16,
+    min_tier: SolanaSecurityTier,
+) -> Result<SolanaSecurityTier, u32> {
+    if receipt.len() != RECEIPT_BYTES
+        || &receipt[0..8] != RECEIPT_MAGIC
+        || receipt[RECEIPT_RESERVED] != 0
+    {
+        return Err(ERR_PROOF_FORMAT);
+    }
+    if &receipt[RECEIPT_VK_DIGEST..RECEIPT_STATEMENTS_ROOT] != expected_vk_digest {
+        return Err(ERR_VK_MISMATCH);
+    }
+    let batch_count = u16::from_le_bytes([
+        receipt[RECEIPT_BATCH_COUNT],
+        receipt[RECEIPT_BATCH_COUNT + 1],
+    ]);
+    if batch_count != expected_batch_count
+        || &receipt[RECEIPT_STATEMENTS_ROOT..RECEIPT_BATCH_COUNT] != expected_statements_root
+    {
+        return Err(ERR_PUBLIC_IO_MISMATCH);
+    }
+    let actual_tier = SolanaSecurityTier::from_tag(receipt[RECEIPT_TIER]).ok_or(ERR_PROOF_FORMAT)?;
+    if !actual_tier.satisfies(min_tier) {
+        return Err(ERR_TIER_DOWNGRADE);
+    }
+    Ok(actual_tier)
+}
 
 const _: () = {
     assert!(VK_HEADER_BYTES == 84);
     assert!(RECEIPT_BYTES == 80);
     assert!(MMR_BYTES == 1_680);
     assert!(conservative_proof_bytes_upper_bound() <= MAX_PROOF_BYTES);
-    assert!(STAGE_MERKLE_COUNT + 2 <= STAGE_STATE_OFF);
-    assert!(STAGE_PAYLOAD_OFF == 168 + 2_432 + 28_672);
+    assert!(conservative_proof_bytes_upper_bound_s128() <= MAX_PROOF_BYTES_S128);
+    assert!(STAGE_KIND + 1 <= STAGE_STATE_OFF);
+    assert!(STAGE_PAYLOAD_OFF == 31_272);
+    assert!(STAGE_PAYLOAD_OFF_S128 == 168 + 4_096 + 56_320);
 };

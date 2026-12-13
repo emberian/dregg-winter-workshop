@@ -1,0 +1,27 @@
+[package]
+name = "dreggfi-web-vault"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+panzk-passkey-wasm = { path = "../../../panzk/crates/panzk-passkey-wasm" }
+panzk-passkey = { path = "../../../panzk/crates/panzk-passkey" }
+dreggference-wire = { path = "../../crates/dreggference-wire", features = ["std"] }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+dsig-binfield = { path = "../../../dsig-v2/crates/dsig-binfield" }
+dsig-field = { path = "../../../dsig-v2/crates/dsig-field", features = ["std"] }
+dsig-slab = { path = "../../../dsig-v2/crates/dsig-slab" }
+zeroize = { version = "1", features = ["alloc"] }
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

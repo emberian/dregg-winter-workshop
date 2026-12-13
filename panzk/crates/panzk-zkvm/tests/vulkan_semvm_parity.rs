@@ -1,0 +1,175 @@
+//! End-to-end `sem_vm` & `.zolean` (`zkLean` / `zkHOL`) hiding `Uniform` (`ZKU1`) and
+//! transparent `BinPcs` (`SPO2`) GPU vs CPU bit-for-bit parity tests and wall-time comparison.
+//!
+//! Run with `--features vulkan`. Without a Vulkan GPU every test skips cleanly unless
+//! `DSIG_VULKAN_REQUIRE_GPU=1` is set (zero silent CPU fallback).
+
+#![cfg(feature = "vulkan")]
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use std::time::Instant;
+
+use dsig_binfield::{BinTarget, BinZkProfile};
+use dsig_slab::gpu::{Device, try_with_vulkan_device};
+use panzk_zkvm::zklean::{DEFAULT_WIT, ZkLeanTables};
+use panzk_zkvm::zolean::{ZoleanCert, ZoleanWitness, zklean_semvm_program};
+
+fn gpu(test: &str) -> Option<Rc<Device>> {
+    match Device::open() {
+        Ok(d) => {
+            assert!(
+                d.info().has_subgroup_size_control_32,
+                "{test}: GPU lacks compute subgroup size 32 control"
+            );
+            eprintln!("{test}: running on {} (Vulkan {:?})", d.info().name, d.info().api_version);
+            Some(Rc::new(d))
+        }
+        Err(e) => {
+            assert!(
+                std::env::var_os("DSIG_VULKAN_REQUIRE_GPU").is_none(),
+                "{test}: GPU required but unavailable: {e}"
+            );
+            eprintln!("{test}: skipped: no Vulkan device ({e})");
+            None
+        }
+    }
+}
+
+#[test]
+fn sem_vm_zolean_zk_uniform_and_binpcs_gpu_matches_cpu_bit_for_bit() {
+    let Some(dev) = gpu("sem_vm_zolean_vulkan_parity") else { return };
+
+    let parsed = ZkLeanTables::parse(DEFAULT_WIT).expect("parse zklean_default.zlwit");
+    let (env, wit) = ZoleanWitness::from_zlwit(&parsed, &BTreeSet::new()).expect("convert zlwit");
+    let (exec, _goal_hash) = wit.execute(&env).expect("execute zklean witness");
+    let prog = zklean_semvm_program();
+
+    // Warm up Vulkan pipelines once before timing.
+    let _ = prog
+        .prove_binpcs_vulkan(dev.clone(), &exec, BinTarget::Classical128, [0x01; 32])
+        .expect("warmup binpcs vulkan");
+
+    // 1. Direct `SemVmProgram::prove_binpcs_vulkan` vs CPU `prove_binpcs` (`Qrom128`, `SPO2`):
+    let t_cpu_b = Instant::now();
+    let cpu_binpcs = prog
+        .prove_binpcs(&exec, BinTarget::Qrom128, [0x11; 32])
+        .expect("CPU prove_binpcs");
+    let cpu_binpcs_ms = t_cpu_b.elapsed().as_secs_f64() * 1e3;
+
+    let t_gpu_b = Instant::now();
+    let (gpu_binpcs, stats_b) = prog
+        .prove_binpcs_vulkan(dev.clone(), &exec, BinTarget::Qrom128, [0x11; 32])
+        .expect("GPU prove_binpcs_vulkan");
+    let gpu_binpcs_ms = t_gpu_b.elapsed().as_secs_f64() * 1e3;
+
+    assert_eq!(stats_b.cpu_fallbacks, 0, "zero silent CPU fallback");
+    assert_eq!(stats_b.binpcs_commits, 1, "BinPcs commit must execute on GPU");
+    assert_eq!(stats_b.binpcs_opens, 1, "BinPcs open must execute on GPU");
+    assert!(stats_b.pow_grinds >= 1, "Qrom128 PoW grind must execute on GPU");
+    assert!(stats_b.pointer_link_batch_sessions >= 1, "PointerLinkCo batches must execute on GPU");
+    assert!(stats_b.pointer_link_row_sessions >= 1, "PointerLinkCo row sumchecks must execute on GPU");
+    assert_eq!(gpu_binpcs.to_bytes(), cpu_binpcs.to_bytes(), "SemVm BinPcs proof bytes differ!");
+    prog.verify_binpcs(&exec.statement, BinTarget::Qrom128, &gpu_binpcs)
+        .expect("CPU verify_binpcs accepts GPU proof");
+    eprintln!(
+        "[sem_vm zkLean BinPcs Qrom128] parity=EXACT | CPU={cpu_binpcs_ms:.2} ms | GPU={gpu_binpcs_ms:.2} ms (pcs_kern={:.2} ms, pow_kern={:.2} ms [{}], dense_kern={:.2} ms [{}], pl_row_kern={:.2} ms [{}], gf64_rank_kern={:.2} ms [{}]) | proof={} B",
+        stats_b.binpcs_gpu_kernel_ms,
+        stats_b.pow_gpu_kernel_ms,
+        stats_b.pow_grinds,
+        stats_b.dense_gpu_kernel_ms,
+        stats_b.dense_sessions_started,
+        stats_b.pointer_link_row_gpu_kernel_ms,
+        stats_b.pointer_link_row_sessions,
+        stats_b.gf64_rank_gpu_kernel_ms,
+        stats_b.gf64_rank_calls,
+        gpu_binpcs.to_bytes().len(),
+    );
+
+    // 2. Direct `SemVmProgram::prove_zk_vulkan` vs CPU `prove_zk` (`Everyday80`, `Standard128`, `Qrom148`):
+    for (label, profile) in [
+        ("Everyday80/Classical128", BinZkProfile::Everyday80),
+        ("Standard128/Qrom128", BinZkProfile::Standard128),
+        ("Qrom148", BinZkProfile::Qrom148),
+    ] {
+        let t_cpu_z = Instant::now();
+        let cpu_zk = prog.prove_zk_with_fixed_seed_for_testing(&exec, profile, [0x22; 32]).expect("CPU prove_zk");
+        let cpu_zk_ms = t_cpu_z.elapsed().as_secs_f64() * 1e3;
+
+        let t_gpu_z = Instant::now();
+        let (gpu_zk, stats_z) = prog
+            .prove_zk_vulkan_with_fixed_seed_for_testing(dev.clone(), &exec, profile, [0x22; 32])
+            .expect("GPU prove_zk_vulkan");
+        let gpu_zk_ms = t_gpu_z.elapsed().as_secs_f64() * 1e3;
+
+        assert_eq!(stats_z.cpu_fallbacks, 0, "zero silent CPU fallback");
+        assert!(stats_z.binpcs_commits >= 1, "UniformPlan commit must execute on GPU");
+        assert!(stats_z.binpcs_opens >= 1, "UniformPlan open must execute on GPU");
+        assert!(stats_z.pow_grinds >= 1, "UniformPlan PoW grind must execute on GPU");
+        assert!(stats_z.gf64_rank_calls >= 1, "UniformPlan general_position GF(2^64) rank must execute on GPU");
+        assert!(stats_z.pointer_link_batch_sessions >= 1, "PointerLinkCo batches must execute on GPU");
+        assert!(stats_z.pointer_link_row_sessions >= 1, "PointerLinkCo row sumchecks must execute on GPU");
+        assert_eq!(
+            gpu_zk.to_bytes(),
+            cpu_zk.to_bytes(),
+            "SemVm ZK Uniform ({label}) proof bytes differ!"
+        );
+        prog.verify_zk(&exec.statement, profile, &gpu_zk)
+            .expect("CPU verify_zk accepts GPU proof");
+        eprintln!(
+            "[sem_vm zkLean ZK Uniform ({label})] parity=EXACT | CPU={cpu_zk_ms:.2} ms | GPU={gpu_zk_ms:.2} ms (pcs_kern={:.2} ms, pow_kern={:.2} ms [{}], gf64_rank_kern={:.2} ms [{}], dense_kern={:.2} ms [{}], pl_row_kern={:.2} ms [{}]) | proof={} B",
+            stats_z.binpcs_gpu_kernel_ms,
+            stats_z.pow_gpu_kernel_ms,
+            stats_z.pow_grinds,
+            stats_z.gf64_rank_gpu_kernel_ms,
+            stats_z.gf64_rank_calls,
+            stats_z.dense_gpu_kernel_ms,
+            stats_z.dense_sessions_started,
+            stats_z.pointer_link_row_gpu_kernel_ms,
+            stats_z.pointer_link_row_sessions,
+            gpu_zk.to_bytes().len(),
+        );
+    }
+
+    // 3. End-to-end `.zolean` (`ZoleanCert::prove_zklean_zk_with_fixed_seed_for_testing`) inside `try_with_vulkan_device`:
+    let t_cpu_zl = Instant::now();
+    let cpu_cert = ZoleanCert::prove_zklean_zk_with_fixed_seed_for_testing(
+        &env,
+        &wit,
+        BinZkProfile::Standard128,
+        [0x33; 32],
+    )
+    .expect("CPU zolean zk");
+    let cpu_zl_ms = t_cpu_zl.elapsed().as_secs_f64() * 1e3;
+
+    let t_gpu_zl = Instant::now();
+    let (gpu_cert_res, stats_zl) = try_with_vulkan_device(dev.clone(), || {
+        ZoleanCert::prove_zklean_zk_with_fixed_seed_for_testing(
+            &env,
+            &wit,
+            BinZkProfile::Standard128,
+            [0x33; 32],
+        )
+    })
+    .expect("vulkan scope");
+    let gpu_cert = gpu_cert_res.expect("GPU zolean zk");
+    let gpu_zl_ms = t_gpu_zl.elapsed().as_secs_f64() * 1e3;
+
+    assert_eq!(stats_zl.cpu_fallbacks, 0);
+    assert!(stats_zl.binpcs_commits >= 1 && stats_zl.binpcs_opens >= 1);
+    assert!(stats_zl.pow_grinds >= 1 && stats_zl.gf64_rank_calls >= 1);
+    assert_eq!(gpu_cert.to_bytes(), cpu_cert.to_bytes(), ".zolean ZK Uniform wire bytes differ!");
+    let goal = wit.compute_goal_hash().expect("goal hash");
+    gpu_cert
+        .verify_closed(&env.env_root, &goal, BinZkProfile::Standard128, BinTarget::Qrom128)
+        .expect("CPU ZoleanCert::verify_closed accepts GPU .zolean");
+    eprintln!(
+        "[.zolean zkLean ZK Uniform Standard128] parity=EXACT | CPU={cpu_zl_ms:.2} ms | GPU={gpu_zl_ms:.2} ms (pcs_kern={:.2} ms, pow_kern={:.2} ms, gf64_rank_kern={:.2} ms, dense_kern={:.2} ms, pl_row_kern={:.2} ms) | cert={} B",
+        stats_zl.binpcs_gpu_kernel_ms,
+        stats_zl.pow_gpu_kernel_ms,
+        stats_zl.gf64_rank_gpu_kernel_ms,
+        stats_zl.dense_gpu_kernel_ms,
+        stats_zl.pointer_link_row_gpu_kernel_ms,
+        gpu_cert.to_bytes().len(),
+    );
+}

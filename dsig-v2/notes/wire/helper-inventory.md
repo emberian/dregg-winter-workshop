@@ -41,7 +41,7 @@ hand in section 2.
 | `simd.rs:662-690` | `hash_nodes_x8_avx512`: 13-word layout, `l[48]`, `l[49]`, `r[46..50]`, domain at bit 32 of word 12 | same |
 | `dsig-v2/crates/dsig-field/src/merkle.rs:22-30` | `hash_field_leaf<F> -> Digest` | B (`hash_leaf_gf64`, `hash_leaf_ext`), F (WHIR `hash_leaf_ext`) |
 | `merkle.rs:33-41` | `hash_leaves` (literal `[0u8; 50]` at :34) | B, F |
-| `merkle.rs:44-135` | `MerkleTree` (`nodes: Vec<Digest>`; literal `[0u8; 50]` at :70, :86) | B, F, A (`dsig-zkstripe`) |
+| `merkle.rs:44-135` | `MerkleTree` (`nodes: Vec<Digest>`; literal `[0u8; 50]` at :70, :86) | B, F, A (`dsig-calltree`) |
 | `merkle.rs:142-172` | `root_from_opening` | B, F |
 | `dsig-v2/crates/dsig-field/src/transcript.rs:73-75` | `Transcript::absorb_digest(&Digest)` | B, F, A |
 | `keccak.rs:860-861`, `merkle.rs:176-340`, `simd.rs` `hash_nodes32_batch`, `hash_salted_nodes_batch` | 32-byte `Digest32`, `SaltedMerkleTree` | not changing |
@@ -76,7 +76,7 @@ hand in section 2.
    (`dsig-dark-coord/src/proof.rs:514`), and everything F and A that goes through `MerkleTree`.
 3. `hash_field_leaf`, `hash_leaves`, `MerkleTree`, `root_from_opening` (`merkle.rs:22-172`):
    B (`dsig-binfield/src/merkle.rs:3`, `:9`), F (`dsig-whir/src/merkle.rs:9`, `:12`;
-   `dsig-dark-coord/src/proof.rs:26-27`; `dsig-vulkan/src/cpu.rs:14`), A (`dsig-zkstripe/src/receipt.rs:25`, `:119`).
+   `dsig-dark-coord/src/proof.rs:26-27`; `dsig-vulkan/src/cpu.rs:14`), A (`dsig-calltree/src/receipt.rs:25`, `:119`).
 4. `Transcript::absorb_digest` (`transcript.rs:73`) and `BinTranscript::absorb_digest`
    (`dsig-binfield/src/transcript.rs:43-45`): typed `&Digest`, called with B roots, F roots and A digests.
 5. `hash_leaf` (`keccak.rs:928`): no B caller; A and F callers only. It changes only if it stays
@@ -102,7 +102,7 @@ hand in section 2.
 | `dsig-vulkan` | F | 4 / 47 | GPU twin of `dsig_field::merkle` (`merkle.rs:17-19` `DIGEST_WORDS = 7`, stride 56), used by `dsig-whir/src/gpu.rs`; `dsig-slab/src/gpu.rs` uses only `dsig_vulkan::sumcheck`. Shaders `shaders/merkle_node.comp`, `merkle_leaf.comp` (not read) |
 | `dsig-circle-p256` | F, self-contained | 1 / 1 | own `VarMerkleTree { digest_bytes }` (`basefold.rs:356-441`), literals `digest_bytes: 32 / 50` (`:108`, `:121`, `:133`, `:192`), own node hash under `DOMAIN_IDEAL_ORACLE` (`:220-222`). Does not use `Digest`; `mac_link.rs:48` a 50-byte challenge seed |
 | `dsig-dark-coord` | F 1 / 24; A 9 / 71 | | F: `proof.rs` (WHIR, `:26-27`, `:604`, `:705`). A: statements by `hash_leaf` (`cce.rs:477`, `:613`, `:639`; `tape_loader.rs:385`, `:723`, `:868`; `dark_dispatch.rs:404`, `:569`; `dark_fba.rs:213`, `:280`; `circuit.rs:295`) |
-| `dsig-zkstripe` | A | 1 / 11 | receipt tree built with `MerkleTree` (`receipt.rs:107-123`) |
+| `dsig-calltree` | A | 1 / 11 | receipt tree built with `MerkleTree` (`receipt.rs:107-123`) |
 | `dsig-certs` | A | 2 / 11 | `delta_spine.rs:32` (`Anchor = [u8; DIGEST_BYTES]`), `symbolic_bisim_zk.rs:40` |
 | `dsig-realcrypto` | A / O | 2 / 2 | 50-byte challenge seeds (`p256_link.rs:89`), `proof_size.rs:18` `const DIGEST: usize = 50` (size model) |
 | `dsig-lattice-pcs`, `dsig-hypergraph`, `dsig-catena`, `dsig-satkat` | O | 3 / 4 | no 50-byte digest (`sha2::Digest`, comments); `dsig-hypergraph/src/kernel_receipt.rs:27` holds WHIR `Commitment`s |
@@ -307,7 +307,7 @@ These are application values. They hold no BinPcs root, yet they are produced by
 | `dsig-v2/crates/dsig-agg/src/envelope.rs:91-100`, `:35`, `:111` | VK digests `hash_leaf(b"dsig-v2/vk/..")`; statement and binding digests squeezed under `DOMAIN_LEAF` at `DIGEST_BYTES` |
 | `dsig-v2/crates/dsig-agg/src/symphony_tick.rs:167-173`, `:609`; `wiring.rs:648` | tick statement digest `hash_leaf(&bytes)`; a wiring descriptor digest by `hash_leaf` |
 | `dsig-v2/crates/dsig-dark-coord/src/{cce.rs:477, 613, 639; tape_loader.rs:385, 723, 868; dark_dispatch.rs:404, 569; dark_fba.rs:213, 280; circuit.rs:295; active.rs:186}` | statement digests and an admission-root fold by `hash_leaf`; `proof.rs:514` combines three digests with `hash_node` |
-| `dsig-v2/crates/dsig-zkstripe/src/receipt.rs:71-123`; `calltree.rs:215` | receipt hop roots: `MerkleTree::new(leaves).root()` over 50-byte leaf digests. `tests/kat/zkstripe_kat.txt` not read |
+| `dsig-v2/crates/dsig-calltree/src/receipt.rs:71-123`; `calltree.rs:215` | receipt hop roots: `MerkleTree::new(leaves).root()` over 50-byte leaf digests. `tests/kat/calltree_kat.txt` not read |
 
 ### 3.4 MAY-STAY (application digests; no class-B digest inside)
 
@@ -339,7 +339,7 @@ Items the brief named, each followed one or two calls:
 
 MAY-STAY counts by area (files / grep use sites, class A of section 1.2): `panzk-zkvm` 32 / 1068;
 `dsig-sheetpan` 8 / 226; `dsig-agg` 8 / 90; `panzk-zktls` 4 / 73; `dsig-dark-coord` 9 / 71;
-`dreggference-wire` 2 / 44; `dsig-slab` 3 / 26; `dsig-certs` 2 / 11; `dsig-zkstripe` 1 / 11;
+`dreggference-wire` 2 / 44; `dsig-slab` 3 / 26; `dsig-certs` 2 / 11; `dsig-calltree` 1 / 11;
 others 6 / 9; Lean `Digest50` 31 files / 682 hits; `onion` 1 / 6.
 
 ### 3.5 UNSURE

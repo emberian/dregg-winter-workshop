@@ -41,13 +41,14 @@ pub mod simd;
 pub mod zk;
 
 pub use simd::*;
+pub use zk::{XorAndHiddenPayload, XorAndHiddenProof};
 
 use std::sync::OnceLock;
 
 use dsig_binfield::poly::{eq_eval, eq_table};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::verify_rounds;
+use dsig_slab::hidden::{Algebra, Coprocessor, FieldPayload, HiddenShape, Plain, PublicHeader, Tx};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
 const LABEL: &[u8] = b"panzk-xorand";
@@ -287,8 +288,6 @@ pub enum XorAndError {
     Outer,
     /// The inner sumcheck's final value is not `W~(rho') m~(rho')`.
     Inner,
-    /// The zero-knowledge mode's point does not hide the rows' values ([`zk::rows_hide`]).
-    Blinding,
 }
 
 /// A parsed circuit.
@@ -620,42 +619,91 @@ impl<'a> XorAndCo<'a> {
         }
     }
 
-    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, XorAndError> {
+    fn bind_header(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<Vec<BinExt>, XorAndError> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.circuit.segment_vars()) {
             return Err(XorAndError::Segment);
         }
-        t.absorb_digest32(LABEL, self.circuit.digest());
-        t.absorb_word(LABEL, self.seg.0 as u64);
-        Ok(t.challenge_exts(self.circuit.row_vars()))
+        h.absorb_digest32(LABEL, self.circuit.digest());
+        h.absorb_word(LABEL, self.seg.0 as u64);
+        Ok(h.draw_challenges(self.circuit.row_vars()))
+    }
+
+    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, XorAndError> {
+        self.bind_header(layout, &mut PublicHeader::new(t))
+    }
+
+    /// The constants' part `K = sum_k eq(rho, k) (a^0_k + gamma b^0_k + gamma^2 c^0_k)`.
+    fn constants(&self, e: &[BinExt], gamma: BinExt) -> BinExt {
+        let g2 = gamma * gamma;
+        self.circuit.rows.iter().zip(e).fold(BinExt::ZERO, |acc, (r, &ek)| {
+            let mut s = BinExt::ZERO;
+            if r.a.c {
+                s += BinExt::ONE;
+            }
+            if r.b.c {
+                s += gamma;
+            }
+            if r.c.c {
+                s += g2;
+            }
+            acc + ek * s
+        })
     }
 
     /// `K = sum_k eq(rho, k) (a^0_k + gamma b^0_k + gamma^2 c^0_k)` and the weights `W` on the
-    /// segment, from `e = eq(rho, .)`.
+    /// segment, from `e = eq(rho, .)`, partitioned over disjoint wire ranges so workers scatter
+    /// without shared writes and skip rows whose output lies below their range.
     fn weights(&self, e: &[BinExt], gamma: BinExt) -> (BinExt, Vec<BinExt>) {
-        let g2 = gamma * gamma;
-        let mut k = BinExt::ZERO;
-        let (mut wa, mut wb, mut wc) = {
-            let n = 1usize << self.circuit.segment_vars();
-            (vec![BinExt::ZERO; n], vec![BinExt::ZERO; n], vec![BinExt::ZERO; n])
-        };
-        for (r, &ek) in self.circuit.rows.iter().zip(e) {
-            let (ca, cb, cc) = (r.a.c, r.b.c, r.c.c);
-            if ca {
-                k += ek;
+        const WEIGHT_RANGES: usize = 8;
+        let k = self.constants(e, gamma);
+        let used = self.circuit.wires();
+        let inputs = self.circuit.inputs;
+        let ranges = dsig_field::par::threads().clamp(1, WEIGHT_RANGES);
+        let span = used.div_ceil(ranges).max(1);
+        let parts: Vec<Vec<BinExt>> = dsig_field::par::map_range(ranges, 1, |p| {
+            let lo = (p * span).min(used);
+            let hi = ((p + 1) * span).min(used);
+            if lo >= hi {
+                return Vec::new();
             }
-            if cb {
-                k += gamma * ek;
+            let mut acc = vec![[BinExt::ZERO; 3]; hi - lo];
+            let first = lo.saturating_sub(inputs).min(self.circuit.rows.len());
+            for (r, &ek) in self.circuit.rows[first..].iter().zip(&e[first..]) {
+                for (slot, l) in [&r.a, &r.b, &r.c].into_iter().enumerate() {
+                    for &i in &l.ws {
+                        let i = i as usize;
+                        if (lo..hi).contains(&i) {
+                            acc[i - lo][slot] += ek;
+                        }
+                    }
+                }
+                let out = r.out as usize;
+                if (lo..hi).contains(&out) {
+                    acc[out - lo][2] += ek;
+                }
             }
-            if cc {
-                k += g2 * ek;
-            }
-            r.a.ws.iter().for_each(|&i| wa[i as usize] += ek);
-            r.b.ws.iter().for_each(|&i| wb[i as usize] += ek);
-            r.c.ws.iter().for_each(|&i| wc[i as usize] += ek);
-            wc[r.out as usize] += ek;
+            acc.into_iter().map(|[wa, wb, wc]| wa + gamma * (wb + gamma * wc)).collect()
+        });
+        let mut w = Vec::with_capacity(1 << self.circuit.segment_vars());
+        for part in parts {
+            w.extend(part);
         }
-        let w = wa.iter().zip(&wb).zip(&wc).map(|((&a, &b), &c)| a + gamma * b + g2 * c).collect();
+        w.resize(1 << self.circuit.segment_vars(), BinExt::ZERO);
         (k, w)
+    }
+
+    /// Extract the segment's packed `u64` words directly when aligned.
+    fn segment_words(&self, table: &Bits<'_>) -> Vec<u64> {
+        let len = 1usize << self.circuit.segment_vars();
+        let p0 = table.layout.position(self.seg, 0);
+        if p0.is_multiple_of(64) && len.is_multiple_of(64) && p0 + len <= 1 << table.layout.bit_vars() {
+            return table.words[p0 / 64..(p0 + len) / 64].to_vec();
+        }
+        let mut words = vec![0u64; len.div_ceil(64)];
+        for i in 0..len {
+            words[i / 64] |= (table.bit(table.layout.position(self.seg, i)) as u64) << (i % 64);
+        }
+        words
     }
 
     /// `W~(rho')`, from `e = eq(rho, .)` and `f = eq(rho', .)`: per row, the sums of `f` over
@@ -760,14 +808,15 @@ pub(crate) fn eval_deg3_nodes(s0: BinExt, s1: BinExt, s2: BinExt, s3: BinExt) ->
     vec![s0, g2, g3]
 }
 
-/// Outer degree-3 sumcheck over `eq(tau, .) * (a * b ^ c)` with bit-packed round 0 on `bool` slices.
-fn prove_outer_bitpacked_bools(
+/// Outer degree-3 sumcheck over `eq(tau, .) * (a * b ^ c)` with bit-packed round 0 on `bool`
+/// slices, sending every round message through `tx` (transparent or padded).
+fn prove_outer_bitpacked_bools_in(
     tau: &[BinExt],
     a: &[bool],
     b: &[bool],
     cc: &[bool],
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
 ) -> (Vec<Vec<BinExt>>, Vec<BinExt>, [BinExt; 3]) {
     let vars = tau.len();
     let mut rounds = Vec::with_capacity(vars);
@@ -807,9 +856,9 @@ fn prove_outer_bitpacked_bools(
         |(a0, a1, a2), (b0, b1, b2)| (a0 ^ b0, a1 ^ b1, a2 ^ b2),
     );
     let msg0 = eval_deg3_nodes(t0 * u0, (t0 * u1) ^ u0, (t0 * u2) ^ u1, u2);
-    t.absorb_ext(label, &msg0);
-    let r0 = t.challenge_ext();
-    rounds.push(msg0);
+    let sent0 = tx.send(label, &msg0);
+    let r0 = tx.draw_challenge();
+    rounds.push(sent0);
     rho.push(r0);
 
     let scale0 = t0 ^ r0;
@@ -824,10 +873,10 @@ fn prove_outer_bitpacked_bools(
     let (mut ta, mut tb, mut tc) = (fold_bools(a), fold_bools(b), fold_bools(cc));
 
     for _ in 1..vars {
-        let msg = outer_deg3_round(&te, &ta, &tb, &tc).to_vec();
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
+        let msg = outer_deg3_round(&te, &ta, &tb, &tc);
+        let sent = tx.send(label, &msg);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
         rho.push(r);
         te = dsig_binfield::poly::fold(&te, r);
         ta = dsig_binfield::poly::fold(&ta, r);
@@ -838,13 +887,13 @@ fn prove_outer_bitpacked_bools(
 }
 
 /// Inner degree-2 sumcheck `sum w(x) * m(x) = target` with bit-packed round 0 on `bool` `m`,
-/// sending `[g(0), g(2)]` per round (identical wire format to `prove_multivariate_with`).
-pub(crate) fn prove_inner_bitpacked_bools(
+/// sending `[g(0), g(2)]` per round through `tx` (transparent or padded).
+fn prove_inner_bitpacked_bools_in(
     mut w: Vec<BinExt>,
     m: &[bool],
     mut claim: BinExt,
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
 ) -> (Vec<Vec<BinExt>>, Vec<BinExt>, BinExt) {
     let vars = w.len().trailing_zeros() as usize;
     let mut rounds = Vec::with_capacity(vars);
@@ -870,11 +919,11 @@ pub(crate) fn prove_inner_bitpacked_bools(
         |(a0, a2), (b0, b2)| (a0 ^ b0, a2 ^ b2),
     );
     let c1 = claim ^ c2;
-    let msg0 = vec![c0, c0 ^ (c1 ^ c2.mul_x()).mul_x()];
-    t.absorb_ext(label, &msg0);
-    let r0 = t.challenge_ext();
+    let msg0 = [c0, c0 ^ (c1 ^ c2.mul_x()).mul_x()];
+    let sent0 = tx.send(label, &msg0);
+    let r0 = tx.draw_challenge();
     claim = c0 ^ (r0 * (c1 ^ (r0 * c2)));
-    rounds.push(msg0);
+    rounds.push(sent0);
     rho.push(r0);
 
     let folded = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
@@ -882,19 +931,20 @@ pub(crate) fn prove_inner_bitpacked_bools(
         folded[(m[2 * j] as usize) | ((m[2 * j + 1] as usize) << 1)]
     });
     w = dsig_binfield::poly::fold(&w, r0);
-    let val = prove_inner_dense_tail(w, tm, claim, vars - 1, label, t, &mut rounds, &mut rho);
+    let val = prove_inner_dense_tail_in(w, tm, claim, vars - 1, label, tx, &mut rounds, &mut rho);
     (rounds, rho, val)
 }
 
-/// Dense degree-2 sumcheck tail sending `[g(0), g(2)]` per round using SIMD `pair_products_c02`.
+/// Dense degree-2 sumcheck tail sending `[g(0), g(2)]` per round through `tx` using SIMD
+/// `pair_products_c02`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prove_inner_dense_tail(
+fn prove_inner_dense_tail_in(
     mut w: Vec<BinExt>,
     mut m: Vec<BinExt>,
     mut claim: BinExt,
     remaining: usize,
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
     rounds: &mut Vec<Vec<BinExt>>,
     rho: &mut Vec<BinExt>,
 ) -> BinExt {
@@ -905,16 +955,134 @@ pub(crate) fn prove_inner_dense_tail(
             dsig_binfield::ext::pair_products_c02(&w, &m)
         };
         let c1 = claim ^ c2;
-        let msg = vec![c0, c0 ^ (c1 ^ c2.mul_x()).mul_x()];
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
+        let msg = [c0, c0 ^ (c1 ^ c2.mul_x()).mul_x()];
+        let sent = tx.send(label, &msg);
+        let r = tx.draw_challenge();
         claim = c0 ^ (r * (c1 ^ (r * c2)));
-        rounds.push(msg);
+        rounds.push(sent);
         rho.push(r);
         w = dsig_binfield::poly::fold(&w, r);
         m = dsig_binfield::poly::fold(&m, r);
     }
     m[0]
+}
+
+/// Dense degree-2 sumcheck tail on a plain transcript (used by [`SimdXorAndCo`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_inner_dense_tail(
+    w: Vec<BinExt>,
+    m: Vec<BinExt>,
+    claim: BinExt,
+    remaining: usize,
+    label: &[u8],
+    t: &mut BinTranscript,
+    rounds: &mut Vec<Vec<BinExt>>,
+    rho: &mut Vec<BinExt>,
+) -> BinExt {
+    prove_inner_dense_tail_in(w, m, claim, remaining, label, &mut Tx::plain(t), rounds, rho)
+}
+
+impl XorAndProof {
+    fn into_payload(self, row_vars: usize, seg_vars: usize) -> Option<XorAndHiddenPayload> {
+        if self.outer.len() != row_vars
+            || self.inner.len() != seg_vars
+            || !self.outer.iter().all(|r| r.len() == 3)
+            || !self.inner.iter().all(|r| r.len() == 2)
+        {
+            return None;
+        }
+        let mut elems = Vec::with_capacity(3 * row_vars + 3 + 2 * seg_vars + 1);
+        for r in self.outer {
+            elems.extend_from_slice(&r);
+        }
+        elems.extend_from_slice(&self.finals);
+        for r in self.inner {
+            elems.extend_from_slice(&r);
+        }
+        elems.push(self.value);
+        Some(FieldPayload::new(elems))
+    }
+
+    fn from_payload(payload: &XorAndHiddenPayload, row_vars: usize, seg_vars: usize) -> Option<Self> {
+        let elems = payload.as_slice();
+        if elems.len() != 3 * row_vars + 3 + 2 * seg_vars + 1 {
+            return None;
+        }
+        let (outer_flat, rest) = elems.split_at(3 * row_vars);
+        let (finals_sl, rest) = rest.split_at(3);
+        let (inner_flat, val_sl) = rest.split_at(2 * seg_vars);
+        let outer = outer_flat.chunks_exact(3).map(<[BinExt]>::to_vec).collect();
+        let finals: [BinExt; 3] = finals_sl.try_into().ok()?;
+        let inner = inner_flat.chunks_exact(2).map(<[BinExt]>::to_vec).collect();
+        Some(Self { outer, finals, inner, value: val_sl[0] })
+    }
+}
+
+/// One implementation for the transparent and the hiding mode ([`dsig_slab::hidden::Coprocessor`]).
+/// In hiding mode (`ZkSlabProver::run_hidden` / `ZkSlabVerifier::run_hidden`), every round message,
+/// the three outer finals, and the segment claim value are padded by mask-bank slots, with zero
+/// `b = 1` blinding rows and the single product `a * b` in the outer final check discharged by
+/// the hidden product check.
+impl Coprocessor for XorAndCo<'_> {
+    type Proof = XorAndHiddenPayload;
+    type Error = XorAndError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        let sends = 3 * self.circuit.row_vars() + 3 + 2 * self.circuit.segment_vars() + 1;
+        HiddenShape { sends, products: 1 }
+    }
+
+    fn prove_in(
+        &self,
+        table: &Bits<'_>,
+        _rng: &mut XofRng,
+        tx: &mut Tx<'_>,
+    ) -> Result<(XorAndHiddenPayload, Vec<Claim>), XorAndError> {
+        let tau = tx.bind_public_header(|h| self.bind_header(table.layout, h))?;
+        let c = self.circuit;
+        let seg = 1usize << c.segment_vars();
+        let m_words = self.segment_words(table);
+        let m: Vec<bool> = (0..seg).map(|i| ((m_words[i >> 6] >> (i & 63)) & 1) == 1).collect();
+        let size = 1usize << c.row_vars();
+        let rows = &c.rows;
+        const CHUNK: usize = 1 << 12;
+        let n_chunks = rows.len().div_ceil(CHUNK);
+        let parts: Vec<(Vec<bool>, Vec<bool>, Vec<bool>)> = dsig_field::par::map_range(n_chunks, 1, |ci| {
+            let lo = ci * CHUNK;
+            let hi = (lo + CHUNK).min(rows.len());
+            let n = hi - lo;
+            let (mut la, mut lb, mut lc) = (vec![false; n], vec![false; n], vec![false; n]);
+            for (idx, r) in rows[lo..hi].iter().enumerate() {
+                la[idx] = r.a.eval(&m);
+                lb[idx] = r.b.eval(&m);
+                lc[idx] = r.c.eval(&m) ^ m[r.out as usize];
+            }
+            (la, lb, lc)
+        });
+        let (mut a, mut b, mut cc) = (vec![false; size], vec![false; size], vec![false; size]);
+        for (ci, (la, lb, lc)) in parts.into_iter().enumerate() {
+            let lo = ci * CHUNK;
+            let len = la.len();
+            a[lo..lo + len].copy_from_slice(&la);
+            b[lo..lo + len].copy_from_slice(&lb);
+            cc[lo..lo + len].copy_from_slice(&lc);
+        }
+        let (proof, claims) = self.prove_vectors_in(table, &m, [a, b, cc], tau, tx)?;
+        let payload = proof
+            .into_payload(c.row_vars(), c.segment_vars())
+            .ok_or(XorAndError::ProofShape)?;
+        Ok((payload, claims))
+    }
+
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &XorAndHiddenPayload,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, XorAndError> {
+        self.verify_in_skipping(layout, proof, a, t, Skip::None)
+    }
 }
 
 impl CoProver for XorAndCo<'_> {
@@ -923,23 +1091,34 @@ impl CoProver for XorAndCo<'_> {
 
     /// Proves the rows for the wires the table holds; on wires that violate a row the result is
     /// a proof the verifier rejects.
-    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(XorAndProof, Vec<Claim>), XorAndError> {
-        let tau = self.bind(table.layout, t)?;
-        let c = self.circuit;
-        let seg = 1usize << c.segment_vars();
-        let m: Vec<bool> = (0..seg).map(|i| table.bit(table.layout.position(self.seg, i))).collect();
-        let size = 1usize << c.row_vars();
-        let (mut a, mut b, mut cc) = (vec![false; size], vec![false; size], vec![false; size]);
-        for (k, r) in c.rows.iter().enumerate() {
-            a[k] = r.a.eval(&m);
-            b[k] = r.b.eval(&m);
-            cc[k] = r.c.eval(&m) ^ m[r.out as usize];
-        }
-        self.prove_vectors(table, &m, [a, b, cc], tau, t)
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(XorAndProof, Vec<Claim>), XorAndError> {
+        let (payload, claims) = self.prove_in(table, rng, &mut Tx::plain(t))?;
+        let proof = XorAndProof::from_payload(&payload, self.circuit.row_vars(), self.circuit.segment_vars())
+            .ok_or(XorAndError::ProofShape)?;
+        Ok((proof, claims))
     }
 }
 
 impl XorAndCo<'_> {
+    fn prove_vectors_in(
+        &self,
+        table: &Bits<'_>,
+        m: &[bool],
+        [a, b, cc]: [Vec<bool>; 3],
+        tau: Vec<BinExt>,
+        tx: &mut Tx<'_>,
+    ) -> Result<(XorAndProof, Vec<Claim>), XorAndError> {
+        let (outer, rho, finals) = prove_outer_bitpacked_bools_in(&tau, &a, &b, &cc, LABEL_OUTER, tx);
+        let sent_finals: [BinExt; 3] = tx.send(LABEL_FINALS, &finals).try_into().expect("three finals sent");
+        let gamma = tx.draw_challenge();
+        let (k_const, w) = self.weights(&eq_table(&rho), gamma);
+        let target = finals[0] + gamma * (finals[1] + gamma * finals[2]) + k_const;
+        let (inner, rho2, value) = prove_inner_bitpacked_bools_in(w, m, target, LABEL_INNER, tx);
+        let sent_value = tx.send(LABEL_VALUE, &[value])[0];
+        let claim = (table.layout.lift(self.seg, &rho2), value);
+        Ok((XorAndProof { outer, finals: sent_finals, inner, value: sent_value }, vec![claim]))
+    }
+
     /// The prover from the row vectors `a, b, c` it claims, on the table bits `m` of the segment.
     /// The honest prover passes the vectors the table determines. A teeth-only entry point:
     /// passing other vectors is a prover that lies in the outer zero-check.
@@ -948,19 +1127,11 @@ impl XorAndCo<'_> {
         &self,
         table: &Bits<'_>,
         m: &[bool],
-        [a, b, cc]: [Vec<bool>; 3],
+        vectors: [Vec<bool>; 3],
         tau: Vec<BinExt>,
         t: &mut BinTranscript,
     ) -> Result<(XorAndProof, Vec<Claim>), XorAndError> {
-        let (outer, rho, finals) = prove_outer_bitpacked_bools(&tau, &a, &b, &cc, LABEL_OUTER, t);
-        t.absorb_ext(LABEL_FINALS, &finals);
-        let gamma = t.challenge_ext();
-        let (k_const, w) = self.weights(&eq_table(&rho), gamma);
-        let target = finals[0] + gamma * (finals[1] + gamma * finals[2]) + k_const;
-        let (inner, rho2, value) = prove_inner_bitpacked_bools(w, m, target, LABEL_INNER, t);
-        t.absorb_ext(LABEL_VALUE, &[value]);
-        let claim = (table.layout.lift(self.seg, &rho2), value);
-        Ok((XorAndProof { outer, finals, inner, value }, vec![claim]))
+        self.prove_vectors_in(table, m, vectors, tau, &mut Tx::plain(t))
     }
 
     /// Draw `tau` as [`CoProver::prove`] does; for teeth that call [`Self::prove_vectors`].
@@ -969,41 +1140,73 @@ impl XorAndCo<'_> {
         self.bind(layout, t)
     }
 
+    fn verify_in_skipping<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &XorAndHiddenPayload,
+        a: &mut A,
+        t: &mut BinTranscript,
+        skip: Skip,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, XorAndError> {
+        let tau = self.bind_header(layout, &mut PublicHeader::new(t))?;
+        let c = self.circuit;
+        let rv = c.row_vars();
+        let sv = c.segment_vars();
+        let elems = proof.as_slice();
+        if elems.len() != 3 * rv + 3 + 2 * sv + 1 {
+            return Err(XorAndError::ProofShape);
+        }
+        let (outer_flat, rest) = elems.split_at(3 * rv);
+        let (finals_sl, rest) = rest.split_at(3);
+        let (inner_flat, val_sl) = rest.split_at(2 * sv);
+
+        let mut rho = Vec::with_capacity(rv);
+        let mut reduced = A::V::from(BinExt::ZERO);
+        for msg in outer_flat.chunks_exact(3) {
+            let m = a.recv(t, LABEL_OUTER, msg);
+            let r = t.challenge_ext();
+            reduced = a.reduce_round(reduced, &m, 3, r).ok_or(XorAndError::ProofShape)?;
+            rho.push(r);
+        }
+
+        let fin = a.recv(t, LABEL_FINALS, finals_sl);
+        let (va, vb, vc) = (fin[0].clone(), fin[1].clone(), fin[2].clone());
+        let ab = a.mul(va.clone(), vb.clone());
+        let gate = ab + vc.clone();
+        if skip != Skip::Outer && !a.zero(reduced + gate * eq_eval(&tau, &rho)) {
+            return Err(XorAndError::Outer);
+        }
+        let gamma = t.challenge_ext();
+        let e = eq_table(&rho);
+        let k = self.constants(&e, gamma);
+        let g2 = gamma * gamma;
+        let target = va + vb * gamma + vc * g2 + A::V::from(k);
+
+        let mut rho2 = Vec::with_capacity(sv);
+        let mut reduced2 = target;
+        for msg in inner_flat.chunks_exact(2) {
+            let m = a.recv(t, LABEL_INNER, msg);
+            let r = t.challenge_ext();
+            reduced2 = a.reduce_round(reduced2, &m, 2, r).ok_or(XorAndError::ProofShape)?;
+            rho2.push(r);
+        }
+
+        let value = a.recv(t, LABEL_VALUE, val_sl)[0].clone();
+        let w_eval = self.weight_eval(&e, &eq_table(&rho2), gamma);
+        if skip != Skip::Inner && !a.zero(reduced2 + value.clone() * w_eval) {
+            return Err(XorAndError::Inner);
+        }
+        Ok(vec![(layout.lift(self.seg, &rho2), value)])
+    }
+
     /// [`CoVerifier::verify`] with the checks of `skip` removed (teeth only).
     #[doc(hidden)]
     pub fn verify_skipping(&self, layout: &Layout, proof: &XorAndProof, t: &mut BinTranscript, skip: Skip) -> Result<Vec<Claim>, XorAndError> {
-        let tau = self.bind(layout, t)?;
-        let c = self.circuit;
-        let (rho, reduced) =
-            verify_rounds(t, LABEL_OUTER, BinExt::ZERO, &proof.outer, c.row_vars(), 3).ok_or(XorAndError::ProofShape)?;
-        let [va, vb, vc] = proof.finals;
-        if skip != Skip::Outer && reduced != eq_eval(&tau, &rho) * (va * vb + vc) {
-            return Err(XorAndError::Outer);
-        }
-        t.absorb_ext(LABEL_FINALS, &proof.finals);
-        let gamma = t.challenge_ext();
-        let e = eq_table(&rho);
-        let k = c.rows.iter().zip(&e).fold(BinExt::ZERO, |acc, (r, &ek)| {
-            let mut s = BinExt::ZERO;
-            if r.a.c {
-                s += BinExt::ONE;
-            }
-            if r.b.c {
-                s += gamma;
-            }
-            if r.c.c {
-                s += gamma * gamma;
-            }
-            acc + ek * s
-        });
-        let target = va + gamma * (vb + gamma * vc) + k;
-        let (rho2, reduced2) = verify_rounds(t, LABEL_INNER, target, &proof.inner, c.segment_vars(), 2)
+        let payload = proof
+            .clone()
+            .into_payload(self.circuit.row_vars(), self.circuit.segment_vars())
             .ok_or(XorAndError::ProofShape)?;
-        t.absorb_ext(LABEL_VALUE, &[proof.value]);
-        if skip != Skip::Inner && reduced2 != self.weight_eval(&e, &eq_table(&rho2), gamma) * proof.value {
-            return Err(XorAndError::Inner);
-        }
-        Ok(vec![(layout.lift(self.seg, &rho2), proof.value)])
+        self.verify_in_skipping(layout, &payload, &mut Plain, t, skip)
     }
 }
 

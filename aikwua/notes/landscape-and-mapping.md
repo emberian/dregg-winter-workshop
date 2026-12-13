@@ -772,7 +772,7 @@ Certificate Transparency's split-view problem. Plan A's "integrity of verificati
   refusals (a dropped child, a reordering, a swapped response, another host, an unlisted host, a
   relabelled local call) are `decide` theorems in `CallTree.lean`. A re-verification from a fresh
   clone is recorded in `calltree/GROUNDING.md` as prose; its log is not committed. Its limits, in its words: "Not completeness against **unrecorded** calls", and "Not the
-  notary's honesty". dsig-v2 `crates/dsig-zkstripe` is a zero-knowledge variant of the same shape,
+  notary's honesty". dsig-v2 `crates/dsig-calltree` is a zero-knowledge variant of the same shape,
   over plaintext loopback with a trusted notary.
 - **Streaming policy certificates** (dregg `metatheory/Dregg2/Stream/`, `metatheory/StreamCheck.lean`).
   A follower checks each window of a live log against an automaton policy and chains the windows

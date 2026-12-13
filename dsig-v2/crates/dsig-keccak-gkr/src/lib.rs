@@ -46,13 +46,19 @@ pub use dsig_binfield::zk_sumcheck::{Char2Mask, MaskQueries, ZkSumcheckProof};
 pub use dsig_binfield::{BinCommitment, BinExt, BinPcsError, BinPcsParams, BinPcsProof, BinTarget, BinTranscript, GF2_64};
 pub use dsig_field::keccak::State;
 /// The layer-level verifier, for circuits that verify a proof one layer at a time.
-pub use layer::{Claim, LayerProof, Shape, iota_shift, verify_layer};
+pub use layer::{Claim, GkrAlgebra, GkrChannel, LayerProof, Shape, iota_shift, verify_layer};
+pub use layers::{forward_linear_chi, wiring_vector_sides};
 pub use layout::{ROW_VARS, ROWS, STATE_BITS, Variant, WORDS_PER_STATE, boundary_words, stacked_boundary_words};
-pub use proof::GkrProof;
+pub use proof::{GkrProof, gkr_element_count};
 pub use power::generates;
-pub use prover::{BatchCommitProof, BoundaryStates, first_claim, layer_rcs, prove, prove_committed, prove_committed_with};
+pub use prover::{
+    BatchCommitProof, BoundaryStates, first_claim, layer_rcs, prove, prove_committed, prove_committed_with,
+    prove_with_r0,
+};
 pub use verifier::{
-    Boundary, BoundaryClaim, GkrError, verify, verify_committed, verify_committed_with, verify_committed_with_target,
+    Boundary, BoundaryClaim, GkrError, KeccakDeferredAdvice, KeccakDeferredObligations, bind_and_draw_r0,
+    collect_deferred_advice, verify, verify_committed, verify_committed_with, verify_committed_with_target,
+    verify_deferred, verify_with_r0,
 };
 pub use zk::{
     ZkBatchCommitProof, ZkExtraClaim, ZkKeccakLayerLayout, ZkKeccakLayerMasks, ZkKeccakLayerProof, ZkKeccakLayout,

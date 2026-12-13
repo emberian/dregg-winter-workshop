@@ -14,6 +14,7 @@ dsig-field = { path = "../dsig-field" }
 dsig-binfield = { path = "../dsig-binfield" }
 dsig-piop = { path = "../dsig-piop" }
 dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
+dsig-slab = { path = "../dsig-slab" }
 dsig-whir = { path = "../dsig-whir" }
 dsig-ring-switch = { path = "../dsig-ring-switch" }
 

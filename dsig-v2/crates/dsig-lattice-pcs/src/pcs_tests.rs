@@ -94,7 +94,8 @@ fn regression_expected_kind_and_parameters_are_bound() {
     );
     let mut relabelled = proof.clone();
     relabelled.kind = ColumnKind::Ternary;
-    relabelled.sumcheck_p4 = vec![Ext5::ZERO; 13];
+    relabelled.fastbool_proj = None;
+    relabelled.sumcheck_msgs = crate::sumcheck::OpeningSumcheckMsgs::Deg4(vec![[Ext5::ZERO; 4]; 13]);
     assert!(
         verify_open(&params, &st.root, &point, v_claim, ColumnKind::Ternary, None, &relabelled, &mut Transcript::new(b"bind"))
             .is_err()
@@ -173,7 +174,7 @@ fn adversarial_mutations_all_rejected() {
     bad_fold_nonce.outer_lab.rounds[0].fold_nonce ^= 1;
     assert!(matches!(run(&bad_fold_nonce, v_claim), Err(AkitaVerifyError::Tail(_))));
 
-    // Non-boolean `{0, 1, -1}` witness: weight 1, yet `(-1)(1 - (-1)) != 0` violates `b(1 - b) = 0`.
+    // Non-boolean `{0, 1, -1}` witness: weight 1, yet `(-1)(-1 - 1) = +2 != 0` violates `b(b - 1) = 0`.
     let (m_rows, n_col) = (params.shape.m_rows, params.shape.n_col);
     let mut nonbool_limbs: Vec<Vec<Ring71Coeff>> = (0..m_rows).map(|_| vec![Ring71Coeff::ZERO; n_col]).collect();
     nonbool_limbs[0][0].0[0] = fp_from_signed(-1);
@@ -186,6 +187,47 @@ fn adversarial_mutations_all_rejected() {
         verify_open(&params, &st_nb.root, &point, v_nb, ColumnKind::Bit, None, &proof_nb, &mut Transcript::new(b"adv-nb")),
         Err(AkitaVerifyError::SumcheckFinalMismatch)
     );
+
+    // Non-boolean integer `w(0) = 2` witness: small norm `||w||_2^2 = 4 < Q_0`, `2(2 - 1) = 2 != 0`.
+    let mut two_limbs: Vec<Vec<Ring71Coeff>> = (0..m_rows).map(|_| vec![Ring71Coeff::ZERO; n_col]).collect();
+    two_limbs[0][0].0[0] = Fp::new(2);
+    let mut two_evals = vec![Fp::ZERO; params.shape.num_scalars()];
+    two_evals[0] = Fp::new(2);
+    let st_two = commit_raw_limbs(&params, ColumnKind::Bit, two_evals, two_limbs, [78u8; 32]);
+    let (v_two, proof_two) = prove_open(&params, &st_two, &point, &mut Transcript::new(b"adv-two")).unwrap();
+    assert_eq!(
+        verify_open(&params, &st_two.root, &point, v_two, ColumnKind::Bit, None, &proof_two, &mut Transcript::new(b"adv-two")),
+        Err(AkitaVerifyError::SumcheckFinalMismatch)
+    );
+
+    // Tampered FastBool projection output `y[0] += 1`: rejected cleanly with SumcheckFinalMismatch.
+    let mut bad_fb = proof.clone();
+    bad_fb.fastbool_proj.as_mut().unwrap().y[0] = bad_fb.fastbool_proj.as_ref().unwrap().y[0].wrapping_add(1);
+    assert_eq!(run(&bad_fb, v_claim), Err(AkitaVerifyError::SumcheckFinalMismatch));
+
+    // Tampered FastBool projection exceeding cap_sq: rejected cleanly with FastBoolNormBound.
+    let mut bad_fb_norm = proof.clone();
+    bad_fb_norm.fastbool_proj.as_mut().unwrap().y[0] = i32::MAX;
+    assert_eq!(run(&bad_fb_norm, v_claim), Err(AkitaVerifyError::FastBoolNormBound));
+
+    // High-norm Remark 3.8 wraparound witness `[-(P-1)/2, -(P-1)/2, -(P-1)/2, (P-1)/2, 0, ...]`:
+    // satisfies `sum w(w - 1) == 0 (mod P)` yet is rejected by BOTH the FastBool 5-layer ternary
+    // projection (`!check_norm_bounds`) AND `OuterLab` round-0 JL (`ProveError::JlProjection`)!
+    let half_p = ((dsig_field::fp::P - 1) / 2) as i64;
+    let mut wrap_limbs: Vec<Vec<Ring71Coeff>> = (0..m_rows).map(|_| vec![Ring71Coeff::ZERO; n_col]).collect();
+    let mut wrap_evals = vec![Fp::ZERO; params.shape.num_scalars()];
+    for (idx, val) in [(0, -half_p), (1, -half_p), (2, -half_p), (3, half_p)] {
+        wrap_limbs[0][0].0[idx] = fp_from_signed(val);
+        wrap_evals[idx] = fp_from_signed(val);
+    }
+    let fb_p = crate::fastbool::FastBoolParams::for_num_vars(params.shape.num_vars).unwrap();
+    let fb_wrap = crate::fastbool::forward_fp_exact(fb_p, &wrap_evals, &mut Transcript::new(b"adv-wrap-fb"));
+    assert!(!fb_wrap.proof.check_norm_bounds(&fb_p));
+    let st_wrap = commit_raw_limbs(&params, ColumnKind::Bit, wrap_evals, wrap_limbs, [79u8; 32]);
+    assert!(matches!(
+        prove_open(&params, &st_wrap, &point, &mut Transcript::new(b"adv-wrap")),
+        Err(crate::jl::ProveError::JlProjection { round: 0 })
+    ));
 }
 
 fn two_point_weights(p0: &[Ext5], p1: &[Ext5], c: Ext5) -> Vec<Ext5> {

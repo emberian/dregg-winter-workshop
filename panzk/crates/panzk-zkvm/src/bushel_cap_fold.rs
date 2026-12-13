@@ -128,6 +128,129 @@ impl CallAuthenticator for ZkCapFoldAuthenticator {
     }
 }
 
+/// Zero-knowledge `UniformPlan` pure-Keccak `BlindVC` + zero-hop-leak `CapFold` authenticator for
+/// [`BushelHost`](crate::bushel_host::BushelHost) calls (`< 280 KB`, `< 10 ms` verify, direct
+/// `DRGLINK/BUS/v1` multi-ZKP bus port composability).
+pub struct ZkUniformBlindVcAuthenticator {
+    circuit: crate::uniform_blind_vc::UniformBlindVcCircuit,
+    issuer_vk: PqVerifierKey,
+    issuer_freshness: Option<crate::uniform_blind_vc::IssuerFreshnessPolicy>,
+    current_slot: u64,
+    profile: dsig_binfield::BinZkProfile,
+    principals: BTreeMap<PrincipalId, PqVerifierKey>,
+    roots: BTreeMap<PrincipalId, ([u8; 32], GrantScope)>,
+    registry_root: [u8; 32],
+}
+
+impl ZkUniformBlindVcAuthenticator {
+    pub fn new(
+        issuer_vk: PqVerifierKey,
+        registry_root: [u8; 32],
+        profile: dsig_binfield::BinZkProfile,
+    ) -> Result<Self, crate::uniform_blind_vc::UniformBlindVcError> {
+        let circuit = crate::uniform_blind_vc::UniformBlindVcCircuit::load()?;
+        Ok(Self {
+            circuit,
+            issuer_vk,
+            issuer_freshness: None,
+            current_slot: 0,
+            profile,
+            principals: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            registry_root,
+        })
+    }
+
+    /// Pin the verifier's expected issuer credential accumulator root and minimum accepted epoch (`H1`).
+    pub fn pin_issuer_snapshot(&mut self, expected_cred_root: [u8; 32], min_issuer_epoch: u64) {
+        self.issuer_freshness = Some(crate::uniform_blind_vc::IssuerFreshnessPolicy::ExactCredRoot {
+            expected_cred_root,
+            min_issuer_epoch,
+        });
+    }
+
+    /// Advance the verifier's current slot/era clock enforced against `eff_expiry` (`H2`).
+    pub fn set_current_slot(&mut self, current_slot: u64) {
+        self.current_slot = current_slot;
+    }
+
+    pub fn enroll(&mut self, principal: PrincipalId, vk: PqVerifierKey) -> Result<(), ZkAuthError> {
+        if !matches!(vk, PqVerifierKey::MlDsa44 { .. }) {
+            return Err(ZkAuthError::NotMlDsa44);
+        }
+        self.principals.insert(principal, vk);
+        Ok(())
+    }
+
+    pub fn pin_root(
+        &mut self,
+        principal: PrincipalId,
+        root: &crate::uniform_blind_vc::UniformCapRecord,
+        scope: GrantScope,
+    ) -> Result<(), ZkAuthError> {
+        let vk = self.principals.get(&principal).ok_or(ZkAuthError::UnknownPrincipal)?;
+        if vk.party_id() != root.holder {
+            return Err(ZkAuthError::RootHolderMismatch);
+        }
+        self.roots.insert(principal, (root.cap_id(), scope));
+        Ok(())
+    }
+
+    pub fn set_registry_root(&mut self, registry_root: [u8; 32]) {
+        self.registry_root = registry_root;
+    }
+}
+
+impl CallAuthenticator for ZkUniformBlindVcAuthenticator {
+    type Folded = crate::uniform_blind_vc::UniformBlindVcPresentation;
+
+    fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
+        self.principals
+            .get(&principal)
+            .is_some_and(|vk| vk.verify(DOM_CALL_TAG, &call_digest(message), &PqSignature::MlDsa44(tag.to_vec())))
+    }
+
+    fn verify_folded(
+        &self,
+        root: PrincipalId,
+        caller: PrincipalId,
+        message: &Digest50,
+        proof: &Self::Folded,
+    ) -> Option<AuthGrant> {
+        let (root_digest, scope) = self.roots.get(&root)?;
+        let vk = self.principals.get(&caller)?;
+        if proof.holder_vk != *vk {
+            return None;
+        }
+        let freshness = self.issuer_freshness?;
+        let st = self
+            .circuit
+            .verify_at_context(
+                proof,
+                &crate::uniform_blind_vc::VerificationPolicy {
+                    expected_issuer_vk: &self.issuer_vk,
+                    freshness,
+                    expected_cap_root_digest: root_digest,
+                    expected_reg_root: &self.registry_root,
+                    current_slot: self.current_slot,
+                    context: message,
+                    expected_profile: self.profile,
+                },
+            )
+            .ok()?;
+        Some(AuthGrant {
+            root,
+            holder: caller,
+            scope: *scope,
+            ops_mask: st.eff_ops,
+            offset: st.eff_offset,
+            cap: st.eff_budget,
+            expiry_era: st.eff_expiry,
+            caveats: Vec::new(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +416,112 @@ mod tests {
         assert_eq!(auth.pin_root(PAYER, &w.root, GrantScope::Any), Err(ZkAuthError::UnknownPrincipal));
         auth.enroll(PAYEE, w.signers[&PAYEE].verifier_key()).unwrap();
         assert_eq!(auth.pin_root(PAYEE, &w.root, GrantScope::Any), Err(ZkAuthError::RootHolderMismatch));
+    }
+
+    #[test]
+    fn uniform_blind_vc_authorizes_bushel_host_call_under_280kb() {
+        use crate::uniform_blind_vc::{
+            IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UniformBlindVcCircuit,
+            UniformBlindVcPresentation, UniformBlindVcWitness, UniformBusLink, UniformCapRecord,
+            UniformCapRegistry, issuer_pk_digest, vc_attr_leaf,
+        };
+        let mut signers: BTreeMap<PrincipalId, TabSigner> =
+            [ADMIN, PAYER, MID, PAYEE].into_iter().map(|p| (p, TabSigner::mldsa44([p as u8 + 10; 32]))).collect();
+        let mut issuer = TabSigner::mldsa44([0x77; 32]);
+        let attrs = [25u64, 9001, 100, 777, 1337, 99];
+        let holder_blind = [11u64, 22, 33];
+        let pk_dig = issuer_pk_digest(&issuer.verifier_key());
+        let attr_leaf = vc_attr_leaf(42, 7, &pk_dig, &attrs, &holder_blind);
+        let mut cred_tree = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);
+        cred_tree.set_leaf(5, attr_leaf).unwrap();
+        let att = IssuerRootAttestation::sign(&mut issuer, 7, cred_tree.root()).unwrap();
+
+        let root = UniformCapRecord::root(signers[&PAYER].party_id(), 0, 1_000, 1_000, u64::MAX, [1, 2]);
+        let mut registry = UniformCapRegistry::new();
+        registry.add_root(root);
+        let mid = UniformCapRecord::child_of(&root, signers[&MID].party_id(), 0, 800, 900, SETTLE | 0b110, [3, 4]);
+        let leaf = UniformCapRecord::child_of(&mid, signers[&PAYEE].party_id(), 0, 500, 900, SETTLE, [5, 6]);
+        for (grantor, parent, child) in [(PAYER, root, mid), (MID, mid, leaf)] {
+            let s = signers.get_mut(&grantor).unwrap();
+            let sig = UniformCapRegistry::sign_grant(s, &child).unwrap();
+            registry.admit(&parent, &child, &s.verifier_key(), &sig).unwrap();
+        }
+
+        let profile = dsig_binfield::BinZkProfile::Standard128;
+        let mut auth = ZkUniformBlindVcAuthenticator::new(issuer.verifier_key(), registry.root(), profile).unwrap();
+        auth.pin_issuer_snapshot(cred_tree.root(), 7);
+        for (p, s) in &signers {
+            auth.enroll(*p, s.verifier_key()).unwrap();
+        }
+        auth.pin_root(PAYER, &root, GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
+        let mut host = BushelHost::new(auth, AnyFloor, class(), AnchorView { root_era: 0, now_era: 0 });
+
+        let make_own = |host: &BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor>,
+                        signers: &mut BTreeMap<PrincipalId, TabSigner>,
+                        caller: PrincipalId,
+                        target: (BushelId, InstanceId),
+                        seq: u64,
+                        op: HostOp| {
+            let mut c = SignedCall::<UniformBlindVcPresentation> {
+                caller,
+                root: caller,
+                authority: CallAuthority::Chain(Vec::new()),
+                evidence: CallEvidence::default(),
+                bushel_id: target.0,
+                instance_id: target.1,
+                seq,
+                op,
+                tag: Vec::new(),
+            };
+            let msg = host.signing_message(&c.message());
+            c.tag = ZkCapFoldAuthenticator::tag(signers.get_mut(&caller).unwrap(), &msg).unwrap();
+            c
+        };
+
+        let reg = make_own(&host, &mut signers, ADMIN, (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis: class(), cert: vec![3u8; 50] });
+        assert!(host.register_bushel(&reg).unwrap().accepted().is_some());
+        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
+        let open = make_own(&host, &mut signers, PAYER, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
+        assert!(host.submit(&open).unwrap().accepted().is_some());
+
+        let draft = SignedCall {
+            caller: PAYEE,
+            root: PAYER,
+            authority: CallAuthority::<()>::Folded(()),
+            evidence: CallEvidence::default(),
+            bushel_id: TAB_BUSHEL,
+            instance_id: 1,
+            seq: 1,
+            op: HostOp::Tab(TabOp::Settle { tick: 350 }),
+            tag: Vec::new(),
+        };
+        let msg = host.signing_message(&draft.message());
+        let wit = UniformBlindVcWitness {
+            schema_id: 42,
+            issuer_epoch: 7,
+            issuer_pk_digest: pk_dig,
+            attrs,
+            holder_blind,
+            cred_leaf_idx: 5,
+            cred_path: cred_tree.path(5).unwrap(),
+            cred_root: cred_tree.root(),
+            disclose_mask: 0b000001,
+            range_lo: 18,
+            range_hi: 65,
+            scope: Some([0x55; 32]),
+            root_cap: root,
+            cap_hops: vec![mid, leaf],
+            bus_link: Some(UniformBusLink { bus_schema: 0xB005, bus_salt: [0xAB; 32] }),
+        };
+        let circuit = UniformBlindVcCircuit::load().unwrap();
+        let pres = circuit
+            .present(&wit, &registry, att, signers.get_mut(&PAYEE).unwrap(), &msg, profile, [0x42; 32])
+            .unwrap();
+        assert!(pres.zk_proof_bytes() < 280 * 1024);
+        let mut call = draft.with_authority(CallAuthority::Folded(pres));
+        call.tag = ZkCapFoldAuthenticator::tag(signers.get_mut(&PAYEE).unwrap(), &msg).unwrap();
+        assert!(host.submit(&call).unwrap().accepted().is_some());
+        assert_eq!(host.tab(TAB_BUSHEL, 1).unwrap().settled, 350);
+        assert!(host.verify_log());
     }
 }

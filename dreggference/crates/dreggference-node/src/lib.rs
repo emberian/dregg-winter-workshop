@@ -18,7 +18,6 @@ mod defense_journal;
 mod tab_journal;
 pub mod dsketch;
 pub mod dpw_packed_gpu;
-pub mod fast_lm_head;
 pub mod gguf_import;
 pub mod http_node;
 pub mod inference;

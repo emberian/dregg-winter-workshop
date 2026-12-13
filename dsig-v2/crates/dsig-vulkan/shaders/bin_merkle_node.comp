@@ -1,0 +1,54 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Phase-F 48-byte addressed binary Merkle internal node level (notes/wire.md 3.1,
+// dsig_binfield::merkle::bin_hash_node):
+//   nodes[p] = TurboSHAKE256(left(48) | right(48) | le64(tree) | le64(level) | le64(k), 0x1B, 48)
+// for `p = first + k`, `k in 0..width`, `level >= 1` (`1` = parents of leaves, `height` = root).
+// Every digest is 6 contiguous little-endian u64 words (48 bytes, zero padding); one 12-round
+// Keccak-p[1600] permutation per node.
+
+#include "include/keccak.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Nodes { uint64_t nodes[]; };
+
+layout(push_constant) uniform Push {
+    uint first;
+    uint width;
+    uint tree_id;
+    uint level;
+} pc;
+
+const uint64_t BIN_DOMAIN_NODE = 0x1Bul;
+const uint64_t BIN_PAD_END = 0x8000000000000000ul;
+
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint k = gl_GlobalInvocationID.x; k < pc.width; k += stride) {
+        uint p = pc.first + k;
+        uint lb = (2u * p) * 6u;
+        uint rb = (2u * p + 1u) * 6u;
+        uint64_t a[25];
+        [[unroll]] for (uint w = 0u; w < 6u; ++w) {
+            a[w] = nodes[lb + w];
+            a[6u + w] = nodes[rb + w];
+        }
+        a[12] = uint64_t(pc.tree_id);
+        a[13] = uint64_t(pc.level);
+        a[14] = uint64_t(k);
+        a[15] = BIN_DOMAIN_NODE;
+        a[16] = BIN_PAD_END;
+        [[unroll]] for (uint w = 17u; w < 25u; ++w) {
+            a[w] = 0ul;
+        }
+        keccak_p(a, 12u);
+        uint ob = p * 6u;
+        [[unroll]] for (uint w = 0u; w < 6u; ++w) {
+            nodes[ob + w] = a[w];
+        }
+    }
+}

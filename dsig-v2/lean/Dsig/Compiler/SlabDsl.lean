@@ -1,4 +1,6 @@
 import Dsig.Compiler.SlabGadgets
+import Dsig.Compiler.SlabKeccak
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Compiler.SlabDsl` — selector-muxed row programs compiled to AND and lookup rows
@@ -646,4 +648,1018 @@ theorem compileRowProg_sound {P : RowProg} {pubIo : List (BitVec 64)} {w : Nat �
   obtain ⟨hio, hand, _, hrd⟩ := (sat_iff_pubIo _ pubIo w).1 h
   exact ⟨hio, compileRows_sound P.tables w P.rows P.baseWords hand hrd⟩
 
+/-! ## `SlabM` — Auto-Offset Certified Monadic `SlabCircuit` Builder
+
+Compositional, zero-magic-offset monadic circuit builder over `SlabCircuit`. Tracks sequential
+`nextWord`, `pubIoRev`, and `rowsRev`, exposing typed wire handles (`WWord`, `WVec n`), monotonic
+row-satisfaction transport (`sat_mono`, `LawfulSlabM`, `NoPubM`), and step-by-step soundness
+combinators (`SlabSound`, `SlabSoundPub`, `SlabM.run_sound`, `foldRangeM_sound`). -/
+
+/-- Incremental builder state of a `SlabM` circuit. -/
+structure SlabSt where
+  nextWord : Nat := 0
+  pubIoRev : List Nat := []
+  rowsRev  : List SlabAndRow := []
+  deriving DecidableEq, Repr, Inhabited
+
+def SlabSt.empty : SlabSt := {}
+
+/-- Finalize a `SlabSt` into a `SlabCircuit` with chronological `pubIoWords` and `andRows`. -/
+def SlabSt.toCircuit (s : SlabSt) : SlabCircuit where
+  numWords   := s.nextWord
+  pubIoWords := s.pubIoRev.reverse
+  andRows    := s.rowsRev.reverse
+
+/-- All accumulated AND rows in `s` hold under witness trace `w`. -/
+def SlabSt.RowsSat (w : Nat → BitVec 64) (s : SlabSt) : Prop :=
+  ∀ r ∈ s.rowsRev, r.Sat w
+
+/-- Monotonic state extension: `s₂` preserves all allocated word indices, public I/O prefix,
+and constraint rows of `s₁`. -/
+structure SlabSt.Extends (s₁ s₂ : SlabSt) : Prop where
+  next_le : s₁.nextWord ≤ s₂.nextWord
+  rows_sub : ∀ r ∈ s₁.rowsRev, r ∈ s₂.rowsRev
+  pub_ext : ∃ extra, s₂.pubIoRev.reverse = s₁.pubIoRev.reverse ++ extra
+
+theorem SlabSt.Extends.refl (s : SlabSt) : s.Extends s :=
+  ⟨Nat.le_refl _, fun _ h => h, ⟨[], by simp⟩⟩
+
+theorem SlabSt.Extends.trans {s₁ s₂ s₃ : SlabSt}
+    (h₁₂ : s₁.Extends s₂) (h₂₃ : s₂.Extends s₃) : s₁.Extends s₃ := by
+  obtain ⟨e₁, hp₁⟩ := h₁₂.pub_ext
+  obtain ⟨e₂, hp₂⟩ := h₂₃.pub_ext
+  exact ⟨Nat.le_trans h₁₂.next_le h₂₃.next_le,
+    fun r hr => h₂₃.rows_sub r (h₁₂.rows_sub r hr),
+    ⟨e₁ ++ e₂, by rw [hp₂, hp₁, List.append_assoc]⟩⟩
+
+/-- **Monotonic satisfaction transport (`sat_mono`):** any constraint row satisfied in `s₂`
+was already satisfied on every earlier state `s₁` that `s₂` extends. -/
+theorem sat_mono {w : Nat → BitVec 64} {s₁ s₂ : SlabSt}
+    (hext : s₁.Extends s₂) (hsat : s₂.RowsSat w) : s₁.RowsSat w :=
+  fun r hr => hsat r (hext.rows_sub r hr)
+
+theorem toCircuit_rows_iff (w : Nat → BitVec 64) (s : SlabSt) :
+    (∀ r ∈ s.toCircuit.allAndRows, r.Sat w) ↔ s.RowsSat w := by
+  simp only [SlabSt.toCircuit, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append,
+    SlabSt.RowsSat, List.mem_reverse]
+
+/-! ### Typed Wire Handles (`WWord`, `WVec n`) -/
+
+/-- Typed handle to one 64-bit witness word in a `SlabCircuit`. -/
+structure WWord where
+  idx : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Value of wire `x` under witness trace `w`. -/
+def WWord.val (x : WWord) (w : Nat → BitVec 64) : BitVec 64 := w x.idx
+
+/-- `x` as a `GF(2)`-linear form. -/
+def WWord.lin (x : WWord) : SlabLin := SlabLin.word x.idx
+
+/-- `x` shifted/rotated by `op` as a `GF(2)`-linear form. -/
+def WWord.shift (x : WWord) (op : SlabShiftOp) : SlabLin := SlabLin.shift x.idx op
+
+@[simp] theorem WWord.eval_lin (x : WWord) (w : Nat → BitVec 64) :
+    x.lin.eval w = x.val w := eval_word w x.idx
+
+@[simp] theorem WWord.eval_shift (x : WWord) (op : SlabShiftOp) (w : Nat → BitVec 64) :
+    (x.shift op).eval w = op.eval (x.val w) := SlabGadgets.eval_shift w x.idx op
+
+/-- Length-indexed vector of `n` 64-bit wire handles. -/
+structure WVec (n : Nat) where
+  words : List WWord
+  len_eq : words.length = n
+  deriving DecidableEq, Repr
+
+/-- Underlying word indices of `v`. -/
+def WVec.indices {n : Nat} (v : WVec n) : List Nat :=
+  v.words.map WWord.idx
+
+/-- Evaluate all `n` wires of `v` under witness trace `w`. -/
+def WVec.vals {n : Nat} (v : WVec n) (w : Nat → BitVec 64) : List (BitVec 64) :=
+  v.words.map (fun x => x.val w)
+
+@[simp] theorem WVec.vals_length {n : Nat} (v : WVec n) (w : Nat → BitVec 64) :
+    (v.vals w).length = n := by
+  simp [WVec.vals, v.len_eq]
+
+@[simp] theorem WVec.indices_length {n : Nat} (v : WVec n) :
+    v.indices.length = n := by
+  simp [WVec.indices, v.len_eq]
+
+@[simp] theorem WVec.map_indices {n : Nat} (v : WVec n) (w : Nat → BitVec 64) :
+    v.indices.map w = v.vals w := by
+  simp [WVec.indices, WVec.vals, List.map_map, Function.comp_def, WWord.val]
+
+def WVec.nil : WVec 0 := ⟨[], rfl⟩
+
+def WVec.ofSingle (x : WWord) : WVec 1 := ⟨[x], rfl⟩
+
+def WVec.cons {n : Nat} (x : WWord) (v : WVec n) : WVec (n + 1) :=
+  ⟨x :: v.words, by simp [v.len_eq]⟩
+
+def WVec.append {m n : Nat} (u : WVec m) (v : WVec n) : WVec (m + n) :=
+  ⟨u.words ++ v.words, by simp [u.len_eq, v.len_eq]⟩
+
+infixr:65 " ++w " => WVec.append
+
+@[simp] theorem WVec.vals_nil (w : Nat → BitVec 64) :
+    WVec.nil.vals w = [] := rfl
+
+@[simp] theorem WVec.vals_ofSingle (x : WWord) (w : Nat → BitVec 64) :
+    (WVec.ofSingle x).vals w = [x.val w] := rfl
+
+@[simp] theorem WVec.vals_cons {n : Nat} (x : WWord) (v : WVec n) (w : Nat → BitVec 64) :
+    (WVec.cons x v).vals w = x.val w :: v.vals w := rfl
+
+@[simp] theorem WVec.vals_append {m n : Nat} (u : WVec m) (v : WVec n) (w : Nat → BitVec 64) :
+    (u ++w v).vals w = u.vals w ++ v.vals w := by
+  simp [WVec.append, WVec.vals]
+
+/-- Sequential `WWord` range `[base, base + 1, ..., base + n - 1]`. -/
+def allocRangeWords (base : Nat) : (n : Nat) → List WWord
+  | 0 => []
+  | n + 1 => ⟨base⟩ :: allocRangeWords (base + 1) n
+
+theorem allocRangeWords_length (base n : Nat) : (allocRangeWords base n).length = n := by
+  induction n generalizing base with
+  | zero => rfl
+  | succ n ih => simp [allocRangeWords, ih]
+
+theorem allocRangeWords_getElem (base : Nat) :
+    ∀ (n k : Nat) (hk : k < (allocRangeWords base n).length),
+      (allocRangeWords base n)[k]'hk = ⟨base + k⟩
+  | 0, _, hk => nomatch hk
+  | n + 1, 0, _ => by simp [allocRangeWords]
+  | n + 1, k + 1, hk => by
+    simp only [allocRangeWords, List.getElem_cons_succ]
+    rw [allocRangeWords_getElem (base + 1) n k (by simpa [allocRangeWords] using hk)]
+    congr 1
+    omega
+
+/-! ### `SlabM` Intrinsically Monotonic Monad & Soundness Combinators -/
+
+/-- Intrinsically monotonic circuit-building state monad over `SlabSt`.
+Every `SlabM` action carries a proof-irrelevant `Prop` witness `lawful` guaranteeing that
+`nextWord`, `rowsRev`, and `pubIoRev` only grow monotonically (`SlabSt.Extends`). -/
+structure SlabM (α : Type) where
+  run    : SlabSt → α × SlabSt
+  lawful : ∀ (s : SlabSt), s.Extends (run s).2
+
+namespace SlabM
+
+@[inline] def pure {α : Type} (a : α) : SlabM α :=
+  ⟨fun s => (a, s), fun s => SlabSt.Extends.refl s⟩
+
+@[inline] def bind {α β : Type} (m : SlabM α) (k : α → SlabM β) : SlabM β :=
+  ⟨fun s =>
+    let r := m.run s
+    (k r.1).run r.2,
+   fun s => SlabSt.Extends.trans (m.lawful s) ((k (m.run s).1).lawful (m.run s).2)⟩
+
+instance : Monad SlabM where
+  pure := SlabM.pure
+  bind := SlabM.bind
+
+@[simp] theorem run_pure {α : Type} (a : α) (s : SlabSt) :
+    (Pure.pure a : SlabM α).run s = (a, s) := rfl
+
+@[simp] theorem run_bind {α β : Type} (m : SlabM α) (k : α → SlabM β) (s : SlabSt) :
+    (m >>= k).run s = (k (m.run s).1).run (m.run s).2 := rfl
+
+@[simp] theorem run_map {α β : Type} (f : α → β) (m : SlabM α) (s : SlabSt) :
+    (f <$> m).run s = (f (m.run s).1, (m.run s).2) := rfl
+
+@[simp] theorem run_seqRight {α β : Type} (m : SlabM α) (n : SlabM β) (s : SlabSt) :
+    (m *> n).run s = n.run (m.run s).2 := rfl
+
+instance : LawfulMonad SlabM := LawfulMonad.mk'
+  (id_map := fun _ => by cases ‹_›; rfl)
+  (pure_bind := fun _ _ => by dsimp only [Bind.bind, Pure.pure, SlabM.bind, SlabM.pure])
+  (bind_assoc := fun _ _ _ => by dsimp only [Bind.bind, SlabM.bind])
+
+/-- Build the `SlabCircuit` emitted by `m` starting from `SlabSt.empty`. -/
+def build {α : Type} (m : SlabM α) : SlabCircuit :=
+  (m.run SlabSt.empty).2.toCircuit
+
+/-- Build both the returned handle value and the `SlabCircuit` starting from `SlabSt.empty`. -/
+def buildWith {α : Type} (m : SlabM α) : α × SlabCircuit :=
+  let r := m.run SlabSt.empty
+  (r.1, r.2.toCircuit)
+
+end SlabM
+
+/-- Soundness specification for a `SlabM α` builder under witness trace `w`:
+from any starting state `s`, if all rows in the resulting state hold on `w`, then `P (m.run s).1` holds. -/
+structure SlabSound (w : Nat → BitVec 64) {α : Type} (m : SlabM α) (P : α → Prop) : Prop where
+  hold : ∀ (s : SlabSt), (m.run s).2.RowsSat w → P (m.run s).1
+
+/-- Soundness + public-I/O specification for a `SlabM α` builder under witness trace `w`:
+tracks the exact public word values `pubFn a` appended to `pubIoWords.map w`. -/
+structure SlabSoundPub (w : Nat → BitVec 64) {α : Type} (m : SlabM α)
+    (pubFn : α → List (BitVec 64)) (P : α → Prop) : Prop where
+  pub_map : ∀ (s : SlabSt), ((m.run s).2.pubIoRev.reverse).map w =
+    (s.pubIoRev.reverse).map w ++ pubFn (m.run s).1
+  sound   : SlabSound w m P
+
+theorem SlabSound.pure (w : Nat → BitVec 64) {α : Type} (a : α) {P : α → Prop} (hP : P a) :
+    SlabSound w (Pure.pure a : SlabM α) P :=
+  ⟨fun _ _ => hP⟩
+
+theorem SlabSound.weaken {w : Nat → BitVec 64} {α : Type} {m : SlabM α} {P Q : α → Prop}
+    (hm : SlabSound w m P) (himp : ∀ a, P a → Q a) : SlabSound w m Q :=
+  ⟨fun s hsat => himp _ (hm.hold s hsat)⟩
+
+/-- **Compositional Monadic Step Lemma (`SlabSound.step`).**
+Given `hm : SlabSound w m P` and any continuation `k : α → SlabM β`, row satisfaction at the end of
+`m >>= k` automatically transports back to `m.run s` via `sat_mono ((k a).lawful _)` to supply `P a`
+to `hk` — in `O(1)` with zero word-offset arithmetic and zero typeclass search! -/
+theorem SlabSound.step {w : Nat → BitVec 64} {α β : Type}
+    {m : SlabM α} {k : α → SlabM β} {P : α → Prop} {Goal : β → Prop}
+    (hm : SlabSound w m P)
+    (hk : ∀ a, P a → SlabSound w (k a) Goal) :
+    SlabSound w (m >>= k) Goal := ⟨by
+  intro s hsat
+  simp only [SlabM.run_bind] at hsat ⊢
+  have hs₁ : (m.run s).2.RowsSat w := sat_mono ((k (m.run s).1).lawful (m.run s).2) hsat
+  exact (hk (m.run s).1 (hm.hold s hs₁)).hold (m.run s).2 hsat⟩
+
+theorem SlabSound.seq {w : Nat → BitVec 64} {α β : Type}
+    {m : SlabM α} {n : SlabM β} {P : α → Prop} {Goal : β → Prop}
+    (hm : SlabSound w m P)
+    (hn : (∃ a, P a) → SlabSound w n Goal) :
+    SlabSound w (m *> n) Goal := ⟨by
+  intro s hsat
+  simp only [SlabM.run_seqRight] at hsat ⊢
+  have hs₁ : (m.run s).2.RowsSat w := sat_mono (n.lawful (m.run s).2) hsat
+  exact (hn ⟨(m.run s).1, hm.hold s hs₁⟩).hold (m.run s).2 hsat⟩
+
+theorem SlabSoundPub.pure (w : Nat → BitVec 64) {α : Type} (a : α)
+    {pubFn : α → List (BitVec 64)} {P : α → Prop}
+    (hpub : pubFn a = []) (hP : P a) :
+    SlabSoundPub w (Pure.pure a : SlabM α) pubFn P :=
+  ⟨fun s => by simp [hpub], ⟨fun _ _ => hP⟩⟩
+
+theorem SlabSoundPub.step_pub {w : Nat → BitVec 64} {α β : Type}
+    {m : SlabM α} {k : α → SlabM β}
+    {pub₁ : α → List (BitVec 64)} {pub₂ : α → β → List (BitVec 64)}
+    {pubTotal : β → List (BitVec 64)}
+    {P : α → Prop} {Goal : β → Prop}
+    (hm : SlabSoundPub w m pub₁ P)
+    (hk_pub : ∀ a s, (((k a).run s).2.pubIoRev.reverse).map w =
+      (s.pubIoRev.reverse).map w ++ pub₂ a ((k a).run s).1)
+    (hjoin : ∀ a s, pub₁ a ++ pub₂ a ((k a).run s).1 = pubTotal ((k a).run s).1)
+    (hk : ∀ a, P a → SlabSound w (k a) Goal) :
+    SlabSoundPub w (m >>= k) pubTotal Goal where
+  pub_map s := by
+    simp only [SlabM.run_bind]
+    rw [hk_pub (m.run s).1 (m.run s).2, hm.pub_map s, List.append_assoc, hjoin]
+  sound := hm.sound.step hk
+
+theorem SlabSoundPub.then_priv {w : Nat → BitVec 64} {α β : Type}
+    {m : SlabM α} {k : α → SlabM β}
+    {pub₁ : α → List (BitVec 64)} {pubTotal : β → List (BitVec 64)}
+    {P : α → Prop} {Goal : β → Prop}
+    (hm : SlabSoundPub w m pub₁ P)
+    (hnopub : ∀ a s, ((k a).run s).2.pubIoRev = s.pubIoRev)
+    (hjoin : ∀ a s, pub₁ a = pubTotal ((k a).run s).1)
+    (hk : ∀ a, P a → SlabSound w (k a) Goal) :
+    SlabSoundPub w (m >>= k) pubTotal Goal where
+  pub_map s := by
+    simp only [SlabM.run_bind, hnopub (m.run s).1 (m.run s).2]
+    rw [hm.pub_map s, hjoin]
+  sound := hm.sound.step hk
+
+/-- **Top-Level `SlabM` Circuit Soundness Bridge (`SlabM.run_sound`).**
+Any witness trace `w` satisfying `(SlabM.build m).Sat pubIo w` satisfies `pubIo = pubFn a` and `P a`
+for the circuit's returned handle `a = (m.run SlabSt.empty).1`. -/
+theorem SlabM.run_sound {w : Nat → BitVec 64} {α : Type} {m : SlabM α}
+    {pubFn : α → List (BitVec 64)} {P : α → Prop}
+    (hspec : SlabSoundPub w m pubFn P)
+    {pubIo : List (BitVec 64)}
+    (hsat : (SlabM.build m).Sat pubIo w) :
+    let a := (m.run SlabSt.empty).1
+    pubIo = pubFn a ∧ P a := by
+  obtain ⟨hio, hand, _, _⟩ := (sat_iff_pubIo (SlabM.build m) pubIo w).1 hsat
+  have hrows : (m.run SlabSt.empty).2.RowsSat w := (toCircuit_rows_iff w _).1 hand
+  have hpub := hspec.pub_map SlabSt.empty
+  simp only [SlabSt.empty, List.reverse_nil, List.map_nil, List.nil_append] at hpub
+  refine ⟨?_, hspec.sound.hold SlabSt.empty hrows⟩
+  rw [hio]
+  exact hpub
+
+/-! ### Wire Allocation & Assertion Combinators -/
+
+/-- Allocate one public I/O 64-bit wire. -/
+def allocPubWord : SlabM WWord :=
+  ⟨fun s =>
+    let x : WWord := ⟨s.nextWord⟩
+    (x, { s with nextWord := s.nextWord + 1, pubIoRev := x.idx :: s.pubIoRev }),
+   fun s => ⟨by simp, fun _ h => h, ⟨[s.nextWord], by simp⟩⟩⟩
+
+theorem allocPubWord_sound (w : Nat → BitVec 64) :
+    SlabSound w allocPubWord (fun _ => True) := ⟨fun _ _ => trivial⟩
+
+theorem allocPubWord_pubSound (w : Nat → BitVec 64) :
+    SlabSoundPub w allocPubWord (fun x => [x.val w]) (fun _ => True) where
+  pub_map s := by simp [allocPubWord, WWord.val]
+  sound := allocPubWord_sound w
+
+/-- Allocate a vector of `n` consecutive public I/O 64-bit wires. -/
+def allocPubVec (n : Nat) : SlabM (WVec n) :=
+  ⟨fun s =>
+    let v : WVec n := ⟨allocRangeWords s.nextWord n, allocRangeWords_length s.nextWord n⟩
+    (v, { s with nextWord := s.nextWord + n, pubIoRev := v.indices.reverse ++ s.pubIoRev }),
+   fun s => ⟨by simp, fun _ h => h,
+     ⟨(allocRangeWords s.nextWord n).map WWord.idx, by simp [WVec.indices]⟩⟩⟩
+
+theorem allocPubVec_sound (w : Nat → BitVec 64) (n : Nat) :
+    SlabSound w (allocPubVec n) (fun _ => True) := ⟨fun _ _ => trivial⟩
+
+theorem allocPubVec_pubSound (w : Nat → BitVec 64) (n : Nat) :
+    SlabSoundPub w (allocPubVec n) (fun v => v.vals w) (fun _ => True) where
+  pub_map s := by simp [allocPubVec]
+  sound := allocPubVec_sound w n
+
+/-- Allocate one private witness 64-bit wire. -/
+def allocPrivWord : SlabM WWord :=
+  ⟨fun s => (⟨s.nextWord⟩, { s with nextWord := s.nextWord + 1 }),
+   fun _ => ⟨by simp, fun _ h => h, ⟨[], by simp⟩⟩⟩
+
+@[simp] theorem allocPrivWord_pubIoRev (s : SlabSt) :
+    (allocPrivWord.run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem allocPrivWord_sound (w : Nat → BitVec 64) :
+    SlabSound w allocPrivWord (fun _ => True) := ⟨fun _ _ => trivial⟩
+
+/-- Allocate a vector of `n` consecutive private witness 64-bit wires. -/
+def allocPrivVec (n : Nat) : SlabM (WVec n) :=
+  ⟨fun s =>
+    (⟨allocRangeWords s.nextWord n, allocRangeWords_length s.nextWord n⟩,
+     { s with nextWord := s.nextWord + n }),
+   fun _ => ⟨by simp, fun _ h => h, ⟨[], by simp⟩⟩⟩
+
+@[simp] theorem allocPrivVec_pubIoRev (n : Nat) (s : SlabSt) :
+    ((allocPrivVec n).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem allocPrivVec_sound (w : Nat → BitVec 64) (n : Nat) :
+    SlabSound w (allocPrivVec n) (fun _ => True) := ⟨fun _ _ => trivial⟩
+
+/-- Emit a single `SlabAndRow` constraint. -/
+def emitRow (r : SlabAndRow) : SlabM Unit :=
+  ⟨fun s => ((), { s with rowsRev := r :: s.rowsRev }),
+   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_cons_of_mem _ h, ⟨[], by simp⟩⟩⟩
+
+@[simp] theorem emitRow_pubIoRev (r : SlabAndRow) (s : SlabSt) :
+    ((emitRow r).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem emitRow_sound (w : Nat → BitVec 64) (r : SlabAndRow) :
+    SlabSound w (emitRow r) (fun _ => r.Sat w) :=
+  ⟨fun _ hsat => hsat r List.mem_cons_self⟩
+
+/-- Emit a list of `SlabAndRow` constraints in chronological order. -/
+def emitRows (rs : List SlabAndRow) : SlabM Unit :=
+  ⟨fun s => ((), { s with rowsRev := rs.reverse ++ s.rowsRev }),
+   fun _ => ⟨Nat.le_refl _, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩⟩⟩
+
+@[simp] theorem emitRows_pubIoRev (rs : List SlabAndRow) (s : SlabSt) :
+    ((emitRows rs).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem emitRows_sound (w : Nat → BitVec 64) (rs : List SlabAndRow) :
+    SlabSound w (emitRows rs) (fun _ => ∀ r ∈ rs, r.Sat w) :=
+  ⟨fun _ hsat r hr => hsat r (List.mem_append_left _ (List.mem_reverse.mpr hr))⟩
+
+/-- Constrain two wires to be equal: `a.val w = b.val w`. -/
+def assertEqW (a b : WWord) : SlabM Unit :=
+  emitRow (SlabAndRow.eqLin a.lin b.lin)
+
+@[simp] theorem assertEqW_pubIoRev (a b : WWord) (s : SlabSt) :
+    ((assertEqW a b).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertEqW_sound (w : Nat → BitVec 64) (a b : WWord) :
+    SlabSound w (assertEqW a b) (fun _ => a.val w = b.val w) := by
+  refine (emitRow_sound w _).weaken fun _ h => ?_
+  simpa [eqLin_sat_iff] using h
+
+/-- Constrain wire `a` to equal constant `c`: `a.val w = c`. -/
+def assertEqConstW (a : WWord) (c : BitVec 64) : SlabM Unit :=
+  emitRow (SlabAndRow.eqLin a.lin (SlabLin.const c))
+
+@[simp] theorem assertEqConstW_pubIoRev (a : WWord) (c : BitVec 64) (s : SlabSt) :
+    ((assertEqConstW a c).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertEqConstW_sound (w : Nat → BitVec 64) (a : WWord) (c : BitVec 64) :
+    SlabSound w (assertEqConstW a c) (fun _ => a.val w = c) := by
+  refine (emitRow_sound w _).weaken fun _ h => ?_
+  simpa [eqLin_sat_iff, eval_const] using h
+
+private theorem list_eq_of_zip_sat (w : Nat → BitVec 64) :
+    ∀ (xs ys : List WWord), xs.length = ys.length →
+      (∀ r ∈ (xs.zip ys).map (fun p => SlabAndRow.eqLin p.1.lin p.2.lin), r.Sat w) →
+      xs.map (fun x => x.val w) = ys.map (fun y => y.val w)
+  | [], [], _, _ => rfl
+  | _ :: _, [], hlen, _ => nomatch hlen
+  | [], _ :: _, hlen, _ => nomatch hlen
+  | x :: xs, y :: ys, hlen, hsat => by
+    simp only [List.zip_cons_cons, List.map_cons, List.forall_mem_cons] at hsat
+    have hxy : x.val w = y.val w := by simpa [eqLin_sat_iff] using hsat.1
+    have hrest := list_eq_of_zip_sat w xs ys (Nat.succ.inj hlen) hsat.2
+    simp [hxy, hrest]
+
+/-- Constrain two `n`-word vectors to be elementwise equal: `a.vals w = b.vals w`. -/
+def assertEqVec {n : Nat} (a b : WVec n) : SlabM Unit :=
+  emitRows ((a.words.zip b.words).map fun p => SlabAndRow.eqLin p.1.lin p.2.lin)
+
+@[simp] theorem assertEqVec_pubIoRev {n : Nat} (a b : WVec n) (s : SlabSt) :
+    ((assertEqVec a b).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertEqVec_sound (w : Nat → BitVec 64) {n : Nat} (a b : WVec n) :
+    SlabSound w (assertEqVec a b) (fun _ => a.vals w = b.vals w) :=
+  (emitRows_sound w _).weaken fun _ h =>
+    list_eq_of_zip_sat w a.words b.words (a.len_eq.trans b.len_eq.symm) h
+
+/-- Constrain every word of `a` to be `0#64`: `a.vals w = List.replicate n 0#64`. -/
+def assertZeroVec {n : Nat} (a : WVec n) : SlabM Unit :=
+  emitRows (a.words.map fun x => SlabAndRow.eqLin x.lin SlabLin.zero)
+
+@[simp] theorem assertZeroVec_pubIoRev {n : Nat} (a : WVec n) (s : SlabSt) :
+    ((assertZeroVec a).run s).2.pubIoRev = s.pubIoRev := rfl
+
+private theorem list_zero_of_map_sat (w : Nat → BitVec 64) :
+    ∀ (xs : List WWord),
+      (∀ r ∈ xs.map (fun x => SlabAndRow.eqLin x.lin SlabLin.zero), r.Sat w) →
+      xs.map (fun x => x.val w) = List.replicate xs.length 0#64
+  | [], _ => rfl
+  | x :: xs, hsat => by
+    simp only [List.map_cons, List.forall_mem_cons] at hsat
+    have hx : x.val w = 0#64 := by simpa [eqLin_sat_iff, eval_zero] using hsat.1
+    simp [hx, List.replicate_succ, list_zero_of_map_sat w xs hsat.2]
+
+theorem assertZeroVec_sound (w : Nat → BitVec 64) {n : Nat} (a : WVec n) :
+    SlabSound w (assertZeroVec a) (fun _ => a.vals w = List.replicate n 0#64) := by
+  refine (emitRows_sound w _).weaken fun _ h => ?_
+  have hz := list_zero_of_map_sat w a.words h
+  simpa [WVec.vals, a.len_eq] using hz
+
+/-- Constrain wire `m` to be a 64-bit boolean mask (`0#64` or `BitVec.allOnes 64`). -/
+def assertBoolW (m : WWord) : SlabM Unit :=
+  emitRow (boolRow m.idx)
+
+@[simp] theorem assertBoolW_pubIoRev (m : WWord) (s : SlabSt) :
+    ((assertBoolW m).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertBoolW_sound (w : Nat → BitVec 64) (m : WWord) :
+    SlabSound w (assertBoolW m) (fun _ => m.val w = 0#64 ∨ m.val w = BitVec.allOnes 64) :=
+  (emitRow_sound w _).weaken fun _ h => boolRow_sound m.idx w h
+
+/-- Mask-gated word equality: when `mask.val w = BitVec.allOnes 64`, forces `a.val w = b.val w`. -/
+def assertGatedEqW (mask a b : WWord) : SlabM Unit :=
+  emitRow ⟨mask.lin, a.lin.xor b.lin, SlabLin.zero⟩
+
+@[simp] theorem assertGatedEqW_pubIoRev (mask a b : WWord) (s : SlabSt) :
+    ((assertGatedEqW mask a b).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertGatedEqW_sound (w : Nat → BitVec 64) (mask a b : WWord) :
+    SlabSound w (assertGatedEqW mask a b)
+      (fun _ => mask.val w = BitVec.allOnes 64 → a.val w = b.val w) := by
+  refine (emitRow_sound w _).weaken fun _ h hmask => ?_
+  rw [andZero_sat_iff, eval_xor, WWord.eval_lin, WWord.eval_lin, WWord.eval_lin,
+    hmask, BitVec.allOnes_and, BitVec.xor_eq_zero_iff] at h
+  exact h
+
+private theorem list_gated_eq_of_zip_sat (w : Nat → BitVec 64) (mask : WWord)
+    (hmask : mask.val w = BitVec.allOnes 64) :
+    ∀ (xs ys : List WWord), xs.length = ys.length →
+      (∀ r ∈ (xs.zip ys).map (fun p => (⟨mask.lin, p.1.lin.xor p.2.lin, SlabLin.zero⟩ : SlabAndRow)), r.Sat w) →
+      xs.map (fun x => x.val w) = ys.map (fun y => y.val w)
+  | [], [], _, _ => rfl
+  | _ :: _, [], hlen, _ => nomatch hlen
+  | [], _ :: _, hlen, _ => nomatch hlen
+  | x :: xs, y :: ys, hlen, hsat => by
+    simp only [List.zip_cons_cons, List.map_cons, List.forall_mem_cons] at hsat
+    have h0 := hsat.1
+    rw [andZero_sat_iff, eval_xor, WWord.eval_lin, WWord.eval_lin, WWord.eval_lin,
+      hmask, BitVec.allOnes_and, BitVec.xor_eq_zero_iff] at h0
+    simp [h0, list_gated_eq_of_zip_sat w mask hmask xs ys (Nat.succ.inj hlen) hsat.2]
+
+/-- Mask-gated vector equality: when `mask.val w = BitVec.allOnes 64`, forces `a.vals w = b.vals w`. -/
+def assertGatedEqVec {n : Nat} (mask : WWord) (a b : WVec n) : SlabM Unit :=
+  emitRows ((a.words.zip b.words).map fun p => ⟨mask.lin, p.1.lin.xor p.2.lin, SlabLin.zero⟩)
+
+@[simp] theorem assertGatedEqVec_pubIoRev {n : Nat} (mask : WWord) (a b : WVec n) (s : SlabSt) :
+    ((assertGatedEqVec mask a b).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertGatedEqVec_sound (w : Nat → BitVec 64) {n : Nat} (mask : WWord) (a b : WVec n) :
+    SlabSound w (assertGatedEqVec mask a b)
+      (fun _ => mask.val w = BitVec.allOnes 64 → a.vals w = b.vals w) :=
+  (emitRows_sound w _).weaken fun _ h hmask =>
+    list_gated_eq_of_zip_sat w mask hmask a.words b.words (a.len_eq.trans b.len_eq.symm) h
+
+/-- Complement-gated zero vector: when `mask.val w = 0#64`, forces `a.vals w = List.replicate n 0#64`. -/
+def assertZeroWhenMaskZeroVec {n : Nat} (mask : WWord) (a : WVec n) : SlabM Unit :=
+  emitRows (a.words.map fun x => ⟨mask.lin.not, x.lin, SlabLin.zero⟩)
+
+@[simp] theorem assertZeroWhenMaskZeroVec_pubIoRev {n : Nat} (mask : WWord) (a : WVec n) (s : SlabSt) :
+    ((assertZeroWhenMaskZeroVec mask a).run s).2.pubIoRev = s.pubIoRev := rfl
+
+private theorem list_zero_when_mask_zero (w : Nat → BitVec 64) (mask : WWord)
+    (hmask : mask.val w = 0#64) :
+    ∀ (xs : List WWord),
+      (∀ r ∈ xs.map (fun x => (⟨mask.lin.not, x.lin, SlabLin.zero⟩ : SlabAndRow)), r.Sat w) →
+      xs.map (fun x => x.val w) = List.replicate xs.length 0#64
+  | [], _ => rfl
+  | x :: xs, hsat => by
+    simp only [List.map_cons, List.forall_mem_cons] at hsat
+    have h0 := hsat.1
+    rw [andZero_sat_iff, eval_not, WWord.eval_lin, WWord.eval_lin, hmask,
+      BitVec.not_zero, BitVec.allOnes_and] at h0
+    simp [h0, List.replicate_succ, list_zero_when_mask_zero w mask hmask xs hsat.2]
+
+theorem assertZeroWhenMaskZeroVec_sound (w : Nat → BitVec 64) {n : Nat} (mask : WWord) (a : WVec n) :
+    SlabSound w (assertZeroWhenMaskZeroVec mask a)
+      (fun _ => mask.val w = 0#64 → a.vals w = List.replicate n 0#64) := by
+  refine (emitRows_sound w _).weaken fun _ h hmask => ?_
+  have hz := list_zero_when_mask_zero w mask hmask a.words h
+  simpa [WVec.vals, a.len_eq] using hz
+
+/-- Bitwise multiplexer constraint `dst = (mask &&& (t ^^^ f)) ^^^ f` (`t` if `mask = allOnes`, `f` if `mask = 0`). -/
+def assertMuxW (mask t f dst : WWord) : SlabM Unit :=
+  emitRow ⟨mask.lin, t.lin.xor f.lin, dst.lin.xor f.lin⟩
+
+@[simp] theorem assertMuxW_pubIoRev (mask t f dst : WWord) (s : SlabSt) :
+    ((assertMuxW mask t f dst).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertMuxW_sound (w : Nat → BitVec 64) (mask t f dst : WWord) :
+    SlabSound w (assertMuxW mask t f dst)
+      (fun _ => dst.val w = ((mask.val w &&& (t.val w ^^^ f.val w)) ^^^ f.val w) ∧
+        (mask.val w = BitVec.allOnes 64 → dst.val w = t.val w) ∧
+        (mask.val w = 0#64 → dst.val w = f.val w)) := by
+  refine (emitRow_sound w _).weaken fun _ h => ?_
+  simp only [SlabAndRow.Sat, eval_xor, WWord.eval_lin] at h
+  have hdst : dst.val w = ((mask.val w &&& (t.val w ^^^ f.val w)) ^^^ f.val w) := by
+    have h1 : (mask.val w &&& (t.val w ^^^ f.val w)) = (dst.val w ^^^ f.val w) :=
+      BitVec.xor_eq_zero_iff.1 h
+    rw [h1]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i _
+    simp only [BitVec.getLsbD_xor]
+    cases (dst.val w).getLsbD i <;> cases (f.val w).getLsbD i <;> rfl
+  refine ⟨hdst, fun h1 => ?_, fun h0 => ?_⟩
+  · rw [hdst, h1, BitVec.allOnes_and]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i _
+    simp only [BitVec.getLsbD_xor]
+    cases (t.val w).getLsbD i <;> cases (f.val w).getLsbD i <;> rfl
+  · rw [hdst, h0, BitVec.zero_and, BitVec.zero_xor]
+
+/-- Allocate a fresh wire holding `t` when `mask = allOnes` and `f` when `mask = 0`. -/
+def selectMaskW (mask t f : WWord) : SlabM WWord := do
+  let dst ← allocPrivWord
+  assertMuxW mask t f dst
+  return dst
+
+@[simp] theorem selectMaskW_pubIoRev (mask t f : WWord) (s : SlabSt) :
+    ((selectMaskW mask t f).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem selectMaskW_sound (w : Nat → BitVec 64) (mask t f : WWord) :
+    SlabSound w (selectMaskW mask t f)
+      (fun dst => dst.val w = ((mask.val w &&& (t.val w ^^^ f.val w)) ^^^ f.val w) ∧
+        (mask.val w = BitVec.allOnes 64 → dst.val w = t.val w) ∧
+        (mask.val w = 0#64 → dst.val w = f.val w)) := by
+  unfold selectMaskW
+  apply (allocPrivWord_sound w).step; intro dst _
+  apply (assertMuxW_sound w mask t f dst).step; intro _ hMux
+  exact SlabSound.pure w dst hMux
+
+/-! ### Non-Zero, Comparisons, and Overflow-Free 64-Bit Addition -/
+
+/-- Constrain `x.val w ≠ 0#64` (`0 < (x.val w).toNat`) using 1 auto-allocated carry word and 2 AND rows. -/
+def assertNonZeroW (x : WWord) : SlabM Unit := do
+  let c ← allocPrivWord
+  emitRows [carryRow x.lin (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero c.idx,
+            topBitRow .always c.idx 1#64]
+
+@[simp] theorem assertNonZeroW_pubIoRev (x : WWord) (s : SlabSt) :
+    ((assertNonZeroW x).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertNonZeroW_sound (w : Nat → BitVec 64) (x : WWord) :
+    SlabSound w (assertNonZeroW x) (fun _ => x.val w ≠ 0#64) := by
+  unfold assertNonZeroW
+  apply (allocPrivWord_sound w).step; intro c _
+  refine (emitRows_sound w _).weaken fun _ h => ?_
+  have hAtom : Atom.Holds [] w (.ne (.word x.idx) (.const 0#64)) := by
+    apply Atom.compile_sound .always c.idx (.ne (.word x.idx) (.const 0#64)) [] w _
+      (by simp [Atom.compile]) trivial
+    intro r hr
+    simp only [Atom.compile, Op.lin] at hr
+    have hcr : carryRow ((SlabLin.word x.idx).xor (SlabLin.const 0#64))
+          (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero c.idx =
+        carryRow x.lin (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero c.idx := by
+      simp [WWord.lin, SlabLin.word, SlabLin.const, SlabLin.xor]
+    rw [hcr] at hr
+    exact h r hr
+  simpa [Atom.Holds, Op.val, Op.lin, eval_word, eval_const, WWord.val] using hAtom
+
+/-- Compute an exact certified boolean mask `m` such that:
+`m.val w = BitVec.allOnes 64` iff `x.val w ≠ 0#64`, and `m.val w = 0#64` iff `x.val w = 0#64`
+(2 auto-allocated private words, 2 AND rows). -/
+def isNonZeroMaskW (x : WWord) : SlabM WWord := do
+  let c ← allocPrivWord
+  let m ← allocPrivWord
+  emitRows [carryRow x.lin (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero c.idx,
+            SlabAndRow.eqLin m.lin (SlabLin.shift c.idx (.sar 63))]
+  return m
+
+@[simp] theorem isNonZeroMaskW_pubIoRev (x : WWord) (s : SlabSt) :
+    ((isNonZeroMaskW x).run s).2.pubIoRev = s.pubIoRev := rfl
+
+private theorem sar63_of_srl63 (v : BitVec 64) :
+    v.sshiftRight 63 = if (v >>> 63).toNat = 1 then BitVec.allOnes 64 else 0#64 := by
+  have hmsb : (v >>> 63).toNat = v.msb.toNat := by
+    rw [BitVec.msb_eq_getLsbD_last, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+      BitVec.getLsbD, Nat.testBit_eq_decide_div_mod_eq]
+    have := v.isLt
+    have : v.toNat / 2 ^ 63 < 2 := by omega
+    by_cases hh : v.toNat / 2 ^ 63 % 2 = 1 <;> simp [hh] <;> omega
+  rw [hmsb]
+  cases hm : v.msb
+  · simp only [Bool.toNat_false, show (0 : Nat) ≠ 1 by decide, ↓reduceIte]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_sshiftRight]
+    by_cases hi0 : i = 0
+    · subst hi0
+      simpa [BitVec.msb_eq_getLsbD_last] using hm
+    · simp [show ¬ (63 + i < 64) by omega, show ¬ (64 ≤ i) by omega, hm]
+  · simp only [Bool.toNat_true, ↓reduceIte]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_sshiftRight, BitVec.getLsbD_allOnes, decide_eq_true hi]
+    by_cases hi0 : i = 0
+    · subst hi0
+      simpa [BitVec.msb_eq_getLsbD_last] using hm
+    · simp [show ¬ (63 + i < 64) by omega, show ¬ (64 ≤ i) by omega, hm]
+
+theorem isNonZeroMaskW_sound (w : Nat → BitVec 64) (x : WWord) :
+    SlabSound w (isNonZeroMaskW x)
+      (fun m => m.val w = if x.val w = 0#64 then 0#64 else BitVec.allOnes 64) := by
+  unfold isNonZeroMaskW
+  apply (allocPrivWord_sound w).step; intro c _
+  apply (allocPrivWord_sound w).step; intro m _
+  apply (emitRows_sound w _).step; intro _ hrows
+  apply SlabSound.pure
+  have hcr := hrows _ (List.mem_cons_self)
+  have hmr := hrows _ (List.mem_cons_of_mem _ List.mem_cons_self)
+  have hc := (carryRow_spec (by rw [eval_zero]; exact zero_bits) hcr).1
+  rw [WWord.eval_lin, eval_const, eval_zero, show ((0#64).getLsbD 0).toNat = 0 from rfl,
+    BitVec.toNat_allOnes, Nat.add_zero] at hc
+  rw [eqLin_sat_iff, WWord.eval_lin, eval_shift] at hmr
+  have hsar : (SlabShiftOp.sar 63).eval (w c.idx) = (w c.idx).sshiftRight 63 := rfl
+  rw [hsar, sar63_of_srl63, hc] at hmr
+  rw [hmr]
+  by_cases hz : x.val w = 0#64
+  · simp [hz]
+  · have hpos : 0 < (x.val w).toNat := by
+      rcases Nat.eq_zero_or_pos (x.val w).toNat with h0 | h0
+      · exact absurd (BitVec.eq_of_toNat_eq h0) hz
+      · exact h0
+    have hge : 2 ^ 64 ≤ (x.val w).toNat + (2 ^ 64 - 1) := by omega
+    simp [hz, hge]
+
+/-- Constrain `(a.val w).toNat < (b.val w).toNat` (unsigned 64-bit strict inequality). -/
+def assertLtW (a b : WWord) : SlabM Unit := do
+  let c ← allocPrivWord
+  emitRows [carryRow a.lin b.lin.not (SlabLin.const 1#64) c.idx, topBitRow .always c.idx 0#64]
+
+@[simp] theorem assertLtW_pubIoRev (a b : WWord) (s : SlabSt) :
+    ((assertLtW a b).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertLtW_sound (w : Nat → BitVec 64) (a b : WWord) :
+    SlabSound w (assertLtW a b) (fun _ => (a.val w).toNat < (b.val w).toNat) := by
+  unfold assertLtW
+  apply (allocPrivWord_sound w).step; intro c _
+  refine (emitRows_sound w _).weaken fun _ h => ?_
+  have hAtom := Atom.compile_sound .always c.idx (.lt (.word a.idx) (.word b.idx)) [] w h
+    (by simp [Atom.compile]) trivial
+  simpa [Atom.Holds, Op.val, Op.lin, eval_word, WWord.val] using hAtom
+
+/-- Constrain `(a.val w).toNat ≤ (b.val w).toNat` (unsigned 64-bit inequality). -/
+def assertLeW (a b : WWord) : SlabM Unit := do
+  let c ← allocPrivWord
+  emitRows [carryRow b.lin a.lin.not (SlabLin.const 1#64) c.idx, topBitRow .always c.idx 1#64]
+
+@[simp] theorem assertLeW_pubIoRev (a b : WWord) (s : SlabSt) :
+    ((assertLeW a b).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertLeW_sound (w : Nat → BitVec 64) (a b : WWord) :
+    SlabSound w (assertLeW a b) (fun _ => (a.val w).toNat ≤ (b.val w).toNat) := by
+  unfold assertLeW
+  apply (allocPrivWord_sound w).step; intro c _
+  refine (emitRows_sound w _).weaken fun _ h => ?_
+  have hAtom := Atom.compile_sound .always c.idx (.le (.word a.idx) (.word b.idx)) [] w h
+    (by simp [Atom.compile]) trivial
+  simpa [Atom.Holds, Op.val, Op.lin, eval_word, WWord.val] using hAtom
+
+/-- Constrain `(a.val w).toNat + (b.val w).toNat = (sum.val w).toNat` over `Nat` (zero 64-bit wraparound,
+0 temporary words, 2 AND rows via `SlabGadgets.addNoOverflowRows`). -/
+def assertAddNoOverflowW (a b sum : WWord) : SlabM Unit :=
+  emitRows (addNoOverflowRows a.idx b.idx sum.idx)
+
+@[simp] theorem assertAddNoOverflowW_pubIoRev (a b sum : WWord) (s : SlabSt) :
+    ((assertAddNoOverflowW a b sum).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertAddNoOverflowW_sound (w : Nat → BitVec 64) (a b sum : WWord) :
+    SlabSound w (assertAddNoOverflowW a b sum)
+      (fun _ => (a.val w).toNat + (b.val w).toNat = (sum.val w).toNat) :=
+  (emitRows_sound w _).weaken fun _ h => addNoOverflowRows_sound h
+
+/-- Allocate a fresh wire holding `a + b` and constrain it not to overflow 64 bits. -/
+def addNoOverflowW (a b : WWord) : SlabM WWord := do
+  let sum ← allocPrivWord
+  assertAddNoOverflowW a b sum
+  return sum
+
+@[simp] theorem addNoOverflowW_pubIoRev (a b : WWord) (s : SlabSt) :
+    ((addNoOverflowW a b).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem addNoOverflowW_sound (w : Nat → BitVec 64) (a b : WWord) :
+    SlabSound w (addNoOverflowW a b)
+      (fun sum => (a.val w).toNat + (b.val w).toNat = (sum.val w).toNat) := by
+  unfold addNoOverflowW
+  apply (allocPrivWord_sound w).step; intro sum _
+  apply (assertAddNoOverflowW_sound w a b sum).step; intro _ hAdd
+  exact SlabSound.pure w sum hAdd
+
+/-! ### Strict 4-Way One-Hot & 4-Ary Merkle Index Bit Binding -/
+
+/-- Exactly one of the four 64-bit masks `(a, b, c, d)` is `BitVec.allOnes 64` and the other three are `0#64`. -/
+def StrictOneHot4 (a b c d : BitVec 64) : Prop :=
+  (a = BitVec.allOnes 64 ∧ b = 0#64 ∧ c = 0#64 ∧ d = 0#64) ∨
+  (a = 0#64 ∧ b = BitVec.allOnes 64 ∧ c = 0#64 ∧ d = 0#64) ∨
+  (a = 0#64 ∧ b = 0#64 ∧ c = BitVec.allOnes 64 ∧ d = 0#64) ∨
+  (a = 0#64 ∧ b = 0#64 ∧ c = 0#64 ∧ d = BitVec.allOnes 64)
+
+theorem strictOneHot4_of_rows {a b c d : BitVec 64}
+    (ha : a = 0#64 ∨ a = BitVec.allOnes 64) (hb : b = 0#64 ∨ b = BitVec.allOnes 64)
+    (hc : c = 0#64 ∨ c = BitVec.allOnes 64) (hd : d = 0#64 ∨ d = BitVec.allOnes 64)
+    (hxor : a ^^^ b ^^^ c ^^^ d = BitVec.allOnes 64)
+    (hab : a &&& b = 0#64) (hcd : c &&& d = 0#64)
+    (habcd : (a ^^^ b) &&& (c ^^^ d) = 0#64) :
+    StrictOneHot4 a b c d := by
+  unfold StrictOneHot4
+  rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;>
+    rcases hc with rfl | rfl <;> rcases hd with rfl | rfl <;>
+    first
+    | exact Or.inl ⟨rfl, rfl, rfl, rfl⟩
+    | exact Or.inr (Or.inl ⟨rfl, rfl, rfl, rfl⟩)
+    | exact Or.inr (Or.inr (Or.inl ⟨rfl, rfl, rfl, rfl⟩))
+    | exact Or.inr (Or.inr (Or.inr ⟨rfl, rfl, rfl, rfl⟩))
+    | exact absurd hxor (by decide)
+    | exact absurd hab (by decide)
+    | exact absurd hcd (by decide)
+    | exact absurd habcd (by decide)
+
+/-- Constrain `(m0, m1, m2, m3)` to be strictly one-hot 64-bit masks (8 AND rows, 0 scratch words). -/
+def assertStrictOneHot4 (m0 m1 m2 m3 : WWord) : SlabM Unit :=
+  emitRows
+    [ boolRow m0.idx
+    , boolRow m1.idx
+    , boolRow m2.idx
+    , boolRow m3.idx
+    , SlabAndRow.eqLin (((m0.lin.xor m1.lin).xor m2.lin).xor m3.lin) (SlabLin.const (BitVec.allOnes 64))
+    , ⟨m0.lin, m1.lin, SlabLin.zero⟩
+    , ⟨m2.lin, m3.lin, SlabLin.zero⟩
+    , ⟨m0.lin.xor m1.lin, m2.lin.xor m3.lin, SlabLin.zero⟩ ]
+
+@[simp] theorem assertStrictOneHot4_pubIoRev (m0 m1 m2 m3 : WWord) (s : SlabSt) :
+    ((assertStrictOneHot4 m0 m1 m2 m3).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertStrictOneHot4_sound (w : Nat → BitVec 64) (m0 m1 m2 m3 : WWord) :
+    SlabSound w (assertStrictOneHot4 m0 m1 m2 m3)
+      (fun _ => StrictOneHot4 (m0.val w) (m1.val w) (m2.val w) (m3.val w)) := by
+  refine (emitRows_sound w _).weaken fun _ h => ?_
+  simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at h
+  obtain ⟨hb0, hb1, hb2, hb3, hxor, hab, hcd, habcd⟩ := h
+  rw [eqLin_sat_iff] at hxor
+  simp only [eval_xor, WWord.eval_lin, eval_const] at hxor
+  rw [andZero_sat_iff] at hab hcd habcd
+  simp only [eval_xor, WWord.eval_lin] at hab hcd habcd
+  exact strictOneHot4_of_rows
+    (boolRow_sound m0.idx w hb0) (boolRow_sound m1.idx w hb1)
+    (boolRow_sound m2.idx w hb2) (boolRow_sound m3.idx w hb3)
+    hxor hab hcd habcd
+
+/-- Bind bits `2 * t` and `2 * t + 1` of `leafIdx` to the active mask among `(m0, m1, m2, m3)`. -/
+def assertQuadIndexBits (leafIdx : WWord) (t : Nat) (m0 m1 m2 m3 : WWord) : SlabM Unit :=
+  let _ := m0
+  emitRows
+    [ ⟨SlabLin.const (1#64 <<< (2 * t)),
+       leafIdx.lin.xor (m1.lin.xor m3.lin), SlabLin.zero⟩
+    , ⟨SlabLin.const (1#64 <<< (2 * t + 1)),
+       leafIdx.lin.xor (m2.lin.xor m3.lin), SlabLin.zero⟩ ]
+
+@[simp] theorem assertQuadIndexBits_pubIoRev (leafIdx : WWord) (t : Nat)
+    (m0 m1 m2 m3 : WWord) (s : SlabSt) :
+    ((assertQuadIndexBits leafIdx t m0 m1 m2 m3).run s).2.pubIoRev = s.pubIoRev := rfl
+
+private theorem bit_mask_eq (k : Nat) (hk : k < 64) (x m : BitVec 64)
+    (h : (1#64 <<< k) &&& (x ^^^ m) = 0#64) :
+    x.getLsbD k = m.getLsbD k := by
+  have hb := congrArg (fun v : BitVec 64 => v.getLsbD k) h
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft,
+    BitVec.getLsbD_zero, hk, decide_true, Nat.sub_self, Nat.not_lt.mpr (Nat.le_refl k),
+    decide_false, Bool.not_false, Bool.true_and] at hb
+  have h1 : (1#64).getLsbD 0 = true := by decide
+  rw [h1, Bool.true_and] at hb
+  cases hx : x.getLsbD k <;> cases hm : m.getLsbD k <;> simp_all
+
+theorem assertQuadIndexBits_sound (w : Nat → BitVec 64) (leafIdx : WWord) (t : Nat)
+    (ht : 2 * t + 1 < 64) (m0 m1 m2 m3 : WWord) :
+    SlabSound w (assertQuadIndexBits leafIdx t m0 m1 m2 m3)
+      (fun _ =>
+        (leafIdx.val w).getLsbD (2 * t) = (m1.val w ^^^ m3.val w).getLsbD (2 * t) ∧
+        (leafIdx.val w).getLsbD (2 * t + 1) = (m2.val w ^^^ m3.val w).getLsbD (2 * t + 1)) := by
+  refine (emitRows_sound w _).weaken fun _ h => ?_
+  simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at h
+  obtain ⟨h0, h1⟩ := h
+  rw [andZero_sat_iff] at h0 h1
+  simp only [eval_const, eval_xor, WWord.eval_lin] at h0 h1
+  exact ⟨bit_mask_eq (2 * t) (by omega) _ _ h0, bit_mask_eq (2 * t + 1) ht _ _ h1⟩
+
+/-- Constrain `(x.val w) >>> bits = 0#64`, ensuring `(x.val w).toNat < 2 ^ bits` when `bits < 64`. -/
+def assertShiftRightZeroW (x : WWord) (bits : Nat) : SlabM Unit :=
+  emitRow (SlabAndRow.eqLin (x.shift (.srl (UInt8.ofNat bits))) SlabLin.zero)
+
+@[simp] theorem assertShiftRightZeroW_pubIoRev (x : WWord) (bits : Nat) (s : SlabSt) :
+    ((assertShiftRightZeroW x bits).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem assertShiftRightZeroW_sound (w : Nat → BitVec 64) (x : WWord) (bits : Nat)
+    (hbits : bits < 64) :
+    SlabSound w (assertShiftRightZeroW x bits)
+      (fun _ => (x.val w).toNat < 2 ^ bits) := by
+  refine (emitRow_sound w _).weaken fun _ h => ?_
+  rw [eqLin_sat_iff, WWord.eval_shift, eval_zero] at h
+  have hu8 : (UInt8.ofNat bits).toNat = bits :=
+    SlabKeccak.u8_toNat_ofNat bits (by omega)
+  rw [eval_srl _ _ (by omega), hu8] at h
+  have hdiv0 : (x.val w).toNat / 2 ^ bits = 0 := by
+    have h0 := congrArg BitVec.toNat h
+    simpa only [BitVec.toNat_ushiftRight, BitVec.toNat_zero, Nat.shiftRight_eq_div_pow] using h0
+  exact (Nat.div_eq_zero_iff_lt (Nat.two_pow_pos bits)).1 hdiv0
+
+/-! ### Auto-Offset One-Block `TurboSHAKE256` (`Keccak-p[1600,12]`) Sponge Combinators -/
+
+/-- First 32 bytes (4 little-endian `u64` words) of one-block `TurboSHAKE256(pfx ++ LE(words), domain)`. -/
+def turboShake1Block32 (pfx : List UInt8) (words : List (BitVec 64)) (domain : UInt8 := 0x1F) :
+    List (BitVec 64) :=
+  let msg := pfx ++ words.flatMap SlabKeccak.le8
+  [ SlabKeccak.turboShakeOut msg domain 0
+  , SlabKeccak.turboShakeOut msg domain 1
+  , SlabKeccak.turboShakeOut msg domain 2
+  , SlabKeccak.turboShakeOut msg domain 3 ]
+
+@[simp] theorem turboShake1Block32_length (pfx : List UInt8) (words : List (BitVec 64))
+    (domain : UInt8 := 0x1F) :
+    (turboShake1Block32 pfx words domain).length = 4 := rfl
+
+/-- Absorb `pfx ++ LE(msg)` (`≤ 135` bytes) and permute through 12 rounds of `Keccak-p[1600,12]`,
+auto-allocating the 325 state words (`13 × 25` limbs) and returning all 25 output state words. -/
+def turboShake1BlockFullW {n : Nat} (pfx : List UInt8) (msg : WVec n)
+    (domain : UInt8 := 0x1F) : SlabM (WVec 25) :=
+  ⟨fun s =>
+    let base := s.nextWord
+    let rows := (List.range 25).map (SlabKeccak.absorbRow base pfx msg.indices domain) ++
+      SlabKeccak.emitTurboShake12OneBlock base
+    let out : WVec 25 := ⟨allocRangeWords (base + 300) 25, allocRangeWords_length (base + 300) 25⟩
+    (out, { s with nextWord := base + 325, rowsRev := rows.reverse ++ s.rowsRev }),
+   fun _ => ⟨by simp, fun _ h => List.mem_append_right _ h, ⟨[], by simp⟩⟩⟩
+
+@[simp] theorem turboShake1BlockFullW_pubIoRev {n : Nat} (pfx : List UInt8) (msg : WVec n)
+    (domain : UInt8) (s : SlabSt) :
+    ((turboShake1BlockFullW pfx msg domain).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem turboShake1BlockFullW_sound (w : Nat → BitVec 64) {n : Nat}
+    (pfx : List UInt8) (msg : WVec n) (domain : UInt8 := 0x1F) :
+    SlabSound w (turboShake1BlockFullW pfx msg domain)
+      (fun out => out.vals w =
+        (List.range 25).map fun m =>
+          SlabKeccak.turboShakeOut (pfx ++ (msg.vals w).flatMap SlabKeccak.le8) domain m) := ⟨by
+  intro s hsat
+  let base := s.nextWord
+  have hrows : ∀ r ∈ (List.range 25).map (SlabKeccak.absorbRow base pfx msg.indices domain) ++
+      SlabKeccak.emitTurboShake12OneBlock base, r.Sat w :=
+    fun r hr => hsat r (List.mem_append_left _ (List.mem_reverse.mpr hr))
+  rw [forall_mem_append', forall_mem_map_range, SlabKeccak.turboShake12OneBlock_sat_iff] at hrows
+  obtain ⟨h0, hr⟩ := hrows
+  have h0' : ∀ j, j < 25 →
+      w (base + j) = SlabKeccak.limbOfBytes
+        (SlabKeccak.padBlockByte (pfx ++ (msg.vals w).flatMap SlabKeccak.le8) domain) j := by
+    intro j hj
+    have ha := (SlabKeccak.absorbRow_sat_iff w base pfx msg.indices domain j).1 (h0 j hj)
+    rwa [WVec.map_indices] at ha
+  have hout : ∀ m, m < 25 →
+      w (base + 300 + m) =
+        SlabKeccak.turboShakeOut (pfx ++ (msg.vals w).flatMap SlabKeccak.le8) domain m := by
+    intro m hm
+    have h3 := SlabKeccak.rounds_of_rel base w hr 12 (Nat.le_refl _) m hm
+    have he : base + 25 * 12 + m = base + 300 + m := by omega
+    rw [he] at h3
+    exact h3.trans (SlabKeccak.keccakRounds_congr h0' 12 m hm)
+  apply List.ext_getElem
+  · simp [turboShake1BlockFullW, WVec.vals, allocRangeWords_length]
+  · intro m h1 h2
+    simp only [turboShake1BlockFullW, WVec.vals, List.getElem_map, List.getElem_range] at h1 h2 ⊢
+    have hm : m < 25 := by simpa [WVec.vals, allocRangeWords_length] using h1
+    rw [allocRangeWords_getElem (base + 300) 25 m (by rw [allocRangeWords_length]; exact hm)]
+    exact hout m hm⟩
+
+/-- Absorb `pfx ++ LE(msg)` (`≤ 135` bytes) in one `Keccak-p[1600,12]` block and return the
+32-byte (`WVec 4`) squeezed digest, with zero hardcoded word offsets. -/
+def turboShake1BlockW {n : Nat} (pfx : List UInt8) (msg : WVec n)
+    (domain : UInt8 := 0x1F) : SlabM (WVec 4) :=
+  ⟨fun s =>
+    let r := (turboShake1BlockFullW pfx msg domain).run s
+    let out4 : WVec 4 := ⟨r.1.words.take 4, by simp [r.1.len_eq]⟩
+    (out4, r.2),
+   fun s => (turboShake1BlockFullW pfx msg domain).lawful s⟩
+
+@[simp] theorem turboShake1BlockW_pubIoRev {n : Nat} (pfx : List UInt8) (msg : WVec n)
+    (domain : UInt8) (s : SlabSt) :
+    ((turboShake1BlockW pfx msg domain).run s).2.pubIoRev = s.pubIoRev := rfl
+
+theorem turboShake1BlockW_sound (w : Nat → BitVec 64) {n : Nat}
+    (pfx : List UInt8) (msg : WVec n) (domain : UInt8 := 0x1F) :
+    SlabSound w (turboShake1BlockW pfx msg domain)
+      (fun out => out.vals w = turboShake1Block32 pfx (msg.vals w) domain) := ⟨by
+  intro s hsat
+  have hfull := (turboShake1BlockFullW_sound w pfx msg domain).hold s hsat
+  have htake : (((turboShake1BlockFullW pfx msg domain).run s).1.vals w).take 4 =
+      ((List.range 25).map fun m =>
+        SlabKeccak.turboShakeOut (pfx ++ (msg.vals w).flatMap SlabKeccak.le8) domain m).take 4 :=
+    congrArg (List.take 4) hfull
+  have hlhs : ((turboShake1BlockW pfx msg domain).run s).1.vals w =
+      (((turboShake1BlockFullW pfx msg domain).run s).1.vals w).take 4 := by
+    simp [turboShake1BlockW, WVec.vals, List.map_take]
+  rw [hlhs, htake]
+  rfl⟩
+
+/-! ### Bounded Loop Combinator (`foldRangeM`) -/
+
+/-- Run `body t acc` for `t = 0, 1, ..., d - 1` sequentially inside `SlabM`. -/
+def foldRangeM {α : Type} (d : Nat) (init : α) (body : Nat → α → SlabM α) : SlabM α :=
+  match d with
+  | 0 => pure init
+  | t + 1 => do
+    let prev ← foldRangeM t init body
+    body t prev
+
+theorem foldRangeM_pubIoRev {α : Type} (d : Nat) (init : α) (body : Nat → α → SlabM α)
+    (hbody : ∀ t acc s, ((body t acc).run s).2.pubIoRev = s.pubIoRev) (s : SlabSt) :
+    ((foldRangeM d init body).run s).2.pubIoRev = s.pubIoRev := by
+  induction d generalizing s with
+  | zero => rfl
+  | succ t ih =>
+    simp [foldRangeM, hbody, ih]
+
+/-- Inductive loop invariant rule for `foldRangeM`. -/
+theorem foldRangeM_sound {w : Nat → BitVec 64} {α : Type}
+    (d : Nat) (init : α) (body : Nat → α → SlabM α)
+    (Inv : Nat → α → Prop)
+    (h0 : Inv 0 init)
+    (hstep : ∀ t acc, t < d → Inv t acc → SlabSound w (body t acc) (Inv (t + 1))) :
+    SlabSound w (foldRangeM d init body) (Inv d) := by
+  induction d with
+  | zero =>
+    unfold foldRangeM
+    exact SlabSound.pure w init h0
+  | succ t ih =>
+    unfold foldRangeM
+    have hprev := ih (fun k acc hk => hstep k acc (by omega))
+    exact hprev.step fun acc hInv => hstep t acc (Nat.lt_succ_self t) hInv
+
 end Dsig.Compiler.SlabDsl
+
+#assert_std_axioms
+  Dsig.Compiler.SlabDsl.compileRowProg_sound
+  Dsig.Compiler.SlabDsl.sat_mono
+  Dsig.Compiler.SlabDsl.SlabSound.step
+  Dsig.Compiler.SlabDsl.SlabM.run_sound
+  Dsig.Compiler.SlabDsl.allocPubWord_pubSound
+  Dsig.Compiler.SlabDsl.allocPubVec_pubSound
+  Dsig.Compiler.SlabDsl.assertEqW_sound
+  Dsig.Compiler.SlabDsl.assertEqVec_sound
+  Dsig.Compiler.SlabDsl.assertBoolW_sound
+  Dsig.Compiler.SlabDsl.assertMuxW_sound
+  Dsig.Compiler.SlabDsl.selectMaskW_sound
+  Dsig.Compiler.SlabDsl.assertNonZeroW_sound
+  Dsig.Compiler.SlabDsl.isNonZeroMaskW_sound
+  Dsig.Compiler.SlabDsl.assertLtW_sound
+  Dsig.Compiler.SlabDsl.assertLeW_sound
+  Dsig.Compiler.SlabDsl.assertAddNoOverflowW_sound
+  Dsig.Compiler.SlabDsl.addNoOverflowW_sound
+  Dsig.Compiler.SlabDsl.assertStrictOneHot4_sound
+  Dsig.Compiler.SlabDsl.assertQuadIndexBits_sound
+  Dsig.Compiler.SlabDsl.assertShiftRightZeroW_sound
+  Dsig.Compiler.SlabDsl.turboShake1BlockFullW_sound
+  Dsig.Compiler.SlabDsl.turboShake1BlockW_sound
+  Dsig.Compiler.SlabDsl.foldRangeM_sound
