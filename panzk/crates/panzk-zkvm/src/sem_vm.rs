@@ -725,11 +725,6 @@ pub struct SemRegion {
 }
 
 impl SemRegion {
-    /// Serialized `b"WPRG"` binary bytes of this region's flat CSR [`WordSystem`].
-    pub fn to_wprg_bytes(&self) -> Vec<u8> {
-        self.system.to_bytes()
-    }
-
     /// The carried inputs' words (the record past its eight).
     pub fn carry_words(&self) -> &[usize] {
         &self.record[8..]
@@ -1661,12 +1656,6 @@ impl SemChannelPort {
     /// (mirrors Lean `PanZk.Zkvm.SemDsl.regionHeaderCapPort`).
     pub fn region_header_cap(region: usize, r: &SemRegion) -> Self {
         Self { region, en_word: r.en_word, tuple_words: vec![r.arg0_word, r.arg1_word] }
-    }
-
-    /// Attach a linear capability port to a region's return header `(en_word, [arg0_word, ret0_word])`
-    /// (mirrors Lean `PanZk.Zkvm.SemDsl.regionRetCapPort`).
-    pub fn region_ret_cap(region: usize, r: &SemRegion) -> Self {
-        Self { region, en_word: r.en_word, tuple_words: vec![r.arg0_word, r.ret0_word] }
     }
 }
 
@@ -3497,23 +3486,6 @@ impl SemVmProgram {
         PointerLinkCo::new(layout, target, hosts).map(|co| Some(co.bound())).map_err(|e| SemVmError::Layout(format!("{kind:?} zk link: {e:?}")))
     }
 
-    /// Layout segments of the hiding link of one kind: only the pointer segments (no blinding
-    /// segments, since [`PointerLinkCo`] runs under [`ZkSlabProver::run_hidden`]).
-    fn zk_link_specs(&self, kind: LinkKind, entry: &EntrySystem, shape: &SemTraceShape) -> Vec<(String, usize)> {
-        if let LinkKind::Exec(w) = kind {
-            if self.exec_parts(&shape.region_lane_vars, w).is_empty() {
-                return Vec::new();
-            }
-        }
-        self.link_hosts(kind, entry, &shape.region_lane_vars)
-            .into_iter()
-            .map(|h| {
-                let vars = h.ptr_seg_vars();
-                (h.ptr_seg, vars)
-            })
-            .collect()
-    }
-
     /// The Keccak sponge coprocessor of `2^lh` hash instances.
     fn sponge_co(&self, layout: &Layout, lh: usize) -> Result<KeccakSponge1BlockCo, SemVmError> {
         let kseg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak seg".into()))?;
@@ -3560,41 +3532,12 @@ impl SemVmProgram {
     /// permutations, and wiring are the transparent coprocessors' segments, with no blinding rows:
     /// every coprocessor runs hiding via [`ZkSlabProver::run_hidden`].
     ///
-    /// Under `tiled_public = true` ([`ZkPcsMode::Uniform`]), segments are tiled strictly by
-    /// **public static program constants** (`word_count`, `FieldBlock` static ranges, sponge
-    /// instance word count, host `ports.len()`) — never private activation counts, arena words, or
-    /// hash counts — so `UniformPlan` commits only live static words while keeping every private
-    /// count hidden (`hiding.md` §3a, §8 item 5).
-    fn build_zk_systems_and_layout(&self, shape: &SemTraceShape, oblivious: bool, tiled_public: bool) -> Result<ZkPlan, SemVmError> {
-        if !tiled_public {
-            let entry = load_entry_system(self.root_mode, oblivious);
-            let mut specs: Vec<(String, usize)> = vec![("entry".into(), WordAndCo::segment_vars(&entry.sys))];
-            for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-                if let Some(lv) = *opt_lv {
-                    specs.push((format!("r{k}"), SimdWordAndCo::segment_vars(&self.regions[k].system, lv)));
-                }
-            }
-            if let Some(a) = shape.arena {
-                specs.push(("arena".into(), 6 + a.log_k));
-                specs.extend(self.zk_link_specs(LinkKind::Arena, &entry, shape));
-            }
-            if let Some(lh) = shape.hash_log_instances {
-                specs.push(("keccak".into(), SimdWordAndCo::segment_vars(keccak_zk_system(self.hash_kind), lh)));
-                specs.extend(self.zk_link_specs(LinkKind::Hash, &entry, shape));
-            }
-            for w in self.exec_widths() {
-                specs.extend(self.zk_link_specs(LinkKind::Exec(w), &entry, shape));
-            }
-            for c in self.companions(&shape.region_lane_vars) {
-                specs.push((c.seg(), SimdWordAndCo::segment_vars(keccak_zk_system(self.hash_kind), c.lane_vars)));
-            }
-            if let Some(lm) = shape.intmul_log_n {
-                specs.push(("intmul".into(), IntMulCo::segment_vars(IntMulMode::General { log_n: lm })));
-            }
-            let refs: Vec<(&str, usize)> = specs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-            let layout = Layout::new(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))?;
-            return Ok(ZkPlan { entry, layout });
-        }
+    /// Under [`ZkPcsMode::Uniform`] (`ZKU1`), segments are tiled strictly by **public static
+    /// program constants** (`word_count`, `FieldBlock` static ranges, sponge instance word count,
+    /// host `ports.len()`) — never private activation counts, arena words, or hash counts — so
+    /// `UniformPlan` commits only live static words while keeping every private count hidden
+    /// (`hiding.md` §3a, §8 item 5).
+    fn build_zk_systems_and_layout(&self, shape: &SemTraceShape, oblivious: bool) -> Result<ZkPlan, SemVmError> {
         let exact = self.zk_layout_cut(shape, oblivious, usize::MAX)?;
         let has_field = self.regions.iter().zip(&shape.region_lane_vars).any(|(r, lv)| lv.is_some() && r.field.is_some());
         if has_field {
@@ -4243,16 +4186,6 @@ impl SemVmProgram {
         Ok((bound.params().clone(), claims, state))
     }
 
-    /// [`Self::binpcs_opening_input_with_encoding`] for the default [`OpeningEncoding::Merged`].
-    pub fn binpcs_opening_input(
-        &self,
-        stmt: &SemVmStatement,
-        target: BinTarget,
-        proof: &SemVmBinPcsProof,
-    ) -> Result<(BinPcsParams, Vec<(Vec<BinExt>, BinExt)>, DuplexState), SemVmError> {
-        self.binpcs_opening_input_with_encoding(stmt, target, OpeningEncoding::Merged, proof)
-    }
-
     /// One recursive opening step, checked as a whole: the native prefix of `step.child_proof`
     /// (everything [`Self::binpcs_opening_bound_with_encoding`] checks, ending in the claim
     /// batch), the vp book's proof that the child's one `BinPcs` opening verifies, and the link
@@ -4380,9 +4313,10 @@ impl SemVmProgram {
 
     /// The layout of the table [`Self::prove_zk_with_mode`] commits for `exec` under `mode`.
     pub fn zk_layout_with_mode(&self, exec: &SemExecution, mode: ZkPcsMode) -> Result<Layout, SemVmError> {
+        let ZkPcsMode::Uniform = mode;
         let shape = self.compute_shape(exec, true, false);
         self.validate_shape(&shape, true)?;
-        Ok(self.build_zk_systems_and_layout(&shape, false, mode == ZkPcsMode::Uniform)?.layout)
+        Ok(self.build_zk_systems_and_layout(&shape, false)?.layout)
     }
 
     /// Prove a hiding zero-knowledge [`SemVmZkProof`] under the default [`ZkPcsMode::Uniform`]
@@ -4660,7 +4594,7 @@ impl SemVmProgram {
     ) -> Result<SemVmZkProof, SemVmError> {
         let oblivious = fuel_envelope.is_some();
         self.validate_shape(&shape, true)?;
-        let plan = self.build_zk_systems_and_layout(&shape, oblivious, mode == ZkPcsMode::Uniform)?;
+        let plan = self.build_zk_systems_and_layout(&shape, oblivious)?;
         let layout = &plan.layout;
         let mut rng = self.zk_prover_rng(exec, pub_stmt, &shape, fuel_envelope, seed);
         let mut data_words = vec![0u64; layout.words()];
@@ -4965,7 +4899,7 @@ impl SemVmProgram {
             }
         }
         self.validate_shape(shape, true)?;
-        let plan = self.build_zk_systems_and_layout(shape, oblivious, mode == ZkPcsMode::Uniform)?;
+        let plan = self.build_zk_systems_and_layout(shape, oblivious)?;
         let layout = &plan.layout;
 
         let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
@@ -5439,7 +5373,7 @@ impl SemVmProgram {
     ) -> Result<ExtractedChildZkTrace, SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, true)?;
-        let plan = self.build_zk_systems_and_layout(shape, false, true)?;
+        let plan = self.build_zk_systems_and_layout(shape, false)?;
         let layout = &plan.layout;
 
         let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
@@ -5739,7 +5673,6 @@ impl SemVmProgram {
 
         Ok(ExtractedChildZkTrace {
             uniform_plan: uplan,
-            num_masks,
             stmt_total_words,
             a_params_off,
             a_uniform_off,
@@ -5823,8 +5756,6 @@ pub(crate) struct ExtractedCoprocessorStep {
 #[derive(Clone, Debug)]
 pub(crate) struct ExtractedChildZkTrace {
     pub uniform_plan: dsig_binfield::pcs::uniform::UniformPlan,
-    #[allow(dead_code)]
-    pub num_masks: usize,
     pub stmt_total_words: usize,
     pub a_params_off: usize,
     pub a_uniform_off: usize,

@@ -46,10 +46,6 @@ use crate::statement::{
 
 const _: () = assert!(dsig_circle_p256::mac_link::REPS == mac::REPS);
 
-/// Effective link-round RBR security in bits: `128 * 3 = 384` (exceeding `265`-bit QROM-128 floor)
-/// with 320-bit (`40 B`) joint `link_challenge` entropy (`min(384, 320) = 320`).
-pub const LINK_RBR_BITS: usize = 320;
-
 /// Proof-size budget of a [`PasskeyProfile::Standard128`] [`ZkSpinePasskeyProof`], in canonical
 /// wire bytes ([`ZkSpinePasskeyProof::to_bytes`]): 300 KiB.
 pub const STANDARD128_PROOF_BUDGET_BYTES: usize = 300 * 1024;

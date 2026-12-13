@@ -101,7 +101,6 @@ fn slab_err<E>(e: ZkSlabError<E>, co: impl FnOnce(E) -> SlabCircuitError) -> Sla
         ZkSlabError::ClaimShape => ZkSlabError::ClaimShape,
         ZkSlabError::Commitment => ZkSlabError::Commitment,
         ZkSlabError::ProfileMismatch => ZkSlabError::ProfileMismatch,
-        ZkSlabError::PcsModeMismatch => ZkSlabError::PcsModeMismatch,
         ZkSlabError::Masks => ZkSlabError::Masks,
         ZkSlabError::Batch => ZkSlabError::Batch,
         ZkSlabError::Padding(x) => ZkSlabError::Padding(x),

@@ -81,10 +81,6 @@ pub const DRGTAB_DISC: [u8; 8] = *b"DRGTAB01";
 /// `dreggference_wire::tab_escrow::CHAIN_ID_DOMAIN`.
 pub const DRGTAB_CHAIN_ID_DOMAIN: &[u8] = b"DRGTAB/CHAIN/v1";
 
-/// Domain of the term-committing `nonce` of an anonymous-pool `DRGTAB01` escrow (`19` bytes),
-/// matching `dreggference_wire::tab_escrow::POOL_NONCE_DOMAIN`.
-pub const DRGTAB_POOL_NONCE_DOMAIN: &[u8] = b"DRGTAB/POOLNONCE/v1";
-
 /// Exact canonical byte length of a [`TabVoucherBinding`] (`108 + 32 + 32 + 4 + 8 = 184 B`).
 pub const TAB_VOUCHER_BINDING_LEN: usize = TAB_VOUCHER_WIRE_BYTES + 32 + 32 + 4 + 8;
 

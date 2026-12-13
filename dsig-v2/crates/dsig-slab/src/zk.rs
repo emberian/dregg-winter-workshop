@@ -84,8 +84,6 @@ pub enum ZkSlabError<E> {
     Commitment,
     /// The opening's security profile does not match the verifier's required profile.
     ProfileMismatch,
-    /// The opening's PCS backend mode does not match the prover/verifier's configured [`ZkPcsMode`].
-    PcsModeMismatch,
     /// The coprocessor did not have its declared shape, or a check on public values failed; for
     /// the prover also: the witness fails one of the coprocessor's checks, or the replayed
     /// verifier's claims are not the prover's.
@@ -424,12 +422,6 @@ impl Drop for ZkSlabProver {
 }
 
 impl ZkSlabProver {
-    /// Configured polynomial commitment scheme backend ([`ZkPcsMode::Uniform`]).
-    #[inline]
-    pub const fn pcs_mode(&self) -> ZkPcsMode {
-        ZkPcsMode::Uniform
-    }
-
     /// The 48-byte Merkle commitment root bound before the first challenge.
     #[inline]
     pub fn commitment_root(&self) -> Vec<u8> {
@@ -697,12 +689,6 @@ pub struct ZkSlabVerifier {
 }
 
 impl ZkSlabVerifier {
-    /// Configured polynomial commitment scheme backend ([`ZkPcsMode::Uniform`]).
-    #[inline]
-    pub const fn pcs_mode(&self) -> ZkPcsMode {
-        ZkPcsMode::Uniform
-    }
-
     /// Create a verifier enforcing the default [`BinZkProfile::Everyday80`] profile under
     /// [`ZkPcsMode::Uniform`].
     pub fn new(
