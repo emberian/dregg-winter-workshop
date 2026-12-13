@@ -10,7 +10,7 @@ use dark_nonlin::field61::{fp61_add, fp61_sub};
 
 /// Ternary quantization scale group size (weights sharing one `f16` scale).
 pub const GROUP: usize = 128;
-/// Default Hadamard block size for Ternary-Bonsai-2.5-2B.
+/// Default Hadamard block size for Ternary-Bonsai-2-2B.
 pub const HADAMARD_BLOCK_2B: usize = 512;
 /// Default Hadamard block size for Ternary-Bonsai-2.5-27B.
 pub const HADAMARD_BLOCK_27B: usize = 1024;

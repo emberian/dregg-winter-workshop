@@ -2350,7 +2350,7 @@ mod tests {
         ));
     }
 
-    /// Real `Ternary-Bonsai-2.5-2B` tensors at `Everyday80` (`n = 2048`), `R = 8`: stream the GGUF into a
+    /// Real `Ternary-Bonsai-2-2B` tensors at `Everyday80` (`n = 2048`), `R = 8`: stream the GGUF into a
     /// `DRGSKT04`, then reload one entry. `DREGG_BONSAI_GGUF=<path> cargo test -p dreggference-node --lib
     /// dsketch_streams_real_bonsai -- --ignored --nocapture`.
     #[test]

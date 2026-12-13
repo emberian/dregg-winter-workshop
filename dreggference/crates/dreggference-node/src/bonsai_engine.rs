@@ -9487,7 +9487,7 @@ pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
 }
 
 // -----------------------------------------------------------------------------------------------
-// Unit Tests + Live 24-Layer Bonsai-2.5-2B GGUF Confidential Parity Test
+// Unit Tests + Live 24-Layer Bonsai-2-2B GGUF Confidential Parity Test
 // -----------------------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -10815,7 +10815,7 @@ pub(crate) mod tests {
     }
 
     /// Independent stock cleartext `llama.cpp` (`llama-dark-pouw`, CPU, Prism `PTQ1_0` + Hadamard)
-    /// reference greedy tokens and top-10 logits for `Ternary-Bonsai-2.5-2B-PTQ1_0.gguf` on prompt
+    /// reference greedy tokens and top-10 logits for `Ternary-Bonsai-2-2B-PTQ1_0.gguf` on prompt
     /// `"The capital of France is"` (`[760, 6511, 314, 9338, 369]`).
     const LLAMA_CPP_BONSAI_2B_PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
     const LLAMA_CPP_BONSAI_2B_GREEDY_4: [u32; 4] = [11751, 13, 198, 760]; // " Paris.\nThe"
@@ -10887,11 +10887,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "runs fast 4-step ClearFp32 vs independent stock llama.cpp parity on Ternary-Bonsai-2.5-2B-PTQ1_0.gguf"]
+    #[ignore = "runs fast 4-step ClearFp32 vs independent stock llama.cpp parity on Ternary-Bonsai-2-2B-PTQ1_0.gguf"]
     fn live_bonsai_2b_clear_fp32_vs_llama_cpp_4step_parity() {
         let gguf = std::env::var("DREGG_BONSAI_GGUF")
-            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2.5-2B-PTQ1_0.gguf>");
-        let model = BonsaiGgufModel::load(Path::new(&gguf), true).expect("load real Bonsai-2.5-2B GGUF");
+            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2-2B-PTQ1_0.gguf>");
+        let model = BonsaiGgufModel::load(Path::new(&gguf), true).expect("load real Bonsai-2-2B GGUF");
         let prompt = model
             .lookup_exact_tokens(&["The", "Ġcapital", "Ġof", "ĠFrance", "Ġis"])
             .expect("prompt tokens in GGUF vocab");
@@ -10924,16 +10924,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "runs full 24-layer 58-bit Everyday80 StreamReinsPIRe parity vs independent llama.cpp reference on Ternary-Bonsai-2.5-2B-PTQ1_0.gguf"]
+    #[ignore = "runs full 24-layer 58-bit Everyday80 StreamReinsPIRe parity vs independent llama.cpp reference on Ternary-Bonsai-2-2B-PTQ1_0.gguf"]
     fn live_bonsai_2b_gguf_24layer_confidential_stream_reinspire_parity() {
         let gguf = std::env::var("DREGG_BONSAI_GGUF")
-            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2.5-2B-PTQ1_0.gguf>");
+            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2-2B-PTQ1_0.gguf>");
         let path = Path::new(&gguf);
-        assert!(path.exists(), "missing Bonsai-2.5-2B GGUF at {}", path.display());
+        assert!(path.exists(), "missing Bonsai-2-2B GGUF at {}", path.display());
         assert_eq!(stream_q_bits(), 58, "expected 58-bit Q_STREAM");
 
         let t_load = Instant::now();
-        let model = BonsaiGgufModel::load(path, true).expect("load real Bonsai-2.5-2B GGUF");
+        let model = BonsaiGgufModel::load(path, true).expect("load real Bonsai-2-2B GGUF");
         eprintln!(
             "Loaded {} ({}L: {} GDN + {} GQA, D={}, I={}, H={}, vocab={}) in {:.2}s",
             model.config.name,
@@ -10980,7 +10980,7 @@ pub(crate) mod tests {
             assert_eq!((sp.n, sp.q_bits, sp.ell, sp.z_bits), (2048, 58, 8, 8));
         }
 
-        // 1. Cleartext exact FP32 Bonsai-2.5-2B vs independent llama.cpp reference across every step!
+        // 1. Cleartext exact FP32 Bonsai-2-2B vs independent llama.cpp reference across every step!
         let mut fp32 = ClearFp32Backend::default();
         let mut st_fp32 = BonsaiModelState::new_exact_fp32(&model.config);
         let mut fp32_tokens = Vec::with_capacity(max_new);
@@ -13498,7 +13498,7 @@ pub(crate) mod tests {
             "Everyday80 T=8 tile uplink reduction should exceed 10x, got {ratio_live:.2}x ({u_total_up} -> {p_total_up})"
         );
 
-        // 2. Exact full-model per-token WAN byte table for T = 4, 8, 16 on Bonsai 2.5 2B & 27B
+        // 2. Exact full-model per-token WAN byte table for T = 4, 8, 16 on Bonsai 2 2B & Bonsai 2.5 27B
         //    plus single-tile ring-slot packing (K = 128 on Everyday80, K = 256 on Standard128).
         let cfg_2b = BonsaiConfig::bonsai_2b();
         let cfg_27b = BonsaiConfig::bonsai_27b();
@@ -13528,7 +13528,7 @@ pub(crate) mod tests {
 
         let p_ev80 = SecurityTier::Everyday80.stream_profile().params();
         let ksk_bytes = p_ev80.upload_bytes_per_row();
-        for (label, c) in [("Bonsai-2.5-2B", &cfg_2b), ("Bonsai-2.5-27B", &cfg_27b)] {
+        for (label, c) in [("Bonsai-2-2B", &cfg_2b), ("Bonsai-2.5-27B", &cfg_27b)] {
             let (k_sum, n_sum, n_proj) = model_dims(c);
             for t in [4usize, 8, 16] {
                 // Unpacked (i8 limbs=2, T*2 independent KSKs per step)

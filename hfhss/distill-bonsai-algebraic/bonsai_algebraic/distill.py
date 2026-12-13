@@ -200,7 +200,7 @@ class TokenBatchStream:
     def _resolve_tokenizer(self):
         name = self.tokenizer_name
         if not name and self.vocab_size >= 240000:
-            # Auto-default for Ternary-Bonsai-2.5-2B / 27B (Qwen3.5 248,320-token BPE vocabulary)
+            # Auto-default for Ternary-Bonsai-2-2B / Ternary-Bonsai-2.5-27B (Qwen3.5 248,320-token BPE vocabulary)
             name = "Qwen/Qwen3.5-4B"
         if name:
             from transformers import AutoTokenizer  # type: ignore
