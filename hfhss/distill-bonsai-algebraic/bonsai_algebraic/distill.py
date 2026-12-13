@@ -24,9 +24,10 @@ import json
 import math
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -161,6 +162,158 @@ def render_record_to_chatml(rec: Dict[str, object], tokenizer=None) -> Optional[
     return txt if txt else None
 
 
+@dataclass
+class TokenBatch:
+    """Packed token micro-batch carrying per-token document IDs (for state/mask resets) and ChatML assistant loss masks."""
+
+    input_ids: torch.Tensor  # [B, T] int64
+    loss_mask: torch.Tensor  # [B, T] float32 (1.0 on supervised targets, 0.0 on masked system/user/tool turns)
+    doc_ids: torch.Tensor  # [B, T] int64 (increments at every document/trajectory boundary)
+
+    def to(self, device: torch.device) -> "TokenBatch":
+        return TokenBatch(
+            input_ids=self.input_ids.to(device),
+            loss_mask=self.loss_mask.to(device),
+            doc_ids=self.doc_ids.to(device),
+        )
+
+
+def load_qwen_tokenizer(
+    tokenizer_name: Optional[str],
+    vocab_size: int,
+    tokenizer_loader: Optional[Callable[[str], object]] = None,
+    max_vocab_padding: int = 512,
+):
+    """Resolve and strictly validate a HuggingFace tokenizer against `vocab_size`.
+
+    NEVER silently falls back from a 248,320-vocab Bonsai/Qwen3.5 model to 151,936-vocab `Qwen/Qwen3-1.7B`!
+    For real checkpoints (`vocab_size > 4096`), asserts the loaded tokenizer's vocabulary size matches
+    `vocab_size` within standard embedding alignment padding (`vocab_size - max_vocab_padding <= len(tok) <= vocab_size`).
+    """
+    name = tokenizer_name
+    if not name and vocab_size >= 240_000:
+        # Auto-default for Ternary-Bonsai-2-2B / Ternary-Bonsai-2.5-27B (Qwen3.5 248,320-token BPE vocabulary)
+        name = "Qwen/Qwen3.5-4B"
+    if not name:
+        if vocab_size > 4096:
+            raise ValueError(
+                f"Raw text corpus provided for vocab_size={vocab_size} without --tokenizer. "
+                "Pass --tokenizer (e.g. Qwen/Qwen3.5-4B for 248,320-vocab Ternary-Bonsai) or pre-tokenized "
+                "{'input_ids': [...]} JSONL so QAT never trains on synthetic fallback token IDs."
+            )
+        return None
+
+    if tokenizer_loader is None:
+        from transformers import AutoTokenizer  # type: ignore
+
+        tok = AutoTokenizer.from_pretrained(name)
+    else:
+        tok = tokenizer_loader(name)
+
+    tok_len = len(tok)
+    if tok_len > vocab_size:
+        raise ValueError(
+            f"Tokenizer {name!r} has len(tokenizer)={tok_len} > model vocab_size={vocab_size}; "
+            "refusing silent modulo wrapping."
+        )
+    if vocab_size > 4096 and tok_len < vocab_size - max_vocab_padding:
+        raise ValueError(
+            f"Tokenizer {name!r} has len(tokenizer)={tok_len}, incompatible with model vocab_size={vocab_size} "
+            f"(expected >= {vocab_size - max_vocab_padding} and <= {vocab_size}; e.g. Qwen/Qwen3.5-4B for "
+            "248,320-vocab Ternary-Bonsai, never 151,936-vocab Qwen3-1.7B)."
+        )
+    return tok
+
+
+def _chatml_assistant_char_spans(text: str) -> List[Tuple[int, int]]:
+    """Return `[start, end)` character spans corresponding to `<|im_start|>assistant\\n...` response bodies."""
+    marker = "<|im_start|>"
+    spans: List[Tuple[int, int]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = text.find(marker, pos)
+        if start == -1:
+            break
+        nxt = text.find(marker, start + len(marker))
+        seg_end = nxt if nxt != -1 else n
+        after_marker = start + len(marker)
+        if text.startswith("assistant\n", after_marker):
+            body_start = after_marker + len("assistant\n")
+            if body_start < seg_end:
+                spans.append((body_start, seg_end))
+        elif text.startswith("assistant\r\n", after_marker):
+            body_start = after_marker + len("assistant\r\n")
+            if body_start < seg_end:
+                spans.append((body_start, seg_end))
+        pos = seg_end
+    return spans
+
+
+def encode_text_with_loss_mask(
+    text: str,
+    tokenizer,
+    fallback_encoder: Callable[[str], List[int]],
+) -> Tuple[List[int], List[float]]:
+    """Tokenize `text` and return `(token_ids, loss_mask)`.
+
+    - On ChatML trajectories (containing `<|im_start|>`), masks CE/KL loss strictly to `<|im_start|>assistant` turns
+      (`1.0` on assistant content + `<|im_end|>`, `0.0` on `system`/`user`/`tool` turns and role headers).
+    - On non-ChatML prose documents (e.g. FineWeb-Edu), supervises all tokens (`1.0`).
+    """
+    is_chatml = "<|im_start|>" in text
+    if not is_chatml:
+        ids = tokenizer.encode(text, add_special_tokens=False) if tokenizer is not None else fallback_encoder(text)
+        return [int(t) for t in ids], [1.0] * len(ids)
+
+    asst_spans = _chatml_assistant_char_spans(text)
+
+    # Fast exact char-offset path when supported by fast HuggingFace tokenizers (avoids any BPE boundary split)
+    if tokenizer is not None and callable(tokenizer):
+        try:
+            enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+            ids_raw = enc["input_ids"]
+            offsets = enc.get("offset_mapping")
+            if offsets is not None and len(offsets) == len(ids_raw):
+                masks: List[float] = []
+                for s_ch, e_ch in offsets:
+                    in_asst = False
+                    if e_ch > s_ch:
+                        for bs, be in asst_spans:
+                            if e_ch > bs and s_ch < be:
+                                in_asst = True
+                                break
+                    masks.append(1.0 if in_asst else 0.0)
+                return [int(t) for t in ids_raw], masks
+        except Exception:
+            pass
+
+    # Segment-exact path for simple/custom tokenizers or byte-pair fallback
+    def _enc(seg: str) -> List[int]:
+        if not seg:
+            return []
+        raw = tokenizer.encode(seg, add_special_tokens=False) if tokenizer is not None else fallback_encoder(seg)
+        return [int(t) for t in raw]
+
+    all_ids: List[int] = []
+    all_masks: List[float] = []
+    cur = 0
+    for bs, be in asst_spans:
+        if bs > cur:
+            pre_ids = _enc(text[cur:bs])
+            all_ids.extend(pre_ids)
+            all_masks.extend([0.0] * len(pre_ids))
+        body_ids = _enc(text[bs:be])
+        all_ids.extend(body_ids)
+        all_masks.extend([1.0] * len(body_ids))
+        cur = be
+    if cur < len(text):
+        tail_ids = _enc(text[cur:])
+        all_ids.extend(tail_ids)
+        all_masks.extend([0.0] * len(tail_ids))
+    return all_ids, all_masks
+
+
 class TokenBatchStream:
     """Deterministic or streaming token batch iterator supporting weighted HF trajectory mixes, JSONL, or synthetic sequences."""
 
@@ -175,6 +328,8 @@ class TokenBatchStream:
         hf_split: str = "train",
         mix_preset: Optional[str] = None,
         tokenizer_name: Optional[str] = None,
+        eos_token_id: Optional[int] = None,
+        tokenizer_loader: Optional[Callable[[str], object]] = None,
         seed: int = 42,
         rank: int = 0,
         world_size: int = 1,
@@ -189,35 +344,53 @@ class TokenBatchStream:
         self.hf_split = hf_split
         self.mix_preset = mix_preset
         self.tokenizer_name = tokenizer_name
+        self.eos_token_id = eos_token_id
+        self._tokenizer_loader = tokenizer_loader
         self.seed = seed
         self.rank = rank
         self.world_size = world_size
         self.fixed_pool_batches = fixed_pool_batches
-        self._fixed_pool: Optional[List[torch.Tensor]] = None
+        self._fixed_pool: Optional[List[TokenBatch]] = None
         if fixed_pool_batches is not None and fixed_pool_batches > 0:
             self._fixed_pool = self._build_structured_pool(fixed_pool_batches)
 
     def _resolve_tokenizer(self):
-        name = self.tokenizer_name
-        if not name and self.vocab_size >= 240000:
-            # Auto-default for Ternary-Bonsai-2-2B / Ternary-Bonsai-2.5-27B (Qwen3.5 248,320-token BPE vocabulary)
-            name = "Qwen/Qwen3.5-4B"
-        if name:
-            from transformers import AutoTokenizer  # type: ignore
+        return load_qwen_tokenizer(
+            self.tokenizer_name,
+            self.vocab_size,
+            tokenizer_loader=self._tokenizer_loader,
+        )
 
-            try:
-                return AutoTokenizer.from_pretrained(name)
-            except Exception:
-                if self.tokenizer_name is None and self.vocab_size >= 240000:
-                    return AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B")
-                raise
-        if self.vocab_size > 4096:
-            raise ValueError(
-                f"Raw text corpus provided for vocab_size={self.vocab_size} without --tokenizer. "
-                "Pass --tokenizer (e.g. Qwen/Qwen3.5-4B) or pre-tokenized {'input_ids': [...]} JSONL "
-                "so QAT never trains on synthetic fallback token IDs."
-            )
+    def _resolve_doc_eos_id(self, tokenizer) -> Optional[int]:
+        """Resolve inter-document separator token ID (prefers `<|endoftext|>` over intra-chat `<|im_end|>`)."""
+        if self.eos_token_id is not None:
+            return self._validate_token_id(int(self.eos_token_id))
+        if tokenizer is not None:
+            if hasattr(tokenizer, "convert_tokens_to_ids"):
+                try:
+                    eot = tokenizer.convert_tokens_to_ids("<|endoftext|>")
+                    if isinstance(eot, int) and 0 <= eot < self.vocab_size:
+                        return eot
+                except Exception:
+                    pass
+            eos = getattr(tokenizer, "eos_token_id", None)
+            if eos is not None:
+                return self._validate_token_id(int(eos))
+        # Synthetic small-vocab fallback when no HF tokenizer is attached
+        if self.vocab_size <= 4096:
+            return 0
         return None
+
+    def _validate_token_id(self, tid: int) -> int:
+        t = int(tid)
+        if t < 0 or t >= self.vocab_size:
+            raise ValueError(
+                f"Token ID {t} out of valid range [0, {self.vocab_size}); refusing silent modulo wrap!"
+            )
+        return t
+
+    def _validate_doc_ids(self, ids: Sequence[int]) -> List[int]:
+        return [self._validate_token_id(t) for t in ids]
 
     def _encode_text_fallback(self, text: str) -> List[int]:
         if self.vocab_size > 4096:
@@ -226,20 +399,23 @@ class TokenBatchStream:
             )
         raw = text.encode("utf-8", errors="ignore")
         if self.vocab_size <= 256:
-            return [b % self.vocab_size for b in raw]
+            # Reserve 0 as EOS separator when possible
+            mod = max(1, self.vocab_size - 1)
+            return [1 + (b % mod) for b in raw]
         out: List[int] = []
+        mod = max(1, self.vocab_size - 1)
         for i in range(0, len(raw), 2):
             if i + 1 < len(raw):
-                tok = (raw[i] * 257 + raw[i + 1] + 3) % self.vocab_size
+                tok = 1 + ((raw[i] * 257 + raw[i + 1] + 3) % mod)
             else:
-                tok = raw[i] % self.vocab_size
+                tok = 1 + (raw[i] % mod)
             out.append(tok)
         return out
 
-    def _build_structured_pool(self, num_batches: int) -> List[torch.Tensor]:
+    def _build_structured_pool(self, num_batches: int) -> List[TokenBatch]:
         """Generate structured repeating/Markov sequences so student QAT learns real temporal + associative patterns."""
         rng = np.random.default_rng(self.seed + 97 * self.rank)
-        pool: List[torch.Tensor] = []
+        pool: List[TokenBatch] = []
         v = self.vocab_size
         for _ in range(num_batches):
             rows = np.zeros((self.batch_size, self.seq_len), dtype=np.int64)
@@ -253,13 +429,30 @@ class TokenBatchStream:
                         rows[b, t] = (rows[b, t - 1] * 3 + 7) % v
                     else:
                         rows[b, t] = (motif[t % motif_len] + (t // motif_len)) % v
-            pool.append(torch.from_numpy(rows))
+            ids_t = torch.from_numpy(rows)
+            mask_t = torch.ones((self.batch_size, self.seq_len), dtype=torch.float32)
+            doc_t = torch.zeros((self.batch_size, self.seq_len), dtype=torch.long)
+            pool.append(TokenBatch(input_ids=ids_t, loss_mask=mask_t, doc_ids=doc_t))
         return pool
 
-    def _iter_jsonl_tokens(self) -> Iterator[int]:
+    def _append_doc_eos(
+        self,
+        ids: List[int],
+        masks: List[float],
+        eos_id: Optional[int],
+        is_chatml: bool,
+    ) -> Tuple[List[int], List[float]]:
+        if eos_id is not None and (not ids or ids[-1] != eos_id):
+            ids.append(int(eos_id))
+            # On ChatML, `<|im_end|>` already closes the assistant turn; `<|endoftext|>` is strictly a doc separator
+            masks.append(0.0 if is_chatml else 1.0)
+        return ids, masks
+
+    def _iter_jsonl_docs(self) -> Iterator[Tuple[List[int], List[float]]]:
         assert self.jsonl_path is not None
         tokenizer = None
         resolved_for_text = False
+        eos_id = self._resolve_doc_eos_id(None)
         while True:
             with self.jsonl_path.open("r", encoding="utf-8") as f:
                 for line_idx, line in enumerate(f):
@@ -270,27 +463,42 @@ class TokenBatchStream:
                         continue
                     rec = json.loads(line)
                     if "input_ids" in rec:
-                        for tid in rec["input_ids"]:
-                            yield int(tid) % self.vocab_size
+                        ids = self._validate_doc_ids(rec["input_ids"])
+                        if not ids:
+                            continue
+                        if "loss_mask" in rec:
+                            masks = [float(m) for m in rec["loss_mask"]]
+                            if len(masks) != len(ids):
+                                raise ValueError(f"loss_mask len {len(masks)} != input_ids len {len(ids)}")
+                        else:
+                            masks = [1.0] * len(ids)
+                        ids, masks = self._append_doc_eos(ids, masks, eos_id, is_chatml=False)
+                        yield ids, masks
                     else:
                         if not resolved_for_text:
                             tokenizer = self._resolve_tokenizer()
+                            eos_id = self._resolve_doc_eos_id(tokenizer)
                             resolved_for_text = True
                         rendered = render_record_to_chatml(rec, tokenizer=tokenizer)
                         if not rendered:
                             continue
-                        ids = (
-                            tokenizer.encode(rendered, add_special_tokens=False)
-                            if tokenizer is not None
-                            else self._encode_text_fallback(rendered)
-                        )
-                        for tid in ids:
-                            yield int(tid) % self.vocab_size
+                        ids, masks = encode_text_with_loss_mask(rendered, tokenizer, self._encode_text_fallback)
+                        if not ids:
+                            continue
+                        ids = self._validate_doc_ids(ids)
+                        ids, masks = self._append_doc_eos(ids, masks, eos_id, is_chatml=("<|im_start|>" in rendered))
+                        yield ids, masks
 
-    def _iter_single_hf_docs(self, ds_name: str, subset: Optional[str], split: str, tokenizer) -> Iterator[List[int]]:
+    def _iter_single_hf_docs(
+        self,
+        ds_name: str,
+        subset: Optional[str],
+        split: str,
+        tokenizer,
+    ) -> Iterator[Tuple[List[int], List[float]]]:
         from datasets import load_dataset  # type: ignore
 
-        eos_id = getattr(tokenizer, "eos_token_id", None) if tokenizer is not None else None
+        eos_id = self._resolve_doc_eos_id(tokenizer)
         while True:
             ds = load_dataset(ds_name, subset, split=split, streaming=True)
             for idx, rec in enumerate(ds):
@@ -299,18 +507,14 @@ class TokenBatchStream:
                 rendered = render_record_to_chatml(rec, tokenizer=tokenizer)
                 if not rendered:
                     continue
-                ids = (
-                    tokenizer.encode(rendered, add_special_tokens=False)
-                    if tokenizer is not None
-                    else self._encode_text_fallback(rendered)
-                )
+                ids, masks = encode_text_with_loss_mask(rendered, tokenizer, self._encode_text_fallback)
                 if not ids:
                     continue
-                if eos_id is not None:
-                    ids.append(int(eos_id))
-                yield [int(tid) % self.vocab_size for tid in ids]
+                ids = self._validate_doc_ids(ids)
+                ids, masks = self._append_doc_eos(ids, masks, eos_id, is_chatml=("<|im_start|>" in rendered))
+                yield ids, masks
 
-    def _iter_hf_tokens(self) -> Iterator[int]:
+    def _iter_hf_docs(self) -> Iterator[Tuple[List[int], List[float]]]:
         tokenizer = self._resolve_tokenizer()
         if self.mix_preset == "trajectory-agentic":
             streams = [
@@ -322,16 +526,13 @@ class TokenBatchStream:
             probs /= probs.sum()
             while True:
                 pick = int(rng.choice(len(streams), p=probs))
-                doc_ids = next(streams[pick][0])
-                for tid in doc_ids:
-                    yield tid
+                yield next(streams[pick][0])
         else:
             assert self.hf_dataset is not None
-            for doc_ids in self._iter_single_hf_docs(self.hf_dataset, self.hf_subset, self.hf_split, tokenizer):
-                for tid in doc_ids:
-                    yield tid
+            yield from self._iter_single_hf_docs(self.hf_dataset, self.hf_subset, self.hf_split, tokenizer)
 
-    def iterator(self) -> Iterator[torch.Tensor]:
+    def iter_batches(self) -> Iterator[TokenBatch]:
+        """Yield `TokenBatch(input_ids, loss_mask, doc_ids)` preserving exact document boundaries & assistant masks."""
         if self._fixed_pool is not None:
             idx = 0
             while True:
@@ -339,9 +540,9 @@ class TokenBatchStream:
                 idx += 1
 
         if self.jsonl_path is not None and self.jsonl_path.exists():
-            tok_iter = self._iter_jsonl_tokens()
+            doc_iter = self._iter_jsonl_docs()
         elif self.mix_preset or self.hf_dataset:
-            tok_iter = self._iter_hf_tokens()
+            doc_iter = self._iter_hf_docs()
         else:
             pool = self._build_structured_pool(16)
             idx = 0
@@ -350,17 +551,36 @@ class TokenBatchStream:
                 idx += 1
 
         need = self.batch_size * self.seq_len
-        buf: List[int] = []
-        for tok in tok_iter:
-            buf.append(tok)
-            if len(buf) == need:
-                arr = torch.tensor(buf, dtype=torch.long).reshape(self.batch_size, self.seq_len)
-                buf = []
-                yield arr
+        buf_ids: List[int] = []
+        buf_masks: List[float] = []
+        buf_docs: List[int] = []
+        doc_counter = 0
+        for doc_tokens, doc_masks in doc_iter:
+            doc_counter += 1
+            for tid, m in zip(doc_tokens, doc_masks):
+                buf_ids.append(tid)
+                buf_masks.append(m)
+                buf_docs.append(doc_counter)
+                if len(buf_ids) == need:
+                    yield TokenBatch(
+                        input_ids=torch.tensor(buf_ids, dtype=torch.long).reshape(self.batch_size, self.seq_len),
+                        loss_mask=torch.tensor(buf_masks, dtype=torch.float32).reshape(self.batch_size, self.seq_len),
+                        doc_ids=torch.tensor(buf_docs, dtype=torch.long).reshape(self.batch_size, self.seq_len),
+                    )
+                    buf_ids = []
+                    buf_masks = []
+                    buf_docs = []
+
+    def iterator(self) -> Iterator[torch.Tensor]:
+        for tb in self.iter_batches():
+            yield tb.input_ids
+
+    def sample_token_batches(self, count: int) -> List[TokenBatch]:
+        it = self.iter_batches()
+        return [next(it) for _ in range(count)]
 
     def sample_batches(self, count: int) -> List[torch.Tensor]:
-        it = self.iterator()
-        return [next(it) for _ in range(count)]
+        return [tb.input_ids for tb in self.sample_token_batches(count)]
 
 
 # ---------------------------------------------------------------------------
@@ -380,18 +600,32 @@ def compute_distill_loss(
     alpha_ce: float = 0.1,
     lambda_hid: float = 0.5,
     lambda_rad: float = 0.05,
+    loss_mask: Optional[torch.Tensor] = None,
+    doc_ids: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Composite QAT co-design objective: `alpha_kl * L_KL + alpha_ce * L_CE + lambda_hid * L_hid + lambda_rad * L_rad`."""
     s_logits = student_out_logits[:, :-1, :].float()
     t_logits = teacher_out_logits[:, :-1, :].float()
     labels = target_ids[:, 1:]
 
+    eff_mask = torch.ones_like(labels, dtype=torch.float32)
+    if loss_mask is not None:
+        eff_mask = eff_mask * loss_mask[:, 1:].to(dtype=torch.float32, device=s_logits.device)
+    if doc_ids is not None:
+        same_next = (doc_ids[:, :-1] == doc_ids[:, 1:]).to(dtype=torch.float32, device=s_logits.device)
+        eff_mask = eff_mask * same_next
+    denom = eff_mask.sum().clamp(min=1.0)
+
     s_log_p = F.log_softmax(s_logits / temperature, dim=-1)
     t_p = F.softmax(t_logits / temperature, dim=-1)
-    # Token-averaged KL divergence
-    kl_per_tok = F.kl_div(s_log_p, t_p, reduction="none").sum(dim=-1).mean() * (temperature ** 2)
+    # Masked token-averaged KL divergence (keeps s_logits attached even if eff_mask==0 for DDP safety)
+    kl_tok = F.kl_div(s_log_p, t_p, reduction="none").sum(dim=-1)
+    kl_per_tok = (kl_tok * eff_mask).sum() / denom * (temperature ** 2)
 
-    ce_loss = F.cross_entropy(s_logits.reshape(-1, s_logits.shape[-1]), labels.reshape(-1))
+    ce_tok = F.cross_entropy(
+        s_logits.reshape(-1, s_logits.shape[-1]), labels.reshape(-1), reduction="none"
+    ).reshape_as(eff_mask)
+    ce_loss = (ce_tok * eff_mask).sum() / denom
 
     hid_terms: List[torch.Tensor] = []
     for l_idx, s_h in student_anchors.items():
@@ -467,6 +701,7 @@ class DistillConfig:
     eval_every: int = 5
     chunk_size: int = 32
     bpmax_shift_c: float = 4.0
+    anchor_cadence: Optional[int] = None
     bf16: bool = False
     gradient_checkpointing: bool = False
     grad_accum_steps: int = 1
@@ -497,6 +732,13 @@ def _autocast_ctx(device_str: str, use_bf16: bool):
     return torch.autocast(device_type=dev_type, dtype=torch.bfloat16, enabled=True)
 
 
+def _wrap_ddp(mod: nn.Module, use_ddp: bool, device: torch.device, local_rank: int) -> nn.Module:
+    if not use_ddp:
+        return mod
+    ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
+    return DDP(mod, find_unused_parameters=False, **ddp_kwargs)
+
+
 def run_stage1_tapernorm_bilinear(
     teacher: BonsaiAlgebraicModel,
     student: BonsaiAlgebraicModel,
@@ -511,25 +753,26 @@ def run_stage1_tapernorm_bilinear(
     for p in teacher.parameters():
         p.requires_grad_(False)
 
-    tapered_count, barrier_count = student.configure_stage1_tapernorm_bilinear()
-    calib = [b.to(device) for b in stream.sample_batches(dcfg.calib_batches)]
+    tapered_count, barrier_count = student.configure_stage1_tapernorm_bilinear(
+        anchor_cadence=dcfg.anchor_cadence,
+    )
+    calib = [b.to(device) for b in stream.sample_token_batches(dcfg.calib_batches)]
     cal_stats = student.calibrate_stage1(calib)
     cal_stats["kept_barriers"] = float(barrier_count)
 
     student.gradient_checkpointing = dcfg.gradient_checkpointing
     student.train()
-    for p in student.parameters():
-        p.requires_grad_(True)
+    trainable = student.prepare_ddp_trainable_params("tapernorm-bilinear")
 
-    wrapped: nn.Module = DDP(student, device_ids=[local_rank]) if use_ddp else student
-    opt = torch.optim.AdamW(wrapped.parameters(), lr=dcfg.lr_stage1, weight_decay=dcfg.weight_decay)
+    wrapped = _wrap_ddp(student, use_ddp, device, local_rank)
+    opt = torch.optim.AdamW(trainable, lr=dcfg.lr_stage1, weight_decay=dcfg.weight_decay)
 
     total_steps = max(2, dcfg.steps_stage1)
     # Decay `g: 1 -> 0` and `beta: 1 -> 0` over the first ~65% of Stage 1 so the final ~35% fine-tunes at exact `g=0, beta=0`!
     warmup_gate = max(1, total_steps // 6)
     decay_end = max(warmup_gate + 1, (2 * total_steps) // 3)
 
-    batch_iter = stream.iterator()
+    batch_iter = stream.iter_batches()
     losses: List[float] = []
     at_zero_losses: List[float] = []
 
@@ -545,29 +788,37 @@ def run_stage1_tapernorm_bilinear(
         accum = max(1, dcfg.grad_accum_steps)
         opt.zero_grad(set_to_none=True)
         step_total = 0.0
-        for _ in range(accum):
+        for micro_step in range(accum):
             batch = next(batch_iter).to(device)
-            with torch.no_grad():
-                t_out = teacher(batch, compute_radial_loss=False)
-            with _autocast_ctx(dcfg.device, dcfg.bf16):
-                s_out = student(batch, compute_radial_loss=True) if not use_ddp else wrapped(batch)
-                loss, parts = compute_distill_loss(
-                    s_out.logits,
-                    t_out.logits,
-                    s_out.anchor_hiddens,
-                    t_out.anchor_hiddens,
-                    s_out.radial_loss,
-                    batch,
-                    temperature=dcfg.temperature,
-                    alpha_kl=dcfg.alpha_kl,
-                    alpha_ce=dcfg.alpha_ce,
-                    lambda_hid=dcfg.lambda_hid,
-                    lambda_rad=dcfg.lambda_rad,
-                )
-            (loss / float(accum)).backward()
+            sync_ctx = wrapped.no_sync() if (use_ddp and micro_step < accum - 1) else nullcontext()
+            with sync_ctx:
+                with torch.no_grad():
+                    t_out = teacher(batch.input_ids, compute_radial_loss=False, doc_ids=batch.doc_ids)
+                with _autocast_ctx(dcfg.device, dcfg.bf16):
+                    s_out = (
+                        wrapped(batch.input_ids, compute_radial_loss=True, doc_ids=batch.doc_ids)
+                        if use_ddp
+                        else student(batch.input_ids, compute_radial_loss=True, doc_ids=batch.doc_ids)
+                    )
+                    loss, parts = compute_distill_loss(
+                        s_out.logits,
+                        t_out.logits,
+                        s_out.anchor_hiddens,
+                        t_out.anchor_hiddens,
+                        s_out.radial_loss,
+                        batch.input_ids,
+                        temperature=dcfg.temperature,
+                        alpha_kl=dcfg.alpha_kl,
+                        alpha_ce=dcfg.alpha_ce,
+                        lambda_hid=dcfg.lambda_hid,
+                        lambda_rad=dcfg.lambda_rad,
+                        loss_mask=batch.loss_mask,
+                        doc_ids=batch.doc_ids,
+                    )
+                (loss / float(accum)).backward()
             step_total += parts["total"] / float(accum)
         if dcfg.grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(wrapped.parameters(), dcfg.grad_clip)
+            torch.nn.utils.clip_grad_norm_(trainable, dcfg.grad_clip)
         opt.step()
 
         losses.append(step_total)
@@ -579,14 +830,14 @@ def run_stage1_tapernorm_bilinear(
     student.eval()
     probe_batch = calib[0]
     with torch.no_grad():
-        unfolded_out = student(probe_batch, compute_radial_loss=False)
+        unfolded_out = student(probe_batch.input_ids, compute_radial_loss=False, doc_ids=probe_batch.doc_ids)
         unfolded_logits = unfolded_out.logits.float().detach().clone()
         unfolded_hidden = unfolded_out.hidden.float().detach().clone()
 
     student.fold_stage1_for_export(absorb_dyadic_into_ptq1=True)
 
     with torch.no_grad():
-        folded_out = student(probe_batch, compute_radial_loss=False)
+        folded_out = student(probe_batch.input_ids, compute_radial_loss=False, doc_ids=probe_batch.doc_ids)
         logit_diff = float((folded_out.logits.float() - unfolded_logits).abs().max().item())
         hidden_diff = float((folded_out.hidden.float() - unfolded_hidden).abs().max().item())
         fold_max_diff = max(logit_diff, hidden_diff)
@@ -596,7 +847,7 @@ def run_stage1_tapernorm_bilinear(
             f"Stage 1 TaperNorm + Swish_0 weight-folding parity check exceeded 1e-5: max_diff={fold_max_diff:.3e}"
         )
 
-    eval_b = [b.to(device) for b in stream.sample_batches(dcfg.eval_batches)]
+    eval_b = [b.to(device) for b in stream.sample_token_batches(dcfg.eval_batches)]
     ev = evaluate_model(student, eval_b, teacher=teacher, temperature=dcfg.temperature)
 
     init_l = at_zero_losses[0] if len(at_zero_losses) >= 2 else losses[0]
@@ -629,23 +880,25 @@ def run_stage2_algebraic3(
 
     # Ensure Stage-1 norm/FFN folding is active before Stage-2 conversion
     if student.cfg.algebraic.ffn_mode != student.layers[0].ffn.ffn_mode or student.cfg.algebraic.stage == "stock":
-        student.configure_stage1_tapernorm_bilinear()
-        calib0 = [b.to(device) for b in stream.sample_batches(dcfg.calib_batches)]
+        student.configure_stage1_tapernorm_bilinear(anchor_cadence=dcfg.anchor_cadence)
+        calib0 = [b.to(device) for b in stream.sample_token_batches(dcfg.calib_batches)]
         student.calibrate_stage1(calib0)
         student.set_stage1_schedule(taper_g=0.0, swish_beta=0.0)
         student.fold_stage1_for_export(absorb_dyadic_into_ptq1=True)
 
-    calib = [b.to(device) for b in stream.sample_batches(dcfg.calib_batches)]
+    calib = [b.to(device) for b in stream.sample_token_batches(dcfg.calib_batches)]
     cal_stats = student.calibrate_and_convert_stage2_algebraic3(
         calib,
         chunk_size=dcfg.chunk_size,
         bpmax_shift_c=dcfg.bpmax_shift_c,
     )
+    if use_ddp:
+        student.all_reduce_bpmax_rd_max()
 
     student.gradient_checkpointing = dcfg.gradient_checkpointing
     student.train()
-    for p in student.parameters():
-        p.requires_grad_(True)
+    # Explicitly freeze replaced GDN params (`ssm_conv1d`, `ssm_alpha`, `ssm_beta`) and dead `gamma_tilde` before DDP!
+    trainable = student.prepare_ddp_trainable_params("algebraic3")
 
     # Allow running-max R_d tracking only during the first quarter warmup steps, then freeze R_d as a fixed public constant!
     total_steps = max(2, dcfg.steps_stage2)
@@ -654,27 +907,29 @@ def run_stage2_algebraic3(
         if layer.attn_mixer is not None:
             layer.attn_mixer.update_bpmax_rd_running = True
 
-    wrapped: nn.Module = DDP(student, device_ids=[local_rank]) if use_ddp else student
-    opt = torch.optim.AdamW(wrapped.parameters(), lr=dcfg.lr_stage2, weight_decay=dcfg.weight_decay)
-    batch_iter = stream.iterator()
+    wrapped = _wrap_ddp(student, use_ddp, device, local_rank)
+    opt = torch.optim.AdamW(trainable, lr=dcfg.lr_stage2, weight_decay=dcfg.weight_decay)
+    batch_iter = stream.iter_batches()
     losses: List[float] = []
 
     # Measure initial post-conversion loss on calibration batch before step 0 updates
     with torch.no_grad():
-        t_probe = teacher(calib[0], compute_radial_loss=False)
-        s_probe = student(calib[0], compute_radial_loss=True)
+        t_probe = teacher(calib[0].input_ids, compute_radial_loss=False, doc_ids=calib[0].doc_ids)
+        s_probe = student(calib[0].input_ids, compute_radial_loss=True, doc_ids=calib[0].doc_ids)
         _, init_parts = compute_distill_loss(
             s_probe.logits,
             t_probe.logits,
             s_probe.anchor_hiddens,
             t_probe.anchor_hiddens,
             s_probe.radial_loss,
-            calib[0],
+            calib[0].input_ids,
             temperature=dcfg.temperature,
             alpha_kl=dcfg.alpha_kl,
             alpha_ce=dcfg.alpha_ce,
             lambda_hid=dcfg.lambda_hid,
             lambda_rad=dcfg.lambda_rad,
+            loss_mask=calib[0].loss_mask,
+            doc_ids=calib[0].doc_ids,
         )
         probe_loss_0 = init_parts["total"]
 
@@ -689,52 +944,64 @@ def run_stage2_algebraic3(
         accum = max(1, dcfg.grad_accum_steps)
         opt.zero_grad(set_to_none=True)
         step_total = 0.0
-        for _ in range(accum):
+        for micro_step in range(accum):
             batch = next(batch_iter).to(device)
-            with torch.no_grad():
-                t_out = teacher(batch, compute_radial_loss=False)
-            with _autocast_ctx(dcfg.device, dcfg.bf16):
-                s_out = student(batch, compute_radial_loss=True) if not use_ddp else wrapped(batch)
-                loss, parts = compute_distill_loss(
-                    s_out.logits,
-                    t_out.logits,
-                    s_out.anchor_hiddens,
-                    t_out.anchor_hiddens,
-                    s_out.radial_loss,
-                    batch,
-                    temperature=dcfg.temperature,
-                    alpha_kl=dcfg.alpha_kl,
-                    alpha_ce=dcfg.alpha_ce,
-                    lambda_hid=dcfg.lambda_hid,
-                    lambda_rad=dcfg.lambda_rad,
-                )
-            (loss / float(accum)).backward()
+            sync_ctx = wrapped.no_sync() if (use_ddp and micro_step < accum - 1) else nullcontext()
+            with sync_ctx:
+                with torch.no_grad():
+                    t_out = teacher(batch.input_ids, compute_radial_loss=False, doc_ids=batch.doc_ids)
+                with _autocast_ctx(dcfg.device, dcfg.bf16):
+                    s_out = (
+                        wrapped(batch.input_ids, compute_radial_loss=True, doc_ids=batch.doc_ids)
+                        if use_ddp
+                        else student(batch.input_ids, compute_radial_loss=True, doc_ids=batch.doc_ids)
+                    )
+                    loss, parts = compute_distill_loss(
+                        s_out.logits,
+                        t_out.logits,
+                        s_out.anchor_hiddens,
+                        t_out.anchor_hiddens,
+                        s_out.radial_loss,
+                        batch.input_ids,
+                        temperature=dcfg.temperature,
+                        alpha_kl=dcfg.alpha_kl,
+                        alpha_ce=dcfg.alpha_ce,
+                        lambda_hid=dcfg.lambda_hid,
+                        lambda_rad=dcfg.lambda_rad,
+                        loss_mask=batch.loss_mask,
+                        doc_ids=batch.doc_ids,
+                    )
+                (loss / float(accum)).backward()
             step_total += parts["total"] / float(accum)
         if dcfg.grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(wrapped.parameters(), dcfg.grad_clip)
+            torch.nn.utils.clip_grad_norm_(trainable, dcfg.grad_clip)
         opt.step()
+        if use_ddp and step < rd_freeze_step:
+            student.all_reduce_bpmax_rd_max()
         losses.append(step_total)
 
     student.sync_bpmax_rd_to_config()
     student.eval()
     with torch.no_grad():
-        s_probe_end = student(calib[0], compute_radial_loss=True)
+        s_probe_end = student(calib[0].input_ids, compute_radial_loss=True, doc_ids=calib[0].doc_ids)
         _, end_parts = compute_distill_loss(
             s_probe_end.logits,
             t_probe.logits,
             s_probe_end.anchor_hiddens,
             t_probe.anchor_hiddens,
             s_probe_end.radial_loss,
-            calib[0],
+            calib[0].input_ids,
             temperature=dcfg.temperature,
             alpha_kl=dcfg.alpha_kl,
             alpha_ce=dcfg.alpha_ce,
             lambda_hid=dcfg.lambda_hid,
             lambda_rad=dcfg.lambda_rad,
+            loss_mask=calib[0].loss_mask,
+            doc_ids=calib[0].doc_ids,
         )
         probe_loss_end = end_parts["total"]
 
-    eval_b = [b.to(device) for b in stream.sample_batches(dcfg.eval_batches)]
+    eval_b = [b.to(device) for b in stream.sample_token_batches(dcfg.eval_batches)]
     ev = evaluate_model(student, eval_b, teacher=teacher, temperature=dcfg.temperature)
 
     return StageReport(
@@ -764,37 +1031,37 @@ def run_stage3_mtp_head(
 
     mtp_head = student.attach_or_init_stage3_mtp_head(algebraic_mtp=dcfg.algebraic_mtp)
 
-    # Freeze trunk + embeddings + output_norm; train strictly the `blk.{L}` MTP draft head!
+    # Freeze trunk + embeddings + output_norm AND unused MTP anchor `gamma_tilde`; train strictly active MTP params!
     student.eval()
-    for p in student.parameters():
-        p.requires_grad_(False)
     mtp_head.train()
-    for p in mtp_head.parameters():
-        p.requires_grad_(True)
+    trainable_mtp = student.prepare_ddp_trainable_params("mtp-head")
 
     if mtp_head.block.attn_mixer is not None and dcfg.algebraic_mtp:
         mtp_head.block.attn_mixer.update_bpmax_rd_running = True
 
     total_steps = max(2, dcfg.steps_stage3)
     rd_freeze_step = max(1, total_steps // 4)
-    wrapped_mtp: nn.Module = DDP(mtp_head, device_ids=[local_rank]) if use_ddp else mtp_head
-    opt = torch.optim.AdamW(wrapped_mtp.parameters(), lr=dcfg.lr_stage3, weight_decay=dcfg.weight_decay)
+    wrapped_mtp = _wrap_ddp(mtp_head, use_ddp, device, local_rank)
+    opt = torch.optim.AdamW(trainable_mtp, lr=dcfg.lr_stage3, weight_decay=dcfg.weight_decay)
 
-    calib = [b.to(device) for b in stream.sample_batches(max(1, dcfg.calib_batches))]
-    batch_iter = stream.iterator()
+    calib = [b.to(device) for b in stream.sample_token_batches(max(1, dcfg.calib_batches))]
+    batch_iter = stream.iter_batches()
     losses: List[float] = []
 
-    def mtp_step_loss(batch_ids: torch.Tensor) -> torch.Tensor:
+    def mtp_step_loss(batch: TokenBatch) -> torch.Tensor:
+        batch_ids = batch.input_ids
+        doc_ids = batch.doc_ids
         with torch.no_grad():
-            t_out = teacher(batch_ids, compute_radial_loss=False)
-            s_trunk = student(batch_ids, compute_radial_loss=False)
+            t_out = teacher(batch_ids, compute_radial_loss=False, doc_ids=doc_ids)
+            s_trunk = student(batch_ids, compute_radial_loss=False, doc_ids=doc_ids)
             emb_next = student.embed_tokens(batch_ids[:, 1:])
             hid_prev = s_trunk.hidden[:, :-1, :]
 
+        mtp_doc_ids = doc_ids[:, :-1] if doc_ids is not None else None
         mtp_hid, mtp_logits = (
-            wrapped_mtp(emb_next, hid_prev, student.project_lm_head, 0)
+            wrapped_mtp(emb_next, hid_prev, student.project_lm_head, pos0=0, doc_ids=mtp_doc_ids)
             if use_ddp
-            else mtp_head(emb_next, hid_prev, student.project_lm_head, pos0=0)
+            else mtp_head(emb_next, hid_prev, student.project_lm_head, pos0=0, doc_ids=mtp_doc_ids)
         )
         # `mtp_logits[:, t]` predicts `batch_ids[:, t + 2]`, matching `s_trunk.logits[:, t + 1]` and `t_out.logits[:, t + 1]`!
         pred_logits = mtp_logits[:, :-1, :].float()
@@ -802,16 +1069,26 @@ def run_stage3_mtp_head(
         trunk_next_logits = s_trunk.logits[:, 1:-1, :].float()
         labels_t2 = batch_ids[:, 2:]
 
+        eff_mask = batch.loss_mask[:, 2:].to(dtype=torch.float32, device=pred_logits.device)
+        if doc_ids is not None:
+            same_doc3 = (
+                (doc_ids[:, :-2] == doc_ids[:, 1:-1]) & (doc_ids[:, 1:-1] == doc_ids[:, 2:])
+            ).to(dtype=torch.float32, device=pred_logits.device)
+            eff_mask = eff_mask * same_doc3
+        denom = eff_mask.sum().clamp(min=1.0)
+
         s_log_p = F.log_softmax(pred_logits / dcfg.temperature, dim=-1)
         # Blend 50% teacher + 50% student trunk distribution so MTP maximizes speculative acceptance on student trunk!
         blend_p = 0.5 * F.softmax(target_logits / dcfg.temperature, dim=-1) + 0.5 * F.softmax(
             trunk_next_logits / dcfg.temperature, dim=-1
         )
-        kl = F.kl_div(s_log_p, blend_p, reduction="none").sum(dim=-1).mean() * (dcfg.temperature ** 2)
-        ce = F.cross_entropy(pred_logits.reshape(-1, pred_logits.shape[-1]), labels_t2.reshape(-1))
-        cos_h = (
-            1.0 - F.cosine_similarity(mtp_hid[:, :-1, :].float(), s_trunk.hidden[:, 1:-1, :].float(), dim=-1)
-        ).mean()
+        kl = (F.kl_div(s_log_p, blend_p, reduction="none").sum(dim=-1) * eff_mask).sum() / denom * (dcfg.temperature ** 2)
+        ce_tok = F.cross_entropy(
+            pred_logits.reshape(-1, pred_logits.shape[-1]), labels_t2.reshape(-1), reduction="none"
+        ).reshape_as(eff_mask)
+        ce = (ce_tok * eff_mask).sum() / denom
+        cos_h_tok = 1.0 - F.cosine_similarity(mtp_hid[:, :-1, :].float(), s_trunk.hidden[:, 1:-1, :].float(), dim=-1)
+        cos_h = (cos_h_tok * eff_mask).sum() / denom
         return dcfg.alpha_kl * kl + dcfg.alpha_ce * ce + dcfg.lambda_hid * cos_h
 
     with torch.no_grad():
@@ -827,15 +1104,19 @@ def run_stage3_mtp_head(
         accum = max(1, dcfg.grad_accum_steps)
         opt.zero_grad(set_to_none=True)
         step_total = 0.0
-        for _ in range(accum):
+        for micro_step in range(accum):
             batch = next(batch_iter).to(device)
-            with _autocast_ctx(dcfg.device, dcfg.bf16):
-                loss = mtp_step_loss(batch)
-            (loss / float(accum)).backward()
+            sync_ctx = wrapped_mtp.no_sync() if (use_ddp and micro_step < accum - 1) else nullcontext()
+            with sync_ctx:
+                with _autocast_ctx(dcfg.device, dcfg.bf16):
+                    loss = mtp_step_loss(batch)
+                (loss / float(accum)).backward()
             step_total += float(loss.detach().item()) / float(accum)
         if dcfg.grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(wrapped_mtp.parameters(), dcfg.grad_clip)
+            torch.nn.utils.clip_grad_norm_(trainable_mtp, dcfg.grad_clip)
         opt.step()
+        if use_ddp and step < rd_freeze_step:
+            student.all_reduce_bpmax_rd_max()
         losses.append(step_total)
 
     student.sync_bpmax_rd_to_config()
@@ -843,7 +1124,7 @@ def run_stage3_mtp_head(
     with torch.no_grad():
         probe_loss_end = float(mtp_step_loss(calib[0]).item())
 
-    eval_b = [b.to(device) for b in stream.sample_batches(dcfg.eval_batches)]
+    eval_b = [b.to(device) for b in stream.sample_token_batches(dcfg.eval_batches)]
     ev = evaluate_model(student, eval_b, teacher=teacher, temperature=dcfg.temperature)
 
     return StageReport(
@@ -916,6 +1197,7 @@ def run_distillation_pipeline(
                 "attn_mixer_mode": exported_ckpt.config.algebraic.attn_mixer_mode.value,
                 "ffn_mode": exported_ckpt.config.algebraic.ffn_mode.value,
                 "norm_policy": exported_ckpt.config.algebraic.norm_policy.value,
+                "anchor_cadence": exported_ckpt.config.algebraic.anchor_cadence,
                 "anchor_barriers": exported_ckpt.config.algebraic.anchor_barriers,
                 "chunk_size": exported_ckpt.config.algebraic.chunk_size,
                 "bpmax_shift_c": exported_ckpt.config.algebraic.bpmax_shift_c,
@@ -953,6 +1235,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--lambda-rad", type=float, default=0.05)
     parser.add_argument("--chunk-size", type=int, default=32)
     parser.add_argument("--bpmax-shift-c", type=float, default=4.0)
+    parser.add_argument(
+        "--anchor-cadence",
+        type=int,
+        default=None,
+        choices=[4, 8],
+        help="0-homogeneous RMSNorm anchor barrier cadence: 4 ([3,7,11,15,19,23] 6-anchor, 15 mult levels on 2B) or 8 ([7,15,23] 3-anchor)",
+    )
     parser.add_argument("--jsonl-corpus", default=None, help="Local JSONL corpus path ({'messages':...}, {'conversations':...}, {'text':...}, or {'input_ids':...})")
     parser.add_argument("--mix", default=None, choices=["trajectory-agentic"], help="Built-in multi-dataset trajectory mixture (90%% SWE/agent/tool-call/<think> trajectories + 10%% web anchor; default under --preset bonsai-2b-homelab)")
     parser.add_argument("--hf-dataset", default=None, help="Single streaming HuggingFace dataset override")
@@ -1001,6 +1290,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if mix_preset is None and is_homelab and args.jsonl_corpus is None and args.hf_dataset is None:
         mix_preset = "trajectory-agentic"
 
+    gguf_doc_eos = hdr.metadata.get("tokenizer.ggml.padding_token_id")
+    if gguf_doc_eos is None:
+        gguf_doc_eos = hdr.metadata.get("tokenizer.ggml.eos_token_id")
     stream = TokenBatchStream(
         vocab_size=t_cfg.vocab_size,
         batch_size=batch_size,
@@ -1011,6 +1303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         hf_split=args.hf_split,
         mix_preset=mix_preset,
         tokenizer_name=args.tokenizer,
+        eos_token_id=int(gguf_doc_eos) if gguf_doc_eos is not None else None,
         seed=args.seed,
         rank=rank,
         world_size=world_size,
@@ -1029,6 +1322,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lambda_rad=args.lambda_rad,
         chunk_size=args.chunk_size,
         bpmax_shift_c=args.bpmax_shift_c,
+        anchor_cadence=args.anchor_cadence,
         bf16=use_bf16,
         gradient_checkpointing=use_ckpt,
         grad_accum_steps=grad_accum,

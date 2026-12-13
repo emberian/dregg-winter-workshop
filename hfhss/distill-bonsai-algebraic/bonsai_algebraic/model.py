@@ -22,13 +22,17 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+FP16_MIN_NORMAL: float = 2.0 ** -14  # 6.103515625e-5 (smallest positive normal IEEE-754 binary16)
+FP16_MAX_SAFE: float = 3.0e4
 
 from .config import (
     AlgebraicProfile,
@@ -128,6 +132,22 @@ class HadamardTernaryLinear(nn.Module):
                 scales=scales.cpu().numpy().astype("<f2").astype(np.float32),
             )
 
+    def can_scale_exact_pow2_without_subnormal(
+        self,
+        factor: float,
+        min_normal: float = FP16_MIN_NORMAL,
+        max_safe: float = FP16_MAX_SAFE,
+    ) -> bool:
+        """Return True iff scaling all non-zero FP16 group scales by `factor` stays strictly inside normal FP16 range."""
+        with torch.no_grad():
+            _, _, sc = ste_quantize_ternary_g128(self.weight.detach(), self.group_size)
+            nz = sc[sc > 0.0]
+            if nz.numel() == 0:
+                return True
+            lo = float(nz.min().item()) * float(factor)
+            hi = float(nz.max().item()) * float(factor)
+            return lo >= min_normal and hi <= max_safe
+
     def scale_weights_exact_pow2(self, factor: float) -> None:
         """Multiply latent weights (and thus FP16 group-128 scales) by an exact power of 2 (e.g. `0.5` -> `0.0` FP16 error)."""
         with torch.no_grad():
@@ -186,6 +206,19 @@ class TaperNorm(nn.Module):
         self._cal_num: float = 0.0
         self._cal_den: float = 0.0
         self._cal_count: int = 0
+        self.sync_ddp_requires_grad(trainable=True)
+
+    def sync_ddp_requires_grad(self, trainable: bool = True) -> None:
+        """Ensure unused parameters (`gamma_tilde` on anchors/folded norms, both on `IDENTITY`) have `requires_grad=False` for DDP."""
+        if not trainable or self.mode == NormMode.IDENTITY:
+            self.gamma.requires_grad_(False)
+            self.gamma_tilde.requires_grad_(False)
+        elif self.mode == NormMode.IDENTITY_SCALE or self.is_anchor:
+            self.gamma.requires_grad_(True)
+            self.gamma_tilde.requires_grad_(False)
+        else:
+            self.gamma.requires_grad_(True)
+            self.gamma_tilde.requires_grad_(True)
 
     def load_weight(self, w: np.ndarray, mode: NormMode = NormMode.RMS_NORM) -> None:
         t = torch.from_numpy(np.asarray(w, dtype=np.float32).reshape(self.dim))
@@ -195,6 +228,7 @@ class TaperNorm(nn.Module):
             self.c_star.fill_(1.0)
             self.gate_g.fill_(1.0)
         self.mode = mode
+        self.sync_ddp_requires_grad(trainable=self.gamma.requires_grad)
 
     def begin_calibration(self) -> None:
         if self.mode == NormMode.RMS_NORM and not self.is_anchor:
@@ -256,14 +290,13 @@ class TaperNorm(nn.Module):
                 # Clamp exponent shift so FP16 group scales never underflow into FP16 subnormals (< 2^-14 ~= 6.1e-5)
                 k_exp = max(-3, min(3, k_exp))
                 candidate = 2.0 ** k_exp
-                safe = True
-                for proj in rotated_consumers:
-                    _, _, sc = ste_quantize_ternary_g128(proj.weight.detach(), proj.group_size)
-                    nz = sc[sc > 0.0]
-                    if nz.numel() > 0:
-                        if float(nz.min().item()) * candidate < 1e-4 or float(nz.max().item()) * candidate > 3e4:
-                            safe = False
-                            break
+                # Require post-shift scales >= 2 * FP16_MIN_NORMAL (~1.22e-4) so neither this fold nor a
+                # subsequent exact 0.5 bilinear/GDN fold can ever push PTQ1_0 scales into FP16 subnormals (< 2^-14).
+                min_safe = max(1.0e-4, 2.0 * FP16_MIN_NORMAL)
+                safe = all(
+                    proj.can_scale_exact_pow2_without_subnormal(candidate, min_normal=min_safe, max_safe=FP16_MAX_SAFE)
+                    for proj in rotated_consumers
+                )
                 if safe:
                     pow2 = candidate
                     for proj in rotated_consumers:
@@ -277,6 +310,7 @@ class TaperNorm(nn.Module):
             self.c_star.fill_(1.0)
             self.gate_g.fill_(0.0)
             self.mode = NormMode.IDENTITY_SCALE
+            self.sync_ddp_requires_grad(trainable=self.gamma.requires_grad)
             return pow2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -296,14 +330,19 @@ class TaperNorm(nn.Module):
                 self._cal_count += int(hg2.numel())
 
         rms_out = (xf / r) * self.gamma.float()
-        g = 1.0 if self.is_anchor else float(self.gate_g.item())
-        if g >= 1.0 - 1e-9:
+        if self.is_anchor:
             return rms_out.to(orig_dtype)
         eff_gain = self.c_star.float() * self.gamma_tilde.float()
         lin_out = xf * eff_gain
-        if g <= 1e-9:
-            return lin_out.to(orig_dtype)
         g_t = self.gate_g.float()
+        if not torch.is_grad_enabled():
+            g = float(g_t.item())
+            if g >= 1.0 - 1e-9:
+                return rms_out.to(orig_dtype)
+            if g <= 1e-9:
+                return lin_out.to(orig_dtype)
+        # Under autograd / DDP, compute the weighted combination unconditionally even at g=1.0 or g=0.0
+        # so neither `self.gamma` nor `self.gamma_tilde` ever finishes forward with `grad=None`.
         return (g_t * rms_out + (1.0 - g_t) * lin_out).to(orig_dtype)
 
 
@@ -312,11 +351,30 @@ class TaperNorm(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def compute_doc_ids_from_eos(token_ids: torch.Tensor, eos_token_id: int) -> torch.Tensor:
+    """Assign monotonically increasing per-row document IDs that increment strictly *after* every `eos_token_id`."""
+    is_eos = token_ids == int(eos_token_id)
+    doc_starts = F.pad(is_eos[:, :-1].to(torch.long), (1, 0), value=0)
+    return doc_starts.cumsum(dim=1)
+
+
+def compute_positions_from_doc_ids(doc_ids: torch.Tensor) -> torch.Tensor:
+    """Compute within-document 0-based positions `[B, T]` resetting to `0` at every document boundary."""
+    b_sz, t_len = doc_ids.shape
+    idx = torch.arange(t_len, device=doc_ids.device, dtype=torch.long).unsqueeze(0).expand(b_sz, t_len)
+    starts = torch.ones_like(doc_ids, dtype=torch.bool)
+    if t_len > 1:
+        starts[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+    start_idx = torch.where(starts, idx, torch.zeros_like(idx)).cummax(dim=1).values
+    return idx - start_idx
+
+
 def apply_partial_rope_torch(
     x: torch.Tensor,
     rotary_dim: int,
     rope_theta: float,
     pos0: int = 0,
+    positions: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Apply partial NeoX RoPE (`pairs (i, i + rot_dim//2)`) on `[B, T, H, D_head]` matching `bonsai_engine.rs`."""
     if rotary_dim <= 0:
@@ -327,10 +385,15 @@ def apply_partial_rope_torch(
     half = rotary_dim // 2
     idx = torch.arange(half, device=xf.device, dtype=torch.float64)
     inv_freq = (float(rope_theta) ** (-2.0 * idx / float(rotary_dim))).to(torch.float32)
-    positions = torch.arange(pos0, pos0 + t, device=xf.device, dtype=torch.float32)
-    angles = positions[:, None] * inv_freq[None, :]  # [T, half]
-    cos = torch.cos(angles)[None, :, None, :]
-    sin = torch.sin(angles)[None, :, None, :]
+    if positions is not None:
+        angles = positions.to(device=xf.device, dtype=torch.float32)[:, :, None] * inv_freq[None, None, :]  # [B, T, half]
+        cos = torch.cos(angles)[:, :, None, :]
+        sin = torch.sin(angles)[:, :, None, :]
+    else:
+        pos_1d = torch.arange(pos0, pos0 + t, device=xf.device, dtype=torch.float32)
+        angles = pos_1d[:, None] * inv_freq[None, :]  # [T, half]
+        cos = torch.cos(angles)[None, :, None, :]
+        sin = torch.sin(angles)[None, :, None, :]
 
     x_rot = xf[..., :rotary_dim]
     x_tail = xf[..., rotary_dim:]
@@ -373,6 +436,59 @@ class ChunkedPowerRetentionState:
             tokens_seen=0,
             flushes=0,
         )
+
+    def clone(self) -> "ChunkedPowerRetentionState":
+        return ChunkedPowerRetentionState(
+            chunk_size=self.chunk_size,
+            s_boundary=self.s_boundary.clone(),
+            k_buf=[k.clone() for k in self.k_buf],
+            v_buf=[v.clone() for v in self.v_buf],
+            tokens_seen=self.tokens_seen,
+            flushes=self.flushes,
+        )
+
+
+@dataclass
+class StockGdnStateTorch:
+    """Stateful recurrent cache for stock Gated-DeltaNet (`conv_tail` + `[B, NV, HD, HD]` state)."""
+
+    conv_tail: Optional[torch.Tensor]  # [B, qkv_dim, <= ck - 1]
+    s: torch.Tensor  # [B, NV, HD, HD]
+
+    @classmethod
+    def zeros(cls, batch_size: int, nv: int, hd: int, device: torch.device) -> "StockGdnStateTorch":
+        return cls(
+            conv_tail=None,
+            s=torch.zeros(batch_size, nv, hd, hd, dtype=torch.float32, device=device),
+        )
+
+    def clone(self) -> "StockGdnStateTorch":
+        return StockGdnStateTorch(
+            conv_tail=self.conv_tail.clone() if self.conv_tail is not None else None,
+            s=self.s.clone(),
+        )
+
+
+@dataclass
+class BonsaiModelState:
+    """Incremental stateful execution cache mirroring Rust `bonsai_model::AlgebraicModelState`."""
+
+    pos: int
+    layer_states: List[Any]
+    mtp_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+
+    def clone(self) -> "BonsaiModelState":
+        cloned_layers: List[Any] = []
+        for st in self.layer_states:
+            if st is None:
+                cloned_layers.append(None)
+            elif isinstance(st, (ChunkedPowerRetentionState, StockGdnStateTorch)):
+                cloned_layers.append(st.clone())
+            else:
+                k_c, v_c = st
+                cloned_layers.append((k_c.clone(), v_c.clone()))
+        mtp_c = (self.mtp_kv[0].clone(), self.mtp_kv[1].clone()) if self.mtp_kv is not None else None
+        return BonsaiModelState(pos=self.pos, layer_states=cloned_layers, mtp_kv=mtp_c)
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +579,10 @@ class GdnOrPowerRetentionMixer(nn.Module):
             self.ssm_norm.mul_(c_ssm)
 
             # Fold 0.5 (from SiLU(z) -> 0.5 * z linear gate) losslessly into `gate_proj` FP16 scales
-            self.gate_proj.scale_weights_exact_pow2(0.5)
+            # only if all non-zero group scales stay strictly above FP16_MIN_NORMAL; otherwise fold into FP32 `ssm_norm`.
+            folded_half_into_gate = self.gate_proj.can_scale_exact_pow2_without_subnormal(0.5)
+            if folded_half_into_gate:
+                self.gate_proj.scale_weights_exact_pow2(0.5)
 
             # Calibrate per-head value write/amplitude scale `beta_star` (`ssm_dt_bias`) by least-squares matching
             # student quadratic retention output against teacher pre-gate normalized core on calibration samples!
@@ -496,17 +615,27 @@ class GdnOrPowerRetentionMixer(nn.Module):
                 ).to(torch.float32)
                 beta_init = torch.where(solved > 1e-3, solved.clamp(0.02, 25.0), rms_ratio.clamp(0.05, 10.0))
 
+            if not folded_half_into_gate:
+                self.ssm_norm.mul_(0.5)
             self.ssm_dt_bias.copy_(beta_init)
             self._cal_teacher_samples = []
             self.mode = GdnMixerMode.CHUNKED_POWER_RETENTION_P2
             self.chunk_size = chunk_size
+            # Freeze replaced stock-GDN parameters immediately so DDP never sees unused requires_grad=True params
+            self.ssm_conv1d.requires_grad_(False)
+            self.ssm_alpha.requires_grad_(False)
+            self.ssm_beta.requires_grad_(False)
             return {
                 "mean_gamma": float(torch.exp(self.ssm_a.detach()).mean().item()),
                 "mean_beta_scale": float(self.ssm_dt_bias.detach().mean().item()),
                 "c_ssm": c_ssm,
             }
 
-    def _forward_stock_gdn(self, xn1: torch.Tensor) -> torch.Tensor:
+    def _forward_stock_gdn(
+        self,
+        xn1: torch.Tensor,
+        doc_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Exact GGUF Gated-DeltaNet forward matching `bonsai_engine.rs` lines 8779-8878 to < 1e-6."""
         orig_dtype = xn1.dtype
         b_sz, t_len, _ = xn1.shape
@@ -523,12 +652,22 @@ class GdnOrPowerRetentionMixer(nn.Module):
         a_raw = F.linear(xn1.float(), self.ssm_alpha.float())  # [B, T, nv]
         b_raw = F.linear(xn1.float(), self.ssm_beta.float())  # [B, T, nv]
 
-        # Causal depthwise conv1d (`tap j` multiplies `t - (ck - 1) + j`) + SiLU
-        qkv_ch = qkv.transpose(1, 2)  # [B, qkv_dim, T]
-        qkv_pad = F.pad(qkv_ch, (ck - 1, 0))
-        conv_w = self.ssm_conv1d.float().unsqueeze(1)  # [qkv_dim, 1, ck]
-        conv_pre = F.conv1d(qkv_pad, conv_w, groups=qkv_dim)  # [B, qkv_dim, T]
-        conv_act = F.silu(conv_pre).transpose(1, 2).contiguous()  # [B, T, qkv_dim]
+        # Causal depthwise conv1d (`tap j` multiplies `t - (ck - 1) + j`) + SiLU, resetting across doc boundaries!
+        if doc_ids is None:
+            qkv_ch = qkv.transpose(1, 2)  # [B, qkv_dim, T]
+            qkv_pad = F.pad(qkv_ch, (ck - 1, 0))
+            conv_w = self.ssm_conv1d.float().unsqueeze(1)  # [qkv_dim, 1, ck]
+            conv_pre = F.conv1d(qkv_pad, conv_w, groups=qkv_dim)  # [B, qkv_dim, T]
+            conv_act = F.silu(conv_pre).transpose(1, 2).contiguous()  # [B, T, qkv_dim]
+        else:
+            qkv_pad = F.pad(qkv, (0, 0, ck - 1, 0))  # [B, T + ck - 1, qkv_dim]
+            doc_pad = F.pad(doc_ids, (ck - 1, 0), value=-1)  # [B, T + ck - 1]
+            conv_w = self.ssm_conv1d.float()  # [qkv_dim, ck]
+            conv_acc = torch.zeros_like(qkv)
+            for j in range(ck):
+                same = (doc_pad[:, j : j + t_len] == doc_ids).to(qkv.dtype).unsqueeze(-1)
+                conv_acc = conv_acc + (qkv_pad[:, j : j + t_len, :] * same) * conv_w[:, j].view(1, 1, qkv_dim)
+            conv_act = F.silu(conv_acc)
 
         q_slice = conv_act[..., :kdim].reshape(b_sz, t_len, nk, hd)
         k_slice = conv_act[..., kdim : 2 * kdim].reshape(b_sz, t_len, nk, hd)
@@ -555,6 +694,9 @@ class GdnOrPowerRetentionMixer(nn.Module):
         outs: List[torch.Tensor] = []
         for r in range(t_len):
             a_r = alpha[:, r, :, None, None]
+            if doc_ids is not None and r > 0:
+                keep = (doc_ids[:, r] == doc_ids[:, r - 1]).to(s.dtype).view(b_sz, 1, 1, 1)
+                a_r = a_r * keep
             b_r = beta[:, r, :, None]
             k_r = k_v[:, r, :, :]  # [B, nv, hd]
             q_r = q_v[:, r, :, :]
@@ -586,15 +728,105 @@ class GdnOrPowerRetentionMixer(nn.Module):
         gated = reorder_gdn_v_torch(gated, nk, nv, hd, self.cfg.gdn_v_grouped)
         return self.ssm_out(gated.to(orig_dtype))
 
+    def forward_stock_gdn_stateful(
+        self,
+        xn1: torch.Tensor,
+        state: Optional[StockGdnStateTorch] = None,
+        save_step_snapshots: bool = False,
+    ) -> Tuple[torch.Tensor, StockGdnStateTorch, Optional[List[StockGdnStateTorch]]]:
+        """Stateful incremental execution for stock `GDN` matching Rust `StockGdnState`."""
+        orig_dtype = xn1.dtype
+        b_sz, t_len, _ = xn1.shape
+        nk = self.cfg.linear_num_key_heads
+        nv = self.cfg.linear_num_value_heads
+        hd = self.cfg.linear_head_dim
+        kdim = self.cfg.key_dim
+        vdim = self.cfg.val_dim
+        qkv_dim = self.cfg.qkv_dim
+        ck = self.cfg.linear_conv_kernel_dim
+
+        if state is None:
+            state = StockGdnStateTorch.zeros(b_sz, nv, hd, xn1.device)
+
+        qkv = self.qkv_proj(xn1).float()  # [B, T, qkv_dim]
+        z = self.gate_proj(xn1).float()
+        a_raw = F.linear(xn1.float(), self.ssm_alpha.float())
+        b_raw = F.linear(xn1.float(), self.ssm_beta.float())
+
+        qkv_ch = qkv.transpose(1, 2)  # [B, qkv_dim, T]
+        if state.conv_tail is not None:
+            hist = torch.cat([state.conv_tail, qkv_ch], dim=2)
+            tail_len = state.conv_tail.shape[2]
+        else:
+            hist = qkv_ch
+            tail_len = 0
+        pad_left = max(0, (ck - 1) - tail_len)
+        hist_padded = F.pad(hist, (pad_left, 0)) if pad_left > 0 else hist[:, :, -(t_len + ck - 1) :]
+        conv_w = self.ssm_conv1d.float().unsqueeze(1)
+        conv_pre = F.conv1d(hist_padded, conv_w, groups=qkv_dim)
+        conv_act = F.silu(conv_pre).transpose(1, 2).contiguous()
+
+        q_slice = conv_act[..., :kdim].reshape(b_sz, t_len, nk, hd)
+        k_slice = conv_act[..., kdim : 2 * kdim].reshape(b_sz, t_len, nk, hd)
+        v_slice = conv_act[..., 2 * kdim :].reshape(b_sz, t_len, nv, hd)
+
+        q_inv = torch.rsqrt(q_slice.pow(2).sum(dim=-1, keepdim=True) + self.cfg.rms_norm_eps)
+        k_inv = torch.rsqrt(k_slice.pow(2).sum(dim=-1, keepdim=True) + self.cfg.rms_norm_eps)
+        q_scaled = (q_slice * q_inv) * (1.0 / math.sqrt(float(hd)))
+        k_unit = k_slice * k_inv
+
+        beta = torch.sigmoid(b_raw)
+        g = self.ssm_a.float().view(1, 1, nv) * F.softplus(
+            a_raw + self.ssm_dt_bias.float().view(1, 1, nv)
+        )
+        alpha = torch.exp(g)
+
+        kh_idx = torch.arange(nv, device=xn1.device) % nk
+        q_v = q_scaled[:, :, kh_idx, :]
+        k_v = k_unit[:, :, kh_idx, :]
+
+        s = state.s
+        outs: List[torch.Tensor] = []
+        snaps: Optional[List[StockGdnStateTorch]] = [] if save_step_snapshots else None
+        keep_w = max(0, ck - 1)
+        for r in range(t_len):
+            a_r = alpha[:, r, :, None, None]
+            b_r = beta[:, r, :, None]
+            k_r = k_v[:, r, :, :]
+            q_r = q_v[:, r, :, :]
+            v_r = v_slice[:, r, :, :]
+            s = s * a_r
+            u = torch.einsum("bnhj,bnh->bnj", s, k_r)
+            delta = (v_r - u) * b_r
+            s = s + k_r.unsqueeze(-1) * delta.unsqueeze(-2)
+            o_r = torch.einsum("bnhj,bnh->bnj", s, q_r)
+            outs.append(o_r)
+            if snaps is not None:
+                hist_end = tail_len + r + 1
+                sub_tail = hist[:, :, max(0, hist_end - keep_w) : hist_end].clone() if keep_w > 0 else None
+                snaps.append(StockGdnStateTorch(conv_tail=sub_tail, s=s.clone()))
+
+        new_tail = hist[:, :, -keep_w:].clone() if (keep_w > 0 and hist.shape[2] > 0) else None
+        state.conv_tail = new_tail
+        state.s = s
+
+        core = torch.stack(outs, dim=1)
+        core_r = torch.sqrt(core.pow(2).mean(dim=-1, keepdim=True) + self.cfg.rms_norm_eps)
+        normed = (core / core_r) * self.ssm_norm.float().view(1, 1, 1, hd)
+        gated = (normed * F.silu(z.reshape(b_sz, t_len, nv, hd))).reshape(b_sz, t_len, vdim)
+        gated = reorder_gdn_v_torch(gated, nk, nv, hd, self.cfg.gdn_v_grouped)
+        return self.ssm_out(gated.to(orig_dtype)), state, snaps
+
     def _power_retention_p2_parallel(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
         v_scaled: torch.Tensor,
         gamma: torch.Tensor,
+        doc_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Exact parallel quadratic Power-Retention (`p = 2`):
-        `Y_i^{(h)} = sum_{j <= i} gamma_h^{i - j} (q_{i, kh}^T k_{j, kh})^2 v_{j, h}`.
+        `Y_i^{(h)} = sum_{j <= i, doc(j)=doc(i)} gamma_h^{i - j} (q_{i, kh}^T k_{j, kh})^2 v_{j, h}`.
         Mathematically identical (`< 1e-6`) to chunked `W = 32` `SPOW_2` execution (Theorem 2.1).
         """
         _, t_len, nk, _ = q.shape
@@ -606,15 +838,18 @@ class GdnOrPowerRetentionMixer(nn.Module):
         kh_idx = torch.arange(nv, device=q.device) % nk
         qk2_v = qk2[:, kh_idx, :, :]  # [B, NV, T, T]
 
-        # Exact causal exponential decay mask gamma_h^{i - j} for j <= i
+        # Exact causal exponential decay mask gamma_h^{i - j} for j <= i (masked across doc boundaries!)
         pos = torch.arange(t_len, device=q.device, dtype=torch.float32)
         diff = pos[:, None] - pos[None, :]  # [T, T]
-        causal = (diff >= 0.0)
+        causal = diff >= 0.0
+        if doc_ids is not None:
+            same_doc = doc_ids[:, :, None] == doc_ids[:, None, :]  # [B, T, T]
+            mask = causal.view(1, 1, t_len, t_len) & same_doc.unsqueeze(1)
+        else:
+            mask = causal.view(1, 1, t_len, t_len)
         diff_clamped = diff.clamp(min=0.0)
         log_g = torch.log(gamma.clamp(min=1e-6)).view(1, nv, 1, 1)
-        decay = torch.exp(log_g * diff_clamped.view(1, 1, t_len, t_len)) * causal.to(torch.float32).view(
-            1, 1, t_len, t_len
-        )
+        decay = torch.exp(log_g * diff_clamped.view(1, 1, t_len, t_len)) * mask.to(torch.float32)
         weights = qk2_v * decay  # [B, NV, T, T]
         out = torch.einsum("bnts,bsnh->btnh", weights, v_scaled)
         return out
@@ -623,8 +858,22 @@ class GdnOrPowerRetentionMixer(nn.Module):
         self,
         xn1: torch.Tensor,
         state: Optional[ChunkedPowerRetentionState] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        save_step_snapshots: bool = False,
     ) -> Tuple[torch.Tensor, ChunkedPowerRetentionState]:
         """Theorem 2.1 stateful execution with read-only chunk-boundary `S_{nW}` (`W = chunk_size`) + intra-chunk quadratic."""
+        out, st, _ = self._forward_chunked_stateful_impl(
+            xn1, state=state, doc_ids=doc_ids, save_step_snapshots=save_step_snapshots
+        )
+        return out, st
+
+    def _forward_chunked_stateful_impl(
+        self,
+        xn1: torch.Tensor,
+        state: Optional[ChunkedPowerRetentionState] = None,
+        doc_ids: Optional[torch.Tensor] = None,
+        save_step_snapshots: bool = False,
+    ) -> Tuple[torch.Tensor, ChunkedPowerRetentionState, Optional[Dict[str, Any]]]:
         if self.mode != GdnMixerMode.CHUNKED_POWER_RETENTION_P2:
             raise RuntimeError("forward_chunked_stateful requires CHUNKED_POWER_RETENTION_P2 mode")
         orig_dtype = xn1.dtype
@@ -639,6 +888,20 @@ class GdnOrPowerRetentionMixer(nn.Module):
         if state is None:
             state = ChunkedPowerRetentionState.zeros(b_sz, nk, nv, hd, w_chunk, xn1.device)
 
+        # Lightweight rollback record: copies `s_boundary` ONLY if a chunk flush occurs during this verify batch!
+        rollback_info: Optional[Dict[str, Any]] = None
+        if save_step_snapshots:
+            will_flush = (len(state.k_buf) + t_len) >= w_chunk
+            rollback_info = {
+                "kind": "power_retention",
+                "had_flush": will_flush,
+                "orig_k_len": len(state.k_buf),
+                "orig_tokens_seen": state.tokens_seen,
+                "orig_flushes": state.flushes,
+                "pre_flush_state": state.clone() if will_flush else None,
+                "step_states": [] if will_flush else None,
+            }
+
         qkv = self.qkv_proj(xn1).float()
         z = self.gate_proj(xn1).float()
         inv_sqrt_hd = 1.0 / math.sqrt(float(hd))
@@ -652,6 +915,12 @@ class GdnOrPowerRetentionMixer(nn.Module):
         outs: List[torch.Tensor] = []
 
         for r in range(t_len):
+            if doc_ids is not None and r > 0:
+                keep_b = (doc_ids[:, r] == doc_ids[:, r - 1]).to(torch.float32)
+                if not bool(keep_b.all().item()):
+                    state.s_boundary = state.s_boundary * keep_b.view(b_sz, 1, 1, 1)
+                    state.v_buf = [vb * keep_b.view(b_sz, 1, 1) for vb in state.v_buf]
+
             m = len(state.k_buf)  # intra-chunk offset 0 <= m < W
             q_step = q_all[:, r, :, :]  # [B, NK, HD]
             k_step = k_all[:, r, :, :]  # [B, NK, HD]
@@ -689,14 +958,21 @@ class GdnOrPowerRetentionMixer(nn.Module):
                 state.v_buf.clear()
                 state.flushes += 1
 
+            if rollback_info is not None and rollback_info["step_states"] is not None:
+                rollback_info["step_states"].append(state.clone())
+
         core = torch.stack(outs, dim=1)  # [B, T, NV, HD]
         gated = (core * self.ssm_norm.float().view(1, 1, 1, hd)).reshape(b_sz, t_len, vdim) * z
         gated = reorder_gdn_v_torch(gated, nk, nv, hd, self.cfg.gdn_v_grouped)
-        return self.ssm_out(gated.to(orig_dtype)), state
+        return self.ssm_out(gated.to(orig_dtype)), state, rollback_info
 
-    def forward(self, xn1: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        xn1: torch.Tensor,
+        doc_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         if self.mode == GdnMixerMode.GDN:
-            return self._forward_stock_gdn(xn1)
+            return self._forward_stock_gdn(xn1, doc_ids=doc_ids)
 
         orig_dtype = xn1.dtype
         b_sz, t_len, _ = xn1.shape
@@ -714,7 +990,7 @@ class GdnOrPowerRetentionMixer(nn.Module):
         gamma = torch.exp(self.ssm_a.float().clamp(min=-4.0, max=-1e-4))
         v_scaled = qkv[..., 2 * kdim :].reshape(b_sz, t_len, nv, hd) * self.ssm_dt_bias.float().view(1, 1, nv, 1)
 
-        core = self._power_retention_p2_parallel(q, k, v_scaled, gamma)
+        core = self._power_retention_p2_parallel(q, k, v_scaled, gamma, doc_ids=doc_ids)
         gated = (core * self.ssm_norm.float().view(1, 1, 1, hd)).reshape(b_sz, t_len, vdim) * z
         gated = reorder_gdn_v_torch(gated, nk, nv, hd, self.cfg.gdn_v_grouped)
         return self.ssm_out(gated.to(orig_dtype))
@@ -822,6 +1098,7 @@ class FullAttnOrBpMaxMixer(nn.Module):
         xn1: torch.Tensor,
         kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         pos0: int = 0,
+        doc_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         orig_dtype = xn1.dtype
         b_sz, t_len, _ = xn1.shape
@@ -857,8 +1134,9 @@ class FullAttnOrBpMaxMixer(nn.Module):
             q = q_raw * self.attn_q_norm.float().view(1, 1, 1, ahd)
             k = k_raw * self.attn_k_norm.float().view(1, 1, 1, ahd)
 
-        q = apply_partial_rope_torch(q, self.cfg.rotary_dim, self.cfg.rope_theta, pos0=pos0)
-        k = apply_partial_rope_torch(k, self.cfg.rotary_dim, self.cfg.rope_theta, pos0=pos0)
+        rope_positions = compute_positions_from_doc_ids(doc_ids) if (doc_ids is not None and kv_cache is None) else None
+        q = apply_partial_rope_torch(q, self.cfg.rotary_dim, self.cfg.rope_theta, pos0=pos0, positions=rope_positions)
+        k = apply_partial_rope_torch(k, self.cfg.rotary_dim, self.cfg.rope_theta, pos0=pos0, positions=rope_positions)
 
         if kv_cache is not None:
             k_full = torch.cat([kv_cache[0], k], dim=1)
@@ -879,16 +1157,21 @@ class FullAttnOrBpMaxMixer(nn.Module):
         q_pos = torch.arange(pos0, pos0 + t_len, device=xn1.device)[:, None]
         k_pos = torch.arange(0, s_len, device=xn1.device)[None, :]
         causal = q_pos >= k_pos  # [T, S]
+        if doc_ids is not None and kv_cache is None:
+            same_doc = doc_ids[:, :, None] == doc_ids[:, None, :]  # [B, T, T]
+            attn_mask = causal.view(1, 1, t_len, s_len) & same_doc.unsqueeze(1)
+        else:
+            attn_mask = causal.view(1, 1, t_len, s_len)
 
         if self.mode == AttnMixerMode.SOFTMAX_GQA:
-            masked_scores = scores.masked_fill(~causal.view(1, 1, t_len, s_len), float("-inf"))
+            masked_scores = scores.masked_fill(~attn_mask, float("-inf"))
             weights = torch.softmax(masked_scores, dim=-1)
             acc = torch.einsum("bhts,bshd->bthd", weights, v_exp)
             gated = acc * torch.sigmoid(gate)
         else:
             # Division-free BPMax (p = 4): ((s_ij + c)^2)^2 * (1 / R_d) + degree-1 affine gate (0.5 + 0.25 * gate)
             shifted_sq = (scores + self.bpmax_shift_c).pow(2)
-            num = (shifted_sq * shifted_sq) * causal.to(torch.float32).view(1, 1, t_len, s_len)
+            num = (shifted_sq * shifted_sq) * attn_mask.to(torch.float32)
             if self.update_bpmax_rd_running and self.training:
                 with torch.no_grad():
                     batch_max = num.sum(dim=-1).amax(dim=(0, 2))
@@ -929,15 +1212,43 @@ class BonsaiFfn(nn.Module):
         with torch.no_grad():
             self.swish_beta.fill_(float(max(0.0, min(1.0, beta))))
 
-    def fold_swish_beta_to_bilinear(self) -> None:
-        """At `swish_beta == 0`, `x * sigmoid(0 * x) == 0.5 * x`: fold `0.5` losslessly into `ffn_gate`'s FP16 scales."""
+    def fold_swish_beta_to_bilinear(
+        self,
+        post_attention_norm: Optional[TaperNorm] = None,
+    ) -> str:
+        """At `swish_beta == 0`, `x * sigmoid(0 * x) == 0.5 * x`: fold `0.5` ONCE without pushing any
+        `PTQ1_0` ternary group scale into IEEE-754 FP16 subnormals (`< 2^-14 ~= 6.1e-5`).
+
+        Checks `(ffn_gate, ffn_up, ffn_down)` in order for exact subnormal-free `0.5` absorption; if all
+        three ternary projections already sit near the FP16 normal floor, absorbs `sqrt(0.5)` into the
+        upstream FP32 `post_attention_norm` scale vector (`(sqrt(0.5)*gate)*(sqrt(0.5)*up) == 0.5*gate*up`).
+        """
         if self.ffn_mode == FfnMode.BILINEAR_GLU:
-            return
+            return "already_folded"
         beta = float(self.swish_beta.item())
         if beta > 1e-7:
             raise ValueError(f"Cannot fold Swish_beta to BilinearGLU while beta={beta} > 0")
-        self.ffn_gate.scale_weights_exact_pow2(0.5)
+        target: str
+        if self.ffn_gate.can_scale_exact_pow2_without_subnormal(0.5):
+            self.ffn_gate.scale_weights_exact_pow2(0.5)
+            target = "ffn_gate"
+        elif self.ffn_up.can_scale_exact_pow2_without_subnormal(0.5):
+            self.ffn_up.scale_weights_exact_pow2(0.5)
+            target = "ffn_up"
+        elif self.ffn_down.can_scale_exact_pow2_without_subnormal(0.5):
+            self.ffn_down.scale_weights_exact_pow2(0.5)
+            target = "ffn_down"
+        elif post_attention_norm is not None and post_attention_norm.mode != NormMode.IDENTITY:
+            inv_sqrt2 = math.sqrt(0.5)
+            with torch.no_grad():
+                post_attention_norm.gamma.mul_(inv_sqrt2)
+                post_attention_norm.gamma_tilde.mul_(inv_sqrt2)
+            target = "post_attention_norm"
+        else:
+            self.ffn_gate.scale_weights_exact_pow2(0.5)
+            target = "ffn_gate_fallback"
         self.ffn_mode = FfnMode.BILINEAR_GLU
+        return target
 
     def forward(self, xn2: torch.Tensor) -> torch.Tensor:
         orig_dtype = xn2.dtype
@@ -1012,26 +1323,67 @@ class BonsaiDecoderLayer(nn.Module):
                     dense_consumers=dense_c,
                     absorb_dyadic_into_ptq1=absorb_dyadic_into_ptq1,
                 )
+        # Fold Swish_beta=0 -> BilinearGLU (single 0.5 absorption) BEFORE folding `post_attention_norm`
+        # so `post_attention_norm.fold_to_identity_scale` inspects the post-0.5 FP16 group scales and
+        # NEVER applies a second 0.5 shift that pushes FFN scales into FP16 subnormals (< 2^-14)!
+        if float(self.ffn.swish_beta.item()) <= 1e-7:
+            self.ffn.fold_swish_beta_to_bilinear(post_attention_norm=self.post_attention_norm)
         if not self.post_attention_norm.is_anchor and self.post_attention_norm.mode == NormMode.RMS_NORM:
             self.post_attention_norm.fold_to_identity_scale(
                 [self.ffn.ffn_gate, self.ffn.ffn_up],
                 absorb_dyadic_into_ptq1=absorb_dyadic_into_ptq1,
             )
-        if float(self.ffn.swish_beta.item()) <= 1e-7:
-            self.ffn.fold_swish_beta_to_bilinear()
 
-    def forward(self, x: torch.Tensor, pos0: int = 0) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        pos0: int = 0,
+        doc_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         xn1 = self.attn_norm(x)
         if self.is_full_attn and self.attn_mixer is not None:
-            attn_out, _ = self.attn_mixer(xn1, kv_cache=None, pos0=pos0)
+            attn_out, _ = self.attn_mixer(xn1, kv_cache=None, pos0=pos0, doc_ids=doc_ids)
         elif self.gdn_mixer is not None:
-            attn_out = self.gdn_mixer(xn1)
+            attn_out = self.gdn_mixer(xn1, doc_ids=doc_ids)
         else:
             raise RuntimeError("Invalid decoder layer mixer configuration")
         h1 = x + attn_out
         xn2 = self.post_attention_norm(h1)
         dn = self.ffn(xn2)
         return h1 + dn
+
+    def forward_stateful(
+        self,
+        x: torch.Tensor,
+        layer_state: Any,
+        pos0: int = 0,
+        save_step_snapshots: bool = False,
+    ) -> Tuple[torch.Tensor, Any, Optional[Any]]:
+        """Incremental stateful block execution maintaining KV / GDN / ChunkedPowerRetention caches."""
+        xn1 = self.attn_norm(x)
+        snap: Optional[Any] = None
+        if self.is_full_attn and self.attn_mixer is not None:
+            if save_step_snapshots:
+                prev_len = layer_state[0].shape[1] if layer_state is not None else 0
+                snap = {"kind": "attn", "orig_len": prev_len}
+            attn_out, new_state = self.attn_mixer(xn1, kv_cache=layer_state, pos0=pos0)
+        elif self.gdn_mixer is not None:
+            if self.gdn_mixer.mode == GdnMixerMode.CHUNKED_POWER_RETENTION_P2:
+                attn_out, new_state, snap = self.gdn_mixer._forward_chunked_stateful_impl(
+                    xn1, state=layer_state, save_step_snapshots=save_step_snapshots
+                )
+            else:
+                attn_out, new_state, gdn_snaps = self.gdn_mixer.forward_stock_gdn_stateful(
+                    xn1, state=layer_state, save_step_snapshots=save_step_snapshots
+                )
+                if save_step_snapshots:
+                    snap = {"kind": "stock_gdn", "step_states": gdn_snaps}
+        else:
+            raise RuntimeError("Invalid decoder layer mixer configuration")
+        h1 = x + attn_out
+        xn2 = self.post_attention_norm(h1)
+        dn = self.ffn(xn2)
+        return h1 + dn, new_state, snap
 
 
 # ---------------------------------------------------------------------------
@@ -1070,6 +1422,21 @@ class BonsaiMtpHead(nn.Module):
                     torch.tensor(mtp_cfg.bpmax_rd, dtype=torch.float32)
                 )
         self.shared_head_norm = TaperNorm(d, eps=cfg.rms_norm_eps, is_anchor=True, mode=NormMode.RMS_NORM)
+        self.prepare_ddp_trainable_params(trainable=True)
+
+    def prepare_ddp_trainable_params(self, trainable: bool = True) -> List[nn.Parameter]:
+        """Configure exact active `requires_grad` flags for MTP head (freezes unused `gamma_tilde` on all 5 anchor TaperNorms)."""
+        for p in self.parameters():
+            p.requires_grad_(trainable)
+        for nm in (
+            self.enorm,
+            self.hnorm,
+            self.block.attn_norm,
+            self.block.post_attention_norm,
+            self.shared_head_norm,
+        ):
+            nm.sync_ddp_requires_grad(trainable=trainable)
+        return [p for p in self.parameters() if p.requires_grad]
 
     def forward(
         self,
@@ -1077,16 +1444,39 @@ class BonsaiMtpHead(nn.Module):
         hidden_prev: torch.Tensor,
         lm_head_fn,
         pos0: int = 0,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Given `embed_next` (`e_{t+1}`, `[B, T', D]`) and `hidden_prev` (`h_t`, `[B, T', D]`), predict `logits_{t+2}`."""
+        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        return_kv: bool = False,
+        doc_ids: Optional[torch.Tensor] = None,
+    ):
+        """Given `embed_next` (`e_{t+1}`, `[B, T', D]`) and `hidden_prev` (`h_t`, `[B, T', D]`), predict `logits_{t+2}`.
+
+        When `kv_cache is not None` or `return_kv=True`, maintains stateful `mtp_kv` at exact `pos0` and returns
+        `(mtp_hidden, logits, new_kv)` matching Rust `AlgebraicBonsaiModel::forward_mtp`.
+        """
         en = self.enorm(embed_next)
         hn = self.hnorm(hidden_prev)
         eh_in = torch.cat([en, hn], dim=-1)
         fused = self.eh_proj(eh_in)
-        mtp_hidden = self.block(fused, pos0=pos0)
+        if kv_cache is not None or return_kv:
+            mtp_hidden, new_kv, _ = self.block.forward_stateful(fused, kv_cache, pos0=pos0)
+            normed = self.shared_head_norm(mtp_hidden)
+            logits = lm_head_fn(normed)
+            return mtp_hidden, logits, new_kv
+        mtp_hidden = self.block(fused, pos0=pos0, doc_ids=doc_ids)
         normed = self.shared_head_norm(mtp_hidden)
         logits = lm_head_fn(normed)
         return mtp_hidden, logits
+
+    def forward_stateful(
+        self,
+        embed_next: torch.Tensor,
+        hidden_prev: torch.Tensor,
+        lm_head_fn,
+        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        pos0: int = 0,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Explicit stateful MTP forward matching Rust `AlgebraicBonsaiModel::forward_mtp(&mut mtp_kv, ...)`."""
+        return self.forward(embed_next, hidden_prev, lm_head_fn, pos0=pos0, kv_cache=kv_cache, return_kv=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1181,6 +1571,7 @@ class BonsaiAlgebraicModel(nn.Module):
             torch.ones(len(self.anchor_layers), dtype=torch.float32),
         )
         self.radial_targets_calibrated: bool = False
+        self.raw_tokenizer_kvs: List[Tuple[str, bytes]] = []
 
         self.set_qat_enabled(qat_enabled)
 
@@ -1190,22 +1581,59 @@ class BonsaiAlgebraicModel(nn.Module):
             if isinstance(mod, HadamardTernaryLinear):
                 mod.qat_enabled = enabled
 
+    def prepare_ddp_trainable_params(self, stage: str) -> List[nn.Parameter]:
+        """Set exact `requires_grad` flags before wrapping in `DDP(..., find_unused_parameters=False)` so zero
+        parameters with `requires_grad=True` ever complete `.backward()` with `grad=None` across Stages 1, 2, and 3!
+        """
+        if stage == "mtp-head":
+            for p in self.parameters():
+                p.requires_grad_(False)
+            if self.mtp is None:
+                raise RuntimeError("Stage 3 requires an attached MTP head")
+            return self.mtp.prepare_ddp_trainable_params(trainable=True)
+
+        # Stages 1 (`tapernorm-bilinear`) and 2 (`algebraic3`) train the trunk + embeddings + output_norm
+        for p in self.parameters():
+            p.requires_grad_(True)
+        # Freeze MTP head (if already attached on checkpoint) during trunk stages
+        if self.mtp is not None:
+            self.mtp.prepare_ddp_trainable_params(trainable=False)
+        # Anchor `output_norm` never uses `gamma_tilde`
+        self.output_norm.sync_ddp_requires_grad(trainable=True)
+
+        for layer in self.layers:
+            assert isinstance(layer, BonsaiDecoderLayer)
+            layer.attn_norm.sync_ddp_requires_grad(trainable=True)
+            layer.post_attention_norm.sync_ddp_requires_grad(trainable=True)
+            if layer.gdn_mixer is not None and layer.gdn_mixer.mode == GdnMixerMode.CHUNKED_POWER_RETENTION_P2:
+                # Replaced stock-GDN parameters are unused in `CHUNKED_POWER_RETENTION_P2`
+                layer.gdn_mixer.ssm_conv1d.requires_grad_(False)
+                layer.gdn_mixer.ssm_alpha.requires_grad_(False)
+                layer.gdn_mixer.ssm_beta.requires_grad_(False)
+
+        return [p for p in self.parameters() if p.requires_grad]
+
     def configure_stage1_tapernorm_bilinear(
         self,
         anchor_barriers: Optional[Sequence[int]] = None,
+        anchor_cadence: Optional[int] = None,
     ) -> Tuple[int, int]:
         """Configure Stage 1 (`--stage tapernorm-bilinear`):
-        45 of 48 internal norms on 24L Bonsai-2B taper `g: 1 -> 0` while 3 periodic barriers (`[7, 15, 23]`) stay 0-homogeneous RMSNorm!
+        Tapers internal norms `g: 1 -> 0` while keeping periodic 0-homogeneous RMSNorm barriers
+        (cadence 8 -> `[7, 15, 23]` 3-anchor / 45 of 48 folded, or cadence 4 -> `[3, 7, 11, 15, 19, 23]` 6-anchor / 42 of 48 folded on 24L 2B).
         Returns `(num_tapered_norms, num_kept_internal_barriers)`.
         """
+        cad = anchor_cadence if anchor_cadence is not None else self.cfg.anchor_cadence
         anchors = sorted(
             set(
                 anchor_barriers
                 if anchor_barriers is not None
-                else AlgebraicProfile.default_anchor_barriers(self.cfg.num_layers)
+                else AlgebraicProfile.default_anchor_barriers(self.cfg.num_layers, anchor_cadence=cad)
             )
         )
         self.anchor_layers = anchors
+        self.cfg.anchor_cadence = cad
+        self.cfg.algebraic.anchor_cadence = cad
         self.cfg.algebraic.stage = "tapernorm-bilinear"
         self.cfg.algebraic.norm_policy = NormPolicyKind.PERIODIC_ANCHORS
         self.cfg.algebraic.anchor_barriers = list(anchors)
@@ -1220,14 +1648,17 @@ class BonsaiAlgebraicModel(nn.Module):
             assert isinstance(layer, BonsaiDecoderLayer)
             layer.attn_norm.is_anchor = False
             layer.attn_norm.set_gate(1.0)
+            layer.attn_norm.sync_ddp_requires_grad(trainable=True)
             tapered += 1
             if l in anchor_set:
                 layer.post_attention_norm.is_anchor = True
                 layer.post_attention_norm.set_gate(1.0)
+                layer.post_attention_norm.sync_ddp_requires_grad(trainable=True)
                 kept += 1
             else:
                 layer.post_attention_norm.is_anchor = False
                 layer.post_attention_norm.set_gate(1.0)
+                layer.post_attention_norm.sync_ddp_requires_grad(trainable=True)
                 tapered += 1
         return tapered, kept
 
@@ -1245,7 +1676,9 @@ class BonsaiAlgebraicModel(nn.Module):
 
         with torch.no_grad():
             for batch in calib_token_batches:
-                out = self.forward(batch, compute_radial_loss=False)
+                ids = batch.input_ids if hasattr(batch, "input_ids") else batch
+                d_ids = batch.doc_ids if hasattr(batch, "doc_ids") else None
+                out = self.forward(ids, compute_radial_loss=False, doc_ids=d_ids)
                 for idx, al in enumerate(self.anchor_layers):
                     if al in out.anchor_hiddens:
                         h = out.anchor_hiddens[al].float()
@@ -1322,7 +1755,9 @@ class BonsaiAlgebraicModel(nn.Module):
 
         with torch.no_grad():
             for batch in calib_token_batches:
-                _ = self.forward(batch, compute_radial_loss=False)
+                ids = batch.input_ids if hasattr(batch, "input_ids") else batch
+                d_ids = batch.doc_ids if hasattr(batch, "doc_ids") else None
+                _ = self.forward(ids, compute_radial_loss=False, doc_ids=d_ids)
 
         gammas: List[float] = []
         all_rd: List[float] = []
@@ -1355,7 +1790,24 @@ class BonsaiAlgebraicModel(nn.Module):
             "mean_bpmax_rd": float(np.mean(all_rd)) if all_rd else 0.0,
         }
 
+    def all_reduce_bpmax_rd_max(self) -> None:
+        """Synchronize running-max `bpmax_rd` buffers across DDP ranks via `ReduceOp.MAX`."""
+        if not (dist.is_available() and dist.is_initialized()):
+            return
+        with torch.no_grad():
+            for layer in self.layers:
+                assert isinstance(layer, BonsaiDecoderLayer)
+                if layer.attn_mixer is not None and layer.attn_mixer.mode == AttnMixerMode.BPMAX_P4:
+                    dist.all_reduce(layer.attn_mixer.bpmax_rd, op=dist.ReduceOp.MAX)
+            if (
+                self.mtp is not None
+                and self.mtp.block.attn_mixer is not None
+                and self.mtp.block.attn_mixer.mode == AttnMixerMode.BPMAX_P4
+            ):
+                dist.all_reduce(self.mtp.block.attn_mixer.bpmax_rd, op=dist.ReduceOp.MAX)
+
     def sync_bpmax_rd_to_config(self) -> None:
+        self.all_reduce_bpmax_rd_max()
         all_rd: List[float] = []
         for layer in self.layers:
             assert isinstance(layer, BonsaiDecoderLayer)
@@ -1364,6 +1816,7 @@ class BonsaiAlgebraicModel(nn.Module):
                 all_rd.extend(float(x) for x in layer.attn_mixer.bpmax_rd.detach().cpu().tolist())
         self.cfg.algebraic.bpmax_rd = all_rd
         if self.mtp is not None and self.cfg.mtp is not None and self.mtp.block.attn_mixer is not None:
+            self.mtp.block.attn_mixer.update_bpmax_rd_running = False
             self.cfg.mtp.attn_mode = self.mtp.block.attn_mixer.mode
             self.cfg.mtp.ffn_mode = self.mtp.block.ffn.ffn_mode
             if self.mtp.block.attn_mixer.mode == AttnMixerMode.BPMAX_P4:
@@ -1438,21 +1891,135 @@ class BonsaiAlgebraicModel(nn.Module):
             return self.lm_head(normed_hidden)
         return self.token_embd(normed_hidden)
 
+    def new_state(self, batch_size: int = 1, device: Optional[torch.device] = None) -> BonsaiModelState:
+        """Allocate fresh incremental trunk + MTP KV caches matching Rust `AlgebraicBonsaiModel::new_state`."""
+        dev = device if device is not None else self.output_norm.gamma.device
+        layer_states: List[Any] = []
+        for layer in self.layers:
+            assert isinstance(layer, BonsaiDecoderLayer)
+            if layer.is_full_attn:
+                layer_states.append(None)
+            elif layer.gdn_mixer is not None and layer.gdn_mixer.mode == GdnMixerMode.CHUNKED_POWER_RETENTION_P2:
+                layer_states.append(
+                    ChunkedPowerRetentionState.zeros(
+                        batch_size,
+                        self.cfg.linear_num_key_heads,
+                        self.cfg.linear_num_value_heads,
+                        self.cfg.linear_head_dim,
+                        layer.gdn_mixer.chunk_size,
+                        dev,
+                    )
+                )
+            else:
+                layer_states.append(
+                    StockGdnStateTorch.zeros(
+                        batch_size,
+                        self.cfg.linear_num_value_heads,
+                        self.cfg.linear_head_dim,
+                        dev,
+                    )
+                )
+        return BonsaiModelState(pos=0, layer_states=layer_states, mtp_kv=None)
+
+    def forward_stateful(
+        self,
+        token_ids: torch.Tensor,
+        state: BonsaiModelState,
+        save_step_snapshots: bool = False,
+    ) -> Tuple[ForwardOutput, Optional[List[Any]]]:
+        """Incremental stateful forward updating `state` in-place (mirrors Rust `forward_tokens`)."""
+        pos0 = state.pos
+        t_len = token_ids.shape[1]
+        x = self.embed_tokens(token_ids)
+        anchor_set = set(self.anchor_layers)
+        anchor_hiddens: Dict[int, torch.Tensor] = {}
+        snaps: Optional[List[Any]] = [] if save_step_snapshots else None
+
+        for l, layer in enumerate(self.layers):
+            assert isinstance(layer, BonsaiDecoderLayer)
+            x, new_st, snap = layer.forward_stateful(
+                x, state.layer_states[l], pos0=pos0, save_step_snapshots=save_step_snapshots
+            )
+            state.layer_states[l] = new_st
+            if snaps is not None:
+                snaps.append(snap)
+            if l in anchor_set:
+                anchor_hiddens[l] = x
+
+        state.pos += t_len
+        normed = self.output_norm(x)
+        logits = self.project_lm_head(normed)
+        out = ForwardOutput(
+            logits=logits,
+            hidden=x,
+            anchor_hiddens=anchor_hiddens,
+            radial_loss=torch.zeros((), dtype=torch.float32, device=x.device),
+        )
+        return out, snaps
+
+    @staticmethod
+    def rollback_state_from_snapshots(
+        state: BonsaiModelState,
+        snaps: List[Any],
+        pos_before: int,
+        keep_count: int,
+    ) -> None:
+        """Roll back `state` after an `M`-token speculative verify pass to exactly `keep_count` (`1 <= keep_count <= M`) accepted tokens."""
+        assert keep_count >= 1
+        state.pos = pos_before + keep_count
+        for l, snap in enumerate(snaps):
+            kind = snap["kind"]
+            if kind == "attn":
+                k_c, v_c = state.layer_states[l]
+                keep_len = snap["orig_len"] + keep_count
+                state.layer_states[l] = (k_c[:, :keep_len].contiguous(), v_c[:, :keep_len].contiguous())
+            elif kind == "power_retention":
+                if snap["had_flush"]:
+                    state.layer_states[l] = snap["step_states"][keep_count - 1].clone()
+                else:
+                    pr: ChunkedPowerRetentionState = state.layer_states[l]
+                    target_buf = snap["orig_k_len"] + keep_count
+                    del pr.k_buf[target_buf:]
+                    del pr.v_buf[target_buf:]
+                    pr.tokens_seen = snap["orig_tokens_seen"] + keep_count
+                    pr.flushes = snap["orig_flushes"]
+            elif kind == "stock_gdn":
+                state.layer_states[l] = snap["step_states"][keep_count - 1].clone()
+            else:
+                raise ValueError(f"Unknown rollback snapshot kind: {kind!r}")
+
+    def forward_mtp_stateful(
+        self,
+        next_token_ids: torch.Tensor,
+        hidden_prev: torch.Tensor,
+        mtp_kv: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        pos0: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Stateful incremental MTP forward matching Rust `AlgebraicBonsaiModel::forward_mtp(&mut mtp_kv, ...)`."""
+        if self.mtp is None:
+            raise RuntimeError("Model has no MTP head attached")
+        embed_next = self.embed_tokens(next_token_ids)
+        return self.mtp.forward_stateful(embed_next, hidden_prev, self.project_lm_head, kv_cache=mtp_kv, pos0=pos0)
+
     def forward(
         self,
         token_ids: torch.Tensor,
         pos0: int = 0,
         compute_radial_loss: bool = True,
+        doc_ids: Optional[torch.Tensor] = None,
+        eos_token_id: Optional[int] = None,
     ) -> ForwardOutput:
+        if doc_ids is None and eos_token_id is not None:
+            doc_ids = compute_doc_ids_from_eos(token_ids, eos_token_id)
         x = self.embed_tokens(token_ids)
         anchor_set = set(self.anchor_layers)
         anchor_hiddens: Dict[int, torch.Tensor] = {}
 
         for l, layer in enumerate(self.layers):
             if self.gradient_checkpointing and self.training:
-                x = grad_checkpoint(layer, x, pos0, use_reentrant=False)
+                x = grad_checkpoint(layer, x, pos0, doc_ids, use_reentrant=False)
             else:
-                x = layer(x, pos0=pos0)
+                x = layer(x, pos0=pos0, doc_ids=doc_ids)
             if l in anchor_set:
                 anchor_hiddens[l] = x
 
@@ -1481,18 +2048,20 @@ class BonsaiAlgebraicModel(nn.Module):
         self,
         token_ids: torch.Tensor,
         trunk_hidden: Optional[torch.Tensor] = None,
+        doc_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Evaluate `blk.{L}` MTP head predicting `token_{t+2}` from `trunk_hidden[:, :-1]` and `embed(token_ids[:, 1:])`."""
         if self.mtp is None:
             raise RuntimeError("Model has no MTP head attached")
         if trunk_hidden is None:
             with torch.no_grad():
-                trunk_hidden = self.forward(token_ids, compute_radial_loss=False).hidden
+                trunk_hidden = self.forward(token_ids, compute_radial_loss=False, doc_ids=doc_ids).hidden
         if token_ids.shape[1] < 2:
             raise ValueError("MTP forward requires sequence length >= 2")
         embed_next = self.embed_tokens(token_ids[:, 1:])
         hidden_prev = trunk_hidden[:, :-1, :]
-        return self.mtp(embed_next, hidden_prev, self.project_lm_head, pos0=0)
+        mtp_doc_ids = doc_ids[:, :-1] if doc_ids is not None else None
+        return self.mtp(embed_next, hidden_prev, self.project_lm_head, pos0=0, doc_ids=mtp_doc_ids)
 
     @classmethod
     def from_checkpoint(cls, ckpt: BonsaiCheckpointData, qat_enabled: bool = True) -> "BonsaiAlgebraicModel":
@@ -1576,6 +2145,7 @@ class BonsaiAlgebraicModel(nn.Module):
                 mb.ffn.ffn_up.load_ptq1(ckpt.ptq1_tensors[f"blk.{b}.ffn_up.weight"])
                 mb.ffn.ffn_down.load_ptq1(ckpt.ptq1_tensors[f"blk.{b}.ffn_down.weight"])
 
+        model.raw_tokenizer_kvs = list(ckpt.raw_tokenizer_kvs)
         return model
 
     def to_checkpoint(self) -> BonsaiCheckpointData:
@@ -1681,4 +2251,5 @@ class BonsaiAlgebraicModel(nn.Module):
             ptq1_tensors=ptq1_tensors,
             float_tensors=float_tensors,
             token_embd_ptq1=token_embd_ptq1,
+            raw_tokenizer_kvs=list(self.raw_tokenizer_kvs),
         )

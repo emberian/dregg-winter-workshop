@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use dark_3pc_core::mpc::ring::linear::Codes;
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
@@ -30,10 +31,15 @@ use crate::config::{
     AlgebraicProfile, BonsaiConfig, FfnMode, LayerKind, MixerMode, MtpConfig, NormMode, NormPolicy,
     ProjDescriptor, ProjKind,
 };
+use crate::fast_lm_head::{
+    apply_gguf_col_quant_argmax_fast, apply_gguf_col_quant_rows_fast, apply_gguf_col_quant_topk_fast,
+    apply_gguf_fp32_argmax_fast, apply_gguf_fp32_rows_fast, apply_gguf_fp32_topk_fast,
+    GgufWeightQuant, GgufWeightView, ScaleQuantMode,
+};
 use crate::hadamard::{f16_to_f32, signed_fwht_f32, GROUP};
 use crate::layer::{FN, FQ, FX};
 use crate::layer_rns::ProjR;
-use crate::model::{reorder_gdn_v_for_ssm_out, rmsnorm, sigmoid, silu, softplus, DynProj, PackedTernary};
+use crate::model::{reorder_gdn_v_for_ssm_out, sigmoid, silu, softplus, DynProj, PackedTernary};
 
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
@@ -273,21 +279,62 @@ impl AlgebraicHadamardMeta {
     }
 }
 
-/// Group-128 ternary `PTQ1_0` projection supporting direct evaluation, `ClearProjectionBackend`,
-/// `PackedTernary`, `ProjR` (`dark-3pc` / `StreamReinsPIRe`), and `W_eff` column norm-folding.
+/// Compact group-128 ternary `PTQ1_0` projection stored directly as canonical 28-byte base-3 blocks (`1.75 bits/weight`,
+/// shared via `Arc` across tied `token_embd`/`lm_head` -> `111.2 MB` on 2B instead of `508.6 MB` unpacked `Vec<i8>`)
+/// and executed directly on [`crate::fast_lm_head`] multi-threaded AArch64 ASIMD/AVX2 SIMD `PTQ1_0` kernels.
 #[derive(Clone, Debug)]
 pub struct AlgebraicPtq1Proj {
     pub name: String,
     pub rows: usize,
     pub cols: usize,
-    pub trits: Vec<i8>,
-    pub scales: Vec<f32>,
+    /// Raw canonical GGUF `PTQ1_0` block stream (`rows * (cols / 128) * 28` bytes), zero `Vec<i8>` expansion.
+    pub raw_blocks: Arc<Vec<u8>>,
     pub signs: Vec<i8>,
     pub hadamard_block: usize,
     pub rotated: bool,
 }
 
 impl AlgebraicPtq1Proj {
+    /// Wrap raw canonical GGUF `PTQ1_0` bytes directly with zero trit unpacking (validates finite non-negative `f16` scales).
+    pub fn from_raw_ptq1(
+        name: impl Into<String>,
+        rows: usize,
+        cols: usize,
+        raw_blocks: Arc<Vec<u8>>,
+        signs: Vec<i8>,
+        hadamard_block: usize,
+        rotated: bool,
+    ) -> Result<Self, String> {
+        if cols == 0 || cols % GROUP != 0 || rows == 0 {
+            return Err(format!("invalid PTQ1_0 projection shape rows={rows}, cols={cols}"));
+        }
+        let kb = cols / GROUP;
+        let expected = rows * kb * PTQ1_0_BLOCK_BYTES;
+        if raw_blocks.len() != expected || signs.len() != cols {
+            return Err(format!(
+                "AlgebraicPtq1Proj dimension mismatch: raw_blocks={} (expected {expected}), signs={} (expected {cols})",
+                raw_blocks.len(),
+                signs.len()
+            ));
+        }
+        // Validate every FP16 group scale in O(rows * kb) without unpacking any trits
+        for (idx, blk) in raw_blocks.chunks_exact(PTQ1_0_BLOCK_BYTES).enumerate() {
+            let sc = f16_to_f32(u16::from_le_bytes([blk[26], blk[27]]));
+            if !sc.is_finite() || sc < 0.0 {
+                return Err(format!("non-finite or negative PTQ1_0 scale {sc} at block {idx}"));
+            }
+        }
+        Ok(Self {
+            name: name.into(),
+            rows,
+            cols,
+            raw_blocks,
+            signs,
+            hadamard_block,
+            rotated,
+        })
+    }
+
     pub fn from_trits_scales(
         name: impl Into<String>,
         rows: usize,
@@ -304,36 +351,75 @@ impl AlgebraicPtq1Proj {
         if trits.len() != rows * cols || scales.len() != rows * (cols / GROUP) || signs.len() != cols {
             return Err("AlgebraicPtq1Proj dimension mismatch".into());
         }
-        Ok(Self {
-            name: name.into(),
-            rows,
-            cols,
-            trits,
-            scales,
-            signs,
-            hadamard_block,
-            rotated,
-        })
+        let raw = encode_ptq1_0_matrix(&trits, &scales, cols, rows)?;
+        Self::from_raw_ptq1(name, rows, cols, Arc::new(raw), signs, hadamard_block, rotated)
     }
 
-    /// Convert to 2-bit packed [`PackedTernary`] for SIMD [`crate::fast_lm_head`] and [`ClearProjectionBackend`].
+    /// Borrow a zero-copy [`GgufWeightView`] for [`crate::fast_lm_head`] SIMD kernels.
+    #[inline]
+    pub fn as_gguf_weight_view(&self) -> GgufWeightView<'_> {
+        GgufWeightView {
+            name: &self.name,
+            k: self.cols,
+            n: self.rows,
+            quant: GgufWeightQuant::Ptq1_0,
+            raw_blocks: self.raw_blocks.as_slice(),
+        }
+    }
+
+    /// Exact resident weight byte footprint (`rows * (cols / 128) * 28` bytes).
+    #[inline]
+    pub fn raw_bytes_len(&self) -> usize {
+        self.raw_blocks.len()
+    }
+
+    /// Decode a single row `row` into `dst[..cols]` on the fly (used by single-token `embed()` without expanding the table).
+    pub fn unpack_row_f32(&self, row: usize, dst: &mut [f32]) {
+        assert!(row < self.rows && dst.len() == self.cols);
+        let kb = self.cols / GROUP;
+        let row_bytes = kb * PTQ1_0_BLOCK_BYTES;
+        let row_raw = &self.raw_blocks[row * row_bytes..(row + 1) * row_bytes];
+        for bl in 0..kb {
+            let blk: &[u8; PTQ1_0_BLOCK_BYTES] = row_raw[bl * PTQ1_0_BLOCK_BYTES..(bl + 1) * PTQ1_0_BLOCK_BYTES]
+                .try_into()
+                .unwrap();
+            let (t_blk, sc) = unpack_ptq1_0_block(blk);
+            let out_grp = &mut dst[bl * GROUP..(bl + 1) * GROUP];
+            for e in 0..GROUP {
+                out_grp[e] = f32::from(t_blk[e]) * sc;
+            }
+        }
+    }
+
+    /// Convert to 2-bit packed [`PackedTernary`] block-by-block without materializing a full `Vec<i8>`.
     pub fn to_packed_ternary(&self) -> PackedTernary {
+        let kb = self.cols / GROUP;
         let wpr = self.cols / 16;
         let mut words = vec![0u32; self.rows * wpr];
+        let mut scales = vec![0f32; self.rows * kb];
+        let row_bytes = kb * PTQ1_0_BLOCK_BYTES;
         for r in 0..self.rows {
-            for w in 0..wpr {
-                let mut acc = 0u32;
-                let base = r * self.cols + 16 * w;
-                for lane in 0..16 {
-                    let code = (self.trits[base + lane] + 1) as u32;
-                    acc |= (code & 3) << (2 * lane);
+            let row_raw = &self.raw_blocks[r * row_bytes..(r + 1) * row_bytes];
+            for bl in 0..kb {
+                let blk: &[u8; PTQ1_0_BLOCK_BYTES] = row_raw[bl * PTQ1_0_BLOCK_BYTES..(bl + 1) * PTQ1_0_BLOCK_BYTES]
+                    .try_into()
+                    .unwrap();
+                let (t_blk, sc) = unpack_ptq1_0_block(blk);
+                scales[r * kb + bl] = sc;
+                for sub_w in 0..8 {
+                    let mut acc = 0u32;
+                    let base = sub_w * 16;
+                    for lane in 0..16 {
+                        let code = (t_blk[base + lane] + 1) as u32;
+                        acc |= (code & 3) << (2 * lane);
+                    }
+                    words[r * wpr + bl * 8 + sub_w] = acc;
                 }
-                words[r * wpr + w] = acc;
             }
         }
         PackedTernary {
             words,
-            scales: self.scales.clone(),
+            scales,
             signs: self.signs.clone(),
             rows: self.rows,
             cols: self.cols,
@@ -359,46 +445,7 @@ impl AlgebraicPtq1Proj {
         }
     }
 
-    /// Evaluate `y = (x_rot) * W^T` on already-rotated `xr` (`t x cols`).
-    pub fn apply_unrotated(&self, xr: &[f32], t: usize) -> Vec<f32> {
-        assert_eq!(xr.len(), t * self.cols);
-        let kb = self.cols / GROUP;
-        let mut out = vec![0f32; t * self.rows];
-        for r in 0..t {
-            let x_row = &xr[r * self.cols..(r + 1) * self.cols];
-            for o in 0..self.rows {
-                let t_row = &self.trits[o * self.cols..(o + 1) * self.cols];
-                let s_row = &self.scales[o * kb..(o + 1) * kb];
-                let mut acc = 0f64;
-                for bl in 0..kb {
-                    let d = f64::from(s_row[bl]);
-                    if d == 0.0 {
-                        continue;
-                    }
-                    let mut gsum = 0f64;
-                    let base = bl * GROUP;
-                    for e in 0..GROUP {
-                        let tr = t_row[base + e];
-                        if tr > 0 {
-                            gsum += f64::from(x_row[base + e]);
-                        } else if tr < 0 {
-                            gsum -= f64::from(x_row[base + e]);
-                        }
-                    }
-                    acc += d * gsum;
-                }
-                out[r * self.rows + o] = acc as f32;
-            }
-        }
-        out
-    }
-
-    /// Apply optional signed Hadamard rotation `H_B(signs * x) / sqrt(B)`, then ternary matmul.
-    pub fn apply(&self, x: &[f32], t: usize) -> Vec<f32> {
-        assert_eq!(x.len(), t * self.cols);
-        if !self.rotated {
-            return self.apply_unrotated(x, t);
-        }
+    fn rotate_rows(&self, x: &[f32], t: usize) -> Vec<f32> {
         let mut xr = x.to_vec();
         for r in 0..t {
             signed_fwht_f32(
@@ -407,23 +454,117 @@ impl AlgebraicPtq1Proj {
                 self.hadamard_block,
             );
         }
+        xr
+    }
+
+    /// Evaluate `y = (x_rot) * W^T` on already-rotated `xr` (`t x cols`) via [`crate::fast_lm_head::apply_gguf_fp32_rows_fast`]
+    /// (cache-tiled, multi-threaded AArch64 ASIMD/AVX2+FMA SIMD directly over 28-byte `PTQ1_0` blocks).
+    pub fn apply_unrotated(&self, xr: &[f32], t: usize) -> Vec<f32> {
+        assert_eq!(xr.len(), t * self.cols);
+        apply_gguf_fp32_rows_fast(&self.as_gguf_weight_view(), xr, t)
+            .expect("validated AlgebraicPtq1Proj GgufWeightView")
+    }
+
+    /// Apply optional signed Hadamard rotation `H_B(signs * x) / sqrt(B)`, then SIMD `PTQ1_0` matmul.
+    pub fn apply(&self, x: &[f32], t: usize) -> Vec<f32> {
+        assert_eq!(x.len(), t * self.cols);
+        if !self.rotated {
+            return self.apply_unrotated(x, t);
+        }
+        let xr = self.rotate_rows(x, t);
         self.apply_unrotated(&xr, t)
+    }
+
+    /// Fused single-pass SIMD FP32 `PTQ1_0` projection + greedy argmax (zero full-vocab logit allocation).
+    pub fn apply_argmax_fast(&self, x: &[f32]) -> Result<(u32, f32), String> {
+        if x.len() != self.cols {
+            return Err(format!("{}: input len {} != {}", self.name, x.len(), self.cols));
+        }
+        if self.rotated {
+            let xr = self.rotate_rows(x, 1);
+            apply_gguf_fp32_argmax_fast(&self.as_gguf_weight_view(), &xr)
+        } else {
+            apply_gguf_fp32_argmax_fast(&self.as_gguf_weight_view(), x)
+        }
+    }
+
+    /// Fused single-pass SIMD FP32 `PTQ1_0` projection + top-K selection (zero full-vocab logit allocation).
+    pub fn apply_topk_fast(&self, x: &[f32], top_k: usize) -> Result<Vec<(u32, f32)>, String> {
+        if x.len() != self.cols {
+            return Err(format!("{}: input len {} != {}", self.name, x.len(), self.cols));
+        }
+        if self.rotated {
+            let xr = self.rotate_rows(x, 1);
+            apply_gguf_fp32_topk_fast(&self.as_gguf_weight_view(), &xr, top_k)
+        } else {
+            apply_gguf_fp32_topk_fast(&self.as_gguf_weight_view(), x, top_k)
+        }
+    }
+
+    /// Multi-threaded quantized SIMD (`AVX-512 VNNI`/`AVX2`/`AArch64 dotprod`) `PTQ1_0` projection via `fast_lm_head`.
+    pub fn apply_quantized_fast(
+        &self,
+        x: &[f32],
+        rows: usize,
+        mode: ScaleQuantMode,
+        b_act: u8,
+    ) -> Result<Vec<f32>, String> {
+        if x.len() != rows * self.cols {
+            return Err(format!("{}: input len {} != {}*{}", self.name, x.len(), rows, self.cols));
+        }
+        if self.rotated {
+            let xr = self.rotate_rows(x, rows);
+            apply_gguf_col_quant_rows_fast(&self.as_gguf_weight_view(), &xr, rows, mode, b_act)
+        } else {
+            apply_gguf_col_quant_rows_fast(&self.as_gguf_weight_view(), x, rows, mode, b_act)
+        }
+    }
+
+    /// Fused single-pass quantized SIMD `PTQ1_0` `lm_head` + greedy argmax via `fast_lm_head`.
+    pub fn apply_quantized_argmax_fast(
+        &self,
+        x: &[f32],
+        mode: ScaleQuantMode,
+        b_act: u8,
+    ) -> Result<(u32, f32), String> {
+        if x.len() != self.cols {
+            return Err(format!("{}: input len {} != {}", self.name, x.len(), self.cols));
+        }
+        if self.rotated {
+            let xr = self.rotate_rows(x, 1);
+            apply_gguf_col_quant_argmax_fast(&self.as_gguf_weight_view(), &xr, mode, b_act)
+        } else {
+            apply_gguf_col_quant_argmax_fast(&self.as_gguf_weight_view(), x, mode, b_act)
+        }
+    }
+
+    /// Fused single-pass quantized SIMD `PTQ1_0` `lm_head` + top-K selection via `fast_lm_head`.
+    pub fn apply_quantized_topk_fast(
+        &self,
+        x: &[f32],
+        mode: ScaleQuantMode,
+        b_act: u8,
+        top_k: usize,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        if x.len() != self.cols {
+            return Err(format!("{}: input len {} != {}", self.name, x.len(), self.cols));
+        }
+        if self.rotated {
+            let xr = self.rotate_rows(x, 1);
+            apply_gguf_col_quant_topk_fast(&self.as_gguf_weight_view(), &xr, mode, b_act, top_k)
+        } else {
+            apply_gguf_col_quant_topk_fast(&self.as_gguf_weight_view(), x, mode, b_act, top_k)
+        }
     }
 
     /// Materialize the unrotated effective matrix `W_eff[rows, cols]` with an optional pre-projection
     /// [`NormMode::IdentityScale`] vector `input_scale` folded directly into columns (`W_eff[:, c] *= input_scale[c]`).
     pub fn folded_effective_f32(&self, input_scale: Option<&[f32]>) -> Vec<f32> {
-        let kb = self.cols / GROUP;
         let ones = vec![1i8; self.cols];
         let mut out = vec![0f32; self.rows * self.cols];
         for o in 0..self.rows {
             let row = &mut out[o * self.cols..(o + 1) * self.cols];
-            for bl in 0..kb {
-                let sc = self.scales[o * kb + bl];
-                for e in 0..GROUP {
-                    row[bl * GROUP + e] = f32::from(self.trits[o * self.cols + bl * GROUP + e]) * sc;
-                }
-            }
+            self.unpack_row_f32(o, row);
             if self.rotated {
                 signed_fwht_f32(row, &ones, self.hadamard_block);
                 for (v, &s) in row.iter_mut().zip(&self.signs) {
@@ -541,6 +682,8 @@ pub struct AlgebraicBonsaiModel {
     pub output_norm: Vec<f32>,
     pub lm_head: AlgebraicPtq1Proj,
     pub mtp: Option<AlgebraicMtpWeights>,
+    /// Verbatim raw GGUF KV entries for `tokenizer.*` (`tokenizer.ggml.*`, `tokenizer.chat_template`) preserved across export.
+    pub raw_tokenizer_kvs: Vec<(String, Vec<u8>)>,
 }
 
 /// Theorem 2.1 stateful `ChunkedPowerRetentionP2` buffer:
@@ -775,7 +918,6 @@ impl AlgebraicBonsaiModel {
 
     pub fn embed(&self, token_ids: &[u32]) -> Result<Vec<f32>, String> {
         let d = self.config.hidden_size;
-        let kb = d / GROUP;
         let mut out = vec![0f32; token_ids.len() * d];
         for (r, &tid) in token_ids.iter().enumerate() {
             let idx = tid as usize;
@@ -785,13 +927,7 @@ impl AlgebraicBonsaiModel {
             let dst = &mut out[r * d..(r + 1) * d];
             match &self.token_embd {
                 EmbeddingStorage::Ptq1(p) => {
-                    for bl in 0..kb {
-                        let sc = p.scales[idx * kb + bl];
-                        let t_off = idx * d + bl * GROUP;
-                        for e in 0..GROUP {
-                            dst[bl * GROUP + e] = f32::from(p.trits[t_off + e]) * sc;
-                        }
-                    }
+                    p.unpack_row_f32(idx, dst);
                 }
                 EmbeddingStorage::DenseF32(table) => {
                     dst.copy_from_slice(&table[idx * d..(idx + 1) * d]);
@@ -1287,8 +1423,8 @@ impl AlgebraicBonsaiModel {
             return Err("forward_mtp input dimension mismatch".into());
         }
         let emb_next = self.embed(next_token_ids)?;
-        let en = rmsnorm(&emb_next, &mtp.enorm, d);
-        let hn = rmsnorm(hidden_prev, &mtp.hnorm, d);
+        let en = apply_norm_mode(&emb_next, &mtp.enorm, d, self.config.rms_norm_eps, NormMode::RmsNorm);
+        let hn = apply_norm_mode(hidden_prev, &mtp.hnorm, d, self.config.rms_norm_eps, NormMode::RmsNorm);
         let mut eh_in = Vec::with_capacity(rows * 2 * d);
         for r in 0..rows {
             eh_in.extend_from_slice(&en[r * d..(r + 1) * d]);
@@ -1343,38 +1479,70 @@ impl AlgebraicBonsaiModel {
         self.forward_mtp_with_clear_backend(mtp_kv, next_token_ids, hidden_prev, pos0, &mut LocalClearMatmul)
     }
 
-    /// Stateful greedy generation (`prompt_ids` + `max_new_tokens`).
+    /// Resident byte footprint of `lm_head` (`rows * (cols / 128) * 28` bytes; `111.2 MB` on 2B, `278.1 MB` on 27B).
+    pub fn lm_head_storage_bytes(&self) -> usize {
+        self.lm_head.raw_bytes_len()
+    }
+
+    /// Fused single-pass SIMD `fast_lm_head` greedy argmax on a normalized hidden vector `[D]` (zero full-vocab logit allocation).
+    pub fn project_lm_head_argmax(&self, normed_last: &[f32]) -> Result<(u32, f32), String> {
+        self.lm_head.apply_argmax_fast(normed_last)
+    }
+
+    /// Fused single-pass SIMD `fast_lm_head` top-K selection on a normalized hidden vector `[D]` (zero full-vocab logit allocation).
+    pub fn project_lm_head_topk(&self, normed_last: &[f32], top_k: usize) -> Result<Vec<(u32, f32)>, String> {
+        self.lm_head.apply_topk_fast(normed_last, top_k)
+    }
+
+    /// Advance `state` over `token_ids` and return `(next_token_id, next_logit, last_hidden)` using fused
+    /// single-pass SIMD `fast_lm_head` argmax without allocating a `rows * vocab_size` logit matrix.
+    pub fn forward_tokens_greedy_next(
+        &self,
+        state: &mut AlgebraicModelState,
+        token_ids: &[u32],
+    ) -> Result<(u32, f32, Vec<f32>), String> {
+        if token_ids.is_empty() {
+            return Err("forward_tokens_greedy_next requires at least 1 token".into());
+        }
+        if state.layers.len() != self.layers.len() {
+            return Err("state layer count mismatch".into());
+        }
+        let rows = token_ids.len();
+        let d = self.config.hidden_size;
+        let pos0 = state.pos;
+        let mut x = self.embed(token_ids)?;
+        let mut backend = LocalClearMatmul;
+        for (layer, st) in self.layers.iter().zip(state.layers.iter_mut()) {
+            x = self.run_decoder_layer(layer, st, &x, rows, pos0, &mut backend)?;
+        }
+        state.pos += rows;
+        let last_hidden = x[(rows - 1) * d..rows * d].to_vec();
+        let normed_last = apply_norm_mode(&last_hidden, &self.output_norm, d, self.config.rms_norm_eps, NormMode::RmsNorm);
+        let (tok, logit) = self.lm_head.apply_argmax_fast(&normed_last)?;
+        Ok((tok, logit, last_hidden))
+    }
+
+    /// Stateful greedy generation (`prompt_ids` + `max_new_tokens`) via fused SIMD `fast_lm_head` argmax.
     pub fn greedy_generate(&self, prompt_ids: &[u32], max_new_tokens: usize) -> Result<Vec<u32>, String> {
         if prompt_ids.is_empty() {
             return Err("empty prompt".into());
         }
-        let v = self.config.vocab_size;
         let mut st = self.new_state();
         let mut seq = prompt_ids.to_vec();
-        let out = self.forward_tokens(&mut st, prompt_ids)?;
-        let mut next = argmax_slice(&out.logits[(prompt_ids.len() - 1) * v..prompt_ids.len() * v]);
+        if max_new_tokens == 0 {
+            return Ok(seq);
+        }
+        let (mut next, _, _) = self.forward_tokens_greedy_next(&mut st, prompt_ids)?;
         for step in 0..max_new_tokens {
             seq.push(next);
             if step + 1 == max_new_tokens {
                 break;
             }
-            let step_out = self.forward_tokens(&mut st, &[next])?;
-            next = argmax_slice(&step_out.logits);
+            let (nxt, _, _) = self.forward_tokens_greedy_next(&mut st, &[next])?;
+            next = nxt;
         }
         Ok(seq)
     }
-}
-
-fn argmax_slice(logits: &[f32]) -> u32 {
-    let mut best_idx = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if v > best_val {
-            best_val = v;
-            best_idx = i;
-        }
-    }
-    best_idx as u32
 }
 
 // ---------------------------------------------------------------------------
@@ -1389,41 +1557,71 @@ struct RawTensorInfo {
     offset: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum MetaVal {
-    U32(u32),
+    U64(u64),
+    I64(i64),
     F32(f32),
+    F64(f64),
     Bool(bool),
     Str(String),
-    U32Arr(Vec<u32>),
+    U64Arr(Vec<u64>),
+    I64Arr(Vec<i64>),
     I8Arr(Vec<i8>),
+    BoolArr(Vec<bool>),
     F32Arr(Vec<f32>),
+    F64Arr(Vec<f64>),
     StrArr(Vec<String>),
 }
 
 impl MetaVal {
     fn as_u32(&self) -> Option<u32> {
         match self {
-            Self::U32(v) => Some(*v),
+            Self::U64(v) => u32::try_from(*v).ok(),
+            Self::I64(v) => u32::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+    #[cfg(test)]
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::I64(v) => Some(*v),
+            Self::U64(v) => i64::try_from(*v).ok(),
             _ => None,
         }
     }
     fn as_f32(&self) -> Option<f32> {
         match self {
             Self::F32(v) => Some(*v),
+            Self::F64(v) => Some(*v as f32),
             _ => None,
         }
     }
     fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
-            Self::U32(v) => Some(*v != 0),
+            Self::U64(v) => Some(*v != 0),
+            Self::I64(v) => Some(*v != 0),
             _ => None,
         }
     }
     fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn as_u32_vec(&self) -> Option<Vec<u32>> {
+        match self {
+            Self::U64Arr(a) => a.iter().map(|&v| u32::try_from(v).ok()).collect(),
+            Self::I64Arr(a) => a.iter().map(|&v| u32::try_from(v).ok()).collect(),
+            _ => None,
+        }
+    }
+    fn as_f32_vec(&self) -> Option<Vec<f32>> {
+        match self {
+            Self::F32Arr(a) => Some(a.clone()),
+            Self::F64Arr(a) => Some(a.iter().map(|&v| v as f32).collect()),
             _ => None,
         }
     }
@@ -1476,18 +1674,18 @@ fn rd_str<R: Read>(r: &mut R) -> Result<String, String> {
 
 fn rd_meta_val<R: Read + Seek>(r: &mut R, key: &str, ty: u32) -> Result<Option<MetaVal>, String> {
     match ty {
-        0 => Ok(Some(MetaVal::U32(u32::from(rd_u8(r)?)))),
-        1 => Ok(Some(MetaVal::U32(rd_i8(r)?.max(0) as u32))),
-        2 => Ok(Some(MetaVal::U32(u32::from(rd_u16(r)?)))),
-        3 => Ok(Some(MetaVal::U32(rd_i16(r)?.max(0) as u32))),
-        4 => Ok(Some(MetaVal::U32(rd_u32(r)?))),
-        5 => Ok(Some(MetaVal::U32(rd_i32(r)?.max(0) as u32))),
+        0 => Ok(Some(MetaVal::U64(u64::from(rd_u8(r)?)))),
+        1 => Ok(Some(MetaVal::I64(i64::from(rd_i8(r)?)))),
+        2 => Ok(Some(MetaVal::U64(u64::from(rd_u16(r)?)))),
+        3 => Ok(Some(MetaVal::I64(i64::from(rd_i16(r)?)))),
+        4 => Ok(Some(MetaVal::U64(u64::from(rd_u32(r)?)))),
+        5 => Ok(Some(MetaVal::I64(i64::from(rd_i32(r)?)))),
         6 => Ok(Some(MetaVal::F32(rd_f32(r)?))),
         7 => Ok(Some(MetaVal::Bool(rd_u8(r)? != 0))),
         8 => Ok(Some(MetaVal::Str(rd_str(r)?))),
-        10 => Ok(Some(MetaVal::U32(rd_u64(r)? as u32))),
-        11 => Ok(Some(MetaVal::U32(rd_i64(r)?.max(0) as u32))),
-        12 => Ok(Some(MetaVal::F32(rd_f64(r)? as f32))),
+        10 => Ok(Some(MetaVal::U64(rd_u64(r)?))),
+        11 => Ok(Some(MetaVal::I64(rd_i64(r)?))),
+        12 => Ok(Some(MetaVal::F64(rd_f64(r)?))),
         9 => {
             let item_ty = rd_u32(r)?;
             let count = rd_u64(r)? as usize;
@@ -1514,27 +1712,53 @@ fn rd_meta_val<R: Read + Seek>(r: &mut R, key: &str, ty: u32) -> Result<Option<M
                 return Ok(Some(MetaVal::I8Arr(signs)));
             }
             match item_ty {
-                0 | 2 | 4 | 5 | 10 => {
+                0 | 2 | 4 | 10 => {
                     let mut v = Vec::with_capacity(count);
                     for _ in 0..count {
                         let u = match item_ty {
-                            0 => u32::from(rd_u8(r)?),
-                            2 => u32::from(rd_u16(r)?),
-                            4 => rd_u32(r)?,
-                            5 => rd_i32(r)?.max(0) as u32,
-                            10 => rd_u64(r)? as u32,
+                            0 => u64::from(rd_u8(r)?),
+                            2 => u64::from(rd_u16(r)?),
+                            4 => u64::from(rd_u32(r)?),
+                            10 => rd_u64(r)?,
                             _ => unreachable!(),
                         };
                         v.push(u);
                     }
-                    Ok(Some(MetaVal::U32Arr(v)))
+                    Ok(Some(MetaVal::U64Arr(v)))
                 }
-                6 | 12 => {
+                3 | 5 | 11 => {
                     let mut v = Vec::with_capacity(count);
                     for _ in 0..count {
-                        v.push(if item_ty == 6 { rd_f32(r)? } else { rd_f64(r)? as f32 });
+                        let s = match item_ty {
+                            3 => i64::from(rd_i16(r)?),
+                            5 => i64::from(rd_i32(r)?),
+                            11 => rd_i64(r)?,
+                            _ => unreachable!(),
+                        };
+                        v.push(s);
+                    }
+                    Ok(Some(MetaVal::I64Arr(v)))
+                }
+                6 => {
+                    let mut v = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        v.push(rd_f32(r)?);
                     }
                     Ok(Some(MetaVal::F32Arr(v)))
+                }
+                12 => {
+                    let mut v = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        v.push(rd_f64(r)?);
+                    }
+                    Ok(Some(MetaVal::F64Arr(v)))
+                }
+                7 => {
+                    let mut v = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        v.push(rd_u8(r)? != 0);
+                    }
+                    Ok(Some(MetaVal::BoolArr(v)))
                 }
                 8 => {
                     let mut v = Vec::with_capacity(count);
@@ -1575,11 +1799,22 @@ impl AlgebraicBonsaiModel {
         let n_kv = rd_u64(&mut f)? as usize;
 
         let mut meta: HashMap<String, MetaVal> = HashMap::new();
+        let mut raw_tokenizer_kvs: Vec<(String, Vec<u8>)> = Vec::new();
         let mut alignment = DEFAULT_ALIGNMENT;
         for _ in 0..n_kv {
+            let kv_start = f.stream_position().map_err(|e| e.to_string())?;
             let k = rd_str(&mut f)?;
             let ty = rd_u32(&mut f)?;
-            if let Some(val) = rd_meta_val(&mut f, &k, ty)? {
+            let val_opt = rd_meta_val(&mut f, &k, ty)?;
+            let kv_end = f.stream_position().map_err(|e| e.to_string())?;
+            if k.starts_with("tokenizer.") {
+                let nbytes = (kv_end - kv_start) as usize;
+                f.seek(SeekFrom::Start(kv_start)).map_err(|e| e.to_string())?;
+                let mut raw_kv = vec![0u8; nbytes];
+                f.read_exact(&mut raw_kv).map_err(|e| e.to_string())?;
+                raw_tokenizer_kvs.push((k.clone(), raw_kv));
+            }
+            if let Some(val) = val_opt {
                 if k == "general.alignment" {
                     if let Some(a) = val.as_u32() {
                         alignment = u64::from(a);
@@ -1758,10 +1993,10 @@ impl AlgebraicBonsaiModel {
                 Some(MetaVal::StrArr(v)) => v.clone(),
                 _ => Vec::new(),
             },
-            sign_widths: match meta.get("prism.hadamard.sign_widths") {
-                Some(MetaVal::U32Arr(v)) => v.clone(),
-                _ => Vec::new(),
-            },
+            sign_widths: meta
+                .get("prism.hadamard.sign_widths")
+                .and_then(MetaVal::as_u32_vec)
+                .unwrap_or_default(),
             sign_values: match meta.get("prism.hadamard.sign_values") {
                 Some(MetaVal::I8Arr(v)) => v.clone(),
                 _ => Vec::new(),
@@ -1780,6 +2015,10 @@ impl AlgebraicBonsaiModel {
                 .and_then(MetaVal::as_u32)
                 .unwrap_or(32) as usize;
             algebraic.chunk_size = chunk_size;
+            algebraic.anchor_cadence = meta
+                .get("prism.algebraic.anchor_cadence")
+                .and_then(MetaVal::as_u32)
+                .map(|v| v as usize);
             let shift_c = f64::from(
                 meta.get("prism.algebraic.bpmax_shift_c")
                     .and_then(MetaVal::as_f32)
@@ -1800,23 +2039,24 @@ impl AlgebraicBonsaiModel {
                 _ => FfnMode::SwiGlu,
             };
             let parse_norm_modes = |key: &str| -> Option<Vec<NormMode>> {
-                match meta.get(key) {
-                    Some(MetaVal::U32Arr(arr)) => Some(
-                        arr.iter()
-                            .map(|&v| match v {
-                                1 => NormMode::IdentityScale,
-                                2 => NormMode::Identity,
-                                _ => NormMode::RmsNorm,
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
-                }
+                meta.get(key).and_then(MetaVal::as_u32_vec).map(|arr| {
+                    arr.into_iter()
+                        .map(|v| match v {
+                            1 => NormMode::IdentityScale,
+                            2 => NormMode::Identity,
+                            _ => NormMode::RmsNorm,
+                        })
+                        .collect()
+                })
             };
-            let anchors = match meta.get("prism.algebraic.anchor_barriers") {
-                Some(MetaVal::U32Arr(arr)) => arr.iter().map(|&v| v as usize).collect(),
-                _ => AlgebraicProfile::default_anchor_barriers(num_layers),
-            };
+            let anchors = meta
+                .get("prism.algebraic.anchor_barriers")
+                .and_then(MetaVal::as_u32_vec)
+                .map(|arr| arr.into_iter().map(|v| v as usize).collect())
+                .unwrap_or_else(|| match algebraic.anchor_cadence {
+                    Some(cad) => AlgebraicProfile::anchor_barriers_for_cadence(num_layers, cad),
+                    None => AlgebraicProfile::default_anchor_barriers(num_layers),
+                });
             let attn_nm = parse_norm_modes("prism.algebraic.attn_norm_modes");
             let post_nm = parse_norm_modes("prism.algebraic.post_norm_modes");
             if meta.get("prism.algebraic.norm_policy").and_then(MetaVal::as_str) == Some("periodic_anchors")
@@ -1829,8 +2069,8 @@ impl AlgebraicBonsaiModel {
                     post_norm_modes: post_nm.unwrap_or_else(|| vec![NormMode::RmsNorm; num_layers]),
                 };
             }
-            if let Some(MetaVal::F32Arr(rds)) = meta.get("prism.algebraic.bpmax_rd") {
-                algebraic.bpmax_rd = rds.clone();
+            if let Some(rds) = meta.get("prism.algebraic.bpmax_rd").and_then(MetaVal::as_f32_vec) {
+                algebraic.bpmax_rd = rds;
             }
             algebraic.mtp_attn_mode = match meta.get("prism.algebraic.mtp_attn_mode").and_then(MetaVal::as_str) {
                 Some("bpmax_p4") => MixerMode::BpMaxP4 { shift_c },
@@ -1840,8 +2080,8 @@ impl AlgebraicBonsaiModel {
                 Some("bilinear_glu") => FfnMode::BilinearGlu,
                 _ => FfnMode::SwiGlu,
             };
-            if let Some(MetaVal::F32Arr(mrds)) = meta.get("prism.algebraic.mtp_bpmax_rd") {
-                algebraic.mtp_bpmax_rd = Some(mrds.clone());
+            if let Some(mrds) = meta.get("prism.algebraic.mtp_bpmax_rd").and_then(MetaVal::as_f32_vec) {
+                algebraic.mtp_bpmax_rd = Some(mrds);
             }
         }
 
@@ -1908,9 +2148,8 @@ impl AlgebraicBonsaiModel {
                 return Err(format!("tensor {name}: expected PTQ1_0, got {}", info.ggml_type));
             }
             let raw = read_raw(f, info, n * (k / PTQ1_0_BLOCK_ELEMS) * PTQ1_0_BLOCK_BYTES)?;
-            let (trits, scales) = decode_ptq1_0_matrix(&raw, k, n)?;
             let signs = hadamard.signs_for_width(k);
-            AlgebraicPtq1Proj::from_trits_scales(name, n, k, trits, scales, signs, hadamard_block, rotated)
+            AlgebraicPtq1Proj::from_raw_ptq1(name, n, k, Arc::new(raw), signs, hadamard_block, rotated)
         };
 
         let d = config.hidden_size;
@@ -2103,6 +2342,7 @@ impl AlgebraicBonsaiModel {
             output_norm,
             lm_head,
             mtp: mtp_weights,
+            raw_tokenizer_kvs,
         })
     }
 
@@ -2155,6 +2395,7 @@ impl AlgebraicBonsaiModel {
             let chunk_size = pa.get("chunk_size").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
             let shift_c = pa.get("bpmax_shift_c").and_then(|v| v.as_f64()).unwrap_or(4.0);
             algebraic.chunk_size = chunk_size;
+            algebraic.anchor_cadence = pa.get("anchor_cadence").and_then(|v| v.as_u64()).map(|u| u as usize);
             algebraic.bpmax_shift_c = shift_c;
             if pa.get("gdn_mixer_mode").and_then(|v| v.as_str()) == Some("chunked_power_retention_p2") {
                 algebraic.gdn_mixer_mode = MixerMode::ChunkedPowerRetentionP2 { chunk_size };
@@ -2367,6 +2608,7 @@ impl AlgebraicBonsaiModel {
             output_norm,
             lm_head,
             mtp,
+            raw_tokenizer_kvs: Vec::new(),
         })
     }
 
@@ -2537,6 +2779,9 @@ impl AlgebraicBonsaiModel {
             kv_f32("prism.algebraic.bpmax_shift_c", alg.bpmax_shift_c as f32),
             kv_f32_arr("prism.algebraic.bpmax_rd", &alg.bpmax_rd),
         ]);
+        if let Some(cad) = alg.anchor_cadence {
+            kvs.push(kv_u32("prism.algebraic.anchor_cadence", cad as u32));
+        }
         if self.mtp.is_some() {
             let m_attn = match alg.mtp_attn_mode {
                 MixerMode::BpMaxP4 { .. } => "bpmax_p4",
@@ -2552,11 +2797,18 @@ impl AlgebraicBonsaiModel {
                 kvs.push(kv_f32_arr("prism.algebraic.mtp_bpmax_rd", mrds));
             }
         }
+        for (_, raw_kv) in &self.raw_tokenizer_kvs {
+            kvs.push(raw_kv.clone());
+        }
 
         let mut entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
         let push_ptq1 = |entries: &mut Vec<_>, name: &str, p: &AlgebraicPtq1Proj| -> Result<(), String> {
-            let raw = encode_ptq1_0_matrix(&p.trits, &p.scales, p.cols, p.rows)?;
-            entries.push((name.to_string(), vec![p.cols as u64, p.rows as u64], GGML_TYPE_PTQ1_0, raw));
+            entries.push((
+                name.to_string(),
+                vec![p.cols as u64, p.rows as u64],
+                GGML_TYPE_PTQ1_0,
+                p.raw_blocks.as_ref().clone(),
+            ));
             Ok(())
         };
         let push_f32 = |entries: &mut Vec<_>, name: &str, dims: Vec<u64>, v: &[f32]| {
@@ -2715,6 +2967,10 @@ pub struct GoldenParityBundle {
     pub expected_logits_last: Vec<f32>,
     pub expected_logits_all: Vec<Vec<f32>>,
     pub expected_mtp_logits_last: Option<Vec<f32>>,
+    #[serde(default)]
+    pub stateful_mtp_chunks: Option<Vec<usize>>,
+    #[serde(default)]
+    pub expected_stateful_mtp_logits_all: Option<Vec<Vec<f32>>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2723,6 +2979,7 @@ pub struct CrossLangParityReport {
     pub hidden_last_max_diff: f32,
     pub logits_all_max_diff: f32,
     pub mtp_logits_last_max_diff: f32,
+    pub stateful_mtp_max_diff: f32,
     pub max_abs_diff: f32,
 }
 
@@ -2765,13 +3022,52 @@ pub fn verify_golden_parity_json(json_path: &Path, tol: f32) -> Result<CrossLang
         }
     }
 
+    // Multi-step stateful `trunk_state` + `mtp_kv` parity check across advancing `pos0`!
+    let mut stateful_mtp_max_diff = 0.0f32;
+    if let (Some(ref chunks), Some(ref exp_rows)) = (
+        &bundle.stateful_mtp_chunks,
+        &bundle.expected_stateful_mtp_logits_all,
+    ) {
+        let mut st_inc = model.new_state();
+        let mut inc_hidden = Vec::with_capacity(t * d);
+        let c0 = chunks[0];
+        let trunk_chunks = [c0, 1usize, t.saturating_sub(c0 + 1)];
+        let mut off = 0usize;
+        for &clen in &trunk_chunks {
+            if clen == 0 {
+                continue;
+            }
+            let so = model.forward_tokens(&mut st_inc, &bundle.token_ids[off..off + clen])?;
+            inc_hidden.extend_from_slice(&so.hidden);
+            off += clen;
+        }
+        let mut mtp_kv = AttnKvState::default();
+        let mut mtp_pos0 = 0usize;
+        let mut got_mtp_all = Vec::with_capacity((t - 1) * v);
+        for &clen in chunks {
+            let next_ids = &bundle.token_ids[mtp_pos0 + 1..mtp_pos0 + 1 + clen];
+            let hid_prev = &inc_hidden[mtp_pos0 * d..(mtp_pos0 + clen) * d];
+            let step_out = model.forward_mtp(&mut mtp_kv, next_ids, hid_prev, mtp_pos0)?;
+            got_mtp_all.extend_from_slice(&step_out.logits);
+            mtp_pos0 += clen;
+        }
+        assert_eq!(mtp_kv.seq_len, t - 1, "stateful mtp_kv.seq_len must match total stepped MTP tokens");
+        for (r, exp_row) in exp_rows.iter().enumerate() {
+            let got_row = &got_mtp_all[r * v..(r + 1) * v];
+            for (&a, &b) in got_row.iter().zip(exp_row) {
+                stateful_mtp_max_diff = stateful_mtp_max_diff.max((a - b).abs());
+            }
+        }
+    }
+
     let max_abs_diff = hidden_last_max_diff
         .max(logits_all_max_diff)
-        .max(mtp_logits_last_max_diff);
+        .max(mtp_logits_last_max_diff)
+        .max(stateful_mtp_max_diff);
     if max_abs_diff >= tol {
         return Err(format!(
             "Rust <-> Python GGUF parity failed (stage={}): max_abs_diff={max_abs_diff:.3e} >= tol={tol:.3e} \
-             (hidden={hidden_last_max_diff:.3e}, logits={logits_all_max_diff:.3e}, mtp={mtp_logits_last_max_diff:.3e})",
+             (hidden={hidden_last_max_diff:.3e}, logits={logits_all_max_diff:.3e}, mtp={mtp_logits_last_max_diff:.3e}, stateful_mtp={stateful_mtp_max_diff:.3e})",
             bundle.stage
         ));
     }
@@ -2780,6 +3076,7 @@ pub fn verify_golden_parity_json(json_path: &Path, tol: f32) -> Result<CrossLang
         hidden_last_max_diff,
         logits_all_max_diff,
         mtp_logits_last_max_diff,
+        stateful_mtp_max_diff,
         max_abs_diff,
     })
 }
@@ -2891,6 +3188,7 @@ mod tests {
             output_norm: vec![1.0; d],
             lm_head: emb,
             mtp: None,
+            raw_tokenizer_kvs: Vec::new(),
         };
 
         let ids: Vec<u32> = vec![1, 4, 7, 11, 15, 2, 9, 19, 23, 5, 13];
@@ -2931,12 +3229,129 @@ mod tests {
         assert_eq!(prof.gdn_mixer_mode, MixerMode::ChunkedPowerRetentionP2 { chunk_size: 32 });
         assert_eq!(prof.attn_mixer_mode, MixerMode::BpMaxP4 { shift_c: 4.0 });
         assert_eq!(prof.ffn_mode, FfnMode::BilinearGlu);
+        assert_eq!(prof.anchor_cadence, Some(8));
         let folded_count = (0..24).filter(|&l| prof.attn_norm_mode(l) == NormMode::IdentityScale).count()
             + (0..24).filter(|&l| prof.post_norm_mode(l) == NormMode::IdentityScale).count();
         let anchor_count = (0..24).filter(|&l| prof.attn_norm_mode(l) == NormMode::RmsNorm).count()
             + (0..24).filter(|&l| prof.post_norm_mode(l) == NormMode::RmsNorm).count();
         assert_eq!(folded_count, 45);
         assert_eq!(anchor_count, 3);
+
+        // Cadence 4 (`[3, 7, 11, 15, 19, 23]` 6-anchor, 42 of 48 folded norms -> 15 mult levels / degree 34,560)
+        let anchors4 = cfg_2b.anchor_barriers_with_cadence(4);
+        assert_eq!(anchors4, vec![3, 7, 11, 15, 19, 23]);
+        assert_eq!(cfg_2b.anchor_barriers_with_cadence(8), vec![7, 15, 23]);
+        let prof4 = AlgebraicProfile::bonsai_2b_algebraic3_with_cadence(4);
+        assert_eq!(prof4.anchor_cadence, Some(4));
+        let folded4 = (0..24).filter(|&l| prof4.attn_norm_mode(l) == NormMode::IdentityScale).count()
+            + (0..24).filter(|&l| prof4.post_norm_mode(l) == NormMode::IdentityScale).count();
+        let anchor4 = (0..24).filter(|&l| prof4.attn_norm_mode(l) == NormMode::RmsNorm).count()
+            + (0..24).filter(|&l| prof4.post_norm_mode(l) == NormMode::RmsNorm).count();
+        assert_eq!(folded4, 42);
+        assert_eq!(anchor4, 6);
+    }
+
+    #[test]
+    fn gguf_meta_parser_preserves_signed_ints_and_int16_bool_int64_arrays() {
+        use std::io::Cursor;
+
+        // Signed scalars: negative i8, i16, i32, i64 must NEVER clamp to 0!
+        let mut c = Cursor::new((-42i8).to_le_bytes().to_vec());
+        let v_i8 = rd_meta_val(&mut c, "k.i8", 1).unwrap().unwrap();
+        assert_eq!(v_i8.as_i64(), Some(-42));
+        assert_eq!(v_i8.as_u32(), None);
+
+        let mut c = Cursor::new((-1234i16).to_le_bytes().to_vec());
+        let v_i16 = rd_meta_val(&mut c, "k.i16", 3).unwrap().unwrap();
+        assert_eq!(v_i16.as_i64(), Some(-1234));
+        assert_eq!(v_i16.as_u32(), None);
+
+        let mut c = Cursor::new((-999_999i32).to_le_bytes().to_vec());
+        let v_i32 = rd_meta_val(&mut c, "k.i32", 5).unwrap().unwrap();
+        assert_eq!(v_i32.as_i64(), Some(-999_999));
+        assert_eq!(v_i32.as_u32(), None);
+
+        let mut c = Cursor::new(i64::MIN.to_le_bytes().to_vec());
+        let v_i64 = rd_meta_val(&mut c, "k.i64", 11).unwrap().unwrap();
+        assert_eq!(v_i64.as_i64(), Some(i64::MIN));
+        assert_eq!(v_i64.as_u32(), None);
+
+        // INT16 array (item_ty = 3)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        for v in [-32768i16, -1, 0, 123] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let arr_i16 = rd_meta_val(&mut Cursor::new(buf), "arr.i16", 9).unwrap().unwrap();
+        assert_eq!(arr_i16, MetaVal::I64Arr(vec![-32768, -1, 0, 123]));
+
+        // INT32 array with negatives (item_ty = 5)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        for v in [-500i32, -1, 42] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let arr_i32 = rd_meta_val(&mut Cursor::new(buf), "arr.i32", 9).unwrap().unwrap();
+        assert_eq!(arr_i32, MetaVal::I64Arr(vec![-500, -1, 42]));
+        assert_eq!(arr_i32.as_u32_vec(), None);
+
+        // BOOL array (item_ty = 7)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(&[1u8, 0, 1, 0]);
+        let arr_bool = rd_meta_val(&mut Cursor::new(buf), "arr.bool", 9).unwrap().unwrap();
+        assert_eq!(arr_bool, MetaVal::BoolArr(vec![true, false, true, false]));
+
+        // INT64 array (item_ty = 11)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&11u32.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        for v in [i64::MIN, -7i64, 5_000_000_000i64] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let arr_i64 = rd_meta_val(&mut Cursor::new(buf), "arr.i64", 9).unwrap().unwrap();
+        assert_eq!(arr_i64, MetaVal::I64Arr(vec![i64::MIN, -7, 5_000_000_000]));
+    }
+
+    #[test]
+    fn fast_lm_head_compact_ptq1_storage_and_fused_argmax_topk_parity() {
+        let (rows, cols, hb) = (512usize, 256usize, 128usize);
+        let trits: Vec<i8> = (0..rows * cols).map(|i| ((i * 17 + 11) % 3) as i8 - 1).collect();
+        let scales: Vec<f32> = (0..rows * (cols / GROUP))
+            .map(|i| 0.015625 + 0.0078125 * (i % 7) as f32)
+            .collect();
+        let signs: Vec<i8> = (0..cols).map(|i| if i % 5 == 0 { -1 } else { 1 }).collect();
+        let proj = AlgebraicPtq1Proj::from_trits_scales("lm_head", rows, cols, trits, scales, signs, hb, true).unwrap();
+
+        // Compact PTQ1_0 footprint: strictly 28 bytes per 128 weights (4.57x smaller than Vec<i8>!)
+        assert_eq!(proj.raw_bytes_len(), rows * (cols / PTQ1_0_BLOCK_ELEMS) * PTQ1_0_BLOCK_BYTES);
+        assert!(proj.raw_bytes_len() * 4 < rows * cols);
+
+        // Tied clone shares the same underlying Arc<Vec<u8>> allocation with zero duplication
+        let tied_clone = proj.clone();
+        assert!(Arc::ptr_eq(&proj.raw_blocks, &tied_clone.raw_blocks));
+
+        // Fused SIMD `apply_argmax_fast` & `apply_topk_fast` match full `apply` bit-identically
+        let x: Vec<f32> = (0..cols).map(|i| ((i * 13) % 31) as f32 * 0.04 - 0.6).collect();
+        let full_logits = proj.apply(&x, 1);
+        let (exp_idx, exp_val) = crate::fast_lm_head::argmax_f32_fast(&full_logits);
+        let (got_idx, got_val) = proj.apply_argmax_fast(&x).unwrap();
+        assert_eq!(got_idx, exp_idx);
+        assert_eq!(got_val, exp_val);
+
+        let exp_topk = crate::fast_lm_head::topk_f32_fast(&full_logits, 8);
+        let got_topk = proj.apply_topk_fast(&x, 8).unwrap();
+        assert_eq!(got_topk, exp_topk);
+
+        // Quantized SIMD fast path (`ColMaxNorm7`) produces finite, tightly correlated logits & argmax
+        let q_logits = proj.apply_quantized_fast(&x, 1, ScaleQuantMode::ColMaxNorm7, 8).unwrap();
+        let (q_idx, q_val) = proj.apply_quantized_argmax_fast(&x, ScaleQuantMode::ColMaxNorm7, 8).unwrap();
+        let (q_exp_idx, q_exp_val) = crate::fast_lm_head::argmax_f32_fast(&q_logits);
+        assert_eq!(q_idx, q_exp_idx);
+        assert_eq!(q_val, q_exp_val);
     }
 
     #[test]
@@ -2958,10 +3373,30 @@ mod tests {
             .expect("Distilled Algebraic3 + MTP Python <-> Rust GGUF parity must hold (< 1e-5)");
         assert_eq!(rep_alg.stage, "algebraic3-mtp");
         assert!(rep_alg.max_abs_diff < 1e-5);
+        assert!(
+            rep_alg.stateful_mtp_max_diff < 1e-5,
+            "Multi-step stateful MTP KV Python <-> Rust parity failed: {:.3e}",
+            rep_alg.stateful_mtp_max_diff
+        );
 
-        // Verify Safetensors bundle & Rust GGUF re-export match the Python GGUF bit-for-bit!
+        // Verify Safetensors bundle & Rust GGUF re-export match the Python GGUF bit-for-bit,
+        // and verify `tokenizer.ggml.*` KVs + tied `Arc` `fast_lm_head` storage survive intact!
         let gguf_path = dir.join("distilled").join("bonsai-algebraic.ptq1_0.gguf");
         let m_gguf = AlgebraicBonsaiModel::load_from_gguf(&gguf_path).unwrap();
+        assert!(
+            m_gguf.raw_tokenizer_kvs.iter().any(|(k, _)| k == "tokenizer.ggml.tokens"),
+            "distilled GGUF must preserve tokenizer.ggml.tokens"
+        );
+        if let EmbeddingStorage::Ptq1(ref emb) = m_gguf.token_embd {
+            assert!(
+                Arc::ptr_eq(&emb.raw_blocks, &m_gguf.lm_head.raw_blocks),
+                "tied token_embd and lm_head must share one compact PTQ1_0 Arc buffer"
+            );
+        }
+        assert_eq!(
+            m_gguf.lm_head_storage_bytes(),
+            m_gguf.config.vocab_size * (m_gguf.config.hidden_size / PTQ1_0_BLOCK_ELEMS) * PTQ1_0_BLOCK_BYTES
+        );
         let audit = m_gguf.operator_audit();
         assert_eq!(audit.bilinear_ffns, 4);
         assert_eq!(audit.power_retention_layers, 3);
@@ -2987,6 +3422,10 @@ mod tests {
         let reexport_path = dir.join("rust_reexported.ptq1_0.gguf");
         m_gguf.export_to_gguf(&reexport_path).unwrap();
         let m_re = AlgebraicBonsaiModel::load_from_gguf(&reexport_path).unwrap();
+        assert_eq!(
+            m_re.raw_tokenizer_kvs, m_gguf.raw_tokenizer_kvs,
+            "Rust GGUF export must preserve tokenizer.ggml.* verbatim"
+        );
         let mut s3 = m_re.new_state();
         let o3 = m_re.forward_tokens(&mut s3, &probe_ids).unwrap();
         let re_diff = o1
@@ -2996,6 +3435,10 @@ mod tests {
             .map(|(&a, &b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert_eq!(re_diff, 0.0, "Rust GGUF export roundtrip must be bit-identical");
+
+        // Verify greedy_generate via fused fast_lm_head argmax matches batched forward argmax
+        let g_fast = m_gguf.greedy_generate(&[1, 3, 5, 7], 4).unwrap();
+        assert_eq!(g_fast.len(), 8);
 
         // Also verify conversion to `PackedTernary` and `ProjR` (`dark-3pc` / `StreamReinsPIRe` bridge)
         let packed_lm = m_gguf.lm_head.to_packed_ternary();

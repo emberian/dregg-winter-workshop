@@ -238,6 +238,7 @@ class BonsaiCheckpointData:
     token_embd_ptq1: Optional[TernaryTensorData] = None
     token_embd_float: Optional[np.ndarray] = None
     extra_metadata: Dict[str, Any] = field(default_factory=dict)
+    raw_tokenizer_kvs: List[Tuple[str, bytes]] = field(default_factory=list)
 
 
 def _rd_exact(f: BinaryIO, n: int) -> bytes:
@@ -311,9 +312,11 @@ def _rd_val(f: BinaryIO, ty: int) -> Any:
 class BonsaiGgufReader:
     """Streaming GGUF v3 reader matching `GgufHeader` in `dreggference-node/src/gguf_import.rs`."""
 
-    def __init__(self, path: Union[str, Path]) -> None:
+    def __init__(self, path: Union[str, Path], load_tokenizer_arrays: bool = False) -> None:
         self.path = Path(path)
+        self.load_tokenizer_arrays = load_tokenizer_arrays
         self.metadata: Dict[str, Any] = {}
+        self.raw_tokenizer_kvs: List[Tuple[str, bytes]] = []
         self.tensors: Dict[str, GgufTensorInfo] = {}
         self.tensor_order: List[str] = []
         self.alignment: int = DEFAULT_ALIGNMENT
@@ -331,22 +334,31 @@ class BonsaiGgufReader:
             n_tensors = _rd_u64(f)
             n_kv = _rd_u64(f)
             for _ in range(n_kv):
+                kv_start = f.tell()
                 key = _rd_str(f)
                 ty = _rd_u32(f)
-                # Skip giant tokenizer string array unless requested
-                if key.startswith("tokenizer.ggml.") and ty == GGUF_VAL_ARRAY:
+                skipped_large_tok_arr = False
+                # Fast-skip decoding giant tokenizer string arrays into Python lists unless explicitly requested,
+                # while ALWAYS capturing the exact raw KV bytes for lossless GGUF re-export!
+                if key.startswith("tokenizer.ggml.") and ty == GGUF_VAL_ARRAY and not self.load_tokenizer_arrays:
                     elem_ty = _rd_u32(f)
                     count = _rd_u64(f)
                     if elem_ty == GGUF_VAL_STRING and count > 4096:
                         for _ in range(count):
                             slen = _rd_u64(f)
                             f.seek(slen, os.SEEK_CUR)
-                        continue
-                    f.seek(-12, os.SEEK_CUR)
-                val = _rd_val(f, ty)
-                self.metadata[key] = val
-                if key == "general.alignment":
-                    self.alignment = int(val)
+                        skipped_large_tok_arr = True
+                    else:
+                        f.seek(-12, os.SEEK_CUR)
+                if not skipped_large_tok_arr:
+                    val = _rd_val(f, ty)
+                    self.metadata[key] = val
+                    if key == "general.alignment":
+                        self.alignment = int(val)
+                if key.startswith("tokenizer."):
+                    kv_end = f.tell()
+                    f.seek(kv_start)
+                    self.raw_tokenizer_kvs.append((key, _rd_exact(f, kv_end - kv_start)))
             for _ in range(n_tensors):
                 name = _rd_str(f)
                 n_dims = _rd_u32(f)
@@ -470,6 +482,8 @@ class BonsaiGgufReader:
                 str(self.metadata.get("prism.algebraic.norm_policy", NormPolicyKind.ALL_RMSNORM.value))
             )
             alg.chunk_size = int(self.metadata.get("prism.algebraic.chunk_size", 32))
+            if "prism.algebraic.anchor_cadence" in self.metadata:
+                alg.anchor_cadence = int(self.metadata["prism.algebraic.anchor_cadence"])
             if "prism.algebraic.anchor_barriers" in self.metadata:
                 alg.anchor_barriers = [int(x) for x in self.metadata["prism.algebraic.anchor_barriers"]]
             if "prism.algebraic.attn_norm_modes" in self.metadata:
@@ -604,6 +618,7 @@ class BonsaiGgufReader:
             token_embd_ptq1=token_embd_ptq1,
             token_embd_float=token_embd_float,
             extra_metadata={"architecture": self.metadata.get("general.architecture", "qwen35")},
+            raw_tokenizer_kvs=list(self.raw_tokenizer_kvs),
         )
 
     def _load_attn_block_tensors(
@@ -688,6 +703,10 @@ def _kv_u32(key: str, val: int) -> bytes:
     return _pack_kv(key, GGUF_VAL_UINT32, struct.pack("<I", int(val)))
 
 
+def _kv_i32(key: str, val: int) -> bytes:
+    return _pack_kv(key, GGUF_VAL_INT32, struct.pack("<i", int(val)))
+
+
 def _kv_f32(key: str, val: float) -> bytes:
     return _pack_kv(key, GGUF_VAL_FLOAT32, struct.pack("<f", float(val)))
 
@@ -711,6 +730,12 @@ def _kv_u32_arr(key: str, vals: Sequence[int]) -> bytes:
     return _pack_kv(key, GGUF_VAL_ARRAY, body)
 
 
+def _kv_i32_arr(key: str, vals: Sequence[int]) -> bytes:
+    arr = np.asarray(list(vals), dtype="<i4")
+    body = struct.pack("<IQ", GGUF_VAL_INT32, len(arr)) + arr.tobytes()
+    return _pack_kv(key, GGUF_VAL_ARRAY, body)
+
+
 def _kv_i8_arr(key: str, vals: Sequence[int]) -> bytes:
     arr = np.asarray(list(vals), dtype="<i1")
     body = struct.pack("<IQ", GGUF_VAL_INT8, len(arr)) + arr.tobytes()
@@ -721,6 +746,38 @@ def _kv_f32_arr(key: str, vals: Sequence[float]) -> bytes:
     arr = np.asarray(list(vals), dtype="<f4")
     body = struct.pack("<IQ", GGUF_VAL_FLOAT32, len(arr)) + arr.tobytes()
     return _pack_kv(key, GGUF_VAL_ARRAY, body)
+
+
+def build_tokenizer_ggml_kvs(
+    tokens: Sequence[str],
+    merges: Sequence[str] = (),
+    model: str = "gpt2",
+    pre: str = "qwen35",
+    eos_token_id: Optional[int] = None,
+    bos_token_id: Optional[int] = None,
+    pad_token_id: Optional[int] = None,
+    token_type: Optional[Sequence[int]] = None,
+    chat_template: Optional[str] = None,
+) -> List[Tuple[str, bytes]]:
+    """Build serialized `tokenizer.ggml.*` GGUF KV tuples for synthetic checkpoints or custom vocab export."""
+    out: List[Tuple[str, bytes]] = [
+        ("tokenizer.ggml.model", _kv_str("tokenizer.ggml.model", model)),
+        ("tokenizer.ggml.pre", _kv_str("tokenizer.ggml.pre", pre)),
+        ("tokenizer.ggml.tokens", _kv_str_arr("tokenizer.ggml.tokens", tokens)),
+    ]
+    if token_type is not None:
+        out.append(("tokenizer.ggml.token_type", _kv_i32_arr("tokenizer.ggml.token_type", token_type)))
+    if merges:
+        out.append(("tokenizer.ggml.merges", _kv_str_arr("tokenizer.ggml.merges", merges)))
+    if eos_token_id is not None:
+        out.append(("tokenizer.ggml.eos_token_id", _kv_u32("tokenizer.ggml.eos_token_id", eos_token_id)))
+    if bos_token_id is not None:
+        out.append(("tokenizer.ggml.bos_token_id", _kv_u32("tokenizer.ggml.bos_token_id", bos_token_id)))
+    if pad_token_id is not None:
+        out.append(("tokenizer.ggml.padding_token_id", _kv_u32("tokenizer.ggml.padding_token_id", pad_token_id)))
+    if chat_template is not None:
+        out.append(("tokenizer.chat_template", _kv_str("tokenizer.chat_template", chat_template)))
+    return out
 
 
 def export_ptq1_gguf(ckpt: BonsaiCheckpointData, out_path: Union[str, Path]) -> Path:
@@ -796,11 +853,20 @@ def export_ptq1_gguf(ckpt: BonsaiCheckpointData, out_path: Union[str, Path]) -> 
             _kv_f32_arr("prism.algebraic.bpmax_rd", alg.bpmax_rd),
         ]
     )
+    if alg.anchor_cadence is not None:
+        kvs.append(_kv_u32("prism.algebraic.anchor_cadence", alg.anchor_cadence))
     if cfg.mtp is not None:
         kvs.append(_kv_str("prism.algebraic.mtp_attn_mode", cfg.mtp.attn_mode.value))
         kvs.append(_kv_str("prism.algebraic.mtp_ffn_mode", cfg.mtp.ffn_mode.value))
         if cfg.mtp.bpmax_rd is not None:
             kvs.append(_kv_f32_arr("prism.algebraic.mtp_bpmax_rd", cfg.mtp.bpmax_rd))
+
+    # Preserve verbatim `tokenizer.ggml.*` and `tokenizer.chat_template` KVs from the teacher GGUF
+    seen_tok_keys = set()
+    for tok_key, raw_kv in ckpt.raw_tokenizer_kvs:
+        if tok_key not in seen_tok_keys:
+            seen_tok_keys.add(tok_key)
+            kvs.append(raw_kv)
 
     # Assemble ordered tensor payloads
     tensor_entries: List[Tuple[str, Tuple[int, ...], int, bytes]] = []
@@ -996,6 +1062,7 @@ def export_safetensors_bundle(ckpt: BonsaiCheckpointData, out_dir: Union[str, Pa
             "ffn_mode": cfg.algebraic.ffn_mode.value,
             "norm_policy": cfg.algebraic.norm_policy.value,
             "chunk_size": cfg.algebraic.chunk_size,
+            "anchor_cadence": cfg.algebraic.anchor_cadence,
             "anchor_barriers": cfg.algebraic.anchor_barriers,
             "attn_norm_modes": [int(m.value) for m in cfg.algebraic.attn_norm_modes],
             "post_norm_modes": [int(m.value) for m in cfg.algebraic.post_norm_modes],
@@ -1071,6 +1138,7 @@ def load_safetensors_bundle(bundle_dir: Union[str, Path]) -> BonsaiCheckpointDat
         ffn_mode=FfnMode(pa.get("ffn_mode", FfnMode.SWIGLU.value)),
         norm_policy=NormPolicyKind(pa.get("norm_policy", NormPolicyKind.ALL_RMSNORM.value)),
         chunk_size=int(pa.get("chunk_size", 32)),
+        anchor_cadence=int(pa["anchor_cadence"]) if pa.get("anchor_cadence") is not None else None,
         anchor_barriers=[int(x) for x in pa.get("anchor_barriers", [])],
         attn_norm_modes=[NormMode(int(x)) for x in pa.get("attn_norm_modes", [])],
         post_norm_modes=[NormMode(int(x)) for x in pa.get("post_norm_modes", [])],

@@ -113,7 +113,8 @@ torchrun --standalone --nproc_per_node=4 -m bonsai_algebraic.distill \
   --seq-len 1024 \
   --hf-dataset HuggingFaceFW/fineweb-edu \
   --hf-subset sample-10BT \
-  --tokenizer Qwen/Qwen3-1.7B \
+  --tokenizer Qwen/Qwen3.5-4B \
+  --anchor-cadence 4 \
   --bf16 \
   --gradient-checkpointing
 ```
@@ -144,7 +145,8 @@ Every exported `bonsai-algebraic.ptq1_0.gguf` remains a standard GGUF v3 `PTQ1_0
 | `prism.algebraic.ffn_mode` | `string` | `"swiglu"` or `"bilinear_glu"` |
 | `prism.algebraic.norm_policy` | `string` | `"all_rmsnorm"` or `"periodic_anchors"` |
 | `prism.algebraic.chunk_size` | `u32` | Power-Retention chunk rollover cadence (`32` default) |
-| `prism.algebraic.anchor_barriers` | `u32[]` | Periodic 0-homogeneous scale-anchor layer indices (`[7, 15, 23]` on 24L 2B) |
+| `prism.algebraic.anchor_cadence` | `u32` | Optional scale-anchor barrier cadence (`4` -> 6 anchors `[3,7,11,15,19,23]`, `8` -> 3 anchors `[7,15,23]` on 24L 2B) |
+| `prism.algebraic.anchor_barriers` | `u32[]` | Periodic 0-homogeneous scale-anchor layer indices (`[7, 15, 23]` or `[3, 7, 11, 15, 19, 23]` on 24L 2B) |
 | `prism.algebraic.attn_norm_modes` | `u32[]` | Per-layer `attn_norm` mode (`0 = RmsNorm`, `1 = IdentityScale`, `2 = Identity`) |
 | `prism.algebraic.post_norm_modes` | `u32[]` | Per-layer `post_attention_norm` mode (`0 = RmsNorm`, `1 = IdentityScale`, `2 = Identity`) |
 | `prism.algebraic.bpmax_shift_c` | `f32` | Positive score shift $c$ in $(s_{ij} + c)^4 / R_d$ (`4.0` default) |
