@@ -165,7 +165,7 @@ fn stream_reinspire_standard128_ring_at_k_1536() {
 }
 
 #[test]
-#[ignore = "needs DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2-2B-PTQ1_0.gguf>"]
+#[ignore = "needs DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2.5-2B-PTQ1_0.gguf>"]
 fn real_ptq1_0_gguf_block_imports_and_streams() {
     let gguf = PathBuf::from(std::env::var("DREGG_BONSAI_GGUF").expect("DREGG_BONSAI_GGUF"));
     let dir = tempfile::tempdir().unwrap();
