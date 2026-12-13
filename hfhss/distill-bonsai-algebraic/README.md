@@ -1,8 +1,8 @@
 # `bonsai-algebraic`: 3-Stage Co-Design QAT Distillation for `Bonsai-2B-Algebraic3`
 
-> **Running the Homelab Experiment?** Read **[`HOMELAB_EXPERIMENT.md`](./HOMELAB_EXPERIMENT.md)** first for the complete scientific hypothesis, the 5-dataset ungated **agentic trajectory + `<think>` reasoning mixture (`--mix trajectory-agentic`)**, `prism-ml/Ternary-Bonsai-2-2B-gguf` download snippet, VRAM/time budgets, and falsification & ablation gates.
+> **Running the Homelab Experiment?** Read **[`HOMELAB_EXPERIMENT.md`](./HOMELAB_EXPERIMENT.md)** first for the complete scientific hypothesis, the 5-dataset ungated **agentic trajectory + `<think>` reasoning mixture (`--mix trajectory-agentic`)**, `Ternary-Bonsai-2.5-2B` download snippet, VRAM/time budgets, and falsification & ablation gates.
 
-Turnkey PyTorch Quantization-Aware Training (QAT) self-distillation, `PTQ1_0` GGUF v3 / Safetensors I/O, and cross-language parity verification for converting **`prism-ml/Ternary-Bonsai-2-2B-gguf`** (`Ternary-Bonsai-2-2B-PTQ1_0.gguf`: `24` layers = `18` Gated-DeltaNet + `6` Full-GQA, `D = 2048`, `I = 6144`, `H_512` Walsh-Hadamard, group-128 ternary `{-1, 0, +1}` + FP16 scale, tied `248,320` vocabulary) into **`Bonsai-2B-Algebraic3`** with a **`blk.24` 1-layer Multi-Token Prediction (`MTP`)** speculative draft head.
+Turnkey PyTorch Quantization-Aware Training (QAT) self-distillation, `PTQ1_0` GGUF v3 / Safetensors I/O, and cross-language parity verification for converting **`Ternary-Bonsai-2.5-2B`** (`Ternary-Bonsai-2.5-2B-PTQ1_0.gguf`: `24` layers = `18` Gated-DeltaNet + `6` Full-GQA, `D = 2048`, `I = 6144`, `H_512` Walsh-Hadamard, group-128 ternary `{-1, 0, +1}` + FP16 scale, tied `248,320` vocabulary) into **`Bonsai-2B-Algebraic3`** with a **`blk.24` 1-layer Multi-Token Prediction (`MTP`)** speculative draft head.
 
 Designed for confidential and verifiable execution across short-chain lattice HE, `dark-3pc` secret-sharing, sumcheck provers, and `C127` FHE engines.
 
@@ -54,17 +54,17 @@ pip install -e ".[data,dev]"
 # Synthetic tiny_test (4L, D=256) smoke check
 python3 -m bonsai_algebraic.verify_parity
 
-# Real Ternary-Bonsai-2-2B GGUF (prism-ml/Ternary-Bonsai-2-2B-gguf)
-python3 -m bonsai_algebraic.verify_parity --gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf
+# Real Ternary-Bonsai-2.5-2B GGUF (Ternary-Bonsai-2.5-2B)
+python3 -m bonsai_algebraic.verify_parity --gguf ./weights/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf
 ```
 
-### 2. Single-GPU (`< 14 GB` VRAM) 3-Stage Trajectory Distillation on `Ternary-Bonsai-2-2B`
+### 2. Single-GPU (`< 14 GB` VRAM) 3-Stage Trajectory Distillation on `Ternary-Bonsai-2.5-2B`
 With BF16 mixed precision and per-layer activation checkpointing (`--preset bonsai-2b-homelab`), full 24-layer `Bonsai-2B` QAT distillation fits under **14 GB VRAM** on a single consumer GPU and defaults to **`--mix trajectory-agentic`** (90% verified SWE/terminal/tool-call/`<think>` trajectories across `nanoswe/nanoswe-trajs-261002`, `open-thoughts/OpenThoughts-Agent-SFT-100K`, `nvidia/Nemotron-Post-Training-Dataset-v1` `tool_calling`, and `open-thoughts/OpenThoughts3-1.2M`, plus 10% `FineWeb-Edu` fluency anchor):
 
 ```bash
 python3 -m bonsai_algebraic.distill \
   --preset bonsai-2b-homelab \
-  --teacher-gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf \
+  --teacher-gguf ./weights/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf \
   --out-dir ./checkpoints/bonsai-2b-algebraic3 \
   --stage all
 ```

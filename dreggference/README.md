@@ -70,7 +70,7 @@ To keep claims strictly grounded:
 
 ### Measured (Verified in Repo Tests & Devnet)
 
-- **Bonsai 2.5 2B parity (`bonsai_engine.rs`):** On real `Ternary-Bonsai-2-2B-PTQ1_0.gguf` (`24` layers, `H_512`) with prompt `"The capital of France is"` (`[760, 6511, 314, 9338, 369]`), both `ClearFp32Backend` and full 24-layer 58-bit `Everyday80` `StreamReinsPIRe` (`ColMaxNorm7`, `absmax B_act = 10`, `ChunkBufClear(W = 32)`) match independent stock `llama.cpp` greedy decoding across 4 steps (`" Paris.\nThe"` = `[11751, 13, 198, 760]`), achieving `>= 9/10` top-10 overlap and `> 0.9999` full-vocab logit cosine vs FP32.
+- **Bonsai 2.5 2B parity (`bonsai_engine.rs`):** On real `Ternary-Bonsai-2.5-2B-PTQ1_0.gguf` (`24` layers, `H_512`) with prompt `"The capital of France is"` (`[760, 6511, 314, 9338, 369]`), both `ClearFp32Backend` and full 24-layer 58-bit `Everyday80` `StreamReinsPIRe` (`ColMaxNorm7`, `absmax B_act = 10`, `ChunkBufClear(W = 32)`) match independent stock `llama.cpp` greedy decoding across 4 steps (`" Paris.\nThe"` = `[11751, 13, 198, 760]`), achieving `>= 9/10` top-10 overlap and `> 0.9999` full-vocab logit cosine vs FP32.
 - **LiteSVM SBF `Dispute58` + `Ed448` slashing (`svm_dispute58`, `svm_e2e`):** Compiled SBPFv3 `dreggference_col_dispute.so` executes every `Dispute58` round under `50,000 CU` (well below Solana's `200,000 CU` default) and every transaction `<= 1,213 B <= 1,232 B` legacy MTU; on-chain `Ed448` identity registration and fraud slashing execute within `< 1.4M CU/tx` (`<= 1,121,179 CU/tx` measured in `svm_e2e`).
 - **Live Solana Devnet (prior deployment):** The finalized Devnet transaction table below records a `ModelManifest` and a 2-tx `$DREGG` `DRGCHN01` channel lifecycle (`28,284` + `42,264 CU`) from a build that still carried the retired 40-bit `PTJ1` court, which this tree no longer contains.
 
@@ -137,24 +137,24 @@ dreggference-node bonsai-infer \
 # One pinned Vulkan / Metal llama-dark-pouw-worker, R = 8 rows per packed query, paid from the DRGTAB01
 # escrow of a session file written by open-tab; prints the DVCH0001 voucher for claim-tab --voucher
 dreggference-node bonsai-infer \
-  --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf \
+  --gguf Ternary-Bonsai-2.5-2B-PTQ1_0.gguf \
   --worker 127.0.0.1:9100 --worker-pubkey <WORKER_ED448_HEX114> \
   --packed-gpu 8 --dsketch-cache bonsai2b.dsketch --tab-session tab.session --tab-voucher-out tab.voucher --max-new 4
 
 # Local CPU development & exact FP32 parity check (requires explicit --in-process-dev)
-dreggference-node bonsai-infer --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --in-process-dev --max-new 4 --verify-fp32
-dreggference-node bonsai-reference --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --max-new 4
+dreggference-node bonsai-infer --gguf Ternary-Bonsai-2.5-2B-PTQ1_0.gguf --in-process-dev --max-new 4 --verify-fp32
+dreggference-node bonsai-reference --gguf Ternary-Bonsai-2.5-2B-PTQ1_0.gguf --max-new 4
 ```
 
 ### Streaming GGUF Import, Zero-Weight Sketches, & `DRGBIN01` Worker
 
 ```bash
 # Transcode PTQ1_0 projections from GGUF v3 into per-column .ptq1 tiles + import.json (+ Dispute58 court roots)
-dreggference-node import-gguf --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --out-dir bonsai2b --layers 0..4 --compute-court-roots
+dreggference-node import-gguf --gguf Ternary-Bonsai-2.5-2B-PTQ1_0.gguf --out-dir bonsai2b --layers 0..4 --compute-court-roots
 dreggference-node export-sketch --import-dir bonsai2b --model-id 2 --security 80 --out bonsai2b.dsketch
 
 # Prebuild the packed cache used by bonsai-infer --packed-gpu 8 --dsketch bonsai2b.dsketch
-dreggference-node build-dsketch --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --security everyday80 --packed-rows 8 --out bonsai2b.dsketch
+dreggference-node build-dsketch --gguf Ternary-Bonsai-2.5-2B-PTQ1_0.gguf --security everyday80 --packed-rows 8 --out bonsai2b.dsketch
 
 # Run a bonded worker (DRGBIN01 + HTTP/1.1 Keep-Alive, optional crash-persistent Ed448 journal)
 dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> serve \

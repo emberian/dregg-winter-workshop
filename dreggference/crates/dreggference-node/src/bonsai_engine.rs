@@ -9487,7 +9487,7 @@ pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
 }
 
 // -----------------------------------------------------------------------------------------------
-// Unit Tests + Live 24-Layer Bonsai-2-2B GGUF Confidential Parity Test
+// Unit Tests + Live 24-Layer Bonsai-2.5-2B GGUF Confidential Parity Test
 // -----------------------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -10815,7 +10815,7 @@ pub(crate) mod tests {
     }
 
     /// Independent stock cleartext `llama.cpp` (`llama-dark-pouw`, CPU, Prism `PTQ1_0` + Hadamard)
-    /// reference greedy tokens and top-10 logits for `Ternary-Bonsai-2-2B-PTQ1_0.gguf` on prompt
+    /// reference greedy tokens and top-10 logits for `Ternary-Bonsai-2.5-2B-PTQ1_0.gguf` on prompt
     /// `"The capital of France is"` (`[760, 6511, 314, 9338, 369]`).
     const LLAMA_CPP_BONSAI_2B_PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
     const LLAMA_CPP_BONSAI_2B_GREEDY_4: [u32; 4] = [11751, 13, 198, 760]; // " Paris.\nThe"
@@ -10887,11 +10887,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "runs fast 4-step ClearFp32 vs independent stock llama.cpp parity on Ternary-Bonsai-2-2B-PTQ1_0.gguf"]
+    #[ignore = "runs fast 4-step ClearFp32 vs independent stock llama.cpp parity on Ternary-Bonsai-2.5-2B-PTQ1_0.gguf"]
     fn live_bonsai_2b_clear_fp32_vs_llama_cpp_4step_parity() {
         let gguf = std::env::var("DREGG_BONSAI_GGUF")
-            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2-2B-PTQ1_0.gguf>");
-        let model = BonsaiGgufModel::load(Path::new(&gguf), true).expect("load real Bonsai-2-2B GGUF");
+            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2.5-2B-PTQ1_0.gguf>");
+        let model = BonsaiGgufModel::load(Path::new(&gguf), true).expect("load real Bonsai-2.5-2B GGUF");
         let prompt = model
             .lookup_exact_tokens(&["The", "Ġcapital", "Ġof", "ĠFrance", "Ġis"])
             .expect("prompt tokens in GGUF vocab");
@@ -10924,16 +10924,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "runs full 24-layer 58-bit Everyday80 StreamReinsPIRe parity vs independent llama.cpp reference on Ternary-Bonsai-2-2B-PTQ1_0.gguf"]
+    #[ignore = "runs full 24-layer 58-bit Everyday80 StreamReinsPIRe parity vs independent llama.cpp reference on Ternary-Bonsai-2.5-2B-PTQ1_0.gguf"]
     fn live_bonsai_2b_gguf_24layer_confidential_stream_reinspire_parity() {
         let gguf = std::env::var("DREGG_BONSAI_GGUF")
-            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2-2B-PTQ1_0.gguf>");
+            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2.5-2B-PTQ1_0.gguf>");
         let path = Path::new(&gguf);
-        assert!(path.exists(), "missing Bonsai-2-2B GGUF at {}", path.display());
+        assert!(path.exists(), "missing Bonsai-2.5-2B GGUF at {}", path.display());
         assert_eq!(stream_q_bits(), 58, "expected 58-bit Q_STREAM");
 
         let t_load = Instant::now();
-        let model = BonsaiGgufModel::load(path, true).expect("load real Bonsai-2-2B GGUF");
+        let model = BonsaiGgufModel::load(path, true).expect("load real Bonsai-2.5-2B GGUF");
         eprintln!(
             "Loaded {} ({}L: {} GDN + {} GQA, D={}, I={}, H={}, vocab={}) in {:.2}s",
             model.config.name,
@@ -10980,7 +10980,7 @@ pub(crate) mod tests {
             assert_eq!((sp.n, sp.q_bits, sp.ell, sp.z_bits), (2048, 58, 8, 8));
         }
 
-        // 1. Cleartext exact FP32 Bonsai-2-2B vs independent llama.cpp reference across every step!
+        // 1. Cleartext exact FP32 Bonsai-2.5-2B vs independent llama.cpp reference across every step!
         let mut fp32 = ClearFp32Backend::default();
         let mut st_fp32 = BonsaiModelState::new_exact_fp32(&model.config);
         let mut fp32_tokens = Vec::with_capacity(max_new);

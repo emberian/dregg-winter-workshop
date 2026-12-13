@@ -15,7 +15,7 @@ Standard post-trained LLMs alternate linear projections with `RMSNorm` ($1/\sqrt
 3. **Single-Server Zero-Collusion FHE (`C127` / CKKS):** Every transcendental gate consumes 20–30 multiplicative levels and forces expensive `EvalMod` bootstrapping (`~220` bootstraps on unmodified 24-layer 2B; `592` on 64-layer 27B).
 
 ### The Co-Design Hypothesis Under Test
-By self-distilling **`prism-ml/Ternary-Bonsai-2-2B-gguf`** (`Ternary-Bonsai-2-2B-PTQ1_0.gguf`, `24` layers = `18` Gated-DeltaNet + `6` Full-GQA, `634.5 MB` ternary `{-1, 0, +1}` + group-128 FP16 scales, `248,320` BPE vocab) through three staged algebraic substitutions:
+By self-distilling **`Ternary-Bonsai-2.5-2B`** (`Ternary-Bonsai-2.5-2B-PTQ1_0.gguf`, `24` layers = `18` Gated-DeltaNet + `6` Full-GQA, `634.5 MB` ternary `{-1, 0, +1}` + group-128 FP16 scales, `248,320` BPE vocab) through three staged algebraic substitutions:
 - **Stage 1 (`tapernorm-bilinear`):** Cosine-taper **45 of 48 internal `RMSNorm`s** to folded `IdentityScale` (`TaperNorm`, `arXiv:2602.10408`), keeping **only 3 periodic scale-anchor barriers** after layers `[7, 15, 23]` (+ final `output_norm`), while annealing `Swish_β` ($\beta: 1 \to 0$) into pure degree-2 **`BilinearGLU`** $(W_{\text{gate}} h) \odot (W_{\text{up}} h)$ under Straight-Through Estimator (STE) ternary QAT.
 - **Stage 2 (`algebraic3`):** Convert all **18 Gated-DeltaNet** layers into division-free **Chunked Power-Retention** ($p = 2, W = 32$, `arXiv:2507.04239` Theorem 2.1, where recurrent state $S_{nW}$ is strictly read-only within each 32-token chunk so RNS level depth never accumulates across tokens!) and all **6 Full-GQA** layers into division-free **`BPMax`** ($p = 4$, $(s_{ij} + c)^4 / R_{d,\ell,h}$ with calibrated constant denominator $R_d$).
 - **Stage 3 (`mtp-head`):** Attach and train a 1-layer **`blk.24` Multi-Token Prediction (`MTP`)** speculative draft head (`50%` teacher + `50%` student-trunk KL blend) so 1 cryptographic pass drafts multiple tokens.
@@ -28,7 +28,7 @@ Nobody in the literature has stacked **all three** algebraic substitutions simul
 
 ## 2. Why Trajectory-First Distillation (Not Raw Web Prose!)
 
-`Ternary-Bonsai-2-2B` is a post-trained reasoning, coding, and tool-use model—**not** a raw base pretraining checkpoint. Distilling purely on raw web prose (`FineWeb-Edu` alone) degrades `<think>` chains, structured JSON tool calls, and long-horizon recurrent state tracking across GDN chunks.
+`Ternary-Bonsai-2.5-2B` is a post-trained reasoning, coding, and tool-use model—**not** a raw base pretraining checkpoint. Distilling purely on raw web prose (`FineWeb-Edu` alone) degrades `<think>` chains, structured JSON tool calls, and long-horizon recurrent state tracking across GDN chunks.
 
 `bonsai_algebraic.distill --preset bonsai-2b-homelab` therefore defaults to **`--mix trajectory-agentic`**, a streaming **90% verified trajectory / 10% fluency-anchor** mixture across five ungated (`gated=False`, zero HF login token needed) datasets rendered into multi-turn Qwen ChatML (`<|im_start|>role\n...<|im_end|>`, `<think>...</think>`, `<tool_call>...</tool_call>`):
 
@@ -64,10 +64,11 @@ source .venv/bin/activate
 pip install -U pip
 pip install -e ".[data,dev]" huggingface_hub
 
-# Download official Ternary-Bonsai-2-2B PTQ1_0 GGUF (~634 MB, Apache-2.0, no HF token required):
+# Download official Ternary-Bonsai-2.5-2B PTQ1_0 GGUF (~634 MB, Apache-2.0, no HF token required):
 python3 -c '
 from huggingface_hub import hf_hub_download
-p = hf_hub_download("prism-ml/Ternary-Bonsai-2-2B-gguf", "Ternary-Bonsai-2-2B-PTQ1_0.gguf", local_dir="./weights")
+p = # Use your local Ternary-Bonsai-2.5-2B-PTQ1_0.gguf (or pull the public 2B PTQ1_0 checkpoint from prism-ml on HuggingFace and place/symlink at ./weights/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf)
+p = "./weights/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf"
 print("Downloaded:", p)
 '
 ```
@@ -77,8 +78,8 @@ print("Downloaded:", p)
 # 1. Synthetic + Rust bonsai-model cross-language parity check:
 python3 -m bonsai_algebraic.verify_parity
 
-# 2. Real 24-layer Ternary-Bonsai-2-2B GGUF load + forward sanity check:
-python3 -m bonsai_algebraic.verify_parity --gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf --skip-rust
+# 2. Real 24-layer Ternary-Bonsai-2.5-2B GGUF load + forward sanity check:
+python3 -m bonsai_algebraic.verify_parity --gguf ./weights/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf --skip-rust
 ```
 
 ### Step 3 — Launch the 3-Stage Trajectory Distillation
@@ -86,7 +87,7 @@ python3 -m bonsai_algebraic.verify_parity --gguf ./weights/Ternary-Bonsai-2-2B-P
 ```bash
 python3 -m bonsai_algebraic.distill \
   --preset bonsai-2b-homelab \
-  --teacher-gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf \
+  --teacher-gguf ./weights/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf \
   --out-dir ./checkpoints/bonsai-2b-algebraic3 \
   --stage all
 ```
@@ -96,7 +97,7 @@ python3 -m bonsai_algebraic.distill \
 torchrun --standalone --nproc_per_node=2 -m bonsai_algebraic.distill \
   --preset bonsai-2b-homelab \
   --grad-accum-steps 8 \
-  --teacher-gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf \
+  --teacher-gguf ./weights/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf \
   --out-dir ./checkpoints/bonsai-2b-algebraic3 \
   --stage all
 ```
@@ -121,5 +122,5 @@ If homelab agents/models are exploring hyperparameter & architectural ablations 
 
 ### Artifacts Useful to Share Back
 - `distill_report.json` (contains full per-stage loss curves, calibration constants $c^\star, s_{\text{tgt}}, R_d$, `fold_max_abs_diff`, and teacher-student KL / top-1 / PPL metrics);
-- Evaluation outputs from `python3 -m bonsai_algebraic.eval_suite --gguf ./checkpoints/bonsai-2b-algebraic3/bonsai-algebraic.ptq1_0.gguf --teacher-gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf`;
+- Evaluation outputs from `python3 -m bonsai_algebraic.eval_suite --gguf ./checkpoints/bonsai-2b-algebraic3/bonsai-algebraic.ptq1_0.gguf --teacher-gguf ./weights/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf`;
 - The exported `stage1-tapernorm-bilinear.ptq1_0.gguf`, `stage2-algebraic3.ptq1_0.gguf`, and `bonsai-algebraic.ptq1_0.gguf` (~`635–660 MB` each).
