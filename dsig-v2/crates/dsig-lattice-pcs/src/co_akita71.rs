@@ -456,14 +456,18 @@ pub struct CoAkitaShape {
     pub kw_rings: usize,
     /// Number of packed `64`-scalar auxiliary mask rings per limb (`Libra` round masks + Schnorr final masks).
     pub kaux_rings: usize,
-    /// Base wide-box message rings `CO_AKITA_LIMBS * kw_rings + GENERAL_LIMBS * kaux_rings`.
+    pub kaux_rings_base: usize,
+    /// Wide-box message rings `CO_AKITA_LIMBS * kw_rings + GENERAL_LIMBS * kaux_rings` (and `_base` when `!uses_range_bits()`).
     pub msg_rings: usize,
+    pub msg_rings_base: usize,
     /// Packed `64`-bit boolean subset-sum range rings (`CO_AKITA_RANGE_BITS * kw_rings`, active when `rel.uses_range_bits()`).
     pub range_rings: usize,
     /// `mlwe_hiding_min_blinders(kappa_1 + CO_AKITA_TRACE_LAMBDA, CO_AKITA_BLIND_HALF, tier)`.
     pub blinder_rings: usize,
-    /// Tier-0 outer commitment rank `B_0` (`u_x`, `u_y`).
+    /// Tier-0 outer commitment rank `B_0` (`u_x`, `u_y`) for range-bit relations (`max(k0_base, k0_range)`).
     pub kappa_0: usize,
+    /// Tier-0 outer commitment rank `B_0` for base relations (`!rel.uses_range_bits()`).
+    pub kappa_0_base: usize,
     /// Tier-1 homomorphic commitment rank `[A_x | A_range | A_bl]`.
     pub kappa_1: usize,
     /// Deterministic worst-case `||c * x_msg||_inf` and `||c * e_x||_inf` bounds across `max_seats`.
@@ -513,6 +517,9 @@ impl CoAkitaShape {
         }
         let kw_rings = 1usize << (num_vars - 6);
         // 5 `Ext5` nodes per round (`0..=4`) across up to `num_vars + 5` rounds + 5 witness factor masks + 3 Schnorr cross-term masks.
+        let aux_ext5_elems_base = 5 * num_vars + 8;
+        let kaux_rings_base = (5 * aux_ext5_elems_base).div_ceil(LEAF_SCALARS_PER_RING);
+        let msg_rings_base = CO_AKITA_LIMBS * kw_rings + GENERAL_LIMBS * kaux_rings_base;
         let aux_ext5_elems = 5 * (num_vars + CO_AKITA_RANGE_LOG_BITS) + 8;
         let aux_fp_scalars = 5 * aux_ext5_elems;
         let kaux_rings = aux_fp_scalars.div_ceil(LEAF_SCALARS_PER_RING);
@@ -525,7 +532,7 @@ impl CoAkitaShape {
         let cx_bl_per_seat = 2u64.checked_mul(l1)?.checked_mul(CO_AKITA_BLIND_HALF)?;
         let b_cx_bl = (max_seats as u64).checked_mul(cx_bl_per_seat)?;
 
-        let mut best: Option<(usize, Self)> = None;
+        let mut best: Option<((usize, usize), Self)> = None;
         for tail_digits in 1..=5usize {
             for out_bits in [11u32, 13, 16, 21] {
                 let (out_digits, sq_out_1) = exact_decomp_params(out_bits);
@@ -591,7 +598,7 @@ impl CoAkitaShape {
                     }
 
                     let half_tail = 1u128 << (tail_bits - 1);
-                    let z_dig_rings = tail_digits * msg_rings + tail_digits_bl * blinder_rings;
+                    let z_dig_rings = tail_digits * msg_rings_base + tail_digits_bl * blinder_rings;
                     let z_dig_rings_r =
                         tail_digits * msg_rings + tail_digits_bl_range * (range_rings + blinder_rings);
                     let out_dig_rings = 2 * kappa_1 * out_digits;
@@ -666,6 +673,7 @@ impl CoAkitaShape {
                         break;
                     }
 
+                    let new_k0_base = sis_rank_ring71_for_tier(beta_b0_sq, 1, tier);
                     let new_k0 = sis_rank_ring71_for_tier(max_b0, 1, tier);
                     let new_k1 = sis_rank_ring71_for_tier(max_ba, 1, tier);
                     if new_k0 == kappa_0 && new_k1 == kappa_1 {
@@ -675,10 +683,13 @@ impl CoAkitaShape {
                             max_seats,
                             kw_rings,
                             kaux_rings,
+                            kaux_rings_base,
                             msg_rings,
+                            msg_rings_base,
                             range_rings,
                             blinder_rings,
                             kappa_0,
+                            kappa_0_base: new_k0_base,
                             kappa_1,
                             b_cx,
                             b_cx_bl,
@@ -704,9 +715,10 @@ impl CoAkitaShape {
                             tail_plan,
                             range_tail_plan,
                         };
-                        let est = cand
-                            .estimate_receipt_bytes(CoAkitaRelation::BooleanActivation)
-                            .max(cand.estimate_receipt_bytes(CoAkitaRelation::BoundedLinearActivation { max_abs: 1 }));
+                        let est = (
+                            cand.estimate_receipt_bytes(CoAkitaRelation::BooleanActivation),
+                            cand.estimate_receipt_bytes(CoAkitaRelation::BoundedLinearActivation { max_abs: 1 }),
+                        );
                         if best.as_ref().is_none_or(|(b, _)| est < *b) {
                             best = Some((est, cand));
                         }
@@ -740,11 +752,19 @@ impl CoAkitaShape {
         GENERAL_LIMBS * self.kaux_rings
     }
 
+    pub const fn kaux_rings_for(&self, rel: CoAkitaRelation) -> usize {
+        if rel.uses_range_bits() { self.kaux_rings } else { self.kaux_rings_base }
+    }
+
+    pub const fn msg_rings_for(&self, rel: CoAkitaRelation) -> usize {
+        if rel.uses_range_bits() { self.msg_rings } else { self.msg_rings_base }
+    }
+
     pub const fn active_msg_rings(&self, rel: CoAkitaRelation) -> usize {
         if rel.uses_range_bits() {
             self.msg_rings + self.range_rings
         } else {
-            self.msg_rings
+            self.msg_rings_base
         }
     }
 
@@ -757,7 +777,7 @@ impl CoAkitaShape {
     }
 
     pub const fn active_tot_rings(&self, rel: CoAkitaRelation) -> usize {
-        self.msg_rings + self.active_narrow_rings(rel)
+        self.msg_rings_for(rel) + self.active_narrow_rings(rel)
     }
 
     pub const fn active_tot_coeffs(&self, rel: CoAkitaRelation) -> usize {
@@ -777,11 +797,15 @@ impl CoAkitaShape {
     }
 
     pub const fn z_dig_rings_for(&self, rel: CoAkitaRelation) -> usize {
-        self.tail_digits * self.msg_rings + self.tail_digits_bl_for(rel) * self.active_narrow_rings(rel)
+        self.tail_digits * self.msg_rings_for(rel) + self.tail_digits_bl_for(rel) * self.active_narrow_rings(rel)
     }
 
     pub const fn n0_rings_for(&self, rel: CoAkitaRelation) -> usize {
         self.z_dig_rings_for(rel) + 2 * self.kappa_1 * self.out_digits
+    }
+
+    pub const fn kappa_0_for(&self, rel: CoAkitaRelation) -> usize {
+        if rel.uses_range_bits() { self.kappa_0 } else { self.kappa_0_base }
     }
 
     pub fn tail_plan_for(&self, rel: CoAkitaRelation) -> &OuterLabPlan {
@@ -791,7 +815,7 @@ impl CoAkitaShape {
     /// Estimated receipt wire size in bytes.
     pub fn estimate_receipt_bytes(&self, rel: CoAkitaRelation) -> usize {
         let header_bytes = 13;
-        let outer_commits = 2 * self.kappa_0 * RING71_WIRE_BYTES;
+        let outer_commits = 2 * self.kappa_0_for(rel) * RING71_WIRE_BYTES;
         let trace_bytes = 8 * CO_AKITA_TRACE_LAMBDA + 2 * CO_AKITA_TRACE_LAMBDA * RING71_WIRE_BYTES;
         let sc_bytes = EXT_BYTES + rel.sumcheck_vars(self.num_vars) * rel.sumcheck_degree() * EXT_BYTES;
         let schnorr_bytes = (rel.final_gate_degree() + rel.final_factor_count() + 1) * EXT_BYTES;
@@ -812,9 +836,11 @@ impl CoAkitaShape {
             self.max_seats as u64,
             self.kw_rings as u64,
             self.kaux_rings as u64,
+            self.kaux_rings_base as u64,
             self.range_rings as u64,
             self.blinder_rings as u64,
             self.kappa_0 as u64,
+            self.kappa_0_base as u64,
             self.kappa_1 as u64,
             self.b_cx,
             self.b_cx_bl,
@@ -1021,7 +1047,8 @@ impl CoAkitaReceipt {
         if tier != shape.tier || num_vars != shape.num_vars || box_trial >= CO_AKITA_MAX_BOX_TRIALS {
             return None;
         }
-        let u_x = (0..shape.kappa_0).map(|_| take_ring(&mut bytes)).collect::<Option<Vec<_>>>()?;
+        let k0_rel = shape.kappa_0_for(relation);
+        let u_x = (0..k0_rel).map(|_| take_ring(&mut bytes)).collect::<Option<Vec<_>>>()?;
         let mut tau = [Fp::ZERO; CO_AKITA_TRACE_LAMBDA];
         for slot in &mut tau {
             let v = u64::from_le_bytes(take(&mut bytes, 8)?.try_into().ok()?);
@@ -1043,7 +1070,7 @@ impl CoAkitaReceipt {
             .collect::<Option<Vec<_>>>()?;
         let gamma_hat = take_ext5(&mut bytes)?;
         let h = [take_ring(&mut bytes)?, take_ring(&mut bytes)?, take_ring(&mut bytes)?];
-        let u_y = (0..shape.kappa_0).map(|_| take_ring(&mut bytes)).collect::<Option<Vec<_>>>()?;
+        let u_y = (0..k0_rel).map(|_| take_ring(&mut bytes)).collect::<Option<Vec<_>>>()?;
         let w_g = [take_ring(&mut bytes)?, take_ring(&mut bytes)?, take_ring(&mut bytes)?];
         let outer_lab = OuterLabProof::from_bytes(shape.tail_plan_for(relation), bytes)?;
         Some(Self {
@@ -2239,7 +2266,9 @@ fn build_trace_duals_and_targets<T: WordChannel>(
         core::array::from_fn(|l| Fp::new(1u64 << (CO_AKITA_LIMB_BITS as usize * l)));
     let radix6: [Fp; GENERAL_LIMBS] =
         core::array::from_fn(|l| Fp::new(1u64 << (DECOMP_BITS as usize * l)));
-    let aux_base = 5 * shape.aux_sc_vars_max();
+    let aux_sc_vars = if rel.uses_range_bits() { shape.aux_sc_vars_max() } else { shape.num_vars };
+    let aux_base = 5 * aux_sc_vars;
+    let kaux_rel = shape.kaux_rings_for(rel);
 
     let mut targets = [Fp::ZERO; CO_AKITA_TRACE_LAMBDA];
     let duals: [Vec<Ring71Ntt>; CO_AKITA_TRACE_LAMBDA] = core::array::from_fn(|copy_idx| {
@@ -2273,8 +2302,8 @@ fn build_trace_duals_and_targets<T: WordChannel>(
             }
         }
 
-        // 2. Auxiliary `Ext5` slot weights (`5 * (num_vars + 5) + 8` `Ext5` slots -> `aux_fp` scalars).
-        let mut aux_fp = vec![Fp::ZERO; shape.kaux_rings * LEAF_SCALARS_PER_RING];
+        // 2. Auxiliary `Ext5` slot weights (`5 * sc_vars + 8` `Ext5` slots -> `aux_fp` scalars).
+        let mut aux_fp = vec![Fp::ZERO; kaux_rel * LEAF_SCALARS_PER_RING];
         let mut add_aux_ext = |slot: usize, scale: Ext5, th: &[Fp; 5]| {
             let d5 = ext5_theta_dual(scale, th);
             for m_limb in 0..5 {
@@ -2313,7 +2342,7 @@ fn build_trace_duals_and_targets<T: WordChannel>(
         }
         for l in 0..GENERAL_LIMBS {
             let rl = radix6[l];
-            for blk in 0..shape.kaux_rings {
+            for blk in 0..kaux_rel {
                 let base = blk * LEAF_SCALARS_PER_RING;
                 let chunk: [Fp; LEAF_SCALARS_PER_RING] =
                     core::array::from_fn(|k| aux_fp[base + k] * rl);
@@ -2367,7 +2396,7 @@ fn build_co_akita_outer_lane(
     let d_out = s.out_digits;
     let active_msg_rings = s.active_msg_rings(rel);
     let tot_rings = s.active_tot_rings(rel);
-    let off_z_bl = d_tail * s.msg_rings;
+    let off_z_bl = d_tail * s.msg_rings_for(rel);
     let off_gtx = s.z_dig_rings_for(rel);
     let off_gty = off_gtx + s.kappa_1 * d_out;
     debug_assert_eq!(off_gty + s.kappa_1 * d_out, n0);
@@ -2380,14 +2409,15 @@ fn build_co_akita_outer_lane(
     };
     let mut rhs_acc = Ring71Acc::ZERO;
 
-    let w_ux: Vec<Ring71Ntt> = (0..s.kappa_0)
+    let k0_rel = s.kappa_0_for(rel);
+    let w_ux: Vec<Ring71Ntt> = (0..k0_rel)
         .map(|r| {
             let w = next_w();
             rhs_acc.add_assign(&w.mul(&u_x[r].to_ntt()));
             w
         })
         .collect();
-    let w_uy: Vec<Ring71Ntt> = (0..s.kappa_0)
+    let w_uy: Vec<Ring71Ntt> = (0..k0_rel)
         .map(|r| {
             let w = next_w();
             rhs_acc.add_assign(&w.mul(&u_y[r].to_ntt()));
@@ -2456,7 +2486,7 @@ fn build_co_akita_outer_lane(
             base_z_coeff[r_idx].scale_fp(radix_tail[d]).to_coeff()
         } else if idx < off_gtx {
             let rel_idx = idx - off_z_bl;
-            let r_idx = s.msg_rings + rel_idx / d_tail_bl;
+            let r_idx = s.msg_rings_for(rel) + rel_idx / d_tail_bl;
             let d = rel_idx % d_tail_bl;
             base_z_coeff[r_idx].scale_fp(radix_tail[d]).to_coeff()
         } else if idx < off_gty {
@@ -2464,7 +2494,7 @@ fn build_co_akita_outer_lane(
             let r_t = col / d_out;
             let d = col % d_out;
             let mut acc = Ring71Acc::ZERO;
-            for r in 0..s.kappa_0 {
+            for r in 0..k0_rel {
                 acc.add_assign(&params.b0_ntt[r][col].mul(&w_ux[r]));
             }
             let sub_term = neg_c_wt1[r_t].scale_fp(radix_out[d]);
@@ -2475,7 +2505,7 @@ fn build_co_akita_outer_lane(
             let r_t = col / d_out;
             let d = col % d_out;
             let mut acc = Ring71Acc::ZERO;
-            for r in 0..s.kappa_0 {
+            for r in 0..k0_rel {
                 acc.add_assign(&params.b0_ntt[r][col].mul(&w_uy[r]));
             }
             let sub_term = neg_wt1[r_t].scale_fp(radix_out[d]);
@@ -2608,8 +2638,8 @@ pub fn verify_co_akita71(
         || receipt.relation != rel
         || receipt.num_vars != s.num_vars
         || receipt.box_trial >= CO_AKITA_MAX_BOX_TRIALS
-        || receipt.u_x.len() != s.kappa_0
-        || receipt.u_y.len() != s.kappa_0
+        || receipt.u_x.len() != s.kappa_0_for(rel)
+        || receipt.u_y.len() != s.kappa_0_for(rel)
         || receipt.sumcheck_rounds.len() != sc_vars
         || receipt.sumcheck_rounds.iter().any(|r| r.len() != sc_deg)
         || receipt.schnorr_cross_terms.len() != gate_deg
@@ -2783,15 +2813,16 @@ fn pack_seat_msg_rings(
         }
     }
 
-    let mut aux_fp = vec![Fp::ZERO; shape.kaux_rings * LEAF_SCALARS_PER_RING];
+    let kaux_rel = shape.kaux_rings_for(rel);
+    let mut aux_fp = vec![Fp::ZERO; kaux_rel * LEAF_SCALARS_PER_RING];
     for (slot, e) in aux_ext5.iter().enumerate() {
         for m in 0..5 {
             aux_fp[5 * slot + m] = e.0[m];
         }
     }
-    let mut aux_split = vec![vec![Ring71Coeff::ZERO; shape.kaux_rings]; GENERAL_LIMBS];
+    let mut aux_split = vec![vec![Ring71Coeff::ZERO; kaux_rel]; GENERAL_LIMBS];
     let mut tmp = [Ring71Coeff::ZERO; GENERAL_LIMBS];
-    for blk in 0..shape.kaux_rings {
+    for blk in 0..kaux_rel {
         let base = blk * LEAF_SCALARS_PER_RING;
         let mut raw = [Fp::ZERO; DEG71];
         raw[..LEAF_SCALARS_PER_RING].copy_from_slice(&aux_fp[base..base + LEAF_SCALARS_PER_RING]);
@@ -3039,8 +3070,9 @@ pub fn prove_co_akita71_audited(
     run_pre_open_witness_gate(&mut bdoz, &w_auth, range_bits_auth.as_ref(), stmt, rng, fault, telemetry)?;
 
     // Phase 1: Blinded Homomorphic `Ring71` Commitment (`0` MPC hashes, Guardrail 4!).
-    let aux_ext_len = s.aux_ext_len();
-    let aux_base = 5 * s.aux_sc_vars_max();
+    let aux_sc_vars = if rel.uses_range_bits() { s.aux_sc_vars_max() } else { s.num_vars };
+    let aux_ext_len = 5 * aux_sc_vars + 8;
+    let aux_base = 5 * aux_sc_vars;
     let active_msg_rings = s.active_msg_rings(rel);
     let tot_rings = s.active_tot_rings(rel);
     let tot_coeffs = s.active_tot_coeffs(rel);
@@ -3162,7 +3194,7 @@ pub fn prove_co_akita71_audited(
         decompose_balanced71_into(&t_x[r], s.out_bits, &mut g_tx[r * s.out_digits..(r + 1) * s.out_digits]);
     }
     let g_tx_ntt: Vec<Ring71Ntt> = g_tx.iter().map(Ring71Coeff::to_ntt).collect();
-    let u_x: Vec<Ring71Coeff> = (0..s.kappa_0).map(|r| dot71(&params.b0_ntt[r], &g_tx_ntt)).collect();
+    let u_x: Vec<Ring71Coeff> = (0..s.kappa_0_for(stmt.relation)).map(|r| dot71(&params.b0_ntt[r], &g_tx_ntt)).collect();
 
     // Compute and open `tau[0..3] = Tr(g_l)` via BDOZ.
     let mut tau_shares = vec![vec![Ext5::ZERO; CO_AKITA_TRACE_LAMBDA]; num_seats];
@@ -3756,7 +3788,7 @@ pub fn prove_co_akita71_audited(
         let mut seat_y_rings = vec![vec![Ring71Coeff::ZERO; tot_rings]; num_seats];
         let mut y_coeff_shares = vec![vec![Ext5::ZERO; tot_coeffs]; num_seats];
         for r_idx in 0..tot_rings {
-            let mh = if r_idx < s.msg_rings { s.mask_half } else { mh_narrow };
+            let mh = if r_idx < s.msg_rings_for(rel) { s.mask_half } else { mh_narrow };
             for k in 0..DEG71 {
                 let y_val = uniform_i64_half_open(rng, mh);
                 let mut prev_s = 0i64;
@@ -3800,7 +3832,7 @@ pub fn prove_co_akita71_audited(
             decompose_balanced71_into(&t_y[r], s.out_bits, &mut g_ty[r * s.out_digits..(r + 1) * s.out_digits]);
         }
         let g_ty_ntt: Vec<Ring71Ntt> = g_ty.iter().map(Ring71Coeff::to_ntt).collect();
-        let u_y: Vec<Ring71Coeff> = (0..s.kappa_0).map(|r| dot71(&params.b0_ntt[r], &g_ty_ntt)).collect();
+        let u_y: Vec<Ring71Coeff> = (0..s.kappa_0_for(stmt.relation)).map(|r| dot71(&params.b0_ntt[r], &g_ty_ntt)).collect();
 
         let wg_auth = bdoz.authenticate_shares(wg_shares);
         let wg_opened = bdoz.open_batch(OpenPhase::General, &wg_auth, rng, fault)?;
@@ -3821,7 +3853,7 @@ pub fn prove_co_akita71_audited(
         let z_auth = y_coeff_auth.add(&cx_auth);
 
         // Guardrail 3: MPC Pre-Open Dual-Box Bound Check! Zero coordinates of `z` opened if `!accepted`!
-        let msg_coeffs = s.msg_rings * DEG71;
+        let msg_coeffs = s.msg_rings_for(rel) * DEG71;
         let z_msg_auth = z_auth.slice_range(0, msg_coeffs);
         let z_bl_auth = z_auth.slice_range(msg_coeffs, tot_coeffs);
         let accepted =
@@ -3842,12 +3874,12 @@ pub fn prove_co_akita71_audited(
         // Assemble round-0 `OuterLab` witness `W_0 = (z_msg_dig || z_narrow_dig || g_tx || g_ty)`.
         let mut w0 = Vec::with_capacity(s.n0_rings_for(rel));
         let mut dig_msg_buf = vec![Ring71Coeff::ZERO; s.tail_digits];
-        for zr in &z_rings[..s.msg_rings] {
+        for zr in &z_rings[..s.msg_rings_for(rel)] {
             decompose_balanced71_into(zr, s.tail_bits, &mut dig_msg_buf);
             w0.extend_from_slice(&dig_msg_buf);
         }
         let mut dig_bl_buf = vec![Ring71Coeff::ZERO; tail_digits_narrow];
-        for zr in &z_rings[s.msg_rings..] {
+        for zr in &z_rings[s.msg_rings_for(rel)..] {
             decompose_balanced71_into(zr, s.tail_bits, &mut dig_bl_buf);
             w0.extend_from_slice(&dig_bl_buf);
         }
@@ -4507,7 +4539,7 @@ mod tests {
                 decompose_balanced71_into(&t_y[r], s.out_bits, &mut g_ty[r * s.out_digits..(r + 1) * s.out_digits]);
             }
             let g_ty_ntt: Vec<Ring71Ntt> = g_ty.iter().map(Ring71Coeff::to_ntt).collect();
-            let u_y: Vec<Ring71Coeff> = (0..s.kappa_0).map(|r| dot71(&params.b0_ntt[r], &g_ty_ntt)).collect();
+            let u_y: Vec<Ring71Coeff> = (0..s.kappa_0_for(rel)).map(|r| dot71(&params.b0_ntt[r], &g_ty_ntt)).collect();
             let wg_auth_tmp = bdoz.authenticate_shares(wg_shares);
             let wg_opened = bdoz.open_batch(OpenPhase::General, &wg_auth_tmp, &mut rng, None).unwrap();
             let w_g: [Ring71Coeff; CO_AKITA_TRACE_LAMBDA] = core::array::from_fn(|l| {
@@ -4523,7 +4555,7 @@ mod tests {
             }
             let c_coeff = sample_chal71_for_tier(&mut cand_tr, b"coakita71/c-open", &[box_trial], s.tier);
             let z_auth = y_coeff_auth.add(&mul_auth_rings_by_public_chal(&x_coeff_auth, &c_coeff));
-            let msg_coeffs = s.msg_rings * DEG71;
+            let msg_coeffs = s.msg_rings_for(rel) * DEG71;
             if !mpc_pre_open_dual_box_check(
                 &mut bdoz,
                 &z_auth.slice_range(0, msg_coeffs),
@@ -4546,12 +4578,12 @@ mod tests {
             }
             let mut w0 = Vec::with_capacity(s.n0_rings_for(rel));
             let mut dig_msg_buf = vec![Ring71Coeff::ZERO; s.tail_digits];
-            for zr in &z_rings[..s.msg_rings] {
+            for zr in &z_rings[..s.msg_rings_for(rel)] {
                 decompose_balanced71_into(zr, s.tail_bits, &mut dig_msg_buf);
                 w0.extend_from_slice(&dig_msg_buf);
             }
             let mut dig_bl_buf = vec![Ring71Coeff::ZERO; tail_digits_narrow];
-            for zr in &z_rings[s.msg_rings..] {
+            for zr in &z_rings[s.msg_rings_for(rel)..] {
                 decompose_balanced71_into(zr, s.tail_bits, &mut dig_bl_buf);
                 w0.extend_from_slice(&dig_bl_buf);
             }
@@ -4626,7 +4658,7 @@ mod tests {
         assert!(rec28.wire_bytes() < 65_536);
         verify_co_akita71(&params, &stmt28, &rec28).unwrap();
 
-        // 3. Exact `REVIEW_03` #1 negative counterexample: `num_vars = 6`, `(1, 2)`, `w[x] = 2` everywhere,
+        // 3. Negative aggregate-range counterexample: `num_vars = 6`, `(1, 2)`, `w[x] = 2` everywhere,
         //    `BoundedLinearActivation { max_abs: 1 }`, and `linear_claims = []` -> MUST REJECT with `0` commitments!
         let out_of_range_w2 = vec![2i64; 64];
         let shares_w2 = share_witness_smudged40_with_rng(&out_of_range_w2, 1, 2, &mut rng).unwrap();
