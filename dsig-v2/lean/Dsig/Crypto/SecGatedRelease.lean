@@ -75,18 +75,20 @@ def worstCaseAcceptedNoise
   k * ring71InfExpansion * eta * (eSkBound + skBound) + eta
 
 /-- **Shipped `Ring71` Noise Safety Theorem (`shipped_profiles_noise_lt_quarter_p61`).**
-Verifies that both `CompactEveryday` (`k = 4, w_φ = 7`) and `Standard128` (`k = 8, w_φ = 11`)
-across `(2, 3)`, `(3, 5)`, and `(5, 8)` (using upper bounds exceeding the exact centered-point
-Vandermonde `max_row_tail_l1` and `max_lambda_l1`) stay strictly below `⌊p61 / 4⌋` with over
-`200×` safety margin! -/
+Verifies that both BKZ-hardened `CompactEveryday` (`k = 31, η = 4, β_r = 5, w_φ = 32`) and
+`Standard128` (`k = 43, η = 4, β_r = 5, w_φ = 32`) across `(2, 2)`, `(2, 3)`, `(3, 5)`, and `(5, 8)`
+(with exact centered-point Vandermonde `max_row_tail_l1` and `max_lambda_l1` bounds, `~4.0×` margin
+at `(5, 8)` `Standard128` and `> 80,000×` margin at `(3, 5)`) stay strictly below `⌊p61 / 4⌋`. -/
 theorem shipped_profiles_noise_lt_quarter_p61 :
-    -- (2, 3): x ∈ {1, -1, 2}, max_row_tail_l1 = 2, Δ = 6, max_lambda_l1 ≤ 24
-    worstCaseAcceptedNoise 8 3 2 3 11 2 24 < quarterP61 ∧
-    -- (3, 5): x ∈ {1, -1, 2, -2, 3}, max_row_tail_l1 = 3 + 9 = 12, Δ = 120, max_lambda_l1 ≤ 1800
-    worstCaseAcceptedNoise 8 5 2 3 11 12 1800 < quarterP61 ∧
-    -- (5, 8): x ∈ {±1, ±2, ±3, ±4}, max_row_tail_l1 = 4+16+64+256 = 340, Δ = 40320, max_lambda_l1 ≤ 6000000
-    worstCaseAcceptedNoise 8 8 2 3 11 340 6000000 < quarterP61 ∧
-    worstCaseAcceptedNoise 4 8 2 3 7 340 6000000 < quarterP61 := by
+    -- (2, 2): x ∈ {1, -1}, max_row_tail_l1 = 1, Δ = 2, max_lambda_l1 = 2
+    worstCaseAcceptedNoise 43 2 4 5 32 1 2 < quarterP61 ∧
+    -- (2, 3): x ∈ {1, -1, 2}, max_row_tail_l1 = 2, Δ = 6, max_lambda_l1 = 18
+    worstCaseAcceptedNoise 43 3 4 5 32 2 18 < quarterP61 ∧
+    -- (3, 5): x ∈ {1, -1, 2, -2, 3}, max_row_tail_l1 = 3 + 9 = 12, Δ = 120, max_lambda_l1 = 840
+    worstCaseAcceptedNoise 43 5 4 5 32 12 840 < quarterP61 ∧
+    -- (5, 8): x ∈ {±1, ±2, ±3, ±4}, max_row_tail_l1 = 4+16+64+256 = 340, Δ = 40320, max_lambda_l1 = 403200
+    worstCaseAcceptedNoise 43 8 4 5 32 340 403200 < quarterP61 ∧
+    worstCaseAcceptedNoise 31 8 4 5 32 340 403200 < quarterP61 := by
   decide
 
 /-! ## 2. Linear Dealer-Free `(t, N)` DKG & `SEC` Everywhere-Short Sharing (`arXiv:2611.30063`) -/
@@ -484,24 +486,158 @@ theorem accepted_partial_satisfies_linear_commitment_and_norm {k : Nat}
         t * (q : Int) at ht
       omega
 
-/-- Offline Dual-Regev ciphertext `(u, v)` encrypted to `b_id = B * φ(id)` under scaling `Δ`. -/
+/-- Power-basis element `c_0 + c_1 X + ... + c_{69} X^{69}` of `Ring71 = Z[X] / Φ_71(X)`. -/
+abbrev Ring71Elem : Type := Fin deg71 → Int
+
+/-- Cyclic degree-`71` convolution coefficient `h_m = ∑_{u < 70} a_{(m + 71 - u) % 71} * b_u`. -/
+def ring71CyclicCoeff (a b : Ring71Elem) (m : Nat) : Int :=
+  qsumInt deg71 (fun u =>
+    let i := (m + 71 - u.val) % 71
+    if hi : i < deg71 then a ⟨i, hi⟩ * b u else 0)
+
+/-- Exact `Ring71` product `(a * b)_c = h_c - h_{70}` reduced modulo `Φ_71(X) = 1 + X + ... + X^{70}`. -/
+def ring71Mul (a b : Ring71Elem) : Ring71Elem :=
+  fun c => ring71CyclicCoeff a b c.val - ring71CyclicCoeff a b deg71
+
+/-- Adjoint power-basis map `adj₀(a)` for `Ring71` coefficient-0 bilinear pairing:
+`(a * b)_0 = a_0 b_0 - a_{69} b_1 + ∑_{u=2}^{69} (a_{71 - u} - a_{70 - u}) b_u = ∑_{u < 70} adj₀(a)_u * b_u`. -/
+def ring71Adj0 (a : Ring71Elem) (u : Fin deg71) : Int :=
+  if h0 : u.val = 0 then
+    a ⟨0, by decide⟩
+  else if h1 : u.val = 1 then
+    -(a ⟨69, by decide⟩)
+  else
+    have hu : u.val < 70 := u.isLt
+    a ⟨71 - u.val, by change 71 - u.val < 70; omega⟩ -
+      a ⟨70 - u.val, by change 70 - u.val < 70; omega⟩
+
+/-- Direct coefficient-0 bilinear form `(a * b)_0` over `Ring71` (`dot71_coeff0` in Rust). -/
+def ring71Dot0 (a b : Ring71Elem) : Int :=
+  qsumInt deg71 (fun u => ring71Adj0 a u * b u)
+
+theorem ring71Dot0_eq_ring71Mul_zero (a b : Ring71Elem) :
+    ring71Dot0 a b = ring71Mul a b ⟨0, by decide⟩ := by
+  unfold ring71Dot0 ring71Mul ring71CyclicCoeff
+  have hsub : ∀ (n : Nat) (f g : Fin n → Int),
+      qsumInt n f - qsumInt n g = qsumInt n (fun u => f u - g u) := by
+    intro n f g
+    induction n with
+    | zero => rfl
+    | succ m ih => simp only [qsumInt, ← ih (fun u => f u.castSucc) (fun u => g u.castSucc)]; omega
+  rw [hsub]
+  apply qsumInt_congr; intro u
+  have hu : u.val < 70 := u.isLt
+  unfold ring71Adj0
+  by_cases h0 : u.val = 0
+  · simp [h0, deg71]
+  · by_cases h1 : u.val = 1
+    · simp [h1, deg71, Int.neg_mul]
+    · have hm1 : (0 + 71 - u.val) % 71 = 71 - u.val := by omega
+      have hm2 : (deg71 + 71 - u.val) % 71 = 70 - u.val := by unfold deg71; omega
+      have hlt1 : 71 - u.val < deg71 := by unfold deg71; omega
+      have hlt2 : 70 - u.val < deg71 := by unfold deg71; omega
+      simp [h0, h1, hm1, hm2, hlt1, hlt2, Int.sub_mul]
+
+theorem ring71Adj0_natAbs_le (a : Ring71Elem) (bA : Nat)
+    (hA : ∀ i : Fin deg71, (a i).natAbs ≤ bA) (u : Fin deg71) :
+    (ring71Adj0 a u).natAbs ≤ 2 * bA := by
+  have hu : u.val < 70 := u.isLt
+  by_cases h0 : u.val = 0
+  · simp only [ring71Adj0, h0, ↓reduceDIte]
+    have := hA ⟨0, by decide⟩; omega
+  · by_cases h1 : u.val = 1
+    · simp [ring71Adj0, h1]
+      have := hA ⟨69, by decide⟩; omega
+    · simp only [ring71Adj0, h0, h1, ↓reduceDIte]
+      have hi1 : 71 - u.val < deg71 := by change 71 - u.val < 70; omega
+      have hi2 : 70 - u.val < deg71 := by change 70 - u.val < 70; omega
+      have htri := Int.natAbs_add_le (a ⟨71 - u.val, hi1⟩) (-(a ⟨70 - u.val, hi2⟩))
+      rw [Int.natAbs_neg] at htri
+      have h1' := hA ⟨71 - u.val, hi1⟩
+      have h2' := hA ⟨70 - u.val, hi2⟩
+      omega
+
+/-- **Mechanized `Ring71` Power-Basis Expansion Bound (`ring71Mul_coeff_natAbs_le`).**
+Every coefficient `(a * b)_c` modulo `Φ_71(X)` satisfies `|(a * b)_c| ≤ 140 * ‖a‖_∞ * ‖b‖_∞`
+(`ring71InfExpansion = 2 * deg71 = 140`), and `|(a * b)_0| ≤ 140 * ‖a‖_∞ * ‖b‖_∞`. -/
+theorem ring71Mul_coeff_natAbs_le (a b : Ring71Elem) (bA bB : Nat)
+    (hA : ∀ i : Fin deg71, (a i).natAbs ≤ bA)
+    (hB : ∀ j : Fin deg71, (b j).natAbs ≤ bB)
+    (c : Fin deg71) :
+    (ring71Mul a b c).natAbs ≤ ring71InfExpansion * bA * bB := by
+  have hcyc : ∀ m : Nat, (ring71CyclicCoeff a b m).natAbs ≤ deg71 * (bA * bB) := by
+    intro m
+    unfold ring71CyclicCoeff
+    refine Nat.le_trans (qsumInt_natAbs_le deg71 _) ?_
+    apply qsum_le_mul; intro u
+    dsimp only
+    split
+    · rw [Int.natAbs_mul]; exact Nat.mul_le_mul (hA _) (hB u)
+    · simp
+  unfold ring71Mul ring71InfExpansion
+  have h1 := hcyc c.val
+  have h2 := hcyc deg71
+  have htri := Int.natAbs_add_le (ring71CyclicCoeff a b c.val) (-ring71CyclicCoeff a b deg71)
+  rw [Int.natAbs_neg] at htri
+  have halg : deg71 * (bA * bB) + deg71 * (bA * bB) = 2 * deg71 * bA * bB := by
+    simp only [Nat.mul_assoc]; omega
+  omega
+
+theorem ring71Dot0_natAbs_le (a b : Ring71Elem) (bA bB : Nat)
+    (hA : ∀ i : Fin deg71, (a i).natAbs ≤ bA)
+    (hB : ∀ j : Fin deg71, (b j).natAbs ≤ bB) :
+    (ring71Dot0 a b).natAbs ≤ ring71InfExpansion * bA * bB := by
+  rw [ring71Dot0_eq_ring71Mul_zero]
+  exact ring71Mul_coeff_natAbs_le a b bA bB hA hB ⟨0, by decide⟩
+
+/-- Canonical row-major index `row * 70 + c` in `Fin (k * deg71)`. -/
+def ring71FlatIdx {k : Nat} (row : Fin k) (c : Fin deg71) : Fin (k * deg71) :=
+  ⟨row.val * deg71 + c.val, by
+    have h1 : (row.val + 1) * deg71 ≤ k * deg71 := Nat.mul_le_mul_right deg71 row.isLt
+    rw [Nat.add_mul, Nat.one_mul] at h1; have hc := c.isLt; omega⟩
+
+/-- Extract module row `z / 70` in `Fin k` from `z : Fin (k * deg71)`. -/
+def ring71UnflatRow {k : Nat} (z : Fin (k * deg71)) : Fin k :=
+  ⟨z.val / deg71, Nat.div_lt_of_lt_mul (Nat.lt_of_lt_of_eq z.isLt (Nat.mul_comm k deg71))⟩
+
+/-- Extract polynomial coefficient index `z % 70` in `Fin deg71` from `z : Fin (k * deg71)`. -/
+def ring71UnflatCol {k : Nat} (z : Fin (k * deg71)) : Fin deg71 :=
+  ⟨z.val % deg71, Nat.mod_lt _ (by decide)⟩
+
+theorem ring71UnflatRow_flatIdx {k : Nat} (row : Fin k) (c : Fin deg71) :
+    ring71UnflatRow (ring71FlatIdx row c) = row := by
+  apply Fin.ext; dsimp [ring71UnflatRow, ring71FlatIdx]
+  rw [Nat.mul_comm row.val deg71, Nat.mul_add_div (by decide),
+      Nat.div_eq_zero_iff.mpr (Or.inr c.isLt), Nat.add_zero]
+
+theorem ring71UnflatCol_flatIdx {k : Nat} (row : Fin k) (c : Fin deg71) :
+    ring71UnflatCol (ring71FlatIdx row c) = c := by
+  apply Fin.ext; dsimp [ring71UnflatCol, ring71FlatIdx]
+  rw [Nat.mul_comm row.val deg71, Nat.mul_add_mod, Nat.mod_eq_of_lt c.isLt]
+
+/-- Offline Dual-Regev `Ring71` ciphertext `(u, v)` encrypted to `b_id = B * φ(id)` under scaling `Δ`
+(`u ∈ Ring71^k` represented in the `adj₀` dual basis and `v ∈ Int` carrying bit coefficient `0`). -/
 structure OfflineGatedCt (k : Nat) where
-  u : Fin k → Int
+  u : Fin k → Ring71Elem
   v : Int
 
-/-- Offline encryption of a message bit `msg : Bool` under public `(aMat, bId, delta)` and short
-coins `(r, eU, eV)`. -/
-def encryptBit {k : Nat} (q : Nat) (aMat : Fin k → Fin k → Int)
-    (bId : Fin k → Int) (delta : Int)
-    (r eU : Fin k → Int) (eV : Int) (msg : Bool) : OfflineGatedCt k :=
-  { u := fun col => qsumInt k (fun row => aMat row col * r row) + eU col
-    v := qsumInt k (fun row => (delta * bId row) * r row) + eV +
+/-- Offline `Ring71` encryption of a message bit `msg : Bool` under public `(aMat, bId, delta)` and
+short `Ring71` coins `(r, eU : Fin k → Ring71Elem)` and scalar carrier noise `eV : Int`. -/
+def encryptBit {k : Nat} (q : Nat)
+    (aMat : Fin (k * deg71) → Fin (k * deg71) → Int)
+    (bId : Fin (k * deg71) → Int) (delta : Int)
+    (r eU : Fin k → Ring71Elem) (eV : Int) (msg : Bool) : OfflineGatedCt k :=
+  { u := fun col j =>
+      qsumInt k (fun row =>
+        qsumInt deg71 (fun i => aMat (ring71FlatIdx row i) (ring71FlatIdx col j) * ring71Adj0 (r row) i)) +
+      ring71Adj0 (eU col) j
+    v := qsumInt k (fun row => ring71Dot0 (r row) (fun i => delta * bId (ring71FlatIdx row i))) + eV +
          (if msg then ((q / 2 : Nat) : Int) else 0) }
 
-/-- Local `O(1)` threshold decryption of an `OfflineGatedCt` using the single aggregated slot key
-`skId : Fin k → Int`. -/
-def decryptBit {k : Nat} (q : Nat) (skId : Fin k → Int) (ct : OfflineGatedCt k) : Bool :=
-  let noisy := ct.v - qsumInt k (fun col => skId col * ct.u col)
+/-- Local `O(1)` threshold decryption of an `OfflineGatedCt` over `Ring71^k` using the single
+aggregated slot key `skId : Fin (k * deg71) → Int` (`k` elements of `Ring71`). -/
+def decryptBit {k : Nat} (q : Nat) (skId : Fin (k * deg71) → Int) (ct : OfflineGatedCt k) : Bool :=
+  let noisy := ct.v - qsumInt k (fun col => qsumInt deg71 (fun j => skId (ring71FlatIdx col j) * ct.u col j))
   decide (q / 4 < (centeredMod q noisy).natAbs)
 
 private theorem bilinear_transpose_swap (k : Nat)
@@ -520,6 +656,44 @@ private theorem bilinear_transpose_swap (k : Nat)
       (fun col : Fin k => y row * (aMat row col * x col)) := by
     funext col; exact Int.mul_comm _ _
   rw [h2, qsumInt_mul_left, Int.mul_comm]
+
+private theorem qsumInt_cast_eq {n m : Nat} (h : n = m) (G : Fin m → Int) :
+    qsumInt n (fun i => G ⟨i.val, h ▸ i.isLt⟩) = qsumInt m G := by
+  subst h; rfl
+
+private theorem qsumInt_add_split (a b : Nat) (G : Fin (a + b) → Int) :
+    qsumInt (a + b) G =
+      qsumInt a (fun x => G ⟨x.val, by omega⟩) +
+      qsumInt b (fun y => G ⟨a + y.val, by omega⟩) := by
+  induction b with
+  | zero => simp [qsumInt]
+  | succ b₀ ihb =>
+    have heq : a + b₀ + 1 = a + (b₀ + 1) := by omega
+    rw [← qsumInt_cast_eq heq G]
+    simp only [qsumInt]
+    have hih := ihb (fun z => G ⟨z.val, by omega⟩)
+    have hcs : (qsumInt (a + b₀) fun i => G ⟨i.castSucc.val, by omega⟩) =
+        (qsumInt (a + b₀) fun z => G ⟨z.val, by omega⟩) := rfl
+    rw [hcs, hih]
+    dsimp [Fin.last, Fin.castSucc]
+    omega
+
+theorem qsumInt_prod_deg71_split (k : Nat) (F : Fin (k * deg71) → Int) :
+    qsumInt k (fun row => qsumInt deg71 (fun c => F (ring71FlatIdx row c))) =
+    qsumInt (k * deg71) F := by
+  induction k with
+  | zero => rfl
+  | succ k₀ ih =>
+    simp only [qsumInt]
+    let F₀ : Fin (k₀ * deg71) → Int := fun z =>
+      F ⟨z.val, Nat.lt_of_lt_of_le z.isLt (Nat.mul_le_mul_right deg71 (Nat.le_succ k₀))⟩
+    have hhead : qsumInt k₀ (fun row => qsumInt deg71 (fun c => F (ring71FlatIdx row.castSucc c))) =
+        qsumInt (k₀ * deg71) F₀ := ih F₀
+    rw [hhead]
+    have hmulEq : k₀ * deg71 + deg71 = (k₀ + 1) * deg71 := by
+      rw [Nat.add_mul, Nat.one_mul]
+    rw [← qsumInt_cast_eq hmulEq F, qsumInt_add_split (k₀ * deg71) deg71]
+    dsimp [F₀, ring71FlatIdx, Fin.last]
 
 private theorem decodeBit_of_small_noise {q : Nat} (hq : 8 ≤ q)
     (msg : Bool) (noisy err : Int)
@@ -553,165 +727,216 @@ private theorem decodeBit_of_small_noise {q : Nat} (hq : 8 ≤ q)
     · have hgt : q / 4 < (target - (q : Int)).natAbs := by dsimp [target]; omega
       exact decide_eq_true hgt
 
-/-- **`O(1)` Multi-Payload Slot-Key Homomorphism & Unconditional Accepted-Share Decryption Theorem
-(`o1_slot_key_unlocks_all_M_payloads`).**
-Once `S` active seats output partial shares passing `partialVerifyBool` (zero NIZKs!) and any
+/-- **`O(1)` Multi-Payload `Ring71` Slot-Key Homomorphism & Unconditional Accepted-Share Decryption
+Theorem (`o1_slot_key_unlocks_all_M_payloads`).**
+Over `Ring71^k` (`k * deg71` flattened module coordinates with proven `ring71InfExpansion = 140`),
+once `S` active seats output partial shares passing `partialVerifyBool` (zero NIZKs!) and any
 combiner aggregates **one** compact slot key `sk_id = ∑_{u < S} λ_u z_S^{(u)}` (`O(1)` size and
 `O(1)` quorum work independent of `M`), `decryptBit q sk_id` **unconditionally recovers every one
-of `M` independent offline ciphertexts** `m : Fin M` whenever the concrete noise budget
-`k * (lamL1 * (betaPert + bZE) + lamL1 * bZS) * eta + eta < q / 4` holds! -/
+of `M` independent offline `Ring71` ciphertexts** `m : Fin M` whenever the exact Rust noise budget
+`k * ring71InfExpansion * eta * (lamL1 * (betaPert + bZE) + lamL1 * bZS) + eta < q / 4` holds! -/
 theorem o1_slot_key_unlocks_all_M_payloads {k S M : Nat}
     (q bZS bZE betaPert eta lamL1 : Nat) (hq : 8 ≤ q)
-    (aMat : Fin k → Fin k → Int)
-    (bId : Fin k → Int) (delta : Int)
-    (abortKeys : Fin S → Fin k → Int)
+    (aMat : Fin (k * deg71) → Fin (k * deg71) → Int)
+    (bId : Fin (k * deg71) → Int) (delta : Int)
+    (abortKeys : Fin S → Fin (k * deg71) → Int)
     (lam : Fin S → Int)
     (hLamL1 : qsum S (fun u => (lam u).natAbs) ≤ lamL1)
-    (hAbortRecon : ∀ row : Fin k,
+    (hAbortRecon : ∀ row : Fin (k * deg71),
       qsumInt S (fun u => lam u * abortKeys u row) = delta * bId row)
-    (partials : Fin S → PartialShare k)
+    (partials : Fin S → PartialShare (k * deg71))
     (hAllVerified : ∀ u : Fin S,
       partialVerifyBool q bZS bZE betaPert aMat (abortKeys u) (partials u) = true)
-    (hNoiseBudget : k * (lamL1 * (betaPert + bZE) + lamL1 * bZS) * eta + eta < q / 4)
-    -- Arbitrary batch of `M` offline ciphertexts sealed independently to `bId`:
-    (rBatch eUBatch : Fin M → Fin k → Int)
+    (hNoiseBudget :
+      k * ring71InfExpansion * eta * (lamL1 * (betaPert + bZE) + lamL1 * bZS) + eta < q / 4)
+    -- Arbitrary batch of `M` offline `Ring71^k` ciphertexts sealed independently to `bId`:
+    (rBatch eUBatch : Fin M → Fin k → Ring71Elem)
     (eVBatch : Fin M → Int)
     (msgs : Fin M → Bool)
-    (hR : ∀ (m : Fin M) (row : Fin k), (rBatch m row).natAbs ≤ eta)
-    (hEU : ∀ (m : Fin M) (col : Fin k), (eUBatch m col).natAbs ≤ eta)
+    (hR : ∀ (m : Fin M) (row : Fin k) (c : Fin deg71), (rBatch m row c).natAbs ≤ eta)
+    (hEU : ∀ (m : Fin M) (col : Fin k) (c : Fin deg71), (eUBatch m col c).natAbs ≤ eta)
     (hEV : ∀ m : Fin M, (eVBatch m).natAbs ≤ eta) :
-    let skId : Fin k → Int := fun col => qsumInt S (fun u => lam u * (partials u).zS col)
+    let skId : Fin (k * deg71) → Int := fun col => qsumInt S (fun u => lam u * (partials u).zS col)
     ∀ m : Fin M,
       decryptBit q skId
         (encryptBit q aMat bId delta (rBatch m) (eUBatch m) (eVBatch m) (msgs m)) = msgs m := by
   classical
   intro skId m
+  let idx (row : Fin k) (c : Fin deg71) : Fin (k * deg71) := ring71FlatIdx row c
   -- Extract witness `deltaP u` from each accepted share `u : Fin S`.
   have hextract := fun u =>
     accepted_partial_satisfies_linear_commitment_and_norm q bZS bZE betaPert
       aMat (abortKeys u) (partials u) (hAllVerified u)
-  let deltaP : Fin S → Fin k → Int := fun u => Classical.choose (hextract u).2.2
+  let deltaP : Fin S → Fin (k * deg71) → Int := fun u => Classical.choose (hextract u).2.2
   have hdelta_spec : ∀ u : Fin S,
-      (∀ r : Fin k, (deltaP u r).natAbs ≤ betaPert) ∧
-      (∀ r : Fin k,
+      (∀ r : Fin (k * deg71), (deltaP u r).natAbs ≤ betaPert) ∧
+      (∀ r : Fin (k * deg71),
         ModEqQ (q : Int)
-          (qsumInt k (fun c => aMat r c * (partials u).zS c))
+          (qsumInt (k * deg71) (fun c => aMat r c * (partials u).zS c))
           (abortKeys u r + (deltaP u r - (partials u).zE r))) :=
     fun u => Classical.choose_spec (hextract u).2.2
-  let eSk : Fin k → Int := fun row =>
+  let eSk : Fin (k * deg71) → Int := fun row =>
     qsumInt S (fun u => lam u * (deltaP u row - (partials u).zE row))
-  -- 1. Prove `A * skId ≡ Δ * bId + eSk (mod q)` row-by-row.
-  have hAsk : ∀ row : Fin k,
+  have hSplitSum : ∀ (F : Fin (k * deg71) → Int),
+      qsumInt k (fun row => qsumInt deg71 (fun c => F (idx row c))) = qsumInt (k * deg71) F :=
+    qsumInt_prod_deg71_split k
+  -- 1. Prove `A * skId ≡ Δ * bId + eSk (mod q)` entry-by-entry.
+  have hAsk : ∀ r : Fin (k * deg71),
       ModEqQ (q : Int)
-        (qsumInt k (fun col => aMat row col * skId col))
-        (delta * bId row + eSk row) := by
-    intro row
-    have hswap : qsumInt k (fun col => aMat row col * skId col) =
-        qsumInt S (fun u => lam u * qsumInt k (fun col => aMat row col * (partials u).zS col)) := by
+        (qsumInt (k * deg71) (fun c => aMat r c * skId c))
+        (delta * bId r + eSk r) := by
+    intro r
+    have hswap : qsumInt (k * deg71) (fun c => aMat r c * skId c) =
+        qsumInt S (fun u => lam u * qsumInt (k * deg71) (fun c => aMat r c * (partials u).zS c)) := by
       dsimp [skId]
-      have h1 : (fun col : Fin k => aMat row col * qsumInt S (fun u => lam u * (partials u).zS col)) =
-          (fun col : Fin k => qsumInt S (fun u => lam u * (aMat row col * (partials u).zS col))) := by
-        funext col
+      have h1 : (fun c : Fin (k * deg71) => aMat r c * qsumInt S (fun u => lam u * (partials u).zS c)) =
+          (fun c : Fin (k * deg71) => qsumInt S (fun u => lam u * (aMat r c * (partials u).zS c))) := by
+        funext c
         rw [← qsumInt_mul_left]
         apply qsumInt_congr; intro u
-        rw [← Int.mul_assoc, Int.mul_comm (aMat row col) (lam u), Int.mul_assoc]
-      rw [h1, qsumInt_comm k S]
+        rw [← Int.mul_assoc, Int.mul_comm (aMat r c) (lam u), Int.mul_assoc]
+      rw [h1, qsumInt_comm (k * deg71) S]
       apply qsumInt_congr; intro u
-      exact qsumInt_mul_left (lam u) k _
-    rw [hswap, ← hAbortRecon row]
+      exact qsumInt_mul_left (lam u) (k * deg71) _
+    rw [hswap, ← hAbortRecon r]
     dsimp [eSk]
     rw [← qsumInt_add]
     apply modEqQ_qsumInt; intro u
-    have hm := modEqQ_mul_left (lam u) ((hdelta_spec u).2 row)
+    have hm := modEqQ_mul_left (lam u) ((hdelta_spec u).2 r)
     rwa [Int.mul_add] at hm
-  -- 2. Bound `|skId col|` and `|eSk row|`.
-  have hSkNorm : ∀ col : Fin k, (skId col).natAbs ≤ lamL1 * bZS := by
-    intro col
+  -- 2. Bound `|skId c|` and `|eSk r|`.
+  have hSkNorm : ∀ c : Fin (k * deg71), (skId c).natAbs ≤ lamL1 * bZS := by
+    intro c
     refine Nat.le_trans (qsumInt_natAbs_le S _) ?_
     refine Nat.le_trans (qsum_le_qsum (g := fun u => (lam u).natAbs * bZS) ?_) ?_
-    · intro u; rw [Int.natAbs_mul]; exact Nat.mul_le_mul_left _ ((hextract u).1 col)
+    · intro u; rw [Int.natAbs_mul]; exact Nat.mul_le_mul_left _ ((hextract u).1 c)
     · rw [qsum_mul_right]; exact Nat.mul_le_mul_right bZS hLamL1
-  have hESkNorm : ∀ row : Fin k, (eSk row).natAbs ≤ lamL1 * (betaPert + bZE) := by
-    intro row
+  have hESkNorm : ∀ r : Fin (k * deg71), (eSk r).natAbs ≤ lamL1 * (betaPert + bZE) := by
+    intro r
     refine Nat.le_trans (qsumInt_natAbs_le S _) ?_
     refine Nat.le_trans (qsum_le_qsum (g := fun u => (lam u).natAbs * (betaPert + bZE)) ?_) ?_
     · intro u
       rw [Int.natAbs_mul]
       apply Nat.mul_le_mul_left
-      have hsub : (deltaP u row - (partials u).zE row).natAbs ≤
-          (deltaP u row).natAbs + ((partials u).zE row).natAbs := by
-        have h := Int.natAbs_add_le (deltaP u row) (-(partials u).zE row)
-        rw [Int.natAbs_neg] at h
-        exact h
-      have h1 := (hdelta_spec u).1 row
-      have h2 := (hextract u).2.1 row
+      have hsub : (deltaP u r - (partials u).zE r).natAbs ≤
+          (deltaP u r).natAbs + ((partials u).zE r).natAbs := by
+        have h := Int.natAbs_add_le (deltaP u r) (-(partials u).zE r)
+        rw [Int.natAbs_neg] at h; exact h
+      have h1 := (hdelta_spec u).1 r
+      have h2 := (hextract u).2.1 r
       omega
     · rw [qsum_mul_right]; exact Nat.mul_le_mul_right _ hLamL1
-  -- 3. Expand decryption inner product `v - ⟨skId, u⟩` modulo `q`.
+  -- 3. Expand `Ring71^k` decryption inner product modulo `q`.
   let ct := encryptBit q aMat bId delta (rBatch m) (eUBatch m) (eVBatch m) (msgs m)
+  let rFlat : Fin (k * deg71) → Int := fun z =>
+    ring71Adj0 (rBatch m (ring71UnflatRow z)) (ring71UnflatCol z)
+  have hrFlatIdx : ∀ (row : Fin k) (i : Fin deg71),
+      rFlat (idx row i) = ring71Adj0 (rBatch m row) i := by
+    intro row i
+    dsimp [rFlat, idx]
+    rw [ring71UnflatRow_flatIdx, ring71UnflatCol_flatIdx]
   let err : Int :=
     eVBatch m -
-    qsumInt k (fun row => eSk row * rBatch m row) -
-    qsumInt k (fun col => skId col * eUBatch m col)
+    qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i))) -
+    qsumInt k (fun col => ring71Dot0 (eUBatch m col) (fun j => skId (idx col j)))
   have hNoisyMod : ModEqQ (q : Int)
-      (ct.v - qsumInt k (fun col => skId col * ct.u col))
+      (ct.v - qsumInt k (fun col => qsumInt deg71 (fun j => skId (ring71FlatIdx col j) * ct.u col j)))
       ((if msgs m then ((q / 2 : Nat) : Int) else 0) + err) := by
-    dsimp [ct, encryptBit]
-    have hexpU : (fun col : Fin k =>
-          skId col * (qsumInt k (fun row => aMat row col * rBatch m row) + eUBatch m col)) =
-        (fun col : Fin k =>
-          skId col * qsumInt k (fun row => aMat row col * rBatch m row) +
-          skId col * eUBatch m col) := by
-      funext col; exact Int.mul_add _ _ _
-    rw [hexpU, qsumInt_add, bilinear_transpose_swap k aMat skId (rBatch m)]
+    dsimp [ct, encryptBit, idx]
+    have hUFlat : qsumInt k (fun col => qsumInt deg71 (fun j =>
+          skId (idx col j) *
+            (qsumInt k (fun row => qsumInt deg71 (fun i =>
+              aMat (idx row i) (idx col j) * ring71Adj0 (rBatch m row) i)) +
+             ring71Adj0 (eUBatch m col) j))) =
+        qsumInt (k * deg71) (fun c =>
+          skId c * qsumInt (k * deg71) (fun r => aMat r c * rFlat r)) +
+        qsumInt k (fun col => ring71Dot0 (eUBatch m col) (fun j => skId (idx col j))) := by
+      have h1 : ∀ (col : Fin k) (j : Fin deg71),
+          qsumInt k (fun row => qsumInt deg71 (fun i =>
+            aMat (idx row i) (idx col j) * ring71Adj0 (rBatch m row) i)) =
+          qsumInt (k * deg71) (fun r => aMat r (idx col j) * rFlat r) := by
+        intro col j
+        rw [← hSplitSum (fun r => aMat r (idx col j) * rFlat r)]
+        apply qsumInt_congr; intro row
+        apply qsumInt_congr; intro i
+        rw [hrFlatIdx row i]
+      have h2 : qsumInt k (fun col => qsumInt deg71 (fun j =>
+            skId (idx col j) *
+              (qsumInt k (fun row => qsumInt deg71 (fun i =>
+                aMat (idx row i) (idx col j) * ring71Adj0 (rBatch m row) i)) +
+               ring71Adj0 (eUBatch m col) j))) =
+          qsumInt k (fun col => qsumInt deg71 (fun j =>
+            skId (idx col j) * qsumInt (k * deg71) (fun r => aMat r (idx col j) * rFlat r))) +
+          qsumInt k (fun col => qsumInt deg71 (fun j =>
+            skId (idx col j) * ring71Adj0 (eUBatch m col) j)) := by
+        rw [← qsumInt_add]
+        apply qsumInt_congr; intro col
+        rw [← qsumInt_add]
+        apply qsumInt_congr; intro j
+        rw [h1 col j, Int.mul_add]
+      rw [h2, hSplitSum (fun c => skId c * qsumInt (k * deg71) (fun r => aMat r c * rFlat r))]
+      apply congrArg (_ + ·)
+      apply qsumInt_congr; intro col
+      unfold ring71Dot0
+      apply qsumInt_congr; intro j
+      exact Int.mul_comm _ _
+    rw [hUFlat, bilinear_transpose_swap (k * deg71) aMat skId rFlat]
     have hprod : ModEqQ (q : Int)
-        (qsumInt k (fun row => qsumInt k (fun col => aMat row col * skId col) * rBatch m row))
-        (qsumInt k (fun row => (delta * bId row) * rBatch m row) +
-         qsumInt k (fun row => eSk row * rBatch m row)) := by
-      rw [← qsumInt_add]
-      apply modEqQ_qsumInt; intro row
-      have hr_mul := modEqQ_mul_left (rBatch m row) (hAsk row)
-      have hcomm1 : rBatch m row * qsumInt k (fun col => aMat row col * skId col) =
-          qsumInt k (fun col => aMat row col * skId col) * rBatch m row := Int.mul_comm _ _
-      have hcomm2 : rBatch m row * (delta * bId row + eSk row) =
-          (delta * bId row) * rBatch m row + eSk row * rBatch m row := by
-        rw [Int.mul_add, Int.mul_comm (rBatch m row), Int.mul_comm (rBatch m row)]
-      rwa [hcomm1, hcomm2] at hr_mul
+        (qsumInt (k * deg71) (fun r => qsumInt (k * deg71) (fun c => aMat r c * skId c) * rFlat r))
+        (qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => delta * bId (idx row i))) +
+         qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i)))) := by
+      have hRhs : qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => delta * bId (idx row i))) +
+          qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i))) =
+          qsumInt (k * deg71) (fun r => (delta * bId r + eSk r) * rFlat r) := by
+        rw [← hSplitSum (fun r => (delta * bId r + eSk r) * rFlat r), ← qsumInt_add]
+        apply qsumInt_congr; intro row
+        unfold ring71Dot0
+        rw [← qsumInt_add]
+        apply qsumInt_congr; intro i
+        rw [hrFlatIdx row i, Int.add_mul, Int.mul_comm (ring71Adj0 (rBatch m row) i),
+            Int.mul_comm (ring71Adj0 (rBatch m row) i)]
+      rw [hRhs]
+      apply modEqQ_qsumInt; intro r
+      have hr_mul := modEqQ_mul_left (rFlat r) (hAsk r)
+      rwa [Int.mul_comm (rFlat r), Int.mul_comm (rFlat r)] at hr_mul
     rcases hprod with ⟨t, ht⟩
     refine ⟨-t, ?_⟩
-    dsimp [err]
+    dsimp [err, idx] at ht ⊢
     rw [Int.neg_mul]
     omega
-  -- 4. Bound `|err| < q / 4` and conclude exact message recovery.
+  -- 4. Bound `|err| < q / 4` using `ring71Dot0_natAbs_le` (`× 140`) and conclude exact bit recovery.
   have hErrLt : err.natAbs < q / 4 := by
     dsimp [err]
-    have ht1 : (eVBatch m - qsumInt k (fun row => eSk row * rBatch m row) -
-          qsumInt k (fun col => skId col * eUBatch m col)).natAbs ≤
+    have ht1 : (eVBatch m -
+          qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i))) -
+          qsumInt k (fun col => ring71Dot0 (eUBatch m col) (fun j => skId (idx col j)))).natAbs ≤
         (eVBatch m).natAbs +
-        (qsumInt k (fun row => eSk row * rBatch m row)).natAbs +
-        (qsumInt k (fun col => skId col * eUBatch m col)).natAbs := by
+        (qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i)))).natAbs +
+        (qsumInt k (fun col => ring71Dot0 (eUBatch m col) (fun j => skId (idx col j)))).natAbs := by
       have ha := Int.natAbs_add_le
-        (eVBatch m - qsumInt k (fun row => eSk row * rBatch m row))
-        (-qsumInt k (fun col => skId col * eUBatch m col))
-      have hb := Int.natAbs_add_le (eVBatch m) (-qsumInt k (fun row => eSk row * rBatch m row))
+        (eVBatch m - qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i))))
+        (-qsumInt k (fun col => ring71Dot0 (eUBatch m col) (fun j => skId (idx col j))))
+      have hb := Int.natAbs_add_le (eVBatch m)
+        (-qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i))))
       rw [Int.natAbs_neg] at ha hb
       omega
-    have hb1 : (qsumInt k (fun row => eSk row * rBatch m row)).natAbs ≤
-        k * ((lamL1 * (betaPert + bZE)) * eta) := by
+    have hb1 : (qsumInt k (fun row => ring71Dot0 (rBatch m row) (fun i => eSk (idx row i)))).natAbs ≤
+        k * (ring71InfExpansion * eta * (lamL1 * (betaPert + bZE))) := by
       refine Nat.le_trans (qsumInt_natAbs_le k _) ?_
       apply qsum_le_mul; intro row
-      rw [Int.natAbs_mul]
-      exact Nat.mul_le_mul (hESkNorm row) (hR m row)
-    have hb2 : (qsumInt k (fun col => skId col * eUBatch m col)).natAbs ≤
-        k * ((lamL1 * bZS) * eta) := by
+      exact ring71Dot0_natAbs_le (rBatch m row) (fun i => eSk (idx row i))
+        eta (lamL1 * (betaPert + bZE)) (hR m row) (fun i => hESkNorm (idx row i))
+    have hb2 : (qsumInt k (fun col => ring71Dot0 (eUBatch m col) (fun j => skId (idx col j)))).natAbs ≤
+        k * (ring71InfExpansion * eta * (lamL1 * bZS)) := by
       refine Nat.le_trans (qsumInt_natAbs_le k _) ?_
       apply qsum_le_mul; intro col
-      rw [Int.natAbs_mul]
-      exact Nat.mul_le_mul (hSkNorm col) (hEU m col)
+      exact ring71Dot0_natAbs_le (eUBatch m col) (fun j => skId (idx col j))
+        eta (lamL1 * bZS) (hEU m col) (fun j => hSkNorm (idx col j))
     have hev := hEV m
-    have halg : k * ((lamL1 * (betaPert + bZE)) * eta) + k * ((lamL1 * bZS) * eta) =
-        k * (lamL1 * (betaPert + bZE) + lamL1 * bZS) * eta := by
-      rw [← Nat.mul_add, ← Nat.add_mul, Nat.mul_assoc]
+    have halg : k * (ring71InfExpansion * eta * (lamL1 * (betaPert + bZE))) +
+        k * (ring71InfExpansion * eta * (lamL1 * bZS)) =
+        k * ring71InfExpansion * eta * (lamL1 * (betaPert + bZE) + lamL1 * bZS) := by
+      simp only [← Nat.mul_add, Nat.mul_assoc]
     omega
   unfold decryptBit
   exact decodeBit_of_small_noise hq (msgs m) _ err hNoisyMod hErrLt
@@ -953,6 +1178,13 @@ end Dsig.Crypto.SecGatedRelease
   Dsig.Crypto.SecGatedRelease.honest_seat_passes_partialVerify
   Dsig.Crypto.SecGatedRelease.identifiable_abort_blames_only_deviating_seat
   Dsig.Crypto.SecGatedRelease.accepted_partial_satisfies_linear_commitment_and_norm
+  Dsig.Crypto.SecGatedRelease.ring71Dot0_eq_ring71Mul_zero
+  Dsig.Crypto.SecGatedRelease.ring71Adj0_natAbs_le
+  Dsig.Crypto.SecGatedRelease.ring71Mul_coeff_natAbs_le
+  Dsig.Crypto.SecGatedRelease.ring71Dot0_natAbs_le
+  Dsig.Crypto.SecGatedRelease.ring71UnflatRow_flatIdx
+  Dsig.Crypto.SecGatedRelease.ring71UnflatCol_flatIdx
+  Dsig.Crypto.SecGatedRelease.qsumInt_prod_deg71_split
   Dsig.Crypto.SecGatedRelease.o1_slot_key_unlocks_all_M_payloads
   Dsig.Crypto.SecGatedRelease.cover_free_unqueried_column_exists
   Dsig.Crypto.SecGatedRelease.modShift_injective

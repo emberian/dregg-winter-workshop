@@ -33,13 +33,19 @@
 //!      * [`extract_witness`] recovers `y = z - z_tilde` atomically from `(presig, sig, Y)`,
 //!        verifying `A_full * y == Y` and `||y||_inf <= B_y`.
 
-use dsig_field::fp::Fp;
+use core::fmt;
+
+use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::ring71::{
     DEG71, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, centered_fp, fp_from_signed,
     sample_chal71_for_tier, sis_rank_ring71_for_tier,
+};
+
+use crate::lwe_estimator::{
+    assert_lwe_security_tier, uniform_lwe_sigma, zeroize_bytes, zeroize_rings,
 };
 
 /// RFC 9861 `TurboSHAKE256` domain byte (`0x1F`).
@@ -114,23 +120,23 @@ impl PqAdaptorParams {
     /// Standard shipped parameters for `tier` under an explicit market / domain `crs_seed`.
     pub const fn with_crs_seed(tier: SecurityTier, crs_seed: [u8; 32]) -> Self {
         let gamma_1 = match tier {
-            SecurityTier::Everyday80 => 262_144,
-            SecurityTier::Standard128 => 524_288,
+            SecurityTier::Everyday80 => 1i64 << 35,
+            SecurityTier::Standard128 => 1i64 << 36,
         };
         Self {
             tier,
             crs_seed,
-            eta_sk: 2,
-            witness_bound: 2,
+            eta_sk: 1i64 << 17,
+            witness_bound: 1i64 << 17,
             gamma_1,
         }
     }
 
-    /// Module-SIS/LWE row rank `k` over `Ring71` (`6` for `Everyday80`, `8` for `Standard128`).
+    /// Module-SIS/LWE row rank `k` over `Ring71` (`17` for `Everyday80`, `23` for `Standard128`).
     pub const fn module_rank(&self) -> usize {
         match self.tier {
-            SecurityTier::Everyday80 => 6,
-            SecurityTier::Standard128 => 8,
+            SecurityTier::Everyday80 => 17,
+            SecurityTier::Standard128 => 23,
         }
     }
 
@@ -175,17 +181,53 @@ impl PqAdaptorParams {
         ((self.vec_len() * DEG71) as u128).saturating_mul(two_gs.saturating_mul(two_gs))
     }
 
-    /// Validate norm bounds and confirm Module-SIS rank meets `tier`'s Core-SVP bound.
+    /// Squared Euclidean inhomogeneous key/witness difference norm `m * 70 * (2 * min(eta_sk, B_y))^2`.
+    pub const fn key_witness_sis_beta_sq(&self) -> u128 {
+        let min_short = if self.eta_sk < self.witness_bound {
+            self.eta_sk
+        } else {
+            self.witness_bound
+        };
+        let clamped = if min_short > 0 { min_short as u128 } else { 0 };
+        let two_eta = 2u128.saturating_mul(clamped);
+        ((self.vec_len() * DEG71) as u128).saturating_mul(two_eta.saturating_mul(two_eta))
+    }
+
+    /// Validate norm bounds, Module-SIS forgery rank, and primal-uSVP BKZ Core-SVP resistance of
+    /// both `pk = A_full * s` and `Y = A_full * y`.
     pub fn validate(&self) -> Result<(), AdaptorError> {
         if self.eta_sk <= 0
             || self.witness_bound <= 0
             || self.gamma_pre() <= 0
             || self.gamma_sig() <= self.gamma_pre()
+            || (self.gamma_sig() as u128) >= (((P - 1) / 4) as u128)
         {
             return Err(AdaptorError::InvalidParameters);
         }
         let k = self.module_rank();
-        if sis_rank_ring71_for_tier(self.sis_beta_sq(), k, self.tier) > k {
+        if sis_rank_ring71_for_tier(self.sis_beta_sq(), k, self.tier) > k
+            || sis_rank_ring71_for_tier(self.key_witness_sis_beta_sq(), k, self.tier) > k
+        {
+            return Err(AdaptorError::InvalidParameters);
+        }
+        let min_eta = self.eta_sk.min(self.witness_bound);
+        let sigma = uniform_lwe_sigma(min_eta);
+        let min_beta = match self.tier {
+            SecurityTier::Standard128 => 499usize,
+            SecurityTier::Everyday80 => 310usize,
+        };
+        let beta_inhom = assert_lwe_security_tier(
+            self.left_cols() * DEG71,
+            k * DEG71,
+            P as u128,
+            sigma,
+            self.tier,
+        )
+        .map_err(|_| AdaptorError::InvalidParameters)?;
+        let beta_sq =
+            assert_lwe_security_tier(k * DEG71, k * DEG71, P as u128, sigma, self.tier)
+                .map_err(|_| AdaptorError::InvalidParameters)?;
+        if beta_inhom < min_beta || beta_sq < min_beta {
             return Err(AdaptorError::InvalidParameters);
         }
         Ok(())
@@ -213,11 +255,26 @@ pub struct PqPublicKey {
     pub pk_t: Vec<Ring71Coeff>,
 }
 
-/// Signer secret key `s in [-eta_sk, eta_sk]^{70 * m}`.
-#[derive(Clone, Debug)]
+/// Signer secret key `s in [-eta_sk, eta_sk]^{70 * m}` (redacted in `Debug`, zeroized on `Drop`).
+#[derive(Clone)]
 pub struct PqSecretKey {
     pub pk: PqPublicKey,
     s: Vec<Ring71Coeff>,
+}
+
+impl fmt::Debug for PqSecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PqSecretKey")
+            .field("pk", &self.pk)
+            .field("s", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for PqSecretKey {
+    fn drop(&mut self) {
+        zeroize_rings(&mut self.s);
+    }
 }
 
 /// Public hard-relation statement `Y = A_full * y in R_q^k` locking an adaptor pre-signature.
@@ -229,12 +286,29 @@ pub struct PqStatementY {
     pub y_target: Vec<Ring71Coeff>,
 }
 
-/// Short lattice witness `y in [-B_y, B_y]^{70 * m}` satisfying `A_full * y == Y`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Short lattice witness `y in [-B_y, B_y]^{70 * m}` satisfying `A_full * y == Y`
+/// (redacted in `Debug`, zeroized on `Drop`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShortWitness {
     pub params_digest: [u8; 32],
     pub witness_bound: i64,
     pub y: Vec<Ring71Coeff>,
+}
+
+impl fmt::Debug for ShortWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShortWitness")
+            .field("params_digest", &self.params_digest)
+            .field("witness_bound", &self.witness_bound)
+            .field("y", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ShortWitness {
+    fn drop(&mut self) {
+        zeroize_rings(&mut self.y);
+    }
 }
 
 /// Tightened rejection-sampled pre-signature `(c_tilde, z_tilde)` with `||z_tilde||_inf <= gamma_pre`.
@@ -335,10 +409,18 @@ impl ShortWitness {
     ) -> Result<(PqStatementY, Self), AdaptorError> {
         params.validate()?;
         let mut y = sample_bounded_rings(rng, params.vec_len(), params.witness_bound);
+        let mag_span = params.witness_bound as u64;
+        let mag_limit = u64::MAX - (u64::MAX % mag_span);
         for bit_idx in 0..256usize {
             let bit = (secret_key32[bit_idx / 8] >> (bit_idx % 8)) & 1;
-            let pm1 = if bit == 1 { 1i64 } else { -1i64 };
-            y[bit_idx / DEG71].0[bit_idx % DEG71] = fp_from_signed(pm1);
+            let mag = loop {
+                let v = rng.next_u64();
+                if v < mag_limit {
+                    break ((v % mag_span) + 1) as i64;
+                }
+            };
+            let signed = if bit == 1 { mag } else { -mag };
+            y[bit_idx / DEG71].0[bit_idx % DEG71] = fp_from_signed(signed);
         }
         Self::from_rings(params, y)
     }
@@ -372,18 +454,20 @@ impl ShortWitness {
         ))
     }
 
-    /// Recover the 256-bit `{-1, +1}`-encoded secret key embedded by [`Self::sample_for_key32`].
+    /// Recover the 256-bit sign-encoded secret key embedded by [`Self::sample_for_key32`].
     pub fn recover_secret_key32(&self) -> Result<[u8; 32], AdaptorError> {
-        if self.y.len() < WITNESS_KEY_RINGS {
+        if self.y.len() < WITNESS_KEY_RINGS || self.witness_bound <= 0 {
             return Err(AdaptorError::ExtractedWitnessInvalid);
         }
+        let max_b = self.witness_bound as u64;
         let mut out = [0u8; 32];
         for bit_idx in 0..256usize {
             let coeff = centered_fp(self.y[bit_idx / DEG71].0[bit_idx % DEG71]);
-            match coeff {
-                1 => out[bit_idx / 8] |= 1u8 << (bit_idx % 8),
-                -1 => {}
-                _ => return Err(AdaptorError::ExtractedWitnessInvalid),
+            if coeff == 0 || coeff.unsigned_abs() > max_b {
+                return Err(AdaptorError::ExtractedWitnessInvalid);
+            }
+            if coeff > 0 {
+                out[bit_idx / 8] |= 1u8 << (bit_idx % 8);
             }
         }
         Ok(out)
@@ -711,6 +795,9 @@ pub fn seal_drglink_witness_payload_with_rng(
 
     let siv_tag = compute_siv_tag(&secret_key32, &aad, &plain_with_salt);
     let ciphertext_with_salt = xor_siv_stream(&secret_key32, &aad, &siv_tag, &plain_with_salt);
+    zeroize_bytes(&mut secret_key32);
+    zeroize_bytes(&mut bus_salt);
+    zeroize_bytes(&mut plain_with_salt);
     Ok((
         statement_y,
         witness_y,
@@ -735,23 +822,27 @@ pub fn open_drglink_witness_payload(
     {
         return Err(AdaptorError::PayloadVerificationFailed);
     }
-    let secret_key32 = extracted_witness.recover_secret_key32()?;
+    let mut secret_key32 = extracted_witness.recover_secret_key32()?;
     let aad = hash_envelope_aad(statement_y, &envelope.bus_schema, &envelope.bus_commit48);
-    let plain_with_salt = xor_siv_stream(
+    let mut plain_with_salt = xor_siv_stream(
         &secret_key32,
         &aad,
         &envelope.siv_tag,
         &envelope.ciphertext_with_salt,
     );
     let expected_siv = compute_siv_tag(&secret_key32, &aad, &plain_with_salt);
+    zeroize_bytes(&mut secret_key32);
     if expected_siv != envelope.siv_tag {
+        zeroize_bytes(&mut plain_with_salt);
         return Err(AdaptorError::PayloadVerificationFailed);
     }
     let mut bus_salt = [0u8; 32];
     bus_salt.copy_from_slice(&plain_with_salt[..32]);
     let payload = plain_with_salt[32..].to_vec();
+    zeroize_bytes(&mut plain_with_salt);
     let expected_bus = compute_drglink_bus_commit48(&envelope.bus_schema, &payload, &bus_salt);
     if expected_bus != envelope.bus_commit48 {
+        zeroize_bytes(&mut bus_salt);
         return Err(AdaptorError::PayloadVerificationFailed);
     }
     Ok((payload, bus_salt))
@@ -991,5 +1082,27 @@ mod tests {
             extract_witness(&presig, &unrelated_sig, &stmt_y),
             Err(AdaptorError::CommitmentMismatch)
         );
+    }
+
+    #[test]
+    fn weak_eta2_params_rejected_and_secrets_redacted_in_debug() {
+        for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
+            let mut weak_sk = PqAdaptorParams::new(tier);
+            weak_sk.eta_sk = 2;
+            assert_eq!(weak_sk.validate(), Err(AdaptorError::InvalidParameters));
+            assert!(PqSecretKey::keygen(weak_sk).is_err());
+
+            let mut weak_wit = PqAdaptorParams::new(tier);
+            weak_wit.witness_bound = 2;
+            assert_eq!(weak_wit.validate(), Err(AdaptorError::InvalidParameters));
+            assert!(ShortWitness::sample_random(weak_wit).is_err());
+        }
+
+        let params = PqAdaptorParams::new(SecurityTier::Everyday80);
+        let mut rng = XofRng::from_seed([0x91; 32]);
+        let (_, sk) = PqSecretKey::keygen_with_rng(params, &mut rng).expect("keygen");
+        let (_, wit) = ShortWitness::sample_random_with_rng(params, &mut rng).expect("wit");
+        assert!(format!("{sk:?}").contains("<redacted>"));
+        assert!(format!("{wit:?}").contains("<redacted>"));
     }
 }

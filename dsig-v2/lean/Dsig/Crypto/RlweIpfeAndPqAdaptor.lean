@@ -130,24 +130,34 @@ def ipfeNoiseBound (d bW k etaS etaEnc bSmudge : Nat) : Nat :=
 def ipfeDelta (q d bX bW : Nat) : Nat :=
   q / (2 * (d * bX * bW) + 2)
 
-/-- Predicate capturing all deterministic exact-recovery inequalities checked by
-`IpfeParams::satisfies_exact_recovery_bound`. -/
+/-- Worst-case functional key norm `d * B_w * η_s` from `IpfeParams::max_functional_key_norm`. -/
+def ipfeMaxKeyNorm (d bW etaS : Nat) : Nat :=
+  d * bW * etaS
+
+/-- Complete predicate capturing **all** deterministic exact-recovery inequalities checked by
+`IpfeParams::satisfies_exact_recovery_bound` in `rlwe_ipfe.rs` (`Δ ≥ 2`, `0 < nb < ⌊q/4⌋`,
+`K_max < ⌊q/4⌋ - nb`, `2 * nb < Δ`, `Δ * K_max + nb ≤ ⌊(q-1)/2⌋`, and `d * B_w * η_s < ⌊(q-1)/4⌋`). -/
 def IpfeRecoveryValid (q d bX bW k etaS etaEnc bSmudge : Nat) : Prop :=
   let kMax := d * bX * bW
   let nb := ipfeNoiseBound d bW k etaS etaEnc bSmudge
   let delta := ipfeDelta q d bX bW
+  let halfP := (q - 1) / 2
+  2 ≤ delta ∧
+  0 < nb ∧
   nb < q / 4 ∧
   kMax < q / 4 - nb ∧
   2 * nb < delta ∧
-  delta * kMax + nb ≤ (q - 1) / 2
+  delta * kMax + nb ≤ halfP ∧
+  ipfeMaxKeyNorm d bW etaS < halfP / 2
 
 /-- **Shipped `Ring71` `RLWE-IPFE` Concrete Parameter Safety Theorem (`shipped_ipfe_profiles_noise_valid`).**
-Verifies `Standard128` (`k = 8`) at `d = 256` and `d = 1024` (`B_x = B_w = 128, B_smudge = 131072`)
-and `Everyday80` (`k = 4`) at `d = 256` (`B_x = B_w = 256, B_smudge = 65536`) over `p61`. -/
+Verifies BKZ-hardened `Standard128` (`k = 43, η = 4`) at `d = 256` and `d = 1024` (`B_x = B_w = 128,
+B_smudge = 32768`) and `Everyday80` (`k = 31, η = 4`) at `d = 256` (`B_x = B_w = 256, B_smudge = 32768`)
+over `p61`. -/
 theorem shipped_ipfe_profiles_noise_valid :
-    IpfeRecoveryValid p61 256 128 128 8 2 2 131072 ∧
-    IpfeRecoveryValid p61 1024 128 128 8 2 2 131072 ∧
-    IpfeRecoveryValid p61 256 256 256 4 2 2 65536 := by
+    IpfeRecoveryValid p61 256 128 128 43 4 4 32768 ∧
+    IpfeRecoveryValid p61 1024 128 128 43 4 4 32768 ∧
+    IpfeRecoveryValid p61 256 256 256 31 4 4 32768 := by
   unfold IpfeRecoveryValid; decide
 
 /-- Nearest-grid Euclidean rounding `⌊(2 * z + Δ) / (2 * Δ)⌋` matching `eval_inner_product`. -/
@@ -175,185 +185,260 @@ theorem roundScale_exact_of_bounded_err {delta : Nat} (hDelta : 0 < delta)
   rw [hrew, Int.add_mul_ediv_right rem y hm_ne, Int.ediv_eq_zero_of_lt hrem_lo hrem_hi]
   omega
 
-/-- `0`-round `RLWE-IPFE` ciphertext `(u, v)`. -/
-structure IpfeCt (kLat d : Nat) where
-  u : Fin kLat → Int
+/-- `0`-round `Ring71` `RLWE-IPFE` ciphertext `(u ∈ Ring71^k, v ∈ Z^d)`. -/
+structure IpfeCt (k d : Nat) where
+  u : Fin (k * deg71) → Int
   v : Fin d → Int
 
-/-- Master public key column `b_i = A^T * s_i + e_{p, i}`. -/
-def ipfeMpkCol {kLat d : Nat}
-    (aMat : Fin kLat → Fin kLat → Int)
-    (sCols ePCols : Fin d → Fin kLat → Int)
-    (i : Fin d) (col : Fin kLat) : Int :=
-  qsumInt kLat (fun row => aMat row col * sCols i row) + ePCols i col
+/-- Master public key column `b_i = A^T * s_i + e_{p, i}` over `Ring71^k` (in `adj₀` representation). -/
+def ipfeMpkCol {k d : Nat}
+    (aMat : Fin (k * deg71) → Fin (k * deg71) → Int)
+    (sCols ePCols : Fin d → Fin k → Ring71Elem)
+    (i : Fin d) (col : Fin k) (j : Fin deg71) : Int :=
+  qsumInt k (fun row =>
+    qsumInt deg71 (fun c =>
+      aMat (ring71FlatIdx row c) (ring71FlatIdx col j) * ring71Adj0 (sCols i row) c)) +
+  ring71Adj0 (ePCols i col) j
 
-/-- Unreduced integer `RLWE-IPFE` ciphertext representative before reduction modulo `q`. -/
-def ipfeEncryptRaw {kLat d : Nat} (delta : Nat)
-    (aMat : Fin kLat → Fin kLat → Int)
-    (bCols : Fin d → Fin kLat → Int)
-    (rVec eUVec : Fin kLat → Int)
+/-- Unreduced integer `Ring71` `RLWE-IPFE` ciphertext representative before reduction modulo `q`. -/
+def ipfeEncryptRaw {k d : Nat} (delta : Nat)
+    (aMat : Fin (k * deg71) → Fin (k * deg71) → Int)
+    (bCols : Fin d → Fin k → Ring71Elem)
+    (rVec eUVec : Fin k → Ring71Elem)
     (eVVec : Fin d → Int)
-    (x : Fin d → Int) : IpfeCt kLat d :=
-  { u := fun row => qsumInt kLat (fun col => aMat row col * rVec col) + eUVec row
-    v := fun i => qsumInt kLat (fun col => bCols i col * rVec col) + eVVec i + (delta : Int) * x i }
+    (x : Fin d → Int) : IpfeCt k d :=
+  { u := fun z =>
+      qsumInt k (fun col =>
+        qsumInt deg71 (fun j => aMat z (ring71FlatIdx col j) * rVec col j)) +
+      eUVec (ring71UnflatRow z) (ring71UnflatCol z)
+    v := fun i =>
+      qsumInt k (fun col => qsumInt deg71 (fun j => bCols i col j * rVec col j)) +
+      eVVec i + (delta : Int) * x i }
 
-/-- Functional secret key `sk_w = ∑_{i < d} w_i * s_i`. -/
+/-- Functional secret key `sk_w = ∑_{i < d} w_i * s_i` over `Ring71^k` (`k * 70` flattened coordinates). -/
 def ipfeDeriveKey {kLat d : Nat}
     (sCols : Fin d → Fin kLat → Int) (w : Fin d → Int) : Fin kLat → Int :=
   fun row => qsumInt d (fun i => w i * sCols i row)
 
-/-- `0`-round non-interactive inner-product evaluator `round_Δ(centeredMod q (⟨w, v⟩ - ⟨sk_w, u⟩))`. -/
-def ipfeEval {kLat d : Nat} (q delta : Nat)
-    (ct : IpfeCt kLat d) (w : Fin d → Int) (skW : Fin kLat → Int) : Int :=
-  let raw := qsumInt d (fun i => w i * ct.v i) - qsumInt kLat (fun row => skW row * ct.u row)
+/-- Flatten `sCols : Fin d → Fin k → Ring71Elem` into `adj₀` module coordinates `Fin d → Fin (k * deg71) → Int`. -/
+def ipfeFlattenAdj0 {k d : Nat} (sCols : Fin d → Fin k → Ring71Elem) :
+    Fin d → Fin (k * deg71) → Int :=
+  fun i z => ring71Adj0 (sCols i (ring71UnflatRow z)) (ring71UnflatCol z)
+
+/-- `0`-round non-interactive inner-product evaluator `round_Δ(centeredMod q (⟨w, v⟩ - (⟨sk_w, u⟩)_0))`. -/
+def ipfeEval {k d : Nat} (q delta : Nat)
+    (ct : IpfeCt k d) (w : Fin d → Int) (skW : Fin (k * deg71) → Int) : Int :=
+  let raw := qsumInt d (fun i => w i * ct.v i) - qsumInt (k * deg71) (fun z => skW z * ct.u z)
   roundScale delta (centeredMod q raw)
 
-/-- **`0`-Round `RLWE-IPFE` Decryption Correctness Theorem (`rlwe_ipfe_eval_correct`).**
-For any ciphertext `ct` congruent modulo `q` to `ipfeEncryptRaw` under `b_i = A^T s_i + e_{p, i}`
-and short bounded vectors `(x, w, s_i, e_{p, i}, r, e_u, e_v)`, `ipfeEval q Δ ct w sk_w` recovers
-the exact integer inner product `⟨w, x⟩ = ∑_{i < d} w_i * x_i` whenever the explicit noise and
-no-wrap bounds hold (`2 * noiseBound < Δ` and `Δ * (d * B_x * B_w) + noiseBound ≤ (q - 1) / 2`). -/
-theorem rlwe_ipfe_eval_correct {kLat d : Nat}
+/-- **`0`-Round `Ring71` `RLWE-IPFE` Decryption Correctness Theorem (`rlwe_ipfe_eval_correct`).**
+For any `Ring71^k` ciphertext `ct` congruent modulo `q` to `ipfeEncryptRaw` under `b_i = A^T s_i + e_{p, i}`
+and short bounded `Ring71` vectors `(s_i, e_{p, i}, r, e_u)` (`deg71 = 70`, `ring71InfExpansion = 140`),
+`ipfeEval q Δ ct w sk_w` recovers the exact integer inner product `⟨w, x⟩ = ∑_{i < d} w_i * x_i`
+whenever the exact Rust `ipfeNoiseBound` inequalities (`2 * ipfeNoiseBound < Δ` and
+`Δ * (d * B_x * B_w) + ipfeNoiseBound ≤ (q - 1) / 2`) hold! -/
+theorem rlwe_ipfe_eval_correct {k d : Nat}
     (q delta bX bW etaS etaEnc bSmudge : Nat)
     (hq : 4 ≤ q) (hDelta : 0 < delta)
-    (aMat : Fin kLat → Fin kLat → Int)
-    (sCols ePCols : Fin d → Fin kLat → Int)
-    (rVec eUVec : Fin kLat → Int)
+    (aMat : Fin (k * deg71) → Fin (k * deg71) → Int)
+    (sCols ePCols : Fin d → Fin k → Ring71Elem)
+    (rVec eUVec : Fin k → Ring71Elem)
     (eVVec x w : Fin d → Int)
-    (ct : IpfeCt kLat d)
-    (hCtU : ∀ row : Fin kLat,
-      ModEqQ (q : Int) (ct.u row)
-        ((ipfeEncryptRaw delta aMat (ipfeMpkCol aMat sCols ePCols) rVec eUVec eVVec x).u row))
+    (ct : IpfeCt k d)
+    (hCtU : ∀ z : Fin (k * deg71),
+      ModEqQ (q : Int) (ct.u z)
+        ((ipfeEncryptRaw delta aMat (ipfeMpkCol aMat sCols ePCols) rVec eUVec eVVec x).u z))
     (hCtV : ∀ i : Fin d,
       ModEqQ (q : Int) (ct.v i)
         ((ipfeEncryptRaw delta aMat (ipfeMpkCol aMat sCols ePCols) rVec eUVec eVVec x).v i))
     (hx : ∀ i : Fin d, (x i).natAbs ≤ bX)
     (hw : ∀ i : Fin d, (w i).natAbs ≤ bW)
-    (hs : ∀ (i : Fin d) (row : Fin kLat), (sCols i row).natAbs ≤ etaS)
-    (heP : ∀ (i : Fin d) (col : Fin kLat), (ePCols i col).natAbs ≤ etaS)
-    (hr : ∀ col : Fin kLat, (rVec col).natAbs ≤ etaEnc)
-    (heU : ∀ row : Fin kLat, (eUVec row).natAbs ≤ etaEnc)
+    (hs : ∀ (i : Fin d) (row : Fin k) (c : Fin deg71), (sCols i row c).natAbs ≤ etaS)
+    (heP : ∀ (i : Fin d) (col : Fin k) (c : Fin deg71), (ePCols i col c).natAbs ≤ etaS)
+    (hr : ∀ (col : Fin k) (c : Fin deg71), (rVec col c).natAbs ≤ etaEnc)
+    (heU : ∀ (row : Fin k) (c : Fin deg71), (eUVec row c).natAbs ≤ etaEnc)
     (heV : ∀ i : Fin d, (eVVec i).natAbs ≤ bSmudge)
-    (hRound : 2 * (d * bW * (2 * kLat * etaS * etaEnc + bSmudge)) < delta)
-    (hWrap : delta * (d * bX * bW) + d * bW * (2 * kLat * etaS * etaEnc + bSmudge) ≤ (q - 1) / 2) :
-    ipfeEval q delta ct w (ipfeDeriveKey sCols w) = qsumInt d (fun i => w i * x i) := by
+    (hRound : 2 * ipfeNoiseBound d bW k etaS etaEnc bSmudge < delta)
+    (hWrap : delta * (d * bX * bW) + ipfeNoiseBound d bW k etaS etaEnc bSmudge ≤ (q - 1) / 2) :
+    ipfeEval q delta ct w (ipfeDeriveKey (ipfeFlattenAdj0 sCols) w) =
+      qsumInt d (fun i => w i * x i) := by
   let rawCt := ipfeEncryptRaw delta aMat (ipfeMpkCol aMat sCols ePCols) rVec eUVec eVVec x
-  let skW := ipfeDeriveKey sCols w
+  let sFlat := ipfeFlattenAdj0 sCols
+  let skW := ipfeDeriveKey sFlat w
+  have hSplit : ∀ (F : Fin (k * deg71) → Int),
+      qsumInt k (fun row => qsumInt deg71 (fun c => F (ring71FlatIdx row c))) =
+        qsumInt (k * deg71) F :=
+    qsumInt_prod_deg71_split k
   have hModRaw : ModEqQ (q : Int)
-      (qsumInt d (fun i => w i * ct.v i) - qsumInt kLat (fun row => skW row * ct.u row))
-      (qsumInt d (fun i => w i * rawCt.v i) - qsumInt kLat (fun row => skW row * rawCt.u row)) := by
+      (qsumInt d (fun i => w i * ct.v i) - qsumInt (k * deg71) (fun z => skW z * ct.u z))
+      (qsumInt d (fun i => w i * rawCt.v i) - qsumInt (k * deg71) (fun z => skW z * rawCt.u z)) := by
     refine modEqQ_sub ?_ ?_
     · exact modEqQ_qsumInt (fun i => modEqQ_mul_left (w i) (hCtV i))
-    · exact modEqQ_qsumInt (fun row => modEqQ_mul_left (skW row) (hCtU row))
-  -- Algebraic cancellation of `A`: `<w, v_raw> - <sk_w, u_raw> = Δ * <w, x> + err`.
+    · exact modEqQ_qsumInt (fun z => modEqQ_mul_left (skW z) (hCtU z))
   let coordErr : Fin d → Int := fun i =>
-    qsumInt kLat (fun col => ePCols i col * rVec col) -
-    qsumInt kLat (fun row => sCols i row * eUVec row) + eVVec i
+    qsumInt k (fun col => ring71Dot0 (ePCols i col) (rVec col)) -
+    qsumInt k (fun row => ring71Dot0 (sCols i row) (eUVec row)) + eVVec i
   let totalErr : Int := qsumInt d (fun i => w i * coordErr i)
-  have hAlg : qsumInt d (fun i => w i * rawCt.v i) - qsumInt kLat (fun row => skW row * rawCt.u row) =
+  have hAlg : qsumInt d (fun i => w i * rawCt.v i) - qsumInt (k * deg71) (fun z => skW z * rawCt.u z) =
       (delta : Int) * qsumInt d (fun i => w i * x i) + totalErr := by
-    have hSkU : qsumInt kLat (fun row => skW row * rawCt.u row) =
-        qsumInt d (fun i => w i * qsumInt kLat (fun row => sCols i row * rawCt.u row)) := by
+    have hSkU : qsumInt (k * deg71) (fun z => skW z * rawCt.u z) =
+        qsumInt d (fun i => w i * qsumInt (k * deg71) (fun z => sFlat i z * rawCt.u z)) := by
       dsimp [skW, ipfeDeriveKey]
-      have h1 : (fun row : Fin kLat => qsumInt d (fun i => w i * sCols i row) * rawCt.u row) =
-          (fun row : Fin kLat => qsumInt d (fun i => w i * (sCols i row * rawCt.u row))) := by
-        funext row
-        rw [← qsumInt_mul_right]
-        apply qsumInt_congr_fn; intro i
-        rw [Int.mul_assoc]
-      rw [h1, qsumInt_comm' kLat d]
-      apply qsumInt_congr_fn; intro i
-      exact qsumInt_mul_left (w i) kLat _
+      have h1 : (fun z : Fin (k * deg71) => qsumInt d (fun i => w i * sFlat i z) * rawCt.u z) =
+          (fun z : Fin (k * deg71) => qsumInt d (fun i => w i * (sFlat i z * rawCt.u z))) := by
+        funext z; rw [← qsumInt_mul_right]; apply qsumInt_congr_fn; intro i; rw [Int.mul_assoc]
+      rw [h1, qsumInt_comm' (k * deg71) d]
+      apply qsumInt_congr_fn; intro i; exact qsumInt_mul_left (w i) (k * deg71) _
     rw [hSkU, ← qsumInt_sub]
     have hPerI : ∀ i : Fin d,
-        w i * rawCt.v i - w i * qsumInt kLat (fun row => sCols i row * rawCt.u row) =
+        w i * rawCt.v i - w i * qsumInt (k * deg71) (fun z => sFlat i z * rawCt.u z) =
           (delta : Int) * (w i * x i) + w i * coordErr i := by
       intro i
-      dsimp [rawCt, ipfeEncryptRaw, ipfeMpkCol, coordErr]
-      have hSwapA : qsumInt kLat (fun col =>
-            (qsumInt kLat (fun row => aMat row col * sCols i row) + ePCols i col) * rVec col) =
-          qsumInt kLat (fun row =>
-            sCols i row * qsumInt kLat (fun col => aMat row col * rVec col)) +
-          qsumInt kLat (fun col => ePCols i col * rVec col) := by
-        have hSplit : (fun col : Fin kLat =>
-              (qsumInt kLat (fun row => aMat row col * sCols i row) + ePCols i col) * rVec col) =
-            (fun col : Fin kLat =>
-              qsumInt kLat (fun row => sCols i row * (aMat row col * rVec col)) +
-              ePCols i col * rVec col) := by
-          funext col
-          rw [Int.add_mul, ← qsumInt_mul_right]
-          apply congrArg (· + ePCols i col * rVec col)
+      let rFlat : Fin (k * deg71) → Int := fun z =>
+        rVec (ring71UnflatRow z) (ring71UnflatCol z)
+      have hsIdx : ∀ (row : Fin k) (c : Fin deg71),
+          sFlat i (ring71FlatIdx row c) = ring71Adj0 (sCols i row) c := by
+        intro row c; dsimp [sFlat, ipfeFlattenAdj0]
+        rw [ring71UnflatRow_flatIdx, ring71UnflatCol_flatIdx]
+      have hrIdx : ∀ (col : Fin k) (j : Fin deg71),
+          rFlat (ring71FlatIdx col j) = rVec col j := by
+        intro col j; dsimp [rFlat]
+        rw [ring71UnflatRow_flatIdx, ring71UnflatCol_flatIdx]
+      have hVExp : rawCt.v i =
+          qsumInt (k * deg71) (fun u =>
+            qsumInt (k * deg71) (fun z => aMat z u * sFlat i z) * rFlat u) +
+          qsumInt k (fun col => ring71Dot0 (ePCols i col) (rVec col)) +
+          eVVec i + (delta : Int) * x i := by
+        dsimp [rawCt, ipfeEncryptRaw, ipfeMpkCol]
+        have hB : qsumInt k (fun col => qsumInt deg71 (fun j =>
+              (qsumInt k (fun row => qsumInt deg71 (fun c =>
+                aMat (ring71FlatIdx row c) (ring71FlatIdx col j) * ring71Adj0 (sCols i row) c)) +
+               ring71Adj0 (ePCols i col) j) * rVec col j)) =
+            qsumInt (k * deg71) (fun u =>
+              qsumInt (k * deg71) (fun z => aMat z u * sFlat i z) * rFlat u) +
+            qsumInt k (fun col => ring71Dot0 (ePCols i col) (rVec col)) := by
+          have hInner : ∀ (col : Fin k) (j : Fin deg71),
+              qsumInt k (fun row => qsumInt deg71 (fun c =>
+                aMat (ring71FlatIdx row c) (ring71FlatIdx col j) * ring71Adj0 (sCols i row) c)) =
+              qsumInt (k * deg71) (fun z => aMat z (ring71FlatIdx col j) * sFlat i z) := by
+            intro col j
+            rw [← hSplit (fun z => aMat z (ring71FlatIdx col j) * sFlat i z)]
+            apply qsumInt_congr_fn; intro row; apply qsumInt_congr_fn; intro c
+            rw [hsIdx row c]
+          have hAdd : qsumInt k (fun col => qsumInt deg71 (fun j =>
+                (qsumInt k (fun row => qsumInt deg71 (fun c =>
+                  aMat (ring71FlatIdx row c) (ring71FlatIdx col j) * ring71Adj0 (sCols i row) c)) +
+                 ring71Adj0 (ePCols i col) j) * rVec col j)) =
+              qsumInt k (fun col => qsumInt deg71 (fun j =>
+                qsumInt (k * deg71) (fun z => aMat z (ring71FlatIdx col j) * sFlat i z) *
+                  rFlat (ring71FlatIdx col j))) +
+              qsumInt k (fun col => ring71Dot0 (ePCols i col) (rVec col)) := by
+            rw [← qsumInt_add]
+            apply qsumInt_congr_fn; intro col
+            unfold ring71Dot0
+            rw [← qsumInt_add]
+            apply qsumInt_congr_fn; intro j
+            rw [hInner col j, hrIdx col j, Int.add_mul]
+          rw [hAdd, hSplit (fun u => qsumInt (k * deg71) (fun z => aMat z u * sFlat i z) * rFlat u)]
+        rw [hB]
+      have hUExp : qsumInt (k * deg71) (fun z => sFlat i z * rawCt.u z) =
+          qsumInt (k * deg71) (fun z =>
+            sFlat i z * qsumInt (k * deg71) (fun u => aMat z u * rFlat u)) +
+          qsumInt k (fun row => ring71Dot0 (sCols i row) (eUVec row)) := by
+        rw [← hSplit (fun z => sFlat i z * rawCt.u z)]
+        have h1 : ∀ (row : Fin k) (c : Fin deg71),
+            rawCt.u (ring71FlatIdx row c) =
+              qsumInt (k * deg71) (fun u => aMat (ring71FlatIdx row c) u * rFlat u) +
+              eUVec row c := by
+          intro row c
+          dsimp [rawCt, ipfeEncryptRaw]
+          rw [ring71UnflatRow_flatIdx, ring71UnflatCol_flatIdx]
+          apply congrArg (· + eUVec row c)
+          rw [← hSplit (fun u => aMat (ring71FlatIdx row c) u * rFlat u)]
+          apply qsumInt_congr_fn; intro col; apply qsumInt_congr_fn; intro j
+          rw [hrIdx col j]
+        have h2 : qsumInt k (fun row => qsumInt deg71 (fun c =>
+              sFlat i (ring71FlatIdx row c) * rawCt.u (ring71FlatIdx row c))) =
+            qsumInt k (fun row => qsumInt deg71 (fun c =>
+              sFlat i (ring71FlatIdx row c) *
+                qsumInt (k * deg71) (fun u => aMat (ring71FlatIdx row c) u * rFlat u))) +
+            qsumInt k (fun row => ring71Dot0 (sCols i row) (eUVec row)) := by
+          rw [← qsumInt_add]
           apply qsumInt_congr_fn; intro row
-          rw [Int.mul_comm (aMat row col) (sCols i row), Int.mul_assoc]
-        rw [hSplit, qsumInt_add, qsumInt_comm' kLat kLat]
-        apply congrArg (· + qsumInt kLat (fun col => ePCols i col * rVec col))
-        apply qsumInt_congr_fn; intro row
-        exact qsumInt_mul_left (sCols i row) kLat _
-      have hExpandU : qsumInt kLat (fun row =>
-            sCols i row * (qsumInt kLat (fun col => aMat row col * rVec col) + eUVec row)) =
-          qsumInt kLat (fun row =>
-            sCols i row * qsumInt kLat (fun col => aMat row col * rVec col)) +
-          qsumInt kLat (fun row => sCols i row * eUVec row) := by
-        have h2 : (fun row : Fin kLat =>
-              sCols i row * (qsumInt kLat (fun col => aMat row col * rVec col) + eUVec row)) =
-            (fun row : Fin kLat =>
-              sCols i row * qsumInt kLat (fun col => aMat row col * rVec col) +
-              sCols i row * eUVec row) := by
-          funext row; exact Int.mul_add _ _ _
-        rw [h2, qsumInt_add]
-      rw [hSwapA, hExpandU, ← Int.mul_sub]
-      have hSub : (qsumInt kLat (fun row => sCols i row * qsumInt kLat (fun col => aMat row col * rVec col)) +
-            qsumInt kLat (fun col => ePCols i col * rVec col) + eVVec i + (delta : Int) * x i) -
-          (qsumInt kLat (fun row => sCols i row * qsumInt kLat (fun col => aMat row col * rVec col)) +
-            qsumInt kLat (fun row => sCols i row * eUVec row)) =
+          unfold ring71Dot0
+          rw [← qsumInt_add]
+          apply qsumInt_congr_fn; intro c
+          rw [h1 row c, hsIdx row c, Int.mul_add]
+        rw [h2, hSplit (fun z => sFlat i z * qsumInt (k * deg71) (fun u => aMat z u * rFlat u))]
+      have hSwapA : qsumInt (k * deg71) (fun u =>
+            qsumInt (k * deg71) (fun z => aMat z u * sFlat i z) * rFlat u) =
+          qsumInt (k * deg71) (fun z =>
+            sFlat i z * qsumInt (k * deg71) (fun u => aMat z u * rFlat u)) := by
+        have hL : (fun u : Fin (k * deg71) =>
+              qsumInt (k * deg71) (fun z => aMat z u * sFlat i z) * rFlat u) =
+            (fun u : Fin (k * deg71) =>
+              qsumInt (k * deg71) (fun z => sFlat i z * (aMat z u * rFlat u))) := by
+          funext u; rw [← qsumInt_mul_right]
+          apply qsumInt_congr_fn; intro z
+          rw [Int.mul_comm (aMat z u) (sFlat i z), Int.mul_assoc]
+        rw [hL, qsumInt_comm' (k * deg71) (k * deg71)]
+        apply qsumInt_congr_fn; intro z
+        exact qsumInt_mul_left (sFlat i z) (k * deg71) _
+      rw [hVExp, hUExp, hSwapA, ← Int.mul_sub]
+      dsimp [coordErr]
+      have hSub : (qsumInt (k * deg71) (fun z => sFlat i z * qsumInt (k * deg71) (fun u => aMat z u * rFlat u)) +
+            qsumInt k (fun col => ring71Dot0 (ePCols i col) (rVec col)) + eVVec i + (delta : Int) * x i) -
+          (qsumInt (k * deg71) (fun z => sFlat i z * qsumInt (k * deg71) (fun u => aMat z u * rFlat u)) +
+            qsumInt k (fun row => ring71Dot0 (sCols i row) (eUVec row))) =
           (delta : Int) * x i +
-            (qsumInt kLat (fun col => ePCols i col * rVec col) -
-             qsumInt kLat (fun row => sCols i row * eUVec row) + eVVec i) := by
+            (qsumInt k (fun col => ring71Dot0 (ePCols i col) (rVec col)) -
+             qsumInt k (fun row => ring71Dot0 (sCols i row) (eUVec row)) + eVVec i) := by
         omega
       rw [hSub, Int.mul_add, ← Int.mul_assoc, Int.mul_comm (w i) (delta : Int), Int.mul_assoc]
     rw [qsumInt_congr_fn hPerI, qsumInt_add, qsumInt_mul_left]
   rw [hAlg] at hModRaw
-  -- Bound `|⟨w, x⟩|` and `|totalErr|`.
   have hIpBound : (qsumInt d (fun i => w i * x i)).natAbs ≤ d * bX * bW := by
     refine Nat.le_trans (qsumInt_natAbs_le' d _) ?_
     have h1 : qsum d (fun i => (w i * x i).natAbs) ≤ d * (bW * bX) := by
-      apply qsum_le_mul; intro i
-      rw [Int.natAbs_mul]
-      exact Nat.mul_le_mul (hw i) (hx i)
-    have hcomm : d * (bW * bX) = d * bX * bW := by
-      rw [Nat.mul_comm bW bX, Nat.mul_assoc]
+      apply qsum_le_mul; intro i; rw [Int.natAbs_mul]; exact Nat.mul_le_mul (hw i) (hx i)
+    have hcomm : d * (bW * bX) = d * bX * bW := by rw [Nat.mul_comm bW bX, Nat.mul_assoc]
     omega
-  have hErrBound : totalErr.natAbs ≤ d * bW * (2 * kLat * etaS * etaEnc + bSmudge) := by
+  have hErrBound : totalErr.natAbs ≤ ipfeNoiseBound d bW k etaS etaEnc bSmudge := by
     dsimp [totalErr]
+    unfold ipfeNoiseBound ipfePerCoordNoise
     refine Nat.le_trans (qsumInt_natAbs_le' d _) ?_
-    have hPerCoord : ∀ i : Fin d, (coordErr i).natAbs ≤ 2 * kLat * etaS * etaEnc + bSmudge := by
+    have hPerCoord : ∀ i : Fin d,
+        (coordErr i).natAbs ≤ 2 * k * ring71InfExpansion * etaS * etaEnc + bSmudge := by
       intro i
       dsimp [coordErr]
       have ht1 := Int.natAbs_add_le
-        (qsumInt kLat (fun col => ePCols i col * rVec col) -
-         qsumInt kLat (fun row => sCols i row * eUVec row))
+        (qsumInt k (fun col => ring71Dot0 (ePCols i col) (rVec col)) -
+         qsumInt k (fun row => ring71Dot0 (sCols i row) (eUVec row)))
         (eVVec i)
       have ht2 := Int.natAbs_add_le
-        (qsumInt kLat (fun col => ePCols i col * rVec col))
-        (-qsumInt kLat (fun row => sCols i row * eUVec row))
+        (qsumInt k (fun col => ring71Dot0 (ePCols i col) (rVec col)))
+        (-qsumInt k (fun row => ring71Dot0 (sCols i row) (eUVec row)))
       rw [Int.natAbs_neg] at ht2
-      have hb1 : (qsumInt kLat (fun col => ePCols i col * rVec col)).natAbs ≤ kLat * (etaS * etaEnc) := by
-        refine Nat.le_trans (qsumInt_natAbs_le' kLat _) ?_
+      have hb1 : (qsumInt k (fun col => ring71Dot0 (ePCols i col) (rVec col))).natAbs ≤
+          k * (ring71InfExpansion * etaS * etaEnc) := by
+        refine Nat.le_trans (qsumInt_natAbs_le' k _) ?_
         apply qsum_le_mul; intro col
-        rw [Int.natAbs_mul]; exact Nat.mul_le_mul (heP i col) (hr col)
-      have hb2 : (qsumInt kLat (fun row => sCols i row * eUVec row)).natAbs ≤ kLat * (etaS * etaEnc) := by
-        refine Nat.le_trans (qsumInt_natAbs_le' kLat _) ?_
+        exact ring71Dot0_natAbs_le (ePCols i col) (rVec col) etaS etaEnc (heP i col) (hr col)
+      have hb2 : (qsumInt k (fun row => ring71Dot0 (sCols i row) (eUVec row))).natAbs ≤
+          k * (ring71InfExpansion * etaS * etaEnc) := by
+        refine Nat.le_trans (qsumInt_natAbs_le' k _) ?_
         apply qsum_le_mul; intro row
-        rw [Int.natAbs_mul]; exact Nat.mul_le_mul (hs i row) (heU row)
+        exact ring71Dot0_natAbs_le (sCols i row) (eUVec row) etaS etaEnc (hs i row) (heU row)
       have hb3 := heV i
-      have h2k : kLat * (etaS * etaEnc) + kLat * (etaS * etaEnc) = 2 * kLat * etaS * etaEnc := by
+      have h2k : k * (ring71InfExpansion * etaS * etaEnc) +
+          k * (ring71InfExpansion * etaS * etaEnc) =
+          2 * k * ring71InfExpansion * etaS * etaEnc := by
         simp only [Nat.mul_assoc]; omega
       omega
     have hMul : qsum d (fun i => (w i * coordErr i).natAbs) ≤
-        d * (bW * (2 * kLat * etaS * etaEnc + bSmudge)) := by
+        d * (bW * (2 * k * ring71InfExpansion * etaS * etaEnc + bSmudge)) := by
       apply qsum_le_mul; intro i
-      rw [Int.natAbs_mul]
-      exact Nat.mul_le_mul (hw i) (hPerCoord i)
+      rw [Int.natAbs_mul]; exact Nat.mul_le_mul (hw i) (hPerCoord i)
     rwa [← Nat.mul_assoc] at hMul
   have hTargetSmall :
       ((delta : Int) * qsumInt d (fun i => w i * x i) + totalErr).natAbs ≤ (q - 1) / 2 := by
@@ -752,44 +837,43 @@ theorem pq_adaptor_sis_witness_uniqueness {k m : Nat}
   · dsimp [deltaY]; have htri := Int.natAbs_add_le (yExt j) (-yOrig j)
     rw [Int.natAbs_neg] at htri; have := hExtNorm j; have := hOrigNorm j; omega
 
-/-- Single-coordinate tightened rejection-sampling trial over `r ∈ [-Γ, Γ]` (`Fin (2 * Γ + 1)`):
-outputs `some (r + cs + y)` when `|r + cs + y| ≤ Γ'` and `none` (abort) otherwise. -/
-def adaptorRejectionTrial (gamma1 gammaPre : Nat) (cs y : Int) :
+/-- Single-coordinate tightened rejection-sampling trial over `r ∈ [-Γ, Γ]` (`Fin (2 * Γ + 1)`),
+aligned directly with `pq_adaptor_sig.rs::presign` (`z_tilde = r + c * s`, with `y` absent from the
+rejection box test!): outputs `some (r + cs)` when `|r + cs| ≤ Γ'` and `none` (abort) otherwise. -/
+def adaptorRejectionTrial (gamma1 gammaPre : Nat) (cs : Int) :
     Dist (2 * gamma1 + 1) (Option Int) :=
   fun idx =>
-    let z := ((idx.val : Int) - (gamma1 : Int)) + cs + y
-    if z.natAbs ≤ gammaPre then some z else none
+    let zTilde := ((idx.val : Int) - (gamma1 : Int)) + cs
+    if zTilde.natAbs ≤ gammaPre then some zTilde else none
 
-/-- **Tightened Rejection Box Zero-Loss Witness & Key Independence (`pq_adaptor_presig_witness_independent`).**
+/-- **Tightened Rejection Box Zero-Loss Key & Witness Independence (`pq_adaptor_presig_witness_independent`).**
 Whenever `|cs₁| ≤ B_sk`, `|cs₂| ≤ B_sk`, `|y₁| ≤ B_y`, `|y₂| ≤ B_y`, and `Γ' + B_sk + B_y ≤ Γ`,
-the cyclic-shift bijection on `Fin (2 * Γ + 1)` has **zero modular wraparound** on the tightened
-acceptance box `[-Γ', Γ']`, proving `PrhlTriple (2 * Γ + 1) (adaptorRejectionTrial Γ Γ' cs₁ y₁)
-(adaptorRejectionTrial Γ Γ' cs₂ y₂) Eq 0` — i.e., **100% statistical independence of BOTH `c·s`
-AND `y` (`0` abort leakage and `0` distribution shift)**! -/
+`adaptorRejectionTrial Γ Γ' cs` (`z_tilde = r + c · s`, independent of `y`!) couples via a cyclic-shift
+bijection on `Fin (2 * Γ + 1)` with **zero modular wraparound** on `[-Γ', Γ']`, proving
+`PrhlTriple (2 * Γ + 1) (adaptorRejectionTrial Γ Γ' cs₁) (adaptorRejectionTrial Γ Γ' cs₂) Eq 0` —
+i.e., **100% statistical independence of `c·s` and `y` (`0` abort leakage and `0` distribution shift)**! -/
 theorem pq_adaptor_presig_witness_independent
     (gamma1 gammaPre bSk bY : Nat)
     (hRadiusBound : gammaPre + bSk + bY ≤ gamma1)
     (cs₁ cs₂ y₁ y₂ : Int)
     (hcs₁ : cs₁.natAbs ≤ bSk) (hcs₂ : cs₂.natAbs ≤ bSk)
-    (hy₁ : y₁.natAbs ≤ bY) (hy₂ : y₂.natAbs ≤ bY) :
+    (_hy₁ : y₁.natAbs ≤ bY) (_hy₂ : y₂.natAbs ≤ bY) :
     PrhlTriple (2 * gamma1 + 1)
-      (adaptorRejectionTrial gamma1 gammaPre cs₁ y₁)
-      (adaptorRejectionTrial gamma1 gammaPre cs₂ y₂)
+      (adaptorRejectionTrial gamma1 gammaPre cs₁)
+      (adaptorRejectionTrial gamma1 gammaPre cs₂)
       Eq 0 ∧
     ∀ D : Option Int → Bool,
-      (adaptorRejectionTrial gamma1 gammaPre cs₁ y₁).mass D =
-      (adaptorRejectionTrial gamma1 gammaPre cs₂ y₂).mass D := by
+      (adaptorRejectionTrial gamma1 gammaPre cs₁).mass D =
+      (adaptorRejectionTrial gamma1 gammaPre cs₂).mass D := by
   let N := 2 * gamma1 + 1
   have hN : 0 < N := by dsimp [N]; omega
-  let sh₁ := cs₁ + y₁
-  let sh₂ := cs₂ + y₂
-  let piFwd : Fin N → Fin N := fun i => intToFinMod hN ((i.val : Int) + sh₁ - sh₂)
-  let piInv : Fin N → Fin N := fun j => intToFinMod hN ((j.val : Int) + sh₂ - sh₁)
+  let piFwd : Fin N → Fin N := fun i => intToFinMod hN ((i.val : Int) + cs₁ - cs₂)
+  let piInv : Fin N → Fin N := fun j => intToFinMod hN ((j.val : Int) + cs₂ - cs₁)
   have hLeftInv : ∀ i : Fin N, piInv (piFwd i) = i := by
     intro i
-    have hm := intToFinMod_modEqQ_self hN ((i.val : Int) + sh₁ - sh₂)
+    have hm := intToFinMod_modEqQ_self hN ((i.val : Int) + cs₁ - cs₂)
     rcases hm with ⟨t, ht⟩
-    have hmod : ModEqQ (N : Int) ((((piFwd i).val : Nat) : Int) + sh₂ - sh₁) (i.val : Int) := by
+    have hmod : ModEqQ (N : Int) ((((piFwd i).val : Nat) : Int) + cs₂ - cs₁) (i.val : Int) := by
       refine ⟨t, ?_⟩; dsimp [piFwd] at ht ⊢; omega
     have heq := intToFinMod_eq_of_modEqQ hN hmod
     have hself : intToFinMod hN (i.val : Int) = i := by
@@ -797,8 +881,7 @@ theorem pq_adaptor_presig_witness_independent
       dsimp [intToFinMod]
       have h1 : (i.val : Int) % (N : Int) = (i.val : Int) :=
         Int.emod_eq_of_lt (by omega) (by have := i.isLt; omega)
-      rw [h1]
-      omega
+      rw [h1]; omega
     dsimp [piInv]
     exact heq.trans hself
   have hPiInj : Function.Injective piFwd := by
@@ -806,48 +889,44 @@ theorem pq_adaptor_presig_witness_independent
     have := congrArg piInv hxy
     simpa [hLeftInv] using this
   have hPointwise : ∀ i : Fin N,
-      adaptorRejectionTrial gamma1 gammaPre cs₁ y₁ i =
-      adaptorRejectionTrial gamma1 gammaPre cs₂ y₂ (piFwd i) := by
+      adaptorRejectionTrial gamma1 gammaPre cs₁ i =
+      adaptorRejectionTrial gamma1 gammaPre cs₂ (piFwd i) := by
     intro i
     unfold adaptorRejectionTrial
-    let z₁ := ((i.val : Int) - (gamma1 : Int)) + cs₁ + y₁
-    let z₂ := (((piFwd i).val : Int) - (gamma1 : Int)) + cs₂ + y₂
+    let z₁ := ((i.val : Int) - (gamma1 : Int)) + cs₁
+    let z₂ := (((piFwd i).val : Int) - (gamma1 : Int)) + cs₂
     change (if z₁.natAbs ≤ gammaPre then some z₁ else none) =
            (if z₂.natAbs ≤ gammaPre then some z₂ else none)
     by_cases hz₁ : z₁.natAbs ≤ gammaPre
-    · -- No-wrap on `[-gammaPre, gammaPre]`: `(i.val : Int) + sh₁ - sh₂ ∈ [0, 2 * gamma1]`
-      have hRangeLo : 0 ≤ (i.val : Int) + sh₁ - sh₂ := by
-        dsimp [z₁, sh₁, sh₂] at hz₁ ⊢; omega
-      have hRangeHi : (i.val : Int) + sh₁ - sh₂ < (N : Int) := by
-        dsimp [z₁, sh₁, sh₂, N] at hz₁ ⊢; omega
-      have hPiVal : (((piFwd i).val : Nat) : Int) = (i.val : Int) + sh₁ - sh₂ := by
+    · have hRangeLo : 0 ≤ (i.val : Int) + cs₁ - cs₂ := by
+        dsimp [z₁] at hz₁ ⊢; omega
+      have hRangeHi : (i.val : Int) + cs₁ - cs₂ < (N : Int) := by
+        dsimp [z₁, N] at hz₁ ⊢; omega
+      have hPiVal : (((piFwd i).val : Nat) : Int) = (i.val : Int) + cs₁ - cs₂ := by
         dsimp [piFwd, intToFinMod]
-        rw [Int.emod_eq_of_lt hRangeLo hRangeHi]
-        omega
+        rw [Int.emod_eq_of_lt hRangeLo hRangeHi]; omega
       have hzEq : z₂ = z₁ := by
-        dsimp [z₁, z₂, sh₁, sh₂] at hPiVal ⊢; omega
+        dsimp [z₁, z₂] at hPiVal ⊢; omega
       rw [hzEq]
-    · -- Symmetry: if `z₂.natAbs ≤ gammaPre` held, the inverse shift could not wrap either!
-      have hz₂_not : ¬ (z₂.natAbs ≤ gammaPre) := by
+    · have hz₂_not : ¬ (z₂.natAbs ≤ gammaPre) := by
         intro hz₂
-        have hRangeLo2 : 0 ≤ ((piFwd i).val : Int) + sh₂ - sh₁ := by
-          dsimp [z₂, sh₁, sh₂] at hz₂ ⊢; omega
-        have hRangeHi2 : ((piFwd i).val : Int) + sh₂ - sh₁ < (N : Int) := by
-          dsimp [z₂, sh₁, sh₂, N] at hz₂ ⊢; omega
+        have hRangeLo2 : 0 ≤ ((piFwd i).val : Int) + cs₂ - cs₁ := by
+          dsimp [z₂] at hz₂ ⊢; omega
+        have hRangeHi2 : ((piFwd i).val : Int) + cs₂ - cs₁ < (N : Int) := by
+          dsimp [z₂, N] at hz₂ ⊢; omega
         have hInvVal : (((piInv (piFwd i)).val : Nat) : Int) =
-            ((piFwd i).val : Int) + sh₂ - sh₁ := by
+            ((piFwd i).val : Int) + cs₂ - cs₁ := by
           dsimp [piInv, intToFinMod]
-          rw [Int.emod_eq_of_lt hRangeLo2 hRangeHi2]
-          omega
+          rw [Int.emod_eq_of_lt hRangeLo2 hRangeHi2]; omega
         rw [hLeftInv i] at hInvVal
         have hzEq : z₁ = z₂ := by
-          dsimp [z₁, z₂, sh₁, sh₂] at hInvVal ⊢; omega
+          dsimp [z₁, z₂] at hInvVal ⊢; omega
         rw [hzEq] at hz₁
         exact hz₁ hz₂
       simp [hz₁, hz₂_not]
   have hTriple : PrhlTriple N
-      (adaptorRejectionTrial gamma1 gammaPre cs₁ y₁)
-      (adaptorRejectionTrial gamma1 gammaPre cs₂ y₂) Eq 0 :=
+      (adaptorRejectionTrial gamma1 gammaPre cs₁)
+      (adaptorRejectionTrial gamma1 gammaPre cs₂) Eq 0 :=
     prhl_bijection_zero_loss N _ _ Eq piFwd hPiInj hPointwise
   refine ⟨hTriple, ?_⟩
   intro D
