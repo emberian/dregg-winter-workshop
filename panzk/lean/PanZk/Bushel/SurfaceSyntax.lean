@@ -695,6 +695,7 @@ def surfaceFrameTerm (H active : Lean.TSyntax `term) (b : Lean.TSyntax `bushel_b
 /-- Fold a non-empty star-separated list of ordinary region terms into semantic `sep`. -/
 macro "bushel_region " H:term:max " { " xs:sepBy1(bushel_binding, " * ") " }" : term => do
   let xs := xs.getElems
+  if xs.isEmpty then Lean.Macro.throwError "empty Bushel region list"
   let last : Lean.TSyntax `bushel_binding := xs[xs.size - 1]!
   let lastBinding ← surfaceBindingTerm last
   let mut result ← `(regionElement $H $lastBinding)
@@ -706,6 +707,7 @@ macro "bushel_region " H:term:max " { " xs:sepBy1(bushel_binding, " * ") " }" : 
 /-- Fold a non-empty star-separated list of ordinary frame terms into `SafeFrame.sep`. -/
 macro "bushel_frame " H:term:max " @ " active:term:max " { " xs:sepBy1(bushel_binding, " * ") " }" : term => do
   let xs := xs.getElems
+  if xs.isEmpty then Lean.Macro.throwError "empty Bushel frame list"
   let last : Lean.TSyntax `bushel_binding := xs[xs.size - 1]!
   let mut result ← surfaceFrameTerm H active last
   for x in xs[:xs.size - 1].toArray.reverse do
@@ -717,6 +719,7 @@ macro "bushel_frame " H:term:max " @ " active:term:max " { " xs:sepBy1(bushel_bi
 macro "bushel_turn " H:term:max " { " old:term:max " @ " p:term:max " : " "rwTwist(" lw:term:max ")" " ~> "
     new:term:max " | " xs:sepBy1(bushel_binding, " * ") " }" : term => do
   let xs := xs.getElems
+  if xs.isEmpty then Lean.Macro.throwError "empty Bushel frame list"
   let last : Lean.TSyntax `bushel_binding := xs[xs.size - 1]!
   let mut frame ← surfaceFrameTerm H p last
   for x in xs[:xs.size - 1].toArray.reverse do
@@ -727,12 +730,21 @@ macro "bushel_turn " H:term:max " { " old:term:max " @ " p:term:max " : " "rwTwi
 macro "bushel_turn " H:term:max " { " old:term:max " @ " p:term:max " : " "merge" " ~> "
     new:term:max " | " xs:sepBy1(bushel_binding, " * ") " }" : term => do
   let xs := xs.getElems
+  if xs.isEmpty then Lean.Macro.throwError "empty Bushel frame list"
   let last : Lean.TSyntax `bushel_binding := xs[xs.size - 1]!
   let mut frame ← surfaceFrameTerm H p last
   for x in xs[:xs.size - 1].toArray.reverse do
     let nextFrame ← surfaceFrameTerm H p x
     frame ← `(SafeFrame.sep $nextFrame $frame)
   `(mergeTurn $H $p $old $new $frame)
+
+macro "bushel_turn " _H:term:max " { " _old:term:max " @ " _p:term:max " : " "roShout(" _lw:term:max ")" " ~> "
+    _new:term:max " | " _xs:sepBy1(bushel_binding, " * ") " }" : term =>
+  Lean.Macro.throwError "roShout mount is read-only and cannot be mutated by bushel_turn"
+
+macro "bushel_turn " _H:term:max " { " _old:term:max " @ " _p:term:max " : " "!roShout(" _lw:term:max ")" " ~> "
+    _new:term:max " | " _xs:sepBy1(bushel_binding, " * ") " }" : term =>
+  Lean.Macro.throwError "persistent !roShout mount is read-only and cannot be mutated by bushel_turn"
 
 /-- A spatial proposition or a zero-caveat `Says` proposition. -/
 macro "bushel_prop " _H:term:max " { " "spatial " P:term " }" : term =>
@@ -1033,21 +1045,22 @@ def cmSelfActions : List CMAction :=
 /-- The concrete self-scheduled transition accepts. -/
 theorem cmSelf_accept :
     cmStep mcParamsFrontier cmSelfLease
-      (.settleNotaryLease 0 .selfScheduledWakeup cmSelfProof 1 true) = .accepted cmSelfState := by
-  decide
+      (.settleNotaryLease 0 .selfScheduledWakeup cmSelfProof 1 true) = .accepted cmSelfState :=
+  rfl
 
 /-- The concrete external-mail transition accepts without changing treasury balances. -/
 theorem cmExternal_accept_and_treasury :
     cmStep mcParamsFrontier cmExternalLease
       (.settleNotaryLease 0 .externalMail cmExternalProof 0 false) = .accepted cmExternalState ∧
     cmExternalState.vaultFree = (CMState.init mcParamsFrontier).vaultFree ∧
-    cmExternalState.settledTotal = (CMState.init mcParamsFrontier).settledTotal := by
-  decide
+    cmExternalState.settledTotal = (CMState.init mcParamsFrontier).settledTotal :=
+  ⟨rfl, rfl, rfl⟩
 
 /-- Self-scheduled spend is accepted, exact, and floor-preserving. -/
 theorem cmSelf_treasury_and_invariant :
     cmSelfState.vaultFree = 4 ∧ cmSelfState.settledTotal = 1 ∧
       mcParamsFrontier.floorReserve ≤ cmSelfState.vaultFree ∧ CMInv mcParamsFrontier cmSelfState := by
+  unfold CMInv
   decide
 
 /-- The concrete `(1-of-3 TEE) ∧ (2-of-3 deferred notary)` evidence is valid. -/
@@ -1055,6 +1068,7 @@ theorem demoDeferredValid :
     DeferredDecryptionValid mcParamsFrontier 0
       (canonicalPrompt cmSelfLease.constitutionId cmSelfLease.cortexHash 0 0)
       cmSelfProof demoTeeEvidence := by
+  unfold DeferredDecryptionValid
   decide
 
 /-- Public surface `Says` carrying the conjunction as a pure semantic effect. -/
@@ -1066,7 +1080,7 @@ def demoDeferredSays (H : UmemHash) : SurfaceProp H :=
         cmSelfProof demoTeeEvidence)) }
 
 /-- Spatial floor-exit theorem specialized to the concrete self-scheduled trace. -/
-abbrev CommonsFloorProgram (H : UmemHash) (tNew sFloor sExt sFloor' : UmemTree)
+abbrev CommonsFloorProgram (H : UmemHash) (tNew _sFloor _sExt _sFloor' : UmemTree)
     (pFloor pExt : BitPrefix) (ds : DeltaVec) (exitFn : FloorExitFn) : Prop :=
   mcParamsFrontier.floorReserve ≤ (cmRun mcParamsFrontier (CMState.init mcParamsFrontier)
     cmSelfActions).vaultFree ∧
@@ -1146,11 +1160,12 @@ def subagent_sensory_fork_stitch (H : UmemHash) (docs : Digest50)
 /-! ## Compile-time rejection teeth and concrete certification/confluence counterexamples -/
 
 /-- The surface `merge` gate rejects subtractive cap carves without changing state. -/
-#tooth tooth_surface_subtractive_cap_carve_refused {σ : Type}
-    (L : PanZk.Layerless.Necessity.Semilattice σ) (s : ConfluentState σ) :
-    applyConfluentWrite L s (.deposit (-1)) = .refused .subtractiveCapCarve ∧
-      confluentNext L s (.deposit (-1)) = s :=
-  confluent_subtractive_refused L s (-1) (by decide)
+#tooth tooth_surface_subtractive_cap_carve_refused :
+    ∀ {σ : Type} (L : PanZk.Layerless.Necessity.Semilattice σ) (s : ConfluentState σ),
+      applyConfluentWrite L s (.deposit (-1)) = .refused .subtractiveCapCarve ∧
+        confluentNext L s (.deposit (-1)) = s := by
+  intro σ L s
+  exact confluent_subtractive_refused L s (-1) (by decide)
 
 /-- A bonded claim can produce an optimistic output even when `φ = False`: the output is evidence
 of `φ ∨ Slashable`, not an immediate-ZK proof of `φ`. -/
@@ -1160,10 +1175,12 @@ def demoBondedClaim (H : UmemHash) : BondedWorkerClaim H False where
   windowSlots := 32
   claimOrSlashable := .inr ⟨⟨1#64, 50000⟩⟩
 
-#tooth tooth_bonded_claim_is_not_immediate_truth (H : UmemHash) :
-    ∃ out : CertifiedOutput False,
-      out.grade = .optimisticWindow 50000 32 ∧ out.valueAtRisk = 50000 := by
-  exact ⟨consumeBondedSays (demoBondedClaim H) 50000 (by decide), rfl, rfl⟩
+#tooth tooth_bonded_claim_is_not_immediate_truth :
+    ∀ (H : UmemHash),
+      ∃ out : CertifiedOutput False,
+        out.grade = .optimisticWindow 50000 32 ∧ out.valueAtRisk = 50000 := by
+  intro H
+  exact ⟨consumeBondedSays (demoBondedClaim H) 50000 (Nat.le_refl 50000), rfl, rfl⟩
 
 /-- Gapped surface slices are propositionally non-adjacent, independently of the elaboration test. -/
 #tooth tooth_surface_gapped_slices_not_adjacent :
@@ -1176,7 +1193,7 @@ def demoBondedClaim (H : UmemHash) : BondedWorkerClaim H False where
     ∀ (H : UmemHash) (t : UmemTree) (p : BitPrefix) (lw : Nat) (cOld cNew : Digest50),
       applyRwTwistStep (pcmCore H t) p lw cOld cNew = none := by
   intro H t p lw cOld cNew
-  exact persistent_refuses_all_rwTwist_steps H t (pcmCore_idempotent H t) p lw cOld cNew
+  exact persistent_refuses_all_rwTwist_steps H (pcmCore H t) (pcmCore_idempotent H t) p lw cOld cNew
 
 /-- An owner whose evaluation prefix is outside its grant prefix. -/
 def demoOutsideOwner : SaysOwner :=
@@ -1186,22 +1203,22 @@ section SurfaceRejectionChecks
 
 variable (H : UmemHash) (workOld workNew docs : Digest50)
 
-/-- Mutating a `!roShout` mount is not a valid surface turn. -/
+-- Mutating a `!roShout` mount is not a valid surface turn.
 #check_failure bushel_turn H { docs @ pDocs : !roShout(8) ~> docs | blind [true] }
 
-/-- Combining gapped `[0,20)` and `[30,50)` grants fails adjacency at elaboration time. -/
+-- Combining gapped `[0,20)` and `[30,50)` grants fails adjacency at elaboration time.
 #check_failure combine_adjacent H {
   demoOwner says[0 .. 20 @ demoEra] (demoEffect H) *
   demoOwner says[30 .. 50 @ demoEra] (demoEffect H) }
 
-/-- A `Says` evaluation outside its grant locus fails static authorization. -/
+-- A `Says` evaluation outside its grant locus fails static authorization.
 #check_failure bushel_prop H { demoOutsideOwner says[0 .. 50000 @ demoEra] (demoEffect H) }
 
-/-- A blind frame colliding with the active prefix fails the generated disjointness proof. -/
+-- A blind frame colliding with the active prefix fails the generated disjointness proof.
 #check_failure bushel_turn H {
   workOld @ pWork : rwTwist(8) ~> workNew | blind pWork }
 
-/-- An output whose value at risk exceeds the bond cannot be constructed. -/
+-- An output whose value at risk exceeds the bond cannot be constructed.
 #check_failure consumeBondedSays (demoBondedClaim H) 50001
 
 end SurfaceRejectionChecks
