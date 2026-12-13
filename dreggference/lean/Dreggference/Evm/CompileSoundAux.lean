@@ -2,88 +2,407 @@
 import Dreggference.Evm.Dsl
 
 /-!
-# Structured EVM Compiler Soundness Support Lemmas (`Dreggference.Evm.CompileSoundAux`)
+# `Jaune`-Backed Compiler Soundness Support Lemmas (`Dreggference.Evm.CompileSoundAux`)
 
-Establishes:
-1. Instruction byte-width, `PUSH2` big-endian immediate decoding, and structural `wfCode`
-   preservation for `emitStmt` and `emitFnsFrom`.
-2. Compositional code-slice & `JUMPDEST` lookup predicates (`CodeAt`).
-3. Stack-suffix invariance (`execCoreOpcode_append_stack`) showing every statically checked
-   `PrimOp` leaves hidden caller stack frames `[retPc] ++ callerStack` completely untouched.
-4. Gas monotonicity (`evalStmt_gas_le`) and loop fuel-independence (`evalWhileLoop_fuel_irrelevant`).
+Core foundations for proving `EvmProg.compile` directly against `emberian/jaune` (`Jaune.Frame.run`
+and `Jaune.settle`):
+1. `StateObsEq`, `ExitObsEq`, `ExitObsEq.settle_eq` (exact settled `Frame.Result` equality `=`),
+   and `StateSuffixRel` (single-base stack-suffix witness `∃ base, s₁ = setStateStack base ...`).
+2. `wfCode`, `PUSH2` decoding, `CodeAt` over `Jaune.noPushBefore`, `CodeAt.jumpable`, and
+   `CodeAt.getOp_*` for every compiled instruction.
+3. Gas-measure monotonicity (`evalStmt_gasMeasure_le`) backed by `Jaune`'s own `step_gasBound` and
+   `settledGasLe`.
 -/
 
 namespace Dreggference.Evm
 
 set_option autoImplicit false
 
-/-! ## 1. `PUSH2` Immediate Decoding & `wfCode` Preservation -/
+/-! ## 1. Observable State & Exit Equivalence (`StateObsEq`, `ExitObsEq`, `StateSuffixRel`) -/
+
+/-- Exact equality of every observable component of `Jaune.Frame.State` (everything except
+    `machine.stack`, which is discarded on frame settlement). -/
+structure StateObsEq (s₁ s₂ : Jaune.Frame.State) : Prop where
+  memory     : s₁.machine.memory = s₂.machine.memory
+  gasLeft    : s₁.machine.gasLeft = s₂.machine.gasLeft
+  stateGas   : s₁.machine.stateGas = s₂.machine.stateGas
+  returnData : s₁.machine.returnData = s₂.machine.returnData
+  world      : s₁.world = s₂.world
+  substate   : s₁.substate = s₂.substate
+  trail      : s₁.trail = s₂.trail
+
+theorem StateObsEq.refl (s : Jaune.Frame.State) : StateObsEq s s :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem StateObsEq.symm {s₁ s₂ : Jaune.Frame.State} (h : StateObsEq s₁ s₂) : StateObsEq s₂ s₁ :=
+  ⟨h.memory.symm, h.gasLeft.symm, h.stateGas.symm, h.returnData.symm,
+   h.world.symm, h.substate.symm, h.trail.symm⟩
+
+theorem StateObsEq.trans {s₁ s₂ s₃ : Jaune.Frame.State}
+    (h₁ : StateObsEq s₁ s₂) (h₂ : StateObsEq s₂ s₃) : StateObsEq s₁ s₃ :=
+  ⟨h₁.memory.trans h₂.memory, h₁.gasLeft.trans h₂.gasLeft, h₁.stateGas.trans h₂.stateGas,
+   h₁.returnData.trans h₂.returnData, h₁.world.trans h₂.world,
+   h₁.substate.trans h₂.substate, h₁.trail.trans h₂.trail⟩
+
+theorem StateObsEq.of_setStateStack (s : Jaune.Frame.State) (stk₁ stk₂ : List Jaune.U256) :
+    StateObsEq (setStateStack s stk₁) (setStateStack s stk₂) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+@[simp] theorem setStateStack_setStateStack (s : Jaune.Frame.State) (stk₁ stk₂ : List Jaune.U256) :
+    setStateStack (setStateStack s stk₁) stk₂ = setStateStack s stk₂ := rfl
+
+@[simp] theorem setStateStack_self (s : Jaune.Frame.State) :
+    setStateStack s s.machine.stack = s := by
+  rcases s with ⟨⟨_, _, _, _, _⟩, _, _, _⟩; rfl
+
+@[simp] theorem setStateStack_stack (s : Jaune.Frame.State) (stk : List Jaune.U256) :
+    (setStateStack s stk).machine.stack = stk := rfl
+
+@[simp] theorem padHiddenStack_zero (s : Jaune.Frame.State) :
+    padHiddenStack 0 s = s := by
+  unfold padHiddenStack; simp
+
+@[simp] theorem stripHiddenStack_zero (s : Jaune.Frame.State) :
+    stripHiddenStack 0 s = s := by
+  unfold stripHiddenStack; simp
+
+theorem strip_padHiddenStack (hidden : Nat) (s : Jaune.Frame.State) :
+    stripHiddenStack hidden (padHiddenStack hidden s) = s := by
+  unfold stripHiddenStack padHiddenStack
+  simp only [setStateStack_setStateStack, setStateStack_stack, List.length_append,
+    List.length_replicate, Nat.add_sub_cancel, List.take_left, setStateStack_self]
+
+/-- Single-base stack-suffix relation: `s₁` and `s₂` are identical in every observable field and
+    have stacks `localStk ++ below₁` and `localStk ++ below₂`. -/
+def StateSuffixRel (localStk below₁ below₂ : List Jaune.U256)
+    (s₁ s₂ : Jaune.Frame.State) : Prop :=
+  ∃ base : Jaune.Frame.State,
+    s₁ = setStateStack base (localStk ++ below₁) ∧
+    s₂ = setStateStack base (localStk ++ below₂)
+
+theorem StateSuffixRel.obsEq {loc b₁ b₂ s₁ s₂} (h : StateSuffixRel loc b₁ b₂ s₁ s₂) :
+    StateObsEq s₁ s₂ := by
+  rcases h with ⟨base, rfl, rfl⟩
+  exact StateObsEq.of_setStateStack base _ _
+
+/-- Observable equivalence of raw `Jaune.Frame.run` exits. -/
+def ExitObsEq : Except Jaune.Fault Jaune.Frame.Exit → Except Jaune.Fault Jaune.Frame.Exit → Prop
+  | .error f₁, .error f₂ => f₁ = f₂
+  | .ok (.finished o₁ s₁), .ok (.finished o₂ s₂) => o₁ = o₂ ∧ StateObsEq s₁ s₂
+  | .ok (.reverted o₁ s₁), .ok (.reverted o₂ s₂) => o₁ = o₂ ∧ StateObsEq s₁ s₂
+  | .ok (.halted r₁ s₁), .ok (.halted r₂ s₂) => r₁ = r₂ ∧ StateObsEq s₁ s₂
+  | _, _ => False
+
+theorem ExitObsEq.refl : ∀ e, ExitObsEq e e
+  | .error _ => rfl
+  | .ok (.finished _ s) => ⟨rfl, StateObsEq.refl s⟩
+  | .ok (.reverted _ s) => ⟨rfl, StateObsEq.refl s⟩
+  | .ok (.halted _ s) => ⟨rfl, StateObsEq.refl s⟩
+
+theorem ExitObsEq.symm {e₁ e₂} (h : ExitObsEq e₁ e₂) : ExitObsEq e₂ e₁ := by
+  cases e₁ with
+  | error f₁ =>
+    cases e₂ with
+    | error f₂ => exact Eq.symm h
+    | ok _ => exact False.elim h
+  | ok x₁ =>
+    cases e₂ with
+    | error _ => cases x₁ <;> exact False.elim h
+    | ok x₂ =>
+      cases x₁ <;> cases x₂ <;> first | exact False.elim h | exact ⟨h.1.symm, h.2.symm⟩
+
+theorem ExitObsEq.trans {e₁ e₂ e₃} (h₁ : ExitObsEq e₁ e₂) (h₂ : ExitObsEq e₂ e₃) : ExitObsEq e₁ e₃ := by
+  cases e₁ with
+  | error _ =>
+    cases e₂ with
+    | error _ =>
+      cases e₃ with
+      | error _ => exact Eq.trans h₁ h₂
+      | ok _ => exact False.elim h₂
+    | ok _ => exact False.elim h₁
+  | ok x₁ =>
+    cases e₂ with
+    | error _ => cases x₁ <;> exact False.elim h₁
+    | ok x₂ =>
+      cases e₃ with
+      | error _ => cases x₁ <;> cases x₂ <;> exact False.elim h₂
+      | ok x₃ =>
+        cases x₁ <;> cases x₂ <;> cases x₃ <;>
+          first | exact False.elim h₁ | exact False.elim h₂ | exact ⟨h₁.1.trans h₂.1, h₁.2.trans h₂.2⟩
+
+theorem StateObsEq.eq_setStateStack {s₁ s₂ : Jaune.Frame.State} (h : StateObsEq s₁ s₂) :
+    s₂ = setStateStack s₁ s₂.machine.stack := by
+  rcases s₁ with ⟨⟨_, _, _, _, _⟩, _, _, _⟩
+  rcases s₂ with ⟨⟨_, _, _, _, _⟩, _, _, _⟩
+  rcases h with ⟨hmem, hg, hsg, hrd, hw, hsub, htr⟩
+  dsimp only at hmem hg hsg hrd hw hsub htr
+  subst hmem; subst hg; subst hsg; subst hrd; subst hw; subst hsub; subst htr
+  rfl
+
+theorem chargeGas_setStateStack (s : Jaune.Frame.State) (stk : List Jaune.U256) (n : Nat) :
+    (setStateStack s stk).chargeGas n =
+      match s.chargeGas n with
+      | .ok t => .ok (setStateStack t stk)
+      | .error (r, t) => .error (r, setStateStack t stk) := by
+  rcases s with ⟨⟨_, _, g, _, _⟩, _, _, _⟩
+  unfold setStateStack Jaune.Frame.State.chargeGas Jaune.Frame.State.liftMachine
+    Jaune.Machine.chargeGas Jaune.Frame.State.withMachine
+  dsimp only
+  cases Jaune.safeSub g n <;> rfl
+
+theorem chargeStateGas_setStateStack (s : Jaune.Frame.State) (stk : List Jaune.U256) (n : Nat) :
+    (setStateStack s stk).chargeStateGas n =
+      match s.chargeStateGas n with
+      | .ok t => .ok (setStateStack t stk)
+      | .error (r, t) => .error (r, setStateStack t stk) := by
+  rcases s with ⟨⟨_, _, g, sg, _⟩, _, _, _⟩
+  unfold setStateStack Jaune.Frame.State.chargeStateGas Jaune.Frame.State.liftMachine
+    Jaune.Machine.chargeStateGas Jaune.Frame.State.withMachine
+  dsimp only
+  by_cases h1 : n ≤ sg.left
+  · simp [h1]
+  · simp only [h1, ↓reduceIte]
+    by_cases h2 : n - sg.left ≤ g
+    · simp [h2]
+    · simp [h2]
+
+theorem setCode_setStateStack (s : Jaune.Frame.State) (stk : List Jaune.U256)
+    (addr : Jaune.Address) (c : ByteArray) :
+    (setStateStack s stk).setCode addr c = setStateStack (s.setCode addr c) stk := by
+  rcases s with ⟨⟨_, _, _, _, _⟩, _, _, _⟩
+  rfl
+
+private theorem chargeDeposit_setStateStack (rules : Jaune.ForkRules) (out : Jaune.Bytes)
+    (s : Jaune.Frame.State) (stk : List Jaune.U256) :
+    Jaune.chargeDeposit rules out (setStateStack s stk) =
+      match Jaune.chargeDeposit rules out s with
+      | .ok t => .ok (setStateStack t stk)
+      | .error (r, t) => .error (r, setStateStack t stk) := by
+  have hCTS : ∀ (bs : Jaune.Bytes),
+      ((setStateStack s stk).chargeGas (bs.length * Jaune.Gas.codeDeposit) >>= fun s' =>
+        if rules.code.maxCodeSize < bs.length then .error (.outOfGas .none, s') else .ok s') =
+      match (s.chargeGas (bs.length * Jaune.Gas.codeDeposit) >>= fun s' =>
+        if rules.code.maxCodeSize < bs.length then .error (.outOfGas .none, s') else .ok s') with
+      | .ok t => .ok (setStateStack t stk)
+      | .error (r, t) => .error (r, setStateStack t stk) := by
+    intro bs
+    rw [chargeGas_setStateStack]
+    cases s.chargeGas (bs.length * Jaune.Gas.codeDeposit) with
+    | error e => rcases e with ⟨_, _⟩; rfl
+    | ok t =>
+      simp only [bind, Except.bind]
+      split <;> rfl
+  unfold Jaune.chargeDeposit
+  cases rules.stateGas with
+  | none =>
+    dsimp only
+    split
+    · cases rules.creation.rejectReservedFirstByte
+      · exact hCTS _
+      · rfl
+    · exact hCTS _
+  | some st =>
+    have hBody : ∀ (bs : Jaune.Bytes),
+        (if rules.code.maxCodeSize < bs.length then .error (.outOfGas .none, setStateStack s stk)
+         else (setStateStack s stk).chargeGas (Jaune.Gas.keccak256Word * Jaune.ceilDiv bs.length 32) >>=
+           fun s' => s'.chargeStateGas (bs.length * st.costPerStateByte)) =
+        match (if rules.code.maxCodeSize < bs.length then .error (.outOfGas .none, s)
+               else s.chargeGas (Jaune.Gas.keccak256Word * Jaune.ceilDiv bs.length 32) >>=
+                 fun s' => s'.chargeStateGas (bs.length * st.costPerStateByte)) with
+        | .ok t => .ok (setStateStack t stk)
+        | .error (r, t) => .error (r, setStateStack t stk) := by
+      intro bs
+      by_cases hSz : rules.code.maxCodeSize < bs.length
+      · simp only [hSz, ↓reduceIte]
+      · simp only [hSz, ↓reduceIte]
+        rw [chargeGas_setStateStack]
+        cases s.chargeGas (Jaune.Gas.keccak256Word * Jaune.ceilDiv bs.length 32) with
+        | error e => rcases e with ⟨_, _⟩; rfl
+        | ok t =>
+          simp only [bind, Except.bind]
+          rw [chargeStateGas_setStateStack]
+    dsimp only
+    split
+    · rfl
+    · exact hBody _
+
+private theorem depositCode_obsEq {rules : Jaune.ForkRules} {addr : Jaune.Address}
+    {out : Jaune.Bytes} {s₁ s₂ : Jaune.Frame.State} (h : StateObsEq s₁ s₂) :
+    match Jaune.depositCode rules addr out s₁, Jaune.depositCode rules addr out s₂ with
+    | .ok t₁, .ok t₂ => StateObsEq t₁ t₂
+    | .error (r₁, t₁), .error (r₂, t₂) => r₁ = r₂ ∧ StateObsEq t₁ t₂
+    | _, _ => False := by
+  rw [h.eq_setStateStack]
+  unfold Jaune.depositCode
+  rw [chargeDeposit_setStateStack]
+  cases Jaune.chargeDeposit rules out s₁ with
+  | ok t =>
+    simp only [Except.map, setCode_setStateStack]
+    have h1 := StateObsEq.of_setStateStack (t.setCode addr ⟨⟨out⟩⟩) (t.setCode addr ⟨⟨out⟩⟩).machine.stack s₂.machine.stack
+    rw [setStateStack_self] at h1
+    exact h1
+  | error e =>
+    rcases e with ⟨r, t⟩
+    change r = r ∧ StateObsEq t (setStateStack t s₂.machine.stack)
+    exact ⟨rfl, by
+      have h1 := StateObsEq.of_setStateStack t t.machine.stack s₂.machine.stack
+      rw [setStateStack_self] at h1
+      exact h1⟩
+
+/-- **Exact Settlement Theorem:** Observably equivalent raw exits settle to **propositionally
+    identical (`=`)** `Jaune.Frame.Result`s (exact output, gas, stateGas, world, substate, trail). -/
+theorem ExitObsEq.settle_eq (f : Jaune.Frame) {e₁ e₂ : Except Jaune.Fault Jaune.Frame.Exit}
+    (h : ExitObsEq e₁ e₂) :
+    (e₁ >>= Jaune.settle f) = (e₂ >>= Jaune.settle f) := by
+  cases e₁ with
+  | error f₁ =>
+    cases e₂ with
+    | error f₂ => rw [h]
+    | ok _ => exact False.elim h
+  | ok x₁ =>
+    cases e₂ with
+    | error _ => cases x₁ <;> exact False.elim h
+    | ok x₂ =>
+      simp only [bind, Except.bind]
+      cases x₁ with
+      | finished o₁ s₁ =>
+        cases x₂ with
+        | finished o₂ s₂ =>
+          rcases h with ⟨rfl, hObs⟩
+          unfold Jaune.settle
+          dsimp only
+          have hTouch : StateObsEq
+              (s₁.recordTouch f.message.context.block.rules true f.message.context.recipient)
+              (s₂.recordTouch f.message.context.block.rules true f.message.context.recipient) := by
+            rcases s₁ with ⟨⟨_, _, _, _, _⟩, _, _, _⟩
+            rcases s₂ with ⟨⟨_, _, _, _, _⟩, _, _, _⟩
+            rcases hObs with ⟨hmem, hg, hsg, hrd, hw, hsub, htr⟩
+            dsimp only at hmem hg hsg hrd hw hsub htr
+            subst hmem; subst hg; subst hsg; subst hrd; subst hw; subst hsub; subst htr
+            unfold Jaune.Frame.State.recordTouch
+            repeat' split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+          cases f.message.kind with
+          | call =>
+            rcases hTouch with ⟨_, hg, hsg, _, hw, hsub, htr⟩
+            simp only [Jaune.Frame.Result.ofSuccess, hg, hsg, hw, hsub, htr]
+          | create =>
+            have hDep := depositCode_obsEq
+              (rules := f.message.context.block.rules) (addr := f.message.context.recipient)
+              (out := o₁) hTouch
+            cases hd₁ : Jaune.depositCode f.message.context.block.rules f.message.context.recipient o₁
+              (s₁.recordTouch f.message.context.block.rules true f.message.context.recipient) with
+            | ok t₁ =>
+              cases hd₂ : Jaune.depositCode f.message.context.block.rules f.message.context.recipient o₁
+                (s₂.recordTouch f.message.context.block.rules true f.message.context.recipient) with
+              | ok t₂ =>
+                rw [hd₁, hd₂] at hDep
+                rcases hDep with ⟨_, hg, hsg, _, hw, hsub, htr⟩
+                simp only [Jaune.Frame.Result.ofSuccess, hg, hsg, hw, hsub, htr]
+              | error _ => rw [hd₁, hd₂] at hDep; exact False.elim hDep
+            | error err₁ =>
+              cases hd₂ : Jaune.depositCode f.message.context.block.rules f.message.context.recipient o₁
+                (s₂.recordTouch f.message.context.block.rules true f.message.context.recipient) with
+              | ok _ => rw [hd₁, hd₂] at hDep; exact False.elim hDep
+              | error err₂ =>
+                rw [hd₁, hd₂] at hDep
+                rcases err₁ with ⟨r₁, t₁⟩; rcases err₂ with ⟨r₂, t₂⟩
+                rcases hDep with ⟨rfl, hObsT⟩
+                rcases hObsT with ⟨_, _, hsg, _, _, hsub, htr⟩
+                dsimp only
+                cases f.message.context.block.rules.stateGas <;>
+                  simp only [Jaune.Machine.forfeitRemainingGas, Jaune.Machine.restoreStateGas,
+                    hsg, hsub, htr]
+        | reverted _ _ => exact False.elim h
+        | halted _ _ => exact False.elim h
+      | reverted o₁ s₁ =>
+        cases x₂ with
+        | reverted o₂ s₂ =>
+          rcases h with ⟨rfl, hObs⟩
+          unfold Jaune.settle
+          dsimp only
+          rcases hObs with ⟨_, hg, hsg, _, _, hsub, htr⟩
+          cases f.message.context.block.rules.stateGas <;>
+            simp only [Jaune.Machine.restoreStateGas, hg, hsg, hsub, htr]
+        | finished _ _ => exact False.elim h
+        | halted _ _ => exact False.elim h
+      | halted r₁ s₁ =>
+        cases x₂ with
+        | halted r₂ s₂ =>
+          rcases h with ⟨rfl, hObs⟩
+          unfold Jaune.settle
+          dsimp only
+          rcases hObs with ⟨_, _, hsg, _, _, hsub, htr⟩
+          cases f.message.context.block.rules.stateGas <;>
+            simp only [Jaune.Machine.forfeitRemainingGas, Jaune.Machine.restoreStateGas,
+              hsg, hsub, htr]
+        | finished _ _ => exact False.elim h
+        | reverted _ _ => exact False.elim h
+
+/-! ## 2. Well-Formed Code (`wfCode`), `PUSH2` Decoding & `CodeAt` Over `Jaune` -/
+
+def wfCodeAux : Nat → List UInt8 → Bool
+  | 0, [] => true
+  | 0, b :: rest =>
+      if 0x60 ≤ b && b ≤ 0x7f then
+        wfCodeAux ((b - 0x5f).toNat) rest
+      else
+        wfCodeAux 0 rest
+  | _ + 1, [] => false
+  | k + 1, _ :: rest => wfCodeAux k rest
+
+def wfCode (bs : List UInt8) : Bool := wfCodeAux 0 bs
+
+private theorem wfCodeAux_append :
+    ∀ (k : Nat) (a b : List UInt8), wfCodeAux k a = true → wfCodeAux k (a ++ b) = wfCodeAux 0 b
+  | 0, [], _, _ => rfl
+  | 0, x :: xs, b, h => by
+      simp only [wfCodeAux, List.cons_append] at h ⊢
+      by_cases hp : (0x60 ≤ x && x ≤ 0x7f) = true
+      · simp only [hp, ↓reduceIte] at h ⊢
+        exact wfCodeAux_append _ xs b h
+      · simp only [hp, Bool.false_eq_true, ↓reduceIte] at h ⊢
+        exact wfCodeAux_append 0 xs b h
+  | _ + 1, [], _, h => by simp [wfCodeAux] at h
+  | k + 1, _ :: xs, b, h => by
+      simp only [wfCodeAux, List.cons_append] at h ⊢
+      exact wfCodeAux_append k xs b h
+
+theorem wfCode_append {a b : List UInt8} (ha : wfCode a = true) (hb : wfCode b = true) :
+    wfCode (a ++ b) = true := by
+  unfold wfCode at ha hb ⊢
+  rw [wfCodeAux_append 0 a b ha, hb]
 
 theorem encodePush2_length (target : Nat) : (encodePush2 target).length = 3 := rfl
-
 theorem encodePush2_wfCode (target : Nat) : wfCode (encodePush2 target) = true := rfl
 
-private theorem nat_shiftLeft8_lor_eq {a b : Nat} (hb : b < 256) :
-    (a <<< 8) ||| b = 256 * a + b := by
-  apply Nat.eq_of_testBit_eq
-  intro m
-  have hbPow : b < 2 ^ 8 := hb
-  have hRhs : (256 * a + b).testBit m = (2 ^ 8 * a + b).testBit m := rfl
-  rw [hRhs, Nat.testBit_two_pow_mul_add a hbPow, Nat.testBit_or, Nat.testBit_shiftLeft]
-  by_cases hm : m < 8
-  · have hNotGe : ¬ (m ≥ 8) := by omega
-    simp [hm, hNotGe]
-  · have hGe : m ≥ 8 := by omega
-    have hbFalse : b.testBit m = false :=
-      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hbPow (Nat.pow_le_pow_right (by decide) hGe))
-    simp [hm, hGe, hbFalse]
+theorem encodePush2_decode_u256 {target : Nat} (hLt : target < 65536) :
+    Jaune.Bytes.toU256 [UInt8.ofNat ((target / 256) % 256), UInt8.ofNat (target % 256)] =
+      Jaune.Nat.toU256 target := by
+  have h1 : (target / 256) % 256 = target / 256 := Nat.mod_eq_of_lt (by omega)
+  rw [h1]
+  have hEq := Jaune.List.toU256_pair target hLt
+  have hShift : target >>> 8 = target / 256 := Nat.shiftRight_eq_div_pow target 8
+  rw [hShift] at hEq
+  have hb0 : UInt8.ofNat (target / 256) = (target / 256).toUInt8 := rfl
+  have hb1 : UInt8.ofNat (target % 256) = target.toUInt8 := by
+    apply UInt8.toNat_inj.mp
+    simp [UInt8.toNat_ofNat', Nat.toUInt8]
+  rw [hb0, hb1]
+  exact hEq
 
-theorem encodePush2_decode_word {target : Nat} (hLt : target < 65536) :
-    bytesToWordBE [UInt8.ofNat ((target / 256) % 256), UInt8.ofNat (target % 256)] =
-      BitVec.ofNat 256 target := by
-  unfold bytesToWordBE
-  simp only [List.foldl_cons, List.foldl_nil]
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.toNat_or, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, UInt8.toNat_ofNat']
-  have h1 : (target / 256) % 256 < 256 := Nat.mod_lt _ (by decide)
-  have h2 : target % 256 < 256 := Nat.mod_lt _ (by decide)
-  have hPow : 65536 < 2 ^ 256 := by decide
-  rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2]
-  have hDivLt : target / 256 < 256 := by omega
-  rw [Nat.mod_eq_of_lt hDivLt]
-  have h0 : ((0 % 2 ^ 256) <<< 8) % 2 ^ 256 ||| (target / 256) % 2 ^ 256 = target / 256 := by
-    rw [Nat.mod_eq_of_lt (by omega : target / 256 < 2 ^ 256)]
-    simp
-  rw [h0]
-  have hShiftMod : ((target / 256) <<< 8) % 2 ^ 256 = (target / 256) <<< 8 := by
-    have : (target / 256) <<< 8 = (target / 256) * 256 := Nat.shiftLeft_eq _ 8
-    rw [this]; exact Nat.mod_eq_of_lt (by omega)
-  rw [hShiftMod, Nat.mod_eq_of_lt (by omega : target % 256 < 2 ^ 256)]
-  rw [nat_shiftLeft8_lor_eq h2]
-  rw [Nat.mod_eq_of_lt (Nat.lt_trans hLt hPow)]
-  have := Nat.div_add_mod target 256
+theorem toU256_toNat_of_lt_65536 {target : Nat} (hLt : target < 65536) :
+    (Jaune.Nat.toU256 target).toNat = target := by
+  apply Jaune.U256.toNat_toU256_of_lt
+  have : (65536 : Nat) < 2 ^ 256 := by decide
   omega
 
-theorem encodePush2_word_toNat {target : Nat} (hLt : target < 65536) :
-    (BitVec.ofNat 256 target).toNat = target := by
-  rw [BitVec.toNat_ofNat]
-  have hPow : 65536 < 2 ^ 256 := by decide
-  exact Nat.mod_eq_of_lt (Nat.lt_trans hLt hPow)
-
-theorem isAllowedCoreOp_not_push_or_ctrl {op : UInt8} (h : isAllowedCoreOp op = true) :
+theorem isAllowedCoreOp_props {op : UInt8} (h : isAllowedCoreOp op = true) :
     (0x60 ≤ op && op ≤ 0x7f) = false ∧
-    (op == 0x00) = false ∧
-    (op == 0x38) = false ∧
-    (op == 0x39) = false ∧
-    (op == 0x56) = false ∧
-    (op == 0x57) = false ∧
-    (op == 0x58) = false ∧
-    (op == 0x5b) = false ∧
-    (op == 0xf3) = false ∧
-    (op == 0xfd) = false ∧
-    (op == 0xfe) = false := by
-  revert h op
-  decide
+    (op == 0xe6) = false ∧ (op == 0xe7) = false ∧ (op == 0xe8) = false ∧
+    (op == 0x00) = false ∧ (op == 0x56) = false ∧ (op == 0x57) = false ∧
+    (op == 0x58) = false ∧ (op == 0x5b) = false ∧ (op == 0xf3) = false ∧
+    (op == 0xfd) = false ∧ (op == 0xfe) = false := by
+  revert h op; decide
 
 private theorem wfCodeAux_exact_len : ∀ (bs : List UInt8), wfCodeAux bs.length bs = true
   | [] => rfl
@@ -91,7 +410,8 @@ private theorem wfCodeAux_exact_len : ∀ (bs : List UInt8), wfCodeAux bs.length
 
 theorem pushOpcode_range_and_len {k : Nat} (h1 : 1 ≤ k) (h2 : k ≤ 32) :
     let opB : UInt8 := UInt8.ofNat (0x5f + k)
-    (0x60 ≤ opB && opB ≤ 0x7f) = true ∧ (opB - 0x5f).toNat = k := by
+    (0x60 ≤ opB && opB ≤ 0x7f) = true ∧ (opB - 0x5f).toNat = k ∧
+    Jaune.UInt8.toOpClass opB = .push ∧ opB.toNat - 95 = k := by
   match k, h1, h2 with
   | 1, _, _ | 2, _, _ | 3, _, _ | 4, _, _ | 5, _, _ | 6, _, _ | 7, _, _ | 8, _, _
   | 9, _, _ | 10, _, _ | 11, _, _ | 12, _, _ | 13, _, _ | 14, _, _ | 15, _, _ | 16, _, _
@@ -111,14 +431,14 @@ theorem encodePrimOp_wfCode {p : PrimOp} {hIn hOut : Nat}
     | none => rw [hSpec] at hStep; cases hStep
     | some _ =>
       have hAllow : isAllowedCoreOp op = true := by unfold isAllowedCoreOp; simp [hSpec]
-      have hNotPush := (isAllowedCoreOp_not_push_or_ctrl hAllow).1
+      have hNotPush := (isAllowedCoreOp_props hAllow).1
       unfold encodePrimOp wfCode wfCodeAux
       simp [hNotPush]; rfl
   | pushBytes bs =>
     unfold primOpStepStack at hStep
     by_cases hLen : (1 ≤ bs.length && bs.length ≤ 32) = true
     · simp only [Bool.and_eq_true, decide_eq_true_eq] at hLen
-      obtain ⟨hRange, hSub⟩ := pushOpcode_range_and_len hLen.1 hLen.2
+      obtain ⟨hRange, hSub, _, _⟩ := pushOpcode_range_and_len hLen.1 hLen.2
       unfold encodePrimOp wfCode wfCodeAux
       simp only [hRange, ↓reduceIte, hSub]
       exact wfCodeAux_exact_len bs
@@ -215,34 +535,126 @@ theorem emitStmt_wfCode (fnOffsets : Array Nat) {fnBound : Nat} :
     refine wfCode_append (encodePush2_wfCode _) ?_
     exact wfCode_append (encodePush2_wfCode _) rfl
 
-/-! ## 2. Compositional Code-Slice & `JUMPDEST` Lookup Predicate (`CodeAt`) -/
+private theorem byteArray_getElem_of_toList {code : ByteArray} {pre suf : List UInt8} {b : UInt8}
+    (hEq : code.data.toList = pre ++ (b :: suf)) (hk : pre.length < code.size) :
+    code[pre.length]'hk = b := by
+  rcases code with ⟨⟨lst⟩⟩
+  change lst = pre ++ (b :: suf) at hEq
+  simp only [ByteArray.getElem_eq_getElem_data]
+  have h1 : (pre ++ (b :: suf))[pre.length]'(by simp) = b := by
+    rw [List.getElem_append_right (Nat.le_refl _)]; simp
+  simp [hEq]
 
-structure CodeAt (code : ByteArray) (jd : Array Bool) (basePc : Nat) (frag : List UInt8) : Type where
-  pre      : List UInt8
-  suf      : List UInt8
-  eqBytes  : code.data.toList = pre ++ frag ++ suf
-  preLen   : pre.length = basePc
-  wfPre    : wfCode pre = true
-  wfFrag   : wfCode frag = true
-  eqJd     : jd = scanJumpDests code
-  sizeCap  : code.size ≤ maxCodeSize
+private theorem wfCodeAux_split :
+    ∀ (k : Nat) (rest : List UInt8),
+      wfCodeAux k rest = true →
+      ∃ imm tail, rest = imm ++ tail ∧ imm.length = k ∧ wfCode tail = true
+  | 0, rest, h => ⟨[], rest, rfl, rfl, h⟩
+  | k + 1, [], h => by simp [wfCodeAux] at h
+  | k + 1, x :: xs, h => by
+    obtain ⟨imm, tail, rfl, hi, ht⟩ := wfCodeAux_split k xs h
+    exact ⟨x :: imm, tail, rfl, by simp [hi], ht⟩
 
-def CodeAt.sub {code : ByteArray} {jd : Array Bool} {basePc : Nat}
-    {a b c : List UInt8}
-    (h : CodeAt code jd basePc (a ++ b ++ c))
+private theorem noPushBefore_wfCode_transport (code : ByteArray) :
+    ∀ (n : Nat) (pre a suf : List UInt8),
+      a.length = n →
+      code.data.toList = pre ++ a ++ suf →
+      wfCode a = true →
+      Jaune.noPushBefore code pre.length 32 = true →
+      Jaune.noPushBefore code (pre.length + a.length) 32 = true := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    intro pre a suf hLen hEq hWf hNoPush
+    cases a with
+    | nil => simpa using hNoPush
+    | cons b rest =>
+      have hEq1 : code.data.toList = pre ++ (b :: (rest ++ suf)) := by
+        rw [hEq]; simp [List.append_assoc]
+      have hGet : ∀ hk : pre.length < code.size, code[pre.length]'hk = b :=
+        byteArray_getElem_of_toList hEq1
+      by_cases hPush : (0x60 ≤ b && b ≤ 0x7f) = true
+      · have hRange : 96 ≤ b.toNat ∧ b.toNat ≤ 127 := by
+          simp only [Bool.and_eq_true, decide_eq_true_eq, UInt8.le_iff_toNat_le] at hPush
+          exact hPush
+        let immLen := (b - 0x5f).toNat
+        have hImmLen : immLen = b.toNat - 95 := by
+          change (b - 0x5f).toNat = b.toNat - 95
+          rw [UInt8.toNat_sub_of_le]
+          · rfl
+          · exact UInt8.le_iff_toNat_le.mpr (by change 95 ≤ b.toNat; omega)
+        have hw : wfCodeAux immLen rest = true := by
+          unfold wfCode wfCodeAux at hWf
+          simpa [hPush, immLen] using hWf
+        obtain ⟨imm, tail, rfl, himm, htail⟩ := wfCodeAux_split immLen rest hw
+        have hStep := Jaune.noPushBefore_add (cd := code) (k := pre.length) (s := 1 + immLen)
+          (fun hk => Or.inl ⟨by rw [hGet hk]; exact hRange.1, by rw [hGet hk]; exact hRange.2,
+            by rw [hGet hk]; omega⟩) hNoPush
+        have hPreLen : (pre ++ (b :: imm)).length = pre.length + (1 + immLen) := by
+          simp [himm]; omega
+        rw [← hPreLen] at hStep
+        have hEq' : code.data.toList = (pre ++ (b :: imm)) ++ tail ++ suf := by
+          rw [hEq]; simp [List.append_assoc]
+        have hTailLt : tail.length < n := by
+          rw [← hLen]; simp; omega
+        have hDone := ih tail.length hTailLt (pre ++ (b :: imm)) tail suf rfl hEq' htail hStep
+        have hLenEq : (pre ++ (b :: imm)).length + tail.length =
+            pre.length + (b :: (imm ++ tail)).length := by
+          simp [himm]; omega
+        rwa [hLenEq] at hDone
+      · have hNotRange : b.toNat < 96 ∨ 127 < b.toNat := by
+          have hNeg : ¬ (96 ≤ b.toNat ∧ b.toNat ≤ 127) := by
+            intro ⟨h1, h2⟩
+            apply hPush
+            simp only [Bool.and_eq_true, decide_eq_true_eq, UInt8.le_iff_toNat_le]
+            exact ⟨h1, h2⟩
+          omega
+        have hTailWf : wfCode rest = true := by
+          unfold wfCode wfCodeAux at hWf
+          simp only [hPush, Bool.false_eq_true, ↓reduceIte] at hWf
+          exact hWf
+        have hStep := Jaune.noPushBefore_add (cd := code) (k := pre.length) (s := 1)
+          (fun hk => Or.inr ⟨by rw [hGet hk]; exact hNotRange, rfl⟩) hNoPush
+        have hPreLen : (pre ++ [b]).length = pre.length + 1 := by simp
+        rw [← hPreLen] at hStep
+        have hEq' : code.data.toList = (pre ++ [b]) ++ rest ++ suf := by
+          rw [hEq]; simp [List.append_assoc]
+        have hTailLt : rest.length < n := by rw [← hLen]; simp
+        have hDone := ih rest.length hTailLt (pre ++ [b]) rest suf rfl hEq' hTailWf hStep
+        have hLenEq : (pre ++ [b]).length + rest.length = pre.length + (b :: rest).length := by
+          simp; omega
+        rwa [hLenEq] at hDone
+
+/-- Compositional code-slice & `Jaune.noPushBefore` witness at byte offset `basePc`. -/
+structure CodeAt (code : ByteArray) (basePc : Nat) (frag : List UInt8) : Type where
+  pre     : List UInt8
+  suf     : List UInt8
+  eqBytes : code.data.toList = pre ++ frag ++ suf
+  preLen  : pre.length = basePc
+  noPush  : Jaune.noPushBefore code basePc 32 = true
+  wfFrag  : wfCode frag = true
+  sizeCap : code.size ≤ maxCodeSize
+
+def CodeAt.sub {code : ByteArray} {basePc : Nat} {a b c : List UInt8}
+    (h : CodeAt code basePc (a ++ b ++ c))
     (hwa : wfCode a = true) (hwb : wfCode b = true) :
-    CodeAt code jd (basePc + a.length) b where
+    CodeAt code (basePc + a.length) b where
   pre     := h.pre ++ a
   suf     := c ++ h.suf
   eqBytes := by rw [h.eqBytes]; simp [List.append_assoc]
   preLen  := by simp [h.preLen]
-  wfPre   := wfCode_append h.wfPre hwa
+  noPush  := by
+    have hEq : code.data.toList = h.pre ++ a ++ (b ++ c ++ h.suf) := by
+      rw [h.eqBytes]; simp [List.append_assoc]
+    have hTrans := noPushBefore_wfCode_transport code a.length h.pre a (b ++ c ++ h.suf)
+      rfl hEq hwa (by rw [h.preLen]; exact h.noPush)
+    rw [← h.preLen]
+    exact hTrans
   wfFrag  := hwb
-  eqJd    := h.eqJd
   sizeCap := h.sizeCap
 
-theorem CodeAt.offset_lt_65536 {code : ByteArray} {jd : Array Bool} {basePc : Nat}
-    {frag : List UInt8} (h : CodeAt code jd basePc frag) :
+theorem CodeAt.offset_lt_65536 {code : ByteArray} {basePc : Nat} {frag : List UInt8}
+    (h : CodeAt code basePc frag) :
     basePc + frag.length < 65536 := by
   have hSz : code.data.toList.length ≤ maxCodeSize := by
     rcases code with ⟨⟨lst⟩⟩; exact h.sizeCap
@@ -251,642 +663,649 @@ theorem CodeAt.offset_lt_65536 {code : ByteArray} {jd : Array Bool} {basePc : Na
   unfold maxCodeSize at hSz
   omega
 
-private theorem readByteZeroPad_eq_of_toList {code : ByteArray} {pre suf : List UInt8} {b : UInt8} :
-    code.data.toList = pre ++ (b :: suf) → readByteZeroPad code pre.length = b := by
-  intro hEq
+theorem CodeAt.basePc_lt_size {code : ByteArray} {basePc : Nat} {b : UInt8} {rest : List UInt8}
+    (h : CodeAt code basePc (b :: rest)) : basePc < code.size := by
   rcases code with ⟨⟨lst⟩⟩
-  unfold readByteZeroPad
-  have hSzEq : (ByteArray.mk (Array.mk lst)).size = lst.length := rfl
-  change lst = pre ++ (b :: suf) at hEq
-  have hLt : pre.length < (ByteArray.mk (Array.mk lst)).size := by
-    rw [hSzEq, hEq]; simp
-  simp only [hLt, ↓reduceIte]
-  have hGet : lst[pre.length]? = some b := by
-    rw [hEq, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
-  change (lst.toArray)[pre.length]! = b
-  rw [getElem!_def, List.getElem?_toArray, hGet]
+  change basePc < lst.length
+  have hEq := h.eqBytes
+  change lst = h.pre ++ (b :: rest) ++ h.suf at hEq
+  rw [hEq]; simp [h.preLen]
 
-theorem CodeAt.readHead {code : ByteArray} {jd : Array Bool} {basePc : Nat}
-    {b : UInt8} {rest : List UInt8} (h : CodeAt code jd basePc (b :: rest)) :
-    readByteZeroPad code basePc = b := by
-  rcases h with ⟨pre, suf, eqBytes, preLen, _, _, _, _⟩
-  rw [← preLen]
-  exact readByteZeroPad_eq_of_toList (suf := rest ++ suf) (by rw [eqBytes]; simp [List.append_assoc])
+private theorem getElem_congr_idx {code : ByteArray} {i j : Nat} (hij : i = j)
+    (hi : i < code.size) (hj : j < code.size) : code[i]'hi = code[j]'hj := by
+  subst hij; rfl
 
-theorem CodeAt.readSliceAfterHead {code : ByteArray} {jd : Array Bool} {basePc : Nat}
+theorem CodeAt.getElem_head {code : ByteArray} {basePc : Nat} {b : UInt8} {rest : List UInt8}
+    (h : CodeAt code basePc (b :: rest)) :
+    code[basePc]'(h.basePc_lt_size) = b := by
+  have hEq : code.data.toList = h.pre ++ (b :: (rest ++ h.suf)) := by
+    rw [h.eqBytes]; simp [List.append_assoc]
+  have hLt : h.pre.length < code.size := by rw [h.preLen]; exact h.basePc_lt_size
+  rw [getElem_congr_idx h.preLen.symm h.basePc_lt_size hLt]
+  exact byteArray_getElem_of_toList hEq hLt
+
+theorem CodeAt.jumpable {code : ByteArray} {basePc : Nat} {rest : List UInt8}
+    (h : CodeAt code basePc (0x5b :: rest)) :
+    Jaune.jumpable code basePc = true := by
+  unfold Jaune.jumpable
+  rw [dite_eq_left h.basePc_lt_size, h.getElem_head]
+  exact h.noPush
+
+private theorem sliceD_of_toList {code : ByteArray} {p imm s : List UInt8}
+    (hEq : code.data.toList = p ++ imm ++ s) :
+    Jaune.ByteArray.sliceD code p.length imm.length 0 = imm := by
+  induction imm generalizing p with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.length_cons, Jaune.ByteArray.sliceD]
+    have hLt : p.length < code.size := by
+      rcases code with ⟨⟨lst⟩⟩
+      change lst = p ++ (x :: xs) ++ s at hEq
+      change p.length < lst.length
+      rw [hEq]; simp
+    rw [dite_eq_left hLt]
+    have hEq1 : code.data.toList = p ++ (x :: (xs ++ s)) := by
+      rw [hEq]; simp [List.append_assoc]
+    rw [byteArray_getElem_of_toList hEq1 hLt]
+    congr 1
+    have hEq' : code.data.toList = (p ++ [x]) ++ xs ++ s := by
+      rw [hEq]; simp [List.append_assoc]
+    have hLen' : (p ++ [x]).length = p.length + 1 := by simp
+    rw [← hLen']
+    exact ih hEq'
+
+theorem CodeAt.sliceD_after_head {code : ByteArray} {basePc : Nat}
     {op : UInt8} {imm rest : List UInt8}
-    (h : CodeAt code jd basePc (op :: (imm ++ rest))) :
-    readSliceZeroPad code (basePc + 1) imm.length = imm := by
-  rcases h with ⟨pre, suf, eqBytes, preLen, _, _, _, _⟩
-  unfold readSliceZeroPad
-  apply List.ext_getElem
-  · simp
-  · intro i hi1 hi2
-    simp only [List.length_map, List.length_range] at hi1
-    simp only [List.getElem_map, List.getElem_range]
-    have hSplit : imm = imm.take i ++ (imm[i] :: imm.drop (i + 1)) := by
-      have h1 : imm = imm.take i ++ imm.drop i := (List.take_append_drop i imm).symm
-      have h2 : imm.drop i = imm[i] :: imm.drop (i + 1) := List.drop_eq_getElem_cons hi2
-      rw [← h2]; exact h1
-    have hCodeEq : code.data.toList =
-        (pre ++ [op] ++ imm.take i) ++ (imm[i] :: (imm.drop (i + 1) ++ rest ++ suf)) := by
-      have hL : imm ++ (rest ++ suf) =
-          imm.take i ++ (imm[i] :: (imm.drop (i + 1) ++ (rest ++ suf))) := by
-        have h1 := congrArg (· ++ (rest ++ suf)) hSplit
-        simp only [List.append_assoc] at h1
-        exact h1
-      have hEq2 : code.data.toList = pre ++ (op :: (imm ++ (rest ++ suf))) := by
-        simpa only [List.append_assoc, List.cons_append] using eqBytes
-      rw [hEq2, hL]
-      simp [List.append_assoc]
-    have hLenEq : (pre ++ [op] ++ imm.take i).length = basePc + 1 + i := by
-      simp [preLen, Nat.min_eq_left (Nat.le_of_lt hi2)]
-      omega
-    rw [← hLenEq]
-    exact readByteZeroPad_eq_of_toList hCodeEq
+    (h : CodeAt code basePc (op :: (imm ++ rest))) :
+    Jaune.ByteArray.sliceD code (basePc + 1) imm.length 0 = imm := by
+  have hEq : code.data.toList = (h.pre ++ [op]) ++ imm ++ (rest ++ h.suf) := by
+    rw [h.eqBytes]; simp [List.append_assoc]
+  have hLen : (h.pre ++ [op]).length = basePc + 1 := by simp [h.preLen]
+  rw [← hLen]
+  exact sliceD_of_toList hEq
 
-theorem CodeAt.isJumpDest {code : ByteArray} {jd : Array Bool} {basePc : Nat}
-    {rest : List UInt8} (h : CodeAt code jd basePc (0x5b :: rest)) :
-    isValidJumpDest jd basePc = true := by
-  rcases h with ⟨pre, suf, eqBytes, preLen, wfPre, _, eqJd, _⟩
-  unfold isValidJumpDest
-  rw [eqJd]
-  unfold scanJumpDests
-  rw [Array.getD_eq_getD_getElem?, List.getElem?_toArray]
-  have hScan : scanJumpDestsList code.data.toList =
-      scanJumpDestsList pre ++ (true :: scanJumpDestsList (rest ++ suf)) := by
-    have hEq : code.data.toList = pre ++ (0x5b :: (rest ++ suf)) := by
-      rw [eqBytes]; simp [List.append_assoc]
-    rw [hEq, scanJumpDestsList_append wfPre]
-    rfl
-  have hPreScanLen : (scanJumpDestsList pre).length = basePc := by
-    rw [scanJumpDestsList_length, preLen]
-  rw [hScan, ← hPreScanLen, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]
-  rfl
-
-/-! ## 3. Stack-Suffix Invariance (`execCoreOpcode_append_stack`) & Single-Step Byte Lemmas -/
-
-theorem pushWordCap_append_stack {v : Word} {cost : Nat} {cs : CoreState} {below : List Word}
-    (hBelow : below.length ≤ maxStackDepth) :
-    pushWordCap maxStackDepth v cost { cs with stack := cs.stack ++ below } =
-      (pushWordCap (maxStackDepth - below.length) v cost cs).map
-        (fun cs' => { cs' with stack := cs'.stack ++ below }) := by
-  unfold pushWordCap
+private theorem getOp_at_byte_plain {code : ByteArray} {pc : Nat} {b : UInt8}
+    (hLt : pc < code.size) (hB : code[pc]'hLt = b) (hCls : Jaune.UInt8.toOpClass b = .plain)
+    (hE6 : b ≠ 0xE6) (hE7 : b ≠ 0xE7) (hE8 : b ≠ 0xE8) :
+    Jaune.ByteArray.getOp code pc = Jaune.UInt8.toPlainOp b <&> (.next ∘ .plain) := by
+  unfold Jaune.ByteArray.getOp
+  rw [dite_eq_left hLt]
   dsimp only
-  rw [List.length_append]
-  have hEquiv : (cs.stack.length + below.length < maxStackDepth) ↔
-      (cs.stack.length < maxStackDepth - below.length) := by omega
-  by_cases hG : cost ≤ cs.gas
-  · by_cases hS : cs.stack.length < maxStackDepth - below.length
-    · have hS' : cs.stack.length + below.length < maxStackDepth := hEquiv.mpr hS
-      simp [hG, hS, hS']
-    · have hS' : ¬ (cs.stack.length + below.length < maxStackDepth) := fun hc => hS (hEquiv.mp hc)
-      simp [hG, hS, hS']
-  · simp [hG]
+  split <;> rename_i h' <;> rw [hB, hCls] at h'
+  · split
+    · rename_i hE _; simp only [hB] at hE; exact absurd hE hE6
+    · rename_i hE _; simp only [hB] at hE; exact absurd hE hE7
+    · rename_i hE _; simp only [hB] at hE; exact absurd hE hE8
+    · simp only [hB]
+  · cases h'
+  · cases h'
+  · cases h'
+  · cases h'
 
-private theorem pushWordCap_map_pair_append_stack {v : Word} {cost : Nat}
-    {w : WorldState} {cs : CoreState} {below : List Word}
-    (hBelow : below.length ≤ maxStackDepth) :
-    (pushWordCap maxStackDepth v cost { cs with stack := cs.stack ++ below }).map (w, ·) =
-      ((pushWordCap (maxStackDepth - below.length) v cost cs).map (w, ·)).map
-        (fun (w', cs') => (w', { cs' with stack := cs'.stack ++ below })) ∧
-    (∀ w' cs',
-      (pushWordCap (maxStackDepth - below.length) v cost cs).map (w, ·) = some (w', cs') →
-      cs'.stack.length = cs.stack.length - 0 + 1) := by
-  rw [pushWordCap_append_stack hBelow, Option.map_map, Option.map_map]
-  cases hp : pushWordCap (maxStackDepth - below.length) v cost cs with
-  | none => simp
-  | some c1 =>
-    simp only [Option.map_some, Function.comp_apply, Option.some.injEq, Prod.mk.injEq, true_and]
-    intro w' cs' ⟨_, hc⟩; subst hc
-    unfold pushWordCap at hp
-    by_cases hOk : (cost ≤ cs.gas && cs.stack.length < maxStackDepth - below.length) = true
-    · simp only [hOk, ↓reduceIte, Option.some.injEq] at hp; subst hp; simp
-    · simp [hOk] at hp
+private theorem getOp_at_byte_message {code : ByteArray} {pc : Nat} {b : UInt8}
+    (hLt : pc < code.size) (hB : code[pc]'hLt = b) (hCls : Jaune.UInt8.toOpClass b = .message) :
+    Jaune.ByteArray.getOp code pc = Jaune.UInt8.toMessageOp b <&> (.next ∘ .message) := by
+  unfold Jaune.ByteArray.getOp
+  rw [dite_eq_left hLt]
+  dsimp only
+  split <;> rename_i h' <;> rw [hB, hCls] at h'
+  · cases h'
+  · simp only [hB]
+  · cases h'
+  · cases h'
+  · cases h'
 
-private theorem binPureOp_append_stack {cost : Nat} {f : Word → Word → Word}
-    {w : WorldState} {cs : CoreState} {below : List Word}
-    (hPops : 2 ≤ cs.stack.length) :
-    binPureOp cost f w { cs with stack := cs.stack ++ below } =
-      (binPureOp cost f w cs).map (fun (w', cs') => (w', { cs' with stack := cs'.stack ++ below })) ∧
-    (∀ w' cs', binPureOp cost f w cs = some (w', cs') → cs'.stack.length = cs.stack.length - 2 + 1) := by
-  rcases cs with ⟨stk, mem, aw, gas, rd⟩
-  rcases stk with _ | ⟨a, _ | ⟨b, r⟩⟩
-  · simp at hPops
-  · simp at hPops
-  · unfold binPureOp; dsimp only [List.cons_append]
-    by_cases hG : cost ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, List.cons_append, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
+private theorem getOp_at_byte_jump {code : ByteArray} {pc : Nat} {b : UInt8}
+    (hLt : pc < code.size) (hB : code[pc]'hLt = b) (hCls : Jaune.UInt8.toOpClass b = .jump) :
+    Jaune.ByteArray.getOp code pc = Jaune.UInt8.toJumpOp b <&> .jump := by
+  unfold Jaune.ByteArray.getOp
+  rw [dite_eq_left hLt]
+  dsimp only
+  split <;> rename_i h' <;> rw [hB, hCls] at h'
+  · cases h'
+  · cases h'
+  · simp only [hB]
+  · cases h'
+  · cases h'
 
-private theorem unPureOp_append_stack {cost : Nat} {f : Word → Word}
-    {w : WorldState} {cs : CoreState} {below : List Word}
-    (hPops : 1 ≤ cs.stack.length) :
-    unPureOp cost f w { cs with stack := cs.stack ++ below } =
-      (unPureOp cost f w cs).map (fun (w', cs') => (w', { cs' with stack := cs'.stack ++ below })) ∧
-    (∀ w' cs', unPureOp cost f w cs = some (w', cs') → cs'.stack.length = cs.stack.length - 1 + 1) := by
-  rcases cs with ⟨stk, mem, aw, gas, rd⟩
-  rcases stk with _ | ⟨a, r⟩
-  · simp at hPops
-  · unfold unPureOp; dsimp only [List.cons_append]
-    by_cases hG : cost ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, List.cons_append, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
+private theorem getOp_at_byte_halt {code : ByteArray} {pc : Nat} {b : UInt8}
+    (hLt : pc < code.size) (hB : code[pc]'hLt = b) (hCls : Jaune.UInt8.toOpClass b = .halt) :
+    Jaune.ByteArray.getOp code pc = Jaune.UInt8.toHaltOp b <&> .halt := by
+  unfold Jaune.ByteArray.getOp
+  rw [dite_eq_left hLt]
+  dsimp only
+  split <;> rename_i h' <;> rw [hB, hCls] at h'
+  · cases h'
+  · cases h'
+  · cases h'
+  · simp only [hB]
+  · cases h'
 
-private theorem list_set_append_left {α : Type} :
-    ∀ (xs ys : List α) (idx : Nat) (v : α),
-      idx < xs.length → (xs ++ ys).set idx v = xs.set idx v ++ ys
-  | [], _, _, _, h => absurd h (Nat.not_lt_zero _)
-  | _ :: tl, ys, 0, v, _ => rfl
-  | x :: tl, ys, i + 1, v, h => by
-    simp only [List.cons_append, List.set_cons_succ]
-    rw [list_set_append_left tl ys i v (by simp at h; omega)]
+private theorem getOp_at_byte_push {code : ByteArray} {pc : Nat} {b : UInt8}
+    (hLt : pc < code.size) (hB : code[pc]'hLt = b) (hCls : Jaune.UInt8.toOpClass b = .push) :
+    Jaune.ByteArray.getOp code pc =
+      some (.next (.push (Jaune.ByteArray.sliceD code (pc + 1) (b.toNat - 95) 0) (by
+        simp only [Jaune.ByteArray.length_sliceD]
+        have := Jaune.le_of_toOpClass_eq_push b hCls
+        omega))) := by
+  unfold Jaune.ByteArray.getOp
+  rw [dite_eq_left hLt]
+  dsimp only
+  split <;> rename_i h' <;> rw [hB, hCls] at h'
+  · cases h'
+  · cases h'
+  · cases h'
+  · cases h'
+  · simp only [hB]
 
-theorem swapStackTop_append_stack {k : Nat} {stk below : List Word}
-    (hReq : k + 1 ≤ stk.length) :
-    swapStackTop k (stk ++ below) = (swapStackTop k stk).map (· ++ below) ∧
-    ∀ s', swapStackTop k stk = some s' → s'.length = stk.length := by
-  cases stk with
-  | nil => simp at hReq
-  | cons top rest =>
-    simp only [List.length_cons] at hReq
-    unfold swapStackTop
-    by_cases hk0 : k = 0
-    · subst hk0; simp
-    · have hk0b : (k == 0) = false := beq_eq_false_iff_ne.mpr hk0
-      simp only [hk0b, Bool.false_eq_true, ↓reduceIte, List.cons_append]
-      have hLt : k - 1 < rest.length := by omega
-      have hGet1 : rest[k - 1]? = some rest[k - 1] := List.getElem?_eq_getElem hLt
-      have hGet2 : (rest ++ below)[k - 1]? = some rest[k - 1] := by
-        rw [List.getElem?_append_left hLt, hGet1]
-      have hSetApp : (rest ++ below).set (k - 1) top = rest.set (k - 1) top ++ below :=
-        list_set_append_left rest below (k - 1) top hLt
-      rw [hGet1, hGet2, hSetApp]
-      refine ⟨rfl, ?_⟩
-      intro s' hs; injection hs with hEq; subst hEq; simp
+theorem CodeAt.getOp_stop {code : ByteArray} {pc : Nat} {rest : List UInt8}
+    (h : CodeAt code pc (0x00 :: rest)) :
+    Jaune.ByteArray.getOp code pc = some (.halt .stop) := by
+  rw [getOp_at_byte_halt h.basePc_lt_size h.getElem_head rfl]; rfl
 
-private theorem execMessageCall_append_stack {subExec : Option SubCallFn} {isStaticCall : Bool}
-    {g1 g2 g3 g4 g5 g6 g7 : Word} {r below : List Word} {stk1 stk2 : List Word}
-    {env : CallEnv} {w : WorldState} {mem : ByteArray} {aw gas : Nat} {rd : ByteArray} :
-    execMessageCall subExec isStaticCall g1 g2 g3 g4 g5 g6 g7 (r ++ below) env w
-        { stack := stk1, mem := mem, activeWords := aw, gas := gas, returndata := rd } =
-      (execMessageCall subExec isStaticCall g1 g2 g3 g4 g5 g6 g7 r env w
-        { stack := stk2, mem := mem, activeWords := aw, gas := gas, returndata := rd }).map
-        (fun (w', cs') => (w', { cs' with stack := cs'.stack ++ below })) ∧
-    (∀ w' cs',
-      execMessageCall subExec isStaticCall g1 g2 g3 g4 g5 g6 g7 r env w
-        { stack := stk2, mem := mem, activeWords := aw, gas := gas, returndata := rd } = some (w', cs') →
-      cs'.stack.length = r.length + 1) := by
-  unfold execMessageCall; dsimp only
-  by_cases hTrap : ((!isStaticCall && (g3 != 0#256)) && env.isStatic) = true
-  · simp only [hTrap, ↓reduceIte]; exact ⟨rfl, fun _ _ h => by cases h⟩
-  simp only [hTrap, Bool.false_eq_true, ↓reduceIte]
-  by_cases hG : gas < 100 + (if (!isStaticCall && (g3 != 0#256)) = true then 9000 else 0) +
-      (expandMem2 aw g4.toNat g5.toNat g6.toNat g7.toNat).2
-  · simp only [hG, ↓reduceIte]; exact ⟨rfl, fun _ _ h => by cases h⟩
-  simp only [hG, ↓reduceIte]
-  split
-  · split <;> (
-      simp only [Option.map_some, List.cons_append, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp)
-  · simp only [Option.map_some, List.cons_append, Option.some.injEq, Prod.mk.injEq, true_and]
-    intro w' cs' ⟨_, hc⟩; subst hc; simp
+theorem CodeAt.getOp_return {code : ByteArray} {pc : Nat} {rest : List UInt8}
+    (h : CodeAt code pc (0xf3 :: rest)) :
+    Jaune.ByteArray.getOp code pc = some (.halt .return_) := by
+  rw [getOp_at_byte_halt h.basePc_lt_size h.getElem_head rfl]; rfl
 
-theorem execCoreOpcode_append_stack {subExec : Option SubCallFn} {op : UInt8}
-    {pops pushes reqDepth : Nat}
-    (hSpec : coreOpStackSpec op = some (pops, pushes, reqDepth))
-    {env : CallEnv} {w : WorldState} {cs : CoreState} {below : List Word}
-    (hDepth : reqDepth ≤ cs.stack.length)
-    (hPops : pops ≤ cs.stack.length)
-    (hBelow : below.length ≤ maxStackDepth) :
-    execCoreOpcode subExec maxStackDepth op env w { cs with stack := cs.stack ++ below } =
-      (execCoreOpcode subExec (maxStackDepth - below.length) op env w cs).map
-        (fun (w', cs') => (w', { cs' with stack := cs'.stack ++ below })) ∧
-    (∀ w' cs',
-      execCoreOpcode subExec (maxStackDepth - below.length) op env w cs = some (w', cs') →
-      cs'.stack.length = cs.stack.length - pops + pushes) := by
-  unfold coreOpStackSpec at hSpec
-  unfold execCoreOpcode
-  by_cases hDup : (0x80 ≤ op && op ≤ 0x8f) = true
-  · simp only [hDup, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hSpec ⊢
-    obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    have hLt : (op - 0x80).toNat < cs.stack.length := by omega
-    have hGet1 : cs.stack[(op - 0x80).toNat]? = some cs.stack[(op - 0x80).toNat] := List.getElem?_eq_getElem hLt
-    have hGet2 : (cs.stack ++ below)[(op - 0x80).toNat]? = some cs.stack[(op - 0x80).toNat] := by
-      rw [List.getElem?_append_left hLt, hGet1]
-    rw [hGet1, hGet2]; dsimp only
-    rw [pushWordCap_append_stack hBelow, Option.map_map]
-    cases hp : pushWordCap (maxStackDepth - below.length) cs.stack[(op - 0x80).toNat] 3 cs with
-    | none => simp
-    | some c1 =>
-      simp only [Option.map_some, Function.comp_apply, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc
-      unfold pushWordCap at hp
-      by_cases hOk : (3 ≤ cs.gas && cs.stack.length < maxStackDepth - below.length) = true
-      · simp only [hOk, ↓reduceIte, Option.some.injEq] at hp; subst hp; simp
-      · simp [hOk] at hp
-  simp only [hDup, Bool.false_eq_true, ↓reduceIte] at hSpec ⊢
-  by_cases hSwap : (0x90 ≤ op && op ≤ 0x9f) = true
-  · simp only [hSwap, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hSpec ⊢
-    obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨stk, mem, aw, gas, rd⟩
-    dsimp only at hDepth ⊢
-    have ⟨hSwEq, hSwLen⟩ := swapStackTop_append_stack (below := below) hDepth
-    by_cases hG : 3 ≤ gas
-    · simp only [hG, ↓reduceIte, hSwEq, Option.map_map]
-      cases hs : swapStackTop (op - 0x8f).toNat stk with
-      | none => simp
-      | some s1 =>
-        simp only [Option.map_some, Function.comp_apply, Option.some.injEq, Prod.mk.injEq, true_and]
-        intro w' cs' ⟨_, hc⟩; subst hc; dsimp only; rw [hSwLen s1 hs]; omega
-    · simp [hG]
-  simp only [hSwap, Bool.false_eq_true, ↓reduceIte] at hSpec ⊢
-  by_cases hLog : (0xa0 ≤ op && op ≤ 0xa4) = true
-  · simp only [hLog, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hSpec ⊢
-    obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    by_cases hSt : env.isStatic = true; · simp [hSt]
-    simp only [hSt, Bool.false_eq_true, ↓reduceIte]
-    rcases cs with ⟨stk, mem, aw, gas, rd⟩
-    dsimp only at hPops ⊢
-    rcases stk with _ | ⟨a, _ | ⟨b, r⟩⟩
-    · dsimp at hPops; omega
-    · dsimp at hPops; omega
-    · simp only [List.length_cons] at hPops
-      have hrLen : (op - 0xa0).toNat ≤ r.length := by omega
-      have hNotLt1 : ¬ (r.length < (op - 0xa0).toNat) := by omega
-      have hNotLt2 : ¬ ((r ++ below).length < (op - 0xa0).toNat) := by simp; omega
-      have hTake : (r ++ below).take (op - 0xa0).toNat = r.take (op - 0xa0).toNat :=
-        List.take_append_of_le_length hrLen
-      have hDrop : (r ++ below).drop (op - 0xa0).toNat = r.drop (op - 0xa0).toNat ++ below :=
-        List.drop_append_of_le_length hrLen
-      simp only [List.cons_append, hNotLt1, hNotLt2, ↓reduceIte, hTake, hDrop]
-      by_cases hCost : gas < 375 + 375 * (op - 0xa0).toNat + 8 * b.toNat + (expandMem1 aw a.toNat b.toNat).2
-      · simp [hCost]
-      · simp only [hCost, ↓reduceIte, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-        intro w' cs' ⟨_, hc⟩; subst hc; simp only [List.length_drop, List.length_cons]; omega
-  simp only [hLog, Bool.false_eq_true, ↓reduceIte] at hSpec ⊢
-  -- Single split on `op.toNat` in goal, rewriting into `hSpec`!
-  generalize hCode : op.toNat = codeN at hSpec ⊢
-  clear hCode hDup hSwap hLog op
-  split
-  all_goals try (
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec
-    obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    exact binPureOp_append_stack hPops)
-  all_goals try (
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec
-    obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    exact unPureOp_append_stack hPops)
-  all_goals try (
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec
-    obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    exact pushWordCap_map_pair_append_stack hBelow)
-  -- Remaining explicit memory/storage/call/default arms:
-  · -- 0x20 KECCAK256
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨offW, _ | ⟨szW, r⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    by_cases hG : 30 + 6 * ceilWords szW.toNat + (expandMem1 aw offW.toNat szW.toNat).2 ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, List.cons_append, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
-  · -- 0x37 CALLDATACOPY
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨a, _ | ⟨b, _ | ⟨c, r⟩⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    by_cases hG : 3 + 3 * ceilWords c.toNat + (expandMem1 aw a.toNat c.toNat).2 ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
-  · -- 0x3e RETURNDATACOPY
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨a, _ | ⟨b, _ | ⟨c, r⟩⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    by_cases hOob : rd.size < b.toNat + c.toNat; · simp [hOob]
-    simp only [hOob, ↓reduceIte]
-    by_cases hG : 3 + 3 * ceilWords c.toNat + (expandMem1 aw a.toNat c.toNat).2 ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
-  · -- 0x50 POP
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨a, r⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    by_cases hG : 2 ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
-  · -- 0x51 MLOAD
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨offW, r⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    by_cases hG : 3 + (expandMem1 aw offW.toNat 32).2 ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, List.cons_append, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
-  · -- 0x52 MSTORE
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨a, _ | ⟨b, r⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    by_cases hG : 3 + (expandMem1 aw a.toNat 32).2 ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
-  · -- 0x53 MSTORE8
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨a, _ | ⟨b, r⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    by_cases hG : 3 + (expandMem1 aw a.toNat 1).2 ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
-  · -- 0x55 SSTORE
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    by_cases hSt : env.isStatic = true; · simp [hSt]
-    simp only [hSt, Bool.false_eq_true, ↓reduceIte]
-    rcases cs with ⟨_ | ⟨a, _ | ⟨b, r⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    let scost := if w.storage env.self a == b then 100 else if w.storage env.self a == 0#256 then 20000 else 2900
-    by_cases hG : scost ≤ gas
-    · simp only [scost, hG, ↓reduceIte, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp only [scost, hG, ↓reduceIte]; exact ⟨rfl, fun _ _ h => by cases h⟩
-  · -- 0x5a GAS
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨stk, mem, aw, gas, rd⟩; dsimp only
-    rw [List.length_append]
-    have hEquiv : (stk.length + below.length < maxStackDepth) ↔ (stk.length < maxStackDepth - below.length) := by omega
-    by_cases hG : 2 ≤ gas
-    · by_cases hS : stk.length < maxStackDepth - below.length
-      · have hS' : stk.length + below.length < maxStackDepth := hEquiv.mpr hS
-        simp only [hG, hS, hS', decide_true, Bool.and_self, ↓reduceIte, List.cons_append,
-          Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-        intro w' cs' ⟨_, hc⟩; subst hc; simp
-      · have hS' : ¬ (stk.length + below.length < maxStackDepth) := fun hc => hS (hEquiv.mp hc)
-        simp [hG, hS, hS']
-    · simp [hG]
-  · -- 0x5d TSTORE
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    by_cases hSt : env.isStatic = true; · simp [hSt]
-    simp only [hSt, Bool.false_eq_true, ↓reduceIte]
-    rcases cs with ⟨_ | ⟨a, _ | ⟨b, r⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    by_cases hG : 100 ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
-  · -- 0x5e MCOPY
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨a, _ | ⟨b, _ | ⟨c, r⟩⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    by_cases hG : 3 + 3 * ceilWords c.toNat + (expandMem2 aw a.toNat c.toNat b.toNat c.toNat).2 ≤ gas
-    · simp only [hG, ↓reduceIte, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
-      intro w' cs' ⟨_, hc⟩; subst hc; simp
-    · simp [hG]
-  · -- 0xf1 CALL
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨g1, _ | ⟨g2, _ | ⟨g3, _ | ⟨g4, _ | ⟨g5, _ | ⟨g6, _ | ⟨g7, r⟩⟩⟩⟩⟩⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    have ⟨hEq, hLen⟩ := execMessageCall_append_stack (subExec := subExec) (isStaticCall := false)
-      (g1 := g1) (g2 := g2) (g3 := g3) (g4 := g4) (g5 := g5) (g6 := g6) (g7 := g7)
-      (r := r) (below := below)
-      (stk1 := g1 :: g2 :: g3 :: g4 :: g5 :: g6 :: g7 :: (r ++ below))
-      (stk2 := g1 :: g2 :: g3 :: g4 :: g5 :: g6 :: g7 :: r)
-      (env := env) (w := w) (mem := mem) (aw := aw) (gas := gas) (rd := rd)
-    refine ⟨hEq, fun w' cs' h => ?_⟩
-    rw [hLen w' cs' h]; simp
-  · -- 0xfa STATICCALL
-    simp only [Option.some.injEq, Prod.mk.injEq] at hSpec; obtain ⟨rfl, rfl, rfl⟩ := hSpec
-    rcases cs with ⟨_ | ⟨g1, _ | ⟨g2, _ | ⟨g3, _ | ⟨g4, _ | ⟨g5, _ | ⟨g6, r⟩⟩⟩⟩⟩⟩, mem, aw, gas, rd⟩ <;>
-      try (dsimp at hPops; omega; done)
-    dsimp only [List.cons_append]
-    have ⟨hEq, hLen⟩ := execMessageCall_append_stack (subExec := subExec) (isStaticCall := true)
-      (g1 := g1) (g2 := g2) (g3 := 0#256) (g4 := g3) (g5 := g4) (g6 := g5) (g7 := g6)
-      (r := r) (below := below)
-      (stk1 := g1 :: g2 :: g3 :: g4 :: g5 :: g6 :: (r ++ below))
-      (stk2 := g1 :: g2 :: g3 :: g4 :: g5 :: g6 :: r)
-      (env := env) (w := w) (mem := mem) (aw := aw) (gas := gas) (rd := rd)
-    refine ⟨hEq, fun w' cs' h => ?_⟩
-    rw [hLen w' cs' h]; simp
-  · -- Unassigned opcode (`none` in `coreOpStackSpec`)
-    split at hSpec <;> first | contradiction | cases hSpec
+theorem CodeAt.getOp_revert {code : ByteArray} {pc : Nat} {rest : List UInt8}
+    (h : CodeAt code pc (0xfd :: rest)) :
+    Jaune.ByteArray.getOp code pc = some (.halt .revert) := by
+  rw [getOp_at_byte_halt h.basePc_lt_size h.getElem_head rfl]; rfl
 
-/-! ## 4. Gas Non-Increase (`evalStmt_gas_le`) & `evalWhileLoop_fuel_irrelevant` -/
+theorem CodeAt.getOp_invalid {code : ByteArray} {pc : Nat} {rest : List UInt8}
+    (h : CodeAt code pc (0xfe :: rest)) :
+    Jaune.ByteArray.getOp code pc = none := by
+  rw [getOp_at_byte_message h.basePc_lt_size h.getElem_head rfl]; rfl
 
-theorem evalWhileLoop_gas_le {evalCond evalBody : WorldState → CoreState → StmtResult}
-    (hCond : ∀ w0 c0 w1 c1, evalCond w0 c0 = .cont w1 c1 → c1.gas ≤ c0.gas)
-    (hBody : ∀ w0 c0 w1 c1, evalBody w0 c0 = .cont w1 c1 → c1.gas ≤ c0.gas)
-    (hidden : Nat) :
-    ∀ (fuel : Nat) (w w' : WorldState) (cs cs' : CoreState),
-      evalWhileLoop evalCond evalBody hidden fuel w cs = .cont w' cs' →
-      cs'.gas ≤ cs.gas
-  | 0, _, _, _, _, h => by cases h
-  | fuel + 1, w, w', cs, cs', h => by
-    unfold evalWhileLoop at h
-    by_cases hG1 : cs.gas < 1; · simp [hG1] at h
-    simp only [hG1, ↓reduceIte] at h
-    cases hc : evalCond w { cs with gas := cs.gas - 1 } with
-    | halt _ => rw [hc] at h; cases h
-    | cont wCond csCond =>
-      rw [hc] at h; dsimp only at h
-      have hLe1 := hCond _ _ _ _ hc
-      rcases csCond with ⟨stkC, memC, awC, gasC, rdC⟩
-      dsimp only at hLe1 h
-      cases stkC with
-      | nil => cases h
-      | cons cond rest =>
-        dsimp only at h
-        by_cases hTrap : (gasC < 16 || !(1 + rest.length + hidden < maxStackDepth)) = true
-        · simp only [hTrap, ↓reduceIte] at h; cases h
-        simp only [hTrap, Bool.false_eq_true, ↓reduceIte] at h
-        by_cases hZero : (cond == 0#256) = true
-        · simp only [hZero, ↓reduceIte] at h
-          by_cases h17 : gasC < 17; · simp [h17] at h
-          simp only [h17, ↓reduceIte, StmtResult.cont.injEq] at h
-          rcases h with ⟨_, rfl⟩; dsimp only; omega
-        · simp only [hZero, Bool.false_eq_true, ↓reduceIte] at h
-          cases hb : evalBody wCond { stack := rest, mem := memC, activeWords := awC, gas := gasC - 16, returndata := rdC } with
-          | halt _ => rw [hb] at h; cases h
-          | cont wAfter csAfter =>
-            rw [hb] at h; dsimp only at h
-            have hLe2 := hBody _ _ _ _ hb
-            dsimp only at hLe2
-            by_cases hBack : (csAfter.gas < 11 || !(csAfter.stack.length + hidden < maxStackDepth)) = true
-            · simp only [hBack, ↓reduceIte] at h; cases h
-            simp only [hBack, Bool.false_eq_true, ↓reduceIte] at h
-            have hRec := evalWhileLoop_gas_le hCond hBody hidden fuel _ _ _ _ h
-            dsimp only at hRec; omega
+theorem CodeAt.getOp_jumpdest {code : ByteArray} {pc : Nat} {rest : List UInt8}
+    (h : CodeAt code pc (0x5b :: rest)) :
+    Jaune.ByteArray.getOp code pc = some (.jump .jumpdest) := by
+  rw [getOp_at_byte_jump h.basePc_lt_size h.getElem_head rfl]; rfl
 
-theorem evalWhileLoop_fuel_irrelevant {evalCond evalBody : WorldState → CoreState → StmtResult}
-    (hCond : ∀ w0 c0 w1 c1, evalCond w0 c0 = .cont w1 c1 → c1.gas ≤ c0.gas)
-    (hBody : ∀ w0 c0 w1 c1, evalBody w0 c0 = .cont w1 c1 → c1.gas ≤ c0.gas)
-    (hidden : Nat) :
-    ∀ (f1 f2 : Nat) (w : WorldState) (cs : CoreState),
-      cs.gas < f1 → cs.gas < f2 →
-      evalWhileLoop evalCond evalBody hidden f1 w cs = evalWhileLoop evalCond evalBody hidden f2 w cs
-  | 0, _, _, _, h1, _ => absurd h1 (Nat.not_lt_zero _)
-  | _, 0, _, _, _, h2 => absurd h2 (Nat.not_lt_zero _)
-  | f1 + 1, f2 + 1, w, cs, h1, h2 => by
-    unfold evalWhileLoop
-    by_cases hG1 : cs.gas < 1; · simp [hG1]
-    simp only [hG1, ↓reduceIte]
-    cases hc : evalCond w { cs with gas := cs.gas - 1 } with
-    | halt _ => rfl
-    | cont wCond csCond =>
-      have hLe1 := hCond _ _ _ _ hc; dsimp only at hLe1 ⊢
-      cases csCond.stack with
-      | nil => rfl
-      | cons cond rest =>
+theorem CodeAt.getOp_jump {code : ByteArray} {pc : Nat} {rest : List UInt8}
+    (h : CodeAt code pc (0x56 :: rest)) :
+    Jaune.ByteArray.getOp code pc = some (.jump .jump) := by
+  rw [getOp_at_byte_jump h.basePc_lt_size h.getElem_head rfl]; rfl
+
+theorem CodeAt.getOp_jumpi {code : ByteArray} {pc : Nat} {rest : List UInt8}
+    (h : CodeAt code pc (0x57 :: rest)) :
+    Jaune.ByteArray.getOp code pc = some (.jump .jumpi) := by
+  rw [getOp_at_byte_jump h.basePc_lt_size h.getElem_head rfl]; rfl
+
+theorem CodeAt.getOp_iszero {code : ByteArray} {pc : Nat} {rest : List UInt8}
+    (h : CodeAt code pc (0x15 :: rest)) :
+    Jaune.ByteArray.getOp code pc = some (.next (.plain .iszero)) := by
+  rw [getOp_at_byte_plain h.basePc_lt_size h.getElem_head rfl (by decide) (by decide) (by decide)]; rfl
+
+theorem CodeAt.getOp_push2 {code : ByteArray} {pc target : Nat} {rest : List UInt8}
+    (h : CodeAt code pc (encodePush2 target ++ rest)) :
+    Jaune.ByteArray.getOp code pc =
+      some (.next (.push [UInt8.ofNat ((target / 256) % 256), UInt8.ofNat (target % 256)] (by simp))) := by
+  have h' : CodeAt code pc (0x61 :: ([UInt8.ofNat ((target / 256) % 256), UInt8.ofNat (target % 256)] ++ rest)) := h
+  rw [getOp_at_byte_push h'.basePc_lt_size h'.getElem_head rfl]
+  have hSl : Jaune.ByteArray.sliceD code (pc + 1) 2 0 =
+      [UInt8.ofNat ((target / 256) % 256), UInt8.ofNat (target % 256)] := h'.sliceD_after_head
+  change some (Jaune.Op.next (.push (Jaune.ByteArray.sliceD code (pc + 1) 2 0) _)) = _
+  simp only [hSl]
+
+private theorem getOp_coreOp_decode (code : ByteArray) (pc : Nat) (op : UInt8) (n : Jaune.NextOp)
+    (hLt : pc < code.size) (hB : code[pc]'hLt = op) (hDec : primOpToNextOp (.coreOp op) = some n) :
+    Jaune.ByteArray.getOp code pc = some (.next n) ∧ n.size = 1 := by
+  unfold primOpToNextOp at hDec
+  by_cases h5f : op == 0x5f
+  · have hop : op = 0x5f := beq_iff_eq.mp h5f
+    subst hop
+    simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hDec
+    subst hDec
+    rw [getOp_at_byte_push hLt hB rfl]
+    exact ⟨rfl, rfl⟩
+  · simp only [h5f, Bool.false_eq_true, ↓reduceIte] at hDec
+    by_cases hAllow : isAllowedCoreOp op = true
+    · simp only [hAllow, ↓reduceIte] at hDec
+      cases hCls : Jaune.UInt8.toOpClass op with
+      | plain =>
+        rw [hCls] at hDec
+        cases hPl : Jaune.UInt8.toPlainOp op with
+        | none => rw [hPl] at hDec; cases hDec
+        | some po =>
+          rw [hPl] at hDec; simp only [Option.map_some, Option.some.injEq] at hDec; subst hDec
+          have hNotE : op ≠ 0xE6 ∧ op ≠ 0xE7 ∧ op ≠ 0xE8 := by
+            refine ⟨?_, ?_, ?_⟩ <;> (intro he; subst he; simp [isAllowedCoreOp, coreOpStackSpec] at hAllow)
+          rw [getOp_at_byte_plain hLt hB hCls hNotE.1 hNotE.2.1 hNotE.2.2, hPl]
+          exact ⟨rfl, rfl⟩
+      | message =>
+        rw [hCls] at hDec
+        cases hMsg : Jaune.UInt8.toMessageOp op with
+        | none => rw [hMsg] at hDec; cases hDec
+        | some mo =>
+          rw [hMsg] at hDec; simp only [Option.map_some, Option.some.injEq] at hDec; subst hDec
+          rw [getOp_at_byte_message hLt hB hCls]
+          exact ⟨by rw [hMsg]; rfl, rfl⟩
+      | jump => rw [hCls] at hDec; cases hDec
+      | halt => rw [hCls] at hDec; cases hDec
+      | push => rw [hCls] at hDec; cases hDec
+    · simp [hAllow] at hDec
+
+theorem CodeAt.getOp_primOp {code : ByteArray} {pc : Nat} {p : PrimOp} {rest : List UInt8}
+    {n : Jaune.NextOp} (hAt : CodeAt code pc (encodePrimOp p ++ rest))
+    (hDec : primOpToNextOp p = some n) :
+    Jaune.ByteArray.getOp code pc = some (.next n) ∧ n.size = (encodePrimOp p).length := by
+  cases p with
+  | coreOp op =>
+    have hAt' : CodeAt code pc (op :: rest) := hAt
+    exact getOp_coreOp_decode code pc op n hAt'.basePc_lt_size hAt'.getElem_head hDec
+  | pushBytes bs =>
+    by_cases hLen : 1 ≤ bs.length ∧ bs.length ≤ 32
+    · dsimp only [primOpToNextOp] at hDec
+      rw [dite_eq_left hLen] at hDec
+      injection hDec with hDec
+      subst hDec
+      obtain ⟨_, _, hCls, hSub⟩ := pushOpcode_range_and_len hLen.1 hLen.2
+      have hAt' : CodeAt code pc (UInt8.ofNat (0x5f + bs.length) :: (bs ++ rest)) := by
+        simpa [encodePrimOp, List.cons_append] using hAt
+      constructor
+      · rw [getOp_at_byte_push hAt'.basePc_lt_size hAt'.getElem_head hCls]
+        have hSl := hAt'.sliceD_after_head
+        have hSl' : Jaune.ByteArray.sliceD code (pc + 1) ((UInt8.ofNat (0x5f + bs.length)).toNat - 95) 0 = bs := by
+          rw [hSub]; exact hSl
+        simp only [hSl']
+      · simp [Jaune.NextOp.size, encodePrimOp]
+    · simp only [primOpToNextOp, hLen, ↓reduceDIte] at hDec
+      cases hDec
+
+private theorem isAllowedCoreOp_primOpToNextOp_isSome :
+    ∀ op : UInt8, isAllowedCoreOp op = true → (primOpToNextOp (.coreOp op)).isSome = true := by
+  decide
+
+theorem primOpStepStack_some_nextOp {p : PrimOp} {h hNext : Nat}
+    (hStep : primOpStepStack p h = .ok hNext) :
+    ∃ n : Jaune.NextOp, primOpToNextOp p = some n := by
+  cases p with
+  | coreOp op =>
+    dsimp only [primOpStepStack] at hStep
+    cases hSpec : coreOpStackSpec op with
+    | none => rw [hSpec] at hStep; cases hStep
+    | some _ =>
+      have hAllow : isAllowedCoreOp op = true := by unfold isAllowedCoreOp; simp [hSpec]
+      exact Option.isSome_iff_exists.mp (isAllowedCoreOp_primOpToNextOp_isSome op hAllow)
+  | pushBytes bs =>
+    dsimp only [primOpStepStack] at hStep
+    by_cases hLen : (1 ≤ bs.length && bs.length ≤ 32) = true
+    · simp only [Bool.and_eq_true, decide_eq_true_eq] at hLen
+      exact ⟨.push bs hLen.2, by simp [primOpToNextOp, hLen.1, hLen.2]⟩
+    · simp [hLen] at hStep
+
+/-! ## 3. Gas-Measure Monotonicity (`evalStmt_gasMeasure_le`) -/
+
+private theorem chargeGas_gasMeasure_eq {s s' : Jaune.Frame.State} {cost : Nat}
+    (h : s.chargeGas cost = .ok s') :
+    s'.machine.gasMeasure + cost = s.machine.gasMeasure := by
+  unfold Jaune.Frame.State.chargeGas Jaune.Frame.State.liftMachine Jaune.Machine.chargeGas Jaune.safeSub at h
+  by_cases hLe : cost ≤ s.machine.gasLeft
+  · simp only [hLe, ↓reduceIte, Except.ok.injEq] at h
+    subst h
+    unfold Jaune.Machine.gasMeasure Jaune.Frame.State.withMachine
+    dsimp only
+    omega
+  · simp only [hLe, ↓reduceIte] at h
+    cases h
+
+theorem stepGlueJumpdest_gasMeasure {s s' : Jaune.Frame.State}
+    (h : stepGlueJumpdest s = .ok s') :
+    s'.machine.gasMeasure + 1 = s.machine.gasMeasure := by
+  unfold stepGlueJumpdest at h
+  cases hc : s.chargeGas Jaune.Gas.jumpdest with
+  | error _ => rw [hc] at h; cases h
+  | ok t =>
+    rw [hc] at h; injection h with ht; subst ht
+    exact chargeGas_gasMeasure_eq hc
+
+theorem stepGluePush2_gasMeasure {s s' : Jaune.Frame.State} {w : Jaune.U256}
+    (h : stepGluePush2 s w = .ok s') : s'.machine.gasMeasure ≤ s.machine.gasMeasure := by
+  unfold stepGluePush2 at h
+  cases hc : s.chargeGas Jaune.Gas.veryLow with
+  | error _ => rw [hc] at h; cases h
+  | ok s1 =>
+    rw [hc] at h; dsimp only at h
+    have g1 := chargeGas_gasMeasure_eq hc
+    cases hp : s1.push w with
+    | error _ => rw [hp] at h; cases h
+    | ok s2 =>
+      rw [hp] at h; injection h with hs2; subst hs2
+      simp only [Jaune.Frame.State.push, Jaune.Frame.State.liftMachine, Jaune.Machine.push] at hp
+      by_cases hRoom : s1.machine.stack.length < 1024
+      · simp only [hRoom, ↓reduceIte, Except.ok.injEq] at hp
+        subst hp
+        unfold Jaune.Frame.State.withMachine
+        unfold Jaune.Machine.gasMeasure at g1 ⊢
         dsimp only
-        by_cases hTrap : (csCond.gas < 16 || !(1 + rest.length + hidden < maxStackDepth)) = true
-        · simp [hTrap]
-        simp only [hTrap, Bool.false_eq_true, ↓reduceIte]
-        by_cases hZero : (cond == 0#256) = true
-        · simp [hZero]
-        simp only [hZero, Bool.false_eq_true, ↓reduceIte]
-        cases hb : evalBody wCond { csCond with stack := rest, gas := csCond.gas - 16 } with
-        | halt _ => rfl
-        | cont wAfter csAfter =>
-          have hLe2 := hBody _ _ _ _ hb; dsimp only at hLe2 ⊢
-          by_cases hBack : (csAfter.gas < 11 || !(csAfter.stack.length + hidden < maxStackDepth)) = true
-          · simp [hBack]
-          simp only [hBack, Bool.false_eq_true, ↓reduceIte]
-          exact evalWhileLoop_fuel_irrelevant hCond hBody hidden f1 f2 wAfter
-            { csAfter with gas := csAfter.gas - 11 } (by dsimp only; omega) (by dsimp only; omega)
+        omega
+      · simp only [hRoom, ↓reduceIte] at hp
+        cases hp
 
-theorem evalStmt_gas_le (subExec : Option SubCallFn) (fns : Array EvmFn) (env : CallEnv) :
-    ∀ (rank : Nat) (s : EvmStmt) (hidden : Nat) (w w' : WorldState) (cs cs' : CoreState),
-      evalStmt subExec fns env rank s hidden w cs = .cont w' cs' →
-      cs'.gas ≤ cs.gas := by
+theorem stepGlueJump_gasMeasure {s s' : Jaune.Frame.State}
+    (h : stepGlueJump s = .ok s') : s'.machine.gasMeasure ≤ s.machine.gasMeasure := by
+  unfold stepGlueJump at h
+  cases hp : s.pop with
+  | error _ => rw [hp] at h; cases h
+  | ok p1 =>
+    rw [hp] at h; dsimp only at h
+    unfold Jaune.Frame.State.pop Jaune.Frame.State.liftMachineValue Jaune.Machine.pop at hp
+    cases hStk : s.machine.stack with
+    | nil => rw [hStk] at hp; cases hp
+    | cons _ rest =>
+      rw [hStk] at hp; cases hp
+      cases hc : (s.withMachine { s.machine with stack := rest }).chargeGas Jaune.Gas.mid with
+      | error _ => rw [hc] at h; cases h
+      | ok t =>
+        rw [hc] at h; injection h with ht; subst ht
+        have g1 := chargeGas_gasMeasure_eq hc
+        unfold Jaune.Machine.gasMeasure Jaune.Frame.State.withMachine at *
+        dsimp only at *
+        omega
+
+theorem stepGlueJumpi_gasMeasure {s s' : Jaune.Frame.State} {w : Jaune.U256}
+    (h : stepGlueJumpi s = .ok (w, s')) : s'.machine.gasMeasure ≤ s.machine.gasMeasure := by
+  unfold stepGlueJumpi at h
+  cases hp1 : s.pop with
+  | error _ => rw [hp1] at h; cases h
+  | ok p1 =>
+    rw [hp1] at h; dsimp only at h
+    unfold Jaune.Frame.State.pop Jaune.Frame.State.liftMachineValue Jaune.Machine.pop at hp1
+    cases hStk1 : s.machine.stack with
+    | nil => rw [hStk1] at hp1; cases hp1
+    | cons _ rest1 =>
+      rw [hStk1] at hp1; cases hp1
+      cases hp2 : (s.withMachine { s.machine with stack := rest1 }).pop with
+      | error _ => rw [hp2] at h; cases h
+      | ok p2 =>
+        rw [hp2] at h; dsimp only at h
+        unfold Jaune.Frame.State.pop Jaune.Frame.State.liftMachineValue Jaune.Machine.pop at hp2
+        cases rest1 with
+        | nil => simp [Jaune.Frame.State.withMachine] at hp2
+        | cons cond rest2 =>
+          simp only [Jaune.Frame.State.withMachine, Except.ok.injEq] at hp2
+          subst hp2
+          dsimp only at h
+          generalize hs2 : ({ machine := { s.machine with stack := rest2 }, world := s.world, substate := s.substate, trail := s.trail } : Jaune.Frame.State) = s2
+          have hs2Eq : s2.machine.gasMeasure = s.machine.gasMeasure := by rw [← hs2]; rfl
+          rw [hs2] at h
+          cases hc : s2.chargeGas Jaune.Gas.high with
+          | error _ => rw [hc] at h; cases h
+          | ok t =>
+            rw [hc] at h; injection h with hEq; injection hEq with _ hEq; subst hEq
+            have g1 := chargeGas_gasMeasure_eq hc
+            omega
+
+theorem stepGlueIszero_gasMeasure {ctx : Jaune.CallContext} {s s' : Jaune.Frame.State}
+    (h : stepGlueIszero ctx s = .ok s') : s'.machine.gasMeasure ≤ s.machine.gasMeasure := by
+  unfold stepGlueIszero at h
+  cases hs : Jaune.PlainOp.stepCore 0 ctx s .iszero with
+  | error _ => rw [hs] at h; cases h
+  | ok t =>
+    rw [hs] at h; dsimp only at h; injection h with ht; subst ht
+    have hB := Jaune.NextOp.step_gasBound ⟨0, ctx, s⟩ (.plain .iszero)
+    have hEq : Jaune.NextOp.step ⟨0, ctx, s⟩ (.plain .iszero) = .next 1 t := by
+      simp [Jaune.NextOp.step, Jaune.PlainOp.step, hs, Jaune.Step.ofHalt, Jaune.NextOp.size]
+    rw [hEq] at hB
+    exact Nat.le_of_lt hB
+
+theorem runNextOpJaune_gasMeasure_le {ctx : Jaune.CallContext} {s s' : Jaune.Frame.State}
+    {n : Jaune.NextOp} (h : runNextOpJaune ctx s n = .cont s') :
+    s'.machine.gasMeasure ≤ s.machine.gasMeasure := by
+  unfold runNextOpJaune at h
+  have hB := Jaune.NextOp.step_gasBound ⟨0, ctx, s⟩ n
+  cases hs : Jaune.NextOp.step ⟨0, ctx, s⟩ n with
+  | exit _ => rw [hs] at h; cases h
+  | next _ t =>
+    rw [hs] at h hB; dsimp only at h; injection h with ht; subst ht
+    exact Nat.le_of_lt hB
+  | spawn child pending pc =>
+    rw [hs] at h hB
+    dsimp only [Jaune.Step.GasBound] at hB h
+    cases hEnt : Jaune.enter child with
+    | done res =>
+      rw [hEnt] at h; dsimp only at h
+      cases hRes : res with
+      | error _ => rw [hRes] at h; simp [Jaune.resumeCaller] at h
+      | ok r =>
+        rw [hRes] at h
+        have hrLe : r.gasMeasure ≤ child.message.gas := Jaune.enter_done_gasLe (hEnt.trans (by rw [hRes]))
+        unfold Jaune.resumeCaller at h; dsimp only at h
+        cases hr : Jaune.resume ctx.block.rules pending child.checkpoint r with
+        | error _ => rw [hr] at h; cases h
+        | ok x =>
+          rw [hr] at h
+          cases x with
+          | error _ => cases h
+          | ok t =>
+            dsimp only at h; injection h with ht; subst ht
+            have hRg : t.machine.gasMeasure ≤ child.checkpoint.machine.gasMeasure + r.gasMeasure :=
+              Jaune.resume_gasLe hr
+            omega
+    | run cr =>
+      rw [hEnt] at h; dsimp only at h
+      cases hSet : (Jaune.Frame.run cr >>= Jaune.settle child) with
+      | error _ => rw [hSet] at h; simp [Jaune.resumeCaller] at h
+      | ok r =>
+        rw [hSet] at h
+        have hrLe : r.gasMeasure ≤ child.message.gas := by
+          have hEntGas := Jaune.enter_run_gasMeasure hEnt
+          cases hRun : Jaune.Frame.run cr with
+          | error _ => rw [hRun] at hSet; cases hSet
+          | ok e =>
+            rw [hRun] at hSet
+            have ⟨hRunRel⟩ := (Jaune.Frame.run_iff cr (.ok e)).mpr hRun
+            have hS : e.SettledGasLe cr.state.machine.gasMeasure :=
+              Jaune.Frame.Run.settledGasLe hRunRel
+            rw [hEntGas] at hS
+            exact Jaune.settle_gasLe hS hSet
+        unfold Jaune.resumeCaller at h; dsimp only at h
+        cases hr : Jaune.resume ctx.block.rules pending child.checkpoint r with
+        | error _ => rw [hr] at h; cases h
+        | ok x =>
+          rw [hr] at h
+          cases x with
+          | error _ => cases h
+          | ok t =>
+            dsimp only at h; injection h with ht; subst ht
+            have hRg : t.machine.gasMeasure ≤ child.checkpoint.machine.gasMeasure + r.gasMeasure :=
+              Jaune.resume_gasLe hr
+            omega
+
+@[simp] theorem padHiddenStack_gasMeasure (h : Nat) (s : Jaune.Frame.State) :
+    (padHiddenStack h s).machine.gasMeasure = s.machine.gasMeasure := rfl
+@[simp] theorem stripHiddenStack_gasMeasure (h : Nat) (s : Jaune.Frame.State) :
+    (stripHiddenStack h s).machine.gasMeasure = s.machine.gasMeasure := rfl
+@[simp] theorem setStateStack_gasMeasure (s : Jaune.Frame.State) (stk : List Jaune.U256) :
+    (setStateStack s stk).machine.gasMeasure = s.machine.gasMeasure := rfl
+
+theorem evalWhileLoop_gasMeasure_le (ctx : Jaune.CallContext)
+    (evalCond evalBody : Jaune.Frame.State → StmtResult) (hidden : Nat)
+    (hCond : ∀ s s', evalCond s = .cont s' → s'.machine.gasMeasure ≤ s.machine.gasMeasure)
+    (hBody : ∀ s s', evalBody s = .cont s' → s'.machine.gasMeasure ≤ s.machine.gasMeasure) :
+    ∀ (fuel : Nat) (s s' : Jaune.Frame.State),
+      evalWhileLoop ctx evalCond evalBody hidden fuel s = .cont s' →
+      s'.machine.gasMeasure ≤ s.machine.gasMeasure
+  | 0, _, _, h => by cases h
+  | fuel + 1, s, s', h => by
+    unfold evalWhileLoop at h
+    cases h1 : stepGlueJumpdest (padHiddenStack hidden s) with
+    | error _ => rw [h1] at h; cases h
+    | ok sJd =>
+      rw [h1] at h; dsimp only at h; have g1 := stepGlueJumpdest_gasMeasure h1
+      cases h2 : evalCond (stripHiddenStack hidden sJd) with
+      | halt _ => rw [h2] at h; cases h
+      | cont sCond =>
+        rw [h2] at h; dsimp only at h; have g2 := hCond _ _ h2
+        cases h3 : stepGlueIszero ctx (padHiddenStack hidden sCond) with
+        | error _ => rw [h3] at h; cases h
+        | ok sIz =>
+          rw [h3] at h; dsimp only at h; have g3 := stepGlueIszero_gasMeasure h3
+          cases h4 : stepGluePush2 sIz 0 with
+          | error _ => rw [h4] at h; cases h
+          | ok sP2 =>
+            rw [h4] at h; dsimp only at h; have g4 := stepGluePush2_gasMeasure h4
+            cases h5 : stepGlueJumpi sP2 with
+            | error _ => rw [h5] at h; cases h
+            | ok pair =>
+              rcases pair with ⟨izCond, sJi⟩
+              rw [h5] at h; dsimp only at h; have g5 := stepGlueJumpi_gasMeasure h5
+              by_cases hz : izCond = 0
+              · simp only [hz, ↓reduceIte] at h
+                cases h6 : evalBody (stripHiddenStack hidden sJi) with
+                | halt _ => rw [h6] at h; cases h
+                | cont sAfter =>
+                  rw [h6] at h; dsimp only at h; have g6 := hBody _ _ h6
+                  cases h7 : stepGluePush2 (padHiddenStack hidden sAfter) 0 with
+                  | error _ => rw [h7] at h; cases h
+                  | ok sBp2 =>
+                    rw [h7] at h; dsimp only at h; have g7 := stepGluePush2_gasMeasure h7
+                    cases h8 : stepGlueJump sBp2 with
+                    | error _ => rw [h8] at h; cases h
+                    | ok sBack =>
+                      rw [h8] at h; dsimp only at h; have g8 := stepGlueJump_gasMeasure h8
+                      have gRec := evalWhileLoop_gasMeasure_le ctx evalCond evalBody hidden hCond hBody fuel _ _ h
+                      simp only [padHiddenStack_gasMeasure, stripHiddenStack_gasMeasure] at *
+                      omega
+              · simp only [hz, ↓reduceIte] at h
+                cases h6 : stepGlueJumpdest sJi with
+                | error _ => rw [h6] at h; cases h
+                | ok sEx =>
+                  rw [h6] at h; cases h; have g6 := stepGlueJumpdest_gasMeasure h6
+                  simp only [padHiddenStack_gasMeasure, stripHiddenStack_gasMeasure] at *
+                  omega
+
+theorem evalStmt_gasMeasure_le (fns : Array EvmFn) (ctx : Jaune.CallContext) :
+    ∀ (rank : Nat) (stmt : EvmStmt) (hidden : Nat) (s s' : Jaune.Frame.State),
+      evalStmt fns ctx rank stmt hidden s = .cont s' →
+      s'.machine.gasMeasure ≤ s.machine.gasMeasure := by
   intro rank
   induction rank using Nat.strongRecOn with
   | ind rank ihRank =>
-    intro s
-    induction s with
-    | skip =>
-      intro hidden w w' cs cs' h
-      unfold evalStmt at h; injection h with _ hc; subst hc; exact Nat.le_refl _
+    intro stmt
+    induction stmt with
+    | skip => intro _ _ _ h; unfold evalStmt at h; cases h; exact Nat.le_refl _
     | prim p =>
-      intro hidden w w' cs cs' h
+      intro hidden s s' h
       unfold evalStmt evalPrimOp at h
-      cases p with
-      | coreOp op =>
-        dsimp only at h
-        by_cases hAllow : isAllowedCoreOp op = true
-        · simp only [hAllow, ↓reduceIte] at h
-          cases hc : execCoreOpcode subExec (maxStackDepth - hidden) op env w cs with
-          | none => rw [hc] at h; cases h
-          | some pair =>
-            rw [hc] at h; obtain ⟨w1, c1⟩ := pair
-            injection h with _ hCs; subst hCs
-            exact Nat.le_of_lt (execCoreOpcode_props hc).1
-        · simp [hAllow] at h
-      | pushBytes bs =>
-        dsimp only at h
-        by_cases hLen : (1 ≤ bs.length && bs.length ≤ 32) = true
-        · simp only [hLen, ↓reduceIte] at h
-          cases hp : pushWordCap (maxStackDepth - hidden) (bytesToWordBE bs) 3 cs with
-          | none => rw [hp] at h; cases h
-          | some c1 =>
-            rw [hp] at h; injection h with _ hCs; subst hCs
-            exact Nat.le_of_lt (pushWordCap_gas_lt (by decide) hp)
-        · simp [hLen] at h
-    | halt _ =>
-      intro _ _ _ _ _ h; unfold evalStmt at h; cases h
+      cases hp : primOpToNextOp p with
+      | none => rw [hp] at h; cases h
+      | some n =>
+        rw [hp] at h; dsimp only at h
+        cases hr : runNextOpJaune ctx (padHiddenStack hidden s) n with
+        | halt _ => rw [hr] at h; cases h
+        | cont t =>
+          rw [hr] at h; cases h
+          simpa only [padHiddenStack_gasMeasure, stripHiddenStack_gasMeasure] using runNextOpJaune_gasMeasure_le hr
+    | halt _ => intro _ _ _ h; unfold evalStmt at h; cases h
     | seq s1 s2 ih1 ih2 =>
-      intro hidden w w' cs cs' h
+      intro hidden s s' h
       unfold evalStmt at h
-      cases h1 : evalStmt subExec fns env rank s1 hidden w cs with
+      cases h1 : evalStmt fns ctx rank s1 hidden s with
       | halt _ => rw [h1] at h; cases h
-      | cont w1 c1 =>
-        rw [h1] at h
-        exact Nat.le_trans (ih2 hidden w1 w' c1 cs' h) (ih1 hidden w w1 cs c1 h1)
+      | cont sMid => rw [h1] at h; exact Nat.le_trans (ih2 hidden sMid s' h) (ih1 hidden s sMid h1)
     | ifNz t e iht ihe =>
-      intro hidden w w' cs cs' h
-      rcases cs with ⟨stk, mem, aw, gas, rd⟩
-      unfold evalStmt at h; dsimp only at h ⊢
-      cases stk with
-      | nil => cases h
-      | cons cond rest =>
-        dsimp only at h
-        by_cases hTrap : (gas < 16 || !(1 + rest.length + hidden < maxStackDepth)) = true
-        · simp only [hTrap, ↓reduceIte] at h; cases h
-        simp only [hTrap, Bool.false_eq_true, ↓reduceIte] at h
-        by_cases hNz : (cond != 0#256) = true
-        · simp only [hNz, ↓reduceIte] at h
-          cases ht : evalStmt subExec fns env rank t hidden w { stack := rest, mem := mem, activeWords := aw, gas := gas - 16, returndata := rd } with
-          | halt _ => rw [ht] at h; cases h
-          | cont w1 c1 =>
-            rw [ht] at h; dsimp only at h
-            have hLe := iht hidden _ _ _ _ ht; dsimp only at hLe
-            by_cases h12 : (c1.gas < 12 || !(c1.stack.length + hidden < maxStackDepth)) = true
-            · simp only [h12, ↓reduceIte] at h; cases h
-            simp only [h12, Bool.false_eq_true, ↓reduceIte, StmtResult.cont.injEq] at h
-            rcases h with ⟨_, rfl⟩; dsimp only; omega
-        · simp only [hNz, Bool.false_eq_true, ↓reduceIte] at h
-          by_cases h17 : gas < 17; · simp [h17] at h
-          simp only [h17, ↓reduceIte] at h
-          cases he : evalStmt subExec fns env rank e hidden w { stack := rest, mem := mem, activeWords := aw, gas := gas - 17, returndata := rd } with
-          | halt _ => rw [he] at h; cases h
-          | cont w1 c1 =>
-            rw [he] at h; dsimp only at h
-            have hLe := ihe hidden _ _ _ _ he; dsimp only at hLe
-            by_cases h1 : c1.gas < 1; · simp [h1] at h
-            simp only [h1, ↓reduceIte, StmtResult.cont.injEq] at h
-            rcases h with ⟨_, rfl⟩; dsimp only; omega
+      intro hidden s s' h
+      unfold evalStmt at h
+      cases h1 : stepGlueIszero ctx (padHiddenStack hidden s) with
+      | error _ => rw [h1] at h; cases h
+      | ok sIz =>
+        rw [h1] at h; dsimp only at h; have g1 := stepGlueIszero_gasMeasure h1
+        cases h2 : stepGluePush2 sIz 0 with
+        | error _ => rw [h2] at h; cases h
+        | ok sP2 =>
+          rw [h2] at h; dsimp only at h; have g2 := stepGluePush2_gasMeasure h2
+          cases h3 : stepGlueJumpi sP2 with
+          | error _ => rw [h3] at h; cases h
+          | ok pair =>
+            rcases pair with ⟨izCond, sJi⟩
+            rw [h3] at h; dsimp only at h; have g3 := stepGlueJumpi_gasMeasure h3
+            by_cases hz : izCond = 0
+            · simp only [hz, ↓reduceIte] at h
+              cases ht : evalStmt fns ctx rank t hidden (stripHiddenStack hidden sJi) with
+              | halt _ => rw [ht] at h; cases h
+              | cont sThen =>
+                rw [ht] at h; dsimp only at h; have gt := iht hidden _ _ ht
+                cases h4 : stepGluePush2 (padHiddenStack hidden sThen) 0 with
+                | error _ => rw [h4] at h; cases h
+                | ok sJp2 =>
+                  rw [h4] at h; dsimp only at h; have g4 := stepGluePush2_gasMeasure h4
+                  cases h5 : stepGlueJump sJp2 with
+                  | error _ => rw [h5] at h; cases h
+                  | ok sJmp =>
+                    rw [h5] at h; dsimp only at h; have g5 := stepGlueJump_gasMeasure h5
+                    cases h6 : stepGlueJumpdest sJmp with
+                    | error _ => rw [h6] at h; cases h
+                    | ok sJoin =>
+                      rw [h6] at h; cases h; have g6 := stepGlueJumpdest_gasMeasure h6
+                      simp only [padHiddenStack_gasMeasure, stripHiddenStack_gasMeasure] at *
+                      omega
+            · simp only [hz, ↓reduceIte] at h
+              cases h4 : stepGlueJumpdest sJi with
+              | error _ => rw [h4] at h; cases h
+              | ok sE0 =>
+                rw [h4] at h; dsimp only at h; have g4 := stepGlueJumpdest_gasMeasure h4
+                cases he : evalStmt fns ctx rank e hidden (stripHiddenStack hidden sE0) with
+                | halt _ => rw [he] at h; cases h
+                | cont sE1 =>
+                  rw [he] at h; dsimp only at h; have ge := ihe hidden _ _ he
+                  cases h5 : stepGlueJumpdest (padHiddenStack hidden sE1) with
+                  | error _ => rw [h5] at h; cases h
+                  | ok sJoin =>
+                    rw [h5] at h; cases h; have g5 := stepGlueJumpdest_gasMeasure h5
+                    simp only [padHiddenStack_gasMeasure, stripHiddenStack_gasMeasure] at *
+                    omega
     | whileNz c b ihc ihb =>
-      intro hidden w w' cs cs' h
+      intro hidden s s' h
       unfold evalStmt at h
-      exact evalWhileLoop_gas_le
-        (fun w0 c0 w1 c1 => ihc hidden w0 w1 c0 c1)
-        (fun w0 c0 w1 c1 => ihb hidden w0 w1 c0 c1)
-        hidden (cs.gas + 1) w w' cs cs' h
+      exact evalWhileLoop_gasMeasure_le ctx _ _ hidden
+        (fun a a' ha => ihc hidden a a' ha)
+        (fun a a' ha => ihb hidden a a' ha)
+        (s.machine.gasMeasure + 1) s s' h
     | callFn idx =>
-      intro hidden w w' cs cs' h
-      unfold evalStmt at h
+      intro hidden s s' h
+      unfold evalStmt at h; dsimp only at h
       cases rank with
-      | zero => dsimp only at h; cases h
+      | zero => cases h
       | succ r =>
-        dsimp only at h
-        by_cases hLt : idx < r + 1
-        · simp only [hLt, ↓reduceIte] at h
-          cases hFn : fns[idx]? with
-          | none => rw [hFn] at h; cases h
+        by_cases hlt : idx < r + 1
+        · simp only [hlt, ↓reduceIte] at h
+          cases hfn : fns[idx]? with
+          | none => rw [hfn] at h; cases h
           | some fn =>
-            rw [hFn] at h; dsimp only at h
-            by_cases h15 : (cs.gas < 15 || !(cs.stack.length + hidden + 1 < maxStackDepth)) = true
-            · simp only [h15, ↓reduceIte] at h; cases h
-            simp only [h15, Bool.false_eq_true, ↓reduceIte] at h
-            cases hb : evalStmt subExec fns env idx fn.body (hidden + 1 + cs.stack.length) w
-                { cs with stack := [], gas := cs.gas - 15 } with
-            | halt _ => rw [hb] at h; cases h
-            | cont wRet csRet =>
-              rw [hb] at h; dsimp only at h
-              have hLe := ihRank idx hLt fn.body _ _ _ _ _ hb; dsimp only at hLe
-              by_cases h9 : csRet.gas < 9; · simp [h9] at h
-              simp only [h9, ↓reduceIte, StmtResult.cont.injEq] at h
-              rcases h with ⟨_, rfl⟩; dsimp only; omega
-        · simp [hLt] at h
+            rw [hfn] at h; dsimp only at h
+            cases h1 : stepGluePush2 (padHiddenStack hidden s) 0 with
+            | error _ => rw [h1] at h; cases h
+            | ok s1 =>
+              rw [h1] at h; dsimp only at h; have g1 := stepGluePush2_gasMeasure h1
+              cases h2 : stepGluePush2 s1 0 with
+              | error _ => rw [h2] at h; cases h
+              | ok s2 =>
+                rw [h2] at h; dsimp only at h; have g2 := stepGluePush2_gasMeasure h2
+                cases h3 : stepGlueJump s2 with
+                | error _ => rw [h3] at h; cases h
+                | ok s3 =>
+                  rw [h3] at h; dsimp only at h; have g3 := stepGlueJump_gasMeasure h3
+                  cases h4 : stepGlueJumpdest s3 with
+                  | error _ => rw [h4] at h; cases h
+                  | ok s4 =>
+                    rw [h4] at h; dsimp only at h; have g4 := stepGlueJumpdest_gasMeasure h4
+                    cases hb : evalStmt fns ctx idx fn.body (hidden + 1 + s.machine.stack.length) (setStateStack s4 []) with
+                    | halt _ => rw [hb] at h; cases h
+                    | cont sRet =>
+                      rw [hb] at h; dsimp only at h; have gb := ihRank idx hlt fn.body _ _ _ hb
+                      cases h5 : stepGlueJump (padHiddenStack (hidden + 1 + s.machine.stack.length) sRet) with
+                      | error _ => rw [h5] at h; cases h
+                      | ok s5 =>
+                        rw [h5] at h; dsimp only at h; have g5 := stepGlueJump_gasMeasure h5
+                        cases h6 : stepGlueJumpdest s5 with
+                        | error _ => rw [h6] at h; cases h
+                        | ok s6 =>
+                          rw [h6] at h; cases h; have g6 := stepGlueJumpdest_gasMeasure h6
+                          simp only [padHiddenStack_gasMeasure, setStateStack_gasMeasure] at *
+                          omega
+        · simp [hlt] at h
 
 end Dreggference.Evm
-
-#assert_std_axioms
-  Dreggference.Evm.encodePush2_decode_word
-  Dreggference.Evm.emitStmt_length
-  Dreggference.Evm.emitStmt_wfCode
-  Dreggference.Evm.execCoreOpcode_append_stack
-  Dreggference.Evm.evalWhileLoop_fuel_irrelevant
-  Dreggference.Evm.evalStmt_gas_le

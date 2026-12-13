@@ -49,6 +49,22 @@ interface IKeccakReceiptVerifier is IDreggFiProofVerifier {
     function registrar() external view returns (address);
 }
 
+/// @title ABI of the Lean-emitted `PikkuFoldVerifier` (`Dreggference.Evm.PikkuFoldVerifier`).
+/// @notice Zero-registrar, zero-EC, zero-Groth16 `Standard128` (`>= 128.2b` quantum Core-SVP)
+///         `PikkuFoldKeccak` (`PKFK`) single-tx EVM verifier exploiting 4-lane SWAR `ADD`/`SUB`
+///         packing + native `MULMOD` + native `KECCAK256`.
+interface IPikkuFoldVerifier is IDreggFiProofVerifier {
+    function verifyPikkuFold(
+        bytes32 vkDigest,
+        bytes32 statementsRoot,
+        bytes calldata proof
+    ) external view returns (bool);
+
+    function pkfkVkDigest(bytes32 crsSeed, uint8 projMode, uint8 vRings) external pure returns (bytes32);
+    function swarAdd4(uint256 a, uint256 b) external pure returns (uint256);
+    function swarSub4(uint256 a, uint256 b) external pure returns (uint256);
+}
+
 /// @title Shared DreggFi EVM <-> Solana <-> Layerless Spine <-> pqtlsn data structures & pure-Keccak codecs.
 library DreggFiTypes {
     /// @notice Native ETH asset sentinel (mirrors Solana `NATIVE_SOL_MINT = [0u8; 32]`).
@@ -353,6 +369,33 @@ library DreggFiTypes {
         return keccak256(abi.encodePacked("DRGSPT05/EVM/LSTMT/v1", spineScope, laneLeaf));
     }
 
+    /// @notice Deterministic statements root for upfront `settleSpineTipVerified`.
+    function spineTipValidityStatementsRoot(
+        bytes32 spineScope,
+        SpineTipFields memory f,
+        uint64 sourceDomainId
+    ) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encodePacked(
+                "DRGSPT05/EVM/VALIDITY/v1",
+                spineScope,
+                f.height,
+                f.prevTipRoot,
+                f.tipRoot,
+                f.outboxRoot,
+                f.nftRoot,
+                f.receiptsCommitment,
+                f.laneVkCommitment,
+                f.prevAgentStateRoot,
+                f.agentStateRoot,
+                f.payoutsTotal,
+                f.outboxCount,
+                f.batchCount,
+                sourceDomainId
+            )
+        );
+    }
+
     /// @notice Challenge key scoped to one asserted tip: `(tipSeq, tipRoot, faultKind, laneIdx)`.
     function challengeKey(uint64 tipSeq, bytes32 tipRoot, uint8 faultKind, uint16 laneIdx)
         internal
@@ -634,6 +677,18 @@ interface IDreggFiSpineBridge {
     error UnknownOutboxRoot();
     error SpineScopeMismatch();
     error OutboxNonceAlreadySpent();
+    error DomainCapExceeded();
+    error ZeroSentinel();
+    error InvalidValidityProof();
+
+    event DomainInflowRecorded(uint64 indexed domainId, bytes32 indexed asset, uint128 amount, uint128 newNet);
+    event SpineTipSettledVerified(
+        uint64 indexed height,
+        bytes32 indexed tipRoot,
+        bytes32 indexed outboxRoot,
+        uint64 sourceDomainId,
+        uint128 payoutsTotal
+    );
 
     function initialize(
         bytes32 spineId,
@@ -647,6 +702,19 @@ interface IDreggFiSpineBridge {
         uint128 minAsserterBond,
         uint128 challengerBond
     ) external;
+
+    /// @notice Upfront post-quantum validity settlement (`0` challenge window, `0` asserter bond).
+    function settleSpineTipVerified(
+        DreggFiTypes.SpineTipFields calldata tip,
+        uint64 sourceDomainId,
+        bytes32 validityVkDigest,
+        uint8 vkIdx,
+        bytes32[] calldata admittedVkProof,
+        bytes calldata validityProof
+    ) external;
+
+    /// @notice Credit native ETH inflows to an external domain's pessimistic balance sheet.
+    function depositDomainInflow(uint64 domainId) external payable;
 
     function assertSpineTip(DreggFiTypes.SpineTipFields calldata tip) external payable;
     function challengeSpineTip(DreggFiTypes.SpineTipFields calldata tip, uint8 faultKind, uint16 laneIdx)
@@ -712,4 +780,7 @@ interface IDreggFiSpineBridge {
         external
         view
         returns (address challenger, uint48 respondDeadline, uint128 bond, bool open);
+    function domainNetDeposited(uint64 domainId, bytes32 asset) external view returns (uint128);
+    function domainTotalInflows(uint64 domainId, bytes32 asset) external view returns (uint128);
+    function domainTotalOutflows(uint64 domainId, bytes32 asset) external view returns (uint128);
 }

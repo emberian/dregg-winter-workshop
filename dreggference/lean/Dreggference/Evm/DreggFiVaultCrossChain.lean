@@ -13,7 +13,7 @@ namespace Dreggference.Evm
 
 set_option autoImplicit false
 
-open EvmDsl
+open EvmDsl Elab
 
 /-- Acquire outer EIP-1153 `TSTORE` reentrancy mutex before mutating state. -/
 def vAcquireOuterMutex : EvmStmt :=
@@ -44,66 +44,61 @@ def bubbleRevertIfZero (okSlot : Nat) : EvmStmt :=
   ])
 
 /-- `escrowCrossChainIntent(CrossChainCoReceiptTerms)` (`28337375`). -/
-def vaultEscrowCrossChainIntent : EvmStmt :=
-  seqList [
-    vRequireInitialized,
-    vAcquireOuterMutex,
-    requireCalldataMin 452,
-    validateCrossChainTermsAbiAt 4 1,
-    setVar 2 (eSload (pushNat vSlotPoolScope)),
-    require
-      (eAnd (eEq (eCalldataLoad (pushNat 4)) (getVar 2))
-        (eNe (eCalldataLoad (pushNat 36)) (getVar 2)))
-      "ScopeMismatch()",
-    require
-      (eAnd (eNe (eCalldataLoad (pushNat 36)) (pushNat 0))
-        (eAnd (eNe (eCalldataLoad (pushNat 132)) (pushNat 0))
-          (eNe (eCalldataLoad (pushNat 196)) (pushNat 0))))
-      "InvalidTerms()",
-    setVar 3 (eCalldataLoad (pushNat 68)),  -- originNullifier
-    require (eNe (getVar 3) (pushNat 0)) "ZeroNullifier()",
-    require (eIsZero (eSloadMap (getVar 3) vMapNullifiers)) "NullifierAlreadySpent()",
-    setVar 4 (eCalldataLoad (pushNat 324)), -- expiryTimestamp
-    require (eGt (getVar 4) eTimestamp) "OrderExpired()",
-    setVar 5 (eCrossChainIntentIdAt 4),     -- intentId
-    require (eIsZero (eSloadMap (getVar 5) vMapEscStatus)) "IntentAlreadyExists()",
-    setVar 6 (eCalldataLoad (pushNat 100)), -- sellAsset
-    setVar 7 (eCalldataLoad (pushNat 132)), -- sellAmount
-    ifThenElse (eIsZero (getVar 6))
-      (seqList [
-        require (eEq eCallvalue (getVar 7)) "ZeroAmount()",
-        setVar 8 (getVar 7)
-      ])
-      (seqList [
-        vRequireNonPayable,
-        require (eIsZero (eShr (getVar 6) (pushNat 160))) "InvalidTerms()",
-        setVar 32 (getVar 6),
-        setVar 33 eCaller,
-        setVar 34 (getVar 7),
-        .callFn vFnIdxPullErc20Exact,
-        setVar 8 (getVar 47)
-      ]),
-    sstoreMap (getVar 3) vMapNullifiers (pushNat 1),
-    setVar 9 (eAdd (eSloadMap (getVar 6) vMapVaultLiability) (getVar 8)),
-    require (eIsZero (eShr (getVar 9) (pushNat 128))) "InvalidTerms()",
-    sstoreMap (getVar 6) vMapVaultLiability (getVar 9),
-    setVar 10 (eCrossChainFillKey (getVar 5) (eCalldataLoad (pushNat 36))),
-    sstoreMap (getVar 5) vMapEscMaker       eCaller,
-    sstoreMap (getVar 5) vMapEscSellAsset   (getVar 6),
-    sstoreMap (getVar 5) vMapEscSellAmount  (getVar 8),
-    sstoreMap (getVar 5) vMapEscExpiry      (getVar 4),
-    sstoreMap (getVar 5) vMapEscTargetScope (eCalldataLoad (pushNat 36)),
-    sstoreMap (getVar 5) vMapEscFillKey     (getVar 10),
-    sstoreMap (getVar 5) vMapEscOwnerRoot   (eCalldataLoad (pushNat 260)),
-    sstoreMap (getVar 5) vMapEscBusLo       (eCalldataLoad (pushNat 356)),
-    sstoreMap (getVar 5) vMapEscBusHi       (eCalldataLoad (pushNat 388)),
-    sstoreMap (getVar 5) vMapEscStatus      (pushNat 1),
-    emitEvent
-      "CrossChainIntentEscrowed(bytes32,bytes32,bytes32,bytes32,uint128,uint64)"
-      [getVar 5, getVar 3, eCalldataLoad (pushNat 36)]
-      [getVar 6, getVar 8, getVar 4],
-    vReleaseOuterAndReturn [getVar 5]
-  ]
+evm_fn vaultEscrowCrossChainIntent := {
+  raw! vRequireInitialized;
+  raw! vAcquireOuterMutex;
+  require_calldata_min! 452;
+  raw! (validateCrossChainTermsAbiAt 4 1);
+  let_var poolScope := sload[pushNat vSlotPoolScope];
+  require!
+    (eAnd (eEq (eCalldataLoad (pushNat 4)) poolScope)
+      (eNe (eCalldataLoad (pushNat 36)) poolScope))
+    else revert "ScopeMismatch()";
+  require!
+    (eAnd (eNe (eCalldataLoad (pushNat 36)) (pushNat 0))
+      (eAnd (eNe (eCalldataLoad (pushNat 132)) (pushNat 0))
+        (eNe (eCalldataLoad (pushNat 196)) (pushNat 0))))
+    else revert "InvalidTerms()";
+  let_var originNullifier := cd[pushNat 68];
+  require! eNe originNullifier (pushNat 0) else revert "ZeroNullifier()";
+  require! eIsZero (eSloadMap originNullifier vMapNullifiers) else revert "NullifierAlreadySpent()";
+  let_var expiryTimestamp := cd[pushNat 324];
+  require! eGt expiryTimestamp eTimestamp else revert "OrderExpired()";
+  let_var intentId := eCrossChainIntentIdAt 4;
+  require! eIsZero (eSloadMap intentId vMapEscStatus) else revert "IntentAlreadyExists()";
+  let_var sellAsset  := cd[pushNat 100];
+  let_var sellAmount := cd[pushNat 132];
+  let_var received   := pushNat 0;
+  if! eIsZero sellAsset => {
+    require! eEq eCallvalue sellAmount else revert "ZeroAmount()";
+    received := sellAmount;
+  } else {
+    require_non_payable! "TransferFailed()";
+    require! eIsZero (eShr sellAsset (pushNat 160)) else revert "InvalidTerms()";
+    let_sub! pulled := vFnIdxPullErc20Exact (sellAsset, eCaller, sellAmount);
+    received := pulled;
+  }
+  sstore_map[vMapNullifiers, originNullifier] := pushNat 1;
+  let_var newLiab := eAdd (eSloadMap sellAsset vMapVaultLiability) received;
+  require! eIsZero (eShr newLiab (pushNat 128)) else revert "InvalidTerms()";
+  sstore_map[vMapVaultLiability, sellAsset] := newLiab;
+  let_var fillKey := eCrossChainFillKey intentId (eCalldataLoad (pushNat 36));
+  sstore_map[vMapEscMaker,       intentId] := eCaller;
+  sstore_map[vMapEscSellAsset,   intentId] := sellAsset;
+  sstore_map[vMapEscSellAmount,  intentId] := received;
+  sstore_map[vMapEscExpiry,      intentId] := expiryTimestamp;
+  sstore_map[vMapEscTargetScope, intentId] := cd[pushNat 36];
+  sstore_map[vMapEscFillKey,     intentId] := fillKey;
+  sstore_map[vMapEscOwnerRoot,   intentId] := cd[pushNat 260];
+  sstore_map[vMapEscBusLo,       intentId] := cd[pushNat 356];
+  sstore_map[vMapEscBusHi,       intentId] := cd[pushNat 388];
+  sstore_map[vMapEscStatus,      intentId] := pushNat 1;
+  emit_event! "CrossChainIntentEscrowed(bytes32,bytes32,bytes32,bytes32,uint128,uint64)"
+    [intentId, originNullifier, cd[pushNat 36]]
+    [sellAsset, received, expiryTimestamp];
+  tstore[pushNat vTSlotOuterMutex] := pushNat 0;
+  return_words! [intentId];
+}
 
 /-- `fillCrossChainIntentOnTarget(CrossChainCoReceiptTerms,uint128,address)` (`11d46fda`). -/
 def vaultFillCrossChainIntentOnTarget : EvmStmt :=
@@ -233,56 +228,53 @@ def vaultSettleOriginEscrowViaSpine : EvmStmt :=
   ]
 
 /-- `reclaimExpiredCrossChainIntent(CrossChainCoReceiptTerms,bytes)` (`2a2ffcc1`). -/
-def vaultReclaimExpiredCrossChainIntent : EvmStmt :=
-  seqList [
-    vRequireInitialized,
-    vRequireNonPayable,
-    vAcquireOuterMutex,
-    requireCalldataMin 516,
-    validateCrossChainTermsAbiAt 4 1,
-    setVar 2 (eCalldataLoad (pushNat 452)), -- ownerProofRelOff
-    require
-      (eAnd (eGe (getVar 2) (pushNat 480))
-        (eAnd (eLe (getVar 2) (pushNat 0x100000))
-          (eLe (eAdd (pushNat 36) (getVar 2)) eCalldataSize)))
-      "InvalidTerms()",
-    setVar 3 (eCrossChainIntentIdAt 4),
-    require (eEq (eSloadMap (getVar 3) vMapEscStatus) (pushNat 1)) "IntentNotOpen()",
-    setVar 4 (eAdd (eSloadMap (getVar 3) vMapEscExpiry) (eSload (pushNat vSlotFinalityGrace))),
-    require (eGt eTimestamp (getVar 4)) "IntentNotYetExpired()",
+evm_fn vaultReclaimExpiredCrossChainIntent := {
+  raw! vRequireInitialized;
+  require_non_payable! "TransferFailed()";
+  with_tmutex! vTSlotOuterMutex, "FlashLockAlreadyOpen()" => {
+    require_calldata_min! 516;
+    raw! (validateCrossChainTermsAbiAt 4 1);
+    let_var ownerProofRelOff := cd[pushNat 452];
+    require!
+      (eAnd (eGe ownerProofRelOff (pushNat 480))
+        (eAnd (eLe ownerProofRelOff (pushNat 0x100000))
+          (eLe (eAdd (pushNat 36) ownerProofRelOff) eCalldataSize)))
+      else revert "InvalidTerms()";
+    let_var intentId := eCrossChainIntentIdAt 4;
+    require! eEq (eSloadMap intentId vMapEscStatus) (pushNat 1) else revert "IntentNotOpen()";
+    let_var reclaimAfter := eAdd (eSloadMap intentId vMapEscExpiry) (eSload (pushNat vSlotFinalityGrace));
+    require! eGt eTimestamp reclaimAfter else revert "IntentNotYetExpired()";
     -- REVIEW_08 H-2: escrow status (checked OPEN above) is the sole settle/refund mutual exclusion;
     -- the bridge keeps no consumable per-intent state.
-    setVar 6 (eSloadMap (getVar 3) vMapEscMaker),
-    whenDo (eNe eCaller (getVar 6)) (seqList [
-      setVar 7 (eKeccakPacked [
-        .ascii "DRGXC/RECLAIM/v1",
-        .b32  (eSload (pushNat vSlotPoolScope)),
-        .b32  (getVar 3),
-        .b32  (eSloadMap (getVar 3) vMapEscOwnerRoot),
-        .addr (getVar 6)
-      ]),
-      setVar 32 (eSload (pushNat vSlotSpendVk)),
-      setVar 33 (getVar 7),
-      setVar 34 (eAdd (pushNat 4) (getVar 2)),
-      .callFn vFnIdxVerifyProofCall,
-      require (getVar 47) "UnauthorizedReclaim()"
-    ]),
-    setVar 8 (eSloadMap (getVar 3) vMapEscSellAsset),
-    setVar 9 (eSloadMap (getVar 3) vMapEscSellAmount),
-    setVar 10 (eSloadMap (getVar 8) vMapVaultLiability),
-    require (eGe (getVar 10) (getVar 9)) "InsufficientVaultLiability()",
-    sstoreMap (getVar 3) vMapEscStatus (pushNat 3),
-    sstoreMap (getVar 8) vMapVaultLiability (eSub (getVar 10) (getVar 9)),
-    setVar 32 (getVar 8),
-    setVar 33 (getVar 6),
-    setVar 34 (getVar 9),
-    .callFn vFnIdxTransferOut,
-    emitEvent
-      "CrossChainEscrowRefundedToMaker(bytes32,address,uint128)"
-      [getVar 3, getVar 6]
-      [getVar 9],
-    vReleaseOuterAndStop
-  ]
+    let_var maker := sload_map[vMapEscMaker, intentId];
+    when! eNe eCaller maker => {
+      let_var reclaimDigest := keccak_pack[
+        ascii: "DRGXC/RECLAIM/v1",
+        b32:  sload[pushNat vSlotPoolScope],
+        b32:  intentId,
+        b32:  sload_map[vMapEscOwnerRoot, intentId],
+        addr: maker
+      ];
+      let_sub! proofOk := vFnIdxVerifyProofCall (
+        sload[pushNat vSlotSpendVk],
+        reclaimDigest,
+        eAdd (pushNat 4) ownerProofRelOff
+      );
+      require! proofOk else revert "UnauthorizedReclaim()";
+    }
+    let_var sellAsset  := sload_map[vMapEscSellAsset, intentId];
+    let_var sellAmount := sload_map[vMapEscSellAmount, intentId];
+    let_var curLiab    := sload_map[vMapVaultLiability, sellAsset];
+    require! eGe curLiab sellAmount else revert "InsufficientVaultLiability()";
+    sstore_map[vMapEscStatus, intentId] := pushNat 3;
+    sstore_map[vMapVaultLiability, sellAsset] := eSub curLiab sellAmount;
+    call_sub! vFnIdxTransferOut (sellAsset, maker, sellAmount);
+    emit_event! "CrossChainEscrowRefundedToMaker(bytes32,address,uint128)"
+      [intentId, maker]
+      [sellAmount];
+  }
+  stop!;
+}
 
 /-- View routes for `DreggFiVault` (including Cancun EIP-1153 `TLOAD`-backed `activeLocks(bytes32)`!). -/
 def vaultViewRoutes : List (String × EvmStmt) := [
@@ -296,62 +288,69 @@ def vaultViewRoutes : List (String × EvmStmt) := [
   ("finalityGracePeriod()", seqList [vRequireNonPayable, returnWords [eSload (pushNat vSlotFinalityGrace)]]),
   ("nextLeafIndex()", seqList [vRequireNonPayable, returnWords [eSload (pushNat vSlotNextLeafIndex)]]),
   ("currentRoot()", seqList [vRequireNonPayable, returnWords [eSload (pushNat vSlotCurrentRoot)]]),
-  ("zeroHashes(uint256)", seqList [
-    vRequireNonPayable, requireCalldataMin 36,
-    setVar 1 (eCalldataLoad (pushNat 4)),
-    require (eLe (getVar 1) (pushNat 12)) "InvalidTerms()",
-    returnWords [eSload (eAdd (pushNat vSlotZeroHashesBase) (getVar 1))]
-  ]),
-  ("knownRoots(bytes32)", seqList [
-    vRequireNonPayable, requireCalldataMin 36,
-    returnWords [eSloadMap (eCalldataLoad (pushNat 4)) vMapKnownRoots]
-  ]),
-  ("nullifiers(bytes32)", seqList [
-    vRequireNonPayable, requireCalldataMin 36,
-    returnWords [eSloadMap (eCalldataLoad (pushNat 4)) vMapNullifiers]
-  ]),
-  ("vaultLiability(bytes32)", seqList [
-    vRequireNonPayable, requireCalldataMin 36,
-    returnWords [eSloadMap (eCalldataLoad (pushNat 4)) vMapVaultLiability]
-  ]),
-  ("targetChainFilled(bytes32)", seqList [
-    vRequireNonPayable, requireCalldataMin 36,
-    returnWords [eSloadMap (eCalldataLoad (pushNat 4)) vMapTargetChainFilled]
-  ]),
-  ("activeLocks(bytes32)", seqList [
-    vRequireNonPayable, requireCalldataMin 36,
-    setVar 1 (eCalldataLoad (pushNat 4)),
-    returnWords [
-      eTloadMap (getVar 1) vTMapLockSolver,
-      eTloadMap (getVar 1) vTMapLockNullifier,
-      eTloadMap (getVar 1) vTMapLockSellAsset,
-      eTloadMap (getVar 1) vTMapLockBuyAsset,
-      eTloadMap (getVar 1) vTMapLockRemAfter,
-      eTloadMap (getVar 1) vTMapLockMinBuy,
-      eTloadMap (getVar 1) vTMapLockReceivePrecommit,
-      eTloadMap (getVar 1) vTMapLockOrderOwnerRoot,
-      eTloadMap (getVar 1) vTMapLockTermsHash,
-      eTloadMap (getVar 1) vTMapLockFillTag,
-      eTloadMap (getVar 1) vTMapLockBusPortCommit,
-      eTloadMap (getVar 1) vTMapLockOpen
-    ]
-  ]),
-  ("crossChainEscrows(bytes32)", seqList [
-    vRequireNonPayable, requireCalldataMin 36,
-    setVar 1 (eCalldataLoad (pushNat 4)),
-    returnWords [
-      eSloadMap (getVar 1) vMapEscMaker,
-      eSloadMap (getVar 1) vMapEscSellAsset,
-      eSloadMap (getVar 1) vMapEscSellAmount,
-      eSloadMap (getVar 1) vMapEscExpiry,
-      eSloadMap (getVar 1) vMapEscTargetScope,
-      eSloadMap (getVar 1) vMapEscFillKey,
-      eSloadMap (getVar 1) vMapEscOwnerRoot,
-      eSloadMap (getVar 1) vMapEscBusLo,
-      eSloadMap (getVar 1) vMapEscBusHi,
-      eSloadMap (getVar 1) vMapEscStatus
-    ]
-  ])
+  ("zeroHashes(uint256)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    let_var idx := cd[pushNat 4];
+    require! eLe idx (pushNat 12) else revert "InvalidTerms()";
+    return_words! [sload[eAdd (pushNat vSlotZeroHashesBase) idx]];
+  }),
+  ("knownRoots(bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    return_words! [sload_map[vMapKnownRoots, cd[pushNat 4]]];
+  }),
+  ("nullifiers(bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    return_words! [sload_map[vMapNullifiers, cd[pushNat 4]]];
+  }),
+  ("vaultLiability(bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    return_words! [sload_map[vMapVaultLiability, cd[pushNat 4]]];
+  }),
+  ("targetChainFilled(bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    return_words! [sload_map[vMapTargetChainFilled, cd[pushNat 4]]];
+  }),
+  ("activeLocks(bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    let_var lockKey := cd[pushNat 4];
+    return_words! [
+      tload_map[vTMapLockSolver, lockKey],
+      tload_map[vTMapLockNullifier, lockKey],
+      tload_map[vTMapLockSellAsset, lockKey],
+      tload_map[vTMapLockBuyAsset, lockKey],
+      tload_map[vTMapLockRemAfter, lockKey],
+      tload_map[vTMapLockMinBuy, lockKey],
+      tload_map[vTMapLockReceivePrecommit, lockKey],
+      tload_map[vTMapLockOrderOwnerRoot, lockKey],
+      tload_map[vTMapLockTermsHash, lockKey],
+      tload_map[vTMapLockFillTag, lockKey],
+      tload_map[vTMapLockBusPortCommit, lockKey],
+      tload_map[vTMapLockOpen, lockKey]
+    ];
+  }),
+  ("crossChainEscrows(bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    let_var intentId := cd[pushNat 4];
+    return_words! [
+      sload_map[vMapEscMaker, intentId],
+      sload_map[vMapEscSellAsset, intentId],
+      sload_map[vMapEscSellAmount, intentId],
+      sload_map[vMapEscExpiry, intentId],
+      sload_map[vMapEscTargetScope, intentId],
+      sload_map[vMapEscFillKey, intentId],
+      sload_map[vMapEscOwnerRoot, intentId],
+      sload_map[vMapEscBusLo, intentId],
+      sload_map[vMapEscBusHi, intentId],
+      sload_map[vMapEscStatus, intentId]
+    ];
+  })
 ]
 
 end Dreggference.Evm

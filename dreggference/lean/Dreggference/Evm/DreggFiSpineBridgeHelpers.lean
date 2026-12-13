@@ -72,6 +72,10 @@ def bMapChChallenger          : Nat := 103
 def bMapChDeadline            : Nat := 104
 def bMapChBond                : Nat := 105
 def bMapChOpen                : Nat := 106
+/-- Pessimistic per-domain balance sheets keyed by `(domainId, asset)` via `eMapSlot2`. -/
+def bMapDomainNetDeposited    : Nat := 107
+def bMapDomainTotalInflows    : Nat := 108
+def bMapDomainTotalOutflows   : Nat := 109
 
 /-- `SPINE_FINDER_BPS = 1_000` of `BPS_DENOM = 10_000` (exact `10/90` finder / treasury split). -/
 def bSpineFinderBps : Nat := 1000
@@ -132,6 +136,18 @@ def eAdmittedVkLeaf (vk : EvmStmt) : EvmStmt :=
 /-- Fault-3 statements root, **derived on-chain from the lane's own leaf** (closes C-1(c)). -/
 def eLaneStatementsRoot (spineScope laneLeaf : EvmStmt) : EvmStmt :=
   eKeccakPacked [.ascii "DRGSPT05/EVM/LSTMT/v1", .b32 spineScope, .b32 laneLeaf]
+
+/-- Upfront tip validity statements root, derived deterministically on-chain from
+    `(spineScope, SpineTipFields, sourceDomainId)` for `settleSpineTipVerified`. -/
+def eTipValidityStatementsRoot (spineScope sourceDomainId : EvmStmt) : EvmStmt :=
+  eKeccakPacked [
+    .ascii "DRGSPT05/EVM/VALIDITY/v1",
+    .b32 spineScope,
+    .u64 (tipF 0), .b32 (tipF 1), .b32 (tipF 2), .b32 (tipF 3), .b32 (tipF 4),
+    .b32 (tipF 5), .b32 (tipF 6), .b32 (tipF 7), .b32 (tipF 8),
+    .u128 (tipF 9), .u64 (tipF 10), .u32 (tipF 11),
+    .u64 sourceDomainId
+  ]
 
 /-- Tip-epoch-scoped challenge key `(tipSeq, tipRoot, faultKind, laneIdx)` (closes H-3). -/
 def eChallengeKey (seq tipRoot faultKind laneIdx : EvmStmt) : EvmStmt :=

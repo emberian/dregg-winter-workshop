@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Evm.Dsl
+import Dreggference.Evm.Elab
 
 /-!
 # `DreggFiVault` Storage Map, Cancun EIP-1153 `TSTORE` Layout & Verified Subroutines
@@ -20,7 +20,7 @@ namespace Dreggference.Evm
 
 set_option autoImplicit false
 
-open EvmDsl
+open EvmDsl Elab
 
 /-! ## 1. External `CALL` / `STATICCALL` & Mask Constants -/
 
@@ -193,23 +193,26 @@ def validateLocalTermsAbiAt (off : Nat) (tmpSlot : Nat) : EvmStmt :=
     decodeAbiUintToVar 128 (pushNat (off + 256)) tmpSlot   -- minLot
   ]
 
-def eLocalCoReceiptAppTagAt (off : Nat) : EvmStmt :=
-  eKeccakPacked [
-    .ascii "DRGCOREC/EVM/TERMS/v1",
-    .b32  (eCalldataLoad (pushNat (off + 0))),
-    .b32  (eCalldataLoad (pushNat (off + 32))),
-    .u128 (eCalldataLoad (pushNat (off + 64))),
-    .u128 (eCalldataLoad (pushNat (off + 96))),
-    .u128 (eCalldataLoad (pushNat (off + 128))),
-    .u64  (eCalldataLoad (pushNat (off + 160))),
-    .u64  (eCalldataLoad (pushNat (off + 192))),
-    .u64  (eCalldataLoad (pushNat (off + 224))),
-    .u128 (eCalldataLoad (pushNat (off + 256))),
-    .b32  (eCalldataLoad (pushNat (off + 288))),
-    .b32  (eCalldataLoad (pushNat (off + 320))),
-    .b32  (eCalldataLoad (pushNat (off + 352))),
-    .b32  (eCalldataLoad (pushNat (off + 384)))
+def eLocalCoReceiptAppTagM (off : Nat) : EvmExprM :=
+  keccak_pack[
+    ascii: "DRGCOREC/EVM/TERMS/v1",
+    b32:  cd[pushNat (off + 0)],
+    b32:  cd[pushNat (off + 32)],
+    u128: cd[pushNat (off + 64)],
+    u128: cd[pushNat (off + 96)],
+    u128: cd[pushNat (off + 128)],
+    u64:  cd[pushNat (off + 160)],
+    u64:  cd[pushNat (off + 192)],
+    u64:  cd[pushNat (off + 224)],
+    u128: cd[pushNat (off + 256)],
+    b32:  cd[pushNat (off + 288)],
+    b32:  cd[pushNat (off + 320)],
+    b32:  cd[pushNat (off + 352)],
+    b32:  cd[pushNat (off + 384)]
   ]
+
+def eLocalCoReceiptAppTagAt (off : Nat) : EvmStmt :=
+  evm_expr { eLocalCoReceiptAppTagM off }
 
 /-- Validate dirty ABI padding bits of `CrossChainCoReceiptTerms` at static calldata offset `off` (`448` B). -/
 def validateCrossChainTermsAbiAt (off : Nat) (tmpSlot : Nat) : EvmStmt :=

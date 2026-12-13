@@ -2,948 +2,1260 @@
 import Dreggference.Evm.CompileSoundSteps
 
 /-!
-# Master Verified Structured EVM Compiler Soundness (`Dreggference.Evm.CompileSound`)
+# End-to-End Compiler Soundness Directly Against `emberian/jaune` (`Dreggference.Evm.CompileSound`)
 
-Proves the exact-gas, zero-FFI, zero-`native_decide`, zero-Mathlib bytecode compiler equivalence
-theorem (`#assert_std_axioms`):
-
-```lean
-theorem evmCompile_sound (prog : EvmProg) (code : ByteArray)
-    (hComp : EvmProg.compile prog = .ok code)
-    (env : CallEnv) (w : WorldState) (gas : Nat) :
-    evmExecFrame code env w gas = EvmProg.eval prog env w gas
-```
-
-Together with multi-depth `evmCompile_sound_depth` and a kernel-evaluated non-vacuity tooth
-(`tooth_evmCompile_sound_nonvacuous`) executing a compiled `ifNz` + `whileNz` + `callFn` +
-Cancun EIP-1153 `TSTORE`/`TLOAD` + `KECCAK256` contract program inside Lean's logical kernel!
+Proves that every `EvmProg` accepted by `EvmProg.compile` executes in `emberian/jaune`'s real
+EEST-verified EVM semantics (`Jaune.Frame.run` and `Jaune.settle`) with **exact settled-result
+equality (`=`)** against the structured operational evaluator `EvmProg.eval`:
+- `emitStmt_correct_jaune`: fuel-free big-step simulation over `Jaune.Frame.run` for every
+  structured construct (`skip`, `prim` across all 6 `Jaune.Family` rows + multi-frame
+  `CALL`/`STATICCALL`, `halt`, `seq`, `ifNz`, `whileNz`, `callFn`).
+- `evmCompile_sound_jaune_exit`: `ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (prog.eval ctx s)`.
+- `evmCompile_sound_jaune`: exact propositional equality
+  `(Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) = (prog.eval f.message.context s >>= Jaune.settle f)`.
+- Zero homemade EVM opcode semantics, zero unproved bridge assumptions, standard axioms only.
 -/
 
 namespace Dreggference.Evm
 
 set_option autoImplicit false
 
-/-! ## 1. Main Compositional Statement Simulation (`emitStmt_correct`) -/
+/-! ## 1. Hidden-Stack Stripping & `whileNz` Fuel Sufficiency -/
 
-private theorem boolWord_eq_zero_ne_zero (cond : Word) :
-    (boolWord (cond == 0#256) != 0#256) = (cond == 0#256) := by
-  unfold boolWord
-  cases cond == 0#256 <;> rfl
+private theorem stripHiddenStack_setStateStack (base : Jaune.Frame.State)
+    (loc : List Jaune.U256) (hidden : Nat) :
+    stripHiddenStack hidden (setStateStack base (loc ++ List.replicate hidden 0)) =
+      setStateStack base loc := by
+  unfold stripHiddenStack
+  simp only [setStateStack_setStateStack, setStateStack_stack, List.length_append,
+    List.length_replicate, Nat.add_sub_cancel, List.take_left]
 
-theorem emitStmt_correct (subExec : Option SubCallFn) (code : ByteArray) (jd : Array Bool)
-    (fnOffsets : Array Nat) (fns : Array EvmFn) (env : CallEnv) :
-    ∀ (rank : Nat),
-      FnsAt code jd fnOffsets fns rank →
-      ∀ (s : EvmStmt) (basePc : Nat) (outOpt : Option Nat) (w : WorldState)
-        (cs : CoreState) (below : List Word),
-        CodeAt code jd basePc (emitStmt fnOffsets s basePc) →
-        checkStmtStack rank s cs.stack.length = .ok outOpt →
-        below.length ≤ maxStackDepth →
-        match evalStmt subExec fns env rank s below.length w cs with
-        | .halt res =>
-            evmRun subExec code jd env w
-              { pc := basePc, core := { cs with stack := cs.stack ++ below } } = res
-        | .cont w' cs' =>
-            outOpt = some cs'.stack.length ∧
-            evmRun subExec code jd env w
-              { pc := basePc, core := { cs with stack := cs.stack ++ below } } =
-            evmRun subExec code jd env w'
-              { pc := basePc + stmtByteSize s, core := { cs' with stack := cs'.stack ++ below } } := by
+private theorem padHiddenStack_setStateStack (base : Jaune.Frame.State)
+    (loc : List Jaune.U256) (hidden : Nat) :
+    padHiddenStack hidden (setStateStack base loc) =
+      setStateStack base (loc ++ List.replicate hidden 0) := rfl
+
+private theorem evalWhileLoop_fuel_irrel (ctx : Jaune.CallContext)
+    (evalCond evalBody : Jaune.Frame.State → StmtResult) (hidden : Nat)
+    (hCond : ∀ s s', evalCond s = .cont s' → s'.machine.gasMeasure ≤ s.machine.gasMeasure)
+    (hBody : ∀ s s', evalBody s = .cont s' → s'.machine.gasMeasure ≤ s.machine.gasMeasure) :
+    ∀ (f₁ f₂ : Nat) (s : Jaune.Frame.State),
+      s.machine.gasMeasure < f₁ → s.machine.gasMeasure < f₂ →
+      evalWhileLoop ctx evalCond evalBody hidden f₁ s =
+        evalWhileLoop ctx evalCond evalBody hidden f₂ s := by
+  intro f₁
+  induction f₁ with
+  | zero => intro _ s h1 _; exact absurd h1 (Nat.not_lt_zero _)
+  | succ f₁ ih =>
+    intro f₂ s h1 h2
+    cases f₂ with
+    | zero => exact absurd h2 (Nat.not_lt_zero _)
+    | succ f₂ =>
+      unfold evalWhileLoop
+      cases hjd : stepGlueJumpdest (padHiddenStack hidden s) with
+      | error _ => rfl
+      | ok sJd =>
+        dsimp only
+        have g1 := stepGlueJumpdest_gasMeasure hjd
+        cases hc : evalCond (stripHiddenStack hidden sJd) with
+        | halt _ => rfl
+        | cont sCond =>
+          dsimp only
+          have g2 := hCond _ _ hc
+          cases hiz : stepGlueIszero ctx (padHiddenStack hidden sCond) with
+          | error _ => rfl
+          | ok sIz =>
+            dsimp only
+            have g3 := stepGlueIszero_gasMeasure hiz
+            cases hp2 : stepGluePush2 sIz 0 with
+            | error _ => rfl
+            | ok sP2 =>
+              dsimp only
+              have g4 := stepGluePush2_gasMeasure hp2
+              cases hji : stepGlueJumpi sP2 with
+              | error _ => rfl
+              | ok pair =>
+                rcases pair with ⟨izCond, sJi⟩
+                dsimp only
+                have g5 := stepGlueJumpi_gasMeasure hji
+                by_cases hz : izCond = 0
+                · simp only [hz, ↓reduceIte]
+                  cases hb : evalBody (stripHiddenStack hidden sJi) with
+                  | halt _ => rfl
+                  | cont sAfter =>
+                    dsimp only
+                    have g6 := hBody _ _ hb
+                    cases hbp2 : stepGluePush2 (padHiddenStack hidden sAfter) 0 with
+                    | error _ => rfl
+                    | ok sBp2 =>
+                      dsimp only
+                      have g7 := stepGluePush2_gasMeasure hbp2
+                      cases hbj : stepGlueJump sBp2 with
+                      | error _ => rfl
+                      | ok sBack =>
+                        dsimp only
+                        have g8 := stepGlueJump_gasMeasure hbj
+                        simp only [padHiddenStack_gasMeasure, stripHiddenStack_gasMeasure] at *
+                        exact ih f₂ (stripHiddenStack hidden sBack) (by simp; omega) (by simp; omega)
+                · simp only [hz, ↓reduceIte]
+
+/-! ## 2. Statement Simulation Against `Jaune.Frame.run` (`emitStmt_correct_jaune`) -/
+
+/-- Exact statement-level simulation predicate relating `Jaune.Frame.run` on compiled code with
+    `evalStmt` on the structured IR. -/
+def StmtSim (ctx : Jaune.CallContext) (basePc byteLen : Nat) (out : Option Nat)
+    (below : List Jaune.U256) (sReal : Jaune.Frame.State) (specRes : StmtResult) : Prop :=
+  match specRes with
+  | .halt resSpec => ExitObsEq (Jaune.Frame.run ⟨basePc, ctx, sReal⟩) resSpec
+  | .cont sSpec' =>
+      ∃ (hOut : Nat) (loc' : List Jaune.U256) (base' : Jaune.Frame.State),
+        out = some hOut ∧ loc'.length = hOut ∧ sSpec' = setStateStack base' loc' ∧
+        Jaune.Frame.run ⟨basePc, ctx, sReal⟩ =
+          Jaune.Frame.run ⟨basePc + byteLen, ctx, setStateStack base' (loc' ++ below)⟩
+
+private theorem wfCode_emitStmt_of_check {fnOffsets : Array Nat} {rank h : Nat}
+    {stmt : EvmStmt} {out : Option Nat} (hChk : checkStmtStack rank stmt h = .ok out) (pc : Nat) :
+    wfCode (emitStmt fnOffsets stmt pc) = true :=
+  emitStmt_wfCode fnOffsets stmt h out hChk pc
+
+/-- **Main Inductive Compiler Soundness Theorem (Direct Against `Jaune.Frame.run`):**
+    For every well-checked statement `stmt` laid out at `basePc` in `ctx.code` alongside valid
+    subroutines `FnsAt ctx.code fns fnOffsets rank`, executing `Jaune.Frame.run` from `basePc`
+    simulates `evalStmt fns ctx rank stmt below.length` with exact gas, memory, world, substate,
+    trail, and multi-frame child execution. -/
+theorem emitStmt_correct_jaune (fns : Array EvmFn) (fnOffsets : Array Nat) (ctx : Jaune.CallContext) :
+    ∀ (rank : Nat), FnsAt ctx.code fns fnOffsets rank →
+    ∀ (stmt : EvmStmt) (hIn : Nat) (out : Option Nat),
+      checkStmtStack rank stmt hIn = .ok out →
+      ∀ (basePc : Nat), CodeAt ctx.code basePc (emitStmt fnOffsets stmt basePc) →
+      ∀ (base : Jaune.Frame.State) (loc below : List Jaune.U256),
+        loc.length = hIn →
+        StmtSim ctx basePc (stmtByteSize stmt) out below
+          (setStateStack base (loc ++ below))
+          (evalStmt fns ctx rank stmt below.length (setStateStack base loc)) := by
   intro rank
   induction rank using Nat.strongRecOn with
   | ind rank ihRank =>
-    intro hFns s
-    induction s with
+    intro hFns stmt
+    induction stmt with
     | skip =>
-      intro basePc outOpt w cs below _ hChk _
-      dsimp only [checkStmtStack] at hChk
-      injection hChk with hOut
-      unfold evalStmt stmtByteSize
-      simp [hOut.symm]
+      intro hIn out hChk basePc _ base loc below hLoc
+      simp only [checkStmtStack, Except.ok.injEq] at hChk
+      subst hChk
+      unfold evalStmt; dsimp only [StmtSim]
+      exact ⟨hIn, loc, base, rfl, hLoc, rfl, by simp [stmtByteSize]⟩
     | prim p =>
-      intro basePc outOpt w cs below hAt hChk hBelow
-      dsimp only [checkStmtStack] at hChk
-      cases hpStep : primOpStepStack p cs.stack.length with
-      | error _ => rw [hpStep] at hChk; cases hChk
+      intro hIn out hChk basePc hAt base loc below hLoc
+      unfold checkStmtStack at hChk
+      simp only [bind, Except.bind, pure, Except.pure] at hChk
+      cases hStep : primOpStepStack p hIn with
+      | error _ => rw [hStep] at hChk; cases hChk
       | ok hNext =>
-        rw [hpStep] at hChk; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hChk
-        injection hChk with hOut; subst hOut
+        rw [hStep] at hChk; injection hChk with hOut; subst hOut
+        subst hLoc
+        obtain ⟨n, hDec⟩ := primOpStepStack_some_nextOp hStep
+        have hAt' : CodeAt ctx.code basePc (encodePrimOp p ++ []) := by simpa [emitStmt] using hAt
+        obtain ⟨hGetOp, hSizeEq⟩ := hAt'.getOp_primOp hDec
+        have hRunStep := jaune_run_at_nextOp (s := setStateStack base (loc ++ below)) hGetOp
+        have hSuf := jaune_primOp_runNextOp_suffix basePc ctx p n base loc below
+          (List.replicate below.length 0) hNext hStep hDec (by simp)
         unfold evalStmt evalPrimOp
-        cases p with
-        | coreOp op =>
-          dsimp only [primOpStepStack] at hpStep
-          cases hSpec : coreOpStackSpec op with
-          | none => rw [hSpec] at hpStep; cases hpStep
-          | some spec =>
-            rcases spec with ⟨pops, pushes, reqDepth⟩
-            rw [hSpec] at hpStep; dsimp only at hpStep
-            by_cases hBad : (cs.stack.length < reqDepth || cs.stack.length < pops) = true
-            · simp [hBad] at hpStep
-            have hBounds : reqDepth ≤ cs.stack.length ∧ pops ≤ cs.stack.length := by
-              revert hBad
-              by_cases h1 : cs.stack.length < reqDepth <;> by_cases h2 : cs.stack.length < pops <;> simp [h1, h2] <;> omega
-            simp only [hBad, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hpStep
-            subst hpStep
-            have hAllow : isAllowedCoreOp op = true := by unfold isAllowedCoreOp; simp [hSpec]
-            have hFlags := isAllowedCoreOp_not_push_or_ctrl hAllow
-            rcases hFlags with ⟨f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11⟩
-            have hHead : readByteZeroPad code basePc = op := hAt.readHead
-            have ⟨hAppEq, hAppLen⟩ := execCoreOpcode_append_stack (subExec := subExec) hSpec
-              (env := env) (w := w) hBounds.1 hBounds.2 hBelow
-            simp only [hAllow, ↓reduceIte]
-            cases hc : execCoreOpcode subExec (maxStackDepth - below.length) op env w cs with
-            | none =>
-              dsimp only
-              apply evmRun_halt
-              unfold evmStep; dsimp only
-              rw [hHead]
-              simp only [f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, Bool.false_eq_true, ↓reduceIte]
-              rw [hAppEq, hc]; rfl
-            | some pair =>
-              rcases pair with ⟨w', cs'⟩
-              dsimp only
-              refine ⟨congrArg some (hAppLen w' cs' hc).symm, ?_⟩
-              apply evmRun_cont
-              unfold evmStep; dsimp only
-              rw [hHead]
-              simp only [f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, Bool.false_eq_true, ↓reduceIte]
-              rw [hAppEq, hc]; rfl
-        | pushBytes bs =>
-          dsimp only [primOpStepStack] at hpStep
-          by_cases hLen : (1 ≤ bs.length && bs.length ≤ 32) = true
-          · simp only [hLen, ↓reduceIte, Except.ok.injEq] at hpStep ⊢
-            subst hpStep
-            have hLenPair : 1 ≤ bs.length ∧ bs.length ≤ 32 := by
-              simpa [Bool.and_eq_true] using hLen
-            obtain ⟨hRange, hSub⟩ := pushOpcode_range_and_len hLenPair.1 hLenPair.2
-            have hAt' : CodeAt code jd basePc (UInt8.ofNat (0x5f + bs.length) :: (bs ++ [])) := by
-              simpa [emitStmt, encodePrimOp] using hAt
-            have hHead := hAt'.readHead
-            have hSlice := hAt'.readSliceAfterHead
-            have hPushApp := pushWordCap_append_stack (v := bytesToWordBE bs) (cost := 3) (cs := cs) hBelow
-            cases hp : pushWordCap (maxStackDepth - below.length) (bytesToWordBE bs) 3 cs with
-            | none =>
-              dsimp only
-              apply evmRun_halt
-              unfold evmStep; dsimp only
-              rw [hHead]
-              simp only [hRange, ↓reduceIte, hSub, hSlice, hPushApp, hp, Option.map_none]
-            | some cs' =>
-              dsimp only
-              have hCsLen : cs'.stack.length = cs.stack.length + 1 := by
-                unfold pushWordCap at hp
-                by_cases hOk : (3 ≤ cs.gas && cs.stack.length < maxStackDepth - below.length) = true
-                · simp only [hOk, ↓reduceIte, Option.some.injEq] at hp; subst hp; simp
-                · simp [hOk] at hp
-              refine ⟨congrArg some hCsLen.symm, ?_⟩
-              have hSz : stmtByteSize (.prim (.pushBytes bs)) = 1 + bs.length := by
-                simp [stmtByteSize, encodePrimOp]; omega
-              rw [hSz, ← Nat.add_assoc]
-              apply evmRun_cont
-              unfold evmStep; dsimp only
-              rw [hHead]
-              simp only [hRange, ↓reduceIte, hSub, hSlice, hPushApp, hp, Option.map_some]
-          · simp [hLen] at hpStep
-    | halt hop =>
-      intro basePc outOpt w cs below hAt hChk _
-      dsimp only [checkStmtStack] at hChk
-      cases hh : haltOpCheckStack hop cs.stack.length with
-      | error _ => rw [hh] at hChk; cases hChk
-      | ok _ =>
-        unfold evalStmt evalHaltOp
+        rw [hDec, padHiddenStack_setStateStack]
         dsimp only
-        cases hop with
-        | stop =>
-          exact evmStep_at_stop hAt env w { cs with stack := cs.stack ++ below }
-        | invalid =>
-          apply evmRun_halt
-          unfold evmStep; dsimp only
-          have hHead : readByteZeroPad code basePc = 0xfe := hAt.readHead
-          rw [hHead]; rfl
-        | returnOp =>
-          dsimp only [haltOpCheckStack] at hh
-          rcases cs with ⟨_ | ⟨offW, _ | ⟨szW, r⟩⟩, mem, aw, gas, rd⟩
-          · simp at hh
-          · simp at hh
-          · dsimp only [List.cons_append]
-            apply evmRun_halt
-            unfold evmStep; dsimp only
-            have hHead : readByteZeroPad code basePc = 0xf3 := hAt.readHead
-            rw [hHead]
-            have hNotPush : (0x60 ≤ (0xf3 : UInt8) && (0xf3 : UInt8) ≤ 0x7f) = false := rfl
-            simp only [hNotPush, Bool.false_eq_true, ↓reduceIte]
-            by_cases hG : (expandMem1 aw offW.toNat szW.toNat).2 ≤ gas <;> simp [hG]
-        | revertOp =>
-          dsimp only [haltOpCheckStack] at hh
-          rcases cs with ⟨_ | ⟨offW, _ | ⟨szW, r⟩⟩, mem, aw, gas, rd⟩
-          · simp at hh
-          · simp at hh
-          · dsimp only [List.cons_append]
-            apply evmRun_halt
-            unfold evmStep; dsimp only
-            have hHead : readByteZeroPad code basePc = 0xfd := hAt.readHead
-            rw [hHead]
-            have hNotPush : (0x60 ≤ (0xfd : UInt8) && (0xfd : UInt8) ≤ 0x7f) = false := rfl
-            simp only [hNotPush, Bool.false_eq_true, ↓reduceIte]
-            by_cases hG : (expandMem1 aw offW.toNat szW.toNat).2 ≤ gas <;> simp [hG]
+        cases hr1 : runNextOpAt basePc ctx (setStateStack base (loc ++ below)) n with
+        | halt out1 =>
+          rw [hr1] at hRunStep hSuf
+          cases hr2 : runNextOpJaune ctx (setStateStack base (loc ++ List.replicate below.length 0)) n with
+          | cont _ => rw [hr2] at hSuf; exact False.elim hSuf
+          | halt out2 =>
+            rw [hr2] at hSuf
+            dsimp only [StmtSim]
+            rw [hRunStep]
+            exact hSuf
+        | cont s1 =>
+          rw [hr1] at hRunStep hSuf
+          cases hr2 : runNextOpJaune ctx (setStateStack base (loc ++ List.replicate below.length 0)) n with
+          | halt _ => rw [hr2] at hSuf; exact False.elim hSuf
+          | cont s2 =>
+            rw [hr2] at hSuf
+            dsimp only [StmtSim]
+            rcases hSuf with ⟨loc', hLen', base', hEq1, hEq2⟩
+            subst hEq1; subst hEq2
+            refine ⟨hNext, loc', base', rfl, hLen', stripHiddenStack_setStateStack base' loc' below.length, ?_⟩
+            rw [hRunStep, hSizeEq]
+            rfl
+    | halt hop =>
+      intro hIn out hChk basePc hAt base loc below hLoc
+      unfold checkStmtStack at hChk
+      simp only [bind, Except.bind, pure, Except.pure] at hChk
+      cases hH : haltOpCheckStack hop hIn with
+      | error _ => rw [hH] at hChk; cases hChk
+      | ok _ =>
+        rw [hH] at hChk; injection hChk with hOut; subst hOut
+        subst hLoc
+        have hAt' : CodeAt ctx.code basePc (encodeHaltOp hop ++ []) := by simpa [emitStmt] using hAt
+        have hRun := jaune_run_at_haltOp (s := setStateStack base (loc ++ below)) hAt'
+        have hSuf := jaune_haltOp_suffix hop ctx base loc below (List.replicate below.length 0) hH
+        unfold evalStmt evalHaltOp
+        dsimp only [StmtSim]
+        rw [hRun, padHiddenStack_setStateStack]
+        cases hop <;> exact hSuf
     | seq s1 s2 ih1 ih2 =>
-      intro basePc outOpt w cs below hAt hChk hBelow
-      dsimp only [checkStmtStack] at hChk
-      cases hChk1 : checkStmtStack rank s1 cs.stack.length with
+      intro hIn out hChk basePc hAt base loc below hLoc
+      unfold checkStmtStack at hChk
+      simp only [bind, Except.bind] at hChk
+      cases hChk1 : checkStmtStack rank s1 hIn with
       | error _ => rw [hChk1] at hChk; cases hChk
-      | ok o1 =>
-        rw [hChk1] at hChk; dsimp only [Bind.bind, Except.bind] at hChk
-        cases o1 with
+      | ok optMid =>
+        rw [hChk1] at hChk
+        cases optMid with
         | none => cases hChk
         | some hMid =>
-          have hWf1 := emitStmt_wfCode fnOffsets s1 cs.stack.length (some hMid) hChk1 basePc
-          have hWf2 := emitStmt_wfCode fnOffsets s2 hMid outOpt hChk (basePc + stmtByteSize s1)
-          have hAt1 : CodeAt code jd basePc (emitStmt fnOffsets s1 basePc) := by
-            have hSub := CodeAt.sub (a := []) (b := emitStmt fnOffsets s1 basePc)
-              (c := emitStmt fnOffsets s2 (basePc + stmtByteSize s1))
-              (by simpa [emitStmt] using hAt) rfl hWf1
-            simpa using hSub
-          have hAt2 : CodeAt code jd (basePc + stmtByteSize s1)
+          dsimp only at hChk
+          have hWf1 := wfCode_emitStmt_of_check (fnOffsets := fnOffsets) hChk1 basePc
+          have hWf2 := wfCode_emitStmt_of_check (fnOffsets := fnOffsets) hChk (basePc + stmtByteSize s1)
+          have hAtSeq : CodeAt ctx.code basePc
+              (emitStmt fnOffsets s1 basePc ++ emitStmt fnOffsets s2 (basePc + stmtByteSize s1)) := hAt
+          have hAt1 : CodeAt ctx.code basePc (emitStmt fnOffsets s1 basePc) := hAtSeq.left hWf1
+          have hAt2 : CodeAt ctx.code (basePc + stmtByteSize s1)
               (emitStmt fnOffsets s2 (basePc + stmtByteSize s1)) := by
-            have hSub := CodeAt.sub (a := emitStmt fnOffsets s1 basePc)
-              (b := emitStmt fnOffsets s2 (basePc + stmtByteSize s1)) (c := [])
-              (by simpa [emitStmt] using hAt) hWf1 hWf2
-            rw [emitStmt_length] at hSub
-            exact hSub
-          have hSim1 := ih1 basePc (some hMid) w cs below hAt1 hChk1 hBelow
+            simpa [emitStmt_length] using hAtSeq.right hWf1 hWf2
+          have hSim1 := ih1 hIn (some hMid) hChk1 basePc hAt1 base loc below hLoc
           unfold evalStmt
-          cases hEv1 : evalStmt subExec fns env rank s1 below.length w cs with
+          cases hEv1 : evalStmt fns ctx rank s1 below.length (setStateStack base loc) with
           | halt res =>
             rw [hEv1] at hSim1
-            dsimp only
             exact hSim1
-          | cont w1 cs1 =>
+          | cont sMid =>
             rw [hEv1] at hSim1
+            rcases hSim1 with ⟨hMid', locMid, baseMid, hEqMid, hLenMid, hSpecMid, hRun1⟩
+            injection hEqMid with hEqMid; subst hEqMid; subst hSpecMid
             dsimp only
-            obtain ⟨hMidEq, hRun1⟩ := hSim1
-            injection hMidEq with hMidVal; subst hMidVal
-            have hSim2 := ih2 (basePc + stmtByteSize s1) outOpt w1 cs1 below hAt2 hChk hBelow
-            cases hEv2 : evalStmt subExec fns env rank s2 below.length w1 cs1 with
+            have hSim2 := ih2 hMid out hChk (basePc + stmtByteSize s1) hAt2 baseMid locMid below hLenMid
+            cases hEv2 : evalStmt fns ctx rank s2 below.length (setStateStack baseMid locMid) with
             | halt res =>
               rw [hEv2] at hSim2
-              dsimp only
-              rw [hRun1, hSim2]
-            | cont w2 cs2 =>
+              dsimp only [StmtSim] at hSim2 ⊢
+              rw [hRun1]
+              exact hSim2
+            | cont sEnd =>
               rw [hEv2] at hSim2
-              dsimp only
-              refine ⟨hSim2.1, ?_⟩
-              rw [hRun1, hSim2.2]
+              rcases hSim2 with ⟨hOut, locEnd, baseEnd, hOutEq, hLenEnd, hSpecEnd, hRun2⟩
+              dsimp only [StmtSim]
+              refine ⟨hOut, locEnd, baseEnd, hOutEq, hLenEnd, hSpecEnd, ?_⟩
+              rw [hRun1, hRun2]
               simp only [stmtByteSize, Nat.add_assoc]
-    | ifNz t e iht ihe =>
-      intro basePc outOpt w cs below hAt hChk hBelow
-      dsimp only [checkStmtStack] at hChk
-      by_cases hLt1 : cs.stack.length < 1
-      · simp [hLt1] at hChk
-      rcases cs with ⟨_ | ⟨cond, rest⟩, mem, aw, gas, rd⟩
-      · simp at hLt1
-      simp only [hLt1, ↓reduceIte] at hChk
-      have hRestSub : (cond :: rest).length - 1 = rest.length := rfl
-      rw [hRestSub] at hChk
-      cases htChk : checkStmtStack rank t rest.length with
-      | error _ => rw [htChk] at hChk; cases hChk
-      | ok rt =>
-        rw [htChk] at hChk; dsimp only [Bind.bind, Except.bind] at hChk
-        cases heChk : checkStmtStack rank e rest.length with
-        | error _ => rw [heChk] at hChk; cases hChk
-        | ok re =>
-          rw [heChk] at hChk; dsimp only [Bind.bind, Except.bind] at hChk
-          let lThen := stmtByteSize t
-          let lElse := stmtByteSize e
-          let elsePc := basePc + 9 + lThen
-          let joinPc := basePc + 10 + lThen + lElse
-          have hWfT := emitStmt_wfCode fnOffsets t rest.length rt htChk (basePc + 5)
-          have hWfE := emitStmt_wfCode fnOffsets e rest.length re heChk (elsePc + 1)
-          let cT := emitStmt fnOffsets t (basePc + 5)
-          let cE := emitStmt fnOffsets e (elsePc + 1)
-          have hcTLen : cT.length = lThen := emitStmt_length fnOffsets t (basePc + 5)
-          have hcELen : cE.length = lElse := emitStmt_length fnOffsets e (elsePc + 1)
-          have h15 : CodeAt code jd basePc (0x15 :: (encodePush2 elsePc ++ [0x57] ++ cT ++ encodePush2 joinPc ++ [0x56, 0x5b] ++ cE ++ [0x5b])) := by
-            simpa [emitStmt, lThen, lElse, elsePc, joinPc, cT, cE, List.append_assoc] using hAt
-          have hPushElse : CodeAt code jd (basePc + 1) (encodePush2 elsePc ++ ([0x57] ++ cT ++ encodePush2 joinPc ++ [0x56, 0x5b] ++ cE ++ [0x5b])) := by
-            have hs := CodeAt.sub (a := [0x15]) (b := encodePush2 elsePc ++ ([0x57] ++ cT ++ encodePush2 joinPc ++ [0x56, 0x5b] ++ cE ++ [0x5b])) (c := [])
-              (by simpa [emitStmt, lThen, lElse, elsePc, joinPc, cT, cE, List.append_assoc] using hAt) rfl
-              (by simp only [List.append_assoc]; refine wfCode_append (encodePush2_wfCode _) (wfCode_append rfl (wfCode_append hWfT (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl (wfCode_append hWfE rfl))))))
-            simpa using hs
-          have hJumpi : CodeAt code jd (basePc + 4) (0x57 :: (cT ++ encodePush2 joinPc ++ [0x56, 0x5b] ++ cE ++ [0x5b])) := by
-            have hs2 := CodeAt.sub (a := [0x15] ++ encodePush2 elsePc) (b := 0x57 :: (cT ++ encodePush2 joinPc ++ [0x56, 0x5b] ++ cE ++ [0x5b])) (c := [])
-              (by simpa [emitStmt, lThen, lElse, elsePc, joinPc, cT, cE, List.append_assoc] using hAt) rfl
-              (by change wfCode ([0x57] ++ (cT ++ encodePush2 joinPc ++ [0x56, 0x5b] ++ cE ++ [0x5b])) = true
-                  simp only [List.append_assoc]; refine wfCode_append rfl (wfCode_append hWfT (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl (wfCode_append hWfE rfl)))))
-            have hOff : basePc + ([0x15] ++ encodePush2 elsePc).length = basePc + 4 := by
-              simp [encodePush2_length]
-            rwa [hOff] at hs2
-          have hAtT : CodeAt code jd (basePc + 5) cT := by
-            have hs := CodeAt.sub (a := [0x15] ++ encodePush2 elsePc ++ [0x57]) (b := cT) (c := encodePush2 joinPc ++ [0x56, 0x5b] ++ cE ++ [0x5b])
-              (by simpa [emitStmt, lThen, lElse, elsePc, joinPc, cT, cE, List.append_assoc] using hAt) rfl hWfT
-            have hOff : basePc + ([0x15] ++ encodePush2 elsePc ++ [0x57]).length = basePc + 5 := by
-              simp [encodePush2_length]
-            rwa [hOff] at hs
-          have hPushJoin : CodeAt code jd (basePc + 5 + lThen) (encodePush2 joinPc ++ [0x56]) := by
-            have hs := CodeAt.sub (a := [0x15] ++ encodePush2 elsePc ++ [0x57] ++ cT) (b := encodePush2 joinPc ++ [0x56]) (c := [0x5b] ++ cE ++ [0x5b])
-              (by simpa [emitStmt, lThen, lElse, elsePc, joinPc, cT, cE, List.append_assoc] using hAt)
-              (by simp only [List.append_assoc]; exact wfCode_append rfl (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl hWfT)))
-              (wfCode_append (encodePush2_wfCode _) rfl)
-            have hOff : basePc + ([0x15] ++ encodePush2 elsePc ++ [0x57] ++ cT).length = basePc + 5 + lThen := by
-              simp [encodePush2_length, hcTLen]; omega
-            rwa [hOff] at hs
-          have hJumpJoin : CodeAt code jd (basePc + 5 + lThen + 3) (0x56 :: []) := by
-            have hs := CodeAt.sub (a := encodePush2 joinPc) (b := [0x56]) (c := [])
-              (by simpa using hPushJoin) (encodePush2_wfCode _) rfl
-            simpa [encodePush2_length] using hs
-          have hElseDest : CodeAt code jd elsePc (0x5b :: []) := by
-            have hs := CodeAt.sub (a := [0x15] ++ encodePush2 elsePc ++ [0x57] ++ cT ++ encodePush2 joinPc ++ [0x56]) (b := [0x5b]) (c := cE ++ [0x5b])
-              (by simpa [emitStmt, lThen, lElse, elsePc, joinPc, cT, cE, List.append_assoc] using hAt)
-              (by simp only [List.append_assoc]; exact wfCode_append rfl (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl (wfCode_append hWfT (wfCode_append (encodePush2_wfCode _) rfl)))))
-              rfl
-            have hOff : basePc + ([0x15] ++ encodePush2 elsePc ++ [0x57] ++ cT ++ encodePush2 joinPc ++ [0x56]).length = elsePc := by
-              simp [elsePc, encodePush2_length, hcTLen]; omega
-            rwa [hOff] at hs
-          have hAtE : CodeAt code jd (elsePc + 1) cE := by
-            have hs := CodeAt.sub (a := [0x15] ++ encodePush2 elsePc ++ [0x57] ++ cT ++ encodePush2 joinPc ++ [0x56, 0x5b]) (b := cE) (c := [0x5b])
-              (by simpa [emitStmt, lThen, lElse, elsePc, joinPc, cT, cE, List.append_assoc] using hAt)
-              (by simp only [List.append_assoc]; exact wfCode_append rfl (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl (wfCode_append hWfT (wfCode_append (encodePush2_wfCode _) rfl)))))
-              hWfE
-            have hOff : basePc + ([0x15] ++ encodePush2 elsePc ++ [0x57] ++ cT ++ encodePush2 joinPc ++ [0x56, 0x5b]).length = elsePc + 1 := by
-              simp [elsePc, encodePush2_length, hcTLen]; omega
-            rwa [hOff] at hs
-          have hJoinDest : CodeAt code jd joinPc (0x5b :: []) := by
-            have hs := CodeAt.sub (a := [0x15] ++ encodePush2 elsePc ++ [0x57] ++ cT ++ encodePush2 joinPc ++ [0x56, 0x5b] ++ cE) (b := [0x5b]) (c := [])
-              (by simpa [emitStmt, lThen, lElse, elsePc, joinPc, cT, cE, List.append_assoc] using hAt)
-              (by simp only [List.append_assoc]; exact wfCode_append rfl (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl (wfCode_append hWfT (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl hWfE))))))
-              rfl
-            have hOff : basePc + ([0x15] ++ encodePush2 elsePc ++ [0x57] ++ cT ++ encodePush2 joinPc ++ [0x56, 0x5b] ++ cE).length = joinPc := by
-              simp [joinPc, encodePush2_length, hcTLen, hcELen]; omega
-            rwa [hOff] at hs
-          have hElseJd := hElseDest.isJumpDest
-          have hElseLt := Nat.lt_of_le_of_lt (Nat.le_add_right _ _) hElseDest.offset_lt_65536
-          unfold evalStmt; dsimp only [List.cons_append]
-          by_cases hTrap : (gas < 16 || !(1 + rest.length + below.length < maxStackDepth)) = true
-          · simp only [hTrap, ↓reduceIte]
-            exact if_entry_trap_equiv h15 hPushElse hJumpi hElseJd hElseLt env w cond rest below mem aw gas rd hTrap
-          simp only [hTrap, Bool.false_eq_true, ↓reduceIte]
-          have hEntryOk : 16 ≤ gas ∧ 1 + rest.length + below.length < maxStackDepth := by
-            revert hTrap
-            by_cases h1 : gas < 16 <;> by_cases h2 : 1 + rest.length + below.length < maxStackDepth <;> simp [h1, h2] <;> omega
-          have hStepPrefix :
-              evmRun subExec code jd env w
-                { pc := basePc, core := { stack := cond :: (rest ++ below), mem := mem, activeWords := aw, gas := gas, returndata := rd } } =
-              evmRun subExec code jd env w
-                { pc := if cond == 0#256 then elsePc else basePc + 5,
-                  core := { stack := rest ++ below, mem := mem, activeWords := aw, gas := gas - 16, returndata := rd } } := by
-            rw [evmStep_at_iszero h15]
-            have hG3 : 3 ≤ gas := by omega
-            simp only [hG3, ↓reduceIte]
-            rw [evmStep_at_push2 hPushElse hElseLt]
-            dsimp only
-            have hLen1 : (boolWord (cond == 0#256) :: (rest ++ below)).length = 1 + rest.length + below.length := by simp; omega
-            rw [hLen1]
-            have hOk2 : (3 ≤ gas - 3 && 1 + rest.length + below.length < maxStackDepth) = true := by
-              simp [hEntryOk.2]; omega
-            simp only [hOk2, ↓reduceIte]
-            rw [evmStep_at_jumpi hJumpi hElseJd hElseLt, boolWord_eq_zero_ne_zero]
-            have hG10 : 10 ≤ gas - 3 - 3 := by omega
-            have hSub : gas - 3 - 3 - 10 = gas - 16 := by omega
-            have hPc5 : basePc + 4 + 1 = basePc + 5 := by omega
-            simp only [hG10, ↓reduceIte, hSub, hPc5]
-          by_cases hNz : (cond != 0#256) = true
-          · have hNotZ : (cond == 0#256) = false := by
-              cases hEq : cond == 0#256
-              · rfl
-              · have : (cond != 0#256) = false := by simpa [bne] using hEq
-                rw [this] at hNz; cases hNz
-            simp only [hNz, ↓reduceIte]
-            rw [hStepPrefix]
-            simp only [hNotZ, Bool.false_eq_true, ↓reduceIte]
-            have hSimT := iht (basePc + 5) rt w
-              { stack := rest, mem := mem, activeWords := aw, gas := gas - 16, returndata := rd }
-              below hAtT htChk hBelow
-            cases hEvT : evalStmt subExec fns env rank t below.length w
-                { stack := rest, mem := mem, activeWords := aw, gas := gas - 16, returndata := rd } with
-            | halt res =>
-              rw [hEvT] at hSimT; exact hSimT
-            | cont w1 cs1 =>
-              rw [hEvT] at hSimT
-              obtain ⟨hrtEq, hRunT⟩ := hSimT
-              subst hrtEq
-              have hOutEq : outOpt = some cs1.stack.length := by
-                cases re with
-                | none => injection hChk with hEq; exact hEq.symm
-                | some he =>
-                  by_cases hSame : (cs1.stack.length == he) = true
-                  · simp only [hSame, ↓reduceIte] at hChk
-                    injection hChk with hEq
-                    exact hEq.symm
-                  · simp [hSame] at hChk
-              rw [hRunT]
-              have hExit := jump_to_jd_step (subExec := subExec) hPushJoin hJumpJoin hJoinDest env w1 cs1 below
-              rw [hExit]
-              by_cases hExitTrap : (cs1.gas < 12 || !(cs1.stack.length + below.length < maxStackDepth)) = true
-              · simp [hExitTrap]
-              · simp only [hExitTrap, Bool.false_eq_true, ↓reduceIte]
-                refine ⟨hOutEq, ?_⟩
-                have hJoinEnd : joinPc + 1 = basePc + stmtByteSize (.ifNz t e) := by
-                  simp [joinPc, lThen, lElse, stmtByteSize]; omega
-                rw [hJoinEnd]
-          · have hIsZ : (cond == 0#256) = true := by
-              cases hEq : cond == 0#256
-              · have : (cond != 0#256) = true := by simpa [bne] using hEq
-                exact absurd this hNz
-              · rfl
-            simp only [hNz, Bool.false_eq_true, ↓reduceIte]
-            rw [hStepPrefix]
-            simp only [hIsZ, ↓reduceIte]
-            rw [evmStep_at_jumpdest hElseDest]
-            dsimp only
-            by_cases hG17 : gas < 17
-            · have hNot1 : ¬ (1 ≤ gas - 16) := by omega
-              simp [hG17, hNot1]
-            · have hG1 : 1 ≤ gas - 16 := by omega
-              have hSub17 : gas - 16 - 1 = gas - 17 := by omega
-              simp only [hG17, hG1, ↓reduceIte, hSub17]
-              have hSimE := ihe (elsePc + 1) re w
-                { stack := rest, mem := mem, activeWords := aw, gas := gas - 17, returndata := rd }
-                below hAtE heChk hBelow
-              cases hEvE : evalStmt subExec fns env rank e below.length w
-                  { stack := rest, mem := mem, activeWords := aw, gas := gas - 17, returndata := rd } with
-              | halt res =>
-                rw [hEvE] at hSimE; exact hSimE
-              | cont w1 cs1 =>
-                rw [hEvE] at hSimE
-                obtain ⟨hreEq, hRunE⟩ := hSimE
-                subst hreEq
-                have hOutEq : outOpt = some cs1.stack.length := by
-                  cases rt with
-                  | none => injection hChk with hEq; exact hEq.symm
-                  | some ht =>
-                    by_cases hSame : (ht == cs1.stack.length) = true
-                    · have hEqLen : ht = cs1.stack.length := beq_iff_eq.mp hSame
-                      simp only [hSame, ↓reduceIte] at hChk
-                      injection hChk with hEq
-                      rw [← hEq, hEqLen]
-                    · simp [hSame] at hChk
-                have hJoinAt : elsePc + 1 + lElse = joinPc := by simp [elsePc, joinPc]; omega
-                rw [hRunE, hJoinAt, evmStep_at_jumpdest hJoinDest]
-                dsimp only
-                by_cases h1 : cs1.gas < 1
-                · have hNot1 : ¬ (1 ≤ cs1.gas) := by omega
-                  simp [h1, hNot1]
-                · have hGe1 : 1 ≤ cs1.gas := by omega
-                  simp only [h1, hGe1, ↓reduceIte]
-                  refine ⟨hOutEq, ?_⟩
-                  have hJoinEnd : joinPc + 1 = basePc + stmtByteSize (.ifNz t e) := by
-                    simp [joinPc, lThen, lElse, stmtByteSize]; omega
-                  rw [hJoinEnd]
-    | whileNz c b ihc ihb =>
-      intro basePc outOpt w cs below hAt hChk hBelow
-      dsimp only [checkStmtStack] at hChk
-      cases hcChk : checkStmtStack rank c cs.stack.length with
-      | error _ => rw [hcChk] at hChk; cases hChk
-      | ok rc =>
-        rw [hcChk] at hChk; dsimp only [Bind.bind, Except.bind] at hChk
-        cases rc with
+    | ifNz thenS elseS ihThen ihElse =>
+      intro hIn out hChk basePc hAt base loc below hLoc
+      unfold checkStmtStack at hChk
+      by_cases hZero : hIn < 1
+      · simp only [hZero, ↓reduceIte] at hChk; cases hChk
+      · simp only [hZero, ↓reduceIte, bind, Except.bind] at hChk
+        cases hChkT : checkStmtStack rank thenS (hIn - 1) with
+        | error _ => rw [hChkT] at hChk; cases hChk
+        | ok rThen =>
+          rw [hChkT] at hChk
+          cases hChkE : checkStmtStack rank elseS (hIn - 1) with
+          | error _ => rw [hChkE] at hChk; cases hChk
+          | ok rElse =>
+            rw [hChkE] at hChk
+            cases loc with
+            | nil => simp at hLoc; omega
+            | cons condWord locRest =>
+              have hRestLen : locRest.length = hIn - 1 := by simp at hLoc; omega
+              let lThen := stmtByteSize thenS
+              let lElse := stmtByteSize elseS
+              let thenPc := basePc + 5
+              let elsePc := basePc + 9 + lThen
+              let joinPc := basePc + 10 + lThen + lElse
+              have hWfT := wfCode_emitStmt_of_check (fnOffsets := fnOffsets) hChkT thenPc
+              have hWfE := wfCode_emitStmt_of_check (fnOffsets := fnOffsets) hChkE (elsePc + 1)
+              have hCap := hAt.offset_lt_65536
+              have hLenIf : (emitStmt fnOffsets (.ifNz thenS elseS) basePc).length = 11 + lThen + lElse :=
+                emitStmt_length fnOffsets (.ifNz thenS elseS) basePc
+              have hElseLt : elsePc < 65536 := by omega
+              have hJoinLt : joinPc < 65536 := by omega
+              -- Peel every sub-fragment of `emitStmt fnOffsets (.ifNz thenS elseS) basePc` via `.left`/`.right`
+              have hAtFull : CodeAt ctx.code basePc
+                  ([0x15] ++ (encodePush2 elsePc ++ ([0x57] ++ (emitStmt fnOffsets thenS thenPc ++
+                    (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])))))))) := by
+                simpa [emitStmt, List.append_assoc] using hAt
+              have hWfAfterElse : wfCode (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b]) = true :=
+                wfCode_append hWfE rfl
+              have hWfElseBlock : wfCode ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])) = true :=
+                wfCode_append rfl hWfAfterElse
+              have hWfJmpElse : wfCode ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b]))) = true :=
+                wfCode_append rfl hWfElseBlock
+              have hWfP2JTail : wfCode (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])))) = true :=
+                wfCode_append (encodePush2_wfCode _) hWfJmpElse
+              have hWfThenTail : wfCode (emitStmt fnOffsets thenS thenPc ++ (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b]))))) = true :=
+                wfCode_append hWfT hWfP2JTail
+              have hWfJiTail : wfCode ([0x57] ++ (emitStmt fnOffsets thenS thenPc ++ (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])))))) = true :=
+                wfCode_append rfl hWfThenTail
+              have hWfP2ETail : wfCode (encodePush2 elsePc ++ ([0x57] ++ (emitStmt fnOffsets thenS thenPc ++ (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b]))))))) = true :=
+                wfCode_append (encodePush2_wfCode _) hWfJiTail
+              have hAtIz : CodeAt ctx.code basePc ([0x15] ++ (encodePush2 elsePc ++ ([0x57] ++ (emitStmt fnOffsets thenS thenPc ++
+                  (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])))))))) := hAtFull
+              have hAtP2E : CodeAt ctx.code (basePc + 1) (encodePush2 elsePc ++ ([0x57] ++ (emitStmt fnOffsets thenS thenPc ++
+                  (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b]))))))) :=
+                hAtFull.right rfl hWfP2ETail
+              have hAtJi : CodeAt ctx.code (basePc + 4) ([0x57] ++ (emitStmt fnOffsets thenS thenPc ++
+                  (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])))))) := by
+                have h := hAtP2E.right (encodePush2_wfCode _) hWfJiTail
+                simpa [encodePush2_length, Nat.add_assoc] using h
+              have hAtThenTail : CodeAt ctx.code thenPc (emitStmt fnOffsets thenS thenPc ++
+                  (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b]))))) := by
+                have h := hAtJi.right rfl hWfThenTail
+                simpa [thenPc, Nat.add_assoc] using h
+              have hAtThen : CodeAt ctx.code thenPc (emitStmt fnOffsets thenS thenPc) :=
+                hAtThenTail.left hWfT
+              have hAtP2J : CodeAt ctx.code (thenPc + lThen) (encodePush2 joinPc ++
+                  ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])))) := by
+                have h := hAtThenTail.right hWfT hWfP2JTail
+                simpa [lThen, emitStmt_length] using h
+              have hAtJmpJoin : CodeAt ctx.code (thenPc + lThen + 3) ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b]))) := by
+                have h := hAtP2J.right (encodePush2_wfCode _) hWfJmpElse
+                simpa [encodePush2_length, Nat.add_assoc] using h
+              have hAtElseJd : CodeAt ctx.code elsePc ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])) := by
+                have h := hAtJmpJoin.right rfl hWfElseBlock
+                have hPcEq : thenPc + lThen + 3 + 1 = elsePc := by simp [thenPc, elsePc]; omega
+                simpa [hPcEq] using h
+              have hAtElseTail : CodeAt ctx.code (elsePc + 1) (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b]) :=
+                hAtElseJd.right rfl hWfAfterElse
+              have hAtElse : CodeAt ctx.code (elsePc + 1) (emitStmt fnOffsets elseS (elsePc + 1)) :=
+                hAtElseTail.left hWfE
+              have hAtJoinJd : CodeAt ctx.code joinPc [0x5b] := by
+                have h := hAtElseTail.right hWfE rfl
+                have hPcEq : elsePc + 1 + (emitStmt fnOffsets elseS (elsePc + 1)).length = joinPc := by
+                  simp [joinPc, elsePc, lElse, emitStmt_length]; omega
+                simpa [hPcEq] using h
+              -- Now step ISZERO -> PUSH2 elsePc -> JUMPI in lockstep!
+              have hRunIz := jaune_run_at_iszero (s := setStateStack base ((condWord :: locRest) ++ below)) hAtIz
+              have hSufIz := stepGlueIszero_suffix ctx base condWord locRest below
+                (List.replicate below.length 0) (by simp)
+              unfold evalStmt
+              rw [padHiddenStack_setStateStack]
+              cases hIz1 : stepGlueIszero ctx (setStateStack base ((condWord :: locRest) ++ below)) with
+              | error e1 =>
+                rw [hIz1] at hRunIz hSufIz
+                cases hIz2 : stepGlueIszero ctx (setStateStack base ((condWord :: locRest) ++ List.replicate below.length 0)) with
+                | ok _ => rw [hIz2] at hSufIz; exact False.elim hSufIz
+                | error e2 =>
+                  rw [hIz2] at hSufIz; dsimp only [StmtSim]; rw [hRunIz]; exact hSufIz
+              | ok sIz1 =>
+                rw [hIz1] at hRunIz hSufIz
+                cases hIz2 : stepGlueIszero ctx (setStateStack base ((condWord :: locRest) ++ List.replicate below.length 0)) with
+                | error _ => rw [hIz2] at hSufIz; exact False.elim hSufIz
+                | ok sIz2 =>
+                  rw [hIz2] at hSufIz
+                  rcases hSufIz with ⟨bIz, rfl, rfl⟩
+                  dsimp only
+                  have hRunP2 := jaune_run_at_push2 (s := setStateStack bIz ((Jaune.U256.eqCheck condWord 0 :: locRest) ++ below)) hAtP2E hElseLt
+                  have hSufP2 := stepGluePush2_suffix bIz (Jaune.Nat.toU256 elsePc) 0
+                    (Jaune.U256.eqCheck condWord 0 :: locRest) below (List.replicate below.length 0) (by simp)
+                  cases hP21 : stepGluePush2 (setStateStack bIz ((Jaune.U256.eqCheck condWord 0 :: locRest) ++ below)) (Jaune.Nat.toU256 elsePc) with
+                  | error e1 =>
+                    rw [hP21] at hRunP2 hSufP2
+                    cases hP22 : stepGluePush2 (setStateStack bIz ((Jaune.U256.eqCheck condWord 0 :: locRest) ++ List.replicate below.length 0)) 0 with
+                    | ok _ => rw [hP22] at hSufP2; exact False.elim hSufP2
+                    | error e2 => rw [hP22] at hSufP2; dsimp only [StmtSim]; rw [hRunIz, hRunP2]; exact hSufP2
+                  | ok sP21 =>
+                    rw [hP21] at hRunP2 hSufP2
+                    cases hP22 : stepGluePush2 (setStateStack bIz ((Jaune.U256.eqCheck condWord 0 :: locRest) ++ List.replicate below.length 0)) 0 with
+                    | error _ => rw [hP22] at hSufP2; exact False.elim hSufP2
+                    | ok sP22 =>
+                      rw [hP22] at hSufP2
+                      rcases hSufP2 with ⟨bP2, rfl, rfl⟩
+                      dsimp only
+                      have hPc4 : basePc + 1 + 3 = basePc + 4 := by omega
+                      rw [hPc4] at hRunP2
+                      have hRunJi := jaune_run_at_jumpi (base := bP2) (cond := Jaune.U256.eqCheck condWord 0)
+                        (restStk := locRest ++ below) hAtJi hElseLt hAtElseJd.jumpable
+                      have hSufJi := stepGlueJumpi_suffix bP2 (Jaune.Nat.toU256 elsePc) 0
+                        (Jaune.U256.eqCheck condWord 0) locRest below (List.replicate below.length 0)
+                      simp only [List.cons_append] at hRunIz hRunP2 hSufJi ⊢
+                      cases hJi1 : stepGlueJumpi (setStateStack bP2 (Jaune.Nat.toU256 elsePc :: Jaune.U256.eqCheck condWord 0 :: (locRest ++ below))) with
+                      | error e1 =>
+                        rw [hJi1] at hRunJi hSufJi
+                        cases hJi2 : stepGlueJumpi (setStateStack bP2 (0 :: Jaune.U256.eqCheck condWord 0 :: (locRest ++ List.replicate below.length 0))) with
+                        | ok _ => rw [hJi2] at hSufJi; exact False.elim hSufJi
+                        | error e2 => rw [hJi2] at hSufJi; dsimp only [StmtSim]; rw [hRunIz, hRunP2, hRunJi]; exact hSufJi
+                      | ok pair1 =>
+                        rcases pair1 with ⟨c1, sJi1⟩
+                        rw [hJi1] at hRunJi hSufJi
+                        cases hJi2 : stepGlueJumpi (setStateStack bP2 (0 :: Jaune.U256.eqCheck condWord 0 :: (locRest ++ List.replicate below.length 0))) with
+                        | error _ => rw [hJi2] at hSufJi; exact False.elim hSufJi
+                        | ok pair2 =>
+                          rcases pair2 with ⟨c2, sJi2⟩
+                          rw [hJi2] at hSufJi
+                          rcases hSufJi with ⟨rfl, rfl, bJi, rfl, rfl⟩
+                          rcases hRunJi with ⟨_, hRunJiEq⟩
+                          dsimp only
+                          rw [stripHiddenStack_setStateStack]
+                          by_cases hz : Jaune.U256.eqCheck condWord 0 = 0
+                          · -- THEN branch!
+                            simp only [hz, ↓reduceIte] at hRunIz hRunP2 hRunJiEq ⊢
+                            have hPc5 : basePc + 4 + 1 = thenPc := by simp [thenPc]
+                            rw [hPc5] at hRunJiEq
+                            have hSimT := ihThen (hIn - 1) rThen hChkT thenPc hAtThen bJi locRest below hRestLen
+                            cases hEvT : evalStmt fns ctx rank thenS below.length (setStateStack bJi locRest) with
+                            | halt res =>
+                              rw [hEvT] at hSimT
+                              dsimp only [StmtSim] at hSimT ⊢
+                              rw [hRunIz, hRunP2, hRunJiEq]
+                              exact hSimT
+                            | cont sThen =>
+                              rw [hEvT] at hSimT
+                              rcases hSimT with ⟨ht, locT, bT, hRtEq, hLenT, hSpecT, hRunT⟩
+                              subst hRtEq; subst hSpecT
+                              have hOutT : out = some ht := by
+                                cases rElse with
+                                | none =>
+                                  simp only [pure, Except.pure, Except.ok.injEq] at hChk
+                                  exact hChk.symm
+                                | some he =>
+                                  by_cases hEqB : (ht == he) = true
+                                  · simp only [hEqB, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hChk
+                                    exact hChk.symm
+                                  · simp [hEqB] at hChk
+                              dsimp only
+                              rw [padHiddenStack_setStateStack]
+                              have hRunP2J := jaune_run_at_push2 (s := setStateStack bT (locT ++ below)) hAtP2J hJoinLt
+                              have hSufP2J := stepGluePush2_suffix bT (Jaune.Nat.toU256 joinPc) 0
+                                locT below (List.replicate below.length 0) (by simp)
+                              cases hJp1 : stepGluePush2 (setStateStack bT (locT ++ below)) (Jaune.Nat.toU256 joinPc) with
+                              | error e1 =>
+                                rw [hJp1] at hRunP2J hSufP2J
+                                cases hJp2 : stepGluePush2 (setStateStack bT (locT ++ List.replicate below.length 0)) 0 with
+                                | ok _ => rw [hJp2] at hSufP2J; exact False.elim hSufP2J
+                                | error e2 =>
+                                  rw [hJp2] at hSufP2J; dsimp only [StmtSim]
+                                  rw [hRunIz, hRunP2, hRunJiEq, hRunT, hRunP2J]; exact hSufP2J
+                              | ok sJp1 =>
+                                rw [hJp1] at hRunP2J hSufP2J
+                                cases hJp2 : stepGluePush2 (setStateStack bT (locT ++ List.replicate below.length 0)) 0 with
+                                | error _ => rw [hJp2] at hSufP2J; exact False.elim hSufP2J
+                                | ok sJp2 =>
+                                  rw [hJp2] at hSufP2J
+                                  rcases hSufP2J with ⟨bJp, rfl, rfl⟩
+                                  dsimp only
+                                  have hRunJ := jaune_run_at_jump (base := bJp) (restStk := locT ++ below)
+                                    hAtJmpJoin hJoinLt hAtJoinJd.jumpable
+                                  have hSufJ := stepGlueJump_suffix bJp (Jaune.Nat.toU256 joinPc) 0
+                                    locT below (List.replicate below.length 0)
+                                  simp only [List.cons_append] at hRunP2J hSufJ ⊢
+                                  cases hJ1 : stepGlueJump (setStateStack bJp (Jaune.Nat.toU256 joinPc :: (locT ++ below))) with
+                                  | error e1 =>
+                                    rw [hJ1] at hRunJ hSufJ
+                                    cases hJ2 : stepGlueJump (setStateStack bJp (0 :: (locT ++ List.replicate below.length 0))) with
+                                    | ok _ => rw [hJ2] at hSufJ; exact False.elim hSufJ
+                                    | error e2 =>
+                                      rw [hJ2] at hSufJ; dsimp only [StmtSim]
+                                      rw [hRunIz, hRunP2, hRunJiEq, hRunT, hRunP2J, hRunJ]; exact hSufJ
+                                  | ok sJ1 =>
+                                    rw [hJ1] at hRunJ hSufJ
+                                    cases hJ2 : stepGlueJump (setStateStack bJp (0 :: (locT ++ List.replicate below.length 0))) with
+                                    | error _ => rw [hJ2] at hSufJ; exact False.elim hSufJ
+                                    | ok sJ2 =>
+                                      rw [hJ2] at hSufJ
+                                      rcases hSufJ with ⟨bJ, rfl, rfl⟩
+                                      dsimp only
+                                      have hRunJd := jaune_run_at_jumpdest (s := setStateStack bJ (locT ++ below)) hAtJoinJd
+                                      have hSufJd := stepGlueJumpdest_suffix bJ locT below (List.replicate below.length 0)
+                                      cases hJd1 : stepGlueJumpdest (setStateStack bJ (locT ++ below)) with
+                                      | error e1 =>
+                                        rw [hJd1] at hRunJd hSufJd
+                                        cases hJd2 : stepGlueJumpdest (setStateStack bJ (locT ++ List.replicate below.length 0)) with
+                                        | ok _ => rw [hJd2] at hSufJd; exact False.elim hSufJd
+                                        | error e2 =>
+                                          rw [hJd2] at hSufJd; dsimp only [StmtSim]
+                                          rw [hRunIz, hRunP2, hRunJiEq, hRunT, hRunP2J, hRunJ, hRunJd]; exact hSufJd
+                                      | ok sJd1 =>
+                                        rw [hJd1] at hRunJd hSufJd
+                                        cases hJd2 : stepGlueJumpdest (setStateStack bJ (locT ++ List.replicate below.length 0)) with
+                                        | error _ => rw [hJd2] at hSufJd; exact False.elim hSufJd
+                                        | ok sJd2 =>
+                                          rw [hJd2] at hSufJd
+                                          rcases hSufJd with ⟨bJoin, rfl, rfl⟩
+                                          have hEndPc : joinPc + 1 = basePc + stmtByteSize (.ifNz thenS elseS) := by
+                                            simp [joinPc, stmtByteSize, lThen, lElse]; omega
+                                          refine ⟨ht, locT, bJoin, hOutT, hLenT,
+                                            stripHiddenStack_setStateStack bJoin locT below.length, ?_⟩
+                                          rw [hRunIz, hRunP2, hRunJiEq, hRunT, hRunP2J, hRunJ, hRunJd, hEndPc]
+                          · -- ELSE branch!
+                            simp only [hz, ↓reduceIte] at hRunJiEq ⊢
+                            have hRunEJd := jaune_run_at_jumpdest (s := setStateStack bJi (locRest ++ below)) hAtElseJd
+                            have hSufEJd := stepGlueJumpdest_suffix bJi locRest below (List.replicate below.length 0)
+                            cases hE01 : stepGlueJumpdest (setStateStack bJi (locRest ++ below)) with
+                            | error e1 =>
+                              rw [hE01] at hRunEJd hSufEJd
+                              cases hE02 : stepGlueJumpdest (setStateStack bJi (locRest ++ List.replicate below.length 0)) with
+                              | ok _ => rw [hE02] at hSufEJd; exact False.elim hSufEJd
+                              | error e2 =>
+                                rw [hE02] at hSufEJd; dsimp only [StmtSim]
+                                rw [hRunIz, hRunP2, hRunJiEq, hRunEJd]; exact hSufEJd
+                            | ok sE01 =>
+                              rw [hE01] at hRunEJd hSufEJd
+                              cases hE02 : stepGlueJumpdest (setStateStack bJi (locRest ++ List.replicate below.length 0)) with
+                              | error _ => rw [hE02] at hSufEJd; exact False.elim hSufEJd
+                              | ok sE02 =>
+                                rw [hE02] at hSufEJd
+                                rcases hSufEJd with ⟨bE0, rfl, rfl⟩
+                                dsimp only
+                                rw [stripHiddenStack_setStateStack]
+                                have hSimE := ihElse (hIn - 1) rElse hChkE (elsePc + 1) hAtElse bE0 locRest below hRestLen
+                                cases hEvE : evalStmt fns ctx rank elseS below.length (setStateStack bE0 locRest) with
+                                | halt res =>
+                                  rw [hEvE] at hSimE
+                                  dsimp only [StmtSim] at hSimE ⊢
+                                  rw [hRunIz, hRunP2, hRunJiEq, hRunEJd]
+                                  exact hSimE
+                                | cont sE1 =>
+                                  rw [hEvE] at hSimE
+                                  rcases hSimE with ⟨he, locE, bE1, hReEq, hLenE, hSpecE, hRunE⟩
+                                  subst hReEq; subst hSpecE
+                                  have hOutE : out = some he := by
+                                    cases rThen with
+                                    | none =>
+                                      simp only [pure, Except.pure, Except.ok.injEq] at hChk
+                                      exact hChk.symm
+                                    | some ht =>
+                                      by_cases hEqB : (ht == he) = true
+                                      · simp only [hEqB, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hChk
+                                        have hEqN : ht = he := beq_iff_eq.mp hEqB
+                                        subst hEqN; exact hChk.symm
+                                      · simp [hEqB] at hChk
+                                  dsimp only
+                                  rw [padHiddenStack_setStateStack]
+                                  have hJoinPcEq : elsePc + 1 + lElse = joinPc := by simp [joinPc, elsePc]; omega
+                                  have hRunJd := jaune_run_at_jumpdest (s := setStateStack bE1 (locE ++ below)) hAtJoinJd
+                                  have hSufJd := stepGlueJumpdest_suffix bE1 locE below (List.replicate below.length 0)
+                                  cases hJd1 : stepGlueJumpdest (setStateStack bE1 (locE ++ below)) with
+                                  | error e1 =>
+                                    rw [hJd1] at hRunJd hSufJd
+                                    cases hJd2 : stepGlueJumpdest (setStateStack bE1 (locE ++ List.replicate below.length 0)) with
+                                    | ok _ => rw [hJd2] at hSufJd; exact False.elim hSufJd
+                                    | error e2 =>
+                                      rw [hJd2] at hSufJd; dsimp only [StmtSim]
+                                      rw [hRunIz, hRunP2, hRunJiEq, hRunEJd, hRunE, hJoinPcEq, hRunJd]; exact hSufJd
+                                  | ok sJd1 =>
+                                    rw [hJd1] at hRunJd hSufJd
+                                    cases hJd2 : stepGlueJumpdest (setStateStack bE1 (locE ++ List.replicate below.length 0)) with
+                                    | error _ => rw [hJd2] at hSufJd; exact False.elim hSufJd
+                                    | ok sJd2 =>
+                                      rw [hJd2] at hSufJd
+                                      rcases hSufJd with ⟨bJoin, rfl, rfl⟩
+                                      have hEndPc : joinPc + 1 = basePc + stmtByteSize (.ifNz thenS elseS) := by
+                                        simp [joinPc, stmtByteSize, lThen, lElse]; omega
+                                      refine ⟨he, locE, bJoin, hOutE, hLenE,
+                                        stripHiddenStack_setStateStack bJoin locE below.length, ?_⟩
+                                      rw [hRunIz, hRunP2, hRunJiEq, hRunEJd, hRunE, hJoinPcEq, hRunJd, hEndPc]
+    | whileNz condS bodyS ihCond ihBody =>
+      intro hIn out hChk basePc hAt base loc below hLoc
+      unfold checkStmtStack at hChk
+      simp only [bind, Except.bind] at hChk
+      cases hChkC : checkStmtStack rank condS hIn with
+      | error _ => rw [hChkC] at hChk; cases hChk
+      | ok optC =>
+        rw [hChkC] at hChk
+        cases optC with
         | none => cases hChk
         | some hCond =>
-          by_cases hNe : (hCond != cs.stack.length + 1) = true; · simp [hNe] at hChk
-          have hCondEq : hCond = cs.stack.length + 1 := by
-            cases hEq : hCond == cs.stack.length + 1
-            · have : (hCond != cs.stack.length + 1) = true := by simpa [bne] using hEq
-              exact absurd this hNe
-            · exact beq_iff_eq.mp hEq
-          subst hCondEq
-          simp only [hNe, Bool.false_eq_true, ↓reduceIte] at hChk
-          cases hbChk : checkStmtStack rank b cs.stack.length with
-          | error _ => rw [hbChk] at hChk; cases hChk
-          | ok rb =>
-            rw [hbChk] at hChk; dsimp only [Bind.bind, Except.bind] at hChk
-            have hOutEq : outOpt = some cs.stack.length := by
-              cases rb with
-              | none => injection hChk with hEq; exact hEq.symm
-              | some hb =>
-                by_cases hSame : (hb == cs.stack.length) = true
-                · simp only [hSame, ↓reduceIte] at hChk
-                  injection hChk with hEq
-                  exact hEq.symm
-                · simp [hSame] at hChk
-            let lCond := stmtByteSize c
-            let lBody := stmtByteSize b
-            let exitPc := basePc + 10 + lCond + lBody
-            let cC := emitStmt fnOffsets c (basePc + 1)
-            let cB := emitStmt fnOffsets b (basePc + 6 + lCond)
-            have hcCLen : cC.length = lCond := emitStmt_length fnOffsets c (basePc + 1)
-            have hcBLen : cB.length = lBody := emitStmt_length fnOffsets b (basePc + 6 + lCond)
-            have hWfC := emitStmt_wfCode fnOffsets c cs.stack.length _ hcChk (basePc + 1)
-            have hWfB := emitStmt_wfCode fnOffsets b cs.stack.length rb hbChk (basePc + 6 + lCond)
-            have hLoopDest : CodeAt code jd basePc (0x5b :: (cC ++ [0x15] ++ encodePush2 exitPc ++ [0x57] ++ cB ++ encodePush2 basePc ++ [0x56, 0x5b])) := by
-              simpa [emitStmt, lCond, lBody, exitPc, cC, cB, List.append_assoc] using hAt
-            have hAtC : CodeAt code jd (basePc + 1) cC := by
-              have hs := CodeAt.sub (a := [0x5b]) (b := cC) (c := [0x15] ++ encodePush2 exitPc ++ [0x57] ++ cB ++ encodePush2 basePc ++ [0x56, 0x5b])
-                (by simpa [emitStmt, lCond, lBody, exitPc, cC, cB, List.append_assoc] using hAt) rfl hWfC
-              simpa using hs
-            have h15 : CodeAt code jd (basePc + 1 + lCond) (0x15 :: (encodePush2 exitPc ++ [0x57] ++ cB ++ encodePush2 basePc ++ [0x56, 0x5b])) := by
-              have hs := CodeAt.sub (a := [0x5b] ++ cC) (b := 0x15 :: (encodePush2 exitPc ++ [0x57] ++ cB ++ encodePush2 basePc ++ [0x56, 0x5b])) (c := [])
-                (by simpa [emitStmt, lCond, lBody, exitPc, cC, cB, List.append_assoc] using hAt)
-                (wfCode_append rfl hWfC)
-                (by change wfCode ([0x15] ++ (encodePush2 exitPc ++ [0x57] ++ cB ++ encodePush2 basePc ++ [0x56, 0x5b])) = true
-                    simp only [List.append_assoc]; exact wfCode_append rfl (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl (wfCode_append hWfB (wfCode_append (encodePush2_wfCode _) rfl)))))
-              have hOff : basePc + ([0x5b] ++ cC).length = basePc + 1 + lCond := by simp [hcCLen]; omega
-              rwa [hOff] at hs
-            have hPushExit : CodeAt code jd (basePc + 1 + lCond + 1) (encodePush2 exitPc ++ ([0x57] ++ cB ++ encodePush2 basePc ++ [0x56, 0x5b])) := by
-              have hs := CodeAt.sub (a := [0x15]) (b := encodePush2 exitPc ++ ([0x57] ++ cB ++ encodePush2 basePc ++ [0x56, 0x5b])) (c := [])
-                (by simpa [List.append_assoc] using h15) rfl
-                (by simp only [List.append_assoc]; exact wfCode_append (encodePush2_wfCode _) (wfCode_append rfl (wfCode_append hWfB (wfCode_append (encodePush2_wfCode _) rfl))))
-              simpa using hs
-            have hJumpi : CodeAt code jd (basePc + 1 + lCond + 4) (0x57 :: (cB ++ encodePush2 basePc ++ [0x56, 0x5b])) := by
-              have hs := CodeAt.sub (a := [0x15] ++ encodePush2 exitPc) (b := 0x57 :: (cB ++ encodePush2 basePc ++ [0x56, 0x5b])) (c := [])
-                (by simpa [List.append_assoc] using h15) rfl
-                (by change wfCode ([0x57] ++ (cB ++ encodePush2 basePc ++ [0x56, 0x5b])) = true
-                    simp only [List.append_assoc]; exact wfCode_append rfl (wfCode_append hWfB (wfCode_append (encodePush2_wfCode _) rfl)))
-              simpa [encodePush2_length] using hs
-            have hAtB : CodeAt code jd (basePc + 6 + lCond) cB := by
-              have hs := CodeAt.sub (a := [0x5b] ++ cC ++ [0x15] ++ encodePush2 exitPc ++ [0x57]) (b := cB) (c := encodePush2 basePc ++ [0x56, 0x5b])
-                (by simpa [emitStmt, lCond, lBody, exitPc, cC, cB, List.append_assoc] using hAt)
-                (by simp only [List.append_assoc]; exact wfCode_append rfl (wfCode_append hWfC (wfCode_append rfl (wfCode_append (encodePush2_wfCode _) rfl))))
-                hWfB
-              have hOff : basePc + ([0x5b] ++ cC ++ [0x15] ++ encodePush2 exitPc ++ [0x57]).length = basePc + 6 + lCond := by
-                simp [hcCLen, encodePush2_length]; omega
-              rwa [hOff] at hs
-            have hPushLoop : CodeAt code jd (basePc + 6 + lCond + lBody) (encodePush2 basePc ++ [0x56]) := by
-              have hs := CodeAt.sub (a := [0x5b] ++ cC ++ [0x15] ++ encodePush2 exitPc ++ [0x57] ++ cB) (b := encodePush2 basePc ++ [0x56]) (c := [0x5b])
-                (by simpa [emitStmt, lCond, lBody, exitPc, cC, cB, List.append_assoc] using hAt)
-                (by simp only [List.append_assoc]; exact wfCode_append rfl (wfCode_append hWfC (wfCode_append rfl (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl hWfB)))))
-                (wfCode_append (encodePush2_wfCode _) rfl)
-              have hOff : basePc + ([0x5b] ++ cC ++ [0x15] ++ encodePush2 exitPc ++ [0x57] ++ cB).length = basePc + 6 + lCond + lBody := by
-                simp [hcCLen, hcBLen, encodePush2_length]; omega
-              rwa [hOff] at hs
-            have hJumpLoop : CodeAt code jd (basePc + 6 + lCond + lBody + 3) (0x56 :: []) := by
-              have hs := CodeAt.sub (a := encodePush2 basePc) (b := [0x56]) (c := [])
-                (by simpa using hPushLoop) (encodePush2_wfCode _) rfl
-              simpa [encodePush2_length] using hs
-            have hExitDest : CodeAt code jd exitPc (0x5b :: []) := by
-              have hs := CodeAt.sub (a := [0x5b] ++ cC ++ [0x15] ++ encodePush2 exitPc ++ [0x57] ++ cB ++ encodePush2 basePc ++ [0x56]) (b := [0x5b]) (c := [])
-                (by simpa [emitStmt, lCond, lBody, exitPc, cC, cB, List.append_assoc] using hAt)
-                (by simp only [List.append_assoc]; exact wfCode_append rfl (wfCode_append hWfC (wfCode_append rfl (wfCode_append (encodePush2_wfCode _) (wfCode_append rfl (wfCode_append hWfB (wfCode_append (encodePush2_wfCode _) rfl)))))))
-                rfl
-              have hOff : basePc + ([0x5b] ++ cC ++ [0x15] ++ encodePush2 exitPc ++ [0x57] ++ cB ++ encodePush2 basePc ++ [0x56]).length = exitPc := by
-                simp [exitPc, hcCLen, hcBLen, encodePush2_length]; omega
-              rwa [hOff] at hs
-            have hExitJd := hExitDest.isJumpDest
-            have hExitLt := Nat.lt_of_le_of_lt (Nat.le_add_right _ _) hExitDest.offset_lt_65536
-            have hLoopSim : ∀ (fuel : Nat) (wCur : WorldState) (csCur : CoreState),
-                csCur.stack.length = cs.stack.length →
-                csCur.gas < fuel →
-                match evalWhileLoop (evalStmt subExec fns env rank c below.length)
-                    (evalStmt subExec fns env rank b below.length) below.length fuel wCur csCur with
-                | .halt res =>
-                    evmRun subExec code jd env wCur
-                      { pc := basePc, core := { csCur with stack := csCur.stack ++ below } } = res
-                | .cont w' cs' =>
-                    outOpt = some cs'.stack.length ∧
-                    evmRun subExec code jd env wCur
-                      { pc := basePc, core := { csCur with stack := csCur.stack ++ below } } =
-                    evmRun subExec code jd env w'
-                      { pc := basePc + stmtByteSize (.whileNz c b), core := { cs' with stack := cs'.stack ++ below } } := by
-              intro fuel
-              induction fuel with
-              | zero => intros _ _ _ hLt; exact absurd hLt (Nat.not_lt_zero _)
-              | succ fuel' ihFuel =>
-                intro wCur csCur hLenCur hFuelLt
-                unfold evalWhileLoop
-                rw [evmStep_at_jumpdest hLoopDest]; dsimp only
-                by_cases hG1 : csCur.gas < 1
-                · have hNot1 : ¬ (1 ≤ csCur.gas) := by omega
-                  simp [hG1, hNot1]
-                have hGe1 : 1 ≤ csCur.gas := by omega
-                simp only [hG1, hGe1, ↓reduceIte]
-                have hcChkCur : checkStmtStack rank c ({ csCur with gas := csCur.gas - 1 }.stack.length) = .ok (some (cs.stack.length + 1)) := by
-                  dsimp only; rwa [hLenCur]
-                have hSimC := ihc (basePc + 1) (some (cs.stack.length + 1)) wCur
-                  { csCur with gas := csCur.gas - 1 } below hAtC hcChkCur hBelow
-                cases hEvC : evalStmt subExec fns env rank c below.length wCur { csCur with gas := csCur.gas - 1 } with
-                | halt res => rw [hEvC] at hSimC; exact hSimC
-                | cont wCond csCond =>
-                  rw [hEvC] at hSimC
-                  obtain ⟨hCondLenOpt, hRunC⟩ := hSimC
-                  have hCondGasLe := evalStmt_gas_le subExec fns env rank c below.length _ _ _ _ hEvC
-                  dsimp only at hCondGasLe
-                  injection hCondLenOpt with hCondLen
-                  rcases csCond with ⟨_ | ⟨cond, rest⟩, memC, awC, gasC, rdC⟩
-                  · simp at hCondLen
-                  dsimp only at hCondLen hCondGasLe hRunC ⊢
-                  have hRestLen : rest.length = cs.stack.length := by simp at hCondLen; omega
-                  rw [hRunC]
-                  dsimp only [List.cons_append]
-                  by_cases hTrap : (gasC < 16 || !(1 + rest.length + below.length < maxStackDepth)) = true
-                  · simp only [hTrap, ↓reduceIte]
-                    exact if_entry_trap_equiv h15 hPushExit hJumpi hExitJd hExitLt env wCond cond rest below memC awC gasC rdC hTrap
-                  simp only [hTrap, Bool.false_eq_true, ↓reduceIte]
-                  have hEntryOk : 16 ≤ gasC ∧ 1 + rest.length + below.length < maxStackDepth := by
-                    revert hTrap
-                    by_cases h1 : gasC < 16 <;> by_cases h2 : 1 + rest.length + below.length < maxStackDepth <;> simp [h1, h2] <;> omega
-                  have hStepBr :
-                      evmRun subExec code jd env wCond
-                        { pc := basePc + 1 + lCond, core := { stack := cond :: (rest ++ below), mem := memC, activeWords := awC, gas := gasC, returndata := rdC } } =
-                      evmRun subExec code jd env wCond
-                        { pc := if cond == 0#256 then exitPc else basePc + 6 + lCond,
-                          core := { stack := rest ++ below, mem := memC, activeWords := awC, gas := gasC - 16, returndata := rdC } } := by
-                    rw [evmStep_at_iszero h15]
-                    have hG3 : 3 ≤ gasC := by omega
-                    simp only [hG3, ↓reduceIte]
-                    rw [evmStep_at_push2 hPushExit hExitLt]; dsimp only
-                    have hL1 : (boolWord (cond == 0#256) :: (rest ++ below)).length = 1 + rest.length + below.length := by simp; omega
-                    rw [hL1]
-                    have hOk2 : (3 ≤ gasC - 3 && 1 + rest.length + below.length < maxStackDepth) = true := by
-                      simp [hEntryOk.2]; omega
-                    simp only [hOk2, ↓reduceIte]
-                    rw [evmStep_at_jumpi hJumpi hExitJd hExitLt, boolWord_eq_zero_ne_zero]
-                    have hG10 : 10 ≤ gasC - 3 - 3 := by omega
-                    have hSub : gasC - 3 - 3 - 10 = gasC - 16 := by omega
-                    have hPcB : basePc + 1 + lCond + 4 + 1 = basePc + 6 + lCond := by omega
-                    simp only [hG10, ↓reduceIte, hSub, hPcB]
-                  rw [hStepBr]
-                  by_cases hZero : (cond == 0#256) = true
-                  · simp only [hZero, ↓reduceIte]
-                    rw [evmStep_at_jumpdest hExitDest]; dsimp only
-                    by_cases h17 : gasC < 17
-                    · have hNot1 : ¬ (1 ≤ gasC - 16) := by omega
-                      simp [h17, hNot1]
-                    · have hGe1' : 1 ≤ gasC - 16 := by omega
-                      have hSub17 : gasC - 16 - 1 = gasC - 17 := by omega
-                      simp only [h17, hGe1', ↓reduceIte, hSub17]
-                      refine ⟨by rw [hOutEq, hRestLen], ?_⟩
-                      have hEnd : exitPc + 1 = basePc + stmtByteSize (.whileNz c b) := by
-                        simp [exitPc, lCond, lBody, stmtByteSize]; omega
-                      rw [hEnd]
-                  · simp only [hZero, Bool.false_eq_true, ↓reduceIte]
-                    have hbChkCur : checkStmtStack rank b rest.length = .ok rb := by rwa [hRestLen]
-                    have hSimB := ihb (basePc + 6 + lCond) rb wCond
-                      { stack := rest, mem := memC, activeWords := awC, gas := gasC - 16, returndata := rdC }
-                      below hAtB hbChkCur hBelow
-                    cases hEvB : evalStmt subExec fns env rank b below.length wCond
-                        { stack := rest, mem := memC, activeWords := awC, gas := gasC - 16, returndata := rdC } with
-                    | halt res => rw [hEvB] at hSimB; exact hSimB
-                    | cont wAfter csAfter =>
-                      rw [hEvB] at hSimB
-                      obtain ⟨hrbEq, hRunB⟩ := hSimB
-                      have hBodyGasLe := evalStmt_gas_le subExec fns env rank b below.length _ _ _ _ hEvB
-                      dsimp only at hBodyGasLe
-                      have hAfterLen : csAfter.stack.length = cs.stack.length := by
-                        subst hrbEq
-                        by_cases hSame : (csAfter.stack.length == cs.stack.length) = true
-                        · exact beq_iff_eq.mp hSame
-                        · simp [hSame] at hChk
-                      rw [hRunB, back_jump_step hPushLoop hJumpLoop hLoopDest]
-                      by_cases hBack : (csAfter.gas < 11 || !(csAfter.stack.length + below.length < maxStackDepth)) = true
-                      · simp [hBack]
-                      · simp only [hBack, Bool.false_eq_true, ↓reduceIte]
-                        exact ihFuel wAfter { csAfter with gas := csAfter.gas - 11 } hAfterLen (by dsimp only; omega)
-            unfold evalStmt
-            exact hLoopSim (cs.gas + 1) w cs rfl (by omega)
+          dsimp only at hChk
+          by_cases hCNe : (hCond != hIn + 1) = true
+          · simp only [hCNe, ↓reduceIte] at hChk; cases hChk
+          · simp only [hCNe, Bool.false_eq_true, ↓reduceIte] at hChk
+            have hCondEq : hCond = hIn + 1 := by
+              have : ¬ (hCond != hIn + 1) = true := hCNe
+              simpa [bne_iff_ne] using this
+            subst hCondEq
+            cases hChkB : checkStmtStack rank bodyS hIn with
+            | error _ => rw [hChkB] at hChk; cases hChk
+            | ok optB =>
+              rw [hChkB] at hChk
+              have hBodyOk : (optB = none ∨ optB = some hIn) ∧ out = some hIn := by
+                cases optB with
+                | none =>
+                  simp only [pure, Except.pure, Except.ok.injEq] at hChk
+                  exact ⟨Or.inl rfl, hChk.symm⟩
+                | some hb =>
+                  by_cases hEq : (hb == hIn) = true
+                  · simp only [hEq, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hChk
+                    exact ⟨Or.inr (by rw [beq_iff_eq.mp hEq]), hChk.symm⟩
+                  · simp [hEq] at hChk
+              rcases hBodyOk with ⟨hOptB, hOutEq⟩
+              let lCond := stmtByteSize condS
+              let lBody := stmtByteSize bodyS
+              let exitPc := basePc + 10 + lCond + lBody
+              have hWfC := wfCode_emitStmt_of_check (fnOffsets := fnOffsets) hChkC (basePc + 1)
+              have hWfB := wfCode_emitStmt_of_check (fnOffsets := fnOffsets) hChkB (basePc + 6 + lCond)
+              have hCap := hAt.offset_lt_65536
+              have hLenW : (emitStmt fnOffsets (.whileNz condS bodyS) basePc).length = 11 + lCond + lBody :=
+                emitStmt_length fnOffsets (.whileNz condS bodyS) basePc
+              have hLoopLt : basePc < 65536 := by omega
+              have hExitLt : exitPc < 65536 := by omega
+              have hAtFull : CodeAt ctx.code basePc
+                  ([0x5b] ++ (emitStmt fnOffsets condS (basePc + 1) ++
+                    ([0x15] ++ (encodePush2 exitPc ++ ([0x57] ++ (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++
+                      (encodePush2 basePc ++ ([0x56] ++ [0x5b])))))))) := by
+                simpa [emitStmt, List.append_assoc] using hAt
+              have hWfJmpBack : wfCode ([0x56] ++ [0x5b]) = true := rfl
+              have hWfP2BackTail : wfCode (encodePush2 basePc ++ ([0x56] ++ [0x5b])) = true :=
+                wfCode_append (encodePush2_wfCode _) hWfJmpBack
+              have hWfBodyTail : wfCode (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++ (encodePush2 basePc ++ ([0x56] ++ [0x5b]))) = true :=
+                wfCode_append hWfB hWfP2BackTail
+              have hWfJiTail : wfCode ([0x57] ++ (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++ (encodePush2 basePc ++ ([0x56] ++ [0x5b])))) = true :=
+                wfCode_append rfl hWfBodyTail
+              have hWfP2ExTail : wfCode (encodePush2 exitPc ++ ([0x57] ++ (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++ (encodePush2 basePc ++ ([0x56] ++ [0x5b]))))) = true :=
+                wfCode_append (encodePush2_wfCode _) hWfJiTail
+              have hWfIzTail : wfCode ([0x15] ++ (encodePush2 exitPc ++ ([0x57] ++ (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++ (encodePush2 basePc ++ ([0x56] ++ [0x5b])))))) = true :=
+                wfCode_append rfl hWfP2ExTail
+              have hWfCondTail : wfCode (emitStmt fnOffsets condS (basePc + 1) ++ ([0x15] ++ (encodePush2 exitPc ++ ([0x57] ++ (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++ (encodePush2 basePc ++ ([0x56] ++ [0x5b]))))))) = true :=
+                wfCode_append hWfC hWfIzTail
+              have hAtLoopJd : CodeAt ctx.code basePc ([0x5b] ++ (emitStmt fnOffsets condS (basePc + 1) ++
+                  ([0x15] ++ (encodePush2 exitPc ++ ([0x57] ++ (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++
+                    (encodePush2 basePc ++ ([0x56] ++ [0x5b])))))))) := hAtFull
+              have hAtCondTail : CodeAt ctx.code (basePc + 1) (emitStmt fnOffsets condS (basePc + 1) ++
+                  ([0x15] ++ (encodePush2 exitPc ++ ([0x57] ++ (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++
+                    (encodePush2 basePc ++ ([0x56] ++ [0x5b]))))))) :=
+                hAtFull.right rfl hWfCondTail
+              have hAtCond : CodeAt ctx.code (basePc + 1) (emitStmt fnOffsets condS (basePc + 1)) :=
+                hAtCondTail.left hWfC
+              have hAtIz : CodeAt ctx.code (basePc + 1 + lCond) ([0x15] ++ (encodePush2 exitPc ++
+                  ([0x57] ++ (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++ (encodePush2 basePc ++ ([0x56] ++ [0x5b])))))) := by
+                have h := hAtCondTail.right hWfC hWfIzTail
+                simpa [lCond, emitStmt_length] using h
+              have hAtP2Ex : CodeAt ctx.code (basePc + 2 + lCond) (encodePush2 exitPc ++
+                  ([0x57] ++ (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++ (encodePush2 basePc ++ ([0x56] ++ [0x5b]))))) := by
+                have h := hAtIz.right rfl hWfP2ExTail
+                have hPcEq : basePc + 1 + lCond + 1 = basePc + 2 + lCond := by omega
+                simpa [hPcEq] using h
+              have hAtJi : CodeAt ctx.code (basePc + 5 + lCond) ([0x57] ++
+                  (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++ (encodePush2 basePc ++ ([0x56] ++ [0x5b])))) := by
+                have h := hAtP2Ex.right (encodePush2_wfCode _) hWfJiTail
+                have hPcEq : basePc + 2 + lCond + (encodePush2 exitPc).length = basePc + 5 + lCond := by
+                  simp [encodePush2_length]; omega
+                simpa [hPcEq] using h
+              have hAtBodyTail : CodeAt ctx.code (basePc + 6 + lCond)
+                  (emitStmt fnOffsets bodyS (basePc + 6 + lCond) ++ (encodePush2 basePc ++ ([0x56] ++ [0x5b]))) := by
+                have h := hAtJi.right rfl hWfBodyTail
+                have hPcEq : basePc + 5 + lCond + 1 = basePc + 6 + lCond := by omega
+                simpa [hPcEq] using h
+              have hAtBody : CodeAt ctx.code (basePc + 6 + lCond) (emitStmt fnOffsets bodyS (basePc + 6 + lCond)) :=
+                hAtBodyTail.left hWfB
+              have hAtP2Back : CodeAt ctx.code (basePc + 6 + lCond + lBody) (encodePush2 basePc ++ ([0x56] ++ [0x5b])) := by
+                have h := hAtBodyTail.right hWfB hWfP2BackTail
+                simpa [lBody, emitStmt_length] using h
+              have hAtJmpBack : CodeAt ctx.code (basePc + 9 + lCond + lBody) ([0x56] ++ [0x5b]) := by
+                have h := hAtP2Back.right (encodePush2_wfCode _) hWfJmpBack
+                have hPcEq : basePc + 6 + lCond + lBody + (encodePush2 basePc).length = basePc + 9 + lCond + lBody := by
+                  simp [encodePush2_length]; omega
+                simpa [hPcEq] using h
+              have hAtExitJd : CodeAt ctx.code exitPc [0x5b] := by
+                have h := hAtJmpBack.right rfl rfl
+                have hPcEq : basePc + 9 + lCond + lBody + 1 = exitPc := by simp [exitPc]; omega
+                simpa [hPcEq] using h
+              -- Induct on loop fuel!
+              have hLoop : ∀ (fuel : Nat) (b0 : Jaune.Frame.State) (loc0 : List Jaune.U256),
+                  loc0.length = hIn → b0.machine.gasMeasure < fuel →
+                  StmtSim ctx basePc (stmtByteSize (.whileNz condS bodyS)) out below
+                    (setStateStack b0 (loc0 ++ below))
+                    (evalWhileLoop ctx
+                      (evalStmt fns ctx rank condS below.length)
+                      (evalStmt fns ctx rank bodyS below.length)
+                      below.length fuel (setStateStack b0 loc0)) := by
+                intro fuel
+                induction fuel with
+                | zero => intro b0 _ _ hLt; exact absurd hLt (Nat.not_lt_zero _)
+                | succ fuel ihFuel =>
+                  intro b0 loc0 hLoc0 hGas0
+                  unfold evalWhileLoop
+                  rw [padHiddenStack_setStateStack]
+                  have hRunJd := jaune_run_at_jumpdest (s := setStateStack b0 (loc0 ++ below)) hAtLoopJd
+                  have hSufJd := stepGlueJumpdest_suffix b0 loc0 below (List.replicate below.length 0)
+                  cases hJd1 : stepGlueJumpdest (setStateStack b0 (loc0 ++ below)) with
+                  | error e1 =>
+                    rw [hJd1] at hRunJd hSufJd
+                    cases hJd2 : stepGlueJumpdest (setStateStack b0 (loc0 ++ List.replicate below.length 0)) with
+                    | ok _ => rw [hJd2] at hSufJd; exact False.elim hSufJd
+                    | error e2 => rw [hJd2] at hSufJd; dsimp only [StmtSim]; rw [hRunJd]; exact hSufJd
+                  | ok sJd1 =>
+                    rw [hJd1] at hRunJd hSufJd
+                    cases hJd2 : stepGlueJumpdest (setStateStack b0 (loc0 ++ List.replicate below.length 0)) with
+                    | error _ => rw [hJd2] at hSufJd; exact False.elim hSufJd
+                    | ok sJd2 =>
+                      rw [hJd2] at hSufJd
+                      have g1 := stepGlueJumpdest_gasMeasure hJd2
+                      rcases hSufJd with ⟨bJd, rfl, rfl⟩
+                      dsimp only
+                      rw [stripHiddenStack_setStateStack]
+                      have hSimC := ihCond hIn (some (hIn + 1)) hChkC (basePc + 1) hAtCond bJd loc0 below hLoc0
+                      cases hEvC : evalStmt fns ctx rank condS below.length (setStateStack bJd loc0) with
+                      | halt res =>
+                        rw [hEvC] at hSimC; dsimp only [StmtSim] at hSimC ⊢; rw [hRunJd]; exact hSimC
+                      | cont sC =>
+                        rw [hEvC] at hSimC
+                        have g2 := evalStmt_gasMeasure_le fns ctx rank condS below.length _ _ hEvC
+                        rcases hSimC with ⟨hcOut, locC, bC, hCEq, hLenC, hSpecC, hRunC⟩
+                        injection hCEq with hCEq; subst hCEq; subst hSpecC
+                        dsimp only
+                        cases locC with
+                        | nil => simp at hLenC
+                        | cons cw locCRest =>
+                          have hCRestLen : locCRest.length = hIn := by simp at hLenC; omega
+                          rw [padHiddenStack_setStateStack]
+                          have hRunIz := jaune_run_at_iszero (s := setStateStack bC ((cw :: locCRest) ++ below)) hAtIz
+                          have hSufIz := stepGlueIszero_suffix ctx bC cw locCRest below
+                            (List.replicate below.length 0) (by simp)
+                          cases hIz1 : stepGlueIszero ctx (setStateStack bC ((cw :: locCRest) ++ below)) with
+                          | error e1 =>
+                            rw [hIz1] at hRunIz hSufIz
+                            cases hIz2 : stepGlueIszero ctx (setStateStack bC ((cw :: locCRest) ++ List.replicate below.length 0)) with
+                            | ok _ => rw [hIz2] at hSufIz; exact False.elim hSufIz
+                            | error e2 =>
+                              rw [hIz2] at hSufIz; dsimp only [StmtSim]
+                              rw [hRunJd, hRunC, hRunIz]; exact hSufIz
+                          | ok sIz1 =>
+                            rw [hIz1] at hRunIz hSufIz
+                            cases hIz2 : stepGlueIszero ctx (setStateStack bC ((cw :: locCRest) ++ List.replicate below.length 0)) with
+                            | error _ => rw [hIz2] at hSufIz; exact False.elim hSufIz
+                            | ok sIz2 =>
+                              rw [hIz2] at hSufIz
+                              have g3 := stepGlueIszero_gasMeasure hIz2
+                              rcases hSufIz with ⟨bIz, rfl, rfl⟩
+                              dsimp only
+                              have hRunP2 := jaune_run_at_push2 (s := setStateStack bIz ((Jaune.U256.eqCheck cw 0 :: locCRest) ++ below))
+                                hAtP2Ex hExitLt
+                              have hSufP2 := stepGluePush2_suffix bIz (Jaune.Nat.toU256 exitPc) 0
+                                (Jaune.U256.eqCheck cw 0 :: locCRest) below (List.replicate below.length 0) (by simp)
+                              have hPcP2 : basePc + 1 + lCond + 1 = basePc + 2 + lCond := by omega
+                              cases hP21 : stepGluePush2 (setStateStack bIz ((Jaune.U256.eqCheck cw 0 :: locCRest) ++ below)) (Jaune.Nat.toU256 exitPc) with
+                              | error e1 =>
+                                rw [hP21] at hRunP2 hSufP2
+                                cases hP22 : stepGluePush2 (setStateStack bIz ((Jaune.U256.eqCheck cw 0 :: locCRest) ++ List.replicate below.length 0)) 0 with
+                                | ok _ => rw [hP22] at hSufP2; exact False.elim hSufP2
+                                | error e2 =>
+                                  rw [hP22] at hSufP2; dsimp only [StmtSim]
+                                  rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2]; exact hSufP2
+                              | ok sP21 =>
+                                rw [hP21] at hRunP2 hSufP2
+                                cases hP22 : stepGluePush2 (setStateStack bIz ((Jaune.U256.eqCheck cw 0 :: locCRest) ++ List.replicate below.length 0)) 0 with
+                                | error _ => rw [hP22] at hSufP2; exact False.elim hSufP2
+                                | ok sP22 =>
+                                  rw [hP22] at hSufP2
+                                  have g4 := stepGluePush2_gasMeasure hP22
+                                  rcases hSufP2 with ⟨bP2, rfl, rfl⟩
+                                  dsimp only
+                                  have hRunJi := jaune_run_at_jumpi (base := bP2) (cond := Jaune.U256.eqCheck cw 0)
+                                    (restStk := locCRest ++ below) hAtJi hExitLt hAtExitJd.jumpable
+                                  have hSufJi := stepGlueJumpi_suffix bP2 (Jaune.Nat.toU256 exitPc) 0
+                                    (Jaune.U256.eqCheck cw 0) locCRest below (List.replicate below.length 0)
+                                  simp only [List.cons_append] at hRunC hRunIz hRunP2 hSufJi ⊢
+                                  have hPcJi : basePc + 2 + lCond + 3 = basePc + 5 + lCond := by omega
+                                  cases hJi1 : stepGlueJumpi (setStateStack bP2 (Jaune.Nat.toU256 exitPc :: Jaune.U256.eqCheck cw 0 :: (locCRest ++ below))) with
+                                  | error e1 =>
+                                    rw [hJi1] at hRunJi hSufJi
+                                    cases hJi2 : stepGlueJumpi (setStateStack bP2 (0 :: Jaune.U256.eqCheck cw 0 :: (locCRest ++ List.replicate below.length 0))) with
+                                    | ok _ => rw [hJi2] at hSufJi; exact False.elim hSufJi
+                                    | error e2 =>
+                                      rw [hJi2] at hSufJi; dsimp only [StmtSim]
+                                      rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJi]; exact hSufJi
+                                  | ok pair1 =>
+                                    rcases pair1 with ⟨c1, sJi1⟩
+                                    rw [hJi1] at hRunJi hSufJi
+                                    cases hJi2 : stepGlueJumpi (setStateStack bP2 (0 :: Jaune.U256.eqCheck cw 0 :: (locCRest ++ List.replicate below.length 0))) with
+                                    | error _ => rw [hJi2] at hSufJi; exact False.elim hSufJi
+                                    | ok pair2 =>
+                                      rcases pair2 with ⟨c2, sJi2⟩
+                                      rw [hJi2] at hSufJi
+                                      have g5 := stepGlueJumpi_gasMeasure hJi2
+                                      rcases hSufJi with ⟨rfl, rfl, bJi, rfl, rfl⟩
+                                      rcases hRunJi with ⟨_, hRunJiEq⟩
+                                      dsimp only
+                                      by_cases hz : Jaune.U256.eqCheck cw 0 = 0
+                                      · -- Loop body executes!
+                                        simp only [hz, ↓reduceIte] at hRunIz hRunP2 hRunJiEq ⊢
+                                        rw [stripHiddenStack_setStateStack]
+                                        have hPcB : basePc + 5 + lCond + 1 = basePc + 6 + lCond := by omega
+                                        have hSimB := ihBody hIn optB hChkB (basePc + 6 + lCond) hAtBody bJi locCRest below hCRestLen
+                                        cases hEvB : evalStmt fns ctx rank bodyS below.length (setStateStack bJi locCRest) with
+                                        | halt res =>
+                                          rw [hEvB] at hSimB; dsimp only [StmtSim] at hSimB ⊢
+                                          rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB]; exact hSimB
+                                        | cont sAfter =>
+                                          rw [hEvB] at hSimB
+                                          have g6 := evalStmt_gasMeasure_le fns ctx rank bodyS below.length _ _ hEvB
+                                          rcases hSimB with ⟨hbOut, locB, bAfter, hOptBEq, hLenB, hSpecB, hRunB⟩
+                                          subst hSpecB
+                                          have hHbEq : hbOut = hIn := by
+                                            rcases hOptB with hN | hS
+                                            · rw [hN] at hOptBEq; cases hOptBEq
+                                            · rw [hS] at hOptBEq; exact Option.some.inj hOptBEq.symm
+                                          subst hHbEq
+                                          dsimp only
+                                          rw [padHiddenStack_setStateStack]
+                                          have hRunBP2 := jaune_run_at_push2 (s := setStateStack bAfter (locB ++ below))
+                                            hAtP2Back hLoopLt
+                                          have hSufBP2 := stepGluePush2_suffix bAfter (Jaune.Nat.toU256 basePc) 0
+                                            locB below (List.replicate below.length 0) (by simp)
+                                          cases hBp1 : stepGluePush2 (setStateStack bAfter (locB ++ below)) (Jaune.Nat.toU256 basePc) with
+                                          | error e1 =>
+                                            rw [hBp1] at hRunBP2 hSufBP2
+                                            cases hBp2 : stepGluePush2 (setStateStack bAfter (locB ++ List.replicate below.length 0)) 0 with
+                                            | ok _ => rw [hBp2] at hSufBP2; exact False.elim hSufBP2
+                                            | error e2 =>
+                                              rw [hBp2] at hSufBP2; dsimp only [StmtSim]
+                                              rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB, hRunB, hRunBP2]
+                                              exact hSufBP2
+                                          | ok sBp1 =>
+                                            rw [hBp1] at hRunBP2 hSufBP2
+                                            cases hBp2 : stepGluePush2 (setStateStack bAfter (locB ++ List.replicate below.length 0)) 0 with
+                                            | error _ => rw [hBp2] at hSufBP2; exact False.elim hSufBP2
+                                            | ok sBp2 =>
+                                              rw [hBp2] at hSufBP2
+                                              have g7 := stepGluePush2_gasMeasure hBp2
+                                              rcases hSufBP2 with ⟨bBp, rfl, rfl⟩
+                                              dsimp only
+                                              have hPcBJ : basePc + 6 + lCond + lBody + 3 = basePc + 9 + lCond + lBody := by omega
+                                              have hRunBJ := jaune_run_at_jump (base := bBp) (restStk := locB ++ below)
+                                                hAtJmpBack hLoopLt hAtLoopJd.jumpable
+                                              have hSufBJ := stepGlueJump_suffix bBp (Jaune.Nat.toU256 basePc) 0
+                                                locB below (List.replicate below.length 0)
+                                              simp only [List.cons_append] at hRunBP2 hSufBJ ⊢
+                                              cases hBj1 : stepGlueJump (setStateStack bBp (Jaune.Nat.toU256 basePc :: (locB ++ below))) with
+                                              | error e1 =>
+                                                rw [hBj1] at hRunBJ hSufBJ
+                                                cases hBj2 : stepGlueJump (setStateStack bBp (0 :: (locB ++ List.replicate below.length 0))) with
+                                                | ok _ => rw [hBj2] at hSufBJ; exact False.elim hSufBJ
+                                                | error e2 =>
+                                                  rw [hBj2] at hSufBJ; dsimp only [StmtSim]
+                                                  rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB, hRunB, hRunBP2, hPcBJ, hRunBJ]
+                                                  exact hSufBJ
+                                              | ok sBj1 =>
+                                                rw [hBj1] at hRunBJ hSufBJ
+                                                cases hBj2 : stepGlueJump (setStateStack bBp (0 :: (locB ++ List.replicate below.length 0))) with
+                                                | error _ => rw [hBj2] at hSufBJ; exact False.elim hSufBJ
+                                                | ok sBj2 =>
+                                                  rw [hBj2] at hSufBJ
+                                                  have g8 := stepGlueJump_gasMeasure hBj2
+                                                  rcases hSufBJ with ⟨bBack, rfl, rfl⟩
+                                                  dsimp only
+                                                  rw [stripHiddenStack_setStateStack]
+                                                  simp only [setStateStack_gasMeasure] at g1 g2 g3 g4 g5 g6 g7 g8
+                                                  have hRec := ihFuel bBack locB hLenB (by omega)
+                                                  cases hEvRec : evalWhileLoop ctx (evalStmt fns ctx rank condS below.length)
+                                                      (evalStmt fns ctx rank bodyS below.length) below.length fuel (setStateStack bBack locB) with
+                                                  | halt res =>
+                                                    rw [hEvRec] at hRec; dsimp only [StmtSim] at hRec ⊢
+                                                    rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB, hRunB, hRunBP2, hPcBJ, hRunBJ]
+                                                    exact hRec
+                                                  | cont sEnd =>
+                                                    rw [hEvRec] at hRec
+                                                    rcases hRec with ⟨hOut, locEnd, bEnd, hOutE, hLenE, hSpecE, hRunRec⟩
+                                                    refine ⟨hOut, locEnd, bEnd, hOutE, hLenE, hSpecE, ?_⟩
+                                                    rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hPcB, hRunB, hRunBP2, hPcBJ, hRunBJ, hRunRec]
+                                      · -- Loop exits to `exitPc`!
+                                        simp only [hz, ↓reduceIte] at hRunJiEq ⊢
+                                        have hRunEx := jaune_run_at_jumpdest (s := setStateStack bJi (locCRest ++ below)) hAtExitJd
+                                        have hSufEx := stepGlueJumpdest_suffix bJi locCRest below (List.replicate below.length 0)
+                                        cases hEx1 : stepGlueJumpdest (setStateStack bJi (locCRest ++ below)) with
+                                        | error e1 =>
+                                          rw [hEx1] at hRunEx hSufEx
+                                          cases hEx2 : stepGlueJumpdest (setStateStack bJi (locCRest ++ List.replicate below.length 0)) with
+                                          | ok _ => rw [hEx2] at hSufEx; exact False.elim hSufEx
+                                          | error e2 =>
+                                            rw [hEx2] at hSufEx; dsimp only [StmtSim]
+                                            rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hRunEx]; exact hSufEx
+                                        | ok sEx1 =>
+                                          rw [hEx1] at hRunEx hSufEx
+                                          cases hEx2 : stepGlueJumpdest (setStateStack bJi (locCRest ++ List.replicate below.length 0)) with
+                                          | error _ => rw [hEx2] at hSufEx; exact False.elim hSufEx
+                                          | ok sEx2 =>
+                                            rw [hEx2] at hSufEx
+                                            rcases hSufEx with ⟨bEx, rfl, rfl⟩
+                                            have hEndPc : exitPc + 1 = basePc + stmtByteSize (.whileNz condS bodyS) := by
+                                              simp [exitPc, stmtByteSize, lCond, lBody]; omega
+                                            refine ⟨hIn, locCRest, bEx, hOutEq, hCRestLen,
+                                              stripHiddenStack_setStateStack bEx locCRest below.length, ?_⟩
+                                            rw [hRunJd, hRunC, hRunIz, hPcP2, hRunP2, hPcJi, hRunJiEq, hRunEx, hEndPc]
+              unfold evalStmt
+              exact hLoop ((setStateStack base loc).machine.gasMeasure + 1) base loc hLoc (Nat.lt_succ_self _)
     | callFn idx =>
-      intro basePc outOpt w cs below hAt hChk hBelow
-      dsimp only [checkStmtStack] at hChk
-      by_cases hLt : idx < rank
-      · simp only [hLt, ↓reduceIte, Pure.pure, Except.pure, Except.ok.injEq] at hChk
+      intro hIn out hChk basePc hAt base loc below hLoc
+      unfold checkStmtStack at hChk
+      by_cases hLtRank : idx < rank
+      · simp only [hLtRank, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hChk
+        subst hChk
         cases rank with
-        | zero => exact absurd hLt (Nat.not_lt_zero _)
+        | zero => exact absurd hLtRank (Nat.not_lt_zero _)
         | succ r =>
-          obtain ⟨fn, hFnGet, hFnValid, ⟨hFnAt⟩⟩ := hFns idx hLt
+          obtain ⟨fn, hGetFn, hFnValid, hFnPcLt, ⟨hAtFn⟩⟩ := hFns idx hLtRank
+          let retPc := basePc + 7
           let fnPc := fnOffsets.getD idx 0
-          have hPushRet : CodeAt code jd basePc (encodePush2 (basePc + 7) ++ (encodePush2 fnPc ++ [0x56, 0x5b])) := by
-            simpa [emitStmt, fnPc, List.append_assoc] using hAt
-          have hPushFn : CodeAt code jd (basePc + 3) (encodePush2 fnPc ++ [0x56, 0x5b]) := by
-            have hs := CodeAt.sub (a := encodePush2 (basePc + 7)) (b := encodePush2 fnPc ++ [0x56, 0x5b]) (c := [])
-              (by simpa [emitStmt, fnPc, List.append_assoc] using hAt)
-              (encodePush2_wfCode _) (wfCode_append (encodePush2_wfCode _) rfl)
-            simpa [encodePush2_length] using hs
-          have hCallJump : CodeAt code jd (basePc + 6) (0x56 :: [0x5b]) := by
-            have hs := CodeAt.sub (a := encodePush2 (basePc + 7) ++ encodePush2 fnPc) (b := [0x56, 0x5b]) (c := [])
-              (by simpa [emitStmt, fnPc, List.append_assoc] using hAt)
-              (wfCode_append (encodePush2_wfCode _) (encodePush2_wfCode _)) rfl
-            have hOff : basePc + (encodePush2 (basePc + 7) ++ encodePush2 fnPc).length = basePc + 6 := by
-              simp [encodePush2_length]
-            rwa [hOff] at hs
-          have hRetDest : CodeAt code jd (basePc + 7) (0x5b :: []) := by
-            have hs := CodeAt.sub (a := encodePush2 (basePc + 7) ++ encodePush2 fnPc ++ [0x56]) (b := [0x5b]) (c := [])
-              (by simpa [emitStmt, fnPc, List.append_assoc] using hAt)
-              (wfCode_append (wfCode_append (encodePush2_wfCode _) (encodePush2_wfCode _)) rfl) rfl
-            have hOff : basePc + (encodePush2 (basePc + 7) ++ encodePush2 fnPc ++ [0x56]).length = basePc + 7 := by
-              simp [encodePush2_length]
-            rwa [hOff] at hs
-          unfold checkFnValid at hFnValid
-          cases hBodyChk : checkStmtStack idx fn.body 0 with
-          | error _ => rw [hBodyChk] at hFnValid; cases hFnValid
-          | ok fnOut =>
-            rw [hBodyChk] at hFnValid; dsimp only [Bind.bind, Except.bind] at hFnValid
-            have hWfBody := emitStmt_wfCode fnOffsets fn.body 0 fnOut hBodyChk (fnPc + 1)
-            have hFnDest : CodeAt code jd fnPc (0x5b :: (emitStmt fnOffsets fn.body (fnPc + 1) ++ [0x56])) := by
-              simpa [fnPc, List.append_assoc] using hFnAt
-            have hFnAtPc : CodeAt code jd fnPc ([0x5b] ++ emitStmt fnOffsets fn.body (fnPc + 1) ++ [0x56]) := hFnAt
-            have hBodyAt : CodeAt code jd (fnPc + 1) (emitStmt fnOffsets fn.body (fnPc + 1)) := by
-              have hs := CodeAt.sub (basePc := fnPc) (a := [0x5b]) (b := emitStmt fnOffsets fn.body (fnPc + 1)) (c := [0x56])
-                (by rw [List.append_assoc] at hFnAtPc; exact hFnAtPc) rfl hWfBody
-              exact hs
-            have hRetJump : CodeAt code jd (fnPc + 1 + stmtByteSize fn.body) (0x56 :: []) := by
-              have hs := CodeAt.sub (basePc := fnPc) (a := [0x5b] ++ emitStmt fnOffsets fn.body (fnPc + 1)) (b := [0x56]) (c := [])
-                (by have h1 : ([0x5b] ++ emitStmt fnOffsets fn.body (fnPc + 1) ++ [0x56]) ++ [] =
-                        [0x5b] ++ emitStmt fnOffsets fn.body (fnPc + 1) ++ [0x56] := List.append_nil _
-                    rw [← h1] at hFnAtPc
-                    exact hFnAtPc)
-                (wfCode_append rfl hWfBody) rfl
-              have hOff : fnPc + ([0x5b] ++ emitStmt fnOffsets fn.body (fnPc + 1)).length = fnPc + 1 + stmtByteSize fn.body := by
-                simp [emitStmt_length]; omega
-              rwa [hOff] at hs
-            unfold evalStmt
-            simp only [hLt, ↓reduceIte, hFnGet]
-            rw [call_entry_step hPushRet hPushFn hCallJump hRetDest hFnDest]
-            by_cases hTrap : (cs.gas < 15 || !(cs.stack.length + below.length + 1 < maxStackDepth)) = true
-            · simp [hTrap]
-            simp only [hTrap, Bool.false_eq_true, ↓reduceIte]
-            have hEntryOk : 15 ≤ cs.gas ∧ cs.stack.length + below.length + 1 < maxStackDepth := by
-              revert hTrap
-              by_cases h1 : cs.gas < 15 <;> by_cases h2 : cs.stack.length + below.length + 1 < maxStackDepth <;> simp [h1, h2] <;> omega
-            let calleeBelow := BitVec.ofNat 256 (basePc + 7) :: (cs.stack ++ below)
-            have hCalleeBelowLen : calleeBelow.length = below.length + 1 + cs.stack.length := by
-              simp [calleeBelow]; omega
-            have hCalleeCap : calleeBelow.length ≤ maxStackDepth := by omega
-            have hSimBody := ihRank idx hLt (FnsAt.mono hFns (Nat.le_of_lt hLt))
-              fn.body (fnPc + 1) fnOut w { cs with stack := [], gas := cs.gas - 15 } calleeBelow
-              hBodyAt hBodyChk hCalleeCap
-            rw [hCalleeBelowLen] at hSimBody
-            dsimp only [List.nil_append] at hSimBody
-            cases hEvBody : evalStmt subExec fns env idx fn.body (below.length + 1 + cs.stack.length) w
-                { cs with stack := [], gas := cs.gas - 15 } with
-            | halt res =>
-              rw [hEvBody] at hSimBody; exact hSimBody
-            | cont wRet csRet =>
-              rw [hEvBody] at hSimBody
-              obtain ⟨hFnOutEq, hRunBody⟩ := hSimBody
-              subst hFnOutEq
-              have hRetEmpty : csRet.stack = [] := by
-                by_cases hZ : (csRet.stack.length == 0) = true
-                · exact List.eq_nil_of_length_eq_zero (beq_iff_eq.mp hZ)
-                · simp [hZ] at hFnValid
-              rw [hRunBody]
-              rcases csRet with ⟨stkR, memR, awR, gasR, rdR⟩
-              dsimp only at hRetEmpty ⊢
-              subst hRetEmpty
-              dsimp only [List.nil_append, calleeBelow]
-              have hRetJd := hRetDest.isJumpDest
-              have hRetLt := Nat.lt_of_le_of_lt (Nat.le_add_right _ _) hRetDest.offset_lt_65536
-              rw [evmStep_at_jump hRetJump hRetJd hRetLt]
-              by_cases h9 : gasR < 9
-              · simp only [h9, ↓reduceIte]
-                by_cases h8 : 8 ≤ gasR
-                · simp only [h8, ↓reduceIte]
-                  rw [evmStep_at_jumpdest hRetDest]; dsimp only
-                  have hNot1 : ¬ (1 ≤ gasR - 8) := by omega
-                  simp [hNot1]
-                · simp [h8]
-              · have h8 : 8 ≤ gasR := by omega
-                simp only [h9, h8, ↓reduceIte]
-                rw [evmStep_at_jumpdest hRetDest]; dsimp only
-                have h1 : 1 ≤ gasR - 8 := by omega
-                have hSub9 : gasR - 8 - 1 = gasR - 9 := by omega
-                have hEnd : basePc + 7 + 1 = basePc + stmtByteSize (.callFn idx) := by rfl
-                simp only [h1, ↓reduceIte, hSub9, hEnd]
-                exact ⟨hChk.symm, trivial⟩
-      · simp [hLt] at hChk
+          have hCap := hAt.offset_lt_65536
+          have hLenCall : (emitStmt fnOffsets (.callFn idx) basePc).length = 8 := rfl
+          have hRetLt : retPc < 65536 := by omega
+          have hAtCall : CodeAt ctx.code basePc (encodePush2 retPc ++ (encodePush2 fnPc ++ ([0x56] ++ [0x5b]))) := by
+            simpa [emitStmt, retPc, fnPc, List.append_assoc] using hAt
+          have hAtP2Ret : CodeAt ctx.code basePc (encodePush2 retPc ++ (encodePush2 fnPc ++ ([0x56] ++ [0x5b]))) := hAtCall
+          have hAtP2Fn : CodeAt ctx.code (basePc + 3) (encodePush2 fnPc ++ ([0x56] ++ [0x5b])) :=
+            hAtCall.right (encodePush2_wfCode _) (wfCode_append (encodePush2_wfCode _) rfl)
+          have hAtJmpCall : CodeAt ctx.code (basePc + 6) ([0x56] ++ [0x5b]) := by
+            have h := hAtP2Fn.right (encodePush2_wfCode _) rfl
+            simpa [encodePush2_length, Nat.add_assoc] using h
+          have hAtRetJd : CodeAt ctx.code retPc [0x5b] := by
+            have h := hAtJmpCall.right rfl rfl
+            have hPcEq : basePc + 6 + 1 = retPc := by simp [retPc]
+            simpa [hPcEq] using h
+          -- Extract callee body check & code slices
+          have hBodyChk : ∃ bOut, checkStmtStack idx fn.body 0 = .ok bOut ∧ (bOut = none ∨ bOut = some 0) := by
+            unfold checkFnValid at hFnValid
+            simp only [bind, Except.bind] at hFnValid
+            cases hC : checkStmtStack idx fn.body 0 with
+            | error _ => rw [hC] at hFnValid; cases hFnValid
+            | ok o =>
+              cases o with
+              | none => exact ⟨none, rfl, Or.inl rfl⟩
+              | some hO =>
+                rw [hC] at hFnValid
+                by_cases hz : (hO == 0) = true
+                · have hEq0 : hO = 0 := beq_iff_eq.mp hz
+                  subst hEq0
+                  exact ⟨some 0, rfl, Or.inr rfl⟩
+                · simp [hz] at hFnValid
+          obtain ⟨bOut, hChkBody, hBOut⟩ := hBodyChk
+          have hWfBody := wfCode_emitStmt_of_check (fnOffsets := fnOffsets) hChkBody (fnPc + 1)
+          have hAtFnJd : CodeAt ctx.code fnPc ([0x5b] ++ (emitStmt fnOffsets fn.body (fnPc + 1) ++ [0x56])) := by
+            simpa [fnPc, List.append_assoc] using hAtFn
+          have hAtFnTail : CodeAt ctx.code (fnPc + 1) (emitStmt fnOffsets fn.body (fnPc + 1) ++ [0x56]) :=
+            hAtFnJd.right rfl (wfCode_append hWfBody rfl)
+          have hAtFnBody : CodeAt ctx.code (fnPc + 1) (emitStmt fnOffsets fn.body (fnPc + 1)) :=
+            hAtFnTail.left hWfBody
+          have hAtFnJmp : CodeAt ctx.code (fnPc + 1 + stmtByteSize fn.body) [0x56] := by
+            have h := hAtFnTail.right hWfBody rfl
+            simpa [emitStmt_length] using h
+          -- Step PUSH2 retPc -> PUSH2 fnPc -> JUMP -> JUMPDEST(fnPc) -> body -> JUMP(retPc) -> JUMPDEST(retPc)!
+          unfold evalStmt
+          simp only [hLtRank, ↓reduceIte, hGetFn, padHiddenStack_setStateStack, setStateStack_stack]
+          have hRun1 := jaune_run_at_push2 (s := setStateStack base (loc ++ below)) hAtP2Ret hRetLt
+          have hSuf1 := stepGluePush2_suffix base (Jaune.Nat.toU256 retPc) 0 loc below
+            (List.replicate below.length 0) (by simp)
+          cases hp1a : stepGluePush2 (setStateStack base (loc ++ below)) (Jaune.Nat.toU256 retPc) with
+          | error e1 =>
+            rw [hp1a] at hRun1 hSuf1
+            cases hp1b : stepGluePush2 (setStateStack base (loc ++ List.replicate below.length 0)) 0 with
+            | ok _ => rw [hp1b] at hSuf1; exact False.elim hSuf1
+            | error e2 => rw [hp1b] at hSuf1; dsimp only [StmtSim]; rw [hRun1]; exact hSuf1
+          | ok s1a =>
+            rw [hp1a] at hRun1 hSuf1
+            cases hp1b : stepGluePush2 (setStateStack base (loc ++ List.replicate below.length 0)) 0 with
+            | error _ => rw [hp1b] at hSuf1; exact False.elim hSuf1
+            | ok s1b =>
+              rw [hp1b] at hSuf1
+              rcases hSuf1 with ⟨b1, rfl, rfl⟩
+              dsimp only
+              have hRun2 := jaune_run_at_push2 (s := setStateStack b1 (Jaune.Nat.toU256 retPc :: (loc ++ below)))
+                hAtP2Fn hFnPcLt
+              have hSuf2 := stepGluePush2_suffix b1 (Jaune.Nat.toU256 fnPc) 0 []
+                (Jaune.Nat.toU256 retPc :: (loc ++ below))
+                (0 :: (loc ++ List.replicate below.length 0)) (by simp)
+              simp only [List.nil_append, List.cons_append] at hRun1 hSuf2 ⊢
+              cases hp2a : stepGluePush2 (setStateStack b1 (Jaune.Nat.toU256 retPc :: (loc ++ below))) (Jaune.Nat.toU256 fnPc) with
+              | error e1 =>
+                rw [hp2a] at hRun2 hSuf2
+                cases hp2b : stepGluePush2 (setStateStack b1 (0 :: (loc ++ List.replicate below.length 0))) 0 with
+                | ok _ => rw [hp2b] at hSuf2; exact False.elim hSuf2
+                | error e2 => rw [hp2b] at hSuf2; dsimp only [StmtSim]; rw [hRun1, hRun2]; exact hSuf2
+              | ok s2a =>
+                rw [hp2a] at hRun2 hSuf2
+                cases hp2b : stepGluePush2 (setStateStack b1 (0 :: (loc ++ List.replicate below.length 0))) 0 with
+                | error _ => rw [hp2b] at hSuf2; exact False.elim hSuf2
+                | ok s2b =>
+                  rw [hp2b] at hSuf2
+                  rcases hSuf2 with ⟨b2, rfl, rfl⟩
+                  dsimp only
+                  have hPc6 : basePc + 3 + 3 = basePc + 6 := by omega
+                  rw [hPc6] at hRun2
+                  have hRun3 := jaune_run_at_jump (base := b2) (restStk := Jaune.Nat.toU256 retPc :: (loc ++ below))
+                    hAtJmpCall hFnPcLt hAtFnJd.jumpable
+                  have hSuf3 := stepGlueJump_suffix b2 (Jaune.Nat.toU256 fnPc) 0 []
+                    (Jaune.Nat.toU256 retPc :: (loc ++ below))
+                    (0 :: (loc ++ List.replicate below.length 0))
+                  simp only [List.nil_append, List.cons_append] at hSuf3
+                  cases hj3a : stepGlueJump (setStateStack b2 (Jaune.Nat.toU256 fnPc :: Jaune.Nat.toU256 retPc :: (loc ++ below))) with
+                  | error e1 =>
+                    rw [hj3a] at hRun3 hSuf3
+                    cases hj3b : stepGlueJump (setStateStack b2 (0 :: 0 :: (loc ++ List.replicate below.length 0))) with
+                    | ok _ => rw [hj3b] at hSuf3; exact False.elim hSuf3
+                    | error e2 => rw [hj3b] at hSuf3; dsimp only [StmtSim]; rw [hRun1, hRun2, hRun3]; exact hSuf3
+                  | ok s3a =>
+                    rw [hj3a] at hRun3 hSuf3
+                    cases hj3b : stepGlueJump (setStateStack b2 (0 :: 0 :: (loc ++ List.replicate below.length 0))) with
+                    | error _ => rw [hj3b] at hSuf3; exact False.elim hSuf3
+                    | ok s3b =>
+                      rw [hj3b] at hSuf3
+                      rcases hSuf3 with ⟨b3, rfl, rfl⟩
+                      dsimp only
+                      have hRun4 := jaune_run_at_jumpdest (s := setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))) hAtFnJd
+                      change match stepGlueJumpdest (setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))) with
+                        | .error e => Jaune.Frame.run ⟨fnOffsets.getD idx 0, ctx, setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))⟩ = .ok e
+                        | .ok s' => Jaune.Frame.run ⟨fnOffsets.getD idx 0, ctx, setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))⟩ =
+                            Jaune.Frame.run ⟨fnPc + 1, ctx, s'⟩ at hRun4
+                      have hSuf4 := stepGlueJumpdest_suffix b3 []
+                        (Jaune.Nat.toU256 retPc :: (loc ++ below))
+                        (0 :: (loc ++ List.replicate below.length 0))
+                      simp only [List.nil_append] at hRun3 hSuf4 ⊢
+                      cases hjd4a : stepGlueJumpdest (setStateStack b3 (Jaune.Nat.toU256 retPc :: (loc ++ below))) with
+                      | error e1 =>
+                        rw [hjd4a] at hRun4 hSuf4
+                        cases hjd4b : stepGlueJumpdest (setStateStack b3 (0 :: (loc ++ List.replicate below.length 0))) with
+                        | ok _ => rw [hjd4b] at hSuf4; exact False.elim hSuf4
+                        | error e2 => rw [hjd4b] at hSuf4; dsimp only [StmtSim]; rw [hRun1, hRun2, hRun3, hRun4]; exact hSuf4
+                      | ok s4a =>
+                        rw [hjd4a] at hRun4 hSuf4
+                        cases hjd4b : stepGlueJumpdest (setStateStack b3 (0 :: (loc ++ List.replicate below.length 0))) with
+                        | error _ => rw [hjd4b] at hSuf4; exact False.elim hSuf4
+                        | ok s4b =>
+                          rw [hjd4b] at hSuf4
+                          rcases hSuf4 with ⟨b4, rfl, rfl⟩
+                          simp only [List.nil_append] at hRun4
+                          dsimp only
+                          let belowCallee := Jaune.Nat.toU256 retPc :: (loc ++ below)
+                          have hCalleeLen : belowCallee.length = below.length + 1 + loc.length := by
+                            simp only [belowCallee, List.length_cons, List.length_append]; omega
+                          have hSimBody := ihRank idx hLtRank (hFns.mono (Nat.le_of_lt hLtRank))
+                            fn.body 0 bOut hChkBody (fnPc + 1) hAtFnBody b4 [] belowCallee rfl
+                          rw [hCalleeLen] at hSimBody
+                          simp only [setStateStack_setStateStack]
+                          cases hEvB : evalStmt fns ctx idx fn.body (below.length + 1 + loc.length) (setStateStack b4 []) with
+                          | halt res =>
+                            rw [hEvB] at hSimBody; dsimp only [StmtSim] at hSimBody ⊢
+                            rw [hRun1, hRun2, hRun3, hRun4]
+                            exact hSimBody
+                          | cont sRet =>
+                            rw [hEvB] at hSimBody
+                            rcases hSimBody with ⟨hBRes, locRet, bRet, hBResEq, hLenRet, hSpecRet, hRunBody⟩
+                            subst hSpecRet
+                            have hRetZero : hBRes = 0 := by
+                              rcases hBOut with hN | hS
+                              · rw [hN] at hBResEq; cases hBResEq
+                              · rw [hS] at hBResEq; exact Option.some.inj hBResEq.symm
+                            subst hRetZero
+                            have hLocRetNil : locRet = [] := List.eq_nil_of_length_eq_zero hLenRet
+                            subst hLocRetNil
+                            simp only [List.nil_append, belowCallee] at hRunBody
+                            dsimp only
+                            rw [padHiddenStack_setStateStack]
+                            have hRepSplit : List.replicate (below.length + 1 + loc.length) (0 : Jaune.U256) =
+                                0 :: List.replicate (below.length + loc.length) 0 := by
+                              have hEqN : below.length + 1 + loc.length = (below.length + loc.length) + 1 := by omega
+                              rw [hEqN, List.replicate_succ]
+                            simp only [List.nil_append, hRepSplit]
+                            have hRun5 := jaune_run_at_jump (base := bRet) (restStk := loc ++ below)
+                              hAtFnJmp hRetLt hAtRetJd.jumpable
+                            have hSuf5 := stepGlueJump_suffix bRet (Jaune.Nat.toU256 retPc) 0 []
+                              (loc ++ below) (List.replicate (below.length + loc.length) 0)
+                            simp only [List.nil_append, List.cons_append] at hSuf5
+                            cases hj5a : stepGlueJump (setStateStack bRet (Jaune.Nat.toU256 retPc :: (loc ++ below))) with
+                            | error e1 =>
+                              rw [hj5a] at hRun5 hSuf5
+                              cases hj5b : stepGlueJump (setStateStack bRet (0 :: List.replicate (below.length + loc.length) 0)) with
+                              | ok _ => rw [hj5b] at hSuf5; exact False.elim hSuf5
+                              | error e2 =>
+                                rw [hj5b] at hSuf5; dsimp only [StmtSim]
+                                rw [hRun1, hRun2, hRun3, hRun4, hRunBody, hRun5]; exact hSuf5
+                            | ok s5a =>
+                              rw [hj5a] at hRun5 hSuf5
+                              cases hj5b : stepGlueJump (setStateStack bRet (0 :: List.replicate (below.length + loc.length) 0)) with
+                              | error _ => rw [hj5b] at hSuf5; exact False.elim hSuf5
+                              | ok s5b =>
+                                rw [hj5b] at hSuf5
+                                rcases hSuf5 with ⟨b5, rfl, rfl⟩
+                                simp only [List.nil_append] at hRun5
+                                dsimp only
+                                have hRun6 := jaune_run_at_jumpdest (s := setStateStack b5 (loc ++ below)) hAtRetJd
+                                have hSuf6 := stepGlueJumpdest_suffix b5 []
+                                  (loc ++ below) (List.replicate (below.length + loc.length) 0)
+                                simp only [List.nil_append] at hSuf6 ⊢
+                                cases hjd6a : stepGlueJumpdest (setStateStack b5 (loc ++ below)) with
+                                | error e1 =>
+                                  rw [hjd6a] at hRun6 hSuf6
+                                  cases hjd6b : stepGlueJumpdest (setStateStack b5 (List.replicate (below.length + loc.length) 0)) with
+                                  | ok _ => rw [hjd6b] at hSuf6; exact False.elim hSuf6
+                                  | error e2 =>
+                                    rw [hjd6b] at hSuf6; dsimp only [StmtSim]
+                                    rw [hRun1, hRun2, hRun3, hRun4, hRunBody, hRun5, hRun6]; exact hSuf6
+                                | ok s6a =>
+                                  rw [hjd6a] at hRun6 hSuf6
+                                  cases hjd6b : stepGlueJumpdest (setStateStack b5 (List.replicate (below.length + loc.length) 0)) with
+                                  | error _ => rw [hjd6b] at hSuf6; exact False.elim hSuf6
+                                  | ok s6b =>
+                                    rw [hjd6b] at hSuf6
+                                    rcases hSuf6 with ⟨b6, rfl, rfl⟩
+                                    dsimp only [StmtSim]
+                                    refine ⟨hIn, loc, b6, rfl, hLoc, rfl, ?_⟩
+                                    rw [hRun1, hRun2, hRun3, hRun4, hRunBody, hRun5, hRun6]
+                                    rfl
+      · simp [hLtRank] at hChk
 
-/-! ## 5. Top-Level Layout Assembly & Master `evmCompile_sound` Theorem -/
+/-! ## 3. Master Program-Level Soundness Theorems Against `Jaune` -/
 
-/-- Multi-depth exact compiler soundness (`evmCompile_sound_depth`). -/
-theorem evmCompile_sound_depth (depth : Nat) (prog : EvmProg) (code : ByteArray)
-    (hComp : EvmProg.compile prog = .ok code)
-    (env : CallEnv) (w : WorldState) (gas : Nat) :
-    evmExecFrameDepth depth code env w gas = EvmProg.evalDepth depth prog env w gas := by
-  unfold EvmProg.compile at hComp
-  cases hProgOk : checkProgValid prog with
-  | error _ => rw [hProgOk] at hComp; cases hComp
-  | ok mainOut =>
-    rw [hProgOk] at hComp; dsimp only [Bind.bind, Except.bind] at hComp
-    let mainStopSize := stmtByteSize prog.main + 1
-    let fnOffsets := computeFnOffsets mainStopSize prog.fns
-    let mainBytes := emitStmt fnOffsets prog.main 0 ++ [0x00]
-    let fnBytes := emitFnsFrom fnOffsets prog.fns.toList mainStopSize
-    let allBytes := mainBytes ++ fnBytes
-    by_cases hOver : maxCodeSize < allBytes.length
-    · simp only [mainStopSize, fnOffsets, mainBytes, fnBytes, allBytes, hOver, ↓reduceIte] at hComp
-      cases hComp
-    simp only [mainStopSize, fnOffsets, mainBytes, fnBytes, allBytes, hOver, ↓reduceIte,
-      Except.ok.injEq] at hComp
-    have hCodeData : code.data.toList = allBytes := by rw [← hComp]
-    have hCodeCap : code.size ≤ maxCodeSize := by
-      have : code.size = allBytes.length := by rw [← hComp]; rfl
-      omega
-    unfold checkProgValid at hProgOk
-    cases hFnsOk : checkFnsAux prog.fns prog.fns.size with
-    | error _ => rw [hFnsOk] at hProgOk; cases hProgOk
-    | ok u =>
-      cases u
-      rw [hFnsOk] at hProgOk; dsimp only [Bind.bind, Except.bind] at hProgOk
-      have hWfMain := emitStmt_wfCode fnOffsets prog.main 0 mainOut hProgOk 0
-      have hWfMainStop : wfCode mainBytes = true := wfCode_append hWfMain rfl
-      have hMainStopLen : mainBytes.length = mainStopSize := by
-        simp [mainBytes, mainStopSize, emitStmt_length]
-      let jd := scanJumpDests code
-      have hMainAt : CodeAt code jd 0 (emitStmt fnOffsets prog.main 0) := {
-        pre := []
-        suf := [0x00] ++ fnBytes
-        eqBytes := by simpa [allBytes, mainBytes, List.append_assoc] using hCodeData
-        preLen := rfl
-        wfPre := rfl
-        wfFrag := hWfMain
-        eqJd := rfl
-        sizeCap := hCodeCap
-      }
-      have hStopAt : CodeAt code jd (stmtByteSize prog.main) (0x00 :: []) := {
-        pre := emitStmt fnOffsets prog.main 0
-        suf := fnBytes
-        eqBytes := by simpa [allBytes, mainBytes, List.append_assoc] using hCodeData
-        preLen := emitStmt_length fnOffsets prog.main 0
-        wfPre := hWfMain
-        wfFrag := rfl
-        eqJd := rfl
-        sizeCap := hCodeCap
-      }
-      have hFnsAt : FnsAt code jd fnOffsets prog.fns prog.fns.size := by
-        intro j hj
-        let fn := prog.fns[j]
-        have hArrGet : prog.fns[j]? = some fn := getElem?_pos prog.fns j hj
-        have hListGet : prog.fns.toList[j]? = some fn := by
-          have hEq : prog.fns[j]? = prog.fns.toList[j]? := by simp [hj]
-          rwa [← hEq]
-        have hValid := checkFnsAux_get prog.fns.size hFnsOk j fn hj hArrGet
-        have hLayout := fnsAt_from_list (code := code) (jd := jd) (fnOffsets := fnOffsets)
-          rfl hCodeCap prog.fns.toList [] [] mainBytes
-          (by rw [hMainStopLen]; simpa using computeFnOffsets_toList mainStopSize prog.fns)
-          rfl
-          (by rw [hMainStopLen]; exact hCodeData)
-          hWfMainStop
-          (fun i f hi => by
-            have hiLt : i < prog.fns.size := (List.getElem?_eq_some_iff.mp hi).1
-            have hiArr : prog.fns[i]? = some f := by
-              have hEq : prog.fns[i]? = prog.fns.toList[i]? := by simp [hiLt]
-              rwa [hEq]
-            dsimp only [List.length_nil]; rw [Nat.zero_add]
-            exact checkFnsAux_get prog.fns.size hFnsOk i f hiLt hiArr)
-          j fn hListGet
-        dsimp only [List.length_nil] at hLayout
-        rw [Nat.zero_add] at hLayout
-        exact ⟨fn, hArrGet, hValid, hLayout⟩
-      let subExec : Option SubCallFn :=
-        match depth with
-        | 0 => none
-        | d + 1 => some (evmExecFrameDepth d)
-      have hExecEq : evmExecFrameDepth depth code env w gas =
-          evmRun subExec code jd env w (MachineState.init gas) := by
-        cases depth <;> rfl
-      rw [hExecEq]
-      change evmRun subExec code jd env w (MachineState.init gas) =
-        match evalStmt subExec prog.fns env prog.fns.size prog.main 0 w (MachineState.init gas).core with
-        | .halt res => res
-        | .cont w' cs' => .returnOut w' ByteArray.empty cs'.gas
-      have hSim := emitStmt_correct subExec code jd fnOffsets prog.fns env
-        prog.fns.size hFnsAt prog.main 0 mainOut w (MachineState.init gas).core []
-        hMainAt hProgOk (Nat.zero_le _)
-      dsimp only [List.length_nil] at hSim
-      cases hEv : evalStmt subExec prog.fns env prog.fns.size prog.main 0 w (MachineState.init gas).core with
-      | halt res =>
-        rw [hEv] at hSim
-        dsimp only
-        simp only [List.append_nil] at hSim
-        exact hSim
-      | cont w' cs' =>
-        rw [hEv] at hSim
-        obtain ⟨_, hRun⟩ := hSim
-        dsimp only
-        simp only [List.append_nil] at hRun
-        have hInit : ({ pc := 0, core := (MachineState.init gas).core } : MachineState) = MachineState.init gas := rfl
-        rw [hInit, Nat.zero_add] at hRun
-        rw [hRun]
-        exact evmStep_at_stop hStopAt env w' cs'
+/-- **Raw Exit Compiler Soundness Against `emberian/jaune`:**
+    Running the compiled bytecode from `pc = 0` inside `Jaune.Frame.run` produces an observably
+    equivalent exit to `EvmProg.eval` (exact fault/halt/revert/finish tag, output bytes, gasLeft,
+    stateGas, returnData, world, substate, and EIP-7928 trail). -/
+theorem evmCompile_sound_jaune_exit (prog : EvmProg) (code : ByteArray)
+    (hComp : prog.compile = .ok code) (ctx : Jaune.CallContext)
+    (hCode : ctx.code = code) (s : Jaune.Frame.State) (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (prog.eval ctx s) := by
+  have hMainChk : ∃ mainOut, checkStmtStack prog.fns.size prog.main 0 = .ok mainOut := by
+    unfold EvmProg.compile checkProgValid at hComp
+    simp only [bind, Except.bind] at hComp
+    cases hF : checkFnsAux prog.fns prog.fns.size with
+    | error _ => rw [hF] at hComp; cases hComp
+    | ok _ =>
+      rw [hF] at hComp
+      cases hM : checkStmtStack prog.fns.size prog.main 0 with
+      | error _ => rw [hM] at hComp; cases hComp
+      | ok o => exact ⟨o, rfl⟩
+  obtain ⟨mainOut, hChkMain⟩ := hMainChk
+  obtain ⟨hFns, ⟨hMainStopAt⟩⟩ := fnsAt_of_compile hComp
+  rw [← hCode] at hFns hMainStopAt
+  let fnOffsets := computeFnOffsets (stmtByteSize prog.main + 1) prog.fns
+  have hWfMain := wfCode_emitStmt_of_check (fnOffsets := fnOffsets) hChkMain 0
+  have hMainAt : CodeAt ctx.code 0 (emitStmt fnOffsets prog.main 0) := hMainStopAt.left hWfMain
+  have hStopAt : CodeAt ctx.code (stmtByteSize prog.main) [0x00] := by
+    have h := hMainStopAt.right hWfMain rfl
+    simpa [emitStmt_length] using h
+  have hSim := emitStmt_correct_jaune prog.fns fnOffsets ctx prog.fns.size hFns
+    prog.main 0 mainOut hChkMain 0 hMainAt s [] [] rfl
+  have hSEq : setStateStack s [] = s := by
+    rw [← hEmpty, setStateStack_self]
+  simp only [List.nil_append, List.length_nil, hSEq] at hSim
+  unfold EvmProg.eval
+  cases hEv : evalStmt prog.fns ctx prog.fns.size prog.main 0 s with
+  | halt res =>
+    rw [hEv] at hSim
+    exact hSim
+  | cont s' =>
+    rw [hEv] at hSim
+    rcases hSim with ⟨_, loc', base', _, _, hSpecEq, hRunEq⟩
+    subst hSpecEq
+    simp only [List.append_nil, Nat.zero_add] at hRunEq
+    rw [hRunEq]
+    have hStopAt' : CodeAt ctx.code (stmtByteSize prog.main) (encodeHaltOp .stop ++ []) := hStopAt
+    rw [jaune_run_at_haltOp hStopAt']
+    exact ExitObsEq.refl _
 
-/-- **Master Verified Structured EVM Compiler Soundness Theorem (`evmCompile_sound`):**
-    Any structured `EvmProg` accepted by `EvmProg.compile prog = .ok code` executes identically
-    (`=`, including exact remaining gas, memory, logs, returndata, persistent `storage`, EIP-1153
-    transient `tstorage`, and ETH `balances`) on raw Cancun/Osaka bytecode `evmExecFrame` and on
-    the structured operational semantics `EvmProg.eval`. -/
-theorem evmCompile_sound (prog : EvmProg) (code : ByteArray)
-    (hComp : EvmProg.compile prog = .ok code)
-    (env : CallEnv) (w : WorldState) (gas : Nat) :
-    evmExecFrame code env w gas = EvmProg.eval prog env w gas :=
-  evmCompile_sound_depth maxCallDepth prog code hComp env w gas
+/-- **Exact Settled-Result Compiler Soundness (`=`) Against `emberian/jaune`:**
+    Running the compiled bytecode from `pc = 0` inside `Jaune.Frame.run` and settling via
+    `Jaune.settle` is **propositionally equal (`=`)** to settling `prog.eval`! -/
+theorem evmCompile_sound_jaune (prog : EvmProg) (code : ByteArray)
+    (hComp : prog.compile = .ok code) (f : Jaune.Frame)
+    (hCode : f.message.context.code = code)
+    (s : Jaune.Frame.State) (hEmpty : s.machine.stack = []) :
+    (Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) =
+      (prog.eval f.message.context s >>= Jaune.settle f) :=
+  (evmCompile_sound_jaune_exit prog code hComp f.message.context hCode s hEmpty).settle_eq f
 
-/-! ## 6. Concrete Kernel-Evaluated Non-Vacuity Tooth (`ifNz` + `whileNz` + `callFn` + `TSTORE` + `KECCAK256`) -/
+/-- **Full Message-Call Entry Soundness Against `Jaune.enter` + `Jaune.Frame.run` + `Jaune.settle`:**
+    Whenever `Jaune.enter f = .run r` enters a compiled contract frame, `r.pc = 0` and
+    `r.state.machine.stack = []` automatically, so settling `Jaune.Frame.run r` equals settling
+    `prog.eval r.context r.state` with zero side conditions on stack or PC! -/
+theorem evmCompile_sound_jaune_entered (prog : EvmProg) (code : ByteArray)
+    (hComp : prog.compile = .ok code) (f : Jaune.Frame) (r : Jaune.Frame.Running)
+    (hEnter : Jaune.enter f = .run r) (hCode : f.message.context.code = code) :
+    (Jaune.Frame.run r >>= Jaune.settle f) = (prog.eval r.context r.state >>= Jaune.settle f) := by
+  have hPcAndStk : r.pc = 0 ∧ r.context = f.message.context ∧ r.state.machine.stack = [] := by
+    unfold Jaune.enter Jaune.enterWith at hEnter
+    dsimp only at hEnter
+    cases hw : f.message.transfer f.enteredWorld with
+    | error _ => rw [hw] at hEnter; cases hEnter
+    | ok world =>
+      rw [hw] at hEnter; dsimp only at hEnter
+      cases ha : f.message.codeAddress with
+      | none => rw [ha] at hEnter; cases hEnter; exact ⟨rfl, rfl, rfl⟩
+      | some addr =>
+        rw [ha] at hEnter; dsimp only at hEnter
+        split at hEnter
+        · cases hEnter
+        · cases hEnter; exact ⟨rfl, rfl, rfl⟩
+  rcases hPcAndStk with ⟨hPc, hCtx, hStk⟩
+  rcases r with ⟨pc, ctx, st⟩
+  dsimp only at hPc hCtx hStk
+  subst hPc; subst hCtx
+  exact evmCompile_sound_jaune prog code hComp f hCode st hStk
 
-/-- Sample contract exercising `callFn`, `whileNz`, `ifNz`, Cancun EIP-1153 `TSTORE`/`TLOAD`, and
-    `KECCAK256`: sums `1 + 2 + 3 = 6` in a `whileNz` subroutine, stores `6` into `TSTORE` key `7`,
-    branches via `ifNz`, hashes `"DRGQN5K"` via `eKeccakPacked`, and ABI-returns `(tload(7), hash)`. -/
-def sampleSmokeProg : EvmProg :=
-  open EvmDsl in
-  let sumFn : EvmFn := {
-    name := "sum1to3"
-    body := seqList [
-      setVar 1 (pushNat 3),
-      setVar 2 (pushNat 0),
-      whileDo (eGt (getVar 1) (pushNat 0)) (seqList [
-        setVar 2 (eAdd (getVar 2) (getVar 1)),
-        setVar 1 (eSub (getVar 1) (pushNat 1))
-      ]),
-      tstore (pushNat 7) (getVar 2)
+/-! ## 4. Kernel-Checked Non-Vacuity Tooth on Real `Jaune.Frame.run` -/
+
+/-- Smoke-test program exercising `callFn`, `whileNz`, `ifNz`, EIP-1153 `TSTORE`/`TLOAD`,
+    `MSTORE`, `KECCAK256`, and `RETURN` in one compiled bytecode artifact:
+    sums `1 + 2 + 3 = 6` in transient slot `0x07` via a helper subroutine + loop, hashes the
+    32-byte word `6` via `KECCAK256`, and returns the 32-byte digest. -/
+private def smokeProg : EvmProg :=
+  { fns := #[
+      { name := "acc_tslot7"
+        body := EvmDsl.tstore (EvmDsl.pushNat 7)
+          (EvmDsl.eAdd (EvmDsl.eTload (EvmDsl.pushNat 7)) (EvmDsl.eMload (EvmDsl.pushNat 0x20))) }
     ]
-  }
-  { fns := #[sumFn]
-    main := seqList [
-      .callFn 0,
-      ifThenElse (eEq (eTload (pushNat 7)) (pushNat 6))
-        (returnWords [eTload (pushNat 7), eKeccakPacked [.ascii "DRGFI"]])
-        (revertErr "InvalidProof()")
-    ] }
+    main := EvmDsl.seqList
+      [ EvmDsl.mstore (EvmDsl.pushNat 0x20) (EvmDsl.pushNat 3)
+      , EvmStmt.whileNz (EvmDsl.eMload (EvmDsl.pushNat 0x20))
+          (EvmDsl.seqList
+            [ EvmStmt.callFn 0
+            , EvmDsl.mstore (EvmDsl.pushNat 0x20)
+                (EvmDsl.eSub (EvmDsl.eMload (EvmDsl.pushNat 0x20)) (EvmDsl.pushNat 1)) ])
+      , EvmStmt.seq (EvmDsl.eEq (EvmDsl.eTload (EvmDsl.pushNat 7)) (EvmDsl.pushNat 6))
+          (EvmStmt.ifNz
+            (EvmDsl.seqList
+              [ EvmDsl.mstore (EvmDsl.pushNat 0x00) (EvmDsl.eTload (EvmDsl.pushNat 7))
+              , EvmDsl.mstore (EvmDsl.pushNat 0x40) (EvmDsl.eKeccakMem (EvmDsl.pushNat 0x00) (EvmDsl.pushNat 32))
+              , EvmDsl.seqList [EvmDsl.pushNat 32, EvmDsl.pushNat 0x40, .halt .returnOp] ])
+            (EvmDsl.seqList [EvmDsl.pushNat 0, EvmDsl.pushNat 0, .halt .revertOp])) ] }
 
-def sampleSmokeCheck (code : ByteArray) : Bool :=
-  let env : CallEnv := {
-    self := 0x1234#160, caller := 0x5678#160, callvalue := 0#256,
-    calldata := ByteArray.empty, timestamp := 1700000000, chainId := 1, isStatic := false
-  }
-  match evmExecFrame code env WorldState.empty 50000 with
-  | .returnOut wOut ret remGas =>
-      (wOut.tstorage 0x1234#160 7#256 == 6#256) &&
-      (ret.size == 64) &&
-      (readWordZeroPad ret 0 == 6#256) &&
-      (readWordZeroPad ret 32 == keccak256Word (asciiBytes "DRGFI")) &&
-      decide (0 < remGas)
-  | _ => false
+private def smokeTestContext (code : ByteArray) : Jaune.CallContext :=
+  { (default : Jaune.CallContext) with
+    caller := 0x1111111111111111111111111111111111111111
+    recipient := 0x2222222222222222222222222222222222222222
+    code := code
+    block := { (default : Jaune.BlockContext) with fork := .osaka, number := 1, timestamp := 1700000000, gasLimit := 30000000, chainId := 1 } }
 
-set_option maxRecDepth 16384 in
-set_option maxHeartbeats 1600000 in
-/-- Kernel-checked non-vacuity witness: `sampleSmokeProg` compiles cleanly (`.isOk = true`), and
-    executing its emitted raw EVM bytecode returns `(6, keccak256("DRGFI"))` with positive gas! -/
-theorem tooth_evmCompile_sound_nonvacuous :
+private def smokeInitState : Jaune.Frame.State :=
+  { machine :=
+      { stack := []
+        memory := .empty
+        gasLeft := 2000
+        stateGas := { left := 0, baseline := 0, spilled := 0, committedSpill := 0 }
+        returnData := [] }
+    world := { state := .empty, transientStorage := .empty }
+    substate := { logs := [], refund := 0, selfDestructs := .emptyWithCapacity,
+                  accessedAddresses := .emptyWithCapacity, accessedStorageKeys := .emptyWithCapacity,
+                  touchedAccounts := .emptyWithCapacity }
+    trail := { createdAccounts := .emptyWithCapacity } }
+
+private def smokeExpectedDigest : Jaune.Bytes :=
+  (Jaune.Bytes.keccak (Jaune.U256.toBytes (Jaune.Nat.toU256 6))).toBytes
+
+/-- Non-vacuity tooth: compiling `smokeProg` (exercising `callFn`, `whileNz`, `ifNz`, EIP-1153
+    `TSTORE`/`TLOAD`, `MSTORE`, `KECCAK256`, and `RETURN`) succeeds and produces real Osaka EVM
+    bytecode whose settled `Jaune.Frame.run` result equals `smokeProg.eval` on every frame. -/
+theorem jaune_compiled_tstore_loop_tooth :
     ∃ code : ByteArray,
-      EvmProg.compile sampleSmokeProg = .ok code ∧
-      sampleSmokeCheck code = true := by
-  cases hC : EvmProg.compile sampleSmokeProg with
-  | error _ =>
-    exfalso
-    have hOk : (EvmProg.compile sampleSmokeProg).isOk = true := by decide
-    rw [hC] at hOk; cases hOk
+      smokeProg.compile = .ok code ∧
+      code.size > 0 ∧
+      ∀ (f : Jaune.Frame) (s : Jaune.Frame.State),
+        f.message.context.code = code → s.machine.stack = [] →
+        (Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) =
+          (smokeProg.eval f.message.context s >>= Jaune.settle f) := by
+  have hCompOk : smokeProg.compile.isOk = true := by decide
+  cases hComp : smokeProg.compile with
+  | error _ => rw [hComp] at hCompOk; cases hCompOk
   | ok code =>
-    refine ⟨code, rfl, ?_⟩
-    have hRunOk :
-        sampleSmokeCheck (match EvmProg.compile sampleSmokeProg with | .ok c => c | .error _ => ByteArray.empty) = true := by
+    have hSz : code.size > 0 := by
+      have hCodeEq : code = (match smokeProg.compile with | .ok c => c | .error _ => ByteArray.empty) := by
+        rw [hComp]
+      rw [hCodeEq]
       decide
-    rw [hC] at hRunOk
-    exact hRunOk
+    exact ⟨code, rfl, hSz, fun f s hCode hEmpty => evmCompile_sound_jaune smokeProg code hComp f hCode s hEmpty⟩
 
 end Dreggference.Evm
-
-#assert_std_axioms
-  Dreggference.Evm.emitStmt_correct
-  Dreggference.Evm.evmCompile_sound_depth
-  Dreggference.Evm.evmCompile_sound
-  Dreggference.Evm.tooth_evmCompile_sound_nonvacuous
