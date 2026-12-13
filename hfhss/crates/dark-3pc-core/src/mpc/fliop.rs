@@ -914,7 +914,33 @@ impl FlIopBatchAccumulator {
         y_clear_q: Option<&[u64]>,
     ) {
         let batch = lin.len();
-        if batch == 0 || stride == 0 {
+        if batch == 0 {
+            assert_eq!(x.len(), 0);
+            assert_eq!(y.len(), 0);
+            return;
+        }
+        if stride == 0 {
+            assert_eq!(x.len(), 0);
+            assert_eq!(y.len(), 0);
+            if me == dealer {
+                assert_eq!(
+                    x_clear_p.expect("FLIOP prover/dealer requires plaintext x_p").len(),
+                    0
+                );
+                assert_eq!(
+                    y_clear_p.expect("FLIOP prover/dealer requires plaintext y_p").len(),
+                    0
+                );
+                assert_eq!(
+                    x_clear_q.expect("FLIOP prover/dealer requires plaintext x_q").len(),
+                    0
+                );
+                assert_eq!(
+                    y_clear_q.expect("FLIOP prover/dealer requires plaintext y_q").len(),
+                    0
+                );
+            }
+            self.push_linear_zeros(dealer, lin);
             return;
         }
         let total = batch * stride;
@@ -2444,6 +2470,84 @@ mod tests {
                     );
                 }
                 _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn fliop_zero_stride_dot_product_enforces_linear_zeros() {
+        for nonzero in [false, true] {
+            let tag = if nonzero { "zero_stride_bad" } else { "zero_stride_ok" };
+            let (meshes, _clients) = Mesh::local_three().unwrap();
+            let hs: Vec<_> = meshes
+                .into_iter()
+                .map(|mesh| {
+                    std::thread::spawn(move || {
+                        let id = mesh.id;
+                        let pair: [[u8; 32]; 3] =
+                            std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(tag, id, j) });
+                        let mut p = Party::new(mesh, pair, seed(tag, id, id + 10));
+                        let mut acc = FlIopBatchAccumulator::new();
+                        let dealer = 0usize;
+                        let (a, b) = (1usize, 2usize);
+                        let c = p.next_call();
+                        let batch = 4usize;
+                        let mut lin_vals = vec![0u64; batch];
+                        if nonzero {
+                            lin_vals[1] = 1;
+                        }
+                        let lin_wire = if id == dealer {
+                            let mut off = Vec::new();
+                            p.deal2_dealer_ext2::<FP>(b, a, c, &lin_vals, &mut off);
+                            p.deal2_dealer_ext2::<FQ>(b, a, c, &lin_vals, &mut off);
+                            p.net.exchange(vec![(a, enc_u64(&off))], &[], Traffic::Offline);
+                            Au2Ext::zeros(batch)
+                        } else {
+                            let words = if id == a {
+                                dec_words(&p.net.exchange(Vec::new(), &[dealer], Traffic::Offline).pop().unwrap())
+                                    .unwrap()
+                            } else {
+                                Vec::new()
+                            };
+                            let mut pos = 0;
+                            let (dp, dp1) = p.deal2_eval_ext2::<FP>(dealer, c, batch, &words, &mut pos);
+                            let (dq, dq1) = p.deal2_eval_ext2::<FQ>(dealer, c, batch, &words, &mut pos);
+                            Au2Ext { p: dp, q: dq, p_m1: dp1, q_m1: dq1 }
+                        };
+                        let empty_wire = Au2Ext::default();
+                        let empty_clear: &[u64] = &[];
+                        let clear_opt = (id == dealer).then_some(empty_clear);
+                        acc.push_dot_product_checks(
+                            dealer,
+                            id,
+                            0,
+                            &empty_wire,
+                            &empty_wire,
+                            &lin_wire,
+                            1,
+                            clear_opt,
+                            clear_opt,
+                            clear_opt,
+                            clear_opt,
+                        );
+                        acc.verify(&mut p)
+                    })
+                })
+                .collect();
+            let res: Vec<Result<FlIopVerifyStats, MpcError>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            if !nonzero {
+                for r in &res {
+                    let stats = r.as_ref().expect("stride=0 with zero lin must pass");
+                    assert_eq!(stats.quadratic_checks, 0);
+                    assert_eq!(stats.linear_checks, 4);
+                }
+            } else {
+                assert!(
+                    matches!(res[1], Err(MpcError::IdentifiableAbort { culprit: 0, .. }))
+                        && matches!(res[2], Err(MpcError::IdentifiableAbort { culprit: 0, .. }))
+                        && matches!(res[0], Err(MpcError::UnattributedAbort { .. })),
+                    "stride=0 with nonzero lin must convict dealer 0 instead of silently passing, got {res:?}"
+                );
             }
         }
     }

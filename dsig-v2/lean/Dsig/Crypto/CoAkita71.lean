@@ -570,6 +570,22 @@ def acceptedSingleBoxDist (A : Nat) : Dist (2 * A) Int :=
 def inAcceptBox (M B : Nat) (z : Int) : Bool :=
   decide (-(((M - B : Nat) : Int)) ≤ z ∧ z < ((M - B : Nat) : Int))
 
+private theorem inAcceptBox_eq_true (M B : Nat) (z : Int)
+    (h : -(((M - B : Nat) : Int)) ≤ z ∧ z < ((M - B : Nat) : Int)) :
+    inAcceptBox M B z = true := by
+  unfold inAcceptBox; exact decide_eq_true h
+
+private theorem inAcceptBox_eq_false (M B : Nat) (z : Int)
+    (h : ¬ (-(((M - B : Nat) : Int)) ≤ z ∧ z < ((M - B : Nat) : Int))) :
+    inAcceptBox M B z = false := by
+  unfold inAcceptBox; exact decide_eq_false h
+
+private theorem qsum_zero_of_all_zero : ∀ (n : Nat) (f : Fin n → Nat),
+    (∀ i : Fin n, f i = 0) → qsum n f = 0
+  | 0, _, _ => rfl
+  | m + 1, f, hf => by
+    simp only [qsum, hf (Fin.last m), qsum_zero_of_all_zero m _ (fun i => hf i.castSucc)]
+
 /-- Actual shifted-box pre-open rejection experiment:
 sample `Y` uniformly from `[-M, M)` (`2 * M` equiprobable points), add secret shift `δ = c * x`,
 and output `some (Y + δ)` if `Y + δ ∈ [-(M - B), M - B)` or `none` on pre-open rejection. -/
@@ -589,19 +605,19 @@ private theorem shifted_box_trial_prhl_nonneg (M B d : Nat) (δ₁ δ₂ : Int)
     (cyclicSubPerm_injective (2 * M) d hd2M) ?_
   intro u
   have hu := u.isLt
-  dsimp [shiftedBoxTrialDist, π, cyclicSubPerm, inAcceptBox]
+  simp only [shiftedBoxTrialDist, π, cyclicSubPerm]
   by_cases hge : d ≤ u.val
   · simp only [hge, ↓reduceDIte]
     have hz : (((u.val - d : Nat) : Int) - (M : Int)) + δ₂ =
               ((u.val : Int) - (M : Int)) + δ₁ := by omega
-    rw [hz]
+    simp only [hz]
   · simp only [hge, ↓reduceDIte]
     have h1 : ¬ (-(((M - B : Nat) : Int)) ≤ ((u.val : Int) - (M : Int)) + δ₁ ∧
                  ((u.val : Int) - (M : Int)) + δ₁ < ((M - B : Nat) : Int)) := by omega
     have h2 : ¬ (-(((M - B : Nat) : Int)) ≤ (((u.val + 2 * M - d : Nat) : Int) - (M : Int)) + δ₂ ∧
                  (((u.val + 2 * M - d : Nat) : Int) - (M : Int)) + δ₂ < ((M - B : Nat) : Int)) := by
       omega
-    rw [decide_eq_false h1, decide_eq_false h2]
+    simp only [inAcceptBox_eq_false M B _ h1, inAcceptBox_eq_false M B _ h2, Bool.false_eq_true, ↓reduceIte]
 
 /-- **Guardrail 3 Shifted-Box Trial Zero-Loss `pRHL` Theorem (`shifted_box_trial_prhl_zero_loss`).**
 For ANY two secret shifts `δ₁, δ₂` satisfying `|δ₁| ≤ B` and `|δ₂| ≤ B` (`B ≤ M`), the shifted-box
@@ -645,7 +661,7 @@ private theorem qsum_interval_count : ∀ (n lo len : Nat), lo + len ≤ n →
         subst hlo
         have hz : qsum m (fun i : Fin m =>
             if decide (m + 1 ≤ i.val ∧ i.val < m + 1 + 0) then 1 else 0) = 0 := by
-          apply qsum_eq_zero_of_all_zero; intro i
+          apply qsum_zero_of_all_zero; intro i
           have hn : ¬ (m + 1 ≤ i.val ∧ i.val < m + 1 + 0) := by have := i.isLt; omega
           rw [decide_eq_false hn]; rfl
         have hn_last : ¬ (m + 1 ≤ m ∧ m < m + 1 + 0) := by omega
@@ -689,14 +705,14 @@ theorem shifted_box_accept_mass_eq (M B : Nat) (δ : Int)
       qsum (2 * M) (fun u : Fin (2 * M) =>
         if decide (B ≤ u.val ∧ u.val < B + 2 * (M - B)) then 1 else 0) := by
     apply qsum_congr; intro u
-    dsimp [shiftedBoxTrialDist, inAcceptBox]
+    simp only [shiftedBoxTrialDist]
     by_cases h : B ≤ u.val ∧ u.val < B + 2 * (M - B)
     · have hz : -(((M - B : Nat) : Int)) ≤ ((u.val : Int) - (M : Int)) + 0 ∧
                 ((u.val : Int) - (M : Int)) + 0 < ((M - B : Nat) : Int) := by omega
-      rw [decide_eq_true hz, decide_eq_true h]; rfl
+      simp only [inAcceptBox_eq_true M B _ hz, decide_eq_true h, ↓reduceIte, Option.isSome_some]
     · have hz : ¬ (-(((M - B : Nat) : Int)) ≤ ((u.val : Int) - (M : Int)) + 0 ∧
                    ((u.val : Int) - (M : Int)) + 0 < ((M - B : Nat) : Int)) := by omega
-      rw [decide_eq_false hz, decide_eq_false h]; rfl
+      simp only [inAcceptBox_eq_false M B _ hz, decide_eq_false h, Bool.false_eq_true, ↓reduceIte, Option.isSome_none]
   rw [hcongr]
   exact qsum_interval_count (2 * M) B (2 * (M - B)) (by omega)
 
@@ -747,7 +763,7 @@ theorem conditionedShiftedBoxDist_mass_eq_trial_some_mass (M B : Nat) (δ : Int)
       (acceptedSingleBoxDist (M - B)).mass D := by
     unfold Dist.mass countFin count
     apply qsum_congr; intro k
-    rw [conditionedShiftedBoxDist_apply_eq M B δ hBM hδ k]
+    simp only [id_eq, conditionedShiftedBoxDist_apply_eq M B δ hBM hδ k]
   rw [hcond_eq]
   unfold Dist.mass countFin count
   simp only [id_eq]
@@ -755,22 +771,20 @@ theorem conditionedShiftedBoxDist_mass_eq_trial_some_mass (M B : Nat) (δ : Int)
   rw [qsum_cast hlen, qsum_add_split (B + 2 * (M - B)) B, qsum_add_split B (2 * (M - B))]
   have hlo0 : qsum B (fun i : Fin B =>
       if P (shiftedBoxTrialDist M B 0 (Fin.cast hlen.symm ⟨i.val, by omega⟩)) then 1 else 0) = 0 := by
-    apply qsum_eq_zero_of_all_zero; intro i
+    apply qsum_zero_of_all_zero; intro i
     have hi := i.isLt
     have hn : ¬ (-(((M - B : Nat) : Int)) ≤ ((i.val : Int) - (M : Int)) + 0 ∧
                  ((i.val : Int) - (M : Int)) + 0 < ((M - B : Nat) : Int)) := by omega
-    dsimp [P, shiftedBoxTrialDist, inAcceptBox]
-    rw [decide_eq_false hn]; rfl
+    simp only [P, shiftedBoxTrialDist, Fin.val_cast, inAcceptBox_eq_false M B _ hn, Bool.false_eq_true, ↓reduceIte]
   have hhi0 : qsum B (fun j : Fin B =>
       if P (shiftedBoxTrialDist M B 0
         (Fin.cast hlen.symm ⟨B + 2 * (M - B) + j.val, by omega⟩)) then 1 else 0) = 0 := by
-    apply qsum_eq_zero_of_all_zero; intro j
+    apply qsum_zero_of_all_zero; intro j
     have hj := j.isLt
     have hn : ¬ (-(((M - B : Nat) : Int)) ≤ (((B + 2 * (M - B) + j.val : Nat) : Int) - (M : Int)) + 0 ∧
                  (((B + 2 * (M - B) + j.val : Nat) : Int) - (M : Int)) + 0 < ((M - B : Nat) : Int)) := by
       omega
-    dsimp [P, shiftedBoxTrialDist, inAcceptBox]
-    rw [decide_eq_false hn]; rfl
+    simp only [P, shiftedBoxTrialDist, Fin.val_cast, inAcceptBox_eq_false M B _ hn, Bool.false_eq_true, ↓reduceIte]
   have hmid : qsum (2 * (M - B)) (fun k : Fin (2 * (M - B)) =>
       if P (shiftedBoxTrialDist M B 0 (Fin.cast hlen.symm ⟨B + k.val, by omega⟩)) then 1 else 0) =
       qsum (2 * (M - B)) (fun k : Fin (2 * (M - B)) =>
@@ -779,11 +793,10 @@ theorem conditionedShiftedBoxDist_mass_eq_trial_some_mass (M B : Nat) (δ : Int)
     have hk := k.isLt
     have hyes : -(((M - B : Nat) : Int)) ≤ (((B + k.val : Nat) : Int) - (M : Int)) + 0 ∧
                 (((B + k.val : Nat) : Int) - (M : Int)) + 0 < ((M - B : Nat) : Int) := by omega
-    dsimp [P, shiftedBoxTrialDist, inAcceptBox, acceptedSingleBoxDist]
-    rw [decide_eq_true hyes]
-    simp only [↓reduceIte]
+    simp only [P, shiftedBoxTrialDist, Fin.val_cast, inAcceptBox_eq_true M B _ hyes, ↓reduceIte]
     have hval : (((B + k.val : Nat) : Int) - (M : Int)) + 0 =
-                (k.val : Int) - ((M - B : Nat) : Int) := by omega
+                acceptedSingleBoxDist (M - B) k := by
+      dsimp [acceptedSingleBoxDist]; omega
     rw [hval]
   rw [hlo0, hhi0, hmid]
   omega
@@ -805,12 +818,12 @@ theorem shifted_box_conditioned_prhl_zero_loss (M B : Nat) (δ₁ δ₂ : Int)
       (conditionedShiftedBoxDist M B δ₁ hBM hδ₁)
       (conditionedShiftedBoxDist M B δ₂ hBM hδ₂) Eq id (fun _ _ h => h) ?_
     intro k
-    rw [conditionedShiftedBoxDist_apply_eq, conditionedShiftedBoxDist_apply_eq]
+    simp only [id_eq, conditionedShiftedBoxDist_apply_eq]
   · refine prhl_bijection_zero_loss (2 * (M - B))
       (conditionedShiftedBoxDist M B δ₁ hBM hδ₁)
       (acceptedSingleBoxDist (M - B)) Eq id (fun _ _ h => h) ?_
     intro k
-    exact conditionedShiftedBoxDist_apply_eq M B δ₁ hBM hδ₁ k
+    simp only [id_eq, conditionedShiftedBoxDist_apply_eq]
 
 /-- **Guardrail 3 `#tooth` Boundary-Leak Falsifier (`tooth_untightened_box_leaks_shift`).**
 If the acceptance window is NOT tightened by the shift bound `B` (`B_window = 0`, checking
@@ -838,14 +851,14 @@ leaks via BOTH the rejection rate (`2 * M` vs `2 * M - 1` accepted coins) AND th
           if decide (0 ≤ u.val ∧ u.val < 0 + (2 * M - 1)) then 1 else 0) := by
       apply qsum_congr; intro u
       have hu := u.isLt
-      dsimp [shiftedBoxTrialDist, inAcceptBox]
+      simp only [shiftedBoxTrialDist]
       by_cases h : 0 ≤ u.val ∧ u.val < 0 + (2 * M - 1)
       · have hz : -(((M - 0 : Nat) : Int)) ≤ ((u.val : Int) - (M : Int)) + 1 ∧
                   ((u.val : Int) - (M : Int)) + 1 < ((M - 0 : Nat) : Int) := by omega
-        rw [decide_eq_true hz, decide_eq_true h]; rfl
+        simp only [inAcceptBox_eq_true M 0 _ hz, decide_eq_true h, ↓reduceIte, Option.isSome_some]
       · have hz : ¬ (-(((M - 0 : Nat) : Int)) ≤ ((u.val : Int) - (M : Int)) + 1 ∧
                      ((u.val : Int) - (M : Int)) + 1 < ((M - 0 : Nat) : Int)) := by omega
-        rw [decide_eq_false hz, decide_eq_false h]; rfl
+        simp only [inAcceptBox_eq_false M 0 _ hz, decide_eq_false h, Bool.false_eq_true, ↓reduceIte, Option.isSome_none]
     rw [hcongr]
     exact qsum_interval_count (2 * M) 0 (2 * M - 1) (by omega)
   have hb0 : (shiftedBoxTrialDist M 0 0).mass boundaryPred = 1 := by
@@ -859,9 +872,7 @@ leaks via BOTH the rejection rate (`2 * M` vs `2 * M - 1` accepted coins) AND th
       have hu := u.isLt
       have hyes : -(((M - 0 : Nat) : Int)) ≤ ((u.val : Int) - (M : Int)) + 0 ∧
                   ((u.val : Int) - (M : Int)) + 0 < ((M - 0 : Nat) : Int) := by omega
-      dsimp [boundaryPred, shiftedBoxTrialDist, inAcceptBox]
-      rw [decide_eq_true hyes]
-      simp only [↓reduceIte]
+      simp only [boundaryPred, shiftedBoxTrialDist, inAcceptBox_eq_true M 0 _ hyes, ↓reduceIte]
       by_cases hu0 : u.val = 0
       · have h1 : (((u.val : Int) - (M : Int)) + 0 == -(M : Int)) = true := by
           rw [beq_iff_eq]; omega
@@ -876,16 +887,15 @@ leaks via BOTH the rejection rate (`2 * M` vs `2 * M - 1` accepted coins) AND th
   have hb1 : (shiftedBoxTrialDist M 0 1).mass boundaryPred = 0 := by
     unfold Dist.mass countFin count
     simp only [id_eq]
-    apply qsum_eq_zero_of_all_zero; intro u
-    dsimp [boundaryPred, shiftedBoxTrialDist, inAcceptBox]
+    apply qsum_zero_of_all_zero; intro u
+    simp only [boundaryPred, shiftedBoxTrialDist]
     by_cases hyes : -(((M - 0 : Nat) : Int)) ≤ ((u.val : Int) - (M : Int)) + 1 ∧
                     ((u.val : Int) - (M : Int)) + 1 < ((M - 0 : Nat) : Int)
-    · rw [decide_eq_true hyes]
-      simp only [↓reduceIte]
+    · simp only [inAcceptBox_eq_true M 0 _ hyes, ↓reduceIte]
       have hne : (((u.val : Int) - (M : Int)) + 1 == -(M : Int)) = false := by
         rw [beq_eq_false_iff_ne]; omega
       rw [hne]; rfl
-    · rw [decide_eq_false hyes]; rfl
+    · simp only [inAcceptBox_eq_false M 0 _ hyes, Bool.false_eq_true, ↓reduceIte]
   refine ⟨hacc0, hacc1, ?_⟩
   rw [hb0, hb1]
   rfl
@@ -897,7 +907,7 @@ private theorem qsumInt_subset_bounds : ∀ (K : Nat) (W : Fin K → Nat) (b : F
     (∀ j : Fin K, b j = 0 ∨ b j = 1) →
     0 ≤ qsumInt K (fun j => (W j : Int) * b j) ∧
     qsumInt K (fun j => (W j : Int) * b j) ≤ (qsum K W : Int)
-  | 0, _, _, _ => ⟨by decide, by decide⟩
+  | 0, _, _, _ => ⟨by simp [qsumInt], by simp [qsumInt, qsum]⟩
   | k + 1, W, b, hb => by
     simp only [qsumInt, qsum]
     have ih := qsumInt_subset_bounds k (fun i => W i.castSucc) (fun i => b i.castSucc)
