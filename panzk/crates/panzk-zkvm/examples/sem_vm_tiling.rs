@@ -108,13 +108,13 @@ fn zk_plans(prog: &SemVmProgram, exec: &SemExecution, layout: &Layout) -> Vec<Se
             let n = s.name.as_str();
             let blind = axis(1, 1, Past::Blind);
             let axes = if let Some(k) = n.strip_prefix('r').and_then(|k| k.parse::<usize>().ok()) {
-                let (r, acts) = (&prog.regions[k], exec.activation_counts[k]);
+                let (r, acts) = (&prog.regions()[k], exec.activation_counts[k]);
                 let wv = r.system.transparent_word_vars();
                 vec![BITS, axis(wv, r.system.word_count, Past::Zero), axis(lane_vars(acts), acts, Past::Copy)]
             } else if n == "arena" {
                 vec![BITS, axis(s.vars - 6, exec.arena_words.len(), Past::Zero)]
             } else if n == "keccak" {
-                let words = 25 * (prog.hash_kind.rounds() + 1);
+                let words = 25 * (prog.hash_kind().rounds() + 1);
                 let wv = words.next_power_of_two().trailing_zeros() as usize;
                 let lh = s.vars - 6 - wv;
                 vec![BITS, axis(wv, words, Past::Zero), axis(lh, exec.hash_ops.len(), Past::Copy)]
@@ -127,7 +127,7 @@ fn zk_plans(prog: &SemVmProgram, exec: &SemExecution, layout: &Layout) -> Vec<Se
                 .or_else(|| n.strip_prefix('c').map(|k| ('c', k)))
                 .and_then(|(kind, k)| Some((kind, k.parse::<usize>().ok()?)))
             {
-                let (r, acts) = (&prog.regions[k], exec.activation_counts[k]);
+                let (r, acts) = (&prog.regions()[k], exec.activation_counts[k]);
                 let ports = match kind {
                     'p' => r.arena_ports.len(),
                     'q' => r.hash_ports.len(),

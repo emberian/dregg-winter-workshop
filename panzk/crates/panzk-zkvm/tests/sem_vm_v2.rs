@@ -171,8 +171,8 @@ fn scenario1_recursive_adt_tree_evaluator_and_untaken_zero_cost() {
     assert_eq!(proof.trace_shape.region_lane_vars, vec![Some(3), Some(2), None]);
     // Untaken region R_2 produces ZERO region entries, and active regions share ONE ragged outer sumcheck!
     assert_eq!(proof.inner.regions.num_regions(), 2);
-    let expected_w_max = (6 + prog.regions[0].system.transparent_row_vars() + 3)
-        .max(6 + prog.regions[1].system.transparent_row_vars() + 2);
+    let expected_w_max = (6 + prog.regions()[0].system.transparent_row_vars() + 3)
+        .max(6 + prog.regions()[1].system.transparent_row_vars() + 2);
     assert_eq!(proof.inner.regions.outer.len(), expected_w_max);
 
     let wire = proof.to_bytes();
@@ -369,7 +369,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     // Falsifier 1: Forged return value (flip 1 bit of `ret0` in lane 0 of R_1).
     {
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
-        tbl.flip_region_word_bit(&tree_prog.regions[1], 0, tree_prog.regions[1].ret0_word, 3);
+        tbl.flip_region_word_bit(&tree_prog.regions()[1], 0, tree_prog.regions()[1].ret0_word, 3);
         let res = tree_prog.prove_plain_table_binpcs(
             &tree_exec.statement,
             tbl,
@@ -408,7 +408,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     // Falsifier 2b: Forged arena read inside a region lane (flip 1 bit of the value word of the
     // first arena port of `eval_tree` lane 0, which reads the root's cons cell).
     {
-        let r0 = &tree_prog.regions[0];
+        let r0 = &tree_prog.regions()[0];
         let fst_word = r0.arena_ports[0].val_words[0];
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
         tbl.flip_region_word_bit(r0, 0, fst_word, 11);
@@ -447,7 +447,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         .unwrap();
     {
         let mut tbl = merkle_prog.assemble_plain_table(&m_exec, false).unwrap();
-        let r0 = &merkle_prog.regions[0];
+        let r0 = &merkle_prog.regions()[0];
         tbl.flip_region_word_bit(r0, 0, r0.hash_ports[0].val_words[4], 5);
         let res = merkle_prog.prove_plain_table_binpcs(
             &m_exec.statement,
@@ -691,14 +691,14 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
         .map(|k| {
             let lv = plain_tbl.shape.region_lane_vars[k].unwrap();
             let seg = plain_tbl.layout.id(&format!("r{k}")).unwrap();
-            RaggedRegionSpec::new(seg, lv, &prog.regions[k].system)
+            RaggedRegionSpec::new(seg, lv, &prog.regions()[k].system)
         })
         .collect();
     let ragged_co = RaggedSimdWordAndCo::new(&plain_tbl.layout, &active_specs).unwrap();
     let separate_cos: Vec<SimdWordAndCo<'_>> = (0..5usize)
         .map(|k| {
             let lv = plain_tbl.shape.region_lane_vars[k].unwrap();
-            SimdWordAndCo::new(&plain_tbl.layout, &format!("r{k}"), &prog.regions[k].system, lv).unwrap()
+            SimdWordAndCo::new(&plain_tbl.layout, &format!("r{k}"), &prog.regions()[k].system, lv).unwrap()
         })
         .collect();
 
@@ -788,7 +788,7 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     // Per-region 1-bit witness tamper falsifiers across single-lane R_0, mid-tier R_2, and hot R_4!
     for (reg_idx, lane) in [(0usize, 0usize), (2usize, 13usize), (4usize, 255usize)] {
         let mut bad_tbl = prog.assemble_plain_table(&exec, false).unwrap();
-        bad_tbl.flip_region_word_bit(&prog.regions[reg_idx], lane, prog.regions[reg_idx].ret0_word, 9);
+        bad_tbl.flip_region_word_bit(&prog.regions()[reg_idx], lane, prog.regions()[reg_idx].ret0_word, 9);
         let res = prog.prove_plain_table_binpcs(
             &exec.statement,
             bad_tbl,
@@ -1007,7 +1007,7 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     assert!(exec.region_lane_inputs[0].len() >= 2);
     let mut lie = exec.clone();
     let l1 = &exec.region_lane_inputs[0][1];
-    lie.region_lane_inputs[0][1] = merkle_prog.regions[0].disabled_lane_inputs(l1[1], l1[2], l1[3]).unwrap();
+    lie.region_lane_inputs[0][1] = merkle_prog.regions()[0].disabled_lane_inputs(l1[1], l1[2], l1[3]).unwrap();
     let p = merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x66; 32]).unwrap();
     let err = rejected_by(merkle_prog.verify_zk(&lie.statement, BinZkProfile::Everyday80, &p).unwrap_err());
     assert!(err.contains("exec_link"), "{err}");

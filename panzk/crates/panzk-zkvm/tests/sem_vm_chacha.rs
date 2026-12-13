@@ -110,13 +110,13 @@ fn prove_verify(prog: &SemVmProgram, e: &SemExecution) -> Result<usize, SemVmErr
 /// A lane of `chacha_block` from its inputs `(en, arg0, arg1, fuel_in, carry..)`, solved by the
 /// region's staged witness schedule.
 fn lane_words(prog: &SemVmProgram, inputs: &[u64]) -> Vec<u64> {
-    prog.regions[1].jit.eval_1_vec(inputs)
+    prog.regions()[1].jit.eval_1_vec(inputs)
 }
 
 #[test]
 fn chacha_block_region_proves_and_matches_reference() {
     let prog = SemVmProgram::embedded_chacha20_block().unwrap();
-    assert_eq!(prog.regions[1].name, "chacha_block");
+    assert_eq!(prog.regions()[1].name, "chacha_block");
     let bs = blocks(5, 0xC4AC_4A20);
     let exec = run(&prog, &bs, None);
     assert_eq!(exec.statement.outcome, SemOutcome::Ok);
@@ -127,7 +127,7 @@ fn chacha_block_region_proves_and_matches_reference() {
     // cipher's ciphertext of the inputs the lane itself holds.
     for inputs in &exec.region_lane_inputs[1] {
         let lane = lane_words(&prog, inputs);
-        assert!(prog.regions[1].system.eval_check(&lane));
+        assert!(prog.regions()[1].system.eval_check(&lane));
         let carry = &inputs[4..24];
         let key_words = [inputs[1], inputs[2], carry[0], carry[1]];
         let key: [u8; 32] = core::array::from_fn(|i| (key_words[i / 8] >> (8 * (i % 8))) as u8);
@@ -185,7 +185,7 @@ fn chacha_block_forged_round_word_refused_by_region_rows() {
     assert_eq!(exec.statement.outcome, SemOutcome::Ok);
     let forged = || {
         let mut tbl = prog.assemble_plain_table(&exec, false).unwrap();
-        tbl.flip_region_word_bit(&prog.regions[1], 0, ROUND0_WORD, 3);
+        tbl.flip_region_word_bit(&prog.regions()[1], 0, ROUND0_WORD, 3);
         tbl
     };
     // The first round sum of lane 0 altered: refused, by the regions coprocessor.
@@ -195,13 +195,31 @@ fn chacha_block_forged_round_word_refused_by_region_rows() {
         other => panic!("forged block word accepted or refused elsewhere: {other:?}"),
     }
     // With the block's rows that read that word removed (the check switched off), the same forged
-    // table proves and verifies: those rows are what refused it.
-    let mut off = prog.clone();
-    let (sys, dropped) = without_rows_reading(&prog.regions[1].system, ROUND0_WORD);
+    // table proves and verifies under the regions coprocessor: those rows are what refused it.
+    let (sys, dropped) = without_rows_reading(&prog.regions()[1].system, ROUND0_WORD);
     assert!(dropped >= 2, "its defining row and the rows that use it");
-    off.regions[1].system = sys;
-    let p = off.prove_plain_table_binpcs(&exec.statement, forged(), BinTarget::Classical128, [0x5a; 32]).unwrap();
-    off.verify_binpcs(&exec.statement, BinTarget::Classical128, &p).unwrap();
+    let check_regions = |r1_sys: &WordSystem| -> Result<(), String> {
+        let tbl = forged();
+        let specs: Vec<_> = [(&prog.regions()[0].system, 0usize), (r1_sys, 1usize)]
+            .into_iter()
+            .map(|(s, k)| {
+                let lv = tbl.shape.region_lane_vars[k].unwrap();
+                let seg = tbl.layout.id(&format!("r{k}")).unwrap();
+                dsig_slab::RaggedRegionSpec::new(seg, lv, s)
+            })
+            .collect();
+        let co = dsig_slab::RaggedSimdWordAndCo::bound(&tbl.layout, &specs).unwrap();
+        let mut tp = dsig_binfield::BinTranscript::new(b"chacha-regions");
+        let mut sp = dsig_slab::SlabProver::commit(tbl.layout.clone(), tbl.words, BinTarget::Classical128, b"", &mut tp).unwrap();
+        let pf = sp.run(&co, &mut dsig_field::rng::XofRng::from_seed([0x5a; 32]), &mut tp).unwrap();
+        let op = sp.open(&mut tp).unwrap();
+        let mut tv = dsig_binfield::BinTranscript::new(b"chacha-regions");
+        let mut sv = dsig_slab::SlabVerifier::new(tbl.layout, &op.commitment, BinTarget::Classical128, b"", &mut tv).unwrap();
+        sv.run(&co, &pf, &mut tv).map_err(|e| format!("{e:?}"))?;
+        sv.finish(&op, &mut tv).map_err(|e| format!("{e:?}"))
+    };
+    assert!(check_regions(&prog.regions()[1].system).is_err(), "with the rows present, RaggedSimdWordAndCo rejects the forged table");
+    check_regions(&sys).expect("without the rows reading ROUND0_WORD, the forged table verifies");
 }
 
 /// What a hosted block costs: the region's words per lane, the committed bits per block (the
@@ -210,13 +228,13 @@ fn chacha_block_forged_round_word_refused_by_region_rows() {
 #[test]
 fn chacha_block_cost() {
     let prog = SemVmProgram::embedded_chacha20_block().unwrap();
-    let r = &prog.regions[1];
+    let r = &prog.regions()[1];
     println!(
         "chacha_block region: {} words, {} rows, lane stride {} words; chacha_root: {} words",
         r.system.word_count,
         r.system.num_rows(),
         r.jit.lane_stride(),
-        prog.regions[0].system.word_count
+        prog.regions()[0].system.word_count
     );
     for n in [1usize, 16, 256] {
         let bs = blocks(n, 0xC057 + n as u64);

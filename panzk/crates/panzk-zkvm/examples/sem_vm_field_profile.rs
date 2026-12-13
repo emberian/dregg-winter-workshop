@@ -41,7 +41,7 @@ fn rounds_arena(n: usize) -> Vec<u64> {
 fn main() {
     let ks: Vec<usize> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
     let prog = SemVmProgram::embedded_sumcheck_rounds().expect("book");
-    let rows_per_round = prog.regions[0].field.as_ref().expect("field system").system.num_rows();
+    let rows_per_round = prog.regions()[0].field.as_ref().expect("field system").system.num_rows();
     for k in if ks.is_empty() { vec![12, 14, 16] } else { ks } {
         let n = 1usize << k;
         let t_exec = Instant::now();
