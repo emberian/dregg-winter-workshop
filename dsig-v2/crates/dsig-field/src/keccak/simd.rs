@@ -194,18 +194,54 @@ pub(crate) fn store_digest<const N: usize>(words: &[u64], out: &mut [u8; N]) {
     out[8 * (N / 8)..].copy_from_slice(&tail[..N % 8]);
 }
 
-/// Hash `parents.len()` pairs of adjacent `N`-byte `children` (`children.len() >= 2 * parents.len()`)
-/// into `parents`, `TurboSHAKE256(left || right, DOMAIN_NODE, N)` each, using multi-way SIMD
-/// `Keccak-p[1600, 12]`.
-pub fn hash_nodes_batch_n<const N: usize>(children: &[[u8; N]], parents: &mut [[u8; N]]) {
-    debug_assert!(children.len() >= 2 * parents.len());
+/// Structured validation error for batch Merkle node hashing APIs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeBatchError {
+    /// `children.len()` is smaller than `2 * parents.len()` (or `2 * parents.len()` overflows `usize`).
+    InsufficientChildren { needed: usize, got: usize },
+    /// `first_index + (parents.len() - 1)` overflows `u64`, which would wrap node domain addresses.
+    IndexOverflow { first_index: u64, count: usize },
+}
+
+#[inline]
+fn validate_children_len(children_len: usize, parents_len: usize) -> Result<(), NodeBatchError> {
+    let Some(needed) = parents_len.checked_mul(2) else {
+        return Err(NodeBatchError::InsufficientChildren {
+            needed: usize::MAX,
+            got: children_len,
+        });
+    };
+    if children_len < needed {
+        return Err(NodeBatchError::InsufficientChildren { needed, got: children_len });
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_index_range(first_index: u64, count: usize) -> Result<(), NodeBatchError> {
+    if count > 0 {
+        let last_off = (count - 1) as u64;
+        if first_index.checked_add(last_off).is_none() {
+            return Err(NodeBatchError::IndexOverflow { first_index, count });
+        }
+    }
+    Ok(())
+}
+
+/// Checked variant of [`hash_nodes_batch_n`]: validates `children.len() >= 2 * parents.len()` in
+/// every build profile before invoking SIMD or scalar Keccak lanes.
+pub fn try_hash_nodes_batch_n<const N: usize>(
+    children: &[[u8; N]],
+    parents: &mut [[u8; N]],
+) -> Result<(), NodeBatchError> {
     let n = parents.len();
+    validate_children_len(children.len(), n)?;
     let mut j = 0;
     #[cfg(target_arch = "x86_64")]
     if backend() == KeccakBackend::Avx512x8 && n >= 8 {
         crate::opcount::count(crate::opcount::Op::Permutation12, ((n / 8) * 8) as u64);
         while j + 8 <= n {
-            // SAFETY: AVX-512F was verified by `backend()`, and slice bounds are in range.
+            // SAFETY: AVX-512F was verified by `backend()`, and slice bounds are checked above.
             unsafe { hash_nodes_x8_avx512::<N>(&children[2 * j..2 * (j + 8)], &mut parents[j..j + 8]) };
             j += 8;
         }
@@ -228,6 +264,15 @@ pub fn hash_nodes_batch_n<const N: usize>(children: &[[u8; N]], parents: &mut [[
         store_digest(&s, &mut parents[j]);
         j += 1;
     }
+    Ok(())
+}
+
+/// Hash `parents.len()` pairs of adjacent `N`-byte `children` (`children.len() >= 2 * parents.len()`)
+/// into `parents`, `TurboSHAKE256(left || right, DOMAIN_NODE, N)` each, using multi-way SIMD
+/// `Keccak-p[1600, 12]`.
+pub fn hash_nodes_batch_n<const N: usize>(children: &[[u8; N]], parents: &mut [[u8; N]]) {
+    try_hash_nodes_batch_n(children, parents)
+        .expect("hash_nodes_batch_n requires children.len() >= 2 * parents.len()");
 }
 
 /// [`hash_nodes_batch_n`] over 50-byte digests.
@@ -259,18 +304,24 @@ fn load_salted_node_state(salt_lanes: &[u64; 4], node_idx: u64, left: &Digest32,
     s
 }
 
-/// Hash `parents.len()` pairs of adjacent 32-byte `children` (`children.len() >= 2 * parents.len()`)
-/// with `tree_salt` and per-node heap index `first_parent_idx + j` using multi-way SIMD `Keccak-p[1600, 12]`.
-pub fn hash_salted_nodes_batch(tree_salt: &[u8; 32], first_parent_idx: u64, children: &[Digest32], parents: &mut [Digest32]) {
-    debug_assert!(children.len() >= 2 * parents.len());
-    let salt_lanes: [u64; 4] = core::array::from_fn(|i| u64::from_le_bytes(tree_salt[8 * i..8 * i + 8].try_into().unwrap()));
+/// Checked variant of [`hash_salted_nodes_batch`]: validates `children.len() >= 2 * parents.len()`
+/// and checks that `first_parent_idx + (parents.len() - 1)` does not overflow `u64`.
+pub fn try_hash_salted_nodes_batch(
+    tree_salt: &[u8; 32],
+    first_parent_idx: u64,
+    children: &[Digest32],
+    parents: &mut [Digest32],
+) -> Result<(), NodeBatchError> {
     let n = parents.len();
+    validate_children_len(children.len(), n)?;
+    validate_index_range(first_parent_idx, n)?;
+    let salt_lanes: [u64; 4] = core::array::from_fn(|i| u64::from_le_bytes(tree_salt[8 * i..8 * i + 8].try_into().unwrap()));
     let mut j = 0;
     #[cfg(target_arch = "x86_64")]
     if backend() == KeccakBackend::Avx512x8 && n >= 8 {
         crate::opcount::count(crate::opcount::Op::Permutation12, ((n / 8) * 8) as u64);
         while j + 8 <= n {
-            // SAFETY: AVX-512F was verified by `backend()`, and slice bounds are in range.
+            // SAFETY: AVX-512F was verified by `backend()`, and slice/index bounds are checked above.
             unsafe {
                 hash_salted_nodes_x8_avx512(
                     &salt_lanes,
@@ -302,6 +353,14 @@ pub fn hash_salted_nodes_batch(tree_salt: &[u8; 32], first_parent_idx: u64, chil
         store_digest(&s, &mut parents[j]);
         j += 1;
     }
+    Ok(())
+}
+
+/// Hash `parents.len()` pairs of adjacent 32-byte `children` (`children.len() >= 2 * parents.len()`)
+/// with `tree_salt` and per-node heap index `first_parent_idx + j` using multi-way SIMD `Keccak-p[1600, 12]`.
+pub fn hash_salted_nodes_batch(tree_salt: &[u8; 32], first_parent_idx: u64, children: &[Digest32], parents: &mut [Digest32]) {
+    try_hash_salted_nodes_batch(tree_salt, first_parent_idx, children, parents)
+        .expect("hash_salted_nodes_batch requires valid child slice and non-overflowing node indices");
 }
 
 /// Padded 120-byte state of an addressed 48-byte Merkle node (`notes/wire.md` 3.1):
@@ -329,24 +388,25 @@ pub(crate) fn load_addressed_node48_state(
     s
 }
 
-/// Hash `parents.len()` pairs of adjacent 48-byte `children` (`children.len() >= 2 * parents.len()`)
-/// at `(tree, level, first_index + j)` using multi-way SIMD `Keccak-p[1600, 12]`.
-pub fn hash_addressed_nodes48_batch(
+/// Checked variant of [`hash_addressed_nodes48_batch`]: validates `children.len() >= 2 * parents.len()`
+/// and checks that `first_index + (parents.len() - 1)` does not overflow `u64`.
+pub fn try_hash_addressed_nodes48_batch(
     tree: u64,
     level: u32,
     first_index: u64,
     children: &[Digest48],
     parents: &mut [Digest48],
-) {
-    debug_assert!(children.len() >= 2 * parents.len());
-    debug_assert_eq!(DIGEST48_BYTES, 48);
+) -> Result<(), NodeBatchError> {
+    const { assert!(DIGEST48_BYTES == 48) };
     let n = parents.len();
+    validate_children_len(children.len(), n)?;
+    validate_index_range(first_index, n)?;
     let mut j = 0;
     #[cfg(target_arch = "x86_64")]
     if backend() == KeccakBackend::Avx512x8 && n >= 8 {
         crate::opcount::count(crate::opcount::Op::Permutation12, ((n / 8) * 8) as u64);
         while j + 8 <= n {
-            // SAFETY: AVX-512F was verified by `backend()`, and slice bounds are in range.
+            // SAFETY: AVX-512F was verified by `backend()`, and slice/index bounds are checked above.
             unsafe {
                 hash_addressed_nodes48_x8_avx512(
                     tree,
@@ -385,6 +445,20 @@ pub fn hash_addressed_nodes48_batch(
         store_digest(&s, &mut parents[j]);
         j += 1;
     }
+    Ok(())
+}
+
+/// Hash `parents.len()` pairs of adjacent 48-byte `children` (`children.len() >= 2 * parents.len()`)
+/// at `(tree, level, first_index + j)` using multi-way SIMD `Keccak-p[1600, 12]`.
+pub fn hash_addressed_nodes48_batch(
+    tree: u64,
+    level: u32,
+    first_index: u64,
+    children: &[Digest48],
+    parents: &mut [Digest48],
+) {
+    try_hash_addressed_nodes48_batch(tree, level, first_index, children, parents)
+        .expect("hash_addressed_nodes48_batch requires valid child slice and non-overflowing node indices");
 }
 
 // ================================================================================================
@@ -1558,5 +1632,52 @@ mod tests {
         at::<32>(&mut rng);
         at::<20>(&mut rng);
         at::<63>(&mut rng);
+    }
+
+    #[test]
+    fn node_batch_bounds_and_u64_max_overflow_rejected() {
+        let salt = [0x5Au8; 32];
+        let mut empty_p32: Vec<Digest32> = Vec::new();
+        let mut empty_p48: Vec<Digest48> = Vec::new();
+        // Empty batches succeed even at `first_index = u64::MAX`.
+        assert_eq!(try_hash_nodes_batch_n::<32>(&[], &mut empty_p32), Ok(()));
+        assert_eq!(try_hash_salted_nodes_batch(&salt, u64::MAX, &[], &mut empty_p32), Ok(()));
+        assert_eq!(try_hash_addressed_nodes48_batch(1, 2, u64::MAX, &[], &mut empty_p48), Ok(()));
+
+        // Single-element batch at `first_index = u64::MAX` succeeds (max index is `u64::MAX`).
+        let ch32 = [[1u8; 32]; 2];
+        let mut p32_one = [[0u8; 32]; 1];
+        assert_eq!(try_hash_salted_nodes_batch(&salt, u64::MAX, &ch32, &mut p32_one), Ok(()));
+        let ch48 = [[2u8; 48]; 2];
+        let mut p48_one = [[0u8; 48]; 1];
+        assert_eq!(try_hash_addressed_nodes48_batch(1, 2, u64::MAX, &ch48, &mut p48_one), Ok(()));
+
+        // Two-element batch at `first_index = u64::MAX` overflows `u64` and must return IndexOverflow!
+        let ch32_4 = [[1u8; 32]; 4];
+        let mut p32_two = [[0u8; 32]; 2];
+        assert_eq!(
+            try_hash_salted_nodes_batch(&salt, u64::MAX, &ch32_4, &mut p32_two),
+            Err(NodeBatchError::IndexOverflow { first_index: u64::MAX, count: 2 })
+        );
+        let ch48_4 = [[2u8; 48]; 4];
+        let mut p48_two = [[0u8; 48]; 2];
+        assert_eq!(
+            try_hash_addressed_nodes48_batch(1, 2, u64::MAX, &ch48_4, &mut p48_two),
+            Err(NodeBatchError::IndexOverflow { first_index: u64::MAX, count: 2 })
+        );
+
+        // Short children rejected in every build profile!
+        assert_eq!(
+            try_hash_nodes_batch_n::<32>(&ch32[..1], &mut p32_one),
+            Err(NodeBatchError::InsufficientChildren { needed: 2, got: 1 })
+        );
+        assert_eq!(
+            try_hash_salted_nodes_batch(&salt, 0, &ch32[..1], &mut p32_one),
+            Err(NodeBatchError::InsufficientChildren { needed: 2, got: 1 })
+        );
+        assert_eq!(
+            try_hash_addressed_nodes48_batch(1, 2, 0, &ch48[..1], &mut p48_one),
+            Err(NodeBatchError::InsufficientChildren { needed: 2, got: 1 })
+        );
     }
 }

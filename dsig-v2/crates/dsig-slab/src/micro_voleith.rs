@@ -321,11 +321,11 @@ impl MicroVoleithProof {
 // ------------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct Ts128(Fips202Sponge<RATE_128>);
+pub(crate) struct Ts128(Fips202Sponge<RATE_128>);
 
 impl Ts128 {
     #[inline]
-    fn new(label: &[u8]) -> Self {
+    pub(crate) fn new(label: &[u8]) -> Self {
         let mut s = Fips202Sponge::<RATE_128>::new();
         s.absorb_with(&(label.len() as u64).to_le_bytes(), keccak_p12);
         s.absorb_with(label, keccak_p12);
@@ -333,28 +333,35 @@ impl Ts128 {
     }
 
     #[inline]
-    fn absorb(&mut self, data: &[u8]) -> &mut Self {
+    pub(crate) fn absorb(&mut self, data: &[u8]) -> &mut Self {
         self.0.absorb_with(data, keccak_p12);
         self
     }
 
     #[inline]
-    fn absorb_u64(&mut self, x: u64) -> &mut Self {
+    pub(crate) fn absorb_u64(&mut self, x: u64) -> &mut Self {
         self.absorb(&x.to_le_bytes())
     }
 
     #[inline]
-    fn absorb_ext(&mut self, e: BinExt) -> &mut Self {
+    pub(crate) fn absorb_ext(&mut self, e: BinExt) -> &mut Self {
         self.absorb(&e.to_bytes())
     }
 
     #[inline]
-    fn squeeze(&mut self, out: &mut [u8]) {
+    pub(crate) fn squeeze(&mut self, out: &mut [u8]) {
         self.0.squeeze_with(DOM_TRANSCRIPT, out, keccak_p12);
     }
 
     #[inline]
-    fn squeeze_ext(&mut self) -> BinExt {
+    pub(crate) fn squeeze_32(&mut self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        self.squeeze(&mut out);
+        out
+    }
+
+    #[inline]
+    pub(crate) fn squeeze_ext(&mut self) -> BinExt {
         let mut b = [0u8; BIN_EXT_BYTES];
         self.squeeze(&mut b);
         BinExt::from_bytes(&b)
@@ -872,15 +879,13 @@ fn small_vole_verifier_tree(
 // Polynomial universal hash over BinExt + wire transposition + QuickSilver on WordSystem
 // ------------------------------------------------------------------------------------------------
 
-fn hash_system_statement(
-    profile: MicroVoleithProfile,
+/// Absorb the complete canonical [`WordSystem`] (all blocks, refs, constants, row offsets,
+/// terms) and `pub_io` pins into a shared [`Ts128`] transcript sponge.
+pub(crate) fn absorb_word_system_and_pub_io(
+    h: &mut Ts128,
     system: &WordSystem,
     pub_io: &[(usize, u64)],
-    statement: &[u8],
-    out: &mut [u8],
 ) {
-    let mut h = Ts128::new(b"dsig-slab/micro-voleith/stmt/v1");
-    h.absorb(&[profile.id()]);
     h.absorb_u64(system.word_count as u64);
     h.absorb_u64(system.flat_num_rows() as u64);
     h.absorb_u64(system.blocks.len() as u64);
@@ -929,6 +934,18 @@ fn hash_system_statement(
         h.absorb_u64(idx as u64);
         h.absorb_u64(val);
     }
+}
+
+fn hash_system_statement(
+    profile: MicroVoleithProfile,
+    system: &WordSystem,
+    pub_io: &[(usize, u64)],
+    statement: &[u8],
+    out: &mut [u8],
+) {
+    let mut h = Ts128::new(b"dsig-slab/micro-voleith/stmt/v1");
+    h.absorb(&[profile.id()]);
+    absorb_word_system_and_pub_io(&mut h, system, pub_io);
     h.absorb_u64(statement.len() as u64);
     h.absorb(statement);
     h.squeeze(out);
@@ -1123,7 +1140,7 @@ fn xor_binext(dst: &mut BinExt, src: &BinExt) {
 }
 
 #[inline]
-fn apply_shift_xor_ext(op: ShiftOp, src: &[BinExt], dst: &mut [BinExt; 64]) {
+pub(crate) fn apply_shift_xor_ext(op: ShiftOp, src: &[BinExt], dst: &mut [BinExt; 64]) {
     debug_assert_eq!(src.len(), 64);
     match op {
         ShiftOp::Id => {
@@ -1157,7 +1174,7 @@ fn apply_shift_xor_ext(op: ShiftOp, src: &[BinExt], dst: &mut [BinExt; 64]) {
     }
 }
 
-fn chi_powers_64(chi: BinExt) -> ([BinExt; 64], BinExt) {
+pub(crate) fn chi_powers_64(chi: BinExt) -> ([BinExt; 64], BinExt) {
     let mut p = [BinExt::ZERO; 64];
     let mut cur = BinExt::ONE;
     for slot in &mut p {

@@ -7,37 +7,39 @@ import Dsig.Piop.Core
 import Dsig.Crypto.MicroVoleithAndFoldSound
 
 /-!
-# `Dsig.Crypto.StreamingVoleAndKkt` — Causal `1–4 kHz` Interactive Silent-VOLE Witness Streamer, `SlidingReactionBitmap512`, `Rmfe96_320` Kernel-Gate Binding, & Rigid-Body Contact KKT Soundness
+# `Dsig.Crypto.StreamingVoleAndKkt` — Causal `1–4 kHz` Interactive Silent-VOLE Witness Streamer, `SlidingReactionBitmap512`, `Rmfe96_320` Kernel-Gate Binding, Pipelined Checkpoint Gating, & Bitvector-Refined KKT Soundness
 
-Mechanizes the full cryptographic and physical soundness of `crates/dsig-slab/src/streaming_vole.rs`:
+Formalizes the core cryptographic, protocol state-machine, and bitvector-to-integer refinement
+invariants of `crates/dsig-slab/src/streaming_vole.rs`:
 
 1. **`SlidingReactionBitmap512` Strict At-Most-Once Soundness (`sliding_bitmap_at_most_once_sound`,
-   `sliding_bitmap_out_of_order_live`, `#tooth tooth_sliding_bitmap_without_clear_corrupts_window`,
-   `#tooth tooth_sliding_bitmap_replayed_seq_rejected`):**
+   `sliding_bitmap_out_of_order_live`, `tooth_bitmap_u64max_rejected`,
+   `tooth_sliding_bitmap_without_clear_corrupts_window`, `tooth_sliding_bitmap_replayed_seq_rejected`):**
    Models the exact `64 B` modular 512-bit ring-wheel + exclusive high-water cursor `windowEnd`
-   from `streaming_vole.rs`. Proves over arbitrary out-of-order/adversarial datagram sequences
-   `events : List Nat` that the accepted trace is strictly `Nodup` (no sequence number can ever
-   be consumed twice) and that every unseen in-window sequence number is accepted live.
-2. **Causal `BinExt320` QuickSilver Tick Soundness (`causal_vole_quicksilver_tick_sound`),
-   `K`-Frame Pipelined Rolling MAC + Deterministic Cheat Localization
-   (`causal_vole_pipelined_window_localize`), `Rmfe96_320` Kernel-Projection Gate Soundness
-   (`rmfe96_kernel_projection_sound`, `rmfe96_quicksilver_gate_sound`), & Per-Tick One-Time Mask
-   Hiding (`causal_vole_tick_mask_hiding`, `#tooth tooth_causal_vole_reused_mask_leaks_tick_diff`):**
-   Proves the exact Horner-folded `BinExt320` QuickSilver `2^{-319}` forgery bound per opening
-   (`acceptCount * 2^319 ≤ 2^320`), `K`-frame pipelined rolling MAC soundness and deterministic
-   earliest-fault localization, exact soundness of `phi(a) * phi(b) = phi(1) * phi(c) + r` with
-   `psi(r) = 0` directly over `Dsig.Crypto.RmfeBinExt320.{phi_96_320, psi_96_320}`, and `0`-loss
-   `pRHL` hiding of fresh per-tick `(u*, v*)` masks.
-3. **Multi-Body Rigid Contact KKT Certificate Soundness
-   (`kkt_contact_certificate_conserves_momentum_and_nonpenetration`, `cauchy_schwarz_int`,
-   `#tooth tooth_kkt_penetrating_pair_has_no_separating_plane`,
-   `#tooth tooth_kkt_omitting_nonneg_allows_attractive_cheat`):**
-   Formalizes the exact integer fixed-point multi-body rigid contact + Coulomb friction +
-   separating-axis KKT certificate in arbitrary dimension `D` (`2D` and `3D`) and proves:
-   (a) global discrete momentum conservation with exact Newton's 3rd Law cancellation of internal
-   body-body impulses, (b) exact KKT complementarity dichotomy and zero-friction-when-inactive
-   corollary, and (c) strict geometric non-penetration `‖p'_j - p'_i‖² ≥ (r_i + r_j)²` derived
-   from exact integer Cauchy–Schwarz (`cauchy_schwarz_int`) on the separating-axis planes.
+   (including the Rust `u64::MAX` overflow rejection boundary) and proves strict `Nodup` at-most-once
+   consumption across arbitrary out-of-order datagram sequences.
+2. **Causal `BinExt320` QuickSilver Tick Soundness, Commit-Before-Challenge Transcript Order,
+   `K`-Frame Pipelined Checkpoint Gating (`pipeline_state_machine_checkpoint_verified_only`),
+   `Rmfe96_320` Kernel-Projection Gate Soundness, & One-Time Mask Hiding:**
+   Proves the Horner-folded `BinExt320` QuickSilver `2^{-319}` forgery bound per opening, models
+   commit-before-challenge `gamma` derivation over committed masked wires, proves that pipelined
+   checkpoints can NEVER include unverified buffered ticks (`pending = []` invariant) and that
+   `pending.length ≤ windowK` is preserved across all transitions, proves `Rmfe96_320` kernel-gate
+   soundness, and proves `0`-loss `pRHL` hiding under fresh uniform one-time `(u*, v*)` masks.
+   (Note: the uniform-mask hiding lemma assumes fresh uniform VOLE masks and does not model the
+   computational LPN/SplitMix64 expansion distribution.)
+3. **Bitvector-Refined Multi-Body Rigid Contact KKT Soundness
+   (`kkt_bitvec_euler_wall_refines_int`, `kkt_bitvec_momentum_refines_int`,
+   `kkt_bitvec_sep_normal_13bit_refines_int`,
+   `kkt_contact_certificate_conserves_momentum_and_nonpenetration`, `cauchy_schwarz_int`):**
+   Bridges the exact Rust fixed-width two's-complement bitvector checks (`BitVec 20` Euler/walls,
+   `BitVec 23` momentum, `BitVec 6` normal with lossless `BitVec 13` squared-norm and `BitVec 19`
+   separating dot product) under validated public header ranges to the exact `Int` `KktCertValid`
+   certificate, proving global momentum conservation, KKT complementarity, and strict geometric
+   non-penetration via integer Cauchy–Schwarz — paired with concrete `#tooth` refuters for the
+   `+2^22` translation cheat, the `(-32, 0)` 10-bit vs 13-bit normal-squaring cheat, pre-open
+   pipelined checkpoints, exceeding `windowK`, `u64::MAX` sequence overflow, and consistent
+   zero-gravity Flappy transitions.
 -/
 
 namespace Dsig.Crypto.StreamingVoleAndKkt
@@ -976,6 +978,408 @@ theorem kkt_contact_certificate_conserves_momentum_and_nonpenetration
 
 end KktRigidPhysics
 
+/-! ## 4. Protocol-Level Pipelined Checkpoint Gating, `u64::MAX` Boundary, & Bitvector-to-Int KKT Refinement (`LN-01..03`) -/
+
+section ProtocolAndBitVecRefinement
+
+/-- `u64`-bounded bitmap transition matching Rust `SlidingReactionBitmap512::consume`:
+rejects `seq ≥ 2^64 - 1` (`u64::MAX`) because the exclusive cursor `windowEnd = seq + 1`
+would overflow `u64`. -/
+def consumeU64 (st : ReactionBitmap512) (seq : Nat) : Option ReactionBitmap512 :=
+  if seq ≥ 2 ^ 64 - 1 then none else st.consume seq
+
+#tooth tooth_bitmap_u64max_rejected :
+    -- Rust rejects `u64::MAX = 2^64 - 1` before touching the ring-wheel; `consumeU64` matches it.
+    consumeU64 ReactionBitmap512.empty (2 ^ 64 - 1) = none := by
+  decide
+
+/-- Protocol-level pipelined streaming state separating strictly verified checkpoint state
+`(verifiedTicks, verifiedLog)` from speculative buffered state `(bufferedTicks, bufferedLog)`
+and bounded `pending` window (`SV-01`, `SV-06`, `SV-07`, `LN-02`). -/
+structure PipelineSessionState where
+  windowK : Nat
+  windowId : Nat
+  verifiedTicks : Nat
+  bufferedTicks : Nat
+  pending : List Nat
+  verifiedLog : List Nat
+  bufferedLog : List Nat
+  deriving DecidableEq
+
+def PipelineSessionState.init (windowK : Nat) : PipelineSessionState :=
+  { windowK, windowId := 0, verifiedTicks := 0, bufferedTicks := 0,
+    pending := [], verifiedLog := [], bufferedLog := [] }
+
+/-- Invariant linking speculative buffered state, pending window, and verified checkpoint state. -/
+def PipelineInv (st : PipelineSessionState) : Prop :=
+  st.bufferedTicks = st.verifiedTicks + st.pending.length ∧
+  st.bufferedLog = st.pending ++ st.verifiedLog ∧
+  st.pending.length ≤ st.windowK ∧
+  st.verifiedLog.length = st.verifiedTicks
+
+/-- Buffer one pipelined tick: enforces `pending.length < windowK` (`SV-06`) and leaves
+`verifiedTicks` and `verifiedLog` strictly unchanged (`SV-01`). -/
+def PipelineSessionState.bufferTick (st : PipelineSessionState) (seq : Nat) :
+    Option PipelineSessionState :=
+  if st.pending.length < st.windowK then
+    some { st with
+      bufferedTicks := st.bufferedTicks + 1
+      pending := seq :: st.pending
+      bufferedLog := seq :: st.bufferedLog }
+  else
+    none
+
+/-- Verify the active pipelined window opening: commits `verified ← buffered` ONLY when
+`openingValid = true` and `pending` is non-empty (`SV-01`). -/
+def PipelineSessionState.verifyWindow (st : PipelineSessionState) (openingValid : Bool) :
+    Option PipelineSessionState :=
+  if openingValid && !st.pending.isEmpty then
+    some { st with
+      windowId := st.windowId + 1
+      verifiedTicks := st.bufferedTicks
+      verifiedLog := st.bufferedLog
+      pending := [] }
+  else
+    none
+
+/-- Cold checkpoint freeze gate: strictly refuses whenever `pending` is non-empty (`SV-01`). -/
+def PipelineSessionState.freezeCheckpoint (st : PipelineSessionState) :
+    Option (Nat × Nat × List Nat) :=
+  if st.pending.isEmpty then
+    some (st.windowId, st.verifiedTicks, st.verifiedLog)
+  else
+    none
+
+inductive PipelineEvent where
+  | buffer (seq : Nat)
+  | verifyWin (openingValid : Bool)
+
+def PipelineSessionState.step (st : PipelineSessionState) :
+    PipelineEvent → PipelineSessionState
+  | .buffer seq => (st.bufferTick seq).getD st
+  | .verifyWin ok => (st.verifyWindow ok).getD st
+
+def PipelineSessionState.runEvents (st : PipelineSessionState) (evs : List PipelineEvent) :
+    PipelineSessionState :=
+  evs.foldl PipelineSessionState.step st
+
+theorem pipeline_step_preserves_inv (st : PipelineSessionState) (ev : PipelineEvent)
+    (hInv : PipelineInv st) : PipelineInv (st.step ev) := by
+  obtain ⟨hTicks, hLog, hBound, hVerLen⟩ := hInv
+  cases ev with
+  | buffer seq =>
+    dsimp [PipelineSessionState.step, PipelineSessionState.bufferTick]
+    split
+    · rename_i hlt
+      refine ⟨?_, ?_, ?_, ?_⟩
+      · simp [hTicks]; omega
+      · simp [hLog]
+      · simp; omega
+      · exact hVerLen
+    · exact ⟨hTicks, hLog, hBound, hVerLen⟩
+  | verifyWin ok =>
+    dsimp [PipelineSessionState.step, PipelineSessionState.verifyWindow]
+    split
+    · refine ⟨?_, ?_, ?_, ?_⟩
+      · simp
+      · simp
+      · simp
+      · simp [hLog, hVerLen, hTicks]; omega
+    · exact ⟨hTicks, hLog, hBound, hVerLen⟩
+
+/-- **Pipelined Checkpoint Gating Soundness (`pipeline_state_machine_checkpoint_verified_only`):**
+Across ANY sequence of buffered ticks and window verification attempts (including rejected tampered
+windows), `PipelineInv` holds (`pending.length ≤ windowK`), AND any accepted checkpoint emitted by
+`freezeCheckpoint` has `pending = []` and strictly equals the verified state (zero unverified
+buffered ticks can ever be checkpointed!). -/
+theorem pipeline_state_machine_checkpoint_verified_only (windowK : Nat)
+    (evs : List PipelineEvent) :
+    let st := (PipelineSessionState.init windowK).runEvents evs
+    PipelineInv st ∧
+    (∀ wid ticks log, st.freezeCheckpoint = some (wid, ticks, log) →
+      st.pending = [] ∧ ticks = st.verifiedTicks ∧ ticks = st.bufferedTicks ∧
+      log = st.verifiedLog ∧ log = st.bufferedLog) := by
+  have hInit : PipelineInv (PipelineSessionState.init windowK) := by
+    refine ⟨by simp [PipelineSessionState.init], by simp [PipelineSessionState.init],
+      by simp [PipelineSessionState.init], by simp [PipelineSessionState.init]⟩
+  have hFold : ∀ (l : List PipelineEvent) (s : PipelineSessionState),
+      PipelineInv s → PipelineInv (s.runEvents l) := by
+    intro l
+    induction l with
+    | nil => intro s hs; exact hs
+    | cons e rest ih =>
+      intro s hs
+      exact ih (s.step e) (pipeline_step_preserves_inv s e hs)
+  have hInv := hFold evs (PipelineSessionState.init windowK) hInit
+  refine ⟨hInv, ?_⟩
+  intro wid ticks log hFreeze
+  unfold PipelineSessionState.freezeCheckpoint at hFreeze
+  split at hFreeze
+  · rename_i hEmpty
+    injection hFreeze with hEq
+    have hPenNil : ((PipelineSessionState.init windowK).runEvents evs).pending = [] :=
+      List.isEmpty_iff.mp hEmpty
+    obtain ⟨hTicks, hLog, _, _⟩ := hInv
+    have hWid : wid = ((PipelineSessionState.init windowK).runEvents evs).windowId :=
+      congrArg Prod.fst hEq |>.symm
+    have hT : ticks = ((PipelineSessionState.init windowK).runEvents evs).verifiedTicks :=
+      congrArg (fun p => p.2.1) hEq |>.symm
+    have hL : log = ((PipelineSessionState.init windowK).runEvents evs).verifiedLog :=
+      congrArg (fun p => p.2.2) hEq |>.symm
+    have _ := hWid
+    refine ⟨hPenNil, hT, ?_, hL, ?_⟩
+    · rw [hT, hTicks, hPenNil]; simp
+    · rw [hL, hLog, hPenNil]; simp
+  · cases hFreeze
+
+#tooth tooth_pipelined_pre_open_checkpoint_rejected :
+    -- Buffering a tick in Pipelined mode MUST NOT advance `verifiedTicks` and MUST reject
+    -- `freezeCheckpoint` before `verifyWindow true` succeeds (`SV-01`)!
+    let s1 := (PipelineSessionState.init 8).step (.buffer 13)
+    s1.verifiedTicks = 0 ∧ s1.bufferedTicks = 1 ∧ s1.freezeCheckpoint = none := by
+  decide
+
+#tooth tooth_pipelined_exceeding_window_k_rejected :
+    -- Attempting to buffer a `(K+1)`-th tick into a full `windowK = 2` window returns `none` (`SV-06`).
+    (let s0 := PipelineSessionState.init 2
+     match s0.bufferTick 0 with
+     | some s1 =>
+       match s1.bufferTick 1 with
+       | some s2 => (s2.bufferTick 2).isNone
+       | none => false
+     | none => false) = true := by
+  decide
+
+/-- Commit-before-challenge transcript soundness bridge (`SV-02`, `LN-02`):
+when masked witness payloads `maskedWires` are absorbed into the Fiat–Shamir sponge *before*
+squeezing `gamma`, the wire values (hence the QuickSilver gate vector `gatesOf maskedWires`) are
+fixed independently of `gamma`, directly discharging `causal_vole_quicksilver_tick_sound`. -/
+theorem committed_transcript_fixes_gates_before_gamma {M : Nat} {WirePayload : Type}
+    (gatesOf : WirePayload → Fin M → AndGate BinExt320)
+    (maskedWires : WirePayload) (j : Fin M)
+    (hFault : CommRingOps.mul (gatesOf maskedWires j).a (gatesOf maskedWires j).b ≠
+      (gatesOf maskedWires j).c)
+    (uStar vStar : BinExt320)
+    (adv : BinExt320 → BinExt320 × BinExt320) :
+    (BinExt320.elems.map fun gamma =>
+      (BinExt320.elems.filter fun delta =>
+        decide (qsAccepts M (gatesOf maskedWires) (hornerWeights M gamma) uStar vStar
+          (adv gamma).1 (adv gamma).2 delta)).length).sum ≤ (M + 1) * 2 ^ 320 :=
+  ((causal_vole_quicksilver_tick_sound M (gatesOf maskedWires) uStar vStar).2 j hFault adv).2
+
+/-! ### Bitvector-to-Exact-`Int` Refinement for Fixed-Width KKT Arithmetic (`LN-01`, `KKT-01`, `KKT-02`) -/
+
+private theorem int_abs_mul_le {a b A B : Int} (hA : 0 ≤ A) (hB : 0 ≤ B)
+    (ha : -A ≤ a ∧ a ≤ A) (hb : -B ≤ b ∧ b ≤ B) :
+    -(A * B) ≤ a * b ∧ a * b ≤ A * B := by
+  have hAB : 0 ≤ A * B := Int.mul_nonneg hA hB
+  rcases Int.le_total 0 a with ha0 | ha0 <;> rcases Int.le_total 0 b with hb0 | hb0
+  · have h := Int.mul_le_mul ha.2 hb.2 hb0 hA
+    have h0 := Int.mul_nonneg ha0 hb0
+    omega
+  · have hnb : 0 ≤ -b := by omega
+    have h := Int.mul_le_mul ha.2 (show -b ≤ B by omega) hnb hA
+    have h0 : 0 ≤ a * (-b) := Int.mul_nonneg ha0 hnb
+    have hneg : a * (-b) = -(a * b) := Int.mul_neg a b
+    omega
+  · have hna : 0 ≤ -a := by omega
+    have h := Int.mul_le_mul (show -a ≤ A by omega) hb.2 hb0 hA
+    have h0 : 0 ≤ (-a) * b := Int.mul_nonneg hna hb0
+    have hneg : (-a) * b = -(a * b) := Int.neg_mul a b
+    omega
+  · have hna : 0 ≤ -a := by omega
+    have hnb : 0 ≤ -b := by omega
+    have h := Int.mul_le_mul (show -a ≤ A by omega) (show -b ≤ B by omega) hnb hA
+    have h0 : 0 ≤ (-a) * (-b) := Int.mul_nonneg hna hnb
+    have hpos : (-a) * (-b) = a * b := Int.neg_mul_neg a b
+    omega
+
+private theorem int_sq_le_256_bounds {x : Int} (h : x * x ≤ 256) :
+    -16 ≤ x ∧ x ≤ 16 := by
+  constructor
+  · by_cases hlt : x ≤ -17
+    · have hnx : 17 ≤ -x := by omega
+      have hsq : 17 * 17 ≤ (-x) * (-x) := Int.mul_le_mul hnx hnx (by decide) (by omega)
+      rw [Int.neg_mul_neg] at hsq
+      omega
+    · omega
+  · by_cases hgt : 17 ≤ x
+    · have hsq : 17 * 17 ≤ x * x := Int.mul_le_mul hgt hgt (by decide) (by omega)
+      omega
+    · omega
+
+private theorem two_pow_pos_int (k : Nat) : (0 : Int) < (2 : Int) ^ k := by
+  induction k with
+  | zero => decide
+  | succ n ih =>
+    rw [Int.pow_succ]
+    omega
+
+private theorem two_pow_nat_coe (k : Nat) : ((2 ^ k : Nat) : Int) = (2 : Int) ^ k := by
+  induction k with
+  | zero => rfl
+  | succ n ih =>
+    rw [Nat.pow_succ, Int.pow_succ, Int.natCast_mul, ih]
+    rfl
+
+theorem bvToInt_ofInt_exact {W : Nat} (hW : 0 < W) (x : Int)
+    (hLo : -(2 ^ (W - 1) : Int) ≤ x) (hHi : x < (2 ^ (W - 1) : Int)) :
+    (BitVec.ofInt W x).toInt = x ∧ ((BitVec.ofInt W x).msb = false ↔ 0 ≤ x) := by
+  have hMod : (BitVec.ofInt W x).toInt = x := by
+    rw [BitVec.toInt_ofInt]
+    have hPos : (0 : Int) < (2 : Int) ^ (W - 1) := two_pow_pos_int (W - 1)
+    have hDiv : ((2 ^ W : Nat) : Int) = 2 * (2 ^ (W - 1) : Int) := by
+      cases W with
+      | zero => omega
+      | succ k =>
+        simp only [Nat.add_sub_cancel]
+        rw [two_pow_nat_coe, Int.pow_succ]
+        omega
+    unfold Int.bmod
+    by_cases hx0 : 0 ≤ x
+    · have hEm : x % ((2 ^ W : Nat) : Int) = x := Int.emod_eq_of_lt hx0 (by omega)
+      dsimp only []
+      rw [hEm]
+      split
+      · rfl
+      · rename_i hge; omega
+    · have hEm : x % ((2 ^ W : Nat) : Int) = x + ((2 ^ W : Nat) : Int) := by
+        have h1 : (x + ((2 ^ W : Nat) : Int)) % ((2 ^ W : Nat) : Int) = x + ((2 ^ W : Nat) : Int) :=
+          Int.emod_eq_of_lt (by omega) (by omega)
+        rw [Int.add_emod_right] at h1
+        exact h1
+      dsimp only []
+      rw [hEm]
+      split
+      · rename_i hlt; omega
+      · omega
+  refine ⟨hMod, ?_⟩
+  rw [BitVec.msb_eq_toInt, hMod]
+  constructor
+  · intro h
+    cases hlt : decide (x < 0)
+    · have := of_decide_eq_false hlt; omega
+    · rw [hlt] at h; cases h
+  · intro hge
+    have hnot : ¬ (x < 0) := by omega
+    simp [hnot]
+
+private theorem bv_ofInt_sub_eq (n : Nat) (x y : Int) :
+    BitVec.ofInt n x - BitVec.ofInt n y = BitVec.ofInt n (x - y) := by
+  rw [BitVec.sub_eq_add_neg, ← BitVec.ofInt_neg, ← BitVec.ofInt_add]
+  rfl
+
+/-- **KKT Batch 1 Bitvector Refinement (`kkt_bitvec_euler_wall_refines_int`, `KKT-01`, `LN-01`):**
+Under the validated public header bounds (`0 ≤ px, px' ≤ 131072`, `-16384 ≤ vx' ≤ 16384`,
+`1 ≤ r ≤ 32768`), passing the Rust `W_POS = 20`-bit signed two's-complement Euler and wall checks
+implies exact unbounded `Int` Euler integration (`px' = px + vx'`) and exact wall non-penetration
+(`r ≤ px' ∧ px' ≤ 131072 - r`), with zero modular wraparound! -/
+theorem kkt_bitvec_euler_wall_refines_int (px px' vx' r : Int)
+    (hPx : 0 ≤ px ∧ px ≤ 131072) (hPx' : 0 ≤ px' ∧ px' ≤ 131072)
+    (hVx' : -16384 ≤ vx' ∧ vx' ≤ 16384) (hR : 1 ≤ r ∧ r ≤ 32768)
+    (hEulerBv : BitVec.ofInt 20 px + BitVec.ofInt 20 vx' = BitVec.ofInt 20 px')
+    (hWallLoBv : (BitVec.ofInt 20 px' - BitVec.ofInt 20 r).msb = false)
+    (hWallHiBv : (BitVec.ofInt 20 (131072 - r) - BitVec.ofInt 20 px').msb = false) :
+    px' = px + vx' ∧ r ≤ px' ∧ px' ≤ 131072 - r := by
+  have hAdd : BitVec.ofInt 20 px + BitVec.ofInt 20 vx' = BitVec.ofInt 20 (px + vx') :=
+    (BitVec.ofInt_add (n := 20) (x := px) (y := vx')).symm
+  rw [hAdd] at hEulerBv
+  have hE1 := (bvToInt_ofInt_exact (W := 20) (by decide) (px + vx') (by omega) (by omega)).1
+  have hE2 := (bvToInt_ofInt_exact (W := 20) (by decide) px' (by omega) (by omega)).1
+  have hEuler : px' = px + vx' := by
+    have := congrArg BitVec.toInt hEulerBv
+    rw [hE1, hE2] at this
+    exact this.symm
+  rw [bv_ofInt_sub_eq] at hWallLoBv
+  have hLo : 0 ≤ px' - r :=
+    ((bvToInt_ofInt_exact (W := 20) (by decide) (px' - r) (by omega) (by omega)).2).mp hWallLoBv
+  rw [bv_ofInt_sub_eq] at hWallHiBv
+  have hHi : 0 ≤ (131072 - r) - px' :=
+    ((bvToInt_ofInt_exact (W := 20) (by decide) ((131072 - r) - px') (by omega) (by omega)).2).mp hWallHiBv
+  exact ⟨hEuler, by omega, by omega⟩
+
+/-- **KKT Batch 3 Bitvector Refinement (`kkt_bitvec_momentum_refines_int`, `KKT-01`, `LN-01`):**
+Under validated header mass/velocity bounds (`m ∈ {1, 2, 4}`, `|v|, |v'| ≤ 16384`, `|g| ≤ 8`) and
+bounded contact impulse sum (`|netF| ≤ 982560`), passing the Rust `W_MOM = 23`-bit equality
+implies exact unbounded `Int` discrete momentum conservation `m * (v' - v - g) = 4 * netF`! -/
+theorem kkt_bitvec_momentum_refines_int (m v v' g netF : Int)
+    (hM : 1 ≤ m ∧ m ≤ 4) (hV : -16384 ≤ v ∧ v ≤ 16384) (hV' : -16384 ≤ v' ∧ v' ≤ 16384)
+    (hG : -8 ≤ g ∧ g ≤ 8) (hF : -982560 ≤ netF ∧ netF ≤ 982560)
+    (hMomBv : BitVec.ofInt 23 (m * (v' - v - g)) = BitVec.ofInt 23 (4 * netF)) :
+    m * (v' - v - g) = 4 * netF := by
+  have hMul := int_abs_mul_le (a := m) (b := v' - v - g) (A := 4) (B := 32776)
+    (by decide) (by decide) (by omega) (by omega)
+  have h1 := (bvToInt_ofInt_exact (W := 23) (by decide) (m * (v' - v - g)) (by omega) (by omega)).1
+  have h2 := (bvToInt_ofInt_exact (W := 23) (by decide) (4 * netF) (by omega) (by omega)).1
+  have := congrArg BitVec.toInt hMomBv
+  rw [h1, h2] at this
+  exact this
+
+/-- **KKT Batch 4 Bitvector Refinement (`kkt_bitvec_sep_normal_13bit_refines_int`, `KKT-02`, `LN-01`):**
+With `W_N = 6` (`nx, ny ∈ [-32, 31]`), lossless 12-bit squaring zero-extended into `W_NSQ = 13`
+signed bits, and `W_DOT = 19`-bit signed dot product (`|dx_c|, |dy_c| ≤ 2048`, `0 ≤ req_c ≤ 20000`),
+passing the Rust sign-bit checks implies exact unbounded `Int`:
+1. `nx * nx + ny * ny ≤ 256` (strictly ruling out `(-32, 0)`!), AND
+2. `req_c ≤ nx * dx_c + ny * dy_c`! -/
+theorem kkt_bitvec_sep_normal_13bit_refines_int (nx ny dx_c dy_c req_c : Int)
+    (hNx : -32 ≤ nx ∧ nx ≤ 31) (hNy : -32 ≤ ny ∧ ny ≤ 31)
+    (hDx : -2048 ≤ dx_c ∧ dx_c ≤ 2048) (hDy : -2048 ≤ dy_c ∧ dy_c ≤ 2048)
+    (hReq : 0 ≤ req_c ∧ req_c ≤ 20000)
+    (hNormBv : (BitVec.ofInt 13 (256 - (nx * nx + ny * ny))).msb = false)
+    (hDotBv : (BitVec.ofInt 19 (nx * dx_c + ny * dy_c - req_c)).msb = false) :
+    nx * nx + ny * ny ≤ 256 ∧ (-16 ≤ nx ∧ nx ≤ 16) ∧ (-16 ≤ ny ∧ ny ≤ 16) ∧
+    req_c ≤ nx * dx_c + ny * dy_c := by
+  have hNxSq : 0 ≤ nx * nx ∧ nx * nx ≤ 1024 :=
+    ⟨int_mul_self_nonneg nx, (int_abs_mul_le (A := 32) (B := 32) (by decide) (by decide) (by omega) (by omega)).2⟩
+  have hNySq : 0 ≤ ny * ny ∧ ny * ny ≤ 1024 :=
+    ⟨int_mul_self_nonneg ny, (int_abs_mul_le (A := 32) (B := 32) (by decide) (by decide) (by omega) (by omega)).2⟩
+  have hNormSlack : 0 ≤ 256 - (nx * nx + ny * ny) :=
+    ((bvToInt_ofInt_exact (W := 13) (by decide) (256 - (nx * nx + ny * ny))
+      (by omega) (by omega)).2).mp hNormBv
+  have hNorm : nx * nx + ny * ny ≤ 256 := by omega
+  have hNxBnd : -16 ≤ nx ∧ nx ≤ 16 := int_sq_le_256_bounds (by omega)
+  have hNyBnd : -16 ≤ ny ∧ ny ≤ 16 := int_sq_le_256_bounds (by omega)
+  have hPx := int_abs_mul_le (a := nx) (b := dx_c) (A := 16) (B := 2048)
+    (by decide) (by decide) hNxBnd hDx
+  have hPy := int_abs_mul_le (a := ny) (b := dy_c) (A := 16) (B := 2048)
+    (by decide) (by decide) hNyBnd hDy
+  have hDotSlack : 0 ≤ nx * dx_c + ny * dy_c - req_c :=
+    ((bvToInt_ofInt_exact (W := 19) (by decide) (nx * dx_c + ny * dy_c - req_c)
+      (by omega) (by omega)).2).mp hDotBv
+  exact ⟨hNorm, hNxBnd, hNyBnd, by omega⟩
+
+#tooth tooth_kkt_19bit_2pow22_translation_cheat :
+    -- Concrete KKT-01 refuter: without range validation, shifting every body by `+2^22` aliases
+    -- identically in 19-bit wall arithmetic and vanishes mod `2^22` in 22-bit momentum, yet
+    -- escapes the `[0, 131072]` arena (`18000 + 2^22 > 131072`)!
+    BitVec.ofInt 19 (18000 + 2 ^ 22) = BitVec.ofInt 19 18000 ∧
+    BitVec.ofInt 22 (4 * (2 ^ 22)) = 0#22 ∧
+    (18000 + 2 ^ 22 : Int) > 131072 := by
+  decide
+
+#tooth tooth_kkt_10bit_square_drops_neg32_13bit_rejects :
+    -- Concrete KKT-02 refuter: 10-bit unsigned squaring truncates `(-32)^2 = 1024` to `0`, making
+    -- `256 - 0 >= 0` pass while `(-32) * (-64) = 2048 >= 2022` hides deep overlap (`dx=-4096`, `r_sum=8000`).
+    -- Widening to 13-bit signed (`W_NSQ = 13`) makes `256 - 1024 = -768` have `msb = true` (REJECTED)!
+    BitVec.ofNat 10 (32 * 32) = 0#10 ∧
+    (BitVec.ofInt 10 256 - BitVec.ofNat 10 (32 * 32)).msb = false ∧
+    (BitVec.ofInt 13 (256 - ((-32 : Int) * (-32) + 0 * 0))).msb = true := by
+  decide
+
+/-- Flappy DREGGon deterministic Q16.16 vertical acceleration law (`GRAVITY_Q16 = 540`,
+`WIND_UPDRAFT_Q16 = -680`, `WIND_DOWNDRAFT_Q16 = +460`). -/
+def flappyAccel (inUpdraft inDowndraft : Bool) : Int :=
+  540 + (if inUpdraft then -680 else 0) + (if inDowndraft then 460 else 0)
+
+#tooth tooth_flappy_zero_gravity_cheat_rejected :
+    -- Under the real gravity + wind law (`FD-03`), NO combination of wind flags yields `accel = 0`,
+    -- so a consistent zero-gravity transition (`vy_next = vy_base` while unclamped) is impossible!
+    ∀ (inUpdraft inDowndraft : Bool), flappyAccel inUpdraft inDowndraft ≠ 0 := by
+  intro u d
+  cases u <;> cases d <;> decide
+
+end ProtocolAndBitVecRefinement
+
 end Dsig.Crypto.StreamingVoleAndKkt
 
 #assert_std_axioms
@@ -998,3 +1402,16 @@ end Dsig.Crypto.StreamingVoleAndKkt
   Dsig.Crypto.StreamingVoleAndKkt.kkt_contact_certificate_conserves_momentum_and_nonpenetration
   Dsig.Crypto.StreamingVoleAndKkt.tooth_kkt_penetrating_pair_has_no_separating_plane
   Dsig.Crypto.StreamingVoleAndKkt.tooth_kkt_omitting_nonneg_allows_attractive_cheat
+  Dsig.Crypto.StreamingVoleAndKkt.tooth_bitmap_u64max_rejected
+  Dsig.Crypto.StreamingVoleAndKkt.pipeline_step_preserves_inv
+  Dsig.Crypto.StreamingVoleAndKkt.pipeline_state_machine_checkpoint_verified_only
+  Dsig.Crypto.StreamingVoleAndKkt.tooth_pipelined_pre_open_checkpoint_rejected
+  Dsig.Crypto.StreamingVoleAndKkt.tooth_pipelined_exceeding_window_k_rejected
+  Dsig.Crypto.StreamingVoleAndKkt.committed_transcript_fixes_gates_before_gamma
+  Dsig.Crypto.StreamingVoleAndKkt.bvToInt_ofInt_exact
+  Dsig.Crypto.StreamingVoleAndKkt.kkt_bitvec_euler_wall_refines_int
+  Dsig.Crypto.StreamingVoleAndKkt.kkt_bitvec_momentum_refines_int
+  Dsig.Crypto.StreamingVoleAndKkt.kkt_bitvec_sep_normal_13bit_refines_int
+  Dsig.Crypto.StreamingVoleAndKkt.tooth_kkt_19bit_2pow22_translation_cheat
+  Dsig.Crypto.StreamingVoleAndKkt.tooth_kkt_10bit_square_drops_neg32_13bit_rejects
+  Dsig.Crypto.StreamingVoleAndKkt.tooth_flappy_zero_gravity_cheat_rejected

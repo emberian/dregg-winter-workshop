@@ -185,7 +185,13 @@
 
             <div class="card-actions stack">
               <button id="btn-seal-proof" class="btn-accent">⚡ Seal Post-Quantum Run Proof</button>
+              <button id="btn-export-proof" class="btn-secondary" disabled>📦 Export Portable FDRP0002 Proof</button>
+              <button id="btn-claim-bounty" class="btn-primary" disabled>💸 Submit Claim to /v1/flappy/bounty</button>
               <button id="btn-tamper-score" class="btn-danger" disabled>🧪 Tamper Test: DevTools score=9999</button>
+            </div>
+            <div class="hash-row">
+              <span>Claim Endpoint</span>
+              <input id="input-claim-url" type="text" value="http://127.0.0.1:47920/v1/flappy/bounty" aria-label="Flappy bounty claim endpoint" style="width:100%;font-size:11px;padding:3px 6px;background:#100d20;color:#d6d2f0;border:1px solid rgba(46,242,255,0.28);border-radius:4px;" />
             </div>
 
             <div id="proof-result" class="proof-box hidden">
@@ -211,6 +217,7 @@
               </div>
             </div>
 
+            <div id="claim-result" class="probe-out hidden"></div>
             <div id="tamper-result" class="probe-out hidden"></div>
           </div>
         </aside>
@@ -271,7 +278,7 @@
             <div class="bounty-editor">
               <label>
                 <span>Bounty Pot (DRG)</span>
-                <input id="input-bounty-drg" type="number" min="0" max="100000" step="10" value="250" />
+                <input id="input-bounty-drg" type="text" inputmode="decimal" value="250" />
               </label>
               <button id="btn-apply-bounty" class="btn-primary">Bind Bounty Escrow</button>
             </div>

@@ -39,21 +39,34 @@ pub enum TileKind {
     ExitGate = 10,
 }
 
+/// Exact unpadded URL-safe Base64 character length for 384 packed tile bytes (`384 * 4 / 3`).
+pub const FD1_ENCODED_LEN: usize = (GRID_CELLS / 2) * 4 / 3;
+
 impl TileKind {
+    /// Strict canonical nibble decoder: accepts ONLY `0..=10`, rejecting unknown tile codes (`W5_04 #17`).
+    #[inline]
+    pub const fn try_from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Empty),
+            1 => Some(Self::Obsidian),
+            2 => Some(Self::Updraft),
+            3 => Some(Self::Downdraft),
+            4 => Some(Self::CrumblingAsh),
+            5 => Some(Self::PortalAIn),
+            6 => Some(Self::PortalAOut),
+            7 => Some(Self::PortalBIn),
+            8 => Some(Self::PortalBOut),
+            9 => Some(Self::Crystal),
+            10 => Some(Self::ExitGate),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Obsidian,
-            2 => Self::Updraft,
-            3 => Self::Downdraft,
-            4 => Self::CrumblingAsh,
-            5 => Self::PortalAIn,
-            6 => Self::PortalAOut,
-            7 => Self::PortalBIn,
-            8 => Self::PortalBOut,
-            9 => Self::Crystal,
-            10 => Self::ExitGate,
-            _ => Self::Empty,
+        match Self::try_from_u8(v) {
+            Some(k) => k,
+            None => Self::Empty,
         }
     }
 
@@ -159,18 +172,30 @@ impl DungeonGrid {
         format!("FD1:{}", base64_url_encode(&packed))
     }
 
-    /// Decode compact `"FD1:..."` level string into a `DungeonGrid`.
+    /// Decode compact canonical `"FD1:..."` level string into a `DungeonGrid`.
+    ///
+    /// Enforces exact 512-char unpadded URL-safe Base64 length *before* any allocation, rejects
+    /// `=` padding and standard `+`/`/` alphabets, and rejects non-canonical tile nibbles `11..=15`
+    /// (`W5_04 #17`).
     pub fn decode_compact(code: &str, name: impl Into<String>) -> Result<Self, String> {
         let trimmed = code.trim();
         let body = trimmed.strip_prefix("FD1:").ok_or("Level code must start with FD1:")?;
-        let packed = base64_url_decode(body)?;
-        if packed.len() != GRID_CELLS / 2 {
-            return Err(format!("Expected {} packed bytes, got {}", GRID_CELLS / 2, packed.len()));
+        if body.len() != FD1_ENCODED_LEN {
+            return Err(format!(
+                "Canonical FD1 body must be exactly {} chars, got {}",
+                FD1_ENCODED_LEN,
+                body.len()
+            ));
         }
+        let packed = base64_url_decode_exact_384(body)?;
         let mut tiles = [0u8; GRID_CELLS];
         for (i, &b) in packed.iter().enumerate() {
-            tiles[2 * i] = TileKind::from_u8(b & 0x0F).as_u8();
-            tiles[2 * i + 1] = TileKind::from_u8((b >> 4) & 0x0F).as_u8();
+            let lo = TileKind::try_from_u8(b & 0x0F)
+                .ok_or_else(|| format!("Invalid tile nibble {} at cell {}", b & 0x0F, 2 * i))?;
+            let hi = TileKind::try_from_u8((b >> 4) & 0x0F)
+                .ok_or_else(|| format!("Invalid tile nibble {} at cell {}", (b >> 4) & 0x0F, 2 * i + 1))?;
+            tiles[2 * i] = lo.as_u8();
+            tiles[2 * i + 1] = hi.as_u8();
         }
         Ok(Self { name: name.into(), tiles })
     }
@@ -408,7 +433,12 @@ impl DungeonMerkleTree {
         Self { level0, level1, level2, root }
     }
 
-    pub fn open_column(&self, col: usize, tiles: &[u8; GRID_CELLS]) -> ColumnRevealPacket {
+    /// Open column `col` with a 4-ary Merkle authentication path, returning `None` for any out-of-range
+    /// index `col >= GRID_W` instead of panicking (`W5_04 #17`).
+    pub fn open_column(&self, col: usize, tiles: &[u8; GRID_CELLS]) -> Option<ColumnRevealPacket> {
+        if col >= GRID_W {
+            return None;
+        }
         let mut col_tiles = [0u8; GRID_H];
         col_tiles.copy_from_slice(&tiles[col * GRID_H..(col + 1) * GRID_H]);
 
@@ -423,7 +453,7 @@ impl DungeonMerkleTree {
         let p2 = (g1 & 3) as u8;
         let s2 = gather_siblings(&self.level2[0..4], p2 as usize);
 
-        ColumnRevealPacket {
+        Some(ColumnRevealPacket {
             col,
             tiles: col_tiles,
             path: [
@@ -431,7 +461,7 @@ impl DungeonMerkleTree {
                 QuadMerkleStep { pos: p1, siblings: s1 },
                 QuadMerkleStep { pos: p2, siblings: s2 },
             ],
-        }
+        })
     }
 }
 
@@ -480,12 +510,36 @@ pub fn verify_column_reveal(expected_root: &[u8; 32], pkt: &ColumnRevealPacket) 
     }
 }
 
-/// Dungeon Keeper: holds the secret full tile array + 4-ary Merkle tree and serves
-/// authenticated column reveals only on demand inside `[0 ..= player_col + VISION_RADIUS]`.
-#[derive(Clone, Debug)]
+/// Dungeon Keeper: holds the secret full tile array + 4-ary Merkle tree and enforces
+/// frustum-horizon authorization on every column reveal (`[0 ..= player_col + VISION_RADIUS]`).
+///
+/// Note (`FD-08` / `FUNGUS-05`): when instantiated inside the player's browser WASM module, fog of
+/// war provides honest-client presentation isolation and authenticates every revealed column
+/// against `DungeonMerkleRoot`; adversarial fog withholding requires hosting `DungeonKeeper` on an
+/// independent remote server outside the player's trust domain.
+#[derive(Clone)]
 pub struct DungeonKeeper {
     secret_tiles: [u8; GRID_CELLS],
     tree: DungeonMerkleTree,
+}
+
+impl core::fmt::Debug for DungeonKeeper {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DungeonKeeper")
+            .field("root", &self.tree.root)
+            .field("secret_tiles", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for DungeonKeeper {
+    fn drop(&mut self) {
+        for slot in &mut self.secret_tiles {
+            // SAFETY: valid writable reference to `u8`.
+            unsafe { core::ptr::write_volatile(slot, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl DungeonKeeper {
@@ -499,18 +553,40 @@ impl DungeonKeeper {
         self.tree.root
     }
 
-    pub fn reveal_column(&self, col: usize) -> Option<ColumnRevealPacket> {
+    /// Reveal column `col` strictly authorized against `(player_col, fog_enabled)` (`W5_04 #16`).
+    pub fn reveal_column_authorized(
+        &self,
+        col: usize,
+        player_col: usize,
+        fog_enabled: bool,
+    ) -> Result<ColumnRevealPacket, String> {
         if col >= GRID_W {
-            return None;
+            return Err(format!("Column {col} out of bounds (GRID_W={GRID_W})"));
         }
-        Some(self.tree.open_column(col, &self.secret_tiles))
+        if fog_enabled {
+            let max_allowed = player_col.saturating_add(VISION_RADIUS).min(GRID_W - 1);
+            if col > max_allowed {
+                return Err(format!(
+                    "Fog-of-War authorization denied: col {col} exceeds frustum horizon {max_allowed}"
+                ));
+            }
+        }
+        self.tree
+            .open_column(col, &self.secret_tiles)
+            .ok_or_else(|| format!("Column {col} out of bounds"))
     }
 
     /// Deliberately forge a bait-and-switch packet for column `col` (flipping one tile without
-    /// changing the committed `DungeonMerkleRoot`), used by the interactive Keeper cheat test!
-    pub fn forge_tampered_reveal(&self, col: usize) -> Option<ColumnRevealPacket> {
-        let mut pkt = self.reveal_column(col)?;
-        // Mutate middle row tile to Obsidian (or Empty if already Obsidian)
+    /// changing the committed `DungeonMerkleRoot`), used strictly for interactive Merkle verification
+    /// demonstrations and negative tests.
+    pub fn forge_tampered_reveal_within_frustum(
+        &self,
+        col: usize,
+        player_col: usize,
+    ) -> Option<ColumnRevealPacket> {
+        let max_allowed = player_col.saturating_add(VISION_RADIUS).min(GRID_W - 1);
+        let safe_col = col.min(max_allowed);
+        let mut pkt = self.tree.open_column(safe_col, &self.secret_tiles)?;
         let r = 5;
         pkt.tiles[r] = if pkt.tiles[r] == TileKind::Obsidian.as_u8() {
             TileKind::Empty.as_u8()
@@ -561,8 +637,29 @@ impl PlayerFrustumView {
         self.revealed_mask.count_ones()
     }
 
-    /// Verify and accept a Keeper column reveal packet. Rejects any bait-and-switch mismatch!
-    pub fn accept_reveal(&mut self, pkt: &ColumnRevealPacket) -> Result<(), String> {
+    /// Verify and accept a Keeper column reveal packet, enforcing BOTH frustum-horizon authorization
+    /// (when `fog_enabled`) AND 4-ary `TurboSHAKE256` Merkle root inclusion (`W5_04 #16`).
+    pub fn accept_reveal_for_player(
+        &mut self,
+        pkt: &ColumnRevealPacket,
+        player_col: usize,
+    ) -> Result<(), String> {
+        if pkt.col >= GRID_W {
+            self.merkle_rejects += 1;
+            return Err(format!("Reveal column {} out of bounds", pkt.col));
+        }
+        if self.fog_enabled {
+            let max_allowed = player_col.saturating_add(VISION_RADIUS).min(GRID_W - 1);
+            if pkt.col > max_allowed {
+                self.merkle_rejects += 1;
+                let msg = format!(
+                    "FRUSTUM HORIZON VIOLATION: col {} exceeds authorized horizon {}",
+                    pkt.col, max_allowed
+                );
+                self.last_alert = msg.clone();
+                return Err(msg);
+            }
+        }
         match verify_column_reveal(&self.committed_root, pkt) {
             Ok(_) => {
                 let base = pkt.col * GRID_H;
@@ -599,17 +696,16 @@ impl PlayerFrustumView {
         let mut newly_revealed = 0u32;
         for c in 0..=max_col {
             if !self.is_revealed(c) {
-                if let Some(pkt) = keeper.reveal_column(c) {
-                    self.accept_reveal(&pkt)?;
-                    newly_revealed += 1;
-                }
+                let pkt = keeper.reveal_column_authorized(c, player_col, self.fog_enabled)?;
+                self.accept_reveal_for_player(&pkt, player_col)?;
+                newly_revealed += 1;
             }
         }
         Ok(newly_revealed)
     }
 }
 
-// Minimal dependency-free URL-safe Base64 encoder/decoder for compact level codes.
+// Strict canonical URL-safe unpadded Base64 encoder/decoder (`W5_04 #17`).
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 pub fn base64_url_encode(input: &[u8]) -> String {
@@ -637,45 +733,41 @@ pub fn base64_url_encode(input: &[u8]) -> String {
     out
 }
 
-pub fn base64_url_decode(input: &str) -> Result<Vec<u8>, String> {
+#[inline]
+fn decode_b64_url_char(b: u8) -> Result<u8, String> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'-' => Ok(62),
+        b'_' => Ok(63),
+        _ => Err(format!("Non-canonical base64url character 0x{b:02x}")),
+    }
+}
+
+/// Zero-allocation strict unpadded URL-safe Base64 decoder for exactly `512` chars -> `384` bytes.
+pub fn base64_url_decode_exact_384(input: &str) -> Result<[u8; GRID_CELLS / 2], String> {
     let bytes = input.as_bytes();
-    let mut vals = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        if b == b'=' {
-            continue;
-        }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => return Err(format!("Invalid base64 character '{}'", b as char)),
-        };
-        vals.push(v);
+    if bytes.len() != FD1_ENCODED_LEN {
+        return Err(format!(
+            "Expected exactly {FD1_ENCODED_LEN} canonical base64url chars, got {}",
+            bytes.len()
+        ));
     }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut i = 0;
-    while i + 4 <= vals.len() {
-        let n = ((vals[i] as u32) << 18)
-            | ((vals[i + 1] as u32) << 12)
-            | ((vals[i + 2] as u32) << 6)
-            | (vals[i + 3] as u32);
-        out.push((n >> 16) as u8);
-        out.push(((n >> 8) & 0xFF) as u8);
-        out.push((n & 0xFF) as u8);
+    let mut out = [0u8; GRID_CELLS / 2];
+    let mut i = 0usize;
+    let mut o = 0usize;
+    while i < FD1_ENCODED_LEN {
+        let v0 = decode_b64_url_char(bytes[i])? as u32;
+        let v1 = decode_b64_url_char(bytes[i + 1])? as u32;
+        let v2 = decode_b64_url_char(bytes[i + 2])? as u32;
+        let v3 = decode_b64_url_char(bytes[i + 3])? as u32;
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out[o] = (n >> 16) as u8;
+        out[o + 1] = ((n >> 8) & 0xFF) as u8;
+        out[o + 2] = (n & 0xFF) as u8;
         i += 4;
-    }
-    let rem = vals.len() - i;
-    if rem == 2 {
-        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
-        out.push((n >> 16) as u8);
-    } else if rem == 3 {
-        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12) | ((vals[i + 2] as u32) << 6);
-        out.push((n >> 16) as u8);
-        out.push(((n >> 8) & 0xFF) as u8);
-    } else if rem == 1 {
-        return Err("Truncated base64 input".into());
+        o += 3;
     }
     Ok(out)
 }

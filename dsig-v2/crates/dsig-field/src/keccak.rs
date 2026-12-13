@@ -16,9 +16,10 @@ use crate::ext5::Ext5;
 use crate::fp::{Fp, P};
 
 pub use simd::{
-    KeccakBackend, hash_addressed_nodes48_batch, hash_nodes32_batch, hash_nodes_batch,
+    KeccakBackend, NodeBatchError, hash_addressed_nodes48_batch, hash_nodes32_batch, hash_nodes_batch,
     hash_nodes_batch_n, hash_salted_nodes_batch, keccak_p12_batch, keccak_p12_x4_portable,
-    keccak_p12_x4_transposed,
+    keccak_p12_x4_transposed, try_hash_addressed_nodes48_batch, try_hash_nodes_batch_n,
+    try_hash_salted_nodes_batch,
 };
 #[cfg(target_arch = "x86_64")]
 pub use simd::keccak_p12_x4_avx2_transposed;

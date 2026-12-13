@@ -106,11 +106,12 @@ pub use slab_circuit::{
 };
 pub use slab::{Bits, Claim, CoProver, CoVerifier, OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
 pub use streaming_vole::{
-    BitWireId, BitmapError, FrozenCheckpointProof, PipelinedWindowOpening,
-    ReactionBitmapCheckpoint, RingBufferStats, Rmfe96CircuitOps, Rmfe96ProverFrame,
-    Rmfe96VerifierFrame, RmfeTickPacket, RmfeWireId, SilentVoleConfig, SlidingReactionBitmap512,
-    StreamingVoleError, StreamingVoleProver, StreamingVoleSession, StreamingVoleVerifier,
-    TickDisputeOpening, TickVerifyOutcome, VerifyMode, WordTickPacket, verify_frozen_checkpoint,
+    BitWireId, BitmapError, FrozenCheckpointProof, OrderPolicy, PipelineWindowReceipt,
+    PipelinedWindowOpening, ReactionBitmapCheckpoint, RingBufferStats, Rmfe96CircuitOps,
+    Rmfe96ProverFrame, Rmfe96VerifierFrame, RmfeTickPacket, RmfeWireId, SilentVoleConfig,
+    SlidingReactionBitmap512, StreamingVoleError, StreamingVoleProver, StreamingVoleSession,
+    StreamingVoleVerifier, TickDisputeOpening, TickVerifyOutcome, VerifyMode, WordTickPacket,
+    check_signed_range, checked_const_int_vec_signed, verify_frozen_checkpoint,
 };
 pub use wiring::{Wiring, WiringError, WiringPart, WiringProof, WordWiring, WordWiringProof};
 pub use word_ops::{
