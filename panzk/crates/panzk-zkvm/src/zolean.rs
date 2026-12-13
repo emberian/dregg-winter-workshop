@@ -1,9 +1,10 @@
 //! `.zolean`: Holographic 48-byte `EnvRoot`, narrow ragged `ZkLeanSemVm`, universal rule-hiding
 //! `ZkHolSemVm`, and multi-ZKP `DRGLINK/BUS/v1` theorem linking & code reflection on `sem_vm`.
 //!
-//! Single-source circuits and soundness theorems live in `panzk/lean/PanZk/ZkLean/SemVmBook.lean`:
-//! * `zklean_semvm.sembook` (16 narrow regions `R_0..R_15`, compiled by `SemReg.compile`);
-//! * `zkhol_semvm.sembook` (11 universal rule-hiding HOL regions `R_0..R_10`, compiled by `SemReg.compile`).
+//! Single-source circuits and soundness theorems live in `panzk/lean/PanZk/ZkLean/SemVmBook.lean`
+//! and `panzk/lean/PanZk/ZkLean/InductiveKernelCheck.lean`:
+//! * `zklean_semvm.sembook` (24 narrow regions `R_0..R_23`, compiled by `SemReg.compile`);
+//! * `zkhol_semvm.sembook` (12 universal rule-hiding HOL regions `R_0..R_11`, compiled by `SemReg.compile`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -22,9 +23,9 @@ use crate::zkhol::{
 };
 use crate::zklean::ZkLeanTables;
 
-/// Embedded Lean-emitted 16-region `ZkLeanSemVm` book (`PanZk.ZkLean.SemVmBook.zkLeanSemBook`).
+/// Embedded Lean-emitted 24-region `ZkLeanSemVm` book (`PanZk.ZkLean.SemVmBook.zkLeanSemBook`).
 pub const ZKLEAN_SEMVM_SEMBOOK: &[u8] = include_bytes!("../artifacts/zolean/zklean_semvm.sembook");
-/// Embedded Lean-emitted 11-region universal `ZkHolSemVm` book (`PanZk.ZkLean.SemVmBook.zkHolSemBook`).
+/// Embedded Lean-emitted 12-region universal `ZkHolSemVm` book (`PanZk.ZkLean.SemVmBook.zkHolSemBook`).
 pub const ZKHOL_SEMVM_SEMBOOK: &[u8] = include_bytes!("../artifacts/zolean/zkhol_semvm.sembook");
 /// Lean-emitted 48-byte `SemVmBookDigest` table for the `.zolean` books.
 pub const ZOLEAN_BOOK_DIGESTS_TXT: &str = include_str!("../artifacts/zolean/zolean_book_digests.txt");
@@ -56,6 +57,47 @@ pub const DOM_HOL_STEP: u64 = 0x5A48_4F4C_5354_4550; // "ZHOLSTEP"
 pub const DOM_HOL_ENV: u64 = 0x5A48_4F4C_454E_5631; // "ZHOLENV1"
 
 pub const EMPTY_CTX_SENTINEL: u32 = 0xFFFF_FFFF;
+
+/// Minimum constant ID reserved for user-submitted in-circuit custom inductives (`2^48`),
+/// matching `PanZk.ZkLean.InductiveKernelCheck.customIndConstIdBase`.
+pub const CUSTOM_IND_CONST_ID_BASE: u64 = 1u64 << 48;
+
+/// Even 6-bit lane mask (`lanes 0, 2, 4, 6, 8`) matching `InductiveKernelCheck.evenMask60`.
+pub const SWAR60_EVEN_MASK: u64 = 0x003F_03F0_3F03_F03F;
+/// Guard bit above each even 6-bit lane (`bits 6, 18, 30, 42, 54`) matching `borrowGuard60`.
+pub const SWAR60_BORROW_GUARD: u64 = 0x0040_0400_4004_0040;
+
+/// Straight-line 10x6-bit SWAR lanewise `a <= b`, matching `InductiveKernelCheck.swar60Leq`.
+#[inline]
+pub const fn swar60_leq(a: u64, b: u64) -> bool {
+    let a_e = a & SWAR60_EVEN_MASK;
+    let b_e = b & SWAR60_EVEN_MASK;
+    let ok_e = (((b_e | SWAR60_BORROW_GUARD).wrapping_sub(a_e)) & SWAR60_BORROW_GUARD)
+        == SWAR60_BORROW_GUARD;
+    let a_o = (a >> 6) & SWAR60_EVEN_MASK;
+    let b_o = (b >> 6) & SWAR60_EVEN_MASK;
+    let ok_o = (((b_o | SWAR60_BORROW_GUARD).wrapping_sub(a_o)) & SWAR60_BORROW_GUARD)
+        == SWAR60_BORROW_GUARD;
+    ok_e && ok_o
+}
+
+/// 2-word 128-bit SWAR polymorphic universe `a <= b`, matching `InductiveKernelCheck.swar128Leq`.
+#[inline]
+pub const fn swar128_leq(a: (u64, u64), b: (u64, u64)) -> bool {
+    swar60_leq(a.0, b.0) && swar60_leq(a.1, b.1)
+}
+
+/// 2-word SWAR exact zero predicate (`a === 0`), matching `InductiveKernelCheck.swar128IsZero`.
+#[inline]
+pub const fn swar128_is_zero(a: (u64, u64)) -> bool {
+    (a.0 | a.1) == 0
+}
+
+/// 1-op SWAR `isNeverZero` predicate (`lane 0 != 0`), matching `InductiveKernelCheck.swar128IsNeverZero`.
+#[inline]
+pub const fn swar128_is_never_zero(a: (u64, u64)) -> bool {
+    (a.0 & 0x3F) != 0
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZoleanError {
@@ -502,16 +544,8 @@ pub struct HolographicEnv {
 }
 
 impl HolographicEnv {
-    pub fn build(mut entries: Vec<ZoleanEnvEntry>) -> Self {
-        if entries.is_empty() {
-            // Ensure non-empty Merkle tree with depth >= 0.
-            entries.push(ZoleanEnvEntry::OpaqueSubterm {
-                summary_lo32: OPAQUE_SUBTERM_SUMMARY_LO32,
-                expr_hash: [0; 4],
-            });
-        }
-        let leaves: Vec<[u64; 4]> = entries.iter().map(ZoleanEnvEntry::leaf_hash).collect();
-        let merkle = MerkleTable::build(&leaves);
+    fn from_raw_leaves(entries: Vec<ZoleanEnvEntry>, raw_leaves: &[[u64; 4]]) -> Self {
+        let merkle = MerkleTable::build(raw_leaves);
         let count = entries.len() as u64;
         let lo = ts12([
             DOM_ENV_ROOT,
@@ -538,6 +572,58 @@ impl HolographicEnv {
         let w5 = (hi[1] & !0xFF) | ((merkle.depth as u64) & 0xFF);
         let env_root = words_to_digest48([lo[0], lo[1], lo[2], lo[3], hi[0], w5]);
         Self { entries, merkle, env_root }
+    }
+
+    pub fn build(mut entries: Vec<ZoleanEnvEntry>) -> Self {
+        if entries.is_empty() {
+            // Ensure non-empty Merkle tree with depth >= 0.
+            entries.push(ZoleanEnvEntry::OpaqueSubterm {
+                summary_lo32: OPAQUE_SUBTERM_SUMMARY_LO32,
+                expr_hash: [0; 4],
+            });
+        }
+        let leaves: Vec<[u64; 4]> = entries.iter().map(ZoleanEnvEntry::leaf_hash).collect();
+        Self::from_raw_leaves(entries, &leaves)
+    }
+
+    /// Extend `self` with a non-empty right-subtree delta block using the exact binary Merkle
+    /// lift `hashPair(lift(base, dHalf), lift(delta, dHalf))` verified by `R_22`/`R_23`.
+    /// Every base entry keeps its exact original index `0 .. self.entries.len()`, and `delta[i]`
+    /// lives at index `delta_base + i` where `delta_base = 1 << max(base_depth, delta_depth)`.
+    pub fn extend_with_delta_leaves(&self, delta: &[ZoleanEnvEntry]) -> Result<(Self, usize), ZoleanError> {
+        if delta.is_empty() {
+            return Err(ZoleanError::InvalidWitness("delta leaf slice must be non-empty".into()));
+        }
+        let base_depth = self.depth();
+        let delta_cap = delta.len().next_power_of_two();
+        let delta_depth = delta_cap.trailing_zeros() as usize;
+        let d_half = base_depth.max(delta_depth);
+        let half_cap = 1usize << d_half;
+        let mut raw_leaves = Vec::with_capacity(half_cap + delta.len());
+        for e in &self.entries {
+            raw_leaves.push(e.leaf_hash());
+        }
+        raw_leaves.resize(half_cap, [0u64; 4]);
+        for e in delta {
+            raw_leaves.push(e.leaf_hash());
+        }
+        let mut entries = self.entries.clone();
+        entries.resize(
+            half_cap,
+            ZoleanEnvEntry::OpaqueSubterm {
+                summary_lo32: OPAQUE_SUBTERM_SUMMARY_LO32,
+                expr_hash: [0; 4],
+            },
+        );
+        entries.extend_from_slice(delta);
+        Ok((Self::from_raw_leaves(entries, &raw_leaves), half_cap))
+    }
+
+    /// Build the temporary `tmpEnv = baseEnv U {indLeaf}` (`depth = base_depth + 1`) used by
+    /// `R_23` for non-circular field-sort typing before ctors/recursors exist.
+    pub fn extend_with_single_leaf(&self, leaf: ZoleanEnvEntry) -> (Self, usize) {
+        self.extend_with_delta_leaves(&[leaf])
+            .expect("single-leaf delta is non-empty")
     }
 
     pub fn depth(&self) -> usize {
@@ -847,6 +933,432 @@ pub struct ZoleanFactStep {
     /// fanout >= 2 are automatically placed in `cutRoot`.
     pub force_cut: bool,
     pub rule: ZoleanFactRule,
+}
+
+/// Internal packed `bundlePtr` metadata shared by `R_0` and `R_23`.
+struct PackedZkLeanBundle {
+    bundle_ptr: u64,
+    open_adv_ptr: u64,
+    cut_slot_of: Vec<Option<usize>>,
+    fact_prem_specs: Vec<u64>,
+    port_arr: u64,
+    goal_hash48: BinDigest,
+}
+
+impl PackedZkLeanBundle {
+    fn prem_spec(&self, idx: Option<usize>) -> u64 {
+        match idx {
+            None => 0,
+            Some(fi) => self.fact_prem_specs.get(fi).copied().unwrap_or(0),
+        }
+    }
+
+    fn ctx_cut_id(&self, idx: Option<usize>) -> u64 {
+        match idx {
+            None => EMPTY_CTX_SENTINEL as u64,
+            Some(fi) => self
+                .cut_slot_of
+                .get(fi)
+                .and_then(|&c| c)
+                .map(|c| c as u64)
+                .unwrap_or(EMPTY_CTX_SENTINEL as u64),
+        }
+    }
+}
+
+/// One `OpAbs` link step in `R_19` `phase = 2` (`ABS_CHAIN`), connecting an opened field or
+/// parameter type in a local `CTX` telescope back to its closed/bound de Bruijn `ForallE` domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustomInductiveOpenLink {
+    /// Fact index of the `CTX` cut (`cls = 2`, either `CtxDecl` or terminal `CtxNil`).
+    pub ctx_fact: usize,
+    /// Fact index of the `OP` `abstractAt` step (`cls = 4, opTag = 2`), or `None` for terminal `CtxNil`.
+    pub abs_fact: Option<usize>,
+}
+
+/// Parameter `CtxDecl` entry for `R_19` `phase = 0` (`PARAM_PREFIX`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomInductiveParamCtx {
+    pub ctx_fact: usize,
+    pub open_links: Vec<CustomInductiveOpenLink>,
+}
+
+/// Per-field witness for `R_19` `phase = 1` (`FIELD_LOOP`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomInductiveFieldWitness {
+    pub field_ty_expr: u32,
+    pub is_rec: bool,
+    pub exp_n_ys: u16,
+    pub in_res_idx_bit: bool,
+    pub in_res_idx_pos: u8,
+    pub u_j_lvl: u32,
+    pub cur_ctx_fact: Option<usize>,
+    pub field_sort_fact: usize,
+    pub open_links: Vec<CustomInductiveOpenLink>,
+    pub next_ctx_fact: Option<usize>,
+}
+
+/// Per-constructor witness for `R_19` (`ind_check_ctor`) and `R_20`/`R_21`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomInductiveCtorWitness {
+    pub ctor_id: u64,
+    pub ctor_type_expr: u32,
+    pub param_ctxs: Vec<CustomInductiveParamCtx>,
+    pub init_ctx_fact: Option<usize>,
+    pub fields: Vec<CustomInductiveFieldWitness>,
+    pub res_idx_exprs: Vec<u32>,
+    /// Recursive field positions `(field_idx, n_ys)` in field order.
+    pub rec_fields: Vec<(u16, u16)>,
+    pub ctor_res_expr: u32,
+}
+
+/// One closed recursor instantiation (`#REC` + `K` `#RR` `ι`-rules) checked by `R_21` (`ind_check_rec_inst`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomInductiveRecInstWitness {
+    pub motive_lvl: u32,
+    pub rec_ulst: u32,
+    pub rec_type_expr: u32,
+    pub rec_num_us: u8,
+    /// `ι`-reduction RHS expression index per constructor `r = 0..K-1` (in `tmp_witness.exprs`).
+    pub rhs_exprs: Vec<u32>,
+    /// Optional `OpLift` fact index per constructor `r` and field `j` (for dependent/parameterized minors).
+    pub minor_lifts: Vec<Vec<Option<usize>>>,
+}
+
+/// Complete in-circuit prover witness for `R_23: custom_ind_root` (`ZoleanEntryMode::CustomInductive`).
+///
+/// Proves BOTH:
+/// 1. Soundness of a brand-new user-submitted `#IND / #CTOR / #REC` block (strict positivity via
+///    `R_18`, 2-word 128-bit SWAR universe bounds via `R_17`, `Prop` large-elimination guard via
+///    `R_19`/`R_21`, canonical `#REC` & `ι`-rule synthesis via `R_20`/`R_21`, and non-circular
+///    binary Merkle extension via `R_22`); AND
+/// 2. A theorem proof in the synthesized `extEnv` via `R_0: zklean_root` in the **same** `sem_vm`
+///    transaction, settling directly against the verifier's `base_env.env_root` (`0` pre-trusted
+///    custom inductive axioms!).
+#[derive(Clone, Debug)]
+pub struct CustomInductiveWitness {
+    pub ind_id: u64,
+    pub rec_id: u64,
+    pub ind_ulst: u32,
+    pub ind_num_lparams: u8,
+    pub num_params: u8,
+    pub num_indices: u8,
+    pub ind_type_expr: u32,
+    pub u_res_lvl: u32,
+    pub ind_type_sort_fact: usize,
+    pub param_ty_exprs: Vec<u32>,
+    pub idx_ty_exprs: Vec<u32>,
+    pub res_swar: (u64, u64),
+    pub small_only: bool,
+    pub ctors: Vec<CustomInductiveCtorWitness>,
+    pub rec_insts: Vec<CustomInductiveRecInstWitness>,
+    /// Synthesized delta leaves `[ind, ctors..., rec_0, rules_0..., ...]` committed into `extEnv`.
+    pub delta_entries: Vec<ZoleanEnvEntry>,
+    /// Typing bundle in `tmpEnv = baseEnv U {ind}` (`0` ctors, `0` recursor).
+    pub tmp_witness: ZoleanWitness,
+    /// Theorem proof bundle in `extEnv = baseEnv U delta_entries`.
+    pub ext_witness: ZoleanWitness,
+}
+
+impl CustomInductiveWitness {
+    fn public_bus_ports(&self) -> Vec<ZoleanBusPort> {
+        self.ext_witness.public_bus_ports()
+    }
+
+    fn alloc_open_links(
+        ar: &mut ArenaBuilder,
+        tmp: &PackedZkLeanBundle,
+        links: &[CustomInductiveOpenLink],
+    ) -> u64 {
+        let mut head = 0u64;
+        for link in links.iter().rev() {
+            let a_spec = tmp.prem_spec(link.abs_fact);
+            let rest = ar.alloc_pair(a_spec, head);
+            let c_spec = tmp.prem_spec(Some(link.ctx_fact));
+            head = ar.alloc_pair(c_spec, rest);
+        }
+        head
+    }
+
+    /// Build the `sem_vm` arena and execute `R_23: custom_ind_root` natively on `zklean_semvm.sembook`.
+    /// Returns `Err(ExecutionTrapped)` if the in-circuit checker rejects the custom inductive or proof.
+    pub fn execute(&self, base_env: &HolographicEnv) -> Result<(SemExecution, BinDigest), ZoleanError> {
+        let (exec, goal_hash48) = self.execute_on(zklean_semvm_program(), base_env)?;
+        if exec.statement.outcome != SemOutcome::Ok {
+            return Err(ZoleanError::ExecutionTrapped(exec.statement.outcome));
+        }
+        Ok((exec, goal_hash48))
+    }
+
+    /// Build the `sem_vm` arena and execute `R_23: custom_ind_root` on `prog`, returning the
+    /// execution regardless of outcome (for adversarial in-circuit trap tests).
+    pub fn execute_on(
+        &self,
+        prog: &SemVmProgram,
+        base_env: &HolographicEnv,
+    ) -> Result<(SemExecution, BinDigest), ZoleanError> {
+        if self.delta_entries.is_empty() {
+            return Err(ZoleanError::InvalidWitness("delta_entries must be non-empty".into()));
+        }
+        let (tmp_env, _tmp_ind_idx) = base_env.extend_with_single_leaf(self.delta_entries[0].clone());
+        let (ext_env, _delta_base_idx) = base_env.extend_with_delta_leaves(&self.delta_entries)?;
+
+        // Collect every `tmp_witness` fact directly referenced from `R_19`/`R_20`/`R_23`.
+        let mut tmp_extra_refs: Vec<usize> = vec![self.ind_type_sort_fact];
+        for c in &self.ctors {
+            for pc in &c.param_ctxs {
+                tmp_extra_refs.push(pc.ctx_fact);
+                for lk in &pc.open_links {
+                    tmp_extra_refs.push(lk.ctx_fact);
+                    if let Some(af) = lk.abs_fact {
+                        tmp_extra_refs.push(af);
+                    }
+                }
+            }
+            if let Some(ic) = c.init_ctx_fact {
+                tmp_extra_refs.push(ic);
+            }
+            for f in &c.fields {
+                if let Some(cc) = f.cur_ctx_fact {
+                    tmp_extra_refs.push(cc);
+                }
+                tmp_extra_refs.push(f.field_sort_fact);
+                for lk in &f.open_links {
+                    tmp_extra_refs.push(lk.ctx_fact);
+                    if let Some(af) = lk.abs_fact {
+                        tmp_extra_refs.push(af);
+                    }
+                }
+                if let Some(nc) = f.next_ctx_fact {
+                    tmp_extra_refs.push(nc);
+                }
+            }
+        }
+        for ri in &self.rec_insts {
+            for r_lifts in &ri.minor_lifts {
+                for l_opt in r_lifts {
+                    if let Some(lf) = *l_opt {
+                        tmp_extra_refs.push(lf);
+                    }
+                }
+            }
+        }
+
+        let mut ar = ArenaBuilder::new();
+        // Pre-allocate `customHdrPtr` (`14` cells = `28` words at fixed even cell `2`) and
+        // `extHdrPtr` (`8` cells = `16` words at even cell `16`) so `entry_arg0 = 2` is constant!
+        let custom_hdr_ptr = ar.alloc_even_words(&[0u64; 28]);
+        let ext_hdr_ptr = ar.alloc_even_words(&[0u64; 16]);
+
+        let tmp_packed = self.tmp_witness.pack_bundle_into_arena(&tmp_env, &mut ar, &tmp_extra_refs)?;
+        let ext_packed = self.ext_witness.pack_bundle_into_arena(&ext_env, &mut ar, &[])?;
+        let goal_hash48 = ext_packed.goal_hash48;
+
+        // Populate `extHdrPtr` for `R_0: zklean_root` (`modeFlag = 2`):
+        let ext_er_w = digest48_to_words(&ext_env.env_root);
+        let gh_w = digest48_to_words(&goal_hash48);
+        let ext_goal_spec = ext_packed.prem_spec(Some(self.ext_witness.goal_fact_idx));
+        let eh_off = (ext_hdr_ptr as usize) * 2;
+        ar.words[eh_off..eh_off + 16].copy_from_slice(&[
+            ext_er_w[0],
+            ext_er_w[1],
+            ext_er_w[2],
+            ext_er_w[3],
+            ext_er_w[4],
+            ext_er_w[5],
+            ext_env.entries.len() as u64,
+            ext_packed.bundle_ptr,
+            gh_w[0],
+            gh_w[1],
+            gh_w[2],
+            gh_w[3],
+            gh_w[4],
+            gh_w[5],
+            ext_goal_spec,
+            ext_packed.open_adv_ptr,
+        ]);
+
+        // Allocate `paramTysArr`, `idxTysArr`, `ctorInfoArr`, and `indMetaPtr`:
+        let param_ty_pairs: Vec<(u64, u64)> =
+            self.param_ty_exprs.iter().map(|&e| (0u64, e as u64)).collect();
+        let param_tys_arr = ar.alloc_pairs(&param_ty_pairs);
+        let idx_ty_pairs: Vec<(u64, u64)> =
+            self.idx_ty_exprs.iter().map(|&e| (0u64, e as u64)).collect();
+        let idx_tys_arr = ar.alloc_pairs(&idx_ty_pairs);
+
+        let mut ctor_info_pairs = Vec::with_capacity(self.ctors.len());
+        for c in &self.ctors {
+            let mut field_pairs = Vec::with_capacity(c.fields.len());
+            for f in &c.fields {
+                let fw0 = u64::from(f.is_rec)
+                    | ((f.exp_n_ys as u64) << 16)
+                    | (u64::from(f.in_res_idx_bit) << 32)
+                    | ((f.in_res_idx_pos as u64) << 40);
+                let cur_ctx_cut = tmp_packed.ctx_cut_id(f.cur_ctx_fact);
+                let fw1 = pack32(f.u_j_lvl as u64, cur_ctx_cut);
+                let f_sort_spec = tmp_packed.prem_spec(Some(f.field_sort_fact));
+                let open_link_ptr = Self::alloc_open_links(&mut ar, &tmp_packed, &f.open_links);
+                let next_ctx_spec = tmp_packed.prem_spec(f.next_ctx_fact);
+                let next_ctx_cut = match f.next_ctx_fact {
+                    None => 0u64,
+                    Some(_) => tmp_packed.ctx_cut_id(f.next_ctx_fact),
+                };
+                let f_adv_ptr = ar.alloc_even_words(&[
+                    fw0,
+                    fw1,
+                    f_sort_spec,
+                    open_link_ptr,
+                    next_ctx_spec,
+                    next_ctx_cut,
+                    0,
+                    0,
+                ]);
+                field_pairs.push((f.field_ty_expr as u64, f_adv_ptr));
+            }
+            let fields_arr = ar.alloc_pairs(&field_pairs);
+
+            let mut pctx_pairs = Vec::with_capacity(c.param_ctxs.len());
+            for pc in &c.param_ctxs {
+                let p_spec = tmp_packed.prem_spec(Some(pc.ctx_fact));
+                let p_next_cut = tmp_packed.ctx_cut_id(Some(pc.ctx_fact));
+                let p_open_link = Self::alloc_open_links(&mut ar, &tmp_packed, &pc.open_links);
+                pctx_pairs.push((p_spec, pack32(p_next_cut, p_open_link)));
+            }
+            let param_ctx_arr = ar.alloc_pairs(&pctx_pairs);
+
+            let res_idx_pairs: Vec<(u64, u64)> =
+                c.res_idx_exprs.iter().map(|&e| (0u64, e as u64)).collect();
+            let res_idx_arr = ar.alloc_pairs(&res_idx_pairs);
+
+            let rec_field_pairs: Vec<(u64, u64)> = c
+                .rec_fields
+                .iter()
+                .map(|&(k, n_ys)| ((k as u64) | ((n_ys as u64) << 16), 0u64))
+                .collect();
+            let rec_fields_arr = ar.alloc_pairs(&rec_field_pairs);
+
+            let c_meta = (c.ctor_type_expr as u64)
+                | ((c.fields.len() as u64) << 32)
+                | ((c.rec_fields.len() as u64) << 48);
+            let init_ctx_cut = tmp_packed.ctx_cut_id(c.init_ctx_fact);
+            let ctor_rec_ptr = ar.alloc_even_words(&[
+                c.ctor_id,
+                c_meta,
+                fields_arr,
+                param_ctx_arr,
+                init_ctx_cut,
+                res_idx_arr,
+                rec_fields_arr,
+                c.ctor_res_expr as u64,
+            ]);
+            ctor_info_pairs.push((c.ctor_id, ctor_rec_ptr));
+        }
+        let ctor_info_arr = ar.alloc_pairs(&ctor_info_pairs);
+
+        let meta_word = (self.ind_ulst as u64)
+            | ((self.ind_num_lparams as u64) << 32)
+            | ((self.num_params as u64) << 40)
+            | ((self.num_indices as u64) << 48)
+            | ((self.ctors.len() as u64) << 56);
+        let ind_meta_ptr = ar.alloc_even_words(&[
+            self.ind_id,
+            self.rec_id,
+            meta_word,
+            pack32(param_tys_arr, idx_tys_arr),
+            self.res_swar.0,
+            self.res_swar.1,
+            ctor_info_arr,
+            u64::from(self.small_only),
+        ]);
+
+        // Allocate `recInstsArr`:
+        let mut rec_inst_pairs = Vec::with_capacity(self.rec_insts.len());
+        for ri in &self.rec_insts {
+            let rr_pairs: Vec<(u64, u64)> = ri.rhs_exprs.iter().map(|&e| (e as u64, 0u64)).collect();
+            let rec_rules_arr = ar.alloc_pairs(&rr_pairs);
+            let mut minor_aux_pairs = Vec::with_capacity(ri.minor_lifts.len());
+            for r_lifts in &ri.minor_lifts {
+                let l_pairs: Vec<(u64, u64)> = r_lifts
+                    .iter()
+                    .map(|&l_opt| (0u64, tmp_packed.prem_spec(l_opt)))
+                    .collect();
+                let lift_arr = ar.alloc_pairs(&l_pairs);
+                minor_aux_pairs.push((0u64, lift_arr));
+            }
+            let minor_aux_arr = ar.alloc_pairs(&minor_aux_pairs);
+            let rec_inst_ptr = ar.alloc_even_words(&[
+                pack32(ri.motive_lvl as u64, ri.rec_ulst as u64),
+                pack32(ri.rec_type_expr as u64, ri.rec_num_us as u64),
+                rec_rules_arr,
+                minor_aux_arr,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            rec_inst_pairs.push((0u64, rec_inst_ptr));
+        }
+        let rec_insts_arr = ar.alloc_pairs(&rec_inst_pairs);
+
+        // Allocate `deltaLeavesArr` (each entry is `(0, leafHashQuadPtr)`):
+        let mut delta_leaf_pairs = Vec::with_capacity(self.delta_entries.len());
+        for entry in &self.delta_entries {
+            let qp = ar.alloc_even_quad(entry.leaf_hash());
+            delta_leaf_pairs.push((0u64, qp));
+        }
+        let delta_leaves_arr = ar.alloc_pairs(&delta_leaf_pairs);
+        let delta_count = self.delta_entries.len() as u64;
+        let delta_depth = self.delta_entries.len().next_power_of_two().trailing_zeros() as u64;
+
+        // Populate `customHdrPtr` (`14` cells = `28` words at cell `2`):
+        let br_w = digest48_to_words(&base_env.env_root);
+        let bm = base_env.merkle_root();
+        let ind_sort_spec = tmp_packed.prem_spec(Some(self.ind_type_sort_fact));
+        let n_bus_ports = self.ext_witness.bus_ports.len() as u64;
+        let ch_off = (custom_hdr_ptr as usize) * 2;
+        ar.words[ch_off..ch_off + 28].copy_from_slice(&[
+            br_w[0],
+            br_w[1],
+            br_w[2],
+            br_w[3],
+            br_w[4],
+            br_w[5],
+            base_env.entries.len() as u64,
+            base_env.depth() as u64,
+            bm[0],
+            bm[1],
+            bm[2],
+            bm[3],
+            gh_w[0],
+            gh_w[1],
+            gh_w[2],
+            gh_w[3],
+            gh_w[4],
+            gh_w[5],
+            tmp_packed.bundle_ptr,
+            ext_hdr_ptr,
+            ind_meta_ptr,
+            pack32(self.ind_type_expr as u64, self.u_res_lvl as u64),
+            ind_sort_spec,
+            pack32(self.rec_insts.len() as u64, rec_insts_arr),
+            delta_depth | (delta_count << 16),
+            delta_leaves_arr,
+            pack32(n_bus_ports, ext_packed.port_arr),
+            0,
+        ]);
+
+        let pub_ports = self.public_bus_ports();
+        let bus_acc = fold_bus_port_commits(&pub_ports);
+        let (pre_root, expected_settled) =
+            compute_zolean_roots(&base_env.env_root, bus_acc, &goal_hash48, 2);
+
+        let fuel_limit = 1u64 << 30;
+        let exec = prog.execute(23, custom_hdr_ptr, 0, fuel_limit, pre_root, ar.finish())?;
+        debug_assert!(
+            exec.statement.outcome != SemOutcome::Ok || exec.statement.settled_root == expected_settled
+        );
+        Ok((exec, goal_hash48))
+    }
 }
 
 /// Optional reflection wrapper (`R_15: reflect_upgrade`) for Composition #2 (`UpgradeFloor`).
@@ -1189,6 +1701,92 @@ impl ZoleanWitness {
         prog: &SemVmProgram,
         env: &HolographicEnv,
     ) -> Result<(SemExecution, BinDigest), ZoleanError> {
+        let mut ar = ArenaBuilder::new();
+        // Pre-allocate `zlHeaderPtr` (`8` cells = `16` words at fixed cell `2`) and optional
+        // `refPtr` (`11` cells = `22` words at fixed cell `10`) so `entry_arg0` is constant!
+        let zl_hdr_ptr = ar.alloc_even_words(&[0u64; 16]);
+        let ref_ptr_pre = self.reflect.map(|_| ar.alloc_even_words(&[0u64; 22]));
+        let packed = self.pack_bundle_into_arena(env, &mut ar, &[])?;
+        let goal_hash48 = packed.goal_hash48;
+
+        // Populate pre-allocated `zlHeaderPtr` for `R_0: zklean_root`:
+        let er_w = digest48_to_words(&env.env_root);
+        let gh_w = digest48_to_words(&goal_hash48);
+        let goal_spec_ptr = packed.prem_spec(Some(self.goal_fact_idx));
+        let zh_off = (zl_hdr_ptr as usize) * 2;
+        ar.words[zh_off..zh_off + 16].copy_from_slice(&[
+            er_w[0],
+            er_w[1],
+            er_w[2],
+            er_w[3],
+            er_w[4],
+            er_w[5],
+            env.entries.len() as u64,
+            packed.bundle_ptr,
+            gh_w[0],
+            gh_w[1],
+            gh_w[2],
+            gh_w[3],
+            gh_w[4],
+            gh_w[5],
+            goal_spec_ptr,
+            packed.open_adv_ptr,
+        ]);
+
+        let (entry_reg, arg0, arg1, mode_flag) = match self.reflect {
+            None => (0u64, zl_hdr_ptr, 0u64, 0u64),
+            Some(ref_in) => {
+                // Unpack spine of `code_expr_idx = App(App(App(App(Code.mk, aS), aE), aN), aX)` and `goal_expr_idx = App(head, code)`:
+                let open_adv = packed.open_adv_ptr;
+                let ref_ptr = ref_ptr_pre.expect("pre-allocated ref_ptr");
+                let rf_off = (ref_ptr as usize) * 2;
+                ar.words[rf_off..rf_off + 22].copy_from_slice(&[
+                    zl_hdr_ptr,
+                    ref_in.code_expr_idx as u64,
+                    ref_in.goal_expr_idx as u64,
+                    ref_in.floor_head_id,
+                    ref_in.code_mk_id,
+                    ref_in.act_ids[0],
+                    ref_in.act_ids[1],
+                    ref_in.act_ids[2],
+                    ref_in.act_ids[3],
+                    ref_in.act_ids[4],
+                    open_adv,
+                    open_adv,
+                    open_adv,
+                    open_adv,
+                    open_adv,
+                    open_adv,
+                    open_adv,
+                    open_adv,
+                    open_adv,
+                    open_adv,
+                    open_adv,
+                    0,
+                ]);
+                (15u64, ref_ptr, ref_in.cmd_word, 1u64)
+            }
+        };
+
+        let pub_ports: Vec<ZoleanBusPort> = self.bus_ports.iter().map(ZoleanBusWitness::to_public).collect();
+        let bus_acc = fold_bus_port_commits(&pub_ports);
+        let (pre_root, expected_settled) =
+            compute_zolean_roots(&env.env_root, bus_acc, &goal_hash48, mode_flag);
+
+        let fuel_limit = 1u64 << 30;
+        let exec = prog.execute(entry_reg, arg0, arg1, fuel_limit, pre_root, ar.finish())?;
+        debug_assert!(
+            exec.statement.outcome != SemOutcome::Ok || exec.statement.settled_root == expected_settled
+        );
+        Ok((exec, goal_hash48))
+    }
+
+    fn pack_bundle_into_arena(
+        &self,
+        env: &HolographicEnv,
+        ar: &mut ArenaBuilder,
+        extra_fact_refs: &[usize],
+    ) -> Result<PackedZkLeanBundle, ZoleanError> {
         let lvls = self.certify_levels()?;
         let exprs = self.certify_exprs(&lvls)?;
         if exprs.is_empty() {
@@ -1211,6 +1809,11 @@ impl ZoleanWitness {
         let mut fanout = vec![0usize; nf];
         if self.goal_fact_idx < nf {
             fanout[self.goal_fact_idx] += 1;
+        }
+        for &fi in extra_fact_refs {
+            if fi < nf {
+                fanout[fi] += 1;
+            }
         }
         for f in &self.facts {
             for p in f.referenced_premises() {
@@ -1293,11 +1896,6 @@ impl ZoleanWitness {
             .collect();
         let port_tree = MerkleTable::build(&port_leaves);
 
-        let mut ar = ArenaBuilder::new();
-        // Pre-allocate `zlHeaderPtr` (`8` cells = `16` words at fixed cell `2`) and optional
-        // `refPtr` (`11` cells = `22` words at fixed cell `10`) so `entry_arg0` is constant!
-        let zl_hdr_ptr = ar.alloc_even_words(&[0u64; 16]);
-        let ref_ptr_pre = self.reflect.map(|_| ar.alloc_even_words(&[0u64; 22]));
         // Pre-allocate `bundlePtr` (12 cells = 24 words at an even cell):
         let bundle_ptr = ar.alloc_even_words(&[0u64; 24]);
         // Single shared 1-cell `open_entry` advice `(bundlePtr, 0)` used by legacy advice fields:
@@ -1357,10 +1955,10 @@ impl ZoleanWitness {
                 if matches!(self.levels[i], ZoleanLevelKind::Param(_)) {
                     0
                 } else {
-                    alloc_lvl_open(&mut ar, &mut lvl_open_cache, c)
+                    alloc_lvl_open(ar, &mut lvl_open_cache, c)
                 }
             });
-            let c2_adv = cl.ch2.map_or(0, |c| alloc_lvl_open(&mut ar, &mut lvl_open_cache, c));
+            let c2_adv = cl.ch2.map_or(0, |c| alloc_lvl_open(ar, &mut lvl_open_cache, c));
             let item_ptr = ar.alloc_even_words(&[
                 pack32(i as u64, cl.mword),
                 cl.kids,
@@ -1377,10 +1975,10 @@ impl ZoleanWitness {
             if !ce.is_node {
                 let (lvl_adv, env_idx, env_path_ptr, env_hdr_ptr) = match ce.kind {
                     ZoleanExprKind::Sort(u) => {
-                        (alloc_lvl_open(&mut ar, &mut lvl_open_cache, u), 0u64, 0u64, 0u64)
+                        (alloc_lvl_open(ar, &mut lvl_open_cache, u), 0u64, 0u64, 0u64)
                     }
                     ZoleanExprKind::Const { ulst, is_ctor_nf, ctor_env_idx, .. } => {
-                        let la = alloc_lvl_open(&mut ar, &mut lvl_open_cache, ulst);
+                        let la = alloc_lvl_open(ar, &mut lvl_open_cache, ulst);
                         if is_ctor_nf {
                             let ei = ctor_env_idx.ok_or_else(|| {
                                 ZoleanError::InvalidWitness("is_ctor_nf const missing ctor_env_idx".into())
@@ -1418,14 +2016,14 @@ impl ZoleanWitness {
                 let ch1 = (ce.kids & 0xFFFF_FFFF) as u32;
                 let ch2 = (ce.kids >> 32) as u32;
                 let ch3 = (ce.aux & 0xFFFF_FFFF) as u32;
-                let c1_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ch1);
+                let c1_adv = alloc_expr_open(ar, &mut expr_open_cache, ch1);
                 let c2_adv = if matches!(ce.kind, ZoleanExprKind::Proj { .. }) {
                     0
                 } else {
-                    alloc_expr_open(&mut ar, &mut expr_open_cache, ch2)
+                    alloc_expr_open(ar, &mut expr_open_cache, ch2)
                 };
                 let c3_adv = if matches!(ce.kind, ZoleanExprKind::LetE(..)) {
-                    alloc_expr_open(&mut ar, &mut expr_open_cache, ch3)
+                    alloc_expr_open(ar, &mut expr_open_cache, ch3)
                 } else {
                     0
                 };
@@ -1468,7 +2066,6 @@ impl ZoleanWitness {
         let port_arr = ar.alloc_pairs(&port_elems);
 
         // 4. Build fact rule advice blocks (`R_8..R_11, R_14`) and `premSpecPtr`s in bottom-up order!
-        // Note: cyclic adversarial tests (`prem >= i`) also work because we pre-allocate `cut` specs first!
         let mut cut_prem_spec_cache: Vec<u64> = vec![0; cut_fact_indices.len()];
         for cut_idx in 0..cut_fact_indices.len() {
             let hdr = 1u64 | ((cut_idx as u64) << 8); // `mode = 1` (`cutCertArr` lookup!)
@@ -1476,8 +2073,6 @@ impl ZoleanWitness {
         }
 
         let mut fact_reg_and_adv: Vec<(u64, u64)> = vec![(0, 0); nf];
-        // Pre-allocate `direct_prem_spec[i]` cons cells so even adversarial cyclic witnesses can
-        // wire `premSpec` pointers cleanly!
         let mut direct_prem_spec: Vec<u64> = vec![0; nf];
         for i in 0..nf {
             if cut_slot_of[i].is_none() {
@@ -1502,21 +2097,21 @@ impl ZoleanWitness {
             let (reg_id, adv_ptr) = match &f.rule {
                 ZoleanFactRule::CiteEnv { sub, decl_kind, env_idx, raw_hash, poly_prem } => {
                     let hdr = (*sub as u64) | ((*decl_kind as u64) << 8);
-                    let e1_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, f.a_expr);
-                    let e2_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, f.b_expr);
+                    let e1_adv = alloc_expr_open(ar, &mut expr_open_cache, f.a_expr);
+                    let e2_adv = alloc_expr_open(ar, &mut expr_open_cache, f.b_expr);
                     let ulst_a = (exprs[f.a_expr as usize].aux >> 32) as u32;
-                    let e3_adv = alloc_lvl_open(&mut ar, &mut lvl_open_cache, ulst_a);
+                    let e3_adv = alloc_lvl_open(ar, &mut lvl_open_cache, ulst_a);
                     let env_pp = ar.alloc_merkle_path(&env.path(*env_idx));
                     let raw_hp = ar.alloc_even_quad(*raw_hash);
                     let poly_src_adv = match *poly_prem {
                         Some(pp_idx) => {
                             let poly_src = self.facts[pp_idx].a_expr;
-                            alloc_expr_open(&mut ar, &mut expr_open_cache, poly_src)
+                            alloc_expr_open(ar, &mut expr_open_cache, poly_src)
                         }
                         None => 0,
                     };
                     let ctor_adv = if *sub == 2 {
-                        alloc_expr_open(&mut ar, &mut expr_open_cache, f.c_field)
+                        alloc_expr_open(ar, &mut expr_open_cache, f.c_field)
                     } else {
                         0
                     };
@@ -1540,7 +2135,7 @@ impl ZoleanWitness {
                 }
                 ZoleanFactRule::BusImportHyp { port_idx, schema } => {
                     let hdr = 3u64 | (*schema << 16);
-                    let e2_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, f.b_expr);
+                    let e2_adv = alloc_expr_open(ar, &mut expr_open_cache, f.b_expr);
                     let port_pp = ar.alloc_merkle_path(&port_tree.path(*port_idx));
                     let ptr = ar.alloc_even_words(&[
                         hdr,
@@ -1645,11 +2240,11 @@ impl ZoleanWitness {
                     l2,
                 } => {
                     let hdr = (*sub as u64) | (u64::from(*lift_on_inst_eq) << 8);
-                    let e1_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, *e1);
-                    let e2_adv = e2.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
-                    let e3_adv = e3.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
-                    let l1_adv = l1.map_or(0, |x| alloc_lvl_open(&mut ar, &mut lvl_open_cache, x));
-                    let l2_adv = l2.map_or(0, |x| alloc_lvl_open(&mut ar, &mut lvl_open_cache, x));
+                    let e1_adv = alloc_expr_open(ar, &mut expr_open_cache, *e1);
+                    let e2_adv = e2.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
+                    let e3_adv = e3.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
+                    let l1_adv = l1.map_or(0, |x| alloc_lvl_open(ar, &mut lvl_open_cache, x));
+                    let l2_adv = l2.map_or(0, |x| alloc_lvl_open(ar, &mut lvl_open_cache, x));
                     let ptr = ar.alloc_even_words(&[
                         hdr,
                         fw[0],
@@ -1678,13 +2273,13 @@ impl ZoleanWitness {
                     l_or_e4,
                     imax_lvl,
                 } => {
-                    let e1_adv = e1.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
-                    let e2_adv = e2.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
-                    let e3_adv = e3.map_or(0, |x| alloc_expr_open(&mut ar, &mut expr_open_cache, x));
+                    let e1_adv = e1.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
+                    let e2_adv = e2.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
+                    let e3_adv = e3.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
                     let l_adv = match *l_or_e4 {
                         None => 0,
-                        Some((idx, true)) => alloc_lvl_open(&mut ar, &mut lvl_open_cache, idx),
-                        Some((idx, false)) => alloc_expr_open(&mut ar, &mut expr_open_cache, idx),
+                        Some((idx, true)) => alloc_lvl_open(ar, &mut lvl_open_cache, idx),
+                        Some((idx, false)) => alloc_expr_open(ar, &mut expr_open_cache, idx),
                     };
                     let p3_word = if *sub == 11 {
                         step_arg_expr.unwrap_or(0) as u64
@@ -1692,7 +2287,7 @@ impl ZoleanWitness {
                         prem_spec_of(prems[2])
                     };
                     let p6_word = if *sub == 8 {
-                        imax_lvl.map_or(0, |x| alloc_lvl_open(&mut ar, &mut lvl_open_cache, x))
+                        imax_lvl.map_or(0, |x| alloc_lvl_open(ar, &mut lvl_open_cache, x))
                     } else {
                         prem_spec_of(prems[5])
                     };
@@ -1718,8 +2313,8 @@ impl ZoleanWitness {
                 }
                 ZoleanFactRule::NatArith { is_mul, ctx_prem } => {
                     let hdr = u64::from(*is_mul);
-                    let e_l = alloc_expr_open(&mut ar, &mut expr_open_cache, f.a_expr);
-                    let e_r = alloc_expr_open(&mut ar, &mut expr_open_cache, f.b_expr);
+                    let e_l = alloc_expr_open(ar, &mut expr_open_cache, f.a_expr);
+                    let e_r = alloc_expr_open(ar, &mut expr_open_cache, f.b_expr);
                     let kids_l = exprs[f.a_expr as usize].kids;
                     let app1_idx = (kids_l & 0xFFFF_FFFF) as u32;
                     let lit_b_idx = (kids_l >> 32) as u32;
@@ -1727,11 +2322,11 @@ impl ZoleanWitness {
                     let f_idx = (kids_a1 & 0xFFFF_FFFF) as u32;
                     let lit_a_idx = (kids_a1 >> 32) as u32;
                     let ulst_f = (exprs[f_idx as usize].aux >> 32) as u32;
-                    let e_app1 = alloc_expr_open(&mut ar, &mut expr_open_cache, app1_idx);
-                    let e_f = alloc_expr_open(&mut ar, &mut expr_open_cache, f_idx);
-                    let l_f = alloc_lvl_open(&mut ar, &mut lvl_open_cache, ulst_f);
-                    let e_a = alloc_expr_open(&mut ar, &mut expr_open_cache, lit_a_idx);
-                    let e_b = alloc_expr_open(&mut ar, &mut expr_open_cache, lit_b_idx);
+                    let e_app1 = alloc_expr_open(ar, &mut expr_open_cache, app1_idx);
+                    let e_f = alloc_expr_open(ar, &mut expr_open_cache, f_idx);
+                    let l_f = alloc_lvl_open(ar, &mut lvl_open_cache, ulst_f);
+                    let e_a = alloc_expr_open(ar, &mut expr_open_cache, lit_a_idx);
+                    let e_b = alloc_expr_open(ar, &mut expr_open_cache, lit_b_idx);
                     let ptr = ar.alloc_even_words(&[
                         hdr,
                         fw[0],
@@ -1796,103 +2391,15 @@ impl ZoleanWitness {
         ar.words[bw_off + 22] = arrs_ptr;
         ar.words[bw_off + 23] = nat_ids_ptr;
 
-        // Populate pre-allocated `zlHeaderPtr` for `R_0: zklean_root`:
-        let er_w = digest48_to_words(&env.env_root);
-        let gh_w = digest48_to_words(&goal_hash48);
-        let goal_spec_ptr = prem_spec_of(Some(self.goal_fact_idx));
-        let goal_expr_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, self.goal_expr_idx);
-        let zh_off = (zl_hdr_ptr as usize) * 2;
-        ar.words[zh_off..zh_off + 16].copy_from_slice(&[
-            er_w[0],
-            er_w[1],
-            er_w[2],
-            er_w[3],
-            er_w[4],
-            er_w[5],
-            env.entries.len() as u64,
+        let fact_prem_specs: Vec<u64> = (0..nf).map(|fi| prem_spec_of(Some(fi))).collect();
+        Ok(PackedZkLeanBundle {
             bundle_ptr,
-            gh_w[0],
-            gh_w[1],
-            gh_w[2],
-            gh_w[3],
-            gh_w[4],
-            gh_w[5],
-            goal_spec_ptr,
-            goal_expr_adv,
-        ]);
-
-        let (entry_reg, arg0, arg1, mode_flag) = match self.reflect {
-            None => (0u64, zl_hdr_ptr, 0u64, 0u64),
-            Some(ref_in) => {
-                // Unpack spine of `code_expr_idx = App(App(App(App(Code.mk, aS), aE), aN), aX)` and `goal_expr_idx = App(head, code)`:
-                let c_kids = exprs[ref_in.code_expr_idx as usize].kids;
-                let ap3 = (c_kids & 0xFFFF_FFFF) as u32;
-                let a_x = (c_kids >> 32) as u32;
-                let ap3_kids = exprs.get(ap3 as usize).map_or(0, |e| e.kids);
-                let ap2 = (ap3_kids & 0xFFFF_FFFF) as u32;
-                let a_n = (ap3_kids >> 32) as u32;
-                let ap2_kids = exprs.get(ap2 as usize).map_or(0, |e| e.kids);
-                let ap1 = (ap2_kids & 0xFFFF_FFFF) as u32;
-                let a_e = (ap2_kids >> 32) as u32;
-                let ap1_kids = exprs.get(ap1 as usize).map_or(0, |e| e.kids);
-                let mk_idx = (ap1_kids & 0xFFFF_FFFF) as u32;
-                let a_s = (ap1_kids >> 32) as u32;
-                let g_kids = exprs[ref_in.goal_expr_idx as usize].kids;
-                let head_idx = (g_kids & 0xFFFF_FFFF) as u32;
-
-                let goal_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ref_in.goal_expr_idx);
-                let code_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ref_in.code_expr_idx);
-                let ap3_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ap3);
-                let ap2_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ap2);
-                let ap1_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, ap1);
-                let mk_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, mk_idx);
-                let as_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, a_s);
-                let ae_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, a_e);
-                let an_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, a_n);
-                let ax_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, a_x);
-                let head_adv = alloc_expr_open(&mut ar, &mut expr_open_cache, head_idx);
-
-                let ref_ptr = ref_ptr_pre.expect("pre-allocated ref_ptr");
-                let rf_off = (ref_ptr as usize) * 2;
-                ar.words[rf_off..rf_off + 22].copy_from_slice(&[
-                    zl_hdr_ptr,
-                    ref_in.code_expr_idx as u64,
-                    ref_in.goal_expr_idx as u64,
-                    ref_in.floor_head_id,
-                    ref_in.code_mk_id,
-                    ref_in.act_ids[0],
-                    ref_in.act_ids[1],
-                    ref_in.act_ids[2],
-                    ref_in.act_ids[3],
-                    ref_in.act_ids[4],
-                    goal_adv,
-                    code_adv,
-                    ap3_adv,
-                    ap2_adv,
-                    ap1_adv,
-                    mk_adv,
-                    as_adv,
-                    ae_adv,
-                    an_adv,
-                    ax_adv,
-                    head_adv,
-                    0,
-                ]);
-                (15u64, ref_ptr, ref_in.cmd_word, 1u64)
-            }
-        };
-
-        let pub_ports: Vec<ZoleanBusPort> = self.bus_ports.iter().map(ZoleanBusWitness::to_public).collect();
-        let bus_acc = fold_bus_port_commits(&pub_ports);
-        let (pre_root, expected_settled) =
-            compute_zolean_roots(&env.env_root, bus_acc, &goal_hash48, mode_flag);
-
-        let fuel_limit = 1u64 << 30;
-        let exec = prog.execute(entry_reg, arg0, arg1, fuel_limit, pre_root, ar.finish())?;
-        debug_assert!(
-            exec.statement.outcome != SemOutcome::Ok || exec.statement.settled_root == expected_settled
-        );
-        Ok((exec, goal_hash48))
+            open_adv_ptr,
+            cut_slot_of,
+            fact_prem_specs,
+            port_arr,
+            goal_hash48,
+        })
     }
 
     /// Convert any Lean-exported `ZLWIT` v1 certificate (`DEFAULT_WIT`, `zklean_upgrade.zlwit`,
@@ -3549,6 +4056,10 @@ pub enum ZoleanDomain {
 pub enum ZoleanEntryMode {
     Theorem,
     ReflectedUpgrade { cmd_word: u64 },
+    /// In-circuit custom user inductive kernel checker + theorem proof (`R_23: custom_ind_root`,
+    /// `mode_flag = 2`), authenticating against the verifier's base `EnvRoot` with zero pre-trusted
+    /// custom inductive axioms!
+    CustomInductive,
 }
 
 /// Optional `CondSClkEnvelope` smooth bucket padding envelope (Fable `T6`) hiding exact region
@@ -3590,9 +4101,9 @@ impl ZoleanSmoothBucket {
         };
         let mut region_lane_vars: Vec<u8> =
             exec.activation_counts.iter().map(|&c| raw_lv(c)).collect();
-        if region_lane_vars.len() == 17 {
-            // `zkLeanSemBook`:
-            // - Control/rare regions `{0, 3, 14, 15, 16}` quantized to coarse 3-bit tiers `{3, 6, 9, ...}`
+        if region_lane_vars.len() == 24 {
+            // `zkLeanSemBook` (24 regions `R_0..R_23`):
+            // - Control/rare & custom-inductive regions `{0, 3, 14, 15, 16, 17..23}` quantized to coarse 3-bit tiers `{3, 6, 9, ...}`
             // - All 4 judgement rule regions `{8, 9, 10, 11}` unified to ONE shared 2-bit tier `rule_lv`!
             // - Table/AST/lookup regions `{1, 2, 4, 5, 6, 7, 12, 13}` unified in 2-bit tiers!
             let rule_lv = quant2(
@@ -3606,7 +4117,7 @@ impl ZoleanSmoothBucket {
             for k in [8usize, 9, 10, 11] {
                 region_lane_vars[k] = rule_lv;
             }
-            for k in [0usize, 3, 14, 15, 16] {
+            for k in [0usize, 3, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
                 region_lane_vars[k] = quant3(region_lane_vars[k]);
             }
             for k in [1usize, 2, 4, 5, 6, 7, 12, 13] {
@@ -3788,6 +4299,81 @@ impl ZoleanCert {
             wit.entry_mode(),
             *prog.book_digest(),
             env.env_root,
+            goal_hash,
+            wit.public_bus_ports(),
+            Some(bucket),
+            &q_stmt,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    /// Prove an in-circuit custom user inductive block + theorem (`R_23: custom_ind_root`) via
+    /// non-hiding BinPCS against `base_env.env_root` (`0` pre-trusted custom inductive axioms).
+    pub fn prove_zklean_custom_inductive_binpcs(
+        base_env: &HolographicEnv,
+        wit: &CustomInductiveWitness,
+        target: BinTarget,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = wit.execute(base_env)?;
+        let prog = zklean_semvm_program();
+        let pf = prog.prove_binpcs(&exec, target, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkLean,
+            ZoleanEntryMode::CustomInductive,
+            *prog.book_digest(),
+            base_env.env_root,
+            goal_hash,
+            wit.public_bus_ports(),
+            None,
+            &exec.statement,
+            ZoleanProof::BinPcs(pf),
+        ))
+    }
+
+    /// Prove an in-circuit custom user inductive block + theorem (`R_23: custom_ind_root`) in
+    /// hiding zero-knowledge against `base_env.env_root` (`0` pre-trusted custom inductive axioms).
+    pub fn prove_zklean_custom_inductive_zk(
+        base_env: &HolographicEnv,
+        wit: &CustomInductiveWitness,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = wit.execute(base_env)?;
+        let prog = zklean_semvm_program();
+        let pf = prog.prove_zk(&exec, profile, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkLean,
+            ZoleanEntryMode::CustomInductive,
+            *prog.book_digest(),
+            base_env.env_root,
+            goal_hash,
+            wit.public_bus_ports(),
+            None,
+            &exec.statement,
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
+    /// Prove an in-circuit custom user inductive block + theorem (`R_23: custom_ind_root`) in
+    /// hiding zero-knowledge WITH automatic uniform smooth-bucket padding (`Fable T6`).
+    pub fn prove_zklean_custom_inductive_zk_padded(
+        base_env: &HolographicEnv,
+        wit: &CustomInductiveWitness,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Self, ZoleanError> {
+        let (exec, goal_hash) = wit.execute(base_env)?;
+        let prog = zklean_semvm_program();
+        let bucket = ZoleanSmoothBucket::for_execution(prog, &exec);
+        let env_cfg = bucket.to_envelope();
+        let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
+        let pf = prog.prove_zk_oblivious(&exec, &env_cfg, profile, seed)?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkLean,
+            ZoleanEntryMode::CustomInductive,
+            *prog.book_digest(),
+            base_env.env_root,
             goal_hash,
             wit.public_bus_ports(),
             Some(bucket),
@@ -3985,6 +4571,7 @@ impl ZoleanCert {
         let (entry_region, arg1, mode_flag) = match self.entry_mode {
             ZoleanEntryMode::Theorem => (0u64, 0u64, 0u64),
             ZoleanEntryMode::ReflectedUpgrade { cmd_word } => (15u64, cmd_word, 1u64),
+            ZoleanEntryMode::CustomInductive => (23u64, 0u64, 2u64),
         };
         let bus_acc = fold_bus_port_commits(&self.bus_port_commits);
         let (pre_root, settled_root) =
@@ -4077,6 +4664,7 @@ impl ZoleanCert {
                 w.flag(1);
                 w.word(cmd_word);
             }
+            ZoleanEntryMode::CustomInductive => w.flag(2),
         }
         w.digest(&self.book_digest);
         w.digest(&self.env_root);
@@ -4133,6 +4721,7 @@ impl ZoleanCert {
         let entry_mode = match r.flag()? {
             0 => ZoleanEntryMode::Theorem,
             1 => ZoleanEntryMode::ReflectedUpgrade { cmd_word: r.word()? },
+            2 => ZoleanEntryMode::CustomInductive,
             _ => return None,
         };
         let book_digest = r.digest()?;

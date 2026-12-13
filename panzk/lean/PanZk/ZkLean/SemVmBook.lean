@@ -32,6 +32,7 @@ proof-carrying `.zolean` theorem certificates native inside `sem_vm`:
 -/
 import PanZk.ZkLean.TypeCheckCert
 import PanZk.ZkLean.UpgradeFloor
+import PanZk.ZkLean.InductiveKernelCheck
 import PanZk.ZkHol.Soundness
 import PanZk.Zkvm.SemVmRegionsEmit
 import PanZk.Zkvm.SemVmBookDigest
@@ -2859,7 +2860,10 @@ def zlReflectUpgradeSrc : SemSrc := SP.region 15 "reflect_upgrade" 2 do
   -- Call `R_0: zklean_root` (`modeFlag = 1`) in the SAME `sem_vm` transaction!
   SP.call one rootId zlHdrPtr one
 
-/-- **The 17-Region Narrow Ragged `ZkLeanSemVm` Book (`zklean_semvm.sembook`).** -/
+/-- **The 24-Region Narrow Ragged `ZkLeanSemVm` Book (`zklean_semvm.sembook`).**
+Includes `R_0..R_16` core kernel checking plus `R_17..R_23` linear-pass custom user inductive
+verification (`#IND/#CTOR/#REC` strict positivity, 2-word SWAR `LevelNorm`, `Prop` large-elim
+guard, canonical recursor & `ι`-reduction synthesis, and Merkle extension binding). -/
 def zkLeanSemBook : SemBook :=
   { name := "zklean_semvm"
     hashKind := .turboShake12
@@ -2882,7 +2886,7 @@ def zkLeanSemBook : SemBook :=
       zlCheckNatMulSrc,      -- R_14
       zlReflectUpgradeSrc,   -- R_15
       zlCheckLvlListEqSrc    -- R_16
-    ] }
+    ] ++ PanZk.ZkLean.InductiveKernelCheck.indCheckSemBookRegions }
 
 /-! ### 7b. Universal Rule-Hiding `zkHolSemBook` Regions (`R_0 .. R_10`) -/
 
