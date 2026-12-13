@@ -394,6 +394,7 @@ impl UniformPlan {
 
     /// The committed index of the word at a table index: the row moves to the low `f0` bits.
     pub fn code_index(&self, table_index: usize) -> usize {
+        debug_assert!(table_index >> self.params.word_vars == 0, "table_index out of range");
         ((table_index & ((1 << self.row_bits()) - 1)) << self.f0()) | (table_index >> self.row_bits())
     }
 
@@ -434,6 +435,9 @@ impl UniformPlan {
         words: Option<&WordClaim>,
         t: &mut BinTranscript,
     ) -> Result<BinPcsProof, UniformError> {
+        if claims.iter().any(|(z, _)| z.len() != self.params.bit_vars) {
+            return Err(BinPcsError::Claims.into());
+        }
         if words.is_some_and(|w| w.terms.iter().any(|&(i, _)| i >> self.params.word_vars != 0 || self.is_uniform(i))) {
             return Err(BinPcsError::Claims.into());
         }
@@ -454,6 +458,12 @@ impl UniformPlan {
         proof: &BinPcsProof,
         t: &mut BinTranscript,
     ) -> Result<(), BinPcsError> {
+        if claims.iter().any(|(z, _)| z.len() != self.params.bit_vars) {
+            return Err(BinPcsError::Claims);
+        }
+        if words.is_some_and(|w| w.terms.iter().any(|&(i, _)| i >> self.params.word_vars != 0 || self.is_uniform(i))) {
+            return Err(BinPcsError::Claims);
+        }
         let claims = self.code_claims(claims);
         match words {
             Some(w) => verify_with_words(&self.params, commitment, &claims, &self.code_words(w), proof, t),
@@ -643,5 +653,89 @@ impl UniformPlan {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_field::rng::SplitMix64;
+
+    fn rand_ext(rng: &mut SplitMix64) -> BinExt {
+        BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+    }
+
+    /// Regression for `UniformPlan::verify` and `UniformPlan::open` input validation:
+    /// 1. Out-of-range `WordClaim` indices (`1 << word_vars`, which unmasked bitwise-OR maps to
+    ///    `1 << f0 = code_index(1) < 1 << word_vars`, and `(1 << word_vars) | data_idx`, which
+    ///    aliases directly to `code_index(data_idx)`) would pass `verify_with_words` without the
+    ///    pre-mapping range check, and must return `Err(BinPcsError::Claims)`.
+    /// 2. Uniform-row and pad-block `WordClaim` indices would likewise pass `verify_with_words`
+    ///    on their committed indices, and must return `Err(BinPcsError::Claims)`.
+    /// 3. Malformed evaluation-claim points (`z.len() == 3` < `6 + row_bits`, or wrong length)
+    ///    must return `Err(BinPcsError::Claims)` in both `open` and `verify` instead of panicking
+    ///    inside `code_point`'s `split_at`.
+    #[test]
+    fn uniform_plan_rejects_aliased_out_of_range_uniform_and_short_claims() {
+        let plan = UniformPlan::new(21, BinTarget::Classical128, 8).unwrap();
+        let k = plan.params.word_vars;
+        assert!(plan.row_bits() > plan.f0(), "unmasked >> row_bits aliases into < 2^word_vars");
+
+        let mut rng = SplitMix64::new(0xF4_1212);
+        let data: Vec<u64> = (0..1usize << k).map(|i| if plan.is_uniform(i) { 0 } else { rng.next_u64() }).collect();
+        let mut u_seed = SplitMix64::new(0x999);
+        let (commitment, state) = plan.commit(&data, || u_seed.next_u64());
+        let mut u_seed = SplitMix64::new(0x999);
+        let full: Vec<u64> = (0..1usize << k).map(|i| if plan.is_uniform(i) { u_seed.next_u64() } else { data[i] }).collect();
+
+        let z: Vec<BinExt> = (0..plan.params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+        let claims = vec![(z.clone(), crate::poly::mle_eval_bits(&full, &z))];
+        let code_claims = plan.code_claims(&claims);
+
+        let unmasked_code_index = |i: usize| ((i & ((1 << plan.row_bits()) - 1)) << plan.f0()) | (i >> plan.row_bits());
+
+        // (a1) Out-of-range `1 << word_vars`: unmasked bitwise-OR aliases to `1 << f0 == code_index(1)`.
+        let out_pow2 = 1usize << k;
+        assert_eq!(unmasked_code_index(out_pow2), 1usize << plan.f0());
+        assert_eq!(unmasked_code_index(out_pow2), plan.code_index(1));
+        let w = rand_ext(&mut rng);
+        let raw_code_claim = WordClaim { terms: vec![(plan.code_index(1), w)], value: w.mul_gf64(GF2_64(full[1])) };
+        let (raw_proof, _) = open_with_coins(&plan.params, &state, &code_claims, Some(&raw_code_claim), &mut BinTranscript::new(b"alias-pow2")).unwrap();
+        // Without `UniformPlan::verify`'s check, `verify_with_words` accepts the aliased code claim!
+        verify_with_words(&plan.params, &commitment, &code_claims, &raw_code_claim, &raw_proof, &mut BinTranscript::new(b"alias-pow2")).unwrap();
+        let aliased_pow2 = WordClaim { terms: vec![(out_pow2, w)], value: raw_code_claim.value };
+        assert_eq!(plan.open(&state, &claims, Some(&aliased_pow2), &mut BinTranscript::new(b"alias-pow2")), Err(BinPcsError::Claims.into()));
+        assert_eq!(plan.verify(&commitment, &claims, Some(&aliased_pow2), &raw_proof, &mut BinTranscript::new(b"alias-pow2")), Err(BinPcsError::Claims));
+
+        // (a2) Out-of-range `(1 << word_vars) | data_idx` aliasing directly to an honest non-uniform `data_idx` proof!
+        let data_idx = (1usize << plan.pad_bits) | 1;
+        assert!(!plan.is_uniform(data_idx));
+        let out_data_alias = (1usize << k) | data_idx;
+        assert_eq!(unmasked_code_index(out_data_alias), plan.code_index(data_idx));
+        let honest_word = WordClaim { terms: vec![(data_idx, w)], value: w.mul_gf64(GF2_64(full[data_idx])) };
+        let honest_proof = plan.open(&state, &claims, Some(&honest_word), &mut BinTranscript::new(b"alias-data")).expect("general position");
+        plan.verify(&commitment, &claims, Some(&honest_word), &honest_proof, &mut BinTranscript::new(b"alias-data")).unwrap();
+        let aliased_data = WordClaim { terms: vec![(out_data_alias, w)], value: honest_word.value };
+        assert_eq!(plan.verify(&commitment, &claims, Some(&aliased_data), &honest_proof, &mut BinTranscript::new(b"alias-data")), Err(BinPcsError::Claims));
+
+        // (b) Uniform-row `WordClaim` index `(rows - 1) << row_bits`: accepted by underlying `verify_with_words`,
+        //     must be rejected by both `UniformPlan::open` and `UniformPlan::verify`.
+        let uniform_row_idx = (plan.rows() - 1) << plan.row_bits();
+        assert!(plan.is_uniform(uniform_row_idx));
+        let raw_uniform_code = WordClaim {
+            terms: vec![(plan.code_index(uniform_row_idx), w)],
+            value: w.mul_gf64(GF2_64(full[uniform_row_idx])),
+        };
+        let (raw_u_proof, _) = open_with_coins(&plan.params, &state, &code_claims, Some(&raw_uniform_code), &mut BinTranscript::new(b"uniform-row")).unwrap();
+        verify_with_words(&plan.params, &commitment, &code_claims, &raw_uniform_code, &raw_u_proof, &mut BinTranscript::new(b"uniform-row")).unwrap();
+        let uniform_claim = WordClaim { terms: vec![(uniform_row_idx, w)], value: raw_uniform_code.value };
+        assert_eq!(plan.open(&state, &claims, Some(&uniform_claim), &mut BinTranscript::new(b"uniform-row")), Err(BinPcsError::Claims.into()));
+        assert_eq!(plan.verify(&commitment, &claims, Some(&uniform_claim), &raw_u_proof, &mut BinTranscript::new(b"uniform-row")), Err(BinPcsError::Claims));
+
+        // (c) Short evaluation claim point `z.len() == 3` (would panic in `code_point`'s `z.split_at(6)` without pre-check).
+        let short_claims = vec![(vec![BinExt::ZERO; 3], BinExt::ZERO)];
+        assert!(std::panic::catch_unwind(|| plan.code_point(&short_claims[0].0)).is_err(), "code_point itself panics on len 3");
+        assert_eq!(plan.open(&state, &short_claims, None, &mut BinTranscript::new(b"short")), Err(BinPcsError::Claims.into()));
+        assert_eq!(plan.verify(&commitment, &short_claims, None, &honest_proof, &mut BinTranscript::new(b"short")), Err(BinPcsError::Claims));
     }
 }
