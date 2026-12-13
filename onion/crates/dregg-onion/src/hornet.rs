@@ -112,6 +112,31 @@ pub const BWD_WIRE_HDR_LEN: usize = 8 + 4 + 12 + BWD_AHDR_LEN + BWD_PAYLOAD_TAGS
 /// Wire size of an embedded [`SurbEnvelope`]: AHDR, IV, E2E reply key, and exact reply length.
 /// The worker derives each `H_i || mask_i` from `reply_key`; only relays see those values directly.
 pub const SURB_ENVELOPE_LEN: usize = BWD_AHDR_LEN + 12 + 32 + 8;
+/// Length of an independent per-hop, per-direction, per-tick stateful lookup label (`16 B`).
+pub const COMPACT_LABEL_LEN: usize = 16;
+/// Compact stateful forward `AHDR` slot size: `16 B` lookup label + `16 B` Poly1305 tag + `4 B` flags = `36 B`.
+pub const COMPACT_FWD_SLOT_LEN: usize = COMPACT_LABEL_LEN + 16 + 4;
+/// Total compact stateful forward `AHDR` size: `3 * 36 B = 108 B`.
+pub const COMPACT_FWD_AHDR_LEN: usize = HOPS * COMPACT_FWD_SLOT_LEN;
+/// Wire header length of [`CompactForwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(108) = 132 B`.
+pub const COMPACT_FWD_WIRE_HDR_LEN: usize = 8 + 4 + 12 + COMPACT_FWD_AHDR_LEN;
+/// Fixed prefix of an affine-compiled backward packet: `tick_id(8) + cohort_id(4) = 12 B`.
+pub const AFFINE_BWD_PREFIX_LEN: usize = 8 + 4;
+/// Per-hop slot size of a 1-MAC affine backward packet: `16 B` label + `16 B` POLYVAL tag = `32 B`.
+pub const AFFINE_BWD_SLOT_LEN_1MAC: usize = COMPACT_LABEL_LEN + 16;
+/// Per-hop slot size of a 2-MAC affine backward packet: `16 B` label + `2 * 16 B` POLYVAL tags = `48 B`.
+pub const AFFINE_BWD_SLOT_LEN_2MAC: usize = COMPACT_LABEL_LEN + 32;
+/// Wire header length of a 1-MAC [`AffineBackwardPacket`]: `12 + 3 * 32 = 108 B`.
+pub const AFFINE_BWD_HDR_LEN_1MAC: usize = AFFINE_BWD_PREFIX_LEN + HOPS * AFFINE_BWD_SLOT_LEN_1MAC;
+/// Wire header length of a 2-MAC [`AffineBackwardPacket`]: `12 + 3 * 48 = 156 B`.
+pub const AFFINE_BWD_HDR_LEN_2MAC: usize = AFFINE_BWD_PREFIX_LEN + HOPS * AFFINE_BWD_SLOT_LEN_2MAC;
+/// Wire size of a 1-MAC [`AffineSurbEnvelope`]: `3 * 16 B` initial labels + `3 * 32 B` `(h_i, v_i)`
+/// eval keys + `32 B` `reply_key` + `4 B` `cohort_id` = `180 B` (`21.6x` smaller than `3,892 B`).
+pub const AFFINE_SURB_LEN_1MAC: usize = HOPS * COMPACT_LABEL_LEN + HOPS * 32 + 32 + 4;
+/// Wire size of a 2-MAC [`AffineSurbEnvelope`] (full >=128-bit classical integrity against degree-`d`
+/// multi-attempt bounds): `3 * 16 B` initial labels + `3 * 64 B` `(h_{i,0}, v_{i,0}, h_{i,1}, v_{i,1})`
+/// eval keys + `32 B` `reply_key` + `4 B` `cohort_id` = `276 B` (`14.1x` smaller than `3,892 B`).
+pub const AFFINE_SURB_LEN_2MAC: usize = HOPS * COMPACT_LABEL_LEN + HOPS * 64 + 32 + 4;
 /// End-to-end reply AEAD tag overhead (`16 B` Poly1305 tag; nonce derived from `(tick_id, surb_iv)`).
 pub const SURB_E2E_TAG_LEN: usize = 16;
 /// End-to-end forward worker payload nonce length (`12 B` fresh OS-random nonce per cell).
@@ -422,7 +447,9 @@ pub struct RelayNode {
     fs_kem_decaps_ops: Arc<AtomicU64>,
     /// Number of packets rejected by the `O(1)` symmetric pre-screen cookie before KEM work.
     fs_preauth_rejected: Arc<AtomicU64>,
-    /// Per-circuit pre-screen cookies, decap budgets and strikes (shared across clones).
+    /// Number of compact/affine packets served directly from `PreauthTable` cached segments (zero KEM ops).
+    compact_label_lookups: Arc<AtomicU64>,
+    /// Per-circuit pre-screen cookies, cached sealed segments, decap budgets and strikes (shared across clones).
     preauth: Arc<Mutex<PreauthTable>>,
 }
 
@@ -451,37 +478,50 @@ fn preauth_tick_live(t: u64, now: u64) -> bool {
 
 /// One key of [`PreauthTable::index`]: direction, tick, per-tick circuit id.
 type PreauthIndexKey = (u8, u64, [u8; PREAUTH_ID_LEN]);
+/// One key of [`PreauthTable::label_index`]: direction, tick, independent 16-byte lookup label.
+type CompactLabelKey = (u8, u64, [u8; COMPACT_LABEL_LEN]);
 
-/// One circuit's revocable pre-screen state at one relay.
+/// Lookup slot for a 16-byte compact routing label; any collision is marked ambiguous and refused
+/// (treated as unavailable) while preserving exact unindexing when either circuit is dropped.
+enum LabelSlot {
+    Unique([u8; 16]),
+    Ambiguous(Vec<[u8; 16]>),
+}
+
+/// One circuit's revocable pre-screen and cached sealed-segment state at one relay.
 struct PreauthCircuit {
     cookie: Zeroizing<[u8; 32]>,
+    /// Setup-minted `SV_e`-sealed forward `FSHeader` (`76 B`), zeroized on drop/eviction.
+    sealed_fwd: Zeroizing<[u8; FS_SEALED_LEN]>,
+    /// Setup-minted `SV_e`-sealed backward `FSHeader` (`76 B`), zeroized on drop/eviction.
+    sealed_bwd: Zeroizing<[u8; FS_SEALED_LEN]>,
+    /// Transcript hash binding this hop's hybrid setup (`relay_id || capsule || enc_meta`).
+    setup_transcript: Zeroizing<[u8; 32]>,
     generation: u64,
     strikes: u8,
     tick: u64,
     decaps: u16,
-    /// Latest tick a packet passed this circuit's pre-screen (or its start tick, before any did),
+    /// Latest tick a packet passed this circuit's pre-screen or compact auth (or its start tick),
     /// never more than [`PREAUTH_TICK_WINDOW`] past the relay tick at the time.
     last_use: u64,
-    /// This circuit's keys in the index: one per direction per indexed tick, so at most
-    /// `2 * PREAUTH_MAX_INDEXED_TICKS`. Dropping the circuit removes exactly these.
+    /// This circuit's keys in the 8-byte pre-screen index: one per direction per indexed tick.
     keys: Vec<PreauthIndexKey>,
+    /// This circuit's keys in the 16-byte compact label index: one per direction per indexed tick.
+    label_keys: Vec<CompactLabelKey>,
 }
 
-/// Per-circuit pre-screen cookies replacing one epoch-wide cookie: a cookie learned from one
-/// setup opens the pre-screen for that circuit only, at most [`PREAUTH_MAX_DECAPS_PER_TICK`] times
-/// a tick, and is revoked after [`PREAUTH_MAX_STRIKES`] packets that pass it and fail the KEM.
-///
-/// The `16 B` field on the wire is `id || mac`: `id = BLAKE3(cookie, dir, tick)[..8]` changes every
-/// tick, so the field links no two ticks of a circuit for an observer; the relay finds the circuit
-/// through an index of the ids of the ticks around its clock.
-///
-/// Every index entry `key -> tag` is listed in `circuits[tag].keys`, so dropping a circuit costs
-/// its own keys rather than a scan of the index, and a rotation expiring `n` circuits costs `O(n)`
-/// under the relay's lock. Circuits are also ordered by `last_use`, so a full table evicts its least
-/// recently used circuit, once idle for [`PREAUTH_IDLE_TICKS`], in `O(log n)`.
+/// Per-circuit pre-screen cookies and cached `76 B` sealed forwarding segments (`152 B`/row):
+/// - For stateless `DRGHOR03`, the `16 B` pre-screen field is `id || mac` where
+///   `id = BLAKE3(cookie, dir, tick)[..8]` gates `ML-KEM-768` work with per-tick decap budgets and strikes.
+/// - For compact fixed-class circuits (label-switched forward + affine-compiled `POLYVAL` SURB replies),
+///   each hop indexes an independent `16 B` label per `(dir, tick)` over the exact same bounded tick
+///   window, maps unambiguous hits directly to the cached `SV`-sealed segment (zero ML-KEM ops on the
+///   data path), treats ambiguous label collisions as unavailable, and erases/zeroizes cached segments
+///   with the row on eviction, revocation, or epoch rotation.
 struct PreauthTable {
     circuits: HashMap<[u8; 16], PreauthCircuit>,
     index: HashMap<PreauthIndexKey, [u8; 16]>,
+    label_index: HashMap<CompactLabelKey, LabelSlot>,
     indexed_ticks: BTreeSet<u64>,
     /// `(last_use, tag)` of every circuit, least recently used first.
     by_last_use: BTreeSet<(u64, [u8; 16])>,
@@ -497,6 +537,7 @@ impl PreauthTable {
         Self {
             circuits: HashMap::new(),
             index: HashMap::new(),
+            label_index: HashMap::new(),
             indexed_ticks: BTreeSet::new(),
             by_last_use: BTreeSet::new(),
             generation: 0,
@@ -518,6 +559,61 @@ impl PreauthTable {
         }
     }
 
+    fn insert_label(
+        label_index: &mut HashMap<CompactLabelKey, LabelSlot>,
+        key: CompactLabelKey,
+        tag: [u8; 16],
+    ) {
+        match label_index.get_mut(&key) {
+            None => {
+                label_index.insert(key, LabelSlot::Unique(tag));
+            }
+            Some(slot) => match slot {
+                LabelSlot::Unique(existing) => {
+                    if *existing != tag {
+                        let prev = *existing;
+                        *slot = LabelSlot::Ambiguous(vec![prev, tag]);
+                    }
+                }
+                LabelSlot::Ambiguous(tags) => {
+                    if !tags.contains(&tag) {
+                        tags.push(tag);
+                    }
+                }
+            },
+        }
+    }
+
+    fn unindex_label(
+        label_index: &mut HashMap<CompactLabelKey, LabelSlot>,
+        key: &CompactLabelKey,
+        tag: &[u8; 16],
+    ) {
+        let remove_entry = match label_index.get_mut(key) {
+            None => false,
+            Some(LabelSlot::Unique(existing)) => existing == tag,
+            Some(slot @ LabelSlot::Ambiguous(_)) => {
+                if let LabelSlot::Ambiguous(tags) = slot {
+                    tags.retain(|t| t != tag);
+                    if tags.is_empty() {
+                        true
+                    } else if tags.len() == 1 {
+                        let only = tags[0];
+                        *slot = LabelSlot::Unique(only);
+                        false
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if remove_entry {
+            label_index.remove(key);
+        }
+    }
+
     fn drop_circuit(&mut self, tag: &[u8; 16]) -> bool {
         let Some(c) = self.circuits.remove(tag) else { return false };
         self.by_last_use.remove(&(c.last_use, *tag));
@@ -527,6 +623,9 @@ impl PreauthTable {
         }
         for key in &c.keys {
             Self::unindex(&mut self.index, key, tag);
+        }
+        for lkey in &c.label_keys {
+            Self::unindex_label(&mut self.label_index, lkey, tag);
         }
         true
     }
@@ -540,18 +639,25 @@ impl PreauthTable {
         }
     }
 
-    /// Point `(dir, tick, id)` for both directions at `tag`, recording the keys in `keys`.
+    /// Point `(dir, tick, id)` and `(dir, tick, compact_label)` for both directions at `tag`.
+    #[allow(clippy::too_many_arguments)]
     fn index_tick(
         index: &mut HashMap<PreauthIndexKey, [u8; 16]>,
+        label_index: &mut HashMap<CompactLabelKey, LabelSlot>,
         keys: &mut Vec<PreauthIndexKey>,
+        label_keys: &mut Vec<CompactLabelKey>,
         tag: [u8; 16],
         cookie: &[u8; 32],
+        setup_transcript: &[u8; 32],
         tick: u64,
     ) {
         for dir in 0..2u8 {
             let key = (dir, tick, preauth_circuit_id(cookie, dir, tick));
             index.insert(key, tag);
             keys.push(key);
+            let lkey = (dir, tick, compact_lookup_label(cookie, setup_transcript, dir, tick));
+            Self::insert_label(label_index, lkey, tag);
+            label_keys.push(lkey);
         }
     }
 
@@ -568,16 +674,37 @@ impl PreauthTable {
         self.drop_circuit(&tag)
     }
 
-    /// Admit circuit `tag` with `cookie` at relay tick `now`, for packets from tick `start` on.
-    fn register(&mut self, tag: [u8; 16], cookie: [u8; 32], now: u64, start: u64) -> Result<(), HornetError> {
+    /// Admit circuit `tag` with `cookie`, cached `76 B` sealed segments, and `setup_transcript` at
+    /// relay tick `now`, for packets from tick `start` on.
+    #[allow(clippy::too_many_arguments)]
+    fn register_with_segments(
+        &mut self,
+        tag: [u8; 16],
+        cookie: [u8; 32],
+        sealed_fwd: [u8; FS_SEALED_LEN],
+        sealed_bwd: [u8; FS_SEALED_LEN],
+        setup_transcript: [u8; 32],
+        now: u64,
+        start: u64,
+    ) -> Result<(), HornetError> {
         // Re-registering a tag replaces it; its old keys go first so none is orphaned.
         self.drop_circuit(&tag);
         if !self.make_room(now) {
             return Err(HornetError::PreauthTableFull);
         }
         let mut keys = Vec::with_capacity(2 * PREAUTH_MAX_INDEXED_TICKS);
+        let mut label_keys = Vec::with_capacity(2 * PREAUTH_MAX_INDEXED_TICKS);
         for &tick in &self.indexed_ticks {
-            Self::index_tick(&mut self.index, &mut keys, tag, &cookie, tick);
+            Self::index_tick(
+                &mut self.index,
+                &mut self.label_index,
+                &mut keys,
+                &mut label_keys,
+                tag,
+                &cookie,
+                &setup_transcript,
+                tick,
+            );
         }
         let generation = self.generation;
         let last_use = start.clamp(now, now.saturating_add(PREAUTH_IDLE_TICKS));
@@ -586,15 +713,32 @@ impl PreauthTable {
             tag,
             PreauthCircuit {
                 cookie: Zeroizing::new(cookie),
+                sealed_fwd: Zeroizing::new(sealed_fwd),
+                sealed_bwd: Zeroizing::new(sealed_bwd),
+                setup_transcript: Zeroizing::new(setup_transcript),
                 generation,
                 strikes: 0,
                 tick: 0,
                 decaps: 0,
                 last_use,
                 keys,
+                label_keys,
             },
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn register(&mut self, tag: [u8; 16], cookie: [u8; 32], now: u64, start: u64) -> Result<(), HornetError> {
+        self.register_with_segments(
+            tag,
+            cookie,
+            [0u8; FS_SEALED_LEN],
+            [0u8; FS_SEALED_LEN],
+            [0u8; 32],
+            now,
+            start,
+        )
     }
 
     /// Index the ids of `tick` at relay tick `now`, making room by dropping indexed ticks.
@@ -626,6 +770,7 @@ impl PreauthTable {
         }
         // One pass over the circuits both unindexes the dropped ticks and indexes the new one.
         let index = &mut self.index;
+        let label_index = &mut self.label_index;
         #[cfg(test)]
         let mut visits = 0u64;
         for (tag, c) in &mut self.circuits {
@@ -642,8 +787,25 @@ impl PreauthTable {
                         true
                     }
                 });
+                c.label_keys.retain(|lkey| {
+                    if dropped.contains(&lkey.1) {
+                        Self::unindex_label(label_index, lkey, tag);
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
-            Self::index_tick(index, &mut c.keys, *tag, &c.cookie, tick);
+            Self::index_tick(
+                index,
+                label_index,
+                &mut c.keys,
+                &mut c.label_keys,
+                *tag,
+                &c.cookie,
+                &c.setup_transcript,
+                tick,
+            );
         }
         #[cfg(test)]
         {
@@ -662,6 +824,52 @@ impl PreauthTable {
             return None;
         }
         Some((tag, *c.cookie, c.generation == generation))
+    }
+
+    /// Look up an unambiguous 16-byte compact label for `(dir, tick)`. Ambiguous collisions are
+    /// treated as unavailable (`None`). Returns `(tag, cookie, sealed_dir_fs, setup_transcript, current_gen)`.
+    #[allow(clippy::type_complexity)]
+    fn lookup_compact_label(
+        &mut self,
+        dir: u8,
+        tick: u64,
+        label: &[u8; COMPACT_LABEL_LEN],
+    ) -> Option<(
+        [u8; 16],
+        Zeroizing<[u8; 32]>,
+        Zeroizing<[u8; FS_SEALED_LEN]>,
+        Zeroizing<[u8; 32]>,
+        bool,
+    )> {
+        let tag = match self.label_index.get(&(dir, tick, *label))? {
+            LabelSlot::Unique(t) => *t,
+            LabelSlot::Ambiguous(_) => return None,
+        };
+        let generation = self.generation;
+        let c = self.circuits.get(&tag)?;
+        if c.generation + 1 < generation {
+            self.drop_circuit(&tag);
+            return None;
+        }
+        let sealed = if dir == 0 { *c.sealed_fwd } else { *c.sealed_bwd };
+        Some((
+            tag,
+            Zeroizing::new(*c.cookie),
+            Zeroizing::new(sealed),
+            Zeroizing::new(*c.setup_transcript),
+            c.generation == generation,
+        ))
+    }
+
+    /// Mark an authenticated compact packet's circuit as recently used so active circuits resist LRU eviction.
+    fn touch_used(&mut self, tag: &[u8; 16], tick: u64, now: u64) {
+        let Some(c) = self.circuits.get_mut(tag) else { return };
+        let used = tick.min(now.saturating_add(PREAUTH_TICK_WINDOW));
+        if used > c.last_use {
+            self.by_last_use.remove(&(c.last_use, *tag));
+            c.last_use = used;
+            self.by_last_use.insert((used, *tag));
+        }
     }
 
     /// Charge one decapsulation to `tag` in `tick` at relay tick `now`; `false` once its budget for
@@ -767,6 +975,7 @@ impl RelayNode {
             max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
             fs_kem_decaps_ops: Arc::new(AtomicU64::new(0)),
             fs_preauth_rejected: Arc::new(AtomicU64::new(0)),
+            compact_label_lookups: Arc::new(AtomicU64::new(0)),
             preauth: Arc::new(Mutex::new(PreauthTable::new(PREAUTH_TABLE_CAP))),
         }
     }
@@ -825,6 +1034,7 @@ impl RelayNode {
             max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
             fs_kem_decaps_ops: Arc::new(AtomicU64::new(0)),
             fs_preauth_rejected: Arc::new(AtomicU64::new(0)),
+            compact_label_lookups: Arc::new(AtomicU64::new(0)),
             preauth: Arc::new(Mutex::new(PreauthTable::new(PREAUTH_TABLE_CAP))),
         }
     }
@@ -887,6 +1097,7 @@ impl RelayNode {
             max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
             fs_kem_decaps_ops: Arc::new(AtomicU64::new(0)),
             fs_preauth_rejected: Arc::new(AtomicU64::new(0)),
+            compact_label_lookups: Arc::new(AtomicU64::new(0)),
             preauth: Arc::new(Mutex::new(PreauthTable::new(PREAUTH_TABLE_CAP))),
         })
     }
@@ -968,6 +1179,12 @@ impl RelayNode {
         self.fs_preauth_rejected.load(Ordering::Relaxed)
     }
 
+    /// Total compact forward / affine backward packets served via `PreauthTable` cached segments
+    /// (zero `ML-KEM-768` operations on the data path).
+    pub fn compact_label_lookups(&self) -> u64 {
+        self.compact_label_lookups.load(Ordering::Relaxed)
+    }
+
     /// Sign this relay's epoch hybrid onion public key (`ML-KEM-768` + `Decaf448`) under its
     /// Ed448 identity key so clients bind `onion_pk` directly to `self.descriptor` and `operator_id`.
     pub fn sign_onion_pk(&self) -> Ed448Signature {
@@ -1044,26 +1261,68 @@ impl RelayNode {
         Ok(out)
     }
 
-    fn open_fs(&self, sealed: &[u8], dir: u8) -> Result<FsPlain, HornetError> {
+    fn open_fs_with_key(&self, sealed: &[u8], dir: u8, sv: &[u8; 32]) -> Result<FsPlain, HornetError> {
         if sealed.len() != FS_SEALED_LEN {
             return Err(HornetError::FsLengthMismatch);
         }
         let nonce = Nonce::from_slice(&sealed[..12]);
         let tag = Tag::from_slice(&sealed[12 + FS_PT_LEN..]);
         let aad = self.fs_aad(dir);
+        let mut buf = Zeroizing::new([0u8; FS_PT_LEN]);
+        buf.copy_from_slice(&sealed[12..12 + FS_PT_LEN]);
+        let cipher = ChaCha20Poly1305::new(sv.into());
+        cipher
+            .decrypt_in_place_detached(nonce, &aad, &mut *buf, tag)
+            .map_err(|_| HornetError::FsAuthFailed)?;
+        Ok(FsPlain::decode(&buf))
+    }
 
+    fn open_fs(&self, sealed: &[u8], dir: u8) -> Result<FsPlain, HornetError> {
+        if sealed.len() != FS_SEALED_LEN {
+            return Err(HornetError::FsLengthMismatch);
+        }
         for key in [&self.sv_current, &self.sv_prev] {
-            let mut buf = [0u8; FS_PT_LEN];
-            buf.copy_from_slice(&sealed[12..12 + FS_PT_LEN]);
-            let cipher = ChaCha20Poly1305::new(key.into());
-            if cipher
-                .decrypt_in_place_detached(nonce, &aad, &mut buf, tag)
-                .is_ok()
-            {
-                return Ok(FsPlain::decode(&buf));
+            if let Ok(fs) = self.open_fs_with_key(sealed, dir, key) {
+                return Ok(fs);
             }
         }
         Err(HornetError::FsAuthFailed)
+    }
+
+    /// Open a cached `76 B` forwarding segment from [`PreauthTable`] using an independent 16-byte
+    /// lookup label (zero `ML-KEM-768` ops). Verifies row-to-epoch key binding and direction.
+    fn open_compact_label(
+        &self,
+        label: &[u8; COMPACT_LABEL_LEN],
+        dir: u8,
+        tick_id: u64,
+    ) -> Result<(FsPlain, [u8; 16], Zeroizing<[u8; 32]>), HornetError> {
+        let reject = || {
+            self.fs_preauth_rejected.fetch_add(1, Ordering::Relaxed);
+            HornetError::FsAuthFailed
+        };
+        if !self.preauth_tick_ok(tick_id) {
+            return Err(reject());
+        }
+        let (circuit_tag, cookie, sealed, setup_transcript, current_generation) = {
+            let mut table = self.preauth.lock().unwrap_or_else(|e| e.into_inner());
+            let tick_now = self.current_tick();
+            let clocked = self.tick_clock.is_some();
+            table.ensure_indexed(tick_id, tick_now, clocked);
+            let Some(found) = table.lookup_compact_label(dir, tick_id, label) else {
+                drop(table);
+                return Err(reject());
+            };
+            found
+        };
+        let sv = if current_generation { &self.sv_current } else { &self.sv_prev };
+        // Bind the cached row's cookie directly to this relay's matched epoch SV and circuit_tag.
+        let want_cookie = Zeroizing::new(circuit_cookie(sv, self.id, &circuit_tag));
+        if !tags_equal_ct(&*want_cookie, &*cookie) {
+            return Err(reject());
+        }
+        let fs = self.open_fs_with_key(&*sealed, dir, sv)?;
+        Ok((fs, circuit_tag, setup_transcript))
     }
 
     /// Statelessly unwrap an ephemeral FIPS 203 `ML-KEM-768` wire-sealed `FS_wire`
@@ -1273,10 +1532,19 @@ impl RelayNode {
         let mut circuit_tag = [0u8; 16];
         OsRng.fill_bytes(&mut circuit_tag);
         let mut preauth_key = circuit_cookie(&self.sv_current, self.id, &circuit_tag);
+        let setup_transcript = setup_transcript_hash(self.id, capsule, enc_meta);
         self.preauth
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .register(circuit_tag, preauth_key, cur_tick, meta.t_start as u64)?;
+            .register_with_segments(
+                circuit_tag,
+                preauth_key,
+                sealed_fwd,
+                sealed_bwd,
+                setup_transcript,
+                cur_tick,
+                meta.t_start as u64,
+            )?;
         let mut reply_nonce = [0u8; 12];
         OsRng.fill_bytes(&mut reply_nonce);
         let mut reply_pt = Zeroizing::new([0u8; SETUP_REPLY_PT_LEN]);
@@ -1572,6 +1840,214 @@ impl RelayNode {
         pkt.ahdr[rest_len..].copy_from_slice(&pad);
         pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
         Ok((fs.next_hop_id, circuit))
+    }
+
+    /// Process one hop of a compact label-switched [`CompactForwardPacket`] (`132 B` header, zero
+    /// `ML-KEM-768` operations on the data path).
+    #[inline]
+    pub fn process_compact_forward_in_place(
+        &self,
+        pkt: &mut CompactForwardPacket,
+        tick_seen: &mut TickDedupSet,
+    ) -> Result<u32, HornetError> {
+        let mut work = Vec::with_capacity((COMPACT_FWD_AHDR_LEN - COMPACT_FWD_SLOT_LEN) + pkt.payload.len());
+        self.process_compact_forward_scratch(pkt, Some(tick_seen), &mut work)
+            .map(|(next_hop, _, _)| next_hop)
+    }
+
+    pub(crate) fn process_compact_forward_scratch(
+        &self,
+        pkt: &mut CompactForwardPacket,
+        tick_seen: Option<&mut TickDedupSet>,
+        work: &mut Vec<u8>,
+    ) -> Result<(u32, [u8; 16], RelayCircuitTag), HornetError> {
+        let _ = self.advance_tick_from_clock();
+        let mut label = [0u8; COMPACT_LABEL_LEN];
+        label.copy_from_slice(&pkt.ahdr[..COMPACT_LABEL_LEN]);
+        let (fs, circuit_tag, setup_transcript) = self.open_compact_label(&label, 0, pkt.tick_id)?;
+        if pkt.cohort_id != fs.cohort_id {
+            return Err(HornetError::CohortMismatch {
+                have: pkt.cohort_id,
+                want: fs.cohort_id,
+            });
+        }
+        if pkt.tick_id < fs.t_start as u64 || pkt.tick_id >= fs.t_end as u64 {
+            return Err(HornetError::TickOutOfRange {
+                tick: pkt.tick_id,
+                t_start: fs.t_start,
+                t_end: fs.t_end,
+            });
+        }
+        let tick_token = derive_tick_slot_token(&fs.k_i, 0, pkt.tick_id);
+        if let Some(seen) = tick_seen.as_deref() {
+            if seen.contains(&tick_token) {
+                return Err(HornetError::DuplicateSlotInTick);
+            }
+        }
+
+        let mut tag_bytes = [0u8; 16];
+        tag_bytes.copy_from_slice(&pkt.ahdr[COMPACT_LABEL_LEN..COMPACT_LABEL_LEN + 16]);
+        let mut flags = [0u8; 4];
+        flags.copy_from_slice(&pkt.ahdr[COMPACT_LABEL_LEN + 16..COMPACT_FWD_SLOT_LEN]);
+        let k_cf = compact_fwd_hop_key(&fs.k_i, &setup_transcript);
+        let nonce = fwd_nonce(pkt.tick_id, &pkt.iv);
+        let aad = compact_fwd_aad(pkt.tick_id, pkt.cohort_id, flags, &label);
+
+        let rest_len = COMPACT_FWD_AHDR_LEN - COMPACT_FWD_SLOT_LEN;
+        work.clear();
+        work.extend_from_slice(&pkt.ahdr[COMPACT_FWD_SLOT_LEN..]);
+        work.extend_from_slice(&pkt.payload);
+
+        let cipher = ChaCha20Poly1305::new((&*k_cf).into());
+        cipher
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&nonce),
+                &aad,
+                work,
+                Tag::from_slice(&tag_bytes),
+            )
+            .map_err(|_| HornetError::ActiveTaggingRejected)?;
+
+        if let Some(seen) = tick_seen {
+            if !seen.insert(&tick_token) {
+                return Err(HornetError::DuplicateSlotInTick);
+            }
+        }
+        let tick_now = self.current_tick();
+        self.preauth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch_used(&circuit_tag, pkt.tick_id, tick_now);
+        self.compact_label_lookups.fetch_add(1, Ordering::Relaxed);
+        if self.tick_clock.is_none() {
+            let _ = self.advance_tick(pkt.tick_id);
+        }
+
+        let pad = prg_pad_compact_fwd(&k_cf, pkt.tick_id, &pkt.iv);
+        pkt.ahdr[..rest_len].copy_from_slice(&work[..rest_len]);
+        pkt.ahdr[rest_len..].copy_from_slice(&pad);
+        pkt.payload.copy_from_slice(&work[rest_len..]);
+        pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
+        Ok((fs.next_hop_id, tick_token, RelayCircuitTag(circuit_tag)))
+    }
+
+    /// Process one hop of an affine-compiled `POLYVAL` return packet (`108 B` 1-MAC / `156 B` 2-MAC
+    /// header, zero `ML-KEM-768` operations on the data path).
+    #[inline]
+    pub fn process_affine_backward_in_place(
+        &self,
+        pkt: &mut AffineBackwardPacket,
+    ) -> Result<u32, HornetError> {
+        self.process_affine_backward_inner(pkt, None)
+            .map(|(next_hop, _)| next_hop)
+    }
+
+    /// Process one hop of an affine-compiled `POLYVAL` return packet with per-tick replay
+    /// deduplication (enforcing at most one admitted packet per circuit row and tick).
+    #[inline]
+    pub fn process_affine_backward_in_place_dedup(
+        &self,
+        pkt: &mut AffineBackwardPacket,
+        tick_seen: &mut TickDedupSet,
+    ) -> Result<u32, HornetError> {
+        self.process_affine_backward_inner(pkt, Some(tick_seen))
+            .map(|(next_hop, _)| next_hop)
+    }
+
+    pub(crate) fn process_affine_backward_inner(
+        &self,
+        pkt: &mut AffineBackwardPacket,
+        tick_seen: Option<&mut TickDedupSet>,
+    ) -> Result<(u32, RelayCircuitTag), HornetError> {
+        let _ = self.advance_tick_from_clock();
+        let slot_len = pkt.mode.slot_len();
+        let slots_len = HOPS * slot_len;
+        if pkt.header_slots.len() != slots_len {
+            return Err(HornetError::TruncatedWirePacket {
+                have: AFFINE_BWD_PREFIX_LEN + pkt.header_slots.len(),
+                min: pkt.mode.header_len(),
+            });
+        }
+        let mut label = [0u8; COMPACT_LABEL_LEN];
+        label.copy_from_slice(&pkt.header_slots[..COMPACT_LABEL_LEN]);
+        let (fs, circuit_tag, setup_transcript) = self.open_compact_label(&label, 1, pkt.tick_id)?;
+        if pkt.cohort_id != fs.cohort_id {
+            return Err(HornetError::CohortMismatch {
+                have: pkt.cohort_id,
+                want: fs.cohort_id,
+            });
+        }
+        if pkt.tick_id < fs.t_start as u64 || pkt.tick_id >= fs.t_end as u64 {
+            return Err(HornetError::TickOutOfRange {
+                tick: pkt.tick_id,
+                t_start: fs.t_start,
+                t_end: fs.t_end,
+            });
+        }
+        let tick_token = derive_tick_slot_token(&fs.k_i, 1, pkt.tick_id);
+        if let Some(seen) = tick_seen.as_deref() {
+            if seen.contains(&tick_token) {
+                return Err(HornetError::DuplicateSlotInTick);
+            }
+        }
+
+        let hop = derive_affine_bwd_hop(
+            &fs.k_i,
+            &setup_transcript,
+            pkt.mode,
+            pkt.payload.len(),
+            pkt.cohort_id,
+            pkt.tick_id,
+        );
+        let tail = &pkt.header_slots[slot_len..];
+        let mut all_ok = true;
+        for j in 0..pkt.mode.macs_per_hop() {
+            let mut expected = polyval_affine_c(
+                &hop.h_keys[j],
+                pkt.tick_id,
+                pkt.cohort_id,
+                pkt.mode,
+                &label,
+                tail,
+                &pkt.payload,
+            );
+            for (e, b) in expected.iter_mut().zip(hop.b_masks[j]) {
+                *e ^= b;
+            }
+            let tag_at = COMPACT_LABEL_LEN + j * 16;
+            let got = &pkt.header_slots[tag_at..tag_at + 16];
+            all_ok &= tags_equal_ct(&expected, got);
+        }
+        // Reject BEFORE transforming, touching LRU, advancing clock, or marking dedup spent.
+        if !all_ok {
+            return Err(HornetError::ActiveTaggingRejected);
+        }
+
+        if let Some(seen) = tick_seen {
+            if !seen.insert(&tick_token) {
+                return Err(HornetError::DuplicateSlotInTick);
+            }
+        }
+        let tick_now = self.current_tick();
+        self.preauth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch_used(&circuit_tag, pkt.tick_id, tick_now);
+        self.compact_label_lookups.fetch_add(1, Ordering::Relaxed);
+        if self.tick_clock.is_none() {
+            let _ = self.advance_tick(pkt.tick_id);
+        }
+
+        // Shift off hop i's slot, XOR the two remaining slots and payload with the per-hop stream,
+        // and append this hop's derived dummy slot before the payload.
+        let tail_len = 2 * slot_len;
+        pkt.header_slots.copy_within(slot_len.., 0);
+        let nonce = [0u8; 12];
+        let mut cipher = ChaCha20::new((&*hop.stream_key).into(), (&nonce).into());
+        cipher.apply_keystream(&mut pkt.header_slots[..tail_len]);
+        cipher.apply_keystream(&mut pkt.payload);
+        pkt.header_slots[tail_len..].copy_from_slice(&hop.dummy_slot);
+        Ok((fs.next_hop_id, RelayCircuitTag(circuit_tag)))
     }
 }
 
@@ -1988,6 +2464,386 @@ impl Drop for SurbState {
     }
 }
 
+// ============================================================================
+// Compact Label-Switched Forward & Triangular Affine-Compiled POLYVAL Return Onions
+// ============================================================================
+
+/// Security profile for triangular affine-compiled `POLYVAL` return onions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AffineSurbMode {
+    /// 1 independent nonzero `POLYVAL` key/tag per hop (`180 B` envelope, `108 B` reply header;
+    /// `21.6x` smaller than stateless `3,892 B` `SurbEnvelope`).
+    SingleMac = 1,
+    /// 2 independent nonzero `POLYVAL` keys/tags per hop (`276 B` envelope, `156 B` reply header;
+    /// `14.1x` smaller; full >=128-bit classical integrity against degree-`d` multi-attempt bounds).
+    DualMac = 2,
+}
+
+impl AffineSurbMode {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::SingleMac),
+            2 => Some(Self::DualMac),
+            _ => None,
+        }
+    }
+
+    pub const fn macs_per_hop(self) -> usize {
+        match self {
+            Self::SingleMac => 1,
+            Self::DualMac => 2,
+        }
+    }
+
+    /// Bytes per hop slot on the reply wire: `16 B` lookup label + `16 * M B` POLYVAL tags.
+    pub const fn slot_len(self) -> usize {
+        match self {
+            Self::SingleMac => AFFINE_BWD_SLOT_LEN_1MAC,
+            Self::DualMac => AFFINE_BWD_SLOT_LEN_2MAC,
+        }
+    }
+
+    /// Reply packet wire header bytes: `12 B` `(tick_id, cohort_id)` prefix + `3 * slot_len`.
+    pub const fn header_len(self) -> usize {
+        match self {
+            Self::SingleMac => AFFINE_BWD_HDR_LEN_1MAC,
+            Self::DualMac => AFFINE_BWD_HDR_LEN_2MAC,
+        }
+    }
+
+    /// Serialized [`AffineSurbEnvelope`] length (`180 B` 1-MAC / `276 B` 2-MAC, including `cohort_id`).
+    pub const fn envelope_len(self) -> usize {
+        match self {
+            Self::SingleMac => AFFINE_SURB_LEN_1MAC,
+            Self::DualMac => AFFINE_SURB_LEN_2MAC,
+        }
+    }
+}
+
+/// Compact stateful label-switched forward packet (`132 B` wire header, zero per-packet ML-KEM ops).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactForwardPacket {
+    pub tick_id: u64,
+    pub cohort_id: u32,
+    pub iv: [u8; 12],
+    pub ahdr: [u8; COMPACT_FWD_AHDR_LEN],
+    pub payload: Vec<u8>,
+}
+
+impl CompactForwardPacket {
+    pub fn to_wire(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(COMPACT_FWD_WIRE_HDR_LEN + self.payload.len());
+        out.extend_from_slice(&self.tick_id.to_le_bytes());
+        out.extend_from_slice(&self.cohort_id.to_le_bytes());
+        out.extend_from_slice(&self.iv);
+        out.extend_from_slice(&self.ahdr);
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn from_wire(buf: &[u8]) -> Result<Self, HornetError> {
+        if buf.len() < COMPACT_FWD_WIRE_HDR_LEN {
+            return Err(HornetError::TruncatedWirePacket {
+                have: buf.len(),
+                min: COMPACT_FWD_WIRE_HDR_LEN,
+            });
+        }
+        let tick_id = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let cohort_id = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let mut iv = [0u8; 12];
+        iv.copy_from_slice(&buf[12..24]);
+        let mut ahdr = [0u8; COMPACT_FWD_AHDR_LEN];
+        ahdr.copy_from_slice(&buf[24..24 + COMPACT_FWD_AHDR_LEN]);
+        Ok(Self {
+            tick_id,
+            cohort_id,
+            iv,
+            ahdr,
+            payload: buf[COMPACT_FWD_WIRE_HDR_LEN..].to_vec(),
+        })
+    }
+}
+
+/// Compact affine-compiled `POLYVAL` return packet (`108 B` 1-MAC / `156 B` 2-MAC wire header).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffineBackwardPacket {
+    pub mode: AffineSurbMode,
+    pub tick_id: u64,
+    pub cohort_id: u32,
+    /// Three hop slots in travel order (`3 * mode.slot_len()` bytes): each slot is
+    /// `label[16] || tag_0[16]` (1-MAC) or `label[16] || tag_0[16] || tag_1[16]` (2-MAC).
+    pub header_slots: Vec<u8>,
+    pub payload: Vec<u8>,
+}
+
+impl AffineBackwardPacket {
+    /// Return slice for slot `idx ∈ 0..3`.
+    pub fn slot(&self, idx: usize) -> &[u8] {
+        let sl = self.mode.slot_len();
+        &self.header_slots[idx * sl..(idx + 1) * sl]
+    }
+
+    /// Return the 16-byte lookup label slice for slot `idx ∈ 0..3`.
+    pub fn slot_label(&self, idx: usize) -> &[u8] {
+        let off = idx * self.mode.slot_len();
+        &self.header_slots[off..off + COMPACT_LABEL_LEN]
+    }
+
+    /// Return the 16-byte POLYVAL tag `mac ∈ 0..mode.macs_per_hop()` for slot `idx ∈ 0..3`.
+    pub fn slot_tag(&self, idx: usize, mac: usize) -> &[u8] {
+        let off = idx * self.mode.slot_len() + COMPACT_LABEL_LEN + mac * 16;
+        &self.header_slots[off..off + 16]
+    }
+
+    pub fn to_wire(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.mode.header_len() + self.payload.len());
+        out.extend_from_slice(&self.tick_id.to_le_bytes());
+        out.extend_from_slice(&self.cohort_id.to_le_bytes());
+        out.extend_from_slice(&self.header_slots);
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn from_wire(mode: AffineSurbMode, buf: &[u8]) -> Result<Self, HornetError> {
+        let hdr_len = mode.header_len();
+        if buf.len() < hdr_len {
+            return Err(HornetError::TruncatedWirePacket {
+                have: buf.len(),
+                min: hdr_len,
+            });
+        }
+        let tick_id = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let cohort_id = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let header_slots = buf[AFFINE_BWD_PREFIX_LEN..hdr_len].to_vec();
+        let payload = buf[hdr_len..].to_vec();
+        Ok(Self {
+            mode,
+            tick_id,
+            cohort_id,
+            header_slots,
+            payload,
+        })
+    }
+}
+
+/// One compiled `GF(2^128)` affine `POLYVAL` evaluation key `(h_i, v_i)` given to the worker:
+/// `T_i = v_i ^ P_{h_i}(E_i(X, T_{i+1}, ..., T_2))`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffineEvalKey {
+    pub h_key: [u8; 16],
+    pub v_const: [u8; 16],
+}
+
+impl Drop for AffineEvalKey {
+    fn drop(&mut self) {
+        self.h_key.zeroize();
+        self.v_const.zeroize();
+    }
+}
+
+/// Compact triangular affine-compiled `POLYVAL` return onion (`180 B` 1-MAC / `276 B` 2-MAC).
+///
+/// Single use: consuming `self` in [`Self::try_seal_reply`] prevents evaluation-key reuse, and the
+/// E2E payload uses a 128-bit synthetic-IV (SIV) AEAD so crash-replay cannot induce a two-time pad.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffineSurbEnvelope {
+    mode: AffineSurbMode,
+    pub cohort_id: u32,
+    pub initial_labels: [[u8; COMPACT_LABEL_LEN]; HOPS],
+    eval_keys: Vec<AffineEvalKey>,
+    pub reply_key: [u8; 32],
+}
+
+impl Drop for AffineSurbEnvelope {
+    fn drop(&mut self) {
+        for lbl in &mut self.initial_labels {
+            lbl.zeroize();
+        }
+        self.eval_keys.clear();
+        self.reply_key.zeroize();
+    }
+}
+
+impl AffineSurbEnvelope {
+    pub fn mode(&self) -> AffineSurbMode {
+        self.mode
+    }
+
+    pub fn eval_keys(&self) -> &[AffineEvalKey] {
+        &self.eval_keys
+    }
+
+    /// Serialize to exact compact wire form (`180 B` for `SingleMac`, `276 B` for `DualMac`).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.mode.envelope_len());
+        for lbl in &self.initial_labels {
+            out.extend_from_slice(lbl);
+        }
+        for ek in &self.eval_keys {
+            out.extend_from_slice(&ek.h_key);
+            out.extend_from_slice(&ek.v_const);
+        }
+        out.extend_from_slice(&self.reply_key);
+        out.extend_from_slice(&self.cohort_id.to_le_bytes());
+        debug_assert_eq!(out.len(), self.mode.envelope_len());
+        out
+    }
+
+    /// Deserialize from exact compact wire form (`180 B` for `SingleMac`, `276 B` for `DualMac`).
+    /// Refuses degenerate all-zero `POLYVAL` keys.
+    pub fn from_bytes(mode: AffineSurbMode, b: &[u8]) -> Result<Self, HornetError> {
+        let want = mode.envelope_len();
+        if b.len() != want {
+            return Err(HornetError::TruncatedWirePacket {
+                have: b.len(),
+                min: want,
+            });
+        }
+        let mut off = 0usize;
+        let mut initial_labels = [[0u8; COMPACT_LABEL_LEN]; HOPS];
+        for lbl in &mut initial_labels {
+            lbl.copy_from_slice(&b[off..off + COMPACT_LABEL_LEN]);
+            off += COMPACT_LABEL_LEN;
+        }
+        let n_keys = HOPS * mode.macs_per_hop();
+        let mut eval_keys = Vec::with_capacity(n_keys);
+        for _ in 0..n_keys {
+            let mut h_key = [0u8; 16];
+            let mut v_const = [0u8; 16];
+            h_key.copy_from_slice(&b[off..off + 16]);
+            v_const.copy_from_slice(&b[off + 16..off + 32]);
+            off += 32;
+            if is_all_zero_16(&h_key) {
+                return Err(HornetError::ActiveTaggingRejected);
+            }
+            eval_keys.push(AffineEvalKey { h_key, v_const });
+        }
+        let mut reply_key = [0u8; 32];
+        reply_key.copy_from_slice(&b[off..off + 32]);
+        off += 32;
+        let cohort_id = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+        Ok(Self {
+            mode,
+            cohort_id,
+            initial_labels,
+            eval_keys,
+            reply_key,
+        })
+    }
+
+    /// Seal `plaintext_reply` into a fixed-width [`AffineBackwardPacket`] by encrypting `X` under
+    /// the ticket's misuse-resistant 128-bit SIV-AEAD and compiling the three nested `POLYVAL`
+    /// hop tags in strict reverse triangular order `2 -> 1 -> 0`.
+    ///
+    /// Consumes `self` so one ticket seals at most one reply:
+    /// ```compile_fail
+    /// # use dregg_onion::hornet::AffineSurbEnvelope;
+    /// fn twice(env: AffineSurbEnvelope) {
+    ///     let _a = env.try_seal_reply(1, 32, b"0123456789abcdef");
+    ///     let _b = env.try_seal_reply(1, 32, b"0123456789abcdef");
+    /// }
+    /// ```
+    pub fn try_seal_reply(
+        self,
+        tick_id: u64,
+        reply_payload_len: usize,
+        plaintext_reply: &[u8],
+    ) -> Result<AffineBackwardPacket, HornetError> {
+        let have_len = plaintext_reply.len().saturating_add(SURB_E2E_TAG_LEN);
+        if have_len != reply_payload_len {
+            return Err(HornetError::SurbReplyLengthMismatch {
+                have: have_len,
+                want: reply_payload_len,
+            });
+        }
+        let macs = self.mode.macs_per_hop();
+        let slot_len = self.mode.slot_len();
+        if self.eval_keys.len() != HOPS * macs {
+            return Err(HornetError::ActiveTaggingRejected);
+        }
+        let x = affine_e2e_seal_siv(
+            &self.reply_key,
+            tick_id,
+            self.cohort_id,
+            self.mode,
+            reply_payload_len,
+            &self.initial_labels,
+            plaintext_reply,
+        );
+        debug_assert_eq!(x.len(), reply_payload_len);
+
+        // Compile T_2, T_1, T_0 in strict reverse travel order (2 -> 1 -> 0).
+        // Each T_i[j] = v_{i,j} ^ P_{h_{i,j}}(E_i(X, T_{i+1}, ..., T_2)).
+        let mut computed_tags = vec![[0u8; 16]; HOPS * macs];
+        let mut e_tail = vec![0u8; 2 * slot_len];
+        for i in (0..HOPS).rev() {
+            e_tail.fill(0);
+            // Place still-live later tags T_{i+1}..T_2 in their shifted tail positions;
+            // all labels, context blocks, and dummy slots in E_i are identically zero.
+            if i == 1 {
+                // At hop 1, tail slot 0 holds T_2 in its tag lanes; tail slot 1 is dummy (zero).
+                for j in 0..macs {
+                    let at = COMPACT_LABEL_LEN + j * 16;
+                    e_tail[at..at + 16].copy_from_slice(&computed_tags[2 * macs + j]);
+                }
+            } else if i == 0 {
+                // At hop 0, tail slot 0 holds T_1 and tail slot 1 holds T_2 in their tag lanes.
+                for j in 0..macs {
+                    let at1 = COMPACT_LABEL_LEN + j * 16;
+                    e_tail[at1..at1 + 16].copy_from_slice(&computed_tags[macs + j]);
+                    let at2 = slot_len + COMPACT_LABEL_LEN + j * 16;
+                    e_tail[at2..at2 + 16].copy_from_slice(&computed_tags[2 * macs + j]);
+                }
+            }
+            for j in 0..macs {
+                let ek = &self.eval_keys[i * macs + j];
+                let mut t = polyval_affine_e(&ek.h_key, &e_tail, &x);
+                for (dst, &v) in t.iter_mut().zip(&ek.v_const) {
+                    *dst ^= v;
+                }
+                computed_tags[i * macs + j] = t;
+            }
+        }
+
+        let mut header_slots = vec![0u8; HOPS * slot_len];
+        for i in 0..HOPS {
+            let base = i * slot_len;
+            header_slots[base..base + COMPACT_LABEL_LEN].copy_from_slice(&self.initial_labels[i]);
+            for j in 0..macs {
+                let at = base + COMPACT_LABEL_LEN + j * 16;
+                header_slots[at..at + 16].copy_from_slice(&computed_tags[i * macs + j]);
+            }
+        }
+        Ok(AffineBackwardPacket {
+            mode: self.mode,
+            tick_id,
+            cohort_id: self.cohort_id,
+            header_slots,
+            payload: x,
+        })
+    }
+}
+
+/// Client-retained state for unwrapping one [`AffineBackwardPacket`] reply.
+#[derive(Clone)]
+pub struct AffineSurbState {
+    pub mode: AffineSurbMode,
+    pub tick_id: u64,
+    pub reply_payload_len: usize,
+    initial_labels: [[u8; COMPACT_LABEL_LEN]; HOPS],
+    reply_key: [u8; 32],
+}
+
+impl Drop for AffineSurbState {
+    fn drop(&mut self) {
+        for lbl in &mut self.initial_labels {
+            lbl.zeroize();
+        }
+        self.reply_key.zeroize();
+    }
+}
+
 /// Pending client post-quantum 3-hop setup state waiting for the 3 relays' encrypted setup replies.
 pub struct PendingPqSetup {
     pub cohort_id: u32,
@@ -2118,6 +2974,9 @@ impl PendingPqSetup {
             derive_hop_bwd_key(&self.keys[1]),
             derive_hop_bwd_key(&self.keys[2]),
         ];
+        let setup_transcripts: [[u8; 32]; HOPS] = std::array::from_fn(|i| {
+            setup_transcript_hash(self.relay_ids[i], &self.capsules[i], &self.enc_metas[i])
+        });
         Ok(ClientCircuit {
             cohort_id: self.cohort_id,
             t_start: self.t_start,
@@ -2128,6 +2987,7 @@ impl PendingPqSetup {
             keys_fwd,
             keys_bwd,
             preauth_keys,
+            setup_transcripts,
             fs_fwd,
             fs_bwd,
             worker_key,
@@ -2158,6 +3018,7 @@ pub struct ClientCircuit {
     keys_fwd: [[u8; 32]; HOPS],
     keys_bwd: [[u8; 32]; HOPS],
     preauth_keys: [[u8; 32]; HOPS],
+    setup_transcripts: [[u8; 32]; HOPS],
     pub fs_fwd: [[u8; FS_SEALED_LEN]; HOPS],
     pub fs_bwd: [[u8; FS_SEALED_LEN]; HOPS],
     pub worker_key: [u8; 32],
@@ -2173,6 +3034,9 @@ impl Drop for ClientCircuit {
         }
         for k in &mut self.preauth_keys {
             k.zeroize();
+        }
+        for t in &mut self.setup_transcripts {
+            t.zeroize();
         }
         self.worker_key.zeroize();
     }
@@ -2760,6 +3624,246 @@ impl ClientCircuit {
             .decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf, &tag)
             .map_err(|_| HornetError::SurbReplyAuthFailed)?;
         Ok(buf)
+    }
+
+    /// Build a compact label-switched forward packet (`132 B` header, zero `ML-KEM-768` ops).
+    pub fn build_compact_forward(&self, tick_id: u64, payload_final: &[u8]) -> CompactForwardPacket {
+        const S: usize = COMPACT_FWD_SLOT_LEN;
+        const REST: usize = COMPACT_FWD_AHDR_LEN - COMPACT_FWD_SLOT_LEN;
+
+        let mut iv_0 = [0u8; 12];
+        OsRng.fill_bytes(&mut iv_0);
+        let iv_1 = derive_next_iv(&self.keys_fwd[0], &iv_0);
+        let iv_2 = derive_next_iv(&self.keys_fwd[1], &iv_1);
+
+        let k_cf = [
+            compact_fwd_hop_key(&self.keys_fwd[0], &self.setup_transcripts[0]),
+            compact_fwd_hop_key(&self.keys_fwd[1], &self.setup_transcripts[1]),
+            compact_fwd_hop_key(&self.keys_fwd[2], &self.setup_transcripts[2]),
+        ];
+        let labels = [
+            compact_lookup_label(&self.preauth_keys[0], &self.setup_transcripts[0], 0, tick_id),
+            compact_lookup_label(&self.preauth_keys[1], &self.setup_transcripts[1], 0, tick_id),
+            compact_lookup_label(&self.preauth_keys[2], &self.setup_transcripts[2], 0, tick_id),
+        ];
+
+        let n0 = fwd_nonce(tick_id, &iv_0);
+        let n1 = fwd_nonce(tick_id, &iv_1);
+        let n2 = fwd_nonce(tick_id, &iv_2);
+        let flags = [0u8; 4];
+        let aad0 = compact_fwd_aad(tick_id, self.cohort_id, flags, &labels[0]);
+        let aad1 = compact_fwd_aad(tick_id, self.cohort_id, flags, &labels[1]);
+        let aad2 = compact_fwd_aad(tick_id, self.cohort_id, flags, &labels[2]);
+
+        let pad_0 = prg_pad_compact_fwd(&k_cf[0], tick_id, &iv_0);
+        let pad_1 = prg_pad_compact_fwd(&k_cf[1], tick_id, &iv_1);
+
+        let mut pad_0_dec = pad_0;
+        chacha_aead_ks(&k_cf[1], &n1, S as u32, &mut pad_0_dec);
+
+        let mut buf = Vec::with_capacity(REST + payload_final.len());
+        let mut p0_pre = pad_0_dec;
+        chacha_aead_ks(&k_cf[2], &n2, 0, &mut p0_pre);
+        let mut p1_pre = pad_1;
+        chacha_aead_ks(&k_cf[2], &n2, S as u32, &mut p1_pre);
+        buf.extend_from_slice(&p0_pre);
+        buf.extend_from_slice(&p1_pre);
+        buf.extend_from_slice(payload_final);
+
+        let c2 = ChaCha20Poly1305::new((&*k_cf[2]).into());
+        let tau_2 = c2
+            .encrypt_in_place_detached(Nonce::from_slice(&n2), &aad2, &mut buf)
+            .expect("enc compact L2");
+
+        buf[..COMPACT_LABEL_LEN].copy_from_slice(&labels[2]);
+        buf[COMPACT_LABEL_LEN..COMPACT_LABEL_LEN + 16].copy_from_slice(tau_2.as_slice());
+        buf[COMPACT_LABEL_LEN + 16..S].copy_from_slice(&flags);
+        buf[S..REST].copy_from_slice(&pad_0_dec);
+
+        let c1 = ChaCha20Poly1305::new((&*k_cf[1]).into());
+        let tau_1 = c1
+            .encrypt_in_place_detached(Nonce::from_slice(&n1), &aad1, &mut buf)
+            .expect("enc compact L1");
+
+        buf.copy_within(0..S, S);
+        buf[..COMPACT_LABEL_LEN].copy_from_slice(&labels[1]);
+        buf[COMPACT_LABEL_LEN..COMPACT_LABEL_LEN + 16].copy_from_slice(tau_1.as_slice());
+        buf[COMPACT_LABEL_LEN + 16..S].copy_from_slice(&flags);
+
+        let c0 = ChaCha20Poly1305::new((&*k_cf[0]).into());
+        let tau_0 = c0
+            .encrypt_in_place_detached(Nonce::from_slice(&n0), &aad0, &mut buf)
+            .expect("enc compact L0");
+
+        let mut ahdr = [0u8; COMPACT_FWD_AHDR_LEN];
+        ahdr[..COMPACT_LABEL_LEN].copy_from_slice(&labels[0]);
+        ahdr[COMPACT_LABEL_LEN..COMPACT_LABEL_LEN + 16].copy_from_slice(tau_0.as_slice());
+        ahdr[COMPACT_LABEL_LEN + 16..S].copy_from_slice(&flags);
+        ahdr[S..].copy_from_slice(&buf[..REST]);
+
+        buf.copy_within(REST.., 0);
+        buf.truncate(payload_final.len());
+
+        CompactForwardPacket {
+            tick_id,
+            cohort_id: self.cohort_id,
+            iv: iv_0,
+            ahdr,
+            payload: buf,
+        }
+    }
+
+    /// Compile a triangular affine `POLYVAL` single-use reply block (`180 B` 1-MAC / `276 B` 2-MAC,
+    /// zero `ML-KEM-768` ops) for `tick_id` and fixed cell width `reply_payload_len`.
+    ///
+    /// Simulates all three backward shift-and-XOR steps once with zero initial tags and zero
+    /// payload to record `C_i^0` and tag-lane masks `q_i`, then emits
+    /// `v_{i,j} = q_{i,j} ^ b_{i,j} ^ P_{h_{i,j}}(C_i^0)` so the worker evaluates the three nested
+    /// authenticators in reverse order `2 -> 1 -> 0` without learning inner labels, relay streams,
+    /// or routing keys.
+    pub fn build_affine_surb_envelope(
+        &self,
+        mode: AffineSurbMode,
+        tick_id: u64,
+        reply_payload_len: usize,
+    ) -> (AffineSurbEnvelope, AffineSurbState) {
+        let slot_len = mode.slot_len();
+        let tail_len = 2 * slot_len;
+        let macs = mode.macs_per_hop();
+
+        // Travel order 0, 1, 2 = R_3, R_2, R_1 (circuit indices 2, 1, 0).
+        let real_labels: [[u8; COMPACT_LABEL_LEN]; HOPS] = std::array::from_fn(|t| {
+            let c = HOPS - 1 - t;
+            compact_lookup_label(&self.preauth_keys[c], &self.setup_transcripts[c], 1, tick_id)
+        });
+        let hops: [AffineBwdHopKeys; HOPS] = std::array::from_fn(|t| {
+            let c = HOPS - 1 - t;
+            derive_affine_bwd_hop(
+                &self.keys_bwd[c],
+                &self.setup_transcripts[c],
+                mode,
+                reply_payload_len,
+                self.cohort_id,
+                tick_id,
+            )
+        });
+
+        // Precompute the 2*slot_len header-tail keystreams for hops 0 and 1 to unmask initial labels.
+        let mut tail_ks_0 = Zeroizing::new(vec![0u8; tail_len]);
+        ChaCha20::new((&*hops[0].stream_key).into(), (&[0u8; 12]).into()).apply_keystream(&mut tail_ks_0);
+        let mut tail_ks_1 = Zeroizing::new(vec![0u8; tail_len]);
+        ChaCha20::new((&*hops[1].stream_key).into(), (&[0u8; 12]).into()).apply_keystream(&mut tail_ks_1);
+
+        let mut initial_labels = [[0u8; COMPACT_LABEL_LEN]; HOPS];
+        initial_labels[0] = real_labels[0];
+        for b in 0..COMPACT_LABEL_LEN {
+            initial_labels[1][b] = real_labels[1][b] ^ tail_ks_0[b];
+            initial_labels[2][b] = real_labels[2][b] ^ tail_ks_0[slot_len + b] ^ tail_ks_1[b];
+        }
+
+        // Single zero-tag, zero-payload simulation across hops 0 -> 1 -> 2.
+        let mut sim_slots = Zeroizing::new(vec![0u8; HOPS * slot_len]);
+        for t in 0..HOPS {
+            sim_slots[t * slot_len..t * slot_len + COMPACT_LABEL_LEN]
+                .copy_from_slice(&initial_labels[t]);
+        }
+        let mut sim_payload = Zeroizing::new(vec![0u8; reply_payload_len]);
+        let mut eval_keys = Vec::with_capacity(HOPS * macs);
+
+        for t in 0..HOPS {
+            debug_assert_eq!(&sim_slots[..COMPACT_LABEL_LEN], &real_labels[t]);
+            let label_slice = &sim_slots[..COMPACT_LABEL_LEN];
+            let tail_slice = &sim_slots[slot_len..];
+            for j in 0..macs {
+                let tag_at = COMPACT_LABEL_LEN + j * 16;
+                let q_slice = &sim_slots[tag_at..tag_at + 16];
+                let p0 = polyval_affine_c(
+                    &hops[t].h_keys[j],
+                    tick_id,
+                    self.cohort_id,
+                    mode,
+                    label_slice,
+                    tail_slice,
+                    &sim_payload,
+                );
+                let mut v_const = [0u8; 16];
+                for b in 0..16 {
+                    v_const[b] = q_slice[b] ^ hops[t].b_masks[j][b] ^ p0[b];
+                }
+                eval_keys.push(AffineEvalKey {
+                    h_key: hops[t].h_keys[j],
+                    v_const,
+                });
+            }
+            if t + 1 < HOPS {
+                sim_slots.copy_within(slot_len.., 0);
+                let nonce = [0u8; 12];
+                let mut cipher = ChaCha20::new((&*hops[t].stream_key).into(), (&nonce).into());
+                cipher.apply_keystream(&mut sim_slots[..tail_len]);
+                cipher.apply_keystream(&mut sim_payload);
+                sim_slots[tail_len..].copy_from_slice(&hops[t].dummy_slot);
+            }
+        }
+
+        let mut reply_key = [0u8; 32];
+        OsRng.fill_bytes(&mut reply_key);
+        let env = AffineSurbEnvelope {
+            mode,
+            cohort_id: self.cohort_id,
+            initial_labels,
+            eval_keys,
+            reply_key,
+        };
+        let state = AffineSurbState {
+            mode,
+            tick_id,
+            reply_payload_len,
+            initial_labels,
+            reply_key,
+        };
+        (env, state)
+    }
+
+    /// Remove the three backward relay stream masks and authenticate/decrypt the worker's
+    /// 128-bit SIV-AEAD reply.
+    pub fn open_affine_surb_reply(
+        &self,
+        state: &AffineSurbState,
+        bwd: &AffineBackwardPacket,
+    ) -> Result<Vec<u8>, HornetError> {
+        if bwd.mode != state.mode
+            || bwd.tick_id != state.tick_id
+            || bwd.cohort_id != self.cohort_id
+            || bwd.payload.len() != state.reply_payload_len
+            || state.reply_payload_len < SURB_E2E_TAG_LEN
+        {
+            return Err(HornetError::SurbReplyAuthFailed);
+        }
+        let tail_len = 2 * state.mode.slot_len();
+        let mut buf = Zeroizing::new(bwd.payload.clone());
+        for t in 0..HOPS {
+            let c = HOPS - 1 - t;
+            let stream_key = derive_affine_bwd_stream_key(
+                &self.keys_bwd[c],
+                &self.setup_transcripts[c],
+                state.mode,
+                state.reply_payload_len,
+                self.cohort_id,
+                state.tick_id,
+            );
+            let mut cipher = ChaCha20::new((&*stream_key).into(), (&[0u8; 12]).into());
+            cipher.seek(tail_len as u32);
+            cipher.apply_keystream(&mut buf);
+        }
+        affine_e2e_open_siv(
+            &state.reply_key,
+            state.tick_id,
+            self.cohort_id,
+            state.mode,
+            state.reply_payload_len,
+            &state.initial_labels,
+            &buf,
+        )
     }
 }
 
@@ -3935,6 +5039,349 @@ fn chacha_aead_ks(k: &[u8; 32], nonce: &[u8; 12], byte_offset: u32, buf: &mut [u
     c.apply_keystream(buf);
 }
 
+// ============================================================================
+// Compact Label-Switched & Triangular Affine-Compiled POLYVAL Helpers
+// ============================================================================
+
+#[inline]
+fn is_all_zero_16(x: &[u8; 16]) -> bool {
+    let mut acc = 0u8;
+    for &b in x {
+        acc |= b;
+    }
+    acc == 0
+}
+
+/// Canonical per-hop hybrid setup transcript digest shared by client and relay.
+fn setup_transcript_hash(relay_id: u32, capsule: &SetupCapsule, enc_meta: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRGHOR03/SETUP_TRANSCRIPT/v1");
+    h.update(&relay_id.to_le_bytes());
+    h.update(&capsule.mlkem_ct);
+    h.update(&capsule.ephem_dh);
+    h.update(&(enc_meta.len() as u64).to_le_bytes());
+    h.update(enc_meta);
+    *h.finalize().as_bytes()
+}
+
+/// Independent 16-byte per-hop, per-direction, per-tick lookup label derived from the circuit's
+/// preauth cookie and setup transcript.
+#[inline]
+fn compact_lookup_label(
+    cookie: &[u8; 32],
+    setup_transcript: &[u8; 32],
+    dir: u8,
+    tick_id: u64,
+) -> [u8; COMPACT_LABEL_LEN] {
+    let mut h = blake3::Hasher::new_keyed(cookie);
+    h.update(b"DRGHOR03/COMPACT_LABEL/v1");
+    h.update(setup_transcript);
+    h.update(&[dir]);
+    h.update(&tick_id.to_le_bytes());
+    let mut out = [0u8; COMPACT_LABEL_LEN];
+    out.copy_from_slice(&h.finalize().as_bytes()[..COMPACT_LABEL_LEN]);
+    out
+}
+
+fn compact_fwd_hop_key(k_fwd: &[u8; 32], setup_transcript: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut h = blake3::Hasher::new_keyed(k_fwd);
+    h.update(b"DRGHOR03/COMPACT_FWD_KEY/v1");
+    h.update(setup_transcript);
+    Zeroizing::new(*h.finalize().as_bytes())
+}
+
+#[inline]
+fn compact_fwd_aad(
+    tick_id: u64,
+    cohort_id: u32,
+    flags: [u8; 4],
+    label: &[u8; COMPACT_LABEL_LEN],
+) -> [u8; 27 + 8 + 4 + 4 + COMPACT_LABEL_LEN] {
+    let mut out = [0u8; 27 + 8 + 4 + 4 + COMPACT_LABEL_LEN];
+    out[..27].copy_from_slice(b"DRGHOR03/COMPACT_FWD_AAD/v1");
+    out[27..35].copy_from_slice(&tick_id.to_le_bytes());
+    out[35..39].copy_from_slice(&cohort_id.to_le_bytes());
+    out[39..43].copy_from_slice(&flags);
+    out[43..].copy_from_slice(label);
+    out
+}
+
+#[inline]
+fn prg_pad_compact_fwd(k: &[u8; 32], tick_id: u64, iv: &[u8; 12]) -> [u8; COMPACT_FWD_SLOT_LEN] {
+    let mut h = blake3::Hasher::new_keyed(k);
+    h.update(b"DRGHOR03/COMPACT_PAD_FWD/v1");
+    h.update(&tick_id.to_le_bytes());
+    h.update(iv);
+    let mut out = [0u8; COMPACT_FWD_SLOT_LEN];
+    h.finalize_xof().fill(&mut out);
+    out
+}
+
+struct AffineBwdHopKeys {
+    h_keys: [[u8; 16]; 2],
+    b_masks: [[u8; 16]; 2],
+    stream_key: Zeroizing<[u8; 32]>,
+    dummy_slot: Vec<u8>,
+}
+
+impl Drop for AffineBwdHopKeys {
+    fn drop(&mut self) {
+        for h in &mut self.h_keys {
+            h.zeroize();
+        }
+        for b in &mut self.b_masks {
+            b.zeroize();
+        }
+        self.dummy_slot.zeroize();
+    }
+}
+
+fn update_affine_ctx(
+    h: &mut blake3::Hasher,
+    setup_transcript: &[u8; 32],
+    mode: AffineSurbMode,
+    payload_len: usize,
+    cohort_id: u32,
+    tick_id: u64,
+) {
+    h.update(setup_transcript);
+    h.update(&[1u8, mode as u8]);
+    h.update(&(payload_len as u64).to_le_bytes());
+    h.update(&cohort_id.to_le_bytes());
+    h.update(&tick_id.to_le_bytes());
+}
+
+fn derive_affine_bwd_stream_key(
+    k_bwd: &[u8; 32],
+    setup_transcript: &[u8; 32],
+    mode: AffineSurbMode,
+    payload_len: usize,
+    cohort_id: u32,
+    tick_id: u64,
+) -> Zeroizing<[u8; 32]> {
+    let mut h = blake3::Hasher::new_keyed(k_bwd);
+    h.update(b"DRGHOR03/AFFINE_BWD/STREAM_KEY/v1");
+    update_affine_ctx(&mut h, setup_transcript, mode, payload_len, cohort_id, tick_id);
+    Zeroizing::new(*h.finalize().as_bytes())
+}
+
+fn derive_affine_bwd_hop(
+    k_bwd: &[u8; 32],
+    setup_transcript: &[u8; 32],
+    mode: AffineSurbMode,
+    payload_len: usize,
+    cohort_id: u32,
+    tick_id: u64,
+) -> AffineBwdHopKeys {
+    let macs = mode.macs_per_hop();
+    let mut h_keys = [[0u8; 16]; 2];
+    let mut b_masks = [[0u8; 16]; 2];
+    for j in 0..macs {
+        // Rejection-sample counter so POLYVAL key h_{i,j} is guaranteed nonzero.
+        let mut ctr = 0u32;
+        loop {
+            let mut h = blake3::Hasher::new_keyed(k_bwd);
+            h.update(b"DRGHOR03/AFFINE_BWD/POLYVAL_KEY/v1");
+            update_affine_ctx(&mut h, setup_transcript, mode, payload_len, cohort_id, tick_id);
+            h.update(&[j as u8]);
+            h.update(&ctr.to_le_bytes());
+            let digest = h.finalize();
+            let mut candidate = [0u8; 16];
+            candidate.copy_from_slice(&digest.as_bytes()[..16]);
+            if !is_all_zero_16(&candidate) {
+                h_keys[j] = candidate;
+                break;
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        let mut hm = blake3::Hasher::new_keyed(k_bwd);
+        hm.update(b"DRGHOR03/AFFINE_BWD/MASK/v1");
+        update_affine_ctx(&mut hm, setup_transcript, mode, payload_len, cohort_id, tick_id);
+        hm.update(&[j as u8]);
+        b_masks[j].copy_from_slice(&hm.finalize().as_bytes()[..16]);
+    }
+    let stream_key =
+        derive_affine_bwd_stream_key(k_bwd, setup_transcript, mode, payload_len, cohort_id, tick_id);
+    let mut hd = blake3::Hasher::new_keyed(k_bwd);
+    hd.update(b"DRGHOR03/AFFINE_BWD/DUMMY_SLOT/v1");
+    update_affine_ctx(&mut hd, setup_transcript, mode, payload_len, cohort_id, tick_id);
+    let mut dummy_slot = vec![0u8; mode.slot_len()];
+    hd.finalize_xof().fill(&mut dummy_slot);
+    AffineBwdHopKeys {
+        h_keys,
+        b_masks,
+        stream_key,
+        dummy_slot,
+    }
+}
+
+/// Canonical 64-byte context + current-label prefix of `C_i` (four 16-byte aligned blocks).
+#[inline]
+fn affine_c_prefix(
+    tick_id: u64,
+    cohort_id: u32,
+    mode: AffineSurbMode,
+    payload_len: usize,
+    current_label: &[u8],
+) -> [u8; 64] {
+    let mut prefix = [0u8; 64];
+    // Block 0: explicit domain tag
+    prefix[0..16].copy_from_slice(b"DRGHOR03/AFFINE!");
+    // Block 1: tick_id || cohort_id || dir(1) || mode || 0u16
+    prefix[16..24].copy_from_slice(&tick_id.to_le_bytes());
+    prefix[24..28].copy_from_slice(&cohort_id.to_le_bytes());
+    prefix[28] = 1;
+    prefix[29] = mode as u8;
+    // Block 2: explicit payload_len || tail_len
+    prefix[32..40].copy_from_slice(&(payload_len as u64).to_le_bytes());
+    prefix[40..48].copy_from_slice(&((2 * mode.slot_len()) as u64).to_le_bytes());
+    // Block 3: arriving current slot label (omitting current slot's own tags)
+    prefix[48..64].copy_from_slice(current_label);
+    prefix
+}
+
+/// Evaluate raw `POLYVAL(h_key, C_i)` over the canonical 16-byte-aligned layout
+/// `prefix[64] || tail_slots[2 * slot_len] || payload[payload_len]`.
+fn polyval_affine_c(
+    h_key: &[u8; 16],
+    tick_id: u64,
+    cohort_id: u32,
+    mode: AffineSurbMode,
+    current_label: &[u8],
+    tail_slots: &[u8],
+    payload: &[u8],
+) -> [u8; 16] {
+    debug_assert_eq!(current_label.len(), COMPACT_LABEL_LEN);
+    debug_assert_eq!(tail_slots.len(), 2 * mode.slot_len());
+    debug_assert_eq!(tail_slots.len() % 16, 0);
+    let prefix = affine_c_prefix(tick_id, cohort_id, mode, payload.len(), current_label);
+    let mut hash = <Polyval as PolyvalKeyInit>::new(polyval::Key::from_slice(h_key));
+    hash.update_padded(&prefix);
+    hash.update_padded(tail_slots);
+    hash.update_padded(payload);
+    let tag = hash.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&tag);
+    out
+}
+
+/// Evaluate raw `POLYVAL(h_key, E_i)` where `E_i` has the exact same length as `C_i` with
+/// all-zero 64-byte context/label prefix, `e_tail` holding only live later tags, and `payload = X`.
+fn polyval_affine_e(h_key: &[u8; 16], e_tail: &[u8], payload: &[u8]) -> [u8; 16] {
+    debug_assert_eq!(e_tail.len() % 16, 0);
+    const ZERO_PREFIX: [u8; 64] = [0u8; 64];
+    let mut hash = <Polyval as PolyvalKeyInit>::new(polyval::Key::from_slice(h_key));
+    hash.update_padded(&ZERO_PREFIX);
+    hash.update_padded(e_tail);
+    hash.update_padded(payload);
+    let tag = hash.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&tag);
+    out
+}
+
+fn affine_e2e_subkeys(
+    reply_key: &[u8; 32],
+    tick_id: u64,
+    cohort_id: u32,
+    mode: AffineSurbMode,
+    reply_payload_len: usize,
+    initial_labels: &[[u8; COMPACT_LABEL_LEN]; HOPS],
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    let mut h_mac = blake3::Hasher::new_keyed(reply_key);
+    h_mac.update(b"DRGHOR03/AFFINE_E2E_MAC/v1");
+    h_mac.update(&tick_id.to_le_bytes());
+    h_mac.update(&cohort_id.to_le_bytes());
+    h_mac.update(&[mode as u8]);
+    h_mac.update(&(reply_payload_len as u64).to_le_bytes());
+    for lbl in initial_labels {
+        h_mac.update(lbl);
+    }
+    let mut h_enc = blake3::Hasher::new_keyed(reply_key);
+    h_enc.update(b"DRGHOR03/AFFINE_E2E_ENC/v1");
+    h_enc.update(&tick_id.to_le_bytes());
+    h_enc.update(&cohort_id.to_le_bytes());
+    h_enc.update(&[mode as u8]);
+    h_enc.update(&(reply_payload_len as u64).to_le_bytes());
+    for lbl in initial_labels {
+        h_enc.update(lbl);
+    }
+    (
+        Zeroizing::new(*h_mac.finalize().as_bytes()),
+        Zeroizing::new(*h_enc.finalize().as_bytes()),
+    )
+}
+
+/// Misuse-resistant 128-bit SIV-AEAD (`ct || siv_tag[16]`): derives a fresh per-message ChaCha20
+/// key from the full 128-bit PRF `siv_tag = BLAKE3_keyed(k_mac, pt)[..16]` so crash-replayed
+/// tickets encrypting distinct replies never reuse a keystream.
+fn affine_e2e_seal_siv(
+    reply_key: &[u8; 32],
+    tick_id: u64,
+    cohort_id: u32,
+    mode: AffineSurbMode,
+    reply_payload_len: usize,
+    initial_labels: &[[u8; COMPACT_LABEL_LEN]; HOPS],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let (k_mac, k_enc) =
+        affine_e2e_subkeys(reply_key, tick_id, cohort_id, mode, reply_payload_len, initial_labels);
+    let mut h = blake3::Hasher::new_keyed(&k_mac);
+    h.update(b"DRGHOR03/AFFINE_E2E_SIV/v1");
+    h.update(plaintext);
+    let mut siv_tag = [0u8; SURB_E2E_TAG_LEN];
+    siv_tag.copy_from_slice(&h.finalize().as_bytes()[..SURB_E2E_TAG_LEN]);
+
+    let mut hk = blake3::Hasher::new_keyed(&k_enc);
+    hk.update(b"DRGHOR03/AFFINE_E2E_MSGKEY/v1");
+    hk.update(&siv_tag);
+    let k_msg = Zeroizing::new(*hk.finalize().as_bytes());
+
+    let mut out = Vec::with_capacity(plaintext.len() + SURB_E2E_TAG_LEN);
+    out.extend_from_slice(plaintext);
+    ChaCha20::new((&*k_msg).into(), (&[0u8; 12]).into()).apply_keystream(&mut out);
+    out.extend_from_slice(&siv_tag);
+    out
+}
+
+fn affine_e2e_open_siv(
+    reply_key: &[u8; 32],
+    tick_id: u64,
+    cohort_id: u32,
+    mode: AffineSurbMode,
+    reply_payload_len: usize,
+    initial_labels: &[[u8; COMPACT_LABEL_LEN]; HOPS],
+    sealed: &[u8],
+) -> Result<Vec<u8>, HornetError> {
+    if sealed.len() != reply_payload_len || sealed.len() < SURB_E2E_TAG_LEN {
+        return Err(HornetError::SurbReplyAuthFailed);
+    }
+    let (k_mac, k_enc) =
+        affine_e2e_subkeys(reply_key, tick_id, cohort_id, mode, reply_payload_len, initial_labels);
+    let split = sealed.len() - SURB_E2E_TAG_LEN;
+    let siv_tag = &sealed[split..];
+
+    let mut hk = blake3::Hasher::new_keyed(&k_enc);
+    hk.update(b"DRGHOR03/AFFINE_E2E_MSGKEY/v1");
+    hk.update(siv_tag);
+    let k_msg = Zeroizing::new(*hk.finalize().as_bytes());
+
+    let mut pt = Zeroizing::new(sealed[..split].to_vec());
+    ChaCha20::new((&*k_msg).into(), (&[0u8; 12]).into()).apply_keystream(&mut pt);
+
+    let mut h = blake3::Hasher::new_keyed(&k_mac);
+    h.update(b"DRGHOR03/AFFINE_E2E_SIV/v1");
+    h.update(&pt);
+    let digest = h.finalize();
+    let want_tag = &digest.as_bytes()[..SURB_E2E_TAG_LEN];
+    if !tags_equal_ct(want_tag, siv_tag) {
+        return Err(HornetError::SurbReplyAuthFailed);
+    }
+    let mut out = Vec::new();
+    std::mem::swap(&mut out, &mut *pt);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4961,7 +6408,29 @@ mod tests {
         }
         for c in table.circuits.values() {
             assert_eq!(c.keys.len(), 2 * table.indexed_ticks.len());
+            assert_eq!(c.label_keys.len(), 2 * table.indexed_ticks.len());
         }
+        let mut label_refs = 0usize;
+        for (lkey, slot) in &table.label_index {
+            assert!(table.indexed_ticks.contains(&lkey.1), "label index entry for an unindexed tick");
+            match slot {
+                LabelSlot::Unique(tag) => {
+                    let c = table.circuits.get(tag).expect("label index names a dropped circuit");
+                    assert!(c.label_keys.contains(lkey));
+                    label_refs += 1;
+                }
+                LabelSlot::Ambiguous(tags) => {
+                    assert!(tags.len() >= 2);
+                    for tag in tags {
+                        let c = table.circuits.get(tag).expect("ambiguous slot names a dropped circuit");
+                        assert!(c.label_keys.contains(lkey));
+                        label_refs += 1;
+                    }
+                }
+            }
+        }
+        let listed_labels: usize = table.circuits.values().map(|c| c.label_keys.len()).sum();
+        assert_eq!(listed_labels, label_refs);
     }
 
     fn preauth_cookie(i: u32) -> ([u8; 16], [u8; 32]) {
@@ -5112,6 +6581,350 @@ mod tests {
         table.ensure_indexed(102, 101, false);
         assert_eq!(table.indexed_ticks.iter().filter(|&&t| preauth_tick_live(t, 101)).count(), 3);
         assert!(table.indexed_ticks.len() <= PREAUTH_MAX_INDEXED_TICKS);
+        assert_preauth_index_consistent(&table);
+    }
+
+    #[test]
+    fn affine_surb_three_hop_reverse_roundtrip_and_zero_kem_ops() {
+        assert_eq!(AFFINE_SURB_LEN_1MAC, 180);
+        assert_eq!(AFFINE_SURB_LEN_2MAC, 276);
+        assert_eq!(AFFINE_BWD_HDR_LEN_1MAC, 108);
+        assert_eq!(AFFINE_BWD_HDR_LEN_2MAC, 156);
+        assert_eq!(COMPACT_FWD_WIRE_HDR_LEN, 132);
+        assert_eq!(SURB_ENVELOPE_LEN, 3_892);
+        // 21.6x (1-MAC) and 14.1x (2-MAC) smaller than stateless 3,892 B SURB.
+        assert!(SURB_ENVELOPE_LEN * 10 / AFFINE_SURB_LEN_1MAC >= 216);
+        assert!(SURB_ENVELOPE_LEN * 10 / AFFINE_SURB_LEN_2MAC >= 141);
+
+        let mut relays = [RelayNode::new(301), RelayNode::new(302), RelayNode::new(303)];
+        let worker_id = 7_777u32;
+        let cohort_id = 19u32;
+        let circuit = ClientCircuit::setup(&relays, worker_id, cohort_id, 10, 200).unwrap();
+
+        for mode in [AffineSurbMode::SingleMac, AffineSurbMode::DualMac] {
+            for (idx, pt_len) in [0usize, 1, 15, 16, 17, 31, 33, 4_080].into_iter().enumerate() {
+                let tick = 10 + (mode as u64) * 30 + idx as u64;
+                let fwd_msg: Vec<u8> = (0..pt_len).map(|i| ((i * 53 + idx) & 0xff) as u8).collect();
+                let mut fwd = circuit.build_compact_forward(tick, &fwd_msg);
+                let fwd_wire = fwd.to_wire();
+                assert_eq!(fwd_wire.len(), COMPACT_FWD_WIRE_HDR_LEN + pt_len);
+                fwd = CompactForwardPacket::from_wire(&fwd_wire).unwrap();
+
+                let mut seen_fwd = [
+                    TickDedupSet::with_capacity(8),
+                    TickDedupSet::with_capacity(8),
+                    TickDedupSet::with_capacity(8),
+                ];
+                assert_eq!(relays[0].process_compact_forward_in_place(&mut fwd, &mut seen_fwd[0]).unwrap(), 302);
+                assert_eq!(relays[1].process_compact_forward_in_place(&mut fwd, &mut seen_fwd[1]).unwrap(), 303);
+                assert_eq!(relays[2].process_compact_forward_in_place(&mut fwd, &mut seen_fwd[2]).unwrap(), worker_id);
+                assert_eq!(fwd.payload, fwd_msg);
+
+                let reply_payload_len = pt_len + SURB_E2E_TAG_LEN;
+                let (surb, state) = circuit.build_affine_surb_envelope(mode, tick, reply_payload_len);
+                let raw = surb.to_bytes();
+                assert_eq!(raw.len(), mode.envelope_len());
+                let surb_rt = AffineSurbEnvelope::from_bytes(mode, &raw).unwrap();
+                assert_eq!(surb_rt.cohort_id, cohort_id);
+
+                // Wrong reply length is refused before sealing.
+                let bad_len_res = surb_rt
+                    .clone()
+                    .try_seal_reply(tick, reply_payload_len + 1, &fwd_msg);
+                assert!(matches!(bad_len_res, Err(HornetError::SurbReplyLengthMismatch { .. })));
+
+                let bwd = surb_rt
+                    .try_seal_reply(tick, reply_payload_len, &fwd_msg)
+                    .unwrap();
+                let bwd_wire = bwd.to_wire();
+                assert_eq!(bwd_wire.len(), mode.header_len() + reply_payload_len);
+                let mut bwd = AffineBackwardPacket::from_wire(mode, &bwd_wire).unwrap();
+
+                let mut seen_bwd = [
+                    TickDedupSet::with_capacity(8),
+                    TickDedupSet::with_capacity(8),
+                    TickDedupSet::with_capacity(8),
+                ];
+                // 3-hop reverse order: 2 -> 1 -> 0 (R_3 -> R_2 -> R_1 -> Client).
+                assert_eq!(
+                    relays[2]
+                        .process_affine_backward_in_place_dedup(&mut bwd, &mut seen_bwd[2])
+                        .unwrap(),
+                    302
+                );
+                assert_eq!(
+                    relays[1]
+                        .process_affine_backward_in_place_dedup(&mut bwd, &mut seen_bwd[1])
+                        .unwrap(),
+                    301
+                );
+                assert_eq!(
+                    relays[0]
+                        .process_affine_backward_in_place_dedup(&mut bwd, &mut seen_bwd[0])
+                        .unwrap(),
+                    0
+                );
+                let opened = circuit.open_affine_surb_reply(&state, &bwd).unwrap();
+                assert_eq!(opened, fwd_msg, "mode={mode:?} pt_len={pt_len}");
+
+                // Per-tick replay is rejected at R_3.
+                let (surb_dup, _) = circuit.build_affine_surb_envelope(mode, tick, reply_payload_len);
+                let mut bwd_dup = surb_dup
+                    .try_seal_reply(tick, reply_payload_len, &fwd_msg)
+                    .unwrap();
+                assert_eq!(
+                    relays[2].process_affine_backward_in_place_dedup(&mut bwd_dup, &mut seen_bwd[2]),
+                    Err(HornetError::DuplicateSlotInTick)
+                );
+            }
+        }
+
+        // Zero ML-KEM decapsulations across all 3 relays on the entire compact + affine data path!
+        for r in &relays {
+            assert_eq!(r.fs_kem_decaps_ops(), 0);
+            assert_eq!(r.compact_label_lookups(), 32);
+        }
+
+        // Streaming zero-alloc polyval_affine_c matches flat concatenation polyval_tag bit-for-bit.
+        let h_key = [0x5Au8; 16];
+        let lbl = [0x11u8; 16];
+        for mode in [AffineSurbMode::SingleMac, AffineSurbMode::DualMac] {
+            let tail = vec![0x33u8; 2 * mode.slot_len()];
+            for plen in [0usize, 1, 15, 16, 17, 63, 64, 65] {
+                let payload: Vec<u8> = (0..plen).map(|i| (i * 7) as u8).collect();
+                let stream_tag = polyval_affine_c(&h_key, 42, 7, mode, &lbl, &tail, &payload);
+                let mut flat = Vec::new();
+                flat.extend_from_slice(&affine_c_prefix(42, 7, mode, plen, &lbl));
+                flat.extend_from_slice(&tail);
+                flat.extend_from_slice(&payload);
+                assert_eq!(stream_tag, polyval_tag(&h_key, &flat));
+            }
+        }
+
+        // Reject degenerate all-zero POLYVAL key on envelope decode.
+        let (surb_z, _) = circuit.build_affine_surb_envelope(AffineSurbMode::SingleMac, 90, 32);
+        let mut bad_bytes = surb_z.to_bytes();
+        bad_bytes[HOPS * COMPACT_LABEL_LEN..HOPS * COMPACT_LABEL_LEN + 16].fill(0);
+        assert_eq!(
+            AffineSurbEnvelope::from_bytes(AffineSurbMode::SingleMac, &bad_bytes),
+            Err(HornetError::ActiveTaggingRejected)
+        );
+
+        // SIV misuse resistance: two distinct replies sealed with a cloned ticket produce distinct
+        // tags and independent keystreams (no XOR-of-plaintexts leak).
+        let (surb_siv, _) = circuit.build_affine_surb_envelope(AffineSurbMode::DualMac, 91, 48);
+        let a = surb_siv.clone().try_seal_reply(91, 48, &[0xAAu8; 32]).unwrap();
+        let b = surb_siv.try_seal_reply(91, 48, &[0xBBu8; 32]).unwrap();
+        assert_ne!(a.payload[32..], b.payload[32..]);
+        let xor_ct: Vec<u8> = a.payload[..32].iter().zip(&b.payload[..32]).map(|(x, y)| x ^ y).collect();
+        assert_ne!(xor_ct, vec![0xAA ^ 0xBB; 32]);
+
+        // Epoch rotation grace: 1 rotate_sv still serves cached segment; 2nd rotate_sv evicts & zeroizes.
+        for r in &mut relays {
+            r.rotate_sv();
+        }
+        let (surb_g, state_g) = circuit.build_affine_surb_envelope(AffineSurbMode::DualMac, 92, 48);
+        let mut bwd_g = surb_g.try_seal_reply(92, 48, &[0x77u8; 32]).unwrap();
+        for i in (0..HOPS).rev() {
+            relays[i].process_affine_backward_in_place(&mut bwd_g).unwrap();
+        }
+        assert_eq!(circuit.open_affine_surb_reply(&state_g, &bwd_g).unwrap(), vec![0x77u8; 32]);
+
+        relays[2].rotate_sv();
+        let (surb_e, _) = circuit.build_affine_surb_envelope(AffineSurbMode::DualMac, 93, 48);
+        let mut bwd_e = surb_e.try_seal_reply(93, 48, &[0x88u8; 32]).unwrap();
+        assert_eq!(
+            relays[2].process_affine_backward_in_place(&mut bwd_e),
+            Err(HornetError::FsAuthFailed)
+        );
+        assert_eq!(relays[2].fs_kem_decaps_ops(), 0);
+    }
+
+    #[test]
+    fn affine_surb_exhaustive_single_byte_mutation_rejection_at_every_hop() {
+        let relays = [RelayNode::new(401), RelayNode::new(402), RelayNode::new(403)];
+        let cohort_id = 31u32;
+        let circuit = ClientCircuit::setup(&relays, 9_001, cohort_id, 0, 200).unwrap();
+        let circuit2 = ClientCircuit::setup(&relays, 9_001, cohort_id, 0, 200).unwrap();
+        let plain: Vec<u8> = (0..64).map(|i| (i * 19 + 3) as u8).collect();
+        let reply_payload_len = plain.len() + SURB_E2E_TAG_LEN;
+
+        for mode in [AffineSurbMode::SingleMac, AffineSurbMode::DualMac] {
+            let tick = 50 + mode as u64;
+            let (surb, state) = circuit.build_affine_surb_envelope(mode, tick, reply_payload_len);
+            let honest0 = surb.try_seal_reply(tick, reply_payload_len, &plain).unwrap();
+
+            // Privacy sanity ("cheapest kill"): verify no tag/tail bytes are copied unchanged across hops
+            // and two independent circuits share zero header/tag bytes at R_2.
+            let (surb2, _) = circuit2.build_affine_surb_envelope(mode, tick, reply_payload_len);
+            let mut other = surb2.try_seal_reply(tick, reply_payload_len, &plain).unwrap();
+            relays[2].process_affine_backward_in_place(&mut other).unwrap();
+
+            // Advance honest packet step by step through R_3 (hop 0) -> R_2 (hop 1) -> R_1 (hop 2),
+            // testing EVERY single byte mutation of header_slots (current label, current tag(s),
+            // inner labels, inner tags, and relay-appended dummy slots) AND payload at each hop.
+            let mut cur = honest0.clone();
+            for travel_hop in 0..HOPS {
+                let relay_idx = HOPS - 1 - travel_hop;
+                let mut seen = TickDedupSet::with_capacity(8);
+
+                if travel_hop == 1 {
+                    assert_ne!(cur.header_slots, other.header_slots);
+                    assert_ne!(cur.slot_tag(0, 0), honest0.slot_tag(1, 0));
+                    assert_ne!(cur.slot_label(0), honest0.slot_label(1));
+                }
+
+                // 1. Mutate tick_id and cohort_id.
+                let mut bad_tick = cur.clone();
+                bad_tick.tick_id ^= 1;
+                assert!(
+                    relays[relay_idx]
+                        .process_affine_backward_in_place_dedup(&mut bad_tick, &mut seen)
+                        .is_err()
+                );
+                let mut bad_cohort = cur.clone();
+                bad_cohort.cohort_id ^= 1;
+                assert!(
+                    relays[relay_idx]
+                        .process_affine_backward_in_place_dedup(&mut bad_cohort, &mut seen)
+                        .is_err()
+                );
+
+                // 2. Exhaustively flip EVERY SINGLE BYTE in header_slots (labels, own tags, inner
+                //    tags without touching payload, and relay dummy slots).
+                for byte_idx in 0..cur.header_slots.len() {
+                    let mut mutated = cur.clone();
+                    mutated.header_slots[byte_idx] ^= 0x01;
+                    let snapshot = mutated.clone();
+                    let err = relays[relay_idx]
+                        .process_affine_backward_in_place_dedup(&mut mutated, &mut seen)
+                        .expect_err("header_slots single-byte mutation must be rejected");
+                    if byte_idx < COMPACT_LABEL_LEN {
+                        assert!(matches!(
+                            err,
+                            HornetError::FsAuthFailed | HornetError::ActiveTaggingRejected
+                        ));
+                    } else {
+                        assert_eq!(
+                            err,
+                            HornetError::ActiveTaggingRejected,
+                            "mode={mode:?} travel_hop={travel_hop} hdr_byte={byte_idx}"
+                        );
+                    }
+                    assert_eq!(mutated, snapshot, "relay must reject before mutating packet");
+                }
+
+                // 3. Exhaustively flip EVERY SINGLE BYTE in payload.
+                for byte_idx in 0..cur.payload.len() {
+                    let mut mutated = cur.clone();
+                    mutated.payload[byte_idx] ^= 0x80;
+                    let snapshot = mutated.clone();
+                    let err = relays[relay_idx]
+                        .process_affine_backward_in_place_dedup(&mut mutated, &mut seen)
+                        .expect_err("payload single-byte mutation must be rejected");
+                    assert_eq!(
+                        err,
+                        HornetError::ActiveTaggingRejected,
+                        "mode={mode:?} travel_hop={travel_hop} payload_byte={byte_idx}"
+                    );
+                    assert_eq!(mutated, snapshot, "relay must reject before mutating packet");
+                }
+
+                // 4. Truncating or extending payload by 1 byte must also be rejected.
+                let mut truncated = cur.clone();
+                truncated.payload.pop();
+                assert_eq!(
+                    relays[relay_idx].process_affine_backward_in_place_dedup(&mut truncated, &mut seen),
+                    Err(HornetError::ActiveTaggingRejected)
+                );
+                let mut extended = cur.clone();
+                extended.payload.push(0);
+                assert_eq!(
+                    relays[relay_idx].process_affine_backward_in_place_dedup(&mut extended, &mut seen),
+                    Err(HornetError::ActiveTaggingRejected)
+                );
+
+                // None of the rejected mutations may have burned the circuit's dedup slot.
+                assert_eq!(seen.len_in_tick(), 0);
+
+                // Honest packet still advances cleanly!
+                relays[relay_idx]
+                    .process_affine_backward_in_place_dedup(&mut cur, &mut seen)
+                    .unwrap();
+                assert_eq!(seen.len_in_tick(), 1);
+            }
+
+            // Client opens honest reply, and rejects every single-byte payload mutation.
+            assert_eq!(circuit.open_affine_surb_reply(&state, &cur).unwrap(), plain);
+            for byte_idx in 0..cur.payload.len() {
+                let mut bad = cur.clone();
+                bad.payload[byte_idx] ^= 0x01;
+                assert_eq!(
+                    circuit.open_affine_surb_reply(&state, &bad),
+                    Err(HornetError::SurbReplyAuthFailed),
+                    "client must reject payload mutation at byte {byte_idx}"
+                );
+            }
+        }
+
+        // Also test CompactForwardPacket single-byte mutation across labels, tags, flags, and payload.
+        let mut cfwd = circuit.build_compact_forward(77, &plain);
+        for hop in 0..HOPS {
+            let mut seen = TickDedupSet::with_capacity(8);
+            for b in 0..cfwd.ahdr.len() {
+                let mut bad = cfwd.clone();
+                bad.ahdr[b] ^= 0x01;
+                assert!(
+                    relays[hop]
+                        .process_compact_forward_in_place(&mut bad, &mut seen)
+                        .is_err(),
+                    "compact fwd hop={hop} ahdr byte {b} must reject"
+                );
+            }
+            for b in 0..cfwd.payload.len() {
+                let mut bad = cfwd.clone();
+                bad.payload[b] ^= 0x01;
+                assert_eq!(
+                    relays[hop].process_compact_forward_in_place(&mut bad, &mut seen),
+                    Err(HornetError::ActiveTaggingRejected),
+                    "compact fwd hop={hop} payload byte {b} must reject"
+                );
+            }
+            assert_eq!(seen.len_in_tick(), 0);
+            relays[hop]
+                .process_compact_forward_in_place(&mut cfwd, &mut seen)
+                .unwrap();
+        }
+        assert_eq!(cfwd.payload, plain);
+    }
+
+    #[test]
+    fn preauth_table_treats_ambiguous_compact_label_collisions_as_unavailable() {
+        let mut table = PreauthTable::new(16);
+        table.ensure_indexed(10, 10, true);
+        let (tag_a, cookie_a) = preauth_cookie(1);
+        let (tag_b, _) = preauth_cookie(2);
+        // Deliberately register two circuits with identical (cookie, setup_transcript) to induce a
+        // deterministic 16-byte compact label collision.
+        table
+            .register_with_segments(tag_a, cookie_a, [1u8; FS_SEALED_LEN], [2u8; FS_SEALED_LEN], [9u8; 32], 10, 10)
+            .unwrap();
+        let label = compact_lookup_label(&cookie_a, &[9u8; 32], 1, 10);
+        assert_eq!(table.lookup_compact_label(1, 10, &label).map(|v| v.0), Some(tag_a));
+
+        table
+            .register_with_segments(tag_b, cookie_a, [3u8; FS_SEALED_LEN], [4u8; FS_SEALED_LEN], [9u8; 32], 10, 10)
+            .unwrap();
+        // Ambiguous hit MUST be treated as unavailable; both circuits are tracked in LabelSlot::Ambiguous.
+        assert!(table.lookup_compact_label(1, 10, &label).is_none());
+        assert!(matches!(
+            table.label_index.get(&(1, 10, label)),
+            Some(LabelSlot::Ambiguous(tags)) if tags.len() == 2 && tags.contains(&tag_a) && tags.contains(&tag_b)
+        ));
+
+        // Dropping one colliding circuit cleanly restores unambiguous lookup and full index consistency.
+        assert!(table.drop_circuit(&tag_a));
+        assert_eq!(table.lookup_compact_label(1, 10, &label).map(|v| v.0), Some(tag_b));
         assert_preauth_index_consistent(&table);
     }
 }

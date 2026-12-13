@@ -80,7 +80,7 @@ use dsig_field::poly::{eq_eval, eq_table};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::prove_multivariate_with;
 
-use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, Tx, Val};
+use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, Val};
 use crate::layout::{Layout, SegId};
 use crate::pointer_link::{BIT_VARS, ClaimBatchProof, LinkPort, PointerLinkCo, SegClaims, bits_point, fold_shared, scaled_lut};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
@@ -245,6 +245,24 @@ pub struct AdjacentLinkProof {
 }
 
 impl AdjacentLinkProof {
+    /// Bytes of all field elements carried by this proof.
+    pub fn byte_len(&self) -> usize {
+        let batch = |b: &ClaimBatchProof| b.rounds.iter().map(Vec::len).sum::<usize>() + 1;
+        let elems: usize = self
+            .hosts
+            .iter()
+            .map(|h| {
+                h.shift_rounds.iter().map(Vec::len).sum::<usize>()
+                    + h.shift_vals.len()
+                    + h.lane_rounds.iter().map(Vec::len).sum::<usize>()
+                    + h.lane_vals.len()
+                    + batch(&h.batch)
+                    + h.src_batch.as_ref().map_or(0, batch)
+            })
+            .sum();
+        dsig_binfield::BIN_EXT_BYTES * elems
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.count(self.hosts.len());
@@ -401,7 +419,7 @@ impl AdjacentLinkCo {
         self
     }
 
-    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Coins, AdjacentLinkError> {
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<Coins, AdjacentLinkError> {
         self.check(layout)?;
         let mut desc: Vec<u64> = if self.described { vec![self.hosts.len() as u64] } else { Vec::new() };
         for h in self.hosts.iter().filter(|_| self.described) {
@@ -424,13 +442,13 @@ impl AdjacentLinkCo {
             }
         }
         t.absorb_words(LABEL, &desc);
-        let tau_b = t.challenge_exts(BIT_VARS);
-        let gamma = t.challenge_exts(self.hosts.iter().map(AdjacentHost::cols).max().unwrap_or(0));
+        let tau_b = t.draw_challenges(BIT_VARS);
+        let gamma = t.draw_challenges(self.hosts.iter().map(AdjacentHost::cols).max().unwrap_or(0));
         let mut coins = Coins { tau_b, gamma, tau: vec![], mu: vec![] };
         for h in &self.hosts {
-            coins.tau.push(t.challenge_exts(h.lane_vars));
+            coins.tau.push(t.draw_challenges(h.lane_vars));
             // A chain host's last weight is the chain term's.
-            coins.mu.push(t.challenge_exts(h.ports.len() + usize::from(h.chain)));
+            coins.mu.push(t.draw_challenges(h.ports.len() + usize::from(h.chain)));
         }
         Ok(coins)
     }
@@ -758,7 +776,7 @@ impl Coprocessor for AdjacentLinkCo {
     }
 
     fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(AdjacentLinkProof, Vec<Claim>), AdjacentLinkError> {
-        let coins = self.bind(table.layout, tx.t())?;
+        let coins = tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let eq_b = eq_table(&coins.tau_b);
         let mut hosts = Vec::with_capacity(self.hosts.len());
         let mut claims = Vec::with_capacity(self.hosts.len());
@@ -804,7 +822,7 @@ impl Coprocessor for AdjacentLinkCo {
             let shift_vals = tx.send(LABEL_SHIFT_FINALS, &fin[1..]);
 
             // 2. The lane batch: `X` from the words with one scaled byte table per column.
-            let g = Self::powers(tx.t().challenge_ext(), h.values());
+            let g = Self::powers(tx.draw_challenge(), h.values());
             let bit0 = |gi: BinExt, word: u64| if word & 1 == 1 { gi } else { BinExt::ZERO };
             let coord_luts: Vec<_> = (0..np * nc).map(|i| scaled_lut(&eq_b, g[np + i / nc] * coins.gamma[i % nc])).collect();
             let rec_luts: Vec<_> = (0..nc).map(|c| scaled_lut(&eq_b, g[2 * np] * coins.gamma[c])).collect();
@@ -860,7 +878,7 @@ impl Coprocessor for AdjacentLinkCo {
         a: &mut A,
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, AdjacentLinkError> {
-        let coins = self.bind(layout, t)?;
+        let coins = self.bind(layout, &mut PublicHeader::new(t))?;
         if proof.hosts.len() != self.hosts.len() {
             return Err(AdjacentLinkError::ProofShape);
         }

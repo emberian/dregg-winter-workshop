@@ -1,7 +1,7 @@
 <!--
 Proposed title: feat(AffineCombiner): explicit error for row folding, Theorem 5.2 (CWYZ26)
 Branch: cwyz26-theorem-5-2, commit COMMIT_C.
-Base: main at BASE_C. Independent of #1800.
+Base: main at 9863da872 (#1611). Independent of #1800.
 Not sent.
 -->
 
@@ -36,11 +36,11 @@ Relation to the paper. Lean round `j + 1`, `j < r`, is the paper's round `j + 1`
 Statement checks:
 
 1. **Source.** Theorem 5.2 and (5.4) read from the PDF (printed pp. 25–26). The paper page row for Theorem 5.2 is updated.
-2. **Satisfiable, and the conclusion says something.** Four words over `𝔽_{2⁶⁴}`, `n = 100`, `d = 15`, `r = 2`, `A = 92`, `η_j = 1/2`: the test proves `foldingMcaError ≤ 2 · 10/2⁶⁴`. Round thresholds are `90` and `92`.
+2. **Satisfiable, and the conclusion says something.** Four words over `𝔽_{2⁶⁴}`, `n = 100`, `d = 15`, `r = 2`, `A = 92`, `η_j = 1/2`: the test proves `foldingMcaError ≤ 2 · 10/2⁶⁴`. Round thresholds are `90` and `92`, each `ℓ_j = 1`.
 3. **Boundary.** Round one has `n η² = 4/ρ = 25`, equality in `hn`.
 4. **No new definitions.**
 5. **Hypotheses.** Each is a hypothesis of `interleavedEqualDegreeMcaError_le` at round `j`, or `A_j ≤ A`, which the threshold step needs. `1 ≤ d_j` holds automatically. Necessity is not shown by counterexample.
-6. **Probes.** PROBES_C
+6. **Probes.** `trivial`, `simp`, `decide` and `aesop` fail. `exact?` finds only the statement itself.
 
 ## Admissions and axioms
 

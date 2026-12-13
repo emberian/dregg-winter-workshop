@@ -26,8 +26,10 @@
 //! colluded. Its formal statement is `PanZk.Bushel.ZkTlsProvenance.Threshold`.
 
 use panzk_zktls::{
-    BinZkProfile, ExchangeWire, JsonPathSegment, NotarizedHttpExchangeReceipt, NotaryCommittee, ProxyProvenancePolicy,
-    SessionHttpExchangeReceipt, ThresholdSessionPolicy, ZkTlsError, tls13_record_aad, verify_notarized_http_exchange,
+    BinZkProfile, ExchangeWire, JsonPathSegment, NotarizedHttpExchangeReceipt, NotaryCommittee,
+    PqGroupPolicy, PqTlsnCommittee, PqTlsnSessionExchangeReceipt, PqTlsnSessionPolicy,
+    ProxyProvenancePolicy, SessionExchangeClaim, SessionHttpExchangeReceipt, ThresholdSessionPolicy,
+    ZkTlsError, tls13_record_aad, verify_notarized_http_exchange, verify_pqtlsn_session_exchange,
     verify_session_exchange,
 };
 
@@ -345,11 +347,13 @@ impl ZkTlsSessionTranscript {
 /// A transcript carried by a [`crate::bushel_host::SignedDischarge`].
 ///
 /// `Legacy` remains decodable for wire compatibility and for agent-tool evidence. `BushelHost`
-/// deliberately accepts only `Session`: the legacy free-key exchange cannot discharge a host grant.
+/// accepts `Session` (for [`ZkTlsSessionOracleCaveat`]) and `PqTlsn` (for [`PqTlsnOracleCaveat`]):
+/// the legacy free-key exchange cannot discharge a host grant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZkTlsDischargeTranscript {
     Legacy(ZkTlsTranscript),
     Session(ZkTlsSessionTranscript),
+    PqTlsn(PqTlsnOracleTranscript),
 }
 
 impl From<ZkTlsTranscript> for ZkTlsDischargeTranscript {
@@ -361,6 +365,12 @@ impl From<ZkTlsTranscript> for ZkTlsDischargeTranscript {
 impl From<ZkTlsSessionTranscript> for ZkTlsDischargeTranscript {
     fn from(transcript: ZkTlsSessionTranscript) -> Self {
         Self::Session(transcript)
+    }
+}
+
+impl From<PqTlsnOracleTranscript> for ZkTlsDischargeTranscript {
+    fn from(transcript: PqTlsnOracleTranscript) -> Self {
+        Self::PqTlsn(transcript)
     }
 }
 
@@ -380,6 +390,193 @@ pub fn verify_zktls_session_discharge(
         return Err(ZkTlsOracleError::CaveatMismatch);
     }
     if !verify_tag(caveat.notary, &zktls_session_discharge_message(token, &transcript.wire_commitment()), tag) {
+        return Err(ZkTlsOracleError::BadNotaryTag);
+    }
+    caveat.verify_transcript(transcript)
+}
+
+/// A Bushel oracle caveat discharged by a `pqtlsn` post-quantum (`MLKEM1024` / `X25519MLKEM768` /
+/// `MLKEM768`) `(t, N)` deferred-release notarization welded into `panzk-zktls`'s zero-knowledge
+/// word-spine key-schedule + ChaCha20-Poly1305 HTTP/1.1 & JSON prover.
+///
+/// Enforces `group_policy` (refusing classical `secp256r1` `0x0017` downgrades under
+/// [`PqGroupPolicy::RequirePostQuantum`]), general `(t, N)` post-quantum seat endorsements
+/// (`ML-DSA-87`, `ML-DSA-44`, and/or `Jorts Everyday80`), single-exchange deferred release,
+/// strict HTTP/1.1 framing, and exact JSON value equality at `json_path`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqTlsnOracleCaveat {
+    pub notary: PrincipalId,
+    pub caveat_id: u64,
+    /// Pinned `(t, N)` post-quantum notary committee (`ML-DSA-87`, `ML-DSA-44`, or `JortsEv80`).
+    pub committee: PqTlsnCommittee,
+    /// Required TLS 1.3 post-quantum key-exchange group policy (refusing classical downgrades).
+    pub group_policy: PqGroupPolicy,
+    pub sni_hostname: Vec<u8>,
+    pub min_timestamp: u64,
+    pub max_timestamp: u64,
+    /// [`panzk_zktls::request_commitment`] of the opened request method and target, if pinned.
+    pub expected_request_commitment: Option<[u8; 32]>,
+    /// The request body range that must be shown, from the body's start, if pinned.
+    pub request_body_reveal: Option<(u64, Vec<u8>)>,
+    /// Structural JSON path into the HTTP `200 OK` response body.
+    pub json_path: Vec<CaveatJsonSegment>,
+    /// Exact bytes of the JSON value at `json_path`.
+    pub expected_value: Vec<u8>,
+    /// Whether the session must have used `pqtlsn`'s peek-resistant authenticated MPC engine.
+    pub require_peek_resistant: bool,
+    pub profile: BinZkProfile,
+}
+
+impl PqTlsnOracleCaveat {
+    /// Canonical 50-byte `TurboSHAKE256` commitment to all terms of this `pqtlsn` oracle caveat.
+    pub fn digest(&self) -> Digest50 {
+        let profile: u8 = match self.profile {
+            BinZkProfile::Everyday80 => 0,
+            BinZkProfile::Standard128 => 1,
+        };
+        let mut request = [0u8; 33];
+        if let Some(commitment) = self.expected_request_commitment {
+            request[0] = 1;
+            request[1..].copy_from_slice(&commitment);
+        }
+        let body_offset = flagged_u64(self.request_body_reveal.as_ref().map(|(offset, _)| *offset));
+        let body = self.request_body_reveal.as_ref().map(|(_, bytes)| bytes.as_slice()).unwrap_or_default();
+        let mut path = Vec::new();
+        for segment in &self.json_path {
+            match segment {
+                CaveatJsonSegment::Key(key) => {
+                    path.push(0u8);
+                    path.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                    path.extend_from_slice(key);
+                }
+                CaveatJsonSegment::Index(index) => {
+                    path.push(1u8);
+                    path.extend_from_slice(&index.to_le_bytes());
+                }
+            }
+        }
+        let group_tag = self.group_policy.tag_bytes();
+        let flags = [u8::from(self.require_peek_resistant), profile];
+        digest50(
+            b"bushel.authmesh.pqtlsn_caveat.v1",
+            &[
+                &self.notary.to_le_bytes(),
+                &self.caveat_id.to_le_bytes(),
+                &self.committee.digest(),
+                &group_tag,
+                &self.sni_hostname,
+                &self.min_timestamp.to_le_bytes(),
+                &self.max_timestamp.to_le_bytes(),
+                &request,
+                &body_offset,
+                body,
+                &path,
+                &self.expected_value,
+                &flags,
+            ],
+        )
+    }
+
+    /// Lower this Bushel caveat into its [`PqTlsnSessionPolicy`].
+    pub fn session_policy(&self) -> PqTlsnSessionPolicy {
+        PqTlsnSessionPolicy {
+            committee: self.committee.clone(),
+            group_policy: self.group_policy,
+            sni_hostname: self.sni_hostname.clone(),
+            min_timestamp: self.min_timestamp,
+            max_timestamp: self.max_timestamp,
+            expected_request_commitment: self.expected_request_commitment,
+            require_peek_resistant: self.require_peek_resistant,
+        }
+    }
+
+    /// Verify `transcript` against all `pqtlsn` PQ group, `(t, N)` quorum, word-spine ZK proof,
+    /// request-body, and JSON-path terms, returning the verified [`SessionExchangeClaim`].
+    pub fn verify_transcript_claim(
+        &self,
+        transcript: &PqTlsnOracleTranscript,
+    ) -> Result<SessionExchangeClaim, ZkTlsOracleError> {
+        let bad = |why: &str| ZkTlsOracleError::Proof(ZkTlsError::InvalidStatement(why.into()));
+        let mut path = Vec::with_capacity(self.json_path.len());
+        for segment in &self.json_path {
+            path.push(match segment {
+                CaveatJsonSegment::Key(key) => JsonPathSegment::Key(key),
+                CaveatJsonSegment::Index(index) => JsonPathSegment::Index(
+                    usize::try_from(*index).map_err(|_| bad("a JSON path index exceeds usize"))?,
+                ),
+            });
+        }
+        let claim = verify_pqtlsn_session_exchange(
+            &self.session_policy(),
+            &transcript.wire,
+            Some(&path),
+            self.profile,
+            &transcript.receipt,
+        )
+        .map_err(ZkTlsOracleError::Proof)?;
+        if claim.value.as_ref().map(|(value, _)| value) != Some(&self.expected_value) {
+            return Err(bad("the JSON value at the path is not the caveat's"));
+        }
+        let pinned_body = match &self.request_body_reveal {
+            Some((offset, bytes)) => Some((
+                usize::try_from(*offset).map_err(|_| bad("a request body offset exceeds usize"))?,
+                bytes.clone(),
+            )),
+            None => None,
+        };
+        if pinned_body.is_some() && claim.request_body_reveal != pinned_body {
+            return Err(bad("the request does not show the caveat's body range"));
+        }
+        Ok(claim)
+    }
+
+    /// Accept iff `transcript` satisfies [`Self::verify_transcript_claim`].
+    pub fn verify_transcript(&self, transcript: &PqTlsnOracleTranscript) -> Result<(), ZkTlsOracleError> {
+        self.verify_transcript_claim(transcript).map(|_| ())
+    }
+}
+
+/// Wire records together with a `pqtlsn` post-quantum `(t, N)` quorum + word-spine exchange proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqTlsnOracleTranscript {
+    pub wire: ExchangeWire,
+    pub receipt: PqTlsnSessionExchangeReceipt,
+}
+
+impl PqTlsnOracleTranscript {
+    /// 50-byte commitment to the quorum-endorsed `pqtlsn` transcript (fixes named group, committee,
+    /// SNI, timestamp, transcript hashes, `opened_shts`, both wire records, and release bindings).
+    pub fn wire_commitment(&self) -> Digest50 {
+        self.receipt.attestation.transcript.digest()
+    }
+}
+
+/// Message signed by the caveat notary to discharge a [`PqTlsnOracleCaveat`] bound to `wire_commitment`.
+pub fn pqtlsn_discharge_message(token: &DischargeToken, wire_commitment: &Digest50) -> Digest50 {
+    digest50(
+        b"bushel.authmesh.discharge.pqtlsn.v1",
+        &[&discharge_message(token), wire_commitment],
+    )
+}
+
+/// Verify a Bushel discharge of a [`PqTlsnOracleCaveat`]: checks `(verifier, caveat_id)` match,
+/// checks the notary's tag over [`pqtlsn_discharge_message`] before running ZK proof verification,
+/// and enforces the post-quantum group policy, `(t, N)` PQ notary quorum, and word-spine JSON proof.
+pub fn verify_pqtlsn_discharge(
+    caveat: &PqTlsnOracleCaveat,
+    token: &DischargeToken,
+    tag: &[u8],
+    transcript: &PqTlsnOracleTranscript,
+    verify_tag: impl FnOnce(PrincipalId, &[u8], &[u8]) -> bool,
+) -> Result<(), ZkTlsOracleError> {
+    if token.verifier != caveat.notary || token.caveat_id != caveat.caveat_id {
+        return Err(ZkTlsOracleError::CaveatMismatch);
+    }
+    if !verify_tag(
+        caveat.notary,
+        &pqtlsn_discharge_message(token, &transcript.wire_commitment()),
+        tag,
+    ) {
         return Err(ZkTlsOracleError::BadNotaryTag);
     }
     caveat.verify_transcript(transcript)
@@ -933,6 +1130,571 @@ pub(crate) mod tests {
             let mut short = transcript.clone();
             short.receipt.attestation.signatures.pop();
             assert!(matches!(check(&caveat, &short), Err(ZkTlsOracleError::Proof(ZkTlsError::Provenance(_)))));
+        }
+    }
+
+    pub(crate) mod pqtlsn {
+        use super::*;
+        use crate::agent_continuation::{
+            PqTlsnHttpsToolSpec, ToolCallSpec, ToolEvidence, ToolKernels, verify_tool_evidence,
+        };
+        use dsig_realcrypto::sha256::{hmac_sha256, sha256};
+        use panzk_zktls::key_schedule::{
+            TLS13_CHACHA20_POLY1305_SHA256, application_traffic_secret, hkdf_expand_label, record_nonce,
+            server_handshake_traffic_secret, traffic_key_and_iv,
+        };
+        use panzk_zktls::session::hideable_response_header_values;
+        use panzk_zktls::{
+            GROUP_MLKEM1024, GROUP_SECP256R1, GROUP_X25519_MLKEM768, JortsEv80SigningKey, NotaryObservation,
+            PQTLSN_BRIDGE_DOMAIN, PQTLSN_ENGINE_AUTHENTICATED, PqGroupPolicy, PqNamedGroup, PqSeatPin,
+            PqSeatScheme, PqTlsnCommittee, PqTlsnDeferredTranscript, PqTlsnNotarySeat,
+            PqTlsnQuorumAttestation, PqTlsnReleaseBinding, PqTlsnReleaseToken, PqTlsnSeatEndorsement,
+            SessionRequestOpening, SessionResponseOpening, Tls13Direction, WireRecord, pqtlsn_pad_commitment,
+            pqtlsn_release_lock, pqtlsn_sats_commitment, prove_pqtlsn_session_exchange,
+        };
+
+        const HANDSHAKE_SECRET: [u8; 32] = [0x42; 32];
+        const REQUEST_METHOD_TARGET: &[u8] = b"POST /v1/quote";
+        const POST_BODY: &[u8] = b"{\"mint\":\"SOL\",\"side\":\"bid\"}";
+        const BEARER: &[u8] = b"Bearer sk_pqtlsn_live_42ab";
+        const COOKIE: &[u8] = b"sid=pqtlsn_cookie_88ff";
+        const ACCOUNT_EMAIL: &[u8] = b"private-user@oracle.example";
+
+        fn hs_msg(ty: u8, body: &[u8]) -> Vec<u8> {
+            let mut m = vec![ty, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
+            m.extend_from_slice(body);
+            m
+        }
+
+        fn seal(secret: &[u8; 32], seq: u64, inner: &[u8]) -> WireRecord {
+            let (key, iv) = traffic_key_and_iv(secret);
+            let aad = tls13_record_aad(inner.len()).unwrap();
+            let (ciphertext, tag) = chacha20_poly1305_encrypt(&key, &record_nonce(&iv, seq), &aad, inner);
+            WireRecord { ciphertext, tag }
+        }
+
+        fn build_observation(
+            named_group: u16,
+            auth_header_value: &[u8],
+        ) -> (
+            NotaryObservation,
+            [u8; 32],
+            [u8; 32],
+            PqTlsnReleaseBinding,
+            PqTlsnReleaseToken,
+            Vec<u8>,
+            Vec<core::ops::Range<usize>>,
+            Vec<u8>,
+            Vec<core::ops::Range<usize>>,
+            Vec<core::ops::Range<usize>>,
+        ) {
+            let mut name = vec![0u8];
+            name.extend_from_slice(&(SNI.len() as u16).to_be_bytes());
+            name.extend_from_slice(SNI);
+            let mut sni_ext = (name.len() as u16).to_be_bytes().to_vec();
+            sni_ext.extend_from_slice(&name);
+            let mut ch_ext = Vec::new();
+            ch_ext.extend_from_slice(&0u16.to_be_bytes());
+            ch_ext.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+            ch_ext.extend_from_slice(&sni_ext);
+            ch_ext.extend_from_slice(&43u16.to_be_bytes());
+            ch_ext.extend_from_slice(&3u16.to_be_bytes());
+            ch_ext.extend_from_slice(&[2, 3, 4]);
+            let mut ch = vec![3, 3];
+            ch.extend_from_slice(&[0x11; 32]);
+            ch.extend_from_slice(&[0, 0, 2, 0x13, 0x03, 1, 0]);
+            ch.extend_from_slice(&(ch_ext.len() as u16).to_be_bytes());
+            ch.extend_from_slice(&ch_ext);
+            let client_hello = hs_msg(1, &ch);
+
+            let mut sh_ext = Vec::new();
+            sh_ext.extend_from_slice(&43u16.to_be_bytes());
+            sh_ext.extend_from_slice(&2u16.to_be_bytes());
+            sh_ext.extend_from_slice(&[3, 4]);
+            let mut ks = Vec::new();
+            ks.extend_from_slice(&named_group.to_be_bytes());
+            ks.extend_from_slice(&32u16.to_be_bytes());
+            ks.extend_from_slice(&[0xCE; 32]);
+            sh_ext.extend_from_slice(&51u16.to_be_bytes());
+            sh_ext.extend_from_slice(&(ks.len() as u16).to_be_bytes());
+            sh_ext.extend_from_slice(&ks);
+            let mut sh = vec![3, 3];
+            sh.extend_from_slice(&[0x22; 32]);
+            sh.extend_from_slice(&[0, 0x13, 0x03, 0]);
+            sh.extend_from_slice(&(sh_ext.len() as u16).to_be_bytes());
+            sh.extend_from_slice(&sh_ext);
+            let server_hello = hs_msg(2, &sh);
+
+            let hello_hash = sha256(&[client_hello.as_slice(), server_hello.as_slice()].concat());
+            let shts = server_handshake_traffic_secret(&HANDSHAKE_SECRET, &hello_hash);
+
+            let mut plain = hs_msg(8, &[0, 0]);
+            plain.extend_from_slice(&panzk_zktls::key_schedule::test_server::certificate_messages(
+                &[client_hello.as_slice(), server_hello.as_slice(), plain.as_slice()].concat(),
+            ));
+            let mut transcript = [client_hello.clone(), server_hello.clone()].concat();
+            transcript.extend_from_slice(&plain);
+            let finished_key = hkdf_expand_label(&shts, b"finished", b"", 32);
+            let fin = hs_msg(20, &hmac_sha256(&finished_key, &sha256(&transcript)));
+            plain.extend_from_slice(&fin);
+            transcript.extend_from_slice(&fin);
+            let handshake_hash = sha256(&transcript);
+            plain.push(0x16);
+
+            let cats = application_traffic_secret(&HANDSHAKE_SECRET, Tls13Direction::Client, &handshake_hash);
+            let sats = application_traffic_secret(&HANDSHAKE_SECRET, Tls13Direction::Server, &handshake_hash);
+
+            let mut request_pt = Vec::new();
+            request_pt.extend_from_slice(REQUEST_METHOD_TARGET);
+            request_pt.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+            request_pt.extend_from_slice(SNI);
+            request_pt.extend_from_slice(b"\r\nAuthorization: ");
+            let auth_start = request_pt.len();
+            request_pt.extend_from_slice(auth_header_value);
+            let auth_end = request_pt.len();
+            request_pt.extend_from_slice(format!("\r\nContent-Length: {}\r\n\r\n", POST_BODY.len()).as_bytes());
+            request_pt.extend_from_slice(POST_BODY);
+            request_pt.push(0x17);
+
+            let body = format!(
+                "{{\"account\":\"{}\",\"quote\":{{\"mint\":\"SOL\",\"price_e6\":187420000}}}}",
+                String::from_utf8_lossy(ACCOUNT_EMAIL)
+            );
+            let mut response_pt = format!(
+                "HTTP/1.1 200 OK\r\nSet-Cookie: {}\r\nContent-Length: {}\r\n\r\n{}",
+                String::from_utf8_lossy(COOKIE),
+                body.len(),
+                body
+            )
+            .into_bytes();
+            response_pt.push(0x17);
+
+            let email_pos = response_pt
+                .windows(ACCOUNT_EMAIL.len())
+                .position(|w| w == ACCOUNT_EMAIL)
+                .unwrap();
+            let resp_hidden_headers = hideable_response_header_values(&response_pt).unwrap();
+            let resp_hidden_json = vec![email_pos..email_pos + ACCOUNT_EMAIL.len()];
+
+            let pad = [0x5B; 32];
+            let pad_salt = [0x6C; 32];
+            let token = [0x7D; 32];
+            let mut masked_sats = sats;
+            for (m, p) in masked_sats.iter_mut().zip(pad.iter()) {
+                *m ^= *p;
+            }
+            let release_binding = PqTlsnReleaseBinding::Deferred {
+                sats_commit: pqtlsn_sats_commitment(&sats),
+                pad_commit: pqtlsn_pad_commitment(&pad, &pad_salt),
+                release_lock: pqtlsn_release_lock(&token),
+            };
+            let release_token = PqTlsnReleaseToken { masked_sats, pad, pad_salt, token };
+
+            let wire = ExchangeWire {
+                request_seq: 0,
+                request: seal(&cats, 0, &request_pt),
+                response_seq: 0,
+                response: seal(&sats, 0, &response_pt),
+            };
+            let obs = NotaryObservation { client_hello, server_hello, flight: vec![seal(&shts, 0, &plain)], wire };
+            (
+                obs,
+                shts,
+                sats,
+                release_binding,
+                release_token,
+                request_pt,
+                vec![auth_start..auth_end],
+                response_pt,
+                resp_hidden_headers,
+                resp_hidden_json,
+            )
+        }
+
+        /// Build a `2-of-4` post-quantum `pqtlsn` notarized session (`MLKEM1024` with ML-DSA-87 seats,
+        /// or `X25519MLKEM768` with mixed Jorts Everyday80 + ML-DSA-44 + ML-DSA-87 seats) and prove
+        /// it on the word spine for Bushel `PqTlsnOracleCaveat` discharge.
+        pub(crate) fn discharge_pqtlsn(
+            notary: PrincipalId,
+            caveat_id: u64,
+            named_group: u16,
+            use_mixed_jorts_quorum: bool,
+        ) -> (PqTlsnOracleCaveat, PqTlsnOracleTranscript) {
+            let (obs, shts, sats, release_binding, release_token, req_pt, req_hidden, resp_pt, resp_hh, resp_hj) =
+                build_observation(named_group, BEARER);
+            let certs = panzk_zktls::key_schedule::test_server::pin_policy();
+            let group_policy = PqGroupPolicy::RequirePostQuantum;
+            let share_commits: Vec<Digest50> = (0..4u8).map(|i| [0x40 + i; 50]).collect();
+
+            let (committee, attestation) = if !use_mixed_jorts_quorum {
+                let keys: Vec<_> = (0..4u8)
+                    .map(|i| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa87, &[0xA0 + i; 32]))
+                    .collect();
+                let pins: Vec<_> = keys
+                    .iter()
+                    .map(|(pk, _)| PqSeatPin::from_public_key(PqSeatScheme::MlDsa87, pk).unwrap())
+                    .collect();
+                let committee = PqTlsnCommittee::new(2, pins).unwrap();
+                let mut s0 = PqTlsnNotarySeat::new(0, PqSeatScheme::MlDsa87, keys[0].0.clone()).unwrap();
+                let mut s2 = PqTlsnNotarySeat::new(2, PqSeatScheme::MlDsa87, keys[2].0.clone()).unwrap();
+                let e0 = s0
+                    .endorse_exchange(
+                        &committee,
+                        &group_policy,
+                        &share_commits,
+                        [0x11; 32],
+                        [0x22; 32],
+                        PQTLSN_ENGINE_AUTHENTICATED,
+                        release_binding,
+                        &obs,
+                        &shts,
+                        NOW,
+                        NOW,
+                        30,
+                        &certs,
+                        |m, c| ml_dsa_sign_deterministic(&keys[0].1, m, c),
+                    )
+                    .unwrap();
+                let e2 = s2
+                    .endorse_exchange(
+                        &committee,
+                        &group_policy,
+                        &share_commits,
+                        [0x11; 32],
+                        [0x22; 32],
+                        PQTLSN_ENGINE_AUTHENTICATED,
+                        release_binding,
+                        &obs,
+                        &shts,
+                        NOW,
+                        NOW,
+                        30,
+                        &certs,
+                        |m, c| ml_dsa_sign_deterministic(&keys[2].1, m, c),
+                    )
+                    .unwrap();
+                let t = s0.endorsed_transcript().unwrap().clone();
+                (committee, PqTlsnQuorumAttestation::assemble(t, vec![e0, e2]))
+            } else {
+                let jorts0 = JortsEv80SigningKey::generate([0x11; 32], [0x12; 20], 5);
+                let (pk44, sk44) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x23; 32]);
+                let (pk87, sk87) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa87, &[0x34; 32]);
+                let jorts3 = JortsEv80SigningKey::generate([0x45; 32], [0x46; 20], 5);
+                let committee = PqTlsnCommittee::new(
+                    2,
+                    vec![
+                        PqSeatPin::from_public_key(PqSeatScheme::JortsEv80 { height: 5 }, &jorts0.public_key()).unwrap(),
+                        PqSeatPin::from_public_key(PqSeatScheme::MlDsa44, &pk44).unwrap(),
+                        PqSeatPin::from_public_key(PqSeatScheme::MlDsa87, &pk87).unwrap(),
+                        PqSeatPin::from_public_key(PqSeatScheme::JortsEv80 { height: 5 }, &jorts3.public_key()).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let mut s0 =
+                    PqTlsnNotarySeat::new(0, PqSeatScheme::JortsEv80 { height: 5 }, jorts0.public_key().to_vec())
+                        .unwrap();
+                let mut s1 = PqTlsnNotarySeat::new(1, PqSeatScheme::MlDsa44, pk44).unwrap();
+                let _ = sk87;
+                let e0 = s0
+                    .endorse_exchange(
+                        &committee,
+                        &group_policy,
+                        &share_commits,
+                        [0x13; 32],
+                        [0x24; 32],
+                        PQTLSN_ENGINE_AUTHENTICATED,
+                        release_binding,
+                        &obs,
+                        &shts,
+                        NOW,
+                        NOW,
+                        30,
+                        &certs,
+                        |digest, _| jorts0.sign(2, digest.try_into().unwrap(), &[0x71; 20]),
+                    )
+                    .unwrap();
+                let e1 = s1
+                    .endorse_exchange(
+                        &committee,
+                        &group_policy,
+                        &share_commits,
+                        [0x13; 32],
+                        [0x24; 32],
+                        PQTLSN_ENGINE_AUTHENTICATED,
+                        release_binding,
+                        &obs,
+                        &shts,
+                        NOW,
+                        NOW,
+                        30,
+                        &certs,
+                        |m, c| ml_dsa_sign_deterministic(&sk44, m, c),
+                    )
+                    .unwrap();
+                let t = s0.endorsed_transcript().unwrap().clone();
+                (committee, PqTlsnQuorumAttestation::assemble(t, vec![e0, e1]))
+            };
+
+            assert_eq!(release_token.open(&attestation.transcript.release_binding), Ok(sats));
+            let receipt = prove_pqtlsn_session_exchange(
+                &HANDSHAKE_SECRET,
+                &committee,
+                &group_policy,
+                &obs.wire,
+                &attestation,
+                &SessionRequestOpening {
+                    inner_plaintext: &req_pt,
+                    hidden_header_values: &req_hidden,
+                    body_reveal: Some(0..POST_BODY.len()),
+                },
+                &SessionResponseOpening {
+                    inner_plaintext: &resp_pt,
+                    hidden_header_values: &resp_hh,
+                    hidden_json_strings: &resp_hj,
+                },
+                Some(&[JsonPathSegment::Key(b"quote"), JsonPathSegment::Key(b"price_e6")][..]),
+                BinZkProfile::Standard128,
+                &mut XofRng::from_seed([0x79; 32]),
+            )
+            .unwrap();
+            assert!(!receipt.request_header_template.windows(BEARER.len()).any(|w| w == BEARER));
+            assert!(!receipt.response_template.windows(COOKIE.len()).any(|w| w == COOKIE));
+            assert!(!receipt.response_template.windows(ACCOUNT_EMAIL.len()).any(|w| w == ACCOUNT_EMAIL));
+
+            let caveat = PqTlsnOracleCaveat {
+                notary,
+                caveat_id,
+                committee,
+                group_policy,
+                sni_hostname: SNI.to_vec(),
+                min_timestamp: NOW - 300,
+                max_timestamp: NOW + 300,
+                expected_request_commitment: Some(request_commitment(REQUEST_METHOD_TARGET)),
+                request_body_reveal: Some((0, POST_BODY.to_vec())),
+                json_path: vec![
+                    CaveatJsonSegment::Key(b"quote".to_vec()),
+                    CaveatJsonSegment::Key(b"price_e6".to_vec()),
+                ],
+                expected_value: b"187420000".to_vec(),
+                require_peek_resistant: true,
+                profile: BinZkProfile::Standard128,
+            };
+            (caveat, PqTlsnOracleTranscript { wire: obs.wire, receipt })
+        }
+
+        #[test]
+        fn mlkem1024_and_x25519mlkem768_2_of_4_pqtlsn_discharges_bushel_caveat_wire_and_agent_form() {
+            const NOTARY: PrincipalId = 9;
+            // 1. MLKEM1024 (0x0202) 2-of-4 ML-DSA-87 deferred-release -> word-spine ZK -> Bushel discharge
+            let (caveat_1024, transcript_1024) = discharge_pqtlsn(NOTARY, 101, GROUP_MLKEM1024, false);
+            let token = DischargeToken {
+                verifier: NOTARY,
+                caveat_id: 101,
+                subject: 2,
+                target_scope: GrantScope::Object(5, 1),
+                discharge_nonce: 1,
+                call_bind: None,
+                expiry_era: 9,
+            };
+            let vouched = |who: PrincipalId, message: &[u8], tag: &[u8]| who == NOTARY && message == tag;
+            let tag_1024 = pqtlsn_discharge_message(&token, &transcript_1024.wire_commitment()).to_vec();
+            assert_eq!(
+                verify_pqtlsn_discharge(&caveat_1024, &token, &tag_1024, &transcript_1024, vouched),
+                Ok(())
+            );
+
+            // Canonical `ZTP1` settlement-wire round-trip via `ZkTlsDischargeTranscript`.
+            let wrapped: ZkTlsDischargeTranscript = transcript_1024.clone().into();
+            let wire_bytes = wrapped.to_wire_bytes();
+            assert!(wire_bytes.starts_with(b"ZTP1"));
+            assert_eq!(ZkTlsDischargeTranscript::from_wire_bytes(&wire_bytes).unwrap(), wrapped);
+
+            // AgentPendingForm (`ToolCallSpec::PqTlsnHttps`) verifies the same PQ JSON proof.
+            let tool_spec = ToolCallSpec::PqTlsnHttps(PqTlsnHttpsToolSpec {
+                committee: caveat_1024.committee.clone(),
+                group_policy: PqGroupPolicy::Exact(PqNamedGroup::MlKem1024),
+                sni_hostname: SNI.to_vec(),
+                min_timestamp: NOW - 300,
+                max_timestamp: NOW + 300,
+                request_commitment: request_commitment(REQUEST_METHOD_TARGET),
+                json_path: caveat_1024.json_path.clone(),
+                require_peek_resistant: true,
+                max_result_len: 32,
+                profile: BinZkProfile::Standard128,
+            });
+            let tool_evidence = ToolEvidence::PqTlsnHttps {
+                transcript: Box::new(transcript_1024.clone()),
+                json_value: b"187420000".to_vec(),
+            };
+            let out = verify_tool_evidence(&tool_spec, &tool_evidence, &[0xCC; 50], &ToolKernels::new()).unwrap();
+            assert_eq!(out, tool_evidence.output_digest());
+
+            // 2. X25519MLKEM768 (0x11EC) 2-of-4 Jorts Everyday80 + ML-DSA-44 quorum -> Bushel discharge
+            let (caveat_hybrid, transcript_hybrid) =
+                discharge_pqtlsn(NOTARY, 102, GROUP_X25519_MLKEM768, true);
+            let token_h = DischargeToken { caveat_id: 102, ..token };
+            let tag_h = pqtlsn_discharge_message(&token_h, &transcript_hybrid.wire_commitment()).to_vec();
+            assert_eq!(
+                verify_pqtlsn_discharge(&caveat_hybrid, &token_h, &tag_h, &transcript_hybrid, vouched),
+                Ok(())
+            );
+            // Pure-PQ caveat policy refuses hybrid X25519MLKEM768 while accepting MLKEM1024.
+            let pure_caveat = PqTlsnOracleCaveat {
+                group_policy: PqGroupPolicy::RequirePurePostQuantum,
+                ..caveat_hybrid.clone()
+            };
+            assert!(matches!(
+                verify_pqtlsn_discharge(&pure_caveat, &token_h, &tag_h, &transcript_hybrid, vouched),
+                Err(ZkTlsOracleError::Proof(ZkTlsError::Handshake(_)))
+            ));
+
+            // 3. Negative Bushel discharge tests:
+            // (a) Tampered JSON path / mismatched expected value.
+            let bad_path = PqTlsnOracleCaveat {
+                json_path: vec![
+                    CaveatJsonSegment::Key(b"quote".to_vec()),
+                    CaveatJsonSegment::Key(b"nonexistent".to_vec()),
+                ],
+                ..caveat_1024.clone()
+            };
+            assert!(matches!(
+                verify_pqtlsn_discharge(&bad_path, &token, &tag_1024, &transcript_1024, vouched),
+                Err(ZkTlsOracleError::Proof(ZkTlsError::Json(_)))
+            ));
+            let wrong_val = PqTlsnOracleCaveat {
+                expected_value: b"999999999".to_vec(),
+                ..caveat_1024.clone()
+            };
+            assert!(matches!(
+                verify_pqtlsn_discharge(&wrong_val, &token, &tag_1024, &transcript_1024, vouched),
+                Err(ZkTlsOracleError::Proof(ZkTlsError::InvalidStatement(_)))
+            ));
+
+            // (b) < t endorsements (1 of 2-of-4) refused.
+            let mut short = transcript_1024.clone();
+            short.receipt.attestation.endorsements.pop();
+            assert!(matches!(
+                verify_pqtlsn_discharge(&caveat_1024, &token, &tag_1024, &short, vouched),
+                Err(ZkTlsOracleError::Proof(ZkTlsError::Provenance(_)))
+            ));
+
+            // (c) Duplicate-seat endorsements refused.
+            let mut dup = transcript_1024.clone();
+            dup.receipt.attestation.endorsements[1] = dup.receipt.attestation.endorsements[0].clone();
+            assert!(matches!(
+                verify_pqtlsn_discharge(&caveat_1024, &token, &tag_1024, &dup, vouched),
+                Err(ZkTlsOracleError::Proof(ZkTlsError::Provenance(_)))
+            ));
+
+            // (d) Classical secp256r1 (0x0017) downgrade refused under RequirePostQuantum.
+            let mut downgraded = transcript_1024.clone();
+            downgraded.receipt.attestation.transcript.named_group = GROUP_SECP256R1;
+            let tag_down = pqtlsn_discharge_message(&token, &downgraded.wire_commitment()).to_vec();
+            assert!(matches!(
+                verify_pqtlsn_discharge(&caveat_1024, &token, &tag_down, &downgraded, vouched),
+                Err(ZkTlsOracleError::Proof(ZkTlsError::Handshake(_)))
+            ));
+
+            // (e) Wrong SHTS tampered in transcript (fails signature/transcript binding).
+            let mut wrong_shts = transcript_1024.clone();
+            wrong_shts.receipt.attestation.transcript.opened_shts[0] ^= 1;
+            let tag_shts = pqtlsn_discharge_message(&token, &wrong_shts.wire_commitment()).to_vec();
+            assert!(matches!(
+                verify_pqtlsn_discharge(&caveat_1024, &token, &tag_shts, &wrong_shts, vouched),
+                Err(ZkTlsOracleError::Proof(ZkTlsError::Provenance(_)))
+            ));
+
+            // (f) Tampered wire ciphertext, CaveatMismatch, and bare/wrong notary tag.
+            let mut bent = transcript_1024.clone();
+            bent.wire.response.ciphertext[0] ^= 1;
+            assert!(matches!(
+                verify_pqtlsn_discharge(&caveat_1024, &token, &tag_1024, &bent, vouched),
+                Err(ZkTlsOracleError::Proof(ZkTlsError::Provenance(_)))
+            ));
+            let other_caveat = PqTlsnOracleCaveat { caveat_id: 999, ..caveat_1024.clone() };
+            assert_eq!(
+                verify_pqtlsn_discharge(&other_caveat, &token, &tag_1024, &transcript_1024, vouched),
+                Err(ZkTlsOracleError::CaveatMismatch)
+            );
+            assert_eq!(
+                verify_pqtlsn_discharge(&caveat_1024, &token, &discharge_message(&token), &transcript_1024, vouched),
+                Err(ZkTlsOracleError::BadNotaryTag)
+            );
+            assert_ne!(caveat_1024.digest(), other_caveat.digest());
+
+            // (g) CR/LF header injection attempt inside hidden request header is refused at proof time.
+            let (obs_crlf, shts_crlf, _, rb_crlf, _, req_pt_crlf, req_h_crlf, resp_pt_crlf, resp_hh_crlf, resp_hj_crlf) =
+                build_observation(GROUP_MLKEM1024, b"Bearer ok\r\nX-Injected: evil");
+            let (pk87, sk87) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa87, &[0xB1; 32]);
+            let single = PqTlsnCommittee::new(
+                1,
+                vec![PqSeatPin::from_public_key(PqSeatScheme::MlDsa87, &pk87).unwrap()],
+            )
+            .unwrap();
+            let (req_d, resp_d) = obs_crlf.wire.record_digests().unwrap();
+            let t_crlf = PqTlsnDeferredTranscript {
+                threshold: 1,
+                committee_size: 1,
+                committee_digest: single.digest(),
+                share_commitments: vec![[0x11; 50]],
+                session_id: [1; 32],
+                context: [2; 32],
+                engine: PQTLSN_ENGINE_AUTHENTICATED,
+                sni_hostname: SNI.to_vec(),
+                timestamp_unix_s: NOW,
+                named_group: GROUP_MLKEM1024,
+                cipher_suite: TLS13_CHACHA20_POLY1305_SHA256,
+                hello_hash: sha256(&[obs_crlf.client_hello.as_slice(), obs_crlf.server_hello.as_slice()].concat()),
+                handshake_hash: {
+                    let op = panzk_zktls::open_server_handshake_flight(
+                        &obs_crlf.client_hello,
+                        &obs_crlf.server_hello,
+                        &obs_crlf.flight,
+                        &shts_crlf,
+                    )
+                    .unwrap();
+                    op.handshake_hash
+                },
+                opened_shts: shts_crlf,
+                request_seq: 0,
+                req_record_digest: req_d,
+                response_seq: 0,
+                resp_record_digest: resp_d,
+                release_binding: rb_crlf,
+            };
+            let sig_crlf = ml_dsa_sign_deterministic(&sk87, &t_crlf.signing_message(), PQTLSN_BRIDGE_DOMAIN).unwrap();
+            let att_crlf = PqTlsnQuorumAttestation::assemble(
+                t_crlf,
+                vec![PqTlsnSeatEndorsement {
+                    seat: 0,
+                    scheme: PqSeatScheme::MlDsa87,
+                    public_key: pk87,
+                    signature: sig_crlf,
+                }],
+            );
+            assert!(matches!(
+                prove_pqtlsn_session_exchange(
+                    &HANDSHAKE_SECRET,
+                    &single,
+                    &PqGroupPolicy::RequirePostQuantum,
+                    &obs_crlf.wire,
+                    &att_crlf,
+                    &SessionRequestOpening {
+                        inner_plaintext: &req_pt_crlf,
+                        hidden_header_values: &req_h_crlf,
+                        body_reveal: None,
+                    },
+                    &SessionResponseOpening {
+                        inner_plaintext: &resp_pt_crlf,
+                        hidden_header_values: &resp_hh_crlf,
+                        hidden_json_strings: &resp_hj_crlf,
+                    },
+                    Some(&[JsonPathSegment::Key(b"quote"), JsonPathSegment::Key(b"price_e6")][..]),
+                    BinZkProfile::Standard128,
+                    &mut XofRng::from_seed([0x7E; 32]),
+                ),
+                Err(ZkTlsError::Framing(_) | ZkTlsError::Witness(_))
+            ));
         }
     }
 }

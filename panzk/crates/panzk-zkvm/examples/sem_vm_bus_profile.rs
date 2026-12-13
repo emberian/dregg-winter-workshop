@@ -231,13 +231,16 @@ fn bytes_report(p: &SemVmBinPcsProof) {
 fn zk_bytes_report(p: &SemVmZkProof) {
     let rows: Vec<(&str, usize)> = vec![
         ("opening", p.opening.byte_len()),
-        ("entry", p.entry.inner.byte_len() + p.entry.added_bytes()),
-        ("regions", p.regions.inner.byte_len() + p.regions.added_bytes()),
-        ("keccak", p.keccak.as_ref().map_or(0, |x| x.inner.byte_len() + x.added_bytes())),
+        ("entry", p.entry.inner().byte_len() + p.entry.added_bytes()),
+        ("regions", p.regions.inner().byte_len() + p.regions.added_bytes()),
+        ("fields", p.fields.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
+        ("keccak", p.keccak.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("intmul", p.intmul.as_ref().map_or(0, |x| x.byte_len())),
-        ("exec_link", p.exec_link.byte_len()),
-        ("arena_link", p.arena_link.as_ref().map_or(0, |x| x.byte_len())),
-        ("hash_link", p.hash_link.as_ref().map_or(0, |x| x.byte_len())),
+        ("exec_link", p.exec_link.inner().byte_len() + p.exec_link.added_bytes()),
+        ("wide_exec", p.wide_exec_links.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
+        ("arena_link", p.arena_link.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
+        ("hash_link", p.hash_link.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
+        ("adjacent", p.adjacent.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("wiring", p.wiring.byte_len()),
     ];
     let total = p.byte_len();

@@ -8,6 +8,8 @@ publish.workspace = true
 
 [features]
 vulkan = ["dep:dsig-vulkan"]
+# Test-only mutable tamper hook on `HiddenProof` for cross-crate verifier refusal tests.
+test-tamper = []
 
 [dependencies]
 dsig-field = { path = "../dsig-field" }

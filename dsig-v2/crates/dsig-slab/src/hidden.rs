@@ -259,30 +259,89 @@ enum Pads<'a> {
     Explained { view: &'a [BinExt], pads: Vec<BinExt> },
 }
 
+/// Restricted public-header binding view of a [`BinTranscript`], usable **only** before the
+/// first prover message is sent through [`Tx`]. Exposes only public header/descriptor absorption
+/// (digests, descriptor words, counts, small tags) and challenge draws — intentionally omitting
+/// `absorb_ext` and `absorb_gf64` — so a [`Coprocessor::prove_in`] cannot accidentally absorb
+/// unpadded private witness field elements directly into the Fiat–Shamir transcript.
+pub struct PublicHeader<'a> {
+    t: &'a mut BinTranscript,
+}
+
+impl<'a> PublicHeader<'a> {
+    /// Wrap a verifier's transcript so `Coprocessor::verify_in` shares the exact same `bind`
+    /// routine as `prove_in`.
+    #[inline]
+    pub fn new(t: &'a mut BinTranscript) -> Self {
+        Self { t }
+    }
+
+    #[inline]
+    pub fn absorb_digest32(&mut self, label: &[u8], digest: &[u8; 32]) {
+        self.t.absorb_digest32(label, digest);
+    }
+
+    #[inline]
+    pub fn absorb_words(&mut self, label: &[u8], words: &[u64]) {
+        self.t.absorb_words(label, words);
+    }
+
+    #[inline]
+    pub fn absorb_word(&mut self, label: &[u8], word: u64) {
+        self.t.absorb_word(label, word);
+    }
+
+    #[inline]
+    pub fn absorb_count(&mut self, label: &[u8], count: usize) {
+        self.t.absorb_count(label, count);
+    }
+
+    #[inline]
+    pub fn absorb_header(&mut self, label: &[u8], bytes: &[u8]) {
+        self.t.absorb_header(label, bytes);
+    }
+
+    #[inline]
+    pub fn absorb_small(&mut self, label: &[u8], params: &[u8]) {
+        self.t.absorb_small(label, params);
+    }
+
+    #[inline]
+    pub fn draw_challenge(&mut self) -> BinExt {
+        self.t.challenge_ext()
+    }
+
+    #[inline]
+    pub fn draw_challenges(&mut self, count: usize) -> Vec<BinExt> {
+        self.t.challenge_exts(count)
+    }
+}
+
 /// The prover's channel: where a coprocessor sends its field elements.
 pub struct Tx<'a> {
     t: &'a mut BinTranscript,
     pads: Pads<'a>,
     next: usize,
     short: bool,
+    header_bound: bool,
 }
 
 impl<'a> Tx<'a> {
     /// The transparent channel: values are absorbed as they are.
     pub fn plain(t: &'a mut BinTranscript) -> Self {
-        Self { t, pads: Pads::Plain, next: 0, short: false }
+        Self { t, pads: Pads::Plain, next: 0, short: false, header_bound: false }
     }
 
     /// The hiding channel: the `i`-th value sent is absorbed as `value + pads[i]`.
     pub fn padded(t: &'a mut BinTranscript, pads: &'a [BinExt]) -> Self {
-        Self { t, pads: Pads::Committed(pads), next: 0, short: false }
+        Self { t, pads: Pads::Committed(pads), next: 0, short: false, header_bound: false }
     }
 
     /// A channel that sends `view[i]` as its `i`-th value whatever the prover computed, and
     /// collects the pad that explains it ([`Tx::explained_pads`]).
     #[cfg(test)]
     pub(crate) fn explaining(t: &'a mut BinTranscript, view: &'a [BinExt]) -> Self {
-        Self { t, pads: Pads::Explained { view, pads: Vec::new() }, next: 0, short: false }
+        Self { t, pads: Pads::Explained { view, pads: Vec::new() }, next: 0, short: false, header_bound: false }
     }
 
     #[cfg(test)]
@@ -293,9 +352,28 @@ impl<'a> Tx<'a> {
         }
     }
 
-    /// The transcript, for challenges and public data.
-    pub fn t(&mut self) -> &mut BinTranscript {
-        self.t
+    /// Bind public statement/descriptor metadata once at the start of a coprocessor run, before
+    /// any prover field element is sent through [`Tx::send`]. Calling this after a send or more
+    /// than once invalidates the hiding channel ([`Tx::used_exactly`] returns `false`).
+    pub fn bind_public_header<R>(&mut self, f: impl FnOnce(&mut PublicHeader<'_>) -> R) -> R {
+        if self.next != 0 || self.header_bound {
+            self.short = true;
+        }
+        self.header_bound = true;
+        let mut header = PublicHeader { t: self.t };
+        f(&mut header)
+    }
+
+    /// Draw one Fiat–Shamir challenge from the transcript.
+    #[inline]
+    pub fn draw_challenge(&mut self) -> BinExt {
+        self.t.challenge_ext()
+    }
+
+    /// Draw `count` Fiat–Shamir challenges from the transcript.
+    #[inline]
+    pub fn draw_challenges(&mut self, count: usize) -> Vec<BinExt> {
+        self.t.challenge_exts(count)
     }
 
     fn pad(&mut self, vals: &[BinExt]) -> Vec<BinExt> {
@@ -350,9 +428,256 @@ impl<'a> Tx<'a> {
     }
 }
 
+mod payload_seal {
+    pub trait Sealed {}
+}
+
+/// Sealed marker for audited [`Coprocessor::Proof`] payloads whose entire representation is
+/// padded [`BinExt`] values with public vector shapes fixed by the coprocessor's public
+/// parameters and [`HiddenShape`].
+///
+/// Only audited field-padded proof structs within `dsig-slab` may implement this trait.
+/// [`crate::zk::HidingProof`] is implemented for [`HiddenProof<P>`] **only** when
+/// `P: ApprovedHidingPayload`, so arbitrary unpadded bytes or witness-dependent metadata cannot
+/// pass [`crate::zk::assert_hiding`]:
+///
+/// ```compile_fail
+/// use dsig_slab::hidden::HiddenProof;
+/// use dsig_slab::zk::assert_hiding;
+/// const _: () = assert_hiding::<HiddenProof<Vec<u8>>>();
+/// ```
+///
+/// ```compile_fail
+/// use dsig_slab::hidden::HiddenProof;
+/// use dsig_slab::slab::SlabOpening;
+/// use dsig_slab::zk::assert_hiding;
+/// const _: () = assert_hiding::<HiddenProof<SlabOpening>>();
+/// ```
+///
+/// External crates also cannot implement `ApprovedHidingPayload` or forge a `HiddenProof` literal:
+///
+/// ```compile_fail
+/// use dsig_slab::hidden::{ApprovedHidingPayload, HiddenProof};
+/// struct Leak { bit: bool }
+/// impl ApprovedHidingPayload for Leak {
+///     fn payload_field_count(&self) -> Option<usize> { Some(0) }
+/// }
+/// ```
+pub trait ApprovedHidingPayload: payload_seal::Sealed {
+    /// Total number of [`BinExt`] elements carried by this proof payload, or `None` if an
+    /// internal round vector has an invalid width.
+    fn payload_field_count(&self) -> Option<usize>;
+
+    /// Verify that the payload's field-element counts and structural invariants match `shape`.
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        self.payload_field_count() == Some(shape.sends)
+    }
+}
+
+impl payload_seal::Sealed for crate::word_ops::WordAndProof {}
+impl ApprovedHidingPayload for crate::word_ops::WordAndProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        if !self.outer.iter().all(|r| r.len() == 3) {
+            return None;
+        }
+        let outer = self.outer.len().checked_mul(3)?;
+        let inner = self.inner.len().checked_mul(2)?;
+        outer.checked_add(3)?.checked_add(inner)?.checked_add(1)
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        shape.products == 1 && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
+impl payload_seal::Sealed for crate::word_ops::SimdWordAndProof {}
+impl ApprovedHidingPayload for crate::word_ops::SimdWordAndProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        if !self.outer.iter().all(|r| r.len() == 3) {
+            return None;
+        }
+        let outer = self.outer.len().checked_mul(3)?;
+        let inner = self.inner.len().checked_mul(2)?;
+        outer.checked_add(3)?.checked_add(inner)?.checked_add(1)
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        shape.products == 1 && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
+impl payload_seal::Sealed for crate::word_ops::RaggedSimdWordAndProof {}
+impl ApprovedHidingPayload for crate::word_ops::RaggedSimdWordAndProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        let k = self.finals.len();
+        if k == 0 || self.inners.len() != k || self.seg_vals.len() != k {
+            return None;
+        }
+        if !self.outer.iter().all(|r| r.len() == 3) {
+            return None;
+        }
+        let outer = self.outer.len().checked_mul(3)?;
+        let finals = k.checked_mul(3)?;
+        let mut inners = 0usize;
+        for r in &self.inners {
+            inners = inners.checked_add(r.len().checked_mul(2)?)?;
+        }
+        outer.checked_add(finals)?.checked_add(inners)?.checked_add(k)
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        self.finals.len() == shape.products && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
+fn claim_batch_field_count(b: &crate::pointer_link::ClaimBatchProof) -> Option<usize> {
+    if !b.rounds.iter().all(|r| r.len() == 2) {
+        return None;
+    }
+    b.rounds.len().checked_mul(2)?.checked_add(1)
+}
+
+impl payload_seal::Sealed for crate::adjacent_link::AdjacentLinkProof {}
+impl ApprovedHidingPayload for crate::adjacent_link::AdjacentLinkProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        if self.hosts.is_empty() {
+            return None;
+        }
+        let mut total = 0usize;
+        for h in &self.hosts {
+            if !h.shift_rounds.iter().all(|r| r.len() == 3) || !h.lane_rounds.iter().all(|r| r.len() == 2) {
+                return None;
+            }
+            let shift_r = h.shift_rounds.len().checked_mul(3)?;
+            let lane_r = h.lane_rounds.len().checked_mul(2)?;
+            let batch = claim_batch_field_count(&h.batch)?;
+            let src_batch = match &h.src_batch {
+                Some(b) => claim_batch_field_count(b)?,
+                None => 0,
+            };
+            total = total
+                .checked_add(shift_r)?
+                .checked_add(h.shift_vals.len())?
+                .checked_add(lane_r)?
+                .checked_add(h.lane_vals.len())?
+                .checked_add(batch)?
+                .checked_add(src_batch)?;
+        }
+        Some(total)
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        shape.products >= self.hosts.len() && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
+impl payload_seal::Sealed for crate::pointer_link::PointerLinkProof {}
+impl ApprovedHidingPayload for crate::pointer_link::PointerLinkProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        if self.target_batches.is_empty()
+            || self.hosts.is_empty()
+            || self.t_vals.is_empty()
+            || !self.t_vals.len().is_multiple_of(self.target_batches.len())
+            || !self.index_rounds.iter().all(|r| r.len() == 2)
+        {
+            return None;
+        }
+        let d = self.hosts[0].chunk.len();
+        let nc = self.hosts[0].coords.len();
+        if d == 0 || nc == 0 {
+            return None;
+        }
+        let row_deg = d.checked_add(2)?.max(3);
+        let mut total = 2usize
+            .checked_add(self.index_rounds.len().checked_mul(2)?)?
+            .checked_add(self.t_vals.len())?;
+        for b in &self.target_batches {
+            total = total.checked_add(claim_batch_field_count(b)?)?;
+        }
+        for h in &self.hosts {
+            if h.chunk.len() != d
+                || h.mirror.len() != d
+                || h.coords.len() != nc
+                || !h.row_rounds.iter().all(|r| r.len() == row_deg)
+            {
+                return None;
+            }
+            let row_r = h.row_rounds.len().checked_mul(row_deg)?;
+            let hb = claim_batch_field_count(&h.host_batch)?;
+            let pb = claim_batch_field_count(&h.ptr_batch)?;
+            total = total
+                .checked_add(3)?
+                .checked_add(row_r)?
+                .checked_add(nc)?
+                .checked_add(d.checked_mul(2)?)?
+                .checked_add(hb)?
+                .checked_add(pb)?;
+        }
+        Some(total)
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        let Some(d) = self.hosts.first().map(|h| h.chunk.len()) else {
+            return false;
+        };
+        let expected_products = d
+            .checked_mul(2)
+            .and_then(|x| x.checked_mul(self.hosts.len()))
+            .and_then(|x| x.checked_add(1));
+        expected_products == Some(shape.products) && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
+impl payload_seal::Sealed for crate::binext_mul::BinExtMulProof {}
+impl ApprovedHidingPayload for crate::binext_mul::BinExtMulProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        if !self.outer.iter().all(|r| r.len() == 3) {
+            return None;
+        }
+        let outer = self.outer.len().checked_mul(3)?;
+        let inner = self.inner.len().checked_mul(2)?;
+        outer.checked_add(3)?.checked_add(inner)?.checked_add(1)
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        shape.products == 1 && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
+impl payload_seal::Sealed for crate::binext_mul::SimdBinExtMulProof {}
+impl ApprovedHidingPayload for crate::binext_mul::SimdBinExtMulProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        if !self.outer.iter().all(|r| r.len() == 3) {
+            return None;
+        }
+        let outer = self.outer.len().checked_mul(3)?;
+        let inner = self.inner.len().checked_mul(2)?;
+        outer.checked_add(3)?.checked_add(inner)?.checked_add(1)
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        shape.products == 1 && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
+impl payload_seal::Sealed for crate::wiring::WiringProof {}
+impl ApprovedHidingPayload for crate::wiring::WiringProof {
+    fn payload_field_count(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for p in &self.parts {
+            total = total.checked_add(2)?.checked_add(p.rounds.len().checked_mul(2)?)?;
+        }
+        Some(total)
+    }
+
+    fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
+        shape.products == 0 && self.payload_field_count() == Some(shape.sends)
+    }
+}
+
 /// A coprocessor with one implementation for both modes.
 pub trait Coprocessor {
-    type Proof;
+    type Proof: ApprovedHidingPayload;
     type Error;
     /// The slots a hiding run uses.
     fn hidden_shape(&self, layout: &Layout) -> HiddenShape;
@@ -371,18 +696,52 @@ pub trait Coprocessor {
 
 /// What a hiding run adds to a coprocessor's proof: per product of hidden values, the padded
 /// product `w'`, the padded cross term `t'` and the opened `z`.
+///
+/// Internals are `pub(crate)` so external crates cannot forge a `HiddenProof` from a transparent
+/// proof without going through [`crate::zk::ZkSlabProver::run_hidden`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HiddenProof<P> {
-    pub inner: P,
-    pub products: Vec<BinExt>,
-    pub cross: Vec<BinExt>,
-    pub opened: Vec<BinExt>,
+    pub(crate) inner: P,
+    pub(crate) products: Vec<BinExt>,
+    pub(crate) cross: Vec<BinExt>,
+    pub(crate) opened: Vec<BinExt>,
 }
 
 impl<P> HiddenProof<P> {
+    /// Read-only access to the padded inner coprocessor proof payload.
+    #[inline]
+    pub fn inner(&self) -> &P {
+        &self.inner
+    }
+
+    /// Read-only access to the padded product wires `w'`.
+    #[inline]
+    pub fn products(&self) -> &[BinExt] {
+        &self.products
+    }
+
+    /// Read-only access to the padded product cross terms `t'`.
+    #[inline]
+    pub fn cross(&self) -> &[BinExt] {
+        &self.cross
+    }
+
+    /// Read-only access to the opened product check values `z`.
+    #[inline]
+    pub fn opened(&self) -> &[BinExt] {
+        &self.opened
+    }
+
     /// Bytes of what the hiding run adds to the coprocessor's proof: three field elements per product.
     pub fn added_bytes(&self) -> usize {
         dsig_binfield::BIN_EXT_BYTES * (self.products.len() + self.cross.len() + self.opened.len())
+    }
+
+    /// Test-only tamper hook for cross-crate verifier refusal tests (never compiled in production).
+    #[cfg(any(test, feature = "test-tamper"))]
+    #[doc(hidden)]
+    pub fn tamper_for_test(&mut self, f: impl FnOnce(&mut P, &mut [BinExt], &mut [BinExt], &mut [BinExt])) {
+        f(&mut self.inner, &mut self.products, &mut self.cross, &mut self.opened);
     }
 }
 
@@ -1032,5 +1391,54 @@ mod tests {
         pads2[4] = view.1.1[0] + alpha2 * y2;
         assert_eq!(run(x2, y2, &pads2), view);
         assert!(view.2.iter().all(|q| q.terms.iter().fold(BinExt::ZERO, |a, &(s, k)| a + k * pads2[s]) == q.value));
+    }
+
+    #[test]
+    fn approved_hiding_payload_seal_and_shape_checks() {
+        // Compile-time assertions that every audited payload's HiddenProof satisfies HidingProof.
+        crate::zk::assert_hiding::<HiddenProof<crate::word_ops::WordAndProof>>();
+        crate::zk::assert_hiding::<HiddenProof<crate::word_ops::SimdWordAndProof>>();
+        crate::zk::assert_hiding::<HiddenProof<crate::word_ops::RaggedSimdWordAndProof>>();
+        crate::zk::assert_hiding::<HiddenProof<crate::adjacent_link::AdjacentLinkProof>>();
+        crate::zk::assert_hiding::<HiddenProof<crate::pointer_link::PointerLinkProof>>();
+        crate::zk::assert_hiding::<HiddenProof<crate::binext_mul::BinExtMulProof>>();
+        crate::zk::assert_hiding::<HiddenProof<crate::binext_mul::SimdBinExtMulProof>>();
+        crate::zk::assert_hiding::<HiddenProof<crate::wiring::WiringProof>>();
+
+        // Valid WordAndProof matches its declared HiddenShape; malformed outer round width or
+        // mismatched product/send counts are rejected.
+        let valid = crate::word_ops::WordAndProof {
+            outer: vec![vec![BinExt::ZERO; 3]; 2],
+            finals: [BinExt::ZERO; 3],
+            inner: vec![[BinExt::ZERO; 2]; 3],
+            seg_val: BinExt::ZERO,
+        };
+        let shape = HiddenShape { sends: 2 * 3 + 3 + 3 * 2 + 1, products: 1 };
+        assert!(valid.matches_hidden_shape(shape));
+        assert!(!valid.matches_hidden_shape(HiddenShape { sends: shape.sends + 1, products: 1 }));
+        assert!(!valid.matches_hidden_shape(HiddenShape { sends: shape.sends, products: 2 }));
+
+        // Smuggled uneven round split (same total element count 6, wrong per-round width 4+2) fails.
+        let mut uneven = valid.clone();
+        uneven.outer = vec![vec![BinExt::ZERO; 4], vec![BinExt::ZERO; 2]];
+        assert_eq!(uneven.payload_field_count(), None);
+        assert!(!uneven.matches_hidden_shape(shape));
+
+        // Out-of-phase `Tx::bind_public_header` (after a send, or called twice) invalidates `used_exactly`.
+        let pads = [BinExt::ONE; 2];
+        let mut t = BinTranscript::new(b"phase");
+        let mut tx = Tx::padded(&mut t, &pads);
+        tx.bind_public_header(|h| h.absorb_word(b"hdr", 1));
+        let _ = tx.send(b"m", &[BinExt::ZERO]);
+        assert!(tx.used_exactly(1));
+        tx.bind_public_header(|h| h.absorb_word(b"late", 2));
+        assert!(!tx.used_exactly(1), "late bind_public_header must invalidate the hiding channel");
+
+        let mut t2 = BinTranscript::new(b"phase2");
+        let mut tx2 = Tx::padded(&mut t2, &pads);
+        tx2.bind_public_header(|h| h.absorb_word(b"hdr", 1));
+        tx2.bind_public_header(|h| h.absorb_word(b"hdr2", 2));
+        let _ = tx2.send(b"m", &[BinExt::ZERO]);
+        assert!(!tx2.used_exactly(1), "double bind_public_header must invalidate the hiding channel");
     }
 }

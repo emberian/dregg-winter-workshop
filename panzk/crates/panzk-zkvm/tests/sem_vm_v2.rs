@@ -538,7 +538,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     bad_m_stmt.settled_root[0] ^= 1;
     assert!(merkle_prog.verify_akita(&bad_m_stmt, &akita_dec).is_err());
 
-    // --- Part C: Hiding Zero-Knowledge Mode (the word rows run hiding + `PointerLinkZkCo`) ---
+    // --- Part C: Hiding Zero-Knowledge Mode (word rows + `PointerLinkCo` via `run_hidden`) ---
     // 1. Recursive ADT tree evaluator in Hiding ZK mode via unified `prove` / `verify` API!
     let zk_mode = SemOpeningMode::Zk(BinZkProfile::Everyday80);
     let zk_tree = tree_prog.prove(&tree_exec, zk_mode, [0x55; 32]).unwrap();
@@ -556,7 +556,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     assert!(tree_prog.verify(&bad_t_stmt, zk_mode, &zk_tree).is_err());
 
     // 2. Lazy Merkle DAG `while` loop in Hiding ZK mode (depth 2, the TurboShake12 sponge as
-    //    word rows + call, arena and hash `PointerLinkZkCo`)!
+    //    word rows + call, arena and hash `PointerLinkCo` under `run_hidden`)!
     let mut zk_m_arena = Vec::new();
     let zk_steps = vec![(false, [11, 22, 33, 44]), (true, [55, 66, 77, 88])];
     let (zk_leaf_ptr, zk_path_head, _) =
@@ -595,7 +595,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         "a mutated exec link proof must be rejected by verifier"
     );
 
-    // Dynamic dispatch with `IntMulZkCo` + `PointerLinkZkCo` + hiding word rows in ZK mode!
+    // Dynamic dispatch with `IntMulZkCo` + hiding `PointerLinkCo` + hiding word rows in ZK mode!
     let disp_prog = build_dynamic_dispatch_book();
     let mut d_arena = Vec::new();
     alloc_arena_cons(&mut d_arena, 0, 0);
@@ -836,19 +836,24 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     // Both traces produce IDENTICALLY shaped proofs across every coprocessor & opening batch!
     // (Only the random-query deduplicated Merkle multiproof sibling count in `opening.trace` varies with Fiat-Shamir coins.)
     assert_eq!(proof_a.trace_shape, proof_b.trace_shape);
-    assert_eq!(proof_a.regions.inner.num_regions(), 4);
-    assert_eq!(proof_b.regions.inner.num_regions(), 4);
-    assert_eq!(proof_a.entry.inner.byte_len(), proof_b.entry.inner.byte_len());
-    assert_eq!(proof_a.regions.inner.byte_len(), proof_b.regions.inner.byte_len());
-    assert_eq!(proof_a.regions.inner.inners.iter().map(Vec::len).collect::<Vec<_>>(), proof_b.regions.inner.inners.iter().map(Vec::len).collect::<Vec<_>>());
-    assert_eq!((proof_a.regions.products.len(), proof_b.regions.products.len()), (4, 4));
-    assert_eq!(proof_a.exec_link.byte_len(), proof_b.exec_link.byte_len());
+    assert_eq!(proof_a.regions.inner().num_regions(), 4);
+    assert_eq!(proof_b.regions.inner().num_regions(), 4);
+    assert_eq!(proof_a.entry.inner().byte_len(), proof_b.entry.inner().byte_len());
+    assert_eq!(proof_a.regions.inner().byte_len(), proof_b.regions.inner().byte_len());
+    assert_eq!(proof_a.regions.inner().inners.iter().map(Vec::len).collect::<Vec<_>>(), proof_b.regions.inner().inners.iter().map(Vec::len).collect::<Vec<_>>());
+    assert_eq!((proof_a.regions.products().len(), proof_b.regions.products().len()), (4, 4));
+    assert_eq!(proof_a.exec_link.inner().byte_len(), proof_b.exec_link.inner().byte_len());
+    assert_eq!(proof_a.exec_link.added_bytes(), proof_b.exec_link.added_bytes());
+    assert_eq!(proof_a.exec_link.products().len(), proof_b.exec_link.products().len());
     assert_eq!(proof_a.wiring.byte_len(), proof_b.wiring.byte_len());
     assert_eq!(proof_a.opening.batch.byte_len(), proof_b.opening.batch.byte_len());
-    let (ca, cb) = (&proof_a.exec_link, &proof_b.exec_link);
-    assert_eq!(ca.link.rounds.len(), cb.link.rounds.len());
-    assert_eq!(ca.finals.len(), cb.finals.len());
-    assert_eq!(ca.linear.rounds.len(), cb.linear.rounds.len());
+    let (ca, cb) = (proof_a.exec_link.inner(), proof_b.exec_link.inner());
+    assert_eq!(ca.index_rounds.len(), cb.index_rounds.len());
+    assert_eq!(ca.t_vals.len(), cb.t_vals.len());
+    assert_eq!(
+        ca.hosts.iter().map(|h| h.row_rounds.len()).collect::<Vec<_>>(),
+        cb.hosts.iter().map(|h| h.row_rounds.len()).collect::<Vec<_>>()
+    );
 
     let pub_stmt_a = envelope.quantize_statement(&prog, &exec_a.statement);
     let pub_stmt_b = envelope.quantize_statement(&prog, &exec_b.statement);
@@ -938,11 +943,12 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
 
     // Identical proof shapes & coprocessor silhouettes across both secret trip counts!
     assert_eq!(proof_short.trace_shape, proof_long.trace_shape);
-    assert_eq!(proof_short.entry.inner.byte_len(), proof_long.entry.inner.byte_len());
-    assert_eq!(proof_short.regions.inner.num_regions(), proof_long.regions.inner.num_regions());
-    assert_eq!(proof_short.regions.inner.byte_len(), proof_long.regions.inner.byte_len());
-    assert_eq!(proof_short.regions.products.len(), proof_long.regions.products.len());
-    assert_eq!(proof_short.exec_link.byte_len(), proof_long.exec_link.byte_len());
+    assert_eq!(proof_short.entry.inner().byte_len(), proof_long.entry.inner().byte_len());
+    assert_eq!(proof_short.regions.inner().num_regions(), proof_long.regions.inner().num_regions());
+    assert_eq!(proof_short.regions.inner().byte_len(), proof_long.regions.inner().byte_len());
+    assert_eq!(proof_short.regions.products().len(), proof_long.regions.products().len());
+    assert_eq!(proof_short.exec_link.inner().byte_len(), proof_long.exec_link.inner().byte_len());
+    assert_eq!(proof_short.exec_link.added_bytes(), proof_long.exec_link.added_bytes());
     assert_eq!(proof_short.wiring.byte_len(), proof_long.wiring.byte_len());
     assert_eq!(proof_short.opening.batch.byte_len(), proof_long.opening.batch.byte_len());
 
@@ -992,15 +998,13 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let mut lie = exec.clone();
     let (cell, _) = lie.arena_queries[0];
     lie.arena_words[2 * cell as usize] ^= 1 << 17;
-    let p = merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x62; 32]).unwrap();
-    let err = rejected_by(merkle_prog.verify_zk(&lie.statement, BinZkProfile::Everyday80, &p).unwrap_err());
-    assert!(err.contains("arena_link"), "{err}");
+    let err = rejected_by(merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x62; 32]).unwrap_err());
+    assert!(err.contains("arena_link") && err.contains("Masks"), "{err}");
     // A sponge instance hashing another message: the port's `(in, out)` record is not in the table.
     let mut lie = exec.clone();
     lie.hash_ops[0].0[3] ^= 1;
-    let p = merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x63; 32]).unwrap();
-    let err = rejected_by(merkle_prog.verify_zk(&lie.statement, BinZkProfile::Everyday80, &p).unwrap_err());
-    assert!(err.contains("hash_link"), "{err}");
+    let err = rejected_by(merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x63; 32]).unwrap_err());
+    assert!(err.contains("hash_link") && err.contains("Masks"), "{err}");
     // A dropped activation: the second activation's lane run disabled (`en = 0`, its effects at
     // their disabled values). Every lane still satisfies its region; the call that reads it finds
     // no record.
@@ -1008,9 +1012,19 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let mut lie = exec.clone();
     let l1 = &exec.region_lane_inputs[0][1];
     lie.region_lane_inputs[0][1] = merkle_prog.regions()[0].disabled_lane_inputs(l1[1], l1[2], l1[3]).unwrap();
-    let p = merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x66; 32]).unwrap();
-    let err = rejected_by(merkle_prog.verify_zk(&lie.statement, BinZkProfile::Everyday80, &p).unwrap_err());
-    assert!(err.contains("exec_link"), "{err}");
+    let err = rejected_by(merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x66; 32]).unwrap_err());
+    assert!(err.contains("exec_link") && err.contains("Masks"), "{err}");
+
+    // Verifier-side refusal: mutating any hiding pointer link proof is rejected.
+    let mut bad_a = proof.clone();
+    bad_a.arena_link.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.rv += dsig_binfield::BinExt::ONE);
+    assert!(merkle_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &bad_a).is_err());
+    let mut bad_h = proof.clone();
+    bad_h.hash_link.as_mut().unwrap().tamper_for_test(|inner, _, _, _| inner.t_vals[0] += dsig_binfield::BinExt::ONE);
+    assert!(merkle_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &bad_h).is_err());
+    let mut bad_e = proof;
+    bad_e.exec_link.tamper_for_test(|_, _, _, opened| opened[0] += dsig_binfield::BinExt::ONE);
+    assert!(merkle_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &bad_e).is_err());
 
     // Oblivious: two trees of different depth inside one envelope with an arena.
     let tree_prog = build_recursive_tree_program();
@@ -1028,10 +1042,14 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let pa = tree_prog.prove_zk_oblivious(&small, &envelope, BinZkProfile::Everyday80, [0x64; 32]).unwrap();
     let pb = tree_prog.prove_zk_oblivious(&big, &envelope, BinZkProfile::Everyday80, [0x65; 32]).unwrap();
     let (la, lb) = (pa.arena_link.as_ref().unwrap(), pb.arena_link.as_ref().unwrap());
-    assert_eq!(la.byte_len(), lb.byte_len());
-    assert_eq!(la.finals.len(), lb.finals.len());
-    assert_eq!(la.link.rounds.iter().map(Vec::len).collect::<Vec<_>>(), lb.link.rounds.iter().map(Vec::len).collect::<Vec<_>>());
-    assert_eq!(la.linear.rounds.len(), lb.linear.rounds.len());
+    assert_eq!(la.inner().byte_len(), lb.inner().byte_len());
+    assert_eq!(la.added_bytes(), lb.added_bytes());
+    assert_eq!(la.inner().t_vals.len(), lb.inner().t_vals.len());
+    assert_eq!(la.inner().index_rounds.len(), lb.inner().index_rounds.len());
+    assert_eq!(
+        la.inner().hosts.iter().map(|h| h.row_rounds.len()).collect::<Vec<_>>(),
+        lb.inner().hosts.iter().map(|h| h.row_rounds.len()).collect::<Vec<_>>()
+    );
     for (x, stmt) in [(&pa, &small.statement), (&pb, &big.statement)] {
         tree_prog.verify_zk_oblivious(&envelope.quantize_statement(&tree_prog, stmt), &envelope, BinZkProfile::Everyday80, x).unwrap();
     }

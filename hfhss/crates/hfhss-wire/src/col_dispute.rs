@@ -543,6 +543,10 @@ pub mod dispute58 {
     /// Sub-chunk width `S = 16` (`(16 * 58) / 8 = 116` exact bytes, `0` wasted pad bits).
     pub const SUB_CHUNK: usize = 16;
     pub const PACKED58_SUB16_BYTES: usize = 116;
+    /// Canonical subring feature width `d_feat = 32 = 2 * SUB_CHUNK` (`dispute58_chunk16_shift_exact`).
+    pub const SUBRING_D_FEAT: usize = 32;
+    /// Exact 16-residue chunks per subring time slot (`SUBRING_D_FEAT / SUB_CHUNK = 2`).
+    pub const SUBRING_CHUNKS_PER_STEP: usize = SUBRING_D_FEAT / SUB_CHUNK;
 
     /// Fine steps per coarse chunk (`32` steps of `S = 16` = `512` scalars).
     pub const FINE_STEPS: usize = 32;
@@ -1314,6 +1318,69 @@ pub mod dispute58 {
         acc
     }
 
+    /// Signed Case A 16-element dot product: `+eval_case_a_sub16(h, k)` when `!negated`,
+    /// or `-eval_case_a_sub16(h, k) mod Q_STREAM` on negacyclic `U^{-t}` wraparound (`negated`).
+    #[inline]
+    pub fn eval_case_a_sub16_signed(
+        h_sub: &[u64; SUB_CHUNK],
+        k_sub: &[u64; SUB_CHUNK],
+        negated: bool,
+    ) -> u64 {
+        let dot = eval_case_a_sub16(h_sub, k_sub);
+        if negated {
+            negq58(dot)
+        } else {
+            dot
+        }
+    }
+
+    /// Subring time-slot shift geometry for single-root (`H'_0`) Case A adjudication
+    /// (`Hfhss.StreamReinsPire.dispute58_chunk16_shift_exact`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CaseASubringShift {
+        /// Ring degree `n` per KSK polynomial (must be a non-zero multiple of `d_feat`).
+        pub ring_n: usize,
+        /// Subring feature width `d_feat` (must be a non-zero multiple of `SUB_CHUNK = 16`, e.g. `32`).
+        pub d_feat: usize,
+        /// Signed slice offset `slice_offset` so absolute time slot is `t_abs = slice_offset + row_t < n / d_feat`.
+        pub slice_offset: usize,
+    }
+
+    /// Exact 16-residue chunk-shift remap from `Hfhss.StreamReinsPire.dispute58_chunk16_shift_exact`.
+    ///
+    /// For step `s = p_idx * chunks_per_poly + q_blk` (`0 <= q_blk < chunks_per_poly = ring_n / 16`,
+    /// `chunks_per_step = d_feat / 16 = 2` at `d_feat = 32`) at absolute packed time/MTP slot
+    /// `t_abs < chunks_per_poly / chunks_per_step`:
+    /// - `s_ksk = p_idx * chunks_per_poly + ((q_blk + t_abs * chunks_per_step) mod chunks_per_poly)`,
+    /// - `negated = (q_blk + t_abs * chunks_per_step >= chunks_per_poly)` (`false => +1`, `true => -1`).
+    ///
+    /// Maps every 16-residue chunk of `U^{-t_abs} ksk` to ONE contiguous 16-residue chunk of the
+    /// committed `ksk_root` with ZERO extra Merkle path bytes!
+    #[inline]
+    pub const fn remap_case_a_subring_chunk16(
+        s: usize,
+        chunks_per_poly: usize,
+        chunks_per_step: usize,
+        t_abs: usize,
+    ) -> Option<(usize, bool)> {
+        if chunks_per_poly == 0 || chunks_per_step == 0 || chunks_per_poly % chunks_per_step != 0 {
+            return None;
+        }
+        let t_slots = chunks_per_poly / chunks_per_step;
+        if t_abs >= t_slots {
+            return None;
+        }
+        let p_idx = s / chunks_per_poly;
+        let q_blk = s % chunks_per_poly;
+        let shift_chunks = t_abs * chunks_per_step;
+        let raw = q_blk + shift_chunks;
+        if raw < chunks_per_poly {
+            Some((p_idx * chunks_per_poly + raw, false))
+        } else {
+            Some((p_idx * chunks_per_poly + (raw - chunks_per_poly), true))
+        }
+    }
+
     /// Canonical binary Merkle depth for `leaf_count > 0` zero-padded to `next_power_of_two()`.
     #[inline]
     pub const fn tree_depth(leaf_count: usize) -> usize {
@@ -2071,6 +2138,23 @@ pub mod dispute58 {
         args: &[u8],
         now_slot: u64,
     ) -> Result<(), Dispute58Error> {
+        apply_resolve_case_a_step_shifted(h, dst, args, None, now_slot)
+    }
+
+    /// Shift-aware Round 6a (`OP_RESOLVE_CASE_A_STEP`) supporting single-root (`H'_0`) subring
+    /// time-slot adjudication (`dispute58_chunk16_shift_exact`) with ZERO extra Merkle path bytes.
+    ///
+    /// When `shift == Some(sh)`, `h_packed` is verified at step `s` under the single row-0
+    /// `h_mat_root` (`H'_0`), while `k_packed` is verified at remapped chunk index `s_ksk` under
+    /// `ksk_row_root` with chunk-wide sign `±1` from [`remap_case_a_subring_chunk16`].
+    /// When `shift == None`, behaves identically to unshifted `Dispute58` Case A (`s_ksk = s`, `+1`).
+    pub fn apply_resolve_case_a_step_shifted(
+        h: Hashv,
+        dst: &mut [u8],
+        args: &[u8],
+        shift: Option<CaseASubringShift>,
+        now_slot: u64,
+    ) -> Result<(), Dispute58Error> {
         if check_state_magic(dst)? != Dispute58Status::FinePosted
             || CaseKind::from_u8(dst[off::CASE_KIND]) != Some(CaseKind::CaseAPacking)
         {
@@ -2094,7 +2178,34 @@ pub mod dispute58 {
         let b_s = r_u64(dst, off::FINE_SUMS + (s_local + 1) * 8);
 
         let total_steps = r_u32(dst, off::TOTAL_STEPS) as usize;
+        if s >= total_steps {
+            return Err(Dispute58Error::InvalidDimensions);
+        }
         let row_t = r_u32(dst, off::ROW_T);
+        let (s_ksk, negated) = match shift {
+            None => (s, false),
+            Some(sh) => {
+                if sh.ring_n == 0
+                    || sh.d_feat == 0
+                    || sh.d_feat % SUB_CHUNK != 0
+                    || sh.ring_n % sh.d_feat != 0
+                {
+                    return Err(Dispute58Error::InvalidDimensions);
+                }
+                let chunks_per_poly = sh.ring_n / SUB_CHUNK;
+                let chunks_per_step = sh.d_feat / SUB_CHUNK;
+                if total_steps % chunks_per_poly != 0 {
+                    return Err(Dispute58Error::InvalidDimensions);
+                }
+                let t_abs = sh
+                    .slice_offset
+                    .checked_add(row_t as usize)
+                    .ok_or(Dispute58Error::InvalidDimensions)?;
+                remap_case_a_subring_chunk16(s, chunks_per_poly, chunks_per_step, t_abs)
+                    .ok_or(Dispute58Error::InvalidDimensions)?
+            }
+        };
+
         let d_hk = tree_depth(total_steps);
         if args.len() != fixed_end + 2 * d_hk * 32 {
             return Err(Dispute58Error::MalformedData);
@@ -2107,26 +2218,27 @@ pub mod dispute58 {
         let h_path = &args[fixed_end..fixed_end + d_hk * 32];
         let k_path = &args[fixed_end + d_hk * 32..];
 
-        // 1. Verify 116B H_col chunk against pinned H_col_root[j*].
+        // 1. Verify 116B H_col chunk against pinned row-0 H_col_root[j*].
         let col_root = r_32(dst, off::COL_ROOT);
         let h_leaf = hash_hcol_leaf(h, s as u32, h_packed);
         if !merkle_verify_with(h, DOM_HCOL_NODE, &col_root, s, d_hk, h_leaf, h_path) {
             return Err(Dispute58Error::InvalidHChunkProof);
         }
 
-        // 2. Verify 116B ksk_b chunk against pinned per-row ksk_row_root[t*]. A shared one-row
-        // `ksk_root` (the pinned row root is its only leaf, row `0`) labels its chunks row `0`.
+        // 2. Verify 116B ksk_b chunk at remapped index `s_ksk` against pinned `ksk_row_root`. A
+        // shared one-row `ksk_root` (the pinned row root is its only leaf, row `0`) labels its
+        // chunks row `0`.
         let ksk_row_root = r_32(dst, off::KSK_ROW_ROOT);
         let ksk_row = if hash_krow_leaf(h, 0, &ksk_row_root) == r_32(dst, off::KSK_ROOT) { 0 } else { row_t };
-        let k_leaf = hash_ksk_leaf(h, ksk_row, s as u32, k_packed);
-        if !merkle_verify_with(h, DOM_K_NODE, &ksk_row_root, s, d_hk, k_leaf, k_path) {
+        let k_leaf = hash_ksk_leaf(h, ksk_row, s_ksk as u32, k_packed);
+        if !merkle_verify_with(h, DOM_K_NODE, &ksk_row_root, s_ksk, d_hk, k_leaf, k_path) {
             return Err(Dispute58Error::InvalidKskChunkProof);
         }
 
-        // 3. Unpack canonical 58-bit residues and evaluate Case A packing dot product mod Q_STREAM.
+        // 3. Unpack canonical 58-bit residues and evaluate signed Case A dot product mod Q_STREAM.
         let h_vals = unpack58_sub16(h_packed).ok_or(Dispute58Error::NonCanonicalResidue)?;
         let k_vals = unpack58_sub16(k_packed).ok_or(Dispute58Error::NonCanonicalResidue)?;
-        let expected_dot = eval_case_a_sub16(&h_vals, &k_vals);
+        let expected_dot = eval_case_a_sub16_signed(&h_vals, &k_vals, negated);
 
         if subq58(b_s, a_s) != expected_dot {
             dst[off::STATUS] = Dispute58Status::SlashWorker as u8;
@@ -2459,6 +2571,41 @@ pub mod dispute58 {
                 col_trees,
                 col_chunks,
             ))
+        }
+
+        /// Compute all per-step 16-residue Case A dot products `±<H'_0[s], ksk[s_ksk]> mod Q_STREAM`
+        /// for single-root (`H'_0`) subring slot `t_abs < ring_n / d_feat`.
+        pub fn case_a_shifted_step_dots(
+            h0_col: &[u64],
+            ksk: &[u64],
+            ring_n: usize,
+            d_feat: usize,
+            t_abs: usize,
+        ) -> Option<Vec<u64>> {
+            if h0_col.is_empty()
+                || h0_col.len() != ksk.len()
+                || ring_n == 0
+                || d_feat == 0
+                || d_feat % SUB_CHUNK != 0
+                || ring_n % d_feat != 0
+                || h0_col.len() % ring_n != 0
+            {
+                return None;
+            }
+            let total_steps = h0_col.len() / SUB_CHUNK;
+            let chunks_per_poly = ring_n / SUB_CHUNK;
+            let chunks_per_step = d_feat / SUB_CHUNK;
+            let mut dots = Vec::with_capacity(total_steps);
+            for s in 0..total_steps {
+                let (s_ksk, negated) =
+                    remap_case_a_subring_chunk16(s, chunks_per_poly, chunks_per_step, t_abs)?;
+                let h_sub: [u64; SUB_CHUNK] =
+                    h0_col[s * SUB_CHUNK..(s + 1) * SUB_CHUNK].try_into().ok()?;
+                let k_sub: [u64; SUB_CHUNK] =
+                    ksk[s_ksk * SUB_CHUNK..(s_ksk + 1) * SUB_CHUNK].try_into().ok()?;
+                dots.push(eval_case_a_sub16_signed(&h_sub, &k_sub, negated));
+            }
+            Some(dots)
         }
 
         /// Compute full cumulative prefix sums `P[0..=L]` (`P[0] = 0`) and coarse sums `C[1..=M]` (`FINE_STEPS = 32`).
@@ -3937,6 +4084,266 @@ pub mod dispute58 {
             bad_scalar_sig[63] = 0xFF;
             let bad_scalar_ix = encode_open_ed25519_compact_ix(&bad_scalar_sig, &msg, 1);
             assert!(!ed25519_ix_verifies_open_statement_with(&bad_scalar_ix, &worker, &msg, 1, check_pt));
+        }
+
+        #[test]
+        fn case_a_subring_chunk16_shift_matches_u_inv_poly_mul() {
+            // Production Everyday80 geometry: n = 2048, d_feat = 32, T = 64, 2 polys (256 chunks).
+            let (ring_n, d_feat, num_polys) = (2048usize, SUBRING_D_FEAT, 2usize);
+            let t_slots = ring_n / d_feat; // 64
+            let chunks_per_poly = ring_n / SUB_CHUNK; // 128
+            let chunks_per_step = d_feat / SUB_CHUNK; // 2
+            assert_eq!(chunks_per_step, SUBRING_CHUNKS_PER_STEP);
+
+            let mut seed = 0xD58_16_32u64;
+            let mut rnd = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed % Q_STREAM
+            };
+            let h0_col: Vec<u64> = (0..num_polys * ring_n).map(|_| rnd()).collect();
+            let ksk: Vec<u64> = (0..num_polys * ring_n).map(|_| rnd()).collect();
+
+            // Check exact chunk-by-chunk agreement with U^{-t} * ksk across all T = 64 slots!
+            for t in 0..t_slots {
+                let dots = case_a_shifted_step_dots(&h0_col, &ksk, ring_n, d_feat, t).unwrap();
+                assert_eq!(dots.len(), num_polys * chunks_per_poly);
+                let mut sum_chunked = 0u64;
+                for &d in &dots {
+                    sum_chunked = addq58(sum_chunked, d);
+                }
+                let mut sum_direct = 0u64;
+                let shift = t * d_feat;
+                let split = ring_n - shift;
+                for p in 0..num_polys {
+                    let h_p = &h0_col[p * ring_n..(p + 1) * ring_n];
+                    let k_p = &ksk[p * ring_n..(p + 1) * ring_n];
+                    for c in 0..ring_n {
+                        let shifted_k = if shift == 0 {
+                            k_p[c]
+                        } else if c < split {
+                            k_p[c + shift]
+                        } else {
+                            negq58(k_p[c - split])
+                        };
+                        sum_direct = addq58(sum_direct, mulq58(h_p[c], shifted_k));
+                    }
+                }
+                assert_eq!(sum_chunked, sum_direct, "chunk-shift dot sum mismatch at t={t}");
+            }
+            assert_eq!(remap_case_a_subring_chunk16(0, chunks_per_poly, chunks_per_step, t_slots), None);
+        }
+
+        #[test]
+        fn case_a_single_root_chunk_shift_t0_t7_nowrap_wraparound_and_tamper() {
+            // Single `h_mat_root` (`H'_0`) + single shared `ksk_root` with `0` extra Merkle path bytes!
+            // Production n = 2048, d_feat = 32 (T = 64), 2 polynomials => case_a_len = 4096 (256 steps).
+            let (m_rows, dim_k, dim_n) = (4usize, 128usize, 128usize);
+            let (ring_n, d_feat, num_polys) = (2048usize, SUBRING_D_FEAT, 2usize);
+            let case_a_len = num_polys * ring_n; // 4096 scalars = 256 steps (<= 2048)
+            let steps = case_a_len / SUB_CHUNK; // 256
+            let chunks_per_poly = ring_n / SUB_CHUNK; // 128
+            let chunks_per_step = d_feat / SUB_CHUNK; // 2
+
+            let mut seed = 0xC58_501Au64;
+            let mut rnd = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                seed % Q_STREAM
+            };
+            let h0_cols: Vec<Vec<u64>> = (0..dim_n)
+                .map(|_| (0..case_a_len).map(|_| rnd()).collect())
+                .collect();
+            let shared_ksk: Vec<u64> = (0..case_a_len).map(|_| rnd()).collect();
+
+            // Commit ONE `h_mat_root` (H'_0) and ONE one-row `ksk_root`!
+            let (h_mat_tree, h_col_trees, h_col_chunks) = build_h_mat_tree(&h0_cols).unwrap();
+            let (ksk_top, ksk_row_trees, ksk_row_chunks) =
+                build_ksk58_tree(core::slice::from_ref(&shared_ksk)).unwrap();
+            let w_cols = make_test_w_blocks(dim_k, dim_n, ScaleMode::ColMaxNorm7Int, 0x51F7);
+            let (w_mat_tree, _) = build_w_mat_tree(&w_cols).unwrap();
+            let (q_tree, _) = build_q58_tree(&vec![1i64; m_rows * dim_k], m_rows, dim_k).unwrap();
+
+            let target_col = 42usize;
+            let d_hk = tree_depth(steps); // 8
+            let expected_resolve_args_len = 1 + 2 * PACKED58_SUB16_BYTES + 2 * d_hk * 32;
+
+            // Test 3 exact regimes from the specification:
+            // (a) t_abs = 0 (slice_offset = 0, row_t = 0): step s = 5 -> s_ksk = 5, sign = +1
+            // (b) t_abs = 7, NO wrap (slice_offset = 4, row_t = 3): step s = 10 -> s_ksk = 24, sign = +1
+            // (c) t_abs = 7, WRAPAROUND (slice_offset = 4, row_t = 3): step s = 128 + 120 = 248 -> s_ksk = 128 + 6 = 134, sign = -1
+            let scenarios: &[(usize, usize, usize, usize, bool, u8)] = &[
+                (0, 0, 5, 5, false, 0xE0),
+                (4, 3, 10, 24, false, 0xE1),
+                (4, 3, 128 + 120, 128 + 6, true, 0xE2),
+            ];
+
+            for &(slice_offset, row_t, target_step, want_s_ksk, want_negated, digest_tag) in scenarios {
+                let t_abs = slice_offset + row_t;
+                assert_eq!(
+                    remap_case_a_subring_chunk16(target_step, chunks_per_poly, chunks_per_step, t_abs),
+                    Some((want_s_ksk, want_negated))
+                );
+                let shift = CaseASubringShift { ring_n, d_feat, slice_offset };
+
+                // Build honest b* across all `m_rows` in this slice from the SINGLE H'_0!
+                let y: Vec<u64> = (0..m_rows * dim_n).map(|_| rnd()).collect();
+                let mut b_star = vec![0u64; m_rows * dim_n];
+                for r in 0..m_rows {
+                    let r_abs = slice_offset + r;
+                    for j in 0..dim_n {
+                        let dots_rj = case_a_shifted_step_dots(&h0_cols[j], &shared_ksk, ring_n, d_feat, r_abs).unwrap();
+                        let pack = dots_rj.into_iter().fold(0u64, addq58);
+                        b_star[r * dim_n + j] = addq58(y[r * dim_n + j], pack);
+                    }
+                }
+                let honest_dots =
+                    case_a_shifted_step_dots(&h0_cols[target_col], &shared_ksk, ring_n, d_feat, t_abs).unwrap();
+                let (honest_prefix, honest_coarse) = build_prefix_coarse_q58(&honest_dots);
+                let cell = row_t * dim_n + target_col;
+
+                let open_and_select = |b_vals: &[u64], dtag: u8, now: u64| {
+                    let y_tree = build_y58_tree(&y).unwrap();
+                    let b_tree = build_b58_tree(b_vals).unwrap();
+                    let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+                    let params = OpenDisputeParams {
+                        bump: 250,
+                        scale_mode: ScaleMode::ColMaxNorm7Int,
+                        scale_shift_s: 0,
+                        receipt_digest: [dtag; 32],
+                        worker: [0x11; 32],
+                        challenger: [0x22; 32],
+                        source_record: [0u8; 32],
+                        w_matrix_root: w_mat_tree.root(),
+                        h_matrix_root: h_mat_tree.root(),
+                        query_root: q_tree.root(),
+                        ksk_root: ksk_top.root(),
+                        y_root: y_tree.root(),
+                        b_star_root: b_tree.root(),
+                        m_rows: m_rows as u32,
+                        dim_k: dim_k as u32,
+                        dim_n: dim_n as u32,
+                        case_a_len: case_a_len as u32,
+                    };
+                    init_dispute_state(&mut st, &params, Some((row_t as u32, target_col as u32, b_vals[cell])), now).unwrap();
+                    let mut open_y = y[cell].to_le_bytes().to_vec();
+                    open_y.extend_from_slice(&y_tree.prove_bytes(cell));
+                    apply_worker_open_y(sha256v, &mut st, &open_y, now + 1).unwrap();
+                    let mut sel = vec![CaseKind::CaseAPacking as u8];
+                    sel.extend_from_slice(&h_col_trees[target_col].root());
+                    sel.extend_from_slice(&ksk_row_trees[0].root());
+                    sel.extend_from_slice(&h_mat_tree.prove_bytes(target_col));
+                    apply_select_case(sha256v, &mut st, &sel, now + 2).unwrap();
+                    st
+                };
+
+                let build_step_args = |s_local: usize, s: usize, s_ksk: usize| {
+                    let mut a = vec![s_local as u8];
+                    a.extend_from_slice(&h_col_chunks[target_col][s]);
+                    a.extend_from_slice(&ksk_row_chunks[0][s_ksk]);
+                    a.extend_from_slice(&h_col_trees[target_col].prove_bytes(s));
+                    a.extend_from_slice(&ksk_row_trees[0].prove_bytes(s_ksk));
+                    assert_eq!(a.len(), expected_resolve_args_len, "ZERO extra Merkle path bytes!");
+                    a
+                };
+
+                // 1. Fraudulent worker lies on `target_step`: convicted at `s = target_step` using remapped `s_ksk`!
+                {
+                    let mut b_bad = b_star.clone();
+                    b_bad[cell] = addq58(b_bad[cell], 1);
+                    let mut st = open_and_select(&b_bad, digest_tag, 1_000);
+                    let mut fake_dots = honest_dots.clone();
+                    fake_dots[target_step] = addq58(fake_dots[target_step], 1);
+                    let (fake_prefix, fake_coarse) = build_prefix_coarse_q58(&fake_dots);
+                    apply_worker_post_coarse(&mut st, &encode_u64_le_vec(&fake_coarse), 1_003).unwrap();
+                    let c_star =
+                        find_first_bad_coarse_chunk(&read_onchain_coarse_sums(&st).unwrap(), &honest_coarse).unwrap();
+                    apply_challenger_pick_chunk(&mut st, &(c_star as u32).to_le_bytes(), 1_004).unwrap();
+                    apply_worker_post_fine(
+                        &mut st,
+                        &encode_u64_le_vec(&extract_fine_slice_q58(&fake_prefix, steps, c_star)),
+                        1_005,
+                    )
+                    .unwrap();
+                    let s_local = find_first_bad_fine_step(
+                        &read_onchain_fine_sums(&st).unwrap(),
+                        &extract_fine_slice_q58(&honest_prefix, steps, c_star),
+                    )
+                    .unwrap();
+                    assert_eq!(c_star * FINE_STEPS + s_local, target_step);
+
+                    // Tampered k_packed chunk MUST be rejected!
+                    let mut tampered_k = build_step_args(s_local, target_step, want_s_ksk);
+                    tampered_k[1 + PACKED58_SUB16_BYTES] ^= 0x01;
+                    assert_eq!(
+                        apply_resolve_case_a_step_shifted(sha256v, &mut st, &tampered_k, Some(shift), 1_006),
+                        Err(Dispute58Error::InvalidKskChunkProof)
+                    );
+                    // Tampered h_packed chunk MUST be rejected!
+                    let mut tampered_h = build_step_args(s_local, target_step, want_s_ksk);
+                    tampered_h[1] ^= 0x01;
+                    assert_eq!(
+                        apply_resolve_case_a_step_shifted(sha256v, &mut st, &tampered_h, Some(shift), 1_006),
+                        Err(Dispute58Error::InvalidHChunkProof)
+                    );
+                    // Unshifted KSK chunk (when t_abs > 0) MUST be rejected!
+                    if t_abs > 0 {
+                        let unshifted = build_step_args(s_local, target_step, target_step);
+                        assert_eq!(
+                            apply_resolve_case_a_step_shifted(sha256v, &mut st, &unshifted, Some(shift), 1_006),
+                            Err(Dispute58Error::InvalidKskChunkProof)
+                        );
+                    }
+                    // Out-of-range slice_offset MUST be rejected!
+                    let oob_shift = CaseASubringShift { ring_n, d_feat, slice_offset: 64 };
+                    assert_eq!(
+                        apply_resolve_case_a_step_shifted(
+                            sha256v,
+                            &mut st,
+                            &build_step_args(s_local, target_step, want_s_ksk),
+                            Some(oob_shift),
+                            1_006
+                        ),
+                        Err(Dispute58Error::InvalidDimensions)
+                    );
+
+                    // Valid remapped step resolves and slashes the fraudulent worker!
+                    apply_resolve_case_a_step_shifted(
+                        sha256v,
+                        &mut st,
+                        &build_step_args(s_local, target_step, want_s_ksk),
+                        Some(shift),
+                        1_006,
+                    )
+                    .unwrap();
+                    assert_eq!(st[off::STATUS], Dispute58Status::SlashWorker as u8);
+                    assert_eq!(st[off::FAULT_KIND], FaultKind::CaseAStepFault as u8);
+                }
+
+                // 2. Honest worker: `target_step` (and every step in its coarse chunk) returns StepMatchesHonest!
+                {
+                    let mut st = open_and_select(&b_star, digest_tag ^ 0x10, 2_000);
+                    apply_worker_post_coarse(&mut st, &encode_u64_le_vec(&honest_coarse), 2_003).unwrap();
+                    let c_star = target_step / FINE_STEPS;
+                    apply_challenger_pick_chunk(&mut st, &(c_star as u32).to_le_bytes(), 2_004).unwrap();
+                    apply_worker_post_fine(
+                        &mut st,
+                        &encode_u64_le_vec(&extract_fine_slice_q58(&honest_prefix, steps, c_star)),
+                        2_005,
+                    )
+                    .unwrap();
+                    let s_local = target_step % FINE_STEPS;
+                    assert_eq!(
+                        apply_resolve_case_a_step_shifted(
+                            sha256v,
+                            &mut st,
+                            &build_step_args(s_local, target_step, want_s_ksk),
+                            Some(shift),
+                            2_006,
+                        ),
+                        Err(Dispute58Error::StepMatchesHonest),
+                        "honest worker must not be slashed at t_abs={t_abs}, step={target_step}, negated={want_negated}"
+                    );
+                }
+            }
         }
     }
 }

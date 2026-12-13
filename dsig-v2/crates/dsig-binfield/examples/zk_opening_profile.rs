@@ -380,9 +380,9 @@ fn main() {
     };
     let num = |i: usize, default: usize| args.get(i).map_or(default, |s| s.parse().expect(usage));
     if backend == "check" {
-        return check(num(2, 0), target(), num(3, 8), num(4, 1), num(5, 100));
+        return check(num(2, 0), target(), num(3, 16), num(4, 1), num(5, 100));
     }
-    let (bit_vars, blind_words, num_masks, runs) = (num(2, 0), num(3, if backend == "uniform" { 8 } else { 32 }), num(4, 1090), num(5, 1).max(1));
+    let (bit_vars, blind_words, num_masks, runs) = (num(2, 0), num(3, if backend == "uniform" { 16 } else { 32 }), num(4, 1090), num(5, 1).max(1));
     let inp = Input::new(bit_vars, if backend == "uniform" { 0 } else { blind_words }, num_masks);
     let mut best = Times::default();
     let mut seen: Option<(String, usize, String)> = None;

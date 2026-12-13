@@ -13,6 +13,7 @@
 #![allow(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
 
 pub mod bond_dispute;
+pub mod coreceipt_flash;
 pub mod cpi;
 pub mod ed448_slash;
 pub mod pay_channel;

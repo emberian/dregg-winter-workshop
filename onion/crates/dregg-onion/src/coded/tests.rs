@@ -722,3 +722,200 @@ fn stripe_circuits_must_be_operator_bound_operator_disjoint_and_domain_diverse()
         Some(CodedError::DirectoryDiversity)
     );
 }
+
+fn route_compact_forward(
+    relays: &[RelayNode; HOPS],
+    mut pkt: CompactForwardPacket,
+    fault: Option<(usize, Fault)>,
+    aead_rejects: &mut usize,
+) -> Option<Vec<u8>> {
+    for (h, relay) in relays.iter().enumerate() {
+        let mut seen = TickDedupSet::with_capacity(4);
+        match relay.process_compact_forward_in_place(&mut pkt, &mut seen) {
+            Ok(_) => {}
+            Err(HornetError::ActiveTaggingRejected) => {
+                *aead_rejects += 1;
+                return None;
+            }
+            Err(e) => panic!("unexpected compact forward hop error {e:?}"),
+        }
+        match fault {
+            Some((fh, Fault::Drop)) if fh == h => return None,
+            Some((fh, f)) if fh == h => apply_fault(&mut pkt.payload, f),
+            _ => {}
+        }
+    }
+    Some(pkt.payload)
+}
+
+fn route_affine_backward(
+    relays: &[RelayNode; HOPS],
+    mut pkt: AffineBackwardPacket,
+    fault: Option<(usize, Fault)>,
+    midpath_rejects: &mut usize,
+) -> Option<AffineBackwardPacket> {
+    for h in (0..HOPS).rev() {
+        let mut seen = TickDedupSet::with_capacity(4);
+        match relays[h].process_affine_backward_in_place_dedup(&mut pkt, &mut seen) {
+            Ok(_) => {}
+            Err(HornetError::ActiveTaggingRejected) => {
+                *midpath_rejects += 1;
+                return None;
+            }
+            Err(_) => return None,
+        }
+        match fault {
+            Some((fh, Fault::Drop)) if fh == h => return None,
+            Some((fh, f)) if fh == h => apply_fault(&mut pkt.payload, f),
+            _ => {}
+        }
+    }
+    Some(pkt)
+}
+
+/// Live `37,120 B` `StreamReinsPIRe` query over `Small4KiB` shards with in-band affine-compiled
+/// `POLYVAL` return SURBs (`180 B` 1-MAC / `276 B` 2-MAC):
+/// - Stateless `3,896 B` SURBs require `306 > 255` data shards on `Small4KiB` (RS-impossible).
+/// - 1-MAC affine SURBs (`180 B`, `21.6x` smaller) fit in **10 data + 3 parity = 13 `Small4KiB` shards**!
+/// - 2-MAC affine SURBs (`276 B`, `14.1x` smaller, 128-bit integrity) fit in **11 data + 3 parity = 14 `Small4KiB` shards**!
+/// - Zero `ML-KEM-768` operations on the entire 1-RTT data path (`0` vs `12` per circuit round trip).
+#[test]
+fn stream_reinspire_37120b_small4kib_affine_surb_rs_roundtrip() {
+    let class = CellClass::Small4KiB;
+    let query_len = 37_120usize;
+    let m = 3usize;
+
+    // Stateless SURBs on Small4KiB exceed the GF(2^8) 255-shard RS ceiling (306 data shards!).
+    let stateless_k = CodedMultiCircuitConveyor::data_shards_for_with_surbs(class, query_len, m);
+    assert_eq!(stateless_k, 306);
+    assert!(CodeParams::new(stateless_k, m).is_err());
+
+    for (mode, want_k, want_surb_bytes) in [
+        (AffineSurbMode::SingleMac, 10usize, 180usize),
+        (AffineSurbMode::DualMac, 11usize, 276usize),
+    ] {
+        assert_eq!(coded_affine_surb_entry_len(mode), want_surb_bytes);
+        let k = CodedMultiCircuitConveyor::data_shards_for_with_affine_surbs(class, mode, query_len, m);
+        assert_eq!(k, want_k, "mode={mode:?}");
+        let params = CodeParams::new(k, m).unwrap();
+
+        let worker_kp = generate_worker_keypair();
+        let (cap, client_wk) = encapsulate_worker_session_key(&worker_kp.public, WORKER_ID).unwrap();
+        let worker_wk = decapsulate_worker_session_key(&worker_kp, &cap, WORKER_ID).unwrap();
+        let worker_stripe_key = derive_stripe_key(&worker_wk);
+
+        let mut relays = Vec::with_capacity(params.n());
+        let mut circuits = Vec::with_capacity(params.n());
+        for c in 0..params.n() {
+            let base = 500 + (mode as u32) * 100 + 3 * c as u32;
+            let r = [
+                RelayNode::new(base),
+                RelayNode::new(base + 1),
+                RelayNode::new(base + 2),
+            ];
+            circuits.push(
+                ClientCircuit::setup_with_worker_key(
+                    &r,
+                    WORKER_ID,
+                    120 + c as u32,
+                    T_START,
+                    T_END,
+                    client_wk,
+                )
+                .unwrap(),
+            );
+            relays.push(r);
+        }
+        let conveyor = CodedMultiCircuitConveyor::from_circuits(circuits, params, class).unwrap();
+        assert!(conveyor.max_payload_with_affine_surbs(mode) >= query_len);
+
+        let query = random_payload(query_len);
+        let fwd_tick = TICK + (mode as u64) * 10;
+        let reply_tick = fwd_tick + 1;
+        let (fwd_pkts, states) = conveyor
+            .emit_tick_with_affine_surbs(mode, fwd_tick, reply_tick, &query)
+            .unwrap();
+        assert_eq!(fwd_pkts.len(), params.n());
+        assert_eq!(states.len(), params.n());
+
+        // Inject m = 3 forward faults across circuits {0, 1, 2}.
+        let mut fwd_aead_rejects = 0;
+        let mut exit_cells = Vec::new();
+        for (i, pkt) in fwd_pkts.into_iter().enumerate() {
+            let fault = match i {
+                0 => Some((0, Fault::Drop)),
+                1 => Some((1, Fault::Junk)),
+                2 => Some((2, Fault::BitFlip)),
+                _ => None,
+            };
+            if let Some(cell) = route_compact_forward(&relays[i], pkt, fault, &mut fwd_aead_rejects) {
+                if fault.is_some() {
+                    exit_cells.insert(0, cell);
+                } else {
+                    exit_cells.push(cell);
+                }
+            }
+        }
+        assert_eq!(fwd_aead_rejects, 1);
+
+        // Direction domain separation: plain/stateless openers reject ForwardWithAffineSurbs cells.
+        assert_eq!(
+            open_coded_cells(class, &worker_stripe_key, fwd_tick, &exit_cells),
+            Err(CodedError::InsufficientShards { have: 0, need: 1 })
+        );
+        assert_eq!(
+            open_coded_cells_with_surbs(class, &worker_stripe_key, fwd_tick, &exit_cells),
+            Err(CodedError::InsufficientShards { have: 0, need: 1 })
+        );
+
+        let opened_req =
+            open_coded_cells_with_affine_surbs(class, &worker_stripe_key, fwd_tick, &exit_cells)
+                .unwrap();
+        assert_eq!(opened_req.payload, query);
+        assert_eq!(opened_req.mode, mode);
+        assert_eq!(opened_req.surbs.len(), params.n());
+        assert_eq!(opened_req.reply_tick_id, reply_tick);
+        assert_eq!(opened_req.params, params);
+        assert_eq!(opened_req.authentic, params.k());
+        assert_eq!(opened_req.rejected, 1);
+
+        // Worker seals a 38,000 B reply using the in-band compact affine SURBs!
+        let reply_payload = random_payload(38_000);
+        let bwd_pkts = opened_req
+            .seal_reply(class, &worker_stripe_key, &reply_payload)
+            .unwrap();
+        assert_eq!(bwd_pkts.len(), params.n());
+        assert!(bwd_pkts.iter().all(|p| p.to_wire().len() == mode.header_len() + class.payload_bytes()));
+
+        // Inject m = 3 different backward faults across circuits {3, 4, 5}.
+        let mut bwd_midpath_rejects = 0;
+        let arrived: Vec<Option<AffineBackwardPacket>> = bwd_pkts
+            .into_iter()
+            .enumerate()
+            .map(|(i, pkt)| {
+                let fault = match i {
+                    3 => Some((2, Fault::Drop)),
+                    4 => Some((1, Fault::Junk)),
+                    5 => Some((0, Fault::BitFlip)),
+                    _ => None,
+                };
+                route_affine_backward(&relays[i], pkt, fault, &mut bwd_midpath_rejects)
+            })
+            .collect();
+        // Circuit 4 tampered at R_2 (hop 1) is caught mid-path by R_1 (hop 0)'s affine POLYVAL tag!
+        assert_eq!(bwd_midpath_rejects, 1);
+
+        let opened_reply = conveyor
+            .open_coded_affine_reply(reply_tick, &states, &arrived)
+            .unwrap();
+        assert_eq!(opened_reply.payload, reply_payload);
+        assert_eq!(opened_reply.authentic, params.k());
+
+        // Every single relay across all n circuits executed 0 ML-KEM decapsulations!
+        for r_triple in &relays {
+            for r in r_triple {
+                assert_eq!(r.fs_kem_decaps_ops(), 0);
+            }
+        }
+    }
+}

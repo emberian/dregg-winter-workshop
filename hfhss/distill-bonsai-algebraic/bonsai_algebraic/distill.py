@@ -1,0 +1,877 @@
+"""Turnkey 3-Stage Co-Design PyTorch QAT/STE Distillation Trainer for `Bonsai-2B-Algebraic3` (+ `blk.24` MTP).
+
+Stages:
+1. `tapernorm-bilinear`:
+   - Calibrates `TaperNorm` least-squares `c_star` (Eq. 4) and radial target `s_tgt` (Eq. 5).
+   - Smoothly decays `taper_g: 1.0 -> 0.0` (cosine gate) on 45/48 internal norms (keeping 3 periodic 0-homogeneous
+     scale-anchor barriers after layers `7, 15, 23` on 24L 2B) and anneals `swish_beta: 1.0 -> 0.0`.
+   - Folds `(1 - g) * c_star * gamma_tilde` and `0.5` (`Swish_0 -> BilinearGLU`) at export, verifying folded vs
+     unfolded `max_abs_diff < 1e-5`.
+2. `algebraic3`:
+   - Converts all GDN mixers into division-free Chunked Power-Retention (`p = 2, W = 32`) via `Taylor-Calibrate`
+     and all Full-GQA layers into division-free `BPMax` (`p = 4`) (`(s_ij + c)^4 / R_d`).
+   - Runs QAT/STE distillation (`L_KL + L_hid + L_rad`) to recover full teacher capability.
+3. `mtp-head`:
+   - Attaches & trains the `blk.{num_layers}` (`blk.24` on 2B) 1-layer Multi-Token Prediction (`MTP`) draft head
+     against teacher `t + 2` logits and hidden states while keeping the `Algebraic3` trunk frozen.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+from .eval_suite import EvalMetrics, evaluate_model, greedy_generate, speculative_generate_mtp
+from .gguf_io import (
+    BonsaiCheckpointData,
+    BonsaiGgufReader,
+    export_ptq1_gguf,
+    export_safetensors_bundle,
+    generate_synthetic_gguf,
+)
+from .model import BonsaiAlgebraicModel
+
+
+# ---------------------------------------------------------------------------
+# Streaming Token Data Pipeline (HuggingFace / Local JSONL / Structured Corpus)
+# ---------------------------------------------------------------------------
+
+
+class TokenBatchStream:
+    """Deterministic or streaming token batch iterator supporting HF `datasets`, local JSONL, or synthetic sequences."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        batch_size: int,
+        seq_len: int,
+        jsonl_path: Optional[Union[str, Path]] = None,
+        hf_dataset: Optional[str] = None,
+        hf_subset: Optional[str] = None,
+        tokenizer_name: Optional[str] = None,
+        seed: int = 42,
+        rank: int = 0,
+        world_size: int = 1,
+        fixed_pool_batches: Optional[int] = None,
+    ) -> None:
+        self.vocab_size = vocab_size
+        self.batch_size = batch_size
+        self.seq_len = seq_len
+        self.jsonl_path = Path(jsonl_path) if jsonl_path is not None else None
+        self.hf_dataset = hf_dataset
+        self.hf_subset = hf_subset
+        self.tokenizer_name = tokenizer_name
+        self.seed = seed
+        self.rank = rank
+        self.world_size = world_size
+        self.fixed_pool_batches = fixed_pool_batches
+        self._fixed_pool: Optional[List[torch.Tensor]] = None
+        if fixed_pool_batches is not None and fixed_pool_batches > 0:
+            self._fixed_pool = self._build_structured_pool(fixed_pool_batches)
+
+    def _encode_text_fallback(self, text: str) -> List[int]:
+        raw = text.encode("utf-8", errors="ignore")
+        if self.vocab_size <= 256:
+            return [b % self.vocab_size for b in raw]
+        # Deterministic byte-pair hash projection when HF tokenizer is not specified offline
+        out: List[int] = []
+        for i in range(0, len(raw), 2):
+            if i + 1 < len(raw):
+                tok = (raw[i] * 257 + raw[i + 1] + 3) % self.vocab_size
+            else:
+                tok = raw[i] % self.vocab_size
+            out.append(tok)
+        return out
+
+    def _build_structured_pool(self, num_batches: int) -> List[torch.Tensor]:
+        """Generate structured repeating/Markov sequences so student QAT learns real temporal + associative patterns."""
+        rng = np.random.default_rng(self.seed + 97 * self.rank)
+        pool: List[torch.Tensor] = []
+        v = self.vocab_size
+        for _ in range(num_batches):
+            rows = np.zeros((self.batch_size, self.seq_len), dtype=np.int64)
+            for b in range(self.batch_size):
+                motif_len = min(max(4, self.seq_len // 4), 8)
+                motif = rng.integers(1, v, size=(motif_len,), dtype=np.int64)
+                for t in range(self.seq_len):
+                    if t < motif_len:
+                        rows[b, t] = motif[t]
+                    elif t % 5 == 0:
+                        rows[b, t] = (rows[b, t - 1] * 3 + 7) % v
+                    else:
+                        rows[b, t] = (motif[t % motif_len] + (t // motif_len)) % v
+            pool.append(torch.from_numpy(rows))
+        return pool
+
+    def _iter_jsonl_tokens(self) -> Iterator[int]:
+        assert self.jsonl_path is not None
+        tokenizer = None
+        if self.tokenizer_name:
+            from transformers import AutoTokenizer  # type: ignore
+
+            tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
+        while True:
+            with self.jsonl_path.open("r", encoding="utf-8") as f:
+                for line_idx, line in enumerate(f):
+                    if line_idx % self.world_size != self.rank:
+                        continue
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if "input_ids" in rec:
+                        for tid in rec["input_ids"]:
+                            yield int(tid) % self.vocab_size
+                    elif "text" in rec:
+                        txt = str(rec["text"])
+                        ids = (
+                            tokenizer.encode(txt, add_special_tokens=False)
+                            if tokenizer is not None
+                            else self._encode_text_fallback(txt)
+                        )
+                        for tid in ids:
+                            yield int(tid) % self.vocab_size
+
+    def _iter_hf_tokens(self) -> Iterator[int]:
+        from datasets import load_dataset  # type: ignore
+
+        tokenizer = None
+        if self.tokenizer_name:
+            from transformers import AutoTokenizer  # type: ignore
+
+            tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
+        ds = load_dataset(self.hf_dataset, self.hf_subset, split="train", streaming=True)
+        for idx, rec in enumerate(ds):
+            if idx % self.world_size != self.rank:
+                continue
+            txt = str(rec.get("text") or rec.get("content") or "")
+            if not txt:
+                continue
+            ids = (
+                tokenizer.encode(txt, add_special_tokens=False)
+                if tokenizer is not None
+                else self._encode_text_fallback(txt)
+            )
+            for tid in ids:
+                yield int(tid) % self.vocab_size
+
+    def iterator(self) -> Iterator[torch.Tensor]:
+        if self._fixed_pool is not None:
+            idx = 0
+            while True:
+                yield self._fixed_pool[idx % len(self._fixed_pool)]
+                idx += 1
+
+        if self.jsonl_path is not None and self.jsonl_path.exists():
+            tok_iter = self._iter_jsonl_tokens()
+        elif self.hf_dataset:
+            tok_iter = self._iter_hf_tokens()
+        else:
+            pool = self._build_structured_pool(16)
+            idx = 0
+            while True:
+                yield pool[idx % len(pool)]
+                idx += 1
+
+        need = self.batch_size * self.seq_len
+        buf: List[int] = []
+        for tok in tok_iter:
+            buf.append(tok)
+            if len(buf) == need:
+                arr = torch.tensor(buf, dtype=torch.long).reshape(self.batch_size, self.seq_len)
+                buf = []
+                yield arr
+
+    def sample_batches(self, count: int) -> List[torch.Tensor]:
+        it = self.iterator()
+        return [next(it) for _ in range(count)]
+
+
+# ---------------------------------------------------------------------------
+# Distillation Loss & Schedules
+# ---------------------------------------------------------------------------
+
+
+def compute_distill_loss(
+    student_out_logits: torch.Tensor,
+    teacher_out_logits: torch.Tensor,
+    student_anchors: Dict[int, torch.Tensor],
+    teacher_anchors: Dict[int, torch.Tensor],
+    radial_loss: torch.Tensor,
+    target_ids: torch.Tensor,
+    temperature: float = 2.0,
+    alpha_kl: float = 1.0,
+    alpha_ce: float = 0.1,
+    lambda_hid: float = 0.5,
+    lambda_rad: float = 0.05,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Composite QAT co-design objective: `alpha_kl * L_KL + alpha_ce * L_CE + lambda_hid * L_hid + lambda_rad * L_rad`."""
+    s_logits = student_out_logits[:, :-1, :].float()
+    t_logits = teacher_out_logits[:, :-1, :].float()
+    labels = target_ids[:, 1:]
+
+    s_log_p = F.log_softmax(s_logits / temperature, dim=-1)
+    t_p = F.softmax(t_logits / temperature, dim=-1)
+    # Token-averaged KL divergence
+    kl_per_tok = F.kl_div(s_log_p, t_p, reduction="none").sum(dim=-1).mean() * (temperature ** 2)
+
+    ce_loss = F.cross_entropy(s_logits.reshape(-1, s_logits.shape[-1]), labels.reshape(-1))
+
+    hid_terms: List[torch.Tensor] = []
+    for l_idx, s_h in student_anchors.items():
+        if l_idx in teacher_anchors:
+            sf = s_h.float()
+            tf = teacher_anchors[l_idx].float()
+            cos_loss = (1.0 - F.cosine_similarity(sf, tf, dim=-1, eps=1e-6)).mean()
+            denom = tf.pow(2).mean().clamp(min=1e-4)
+            nmse = (sf - tf).pow(2).mean() / denom
+            hid_terms.append(0.5 * cos_loss + 0.5 * nmse)
+    hid_loss = torch.stack(hid_terms).mean() if hid_terms else torch.zeros_like(kl_per_tok)
+
+    total = (
+        alpha_kl * kl_per_tok
+        + alpha_ce * ce_loss
+        + lambda_hid * hid_loss
+        + lambda_rad * radial_loss.float()
+    )
+    parts = {
+        "total": float(total.detach().item()),
+        "kl": float(kl_per_tok.detach().item()),
+        "ce": float(ce_loss.detach().item()),
+        "hid": float(hid_loss.detach().item()),
+        "rad": float(radial_loss.detach().item()),
+    }
+    return total, parts
+
+
+def cosine_decay_value(step: int, warmup_steps: int, decay_end_step: int) -> float:
+    """Cosine decay from `1.0` (for `step < warmup_steps`) down to `0.0` (for `step >= decay_end_step`)."""
+    if step < warmup_steps:
+        return 1.0
+    if step >= decay_end_step or decay_end_step <= warmup_steps:
+        return 0.0
+    prog = float(step - warmup_steps) / float(decay_end_step - warmup_steps)
+    return 0.5 * (1.0 + math.cos(math.pi * prog))
+
+
+def cosine_lr(step: int, total_steps: int, base_lr: float, min_lr_ratio: float = 0.1, warmup_steps: int = 2) -> float:
+    if total_steps <= 1:
+        return base_lr
+    if step < warmup_steps and warmup_steps > 0:
+        return base_lr * float(step + 1) / float(warmup_steps)
+    denom = max(1, total_steps - warmup_steps)
+    prog = min(1.0, max(0.0, float(step - warmup_steps) / float(denom)))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
+    return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+
+
+# ---------------------------------------------------------------------------
+# Stage Runners & End-to-End Orchestrator
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DistillConfig:
+    stage: str = "all"  # "tapernorm-bilinear" | "algebraic3" | "mtp-head" | "all"
+    steps_stage1: int = 15
+    steps_stage2: int = 15
+    steps_stage3: int = 15
+    lr_stage1: float = 3e-4
+    lr_stage2: float = 3e-4
+    lr_stage3: float = 5e-4
+    weight_decay: float = 0.0
+    grad_clip: float = 1.0
+    temperature: float = 2.0
+    alpha_kl: float = 1.0
+    alpha_ce: float = 0.1
+    lambda_hid: float = 0.5
+    lambda_rad: float = 0.05
+    calib_batches: int = 4
+    eval_batches: int = 4
+    eval_every: int = 5
+    chunk_size: int = 32
+    bpmax_shift_c: float = 4.0
+    bf16: bool = False
+    gradient_checkpointing: bool = False
+    device: str = "cpu"
+    algebraic_mtp: bool = True
+
+
+@dataclass
+class StageReport:
+    stage: str
+    steps: int
+    loss_history: List[float] = field(default_factory=list)
+    initial_loss: float = 0.0
+    final_loss: float = 0.0
+    fold_max_abs_diff: Optional[float] = None
+    calibration_stats: Dict[str, float] = field(default_factory=dict)
+    eval_metrics: Optional[Dict[str, object]] = None
+
+
+def _unwrap(m: nn.Module) -> BonsaiAlgebraicModel:
+    return m.module if isinstance(m, DDP) else m  # type: ignore[return-value]
+
+
+def _autocast_ctx(device_str: str, use_bf16: bool):
+    if not use_bf16:
+        return torch.autocast(device_type="cpu", enabled=False)
+    dev_type = "cuda" if device_str.startswith("cuda") else ("mps" if device_str.startswith("mps") else "cpu")
+    return torch.autocast(device_type=dev_type, dtype=torch.bfloat16, enabled=True)
+
+
+def run_stage1_tapernorm_bilinear(
+    teacher: BonsaiAlgebraicModel,
+    student: BonsaiAlgebraicModel,
+    stream: TokenBatchStream,
+    dcfg: DistillConfig,
+    use_ddp: bool = False,
+    local_rank: int = 0,
+) -> StageReport:
+    """Execute Stage 1 (`--stage tapernorm-bilinear`), fold weights at `g=0, beta=0`, and verify `< 1e-5` fold parity."""
+    device = torch.device(dcfg.device)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    tapered_count, barrier_count = student.configure_stage1_tapernorm_bilinear()
+    calib = [b.to(device) for b in stream.sample_batches(dcfg.calib_batches)]
+    cal_stats = student.calibrate_stage1(calib)
+    cal_stats["kept_barriers"] = float(barrier_count)
+
+    student.gradient_checkpointing = dcfg.gradient_checkpointing
+    student.train()
+    for p in student.parameters():
+        p.requires_grad_(True)
+
+    wrapped: nn.Module = DDP(student, device_ids=[local_rank]) if use_ddp else student
+    opt = torch.optim.AdamW(wrapped.parameters(), lr=dcfg.lr_stage1, weight_decay=dcfg.weight_decay)
+
+    total_steps = max(2, dcfg.steps_stage1)
+    # Decay `g: 1 -> 0` and `beta: 1 -> 0` over the first ~65% of Stage 1 so the final ~35% fine-tunes at exact `g=0, beta=0`!
+    warmup_gate = max(1, total_steps // 6)
+    decay_end = max(warmup_gate + 1, (2 * total_steps) // 3)
+
+    batch_iter = stream.iterator()
+    losses: List[float] = []
+    at_zero_losses: List[float] = []
+
+    for step in range(total_steps):
+        g_val = cosine_decay_value(step, warmup_gate, decay_end)
+        beta_val = cosine_decay_value(step, 0, decay_end)
+        student.set_stage1_schedule(taper_g=g_val, swish_beta=beta_val)
+
+        lr = cosine_lr(step, total_steps, dcfg.lr_stage1, warmup_steps=min(2, total_steps // 4))
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+
+        batch = next(batch_iter).to(device)
+        with torch.no_grad():
+            t_out = teacher(batch, compute_radial_loss=False)
+
+        opt.zero_grad(set_to_none=True)
+        with _autocast_ctx(dcfg.device, dcfg.bf16):
+            s_out = student(batch, compute_radial_loss=True) if not use_ddp else wrapped(batch)
+            loss, parts = compute_distill_loss(
+                s_out.logits,
+                t_out.logits,
+                s_out.anchor_hiddens,
+                t_out.anchor_hiddens,
+                s_out.radial_loss,
+                batch,
+                temperature=dcfg.temperature,
+                alpha_kl=dcfg.alpha_kl,
+                alpha_ce=dcfg.alpha_ce,
+                lambda_hid=dcfg.lambda_hid,
+                lambda_rad=dcfg.lambda_rad,
+            )
+        loss.backward()
+        if dcfg.grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(wrapped.parameters(), dcfg.grad_clip)
+        opt.step()
+
+        losses.append(parts["total"])
+        if g_val == 0.0 and beta_val == 0.0:
+            at_zero_losses.append(parts["total"])
+
+    # Lock exact g=0.0, beta=0.0 and verify folded vs unfolded bit/float parity (< 1e-5)!
+    student.set_stage1_schedule(taper_g=0.0, swish_beta=0.0)
+    student.eval()
+    probe_batch = calib[0]
+    with torch.no_grad():
+        unfolded_out = student(probe_batch, compute_radial_loss=False)
+        unfolded_logits = unfolded_out.logits.float().detach().clone()
+        unfolded_hidden = unfolded_out.hidden.float().detach().clone()
+
+    student.fold_stage1_for_export(absorb_dyadic_into_ptq1=True)
+
+    with torch.no_grad():
+        folded_out = student(probe_batch, compute_radial_loss=False)
+        logit_diff = float((folded_out.logits.float() - unfolded_logits).abs().max().item())
+        hidden_diff = float((folded_out.hidden.float() - unfolded_hidden).abs().max().item())
+        fold_max_diff = max(logit_diff, hidden_diff)
+
+    if fold_max_diff >= 1e-5:
+        raise RuntimeError(
+            f"Stage 1 TaperNorm + Swish_0 weight-folding parity check exceeded 1e-5: max_diff={fold_max_diff:.3e}"
+        )
+
+    eval_b = [b.to(device) for b in stream.sample_batches(dcfg.eval_batches)]
+    ev = evaluate_model(student, eval_b, teacher=teacher, temperature=dcfg.temperature)
+
+    init_l = at_zero_losses[0] if len(at_zero_losses) >= 2 else losses[0]
+    fin_l = at_zero_losses[-1] if len(at_zero_losses) >= 2 else losses[-1]
+    return StageReport(
+        stage="tapernorm-bilinear",
+        steps=total_steps,
+        loss_history=losses,
+        initial_loss=init_l,
+        final_loss=fin_l,
+        fold_max_abs_diff=fold_max_diff,
+        calibration_stats=cal_stats,
+        eval_metrics=asdict(ev),
+    )
+
+
+def run_stage2_algebraic3(
+    teacher: BonsaiAlgebraicModel,
+    student: BonsaiAlgebraicModel,
+    stream: TokenBatchStream,
+    dcfg: DistillConfig,
+    use_ddp: bool = False,
+    local_rank: int = 0,
+) -> StageReport:
+    """Execute Stage 2 (`--stage algebraic3`): Taylor-Calibrate Chunked Power-Retention (`p=2, W=32`) + `BPMax` (`p=4`)."""
+    device = torch.device(dcfg.device)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    # Ensure Stage-1 norm/FFN folding is active before Stage-2 conversion
+    if student.cfg.algebraic.ffn_mode != student.layers[0].ffn.ffn_mode or student.cfg.algebraic.stage == "stock":
+        student.configure_stage1_tapernorm_bilinear()
+        calib0 = [b.to(device) for b in stream.sample_batches(dcfg.calib_batches)]
+        student.calibrate_stage1(calib0)
+        student.set_stage1_schedule(taper_g=0.0, swish_beta=0.0)
+        student.fold_stage1_for_export(absorb_dyadic_into_ptq1=True)
+
+    calib = [b.to(device) for b in stream.sample_batches(dcfg.calib_batches)]
+    cal_stats = student.calibrate_and_convert_stage2_algebraic3(
+        calib,
+        chunk_size=dcfg.chunk_size,
+        bpmax_shift_c=dcfg.bpmax_shift_c,
+    )
+
+    student.gradient_checkpointing = dcfg.gradient_checkpointing
+    student.train()
+    for p in student.parameters():
+        p.requires_grad_(True)
+
+    # Allow running-max R_d tracking only during the first quarter warmup steps, then freeze R_d as a fixed public constant!
+    total_steps = max(2, dcfg.steps_stage2)
+    rd_freeze_step = max(1, total_steps // 4)
+    for layer in student.layers:
+        if layer.attn_mixer is not None:
+            layer.attn_mixer.update_bpmax_rd_running = True
+
+    wrapped: nn.Module = DDP(student, device_ids=[local_rank]) if use_ddp else student
+    opt = torch.optim.AdamW(wrapped.parameters(), lr=dcfg.lr_stage2, weight_decay=dcfg.weight_decay)
+    batch_iter = stream.iterator()
+    losses: List[float] = []
+
+    # Measure initial post-conversion loss on calibration batch before step 0 updates
+    with torch.no_grad():
+        t_probe = teacher(calib[0], compute_radial_loss=False)
+        s_probe = student(calib[0], compute_radial_loss=True)
+        _, init_parts = compute_distill_loss(
+            s_probe.logits,
+            t_probe.logits,
+            s_probe.anchor_hiddens,
+            t_probe.anchor_hiddens,
+            s_probe.radial_loss,
+            calib[0],
+            temperature=dcfg.temperature,
+            alpha_kl=dcfg.alpha_kl,
+            alpha_ce=dcfg.alpha_ce,
+            lambda_hid=dcfg.lambda_hid,
+            lambda_rad=dcfg.lambda_rad,
+        )
+        probe_loss_0 = init_parts["total"]
+
+    for step in range(total_steps):
+        if step == rd_freeze_step:
+            student.sync_bpmax_rd_to_config()
+
+        lr = cosine_lr(step, total_steps, dcfg.lr_stage2, warmup_steps=min(2, total_steps // 4))
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+
+        batch = next(batch_iter).to(device)
+        with torch.no_grad():
+            t_out = teacher(batch, compute_radial_loss=False)
+
+        opt.zero_grad(set_to_none=True)
+        with _autocast_ctx(dcfg.device, dcfg.bf16):
+            s_out = student(batch, compute_radial_loss=True) if not use_ddp else wrapped(batch)
+            loss, parts = compute_distill_loss(
+                s_out.logits,
+                t_out.logits,
+                s_out.anchor_hiddens,
+                t_out.anchor_hiddens,
+                s_out.radial_loss,
+                batch,
+                temperature=dcfg.temperature,
+                alpha_kl=dcfg.alpha_kl,
+                alpha_ce=dcfg.alpha_ce,
+                lambda_hid=dcfg.lambda_hid,
+                lambda_rad=dcfg.lambda_rad,
+            )
+        loss.backward()
+        if dcfg.grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(wrapped.parameters(), dcfg.grad_clip)
+        opt.step()
+        losses.append(parts["total"])
+
+    student.sync_bpmax_rd_to_config()
+    student.eval()
+    with torch.no_grad():
+        s_probe_end = student(calib[0], compute_radial_loss=True)
+        _, end_parts = compute_distill_loss(
+            s_probe_end.logits,
+            t_probe.logits,
+            s_probe_end.anchor_hiddens,
+            t_probe.anchor_hiddens,
+            s_probe_end.radial_loss,
+            calib[0],
+            temperature=dcfg.temperature,
+            alpha_kl=dcfg.alpha_kl,
+            alpha_ce=dcfg.alpha_ce,
+            lambda_hid=dcfg.lambda_hid,
+            lambda_rad=dcfg.lambda_rad,
+        )
+        probe_loss_end = end_parts["total"]
+
+    eval_b = [b.to(device) for b in stream.sample_batches(dcfg.eval_batches)]
+    ev = evaluate_model(student, eval_b, teacher=teacher, temperature=dcfg.temperature)
+
+    return StageReport(
+        stage="algebraic3",
+        steps=total_steps,
+        loss_history=losses,
+        initial_loss=probe_loss_0,
+        final_loss=probe_loss_end,
+        calibration_stats=cal_stats,
+        eval_metrics=asdict(ev),
+    )
+
+
+def run_stage3_mtp_head(
+    teacher: BonsaiAlgebraicModel,
+    student: BonsaiAlgebraicModel,
+    stream: TokenBatchStream,
+    dcfg: DistillConfig,
+    use_ddp: bool = False,
+    local_rank: int = 0,
+) -> StageReport:
+    """Execute Stage 3 (`--stage mtp-head`): attach & train `blk.{num_layers}` (`blk.24` on 2B) 1-layer MTP draft head."""
+    device = torch.device(dcfg.device)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    mtp_head = student.attach_or_init_stage3_mtp_head(algebraic_mtp=dcfg.algebraic_mtp)
+
+    # Freeze trunk + embeddings + output_norm; train strictly the `blk.{L}` MTP draft head!
+    student.eval()
+    for p in student.parameters():
+        p.requires_grad_(False)
+    mtp_head.train()
+    for p in mtp_head.parameters():
+        p.requires_grad_(True)
+
+    if mtp_head.block.attn_mixer is not None and dcfg.algebraic_mtp:
+        mtp_head.block.attn_mixer.update_bpmax_rd_running = True
+
+    total_steps = max(2, dcfg.steps_stage3)
+    rd_freeze_step = max(1, total_steps // 4)
+    wrapped_mtp: nn.Module = DDP(mtp_head, device_ids=[local_rank]) if use_ddp else mtp_head
+    opt = torch.optim.AdamW(wrapped_mtp.parameters(), lr=dcfg.lr_stage3, weight_decay=dcfg.weight_decay)
+
+    calib = [b.to(device) for b in stream.sample_batches(max(1, dcfg.calib_batches))]
+    batch_iter = stream.iterator()
+    losses: List[float] = []
+
+    def mtp_step_loss(batch_ids: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            t_out = teacher(batch_ids, compute_radial_loss=False)
+            s_trunk = student(batch_ids, compute_radial_loss=False)
+            emb_next = student.embed_tokens(batch_ids[:, 1:])
+            hid_prev = s_trunk.hidden[:, :-1, :]
+
+        mtp_hid, mtp_logits = (
+            wrapped_mtp(emb_next, hid_prev, student.project_lm_head, 0)
+            if use_ddp
+            else mtp_head(emb_next, hid_prev, student.project_lm_head, pos0=0)
+        )
+        # `mtp_logits[:, t]` predicts `batch_ids[:, t + 2]`, matching `s_trunk.logits[:, t + 1]` and `t_out.logits[:, t + 1]`!
+        pred_logits = mtp_logits[:, :-1, :].float()
+        target_logits = t_out.logits[:, 1:-1, :].float()
+        trunk_next_logits = s_trunk.logits[:, 1:-1, :].float()
+        labels_t2 = batch_ids[:, 2:]
+
+        s_log_p = F.log_softmax(pred_logits / dcfg.temperature, dim=-1)
+        # Blend 50% teacher + 50% student trunk distribution so MTP maximizes speculative acceptance on student trunk!
+        blend_p = 0.5 * F.softmax(target_logits / dcfg.temperature, dim=-1) + 0.5 * F.softmax(
+            trunk_next_logits / dcfg.temperature, dim=-1
+        )
+        kl = F.kl_div(s_log_p, blend_p, reduction="none").sum(dim=-1).mean() * (dcfg.temperature ** 2)
+        ce = F.cross_entropy(pred_logits.reshape(-1, pred_logits.shape[-1]), labels_t2.reshape(-1))
+        cos_h = (
+            1.0 - F.cosine_similarity(mtp_hid[:, :-1, :].float(), s_trunk.hidden[:, 1:-1, :].float(), dim=-1)
+        ).mean()
+        return dcfg.alpha_kl * kl + dcfg.alpha_ce * ce + dcfg.lambda_hid * cos_h
+
+    with torch.no_grad():
+        probe_loss_0 = float(mtp_step_loss(calib[0]).item())
+
+    for step in range(total_steps):
+        if step == rd_freeze_step:
+            student.sync_bpmax_rd_to_config()
+        lr = cosine_lr(step, total_steps, dcfg.lr_stage3, warmup_steps=min(2, total_steps // 4))
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+
+        batch = next(batch_iter).to(device)
+        opt.zero_grad(set_to_none=True)
+        with _autocast_ctx(dcfg.device, dcfg.bf16):
+            loss = mtp_step_loss(batch)
+        loss.backward()
+        if dcfg.grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(wrapped_mtp.parameters(), dcfg.grad_clip)
+        opt.step()
+        losses.append(float(loss.detach().item()))
+
+    student.sync_bpmax_rd_to_config()
+    student.eval()
+    with torch.no_grad():
+        probe_loss_end = float(mtp_step_loss(calib[0]).item())
+
+    eval_b = [b.to(device) for b in stream.sample_batches(dcfg.eval_batches)]
+    ev = evaluate_model(student, eval_b, teacher=teacher, temperature=dcfg.temperature)
+
+    return StageReport(
+        stage="mtp-head",
+        steps=total_steps,
+        loss_history=losses,
+        initial_loss=probe_loss_0,
+        final_loss=probe_loss_end,
+        eval_metrics=asdict(ev),
+    )
+
+
+def run_distillation_pipeline(
+    teacher_gguf: Union[str, Path],
+    out_dir: Union[str, Path],
+    dcfg: DistillConfig,
+    stream: TokenBatchStream,
+    student_init_gguf: Optional[Union[str, Path]] = None,
+) -> Tuple[BonsaiAlgebraicModel, List[StageReport], Path, Path]:
+    """Run requested distillation stage(s) and export both `PTQ1_0` GGUF and Safetensors bundle to `out_dir`."""
+    use_ddp = "RANK" in os.environ and "WORLD_SIZE" in os.environ and int(os.environ["WORLD_SIZE"]) > 1
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    rank = int(os.environ.get("RANK", "0"))
+    if use_ddp and not dist.is_initialized():
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        dist.init_process_group(backend=backend)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            dcfg.device = f"cuda:{local_rank}"
+
+    t_ckpt = BonsaiGgufReader(teacher_gguf).load_checkpoint()
+    s_ckpt = (
+        BonsaiGgufReader(student_init_gguf).load_checkpoint()
+        if student_init_gguf is not None
+        else copy.deepcopy(t_ckpt)
+    )
+
+    device = torch.device(dcfg.device)
+    teacher = BonsaiAlgebraicModel.from_checkpoint(t_ckpt, qat_enabled=True).to(device)
+    student = BonsaiAlgebraicModel.from_checkpoint(s_ckpt, qat_enabled=True).to(device)
+
+    reports: List[StageReport] = []
+    if dcfg.stage in ("tapernorm-bilinear", "all"):
+        reports.append(run_stage1_tapernorm_bilinear(teacher, student, stream, dcfg, use_ddp, local_rank))
+    if dcfg.stage in ("algebraic3", "all"):
+        reports.append(run_stage2_algebraic3(teacher, student, stream, dcfg, use_ddp, local_rank))
+    if dcfg.stage in ("mtp-head", "all"):
+        reports.append(run_stage3_mtp_head(teacher, student, stream, dcfg, use_ddp, local_rank))
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    gguf_out = out_path / "bonsai-algebraic.ptq1_0.gguf"
+    st_dir = out_path / "safetensors"
+
+    if rank == 0:
+        exported_ckpt = student.to_checkpoint()
+        export_ptq1_gguf(exported_ckpt, gguf_out)
+        export_safetensors_bundle(exported_ckpt, st_dir)
+        summary = {
+            "stage": dcfg.stage,
+            "model_name": exported_ckpt.config.name,
+            "algebraic_profile": {
+                "stage": exported_ckpt.config.algebraic.stage,
+                "gdn_mixer_mode": exported_ckpt.config.algebraic.gdn_mixer_mode.value,
+                "attn_mixer_mode": exported_ckpt.config.algebraic.attn_mixer_mode.value,
+                "ffn_mode": exported_ckpt.config.algebraic.ffn_mode.value,
+                "norm_policy": exported_ckpt.config.algebraic.norm_policy.value,
+                "anchor_barriers": exported_ckpt.config.algebraic.anchor_barriers,
+                "chunk_size": exported_ckpt.config.algebraic.chunk_size,
+                "bpmax_shift_c": exported_ckpt.config.algebraic.bpmax_shift_c,
+                "has_mtp": exported_ckpt.config.mtp is not None,
+            },
+            "reports": [asdict(r) for r in reports],
+        }
+        (out_path / "distill_report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    if use_ddp and dist.is_initialized():
+        dist.barrier()
+    return student, reports, gguf_out, st_dir
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="3-Stage Co-Design PyTorch QAT Trainer for Bonsai-2B-Algebraic3.")
+    parser.add_argument("--teacher-gguf", default=None, help="Input Ternary-Bonsai PTQ1_0 GGUF (or omit with --synth-preset)")
+    parser.add_argument("--student-gguf", default=None, help="Optional intermediate student GGUF to resume from")
+    parser.add_argument("--synth-preset", default=None, choices=["tiny_test", "2b"], help="Generate synthetic teacher GGUF if --teacher-gguf omitted")
+    parser.add_argument("--out-dir", required=True, help="Output directory for PTQ1_0 GGUF + Safetensors + report")
+    parser.add_argument(
+        "--stage",
+        default="all",
+        choices=["tapernorm-bilinear", "algebraic3", "mtp-head", "all"],
+        help="Distillation stage to execute",
+    )
+    parser.add_argument("--steps", type=int, default=15, help="Steps per stage")
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--seq-len", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=3e-3)
+    parser.add_argument("--temperature", type=float, default=2.0)
+    parser.add_argument("--lambda-hid", type=float, default=0.5)
+    parser.add_argument("--lambda-rad", type=float, default=0.05)
+    parser.add_argument("--chunk-size", type=int, default=32)
+    parser.add_argument("--bpmax-shift-c", type=float, default=4.0)
+    parser.add_argument("--jsonl-corpus", default=None, help="Local JSONL corpus path ({'text':...} or {'input_ids':...})")
+    parser.add_argument("--hf-dataset", default=None, help="Streaming HuggingFace dataset (e.g. HuggingFaceFW/fineweb-edu)")
+    parser.add_argument("--hf-subset", default=None, help="HuggingFace subset (e.g. sample-10BT)")
+    parser.add_argument("--tokenizer", default=None, help="HuggingFace tokenizer ID (e.g. Qwen/Qwen3-1.7B)")
+    parser.add_argument("--bf16", action="store_true", help="Enable BF16 mixed-precision autocast")
+    parser.add_argument("--gradient-checkpointing", action="store_true", help="Enable per-layer activation checkpointing (< 14 GB VRAM on 2B)")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    teacher_path: Path
+    if args.teacher_gguf is not None:
+        teacher_path = Path(args.teacher_gguf)
+    elif args.synth_preset is not None:
+        teacher_path = out_dir / f"synth_teacher_{args.synth_preset}.gguf"
+        generate_synthetic_gguf(teacher_path, preset=args.synth_preset, seed=args.seed)
+    else:
+        raise ValueError("Provide either --teacher-gguf or --synth-preset")
+
+    hdr = BonsaiGgufReader(teacher_path)
+    t_cfg = hdr.to_config()
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+
+    stream = TokenBatchStream(
+        vocab_size=t_cfg.vocab_size,
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        jsonl_path=args.jsonl_corpus,
+        hf_dataset=args.hf_dataset,
+        hf_subset=args.hf_subset,
+        tokenizer_name=args.tokenizer,
+        seed=args.seed,
+        rank=rank,
+        world_size=world_size,
+        fixed_pool_batches=8 if (args.jsonl_corpus is None and args.hf_dataset is None) else None,
+    )
+    dcfg = DistillConfig(
+        stage=args.stage,
+        steps_stage1=args.steps,
+        steps_stage2=args.steps,
+        steps_stage3=args.steps,
+        lr_stage1=args.lr,
+        lr_stage2=args.lr,
+        lr_stage3=args.lr,
+        temperature=args.temperature,
+        lambda_hid=args.lambda_hid,
+        lambda_rad=args.lambda_rad,
+        chunk_size=args.chunk_size,
+        bpmax_shift_c=args.bpmax_shift_c,
+        bf16=args.bf16,
+        gradient_checkpointing=args.gradient_checkpointing,
+        device=args.device,
+    )
+
+    t0 = time.time()
+    student, reports, gguf_out, st_dir = run_distillation_pipeline(
+        teacher_gguf=teacher_path,
+        out_dir=out_dir,
+        dcfg=dcfg,
+        stream=stream,
+        student_init_gguf=args.student_gguf,
+    )
+    elapsed = time.time() - t0
+    if rank == 0:
+        prompt = [1, 2, 3, 4]
+        gen = greedy_generate(student, prompt, max_new_tokens=6)
+        spec_match = True
+        if student.mtp is not None:
+            s_gen, _ = speculative_generate_mtp(student, prompt, max_new_tokens=6, draft_k=2)
+            spec_match = s_gen == gen
+        print(
+            json.dumps(
+                {
+                    "elapsed_sec": round(elapsed, 3),
+                    "exported_gguf": str(gguf_out),
+                    "exported_safetensors": str(st_dir),
+                    "greedy_tokens": gen,
+                    "mtp_speculative_exact": spec_match,
+                    "stages": [
+                        {
+                            "stage": r.stage,
+                            "initial_loss": round(r.initial_loss, 6),
+                            "final_loss": round(r.final_loss, 6),
+                            "fold_max_abs_diff": r.fold_max_abs_diff,
+                        }
+                        for r in reports
+                    ],
+                },
+                indent=2,
+            )
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

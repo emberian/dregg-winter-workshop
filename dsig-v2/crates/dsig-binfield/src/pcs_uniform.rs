@@ -64,6 +64,15 @@
 
 use super::*;
 
+/// Minimum wholly uniform rows (`J = 16`) required for 128-bit hiding plans ([`UniformPlan::new`],
+/// [`UniformPlan::default_128`]). At `J = 8..10` the first-rank failure probability exceeds
+/// `2^-128` (`> 2^-65` at `J = 10`); for `J >= 16` it is bounded by `< 10 * 2^-256 < 2^-252`.
+pub const MIN_UNIFORM_ROWS_128: usize = 16;
+
+/// Minimum wholly uniform rows (`J = 8`) for toy/small-shape unit tests (`f0 = 4`, `rows = 16`).
+/// Never satisfies the 128-bit first-rank failure bound.
+pub const MIN_UNIFORM_ROWS_TOY: usize = 8;
+
 /// The layout of a table with uniform words and the opening's parameters on the coset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UniformPlan {
@@ -77,8 +86,13 @@ pub struct UniformPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UniformError {
     Pcs(BinPcsError),
+    /// The layout cannot accommodate the requested claim count and query budget
+    /// (`check_shape(claims.len(), max_queries)` is `None`): no coin draw can pass
+    /// [`UniformPlan::general_position`], so callers must fail immediately instead of retrying.
+    InfeasibleShape,
     /// The coins drawn are not in general position for this layout: the uniform words do not
-    /// provably explain the view. Depends on public values only.
+    /// provably explain the view. Depends on public values only; callers may redraw uniform words
+    /// and retry.
     GeneralPosition,
 }
 
@@ -341,16 +355,69 @@ impl Family {
 }
 
 impl UniformPlan {
+    /// Build a 128-bit hiding plan from explicit canonical [`BinPcsParams`] and `uniform_rows`.
+    /// Requires `uniform_rows >= MIN_UNIFORM_ROWS_128` (`16`), at least one data row with room
+    /// past its pad block (`pad_bits < row_bits`), and a feasible `general_position` shape for one
+    /// claim at `params.queries`.
+    pub fn from_params(params: BinPcsParams, uniform_rows: usize) -> Result<Self, BinPcsError> {
+        let canonical = params.canonical()?;
+        if params != canonical {
+            return Err(BinPcsError::Shape);
+        }
+        let pad_bits = (params.queries + 2).next_power_of_two().trailing_zeros() as usize;
+        let plan = Self { params, uniform_rows, pad_bits };
+        if uniform_rows < MIN_UNIFORM_ROWS_128
+            || uniform_rows >= plan.rows()
+            || pad_bits >= plan.row_bits()
+            || plan.check_shape(1, plan.params.queries).is_none()
+        {
+            return Err(BinPcsError::Size);
+        }
+        Ok(plan)
+    }
+
     /// The plan for a `2^bit_vars`-bit table at `target` with `uniform_rows` uniform rows: the
     /// transparent opening's parameters for that size on the coset `X^d0 + U^(0)`, and a pad block
     /// of `2^s` words a row, `s = ceil(log2(queries + 2))`. [`BinPcsError::Size`] when the rows
     /// are too short to hold a pad block and the columns [`Self::general_position`] works on, or
-    /// `uniform_rows` is below `8` (the first stage's polynomial needs `6`, and the check `8`).
+    /// `uniform_rows` is below [`MIN_UNIFORM_ROWS_128`] (`16`, required so first-rank failure is
+    /// `< 10 * 2^-256 < 2^-252` on 128-bit hiding plans).
     pub fn new(bit_vars: usize, target: BinTarget, uniform_rows: usize) -> Result<Self, BinPcsError> {
+        Self::from_params(BinPcsParams::for_target(bit_vars, target)?, uniform_rows)
+    }
+
+    /// Default 128-bit hiding plan for a `2^bit_vars`-bit table at `target`, pinning
+    /// `uniform_rows = MIN_UNIFORM_ROWS_128` (`J = 16`).
+    pub fn default_128(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
+        Self::new(bit_vars, target, MIN_UNIFORM_ROWS_128)
+    }
+
+    /// 128-bit hiding plan (`J = 16`) for slab tables of `2^bit_vars` bits: uses the shipped
+    /// [`BinPcsParams::for_target`] row for every size that fits its pad block (`bit_vars >= 20`),
+    /// and for `bit_vars == 19` (where the shipped rate-`1/8` row has `128` queries, filling the
+    /// whole `256`-word row) falls back to the canonical rate-`1/16`, `f0 = 5`, `final_vars = 8`,
+    /// `pow_bits = 8` shape so small `2^17`-bit hiding payloads fit in `2^19` bits
+    /// (`hiding.md` §5.2).
+    pub fn for_slab_128(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
+        if let Ok(plan) = Self::default_128(bit_vars, target) {
+            return Ok(plan);
+        }
+        if bit_vars == 19 {
+            let params = BinPcsParams::new_with_schedule(19, 4, vec![5], 8, target, 8)?;
+            return Self::from_params(params, MIN_UNIFORM_ROWS_128);
+        }
+        Err(BinPcsError::Size)
+    }
+
+    /// Toy/test constructor allowing `uniform_rows >= MIN_UNIFORM_ROWS_TOY` (`8`) for comparative
+    /// small-row measurements and unit tests only. Does **not** meet the 128-bit first-rank bound
+    /// when `uniform_rows < MIN_UNIFORM_ROWS_128`.
+    #[cfg(test)]
+    pub(super) fn new_toy_for_test(bit_vars: usize, target: BinTarget, uniform_rows: usize) -> Result<Self, BinPcsError> {
         let params = BinPcsParams::for_target(bit_vars, target)?;
         let pad_bits = (params.queries + 2).next_power_of_two().trailing_zeros() as usize;
         let plan = Self { params, uniform_rows, pad_bits };
-        if uniform_rows < 8 || uniform_rows >= plan.rows() || plan.check_shape(1, plan.params.queries).is_none() {
+        if uniform_rows < MIN_UNIFORM_ROWS_TOY || uniform_rows >= plan.rows() || plan.check_shape(1, plan.params.queries).is_none() {
             return Err(BinPcsError::Size);
         }
         Ok(plan)
@@ -396,6 +463,15 @@ impl UniformPlan {
         ((table_index & ((1 << self.row_bits()) - 1)) << self.f0()) | (table_index >> self.row_bits())
     }
 
+    /// The inverse of [`Self::code_index`]: the table index of the word committed at `code_index`.
+    pub fn table_index(&self, code_index: usize) -> usize {
+        debug_assert!(code_index >> self.params.word_vars == 0, "code_index out of range");
+        let f0 = self.f0();
+        let u = code_index & ((1 << f0) - 1);
+        let y = code_index >> f0;
+        (u << self.row_bits()) | y
+    }
+
     /// A point of the table (six bit variables, then the word variables in table order) as a point
     /// of the committed table.
     pub fn code_point(&self, z: &[BinExt]) -> Vec<BinExt> {
@@ -424,8 +500,13 @@ impl UniformPlan {
     }
 
     /// Open evaluation claims (points of the table, in table order) and a claim on the table's
-    /// words (table indices), after checking that the coins drawn are in general position
+    /// words (table indices), after checking that the `(claims.len(), max_queries)` shape is
+    /// feasible ([`Self::check_shape`]) and that the coins drawn are in general position
     /// ([`Self::general_position`]).
+    ///
+    /// Returns [`UniformError::InfeasibleShape`] immediately (before opening or mutating `t`) when
+    /// the layout cannot accommodate `claims.len()` at `self.params.queries`, so callers retrying
+    /// on [`UniformError::GeneralPosition`] never spin on an infeasible shape.
     pub fn open(
         &self,
         state: &BinProverState,
@@ -433,19 +514,62 @@ impl UniformPlan {
         words: Option<&WordClaim>,
         t: &mut BinTranscript,
     ) -> Result<BinPcsProof, UniformError> {
+        self.open_inner(None, state, claims, words, t).map(|(p, _)| p)
+    }
+
+    /// [`Self::open`] for an opening inside a proof that already bound `bound` (`Binding::InProof`,
+    /// `wire.md` §2.3, `hiding.md` §8 item 5): absorbs no statement words and flushes the duplex
+    /// to a block boundary before the lane evaluations.
+    pub fn open_bound(
+        &self,
+        bound: &BoundStatement,
+        state: &BinProverState,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<BinPcsProof, UniformError> {
+        self.open_inner(Some(bound), state, claims, words, t).map(|(p, _)| p)
+    }
+
+    /// [`Self::open_bound`], also returning the drawn [`OpeningCoins`].
+    pub fn open_bound_with_coins(
+        &self,
+        bound: &BoundStatement,
+        state: &BinProverState,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<(BinPcsProof, OpeningCoins), UniformError> {
+        self.open_inner(Some(bound), state, claims, words, t)
+    }
+
+    fn open_inner(
+        &self,
+        bound: Option<&BoundStatement>,
+        state: &BinProverState,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<(BinPcsProof, OpeningCoins), UniformError> {
         if claims.iter().any(|(z, _)| z.len() != self.params.bit_vars) {
             return Err(BinPcsError::Claims.into());
         }
         if words.is_some_and(|w| w.terms.iter().any(|&(i, _)| i >> self.params.word_vars != 0 || self.is_uniform(i))) {
             return Err(BinPcsError::Claims.into());
         }
+        if self.check_shape(claims.len(), self.params.queries).is_none() {
+            return Err(UniformError::InfeasibleShape);
+        }
         let claims = self.code_claims(claims);
         let words = words.map(|w| self.code_words(w));
-        let (proof, coins) = open_with_coins(&self.params, state, &claims, words.as_ref(), t)?;
+        let (proof, coins) = match bound {
+            Some(b) => open_bound_with_coins(b, state, &claims, words.as_ref(), t)?,
+            None => open_with_coins(&self.params, state, &claims, words.as_ref(), t)?,
+        };
         if !self.general_position(&claims, words.as_ref(), &coins) {
             return Err(UniformError::GeneralPosition);
         }
-        Ok(proof)
+        Ok((proof, coins))
     }
 
     pub fn verify(
@@ -469,15 +593,36 @@ impl UniformPlan {
         }
     }
 
+    /// [`Self::verify`] for an opening inside a proof that already bound `bound` (`Binding::InProof`).
+    pub fn verify_bound(
+        &self,
+        bound: &BoundStatement,
+        commitment: &BinCommitment,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        proof: &BinPcsProof,
+        t: &mut BinTranscript,
+    ) -> Result<(), BinPcsError> {
+        if claims.iter().any(|(z, _)| z.len() != self.params.bit_vars) {
+            return Err(BinPcsError::Claims);
+        }
+        if words.is_some_and(|w| w.terms.iter().any(|&(i, _)| i >> self.params.word_vars != 0 || self.is_uniform(i))) {
+            return Err(BinPcsError::Claims);
+        }
+        let claims = self.code_claims(claims);
+        let words = words.map(|w| self.code_words(w));
+        verify_bound_with_words(bound, commitment, &claims, words.as_ref(), proof, t)
+    }
+
     /// The numbers of [`Self::general_position`] for `claims` evaluation claims and `opened`
     /// opened fibers: the degree bound `D` of the syzygies it uses, how many multiples `w^j` of
     /// each, and `log2` of the columns of the rows it works on; `None` when the pad block or the
     /// row is too short.
-    fn check_shape(&self, claims: usize, opened: usize) -> Option<(usize, usize, usize)> {
+    pub fn check_shape(&self, claims: usize, opened: usize) -> Option<(usize, usize, usize)> {
         if opened > 1 << self.pad_bits {
             return None;
         }
-        let need = 320 * claims + 20 * self.f0();
+        let need = 320usize.checked_mul(claims)?.checked_add(20usize.checked_mul(self.f0())?)?;
         let j = self.uniform_rows;
         // The syzygies of a `5 x J` pencil in general position are generated in degrees up to
         // `ceil(5 / (J - 5))` by `J - 5` of them; the check takes generators of every syzygy of
@@ -485,8 +630,9 @@ impl UniformPlan {
         // span the rounds: measured, `80` of `100` words at `J = 16`.)
         let per_column = j.checked_sub(5).filter(|&p| p > 0)?;
         let deg = 5usize.div_ceil(per_column) + 1;
-        let multiples = (need + 24).div_ceil(per_column);
-        let col_bits = (opened + multiples + deg).next_power_of_two().trailing_zeros() as usize;
+        let multiples = need.checked_add(24)?.div_ceil(per_column);
+        let total = opened.checked_add(multiples)?.checked_add(deg)?;
+        let col_bits = total.checked_next_power_of_two()?.trailing_zeros() as usize;
         (col_bits <= self.row_bits()).then_some((deg, multiples, col_bits))
     }
 
@@ -654,6 +800,424 @@ impl UniformPlan {
     }
 }
 
+/// Right-inverse of a full-row-rank `m x n` matrix `rows` (`m <= n`) over `GF(2^64)`:
+/// returns `inv` (`n x m`, stored as `n` rows of length `m` — i.e. `x[col] = sum_r inv[col][r] * rhs[r]`)
+/// such that `rows * x == rhs`, or `None` if `rows` has rank `< m`.
+fn right_inverse(rows: &[Vec<GF2_64>], n: usize) -> Option<Vec<Vec<GF2_64>>> {
+    let m = rows.len();
+    let mut aug: Vec<Vec<GF2_64>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let mut v = Vec::with_capacity(n + m);
+            v.extend_from_slice(&row[..n]);
+            v.resize(n + m, GF2_64::ZERO);
+            v[n + i] = GF2_64::ONE;
+            v
+        })
+        .collect();
+    let pivots = eliminate(&mut aug, n);
+    if pivots.len() != m {
+        return None;
+    }
+    let mut inv = vec![vec![GF2_64::ZERO; m]; n];
+    for (r, &p) in pivots.iter().enumerate() {
+        inv[p].copy_from_slice(&aug[r][n..]);
+    }
+    Some(inv)
+}
+
+/// Divide a polynomial `poly` in the step-`f0` novel basis by `(w - root)` using `scales =
+/// subs.times_y_scales(f0, m)` (`poly.len() <= (1 << m) + 1`). Returns `None` if `poly(root) != 0`.
+fn divide_novel_by_linear(poly: &[BinExt], root: GF2_64, scales: &[GF2_64]) -> Option<Vec<BinExt>> {
+    let d = poly.len().checked_sub(1)?;
+    let mut rem = poly.to_vec();
+    let mut q = vec![BinExt::ZERO; d];
+    for i in (0..d).rev() {
+        let t = i.trailing_ones() as usize;
+        let qi = rem[i + 1].mul_gf64(scales[t].inverse());
+        q[i] = qi;
+        if qi != BinExt::ZERO {
+            rem[i] ^= qi.mul_gf64(root);
+            rem[i + 1] ^= qi.mul_gf64(scales[t]);
+            for r in 0..t {
+                let target = i & !((1usize << r) - 1);
+                let term = if r == 0 { qi } else { qi.mul_gf64(scales[r]) };
+                rem[target] ^= term;
+            }
+        }
+    }
+    (rem[0] == BinExt::ZERO).then_some(q)
+}
+
+/// Exact three-step opening-view shift solver at fixed coins (`hiding.md` §5.1, §5.5): given any
+/// table difference `delta_data` (table index order, zero on uniform words, satisfying
+/// `WordClaim(delta_data) = 0`), computes a shift `delta_u` supported solely on the plan's uniform
+/// words such that `delta_data ^ delta_u` has zero opened stage-0 fibers `F`, zero stage-1
+/// polynomial `S`, and zero lanes + first-stage rounds `LR`. Also yields basis vectors of
+/// `ker(V_open)` supported on the plan's uniform words (used by whole-proof two-witness tests).
+#[doc(hidden)]
+pub struct UniformShiftSolver {
+    plan: UniformPlan,
+    code_claims: Vec<(Vec<BinExt>, BinExt)>,
+    code_words: Option<WordClaim>,
+    coins: OpeningCoins,
+    subs: Subspaces,
+    /// `eq(y_vec(o_qi), y)` for each opened fiber `qi < q` and column `y < row_len`.
+    fiber_eqs: Vec<Vec<GF2_64>>,
+    /// Right-inverse of the pad-block matrix (`pad_len x q`).
+    pad_rinv: Vec<Vec<GF2_64>>,
+    /// Null space of the pad-block matrix (`pad_len - q` vectors of length `pad_len`).
+    pad_null: Vec<Vec<GF2_64>>,
+    /// `V(w) = prod_{o in queries} (w - w_o)` in the step-`f0` novel basis (length `row_len`).
+    v_poly: Vec<GF2_64>,
+    /// `subs.times_y_scales(f0, row_bits)`.
+    row_scales: Vec<GF2_64>,
+    /// Minimal degree bound `n0 = ceil(5 / (J - 5))` and right-inverse of `pencil(weights, n0)`.
+    n0: usize,
+    pencil_rinv: Vec<Vec<GF2_64>>,
+    /// Step-3 family and augmented echelon basis `(reduced_view, pivot_col, member_coeffs)`.
+    family: Family,
+    lr_rows: Vec<(Vec<GF2_64>, usize, Vec<(usize, GF2_64)>)>,
+}
+
+impl UniformShiftSolver {
+    /// Precompute the linear-algebraic inverse maps at `coins` (`claims` and `words` in table
+    /// order). Returns `None` if `coins` are not in general position.
+    pub fn new(
+        plan: &UniformPlan,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        coins: &OpeningCoins,
+    ) -> Option<Self> {
+        let code_claims = plan.code_claims(claims);
+        let code_words = words.map(|w| plan.code_words(w));
+        let family = plan.family(&code_claims, code_words.as_ref(), coins)?;
+        let (f0, row_bits, j) = (plan.f0(), plan.row_bits(), plan.uniform_rows);
+        let (row_len, pad_len) = (1usize << row_bits, 1usize << plan.pad_bits);
+        let subs = plan.params.subspaces(plan.params.word_vars + 1);
+        let q = coins.queries.len();
+
+        // Step 1 precomputation: for each opened fiber `o`, `eq_gf64(y_vec(o), y)` over `y < row_len`.
+        let fiber_eqs: Vec<Vec<GF2_64>> = coins
+            .queries
+            .iter()
+            .map(|&o| {
+                let mut eq = vec![GF2_64::ONE];
+                for t in 0..row_bits {
+                    let yt = subs.point(f0 + t, o >> t);
+                    let one_y = GF2_64::ONE ^ yt;
+                    let mut next = Vec::with_capacity(eq.len() * 2);
+                    next.extend(eq.iter().map(|&v| v * one_y));
+                    next.extend(eq.iter().map(|&v| v * yt));
+                    eq = next;
+                }
+                eq
+            })
+            .collect();
+        let pad_mat: Vec<Vec<GF2_64>> = fiber_eqs.iter().map(|row| row[..pad_len].to_vec()).collect();
+        let pad_rinv = right_inverse(&pad_mat, pad_len)?;
+        let pad_null = null_space(pad_mat, pad_len);
+
+        // Step 2 precomputation: `V(w)` in step-`f0` novel basis of length `row_len`, and `R_pencil`.
+        let row_scales = subs.times_y_scales(f0, row_bits);
+        let mut v_poly = vec![GF2_64::ZERO; row_len];
+        v_poly[0] = GF2_64::ONE;
+        for &o in &coins.queries {
+            let w_o = subs.point(f0, o);
+            let lifted: Vec<BinExt> = v_poly.iter().map(|&x| BinExt::from_gf64(x)).collect();
+            let shifted: Vec<GF2_64> = times_y(&lifted, &row_scales).iter().map(|e| e.0[0]).collect();
+            v_poly.iter_mut().zip(&shifted).for_each(|(a, &b)| *a = (*a * w_o) ^ b);
+        }
+        let n0 = 5usize.div_ceil(j - 5);
+        let pencil_mat = UniformPlan::pencil(&family.weights, n0);
+        let pencil_rinv = right_inverse(&pencil_mat, j * n0)?;
+
+        // Step 3 precomputation: augmented echelon of `family.view(m)` up to rank `need - 5`.
+        let need = 320 * claims.len() + 20 * f0;
+        let target_rank = need - 5;
+        let mut lr_rows: Vec<(Vec<GF2_64>, usize, Vec<(usize, GF2_64)>)> = Vec::with_capacity(target_rank);
+        for m in 0..family.members.len() {
+            let mut v = family.view(m);
+            let mut comb: Vec<(usize, GF2_64)> = vec![(m, GF2_64::ONE)];
+            for (row, p, rcomb) in &lr_rows {
+                let p = *p;
+                let f = v[p];
+                if f != GF2_64::ZERO {
+                    v[p..].iter_mut().zip(&row[p..]).for_each(|(a, &b)| *a ^= f * b);
+                    for &(rm, rc) in rcomb {
+                        if let Some(slot) = comb.iter_mut().find(|(idx, _)| *idx == rm) {
+                            slot.1 ^= f * rc;
+                        } else {
+                            comb.push((rm, f * rc));
+                        }
+                    }
+                }
+            }
+            if let Some(p) = v.iter().position(|&x| x != GF2_64::ZERO) {
+                let inv = v[p].inverse();
+                v[p..].iter_mut().for_each(|x| *x = *x * inv);
+                comb.retain(|(_, c)| *c != GF2_64::ZERO);
+                comb.iter_mut().for_each(|(_, c)| *c = *c * inv);
+                lr_rows.push((v, p, comb));
+                if lr_rows.len() == target_rank {
+                    break;
+                }
+            }
+        }
+        if lr_rows.len() != target_rank {
+            return None;
+        }
+        let _ = q;
+        Some(Self {
+            plan: plan.clone(),
+            code_claims,
+            code_words,
+            coins: coins.clone(),
+            subs,
+            fiber_eqs,
+            pad_rinv,
+            pad_null,
+            v_poly,
+            row_scales,
+            n0,
+            pencil_rinv,
+            family,
+            lr_rows,
+        })
+    }
+
+    fn times_w_row(&self, p: &[GF2_64]) -> Vec<GF2_64> {
+        let lifted: Vec<BinExt> = p.iter().map(|&x| BinExt::from_gf64(x)).collect();
+        times_y(&lifted, &self.row_scales).iter().map(|e| e.0[0]).collect()
+    }
+
+    /// Compute `delta_u_rows` (table index order, supported ONLY on the `J` uniform rows) that
+    /// cancels `S` and `LR` of `delta_1` (table index order, zero on uniform rows, with `F(delta_1) == 0`).
+    fn solve_uniform_rows(&self, delta_1: &[u64]) -> Option<Vec<u64>> {
+        let (f0, row_bits, rows, j) = (self.plan.f0(), self.plan.row_bits(), self.plan.rows(), self.plan.uniform_rows);
+        let row_len = 1usize << row_bits;
+        let n_words = 1usize << self.plan.params.word_vars;
+        let folds = &self.coins.folds[..f0];
+        let phi = PhiLut::new(&powers_alpha(self.coins.ring_alpha));
+        let mut power = BinExt::ONE;
+        let monos: Vec<(StreamingEq, BinExt)> = self
+            .code_claims
+            .iter()
+            .map(|(z, _)| {
+                let m = (StreamingEq::new_monomial(&z[6..]), power);
+                power *= self.coins.eta;
+                m
+            })
+            .collect();
+        let dual = self.code_words.as_ref().map(|w| w.dual(power));
+
+        // Step 2: compute `S(delta_1)`, divide by `V(w)`, solve pencil `sum_v (c_v0 + c_v1 w) e_v = T`.
+        let mut coeffs_1: Vec<GF2_64> = (0..n_words).map(|c| GF2_64(delta_1[self.plan.table_index(c)])).collect();
+        mobius_gf64(&mut coeffs_1);
+        let (_, s_poly) = first_stage(&coeffs_1, &monos, &phi, dual.as_ref(), folds, &self.subs);
+        let mut t_novel = s_poly;
+        for &o in &self.coins.queries {
+            t_novel = divide_novel_by_linear(&t_novel, self.subs.point(f0, o), &self.row_scales)?;
+        }
+        // Convert `t_novel` (degree `<= n_t = row_len - q`) to `w`-power basis `t_pow[0..=n_t]`.
+        let mut t_pow = Vec::with_capacity(t_novel.len());
+        let mut cur = t_novel;
+        loop {
+            t_pow.push(cur[0]);
+            if cur.len() == 1 {
+                break;
+            }
+            cur[0] = BinExt::ZERO;
+            cur = divide_novel_by_linear(&cur, GF2_64::ZERO, &self.row_scales)?;
+        }
+        let n_t = t_pow.len() - 1;
+        let n0 = self.n0;
+        let mut e_rows = vec![vec![GF2_64::ZERO; n_t.max(n0)]; j];
+        let apply_pencil = |rhs: &[GF2_64], shift: usize, e_rows: &mut [Vec<GF2_64>]| {
+            for d in 0..n0 {
+                for v in 0..j {
+                    let col = d * j + v;
+                    let val = self.pencil_rinv[col]
+                        .iter()
+                        .zip(rhs)
+                        .fold(GF2_64::ZERO, |acc, (&a, &b)| acc ^ (a * b));
+                    if val != GF2_64::ZERO {
+                        e_rows[v][shift + d] ^= val;
+                    }
+                }
+            }
+        };
+        if n_t > n0 {
+            let mut rhs = vec![GF2_64::ZERO; 5 * (n0 + 1)];
+            for shift in (1..=n_t - n0).rev() {
+                let top = t_pow[shift + n0];
+                if top != BinExt::ZERO {
+                    rhs.fill(GF2_64::ZERO);
+                    rhs[5 * n0..5 * (n0 + 1)].copy_from_slice(&top.0);
+                    apply_pencil(&rhs, shift, &mut e_rows);
+                }
+            }
+        }
+        let mut rhs0 = vec![GF2_64::ZERO; 5 * (n0 + 1)];
+        for d in 0..=n0.min(n_t) {
+            rhs0[5 * d..5 * (d + 1)].copy_from_slice(&t_pow[d].0);
+        }
+        apply_pencil(&rhs0, 0, &mut e_rows);
+
+        // Convert `e_v(w)` to novel-basis `V(w) * e_v(w)` via Horner's rule and add directly into
+        // `coeffs_2` (which lives in full-table novel-basis coefficient space `(y << f0) | u`).
+        let mut u_novel = vec![vec![GF2_64::ZERO; row_len]; j];
+        let mut coeffs_2 = coeffs_1;
+        for v in 0..j {
+            let mut row = vec![GF2_64::ZERO; row_len];
+            for &coef in e_rows[v].iter().rev() {
+                row = self.times_w_row(&row);
+                if coef != GF2_64::ZERO {
+                    for i in 0..row_len {
+                        row[i] ^= coef * self.v_poly[i];
+                    }
+                }
+            }
+            let u = rows - j + v;
+            for y in 0..row_len {
+                coeffs_2[(y << f0) | u] ^= row[y];
+            }
+            u_novel[v] = row;
+        }
+
+        // Step 3: compute `LR(coeffs_2)` and cancel with `self.lr_rows`.
+        let mut lr = Vec::with_capacity(320 * self.code_claims.len() + 20 * f0);
+        for (z, _) in &self.code_claims {
+            let lanes = lane_evals_by(n_words, 1, |c| coeffs_2[c].0, &StreamingEq::new_monomial(&z[6..]))[0];
+            lr.extend(pack_lanes(&lanes));
+        }
+        let (rounds_2, s_2) = first_stage(&coeffs_2, &monos, &phi, dual.as_ref(), folds, &self.subs);
+        if s_2.iter().any(|&x| x != BinExt::ZERO) {
+            return None;
+        }
+        lr.extend(rounds_2.iter().flatten().flat_map(|e| e.0));
+
+        let mut member_scales = vec![GF2_64::ZERO; self.family.members.len()];
+        for (row, p, rcomb) in &self.lr_rows {
+            let p = *p;
+            let f = lr[p];
+            if f != GF2_64::ZERO {
+                lr[p..].iter_mut().zip(&row[p..]).for_each(|(a, &b)| *a ^= f * b);
+                for &(rm, rc) in rcomb {
+                    member_scales[rm] ^= f * rc;
+                }
+            }
+        }
+        if lr.iter().any(|&x| x != GF2_64::ZERO) {
+            return None;
+        }
+
+        for (m, &scale) in member_scales.iter().enumerate() {
+            if scale == GF2_64::ZERO {
+                continue;
+            }
+            let (g, e) = self.family.members[m];
+            let (sigma, d) = &self.family.generators[g];
+            for (at, &s) in sigma[..d * j].iter().enumerate() {
+                if s != GF2_64::ZERO {
+                    let c = scale * s;
+                    let v = at % j;
+                    let vw = &self.family.vw[e + at / j];
+                    for (dst, &src) in u_novel[v].iter_mut().zip(vw) {
+                        *dst ^= c * src;
+                    }
+                }
+            }
+        }
+
+        // Convert full-table novel-basis coefficients `u_novel` (supported only on the upper set
+        // `rows - j .. rows` of row indices) back to table values via full `mobius_gf64`.
+        let mut u_coeffs = vec![GF2_64::ZERO; n_words];
+        for v in 0..j {
+            let u = rows - j + v;
+            for y in 0..row_len {
+                u_coeffs[(y << f0) | u] = u_novel[v][y];
+            }
+        }
+        mobius_gf64(&mut u_coeffs);
+        let mut delta_u_rows = vec![0u64; n_words];
+        for (c, &w) in u_coeffs.iter().enumerate() {
+            delta_u_rows[self.plan.table_index(c)] = w.0;
+        }
+        Some(delta_u_rows)
+    }
+
+    /// Compute `delta_u` (table index order, zero on `!is_uniform(i)`) cancelling the opening's
+    /// `(F, S, LR)` on `delta_data`.
+    pub fn explain_shift(&self, delta_data: &[u64]) -> Option<Vec<u64>> {
+        let (row_bits, rows, j) = (self.plan.row_bits(), self.plan.rows(), self.plan.uniform_rows);
+        let (data_rows, row_len, pad_len) = (rows - j, 1usize << row_bits, 1usize << self.plan.pad_bits);
+        let n_words = 1usize << self.plan.params.word_vars;
+        assert_eq!(delta_data.len(), n_words);
+        let mut delta_1 = delta_data.to_vec();
+        let mut delta_u = vec![0u64; n_words];
+        // Step 1: per data row, solve pad block to cancel every opened fiber.
+        for u in 0..data_rows {
+            let base = u << row_bits;
+            let row = &delta_data[base..base + row_len];
+            if row.iter().all(|&w| w == 0) {
+                continue;
+            }
+            let rhs: Vec<GF2_64> = self
+                .fiber_eqs
+                .iter()
+                .map(|eq| {
+                    row.iter()
+                        .zip(eq)
+                        .fold(GF2_64::ZERO, |acc, (&w, &e)| if w == 0 { acc } else { acc ^ (GF2_64(w) * e) })
+                })
+                .collect();
+            for y in 0..pad_len {
+                let p = self.pad_rinv[y]
+                    .iter()
+                    .zip(&rhs)
+                    .fold(GF2_64::ZERO, |acc, (&a, &b)| acc ^ (a * b));
+                delta_u[base + y] = p.0;
+                delta_1[base + y] ^= p.0;
+            }
+        }
+        let u_rows = self.solve_uniform_rows(&delta_1)?;
+        for i in 0..n_words {
+            delta_u[i] ^= u_rows[i];
+        }
+        Some(delta_u)
+    }
+
+    /// Return up to `max_count` linearly independent kernel vectors of `V_open` supported solely on
+    /// the plan's uniform words (nonzero in data rows' pad blocks and compensated in the uniform
+    /// rows so `F = 0`, `S = 0`, `LR = 0`).
+    pub fn pad_kernel_shifts(&self, max_count: usize) -> Option<Vec<Vec<u64>>> {
+        let (row_bits, rows, j) = (self.plan.row_bits(), self.plan.rows(), self.plan.uniform_rows);
+        let data_rows = rows - j;
+        let n_words = 1usize << self.plan.params.word_vars;
+        let mut out = Vec::new();
+        for p in &self.pad_null {
+            for u in 0..data_rows {
+                if out.len() >= max_count {
+                    return Some(out);
+                }
+                let mut delta_1 = vec![0u64; n_words];
+                let base = u << row_bits;
+                for (y, &w) in p.iter().enumerate() {
+                    delta_1[base + y] = w.0;
+                }
+                let u_rows = self.solve_uniform_rows(&delta_1)?;
+                for i in 0..n_words {
+                    delta_1[i] ^= u_rows[i];
+                }
+                out.push(delta_1);
+            }
+        }
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,7 +1239,7 @@ mod tests {
     ///    inside `code_point`'s `split_at`.
     #[test]
     fn uniform_plan_rejects_aliased_out_of_range_uniform_and_short_claims() {
-        let plan = UniformPlan::new(21, BinTarget::Classical128, 8).unwrap();
+        let plan = UniformPlan::new(21, BinTarget::Classical128, MIN_UNIFORM_ROWS_128).unwrap();
         let k = plan.params.word_vars;
         assert!(plan.row_bits() > plan.f0(), "unmasked >> row_bits aliases into < 2^word_vars");
 
@@ -735,5 +1299,167 @@ mod tests {
         assert!(std::panic::catch_unwind(|| plan.code_point(&short_claims[0].0)).is_err(), "code_point itself panics on len 3");
         assert_eq!(plan.open(&state, &short_claims, None, &mut BinTranscript::new(b"short")), Err(BinPcsError::Claims.into()));
         assert_eq!(plan.verify(&commitment, &short_claims, None, &honest_proof, &mut BinTranscript::new(b"short")), Err(BinPcsError::Claims));
+    }
+
+    /// 128-bit hiding plans pin `J >= 16` (`MIN_UNIFORM_ROWS_128`) so the first-rank failure
+    /// probability stays `< 10 * 2^-256 < 2^-252`; `J < 16` (including `J = 8..10` where failure
+    /// exceeds `2^-128`) is rejected by `UniformPlan::new`.
+    #[test]
+    fn uniform_plan_pins_min_16_rows_for_128bit_targets() {
+        for target in [BinTarget::Classical128, BinTarget::Qrom128] {
+            for j in [0usize, 1, 7, 8, 9, 10, 15] {
+                assert_eq!(UniformPlan::new(21, target, j), Err(BinPcsError::Size), "{target:?} J={j}");
+            }
+            let plan = UniformPlan::default_128(21, target).unwrap();
+            assert_eq!(plan.uniform_rows, MIN_UNIFORM_ROWS_128);
+            assert_eq!(UniformPlan::new(21, target, 16), Ok(plan.clone()));
+            assert_eq!(UniformPlan::new(21, target, plan.rows()), Err(BinPcsError::Size));
+        }
+    }
+
+    /// An infeasible multi-claim small-table shape (`check_shape(claims.len(), max_queries) == None`)
+    /// must return `Err(UniformError::InfeasibleShape)` immediately before opening or mutating the
+    /// transcript, so a retry loop on `UniformError::GeneralPosition` exits in 1 attempt instead of
+    /// hanging indefinitely.
+    #[test]
+    fn uniform_plan_infeasible_multi_claim_shape_fails_immediately_without_retry_spin() {
+        let plan = UniformPlan::default_128(21, BinTarget::Classical128).unwrap();
+        // `row_bits = 10` (`1024` words/row), `queries = 179`, `J = 16` (`per_column = 11`):
+        // 40 claims need `multiples = ceil((320 * 40 + 100 + 24) / 11) = 1175 > 1024`.
+        let n_claims = 40usize;
+        assert!(plan.check_shape(1, plan.params.queries).is_some());
+        assert!(plan.check_shape(n_claims, plan.params.queries).is_none());
+
+        let k = plan.params.word_vars;
+        let data = vec![0u64; 1usize << k];
+        let mut u_seed = SplitMix64::new(0x1234);
+        let (_commitment, state) = plan.commit(&data, || u_seed.next_u64());
+
+        let mut rng = SplitMix64::new(0x5678);
+        let many_claims: Vec<(Vec<BinExt>, BinExt)> = (0..n_claims)
+            .map(|_| ((0..plan.params.bit_vars).map(|_| rand_ext(&mut rng)).collect(), BinExt::ZERO))
+            .collect();
+
+        let mut t = BinTranscript::new(b"infeasible-retry");
+        let before_challenge = t.clone().challenge_ext();
+        let mut attempts = 0usize;
+        let res = loop {
+            attempts += 1;
+            assert!(attempts <= 2, "infeasible shape must not spin in retry loop");
+            match plan.open(&state, &many_claims, None, &mut t) {
+                Err(UniformError::GeneralPosition) => continue,
+                other => break other,
+            }
+        };
+        assert_eq!(attempts, 1);
+        assert_eq!(res, Err(UniformError::InfeasibleShape));
+        assert_eq!(t.challenge_ext(), before_challenge, "transcript must be untouched on InfeasibleShape");
+    }
+
+    #[test]
+    fn uniform_plan_for_slab_128_small_rate16_bound_and_shift_solver() {
+        // `bit_vars = 19` uses the rate-1/16, f0 = 5, J = 16 plan with 2048 data words (2^17 bits).
+        let plan = UniformPlan::for_slab_128(19, BinTarget::Classical128).unwrap();
+        assert_eq!(plan.uniform_rows, MIN_UNIFORM_ROWS_128);
+        assert_eq!(plan.params.log_inv_rate, 4);
+        assert_eq!(plan.f0(), 5);
+        assert_eq!(plan.pad_bits, 7);
+        assert_eq!(plan.data_words(), 2048);
+        assert_eq!(plan.params.canonical().unwrap(), plan.params);
+        // `code_index` and `table_index` are exact inverses.
+        let n_words = 1usize << plan.params.word_vars;
+        for i in 0..n_words {
+            assert_eq!(plan.table_index(plan.code_index(i)), i);
+        }
+        // `bit_vars = 20` uses the shipped plan row for both Classical128 and Qrom128.
+        for target in [BinTarget::Classical128, BinTarget::Qrom128] {
+            let p20 = UniformPlan::for_slab_128(20, target).unwrap();
+            assert_eq!(p20, UniformPlan::default_128(20, target).unwrap());
+            assert!(p20.data_words() > 0);
+        }
+
+        // Bound inside-proof opening (`open_bound` / `verify_bound`) + `UniformShiftSolver` exact view equality.
+        let mut rng = SplitMix64::new(0x5A19);
+        let data_a: Vec<u64> = (0..n_words).map(|i| if plan.is_uniform(i) { 0 } else { rng.next_u64() }).collect();
+        let mut data_b: Vec<u64> = (0..n_words).map(|i| if plan.is_uniform(i) { 0 } else { rng.next_u64() }).collect();
+        // Pick 10 free words for a WordClaim and make `data_b` satisfy the same WordClaim value by adjusting one word.
+        let free: Vec<usize> = (0..n_words).filter(|&i| !plan.is_uniform(i)).take(10).collect();
+        let mut w_terms: Vec<(usize, BinExt)> = free.iter().map(|&i| (i, rand_ext(&mut rng))).collect();
+        // Make `data_a` and `data_b` match on the 10 word-claim words so `WordClaim(delta_data) == 0`.
+        for &idx in &free {
+            data_b[idx] = data_a[idx];
+        }
+        let mut u_seed = SplitMix64::new(0x1111);
+        let full_a: Vec<u64> = (0..n_words).map(|i| if plan.is_uniform(i) { u_seed.next_u64() } else { data_a[i] }).collect();
+        let code_a: Vec<u64> = (0..n_words).map(|c| full_a[plan.table_index(c)]).collect();
+        let (comm_a, state_a) = commit(&plan.params, &code_a);
+
+        let z: Vec<BinExt> = (0..plan.params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+        let claims = vec![(z.clone(), crate::poly::mle_eval_bits(&full_a, &z))];
+        let wc_val = w_terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(full_a[i])));
+        let words = WordClaim { terms: w_terms.drain(..).collect(), value: wc_val };
+
+        let bind_hdr = |t: &mut BinTranscript, comm: &BinCommitment| {
+            t.absorb_words(b"hdr", &plan.params.descriptor_words());
+            t.absorb_digest(b"root", &comm.root);
+            BoundStatement::new(&plan.params, comm)
+        };
+        let mut tp = BinTranscript::new(b"bound-uniform");
+        let bound_p = bind_hdr(&mut tp, &comm_a);
+        let (proof_a, coins) = plan.open_bound_with_coins(&bound_p, &state_a, &claims, Some(&words), &mut tp).expect("general position");
+        let mut tv = BinTranscript::new(b"bound-uniform");
+        let bound_v = bind_hdr(&mut tv, &comm_a);
+        plan.verify_bound(&bound_v, &comm_a, &claims, Some(&words), &proof_a, &mut tv).unwrap();
+
+        // False WordClaim value is refused directly with `Sumcheck`.
+        let mut bad_words = words.clone();
+        bad_words.value ^= BinExt::ONE;
+        let mut tv_bad = BinTranscript::new(b"bound-uniform");
+        let bound_bad = bind_hdr(&mut tv_bad, &comm_a);
+        assert_eq!(plan.verify_bound(&bound_bad, &comm_a, &claims, Some(&bad_words), &proof_a, &mut tv_bad), Err(BinPcsError::Sumcheck));
+
+        // Exact shift solver: compute `delta_u` so `full_b = data_b ^ u_b` has IDENTICAL `(F, S, LR)` to `full_a`!
+        let solver = UniformShiftSolver::new(&plan, &claims, Some(&words), &coins).expect("solver");
+        let delta_data: Vec<u64> = (0..n_words).map(|i| if plan.is_uniform(i) { 0 } else { data_a[i] ^ data_b[i] }).collect();
+        let delta_u = solver.explain_shift(&delta_data).expect("shift exists");
+        assert!((0..n_words).all(|i| plan.is_uniform(i) || delta_u[i] == 0), "shift touches only uniform words");
+        let full_b: Vec<u64> = (0..n_words).map(|i| if plan.is_uniform(i) { full_a[i] ^ delta_u[i] } else { data_b[i] }).collect();
+        // Check `full_b` has the exact same evaluation at `z`, same opened stage-0 fibers, same lanes, rounds, and stage-1 poly!
+        assert_eq!(crate::poly::mle_eval_bits(&full_b, &z), claims[0].1);
+        let code_b: Vec<u64> = (0..n_words).map(|c| full_b[plan.table_index(c)]).collect();
+        let (_, state_b) = commit(&plan.params, &code_b);
+        let f0_w = 1usize << plan.f0();
+        for &o in &coins.queries {
+            assert_eq!(&state_a.code0[o * f0_w..(o + 1) * f0_w], &state_b.code0[o * f0_w..(o + 1) * f0_w], "fiber {o}");
+        }
+        let code_claims = plan.code_claims(&claims);
+        let code_words = plan.code_words(&words);
+        let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
+        let monos = vec![(StreamingEq::new_monomial(&code_claims[0].0[6..]), BinExt::ONE)];
+        let dual = code_words.dual(coins.eta);
+        let subs = plan.params.subspaces(plan.params.word_vars + 1);
+        let (r_a, s_a) = first_stage(&state_a.coeffs, &monos, &phi, Some(&dual), &coins.folds[..plan.f0()], &subs);
+        let (r_b, s_b) = first_stage(&state_b.coeffs, &monos, &phi, Some(&dual), &coins.folds[..plan.f0()], &subs);
+        assert_eq!(r_a, r_b, "first-stage rounds match");
+        assert_eq!(s_a, s_b, "stage-1 polynomial matches");
+        let l_a = lane_evals_by(n_words, 1, |c| state_a.coeffs[c].0, &StreamingEq::new_monomial(&code_claims[0].0[6..]))[0];
+        let l_b = lane_evals_by(n_words, 1, |c| state_b.coeffs[c].0, &StreamingEq::new_monomial(&code_claims[0].0[6..]))[0];
+        assert_eq!(l_a, l_b, "lane evaluations match");
+
+        // Also check `pad_kernel_shifts` gives nonzero uniform-only vectors with zero `(F, S, LR)`.
+        let kernels = solver.pad_kernel_shifts(4).expect("pad kernels");
+        assert_eq!(kernels.len(), 4);
+        for kv in &kernels {
+            assert!(kv.iter().any(|&w| w != 0));
+            assert!((0..n_words).all(|i| plan.is_uniform(i) || kv[i] == 0));
+            let kc: Vec<u64> = (0..n_words).map(|c| kv[plan.table_index(c)]).collect();
+            let (_, ks) = commit(&plan.params, &kc);
+            for &o in &coins.queries {
+                assert!(ks.code0[o * f0_w..(o + 1) * f0_w].iter().all(|&x| x == GF2_64::ZERO));
+            }
+            let (kr, kp) = first_stage(&ks.coeffs, &monos, &phi, Some(&dual), &coins.folds[..plan.f0()], &subs);
+            assert!(kr.iter().flatten().all(|&x| x == BinExt::ZERO));
+            assert!(kp.iter().all(|&x| x == BinExt::ZERO));
+        }
     }
 }

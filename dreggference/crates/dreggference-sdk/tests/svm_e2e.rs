@@ -392,20 +392,27 @@ fn setup_env() -> TestEnv {
 fn register_model(env: &mut TestEnv, model_id: u64, k: u32, n: u32, root: [u8; 32]) -> u64 {
     send_tx(
         &mut env.svm,
-        &[ix_register_model(
+        &[ix_register_stream_model(
             &env.program_id,
             &env.authority.pubkey(),
-            &RegisterModelArgs {
-                model_id,
-                ptq1_merkle_root: root,
-                dim_m: 1,
-                dim_k: k,
-                dim_n: n,
-                dim_r: 128,
-                num_layers: 1,
-                block_admissible_flag: 1,
-                creator_royalty_pubkey: env.treasury_pk.to_bytes(),
-                royalty_bps: 0,
+            &RegisterStreamModelArgs {
+                base: RegisterModelArgs {
+                    model_id,
+                    ptq1_merkle_root: root,
+                    dim_m: 1,
+                    dim_k: k,
+                    dim_n: n,
+                    dim_r: 128,
+                    num_layers: 1,
+                    block_admissible_flag: 1,
+                    creator_royalty_pubkey: env.treasury_pk.to_bytes(),
+                    royalty_bps: 0,
+                },
+                w_mat_root: root,
+                h_mat_root: [0u8; 32],
+                case_a_len: 0,
+                scale_mode: 0,
+                scale_shift_s: 0,
             },
         )],
         &env.authority,

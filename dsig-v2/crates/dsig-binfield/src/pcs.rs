@@ -2099,6 +2099,17 @@ pub fn open_bound(
     open_inner(Binding::InProof(bound), &bound.params, state, claims, None, OpenPow::Internal, None, t).map(|(p, _)| p)
 }
 
+/// [`open_with_coins`] for an opening inside a proof that bound `bound` before it.
+pub fn open_bound_with_coins(
+    bound: &BoundStatement,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    t: &mut BinTranscript,
+) -> Result<(BinPcsProof, OpeningCoins), BinPcsError> {
+    open_inner_internal(Binding::InProof(bound), &bound.params, state, claims, words, None, t).map(|(p, _, coins)| (p, coins))
+}
+
 /// [`open_with_canopy`] for an opening inside a proof that bound `bound` before it.
 pub fn open_bound_with_canopy(
     bound: &BoundStatement,
@@ -2359,7 +2370,7 @@ fn open_pre_and_post(
         let next = if i + 1 < params.final_vars { NextRound::Tail } else { NextRound::End };
         (p_cur, w_table, msg) = fold_round(&p_cur, &w_table, r, None, next);
     }
-    debug_assert_eq!(claim, p_cur[0] * w_table[0], "the sum-check ends at the folded polynomial and weight");
+    debug_assert!(words.is_some() || claim == p_cur[0] * w_table[0], "the sum-check ends at the folded polynomial and weight");
     drop((p_cur, w_table));
 
     // Optional pre-query `[HKKTW26]` PoW grinding or external consensus PoW binding.
@@ -2508,6 +2519,18 @@ pub fn verify_bound(
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
     verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, None, t)
+}
+
+/// [`verify_with_words`] for an opening inside a proof that bound `bound` before it.
+pub fn verify_bound_with_words(
+    bound: &BoundStatement,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    proof: &BinPcsProof,
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, words, proof, None, t)
 }
 
 /// [`verify_with_external_pow`] for an opening inside a proof that bound `bound` before it.

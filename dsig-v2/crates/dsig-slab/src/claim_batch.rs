@@ -45,10 +45,12 @@ use dsig_binfield::ext::{fold_slice, mul_add_slice, pair_products_c02};
 use dsig_binfield::pcs::lane_evals;
 use dsig_binfield::poly::{StreamingEq, eq_eval};
 use dsig_binfield::wire::{Reader, Writer};
+use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::par;
 
 use crate::bit_stream::ByteLut;
+use crate::hidden::{Hid, Tx};
 
 /// `m~(point) = value` on a packed bit table (`point[i]` binds index bit `i`).
 pub type BinClaim = (Vec<BinExt>, BinExt);
@@ -474,8 +476,184 @@ fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
     gammas: &[BinExt],
     t: &mut BinTranscript,
 ) -> Result<(ClaimBatchProof, Vec<BinExt>), ClaimBatchError> {
+    let mut tx = Tx::plain(t);
+    let (rounds, point, value) = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), gammas, |msg| {
+        let sent = tx.send_pair(LABEL_ROUND, msg);
+        (sent, tx.draw_challenge())
+    })?;
+    t.absorb_ext(LABEL_FINAL, &[value]);
+    Ok((ClaimBatchProof { rounds, value }, point))
+}
+
+/// Inside-proof hiding claim batch (`hiding.md` §8 item 5, `ZkPcsMode::Uniform`): absorbs the
+/// claim count and each claim's public constant part `h.c`, draws `gamma`, runs the degree-2
+/// claim-batch sum-check on `words` with every round's `[c0, c2]` padded through `Tx::padded`
+/// (`2 * view.committed_vars()` bank slots at `batch_base .. batch_base + 2 * nc`), reveals the
+/// final evaluation `m~(r)` in the clear, and returns `(proof, r, final_bank_query)`.
+///
+/// The caller checks `final_bank_query` (if `Some`) against the committed bank via `WordClaim` and
+/// opens `(r, proof.value)` via `UniformPlan`.
+pub fn prove_claim_batch_hidden<V: ClaimView + ?Sized>(
+    view: &V,
+    words: &[u64],
+    claims: &[(Vec<BinExt>, Hid)],
+    batch_base: usize,
+    pads: &[BinExt],
+    t: &mut BinTranscript,
+) -> Result<(ClaimBatchProof, Vec<BinExt>, Option<SparseQuery>), ClaimBatchError> {
+    let n = claims.first().ok_or(ClaimBatchError::Shape)?.0.len();
     let nc = view.committed_vars();
-    let terms = expand(view, claims, gammas)?;
+    if n <= LANE_VARS
+        || n != view.claim_vars()
+        || nc <= LANE_VARS
+        || words.len() != 1usize << (nc - LANE_VARS)
+        || pads.len() != 2 * nc
+        || claims.iter().any(|(z, _)| z.len() != n)
+    {
+        return Err(ClaimBatchError::Shape);
+    }
+    t.absorb_count(LABEL_HEAD, claims.len());
+    for (_, h) in claims {
+        t.absorb_ext(LABEL_VALUE, &[h.c]);
+    }
+    let gamma = t.challenge_ext();
+    let gammas: Vec<BinExt> = core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma)).take(claims.len()).collect();
+    let (rounds, point, value) = {
+        let mut tx = Tx::padded(t, pads);
+        let res = prove_claim_batch_core(view, words, claims.iter().map(|(z, _)| z.as_slice()), &gammas, |msg| {
+            let sent = tx.send_pair(LABEL_ROUND, msg);
+            (sent, tx.draw_challenge())
+        })?;
+        debug_assert!(tx.used_exactly(2 * nc));
+        res
+    };
+    t.absorb_ext(LABEL_FINAL, &[value]);
+    let terms = expand_points(view, claims.iter().map(|(z, _)| z.as_slice()), &gammas)?;
+    let w_at = terms.iter().fold(BinExt::ZERO, |acc, term| acc ^ term.weight_at(&point));
+    let mut hid_claim = claims
+        .iter()
+        .zip(&gammas)
+        .fold(Hid::from(BinExt::ZERO), |acc, ((_, h), &g)| acc + h.clone() * g);
+    for (j, (&sent, &r)) in rounds.iter().zip(&point).enumerate() {
+        let m0 = Hid::padded(sent[0], batch_base + 2 * j);
+        let m2 = Hid::padded(sent[1], batch_base + 2 * j + 1);
+        hid_claim = m0 + (hid_claim + m2.clone() + m2 * r) * r;
+    }
+    let diff = hid_claim + Hid::from(value * w_at);
+    let query = if diff.is_public() {
+        if diff.c != BinExt::ZERO {
+            return Err(ClaimBatchError::FinalCheck);
+        }
+        None
+    } else {
+        Some(SparseQuery { terms: diff.terms, value: diff.c })
+    };
+    Ok((ClaimBatchProof { rounds, value }, point, query))
+}
+
+/// Verifier half of [`prove_claim_batch_hidden`]: replays the padded claim-batch rounds on `Hid`,
+/// absorbs the clear final value `proof.value`, and returns the reduced plain claim
+/// `(r, proof.value)` together with the single linear [`SparseQuery`] on the bank that ties the
+/// hidden sum-check to `proof.value * K~(r)`.
+pub fn verify_claim_batch_hidden<V: ClaimView + ?Sized>(
+    view: &V,
+    claims: &[(Vec<BinExt>, Hid)],
+    batch_base: usize,
+    proof: &ClaimBatchProof,
+    t: &mut BinTranscript,
+) -> Result<(BinClaim, Option<SparseQuery>), ClaimBatchError> {
+    let n = claims.first().ok_or(ClaimBatchError::Shape)?.0.len();
+    let nc = view.committed_vars();
+    if n <= LANE_VARS
+        || n != view.claim_vars()
+        || nc <= LANE_VARS
+        || proof.rounds.len() != nc
+        || claims.iter().any(|(z, _)| z.len() != n)
+    {
+        return Err(ClaimBatchError::Shape);
+    }
+    t.absorb_count(LABEL_HEAD, claims.len());
+    for (_, h) in claims {
+        t.absorb_ext(LABEL_VALUE, &[h.c]);
+    }
+    let gamma = t.challenge_ext();
+    let gammas: Vec<BinExt> = core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma)).take(claims.len()).collect();
+    let terms = expand_points(view, claims.iter().map(|(z, _)| z.as_slice()), &gammas)?;
+    let mut hid_claim = claims
+        .iter()
+        .zip(&gammas)
+        .fold(Hid::from(BinExt::ZERO), |acc, ((_, h), &g)| acc + h.clone() * g);
+    let mut point = Vec::with_capacity(nc);
+    for (j, &sent) in proof.rounds.iter().enumerate() {
+        t.absorb_ext(LABEL_ROUND, &sent);
+        let r = t.challenge_ext();
+        let m0 = Hid::padded(sent[0], batch_base + 2 * j);
+        let m2 = Hid::padded(sent[1], batch_base + 2 * j + 1);
+        hid_claim = m0 + (hid_claim + m2.clone() + m2 * r) * r;
+        point.push(r);
+    }
+    let w_at = terms.iter().fold(BinExt::ZERO, |acc, term| acc ^ term.weight_at(&point));
+    t.absorb_ext(LABEL_FINAL, &[proof.value]);
+    let diff = hid_claim + Hid::from(proof.value * w_at);
+    let query = if diff.is_public() {
+        if diff.c != BinExt::ZERO {
+            return Err(ClaimBatchError::FinalCheck);
+        }
+        None
+    } else {
+        Some(SparseQuery { terms: diff.terms, value: diff.c })
+    };
+    Ok(((point, proof.value), query))
+}
+
+/// Clear round messages `[c0, c2]` and final value `m~(point)` that `claim_batch` computes on
+/// `words` at fixed challenges `point` (for two-witness whole-proof view simulation tests).
+#[cfg(test)]
+pub(crate) fn claim_batch_clear_rounds_at<V: ClaimView + ?Sized>(
+    view: &V,
+    words: &[u64],
+    claim_points: &[&[BinExt]],
+    gammas: &[BinExt],
+    point: &[BinExt],
+) -> (Vec<[BinExt; 2]>, BinExt) {
+    let mut idx = 0usize;
+    let (rounds, _, value) = prove_claim_batch_core(view, words, claim_points.iter().copied(), gammas, |msg| {
+        let r = point[idx];
+        idx += 1;
+        (msg, r)
+    })
+    .expect("valid shape for claim_batch_clear_rounds_at");
+    (rounds, value)
+}
+
+fn expand_points<'a, V: ClaimView + ?Sized>(
+    view: &V,
+    points: impl IntoIterator<Item = &'a [BinExt]>,
+    gammas: &[BinExt],
+) -> Result<Vec<Term>, ClaimBatchError> {
+    let words_vars = view.committed_vars() - LANE_VARS;
+    let mut out = Vec::new();
+    for (z, &g) in points.into_iter().zip(gammas) {
+        for mut term in view.terms(z) {
+            if term.point.len() != words_vars {
+                return Err(ClaimBatchError::Shape);
+            }
+            term.coef *= g;
+            out.push(term);
+        }
+    }
+    Ok(out)
+}
+
+fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
+    view: &V,
+    words: &[u64],
+    claim_points: impl IntoIterator<Item = &'a [BinExt]>,
+    gammas: &[BinExt],
+    mut step_round: impl FnMut([BinExt; 2]) -> ([BinExt; 2], BinExt),
+) -> Result<(Vec<[BinExt; 2]>, Vec<BinExt>, BinExt), ClaimBatchError> {
+    let nc = view.committed_vars();
+    let terms = expand_points(view, claim_points, gammas)?;
     let mut rounds = Vec::with_capacity(nc);
     let mut point = Vec::with_capacity(nc);
 
@@ -501,8 +679,8 @@ fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
             let [p0, p2] = pair_products_c02(w, s);
             [x0 ^ p0, x2 ^ p2]
         });
-        let r = send(t, msg);
-        rounds.push(msg);
+        let (sent, r) = step_round(msg);
+        rounds.push(sent);
         point.push(r);
         for (w, s) in &mut tables {
             let half = w.len() / 2;
@@ -534,8 +712,8 @@ fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
     let words_vars = nc - LANE_VARS;
     let (w, mut msg) = first_word_round(words, &lut, &streams);
     drop(streams);
-    let mut r = send(t, msg);
-    rounds.push(msg);
+    let (sent, mut r) = step_round(msg);
+    rounds.push(sent);
     point.push(r);
     let (mut w2, mut m2) = (par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}), par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}));
     msg = fold_word_round(&w, words, &eq6, r, &mut w2, &mut m2);
@@ -543,8 +721,9 @@ fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
     let (mut w4, mut m4) = (w, par::fill_vec(n / 4, BinExt::ZERO, ROUND_JOB, |_, _| {}));
     let mut len = n / 2;
     for i in 1..words_vars {
-        r = send(t, msg);
-        rounds.push(msg);
+        let (sent, next_r) = step_round(msg);
+        r = next_r;
+        rounds.push(sent);
         point.push(r);
         msg = if i % 2 == 1 {
             fold_round(&w2[..len], &m2[..len], r, &mut w4[..len / 2], &mut m4[..len / 2])
@@ -554,8 +733,7 @@ fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
         len /= 2;
     }
     let value = if words_vars % 2 == 1 { m2[0] } else { m4[0] };
-    t.absorb_ext(LABEL_FINAL, &[value]);
-    Ok((ClaimBatchProof { rounds, value }, point))
+    Ok((rounds, point, value))
 }
 
 /// Verify [`prove_claim_batch`] for `claims`; returns the reduced claim `(r, m~(r))`, which the

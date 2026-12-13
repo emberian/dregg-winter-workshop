@@ -295,8 +295,9 @@ SKETCH_OUT="$("${NODE_BIN}" export-sketch \
     --out "${WORK_DIR}/model.dsketch")"
 echo "${SKETCH_OUT}"
 MANIFEST_ROOT="$(printf '%s' "${SKETCH_OUT}" | sed -n 's/.*manifest_root=\([0-9a-f]*\).*/\1/p')"
-if [[ "${#MANIFEST_ROOT}" -ne 64 ]]; then
-    echo "ERROR: Failed to parse 64-hex manifest_root from export-sketch output" >&2
+W_MAT_ROOT="$(printf '%s' "${SKETCH_OUT}" | sed -n 's/.*w_mat_root=\([0-9a-f]*\).*/\1/p')"
+if [[ "${#MANIFEST_ROOT}" -ne 64 || "${#W_MAT_ROOT}" -ne 64 ]]; then
+    echo "ERROR: Failed to parse 64-hex manifest_root/w_mat_root from export-sketch output" >&2
     exit 1
 fi
 
@@ -306,6 +307,7 @@ echo "[devnet] Registering 2-layer ModelManifest ModelRecord PDA (model_id=${MOD
     --model-id "${MODEL_ID}" \
     --num-layers 2 \
     --merkle-root-hex "${MANIFEST_ROOT}" \
+    --w-mat-root-hex "${W_MAT_ROOT}" \
     --dim-m "${MATRIX_ROWS}" --dim-k 5120 --dim-n 128 \
     --creator "${DEPLOYER_PK}" \
     --royalty-bps 0

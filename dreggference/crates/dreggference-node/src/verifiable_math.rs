@@ -282,6 +282,73 @@ pub fn sin_cos(x: f64) -> Option<(f64, f64)> {
     })
 }
 
+/// Domain separator for deterministic seeded Gumbel-max sampling under `DRGVTOK2`.
+pub const VERIFIABLE_GUMBEL_DOMAIN: &[u8] = b"DRGVTOK2/GUMBEL/v1";
+
+/// Portable standard Gumbel(0, 1) draw `-ln(-ln(u))` from a uniform 64-bit word.
+///
+/// Maps the top 52 bits `m = word >> 12` to the exact IEEE-754 binary64 midpoint
+/// `u = (2*m + 1) * 2^-53 in [2^-53, 1 - 2^-53]`, so every possible 64-bit word yields a finite,
+/// cross-platform bit-exact Gumbel draw using strictly portable [`ln`].
+#[inline]
+pub fn gumbel_from_u64(word: u64) -> f64 {
+    let odd = ((word >> 12) << 1) | 1; // exact in [1, 2^53 - 1]
+    let u = (odd as f64) * f64::from_bits(0x3ca0_0000_0000_0000); // * 2^-53 exact
+    -ln(-ln(u))
+}
+
+/// Deterministic, non-rerollable, cross-platform bit-exact token sampler.
+///
+/// - `temperature_q16 == 0`: canonical Bonsai greedy argmax (`argmax_f32_fast`, ignoring NaNs,
+///   lowest token index wins ties).
+/// - `temperature_q16 > 0`: seeded Gumbel-max sampling with exact temperature
+///   `T = temperature_q16 * 2^-16` and independent uniform draws streamed from
+///   `BLAKE3-XOF("DRGVTOK2/GUMBEL/v1" || seed_32b || step_idx_le64)`. Each candidate token `i`
+///   is scored as `f64::from(logits[i]) + T * gumbel_from_u64(w_i)` using strictly portable
+///   IEEE-754 binary64 arithmetic and [`ln`] (zero `libm`, zero `mul_add`, zero parallel
+///   reduction). NaNs never win, and exact ties select the lowest token index.
+/// - Empty or all-NaN slices return `0`.
+pub fn sample_verifiable_token(
+    logits: &[f32],
+    seed_32b: &[u8; 32],
+    step_idx: u64,
+    temperature_q16: u32,
+) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if temperature_q16 == 0 {
+        return bonsai_model::fast_lm_head::argmax_f32_fast(logits).0;
+    }
+    let temp = f64::from(temperature_q16) * f64::from_bits(0x3ef0_0000_0000_0000); // * 2^-16 exact
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(VERIFIABLE_GUMBEL_DOMAIN);
+    hasher.update(seed_32b);
+    hasher.update(&step_idx.to_le_bytes());
+    let mut xof = hasher.finalize_xof();
+
+    let mut buf = [0u8; 1024]; // 128 x u64 words per XOF refill
+    let mut best: Option<(u32, f64)> = None;
+    let mut base_idx = 0usize;
+    for chunk in logits.chunks(128) {
+        let byte_len = chunk.len() * 8;
+        xof.fill(&mut buf[..byte_len]);
+        for (off, &logit) in chunk.iter().enumerate() {
+            if logit.is_nan() {
+                continue;
+            }
+            let word = u64::from_le_bytes(buf[off * 8..(off + 1) * 8].try_into().unwrap());
+            let score = f64::from(logit) + temp * gumbel_from_u64(word);
+            let idx = (base_idx + off) as u32;
+            if best.is_none_or(|(bi, bs)| score > bs || (score == bs && idx < bi)) {
+                best = Some((idx, score));
+            }
+        }
+        base_idx += chunk.len();
+    }
+    best.map_or(0, |(idx, _)| idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +531,64 @@ mod tests {
             let mut table = GOLDEN.to_vec();
             table[i].2 ^= 1;
             assert_eq!(golden_mismatches(&table), vec![i], "one-bit change in golden row {i} went unnoticed");
+        }
+    }
+
+    #[test]
+    fn sample_verifiable_token_greedy_seeded_boundaries_and_softmax_distribution() {
+        let seed_a = [0x42u8; 32];
+        let seed_b = [0x43u8; 32];
+
+        // 1. Greedy (temperature_q16 == 0) matches canonical argmax bit-for-bit regardless of seed/step.
+        let tie_logits = [f32::NAN, 1.5, -0.0, 1.5, 0.0, -2.0];
+        assert_eq!(sample_verifiable_token(&tie_logits, &seed_a, 0, 0), 1);
+        assert_eq!(sample_verifiable_token(&tie_logits, &seed_b, 99, 0), 1);
+        assert_eq!(sample_verifiable_token(&[], &seed_a, 0, 0), 0);
+        assert_eq!(sample_verifiable_token(&[], &seed_a, 0, 65536), 0);
+        assert_eq!(sample_verifiable_token(&[f32::NAN, f32::NAN], &seed_a, 0, 65536), 0);
+        assert_eq!(sample_verifiable_token(&[f32::NEG_INFINITY, 0.0], &seed_a, 7, 65536), 1);
+        assert_eq!(sample_verifiable_token(&[f32::INFINITY, 100.0], &seed_a, 7, 65536), 0);
+
+        // 2. Extreme 64-bit XOF outputs stay strictly finite in Gumbel space.
+        for word in [0u64, 1, 1 << 12, u64::MAX / 2, u64::MAX - (1 << 12), u64::MAX] {
+            let g = gumbel_from_u64(word);
+            assert!(g.is_finite(), "gumbel_from_u64({word:#x}) = {g} not finite");
+        }
+        assert!(gumbel_from_u64(0) < -3.0 && gumbel_from_u64(u64::MAX) > 36.0);
+
+        // 3. Deterministic, repeatable, and step/seed separated across multi-chunk (> 128) vocabularies.
+        let logits: Vec<f32> = (0..300).map(|i| ((i % 19) as f32 - 9.0) * 0.2).collect();
+        let t1 = sample_verifiable_token(&logits, &seed_a, 5, 65536);
+        let t1_repeat = sample_verifiable_token(&logits, &seed_a, 5, 65536);
+        assert_eq!(t1, t1_repeat);
+        let distinct_across_steps: std::collections::BTreeSet<u32> =
+            (0..32).map(|step| sample_verifiable_token(&logits, &seed_a, step, 65536)).collect();
+        assert!(distinct_across_steps.len() > 8, "step_idx must advance XOF stream");
+        let distinct_across_seeds: std::collections::BTreeSet<u32> = (0..32u8)
+            .map(|b| sample_verifiable_token(&logits, &[b; 32], 0, 65536))
+            .collect();
+        assert!(distinct_across_seeds.len() > 8, "seed_32b must vary draws");
+
+        // 4. Empirical Gumbel-max frequencies match exact softmax(logits / T) over 8,000 draws.
+        let cat_logits = [-0.5f32, 0.25, 1.1, 0.0];
+        let temp_q16 = 49_152u32; // T = 0.75 exact
+        let temp = 0.75f64;
+        let weights: Vec<f64> = cat_logits.iter().map(|&l| exp(f64::from(l) / temp)).collect();
+        let z: f64 = weights.iter().sum();
+        let probs: Vec<f64> = weights.iter().map(|&w| w / z).collect();
+        let n_draws = 8_000usize;
+        let mut counts = [0usize; 4];
+        for step in 0..n_draws as u64 {
+            let tok = sample_verifiable_token(&cat_logits, &seed_a, step, temp_q16) as usize;
+            counts[tok] += 1;
+        }
+        for i in 0..4 {
+            let emp = counts[i] as f64 / n_draws as f64;
+            assert!(
+                (emp - probs[i]).abs() < 0.025,
+                "token {i}: empirical {emp:.4} vs softmax {:.4}",
+                probs[i]
+            );
         }
     }
 }

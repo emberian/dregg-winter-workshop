@@ -547,6 +547,11 @@ impl StreamReinsPireClient {
         self.session.upload()
     }
 
+    /// Underlying `StreamSession` for proof-carrying [`crate::verified_receipt::sketch_verify_direct`].
+    pub fn session(&self) -> &StreamSession {
+        &self.session
+    }
+
     pub fn upload_bytes(&self) -> usize {
         self.session.upload_bytes()
     }

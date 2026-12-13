@@ -863,7 +863,6 @@ mod tests {
                 bshout: None,
                 ring_frob: None,
                 fft_gkr: None,
-                refill_eval: None,
                 transcript: None,
                 squeeze: None,
             };

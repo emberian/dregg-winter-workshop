@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bonsai-algebraic"
+version = "0.1.0"
+description = "3-Stage Co-Design PyTorch QAT Distillation, PTQ1_0 GGUF/Safetensors I/O, and Cross-Language Parity Suite for Bonsai-2B-Algebraic3"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "AGPL-3.0-or-later" }
+dependencies = [
+    "torch>=2.4.0",
+    "numpy>=1.26.0",
+    "safetensors>=0.4.0",
+]
+
+[project.optional-dependencies]
+data = [
+    "datasets>=2.19.0",
+    "huggingface_hub>=0.23.0",
+    "transformers>=4.44.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+bonsai-algebraic-distill = "bonsai_algebraic.distill:main"
+bonsai-algebraic-verify = "bonsai_algebraic.verify_parity:main"
+bonsai-algebraic-eval = "bonsai_algebraic.eval_suite:main"
+bonsai-algebraic-synth = "bonsai_algebraic.gguf_io:main_synth"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["bonsai_algebraic*"]

@@ -1947,6 +1947,8 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     dark_settled_slots: BTreeSet<(Digest50, u32)>,
     /// Key-committed `(t, n)` session zkTLS caveat terms `(notary, caveat_id)` its notary registered.
     zktls_caveats: BTreeMap<(PrincipalId, u64), crate::zktls_oracle::ZkTlsSessionOracleCaveat>,
+    /// Post-quantum `pqtlsn` `(t, N)` deferred-release zkTLS caveat terms `(notary, caveat_id)`.
+    pqtlsn_caveats: BTreeMap<(PrincipalId, u64), crate::zktls_oracle::PqTlsnOracleCaveat>,
     /// The terms and public layer specs of each `zkML` Bonsai caveat `(verifier, caveat_id)`.
     zkml_caveats: BTreeMap<(PrincipalId, u64), crate::zkml_oracle::RegisteredZkMlBonsaiCaveat>,
     /// Optional `dregg-tab` `DVCH0001` PayWord anchors pinned to open tab escrows.
@@ -2013,6 +2015,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             consumed_discharges: BTreeSet::new(),
             dark_settled_slots: BTreeSet::new(),
             zktls_caveats: BTreeMap::new(),
+            pqtlsn_caveats: BTreeMap::new(),
             zkml_caveats: BTreeMap::new(),
             paywords: BTreeMap::new(),
             method_circuits: BTreeMap::new(),
@@ -2240,7 +2243,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             return Err(AuthFailure::BadOracleCaveat);
         }
         let key = (caveat.notary, caveat.caveat_id);
-        if self.zkml_caveats.contains_key(&key) {
+        if self.zkml_caveats.contains_key(&key) || self.pqtlsn_caveats.contains_key(&key) {
             return Err(AuthFailure::BadOracleCaveat);
         }
         match self.zktls_caveats.get(&key) {
@@ -2256,6 +2259,42 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// The registered key-committed session caveat `(notary, caveat_id)`, if any.
     pub fn zktls_session_oracle_caveat(&self, notary: PrincipalId, caveat_id: u64) -> Option<&crate::zktls_oracle::ZkTlsSessionOracleCaveat> {
         self.zktls_caveats.get(&(notary, caveat_id))
+    }
+
+    /// Register a post-quantum `pqtlsn` `(t, N)` oracle caveat (`MLKEM1024` / `X25519MLKEM768`),
+    /// tagged by its notary over [`crate::zktls_oracle::PqTlsnOracleCaveat::digest`]. From then
+    /// on, `(notary, caveat_id)` can only be discharged by a
+    /// [`crate::zktls_oracle::ZkTlsDischargeTranscript::PqTlsn`] transcript verified by
+    /// [`crate::zktls_oracle::verify_pqtlsn_discharge`].
+    pub fn register_pqtlsn_oracle_caveat(
+        &mut self,
+        caveat: crate::zktls_oracle::PqTlsnOracleCaveat,
+        tag: &[u8],
+    ) -> Result<(), AuthFailure> {
+        if !self.verify_tag(caveat.notary, &caveat.digest(), tag) {
+            return Err(AuthFailure::BadOracleCaveat);
+        }
+        let key = (caveat.notary, caveat.caveat_id);
+        if self.zkml_caveats.contains_key(&key) || self.zktls_caveats.contains_key(&key) {
+            return Err(AuthFailure::BadOracleCaveat);
+        }
+        match self.pqtlsn_caveats.get(&key) {
+            Some(registered) if *registered != caveat => Err(AuthFailure::BadOracleCaveat),
+            Some(_) => Ok(()),
+            None => {
+                self.pqtlsn_caveats.insert(key, caveat);
+                Ok(())
+            }
+        }
+    }
+
+    /// The registered post-quantum `pqtlsn` oracle caveat `(notary, caveat_id)`, if any.
+    pub fn pqtlsn_oracle_caveat(
+        &self,
+        notary: PrincipalId,
+        caveat_id: u64,
+    ) -> Option<&crate::zktls_oracle::PqTlsnOracleCaveat> {
+        self.pqtlsn_caveats.get(&(notary, caveat_id))
     }
 
     /// Register the terms and public `TernaryGroupMatrix` (plus optional `Optic + Shout` nonlinear
@@ -2277,7 +2316,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             return Err(AuthFailure::BadOracleCaveat);
         }
         let key = (caveat.verifier, caveat.caveat_id);
-        if self.zktls_caveats.contains_key(&key) {
+        if self.zktls_caveats.contains_key(&key) || self.pqtlsn_caveats.contains_key(&key) {
             return Err(AuthFailure::BadOracleCaveat);
         }
         let reg = crate::zkml_oracle::RegisteredZkMlBonsaiCaveat { caveat, layer, nonlinear_graph };
@@ -2532,15 +2571,39 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             } else if zkml_attached.is_some() {
                 return Err(AuthFailure::BadOracleTranscript);
             } else {
-                match (self.zktls_caveats.get(&caveat_key),d.zktls.as_deref()) {
-                    (None, None) => {
+                match (
+                    self.zktls_caveats.get(&caveat_key),
+                    self.pqtlsn_caveats.get(&caveat_key),
+                    d.zktls.as_deref(),
+                ) {
+                    (None, None, None) => {
                         if !self.verify_tag(d.token.verifier, &discharge_message(&d.token), &d.tag) {
                             return Err(AuthFailure::BadDischargeTag);
                         }
                     }
-                    (Some(caveat), Some(crate::zktls_oracle::ZkTlsDischargeTranscript::Session(transcript))) => {
+                    (
+                        Some(caveat),
+                        None,
+                        Some(crate::zktls_oracle::ZkTlsDischargeTranscript::Session(transcript)),
+                    ) => {
                         use crate::zktls_oracle::{ZkTlsOracleError, verify_zktls_session_discharge};
                         verify_zktls_session_discharge(caveat, &d.token, &d.tag, transcript, |p, m, t| {
+                            <&Digest50>::try_from(m).is_ok_and(|m| self.verify_tag(p, m, t))
+                        })
+                        .map_err(|e| match e {
+                            ZkTlsOracleError::BadNotaryTag => AuthFailure::BadDischargeTag,
+                            ZkTlsOracleError::CaveatMismatch | ZkTlsOracleError::Proof(_) => {
+                                AuthFailure::BadOracleTranscript
+                            }
+                        })?;
+                    }
+                    (
+                        None,
+                        Some(caveat),
+                        Some(crate::zktls_oracle::ZkTlsDischargeTranscript::PqTlsn(transcript)),
+                    ) => {
+                        use crate::zktls_oracle::{ZkTlsOracleError, verify_pqtlsn_discharge};
+                        verify_pqtlsn_discharge(caveat, &d.token, &d.tag, transcript, |p, m, t| {
                             <&Digest50>::try_from(m).is_ok_and(|m| self.verify_tag(p, m, t))
                         })
                         .map_err(|e| match e {
@@ -6748,6 +6811,89 @@ mod tests {
         let evidence = CallEvidence { amplifier: None, discharges: vec![stray] };
         let c = signed_with(&k, PAYEE, PAYER, vec![link(&k, &own, grant.clone())], evidence, (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 6 }));
         assert_eq!(h.submit(&c).unwrap().refusal(), bad_transcript);
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn a_pqtlsn_oracle_caveat_executes_only_for_a_verified_pq_quorum_exchange() {
+        use crate::zktls_oracle::tests::pqtlsn::discharge_pqtlsn;
+        use crate::zktls_oracle::{
+            PqTlsnOracleCaveat, PqTlsnOracleTranscript, ZkTlsDischargeTranscript,
+            pqtlsn_discharge_message,
+        };
+        use panzk_zktls::{GROUP_MLKEM1024, GROUP_SECP256R1};
+
+        let (mut h, k) = host_with_tab(5);
+        let (caveat, honest) = discharge_pqtlsn(ADMIN, 191, GROUP_MLKEM1024, false);
+        assert_eq!(honest.receipt.attestation.endorsements.len(), 2);
+
+        // Only the notary registers terms, and registered terms are immutable.
+        let forged = local_tag(&k, PAYEE, &caveat.digest()).unwrap();
+        assert_eq!(h.register_pqtlsn_oracle_caveat(caveat.clone(), &forged), Err(AuthFailure::BadOracleCaveat));
+        let reg = local_tag(&k, ADMIN, &caveat.digest()).unwrap();
+        assert_eq!(h.register_pqtlsn_oracle_caveat(caveat.clone(), &reg), Ok(()));
+        assert_eq!(h.register_pqtlsn_oracle_caveat(caveat.clone(), &reg), Ok(()));
+        let mutated = PqTlsnOracleCaveat { expected_value: b"999".to_vec(), ..caveat.clone() };
+        let mutated_tag = local_tag(&k, ADMIN, &mutated.digest()).unwrap();
+        assert_eq!(h.register_pqtlsn_oracle_caveat(mutated, &mutated_tag), Err(AuthFailure::BadOracleCaveat));
+        assert_eq!(h.pqtlsn_oracle_caveat(ADMIN, 191), Some(&caveat));
+
+        let grant = AuthGrant {
+            caveats: vec![ThirdPartyCaveat { verifier: ADMIN, caveat_id: 191 }],
+            ..payee_grant(1 << TAB_SETTLE_BIT, 0, 500)
+        };
+        let own = AuthGrant::own(PAYER);
+        let token = |nonce: u64| DischargeToken {
+            verifier: ADMIN,
+            caveat_id: 191,
+            subject: PAYEE,
+            target_scope: GrantScope::Object(TAB_BUSHEL, 1),
+            discharge_nonce: nonce,
+            call_bind: None,
+            expiry_era: 9,
+        };
+        let notarised = |nonce: u64, t: &PqTlsnOracleTranscript| {
+            let msg = pqtlsn_discharge_message(&token(nonce), &t.wire_commitment());
+            SignedDischarge {
+                token: token(nonce),
+                tag: local_tag(&k, ADMIN, &msg).unwrap(),
+                zktls: Some(Box::new(ZkTlsDischargeTranscript::PqTlsn(t.clone()))),
+            }
+        };
+        let settle = |discharges: Vec<SignedDischarge>| {
+            let evidence = CallEvidence { amplifier: None, discharges };
+            signed_with(
+                &k,
+                PAYEE,
+                PAYER,
+                vec![link(&k, &own, grant.clone())],
+                evidence,
+                (TAB_BUSHEL, 1),
+                1,
+                HostOp::Tab(TabOp::Settle { tick: 5 }),
+            )
+        };
+        let bad_transcript = Some(Refusal::Auth(AuthFailure::BadOracleTranscript));
+
+        // Classical secp256r1 downgrade refused by host even with notary tag.
+        let mut downgraded = honest.clone();
+        downgraded.receipt.attestation.transcript.named_group = GROUP_SECP256R1;
+        assert_eq!(h.submit(&settle(vec![notarised(1, &downgraded)])).unwrap().refusal(), bad_transcript);
+
+        // < t endorsements refused.
+        let mut short = honest.clone();
+        short.receipt.attestation.endorsements.pop();
+        assert_eq!(h.submit(&settle(vec![notarised(2, &short)])).unwrap().refusal(), bad_transcript);
+
+        // Duplicate-seat endorsements refused.
+        let mut dup = honest.clone();
+        dup.receipt.attestation.endorsements[1] = dup.receipt.attestation.endorsements[0].clone();
+        assert_eq!(h.submit(&settle(vec![notarised(3, &dup)])).unwrap().refusal(), bad_transcript);
+
+        // Valid MLKEM1024 2-of-4 ML-DSA-87 word-spine discharge executes the guarded Bushel call.
+        assert!(h.submit(&settle(vec![notarised(4, &honest)])).unwrap().accepted().is_some());
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 5);
+        assert!(h.discharge_consumed(ADMIN, 4));
         assert!(h.verify_log());
     }
 

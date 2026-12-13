@@ -36,11 +36,13 @@ use pinocchio_system::instructions::Transfer;
 use solana_sha256_hasher::hashv;
 
 use crate::bond_dispute;
+use crate::coreceipt_flash;
 use crate::ed448_slash;
 use crate::pay_channel;
 use crate::pq_tab;
 use crate::scan_slash;
 use crate::spine_vault;
+use dreggference_wire::coreceipt_flash::{accounts as cf_accounts, ix as cf_ix};
 use dreggference_wire::spine_vault::{accounts as spine_accounts, ix as spine_ix};
 use dreggference_wire::ed448_slash::ix as ed448_ix;
 use dreggference_wire::pq_receipt::ix as mldsa_ix;
@@ -82,6 +84,12 @@ pub fn process_instruction(
         spine_ix::ASSERT_SPINE_TIP => Some(spine_accounts::ASSERT_SYSTEM),
         spine_ix::CHALLENGE_SPINE_TIP => Some(spine_accounts::CHALLENGE_SYSTEM),
         spine_ix::CLAIM_ZK_SPINE_OUTBOX => Some(spine_accounts::CLAIM_SYSTEM),
+        cf_ix::INIT_POOL5 => Some(cf_accounts::INIT_SYSTEM),
+        cf_ix::DEPOSIT_POOL5_NOTE => Some(cf_accounts::DEPOSIT_SYSTEM),
+        cf_ix::SPEND_POOL5_PRIVATE => Some(cf_accounts::SPEND_SYSTEM),
+        cf_ix::FLASH_BEGIN_CORECEIPT_FILL => Some(cf_accounts::FLASH_BEGIN_SYSTEM),
+        cf_ix::FLASH_SETTLE_CORECEIPT_FILL => Some(cf_accounts::FLASH_SETTLE_SYSTEM),
+        cf_ix::CANCEL_OR_RECLAIM_CORECEIPT => Some(cf_accounts::CANCEL_SYSTEM),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -166,6 +174,20 @@ pub fn process_instruction(
         spine_ix::FINALIZE_SPINE_TIP => spine_vault::finalize_tip(program_id, accounts, body),
         spine_ix::CLAIM_ZK_SPINE_OUTBOX => spine_vault::claim_outbox(program_id, accounts, body),
         spine_ix::CLOSE_SPINE_CHALLENGE => spine_vault::close_challenge(program_id, accounts, body),
+        cf_ix::INIT_POOL5 => coreceipt_flash::init_pool5(program_id, accounts, body),
+        cf_ix::DEPOSIT_POOL5_NOTE => coreceipt_flash::deposit_pool5_note(program_id, accounts, body),
+        cf_ix::SPEND_POOL5_PRIVATE => {
+            coreceipt_flash::spend_pool5_private(program_id, accounts, body)
+        }
+        cf_ix::FLASH_BEGIN_CORECEIPT_FILL => {
+            coreceipt_flash::flash_begin_coreceipt_fill(program_id, accounts, body)
+        }
+        cf_ix::FLASH_SETTLE_CORECEIPT_FILL => {
+            coreceipt_flash::flash_settle_coreceipt_fill(program_id, accounts, body)
+        }
+        cf_ix::CANCEL_OR_RECLAIM_CORECEIPT => {
+            coreceipt_flash::cancel_or_reclaim_coreceipt(program_id, accounts, body)
+        }
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }

@@ -94,6 +94,18 @@ impl MtpConfig {
         }
     }
 
+    /// Exact `blk.24` 1-layer Multi-Token Prediction (`eh_proj: 4096 -> 2048` + 1 full-GQA block) configuration for `Bonsai-2B-Algebraic3`.
+    pub fn bonsai_2b() -> Self {
+        Self {
+            num_mtp_layers: 1,
+            layer_index: 24,
+            eh_in_dim: 2 * 2048,
+            eh_out_dim: 2048,
+            uses_full_attention: true,
+            hadamard_block: 512,
+        }
+    }
+
     /// Standard GGUF tensor names for this MTP block (`blk.{layer_index}.*` and `mtp.*`).
     pub fn gguf_tensor_names(&self) -> Vec<String> {
         let b = self.layer_index;
@@ -208,6 +220,13 @@ impl BonsaiConfig {
             rope_theta: 1e7,
             mtp: None,
         }
+    }
+
+    /// Ternary-Bonsai-2.5-2B equipped with the `blk.24` 1-layer Multi-Token Prediction (`MTP`) speculative draft head.
+    pub fn bonsai_2b_with_mtp() -> Self {
+        let mut cfg = Self::bonsai_2b();
+        cfg.mtp = Some(MtpConfig::bonsai_2b());
+        cfg
     }
 
     /// Small synthetic config (preserving real `128`-dim GDN heads, partial RoPE, and MTP seam) for fast tests.
@@ -458,5 +477,170 @@ impl BonsaiConfig {
             return Err(format!("invalid rotary_dim {} for head_dim {}", self.rotary_dim, self.head_dim));
         }
         Ok(())
+    }
+}
+
+/// Sequence mixer execution regime (stock `Ternary-Bonsai-2.5` vs distilled `Algebraic3`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum MixerMode {
+    /// Stock Gated-DeltaNet (`Conv1D + SiLU`, `l2norm_qk`, per-token `exp`/`sigmoid`, gated `RMSNorm`).
+    Gdn,
+    /// Stock causal GQA Softmax attention (`q_norm`/`k_norm`, partial RoPE, `Softmax`, `sigmoid` gate).
+    SoftmaxGqa,
+    /// Division-free Chunked Power-Retention (`p = 2, W = chunk_size`, Theorem 2.1: read-only chunk-boundary
+    /// `SPOW_2` state `S_{nW}` + intra-chunk quadratic `(Q_i^T K_j)^2 V_j`, zero `l2norm_qk`, zero `SiLU` conv).
+    ChunkedPowerRetentionP2 { chunk_size: usize },
+    /// Division-free Batch Power-Max (`p = 4`, `Powerformer` ACL'25: `(s_ij + shift_c)^4 / R_d` with fixed calibrated
+    /// constant `R_d`, folded linear `q_norm`/`k_norm`, partial RoPE, and degree-1 affine gate `0.5 + 0.25 * gate`).
+    BpMaxP4 { shift_c: f64 },
+}
+
+/// Feed-forward activation regime (`SwiGLU` vs degree-2 `BilinearGLU`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FfnMode {
+    #[default]
+    SwiGlu,
+    /// Pure degree-2 bilinear GLU `(W_gate h) * (W_up h)` (`0.5` from `Swish_{beta=0}` absorbed into `ffn_gate` scales).
+    BilinearGlu,
+}
+
+/// Per-site normalization operator (`0` = 0-homogeneous `RMSNorm`, `1` = folded linear `IdentityScale`, `2` = `Identity`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum NormMode {
+    #[default]
+    RmsNorm = 0,
+    /// Folded linear per-channel scale `h * w` (zero `rsqrt`, zero division; foldable column-wise into `W_eff`).
+    IdentityScale = 1,
+    /// Pure identity `h` (after full column-wise folding into `W_eff`).
+    Identity = 2,
+}
+
+/// Trunk normalization policy (`AllRmsNorm` vs `PeriodicAnchors` with 45/48 folded internal norms on 24L `2B`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NormPolicy {
+    #[default]
+    AllRmsNorm,
+    /// Keeps periodic 0-homogeneous `RMSNorm` scale-anchor barriers at `anchor_barriers` (`[7, 15, 23]` on 24L `2B`)
+    /// while folding all remaining internal norms into [`NormMode::IdentityScale`].
+    PeriodicAnchors {
+        anchor_barriers: Vec<usize>,
+        attn_norm_modes: Vec<NormMode>,
+        post_norm_modes: Vec<NormMode>,
+    },
+}
+
+/// Complete `prism.algebraic.*` co-design profile attached to an `AlgebraicBonsaiModel` checkpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlgebraicProfile {
+    pub version: u32,
+    pub stage: String,
+    pub gdn_mixer_mode: MixerMode,
+    pub attn_mixer_mode: MixerMode,
+    pub ffn_mode: FfnMode,
+    pub norm_policy: NormPolicy,
+    pub chunk_size: usize,
+    pub bpmax_shift_c: f64,
+    pub bpmax_rd: Vec<f32>,
+    pub mtp_attn_mode: MixerMode,
+    pub mtp_ffn_mode: FfnMode,
+    pub mtp_bpmax_rd: Option<Vec<f32>>,
+}
+
+impl AlgebraicProfile {
+    /// Default unmodified `Ternary-Bonsai-2.5` profile (`g = 1, beta = 1`).
+    pub fn stock(cfg: &BonsaiConfig) -> Self {
+        let n_full = cfg.num_full_attention_layers();
+        Self {
+            version: 1,
+            stage: "stock".into(),
+            gdn_mixer_mode: MixerMode::Gdn,
+            attn_mixer_mode: MixerMode::SoftmaxGqa,
+            ffn_mode: FfnMode::SwiGlu,
+            norm_policy: NormPolicy::AllRmsNorm,
+            chunk_size: 32,
+            bpmax_shift_c: 4.0,
+            bpmax_rd: vec![16.0; n_full * cfg.num_attention_heads],
+            mtp_attn_mode: MixerMode::SoftmaxGqa,
+            mtp_ffn_mode: FfnMode::SwiGlu,
+            mtp_bpmax_rd: None,
+        }
+    }
+
+    /// Default 0-homogeneous scale-anchor barrier layers (`[7, 15, 23]` on 24L `2B`, `[7, 15, ..., 63]` on 64L `27B`).
+    pub fn default_anchor_barriers(num_layers: usize) -> Vec<usize> {
+        if num_layers == 24 {
+            return vec![7, 15, 23];
+        }
+        if num_layers == 64 {
+            return vec![7, 15, 23, 31, 39, 47, 55, 63];
+        }
+        if num_layers <= 4 {
+            let first = (num_layers / 2).saturating_sub(1);
+            let last = num_layers.saturating_sub(1);
+            return if first == last { vec![last] } else { vec![first, last] };
+        }
+        let step = (num_layers / 3).max(1);
+        let mut out: Vec<usize> = ((step - 1)..num_layers).step_by(step).collect();
+        if out.last().copied() != Some(num_layers - 1) {
+            out.push(num_layers - 1);
+        }
+        out
+    }
+
+    /// Canonical `Bonsai-2B-Algebraic3` profile (`ChunkedPowerRetentionP2(W=32)`, `BpMaxP4`, `BilinearGlu`, 45/48 folded norms).
+    pub fn bonsai_2b_algebraic3() -> Self {
+        let cfg = BonsaiConfig::bonsai_2b_with_mtp();
+        let anchors = Self::default_anchor_barriers(cfg.num_layers);
+        let attn_norm_modes = vec![NormMode::IdentityScale; cfg.num_layers];
+        let post_norm_modes = (0..cfg.num_layers)
+            .map(|l| if anchors.contains(&l) { NormMode::RmsNorm } else { NormMode::IdentityScale })
+            .collect();
+        Self {
+            version: 1,
+            stage: "algebraic3-mtp".into(),
+            gdn_mixer_mode: MixerMode::ChunkedPowerRetentionP2 { chunk_size: 32 },
+            attn_mixer_mode: MixerMode::BpMaxP4 { shift_c: 4.0 },
+            ffn_mode: FfnMode::BilinearGlu,
+            norm_policy: NormPolicy::PeriodicAnchors {
+                anchor_barriers: anchors,
+                attn_norm_modes,
+                post_norm_modes,
+            },
+            chunk_size: 32,
+            bpmax_shift_c: 4.0,
+            bpmax_rd: vec![64.0; cfg.num_full_attention_layers() * cfg.num_attention_heads],
+            mtp_attn_mode: MixerMode::BpMaxP4 { shift_c: 4.0 },
+            mtp_ffn_mode: FfnMode::BilinearGlu,
+            mtp_bpmax_rd: Some(vec![64.0; cfg.num_attention_heads]),
+        }
+    }
+
+    pub fn attn_norm_mode(&self, layer: usize) -> NormMode {
+        match &self.norm_policy {
+            NormPolicy::AllRmsNorm => NormMode::RmsNorm,
+            NormPolicy::PeriodicAnchors { attn_norm_modes, .. } => {
+                attn_norm_modes.get(layer).copied().unwrap_or(NormMode::RmsNorm)
+            }
+        }
+    }
+
+    pub fn post_norm_mode(&self, layer: usize) -> NormMode {
+        match &self.norm_policy {
+            NormPolicy::AllRmsNorm => NormMode::RmsNorm,
+            NormPolicy::PeriodicAnchors { post_norm_modes, .. } => {
+                post_norm_modes.get(layer).copied().unwrap_or(NormMode::RmsNorm)
+            }
+        }
+    }
+
+    pub fn bpmax_rd_for_slot(&self, full_attn_slot: usize, num_heads: usize) -> Vec<f32> {
+        let start = full_attn_slot * num_heads;
+        let end = start + num_heads;
+        if end <= self.bpmax_rd.len() {
+            self.bpmax_rd[start..end].to_vec()
+        } else {
+            vec![64.0; num_heads]
+        }
     }
 }

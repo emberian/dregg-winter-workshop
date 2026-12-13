@@ -32,12 +32,13 @@ use dreggference_sdk::ed448_slash::{
 };
 use dreggference_sdk::pq_tab::TabToken;
 use dreggference_sdk::{
-    dregg_mint_address, ix_bond_operator, ix_compute_unit_limit, ix_init_config, ix_register_model,
-    operator_vault_pda, token_2022_program_address,
+    dregg_mint_address, ix_bond_operator, ix_compute_unit_limit, ix_init_config,
+    ix_register_stream_model, operator_vault_pda, token_2022_program_address,
 };
 use dreggference_wire::ed448_slash::{job_state, Ed448Job, OperatorNodeIdentity};
 use dreggference_wire::protocol::{
-    InitConfigArgs, ProtocolConfig, RegisterModelArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
+    InitConfigArgs, ProtocolConfig, RegisterModelArgs, RegisterStreamModelArgs, DEFAULT_SLASH_BPS,
+    DEFAULT_TREASURY_BPS,
 };
 use dreggference_wire::tab_escrow::MIN_CLAIM_GRACE_SLOTS;
 use ed25519_dalek::SigningKey;
@@ -207,20 +208,27 @@ fn boot_cluster() -> Cluster {
 
     chain
         .send_and_confirm(
-            &[ix_register_model(
+            &[ix_register_stream_model(
                 &program_id,
                 &authority.pubkey(),
-                &RegisterModelArgs {
-                    model_id: 1,
-                    ptq1_merkle_root: bonsai_column::ROOT,
-                    dim_m: 1,
-                    dim_k: 5120,
-                    dim_n: 128,
-                    dim_r: 128,
-                    num_layers: 1,
-                    block_admissible_flag: 1,
-                    creator_royalty_pubkey: treasury_pk.to_bytes(),
-                    royalty_bps: 0,
+                &RegisterStreamModelArgs {
+                    base: RegisterModelArgs {
+                        model_id: 1,
+                        ptq1_merkle_root: bonsai_column::ROOT,
+                        dim_m: 1,
+                        dim_k: 5120,
+                        dim_n: 128,
+                        dim_r: 128,
+                        num_layers: 1,
+                        block_admissible_flag: 1,
+                        creator_royalty_pubkey: treasury_pk.to_bytes(),
+                        royalty_bps: 0,
+                    },
+                    w_mat_root: bonsai_column::ROOT,
+                    h_mat_root: [0u8; 32],
+                    case_a_len: 0,
+                    scale_mode: 0,
+                    scale_shift_s: 0,
                 },
             )],
             &authority,

@@ -1,9 +1,9 @@
 //! Read-only lookups into a committed, write-once arena ([`SelfShoutCo`] and [`SelfShoutZkCo`]).
 //!
-//! [`crate::shout::ShoutCo`] / [`crate::shout::ShoutZkCo`] read a *public* table. Write-once data
-//! (an append-only log, closure cells, SSA frames: anything whose entry at `addr` is written once,
-//! at birth index `addr`, and never changed) needs no Twist: the arena is itself a committed
-//! segment, and every read is a Shout read against it. There are no increment or timestamp columns.
+//! Write-once data (an append-only log, closure cells, SSA frames: anything whose entry at `addr`
+//! is written once, at birth index `addr`, and never changed) needs no Twist: the arena is itself
+//! a committed segment, and every read is a Shout read against it. There are no increment or
+//! timestamp columns.
 //!
 //! * [`SelfShoutCo`]: transparent coprocessor (`CoProver` / `CoVerifier`).
 //! * [`SelfShoutZkCo`]: hiding zero-knowledge coprocessor (`ZkCoProver` / `ZkCoVerifier` over
@@ -12,15 +12,13 @@
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold, mle_eval_bits};
 use dsig_binfield::zk_bitpcs::eq_spans_gf320;
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_rounds};
 
 use crate::layout::{Layout, SegId};
-pub use crate::shout::ShoutDigitBase;
-use crate::shout::{blind_elem_weight, read_blind_elem};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use dsig_binfield::wire::{Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
@@ -51,6 +49,31 @@ const LABEL_ZK_VALUE: &[u8] = b"dsig-spine/self-shout-zk/value";
 
 const BLIND_ELEM_BITS: usize = 320;
 const MIN_ARENA_ZK_DATA_VARS: usize = 10; // >= 1024 blinding bits to span GF(2^320)
+
+/// Digit decomposition base for 1-hot address indicators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShoutDigitBase {
+    /// Base `B = 4` (`d = log_k / 2` digits of 4 bits each) with explicit char-2 `(e_1 = 1, e_2 = 0)` guard.
+    Base4,
+    /// Base `B = 2` (`d = log_k` digits of 1 committed bit each; 1-hotness is free).
+    Base2,
+}
+
+/// Read the `slot`-th 320-bit blinding element from `blind_words` (contiguous bits `320*slot..320*(slot+1)`).
+fn read_blind_elem(blind_words: &[u64], slot: usize) -> BinExt {
+    let base_word = 5 * slot;
+    BinExt(core::array::from_fn(|k| GF2_64(blind_words[base_word + k])))
+}
+
+/// Analytical `sum_{t=0}^{319} basis(t) * eq(rho_data, 320 * slot + t)`.
+fn blind_elem_weight(rho_data: &[BinExt], slot: usize) -> BinExt {
+    let base = BLIND_ELEM_BITS * slot;
+    let mut acc = BinExt::ZERO;
+    for t in 0..BLIND_ELEM_BITS {
+        acc ^= BinExt::basis(t) * eq_at_index(rho_data, base + t);
+    }
+    acc
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelfShoutError {

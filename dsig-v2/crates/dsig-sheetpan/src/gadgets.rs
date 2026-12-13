@@ -1100,6 +1100,13 @@ pub fn next_coordinate(t: GF2_64, g0_inv_next: GF2_64) -> GF2_64 {
     (t.square() ^ t) * g0_inv_next
 }
 
+/// Linear part of `subs.twiddle(step, j)` without the step's coset offset `subs.twiddle(step, 0)`.
+/// Used when adding a low-index delta onto a lane base twiddle that already carries the coset offset.
+#[inline]
+fn lin_twiddle(subs: &dsig_binfield::pcs::Subspaces, step: usize, j: usize) -> GF2_64 {
+    subs.twiddle(step, j) ^ subs.twiddle(step, 0)
+}
+
 /// Layer 0 BaseFold (`64 GF2_64 -> 1 BinExt` across `q_count` queries, steps `0..6`) inside `fold0`
 /// (`packed_gf64_slots = 0b11`, `18 * q_count + 2` lanes). Each pair `(lo, hi)` at the step-`s`
 /// coordinate `x` folds to `lo + (alpha_s + x + beta_s y)(lo + hi)`, `y = f_s(x)`
@@ -1107,11 +1114,12 @@ pub fn next_coordinate(t: GF2_64, g0_inv_next: GF2_64) -> GF2_64 {
 ///
 /// For each lane `l = 8*q + sub` (`sub in 0..8`):
 /// - `slot 0` (`packed_gf64`): `8` `GF2_64` fiber symbols `f[8*sub .. 8*sub + 8]`.
-/// - `slot 1` (`packed_gf64`): `word 0 = tw0_lane = ((pos0[q] << 3) | sub) << 3` (pinned from `S_WORDS`),
+/// - `slot 1` (`packed_gf64`): `word 0 = tw0_lane = o_0 ^ (((pos0[q] << 3) | sub) << 3)` (pinned from
+///   `S_WORDS`, already carrying the step-0 coset offset `o_0 = subs.twiddle(0, 0)`),
 ///   `words 1..7 = tw1_lane..tw6_lane` enforced by 6 Frobenius recurrence rows
-///   `tw_s = f_(s-1)(tw_(s-1))`.
-/// - `slots 2..6`: `4` Step-0 outputs using `tw0_lane ^ const(subs.twiddle(0, u))`.
-/// - `slots 6..8`: `2` Step-1 outputs using `tw1_lane ^ const(subs.twiddle(1, u))`.
+///   `tw_s = f_(s-1)(tw_(s-1))` (which automatically map `o_(s-1) -> o_s`).
+/// - `slots 2..6`: `4` Step-0 outputs using `tw0_lane ^ const(lin_twiddle(subs, 0, u))`.
+/// - `slots 6..8`: `2` Step-1 outputs using `tw1_lane ^ const(lin_twiddle(subs, 1, u))`.
 ///
 /// For `step2_base + 2*q + half` (`step2_base = 8 * q_count`):
 /// - `slots 0..4`: `4` Step-2 outputs (reading `Stride4` `slots 6, 7` and `tw2_lane` in `slot 1, word 2`),
@@ -1185,7 +1193,7 @@ impl Layer0BaseFoldLayout {
         // The `beta_s * y` products, one lane per first-block lane.
         let m_rows: [(usize, u8, GF2_64); 7] = [
             (0, 1, GF2_64::ZERO),
-            (0, 1, subs.twiddle(1, 1)),
+            (0, 1, lin_twiddle(subs, 1, 1)),
             (1, 2, GF2_64::ZERO),
             (2, 3, GF2_64::ZERO),
             (3, 4, GF2_64::ZERO),
@@ -1209,7 +1217,7 @@ impl Layer0BaseFoldLayout {
             let f_hi = RowBinExtTerm::same_gf64(0, 2 * u + 1);
             let mut a = r_chal(0)
                 .with_term(RowBinExtTerm::same_gf64(1, 0))
-                .with_const(BinExt::from_gf64(subs.twiddle(0, u as usize)))
+                .with_const(BinExt::from_gf64(lin_twiddle(subs, 0, u as usize)))
                 .with_term(m_same((u >> 1) as u32));
             if u & 1 == 1 {
                 a = a.with_term(beta(0));
@@ -1227,7 +1235,7 @@ impl Layer0BaseFoldLayout {
         for u in 0..2u8 {
             let mut a = r_chal(1)
                 .with_term(RowBinExtTerm::same_gf64(1, 1))
-                .with_const(BinExt::from_gf64(subs.twiddle(1, u as usize)))
+                .with_const(BinExt::from_gf64(lin_twiddle(subs, 1, u as usize)))
                 .with_term(m_same(2));
             if u == 1 {
                 a = a.with_term(beta(1));
@@ -1330,7 +1338,7 @@ impl Layer0BaseFoldLayout {
                     seg_words[base0 + w] = fib[8 * sub + w].0;
                 }
                 let tws = &mut all_tws[lane];
-                tws[0] = GF2_64((((q << 3) | sub) as u64) << 3);
+                tws[0] = subs.twiddle(0, ((q << 3) | sub) << 2);
                 for step in 1..7usize {
                     tws[step] = next_coordinate(tws[step - 1], g0_invs[step]);
                 }
@@ -1340,7 +1348,7 @@ impl Layer0BaseFoldLayout {
                 let tws = *tws;
                 let m = [
                     betas[0].mul_gf64(tws[1]),
-                    betas[0].mul_gf64(tws[1] ^ subs.twiddle(1, 1)),
+                    betas[0].mul_gf64(tws[1] ^ lin_twiddle(subs, 1, 1)),
                     betas[1].mul_gf64(tws[2]),
                     betas[2].mul_gf64(tws[3]),
                     betas[3].mul_gf64(tws[4]),
@@ -1352,14 +1360,14 @@ impl Layer0BaseFoldLayout {
                 }
                 let mut s0 = [BinExt::ZERO; 4];
                 for u in 0..4 {
-                    let x = tws[0] ^ subs.twiddle(0, u);
+                    let x = tws[0] ^ lin_twiddle(subs, 0, u);
                     let lo = BinExt::from_gf64(fib[8 * sub + 2 * u]);
                     let hi = BinExt::from_gf64(fib[8 * sub + 2 * u + 1]);
                     s0[u] = fold_pair(lo, hi, x, next_coordinate(x, g0_invs[1]), alphas[0], betas[0]);
                     RowBinExtRegion::write_slot(seg_words, 3, lane, 2 + u, s0[u]);
                 }
                 for u in 0..2 {
-                    let x = tws[1] ^ subs.twiddle(1, u);
+                    let x = tws[1] ^ lin_twiddle(subs, 1, u);
                     let v = fold_pair(s0[2 * u], s0[2 * u + 1], x, next_coordinate(x, g0_invs[2]), alphas[1], betas[1]);
                     s1_vals[2 * sub + u] = v;
                     RowBinExtRegion::write_slot(seg_words, 3, lane, 6 + u, v);
@@ -1497,12 +1505,12 @@ impl Layer1BaseFoldLayout {
         let to_s1 = (s1_base as i32) - (mb as i32);
         let to_cw_m = (self.cw_base() as i32) - (mb as i32);
         let m_rows: [(u32, RowBinExtTerm, GF2_64); 8] = [
-            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), subs.twiddle(7, 0)),
-            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), subs.twiddle(7, 1)),
-            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), subs.twiddle(7, 2)),
-            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), subs.twiddle(7, 3)),
-            (1, RowBinExtTerm::shifted_gf64(7, 2, to_s1), subs.twiddle(8, 0)),
-            (1, RowBinExtTerm::shifted_gf64(7, 2, to_s1), subs.twiddle(8, 1)),
+            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), lin_twiddle(subs, 7, 0)),
+            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), lin_twiddle(subs, 7, 1)),
+            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), lin_twiddle(subs, 7, 2)),
+            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), lin_twiddle(subs, 7, 3)),
+            (1, RowBinExtTerm::shifted_gf64(7, 2, to_s1), lin_twiddle(subs, 8, 0)),
+            (1, RowBinExtTerm::shifted_gf64(7, 2, to_s1), lin_twiddle(subs, 8, 1)),
             (2, RowBinExtTerm::shifted_gf64(7, 3, to_s1), GF2_64::ZERO),
             (3, RowBinExtTerm::shifted_gf64(1, 0, to_cw_m), GF2_64::ZERO),
         ];
@@ -1526,7 +1534,7 @@ impl Layer1BaseFoldLayout {
             let s_hi = s_lo + 1;
             let mut a = r_chal(0)
                 .with_term(tw0_term)
-                .with_const(BinExt::from_gf64(subs.twiddle(6, u)))
+                .with_const(BinExt::from_gf64(lin_twiddle(subs, 6, u)))
                 .with_term(RowBinExtTerm::shifted((u >> 1) as u32, 0, m_from_s0));
             if u & 1 == 1 {
                 a = a.with_term(beta(0));
@@ -1549,7 +1557,7 @@ impl Layer1BaseFoldLayout {
         for u in 0..4usize {
             let mut a = r_chal(1)
                 .with_term(RowBinExtTerm::same_gf64(7, 1))
-                .with_const(BinExt::from_gf64(subs.twiddle(7, u)))
+                .with_const(BinExt::from_gf64(lin_twiddle(subs, 7, u)))
                 .with_term(RowBinExtTerm::shifted(4 + (u >> 1) as u32, 0, m_from_s1));
             if u & 1 == 1 {
                 a = a.with_term(beta(1));
@@ -1569,7 +1577,7 @@ impl Layer1BaseFoldLayout {
         for u in 0..2usize {
             let mut a = r_chal(2)
                 .with_term(RowBinExtTerm::same_gf64(7, 2))
-                .with_const(BinExt::from_gf64(subs.twiddle(8, u)))
+                .with_const(BinExt::from_gf64(lin_twiddle(subs, 8, u)))
                 .with_term(RowBinExtTerm::shifted(6, 0, m_from_s1));
             if u == 1 {
                 a = a.with_term(beta(2));
@@ -1656,12 +1664,12 @@ impl Layer1BaseFoldLayout {
             RowBinExtRegion::write_slot(seg_words, 3, self.cw_base() + q_idx, 2, BinExt::from_gf64(l_q));
 
             let m = [
-                betas[0].mul_gf64(w[1] ^ subs.twiddle(7, 0)),
-                betas[0].mul_gf64(w[1] ^ subs.twiddle(7, 1)),
-                betas[0].mul_gf64(w[1] ^ subs.twiddle(7, 2)),
-                betas[0].mul_gf64(w[1] ^ subs.twiddle(7, 3)),
-                betas[1].mul_gf64(w[2] ^ subs.twiddle(8, 0)),
-                betas[1].mul_gf64(w[2] ^ subs.twiddle(8, 1)),
+                betas[0].mul_gf64(w[1] ^ lin_twiddle(subs, 7, 0)),
+                betas[0].mul_gf64(w[1] ^ lin_twiddle(subs, 7, 1)),
+                betas[0].mul_gf64(w[1] ^ lin_twiddle(subs, 7, 2)),
+                betas[0].mul_gf64(w[1] ^ lin_twiddle(subs, 7, 3)),
+                betas[1].mul_gf64(w[2] ^ lin_twiddle(subs, 8, 0)),
+                betas[1].mul_gf64(w[2] ^ lin_twiddle(subs, 8, 1)),
                 betas[2].mul_gf64(w[3]),
                 betas[3].mul_gf64(y9),
             ];
@@ -1671,19 +1679,19 @@ impl Layer1BaseFoldLayout {
 
             let mut s0 = [BinExt::ZERO; 8];
             for u in 0..8 {
-                let x = w[0] ^ subs.twiddle(6, u);
+                let x = w[0] ^ lin_twiddle(subs, 6, u);
                 s0[u] = fold_pair(fib[2 * u], fib[2 * u + 1], x, next_coordinate(x, g0_invs[7]), alphas[0], betas[0]);
                 RowBinExtRegion::write_slot(seg_words, 3, s0_base + q_idx, u, s0[u]);
             }
             let mut s1 = [BinExt::ZERO; 4];
             for u in 0..4 {
-                let x = w[1] ^ subs.twiddle(7, u);
+                let x = w[1] ^ lin_twiddle(subs, 7, u);
                 s1[u] = fold_pair(s0[2 * u], s0[2 * u + 1], x, next_coordinate(x, g0_invs[8]), alphas[1], betas[1]);
                 RowBinExtRegion::write_slot(seg_words, 3, s1_base + q_idx, u, s1[u]);
             }
             let mut s2 = [BinExt::ZERO; 2];
             for u in 0..2 {
-                let x = w[2] ^ subs.twiddle(8, u);
+                let x = w[2] ^ lin_twiddle(subs, 8, u);
                 s2[u] = fold_pair(s1[2 * u], s1[2 * u + 1], x, next_coordinate(x, g0_invs[9]), alphas[2], betas[2]);
                 RowBinExtRegion::write_slot(seg_words, 3, s1_base + q_idx, 4 + u, s2[u]);
             }

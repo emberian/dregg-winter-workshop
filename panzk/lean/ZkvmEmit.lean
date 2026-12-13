@@ -16,6 +16,8 @@ import PanZk.Bushel.SaltedLeafSlab
 import PanZk.ZkTls.ChaChaPolyEmit
 import PanZk.Zkvm.SemVmChaCha
 import PanZk.Zkvm.SemVmBookDigest
+import PanZk.Zkvm.SemVmTranscript
+import PanZk.Zkvm.SemVmQueryPhase
 
 open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
@@ -239,6 +241,12 @@ def main (args : List String) : IO UInt32 := do
     PanZk.Zkvm.SemVmChaCha.emitChaChaBook outDir
     PanZk.Zkvm.SemVmBookDigest.emitBookDigests outDir
       (PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts ++ [("chacha20_block.sembook", PanZk.Zkvm.SemVmChaCha.chachaBook)])
+    return 0
+  | ["sem-vm-tx-artifacts", outDir] =>
+    PanZk.Zkvm.SemVmTranscript.emitTxArtifacts outDir
+    return 0
+  | "sem-vm-vp-artifacts" :: outDir :: only =>
+    PanZk.Zkvm.SemVmQueryPhase.emitQpArtifacts outDir only
     return 0
   | ["zktls-chacha-poly-artifacts", outDir] =>
     PanZk.ZkTls.ChaChaPolyEmit.writeChaChaPolyArtifacts outDir

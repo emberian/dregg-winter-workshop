@@ -158,24 +158,44 @@ fn scale_int(x: &Au2, k: i128) -> Au2 {
     scale2(x, FP::from_i128(k), FQ::from_i128(k))
 }
 
-// Bound the batch of independent gates before constructing key, bit and MAC frames.
-// The supported tables fit all per-batch messages under the mesh frame limit.
+// Legacy inline square-opening sub-batch cap (used only on `Au2` or when inline `spline_checks_ext2`
+// runs on small batches). The FLIOP path removes inline square openings and sizes batches dynamically
+// against `MAX_FRAME` (~47,000+ gates/batch for `quad256`), so `17,408`-wide Bonsai MLP layers execute
+// in ONE single wide vectorized batch instead of 5 sequential sub-batches.
 const GATES_PER_BATCH: usize = 4096;
 
-fn spline_batches<W>(
-    spec: &SplineSpec, n: usize, mut eval: impl FnMut(&SplineSpec, std::ops::Range<usize>) -> (W, W),
+/// Dynamic frame-safe batch cap for the wide FLIOP spline path (`to_a` carries only VDPF2 correction
+/// words + dealt bits, with zero inline square tuples/openings). Sized to `48 MiB < MAX_FRAME = 64 MiB`.
+pub(super) fn max_gates_for_fliop_frame(kb_cw: usize, nbit: usize) -> usize {
+    const SAFE_FRAME_BUDGET: usize = 48 << 20;
+    let bytes_per_gate = kb_cw + 48 * nbit;
+    (SAFE_FRAME_BUDGET / bytes_per_gate.max(1)).max(1)
+}
+
+fn spline_batches_sized<W>(
+    spec: &SplineSpec,
+    n: usize,
+    batch_cap: usize,
+    mut eval: impl FnMut(&SplineSpec, std::ops::Range<usize>) -> (W, W),
     concat: impl Fn(&[&W]) -> W,
 ) -> (W, W) {
     let mut values = Vec::new();
     let mut flags = Vec::new();
-    for start in (0..n).step_by(GATES_PER_BATCH) {
-        let r = start..(start + GATES_PER_BATCH).min(n);
+    for start in (0..n).step_by(batch_cap) {
+        let r = start..(start + batch_cap).min(n);
         let spec = SplineSpec { tab_of: spec.tab_of.map(|tabs| &tabs[r.clone()]), ..*spec };
         let (value, flag) = eval(&spec, r);
         values.push(value);
         flags.push(flag);
     }
     (concat(&values.iter().collect::<Vec<_>>()), concat(&flags.iter().collect::<Vec<_>>()))
+}
+
+fn spline_batches<W>(
+    spec: &SplineSpec, n: usize, eval: impl FnMut(&SplineSpec, std::ops::Range<usize>) -> (W, W),
+    concat: impl Fn(&[&W]) -> W,
+) -> (W, W) {
+    spline_batches_sized(spec, n, GATES_PER_BATCH, eval, concat)
 }
 
 fn part2(x: &Au2, r: std::ops::Range<usize>) -> Au2 {
@@ -618,6 +638,10 @@ impl Party {
             let live_blend = lbits == 3 && self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
             if live_blend {
                 self.fire("rs_blend");
+            }
+            let live_blend_valid_mac = lbits == 3 && self.tamper.as_deref() == Some("fliop_onehot_valid_mac") && !self.tamper_fired;
+            if live_blend_valid_mac {
+                self.fire("fliop_onehot_valid_mac");
             }
             let live_mac = self.tamper.as_deref() == Some("rs_mac") && !self.tamper_fired;
             if live_mac {
@@ -1606,10 +1630,498 @@ impl Party {
     }
 
     /// Core `Ext2(p61) x Ext2(m61)` pair-seeded spline with guard buckets and optional low-bucket indicator.
+    ///
+    /// - When [`Party::fliop`] is active (`begin_fliop_batch()`), executes uncapped wide batches (1 batch
+    ///   for `17,408`-wide Bonsai MLP layers, 1 online round) and defers all quadratic bit/one-hot/carry/
+    ///   support/payload checks into the token/layer-end [`fliop::FlIopBatchAccumulator`].
+    /// - When `x.len() > GATES_PER_BATCH` with `PointCheck::Hint` and `!self.dealer_free`, automatically
+    ///   uses uncapped wide batching + one-shot [`fliop::FlIopBatchAccumulator`] instead of splitting
+    ///   into `4,096`-gate sequential sub-batches with inline square openings.
     pub fn spline_rns_with_flag_ext2(&mut self, spec: &SplineSpec, x: &Au2Ext, pc: PointCheck, flag_cut: usize) -> (Au2Ext, Au2Ext) {
+        if let Some(mut acc) = self.fliop.take() {
+            let out = self.spline_rns_with_flag_ext2_fliop(spec, x, pc, flag_cut, &mut acc);
+            self.fliop = Some(acc);
+            return out;
+        }
+        if x.len() > GATES_PER_BATCH && pc == PointCheck::Hint && !self.dealer_free {
+            let mut acc = super::fliop::FlIopBatchAccumulator::new();
+            let out = self.spline_rns_with_flag_ext2_fliop(spec, x, pc, flag_cut, &mut acc);
+            if let Err(err) = acc.verify(self) {
+                panic!("{err}");
+            }
+            return out;
+        }
+        self.spline_rns_with_flag_ext2_inline(spec, x, pc, flag_cut)
+    }
+
+    /// Two-plane `Ext2` spline using uncapped wide batching (`17,408` gates in 1 round) and deferring
+    /// all quadratic/linear/MAC-half checks into `fliop` (`< 2^-121` constant-round FLIOP at verify).
+    pub fn spline_v2_ext2_fliop(
+        &mut self,
+        spec: &SplineSpec,
+        x: &Au2Ext,
+        fliop: &mut super::fliop::FlIopBatchAccumulator,
+    ) -> Au2Ext {
+        self.spline_rns_with_flag_ext2_fliop(spec, x, PointCheck::Hint, 0, fliop).0
+    }
+
+    /// Uncapped wide-batch `Ext2(p61) x Ext2(m61)` pair-seeded spline pushing all bit (`u_i * (1 - u_i) = 0`),
+    /// carry, one-hot (`A_0^2 - B_0 = 0`), support (`C_lambda * A_0 - A_lambda = 0`), payload (`r_low^2 - C_2 = 0`),
+    /// guard-range, and MAC-half checks into `fliop` (1 online round, 0 inline square openings).
+    pub fn spline_rns_with_flag_ext2_fliop(
+        &mut self,
+        spec: &SplineSpec,
+        x: &Au2Ext,
+        pc: PointCheck,
+        flag_cut: usize,
+        fliop: &mut super::fliop::FlIopBatchAccumulator,
+    ) -> (Au2Ext, Au2Ext) {
+        assert_eq!(pc, PointCheck::Hint, "spline_rns_with_flag_ext2_fliop requires PointCheck::Hint");
+        let t0 = &spec.tables[0];
+        for t in spec.tables {
+            assert_eq!((t.k_bits, t.frac_bits, t.degree, t.x_min.to_bits(), t.width.to_bits()), (t0.k_bits, t0.frac_bits, t0.degree, t0.x_min.to_bits(), t0.width.to_bits()));
+        }
+        let tick_frac = (-(t0.tick().log2())).round() as i32;
+        assert_eq!((2f64).powi(-tick_frac), t0.tick(), "table tick must be a power of two");
+        assert!(tick_frac >= 0 && tick_frac as u32 <= spec.in_frac);
+        let s = spec.in_frac - tick_frac as u32;
+        let xmin_ticks = (t0.x_min / t0.tick()).round() as i64;
+        assert_eq!(xmin_ticks as f64 * t0.tick(), t0.x_min);
+        let vb = spec.val_bits;
+        let (fb, kbits, kb, rb) = (t0.frac_bits, t0.k_bits, t0.buckets(), t0.ring_bits());
+        let (kbits_dpf, kb_dpf, rb_dpf) = (kbits + 1, 2 * kb, rb + 1);
+        let l = payload_len(t0);
+        assert!(fb == 0 || (2..=3).contains(&l), "spline_v2_ext2_fliop: degree 1 or 2 tables only");
+        assert!(fb + 2 <= 58, "spline_v2_ext2_fliop: frac bits {fb}");
+        assert!(vb <= 58 && (1u128 << vb) + 3 * (1u128 << MASK_BITS) <= MODULUS / 2, "spline_v2_ext2_fliop: value bits {vb}");
+        assert!(MASK_BITS >= s + rb_dpf as u32 + 1, "spline_v2_ext2_fliop: shift {s} leaves fewer than R_dpf = {rb_dpf} mask bits");
+        let lbits = spline_leaf_bits();
+        let kb_cw = Vdpf2Key::key_bytes(kbits_dpf, lbits, 3 * l, 3 * l) - 16;
+        let nbit = if fb == 0 { 0 } else { fb + 1 } + 1;
+        let max_gates = max_gates_for_fliop_frame(kb_cw, nbit);
+        if x.len() > max_gates {
+            return spline_batches_sized(
+                spec,
+                x.len(),
+                max_gates,
+                |batch, range| self.spline_rns_with_flag_ext2_fliop(batch, &part2_ext(x, range), pc, flag_cut, fliop),
+                cat2_ext,
+            );
+        }
+
+        let prm = (s >= 1).then(|| RnsTruncParams::deployed(vb, s));
+        let n = x.len();
+        let tab = |i: usize| -> usize { spec.tab_of.map(|v| v[i] as usize).unwrap_or(0) };
+        self.spline_gates += n as u64;
+        let (c, d, a, b) = self.begin(None);
+        let me = self.id;
+        let rmask = (1u64 << rb_dpf) - 1;
+
+        let mut qv: [Vec<i128>; 3] = [vec![0; n], vec![0; n], vec![0; n]];
+        let mut rsum = Au2Ext::zeros(n);
+        for (pi, &(i, j)) in PAIRS.iter().enumerate() {
+            if me == i || me == j {
+                let peer = if me == i { j } else { i };
+                let mut st = Stream::new(&self.pair[peer], "rns/mask", c);
+                let mut rs = Vec::with_capacity(n);
+                for k in 0..n {
+                    let w = st.u128();
+                    let (r, q) = match &prm {
+                        Some(p) => {
+                            let m = pair_mask(w, p);
+                            (m.r, m.q)
+                        }
+                        None => {
+                            let w = (w & ((1u128 << MASK_BITS) - 1)) as i128;
+                            (w, w)
+                        }
+                    };
+                    rs.push(r);
+                    qv[pi][k] = q;
+                }
+                rsum = rsum.add(&self.pair_value_ext2(i, j, &rs));
+            } else {
+                rsum = rsum.add(&self.pair_value_ext2(i, j, &vec![0; n]));
+            }
+        }
+        let xhat = x.add(&rsum);
+
+        let mut av: Vec<u64> = qv[pidx(d, a)].iter().map(|&q| (q as u64) & rmask).collect();
+        let bv: Vec<u64> = qv[pidx(d, b)].iter().map(|&q| (q as u64) & rmask).collect();
+        let qda_hi: Vec<i128> = qv[pidx(d, a)].iter().map(|&q| q >> rb_dpf).collect();
+        let qdb_hi: Vec<i128> = qv[pidx(d, b)].iter().map(|&q| q >> rb_dpf).collect();
+        if me == d && n > 0 && self.fire("rs_dealer_q") {
+            av[0] = (av[0] + (1u64 << fb)) & rmask;
+        }
+        let ints = |v: &[u64], f: &dyn Fn(u64) -> u64| -> Vec<i128> { v.iter().map(|&w| f(w) as i128).collect() };
+        let lowf = |w: u64| w & ((1u64 << fb) - 1);
+        let topf = |w: u64| w >> fb;
+        let pv_top = self.pair_value_ext2(d, a, &ints(&av, &topf)).add(&self.pair_value_ext2(d, b, &ints(&bv, &topf)));
+        let pv_low = self.pair_value_ext2(d, a, &ints(&av, &lowf)).add(&self.pair_value_ext2(d, b, &ints(&bv, &lowf)));
+        let pv_qhi = self.pair_value_ext2(d, a, &qda_hi).add(&self.pair_value_ext2(d, b, &qdb_hi));
+
+        const CH: usize = 256;
+        let chunks = n.div_ceil(CH);
+        let pad_col = |col: &[u64], q: bool| -> Vec<u64> {
+            let mut v = vec![0u64; kb_dpf];
+            for (j, &cval) in col.iter().enumerate() {
+                v[j + 1] = if q { m61_from_i128(fp_signed(cval)) } else { cval };
+            }
+            v
+        };
+        let coef_p: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| pad_col(col, false)).collect()).collect();
+        let coef_q: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| pad_col(col, true)).collect()).collect();
+        // 2 independent MAC-half masks `rho0, rho1` per call (`<= p61^-2 < 2^-121.97` forgery prob).
+        const MAC_HALF_MASKS: usize = 2;
+        let nd = n * nbit + MAC_HALF_MASKS;
+
+        if me == d {
+            let mut el: Vec<DealtElem> = (0..n).map(|i| decompose(av[i], bv[i], fb, kb_dpf, true)).collect();
+            self.dealer_deviations(&mut el, &av, &bv, fb, kb_dpf);
+            let blend_as_two = lbits == 0 && self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
+            let live_two = (self.tamper.as_deref() == Some("rs_two_point") && !self.tamper_fired) || blend_as_two || self.tamper_onehot;
+            if blend_as_two {
+                self.fire("rs_blend");
+            } else if live_two && !self.tamper_onehot {
+                self.fire("rs_two_point");
+            }
+            self.tamper_onehot = false;
+            let live_blend = lbits == 3 && self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
+            if live_blend {
+                self.fire("rs_blend");
+            }
+            let live_blend_valid_mac = lbits == 3 && self.tamper.as_deref() == Some("fliop_onehot_valid_mac") && !self.tamper_fired;
+            if live_blend_valid_mac {
+                self.fire("fliop_onehot_valid_mac");
+            }
+            let live_mac = self.tamper.as_deref() == Some("rs_mac") && !self.tamper_fired;
+            if live_mac {
+                self.fire("rs_mac");
+            }
+            let (pa, pb) = (self.pair[a], self.pair[b]);
+            let (kdp0, kdq0) = (FP::add(self.dk[a], self.dk[b]), FQ::add(self.dk_q[a], self.dk_q[b]));
+            let (kdp1, kdq1) = (FP::add(self.dk1[a], self.dk1[b]), FQ::add(self.dk1_q[a], self.dk1_q[b]));
+            let g = &self.ggm;
+            let el_ref = &el;
+            let per: Vec<Vec<u8>> = par_map(chunks, |ch| {
+                let mut sa = Stream::new(&pa, "rs2f/a", (c << 20) | ch as u64);
+                let mut sb = Stream::new(&pb, "rs2f/b", (c << 20) | ch as u64);
+                let mut cws = Vec::new();
+                for i in ch * CH..((ch + 1) * CH).min(n) {
+                    let (seed_a, seed_b) = (sa.seed16(), sb.seed16());
+                    let e = &el_ref[i];
+                    let pay = |rl: i128, kd0: u64, kd1: u64, q: bool| -> Vec<u64> {
+                        let base: Vec<i128> = (0..l).map(|m| rl.pow(m as u32)).collect();
+                        let mut v: Vec<u64> = base.iter().map(|&t| if q { FQ::from_i128(t) } else { FP::from_i128(t) }).collect();
+                        let mac0: Vec<u64> = v.iter().map(|&t| if q { FQ::mul(kd0, t) } else { FP::mul(kd0, t) }).collect();
+                        let mac1: Vec<u64> = v.iter().map(|&t| if q { FQ::mul(kd1, t) } else { FP::mul(kd1, t) }).collect();
+                        v.extend(mac0);
+                        v.extend(mac1);
+                        v
+                    };
+                    let mut bp = pay(e.rlow_p, kdp0, kdp1, false);
+                    let bq = pay(e.rlow_q, kdq0, kdq1, true);
+                    if live_mac && i == 0 {
+                        bp[l] = FP::add(bp[l], 1);
+                    }
+                    let (mut ka, _kb) = vdpf2_gen_split(g, kbits_dpf, lbits, e.alpha, e.alpha_q, &bp, &bq, seed_a, seed_b);
+                    if live_two && i == 0 {
+                        let lvl = kbits_dpf - lbits - 1;
+                        let side = 1 - ((e.alpha >> lbits) & 1);
+                        ka.t_cw_packed ^= 1u64 << (2 * lvl + side);
+                    }
+                    if live_blend && i == 0 {
+                        let (j0, j1) = (e.alpha % 8, (e.alpha + 1) % 8);
+                        ka.leaf_cw_p[j0 * 3 * l] = FP::add(ka.leaf_cw_p[j0 * 3 * l], 0x1234_5678);
+                        ka.leaf_cw_p[j1 * 3 * l] = FP::sub(ka.leaf_cw_p[j1 * 3 * l], 0x1234_5678);
+                    }
+                    if live_blend_valid_mac && i == 0 {
+                        // Validly MAC'd 2-slot one-hot blend: `u0 = e_alpha + delta*(e_{j0} - e_{j1})` with
+                        // matching `(kdp0, kdp1)` MAC halves so MAC-half & sum checks pass and ONLY the
+                        // FLIOP quadratic one-hot check `A_0^2 - B_0 = 0` catches dealer `d` -> IdentifiableAbort!
+                        let (j0, j1) = (e.alpha % 8, (e.alpha + 1) % 8);
+                        let d_val = 0x1234_5678u64;
+                        let d_m0 = FP::mul(kdp0, d_val);
+                        let d_m1 = FP::mul(kdp1, d_val);
+                        ka.leaf_cw_p[j0 * 3 * l] = FP::add(ka.leaf_cw_p[j0 * 3 * l], d_val);
+                        ka.leaf_cw_p[j1 * 3 * l] = FP::sub(ka.leaf_cw_p[j1 * 3 * l], d_val);
+                        ka.leaf_cw_p[j0 * 3 * l + l] = FP::add(ka.leaf_cw_p[j0 * 3 * l + l], d_m0);
+                        ka.leaf_cw_p[j1 * 3 * l + l] = FP::sub(ka.leaf_cw_p[j1 * 3 * l + l], d_m0);
+                        ka.leaf_cw_p[j0 * 3 * l + 2 * l] = FP::add(ka.leaf_cw_p[j0 * 3 * l + 2 * l], d_m1);
+                        ka.leaf_cw_p[j1 * 3 * l + 2 * l] = FP::sub(ka.leaf_cw_p[j1 * 3 * l + 2 * l], d_m1);
+                    }
+                    cws.extend_from_slice(&ka.cw_bytes());
+                }
+                cws
+            });
+            let cws: Vec<u8> = per.concat();
+            let mut bits_clear_p = Vec::with_capacity(n * nbit);
+            let mut bits_clear_q = Vec::with_capacity(n * nbit);
+            let mut rlow_clear_p = Vec::with_capacity(n);
+            let mut rlow_clear_q = Vec::with_capacity(n);
+            let mut alpha_p = Vec::with_capacity(n);
+            let mut alpha_q = Vec::with_capacity(n);
+            for e in &el {
+                bits_clear_p.extend(e.bits_p.iter().map(|&t| FP::from_i128(t)));
+                bits_clear_q.extend(e.bits_q.iter().map(|&t| FQ::from_i128(t)));
+                rlow_clear_p.push(FP::from_i128(e.rlow_p));
+                rlow_clear_q.push(FQ::from_i128(e.rlow_q));
+                alpha_p.push(e.alpha);
+                alpha_q.push(e.alpha_q);
+            }
+            let mut off = Vec::with_capacity(6 * nd);
+            for q in [false, true] {
+                let mut own = self.os(if q { "rs2f/rho/q" } else { "rs2f/rho/p" }, c);
+                let mut vals = if q { bits_clear_q.clone() } else { bits_clear_p.clone() };
+                if q {
+                    vals.extend(FQ::rands(&mut own, MAC_HALF_MASKS));
+                    self.deal2_dealer_ext2::<FQ>(b, a, c, &vals, &mut off);
+                } else {
+                    vals.extend(FP::rands(&mut own, MAC_HALF_MASKS));
+                    self.deal2_dealer_ext2::<FP>(b, a, c, &vals, &mut off);
+                }
+            }
+            self.dealt_elements.fetch_add((2 * nd) as u64, std::sync::atomic::Ordering::Relaxed);
+            let mut to_a = cws.clone();
+            to_a.extend(enc_u64(&off));
+            self.net.exchange(vec![(a, to_a), (b, cws)], &[], Traffic::Offline);
+            self.open2_ext2(d, &xhat);
+
+            // Register dealer-side constraints into FLIOP accumulator (0 inline rounds, 0 extra bytes!).
+            let tested = self.checks.bind;
+            let z_n = Au2Ext::zeros(n);
+            let z_bits = Au2Ext::zeros(n * nbit);
+            for _ in 0..MAC_HALF_MASKS {
+                fliop.push_mac_half_open(d, Au2Ext::zeros(1), tested);
+            }
+            if self.checks.bits && nbit > 0 {
+                fliop.push_bit_checks(d, me, &z_bits, Some(&bits_clear_p), Some(&bits_clear_q));
+                self.bit_checked += n as u64;
+            }
+            if tested {
+                fliop.push_spline_dealer_witness(
+                    d,
+                    super::fliop::SplineDealerWitness {
+                        call: c,
+                        kb_dpf,
+                        l,
+                        alpha_p,
+                        alpha_q,
+                        rlow_p: rlow_clear_p.clone(),
+                        rlow_q: rlow_clear_q.clone(),
+                    },
+                );
+                // Linear zero checks (`c0 - 1`, `ir + K*(u0_zero - 1)`, `c1 - rlow`, `sbits - pv_low`, `g_guard`, `w - g_wrap`).
+                // At dealer `d`, `c0, u0_zero, c1, sbits, g_guard, g_wrap, zhi_wire, c2bit` are 0; only `add_const2_ext2`
+                // and `pv_top / pv_low / pv_qhi` have nonzero shares at `d`!
+                fliop.push_linear_zeros(d, &self.add_const2_ext2(&z_n, -1));
+                fliop.push_linear_zeros(d, &self.add_const2_ext2(&pv_top, -(kb_dpf as i128)));
+                if l > 1 {
+                    fliop.push_linear_zeros(d, &z_n);
+                    if l == 3 {
+                        fliop.push_square_checks(d, me, &z_n, &z_n, 1, Some(&rlow_clear_p), Some(&rlow_clear_q));
+                    }
+                }
+                if fb > 0 {
+                    fliop.push_linear_zeros(d, &scale_int_ext(&pv_low, -1));
+                }
+                if self.checks.range {
+                    fliop.push_linear_zeros(d, &z_n);
+                    fliop.push_linear_zeros(d, &scale_int_ext(&pv_qhi, -1));
+                }
+            }
+            self.spline_bound += n as u64;
+            self.rns_stat_dist += n as f64 * 2f64.powi(vb as i32 + 1 - MASK_BITS as i32);
+            return (Au2Ext::zeros(n), Au2Ext::zeros(n));
+        }
+
+        // Evaluator side (`me == a` or `me == b`):
+        let lead = me == a;
+        let other = if lead { b } else { a };
+        let msg = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+        assert!(msg.len() >= n * kb_cw, "malformed ext2 fliop spline keys: {} bytes", msg.len());
+        let (cws, rest) = msg.split_at(n * kb_cw);
+        let words = if !lead {
+            assert!(rest.is_empty(), "malformed ext2 fliop spline keys: {} bytes", msg.len());
+            Vec::new()
+        } else {
+            let w = wire_value(dec_words(rest));
+            check_layout(&w, &[(3 * nd, P61), (3 * nd, M61)], "ext2 fliop spline dealt values");
+            w
+        };
+        let mut pos = 0;
+        let (dp, dp_m1) = self.deal2_eval_ext2::<FP>(d, c, nd, &words, &mut pos);
+        let (dq, dq_m1) = self.deal2_eval_ext2::<FQ>(d, c, nd, &words, &mut pos);
+        assert_eq!(pos, words.len());
+        let mut dealt = Au2Ext { p: dp, q: dq, p_m1: dp_m1, q_m1: dq_m1 };
+        if lead && n * nbit > 0 && self.fire("fliop_eval_bit_share") {
+            dealt.p.v[0] = FP::add(dealt.p.v[0], 1);
+        }
+        let (zp, mzp0, mzp1, zq, mzq0, mzq1) = self.open2_ext2(d, &xhat);
+        self.record_p_ext2(d, &zp, &mzp0, &mzp1);
+        self.record_q_ext2(d, &zq, &mzq0, &mzq1);
+        let pinv = p61_inv_mod_m61();
+        let qab = &qv[pidx(a, b)];
+        let shift_one_bucket = 1i128 << fb;
+        let mod_dpf = 1i128 << rb_dpf;
+        let mut hats = Vec::with_capacity(n);
+        let mut zhis = Vec::with_capacity(n);
+        for i in 0..n {
+            let xh = crt_centered(zp[i], zq[i], pinv);
+            let cpub = if s >= 1 { output_public(xh, s) } else { xh };
+            let z_prime = cpub - xmin_ticks as i128 + shift_one_bucket - qab[i];
+            zhis.push(z_prime.div_euclid(mod_dpf));
+            hats.push(z_prime.rem_euclid(mod_dpf) as u64);
+        }
+        if lead && n > 0 && self.fire("rs_eval_q") {
+            hats[0] = (hats[0] + rmask + 1 - (1u64 << fb)) & rmask;
+        }
+        let zhi_wire = self.add_pair_public_ext2(d, &Au2Ext::zeros(n), &zhis);
+
+        let ch_seed = Stream::new(&self.pair[other], "rs2f/chseed", c).seed16();
+        let chp = super::fliop::ChalExt3::<super::fliop::Ext3P>::from_seed(&ch_seed, c, kb_dpf, l);
+        let chq = super::fliop::ChalExt3::<super::fliop::Ext3Q>::from_seed(&ch_seed, c, kb_dpf, l);
+
+        let party_bit = if lead { 0u8 } else { 1u8 };
+        let roots: Vec<[u8; 16]> = {
+            let pd = self.pair[d];
+            let lbl = if lead { "rs2f/a" } else { "rs2f/b" };
+            let per: Vec<Vec<[u8; 16]>> = par_map(chunks, |chn| {
+                let mut st = Stream::new(&pd, lbl, (c << 20) | chn as u64);
+                (chn * CH..((chn + 1) * CH).min(n)).map(|_| st.seed16()).collect()
+            });
+            per.concat()
+        };
+        let (kdp0, kdq0, kdp1, kdq1) = (self.dk[d], self.dk_q[d], self.dk1[d], self.dk1_q[d]);
+        let g = &self.ggm;
+        let eval_out: Vec<Vec<(super::fliop::KeyFormsExt3<super::fliop::Ext3P>, super::fliop::KeyFormsExt3<super::fliop::Ext3Q>)>> =
+            par_map(chunks, |chn| {
+                let mut scr = Vdpf2Scratch::new();
+                let (mut fp_, mut fq_) = (vec![0u64; kb_dpf * 3 * l], vec![0u64; kb_dpf * 3 * l]);
+                (chn * CH..((chn + 1) * CH).min(n))
+                    .map(|i| {
+                        let ti = tab(i);
+                        let mut root = roots[i];
+                        root[0] &= 0xfe;
+                        let key = Vdpf2Key::from_cw_bytes(kbits_dpf, lbits, 3 * l, 3 * l, party_bit, root, &cws[i * kb_cw..(i + 1) * kb_cw]).expect("malformed ext2 fliop spline key");
+                        vdpf2_eval_full_into(g, &key, &mut fp_, &mut fq_, &mut scr);
+                        let hat = hats[i];
+                        let top = (hat >> fb) as usize;
+                        let hl = hat & ((1u64 << fb) - 1);
+                        (
+                            super::fliop::key_forms_ext3::<super::fliop::Ext3P>(&fp_, kb_dpf, kb, l, &coef_p[ti], top, hl, &chp, kdp0, kdp1, flag_cut),
+                            super::fliop::key_forms_ext3::<super::fliop::Ext3Q>(&fq_, kb_dpf, kb, l, &coef_q[ti], top, hl, &chq, kdq0, kdq1, flag_cut),
+                        )
+                    })
+                    .collect()
+            });
+        let eval_out: Vec<_> = eval_out.into_iter().flatten().collect();
+
+        let extract_base = |k: usize| -> Au2Ext {
+            Au2Ext {
+                p: Au {
+                    v: eval_out.iter().map(|r| r.0.base[k].0).collect(),
+                    m: eval_out.iter().map(|r| r.0.base[k].1).collect(),
+                },
+                q: Au {
+                    v: eval_out.iter().map(|r| r.1.base[k].0).collect(),
+                    m: eval_out.iter().map(|r| r.1.base[k].1).collect(),
+                },
+                p_m1: eval_out.iter().map(|r| r.0.base[k].2).collect(),
+                q_m1: eval_out.iter().map(|r| r.1.base[k].2).collect(),
+            }
+        };
+        let y = extract_base(0);
+        let x_mac0 = extract_base(1);
+        let x_mac1 = extract_base(2);
+        let c0 = extract_base(3);
+        let ii = extract_base(4);
+        let c1 = extract_base(5);
+        let c2 = extract_base(6);
+        let u0_zero = extract_base(7);
+        let g_wrap = extract_base(8);
+        let g_guard = extract_base(9);
+        let flag = extract_base(10);
+
+        let bits = part2_ext(&dealt, 0..n * nbit);
+        let tested = self.checks.bind;
+
+        for (mi, xm) in [&x_mac0, &x_mac1].into_iter().enumerate() {
+            let rho = part2_ext(&dealt, n * nbit + mi..n * nbit + mi + 1);
+            let mut st = Stream::new(&self.pair[other], if mi == 0 { "rs2f/xcoin/0" } else { "rs2f/xcoin/1" }, c);
+            let (gxp, gxq) = coins(&mut st, n);
+            let opened = comb2_ext(xm, &gxp, &gxq).add(&rho);
+            fliop.push_mac_half_open(d, opened, tested);
+        }
+
+        let (sbits, rlow, cbit) = if fb == 0 {
+            (Au2Ext::zeros(n), Au2Ext::zeros(n), Au2Ext::zeros(n))
+        } else {
+            (bit_comb_ext(&bits, nbit, 0, fb + 1), bit_comb_ext(&bits, nbit, 0, fb), bit_comb_ext(&bits, nbit, fb, fb + 1))
+        };
+        let rprime = pv_top.add(&cbit);
+        let c2bit = bit_comb_ext(&bits, nbit, nbit - 1, nbit);
+        let ir = ii.add(&sub2_ext(&rprime, &scale_int_ext(&c2bit, kb_dpf as i128)));
+
+        if self.checks.bits && nbit > 0 {
+            fliop.push_bit_checks(d, me, &bits, None, None);
+            self.bit_checked += n as u64;
+        }
+        if tested {
+            let mut a0_p = Vec::with_capacity(n);
+            let mut b0_p = Vec::with_capacity(n);
+            let mut cl_p = Vec::with_capacity(n);
+            let mut al_p = Vec::with_capacity(n);
+            let mut a0_q = Vec::with_capacity(n);
+            let mut b0_q = Vec::with_capacity(n);
+            let mut cl_q = Vec::with_capacity(n);
+            let mut al_q = Vec::with_capacity(n);
+            for (fp, fq) in &eval_out {
+                a0_p.push(fp.ext[0]);
+                b0_p.push(fp.ext[1]);
+                cl_p.push(fp.ext[2]);
+                al_p.push(fp.ext[3]);
+                a0_q.push(fq.ext[0]);
+                b0_q.push(fq.ext[1]);
+                cl_q.push(fq.ext[2]);
+                al_q.push(fq.ext[3]);
+            }
+            if lead && !a0_p.is_empty() && self.fire("fliop_eval_onehot_share") {
+                a0_p[0].v = super::fliop::Ext3P([FP::add(a0_p[0].v.0[0], 1), a0_p[0].v.0[1], a0_p[0].v.0[2]]);
+            }
+            fliop.push_spline_eval_forms(
+                d,
+                super::fliop::SplineEvalForms { ch_seed, l, a0_p, b0_p, cl_p, al_p, a0_q, b0_q, cl_q, al_q },
+            );
+            fliop.push_linear_zeros(d, &self.add_const2_ext2(&c0, -1));
+            fliop.push_linear_zeros(d, &self.add_const2_ext2(&ir.add(&scale_int_ext(&u0_zero, kb_dpf as i128)), -(kb_dpf as i128)));
+            if l > 1 {
+                fliop.push_linear_zeros(d, &sub2_ext(&c1, &rlow));
+                if l == 3 {
+                    // r_low^2 - c2 = 0
+                    fliop.push_square_checks(d, me, &rlow, &scale_int_ext(&c2, -1), 1, None, None);
+                }
+            }
+            if fb > 0 {
+                fliop.push_linear_zeros(d, &sub2_ext(&sbits, &pv_low));
+            }
+            if self.checks.range {
+                fliop.push_linear_zeros(d, &g_guard);
+                let w_wire = sub2_ext(&sub2_ext(&zhi_wire, &pv_qhi), &c2bit);
+                fliop.push_linear_zeros(d, &sub2_ext(&w_wire, &g_wrap));
+            }
+        }
+        self.spline_bound += n as u64;
+        self.rns_stat_dist += n as f64 * 2f64.powi(vb as i32 + 1 - MASK_BITS as i32);
+        (y, flag)
+    }
+
+    /// Inline-checked small-batch `Ext2(p61) x Ext2(m61)` spline (kept for `n <= GATES_PER_BATCH` when
+    /// deferred FLIOP is not active).
+    pub(crate) fn spline_rns_with_flag_ext2_inline(&mut self, spec: &SplineSpec, x: &Au2Ext, pc: PointCheck, flag_cut: usize) -> (Au2Ext, Au2Ext) {
         if x.len() > GATES_PER_BATCH {
             return spline_batches(spec, x.len(), |batch, range| {
-                self.spline_rns_with_flag_ext2(batch, &part2_ext(x, range), pc, flag_cut)
+                self.spline_rns_with_flag_ext2_inline(batch, &part2_ext(x, range), pc, flag_cut)
             }, cat2_ext);
         }
         let t0 = &spec.tables[0];
@@ -1715,6 +2227,10 @@ impl Party {
             if live_blend {
                 self.fire("rs_blend");
             }
+            let live_blend_valid_mac = lbits == 3 && self.tamper.as_deref() == Some("fliop_onehot_valid_mac") && !self.tamper_fired;
+            if live_blend_valid_mac {
+                self.fire("fliop_onehot_valid_mac");
+            }
             let live_mac = self.tamper.as_deref() == Some("rs_mac") && !self.tamper_fired;
             if live_mac {
                 self.fire("rs_mac");
@@ -1755,6 +2271,21 @@ impl Party {
                         let (j0, j1) = (e.alpha % 8, (e.alpha + 1) % 8);
                         ka.leaf_cw_p[j0 * 3 * l] = FP::add(ka.leaf_cw_p[j0 * 3 * l], 0x1234_5678);
                         ka.leaf_cw_p[j1 * 3 * l] = FP::sub(ka.leaf_cw_p[j1 * 3 * l], 0x1234_5678);
+                    }
+                    if live_blend_valid_mac && i == 0 {
+                        // Validly MAC'd 2-slot one-hot blend: `u0 = e_alpha + delta*(e_{j0} - e_{j1})` with
+                        // matching `(kdp0, kdp1)` MAC halves so MAC-half & sum checks pass and ONLY the
+                        // FLIOP quadratic one-hot check `A_0^2 - B_0 = 0` catches dealer `d` -> IdentifiableAbort!
+                        let (j0, j1) = (e.alpha % 8, (e.alpha + 1) % 8);
+                        let d_val = 0x1234_5678u64;
+                        let d_m0 = FP::mul(kdp0, d_val);
+                        let d_m1 = FP::mul(kdp1, d_val);
+                        ka.leaf_cw_p[j0 * 3 * l] = FP::add(ka.leaf_cw_p[j0 * 3 * l], d_val);
+                        ka.leaf_cw_p[j1 * 3 * l] = FP::sub(ka.leaf_cw_p[j1 * 3 * l], d_val);
+                        ka.leaf_cw_p[j0 * 3 * l + l] = FP::add(ka.leaf_cw_p[j0 * 3 * l + l], d_m0);
+                        ka.leaf_cw_p[j1 * 3 * l + l] = FP::sub(ka.leaf_cw_p[j1 * 3 * l + l], d_m0);
+                        ka.leaf_cw_p[j0 * 3 * l + 2 * l] = FP::add(ka.leaf_cw_p[j0 * 3 * l + 2 * l], d_m1);
+                        ka.leaf_cw_p[j1 * 3 * l + 2 * l] = FP::sub(ka.leaf_cw_p[j1 * 3 * l + 2 * l], d_m1);
                     }
                     cws.extend_from_slice(&ka.cw_bytes());
                 }
@@ -2084,7 +2615,7 @@ impl Party {
         y
     }
 
-    fn deal2_dealer_ext2<F: Fld>(&self, a: usize, b: usize, c: u64, vals: &[u64], off: &mut Vec<u64>) {
+    pub(super) fn deal2_dealer_ext2<F: Fld>(&self, a: usize, b: usize, c: u64, vals: &[u64], off: &mut Vec<u64>) {
         let nd = vals.len();
         let sa = F::rands(&mut self.ps(a, &format!("rs2e/deal/{}", F::TAG), c), nd);
         let mut mu = self.ps(a, &format!("rs2e/dmac/{}", F::TAG), c);
@@ -2097,7 +2628,7 @@ impl Party {
         off.extend(vals.iter().zip(&mu1).map(|(&v, &u)| F::sub(F::mul(kd1, v), u)));
     }
 
-    fn deal2_eval_ext2<F: Fld>(&self, d: usize, c: u64, nd: usize, msg: &[u64], pos: &mut usize) -> (Au, Vec<u64>) {
+    pub(super) fn deal2_eval_ext2<F: Fld>(&self, d: usize, c: u64, nd: usize, msg: &[u64], pos: &mut usize) -> (Au, Vec<u64>) {
         let seeded = self.id == (d + 2) % 3;
         let (sh, base0, base1) = if seeded {
             let sh = F::rands(&mut self.ps(d, &format!("rs2e/deal/{}", F::TAG), c), nd);
@@ -3380,5 +3911,241 @@ mod tests {
                 Some(t) => assert!(res.iter().any(Option::is_none), "{t} accepted: {res:?}"),
             }
         }
+    }
+
+    /// Multi-call token pass across all 3 rotating dealers (`d = 0, 1, 2`) using deferred `FlIopBatchAccumulator`:
+    /// every spline output matches the exact predicted table evaluation in both planes with valid `Ext2` MACs,
+    /// and a single constant-round FLIOP verifies all 3 calls at once (`< 2^-121` soundness error).
+    #[test]
+    fn fliop_spline_ext2_honest_matches_predicted_across_rotating_dealers() {
+        let tab = steep_table();
+        let spec = Spec::one(tab, 19, 21);
+        let calls: Vec<Vec<i128>> = (0..3)
+            .map(|r| XS_TICKS.iter().map(|&x| x + (r as i128) * 13).collect())
+            .collect();
+        let (meshes, _clients) = Mesh::local_three().unwrap();
+        let hs: Vec<_> = meshes
+            .into_iter()
+            .map(|mesh| {
+                let spec = spec.clone();
+                let calls = calls.clone();
+                std::thread::spawn(move || {
+                    let id = mesh.id;
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed("fliop-honest", id, j) });
+                    let mut p = Party::new(mesh, pair, seed("fliop-honest", id, id + 10));
+                    p.begin_fliop_batch();
+                    let sp = SplineSpec { tables: &spec.tables, tab_of: None, in_frac: spec.in_frac, val_bits: spec.val_bits };
+                    let mut ys = Vec::new();
+                    let mut call_ids = Vec::new();
+                    for xs in &calls {
+                        let xa = p.pair_value_ext2(1, 2, xs);
+                        call_ids.push(p.call);
+                        let y = p.spline_v2_ext2(&sp, &xa);
+                        ys.push(y);
+                    }
+                    let stats = p.verify_fliop_batch().expect("honest FLIOP spline batch must verify");
+                    let mut opened = Vec::new();
+                    for y in &ys {
+                        let (zp, mzp0, mzp1, zq, mzq0, mzq1) = p.open2_ext2(2, y);
+                        if id != 2 {
+                            p.record_p_ext2(2, &zp, &mzp0, &mzp1);
+                            p.record_q_ext2(2, &zq, &mzq0, &mzq1);
+                            opened.push((zp, zq));
+                        }
+                    }
+                    p.try_flush().expect("output opening MACs must verify");
+                    (call_ids, opened, stats)
+                })
+            })
+            .collect();
+        let per: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        let pinv = p61_inv_mod_m61();
+        for (idx, xs) in calls.iter().enumerate() {
+            let call = per[0].0[idx];
+            let (zp0, zq0) = &per[0].1[idx];
+            let (zp1, zq1) = &per[1].1[idx];
+            assert_eq!(zp0, zp1);
+            assert_eq!(zq0, zq1);
+            let pr = predict("fliop-honest", call, &spec, xs);
+            for (k, p_item) in pr.iter().enumerate() {
+                let got = crt_centered(zp0[k], zq0[k], pinv);
+                assert_eq!(got, p_item.3, "call {idx} elem {k}: FLIOP output differs from predicted");
+            }
+        }
+        assert!(per[0].2.soundness_error_log2 < -121.0);
+        assert_eq!(per[0].2.spline_calls, 3);
+    }
+
+    /// Negative fault-injection suite for the FLIOP spline path:
+    /// flipping 1 carry bit (`rs_carry`, `rs_carry_q`), 1 one-hot bit (`rs_two_point`, `rs_blend`),
+    /// 1 point/payload (`rs_point`, `rs_payload`, `rs_payload_q`, `rs_dealer_q`), 1 FLIOP proof
+    /// polynomial coefficient (`fliop_bad_poly`), 1 challenge equivocation (`fliop_equivocate_chal`),
+    /// or 1 custodian share (`fliop_eval_bit_share`, `fliop_eval_onehot_share`, `rs_mac`, `rs_eval_q`)
+    /// must ALWAYS abort/reject with [`MpcError::IdentifiableAbort`] or [`MpcError::MacCheckFailed`].
+    #[test]
+    fn fliop_spline_ext2_rejects_carry_onehot_payload_point_and_share_tamper() {
+        let tab = steep_table();
+        let spec = Spec::one(tab, 19, 21);
+        let xs: Vec<i128> = (0..16).map(|i| X_STEEP + i * 7919).collect();
+
+        // (fault class, leaf8, expects_identifiable_abort_on_dealer)
+        let cases = [
+            ("rs_carry", false, true),
+            ("rs_carry_q", true, true),
+            ("fliop_onehot_valid_mac", true, true), // validly MAC'd 2-slot one-hot tamper -> IdentifiableAbort(0)!
+            ("rs_two_point", false, false), // flips DPF control bit -> caught immediately at Stage-1 MAC-half check
+            ("rs_blend", true, false),      // MAC half unchanged -> caught immediately at Stage-1 MAC-half check
+            ("rs_point", false, true),
+            ("rs_payload", false, true),
+            ("rs_payload_q", false, true),
+            ("rs_mac", false, false),
+            ("rs_dealer_q", false, false),
+            ("rs_eval_q", false, false),
+            ("fliop_bad_poly", false, true),
+            ("fliop_equivocate_chal", false, true),
+            ("fliop_eval_bit_share", false, false),
+            ("fliop_eval_onehot_share", false, false),
+        ];
+
+        for (fault, leaf8, expect_identifiable) in cases {
+            let (meshes, _clients) = Mesh::local_three().unwrap();
+            let hs: Vec<_> = meshes
+                .into_iter()
+                .map(|mesh| {
+                    let spec = spec.clone();
+                    let xs = xs.clone();
+                    std::thread::spawn(move || {
+                        LEAF8.with(|f| f.set(leaf8));
+                        let id = mesh.id;
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(fault, id, j) });
+                        let mut p = Party::new(mesh, pair, seed(fault, id, id + 10));
+                        p.tamper = Some(fault.into());
+                        let sp = SplineSpec { tables: &spec.tables, tab_of: None, in_frac: spec.in_frac, val_bits: spec.val_bits };
+                        let xa = p.pair_value_ext2(1, 2, &xs);
+                        p.begin_fliop_batch();
+                        let _y = p.spline_v2_ext2(&sp, &xa);
+                        p.verify_fliop_batch()
+                    })
+                })
+                .collect();
+            let res: Vec<Result<super::fliop::FlIopVerifyStats, MpcError>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(
+                res.iter().all(Result::is_err),
+                "fault {fault} must reject on all custodians, got {res:?}"
+            );
+            if expect_identifiable {
+                assert!(
+                    res.iter().all(|r| matches!(r, Err(MpcError::IdentifiableAbort { .. }))),
+                    "fault {fault} expected IdentifiableAbort, got {res:?}"
+                );
+            } else {
+                assert!(
+                    res.iter().all(|r| matches!(r, Err(MpcError::MacCheckFailed { .. } | MpcError::IdentifiableAbort { .. }))),
+                    "fault {fault} expected MpcError::MacCheckFailed or IdentifiableAbort, got {res:?}"
+                );
+            }
+            eprintln!("fliop tamper {fault:<24} -> {:?}", res[1].as_ref().unwrap_err());
+        }
+    }
+
+    /// Before-vs-after measurement on a real `17,408`-wide Bonsai-27B MLP `SiLU` layer
+    /// (`VecSplineTable::quad256(-16.0, 32.0, silu)`):
+    /// - BEFORE: `GATES_PER_BATCH = 4096` (5 sequential sub-batches) + inline `spline_checks_ext2`
+    ///   square openings.
+    /// - AFTER: 1 uncapped wide vectorized batch + batched constant-round `FlIopBatchAccumulator`
+    ///   (`< 2^-121` soundness error).
+    #[test]
+    fn fliop_spline_ext2_17408_bonsai_mlp_before_after_bench() {
+        let n = 17_408usize;
+        let silu = |x: f64| x / (1.0 + (-x).exp());
+        let tab = VecSplineTable::quad256(-16.0, 32.0, silu);
+        let in_frac = 16 + 5 + 16; // FN + FROT + LFQ = 37
+        let val_bits = in_frac + 4; // 41
+        let xs: Vec<i128> = (0..n)
+            .map(|i| {
+                let v = -12.0 + 24.0 * ((i % 1024) as f64 / 1024.0);
+                (v * 2f64.powi(in_frac as i32)).round() as i128
+            })
+            .collect();
+
+        let measure = |use_fliop: bool| -> (u64, u64, u64, u64, f64, Option<super::fliop::FlIopVerifyStats>) {
+            let (meshes, _clients) = Mesh::local_three().unwrap();
+            let t0 = std::time::Instant::now();
+            let hs: Vec<_> = meshes
+                .into_iter()
+                .map(|mesh| {
+                    let tab = tab.clone();
+                    let xs = xs.clone();
+                    std::thread::spawn(move || {
+                        let id = mesh.id;
+                        let tag = if use_fliop { "bench-fliop" } else { "bench-legacy" };
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(tag, id, j) });
+                        let mut p = Party::new(mesh, pair, seed(tag, id, id + 10));
+                        let tabs = [tab];
+                        let sp = SplineSpec { tables: &tabs, tab_of: None, in_frac, val_bits };
+                        let xa = p.pair_value_ext2(1, 2, &xs);
+                        p.net.set_stage("mlp_silu");
+                        let (layer_rounds, stats) = if use_fliop {
+                            p.begin_fliop_batch();
+                            let _y = p.spline_v2_ext2(&sp, &xa);
+                            let lr = p.net.stats["mlp_silu"].rounds;
+                            let st = p.verify_fliop_batch().expect("17408-gate FLIOP must verify");
+                            (lr, Some(st))
+                        } else {
+                            let _y = p.spline_rns_with_flag_ext2_inline(&sp, &xa, PointCheck::Hint, 0).0;
+                            let lr = p.net.stats["mlp_silu"].rounds;
+                            p.flush();
+                            (lr, None)
+                        };
+                        let s = &p.net.stats["mlp_silu"];
+                        (s.online_sent, s.offline_sent, layer_rounds, s.rounds, stats)
+                    })
+                })
+                .collect();
+            let per: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let online: u64 = per.iter().map(|x| x.0).sum();
+            let offline: u64 = per.iter().map(|x| x.1).sum();
+            let layer_rounds: u64 = per.iter().map(|x| x.2).max().unwrap();
+            let total_rounds: u64 = per.iter().map(|x| x.3).max().unwrap();
+            (online, offline, layer_rounds, total_rounds, wall_ms, per[0].4.clone())
+        };
+
+        let (b_on, b_off, b_lr, b_tr, b_ms, _) = measure(false);
+        let (a_on, a_off, a_lr, a_tr, a_ms, a_stats) = measure(true);
+        let st = a_stats.unwrap();
+
+        let b_tot = b_on + b_off;
+        let a_tot = a_on + a_off;
+        eprintln!(
+            "=== 17,408-gate Bonsai MLP SiLU (ZmExt2, quad256, 3 custodians) ===\n\
+             BEFORE (4096-split + inline spline_checks_ext2):\n\
+               online  = {:>11} B ({:>7.1} B/gate)\n\
+               offline = {:>11} B ({:>7.1} B/gate)\n\
+               total   = {:>11} B ({:>7.1} B/gate)\n\
+               rounds  = {} layer / {} total (incl. flush), wall = {:.1} ms\n\
+             AFTER  (1 wide batch + FlIopBatchAccumulator, soundness 2^{:.2}):\n\
+               online  = {:>11} B ({:>7.1} B/gate)  [{:.1}x reduction]\n\
+               offline = {:>11} B ({:>7.1} B/gate)  [{:.1}x reduction]\n\
+               total   = {:>11} B ({:>7.1} B/gate)  [{:.1}x reduction]\n\
+               rounds  = {} layer ({:.1}x fewer!) / {} total (incl. FLIOP verify), wall = {:.1} ms\n\
+               FLIOP   = {} quads + {} lins, {} fold rounds, verify_online = {} B, verify_offline = {} B",
+            b_on, b_on as f64 / n as f64,
+            b_off, b_off as f64 / n as f64,
+            b_tot, b_tot as f64 / n as f64,
+            b_lr, b_tr, b_ms,
+            st.soundness_error_log2,
+            a_on, a_on as f64 / n as f64, b_on as f64 / a_on as f64,
+            a_off, a_off as f64 / n as f64, b_off as f64 / a_off as f64,
+            a_tot, a_tot as f64 / n as f64, b_tot as f64 / a_tot as f64,
+            a_lr, b_lr as f64 / a_lr as f64, a_tr, a_ms,
+            st.quadratic_checks, st.linear_checks, st.folding_rounds, st.verify_online_bytes, st.verify_offline_bytes,
+        );
+
+        assert_eq!(a_lr, 1, "17,408-gate MLP layer must execute in 1 single wide online round");
+        assert!(b_lr >= 15, "legacy 4096-split took {b_lr} layer rounds");
+        assert!(b_on / a_on >= 50, "expected >= 50x online byte reduction (got {} -> {})", b_on, a_on);
+        assert!(b_tot / a_tot >= 10, "expected >= 10x total byte reduction (got {} -> {})", b_tot, a_tot);
+        assert!(st.soundness_error_log2 < -121.0);
     }
 }

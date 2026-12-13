@@ -75,7 +75,9 @@ use crate::residual_membrane::{
 use crate::prefix_umem::{
     BitPrefix, CertRegime, PrefixRadixUmem, PrefixUmemError, SealCarrier, SealFunctor, UmemRegionSlot,
 };
-use crate::zktls_oracle::{ZkTlsOracleCaveat, ZkTlsTranscript};
+use crate::zktls_oracle::{
+    CaveatJsonSegment, PqTlsnOracleCaveat, PqTlsnOracleTranscript, ZkTlsOracleCaveat, ZkTlsTranscript,
+};
 
 /// Why a form, a fill or a tree was refused. Nothing changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -464,6 +466,81 @@ impl HttpsToolSpec {
     }
 }
 
+/// The terms of a post-quantum `pqtlsn` (`MLKEM1024` / `X25519MLKEM768`) `(t, N)` notarized HTTPS
+/// JSON call: pins the PQ notary committee, group downgrade policy, server name, freshness window,
+/// request commitment, structural JSON path, and maximum result length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqTlsnHttpsToolSpec {
+    pub committee: panzk_zktls::PqTlsnCommittee,
+    pub group_policy: panzk_zktls::PqGroupPolicy,
+    pub sni_hostname: Vec<u8>,
+    pub min_timestamp: u64,
+    pub max_timestamp: u64,
+    /// Commitment of the exact HTTP/1.1 request method and target opened from the request record.
+    pub request_commitment: [u8; 32],
+    /// Structural JSON path into the HTTP `200 OK` response body.
+    pub json_path: Vec<CaveatJsonSegment>,
+    /// Whether `pqtlsn`'s peek-resistant authenticated MPC engine is required.
+    pub require_peek_resistant: bool,
+    /// Maximum byte length of the extracted JSON value.
+    pub max_result_len: u32,
+    pub profile: BinZkProfile,
+}
+
+impl PqTlsnHttpsToolSpec {
+    fn caveat(&self, expected_value: &[u8]) -> PqTlsnOracleCaveat {
+        PqTlsnOracleCaveat {
+            notary: 0,
+            caveat_id: 0,
+            committee: self.committee.clone(),
+            group_policy: self.group_policy,
+            sni_hostname: self.sni_hostname.clone(),
+            min_timestamp: self.min_timestamp,
+            max_timestamp: self.max_timestamp,
+            expected_request_commitment: Some(self.request_commitment),
+            request_body_reveal: None,
+            json_path: self.json_path.clone(),
+            expected_value: expected_value.to_vec(),
+            require_peek_resistant: self.require_peek_resistant,
+            profile: self.profile,
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut path = Vec::new();
+        for seg in &self.json_path {
+            match seg {
+                CaveatJsonSegment::Key(k) => {
+                    path.push(0);
+                    path.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                    path.extend_from_slice(k);
+                }
+                CaveatJsonSegment::Index(i) => {
+                    path.push(1);
+                    path.extend_from_slice(&i.to_le_bytes());
+                }
+            }
+        }
+        [
+            &self.committee.digest()[..],
+            &self.group_policy.tag_bytes(),
+            &(self.sni_hostname.len() as u64).to_le_bytes(),
+            &self.sni_hostname,
+            &words_bytes(&[self.min_timestamp, self.max_timestamp]),
+            &self.request_commitment,
+            &(path.len() as u64).to_le_bytes(),
+            &path,
+            &[u8::from(self.require_peek_resistant)],
+            &self.max_result_len.to_le_bytes(),
+            &[match self.profile {
+                BinZkProfile::Everyday80 => 0u8,
+                BinZkProfile::Standard128 => 1,
+            }],
+        ]
+        .concat()
+    }
+}
+
 /// What a tool call must prove to fill its form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolCallSpec {
@@ -483,6 +560,9 @@ pub enum ToolCallSpec {
     },
     /// A slice of the response to one notarized HTTPS request.
     NotarizedHttps(HttpsToolSpec),
+    /// A zero-knowledge JSON path claim from a post-quantum `pqtlsn` (`MLKEM1024` /
+    /// `X25519MLKEM768`) `(t, N)` deferred-release HTTPS session.
+    PqTlsnHttps(PqTlsnHttpsToolSpec),
     /// The stream receipt numbered `seq` on `channel` for model `model_id` and the query with
     /// root `query_root`, signed by the `ML-DSA-44` key with hash `mldsa44_pk_hash`.
     ModelReceipt {
@@ -516,6 +596,9 @@ impl ToolCallSpec {
             Self::NotarizedHttps(spec) => {
                 digest50(b"bushel.agent.tool.spec.https.v1", &[&spec.bytes()])
             }
+            Self::PqTlsnHttps(spec) => {
+                digest50(b"bushel.agent.tool.spec.pqtlsn_https.v1", &[&spec.bytes()])
+            }
             Self::ModelReceipt {
                 channel,
                 model_id,
@@ -543,6 +626,10 @@ pub enum ToolEvidence {
     NotarizedHttps {
         transcript: Box<ZkTlsTranscript>,
         attested_slice: Vec<u8>,
+    },
+    PqTlsnHttps {
+        transcript: Box<PqTlsnOracleTranscript>,
+        json_value: Vec<u8>,
     },
     ModelReceipt {
         body: Box<WorkerStreamReceiptBody>,
@@ -588,6 +675,9 @@ impl ToolEvidence {
             }
             Self::NotarizedHttps { attested_slice, .. } => {
                 digest50(b"bushel.agent.tool.out.https.v1", &[attested_slice])
+            }
+            Self::PqTlsnHttps { json_value, .. } => {
+                digest50(b"bushel.agent.tool.out.pqtlsn_https.v1", &[json_value])
             }
             Self::ModelReceipt { body, .. } => digest50(
                 b"bushel.agent.tool.out.model.v1",
@@ -703,6 +793,21 @@ pub fn verify_tool_evidence(
             }
             https
                 .caveat(attested_slice)
+                .verify_transcript(transcript)
+                .map_err(|e| ContinuationError::ToolProof(format!("{e:?}")))?;
+        }
+        (
+            ToolCallSpec::PqTlsnHttps(https),
+            ToolEvidence::PqTlsnHttps {
+                transcript,
+                json_value,
+            },
+        ) => {
+            if json_value.is_empty() || json_value.len() > https.max_result_len as usize {
+                return Err(ContinuationError::SpecMismatch("result length"));
+            }
+            https
+                .caveat(json_value)
                 .verify_transcript(transcript)
                 .map_err(|e| ContinuationError::ToolProof(format!("{e:?}")))?;
         }

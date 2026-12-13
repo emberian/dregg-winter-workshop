@@ -27,6 +27,8 @@ panzk-zktls = { path = "../panzk-zktls" }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], optional = true }
 
 [dev-dependencies]
+# Test-only tamper hook on `dsig_slab::hidden::HiddenProof` for verifier refusal tests.
+dsig-slab = { workspace = true, features = ["test-tamper"] }
 # The fixed test server identity (`key_schedule::test_server`), so the session tests run the
 # notary's real certificate policy.
 panzk-zktls = { path = "../panzk-zktls", features = ["test-fixtures"] }

@@ -800,7 +800,12 @@ fn view_of_fibers(sh: &Shape, subs: &Subspaces, coins: &Coins, fibers: &[Vec<GF2
 /// fibers the queries opened.
 fn uniform_round_trip(bits: usize, uniform_rows: usize) {
     {
-        let plan = uniform::UniformPlan::new(bits, BinTarget::Classical128, uniform_rows).unwrap();
+        let plan = if uniform_rows >= uniform::MIN_UNIFORM_ROWS_128 {
+            uniform::UniformPlan::new(bits, BinTarget::Classical128, uniform_rows).unwrap()
+        } else {
+            assert_eq!(uniform::UniformPlan::new(bits, BinTarget::Classical128, uniform_rows), Err(BinPcsError::Size));
+            uniform::UniformPlan::new_toy_for_test(bits, BinTarget::Classical128, uniform_rows).unwrap()
+        };
         let k = plan.params.word_vars;
         let mut rng = SplitMix64::new(0x21 + uniform_rows as u64);
         let data: Vec<u64> = (0..1usize << k).map(|i| if plan.is_uniform(i) { 0 } else { rng.next_u64() }).collect();
@@ -921,7 +926,11 @@ fn env_or(name: &str, default: usize) -> usize {
 fn route_i_failure_rate_at_random_coins() {
     let (trials, bits) = (env_or("ROUTE_I_TRIALS", 20), env_or("ROUTE_I_BITS", 21));
     for uniform_rows in [8usize, 16] {
-        let plan = uniform::UniformPlan::new(bits, BinTarget::Classical128, uniform_rows).unwrap();
+        let plan = if uniform_rows >= uniform::MIN_UNIFORM_ROWS_128 {
+            uniform::UniformPlan::new(bits, BinTarget::Classical128, uniform_rows).unwrap()
+        } else {
+            uniform::UniformPlan::new_toy_for_test(bits, BinTarget::Classical128, uniform_rows).unwrap()
+        };
         let mut rng = SplitMix64::new(0x5eed + uniform_rows as u64);
         let (failures, millis) = failures_at_random_coins(&plan, 1, true, None, trials, &mut rng);
         eprintln!("route (i), 2^{bits} bits, {uniform_rows} uniform rows: {failures} failures in {trials} trials, {millis:.1} ms a check");

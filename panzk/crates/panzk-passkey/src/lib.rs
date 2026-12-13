@@ -22,6 +22,7 @@ pub mod mac;
 pub mod binary_half;
 pub mod zk_passkey;
 pub mod delegation;
+pub mod prf_custody;
 pub use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

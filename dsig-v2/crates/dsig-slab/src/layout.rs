@@ -565,27 +565,6 @@ impl Layout {
         out
     }
 
-    /// `c_T(z)` and the free coordinates `pi_T(z)` (without the selector) of piece `p` at a point
-    /// `z` of its segment.
-    fn weight_and_point(&self, p: &Piece, z: &[BinExt]) -> (BinExt, Vec<BinExt>) {
-        let mut c = BinExt::ONE;
-        let mut pt = Vec::with_capacity(p.vars);
-        pt.extend_from_slice(&z[..6]);
-        let mut at = 6;
-        for (a, cov) in self.parts[p.seg][p.part].iter().zip(&p.covers) {
-            let za = &z[at..at + a.vars];
-            match *cov {
-                Cover::Block { free, offset } => {
-                    pt.extend_from_slice(&za[..free]);
-                    c *= eq_bits(&za[free..], offset >> free);
-                }
-                Cover::Repeat { live } => c *= BinExt::ONE ^ prefix_weight(za, live),
-            }
-            at += a.vars;
-        }
-        (c, pt)
-    }
-
     /// The terms of the claim `P~(z) = v` on the committed table (`z` a logical table point):
     /// `P~(z) = sum_k coef_k W~(z_k)`. With no axis cut, the claim itself.
     pub fn terms(&self, z: &[BinExt]) -> Vec<Term> {
@@ -593,24 +572,157 @@ impl Layout {
         if !self.is_tiled() {
             return vec![Term::eq(BinExt::ONE, z)];
         }
-        let mut out = Vec::new();
-        for (s, seg) in self.segments.iter().enumerate() {
-            let f = eq_bits(&z[seg.vars..], seg.offset >> seg.vars);
-            if f == BinExt::ZERO {
-                continue;
+        terms_of(&self.segments, &self.parts, &self.pieces, &self.piece_range, self.committed_vars, z)
+    }
+
+    /// Place every segment (or tiled piece) of this layout together with `bank_words` mask-bank
+    /// words into a committed table of `2^committed_vars` bits, leaving every reserved word range
+    /// `(first_word, words)` in `reserved` (for example
+    /// [`dsig_binfield::pcs::uniform::UniformPlan::reserved_blocks`]) untouched.
+    ///
+    /// The bank is placed greedily in the earliest unreserved words (for `UniformPlan`, right
+    /// after row 0's pad block so all bank indices share low row bits and `WordClaim` evaluation
+    /// is cheapest, spilling to subsequent data rows only on tiny tables). Pieces larger than
+    /// any remaining aligned free block are split recursively along their highest free axis into
+    /// aligned halves until they fit; returns [`LayoutError::Size`] if the total piece words plus
+    /// `bank_words` exceed the unreserved capacity.
+    pub fn place_with_reserved(
+        &self,
+        committed_vars: usize,
+        reserved: &[(usize, usize)],
+        bank_words: usize,
+    ) -> Result<ReservedLayout, LayoutError> {
+        if !(MIN_TABLE_VARS..=40).contains(&committed_vars) {
+            return Err(LayoutError::Size);
+        }
+        let total_words = 1usize << (committed_vars - 6);
+        let mut res: Vec<(usize, usize)> = reserved.iter().copied().filter(|&(_, len)| len > 0).collect();
+        res.sort_unstable();
+        let mut free_intervals: Vec<core::ops::Range<usize>> = Vec::with_capacity(res.len() + 1);
+        let mut cursor = 0usize;
+        for (start, len) in res {
+            let end = start.checked_add(len).ok_or(LayoutError::Size)?;
+            if start < cursor || end > total_words {
+                return Err(LayoutError::Size);
             }
-            for p in &self.pieces[self.piece_range[s].clone()] {
-                let (c, mut point) = self.weight_and_point(p, &z[..seg.vars]);
-                let c = c * f;
-                if c == BinExt::ZERO {
-                    continue;
+            if start > cursor {
+                free_intervals.push(cursor..start);
+            }
+            cursor = end;
+        }
+        if cursor < total_words {
+            free_intervals.push(cursor..total_words);
+        }
+
+        // Allocate `bank_words` greedily from the front of the free intervals (row 0 after its
+        // pad block first).
+        let mut bank_ranges = Vec::new();
+        let mut rem_bank = bank_words;
+        let mut remaining_free = Vec::with_capacity(free_intervals.len());
+        for iv in free_intervals {
+            if rem_bank > 0 {
+                let take = rem_bank.min(iv.len());
+                bank_ranges.push(iv.start..iv.start + take);
+                rem_bank -= take;
+                if iv.start + take < iv.end {
+                    remaining_free.push(iv.start + take..iv.end);
                 }
-                let sel = p.offset >> p.vars;
-                point.extend((0..self.committed_vars - p.vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1)));
-                out.push(Term::eq(c, &point));
+            } else {
+                remaining_free.push(iv);
             }
         }
-        out
+        if rem_bank > 0 {
+            return Err(LayoutError::Size);
+        }
+
+        let word_vars = committed_vars - 6;
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); word_vars + 1];
+        let mut free_words = 0usize;
+        for iv in &remaining_free {
+            free_words += iv.len();
+            aligned_blocks_in(iv.start, iv.end, &mut buckets);
+        }
+        // Sort each bucket descending so `pop()` always yields the lowest offset.
+        for b in &mut buckets {
+            b.sort_unstable_by(|a, c| c.cmp(a));
+        }
+
+        // Initial pieces: existing tiled pieces, or one whole piece per segment when untiled.
+        let mut queue: Vec<Piece> = if self.is_tiled() {
+            self.pieces.clone()
+        } else {
+            self.segments
+                .iter()
+                .enumerate()
+                .map(|(s, seg)| {
+                    let covers = self.parts[s][0]
+                        .iter()
+                        .map(|a| Cover::Block { free: a.vars, offset: 0 })
+                        .collect();
+                    Piece { seg: s, part: 0, covers, vars: seg.vars, offset: 0 }
+                })
+                .collect()
+        };
+        let need_words: usize = queue.iter().map(|p| 1usize << (p.vars - 6)).sum();
+        if need_words > free_words {
+            return Err(LayoutError::Size);
+        }
+
+        // Bucket pieces by `word_vars = p.vars - 6` and place largest first, splitting pieces that
+        // exceed every available free block along their highest free `Cover::Block`.
+        let max_piece_w = queue.iter().map(|p| p.vars - 6).max().unwrap_or(0);
+        let mut by_size: Vec<Vec<Piece>> = vec![Vec::new(); max_piece_w + 1];
+        for p in queue.drain(..) {
+            by_size[p.vars - 6].push(p);
+        }
+        let mut placed: Vec<Piece> = Vec::with_capacity(need_words.min(1024));
+        for w in (0..=max_piece_w).rev() {
+            let level = core::mem::take(&mut by_size[w]);
+            for mut p in level {
+                if let Some(mut k) = (w..=word_vars).find(|&k| !buckets[k].is_empty()) {
+                    let off = buckets[k].pop().expect("non-empty bucket");
+                    while k > w {
+                        k -= 1;
+                        let buddy = off + (1usize << k);
+                        let pos = buckets[k].partition_point(|&x| x > buddy);
+                        buckets[k].insert(pos, buddy);
+                    }
+                    p.offset = off << 6;
+                    placed.push(p);
+                } else {
+                    if w == 0 {
+                        return Err(LayoutError::Size);
+                    }
+                    let (lo, hi) = split_piece(p).ok_or(LayoutError::Size)?;
+                    by_size[w - 1].push(lo);
+                    by_size[w - 1].push(hi);
+                }
+            }
+        }
+
+        // Group pieces by segment index so `piece_range[s]` is contiguous.
+        placed.sort_by_key(|p| (p.seg, p.part, p.offset));
+        let mut piece_range = Vec::with_capacity(self.segments.len());
+        let mut at = 0usize;
+        for s in 0..self.segments.len() {
+            let start = at;
+            while at < placed.len() && placed[at].seg == s {
+                at += 1;
+            }
+            piece_range.push(start..at);
+        }
+        let mut by_offset: Vec<usize> = (0..placed.len()).collect();
+        by_offset.sort_by_key(|&i| placed[i].offset);
+
+        Ok(ReservedLayout {
+            logical: self.clone(),
+            committed_vars,
+            pieces: placed,
+            piece_range,
+            by_offset,
+            bank_ranges,
+            bank_words,
+        })
     }
 
     /// The committed table for the logical table `logical` (`words()` words): `None` when the
@@ -657,33 +769,240 @@ impl Layout {
 
     /// Copy the words `local` of piece `p` from its segment's logical words `src` into `dst`.
     fn copy_piece(&self, p: &Piece, src: &[u64], local: core::ops::Range<usize>, dst: &mut [u64]) {
-        let axes = &self.parts[p.seg][p.part];
-        // Runs along the lowest axis are contiguous in both tables.
-        let run = match p.covers.first() {
-            Some(&Cover::Block { free, .. }) => 1usize << free,
-            _ => 1,
-        };
-        let mut s = local.start;
-        while s < local.end {
-            let start = s & !(run - 1);
-            let take = (start + run).min(local.end) - s;
-            let (mut rest, mut idx, mut shift) = (start, 0usize, 0usize);
-            for (a, c) in axes.iter().zip(&p.covers) {
-                let e = match *c {
-                    Cover::Block { free, offset } => {
-                        let e = offset + (rest & ((1 << free) - 1));
-                        rest >>= free;
-                        e
-                    }
-                    Cover::Repeat { live } => live,
-                };
-                idx |= e << shift;
-                shift += a.vars;
+        copy_piece_of(&self.parts, p, src, local, dst);
+    }
+}
+
+/// Decompose `[pos, end)` into maximal aligned power-of-two blocks `(start, log2_len)`, pushing
+/// each `start` into `buckets[log2_len]`.
+fn aligned_blocks_in(mut pos: usize, end: usize, buckets: &mut [Vec<usize>]) {
+    while pos < end {
+        let align = if pos == 0 { end.next_power_of_two() } else { 1usize << pos.trailing_zeros() };
+        let room = 1usize << (usize::BITS - 1 - (end - pos).leading_zeros());
+        let len = align.min(room);
+        buckets[len.trailing_zeros() as usize].push(pos);
+        pos += len;
+    }
+}
+
+/// Split piece `p` in half along its highest `Cover::Block` with `free >= 1`.
+fn split_piece(p: Piece) -> Option<(Piece, Piece)> {
+    let idx = p.covers.iter().rposition(|c| matches!(c, Cover::Block { free, .. } if *free >= 1))?;
+    let Cover::Block { free, offset } = p.covers[idx] else { unreachable!() };
+    let half_free = free - 1;
+    let mut lo = p.clone();
+    lo.covers[idx] = Cover::Block { free: half_free, offset };
+    lo.vars -= 1;
+    let mut hi = p;
+    hi.covers[idx] = Cover::Block { free: half_free, offset: offset + (1usize << half_free) };
+    hi.vars -= 1;
+    Some((lo, hi))
+}
+
+fn weight_and_point_of(parts: &[Vec<Vec<Axis>>], p: &Piece, z: &[BinExt]) -> (BinExt, Vec<BinExt>) {
+    let mut c = BinExt::ONE;
+    let mut pt = Vec::with_capacity(p.vars);
+    pt.extend_from_slice(&z[..6]);
+    let mut at = 6;
+    for (a, cov) in parts[p.seg][p.part].iter().zip(&p.covers) {
+        let za = &z[at..at + a.vars];
+        match *cov {
+            Cover::Block { free, offset } => {
+                pt.extend_from_slice(&za[..free]);
+                c *= eq_bits(&za[free..], offset >> free);
             }
-            let from = idx + (s - start);
-            dst[s - local.start..s - local.start + take].copy_from_slice(&src[from..from + take]);
-            s += take;
+            Cover::Repeat { live } => c *= BinExt::ONE ^ prefix_weight(za, live),
         }
+        at += a.vars;
+    }
+    (c, pt)
+}
+
+fn terms_of(
+    segments: &[Segment],
+    parts: &[Vec<Vec<Axis>>],
+    pieces: &[Piece],
+    piece_range: &[core::ops::Range<usize>],
+    committed_vars: usize,
+    z: &[BinExt],
+) -> Vec<Term> {
+    let mut out = Vec::new();
+    for (s, seg) in segments.iter().enumerate() {
+        let f = eq_bits(&z[seg.vars..], seg.offset >> seg.vars);
+        if f == BinExt::ZERO {
+            continue;
+        }
+        for p in &pieces[piece_range[s].clone()] {
+            let (c, mut point) = weight_and_point_of(parts, p, &z[..seg.vars]);
+            let c = c * f;
+            if c == BinExt::ZERO {
+                continue;
+            }
+            let sel = p.offset >> p.vars;
+            point.extend((0..committed_vars - p.vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1)));
+            out.push(Term::eq(c, &point));
+        }
+    }
+    out
+}
+
+fn copy_piece_of(parts: &[Vec<Vec<Axis>>], p: &Piece, src: &[u64], local: core::ops::Range<usize>, dst: &mut [u64]) {
+    let axes = &parts[p.seg][p.part];
+    // Runs along the lowest axis are contiguous in both tables.
+    let run = match p.covers.first() {
+        Some(&Cover::Block { free, .. }) => 1usize << free,
+        _ => 1,
+    };
+    let mut s = local.start;
+    while s < local.end {
+        let start = s & !(run - 1);
+        let take = (start + run).min(local.end) - s;
+        let (mut rest, mut idx, mut shift) = (start, 0usize, 0usize);
+        for (a, c) in axes.iter().zip(&p.covers) {
+            let e = match *c {
+                Cover::Block { free, offset } => {
+                    let e = offset + (rest & ((1 << free) - 1));
+                    rest >>= free;
+                    e
+                }
+                Cover::Repeat { live } => live,
+            };
+            idx |= e << shift;
+            shift += a.vars;
+        }
+        let from = idx + (s - start);
+        dst[s - local.start..s - local.start + take].copy_from_slice(&src[from..from + take]);
+        s += take;
+    }
+}
+
+/// Placement of a [`Layout`]'s pieces and a mask bank inside a committed table with reserved
+/// uniform blocks kept free ([`Layout::place_with_reserved`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReservedLayout {
+    logical: Layout,
+    committed_vars: usize,
+    pieces: Vec<Piece>,
+    piece_range: Vec<core::ops::Range<usize>>,
+    by_offset: Vec<usize>,
+    bank_ranges: Vec<core::ops::Range<usize>>,
+    bank_words: usize,
+}
+
+impl ReservedLayout {
+    pub fn logical(&self) -> &Layout {
+        &self.logical
+    }
+
+    pub fn committed_vars(&self) -> usize {
+        self.committed_vars
+    }
+
+    pub fn committed_words(&self) -> usize {
+        1usize << (self.committed_vars - 6)
+    }
+
+    pub fn pieces(&self) -> usize {
+        self.pieces.len()
+    }
+
+    pub fn bank_words(&self) -> usize {
+        self.bank_words
+    }
+
+    /// Contiguous table-word ranges holding the mask bank, in bank-word order.
+    pub fn bank_ranges(&self) -> &[core::ops::Range<usize>] {
+        &self.bank_ranges
+    }
+
+    /// Table-word index of the `word_offset`-th word of the mask bank (`0 <= word_offset < bank_words`).
+    #[inline]
+    pub fn bank_word_index(&self, mut word_offset: usize) -> usize {
+        debug_assert!(word_offset < self.bank_words, "bank_word_index out of range");
+        for r in &self.bank_ranges {
+            let len = r.len();
+            if word_offset < len {
+                return r.start + word_offset;
+            }
+            word_offset -= len;
+        }
+        unreachable!("bank_word_index checked within bank_words")
+    }
+
+    /// Bitwise OR of every table-word index occupied by the mask bank.
+    pub fn bank_index_mask(&self) -> usize {
+        self.bank_ranges
+            .iter()
+            .flat_map(|r| r.clone())
+            .fold(0usize, |m, idx| m | idx)
+    }
+
+    /// Write all placed pieces of `logical` (`logical.len() == logical().words()`) and all
+    /// `bank_values` (`5 * bank_values.len() == bank_words()`) into `out` (table-index order,
+    /// `out.len() == committed_words()`), leaving every reserved block untouched.
+    pub fn fill_committed_table(&self, logical: &[u64], bank_values: &[BinExt], out: &mut [u64]) -> Result<(), PaddingError> {
+        assert_eq!(logical.len(), self.logical.words(), "the logical table");
+        assert_eq!(bank_values.len() * 5, self.bank_words, "bank word count");
+        assert_eq!(out.len(), self.committed_words(), "committed table word count");
+
+        if self.logical.is_tiled() {
+            for (s, seg) in self.logical.segments.iter().enumerate() {
+                let words = &logical[self.logical.word_range(SegId(s))];
+                let ok = match self.logical.parts[s].as_slice() {
+                    [axes] => seg.vars == 6 || conforms(axes, words),
+                    parts => conforms_parts(parts, words),
+                };
+                if !ok {
+                    return Err(PaddingError::Segment(SegId(s)));
+                }
+            }
+        }
+        let used = self.logical.segments.iter().map(|s| 1usize << s.vars).sum::<usize>() / 64;
+        if logical[used..].iter().any(|&w| w != 0) {
+            return Err(PaddingError::Tail);
+        }
+
+        par::for_each_chunk_mut(out, 1 << 12, |off, part| {
+            let end = off + part.len();
+            let first = self.by_offset.partition_point(|&i| {
+                let p = &self.pieces[i];
+                (p.offset + (1 << p.vars)) / 64 <= off
+            });
+            for &i in &self.by_offset[first..] {
+                let p = &self.pieces[i];
+                let (ps, pe) = (p.offset / 64, (p.offset + (1 << p.vars)) / 64);
+                if ps >= end {
+                    break;
+                }
+                let src = &logical[self.logical.word_range(SegId(p.seg))];
+                copy_piece_of(&self.logical.parts, p, src, ps.max(off) - ps..pe.min(end) - ps, &mut part[ps.max(off) - off..]);
+            }
+        });
+
+        let mut at = 0usize;
+        for r in &self.bank_ranges {
+            for idx in r.clone() {
+                out[idx] = bank_values[at / 5].0[at % 5].0;
+                at += 1;
+            }
+        }
+        debug_assert_eq!(at, self.bank_words);
+        Ok(())
+    }
+}
+
+impl ClaimView for ReservedLayout {
+    fn claim_vars(&self) -> usize {
+        self.logical.bit_vars
+    }
+
+    fn committed_vars(&self) -> usize {
+        self.committed_vars
+    }
+
+    fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+        assert_eq!(z.len(), self.logical.bit_vars, "a logical table point");
+        terms_of(&self.logical.segments, &self.logical.parts, &self.pieces, &self.piece_range, self.committed_vars, z)
     }
 }
 
@@ -1081,5 +1400,109 @@ mod tests {
         assert_ne!(pz.descriptor_words(), pr.descriptor_words());
         assert_ne!(pz.descriptor_words(), po.descriptor_words());
         assert_ne!(pr.descriptor_words(), po.descriptor_words());
+    }
+
+    #[test]
+    fn reserved_layout_places_untiled_tiled_multipart_and_bank_outside_reserved() {
+        use dsig_binfield::pcs::uniform::UniformPlan;
+        use dsig_binfield::BinTarget;
+
+        // 1. Tiled + multi-part + large segment (exceeding one row) + bank in row 0.
+        let plan = UniformPlan::for_slab_128(19, BinTarget::Classical128).unwrap();
+        let reserved = plan.reserved_blocks();
+        let lanes = Axis::repeat(3, 5);
+        let slots = [Axis::zero(3, 5), Axis::zero(3, 6), Axis::only(1, 1), lanes];
+        let body = [Axis::zero(7, 37), lanes];
+        // A segment of 2^15 bits = 512 words > 256 words/row: must split cleanly across data rows!
+        let layout = Layout::tiled_parts(&[
+            ("big", &[&[Axis::whole(9)][..]]),
+            ("field_reg", &[&body[..], &slots[..]]),
+            ("one_word", &[&[][..]]),
+        ])
+        .unwrap();
+        let num_masks = 40usize;
+        let rl = layout.place_with_reserved(plan.params.bit_vars, &reserved, 5 * num_masks).unwrap();
+
+        // Bank starts right after row 0's pad block (`1 << pad_bits`).
+        assert_eq!(rl.bank_ranges()[0].start, 1usize << plan.pad_bits);
+        // Every piece word and bank word is disjoint from `reserved`, from each other, and aligned.
+        let total_words = rl.committed_words();
+        let mut owner = vec![0u8; total_words]; // 1 = reserved, 2 = bank, 3 = piece
+        for &(start, len) in &reserved {
+            for w in start..start + len {
+                assert_eq!(core::mem::replace(&mut owner[w], 1), 0);
+            }
+        }
+        for k in 0..5 * num_masks {
+            let idx = rl.bank_word_index(k);
+            assert!(!plan.is_uniform(idx));
+            assert_eq!(core::mem::replace(&mut owner[idx], 2), 0);
+        }
+        for p in &rl.pieces {
+            assert_eq!(p.offset % (1 << p.vars), 0, "piece aligned");
+            let ws = p.offset / 64;
+            let we = (p.offset + (1 << p.vars)) / 64;
+            for w in ws..we {
+                assert!(!plan.is_uniform(w));
+                assert_eq!(core::mem::replace(&mut owner[w], 3), 0);
+            }
+        }
+
+        // Fill logical table conforming to tiling + bank values + uniform noise in reserved blocks.
+        let mut rng = XofRng::from_seed([0x2B; 32]);
+        let mut logical = vec![0u64; layout.words()];
+        for w in &mut logical[layout.word_range(layout.id("big").unwrap())] {
+            *w = rng.next_u64();
+        }
+        logical[layout.word_range(layout.id("one_word").unwrap())][0] = rng.next_u64();
+        {
+            let seg = &mut logical[layout.word_range(layout.id("field_reg").unwrap())];
+            for l in 0..6 {
+                let lane = &mut seg[l * 128..(l + 1) * 128];
+                for w in &mut lane[..37] {
+                    *w = rng.next_u64();
+                }
+                for s in 0..6 {
+                    for limb in 0..5 {
+                        lane[64 + 8 * s + limb] = rng.next_u64();
+                    }
+                }
+            }
+            let pad = seg[5 * 128..6 * 128].to_vec();
+            for l in 6..8 {
+                seg[l * 128..(l + 1) * 128].copy_from_slice(&pad);
+            }
+        }
+        let bank: Vec<BinExt> = (0..num_masks).map(|_| rand_ext(&mut rng)).collect();
+        let mut committed = vec![0u64; total_words];
+        for &(start, len) in &reserved {
+            for w in &mut committed[start..start + len] {
+                *w = rng.next_u64();
+            }
+        }
+        rl.fill_committed_table(&logical, &bank, &mut committed).unwrap();
+        // Verify bank limbs were written to the exact `bank_word_index` positions.
+        for (slot, &val) in bank.iter().enumerate() {
+            for limb in 0..5 {
+                assert_eq!(committed[rl.bank_word_index(5 * slot + limb)], val.0[limb].0);
+            }
+        }
+        // Verify `mle_eval_bits(logical, z) == sum_k term.eval(committed)` at random logical points!
+        for _ in 0..4 {
+            let z: Vec<BinExt> = (0..layout.bit_vars()).map(|_| rand_ext(&mut rng)).collect();
+            let got = rl.terms(&z).iter().fold(BinExt::ZERO, |acc, t| acc ^ t.eval(&committed));
+            assert_eq!(got, mle_eval_bits(&logical, &z));
+        }
+
+        // 2. Bank spillover across multiple data rows when `bank_words` exceeds row 0's free words.
+        let tiny = Layout::new(&[("a", 8)]).unwrap();
+        let big_bank = 300usize; // 1500 words > 128 free words/row at bit_vars = 19 (spills across 12 rows!)
+        let rl_spill = tiny.place_with_reserved(plan.params.bit_vars, &reserved, 5 * big_bank).unwrap();
+        assert!(rl_spill.bank_ranges().len() > 1);
+        for k in 0..5 * big_bank {
+            assert!(!plan.is_uniform(rl_spill.bank_word_index(k)));
+        }
+        // Exceeding total free capacity fails cleanly with `LayoutError::Size`.
+        assert_eq!(tiny.place_with_reserved(plan.params.bit_vars, &reserved, plan.data_words() + 1), Err(LayoutError::Size));
     }
 }

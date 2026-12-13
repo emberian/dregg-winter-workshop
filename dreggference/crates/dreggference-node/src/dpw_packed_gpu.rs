@@ -1002,7 +1002,10 @@ pub struct DpwPackedGpuStats {
 }
 
 struct RegisteredLocalPackedGroup {
+    /// Connection-local `DPW1` group handle (`1..=m`) sent on the wire.
     gid: u64,
+    /// Canonical 0-based `ModelManifest` index (`0..m`) signed into `WorkerStreamReceipt.matrix_idx`.
+    canonical_manifest_idx: u32,
     scale_mode: ScaleQuantMode,
     col_scale: Vec<f32>,
     group_manifest_root: [u8; 32],
@@ -1152,11 +1155,17 @@ pub struct DpwPackedGpuClient {
     /// Limb sessions staged ahead with `next_prestaged`.
     next_limbs: StepLimbSessions,
     tab_payer: Option<DpwPackedTabPayer>,
+    /// Connection-local `DPW1` group handle (`1, 2, ...`), distinct from 0-based `ModelManifest` index.
     next_gid: u64,
+    /// Next auto-assigned 0-based canonical `ModelManifest` index (`0, 1, ..., m - 1`).
+    next_manifest_idx: u32,
+    /// Canonical 0-based `ModelManifest` index per weight name (seeded from provenance or registration order).
+    manifest_indices: HashMap<String, u32>,
     next_sid: u64,
     next_qauth_seq: u64,
     last_receipt_seq: u64,
     pub last_receipt: Option<WorkerReceipt>,
+    pub last_stream_receipt: Option<WorkerStreamReceipt>,
     pending_slash_evidence: Vec<DpwPackedGpuSlashEvidence>,
     stats: DpwPackedGpuStats,
 }
@@ -1298,13 +1307,44 @@ impl DpwPackedGpuClient {
             next_limbs: StepLimbSessions::default(),
             tab_payer: None,
             next_gid: 1,
+            next_manifest_idx: 0,
+            manifest_indices: HashMap::new(),
             next_sid: 1,
             next_qauth_seq: 1,
             last_receipt_seq: 0,
             last_receipt: None,
+            last_stream_receipt: None,
             pending_slash_evidence: Vec::new(),
             stats: DpwPackedGpuStats::default(),
         })
+    }
+
+    /// Pin the 0-based canonical `ModelManifest` index (`0..m`) for `weight_name`.
+    pub fn register_manifest_index(&mut self, weight_name: &str, canonical_manifest_idx: u32) {
+        self.manifest_indices
+            .insert(weight_name.to_string(), canonical_manifest_idx);
+        self.next_manifest_idx = self
+            .next_manifest_idx
+            .max(canonical_manifest_idx.saturating_add(1));
+    }
+
+    /// Return the 0-based canonical `ModelManifest` index (`0..m`) for `weight_name`,
+    /// allocating the next sequential 0-based index when not already pinned.
+    pub fn manifest_idx_for(&mut self, weight_name: &str) -> u32 {
+        if let Some(&idx) = self.manifest_indices.get(weight_name) {
+            return idx;
+        }
+        let idx = self.next_manifest_idx;
+        self.next_manifest_idx = self.next_manifest_idx.saturating_add(1);
+        self.manifest_indices.insert(weight_name.to_string(), idx);
+        idx
+    }
+
+    /// Return `(canonical_manifest_idx, conn_group_id)` for a registered weight name.
+    pub fn registered_group_ids(&self, weight_name: &str) -> Option<(u32, u64)> {
+        self.groups
+            .get(weight_name)
+            .map(|g| (g.canonical_manifest_idx, g.gid))
     }
 
     pub fn set_io_timeout(&self, timeout: Option<Duration>) -> Result<(), InferenceError> {
@@ -1340,6 +1380,9 @@ impl DpwPackedGpuClient {
             .require_crs(&self.cfg.crs_seed)
             .map_err(|e| client_err(format!("DRGSKT04 {}: {e}", path.display())))?;
         let entries = reader.entries().len();
+        for (name, binding) in &reader.provenance().bindings {
+            self.register_manifest_index(name, binding.matrix_idx);
+        }
         self.dsketch = Some((path.to_path_buf(), reader, key.clone()));
         Ok(entries)
     }
@@ -1360,6 +1403,9 @@ impl DpwPackedGpuClient {
             .require_crs(&self.cfg.crs_seed)
             .map_err(|e| client_err(format!("sketch bank {}: {e}", path.display())))?;
         let banks = reader.provenance().bindings.len();
+        for (name, binding) in &reader.provenance().bindings {
+            self.register_manifest_index(name, binding.matrix_idx);
+        }
         self.sketch_bank = Some((path.to_path_buf(), key.clone()));
         Ok(banks)
     }
@@ -1665,6 +1711,12 @@ impl DpwPackedGpuClient {
             }
         };
 
+        let canonical_manifest_idx = u32::try_from(layer_id).map_err(|_| {
+            client_err(format!(
+                "canonical_manifest_idx {layer_id} overflows u32 for {name}"
+            ))
+        })?;
+        self.register_manifest_index(name, canonical_manifest_idx);
         let gid = self.next_gid;
         self.next_gid = self.next_gid.saturating_add(1);
         let group_manifest_root = compute_packed_group_manifest_root(
@@ -1769,6 +1821,7 @@ impl DpwPackedGpuClient {
                 name.to_string(),
                 RegisteredLocalPackedGroup {
                     gid,
+                    canonical_manifest_idx,
                     scale_mode,
                     col_scale: iw.col_scale,
                     group_manifest_root,
@@ -2178,10 +2231,13 @@ impl DpwPackedGpuClient {
                 .slot_clock
                 .clone()
                 .unwrap_or_else(|| SlotClock::manual(self.live_slot(configured_slot)));
+            let Ok(expected_matrix_idx) = u32::try_from(req.plp.base.layer) else {
+                return Err(record_pre_decrypt_reject(self, 0, StreamReject::Shape));
+            };
             let expected = ReceiptExpectation {
                 expected_worker_pk: self.worker_info.worker_pubkey,
                 expected_model_id: qa_cfg.model_id,
-                expected_matrix_idx: req.plp.base.layer as u32,
+                expected_matrix_idx,
                 expected_m_rows: send_rows as u32,
                 non_zero_mldsa44_pin: self
                     .cfg
@@ -2267,6 +2323,7 @@ impl DpwPackedGpuClient {
             .map_err(|e| client_err(e.to_string()))?;
         self.last_receipt_seq = worker_receipt.seq;
         self.last_receipt = Some(worker_receipt);
+        self.last_stream_receipt = stream_receipt.clone();
         self.stats.verified_receipts += 1;
         self.stats.sk_reads += reads_delta;
         self.stats.response_bytes += resp.wire_bytes();
@@ -2698,8 +2755,8 @@ impl DpwPackedGpuClient {
             ));
         }
         if !self.groups.contains_key(&weight.name) {
-            let layer_id = self.next_gid;
-            let _ = self.register_packed_weight(weight, layer_id, self.cfg.scale_mode)?;
+            let canonical_manifest_idx = u64::from(self.manifest_idx_for(&weight.name));
+            let _ = self.register_packed_weight(weight, canonical_manifest_idx, self.cfg.scale_mode)?;
         }
         let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
         // Take `reg` and the active session out of `self` so the queries can borrow them while
@@ -2925,8 +2982,8 @@ impl BonsaiProjectionBackend for DpwPackedGpuClient {
         if self.groups.contains_key(&weight.name) {
             return Ok(());
         }
-        let layer_id = self.next_gid;
-        self.register_packed_weight(weight, layer_id, self.cfg.scale_mode)
+        let canonical_manifest_idx = u64::from(self.manifest_idx_for(&weight.name));
+        self.register_packed_weight(weight, canonical_manifest_idx, self.cfg.scale_mode)
             .map(|_| ())
     }
 
@@ -3223,9 +3280,15 @@ mod tests {
             let _sb = read_u8(payload, &mut off).unwrap();
             let _lf = read_u8(payload, &mut off).unwrap();
             let qflags = read_u8(payload, &mut off).unwrap();
-            if (qflags & DPW_PACKED_QFLAG_INLINE_QAUTH) != 0 {
+            let qauth = if (qflags & DPW_PACKED_QFLAG_INLINE_QAUTH) != 0 {
+                let raw: [u8; WORKER_QAUTH_WIRE_BYTES] = payload[off..off + WORKER_QAUTH_WIRE_BYTES]
+                    .try_into()
+                    .unwrap();
                 off += WORKER_QAUTH_WIRE_BYTES;
-            }
+                Some(WorkerQueryAuth::from_bytes(&raw).expect("valid mock inline qauth"))
+            } else {
+                None
+            };
             let (has_slice, req_off, req_act) = if (qflags & DPW_PACKED_QFLAG_ROW_SLICE) != 0 {
                 (
                     true,
@@ -3307,7 +3370,32 @@ mod tests {
                 out.extend_from_slice(rr);
             }
             out.extend_from_slice(&rc.to_bytes());
-            out.push(DPW_STREAM_RECEIPT_NONE);
+            if let Some(auth) = qauth {
+                let worker_sk = Ed448SigningKey::from_seed(self.worker_seed);
+                let pq_key = crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_sk);
+                let b_star_root = resp.dispute58_b_star_root().unwrap();
+                let sr = WorkerStreamReceipt {
+                    channel: auth.channel,
+                    worker: worker_sk.verifying_key(),
+                    model_id: 1,
+                    matrix_idx: u32::try_from(grp.layer_id).expect("mock layer_id fits u32"),
+                    m_rows: active_rows as u32,
+                    seq: auth.seq,
+                    issued_slot: auth.min_slot,
+                    query_root: auth.query_root,
+                    ksk_root: auth.ksk_root,
+                    y_root: resp.y_root,
+                    b_star_root,
+                    fee: auth.fee,
+                    signature: dregg_id::ed448::Ed448Signature([0u8; 114]),
+                    pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
+                }
+                .sign_with(&worker_sk, &pq_key);
+                out.push(DPW_STREAM_RECEIPT_FULL);
+                out.extend_from_slice(&sr.to_bytes());
+            } else {
+                out.push(DPW_STREAM_RECEIPT_NONE);
+            }
             Ok(out)
         }
 
@@ -3847,7 +3935,7 @@ mod tests {
 
         let params = StreamParams::insecure_test(128);
         let crs = [0xC3u8; 32];
-        let (k, n, packed_rows, layer) = (64usize, 48usize, 8usize, 1u64);
+        let (k, n, packed_rows, layer) = (64usize, 48usize, 8usize, 0u64);
         let weight = make_synth_q4_weight("blk.64.nextn.eh_proj.weight", k, n);
         let iw = weight.to_col_max_norm7_int_weight().unwrap();
         let block_cols = default_packed_block_cols(params.n, k, packed_rows).unwrap();
@@ -3947,7 +4035,7 @@ mod tests {
 
         let params = StreamParams::insecure_test(128);
         let crs = [0xC5u8; 32];
-        let (k, n, packed_rows, layer) = (64usize, 48usize, 8usize, 1u64);
+        let (k, n, packed_rows, layer) = (64usize, 48usize, 8usize, 0u64);
         let weight = make_synth_q4_weight("blk.3.ffn_down.weight", k, n);
         let iw = weight.to_col_max_norm7_int_weight().unwrap();
         let block_cols = default_packed_block_cols(params.n, k, packed_rows).unwrap();
@@ -4995,5 +5083,109 @@ mod tests {
         assert_eq!(PqTabPayer::resume(&session_path).unwrap().released_ticks(), 3);
         drop(odd);
         eprintln!("LIVE_CPP_TAB_REPLAY_PASS: replay_refused=true claim_ticks=1 qauth_fee_mismatch_refused_before_attach=true");
+    }
+
+    /// Regression: `DpwPackedGpuClient` separates 1-based connection group ids (`conn_group_id`)
+    /// from 0-based `canonical_manifest_idx` (`0..m`) so single-matrix receipts sign
+    /// `matrix_idx == 0` and the `m`-th matrix of an `m`-entry `ModelManifest` signs
+    /// `matrix_idx == m - 1` (accepted by `bond_dispute.rs` and `scan_slash.rs`, whereas 1-based
+    /// `next_gid` signed `matrix_idx == m` and failed on-chain court opening).
+    #[test]
+    fn dpw_packed_gpu_signs_zero_based_canonical_manifest_idx_for_single_and_multi_matrix_court() {
+        use dreggference_wire::receipt::{
+            manifest_root_from_path_bytes, manifest_tree, sha256, ManifestEntry,
+        };
+
+        let params = StreamParams::insecure_test(128);
+        let crs = [0x4Eu8; 32];
+        let (k, n, packed_rows) = (64usize, 32usize, 4usize);
+        let worker_seed = [0x61u8; 57];
+        let worker_sk = Ed448SigningKey::from_seed(worker_seed);
+        let worker_pk = worker_sk.verifying_key().0;
+        let pq_hash = crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_sk).pk_hash();
+
+        let weights: Vec<BonsaiPtq1Weight> = (0..3)
+            .map(|i| make_synth_q4_weight(&format!("blk.{i}.ffn_down.weight"), k, n))
+            .collect();
+        let registerable: HashMap<String, IntWeight> = weights
+            .iter()
+            .map(|w| (w.name.clone(), w.to_col_max_norm7_int_weight().unwrap()))
+            .collect();
+        let entries: Vec<ManifestEntry> = (0..3u32)
+            .map(|i| ManifestEntry {
+                matrix_idx: i,
+                dim_k: k as u32,
+                dim_n: n as u32,
+                matrix_ptq1_root: [0xA0 + i as u8; 32],
+            })
+            .collect();
+        let (expected_model_root, _) = manifest_tree(sha256, &entries, 0).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = mock_dpw_packed_worker_multi(
+            listener,
+            worker_seed,
+            BTreeMap::new(),
+            registerable,
+            params,
+            crs,
+            false,
+        );
+
+        let mut cfg = DpwPackedGpuConfig {
+            params,
+            crs_seed: crs,
+            packed_rows,
+            expected_mldsa44_pk_hash: Some(pq_hash),
+            barrier_multi: false,
+            ..DpwPackedGpuConfig::default()
+        };
+        cfg.qauth = Some(DpwPackedQAuthConfig {
+            channel: [0x77; 32],
+            model_id: 1,
+            fee_per_query: 0,
+            client_ed448_sk: Ed448SigningKey::from_seed([0x72; 57]),
+            current_slot: 5_000,
+            max_slot_skew: 64,
+        });
+        let mut client = DpwPackedGpuClient::connect_pinned(&addr.to_string(), worker_pk, cfg).unwrap();
+
+        for (idx, w) in weights.iter().enumerate() {
+            client.prepare_weight(w).unwrap();
+            // Connection-local `conn_group_id` is 1-based (`1..=3`); `canonical_manifest_idx` is 0-based (`0..3`).
+            assert_eq!(
+                client.registered_group_ids(&w.name),
+                Some((idx as u32, idx as u64 + 1)),
+                "weight {} must map to (canonical_manifest_idx={idx}, conn_group_id={})",
+                w.name,
+                idx + 1
+            );
+        }
+
+        let x: Vec<f32> = (0..k).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+        client.begin_step(1).unwrap();
+        for (idx, w) in weights.iter().enumerate() {
+            let _out = client.project_rotated(w, &x, 1).unwrap();
+            let sr = client
+                .last_stream_receipt
+                .as_ref()
+                .expect("QAUTH run must verify and retain WorkerStreamReceipt");
+            // 1-matrix court check (`idx == 0` requires `matrix_idx == 0`) and m-matrix court check (`0..m`):
+            assert_eq!(sr.matrix_idx, idx as u32);
+            assert_eq!(client.last_receipt.as_ref().unwrap().layer_idx, idx as u64);
+            let (root, path) = manifest_tree(sha256, &entries, sr.matrix_idx as usize)
+                .expect("0-based matrix_idx must be in 0..m");
+            assert_eq!(root, expected_model_root);
+            let path_bytes: Vec<u8> = path.iter().flat_map(|s| s.iter().copied()).collect();
+            assert_eq!(
+                manifest_root_from_path_bytes(sha256, entries.len() as u32, &entries[idx], &path_bytes),
+                Some(expected_model_root),
+                "m-th matrix (idx={idx}) receipt must open against the on-chain ModelManifest root"
+            );
+        }
+
+        drop(client);
+        handle.join().unwrap();
     }
 }

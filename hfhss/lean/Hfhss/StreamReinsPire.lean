@@ -30,6 +30,12 @@ Block-negacyclic public matrix, linear scan, single-key ring packing with two ma
 6. **No modulus switch of `b*`** (`wrap_pair_residue`): a small-probe tolerance check is fooled by `(q + 1) / 2` on
    two coordinates.
 7. **Deployed shapes** (`everyday80`, `standard128`, `sketchBytes`, `responseBytes`): sizes of the happy-path wire.
+8. **Epoch Toeplitz RLWE equivalence, reaction-oracle severance, and shift-equivariant court**
+   (`EpochToeplitzRlweEquiv`, `block_negacyclic_toeplitz_cancels_secret`,
+   `PreDecryptSketchBlocksReactionOracle`, `ShiftEquivariantCourtHint`,
+   `dispute58_chunk16_shift_exact`): dense EpochPIR Toeplitz equivalence, Trap A cancellation on
+   block-negacyclic `A`, adaptive autoregressive IND-CPA^D -> passive IND-CPA reduction under a
+   pre-decrypt linear sketch, and 16-chunk-aligned single-root (`H'_0`) `Dispute58` Case A shift.
 
 Outside this file: the Galois trace identity `sum_{g in Z_{2n}^*} tau_g(f) = n f_0` that makes the target
 `Y + n^{-1} sum_g tau_g(s) V_g` equal the message (it enters `two_mask_decrypt` as the hypothesis `htarget`), the
@@ -2065,5 +2071,364 @@ theorem horner_ntt_slot_operator {k : Nat} (hk : 1 ≤ k) {ψ : R} (hψ : rpow �
 end NttRing
 
 end SimplyTransitiveNtt
+
+/-! ## 8. Epoch Toeplitz RLWE Equivalence, Reaction-Oracle Severance, & Shift-Equivariant Court -/
+
+/-- Negacyclic Toeplitz matrix `Toep(s)` whose `k`-th column is `coeff(X^k * s(X))`. -/
+def toepNeg {d : Nat} (s : Fin d → Int) (c k : Fin d) : Int :=
+  mulNegacyclic (basisNegacyclic k) s c
+
+theorem toepNeg_eq {d : Nat} (s : Fin d → Int) (c k : Fin d) :
+    toepNeg s c k =
+      if hkc : k.val ≤ c.val then s ⟨c.val - k.val, by have := c.isLt; omega⟩
+      else -s ⟨d + c.val - k.val, by have := c.isLt; have := k.isLt; omega⟩ := by
+  have hd_pos : d ≠ 0 := by have := c.isLt; omega
+  unfold toepNeg mulNegacyclic
+  rw [finSum_eq_single k]
+  · by_cases hkc : k.val ≤ c.val
+    · simp only [hkc, ↓reduceDIte]
+      let idx : Fin d := ⟨c.val - k.val, by have := c.isLt; omega⟩
+      rw [finSum_eq_single idx]
+      · have hsum : k.val + idx.val = c.val := by dsimp [idx]; omega
+        simp [basisNegacyclic, hsum]
+        exact congrArg s (Fin.ext rfl)
+      · intro l hl
+        have hne1 : k.val + l.val ≠ c.val := by
+          intro h; apply hl; apply Fin.ext; dsimp [idx]; omega
+        have hne2 : k.val + l.val ≠ d + c.val := by have := l.isLt; omega
+        simp [hne1, hne2]
+    · simp only [hkc, ↓reduceDIte]
+      let idx : Fin d := ⟨d + c.val - k.val, by have := c.isLt; have := k.isLt; omega⟩
+      rw [finSum_eq_single idx]
+      · have hsum2 : k.val + idx.val = d + c.val := by
+          dsimp [idx]; have := c.isLt; have := k.isLt; omega
+        rw [hsum2]
+        simp only [basisNegacyclic, ↓reduceIte, Int.one_mul]
+        have hne_dc : d + c.val ≠ c.val := by omega
+        simp only [hne_dc, ↓reduceIte]
+        exact congrArg (- ·) (congrArg s (Fin.ext rfl))
+      · intro l hl
+        have hne1 : k.val + l.val ≠ c.val := by omega
+        have hne2 : k.val + l.val ≠ d + c.val := by
+          intro h; apply hl; apply Fin.ext; dsimp [idx]; omega
+        simp [hne1, hne2]
+  · intro r hr
+    unfold finSum
+    apply rangeSum_eq_zero
+    intro l hl
+    simp [hl, basisNegacyclic, hr]
+
+/-- **`EpochToeplitzRlweEquiv`** `[Mechanized]`:
+    For any unstructured public matrix `A : Fin K → Fin d → Int`, secret `s : Fin d → Int`,
+    noise matrix `E : Fin K → Fin d → Int`, and adaptive dense activation sequence
+    `X_act : Fin d → Fin K → Int`, the `k`-th epoch query coordinate `(A · s^(k) + e_k + Δ x_k)_r`
+    equals the `k`-th coefficient of the RLWE sample `a_r(X) · conj(s)(X) + e_r(X)` plus `Δ x_{k, r}`. -/
+theorem EpochToeplitzRlweEquiv {K d : Nat}
+    (A : Fin K → Fin d → Int) (s : Fin d → Int)
+    (E : Fin K → Fin d → Int) (X_act : Fin d → Fin K → Int) (delta : Int)
+    (r : Fin K) (k : Fin d) :
+    finSum (fun c : Fin d => A r c * toepNeg s c k) + E r k + delta * X_act k r =
+      mulNegacyclic (A r) (conjNegacyclic s) k + E r k + delta * X_act k r := by
+  suffices hmul : finSum (fun c : Fin d => A r c * toepNeg s c k) =
+      mulNegacyclic (A r) (conjNegacyclic s) k by rw [hmul]
+  unfold mulNegacyclic
+  apply finSum_congr; intro c
+  rw [toepNeg_eq]
+  by_cases hkc : k.val ≤ c.val
+  · simp only [hkc, ↓reduceDIte]
+    by_cases heq : k.val = c.val
+    · let l0 : Fin d := ⟨0, by have := c.isLt; omega⟩
+      rw [finSum_eq_single l0]
+      · have hc_eq : c.val + l0.val = k.val := by dsimp [l0]; omega
+        have hconj : conjNegacyclic s l0 = s ⟨c.val - k.val, by have := c.isLt; omega⟩ := by
+          change s l0 = s ⟨c.val - k.val, _⟩
+          exact congrArg s (Fin.ext (by dsimp [l0]; omega))
+        rw [hc_eq, hconj]; simp
+      · intro l hl
+        have hne1 : c.val + l.val ≠ k.val := by
+          intro h; apply hl; apply Fin.ext; dsimp [l0]; omega
+        have hne2 : c.val + l.val ≠ d + k.val := by have := l.isLt; omega
+        simp [hne1, hne2]
+    · let l1 : Fin d := ⟨d + k.val - c.val, by have := c.isLt; have := k.isLt; omega⟩
+      rw [finSum_eq_single l1]
+      · have hne1 : d + k.val ≠ k.val := by have := c.isLt; omega
+        have heq2 : c.val + l1.val = d + k.val := by dsimp [l1]; have := c.isLt; omega
+        have hl1_pos : l1.val ≠ 0 := by dsimp [l1]; have := c.isLt; omega
+        have hconj : conjNegacyclic s l1 = -s ⟨c.val - k.val, by have := c.isLt; omega⟩ := by
+          unfold conjNegacyclic; simp only [hl1_pos, ↓reduceDIte]
+          exact congrArg (- ·) (congrArg s (Fin.ext (by dsimp [l1]; have := c.isLt; omega)))
+        rw [heq2, hconj]; simp only [hne1, ↓reduceIte]; grind
+      · intro l hl
+        have hne1 : c.val + l.val ≠ k.val := by omega
+        have hne2 : c.val + l.val ≠ d + k.val := by
+          intro h; apply hl; apply Fin.ext; dsimp [l1]; omega
+        simp [hne1, hne2]
+  · simp only [hkc, ↓reduceDIte]
+    let l2 : Fin d := ⟨k.val - c.val, by have := k.isLt; omega⟩
+    rw [finSum_eq_single l2]
+    · have heq1 : c.val + l2.val = k.val := by dsimp [l2]; omega
+      have hl2_pos : l2.val ≠ 0 := by dsimp [l2]; omega
+      have hconj : conjNegacyclic s l2 = -s ⟨d + c.val - k.val, by have := c.isLt; have := k.isLt; omega⟩ := by
+        unfold conjNegacyclic; simp only [hl2_pos, ↓reduceDIte]
+        exact congrArg (- ·) (congrArg s (Fin.ext (by dsimp [l2]; have := k.isLt; omega)))
+      rw [heq1, hconj]; simp only [↓reduceIte]
+    · intro l hl
+      have hne1 : c.val + l.val ≠ k.val := by
+        intro h; apply hl; apply Fin.ext; dsimp [l2]; omega
+      have hne2 : c.val + l.val ≠ d + k.val := by have := l.isLt; omega
+      simp [hne1, hne2]
+
+/-- **Trap A Refutation (`block_negacyclic_toeplitz_cancels_secret`)** `[Mechanized]`:
+    Reusing rotated secrets `s^(0), s^(1)` on a negacyclic public block `toepNeg a` cancels `s` and leaks `x`. -/
+theorem block_negacyclic_toeplitz_cancels_secret {d : Nat} (hd : 2 ≤ d)
+    (a s e0 e1 x0 x1 : Fin d → Int) (delta : Int)
+    (hcomm : ∀ (i : Fin d) (hi : i.val + 1 < d),
+      finSum (fun c : Fin d => toepNeg a ⟨i.val + 1, hi⟩ c * toepNeg s c ⟨1, by omega⟩) =
+      finSum (fun c : Fin d => toepNeg a i c * toepNeg s c ⟨0, by omega⟩)) :
+    ∀ (i : Fin d) (hi : i.val + 1 < d),
+      let i1 : Fin d := ⟨i.val + 1, hi⟩
+      let c0 := finSum (fun c : Fin d => toepNeg a i c * toepNeg s c ⟨0, by omega⟩) + e0 i + delta * x0 i
+      let c1 := finSum (fun c : Fin d => toepNeg a i1 c * toepNeg s c ⟨1, by omega⟩) + e1 i1 + delta * x1 i1
+      c1 - c0 = (e1 i1 - e0 i) + delta * (x1 i1 - x0 i) := by
+  intro i hi i1 c0 c1; dsimp only [c0, c1, i1]; rw [hcomm i hi]; grind
+
+/-- Coin-counting probability combinators (`Spec.StreamReinsPireGame` convention). -/
+def qsum : (n : Nat) → (Fin n → Nat) → Nat
+  | 0, _ => 0
+  | n + 1, f => qsum n (fun i => f i.castSucc) + f (Fin.last n)
+
+def natAbsDiff (a b : Nat) : Nat := (a - b) + (b - a)
+
+theorem natAbsDiff_triangle (a b c : Nat) : natAbsDiff a c ≤ natAbsDiff a b + natAbsDiff b c := by
+  unfold natAbsDiff; omega
+
+theorem qsum_le_qsum {n : Nat} {f g : Fin n → Nat} (h : ∀ i, f i ≤ g i) : qsum n f ≤ qsum n g := by
+  induction n with
+  | zero => exact Nat.le_refl 0
+  | succ n ih => simp only [qsum]; have := ih (fun i => h i.castSucc); have := h (Fin.last n); omega
+
+theorem natAbsDiff_add_le (a b c d : Nat) :
+    natAbsDiff (a + c) (b + d) ≤ natAbsDiff a b + natAbsDiff c d := by unfold natAbsDiff; omega
+
+theorem natAbsDiff_qsum_le {n : Nat} (f g : Fin n → Nat) :
+    natAbsDiff (qsum n f) (qsum n g) ≤ qsum n (fun i => natAbsDiff (f i) (g i)) := by
+  induction n with
+  | zero => simp [qsum, natAbsDiff]
+  | succ n ih =>
+    simp only [qsum]
+    have := natAbsDiff_add_le (qsum n fun i => f i.castSucc) (qsum n fun i => g i.castSucc)
+      (f (Fin.last n)) (g (Fin.last n))
+    have := ih (fun i => f i.castSucc) (fun i => g i.castSucc)
+    omega
+
+structure AutoRegInferenceGame (Sec ProbeCoin SessCoin Query Resp Plain Out : Type) where
+  Cp : Nat
+  Cs : Nat
+  honestResp : SessCoin → Nat → Query → Resp
+  sketchAccepts : ProbeCoin → Query → Resp → Resp → Bool
+  decrypt : Sec → Nat → Resp → Out
+  idealEval : Nat → Plain → Out
+  nextAct : Bool → List Out → Plain
+  encrypt : Sec → SessCoin → Nat → Plain → Query
+  secOf : SessCoin → Sec
+
+structure MaliciousAutoRegWorker (SessCoin Query Resp : Type) where
+  tamper : SessCoin → Nat → List (Query × Option Resp) → Query → Resp
+  distinguish : List (Query × Option Resp) → Bool
+
+def runRealAutoReg {Sec ProbeCoin SessCoin Query Resp Plain Out : Type}
+    (G : AutoRegInferenceGame Sec ProbeCoin SessCoin Query Resp Plain Out)
+    (Adv : MaliciousAutoRegWorker SessCoin Query Resp)
+    (pc : ProbeCoin) (sc : SessCoin) (b : Bool) :
+    Nat → Nat → List Out → List (Query × Option Resp) → List (Query × Option Resp)
+  | 0, _, _, hist => hist
+  | rem + 1, step, outs, hist =>
+    let x := G.nextAct b outs
+    let q := G.encrypt (G.secOf sc) sc step x
+    let r' := Adv.tamper sc step hist q
+    let rHon := G.honestResp sc step q
+    if G.sketchAccepts pc q rHon r' then
+      let y := G.decrypt (G.secOf sc) step r'
+      runRealAutoReg G Adv pc sc b rem (step + 1) (outs ++ [y]) (hist ++ [(q, some r')])
+    else hist ++ [(q, none)]
+
+def runPassiveIdealAutoReg {Sec ProbeCoin SessCoin Query Resp Plain Out : Type} [DecidableEq Resp]
+    (G : AutoRegInferenceGame Sec ProbeCoin SessCoin Query Resp Plain Out)
+    (Adv : MaliciousAutoRegWorker SessCoin Query Resp) (sc : SessCoin) (b : Bool) :
+    Nat → Nat → List Out → List (Query × Option Resp) → List (Query × Option Resp)
+  | 0, _, _, hist => hist
+  | rem + 1, step, outs, hist =>
+    let x := G.nextAct b outs
+    let q := G.encrypt (G.secOf sc) sc step x
+    let r' := Adv.tamper sc step hist q
+    let rHon := G.honestResp sc step q
+    if r' = rHon then
+      runPassiveIdealAutoReg G Adv sc b rem (step + 1) (outs ++ [G.idealEval step x]) (hist ++ [(q, some r')])
+    else hist ++ [(q, none)]
+
+def sketchForgedOnIdeal {Sec ProbeCoin SessCoin Query Resp Plain Out : Type} [DecidableEq Resp]
+    (G : AutoRegInferenceGame Sec ProbeCoin SessCoin Query Resp Plain Out)
+    (Adv : MaliciousAutoRegWorker SessCoin Query Resp)
+    (pc : ProbeCoin) (sc : SessCoin) (b : Bool) :
+    Nat → Nat → List Out → List (Query × Option Resp) → Bool
+  | 0, _, _, _ => false
+  | rem + 1, step, outs, hist =>
+    let x := G.nextAct b outs
+    let q := G.encrypt (G.secOf sc) sc step x
+    let r' := Adv.tamper sc step hist q
+    let rHon := G.honestResp sc step q
+    if r' = rHon then
+      sketchForgedOnIdeal G Adv pc sc b rem (step + 1) (outs ++ [G.idealEval step x]) (hist ++ [(q, some r')])
+    else G.sketchAccepts pc q rHon r'
+
+theorem real_eq_passive_unless_forged {Sec ProbeCoin SessCoin Query Resp Plain Out : Type} [DecidableEq Resp]
+    (G : AutoRegInferenceGame Sec ProbeCoin SessCoin Query Resp Plain Out)
+    (Adv : MaliciousAutoRegWorker SessCoin Query Resp) (pc : ProbeCoin) (sc : SessCoin) (b : Bool)
+    (hComplete : ∀ q rHon, G.sketchAccepts pc q rHon rHon = true)
+    (hGoodNoise : ∀ step x,
+      G.decrypt (G.secOf sc) step (G.honestResp sc step (G.encrypt (G.secOf sc) sc step x)) =
+        G.idealEval step x) :
+    ∀ rem step outs hist,
+      sketchForgedOnIdeal G Adv pc sc b rem step outs hist = false →
+      runRealAutoReg G Adv pc sc b rem step outs hist = runPassiveIdealAutoReg G Adv sc b rem step outs hist
+  | 0, _, _, _, _ => rfl
+  | rem + 1, step, outs, hist, hNoForge => by
+    unfold sketchForgedOnIdeal at hNoForge
+    unfold runRealAutoReg runPassiveIdealAutoReg
+    dsimp only at hNoForge ⊢
+    by_cases hEq : Adv.tamper sc step hist (G.encrypt (G.secOf sc) sc step (G.nextAct b outs)) =
+        G.honestResp sc step (G.encrypt (G.secOf sc) sc step (G.nextAct b outs))
+    · simp only [hEq, ↓reduceIte] at hNoForge ⊢
+      rw [hComplete _ _]; simp only [↓reduceIte]; rw [hGoodNoise step (G.nextAct b outs)]
+      exact real_eq_passive_unless_forged G Adv pc sc b hComplete hGoodNoise rem (step + 1) _ _ hNoForge
+    · simp only [hEq, ↓reduceIte] at hNoForge ⊢; rw [hNoForge]; rfl
+
+/-- **`PreDecryptSketchBlocksReactionOracle`** `[Mechanized, Constructive]`:
+    Severs the adaptive `T`-step autoregressive IND-CPA^D decryption-reaction oracle completely,
+    bounding malicious-worker advantage by passive zero-decryption IND-CPA advantage plus the
+    `pc`-independent ideal forgery mass (`≤ T / q^τ`) and noise-overflow mass. -/
+theorem PreDecryptSketchBlocksReactionOracle {Sec ProbeCoin SessCoin Query Resp Plain Out : Type}
+    [DecidableEq Resp]
+    (G : AutoRegInferenceGame Sec ProbeCoin SessCoin Query Resp Plain Out)
+    (Adv : MaliciousAutoRegWorker SessCoin Query Resp)
+    (pCoin : Fin G.Cp → ProbeCoin) (sCoin : Fin G.Cs → SessCoin) (T : Nat)
+    (hComplete : ∀ i q rHon, G.sketchAccepts (pCoin i) q rHon rHon = true)
+    (goodNoise : SessCoin → Bool)
+    (hGood : ∀ sc, goodNoise sc = true → ∀ step x,
+      G.decrypt (G.secOf sc) step (G.honestResp sc step (G.encrypt (G.secOf sc) sc step x)) =
+        G.idealEval step x) :
+    let realCount (b : Bool) := qsum G.Cp fun i => qsum G.Cs fun j =>
+      if Adv.distinguish (runRealAutoReg G Adv (pCoin i) (sCoin j) b T 0 [] []) then 1 else 0
+    let passiveCount (b : Bool) := qsum G.Cp fun _i => qsum G.Cs fun j =>
+      if Adv.distinguish (runPassiveIdealAutoReg G Adv (sCoin j) b T 0 [] []) then 1 else 0
+    let forgeOrNoiseCount (b : Bool) := qsum G.Cp fun i => qsum G.Cs fun j =>
+      if sketchForgedOnIdeal G Adv (pCoin i) (sCoin j) b T 0 [] [] || !(goodNoise (sCoin j)) then 1 else 0
+    natAbsDiff (realCount false) (realCount true) ≤
+      natAbsDiff (passiveCount false) (passiveCount true) +
+        forgeOrNoiseCount false + forgeOrNoiseCount true := by
+  intro realCount passiveCount forgeOrNoiseCount
+  have hBound : ∀ b : Bool, natAbsDiff (realCount b) (passiveCount b) ≤ forgeOrNoiseCount b := by
+    intro b; dsimp only [realCount, passiveCount, forgeOrNoiseCount]
+    refine Nat.le_trans (natAbsDiff_qsum_le _ _) (Nat.le_trans (qsum_le_qsum (fun _ => natAbsDiff_qsum_le _ _)) ?_)
+    apply qsum_le_qsum; intro i; apply qsum_le_qsum; intro j
+    by_cases hF : sketchForgedOnIdeal G Adv (pCoin i) (sCoin j) b T 0 [] [] = true
+    · rw [hF]; simp [natAbsDiff]
+      cases Adv.distinguish (runRealAutoReg G Adv (pCoin i) (sCoin j) b T 0 [] []) <;>
+        cases Adv.distinguish (runPassiveIdealAutoReg G Adv (sCoin j) b T 0 [] []) <;> decide
+    · have hF0 := Bool.eq_false_iff.mpr hF
+      by_cases hGN : goodNoise (sCoin j) = true
+      · rw [real_eq_passive_unless_forged G Adv (pCoin i) (sCoin j) b (hComplete i) (hGood _ hGN) T 0 [] [] hF0,
+            hF0, hGN]; simp [natAbsDiff]
+      · rw [hF0, Bool.eq_false_iff.mpr hGN]; simp [natAbsDiff]
+        cases Adv.distinguish (runRealAutoReg G Adv (pCoin i) (sCoin j) b T 0 [] []) <;>
+          cases Adv.distinguish (runPassiveIdealAutoReg G Adv (sCoin j) b T 0 [] []) <;> decide
+  have h1 := hBound false; have h2 := hBound true
+  have hTri1 := natAbsDiff_triangle (realCount false) (passiveCount false) (realCount true)
+  have hTri2 := natAbsDiff_triangle (passiveCount false) (passiveCount true) (realCount true)
+  unfold natAbsDiff at h1 h2 hTri1 hTri2 ⊢; omega
+
+/-- Subring inverse time-shift `U^{-t}` (`U = X^d`) and row extractor `[U^t]`. -/
+def subringShiftInv {T d : Nat} (t : Fin T) (p : Fin (T * d) → Int) (c : Fin (T * d)) : Int :=
+  if _ht0 : t.val = 0 then p c
+  else if hlt : c.val + t.val * d < T * d then p ⟨c.val + t.val * d, hlt⟩
+  else -p ⟨c.val + t.val * d - T * d, by
+    have := c.isLt; have := Nat.mul_le_mul_right d (Nat.le_of_lt t.isLt); omega⟩
+
+def extractTimeRow {T d B_out : Nat}
+    (M : Fin B_out → Fin (T * d) → Int) (t : Fin T) (ob : Fin B_out) (j_loc : Fin d) : Int :=
+  M ob ⟨t.val * d + j_loc.val, by
+    have ht : (t.val + 1) * d ≤ T * d := Nat.mul_le_mul_right d t.isLt
+    have := j_loc.isLt
+    rw [Nat.add_mul, Nat.one_mul] at ht; omega⟩
+
+/-- **`ShiftEquivariantCourtHint`** `[Mechanized, Constructive]`:
+    `L`-linearity reduces every row `t < T`'s packing residual to the single row-`0` operator `H'_0`
+    evaluated at `U^{-t} ksk`. -/
+theorem ShiftEquivariantCourtHint {T d L B_out : Nat} (hT : 0 < T)
+    (packOp : (Fin L → Fin (T * d) → Int) → Fin B_out → Fin (T * d) → Int)
+    (hEquiv : ∀ (t : Fin T) (ksk : Fin L → Fin (T * d) → Int) (ob : Fin B_out) (c : Fin (T * d)),
+      packOp (fun l => subringShiftInv t (ksk l)) ob c = subringShiftInv t (packOp ksk ob) c)
+    (H0 : Fin B_out → Fin d → Fin L → Fin (T * d) → Int)
+    (hH0 : ∀ (ksk : Fin L → Fin (T * d) → Int) (ob : Fin B_out) (j_loc : Fin d),
+      extractTimeRow (packOp ksk) ⟨0, hT⟩ ob j_loc =
+        finSum (fun l : Fin L => finSum (fun c : Fin (T * d) => H0 ob j_loc l c * ksk l c)))
+    (t : Fin T) (ksk : Fin L → Fin (T * d) → Int) (ob : Fin B_out) (j_loc : Fin d) :
+    extractTimeRow (packOp ksk) t ob j_loc =
+      finSum (fun l : Fin L =>
+        finSum (fun c : Fin (T * d) => H0 ob j_loc l c * subringShiftInv t (ksk l) c)) := by
+  rw [← hH0 (fun l => subringShiftInv t (ksk l)) ob j_loc]
+  unfold extractTimeRow; rw [hEquiv t ksk ob]; unfold subringShiftInv
+  by_cases ht0 : t.val = 0
+  · simp only [ht0, ↓reduceDIte]
+  · simp only [ht0, ↓reduceDIte]
+    have hlt : 0 * d + j_loc.val + t.val * d < T * d := by
+      have ht1 : (t.val + 1) * d ≤ T * d := Nat.mul_le_mul_right d t.isLt
+      have := j_loc.isLt
+      rw [Nat.add_mul, Nat.one_mul] at ht1; omega
+    simp only [hlt, ↓reduceDIte]
+    exact congrArg (packOp ksk ob) (Fin.ext (by dsimp; omega))
+
+/-- **`dispute58_chunk16_shift_exact`** `[Mechanized, Constructive]`:
+    When `d = 16 * cs`, every 16-residue `Dispute58` chunk `q_blk` of `U^{-t} p` equals `±1` times
+    a single contiguous 16-residue chunk of `p`, enabling 1-root `Dispute58` Case A with `0 B` overhead. -/
+theorem dispute58_chunk16_shift_exact {T cs : Nat}
+    (t : Fin T) (p : Fin (T * (16 * cs)) → Int) (q_blk : Fin (T * cs)) (i : Fin 16) :
+    let cIdx : Fin (T * (16 * cs)) := ⟨16 * q_blk.val + i.val, by
+      have := q_blk.isLt; have := i.isLt; have _ := Nat.mul_le_mul_left 16 q_blk.isLt
+      have : 16 * (T * cs) = T * (16 * cs) := by rw [← Nat.mul_assoc, Nat.mul_comm 16 T, Nat.mul_assoc]
+      omega⟩
+    subringShiftInv (d := 16 * cs) t p cIdx =
+      if hNoWrap : q_blk.val + t.val * cs < T * cs then
+        p ⟨16 * (q_blk.val + t.val * cs) + i.val, by
+          have := i.isLt; have _ := Nat.mul_le_mul_left 16 hNoWrap
+          have : 16 * (T * cs) = T * (16 * cs) := by rw [← Nat.mul_assoc, Nat.mul_comm 16 T, Nat.mul_assoc]
+          omega⟩
+      else
+        -p ⟨16 * (q_blk.val + t.val * cs - T * cs) + i.val, by
+          have _ := q_blk.isLt; have := Nat.mul_le_mul_right cs (Nat.le_of_lt t.isLt); have := i.isLt
+          have hlt2 : q_blk.val + t.val * cs - T * cs < T * cs := by omega
+          have _ := Nat.mul_le_mul_left 16 hlt2
+          have : 16 * (T * cs) = T * (16 * cs) := by rw [← Nat.mul_assoc, Nat.mul_comm 16 T, Nat.mul_assoc]
+          omega⟩ := by
+  intro cIdx; unfold subringShiftInv
+  have hr : 16 * (T * cs) = T * (16 * cs) := by rw [← Nat.mul_assoc, Nat.mul_comm 16 T, Nat.mul_assoc]
+  have htd : t.val * (16 * cs) = 16 * (t.val * cs) := by rw [← Nat.mul_assoc, Nat.mul_comm t.val 16, Nat.mul_assoc]
+  by_cases ht0 : t.val = 0
+  · simp only [ht0, ↓reduceDIte]
+    have hnw : q_blk.val + 0 * cs < T * cs := by have := q_blk.isLt; omega
+    simp only [hnw, ↓reduceDIte]
+    exact congrArg p (Fin.ext (by dsimp [cIdx]; omega))
+  · simp only [ht0, ↓reduceDIte]
+    by_cases hNoWrap : q_blk.val + t.val * cs < T * cs
+    · simp only [hNoWrap, ↓reduceDIte]
+      have hElemLt : cIdx.val + t.val * (16 * cs) < T * (16 * cs) := by
+        dsimp [cIdx]; have := i.isLt; have _ := Nat.mul_le_mul_left 16 hNoWrap; omega
+      simp only [hElemLt, ↓reduceDIte]; exact congrArg p (Fin.ext (by dsimp [cIdx]; omega))
+    · simp only [hNoWrap, ↓reduceDIte]
+      have hElemGe : ¬ (cIdx.val + t.val * (16 * cs) < T * (16 * cs)) := by
+        dsimp [cIdx]; have _ := Nat.mul_le_mul_left 16 (show T * cs ≤ q_blk.val + t.val * cs by omega); omega
+      simp only [hElemGe, ↓reduceDIte]
+      exact congrArg (- ·) (congrArg p (Fin.ext (by
+        dsimp [cIdx]; have _ := Nat.mul_le_mul_left 16 (show T * cs ≤ q_blk.val + t.val * cs by omega); omega)))
 
 end Hfhss.StreamReinsPire
