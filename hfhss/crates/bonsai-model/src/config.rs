@@ -195,10 +195,10 @@ impl BonsaiConfig {
         }
     }
 
-    /// Ternary-Bonsai-2.5-2B (`24` layers: `18 GDN + 6 GQA`, `H_512`, partial RoPE `64 @ 1e7`, tied embeddings).
+    /// Ternary-Bonsai-2-2B (`24` layers: `18 GDN + 6 GQA`, `H_512`, partial RoPE `64 @ 1e7`, tied embeddings).
     pub fn bonsai_2b() -> Self {
         Self {
-            name: "Ternary-Bonsai-2.5-2B".into(),
+            name: "Ternary-Bonsai-2-2B".into(),
             num_layers: 24,
             full_attention_interval: 4,
             hidden_size: 2048,
@@ -222,7 +222,7 @@ impl BonsaiConfig {
         }
     }
 
-    /// Ternary-Bonsai-2.5-2B equipped with the `blk.24` 1-layer Multi-Token Prediction (`MTP`) speculative draft head.
+    /// Ternary-Bonsai-2-2B equipped with the `blk.24` 1-layer Multi-Token Prediction (`MTP`) speculative draft head.
     pub fn bonsai_2b_with_mtp() -> Self {
         let mut cfg = Self::bonsai_2b();
         cfg.mtp = Some(MtpConfig::bonsai_2b());

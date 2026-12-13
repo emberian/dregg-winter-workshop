@@ -275,7 +275,7 @@ class BonsaiAlgebraicConfig:
     @classmethod
     def bonsai_2b(cls, with_mtp: bool = False) -> "BonsaiAlgebraicConfig":
         cfg = cls(
-            name="Ternary-Bonsai-2.5-2B",
+            name="Ternary-Bonsai-2-2B",
             num_layers=24,
             full_attention_interval=4,
             hidden_size=2048,

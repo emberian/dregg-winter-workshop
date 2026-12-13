@@ -96,7 +96,7 @@ pub struct TensorInfo {
 /// Parsed `prism.hadamard.*` rotation metadata from a Bonsai GGUF header.
 ///
 /// - Version `1` (`Ternary-Bonsai-2.5-27B`): unsigned Sylvester Walsh-Hadamard `H_1024`.
-/// - Version `2` (`Ternary-Bonsai-2.5-2B`): explicit-sign `H_512` with `sign_widths`,
+/// - Version `2` (`Ternary-Bonsai-2-2B`): explicit-sign `H_512` with `sign_widths`,
 ///   `sign_values` (`{-1, +1}`), `inverse_weight_names` (e.g. `["token_embd.weight"]`), and
 ///   `tied_output`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2924,7 +2924,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmarks parallel blockwise NTT h_matrix_root + w_matrix_root on real Ternary-Bonsai-2.5-2B-PTQ1_0.gguf"]
+    #[ignore = "benchmarks parallel blockwise NTT h_matrix_root + w_matrix_root on real Ternary-Bonsai-2-2B-PTQ1_0.gguf"]
     fn bench_real_bonsai_2b_ntt_court_roots() {
         use std::time::Instant;
         use dark_pouw::stream_reinspire::{
@@ -2934,7 +2934,7 @@ mod tests {
         use dark_pouw::xof::SeedSource;
 
         let gguf = std::env::var("DREGG_BONSAI_GGUF")
-            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2.5-2B-PTQ1_0.gguf>");
+            .expect("set DREGG_BONSAI_GGUF=<path to Ternary-Bonsai-2-2B-PTQ1_0.gguf>");
         let mut f = BufReader::new(File::open(&gguf).expect("open gguf"));
         let hdr = GgufHeader::read(&mut f).expect("read header");
         let params = SecurityTier::Everyday80.stream_profile().params();
@@ -2988,7 +2988,7 @@ mod tests {
                     for (&h, &kb) in blk0[col].iter().zip(ksk_flat.iter()) {
                         got = (got + (h as u128) * (kb as u128)) % (Q_STREAM as u128);
                     }
-                    assert_eq!(got as u64, want, "real Bonsai-2.5-2B H'_W packing mismatch col={col}");
+                    assert_eq!(got as u64, want, "real Bonsai-2-2B H'_W packing mismatch col={col}");
                     assert_eq!(h_col_root(&blk0[col]).unwrap(), roots.h_col_roots[col]);
                 }
             }
