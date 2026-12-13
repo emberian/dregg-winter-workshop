@@ -6,10 +6,15 @@ license.workspace = true
 description = "Rust client SDK, PDA helpers, and LiteSVM SBF VM test harness for dreggference."
 
 [dependencies]
+dark-pouw = { workspace = true }
+dregg-onion = { workspace = true }
 dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
+dsig-binfield = { workspace = true }
 dsig-dark-coord = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-realcrypto = { workspace = true }
+dsig-sheetpan = { workspace = true }
+dsig-slab = { workspace = true }
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
 panzk-passkey = { workspace = true }
 panzk-zktls = { workspace = true }
@@ -33,6 +38,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 litesvm = "0.18.3"
 litesvm-token = { version = "0.18.3", features = ["token-2022"] }
 panzk-passkey-wasm = { path = "../../../panzk/crates/panzk-passkey-wasm" }
+panzk-zktls = { workspace = true, features = ["test-fixtures"] }
 qsag-cred = { workspace = true }
 share-fountain = { path = "../../../hfhss/crates/share-fountain" }
 solana-account = "4.3.0"
