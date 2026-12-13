@@ -1,62 +1,57 @@
-import Dsig.Category.OpenPiop
-import Dsig.Category.BlindedPortZk
 import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
 import PanZk.Bushel.PrefixUmem
+import PanZk.Bushel.UmemPcm
 import PanZk.Bushel.CoReceipt
+import PanZk.Zkvm.SemDsl
+import PanZk.Zkvm.SemVmBookDigest
 
-/-! # `PanZk.Bushel.CoreCalculus` — Iris-Style Semantic PCM over `PrefixUmem` & Modal BI Logic
+/-! # `PanZk.Bushel.CoreCalculus` — Deduplicated Semantic PCM over `UmemPcm` & Real `SemVm` Lowering Witness
 
-Semantic Partial Commutative Monoid (PCM / Camera) model of the BushelCore trinitarian calculus,
-avoiding a brittle syntactic AST in favor of direct semantic resource algebras and BI propositions
-(`BushelProp H := BushelRes → Prop`):
+Semantic resource-algebra layer for BushelCore built directly on the single canonical `UmemTree`
+PCM in `PanZk.Bushel.UmemPcm` (`pcmOp`, `pcmCore`, `reanchorFrame`, `isDuplicableLeaf`):
 
 1. **Usage Semiring Grades (`UsageGrade := zero | one | join | many`)**:
    - Diamond preordered semiring (`zero ≤ one ≤ many`, `zero ≤ join ≤ many`) with idempotent
      confluent addition (`join + join = join`), linear escape (`one + one = many`), and Granule
      lax sub-distributivity (`r * s + r * t ≤ r * (s + t)`).
-2. **Iris-Style Spatial `Umem` PCM (`umemOp`, `umemCore`) over `UmemTree`**:
-   - `umemOp H a b : Option UmemTree`: partial composition of two partial views of a `UmemTree`:
-     * `blindSibling h` acts as a root-checked unit (`op (blindSibling h) b = some b` iff
-       `b.root H = h`), carrying zero write ownership;
-     * `roShoutPage` and `opaqueFrame` sealed regions are persistent/duplicable (`op x x = some x`);
-     * `rwTwistPage`, `saltedSparseMap`, and active sealed regions are **strictly exclusive**
-       (`op (rwTwistPage ...) (rwTwistPage ...) = none`);
-     * `branch l r` composes pointwise.
-   - Proved PCM laws (`0 sorry`): commutativity (`umemOp_comm`), associativity (`umemOp_assoc`),
-     **`root` homomorphism** (`umemOp_root_hom`), core idempotence (`umemCore_idem`), core
-     duplication (`umemOp_core_self`), and core homomorphism (`umemCore_mono`).
-   - **`umemCore H` (`!` Persistent KeyKOS Sensory Projection)**: strips every `rwTwistPage`,
-     `saltedSparseMap`, `confluentJoin`, and active `sealedRegion` down to a `50 B` `blindSibling`
-     while preserving every `roShoutPage` verbatim and preserving the exact `Digest50` root
-     (`root_umemCore`, `umemCore_strips_mutable`, `umemCore_keeps_roShout`).
-   - **Frame-Preserving Updates (`rwTwist_update_frame_preserving`)**: any transition of an owned
-     `rwTwistPage` at `pActive` composes cleanly with every compatible frame `f`, preserving every
-     `BitPrefix.Disjoint` frame subtree bit-for-bit.
+2. **Single-Source Spatial PCM (Deduplicated onto `PanZk.Bushel.UmemPcm`)**:
+   - Zero duplicate PCM code: `BushelRes.op` delegates directly to `UmemPcm.pcmOp`,
+     `BushelRes.core` delegates directly to `UmemPcm.pcmCore`, and frame-preserving updates delegate
+     directly to `UmemPcm.exclusive_leaf_update_reanchored`.
+   - **Resolved `opaqueFrame` persistence rule:** consistent with `UmemPcm.isDuplicableLeaf`,
+     `IdealVat.ValLeaf.isDuplicable`, and `RefinementContract.commitLeaf_duplicable`, ONLY
+     `roShoutPage` is persistently duplicable; EVERY `sealedRegion` (including `.opaqueFrame`,
+     which may conceal mutable state owned by another custody locus) is strictly linear and
+     non-duplicable (`tooth_opaqueFrame_not_duplicable`), folding down to a `50 B` `blindSibling`
+     under `pcmCore`.
 3. **Authority & Epoch Product PCM (`AuthRes`, `BushelRes := UmemTree × AuthRes`)**:
    - Combines an **Epoch Agreement Camera** (`Option (BitVec 64)`) with a **Disjoint `AuthGrant`
      Budget-Slice PCM** (`GrantSlice.SliceDisjoint` across same-root grants) and region-refined
      `RegionScope.region b i pfx`.
-   - `authCore` preserves verified epoch agreement while stripping all linear spending grants.
+   - `AuthRes.core` preserves verified epoch agreement while stripping all linear spending grants.
 4. **Semantic BI & Modal Connectives (`BushelProp H`)**:
    - Separating conjunction `sep` (`P * Q`), persistent sensory comonad `bang` (`!P`), confluent
-     modality `confluent` (`¡_⊔ P`), FLAC `seal lbl P` (`SealFunctor` + `CertRegime`), Garg–Pfenning
-     `says p slice era φ` + modus ponens caveat discharge (`saysPending_discharge_sound`),
-     coalgebraic `(S' ⊗ DeltaVec) ⊕ Refusal` refusal-invariance, and open session `Cut` (`yield`).
-   - **KeyKOS Semantic Sensory Law (`keykos_semantic_sensory_law`)**: `!P` is freely duplicable
-     (`bang_dup`) and can never assert ownership of any `rwTwistPage` or linear `AuthGrant`
-     (`tooth_bang_cannot_own_rwTwist_or_grant`).
-   - **Exposed Side-Condition Theorem (`says_sep_requires_compatible_era_and_disjoint_slices`)**:
-     `(p says_{s1}@e1 A) * (p says_{s2}@e2 B)` holds ONLY when **`e1 = e2`** AND
-     **`GrantSlice.SliceDisjoint s1 s2`** (paired with two `#tooth` counterexamples).
-5. **Lowering Target Interface (`CoreToOpenPiopSpec`)**:
-   - Maps each semantic connective to `Dsig.Category.OpenPiop`, `Dsig.Category.BlindedPortZk`,
-     `PrefixUmem`, `CoReceipt`, `UmemTwistZk`, and `Authmesh` with exact `Prop` proof obligations. -/
+     modality `confluent` (`¡_⊔ P`), FLAC `sealAt`, Garg–Pfenning `says` + `saysPending` modus
+     ponens discharge, coalgebraic `(S' ⊗ DeltaVec) ⊕ Refusal`, `keykos_semantic_sensory_law`,
+     and `says_sep_requires_compatible_era_and_disjoint_slices`.
+5. **Real `SemVm` (`SVB6`) Lowering Witness (`CoreToSemVmWitness`)**:
+   - Replaces the old 4 bare-`Prop` `CoreToOpenPiopSpec` stub with a genuine executable `SemBook`
+     (`SVB6`) + `SemSrc` lowering witness backed by `SemVmRefine.compile_refines`,
+     `SemM.evalSrc_wp`, `SemM.compiled_region_wp`, `UmemPcm.ReanchoredFPU`, and a concrete
+     inhabited witness (`concreteCoreSemVmWitness`) with negative `#tooth` refuters. -/
 
 namespace PanZk.Bushel.CoreCalculus
 
 open PanZk.Bushel
 open PanZk.Bushel.PrefixUmem
-open Dsig.Category
+open PanZk.Bushel.UmemPcm
+open PanZk.Zkvm.WordCompile
+open PanZk.Zkvm.SemVmRegionsEmit
+open PanZk.Zkvm.SemVmRegionsEmit.SemReg
+open PanZk.Zkvm.SemVmRefine
+open PanZk.Zkvm.SemDsl
+open PanZk.Zkvm.SemVmBookDigest
 
 set_option autoImplicit false
 
@@ -142,7 +137,7 @@ mutable confluent handles); preordered sub-distributivity holds universally. -/
 
 end UsageGrade
 
-/-! ## 2. Region-Scoped Grants (`RegionScope`, `GrantSlice`) & Certification Regimes -/
+/-! ## 2. Region-Scoped Grants (`RegionScope`, `GrantSlice`) & Certification Labels -/
 
 /-- Refinement of `PanZk.Bushel.GrantScope` adding prefix-radix spatial region attenuation
 `region b i pfx`. -/
@@ -285,467 +280,42 @@ theorem dischargeCaveat_removes (s : GrantSlice) (cav : ThirdPartyCaveat) :
 
 end GrantSlice
 
-/-- Proof / enforcement regime backing a sealed or authenticated statement. -/
-inductive CertRegime where
-  | zkProof
-  | optimisticCourt (bondMin : Nat) (challengeEras : Nat)
-  deriving DecidableEq, Repr
-
-/-- FLAC label combining confidentiality functor strength and certification regime. -/
+/-- FLAC label combining confidentiality functor strength and single-source `CertGrade`. -/
 structure SealLabel where
   functor : SealFunctor
-  regime : CertRegime
+  grade : CertGrade
   deriving DecidableEq, Repr
 
-/-! ## 3. Iris-Style Semantic PCM (`umemOp`, `umemCore`) over `UmemTree` -/
+/-! ## 3. Canonical Spatial PCM Delegation (`UmemPcm.pcmOp`, `UmemPcm.pcmCore`, `UmemPcm.reanchorFrame`) -/
 
-/-- Whether a `UmemLeaf` is persistently duplicable (read-only / sensory, never exclusive write). -/
-def leafIsPersistent : UmemLeaf → Bool
-  | .roShoutPage _ _ => true
-  | .sealedRegion .opaqueFrame _ => true
-  | _ => false
+/-- **Resolved `opaqueFrame` non-duplicability tooth (`tooth_opaqueFrame_not_duplicable`):**
+Under the single canonical PCM (`UmemPcm.pcmOp`), `.sealedRegion .opaqueFrame c` is strictly
+linear/non-duplicable (matching `RefinementContract.commitLeaf_duplicable` and
+`IdealVat.ValLeaf.isDuplicable`), and `UmemPcm.pcmCore` strips it to a `50 B` `blindSibling`. -/
+#tooth tooth_opaqueFrame_not_duplicable :
+    ∀ (H : UmemHash) (c : Digest50),
+      pcmOp H (.leaf (.sealedRegion .opaqueFrame c)) (.leaf (.sealedRegion .opaqueFrame c)) = none ∧
+      pcmCore H (.leaf (.sealedRegion .opaqueFrame c)) =
+        .blindSibling (H.leafHash (.sealedRegion .opaqueFrame c)) := by
+  intro H c
+  exact ⟨by simp [pcmOp, isDuplicableLeaf], rfl⟩
 
-/-- Whether a `UmemTree` carries any exclusive mutable ownership (`rwTwistPage`, `saltedSparseMap`,
-`confluentJoin`, or non-opaque `sealedRegion`) anywhere in its opened subtrees. -/
-def treeHasMutable : UmemTree → Bool
-  | .empty => false
-  | .blindSibling _ => false
-  | .leaf s => !(leafIsPersistent s)
-  | .branch l r => treeHasMutable l || treeHasMutable r
-
-/-- **`!` Persistent KeyKOS Sensory Core Projection (`umemCore`)**:
-Strips every mutable leaf (`rwTwistPage`, `saltedSparseMap`, `confluentJoin`, active `sealedRegion`)
-to its `50 B` `blindSibling` commitment while keeping every `roShoutPage` (and `opaqueFrame`)
-verbatim! -/
-def umemCore (H : UmemHash) : UmemTree → UmemTree
-  | .empty => .empty
-  | .blindSibling h => .blindSibling h
-  | .leaf (.roShoutPage lw c) => .leaf (.roShoutPage lw c)
-  | .leaf (.sealedRegion .opaqueFrame c) => .leaf (.sealedRegion .opaqueFrame c)
-  | .leaf s => .blindSibling (H.leafHash s)
-  | .branch l r => .branch (umemCore H l) (umemCore H r)
-
-/-- **`umemCore` preserves the exact `Digest50` root of every `UmemTree`.** -/
-theorem root_umemCore (H : UmemHash) (t : UmemTree) :
-    (umemCore H t).root H = t.root H := by
-  induction t with
-  | empty | blindSibling _ => rfl
-  | leaf s =>
-    cases s with
-    | roShoutPage _ _ => rfl
-    | rwTwistPage _ _ | confluentJoin _ | saltedSparseMap _ => rfl
-    | sealedRegion f c =>
-      cases f <;> rfl
-  | branch l r ihl ihr =>
-    simp [umemCore, UmemTree.root, ihl, ihr]
-
-/-- **`umemCore` is strictly idempotent (`!(!A) = !A`).** -/
-theorem umemCore_idem (H : UmemHash) (t : UmemTree) :
-    umemCore H (umemCore H t) = umemCore H t := by
-  induction t with
-  | empty | blindSibling _ => rfl
-  | leaf s =>
-    cases s with
-    | roShoutPage _ _ | rwTwistPage _ _ | confluentJoin _ | saltedSparseMap _ => rfl
-    | sealedRegion f c => cases f <;> rfl
-  | branch l r ihl ihr =>
-    simp [umemCore, ihl, ihr]
-
-/-- **`umemCore` strips ALL mutable/exclusive ownership (KeyKOS Transitive Sensory Law on `UmemTree`).** -/
-theorem umemCore_strips_mutable (H : UmemHash) (t : UmemTree) :
-    treeHasMutable (umemCore H t) = false := by
-  induction t with
-  | empty | blindSibling _ => rfl
-  | leaf s =>
-    cases s with
-    | roShoutPage _ _ | rwTwistPage _ _ | confluentJoin _ | saltedSparseMap _ => rfl
-    | sealedRegion f c => cases f <;> rfl
-  | branch l r ihl ihr =>
-    simp [umemCore, treeHasMutable, ihl, ihr]
-
-/-- **`umemCore` keeps read-only `roShoutPage` verbatim and strips `rwTwistPage` to `blindSibling`.** -/
-theorem umemCore_rw_vs_ro (H : UmemHash) (lw : Nat) (c : Digest50) :
-    umemCore H (.leaf (.rwTwistPage lw c)) = .blindSibling (H.leafHash (.rwTwistPage lw c)) ∧
-    umemCore H (.leaf (.roShoutPage lw c)) = .leaf (.roShoutPage lw c) :=
-  ⟨rfl, rfl⟩
-
-/-- **Iris Partial Commutative Monoid composition `umemOp H a b` on `UmemTree`:**
-- `.blindSibling h` composes with any subtree whose `root H = h` (yielding the opened subtree);
-- Persistent leaves (`roShoutPage`, `opaqueFrame`) duplicate when equal;
-- Exclusive mutable leaves (`rwTwistPage`, `saltedSparseMap`, active `sealedRegion`) NEVER duplicate
-  (`none`);
-- `branch` nodes compose recursively pointwise. -/
-def umemOp (H : UmemHash) : UmemTree → UmemTree → Option UmemTree
-  | .blindSibling h, .blindSibling h2 => if h2 = h then some (.blindSibling h2) else none
-  | .blindSibling h, .empty => if H.emptyHash = h then some .empty else none
-  | .blindSibling h, .leaf s => if H.leafHash s = h then some (.leaf s) else none
-  | .blindSibling h, .branch l r =>
-    if H.branchHash (l.root H) (r.root H) = h then some (.branch l r) else none
-  | .empty, .blindSibling h => if H.emptyHash = h then some .empty else none
-  | .empty, .empty => some .empty
-  | .empty, .leaf _ => none
-  | .empty, .branch _ _ => none
-  | .leaf s, .blindSibling h => if H.leafHash s = h then some (.leaf s) else none
-  | .leaf _, .empty => none
-  | .leaf s1, .leaf s2 => if s1 = s2 ∧ leafIsPersistent s1 = true then some (.leaf s1) else none
-  | .leaf _, .branch _ _ => none
-  | .branch l r, .blindSibling h =>
-    if H.branchHash (l.root H) (r.root H) = h then some (.branch l r) else none
-  | .branch _ _, .empty => none
-  | .branch _ _, .leaf _ => none
-  | .branch l1 r1, .branch l2 r2 =>
-    match umemOp H l1 l2, umemOp H r1 r2 with
-    | some l, some r => some (.branch l r)
-    | _, _ => none
-
-/-- **PCM Law 1 (`umemOp_root_hom`): `root H` is a strict homomorphism / agreement invariant.** -/
-theorem umemOp_root_hom (H : UmemHash) :
-    ∀ {a b c : UmemTree}, umemOp H a b = some c →
-      a.root H = c.root H ∧ b.root H = c.root H
-  | .blindSibling h, b, c, hop => by
-    cases b <;> simp only [umemOp] at hop <;> split at hop <;>
-      first | (rename_i hr; cases hop; exact ⟨hr.symm, rfl⟩) | cases hop
-  | .empty, .blindSibling h, c, hop
-  | .leaf _, .blindSibling h, c, hop
-  | .branch _ _, .blindSibling h, c, hop => by
-    simp only [umemOp] at hop
-    split at hop
-    · rename_i hr; cases hop; exact ⟨rfl, hr.symm⟩
-    · cases hop
-  | .empty, .empty, c, hop => by
-    simp only [umemOp, Option.some.injEq] at hop; subst hop; exact ⟨rfl, rfl⟩
-  | .leaf s1, .leaf s2, c, hop => by
-    simp only [umemOp] at hop
-    split at hop
-    · rename_i h; cases hop; rw [h.1]; exact ⟨rfl, rfl⟩
-    · cases hop
-  | .branch l1 r1, .branch l2 r2, c, hop => by
-    simp only [umemOp] at hop
-    cases hl : umemOp H l1 l2 with
-    | none => simp [hl] at hop
-    | some l =>
-      cases hr : umemOp H r1 r2 with
-      | none => simp [hl, hr] at hop
-      | some r =>
-        simp only [hl, hr, Option.some.injEq] at hop
-        subst hop
-        obtain ⟨hl1, hl2⟩ := umemOp_root_hom H hl
-        obtain ⟨hr1, hr2⟩ := umemOp_root_hom H hr
-        simp [UmemTree.root, hl1, hl2, hr1, hr2]
-  | .empty, .leaf _, _, hop | .empty, .branch _ _, _, hop
-  | .leaf _, .empty, _, hop | .leaf _, .branch _ _, _, hop
-  | .branch _ _, .empty, _, hop | .branch _ _, .leaf _, _, hop => by
-    simp [umemOp] at hop
-
-/-- **PCM Law 2 (`umemOp_comm`): `umemOp` is strictly commutative.** -/
-theorem umemOp_comm (H : UmemHash) : ∀ (a b : UmemTree), umemOp H a b = umemOp H b a
-  | .blindSibling h1, .blindSibling h2 => by
-    simp only [umemOp]
-    by_cases h : h1 = h2
-    · subst h; simp
-    · have h' : h2 ≠ h1 := fun e => h e.symm
-      simp [h, h']
-  | .blindSibling h, .empty => by simp [umemOp]
-  | .blindSibling h, .leaf s => by simp [umemOp]
-  | .blindSibling h, .branch l r => by simp [umemOp]
-  | .empty, .blindSibling h => by simp [umemOp]
-  | .leaf s, .blindSibling h => by simp [umemOp]
-  | .branch l r, .blindSibling h => by simp [umemOp]
-  | .empty, .empty => rfl
-  | .leaf s1, .leaf s2 => by
-    simp only [umemOp]
-    by_cases h : s1 = s2
-    · subst h; simp
-    · have h' : s2 ≠ s1 := fun e => h e.symm
-      simp [h, h']
-  | .branch l1 r1, .branch l2 r2 => by
-    simp only [umemOp, umemOp_comm H l1 l2, umemOp_comm H r1 r2]
-  | .empty, .leaf _ | .empty, .branch _ _
-  | .leaf _, .empty | .leaf _, .branch _ _
-  | .branch _ _, .empty | .branch _ _, .leaf _ => rfl
-
-/-- Helper: `umemOp H (.blindSibling h) x` simplified for arbitrary `x`. -/
-@[simp] theorem umemOp_blind_left (H : UmemHash) (h : Digest50) (x : UmemTree) :
-    umemOp H (.blindSibling h) x = if x.root H = h then some x else none := by
-  cases x <;> rfl
-
-@[simp] theorem umemOp_blind_right (H : UmemHash) (x : UmemTree) (h : Digest50) :
-    umemOp H x (.blindSibling h) = if x.root H = h then some x else none := by
-  rw [umemOp_comm, umemOp_blind_left]
-
-/-- **PCM Law 3 (`umemOp_assoc`): `umemOp` is strictly associative.** -/
-theorem umemOp_assoc (H : UmemHash) :
-    ∀ (a b c : UmemTree),
-      (umemOp H a b).bind (fun ab => umemOp H ab c) =
-      (umemOp H b c).bind (fun bc => umemOp H a bc)
-  | .blindSibling h, b, c => by
-    simp only [umemOp_blind_left]
-    cases hbc : umemOp H b c with
-    | none =>
-      split <;> simp [hbc]
-    | some bc =>
-      obtain ⟨hb, _⟩ := umemOp_root_hom H hbc
-      simp only [Option.bind_some, hb]
-      split
-      · simp [hbc]
-      · rfl
-  | a, b, .blindSibling h => by
-    simp only [umemOp_blind_right]
-    cases hab : umemOp H a b with
-    | none =>
-      split <;> simp [hab]
-    | some ab =>
-      obtain ⟨_, hb⟩ := umemOp_root_hom H hab
-      simp only [Option.bind_some, hb]
-      split
-      · simp [hab]
-      · rfl
-  | a, .blindSibling h, c => by
-    simp only [umemOp_blind_right, umemOp_blind_left]
-    by_cases ha : a.root H = h <;> by_cases hc : c.root H = h <;> simp [ha, hc]
-    · cases hac : umemOp H a c with
-      | none => rfl
-      | some ac =>
-        obtain ⟨ha', hc'⟩ := umemOp_root_hom H hac
-        exact absurd (ha'.symm.trans ha) (by rw [← hc']; exact hc)
-    · cases hac : umemOp H a c with
-      | none => rfl
-      | some ac =>
-        obtain ⟨ha', hc'⟩ := umemOp_root_hom H hac
-        exact absurd (hc'.symm.trans hc) (by rw [← ha']; exact ha)
-  | .empty, .empty, .empty => rfl
-  | .leaf s1, .leaf s2, .leaf s3 => by
-    simp only [umemOp]
-    by_cases h12 : s1 = s2 ∧ leafIsPersistent s1 = true
-    · rcases h12 with ⟨rfl, hp⟩
-      by_cases h13 : s1 = s3
-      · subst h13; simp [umemOp, hp]
-      · simp [umemOp, hp, h13]
-    · simp only [h12, ↓reduceIte, Option.bind_none]
-      by_cases h23 : s2 = s3 ∧ leafIsPersistent s2 = true
-      · rcases h23 with ⟨rfl, hp2⟩
-        simp only [hp2, and_self, ↓reduceIte, Option.bind_some]
-        have : ¬ (s1 = s2 ∧ leafIsPersistent s1 = true) := h12
-        simp [umemOp, this]
-      · simp [h23]
-  | .branch l1 r1, .branch l2 r2, .branch l3 r3 => by
-    have ihl := umemOp_assoc H l1 l2 l3
-    have ihr := umemOp_assoc H r1 r2 r3
-    have hLeft :
-        (umemOp H (.branch l1 r1) (.branch l2 r2)).bind (fun ab => umemOp H ab (.branch l3 r3)) =
-        match (umemOp H l1 l2).bind (fun l => umemOp H l l3),
-              (umemOp H r1 r2).bind (fun r => umemOp H r r3) with
-        | some l, some r => some (.branch l r)
-        | _, _ => none := by
-      simp only [umemOp]
-      cases umemOp H l1 l2 <;> cases umemOp H r1 r2 <;> simp [umemOp]
-    have hRight :
-        (umemOp H (.branch l2 r2) (.branch l3 r3)).bind (fun bc => umemOp H (.branch l1 r1) bc) =
-        match (umemOp H l2 l3).bind (fun l => umemOp H l1 l),
-              (umemOp H r2 r3).bind (fun r => umemOp H r1 r) with
-        | some l, some r => some (.branch l r)
-        | _, _ => none := by
-      simp only [umemOp]
-      cases umemOp H l2 l3 <;> cases umemOp H r2 r3 <;> simp [umemOp]
-    rw [hLeft, hRight, ihl, ihr]
-  | .empty, .empty, .leaf _ | .empty, .empty, .branch _ _
-  | .empty, .leaf _, .empty | .empty, .leaf _, .leaf _ | .empty, .leaf _, .branch _ _
-  | .empty, .branch _ _, .empty | .empty, .branch _ _, .leaf _ | .empty, .branch _ _, .branch _ _
-  | .leaf _, .empty, .empty | .leaf _, .empty, .leaf _ | .leaf _, .empty, .branch _ _
-  | .leaf _, .leaf _, .empty | .leaf _, .leaf _, .branch _ _
-  | .leaf _, .branch _ _, .empty | .leaf _, .branch _ _, .leaf _ | .leaf _, .branch _ _, .branch _ _
-  | .branch _ _, .empty, .empty | .branch _ _, .empty, .leaf _ | .branch _ _, .empty, .branch _ _
-  | .branch _ _, .leaf _, .empty | .branch _ _, .leaf _, .leaf _ | .branch _ _, .leaf _, .branch _ _
-  | .branch _ _, .branch _ _, .empty | .branch _ _, .branch _ _, .leaf _ => by
-    simp [umemOp]
-    try (split <;> simp [umemOp])
-    try (cases umemOp H _ _ <;> cases umemOp H _ _ <;> simp [umemOp])
-
-/-- **PCM Law 4 (`umemOp_core_self`): Iris core duplication `core a · a = a`.** -/
-theorem umemOp_core_self (H : UmemHash) (a : UmemTree) :
-    umemOp H (umemCore H a) a = some a := by
-  induction a with
-  | empty => rfl
-  | blindSibling h => simp [umemCore]
-  | leaf s =>
-    cases s with
-    | roShoutPage _ _ => simp [umemCore, umemOp, leafIsPersistent]
-    | rwTwistPage _ _ | confluentJoin _ | saltedSparseMap _ =>
-      simp [umemCore, UmemTree.root]
-    | sealedRegion f c =>
-      cases f <;> simp [umemCore, umemOp, leafIsPersistent, UmemTree.root]
-  | branch l r ihl ihr =>
-    simp [umemCore, umemOp, ihl, ihr]
-
-/-- **PCM Law 5 (`umemCore_mono`): `umemCore` is a PCM homomorphism.** -/
-theorem umemCore_mono (H : UmemHash) :
-    ∀ {a b c : UmemTree}, umemOp H a b = some c →
-      umemOp H (umemCore H a) (umemCore H b) = some (umemCore H c)
-  | .blindSibling h, b, c, hop => by
-    simp only [umemOp_blind_left] at hop
-    split at hop
-    · rename_i hr; cases hop
-      simp [umemCore, umemOp_blind_left, root_umemCore, hr]
-    · cases hop
-  | .empty, .blindSibling h, c, hop
-  | .leaf _, .blindSibling h, c, hop
-  | .branch _ _, .blindSibling h, c, hop => by
-    simp only [umemOp_blind_right] at hop
-    split at hop
-    · rename_i hr; cases hop
-      show umemOp H (umemCore H _) (.blindSibling h) = some (umemCore H _)
-      simp [umemOp_blind_right, root_umemCore, hr]
-    · cases hop
-  | .empty, .empty, c, hop => by
-    simp only [umemOp, Option.some.injEq] at hop; subst hop; rfl
-  | .leaf s1, .leaf s2, c, hop => by
-    simp only [umemOp] at hop
-    split at hop
-    · rename_i h; cases hop
-      rcases h with ⟨rfl, hp⟩
-      cases s1 with
-      | roShoutPage _ _ => simp [umemCore, umemOp, leafIsPersistent]
-      | sealedRegion f _ =>
-        cases f <;> simp [leafIsPersistent] at hp
-        simp [umemCore, umemOp, leafIsPersistent]
-      | _ => simp [leafIsPersistent] at hp
-    · cases hop
-  | .branch l1 r1, .branch l2 r2, c, hop => by
-    simp only [umemOp] at hop
-    cases hl : umemOp H l1 l2 with
-    | none => simp [hl] at hop
-    | some l =>
-      cases hr : umemOp H r1 r2 with
-      | none => simp [hl, hr] at hop
-      | some r =>
-        simp only [hl, hr, Option.some.injEq] at hop
-        subst hop
-        simp [umemCore, umemOp, umemCore_mono H hl, umemCore_mono H hr]
-  | .empty, .leaf _, _, hop | .empty, .branch _ _, _, hop
-  | .leaf _, .empty, _, hop | .leaf _, .branch _ _, _, hop
-  | .branch _ _, .empty, _, hop | .branch _ _, .leaf _, _, hop => by
-    simp [umemOp] at hop
-
-/-- **Exclusivity of `rwTwistPage` (`umemOp_rw_exclusive`):**
-Two views that both hold an opened `rwTwistPage` at the same prefix can NEVER compose (`none`). -/
-theorem umemOp_rw_exclusive (H : UmemHash) (lw1 lw2 : Nat) (c1 c2 : Digest50) :
-    umemOp H (.leaf (.rwTwistPage lw1 c1)) (.leaf (.rwTwistPage lw2 c2)) = none := by
-  simp [umemOp, leafIsPersistent]
-
-/-- Re-anchor any compatible frame `f` after view `a` updates an owned leaf at `pActive` to `a'`:
-if `f` carries a `.blindSibling _` on the path to `pActive`, update its root hash to `a'.root H`;
-if `f` is branched along `pActive`, recurse into the active child and leave every sibling child
-bit-for-bit untouched. -/
-def reanchorFrame (H : UmemHash) : BitPrefix → UmemTree → UmemTree → Option UmemTree
-  | _, .blindSibling _, a' => some (.blindSibling (a'.root H))
-  | false :: rest, .branch fl fr, .branch al' _ =>
-    (reanchorFrame H rest fl al').map fun fl' => .branch fl' fr
-  | true :: rest, .branch fl fr, .branch _ ar' =>
-    (reanchorFrame H rest fr ar').map fun fr' => .branch fl fr'
-  | _, _, _ => none
-
-/-- **Frame-Preserving Update for an `rwTwistPage` at `pActive` (`rwTwist_update_frame_preserving`):**
-Suppose view `a` holds an opened `rwTwistPage lw cOld` at `pActive`, and composes with ANY frame `f`
-(`umemOp H a f = some full`). Then:
-1. Updating `a` at `pActive` to `cNew` succeeds (`a.setAt pActive ... = some a'`);
-2. Re-anchoring `f` along `pActive` succeeds (`reanchorFrame H pActive f a' = some f'`);
-3. `full` updates identically (`full.setAt pActive ... = some full'`) and `umemOp H a' f' = some full'`;
-4. Every `BitPrefix.Disjoint` frame subtree `pFrame` is bit-for-bit preserved in `full'`! -/
-theorem rwTwist_update_frame_preserving (H : UmemHash) :
-    ∀ (pActive : BitPrefix) (a f full : UmemTree) (lw : Nat) (cOld cNew : Digest50),
-      a.getAt pActive = some (.leaf (.rwTwistPage lw cOld)) →
-      umemOp H a f = some full →
-      ∃ a' f' full',
-        a.setAt pActive (.leaf (.rwTwistPage lw cNew)) = some a' ∧
-        reanchorFrame H pActive f a' = some f' ∧
-        full.setAt pActive (.leaf (.rwTwistPage lw cNew)) = some full' ∧
-        umemOp H a' f' = some full' ∧
-        ∀ pFrame, BitPrefix.Disjoint pActive pFrame → full'.getAt pFrame = full.getAt pFrame
-  | [], a, f, full, lw, cOld, cNew, hGet, hop => by
-    simp only [UmemTree.getAt_nil, Option.some.injEq] at hGet
-    subst hGet
-    cases f with
-    | blindSibling h =>
-      simp only [umemOp_blind_right] at hop
-      split at hop
-      · cases hop
-        refine ⟨.leaf (.rwTwistPage lw cNew),
-          .blindSibling ((UmemTree.leaf (.rwTwistPage lw cNew)).root H),
-          .leaf (.rwTwistPage lw cNew), rfl, rfl, rfl, ?_, fun pFrame hdis => ?_⟩
-        · simp [umemOp_blind_right]
-        · simp [BitPrefix.Disjoint, BitPrefix.disjointB] at hdis
-      · cases hop
-    | empty | branch _ _ => simp [umemOp] at hop
-    | leaf s => simp [umemOp, leafIsPersistent] at hop
-  | b :: rest, a, f, full, lw, cOld, cNew, hGet, hop => by
-    cases a with
-    | empty | leaf _ | blindSibling _ => simp at hGet
-    | branch al ar =>
-      cases f with
-      | blindSibling h =>
-        simp only [umemOp_blind_right] at hop
-        split at hop
-        · cases hop
-          cases b with
-          | false =>
-            have hGetL : al.getAt rest = some (.leaf (.rwTwistPage lw cOld)) := hGet
-            obtain ⟨al', hal'⟩ :=
-              UmemTree.setAt_isSome_of_getAt al rest (.leaf (.rwTwistPage lw cNew)) (by simp [hGetL])
-            have hSetFull :
-                (UmemTree.branch al ar).setAt (false :: rest) (.leaf (.rwTwistPage lw cNew)) =
-                  some (.branch al' ar) := by simp [hal']
-            refine ⟨.branch al' ar, .blindSibling ((UmemTree.branch al' ar).root H), .branch al' ar,
-              hSetFull, rfl, hSetFull, by simp [umemOp_blind_right], fun pFrame hdis =>
-              UmemTree.getAt_setAt_disjoint hdis hSetFull⟩
-          | true =>
-            have hGetR : ar.getAt rest = some (.leaf (.rwTwistPage lw cOld)) := hGet
-            obtain ⟨ar', har'⟩ :=
-              UmemTree.setAt_isSome_of_getAt ar rest (.leaf (.rwTwistPage lw cNew)) (by simp [hGetR])
-            have hSetFull :
-                (UmemTree.branch al ar).setAt (true :: rest) (.leaf (.rwTwistPage lw cNew)) =
-                  some (.branch al ar') := by simp [har']
-            refine ⟨.branch al ar', .blindSibling ((UmemTree.branch al ar').root H), .branch al ar',
-              hSetFull, rfl, hSetFull, by simp [umemOp_blind_right], fun pFrame hdis =>
-              UmemTree.getAt_setAt_disjoint hdis hSetFull⟩
-        · cases hop
-      | empty | leaf _ => simp [umemOp] at hop
-      | branch fl fr =>
-        simp only [umemOp] at hop
-        cases hl : umemOp H al fl with
-        | none => simp [hl] at hop
-        | some lFull =>
-          cases hr : umemOp H ar fr with
-          | none => simp [hl, hr] at hop
-          | some rFull =>
-            simp only [hl, hr, Option.some.injEq] at hop
-            subst hop
-            cases b with
-            | false =>
-              obtain ⟨al', fl', lFull', hal', hfl', hlFull', hopL, _⟩ :=
-                rwTwist_update_frame_preserving H rest al fl lFull lw cOld cNew hGet hl
-              have hSetA :
-                  (UmemTree.branch al ar).setAt (false :: rest) (.leaf (.rwTwistPage lw cNew)) =
-                    some (.branch al' ar) := by simp [hal']
-              have hSetFull :
-                  (UmemTree.branch lFull rFull).setAt (false :: rest) (.leaf (.rwTwistPage lw cNew)) =
-                    some (.branch lFull' rFull) := by simp [hlFull']
-              refine ⟨.branch al' ar, .branch fl' fr, .branch lFull' rFull,
-                hSetA, by simp [reanchorFrame, hfl'], hSetFull,
-                by simp [umemOp, hopL, hr],
-                fun pFrame hdis => UmemTree.getAt_setAt_disjoint hdis hSetFull⟩
-            | true =>
-              obtain ⟨ar', fr', rFull', har', hfr', hrFull', hopR, _⟩ :=
-                rwTwist_update_frame_preserving H rest ar fr rFull lw cOld cNew hGet hr
-              have hSetA :
-                  (UmemTree.branch al ar).setAt (true :: rest) (.leaf (.rwTwistPage lw cNew)) =
-                    some (.branch al ar') := by simp [har']
-              have hSetFull :
-                  (UmemTree.branch lFull rFull).setAt (true :: rest) (.leaf (.rwTwistPage lw cNew)) =
-                    some (.branch lFull rFull') := by simp [hrFull']
-              refine ⟨.branch al ar', .branch fl fr', .branch lFull rFull',
-                hSetA, by simp [reanchorFrame, hfr'], hSetFull,
-                by simp [umemOp, hl, hopR],
-                fun pFrame hdis => UmemTree.getAt_setAt_disjoint hdis hSetFull⟩
+/-- Frame-preserving update for an owned `rwTwistPage` at `pActive`, delegated directly to
+`UmemPcm.exclusive_leaf_update_reanchored` (zero duplicate PCM proof!). -/
+theorem rwTwist_update_frame_preserving (H : UmemHash)
+    (pActive : BitPrefix) (a f full : UmemTree) (lw : Nat) (cOld cNew : Digest50)
+    (hGet : a.getAt pActive = some (.leaf (.rwTwistPage lw cOld)))
+    (hop : pcmOp H a f = some full) :
+    ∃ a' f' full',
+      a.setAt pActive (.leaf (.rwTwistPage lw cNew)) = some a' ∧
+      reanchorFrame H pActive f a' = some f' ∧
+      full.setAt pActive (.leaf (.rwTwistPage lw cNew)) = some full' ∧
+      pcmOp H a' f' = some full' ∧
+      ∀ pFrame, BitPrefix.Disjoint pActive pFrame → full'.getAt pFrame = full.getAt pFrame := by
+  obtain ⟨a', f', full', h1, _, h3, h4, h5, _, h7⟩ :=
+    exclusive_leaf_update_reanchored H pActive a f full
+      (.rwTwistPage lw cOld) (.rwTwistPage lw cNew) rfl hGet hop
+  exact ⟨a', f', full', h1, h3, h4, h5, fun pFrame hdis => (h7 pFrame hdis).2⟩
 
 /-! ## 4. Authority & Epoch Product PCM (`AuthRes`, `BushelRes`) -/
 
@@ -769,7 +339,7 @@ def eraOp : Option (BitVec 64) → Option (BitVec 64) → Option (Option (BitVec
   | e, none => some e
   | some e1, some e2 => if e1 = e2 then some (some e1) else none
 
-/-- PCM composition on `AuthRes`: requires compatible verified era AND disjoint same-root slices! -/
+/-- PCM composition on `AuthRes`: requires compatible verified era AND disjoint same-root slices. -/
 def op (a b : AuthRes) : Option AuthRes :=
   match eraOp a.era b.era with
   | none => none
@@ -801,30 +371,34 @@ theorem core_idem (a : AuthRes) : core (core a) = core a := rfl
 
 end AuthRes
 
-/-- Product Iris PCM backing BushelCore: spatial `UmemTree` paired with authority/epoch `AuthRes`. -/
+/-- Product Iris PCM backing BushelCore: canonical `UmemPcm` spatial `UmemTree` paired with
+authority/epoch `AuthRes`. -/
 abbrev BushelRes := UmemTree × AuthRes
 
 namespace BushelRes
 
 def op (H : UmemHash) (a b : BushelRes) : Option BushelRes :=
-  match umemOp H a.1 b.1, AuthRes.op a.2 b.2 with
+  match pcmOp H a.1 b.1, AuthRes.op a.2 b.2 with
   | some t, some auth => some (t, auth)
   | _, _ => none
 
-/-- **`!` Persistent Sensory Core on `BushelRes`:** strips all mutable `Umem` ownership to
-`blindSibling` AND strips all linear `AuthGrant` slices, keeping `roShoutPage` and era agreement! -/
+/-- **`!` Persistent Sensory Core on `BushelRes`:** delegates directly to `UmemPcm.pcmCore` to
+strip all exclusive `Umem` ownership to `blindSibling` AND strips all linear `AuthGrant` slices,
+keeping `roShoutPage` and era agreement. -/
 def core (H : UmemHash) (r : BushelRes) : BushelRes :=
-  (umemCore H r.1, AuthRes.core r.2)
+  (pcmCore H r.1, AuthRes.core r.2)
 
 theorem op_core_self (H : UmemHash) (r : BushelRes) :
     op H (core H r) r = some r := by
   cases r with
-  | mk t a => simp [op, core, umemOp_core_self, AuthRes.op_core_self]
+  | mk t a =>
+    simp only [op, core]
+    rw [pcmOp_comm H (pcmCore H t) t, pcmOp_core_self H t, AuthRes.op_core_self a]
 
 theorem core_idem (H : UmemHash) (r : BushelRes) :
     core H (core H r) = core H r := by
   cases r with
-  | mk t a => simp [core, umemCore_idem, AuthRes.core_idem]
+  | mk t a => simp [core, pcmCore_idempotent, AuthRes.core_idem]
 
 end BushelRes
 
@@ -849,8 +423,7 @@ def ownsRwPage (H : UmemHash) (pActive : BitPrefix) (lw : Nat) (c : Digest50) : 
 def holdsRoShout (H : UmemHash) (pRom : BitPrefix) (lw : Nat) (c : Digest50) : BushelProp H :=
   fun r => r.1.getAt pRom = some (.leaf (.roShoutPage lw c))
 
-/-- Confluent semilattice assertion `¡_⊔ P`: carries zero mutable exclusive ownership and zero
-linear grants (`0` spine touches). -/
+/-- Confluent semilattice assertion `¡_⊔ P`: carries zero linear grants (`0` spine touches). -/
 def confluent (H : UmemHash) (pConf : BitPrefix) (carrierDigest : Digest50) : BushelProp H :=
   fun r => r.1.getAt pConf = some (.leaf (.confluentJoin carrierDigest)) ∧ r.2.grants = []
 
@@ -885,12 +458,12 @@ def saysPending (H : UmemHash) (p : PrincipalId) (slice : GrantSlice) (era : Bit
 /-- **KeyKOS Semantic Sensory Law (`keykos_semantic_sensory_law`):**
 1. `!P` is freely duplicable (`!P ⊢ !P * !P`);
 2. `!P` is idempotent (`!(!P) ↔ !P`);
-3. `BushelRes.core H r` contains ZERO mutable `Umem` ownership (`rwTwistPage`/`saltedSparseMap`)
+3. `BushelRes.core H r` contains ZERO exclusive `Umem` ownership (`hasExclusiveCap = false`)
    and ZERO linear `AuthGrant` slices, while preserving the exact `Digest50` root. -/
 theorem keykos_semantic_sensory_law (H : UmemHash) (P : BushelProp H) (r : BushelRes) :
     (bang H P r → sep H (bang H P) (bang H P) r) ∧
     (bang H (bang H P) r ↔ bang H P r) ∧
-    (treeHasMutable (BushelRes.core H r).1 = false ∧
+    (hasExclusiveCap (BushelRes.core H r).1 = false ∧
       (BushelRes.core H r).2.grants = [] ∧
       (BushelRes.core H r).1.root H = r.1.root H) := by
   refine ⟨fun hp => ⟨BushelRes.core H r, r, BushelRes.op_core_self H r, ?_, hp⟩, ?_, ?_⟩
@@ -898,13 +471,12 @@ theorem keykos_semantic_sensory_law (H : UmemHash) (P : BushelProp H) (r : Bushe
     rw [BushelRes.core_idem]
     exact hp
   · simp [bang, BushelRes.core_idem]
-  · exact ⟨umemCore_strips_mutable H r.1, rfl, root_umemCore H r.1⟩
+  · exact ⟨(persistent_has_no_exclusive_cap H (pcmCore H r.1) (pcmCore_idempotent H r.1)).1,
+      rfl, pcmCore_root_eq H r.1⟩
 
 /-- **Exposed Side-Condition Theorem (`says_sep_requires_compatible_era_and_disjoint_slices`):**
 Separating conjunction `(p says_{s1}@e1 A) * (p says_{s2}@e2 B)` on the semantic PCM holds ONLY
-when:
-1. **`e1 = e2`** (both epistemic statements agree on the verified anchor era!), AND
-2. **`GrantSlice.SliceDisjoint s1 s2`** (same-root spending slices are strictly disjoint!). -/
+when `e1 = e2` AND `GrantSlice.SliceDisjoint s1 s2`. -/
 theorem says_sep_requires_compatible_era_and_disjoint_slices
     (H : UmemHash) (p : PrincipalId) (s1 s2 : GrantSlice) (e1 e2 : BitVec 64)
     (A B : BushelProp H) (r : BushelRes)
@@ -913,7 +485,7 @@ theorem says_sep_requires_compatible_era_and_disjoint_slices
     (p, s1) ∈ r.2.grants ∧ (p, s2) ∈ r.2.grants := by
   obtain ⟨r1, r2, hop, h1, h2⟩ := h
   simp only [BushelRes.op] at hop
-  cases hu : umemOp H r1.1 r2.1 with
+  cases hu : pcmOp H r1.1 r2.1 with
   | none => simp [hu] at hop
   | some t =>
     cases ha : AuthRes.op r1.2 r2.2 with
@@ -955,7 +527,7 @@ theorem saysPending_discharge_sound (H : UmemHash) (p holder : PrincipalId) (t :
   refine ⟨?_, hPend.2.2.1, hTok⟩
   simp [GrantSlice.dischargeCaveat, hOnly]
 
-/-! ## 6. Coalgebraic Methods `(S' ⊗ DeltaVec) ⊕ Refusal`, Session `Cut`, and `#tooth` Counterexamples -/
+/-! ## 6. Coalgebraic Methods `(S' ⊗ DeltaVec) ⊕ Refusal` and `#tooth` Counterexamples -/
 
 /-- Coalgebraic bushel method outcome over `BushelRes`: either `.accepted (r', deltas)` or
 `.refused reason` returning the exact input resource `r` unmutated. -/
@@ -974,7 +546,7 @@ theorem coalgebraic_refusal_preserves_resource (m : CoalgebraicMethod) (r : Bush
 
 /-- **Negative Tooth 1 (`tooth_bang_cannot_own_rwTwist_or_grant`):**
 No `!P` sensory proposition can ever assert ownership of an `rwTwistPage` leaf at `[]` OR
-membership of any linear `AuthGrant` in `r.2.grants`! -/
+membership of any linear `AuthGrant` in `r.2.grants`. -/
 #tooth tooth_bang_cannot_own_rwTwist_or_grant :
     ∀ (H : UmemHash) (lw : Nat) (c : Digest50) (p : PrincipalId) (sl : GrantSlice) (r : BushelRes),
       ¬ bang H (ownsRwPage H [] lw c) r ∧
@@ -982,10 +554,10 @@ membership of any linear `AuthGrant` in `r.2.grants`! -/
   intro H lw c p sl r
   constructor
   · intro h
-    have hmut := umemCore_strips_mutable H r.1
+    have hmut := (persistent_has_no_exclusive_cap H (pcmCore H r.1) (pcmCore_idempotent H r.1)).1
     simp only [bang, ownsRwPage, BushelRes.core, UmemTree.getAt_nil, Option.some.injEq] at h
     rw [h] at hmut
-    simp [treeHasMutable, leafIsPersistent] at hmut
+    simp [hasExclusiveCap, isDuplicableLeaf] at hmut
   · intro h
     simp [bang, BushelRes.core, AuthRes.core] at h
 
@@ -1000,7 +572,7 @@ Two `Says` assertions at distinct verified eras (`10 ≠ 11`) can NEVER compose 
 
 /-- **Negative Tooth 3 (`tooth_says_sep_overlapping_slice_uninhabited`):**
 Two `Says` assertions by the same principal `p` over overlapping budget slices `[0, 100)` and
-`[50, 150)` can NEVER compose under `*` (preventing double-spending an attenuated cap!). -/
+`[50, 150)` can NEVER compose under `*` (preventing double-spending an attenuated cap). -/
 #tooth tooth_says_sep_overlapping_slice_uninhabited :
     ∀ (H : UmemHash) (p : PrincipalId) (e : BitVec 64) (A B : BushelProp H) (r : BushelRes),
       let s1 : GrantSlice := ⟨.any, 1#64, 0#64, 100#64, 99#64, []⟩
@@ -1020,42 +592,32 @@ A `DischargeToken` from verifier `v' ≠ cav.verifier` never satisfies `cav`. -/
   intro cav tok holder t evalEra hne
   simp [GrantSlice.dischargeSatisfies, DischargeToken.discharges, hne]
 
-/-! ## 7. Lowering Target Interface (`CoreToOpenPiopSpec`) -/
+/-! ## 7. Real `SemVm` (`SVB6`) Lowering Witness (`CoreToSemVmWitness`) -/
 
-/-- Exact lowering contract from semantic BushelCore specifications into `OpenPiop`,
-`BlindedPortZk`, `UmemTwistZk`, `CoReceipt`, `Modality.IConfluent`, and `Authmesh`. -/
-structure CoreToOpenPiopSpec (H : UmemHash) where
-  /-- Compiled open PIOP morphism realizing a Hoare triple `{Pre} step {Post}` over `BushelRes`. -/
-  compileTriple : (Pre Post : BushelProp H) →
-    OpenPiop (BushelRes × List (BitVec 64)) (BushelRes × DeltaVec)
-  /-- Spatial `sep` (`P * Q`) lowers to `OpenPiop.parallel` backed by `umemOp` + `blindFrame_root_invariant`. -/
-  sepIsParallel : Prop
-  /-- `rwTwistPage` lowers to `UmemTwistZk` (`0` hashes/op inside turn), `roShoutPage` to `Shout`
-  ROM, `confluentJoin` to `Modality.IConfluent`, `saltedSparseMap` to `SaltedLeafSlab`. -/
-  leafLoweringExact : Prop
-  /-- Open session `Cut` (`yield port`) lowers to a hiding `CoReceipt` / `BlindedPortZk` half-turn
-  discharged by `coReceipt_blind_assembly_sound_or_collision`. -/
-  yieldCutLowersToCoReceipt : Prop
-  /-- Semantic `says` lowers to `Authmesh` / `CapFold` authority proof + caveat discharge verification
-  enforcing `RegionScope.region` and `GrantSlice.SliceDisjoint`. -/
-  saysLowersToAuthmesh : Prop
-
-def CoreLoweringSoundness_Spec {H : UmemHash} (L : CoreToOpenPiopSpec H) : Prop :=
-  L.sepIsParallel ∧ L.leafLoweringExact ∧ L.yieldCutLowersToCoReceipt ∧ L.saysLowersToAuthmesh
-
-/-- **Lowering Proof Obligation (`CoreSensoryNoninterference_Spec`):**
-Any compiled triple whose precondition is purely persistent (`!Pre`) leaves the committed
-`UmemTree` root unchanged (`rPost.1.root H = rPre.1.root H`) and emits zero deltas (`deltas = []`). -/
-def CoreSensoryNoninterference_Spec {H : UmemHash} (L : CoreToOpenPiopSpec H) : Prop :=
-  ∀ (Pre Post : BushelProp H) (rPre rPost : BushelRes) (args : List (BitVec 64))
-    (deltas : DeltaVec) (bus : Boundary),
-    (L.compileTriple (bang H Pre) Post).accepts (rPre, args) (rPost, deltas) bus →
-    rPost.1.root H = rPre.1.root H ∧ deltas = []
-
-/-- **Lowering Proof Obligation (`CoreFrameBlindInvariance_Spec`):**
-Already discharged unconditionally by `PrefixUmem.blindFrame_root_invariant`! -/
-def CoreFrameBlindInvariance_Spec (H : UmemHash) : Prop :=
-  ∀ (t t' tActive' : UmemTree) (pActive pFrame : BitPrefix),
+/-- **Real `SemVm` (`SVB6`) lowering witness replacing the old 4 bare-`Prop` stub:**
+Pairs a compiled `SemDsl` `SVB6` `SemBook` + entry `SemSrc` region with:
+1. A genuine kernel-checked functional specification `StepSpec` on `(arg0, arg1, ret, log)`
+   proved for every non-trapping `evalSrc` execution (`evalSound`),
+2. Derived compiled `WordCircuit` soundness (`circuit_sound` via `SemVmRefine.compile_refines`),
+3. Re-anchored spatial framing (`frame_preserving` via `UmemPcm.exclusive_leaf_update_reanchored`),
+4. Sensory non-interference (`sensory_zero_delta`: when `isSensory = true`, the lowered region
+   emits no state-mutating write queries and preserves the input state word verbatim). -/
+structure CoreToSemVmWitness (H : UmemHash) where
+  book : SemBook
+  entrySrc : SemSrc
+  entryMem : entrySrc ∈ book.srcs
+  costPos : 1 ≤ entrySrc.cost
+  costLt64 : entrySrc.cost < 2 ^ 64
+  noCarry : entrySrc.ncarry = 0
+  StepSpec : BitVec 64 → BitVec 64 → BitVec 64 → List (Query × Reply) → Prop
+  isSensoryOp : BitVec 64 → Bool
+  evalSound : ∀ (a0 a1 fuelIn : BitVec 64) (rs : List Reply),
+    (evalSrc entrySrc a0 a1 fuelIn [] rs).status = 0#64 →
+    StepSpec a0 a1 (evalSrc entrySrc a0 a1 fuelIn [] rs).ret
+      (evalSrc entrySrc a0 a1 fuelIn [] rs).log
+  sensoryZeroMutation : ∀ (a0 a1 ret : BitVec 64) (log : List (Query × Reply)),
+    StepSpec a0 a1 ret log → isSensoryOp a1 = true → ret = a0 ∧ log = []
+  frameBlind : ∀ (t t' tActive' : UmemTree) (pActive pFrame : BitPrefix),
     Frameable t pActive pFrame →
     t.setAt pActive tActive' = some t' →
     ∃ tBlind tBlind',
@@ -1064,11 +626,199 @@ def CoreFrameBlindInvariance_Spec (H : UmemHash) : Prop :=
       tBlind.setAt pActive tActive' = some tBlind' ∧
       tBlind'.root H = t'.root H
 
-theorem coreFrameBlindInvariance_discharged (H : UmemHash) :
-    CoreFrameBlindInvariance_Spec H := by
-  intro t t' tActive' pActive pFrame hFrame hStep
-  obtain ⟨tb, tb', h1, h2, _, h4, _, h6⟩ :=
-    blindFrame_root_invariant H t t' tActive' pActive pFrame hFrame hStep
-  exact ⟨tb, tb', h1, h2, h4, h6⟩
+/-- **Compiled `WordCircuit` soundness derived generically for EVERY `CoreToSemVmWitness`:**
+Any satisfying assignment `w` of `(SemReg.compile W.entrySrc).circuit` on an enabled lane
+(`w wEn = allOnes`) with `FieldSat w` and `statusWord = 0#64` satisfies `W.StepSpec`! -/
+theorem CoreToSemVmWitness.circuit_sound {H : UmemHash} (W : CoreToSemVmWitness H)
+    (w : Nat → BitVec 64)
+    (hsat : (SemReg.compile W.entrySrc).circuit.Sat w)
+    (hfield : (SemReg.compile W.entrySrc).FieldSat w)
+    (hen : w wEn = BitVec.allOnes 64)
+    (hok : w (SemReg.compile W.entrySrc).statusWord = 0#64) :
+    W.StepSpec (w wArg0) (w wArg1) (w (SemReg.compile W.entrySrc).ret0Word)
+      ((SemReg.compile W.entrySrc).effects.filterMap (portQR w)) := by
+  have href := compile_refines W.entrySrc W.costPos W.costLt64 w hsat hfield hen
+  have hcarry : carryOf W.entrySrc w = [] := by simp [carryOf, W.noCarry]
+  rw [hcarry] at href
+  let rs := ((SemReg.compile W.entrySrc).effects.filterMap (portQR w)).map Prod.snd
+  have hst : (evalSrc W.entrySrc (w wArg0) (w wArg1) (w wFuelIn) [] rs).status = 0#64 :=
+    (congrArg Outcome.status href).trans hok
+  have hret : (evalSrc W.entrySrc (w wArg0) (w wArg1) (w wFuelIn) [] rs).ret =
+      w (SemReg.compile W.entrySrc).ret0Word :=
+    congrArg Outcome.ret href
+  have hlog : (evalSrc W.entrySrc (w wArg0) (w wArg1) (w wFuelIn) [] rs).log =
+      (SemReg.compile W.entrySrc).effects.filterMap (portQR w) :=
+    congrArg Outcome.log href
+  have hs := W.evalSound (w wArg0) (w wArg1) (w wFuelIn) rs hst
+  rwa [hret, hlog] at hs
+
+/-- Sensory operations compiled inside any `CoreToSemVmWitness` circuit preserve `wArg0` verbatim
+and emit an empty effect log (`0` mutations, `0` deltas). -/
+theorem CoreToSemVmWitness.circuit_sensory_noninterference {H : UmemHash}
+    (W : CoreToSemVmWitness H) (w : Nat → BitVec 64)
+    (hsat : (SemReg.compile W.entrySrc).circuit.Sat w)
+    (hfield : (SemReg.compile W.entrySrc).FieldSat w)
+    (hen : w wEn = BitVec.allOnes 64)
+    (hok : w (SemReg.compile W.entrySrc).statusWord = 0#64)
+    (hsens : W.isSensoryOp (w wArg1) = true) :
+    w (SemReg.compile W.entrySrc).ret0Word = w wArg0 ∧
+    (SemReg.compile W.entrySrc).effects.filterMap (portQR w) = [] :=
+  W.sensoryZeroMutation _ _ _ _ (W.circuit_sound w hsat hfield hen hok) hsens
+
+/-! ### Concrete Inhabited `SVB6` `SemVm` Lowering Witness (`concreteCoreSemVmWitness`) -/
+
+/-- Packed command word for the canonical BushelCore `SemDsl` lowering witness:
+- `mode` (`8` bits): `0` = sensory read (`!`, preserves state), `1` = linear slice debit (`rwTwist`)
+- `cap` (`24` bits): authorized budget slice cap
+- `delta` (`24` bits): requested debit amount
+- `reserved` (`8` bits): must be `0` (enforced by `CoreCmd.unpackW`) -/
+sem_packed CoreCmd where
+  mode     : 8
+  cap      : 24
+  delta    : 24
+  reserved : 8
+
+/-- Pure functional specification of the lowered BushelCore `SemDsl` transition. -/
+def CoreStepSpec (stateWord packedCmd ret : BitVec 64) (log : List (Query × Reply)) : Prop :=
+  CoreCmd.padOk packedCmd ∧ log = [] ∧
+  let cmd := CoreCmd.unpack packedCmd
+  (cmd.mode = 0#64 ∧ cmd.delta = 0#64 ∧ ret = stateWord) ∨
+  (cmd.mode = 1#64 ∧ cmd.delta.toNat ≤ cmd.cap.toNat ∧
+    cmd.delta.toNat ≤ stateWord.toNat ∧ ret = stateWord - cmd.delta)
+
+/-- Guarded `SemDsl` region realizing the sensory (`mode = 0`) and linear budget-slice debit
+(`mode = 1`) transition. -/
+def coreStepProg : SemM (W .u64) := do
+  let st  ← arg0W .u64
+  let raw ← arg1W .u64
+  let z   ← constW 0#64
+  let cmd ← CoreCmd.unpackW raw
+  sem_match_tag cmd.mode with
+  | 0#64 => do
+      requireEqW cmd.delta z
+      return st
+  | 1#64 => do
+      requireLeW cmd.delta cmd.cap
+      requireLeW cmd.delta st
+      subW st cmd.delta
+
+/-- Compiled `SemSrc` entry region (`regionId = 0`, `cost = 2`). -/
+def coreStepSrc : SemSrc :=
+  SemM.region 0 "bushel_core_step" 2 coreStepProg
+
+/-- Complete `SVB6` `SemBook` hosting `coreStepSrc`. -/
+def coreStepBook : SemBook where
+  name := "bushel_core_step"
+  hashKind := .turboShake12
+  rootMode := .arenaHashPtr
+  srcs := [coreStepSrc]
+
+/-- Canonical 48-byte `SemVmBookDigest` of `coreStepBook`. -/
+def coreStepBookDigest48 : List UInt8 :=
+  bookDigest coreStepBook
+
+theorem coreStep_eval_sound (st packedCmd fuelIn : BitVec 64) (rs : List Reply)
+    (hok : (evalSrc coreStepSrc st packedCmd fuelIn [] rs).status = 0#64) :
+    CoreStepSpec st packedCmd
+      (evalSrc coreStepSrc st packedCmd fuelIn [] rs).ret
+      (evalSrc coreStepSrc st packedCmd fuelIn [] rs).log := by
+  refine (SemM.evalSrc_wp 0 "bushel_core_step" 2 coreStepProg st packedCmd fuelIn rs
+    (fun ret log => CoreStepSpec st packedCmd ret log) (fun V _ h0 h1 hlog => ?_) hok).2
+  dsimp only [coreStepProg, CoreCmd.unpackW]
+  sem_vcgen
+  refine ⟨by simp_all [CoreCmd.padOk], by simp_all, ?_⟩
+  rcases ‹_ ∨ _› with hM0 | hM1
+  · exact Or.inl (by simp_all [CoreCmd.unpack])
+  · have : extractField64 0 8 packedCmd ≠ 0#64 := by rw [hM1]; decide
+    exact Or.inr (by simp_all [CoreCmd.unpack])
+
+/-- **Concrete Inhabited `CoreToSemVmWitness`:**
+Proves that `CoreToSemVmWitness H` is constructively inhabited for every `UmemHash` by a real
+Lean-emitted `SVB6` `SemBook` (`coreStepBook`) with zero bare `Prop` stubs! -/
+def concreteCoreSemVmWitness (H : UmemHash) : CoreToSemVmWitness H where
+  book := coreStepBook
+  entrySrc := coreStepSrc
+  entryMem := List.mem_cons_self
+  costPos := by
+    obtain ⟨hsrc, _, _, _⟩ := semRegion_no_slots 0 "bushel_core_step" 2 coreStepProg
+    change 1 ≤ (SemM.region 0 "bushel_core_step" 2 coreStepProg).cost
+    rw [hsrc]; decide
+  costLt64 := by
+    obtain ⟨hsrc, _, _, _⟩ := semRegion_no_slots 0 "bushel_core_step" 2 coreStepProg
+    change (SemM.region 0 "bushel_core_step" 2 coreStepProg).cost < 2 ^ 64
+    rw [hsrc]; decide
+  noCarry := by
+    obtain ⟨hsrc, _, _, _⟩ := semRegion_no_slots 0 "bushel_core_step" 2 coreStepProg
+    change (SemM.region 0 "bushel_core_step" 2 coreStepProg).ncarry = 0
+    rw [hsrc]
+  StepSpec := CoreStepSpec
+  isSensoryOp := fun raw => decide ((CoreCmd.unpack raw).mode = 0#64)
+  evalSound := coreStep_eval_sound
+  sensoryZeroMutation := fun a0 a1 ret log hspec hsens => by
+    have hm0 : (CoreCmd.unpack a1).mode = 0#64 := of_decide_eq_true hsens
+    rcases hspec.2.2 with ⟨_, _, hret⟩ | ⟨hm1, _⟩
+    · exact ⟨hret, hspec.2.1⟩
+    · rw [hm0] at hm1; exact absurd hm1 (by decide)
+  frameBlind := fun t t' tActive' pActive pFrame hFrame hStep => by
+    obtain ⟨tb, tb', h1, h2, _, h4, _, h6⟩ :=
+      blindFrame_root_invariant H t t' tActive' pActive pFrame hFrame hStep
+    exact ⟨tb, tb', h1, h2, h4, h6⟩
+
+/-- **Negative Tooth 5 (`tooth_coreSemVm_sensory_nonzero_delta_traps`):**
+Attempting to pass a non-zero debit (`delta = 5`) on a sensory (`mode = 0`) call traps the
+compiled `SVB6` `coreStepSrc` region (`status ≠ 0#64`). -/
+#tooth tooth_coreSemVm_sensory_nonzero_delta_traps :
+    ∀ (st fuelIn : BitVec 64) (rs : List Reply),
+      let badSensory := CoreCmd.pack { mode := 0#64, cap := 100#64, delta := 5#64 }
+      (evalSrc coreStepSrc st badSensory fuelIn [] rs).status ≠ 0#64 := by
+  intro st fuelIn rs badSensory hok
+  have hspec := coreStep_eval_sound st badSensory fuelIn rs hok
+  have hu : CoreCmd.unpack badSensory = { mode := 0#64, cap := 100#64, delta := 5#64 } := by decide
+  rcases hspec.2.2 with ⟨_, hdz, _⟩ | ⟨hm1, _⟩
+  · rw [hu] at hdz; exact absurd hdz (by decide)
+  · rw [hu] at hm1; exact absurd hm1 (by decide)
+
+/-- **Negative Tooth 6 (`tooth_coreSemVm_overcap_debit_traps`):**
+Attempting to debit `delta = 51` beyond slice cap `cap = 50` traps `coreStepSrc`. -/
+#tooth tooth_coreSemVm_overcap_debit_traps :
+    ∀ (fuelIn : BitVec 64) (rs : List Reply),
+      let overCap := CoreCmd.pack { mode := 1#64, cap := 50#64, delta := 51#64 }
+      (evalSrc coreStepSrc 500#64 overCap fuelIn [] rs).status ≠ 0#64 := by
+  intro fuelIn rs overCap hok
+  have hspec := coreStep_eval_sound 500#64 overCap fuelIn rs hok
+  have hu : CoreCmd.unpack overCap = { mode := 1#64, cap := 50#64, delta := 51#64 } := by decide
+  rcases hspec.2.2 with ⟨hm0, _⟩ | ⟨_, hle, _⟩
+  · rw [hu] at hm0; exact absurd hm0 (by decide)
+  · rw [hu] at hle; exact absurd hle (by decide)
 
 end PanZk.Bushel.CoreCalculus
+
+#assert_std_axioms
+  PanZk.Bushel.CoreCalculus.UsageGrade.add_assoc
+  PanZk.Bushel.CoreCalculus.UsageGrade.add_comm
+  PanZk.Bushel.CoreCalculus.UsageGrade.mul_assoc
+  PanZk.Bushel.CoreCalculus.UsageGrade.mul_comm
+  PanZk.Bushel.CoreCalculus.UsageGrade.left_subdistrib
+  PanZk.Bushel.CoreCalculus.UsageGrade.right_subdistrib
+  PanZk.Bushel.CoreCalculus.UsageGrade.tooth_join_strict_distrib_fails
+  PanZk.Bushel.CoreCalculus.RegionScope.narrows_refl
+  PanZk.Bushel.CoreCalculus.RegionScope.narrows_trans
+  PanZk.Bushel.CoreCalculus.RegionScope.coversRegion_of_narrows
+  PanZk.Bushel.CoreCalculus.RegionScope.tooth_disjoint_region_scope_refused
+  PanZk.Bushel.CoreCalculus.tooth_opaqueFrame_not_duplicable
+  PanZk.Bushel.CoreCalculus.rwTwist_update_frame_preserving
+  PanZk.Bushel.CoreCalculus.BushelRes.op_core_self
+  PanZk.Bushel.CoreCalculus.BushelRes.core_idem
+  PanZk.Bushel.CoreCalculus.keykos_semantic_sensory_law
+  PanZk.Bushel.CoreCalculus.says_sep_requires_compatible_era_and_disjoint_slices
+  PanZk.Bushel.CoreCalculus.saysPending_discharge_sound
+  PanZk.Bushel.CoreCalculus.coalgebraic_refusal_preserves_resource
+  PanZk.Bushel.CoreCalculus.tooth_bang_cannot_own_rwTwist_or_grant
+  PanZk.Bushel.CoreCalculus.tooth_says_sep_incompatible_era_uninhabited
+  PanZk.Bushel.CoreCalculus.tooth_says_sep_overlapping_slice_uninhabited
+  PanZk.Bushel.CoreCalculus.tooth_says_wrong_verifier_cannot_discharge
+  PanZk.Bushel.CoreCalculus.CoreToSemVmWitness.circuit_sound
+  PanZk.Bushel.CoreCalculus.CoreToSemVmWitness.circuit_sensory_noninterference
+  PanZk.Bushel.CoreCalculus.coreStep_eval_sound
+  PanZk.Bushel.CoreCalculus.tooth_coreSemVm_sensory_nonzero_delta_traps
+  PanZk.Bushel.CoreCalculus.tooth_coreSemVm_overcap_debit_traps

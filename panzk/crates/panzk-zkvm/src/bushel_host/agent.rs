@@ -1,40 +1,69 @@
-//! Agents on the host: one umem boundary per agent instance, at most one pending tool call per
-//! agent, and the journal entry of every resumed turn ([`crate::agent_continuation`]).
-//!
-//! An agent instance is `Ready` at a boundary or `Suspended` on one [`AgentPendingForm`].
-//! [`BushelHost::suspend_agent_turn`] takes a form its owner tagged that stops at the agent's
-//! current boundary; [`BushelHost::resume_agent_turn`] takes the fill of that form, checks it
-//! ([`verify_resume`]) against this host's kernels, capability table and anchor era, and moves
-//! the agent to the boundary the form and the proved result determine. A resume is journaled as
-//! an accepted receipt that consumes the old boundary root and produces the new one.
-//! [`BushelHost::accept_tool_call_tree`] takes a whole [`ToolCallTree`] the same way, all hops
-//! or none, as one receipt from the first boundary to the last.
-//! [`BushelHost::step_agent_twist`] moves one `RwTwistPage` of a ready agent's umem along a
-//! verified hiding `UmemTwistZk` chain under a page key the host admitted
-//! ([`BushelHost::register_twist_page_vk`]), on its owner's tag; it is journaled the same way.
-//! It is the only way an agent's RAM changes between turns: the boundary root a later form
-//! pins is the `final_root` of a proved Twist turn, never an unproved write.
+//! Non-blocking reactive agents on the host: one umem boundary per agent instance, a concurrent
+//! `PendingHoleMap` (`HoleId -> AgentPendingForm`) indexed by Clock-Wheel `expiry_era` buckets
+//! (`EXPIRY_BUCKET_STRIDE = 64`), an seL4-asymmetric `NotifyCap` `@confluent` mailbox (`0` anchor
+//! touches), and the journal entry of every resumed turn ([`crate::agent_continuation`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_hypergraph::kernel_receipt::{ChainKernel, KernelDigest, RegionKernel};
 
 use super::{
-    AcceptedReceipt, AssetDelta, BushelHost, BushelId, CallAuthenticator, Digest50, FloorChecker, HostError, InstanceId,
-    LogEntry, PrincipalId, Submitted, Target, cap_turn_message, digest50, net_deltas, words_bytes,
+    AcceptedReceipt, AssetDelta, BushelHost, BushelId, CallAuthenticator, Digest50, FloorChecker,
+    HostError, InstanceId, LogEntry, NotifyCap, PrincipalId, Submitted, Target, cap_turn_message,
+    digest50, net_deltas, words_bytes,
 };
 use crate::agent_continuation::{
-    AgentPendingForm, ContinuationError, ResumeOutcome, ToolCallSpec, ToolCallTree, ToolFill, ToolKernels, TwistPageTurn,
-    TwistPageVk, UmemBoundary, resume_message, tool_call_tree_root, verify_resume,
+    AgentPendingForm, ContinuationError, ResumeOutcome, ToolCallSpec, ToolCallTree, ToolFill,
+    ToolKernels, TwistPageTurn, TwistPageVk, UmemBoundary, resume_message, tool_call_tree_root,
+    verify_resume,
 };
+
+/// Clock-wheel bucket stride (`PanZk.Bushel.IdealVat.defaultExpiryBucketStride = 64`).
+pub const EXPIRY_BUCKET_STRIDE: u64 = 64;
+
+#[inline]
+fn expiry_bucket(expiry_era: u64) -> u64 {
+    expiry_era / EXPIRY_BUCKET_STRIDE
+}
 
 #[derive(Clone, Debug)]
 struct AgentSlot {
     owner: PrincipalId,
     boundary: UmemBoundary,
-    pending: Option<AgentPendingForm>,
+    /// Non-blocking map of concurrent pending holes (`hole_digest -> AgentPendingForm`).
+    pending_holes: BTreeMap<Digest50, AgentPendingForm>,
+    /// Clock-wheel bucket index (`expiry_era / 64 -> set of hole digests`).
+    expiry_buckets: BTreeMap<u64, BTreeSet<Digest50>>,
+    /// `@confluent` OR-semilattice mailbox bitmask receiving `NotifyCap` wake signals (`0` anchor touches).
+    mailbox_bits: u64,
     /// Digests of the forms this agent resumed: the calls a later form may name as its parent.
     resumed: BTreeSet<Digest50>,
+}
+
+impl AgentSlot {
+    fn insert_hole(&mut self, digest: Digest50, form: AgentPendingForm) {
+        if let Some(exp) = form.expiry_era {
+            self.expiry_buckets
+                .entry(expiry_bucket(exp))
+                .or_default()
+                .insert(digest);
+        }
+        self.pending_holes.insert(digest, form);
+    }
+
+    fn remove_hole(&mut self, digest: &Digest50) -> Option<AgentPendingForm> {
+        let form = self.pending_holes.remove(digest)?;
+        if let Some(exp) = form.expiry_era {
+            let b = expiry_bucket(exp);
+            if let Some(set) = self.expiry_buckets.get_mut(&b) {
+                set.remove(digest);
+                if set.is_empty() {
+                    self.expiry_buckets.remove(&b);
+                }
+            }
+        }
+        Some(form)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -49,17 +78,37 @@ impl AgentTable {
     pub(super) fn snapshot_is_empty(&self) -> bool {
         self.slots.is_empty() && self.kernels.is_empty() && self.twist_vks.is_empty()
     }
+
+    pub(super) fn contains(&self, target: Target) -> bool {
+        self.slots.contains_key(&target)
+    }
 }
 
 /// The message an owner tags to move a page of its agent: the agent, the boundary root the
 /// move starts from, and the turn ([`TwistPageTurn::digest`]: page, key and both page roots).
-pub fn agent_twist_message(owner: PrincipalId, target: Target, pre_root: &Digest50, turn: &TwistPageTurn) -> Digest50 {
-    digest50(b"bushel.agent.twist.v1", &[&words_bytes(&[owner, target.0, target.1]), pre_root, &turn.digest()])
+pub fn agent_twist_message(
+    owner: PrincipalId,
+    target: Target,
+    pre_root: &Digest50,
+    turn: &TwistPageTurn,
+) -> Digest50 {
+    digest50(
+        b"bushel.agent.twist.v1",
+        &[&words_bytes(&[owner, target.0, target.1]), pre_root, &turn.digest()],
+    )
 }
 
 /// The message an owner tags to open its agent instance at `genesis`.
-pub fn agent_open_message(owner: PrincipalId, bushel_id: BushelId, instance_id: InstanceId, genesis: &UmemBoundary) -> Digest50 {
-    digest50(b"bushel.agent.open.v1", &[&words_bytes(&[owner, bushel_id, instance_id]), &genesis.root()])
+pub fn agent_open_message(
+    owner: PrincipalId,
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    genesis: &UmemBoundary,
+) -> Digest50 {
+    digest50(
+        b"bushel.agent.open.v1",
+        &[&words_bytes(&[owner, bushel_id, instance_id]), &genesis.root()],
+    )
 }
 
 /// The message an owner tags to have a whole call tree accepted.
@@ -83,7 +132,7 @@ fn refused(e: &ContinuationError) -> HostError {
             ContinuationError::CapabilityBound(_) => "resume action exceeds the capability",
             ContinuationError::Expired => "pending form expired",
             ContinuationError::Tree(_) => "tool call tree",
-            ContinuationError::Store(_) => "tool result cell cannot take the result"
+            ContinuationError::Store(_) => "tool result cell cannot take the result",
         },
     }
 }
@@ -112,11 +161,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     }
 
     /// Move one `RwTwistPage` of the ready agent instance `(bushel_id, instance_id)` along the
-    /// proved Twist chain `turn`, on its owner's tag over [`agent_twist_message`]. The chain must
-    /// verify under a registered page key ([`TwistPageVk::verify`]) and start at the root the page
-    /// holds ([`UmemBoundary::step_twist`]). A suspended agent is refused: its pending form pins
-    /// the boundary, and a resume computes the next boundary from it. The journal entry consumes
-    /// the old boundary root and produces the new one; nothing moves value.
+    /// proved Twist chain `turn`, on its owner's tag over [`agent_twist_message`].
     pub fn step_agent_twist(
         &mut self,
         bushel_id: BushelId,
@@ -128,10 +173,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let Some(slot) = self.agents.slots.get(&target) else {
             return no("agent instance is not open");
         };
-        if self.frozen(bushel_id) {
-            return no("bushel frozen");
+        if self.frozen_cell(bushel_id, instance_id) {
+            return no("cell frozen");
         }
-        if slot.pending.is_some() {
+        if !slot.pending_holes.is_empty() {
             return no("agent is suspended: its pending form pins the boundary");
         }
         let Some(vk) = self.agents.twist_vks.get(&turn.vk) else {
@@ -154,8 +199,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     }
 
     /// Open the agent instance `(bushel_id, instance_id)` of a registered bushel for `owner` at
-    /// the boundary `genesis`, on the owner's tag over [`agent_open_message`]. An instance is
-    /// opened once.
+    /// the boundary `genesis`, on the owner's tag over [`agent_open_message`].
     pub fn open_agent_instance(
         &mut self,
         owner: PrincipalId,
@@ -164,18 +208,30 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         genesis: UmemBoundary,
         tag: &[u8],
     ) -> Result<(), HostError> {
-        if !self.classes.contains_key(&bushel_id) {
+        let Some((ms, _)) = self.classes.get(&bushel_id) else {
             return Err(HostError::PeerDisagrees { what: "agent bushel is not registered" });
-        }
+        };
         if self.agents.slots.contains_key(&(bushel_id, instance_id)) {
             return Err(HostError::PeerDisagrees { what: "agent instance already open" });
         }
         if !self.verify_tag(owner, &agent_open_message(owner, bushel_id, instance_id, &genesis), tag) {
             return Err(HostError::PeerDisagrees { what: "agent open tag" });
         }
-        self.agents
-            .slots
-            .insert((bushel_id, instance_id), AgentSlot { owner, boundary: genesis, pending: None, resumed: BTreeSet::new() });
+        let cell_dom = ms.default_domain.unwrap_or(self.home);
+        self.agents.slots.insert(
+            (bushel_id, instance_id),
+            AgentSlot {
+                owner,
+                boundary: genesis,
+                pending_holes: BTreeMap::new(),
+                expiry_buckets: BTreeMap::new(),
+                mailbox_bits: 0,
+                resumed: BTreeSet::new(),
+            },
+        );
+        self.anchors
+            .entry((bushel_id, instance_id))
+            .or_insert(super::AnchorSlot { domain: cell_dom, epoch: 0, frozen_to: None });
         Ok(())
     }
 
@@ -184,9 +240,93 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         self.agents.slots.get(&(bushel_id, instance_id)).map(|s| &s.boundary)
     }
 
-    /// The form an agent instance is suspended on.
+    /// The first pending hole of an open agent instance (convenience for single-hole callers).
     pub fn agent_pending(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<&AgentPendingForm> {
-        self.agents.slots.get(&(bushel_id, instance_id))?.pending.as_ref()
+        self.agents
+            .slots
+            .get(&(bushel_id, instance_id))?
+            .pending_holes
+            .values()
+            .next()
+    }
+
+    /// Full non-blocking `PendingHoleMap` of an open agent instance (`hole_digest -> AgentPendingForm`).
+    pub fn agent_pending_holes(
+        &self,
+        bushel_id: BushelId,
+        instance_id: InstanceId,
+    ) -> Option<&BTreeMap<Digest50, AgentPendingForm>> {
+        self.agents
+            .slots
+            .get(&(bushel_id, instance_id))
+            .map(|s| &s.pending_holes)
+    }
+
+    /// Look up one specific pending hole by its `50 B` digest.
+    pub fn agent_pending_hole(
+        &self,
+        bushel_id: BushelId,
+        instance_id: InstanceId,
+        hole_id: &Digest50,
+    ) -> Option<&AgentPendingForm> {
+        self.agents
+            .slots
+            .get(&(bushel_id, instance_id))?
+            .pending_holes
+            .get(hole_id)
+    }
+
+    /// Current `@confluent` mailbox bitmask of an open agent instance.
+    pub fn agent_mailbox_bits(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<u64> {
+        self.agents
+            .slots
+            .get(&(bushel_id, instance_id))
+            .map(|s| s.mailbox_bits)
+    }
+
+    /// seL4-asymmetric `NotifyCap` signal delivery (`PanZk.Bushel.IdealVat.notifyStep`):
+    /// deposits `badge` via bitwise-OR into `cap.target`'s `@confluent` mailbox with `0` anchor
+    /// touches and `0` spine journal entries, even while the target holds open pending holes!
+    pub fn notify_agent(&mut self, cap: &NotifyCap, badge: u64) -> Result<u64, HostError> {
+        if !cap.admits_signal(cap.target, badge) {
+            return no("notify cap refuses signal right or badge mask");
+        }
+        let Some(slot) = self.agents.slots.get_mut(&cap.target) else {
+            return no("agent instance is not open");
+        };
+        slot.mailbox_bits |= badge;
+        Ok(slot.mailbox_bits)
+    }
+
+    /// Clock-wheel bucketed `expiry_era` eviction (`PanZk.Bushel.IdealVat.evictBucketStep`):
+    /// evicts all expired pending holes (`expiry_era < anchor.root_era`) in clock-wheel bucket
+    /// `bucket_idx` (`expiry_era / EXPIRY_BUCKET_STRIDE`), preserving live holes and other buckets.
+    pub fn evict_expired_agent_holes(
+        &mut self,
+        bushel_id: BushelId,
+        instance_id: InstanceId,
+        bucket_idx: u64,
+    ) -> Vec<Digest50> {
+        let now_era = self.anchor.root_era;
+        let Some(slot) = self.agents.slots.get_mut(&(bushel_id, instance_id)) else {
+            return Vec::new();
+        };
+        let Some(candidates) = slot.expiry_buckets.get(&bucket_idx).cloned() else {
+            return Vec::new();
+        };
+        let mut evicted = Vec::new();
+        for hole_id in candidates {
+            let expired = slot
+                .pending_holes
+                .get(&hole_id)
+                .and_then(|f| f.expiry_era)
+                .is_some_and(|exp| exp < now_era);
+            if expired {
+                slot.remove_hole(&hole_id);
+                evicted.push(hole_id);
+            }
+        }
+        evicted
     }
 
     /// The checks of a form against the agent's slot that do not need its owner's tag.
@@ -197,11 +337,12 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if slot.owner != form.owner {
             return no("pending form is not its agent's owner's");
         }
-        if self.frozen(form.bushel_id) {
-            return no("bushel frozen");
+        if self.frozen_cell(form.bushel_id, form.instance_id) {
+            return no("cell frozen");
         }
-        if slot.pending.is_some() {
-            return no("agent is already suspended");
+        let digest = form.digest();
+        if slot.pending_holes.contains_key(&digest) {
+            return no("pending hole already registered");
         }
         if form.pre_boundary.root() != slot.boundary.root() {
             return no("pending form does not stop at the agent's boundary");
@@ -220,8 +361,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
         let known = match &form.spec {
             ToolCallSpec::Kernel { kernel, .. } => self.agents.kernels.region(kernel).is_some(),
-            ToolCallSpec::ChainedLearning { kernel, .. } => { self.agents.kernels.chain(kernel).is_some()
-            }
+            ToolCallSpec::ChainedLearning { kernel, .. } => self.agents.kernels.chain(kernel).is_some(),
             ToolCallSpec::NotarizedHttps(_)
             | ToolCallSpec::PqTlsnHttps(_)
             | ToolCallSpec::ModelReceipt { .. } => true,
@@ -232,39 +372,58 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         Ok(())
     }
 
-    /// Suspend an agent's turn on `form`, on its owner's tag over [`AgentPendingForm::digest`].
-    /// The form must stop at the root of the agent's current boundary (in any view of it: the
-    /// form opens only the regions its call touches), and the agent must not be suspended.
-    /// Returns the form's digest.
+    /// Register a non-blocking pending hole `form` in the agent's `PendingHoleMap`, on its owner's
+    /// tag over [`AgentPendingForm::digest`]. Multiple distinct concurrent holes may be registered
+    /// simultaneously without head-of-line blocking!
     pub fn suspend_agent_turn(&mut self, form: &AgentPendingForm, tag: &[u8]) -> Result<Digest50, HostError> {
         self.check_suspend(form)?;
         let digest = form.digest();
         if !self.verify_tag(form.owner, &digest, tag) {
             return Err(HostError::PeerDisagrees { what: "pending form tag" });
         }
-        self.agents.slots.get_mut(&form.target()).expect("checked above").pending = Some(form.clone());
+        self.agents
+            .slots
+            .get_mut(&form.target())
+            .expect("checked above")
+            .insert_hole(digest, form.clone());
         Ok(digest)
     }
 
-    /// Check `fill` against the agent's pending form and apply it: any capability delegation is
-    /// taken as a logged capability turn, and the agent moves to the boundary the form and the
-    /// proved result determine. Nothing changes when the fill is refused.
-    fn resume_core(&mut self, target: Target, fill: &ToolFill) -> Result<(Digest50, ResumeOutcome), HostError> {
-        let Some(form) = self.agents.slots.get(&target).and_then(|s| s.pending.clone()) else {
+    /// Check `fill` against a specific pending hole `hole_id` and apply it, removing ONLY that
+    /// hole from `pending_holes` and preserving any sibling pending holes.
+    fn resume_core_hole(
+        &mut self,
+        target: Target,
+        hole_id: Option<&Digest50>,
+        fill: &ToolFill,
+    ) -> Result<(Digest50, ResumeOutcome), HostError> {
+        let Some((digest, form)) = self.agents.slots.get(&target).and_then(|s| match hole_id {
+            Some(id) => s.pending_holes.get(id).map(|f| (*id, f.clone())),
+            None => s.pending_holes.iter().next().map(|(id, f)| (*id, f.clone())),
+        }) else {
             return no("agent is not suspended");
         };
-        if self.frozen(form.bushel_id) {
-            return no("bushel frozen");
+        if self.frozen_cell(form.bushel_id, form.instance_id) {
+            return no("cell frozen");
         }
-        if !self.verify_tag(form.owner, &resume_message(&form, &fill.evidence, fill.action.as_ref()), &fill.resume_tag) {
+        if !self.verify_tag(
+            form.owner,
+            &resume_message(&form, &fill.evidence, fill.action.as_ref()),
+            &fill.resume_tag,
+        ) {
             return no("resume tag");
         }
         let outcome =
-            verify_resume(&form, fill, &self.agents.kernels, &self.caps, self.anchor.root_era).map_err(|e| refused(&e))?;
+            verify_resume(&form, fill, &self.agents.kernels, &self.caps, self.anchor.root_era)
+                .map_err(|e| refused(&e))?;
         let handoff = fill.action.as_ref().and_then(|a| a.cap_handoff.as_ref());
         if let Some(handoff) = handoff {
             let turn = handoff.as_cap_turn();
-            if !self.verify_tag(form.owner, &cap_turn_message(form.owner, handoff.cap_turn_seq, &turn), &handoff.cap_turn_tag) {
+            if !self.verify_tag(
+                form.owner,
+                &cap_turn_message(form.owner, handoff.cap_turn_seq, &turn),
+                &handoff.cap_turn_tag,
+            ) {
                 return no("cap handoff turn tag");
             }
             if self.cap_turn_seq(form.owner) != handoff.cap_turn_seq {
@@ -272,7 +431,13 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             }
             if self
                 .caps
-                .check_delegate_slot(form.owner, handoff.cap_slot, handoff.via_slot, &handoff.child, handoff.dst_slot)
+                .check_delegate_slot(
+                    form.owner,
+                    handoff.cap_slot,
+                    handoff.via_slot,
+                    &handoff.child,
+                    handoff.dst_slot,
+                )
                 .is_err()
             {
                 return no("cap handoff delegation refused");
@@ -280,49 +445,76 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
         if let Some(handoff) = handoff {
             let turn = handoff.as_cap_turn();
-            if self.cap_turn_logged(form.owner, handoff.cap_turn_seq, &turn, &handoff.cap_turn_tag).is_err() {
+            if self
+                .cap_turn_logged(form.owner, handoff.cap_turn_seq, &turn, &handoff.cap_turn_tag)
+                .is_err()
+            {
                 return no("cap handoff apply failed");
             }
         }
-        let digest = form.digest();
         let slot = self.agents.slots.get_mut(&target).expect("the pending form's slot");
-        slot.pending = None;
+        slot.remove_hole(&digest);
         slot.boundary = outcome.post_boundary.clone();
         slot.resumed.insert(digest);
         Ok((digest, outcome))
     }
 
-    fn agent_receipt(&mut self, target: Target, nullifier: Digest50, next_commit: Digest50, deltas: &[AssetDelta]) -> Submitted {
+    fn agent_receipt(
+        &mut self,
+        target: Target,
+        nullifier: Digest50,
+        next_commit: Digest50,
+        deltas: &[AssetDelta],
+    ) -> Submitted {
         let receipt = AcceptedReceipt {
             bushel_id: target.0,
             instance_id: target.1,
             nullifier,
             next_commit,
             deltas: net_deltas(deltas),
-            domain: self.home,
+            domain: self.cell_domain(target.0, target.1),
             stale_lag_eras: None,
         };
         self.append(LogEntry::Accepted(receipt))
     }
 
-    /// Resume the agent instance `(bushel_id, instance_id)` with the fill of its pending form.
-    /// The journal entry consumes the root of the boundary the form stopped at and produces the
-    /// root of the boundary with the proved result written, with the action's debit.
-    pub fn resume_agent_turn(&mut self, bushel_id: BushelId, instance_id: InstanceId, fill: &ToolFill) -> Result<Submitted, HostError> {
+    /// Resume a specific pending hole `hole_id` of agent instance `(bushel_id, instance_id)`.
+    pub fn resume_agent_hole(
+        &mut self,
+        bushel_id: BushelId,
+        instance_id: InstanceId,
+        hole_id: &Digest50,
+        fill: &ToolFill,
+    ) -> Result<Submitted, HostError> {
         let target = (bushel_id, instance_id);
         let Some(pre) = self.agents.slots.get(&target).map(|s| s.boundary.root()) else {
             return Err(HostError::PeerDisagrees { what: "agent instance is not open" });
         };
-        let (_, outcome) = self.resume_core(target, fill)?;
+        let (_, outcome) = self.resume_core_hole(target, Some(hole_id), fill)?;
         Ok(self.agent_receipt(target, pre, outcome.post_boundary.root(), &outcome.deltas))
     }
 
-    /// Accept a whole call tree of one agent, on its owner's tag over [`tool_call_tree_message`]:
-    /// every hop is suspended and resumed in order as [`Self::suspend_agent_turn`] and
-    /// [`Self::resume_agent_turn`] would, and when one is refused the host is as it was before
-    /// the first. The one journal entry consumes the first hop's boundary root and produces the
-    /// last hop's, with the hops' net debit; the boundaries in between are cut.
-    pub fn accept_tool_call_tree(&mut self, tree: &ToolCallTree, tree_tag: &[u8]) -> Result<Submitted, HostError> {
+    /// Resume the agent instance `(bushel_id, instance_id)` with the fill of its pending form.
+    pub fn resume_agent_turn(
+        &mut self,
+        bushel_id: BushelId,
+        instance_id: InstanceId,
+        fill: &ToolFill,
+    ) -> Result<Submitted, HostError> {
+        let target = (bushel_id, instance_id);
+        let Some(pre) = self.agents.slots.get(&target).map(|s| s.boundary.root()) else {
+            return Err(HostError::PeerDisagrees { what: "agent instance is not open" });
+        };
+        let (_, outcome) = self.resume_core_hole(target, None, fill)?;
+        Ok(self.agent_receipt(target, pre, outcome.post_boundary.root(), &outcome.deltas))
+    }
+
+    /// Accept a whole call tree of one agent, on its owner's tag over [`tool_call_tree_message`].
+    pub fn accept_tool_call_tree(
+        &mut self,
+        tree: &ToolCallTree,
+        tree_tag: &[u8],
+    ) -> Result<Submitted, HostError> {
         let Some(first) = tree.hops.first() else {
             return no("tool call tree");
         };
@@ -345,8 +537,13 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     return no("tool call tree");
                 }
                 self.check_suspend(&hop.form)?;
-                self.agents.slots.get_mut(&target).expect("checked above").pending = Some(hop.form.clone());
-                let (_, outcome) = self.resume_core(target, &hop.fill)?;
+                let d = hop.form.digest();
+                self.agents
+                    .slots
+                    .get_mut(&target)
+                    .expect("checked above")
+                    .insert_hole(d, hop.form.clone());
+                let (_, outcome) = self.resume_core_hole(target, Some(&d), &hop.fill)?;
                 deltas.extend(outcome.deltas);
             }
             Ok(())

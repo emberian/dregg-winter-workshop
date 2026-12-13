@@ -382,6 +382,10 @@ fn put_fill(out: &mut WireWriter, fill: &CounterpartyFill) {
     if let Some(dis) = &fill.sem_bus_discharge {
         out.blob(&dis.to_wire_bytes());
     }
+    out.u32(u32::try_from(fill.issuer_hook_discharges.len()).expect("hook discharges fit u32"));
+    for h in &fill.issuer_hook_discharges {
+        out.blob(&h.to_wire_bytes());
+    }
 }
 
 fn get_fill(r: &mut WireReader<'_>) -> Result<CounterpartyFill, WireError> {
@@ -401,6 +405,16 @@ fn get_fill(r: &mut WireReader<'_>) -> Result<CounterpartyFill, WireError> {
             )?)
         } else {
             None
+        },
+        issuer_hook_discharges: {
+            let n = r.count(4, 32)?;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(crate::co_receipt::IssuerHookDischarge::from_wire_bytes(
+                    r.blob(MAX_WIRE_BYTES)?,
+                )?);
+            }
+            out
         },
     })
 }

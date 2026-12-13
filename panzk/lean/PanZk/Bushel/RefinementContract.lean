@@ -108,58 +108,13 @@ theorem fits_alt_iff (budget : Nat) (a b : NoiseGrade) :
 
 end NoiseGrade
 
-/-- How a claim about a step is certified. -/
-inductive CertGrade where
-  /-- A proof checked before the step takes effect. -/
-  | immediateZk
-  /-- A bonded claim, final after `windowSlots` unless refuted. -/
-  | optimisticWindow (minBond windowSlots : Nat)
-  deriving DecidableEq, Repr
-
-namespace CertGrade
-
-/-- The grade of something that depends on both: the weaker bond and the longer window. -/
-def join : CertGrade → CertGrade → CertGrade
-  | .immediateZk, g => g
-  | g, .immediateZk => g
-  | .optimisticWindow b1 w1, .optimisticWindow b2 w2 => .optimisticWindow (min b1 b2) (max w1 w2)
-
-/-- A grade admits a value at risk when a refutation would pay at least that much. -/
-def admits : CertGrade → Nat → Prop
-  | .immediateZk, _ => True
-  | .optimisticWindow b _, v => v ≤ b
-
-def finalAfter : CertGrade → Nat
-  | .immediateZk => 0
-  | .optimisticWindow _ w => w
-
-theorem join_comm (a b : CertGrade) : join a b = join b a := by
-  cases a <;> cases b <;> simp only [join, Nat.min_comm, Nat.max_comm]
-
-theorem join_assoc (a b c : CertGrade) : join (join a b) c = join a (join b c) := by
-  cases a <;> cases b <;> cases c <;> simp only [join, Nat.min_assoc, Nat.max_assoc]
-
-/-- **Taint propagation.** A composite admits a value at risk exactly when every part does:
-one under-bonded optimistic input taints everything computed from it, and no amount of
-`immediateZk` on the other inputs removes the taint. -/
-theorem join_admits_iff (a b : CertGrade) (v : Nat) :
-    (join a b).admits v ↔ a.admits v ∧ b.admits v := by
-  cases a <;> cases b <;> simp only [join, admits, true_and, and_true]
-  omega
-
-theorem join_finalAfter (a b : CertGrade) :
-    (join a b).finalAfter = max a.finalAfter b.finalAfter := by
-  cases a <;> cases b <;> simp [join, finalAfter]
-
-/-- `immediateZk` does not launder an optimistic input. -/
+/-- `immediateZk` does not launder an optimistic input (`PanZk.Bushel.CertGrade`). -/
 #tooth tooth_zk_does_not_launder_optimistic :
     ∀ (b w v : Nat), b < v →
-      join .immediateZk (.optimisticWindow b w) = .optimisticWindow b w ∧
-      ¬ (join .immediateZk (.optimisticWindow b w)).admits v := by
+      CertGrade.join .immediateZk (.optimisticWindow b w) = .optimisticWindow b w ∧
+      ¬ (CertGrade.join .immediateZk (.optimisticWindow b w)).admits v := by
   intro b w v hlt
   exact ⟨rfl, fun h => Nat.not_le_of_lt hlt h⟩
-
-end CertGrade
 
 /-- The grade of a pending claim posted at `postedEra`. -/
 def claimGrade (postedEra : Era) (c : PendingClaim) : CertGrade :=
@@ -172,7 +127,7 @@ theorem post_grade_admits {B : Behaviors} {w w' : IdealVatWorld} {v s : Nat} {c 
   split at h
   · cases h
   · split at h
-    · rename_i hg; exact hg.2.2.2.2.1
+    · rename_i hg; exact hg.2.2.2.1
     · cases h
 
 /-! ## 2. The representation relation -/
@@ -1149,7 +1104,7 @@ theorem real_view_noninterference (H : UmemHash) (A : Adversary) (C : LeafCommit
       w1.vats[v]? = some vs1 → w2.vats[v]? = some vs2 →
       RealizesMem C vs1.mem t1 → RealizesMem C vs2.mem t2 →
       t1.isUnblinded = true → t2.isUnblinded = true →
-      vs1.balance = vs2.balance ∧ vs1.status = vs2.status ∧ vs1.slices = vs2.slices ∧
+      vs1.balance = vs2.balance ∧ vs1.pendingHoles = vs2.pendingHoles ∧ vs1.slices = vs2.slices ∧
       (advPartial H A t1).root H = t1.root H ∧ (advPartial H A t2).root H = t2.root H ∧
       ViewIndist Hd (hiddenCount A vs1.mem) (advPartial H A t1) (advPartial H A t2) := by
   simp only [worldProject, IdealVatWorld.mk.injEq] at hπ

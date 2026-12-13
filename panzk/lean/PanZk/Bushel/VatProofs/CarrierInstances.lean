@@ -430,7 +430,7 @@ theorem projVat_eq_fields {A : Adversary} {vs1 vs2 : VatState}
     (h : projVat A vs1 = projVat A vs2) :
     advProject A vs1.mem = advProject A vs2.mem ∧
     vs1.slices = vs2.slices ∧ vs1.facts = vs2.facts ∧
-    vs1.balance = vs2.balance ∧ vs1.status = vs2.status ∧ vs1.hosts = vs2.hosts ∧
+    vs1.balance = vs2.balance ∧ vs1.pendingHoles = vs2.pendingHoles ∧ vs1.hosts = vs2.hosts ∧
     vs1.mailbox = vs2.mailbox ∧ vs1.floorReserve = vs2.floorReserve := by
   simpa only [projVat, VatState.mk.injEq] using h
 
@@ -467,10 +467,10 @@ theorem mountView_eq_of_project {A : Adversary} {w1 w2 : IdealVatWorld}
         simp [hg1, hg2, hs]
 
 theorem commitEffect_project {A : Adversary} {era v : Nat} {vs1 vs2 : VatState}
-    {env : Envelope} {eff : TurnEffect} {vs1' : VatState} {outs : List Envelope}
+    {env : Envelope} {resolved : Option HoleId} {eff : TurnEffect} {vs1' : VatState} {outs : List Envelope}
     (hvs : projVat A vs1 = projVat A vs2)
-    (h : commitEffect era v vs1 env eff = some (vs1', outs)) :
-    ∃ vs2', commitEffect era v vs2 env eff = some (vs2', outs) ∧
+    (h : commitEffect era v vs1 env resolved eff = some (vs1', outs)) :
+    ∃ vs2', commitEffect era v vs2 env resolved eff = some (vs2', outs) ∧
       projVat A vs1' = projVat A vs2' := by
   obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
   unfold commitEffect at h
@@ -490,21 +490,21 @@ theorem commitEffect_project {A : Adversary} {era v : Nat} {vs1 vs2 : VatState}
         mem := mem2
         slices := eff.keepSlices
         balance := vs2.balance + env.value - sumBy OutMsg.value eff.out
-        status := eff.next.toStatus era }, ?_, ?_⟩
+        pendingHoles := applyPendingHoles era vs2.pendingHoles resolved eff.next }, ?_, ?_⟩
       · simp [commitEffect, hr2, hg2]
       · simp only [projVat, VatState.mk.injEq, hrmap, hsl, hfacts, hbal, hst, hhosts,
           hmail, hfloor, and_self]
     · cases h
 
 theorem commitEffect_none_project {A : Adversary} {era v : Nat} {vs1 vs2 : VatState}
-    {env : Envelope} {eff : TurnEffect} (hvs : projVat A vs1 = projVat A vs2)
-    (h : commitEffect era v vs1 env eff = none) :
-    commitEffect era v vs2 env eff = none := by
-  cases h2 : commitEffect era v vs2 env eff with
+    {env : Envelope} {resolved : Option HoleId} {eff : TurnEffect} (hvs : projVat A vs1 = projVat A vs2)
+    (h : commitEffect era v vs1 env resolved eff = none) :
+    commitEffect era v vs2 env resolved eff = none := by
+  cases h2 : commitEffect era v vs2 env resolved eff with
   | none => rfl
   | some res2 =>
     obtain ⟨res1, h1, _⟩ := commitEffect_project (A := A) (era := era)
-      (vs1 := vs2) (vs2 := vs1) hvs.symm h2
+      (vs1 := vs2) (vs2 := vs1) (resolved := resolved) hvs.symm h2
     simp [h] at h1
 
 /-! ## Demo-program projection compatibility -/
@@ -546,12 +546,12 @@ theorem runTurn_project {A : Adversary} {w1 w2 : IdealVatWorld}
   | refused r => simp [hb] at h
   | accepted y =>
     simp only [hb] at h
-    cases hc : commitEffect w1.era v vs1 env y.effect with
+    cases hc : commitEffect w1.era v vs1 env hole y.effect with
     | none => simp [hc] at h
     | some res =>
       simp only [hc, StepOutcome.accepted.injEq] at h
       obtain ⟨vs2', hc2, hproj⟩ := commitEffect_project (A := A) (era := w1.era)
-        (vs1 := vs1) (vs2 := vs2) (env := env) (eff := y.effect) hvs (by
+        (vs1 := vs1) (vs2 := vs2) (env := env) (resolved := hole) (eff := y.effect) hvs (by
           rw [← h]
           exact hc)
       refine ⟨vs2', ?_, hproj⟩
@@ -627,10 +627,10 @@ theorem runTurn_refused_project {A : Adversary} {w1 w2 : IdealVatWorld}
     subst r'
     rfl
   | accepted y =>
-    cases hc1 : commitEffect w1.era v vs1 env y.effect with
+    cases hc1 : commitEffect w1.era v vs1 env hole y.effect with
     | none =>
       have hc2 := commitEffect_none_project (A := A) (era := w1.era)
-        (vs1 := vs1) (vs2 := vs2) (env := env) (eff := y.effect) hvs hc1
+        (vs1 := vs1) (vs2 := vs2) (env := env) (resolved := hole) (eff := y.effect) hvs hc1
       rw [hera] at hc2
       simp [hb, hc1] at h
       subst r
@@ -668,9 +668,9 @@ theorem demo_turnStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
     · rename_i hg
       obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
       obtain ⟨_, _, _, _, hst, hhosts, _, _⟩ := projVat_eq_fields hvs
-      have hg2 : vs2.status = .running ∧ canStep vs2 stepper = true ∧ env ∈ w2.soup ∧
+      have hg2 : canStep vs2 stepper = true ∧ env ∈ w2.soup ∧
           env.dest = v ∧ env.port ≠ confluentPort := by
-        simpa only [canStep, ← hst, ← hhosts, ← hsoup] using hg
+        simpa only [canStep, ← hhosts, ← hsoup] using hg
       cases hr1 : runTurn Demo.B w1 v vs1 env none with
       | refused r =>
         simp only [hr1, Option.some.injEq] at h
@@ -686,9 +686,9 @@ theorem demo_turnStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
           simp only [Option.some.injEq] at h
           subst w1'
           obtain ⟨vs2', hr2, hvs'⟩ := runTurn_project hπ hvs hr1
-          have hst' : vs1'.status = vs2'.status := by
-            simpa only [projVat] using congrArg VatState.status hvs'
-          have hrun2 : vs2'.status = .running := by rwa [← hst']
+          have hst' : vs1'.pendingHoles = vs2'.pendingHoles := by
+            simpa only [projVat] using congrArg VatState.pendingHoles hvs'
+          have hrun2 : vs2'.pendingHoles = vs2.pendingHoles := by rw [← hst', ← hst]; exact hrun
           refine ⟨installTurn w2 v env vs2' outs, ?_, installTurn_project hπ hvs'⟩
           simp [turnStep, hv2, hg2, hr2, hrun2]
         · cases h
@@ -710,9 +710,9 @@ theorem demo_suspendStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
     · rename_i hg
       obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
       obtain ⟨_, _, _, _, hst, hhosts, _, _⟩ := projVat_eq_fields hvs
-      have hg2 : vs2.status = .running ∧ canStep vs2 stepper = true ∧ env ∈ w2.soup ∧
+      have hg2 : canStep vs2 stepper = true ∧ env ∈ w2.soup ∧
           env.dest = v ∧ env.port ≠ confluentPort := by
-        simpa only [canStep, ← hst, ← hhosts, ← hsoup] using hg
+        simpa only [canStep, ← hhosts, ← hsoup] using hg
       cases hr1 : runTurn Demo.B w1 v vs1 env none with
       | refused r => simp [hr1] at h
       | accepted res =>
@@ -723,9 +723,9 @@ theorem demo_suspendStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
           simp only [Option.some.injEq] at h
           subst w1'
           obtain ⟨vs2', hr2, hvs'⟩ := runTurn_project hπ hvs hr1
-          have hst' : vs1'.status = vs2'.status := by
-            simpa only [projVat] using congrArg VatState.status hvs'
-          have hrun2 : vs2'.status ≠ .running := by rwa [← hst']
+          have hst' : vs1'.pendingHoles = vs2'.pendingHoles := by
+            simpa only [projVat] using congrArg VatState.pendingHoles hvs'
+          have hrun2 : vs2'.pendingHoles ≠ vs2.pendingHoles := by rw [← hst', ← hst]; exact hrun
           refine ⟨installTurn w2 v env vs2' outs, ?_, installTurn_project hπ hvs'⟩
           simp [suspendStep, hv2, hg2, hr2, hrun2]
         · cases h
@@ -733,9 +733,9 @@ theorem demo_suspendStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
 
 theorem demo_resumeStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
     (hπ : worldProject A w1 = worldProject A w2)
-    {v stepper : Nat} {env : Envelope}
-    (h : resumeStep Demo.B w1 v stepper env = some w1') :
-    ∃ w2', resumeStep Demo.B w2 v stepper env = some w2' ∧
+    {v stepper : Nat} {hid : HoleId} {env : Envelope}
+    (h : resumeStep Demo.B w1 v stepper hid env = some w1') :
+    ∃ w2', resumeStep Demo.B w2 v stepper hid env = some w2' ∧
       worldProject A w1' = worldProject A w2' := by
   obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
   unfold resumeStep at h
@@ -743,32 +743,32 @@ theorem demo_resumeStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
   | none => simp [hv1] at h
   | some vs1 =>
     simp only [hv1] at h
-    cases hst1 : vs1.status with
-    | running => simp [hst1] at h
-    | suspended hd p e fb =>
-      simp only [hst1] at h
+    cases hlu1 : vs1.pendingHoles.lookup hid with
+    | none => simp [hlu1] at h
+    | some ph =>
+      simp only [hlu1] at h
       split at h
       · rename_i hg
         obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
         obtain ⟨_, _, _, _, hst, hhosts, _, _⟩ := projVat_eq_fields hvs
-        have hst2 : vs2.status = .suspended hd p e fb := by rw [← hst]; exact hst1
+        have hlu2 : vs2.pendingHoles.lookup hid = some ph := by rw [← hst]; exact hlu1
         have hg2 : canStep vs2 stepper = true ∧ env ∈ w2.soup ∧ env.dest = v ∧
-            env.port = p ∧ w2.era ≤ e := by
+            env.port = ph.expectedPort ∧ w2.era ≤ ph.expiryEra := by
           simpa only [canStep, ← hhosts, ← hsoup, ← hera] using hg
-        cases hr1 : runTurn Demo.B w1 v vs1 env (some hd) with
+        cases hr1 : runTurn Demo.B w1 v vs1 env (some hid) with
         | refused r =>
           simp only [hr1, Option.some.injEq] at h
           subst w1'
           have hr2 := runTurn_refused_project hπ (v := v) (vs1 := vs1) (vs2 := vs2)
-            (env := env) (hole := some hd) hvs hr1
-          exact ⟨w2, by simp [resumeStep, hv2, hst2, hg2, hr2], hπ⟩
+            (env := env) (hole := some hid) hvs hr1
+          exact ⟨w2, by simp [resumeStep, hv2, hlu2, hg2, hr2], hπ⟩
         | accepted res =>
           obtain ⟨vs1', outs⟩ := res
           simp only [hr1, Option.some.injEq] at h
           subst w1'
           obtain ⟨vs2', hr2, hvs'⟩ := runTurn_project hπ hvs hr1
           refine ⟨installTurn w2 v env vs2' outs, ?_, installTurn_project hπ hvs'⟩
-          simp [resumeStep, hv2, hst2, hg2, hr2]
+          simp [resumeStep, hv2, hlu2, hg2, hr2]
       · cases h
 
 theorem demo_burstStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
@@ -786,9 +786,9 @@ theorem demo_burstStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
     split at h
     · rename_i hg
       obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
-      obtain ⟨hmem, _, _, _, hst, hhosts, _, _⟩ := projVat_eq_fields hvs
-      have hg2 : vs2.status = .running ∧ canStep vs2 stepper = true := by
-        simpa only [canStep, ← hst, ← hhosts] using hg
+      obtain ⟨hmem, _, _, _, _, hhosts, _, _⟩ := projVat_eq_fields hvs
+      have hg2 : canStep vs2 stepper = true := by
+        simpa only [canStep, ← hhosts] using hg
       have hb : Demo.B.burst v vs1.mem = Demo.B.burst v vs2.mem := by simp [Demo.B]
       cases hr1 : runOps (Demo.B.burst v vs1.mem) vs1.mem with
       | none =>
@@ -824,37 +824,94 @@ theorem confluentStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
       hpend, htr, hvs', and_self]
 
 theorem timeoutStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
-    (hπ : worldProject A w1 = worldProject A w2) {v : VatId}
-    (h : timeoutStep w1 v = some w1') :
-    ∃ w2', timeoutStep w2 v = some w2' ∧ worldProject A w1' = worldProject A w2' := by
+    (hπ : worldProject A w1 = worldProject A w2) {v : VatId} {hid : HoleId}
+    (h : timeoutStep w1 v hid = some w1') :
+    ∃ w2', timeoutStep w2 v hid = some w2' ∧ worldProject A w1' = worldProject A w2' := by
   obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
   unfold timeoutStep at h
   cases hv1 : w1.vats[v]? with
   | none => simp [hv1] at h
   | some vs1 =>
     simp only [hv1] at h
-    cases hst1 : vs1.status with
-    | running => simp [hst1] at h
-    | suspended hd p e fb =>
-      simp only [hst1] at h
+    cases hlu1 : vs1.pendingHoles.lookup hid with
+    | none => simp [hlu1] at h
+    | some ph =>
+      simp only [hlu1] at h
       split at h
       · rename_i hlt
         simp only [Option.some.injEq] at h
         subst w1'
         obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
         obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
-        have hst2 : vs2.status = .suspended hd p e fb := by rw [← hst]; exact hst1
-        have hlt2 : e < w2.era := by rwa [← hera]
-        have hvsrun : projVat A { vs1 with status := .running } =
-            projVat A { vs2 with status := .running } := by
-          simp [projVat, hmem, hsl, hfacts, hbal, hhosts, hmail, hfloor]
+        have hlu2 : vs2.pendingHoles.lookup hid = some ph := by rw [← hst]; exact hlu1
+        have hlt2 : ph.expiryEra < w2.era := by rwa [← hera]
+        have hvsrun : projVat A { vs1 with pendingHoles := vs1.pendingHoles.erase hid } =
+            projVat A { vs2 with pendingHoles := vs2.pendingHoles.erase hid } := by
+          simp [projVat, hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor]
         refine ⟨{ w2 with
-          vats := w2.vats.set v { vs2 with status := .running }
-          soup := w2.soup ++ [⟨v, v, fb.port, fb.payload, 0, [], w2.era⟩] }, ?_, ?_⟩
-        · simp [timeoutStep, hv2, hst2, hlt2]
+          vats := w2.vats.set v { vs2 with pendingHoles := vs2.pendingHoles.erase hid }
+          soup := w2.soup ++
+            [⟨v, v, ph.onTimeoutFallback.port, ph.onTimeoutFallback.payload, 0, [], w2.era⟩] }, ?_, ?_⟩
+        · simp [timeoutStep, hv2, hlu2, hlt2]
         · simp only [worldProject, IdealVatWorld.mk.injEq, List.map_set, hera, hvats, hsoup,
             hpend, htr, hvsrun, and_self]
       · cases h
+
+theorem evictBucketStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2) {v : VatId} {stride bucketIdx : Nat}
+    (h : evictBucketStep w1 v stride bucketIdx = some w1') :
+    ∃ w2', evictBucketStep w2 v stride bucketIdx = some w2' ∧
+      worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold evictBucketStep at h
+  split at h
+  · cases h
+  · rename_i hne0
+    cases hv1 : w1.vats[v]? with
+    | none => simp [hv1] at h
+    | some vs1 =>
+      simp only [hv1] at h
+      split at h
+      · cases h
+      · rename_i hne
+        simp only [Option.some.injEq] at h
+        subst w1'
+        obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+        obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
+        have hvsrun : projVat A { vs1 with pendingHoles := (vs1.pendingHoles.evictBucket stride bucketIdx w1.era).1 } =
+            projVat A { vs2 with pendingHoles := (vs2.pendingHoles.evictBucket stride bucketIdx w2.era).1 } := by
+          simp [projVat, hmem, hsl, hfacts, hbal, hst, hera, hhosts, hmail, hfloor]
+        refine ⟨{ w2 with
+          vats := w2.vats.set v { vs2 with pendingHoles := (vs2.pendingHoles.evictBucket stride bucketIdx w2.era).1 }
+          soup := w2.soup ++ (vs2.pendingHoles.evictBucket stride bucketIdx w2.era).2.map fun ph =>
+            ⟨v, v, ph.onTimeoutFallback.port, ph.onTimeoutFallback.payload, 0, [], w2.era⟩ }, ?_, ?_⟩
+        · simp [evictBucketStep, hne0, hv2, ← hst, ← hera, hne]
+        · simp only [worldProject, List.map_set, hvsrun]
+          simp only [hera, hvats, hsoup, hpend, htr, hst]
+
+theorem notifyStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2) {cap : NotifyCap} {badge : BitVec 64}
+    (h : notifyStep w1 cap badge = some w1') :
+    ∃ w2', notifyStep w2 cap badge = some w2' ∧ worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold notifyStep at h
+  split at h
+  · rename_i hadm
+    cases hv1 : w1.vats[cap.target]? with
+    | none => simp [hv1] at h
+    | some vs1 =>
+      simp only [hv1, Option.map_eq_some_iff] at h
+      obtain ⟨m1, hm1, rfl⟩ := h
+      obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+      obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
+      obtain ⟨m2, hm2, hproj⟩ := memOp_apply_project (A := A) (v1 := vs1.mem) (v2 := vs2.mem)
+        (o := .joinAt vs1.mailbox badge.toNat) hmem hm1
+      have hvs' : projVat A { vs1 with mem := m1 } = projVat A { vs2 with mem := m2 } := by
+        simp [projVat, hproj, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor]
+      refine ⟨{ w2 with vats := w2.vats.set cap.target { vs2 with mem := m2 } }, ?_, ?_⟩
+      · simp [notifyStep, hadm, hv2, joinMailbox, ← hmail, hm2]
+      · simp only [worldProject, List.map_set, hera, hvats, hsoup, hpend, htr, hvs']
+  · cases h
 
 theorem postStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
     (hπ : worldProject A w1 = worldProject A w2)
@@ -875,10 +932,10 @@ theorem postStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
       obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
       obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
       have hmay : Demo.B.mayPost v vs1 c = Demo.B.mayPost v vs2 c := rfl
-      have hg2 : vs2.status = .running ∧ canStep vs2 stepper = true ∧ c.worker = v ∧
+      have hg2 : canStep vs2 stepper = true ∧ c.worker = v ∧
           Demo.B.mayPost v vs2 c = true ∧ c.valueAtRisk ≤ c.bond ∧ w2.era < c.deadline ∧
           c.locked + vs2.floorReserve ≤ vs2.balance := by
-        simpa only [canStep, ← hst, ← hhosts, ← hmay, ← hera, ← hfloor, ← hbal] using hg
+        simpa only [canStep, ← hhosts, ← hmay, ← hera, ← hfloor, ← hbal] using hg
       have hup : projVat A { vs1 with balance := vs1.balance - c.locked } =
           projVat A { vs2 with balance := vs2.balance - c.locked } := by
         simp [projVat, hmem, hsl, hfacts, hst, hhosts, hmail, hfloor, hbal]
@@ -966,8 +1023,10 @@ theorem demo_unwinding (A : Adversary) : Unwinding Demo.B A := by
   | burst v stepper => exact demo_burstStep_project hπ h
   | confluent env => exact confluentStep_project hπ h
   | suspend v stepper env => exact demo_suspendStep_project hπ h
-  | resume v stepper env => exact demo_resumeStep_project hπ h
-  | timeout v => exact timeoutStep_project hπ h
+  | resume v stepper hid env => exact demo_resumeStep_project hπ h
+  | timeout v hid => exact timeoutStep_project hπ h
+  | evictBucket v stride b => exact evictBucketStep_project hπ h
+  | notify cap badge => exact notifyStep_project hπ h
   | post v stepper c => exact postStep_project hπ h
   | finalize c => exact finalizeStep_project hπ h
   | slash c => exact slashStep_project hπ h

@@ -7,9 +7,12 @@
 //! The host holds two kinds of object and one journal.
 //!
 //! * **Class objects.** A bushel is an instance of `MetaBushel` (bushel id `0`): its state is a
-//!   [`MetaState`] (`vk`, `floor_spec`, controller, ordering domain, method table). It is
-//!   created by [`BushelHost::register_bushel`] and changed by
-//!   [`BushelHost::upgrade_bushel_vk`] and [`BushelHost::migrate_bushel`]. The bushel's id is
+//!   [`MetaState`] (`vk`, `floor_spec`, controller, advisory `default_domain`, `min_conservation_grade`,
+//!   `transfer_hook`, and method table). Mutable ordering custody lives strictly per-cell in
+//!   `anchors: BTreeMap<CellId, AnchorSlot>`. A class is created by [`BushelHost::register_bushel`]
+//!   and changed by [`BushelHost::upgrade_bushel_vk`] and [`BushelHost::set_bushel_transfer_hook`],
+//!   while individual cells migrate independently via [`BushelHost::migrate_cell`] and two-phase
+//!   `HostOp::Freeze` + [`BushelHost::activate_on_target`]. The bushel's id is
 //!   the instance id of its class object and never depends on `vk`, so an upgrade leaves the id,
 //!   and the id of every asset the bushel issues, where it was.
 //! * **Tab escrows.** Instances of the tab escrow bushel, stepped by [`tab_step`], which
@@ -83,7 +86,10 @@ use crate::bundle::{
     prove_word_bundle_zk, prove_word_bundle_zk_with_context, verify_word_bundle_zk,
     verify_word_bundle_zk_with_context,
 };
-use crate::residual_membrane::{MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, verify_membrane_fill};
+use crate::residual_membrane::{
+    MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, SemDslMembraneVk,
+    verify_membrane_fill, verify_semdsl_membrane_fill_with_mode,
+};
 use dsig_field::keccak::{digest50_framed, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
@@ -104,7 +110,9 @@ pub mod identity;
 mod op_bond;
 mod pay_vault;
 mod snapshot;
-pub use agent::{agent_open_message, agent_twist_message, tool_call_tree_message};
+pub use agent::{
+    EXPIRY_BUCKET_STRIDE, agent_open_message, agent_twist_message, tool_call_tree_message,
+};
 pub use op_bond::{
     BOND_SLASH_BPS, BOND_UNBOND_ERAS, BondLedger, BondOp, BondOutcome, BondRefusal, OperatorBond, ScanSlashClaim,
     ScanSlashed, ServedModel, SignedBondOp,
@@ -128,6 +136,140 @@ pub const TAB_ROLL_BIT: u32 = 1;
 pub const TAB_EXPIRE_BIT: u32 = 2;
 pub const META_UPGRADE_BIT: u32 = 0;
 pub const META_MIGRATE_BIT: u32 = 1;
+pub const META_TRANSFER_HOOK_BIT: u32 = 2;
+pub const META_MIN_GRADE_BIT: u32 = 3;
+
+/// Canonical per-cell identifier `(BushelId, InstanceId)` (`PanZk.Bushel.CellId`).
+/// Mutable ordering custody and two-phase anchor migration live strictly per `CellId`.
+pub type CellId = (BushelId, InstanceId);
+
+/// Single-source certification taint lattice (`PanZk.Bushel.CertGrade`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertGrade {
+    /// A zero-knowledge proof checked before the step takes effect.
+    ImmediateZk,
+    /// A bonded optimistic claim, final after `window_slots` unless refuted.
+    OptimisticWindow { min_bond: u64, window_slots: u64 },
+}
+
+impl Default for CertGrade {
+    fn default() -> Self {
+        Self::ImmediateZk
+    }
+}
+
+impl CertGrade {
+    pub fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::ImmediateZk, g) | (g, Self::ImmediateZk) => g,
+            (
+                Self::OptimisticWindow { min_bond: b1, window_slots: w1 },
+                Self::OptimisticWindow { min_bond: b2, window_slots: w2 },
+            ) => Self::OptimisticWindow { min_bond: b1.min(b2), window_slots: w1.max(w2) },
+        }
+    }
+
+    pub fn admits(self, value_at_risk: u64) -> bool {
+        match self {
+            Self::ImmediateZk => true,
+            Self::OptimisticWindow { min_bond, .. } => value_at_risk <= min_bond,
+        }
+    }
+
+    pub fn final_after(self) -> u64 {
+        match self {
+            Self::ImmediateZk => 0,
+            Self::OptimisticWindow { window_slots, .. } => window_slots,
+        }
+    }
+
+    pub(crate) fn bytes(self) -> Vec<u8> {
+        match self {
+            Self::ImmediateZk => vec![0u8],
+            Self::OptimisticWindow { min_bond, window_slots } => {
+                let mut v = Vec::with_capacity(17);
+                v.push(1u8);
+                v.extend_from_slice(&min_bond.to_le_bytes());
+                v.extend_from_slice(&window_slots.to_le_bytes());
+                v
+            }
+        }
+    }
+}
+
+/// seL4-asymmetric notification capability rights (`PanZk.Bushel.IdealVat.NotifyRights`):
+/// permits ONLY `{reset, receive, notify}` — NEVER `Call`, `Reply`, or `Grant`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotifyRights {
+    pub can_reset: bool,
+    pub can_receive: bool,
+    pub can_notify: bool,
+}
+
+/// General capability rights distinguishing notification rights from endpoint call/grant rights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapRight {
+    Reset,
+    Receive,
+    Notify,
+    Call,
+    Reply,
+    Grant,
+}
+
+impl NotifyRights {
+    pub const NOTIFY_ONLY: Self = Self { can_reset: false, can_receive: false, can_notify: true };
+    pub const ALL_NOTIFY: Self = Self { can_reset: true, can_receive: true, can_notify: true };
+
+    /// `NotifyRights.confers`: `Call`, `Reply`, and `Grant` are unconditionally `false`.
+    pub fn confers(self, right: CapRight) -> bool {
+        match right {
+            CapRight::Reset => self.can_reset,
+            CapRight::Receive => self.can_receive,
+            CapRight::Notify => self.can_notify,
+            CapRight::Call | CapRight::Reply | CapRight::Grant => false,
+        }
+    }
+
+    /// Bit-subset attenuation order (`child <= parent`).
+    pub fn attenuates(self, parent: Self) -> bool {
+        (!self.can_reset || parent.can_reset)
+            && (!self.can_receive || parent.can_receive)
+            && (!self.can_notify || parent.can_notify)
+    }
+}
+
+/// seL4-asymmetric `NotifyCap` (`PanZk.Bushel.IdealVat.NotifyCap`): authorizes depositing
+/// `badge` bits covered by `badge_mask` into `target`'s `@confluent` mailbox with `0` anchor
+/// touches, and NEVER confers `Call`, `Reply`, or `Grant`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotifyCap {
+    pub target: CellId,
+    pub rights: NotifyRights,
+    pub badge_mask: u64,
+}
+
+impl NotifyCap {
+    pub fn attenuates(&self, parent: &Self) -> bool {
+        self.target == parent.target
+            && self.rights.attenuates(parent.rights)
+            && (self.badge_mask & parent.badge_mask) == self.badge_mask
+    }
+
+    /// Attenuate this `NotifyCap` by narrowing rights and masking `badge_mask` (never amplifies).
+    pub fn attenuate(&self, rights: NotifyRights, badge_mask: u64) -> Option<Self> {
+        let child = Self { target: self.target, rights, badge_mask };
+        if child.attenuates(self) { Some(child) } else { None }
+    }
+
+    pub fn confers(&self, right: CapRight) -> bool {
+        self.rights.confers(right)
+    }
+
+    pub fn admits_signal(&self, target: CellId, badge: u64) -> bool {
+        self.target == target && self.rights.can_notify && (badge & self.badge_mask) == badge
+    }
+}
 
 const HASH_DOMAIN: u8 = 0x1F;
 
@@ -903,12 +1045,21 @@ pub fn table_digest(table: &[MethodEntry]) -> Digest50 {
 }
 
 /// The state of a class object (`PanZk.Bushel.MetaState`).
+/// Strictly anchor-free: mutable ordering custody lives per-cell in `BushelHost::anchors`
+/// keyed by `CellId = (BushelId, InstanceId)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetaState {
     pub vk: Digest50,
     pub floor_spec: Digest50,
     pub controller: PrincipalId,
-    pub anchor_domain: OrderingDomain,
+    /// Advisory default ordering domain for newly created cells of this class.
+    pub default_domain: Option<OrderingDomain>,
+    /// Minimum certification grade required for conservation turns of this class.
+    pub min_conservation_grade: CertGrade,
+    /// Optional pinned `SVB6` residual membrane book digest (`IssuerHook` / Token Hook)
+    /// discharged on `DRGLINK/BUS/v1` whenever any `MixedJoint` / `CoReceipt` moves non-zero
+    /// delta for this `AssetId`.
+    pub transfer_hook: Option<Digest50>,
     pub method_table: Vec<MethodEntry>,
     /// The digest of the schema the states of the class's instances are committed under.
     pub layout: Digest50,
@@ -922,7 +1073,21 @@ impl MetaState {
         v.extend_from_slice(&self.vk);
         v.extend_from_slice(&self.floor_spec);
         v.extend_from_slice(&self.controller.to_le_bytes());
-        v.extend_from_slice(&self.anchor_domain.bytes());
+        match self.default_domain {
+            Some(dom) => {
+                v.push(1);
+                v.extend_from_slice(&dom.bytes());
+            }
+            None => v.push(0),
+        }
+        v.extend_from_slice(&self.min_conservation_grade.bytes());
+        match self.transfer_hook {
+            Some(hook) => {
+                v.push(1);
+                v.extend_from_slice(&hook);
+            }
+            None => v.push(0),
+        }
         v.extend_from_slice(&table_digest(&self.method_table));
         v.extend_from_slice(&self.layout);
         v.extend_from_slice(&self.layout_epoch.to_le_bytes());
@@ -934,7 +1099,12 @@ impl MetaState {
 pub enum MetaOp {
     /// Replace the method table and name the layout its instances are committed under.
     UpgradeVk { new_table: Vec<MethodEntry>, new_layout: Digest50, cert: Vec<u8> },
-    Migrate { to: OrderingDomain },
+    /// Update the advisory default ordering domain for future cells (never freezes live cells).
+    SetDefaultDomain { to: Option<OrderingDomain> },
+    /// Pin or clear the class's `SVB6` `IssuerHook` (Token Hook) verifying key digest.
+    SetTransferHook { hook: Option<Digest50> },
+    /// Update the class's minimum certification grade for conservation turns.
+    SetMinConservationGrade { grade: CertGrade },
 }
 
 /// `PanZk.Bushel.MetaRefusal`.
@@ -986,11 +1156,23 @@ pub fn meta_step<F: FloorChecker>(floor: &F, ctx: &AuthCtx, s: &MetaState, op: &
             };
             StepOutcome::Accepted(MetaState { vk, method_table: new_table.clone(), layout: *new_layout, layout_epoch, ..s.clone() })
         }
-        MetaOp::Migrate { to } => {
+        MetaOp::SetDefaultDomain { to } => {
             if ctx.acts_for(META_MIGRATE_BIT) != s.controller {
                 return StepOutcome::Refused(MetaRefusal::UnauthorizedCaller);
             }
-            StepOutcome::Accepted(MetaState { anchor_domain: *to, ..s.clone() })
+            StepOutcome::Accepted(MetaState { default_domain: *to, ..s.clone() })
+        }
+        MetaOp::SetTransferHook { hook } => {
+            if ctx.acts_for(META_TRANSFER_HOOK_BIT) != s.controller {
+                return StepOutcome::Refused(MetaRefusal::UnauthorizedCaller);
+            }
+            StepOutcome::Accepted(MetaState { transfer_hook: *hook, ..s.clone() })
+        }
+        MetaOp::SetMinConservationGrade { grade } => {
+            if ctx.acts_for(META_MIN_GRADE_BIT) != s.controller {
+                return StepOutcome::Refused(MetaRefusal::UnauthorizedCaller);
+            }
+            StepOutcome::Accepted(MetaState { min_conservation_grade: *grade, ..s.clone() })
         }
     }
 }
@@ -1328,8 +1510,12 @@ pub enum HostOp {
     Tab(TabOp),
     /// Hold the target escrow off-spine. One of its two parties asks.
     Hold,
-    /// Phase one of leaving this anchor: stop ordering the target bushel and release it to `to`.
+    /// Phase one of leaving this anchor: stop ordering ONLY the target cell `(bushel_id, instance_id)`
+    /// and release it to `to` (never freezes sibling cells or the class!).
     Freeze { to: OrderingDomain },
+    /// Move a single cell `(bushel_id, instance_id)` to another ordering domain without touching
+    /// sibling cells or class-level `MetaState`.
+    MigrateCell { to: OrderingDomain },
     /// Pin a `dregg-tab` 24-round `Keccak-256` PayWord root onto an open tab escrow.
     PinPayword(TabPaywordParams),
     /// Settle an aggregated `108 B` `DVCH0001` PayWord voucher on a PayWord-anchored tab escrow.
@@ -1344,7 +1530,10 @@ impl HostOp {
         match self {
             HostOp::Register { genesis, cert } => [&[0u8][..], &genesis.bytes(), cert].concat(),
             HostOp::Meta(MetaOp::UpgradeVk { new_table, new_layout, cert }) => [&[1u8][..], &table_digest(new_table), new_layout, cert].concat(),
-            HostOp::Meta(MetaOp::Migrate { to }) => [&[2u8][..], &to.bytes()].concat(),
+            HostOp::Meta(MetaOp::SetDefaultDomain { to }) => match to {
+                Some(dom) => [&[2u8, 1u8][..], &dom.bytes()].concat(),
+                None => vec![2u8, 0u8],
+            },
             HostOp::OpenTab(p) => [&[3u8][..], &words_bytes(&[p.asset, p.budget, p.grace, p.expiry, p.payer, p.payee])].concat(),
             HostOp::Tab(TabOp::Settle { tick }) => [&[4u8][..], &tick.to_le_bytes()].concat(),
             HostOp::Tab(TabOp::Roll { new_expiry }) => { [&[5u8][..], &new_expiry.to_le_bytes()].concat()
@@ -1357,6 +1546,12 @@ impl HostOp {
             }
             HostOp::PeerExit { cell, value, salt } => { [&[11u8][..], &words_bytes(&[*cell, *value]), &salt[..]].concat()
             }
+            HostOp::Meta(MetaOp::SetTransferHook { hook }) => match hook {
+                Some(h) => [&[12u8, 1u8][..], &h[..]].concat(),
+                None => vec![12u8, 0u8],
+            },
+            HostOp::Meta(MetaOp::SetMinConservationGrade { grade }) => [&[13u8][..], &grade.bytes()].concat(),
+            HostOp::MigrateCell { to } => [&[14u8][..], &to.bytes()].concat(),
         }
     }
 }
@@ -1946,8 +2141,12 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     heads: Vec<Digest50>,
     /// The escrows held off-spine, with what this host has seen of each session.
     holds: BTreeMap<(BushelId, InstanceId), OffSpineSession>,
-    /// The migration epoch and phase of each bushel on this host.
-    anchors: BTreeMap<BushelId, AnchorSlot>,
+    /// Per-cell ordering domain, migration epoch, and freeze phase (`PanZk.Bushel.CellAnchorRecord`),
+    /// strictly keyed by `CellId = (BushelId, InstanceId)` so freezing/migrating one cell NEVER
+    /// freezes sibling cells or the class.
+    anchors: BTreeMap<CellId, AnchorSlot>,
+    /// Verified `SVB6` `SemDsl` issuer transfer-hook books indexed by `vk_digest` (`MetaState.transfer_hook`).
+    issuer_hooks: BTreeMap<Digest50, SemDslMembraneVk>,
     /// The ordering domain this host is the anchor of.
     home: OrderingDomain,
     /// The capabilities each object holds in its slots.
@@ -2021,6 +2220,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             heads: Vec::new(),
             holds: BTreeMap::new(),
             anchors: BTreeMap::new(),
+            issuer_hooks: BTreeMap::new(),
             home: OrderingDomain::LocalPeer,
             caps: CapTable::new(),
             consumed_discharges: BTreeSet::new(),
@@ -2457,15 +2657,45 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         (0, vacant_commit(b, i))
     }
 
-    /// The ordering domain a call on this target is verified against: the class's own for an
-    /// upgrade, the bushel's for one of its instances, and the host's own log for a registration
-    /// and for a migration. Leaving a domain never waits on the domain being left.
+    /// Register a verified `SVB6` `SemDsl` issuer transfer-hook book (`MetaState.transfer_hook`),
+    /// returning its canonical `50 B` verifying-key digest.
+    pub fn register_issuer_hook(&mut self, vk: SemDslMembraneVk) -> Digest50 {
+        let digest = vk.vk_digest;
+        self.issuer_hooks.insert(digest, vk);
+        digest
+    }
+
+    /// Look up a registered `SVB6` issuer transfer-hook book by its `50 B` digest.
+    pub fn issuer_hook(&self, digest: &Digest50) -> Option<&SemDslMembraneVk> {
+        self.issuer_hooks.get(digest)
+    }
+
+    /// Effective ordering domain of cell `(bushel_id, instance_id)`: per-cell `AnchorSlot.domain`
+    /// if bound, falling back to the class's advisory `default_domain` (or `LocalPeer`).
+    pub fn cell_domain(&self, bushel_id: BushelId, instance_id: InstanceId) -> OrderingDomain {
+        if let Some(slot) = self.anchors.get(&(bushel_id, instance_id)) {
+            return slot.domain;
+        }
+        let class_id = if bushel_id == META_BUSHEL_ID { instance_id } else { bushel_id };
+        self.classes
+            .get(&class_id)
+            .and_then(|c| c.0.default_domain)
+            .unwrap_or(OrderingDomain::LocalPeer)
+    }
+
+    /// The ordering domain a call on this target is verified against: strictly per-cell for
+    /// instance operations, and `LocalPeer` for registration, class metadata updates, or leaving
+    /// a domain (`MigrateCell`). Leaving a domain never waits on the domain being left.
     fn domain_of(&self, call: &SignedCall<A::Folded>) -> OrderingDomain {
-        if matches!(call.op, HostOp::Register { .. } | HostOp::Meta(MetaOp::Migrate { .. })) {
+        if matches!(
+            call.op,
+            HostOp::Register { .. }
+                | HostOp::Meta(MetaOp::SetDefaultDomain { .. })
+                | HostOp::MigrateCell { .. }
+        ) {
             return OrderingDomain::LocalPeer;
         }
-        let class = if call.bushel_id == META_BUSHEL_ID { call.instance_id } else { call.bushel_id };
-        self.classes.get(&class).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain)
+        self.cell_domain(call.bushel_id, call.instance_id)
     }
 
     /// Build the verified context of a call at the live anchor era, or say why there is none.
@@ -2682,7 +2912,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Err(f) => return refuse(self, call.caller, root_era, Refusal::Auth(f)),
         };
         let era = ctx.verified_era;
-        if self.frozen(if b == META_BUSHEL_ID { i } else { b }) {
+        if b != META_BUSHEL_ID && self.frozen_cell(b, i) {
             return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::Frozen));
         }
         let presented_discharges: Vec<(PrincipalId, u64)> = ctx.discharges.iter().map(DischargeToken::key).collect();
@@ -2721,8 +2951,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     return refuse(self, ctx.caller, era, reason);
                 }
                 let next = state_commit(b, i, 1, &genesis.bytes());
+                let dom = genesis.default_domain.unwrap_or(OrderingDomain::LocalPeer);
                 self.classes.insert(i, (genesis.clone(), 1));
-                accept(self, next, Vec::new(), genesis.anchor_domain)
+                accept(self, next, Vec::new(), dom)
             }
             HostOp::Meta(op) => {
                 let Some((ms, _)) = self.classes.get(&i).filter(|_| b == META_BUSHEL_ID) else {
@@ -2732,7 +2963,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     StepOutcome::Refused(r) => refuse(self, ctx.caller, era, Refusal::Meta(r)),
                     StepOutcome::Accepted(ms2) => {
                         let next = state_commit(b, i, seq + 1, &ms2.bytes());
-                        let dom = ms2.anchor_domain;
+                        let dom = ms2.default_domain.unwrap_or(OrderingDomain::LocalPeer);
                         self.classes.insert(i, (ms2, seq + 1));
                         accept(self, next, Vec::new(), dom)
                     }
@@ -2764,8 +2995,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     payee: p.payee,
                 };
                 let next = state_commit(b, i, 1, &words_bytes(&ts.cells()));
+                let cell_dom = self.classes.get(&b).and_then(|c| c.0.default_domain).unwrap_or(self.home);
                 self.tabs.insert((b, i), (ts, 1));
-                accept(self, next, vec![AssetDelta { asset: p.asset, delta: p.budget }], domain)
+                self.anchors.entry((b, i)).or_insert(AnchorSlot { domain: cell_dom, epoch: 0, frozen_to: None });
+                accept(self, next, vec![AssetDelta { asset: p.asset, delta: p.budget }], cell_dom)
             }
             HostOp::PeerExit { .. } => Err(HostError::WrongOp),
             HostOp::Hold => {
@@ -2786,18 +3019,66 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 accept(self, next, Vec::new(), domain)
             }
             HostOp::Freeze { to } => {
-                let Some((ms, _)) = self.classes.get(&i).filter(|_| b == META_BUSHEL_ID && i != META_BUSHEL_ID) else {
+                let Some((ms, _)) = self.classes.get(&b).filter(|_| b != META_BUSHEL_ID) else {
                     return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
-                if ctx.acts_for_self((META_BUSHEL_ID, i), META_MIGRATE_BIT) != ms.controller {
+                let tab_opt = self.tabs.get(&(b, i)).copied();
+                let is_known_cell = tab_opt.is_some()
+                    || self.class_instances.contains_key(&(b, i))
+                    || self.agents.contains((b, i));
+                if !is_known_cell {
+                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                }
+                let acting = ctx.acts_for_self((b, i), META_MIGRATE_BIT);
+                let authorized = acting == ms.controller || tab_opt.is_some_and(|(ts, _)| acting == ts.payer);
+                if !authorized {
                     return refuse(self, ctx.caller, era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
                 }
-                let ms = ms.clone();
-                let next = state_commit(b, i, seq + 1, &ms.bytes());
-                let dom = ms.anchor_domain;
-                self.classes.insert(i, (ms, seq + 1));
-                self.anchors.entry(i).or_default().frozen_to = Some(*to);
+                let dom = self.cell_domain(b, i);
+                let next = if let Some((ts, tseq)) = tab_opt {
+                    let n = state_commit(b, i, tseq + 1, &self.tab_commit_bytes(b, i, &ts));
+                    self.tabs.insert((b, i), (ts, tseq + 1));
+                    n
+                } else {
+                    commit
+                };
+                let slot = self
+                    .anchors
+                    .entry((b, i))
+                    .or_insert(AnchorSlot { domain: dom, epoch: 0, frozen_to: None });
+                slot.domain = dom;
+                slot.frozen_to = Some(*to);
                 accept(self, next, Vec::new(), dom)
+            }
+            HostOp::MigrateCell { to } => {
+                let Some((ms, _)) = self.classes.get(&b).filter(|_| b != META_BUSHEL_ID) else {
+                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                };
+                let tab_opt = self.tabs.get(&(b, i)).copied();
+                let is_known_cell = tab_opt.is_some()
+                    || self.class_instances.contains_key(&(b, i))
+                    || self.agents.contains((b, i));
+                if !is_known_cell {
+                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                }
+                let acting = ctx.acts_for_self((b, i), META_MIGRATE_BIT);
+                let authorized = acting == ms.controller || tab_opt.is_some_and(|(ts, _)| acting == ts.payer);
+                if !authorized {
+                    return refuse(self, ctx.caller, era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
+                }
+                let next = if let Some((ts, tseq)) = tab_opt {
+                    let n = state_commit(b, i, tseq + 1, &self.tab_commit_bytes(b, i, &ts));
+                    self.tabs.insert((b, i), (ts, tseq + 1));
+                    n
+                } else {
+                    commit
+                };
+                let slot = self
+                    .anchors
+                    .entry((b, i))
+                    .or_insert(AnchorSlot { domain: *to, epoch: 0, frozen_to: None });
+                slot.domain = *to;
+                accept(self, next, Vec::new(), *to)
             }
             HostOp::PinPayword(p) => {
                 let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
@@ -2900,10 +3181,18 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
     }
 
-    /// Move a bushel to another ordering domain.
-    pub fn migrate_bushel(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
+    /// Move a single cell `(bushel_id, instance_id)` to another ordering domain.
+    pub fn migrate_cell(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
         match call.op {
-            HostOp::Meta(MetaOp::Migrate { .. }) => self.submit(call),
+            HostOp::MigrateCell { .. } => self.submit(call),
+            _ => Err(HostError::WrongOp),
+        }
+    }
+
+    /// Pin or clear a class's `SVB6` `IssuerHook` (Token Hook) book digest (`MetaOp::SetTransferHook`).
+    pub fn set_bushel_transfer_hook(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
+        match call.op {
+            HostOp::Meta(MetaOp::SetTransferHook { .. }) => self.submit(call),
             _ => Err(HostError::WrongOp),
         }
     }
@@ -2924,10 +3213,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     ) -> Result<Submitted, HostError> {
         let commit = self.target_commit(bushel_id, instance_id);
         let caller = self.paywords.get(&(bushel_id, instance_id)).map_or(0, |a| a.worker);
-        if self.frozen(bushel_id) {
+        if self.frozen_cell(bushel_id, instance_id) {
             return Ok(self.refused(bushel_id, instance_id, commit, caller, Refusal::Migration(MigrationRefusal::Frozen)));
         }
-        let domain = self.classes.get(&bushel_id).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let domain = self.cell_domain(bushel_id, instance_id);
         let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
             Freshness::Fresh => None,
             Freshness::Stale { lag_eras } => Some(lag_eras),
@@ -3216,42 +3505,69 @@ impl Settlement {
 // Leaving a live anchor
 // ---------------------------------------------------------------------------------------------
 
-/// `PanZk.Bushel.AnchorSlot`: the migration epoch this host last saw of a bushel, and whether it
-/// has released the bushel and to whom. A live bushel has `frozen_to == None`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// `PanZk.Bushel.CellAnchorRecord`: the per-cell ordering domain, migration epoch this host
+/// last saw of `(bushel_id, instance_id)`, and whether this host has released ONLY that cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AnchorSlot {
+    domain: OrderingDomain,
     epoch: u64,
     frozen_to: Option<OrderingDomain>,
 }
 
-/// `PanZk.Bushel.FinalityReceipt`: what a frozen anchor issues.
+impl Default for AnchorSlot {
+    fn default() -> Self {
+        Self { domain: OrderingDomain::LocalPeer, epoch: 0, frozen_to: None }
+    }
+}
+
+/// `PanZk.Bushel.FinalityReceipt`: what a frozen anchor issues for one migrated cell `CellId`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FinalityReceipt {
     pub bushel_id: BushelId,
+    pub instance_id: InstanceId,
     pub source: OrderingDomain,
     pub target: OrderingDomain,
-    /// The commitment of the frozen bushel: its class object and every instance.
+    /// The commitment of the single frozen cell `(bushel_id, instance_id)`.
     pub commit: Digest50,
     pub epoch: u64,
 }
 
-/// A bushel as it leaves an anchor: the class object and its instances, each with its sequence
-/// number and whether it is held off-spine.
+/// A single cell `(bushel_id, instance_id)` as it leaves an anchor: its class descriptor (to
+/// bootstrap an anchor that has not seen the class yet) and ONLY this cell's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BushelSnapshot {
+pub struct CellSnapshot {
+    pub bushel_id: BushelId,
+    pub instance_id: InstanceId,
     pub class: MetaState,
     pub class_seq: u64,
-    pub tabs: Vec<(InstanceId, TabState, u64, bool)>,
+    pub tab: Option<(TabState, u64, bool)>,
+    pub class_instance: Option<Digest50>,
 }
 
-impl BushelSnapshot {
-    pub fn commit(&self, bushel_id: BushelId) -> Digest50 {
-        let mut tabs = Vec::new();
-        for (instance_id, state, seq, held) in &self.tabs {
-            tabs.extend_from_slice(&words_bytes(&[*instance_id, *seq, *held as u64]));
-            tabs.extend_from_slice(&words_bytes(&state.cells()));
+impl CellSnapshot {
+    pub fn commit(&self) -> Digest50 {
+        let mut cell_bytes = Vec::new();
+        if let Some((state, seq, held)) = &self.tab {
+            cell_bytes.push(1);
+            cell_bytes.extend_from_slice(&words_bytes(&[*seq, *held as u64]));
+            cell_bytes.extend_from_slice(&words_bytes(&state.cells()));
+        } else {
+            cell_bytes.push(0);
         }
-        digest50(b"bushel.migrate.snapshot", &[&words_bytes(&[bushel_id, self.class_seq]), &self.class.bytes(), &tabs])
+        if let Some(ci) = &self.class_instance {
+            cell_bytes.push(1);
+            cell_bytes.extend_from_slice(ci);
+        } else {
+            cell_bytes.push(0);
+        }
+        digest50(
+            b"bushel.migrate.cell_snapshot.v1",
+            &[
+                &words_bytes(&[self.bushel_id, self.instance_id, self.class_seq]),
+                &self.class.bytes(),
+                &cell_bytes,
+            ],
+        )
     }
 }
 
@@ -3261,10 +3577,10 @@ pub trait FinalityOracle {
     fn finalized(&self, receipt: &FinalityReceipt) -> bool;
 }
 
-/// A host answers for itself: the receipt is the one its frozen slot has now.
+/// A host answers for itself: the receipt is the one its frozen cell slot has now.
 impl<A: CallAuthenticator, F: FloorChecker> FinalityOracle for BushelHost<A, F> {
     fn finalized(&self, receipt: &FinalityReceipt) -> bool {
-        self.finality_receipt(receipt.bushel_id) == Some(*receipt)
+        self.finality_receipt(receipt.bushel_id, receipt.instance_id) == Some(*receipt)
     }
 }
 
@@ -3308,8 +3624,65 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         Some(session.held_at_era.min(init_era).min(now_era))
     }
 
-    fn frozen(&self, bushel_id: BushelId) -> bool {
-        self.anchors.get(&bushel_id).is_some_and(|a| a.frozen_to.is_some())
+    pub(super) fn frozen_cell(&self, bushel_id: BushelId, instance_id: InstanceId) -> bool {
+        self.anchors
+            .get(&(bushel_id, instance_id))
+            .is_some_and(|a| a.frozen_to.is_some())
+    }
+
+    /// Enforce `MetaState.transfer_hook` (`IssuerHook` / Token Hooks) over every non-zero delta
+    /// moved by a `MixedJoint` or `CoReceipt` turn: whenever an `AssetId` (`BushelId`) class pins
+    /// `transfer_hook = Some(hook_digest)`, the turn MUST carry a verified `DRGLINK/BUS/v1`-linked
+    /// `SVB6` residual membrane discharge of `hook_digest`.
+    pub fn verify_issuer_hooks_for_deltas(
+        &self,
+        deltas: &[AssetDelta],
+        discharges: &[crate::co_receipt::IssuerHookDischarge],
+        sem_bus_discharge: Option<&crate::co_receipt::SemBusPredicateDischarge>,
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
+    ) -> Result<(), HostError> {
+        let mut checked_assets = BTreeSet::new();
+        for d in deltas {
+            if d.delta == 0 || !checked_assets.insert(d.asset) {
+                continue;
+            }
+            let Some(hook_digest) = self.classes.get(&d.asset).and_then(|c| c.0.transfer_hook) else {
+                continue;
+            };
+            let Some(vk) = self.issuer_hooks.get(&hook_digest) else {
+                return Err(HostError::PeerDisagrees {
+                    what: "issuer transfer hook book not registered on host",
+                });
+            };
+            let matched_dedicated = discharges.iter().find(|h| {
+                h.asset == d.asset
+                    && h.stmt.vk_digest == hook_digest
+                    && h.stmt.bus_commit48 == h.commit48
+            });
+            if let Some(h) = matched_dedicated {
+                verify_semdsl_membrane_fill_with_mode(vk, &h.stmt, profile, mode, &h.proof)
+                    .map_err(|_| HostError::PeerDisagrees {
+                        what: "invalid issuer transfer hook SVB6 residual membrane proof",
+                    })?;
+                continue;
+            }
+            if let Some(sbd) = sem_bus_discharge {
+                if let crate::co_receipt::SemBusDischargePayload::SemDslBook { stmt, proof } = &sbd.payload {
+                    if stmt.vk_digest == hook_digest && stmt.bus_commit48 == sbd.commit48 {
+                        verify_semdsl_membrane_fill_with_mode(vk, stmt, profile, mode, proof)
+                            .map_err(|_| HostError::PeerDisagrees {
+                                what: "invalid issuer transfer hook SVB6 residual membrane proof",
+                            })?;
+                        continue;
+                    }
+                }
+            }
+            return Err(HostError::PeerDisagrees {
+                what: "missing issuer transfer hook discharge for hook-pinned asset",
+            });
+        }
+        Ok(())
     }
 
     fn refused(&mut self, bushel_id: BushelId, instance_id: InstanceId, commit: Digest50, caller: PrincipalId, reason: Refusal) -> Submitted {
@@ -3353,7 +3726,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
             return Ok(Err((commit, Refusal::Auth(AuthFailure::UnknownTarget))));
         };
-        if self.frozen(b) {
+        if self.frozen_cell(b, i) {
             return Ok(Err((commit, Refusal::Migration(MigrationRefusal::Frozen))));
         }
         if !self.holds.contains_key(&(b, i)) {
@@ -3528,8 +3901,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 return Err(HostError::PeerDisagrees { what: "co-receipt expired" });
             }
         }
-        if self.frozen(co.bushel_id) {
-            return Err(HostError::PeerDisagrees { what: "bushel frozen" });
+        if self.frozen_cell(co.bushel_id, co.instance_id) {
+            return Err(HostError::PeerDisagrees { what: "cell frozen" });
         }
         if co.profile != self.zk_profile {
             return Err(HostError::PeerDisagrees { what: "co-receipt proof profile" });
@@ -3538,6 +3911,17 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let leg_b_circuit = self.resolve_bushel_leg_circuit(co.bushel_id, &fill.leg_b_vk)?;
         crate::co_receipt::verify_co_receipt_pair_with_circuits(co, fill, leg_a_circuit, leg_b_circuit)
             .map_err(|_| HostError::PeerDisagrees { what: "co-receipt proof or balance" })?;
+
+        let mut all_deltas = Vec::with_capacity(co.delta_a.len() + fill.delta_b.len());
+        all_deltas.extend_from_slice(&co.delta_a);
+        all_deltas.extend_from_slice(&fill.delta_b);
+        self.verify_issuer_hooks_for_deltas(
+            &all_deltas,
+            &fill.issuer_hook_discharges,
+            fill.sem_bus_discharge.as_ref(),
+            co.profile,
+            co.mode,
+        )?;
 
         // Pre-validate optional CapHandoff before mutating any state or journal (all-or-nothing atomicity).
         if let Some(handoff) = &co.cap_handoff {
@@ -3589,16 +3973,24 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if !self.classes.contains_key(&bushel_id) {
             return Err(ClassTurnRefusal::UnknownClass);
         }
-        if self.frozen(bushel_id) {
+        if self.frozen_cell(bushel_id, instance_id) {
             return Err(ClassTurnRefusal::Frozen);
         }
         if !self.genesis_admits(bushel_id, instance_id, None, &genesis) {
             return Err(ClassTurnRefusal::GenesisMismatch);
         }
+        let cell_dom = self
+            .classes
+            .get(&bushel_id)
+            .and_then(|c| c.0.default_domain)
+            .unwrap_or(self.home);
         match self.class_instances.entry((bushel_id, instance_id)) {
             std::collections::btree_map::Entry::Occupied(_) => Err(ClassTurnRefusal::Replayed),
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(genesis);
+                self.anchors
+                    .entry((bushel_id, instance_id))
+                    .or_insert(AnchorSlot { domain: cell_dom, epoch: 0, frozen_to: None });
                 Ok(())
             }
         }
@@ -3667,7 +4059,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let Some((ms, _)) = self.classes.get(&turn.bushel_id) else {
             return Err(ClassTurnRefusal::UnknownClass);
         };
-        if self.frozen(turn.bushel_id) {
+        if self.frozen_cell(turn.bushel_id, turn.instance_id) {
             return Err(ClassTurnRefusal::Frozen);
         }
         let floor_spec = ms.floor_spec;
@@ -3760,8 +4152,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 return Err(HostError::PeerDisagrees { what: "batch co-receipt expired" });
             }
         }
-        if batch.edges.iter().any(|e| self.frozen(e.co_receipt.bushel_id)) {
-            return Err(HostError::PeerDisagrees { what: "bushel frozen" });
+        if batch.edges.iter().any(|e| self.frozen_cell(e.co_receipt.bushel_id, e.co_receipt.instance_id)) {
+            return Err(HostError::PeerDisagrees { what: "cell frozen" });
         }
         if batch.edges.iter().any(|e| e.co_receipt.profile != self.zk_profile) {
             return Err(HostError::PeerDisagrees { what: "batch co-receipt proof profile" });
@@ -3772,6 +4164,17 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             })
         })
         .map_err(|_| HostError::PeerDisagrees { what: "batch co-receipt proof, clearing or balance" })?;
+        for e in &batch.edges {
+            let mut edge_deltas = e.co_receipt.delta_a.clone();
+            edge_deltas.extend_from_slice(&e.fill.delta_b);
+            self.verify_issuer_hooks_for_deltas(
+                &edge_deltas,
+                &e.fill.issuer_hook_discharges,
+                e.fill.sem_bus_discharge.as_ref(),
+                e.co_receipt.profile,
+                e.co_receipt.mode,
+            )?;
+        }
         batch
             .verify_matcher_fee(&trades)
             .map_err(|_| HostError::PeerDisagrees { what: "batch matcher fee claim" })?;
@@ -3840,7 +4243,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let Some((ts, seq)) = self.tabs.get(&(b, i)).copied() else {
             return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::UnknownTarget));
         };
-        if self.frozen(b) {
+        if self.frozen_cell(b, i) {
             return self.refused(b, i, commit, caller, Refusal::Migration(MigrationRefusal::Frozen));
         }
         let Some(base_commit) = self.holds.get(&(b, i)).map(|session| session.base_commit) else {
@@ -3852,7 +4255,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if !unanimous {
             return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotUnanimous));
         }
-        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let domain = self.cell_domain(b, i);
         let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
             Freshness::Fresh => None,
             Freshness::Stale { lag_eras } => Some(lag_eras),
@@ -3912,7 +4315,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let Some((ts0, seq0)) = self.tabs.get(&(b, i)).copied() else {
             return Ok(self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::UnknownTarget)));
         };
-        if self.frozen(b) {
+        if self.frozen_cell(b, i) {
             return Ok(self.refused(b, i, commit, caller, Refusal::Migration(MigrationRefusal::Frozen)));
         }
         let Some(session_snapshot) = self.holds.get(&(b, i)) else {
@@ -3927,7 +4330,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             .map_or(session_snapshot.held_at_era, |c| { session_snapshot.held_at_era.min(c)
             })
             .min(self.anchor.root_era);
-        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let domain = self.cell_domain(b, i);
         let (mut ts, mut seq, mut deltas, mut stale) = (ts0, seq0, Vec::new(), None);
         let mut pending_discharges = BTreeSet::new();
         for call in calls {
@@ -3981,85 +4384,107 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         })))
     }
 
-    /// The migration epoch this host last saw of a bushel.
-    pub fn anchor_epoch(&self, bushel_id: BushelId) -> u64 {
-        self.anchors.get(&bushel_id).map_or(0, |a| a.epoch)
+    /// The migration epoch this host last saw of cell `(bushel_id, instance_id)`.
+    pub fn anchor_epoch(&self, bushel_id: BushelId, instance_id: InstanceId) -> u64 {
+        self.anchors.get(&(bushel_id, instance_id)).map_or(0, |a| a.epoch)
     }
 
-    /// Whether this host has released the bushel.
-    pub fn is_frozen(&self, bushel_id: BushelId) -> bool {
-        self.frozen(bushel_id)
+    /// Whether this host has released cell `(bushel_id, instance_id)`.
+    pub fn is_frozen(&self, bushel_id: BushelId, instance_id: InstanceId) -> bool {
+        self.frozen_cell(bushel_id, instance_id)
     }
 
-    fn snapshot(&self, bushel_id: BushelId) -> Option<BushelSnapshot> {
+    fn cell_snapshot(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<CellSnapshot> {
         let (class, class_seq) = self.classes.get(&bushel_id)?;
-        let tabs = self
+        let tab = self
             .tabs
-            .range((bushel_id, 0)..=(bushel_id, u64::MAX))
-            .map(|(&(_, instance_id), &(state, seq))| { (instance_id, state, seq, self.holds.contains_key(&(bushel_id, instance_id)))
-            })
-            .collect();
-        Some(BushelSnapshot { class: class.clone(), class_seq: *class_seq, tabs })
+            .get(&(bushel_id, instance_id))
+            .map(|&(state, seq)| (state, seq, self.holds.contains_key(&(bushel_id, instance_id))));
+        let class_instance = self.class_instances.get(&(bushel_id, instance_id)).copied();
+        if tab.is_none() && class_instance.is_none() && !self.agents.contains((bushel_id, instance_id)) {
+            return None;
+        }
+        Some(CellSnapshot {
+            bushel_id,
+            instance_id,
+            class: class.clone(),
+            class_seq: *class_seq,
+            tab,
+            class_instance,
+        })
     }
 
-    /// The finality receipt of a bushel this host has frozen (`AnchorWorld.finality`); `None`
-    /// while the bushel is live here.
-    pub fn finality_receipt(&self, bushel_id: BushelId) -> Option<FinalityReceipt> {
-        let slot = self.anchors.get(&bushel_id)?;
+    /// The finality receipt of a cell `(bushel_id, instance_id)` this host has frozen
+    /// (`AnchorWorld.finality`); `None` while the cell is live here.
+    pub fn finality_receipt(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<FinalityReceipt> {
+        let slot = self.anchors.get(&(bushel_id, instance_id))?;
         let target = slot.frozen_to?;
-        let snapshot = self.snapshot(bushel_id)?;
-        Some(FinalityReceipt { bushel_id, source: snapshot.class.anchor_domain, target, commit: snapshot.commit(bushel_id), epoch: slot.epoch })
+        let snapshot = self.cell_snapshot(bushel_id, instance_id)?;
+        Some(FinalityReceipt {
+            bushel_id,
+            instance_id,
+            source: slot.domain,
+            target,
+            commit: snapshot.commit(),
+            epoch: slot.epoch,
+        })
     }
 
-    /// The state of a bushel this host has frozen, to carry to the target with the receipt.
-    pub fn frozen_snapshot(&self, bushel_id: BushelId) -> Option<BushelSnapshot> {
-        if self.frozen(bushel_id) { self.snapshot(bushel_id) } else { None }
+    /// The state of a single cell this host has frozen, to carry to the target with the receipt.
+    pub fn frozen_snapshot(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<CellSnapshot> {
+        if self.frozen_cell(bushel_id, instance_id) {
+            self.cell_snapshot(bushel_id, instance_id)
+        } else {
+            None
+        }
     }
 
-    /// Phase two of a migration (`migStep` of `activateOnTarget`): start ordering a bushel a
-    /// source has frozen for this host. The receipt must name this host's home, the source must
-    /// have issued it, this host must not have seen its epoch, and the snapshot must be the one
-    /// it commits to. One journal entry is appended, accepted or refused; the caller of a
-    /// refusal is the snapshot's controller.
-    pub fn activate_on_target<O: FinalityOracle>(&mut self, receipt: &FinalityReceipt, snapshot: &BushelSnapshot, source: &O) -> Submitted {
-        let b = receipt.bushel_id;
-        let commit = self.target_commit(META_BUSHEL_ID, b);
+    /// Phase two of a per-cell migration (`multiCellMigStep` of `activateOnTarget`): start
+    /// ordering ONLY cell `(receipt.bushel_id, receipt.instance_id)` that a source froze for this
+    /// host, leaving all sibling cells on both anchors untouched!
+    pub fn activate_on_target<O: FinalityOracle>(&mut self, receipt: &FinalityReceipt, snapshot: &CellSnapshot, source: &O) -> Submitted {
+        let (b, i) = (receipt.bushel_id, receipt.instance_id);
+        let commit = self.target_commit(b, i);
         let reason = if b == META_BUSHEL_ID || receipt.target != self.home {
             Some(MigrationRefusal::WrongTarget)
         } else if !source.finalized(receipt) {
             Some(MigrationRefusal::NoFinality)
-        } else if self.anchor_epoch(b) > receipt.epoch {
+        } else if self.anchor_epoch(b, i) > receipt.epoch {
             Some(MigrationRefusal::StaleEpoch)
-        } else if snapshot.commit(b) != receipt.commit || snapshot.class.anchor_domain != receipt.source {
+        } else if snapshot.bushel_id != b || snapshot.instance_id != i || snapshot.commit() != receipt.commit {
             Some(MigrationRefusal::SnapshotMismatch)
         } else {
             None
         };
         if let Some(reason) = reason {
-            return self.refused(META_BUSHEL_ID, b, commit, snapshot.class.controller, Refusal::Migration(reason));
+            return self.refused(b, i, commit, snapshot.class.controller, Refusal::Migration(reason));
         }
-        let class = MetaState { anchor_domain: receipt.target, ..snapshot.class.clone() };
-        let seq = snapshot.class_seq + 1;
-        let next_commit = state_commit(META_BUSHEL_ID, b, seq, &class.bytes());
-        let old: Vec<(BushelId, InstanceId)> = self.tabs.range((b, 0)..=(b, u64::MAX)).map(|(key, _)| *key).collect();
-        for key in old {
-            self.tabs.remove(&key);
-            self.holds.remove(&key);
-        }
-        for &(instance_id, state, tab_seq, held) in &snapshot.tabs {
-            self.tabs.insert((b, instance_id), (state, tab_seq));
+        // Bootstrap class metadata if target host hasn't seen class `b` yet (without clobbering existing class state).
+        self.classes.entry(b).or_insert_with(|| (snapshot.class.clone(), snapshot.class_seq));
+        let next_commit = if let Some((state, tab_seq, held)) = snapshot.tab {
+            self.tabs.insert((b, i), (state, tab_seq));
             if held {
                 self.holds.insert(
-                    (b, instance_id),
-                    OffSpineSession::at(tab_seq, tab_commit(b, instance_id, tab_seq, &state), self.anchor.root_era),
+                    (b, i),
+                    OffSpineSession::at(tab_seq, tab_commit(b, i, tab_seq, &state), self.anchor.root_era),
                 );
+            } else {
+                self.holds.remove(&(b, i));
             }
-        }
-        self.classes.insert(b, (class, seq));
-        self.anchors.insert(b, AnchorSlot { epoch: receipt.epoch + 1, frozen_to: None });
+            tab_commit(b, i, tab_seq, &state)
+        } else if let Some(ci) = snapshot.class_instance {
+            self.class_instances.insert((b, i), ci);
+            ci
+        } else {
+            receipt.commit
+        };
+        self.anchors.insert(
+            (b, i),
+            AnchorSlot { domain: receipt.target, epoch: receipt.epoch + 1, frozen_to: None },
+        );
         self.append(LogEntry::Accepted(AcceptedReceipt {
-            bushel_id: META_BUSHEL_ID,
-            instance_id: b,
+            bushel_id: b,
+            instance_id: i,
             nullifier: receipt.commit,
             next_commit,
             deltas: Vec::new(),
@@ -5200,7 +5625,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         {
             return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::UnknownTarget));
         }
-        if self.frozen(b) {
+        if self.frozen_cell(b, i) {
             return self.refused(b, i, commit, caller, Refusal::Migration(MigrationRefusal::Frozen));
         }
         if !params.well_formed() || object.depth() != params.depth || object.root() != genesis.root {
@@ -5209,7 +5634,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if !self.cohort_signed(&params.cohort, &peer_open_message(genesis, &params), cosigs) {
             return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotUnanimous));
         }
-        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let domain = self.cell_domain(b, i);
         let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
             Freshness::Fresh => None,
             Freshness::Stale { lag_eras } => Some(lag_eras),
@@ -5270,7 +5695,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if !later || !unpaid || sync_from_public_leaf_deltas(&mut object, &checkpoint.root, deltas).is_err() {
             return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::BrokenChain));
         }
-        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let domain = self.cell_domain(b, i);
         let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
             Freshness::Fresh => None,
             Freshness::Stale { lag_eras } => Some(lag_eras),
@@ -5334,7 +5759,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let opens = salted_leaf(value, salt) == hold.object.leaf(cell);
         let within = hold.paid.checked_add(value).is_some_and(|paid| paid <= hold.params.escrow);
         let asset = hold.params.asset;
-        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let domain = self.cell_domain(b, i);
         let (ctx, stale) = match self.authenticate_at_era(call, seq, &domain, freeze_era) {
             Ok(v) => v,
             Err(f) => return Ok(self.refused(b, i, commit, caller, Refusal::Auth(f))),
@@ -5864,7 +6289,9 @@ mod tests {
             vk: table_digest(&[]),
             floor_spec: [3u8; 50],
             controller,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
@@ -6079,7 +6506,9 @@ mod tests {
             vk: table_digest(&table),
             floor_spec: [3u8; 50],
             controller: ADMIN,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: table,
             layout: LAYOUT,
             layout_epoch: 0,
@@ -6227,21 +6656,32 @@ mod tests {
     #[test]
     fn a_federation_root_is_usable_within_its_grace_and_the_receipt_says_so() {
         let (mut h, k) = host_with_tab(50);
+        // Open sibling cell `(TAB_BUSHEL, 2)` on `LocalPeer` to verify per-cell isolation!
+        let params2 = TabParams { asset: TAB_BUSHEL, budget: 500, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
+        let open2 = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 2), 0, HostOp::OpenTab(params2));
+        assert!(h.submit(&open2).unwrap().accepted().is_some());
+
         let fed = OrderingDomain::Federation { root_id: [5u8; 50], stale_grace_eras: 3 };
-        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, HostOp::Meta(MetaOp::Migrate { to: fed }));
-        assert_eq!(h.migrate_bushel(&c).unwrap().accepted().unwrap().domain, fed);
-        // Two eras behind: accepted, with the lag on the receipt.
+        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (TAB_BUSHEL, 1), 1, HostOp::MigrateCell { to: fed });
+        assert_eq!(h.migrate_cell(&c).unwrap().accepted().unwrap().domain, fed);
+        assert_eq!(h.cell_domain(TAB_BUSHEL, 1), fed);
+        assert_eq!(h.cell_domain(TAB_BUSHEL, 2), OrderingDomain::LocalPeer);
+
+        // Two eras behind: cell 1 accepted with lag, while sibling cell 2 stays LocalPeer (no lag)!
         h.set_anchor(AnchorView { root_era: 50, now_era: 52 });
-        let c = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 1, HostOp::Tab(TabOp::Roll { new_expiry: 200 }));
+        let c = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Roll { new_expiry: 200 }));
         assert_eq!(h.submit(&c).unwrap().accepted().unwrap().stale_lag_eras, Some(2));
-        // Four eras behind: no context can be built.
+        // Four eras behind: cell 1's federation root is expired, yet sibling cell 2 STILL works!
         h.set_anchor(AnchorView { root_era: 50, now_era: 54 });
-        let c = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Roll { new_expiry: 300 }));
+        let c = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 3, HostOp::Tab(TabOp::Roll { new_expiry: 300 }));
         assert_eq!(h.submit(&c).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::AnchorExpired)));
-        // The controller leaves the dead federation for its own log, and the escrow works again.
-        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 2, HostOp::Meta(MetaOp::Migrate { to: OrderingDomain::LocalPeer }));
-        assert_eq!(h.migrate_bushel(&c).unwrap().accepted().unwrap().domain, OrderingDomain::LocalPeer);
-        let c = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Roll { new_expiry: 300 }));
+        let c2 = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 2), 1, HostOp::Tab(TabOp::Roll { new_expiry: 250 }));
+        assert_eq!(h.submit(&c2).unwrap().accepted().unwrap().stale_lag_eras, None);
+
+        // Cell 1 leaves the dead federation for LocalPeer, and works again!
+        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (TAB_BUSHEL, 1), 3, HostOp::MigrateCell { to: OrderingDomain::LocalPeer });
+        assert_eq!(h.migrate_cell(&c).unwrap().accepted().unwrap().domain, OrderingDomain::LocalPeer);
+        let c = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 4, HostOp::Tab(TabOp::Roll { new_expiry: 300 }));
         assert_eq!(h.submit(&c).unwrap().accepted().unwrap().stale_lag_eras, None);
     }
 
@@ -7008,7 +7448,7 @@ mod tests {
             StepOutcome::Refused(TabRefusal::UnauthorizedCaller)
         );
         assert_eq!(
-            meta_step_on(&AnyFloor, (META_BUSHEL_ID, TAB_BUSHEL), &ctx_obj1, &class(Vec::new()), &MetaOp::Migrate { to: OrderingDomain::LocalPeer }),
+            meta_step_on(&AnyFloor, (META_BUSHEL_ID, TAB_BUSHEL), &ctx_obj1, &class(Vec::new()), &MetaOp::SetDefaultDomain { to: Some(OrderingDomain::LocalPeer) }),
             StepOutcome::Refused(MetaRefusal::UnauthorizedCaller)
         );
         assert!(h.verify_log());
@@ -7060,7 +7500,7 @@ mod tests {
     const FED: OrderingDomain = OrderingDomain::Federation { root_id: [5u8; 50], stale_grace_eras: 3 };
 
     fn class_on(domain: OrderingDomain) -> MetaState {
-        MetaState { anchor_domain: domain, ..class(Vec::new()) }
+        MetaState { default_domain: Some(domain), ..class(Vec::new()) }
     }
 
     /// A host that is the anchor of `domain`, with the tab bushel registered on it and escrow
@@ -7262,55 +7702,73 @@ mod tests {
     #[test]
     fn two_phase_migration_leaves_no_window_in_which_both_anchors_accept() {
         let (mut src, k) = host_on(SPINE);
+        // Open a second sibling cell `(TAB_BUSHEL, 2)` on `src` to prove freezing/migrating cell 1
+        // NEVER freezes sibling cell 2 or class `TAB_BUSHEL`!
+        let params2 = TabParams { asset: TAB_BUSHEL, budget: 800, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
+        assert!(src.submit(&signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 2), 0, HostOp::OpenTab(params2))).unwrap().accepted().is_some());
+
         let mut dst = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
         dst.set_home(FED);
-        let freeze = |caller: PrincipalId, seq: u64, to: OrderingDomain| { signed(&k, caller, caller, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), seq, HostOp::Freeze { to })
+        let freeze = |caller: PrincipalId, seq: u64, to: OrderingDomain| {
+            signed(&k, caller, caller, Vec::new(), (TAB_BUSHEL, 1), seq, HostOp::Freeze { to })
         };
 
         // A live source has no finality receipt, and a made-up one activates nothing.
-        assert_eq!(src.finality_receipt(TAB_BUSHEL), None);
-        let made_up = FinalityReceipt { bushel_id: TAB_BUSHEL, source: SPINE, target: FED, commit: [0u8; 50], epoch: 0 };
-        let live = BushelSnapshot { class: src.class(TAB_BUSHEL).unwrap().clone(), class_seq: 1, tabs: Vec::new() };
+        assert_eq!(src.finality_receipt(TAB_BUSHEL, 1), None);
+        let made_up = FinalityReceipt { bushel_id: TAB_BUSHEL, instance_id: 1, source: SPINE, target: FED, commit: [0u8; 50], epoch: 0 };
+        let live = CellSnapshot {
+            bushel_id: TAB_BUSHEL,
+            instance_id: 1,
+            class: src.class(TAB_BUSHEL).unwrap().clone(),
+            class_seq: 1,
+            tab: Some((*src.tab(TAB_BUSHEL, 1).unwrap(), 1, false)),
+            class_instance: None,
+        };
         assert_eq!(dst.activate_on_target(&made_up, &live, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::NoFinality)));
         assert!(src.submit(&roll_call(&k, 1, 150)).unwrap().accepted().is_some());
 
-        // Phase one, by the controller only.
-        assert_eq!(src.submit(&freeze(STRANGER, 1, FED)).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::UnauthorizedCaller)));
-        assert!(src.submit(&freeze(ADMIN, 1, FED)).unwrap().accepted().is_some());
-        let receipt = src.finality_receipt(TAB_BUSHEL).unwrap();
-        let snapshot = src.frozen_snapshot(TAB_BUSHEL).unwrap();
-        assert_eq!((receipt.source, receipt.target, receipt.epoch), (SPINE, FED, 0));
+        // Phase one on cell `(TAB_BUSHEL, 1)`, by the controller or cell payer only.
+        assert_eq!(src.submit(&freeze(STRANGER, 2, FED)).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::UnauthorizedCaller)));
+        assert!(src.submit(&freeze(ADMIN, 2, FED)).unwrap().accepted().is_some());
+        let receipt = src.finality_receipt(TAB_BUSHEL, 1).unwrap();
+        let snapshot = src.frozen_snapshot(TAB_BUSHEL, 1).unwrap();
+        assert_eq!((receipt.bushel_id, receipt.instance_id, receipt.source, receipt.target, receipt.epoch), (TAB_BUSHEL, 1, SPINE, FED, 0));
 
-        // Between the phases neither anchor takes the next call.
-        let next = roll_call(&k, 2, 200);
+        // Between phases: cell 1 is frozen on src and not yet live on dst...
+        let next = roll_call(&k, 3, 200);
         assert_eq!(src.submit(&next).unwrap().refusal(), Some(Refusal::Migration(MigrationRefusal::Frozen)));
         assert!(dst.submit(&next).unwrap().accepted().is_none());
+        // ...YET sibling cell `(TAB_BUSHEL, 2)` is STILL 100% live and accepts calls on `src`!
+        assert!(!src.is_frozen(TAB_BUSHEL, 2));
+        let sibling_roll = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 2), 1, HostOp::Tab(TabOp::Roll { new_expiry: 175 }));
+        assert!(src.submit(&sibling_roll).unwrap().accepted().is_some());
 
-        // The receipt activates the snapshot it commits to, on the anchor it names.
+        // The receipt activates the exact cell snapshot it commits to, on the anchor it names.
         let mut altered = snapshot.clone();
-        altered.tabs[0].1.settled = 999;
+        altered.tab.as_mut().unwrap().0.settled = 999;
         assert_eq!(dst.activate_on_target(&receipt, &altered, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::SnapshotMismatch)));
         let mut elsewhere = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
         assert_eq!(elsewhere.activate_on_target(&receipt, &snapshot, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::WrongTarget)));
 
-        // Phase two. Now the target takes the call and the source still does not.
+        // Phase two: cell 1 activates on dst while cell 2 stays live on src!
         assert!(dst.activate_on_target(&receipt, &snapshot, &src).accepted().is_some());
-        assert_eq!((dst.class(TAB_BUSHEL).unwrap().anchor_domain, dst.anchor_epoch(TAB_BUSHEL)), (FED, 1));
+        assert_eq!((dst.cell_domain(TAB_BUSHEL, 1), dst.anchor_epoch(TAB_BUSHEL, 1)), (FED, 1));
         assert_eq!(dst.tab(TAB_BUSHEL, 1), src.tab(TAB_BUSHEL, 1));
+        assert!(dst.tab(TAB_BUSHEL, 2).is_none());
         assert_eq!(src.submit(&next).unwrap().refusal(), Some(Refusal::Migration(MigrationRefusal::Frozen)));
         assert!(dst.submit(&next).unwrap().accepted().is_some());
         // The receipt activates once.
         assert_eq!(dst.activate_on_target(&receipt, &snapshot, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::StaleEpoch)));
 
-        // And back again, at the next epoch.
-        assert!(dst.submit(&freeze(ADMIN, 3, SPINE)).unwrap().accepted().is_some());
-        let back = dst.finality_receipt(TAB_BUSHEL).unwrap();
+        // And back again, at the next epoch (cell 1 now at seq 4 on dst).
+        assert!(dst.submit(&freeze(ADMIN, 4, SPINE)).unwrap().accepted().is_some());
+        let back = dst.finality_receipt(TAB_BUSHEL, 1).unwrap();
         assert_eq!((back.source, back.target, back.epoch), (FED, SPINE, 1));
-        assert!(src.activate_on_target(&back, &dst.frozen_snapshot(TAB_BUSHEL).unwrap(), &dst).accepted().is_some());
-        assert_eq!((src.anchor_epoch(TAB_BUSHEL), src.is_frozen(TAB_BUSHEL), dst.is_frozen(TAB_BUSHEL)), (2, false, true));
+        assert!(src.activate_on_target(&back, &dst.frozen_snapshot(TAB_BUSHEL, 1).unwrap(), &dst).accepted().is_some());
+        assert_eq!((src.anchor_epoch(TAB_BUSHEL, 1), src.is_frozen(TAB_BUSHEL, 1), dst.is_frozen(TAB_BUSHEL, 1)), (2, false, true));
         // The first receipt does not bring the target back: its source is live again.
         assert_eq!(dst.activate_on_target(&receipt, &snapshot, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::NoFinality)));
-        let after = roll_call(&k, 3, 300);
+        let after = roll_call(&k, 5, 300);
         assert_eq!(dst.submit(&after).unwrap().refusal(), Some(Refusal::Migration(MigrationRefusal::Frozen)));
         assert!(src.submit(&after).unwrap().accepted().is_some());
         assert!(src.verify_log() && dst.verify_log());
@@ -8715,5 +9173,271 @@ mod tests {
         assert!(b.settle_payword_voucher(TAB_BUSHEL, 1, &wire, &payout_for(&HOST_B)).unwrap().accepted().is_some());
         assert!(b.tab(TAB_BUSHEL, 1).unwrap().settled > 0);
         assert!(a.verify_log() && b.verify_log());
+    }
+
+    #[test]
+    fn tooth_missing_issuer_hook_rejected_and_verified_semdsl_hook_accepted() {
+        use crate::co_receipt::IssuerHookDischarge;
+        use crate::defeasible_intent::{
+            ATOM_KYC_TIER2, ATOM_MERKLE_ANCHOR_OK, ATOM_QUOTE_FRESH, DEFEASIBLE_POLICY_SEMBOOK,
+            PolicyFactInput, PolicyWindowInput, SCHEMA_DEFEASIBLE_POLICY_V1, bit_of,
+        };
+        use crate::residual_membrane::{
+            SemDslMembraneVk, capture_semdsl_membrane, prove_semdsl_membrane_fill_with_mode,
+        };
+
+        let k = keyring();
+        let mut host = BushelHost::new(
+            k.clone(),
+            AnyFloor,
+            class(Vec::new()),
+            AnchorView { root_era: 10, now_era: 10 },
+        )
+        .with_zk_profile(BinZkProfile::Everyday80);
+
+        // Register real Lean-emitted `SVB6` defeasible policy hook book on `BushelHost`.
+        let hook_vk = SemDslMembraneVk::from_sembook_bytes(
+            DEFEASIBLE_POLICY_SEMBOOK,
+            0,
+            64,
+            SCHEMA_DEFEASIBLE_POLICY_V1,
+        )
+        .expect("decode Lean-emitted SVB6 hook book");
+        let hook_digest = host.register_issuer_hook(hook_vk);
+
+        // Register asset class `HOOKED_ASSET` pinning `transfer_hook = Some(hook_digest)`.
+        const HOOKED_ASSET: BushelId = 77;
+        const FREE_ASSET: BushelId = 78;
+        let hooked_meta = MetaState {
+            transfer_hook: Some(hook_digest),
+            min_conservation_grade: CertGrade::ImmediateZk,
+            ..class(Vec::new())
+        };
+        let reg = signed(
+            &k,
+            ADMIN,
+            ADMIN,
+            Vec::new(),
+            (META_BUSHEL_ID, HOOKED_ASSET),
+            0,
+            HostOp::Register { genesis: hooked_meta, cert: vec![3u8; 50] },
+        );
+        assert!(host.register_bushel(&reg).unwrap().accepted().is_some());
+
+        let balanced_hooked = vec![
+            AssetDelta { asset: HOOKED_ASSET, delta: 0u64.wrapping_sub(100) },
+            AssetDelta { asset: HOOKED_ASSET, delta: 100 },
+        ];
+        // 1. Negative tooth: missing discharge MUST be rejected!
+        assert_eq!(
+            host.verify_issuer_hooks_for_deltas(
+                &balanced_hooked,
+                &[],
+                None,
+                BinZkProfile::Everyday80,
+                ZkPcsMode::Uniform,
+            ),
+            Err(HostError::PeerDisagrees {
+                what: "missing issuer transfer hook discharge for hook-pinned asset",
+            })
+        );
+
+        // 2. Unhooked asset or zero-delta transfer passes without a hook discharge.
+        let free_deltas = vec![
+            AssetDelta { asset: FREE_ASSET, delta: 0u64.wrapping_sub(50) },
+            AssetDelta { asset: FREE_ASSET, delta: 50 },
+            AssetDelta { asset: HOOKED_ASSET, delta: 0 },
+        ];
+        assert!(host
+            .verify_issuer_hooks_for_deltas(
+                &free_deltas,
+                &[],
+                None,
+                BinZkProfile::Everyday80,
+                ZkPcsMode::Uniform,
+            )
+            .is_ok());
+
+        // 3. Prove a REAL hiding `SVB6` residual membrane discharge linked on `DRGLINK/BUS/v1`.
+        let salt = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0001];
+        let captured = capture_semdsl_membrane(
+            DEFEASIBLE_POLICY_SEMBOOK,
+            0,
+            64,
+            SCHEMA_DEFEASIBLE_POLICY_V1,
+            [0u64; 4],
+            &salt,
+            salt,
+        )
+        .expect("capture SVB6 issuer hook membrane");
+        let a0 = PolicyFactInput {
+            base_facts: (bit_of(ATOM_KYC_TIER2) | bit_of(ATOM_QUOTE_FRESH) | bit_of(ATOM_MERKLE_ANCHOR_OK)) as u8,
+            observed_slippage_bps: 20,
+            max_slippage_bps: 50,
+            now_slot_low: 100,
+        }
+        .pack();
+        let a1 = PolicyWindowInput {
+            expiry_slot_low: 200,
+            fill_amount: 100,
+            max_fill_amount: 500,
+        }
+        .pack();
+        let (stmt, proof) = prove_semdsl_membrane_fill_with_mode(
+            &captured,
+            a0,
+            a1,
+            BinZkProfile::Everyday80,
+            ZkPcsMode::Uniform,
+            [0x42u8; 32],
+        )
+        .expect("prove SVB6 issuer hook fill");
+        let discharge = IssuerHookDischarge {
+            asset: HOOKED_ASSET,
+            commit48: stmt.bus_commit48,
+            stmt: stmt.clone(),
+            proof: proof.clone(),
+        };
+        assert!(host
+            .verify_issuer_hooks_for_deltas(
+                &balanced_hooked,
+                &[discharge.clone()],
+                None,
+                BinZkProfile::Everyday80,
+                ZkPcsMode::Uniform,
+            )
+            .is_ok());
+
+        // 4. Negative tooth: tampered `DRGLINK/BUS/v1` commit48 or wrong hook digest MUST be rejected!
+        let mut tampered_commit = discharge.clone();
+        tampered_commit.commit48[0] ^= 0xFF;
+        assert!(host
+            .verify_issuer_hooks_for_deltas(
+                &balanced_hooked,
+                &[tampered_commit],
+                None,
+                BinZkProfile::Everyday80,
+                ZkPcsMode::Uniform,
+            )
+            .is_err());
+
+        let mut wrong_book = discharge;
+        wrong_book.stmt.vk_digest[0] ^= 0x01;
+        assert!(host
+            .verify_issuer_hooks_for_deltas(
+                &balanced_hooked,
+                &[wrong_book],
+                None,
+                BinZkProfile::Everyday80,
+                ZkPcsMode::Uniform,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn notify_cap_attenuate_no_amplify_and_nonblocking_holes_with_bucket_eviction() {
+        use crate::agent_continuation::{AgentPendingForm, ToolCallSpec, UmemBoundary};
+        use crate::co_receipt::HolePredicate;
+        use crate::prefix_umem::BitPrefix;
+
+        // 1. seL4-asymmetric NotifyCap never confers Call, Reply, or Grant and never amplifies.
+        let target = (TAB_BUSHEL, 1);
+        let root_cap = NotifyCap {
+            target,
+            rights: NotifyRights::ALL_NOTIFY,
+            badge_mask: 0x00FF,
+        };
+        assert!(!root_cap.confers(CapRight::Call));
+        assert!(!root_cap.confers(CapRight::Reply));
+        assert!(!root_cap.confers(CapRight::Grant));
+        assert!(root_cap.confers(CapRight::Notify));
+        assert!(root_cap.admits_signal(target, 0x0003));
+        assert!(!root_cap.admits_signal(target, 0x0100));
+
+        let child = root_cap
+            .attenuate(NotifyRights::NOTIFY_ONLY, 0x000F)
+            .expect("valid attenuation");
+        assert!(child.attenuates(&root_cap));
+        assert!(child.admits_signal(target, 0x0005));
+        assert!(!child.admits_signal(target, 0x0010));
+        // Widening badge_mask or rights MUST fail.
+        assert!(child.attenuate(NotifyRights::ALL_NOTIFY, 0x000F).is_none());
+        assert!(child.attenuate(NotifyRights::NOTIFY_ONLY, 0x00FF).is_none());
+
+        // 2. Non-blocking PendingHoleMap + NotifyCap (0 anchor touches) + bucketed expiry_era eviction!
+        let k = keyring();
+        let mut host = BushelHost::new(
+            k.clone(),
+            AnyFloor,
+            class(Vec::new()),
+            AnchorView { root_era: 10, now_era: 10 },
+        );
+        host.set_home(SPINE);
+        let reg = signed(
+            &k,
+            ADMIN,
+            ADMIN,
+            Vec::new(),
+            (META_BUSHEL_ID, TAB_BUSHEL),
+            0,
+            HostOp::Register { genesis: class_on(SPINE), cert: vec![3u8; 50] },
+        );
+        assert!(host.register_bushel(&reg).unwrap().accepted().is_some());
+        let genesis = UmemBoundary::genesis([0xABu8; 50]);
+        let open_tag = local_tag(&k, PAYER, &agent_open_message(PAYER, TAB_BUSHEL, 1, &genesis)).unwrap();
+        host.open_agent_instance(PAYER, TAB_BUSHEL, 1, genesis.clone(), &open_tag).unwrap();
+
+        let mk_form = |id: &[u8], exp: u64| AgentPendingForm {
+            owner: PAYER,
+            bushel_id: TAB_BUSHEL,
+            instance_id: 1,
+            pre_boundary: genesis.clone(),
+            tool_use_id: id.to_vec(),
+            spec: ToolCallSpec::ModelReceipt {
+                channel: [1u8; 32],
+                model_id: 7,
+                seq: 1,
+                query_root: [2u8; 32],
+                mldsa44_pk_hash: [3u8; 32],
+            },
+            result_cell: BitPrefix::from_bits([true, false]),
+            membrane_vk: None,
+            hole_predicate: HolePredicate::default(),
+            bounds: None,
+            expiry_era: Some(exp),
+            parent: None,
+            profile: BinZkProfile::Standard128,
+            mode: ZkPcsMode::Uniform,
+        };
+
+        // Register TWO concurrent pending holes in different clock-wheel buckets (exp 20 -> bucket 0, exp 130 -> bucket 2)!
+        let f1 = mk_form(b"hole-1", 20);
+        let f2 = mk_form(b"hole-2", 130);
+        let h1 = host
+            .suspend_agent_turn(&f1, &local_tag(&k, PAYER, &f1.digest()).unwrap())
+            .expect("register hole 1");
+        let h2 = host
+            .suspend_agent_turn(&f2, &local_tag(&k, PAYER, &f2.digest()).unwrap())
+            .expect("non-blocking concurrent hole 2 must NOT be blocked by hole 1!");
+        assert_eq!(host.agent_pending_holes(TAB_BUSHEL, 1).unwrap().len(), 2);
+        // Duplicate hole registration is refused.
+        assert!(host.suspend_agent_turn(&f1, &local_tag(&k, PAYER, &f1.digest()).unwrap()).is_err());
+
+        // Deposit NotifyCap signals while BOTH holes are pending — 0 spine/anchor touches!
+        let touches_before = host.spine_touches();
+        assert_eq!(host.notify_agent(&child, 0x0001).unwrap(), 0x0001);
+        assert_eq!(host.notify_agent(&child, 0x0004).unwrap(), 0x0005);
+        // Disallowed badge bit rejected by NotifyCap.
+        assert!(host.notify_agent(&child, 0x0010).is_err());
+        assert_eq!(host.spine_touches(), touches_before);
+        assert_eq!(host.agent_mailbox_bits(TAB_BUSHEL, 1), Some(0x0005));
+
+        // Advance anchor era to 64 (past bucket 0 = [0..64), before bucket 2 = [128..192)):
+        // evicting bucket 0 removes h1 while preserving live h2!
+        host.set_anchor(AnchorView { root_era: 64, now_era: 64 });
+        let evicted = host.evict_expired_agent_holes(TAB_BUSHEL, 1, 0);
+        assert_eq!(evicted, vec![h1]);
+        assert!(host.agent_pending_hole(TAB_BUSHEL, 1, &h1).is_none());
+        assert!(host.agent_pending_hole(TAB_BUSHEL, 1, &h2).is_some());
     }
 }
