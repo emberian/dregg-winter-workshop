@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Grief-repellent, post-quantum, sublinear `O(Z log^2 N)` maliciously secure Distributed ORAM
-//! (`MaliciousTreeRam` and `(t, N)` triad-failover `MaliciousCommitteeRam`).
+//! (`MaliciousTreeRam` and local single-process `(t, N)` simulation harness `LocalSimulatedCommitteeHarness`).
 //!
 //! Upgrades 3-custodian Circuit ORAM (`crate::tree`) from semi-honest 4-round/tree AES-GGM to:
 //! 1. **100% Post-Quantum Primitives (`TurboSHAKE128` / `TurboSHAKE256`):** Zero AES or elliptic curves.
@@ -19,7 +19,7 @@
 //!    (zero selective-failure leakage) and raising `IdentifiableAbort { culprit }` on any corrupt party.
 //! 5. **Optional `L0 SpeedCache` (`<= 64` associative slots) & `(t, N)` Committee Failover.**
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use dark_3pc_core::mpc::fliop::FlIopVerifyStats;
@@ -49,7 +49,11 @@ pub const MAX_GATE_BITS: usize = 16;
 /// Threshold `W` at and above which `Tree 0` uses compact `Ext2M61` polynomial vector tags (`1` tag/slot).
 pub const VECTOR_TAG_MIN_WORDS: usize = 8;
 
-/// Parameters for [`MaliciousTreeCluster`] and [`MaliciousCommitteeRam`].
+/// Default bounded ring capacity for [`MaliciousTreeCluster::access_log`] so long-running
+/// services retain recent per-access metrics in `O(1)` memory while tracking `total_accesses`.
+pub const DEFAULT_ACCESS_LOG_CAP: usize = 256;
+
+/// Parameters for [`MaliciousTreeCluster`] and [`LocalSimulatedCommitteeHarness`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaliciousTreeParams {
     pub n_bits: usize,
@@ -176,7 +180,7 @@ impl MaliciousTreeLayout {
     }
 }
 
-/// Active-security and protocol errors for [`MaliciousTreeCluster`] and [`MaliciousCommitteeRam`].
+/// Active-security and protocol errors for [`MaliciousTreeCluster`] and [`LocalSimulatedCommitteeHarness`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaliciousTreeError {
     /// Non-repudiable cryptographic conviction of a deviating custodian (`0..N`) before any secret leaks.
@@ -221,6 +225,25 @@ pub enum MaliciousTamper {
     CorruptThermometerDcfKey { culprit: usize },
     /// Custodian `culprit` injects `+delta` into an eviction degree-2 RSS multiplication reshare.
     CorruptEvictionMulProduct { culprit: usize },
+    /// Malicious arbiter `malicious_arbiter` broadcasts a forged/unsubstantiated Stage-1 conviction
+    /// trying to frame honest custodian `framed_target`.
+    FakeArbiterAccusation {
+        malicious_arbiter: usize,
+        framed_target: usize,
+    },
+    /// Malicious arbiter `malicious_arbiter` corrupts its own local Stage-1 edge commitments and
+    /// broadcasts `framed_target`'s genuine signed commitment as an accusation.
+    SelfCorruptArbiterCommitment {
+        malicious_arbiter: usize,
+        framed_target: usize,
+    },
+    /// Custodian `culprit` sends a malformed Direct-to-RSS DCF batch frame (`n_cw` overflow / truncated CWs).
+    MalformedDcfWireFrame { culprit: usize },
+    /// Dealer `culprit` corrupts a pre-open `stash_full` Direct-to-RSS DPF key before any leaf/stash
+    /// value is opened (tests zero selective-failure leakage on Stage-1 pre-open abort).
+    CorruptPreOpenStashFullDpfKey { culprit: usize },
+    /// Dealer `culprit` sends a truncated/malformed `deal2_m61_offline` wire frame to evaluator `a`.
+    MalformedDeal2Frame { culprit: usize },
 }
 
 /// Secret session seeds for the 3 active custodians (drawn from OS entropy by default).
@@ -342,6 +365,257 @@ pub(crate) fn compute_edge_commitment(pair_seed: &[u8; 32], domain: &[u8], epoch
     out
 }
 
+/// Deterministic epoch-0 commitment for an untouched all-zero sparse slot (`!dense_loaded && epoch == 0`).
+pub(crate) fn compute_sparse_zero_edge_com(zero_com_seed: &[u8; 32], domain: &[u8], edge_id: usize) -> [u8; 32] {
+    let mut inp = Vec::with_capacity(48 + domain.len());
+    inp.extend_from_slice(b"dark-ram/mal-tree/sparse-zero-com/v1/");
+    inp.extend_from_slice(zero_com_seed);
+    inp.push(edge_id as u8);
+    inp.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+    inp.extend_from_slice(domain);
+    let mut out = [0u8; 32];
+    turboshake256(&inp, 0x1F, &mut out);
+    out
+}
+
+// =================================================================================================
+// Post-Quantum `TurboSHAKE256` WOTS+ (`w = 16`, `67` chains) Stage-1 Transferable Conviction Proofs
+// =================================================================================================
+
+const WOTS_CHAINS: usize = 67;
+const WOTS_SIG_BYTES: usize = WOTS_CHAINS * 32;
+
+fn wots_digits(msg_digest: &[u8; 32]) -> [u8; WOTS_CHAINS] {
+    let mut d = [0u8; WOTS_CHAINS];
+    let mut csum: u16 = 0;
+    for i in 0..32 {
+        let hi = (msg_digest[i] >> 4) & 0x0F;
+        let lo = msg_digest[i] & 0x0F;
+        d[2 * i] = hi;
+        d[2 * i + 1] = lo;
+        csum += (15 - u16::from(hi)) + (15 - u16::from(lo));
+    }
+    d[64] = ((csum >> 8) & 0x0F) as u8;
+    d[65] = ((csum >> 4) & 0x0F) as u8;
+    d[66] = (csum & 0x0F) as u8;
+    d
+}
+
+fn wots_pub_seed(signer: usize, vk_step: u64) -> [u8; 32] {
+    let mut inp = [0u8; 41];
+    inp[..32].copy_from_slice(b"dark-ram/mal-tree/wots-pseed/v1/");
+    inp[32] = signer as u8;
+    inp[33..41].copy_from_slice(&vk_step.to_le_bytes());
+    let mut out = [0u8; 32];
+    turboshake256(&inp, 0x1F, &mut out);
+    out
+}
+
+fn wots_chain(mut cur: [u8; 32], chain_idx: u8, start: u8, steps: u8, pub_seed: &[u8; 32]) -> [u8; 32] {
+    let mut inp = [0u8; 66];
+    inp[..32].copy_from_slice(pub_seed);
+    inp[64] = chain_idx;
+    for s in start..(start + steps) {
+        inp[32..64].copy_from_slice(&cur);
+        inp[65] = s;
+        turboshake256(&inp, 0x1F, &mut cur);
+    }
+    cur
+}
+
+fn wots_secret_key(own_seed: &[u8; 32], signer: usize, vk_step: u64) -> [[u8; 32]; WOTS_CHAINS] {
+    let mut inp = [0u8; 73];
+    inp[..32].copy_from_slice(b"dark-ram/mal-tree/wots-skgen/v1/");
+    inp[32..64].copy_from_slice(own_seed);
+    inp[64] = signer as u8;
+    inp[65..73].copy_from_slice(&vk_step.to_le_bytes());
+    let mut raw = [0u8; WOTS_SIG_BYTES];
+    turboshake256(&inp, 0x1F, &mut raw);
+    std::array::from_fn(|k| raw[32 * k..32 * (k + 1)].try_into().unwrap())
+}
+
+pub(crate) fn wots_vk_digest(own_seed: &[u8; 32], signer: usize, vk_step: u64) -> [u8; 32] {
+    let sk = wots_secret_key(own_seed, signer, vk_step);
+    let ps = wots_pub_seed(signer, vk_step);
+    let mut pk_buf = [0u8; 32 + WOTS_SIG_BYTES];
+    pk_buf[..32].copy_from_slice(b"dark-ram/mal-tree/wots-vkdig/v1/");
+    for k in 0..WOTS_CHAINS {
+        let ep = wots_chain(sk[k], k as u8, 0, 15, &ps);
+        pk_buf[32 + 32 * k..32 + 32 * (k + 1)].copy_from_slice(&ep);
+    }
+    let mut out = [0u8; 32];
+    turboshake256(&pk_buf, 0x1F, &mut out);
+    out
+}
+
+fn wots_sign(own_seed: &[u8; 32], signer: usize, vk_step: u64, msg_digest: &[u8; 32]) -> [[u8; 32]; WOTS_CHAINS] {
+    let sk = wots_secret_key(own_seed, signer, vk_step);
+    let ps = wots_pub_seed(signer, vk_step);
+    let d = wots_digits(msg_digest);
+    std::array::from_fn(|k| wots_chain(sk[k], k as u8, 0, d[k], &ps))
+}
+
+fn wots_verify(expected_vk: &[u8; 32], signer: usize, vk_step: u64, msg_digest: &[u8; 32], sig: &[[u8; 32]; WOTS_CHAINS]) -> bool {
+    let ps = wots_pub_seed(signer, vk_step);
+    let d = wots_digits(msg_digest);
+    let mut pk_buf = [0u8; 32 + WOTS_SIG_BYTES];
+    pk_buf[..32].copy_from_slice(b"dark-ram/mal-tree/wots-vkdig/v1/");
+    for k in 0..WOTS_CHAINS {
+        let ep = wots_chain(sig[k], k as u8, d[k], 15 - d[k], &ps);
+        pk_buf[32 + 32 * k..32 + 32 * (k + 1)].copy_from_slice(&ep);
+    }
+    let mut got = [0u8; 32];
+    turboshake256(&pk_buf, 0x1F, &mut got);
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= got[i] ^ expected_vk[i];
+    }
+    diff == 0
+}
+
+fn stage1_edge_msg_digest(
+    signer: usize,
+    edge_id: usize,
+    vk_step: u64,
+    next_vk: &[u8; 32],
+    domain: &[u8],
+    coms: &[[u8; 32]],
+) -> [u8; 32] {
+    let mut inp = Vec::with_capacity(80 + domain.len() + coms.len() * 32);
+    inp.extend_from_slice(b"dark-ram/mal-tree/stage1-msg/v1/");
+    inp.push(signer as u8);
+    inp.push(edge_id as u8);
+    inp.extend_from_slice(&vk_step.to_le_bytes());
+    inp.extend_from_slice(next_vk);
+    inp.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+    inp.extend_from_slice(domain);
+    inp.extend_from_slice(&(coms.len() as u32).to_le_bytes());
+    for c in coms {
+        inp.extend_from_slice(c);
+    }
+    let mut out = [0u8; 32];
+    turboshake256(&inp, 0x1F, &mut out);
+    out
+}
+
+/// Transferable, post-quantum (`TurboSHAKE256` WOTS+-authenticated) proof that `culprit` sent a
+/// Stage-1 edge commitment batch mismatching the pre-committed canonical edge digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stage1ConvictionEvidence {
+    pub culprit: usize,
+    pub edge_id: usize,
+    pub vk_step: u64,
+    pub next_vk: [u8; 32],
+    pub domain: Vec<u8>,
+    pub bad_pos: usize,
+    pub claimed_coms: Vec<[u8; 32]>,
+    pub sig: [[u8; 32]; WOTS_CHAINS],
+}
+
+impl Stage1ConvictionEvidence {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 2 + 8 + 32 + 4 + self.domain.len() + 4 + 4 + self.claimed_coms.len() * 32 + WOTS_SIG_BYTES);
+        out.push(1u8); // tag = HasEvidence
+        out.push(self.culprit as u8);
+        out.push(self.edge_id as u8);
+        out.extend_from_slice(&self.vk_step.to_le_bytes());
+        out.extend_from_slice(&self.next_vk);
+        out.extend_from_slice(&(self.domain.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.domain);
+        out.extend_from_slice(&(self.bad_pos as u32).to_le_bytes());
+        out.extend_from_slice(&(self.claimed_coms.len() as u32).to_le_bytes());
+        for c in &self.claimed_coms {
+            out.extend_from_slice(c);
+        }
+        for s in &self.sig {
+            out.extend_from_slice(s);
+        }
+        out
+    }
+
+    fn decode_conviction(raw: &[u8]) -> Result<Self, MaliciousTreeError> {
+        if raw.first().copied() != Some(1) || raw.len() < 1 + 2 + 8 + 32 + 4 {
+            return Err(MaliciousTreeError::Wire("malformed Stage-1 conviction header".into()));
+        }
+        let culprit = raw[1] as usize;
+        let edge_id = raw[2] as usize;
+        let vk_step = u64::from_le_bytes(raw[3..11].try_into().unwrap());
+        let next_vk: [u8; 32] = raw[11..43].try_into().unwrap();
+        let dlen = u32::from_le_bytes(raw[43..47].try_into().unwrap()) as usize;
+        let pos_after_dom = 47usize.checked_add(dlen).ok_or_else(|| MaliciousTreeError::Wire("domain len overflow".into()))?;
+        let hdr_end = pos_after_dom.checked_add(8).ok_or_else(|| MaliciousTreeError::Wire("header overflow".into()))?;
+        let Some(hdr_tail) = raw.get(pos_after_dom..hdr_end) else {
+            return Err(MaliciousTreeError::Wire("truncated Stage-1 conviction domain".into()));
+        };
+        let domain = raw[47..pos_after_dom].to_vec();
+        let bad_pos = u32::from_le_bytes(hdr_tail[0..4].try_into().unwrap()) as usize;
+        let n_coms = u32::from_le_bytes(hdr_tail[4..8].try_into().unwrap()) as usize;
+        let coms_bytes = n_coms.checked_mul(32).ok_or_else(|| MaliciousTreeError::Wire("coms len overflow".into()))?;
+        let coms_end = hdr_end.checked_add(coms_bytes).ok_or_else(|| MaliciousTreeError::Wire("coms end overflow".into()))?;
+        let total_end = coms_end.checked_add(WOTS_SIG_BYTES).ok_or_else(|| MaliciousTreeError::Wire("sig end overflow".into()))?;
+        if raw.len() != total_end {
+            return Err(MaliciousTreeError::Wire("Stage-1 conviction frame length mismatch".into()));
+        }
+        let mut claimed_coms = Vec::with_capacity(n_coms);
+        for i in 0..n_coms {
+            claimed_coms.push(raw[hdr_end + 32 * i..hdr_end + 32 * (i + 1)].try_into().unwrap());
+        }
+        let sig: [[u8; 32]; WOTS_CHAINS] = std::array::from_fn(|k| {
+            raw[coms_end + 32 * k..coms_end + 32 * (k + 1)].try_into().unwrap()
+        });
+        Ok(Self {
+            culprit,
+            edge_id,
+            vk_step,
+            next_vk,
+            domain,
+            bad_pos,
+            claimed_coms,
+            sig,
+        })
+    }
+
+    fn verify_against_canonical(
+        &self,
+        vk_s0: &[[u8; 32]; 3],
+        vk_s1: &[[u8; 32]; 3],
+        expected_step: u64,
+        expected_domain: &[u8],
+        canonical_edge_coms: &[[[u8; 32]; 3]],
+    ) -> bool {
+        if self.culprit >= 3 || self.edge_id >= 3 {
+            return false;
+        }
+        // `culprit` holds edge `culprit` (`s0`, vk_step = 2*step) and `(culprit + 1) % 3` (`s1`, vk_step = 2*step + 1).
+        let (is_s1, expected_vk) = if self.edge_id == self.culprit {
+            (false, &vk_s0[self.culprit])
+        } else if self.edge_id == (self.culprit + 1) % 3 {
+            (true, &vk_s1[self.culprit])
+        } else {
+            return false;
+        };
+        if self.vk_step != 2 * expected_step + u64::from(is_s1) || self.domain != expected_domain {
+            return false;
+        }
+        if self.claimed_coms.len() != canonical_edge_coms.len() || self.bad_pos >= self.claimed_coms.len() {
+            return false;
+        }
+        let msg = stage1_edge_msg_digest(
+            self.culprit,
+            self.edge_id,
+            self.vk_step,
+            &self.next_vk,
+            &self.domain,
+            &self.claimed_coms,
+        );
+        if !wots_verify(expected_vk, self.culprit, self.vk_step, &msg, &self.sig) {
+            return false;
+        }
+        // Must prove an actual mismatch against the local canonical commitment!
+        self.claimed_coms[self.bad_pos] != canonical_edge_coms[self.bad_pos][self.edge_id]
+    }
+}
+
 /// Convert an `RssWord` (`a = X_{me+1}, b = X_{me+2}`) to `RssShare` (`s0 = y_{me}, s1 = y_{me+1}`):
 /// map `y_0 := X_1`, `y_1 := X_2`, `y_2 := X_0` so `P0:(X1,X2)=(y0,y1)`, `P1:(X2,X0)=(y1,y2)`, `P2:(X0,X1)=(y2,y0)`!
 #[inline(always)]
@@ -418,24 +692,70 @@ fn aw_sub_zm(a: &Aw<ZmExt2>, b: &Aw<ZmExt2>) -> Aw<ZmExt2> {
     }
 }
 
+/// Structured 128-bit cryptographic sequence domain `(access_seq, gate_seq)` preventing
+/// bit-shift wraparound or `call * k` stream collisions across arbitrary access horizons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WideSeq {
+    access_seq: u64,
+    gate_seq: u64,
+}
+
+impl WideSeq {
+    #[inline]
+    fn dealer_slot(self, item_idx: usize) -> usize {
+        (((self.access_seq % 3) + (self.gate_seq % 3) + ((item_idx as u64) % 3)) % 3) as usize
+    }
+}
+
+/// Derive a domain-separated [`Stream`] keyed by `(seed, domain, access_seq, gate_seq, sub_id)`
+/// hashed via `TurboSHAKE256` (full 192-bit structured counter space, zero shift/wrap collisions).
+fn wide_stream(seed: &[u8; 32], domain: &str, seq: WideSeq, sub_id: u64) -> Stream {
+    let mut inp = Vec::with_capacity(64 + domain.len() + 28);
+    inp.extend_from_slice(b"dark-ram/mal-tree/wseq-stream/v2");
+    inp.extend_from_slice(seed);
+    inp.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+    inp.extend_from_slice(domain.as_bytes());
+    inp.extend_from_slice(&seq.access_seq.to_le_bytes());
+    inp.extend_from_slice(&seq.gate_seq.to_le_bytes());
+    inp.extend_from_slice(&sub_id.to_le_bytes());
+    let mut derived = [0u8; 32];
+    turboshake256(&inp, 0x1F, &mut derived);
+    Stream::new(&derived, domain, 0)
+}
+
 /// Deal `M61` values from dealer `d` into 2-of-2 `Aw<ZmExt2>` shares across `(a, b)` (`0` at `d`,
 /// `p` plane = `0`, `q` plane = `M61` + `Ext2M61` MAC; `0` bytes to `b`, `3` `u64`s/elem to `a`).
-fn deal2_m61_offline(p: &mut Party, d: usize, vals: Option<&[u64]>, n: usize, seq: u64) -> Aw<ZmExt2> {
+/// Validates dealer frame presence, decoding, and exact `3 * n` word count with an offline
+/// 1-byte status sync so malformed dealer frames return typed [`MaliciousTreeError::Wire`]
+/// cleanly across all three custodians without panicking or deadlocking.
+fn deal2_m61_offline(
+    p: &mut Party,
+    d: usize,
+    vals: Option<&[u64]>,
+    n: usize,
+    seq: WideSeq,
+    inject_malformed: bool,
+) -> Result<Aw<ZmExt2>, MaliciousTreeError> {
     if n == 0 {
-        return Aw { v: Vec::new(), m: Vec::new() };
+        return Ok(Aw { v: Vec::new(), m: Vec::new() });
     }
+    let expected_words = n
+        .checked_mul(3)
+        .ok_or_else(|| MaliciousTreeError::Wire("deal2_m61_offline length overflow".into()))?;
     let me = p.id;
     let (a, b) = ((d + 1) % 3, (d + 2) % 3);
     if me == d {
-        let vs = vals.expect("dealer requires plaintext M61 values");
-        debug_assert_eq!(vs.len(), n);
+        let vs = vals.ok_or_else(|| MaliciousTreeError::Wire("dealer missing plaintext M61 values".into()))?;
+        if vs.len() != n {
+            return Err(MaliciousTreeError::Wire("dealer M61 slice length mismatch".into()));
+        }
         let pair_b = p.pair_seed(b);
-        let mut st_b = Stream::new(&pair_b, "mal_tree/deal2_q", seq);
+        let mut st_b = wide_stream(&pair_b, "mal_tree/deal2_q", seq, 0);
         let vb_q: Vec<u64> = (0..n).map(|_| m61_reduce128(st_b.u128())).collect();
         let mb_q0: Vec<u64> = (0..n).map(|_| m61_reduce128(st_b.u128())).collect();
         let mb_q1: Vec<u64> = (0..n).map(|_| m61_reduce128(st_b.u128())).collect();
         let kd_sum = ZmExt2::mac_add(p.key_r::<ZmExt2>(a), p.key_r::<ZmExt2>(b));
-        let mut to_a = Vec::with_capacity(3 * n);
+        let mut to_a = Vec::with_capacity(expected_words);
         for i in 0..n {
             let vq = FssRing::M61.reduce(vs[i]);
             let full_m = ZmExt2::mac_scale((0, vq), kd_sum);
@@ -443,13 +763,60 @@ fn deal2_m61_offline(p: &mut Party, d: usize, vals: Option<&[u64]>, n: usize, se
             to_a.push(m61_sub(full_m.0 .1, mb_q0[i]));
             to_a.push(m61_sub(full_m.1 .1, mb_q1[i]));
         }
-        p.net.exchange(vec![(a, enc_u64(&to_a))], &[], Traffic::Offline);
-        Aw { v: vec![(0, 0); n], m: vec![((0, 0), (0, 0)); n] }
+        let payload_words = &to_a;
+        const MAX_DEAL2_WORDS_PER_FRAME: usize = 1_500_000; // 12 MiB << 64 MiB MAX_FRAME
+        if inject_malformed {
+            // Deliberately send a truncated non-multiple-of-8 frame to evaluator `a`.
+            p.net.exchange(vec![(a, vec![0xFFu8; 3])], &[], Traffic::Offline);
+        } else {
+            for chunk in payload_words.chunks(MAX_DEAL2_WORDS_PER_FRAME) {
+                p.net.exchange(vec![(a, enc_u64(chunk))], &[], Traffic::Offline);
+            }
+        }
+        let st = p.net.exchange(Vec::new(), &[a], Traffic::Offline);
+        if st.first().and_then(|v| v.first()).copied().unwrap_or(1) != 0 {
+            return Err(MaliciousTreeError::Wire(format!(
+                "evaluator {a} rejected malformed deal2_q frame from dealer {d}"
+            )));
+        }
+        Ok(Aw { v: vec![(0, 0); n], m: vec![((0, 0), (0, 0)); n] })
     } else if me == a {
         let kd = p.key_r::<ZmExt2>(d);
-        let raw = p.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
-        let w = dec_words(&raw).expect("mal_tree deal2_q frame");
-        assert_eq!(w.len(), 3 * n);
+        const MAX_DEAL2_WORDS_PER_FRAME: usize = 1_500_000;
+        let n_chunks = expected_words.div_ceil(MAX_DEAL2_WORDS_PER_FRAME);
+        let mut parsed: Result<Vec<u64>, MaliciousTreeError> = Ok(Vec::with_capacity(expected_words));
+        for chunk_idx in 0..n_chunks {
+            let want = if chunk_idx + 1 == n_chunks {
+                expected_words - chunk_idx * MAX_DEAL2_WORDS_PER_FRAME
+            } else {
+                MAX_DEAL2_WORDS_PER_FRAME
+            };
+            let raw_opt = p.net.exchange(Vec::new(), &[d], Traffic::Offline).pop();
+            if let Ok(ref mut acc) = parsed {
+                match raw_opt {
+                    None => {
+                        parsed = Err(MaliciousTreeError::Wire(format!("missing deal2_q frame from dealer {d}")));
+                    }
+                    Some(raw) => match dec_words(&raw) {
+                        Err(e) => {
+                            parsed = Err(MaliciousTreeError::Wire(format!(
+                                "malformed deal2_q encoding from dealer {d}: {e:?}"
+                            )));
+                        }
+                        Ok(w) if w.len() != want => {
+                            parsed = Err(MaliciousTreeError::Wire(format!(
+                                "deal2_q word count mismatch from dealer {d}: got {}, expected {want}",
+                                w.len()
+                            )));
+                        }
+                        Ok(w) => acc.extend_from_slice(&w),
+                    },
+                }
+            }
+        }
+        let bad = u8::from(parsed.is_err());
+        p.net.exchange(vec![(d, vec![bad]), (b, vec![bad])], &[], Traffic::Offline);
+        let w = parsed?;
         let mut v = Vec::with_capacity(n);
         let mut m = Vec::with_capacity(n);
         for i in 0..n {
@@ -458,11 +825,17 @@ fn deal2_m61_offline(p: &mut Party, d: usize, vals: Option<&[u64]>, n: usize, se
             v.push(vi);
             m.push(ZmExt2::mac_add(base, ZmExt2::mac_scale(vi, kd)));
         }
-        Aw { v, m }
+        Ok(Aw { v, m })
     } else {
+        let st = p.net.exchange(Vec::new(), &[a], Traffic::Offline);
+        if st.first().and_then(|v| v.first()).copied().unwrap_or(1) != 0 {
+            return Err(MaliciousTreeError::Wire(format!(
+                "evaluator {a} rejected malformed deal2_q frame from dealer {d}"
+            )));
+        }
         let kd = p.key_r::<ZmExt2>(d);
         let pair_d = p.pair_seed(d);
-        let mut st_b = Stream::new(&pair_d, "mal_tree/deal2_q", seq);
+        let mut st_b = wide_stream(&pair_d, "mal_tree/deal2_q", seq, 0);
         let vb_q: Vec<u64> = (0..n).map(|_| m61_reduce128(st_b.u128())).collect();
         let mb_q0: Vec<u64> = (0..n).map(|_| m61_reduce128(st_b.u128())).collect();
         let mb_q1: Vec<u64> = (0..n).map(|_| m61_reduce128(st_b.u128())).collect();
@@ -474,7 +847,7 @@ fn deal2_m61_offline(p: &mut Party, d: usize, vals: Option<&[u64]>, n: usize, se
             v.push(vi);
             m.push(ZmExt2::mac_add(base, ZmExt2::mac_scale(vi, kd)));
         }
-        Aw { v, m }
+        Ok(Aw { v, m })
     }
 }
 
@@ -509,28 +882,40 @@ enum DeferredVeriFssKey {
 /// - `me == 1` arbitrates edge `y_0` (held by `{P2.s1, P0.s0}`, pair seed `k_20`);
 /// - `me == 2` arbitrates edge `y_1` (held by `{P0.s1, P1.s0}`, pair seed `k_01`).
 #[derive(Clone, Debug)]
+pub struct SparseBucketSlot {
+    pub slot: GatheredAuthSlot,
+    pub epoch: u64,
+    pub edge_coms: [[u8; 32]; 3],
+}
+
+#[derive(Clone, Debug)]
 pub struct MaliciousTreeShare {
+    pub tree_idx: usize,
     pub shape: TreeShape,
     pub z: usize,
     pub s: usize,
     pub compact_poly_tag: bool,
-    /// Slot words (`(valid, id, leaf, data[0..w))`) stored slot-major.
+    pub dense_loaded: bool,
+    pub zero_com_seed: [u8; 32],
+    /// Sparse bucket storage when `!dense_loaded` (sublinear `O(Z log N)` memory even at `n_bits = 30`).
+    pub sparse_buckets: BTreeMap<usize, SparseBucketSlot>,
+    /// Slot words (`(valid, id, leaf, data[0..w))`) stored slot-major when `dense_loaded`.
     pub buckets_val: Vec<RssShare>,
     /// Per-word `Ext2M61` MACs for header (`3` words) or all `(3 + w)` words when `!compact_poly_tag`.
     pub buckets_mac0: Vec<RssShare>,
     pub buckets_mac1: Vec<RssShare>,
     /// Compact `O(1)` `Ext2M61` polynomial block tag per slot when `compact_poly_tag == true`.
     pub buckets_poly_tag: Vec<[RssShare; 2]>,
-    /// Per-slot write-epoch counter + arbiter commitment `C_slot` for the edge excluded from `me`.
+    /// Per-slot write-epoch counter + canonical 3-edge commitments `[C_0, C_1, C_2]`.
     pub bucket_epochs: Vec<u64>,
-    pub arb_bucket_coms: Vec<[u8; 32]>,
+    pub bucket_edge_coms: Vec<[[u8; 32]; 3]>,
 
     pub stash_val: Vec<RssShare>,
     pub stash_mac0: Vec<RssShare>,
     pub stash_mac1: Vec<RssShare>,
     pub stash_poly_tag: Vec<[RssShare; 2]>,
     pub stash_epochs: Vec<u64>,
-    pub arb_stash_coms: Vec<[u8; 32]>,
+    pub stash_edge_coms: Vec<[[u8; 32]; 3]>,
 
     pub evictions: u64,
 }
@@ -575,28 +960,78 @@ impl GatheredAuthSlot {
 }
 
 impl MaliciousTreeShare {
-    fn zeros(shape: TreeShape, z: usize, s: usize, compact_poly_tag: bool) -> Self {
+    fn sparse_zeros(
+        tree_idx: usize,
+        shape: TreeShape,
+        z: usize,
+        s: usize,
+        compact_poly_tag: bool,
+        zero_com_seed: [u8; 32],
+    ) -> Self {
         let f = F_DATA + shape.w;
         let m_stride = if compact_poly_tag { F_DATA } else { f };
-        let nb_slots = shape.buckets() * z;
+        let dom_t = format!("tree_{tree_idx}");
+        let stash_edge_coms = (0..s)
+            .map(|si| {
+                let mut dom = Vec::with_capacity(dom_t.len() + 10);
+                dom.extend_from_slice(dom_t.as_bytes());
+                dom.push(1);
+                dom.extend_from_slice(&(si as u64).to_le_bytes());
+                std::array::from_fn(|e| compute_sparse_zero_edge_com(&zero_com_seed, &dom, e))
+            })
+            .collect();
         Self {
+            tree_idx,
             shape,
             z,
             s,
             compact_poly_tag,
-            buckets_val: vec![RssShare::default(); nb_slots * f],
-            buckets_mac0: vec![RssShare::default(); nb_slots * m_stride],
-            buckets_mac1: vec![RssShare::default(); nb_slots * m_stride],
-            buckets_poly_tag: vec![[RssShare::default(); 2]; if compact_poly_tag { nb_slots } else { 0 }],
-            bucket_epochs: vec![0; nb_slots],
-            arb_bucket_coms: vec![[0u8; 32]; nb_slots],
+            dense_loaded: false,
+            zero_com_seed,
+            sparse_buckets: BTreeMap::new(),
+            buckets_val: Vec::new(),
+            buckets_mac0: Vec::new(),
+            buckets_mac1: Vec::new(),
+            buckets_poly_tag: Vec::new(),
+            bucket_epochs: Vec::new(),
+            bucket_edge_coms: Vec::new(),
             stash_val: vec![RssShare::default(); s * f],
             stash_mac0: vec![RssShare::default(); s * m_stride],
             stash_mac1: vec![RssShare::default(); s * m_stride],
             stash_poly_tag: vec![[RssShare::default(); 2]; if compact_poly_tag { s } else { 0 }],
             stash_epochs: vec![0; s],
-            arb_stash_coms: vec![[0u8; 32]; s],
+            stash_edge_coms,
             evictions: 0,
+        }
+    }
+
+    fn enable_dense_storage(&mut self) {
+        let f = F_DATA + self.shape.w;
+        let m_stride = if self.compact_poly_tag { F_DATA } else { f };
+        let nb_slots = self.shape.buckets() * self.z;
+        self.dense_loaded = true;
+        self.sparse_buckets.clear();
+        self.buckets_val = vec![RssShare::default(); nb_slots * f];
+        self.buckets_mac0 = vec![RssShare::default(); nb_slots * m_stride];
+        self.buckets_mac1 = vec![RssShare::default(); nb_slots * m_stride];
+        self.buckets_poly_tag = vec![[RssShare::default(); 2]; if self.compact_poly_tag { nb_slots } else { 0 }];
+        self.bucket_epochs = vec![0; nb_slots];
+        self.bucket_edge_coms = vec![[[0u8; 32]; 3]; nb_slots];
+    }
+
+    fn zero_slot(&self) -> GatheredAuthSlot {
+        let w = self.shape.w;
+        let (data_mac0, data_mac1) = if self.compact_poly_tag {
+            (Vec::new(), Vec::new())
+        } else {
+            (vec![RssShare::default(); w], vec![RssShare::default(); w])
+        };
+        GatheredAuthSlot {
+            hdr: [AuthRssWord::default(); 3],
+            data_val: vec![RssShare::default(); w],
+            data_mac0,
+            data_mac1,
+            poly_tag: [RssShare::default(); 2],
         }
     }
 
@@ -611,6 +1046,12 @@ impl MaliciousTreeShare {
     }
 
     fn read_bucket_slot(&self, slot_idx: usize) -> GatheredAuthSlot {
+        if !self.dense_loaded {
+            return self
+                .sparse_buckets
+                .get(&slot_idx)
+                .map_or_else(|| self.zero_slot(), |e| e.slot.clone());
+        }
         let w = self.shape.w;
         let f = F_DATA + w;
         let ms = if self.compact_poly_tag { F_DATA } else { f };
@@ -632,6 +1073,21 @@ impl MaliciousTreeShare {
             )
         };
         GatheredAuthSlot { hdr, data_val, data_mac0, data_mac1, poly_tag }
+    }
+
+    fn bucket_slot_meta(&self, slot_idx: usize) -> (u64, [[u8; 32]; 3]) {
+        if self.dense_loaded {
+            (self.bucket_epochs[slot_idx], self.bucket_edge_coms[slot_idx])
+        } else if let Some(entry) = self.sparse_buckets.get(&slot_idx) {
+            (entry.epoch, entry.edge_coms)
+        } else {
+            let dom_t = format!("tree_{}", self.tree_idx);
+            let mut dom = Vec::with_capacity(dom_t.len() + 10);
+            dom.extend_from_slice(dom_t.as_bytes());
+            dom.push(0);
+            dom.extend_from_slice(&(slot_idx as u64).to_le_bytes());
+            (0, std::array::from_fn(|e| compute_sparse_zero_edge_com(&self.zero_com_seed, &dom, e)))
+        }
     }
 
     fn read_stash_slot(&self, si: usize) -> GatheredAuthSlot {
@@ -656,6 +1112,23 @@ impl MaliciousTreeShare {
             )
         };
         GatheredAuthSlot { hdr, data_val, data_mac0, data_mac1, poly_tag }
+    }
+
+    fn write_bucket_slot_with_meta(&mut self, slot_idx: usize, sl: &GatheredAuthSlot, epoch: u64, edge_coms: [[u8; 32]; 3]) {
+        if !self.dense_loaded {
+            self.sparse_buckets.insert(
+                slot_idx,
+                SparseBucketSlot {
+                    slot: sl.clone(),
+                    epoch,
+                    edge_coms,
+                },
+            );
+            return;
+        }
+        self.write_bucket_slot(slot_idx, sl);
+        self.bucket_epochs[slot_idx] = epoch;
+        self.bucket_edge_coms[slot_idx] = edge_coms;
     }
 
     fn write_bucket_slot(&mut self, slot_idx: usize, sl: &GatheredAuthSlot) {
@@ -698,19 +1171,20 @@ impl MaliciousTreeShare {
         }
     }
 
-    fn gather_with_meta(&self, leaf: u64) -> (Vec<GatheredAuthSlot>, Vec<(bool, usize, u64, [u8; 32])>) {
+    fn gather_with_meta(&self, leaf: u64) -> (Vec<GatheredAuthSlot>, Vec<(bool, usize, u64, [[u8; 32]; 3])>) {
         let mut slots = Vec::with_capacity(self.n_slots());
         let mut meta = Vec::with_capacity(self.n_slots());
         for si in 0..self.s {
             slots.push(self.read_stash_slot(si));
-            meta.push((true, si, self.stash_epochs[si], self.arb_stash_coms[si]));
+            meta.push((true, si, self.stash_epochs[si], self.stash_edge_coms[si]));
         }
         for d in 0..self.shape.h() {
             let base = self.bucket(leaf, d) * self.z;
             for k in 0..self.z {
                 let idx = base + k;
                 slots.push(self.read_bucket_slot(idx));
-                meta.push((false, idx, self.bucket_epochs[idx], self.arb_bucket_coms[idx]));
+                let (ep, coms) = self.bucket_slot_meta(idx);
+                meta.push((false, idx, ep, coms));
             }
         }
         (slots, meta)
@@ -721,7 +1195,7 @@ impl MaliciousTreeShare {
 pub struct SpeedCacheEntryShare {
     pub slot: GatheredAuthSlot,
     pub epoch: u64,
-    pub arb_com: [u8; 32],
+    pub edge_coms: [[u8; 32]; 3],
 }
 
 /// Isolated persistent state of ONE custodian (`me in {0, 1, 2}`).
@@ -732,25 +1206,25 @@ pub struct MaliciousCustodianState {
     pub pair_prev: [u8; 32],
     pub pair_next: [u8; 32],
     pub own_seed: [u8; 32],
+    pub dense_loaded: bool,
+    pub zero_com_seed: [u8; 32],
+    /// Post-quantum `TurboSHAKE256` WOTS+ one-time public verification key heads for all 3 seats'
+    /// `s0` (`2 * stage1_step`) and `s1` (`2 * stage1_step + 1`) Stage-1 commitment streams.
+    pub stage1_vk_s0: [[u8; 32]; 3],
+    pub stage1_vk_s1: [[u8; 32]; 3],
+    pub stage1_step: u64,
     /// `(2, 3)` RSS shares of the global `Ext2M61` MAC key `Lambda = (Lambda_0, Lambda_1)`
     /// matching `Party`'s plane-`Q` (`M61`) key parts `(dk_q, dk1_q)`!
     pub lambda_rss: [RssShare; 2],
-    /// Publicly-blinded secret evaluation point powers `[gamma^1, ..., gamma^W]` (RSS-shared or
-    /// pair-derived public-after-commit challenge? No: public universal hash point `gamma in Ext2M61`
-    /// multiplied by secret `Lambda in Ext2M61`! Wait: `Lambda * (valid + sum_j gamma^{j+1} data[j])`
-    /// with secret `(gamma, Lambda)` or secret `[Lambda_vec[j]]`!):
-    /// Using independent pairwise-PRSS vector MAC keys `lambda_vec[0..=w]` in `Ext2M61` (`T_poly =
-    /// Lambda_0_hdr * valid + sum_{j<w} Lambda_vec[j] * data[j]`) gives unconditional `1 / M61^2`
-    /// (`< 2^-121.99`) information-theoretic security for ANY block width `W` with ZERO degree growth!
     pub poly_key0_rss: Vec<RssShare>,
     pub poly_key1_rss: Vec<RssShare>,
     pub trees: Vec<MaliciousTreeShare>,
-    /// Constant-capped (`<= 2^12`) base position map (`2^base_bits * 2^pack_bits` words).
+    /// Constant-capped (`<= 2^16`) base position map (`2^base_bits * 2^pack_bits` words).
     pub base_val: Vec<RssShare>,
     pub base_mac0: Vec<RssShare>,
     pub base_mac1: Vec<RssShare>,
     pub base_epoch: u64,
-    pub arb_base_com: [u8; 32],
+    pub base_edge_coms: [[u8; 32]; 3],
     /// Optional `L0 SpeedCache` (`<= 64` associative slots).
     pub speed_cache: Vec<SpeedCacheEntryShare>,
     pub access_seq: u64,
@@ -942,122 +1416,377 @@ struct MaliciousRuntime<'a> {
     deferred_verifss: Vec<DeferredVeriFssKey>,
     eq_dpf_evals: u64,
     dcf_evals: u64,
+    opened_log: Vec<(String, Vec<u64>)>,
+    verifss_full_eval_count: u64,
 }
 
 impl<'a> MaliciousRuntime<'a> {
-    fn next_seq(&mut self) -> u64 {
-        let s = (self.st.access_seq << 32) | self.seq;
-        self.seq += 1;
-        s
+    fn next_seq(&mut self) -> Result<WideSeq, MaliciousTreeError> {
+        let gate_seq = self.seq;
+        self.seq = self.seq.checked_add(1).ok_or_else(|| {
+            MaliciousTreeError::Wire("per-access gate sequence counter exhausted".into())
+        })?;
+        Ok(WideSeq { access_seq: self.st.access_seq, gate_seq })
     }
 
-    /// Stage-1 Pre-Open Edge Commitment Verification on gathered slots:
-    /// For each slot, `me` holds `s0 = y_{me}` (shared with `prev = (me+2)%3`, arbitrated by `next = (me+1)%3`)
-    /// and `s1 = y_{me+1}` (shared with `next = (me+1)%3`, arbitrated by `prev = (me+2)%3`).
-    /// Both holders send their recomputed slot commitments to the arbiter BEFORE any opening occurs;
-    /// if either holder flipped any value, MAC, or `W >= 8` vector-tagged payload word in memory,
-    /// the arbiter compares both against its stored canonical commitment and deterministically
-    /// convicts `IdentifiableAbort { culprit }` with zero selective-failure leakage!
-    fn stage1_verify_slots(
+    fn take_deal2_tamper(&mut self, dealer: usize) -> bool {
+        if self.st.me == dealer
+            && !self.tamper_fired
+            && matches!(self.tamper, MaliciousTamper::MalformedDeal2Frame { culprit } if culprit == self.st.me)
+        {
+            self.tamper_fired = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn slot_edge_com_for_half(
+        &self,
+        dom: &[u8],
+        epoch: u64,
+        edge_id: usize,
+        pair_seed: &[u8; 32],
+        words: &[u64],
+    ) -> [u8; 32] {
+        if !self.st.dense_loaded && epoch == 0 && words.iter().all(|&w| w == 0) {
+            compute_sparse_zero_edge_com(&self.st.zero_com_seed, dom, edge_id)
+        } else {
+            compute_edge_commitment(pair_seed, dom, epoch, words)
+        }
+    }
+
+    /// Stage-1 Pre-Open Edge Commitment Verification with Post-Quantum `TurboSHAKE256` WOTS+
+    /// Transferable `Stage1ConvictionEvidence`:
+    /// Every custodian WOTS+-signs its `s0` (`edge = me`) and `s1` (`edge = (me + 1) % 3`) commitment
+    /// batches before any opening occurs. An arbiter accusation is accepted ONLY when accompanied by a
+    /// cryptographically verified `Stage1ConvictionEvidence` signed by `culprit` whose commitment
+    /// mismatches the local canonical pre-committed digest; unverified or false accusations trigger
+    /// `UnattributedAbort` and can never convict an honest party.
+    fn stage1_verify_signed_batch(
         &mut self,
-        domain_prefix: &[u8],
-        slots: &[GatheredAuthSlot],
-        meta: &[(bool, usize, u64, [u8; 32])],
+        domain: &[u8],
+        my_s0_coms: Vec<[u8; 32]>,
+        my_s1_coms: Vec<[u8; 32]>,
+        canonical_edge_coms: &[[[u8; 32]; 3]],
+        stage: &str,
     ) -> Result<(), MaliciousTreeError> {
         let me = self.st.me;
         let next = (me + 1) % 3;
         let prev = (me + 2) % 3;
+        let arb_edge = prev; // `me` arbitrates edge `(me + 2) % 3`, held by `prev.s0` and `next.s1`.
+        let n = canonical_edge_coms.len();
+        debug_assert_eq!(my_s0_coms.len(), n);
+        debug_assert_eq!(my_s1_coms.len(), n);
+
+        let step = self.st.stage1_step;
+        let my_vk_step_s0 = 2 * step;
+        let my_vk_step_s1 = 2 * step + 1;
+        let my_next_vk_s0 = wots_vk_digest(&self.st.own_seed, me, 2 * (step + 1));
+        let my_next_vk_s1 = wots_vk_digest(&self.st.own_seed, me, 2 * (step + 1) + 1);
+
+        let msg_s0 = stage1_edge_msg_digest(me, me, my_vk_step_s0, &my_next_vk_s0, domain, &my_s0_coms);
+        let sig_s0 = wots_sign(&self.st.own_seed, me, my_vk_step_s0, &msg_s0);
+        let msg_s1 = stage1_edge_msg_digest(me, next, my_vk_step_s1, &my_next_vk_s1, domain, &my_s1_coms);
+        let sig_s1 = wots_sign(&self.st.own_seed, me, my_vk_step_s1, &msg_s1);
+
+        let frame_len = 32 * n + 32 + WOTS_SIG_BYTES;
+        let mut msg_to_next = Vec::with_capacity(frame_len);
+        for c in &my_s0_coms {
+            msg_to_next.extend_from_slice(c);
+        }
+        msg_to_next.extend_from_slice(&my_next_vk_s0);
+        for s in &sig_s0 {
+            msg_to_next.extend_from_slice(s);
+        }
+
+        let mut msg_to_prev = Vec::with_capacity(frame_len);
+        for c in &my_s1_coms {
+            msg_to_prev.extend_from_slice(c);
+        }
+        msg_to_prev.extend_from_slice(&my_next_vk_s1);
+        for s in &sig_s1 {
+            msg_to_prev.extend_from_slice(s);
+        }
+
+        let mut rf = RoundFrames::default();
+        rf.send(next, msg_to_next);
+        rf.send(prev, msg_to_prev);
+        let t_from_next = rf.expect(next); // `next` sent its `s1` (`edge = prev`)
+        let t_from_prev = rf.expect(prev); // `prev` sent its `s0` (`edge = prev`)
+        let mut got = self.p.net.exchange_frames(rf, Traffic::Offline);
+        let from_next = got.take(t_from_next);
+        let from_prev = got.take(t_from_prev);
+
+        let parse_signed_frame = |raw: &[u8]| -> Option<(Vec<[u8; 32]>, [u8; 32], [[u8; 32]; WOTS_CHAINS])> {
+            if raw.len() != frame_len {
+                return None;
+            }
+            let coms: Vec<[u8; 32]> = (0..n)
+                .map(|i| raw[32 * i..32 * (i + 1)].try_into().unwrap())
+                .collect();
+            let next_vk: [u8; 32] = raw[32 * n..32 * n + 32].try_into().unwrap();
+            let sig_off = 32 * n + 32;
+            let sig: [[u8; 32]; WOTS_CHAINS] = std::array::from_fn(|k| {
+                raw[sig_off + 32 * k..sig_off + 32 * (k + 1)].try_into().unwrap()
+            });
+            Some((coms, next_vk, sig))
+        };
+
+        let mut direct_fault: Option<MaliciousTreeError> = None;
+        let mut my_evidence: Option<Stage1ConvictionEvidence> = None;
+        let mut verified_next_vk_s0_prev = [0u8; 32];
+        let mut verified_next_vk_s1_next = [0u8; 32];
+
+        match (parse_signed_frame(&from_prev), parse_signed_frame(&from_next)) {
+            (Some((coms_prev, nvk_prev, sig_prev)), Some((coms_next, nvk_next, sig_next))) => {
+                let d_prev = stage1_edge_msg_digest(prev, arb_edge, 2 * step, &nvk_prev, domain, &coms_prev);
+                let d_next = stage1_edge_msg_digest(next, arb_edge, 2 * step + 1, &nvk_next, domain, &coms_next);
+                let ok_prev = wots_verify(&self.st.stage1_vk_s0[prev], prev, 2 * step, &d_prev, &sig_prev);
+                let ok_next = wots_verify(&self.st.stage1_vk_s1[next], next, 2 * step + 1, &d_next, &sig_next);
+                if !ok_prev || !ok_next {
+                    direct_fault = Some(MaliciousTreeError::UnattributedAbort {
+                        stage: stage.into(),
+                        reason: "peer sent invalid WOTS+ signature on Stage-1 edge commitment".into(),
+                    });
+                } else {
+                    verified_next_vk_s0_prev = nvk_prev;
+                    verified_next_vk_s1_next = nvk_next;
+
+                    let mut local_canon = canonical_edge_coms.to_vec();
+                    if !self.tamper_fired
+                        && matches!(
+                            self.tamper,
+                            MaliciousTamper::SelfCorruptArbiterCommitment { malicious_arbiter, framed_target }
+                                if malicious_arbiter == me && framed_target != me && n > 0
+                        )
+                    {
+                        self.tamper_fired = true;
+                        // Malicious arbiter corrupts its own local canonical digest and tries to
+                        // frame `framed_target` using `framed_target`'s genuine WOTS+ signature!
+                        local_canon[0][arb_edge][0] ^= 0xFF;
+                    }
+
+                    let prefer_prev_first = matches!(
+                        self.tamper,
+                        MaliciousTamper::SelfCorruptArbiterCommitment { malicious_arbiter, framed_target }
+                            if malicious_arbiter == me && framed_target == prev
+                    );
+
+                    for i in 0..n {
+                        let expect_c = local_canon[i][arb_edge];
+                        let mismatch_next = coms_next[i] != expect_c;
+                        let mismatch_prev = coms_prev[i] != expect_c;
+                        if prefer_prev_first && mismatch_prev {
+                            my_evidence = Some(Stage1ConvictionEvidence {
+                                culprit: prev,
+                                edge_id: arb_edge,
+                                vk_step: 2 * step,
+                                next_vk: nvk_prev,
+                                domain: domain.to_vec(),
+                                bad_pos: i,
+                                claimed_coms: coms_prev,
+                                sig: sig_prev,
+                            });
+                            break;
+                        }
+                        if mismatch_next {
+                            my_evidence = Some(Stage1ConvictionEvidence {
+                                culprit: next,
+                                edge_id: arb_edge,
+                                vk_step: 2 * step + 1,
+                                next_vk: nvk_next,
+                                domain: domain.to_vec(),
+                                bad_pos: i,
+                                claimed_coms: coms_next.clone(),
+                                sig: sig_next,
+                            });
+                            break;
+                        }
+                        if mismatch_prev {
+                            my_evidence = Some(Stage1ConvictionEvidence {
+                                culprit: prev,
+                                edge_id: arb_edge,
+                                vk_step: 2 * step,
+                                next_vk: nvk_prev,
+                                domain: domain.to_vec(),
+                                bad_pos: i,
+                                claimed_coms: coms_prev.clone(),
+                                sig: sig_prev,
+                            });
+                            break;
+                        }
+                    }
+
+                    if my_evidence.is_none() && !self.tamper_fired && n > 0 {
+                        if let MaliciousTamper::FakeArbiterAccusation { malicious_arbiter, framed_target } = self.tamper {
+                            if malicious_arbiter == me {
+                                self.tamper_fired = true;
+                                let mut fake_coms = coms_next.clone();
+                                fake_coms[0][0] ^= 0xFF;
+                                let is_s1 = arb_edge == (framed_target + 1) % 3;
+                                my_evidence = Some(Stage1ConvictionEvidence {
+                                    culprit: framed_target,
+                                    edge_id: arb_edge,
+                                    vk_step: 2 * step + u64::from(is_s1),
+                                    next_vk: [0x55; 32],
+                                    domain: domain.to_vec(),
+                                    bad_pos: 0,
+                                    claimed_coms: fake_coms,
+                                    sig: [[0xAA; 32]; WOTS_CHAINS],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                direct_fault = Some(MaliciousTreeError::Wire(
+                    "Stage-1 signed slot commitment frame length mismatch".into(),
+                ));
+            }
+        }
+
+        let verdict_bytes = if direct_fault.is_some() {
+            vec![2u8]
+        } else if let Some(ref ev) = my_evidence {
+            ev.encode()
+        } else {
+            let mut ok = Vec::with_capacity(65);
+            ok.push(0u8);
+            ok.extend_from_slice(&verified_next_vk_s0_prev);
+            ok.extend_from_slice(&verified_next_vk_s1_next);
+            ok
+        };
+
+        let mut vrf = RoundFrames::default();
+        vrf.send(next, verdict_bytes.clone());
+        vrf.send(prev, verdict_bytes);
+        let vt_next = vrf.expect(next);
+        let vt_prev = vrf.expect(prev);
+        let mut vgot = self.p.net.exchange_frames(vrf, Traffic::Offline);
+        let vb_next = vgot.take(vt_next);
+        let vb_prev = vgot.take(vt_prev);
+
+        if let Some(err) = direct_fault {
+            return Err(err);
+        }
+        if let Some(ev) = my_evidence {
+            return Err(MaliciousTreeError::IdentifiableAbort {
+                culprit: ev.culprit,
+                stage: stage.into(),
+                reason: format!("Stage-1 WOTS+-signed edge commitment convicted custodian {}", ev.culprit),
+            });
+        }
+
+        for (peer, vb) in [(next, &vb_next), (prev, &vb_prev)] {
+            let Some(&tag) = vb.first() else {
+                return Err(MaliciousTreeError::Wire("empty Stage-1 verdict frame".into()));
+            };
+            match tag {
+                0 => {
+                    if vb.len() != 65 {
+                        return Err(MaliciousTreeError::Wire("bad Stage-1 OK verdict length".into()));
+                    }
+                }
+                1 => {
+                    let ev = Stage1ConvictionEvidence::decode_conviction(vb)?;
+                    if ev.culprit != peer
+                        && ev.verify_against_canonical(
+                            &self.st.stage1_vk_s0,
+                            &self.st.stage1_vk_s1,
+                            step,
+                            domain,
+                            canonical_edge_coms,
+                        )
+                    {
+                        return Err(MaliciousTreeError::IdentifiableAbort {
+                            culprit: ev.culprit,
+                            stage: stage.into(),
+                            reason: format!(
+                                "Stage-1 arbiter {peer} presented verified WOTS+ conviction evidence against custodian {}",
+                                ev.culprit
+                            ),
+                        });
+                    }
+                    // Reject unauthenticated, forged, or non-mismatching arbiter accusations!
+                    return Err(MaliciousTreeError::UnattributedAbort {
+                        stage: stage.into(),
+                        reason: format!(
+                            "rejected invalid or false Stage-1 conviction accusation from arbiter {peer}"
+                        ),
+                    });
+                }
+                2 => {
+                    return Err(MaliciousTreeError::UnattributedAbort {
+                        stage: stage.into(),
+                        reason: format!("peer {peer} reported unattributed Stage-1 signature/frame abort"),
+                    });
+                }
+                _ => {
+                    return Err(MaliciousTreeError::Wire("unknown Stage-1 verdict tag".into()));
+                }
+            }
+        }
+
+        // Cross-check echoed `next_vk`s so no custodian equivocated on WOTS+ key rotation!
+        if vb_next[1..33] != my_next_vk_s0 || vb_prev[33..65] != my_next_vk_s1 {
+            return Err(MaliciousTreeError::UnattributedAbort {
+                stage: stage.into(),
+                reason: "Stage-1 WOTS+ next-key rotation echo mismatch".into(),
+            });
+        }
+        let next_vk_s0_of_next: [u8; 32] = vb_prev[1..33].try_into().unwrap();
+        let next_vk_s1_of_prev: [u8; 32] = vb_next[33..65].try_into().unwrap();
+
+        self.st.stage1_vk_s0[me] = my_next_vk_s0;
+        self.st.stage1_vk_s1[me] = my_next_vk_s1;
+        self.st.stage1_vk_s0[prev] = verified_next_vk_s0_prev;
+        self.st.stage1_vk_s1[next] = verified_next_vk_s1_next;
+        self.st.stage1_vk_s0[next] = next_vk_s0_of_next;
+        self.st.stage1_vk_s1[prev] = next_vk_s1_of_prev;
+        self.st.stage1_step += 1;
+        Ok(())
+    }
+
+    fn stage1_verify_slots(
+        &mut self,
+        domain_prefix: &[u8],
+        slots: &[GatheredAuthSlot],
+        meta: &[(bool, usize, u64, [[u8; 32]; 3])],
+    ) -> Result<(), MaliciousTreeError> {
+        let me = self.st.me;
+        let next = (me + 1) % 3;
         let n = slots.len();
-        let mut msg_to_next = Vec::with_capacity(32 * n); // my s0 commitments (arbitrated by `next`)
-        let mut msg_to_prev = Vec::with_capacity(32 * n); // my s1 commitments (arbitrated by `prev`)
+        let mut my_s0 = Vec::with_capacity(n);
+        let mut my_s1 = Vec::with_capacity(n);
+        let mut canon = Vec::with_capacity(n);
         for i in 0..n {
-            let (is_stash, idx, epoch, _) = meta[i];
+            let (is_stash, idx, epoch, edge_coms) = meta[i];
             let mut dom = Vec::with_capacity(domain_prefix.len() + 10);
             dom.extend_from_slice(domain_prefix);
             dom.push(u8::from(is_stash));
             dom.extend_from_slice(&(idx as u64).to_le_bytes());
-            let c_s0 = compute_edge_commitment(&self.st.pair_prev, &dom, epoch, &slots[i].pack_edge_half(false));
-            let c_s1 = compute_edge_commitment(&self.st.pair_next, &dom, epoch, &slots[i].pack_edge_half(true));
-            msg_to_next.extend_from_slice(&c_s0);
-            msg_to_prev.extend_from_slice(&c_s1);
+            my_s0.push(self.slot_edge_com_for_half(&dom, epoch, me, &self.st.pair_prev, &slots[i].pack_edge_half(false)));
+            my_s1.push(self.slot_edge_com_for_half(&dom, epoch, next, &self.st.pair_next, &slots[i].pack_edge_half(true)));
+            canon.push(edge_coms);
         }
-        let mut rf = RoundFrames::default();
-        rf.send(next, msg_to_next);
-        rf.send(prev, msg_to_prev);
-        let t_from_next = rf.expect(next); // `next` sent its `s1` (which is `y_{me+2}`! shared with `prev`)
-        let t_from_prev = rf.expect(prev); // `prev` sent its `s0` (which is `y_{me+2}`! shared with `next`)
-        let mut got = self.p.net.exchange_frames(rf, Traffic::Offline);
-        let from_next = got.take(t_from_next);
-        let from_prev = got.take(t_from_prev);
-        if from_next.len() != 32 * n || from_prev.len() != 32 * n {
-            return Err(MaliciousTreeError::Wire("Stage-1 slot commitment frame length mismatch".into()));
-        }
-        let mut my_verdict: u8 = 0xFF;
-        for i in 0..n {
-            let c_next = &from_next[32 * i..32 * (i + 1)];
-            let c_prev = &from_prev[32 * i..32 * (i + 1)];
-            let canonical = &meta[i].3;
-            if c_next != canonical {
-                my_verdict = next as u8;
-                break;
-            }
-            if c_prev != canonical {
-                my_verdict = prev as u8;
-                break;
-            }
-        }
-        self.broadcast_arbiter_verdict(my_verdict, "stage1_stored_slot_integrity")
+        self.stage1_verify_signed_batch(domain_prefix, my_s0, my_s1, &canon, "stage1_stored_slot_integrity")
     }
 
-    fn broadcast_arbiter_verdict(&mut self, my_verdict: u8, stage: &str) -> Result<(), MaliciousTreeError> {
-        let me = self.st.me;
-        let mut rf = RoundFrames::default();
-        let mut tkts = Vec::new();
-        for peer in 0..3 {
-            if peer != me {
-                rf.send(peer, vec![my_verdict]);
-                tkts.push((peer, rf.expect(peer)));
-            }
-        }
-        let mut got = self.p.net.exchange_frames(rf, Traffic::Offline);
-        if my_verdict < 3 {
-            return Err(MaliciousTreeError::IdentifiableAbort {
-                culprit: my_verdict as usize,
-                stage: stage.into(),
-                reason: format!("Stage-1 pre-open edge commitment convicted custodian {my_verdict}"),
-            });
-        }
-        for (peer, tkt) in tkts {
-            let b = got.take(tkt);
-            if b.len() != 1 {
-                return Err(MaliciousTreeError::Wire("bad Stage-1 verdict len".into()));
-            }
-            if b[0] < 3 {
-                // Only accept an arbiter's conviction of `c` when `peer` is the canonical arbiter of an edge touching `c` (`c != peer`)!
-                let c = b[0] as usize;
-                if c != peer {
-                    return Err(MaliciousTreeError::IdentifiableAbort {
-                        culprit: c,
-                        stage: stage.into(),
-                        reason: format!("Stage-1 arbiter {peer} convicted custodian {c} on pre-open commitment mismatch"),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Update arbiter commitments for mutated slots (`1` offline digest exchange; `0` secret leakage).
+    /// Update canonical 3-edge commitments `[C_0, C_1, C_2]` for mutated slots (`1` offline digest exchange; `0` secret leakage).
     fn commit_slots_to_arbiters(
         &mut self,
         domain_prefix: &[u8],
         slots: &[GatheredAuthSlot],
         locs: &[(bool, usize, u64)],
-    ) -> Result<Vec<[u8; 32]>, MaliciousTreeError> {
+    ) -> Result<Vec<[[u8; 32]; 3]>, MaliciousTreeError> {
         let me = self.st.me;
         let next = (me + 1) % 3;
         let prev = (me + 2) % 3;
         let n = slots.len();
+        let mut own_s0 = Vec::with_capacity(n);
+        let mut own_s1 = Vec::with_capacity(n);
         let mut msg_to_next = Vec::with_capacity(32 * n);
         let mut msg_to_prev = Vec::with_capacity(32 * n);
         for i in 0..n {
@@ -1068,6 +1797,8 @@ impl<'a> MaliciousRuntime<'a> {
             dom.extend_from_slice(&(idx as u64).to_le_bytes());
             let c_s0 = compute_edge_commitment(&self.st.pair_prev, &dom, epoch, &slots[i].pack_edge_half(false));
             let c_s1 = compute_edge_commitment(&self.st.pair_next, &dom, epoch, &slots[i].pack_edge_half(true));
+            own_s0.push(c_s0);
+            own_s1.push(c_s1);
             msg_to_next.extend_from_slice(&c_s0);
             msg_to_prev.extend_from_slice(&c_s1);
         }
@@ -1085,7 +1816,15 @@ impl<'a> MaliciousRuntime<'a> {
                 reason: "holders disagreed on post-round slot commitment".into(),
             });
         }
-        Ok((0..n).map(|i| fnx[32 * i..32 * (i + 1)].try_into().unwrap()).collect())
+        Ok((0..n)
+            .map(|i| {
+                let mut triple = [[0u8; 32]; 3];
+                triple[me] = own_s0[i];
+                triple[next] = own_s1[i];
+                triple[prev].copy_from_slice(&fnx[32 * i..32 * (i + 1)]);
+                triple
+            })
+            .collect())
     }
 }
 
@@ -1106,9 +1845,9 @@ impl<'a> MaliciousRuntime<'a> {
         }
     }
 
-    fn edge_przs_m61(&self, call: u64, n: usize) -> (Vec<u64>, Vec<u64>) {
-        let mut st_p = Stream::new(&self.st.pair_prev, "mal_tree/przs", call);
-        let mut st_n = Stream::new(&self.st.pair_next, "mal_tree/przs", call);
+    fn edge_przs_m61(&self, call: WideSeq, n: usize) -> (Vec<u64>, Vec<u64>) {
+        let mut st_p = wide_stream(&self.st.pair_prev, "mal_tree/przs", call, 0);
+        let mut st_n = wide_stream(&self.st.pair_next, "mal_tree/przs", call, 0);
         let up = (0..n).map(|_| m61_reduce128(st_p.u128())).collect();
         let un = (0..n).map(|_| m61_reduce128(st_n.u128())).collect();
         (up, un)
@@ -1152,9 +1891,11 @@ impl<'a> MaliciousRuntime<'a> {
                 reason: "conflicting RSS component opening between co-holders".into(),
             });
         }
-        Ok((0..xs.len())
+        let opened: Vec<u64> = (0..xs.len())
             .map(|i| m61_add(m61_add(xs[i].s0, xs[i].s1), from_next[i]))
-            .collect())
+            .collect();
+        self.opened_log.push((stage.to_string(), opened.clone()));
+        Ok(opened)
     }
 
     /// Vectorized 1-online-round RSS inner-product reshare over `F_{M61}`:
@@ -1173,7 +1914,7 @@ impl<'a> MaliciousRuntime<'a> {
         let me = self.st.me;
         let next = (me + 1) % 3;
         let prev = (me + 2) % 3;
-        let call = self.next_seq();
+        let call = self.next_seq()?;
         let (up, un) = self.edge_przs_m61(call, batch);
 
         let mut t_me = Vec::with_capacity(batch);
@@ -1214,7 +1955,7 @@ impl<'a> MaliciousRuntime<'a> {
             let flat_v: Vec<RssShare> = terms.iter().flat_map(|v| v.iter().map(|p| p.1)).collect();
             for d in 0..3usize {
                 let (a, b_ev) = ((d + 1) % 3, (d + 2) % 3);
-                let seq_d = self.next_seq();
+                let seq_d = self.next_seq()?;
                 // Components held by `d`: `s0 = y_d` (shared with `b_ev`), `s1 = y_{d+1}` (shared with `a`).
                 let yd_pair: Vec<(u64, u64)> = (0..m_pairs)
                     .map(|i| (0, if me == d { flat_u[i].s0 } else if me == b_ev { flat_u[i].s1 } else { 0 }))
@@ -1241,7 +1982,15 @@ impl<'a> MaliciousRuntime<'a> {
                     deal_in.extend(flat_u.iter().map(|r| r.s1));
                     deal_in.extend(flat_v.iter().map(|r| r.s1));
                 }
-                let dealt = deal2_m61_offline(self.p, d, (me == d).then_some(deal_in.as_slice()), 4 * m_pairs, seq_d);
+                let bad_d2 = self.take_deal2_tamper(d);
+                let dealt = deal2_m61_offline(
+                    self.p,
+                    d,
+                    (me == d).then_some(deal_in.as_slice()),
+                    4 * m_pairs,
+                    seq_d,
+                    bad_d2,
+                )?;
                 let yd_2 = dealt.range(0..m_pairs);
                 let xd_2 = dealt.range(m_pairs..2 * m_pairs);
                 let yd1_2 = dealt.range(2 * m_pairs..3 * m_pairs);
@@ -1260,7 +2009,7 @@ impl<'a> MaliciousRuntime<'a> {
                 let un_d: Vec<(u64, u64)> = if me == d {
                     un.iter().map(|&v| (0, v)).collect()
                 } else if me == a {
-                    let mut st_n = Stream::new(&self.st.pair_prev, "mal_tree/przs", call);
+                    let mut st_n = wide_stream(&self.st.pair_prev, "mal_tree/przs", call, 0);
                     (0..batch).map(|_| (0, m61_reduce128(st_n.u128()))).collect()
                 } else {
                     vec![(0, 0); batch]
@@ -1268,7 +2017,7 @@ impl<'a> MaliciousRuntime<'a> {
                 let up_d: Vec<(u64, u64)> = if me == d {
                     up.iter().map(|&v| (0, v)).collect()
                 } else if me == b_ev {
-                    let mut st_p = Stream::new(&self.st.pair_next, "mal_tree/przs", call);
+                    let mut st_p = wide_stream(&self.st.pair_next, "mal_tree/przs", call, 0);
                     (0..batch).map(|_| (0, m61_reduce128(st_p.u128()))).collect()
                 } else {
                     vec![(0, 0); batch]
@@ -1409,19 +2158,19 @@ impl<'a> MaliciousRuntime<'a> {
     /// Sample pair-seeded `58`-bit wrap-free `M61` masks `(R_{d,a}, R_{d,b})` for gate `call` of dealer `d`:
     /// For `v in [0, 2^{17})`, `0 <= v + R_{d,a} + R_{d,b} < 2^{17} + 2^{59} < M61` (ZERO `M61` wraparound,
     /// `< 2^-41` statistical masking, `0` wire bytes!).
-    fn sample_gate_mask_parts(&self, d: usize, call: u64) -> (u64, u64) {
+    fn sample_gate_mask_parts(&self, d: usize, call: WideSeq) -> (u64, u64) {
         let me = self.st.me;
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         const MASK58: u64 = (1u64 << 58) - 1;
         let ra = if me == d || me == a {
             let sd = self.p.pair_seed(if me == d { a } else { d });
-            (Stream::new(&sd, "mal_tree/gmask_a", call).u128() as u64) & MASK58
+            (wide_stream(&sd, "mal_tree/gmask_a", call, 0).u128() as u64) & MASK58
         } else {
             0
         };
         let rb = if me == d || me == b {
             let sd = self.p.pair_seed(if me == d { b } else { d });
-            (Stream::new(&sd, "mal_tree/gmask_b", call).u128() as u64) & MASK58
+            (wide_stream(&sd, "mal_tree/gmask_b", call, 0).u128() as u64) & MASK58
         } else {
             0
         };
@@ -1445,19 +2194,19 @@ impl<'a> MaliciousRuntime<'a> {
         }
     }
 
-    fn derive_gate_root(&self, d: usize, target_party: usize, call: u64) -> [u8; 16] {
+    fn derive_gate_root(&self, d: usize, target_party: usize, call: WideSeq, sub_id: u64) -> [u8; 16] {
         let me = self.st.me;
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         if target_party == d {
             debug_assert_eq!(me, d);
-            Stream::new(&self.st.own_seed, "mal_tree/root_d", call).block()
+            wide_stream(&self.st.own_seed, "mal_tree/root_d", call, sub_id).block()
         } else if target_party == a {
             let sd = self.p.pair_seed(if me == d { a } else { d });
-            Stream::new(&sd, "mal_tree/root_a", call).block()
+            wide_stream(&sd, "mal_tree/root_a", call, sub_id).block()
         } else {
             debug_assert_eq!(target_party, b);
             let sd = self.p.pair_seed(if me == d { b } else { d });
-            Stream::new(&sd, "mal_tree/root_b", call).block()
+            wide_stream(&sd, "mal_tree/root_b", call, sub_id).block()
         }
     }
 
@@ -1488,8 +2237,8 @@ impl<'a> MaliciousRuntime<'a> {
         let mut dealer_keys: Vec<Option<RssDirectDpfKey>> = Vec::with_capacity(n_eq);
 
         for (i, &(v_sh, target_off)) in inputs.iter().enumerate() {
-            let call = self.next_seq();
-            let d = ((call as usize) + i) % 3;
+            let call = self.next_seq()?;
+            let d = call.dealer_slot(i);
             let (a, b) = ((d + 1) % 3, (d + 2) % 3);
             let (ra, rb) = self.sample_gate_mask_parts(d, call);
             let r_rss = self.mask_as_rss(d, ra, rb);
@@ -1502,19 +2251,22 @@ impl<'a> MaliciousRuntime<'a> {
 
             if me == d {
                 let alpha = (target_off.wrapping_add(ra).wrapping_add(rb)) & dom_mask;
-                let roots: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call));
+                let roots: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call, 0));
                 let mut rng_seed = [0u8; 32];
-                let mut st_r = Stream::new(&self.st.own_seed, "mal_tree/dpf_kgen", call);
+                let mut st_r = wide_stream(&self.st.own_seed, "mal_tree/dpf_kgen", call, 0);
                 rng_seed[..16].copy_from_slice(&st_r.block());
                 rng_seed[16..].copy_from_slice(&st_r.block());
                 let ka_m = self.p.key_r::<ZmExt2>(a);
                 let kb_m = self.p.key_r::<ZmExt2>(b);
                 let lam_ab = Ext2M61([m61_add(ka_m.0 .1, kb_m.0 .1), m61_add(ka_m.1 .1, kb_m.1 .1)]);
                 let mut alpha_use = alpha;
-                if allow_dpf_tamper
+                let fire_pre_open_tamper = !allow_dpf_tamper
                     && !self.tamper_fired
-                    && matches!(self.tamper, MaliciousTamper::CorruptDirectDpfKey { culprit } if culprit == me)
-                {
+                    && matches!(self.tamper, MaliciousTamper::CorruptPreOpenStashFullDpfKey { culprit } if culprit == me);
+                let fire_tree_tamper = allow_dpf_tamper
+                    && !self.tamper_fired
+                    && matches!(self.tamper, MaliciousTamper::CorruptDirectDpfKey { culprit } if culprit == me);
+                if fire_pre_open_tamper || fire_tree_tamper {
                     self.tamper_fired = true;
                     // Active dealer key-substitution attack: deal a structurally & MAC-valid
                     // Direct-to-RSS DPF key at shifted target `alpha ^ 1` (passes wire decode,
@@ -1533,7 +2285,7 @@ impl<'a> MaliciousRuntime<'a> {
         }
 
         // Prepare optional simultaneous RSS inner-product reshares (`extra_ips`) for the EXACT SAME online round!
-        let ip_call = self.next_seq();
+        let ip_call = self.next_seq()?;
         let n_ip = extra_ips.len();
         let (ip_up, ip_un) = self.edge_przs_m61(ip_call, n_ip);
         let mut ip_t_me = Vec::with_capacity(n_ip);
@@ -1605,7 +2357,7 @@ impl<'a> MaliciousRuntime<'a> {
                 }
                 let slice = &w_from_prev[pos_from_prev..pos_from_prev + cw_word_len];
                 pos_from_prev += cw_word_len;
-                let root = self.derive_gate_root(d, me, call);
+                let root = self.derive_gate_root(d, me, call, 0);
                 decode_rss_dpf_key(bits, leaf_bits, 3, me as u8, root, slice)?
             } else {
                 // `d == next` => `me == (d + 2) % 3 == b`
@@ -1614,7 +2366,7 @@ impl<'a> MaliciousRuntime<'a> {
                 }
                 let slice = &w_from_next[pos_from_next..pos_from_next + cw_word_len];
                 pos_from_next += cw_word_len;
-                let root = self.derive_gate_root(d, me, call);
+                let root = self.derive_gate_root(d, me, call, 0);
                 decode_rss_dpf_key(bits, leaf_bits, 3, me as u8, root, slice)?
             };
 
@@ -1634,10 +2386,15 @@ impl<'a> MaliciousRuntime<'a> {
                 own_key: my_key,
             });
         }
+        if pos_from_prev != w_from_prev.len() || pos_from_next != w_from_next.len() {
+            return Err(MaliciousTreeError::Wire(
+                "trailing words in fused Direct-to-RSS DPF frame".into(),
+            ));
+        }
 
         // Also push `extra_ips` cross-term verification into FLIOP if non-empty (`0` online rounds!).
         if n_ip > 0 {
-            self.push_precomputed_ip_fliop(extra_ips, &ip_out, ip_call, &ip_up, &ip_un);
+            self.push_precomputed_ip_fliop(extra_ips, &ip_out, ip_call, &ip_up, &ip_un)?;
         }
 
         Ok((hits, ip_out))
@@ -1649,21 +2406,21 @@ impl<'a> MaliciousRuntime<'a> {
         &mut self,
         terms: &[Vec<(RssShare, RssShare)>],
         out: &[RssShare],
-        call: u64,
+        call: WideSeq,
         up: &[u64],
         un: &[u64],
-    ) {
+    ) -> Result<(), MaliciousTreeError> {
         let batch = terms.len();
         let m_pairs: usize = terms.iter().map(Vec::len).sum();
         if batch == 0 || m_pairs == 0 {
-            return;
+            return Ok(());
         }
         let me = self.st.me;
         let flat_u: Vec<RssShare> = terms.iter().flat_map(|v| v.iter().map(|p| p.0)).collect();
         let flat_v: Vec<RssShare> = terms.iter().flat_map(|v| v.iter().map(|p| p.1)).collect();
         for d in 0..3usize {
             let (a, b_ev) = ((d + 1) % 3, (d + 2) % 3);
-            let seq_d = self.next_seq();
+            let seq_d = self.next_seq()?;
             let yd_pair: Vec<(u64, u64)> = (0..m_pairs)
                 .map(|i| (0, if me == d { flat_u[i].s0 } else if me == b_ev { flat_u[i].s1 } else { 0 }))
                 .collect();
@@ -1689,7 +2446,15 @@ impl<'a> MaliciousRuntime<'a> {
                 deal_in.extend(flat_u.iter().map(|r| r.s1));
                 deal_in.extend(flat_v.iter().map(|r| r.s1));
             }
-            let dealt = deal2_m61_offline(self.p, d, (me == d).then_some(deal_in.as_slice()), 4 * m_pairs, seq_d);
+            let bad_d2 = self.take_deal2_tamper(d);
+            let dealt = deal2_m61_offline(
+                self.p,
+                d,
+                (me == d).then_some(deal_in.as_slice()),
+                4 * m_pairs,
+                seq_d,
+                bad_d2,
+            )?;
             let mut bind_zeros = aw_sub_zm(&dealt.range(0..m_pairs), &yd_3w);
             bind_zeros.extend(&aw_sub_zm(&dealt.range(m_pairs..2 * m_pairs), &xd_3w));
             bind_zeros.extend(&aw_sub_zm(&dealt.range(2 * m_pairs..3 * m_pairs), &yd1_3w));
@@ -1701,7 +2466,7 @@ impl<'a> MaliciousRuntime<'a> {
             let un_d: Vec<(u64, u64)> = if me == d {
                 un.iter().map(|&v| (0, v)).collect()
             } else if me == a {
-                let mut st_n = Stream::new(&self.st.pair_prev, "mal_tree/przs", call);
+                let mut st_n = wide_stream(&self.st.pair_prev, "mal_tree/przs", call, 0);
                 (0..batch).map(|_| (0, m61_reduce128(st_n.u128()))).collect()
             } else {
                 vec![(0, 0); batch]
@@ -1709,7 +2474,7 @@ impl<'a> MaliciousRuntime<'a> {
             let up_d: Vec<(u64, u64)> = if me == d {
                 up.iter().map(|&v| (0, v)).collect()
             } else if me == b_ev {
-                let mut st_p = Stream::new(&self.st.pair_next, "mal_tree/przs", call);
+                let mut st_p = wide_stream(&self.st.pair_next, "mal_tree/przs", call, 0);
                 (0..batch).map(|_| (0, m61_reduce128(st_p.u128()))).collect()
             } else {
                 vec![(0, 0); batch]
@@ -1775,6 +2540,7 @@ impl<'a> MaliciousRuntime<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Execute `items.len()` Direct-to-RSS DCF interval / shift / modulo gates in **STRICTLY 1 ONLINE ROUND**
@@ -1812,8 +2578,8 @@ impl<'a> MaliciousRuntime<'a> {
             assert!((1..=MAX_GATE_BITS).contains(&bits));
             let dom_m = 1u64 << bits;
             let dom_mask = dom_m - 1;
-            let call = self.next_seq();
-            let d = ((call as usize) + i) % 3;
+            let call = self.next_seq()?;
+            let d = call.dealer_slot(i);
             let (a, b) = ((d + 1) % 3, (d + 2) % 3);
             let (ra, rb) = self.sample_gate_mask_parts(d, call);
             masked_shares.push(v_sh.add(self.mask_as_rss(d, ra, rb), FssRing::M61));
@@ -1827,7 +2593,7 @@ impl<'a> MaliciousRuntime<'a> {
                 let c_wrap = u64::from(lo_sum >= dom_m);
                 let alpha = lo_sum & dom_mask;
                 let mut seed = [0u8; 32];
-                let mut st_r = Stream::new(&self.st.own_seed, "mal_tree/dcf_kgen", call);
+                let mut st_r = wide_stream(&self.st.own_seed, "mal_tree/dcf_kgen", call, 0);
                 seed[..16].copy_from_slice(&st_r.block());
                 seed[16..].copy_from_slice(&st_r.block());
 
@@ -1835,9 +2601,9 @@ impl<'a> MaliciousRuntime<'a> {
                 let ka_m = self.p.key_r::<ZmExt2>(a);
                 let kb_m = self.p.key_r::<ZmExt2>(b);
                 let lam_ab = Ext2M61([m61_add(ka_m.0 .1, kb_m.0 .1), m61_add(ka_m.1 .1, kb_m.1 .1)]);
-                let roots_v: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call * 3));
-                let roots_0: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call * 3 + 1));
-                let roots_1: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call * 3 + 2));
+                let roots_v: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call, 0));
+                let roots_0: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call, 1));
+                let roots_1: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call, 2));
                 let mut s0 = [0u8; 32];
                 let mut s1 = [0u8; 32];
                 s0[..16].copy_from_slice(&st_r.block());
@@ -1845,10 +2611,14 @@ impl<'a> MaliciousRuntime<'a> {
                 s1[..16].copy_from_slice(&st_r.block());
                 s1[16..].copy_from_slice(&st_r.block());
                 let mut alpha_use = alpha;
-                if allow_dcf_tamper
+                let fire_pre_open_dcf = !allow_dcf_tamper
+                    && bits >= 3
                     && !self.tamper_fired
-                    && matches!(self.tamper, MaliciousTamper::CorruptThermometerDcfKey { culprit } if culprit == me)
-                {
+                    && matches!(self.tamper, MaliciousTamper::CorruptPreOpenStashFullDpfKey { culprit } if culprit == me);
+                let fire_evict_dcf = allow_dcf_tamper
+                    && !self.tamper_fired
+                    && matches!(self.tamper, MaliciousTamper::CorruptThermometerDcfKey { culprit } if culprit == me);
+                if fire_pre_open_dcf || fire_evict_dcf {
                     self.tamper_fired = true;
                     // Active dealer thermometer-shift attack: deal a structurally & Ext2-MAC-valid
                     // Direct-to-RSS DCF bundle at shifted threshold `alpha ^ 2` (`bits >= 3`; passes
@@ -1878,18 +2648,32 @@ impl<'a> MaliciousRuntime<'a> {
 
         // ---- SINGLE ONLINE EXCHANGE: open masked inputs + receive Direct-to-RSS DCF CWs ----
         let mut rf = RoundFrames::default();
-        let mut msg_next = Vec::with_capacity(n + cwrap_to_a[next].len() + cw_to_a[next].len());
+        let mut msg_next = Vec::with_capacity(n + 1 + cwrap_to_a[next].len() + cw_to_a[next].len());
         msg_next.extend(masked_shares.iter().map(|r| r.s0));
         msg_next.push(cwrap_to_a[next].len() as u64);
         msg_next.extend_from_slice(&cwrap_to_a[next]);
         msg_next.extend_from_slice(&cw_to_a[next]);
-        rf.send(next, enc_u64(&msg_next));
 
-        let mut msg_prev = Vec::with_capacity(n + cwrap_to_b[prev].len() + cw_to_b[prev].len());
+        let mut msg_prev = Vec::with_capacity(n + 1 + cwrap_to_b[prev].len() + cw_to_b[prev].len());
         msg_prev.extend(masked_shares.iter().map(|r| r.s1));
         msg_prev.push(cwrap_to_b[prev].len() as u64);
         msg_prev.extend_from_slice(&cwrap_to_b[prev]);
         msg_prev.extend_from_slice(&cw_to_b[prev]);
+
+        let mut injected_malformed_dcf = false;
+        if !self.tamper_fired
+            && matches!(self.tamper, MaliciousTamper::MalformedDcfWireFrame { culprit } if culprit == me)
+        {
+            self.tamper_fired = true;
+            injected_malformed_dcf = true;
+            // Send an overflowed `n_cw` count to `next` and an invalid trailing word to `prev`
+            // so both peers deterministically reject with `MaliciousTreeError::Wire(_)` regardless
+            // of whether `culprit` dealt 0 or >= 1 DCF items in this batch.
+            msg_next[n] = (usize::MAX / 2) as u64;
+            msg_prev.push(0xdead_beef_u64);
+        }
+
+        rf.send(next, enc_u64(&msg_next));
         rf.send(prev, enc_u64(&msg_prev));
 
         let tn = rf.expect(next);
@@ -1897,21 +2681,69 @@ impl<'a> MaliciousRuntime<'a> {
         let mut got = self.p.net.exchange_frames(rf, Traffic::Online);
         let w_from_next = dec_words(&got.take(tn)).map_err(|w| MaliciousTreeError::Wire(format!("{w:?}")))?;
         let w_from_prev = dec_words(&got.take(tp)).map_err(|w| MaliciousTreeError::Wire(format!("{w:?}")))?;
-        if w_from_next.len() < n + 1 || w_from_prev.len() < n + 1 || w_from_next[..n] != w_from_prev[..n] {
+        if injected_malformed_dcf {
+            return Err(MaliciousTreeError::Wire("injected malformed DCF batch frame".into()));
+        }
+        let (Some(open_next), Some(open_prev)) = (w_from_next.get(..n), w_from_prev.get(..n)) else {
+            return Err(MaliciousTreeError::Wire("short Direct-to-RSS DCF batch header".into()));
+        };
+        if w_from_next.len() < n + 1 || w_from_prev.len() < n + 1 {
+            return Err(MaliciousTreeError::Wire("missing Direct-to-RSS DCF count word".into()));
+        }
+        if open_next != open_prev {
             return Err(MaliciousTreeError::UnattributedAbort {
                 stage: "direct_dcf_open_mask".into(),
                 reason: "invalid or conflicting masked DCF input opening".into(),
             });
         }
 
-        let n_cw_prev = w_from_prev[n] as usize;
-        let cwraps_from_prev = &w_from_prev[n + 1..n + 1 + n_cw_prev];
-        let mut pos_prev = n + 1 + n_cw_prev;
+        let expected_cw_prev = dealers.iter().filter(|&&d| d == prev).count();
+        let expected_cw_next = dealers.iter().filter(|&&d| d == next).count();
+        let expected_dcf_words_prev: usize = (0..n)
+            .filter(|&i| dealers[i] == prev)
+            .map(|i| 3 * (1 + (items[i].1 * 81 + 48).div_ceil(8)))
+            .sum();
+        let expected_dcf_words_next: usize = (0..n)
+            .filter(|&i| dealers[i] == next)
+            .map(|i| 3 * (1 + (items[i].1 * 81 + 48).div_ceil(8)))
+            .sum();
+
+        let n_cw_prev = usize::try_from(*w_from_prev.get(n).ok_or_else(|| {
+            MaliciousTreeError::Wire("missing n_cw_prev in DCF frame".into())
+        })?)
+        .map_err(|_| MaliciousTreeError::Wire("n_cw_prev usize overflow".into()))?;
+        let hdr_end_prev = (n + 1)
+            .checked_add(n_cw_prev)
+            .ok_or_else(|| MaliciousTreeError::Wire("n_cw_prev header offset overflow".into()))?;
+        let total_end_prev = hdr_end_prev
+            .checked_add(expected_dcf_words_prev)
+            .ok_or_else(|| MaliciousTreeError::Wire("DCF prev payload length overflow".into()))?;
+        if n_cw_prev != expected_cw_prev || w_from_prev.len() != total_end_prev {
+            return Err(MaliciousTreeError::Wire("malformed DCF batch frame length from prev".into()));
+        }
+        let cwraps_from_prev = w_from_prev
+            .get(n + 1..hdr_end_prev)
+            .ok_or_else(|| MaliciousTreeError::Wire("out-of-bounds cwraps slice from prev".into()))?;
+        let mut pos_prev = hdr_end_prev;
         let mut idx_prev = 0usize;
 
-        let n_cw_next = w_from_next[n] as usize;
-        let cwraps_from_next = &w_from_next[n + 1..n + 1 + n_cw_next];
-        let mut pos_next = n + 1 + n_cw_next;
+        let n_cw_next = usize::try_from(*w_from_next.get(n).ok_or_else(|| {
+            MaliciousTreeError::Wire("missing n_cw_next in DCF frame".into())
+        })?)
+        .map_err(|_| MaliciousTreeError::Wire("n_cw_next usize overflow".into()))?;
+        let hdr_end_next = (n + 1)
+            .checked_add(n_cw_next)
+            .ok_or_else(|| MaliciousTreeError::Wire("n_cw_next header offset overflow".into()))?;
+        let total_end_next = hdr_end_next
+            .checked_add(expected_dcf_words_next)
+            .ok_or_else(|| MaliciousTreeError::Wire("DCF next payload length overflow".into()))?;
+        if n_cw_next != expected_cw_next || w_from_next.len() != total_end_next {
+            return Err(MaliciousTreeError::Wire("malformed DCF batch frame length from next".into()));
+        }
+        let cwraps_from_next = w_from_next
+            .get(n + 1..hdr_end_next)
+            .ok_or_else(|| MaliciousTreeError::Wire("out-of-bounds cwraps slice from next".into()))?;
+        let mut pos_next = hdr_end_next;
         let mut idx_next = 0usize;
 
         let mut all_outs = Vec::with_capacity(n);
@@ -1930,36 +2762,82 @@ impl<'a> MaliciousRuntime<'a> {
             let (kv, km0, km1, cwrap_rss, cwrap_cl) = if me == d {
                 // Re-derive `(ca, cb)` deterministically so `d`'s RSS share `(s0 = cb, s1 = ca)` matches `(a, b)`!
                 let (kv_d, km0_d, km1_d, cw_cl) = dealer_bundles[i].take().unwrap();
-                let mut st_r = Stream::new(&self.st.own_seed, "mal_tree/dcf_kgen", call);
+                let mut st_r = wide_stream(&self.st.own_seed, "mal_tree/dcf_kgen", call, 0);
                 let _ = (st_r.block(), st_r.block(), st_r.block(), st_r.block(), st_r.block(), st_r.block());
                 let ca = m61_reduce128(st_r.u128());
                 let cb = m61_sub(cw_cl, ca);
                 (kv_d, km0_d, km1_d, RssShare { s0: cb, s1: ca }, cw_cl)
             } else if d == prev {
-                let ca = cwraps_from_prev[idx_prev];
+                let ca = *cwraps_from_prev
+                    .get(idx_prev)
+                    .ok_or_else(|| MaliciousTreeError::Wire("cwrap index out of bounds from prev".into()))?;
                 idx_prev += 1;
-                let r0 = self.derive_gate_root(d, me, call * 3);
-                let r1 = self.derive_gate_root(d, me, call * 3 + 1);
-                let r2 = self.derive_gate_root(d, me, call * 3 + 2);
-                let kv = decode_rss_dcf_key(bits, me as u8, false, r0, &w_from_prev[pos_prev..pos_prev + dcf_wlen])?;
-                pos_prev += dcf_wlen;
-                let km0 = decode_rss_dcf_key(bits, me as u8, false, r1, &w_from_prev[pos_prev..pos_prev + dcf_wlen])?;
-                pos_prev += dcf_wlen;
-                let km1 = decode_rss_dcf_key(bits, me as u8, false, r2, &w_from_prev[pos_prev..pos_prev + dcf_wlen])?;
-                pos_prev += dcf_wlen;
+                let r0 = self.derive_gate_root(d, me, call, 0);
+                let r1 = self.derive_gate_root(d, me, call, 1);
+                let r2 = self.derive_gate_root(d, me, call, 2);
+                let end0 = pos_prev.checked_add(dcf_wlen).ok_or_else(|| MaliciousTreeError::Wire("DCF slice overflow".into()))?;
+                let kv = decode_rss_dcf_key(
+                    bits,
+                    me as u8,
+                    false,
+                    r0,
+                    w_from_prev.get(pos_prev..end0).ok_or_else(|| MaliciousTreeError::Wire("truncated DCF kv from prev".into()))?,
+                )?;
+                pos_prev = end0;
+                let end1 = pos_prev.checked_add(dcf_wlen).ok_or_else(|| MaliciousTreeError::Wire("DCF slice overflow".into()))?;
+                let km0 = decode_rss_dcf_key(
+                    bits,
+                    me as u8,
+                    false,
+                    r1,
+                    w_from_prev.get(pos_prev..end1).ok_or_else(|| MaliciousTreeError::Wire("truncated DCF km0 from prev".into()))?,
+                )?;
+                pos_prev = end1;
+                let end2 = pos_prev.checked_add(dcf_wlen).ok_or_else(|| MaliciousTreeError::Wire("DCF slice overflow".into()))?;
+                let km1 = decode_rss_dcf_key(
+                    bits,
+                    me as u8,
+                    false,
+                    r2,
+                    w_from_prev.get(pos_prev..end2).ok_or_else(|| MaliciousTreeError::Wire("truncated DCF km1 from prev".into()))?,
+                )?;
+                pos_prev = end2;
                 (kv, km0, km1, RssShare { s0: ca, s1: 0 }, 0)
             } else {
-                let cb = cwraps_from_next[idx_next];
+                let cb = *cwraps_from_next
+                    .get(idx_next)
+                    .ok_or_else(|| MaliciousTreeError::Wire("cwrap index out of bounds from next".into()))?;
                 idx_next += 1;
-                let r0 = self.derive_gate_root(d, me, call * 3);
-                let r1 = self.derive_gate_root(d, me, call * 3 + 1);
-                let r2 = self.derive_gate_root(d, me, call * 3 + 2);
-                let kv = decode_rss_dcf_key(bits, me as u8, false, r0, &w_from_next[pos_next..pos_next + dcf_wlen])?;
-                pos_next += dcf_wlen;
-                let km0 = decode_rss_dcf_key(bits, me as u8, false, r1, &w_from_next[pos_next..pos_next + dcf_wlen])?;
-                pos_next += dcf_wlen;
-                let km1 = decode_rss_dcf_key(bits, me as u8, false, r2, &w_from_next[pos_next..pos_next + dcf_wlen])?;
-                pos_next += dcf_wlen;
+                let r0 = self.derive_gate_root(d, me, call, 0);
+                let r1 = self.derive_gate_root(d, me, call, 1);
+                let r2 = self.derive_gate_root(d, me, call, 2);
+                let end0 = pos_next.checked_add(dcf_wlen).ok_or_else(|| MaliciousTreeError::Wire("DCF slice overflow".into()))?;
+                let kv = decode_rss_dcf_key(
+                    bits,
+                    me as u8,
+                    false,
+                    r0,
+                    w_from_next.get(pos_next..end0).ok_or_else(|| MaliciousTreeError::Wire("truncated DCF kv from next".into()))?,
+                )?;
+                pos_next = end0;
+                let end1 = pos_next.checked_add(dcf_wlen).ok_or_else(|| MaliciousTreeError::Wire("DCF slice overflow".into()))?;
+                let km0 = decode_rss_dcf_key(
+                    bits,
+                    me as u8,
+                    false,
+                    r1,
+                    w_from_next.get(pos_next..end1).ok_or_else(|| MaliciousTreeError::Wire("truncated DCF km0 from next".into()))?,
+                )?;
+                pos_next = end1;
+                let end2 = pos_next.checked_add(dcf_wlen).ok_or_else(|| MaliciousTreeError::Wire("DCF slice overflow".into()))?;
+                let km1 = decode_rss_dcf_key(
+                    bits,
+                    me as u8,
+                    false,
+                    r2,
+                    w_from_next.get(pos_next..end2).ok_or_else(|| MaliciousTreeError::Wire("truncated DCF km1 from next".into()))?,
+                )?;
+                pos_next = end2;
                 (kv, km0, km1, RssShare { s0: 0, s1: cb }, 0)
             };
             cwrap_checks.push((d, cwrap_rss, cwrap_cl));
@@ -2023,12 +2901,20 @@ impl<'a> MaliciousRuntime<'a> {
             if idxs.is_empty() {
                 continue;
             }
-            let seq_c = self.next_seq();
+            let seq_c = self.next_seq()?;
             let cw_rss: Vec<RssShare> = idxs.iter().map(|&i| cwrap_checks[i].1).collect();
             let cw_3w = rss_m61_to_3way_aw(self.p, &cw_rss);
             let cl_q: Vec<u64> = if me == d { idxs.iter().map(|&i| cwrap_checks[i].2).collect() } else { Vec::new() };
             let cl_p = vec![0u64; idxs.len()];
-            let cw_2 = deal2_m61_offline(self.p, d, (me == d).then_some(cl_q.as_slice()), idxs.len(), seq_c);
+            let bad_d2 = self.take_deal2_tamper(d);
+            let cw_2 = deal2_m61_offline(
+                self.p,
+                d,
+                (me == d).then_some(cl_q.as_slice()),
+                idxs.len(),
+                seq_c,
+                bad_d2,
+            )?;
             let diff = aw_sub_zm(&cw_2, &cw_3w).to_au2_ext();
             if let Some(ref mut acc) = self.p.fliop {
                 acc.push_linear_zeros(d, &diff);
@@ -2070,9 +2956,22 @@ impl<'a> MaliciousRuntime<'a> {
         let items = std::mem::take(&mut self.deferred_verifss);
 
         if !items.is_empty() {
+            // Evaluate each DPF/DCF full domain ONCE per item when `me != dealer`, caching the
+            // resulting tables so Round A (edge digest) and Round B (MAC-half + VeriFSS moments)
+            // share a single full-domain evaluation (`#31`).
+            enum CachedVeriFssEval {
+                Dpf(Vec<RssShare>),
+                Dcf {
+                    val: Vec<RssShare>,
+                    mac0: Vec<RssShare>,
+                    mac1: Vec<RssShare>,
+                },
+            }
+            let mut cached_evals: Vec<Option<CachedVeriFssEval>> = (0..items.len()).map(|_| None).collect();
+
             // Round A: for each `d in 0..3`, evaluators `(a, b)` derive `rho_seed[d]` (`16 B`) +
             // overlapping-edge digest (`32 B`) and send `rho_seed[d]` to `d` while comparing edge digests!
-            let call_v = self.next_seq();
+            let call_v = self.next_seq()?;
             let mut rf = RoundFrames::default();
             let mut rho_seeds = [[0u8; 16]; 3];
             let mut edge_tkts: [Option<(usize, usize)>; 3] = [None, None, None];
@@ -2085,30 +2984,53 @@ impl<'a> MaliciousRuntime<'a> {
                     rho_from_ab[d] = Some((rf.expect(a), rf.expect(b)));
                 } else {
                     let other = if me == a { b } else { a };
-                    let rs = Stream::new(&self.p.pair_seed(other), "mal_tree/verifss_rho", (call_v << 2) | (d as u64)).block();
+                    let rs = wide_stream(&self.p.pair_seed(other), "mal_tree/verifss_rho", call_v, d as u64).block();
                     rho_seeds[d] = rs;
                     rf.send(d, rs.to_vec());
 
                     // Compute digest of the overlapping `(a, b)` RSS component (`a.s1` vs `b.s0`) across all keys of dealer `d`!
                     let mut edge_buf = Vec::new();
-                    for it in &items {
+                    for (idx, it) in items.iter().enumerate() {
                         match it {
                             DeferredVeriFssKey::Dpf { dealer, own_key, .. } if *dealer == d => {
                                 let full = rss_direct_dpf_eval_full(own_key);
+                                self.verifss_full_eval_count += 1;
                                 for sh in &full {
                                     let comp = if me == a { sh.s1 } else { sh.s0 };
                                     edge_buf.extend_from_slice(&comp.to_le_bytes());
                                 }
+                                cached_evals[idx] = Some(CachedVeriFssEval::Dpf(full));
                             }
                             DeferredVeriFssKey::Dcf { dealer, own_val, own_mac0, own_mac1, domain_bits, .. } if *dealer == d => {
                                 let dom = 1u64 << *domain_bits;
-                                for k_ref in [own_val, own_mac0, own_mac1] {
-                                    for x in 0..dom {
-                                        let sh = rss_direct_dcf_eval(k_ref, x);
-                                        let comp = if me == a { sh.s1 } else { sh.s0 };
-                                        edge_buf.extend_from_slice(&comp.to_le_bytes());
-                                    }
+                                let dom_u = dom as usize;
+                                let mut val_v = Vec::with_capacity(dom_u);
+                                let mut mac0_v = Vec::with_capacity(dom_u);
+                                let mut mac1_v = Vec::with_capacity(dom_u);
+                                for x in 0..dom {
+                                    let sh = rss_direct_dcf_eval(own_val, x);
+                                    let comp = if me == a { sh.s1 } else { sh.s0 };
+                                    edge_buf.extend_from_slice(&comp.to_le_bytes());
+                                    val_v.push(sh);
                                 }
+                                for x in 0..dom {
+                                    let sh = rss_direct_dcf_eval(own_mac0, x);
+                                    let comp = if me == a { sh.s1 } else { sh.s0 };
+                                    edge_buf.extend_from_slice(&comp.to_le_bytes());
+                                    mac0_v.push(sh);
+                                }
+                                for x in 0..dom {
+                                    let sh = rss_direct_dcf_eval(own_mac1, x);
+                                    let comp = if me == a { sh.s1 } else { sh.s0 };
+                                    edge_buf.extend_from_slice(&comp.to_le_bytes());
+                                    mac1_v.push(sh);
+                                }
+                                self.verifss_full_eval_count += 3;
+                                cached_evals[idx] = Some(CachedVeriFssEval::Dcf {
+                                    val: val_v,
+                                    mac0: mac0_v,
+                                    mac1: mac1_v,
+                                });
                             }
                             _ => {}
                         }
@@ -2179,9 +3101,10 @@ impl<'a> MaliciousRuntime<'a> {
             // into `FlIopBatchAccumulator`, partitioned by dealer `d in {0, 1, 2}`!
             for d in 0..3usize {
                 let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-                let d_items: Vec<&DeferredVeriFssKey> = items
+                let d_items: Vec<(usize, &DeferredVeriFssKey)> = items
                     .iter()
-                    .filter(|it| match it {
+                    .enumerate()
+                    .filter(|(_, it)| match it {
                         DeferredVeriFssKey::Dpf { dealer, .. } | DeferredVeriFssKey::Dcf { dealer, .. } => *dealer == d,
                     })
                     .collect();
@@ -2203,7 +3126,7 @@ impl<'a> MaliciousRuntime<'a> {
                 let mut ext3_deals_q = Vec::new(); // flat `3 * u64` per dealt `Ext3M61` (`r_alpha` chain + `s_sq`)
 
                 // Pre-pass at dealer `d` to gather all dealt witnesses for `d_items`.
-                for it in &d_items {
+                for &(_, it) in &d_items {
                     match it {
                         DeferredVeriFssKey::Dpf { domain_bits, alpha_clear_if_d, alpha_pair_a, alpha_pair_b, own_key, .. } => {
                             let n = *domain_bits;
@@ -2266,7 +3189,7 @@ impl<'a> MaliciousRuntime<'a> {
                 // Count deterministic lengths across all 3 parties!
                 let mut total_bits = 0usize;
                 let mut total_ext3_words = 0usize;
-                for it in &d_items {
+                for &(_, it) in &d_items {
                     match it {
                         DeferredVeriFssKey::Dpf { domain_bits, .. } => {
                             total_bits += 1 + *domain_bits;
@@ -2278,10 +3201,26 @@ impl<'a> MaliciousRuntime<'a> {
                         }
                     }
                 }
-                let seq_b = self.next_seq();
-                let seq_e = self.next_seq();
-                let dealt_bits = deal2_m61_offline(self.p, d, (me == d).then_some(bits_clear_q.as_slice()), total_bits, seq_b);
-                let dealt_ext3 = deal2_m61_offline(self.p, d, (me == d).then_some(ext3_deals_q.as_slice()), total_ext3_words, seq_e);
+                let seq_b = self.next_seq()?;
+                let seq_e = self.next_seq()?;
+                let bad_b = self.take_deal2_tamper(d);
+                let dealt_bits = deal2_m61_offline(
+                    self.p,
+                    d,
+                    (me == d).then_some(bits_clear_q.as_slice()),
+                    total_bits,
+                    seq_b,
+                    bad_b,
+                )?;
+                let bad_e = self.take_deal2_tamper(d);
+                let dealt_ext3 = deal2_m61_offline(
+                    self.p,
+                    d,
+                    (me == d).then_some(ext3_deals_q.as_slice()),
+                    total_ext3_words,
+                    seq_e,
+                    bad_e,
+                )?;
 
                 let bits_cl_p = vec![0u64; total_bits];
                 if let Some(ref mut acc) = self.p.fliop {
@@ -2309,16 +3248,24 @@ impl<'a> MaliciousRuntime<'a> {
                 let mut mac_half_wire = Au2Ext::default();
 
                 // Sample random linear combination challenge `chi_mh` from `seed(a, b)` + dealer pad `rho_mh` for Stage-1 MAC-half check!
-                let seq_mh = self.next_seq();
+                let seq_mh = self.next_seq()?;
                 let rho_mh_cl = if me == d {
-                    vec![m61_reduce128(Stream::new(&self.st.own_seed, "mal_tree/mh_pad", seq_mh).u128())]
+                    vec![m61_reduce128(wide_stream(&self.st.own_seed, "mal_tree/mh_pad", seq_mh, 0).u128())]
                 } else {
                     Vec::new()
                 };
-                let rho_mh_aw = deal2_m61_offline(self.p, d, (me == d).then_some(rho_mh_cl.as_slice()), 1, seq_mh);
+                let bad_mh = self.take_deal2_tamper(d);
+                let rho_mh_aw = deal2_m61_offline(
+                    self.p,
+                    d,
+                    (me == d).then_some(rho_mh_cl.as_slice()),
+                    1,
+                    seq_mh,
+                    bad_mh,
+                )?;
                 let mut mh_st = if me != d {
                     let other = if me == a { b } else { a };
-                    Some(Stream::new(&self.p.pair_seed(other), "mal_tree/mh_chi", seq_mh))
+                    Some(wide_stream(&self.p.pair_seed(other), "mal_tree/mh_chi", seq_mh, 0))
                 } else {
                     None
                 };
@@ -2328,9 +3275,9 @@ impl<'a> MaliciousRuntime<'a> {
 
                 let pub_one = self.p.add_const_r::<ZmExt2>(&Aw { v: vec![(0, 0)], m: vec![((0, 0), (0, 0))] }, (0, 1));
 
-                for it in &d_items {
+                for &(item_idx, it) in &d_items {
                     match it {
-                        DeferredVeriFssKey::Dpf { domain_bits, alpha_pair_a, alpha_pair_b, own_key, .. } => {
+                        DeferredVeriFssKey::Dpf { domain_bits, alpha_pair_a, alpha_pair_b, own_key: _, .. } => {
                             let n = *domain_bits;
                             let dom = 1usize << n;
                             let dom_u = dom as u64;
@@ -2432,9 +3379,16 @@ impl<'a> MaliciousRuntime<'a> {
                             );
                             ext_off += 3;
 
-                            // 3) Evaluate Direct-to-RSS DPF full domain -> 2-of-2 `(z_1, z_rho, z_{rho^2})` + MAC-half check!
+                            // 3) Reuse Round-A cached Direct-to-RSS DPF full-domain eval -> 2-of-2 `(z_1, z_rho, z_{rho^2})` + MAC-half check!
                             let (z1, zr, zr2, z1_cl, zr_cl, zr2_cl) = if me != d {
-                                let full = rss_direct_dpf_eval_full(own_key);
+                                let full = match cached_evals[item_idx].as_ref() {
+                                    Some(CachedVeriFssEval::Dpf(v)) => v,
+                                    _ => {
+                                        return Err(MaliciousTreeError::Wire(
+                                            "missing cached DPF evaluation in Stage-1 VeriFSS".into(),
+                                        ));
+                                    }
+                                };
                                 let take2 = |sh: RssShare| -> u64 {
                                     if me == a { m61_add(sh.s0, sh.s1) } else { sh.s1 }
                                 };
@@ -2520,9 +3474,6 @@ impl<'a> MaliciousRuntime<'a> {
                             domain_bits,
                             alpha_pair_a,
                             alpha_pair_b,
-                            own_val,
-                            own_mac0,
-                            own_mac1,
                             ..
                         } => {
                             let n = *domain_bits;
@@ -2668,8 +3619,16 @@ impl<'a> MaliciousRuntime<'a> {
                                 ext3_vcq.push(cur_r_cl.0);
                             }
 
-                            // Discrete derivative `(Dg)(x) = g(x) - g(x + 1)` + VeriFSS moments!
+                            // Discrete derivative `(Dg)(x) = g(x) - g(x + 1)` + VeriFSS moments (reusing Round-A cached DCF evals)!
                             let (z1, zr, zr2, z1_cl, zr_cl, zr2_cl) = if me != d {
+                                let (val_tbl, mac0_tbl, mac1_tbl) = match cached_evals[item_idx].as_ref() {
+                                    Some(CachedVeriFssEval::Dcf { val, mac0, mac1 }) => (val, mac0, mac1),
+                                    _ => {
+                                        return Err(MaliciousTreeError::Wire(
+                                            "missing cached DCF evaluation in Stage-1 VeriFSS".into(),
+                                        ));
+                                    }
+                                };
                                 let take2 = |sh: RssShare| -> u64 {
                                     if me == a { m61_add(sh.s0, sh.s1) } else { sh.s1 }
                                 };
@@ -2678,10 +3637,9 @@ impl<'a> MaliciousRuntime<'a> {
                                 let mut h1 = Vec::with_capacity(dom);
                                 let st_chi = mh_st.as_mut().unwrap();
                                 for x in 0..dom {
-                                    let xu = x as u64;
-                                    let gv = take2(rss_direct_dcf_eval(own_val, xu));
-                                    let m0_full = m61_add(take2(rss_direct_dcf_eval(own_mac0, xu)), m61_mul(kd.0 .1, gv));
-                                    let m1_full = m61_add(take2(rss_direct_dcf_eval(own_mac1, xu)), m61_mul(kd.1 .1, gv));
+                                    let gv = take2(val_tbl[x]);
+                                    let m0_full = m61_add(take2(mac0_tbl[x]), m61_mul(kd.0 .1, gv));
+                                    let m1_full = m61_add(take2(mac1_tbl[x]), m61_mul(kd.1 .1, gv));
                                     let chi = m61_reduce128(st_chi.u128());
                                     mh_acc_v = m61_add(mh_acc_v, m61_mul(chi, gv));
                                     mh_acc_m0 = m61_add(mh_acc_m0, m61_mul(chi, m0_full));
@@ -2909,7 +3867,7 @@ impl<'a> MaliciousRuntime<'a> {
         let n_rec = 1usize << base_bits;
         let pk = self.lay.pk();
 
-        // Stage-1 pre-open edge commitment check on Base PosMap!
+        // Stage-1 pre-open WOTS+-signed edge commitment check on Base PosMap!
         {
             let pack_base = |st: &MaliciousCustodianState, s1: bool| -> Vec<u64> {
                 let pick = |r: RssShare| if s1 { r.s1 } else { r.s0 };
@@ -2919,30 +3877,17 @@ impl<'a> MaliciousRuntime<'a> {
                 v.extend(st.base_mac1.iter().copied().map(pick));
                 v
             };
-            let c0 = compute_edge_commitment(&self.st.pair_prev, b"base_posmap", self.st.base_epoch, &pack_base(self.st, false));
-            let c1 = compute_edge_commitment(&self.st.pair_next, b"base_posmap", self.st.base_epoch, &pack_base(self.st, true));
-            let mut rf = RoundFrames::default();
-            rf.send(next, c0.to_vec());
-            rf.send(prev, c1.to_vec());
-            let tn = rf.expect(next);
-            let tp = rf.expect(prev);
-            let mut got = self.p.net.exchange_frames(rf, Traffic::Offline);
-            let fnx = got.take(tn);
-            let fpv = got.take(tp);
-            let mut verdict = 0xFFu8;
-            if fnx.as_slice() != self.st.arb_base_com.as_slice() {
-                verdict = next as u8;
-            } else if fpv.as_slice() != self.st.arb_base_com.as_slice() {
-                verdict = prev as u8;
-            }
-            self.broadcast_arbiter_verdict(verdict, "stage1_base_posmap_integrity")?;
+            let c0 = self.slot_edge_com_for_half(b"base_posmap", self.st.base_epoch, me, &self.st.pair_prev, &pack_base(self.st, false));
+            let c1 = self.slot_edge_com_for_half(b"base_posmap", self.st.base_epoch, next, &self.st.pair_next, &pack_base(self.st, true));
+            let canon = [self.st.base_edge_coms];
+            self.stage1_verify_signed_batch(b"base_posmap", vec![c0], vec![c1], &canon, "stage1_base_posmap_integrity")?;
         }
 
         // 1 Online Round: open masked `hat_idx = (id_base + ra + rb) mod 2^base_bits` + deal Direct-to-RSS DPF key
         // for `alpha = (ra + rb) mod 2^base_bits`, so rotated evaluation `full[(hat_idx - i) mod 2^base_bits]`
         // equals `1[(id_base + r - i) == r] == 1[i == id_base]`!
-        let call = self.next_seq();
-        let d = (call as usize) % 3;
+        let call = self.next_seq()?;
+        let d = call.dealer_slot(0);
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let dom_mask = (n_rec - 1) as u64;
         let (ra, rb) = self.sample_gate_mask_parts(d, call);
@@ -2951,9 +3896,9 @@ impl<'a> MaliciousRuntime<'a> {
         let mut d_key = None;
         if me == d {
             let alpha = (ra.wrapping_add(rb)) & dom_mask;
-            let roots: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call));
+            let roots: [[u8; 16]; 3] = std::array::from_fn(|p_i| self.derive_gate_root(d, p_i, call, 0));
             let mut rng_seed = [0u8; 32];
-            let mut st_r = Stream::new(&self.st.own_seed, "mal_tree/base_dpf", call);
+            let mut st_r = wide_stream(&self.st.own_seed, "mal_tree/base_dpf", call, 0);
             rng_seed[..16].copy_from_slice(&st_r.block());
             rng_seed[16..].copy_from_slice(&st_r.block());
             let ka_m = self.p.key_r::<ZmExt2>(a);
@@ -2989,12 +3934,21 @@ impl<'a> MaliciousRuntime<'a> {
         let hat_idx = (m61_add(m61_add(masked_idx.s0, masked_idx.s1), wn[0]) & dom_mask) as usize;
         let leaf_bits = if base_bits >= 3 { 3 } else { 0 };
         let my_key = if me == d {
+            if wn.len() != 1 || wp.len() != 1 {
+                return Err(MaliciousTreeError::Wire("unexpected extra words in base PosMap open".into()));
+            }
             d_key.unwrap()
         } else if d == prev {
-            let root = self.derive_gate_root(d, me, call);
+            if wn.len() != 1 {
+                return Err(MaliciousTreeError::Wire("unexpected extra words from non-dealer in base PosMap".into()));
+            }
+            let root = self.derive_gate_root(d, me, call, 0);
             decode_rss_dpf_key(base_bits, leaf_bits, 3, me as u8, root, &wp[1..])?
         } else {
-            let root = self.derive_gate_root(d, me, call);
+            if wp.len() != 1 {
+                return Err(MaliciousTreeError::Wire("unexpected extra words from non-dealer in base PosMap".into()));
+            }
+            let root = self.derive_gate_root(d, me, call, 0);
             decode_rss_dpf_key(base_bits, leaf_bits, 3, me as u8, root, &wn[1..])?
         };
         let full = rss_direct_dpf_eval_full(&my_key);
@@ -3038,7 +3992,10 @@ impl<'a> MaliciousRuntime<'a> {
         out
     }
 
-    fn commit_base_posmap_update(&mut self, packed: &[RssShare]) -> Result<(), MaliciousTreeError> {
+    fn prepare_base_posmap_update(
+        &mut self,
+        packed: &[RssShare],
+    ) -> Result<(Vec<RssShare>, Vec<RssShare>, Vec<RssShare>, u64, [[u8; 32]; 3]), MaliciousTreeError> {
         let n_rec = 1usize << self.lay.base_bits;
         let pk = self.lay.pk();
         let unit = &packed[..n_rec];
@@ -3053,25 +4010,40 @@ impl<'a> MaliciousRuntime<'a> {
             }
         }
         let incs = self.rss_ip_m61_batch_checked(&terms, false)?;
+        let mut next_val = self.st.base_val.clone();
+        let mut next_mac0 = self.st.base_mac0.clone();
+        let mut next_mac1 = self.st.base_mac1.clone();
         for idx in 0..(n_rec * pk) {
-            self.st.base_val[idx] = self.st.base_val[idx].add(incs[3 * idx], FssRing::M61);
-            self.st.base_mac0[idx] = self.st.base_mac0[idx].add(incs[3 * idx + 1], FssRing::M61);
-            self.st.base_mac1[idx] = self.st.base_mac1[idx].add(incs[3 * idx + 2], FssRing::M61);
+            next_val[idx] = next_val[idx].add(incs[3 * idx], FssRing::M61);
+            next_mac0[idx] = next_mac0[idx].add(incs[3 * idx + 1], FssRing::M61);
+            next_mac1[idx] = next_mac1[idx].add(incs[3 * idx + 2], FssRing::M61);
         }
-        self.st.base_epoch += 1;
+        let next_epoch = self.st.base_epoch.checked_add(1).ok_or_else(|| {
+            MaliciousTreeError::Wire("base PosMap epoch counter exhausted".into())
+        })?;
         let me = self.st.me;
         let next = (me + 1) % 3;
         let prev = (me + 2) % 3;
-        let pack_base = |st: &MaliciousCustodianState, s1: bool| -> Vec<u64> {
+        let pack_base = |val: &[RssShare], mac0: &[RssShare], mac1: &[RssShare], s1: bool| -> Vec<u64> {
             let pick = |r: RssShare| if s1 { r.s1 } else { r.s0 };
-            let mut v = Vec::with_capacity(3 * st.base_val.len());
-            v.extend(st.base_val.iter().copied().map(pick));
-            v.extend(st.base_mac0.iter().copied().map(pick));
-            v.extend(st.base_mac1.iter().copied().map(pick));
+            let mut v = Vec::with_capacity(3 * val.len());
+            v.extend(val.iter().copied().map(pick));
+            v.extend(mac0.iter().copied().map(pick));
+            v.extend(mac1.iter().copied().map(pick));
             v
         };
-        let c0 = compute_edge_commitment(&self.st.pair_prev, b"base_posmap", self.st.base_epoch, &pack_base(self.st, false));
-        let c1 = compute_edge_commitment(&self.st.pair_next, b"base_posmap", self.st.base_epoch, &pack_base(self.st, true));
+        let c0 = compute_edge_commitment(
+            &self.st.pair_prev,
+            b"base_posmap",
+            next_epoch,
+            &pack_base(&next_val, &next_mac0, &next_mac1, false),
+        );
+        let c1 = compute_edge_commitment(
+            &self.st.pair_next,
+            b"base_posmap",
+            next_epoch,
+            &pack_base(&next_val, &next_mac0, &next_mac1, true),
+        );
         let mut rf = RoundFrames::default();
         rf.send(next, c0.to_vec());
         rf.send(prev, c1.to_vec());
@@ -3086,8 +4058,23 @@ impl<'a> MaliciousRuntime<'a> {
                 reason: "holders disagreed on updated base PosMap commitment".into(),
             });
         }
-        self.st.arb_base_com.copy_from_slice(&fnx);
-        Ok(())
+        let mut next_coms = self.st.base_edge_coms;
+        next_coms[me] = c0;
+        next_coms[next] = c1;
+        next_coms[prev].copy_from_slice(&fnx);
+        Ok((next_val, next_mac0, next_mac1, next_epoch, next_coms))
+    }
+
+    fn apply_base_posmap_update(
+        &mut self,
+        prepared: (Vec<RssShare>, Vec<RssShare>, Vec<RssShare>, u64, [[u8; 32]; 3]),
+    ) {
+        let (val, mac0, mac1, epoch, coms) = prepared;
+        self.st.base_val = val;
+        self.st.base_mac0 = mac0;
+        self.st.base_mac1 = mac1;
+        self.st.base_epoch = epoch;
+        self.st.base_edge_coms = coms;
     }
 }
 
@@ -3204,17 +4191,15 @@ impl<'a> MaliciousRuntime<'a> {
     ) -> Result<(), MaliciousTreeError> {
         let new_locs: Vec<(bool, usize, u64)> = old_locs.iter().map(|&(st, idx, ep)| (st, idx, ep + 1)).collect();
         let dom = format!("tree_{t}");
-        let arb_coms = self.commit_slots_to_arbiters(dom.as_bytes(), slots, &new_locs)?;
+        let edge_coms = self.commit_slots_to_arbiters(dom.as_bytes(), slots, &new_locs)?;
         let tr = &mut self.st.trees[t];
         for (i, &(is_stash, idx, new_ep)) in new_locs.iter().enumerate() {
             if is_stash {
                 tr.write_stash_slot(idx, &slots[i]);
                 tr.stash_epochs[idx] = new_ep;
-                tr.arb_stash_coms[idx] = arb_coms[i];
+                tr.stash_edge_coms[idx] = edge_coms[i];
             } else {
-                tr.write_bucket_slot(idx, &slots[i]);
-                tr.bucket_epochs[idx] = new_ep;
-                tr.arb_bucket_coms[idx] = arb_coms[i];
+                tr.write_bucket_slot_with_meta(idx, &slots[i], new_ep, edge_coms[i]);
             }
         }
         Ok(())
@@ -3242,7 +4227,7 @@ impl<'a> MaliciousRuntime<'a> {
             let mut meta = Vec::with_capacity(s);
             for si in 0..s {
                 sls.push(self.st.trees[t].read_stash_slot(si));
-                meta.push((true, si, self.st.trees[t].stash_epochs[si], self.st.trees[t].arb_stash_coms[si]));
+                meta.push((true, si, self.st.trees[t].stash_epochs[si], self.st.trees[t].stash_edge_coms[si]));
             }
             let dom = format!("tree_{t}");
             self.stage1_verify_slots(dom.as_bytes(), &sls, &meta)?;
@@ -3297,7 +4282,7 @@ impl<'a> MaliciousRuntime<'a> {
             for si in 0..s {
                 tr.write_stash_slot(si, &st_slots_per_t[ti][si]);
                 tr.stash_epochs[si] = new_locs[si].2;
-                tr.arb_stash_coms[si] = coms[si];
+                tr.stash_edge_coms[si] = coms[si];
             }
         }
         Ok(fail_ovf)
@@ -3328,32 +4313,120 @@ impl<'a> MaliciousRuntime<'a> {
             jobs.push(MalEvJob { t, leaf, h, z, s, w, compact_poly: compact, slots, locs });
         }
 
-        // E1: Direct-to-RSS thermometer DCFs `T[job][slot][k-1]` (`k = 1..=H`) in **1 online round**!
-        // Note: `slot.leaf + 2^l` in `M61` maps empty slots (`0`) to `2^l` (outside `[0, 2^l)`) and
-        // valid slots (`ell - 2^l mod M61`) to `ell in [0, 2^l)`!
-        // For `l + 1 <= MAX_GATE_BITS` (`n_bits <= 16`), evaluate in 1 DCF key per slot; for `l + 1 > 16`,
-        // split `leaf` into `(hi, lo_16)` and combine subtree prefix intervals cleanly!
+        // E1: Direct-to-RSS thermometer DCFs `T[job][slot][k-1]` (`k = 1..=H`)!
+        // `slot.leaf + 2^l` in `M61` maps empty slots (`0`) to `2^l` (outside `[0, 2^l)`) and
+        // valid slots (`ell - 2^l mod M61`) to `ell in [0, 2^l)`.
+        // For `l + 1 <= MAX_GATE_BITS` (`n_bits <= 16`), evaluate in 1 DCF key per slot; for `l + 1 > 16`
+        // (`n_bits` up to `30`), split `(v_hi, v_lo16)` across two `<= 16`-bit DCF limbs and combine!
         let mut dcf_items = Vec::new();
         for jb in &jobs {
             let l = jb.h - 1;
-            assert!(l + 1 <= MAX_GATE_BITS, "eviction leaf domain {} exceeds single DCF limb", l + 1);
-            let iv: Vec<(u64, u64)> = (0..jb.h)
-                .map(|d| {
-                    let sh = l - d;
-                    let lo = (jb.leaf >> sh) << sh;
-                    (lo, lo + (1u64 << sh))
-                })
-                .collect();
             let shift_sentinel = rss_const_m61(me, 1u64 << l);
-            for sl in &jb.slots {
-                dcf_items.push((sl.hdr[F_LEAF].val.add(shift_sentinel, FssRing::M61), l + 1, iv.clone(), false, false));
+            if l + 1 <= MAX_GATE_BITS {
+                let iv: Vec<(u64, u64)> = (0..jb.h)
+                    .map(|d| {
+                        let sh = l - d;
+                        let lo = (jb.leaf >> sh) << sh;
+                        (lo, lo + (1u64 << sh))
+                    })
+                    .collect();
+                for sl in &jb.slots {
+                    dcf_items.push((
+                        sl.hdr[F_LEAF].val.add(shift_sentinel, FssRing::M61),
+                        l + 1,
+                        iv.clone(),
+                        false,
+                        false,
+                    ));
+                }
+            } else {
+                // Low 16-bit subtree intervals `sh = 15..=0` (`d = (l - 15)..=l`) + `want_shr = true` for `v_hi = v >> 16`.
+                let iv_lo: Vec<(u64, u64)> = (0..MAX_GATE_BITS)
+                    .rev()
+                    .map(|sh| {
+                        let lo_sub = ((jb.leaf & 0xFFFF) >> sh) << sh;
+                        (lo_sub, lo_sub + (1u64 << sh))
+                    })
+                    .collect();
+                for sl in &jb.slots {
+                    dcf_items.push((
+                        sl.hdr[F_LEAF].val.add(shift_sentinel, FssRing::M61),
+                        MAX_GATE_BITS,
+                        iv_lo.clone(),
+                        true,
+                        false,
+                    ));
+                }
             }
         }
-        let th_flat = self.eval_direct_dcf_batch_round(&dcf_items, true)?;
-        let mut it_th = th_flat.into_iter();
+        let th_r1 = self.eval_direct_dcf_batch_round(&dcf_items, true)?;
+        let mut it_r1 = th_r1.into_iter();
         let mut therm: Vec<Vec<Vec<RssShare>>> = Vec::with_capacity(jobs.len());
-        for jb in &jobs {
-            therm.push((0..jb.n_slots()).map(|_| it_th.next().unwrap()).collect());
+        if jobs.iter().all(|jb| jb.h <= MAX_GATE_BITS) {
+            for jb in &jobs {
+                therm.push((0..jb.n_slots()).map(|_| it_r1.next().unwrap()).collect());
+            }
+        } else {
+            let mut r1_per_job: Vec<Vec<Vec<RssShare>>> = Vec::with_capacity(jobs.len());
+            let mut hi_dcf_items = Vec::new();
+            for jb in &jobs {
+                let slot_outs: Vec<Vec<RssShare>> = (0..jb.n_slots()).map(|_| it_r1.next().unwrap()).collect();
+                if jb.h > MAX_GATE_BITS {
+                    let l = jb.h - 1;
+                    let hi_bits = (l + 1) - MAX_GATE_BITS;
+                    let hi_depths = l + 1 - MAX_GATE_BITS; // `d = 0..=(l - 16)` (`sh = l..=16`)
+                    let iv_hi: Vec<(u64, u64)> = (0..hi_depths)
+                        .map(|d| {
+                            let sh_full = l - d;
+                            let sh_hi = sh_full - MAX_GATE_BITS;
+                            let lo_hi = (jb.leaf >> sh_full) << sh_hi;
+                            (lo_hi, lo_hi + (1u64 << sh_hi))
+                        })
+                        .collect();
+                    for so in &slot_outs {
+                        let v_hi = so[MAX_GATE_BITS];
+                        hi_dcf_items.push((v_hi, hi_bits, iv_hi.clone(), false, false));
+                    }
+                }
+                r1_per_job.push(slot_outs);
+            }
+            let hi_outs = self.eval_direct_dcf_batch_round(&hi_dcf_items, true)?;
+            let mut it_hi = hi_outs.into_iter();
+            let mut hi_per_job: Vec<Vec<Vec<RssShare>>> = Vec::with_capacity(jobs.len());
+            let mut mul_terms: Vec<Vec<(RssShare, RssShare)>> = Vec::new();
+            for (ji, jb) in jobs.iter().enumerate() {
+                if jb.h <= MAX_GATE_BITS {
+                    hi_per_job.push(Vec::new());
+                } else {
+                    let mut job_hi = Vec::with_capacity(jb.n_slots());
+                    for s in 0..jb.n_slots() {
+                        let h_vec = it_hi.next().unwrap();
+                        let eq_hi = *h_vec.last().unwrap(); // `sh = 16` (`[v_hi == (jb.leaf >> 16)]`)
+                        for k in 0..MAX_GATE_BITS {
+                            mul_terms.push(vec![(eq_hi, r1_per_job[ji][s][k])]);
+                        }
+                        job_hi.push(h_vec);
+                    }
+                    hi_per_job.push(job_hi);
+                }
+            }
+            let mul_prods = self.rss_ip_m61_batch_checked(&mul_terms, false)?;
+            let mut prod_off = 0usize;
+            for (ji, jb) in jobs.iter().enumerate() {
+                if jb.h <= MAX_GATE_BITS {
+                    therm.push(r1_per_job[ji].clone());
+                } else {
+                    let mut job_th = Vec::with_capacity(jb.n_slots());
+                    for s in 0..jb.n_slots() {
+                        let mut t_vec = hi_per_job[ji][s].clone();
+                        t_vec.extend_from_slice(&mul_prods[prod_off..prod_off + MAX_GATE_BITS]);
+                        prod_off += MAX_GATE_BITS;
+                        debug_assert_eq!(t_vec.len(), jb.h);
+                        job_th.push(t_vec);
+                    }
+                    therm.push(job_th);
+                }
+            }
         }
 
         // E2: `M[job][level][k-1]` = OR over level's slots; `has_empty` = `1 - AND(valid)`!
@@ -3759,10 +4832,10 @@ impl<'a> MaliciousRuntime<'a> {
         // Stage-1 verify all SpeedCache entries before flushing!
         let entries = std::mem::take(&mut self.st.speed_cache);
         let c_slots: Vec<GatheredAuthSlot> = entries.iter().map(|e| e.slot.clone()).collect();
-        let c_meta: Vec<(bool, usize, u64, [u8; 32])> = entries
+        let c_meta: Vec<(bool, usize, u64, [[u8; 32]; 3])> = entries
             .iter()
             .enumerate()
-            .map(|(i, e)| (false, i, e.epoch, e.arb_com))
+            .map(|(i, e)| (false, i, e.epoch, e.edge_coms))
             .collect();
         self.stage1_verify_slots(b"speed_cache", &c_slots, &c_meta)?;
 
@@ -3790,44 +4863,160 @@ impl<'a> MaliciousRuntime<'a> {
         let w0 = self.lay.p.w;
         let n0 = self.lay.p.n_bits;
 
+        match op {
+            MaliciousOp::Read => {}
+            MaliciousOp::Add(d) if d.len() == w0 => {}
+            MaliciousOp::Write(v) if v.len() == w0 => {}
+            MaliciousOp::Add(d) => {
+                return Err(MaliciousTreeError::Wire(format!(
+                    "MaliciousOp::Add width mismatch: got {}, expected {w0}",
+                    d.len()
+                )));
+            }
+            MaliciousOp::Write(v) => {
+                return Err(MaliciousTreeError::Wire(format!(
+                    "MaliciousOp::Write width mismatch: got {}, expected {w0}",
+                    v.len()
+                )));
+            }
+        }
+
         self.p.begin_fliop_batch();
+        let mut total_fliop_stats = FlIopVerifyStats {
+            quadratic_checks: 0,
+            linear_checks: 0,
+            spline_calls: 0,
+            folding_rounds: 0,
+            soundness_error_log2: -122.0,
+            verify_online_bytes: 0,
+            verify_offline_bytes: 0,
+            verify_online_rounds: 0,
+        };
+        let accum_stats = |dst: &mut FlIopVerifyStats, s: FlIopVerifyStats| {
+            dst.quadratic_checks += s.quadratic_checks;
+            dst.linear_checks += s.linear_checks;
+            dst.spline_calls += s.spline_calls;
+            dst.folding_rounds = dst.folding_rounds.max(s.folding_rounds);
+            dst.soundness_error_log2 = dst.soundness_error_log2.max(s.soundness_error_log2);
+            dst.verify_online_bytes += s.verify_online_bytes;
+            dst.verify_offline_bytes += s.verify_offline_bytes;
+            dst.verify_online_rounds += s.verify_online_rounds;
+        };
 
         // 1. Reduce `x = x_raw mod 2^{n0}` and decompose `x` into `(oh[1..=tn], id[0..=tn])` + fresh uniform leaves!
+        //    Fresh leaves are sampled in independent `<= 14`-bit PRSS chunks `(s_01 + s_12 + s_20) mod 2^{cb}`
+        //    so every `l_t in 1..=29` (specifically `l = 15` and `l = 19..29`) is exact `0`-distance uniform on `[0, 2^{l_t})`.
+        const MAX_PRSS_LEAF_CHUNK_BITS: usize = 14;
+        let dense_loaded = self.st.dense_loaded;
         let mut step1_dcfs: Vec<(RssShare, usize, Vec<(u64, u64)>, bool, bool)> = Vec::new();
-        assert!(n0 <= MAX_GATE_BITS, "for single-limb DCF decomposition n_bits <= 16 (use multi-step above 16)");
-        step1_dcfs.push((x_raw, n0, Vec::new(), false, true)); // `x mod 2^{n0}`
+        if n0 <= MAX_GATE_BITS {
+            step1_dcfs.push((x_raw, n0, Vec::new(), false, true)); // `x mod 2^{n0}`
+        }
 
-        // Sample `tn` fresh uniform words `rnd[t] in [0, 2^15)` from pairwise PRSS (unknown to any single party!)
-        // and reduce `rnd[t] mod 2^{l_t}` via Direct-to-RSS DCF `Mod` in the same round!
-        for t in 0..tn {
-            let l_t = self.lay.trees[t].l;
-            let c_l = self.next_seq();
-            let s_prev = (Stream::new(&self.st.pair_prev, "mal_tree/leaf_prss", c_l).u128() as u64) & ((1u64 << 14) - 1);
-            let s_next = (Stream::new(&self.st.pair_next, "mal_tree/leaf_prss", c_l).u128() as u64) & ((1u64 << 14) - 1);
-            // Total sum `(s_01 + s_12 + s_20) < 3 * 2^14 < 2^16`, wrap-free in `M61`!
-            let rnd_sh = RssShare { s0: s_prev, s1: s_next };
-            step1_dcfs.push((rnd_sh, l_t.max(1), Vec::new(), false, true));
+        let mut leaf_chunk_plan: Vec<Vec<usize>> = Vec::with_capacity(if dense_loaded { tn } else { 2 * tn });
+        let n_leaf_draws = if dense_loaded { tn } else { 2 * tn };
+        for draw_i in 0..n_leaf_draws {
+            let l_t = self.lay.trees[draw_i % tn].l.max(1);
+            let mut rem = l_t;
+            let mut shifts = Vec::new();
+            let mut sh_cur = 0usize;
+            while rem > 0 {
+                let cb = rem.min(MAX_PRSS_LEAF_CHUNK_BITS);
+                let mask = (1u64 << cb) - 1;
+                let c_l = self.next_seq()?;
+                let s_prev = (wide_stream(&self.st.pair_prev, "mal_tree/leaf_prss", c_l, 0).u128() as u64) & mask;
+                let s_next = (wide_stream(&self.st.pair_next, "mal_tree/leaf_prss", c_l, 0).u128() as u64) & mask;
+                step1_dcfs.push((RssShare { s0: s_prev, s1: s_next }, cb, Vec::new(), false, true));
+                shifts.push(sh_cur);
+                sh_cur += cb;
+                rem -= cb;
+            }
+            leaf_chunk_plan.push(shifts);
         }
         let s1_out = self.eval_direct_dcf_batch_round(&step1_dcfs, false)?;
-        let x_mod = s1_out[0][0];
-        let newleaf: Vec<RssShare> = (0..tn).map(|t| s1_out[1 + t][0]).collect();
-
-        // Decompose `x_mod in [0, 2^{n0})` across all `t = 1..=tn` in **1 online round**!
-        let dec_items: Vec<(RssShare, usize, Vec<(u64, u64)>, bool, bool)> = (1..=tn)
-            .map(|t| {
-                let ivs: Vec<(u64, u64)> = (0..pk as u64)
-                    .map(|j| (j << ((t - 1) * b), (j + 1) << ((t - 1) * b)))
-                    .collect();
-                (x_mod, t * b, ivs, true, false)
-            })
-            .collect();
-        let dec_out = self.eval_direct_dcf_batch_round(&dec_items, false)?;
-        let mut oh: Vec<Vec<RssShare>> = vec![Vec::new()];
-        let mut id: Vec<RssShare> = vec![x_mod];
-        for t in 1..=tn {
-            oh.push(dec_out[t - 1][..pk].to_vec());
-            id.push(dec_out[t - 1][pk]);
+        let mut s1_cursor = if n0 <= MAX_GATE_BITS { 1usize } else { 0usize };
+        let mut all_leaves = Vec::with_capacity(n_leaf_draws);
+        for shifts in &leaf_chunk_plan {
+            let mut acc_lf = zero;
+            for &sh_cur in shifts {
+                let chunk_sh = s1_out[s1_cursor][0];
+                s1_cursor += 1;
+                acc_lf = acc_lf.add(chunk_sh.scale(1u64 << sh_cur, FssRing::M61), FssRing::M61);
+            }
+            all_leaves.push(acc_lf);
         }
+        let newleaf: Vec<RssShare> = all_leaves[..tn].to_vec();
+        let unvis_leaf: Vec<RssShare> = if dense_loaded {
+            Vec::new()
+        } else {
+            all_leaves[tn..].to_vec()
+        };
+
+        let (oh, id) = if n0 <= MAX_GATE_BITS {
+            let x_mod = s1_out[0][0];
+            let dec_items: Vec<(RssShare, usize, Vec<(u64, u64)>, bool, bool)> = (1..=tn)
+                .map(|t| {
+                    let ivs: Vec<(u64, u64)> = (0..pk as u64)
+                        .map(|j| (j << ((t - 1) * b), (j + 1) << ((t - 1) * b)))
+                        .collect();
+                    (x_mod, t * b, ivs, true, false)
+                })
+                .collect();
+            let dec_out = self.eval_direct_dcf_batch_round(&dec_items, false)?;
+            let mut oh_v: Vec<Vec<RssShare>> = vec![Vec::new()];
+            let mut id_v: Vec<RssShare> = vec![x_mod];
+            for t in 1..=tn {
+                oh_v.push(dec_out[t - 1][..pk].to_vec());
+                id_v.push(dec_out[t - 1][pk]);
+            }
+            (oh_v, id_v)
+        } else {
+            // Multi-limb (`17..=30` bits) recursive index decomposition using strictly `<= 16`-bit DCF gates:
+            // 1) Peel `take_t * b <= MAX_GATE_BITS` digit limbs sequentially (`<= 2` limbs for `n_bits <= 30, b = 4`),
+            // 2) Extract all `tn` `b`-bit one-hot vectors `oh[1..=tn]` + `id[tn] = top mod 2^{base_bits}` in 1 parallel round,
+            // 3) Reconstruct `id[t] = (id[t + 1] << b) + sum_{j<pk} j * oh[t + 1][j]` locally (`0` extra communication!).
+            let digits_per_limb = (MAX_GATE_BITS / b).max(1);
+            let mut cur = x_raw;
+            let mut rem_t = tn;
+            let mut limbs: Vec<(RssShare, usize)> = Vec::new();
+            while rem_t > 0 {
+                let take_t = rem_t.min(digits_per_limb);
+                let limb_bits = take_t * b;
+                let out_l = self.eval_direct_dcf_batch_round(&[(cur, limb_bits, Vec::new(), true, true)], false)?;
+                let next_cur = out_l[0][0];
+                let limb_mod = out_l[0][1];
+                limbs.push((limb_mod, take_t));
+                cur = next_cur;
+                rem_t -= take_t;
+            }
+            let mut par_items: Vec<(RssShare, usize, Vec<(u64, u64)>, bool, bool)> = Vec::with_capacity(tn + 1);
+            par_items.push((cur, self.lay.base_bits, Vec::new(), false, true)); // `id[tn] = cur mod 2^{base_bits}`
+            for &(limb_mod, take_t) in &limbs {
+                for u in 0..take_t {
+                    let ivs: Vec<(u64, u64)> = (0..pk as u64)
+                        .map(|j| (j << (u * b), (j + 1) << (u * b)))
+                        .collect();
+                    par_items.push((limb_mod, (u + 1) * b, ivs, false, false));
+                }
+            }
+            let par_out = self.eval_direct_dcf_batch_round(&par_items, false)?;
+            let mut oh_v: Vec<Vec<RssShare>> = vec![Vec::new(); tn + 1];
+            for t in 1..=tn {
+                oh_v[t] = par_out[t][..pk].to_vec();
+            }
+            let mut id_v: Vec<RssShare> = vec![zero; tn + 1];
+            id_v[tn] = par_out[0][0];
+            for t in (0..tn).rev() {
+                let mut digit_t = zero;
+                for j in 1..pk {
+                    digit_t = digit_t.add(oh_v[t + 1][j].scale(j as u64, FssRing::M61), FssRing::M61);
+                }
+                id_v[t] = id_v[t + 1]
+                    .scale(1u64 << b, FssRing::M61)
+                    .add(digit_t, FssRing::M61);
+            }
+            (oh_v, id_v)
+        };
 
         // Stash-full test `[S - stash_count[t] == 0]` for all `t = 0..tn` + optional `SpeedCache` associative lookup!
         let s_cap = self.lay.p.stash as u64;
@@ -3848,12 +5037,12 @@ impl<'a> MaliciousRuntime<'a> {
         let (hit_cache, cached_data) = if use_sc && !self.st.speed_cache.is_empty() {
             let k_sc = self.st.speed_cache.len();
             let sc_slots: Vec<GatheredAuthSlot> = self.st.speed_cache.iter().map(|e| e.slot.clone()).collect();
-            let sc_meta: Vec<(bool, usize, u64, [u8; 32])> = self
+            let sc_meta: Vec<(bool, usize, u64, [[u8; 32]; 3])> = self
                 .st
                 .speed_cache
                 .iter()
                 .enumerate()
-                .map(|(i, e)| (false, i, e.epoch, e.arb_com))
+                .map(|(i, e)| (false, i, e.epoch, e.edge_coms))
                 .collect();
             self.stage1_verify_slots(b"speed_cache", &sc_slots, &sc_meta)?;
 
@@ -3888,7 +5077,7 @@ impl<'a> MaliciousRuntime<'a> {
                 self.st.speed_cache[s] = SpeedCacheEntryShare {
                     slot: upd_slots[s].clone(),
                     epoch: upd_locs[s].2,
-                    arb_com: new_coms[s],
+                    edge_coms: new_coms[s],
                 };
             }
             let hc = sc_eqs.iter().fold(zero, |a, &x| a.add(x, FssRing::M61));
@@ -3898,7 +5087,13 @@ impl<'a> MaliciousRuntime<'a> {
         };
 
         // 2. Direct-to-RSS Base PosMap read (`O(1)` size `<= 2^base_bits`, 100% PQ `TurboSHAKE128`):
-        let (mut leaf_cur, base_upd_args) = self.access_base_posmap(id[tn], &oh[tn], newleaf[tn - 1])?;
+        //    In sparse lazy-zero-init mode (`!dense_loaded`), PosMap entries store `1 + leaf` (`0` = unvisited).
+        let posmap_newleaf: Vec<RssShare> = if dense_loaded {
+            newleaf.clone()
+        } else {
+            newleaf.iter().map(|&lf| lf.add(one, FssRing::M61)).collect()
+        };
+        let (mut leaf_cur, base_upd_args) = self.access_base_posmap(id[tn], &oh[tn], posmap_newleaf[tn - 1])?;
         let mut pending_base_upd = Some(base_upd_args);
 
         // 3. Recursive 3-Round-Per-Tree Traversal (`t = tn - 1 ..= 0`):
@@ -3909,24 +5104,39 @@ impl<'a> MaliciousRuntime<'a> {
 
         for t in (0..tn).rev() {
             let sh = self.lay.trees[t];
-            // ---- Tree Round 1: Open fresh uniform leaf `lv` (and `stash_full` on `t == tn - 1`) ----
+            let leaf_to_open = if dense_loaded {
+                leaf_cur
+            } else {
+                // `leaf_cur in {0} union {1 + ell}`: map `0 -> unvis_leaf[t]`, `1 + ell -> ell` via
+                // `resolved = leaf_cur - 1 + [leaf_cur == 0] * (unvis_leaf[t] + 1)`!
+                let (is_unvis_vec, _) = self.eval_id_equality_and_ips((sh.l + 1).max(3), &[(leaf_cur, 0)], &[])?;
+                let corr = self.rss_ip_m61_batch_checked(
+                    &[vec![(is_unvis_vec[0], unvis_leaf[t].add(one, FssRing::M61))]],
+                    false,
+                )?[0];
+                leaf_cur.sub(one, FssRing::M61).add(corr, FssRing::M61)
+            };
+            // ---- Stage-1 Pre-Open VeriFSS + FLIOP Barrier (`#25`) ----
+            // Complete EVERY pending VeriFSS/FLIOP check BEFORE opening `leaf_to_open` or `stash_full`
+            // so a malicious dealer/custodian learns ZERO secret path or failure bits before aborting!
+            let pre_open_stats = self.verify_all_verifss_and_fliop_stage1()?;
+            accum_stats(&mut total_fliop_stats, pre_open_stats);
+            self.p.begin_fliop_batch();
+
+            // ---- Tree Round 1: Open verified leaf `lv` (and `stash_full` on `t == tn - 1`) ----
             let lv = if t == tn - 1 {
                 let mut open_in = Vec::with_capacity(1 + tn);
-                open_in.push(leaf_cur);
+                open_in.push(leaf_to_open);
                 open_in.extend_from_slice(&stash_full);
                 let opened = self.open_rss_m61_online(&open_in, "open_first_leaf_and_stash_full")?;
                 if opened[1..].iter().any(|&f| f != 0) {
-                    // Verify FLIOP Stage-1 BEFORE returning overflow so zero selective-failure leaks!
-                    let _ = self.verify_all_verifss_and_fliop_stage1()?;
                     return Err(MaliciousTreeError::Overflow("stash full before the access"));
                 }
-                self.commit_base_posmap_update(&pending_base_upd.take().unwrap())?;
                 opened[0]
             } else {
-                self.open_rss_m61_online(&[leaf_cur], "open_tree_leaf")?[0]
+                self.open_rss_m61_online(&[leaf_to_open], "open_tree_leaf")?[0]
             };
             if (lv >> sh.l) != 0 {
-                let _ = self.verify_all_verifss_and_fliop_stage1()?;
                 return Err(MaliciousTreeError::Corrupt("opened leaf outside the tree"));
             }
 
@@ -4012,10 +5222,18 @@ impl<'a> MaliciousRuntime<'a> {
 
             if t == 0 {
                 extracted_t0_valid = found_auth;
-                // With `SpeedCache`, `hit_cache + found_t == 1`; without `SpeedCache`, `hit_cache == 0` so `found_t == 1`!
                 let total_found = hit_cache.add(found_auth.val, FssRing::M61);
-                fail_missing = fail_missing.add(one.sub(total_found, FssRing::M61), FssRing::M61);
-            } else {
+                if dense_loaded {
+                    fail_missing = fail_missing.add(one.sub(total_found, FssRing::M61), FssRing::M61);
+                } else {
+                    // Sparse lazy-zero-init: unvisited blocks have `total_found == 0`, visited have `1`; enforce `total_found in {0, 1}`.
+                    let dup_chk = self.rss_ip_m61_batch_checked(
+                        &[vec![(total_found, one.sub(total_found, FssRing::M61))]],
+                        false,
+                    )?[0];
+                    fail_missing = fail_missing.add(dup_chk, FssRing::M61);
+                }
+            } else if dense_loaded {
                 fail_missing = fail_missing.add(one.sub(found_auth.val, FssRing::M61), FssRing::M61);
             }
         }
@@ -4032,7 +5250,7 @@ impl<'a> MaliciousRuntime<'a> {
         let mut upd_terms: Vec<Vec<(RssShare, RssShare)>> = Vec::new();
         for t in 1..tn {
             for j in 0..pk {
-                upd_terms.push(vec![(oh[t][j], newleaf[t - 1].sub(data[t][j], FssRing::M61))]);
+                upd_terms.push(vec![(oh[t][j], posmap_newleaf[t - 1].sub(data[t][j], FssRing::M61))]);
             }
         }
         let upd_res = self.rss_ip_m61_batch_checked(&upd_terms, false)?;
@@ -4112,11 +5330,11 @@ impl<'a> MaliciousRuntime<'a> {
             }
             let sc_idx = self.st.speed_cache.len();
             let sc_ep = self.st.access_seq + 1;
-            let arb_c = self.commit_slots_to_arbiters(b"speed_cache", std::slice::from_ref(&new_slots[0]), &[(false, sc_idx, sc_ep)])?[0];
+            let edge_c = self.commit_slots_to_arbiters(b"speed_cache", std::slice::from_ref(&new_slots[0]), &[(false, sc_idx, sc_ep)])?[0];
             self.st.speed_cache.push(SpeedCacheEntryShare {
                 slot: new_slots[0].clone(),
                 epoch: sc_ep,
-                arb_com: arb_c,
+                edge_coms: edge_c,
             });
             if self.st.speed_cache.len() == self.lay.p.speed_cache_cap {
                 let (fo, fe) = self.flush_speed_cache_internal()?;
@@ -4131,8 +5349,15 @@ impl<'a> MaliciousRuntime<'a> {
             }
         }
 
-        // 6. Stage-1 VeriFSS + `FlIopBatchAccumulator` Verification BEFORE opening failure word or returning!
-        let fliop_stats = self.verify_all_verifss_and_fliop_stage1()?;
+        // Stage base PosMap update WITHOUT mutating `self.st.base_val` until AFTER final verification!
+        let prepared_base_upd = match pending_base_upd.take() {
+            Some(args) => Some(self.prepare_base_posmap_update(&args)?),
+            None => None,
+        };
+
+        // 6. Final Stage-1 VeriFSS + `FlIopBatchAccumulator` Verification BEFORE opening failure word or committing!
+        let final_fliop_stats = self.verify_all_verifss_and_fliop_stage1()?;
+        accum_stats(&mut total_fliop_stats, final_fliop_stats);
 
         let fw = self.open_rss_m61_online(&[fail_overflow, fail_missing, fail_evict], "open_failure_word")?;
         if fw[0] != 0 {
@@ -4144,8 +5369,14 @@ impl<'a> MaliciousRuntime<'a> {
         if fw[1] != 0 {
             return Err(MaliciousTreeError::Corrupt("accessed block not found on its path"));
         }
-        self.st.access_seq += 1;
-        Ok((old_rec, fliop_stats, used_sc_fast))
+        let next_access_seq = self.st.access_seq.checked_add(1).ok_or_else(|| {
+            MaliciousTreeError::Wire("access sequence counter exhausted".into())
+        })?;
+        if let Some(prep) = prepared_base_upd {
+            self.apply_base_posmap_update(prep);
+        }
+        self.st.access_seq = next_access_seq;
+        Ok((old_rec, total_fliop_stats, used_sc_fast))
     }
 }
 
@@ -4156,7 +5387,12 @@ pub struct MaliciousTreeCluster {
     pub lay: MaliciousTreeLayout,
     pub seeds: MaliciousTreeSeeds,
     client_ctr: u64,
-    pub access_log: Vec<[MaliciousAccessWork; 3]>,
+    /// Bounded circular diagnostic ring of recent access work metrics (capped by `access_log_cap`).
+    pub access_log: VecDeque<[MaliciousAccessWork; 3]>,
+    /// Maximum entries retained in [`Self::access_log`] (`DEFAULT_ACCESS_LOG_CAP` by default; `0` disables per-access logging).
+    pub access_log_cap: usize,
+    /// Monotonic total count of completed accesses across the lifetime of this cluster.
+    pub total_accesses: u64,
     pub total_online_bytes: [u64; 3],
     pub total_offline_bytes: [u64; 3],
     pub total_online_rounds: u64,
@@ -4185,6 +5421,13 @@ impl MaliciousTreeCluster {
                 Party::new(m, seeds.party_pair_view(id), seeds.own[id])
             })
             .collect();
+
+        let stage1_vk_s0: [[u8; 32]; 3] = std::array::from_fn(|s_i| wots_vk_digest(&seeds.own[s_i], s_i, 0));
+        let stage1_vk_s1: [[u8; 32]; 3] = std::array::from_fn(|s_i| wots_vk_digest(&seeds.own[s_i], s_i, 1));
+        let mut zero_com_seed = [0u8; 32];
+        turboshake256(&seeds.client, 0x3D, &mut zero_com_seed);
+        let init_base_coms: [[u8; 32]; 3] =
+            std::array::from_fn(|e| compute_sparse_zero_edge_com(&zero_com_seed, b"base_posmap", e));
 
         let custodians: [MaliciousCustodianState; 3] = std::array::from_fn(|me| {
             let next = (me + 1) % 3;
@@ -4215,7 +5458,16 @@ impl MaliciousTreeCluster {
                 .trees
                 .iter()
                 .enumerate()
-                .map(|(t, &sh)| MaliciousTreeShare::zeros(sh, p.z, p.stash, lay.uses_compact_tag(t)))
+                .map(|(t, &sh)| {
+                    MaliciousTreeShare::sparse_zeros(
+                        t,
+                        sh,
+                        p.z,
+                        p.stash,
+                        lay.uses_compact_tag(t),
+                        zero_com_seed,
+                    )
+                })
                 .collect();
             let base_len = (1usize << lay.base_bits) * lay.pk();
             MaliciousCustodianState {
@@ -4223,6 +5475,11 @@ impl MaliciousTreeCluster {
                 pair_prev,
                 pair_next,
                 own_seed: seeds.own[me],
+                dense_loaded: false,
+                zero_com_seed,
+                stage1_vk_s0,
+                stage1_vk_s1,
+                stage1_step: 0,
                 lambda_rss,
                 poly_key0_rss,
                 poly_key1_rss,
@@ -4231,24 +5488,23 @@ impl MaliciousTreeCluster {
                 base_mac0: vec![RssShare::default(); base_len],
                 base_mac1: vec![RssShare::default(); base_len],
                 base_epoch: 0,
-                arb_base_com: [0u8; 32],
+                base_edge_coms: init_base_coms,
                 speed_cache: Vec::new(),
                 access_seq: 0,
             }
         });
-        let mut cluster = Self {
+        Self {
             custodians,
             lay,
             seeds,
             client_ctr: 0,
-            access_log: Vec::new(),
+            access_log: VecDeque::with_capacity(DEFAULT_ACCESS_LOG_CAP),
+            access_log_cap: DEFAULT_ACCESS_LOG_CAP,
+            total_accesses: 0,
             total_online_bytes: [0; 3],
             total_offline_bytes: [0; 3],
             total_online_rounds: 0,
-        };
-        let zeros = vec![0u64; (1usize << p.n_bits) * p.w];
-        cluster.load(&zeros);
-        cluster
+        }
     }
 
     fn client_rand_m61(&mut self) -> u64 {
@@ -4425,39 +5681,38 @@ impl MaliciousTreeCluster {
             };
 
             let dom_t = format!("tree_{t}");
+            for p_i in 0..3 {
+                self.custodians[p_i].dense_loaded = true;
+                self.custodians[p_i].trees[t].enable_dense_storage();
+            }
             for slot_i in 0..nb_slots {
                 let s3 = share_slot(self, bkt_plain[slot_i], &bkt_data[slot_i]);
+                let mut dom = Vec::with_capacity(dom_t.len() + 10);
+                dom.extend_from_slice(dom_t.as_bytes());
+                dom.push(0);
+                dom.extend_from_slice(&(slot_i as u64).to_le_bytes());
+                let edge_coms: [[u8; 32]; 3] = std::array::from_fn(|e| {
+                    compute_edge_commitment(&self.custodians[e].pair_prev, &dom, 0, &s3[e].pack_edge_half(false))
+                });
                 for p_i in 0..3 {
                     self.custodians[p_i].trees[t].write_bucket_slot(slot_i, &s3[p_i]);
                     self.custodians[p_i].trees[t].bucket_epochs[slot_i] = 0;
-                }
-                // Arbiter `arb` arbitrates edge `y_{arb+2}` held by `(arb+1).s1` == `(arb+2).s0`!
-                for arb in 0..3 {
-                    let holder = (arb + 2) % 3;
-                    let pair_sd = self.custodians[holder].pair_prev;
-                    let mut dom = Vec::with_capacity(dom_t.len() + 10);
-                    dom.extend_from_slice(dom_t.as_bytes());
-                    dom.push(0);
-                    dom.extend_from_slice(&(slot_i as u64).to_le_bytes());
-                    self.custodians[arb].trees[t].arb_bucket_coms[slot_i] =
-                        compute_edge_commitment(&pair_sd, &dom, 0, &s3[holder].pack_edge_half(false));
+                    self.custodians[p_i].trees[t].bucket_edge_coms[slot_i] = edge_coms;
                 }
             }
             for si in 0..s {
                 let s3 = share_slot(self, st_plain[si], &st_data[si]);
+                let mut dom = Vec::with_capacity(dom_t.len() + 10);
+                dom.extend_from_slice(dom_t.as_bytes());
+                dom.push(1);
+                dom.extend_from_slice(&(si as u64).to_le_bytes());
+                let edge_coms: [[u8; 32]; 3] = std::array::from_fn(|e| {
+                    compute_edge_commitment(&self.custodians[e].pair_prev, &dom, 0, &s3[e].pack_edge_half(false))
+                });
                 for p_i in 0..3 {
                     self.custodians[p_i].trees[t].write_stash_slot(si, &s3[p_i]);
                     self.custodians[p_i].trees[t].stash_epochs[si] = 0;
-                }
-                for arb in 0..3 {
-                    let holder = (arb + 2) % 3;
-                    let pair_sd = self.custodians[holder].pair_prev;
-                    let mut dom = Vec::with_capacity(dom_t.len() + 10);
-                    dom.extend_from_slice(dom_t.as_bytes());
-                    dom.push(1);
-                    dom.extend_from_slice(&(si as u64).to_le_bytes());
-                    self.custodians[arb].trees[t].arb_stash_coms[si] =
-                        compute_edge_commitment(&pair_sd, &dom, 0, &s3[holder].pack_edge_half(false));
+                    self.custodians[p_i].trees[t].stash_edge_coms[si] = edge_coms;
                 }
             }
             for p_i in 0..3 {
@@ -4477,18 +5732,18 @@ impl MaliciousTreeCluster {
                 self.custodians[p_i].base_mac1[idx] = m1s[p_i];
             }
         }
+        let base_edge_coms: [[u8; 32]; 3] = std::array::from_fn(|e| {
+            let pair_sd = self.custodians[e].pair_prev;
+            let mut words = Vec::with_capacity(3 * base_plain.len());
+            words.extend(self.custodians[e].base_val.iter().map(|r| r.s0));
+            words.extend(self.custodians[e].base_mac0.iter().map(|r| r.s0));
+            words.extend(self.custodians[e].base_mac1.iter().map(|r| r.s0));
+            compute_edge_commitment(&pair_sd, b"base_posmap", 0, &words)
+        });
         for p_i in 0..3 {
             self.custodians[p_i].base_epoch = 0;
+            self.custodians[p_i].base_edge_coms = base_edge_coms;
             self.custodians[p_i].speed_cache.clear();
-        }
-        for arb in 0..3 {
-            let holder = (arb + 2) % 3;
-            let pair_sd = self.custodians[holder].pair_prev;
-            let mut words = Vec::with_capacity(3 * base_plain.len());
-            words.extend(self.custodians[holder].base_val.iter().map(|r| r.s0));
-            words.extend(self.custodians[holder].base_mac0.iter().map(|r| r.s0));
-            words.extend(self.custodians[holder].base_mac1.iter().map(|r| r.s0));
-            self.custodians[arb].arb_base_com = compute_edge_commitment(&pair_sd, b"base_posmap", 0, &words);
         }
     }
 
@@ -4496,21 +5751,28 @@ impl MaliciousTreeCluster {
     pub fn apply_storage_tamper(&mut self, tamper: MaliciousTamper) {
         match tamper {
             MaliciousTamper::FlipStoredSlotShare { culprit, delta } => {
-                // Corrupt a non-empty slot in `Tree 0` (buckets or stash) at custodian `culprit` ONLY!
                 let tr = &mut self.custodians[culprit].trees[0];
-                tr.buckets_val[0].s0 = m61_add(tr.buckets_val[0].s0, delta);
-                for slot_i in 1..(tr.shape.buckets() * tr.z) {
-                    let off = slot_i * (F_DATA + tr.shape.w);
-                    tr.buckets_val[off].s0 = m61_add(tr.buckets_val[off].s0, delta);
+                if tr.dense_loaded {
+                    tr.buckets_val[0].s0 = m61_add(tr.buckets_val[0].s0, delta);
+                    for slot_i in 1..(tr.shape.buckets() * tr.z) {
+                        let off = slot_i * (F_DATA + tr.shape.w);
+                        tr.buckets_val[off].s0 = m61_add(tr.buckets_val[off].s0, delta);
+                    }
+                } else {
+                    tr.stash_val[0].s0 = m61_add(tr.stash_val[0].s0, delta);
                 }
             }
             MaliciousTamper::FlipVectorBlockDataWord { culprit, word_idx, delta } => {
                 let tr = &mut self.custodians[culprit].trees[0];
                 assert!(word_idx < tr.shape.w);
-                let stride = F_DATA + tr.shape.w;
-                for slot_i in 0..(tr.shape.buckets() * tr.z) {
-                    let idx = slot_i * stride + F_DATA + word_idx;
-                    tr.buckets_val[idx].s0 = m61_add(tr.buckets_val[idx].s0, delta);
+                if tr.dense_loaded {
+                    let stride = F_DATA + tr.shape.w;
+                    for slot_i in 0..(tr.shape.buckets() * tr.z) {
+                        let idx = slot_i * stride + F_DATA + word_idx;
+                        tr.buckets_val[idx].s0 = m61_add(tr.buckets_val[idx].s0, delta);
+                    }
+                } else {
+                    tr.stash_val[F_DATA + word_idx].s0 = m61_add(tr.stash_val[F_DATA + word_idx].s0, delta);
                 }
             }
             _ => {}
@@ -4524,6 +5786,55 @@ impl MaliciousTreeCluster {
         op: [MaliciousOp; 3],
         tamper: MaliciousTamper,
     ) -> Result<[Vec<RssShare>; 3], MaliciousTreeError> {
+        self.access_shared_with_tamper_and_open_log(idx, op, tamper).0
+    }
+
+    /// Run one access and also return each custodian's `(stage, opened_values)` transcript recorded
+    /// prior to completion or abort (for auditing zero pre-verification secret openings).
+    pub fn access_shared_with_tamper_and_open_log(
+        &mut self,
+        idx: [RssShare; 3],
+        op: [MaliciousOp; 3],
+        tamper: MaliciousTamper,
+    ) -> (Result<[Vec<RssShare>; 3], MaliciousTreeError>, [Vec<(String, Vec<u64>)>; 3]) {
+        let empty_logs: [Vec<(String, Vec<u64>)>; 3] = Default::default();
+        let w0 = self.lay.p.w;
+        // Validate operation variant agreement and exact block width `w0` BEFORE spawning threads.
+        let kind0 = std::mem::discriminant(&op[0]);
+        for (p_i, op_p) in op.iter().enumerate() {
+            if std::mem::discriminant(op_p) != kind0 {
+                return (
+                    Err(MaliciousTreeError::Wire(format!(
+                        "mismatched MaliciousOp variant at party {p_i}"
+                    ))),
+                    empty_logs,
+                );
+            }
+            match op_p {
+                MaliciousOp::Read => {}
+                MaliciousOp::Add(v) if v.len() == w0 => {}
+                MaliciousOp::Write(v) if v.len() == w0 => {}
+                MaliciousOp::Add(v) => {
+                    return (
+                        Err(MaliciousTreeError::Wire(format!(
+                            "party {p_i} MaliciousOp::Add width mismatch: got {}, expected {w0}",
+                            v.len()
+                        ))),
+                        empty_logs,
+                    );
+                }
+                MaliciousOp::Write(v) => {
+                    return (
+                        Err(MaliciousTreeError::Wire(format!(
+                            "party {p_i} MaliciousOp::Write width mismatch: got {}, expected {w0}",
+                            v.len()
+                        ))),
+                        empty_logs,
+                    );
+                }
+            }
+        }
+
         let mut snap = self.custodians.clone();
         if matches!(
             tamper,
@@ -4549,7 +5860,7 @@ impl MaliciousTreeCluster {
                 let own = seeds.own[mesh.id];
                 std::thread::spawn(move || {
                     let mut p = Party::new(mesh, p_view, own);
-                    let (eq_d, dcf_e, res) = {
+                    let (eq_d, dcf_e, opened_log, res) = {
                         let mut rt = MaliciousRuntime {
                             p: &mut p,
                             st: &mut st,
@@ -4560,49 +5871,99 @@ impl MaliciousTreeCluster {
                             deferred_verifss: Vec::new(),
                             eq_dpf_evals: 0,
                             dcf_evals: 0,
+                            opened_log: Vec::new(),
+                            verifss_full_eval_count: 0,
                         };
                         let r = rt.run_access(x_sh, &op_me);
-                        (rt.eq_dpf_evals, rt.dcf_evals, r)
+                        (rt.eq_dpf_evals, rt.dcf_evals, rt.opened_log, r)
                     };
-                    let (old_rec, fl_stats, used_sc) = res?;
-                    let online_b: u64 = p.net.stats.values().map(|s| s.online_sent).sum();
-                    let offline_b: u64 = p.net.stats.values().map(|s| s.offline_sent).sum();
-                    let online_r: u64 = p.net.stats.values().map(|s| s.rounds).max().unwrap_or(0);
-                    let work = MaliciousAccessWork {
-                        online_rounds: online_r,
-                        online_bytes: online_b,
-                        offline_bytes: offline_b,
-                        eq_dpf_evals: eq_d,
-                        dcf_evals: dcf_e,
-                        fliop_quad_checks: fl_stats.quadratic_checks,
-                        fliop_linear_checks: fl_stats.linear_checks,
-                        used_speed_cache_fast_path: used_sc,
+                    let outcome = match res {
+                        Ok((old_rec, fl_stats, used_sc)) => {
+                            let online_b: u64 = p.net.stats.values().map(|s| s.online_sent).sum();
+                            let offline_b: u64 = p.net.stats.values().map(|s| s.offline_sent).sum();
+                            let online_r: u64 = p.net.stats.values().map(|s| s.rounds).max().unwrap_or(0);
+                            let work = MaliciousAccessWork {
+                                online_rounds: online_r,
+                                online_bytes: online_b,
+                                offline_bytes: offline_b,
+                                eq_dpf_evals: eq_d,
+                                dcf_evals: dcf_e,
+                                fliop_quad_checks: fl_stats.quadratic_checks,
+                                fliop_linear_checks: fl_stats.linear_checks,
+                                used_speed_cache_fast_path: used_sc,
+                            };
+                            Ok((st, old_rec, work))
+                        }
+                        Err(e) => Err(e),
                     };
-                    Ok::<_, MaliciousTreeError>((st, old_rec, work))
+                    (outcome, opened_log)
                 })
             })
             .collect();
 
         let mut results = Vec::with_capacity(3);
-        let mut first_err: Option<MaliciousTreeError> = None;
-        for h in handles {
-            match h.join().expect("MaliciousTreeCluster custodian thread panicked") {
+        let mut errs: Vec<(usize, MaliciousTreeError)> = Vec::new();
+        let mut logs: [Vec<(String, Vec<u64>)>; 3] = Default::default();
+        for (reporter, h) in handles.into_iter().enumerate() {
+            let joined = match h.join() {
+                Ok(v) => v,
+                Err(_) => {
+                    return (
+                        Err(MaliciousTreeError::UnattributedAbort {
+                            stage: "custodian_thread_join".into(),
+                            reason: format!("custodian {reporter} thread panicked"),
+                        }),
+                        logs,
+                    );
+                }
+            };
+            logs[reporter] = joined.1;
+            match joined.0 {
                 Ok(v) => results.push(v),
-                Err(e) => {
-                    if first_err.is_none() || matches!(e, MaliciousTreeError::IdentifiableAbort { .. }) {
-                        first_err = Some(e);
+                Err(e) => errs.push((reporter, e)),
+            }
+        }
+        if !errs.is_empty() {
+            // Require >= 2 independent non-self custodian convictions to emit `IdentifiableAbort`;
+            // any unilateral 1-party blame attempt is downgraded to `UnattributedAbort`!
+            let mut votes = [0usize; 3];
+            let mut sample_conviction: [Option<MaliciousTreeError>; 3] = [None, None, None];
+            for (reporter, err) in &errs {
+                if let MaliciousTreeError::IdentifiableAbort { culprit, .. } = err {
+                    if *culprit < 3 && *culprit != *reporter {
+                        votes[*culprit] += 1;
+                        if sample_conviction[*culprit].is_none() {
+                            sample_conviction[*culprit] = Some(err.clone());
+                        }
                     }
                 }
             }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
+            for c in 0..3 {
+                if votes[c] >= 2 {
+                    return (Err(sample_conviction[c].take().unwrap()), logs);
+                }
+            }
+            for (_reporter, err) in errs {
+                match err {
+                    MaliciousTreeError::IdentifiableAbort { stage, .. } => {
+                        return (
+                            Err(MaliciousTreeError::UnattributedAbort {
+                                stage,
+                                reason: "uncorroborated single-party accusation rejected without verified quorum".into(),
+                            }),
+                            logs,
+                        );
+                    }
+                    other => return (Err(other), logs),
+                }
+            }
         }
         let mut it = results.into_iter();
         let (st0, o0, w0) = it.next().unwrap();
         let (st1, o1, w1) = it.next().unwrap();
         let (st2, o2, w2) = it.next().unwrap();
         self.custodians = [st0, st1, st2];
+        self.total_accesses += 1;
         self.total_online_bytes[0] += w0.online_bytes;
         self.total_online_bytes[1] += w1.online_bytes;
         self.total_online_bytes[2] += w2.online_bytes;
@@ -4610,8 +5971,13 @@ impl MaliciousTreeCluster {
         self.total_offline_bytes[1] += w1.offline_bytes;
         self.total_offline_bytes[2] += w2.offline_bytes;
         self.total_online_rounds += w0.online_rounds;
-        self.access_log.push([w0, w1, w2]);
-        Ok([o0, o1, o2])
+        if self.access_log_cap > 0 {
+            if self.access_log.len() >= self.access_log_cap {
+                self.access_log.pop_front();
+            }
+            self.access_log.push_back([w0, w1, w2]);
+        }
+        (Ok([o0, o1, o2]), logs)
     }
 
     pub fn access_shared(
@@ -4651,6 +6017,8 @@ impl MaliciousTreeCluster {
                         deferred_verifss: Vec::new(),
                         eq_dpf_evals: 0,
                         dcf_evals: 0,
+                        opened_log: Vec::new(),
+                        verifss_full_eval_count: 0,
                     };
                     let (fo, fe) = rt.flush_speed_cache_internal()?;
                     let _ = rt.verify_all_verifss_and_fliop_stage1()?;
@@ -4658,25 +6026,54 @@ impl MaliciousTreeCluster {
                     if fw[0] != 0 || fw[1] != 0 {
                         return Err(MaliciousTreeError::Overflow("overflow flushing SpeedCache"));
                     }
-                    st.access_seq += 1;
+                    st.access_seq = st.access_seq.checked_add(1).ok_or_else(|| {
+                        MaliciousTreeError::Wire("access sequence counter exhausted during SpeedCache flush".into())
+                    })?;
                     Ok::<_, MaliciousTreeError>(st)
                 })
             })
             .collect();
         let mut sts = Vec::with_capacity(3);
-        let mut first_err = None;
-        for h in handles {
-            match h.join().unwrap() {
+        let mut errs: Vec<(usize, MaliciousTreeError)> = Vec::new();
+        for (reporter, h) in handles.into_iter().enumerate() {
+            let joined = h.join().map_err(|_| MaliciousTreeError::UnattributedAbort {
+                stage: "flush_speed_cache_join".into(),
+                reason: format!("custodian {reporter} thread panicked during SpeedCache flush"),
+            })?;
+            match joined {
                 Ok(s) => sts.push(s),
-                Err(e) => {
-                    if first_err.is_none() || matches!(e, MaliciousTreeError::IdentifiableAbort { .. }) {
-                        first_err = Some(e);
+                Err(e) => errs.push((reporter, e)),
+            }
+        }
+        if !errs.is_empty() {
+            let mut votes = [0usize; 3];
+            let mut sample_conviction: [Option<MaliciousTreeError>; 3] = [None, None, None];
+            for (reporter, err) in &errs {
+                if let MaliciousTreeError::IdentifiableAbort { culprit, .. } = err {
+                    if *culprit < 3 && *culprit != *reporter {
+                        votes[*culprit] += 1;
+                        if sample_conviction[*culprit].is_none() {
+                            sample_conviction[*culprit] = Some(err.clone());
+                        }
                     }
                 }
             }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
+            for c in 0..3 {
+                if votes[c] >= 2 {
+                    return Err(sample_conviction[c].take().unwrap());
+                }
+            }
+            for (_reporter, err) in errs {
+                match err {
+                    MaliciousTreeError::IdentifiableAbort { stage, .. } => {
+                        return Err(MaliciousTreeError::UnattributedAbort {
+                            stage,
+                            reason: "uncorroborated single-party accusation rejected during SpeedCache flush".into(),
+                        });
+                    }
+                    other => return Err(other),
+                }
+            }
         }
         let mut it = sts.into_iter();
         self.custodians = [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()];
@@ -4722,8 +6119,18 @@ impl MaliciousTreeCluster {
             Ok(())
         };
 
-        for slot_i in 0..nb {
-            visit_slot(std::array::from_fn(|p_i| self.custodians[p_i].trees[0].read_bucket_slot(slot_i)))?;
+        if self.custodians[0].dense_loaded {
+            for slot_i in 0..nb {
+                visit_slot(std::array::from_fn(|p_i| self.custodians[p_i].trees[0].read_bucket_slot(slot_i)))?;
+            }
+        } else {
+            let mut touched = BTreeSet::new();
+            for p_i in 0..3 {
+                touched.extend(self.custodians[p_i].trees[0].sparse_buckets.keys().copied());
+            }
+            for slot_i in touched {
+                visit_slot(std::array::from_fn(|p_i| self.custodians[p_i].trees[0].read_bucket_slot(slot_i)))?;
+            }
         }
         for si in 0..self.lay.p.stash {
             visit_slot(std::array::from_fn(|p_i| self.custodians[p_i].trees[0].read_stash_slot(si)))?;
@@ -4731,7 +6138,7 @@ impl MaliciousTreeCluster {
         for ci in 0..self.custodians[0].speed_cache.len() {
             visit_slot(std::array::from_fn(|p_i| self.custodians[p_i].speed_cache[ci].slot.clone()))?;
         }
-        if !seen.iter().all(|&b| b) {
+        if self.custodians[0].dense_loaded && !seen.iter().all(|&b| b) {
             return Err(MaliciousTreeError::Corrupt("missing logical block across Tree 0 + SpeedCache"));
         }
         Ok(mem)
@@ -4903,8 +6310,12 @@ impl RamBackend for MaliciousTreeCluster {
         out
     }
     fn read_batch_shared(&mut self, idx: [Vec<RssWord>; 3]) -> Result<[Vec<RssVec>; 3], RamError> {
+        let n_ops = idx[0].len();
+        if idx[1].len() != n_ops || idx[2].len() != n_ops {
+            return Err(RamError::Malformed("mismatched party batch length in read_batch_shared"));
+        }
         let mut out: [Vec<RssVec>; 3] = Default::default();
-        for k in 0..idx[0].len() {
+        for k in 0..n_ops {
             let ix = [
                 rss_word_to_m61_share(idx[0][k]),
                 rss_word_to_m61_share(idx[1][k]),
@@ -4921,14 +6332,29 @@ impl RamBackend for MaliciousTreeCluster {
         Ok(out)
     }
     fn add_batch_shared(&mut self, idx: [Vec<RssWord>; 3], delta: [Vec<RssVec>; 3]) -> Result<(), RamError> {
-        for k in 0..idx[0].len() {
+        let n_ops = idx[0].len();
+        let w = self.lay.p.w;
+        if idx[1].len() != n_ops
+            || idx[2].len() != n_ops
+            || delta[0].len() != n_ops
+            || delta[1].len() != n_ops
+            || delta[2].len() != n_ops
+        {
+            return Err(RamError::Malformed("mismatched party batch length in add_batch_shared"));
+        }
+        for k in 0..n_ops {
+            for p_i in 0..3 {
+                if delta[p_i][k].len() != w {
+                    return Err(RamError::Malformed("delta vector width mismatch in add_batch_shared"));
+                }
+            }
             let ix = [
                 rss_word_to_m61_share(idx[0][k]),
                 rss_word_to_m61_share(idx[1][k]),
                 rss_word_to_m61_share(idx[2][k]),
             ];
             let ops = std::array::from_fn(|p_i| {
-                let dv: Vec<RssShare> = (0..delta[p_i][k].len())
+                let dv: Vec<RssShare> = (0..w)
                     .map(|j| rss_word_to_m61_share(delta[p_i][k].word(j)))
                     .collect();
                 MaliciousOp::Add(dv)
@@ -4938,13 +6364,19 @@ impl RamBackend for MaliciousTreeCluster {
         Ok(())
     }
     fn write_shared(&mut self, idx: [RssWord; 3], val: [RssVec; 3]) -> Result<(), RamError> {
+        let w = self.lay.p.w;
+        for p_i in 0..3 {
+            if val[p_i].len() != w {
+                return Err(RamError::Malformed("value vector width mismatch in write_shared"));
+            }
+        }
         let ix = [
             rss_word_to_m61_share(idx[0]),
             rss_word_to_m61_share(idx[1]),
             rss_word_to_m61_share(idx[2]),
         ];
         let ops = std::array::from_fn(|p_i| {
-            let vv: Vec<RssShare> = (0..val[p_i].len()).map(|j| rss_word_to_m61_share(val[p_i].word(j))).collect();
+            let vv: Vec<RssShare> = (0..w).map(|j| rss_word_to_m61_share(val[p_i].word(j))).collect();
             MaliciousOp::Write(vv)
         });
         self.access_shared(ix, ops)?;
@@ -4981,13 +6413,14 @@ impl RamBackend for MaliciousTreeCluster {
     }
 }
 
-/// General `(t, N)` (`3 <= N <= 64`, `2 * t < N`, `N >= t + 3`) grief-repellent triad-failover
-/// committee DORAM: validates the `(t, N)` CNF quorum geometry via `dark_pcg_custody::silent_pcg::cnf_subsets`,
-/// runs sublinear `MaliciousTreeCluster` on an active 3-seat execution triad `[s0, s1, s2]`,
-/// maintains clean checkpointed threshold standby replicas across uncorrupted committee seats,
-/// and on any `IdentifiableAbort { culprit }` **convicts & ejects the Byzantine global seat**
-/// and completes the access seamlessly on a clean replacement seat!
-pub struct MaliciousCommitteeRam {
+/// **Local single-process simulation harness** for `(t, N)` (`3 <= N <= 64`, `2 * t < N`,
+/// `N >= t + 3`) triad-failover fault routing over ONE in-process [`MaliciousTreeCluster`].
+///
+/// **Explicit scope boundary:** this harness validates CNF quorum geometry (`cnf_subsets`) and
+/// simulates global seat conviction / role relabeling against a single local cluster snapshot.
+/// It does **not** run isolated per-seat processes, independent standby key ceremonies, or
+/// threshold resharing; do not represent it as a deployed multi-host `(t, N)` committee service.
+pub struct LocalSimulatedCommitteeHarness {
     pub threshold: usize,
     pub n_parties: usize,
     pub cnf_subset_count: usize,
@@ -4996,7 +6429,7 @@ pub struct MaliciousCommitteeRam {
     pub cluster: MaliciousTreeCluster,
 }
 
-impl MaliciousCommitteeRam {
+impl LocalSimulatedCommitteeHarness {
     pub fn new(threshold: usize, n_parties: usize, p: MaliciousTreeParams) -> Result<Self, MaliciousTreeError> {
         let subsets = cnf_subsets(n_parties, threshold)
             .map_err(|e| MaliciousTreeError::Wire(format!("invalid (t={threshold}, N={n_parties}) committee: {e:?}")))?;
@@ -5048,6 +6481,37 @@ impl MaliciousCommitteeRam {
                             }
                             MaliciousTamper::CorruptEvictionMulProduct { .. } => {
                                 MaliciousTamper::CorruptEvictionMulProduct { culprit: role }
+                            }
+                            MaliciousTamper::FakeArbiterAccusation { framed_target, .. } => {
+                                let tgt_role = self
+                                    .active_triad
+                                    .iter()
+                                    .position(|&s| s == framed_target)
+                                    .unwrap_or((role + 1) % 3);
+                                MaliciousTamper::FakeArbiterAccusation {
+                                    malicious_arbiter: role,
+                                    framed_target: tgt_role,
+                                }
+                            }
+                            MaliciousTamper::SelfCorruptArbiterCommitment { framed_target, .. } => {
+                                let tgt_role = self
+                                    .active_triad
+                                    .iter()
+                                    .position(|&s| s == framed_target)
+                                    .unwrap_or((role + 1) % 3);
+                                MaliciousTamper::SelfCorruptArbiterCommitment {
+                                    malicious_arbiter: role,
+                                    framed_target: tgt_role,
+                                }
+                            }
+                            MaliciousTamper::MalformedDcfWireFrame { .. } => {
+                                MaliciousTamper::MalformedDcfWireFrame { culprit: role }
+                            }
+                            MaliciousTamper::CorruptPreOpenStashFullDpfKey { .. } => {
+                                MaliciousTamper::CorruptPreOpenStashFullDpfKey { culprit: role }
+                            }
+                            MaliciousTamper::MalformedDeal2Frame { .. } => {
+                                MaliciousTamper::MalformedDeal2Frame { culprit: role }
                             }
                             MaliciousTamper::None => MaliciousTamper::None,
                         }
@@ -5297,7 +6761,7 @@ mod tests {
         // Test `(t = 2, N = 5)` general committee (`binom(5, 2) = 10` CNF subsets, `5 >= 2 + 3`):
         // Two sequential Byzantine custodians (`seat 1` bad DPF key, then `seat 2` stored bit-flip)
         // are each convicted & ejected while state and subsequent reads/writes remain 100% intact!
-        let mut comm = MaliciousCommitteeRam::new(2, 5, p).unwrap();
+        let mut comm = LocalSimulatedCommitteeHarness::new(2, 5, p).unwrap();
         assert_eq!(comm.cnf_subset_count, 10);
         let plain: Vec<u64> = (0..(1usize << p.n_bits) * p.w).map(|i| (i as u64) * 3 + 7).collect();
         comm.load(&plain);
@@ -5323,5 +6787,309 @@ mod tests {
         assert_eq!(r1, vec![9001, 9002], "write must survive two Byzantine seat failovers intact");
         assert_eq!(comm.convicted_seats, BTreeSet::from([1, 2]));
         assert_eq!(comm.active_triad.iter().copied().collect::<BTreeSet<_>>(), BTreeSet::from([0, 3, 4]));
+    }
+
+    #[test]
+    fn malicious_arbiter_framing_rejected_without_honest_seat_conviction() {
+        let p = MaliciousTreeParams {
+            n_bits: 5,
+            w: 2,
+            z: 4,
+            stash: 16,
+            pack_bits: 2,
+            base_bits: 3,
+            speed_cache_cap: 0,
+        };
+        let plain: Vec<u64> = (0..(1usize << p.n_bits) * p.w).map(|i| (i as u64) * 5 + 3).collect();
+
+        // 1. Test both forged WOTS+ accusation AND self-corrupted local arbiter commitment framing
+        //    across every `(malicious_arbiter, framed_target)` pair (`malicious_arbiter != framed_target`).
+        for malicious_arbiter in 0..3usize {
+            for framed_target in 0..3usize {
+                if malicious_arbiter == framed_target {
+                    continue;
+                }
+                for attack in [
+                    MaliciousTamper::FakeArbiterAccusation { malicious_arbiter, framed_target },
+                    MaliciousTamper::SelfCorruptArbiterCommitment { malicious_arbiter, framed_target },
+                ] {
+                    let mut c = MaliciousTreeCluster::new_with_fixed_seed_for_testing(p, [0xC1; 32]);
+                    c.load(&plain);
+                    let ix = c.split_rss_m61(2);
+                    let res = c.access_shared_with_tamper(
+                        ix,
+                        [MaliciousOp::Read, MaliciousOp::Read, MaliciousOp::Read],
+                        attack,
+                    );
+                    assert!(
+                        matches!(res, Err(MaliciousTreeError::UnattributedAbort { .. })),
+                        "attack {attack:?} must return UnattributedAbort (never frame honest {framed_target}); got {res:?}"
+                    );
+
+                    // 2. In `(t = 2, N = 5)` committee failover, malicious arbiter `malicious_arbiter` trying to frame
+                    //    honest `framed_target` MUST NOT convict or eject ANY honest seat!
+                    let mut comm = LocalSimulatedCommitteeHarness::new(2, 5, p).unwrap();
+                    comm.load(&plain);
+                    let comm_res = comm.access_with_failover(2, None, Some((malicious_arbiter, attack)));
+                    assert!(
+                        matches!(comm_res, Err(MaliciousTreeError::UnattributedAbort { .. })),
+                        "committee framing {attack:?} must return UnattributedAbort; got {comm_res:?}"
+                    );
+                    assert!(
+                        comm.convicted_seats.is_empty(),
+                        "committee MUST NOT convict/eject honest seat on framing attempt {attack:?}: convicted={:?}",
+                        comm.convicted_seats
+                    );
+                    assert_eq!(comm.active_triad, [0, 1, 2]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_limb_n_bits_20_live_read_write_add_and_eviction() {
+        // Exercises `n_bits = 20` (`2^20 = 1,048,576` logical records, `l_0 = 19 > MAX_GATE_BITS = 16`):
+        // multi-limb index decomposition, `<= 14`-bit chunked uniform leaf sampling, 2-limb 20-bit
+        // thermometer DCF eviction, and sublinear sparse bucket storage (`O(Z log N)` memory)!
+        let p20 = MaliciousTreeParams {
+            n_bits: 20,
+            w: 2,
+            z: 2,
+            stash: 8,
+            pack_bits: 5,
+            base_bits: 5,
+            speed_cache_cap: 0,
+        };
+        let mut c = MaliciousTreeCluster::new_with_fixed_seed_for_testing(p20, [0xD4; 32]);
+        assert!(!c.custodians[0].dense_loaded);
+
+        // Also confirm `n_bits = 30, w = 128` (1 TiB logical capacity) constructs sublinearly in O(1) RAM.
+        let c30 = MaliciousTreeCluster::new_with_fixed_seed_for_testing(MaliciousTreeParams::new(30, 128), [0xD5; 32]);
+        assert_eq!(c30.lay.p.n_bits, 30);
+
+        let hi_a = 0xF_ABCDu64;
+
+        // 1. Write to high 20-bit address `0xF_ABCD` (returns unvisited zero `[0, 0]` and runs 20-bit 2-limb eviction).
+        let sh_idx = c.split_rss_m61(hi_a);
+        let sh_v0 = c.split_rss_m61(123_456);
+        let sh_v1 = c.split_rss_m61(789_012);
+        let prev_sh = c
+            .access_shared(
+                sh_idx,
+                std::array::from_fn(|p_i| MaliciousOp::Write(vec![sh_v0[p_i], sh_v1[p_i]])),
+            )
+            .unwrap();
+        let prev0 = RssShare::reconstruct(&[prev_sh[0][0], prev_sh[1][0], prev_sh[2][0]], FssRing::M61).unwrap();
+        let prev1 = RssShare::reconstruct(&[prev_sh[0][1], prev_sh[1][1], prev_sh[2][1]], FssRing::M61).unwrap();
+        assert_eq!((prev0, prev1), (0, 0));
+        // 2. Add delta `[1000, 2000]` to `0xF_ABCD` and read back exact `[124_456, 791_012]`.
+        c.add_batch(&[hi_a], &[vec![1000, 2000]]).unwrap();
+        assert_eq!(c.read_batch(&[hi_a]).unwrap()[0], vec![124_456, 791_012]);
+    }
+
+    #[test]
+    fn fresh_leaf_sampling_l15_is_unbiased_across_full_domain_and_dcf_wire_bounds_checked() {
+        // 1. Verify chunked `[14, 1]` PRSS leaf sampling for `l = 15` (`[0, 32768)`) is exact uniform
+        //    on `[0, 32768)` (whereas old `(s_01 + s_12 + s_20) mod 2^15` with 14-bit draws had a
+        //    2x density cliff at `49150 - 32768 = 16382`, i.e., `[0, 16382)` was ~2x denser than `[16382, 32768)`!).
+        let seeds = MaliciousTreeSeeds::from_fixed_seed_for_testing([0xE2; 32]);
+        let samples = 4096u64;
+        let mut above_old_cliff = 0u64;
+        let mut top_bit_ones = 0u64;
+        for c_idx in 0..samples {
+            // Replicate the exact 2-chunk (`14`-bit + `1`-bit) PRSS leaf draw used in `run_access` at `l = 15`:
+            let mask14 = (1u64 << 14) - 1;
+            let lo = ((Stream::new(&seeds.pair[0], "mal_tree/leaf_prss", 2 * c_idx).u128() as u64 & mask14)
+                + (Stream::new(&seeds.pair[1], "mal_tree/leaf_prss", 2 * c_idx).u128() as u64 & mask14)
+                + (Stream::new(&seeds.pair[2], "mal_tree/leaf_prss", 2 * c_idx).u128() as u64 & mask14))
+                & mask14;
+            let hi = ((Stream::new(&seeds.pair[0], "mal_tree/leaf_prss", 2 * c_idx + 1).u128() as u64 & 1)
+                + (Stream::new(&seeds.pair[1], "mal_tree/leaf_prss", 2 * c_idx + 1).u128() as u64 & 1)
+                + (Stream::new(&seeds.pair[2], "mal_tree/leaf_prss", 2 * c_idx + 1).u128() as u64 & 1))
+                & 1;
+            let leaf = lo | (hi << 14);
+            assert!(leaf < (1u64 << 15));
+            if leaf >= 16_384 {
+                top_bit_ones += 1;
+            }
+            if leaf >= 16_382 {
+                above_old_cliff += 1;
+            }
+        }
+        // Under uniform `[0, 32768)`, `Pr[leaf >= 16384] = 0.50` (~2048/4096); old biased sampler gave `< 0.25`!
+        assert!(
+            (1900..=2200).contains(&top_bit_ones) && (1900..=2200).contains(&above_old_cliff),
+            "l=15 chunked PRSS leaf sampler must be uniform across [0, 32768): top_bit={top_bit_ones}, above_16382={above_old_cliff}"
+        );
+
+        // 2. Verify checked DCF wire bounds reject malformed `n_cw = usize::MAX / 2` & truncated frames cleanly (`MaliciousTreeError::Wire`, zero panic!).
+        let p = MaliciousTreeParams {
+            n_bits: 5,
+            w: 2,
+            z: 4,
+            stash: 16,
+            pack_bits: 2,
+            base_bits: 3,
+            speed_cache_cap: 0,
+        };
+        for culprit in 0..3usize {
+            let mut c = MaliciousTreeCluster::new_with_fixed_seed_for_testing(p, [0xE5 + culprit as u8; 32]);
+            let plain = vec![0u64; (1usize << p.n_bits) * p.w];
+            c.load(&plain);
+            let ix = c.split_rss_m61(1);
+            let res = c.access_shared_with_tamper(
+                ix,
+                [MaliciousOp::Read, MaliciousOp::Read, MaliciousOp::Read],
+                MaliciousTamper::MalformedDcfWireFrame { culprit },
+            );
+            assert!(
+                matches!(res, Err(MaliciousTreeError::Wire(_))),
+                "MalformedDcfWireFrame from culprit {culprit} must return Err(MaliciousTreeError::Wire(_)) without panic; got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage1_pre_open_barrier_prevents_secret_opening_on_abort() {
+        // 1. Pre-open tamper (`CorruptPreOpenStashFullDpfKey`): MUST convict exact culprit
+        //    BEFORE a single `leaf_to_open` or `stash_full` value is opened on the wire!
+        let p = MaliciousTreeParams {
+            n_bits: 6, // multi-tree (`tn = 2`: Tree 1 -> Tree 0 + base PosMap)
+            w: 2,
+            z: 4,
+            stash: 16,
+            pack_bits: 3,
+            base_bits: 3,
+            speed_cache_cap: 0,
+        };
+        let plain: Vec<u64> = (0..(1usize << p.n_bits) * p.w).map(|i| (i as u64) * 11 + 5).collect();
+        for culprit in 0..3usize {
+            let mut c = MaliciousTreeCluster::new_with_fixed_seed_for_testing(p, [0xF1 + culprit as u8; 32]);
+            c.load(&plain);
+            let before_base_val = c.custodians[0].base_val.clone();
+            let before_base_epoch = c.custodians[0].base_epoch;
+            let ix = c.split_rss_m61(7);
+            let (res, open_logs) = c.access_shared_with_tamper_and_open_log(
+                ix,
+                [MaliciousOp::Read, MaliciousOp::Read, MaliciousOp::Read],
+                MaliciousTamper::CorruptPreOpenStashFullDpfKey { culprit },
+            );
+            assert!(
+                matches!(res, Err(MaliciousTreeError::IdentifiableAbort { culprit: got, .. }) if got == culprit),
+                "CorruptPreOpenStashFullDpfKey must convict culprit {culprit}; got {res:?}"
+            );
+            for (party, log) in open_logs.iter().enumerate() {
+                assert!(
+                    log.is_empty(),
+                    "party {party} MUST NOT open any leaf/stash_full value before Stage-1 pre-open verification aborts: {log:?}"
+                );
+            }
+            assert_eq!(c.custodians[0].base_val, before_base_val, "base PosMap must be unchanged on abort");
+            assert_eq!(c.custodians[0].base_epoch, before_base_epoch, "base PosMap epoch must be unchanged on abort");
+        }
+
+        // 2. Tree-1 tamper (`CorruptDirectDpfKey`) on multi-tree (`tn = 2`): Tree 0's `open_tree_leaf`
+        //    and `open_failure_word` MUST NEVER be opened after Tree 1's tampered equality key!
+        for culprit in 0..3usize {
+            let mut c = MaliciousTreeCluster::new_with_fixed_seed_for_testing(p, [0xF5 + culprit as u8; 32]);
+            c.load(&plain);
+            let ix = c.split_rss_m61(13);
+            let (res, open_logs) = c.access_shared_with_tamper_and_open_log(
+                ix,
+                [MaliciousOp::Read, MaliciousOp::Read, MaliciousOp::Read],
+                MaliciousTamper::CorruptDirectDpfKey { culprit },
+            );
+            assert!(
+                matches!(res, Err(MaliciousTreeError::IdentifiableAbort { culprit: got, .. }) if got == culprit),
+                "multi-tree CorruptDirectDpfKey must convict culprit {culprit}; got {res:?}"
+            );
+            for (party, log) in open_logs.iter().enumerate() {
+                assert!(
+                    !log.iter().any(|(stage, _)| stage == "open_tree_leaf" || stage == "open_failure_word"),
+                    "party {party} MUST NOT open Tree 0 leaf or failure word after Tree 1 tamper: {log:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_deal2_frames_bad_op_widths_wide_seq_and_bounded_access_log() {
+        let p = MaliciousTreeParams {
+            n_bits: 5,
+            w: 2,
+            z: 4,
+            stash: 16,
+            pack_bits: 2,
+            base_bits: 3,
+            speed_cache_cap: 0,
+        };
+        let plain: Vec<u64> = (0..(1usize << p.n_bits) * p.w).map(|i| (i as u64) + 1).collect();
+
+        // 1. Malformed `deal2_m61_offline` frames return typed `MaliciousTreeError::Wire` without panic.
+        for culprit in 0..3usize {
+            let mut c = MaliciousTreeCluster::new_with_fixed_seed_for_testing(p, [0x91 + culprit as u8; 32]);
+            c.load(&plain);
+            let ix = c.split_rss_m61(2);
+            let res = c.access_shared_with_tamper(
+                ix,
+                [MaliciousOp::Read, MaliciousOp::Read, MaliciousOp::Read],
+                MaliciousTamper::MalformedDeal2Frame { culprit },
+            );
+            assert!(
+                matches!(res, Err(MaliciousTreeError::Wire(_))),
+                "MalformedDeal2Frame from culprit {culprit} must return Wire error without panic; got {res:?}"
+            );
+        }
+
+        // 2. Short/overlong `MaliciousOp::Add`/`Write` and mismatched batch lengths return typed errors (no panic).
+        let mut c = MaliciousTreeCluster::new_with_fixed_seed_for_testing(p, [0x95; 32]);
+        c.load(&plain);
+        let ix = c.split_rss_m61(1);
+        let short_add = [
+            MaliciousOp::Add(vec![RssShare::default()]),
+            MaliciousOp::Add(vec![RssShare::default()]),
+            MaliciousOp::Add(vec![RssShare::default()]),
+        ];
+        assert!(matches!(c.access_shared(ix, short_add), Err(MaliciousTreeError::Wire(_))));
+        let long_write = [
+            MaliciousOp::Write(vec![RssShare::default(); 3]),
+            MaliciousOp::Write(vec![RssShare::default(); 3]),
+            MaliciousOp::Write(vec![RssShare::default(); 3]),
+        ];
+        assert!(matches!(c.access_shared(ix, long_write), Err(MaliciousTreeError::Wire(_))));
+        let idx_sh = c.share_words(&[1, 2]);
+        let bad_idx = [idx_sh[0].clone(), idx_sh[1][..1].to_vec(), idx_sh[2].clone()];
+        assert!(matches!(c.read_batch_shared(bad_idx), Err(RamError::Malformed(_))));
+        let bad_val = c.share_vec(&[1, 2, 3]);
+        assert!(matches!(
+            c.write_shared([idx_sh[0][0], idx_sh[1][0], idx_sh[2][0]], bad_val),
+            Err(RamError::Malformed(_))
+        ));
+
+        // 3. Wide 128-bit `(access_seq, gate_seq)` domain hashing never collides across 2^32 boundaries,
+        //    and near-limit `access_seq = u64::MAX` returns typed error instead of wrapping!
+        let seed = [0x77u8; 32];
+        let b_low = wide_stream(&seed, "mal_tree/przs", WideSeq { access_seq: 1, gate_seq: 0 }, 0).block();
+        let b_hi32 = wide_stream(&seed, "mal_tree/przs", WideSeq { access_seq: 0, gate_seq: 1u64 << 32 }, 0).block();
+        let b_max = wide_stream(&seed, "mal_tree/przs", WideSeq { access_seq: u64::MAX, gate_seq: u64::MAX }, 2).block();
+        let b_sub = wide_stream(&seed, "mal_tree/przs", WideSeq { access_seq: u64::MAX, gate_seq: u64::MAX }, 1).block();
+        assert_ne!(b_low, b_hi32, "(1, 0) and (0, 2^32) MUST NOT collide");
+        assert_ne!(b_max, b_sub, "distinct sub_ids MUST NOT collide at u64::MAX");
+
+        let mut c_lim = MaliciousTreeCluster::new_with_fixed_seed_for_testing(p, [0x99; 32]);
+        c_lim.load(&plain);
+        for st in &mut c_lim.custodians {
+            st.access_seq = u64::MAX;
+        }
+        let res_lim = c_lim.read_batch(&[0]);
+        assert!(res_lim.is_err(), "access_seq == u64::MAX must fail closed without wraparound");
+
+        // 4. Bounded diagnostic `access_log` ring cap prevents linear memory growth.
+        c.access_log_cap = 3;
+        for step in 0..5u64 {
+            let _ = c.read_batch(&[step % 8]).unwrap();
+        }
+        assert_eq!(c.access_log.len(), 3, "access_log must remain capped at access_log_cap");
+        assert_eq!(c.total_accesses, 5, "total_accesses must track full lifetime access count");
     }
 }

@@ -35,9 +35,9 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
 
 `asset_id` may be omitted when `mint` encodes the same 32 bytes. `current_slot` may be omitted when `rpc_url` supports `getSlot`. `recent_txs` entries use `tx_signature` and an optional `kind`.
 
-## `GET /v1/sync?after=0`
+## `GET /v1/sync?after=0&limit=512`
 
-Returns public pool state and all discovery envelopes needed by a newly restored wallet:
+Returns bounded public pool state pages (`limit` clamped to `1..=2048`, plus `page_after`, `page_limit`, `next_cursor`, `has_more`) and discovery envelopes needed by a newly restored wallet:
 
 ```json
 {
@@ -75,9 +75,9 @@ A path may alternatively be one packed base64 value (`97 × depth` bytes). Each 
 
 Paths must be arrays of the same 4-ary step objects used by `paths`. Both clean and gap paths are required for `Both` mode.
 
-## `POST /v1/faucet`
+## `POST /v1/devnet/faucet`
 
-Request:
+Rate-limited Devnet-only faucet route (5 drips / 60s per recipient). Request:
 
 ```json
 { "ownerRoot5": "64 hex digits", "asset": "usdc", "amount": "25000000" }
@@ -186,7 +186,9 @@ Response:
 { "tx_signature": "base58 signature", "poi_verified": true, "settlement_mode": "layerless_spine" }
 ```
 
-## `POST /v1/payword/inference`
+## `POST /v1/payword/open` & `POST /v1/payword/inference`
+
+Channels must first be anchored to a real deposited pool leaf via `POST /v1/payword/open` (`tab_id`, `allowance_id`, `pay_root`, `chain_id`, `ownerRoot5`, `funding_leaf_index`, `funding_note_cm`, `max_ticks`, `unit_price`), then ticked via `POST /v1/payword/inference`:
 
 ```json
 {
@@ -200,17 +202,26 @@ Response:
   "unit_price": "1",
   "ownerRoot5": "64 hex digits",
   "receive_precommit": "64 hex digits",
-  "model": "Ternary-Bonsai-2-2B",
+  "model": "Devnet-Toy-Ternary-64x64",
   "prompt": "text",
   "prove": "stapled"
 }
 ```
 
-The daemon verifies strict monotonic tick progression and performs the requested inference. Return `token_output`, optional `tx_signature`, and an explicit `receipt_verified` boolean plus the `receipt` object. The UI displays a verified badge only for `receipt_verified: true` (or `receipt.verified: true`).
+The daemon verifies strict monotonic tick progression against the persisted funded channel and performs the requested toy-ternary inference with verifiable sumcheck round polynomials. Return `token_output`, optional `tx_signature`, and an explicit `receipt_verified` boolean plus the `receipt` object. The UI displays a verified badge only for `receipt_verified: true` (or `receipt.verified: true`).
+
+## `POST /v1/admin/sanction`
+
+Authenticated operator sanctions route (`Authorization: Bearer <admin_token>`) that inserts `deposit_leaf_idx` into `BadDepositGapTree` and persists across restarts.
+
+## `POST /v1/fiat/escrow` & `GET /v1/receipt/<pickup_token>`
+
+- `POST /v1/fiat/escrow` registers a maker's shielded fiat/Web2 HTTPS `CoReceipt` escrow pinned to a `(t, N)` post-quantum `pqtlsn` notary committee (`ML-DSA-87`, `ML-DSA-44`, `JortsEv80`).
+- `GET /v1/receipt/<pickup_token>` retrieves deferred large onion responses that exceed the hard `2048 B` `AffineSurbEnvelope` cell width.
 
 ## `POST /v1/onion/submit`
 
-Submits a gasless `Pool5JoinSplit` or `ShieldedCoReceipt` swap intent through a 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) Sphinx/HORNET envelope carrying a single-use `180 B` `AffineSurbEnvelope` return ticket (`0` IP-to-nullifier correlation):
+Submits a gasless `Pool5JoinSplit`, `ShieldedCoReceipt` swap, `PqTlsnFiatCoReceipt`, or `WibeClaim` request through a 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) Sphinx/HORNET envelope carrying a single-use `180 B` `AffineSurbEnvelope` return ticket (`reply_payload_len <= 2048`, `0` IP-to-nullifier correlation) with bounded multi-tick sliding replay protection:
 
 ```json
 {

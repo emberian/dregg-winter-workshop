@@ -508,27 +508,46 @@ theorem length_pmul_le (p q : List F) (a b : Nat)
       have hlen := (pmul_length_top (x :: xs) (y :: ys) (List.cons_ne_nil _ _) (List.cons_ne_nil _ _)).1
       omega
 
+/-- Single-pass linear-factor step `prev + (X - a) * p` referencing `cs` strictly once so Lean
+    kernel call-by-name WHNF runs in `O(|p|)` per root instead of `O(2^|l|)`. -/
+def mulLinearStep (a : F) : List F → F → List F
+  | [], prev => [prev]
+  | c :: cs, prev => add prev (mul (neg a) c) :: mulLinearStep a cs c
+
+private theorem length_mulLinearStep (a : F) : ∀ (p : List F) (prev : F),
+    (mulLinearStep a p prev).length = p.length + 1
+  | [], _ => rfl
+  | _ :: cs, _ => by simp [mulLinearStep, length_mulLinearStep a cs]
+
+private theorem peval_mulLinearStep (a : F) : ∀ (p : List F) (prev t : F),
+    peval (mulLinearStep a p prev) t = add prev (mul (sub t a) (peval p t))
+  | [], prev, t => by simp [mulLinearStep, peval, mul_zero]
+  | c :: cs, prev, t => by
+    simp only [mulLinearStep, peval, peval_mulLinearStep a cs c t, left_distrib]
+    have hlin : mul (sub t a) c = add (mul t c) (mul (neg a) c) := by
+      rw [sub_eq_add_neg, right_distrib]
+    have hmid : mul t (mul (sub t a) (peval cs t)) = mul (sub t a) (mul t (peval cs t)) :=
+      mul_left_comm' t (sub t a) (peval cs t)
+    rw [hlin, hmid, add_assoc prev (mul (neg a) c),
+        ← add_assoc (mul (neg a) c) (mul t c), add_comm (mul (neg a) c) (mul t c),
+        ← add_assoc prev]
+
 /-- Monic vanishing polynomial `∏_{a ∈ l} (X - a)`. -/
 def vanishPoly : List F → List F
   | [] => [one]
-  | a :: rest => pmul [neg a, one] (vanishPoly rest)
+  | a :: rest => mulLinearStep a (vanishPoly rest) zero
 
 theorem length_vanishPoly : ∀ l : List F, (vanishPoly l).length ≤ l.length + 1
   | [] => Nat.le_refl 1
   | a :: rest => by
-    simp only [vanishPoly, List.length_cons]
-    have ih := length_vanishPoly rest
-    have h := length_pmul_le [neg a, one] (vanishPoly rest) 2 (rest.length + 1)
-      (Nat.le_refl 2) ih (Nat.succ_pos _)
-    omega
+    simp only [vanishPoly, length_mulLinearStep, List.length_cons]
+    exact Nat.succ_le_succ (length_vanishPoly rest)
 
 theorem peval_vanishPoly : ∀ (l : List F) (t : F),
     peval (vanishPoly l) t = l.foldr (fun a acc => mul (sub t a) acc) one
   | [], t => by simp [vanishPoly, peval, mul_zero, add_zero]
   | a :: rest, t => by
-    simp only [vanishPoly, peval_pmul, peval_vanishPoly rest t, List.foldr_cons]
-    congr 1
-    simp only [peval, mul_zero, add_zero, mul_one, add_comm (neg a) t, ← sub_eq_add_neg]
+    simp only [vanishPoly, peval_mulLinearStep, zero_add, peval_vanishPoly rest t, List.foldr_cons]
 
 theorem peval_vanishPoly_eq_zero_of_mem : ∀ {l : List F} {a : F},
     a ∈ l → peval (vanishPoly l) a = zero
@@ -711,6 +730,196 @@ theorem peq_interpPoly_smul {n : Nat} (pts : Fin n → F) (c : F) (v : Fin n →
   | cons j rest ih =>
     intro idx
     simp only [List.foldr_cons, coeff_padd, coeff_psmul, left_distrib, mul_assoc, ih idx]
+
+theorem peq_interpPoly_single {n : Nat} (pts : Fin n → F) (j₀ : Fin n) (v : Fin n → F)
+    (h0 : ∀ j, j ≠ j₀ → v j = zero) :
+    PEq (interpPoly pts v) (psmul (v j₀) (lagPoly pts j₀)) := by
+  unfold interpPoly
+  suffices h : ∀ l : List (Fin n), l.Nodup →
+      PEq (l.foldr (fun j acc => padd (psmul (v j) (lagPoly pts j)) acc) [])
+          (if j₀ ∈ l then psmul (v j₀) (lagPoly pts j₀) else []) by
+    have hfull := h (List.finRange n) (List.nodup_finRange n)
+    simpa [List.mem_finRange] using hfull
+  intro l
+  induction l with
+  | nil => intro _; exact PEq.refl []
+  | cons j rest ih =>
+    intro hnd
+    obtain ⟨hjnot, hnd'⟩ := List.nodup_cons.mp hnd
+    by_cases hjj : j = j₀
+    · subst hjj
+      intro idx
+      simp only [List.foldr_cons, List.mem_cons_self, ↓reduceIte, coeff_padd,
+        (ih hnd') idx, hjnot, coeff_nil, add_zero]
+    · intro idx
+      simp only [List.foldr_cons, List.mem_cons, Ne.symm hjj, false_or, h0 j hjj,
+        coeff_padd, coeff_psmul, zero_mul, zero_add, (ih hnd') idx]
+
+private theorem peval_eq_zero_of_all_zero : ∀ (p : List F) (t : F),
+    (∀ n, coeff p n = zero) → peval p t = zero
+  | [], _, _ => rfl
+  | a :: p, t, h => by
+    have ha : a = zero := h 0
+    have hp : ∀ n, coeff p n = zero := fun n => h (n + 1)
+    simp only [peval, ha, peval_eq_zero_of_all_zero p t hp, mul_zero, add_zero]
+
+private theorem peval_congr : ∀ {p q : List F} (t : F), PEq p q → peval p t = peval q t
+  | [], q, t, h => (peval_eq_zero_of_all_zero q t (fun n => (h n).symm)).symm
+  | p, [], t, h => peval_eq_zero_of_all_zero p t h
+  | a :: p, b :: q, t, h => by
+    have hab : a = b := h 0
+    have hpq : PEq p q := fun n => h (n + 1)
+    simp only [peval, hab, peval_congr t hpq]
+
+/-- Synthetic division of `p` by `(X - a)`: returns `(q, peval p a)` with `q.length ≤ p.length - 1`. -/
+private def divLinear (a : F) : List F → List F × F
+  | [] => ([], zero)
+  | [c] => ([], c)
+  | c :: d :: ds =>
+    let qr := divLinear a (d :: ds)
+    (qr.2 :: qr.1, add c (mul a qr.2))
+
+private theorem divLinear_length_le (a : F) : ∀ p : List F, (divLinear a p).1.length ≤ p.length - 1
+  | [] => Nat.le_refl 0
+  | [_] => Nat.le_refl 0
+  | _ :: d :: ds => by
+    have ih := divLinear_length_le a (d :: ds)
+    simp only [divLinear, List.length_cons] at ih ⊢
+    omega
+
+private theorem divLinear_snd (a : F) : ∀ p : List F, (divLinear a p).2 = peval p a
+  | [] => rfl
+  | [c] => by simp [divLinear, peval, mul_zero, add_zero]
+  | c :: d :: ds => by simp only [divLinear, peval, divLinear_snd a (d :: ds)]
+
+private theorem coeff_pmul_linear_zero (a : F) (q : List F) :
+    coeff (pmul [neg a, one] q) 0 = mul (neg a) (coeff q 0) := by
+  simp only [pmul, coeff_padd, coeff_psmul, coeff_cons_zero, add_zero]
+
+private theorem coeff_pmul_linear_succ (a : F) (q : List F) (n : Nat) :
+    coeff (pmul [neg a, one] q) (n + 1) = add (mul (neg a) (coeff q (n + 1))) (coeff q n) := by
+  simp only [pmul, coeff_padd, coeff_psmul, coeff_cons_succ, one_mul]
+  cases n with
+  | zero => simp only [coeff_cons_zero, add_zero]
+  | succ k => simp only [coeff_cons_succ, coeff_nil, add_zero]
+
+private theorem divLinear_peq (a : F) : ∀ p : List F,
+    PEq p (padd (pmul [neg a, one] (divLinear a p).1) [(divLinear a p).2])
+  | [] => fun n => by
+    cases n with
+    | zero => simp only [divLinear, coeff_padd, coeff_pmul_linear_zero, coeff_nil, coeff_cons_zero, mul_zero, add_zero]
+    | succ k => simp only [divLinear, coeff_padd, coeff_pmul_linear_succ, coeff_nil, coeff_cons_succ, mul_zero, add_zero]
+  | [c] => fun n => by
+    cases n with
+    | zero => simp only [divLinear, coeff_padd, coeff_pmul_linear_zero, coeff_nil, coeff_cons_zero, mul_zero, zero_add]
+    | succ k => simp only [divLinear, coeff_padd, coeff_pmul_linear_succ, coeff_nil, coeff_cons_succ, mul_zero, add_zero]
+  | c :: d :: ds => by
+    have ih := divLinear_peq a (d :: ds)
+    let qr := divLinear a (d :: ds)
+    intro n
+    cases n with
+    | zero =>
+      simp only [divLinear, coeff_cons_zero, coeff_padd, coeff_pmul_linear_zero]
+      change c = add (mul (neg a) qr.2) (add c (mul a qr.2))
+      rw [add_comm c (mul a qr.2), ← add_assoc, ← right_distrib, add_left_neg, zero_mul, zero_add]
+    | succ k =>
+      have ihk := ih k
+      simp only [divLinear, coeff_cons_succ, coeff_padd, coeff_pmul_linear_succ]
+      change coeff (d :: ds) k = add (add (mul (neg a) (coeff qr.1 k)) (coeff (qr.2 :: qr.1) k)) zero
+      rw [add_zero, ihk, coeff_padd]
+      cases k with
+      | zero =>
+        rw [coeff_pmul_linear_zero]
+        rfl
+      | succ m =>
+        rw [coeff_pmul_linear_succ]
+        simp only [coeff_cons_succ, coeff_nil, add_zero]
+        rfl
+
+private theorem peq_zero_of_roots : ∀ (l : List F) (p : List F),
+    l.Nodup → p.length ≤ l.length → (∀ a ∈ l, peval p a = zero) → PEq p []
+  | [], p, _, hlen, _ => by
+    cases p with
+    | nil => exact PEq.refl []
+    | cons _ _ => simp at hlen
+  | a :: rest, p, hnd, hlen, hroots => by
+    obtain ⟨hanot, hnd'⟩ := List.nodup_cons.mp hnd
+    have ha0 : peval p a = zero := hroots a List.mem_cons_self
+    have hdiv := divLinear_peq a p
+    have hr0 : (divLinear a p).2 = zero := (divLinear_snd a p).trans ha0
+    have hmul : PEq p (pmul [neg a, one] (divLinear a p).1) := by
+      intro n
+      have hn := hdiv n
+      rw [hr0, coeff_padd] at hn
+      cases n with
+      | zero => simpa [add_zero] using hn
+      | succ k => simpa [coeff_nil, add_zero] using hn
+    have hq_roots : ∀ b ∈ rest, peval (divLinear a p).1 b = zero := by
+      intro b hb
+      have hba : b ≠ a := fun heq => hanot (heq ▸ hb)
+      have hsub_ne : sub b a ≠ zero := fun hz => hba (eq_of_sub_eq_zero hz)
+      have hpb : peval p b = zero := hroots b (List.mem_cons_of_mem a hb)
+      rw [peval_congr b hmul, peval_pmul] at hpb
+      have hlin : peval [neg a, one] b = sub b a := by
+        simp only [peval, mul_zero, add_zero, mul_one, add_comm (neg a) b, ← sub_eq_add_neg]
+      rw [hlin] at hpb
+      rcases LawfulIntegralDomain.mul_eq_zero _ _ hpb with h1 | h2
+      · exact absurd h1 hsub_ne
+      · exact h2
+    have hq_len : (divLinear a p).1.length ≤ rest.length := by
+      have h1 := divLinear_length_le a p
+      simp only [List.length_cons] at hlen
+      omega
+    have hq0 : PEq (divLinear a p).1 [] := peq_zero_of_roots rest (divLinear a p).1 hnd' hq_len hq_roots
+    intro n
+    rw [hmul n]
+    cases n with
+    | zero => rw [coeff_pmul_linear_zero, hq0 0, coeff_nil, mul_zero]
+    | succ k => rw [coeff_pmul_linear_succ, hq0 (k + 1), hq0 k, coeff_nil, coeff_nil, mul_zero, zero_add]
+
+/-- Uniqueness of degree-`< n` Lagrange interpolation: any list `p` of length `≤ n` matching `v`
+    on all `n` distinct nodes `pts` has the exact same coefficients as `interpPoly pts v`. -/
+theorem peq_interpPoly_of_peval {n : Nat} (pts : Fin n → F)
+    (hinj : ∀ j k : Fin n, pts j = pts k → j = k)
+    (v : Fin n → F) (p : List F) (hlen : p.length ≤ n)
+    (hval : ∀ k : Fin n, peval p (pts k) = v k) :
+    PEq (interpPoly pts v) p := by
+  let d := padd (interpPoly pts v) (pneg p)
+  have hd_len : d.length ≤ ((List.finRange n).map pts).length := by
+    rw [List.length_map, List.length_finRange, length_padd, length_pneg]
+    exact Nat.max_le.mpr ⟨length_interpPoly_le pts v, hlen⟩
+  have hnd : ((List.finRange n).map pts).Nodup := by
+    have hmap : ∀ (xs : List (Fin n)), xs.Nodup → (xs.map pts).Nodup := by
+      intro xs
+      induction xs with
+      | nil => intro _; exact List.nodup_nil
+      | cons x rest ih =>
+        intro hxs
+        obtain ⟨hx, hr⟩ := List.nodup_cons.mp hxs
+        rw [List.map_cons, List.nodup_cons]
+        refine ⟨fun hm => ?_, ih hr⟩
+        obtain ⟨y, hy, hyx⟩ := List.mem_map.mp hm
+        exact hx (hinj y x hyx ▸ hy)
+    exact hmap (List.finRange n) (List.nodup_finRange n)
+  have hroots : ∀ a ∈ (List.finRange n).map pts, peval d a = zero := by
+    intro a ha
+    obtain ⟨k, _, rfl⟩ := List.mem_map.mp ha
+    have hpneg : peval (pneg p) (pts k) = neg (peval p (pts k)) := by
+      clear hd_len hnd hval hlen d
+      induction p with
+      | nil => exact (neg_zero F).symm
+      | cons c cs ih =>
+        simp only [pneg, peval, ih]
+        rw [mul_comm (pts k) (neg (peval cs (pts k))), neg_mul, mul_comm (peval cs (pts k)) (pts k), ← neg_add]
+    show peval (padd (interpPoly pts v) (pneg p)) (pts k) = zero
+    rw [peval_padd, peval_interpPoly pts hinj v k, hpneg, hval k, add_right_neg]
+  have hd0 : PEq d [] := peq_zero_of_roots ((List.finRange n).map pts) d hnd hd_len hroots
+  intro idx
+  have hidx := hd0 idx
+  rw [coeff_padd, coeff_pneg, coeff_nil] at hidx
+  have hsub : sub (coeff (interpPoly pts v) idx) (coeff p idx) = zero := by
+    rw [sub_eq_add_neg]; exact hidx
+  exact eq_of_sub_eq_zero hsub
 
 private def phiLag (m : Modulus F) {n : Nat} (pts : Fin n → F)
     (hn : n ≤ m.low.length) (v : Fin n → F) : K m :=
@@ -993,8 +1202,35 @@ def f2_5ToBinExt : RingHom F2_5 BinExt320 :=
 /-- The indeterminate `X` embedded inside `BinExt320 = GF2_64[Y] / (Y^5 + Y^2 + 1)`. -/
 def binExtX : BinExt320 := (constHom mExt).toFun GF2_64.X
 
+private def f2_5ToBinExtFast (c : F2_5) : BinExt320 :=
+  BinExt320.ofWords
+    (if F2_5.bit c 0 then 1 else 0)
+    (if F2_5.bit c 1 then 1 else 0)
+    (if F2_5.bit c 2 then 1 else 0)
+    (if F2_5.bit c 3 then 1 else 0)
+    (if F2_5.bit c 4 then 1 else 0)
+
+private theorem f2_5ToBinExt_eq_fast : ∀ c : F2_5, f2_5ToBinExt.toFun c = f2_5ToBinExtFast c := by
+  have hall : ∀ c ∈ F2_5.elems, f2_5ToBinExt.toFun c = f2_5ToBinExtFast c := by decide +kernel
+  exact fun c => hall c (F2_5.mem_elems c)
+
+/-- Linear-time `O(|p|)` evaluation of `evalList f2_5ToBinExt binExtX p` using `K.smul mExt GF2_64.X`
+    instead of `K.mul` (`pmul`), eliminating the `5^|p|` call-by-name WHNF thunk blowup in `decide +kernel`. -/
+private def evalBinExtXFast : List F2_5 → BinExt320
+  | [] => zero
+  | c :: cs => add (f2_5ToBinExtFast c) (K.smul mExt GF2_64.X (evalBinExtXFast cs))
+
+private theorem evalList_binExtX_eq_fast : ∀ p : List F2_5,
+    evalList f2_5ToBinExt binExtX p = evalBinExtXFast p
+  | [] => rfl
+  | c :: cs => by
+    simp only [evalList, evalBinExtXFast, evalList_binExtX_eq_fast cs, f2_5ToBinExt_eq_fast c]
+    congr 1
+    exact K.C_mul mExt GF2_64.X (evalBinExtXFast cs)
+
 theorem evalList_m64F2_5_binExt :
     evalList f2_5ToBinExt binExtX m64_F2_5.full = (zero : BinExt320) := by
+  rw [evalList_binExtX_eq_fast]
   decide +kernel
 
 /-- Forward ring homomorphism `K m64_F2_5 →+* BinExt320`. -/
@@ -1232,18 +1468,100 @@ theorem rmfe_96_320_dimensions :
 def basisVec96 (idx : Nat) : Fin 96 → Bool :=
   fun k => decide (k.val = idx)
 
-/-- Encode a packed `(lo : u64, hi : u32)` 96-lane bit vector matching `Rmfe96_320::encode96(lo, hi)`. -/
-def encode96Packed (lo hi : Nat) : BinExt320 :=
-  phi_96_320 fun k =>
-    if k.val < 64 then
-      decide (((lo / (2 ^ k.val)) % 2) = 1)
-    else
-      decide (((hi / (2 ^ (k.val - 64))) % 2) = 1)
+/-- Packed 96-bit boolean vector `(lo : BitVec 64, hi : BitVec 32)` matching `Rmfe96_320::encode96(lo, hi)`. -/
+def packedBits96 (lo : BitVec 64) (hi : BitVec 32) : Fin 96 → Bool :=
+  fun k => if k.val < 64 then lo.getLsbD k.val else hi.getLsbD (k.val - 64)
+
+private theorem phi_96_320_eq_of_witness (a : Fin 96 → Bool) (p : List F2_5)
+    (hlen : p.length ≤ 32)
+    (hval : ∀ k : Fin 32, peval p (pts32 k) = phi_3_5 (fun r : Fin 3 => a ⟨k.val * 3 + r.val, by omega⟩)) :
+    phi_96_320 a = evalBinExtXFast p := by
+  unfold phi_96_320
+  dsimp only [rmfe_96_320_binExt, Rmfe.transport, rmfe_96_320_quot, Rmfe.concat,
+    rmfe_32_64_F2_5, lagrangeRmfe, k64F2_5EquivBinExt]
+  change evalList f2_5ToBinExt binExtX
+    (padZero m64_F2_5.low.length
+      (interpPoly pts32 fun j =>
+        rmfe_3_5.phi fun r => GF2.ofBool (a ⟨j.val * 3 + r.val, by omega⟩))) = evalBinExtXFast p
+  rw [← evalList_binExtX_eq_fast]
+  apply evalList_congr f2_5ToBinExt binExtX
+  refine (peq_padZero m64_F2_5.low.length _).trans ?_
+  exact peq_interpPoly_of_peval pts32 pts32_injective
+    (fun j => phi_3_5 (fun r : Fin 3 => a ⟨j.val * 3 + r.val, by omega⟩)) p hlen hval
+
+private def ofNat5 (x : Nat) : F2_5 :=
+  F2_5.ofBits
+    (decide (x % 2 = 1))
+    (decide ((x / 2) % 2 = 1))
+    (decide ((x / 4) % 2 = 1))
+    (decide ((x / 8) % 2 = 1))
+    (decide ((x / 16) % 2 = 1))
+
+private theorem phi_96_320_kat_check (a : Fin 96 → Bool) (p : List F2_5) (expected : BinExt320)
+    (hlen : p.length ≤ 32)
+    (hval : (List.finRange 32).all (fun k =>
+      decide (peval p (pts32 k) =
+        phi_3_5 (fun r : Fin 3 => a ⟨k.val * 3 + r.val, by omega⟩))) = true)
+    (heval : evalBinExtXFast p = expected) :
+    phi_96_320 a = expected := by
+  have hall : ∀ k : Fin 32,
+      peval p (pts32 k) =
+        phi_3_5 (fun r : Fin 3 => a ⟨k.val * 3 + r.val, by omega⟩) := by
+    intro k
+    have hmem : k ∈ List.finRange 32 := List.mem_finRange k
+    exact of_decide_eq_true (List.all_eq_true.mp hval k hmem)
+  exact (phi_96_320_eq_of_witness a p hlen hall).trans heval
+
+private def katPoly_e0 : List F2_5 :=
+  [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1].map ofNat5
+private def katPoly_e1 : List F2_5 :=
+  [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2].map ofNat5
+private def katPoly_e2 : List F2_5 :=
+  [29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 29].map ofNat5
+private def katPoly_e3 : List F2_5 :=
+  [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1].map ofNat5
+private def katPoly_e4 : List F2_5 :=
+  [0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2].map ofNat5
+private def katPoly_e5 : List F2_5 :=
+  [0, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29].map ofNat5
+private def katPoly_e63 : List F2_5 :=
+  [0, 26, 3, 11, 5, 29, 15, 2, 17, 6, 22, 10, 31, 30, 4, 7, 12, 9, 20, 27, 25, 8, 14, 24, 18, 13, 19, 23, 16, 28, 21, 1].map ofNat5
+private def katPoly_e64 : List F2_5 :=
+  [0, 17, 6, 22, 10, 31, 30, 4, 7, 12, 9, 20, 27, 25, 8, 14, 24, 18, 13, 19, 23, 16, 28, 21, 1, 26, 3, 11, 5, 29, 15, 2].map ofNat5
+private def katPoly_e95 : List F2_5 :=
+  [0, 18, 31, 1, 27, 2, 19, 4, 3, 8, 6, 16, 12, 5, 24, 10, 21, 20, 15, 13, 30, 26, 25, 17, 23, 7, 11, 14, 22, 28, 9, 29].map ofNat5
+private def katPoly_packed : List F2_5 :=
+  [31, 26, 19, 17, 12, 12, 19, 17, 25, 11, 9, 17, 9, 26, 18, 14, 2, 7, 12, 17, 28, 4, 8, 28, 16, 10, 27, 20, 6, 1, 26, 2].map ofNat5
+
+private theorem kat_e0 : phi_96_320 (basisVec96 0) = BinExt320.ofWords 0x80000001 0x0 0x0 0x0 0x0 :=
+  phi_96_320_kat_check _ katPoly_e0 _ (by decide) (by decide +kernel) (by decide +kernel)
+private theorem kat_e1 : phi_96_320 (basisVec96 1) = BinExt320.ofWords 0x0 0x80000001 0x0 0x0 0x0 :=
+  phi_96_320_kat_check _ katPoly_e1 _ (by decide) (by decide +kernel) (by decide +kernel)
+private theorem kat_e2 : phi_96_320 (basisVec96 2) = BinExt320.ofWords 0x80000001 0x0 0x80000001 0x80000001 0x80000001 :=
+  phi_96_320_kat_check _ katPoly_e2 _ (by decide) (by decide +kernel) (by decide +kernel)
+private theorem kat_e3 : phi_96_320 (basisVec96 3) = BinExt320.ofWords 0xfffffffe 0x0 0x0 0x0 0x0 :=
+  phi_96_320_kat_check _ katPoly_e3 _ (by decide) (by decide +kernel) (by decide +kernel)
+private theorem kat_e4 : phi_96_320 (basisVec96 4) = BinExt320.ofWords 0x0 0xfffffffe 0x0 0x0 0x0 :=
+  phi_96_320_kat_check _ katPoly_e4 _ (by decide) (by decide +kernel) (by decide +kernel)
+private theorem kat_e5 : phi_96_320 (basisVec96 5) = BinExt320.ofWords 0xfffffffe 0x0 0xfffffffe 0xfffffffe 0xfffffffe :=
+  phi_96_320_kat_check _ katPoly_e5 _ (by decide) (by decide +kernel) (by decide +kernel)
+private theorem kat_e63 : phi_96_320 (basisVec96 63) =
+    BinExt320.ofWords 0xce1a917c 0x0d48bece 0x6a45f670 0x22fb386a 0x7d9c3522 :=
+  phi_96_320_kat_check _ katPoly_e63 _ (by decide) (by decide +kernel) (by decide +kernel)
+private theorem kat_e64 : phi_96_320 (basisVec96 64) =
+    BinExt320.ofWords 0x7d9c3522 0xce1a917c 0x70d48bec 0x6a45f670 0x22fb386a :=
+  phi_96_320_kat_check _ katPoly_e64 _ (by decide) (by decide +kernel) (by decide +kernel)
+private theorem kat_e95 : phi_96_320 (basisVec96 95) =
+    BinExt320.ofWords 0xc7cd215c 0x1f348576 0xbb1f3484 0xec7cd214 0xb1f34856 :=
+  phi_96_320_kat_check _ katPoly_e95 _ (by decide) (by decide +kernel) (by decide +kernel)
+private theorem kat_packed : phi_96_320 (packedBits96 0xdeadbeefcafebabe#64 0x12345678#32) =
+    BinExt320.ofWords 0x240a1fcd 0xd603e247 0x18b68031 0x46d4b733 0x4d9869cf :=
+  phi_96_320_kat_check _ katPoly_packed _ (by decide) (by decide +kernel) (by decide +kernel)
 
 /-- **Cross-Language Rust ↔ Lean `Rmfe96_320` Known-Answer Parity Theorem (`rmfe_96_320_rust_lean_kat`).**
-Locks little-endian node order (`pts32 1 = 0x01`), canonical basis images `e_0..e_5`, `(lo, hi)`
-word-boundary lanes `e_63, e_64, e_95`, and packed `(0xdeadbeefcafebabe, 0x12345678)` encoding
-bit-for-bit to `crates/dsig-binfield/src/rmfe.rs`. -/
+Locks little-endian node order (`pts32 1 = 0x01`, `pts32 19 = 0x13`), canonical basis images
+`e_0..e_5`, `(lo, hi)` word-boundary lanes `e_63, e_64, e_95`, and full 96-lane packed
+`(0xdeadbeefcafebabe, 0x12345678)` encoding across all 32 nodes bit-for-bit to `rmfe.rs`. -/
 theorem rmfe_96_320_rust_lean_kat :
     pts32 ⟨0, by decide⟩ = F2_5.ofBits false false false false false ∧
     pts32 ⟨1, by decide⟩ = F2_5.ofBits true false false false false ∧
@@ -1260,9 +1578,10 @@ theorem rmfe_96_320_rust_lean_kat :
       BinExt320.ofWords 0x7d9c3522 0xce1a917c 0x70d48bec 0x6a45f670 0x22fb386a ∧
     phi_96_320 (basisVec96 95) =
       BinExt320.ofWords 0xc7cd215c 0x1f348576 0xbb1f3484 0xec7cd214 0xb1f34856 ∧
-    encode96Packed 0xdeadbeefcafebabe 0x12345678 =
-      BinExt320.ofWords 0x240a1fcd 0xd603e247 0x18b68031 0x46d4b733 0x4d9869cf := by
-  decide +kernel
+    phi_96_320 (packedBits96 0xdeadbeefcafebabe#64 0x12345678#32) =
+      BinExt320.ofWords 0x240a1fcd 0xd603e247 0x18b68031 0x46d4b733 0x4d9869cf :=
+  ⟨by decide, by decide, by decide,
+   kat_e0, kat_e1, kat_e2, kat_e3, kat_e4, kat_e5, kat_e63, kat_e64, kat_e95, kat_packed⟩
 
 /-! ## 7. Falsifiers & `#assert_std_axioms` Verification -/
 

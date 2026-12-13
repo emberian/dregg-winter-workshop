@@ -15,6 +15,7 @@ export interface AssetInfo {
 
 export interface NetworkInfo {
   raw: JsonObject;
+  network: string | undefined;
   assets: Partial<Record<AssetKey, AssetInfo>>;
   poolRoot: Uint8Array | undefined;
   poolScope: Uint8Array | undefined;
@@ -85,7 +86,7 @@ export function readNetworkStatus(raw: JsonObject): NetworkInfo {
   if (poolDepth !== 2 && poolDepth !== 12) throw new Error("Daemon returned an unsupported DRGPOOL5 depth.");
   const slot = objectString(raw, "current_slot", "slot");
   return {
-    raw, assets, poolDepth,
+    raw, network, assets, poolDepth,
     poolRoot: optionalBytes32(raw, "current_pool_root", "pool_root"),
     poolScope: optionalBytes32(raw, "pool_scope", "pool5_scope"),
     leafCount: safeCount(raw, "leaf_count", "leaves") ?? 0,

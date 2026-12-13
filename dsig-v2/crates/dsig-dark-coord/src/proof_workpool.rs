@@ -63,7 +63,7 @@ use crate::pq_adaptor_sig::{
     AdaptorError, DrgLinkWitnessEnvelope, PqAdaptorParams, PqPreSignature, PqPublicKey,
     PqSecretKey, PqSignature, PqStatementY, ShortWitness, adapt, extract_witness,
     open_drglink_witness_payload, presign_with_rng, preverify,
-    seal_drglink_witness_payload_with_rng, sign, sign_with_rng, verify,
+    seal_drglink_witness_payload_with_rng, sign, sign_with_rng, verify, verify_presignature,
 };
 
 /// RFC 9861 `TurboSHAKE256` domain separation byte (`0x1F`).
@@ -1149,18 +1149,13 @@ impl AtomicProofExchange {
         if locked.payment_msg != expected_pay_msg {
             return Err(WorkpoolError::SettlementMismatch);
         }
-        if !preverify(
+        let verified = verify_presignature(
             &locked.buyer_pk,
             &locked.payment_msg,
             &offer.statement_y,
             &locked.presig,
-        ) {
-            return Err(WorkpoolError::Adaptor(AdaptorError::PreSignatureInvalid));
-        }
-        let sig = adapt(&locked.presig, witness_y)?;
-        if !verify(&locked.buyer_pk, &locked.payment_msg, &sig) {
-            return Err(WorkpoolError::Adaptor(AdaptorError::SignatureInvalid));
-        }
+        )?;
+        let sig = adapt(&verified, witness_y)?;
         Ok(ClaimedPayment {
             offer_digest,
             payment_msg: locked.payment_msg,
@@ -1707,13 +1702,8 @@ impl BlindDelegatedJob {
                 payment_nonce_base.wrapping_add(idx as u64),
             );
             let presig = presign_with_rng(buyer_sk, &payment_msg, &stmt_y, rng)?;
-            if !preverify(&buyer_sk.pk, &payment_msg, &stmt_y, &presig) {
-                return Err(WorkpoolError::Adaptor(AdaptorError::PreSignatureInvalid));
-            }
-            let claimed_sig = adapt(&presig, &wit_y)?;
-            if !verify(&buyer_sk.pk, &payment_msg, &claimed_sig) {
-                return Err(WorkpoolError::Adaptor(AdaptorError::SignatureInvalid));
-            }
+            let verified = verify_presignature(&buyer_sk.pk, &payment_msg, &stmt_y, &presig)?;
+            let claimed_sig = adapt(&verified, &wit_y)?;
             let ext_y = extract_witness(&presig, &claimed_sig, &stmt_y)?;
             let (opened_seat_plain, _) = open_drglink_witness_payload(&stmt_y, &env, &ext_y)?;
             if opened_seat_plain.len() != 72

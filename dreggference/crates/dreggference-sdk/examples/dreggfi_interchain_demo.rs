@@ -10,12 +10,14 @@ use std::collections::BTreeMap;
 use dreggference_sdk::dreggfi_router::{
     audit_discovery_envelopes_privacy, audit_multichain_conservation, draw_os_bytes,
     generate_foreign_decoy_envelope, os_xof_rng, ChainDomain, ChainShieldedPool,
-    DenominationPolicy, DreggFiClientWallet, EvmAmmAdapter, ExternalLiquidityVenue,
+    DenominationPolicy, DreggFiClientWallet, ExternalLiquidityVenue,
     GaslessInterchainRelayer, InterchainCoWNetter, InterchainDreggFiCoordinator,
-    MultichainLedgerSnapshot, PqTlsnAttestedOtcQuote, PqTlsnOtcAdapter, SolanaAmmAdapter,
+    MultichainLedgerSnapshot, PqTlsnAttestedOtcQuote, PqTlsnOtcAdapter,
+    SimulatedEvmVaultVenue, SimulatedSolanaAmmVenue,
 };
 use dreggference_wire::coreceipt_flash::ShieldedCoReceiptTerms;
 use dreggference_wire::pool5::DrgPool5Note;
+use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_zktls::pqtlsn_bridge::{
     JortsEv80SigningKey, PqGroupPolicy, PqSeatPin, PqSeatScheme, PqTlsnCommittee,
     PqTlsnSeatEndorsement, PqTlsnWireRelease, PqTlsnWireStatement, GROUP_MLKEM1024,
@@ -44,8 +46,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let asset_x = [0xAA; 32]; // SOL (1e6 = 1 SOL)
     let asset_y = [0xBB; 32]; // USDC (1e6 = 1 USDC)
 
-    let mut chain_a_pool = ChainShieldedPool::new(chain_a, 8).map_err(|e| format!("{e:?}"))?;
-    let mut chain_b_pool = ChainShieldedPool::new(chain_b, 8).map_err(|e| format!("{e:?}"))?;
+    let mut chain_a_pool = ChainShieldedPool::new(chain_a, 12).map_err(|e| format!("{e:?}"))?;
+    let mut chain_b_pool = ChainShieldedPool::new(chain_b, 12).map_err(|e| format!("{e:?}"))?;
 
     // 1. 1-Tap FaceID-PRF PQ wallets derived from OS /dev/urandom 32-byte WebAuthn PRF outputs.
     let alice = DreggFiClientWallet::from_os_prf(None).map_err(|e| format!("{e:?}"))?;
@@ -60,8 +62,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // 2. Deposits + Gasless Cross-Chain CoReceipt Submissions.
-    let mut relayer = GaslessInterchainRelayer::new(relayer_wallet.descriptor())
-        .map_err(|e| format!("{e:?}"))?;
+    let mut relayer = GaslessInterchainRelayer::new(
+        relayer_wallet.owner_root(),
+        SolanaSecurityTier::Everyday80,
+    )
+    .map_err(|e| format!("{e:?}"))?;
     relayer.set_min_fee(asset_x, 250_000);
     relayer.set_min_fee(asset_y, 2_000_000);
 
@@ -104,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         linked_context_digest: [0u8; 32],
         nonce: alice_nonce,
     };
-    let (alice_sub, _, _) = alice
+    let (alice_sub, _) = alice
         .build_gasless_coreceipt_submission(
             &chain_a_pool,
             chain_b,
@@ -115,7 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             alice.descriptor(),
             relayer_wallet.owner_root(),
             250_000,
-            6,
+            SolanaSecurityTier::Everyday80,
         )
         .map_err(|e| format!("{e:?}"))?;
 
@@ -138,7 +143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         linked_context_digest: [0u8; 32],
         nonce: bob_nonce,
     };
-    let (bob_sub, _, _) = bob
+    let (bob_sub, _) = bob
         .build_gasless_coreceipt_submission(
             &chain_b_pool,
             chain_a,
@@ -149,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bob.descriptor(),
             relayer_wallet.owner_root(),
             2_000_000,
-            6,
+            SolanaSecurityTier::Everyday80,
         )
         .map_err(|e| format!("{e:?}"))?;
 
@@ -165,8 +170,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         relayer.total_earned_fee(&asset_y),
     );
 
-    // 3. Multi-Venue External Liquidity Adapters (Solana AMM + EVM AMM + pqtlsn (2,3) PQ OTC).
-    let mut sol_amm = SolanaAmmAdapter::new(
+    // 3. Simulated External Liquidity Venues (Solana AMM + EVM Vault + pqtlsn (2,3) PQ OTC).
+    let mut sol_amm = SimulatedSolanaAmmVenue::new(
         "solana-amm-sol-usdc",
         chain_a,
         asset_x,
@@ -180,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sol_pool_id,
     )
     .map_err(|e| format!("{e:?}"))?;
-    let mut evm_amm = EvmAmmAdapter::new(
+    let mut evm_amm = SimulatedEvmVaultVenue::new(
         "evm-base-amm-sol-usdc",
         8_453,
         [0xE1; 20],
@@ -275,13 +280,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .map_err(|e| format!("{e:?}"))?;
 
-    let before_snap = MultichainLedgerSnapshot::capture(
+    let before_snap = MultichainLedgerSnapshot::capture_with_actors(
         &[&chain_a_pool, &chain_b_pool],
         &[&sol_amm, &evm_amm, &pqtlsn_otc],
+        &[relayer.earned_fees()],
     );
 
-    // 4. Execute Interchain Coordinator: Dark CoW 60% + Anti-Correlation Residual 40%.
-    let coordinator = InterchainDreggFiCoordinator::new(DenominationPolicy {
+    // 4. Execute Interchain Coordinator in explicit SimulationMode: Dark CoW 60% + Anti-Correlation Residual 40%.
+    let coordinator = InterchainDreggFiCoordinator::new_in_simulation_mode(DenominationPolicy {
         min_bucket_unit: 1_000_000,
         max_buckets: 12,
         randomized_subsplit_bps: 7_500,
@@ -342,9 +348,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 5. Multichain conservation audit + Sublinear DRGDISC2 FMD wallet sync on Chain B.
-    let after_snap = MultichainLedgerSnapshot::capture(
+    let after_snap = MultichainLedgerSnapshot::capture_with_actors(
         &[&chain_a_pool, &chain_b_pool],
         &[&sol_amm, &evm_amm, &pqtlsn_otc],
+        &[relayer.earned_fees()],
     );
     audit_multichain_conservation(&before_snap, &after_snap).map_err(|e| format!("{e:?}"))?;
     println!("[4] Global multichain balance conservation verified (0 atomic units created/lost).");
@@ -358,7 +365,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         memos.push(m.as_slice());
     }
     let (all_2126, zero_dir_id) = audit_discovery_envelopes_privacy(&alice.dir_id(), &memos);
-    let sync = alice.scan_chain_memos_fmd(&chain_b_pool.pool_scope(), &memos);
+    let sync = alice.scan_chain_memos_fmd(&chain_b_pool, &memos);
     let discovered_total: u64 = sync.discovered_notes.iter().map(|n| n.note.amount).sum();
     println!(
         "[5] DRGDISC2 FMD Sync: scanned {} envelopes in {} us ({:.2} us/env) | skip rate={:.4}% (theoretical {:.4}%) | ML-KEM decaps={} | recovered {} canonical bucketed notes totaling {} micro-USDC | uniform_2126B={} zero_dir_id_leaked={}",

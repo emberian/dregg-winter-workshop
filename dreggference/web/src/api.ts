@@ -17,10 +17,17 @@ export class ApiError extends Error {
   }
 }
 
-const DEFAULT_API = "http://127.0.0.1:47920";
+const DEFAULT_LOCAL_API = "http://127.0.0.1:47920";
+
+function defaultApiBase(): string {
+  if (typeof window !== "undefined" && window.location.protocol === "https:") {
+    return window.location.origin;
+  }
+  return DEFAULT_LOCAL_API;
+}
 
 export function configuredApiBase(): string {
-  const candidate = new URLSearchParams(window.location.search).get("api") ?? DEFAULT_API;
+  const candidate = new URLSearchParams(window.location.search).get("api") ?? defaultApiBase();
   let parsed: URL;
   try {
     parsed = new URL(candidate);
@@ -40,7 +47,7 @@ export class DreggFiApi {
 
   async request(path: string, options: ApiRequestOptions = {}): Promise<JsonObject> {
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), options.timeoutMs ?? 30_000);
+    const timeout = window.setTimeout(() => controller.abort(), options.timeoutMs ?? 180_000);
     try {
       const response = await fetch(`${this.baseUrl}${path}`, {
         method: options.method ?? "GET",
@@ -87,16 +94,42 @@ export class DreggFiApi {
     return this.request("/v1/status");
   }
 
-  sync(afterLeaf = 0): Promise<JsonObject> {
-    return this.request(`/v1/sync?after=${encodeURIComponent(afterLeaf)}`, { timeoutMs: 60_000 });
+  sync(afterLeaf = 0, limit?: number): Promise<JsonObject> {
+    const query = new URLSearchParams({ after: String(afterLeaf) });
+    if (limit !== undefined) query.set("limit", String(limit));
+    return this.request(`/v1/sync?${query.toString()}`, { timeoutMs: 60_000 });
   }
 
   faucet(ownerRoot5: string, asset: string, amount: string): Promise<JsonObject> {
-    return this.request("/v1/faucet", {
+    return this.request("/v1/devnet/faucet", {
       method: "POST",
       body: { ownerRoot5, asset, amount },
       timeoutMs: 120_000,
     });
+  }
+
+  submitOnion(body: JsonObject): Promise<JsonObject> {
+    return this.request("/v1/onion/submit", { method: "POST", body, timeoutMs: 180_000 });
+  }
+
+  wibeCohort(): Promise<JsonObject> {
+    return this.request("/v1/wibe/cohort");
+  }
+
+  wibeDeposit(body: JsonObject): Promise<JsonObject> {
+    return this.request("/v1/wibe/deposit", { method: "POST", body, timeoutMs: 180_000 });
+  }
+
+  wibeClaim(body: JsonObject): Promise<JsonObject> {
+    return this.request("/v1/wibe/claim", { method: "POST", body, timeoutMs: 180_000 });
+  }
+
+  wibeSweepAndGraduate(body: JsonObject): Promise<JsonObject> {
+    return this.request("/v1/wibe/sweep_and_graduate", { method: "POST", body, timeoutMs: 180_000 });
+  }
+
+  rabeMemo(body: JsonObject): Promise<JsonObject> {
+    return this.request("/v1/rabe/memo", { method: "POST", body, timeoutMs: 60_000 });
   }
 
   swap(body: JsonObject): Promise<JsonObject> {

@@ -33,7 +33,7 @@
 
 use core::fmt;
 use core::hint::black_box;
-use dsig_field::keccak::{sha3_256, sha3_512_parts, shake256_parts, Shake128, Shake256};
+use dsig_field::keccak::{sha3_256, sha3_512_parts, shake256_parts, Shake128, Shake256, TurboShake256};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
 
@@ -603,6 +603,44 @@ macro_rules! mlkem_parameter_set {
             }
         }
 
+        #[doc = concat!("Zeroizing prepared shared-matrix encryption context for ", $name, " (`P-05`: samples `y` NTT once across all `S` policy slots).")]
+        pub struct SharedMatrixEncapsContext {
+            core: $crate::mlkem::SharedMatrixEncapsSession<K>,
+            shared_u: [u8; CT_U_BYTES],
+        }
+
+        impl SharedMatrixEncapsContext {
+            #[doc = concat!("Sample ephemeral secret `y` in NTT form once and compute the shared `32 d_u k`-byte header `U`.")]
+            pub fn new(rho: &[u8; 32], r_coins: &[u8; 32]) -> Self {
+                let mut shared_u = [0u8; CT_U_BYTES];
+                let core = $crate::mlkem::SharedMatrixEncapsSession::<K>::new::<DU>(rho, r_coins, &mut shared_u);
+                Self { core, shared_u }
+            }
+
+            #[doc = concat!("Shared `32 d_u k`-byte compressed ciphertext header `U`.")]
+            #[inline]
+            pub fn shared_u(&self) -> &[u8; CT_U_BYTES] {
+                &self.shared_u
+            }
+
+            #[doc = concat!("Compute one `32 d_v`-byte per-slot carrier `v_j` reusing the cached `y` NTT without resampling.")]
+            pub fn encrypt_slot(
+                &self,
+                t_bytes: &[u8; PK_T_BYTES],
+                ev_coins: &[u8; 32],
+                message: &[u8; 32],
+            ) -> Result<[u8; CT_V_BYTES], $Error> {
+                let mut v_out = [0u8; CT_V_BYTES];
+                self.core.encrypt_slot::<DV>(t_bytes, ev_coins, message, &mut v_out)?;
+                Ok(v_out)
+            }
+        }
+
+        #[doc = concat!("Begin a multi-slot shared-matrix ", $name, " encryption session, sampling `y` NTT once for `U` and every `v_j`.")]
+        pub fn begin_shared_encryption(rho: &[u8; 32], r_coins: &[u8; 32]) -> SharedMatrixEncapsContext {
+            SharedMatrixEncapsContext::new(rho, r_coins)
+        }
+
         #[doc = concat!("Compute the shared `32 d_u k`-byte compressed header `U = Compress_du(A(rho)^T r + e_u)` once across all policy slots.")]
         pub fn encrypt_shared_u(rho: &[u8; 32], r_coins: &[u8; 32]) -> [u8; CT_U_BYTES] {
             let mut u_out = [0u8; CT_U_BYTES];
@@ -620,6 +658,30 @@ macro_rules! mlkem_parameter_set {
             let mut v_out = [0u8; CT_V_BYTES];
             $crate::mlkem::encrypt_shared_v::<K, DV>(t_bytes, r_coins, ev_coins, message, &mut v_out)?;
             Ok(v_out)
+        }
+
+        /// Maximum cohort seat count supported by the canonical WIBE `eph_root` Merkle verifier.
+        pub const WIBE_EPH_MAX_SEATS: usize = $crate::mlkem::WIBE_EPH_MAX_SEATS;
+
+        /// Canonical `eph_root` binary Merkle leaf digest (`TurboSHAKE256_0x1F("DRG/WIBE/EPH-LEAF/v1" || u32_le(j) || ek_j)`).
+        pub fn wibe_eph_leaf_digest(seat_idx: usize, ek_eph: &[u8; EK_BYTES]) -> [u8; 32] {
+            $crate::mlkem::wibe_eph_leaf_digest(seat_idx, ek_eph)
+        }
+
+        /// Canonical `eph_root` binary Merkle internal node digest (`TurboSHAKE256_0x1F("DRG/WIBE/EPH-NODE/v1" || left || right)`).
+        pub fn wibe_eph_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+            $crate::mlkem::wibe_eph_node_digest(left, right)
+        }
+
+        /// Canonical constant-time WIBE `eph_root` Merkle proof verifier enforcing `1 <= n_seats <= WIBE_EPH_MAX_SEATS`.
+        pub fn verify_wibe_eph_merkle_proof(
+            eph_root: &[u8; 32],
+            seat_idx: usize,
+            n_seats: usize,
+            ek_eph: &[u8; EK_BYTES],
+            merkle_path: &[[u8; 32]],
+        ) -> bool {
+            $crate::mlkem::verify_wibe_eph_merkle_proof(eph_root, seat_idx, n_seats, ek_eph, merkle_path)
         }
 
         #[doc = concat!("FIPS 203 §7.2 encapsulation key modulus check: every one of the `256 k` 12-bit coefficients of an ", $name, " key is `< 3329`.")]
@@ -799,10 +861,14 @@ impl<const K: usize> AdditiveKeyShare<K> {
 }
 
 /// The joint encapsulation key `ByteEncode_12(sum_i t_hat_i) || rho` of the parties' public
-/// shares ([`AdditiveKeyShare::generate`]). [`MlKemError::InvalidKey`] if a share is not `384 K`
-/// bytes of canonical coefficients.
+/// shares ([`AdditiveKeyShare::generate`]). Rejects empty share lists, non-canonical coefficients,
+/// and all-zero cancelling aggregates (`MlKemError::InvalidKey`). Callers MUST commit to every
+/// party's public share before opening to prevent adaptive rogue-key cancellation.
 #[cfg(feature = "alloc")]
 pub fn combine_encapsulation_key<const K: usize>(rho: &[u8; 32], shares: &[&[u8]]) -> Result<Vec<u8>, MlKemError> {
+    if shares.is_empty() {
+        return Err(MlKemError::InvalidKey);
+    }
     let mut sum: [Poly; K] = core::array::from_fn(|_| Poly::zero());
     for share in shares {
         if share.len() != POLY_BYTES * K {
@@ -814,6 +880,15 @@ pub fn combine_encapsulation_key<const K: usize>(rho: &[u8; 32], shares: &[&[u8]
                 *a = fq_add(*a, b);
             }
         }
+    }
+    let mut non_zero = 0u16;
+    for t in &sum {
+        for &c in &t.0 {
+            non_zero |= c;
+        }
+    }
+    if non_zero == 0 {
+        return Err(MlKemError::InvalidKey);
     }
     let mut ek = vec![0u8; POLY_BYTES * K + 32];
     for (i, t) in sum.iter().enumerate() {
@@ -931,6 +1006,73 @@ impl<const K: usize> SharedRoleCore<K> {
     }
 }
 
+/// Prepared zeroizing shared-matrix K-PKE encryption state that samples `y` in the NTT domain
+/// ONCE and reuses it across the shared header `U` and every policy slot `v_j`.
+pub(crate) struct SharedMatrixEncapsSession<const K: usize> {
+    y: [Poly; K],
+}
+
+impl<const K: usize> Drop for SharedMatrixEncapsSession<K> {
+    fn drop(&mut self) {
+        for p in self.y.iter_mut() {
+            p.zeroize();
+        }
+    }
+}
+
+impl<const K: usize> SharedMatrixEncapsSession<K> {
+    /// Sample ephemeral `y` in NTT form once and write the compressed header `U` into `u_out`.
+    pub(crate) fn new<const DU: usize>(
+        rho: &[u8; 32],
+        r_coins: &[u8; 32],
+        u_out: &mut [u8],
+    ) -> Self {
+        debug_assert_eq!(u_out.len(), 32 * DU * K);
+        let y: [Poly; K] = core::array::from_fn(|i| sample_cbd2_ntt(r_coins, i as u8));
+        let u_stride = 32 * DU;
+        for i in 0..K {
+            let mut u = Poly::zero();
+            for (j, yj) in y.iter().enumerate() {
+                accumulate(&mut u, &sample_matrix(rho, j, i), yj);
+            }
+            inv_ntt(&mut u);
+            let e1 = sample_cbd2(r_coins, (K + i) as u8);
+            for (uc, &ec) in u.0.iter_mut().zip(e1.0.iter()) {
+                *uc = fq_add(*uc, ec);
+            }
+            pack_compressed::<DU>(&u, &mut u_out[u_stride * i..u_stride * (i + 1)]);
+        }
+        Self { y }
+    }
+
+    /// Compute one `32 DV`-byte slot carrier `v_j = Compress_dv(t_j^T r + e_{v,j} + Decompress_1(m))`
+    /// reusing the already-sampled NTT vector `self.y`.
+    pub(crate) fn encrypt_slot<const DV: usize>(
+        &self,
+        t_bytes: &[u8],
+        ev_coins: &[u8; 32],
+        message: &[u8; 32],
+        v_out: &mut [u8],
+    ) -> Result<(), MlKemError> {
+        debug_assert_eq!(t_bytes.len(), POLY_BYTES * K);
+        debug_assert_eq!(v_out.len(), 32 * DV);
+        let mut v = Poly::zero();
+        for i in 0..K {
+            let t = unpack12_checked(&t_bytes[i * POLY_BYTES..(i + 1) * POLY_BYTES])
+                .ok_or(MlKemError::InvalidKey)?;
+            accumulate(&mut v, &t, &self.y[i]);
+        }
+        inv_ntt(&mut v);
+        let e2 = sample_cbd2(ev_coins, 0);
+        let m = unpack_decompressed::<1>(message);
+        for idx in 0..256 {
+            v.0[idx] = fq_add(v.0[idx], fq_add(e2.0[idx], m.0[idx]));
+        }
+        pack_compressed::<DV>(&v, v_out);
+        Ok(())
+    }
+}
+
 /// Compute the shared compressed ciphertext header `U = Compress_du(A(rho)^T r + e_u)` once for
 /// all slots under shared matrix seed `rho` and encryption randomness `r_coins`.
 pub(crate) fn encrypt_shared_u<const K: usize, const DU: usize>(
@@ -938,21 +1080,7 @@ pub(crate) fn encrypt_shared_u<const K: usize, const DU: usize>(
     r_coins: &[u8; 32],
     u_out: &mut [u8],
 ) {
-    debug_assert_eq!(u_out.len(), 32 * DU * K);
-    let y: [Poly; K] = core::array::from_fn(|i| sample_cbd2_ntt(r_coins, i as u8));
-    let u_stride = 32 * DU;
-    for i in 0..K {
-        let mut u = Poly::zero();
-        for (j, yj) in y.iter().enumerate() {
-            accumulate(&mut u, &sample_matrix(rho, j, i), yj);
-        }
-        inv_ntt(&mut u);
-        let e1 = sample_cbd2(r_coins, (K + i) as u8);
-        for (uc, &ec) in u.0.iter_mut().zip(e1.0.iter()) {
-            *uc = fq_add(*uc, ec);
-        }
-        pack_compressed::<DU>(&u, &mut u_out[u_stride * i..u_stride * (i + 1)]);
-    }
+    let _session = SharedMatrixEncapsSession::<K>::new::<DU>(rho, r_coins, u_out);
 }
 
 /// Compute one `32 DV`-byte slot carrier `v_j = Compress_dv(t_j^T r + e_{v,j} + Decompress_1(m))`
@@ -964,21 +1092,137 @@ pub(crate) fn encrypt_shared_v<const K: usize, const DV: usize>(
     message: &[u8; 32],
     v_out: &mut [u8],
 ) -> Result<(), MlKemError> {
-    debug_assert_eq!(t_bytes.len(), POLY_BYTES * K);
-    debug_assert_eq!(v_out.len(), 32 * DV);
-    let y: [Poly; K] = core::array::from_fn(|i| sample_cbd2_ntt(r_coins, i as u8));
-    let mut v = Poly::zero();
-    for i in 0..K {
-        let t = unpack12_checked(&t_bytes[i * POLY_BYTES..(i + 1) * POLY_BYTES])
-            .ok_or(MlKemError::InvalidKey)?;
-        accumulate(&mut v, &t, &y[i]);
+    let session = SharedMatrixEncapsSession::<K> {
+        y: core::array::from_fn(|i| sample_cbd2_ntt(r_coins, i as u8)),
+    };
+    session.encrypt_slot::<DV>(t_bytes, ev_coins, message, v_out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canonical `DRGWIBE1` Ephemeral One-Time `ML-KEM` Merkle Tree Verifier (Single-Source Shared Core).
+// ---------------------------------------------------------------------------------------------
+
+/// RFC 9861 `TurboSHAKE256` domain byte (`0x1F`) used by `DRGWIBE1` `eph_root` trees.
+const WIBE_EPH_TURBOSHAKE_DOMAIN: u8 = 0x1F;
+/// Maximum cohort seat count supported by canonical `DRGWIBE1` `eph_root` Merkle trees (`1..=64`).
+pub const WIBE_EPH_MAX_SEATS: usize = 64;
+
+/// Compute canonical `eph_root` binary Merkle leaf digest:
+/// `TurboSHAKE256_0x1F("DRG/WIBE/EPH-LEAF/v1" || u32_le(seat_idx) || ek_eph)`.
+pub fn wibe_eph_leaf_digest(seat_idx: usize, ek_eph: &[u8]) -> [u8; 32] {
+    debug_assert!(seat_idx < WIBE_EPH_MAX_SEATS);
+    let idx_u32 = u32::try_from(seat_idx).unwrap_or(u32::MAX);
+    let mut h = TurboShake256::new(WIBE_EPH_TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/WIBE/EPH-LEAF/v1");
+    h.absorb_u32(idx_u32);
+    h.absorb(ek_eph);
+    let mut out = [0u8; 32];
+    h.squeeze(&mut out);
+    out
+}
+
+/// Compute canonical `eph_root` binary Merkle internal node digest:
+/// `TurboSHAKE256_0x1F("DRG/WIBE/EPH-NODE/v1" || left || right)`.
+pub fn wibe_eph_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = TurboShake256::new(WIBE_EPH_TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/WIBE/EPH-NODE/v1");
+    h.absorb(left);
+    h.absorb(right);
+    let mut out = [0u8; 32];
+    h.squeeze(&mut out);
+    out
+}
+
+/// Canonical constant-time verifier that `(seat_idx, ek_eph)` opens to `eph_root` inside an
+/// `n_seats`-leaf binary Merkle tree. Strictly enforces `1 <= n_seats <= WIBE_EPH_MAX_SEATS`,
+/// `seat_idx < n_seats`, and checked power-of-two depth (zero overflow/truncation on untrusted input).
+pub fn verify_wibe_eph_merkle_proof(
+    eph_root: &[u8; 32],
+    seat_idx: usize,
+    n_seats: usize,
+    ek_eph: &[u8],
+    merkle_path: &[[u8; 32]],
+) -> bool {
+    if n_seats == 0 || n_seats > WIBE_EPH_MAX_SEATS || seat_idx >= n_seats {
+        return false;
     }
-    inv_ntt(&mut v);
-    let e2 = sample_cbd2(ev_coins, 0);
-    let m = unpack_decompressed::<1>(message);
-    for idx in 0..256 {
-        v.0[idx] = fq_add(v.0[idx], fq_add(e2.0[idx], m.0[idx]));
+    let Some(width) = n_seats.checked_next_power_of_two() else {
+        return false;
+    };
+    let expected_depth = width.trailing_zeros() as usize;
+    if merkle_path.len() != expected_depth {
+        return false;
     }
-    pack_compressed::<DV>(&v, v_out);
-    Ok(())
+    let mut acc = wibe_eph_leaf_digest(seat_idx, ek_eph);
+    let mut idx = seat_idx;
+    for sib in merkle_path {
+        acc = if (idx & 1) == 0 {
+            wibe_eph_node_digest(&acc, sib)
+        } else {
+            wibe_eph_node_digest(sib, &acc)
+        };
+        idx >>= 1;
+    }
+    bool::from(acc.ct_eq(eph_root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mlkem1024;
+
+    #[test]
+    fn shared_matrix_encaps_context_matches_single_slot_encrypt_bit_for_bit() {
+        let rho = [0x17u8; 32];
+        let r_coins = [0x29u8; 32];
+        let message = [0xA5u8; 32];
+        let ctx = mlkem1024::begin_shared_encryption(&rho, &r_coins);
+        assert_eq!(*ctx.shared_u(), mlkem1024::encrypt_shared_u(&rho, &r_coins));
+        for slot in 0..12u8 {
+            let role = mlkem1024::SharedMatrixRoleKey::keygen_with_shared_rho(&rho, &[0x40 + slot; 32]);
+            let ev_coins = [0x80 + slot; 32];
+            let v_cached = ctx.encrypt_slot(role.public_t(), &ev_coins, &message).unwrap();
+            let v_direct = mlkem1024::encrypt_shared_v(role.public_t(), &r_coins, &ev_coins, &message).unwrap();
+            assert_eq!(v_cached, v_direct);
+            assert_eq!(role.decrypt_slot(ctx.shared_u(), &v_cached), message);
+        }
+    }
+
+    #[test]
+    fn combine_encapsulation_key_rejects_empty_and_zero_aggregate() {
+        let rho = [0x11u8; 32];
+        assert_eq!(combine_encapsulation_key::<4>(&rho, &[]), Err(MlKemError::InvalidKey));
+        let zero_share = vec![0u8; POLY_BYTES * 4];
+        assert_eq!(
+            combine_encapsulation_key::<4>(&rho, &[zero_share.as_slice()]),
+            Err(MlKemError::InvalidKey)
+        );
+        // Two cancelling shares summing to zero must also be rejected!
+        let (_, share_a) = AdditiveKeyShare::<4>::generate(&rho, &[0x21u8; 32]);
+        let mut neg_a = vec![0u8; POLY_BYTES * 4];
+        for i in 0..4 {
+            let t = unpack12_checked(&share_a[POLY_BYTES * i..POLY_BYTES * (i + 1)]).unwrap();
+            let mut neg = Poly::zero();
+            for j in 0..256 {
+                neg.0[j] = if t.0[j] == 0 { 0 } else { Q - t.0[j] };
+            }
+            pack12(&neg, &mut neg_a[POLY_BYTES * i..POLY_BYTES * (i + 1)]);
+        }
+        assert_eq!(
+            combine_encapsulation_key::<4>(&rho, &[share_a.as_slice(), neg_a.as_slice()]),
+            Err(MlKemError::InvalidKey)
+        );
+    }
+
+    #[test]
+    fn wibe_eph_merkle_verifier_enforces_seat_caps_without_overflow() {
+        let root = [0x33u8; 32];
+        let ek = [0x44u8; mlkem1024::EK_BYTES];
+        assert!(!mlkem1024::verify_wibe_eph_merkle_proof(&root, 0, 0, &ek, &[]));
+        assert!(!mlkem1024::verify_wibe_eph_merkle_proof(&root, 0, usize::MAX, &ek, &[]));
+        assert!(!mlkem1024::verify_wibe_eph_merkle_proof(&root, 0, WIBE_EPH_MAX_SEATS + 1, &ek, &[]));
+        assert!(!mlkem1024::verify_wibe_eph_merkle_proof(&root, 3, 3, &ek, &[[0u8; 32]; 2]));
+        let single_root = mlkem1024::wibe_eph_leaf_digest(0, &ek);
+        assert!(mlkem1024::verify_wibe_eph_merkle_proof(&single_root, 0, 1, &ek, &[]));
+    }
 }

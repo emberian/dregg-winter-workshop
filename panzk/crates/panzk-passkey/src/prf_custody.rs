@@ -44,7 +44,7 @@
 use std::collections::BTreeSet;
 
 use dregg_tab::{CheckpointedTabPayer, ct_eq_32};
-use dsig_field::keccak::turboshake256;
+use dsig_field::keccak::TurboShake256;
 use dsig_realcrypto::mlkem1024::{
     self, CT_BYTES as MLKEM1024_CT_BYTES, CT_U_BYTES as MLKEM1024_CT_U_BYTES,
     CT_V_BYTES as MLKEM1024_CT_V_BYTES, EK_BYTES as MLKEM1024_EK_BYTES,
@@ -138,13 +138,13 @@ pub const MAX_NOTE_DISCOVERY_PLAINTEXT: usize = MAX_NOTE_DISCOVERY_CIPHERTEXT - 
 /// Maximum guardian count in one `(t, N)` recovery policy.
 pub const MAX_GUARDIANS: usize = 64;
 
+/// Streaming zero-allocation RFC 9861 `TurboSHAKE256` over a slice of fragments (`P-06`).
 fn tshake_into(parts: &[&[u8]], out: &mut [u8]) {
-    let total: usize = parts.iter().map(|p| p.len()).sum();
-    let mut buf = Zeroizing::new(Vec::with_capacity(total));
+    let mut xof = TurboShake256::new(PRF_TURBOSHAKE_DOMAIN);
     for p in parts {
-        buf.extend_from_slice(p);
+        xof.absorb(p);
     }
-    turboshake256(&buf, PRF_TURBOSHAKE_DOMAIN, out);
+    xof.squeeze(out);
 }
 
 fn tshake32(parts: &[&[u8]]) -> [u8; 32] {
@@ -690,8 +690,47 @@ impl Drop for AuditHistoryEntry {
     }
 }
 
+/// Exact 7-byte `DRGPOOL5` note commitment preimage prefix (`"DRGPN5\x01"`, matches `dreggference-wire`).
+pub const POOL5_NOTE_PREIMAGE_TAG: &[u8; 7] = b"DRGPN5\x01";
+
 impl AuditHistoryEntry {
     pub const FIXED_LEN: usize = 1 + 8 + 8 + 32 * 4 + 135 + 4;
+
+    /// Compute the canonical `DRGPOOL5` `note_cm = TurboSHAKE256_0x1F(note_preimage)[0..32]`
+    /// and verify that `note_preimage` starts with `"DRGPN5\x01"`, matches `self.note_cm`, commits to
+    /// `compute_owner_root(pk_prf, &self.guardian_policy_root)` at bytes `[47..79]`, and carries
+    /// non-zero `pool_scope` and `poi_link_commit` (`H-17`).
+    pub fn verify_provenance(&self, pk_prf: &[u8; 32]) -> Result<(), PasskeyError> {
+        if &self.note_preimage[0..7] != POOL5_NOTE_PREIMAGE_TAG {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "audit history note_preimage missing canonical DRGPN5\\x01 prefix".into(),
+            });
+        }
+        if ct_eq_32(&self.pool_scope, &[0u8; 32]) || ct_eq_32(&self.poi_link_commit, &[0u8; 32]) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "audit history pool_scope and poi_link_commit must be non-zero".into(),
+            });
+        }
+        let expected_cm = tshake32(&[&self.note_preimage]);
+        if !ct_eq_32(&expected_cm, &self.note_cm) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "audit history note_cm does not match TurboSHAKE256(note_preimage)".into(),
+            });
+        }
+        let note_owner_root: &[u8; 32] = self.note_preimage[47..79].try_into().unwrap();
+        let expected_owner = compute_owner_root(pk_prf, &self.guardian_policy_root);
+        if !ct_eq_32(&expected_owner, note_owner_root) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "faceid-prf",
+                reason: "audit history note_preimage owner_root does not match (pk_prf, guardian_policy_root)"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
 
     pub fn encode(&self) -> Result<Vec<u8>, PasskeyError> {
         if self.memo.len() > MAX_NOTE_DISCOVERY_PLAINTEXT {
@@ -814,13 +853,19 @@ impl ScopedViewingKey {
     pub const MAX_HISTORY_CIPHERTEXT: usize = AuditHistoryEntry::FIXED_LEN + MAX_NOTE_DISCOVERY_PLAINTEXT;
 
     /// Encrypt and authenticate an [`AuditHistoryEntry`] under `vk_audit` (`DRGAHST2`), enforcing
-    /// `self.scope` and drawing a fresh 24-byte OS CSPRNG nonce on every call (`H5`).
+    /// `self.scope`, semantic note-commitment & owner-root provenance (`H-17`), and drawing a fresh
+    /// 24-byte OS CSPRNG nonce on every call.
+    ///
+    /// Note: `vk_audit` is a symmetric view/MAC key shared with the authorized auditor; it authenticates
+    /// integrity between wallet and auditor and enforces cryptographic note-preimage consistency, but
+    /// third-party non-repudiation requires an external wallet signature or ZK proof.
     pub fn seal_history_entry(&self, entry: &AuditHistoryEntry) -> Result<Vec<u8>, PasskeyError> {
         let nonce = fresh_custody_random_bytes::<AUDIT_NONCE_BYTES>()?;
         self.seal_history_entry_with_nonce(entry, &nonce)
     }
 
-    /// Encrypt and authenticate an [`AuditHistoryEntry`] with an explicit 24-byte nonce.
+    /// Encrypt and authenticate an [`AuditHistoryEntry`] with an explicit 24-byte nonce after
+    /// verifying semantic provenance (`note_cm` and two-branch `owner_root`).
     pub fn seal_history_entry_with_nonce(
         &self,
         entry: &AuditHistoryEntry,
@@ -833,6 +878,7 @@ impl ScopedViewingKey {
                 reason: "audit history entry outside viewing key epoch or direction scope".into(),
             });
         }
+        entry.verify_provenance(&self.pk_prf)?;
         let pt = Zeroizing::new(entry.encode()?);
         let dir_b = [entry.direction as u8];
         let epoch_le = entry.epoch.to_le_bytes();
@@ -979,6 +1025,7 @@ impl ScopedViewingKey {
                 reason: "audit history header/body binding mismatch".into(),
             });
         }
+        entry.verify_provenance(&self.pk_prf)?;
         Ok(entry)
     }
 }
@@ -1573,20 +1620,85 @@ impl GuardianPolicy {
         let v_le = self.min_distinct_vendors.to_le_bytes();
         let pq_b = [u8::from(self.require_conjunctive_pq)];
         let n_le = (self.members.len() as u16).to_le_bytes();
-        let mut pre = Vec::with_capacity(
-            GUARDIAN_POLICY_TAG.len() + 7 + self.members.len() * 32,
-        );
-        pre.extend_from_slice(GUARDIAN_POLICY_TAG);
-        pre.extend_from_slice(&t_le);
-        pre.extend_from_slice(&v_le);
-        pre.extend_from_slice(&pq_b);
-        pre.extend_from_slice(&n_le);
+        let mut xof = TurboShake256::new(PRF_TURBOSHAKE_DOMAIN);
+        xof.absorb(GUARDIAN_POLICY_TAG);
+        xof.absorb(&t_le);
+        xof.absorb(&v_le);
+        xof.absorb(&pq_b);
+        xof.absorb(&n_le);
         for m in &self.members {
-            pre.extend_from_slice(&m.leaf_digest());
+            let leaf = m.leaf_digest();
+            xof.absorb(&leaf);
         }
         let mut out = [0u8; 32];
-        turboshake256(&pre, PRF_TURBOSHAKE_DOMAIN, &mut out);
+        xof.squeeze(&mut out);
         Ok(out)
+    }
+}
+
+/// Verifier-pinned WebAuthn `Statement` policy for Branch-1 `DRGCRED2` guardian recovery (`H-16`),
+/// preventing a prover from downgrading `require_uv`, forging RP ID / origin, or bypassing the
+/// canonical stored sign-count rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryStatementPolicy {
+    pub expected_rp_id: Vec<u8>,
+    pub expected_origin: String,
+    pub require_uv: bool,
+    pub expected_stored_sign_count: u32,
+}
+
+impl RecoveryStatementPolicy {
+    /// Strict production default: pins exact `rp_id`, `origin`, `require_uv = true`, and
+    /// `stored_sign_count = 0`.
+    pub fn strict(rp_id: impl Into<Vec<u8>>, origin: impl Into<String>) -> Self {
+        Self {
+            expected_rp_id: rp_id.into(),
+            expected_origin: origin.into(),
+            require_uv: true,
+            expected_stored_sign_count: 0,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PasskeyError> {
+        if self.expected_rp_id.is_empty() || self.expected_origin.is_empty() {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "guardian-recovery",
+                reason: "RecoveryStatementPolicy must pin non-empty rp_id and origin".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn check_statement(&self, stmt: &Statement) -> Result<(), PasskeyError> {
+        self.validate()?;
+        if stmt.rp_id != self.expected_rp_id {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "guardian-recovery",
+                reason: "DRGCRED2 statement rp_id does not match RecoveryStatementPolicy".into(),
+            });
+        }
+        if stmt.origin != self.expected_origin {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "guardian-recovery",
+                reason: "DRGCRED2 statement origin does not match RecoveryStatementPolicy".into(),
+            });
+        }
+        if self.require_uv && !stmt.require_uv {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "guardian-recovery",
+                reason: "DRGCRED2 statement must enforce User Verification (require_uv == true)".into(),
+            });
+        }
+        if stmt.stored_sign_count != self.expected_stored_sign_count {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "guardian-recovery",
+                reason: format!(
+                    "DRGCRED2 statement stored_sign_count {} != pinned {}",
+                    stmt.stored_sign_count, self.expected_stored_sign_count
+                ),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1658,6 +1770,7 @@ pub fn verify_owner_branch1_guardian_recovery<F>(
     expected_owner_root: &[u8; 32],
     pk_prf: &[u8; 32],
     policy: &GuardianPolicy,
+    stmt_policy: &RecoveryStatementPolicy,
     action_digest: &[u8; 32],
     approvals: &[GuardianRecoveryApproval],
     verify_pq_sig: F,
@@ -1665,6 +1778,7 @@ pub fn verify_owner_branch1_guardian_recovery<F>(
 where
     F: Fn(&[u8; 32], &[u8; 32], &[u8]) -> bool,
 {
+    stmt_policy.validate()?;
     if ct_eq_32(action_digest, &[0u8; 32]) {
         return Err(PasskeyError::Rejected {
             coprocessor: "guardian-recovery",
@@ -1717,6 +1831,7 @@ where
                     reason: format!("guardian {idx} requires a DRGCRED2 passkey proof"),
                 });
             };
+            stmt_policy.check_statement(stmt)?;
             if !ct_eq_32(&stmt.key_commitment, &expected_kc) {
                 return Err(PasskeyError::Rejected {
                     coprocessor: "guardian-recovery",
@@ -1806,8 +1921,8 @@ pub const WIBE_EPH_LEAF_TAG: &[u8] = b"DRG/WIBE/EPH-LEAF/v1";
 pub const WIBE_EPH_PAD_TAG: &[u8] = b"DRG/WIBE/EPH-PAD/v1";
 /// Domain tag for `eph_root` binary Merkle internal nodes.
 pub const WIBE_EPH_NODE_TAG: &[u8] = b"DRG/WIBE/EPH-NODE/v1";
-/// Maximum cohort seat count supported by [`derive_wibe_ephemeral_kem_tree`].
-pub const WIBE_MAX_SEATS: usize = 64;
+/// Maximum cohort seat count supported by [`derive_wibe_ephemeral_kem_tree`] (shared single source).
+pub const WIBE_MAX_SEATS: usize = mlkem1024::WIBE_EPH_MAX_SEATS;
 
 /// Versioned wire magic for Zero-PKG `< 4 KB` Registered Multi-Slot Policy KEM envelopes (`8 B`).
 pub const AUTHMESH_RABE1_MAGIC: &[u8; 8] = b"DRGRABE1";
@@ -1840,18 +1955,18 @@ pub const AUTHMESH_RABE1_SLOT_BYTES: usize = 2 + MLKEM1024_CT_V_BYTES;
 /// Fixed base overhead of a `DRGRABE1` envelope: `magic(8) + policy_id(32) + slot_count(2) + flags(2) + shared_u(1408) + siv_tag(32) = 1,484 B`.
 pub const AUTHMESH_RABE1_BASE_BYTES: usize = 8 + 32 + 2 + 2 + MLKEM1024_CT_U_BYTES + 32;
 
-/// Compute canonical `eph_root` binary Merkle leaf digest `TurboSHAKE256("DRG/WIBE/EPH-LEAF/v1" || u32_le(j) || ek_j)`.
+/// Compute canonical `eph_root` binary Merkle leaf digest (delegated to single-source `dsig_realcrypto::mlkem1024`).
 pub fn wibe_eph_leaf_digest(seat_idx: usize, ek_eph: &[u8; MLKEM1024_EK_BYTES]) -> [u8; 32] {
-    let idx_le = (seat_idx as u32).to_le_bytes();
-    tshake32(&[WIBE_EPH_LEAF_TAG, &idx_le, ek_eph])
+    mlkem1024::wibe_eph_leaf_digest(seat_idx, ek_eph)
 }
 
-/// Compute canonical `eph_root` binary Merkle internal node digest.
+/// Compute canonical `eph_root` binary Merkle internal node digest (delegated to single-source `dsig_realcrypto::mlkem1024`).
 pub fn wibe_eph_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    tshake32(&[WIBE_EPH_NODE_TAG, left, right])
+    mlkem1024::wibe_eph_node_digest(left, right)
 }
 
-/// Verify that `(seat_idx, ek_eph)` opens to `eph_root` inside an `n_seats`-leaf binary Merkle tree.
+/// Verify that `(seat_idx, ek_eph)` opens to `eph_root` inside an `n_seats`-leaf binary Merkle tree
+/// (delegated to single-source `dsig_realcrypto::mlkem1024`, enforcing `1..=WIBE_MAX_SEATS` without overflow).
 pub fn verify_wibe_eph_merkle_proof(
     eph_root: &[u8; 32],
     seat_idx: usize,
@@ -1859,25 +1974,7 @@ pub fn verify_wibe_eph_merkle_proof(
     ek_eph: &[u8; MLKEM1024_EK_BYTES],
     merkle_path: &[[u8; 32]],
 ) -> bool {
-    if n_seats == 0 || seat_idx >= n_seats {
-        return false;
-    }
-    let width = n_seats.next_power_of_two();
-    let expected_depth = width.trailing_zeros() as usize;
-    if merkle_path.len() != expected_depth {
-        return false;
-    }
-    let mut acc = wibe_eph_leaf_digest(seat_idx, ek_eph);
-    let mut idx = seat_idx;
-    for sib in merkle_path {
-        acc = if (idx & 1) == 0 {
-            wibe_eph_node_digest(&acc, sib)
-        } else {
-            wibe_eph_node_digest(sib, &acc)
-        };
-        idx >>= 1;
-    }
-    ct_eq_32(&acc, eph_root)
+    mlkem1024::verify_wibe_eph_merkle_proof(eph_root, seat_idx, n_seats, ek_eph, merkle_path)
 }
 
 /// Recipient's one-time per-seat FIPS 203 `ML-KEM-1024` ephemeral key tree for a single `DRGWIBE1`
@@ -1885,7 +1982,7 @@ pub fn verify_wibe_eph_merkle_proof(
 /// culprit seat `i`'s `64 B` seed while keeping every honest seat `j != i` unexposed).
 pub struct WibeEphemeralKemTree {
     pub claim_nonce: [u8; 32],
-    pub n_seats: usize,
+    n_seats: usize,
     pub eph_root: [u8; 32],
     seeds: Vec<Zeroizing<[u8; 64]>>,
     decaps_keys: Vec<MlKem1024DecapsKey>,
@@ -1893,6 +1990,11 @@ pub struct WibeEphemeralKemTree {
 }
 
 impl WibeEphemeralKemTree {
+    /// Immutable cohort seat count committed in this ephemeral key tree (`1..=WIBE_MAX_SEATS`).
+    #[inline]
+    pub fn n_seats(&self) -> usize {
+        self.n_seats
+    }
     /// Public `1,568 B` FIPS 203 `ML-KEM-1024` encapsulation key for seat `seat_idx`.
     pub fn encapsulation_key(&self, seat_idx: usize) -> Result<&[u8; MLKEM1024_EK_BYTES], PasskeyError> {
         self.decaps_keys
@@ -2268,20 +2370,18 @@ fn rabe1_envelope_header_digest(
     shared_u: &[u8; MLKEM1024_CT_U_BYTES],
     slots: &[Rabe1PolicySlot],
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(
-        8 + 32 + 4 + MLKEM1024_CT_U_BYTES + slots.len() * AUTHMESH_RABE1_SLOT_BYTES,
-    );
-    buf.extend_from_slice(AUTHMESH_RABE1_MAGIC);
-    buf.extend_from_slice(policy_id);
-    buf.extend_from_slice(&slot_count.to_le_bytes());
-    buf.extend_from_slice(&flags.to_le_bytes());
-    buf.extend_from_slice(shared_u);
+    let mut xof = TurboShake256::new(PRF_TURBOSHAKE_DOMAIN);
+    xof.absorb(AUTHMESH_RABE1_MAGIC);
+    xof.absorb(policy_id);
+    xof.absorb(&slot_count.to_le_bytes());
+    xof.absorb(&flags.to_le_bytes());
+    xof.absorb(shared_u);
     for slot in slots {
-        buf.extend_from_slice(&slot.hint_tag);
-        buf.extend_from_slice(&slot.v_ct);
+        xof.absorb(&slot.hint_tag);
+        xof.absorb(&slot.v_ct);
     }
     let mut out = [0u8; 32];
-    turboshake256(&buf, PRF_TURBOSHAKE_DOMAIN, &mut out);
+    xof.squeeze(&mut out);
     out
 }
 
@@ -2361,12 +2461,15 @@ pub fn seal_authmesh_rabe1_with_seed(
     };
     let (k_cap, r_coins) = rabe1_fo_derive(m_rand, policy_id, s as u16, flags);
     let rho = authmesh_mlkem1024_rho();
-    let shared_u = mlkem1024::encrypt_shared_u(&rho, &r_coins);
+    // P-05: sample `y` NTT ONCE across `shared_u` and all `S` slots.
+    let enc_ctx = mlkem1024::begin_shared_encryption(&rho, &r_coins);
+    let shared_u = *enc_ctx.shared_u();
 
     let mut slots = Vec::with_capacity(s);
     for r in recipients {
         let ev_coins = rabe1_ev_coins(&r_coins, &r.public_t);
-        let v_ct = mlkem1024::encrypt_shared_v(&r.public_t, &r_coins, &ev_coins, m_rand)
+        let v_ct = enc_ctx
+            .encrypt_slot(&r.public_t, &ev_coins, m_rand)
             .map_err(|e| PasskeyError::Rejected {
                 coprocessor: "authmesh-rabe1",
                 reason: format!("DRGRABE1 slot encryption failed: {e}"),
@@ -2381,12 +2484,9 @@ pub fn seal_authmesh_rabe1_with_seed(
     padded[0..2].copy_from_slice(&(plaintext.len() as u16).to_le_bytes());
     padded[2..2 + plaintext.len()].copy_from_slice(plaintext);
 
-    let mut stream = Zeroizing::new(vec![0u8; padded_len]);
-    tshake_into(&[AUTHMESH_RABE1_STREAM_TAG, &*k_cap, &header_digest], &mut stream);
-    let mut ciphertext = Vec::with_capacity(padded_len);
-    for (&p, &k) in padded.iter().zip(stream.iter()) {
-        ciphertext.push(p ^ k);
-    }
+    // H-18: true plaintext-first SIV — compute `siv_tag` over plaintext first, then derive the
+    // keystream from `(k_cap, header_digest, siv_tag)` so repeated deterministic seeds on distinct
+    // plaintexts never reuse a keystream!
     let len_le = (padded_len as u64).to_le_bytes();
     let siv_tag = tshake32(&[
         AUTHMESH_RABE1_SIV_TAG,
@@ -2395,6 +2495,15 @@ pub fn seal_authmesh_rabe1_with_seed(
         &len_le,
         &padded,
     ]);
+    let mut stream = Zeroizing::new(vec![0u8; padded_len]);
+    tshake_into(
+        &[AUTHMESH_RABE1_STREAM_TAG, &*k_cap, &header_digest, &siv_tag],
+        &mut stream,
+    );
+    let mut ciphertext = Vec::with_capacity(padded_len);
+    for (&p, &k) in padded.iter().zip(stream.iter()) {
+        ciphertext.push(p ^ k);
+    }
 
     Ok(AuthmeshRabe1Envelope {
         policy_id: *policy_id,
@@ -2428,7 +2537,10 @@ fn open_rabe1_payload_with_key(
         &env.slots,
     );
     let mut stream = Zeroizing::new(vec![0u8; ct_len]);
-    tshake_into(&[AUTHMESH_RABE1_STREAM_TAG, k_cap, &header_digest], &mut stream);
+    tshake_into(
+        &[AUTHMESH_RABE1_STREAM_TAG, k_cap, &header_digest, &env.siv_tag],
+        &mut stream,
+    );
     let mut padded = Zeroizing::new(Vec::with_capacity(ct_len));
     for (&c, &k) in env.ciphertext.iter().zip(stream.iter()) {
         padded.push(c ^ k);
@@ -2494,14 +2606,12 @@ pub fn open_authmesh_rabe1(
         }
         let m_rand = Zeroizing::new(role_key.inner.decrypt_slot(&env.shared_u, &slot.v_ct));
         let (k_cap, r_coins) = rabe1_fo_derive(&m_rand, &env.policy_id, s as u16, env.flags);
-        let u_check = mlkem1024::encrypt_shared_u(&rho, &r_coins);
+        let enc_ctx = mlkem1024::begin_shared_encryption(&rho, &r_coins);
         let ev_coins = rabe1_ev_coins(&r_coins, role_key.public_t());
-        let Ok(v_check) =
-            mlkem1024::encrypt_shared_v(role_key.public_t(), &r_coins, &ev_coins, &m_rand)
-        else {
+        let Ok(v_check) = enc_ctx.encrypt_slot(role_key.public_t(), &ev_coins, &m_rand) else {
             continue;
         };
-        if !mlkem1024::ct_eq_full_bytes(&u_check, &env.shared_u)
+        if !mlkem1024::ct_eq_full_bytes(enc_ctx.shared_u(), &env.shared_u)
             || !mlkem1024::ct_eq_full_bytes(&v_check, &slot.v_ct)
         {
             continue;
@@ -2795,6 +2905,7 @@ mod tests {
             )),
         };
 
+        let stmt_policy = RecoveryStatementPolicy::strict(b"pay.dregg.online", "https://pay.dregg.online");
         let ok_approvals = vec![
             mk_approval(0, [0xA1u8; 32]),
             mk_approval(1, [0xA2u8; 32]),
@@ -2804,11 +2915,38 @@ mod tests {
             &owner_root,
             &custody.pk_prf(),
             &policy,
+            &stmt_policy,
             &action_digest,
             &ok_approvals,
             verify_test_pq_mac,
         )
         .unwrap();
+
+        // H-16 negative tests: RecoveryStatementPolicy MUST reject UP-only (`require_uv = false`),
+        // wrong RP ID, wrong origin, and non-zero `stored_sign_count` before accepting any passkey!
+        let base_stmt = Statement {
+            base: 0,
+            rp_id: b"pay.dregg.online".to_vec(),
+            challenge: vec![0x11; 32],
+            origin: "https://pay.dregg.online".to_string(),
+            stored_sign_count: 0,
+            require_uv: true,
+            key_commitment: [0x22; 32],
+            cdj_len: 128,
+        };
+        assert!(stmt_policy.check_statement(&base_stmt).is_ok());
+        let mut up_only = base_stmt.clone();
+        up_only.require_uv = false;
+        assert!(stmt_policy.check_statement(&up_only).is_err(), "UP-only recovery statement must fail");
+        let mut wrong_rp = base_stmt.clone();
+        wrong_rp.rp_id = b"evil.example".to_vec();
+        assert!(stmt_policy.check_statement(&wrong_rp).is_err());
+        let mut wrong_origin = base_stmt.clone();
+        wrong_origin.origin = "https://evil.example".to_string();
+        assert!(stmt_policy.check_statement(&wrong_origin).is_err());
+        let mut nonzero_cnt = base_stmt;
+        nonzero_cnt.stored_sign_count = 1;
+        assert!(stmt_policy.check_statement(&nonzero_cnt).is_err());
 
         // Only 2 distinct vendors (indices 0, 4 both AppleSecureEnclave + index 1 AndroidTitan)
         // must be rejected even though count == 3 == threshold!
@@ -2821,6 +2959,7 @@ mod tests {
             &owner_root,
             &custody.pk_prf(),
             &policy,
+            &stmt_policy,
             &action_digest,
             &low_diversity,
             verify_test_pq_mac,
@@ -2837,6 +2976,7 @@ mod tests {
             &owner_root,
             &custody.pk_prf(),
             &policy,
+            &stmt_policy,
             &action_digest,
             &dup_approvals,
             verify_test_pq_mac,
@@ -2848,6 +2988,7 @@ mod tests {
             &owner_root,
             &custody.pk_prf(),
             &policy,
+            &stmt_policy,
             &action_digest,
             &ok_approvals[..2],
             verify_test_pq_mac,
@@ -2949,15 +3090,25 @@ mod tests {
         assert!(vk.verify_note_owner_root(&guard_root, &owner_root));
         assert!(!vk.verify_note_owner_root(&[0x92u8; 32], &owner_root));
 
+        // Build a canonical 135 B DRGPOOL5 note preimage committing to `owner_root`.
+        let mut valid_preimage = [0u8; 135];
+        valid_preimage[0..7].copy_from_slice(POOL5_NOTE_PREIMAGE_TAG);
+        valid_preimage[7..39].copy_from_slice(&[0x55u8; 32]); // asset_id
+        valid_preimage[39..47].copy_from_slice(&50_000_000u64.to_le_bytes()); // amount
+        valid_preimage[47..79].copy_from_slice(&owner_root); // owner_root
+        valid_preimage[79..111].copy_from_slice(&[0u8; 32]); // app_tag
+        valid_preimage[111..135].copy_from_slice(&[0x77u8; 24]); // salt
+        let valid_cm = tshake32(&[&valid_preimage]);
+
         let entry_in = AuditHistoryEntry {
             direction: AuditNoteDirection::Incoming,
             epoch: 150,
             leaf_idx: 7,
             pool_scope: [0x11u8; 32],
-            note_cm: [0x22u8; 32],
+            note_cm: valid_cm,
             guardian_policy_root: guard_root,
             poi_link_commit: [0x33u8; 32],
-            note_preimage: [0x44u8; 135],
+            note_preimage: valid_preimage,
             memo: b"salary-invoice-2026-12".to_vec(),
         };
         let sealed = vk.seal_history_entry(&entry_in).unwrap();
@@ -2968,6 +3119,17 @@ mod tests {
             "audit history exports must use fresh random nonces (H5.C)"
         );
         assert_eq!(vk.open_history_entry(&sealed).unwrap(), entry_in);
+
+        // H-17 negative test: inconsistent note_cm / note_preimage or wrong owner_root MUST fail
+        // both sealing and opening!
+        let mut bad_cm_entry = entry_in.clone();
+        bad_cm_entry.note_cm[0] ^= 0xFF;
+        assert!(vk.seal_history_entry(&bad_cm_entry).is_err());
+        let mut bad_owner_entry = entry_in.clone();
+        bad_owner_entry.note_preimage[47] ^= 0x01;
+        bad_owner_entry.note_cm = tshake32(&[&bad_owner_entry.note_preimage]);
+        assert!(vk.seal_history_entry(&bad_owner_entry).is_err());
+        assert!(bad_owner_entry.verify_provenance(&custody.pk_prf()).is_err());
 
         // L2 tooth: oversized u32::MAX ct_len in header fails closed without overflow or allocation!
         let mut huge_len_hdr = sealed.clone();
@@ -3093,5 +3255,23 @@ mod tests {
         let mut thirteen = role_pks.clone();
         thirteen.push(outsider.public_key());
         assert!(seal_authmesh_rabe1(&policy_id, &thirteen, payload, false).is_err());
+
+        // H-18 repeated-seed true-SIV refuter: reusing the exact same `m_rand` on two equal-length
+        // plaintexts MUST produce independent keystreams (`ct1 XOR ct2 != pt1 XOR pt2`)!
+        let fixed_m = [0x99u8; 32];
+        let pt1 = b"AAAA_SECRET_GRANT_PAYLOAD_000001";
+        let pt2 = b"BBBB_SECRET_GRANT_PAYLOAD_000002";
+        let env1 = seal_authmesh_rabe1_with_seed(&policy_id, &role_pks[..2], pt1, false, &fixed_m).unwrap();
+        let env2 = seal_authmesh_rabe1_with_seed(&policy_id, &role_pks[..2], pt2, false, &fixed_m).unwrap();
+        assert_ne!(env1.siv_tag, env2.siv_tag);
+        let ct_xor: Vec<u8> = env1.ciphertext[2..2 + pt1.len()]
+            .iter()
+            .zip(&env2.ciphertext[2..2 + pt2.len()])
+            .map(|(a, b)| a ^ b)
+            .collect();
+        let pt_xor: Vec<u8> = pt1.iter().zip(pt2.iter()).map(|(a, b)| a ^ b).collect();
+        assert_ne!(ct_xor, pt_xor, "H-18 true SIV must prevent keystream reuse on repeated m_rand");
+        assert_eq!(open_authmesh_rabe1(&role_kps[0], &env1).unwrap().as_slice(), pt1);
+        assert_eq!(open_authmesh_rabe1(&role_kps[0], &env2).unwrap().as_slice(), pt2);
     }
 }

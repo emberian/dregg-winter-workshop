@@ -45,11 +45,12 @@ pub use panzk_passkey::delegation::{
 pub use panzk_passkey::prf_custody::{
     ACTION_HINT_NONCE_BYTES, ACTION_HINT_SEALED_LEN, FaceIdPrfCustody, GuardianMember,
     GuardianPolicy, GuardianRecoveryApproval, GuardianVendor, NoteDiscoveryEnvelope,
-    PrfDirectoryEntry, PrfRotationSalts, compute_dir_id, compute_owner_root, derive_pk_prf,
-    guardian_recovery_challenge, open_audit_note_opening, prf_master_salt,
-    seal_audit_note_opening, seal_audit_note_opening_with_nonce, seal_note_discovery,
-    seal_note_discovery_with_fixed_seed_for_testing, seal_note_discovery_with_host_entropy,
-    verify_owner_branch0_fast_path, verify_owner_branch1_guardian_recovery,
+    PrfDirectoryEntry, PrfRotationSalts, RecoveryStatementPolicy, compute_dir_id,
+    compute_owner_root, derive_pk_prf, guardian_recovery_challenge, open_audit_note_opening,
+    prf_master_salt, seal_audit_note_opening, seal_audit_note_opening_with_nonce,
+    seal_note_discovery, seal_note_discovery_with_fixed_seed_for_testing,
+    seal_note_discovery_with_host_entropy, verify_owner_branch0_fast_path,
+    verify_owner_branch1_guardian_recovery,
 };
 use panzk_xorand::blake3::{blake3_hash, blake3_keyed_hash};
 pub use qsag_core::belt_latch::{

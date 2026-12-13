@@ -12,17 +12,19 @@
 //!    clearing (`dsig_dark_coord::dark_fba` + [`DarkFbaSettlement`]) *first*, matching opposing
 //!    shielded intents internally with **zero** public DEX footprint before touching any external
 //!    AMM or OTC desk.
-//! 3. **Multi-Venue External Liquidity Adapters:** Routes strictly the unnetted residual across
-//!    [`SolanaAmmAdapter`] (atomic `DRGPOOL5` flash-fill instruction synthesis),
-//!    [`EvmAmmAdapter`] (EVM multichain vault settlement digest + reserve conservation), and
-//!    [`PqTlsnOtcAdapter`] (general `(t, N)` post-quantum notary-committee `pqtlsn/statement` v1
-//!    attested fiat/OTC quotes with classical TLS downgrade refusal and `DRGLINK/BUS/v1` binding).
+//! 3. **External Liquidity Venues:** Routes strictly the unnetted residual across external venues
+//!    returning typed [`VenueEvidence`] (`ConfirmedOnChain` / `AttestedPqTlsnOtc` vs. explicit
+//!    test-only [`SimulatedSolanaAmmVenue`] / [`SimulatedEvmVaultVenue`] carrying
+//!    `VenueEvidence::SimulatedForTesting`, rejected unless the coordinator is explicitly
+//!    constructed in [`CoordinatorExecutionMode::SimulationMode`]), plus [`PqTlsnOtcAdapter`]
+//!    (general `(t, N)` post-quantum notary-committee `pqtlsn/statement` v1 attested quotes with
+//!    unique per-execution receipts and `DRGLINK/BUS/v1` binding).
 //! 4. **1-Tap FaceID-PRF Client & Gasless Relayer ([`DreggFiClientWallet`],
 //!    [`GaslessInterchainRelayer`]):** Derives post-quantum spend/viewing/`ML-KEM-1024` keys from
 //!    32-byte WebAuthn `prf` secrets, submits gasless cross-chain `ShieldedCoReceipt` swaps paying
 //!    relayer fees strictly via in-circuit shielded notes, and synchronizes Chain B proceeds via
-//!    `DRGDISC2` 2-byte ephemeral blinded FMD hints (`99.9985%` skip rate before `ML-KEM-1024`
-//!    decapsulation).
+//!    linear `DRGDISC2` scanning with 2-byte ephemeral blinded FMD hints (`~99.9985%` ML-KEM
+//!    decapsulation avoidance) + pool-scope & leaf-inclusion verification.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
@@ -31,7 +33,7 @@ use dregg_onion::hornet::{
     generate_worker_keypair, open_worker_payload_anonymous, seal_worker_payload_anonymous,
     AffineBackwardPacket, AffineSurbEnvelope, AffineSurbMode, AffineSurbState, ClientCircuit,
     CompactForwardPacket, RelayNode, TickDedupSet, WorkerKeypair, WorkerPublicKey,
-    AFFINE_SURB_LEN_1MAC, HOPS, SURB_E2E_TAG_LEN,
+    AFFINE_SURB_LEN_1MAC, AFFINE_SURB_LEN_2MAC, HOPS, SURB_E2E_TAG_LEN,
 };
 use dreggference_wire::coreceipt_flash::{
     bus_port_commitment, coreceipt_fill_bus_words_80b, coreceipt_fill_key,
@@ -42,8 +44,9 @@ use dreggference_wire::coreceipt_flash::{
 use dreggference_wire::interchain::{evm_pool_scope, layerless_spine_scope, pqtlsn_rail_scope};
 use dreggference_wire::pool5::{
     pool5_nullifier, pool5_scope, DrgPool5Note, Pool5Error, SparsePool5Tree,
-    POOL5_NOTE_PREIMAGE_LEN,
+    POOL5_NOTE_PREIMAGE_LEN, POOL5_RECENT_ROOTS_CAP,
 };
+use dreggference_wire::anon_pool::{CHECKPOINT_INTERVAL, CHECKPOINT_ROOTS_CAP};
 use dreggference_wire::pool5_joinsplit::{
     pool5_joinsplit_vk, prove_pool5_joinsplit, verify_pool5_joinsplit, Pool5JoinSplitInput,
     Pool5JoinSplitPublic, Pool5JoinSplitRelayerTerms, Pool5JoinSplitWitness,
@@ -85,11 +88,11 @@ use zeroize::Zeroizing;
 
 use crate::coreceipt_flash::build_atomic_flash_fill_instructions;
 
-/// Canonical wire magic for a `DRGPOOL5` note-discovery payload inside a `DRGDISC2` envelope.
-/// Matches `panzk_passkey_wasm::pool5::POOL5_MEMO_MAGIC` byte-for-byte.
-pub const DREGGFI_MEMO_MAGIC: &[u8; 8] = b"DRGPM5\x01\0";
-/// Fixed prefix bytes of a `DRGPM5` memo payload: `magic(8) || note_preimage(135) || leaf_idx(8)`.
-pub const DREGGFI_MEMO_FIXED_LEN: usize = 8 + POOL5_NOTE_PREIMAGE_LEN + 8;
+/// Canonical wire magic for a pool-scope-bound `DRGPOOL5` note-discovery payload inside a
+/// `DRGDISC2` envelope (`DRGPM5\x02\0 || pool_scope(32) || note_preimage(135) || leaf_idx(8)`).
+pub const DREGGFI_MEMO_MAGIC: &[u8; 8] = b"DRGPM5\x02\0";
+/// Fixed prefix bytes of a `DRGPM5` v2 memo payload: `magic(8) || pool_scope(32) || note_preimage(135) || leaf_idx(8)`.
+pub const DREGGFI_MEMO_FIXED_LEN: usize = 8 + 32 + POOL5_NOTE_PREIMAGE_LEN + 8;
 
 const DOMAIN_CHAIN_TAG: &[u8] = b"DREGGFI/CHAIN-TAG/v1";
 const DOMAIN_EVM_SETTLE: &[u8] = b"DREGGFI/EVM-SETTLE/v1";
@@ -283,14 +286,22 @@ impl ChainDomain {
 }
 
 /// Live in-memory `DRGPOOL5` multi-asset shielded pool ledger on one [`ChainDomain`]:
-/// tracks the 4-ary `TurboSHAKE256` Merkle tree, root history, spent nullifier guard set,
-/// per-asset vault liabilities, and published `DRGDISC2` discovery envelopes.
+/// tracks the 4-ary `TurboSHAKE256` Merkle tree, bounded root ring + checkpoint history matching
+/// on-chain [`dreggference_wire::pool5::Pool5State`], leaf commitments for exact inclusion checks,
+/// spent nullifier guard set, per-asset vault liabilities, and published `DRGDISC2` envelopes.
 #[derive(Clone)]
 pub struct ChainShieldedPool {
     chain: ChainDomain,
     pool_scope: [u8; 32],
     tree: SparsePool5Tree,
-    known_roots: Vec<[u8; 32]>,
+    /// Bounded recent-root ring matching `Pool5State::RECENT_ROOTS` (`POOL5_RECENT_ROOTS_CAP = 64`).
+    recent_roots: Vec<[u8; 32]>,
+    recent_root_head: usize,
+    /// Bounded checkpoint roots recorded every `CHECKPOINT_INTERVAL` (`256`) leaves (`CHECKPOINT_ROOTS_CAP = 64`).
+    checkpoint_roots: Vec<[u8; 32]>,
+    checkpoint_head: usize,
+    /// Leaf commitments indexed by `leaf_idx` for exact `O(1)` membership verification during scan/spend.
+    leaf_commitments: Vec<[u8; 32]>,
     spent_nullifiers: HashSet<[u8; 32]>,
     vault_balances: BTreeMap<[u8; 32], u64>,
     published_memos: Vec<Vec<u8>>,
@@ -305,11 +316,34 @@ impl ChainShieldedPool {
             chain,
             pool_scope: chain.pool_scope(),
             tree,
-            known_roots: vec![initial_root],
+            recent_roots: vec![initial_root],
+            recent_root_head: 0,
+            checkpoint_roots: Vec::new(),
+            checkpoint_head: 0,
+            leaf_commitments: Vec::new(),
             spent_nullifiers: HashSet::new(),
             vault_balances: BTreeMap::new(),
             published_memos: Vec::new(),
         })
+    }
+
+    fn record_root(&mut self, next_leaf_index: u32, root: [u8; 32]) {
+        if self.recent_roots.len() < POOL5_RECENT_ROOTS_CAP {
+            self.recent_roots.push(root);
+            self.recent_root_head = self.recent_roots.len() - 1;
+        } else {
+            self.recent_root_head = (self.recent_root_head + 1) % POOL5_RECENT_ROOTS_CAP;
+            self.recent_roots[self.recent_root_head] = root;
+        }
+        if next_leaf_index > 0 && next_leaf_index % CHECKPOINT_INTERVAL == 0 {
+            if self.checkpoint_roots.len() < CHECKPOINT_ROOTS_CAP {
+                self.checkpoint_roots.push(root);
+                self.checkpoint_head = self.checkpoint_roots.len() - 1;
+            } else {
+                self.checkpoint_head = (self.checkpoint_head + 1) % CHECKPOINT_ROOTS_CAP;
+                self.checkpoint_roots[self.checkpoint_head] = root;
+            }
+        }
     }
 
     pub fn chain(&self) -> ChainDomain {
@@ -329,15 +363,33 @@ impl ChainShieldedPool {
     }
 
     pub fn known_roots(&self) -> &[[u8; 32]] {
-        &self.known_roots
+        &self.recent_roots
+    }
+
+    pub fn checkpoint_roots(&self) -> &[[u8; 32]] {
+        &self.checkpoint_roots
     }
 
     pub fn is_known_root(&self, root: &[u8; 32]) -> bool {
-        self.known_roots.iter().any(|r| ct_eq_32(r, root))
+        if *root == [0u8; 32] {
+            return false;
+        }
+        self.recent_roots.iter().any(|r| ct_eq_32(r, root))
+            || self.checkpoint_roots.iter().any(|r| ct_eq_32(r, root))
+    }
+
+    pub fn leaf_commitment(&self, leaf_idx: u64) -> Option<[u8; 32]> {
+        usize::try_from(leaf_idx)
+            .ok()
+            .and_then(|idx| self.leaf_commitments.get(idx).copied())
     }
 
     pub fn is_nullifier_spent(&self, nf: &[u8; 32]) -> bool {
         self.spent_nullifiers.contains(nf)
+    }
+
+    pub fn spent_nullifier_count(&self) -> usize {
+        self.spent_nullifiers.len()
     }
 
     pub fn vault_balance(&self, asset_id: &[u8; 32]) -> u64 {
@@ -360,7 +412,9 @@ impl ChainShieldedPool {
         self.published_memos.push(envelope_bytes);
     }
 
-    /// Deposit public funds into this chain's shielded vault and insert the `135 B` note.
+    /// Atomically deposit public funds into this chain's shielded vault and insert the `135 B` note.
+    /// Prevalidates amount, vault overflow, and tree capacity before any mutation so `Err` leaves
+    /// the pool byte-for-byte unchanged.
     pub fn deposit_note(
         &mut self,
         note: DrgPool5Note,
@@ -370,10 +424,17 @@ impl ChainShieldedPool {
                 "deposit note amount must be positive",
             ));
         }
-        let bal = self.vault_balances.entry(note.asset_id).or_insert(0);
-        *bal = bal.checked_add(note.amount).ok_or(Pool5Error::Overflow)?;
-        let (leaf_idx, new_root) = self.tree.insert(note.commitment()).ok_or(Pool5Error::PoolFull)?;
-        self.known_roots.push(new_root);
+        let capacity = 1u64 << (2 * self.tree.depth());
+        if u64::from(self.tree.len()) + 1 > capacity {
+            return Err(Pool5Error::PoolFull.into());
+        }
+        let cur_bal = self.vault_balance(&note.asset_id);
+        let new_bal = cur_bal.checked_add(note.amount).ok_or(Pool5Error::Overflow)?;
+        let cm = note.commitment();
+        let (leaf_idx, new_root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
+        self.vault_balances.insert(note.asset_id, new_bal);
+        self.leaf_commitments.push(cm);
+        self.record_root(self.tree.len(), new_root);
         Ok((leaf_idx, new_root))
     }
 
@@ -429,14 +490,15 @@ impl ChainShieldedPool {
         for (i, cm) in [stmt.cm_out0, stmt.cm_out1].into_iter().enumerate() {
             let (idx, root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
             indices[i] = idx;
-            self.known_roots.push(root);
+            self.leaf_commitments.push(cm);
+            self.record_root(self.tree.len(), root);
         }
         Ok((indices, self.current_root()))
     }
 
     /// Consume a single `ShieldedCoReceipt` nullifier, release `sold_amount` from the sell vault
     /// (for flash settlement or cross-chain accounting), and optionally insert a chained
-    /// `RemainderCoReceiptNote` commitment.
+    /// `RemainderCoReceiptNote` commitment. All checks run before any mutation.
     pub fn consume_coreceipt_note(
         &mut self,
         pool_root: &[u8; 32],
@@ -458,14 +520,17 @@ impl ChainShieldedPool {
         if remainder_note.is_some() && u64::from(self.tree.len()) + 1 > capacity {
             return Err(Pool5Error::PoolFull.into());
         }
-        let bal = self.vault_balances.entry(*sell_asset).or_insert(0);
-        *bal = bal
+        let cur_bal = self.vault_balance(sell_asset);
+        let new_bal = cur_bal
             .checked_sub(sold_amount)
             .ok_or(Pool5Error::InsufficientVaultFunds)?;
+        self.vault_balances.insert(*sell_asset, new_bal);
         self.spent_nullifiers.insert(nullifier);
         let rem_idx = if let Some(rem) = remainder_note {
-            let (idx, root) = self.tree.insert(rem.commitment()).ok_or(Pool5Error::PoolFull)?;
-            self.known_roots.push(root);
+            let cm = rem.commitment();
+            let (idx, root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
+            self.leaf_commitments.push(cm);
+            self.record_root(self.tree.len(), root);
             Some(idx)
         } else {
             None
@@ -473,8 +538,9 @@ impl ChainShieldedPool {
         Ok((rem_idx, self.current_root()))
     }
 
-    /// Credit incoming settlement proceeds into this chain's shielded vault and insert all
-    /// bucketed shielded output notes.
+    /// Atomically credit incoming settlement proceeds into this chain's shielded vault and insert
+    /// all bucketed shielded output notes. Prevalidates every note, overflow, and remaining tree
+    /// capacity before any mutation so `Err` leaves the pool byte-for-byte unchanged.
     pub fn settle_shielded_proceeds(
         &mut self,
         buy_asset: &[u8; 32],
@@ -492,34 +558,28 @@ impl ChainShieldedPool {
             }
             total = total.checked_add(note.amount).ok_or(Pool5Error::Overflow)?;
         }
-        let bal = self.vault_balances.entry(*buy_asset).or_insert(0);
-        *bal = bal.checked_add(total).ok_or(Pool5Error::Overflow)?;
+        let capacity = 1u64 << (2 * self.tree.depth());
+        let needed = u64::try_from(notes.len()).map_err(|_| Pool5Error::PoolFull)?;
+        let next_len = u64::from(self.tree.len())
+            .checked_add(needed)
+            .ok_or(Pool5Error::PoolFull)?;
+        if next_len > capacity {
+            return Err(Pool5Error::PoolFull.into());
+        }
+        let cur_bal = self.vault_balance(buy_asset);
+        let new_bal = cur_bal.checked_add(total).ok_or(Pool5Error::Overflow)?;
+
+        // Commit all notes & balance atomically after full prevalidation.
+        self.vault_balances.insert(*buy_asset, new_bal);
         let mut inserted = Vec::with_capacity(notes.len());
         for &note in notes {
-            let (idx, root) = self.tree.insert(note.commitment()).ok_or(Pool5Error::PoolFull)?;
-            self.known_roots.push(root);
+            let cm = note.commitment();
+            let (idx, root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
+            self.leaf_commitments.push(cm);
+            self.record_root(self.tree.len(), root);
             inserted.push((idx, note));
         }
         Ok(inserted)
-    }
-
-    /// Debit `amount` of native `asset_id` from this chain's shielded vault for an authenticated
-    /// conservation-ring or multi-hop `Ring71` PTLC settlement leg (fail-closed on underflow).
-    pub fn debit_shielded_vault(
-        &mut self,
-        asset_id: &[u8; 32],
-        amount: u64,
-    ) -> Result<(), DreggFiRouterError> {
-        if amount == 0 {
-            return Err(DreggFiRouterError::InvalidConfig(
-                "shielded vault debit amount must be positive",
-            ));
-        }
-        let bal = self.vault_balances.entry(*asset_id).or_insert(0);
-        *bal = bal
-            .checked_sub(amount)
-            .ok_or(Pool5Error::InsufficientVaultFunds)?;
-        Ok(())
     }
 }
 
@@ -704,7 +764,10 @@ impl DreggFiPrivacyPlanner {
         let mut buckets: Vec<u64> = Vec::new();
         for bit in (0..64u32).rev() {
             if (units >> bit) & 1 == 1 {
-                buckets.push((1u64 << bit) * u);
+                let bucket = (1u64 << bit)
+                    .checked_mul(u)
+                    .ok_or(Pool5Error::Overflow)?;
+                buckets.push(bucket);
             }
         }
         // Trim smallest trailing bits into shielded change if binary representation exceeds max_buckets.
@@ -717,12 +780,13 @@ impl DreggFiPrivacyPlanner {
         }
         // Randomized power-of-2 sub-splitting (defeats exact-amount and cardinality fingerprinting).
         let mut attempts = 0usize;
-        while buckets.len() < self.policy.max_buckets && attempts < self.policy.max_buckets * 4 {
+        let max_attempts = self.policy.max_buckets.saturating_mul(4);
+        while buckets.len() < self.policy.max_buckets && attempts < max_attempts {
             attempts += 1;
             let splittable: Vec<usize> = buckets
                 .iter()
                 .enumerate()
-                .filter_map(|(i, &b)| (b >= 2 * u).then_some(i))
+                .filter_map(|(i, &b)| (b % 2 == 0 && b / 2 >= u).then_some(i))
                 .collect();
             if splittable.is_empty() {
                 break;
@@ -843,7 +907,7 @@ impl DreggFiPrivacyPlanner {
             let Some((idx, &val)) = raw_chunks
                 .iter()
                 .enumerate()
-                .filter(|(_, &v)| v >= 2 * floor_chunk && (v / 2) % u == 0)
+                .filter(|(_, &v)| v % 2 == 0 && v / 2 >= floor_chunk && (v / 2) % u == 0)
                 .max_by_key(|(_, &v)| v)
             else {
                 break;
@@ -897,11 +961,19 @@ impl DreggFiPrivacyPlanner {
             };
             let jitter = if span_ms == 0 {
                 0
+            } else if span_ms == u64::MAX {
+                rng.next_u64()
             } else {
                 rng.next_u64() % (span_ms + 1)
             };
-            let delay_ms = self.policy.min_batch_delay_ms + jitter;
-            let target_slot = base_slot + delay_ms / self.policy.slot_duration_ms;
+            let delay_ms = self
+                .policy
+                .min_batch_delay_ms
+                .checked_add(jitter)
+                .ok_or(Pool5Error::Overflow)?;
+            let target_slot = base_slot
+                .checked_add(delay_ms / self.policy.slot_duration_ms)
+                .ok_or(Pool5Error::Overflow)?;
             tranches.push(PlannedExternalTranche {
                 tranche_index: idx,
                 venue_index,
@@ -916,8 +988,15 @@ impl DreggFiPrivacyPlanner {
             t.tranche_index = i;
         }
 
-        let routed_sum: u64 = tranches.iter().map(|t| t.sell_amount).sum();
-        if routed_sum + unroutable_shielded_change != residual_external_amount {
+        let routed_sum: u64 = tranches
+            .iter()
+            .try_fold(0u64, |acc, t| acc.checked_add(t.sell_amount))
+            .ok_or(Pool5Error::Overflow)?;
+        if routed_sum
+            .checked_add(unroutable_shielded_change)
+            .ok_or(Pool5Error::Overflow)?
+            != residual_external_amount
+        {
             return Err(DreggFiRouterError::ConservationViolation(
                 "routed tranches + shielded change != residual_external_amount".into(),
             ));
@@ -1297,6 +1376,32 @@ pub struct ExternalVenueQuote {
     pub max_sell_capacity: u64,
 }
 
+/// Provenance classification for an [`ExternalVenueExecution`] receipt.
+///
+/// Production routers ([`CoordinatorExecutionMode::ProductionConfirmedOnly`]) reject
+/// [`VenueEvidence::SimulatedForTesting`] so test simulators can never mint shielded proceeds
+/// in production deployments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VenueEvidence {
+    /// Independently verifiable on-chain settlement confirmation (Solana/EVM finalized receipt).
+    ConfirmedOnChain {
+        tx_or_block_digest: [u8; 32],
+        proof_digest: [u8; 32],
+    },
+    /// Post-quantum `(t, N)` notary-committee `pqtlsn/statement` v1 attested OTC execution bound
+    /// uniquely to `(order_id, nullifier, buy_proceeds_cm, remainder_cm, now_slot)`.
+    AttestedPqTlsnOtc {
+        execution_id: [u8; 32],
+        statement_digest: [u8; 32],
+        commit48: [u8; 48],
+    },
+    /// Explicitly test-only in-memory ledger simulator (zero external chain confirmation).
+    /// Rejected unless the coordinator is explicitly constructed in `SimulationMode`.
+    SimulatedForTesting {
+        label: &'static str,
+    },
+}
+
 /// Cryptographic receipt of one executed external liquidity tranche.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalVenueExecution {
@@ -1307,12 +1412,14 @@ pub struct ExternalVenueExecution {
     pub buy_asset: [u8; 32],
     pub sell_amount: u64,
     pub buy_delivered: u64,
-    /// Venue-specific settlement binding (`C_bus` / Solana tx hash / EVM settlement digest).
+    /// Venue-specific settlement binding (`C_bus` / Solana tx hash / EVM settlement digest / OTC `execution_id`).
     pub settlement_digest: [u8; 32],
     /// Optional 48-byte `DRGLINK/BUS/v1` commitment (`pqtlsn` oracle / LayerlessSpine link).
     pub bus_commit48: Option<[u8; 48]>,
     /// Serialized Solana v1 flash-fill transaction size (`<= 4,096 B`) when executed on Solana.
     pub solana_v1_tx_bytes: Option<usize>,
+    /// Explicit settlement evidence provenance (`ConfirmedOnChain` / `AttestedPqTlsnOtc` vs. `SimulatedForTesting`).
+    pub evidence: VenueEvidence,
 }
 
 /// Unified interface implemented by external liquidity venues routed for unnetted residuals.
@@ -1336,12 +1443,18 @@ pub trait ExternalLiquidityVenue {
         sell_amount: u64,
         min_buy_out: u64,
         now_slot: u64,
+        pool_root: &[u8; 32],
         terms: &ShieldedCoReceiptTerms,
         nullifier: &[u8; 32],
         buy_proceeds_cm: &[u8; 32],
         remainder_cm: &[u8; 32],
     ) -> Result<ExternalVenueExecution, DreggFiRouterError>;
     fn reserves(&self) -> BTreeMap<[u8; 32], u64>;
+    /// Capture an opaque transactional snapshot of mutable venue state so an aborted multi-leg
+    /// settlement rolls back every venue byte-for-byte.
+    fn snapshot_state(&self) -> Vec<u8>;
+    /// Restore a snapshot previously produced by [`Self::snapshot_state`].
+    fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError>;
 }
 
 fn cpmm_quote(
@@ -1372,15 +1485,22 @@ fn cpmm_quote(
     Ok((buy_out, fee))
 }
 
-/// Constant-product Solana AMM adapter synthesizing real atomic `DRGPOOL5` flash-fill
-/// `4,096 B` Solana v1 transaction bundles (`FLASH_BEGIN_CORECEIPT_FILL` -> swap -> `FLASH_SETTLE`).
-pub struct SolanaAmmAdapter {
+/// **Test-only simulated** constant-product Solana AMM venue.
+///
+/// Synthesizes and size-checks a `<= 4,096 B` Solana v1 atomic `DRGPOOL5` flash-fill transaction
+/// bundle (preserving exact `pool_root`, terms predicates/linked context, real PDA derivations,
+/// and per-asset decimals) against an in-memory reserve ledger without submitting or observing
+/// an on-chain transaction. Always returns [`VenueEvidence::SimulatedForTesting`], which is
+/// rejected by [`InterchainDreggFiCoordinator`] unless explicitly run in `SimulationMode`.
+pub struct SimulatedSolanaAmmVenue {
     pub venue_id: String,
     pub chain: ChainDomain,
     pub asset_a: [u8; 32],
     pub asset_b: [u8; 32],
     pub reserve_a: u64,
     pub reserve_b: u64,
+    pub asset_a_decimals: u8,
+    pub asset_b_decimals: u8,
     pub fee_bps: u16,
     pub program_id: Address,
     pub verifier_program: Address,
@@ -1388,7 +1508,7 @@ pub struct SolanaAmmAdapter {
     pub pool_id: [u8; 32],
 }
 
-impl SolanaAmmAdapter {
+impl SimulatedSolanaAmmVenue {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         venue_id: impl Into<String>,
@@ -1403,9 +1523,42 @@ impl SolanaAmmAdapter {
         solver_pubkey: Address,
         pool_id: [u8; 32],
     ) -> Result<Self, DreggFiRouterError> {
+        Self::new_with_decimals(
+            venue_id,
+            chain,
+            asset_a,
+            asset_b,
+            reserve_a,
+            reserve_b,
+            9,
+            6,
+            fee_bps,
+            program_id,
+            verifier_program,
+            solver_pubkey,
+            pool_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_decimals(
+        venue_id: impl Into<String>,
+        chain: ChainDomain,
+        asset_a: [u8; 32],
+        asset_b: [u8; 32],
+        reserve_a: u64,
+        reserve_b: u64,
+        asset_a_decimals: u8,
+        asset_b_decimals: u8,
+        fee_bps: u16,
+        program_id: Address,
+        verifier_program: Address,
+        solver_pubkey: Address,
+        pool_id: [u8; 32],
+    ) -> Result<Self, DreggFiRouterError> {
         if ct_eq_32(&asset_a, &asset_b) || reserve_a == 0 || reserve_b == 0 || fee_bps >= 10_000 {
             return Err(DreggFiRouterError::InvalidConfig(
-                "invalid SolanaAmmAdapter parameters",
+                "invalid SimulatedSolanaAmmVenue parameters",
             ));
         }
         Ok(Self {
@@ -1415,6 +1568,8 @@ impl SolanaAmmAdapter {
             asset_b,
             reserve_a,
             reserve_b,
+            asset_a_decimals,
+            asset_b_decimals,
             fee_bps,
             program_id,
             verifier_program,
@@ -1434,7 +1589,7 @@ impl SolanaAmmAdapter {
     }
 }
 
-impl ExternalLiquidityVenue for SolanaAmmAdapter {
+impl ExternalLiquidityVenue for SimulatedSolanaAmmVenue {
     fn venue_id(&self) -> &str {
         &self.venue_id
     }
@@ -1462,7 +1617,7 @@ impl ExternalLiquidityVenue for SolanaAmmAdapter {
     ) -> Result<ExternalVenueQuote, DreggFiRouterError> {
         let Some((_, r_in, r_out)) = self.pair_reserves(sell_asset, buy_asset) else {
             return Err(DreggFiRouterError::VenueRejected(
-                "SolanaAmmAdapter pair mismatch".into(),
+                "SimulatedSolanaAmmVenue pair mismatch".into(),
             ));
         };
         let (buy_out, fee_paid) = cpmm_quote(r_in, r_out, sell_amount, self.fee_bps)?;
@@ -1486,6 +1641,7 @@ impl ExternalLiquidityVenue for SolanaAmmAdapter {
         sell_amount: u64,
         min_buy_out: u64,
         now_slot: u64,
+        pool_root: &[u8; 32],
         terms: &ShieldedCoReceiptTerms,
         nullifier: &[u8; 32],
         buy_proceeds_cm: &[u8; 32],
@@ -1493,14 +1649,37 @@ impl ExternalLiquidityVenue for SolanaAmmAdapter {
     ) -> Result<ExternalVenueExecution, DreggFiRouterError> {
         let Some((a_to_b, r_in, r_out)) = self.pair_reserves(sell_asset, buy_asset) else {
             return Err(DreggFiRouterError::VenueRejected(
-                "SolanaAmmAdapter pair mismatch".into(),
+                "SimulatedSolanaAmmVenue pair mismatch".into(),
             ));
         };
+        if *pool_root == [0u8; 32] {
+            return Err(DreggFiRouterError::VenueRejected(
+                "SimulatedSolanaAmmVenue requires non-zero pool_root".into(),
+            ));
+        }
         let (buy_out, _) = cpmm_quote(r_in, r_out, sell_amount, self.fee_bps)?;
         if buy_out < min_buy_out {
             return Err(CoReceiptFlashError::ShortfallBuyDelivered.into());
         }
-        // Synthesize and verify the real Solana SIMD-0385 v1 atomic flash-fill bundle fits 4,096 B.
+        // Precompute new reserves atomically BEFORE mutating self.
+        let (next_a, next_b) = if a_to_b {
+            (
+                self.reserve_a.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?,
+                self.reserve_b
+                    .checked_sub(buy_out)
+                    .ok_or(Pool5Error::InsufficientVaultFunds)?,
+            )
+        } else {
+            (
+                self.reserve_a
+                    .checked_sub(buy_out)
+                    .ok_or(Pool5Error::InsufficientVaultFunds)?,
+                self.reserve_b.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?,
+            )
+        };
+
+        // Synthesize and verify the Solana SIMD-0385 v1 atomic flash-fill bundle fits 4,096 B,
+        // preserving exact pool_root, predicate/linked-context digests, real PDAs, and decimals.
         let r_bus = draw_os_bytes::<32>()?;
         let bus_words = coreceipt_fill_bus_words_80b(sell_asset, buy_asset, sell_amount, min_buy_out);
         let c_bus = bus_port_commitment(SCHEMA_CORECEIPT_FILL_V1, &bus_words, &r_bus)
@@ -1509,10 +1688,13 @@ impl ExternalLiquidityVenue for SolanaAmmAdapter {
         let mut tx_terms = *terms;
         tx_terms.sell_mint = *sell_asset;
         tx_terms.buy_mint = *buy_asset;
-        tx_terms.predicate_vk_digest = [0u8; 32];
-        tx_terms.linked_context_digest = [0u8; 32];
+        let (sell_decimals, buy_decimals) = if a_to_b {
+            (self.asset_a_decimals, self.asset_b_decimals)
+        } else {
+            (self.asset_b_decimals, self.asset_a_decimals)
+        };
         let begin_args = FlashBeginCoReceiptFillArgs {
-            pool_root: self.chain.pool_scope(),
+            pool_root: *pool_root,
             nullifier: *nullifier,
             terms: tx_terms,
             rem_sell_before: sell_amount,
@@ -1521,17 +1703,29 @@ impl ExternalLiquidityVenue for SolanaAmmAdapter {
             buy_proceeds_cm: *buy_proceeds_cm,
             remainder_cm: *remainder_cm,
             bus_port_commit: c_bus,
-            sell_decimals: 6,
+            sell_decimals,
             mmr_link: None,
         };
         let settle_args = FlashSettleCoReceiptFillArgs {
             buy_delivered: buy_out,
-            buy_decimals: 6,
+            buy_decimals,
         };
         let tok_prog = crate::token_2022_program_address();
-        let solver_sell_tok = Address::new_from_array(tshake32(&[b"SOL_SELL_TOK", sell_asset]));
-        let solver_buy_tok = Address::new_from_array(tshake32(&[b"SOL_BUY_TOK", buy_asset]));
-        let stage_pda = Address::new_from_array(tshake32(&[b"SOL_STAGE", nullifier, &now_slot.to_le_bytes()]));
+        let ata_prog = Address::new_from_array([
+            0x8c, 0x97, 0x25, 0x8f, 0x4e, 0x24, 0x89, 0xf1, 0xbb, 0x3d, 0x10, 0x29, 0x14, 0x8e,
+            0x0d, 0x83, 0x0b, 0x5a, 0x13, 0x99, 0xda, 0xff, 0x10, 0x84, 0x04, 0x8e, 0x7b, 0xd8,
+            0xdb, 0xe9, 0xf8, 0x59,
+        ]); // Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`)
+        let (solver_sell_tok, _) = Address::find_program_address(
+            &[self.solver_pubkey.as_ref(), tok_prog.as_ref(), sell_asset],
+            &ata_prog,
+        );
+        let (solver_buy_tok, _) = Address::find_program_address(
+            &[self.solver_pubkey.as_ref(), tok_prog.as_ref(), buy_asset],
+            &ata_prog,
+        );
+        let stage_salt = tshake32(&[b"SOL_STAGE_SALT", nullifier, &now_slot.to_le_bytes()]);
+        let stage_pda = crate::pool_tab::zk_stage_pda(&self.verifier_program, &self.solver_pubkey, &stage_salt);
         let sell_spl = (*sell_asset != dreggference_wire::protocol::NATIVE_SOL_MINT)
             .then_some((&solver_sell_tok, &tok_prog));
         let buy_spl = (*buy_asset != dreggference_wire::protocol::NATIVE_SOL_MINT)
@@ -1564,13 +1758,8 @@ impl ExternalLiquidityVenue for SolanaAmmAdapter {
             ));
         }
 
-        if a_to_b {
-            self.reserve_a = self.reserve_a.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?;
-            self.reserve_b = self.reserve_b.checked_sub(buy_out).ok_or(Pool5Error::InsufficientVaultFunds)?;
-        } else {
-            self.reserve_b = self.reserve_b.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?;
-            self.reserve_a = self.reserve_a.checked_sub(buy_out).ok_or(Pool5Error::InsufficientVaultFunds)?;
-        }
+        self.reserve_a = next_a;
+        self.reserve_b = next_b;
 
         Ok(ExternalVenueExecution {
             venue_id: self.venue_id.clone(),
@@ -1583,6 +1772,9 @@ impl ExternalLiquidityVenue for SolanaAmmAdapter {
             settlement_digest: c_bus,
             bus_commit48: None,
             solana_v1_tx_bytes: Some(serialized_tx_bytes),
+            evidence: VenueEvidence::SimulatedForTesting {
+                label: "simulated-solana-amm",
+            },
         })
     }
 
@@ -1592,10 +1784,32 @@ impl ExternalLiquidityVenue for SolanaAmmAdapter {
         m.insert(self.asset_b, self.reserve_b);
         m
     }
+
+    fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&self.reserve_a.to_le_bytes());
+        out.extend_from_slice(&self.reserve_b.to_le_bytes());
+        out
+    }
+
+    fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError> {
+        if snapshot.len() != 16 {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "invalid SimulatedSolanaAmmVenue snapshot length",
+            ));
+        }
+        self.reserve_a = u64::from_le_bytes(snapshot[0..8].try_into().unwrap());
+        self.reserve_b = u64::from_le_bytes(snapshot[8..16].try_into().unwrap());
+        Ok(())
+    }
 }
 
-/// Constant-product EVM AMM adapter settling directly into an EVM multichain vault domain.
-pub struct EvmAmmAdapter {
+/// **Test-only simulated** constant-product EVM vault venue.
+///
+/// Tracks an in-memory EVM reserve pair and computes deterministic `keccak256` settlement digests
+/// without submitting or observing an EVM transaction. Always returns
+/// [`VenueEvidence::SimulatedForTesting`], rejected unless the coordinator runs in `SimulationMode`.
+pub struct SimulatedEvmVaultVenue {
     pub venue_id: String,
     pub chain_id: u64,
     pub vault_address: [u8; 20],
@@ -1608,7 +1822,7 @@ pub struct EvmAmmAdapter {
     pub fee_bps: u16,
 }
 
-impl EvmAmmAdapter {
+impl SimulatedEvmVaultVenue {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         venue_id: impl Into<String>,
@@ -1629,7 +1843,7 @@ impl EvmAmmAdapter {
             || fee_bps >= 10_000
         {
             return Err(DreggFiRouterError::InvalidConfig(
-                "invalid EvmAmmAdapter parameters",
+                "invalid SimulatedEvmVaultVenue parameters",
             ));
         }
         Ok(Self {
@@ -1678,7 +1892,7 @@ impl EvmAmmAdapter {
     }
 }
 
-impl ExternalLiquidityVenue for EvmAmmAdapter {
+impl ExternalLiquidityVenue for SimulatedEvmVaultVenue {
     fn venue_id(&self) -> &str {
         &self.venue_id
     }
@@ -1710,7 +1924,7 @@ impl ExternalLiquidityVenue for EvmAmmAdapter {
     ) -> Result<ExternalVenueQuote, DreggFiRouterError> {
         let Some((_, r_in, r_out)) = self.pair_reserves(sell_asset, buy_asset) else {
             return Err(DreggFiRouterError::VenueRejected(
-                "EvmAmmAdapter pair mismatch".into(),
+                "SimulatedEvmVaultVenue pair mismatch".into(),
             ));
         };
         let (buy_out, fee_paid) = cpmm_quote(r_in, r_out, sell_amount, self.fee_bps)?;
@@ -1734,6 +1948,7 @@ impl ExternalLiquidityVenue for EvmAmmAdapter {
         sell_amount: u64,
         min_buy_out: u64,
         _now_slot: u64,
+        _pool_root: &[u8; 32],
         _terms: &ShieldedCoReceiptTerms,
         nullifier: &[u8; 32],
         buy_proceeds_cm: &[u8; 32],
@@ -1741,20 +1956,30 @@ impl ExternalLiquidityVenue for EvmAmmAdapter {
     ) -> Result<ExternalVenueExecution, DreggFiRouterError> {
         let Some((a_to_b, r_in, r_out)) = self.pair_reserves(sell_asset, buy_asset) else {
             return Err(DreggFiRouterError::VenueRejected(
-                "EvmAmmAdapter pair mismatch".into(),
+                "SimulatedEvmVaultVenue pair mismatch".into(),
             ));
         };
         let (buy_out, _) = cpmm_quote(r_in, r_out, sell_amount, self.fee_bps)?;
         if buy_out < min_buy_out {
             return Err(CoReceiptFlashError::ShortfallBuyDelivered.into());
         }
-        if a_to_b {
-            self.reserve_a = self.reserve_a.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?;
-            self.reserve_b = self.reserve_b.checked_sub(buy_out).ok_or(Pool5Error::InsufficientVaultFunds)?;
+        let (next_a, next_b) = if a_to_b {
+            (
+                self.reserve_a.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?,
+                self.reserve_b
+                    .checked_sub(buy_out)
+                    .ok_or(Pool5Error::InsufficientVaultFunds)?,
+            )
         } else {
-            self.reserve_b = self.reserve_b.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?;
-            self.reserve_a = self.reserve_a.checked_sub(buy_out).ok_or(Pool5Error::InsufficientVaultFunds)?;
-        }
+            (
+                self.reserve_a
+                    .checked_sub(buy_out)
+                    .ok_or(Pool5Error::InsufficientVaultFunds)?,
+                self.reserve_b.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?,
+            )
+        };
+        self.reserve_a = next_a;
+        self.reserve_b = next_b;
         let digest = self.settlement_digest(nullifier, buy_proceeds_cm, sell_amount, buy_out);
         Ok(ExternalVenueExecution {
             venue_id: self.venue_id.clone(),
@@ -1767,6 +1992,9 @@ impl ExternalLiquidityVenue for EvmAmmAdapter {
             settlement_digest: digest,
             bus_commit48: None,
             solana_v1_tx_bytes: None,
+            evidence: VenueEvidence::SimulatedForTesting {
+                label: "simulated-evm-vault",
+            },
         })
     }
 
@@ -1775,6 +2003,24 @@ impl ExternalLiquidityVenue for EvmAmmAdapter {
         m.insert(self.asset_a, self.reserve_a);
         m.insert(self.asset_b, self.reserve_b);
         m
+    }
+
+    fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&self.reserve_a.to_le_bytes());
+        out.extend_from_slice(&self.reserve_b.to_le_bytes());
+        out
+    }
+
+    fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError> {
+        if snapshot.len() != 16 {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "invalid SimulatedEvmVaultVenue snapshot length",
+            ));
+        }
+        self.reserve_a = u64::from_le_bytes(snapshot[0..8].try_into().unwrap());
+        self.reserve_b = u64::from_le_bytes(snapshot[8..16].try_into().unwrap());
+        Ok(())
     }
 }
 
@@ -1826,6 +2072,7 @@ pub struct PqTlsnOtcAdapter {
     pub active_quote: PqTlsnAttestedOtcQuote,
     pub remaining_quote_sell: u64,
     inventory: BTreeMap<[u8; 32], u64>,
+    executed_ids: HashSet<[u8; 32]>,
 }
 
 impl PqTlsnOtcAdapter {
@@ -1858,6 +2105,7 @@ impl PqTlsnOtcAdapter {
             active_quote,
             remaining_quote_sell,
             inventory: initial_inventory,
+            executed_ids: HashSet::new(),
         };
         adapter.verify_quote_attestation(&adapter.active_quote)?;
         Ok(adapter)
@@ -2046,23 +2294,70 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
         sell_amount: u64,
         min_buy_out: u64,
         now_slot: u64,
-        _terms: &ShieldedCoReceiptTerms,
-        _nullifier: &[u8; 32],
-        _buy_proceeds_cm: &[u8; 32],
-        _remainder_cm: &[u8; 32],
+        pool_root: &[u8; 32],
+        terms: &ShieldedCoReceiptTerms,
+        nullifier: &[u8; 32],
+        buy_proceeds_cm: &[u8; 32],
+        remainder_cm: &[u8; 32],
     ) -> Result<ExternalVenueExecution, DreggFiRouterError> {
         let (c_bus32, commit48) = self.verify_quote_attestation(&self.active_quote)?;
         let q = self.quote(sell_asset, buy_asset, sell_amount, now_slot)?;
         if q.buy_out < min_buy_out {
             return Err(CoReceiptFlashError::ShortfallBuyDelivered.into());
         }
-        self.remaining_quote_sell -= sell_amount;
-        let sell_bal = self.inventory.entry(*sell_asset).or_insert(0);
-        *sell_bal = sell_bal.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?;
-        let buy_bal = self.inventory.entry(*buy_asset).or_insert(0);
-        *buy_bal = buy_bal
+        // Uniquely bind this OTC execution receipt to `(order_id, nullifier, buy_proceeds_cm,
+        // remainder_cm, now_slot, pool_root, amounts, statement_digest)` so one quote attestation
+        // can never be replayed as a duplicate execution receipt.
+        let order_id = terms.app_tag();
+        let stmt_digest = self.active_quote.wire_statement.digest();
+        let execution_id = tshake32(&[
+            b"DREGGFI/PQTLSN-OTC-EXEC/v2",
+            self.venue_id.as_bytes(),
+            &self.chain().pool_scope(),
+            pool_root,
+            &order_id,
+            nullifier,
+            sell_asset,
+            buy_asset,
+            &sell_amount.to_le_bytes(),
+            &q.buy_out.to_le_bytes(),
+            buy_proceeds_cm,
+            remainder_cm,
+            &now_slot.to_le_bytes(),
+            &c_bus32,
+            &stmt_digest,
+        ]);
+        if self.executed_ids.contains(&execution_id) {
+            return Err(DreggFiRouterError::TamperDetected(
+                "duplicate PqTlsnOtcAdapter execution_id rejected".into(),
+            ));
+        }
+
+        // Precompute every state update atomically BEFORE mutating self.
+        let next_remaining = self
+            .remaining_quote_sell
+            .checked_sub(sell_amount)
+            .ok_or_else(|| DreggFiRouterError::VenueRejected("quote capacity underflow".into()))?;
+        let next_sell_bal = self
+            .inventory
+            .get(sell_asset)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(sell_amount)
+            .ok_or(Pool5Error::Overflow)?;
+        let next_buy_bal = self
+            .inventory
+            .get(buy_asset)
+            .copied()
+            .unwrap_or(0)
             .checked_sub(q.buy_out)
             .ok_or(Pool5Error::InsufficientVaultFunds)?;
+
+        self.remaining_quote_sell = next_remaining;
+        self.inventory.insert(*sell_asset, next_sell_bal);
+        self.inventory.insert(*buy_asset, next_buy_bal);
+        self.executed_ids.insert(execution_id);
+
         Ok(ExternalVenueExecution {
             venue_id: self.venue_id.clone(),
             venue_kind: ExternalVenueKind::PqTlsnOtc,
@@ -2071,14 +2366,86 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
             buy_asset: *buy_asset,
             sell_amount,
             buy_delivered: q.buy_out,
-            settlement_digest: c_bus32,
+            settlement_digest: execution_id,
             bus_commit48: Some(commit48),
             solana_v1_tx_bytes: None,
+            evidence: VenueEvidence::AttestedPqTlsnOtc {
+                execution_id,
+                statement_digest: stmt_digest,
+                commit48,
+            },
         })
     }
 
     fn reserves(&self) -> BTreeMap<[u8; 32], u64> {
         self.inventory.clone()
+    }
+
+    fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            8 + 4 + self.inventory.len() * 40 + 4 + self.executed_ids.len() * 32,
+        );
+        out.extend_from_slice(&self.remaining_quote_sell.to_le_bytes());
+        out.extend_from_slice(&(self.inventory.len() as u32).to_le_bytes());
+        for (asset, bal) in &self.inventory {
+            out.extend_from_slice(asset);
+            out.extend_from_slice(&bal.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.executed_ids.len() as u32).to_le_bytes());
+        for id in &self.executed_ids {
+            out.extend_from_slice(id);
+        }
+        out
+    }
+
+    fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError> {
+        if snapshot.len() < 12 {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "truncated PqTlsnOtcAdapter snapshot",
+            ));
+        }
+        let rem = u64::from_le_bytes(snapshot[0..8].try_into().unwrap());
+        let inv_len = u32::from_le_bytes(snapshot[8..12].try_into().unwrap()) as usize;
+        let mut off = 12usize;
+        let mut inv = BTreeMap::new();
+        for _ in 0..inv_len {
+            if off + 40 > snapshot.len() {
+                return Err(DreggFiRouterError::InvalidConfig(
+                    "truncated PqTlsnOtcAdapter inventory snapshot",
+                ));
+            }
+            let asset: [u8; 32] = snapshot[off..off + 32].try_into().unwrap();
+            let bal = u64::from_le_bytes(snapshot[off + 32..off + 40].try_into().unwrap());
+            inv.insert(asset, bal);
+            off += 40;
+        }
+        if off + 4 > snapshot.len() {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "truncated PqTlsnOtcAdapter executed_ids header",
+            ));
+        }
+        let exec_len = u32::from_le_bytes(snapshot[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        let mut execs = HashSet::with_capacity(exec_len);
+        for _ in 0..exec_len {
+            if off + 32 > snapshot.len() {
+                return Err(DreggFiRouterError::InvalidConfig(
+                    "truncated PqTlsnOtcAdapter executed_ids entry",
+                ));
+            }
+            let id: [u8; 32] = snapshot[off..off + 32].try_into().unwrap();
+            execs.insert(id);
+            off += 32;
+        }
+        if off != snapshot.len() {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "trailing bytes in PqTlsnOtcAdapter snapshot",
+            ));
+        }
+        self.remaining_quote_sell = rem;
+        self.inventory = inv;
+        self.executed_ids = execs;
+        Ok(())
     }
 }
 
@@ -2119,14 +2486,15 @@ impl WalletPublicDescriptor {
     }
 }
 
-/// Encode `DRGPM5\x01\0 || note_preimage(135) || leaf_idx(8 LE) || app_metadata` and seal it into
-/// a fixed `2,126 B` (`512 B`-bucket-padded) `DRGDISC2` FIPS 203 `ML-KEM-1024` discovery envelope
-/// using fresh OS `/dev/urandom` encapsulation entropy.
+/// Encode `DRGPM5\x02\0 || pool_scope(32) || note_preimage(135) || leaf_idx(8 LE) || app_metadata`
+/// and seal it into a fixed `2,126 B` (`512 B`-bucket-padded) `DRGDISC2` FIPS 203 `ML-KEM-1024`
+/// discovery envelope using fresh OS `/dev/urandom` encapsulation entropy.
 ///
-/// Wire-identical to `panzk_passkey_wasm::pool5::seal_pool5_discovery_memo`.
+/// Binding `pool_scope` inside the authenticated plaintext prevents cross-chain memo replay (`#16`).
 pub fn seal_dreggfi_discovery_memo(
     recipient_ek_1024: &[u8; MLKEM1024_EK_BYTES],
     recipient_dir_id: &[u8; 32],
+    pool_scope: &[u8; 32],
     note: &DrgPool5Note,
     leaf_idx: u64,
     app_metadata: &[u8],
@@ -2139,6 +2507,7 @@ pub fn seal_dreggfi_discovery_memo(
     }
     let mut pt = Zeroizing::new(Vec::with_capacity(total));
     pt.extend_from_slice(DREGGFI_MEMO_MAGIC);
+    pt.extend_from_slice(pool_scope);
     pt.extend_from_slice(&note.preimage());
     pt.extend_from_slice(&leaf_idx.to_le_bytes());
     pt.extend_from_slice(app_metadata);
@@ -2148,10 +2517,11 @@ pub fn seal_dreggfi_discovery_memo(
         .map_err(|e| DreggFiRouterError::Passkey(format!("{e:?}")))
 }
 
-/// Seal a `DRGDISC2` discovery envelope mixing caller/host entropy with OS CSPRNG + monotonic counter.
+/// Seal a pool-scope-bound `DRGDISC2` discovery envelope mixing caller/host entropy with OS CSPRNG.
 pub fn seal_dreggfi_discovery_memo_with_seed(
     recipient_ek_1024: &[u8; MLKEM1024_EK_BYTES],
     recipient_dir_id: &[u8; 32],
+    pool_scope: &[u8; 32],
     note: &DrgPool5Note,
     leaf_idx: u64,
     app_metadata: &[u8],
@@ -2165,6 +2535,7 @@ pub fn seal_dreggfi_discovery_memo_with_seed(
     }
     let mut pt = Zeroizing::new(Vec::with_capacity(total));
     pt.extend_from_slice(DREGGFI_MEMO_MAGIC);
+    pt.extend_from_slice(pool_scope);
     pt.extend_from_slice(&note.preimage());
     pt.extend_from_slice(&leaf_idx.to_le_bytes());
     pt.extend_from_slice(app_metadata);
@@ -2215,7 +2586,9 @@ pub struct DiscoveredInterchainNote {
     pub app_metadata: Vec<u8>,
 }
 
-/// Performance and privacy metrics from a sublinear `DRGDISC2` 2-byte ephemeral FMD wallet scan.
+/// Performance and privacy metrics from a **linear `O(N)` envelope scan** with 2-byte ephemeral
+/// FMD probabilistic `ML-KEM-1024` decapsulation avoidance (`~99.9985%` decapsulation skip rate),
+/// pool-scope binding, `(leaf_idx, commitment)` pool inclusion checks, and duplicate suppression.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FmdWalletSyncReport {
     pub total_envelopes_scanned: usize,
@@ -2224,8 +2597,12 @@ pub struct FmdWalletSyncReport {
     pub hint_matched: usize,
     pub mlkem_decapsulations: usize,
     pub false_positive_hints: usize,
+    /// Envelopes rejected due to cross-pool scope mismatch, missing `(leaf_idx, cm)` pool membership, or duplicate replay.
+    pub rejected_scope_or_inclusion_or_dup: usize,
+    /// Total `ML-KEM-1024` ciphertext bytes hashed during linear hint filtering (`O(N * 1568 B)`).
+    pub total_kem_bytes_hashed: u64,
     pub discovered_notes: Vec<DiscoveredInterchainNote>,
-    /// Empirical skip rate across foreign envelopes (theoretical `65,535 / 65,536 = 99.998474%`).
+    /// Empirical decapsulation-avoidance skip rate across foreign envelopes (theoretical `65,535 / 65,536 = 99.998474%`).
     pub foreign_skip_rate_pct: f64,
     pub theoretical_skip_rate_pct: f64,
     pub total_elapsed_us: u128,
@@ -2320,22 +2697,43 @@ impl DreggFiClientWallet {
         Ok((fill_secret, nonce))
     }
 
-    /// Scan serialized `DRGDISC2` envelopes using 2-byte ephemeral blinded FMD hints
-    /// (`compute_ephemeral_hint_tag`), skipping `~99.9985%` (`65,535 / 65,536`) of foreign
-    /// envelopes in `O(1)` before executing FIPS 203 `ML-KEM-1024` decapsulation.
+    /// Linearly scan serialized `DRGDISC2` envelopes against an authenticated [`ChainShieldedPool`],
+    /// using 2-byte ephemeral blinded FMD hints (`compute_ephemeral_hint_tag`) for probabilistic
+    /// `ML-KEM-1024` decapsulation avoidance (`~99.9985%` skip rate on honest foreign envelopes).
+    ///
+    /// Security checks enforced on every decrypted memo (`#16`, `M-18`):
+    /// 1. Authenticated `DRGPM5\x02\0` `memo_pool_scope == pool.pool_scope()` (blocks cross-chain replay);
+    /// 2. Exact `(leaf_idx, commitment)` pool inclusion (`pool.leaf_commitment(leaf_idx) == Some(cm)`);
+    /// 3. Deduplication by envelope digest AND `(pool_scope, leaf_idx, commitment, nullifier)`.
     pub fn scan_chain_memos_fmd(
         &self,
-        pool_scope: &[u8; 32],
+        pool: &ChainShieldedPool,
         envelopes: &[&[u8]],
     ) -> FmdWalletSyncReport {
+        self.scan_chain_memos_fmd_with_budget(pool, envelopes, usize::MAX)
+    }
+
+    /// Bounded-decapsulation variant of [`Self::scan_chain_memos_fmd`] enforcing a hard cap on
+    /// `ML-KEM-1024` decapsulations per scan to bound attacker hint-grinding CPU work (`#28`).
+    pub fn scan_chain_memos_fmd_with_budget(
+        &self,
+        pool: &ChainShieldedPool,
+        envelopes: &[&[u8]],
+        max_decapsulations: usize,
+    ) -> FmdWalletSyncReport {
         let started = Instant::now();
+        let pool_scope = pool.pool_scope();
         let my_dir_id = self.custody.dir_id();
         let my_owner_root = self.owner_root();
         let mut hint_skipped = 0usize;
         let mut hint_matched = 0usize;
         let mut mlkem_decapsulations = 0usize;
         let mut false_positive_hints = 0usize;
+        let mut rejected_scope_or_inclusion_or_dup = 0usize;
+        let mut total_kem_bytes_hashed: u64 = 0;
         let mut discovered_notes = Vec::new();
+        let mut seen_env_digests: HashSet<[u8; 32]> = HashSet::new();
+        let mut seen_note_keys: HashSet<([u8; 32], u64, [u8; 32], [u8; 32])> = HashSet::new();
 
         for (memo_index, raw) in envelopes.iter().enumerate() {
             if raw.len() < NoteDiscoveryEnvelope::HEADER_BYTES || &raw[0..8] != NOTE_DISCOVERY_MAGIC {
@@ -2350,12 +2748,22 @@ impl DreggFiClientWallet {
                     continue;
                 }
             };
+            total_kem_bytes_hashed += MLKEM1024_CT_BYTES as u64;
             let expected_hint = compute_ephemeral_hint_tag(&my_dir_id, kem_ct);
             if ((hint_tag[0] ^ expected_hint[0]) | (hint_tag[1] ^ expected_hint[1])) != 0 {
                 hint_skipped += 1;
                 continue;
             }
             hint_matched += 1;
+            let env_digest = tshake32(&[b"DREGGFI/MEMO-DEDUP/v1", raw]);
+            if !seen_env_digests.insert(env_digest) {
+                rejected_scope_or_inclusion_or_dup += 1;
+                continue;
+            }
+            if mlkem_decapsulations >= max_decapsulations {
+                false_positive_hints += 1;
+                continue;
+            }
             let Ok(env) = NoteDiscoveryEnvelope::decode(raw) else {
                 false_positive_hints += 1;
                 continue;
@@ -2369,21 +2777,31 @@ impl DreggFiClientWallet {
                 false_positive_hints += 1;
                 continue;
             }
+            let memo_scope: &[u8; 32] = pt[8..40].try_into().unwrap();
+            if !ct_eq_32(memo_scope, &pool_scope) {
+                rejected_scope_or_inclusion_or_dup += 1;
+                continue;
+            }
             let pre: &[u8; POOL5_NOTE_PREIMAGE_LEN] =
-                pt[8..8 + POOL5_NOTE_PREIMAGE_LEN].try_into().unwrap();
+                pt[40..40 + POOL5_NOTE_PREIMAGE_LEN].try_into().unwrap();
             let Some(note) = DrgPool5Note::from_preimage(pre) else {
                 false_positive_hints += 1;
                 continue;
             };
             let leaf_idx = u64::from_le_bytes(
-                pt[8 + POOL5_NOTE_PREIMAGE_LEN..DREGGFI_MEMO_FIXED_LEN]
+                pt[40 + POOL5_NOTE_PREIMAGE_LEN..DREGGFI_MEMO_FIXED_LEN]
                     .try_into()
                     .unwrap(),
             );
             let app_metadata = pt[DREGGFI_MEMO_FIXED_LEN..].to_vec();
             let commitment = note.commitment();
+            // Verify authenticated pool inclusion of `(leaf_idx, commitment)` before accepting!
+            if pool.leaf_commitment(leaf_idx) != Some(commitment) {
+                rejected_scope_or_inclusion_or_dup += 1;
+                continue;
+            }
             let nullifier = if ct_eq_32(&note.owner_root, &my_owner_root) {
-                pool5_nullifier(self.custody.sk_spend(), &commitment, leaf_idx, pool_scope)
+                pool5_nullifier(self.custody.sk_spend(), &commitment, leaf_idx, &pool_scope)
             } else if app_metadata.len() == ShieldedCoReceiptTerms::LEN + 32 {
                 let Some(terms) =
                     ShieldedCoReceiptTerms::decode(&app_metadata[..ShieldedCoReceiptTerms::LEN])
@@ -2402,11 +2820,15 @@ impl DreggFiClientWallet {
                     continue;
                 }
                 let fk = coreceipt_fill_key(&note.app_tag, &fill_secret);
-                pool5_nullifier(&fk, &commitment, leaf_idx, pool_scope)
+                pool5_nullifier(&fk, &commitment, leaf_idx, &pool_scope)
             } else {
                 false_positive_hints += 1;
                 continue;
             };
+            if !seen_note_keys.insert((pool_scope, leaf_idx, commitment, nullifier)) {
+                rejected_scope_or_inclusion_or_dup += 1;
+                continue;
+            }
             discovered_notes.push(DiscoveredInterchainNote {
                 memo_index,
                 note,
@@ -2438,6 +2860,8 @@ impl DreggFiClientWallet {
             hint_matched,
             mlkem_decapsulations,
             false_positive_hints,
+            rejected_scope_or_inclusion_or_dup,
+            total_kem_bytes_hashed,
             discovered_notes,
             foreign_skip_rate_pct,
             theoretical_skip_rate_pct: (65_535.0 / 65_536.0) * 100.0,
@@ -2579,6 +3003,156 @@ impl DreggFiClientWallet {
         };
         Ok((submission, change_note))
     }
+
+    /// Build a cryptographically funded [`ShieldedNetworkIntent`] spending a real deposited
+    /// source note `(note_in, leaf_idx)` in `src_pool` via a Lean-emitted `Pool5JoinSplit` ZK
+    /// proof (`sk_spend` ownership, Merkle path under `src_pool.current_root()`, `pool_scope`,
+    /// `nf0` nullifier, and `relayer_recipient_binding` bound to `(intent_id, src_network,
+    /// dst_network, dst_asset, sell_amount, min_buy_amount, recipient, payer_sk.pk)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_funded_network_intent(
+        &self,
+        src_pool: &ChainShieldedPool,
+        dst_pool: &ChainShieldedPool,
+        src_network: impl Into<String>,
+        dst_network: impl Into<String>,
+        intent_id: [u8; 32],
+        principal_id: PrincipalId,
+        note_in: DrgPool5Note,
+        leaf_idx: u32,
+        sell_amount: u64,
+        dst_asset: [u8; 32],
+        min_buy_amount: u64,
+        recipient: WalletPublicDescriptor,
+        payer_sk: PqSecretKey,
+        tier: SolanaSecurityTier,
+    ) -> Result<(ShieldedNetworkIntent, DrgPool5Note), DreggFiRouterError> {
+        let src_network = src_network.into();
+        let dst_network = dst_network.into();
+        recipient.verify()?;
+        if sell_amount == 0 || min_buy_amount == 0 {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "ShieldedNetworkIntent requires positive sell_amount and min_buy_amount",
+            ));
+        }
+        if !ct_eq_32(&note_in.owner_root, &self.owner_root()) {
+            return Err(DreggFiRouterError::TamperDetected(
+                "source note owner_root does not match wallet owner_root".into(),
+            ));
+        }
+        if src_pool.leaf_commitment(u64::from(leaf_idx)) != Some(note_in.commitment()) {
+            return Err(DreggFiRouterError::TamperDetected(
+                "source note commitment not present at leaf_idx in src_pool".into(),
+            ));
+        }
+        let depth = src_pool.depth();
+        if pool5_joinsplit_vk(depth).is_none() {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "no pinned Pool5JoinSplit VK for src_pool depth (supported: 2, 12)",
+            ));
+        }
+        let change_amt = note_in
+            .amount
+            .checked_sub(sell_amount)
+            .ok_or(Pool5Error::ConservationViolation)?;
+        let (path0, pool_root) = src_pool
+            .tree()
+            .opening(leaf_idx)
+            .ok_or(Pool5Error::LeafIndexOutOfRange)?;
+
+        let change_salt = draw_os_bytes::<24>()?;
+        let zero_out_salt = draw_os_bytes::<24>()?;
+        let dummy_note_salt = draw_os_bytes::<24>()?;
+        let real_bus_salt = draw_os_bytes::<32>()?;
+        let dummy_bus_salt = draw_os_bytes::<32>()?;
+
+        let change_note = DrgPool5Note::standard(
+            note_in.asset_id,
+            change_amt,
+            self.owner_root(),
+            change_salt,
+        );
+        let zero_out_note =
+            DrgPool5Note::standard(note_in.asset_id, 0, self.owner_root(), zero_out_salt);
+        let binding_recipient = network_intent_binding_digest(
+            &intent_id,
+            principal_id,
+            &src_network,
+            &dst_network,
+            &note_in.asset_id,
+            &dst_asset,
+            sell_amount,
+            min_buy_amount,
+            &recipient,
+            &payer_sk.pk,
+        );
+        let memo_hash = tshake32(&[
+            b"DREGGFI/NET-INTENT-MEMO/v1",
+            &binding_recipient,
+            &note_in.commitment(),
+            &u64::from(leaf_idx).to_le_bytes(),
+        ]);
+        let relayer_terms = Pool5JoinSplitRelayerTerms {
+            recipient: binding_recipient,
+            relayer: [0u8; 32],
+            relayer_fee: 0,
+            public_withdraw_amount: sell_amount,
+            target_chain_scope: dst_pool.pool_scope(),
+            memo_hash,
+        };
+        let real_input = Pool5JoinSplitInput {
+            is_dummy: false,
+            sk_spend: *self.custody.sk_spend(),
+            guardian_policy_root: self.guardian_policy_root,
+            note: note_in,
+            leaf_idx: u64::from(leaf_idx),
+            path: path0,
+            bus_salt: real_bus_salt,
+        };
+        let dummy_input = Pool5JoinSplitInput::dummy_with_salts(
+            depth,
+            *self.custody.sk_spend(),
+            self.guardian_policy_root,
+            note_in.asset_id,
+            dummy_note_salt,
+            dummy_bus_salt,
+        );
+        let wit = Pool5JoinSplitWitness {
+            depth,
+            pool_root,
+            pool_scope: src_pool.pool_scope(),
+            tx_asset_id: note_in.asset_id,
+            inputs: [real_input, dummy_input],
+            out_note0: change_note,
+            out_note1: zero_out_note,
+            relayer_terms,
+        };
+        let (statement, _out_notes, proof) = prove_pool5_joinsplit(&wit, tier)?;
+        drop(wit);
+        let funding_auth = ShieldedIntentFundingAuth::JoinSplit {
+            statement,
+            proof,
+            depth,
+            tier,
+            relayer_terms,
+            input_note_cm: note_in.commitment(),
+            input_leaf_idx: leaf_idx,
+        };
+        let intent = ShieldedNetworkIntent {
+            intent_id,
+            principal_id,
+            src_network,
+            dst_network,
+            src_asset: note_in.asset_id,
+            dst_asset,
+            sell_amount,
+            min_buy_amount,
+            recipient,
+            payer_sk,
+            funding_auth,
+        };
+        Ok((intent, change_note))
+    }
 }
 
 /// Canonical `32 B` order memo hash bound in-circuit through
@@ -2714,6 +3288,11 @@ impl GaslessInterchainRelayer {
     /// Total `relayer_fee` paid to this relayer in `asset_id` across accepted submissions.
     pub fn total_earned_fee(&self, asset_id: &[u8; 32]) -> u64 {
         self.earned_fees.get(asset_id).copied().unwrap_or(0)
+    }
+
+    /// Full per-asset earned relayer fee balances for end-to-end multichain conservation audits (`#21`).
+    pub fn earned_fees(&self) -> &BTreeMap<[u8; 32], u64> {
+        &self.earned_fees
     }
 
     /// Verify a [`GaslessCoReceiptSubmission`] and, only if every check passes, commit it onto
@@ -2884,6 +3463,16 @@ impl MultichainLedgerSnapshot {
         pools: &[&ChainShieldedPool],
         venues: &[&dyn ExternalLiquidityVenue],
     ) -> Self {
+        Self::capture_with_actors(pools, venues, &[])
+    }
+
+    /// Capture exact `u128` global asset totals across `pools`, `venues`, AND external actor
+    /// balance maps (relayer fee accounts, public withdrawal recipients, etc., `#21`).
+    pub fn capture_with_actors(
+        pools: &[&ChainShieldedPool],
+        venues: &[&dyn ExternalLiquidityVenue],
+        extra_actor_balances: &[&BTreeMap<[u8; 32], u64>],
+    ) -> Self {
         let mut totals_by_asset: BTreeMap<[u8; 32], u128> = BTreeMap::new();
         for p in pools {
             for (&asset, &bal) in p.vault_balances() {
@@ -2892,6 +3481,11 @@ impl MultichainLedgerSnapshot {
         }
         for v in venues {
             for (asset, bal) in v.reserves() {
+                *totals_by_asset.entry(asset).or_insert(0) += u128::from(bal);
+            }
+        }
+        for actor in extra_actor_balances {
+            for (&asset, &bal) in *actor {
                 *totals_by_asset.entry(asset).or_insert(0) += u128::from(bal);
             }
         }
@@ -2914,23 +3508,45 @@ pub fn audit_multichain_conservation(
     Ok(())
 }
 
+/// Execution-evidence policy for [`InterchainDreggFiCoordinator`] (`#5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoordinatorExecutionMode {
+    /// Production default: reject [`VenueEvidence::SimulatedForTesting`] receipts from in-memory simulators.
+    ProductionConfirmedOnly,
+    /// Explicitly opt into test-only simulated venues (`SimulatedSolanaAmmVenue` / `SimulatedEvmVaultVenue`).
+    SimulationMode,
+}
+
 /// Top-level Interchain DreggFi Coordinator combining [`DreggFiPrivacyPlanner`] and
 /// [`InterchainCoWNetter`] over multi-chain `DRGPOOL5` pools and multi-venue external liquidity.
 pub struct InterchainDreggFiCoordinator {
     pub planner: DreggFiPrivacyPlanner,
     pub netter: InterchainCoWNetter,
+    pub execution_mode: CoordinatorExecutionMode,
 }
 
 impl InterchainDreggFiCoordinator {
+    /// Construct a production coordinator enforcing [`CoordinatorExecutionMode::ProductionConfirmedOnly`].
     pub fn new(policy: DenominationPolicy) -> Result<Self, DreggFiRouterError> {
         Ok(Self {
             planner: DreggFiPrivacyPlanner::new(policy)?,
             netter: InterchainCoWNetter,
+            execution_mode: CoordinatorExecutionMode::ProductionConfirmedOnly,
+        })
+    }
+
+    /// Construct a coordinator explicitly configured in [`CoordinatorExecutionMode::SimulationMode`]
+    /// so test-only simulated AMM/vault venues (`VenueEvidence::SimulatedForTesting`) are admitted.
+    pub fn new_in_simulation_mode(policy: DenominationPolicy) -> Result<Self, DreggFiRouterError> {
+        Ok(Self {
+            planner: DreggFiPrivacyPlanner::new(policy)?,
+            netter: InterchainCoWNetter,
+            execution_mode: CoordinatorExecutionMode::SimulationMode,
         })
     }
 
     /// Mint canonical power-of-2 bucketed shielded proceeds notes (+ shielded change if any) onto
-    /// `dst_pool` and publish a fixed `2,126 B` `DRGDISC2` discovery envelope for every note.
+    /// `dst_pool` and publish a fixed `2,126 B` pool-scope-bound `DRGDISC2` discovery envelope for every note.
     fn mint_and_publish_bucketed_proceeds(
         &self,
         dst_pool: &mut ChainShieldedPool,
@@ -2954,31 +3570,79 @@ impl InterchainDreggFiCoordinator {
                 salt,
             ));
         }
-        let inserted = dst_pool.settle_shielded_proceeds(&asset_id, &notes)?;
-        for &(leaf_idx, note) in &inserted {
+        let next_leaf = u64::from(dst_pool.tree().len());
+        let dst_scope = dst_pool.pool_scope();
+        let mut memos = Vec::with_capacity(notes.len());
+        for (i, note) in notes.iter().enumerate() {
             let memo = seal_dreggfi_discovery_memo(
                 &recipient.ek_1024,
                 &recipient.dir_id,
-                &note,
-                u64::from(leaf_idx),
+                &dst_scope,
+                note,
+                next_leaf + (i as u64),
                 tag_label,
             )?;
+            memos.push(memo);
+        }
+        let inserted = dst_pool.settle_shielded_proceeds(&asset_id, &notes)?;
+        for memo in memos {
             dst_pool.publish_memo(memo);
         }
         Ok(inserted)
     }
 
-    /// Execute the full two-stage interchain privacy-preserving settlement pipeline:
-    /// 1. **Stage 1 (Dark CoW Internal Netting):** Match opposing shielded orders (`sell_x_order`
-    ///    on Chain A vs `peer_sell_y_order` on Chain B) inside 3-custodian `DarkFbaSettlement` at
-    ///    uniform clearing price — **zero** public DEX volume for all internally netted flow!
-    /// 2. **Stage 2 (Anti-Correlation Residual Multi-Venue Flash-Fill):** Split any unnetted
-    ///    residual of `sell_x_order` into randomized canonical partial-fill tranches across
-    ///    `venues` over jittered batch windows, enforce `PartialFillCoReceipt` slippage/expiry/
-    ///    min-lot invariants, and settle canonical power-of-2 bucketed `DRGDISC2` shielded notes
-    ///    onto `chain_b_pool`.
+    /// Execute the full two-stage interchain privacy-preserving settlement pipeline with **strict
+    /// all-or-nothing transactional rollback** (`#1`, `H-19`):
+    /// - If ANY step returns `Err` (Dark CoW failure, venue `Err`, quote underdelivery by 1 unit,
+    ///   `SimulatedForTesting` venue rejected in `ProductionConfirmedOnly`, `PoolFull`, memo
+    ///   sealing failure, or conservation violation), 100% of `(chain_a_pool, chain_b_pool,
+    ///   sell_x_order, peer_sell_y_order, venues)` are rolled back byte-for-byte unchanged!
     #[allow(clippy::too_many_arguments)]
     pub fn settle_interchain_cow_and_residual(
+        &self,
+        chain_a_pool: &mut ChainShieldedPool,
+        chain_b_pool: &mut ChainShieldedPool,
+        sell_x_order: &mut RelayedCoReceiptOrder,
+        peer_sell_y_order: &mut RelayedCoReceiptOrder,
+        dark_epoch: [u64; 2],
+        dark_terms: DarkSettlementTerms,
+        alice_limit_tick: u8,
+        bob_limit_tick: u8,
+        now_slot: u64,
+        venues: &mut [&mut dyn ExternalLiquidityVenue],
+    ) -> Result<InterchainSettlementReport, DreggFiRouterError> {
+        let snap_a = chain_a_pool.clone();
+        let snap_b = chain_b_pool.clone();
+        let snap_x = sell_x_order.clone();
+        let snap_y = peer_sell_y_order.clone();
+        let snap_venues: Vec<Vec<u8>> = venues.iter().map(|v| v.snapshot_state()).collect();
+
+        let res = self.settle_interchain_cow_and_residual_inner(
+            chain_a_pool,
+            chain_b_pool,
+            sell_x_order,
+            peer_sell_y_order,
+            dark_epoch,
+            dark_terms,
+            alice_limit_tick,
+            bob_limit_tick,
+            now_slot,
+            venues,
+        );
+        if res.is_err() {
+            *chain_a_pool = snap_a;
+            *chain_b_pool = snap_b;
+            *sell_x_order = snap_x;
+            *peer_sell_y_order = snap_y;
+            for (v, s) in venues.iter_mut().zip(snap_venues.iter()) {
+                let _ = v.restore_state(s);
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_interchain_cow_and_residual_inner(
         &self,
         chain_a_pool: &mut ChainShieldedPool,
         chain_b_pool: &mut ChainShieldedPool,
@@ -3274,11 +3938,19 @@ impl InterchainDreggFiCoordinator {
                 tranche.sell_amount,
                 quote.buy_out.max(min_buy_required),
                 tranche.target_slot,
+                &chain_a_root,
                 &sell_x_order.terms,
                 &nf_tranche,
                 &step.buy_proceeds_note.commitment(),
                 &rem_cm,
             )?;
+            if matches!(exec.evidence, VenueEvidence::SimulatedForTesting { .. })
+                && self.execution_mode != CoordinatorExecutionMode::SimulationMode
+            {
+                return Err(DreggFiRouterError::VenueRejected(
+                    "simulated venue evidence rejected in ProductionConfirmedOnly mode".into(),
+                ));
+            }
             if exec.sell_amount != tranche.sell_amount
                 || exec.buy_delivered < quote.buy_out
                 || exec.buy_delivered < min_buy_required
@@ -3326,8 +3998,16 @@ impl InterchainDreggFiCoordinator {
 pub const ONION_BLIND_MAGIC: &[u8; 8] = b"DRGON1\x01\0";
 /// Exact serialized byte length of a 1-MAC [`AffineSurbEnvelope`] (`180 B`).
 pub const ONION_SURB_BYTES_1MAC: usize = AFFINE_SURB_LEN_1MAC;
-/// Default uniform reply cell payload width (`2,048 B`, including the `16 B` SIV-AEAD tag).
+/// Exact serialized byte length of a 2-MAC [`AffineSurbEnvelope`] (`276 B`).
+pub const ONION_SURB_BYTES_2MAC: usize = AFFINE_SURB_LEN_2MAC;
+/// Default and maximum uniform reply cell payload width (`2,048 B`, including the `16 B` SIV-AEAD tag).
 pub const ONION_DEFAULT_REPLY_PAYLOAD_LEN: usize = 2_048;
+/// Hard upper bound enforced during SURB frame decode before any allocation or handler execution (`#7`).
+pub const ONION_MAX_REPLY_PAYLOAD_LEN: usize = ONION_DEFAULT_REPLY_PAYLOAD_LEN;
+/// Bounded multi-tick sliding replay window retained across alternating ticks (`#6`).
+pub const ONION_REPLAY_WINDOW_TICKS: u64 = 64;
+/// Maximum tracked worker-sealed packet digests per tick in the sliding replay ring.
+pub const ONION_MAX_WORKER_SEEN_PER_TICK: usize = 4_096;
 
 /// Blind relayer submission dispatch target carried strictly inside the end-to-end encrypted
 /// hybrid `ML-KEM-768 + Decaf448` worker payload (never visible to any onion relay hop).
@@ -3381,6 +4061,11 @@ pub fn pad_onion_reply_plaintext(
     reply_payload_len: usize,
     reply_bytes: &[u8],
 ) -> Result<Vec<u8>, DreggFiRouterError> {
+    if reply_payload_len > ONION_MAX_REPLY_PAYLOAD_LEN {
+        return Err(DreggFiRouterError::Onion(format!(
+            "reply_payload_len ({reply_payload_len} B) exceeds hard ceiling ({ONION_MAX_REPLY_PAYLOAD_LEN} B)"
+        )));
+    }
     let pt_len = reply_payload_len
         .checked_sub(SURB_E2E_TAG_LEN)
         .ok_or_else(|| DreggFiRouterError::Onion("reply_payload_len smaller than SURB tag".into()))?;
@@ -3428,10 +4113,12 @@ pub fn seal_onion_blind_submission(
     reply_payload_len: usize,
     request_body: &[u8],
 ) -> Result<OnionBlindClientEnvelope, DreggFiRouterError> {
-    if reply_payload_len < SURB_E2E_TAG_LEN + 4 {
-        return Err(DreggFiRouterError::Onion(
-            "reply_payload_len must leave room for length prefix + 16 B SIV-AEAD tag".into(),
-        ));
+    if reply_payload_len < SURB_E2E_TAG_LEN + 4 || reply_payload_len > ONION_MAX_REPLY_PAYLOAD_LEN {
+        return Err(DreggFiRouterError::Onion(format!(
+            "reply_payload_len must be in {}..={}",
+            SURB_E2E_TAG_LEN + 4,
+            ONION_MAX_REPLY_PAYLOAD_LEN
+        )));
     }
     let (surb_env, surb_state) =
         circuit.build_affine_surb_envelope(AffineSurbMode::SingleMac, tick_id, reply_payload_len);
@@ -3483,7 +4170,9 @@ pub fn open_onion_blind_reply(
     unpad_onion_reply_plaintext(&padded)
 }
 
-/// Decode a `DRGON1` inner blind submission frame after `open_worker_payload_anonymous`.
+/// Decode a `DRGON1` inner blind submission frame after `open_worker_payload_anonymous`,
+/// strictly enforcing `reply_payload_len <= ONION_MAX_REPLY_PAYLOAD_LEN` (`2,048 B`) and exact
+/// `SingleMac` (`180 B`) / `DualMac` (`276 B`) SURB mode **before** any allocation or handler execution (`#7`).
 pub fn decode_onion_blind_frame(
     tick_id: u64,
     cohort_id: u32,
@@ -3499,8 +4188,25 @@ pub fn decode_onion_blind_frame(
         .ok_or_else(|| DreggFiRouterError::Onion("unknown DRGON1 route kind".into()))?;
     let surb_mode = AffineSurbMode::from_u8(plaintext[9])
         .ok_or_else(|| DreggFiRouterError::Onion("invalid AffineSurbMode byte".into()))?;
+    if !matches!(surb_mode, AffineSurbMode::SingleMac | AffineSurbMode::DualMac) {
+        return Err(DreggFiRouterError::Onion(
+            "unsupported AffineSurbMode (only SingleMac180B / DualMac276B permitted)".into(),
+        ));
+    }
     let reply_payload_len = u32::from_le_bytes(plaintext[10..14].try_into().unwrap()) as usize;
+    if reply_payload_len < SURB_E2E_TAG_LEN + 4 || reply_payload_len > ONION_MAX_REPLY_PAYLOAD_LEN {
+        return Err(DreggFiRouterError::Onion(format!(
+            "SURB reply_payload_len ({reply_payload_len} B) outside allowed {}..={} B range",
+            SURB_E2E_TAG_LEN + 4,
+            ONION_MAX_REPLY_PAYLOAD_LEN
+        )));
+    }
     let surb_len = surb_mode.envelope_len();
+    if surb_len != ONION_SURB_BYTES_1MAC && surb_len != ONION_SURB_BYTES_2MAC {
+        return Err(DreggFiRouterError::Onion(
+            "unexpected AffineSurbEnvelope wire width".into(),
+        ));
+    }
     if plaintext.len() < 14 + surb_len + 4 {
         return Err(DreggFiRouterError::Onion("truncated AffineSurbEnvelope".into()));
     }
@@ -3529,16 +4235,16 @@ pub fn decode_onion_blind_frame(
 }
 
 /// 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) + `180 B` `AffineSurbEnvelope` blind relayer
-/// ingress gateway: unwraps multi-hop Sphinx/HORNET forward packets with per-hop active-tagging
-/// and replay dedup, decrypts the hybrid PQ worker payload, invokes the relayer settlement handler
-/// with zero source IP or network identity, seals the settled receipt into the single-use `180 B`
-/// SURB, and routes the `POLYVAL`-authenticated reply back across `R_3 -> R_2 -> R_1`.
+/// ingress gateway with a **bounded multi-tick sliding replay ring** (`ONION_REPLAY_WINDOW_TICKS = 64`)
+/// covering BOTH 3-hop forward/backward packets AND direct `worker_sealed` envelopes (`#6`, `#7`).
 pub struct OnionBlindRelayerIngress {
     relays: [RelayNode; HOPS],
-    fwd_dedup: [TickDedupSet; HOPS],
-    bwd_dedup: [TickDedupSet; HOPS],
-    fwd_tick: [Option<u64>; HOPS],
-    bwd_tick: [Option<u64>; HOPS],
+    fwd_dedup: [BTreeMap<u64, TickDedupSet>; HOPS],
+    bwd_dedup: [BTreeMap<u64, TickDedupSet>; HOPS],
+    fwd_max_tick: [Option<u64>; HOPS],
+    bwd_max_tick: [Option<u64>; HOPS],
+    worker_sealed_seen: BTreeMap<u64, HashSet<[u8; 32]>>,
+    worker_max_tick: Option<u64>,
     worker_id: u32,
     worker_kp: WorkerKeypair,
 }
@@ -3552,22 +4258,14 @@ impl OnionBlindRelayerIngress {
             RelayNode::new(102),
             RelayNode::new(103),
         ];
-        let fwd_dedup = [
-            TickDedupSet::with_capacity(64),
-            TickDedupSet::with_capacity(64),
-            TickDedupSet::with_capacity(64),
-        ];
-        let bwd_dedup = [
-            TickDedupSet::with_capacity(64),
-            TickDedupSet::with_capacity(64),
-            TickDedupSet::with_capacity(64),
-        ];
         Self {
             relays,
-            fwd_dedup,
-            bwd_dedup,
-            fwd_tick: [None; HOPS],
-            bwd_tick: [None; HOPS],
+            fwd_dedup: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+            bwd_dedup: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+            fwd_max_tick: [None; HOPS],
+            bwd_max_tick: [None; HOPS],
+            worker_sealed_seen: BTreeMap::new(),
+            worker_max_tick: None,
             worker_id,
             worker_kp: generate_worker_keypair(),
         }
@@ -3585,6 +4283,30 @@ impl OnionBlindRelayerIngress {
         &self.relays
     }
 
+    /// Export `(tick_id, digest)` pairs from the worker-sealed replay ring for durable persistence.
+    pub fn export_worker_replay_entries(&self) -> Vec<(u64, [u8; 32])> {
+        let mut out = Vec::new();
+        for (&tick, set) in &self.worker_sealed_seen {
+            for &dig in set {
+                out.push((tick, dig));
+            }
+        }
+        out
+    }
+
+    /// Restore persisted `(tick_id, digest)` worker-sealed replay entries across daemon restarts.
+    pub fn import_worker_replay_entries(&mut self, entries: &[(u64, [u8; 32])]) {
+        for &(tick, dig) in entries {
+            let max_t = self.worker_max_tick.map_or(tick, |cur| cur.max(tick));
+            self.worker_max_tick = Some(max_t);
+            self.worker_sealed_seen.entry(tick).or_default().insert(dig);
+        }
+        if let Some(max_t) = self.worker_max_tick {
+            let floor = max_t.saturating_sub(ONION_REPLAY_WINDOW_TICKS);
+            self.worker_sealed_seen.retain(|&t, _| t >= floor);
+        }
+    }
+
     /// Perform 1-RTT post-quantum hybrid `ML-KEM-768 + Decaf448` 3-hop setup (`R_1 -> R_2 -> R_3`),
     /// installing `PreauthTable` forwarding segments for compact forward + `180 B` affine SURBs.
     pub fn setup_client_circuit(
@@ -3597,10 +4319,48 @@ impl OnionBlindRelayerIngress {
             .map_err(|e| DreggFiRouterError::Onion(format!("ClientCircuit::setup: {e:?}")))
     }
 
-    /// Open a hybrid `ML-KEM-768 + Decaf448` anonymous worker-sealed payload (used both after
-    /// local 3-hop unwrapping and when receiving exit-hop traffic from an external relay network).
+    fn record_worker_sealed_digest(
+        &mut self,
+        tick_id: u64,
+        cohort_id: u32,
+        worker_sealed: &[u8],
+    ) -> Result<(), DreggFiRouterError> {
+        if let Some(max_t) = self.worker_max_tick {
+            if tick_id < max_t.saturating_sub(ONION_REPLAY_WINDOW_TICKS) {
+                return Err(DreggFiRouterError::Onion(
+                    "worker_sealed packet tick expired behind sliding replay window".into(),
+                ));
+            }
+        }
+        let digest = tshake32(&[
+            b"DRG/ONION-WS-DEDUP/v1",
+            &tick_id.to_le_bytes(),
+            &cohort_id.to_le_bytes(),
+            worker_sealed,
+        ]);
+        let set = self.worker_sealed_seen.entry(tick_id).or_default();
+        if set.contains(&digest) {
+            return Err(DreggFiRouterError::Onion(
+                "replayed worker_sealed onion packet rejected".into(),
+            ));
+        }
+        if set.len() >= ONION_MAX_WORKER_SEEN_PER_TICK {
+            return Err(DreggFiRouterError::Onion(
+                "worker_sealed per-tick replay cache capacity exhausted".into(),
+            ));
+        }
+        set.insert(digest);
+        let new_max = self.worker_max_tick.map_or(tick_id, |cur| cur.max(tick_id));
+        self.worker_max_tick = Some(new_max);
+        let floor = new_max.saturating_sub(ONION_REPLAY_WINDOW_TICKS);
+        self.worker_sealed_seen.retain(|&t, _| t >= floor);
+        Ok(())
+    }
+
+    /// Open a hybrid `ML-KEM-768 + Decaf448` anonymous worker-sealed payload with bounded
+    /// multi-tick replay protection BEFORE handler execution (`#6`, `#7`).
     pub fn unwrap_worker_sealed(
-        &self,
+        &mut self,
         tick_id: u64,
         cohort_id: u32,
         worker_sealed: &[u8],
@@ -3609,26 +4369,42 @@ impl OnionBlindRelayerIngress {
             .map_err(|e| {
                 DreggFiRouterError::Onion(format!("open_worker_payload_anonymous: {e:?}"))
             })?;
-        decode_onion_blind_frame(tick_id, cohort_id, &pt)
+        let frame = decode_onion_blind_frame(tick_id, cohort_id, &pt)?;
+        // Record replay digest only after cryptographic authentication & SURB bounds pass
+        // so unauthenticated garbage cannot exhaust the replay table.
+        self.record_worker_sealed_digest(tick_id, cohort_id, worker_sealed)?;
+        Ok(frame)
     }
 
     /// Unwrap all 3 compact Sphinx/HORNET hops (`R_1 -> R_2 -> R_3`) with per-hop Poly1305 active-
-    /// tagging verification and per-tick replay deduplication, then decrypt the worker-sealed frame.
+    /// tagging verification and a **bounded multi-tick sliding replay ring** (defeating
+    /// `A(t1) -> B(t2) -> A(t1)` tick-alternation replay!), then decrypt the worker-sealed frame.
     pub fn unwrap_3hop_forward(
         &mut self,
         pkt: &mut CompactForwardPacket,
     ) -> Result<OnionBlindIngressFrame, DreggFiRouterError> {
         let expected_next = [self.relays[1].id, self.relays[2].id, self.worker_id];
+        let tick = pkt.tick_id;
         for i in 0..HOPS {
-            if self.fwd_tick[i] != Some(pkt.tick_id) {
-                self.fwd_dedup[i].reset_tick();
-                self.fwd_tick[i] = Some(pkt.tick_id);
+            if let Some(max_t) = self.fwd_max_tick[i] {
+                if tick < max_t.saturating_sub(ONION_REPLAY_WINDOW_TICKS) {
+                    return Err(DreggFiRouterError::Onion(format!(
+                        "forward hop {i} rejected expired tick {tick} (window max {max_t})"
+                    )));
+                }
             }
+            let dedup = self.fwd_dedup[i]
+                .entry(tick)
+                .or_insert_with(|| TickDedupSet::with_capacity(256));
             let next_hop = self.relays[i]
-                .process_compact_forward_in_place(pkt, &mut self.fwd_dedup[i])
+                .process_compact_forward_in_place(pkt, dedup)
                 .map_err(|e| {
                     DreggFiRouterError::Onion(format!("forward hop {i} rejected: {e:?}"))
                 })?;
+            let new_max = self.fwd_max_tick[i].map_or(tick, |cur| cur.max(tick));
+            self.fwd_max_tick[i] = Some(new_max);
+            let floor = new_max.saturating_sub(ONION_REPLAY_WINDOW_TICKS);
+            self.fwd_dedup[i].retain(|&t, _| t >= floor);
             if next_hop != expected_next[i] {
                 return Err(DreggFiRouterError::Onion(format!(
                     "forward hop {i} routed to unexpected next_hop {next_hop} (expected {})",
@@ -3639,23 +4415,34 @@ impl OnionBlindRelayerIngress {
         self.unwrap_worker_sealed(pkt.tick_id, pkt.cohort_id, &pkt.payload)
     }
 
-    /// Traverse all 3 backward `POLYVAL`-authenticated hops (`R_3 -> R_2 -> R_1`) with per-tick
-    /// replay deduplication.
+    /// Traverse all 3 backward `POLYVAL`-authenticated hops (`R_3 -> R_2 -> R_1`) with bounded
+    /// multi-tick sliding replay deduplication.
     pub fn route_3hop_backward(
         &mut self,
         mut bwd: AffineBackwardPacket,
     ) -> Result<AffineBackwardPacket, DreggFiRouterError> {
+        let tick = bwd.tick_id;
         for rev_step in 0..HOPS {
             let hop_idx = HOPS - 1 - rev_step;
-            if self.bwd_tick[hop_idx] != Some(bwd.tick_id) {
-                self.bwd_dedup[hop_idx].reset_tick();
-                self.bwd_tick[hop_idx] = Some(bwd.tick_id);
+            if let Some(max_t) = self.bwd_max_tick[hop_idx] {
+                if tick < max_t.saturating_sub(ONION_REPLAY_WINDOW_TICKS) {
+                    return Err(DreggFiRouterError::Onion(format!(
+                        "backward hop {hop_idx} rejected expired tick {tick} (window max {max_t})"
+                    )));
+                }
             }
+            let dedup = self.bwd_dedup[hop_idx]
+                .entry(tick)
+                .or_insert_with(|| TickDedupSet::with_capacity(256));
             let _next = self.relays[hop_idx]
-                .process_affine_backward_in_place_dedup(&mut bwd, &mut self.bwd_dedup[hop_idx])
+                .process_affine_backward_in_place_dedup(&mut bwd, dedup)
                 .map_err(|e| {
                     DreggFiRouterError::Onion(format!("backward hop {hop_idx} rejected: {e:?}"))
                 })?;
+            let new_max = self.bwd_max_tick[hop_idx].map_or(tick, |cur| cur.max(tick));
+            self.bwd_max_tick[hop_idx] = Some(new_max);
+            let floor = new_max.saturating_sub(ONION_REPLAY_WINDOW_TICKS);
+            self.bwd_dedup[hop_idx].retain(|&t, _| t >= floor);
         }
         Ok(bwd)
     }
@@ -4078,7 +4865,72 @@ pub fn audit_native_network_conservation(
     Ok(())
 }
 
+/// Canonical `32 B` commitment binding a [`ShieldedNetworkIntent`] to its maker's `Pool5JoinSplit`
+/// funding proof (`relayer_terms.recipient`) so an attacker can never attach an unrelated `payer_sk`,
+/// redirect `recipient`, or hijack another user's vaulted balance.
+#[allow(clippy::too_many_arguments)]
+pub fn network_intent_binding_digest(
+    intent_id: &[u8; 32],
+    principal_id: PrincipalId,
+    src_network: &str,
+    dst_network: &str,
+    src_asset: &[u8; 32],
+    dst_asset: &[u8; 32],
+    sell_amount: u64,
+    min_buy_amount: u64,
+    recipient: &WalletPublicDescriptor,
+    payer_pk: &PqPublicKey,
+) -> [u8; 32] {
+    let payer_pk_bytes = payer_pk.to_bytes();
+    tshake32(&[
+        b"DREGGFI/NET-INTENT-BIND/v1",
+        intent_id,
+        &principal_id.to_le_bytes(),
+        &(src_network.len() as u32).to_le_bytes(),
+        src_network.as_bytes(),
+        &(dst_network.len() as u32).to_le_bytes(),
+        dst_network.as_bytes(),
+        src_asset,
+        dst_asset,
+        &sell_amount.to_le_bytes(),
+        &min_buy_amount.to_le_bytes(),
+        &recipient.owner_root,
+        &recipient.dir_id,
+        &recipient.ek_1024,
+        &(payer_pk_bytes.len() as u32).to_le_bytes(),
+        &payer_pk_bytes,
+    ])
+}
+
+/// Cryptographic source-note ownership & funding authorization required on every
+/// [`ShieldedNetworkIntent`].
+pub enum ShieldedIntentFundingAuth {
+    /// Verified Lean-emitted `Pool5JoinSplit` ZK proof demonstrating WebAuthn-PRF `sk_spend`
+    /// ownership of the source note at `input_leaf_idx` under a known `pool_root`, deriving
+    /// single-use `nf0` consumed atomically during clearing, and binding `relayer_terms.recipient`
+    /// to [`network_intent_binding_digest`].
+    JoinSplit {
+        statement: Pool5JoinSplitPublic,
+        proof: ProvedSlab,
+        depth: usize,
+        tier: SolanaSecurityTier,
+        relayer_terms: Pool5JoinSplitRelayerTerms,
+        input_note_cm: [u8; 32],
+        input_leaf_idx: u32,
+    },
+}
+
+impl ShieldedIntentFundingAuth {
+    pub fn source_nullifier(&self) -> [u8; 32] {
+        match self {
+            Self::JoinSplit { statement, .. } => statement.nf0,
+        }
+    }
+}
+
 /// Shielded cross-network intent admitted to [`IntersectingNetworkCycleAndPtlcRouter`].
+/// Every intent MUST carry a valid [`ShieldedIntentFundingAuth`] proving ownership of a deposited
+/// source note whose nullifier is consumed atomically upon settlement.
 pub struct ShieldedNetworkIntent {
     pub intent_id: [u8; 32],
     pub principal_id: PrincipalId,
@@ -4090,6 +4942,7 @@ pub struct ShieldedNetworkIntent {
     pub min_buy_amount: u64,
     pub recipient: WalletPublicDescriptor,
     pub payer_sk: PqSecretKey,
+    pub funding_auth: ShieldedIntentFundingAuth,
 }
 
 impl ShieldedNetworkIntent {
@@ -4321,15 +5174,22 @@ impl IntersectingNetworkCycleAndPtlcRouter {
                 salt,
             ));
         }
-        let inserted = dst_pool.settle_shielded_proceeds(&asset_id, &notes)?;
-        for &(leaf_idx, note) in &inserted {
+        let next_leaf = u64::from(dst_pool.tree().len());
+        let dst_scope = dst_pool.pool_scope();
+        let mut memos = Vec::with_capacity(notes.len());
+        for (i, note) in notes.iter().enumerate() {
             let memo = seal_dreggfi_discovery_memo(
                 &recipient.ek_1024,
                 &recipient.dir_id,
-                &note,
-                u64::from(leaf_idx),
+                &dst_scope,
+                note,
+                next_leaf + (i as u64),
                 tag_label,
             )?;
+            memos.push(memo);
+        }
+        let inserted = dst_pool.settle_shielded_proceeds(&asset_id, &notes)?;
+        for memo in memos {
             dst_pool.publish_memo(memo);
         }
         Ok(inserted)
@@ -4337,8 +5197,43 @@ impl IntersectingNetworkCycleAndPtlcRouter {
 
     /// Execute Stage 1 (general `K`-network conservation-cycle ring clearing) + Stage 2 (multi-hop
     /// `Ring71` PTLC fallback crawl across intersecting native exchange pools) + Stage 3 (strict
-    /// per-network native conservation audit).
+    /// per-network native conservation audit) with:
+    /// - Mandatory per-note `Pool5JoinSplit` funding & ownership verification,
+    /// - Atomic source nullifier consumption, and
+    /// - **100% transactional rollback** across all `shielded_pools` and `exchange_pools` on any
+    ///   error.
     pub fn settle_cycles_and_multihop_ptlc_with_rng(
+        &self,
+        shielded_pools: &mut BTreeMap<String, ChainShieldedPool>,
+        exchange_pools: &mut [IntersectingExchangePool],
+        intents: &[ShieldedNetworkIntent],
+        base_expiry_slot: u64,
+        rng: &mut XofRng,
+    ) -> Result<IntersectingNetworkSettlementReport, DreggFiRouterError> {
+        let snap_pools = shielded_pools.clone();
+        let snap_ex_reserves: Vec<(u64, u64)> = exchange_pools
+            .iter()
+            .map(|p| (p.reserve_a, p.reserve_b))
+            .collect();
+
+        let res = self.settle_cycles_and_multihop_ptlc_inner(
+            shielded_pools,
+            exchange_pools,
+            intents,
+            base_expiry_slot,
+            rng,
+        );
+        if res.is_err() {
+            *shielded_pools = snap_pools;
+            for (ex, &(ra, rb)) in exchange_pools.iter_mut().zip(snap_ex_reserves.iter()) {
+                ex.reserve_a = ra;
+                ex.reserve_b = rb;
+            }
+        }
+        res
+    }
+
+    fn settle_cycles_and_multihop_ptlc_inner(
         &self,
         shielded_pools: &mut BTreeMap<String, ChainShieldedPool>,
         exchange_pools: &mut [IntersectingExchangePool],
@@ -4351,14 +5246,120 @@ impl IntersectingNetworkCycleAndPtlcRouter {
                 "settle_cycles_and_multihop_ptlc requires at least one intent",
             ));
         }
+
+        // Phase 0: Pre-validate EVERY intent's recipient descriptor, pools, uniqueness, and
+        // cryptographic source-note ownership (`Pool5JoinSplit` ZK proof) BEFORE any state mutation.
+        let mut seen_intent_ids: HashSet<[u8; 32]> = HashSet::with_capacity(intents.len());
+        let mut seen_batch_nullifiers: HashSet<[u8; 32]> = HashSet::with_capacity(intents.len() * 2);
         for intent in intents {
-            intent.recipient.verify()?;
-            if !shielded_pools.contains_key(&intent.src_network)
-                || !shielded_pools.contains_key(&intent.dst_network)
-            {
-                return Err(DreggFiRouterError::InvalidConfig(
-                    "intent references unknown network shielded pool",
+            if !seen_intent_ids.insert(intent.intent_id) {
+                return Err(DreggFiRouterError::TamperDetected(
+                    "duplicate intent_id in network clearing batch".into(),
                 ));
+            }
+            intent.recipient.verify()?;
+            if intent.sell_amount == 0 || intent.min_buy_amount == 0 {
+                return Err(DreggFiRouterError::InvalidConfig(
+                    "ShieldedNetworkIntent requires positive sell_amount and min_buy_amount",
+                ));
+            }
+            let src_pool = shielded_pools
+                .get(&intent.src_network)
+                .ok_or(DreggFiRouterError::InvalidConfig(
+                    "intent references unknown src_network shielded pool",
+                ))?;
+            let dst_pool = shielded_pools
+                .get(&intent.dst_network)
+                .ok_or(DreggFiRouterError::InvalidConfig(
+                    "intent references unknown dst_network shielded pool",
+                ))?;
+
+            match &intent.funding_auth {
+                ShieldedIntentFundingAuth::JoinSplit {
+                    statement,
+                    proof,
+                    depth,
+                    tier,
+                    relayer_terms,
+                    input_note_cm,
+                    input_leaf_idx,
+                } => {
+                    if *depth != src_pool.depth() {
+                        return Err(DreggFiRouterError::TamperDetected(
+                            "intent funding proof depth does not match src_pool depth".into(),
+                        ));
+                    }
+                    if !ct_eq_32(&statement.pool_scope, &src_pool.pool_scope()) {
+                        return Err(DreggFiRouterError::TamperDetected(
+                            "intent funding proof pool_scope mismatch".into(),
+                        ));
+                    }
+                    if !src_pool.is_known_root(&statement.pool_root) {
+                        return Err(Pool5Error::UnknownRoot.into());
+                    }
+                    if src_pool.leaf_commitment(u64::from(*input_leaf_idx)) != Some(*input_note_cm) {
+                        return Err(DreggFiRouterError::TamperDetected(
+                            "intent source note commitment not found at input_leaf_idx".into(),
+                        ));
+                    }
+                    if !ct_eq_32(&statement.pub_asset, &intent.src_asset)
+                        || statement.public_withdraw_amount != intent.sell_amount
+                        || statement.relayer_fee != 0
+                        || relayer_terms.public_withdraw_amount != intent.sell_amount
+                        || relayer_terms.relayer_fee != 0
+                    {
+                        return Err(DreggFiRouterError::TamperDetected(
+                            "intent funding proof asset/amount does not match intent".into(),
+                        ));
+                    }
+                    if !ct_eq_32(&relayer_terms.target_chain_scope, &dst_pool.pool_scope()) {
+                        return Err(DreggFiRouterError::TamperDetected(
+                            "intent funding proof target_chain_scope does not match dst_pool".into(),
+                        ));
+                    }
+                    let expected_bind = network_intent_binding_digest(
+                        &intent.intent_id,
+                        intent.principal_id,
+                        &intent.src_network,
+                        &intent.dst_network,
+                        &intent.src_asset,
+                        &intent.dst_asset,
+                        intent.sell_amount,
+                        intent.min_buy_amount,
+                        &intent.recipient,
+                        &intent.payer_sk.pk,
+                    );
+                    if !ct_eq_32(&relayer_terms.recipient, &expected_bind) {
+                        return Err(DreggFiRouterError::TamperDetected(
+                            "intent funding proof does not authorize payer_sk / recipient / terms".into(),
+                        ));
+                    }
+                    let expected_memo = tshake32(&[
+                        b"DREGGFI/NET-INTENT-MEMO/v1",
+                        &expected_bind,
+                        input_note_cm,
+                        &u64::from(*input_leaf_idx).to_le_bytes(),
+                    ]);
+                    if !ct_eq_32(&relayer_terms.memo_hash, &expected_memo) {
+                        return Err(DreggFiRouterError::TamperDetected(
+                            "intent funding proof memo_hash does not bind input note".into(),
+                        ));
+                    }
+                    if src_pool.is_nullifier_spent(&statement.nf0)
+                        || src_pool.is_nullifier_spent(&statement.nf1)
+                        || !seen_batch_nullifiers.insert(statement.nf0)
+                        || !seen_batch_nullifiers.insert(statement.nf1)
+                    {
+                        return Err(Pool5Error::NullifierAlreadySpent.into());
+                    }
+                    verify_pool5_joinsplit(*depth, statement, relayer_terms, *tier, proof).map_err(
+                        |e| {
+                            DreggFiRouterError::RelayerRejected(format!(
+                                "intent Pool5JoinSplit funding proof rejected: {e:?}"
+                            ))
+                        },
+                    )?;
+                }
             }
         }
 
@@ -4369,6 +5370,29 @@ impl IntersectingNetworkCycleAndPtlcRouter {
             intents.iter().map(ShieldedNetworkIntent::to_conservation_edge).collect();
         let cycle_plan = detect_and_clear_conservation_cycles(&edges, self.max_cycle_len)
             .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
+
+        // Track which intents have had their verified source-note JoinSplit consumed (burning
+        // their source nullifier & debiting their full `sell_amount` atomically ONCE per intent).
+        let mut consumed_intent = vec![false; intents.len()];
+        let consume_intent_once = |idx: usize,
+                                   consumed: &mut [bool],
+                                   pools: &mut BTreeMap<String, ChainShieldedPool>|
+         -> Result<(), DreggFiRouterError> {
+            if consumed[idx] {
+                return Ok(());
+            }
+            let intent = &intents[idx];
+            let src_pool = pools
+                .get_mut(&intent.src_network)
+                .ok_or(DreggFiRouterError::InvalidConfig("missing src shielded pool"))?;
+            match &intent.funding_auth {
+                ShieldedIntentFundingAuth::JoinSplit { statement, .. } => {
+                    src_pool.apply_joinsplit_transition(statement)?;
+                }
+            }
+            consumed[idx] = true;
+            Ok(())
+        };
 
         let mut settled_rings = Vec::with_capacity(cycle_plan.cleared_cycles.len());
         let mut max_witness_norm = 0u64;
@@ -4391,12 +5415,9 @@ impl IntersectingNetworkCycleAndPtlcRouter {
             .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
             max_witness_norm = max_witness_norm.max(ring_report.max_witness_norm_inf);
 
-            // Apply atomic shielded pool debits and canonical bucketed credits across all `K` networks.
+            // Consume each participating intent's verified source note & nullifier atomically.
             for leg in &ring.legs {
-                let src_pool = shielded_pools
-                    .get_mut(&leg.src_network)
-                    .ok_or(DreggFiRouterError::InvalidConfig("missing src shielded pool"))?;
-                src_pool.debit_shielded_vault(&leg.src_asset, leg.sell_cleared)?;
+                consume_intent_once(leg.edge_index, &mut consumed_intent, shielded_pools)?;
             }
             let mut minted_by_leg = Vec::with_capacity(ring.legs.len());
             for leg in &ring.legs {
@@ -4432,8 +5453,33 @@ impl IntersectingNetworkCycleAndPtlcRouter {
                 continue;
             }
             if residual_sell < min_routable {
-                // Keep sub-bucket dust strictly inside the source shielded pool (100% conserved!).
+                // Refund sub-bucket dust strictly inside the source shielded pool when the intent's
+                // JoinSplit already escrowed `sell_amount` during Stage 1 ring clearing.
                 remaining_shielded_dust[idx] = residual_sell;
+                if consumed_intent[idx] {
+                    let src_pool = shielded_pools
+                        .get_mut(&intent.src_network)
+                        .ok_or(DreggFiRouterError::InvalidConfig("missing src shielded pool"))?;
+                    let dust_salt = draw_os_bytes::<24>()?;
+                    let dust_note = DrgPool5Note::standard(
+                        intent.src_asset,
+                        residual_sell,
+                        intent.recipient.owner_root,
+                        dust_salt,
+                    );
+                    let next_leaf = u64::from(src_pool.tree().len());
+                    let src_scope = src_pool.pool_scope();
+                    let memo = seal_dreggfi_discovery_memo(
+                        &intent.recipient.ek_1024,
+                        &intent.recipient.dir_id,
+                        &src_scope,
+                        &dust_note,
+                        next_leaf,
+                        b"residual-dust-refund",
+                    )?;
+                    src_pool.settle_shielded_proceeds(&intent.src_asset, &[dust_note])?;
+                    src_pool.publish_memo(memo);
+                }
                 continue;
             }
             let pro_rata_min_buy = ((u128::from(residual_sell) * u128::from(intent.min_buy_amount))
@@ -4452,11 +5498,6 @@ impl IntersectingNetworkCycleAndPtlcRouter {
             }
 
             let h = route.steps.len();
-            // Build `H + 1` hop PTLC locks? In an `H`-pool chain `N_0 -> N_1 -> ... -> N_H`:
-            // - Hop `0` (on `N_0`): user locks `sell_in` of `A_0` to Pool 0's Vat,
-            // - Hop `k` (`1 <= k < H`, on `N_k`): Pool `k-1`'s Vat locks `step[k].sell_in` of `A_k` to Pool `k`'s Vat,
-            // - Hop `H` (on `N_H`): Pool `H-1`'s Vat locks `final_buy_out` of `A_H` to user's recipient!
-            // That's `H + 1` native-network PTLC hops linking all `H` intersecting exchange pools atomically!
             let total_ptlc_hops = h + 1;
             let mut payer_sks: Vec<&PqSecretKey> = Vec::with_capacity(total_ptlc_hops);
             let mut descs: Vec<PtlcHopDescriptor> = Vec::with_capacity(total_ptlc_hops);
@@ -4487,6 +5528,7 @@ impl IntersectingNetworkCycleAndPtlcRouter {
                 msg.extend_from_slice(b"DRG/PTLC-CRAWL-HOP/v1|");
                 msg.extend_from_slice(&intent.intent_id);
                 msg.extend_from_slice(&(hop_idx as u32).to_le_bytes());
+                msg.extend_from_slice(&(net_label.len() as u32).to_le_bytes());
                 msg.extend_from_slice(net_label.as_bytes());
                 msg.extend_from_slice(&principal.to_le_bytes());
 
@@ -4519,12 +5561,8 @@ impl IntersectingNetworkCycleAndPtlcRouter {
             max_witness_norm = max_witness_norm.max(ptlc_report.max_witness_norm_inf);
             max_crawl_hops_used = max_crawl_hops_used.max(h);
 
-            // Commit native balance transitions: debit `src_pool`, apply all `H` pool reserve
-            // swaps, and mint canonical bucketed `DRGPOOL5` + `DRGDISC2` proceeds on `dst_pool`.
-            let src_pool = shielded_pools
-                .get_mut(&intent.src_network)
-                .ok_or(DreggFiRouterError::InvalidConfig("missing src shielded pool"))?;
-            src_pool.debit_shielded_vault(&intent.src_asset, residual_sell)?;
+            // Consume intent's verified source note & nullifier if not already consumed in Stage 1.
+            consume_intent_once(idx, &mut consumed_intent, shielded_pools)?;
 
             for step in &route.steps {
                 exchange_pools[step.pool_index].apply_directed_swap(

@@ -564,7 +564,9 @@ impl LnpLiteShape {
         let in_bound_sq = ((d_t * n_t + n_raw) * DEG71) as u128 * (half * half);
         let groups = 2 * d_t;
         let mut n0 = d_t * n_t + n_raw + groups * 8;
+        let mut seen = Vec::with_capacity(8);
         for _ in 0..8 {
+            seen.push(n0);
             let plan = OuterLabPlan::build_for_tier(n0, in_bound_sq, self.tier)?;
             let a0 = plan.rounds[0].arity;
             let later: usize = plan.rounds[1..].iter().map(|r| r.arity).product();
@@ -572,7 +574,21 @@ impl LnpLiteShape {
             let need = d_t * (n_t - 2 * n_x) + n_raw + groups * a0 * chunk0;
             let bw0 = need.div_ceil(a0).max(groups * chunk0 + 1);
             let n0_new = a0 * bw0;
-            if plan.n0 == n0_new && plan.rounds[0].bw * a0 == n0_new {
+            let final_plan = if plan.n0 == n0_new && plan.rounds[0].bw * a0 == n0_new {
+                Some(plan)
+            } else if seen.contains(&n0_new) {
+                // Break 2-cycle schedule oscillations by pinning the current schedule at `n0_new`.
+                let spec: Vec<(usize, bool, bool, u32)> = plan
+                    .rounds
+                    .iter()
+                    .map(|r| (r.arity, r.commit_t, r.commit_h, r.digit_bits))
+                    .collect();
+                OuterLabPlan::from_schedule_for_tier(n0_new, in_bound_sq, &spec, self.tier)
+                    .filter(|p| p.n0 == n0_new && p.rounds[0].bw * a0 == n0_new)
+            } else {
+                None
+            };
+            if let Some(plan) = final_plan {
                 let mut pairs = Vec::with_capacity(d_t * d_t);
                 for d in 0..d_t {
                     for e in 0..d_t {

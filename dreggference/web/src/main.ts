@@ -16,6 +16,7 @@ import {
 import type {
   DiscoveredNote, PoiWitnessInput, QuadPathStep, VaultInput, WalletDescriptor,
 } from "./vault";
+import { installCipherclerkBridge } from "./cipherclerk";
 import {
   createDemoPasskey, createHardwarePasskey, demoPasskeyAvailable, unlockHardwarePasskey,
 } from "./webauthn_prf";
@@ -182,6 +183,7 @@ async function refreshStatus(showError = false): Promise<boolean> {
     network = readNetworkStatus(await api.status());
     updateNetworkPresence(true);
     renderNetwork();
+    cipherclerk.emit("status", { network: network.network, leafCount: network.leafCount });
     return true;
   } catch (error) {
     updateNetworkPresence(false);
@@ -255,6 +257,7 @@ async function syncNotes(): Promise<void> {
     setText("scan-status-text", `${next.envelopes.length} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms · ${notes.size} total this session`);
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
     renderNetwork();
+    cipherclerk.emit("sync", { envelopes: next.envelopes.length, found: found.length, ownedTotal: notes.size });
   } finally {
     setBusy(syncButton, false);
   }
@@ -286,6 +289,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     setText("ai-channel-state", "Not opened");
     setText("ai-tick-state", "Next tick 1");
     toast(secret.demo ? "Demo vault open. Hardware PRF is not in use." : "Hardware passkey vault unlocked.");
+    cipherclerk.emit("unlock", { ownerRoot5: bytesToHex(opened.ownerRoot), demo: secret.demo });
     await syncNotes();
   } catch (error) {
     if (vault) {
@@ -308,6 +312,7 @@ function lockWallet(): void {
   vault = undefined;
   descriptor = undefined;
   credentialId = "";
+  cipherclerk.emit("lock", {});
   notes.clear();
   spentNullifiers = new Set();
   syncState = undefined;
@@ -733,4 +738,11 @@ byId("endpoint-form").addEventListener("submit", (event) => {
   window.location.assign(url);
 });
 input("endpoint-input").value = api.baseUrl;
+const cipherclerk = installCipherclerkBridge({
+  api,
+  getVault: () => vault,
+  getDescriptor: () => descriptor,
+  getNetwork: () => network,
+  lockVault: lockWallet,
+});
 void refreshStatus(true);

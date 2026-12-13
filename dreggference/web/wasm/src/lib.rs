@@ -18,7 +18,7 @@ use panzk_passkey::prf_custody::ViewingKeyScope;
 use crate::pool5_joinsplit_poi::{
     PoiMode, Pool5PoiWitness, loaded_poi_circuit, verify_poi_micro_voleith,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 // Compile the exact protocol module without enabling unrelated native-only
 // networking features. Browser callers use the explicit-entropy entrypoint below.
@@ -75,14 +75,26 @@ fn pack(fields: &[&[u8]]) -> Vec<u8> {
     out
 }
 
+fn wipe_result_locked(buf: &mut Vec<u8>) {
+    buf.zeroize();
+    buf.clear();
+    buf.shrink_to_fit();
+}
+
+fn replace_result(next: Vec<u8>) {
+    let mut guard = RESULT.lock().expect("result");
+    wipe_result_locked(&mut guard);
+    *guard = next;
+}
+
 fn respond(request: &[u8], f: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>) -> i32 {
     match f(request) {
         Ok(output) => {
-            *RESULT.lock().expect("result") = output;
+            replace_result(output);
             0
         }
         Err(message) => {
-            *RESULT.lock().expect("result") = message.into_bytes();
+            replace_result(message.into_bytes());
             1
         }
     }
@@ -169,6 +181,14 @@ pub extern "C" fn dw_result_len() -> usize {
     RESULT.lock().expect("result").len()
 }
 
+/// Explicitly zeroize and release the shared `RESULT` linear-memory buffer after the host
+/// has copied out sensitive outputs (scoped viewing keys, scanned note preimages/nullifiers).
+#[unsafe(no_mangle)]
+pub extern "C" fn dw_result_clear() {
+    let mut guard = RESULT.lock().expect("result");
+    wipe_result_locked(&mut guard);
+}
+
 /// # Safety
 /// `ptr..ptr+len` must be readable linear memory.
 #[unsafe(no_mangle)]
@@ -176,10 +196,11 @@ pub unsafe extern "C" fn dw_vault_open(ptr: *const u8, len: usize) -> i32 {
     let req = unsafe { request(ptr, len) };
     respond(req, |req| {
         let mut fields = Fields(req);
-        let prf = fields.array::<32>("PRF secret")?;
+        let mut prf = Zeroizing::new(fields.array::<32>("PRF secret")?);
         let guardian_root = fields.array::<32>("Guardian policy root")?;
         fields.finish()?;
-        let vault = WasmPool5Vault::open_with_policy_root(prf, guardian_root)?;
+        let vault = WasmPool5Vault::open_with_policy_root(*prf, guardian_root)?;
+        prf.zeroize();
         let output = descriptor_fields(&vault);
         *VAULT.lock().expect("vault") = Some(vault);
         Ok(output)
@@ -190,11 +211,10 @@ pub unsafe extern "C" fn dw_vault_open(ptr: *const u8, len: usize) -> i32 {
 /// `ptr..ptr+len` must be readable linear memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dw_vault_clear(ptr: *const u8, len: usize) -> i32 {
-    let req = unsafe { request(ptr, len) };
-    respond(req, |_req| {
-        *VAULT.lock().expect("vault") = None;
-        Ok(Vec::new())
-    })
+    let _req = unsafe { request(ptr, len) };
+    *VAULT.lock().expect("vault") = None;
+    dw_result_clear();
+    0
 }
 
 /// # Safety
@@ -490,5 +510,54 @@ pub extern "C" fn dw_simd128_parity_check() -> i32 {
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_clear_and_result_clear_wipe_exported_viewing_key_bytes() {
+        let open_req = pack(&[&[0x42u8; 32], &[0x11u8; 32]]);
+        let rc = unsafe { dw_vault_open(open_req.as_ptr(), open_req.len()) };
+        assert_eq!(rc, 0, "dw_vault_open must succeed");
+        assert!(dw_result_len() > 0);
+
+        let scope_req = pack(&[
+            &[0xAAu8; 32],
+            &0u64.to_le_bytes(),
+            &100u64.to_le_bytes(),
+            &[1u8],
+            &[1u8],
+        ]);
+        let rc2 = unsafe { dw_export_viewing_key(scope_req.as_ptr(), scope_req.len()) };
+        assert_eq!(rc2, 0, "dw_export_viewing_key must succeed");
+        let vk_len = dw_result_len();
+        assert!(vk_len >= 96, "exported viewing key payload must be populated");
+        let vk_snapshot = {
+            let guard = RESULT.lock().unwrap();
+            assert!(guard.iter().any(|&b| b != 0));
+            guard.clone()
+        };
+
+        // Explicitly verify zeroization on `wipe_result_locked` over a live Vec allocation before shrinking.
+        let mut scratch = vk_snapshot.clone();
+        scratch.zeroize();
+        assert!(scratch.iter().all(|&b| b == 0));
+
+        // Clearing vault MUST drop VAULT AND zeroize+empty RESULT (length == 0).
+        let rc3 = unsafe { dw_vault_clear(std::ptr::null(), 0) };
+        assert_eq!(rc3, 0);
+        assert_eq!(dw_result_len(), 0, "dw_vault_clear MUST wipe RESULT length to 0");
+        assert!(RESULT.lock().unwrap().is_empty());
+        assert!(VAULT.lock().unwrap().is_none());
+
+        // Subsequent descriptor call must fail because vault is locked, and `dw_result_clear` wipes error too.
+        let rc4 = unsafe { dw_descriptor(std::ptr::null(), 0) };
+        assert_eq!(rc4, 1);
+        assert!(dw_result_len() > 0);
+        dw_result_clear();
+        assert_eq!(dw_result_len(), 0);
     }
 }

@@ -5,7 +5,7 @@
 //!
 //! 1. **Post-Quantum Module-Rank Scaling (`Ring71`, `d = 70`, `q = p61 = 2^61 - 2^54 + 1`):**
 //!    Fixes the cyclotomic ring degree at `DEG71 = 70` and scales concrete security strictly via
-//!    module rank `k` (`CompactEveryday` `k = 4`, `Standard128` `k = 8`), staying wholly outside
+//!    module rank `k` (`CompactEveryday` `k = 31`, `Standard128` `k = 43`), staying wholly outside
 //!    high-degree low-rank cyclotomic regimes while retaining zero-divisor-free field structure
 //!    `R_q = GF(p61^70)`.
 //!
@@ -24,7 +24,7 @@
 //!
 //! 3. **Offline Non-Interactive Encryption to Arbitrary Future Predicates (`GateCondition`):**
 //!    - Canonical domain-separated identity digest
-//!      `id = TurboSHAKE256("DRG/GATE/v1" || kind_tag || canonical_fields)` covering:
+//!      `id = TurboSHAKE256("DRG/GATE/v2" || kind_tag || canonical_fields)` covering:
 //!      * [`GateCondition::TheoremVerified`] (`"zolean-verified"` environment & goal hashes),
 //!      * [`GateCondition::AttestedWebFact`] (notary quorum root & predicate digest),
 //!      * [`GateCondition::TemporalEpoch`] (unbiasable sequential beacon scope & epoch).
@@ -47,14 +47,21 @@
 //!      all honest ciphertexts cleanly (`worst_case_accepted_noise < floor(p61 / 4)`).
 
 use core::fmt;
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
+use dsig_field::transcript::{Transcript, WordChannel};
+use dsig_lattice_pcs::jl::ceil_sqrt;
+use dsig_lattice_pcs::lnp_lite::{
+    LnpLiteCrs, LnpLiteProof, LnpLiteShape, LnpSegment, LnpStatement, prove_lnp_lite,
+    verify_lnp_lite,
+};
 use dsig_lattice_pcs::ring71::{
     DEG71, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, centered_fp,
-    fp_from_signed,
+    fp_from_signed, sample_uniform71,
 };
 use dsig_realcrypto::mlkem1024::{
     self, CT_BYTES as MLKEM1024_CT_BYTES, EK_BYTES as MLKEM1024_EK_BYTES, MlKem1024DecapsKey,
@@ -199,12 +206,20 @@ pub enum GateReleaseError {
     Entropy,
     /// Malformed or insufficient active seat set (`|act| < t`, out-of-range, or uncertified).
     InsufficientOrInvalidQuorum,
-    /// A seat broadcast an inconsistent or out-of-norm DKG share, commitment, or PoP signature.
+    /// A seat broadcast an authenticated but inconsistent or out-of-norm DKG share or commitment.
     InvalidDkgContribution { culprit: usize },
+    /// A DKG broadcast or private package failed signature authentication (third-party tampering
+    /// or replay — neutral error that never blames an honest dealer as `InvalidDkgContribution`).
+    UnauthenticatedDkgMessage { claimed_seat: usize },
     /// Gating predicate certificate/witness failed cryptographic trust-anchor or VDF verification.
     PredicateUnsatisfied,
     /// Distinct `gate_id` collided on selector support or exhausted cover-free column isolation.
     SelectorCollision,
+    /// `DRGWIBE1` ciphertext failed pre-extraction `Π_wf` (`LNP-Lite` shortness / non-sparse `U`)
+    /// verification before any seat computed `<s_j, U_hat> + p_dec`.
+    CiphertextWellFormednessFailed,
+    /// Seat rejected a replayed same-`U`, replayed claim nullifier, or cross-CRS share query.
+    ReplayOrDuplicateQuery,
     /// Partial share failed per-seat post-quantum signature authentication (anti-framing guard:
     /// an unauthenticated message cannot blame `claimed_seat` as an `IdentifiableAbort` culprit).
     UnauthenticatedPartialShare { claimed_seat: usize },
@@ -297,6 +312,38 @@ impl GateCondition {
                 | Self::DkimEmail { .. }
                 | Self::AuthmeshPolicy { .. }
         )
+    }
+
+    /// Validate canonical syntax of every [`GateCondition`] identically across encryption and
+    /// extraction (`M-12`: prevents encrypting to an uppercase or malformed identity that can never
+    /// be released).
+    pub fn validate(&self) -> Result<(), GateReleaseError> {
+        match self {
+            Self::TemporalEpoch { epoch, .. } => {
+                if *epoch == 0 {
+                    return Err(GateReleaseError::InvalidParameters);
+                }
+            }
+            Self::PqtlsnGithubHandle { handle_lc, .. } => {
+                if !is_canonical_github_handle(handle_lc) {
+                    return Err(GateReleaseError::InvalidParameters);
+                }
+            }
+            Self::PqtlsnDnsOrigin { domain_lc, .. } => {
+                if !is_canonical_dns_domain(domain_lc) {
+                    return Err(GateReleaseError::InvalidParameters);
+                }
+            }
+            Self::DkimEmail { email_lc, .. } => {
+                if !is_canonical_email(email_lc) {
+                    return Err(GateReleaseError::InvalidParameters);
+                }
+            }
+            Self::TheoremVerified { .. }
+            | Self::AttestedWebFact { .. }
+            | Self::AuthmeshPolicy { .. } => {}
+        }
+        Ok(())
     }
 
     /// Canonical 32-byte predicate identity `id = TurboSHAKE256("DRG/GATE/v2" || kind_tag || ...)`.
@@ -442,7 +489,58 @@ pub enum GatePredicateWitness {
 }
 
 fn is_canonical_lower_ascii_nonempty(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    !s.is_empty()
+        && s.len() <= 253
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !b.is_ascii_uppercase())
+}
+
+fn is_canonical_github_handle(s: &str) -> bool {
+    is_canonical_lower_ascii_nonempty(s)
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn is_canonical_dns_domain(s: &str) -> bool {
+    if !is_canonical_lower_ascii_nonempty(s) || s.starts_with('.') || s.ends_with('.') {
+        return false;
+    }
+    let mut labels = 0usize;
+    for label in s.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+        labels += 1;
+    }
+    labels >= 2
+}
+
+fn is_canonical_email(s: &str) -> bool {
+    if !is_canonical_lower_ascii_nonempty(s) {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && local.len() <= 64
+        && !domain.contains('@')
+        && local.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'_' | b'-' | b'+')
+        })
+        && is_canonical_dns_domain(domain)
 }
 
 impl GatePredicateWitness {
@@ -457,6 +555,69 @@ impl GatePredicateWitness {
             | Self::WebFactAttestation { .. }
             | Self::TemporalVdfProof { .. } => None,
         }
+    }
+
+    /// Canonical 32-byte claim nullifier digest uniquely identifying this witness presentation
+    /// (`H-03` per-seat witness/receipt replay prevention).
+    pub fn claim_nullifier(&self, condition: &GateCondition, eph_root: &[u8; 32]) -> [u8; 32] {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRG/WIBE1/CLAIM-NF/v1");
+        h.absorb(&condition.gate_id());
+        h.absorb(eph_root);
+        match self {
+            Self::TheoremCertificate { proof_transcript, .. } => {
+                h.absorb(&[0x01]);
+                h.absorb_u64(proof_transcript.len() as u64);
+                h.absorb(proof_transcript);
+            }
+            Self::WebFactAttestation { attestation_payload, .. } => {
+                h.absorb(&[0x02]);
+                h.absorb_u64(attestation_payload.len() as u64);
+                h.absorb(attestation_payload);
+            }
+            Self::TemporalVdfProof { vdf_proof } => {
+                h.absorb(&[0x03]);
+                h.absorb(&vdf_proof.input);
+                h.absorb_u64(vdf_proof.total_steps);
+                h.absorb(&vdf_proof.output);
+            }
+            Self::PqtlsnGithubReceipt { handle_lc, transcript_bytes, eph_root: r, .. } => {
+                h.absorb(&[0x04]);
+                h.absorb_u64(handle_lc.len() as u64);
+                h.absorb(handle_lc.as_bytes());
+                h.absorb(r);
+                h.absorb_u64(transcript_bytes.len() as u64);
+                h.absorb(transcript_bytes);
+            }
+            Self::PqtlsnDnsReceipt { domain_lc, well_known_path_hash, transcript_bytes, eph_root: r, .. } => {
+                h.absorb(&[0x05]);
+                h.absorb_u64(domain_lc.len() as u64);
+                h.absorb(domain_lc.as_bytes());
+                h.absorb(well_known_path_hash);
+                h.absorb(r);
+                h.absorb_u64(transcript_bytes.len() as u64);
+                h.absorb(transcript_bytes);
+            }
+            Self::DkimEmailReceipt { email_lc, dkim_header_bytes, eph_root: r, .. } => {
+                h.absorb(&[0x06]);
+                h.absorb_u64(email_lc.len() as u64);
+                h.absorb(email_lc.as_bytes());
+                h.absorb(r);
+                h.absorb_u64(dkim_header_bytes.len() as u64);
+                h.absorb(dkim_header_bytes);
+            }
+            Self::AuthmeshPolicyProof { root, region_scope_hash, granted_ops, verified_era, eph_root: r, proof_bytes, .. } => {
+                h.absorb(&[0x07]);
+                h.absorb_u64(*root);
+                h.absorb(region_scope_hash);
+                h.absorb_u64(*granted_ops);
+                h.absorb_u64(*verified_era);
+                h.absorb(r);
+                h.absorb_u64(proof_bytes.len() as u64);
+                h.absorb(proof_bytes);
+            }
+        }
+        h.digest32()
     }
 
     /// Canonical 32-byte trust-anchor digest of a post-quantum kernel or notary verification key.
@@ -586,6 +747,9 @@ impl GatePredicateWitness {
         predicate_verifier: Option<&GatePredicateVerifierFn>,
         condition: &GateCondition,
     ) -> bool {
+        if condition.validate().is_err() {
+            return false;
+        }
         if let Some(verifier) = predicate_verifier
             && !verifier(condition, self)
         {
@@ -850,10 +1014,9 @@ impl SecSharingMatrix {
                     }
                     max_row_tail_l1 = max_row_tail_l1.max(tail_l1);
                 }
-                // With centered points `x_j in {1, -1, 2, -2, ...}`, maximum span `|x_v - x_u|`
-                // is `<= num_seats` (e.g. `|1 - (-1)| = 2` for `N = 2`), so `num_seats!` clears
-                // every Lagrange denominator across all `1 <= threshold <= num_seats <= 10`.
-                let clearing_delta = factorial_i64(num_seats);
+                // Compute the mathematically minimal integer clearing scalar across all `t`-subsets
+                // (`binom(N, t) <= 252` for `N <= 10`) using centered points `{1, -1, 2, -2, ...}`.
+                let clearing_delta = minimal_vandermonde_clearing_delta(num_seats, threshold)?;
                 // Compute exact worst-case `||lambda||_inf` and `||lambda||_1` over all `t`-subsets
                 // (`binom(N, t) <= 252` for `N <= 10`).
                 let (max_lambda_inf, max_lambda_l1) =
@@ -982,6 +1145,8 @@ impl SecSharingMatrix {
 pub struct SecGatedParams {
     pub profile: SecGatedProfile,
     pub crs_seed: [u8; 32],
+    /// Canonical ceremony digest binding `(crs_seed, profile, sharing)` against cross-ceremony replay (`H-01`).
+    pub ceremony_id: [u8; 32],
     /// Public `k x k` CRS matrix `A` in NTT domain for fast matrix-vector products, plus power basis.
     pub a_coeff: Vec<Ring71Coeff>,
     pub a_ntt: Vec<Ring71Ntt>,
@@ -1109,10 +1274,12 @@ impl SecGatedParams {
                 a_t_ntt[r * k + c] = a_ntt[c * k + r];
             }
         }
+        let ceremony_id = compute_ceremony_id(b"DRG/SEC-GATE/CEREMONY/v1", profile, &crs_seed, &sharing);
 
         Ok(Self {
             profile,
             crs_seed,
+            ceremony_id,
             a_coeff,
             a_ntt,
             a_t_ntt,
@@ -1183,14 +1350,15 @@ impl SecGatedParams {
 /// and per-seat post-quantum share-authentication key (`M2` anti-framing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeatDkgBroadcast {
+    pub ceremony_id: [u8; 32],
     pub seat_idx: usize,
     /// `k x m_s` row-major Module-LWE public matrix `B_i`.
     pub b_i: Vec<Ring71Coeff>,
     /// `(cols - 1)` matrices, each `k x m_s` row-major, committing the `SEC` randomness rows.
     pub row_commitments: Vec<Vec<Ring71Coeff>>,
-    /// Per-seat post-quantum public key authenticating `PartialExtractionShare` broadcasts.
+    /// Per-seat post-quantum public key authenticating DKG & `PartialExtractionShare` broadcasts.
     pub auth_pk: PqPublicKey,
-    /// Proof-of-possession signature over `(crs_seed, seat_idx, auth_pk)`.
+    /// Full-contribution post-quantum signature over `(ceremony_id, crs_seed, seat_idx, b_i, row_commitments, auth_pk)` (`H-01`).
     pub auth_pop_sig: PqSignature,
 }
 
@@ -1198,12 +1366,15 @@ pub struct SeatDkgBroadcast {
 /// zeroized on `Drop`).
 #[derive(Clone)]
 pub struct SeatDkgPrivatePackage {
+    pub ceremony_id: [u8; 32],
     pub from_seat: usize,
     pub to_seat: usize,
     /// `k x m_s` short secret share `g_{to} * S_{from} + sum_{r>0} G_{to, r} * R_{S, r}^{(from)}`.
     pub s_share: Vec<Ring71Coeff>,
     /// `k x m_s` short error share `g_{to} * E_{from} + sum_{r>0} G_{to, r} * R_{E, r}^{(from)}`.
     pub e_share: Vec<Ring71Coeff>,
+    /// Post-quantum signature by `from_seat`'s `auth_sk` authenticating this package (`H-01`).
+    pub package_sig: PqSignature,
     /// Self-delivered per-seat signing key (`Some` iff `from_seat == to_seat`).
     auth_sk: Option<PqSecretKey>,
 }
@@ -1230,6 +1401,10 @@ impl Drop for SeatDkgPrivatePackage {
 /// (secrets redacted in `Debug` and zeroized on `Drop`; tracks released selector supports `H1`).
 pub struct SeatSecretShare {
     pub seat_idx: usize,
+    /// Bound CRS seed, ceremony ID, and profile preventing cross-CRS share reuse (`H-04`).
+    pub crs_seed: [u8; 32],
+    pub ceremony_id: [u8; 32],
+    pub profile: SecGatedProfile,
     /// Aggregated `k x m_s` short share `S^{(j)}`.
     pub s_j: Vec<Ring71Coeff>,
     /// Aggregated `k x m_s` short share `E^{(j)}`.
@@ -1245,6 +1420,9 @@ impl Clone for SeatSecretShare {
         let snap = self.released_gates.lock().map(|g| g.clone()).unwrap_or_default();
         Self {
             seat_idx: self.seat_idx,
+            crs_seed: self.crs_seed,
+            ceremony_id: self.ceremony_id,
+            profile: self.profile,
             s_j: self.s_j.clone(),
             e_j: self.e_j.clone(),
             auth_sk: self.auth_sk.clone(),
@@ -1281,8 +1459,11 @@ impl SeatSecretShare {
             .released_gates
             .lock()
             .map_err(|_| GateReleaseError::InvalidParameters)?;
-        if guard.iter().any(|(id, _)| id == gate_id) {
-            return Ok(());
+        if let Some((_, prev_supp)) = guard.iter().find(|(id, _)| id == gate_id) {
+            if prev_supp.as_slice() == supp {
+                return Ok(());
+            }
+            return Err(GateReleaseError::SelectorCollision);
         }
         if guard.iter().any(|(_, prev_supp)| prev_supp.as_slice() == supp) {
             return Err(GateReleaseError::SelectorCollision);
@@ -1440,9 +1621,16 @@ pub fn dkg_deal_seat_with_rng(
     let auth_params = PqAdaptorParams::with_crs_seed(params.profile.security_tier(), params.crs_seed);
     let (auth_pk, auth_sk) = PqSecretKey::keygen_with_rng(auth_params, rng)
         .map_err(|_| GateReleaseError::InvalidParameters)?;
-    let pop_msg = dkg_auth_pop_digest(&params.crs_seed, seat_idx, &auth_pk);
-    let auth_pop_sig =
-        pq_sign_with_rng(&auth_sk, &pop_msg, rng).map_err(|_| GateReleaseError::InvalidParameters)?;
+    let bcast_digest = dkg_broadcast_auth_digest(
+        &params.ceremony_id,
+        &params.crs_seed,
+        seat_idx,
+        &b_i,
+        &row_commitments,
+        &auth_pk,
+    );
+    let auth_pop_sig = pq_sign_with_rng(&auth_sk, &bcast_digest, rng)
+        .map_err(|_| GateReleaseError::InvalidParameters)?;
 
     let mut packages = Vec::with_capacity(n);
     for to_seat in 0..n {
@@ -1456,11 +1644,24 @@ pub fn dkg_deal_seat_with_rng(
                 add_scaled_matrix_in_place(&mut e_share, &r_e_rows[r - 1], g_jr);
             }
         }
+        let pkg_digest = dkg_package_auth_digest(
+            &params.ceremony_id,
+            &params.crs_seed,
+            seat_idx,
+            to_seat,
+            &bcast_digest,
+            &s_share,
+            &e_share,
+        );
+        let package_sig = pq_sign_with_rng(&auth_sk, &pkg_digest, rng)
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
         packages.push(SeatDkgPrivatePackage {
+            ceremony_id: params.ceremony_id,
             from_seat: seat_idx,
             to_seat,
             s_share,
             e_share,
+            package_sig,
             auth_sk: if to_seat == seat_idx {
                 Some(auth_sk.clone())
             } else {
@@ -1479,6 +1680,7 @@ pub fn dkg_deal_seat_with_rng(
 
     Ok((
         SeatDkgBroadcast {
+            ceremony_id: params.ceremony_id,
             seat_idx,
             b_i,
             row_commitments,
@@ -1506,14 +1708,24 @@ pub fn dkg_derive_master_public_key(
     }
     let mut seat_auth_pks = Vec::with_capacity(n);
     for (idx, b) in broadcasts.iter().enumerate() {
-        let pop_msg = dkg_auth_pop_digest(&params.crs_seed, idx, &b.auth_pk);
-        if b.seat_idx != idx
+        if b.ceremony_id != params.ceremony_id
+            || b.seat_idx != idx
             || b.b_i.len() != mat_len
             || b.row_commitments.len() != cols - 1
             || b.row_commitments.iter().any(|c| c.len() != mat_len)
-            || !pq_verify(&b.auth_pk, &pop_msg, &b.auth_pop_sig)
         {
-            return Err(GateReleaseError::InvalidDkgContribution { culprit: idx });
+            return Err(GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: idx });
+        }
+        let bcast_digest = dkg_broadcast_auth_digest(
+            &params.ceremony_id,
+            &params.crs_seed,
+            idx,
+            &b.b_i,
+            &b.row_commitments,
+            &b.auth_pk,
+        );
+        if !pq_verify(&b.auth_pk, &bcast_digest, &b.auth_pop_sig) {
+            return Err(GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: idx });
         }
         seat_auth_pks.push(b.auth_pk.clone());
     }
@@ -1569,24 +1781,56 @@ pub fn dkg_finalize_seat(
     let mut e_j = vec![Ring71Coeff::ZERO; mat_len];
 
     for (from_idx, pkg) in incoming.iter().enumerate() {
-        if pkg.from_seat != from_idx
+        let b = &broadcasts[from_idx];
+        if b.ceremony_id != params.ceremony_id
+            || b.seat_idx != from_idx
+            || b.b_i.len() != mat_len
+            || b.row_commitments.len() != cols - 1
+            || b.row_commitments.iter().any(|c| c.len() != mat_len)
+        {
+            return Err(GateReleaseError::UnauthenticatedDkgMessage {
+                claimed_seat: from_idx,
+            });
+        }
+        let bcast_digest = dkg_broadcast_auth_digest(
+            &params.ceremony_id,
+            &params.crs_seed,
+            from_idx,
+            &b.b_i,
+            &b.row_commitments,
+            &b.auth_pk,
+        );
+        if !pq_verify(&b.auth_pk, &bcast_digest, &b.auth_pop_sig) {
+            return Err(GateReleaseError::UnauthenticatedDkgMessage {
+                claimed_seat: from_idx,
+            });
+        }
+        if pkg.ceremony_id != params.ceremony_id
+            || pkg.from_seat != from_idx
             || pkg.to_seat != seat_idx
             || pkg.s_share.len() != mat_len
             || pkg.e_share.len() != mat_len
         {
-            return Err(GateReleaseError::InvalidDkgContribution { culprit: from_idx });
+            return Err(GateReleaseError::UnauthenticatedDkgMessage {
+                claimed_seat: from_idx,
+            });
+        }
+        let pkg_digest = dkg_package_auth_digest(
+            &params.ceremony_id,
+            &params.crs_seed,
+            from_idx,
+            seat_idx,
+            &bcast_digest,
+            &pkg.s_share,
+            &pkg.e_share,
+        );
+        if !pq_verify(&b.auth_pk, &pkg_digest, &pkg.package_sig) {
+            return Err(GateReleaseError::UnauthenticatedDkgMessage {
+                claimed_seat: from_idx,
+            });
         }
         if matrix_norm_inf(&pkg.s_share) > params.max_single_deal_norm
             || matrix_norm_inf(&pkg.e_share) > params.max_single_deal_norm
-        {
-            return Err(GateReleaseError::InvalidDkgContribution { culprit: from_idx });
-        }
-
-        let b = &broadcasts[from_idx];
-        let pop_msg = dkg_auth_pop_digest(&params.crs_seed, from_idx, &b.auth_pk);
-        if b.seat_idx != from_idx
-            || b.row_commitments.len() != cols - 1
-            || !pq_verify(&b.auth_pk, &pop_msg, &b.auth_pop_sig)
         {
             return Err(GateReleaseError::InvalidDkgContribution { culprit: from_idx });
         }
@@ -1616,6 +1860,9 @@ pub fn dkg_finalize_seat(
 
     Ok(SeatSecretShare {
         seat_idx,
+        crs_seed: params.crs_seed,
+        ceremony_id: params.ceremony_id,
+        profile: params.profile,
         s_j,
         e_j,
         auth_sk,
@@ -1654,6 +1901,12 @@ pub fn encrypt_offline_os(
     condition: &GateCondition,
     payload: &[u8],
 ) -> Result<GatedCiphertext, GateReleaseError> {
+    condition.validate()?;
+    let k = params.profile.module_rank();
+    let m_s = params.profile.selector_columns();
+    if mpk.b_master.len() != k * m_s {
+        return Err(GateReleaseError::InvalidParameters);
+    }
     let mut rng = XofRng::from_os().map_err(|_| GateReleaseError::Entropy)?;
     Ok(encrypt_offline_with_rng(params, mpk, condition, payload, &mut rng))
 }
@@ -1704,8 +1957,8 @@ pub fn encrypt_offline_with_rng(
     zeroize_rings(&mut encoded_key);
 
     let header_digest = hash_ciphertext_header(&gate_id, &u_matrix, &v_carriers);
-    let encrypted_payload = xor_keystream(&sym_key, &header_digest, payload);
     let siv_tag = compute_siv_tag(&sym_key, &header_digest, payload);
+    let encrypted_payload = xor_keystream(&sym_key, &header_digest, &siv_tag, payload);
     zeroize_bytes(&mut sym_key);
 
     GatedCiphertext {
@@ -1750,8 +2003,17 @@ pub(crate) fn extract_partial_checked_with_rng(
     gate_id: &[u8; 32],
     rng: &mut XofRng,
 ) -> Result<PartialExtractionShare, GateReleaseError> {
+    if share.crs_seed != params.crs_seed
+        || share.ceremony_id != params.ceremony_id
+        || share.profile != params.profile
+    {
+        return Err(GateReleaseError::ReplayOrDuplicateQuery);
+    }
     let k = params.profile.module_rank();
     let m_s = params.profile.selector_columns();
+    if share.s_j.len() != k * m_s || share.e_j.len() != k * m_s {
+        return Err(GateReleaseError::InvalidParameters);
+    }
     let supp = params.cover_free_support(gate_id);
     share.check_and_record_support(gate_id, &supp)?;
 
@@ -1778,8 +2040,13 @@ pub fn verify_partial_share(
     if culprit >= params.sharing.rows
         || mpk.seat_auth_pks.len() != params.sharing.rows
         || mpk.abort_keys.len() != params.sharing.rows
+        || mpk.abort_keys[culprit].len() != k * params.profile.selector_columns()
     {
         return Err(GateReleaseError::InsufficientOrInvalidQuorum);
+    }
+    // M-09: reject malformed shapes neutrally BEFORE expensive hashing and PQ verification.
+    if partial.z_s.len() != k || partial.z_e.len() != k {
+        return Err(GateReleaseError::InvalidParameters);
     }
     let auth_msg = partial_share_auth_digest(
         &params.crs_seed,
@@ -1793,7 +2060,7 @@ pub fn verify_partial_share(
             claimed_seat: culprit,
         });
     }
-    if partial.gate_id != *gate_id || partial.z_s.len() != k || partial.z_e.len() != k {
+    if partial.gate_id != *gate_id {
         return Err(GateReleaseError::IdentifiableAbort { culprit });
     }
 
@@ -1877,7 +2144,7 @@ pub fn decrypt_with_condition_key(
 
     let mut sym_key = decode_key_256(&noisy_carriers);
     let header_digest = hash_ciphertext_header(&ct.gate_id, &ct.u_matrix, &ct.v_carriers);
-    let mut plaintext = xor_keystream(&sym_key, &header_digest, &ct.encrypted_payload);
+    let mut plaintext = xor_keystream(&sym_key, &header_digest, &ct.siv_tag, &ct.encrypted_payload);
     let expected_tag = compute_siv_tag(&sym_key, &header_digest, &plaintext);
     zeroize_bytes(&mut sym_key);
     // Constant-time tag comparison.
@@ -1916,14 +2183,43 @@ const fn centered_eval_point(seat_idx: usize) -> i64 {
     if seat_idx % 2 == 0 { mag } else { -mag }
 }
 
-const fn factorial_i64(n: usize) -> i64 {
-    let mut acc = 1i64;
-    let mut i = 2usize;
-    while i <= n {
-        acc *= i as i64;
-        i += 1;
+fn minimal_vandermonde_clearing_delta(
+    num_seats: usize,
+    threshold: usize,
+) -> Result<i64, GateReleaseError> {
+    let mut lcm_acc = 1i128;
+    let mut subset: Vec<usize> = (0..threshold).collect();
+    loop {
+        let xs: Vec<i128> = subset
+            .iter()
+            .map(|&j| centered_eval_point(j) as i128)
+            .collect();
+        for u in 0..threshold {
+            let mut num = 1i128;
+            let mut den = 1i128;
+            for v in 0..threshold {
+                if v != u {
+                    num = num
+                        .checked_mul(xs[v])
+                        .ok_or(GateReleaseError::InvalidParameters)?;
+                    den = den
+                        .checked_mul(xs[v] - xs[u])
+                        .ok_or(GateReleaseError::InvalidParameters)?;
+                }
+            }
+            let den_abs = den.abs();
+            if den_abs == 0 {
+                return Err(GateReleaseError::InvalidParameters);
+            }
+            let g = num.abs().gcd(&den_abs);
+            let reduced_den = den_abs / g;
+            lcm_acc = lcm_acc.lcm(&reduced_den);
+        }
+        if !next_combination(&mut subset, num_seats) {
+            break;
+        }
     }
-    acc
+    i64::try_from(lcm_acc).map_err(|_| GateReleaseError::InvalidParameters)
 }
 
 /// Compute cleared integer Lagrange interpolation weights at `X = 0` for `chosen` seats:
@@ -2467,12 +2763,80 @@ fn mul_a_matrix_plus_e(
     }
 }
 
-fn dkg_auth_pop_digest(crs_seed: &[u8; 32], seat_idx: usize, auth_pk: &PqPublicKey) -> [u8; 32] {
+fn compute_ceremony_id(
+    domain: &[u8],
+    profile: SecGatedProfile,
+    crs_seed: &[u8; 32],
+    sharing: &SecSharingMatrix,
+) -> [u8; 32] {
     let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRG/SEC-GATE/DKG-AUTH-POP/v1");
+    h.absorb(domain);
+    h.absorb(&[match profile {
+        SecGatedProfile::Standard128 => 1,
+        SecGatedProfile::CompactEveryday => 2,
+    }]);
+    h.absorb(crs_seed);
+    h.absorb_u32(sharing.rows as u32);
+    h.absorb_u32(sharing.cols as u32);
+    h.absorb_u64(sharing.clearing_delta as u64);
+    for &entry in &sharing.entries {
+        h.absorb_u64(entry as u64);
+    }
+    h.digest32()
+}
+
+fn dkg_broadcast_auth_digest(
+    ceremony_id: &[u8; 32],
+    crs_seed: &[u8; 32],
+    seat_idx: usize,
+    b_i: &[Ring71Coeff],
+    row_commitments: &[Vec<Ring71Coeff>],
+    auth_pk: &PqPublicKey,
+) -> [u8; 32] {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/SEC-GATE/DKG-BCAST-AUTH/v2");
+    h.absorb(ceremony_id);
     h.absorb(crs_seed);
     h.absorb_u64(seat_idx as u64);
     h.absorb(&GatePredicateWitness::vk_anchor_digest(auth_pk));
+    h.absorb_u32(b_i.len() as u32);
+    for r in b_i {
+        h.absorb(&r.to_wire_bytes());
+    }
+    h.absorb_u32(row_commitments.len() as u32);
+    for row in row_commitments {
+        h.absorb_u32(row.len() as u32);
+        for r in row {
+            h.absorb(&r.to_wire_bytes());
+        }
+    }
+    h.digest32()
+}
+
+fn dkg_package_auth_digest(
+    ceremony_id: &[u8; 32],
+    crs_seed: &[u8; 32],
+    from_seat: usize,
+    to_seat: usize,
+    broadcast_digest: &[u8; 32],
+    s_share: &[Ring71Coeff],
+    e_share: &[Ring71Coeff],
+) -> [u8; 32] {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/SEC-GATE/DKG-PKG-AUTH/v2");
+    h.absorb(ceremony_id);
+    h.absorb(crs_seed);
+    h.absorb_u64(from_seat as u64);
+    h.absorb_u64(to_seat as u64);
+    h.absorb(broadcast_digest);
+    h.absorb_u32(s_share.len() as u32);
+    for r in s_share {
+        h.absorb(&r.to_wire_bytes());
+    }
+    h.absorb_u32(e_share.len() as u32);
+    for r in e_share {
+        h.absorb(&r.to_wire_bytes());
+    }
     h.digest32()
 }
 
@@ -2602,11 +2966,17 @@ fn hash_ciphertext_header(
     h.digest32()
 }
 
-fn xor_keystream(sym_key: &[u8; 32], header_digest: &[u8; 32], data: &[u8]) -> Vec<u8> {
+fn xor_keystream(
+    sym_key: &[u8; 32],
+    header_digest: &[u8; 32],
+    siv_tag: &[u8; 32],
+    data: &[u8],
+) -> Vec<u8> {
     let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    xof.absorb(b"DRG/SEC-GATE/SIV-STREAM/v1");
+    xof.absorb(b"DRG/SEC-GATE/SIV-STREAM/v2");
     xof.absorb(sym_key);
     xof.absorb(header_digest);
+    xof.absorb(siv_tag);
     let mut out = vec![0u8; data.len()];
     xof.squeeze(&mut out);
     for (o, &b) in out.iter_mut().zip(data.iter()) {
@@ -2657,12 +3027,22 @@ pub const WIBE_BLINDED_SHARE_PAYLOAD_BYTES: usize = 4 + 32 + MLKEM1024_CT_BYTES 
 /// Strict 4-bit-per-coefficient threshold decoding radius `floor(p61 / 32) - 1` (`71,494,644,084,506,623`).
 pub const WIBE_4BIT_DECISION_RADIUS: u128 = (P as u128 / 32) - 1;
 
-/// Validated public parameters for unbounded-user (`Q = inf`) `(t, N)` Threshold Blind Witness-KEM
-/// (`DRGWIBE1`) over `Ring71` (`k = 43, eta = 4, beta = 500` for `Standard128`).
+/// Maximum `DRGWIBE1` payload length accepted for wire encoding/decoding (`16 MiB`, `M-09`/`M-10`).
+pub const MAX_WIBE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum `DRGWIBE1` compressed `U` byte length accepted during wire decode (`128 KiB`).
+pub const MAX_WIBE_U_BYTES: usize = 128 * 1024;
+/// Maximum `DRGWIBE1` `Π_wf` (`LNP-Lite`) proof byte length accepted during wire decode (`256 KiB`).
+pub const MAX_WIBE_WF_PROOF_BYTES: usize = 256 * 1024;
+
+/// Validated public parameters for `(t, N)` Threshold Blind Witness-KEM (`DRGWIBE1`) over `Ring71`
+/// (`k = 43, eta = 4, beta = 500` for `Standard128`), including the cached `Phi71LnpLiteZk`
+/// well-formedness proof CRS `Π_wf` closing the chosen-`U` inner-product oracle (`C-02`).
 #[derive(Clone)]
 pub struct WitnessKemParams {
     pub profile: SecGatedProfile,
     pub crs_seed: [u8; 32],
+    /// Canonical ceremony digest binding `(crs_seed, profile, sharing)` (`H-01`, `H-04`).
+    pub ceremony_id: [u8; 32],
     /// Verified primal-uSVP BKZ blocksize `beta` (`500` for `Standard128`, `316` for `CompactEveryday`).
     pub bkz_beta: usize,
     /// Public `k x k` CRS matrix `A` in power basis, NTT domain, and transpose NTT domain.
@@ -2682,11 +3062,19 @@ pub struct WitnessKemParams {
     pub share_noise_bound: u128,
     /// Smudging noise half-width `beta_pdec` for `p_dec^{(i)} <- Uniform([-beta_pdec, beta_pdec])`.
     pub beta_pdec: u64,
+    /// Certified integer smudging multiple `floor(beta_pdec / max(share_noise_bound, 1))` (`>= 1`, `64` default).
+    pub certified_smudge_ratio: u64,
     /// Exact court-verification bound `share_noise_bound + beta_pdec` on `||d^{(i)} - <abort_key_i, r_c>||_inf`
     /// (every honest seat satisfies this with probability `1`; any cheating seat violating it is slashed).
     pub max_honest_share_residual: u64,
     /// Deterministic worst-case combined 4-bit decoding noise (`< WIBE_4BIT_DECISION_RADIUS`, `0` failure).
     pub worst_case_decode_noise: u128,
+    /// `Phi71LnpLiteZk` proof shape for ciphertext well-formedness proof `Π_wf` (`A^T r_c + e_eff = U_hat`).
+    pub wf_shape: LnpLiteShape,
+    /// Minimum per-row `||U_hat[row]||_inf` (`ceil(sqrt(wf_shape.s_proven_sq))`) rejecting sparse/zero `U` (`C-02`).
+    pub wf_min_row_inf: u64,
+    wf_crs_seed: [u8; 32],
+    wf_crs_cache: Arc<OnceLock<Arc<LnpLiteCrs>>>,
     /// Maximum `TemporalEpoch` VDF steps verified by a seat.
     pub max_temporal_vdf_steps: u64,
     /// Optional custom predicate verifier callback.
@@ -2780,9 +3168,15 @@ impl WitnessKemParams {
 
         let headroom = WIBE_4BIT_DECISION_RADIUS - lwe_err;
         let lam_l1 = (sharing.max_lambda_l1 as u128).max(1);
-        let max_safe_pdec = headroom / (4 * lam_l1);
+        let max_safe_pdec = headroom / (2 * lam_l1);
         let desired_pdec = share_noise_bound.max(1u128 << 24).saturating_mul(64);
+        // Fail closed if headroom cannot supply at least `1x` smudging over `share_noise_bound` (`C-02`).
+        if max_safe_pdec < share_noise_bound.max(1) {
+            return Err(GateReleaseError::InvalidParameters);
+        }
         let beta_pdec_u128 = desired_pdec.min(max_safe_pdec).max(1);
+        let certified_smudge_ratio =
+            u64::try_from(beta_pdec_u128 / share_noise_bound.max(1)).unwrap_or(u64::MAX);
         let beta_pdec = u64::try_from(beta_pdec_u128).map_err(|_| GateReleaseError::InvalidParameters)?;
 
         let worst_case_decode_noise = lwe_err
@@ -2805,6 +3199,33 @@ impl WitnessKemParams {
         let max_honest_share_residual =
             u64::try_from(max_honest_residual_u128).map_err(|_| GateReleaseError::InvalidParameters)?;
 
+        let e_eff_inf = eta
+            .checked_add(u64::try_from(err_u_max).map_err(|_| GateReleaseError::InvalidParameters)?)
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let wf_segments = [
+            LnpSegment { rings: k, inf: eta },
+            LnpSegment { rings: k, inf: e_eff_inf },
+        ];
+        let wf_s_bound_sq = (k as u128)
+            .checked_mul(DEG71 as u128)
+            .and_then(|c| {
+                let r_sq = (eta as u128) * (eta as u128);
+                let e_sq = (e_eff_inf as u128) * (e_eff_inf as u128);
+                c.checked_mul(r_sq + e_sq)
+            })
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let wf_shape = LnpLiteShape::new(profile.security_tier(), &wf_segments, wf_s_bound_sq)
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let wf_min_row_inf = u64::try_from(ceil_sqrt(wf_shape.s_proven_sq))
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
+        let wf_crs_seed = {
+            let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+            h.absorb(b"DRG/WIBE1/WF-LNP-CRS/v1");
+            h.absorb(&crs_seed);
+            h.absorb_u32(k as u32);
+            h.digest32()
+        };
+
         let a_coeff = expand_wibe_crs_matrix(&crs_seed, k);
         let a_ntt: Vec<Ring71Ntt> = a_coeff.iter().map(Ring71Coeff::to_ntt).collect();
         let mut a_t_ntt = vec![Ring71Coeff::ZERO.to_ntt(); k * k];
@@ -2813,10 +3234,12 @@ impl WitnessKemParams {
                 a_t_ntt[r * k + c] = a_ntt[c * k + r];
             }
         }
+        let ceremony_id = compute_ceremony_id(b"DRG/WIBE1/CEREMONY/v1", profile, &crs_seed, &sharing);
 
         Ok(Self {
             profile,
             crs_seed,
+            ceremony_id,
             bkz_beta,
             a_coeff,
             a_ntt,
@@ -2828,11 +3251,24 @@ impl WitnessKemParams {
             err_v_max,
             share_noise_bound,
             beta_pdec,
+            certified_smudge_ratio,
             max_honest_share_residual,
             worst_case_decode_noise,
+            wf_shape,
+            wf_min_row_inf,
+            wf_crs_seed,
+            wf_crs_cache: Arc::new(OnceLock::new()),
             max_temporal_vdf_steps: DEFAULT_MAX_TEMPORAL_VDF_STEPS,
             predicate_verifier: None,
         })
+    }
+
+    /// Lazily expanded & cached `Phi71LnpLiteZk` CRS for `DRGWIBE1` ciphertext well-formedness
+    /// proofs `Π_wf` (`C-02`).
+    pub fn wf_crs(&self) -> &LnpLiteCrs {
+        self.wf_crs_cache
+            .get_or_init(|| Arc::new(LnpLiteCrs::setup(&self.wf_shape, self.wf_crs_seed)))
+            .as_ref()
     }
 
     /// Construct parameters sampling `crs_seed` from `/dev/urandom`.
@@ -2871,22 +3307,27 @@ impl WitnessKemParams {
 /// 1-column dealer-free `(t, N)` DKG broadcast for `DRGWIBE1` (`256x` smaller than `SecGatedRelease`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WitnessKemDkgBroadcast {
+    pub ceremony_id: [u8; 32],
     pub seat_idx: usize,
     /// `k`-element 1-column Module-LWE public vector `b_i = A * s_i + e_i`.
     pub b_i: Vec<Ring71Coeff>,
     /// `(cols - 1)` 1-column `SEC` randomness row commitments.
     pub row_commitments: Vec<Vec<Ring71Coeff>>,
     pub auth_pk: PqPublicKey,
+    /// Full-contribution post-quantum signature over `(ceremony_id, crs_seed, seat_idx, b_i, row_commitments, auth_pk)`.
     pub auth_pop_sig: PqSignature,
 }
 
 /// Private 1-column DKG package from `from_seat` to `to_seat` (redacted `Debug`, zeroized on `Drop`).
 #[derive(Clone)]
 pub struct WitnessKemDkgPrivatePackage {
+    pub ceremony_id: [u8; 32],
     pub from_seat: usize,
     pub to_seat: usize,
     pub s_share: Vec<Ring71Coeff>,
     pub e_share: Vec<Ring71Coeff>,
+    /// Post-quantum signature authenticating `(ceremony_id, crs_seed, from_seat, to_seat, bcast_digest, s_share, e_share)`.
+    pub package_sig: PqSignature,
     auth_sk: Option<PqSecretKey>,
 }
 
@@ -2943,13 +3384,24 @@ impl WitnessKemMasterPk {
         out
     }
 
-    /// Decode `(crs_seed, b_master)` from [`Self::to_mpk_core_bytes`].
+    /// Decode `(crs_seed, b_master)` from [`Self::to_mpk_core_bytes`] with strict rank allowlist
+    /// and overflow-checked bit arithmetic (`M-08`).
     pub fn decode_mpk_core_bytes(
         k: usize,
         bytes: &[u8],
     ) -> Result<([u8; 32], Vec<Ring71Coeff>), GateReleaseError> {
-        let total_bits = k * DEG71 * 61;
-        let expected_len = 32 + total_bits.div_ceil(8);
+        if k != SecGatedProfile::Standard128.module_rank()
+            && k != SecGatedProfile::CompactEveryday.module_rank()
+        {
+            return Err(GateReleaseError::InvalidParameters);
+        }
+        let total_bits = k
+            .checked_mul(DEG71)
+            .and_then(|v| v.checked_mul(61))
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let expected_len = 32usize
+            .checked_add(total_bits.div_ceil(8))
+            .ok_or(GateReleaseError::InvalidParameters)?;
         if bytes.len() != expected_len {
             return Err(GateReleaseError::InvalidParameters);
         }
@@ -2987,21 +3439,85 @@ impl WitnessKemMasterPk {
     }
 }
 
-/// Aggregated 1-column `DRGWIBE1` secret share held by seat `seat_idx` (`Q = inf` unbounded
-/// queries — zero `SelectorCollision` cap because every partial decryption smudged-masks a fresh
-/// ciphertext syndrome `U_hat`; secrets redacted in `Debug` and zeroized on `Drop`).
-#[derive(Clone)]
+#[derive(Clone, Default)]
+struct WibeSeatReplayState {
+    consumed_u_keys: BTreeSet<[u8; 32]>,
+    consumed_claim_keys: BTreeSet<[u8; 32]>,
+}
+
+/// Aggregated 1-column `DRGWIBE1` secret share held by seat `seat_idx`, bound to
+/// `(crs_seed, ceremony_id, profile)` and equipped with per-seat replay/query guards blocking
+/// repeated same-`U` queries and replayed identity/claim nullifiers (`C-02`, `H-03`, `H-04`;
+/// secrets redacted in `Debug` and zeroized on `Drop`).
 pub struct WitnessKemSeatShare {
     pub seat_idx: usize,
+    pub crs_seed: [u8; 32],
+    pub ceremony_id: [u8; 32],
+    pub profile: SecGatedProfile,
     pub s_j: Vec<Ring71Coeff>,
     pub e_j: Vec<Ring71Coeff>,
     auth_sk: PqSecretKey,
+    replay_state: Mutex<WibeSeatReplayState>,
+}
+
+impl Clone for WitnessKemSeatShare {
+    fn clone(&self) -> Self {
+        let snap = self.replay_state.lock().map(|g| g.clone()).unwrap_or_default();
+        Self {
+            seat_idx: self.seat_idx,
+            crs_seed: self.crs_seed,
+            ceremony_id: self.ceremony_id,
+            profile: self.profile,
+            s_j: self.s_j.clone(),
+            e_j: self.e_j.clone(),
+            auth_sk: self.auth_sk.clone(),
+            replay_state: Mutex::new(snap),
+        }
+    }
+}
+
+impl WitnessKemSeatShare {
+    fn check_and_record_query(
+        &self,
+        crs_seed: &[u8; 32],
+        gate_id: &[u8; 32],
+        u_hash: &[u8; 32],
+        claim_nullifier: &[u8; 32],
+    ) -> Result<(), GateReleaseError> {
+        let u_key = {
+            let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+            h.absorb(b"DRG/WIBE1/SEAT-U-QUERY/v1");
+            h.absorb(crs_seed);
+            h.absorb(gate_id);
+            h.absorb(u_hash);
+            h.digest32()
+        };
+        let claim_key = {
+            let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+            h.absorb(b"DRG/WIBE1/SEAT-CLAIM-NF/v1");
+            h.absorb(crs_seed);
+            h.absorb(gate_id);
+            h.absorb(claim_nullifier);
+            h.digest32()
+        };
+        let mut guard = self
+            .replay_state
+            .lock()
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
+        if guard.consumed_u_keys.contains(&u_key) || guard.consumed_claim_keys.contains(&claim_key) {
+            return Err(GateReleaseError::ReplayOrDuplicateQuery);
+        }
+        guard.consumed_u_keys.insert(u_key);
+        guard.consumed_claim_keys.insert(claim_key);
+        Ok(())
+    }
 }
 
 impl fmt::Debug for WitnessKemSeatShare {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WitnessKemSeatShare")
             .field("seat_idx", &self.seat_idx)
+            .field("crs_seed", &self.crs_seed)
             .field("s_j", &"<redacted>")
             .field("e_j", &"<redacted>")
             .field("auth_sk", &"<redacted>")
@@ -3017,7 +3533,9 @@ impl Drop for WitnessKemSeatShare {
 }
 
 /// Offline `DRGWIBE1` ciphertext: 1-carrier 4 bits/coeff + `Compress(48, 10)` (`18,212 B` header
-/// for `Standard128`) + key-committing `TurboSHAKE256-SIV` bound to `(gate_id, U, v)`.
+/// for `Standard128`), plaintext-first key-committing `TurboSHAKE256-SIV`, and a verifiable
+/// `Phi71LnpLiteZk` ciphertext well-formedness proof `Π_wf` (`wf_proof_bytes`) closing the
+/// pre-FO chosen-`U` inner-product oracle (`C-02`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WitnessKemCiphertext {
     pub gate_id: [u8; 32],
@@ -3027,8 +3545,11 @@ pub struct WitnessKemCiphertext {
     pub v_compressed: [u8; WIBE_V_COMPRESSED_BYTES],
     /// Key-committing `TurboSHAKE256-SIV` tag binding `(gate_id, u_compressed, v_compressed, payload)`.
     pub siv_tag: [u8; 32],
-    /// Stream-encrypted payload bytes.
+    /// Stream-encrypted payload bytes (derived from `(k_sym, header_digest, siv_tag)` — true SIV).
     pub encrypted_payload: Vec<u8>,
+    /// Serialized `Phi71LnpLiteZk` well-formedness proof `Π_wf` proving knowledge of short
+    /// `(r_c, e_eff)` such that `A^T r_c + e_eff == Decompress_48(u_compressed)`.
+    pub wf_proof_bytes: Vec<u8>,
 }
 
 impl WitnessKemCiphertext {
@@ -3052,39 +3573,78 @@ impl WitnessKemCiphertext {
         h.digest32()
     }
 
-    /// Compact `32 B` L1 memo commitment paired with the `32 B` `DRGPOOL5` `note_cm` (`64 B` L1 footprint).
+    /// Compact `32 B` L1 memo commitment paired with the `32 B` `DRGPOOL5` `note_cm` (`64 B` L1 footprint),
+    /// binding header, encrypted payload, and `Π_wf` (`M-11`).
     pub fn wibe_memo_hash(&self) -> [u8; 32] {
         let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        h.absorb(b"DRG/WIBE/MEMO-HASH/v1");
+        h.absorb(b"DRG/WIBE/MEMO-HASH/v2");
         h.absorb(&self.gate_id);
+        h.absorb_u64(self.u_compressed.len() as u64);
         h.absorb(&self.u_compressed);
         h.absorb(&self.v_compressed);
         h.absorb(&self.siv_tag);
+        h.absorb_u64(self.encrypted_payload.len() as u64);
+        h.absorb(&self.encrypted_payload);
+        h.absorb_u64(self.wf_proof_bytes.len() as u64);
+        h.absorb(&self.wf_proof_bytes);
         h.digest32()
     }
 
-    /// Full versioned `DRGWIBE1` wire encoding (`magic(8) || u_len(4) || header || payload_len(4) || payload`).
-    pub fn encode(&self) -> Vec<u8> {
+    /// Checked versioned `DRGWIBE1` wire encoding enforcing `u32` bounds (`M-10`).
+    pub fn encode_checked(&self) -> Result<Vec<u8>, GateReleaseError> {
+        if self.u_compressed.len() > MAX_WIBE_U_BYTES
+            || self.encrypted_payload.len() > MAX_WIBE_PAYLOAD_BYTES
+            || self.wf_proof_bytes.len() > MAX_WIBE_WF_PROOF_BYTES
+        {
+            return Err(GateReleaseError::InvalidParameters);
+        }
+        let u_len = u32::try_from(self.u_compressed.len())
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
+        let pt_len = u32::try_from(self.encrypted_payload.len())
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
+        let wf_len = u32::try_from(self.wf_proof_bytes.len())
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
         let mut out = Vec::with_capacity(
-            8 + 4 + 32 + self.u_compressed.len() + WIBE_V_COMPRESSED_BYTES + 32 + 4 + self.encrypted_payload.len(),
+            8 + 4
+                + 32
+                + self.u_compressed.len()
+                + WIBE_V_COMPRESSED_BYTES
+                + 32
+                + 4
+                + self.encrypted_payload.len()
+                + 4
+                + self.wf_proof_bytes.len(),
         );
         out.extend_from_slice(DRGWIBE1_MAGIC);
-        out.extend_from_slice(&(self.u_compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u_len.to_le_bytes());
         out.extend_from_slice(&self.gate_id);
         out.extend_from_slice(&self.u_compressed);
         out.extend_from_slice(&self.v_compressed);
         out.extend_from_slice(&self.siv_tag);
-        out.extend_from_slice(&(self.encrypted_payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pt_len.to_le_bytes());
         out.extend_from_slice(&self.encrypted_payload);
-        out
+        out.extend_from_slice(&wf_len.to_le_bytes());
+        out.extend_from_slice(&self.wf_proof_bytes);
+        Ok(out)
     }
 
-    /// Decode a versioned `DRGWIBE1` wire ciphertext.
+    /// Full versioned `DRGWIBE1` wire encoding (`magic(8) || u_len(4) || header || pt_len(4) || payload || wf_len(4) || wf_proof`).
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_checked()
+            .expect("WitnessKemCiphertext exceeds maximum wire limits")
+    }
+
+    /// Decode a versioned `DRGWIBE1` wire ciphertext, enforcing exact size caps before allocating (`M-09`/`M-10`).
     pub fn decode(bytes: &[u8]) -> Result<Self, GateReleaseError> {
-        if bytes.len() < 12 + 32 + WIBE_V_COMPRESSED_BYTES + 32 + 4 || &bytes[..8] != DRGWIBE1_MAGIC {
+        if bytes.len() < 12 + 32 + WIBE_V_COMPRESSED_BYTES + 32 + 4 + 4
+            || &bytes[..8] != DRGWIBE1_MAGIC
+        {
             return Err(GateReleaseError::DecryptionFailed);
         }
         let u_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        if u_len > MAX_WIBE_U_BYTES {
+            return Err(GateReleaseError::DecryptionFailed);
+        }
         let min_hdr = 12usize
             .checked_add(32)
             .and_then(|v| v.checked_add(u_len))
@@ -3098,25 +3658,45 @@ impl WitnessKemCiphertext {
         let mut off = 12;
         let gate_id: [u8; 32] = bytes[off..off + 32].try_into().unwrap();
         off += 32;
-        let u_compressed = bytes[off..off + u_len].to_vec();
-        off += u_len;
-        let v_compressed: [u8; WIBE_V_COMPRESSED_BYTES] =
-            bytes[off..off + WIBE_V_COMPRESSED_BYTES].try_into().unwrap();
-        off += WIBE_V_COMPRESSED_BYTES;
-        let siv_tag: [u8; 32] = bytes[off..off + 32].try_into().unwrap();
-        off += 32;
-        let pt_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
-        off += 4;
-        if bytes.len() != off.saturating_add(pt_len) {
+        let u_end = off + u_len;
+        let v_end = u_end + WIBE_V_COMPRESSED_BYTES;
+        let siv_end = v_end + 32;
+        let pt_len = u32::from_le_bytes(bytes[siv_end..siv_end + 4].try_into().unwrap()) as usize;
+        if pt_len > MAX_WIBE_PAYLOAD_BYTES {
             return Err(GateReleaseError::DecryptionFailed);
         }
-        let encrypted_payload = bytes[off..].to_vec();
+        let pt_start = siv_end + 4;
+        let pt_end = pt_start
+            .checked_add(pt_len)
+            .ok_or(GateReleaseError::DecryptionFailed)?;
+        let wf_hdr_end = pt_end
+            .checked_add(4)
+            .ok_or(GateReleaseError::DecryptionFailed)?;
+        if bytes.len() < wf_hdr_end {
+            return Err(GateReleaseError::DecryptionFailed);
+        }
+        let wf_len = u32::from_le_bytes(bytes[pt_end..wf_hdr_end].try_into().unwrap()) as usize;
+        if wf_len > MAX_WIBE_WF_PROOF_BYTES {
+            return Err(GateReleaseError::DecryptionFailed);
+        }
+        let total_end = wf_hdr_end
+            .checked_add(wf_len)
+            .ok_or(GateReleaseError::DecryptionFailed)?;
+        if bytes.len() != total_end {
+            return Err(GateReleaseError::DecryptionFailed);
+        }
+        let u_compressed = bytes[off..u_end].to_vec();
+        let v_compressed: [u8; WIBE_V_COMPRESSED_BYTES] = bytes[u_end..v_end].try_into().unwrap();
+        let siv_tag: [u8; 32] = bytes[v_end..siv_end].try_into().unwrap();
+        let encrypted_payload = bytes[pt_start..pt_end].to_vec();
+        let wf_proof_bytes = bytes[wf_hdr_end..total_end].to_vec();
         Ok(Self {
             gate_id,
             u_compressed,
             v_compressed,
             siv_tag,
             encrypted_payload,
+            wf_proof_bytes,
         })
     }
 }
@@ -3154,14 +3734,19 @@ pub enum WibeFaultReason {
     InconsistentPartialDecryption,
 }
 
-/// Zero-NIZK self-proving court verdict returned by [`verify_eph_seed_fault_slash`].
+/// Zero-NIZK self-proving court verdict returned by [`verify_eph_seed_fault_slash`]
+/// (synchronized with `Dsig.Crypto.WitnessKemAndPolicyRabe.SlashVerdict`, closing `H-05` / `F-04`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WibeFaultSlashVerdict {
     /// Evidence rejected (`seed_i` does not match `ek_{eph, i}`, invalid Merkle path, or opened
     /// encryption coins do not match `U`): **never frames an honest seat**.
     InvalidEvidenceNoSlash,
-    /// Seat `seat_idx`'s blinded share opened cleanly and passed linear `abort_key_i` consistency:
-    /// **seat exonerated**.
+    /// Seat `seat_idx`'s blinded KEM/SIV/Ring71 envelope opened cleanly, **but** no verified
+    /// `(r_c, e_u)` opening was supplied to check algebraic `abort_key_i` consistency: **neither
+    /// slashed nor exonerated** (`H-05` / `F-04`).
+    UnprovenMissingOpening { seat_idx: usize },
+    /// Seat `seat_idx`'s blinded share opened cleanly **and** passed linear `abort_key_i`
+    /// consistency against verified `(r_c, e_u)`: **seat exonerated**.
     HonestShareExonerated { seat_idx: usize },
     /// Seat `culprit` deterministically convicted with `0` NIZKs and `0` exposure of honest seats.
     Slashed {
@@ -3189,26 +3774,20 @@ impl Drop for WitnessKemOpening {
     }
 }
 
-/// Compute canonical binary Merkle leaf for seat `seat_idx`'s one-time `ML-KEM-1024` `ek_eph`.
-/// Matches `panzk_passkey::prf_custody::wibe_eph_leaf_digest` bit-for-bit.
+/// Compute canonical binary Merkle leaf for seat `seat_idx`'s one-time `ML-KEM-1024` `ek_eph`
+/// (delegated to single-source `dsig_realcrypto::mlkem1024`, closing `F-07`).
 pub fn wibe_eph_leaf_digest(seat_idx: usize, ek_eph: &[u8; MLKEM1024_EK_BYTES]) -> [u8; 32] {
-    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRG/WIBE/EPH-LEAF/v1");
-    h.absorb_u32(seat_idx as u32);
-    h.absorb(ek_eph);
-    h.digest32()
+    mlkem1024::wibe_eph_leaf_digest(seat_idx, ek_eph)
 }
 
-/// Compute canonical internal binary Merkle node for `eph_root`.
+/// Compute canonical internal binary Merkle node for `eph_root`
+/// (delegated to single-source `dsig_realcrypto::mlkem1024`, closing `F-07`).
 pub fn wibe_eph_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRG/WIBE/EPH-NODE/v1");
-    h.absorb(left);
-    h.absorb(right);
-    h.digest32()
+    mlkem1024::wibe_eph_node_digest(left, right)
 }
 
-/// Verify that `(seat_idx, ek_eph)` opens to `eph_root` inside an `n_seats`-leaf binary Merkle tree.
+/// Verify that `(seat_idx, ek_eph)` opens to `eph_root` inside an `n_seats`-leaf binary Merkle tree
+/// (delegated to single-source `dsig_realcrypto::mlkem1024`, enforcing `1..=64` without overflow).
 pub fn verify_eph_merkle_proof(
     eph_root: &[u8; 32],
     seat_idx: usize,
@@ -3216,25 +3795,7 @@ pub fn verify_eph_merkle_proof(
     ek_eph: &[u8; MLKEM1024_EK_BYTES],
     merkle_path: &[[u8; 32]],
 ) -> bool {
-    if n_seats == 0 || seat_idx >= n_seats {
-        return false;
-    }
-    let width = n_seats.next_power_of_two();
-    let expected_depth = width.trailing_zeros() as usize;
-    if merkle_path.len() != expected_depth {
-        return false;
-    }
-    let mut acc = wibe_eph_leaf_digest(seat_idx, ek_eph);
-    let mut idx = seat_idx;
-    for sib in merkle_path {
-        acc = if (idx & 1) == 0 {
-            wibe_eph_node_digest(&acc, sib)
-        } else {
-            wibe_eph_node_digest(sib, &acc)
-        };
-        idx >>= 1;
-    }
-    acc == *eph_root
+    mlkem1024::verify_wibe_eph_merkle_proof(eph_root, seat_idx, n_seats, ek_eph, merkle_path)
 }
 
 /// Seat `seat_idx` executes its local step of the 1-column dealer-free `(t, N)` `DRGWIBE1` DKG.
@@ -3280,9 +3841,16 @@ pub fn wibe_dkg_deal_seat_with_rng(
     let auth_params = PqAdaptorParams::with_crs_seed(params.profile.security_tier(), params.crs_seed);
     let (auth_pk, auth_sk) = PqSecretKey::keygen_with_rng(auth_params, rng)
         .map_err(|_| GateReleaseError::InvalidParameters)?;
-    let pop_msg = dkg_auth_pop_digest(&params.crs_seed, seat_idx, &auth_pk);
-    let auth_pop_sig =
-        pq_sign_with_rng(&auth_sk, &pop_msg, rng).map_err(|_| GateReleaseError::InvalidParameters)?;
+    let bcast_digest = dkg_broadcast_auth_digest(
+        &params.ceremony_id,
+        &params.crs_seed,
+        seat_idx,
+        &b_i,
+        &row_commitments,
+        &auth_pk,
+    );
+    let auth_pop_sig = pq_sign_with_rng(&auth_sk, &bcast_digest, rng)
+        .map_err(|_| GateReleaseError::InvalidParameters)?;
 
     let mut packages = Vec::with_capacity(n);
     for to_seat in 0..n {
@@ -3296,11 +3864,24 @@ pub fn wibe_dkg_deal_seat_with_rng(
                 add_scaled_matrix_in_place(&mut e_share, &r_e_rows[r - 1], g_jr);
             }
         }
+        let pkg_digest = dkg_package_auth_digest(
+            &params.ceremony_id,
+            &params.crs_seed,
+            seat_idx,
+            to_seat,
+            &bcast_digest,
+            &s_share,
+            &e_share,
+        );
+        let package_sig = pq_sign_with_rng(&auth_sk, &pkg_digest, rng)
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
         packages.push(WitnessKemDkgPrivatePackage {
+            ceremony_id: params.ceremony_id,
             from_seat: seat_idx,
             to_seat,
             s_share,
             e_share,
+            package_sig,
             auth_sk: if to_seat == seat_idx {
                 Some(auth_sk.clone())
             } else {
@@ -3318,6 +3899,7 @@ pub fn wibe_dkg_deal_seat_with_rng(
     }
     Ok((
         WitnessKemDkgBroadcast {
+            ceremony_id: params.ceremony_id,
             seat_idx,
             b_i,
             row_commitments,
@@ -3342,14 +3924,24 @@ pub fn wibe_dkg_derive_master_pk(
     }
     let mut seat_auth_pks = Vec::with_capacity(n);
     for (idx, b) in broadcasts.iter().enumerate() {
-        let pop_msg = dkg_auth_pop_digest(&params.crs_seed, idx, &b.auth_pk);
-        if b.seat_idx != idx
+        if b.ceremony_id != params.ceremony_id
+            || b.seat_idx != idx
             || b.b_i.len() != k
             || b.row_commitments.len() != cols - 1
             || b.row_commitments.iter().any(|c| c.len() != k)
-            || !pq_verify(&b.auth_pk, &pop_msg, &b.auth_pop_sig)
         {
-            return Err(GateReleaseError::InvalidDkgContribution { culprit: idx });
+            return Err(GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: idx });
+        }
+        let bcast_digest = dkg_broadcast_auth_digest(
+            &params.ceremony_id,
+            &params.crs_seed,
+            idx,
+            &b.b_i,
+            &b.row_commitments,
+            &b.auth_pk,
+        );
+        if !pq_verify(&b.auth_pk, &bcast_digest, &b.auth_pop_sig) {
+            return Err(GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: idx });
         }
         seat_auth_pks.push(b.auth_pk.clone());
     }
@@ -3397,20 +3989,56 @@ pub fn wibe_dkg_finalize_seat(
     let mut s_j = vec![Ring71Coeff::ZERO; k];
     let mut e_j = vec![Ring71Coeff::ZERO; k];
     for (from_idx, pkg) in incoming.iter().enumerate() {
-        if pkg.from_seat != from_idx
+        let b = &broadcasts[from_idx];
+        if b.ceremony_id != params.ceremony_id
+            || b.seat_idx != from_idx
+            || b.b_i.len() != k
+            || b.row_commitments.len() != cols - 1
+            || b.row_commitments.iter().any(|c| c.len() != k)
+        {
+            return Err(GateReleaseError::UnauthenticatedDkgMessage {
+                claimed_seat: from_idx,
+            });
+        }
+        let bcast_digest = dkg_broadcast_auth_digest(
+            &params.ceremony_id,
+            &params.crs_seed,
+            from_idx,
+            &b.b_i,
+            &b.row_commitments,
+            &b.auth_pk,
+        );
+        if !pq_verify(&b.auth_pk, &bcast_digest, &b.auth_pop_sig) {
+            return Err(GateReleaseError::UnauthenticatedDkgMessage {
+                claimed_seat: from_idx,
+            });
+        }
+        if pkg.ceremony_id != params.ceremony_id
+            || pkg.from_seat != from_idx
             || pkg.to_seat != seat_idx
             || pkg.s_share.len() != k
             || pkg.e_share.len() != k
-            || matrix_norm_inf(&pkg.s_share) > params.max_single_deal_norm
-            || matrix_norm_inf(&pkg.e_share) > params.max_single_deal_norm
         {
-            return Err(GateReleaseError::InvalidDkgContribution { culprit: from_idx });
+            return Err(GateReleaseError::UnauthenticatedDkgMessage {
+                claimed_seat: from_idx,
+            });
         }
-        let b = &broadcasts[from_idx];
-        let pop_msg = dkg_auth_pop_digest(&params.crs_seed, from_idx, &b.auth_pk);
-        if b.seat_idx != from_idx
-            || b.row_commitments.len() != cols - 1
-            || !pq_verify(&b.auth_pk, &pop_msg, &b.auth_pop_sig)
+        let pkg_digest = dkg_package_auth_digest(
+            &params.ceremony_id,
+            &params.crs_seed,
+            from_idx,
+            seat_idx,
+            &bcast_digest,
+            &pkg.s_share,
+            &pkg.e_share,
+        );
+        if !pq_verify(&b.auth_pk, &pkg_digest, &pkg.package_sig) {
+            return Err(GateReleaseError::UnauthenticatedDkgMessage {
+                claimed_seat: from_idx,
+            });
+        }
+        if matrix_norm_inf(&pkg.s_share) > params.max_single_deal_norm
+            || matrix_norm_inf(&pkg.e_share) > params.max_single_deal_norm
         {
             return Err(GateReleaseError::InvalidDkgContribution { culprit: from_idx });
         }
@@ -3436,9 +4064,13 @@ pub fn wibe_dkg_finalize_seat(
     }
     Ok(WitnessKemSeatShare {
         seat_idx,
+        crs_seed: params.crs_seed,
+        ceremony_id: params.ceremony_id,
+        profile: params.profile,
         s_j,
         e_j,
         auth_sk,
+        replay_state: Mutex::new(WibeSeatReplayState::default()),
     })
 }
 
@@ -3505,7 +4137,9 @@ pub fn encrypt_witness_kem_os(
     ct
 }
 
-/// Deterministic FO `DRGWIBE1` encryption given 32-byte FO seed `m_rand`.
+/// Deterministic FO `DRGWIBE1` encryption given 32-byte FO seed `m_rand`, producing a true
+/// plaintext-first SIV ciphertext (`H-18`) paired with a verifiable `Phi71LnpLiteZk` ciphertext
+/// well-formedness proof `Π_wf` (`C-02`).
 pub fn encrypt_witness_kem_with_m_rand(
     params: &WitnessKemParams,
     mpk: &WitnessKemMasterPk,
@@ -3513,23 +4147,51 @@ pub fn encrypt_witness_kem_with_m_rand(
     payload: &[u8],
     m_rand: &[u8; 32],
 ) -> Result<WitnessKemCiphertext, GateReleaseError> {
+    condition.validate()?;
     let k = params.profile.module_rank();
-    if mpk.crs_seed != params.crs_seed || mpk.b_master.len() != k {
+    if mpk.crs_seed != params.crs_seed
+        || mpk.b_master.len() != k
+        || payload.len() > MAX_WIBE_PAYLOAD_BYTES
+    {
         return Err(GateReleaseError::InvalidParameters);
     }
     let gate_id = condition.gate_id();
     let mpk_hash = mpk.mpk_hash();
     let (mut k_sym, mut r_seed) = wibe_fo_derive_coins(m_rand, &gate_id, &mpk_hash);
-    let (u_compressed, v_compressed, mut r_c, mut e_u) =
+    let (u_compressed, v_compressed, mut r_c, mut e_u, u_vec) =
         wibe_compute_compressed_uv(params, &mpk.b_master, &r_seed, m_rand);
+
+    // H-18: true plaintext-first SIV — compute tag first, then derive keystream from `(k_sym, header_digest, siv_tag)`.
+    let header_digest = hash_wibe_header(&gate_id, &u_compressed, &v_compressed);
+    let siv_tag = compute_wibe_siv_tag(&k_sym, &header_digest, payload);
+    let encrypted_payload = xor_wibe_keystream(&k_sym, &header_digest, &siv_tag, payload);
+    zeroize_bytes(&mut k_sym);
+
+    // C-02: attach verifiable `Phi71LnpLiteZk` ciphertext well-formedness proof `Π_wf` proving
+    // knowledge of short `(r_c, e_eff)` such that `A^T r_c + e_eff == Decompress_48(u_compressed)`.
+    let mut wf_rng_seed = {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRG/WIBE1/WF-PROVE-RNG/v1");
+        h.absorb(&r_seed);
+        h.absorb(&siv_tag);
+        h.digest32()
+    };
     zeroize_bytes(&mut r_seed);
+    let wf_res = prove_wibe_ciphertext_wf(
+        params,
+        &gate_id,
+        &u_compressed,
+        &v_compressed,
+        &siv_tag,
+        &r_c,
+        &e_u,
+        &u_vec,
+        &wf_rng_seed,
+    );
+    zeroize_bytes(&mut wf_rng_seed);
     zeroize_rings(&mut r_c);
     zeroize_rings(&mut e_u);
-
-    let header_digest = hash_wibe_header(&gate_id, &u_compressed, &v_compressed);
-    let encrypted_payload = xor_wibe_keystream(&k_sym, &header_digest, payload);
-    let siv_tag = compute_wibe_siv_tag(&k_sym, &header_digest, payload);
-    zeroize_bytes(&mut k_sym);
+    let wf_proof_bytes = wf_res?;
 
     Ok(WitnessKemCiphertext {
         gate_id,
@@ -3537,7 +4199,48 @@ pub fn encrypt_witness_kem_with_m_rand(
         v_compressed,
         siv_tag,
         encrypted_payload,
+        wf_proof_bytes,
     })
+}
+
+/// Verify `ct`'s `Phi71LnpLiteZk` ciphertext well-formedness proof `Π_wf` and non-sparse `U` gate
+/// (`C-02`), returning the verified decompressed `U_hat` vector ONLY on success.
+pub fn verify_wibe_ciphertext_wf(
+    params: &WitnessKemParams,
+    ct: &WitnessKemCiphertext,
+) -> Result<Vec<Ring71Coeff>, GateReleaseError> {
+    let k = params.profile.module_rank();
+    if ct.u_compressed.len() != params.u_compressed_bytes()
+        || ct.wf_proof_bytes.is_empty()
+        || ct.wf_proof_bytes.len() > MAX_WIBE_WF_PROOF_BYTES
+    {
+        return Err(GateReleaseError::CiphertextWellFormednessFailed);
+    }
+    let u_hat = decompress_u_48(&ct.u_compressed, k)
+        .map_err(|_| GateReleaseError::CiphertextWellFormednessFailed)?;
+    // Reject sparse / zero / low-norm `U_hat` where `r_c = 0, e_eff = U_hat` could pass `LNP-Lite`.
+    if u_hat.iter().any(|row| row.norm_inf() <= params.wf_min_row_inf) {
+        return Err(GateReleaseError::CiphertextWellFormednessFailed);
+    }
+    let proof = LnpLiteProof::from_bytes(&params.wf_shape, &ct.wf_proof_bytes)
+        .ok_or(GateReleaseError::CiphertextWellFormednessFailed)?;
+    let mut tr = init_wibe_wf_transcript(
+        &params.crs_seed,
+        &ct.gate_id,
+        &ct.u_compressed,
+        &ct.v_compressed,
+        &ct.siv_tag,
+    );
+    let u_hat_ntt: Vec<Ring71Ntt> = u_hat.iter().map(Ring71Coeff::to_ntt).collect();
+    verify_lnp_lite(
+        params.wf_crs(),
+        &params.wf_shape,
+        &mut tr,
+        |ch| build_wibe_wf_statement(params, &u_hat_ntt, ch),
+        &proof,
+    )
+    .map_err(|_| GateReleaseError::CiphertextWellFormednessFailed)?;
+    Ok(u_hat)
 }
 
 /// Seat `share.seat_idx` verifies `witness` for `condition` (including `eph_root` binding for
@@ -3582,6 +4285,13 @@ pub fn extract_blinded_partial_with_rng(
     merkle_path_i: &[[u8; 32]],
     rng: &mut XofRng,
 ) -> Result<BlindedPartialDecryption, GateReleaseError> {
+    condition.validate()?;
+    if share.crs_seed != params.crs_seed
+        || share.ceremony_id != params.ceremony_id
+        || share.profile != params.profile
+    {
+        return Err(GateReleaseError::ReplayOrDuplicateQuery);
+    }
     let k = params.profile.module_rank();
     let gate_id = condition.gate_id();
     if share.seat_idx >= params.sharing.rows
@@ -3603,7 +4313,14 @@ pub fn extract_blinded_partial_with_rng(
         return Err(GateReleaseError::PredicateUnsatisfied);
     }
 
-    let u_hat = decompress_u_48(&ct.u_compressed, k)?;
+    // C-02: Verify `Π_wf` (`Phi71LnpLiteZk` shortness + non-sparse `U`) BEFORE computing `<s_j, U_hat> + p_dec`!
+    let u_hat = verify_wibe_ciphertext_wf(params, ct)?;
+
+    // C-02 / H-03 / H-04: Enforce per-seat replay & duplicate-`U` rejection BEFORE secret dot product!
+    let ct_u_hash = ct.u_hash();
+    let claim_nf = witness.claim_nullifier(condition, eph_root);
+    share.check_and_record_query(&params.crs_seed, &gate_id, &ct_u_hash, &claim_nf)?;
+
     let mut inner = Ring71Acc::ZERO;
     for row in 0..k {
         inner.add_assign(&share.s_j[row].to_ntt().mul(&u_hat[row].to_ntt()));
@@ -3617,7 +4334,7 @@ pub fn extract_blinded_partial_with_rng(
         gate_id,
         *eph_root,
         *ek_eph_i,
-        ct.u_hash(),
+        ct_u_hash,
         &d_i,
         rng,
     )
@@ -3641,9 +4358,7 @@ pub fn sign_blinded_partial_share_with_rng(
         .map_err(|_| GateReleaseError::InvalidParameters)?;
     zeroize_bytes(&mut kem_coins);
 
-    let raw_share = d_i.to_wire_bytes();
-    let encrypted_share =
-        wibe_blinded_share_xor(&k_i, &gate_id, share.seat_idx as u32, &ct_u_hash, &kem_ct, &raw_share);
+    let mut raw_share = d_i.to_wire_bytes();
     let siv_tag = wibe_blinded_share_siv(
         &k_i,
         &gate_id,
@@ -3652,6 +4367,16 @@ pub fn sign_blinded_partial_share_with_rng(
         &kem_ct,
         &raw_share,
     );
+    let encrypted_share = wibe_blinded_share_xor(
+        &k_i,
+        &gate_id,
+        share.seat_idx as u32,
+        &ct_u_hash,
+        &kem_ct,
+        &siv_tag,
+        &raw_share,
+    );
+    zeroize_bytes(&mut raw_share);
     zeroize_bytes(&mut k_i);
 
     let auth_msg = wibe_blinded_partial_auth_digest(
@@ -3727,6 +4452,7 @@ pub fn unblind_partial_decryption(
         partial.seat_idx,
         &partial.ct_u_hash,
         &partial.kem_ct,
+        &partial.siv_tag,
         &partial.encrypted_share,
     );
     let expected_siv = wibe_blinded_share_siv(
@@ -3789,7 +4515,7 @@ pub fn combine_and_decrypt_witness_kem(
 
     let mpk_hash = mpk.mpk_hash();
     let (mut k_sym, mut r_seed) = wibe_fo_derive_coins(&m_rand, &ct.gate_id, &mpk_hash);
-    let (u_check, v_check, r_c, e_u) =
+    let (u_check, v_check, mut r_c, mut e_u, _u_vec) =
         wibe_compute_compressed_uv(params, &mpk.b_master, &r_seed, &m_rand);
     zeroize_bytes(&mut r_seed);
 
@@ -3803,7 +4529,7 @@ pub fn combine_and_decrypt_witness_kem(
     }
 
     let header_digest = hash_wibe_header(&ct.gate_id, &ct.u_compressed, &ct.v_compressed);
-    let mut plaintext = xor_wibe_keystream(&k_sym, &header_digest, &ct.encrypted_payload);
+    let mut plaintext = xor_wibe_keystream(&k_sym, &header_digest, &ct.siv_tag, &ct.encrypted_payload);
     let expected_tag = compute_wibe_siv_tag(&k_sym, &header_digest, &plaintext);
     zeroize_bytes(&mut k_sym);
     let mut tag_diff = 0u8;
@@ -3813,6 +4539,8 @@ pub fn combine_and_decrypt_witness_kem(
     if (fo_diff | tag_diff) != 0 {
         zeroize_bytes(&mut m_rand);
         zeroize_bytes(&mut plaintext);
+        zeroize_rings(&mut r_c);
+        zeroize_rings(&mut e_u);
         return Err(GateReleaseError::DecryptionFailed);
     }
 
@@ -3884,32 +4612,36 @@ pub fn verify_eph_seed_fault_slash(
         });
     };
 
-    // 4. Optional algebraic consistency check against `abort_key_i` using verified `(r_c, e_u)`.
-    if let Some((r_c, e_u)) = opened_r_c_and_e_u {
-        let eta = params.profile.short_eta() as u64;
-        if r_c.len() != k
-            || e_u.len() != k
-            || matrix_norm_inf(r_c) > eta
-            || matrix_norm_inf(e_u) > eta
-        {
-            return Ok(WibeFaultSlashVerdict::InvalidEvidenceNoSlash);
-        }
-        let u_recomp = mul_a_matrix_plus_e(&params.a_t_ntt, k, 1, r_c, e_u);
-        let u_recomp_bytes = compress_u_48(&u_recomp);
-        if u_recomp_bytes != ct.u_compressed {
-            return Ok(WibeFaultSlashVerdict::InvalidEvidenceNoSlash);
-        }
-        let mut expected = Ring71Acc::ZERO;
-        for row in 0..k {
-            expected.add_assign(&mpk.abort_keys[seat][row].to_ntt().mul(&r_c[row].to_ntt()));
-        }
-        let residual = d_i.sub(&expected.reduce());
-        if residual.norm_inf() > params.max_honest_share_residual {
-            return Ok(WibeFaultSlashVerdict::Slashed {
-                culprit: seat,
-                reason: WibeFaultReason::InconsistentPartialDecryption,
-            });
-        }
+    // 4. Algebraic consistency check against `abort_key_i` using verified `(r_c, e_u)` (`H-05` / `F-04`).
+    //    When `opened_r_c_and_e_u` is `None`, NEVER exonerate an algebraically unchecked share!
+    let Some((r_c, e_u)) = opened_r_c_and_e_u else {
+        return Ok(WibeFaultSlashVerdict::UnprovenMissingOpening { seat_idx: seat });
+    };
+    let eta = params.profile.short_eta() as u64;
+    if r_c.len() != k
+        || e_u.len() != k
+        || mpk.abort_keys.len() != params.sharing.rows
+        || mpk.abort_keys[seat].len() != k
+        || matrix_norm_inf(r_c) > eta
+        || matrix_norm_inf(e_u) > eta
+    {
+        return Ok(WibeFaultSlashVerdict::InvalidEvidenceNoSlash);
+    }
+    let u_recomp = mul_a_matrix_plus_e(&params.a_t_ntt, k, 1, r_c, e_u);
+    let u_recomp_bytes = compress_u_48(&u_recomp);
+    if u_recomp_bytes != ct.u_compressed {
+        return Ok(WibeFaultSlashVerdict::InvalidEvidenceNoSlash);
+    }
+    let mut expected = Ring71Acc::ZERO;
+    for row in 0..k {
+        expected.add_assign(&mpk.abort_keys[seat][row].to_ntt().mul(&r_c[row].to_ntt()));
+    }
+    let residual = d_i.sub(&expected.reduce());
+    if residual.norm_inf() > params.max_honest_share_residual {
+        return Ok(WibeFaultSlashVerdict::Slashed {
+            culprit: seat,
+            reason: WibeFaultReason::InconsistentPartialDecryption,
+        });
     }
 
     Ok(WibeFaultSlashVerdict::HonestShareExonerated { seat_idx: seat })
@@ -4062,7 +4794,13 @@ fn wibe_compute_compressed_uv(
     b_master: &[Ring71Coeff],
     r_seed: &[u8; 32],
     m_rand: &[u8; 32],
-) -> (Vec<u8>, [u8; WIBE_V_COMPRESSED_BYTES], Vec<Ring71Coeff>, Vec<Ring71Coeff>) {
+) -> (
+    Vec<u8>,
+    [u8; WIBE_V_COMPRESSED_BYTES],
+    Vec<Ring71Coeff>,
+    Vec<Ring71Coeff>,
+    Vec<Ring71Coeff>,
+) {
     let k = params.profile.module_rank();
     let eta = params.profile.short_eta();
     let mut rng = XofRng::from_seed(*r_seed);
@@ -4084,7 +4822,97 @@ fn wibe_compute_compressed_uv(
     zeroize_rings(&mut e_v);
     encoded = Ring71Coeff::ZERO;
     core::hint::black_box(&encoded);
-    (u_compressed, v_compressed, r_c, e_u)
+    (u_compressed, v_compressed, r_c, e_u, u_vec)
+}
+
+fn init_wibe_wf_transcript(
+    crs_seed: &[u8; 32],
+    gate_id: &[u8; 32],
+    u_compressed: &[u8],
+    v_compressed: &[u8; WIBE_V_COMPRESSED_BYTES],
+    siv_tag: &[u8; 32],
+) -> Transcript {
+    let mut tr = Transcript::new(b"DRG/WIBE1/CT-WF-PROOF/v1");
+    tr.absorb_bytes(b"wibe/crs", crs_seed);
+    tr.absorb_bytes(b"wibe/gate", gate_id);
+    tr.absorb_bytes(b"wibe/u", u_compressed);
+    tr.absorb_bytes(b"wibe/v", v_compressed);
+    tr.absorb_bytes(b"wibe/siv", siv_tag);
+    tr
+}
+
+fn build_wibe_wf_statement<T: WordChannel>(
+    params: &WitnessKemParams,
+    u_hat_ntt: &[Ring71Ntt],
+    tr: &mut T,
+) -> LnpStatement {
+    let k = params.profile.module_rank();
+    let gamma_ntt: Vec<Ring71Ntt> = (0..k)
+        .map(|_| sample_uniform71(tr, b"wibe/wf-gamma").to_ntt())
+        .collect();
+    // `<gamma, A^T r_c + e_eff> = <A gamma, r_c> + <gamma, e_eff> = <gamma, U_hat>`.
+    // Since `params.a_t_ntt[r * k + c] == params.a_ntt[c * k + r]`, `(A gamma)[c] = sum_r a_ntt[c * k + r] * gamma[r]`.
+    let mut lin = Vec::with_capacity(2 * k);
+    for c in 0..k {
+        let mut acc = Ring71Acc::ZERO;
+        for r in 0..k {
+            acc.add_assign(&params.a_ntt[c * k + r].mul(&gamma_ntt[r]));
+        }
+        lin.push(acc.reduce().to_ntt());
+    }
+    lin.extend_from_slice(&gamma_ntt);
+    let mut rhs_acc = Ring71Acc::ZERO;
+    for r in 0..k {
+        rhs_acc.add_assign(&gamma_ntt[r].mul(&u_hat_ntt[r]));
+    }
+    LnpStatement {
+        lin,
+        rhs: rhs_acc.reduce(),
+        traces: Vec::new(),
+    }
+}
+
+fn prove_wibe_ciphertext_wf(
+    params: &WitnessKemParams,
+    gate_id: &[u8; 32],
+    u_compressed: &[u8],
+    v_compressed: &[u8; WIBE_V_COMPRESSED_BYTES],
+    siv_tag: &[u8; 32],
+    r_c: &[Ring71Coeff],
+    e_u: &[Ring71Coeff],
+    u_vec: &[Ring71Coeff],
+    wf_rng_seed: &[u8; 32],
+) -> Result<Vec<u8>, GateReleaseError> {
+    let k = params.profile.module_rank();
+    let u_hat = decompress_u_48(u_compressed, k)?;
+    if u_hat.iter().any(|row| row.norm_inf() <= params.wf_min_row_inf) {
+        return Err(GateReleaseError::CiphertextWellFormednessFailed);
+    }
+    // `e_eff = e_u + (u_hat - u_vec)` satisfies `A^T r_c + e_eff == u_hat (mod p61)` with `||e_eff||_inf <= eta + err_u_max`.
+    let mut s = Vec::with_capacity(2 * k);
+    s.extend_from_slice(r_c);
+    for row in 0..k {
+        let delta = u_hat[row].sub(&u_vec[row]);
+        s.push(e_u[row].add(&delta));
+    }
+    let u_hat_ntt: Vec<Ring71Ntt> = u_hat.iter().map(Ring71Coeff::to_ntt).collect();
+    let mut tr = init_wibe_wf_transcript(&params.crs_seed, gate_id, u_compressed, v_compressed, siv_tag);
+    let mut rng = XofRng::from_seed(*wf_rng_seed);
+    let prove_res = prove_lnp_lite(
+        params.wf_crs(),
+        &params.wf_shape,
+        &mut tr,
+        &s,
+        |ch| build_wibe_wf_statement(params, &u_hat_ntt, ch),
+        &mut rng,
+    );
+    zeroize_rings(&mut s);
+    let (proof, _) = prove_res.map_err(|_| GateReleaseError::CiphertextWellFormednessFailed)?;
+    let bytes = proof.to_bytes(&params.wf_shape);
+    if bytes.len() > MAX_WIBE_WF_PROOF_BYTES {
+        return Err(GateReleaseError::CiphertextWellFormednessFailed);
+    }
+    Ok(bytes)
 }
 
 fn hash_wibe_header(
@@ -4101,11 +4929,17 @@ fn hash_wibe_header(
     h.digest32()
 }
 
-fn xor_wibe_keystream(k_sym: &[u8; 32], header_digest: &[u8; 32], data: &[u8]) -> Vec<u8> {
+fn xor_wibe_keystream(
+    k_sym: &[u8; 32],
+    header_digest: &[u8; 32],
+    siv_tag: &[u8; 32],
+    data: &[u8],
+) -> Vec<u8> {
     let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    xof.absorb(b"DRG/WIBE/SIV-STREAM/v1");
+    xof.absorb(b"DRG/WIBE/SIV-STREAM/v2");
     xof.absorb(k_sym);
     xof.absorb(header_digest);
+    xof.absorb(siv_tag);
     let mut out = vec![0u8; data.len()];
     xof.squeeze(&mut out);
     for (o, &b) in out.iter_mut().zip(data.iter()) {
@@ -4130,15 +4964,17 @@ fn wibe_blinded_share_xor(
     seat_idx: u32,
     ct_u_hash: &[u8; 32],
     kem_ct: &[u8; MLKEM1024_CT_BYTES],
+    siv_tag: &[u8; 32],
     data: &[u8; RING71_WIRE_BYTES],
 ) -> [u8; RING71_WIRE_BYTES] {
     let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    xof.absorb(b"DRG/WIBE/SHARE-STREAM/v1");
+    xof.absorb(b"DRG/WIBE/SHARE-STREAM/v2");
     xof.absorb(k_i);
     xof.absorb(gate_id);
     xof.absorb_u32(seat_idx);
     xof.absorb(ct_u_hash);
     xof.absorb(kem_ct);
+    xof.absorb(siv_tag);
     let mut out = [0u8; RING71_WIRE_BYTES];
     xof.squeeze(&mut out);
     for (o, &b) in out.iter_mut().zip(data.iter()) {
@@ -4948,6 +5784,227 @@ mod tests {
                 culprit: 2,
                 reason: WibeFaultReason::MalformedBlindedShare,
             }
+        );
+
+        // H-05 / F-04 negative test: decryptable but algebraically corrupted share with `None`
+        // opening MUST return `UnprovenMissingOpening` and NEVER `HonestShareExonerated`!
+        let b2_bad_alg_again = sign_blinded_partial_share_with_rng(
+            &params,
+            &shares[2],
+            cond.gate_id(),
+            eph_root,
+            *dks[2].encapsulation_key(),
+            ct.u_hash(),
+            &corrupt_d2,
+            &mut bad_rng,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_eph_seed_fault_slash(&params, &mpk, &ct, &b2_bad_alg_again, &seeds[2], &paths[2], None)
+                .unwrap(),
+            WibeFaultSlashVerdict::UnprovenMissingOpening { seat_idx: 2 }
+        );
+    }
+
+    #[test]
+    fn drgwibe1_closes_chosen_u_oracle_replay_dkg_framing_crs_reuse_and_siv_reuse() {
+        let params = WitnessKemParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold {
+                threshold: 2,
+                num_seats: 3,
+            },
+            [0x61u8; 32],
+        )
+        .unwrap();
+        let mut dkg_rng = XofRng::from_seed([0x62u8; 32]);
+        let (mpk, shares) = run_wibe_dealer_free_dkg_with_rng(&params, &mut dkg_rng).unwrap();
+
+        let mut notary_rng = XofRng::from_seed([0x63u8; 32]);
+        let (notary_pk, notary_sk) = PqSecretKey::keygen_with_rng(
+            PqAdaptorParams::new(SecurityTier::Everyday80),
+            &mut notary_rng,
+        )
+        .unwrap();
+        let anchor = GatePredicateWitness::vk_anchor_digest(&notary_pk);
+
+        // M-12: uppercase handle rejected identically at encryption time.
+        let bad_upper_cond = GateCondition::PqtlsnGithubHandle {
+            handle_lc: "Alice".to_string(),
+            notary_quorum_root: anchor,
+        };
+        assert_eq!(
+            encrypt_witness_kem_os(&params, &mpk, &bad_upper_cond, b"nope"),
+            Err(GateReleaseError::InvalidParameters)
+        );
+
+        let cond = GateCondition::PqtlsnGithubHandle {
+            handle_lc: "alice".to_string(),
+            notary_quorum_root: anchor,
+        };
+        let (eph_root_1, _s1, dks_1, paths_1) = build_test_eph_tree(0x11, 3);
+        let (eph_root_2, _s2, dks_2, paths_2) = build_test_eph_tree(0x22, 3);
+        let tx = br#"{"login":"alice"}"#.to_vec();
+        let d1 = GatePredicateWitness::github_receipt_digest(&anchor, "alice", &eph_root_1, &tx);
+        let wit1 = GatePredicateWitness::PqtlsnGithubReceipt {
+            handle_lc: "alice".to_string(),
+            transcript_bytes: tx.clone(),
+            eph_root: eph_root_1,
+            notary_attestation: Some((notary_pk.clone(), pq_sign(&notary_sk, &d1).unwrap())),
+        };
+        let d2 = GatePredicateWitness::github_receipt_digest(&anchor, "alice", &eph_root_2, &tx);
+        let wit2 = GatePredicateWitness::PqtlsnGithubReceipt {
+            handle_lc: "alice".to_string(),
+            transcript_bytes: tx,
+            eph_root: eph_root_2,
+            notary_attestation: Some((notary_pk, pq_sign(&notary_sk, &d2).unwrap())),
+        };
+
+        // H-18: repeated `m_rand` on two equal-length plaintexts produces independent keystreams!
+        let fixed_m = [0xABu8; 32];
+        let pt1 = b"SECRET_PAYLOAD_ALPHA_00000000001";
+        let pt2 = b"SECRET_PAYLOAD_BRAVO_00000000002";
+        let ct1 = encrypt_witness_kem_with_m_rand(&params, &mpk, &cond, pt1, &fixed_m).unwrap();
+        let ct2 = encrypt_witness_kem_with_m_rand(&params, &mpk, &cond, pt2, &fixed_m).unwrap();
+        assert_ne!(ct1.siv_tag, ct2.siv_tag);
+        let ct_xor: Vec<u8> = ct1
+            .encrypted_payload
+            .iter()
+            .zip(&ct2.encrypted_payload)
+            .map(|(a, b)| a ^ b)
+            .collect();
+        let pt_xor: Vec<u8> = pt1.iter().zip(pt2.iter()).map(|(a, b)| a ^ b).collect();
+        assert_ne!(ct_xor, pt_xor, "H-18 true SIV must prevent keystream reuse");
+        // M-11: distinct payloads must yield distinct `wibe_memo_hash`.
+        assert_ne!(ct1.wibe_memo_hash(), ct2.wibe_memo_hash());
+
+        // C-02 attack A: sparse chosen one-row `U` rejected BEFORE partial extraction!
+        let mut sparse_ct = ct1.clone();
+        sparse_ct.u_compressed.fill(0);
+        sparse_ct.u_compressed[0] = 0xFF;
+        assert_eq!(
+            extract_blinded_partial_os(
+                &params,
+                &shares[0],
+                &cond,
+                &wit1,
+                &sparse_ct,
+                &eph_root_1,
+                dks_1[0].encapsulation_key(),
+                &paths_1[0],
+            ),
+            Err(GateReleaseError::CiphertextWellFormednessFailed)
+        );
+
+        // C-02 attack B: tampered dense `U` with replayed `Π_wf` rejected BEFORE partial extraction!
+        let mut tampered_u_ct = ct1.clone();
+        tampered_u_ct.u_compressed[17] ^= 0x40;
+        assert_eq!(
+            extract_blinded_partial_os(
+                &params,
+                &shares[0],
+                &cond,
+                &wit1,
+                &tampered_u_ct,
+                &eph_root_1,
+                dks_1[0].encapsulation_key(),
+                &paths_1[0],
+            ),
+            Err(GateReleaseError::CiphertextWellFormednessFailed)
+        );
+
+        // First honest extraction on `ct1` succeeds.
+        let _b0 = extract_blinded_partial_os(
+            &params,
+            &shares[0],
+            &cond,
+            &wit1,
+            &ct1,
+            &eph_root_1,
+            dks_1[0].encapsulation_key(),
+            &paths_1[0],
+        )
+        .unwrap();
+
+        // C-02 attack C: repeating the SAME `U` on the same seat even with a fresh `eph_root_2`
+        // and fresh witness MUST be rejected (`ReplayOrDuplicateQuery`)!
+        assert_eq!(
+            extract_blinded_partial_os(
+                &params,
+                &shares[0],
+                &cond,
+                &wit2,
+                &ct1,
+                &eph_root_2,
+                dks_2[0].encapsulation_key(),
+                &paths_2[0],
+            ),
+            Err(GateReleaseError::ReplayOrDuplicateQuery)
+        );
+
+        // H-03 attack: replaying the SAME witness (`wit1`) against a brand-new ciphertext `ct_fresh`
+        // MUST be rejected (`ReplayOrDuplicateQuery`)!
+        let ct_fresh = encrypt_witness_kem_os(&params, &mpk, &cond, b"second escrow").unwrap();
+        assert_eq!(
+            extract_blinded_partial_os(
+                &params,
+                &shares[0],
+                &cond,
+                &wit1,
+                &ct_fresh,
+                &eph_root_1,
+                dks_1[0].encapsulation_key(),
+                &paths_1[0],
+            ),
+            Err(GateReleaseError::ReplayOrDuplicateQuery)
+        );
+
+        // H-04 attack: cross-CRS share reuse MUST be rejected before extraction!
+        let other_params = WitnessKemParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold {
+                threshold: 2,
+                num_seats: 3,
+            },
+            [0x71u8; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            extract_blinded_partial_os(
+                &other_params,
+                &shares[0],
+                &cond,
+                &wit2,
+                &ct_fresh,
+                &eph_root_2,
+                dks_2[0].encapsulation_key(),
+                &paths_2[0],
+            ),
+            Err(GateReleaseError::ReplayOrDuplicateQuery)
+        );
+
+        // H-01 attack: third-party network tampering of an honest dealer's DKG broadcast or private
+        // package MUST return neutral `UnauthenticatedDkgMessage`, NEVER framing `InvalidDkgContribution`!
+        let mut dkg_rng2 = XofRng::from_seed([0x99u8; 32]);
+        let mut bcasts = Vec::new();
+        let mut all_pkgs = Vec::new();
+        for i in 0..3 {
+            let (b, p) = wibe_dkg_deal_seat_with_rng(&params, i, &mut dkg_rng2).unwrap();
+            bcasts.push(b);
+            all_pkgs.push(p);
+        }
+        let mut framed_bcasts = bcasts.clone();
+        framed_bcasts[1].b_i[0].0[0] += Fp::ONE;
+        assert_eq!(
+            wibe_dkg_derive_master_pk(&params, &framed_bcasts),
+            Err(GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: 1 })
+        );
+        let mut incoming_0: Vec<WitnessKemDkgPrivatePackage> =
+            (0..3).map(|i| all_pkgs[i][0].clone()).collect();
+        incoming_0[2].s_share[0].0[0] += Fp::ONE;
+        assert_eq!(
+            wibe_dkg_finalize_seat(&params, 0, &bcasts, &incoming_0).unwrap_err(),
+            GateReleaseError::UnauthenticatedDkgMessage { claimed_seat: 2 }
         );
     }
 }

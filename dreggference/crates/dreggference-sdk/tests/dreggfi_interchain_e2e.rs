@@ -10,10 +10,11 @@ use std::collections::BTreeMap;
 use dreggference_sdk::dreggfi_router::{
     audit_discovery_envelopes_privacy, audit_multichain_conservation, draw_os_bytes, os_xof_rng,
     seal_dreggfi_discovery_memo, ChainDomain, ChainShieldedPool, DarkCoWOrder, DenominationPolicy,
-    DreggFiClientWallet, DreggFiPrivacyPlanner, DreggFiRouterError, EvmAmmAdapter,
-    ExternalLiquidityVenue, ExternalVenueExecution, ExternalVenueKind, ExternalVenueQuote,
-    GaslessInterchainRelayer, InterchainCoWNetter, InterchainDreggFiCoordinator,
-    MultichainLedgerSnapshot, PqTlsnAttestedOtcQuote, PqTlsnOtcAdapter, SolanaAmmAdapter,
+    DreggFiClientWallet, DreggFiPrivacyPlanner, DreggFiRouterError, ExternalLiquidityVenue,
+    ExternalVenueExecution, ExternalVenueKind, ExternalVenueQuote, GaslessInterchainRelayer,
+    InterchainCoWNetter, InterchainDreggFiCoordinator, MultichainLedgerSnapshot,
+    PqTlsnAttestedOtcQuote, PqTlsnOtcAdapter, SimulatedEvmVaultVenue, SimulatedSolanaAmmVenue,
+    VenueEvidence,
 };
 use dreggference_wire::coreceipt_flash::{
     CoReceiptFlashError, PartialFillCoReceipt, ShieldedCoReceiptTerms,
@@ -249,17 +250,8 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         .unwrap();
     assert_eq!(bob_change.amount, 98_000_000);
 
-    let mut alice_order = relayer
-        .accept_and_submit_order(&mut chain_a_pool, &alice_sub)
-        .unwrap();
-    let mut bob_order = relayer
-        .accept_and_submit_order(&mut chain_b_pool, &bob_sub)
-        .unwrap();
-    assert_eq!(relayer.total_earned_fee(&asset_x), 250_000);
-    assert_eq!(relayer.total_earned_fee(&asset_y), 2_000_000);
-
     // 4. Configure three external liquidity venues for the 40% unnetted residual.
-    let mut sol_amm = SolanaAmmAdapter::new(
+    let mut sol_amm = SimulatedSolanaAmmVenue::new(
         "solana-amm-sol-usdc",
         chain_a,
         asset_x,
@@ -273,7 +265,7 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         sol_pool_id,
     )
     .unwrap();
-    let mut evm_amm = EvmAmmAdapter::new(
+    let mut evm_amm = SimulatedEvmVaultVenue::new(
         "evm-base-amm-sol-usdc",
         8_453,
         [0xE1; 20],
@@ -295,13 +287,24 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         20_000_000_000,
     );
 
-    // Capture exact multichain ledger snapshot BEFORE settlement.
-    let before_snap = MultichainLedgerSnapshot::capture(
+    // Capture exact multichain ledger snapshot BEFORE order acceptance/relayer fees (`#21`).
+    let before_snap = MultichainLedgerSnapshot::capture_with_actors(
         &[&chain_a_pool, &chain_b_pool],
         &[&sol_amm, &evm_amm, &pqtlsn_otc],
+        &[relayer.earned_fees()],
     );
 
-    // 5. Run InterchainDreggFiCoordinator: 60% Dark CoW internal netting + 40% residual multi-venue!
+    let mut alice_order = relayer
+        .accept_and_submit_order(&mut chain_a_pool, &alice_sub)
+        .unwrap();
+    let mut bob_order = relayer
+        .accept_and_submit_order(&mut chain_b_pool, &bob_sub)
+        .unwrap();
+    assert_eq!(relayer.total_earned_fee(&asset_x), 250_000);
+    assert_eq!(relayer.total_earned_fee(&asset_y), 2_000_000);
+
+    // 5. Run InterchainDreggFiCoordinator: first confirm default ProductionConfirmedOnly rejects
+    //    simulated venues with zero state mutation (`#5`), then execute in explicit SimulationMode!
     let policy = DenominationPolicy {
         min_bucket_unit: 1_000_000, // 1.00 canonical unit
         max_buckets: 12,
@@ -312,7 +315,40 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         max_batch_delay_ms: 9_600,
         slot_duration_ms: 400,
     };
-    let coordinator = InterchainDreggFiCoordinator::new(policy).unwrap();
+    let prod_coordinator = InterchainDreggFiCoordinator::new(policy).unwrap();
+    {
+        let root_a_before = chain_a_pool.current_root();
+        let root_b_before = chain_b_pool.current_root();
+        let mut venues: [&mut dyn ExternalLiquidityVenue; 2] = [&mut sol_amm, &mut evm_amm];
+        let sim_err = prod_coordinator
+            .settle_interchain_cow_and_residual(
+                &mut chain_a_pool,
+                &mut chain_b_pool,
+                &mut alice_order,
+                &mut bob_order,
+                [2026, 1213],
+                DarkSettlementTerms {
+                    good_asset: 0xA55E_0001,
+                    quote_asset: 0xA55E_0002,
+                    lot_size: 1_000_000,
+                    tick_base: 148_000_000,
+                    tick_step: 1_000_000,
+                },
+                2,
+                2,
+                120,
+                &mut venues,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(sim_err, DreggFiRouterError::VenueRejected(_)),
+            "ProductionConfirmedOnly must reject SimulatedForTesting venues; got {sim_err:?}"
+        );
+        assert_eq!(chain_a_pool.current_root(), root_a_before);
+        assert_eq!(chain_b_pool.current_root(), root_b_before);
+    }
+
+    let coordinator = InterchainDreggFiCoordinator::new_in_simulation_mode(policy).unwrap();
     let dark_terms = DarkSettlementTerms {
         good_asset: 0xA55E_0001,
         quote_asset: 0xA55E_0002,
@@ -374,10 +410,11 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
     }
     assert!(report.alice_total_y_received >= 14_800_000_000);
 
-    // 6. Verify EXACT global multichain balance conservation across both chains & all 3 venues!
-    let after_snap = MultichainLedgerSnapshot::capture(
+    // 6. Verify EXACT global multichain balance conservation across both chains, all 3 venues, AND relayer fees!
+    let after_snap = MultichainLedgerSnapshot::capture_with_actors(
         &[&chain_a_pool, &chain_b_pool],
         &[&sol_amm, &evm_amm, &pqtlsn_otc],
+        &[relayer.earned_fees()],
     );
     audit_multichain_conservation(&before_snap, &after_snap).unwrap();
 
@@ -397,6 +434,7 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         seal_dreggfi_discovery_memo(
             &stranger.descriptor().ek_1024,
             &stranger.dir_id(),
+            &chain_b_pool.pool_scope(),
             &stranger_note,
             999,
             b"foreign",
@@ -414,7 +452,7 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
     assert!(all_2126, "every DRGDISC2 envelope must be padded to 2,126 B");
     assert!(zero_dir_id, "zero static dir_id bytes may leak on the wire");
 
-    let sync_report = alice.scan_chain_memos_fmd(&chain_b_pool.pool_scope(), &all_chain_b_memos);
+    let sync_report = alice.scan_chain_memos_fmd(&chain_b_pool, &all_chain_b_memos);
     assert_eq!(
         sync_report.discovered_notes.len(),
         report.alice_chain_b_proceeds_notes.len()
@@ -452,13 +490,47 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         .iter()
         .map(Vec::as_slice)
         .collect();
-    let bob_sync = bob.scan_chain_memos_fmd(&chain_a_pool.pool_scope(), &chain_a_refs);
+    let bob_sync = bob.scan_chain_memos_fmd(&chain_a_pool, &chain_a_refs);
     assert_eq!(
         bob_sync.discovered_notes.iter().map(|d| d.note.amount).sum::<u64>(),
         60_000_000
     );
-    let stranger_sync_b = stranger.scan_chain_memos_fmd(&chain_b_pool.pool_scope(), &chain_b_own_refs);
+    let stranger_sync_b = stranger.scan_chain_memos_fmd(&chain_b_pool, &chain_b_own_refs);
     assert!(stranger_sync_b.discovered_notes.is_empty());
+
+    // Cross-chain replay, unincluded note, and duplicate memo suppression checks (`#16`, `M-18`)!
+    let cross_chain_scan = alice.scan_chain_memos_fmd(&chain_a_pool, &chain_b_own_refs);
+    assert!(
+        cross_chain_scan.discovered_notes.is_empty(),
+        "Chain B discovery memos MUST NOT scan against Chain A pool_scope"
+    );
+    assert_eq!(
+        cross_chain_scan.rejected_scope_or_inclusion_or_dup,
+        chain_b_own_refs.len()
+    );
+    let mut dup_memos = chain_b_own_refs.clone();
+    dup_memos.extend_from_slice(&chain_b_own_refs);
+    let dup_scan = alice.scan_chain_memos_fmd(&chain_b_pool, &dup_memos);
+    assert_eq!(
+        dup_scan.discovered_notes.len(),
+        sync_report.discovered_notes.len(),
+        "duplicate DRGDISC2 memos MUST be deduplicated and never double-counted"
+    );
+    let spoofed_note = DrgPool5Note::standard(asset_y, 999_000_000, alice.owner_root(), [0xEE; 24]);
+    let spoofed_memo = seal_dreggfi_discovery_memo(
+        &alice.descriptor().ek_1024,
+        &alice.dir_id(),
+        &chain_b_pool.pool_scope(),
+        &spoofed_note,
+        0, // wrong commitment at leaf 0!
+        b"spoof",
+    )
+    .unwrap();
+    let spoof_scan = alice.scan_chain_memos_fmd(&chain_b_pool, &[spoofed_memo.as_slice()]);
+    assert!(
+        spoof_scan.discovered_notes.is_empty(),
+        "memo whose commitment is not at leaf_idx in pool MUST be rejected"
+    );
 
     println!(
         "[E2E PASS] Dark CoW 60% ({} micro-SOL) + Residual 40% ({} micro-SOL across {} tranches/{} venues) | FMD scan: {} memos in {} us ({:.2} us/memo, {:.4}% skip rate, {} ML-KEM decaps)",
@@ -757,6 +829,7 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
     let valid_memo = seal_dreggfi_discovery_memo(
         &alice.descriptor().ek_1024,
         &alice.dir_id(),
+        &pool_a.pool_scope(),
         &dep,
         0,
         b"ok",
@@ -766,9 +839,108 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
     let mut tampered_ct = valid_memo.clone();
     let end = tampered_ct.len() - 1;
     tampered_ct[end] ^= 0xFF;
-    let scan_bad = alice.scan_chain_memos_fmd(&chain_a.pool_scope(), &[tampered_ct.as_slice()]);
+    let scan_bad = alice.scan_chain_memos_fmd(&pool_a, &[tampered_ct.as_slice()]);
     assert!(scan_bad.discovered_notes.is_empty());
     assert_eq!(scan_bad.false_positive_hints, 1);
+
+    // 9. PqTlsnOtcAdapter unique execution receipts (`#15`): distinct nullifiers yield distinct
+    //    execution_ids, and replaying the exact same `(order, nullifier, proceeds_cm, rem_cm, slot)` fails!
+    let dummy_terms = ShieldedCoReceiptTerms {
+        sell_mint: asset_x,
+        buy_mint: asset_y,
+        total_sell: 2_000,
+        start_min_buy: 4_000,
+        end_min_buy: 4_000,
+        auction_start_slot: 1,
+        auction_end_slot: 10,
+        expiry_slot: 500,
+        min_lot: 1_000,
+        receive_precommit: alice.owner_root(),
+        owner_root: alice.owner_root(),
+        predicate_vk_digest: [0; 32],
+        linked_context_digest: [0; 32],
+        nonce: [0x77; 32],
+    };
+    let mut otc_exec = otc;
+    let r1 = otc_exec
+        .execute_fill(
+            &asset_x,
+            &asset_y,
+            1_000,
+            1_000,
+            100,
+            &pool_a.current_root(),
+            &dummy_terms,
+            &[0x11; 32],
+            &[0x22; 32],
+            &[0x33; 32],
+        )
+        .unwrap();
+    let r2 = otc_exec
+        .execute_fill(
+            &asset_x,
+            &asset_y,
+            1_000,
+            1_000,
+            100,
+            &pool_a.current_root(),
+            &dummy_terms,
+            &[0x12; 32],
+            &[0x23; 32],
+            &[0x34; 32],
+        )
+        .unwrap();
+    assert_ne!(
+        r1.settlement_digest, r2.settlement_digest,
+        "distinct OTC executions under one quote MUST produce distinct execution_ids"
+    );
+    assert!(
+        otc_exec
+            .execute_fill(
+                &asset_x,
+                &asset_y,
+                1_000,
+                1_000,
+                100,
+                &pool_a.current_root(),
+                &dummy_terms,
+                &[0x11; 32],
+                &[0x22; 32],
+                &[0x33; 32],
+            )
+            .is_err(),
+        "replaying an identical OTC execution receipt MUST fail"
+    );
+
+    // 10. Privacy-planner checked boundary arithmetic (`#17`): no panic/wrap at 2^63 or u64::MAX!
+    let huge_policy = DenominationPolicy {
+        min_bucket_unit: 1u64 << 63,
+        max_buckets: 4,
+        randomized_subsplit_bps: 10_000,
+        min_tranches: 2,
+        max_tranches: 4,
+        min_batch_delay_ms: 0,
+        max_batch_delay_ms: u64::MAX,
+        slot_duration_ms: 1,
+    };
+    let huge_planner = DreggFiPrivacyPlanner::new(huge_policy).unwrap();
+    let split_huge = huge_planner.split_into_canonical_buckets(u64::MAX).unwrap();
+    assert_eq!(split_huge.buckets, vec![1u64 << 63]);
+    assert_eq!(split_huge.shielded_change, (1u64 << 63) - 1);
+    let mut rng_hi = os_xof_rng().unwrap();
+    let overflow_slot = huge_planner.plan_residual_execution_with_rng(
+        1u64 << 63,
+        0,
+        1u64 << 63,
+        1u64 << 63,
+        u64::MAX,
+        &[(0, ExternalVenueKind::SolanaAmm, 1u64 << 63)],
+        &mut rng_hi,
+    );
+    assert!(
+        overflow_slot.is_err(),
+        "base_slot + delay overflow must return Err instead of wrapping/panicking"
+    );
 }
 
 #[test]
@@ -817,6 +989,7 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
             sell_amount: u64,
             _min_buy_out: u64,
             _now_slot: u64,
+            _pool_root: &[u8; 32],
             _terms: &ShieldedCoReceiptTerms,
             _nullifier: &[u8; 32],
             _buy_proceeds_cm: &[u8; 32],
@@ -835,9 +1008,20 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
                 settlement_digest: [0x55; 32],
                 bus_commit48: None,
                 solana_v1_tx_bytes: None,
+                evidence: VenueEvidence::ConfirmedOnChain {
+                    tx_or_block_digest: [0x55; 32],
+                    proof_digest: [0x66; 32],
+                },
             })
         }
         fn reserves(&self) -> BTreeMap<[u8; 32], u64> { BTreeMap::new() }
+        fn snapshot_state(&self) -> Vec<u8> { self.executions.to_le_bytes().to_vec() }
+        fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError> {
+            if snapshot.len() == 8 {
+                // Keep `executions` telemetry monotonic for test assertion, or restore reserves.
+            }
+            Ok(())
+        }
     }
 
     let chain_a = ChainDomain::Solana {
@@ -906,7 +1090,17 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
         good_asset: 1, quote_asset: 2, lot_size: 1_000, tick_base: 2_000, tick_step: 100,
     };
 
-    // Case 1: Venue delivers 1 unit below its own quote (even though above min_buy_required) -> MUST reject!
+    // Capture full pre-failure state across Chain A, Chain B, and both active orders (`#1`, `H-19`)!
+    let pool_a_vault_before = pool_a.vault_balance(&asset_x);
+    let pool_a_root_before = pool_a.current_root();
+    let pool_a_nf_before = pool_a.spent_nullifier_count();
+    let pool_a_len_before = pool_a.tree().len();
+    let a_order_before = a_order.clone();
+    let b_order_before = b_order.clone();
+    let pool_b_root_before = pool_b.current_root();
+
+    // Case 1: Venue delivers 1 unit below its own quote (even though above min_buy_required) -> MUST reject
+    //         AND roll back 100% of Chain A vault/root/nullifiers, Chain B vault/root, and orders!
     let mut offline = LyingShortfallVenue {
         chain: chain_a, sell_asset: asset_x, buy_asset: asset_y,
         fail_quote: true, deliver_shortfall: 0, executions: 0,
@@ -935,4 +1129,57 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
     assert_eq!(offline.executions, 0, "offline venue failed over without executing");
     assert_eq!(lying.executions, 1, "failed over from offline quote error to second venue");
     assert_eq!(pool_b.vault_balance(&asset_y), 20_000, "no shortfall proceeds minted on Chain B");
+    assert_eq!(pool_b.current_root(), pool_b_root_before, "Chain B root must be unchanged");
+    assert_eq!(pool_a.vault_balance(&asset_x), pool_a_vault_before, "Chain A vault MUST be rolled back on venue shortfall");
+    assert_eq!(pool_a.current_root(), pool_a_root_before, "Chain A root MUST be rolled back on venue shortfall");
+    assert_eq!(pool_a.spent_nullifier_count(), pool_a_nf_before, "Chain A nullifiers MUST be rolled back on venue shortfall");
+    assert_eq!(pool_a.tree().len(), pool_a_len_before, "Chain A tree length MUST be rolled back on venue shortfall");
+    assert_eq!(a_order, a_order_before, "Alice order active_note/leaf_idx MUST be unchanged on venue shortfall");
+    assert_eq!(b_order, b_order_before, "Bob order MUST be unchanged on venue shortfall");
+
+    // Case 2: Induced destination `PoolFull` during CoW/residual minting rolls back BOTH pools & orders (`#1`, `#14`)!
+    let mut full_pool_b = pool_b.clone();
+    while full_pool_b.tree().len() < 16 {
+        full_pool_b
+            .deposit_note(DrgPool5Note::standard(asset_y, 1, bob.owner_root(), draw_os_bytes::<24>().unwrap()))
+            .unwrap();
+    }
+    // Verify `deposit_note` and `settle_shielded_proceeds` leave balances unchanged on `PoolFull` (`#14`).
+    let full_b_bal = full_pool_b.vault_balance(&asset_y);
+    let full_b_root = full_pool_b.current_root();
+    assert!(matches!(
+        full_pool_b.deposit_note(DrgPool5Note::standard(asset_y, 500, bob.owner_root(), [0x99; 24])),
+        Err(DreggFiRouterError::Pool5(Pool5Error::PoolFull))
+    ));
+    assert_eq!(full_pool_b.vault_balance(&asset_y), full_b_bal, "deposit_note must not credit on PoolFull");
+    assert_eq!(full_pool_b.current_root(), full_b_root);
+    assert!(matches!(
+        full_pool_b.settle_shielded_proceeds(&asset_y, &[DrgPool5Note::standard(asset_y, 500, bob.owner_root(), [0x98; 24])]),
+        Err(DreggFiRouterError::Pool5(Pool5Error::PoolFull))
+    ));
+    assert_eq!(full_pool_b.vault_balance(&asset_y), full_b_bal, "settle_shielded_proceeds must not credit on PoolFull");
+
+    // Now run settlement against `full_pool_b` with an honest venue -> MUST fail with `PoolFull`
+    // AND leave `pool_a`, `full_pool_b`, `a_order`, and `b_order` byte-for-byte unchanged!
+    let mut honest = LyingShortfallVenue {
+        chain: chain_a, sell_asset: asset_x, buy_asset: asset_y,
+        fail_quote: false, deliver_shortfall: 0, executions: 0,
+    };
+    let full_err = {
+        let mut venues: [&mut dyn ExternalLiquidityVenue; 1] = [&mut honest];
+        coord
+            .settle_interchain_cow_and_residual(
+                &mut pool_a, &mut full_pool_b, &mut a_order, &mut b_order,
+                [1, 2], dark_terms, 7, 0, 100, &mut venues,
+            )
+            .unwrap_err()
+    };
+    assert!(matches!(full_err, DreggFiRouterError::Pool5(Pool5Error::PoolFull)));
+    assert_eq!(pool_a.vault_balance(&asset_x), pool_a_vault_before);
+    assert_eq!(pool_a.current_root(), pool_a_root_before);
+    assert_eq!(pool_a.spent_nullifier_count(), pool_a_nf_before);
+    assert_eq!(full_pool_b.vault_balance(&asset_y), full_b_bal);
+    assert_eq!(full_pool_b.current_root(), full_b_root);
+    assert_eq!(a_order, a_order_before);
+    assert_eq!(b_order, b_order_before);
 }
