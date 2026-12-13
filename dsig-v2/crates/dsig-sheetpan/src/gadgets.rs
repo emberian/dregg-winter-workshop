@@ -48,7 +48,7 @@ pub fn extract_ring_frob_factors(pows: &[BinExt; 320]) -> ([BinExt; 64], [BinExt
 }
 
 /// Compute exact subspace normalization constants `g0_inv[s] = (basis^{(s)}[0])^{-1}` matching
-/// [`dsig_binfield::pcs::Subspaces::new`], satisfying
+/// [`dsig_binfield::pcs::Subspaces::coset`], satisfying
 /// `twiddle(s + 1, j) == (twiddle(s, 2 * j)^2 ^ twiddle(s, 2 * j)) * g0_inv[s + 1]`.
 pub fn subspace_g0_invs(d: usize, max_steps: usize) -> Vec<GF2_64> {
     let mut basis: Vec<GF2_64> = (0..d).map(|i| GF2_64(1u64 << i)).collect();
@@ -2363,7 +2363,7 @@ mod tests {
         //    layer-1 output against `cw_low + c_H * L_q`.
         {
             use dsig_binfield::pcs::fold_pair;
-            let subs = Subspaces::new(23, 23);
+            let subs = Subspaces::coset(23, 23);
             let g0_invs = subspace_g0_invs(23, 23);
             let qn = 8usize;
             // Odd queries have the top bit set, so their `L_q` is not zero.

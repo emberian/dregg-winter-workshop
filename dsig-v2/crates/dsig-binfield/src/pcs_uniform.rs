@@ -11,7 +11,7 @@
 //! The last `uniform_rows` rows are uniform throughout, and the first `2^pad_bits` words of every
 //! other row are a pad block ([`UniformPlan::reserved_blocks`]). The rest is the caller's (the
 //! witness and the mask bank). The code is evaluated on the coset `X^d0 + U^(0)`
-//! ([`BinPcsParams::on_coset`]).
+//! (`BinPcsParams::domain_offset`).
 //!
 //! # What the uniform words hide, and what the prover checks
 //!
@@ -347,9 +347,7 @@ impl UniformPlan {
     /// are too short to hold a pad block and the columns [`Self::general_position`] works on, or
     /// `uniform_rows` is below `8` (the first stage's polynomial needs `6`, and the check `8`).
     pub fn new(bit_vars: usize, target: BinTarget, uniform_rows: usize) -> Result<Self, BinPcsError> {
-        let base = BinPcsParams::for_target(bit_vars, target)?;
-        let d0 = base.word_vars + base.log_inv_rate;
-        let params = base.on_coset(1u64 << d0)?;
+        let params = BinPcsParams::for_target(bit_vars, target)?;
         let pad_bits = (params.queries + 2).next_power_of_two().trailing_zeros() as usize;
         let plan = Self { params, uniform_rows, pad_bits };
         if uniform_rows < 8 || uniform_rows >= plan.rows() || plan.check_shape(1, plan.params.queries).is_none() {

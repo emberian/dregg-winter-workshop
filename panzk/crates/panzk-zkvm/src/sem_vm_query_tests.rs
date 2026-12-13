@@ -161,7 +161,7 @@ fn kat_of(proto: Vec<u8>, p: &BinPcsParams, root: &BinDigest, claims: &[(Vec<Bin
     start: Option<([u64; 25], usize)>) -> Kat {
     Kat {
         proto,
-        desc: p.descriptor(),
+        desc: p.descriptor_words().into_iter().flat_map(u64::to_le_bytes).collect(),
         root: root.to_vec(),
         claims: claims.iter().map(|(z, v)| (z.iter().flat_map(|e| e.to_bytes()).collect(), v.to_bytes().to_vec())).collect(),
         proof: proof.to_bytes(),
@@ -171,14 +171,15 @@ fn kat_of(proto: Vec<u8>, p: &BinPcsParams, root: &BinDigest, claims: &[(Vec<Bin
 
 /// The `sem_vm` proof of the recursive-tree book on a tree of depth `depth` (the bus profile's
 /// `tree <depth>` workload), and the opening inside it: its `BinPcs` proof, claims and parameters,
-/// and the sponge `pcs::verify` starts from (`SemVmProgram::binpcs_opening_input`), as a case.
+/// and the aligned duplex state `pcs::verify_bound` resumes from (`SemVmProgram::binpcs_opening_input`).
 fn tree_opening(depth: usize) -> (BinPcsParams, Kat, BinTranscript) {
     let (prog, e) = tree_run(depth);
     let proof = prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
-    let (p, claims, t) = prog.binpcs_opening_input(&e.statement, BinTarget::Classical128, &proof).unwrap();
-    let sp = t.framed_sponge();
-    let k = kat_of(Vec::new(), &p, &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some((*sp.state(), sp.pos())));
-    dsig_binfield::pcs::verify(&p, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
+    let (p, claims, state) = prog.binpcs_opening_input(&e.statement, BinTarget::Classical128, &proof).unwrap();
+    let t = BinTranscript::from_aligned_state(state);
+    let k = kat_of(Vec::new(), &p, &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some((state, 0)));
+    let bound = dsig_binfield::pcs::BoundStatement::new(&p, &proof.opening.commitment);
+    dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
     (p, k, t)
 }
 
@@ -225,9 +226,9 @@ fn tree_opening_moved(depth: usize) -> Kat {
     prog.verify_transparent(&mut sv, &layout, &e.statement, &shape, &inner, &mut t).unwrap();
     t.absorb_header(b"moved", &[]);
     let claims = sv.opening_claims(&opening, &mut t).unwrap();
-    dsig_binfield::pcs::verify(sv.params(), &opening.commitment, &claims, &opening.pcs, &mut t.clone()).unwrap();
-    let s = t.framed_sponge();
-    kat_of(Vec::new(), sv.params(), &opening.commitment.root, &claims, &opening.pcs, Some((*s.state(), s.pos())))
+    let bound = dsig_binfield::pcs::BoundStatement::new(sv.params(), &opening.commitment);
+    dsig_binfield::pcs::verify_bound(&bound, &opening.commitment, &claims, &opening.pcs, &mut t.clone()).unwrap();
+    kat_of(Vec::new(), sv.params(), &opening.commitment.root, &claims, &opening.pcs, Some((*t.state(), 0)))
 }
 
 #[test]
@@ -253,22 +254,26 @@ fn ext_of(w: &[u64]) -> BinExt {
 /// The climb in the program's order, natively: one queue, a node per lane (the front item with its
 /// partner, or with the next sibling), until a node of index `1`. The queue, and whether every
 /// sibling was used.
-fn queue_climb(h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDigest]) -> (Vec<(u64, BinDigest)>, bool) {
+fn queue_climb(tree: u64, h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDigest]) -> (Vec<(u64, BinDigest)>, bool) {
     let mut q: Vec<(u64, BinDigest)> = leaves.iter().map(|&(i, d)| ((1u64 << h) + i, d)).collect();
     let (mut hp, mut sp) = (0, 0);
     while hp < q.len() {
         let (n, d) = q[hp];
+        let parent = n >> 1;
+        let depth_from_root = (63 - parent.leading_zeros()) as usize;
+        let level = (h - depth_from_root) as u32;
+        let index = parent - (1u64 << depth_from_root);
         let node = if hp + 1 < q.len() && q[hp + 1].0 == n ^ 1 {
             hp += 2;
-            bin_hash_node(&d, &q[hp - 1].1)
+            bin_hash_node(tree, level, index, &d, &q[hp - 1].1)
         } else {
             let Some(s) = sibs.get(sp) else { break };
             sp += 1;
             hp += 1;
-            if n % 2 == 0 { bin_hash_node(&d, s) } else { bin_hash_node(s, &d) }
+            if n % 2 == 0 { bin_hash_node(tree, level, index, &d, s) } else { bin_hash_node(tree, level, index, s, &d) }
         };
-        q.push((n >> 1, node));
-        if n >> 1 == 1 {
+        q.push((parent, node));
+        if parent == 1 {
             return (q, sp == sibs.len());
         }
     }
@@ -353,7 +358,7 @@ fn fold_challenges(native: &[Vec<u64>], p: &BinPcsParams) -> Vec<(BinExt, BinExt
 /// the next, the last stage's the last folds).
 fn stage_folds(p: &BinPcsParams, pf: &BinPcsProof, qs: &[u64], fc: &[(BinExt, BinExt)]) -> Option<Vec<Vec<BinExt>>> {
     let d0 = p.word_vars + p.log_inv_rate;
-    let subs = Subspaces::new(d0, p.word_vars + 1);
+    let subs = Subspaces::coset(d0, p.word_vars + 1);
     let of = OpenedFibers::rebuild(p, pf, qs.iter().map(|&q| q as usize).collect(), fc, &subs).ok()?;
     let mut out = Vec::new();
     for s in 0..of.stages.len() {
@@ -389,7 +394,7 @@ fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw:
             let base: Vec<u64> = op.base_fibers.iter().map(|x| x.0).collect();
             let leaves = qs.iter().enumerate().map(|(j, &q)| {
                 let f: Vec<GF2_64> = (0..w).map(|t| GF2_64(base.get(j * w + t).copied().unwrap_or(0))).collect();
-                (q, hash_leaf_gf64(&f))
+                (q, hash_leaf_gf64(0, q, &f))
             }).collect();
             (base, Vec::new(), leaves)
         } else {
@@ -406,11 +411,11 @@ fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw:
                         op.ext_fibers.get(ep - 1).copied().unwrap_or(BinExt::ZERO)
                     }
                 }).collect();
-                (q, hash_leaf_ext(&f))
+                (q, hash_leaf_ext(s as u64, q, &f))
             }).collect();
             (op.ext_fibers.iter().flat_map(|e| e.0.map(|x| x.0)).collect(), nq, leaves)
         };
-        let (queue, _) = queue_climb(h, &leaves, &op.siblings);
+        let (queue, _) = queue_climb(s as u64, h, &leaves, &op.siblings);
         if s > 0 {
             prev = list.clone();
         }
@@ -606,7 +611,7 @@ fn the_case(sh: &Shape, k: &Kat, honest_folds: Option<&[Vec<BinExt>]>) -> Option
     let qs = queries(&sampled(&native, &plan));
     let fc = fold_challenges(&native, &p);
     let folds = stage_folds(&p, &pf, &qs.s, &fc).or_else(|| honest_folds.map(<[_]>::to_vec)).expect("folds");
-    let subs = Subspaces::new(p.word_vars + p.log_inv_rate, p.word_vars + 1);
+    let subs = Subspaces::coset(p.word_vars + p.log_inv_rate, p.word_vars + 1);
     let fcw = if pf.final_coeffs.len() == (1 << p.final_vars) + 1 { final_codeword(&p, &pf.final_coeffs, &subs) } else { Vec::new() };
     let field = field_advice(&p, &pf, k, &native, &subs);
     let adv = advice(&qp, &pf, &qs.s, &folds, &fcw, field, stmt_digest(k), k.start.map(|(st, _)| st));
@@ -756,8 +761,8 @@ fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
     let mut forged = pf.clone();
     forged.openings[0].base_fibers[3 * k] ^= GF2_64(1);
     let leaves: Vec<(u64, BinDigest)> = qs.iter().enumerate()
-        .map(|(j, &q)| (q, hash_leaf_gf64(&forged.openings[0].base_fibers[j * k..(j + 1) * k]))).collect();
-    let (queue, used) = queue_climb(h, &leaves, &forged.openings[0].siblings);
+        .map(|(j, &q)| (q, hash_leaf_gf64(0, q, &forged.openings[0].base_fibers[j * k..(j + 1) * k]))).collect();
+    let (queue, used) = queue_climb(0, h, &leaves, &forged.openings[0].siblings);
     assert!(used);
     assert_ne!(queue.last().unwrap().1[..], kat("c13").root[..], "the forged opening misses the root");
     // A changed advice word after the run is refused by the arena link.

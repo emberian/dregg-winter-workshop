@@ -11,7 +11,7 @@ unique-decoding radius of their rate `2^-R` (`R = 3`). Their profiles (`BinZkPro
 
 * `everyday80`: `[CDHZ25]` QROM soundness of 80 bits at `t = 2^40` adversary queries, classical ROM
   soundness of 104 bits at `t = 2^64`, 256-bit Merkle digests, 20 grinding bits;
-* `standard128`: 128 bits QROM at `t = 2^64`, 200 bits classical ROM, 400-bit digests, 20 grinding
+* `standard128`: 128 bits QROM at `t = 2^64`, 200 bits classical ROM, 384-bit digests, 20 grinding
   bits.
 
 `Row.rbr` is the round-by-round error of `accounting::hiding_rbr`: `t` queries at the
@@ -21,7 +21,7 @@ Theorem 1.4 for the codeword length times the combination's degree). `Row.meets`
 `accounting::hiding_meets` with the transparent table's crediting rule (`BinPcsPlan.Row.credit`):
 the QROM envelope `qromEnvelopeAt` with `⌊powBits / 2⌋` grinding bits credited (Grover) at most
 `2^-qromBits`, and the classical envelope `classicalEnvelopeAt` with all `powBits` credited at most
-`2^-classicalBits`. At `t = 2^64` and 400-bit digests the two envelopes are the transparent
+`2^-classicalBits`. At `t = 2^64` and 384-bit digests the two envelopes are the transparent
 opening's (`qromEnvelopeAt_eq`, `classicalEnvelopeAt_eq`).
 
 What a row fixes and what this file computes from it:
@@ -65,7 +65,7 @@ structure Target where
 
 def Profile.target : Profile → Target
   | .everyday80 => ⟨80, 40, 104, 256, 20⟩
-  | .standard128 => ⟨128, 64, 200, 400, 20⟩
+  | .standard128 => ⟨128, 64, 200, 384, 20⟩
 
 /-- The rate exponent of both openings: `rho = 1/8`. -/
 def logInvRate : Nat := 3
@@ -88,10 +88,10 @@ def classicalEnvelopeAt (digest : Nat) (eps : Frac) : Frac :=
   ⟨2 ^ 64, 1, Nat.one_pos⟩ * eps + ⟨4 * (2 ^ 64) ^ 2, 2 ^ digest, Nat.pow_pos (by decide)⟩
 
 theorem qromEnvelopeAt_eq (k : Nat) (eps : Frac) :
-    qromEnvelopeAt 64 k 400 eps = Dsig.Spine.qromEnvelope k eps := rfl
+    qromEnvelopeAt 64 k 384 eps = Dsig.Spine.qromEnvelope k eps := rfl
 
 theorem classicalEnvelopeAt_eq (eps : Frac) :
-    classicalEnvelopeAt 400 eps = Dsig.Spine.classicalRomEnvelope eps := rfl
+    classicalEnvelopeAt 384 eps = Dsig.Spine.classicalRomEnvelope eps := rfl
 
 /-- `((2^R + 1)/2^(R+1))^t 2^-credit + 2^mcaLog / 2^320` (`accounting::hiding_rbr`). -/
 def hidingRbr (queries credit mcaLog : Nat) : Frac :=
@@ -204,7 +204,7 @@ theorem ligero_standard128_at_297_misses :
 /-- Crediting all 20 grinding bits against the quantum adversary, 297 queries would have passed
 the QROM envelope: the shipped count's error was the crediting, not the arithmetic. -/
 theorem ligero_standard128_297_full_credit :
-    qromEnvelopeAt 64 ligeroRounds 400 (hidingRbr 297 20 ligeroMcaLog) ≤ Frac.twoNeg 128 := by
+    qromEnvelopeAt 64 ligeroRounds 384 (hidingRbr 297 20 ligeroMcaLog) ≤ Frac.twoNeg 128 := by
   decide +kernel
 
 #assert_std_axioms Row.qromError_le_of_meets Row.classicalError_le_of_meets

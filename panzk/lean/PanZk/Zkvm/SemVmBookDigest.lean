@@ -4,7 +4,7 @@ import Dsig.Emit.TurboShake
 /-! # `PanZk.Zkvm.SemVmBookDigest` — the name a statement gives a program
 
 A `sem_vm` proof's transcript absorbs, as the program's part of its statement, `programBytes`: the
-50 bytes `bookDigest book` and the hash kind in force (Rust `SemVmProgram::statement_bytes`). It
+48 bytes `bookDigest book` and the hash kind in force (Rust `SemVmProgram::statement_bytes`). It
 used to absorb every region's circuit and field system, which a verifier hashed again for each
 proof, and each link a description of its ports; now the description is hashed once, when a book
 is loaded, a verifier holds the digest, and no coprocessor absorbs a description of its own.
@@ -34,9 +34,9 @@ set_option autoImplicit false
 /-- The TurboSHAKE domain byte of a book's digest (`dsig_field::keccak::DOMAIN_SEM_BOOK`). -/
 def bookDomain : UInt8 := 0x2F
 
-/-- The width of the commitment's digest (`dsig_field::keccak::DIGEST_BYTES`); the book's digest
-has it, so that both move together. -/
-def digestBytes : Nat := 50
+/-- The width of the binary system's commitment digest (`dsig_binfield::BIN_DIGEST_BYTES`); the
+book's digest has it, so that both move together. -/
+def digestBytes : Nat := 48
 
 /-- **The digest that names a book**: TurboSHAKE256 of its `SVB6` bytes, `digestBytes` bytes. -/
 def bookDigest (book : SemBook) : List UInt8 :=

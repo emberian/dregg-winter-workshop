@@ -87,7 +87,10 @@ use dsig_slab::zk::{
 };
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout};
 
-use dsig_slab::claim_batch::{ClaimBatchError, ClaimBatchProof, prove_claim_batch, verify_claim_batch};
+use dsig_slab::claim_batch::{
+    BoundClaims, ClaimBatchError, ClaimBatchProof, prove_claim_batch, prove_claim_batch_bound,
+    verify_claim_batch, verify_claim_batch_bound,
+};
 
 /// Canonical 4-byte wire magic prefix for [`SlabLaBinius71Proof::to_bytes`].
 pub const SLAB_LABINIUS71_MAGIC: [u8; 4] = *b"SLB1";
@@ -2369,6 +2372,7 @@ fn prove_core(
     use_raw_in_ring_switch: bool,
     commit: SlabLaBinius71CommitState,
     claims: &[Claim],
+    bound: Option<&BoundClaims>,
     t: &mut BinTranscript,
 ) -> Result<SlabLaBinius71Proof, LaBinius71Error> {
     params.check()?;
@@ -2385,7 +2389,10 @@ fn prove_core(
     t.absorb_header(LABEL_OPEN, &commit.root.to_wire_bytes());
 
     // 1. Batch all `GF(2^320)` coprocessor claims into one `(r, v)`.
-    let (batch, r_point) = prove_claim_batch(words, claims, t)?;
+    let (batch, r_point) = match bound {
+        Some(b) => prove_claim_batch_bound(b, words, claims, t)?,
+        None => prove_claim_batch(words, claims, t)?,
+    };
 
     // 2. Build packed `GF(2^162)` leaves (`W mod 2`) and run `[DP24]` ring-switching.
     let n_leaves = s.m_rows * s.n_col;
@@ -2696,7 +2703,7 @@ pub fn prove_slab_labinius71(
     if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
         return Err(LaBinius71Error::Shape);
     }
-    prove_core(params, table.words, None, false, commit, claims, t)
+    prove_core(params, table.words, None, false, commit, claims, None, t)
 }
 
 /// Adversarial test helper: run the prover with explicit raw `R_243` leaf polynomials (allowing
@@ -2712,7 +2719,7 @@ pub fn prove_slab_labinius71_raw_leaves(
     claims: &[Claim],
     t: &mut BinTranscript,
 ) -> Result<SlabLaBinius71Proof, LaBinius71Error> {
-    prove_core(params, words, Some(raw_leaves), use_raw_in_ring_switch, commit, claims, t)
+    prove_core(params, words, Some(raw_leaves), use_raw_in_ring_switch, commit, claims, None, t)
 }
 
 /// Verify a [`SlabLaBinius71Proof`] discharging `claims` against `expected_root` on the shared
@@ -2721,6 +2728,17 @@ pub fn verify_slab_labinius71(
     params: &SlabLaBinius71Params,
     expected_root: &AkitaCommitment,
     claims: &[Claim],
+    proof: &SlabLaBinius71Proof,
+    t: &mut BinTranscript,
+) -> Result<(), LaBinius71Error> {
+    verify_slab_labinius71_inner(params, expected_root, claims, None, proof, t)
+}
+
+fn verify_slab_labinius71_inner(
+    params: &SlabLaBinius71Params,
+    expected_root: &AkitaCommitment,
+    claims: &[Claim],
+    bound: Option<&BoundClaims>,
     proof: &SlabLaBinius71Proof,
     t: &mut BinTranscript,
 ) -> Result<(), LaBinius71Error> {
@@ -2745,7 +2763,10 @@ pub fn verify_slab_labinius71(
     t.absorb_header(LABEL_OPEN, &proof.root.to_wire_bytes());
 
     // 1. Verify claim batching sumcheck over `GF(2^320)`.
-    let (r_point, v_val) = verify_claim_batch(claims, &proof.batch, t)?;
+    let (r_point, v_val) = match bound {
+        Some(b) => verify_claim_batch_bound(b, claims, &proof.batch, t)?,
+        None => verify_claim_batch(claims, &proof.batch, t)?,
+    };
 
     // 2. Verify `[DP24]` ring-switching (`O(N)` tensor verifier).
     let (s_point, w_star) = verify_ring_switch(&r_point, v_val, &proof.ring_switch, t)?;
@@ -2815,6 +2836,7 @@ pub struct SlabLaBinius71Prover {
     words: Vec<u64>,
     commit: SlabLaBinius71CommitState,
     claims: Vec<Claim>,
+    bound_claims: BoundClaims,
     runs: usize,
 }
 
@@ -2834,7 +2856,7 @@ impl SlabLaBinius71Prover {
         t.absorb_header(LABEL_STATEMENT, statement);
         let bits = Bits { layout: &layout, words: &words };
         let commit = commit_slab_labinius71(&params, &bits, rng, t)?;
-        Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
+        Ok(Self { params, layout, words, commit, claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -2855,15 +2877,20 @@ impl SlabLaBinius71Prover {
         Ok(proof)
     }
 
-    /// Append additional externally produced claims (for example from a wiring check).
-    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
-        self.claims.extend(claims);
+    /// Append additional externally produced claims (for example from a wiring check), absorbing
+    /// their count, points and values into `t` before returning (`wire.md` §2.3, §9.5).
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>, t: &mut BinTranscript) {
+        let added: Vec<Claim> = claims.into_iter().collect();
+        self.bound_claims.bind_external(&added, t);
+        self.claims.extend(added);
     }
 
     /// Discharge all collected claims into one compressed [`SlabLaBinius71Proof`].
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabLaBinius71Proof, LaBinius71Error> {
-        let bits = Bits { layout: &self.layout, words: &self.words };
-        prove_slab_labinius71(&self.params, &bits, self.commit, &self.claims, t)
+        if self.layout.bit_vars() != self.params.bit_vars || self.words.len() != self.layout.words() {
+            return Err(LaBinius71Error::Shape);
+        }
+        prove_core(&self.params, &self.words, None, false, self.commit, &self.claims, Some(&self.bound_claims), t)
     }
 }
 
@@ -2873,6 +2900,7 @@ pub struct SlabLaBinius71Verifier {
     layout: Layout,
     root: AkitaCommitment,
     claims: Vec<Claim>,
+    bound_claims: BoundClaims,
     runs: usize,
 }
 
@@ -2890,7 +2918,7 @@ impl SlabLaBinius71Verifier {
         }
         t.absorb_header(LABEL_STATEMENT, statement);
         bind_slab_labinius71(&params, root, t)?;
-        Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
+        Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
     pub fn root(&self) -> &AkitaCommitment {
@@ -2906,9 +2934,12 @@ impl SlabLaBinius71Verifier {
         Ok(())
     }
 
-    /// Append additional externally verified claims.
-    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
-        self.claims.extend(claims);
+    /// Append additional externally verified claims, absorbing their count, points and values into
+    /// `t` before returning (`wire.md` §2.3, §9.5).
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>, t: &mut BinTranscript) {
+        let added: Vec<Claim> = claims.into_iter().collect();
+        self.bound_claims.bind_external(&added, t);
+        self.claims.extend(added);
     }
 
     /// Verify `opening` against the bound root and every recorded claim.
@@ -2916,7 +2947,7 @@ impl SlabLaBinius71Verifier {
         if opening.root != self.root {
             return Err(LaBinius71Error::RootMismatch);
         }
-        verify_slab_labinius71(&self.params, &self.root, &self.claims, opening, t)
+        verify_slab_labinius71_inner(&self.params, &self.root, &self.claims, Some(&self.bound_claims), opening, t)
     }
 }
 
@@ -5861,8 +5892,10 @@ impl SlabLaBinius71ZkProver {
         Ok(proof)
     }
 
-    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
-        self.claims.extend(claims);
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>, t: &mut BinTranscript) {
+        let added: Vec<Claim> = claims.into_iter().collect();
+        BoundClaims::empty().bind_external(&added, t);
+        self.claims.extend(added);
     }
 
     pub fn open(self, rng: &mut XofRng, t: &mut BinTranscript) -> Result<SlabLaBinius71ZkProof, LaBinius71Error> {
@@ -5926,8 +5959,10 @@ impl SlabLaBinius71ZkVerifier {
         Ok(())
     }
 
-    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
-        self.claims.extend(claims);
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>, t: &mut BinTranscript) {
+        let added: Vec<Claim> = claims.into_iter().collect();
+        BoundClaims::empty().bind_external(&added, t);
+        self.claims.extend(added);
     }
 
     pub fn finish(self, opening: &SlabLaBinius71ZkProof, t: &mut BinTranscript) -> Result<(), LaBinius71Error> {

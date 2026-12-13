@@ -1924,19 +1924,19 @@ section Envelopes
 
 open Dsig.ConcreteSecurity
 
-/-- Classical ROM soundness envelope at `t = 2^64` queries and 400-bit `TurboSHAKE256` Merkle
-digests (`t · ε_RBR + 4 t^2 / 2^400`, `accounting::classical_envelope`). -/
+/-- Classical ROM soundness envelope at `t = 2^64` queries and 384-bit `TurboSHAKE256` Merkle
+digests (`t · ε_RBR + 4 t^2 / 2^384`, `accounting::classical_envelope`). -/
 def classicalRomEnvelope (epsRbr : Frac) : Frac :=
-  ⟨2 ^ 64, 1, Nat.one_pos⟩ * epsRbr + ⟨4 * (2 ^ 64) ^ 2, 2 ^ 400, two_pow_pos 400⟩
+  ⟨2 ^ 64, 1, Nat.one_pos⟩ * epsRbr + ⟨4 * (2 ^ 64) ^ 2, 2 ^ 384, two_pow_pos 384⟩
 
 /-- Multi-round `[CDHZ25]` QROM soundness envelope at `t = 2^64` queries, `k` challenge rounds,
-and 400-bit `TurboSHAKE256` Merkle digests (`slack · (320 (t + k + 1)(t + k) ε_RBR + 6380 t^3 / 2^400)`,
+and 384-bit `TurboSHAKE256` Merkle digests (`slack · (320 (t + k + 1)(t + k) ε_RBR + 6380 t^3 / 2^384)`,
 `slack = 1016071 / 10^6 ≥ 2^0.023`, `accounting::qrom_envelope`). -/
 def qromEnvelope (k : Nat) (epsRbr : Frac) : Frac :=
   let slack : Frac := ⟨1016071, 10 ^ 6, by decide⟩
   let t := 2 ^ 64
   slack * (⟨320 * ((t + k + 1) * (t + k)), 1, Nat.one_pos⟩ * epsRbr +
-    ⟨6380 * t ^ 3, 2 ^ 400, two_pow_pos 400⟩)
+    ⟨6380 * t ^ 3, 2 ^ 384, two_pow_pos 384⟩)
 
 theorem frac_mul_le_mul {a b c d : Frac} (hab : a ≤ b) (hcd : c ≤ d) : a * c ≤ b * d :=
   Dsig.Tactics.SoundnessBound.Frac.mul_le_mul hab hcd

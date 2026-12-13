@@ -220,21 +220,21 @@ def shippedRows : List Row :=
    ⟨.standard128, .basefold 1 28 [1, 3, 3, 3, 3, 3, 2] 10 10, 307⟩,
    ⟨.standard128, .basefold 2 28 [2, 3, 3, 3, 3, 3, 2] 9 11, 307⟩,
    ⟨.standard128, .basefold 3 28 [3, 3, 3, 3, 3, 3] 10 12, 307⟩,
-   ⟨.standard128, .basefold 1 29 [1, 4, 4, 4, 4, 2] 10 10, 307⟩,
+   ⟨.standard128, .basefold 1 29 [1, 3, 3, 3, 3, 3, 3] 10 10, 307⟩,
    ⟨.standard128, .basefold 2 29 [2, 3, 3, 3, 3, 3, 2] 10 11, 307⟩,
    ⟨.standard128, .basefold 3 29 [3, 3, 3, 3, 3, 3, 2] 9 12, 307⟩,
    ⟨.standard128, .basefold 1 30 [1, 4, 4, 4, 4, 3] 10 10, 307⟩,
-   ⟨.standard128, .basefold 2 30 [2, 4, 4, 4, 4, 2] 10 11, 307⟩,
+   ⟨.standard128, .basefold 2 30 [2, 3, 3, 3, 3, 3, 3] 10 11, 307⟩,
    ⟨.standard128, .basefold 3 30 [3, 3, 3, 3, 3, 3, 2] 10 12, 307⟩,
-   ⟨.standard128, .basefold 1 31 [1, 4, 4, 4, 4, 4] 10 10, 307⟩,
+   ⟨.standard128, .basefold 1 31 [1, 3, 3, 3, 3, 3, 3, 2] 10 10, 307⟩,
    ⟨.standard128, .basefold 2 31 [2, 4, 4, 4, 4, 3] 10 11, 307⟩,
-   ⟨.standard128, .basefold 3 31 [3, 4, 4, 4, 4, 2] 10 12, 307⟩,
+   ⟨.standard128, .basefold 3 31 [3, 3, 3, 3, 3, 3, 3] 10 12, 307⟩,
    ⟨.standard128, .basefold 1 32 [1, 4, 4, 4, 4, 4, 2] 9 10, 307⟩,
-   ⟨.standard128, .basefold 2 32 [2, 4, 4, 4, 4, 4] 10 11, 307⟩,
+   ⟨.standard128, .basefold 2 32 [2, 3, 3, 3, 3, 3, 3, 2] 10 11, 307⟩,
    ⟨.standard128, .basefold 3 32 [3, 4, 4, 4, 4, 3] 10 12, 307⟩,
    ⟨.standard128, .basefold 1 33 [1, 4, 4, 4, 4, 4, 2] 10 10, 307⟩,
    ⟨.standard128, .basefold 2 33 [2, 4, 4, 4, 4, 4, 2] 9 11, 307⟩,
-   ⟨.standard128, .basefold 3 33 [3, 4, 4, 4, 4, 4] 10 12, 307⟩,
+   ⟨.standard128, .basefold 3 33 [3, 3, 3, 3, 3, 3, 3, 2] 10 12, 307⟩,
    ⟨.standard128, .basefold 1 34 [1, 4, 4, 4, 4, 4, 3] 10 10, 307⟩,
    ⟨.standard128, .basefold 2 34 [2, 4, 4, 4, 4, 4, 2] 10 11, 307⟩,
    ⟨.standard128, .basefold 3 34 [3, 4, 4, 4, 4, 4, 2] 9 12, 307⟩,
@@ -505,21 +505,21 @@ binzk basefold p=s128 f0=3 m=27 folds=3,4,4,3,3 final=10 pad=12 q=307 mca=30 k=3
 binzk basefold p=s128 f0=1 m=28 folds=1,3,3,3,3,3,2 final=10 pad=10 q=307 mca=31 k=42
 binzk basefold p=s128 f0=2 m=28 folds=2,3,3,3,3,3,2 final=9 pad=11 q=307 mca=31 k=42
 binzk basefold p=s128 f0=3 m=28 folds=3,3,3,3,3,3 final=10 pad=12 q=307 mca=31 k=41
-binzk basefold p=s128 f0=1 m=29 folds=1,4,4,4,4,2 final=10 pad=10 q=307 mca=32 k=42
+binzk basefold p=s128 f0=1 m=29 folds=1,3,3,3,3,3,3 final=10 pad=10 q=307 mca=32 k=43
 binzk basefold p=s128 f0=2 m=29 folds=2,3,3,3,3,3,2 final=10 pad=11 q=307 mca=32 k=43
 binzk basefold p=s128 f0=3 m=29 folds=3,3,3,3,3,3,2 final=9 pad=12 q=307 mca=32 k=43
 binzk basefold p=s128 f0=1 m=30 folds=1,4,4,4,4,3 final=10 pad=10 q=307 mca=33 k=43
-binzk basefold p=s128 f0=2 m=30 folds=2,4,4,4,4,2 final=10 pad=11 q=307 mca=33 k=43
+binzk basefold p=s128 f0=2 m=30 folds=2,3,3,3,3,3,3 final=10 pad=11 q=307 mca=33 k=44
 binzk basefold p=s128 f0=3 m=30 folds=3,3,3,3,3,3,2 final=10 pad=12 q=307 mca=33 k=44
-binzk basefold p=s128 f0=1 m=31 folds=1,4,4,4,4,4 final=10 pad=10 q=307 mca=34 k=44
+binzk basefold p=s128 f0=1 m=31 folds=1,3,3,3,3,3,3,2 final=10 pad=10 q=307 mca=34 k=46
 binzk basefold p=s128 f0=2 m=31 folds=2,4,4,4,4,3 final=10 pad=11 q=307 mca=34 k=44
-binzk basefold p=s128 f0=3 m=31 folds=3,4,4,4,4,2 final=10 pad=12 q=307 mca=34 k=44
+binzk basefold p=s128 f0=3 m=31 folds=3,3,3,3,3,3,3 final=10 pad=12 q=307 mca=34 k=45
 binzk basefold p=s128 f0=1 m=32 folds=1,4,4,4,4,4,2 final=9 pad=10 q=307 mca=35 k=46
-binzk basefold p=s128 f0=2 m=32 folds=2,4,4,4,4,4 final=10 pad=11 q=307 mca=35 k=45
+binzk basefold p=s128 f0=2 m=32 folds=2,3,3,3,3,3,3,2 final=10 pad=11 q=307 mca=35 k=47
 binzk basefold p=s128 f0=3 m=32 folds=3,4,4,4,4,3 final=10 pad=12 q=307 mca=35 k=45
 binzk basefold p=s128 f0=1 m=33 folds=1,4,4,4,4,4,2 final=10 pad=10 q=307 mca=36 k=47
 binzk basefold p=s128 f0=2 m=33 folds=2,4,4,4,4,4,2 final=9 pad=11 q=307 mca=36 k=47
-binzk basefold p=s128 f0=3 m=33 folds=3,4,4,4,4,4 final=10 pad=12 q=307 mca=36 k=46
+binzk basefold p=s128 f0=3 m=33 folds=3,3,3,3,3,3,3,2 final=10 pad=12 q=307 mca=36 k=48
 binzk basefold p=s128 f0=1 m=34 folds=1,4,4,4,4,4,3 final=10 pad=10 q=307 mca=37 k=48
 binzk basefold p=s128 f0=2 m=34 folds=2,4,4,4,4,4,2 final=10 pad=11 q=307 mca=37 k=48
 binzk basefold p=s128 f0=3 m=34 folds=3,4,4,4,4,4,2 final=9 pad=12 q=307 mca=37 k=48

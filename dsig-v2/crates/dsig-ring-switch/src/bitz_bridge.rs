@@ -365,7 +365,9 @@ impl BitzParams {
         for x in [self.log_n, self.l1_vars, self.kb, self.ke, MASK_SLACK_BITS] {
             out.extend_from_slice(&(x as u64).to_le_bytes());
         }
-        out.extend_from_slice(&self.mask_pcs.descriptor());
+        for w in self.mask_pcs.descriptor_words() {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
         out
     }
 }

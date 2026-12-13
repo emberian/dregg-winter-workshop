@@ -29,7 +29,7 @@ def shippedRows : List Row :=
    ⟨23, .classical128, 2, [5, 3], 9, 20, 538113, 283, 3911, 179⟩,
    ⟨24, .classical128, 3, [6, 3], 9, 18, 381697, 876, 19458, 120⟩,
    ⟨25, .classical128, 4, [6, 3], 10, 18, 268033, 2172, 101919, 89⟩,
-   ⟨26, .classical128, 4, [6, 3, 2], 9, 20, 270465, 3440, 116081, 88⟩,
+   ⟨26, .classical128, 4, [5, 3, 3], 9, 20, 270465, 3440, 116081, 88⟩,
    ⟨27, .classical128, 3, [6, 3, 3], 9, 22, 381697, 876, 19458, 117⟩,
    ⟨28, .classical128, 3, [6, 3, 3], 10, 22, 378369, 315402, 9771902, 116⟩,
    ⟨29, .classical128, 3, [6, 3, 3, 2], 9, 22, 381697, 876, 19458, 117⟩,
@@ -47,10 +47,10 @@ def shippedRows : List Row :=
    ⟨41, .classical128, 3, [6, 4, 4, 3, 3, 3, 3], 9, 24, 381697, 876, 19458, 116⟩,
    ⟨42, .classical128, 3, [6, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨43, .classical128, 3, [6, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
-   ⟨44, .classical128, 3, [7, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
+   ⟨44, .classical128, 3, [6, 4, 4, 4, 4, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨45, .classical128, 3, [7, 4, 4, 4, 4, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨46, .classical128, 3, [6, 4, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
-   ⟨47, .classical128, 3, [7, 4, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
+   ⟨47, .classical128, 3, [6, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨48, .classical128, 3, [7, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨49, .classical128, 3, [7, 4, 4, 4, 4, 4, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨50, .classical128, 3, [7, 4, 4, 4, 4, 3, 3, 3, 2], 10, 24, 378369, 315402, 9771902, 115⟩,
@@ -61,7 +61,7 @@ def shippedRows : List Row :=
    ⟨55, .classical128, 3, [7, 4, 4, 4, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨56, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨57, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 4, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
-   ⟨58, .classical128, 3, [7, 5, 4, 4, 4, 4, 4, 4, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
+   ⟨58, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3, 3, 2], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨59, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨60, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
    ⟨61, .classical128, 3, [7, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 115⟩,
@@ -71,18 +71,18 @@ def shippedRows : List Row :=
    ⟨13, .qrom128, 1, [1], 6, 0, 786433, 18, 53, 637⟩,
    ⟨14, .qrom128, 1, [2], 6, 0, 790529, 18, 53, 649⟩,
    ⟨15, .qrom128, 1, [3], 6, 0, 790529, 18, 53, 649⟩,
-   ⟨16, .qrom128, 1, [4], 6, 0, 790529, 18, 53, 649⟩,
+   ⟨16, .qrom128, 1, [4], 6, 8, 790529, 18, 53, 639⟩,
    ⟨17, .qrom128, 1, [4, 1], 6, 8, 790529, 18, 53, 639⟩,
    ⟨18, .qrom128, 3, [4], 8, 0, 386561, 265, 4250, 184⟩,
    ⟨19, .qrom128, 3, [4], 9, 8, 381697, 876, 19458, 179⟩,
    ⟨20, .qrom128, 3, [5], 9, 16, 381697, 876, 19458, 176⟩,
    ⟨21, .qrom128, 3, [5], 10, 18, 378369, 315402, 9771902, 174⟩,
    ⟨22, .qrom128, 3, [5, 2], 9, 16, 381697, 876, 19458, 176⟩,
-   ⟨23, .qrom128, 3, [5, 3], 9, 16, 381697, 876, 19458, 176⟩,
+   ⟨23, .qrom128, 3, [5, 2], 10, 18, 378369, 315402, 9771902, 174⟩,
    ⟨24, .qrom128, 3, [5, 3], 10, 18, 378369, 315402, 9771902, 174⟩,
    ⟨25, .qrom128, 3, [6, 3], 10, 20, 378369, 315402, 9771902, 173⟩,
-   ⟨26, .qrom128, 3, [6, 3, 2], 9, 22, 381697, 876, 19458, 174⟩,
-   ⟨27, .qrom128, 3, [6, 3, 3], 9, 22, 381697, 876, 19458, 174⟩,
+   ⟨26, .qrom128, 3, [5, 3, 3], 9, 22, 381697, 876, 19458, 174⟩,
+   ⟨27, .qrom128, 3, [5, 3, 3], 10, 20, 378369, 315402, 9771902, 173⟩,
    ⟨28, .qrom128, 3, [6, 3, 3], 10, 20, 378369, 315402, 9771902, 173⟩,
    ⟨29, .qrom128, 3, [6, 3, 3, 2], 9, 22, 381697, 876, 19458, 174⟩,
    ⟨30, .qrom128, 3, [6, 3, 3, 2], 10, 24, 378369, 315402, 9771902, 172⟩,
@@ -99,13 +99,13 @@ def shippedRows : List Row :=
    ⟨41, .qrom128, 3, [6, 4, 4, 3, 3, 3, 2], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨42, .qrom128, 3, [6, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨43, .qrom128, 3, [6, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
-   ⟨44, .qrom128, 3, [7, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
-   ⟨45, .qrom128, 3, [7, 4, 4, 4, 4, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
+   ⟨44, .qrom128, 3, [6, 4, 4, 4, 4, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
+   ⟨45, .qrom128, 3, [6, 4, 4, 4, 3, 3, 3, 2], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨46, .qrom128, 3, [6, 4, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
-   ⟨47, .qrom128, 3, [7, 4, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
+   ⟨47, .qrom128, 3, [6, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨48, .qrom128, 3, [7, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨49, .qrom128, 3, [7, 4, 4, 4, 4, 4, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
-   ⟨50, .qrom128, 3, [7, 4, 4, 4, 4, 4, 3, 3], 11, 24, 376129, 22663, 980713, 171⟩,
+   ⟨50, .qrom128, 3, [7, 4, 4, 4, 4, 3, 3, 3, 2], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨51, .qrom128, 3, [7, 4, 4, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨52, .qrom128, 3, [7, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨53, .qrom128, 3, [7, 4, 4, 4, 4, 4, 3, 3, 3], 11, 24, 376129, 22663, 980713, 171⟩,
@@ -114,11 +114,11 @@ def shippedRows : List Row :=
    ⟨56, .qrom128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨57, .qrom128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3, 3], 11, 24, 376129, 22663, 980713, 171⟩,
    ⟨58, .qrom128, 3, [7, 4, 4, 4, 4, 4, 4, 4, 3, 3], 11, 24, 376129, 22663, 980713, 171⟩,
-   ⟨59, .qrom128, 3, [7, 5, 4, 4, 4, 4, 4, 4, 3, 3], 11, 24, 376129, 22663, 980713, 171⟩,
+   ⟨59, .qrom128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨60, .qrom128, 3, [7, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨61, .qrom128, 3, [7, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], 11, 24, 376129, 22663, 980713, 171⟩,
    ⟨62, .qrom128, 3, [7, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3], 11, 24, 376129, 22663, 980713, 171⟩,
-   ⟨63, .qrom128, 3, [6, 5, 5, 4, 4, 4, 4, 4, 4, 3, 3], 11, 24, 376129, 22663, 980713, 171⟩,
+   ⟨63, .qrom128, 3, [6, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], 10, 24, 378369, 315402, 9771902, 172⟩,
    ⟨64, .qrom128, 2, [6, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], 11, 24, 531073, 1273, 34338, 258⟩]
 
 /-- Every row of the plan table is a valid shape that meets its target. -/
@@ -149,7 +149,7 @@ binpcs n=22 target=c rate=2 folds=5,2 final=9 pow=18 theta=538113 m=283 D=3911 q
 binpcs n=23 target=c rate=2 folds=5,3 final=9 pow=20 theta=538113 m=283 D=3911 q=179 k=24
 binpcs n=24 target=c rate=3 folds=6,3 final=9 pow=18 theta=381697 m=876 D=19458 q=120 k=25
 binpcs n=25 target=c rate=4 folds=6,3 final=10 pow=18 theta=268033 m=2172 D=101919 q=89 k=26
-binpcs n=26 target=c rate=4 folds=6,3,2 final=9 pow=20 theta=270465 m=3440 D=116081 q=88 k=28
+binpcs n=26 target=c rate=4 folds=5,3,3 final=9 pow=20 theta=270465 m=3440 D=116081 q=88 k=28
 binpcs n=27 target=c rate=3 folds=6,3,3 final=9 pow=22 theta=381697 m=876 D=19458 q=117 k=29
 binpcs n=28 target=c rate=3 folds=6,3,3 final=10 pow=22 theta=378369 m=315402 D=9771902 q=116 k=30
 binpcs n=29 target=c rate=3 folds=6,3,3,2 final=9 pow=22 theta=381697 m=876 D=19458 q=117 k=32
@@ -167,10 +167,10 @@ binpcs n=40 target=c rate=3 folds=6,4,4,4,3,3 final=10 pow=24 theta=378369 m=315
 binpcs n=41 target=c rate=3 folds=6,4,4,3,3,3,3 final=9 pow=24 theta=381697 m=876 D=19458 q=116 k=47
 binpcs n=42 target=c rate=3 folds=6,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=48
 binpcs n=43 target=c rate=3 folds=6,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=49
-binpcs n=44 target=c rate=3 folds=7,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=50
+binpcs n=44 target=c rate=3 folds=6,4,4,4,4,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=50
 binpcs n=45 target=c rate=3 folds=7,4,4,4,4,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=51
 binpcs n=46 target=c rate=3 folds=6,4,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=53
-binpcs n=47 target=c rate=3 folds=7,4,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=54
+binpcs n=47 target=c rate=3 folds=6,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=54
 binpcs n=48 target=c rate=3 folds=7,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=55
 binpcs n=49 target=c rate=3 folds=7,4,4,4,4,4,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=56
 binpcs n=50 target=c rate=3 folds=7,4,4,4,4,3,3,3,2 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=58
@@ -181,7 +181,7 @@ binpcs n=54 target=c rate=3 folds=7,4,4,4,4,4,3,3,3,2 final=10 pow=24 theta=3783
 binpcs n=55 target=c rate=3 folds=7,4,4,4,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=64
 binpcs n=56 target=c rate=3 folds=7,4,4,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=65
 binpcs n=57 target=c rate=3 folds=7,4,4,4,4,4,4,4,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=66
-binpcs n=58 target=c rate=3 folds=7,5,4,4,4,4,4,4,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=67
+binpcs n=58 target=c rate=3 folds=7,4,4,4,4,4,4,3,3,3,2 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=68
 binpcs n=59 target=c rate=3 folds=7,4,4,4,4,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=69
 binpcs n=60 target=c rate=3 folds=7,4,4,4,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=70
 binpcs n=61 target=c rate=3 folds=7,5,4,4,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=115 k=71
@@ -191,18 +191,18 @@ binpcs n=64 target=c rate=2 folds=6,5,4,4,4,4,4,4,4,3,3,3 final=10 pow=24 theta=
 binpcs n=13 target=q rate=1 folds=1 final=6 pow=0 theta=786433 m=18 D=53 q=637 k=12
 binpcs n=14 target=q rate=1 folds=2 final=6 pow=0 theta=790529 m=18 D=53 q=649 k=13
 binpcs n=15 target=q rate=1 folds=3 final=6 pow=0 theta=790529 m=18 D=53 q=649 k=14
-binpcs n=16 target=q rate=1 folds=4 final=6 pow=0 theta=790529 m=18 D=53 q=649 k=15
+binpcs n=16 target=q rate=1 folds=4 final=6 pow=8 theta=790529 m=18 D=53 q=639 k=16
 binpcs n=17 target=q rate=1 folds=4,1 final=6 pow=8 theta=790529 m=18 D=53 q=639 k=18
 binpcs n=18 target=q rate=3 folds=4 final=8 pow=0 theta=386561 m=265 D=4250 q=184 k=17
 binpcs n=19 target=q rate=3 folds=4 final=9 pow=8 theta=381697 m=876 D=19458 q=179 k=19
 binpcs n=20 target=q rate=3 folds=5 final=9 pow=16 theta=381697 m=876 D=19458 q=176 k=20
 binpcs n=21 target=q rate=3 folds=5 final=10 pow=18 theta=378369 m=315402 D=9771902 q=174 k=21
 binpcs n=22 target=q rate=3 folds=5,2 final=9 pow=16 theta=381697 m=876 D=19458 q=176 k=23
-binpcs n=23 target=q rate=3 folds=5,3 final=9 pow=16 theta=381697 m=876 D=19458 q=176 k=24
+binpcs n=23 target=q rate=3 folds=5,2 final=10 pow=18 theta=378369 m=315402 D=9771902 q=174 k=24
 binpcs n=24 target=q rate=3 folds=5,3 final=10 pow=18 theta=378369 m=315402 D=9771902 q=174 k=25
 binpcs n=25 target=q rate=3 folds=6,3 final=10 pow=20 theta=378369 m=315402 D=9771902 q=173 k=26
-binpcs n=26 target=q rate=3 folds=6,3,2 final=9 pow=22 theta=381697 m=876 D=19458 q=174 k=28
-binpcs n=27 target=q rate=3 folds=6,3,3 final=9 pow=22 theta=381697 m=876 D=19458 q=174 k=29
+binpcs n=26 target=q rate=3 folds=5,3,3 final=9 pow=22 theta=381697 m=876 D=19458 q=174 k=28
+binpcs n=27 target=q rate=3 folds=5,3,3 final=10 pow=20 theta=378369 m=315402 D=9771902 q=173 k=29
 binpcs n=28 target=q rate=3 folds=6,3,3 final=10 pow=20 theta=378369 m=315402 D=9771902 q=173 k=30
 binpcs n=29 target=q rate=3 folds=6,3,3,2 final=9 pow=22 theta=381697 m=876 D=19458 q=174 k=32
 binpcs n=30 target=q rate=3 folds=6,3,3,2 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=33
@@ -219,13 +219,13 @@ binpcs n=40 target=q rate=3 folds=6,4,4,4,3,3 final=10 pow=24 theta=378369 m=315
 binpcs n=41 target=q rate=3 folds=6,4,4,3,3,3,2 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=47
 binpcs n=42 target=q rate=3 folds=6,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=48
 binpcs n=43 target=q rate=3 folds=6,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=49
-binpcs n=44 target=q rate=3 folds=7,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=50
-binpcs n=45 target=q rate=3 folds=7,4,4,4,4,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=51
+binpcs n=44 target=q rate=3 folds=6,4,4,4,4,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=50
+binpcs n=45 target=q rate=3 folds=6,4,4,4,3,3,3,2 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=52
 binpcs n=46 target=q rate=3 folds=6,4,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=53
-binpcs n=47 target=q rate=3 folds=7,4,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=54
+binpcs n=47 target=q rate=3 folds=6,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=54
 binpcs n=48 target=q rate=3 folds=7,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=55
 binpcs n=49 target=q rate=3 folds=7,4,4,4,4,4,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=56
-binpcs n=50 target=q rate=3 folds=7,4,4,4,4,4,3,3 final=11 pow=24 theta=376129 m=22663 D=980713 q=171 k=57
+binpcs n=50 target=q rate=3 folds=7,4,4,4,4,3,3,3,2 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=58
 binpcs n=51 target=q rate=3 folds=7,4,4,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=59
 binpcs n=52 target=q rate=3 folds=7,4,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=60
 binpcs n=53 target=q rate=3 folds=7,4,4,4,4,4,3,3,3 final=11 pow=24 theta=376129 m=22663 D=980713 q=171 k=61
@@ -234,11 +234,11 @@ binpcs n=55 target=q rate=3 folds=7,4,4,4,4,4,3,3,3,3 final=10 pow=24 theta=3783
 binpcs n=56 target=q rate=3 folds=7,4,4,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=65
 binpcs n=57 target=q rate=3 folds=7,4,4,4,4,4,4,3,3,3 final=11 pow=24 theta=376129 m=22663 D=980713 q=171 k=66
 binpcs n=58 target=q rate=3 folds=7,4,4,4,4,4,4,4,3,3 final=11 pow=24 theta=376129 m=22663 D=980713 q=171 k=67
-binpcs n=59 target=q rate=3 folds=7,5,4,4,4,4,4,4,3,3 final=11 pow=24 theta=376129 m=22663 D=980713 q=171 k=68
+binpcs n=59 target=q rate=3 folds=7,4,4,4,4,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=69
 binpcs n=60 target=q rate=3 folds=7,4,4,4,4,4,4,4,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=70
 binpcs n=61 target=q rate=3 folds=7,4,4,4,4,4,4,4,3,3,3 final=11 pow=24 theta=376129 m=22663 D=980713 q=171 k=71
 binpcs n=62 target=q rate=3 folds=7,5,4,4,4,4,4,4,3,3,3 final=11 pow=24 theta=376129 m=22663 D=980713 q=171 k=72
-binpcs n=63 target=q rate=3 folds=6,5,5,4,4,4,4,4,4,3,3 final=11 pow=24 theta=376129 m=22663 D=980713 q=171 k=73
+binpcs n=63 target=q rate=3 folds=6,5,4,4,4,4,4,4,3,3,3,3 final=10 pow=24 theta=378369 m=315402 D=9771902 q=172 k=74
 binpcs n=64 target=q rate=2 folds=6,5,4,4,4,4,4,4,3,3,3,3 final=11 pow=24 theta=531073 m=1273 D=34338 q=258 k=75
 -/
 #guard_msgs in

@@ -11,7 +11,7 @@ use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 
-use crate::claim_batch::{ClaimBatchError, ClaimBatchProof, prove_claim_batch_in, verify_claim_batch_in};
+use crate::claim_batch::{BoundClaims, ClaimBatchError, ClaimBatchProof, prove_claim_batch_bound_in, verify_claim_batch_bound_in};
 use crate::layout::{Layout, PaddingError, SegId};
 
 /// `P~(z) = v` on the whole logical table (`z.len() == layout.bit_vars()`).
@@ -135,7 +135,7 @@ impl SlabOpening {
     const WIRE_TAG: &'static [u8; 4] = b"SPO2";
 
     pub fn byte_len(&self) -> usize {
-        Self::WIRE_TAG.len()
+        COUNT_BYTES
             + dsig_binfield::BIN_DIGEST_BYTES
             + COUNT_BYTES
             + self.batch.as_ref().map_or(0, ClaimBatchProof::byte_len)
@@ -177,13 +177,19 @@ fn batched(layout: &Layout, claims: &[Claim]) -> bool {
 }
 
 /// Batch the claims into one when [`batched`]; the claims the `BinPcs` opening proves.
-fn consolidate(layout: &Layout, committed: &[u64], claims: &[Claim], t: &mut BinTranscript) -> Result<(Option<ClaimBatchProof>, Vec<Claim>), BinPcsError> {
+fn consolidate(
+    layout: &Layout,
+    committed: &[u64],
+    claims: &[Claim],
+    bound_claims: &BoundClaims,
+    t: &mut BinTranscript,
+) -> Result<(Option<ClaimBatchProof>, Vec<Claim>), BinPcsError> {
     if !batched(layout, claims) {
         return Ok((None, claims.to_vec()));
     }
     let start = Span::now();
     // The claims' shapes were checked as they were collected; a batch can only refuse a shape.
-    let (batch, point) = prove_claim_batch_in(layout, committed, claims, t).map_err(|_| BinPcsError::Claims)?;
+    let (batch, point) = prove_claim_batch_bound_in(bound_claims, layout, committed, claims, t).map_err(|_| BinPcsError::Claims)?;
     if trace_enabled() {
         trace("claim batch", start, format_args!("{} claims -> 1", claims.len()));
     }
@@ -191,19 +197,25 @@ fn consolidate(layout: &Layout, committed: &[u64], claims: &[Claim], t: &mut Bin
     Ok((Some(batch), vec![(point, value)]))
 }
 
-fn consolidated(layout: &Layout, claims: &[Claim], batch: Option<&ClaimBatchProof>, t: &mut BinTranscript) -> Result<Vec<Claim>, OpeningError> {
+fn consolidated(
+    layout: &Layout,
+    claims: &[Claim],
+    bound_claims: &BoundClaims,
+    batch: Option<&ClaimBatchProof>,
+    t: &mut BinTranscript,
+) -> Result<Vec<Claim>, OpeningError> {
     match (batched(layout, claims), batch) {
         (false, None) => Ok(claims.to_vec()),
-        (true, Some(b)) => Ok(vec![verify_claim_batch_in(layout, claims, b, t).map_err(OpeningError::Batch)?]),
+        (true, Some(b)) => Ok(vec![verify_claim_batch_bound_in(bound_claims, layout, claims, b, t).map_err(OpeningError::Batch)?]),
         _ => Err(OpeningError::Batch(ClaimBatchError::Shape)),
     }
 }
 
-/// Bind the proof's header; the opening inside it continues from what this returns.
+/// Bind the proof's header (`wire.md` §2.3: opening descriptor words, layout words, statement byte
+/// string, commitment root); the opening inside it continues from what this returns.
 fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment: &BinCommitment, t: &mut BinTranscript) -> BoundStatement {
-    t.absorb_header(LABEL_LAYOUT, &layout.descriptor());
-    t.absorb_small(LABEL_LAYOUT, &[pcs_params.target.transcript_tag()]);
-    t.absorb_header(b"dsig-spine/pcs-params", &pcs_params.descriptor());
+    t.absorb_words(b"dsig-spine/pcs-params", &pcs_params.descriptor_words());
+    t.absorb_words(LABEL_LAYOUT, &layout.descriptor_words());
     t.absorb_header(LABEL_STATEMENT, statement);
     t.absorb_digest(LABEL_ROOT, &commitment.root);
     BoundStatement::new(pcs_params, commitment)
@@ -227,6 +239,7 @@ pub struct SlabProver {
     dense: Option<Vec<u64>>,
     state: BinProverState,
     claims: Vec<Claim>,
+    bound_claims: BoundClaims,
     runs: u64,
 }
 
@@ -274,7 +287,7 @@ impl SlabProver {
             trace("commit", start, format_args!("2^{} bits", layout.committed_vars()));
         }
         let bound = bind(&layout, &pcs_params, statement, &commitment, t);
-        Ok(Self { layout, params: pcs_params, bound, words, dense, state, claims: Vec::new(), runs: 0 })
+        Ok(Self { layout, params: pcs_params, bound, words, dense, state, claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -317,7 +330,7 @@ impl SlabProver {
 
     /// Open every collected claim together.
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
         let start = Span::now();
         let pcs = pcs::open_bound(&self.bound, &self.state, &claims, t)?;
         if trace_enabled() {
@@ -333,22 +346,28 @@ impl SlabProver {
         canopy_depth: usize,
         t: &mut BinTranscript,
     ) -> Result<(SlabOpening, Vec<Vec<dsig_binfield::BinDigest>>), BinPcsError> {
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
         let (pcs, canopies) = pcs::open_bound_with_canopy(&self.bound, &self.state, &claims, canopy_depth, t)?;
         Ok((SlabOpening { commitment: self.state.commitment().clone(), batch, pcs }, canopies))
     }
 
     /// Open every collected claim together using an external consensus PoW payload.
     pub fn open_with_external_pow(self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
-        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, &self.bound_claims, t)?;
         let pcs = pcs::open_bound_with_external_pow(&self.bound, &self.state, &claims, external_pow, t)?;
         Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
     }
 
-    /// Append externally produced table claims (for example from a batch reduction).
-    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) -> Result<(), SlabError<core::convert::Infallible>> {
+    /// Append externally produced table claims (for example from a batch reduction), absorbing
+    /// their count, points and values into `t` before returning (`wire.md` §2.3, §9.5).
+    pub fn push_claims(
+        &mut self,
+        claims: impl IntoIterator<Item = Claim>,
+        t: &mut BinTranscript,
+    ) -> Result<(), SlabError<core::convert::Infallible>> {
         let added: Vec<Claim> = claims.into_iter().collect();
         check_claims(&self.layout, &added)?;
+        self.bound_claims.bind_external(&added, t);
         self.claims.extend(added);
         Ok(())
     }
@@ -370,6 +389,7 @@ pub struct SlabVerifier {
     bound: BoundStatement,
     commitment: BinCommitment,
     claims: Vec<Claim>,
+    bound_claims: BoundClaims,
     runs: u64,
 }
 
@@ -400,7 +420,7 @@ impl SlabVerifier {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
         let bound = bind(&layout, &pcs_params, statement, commitment, t);
-        Ok(Self { layout, params: pcs_params, bound, commitment: commitment.clone(), claims: Vec::new(), runs: 0 })
+        Ok(Self { layout, params: pcs_params, bound, commitment: commitment.clone(), claims: Vec::new(), bound_claims: BoundClaims::empty(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -411,10 +431,16 @@ impl SlabVerifier {
         &self.params
     }
 
-    /// Append externally verified table claims.
-    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) -> Result<(), SlabError<core::convert::Infallible>> {
+    /// Append externally verified table claims, absorbing their count, points and values into `t`
+    /// before returning (`wire.md` §2.3, §9.5).
+    pub fn push_claims(
+        &mut self,
+        claims: impl IntoIterator<Item = Claim>,
+        t: &mut BinTranscript,
+    ) -> Result<(), SlabError<core::convert::Infallible>> {
         let added: Vec<Claim> = claims.into_iter().collect();
         check_claims(&self.layout, &added)?;
+        self.bound_claims.bind_external(&added, t);
         self.claims.extend(added);
         Ok(())
     }
@@ -442,13 +468,16 @@ impl SlabVerifier {
     }
 
     /// The claims the one opening is checked against (the collected claims, batched), leaving `t`
-    /// where [`pcs::verify`] starts: what `finish` checks, for a verifier of the opening that runs
-    /// elsewhere (the `BinPcs` verifier as a `sem_vm` program starts from this transcript state).
+    /// aligned where [`pcs::verify_bound`] starts: what `finish` checks, for a verifier of the
+    /// opening that runs elsewhere (the `BinPcs` verifier as a `sem_vm` program resumes from
+    /// `t.state()`).
     pub fn opening_claims(&self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<Vec<Claim>, OpeningError> {
         if opening.commitment != self.commitment {
             return Err(OpeningError::Commitment);
         }
-        consolidated(&self.layout, &self.claims, opening.batch.as_ref(), t)
+        let claims = consolidated(&self.layout, &self.claims, &self.bound_claims, opening.batch.as_ref(), t)?;
+        t.align();
+        Ok(claims)
     }
 
     /// Check the one opening using an external consensus PoW payload.
@@ -458,10 +487,7 @@ impl SlabVerifier {
         external_pow: &[u8],
         t: &mut BinTranscript,
     ) -> Result<(), OpeningError> {
-        if opening.commitment != self.commitment {
-            return Err(OpeningError::Commitment);
-        }
-        let claims = consolidated(&self.layout, &self.claims, opening.batch.as_ref(), t)?;
+        let claims = self.opening_claims(opening, t)?;
         Ok(pcs::verify_bound_with_external_pow(&self.bound, &self.commitment, &claims, &opening.pcs, external_pow, t)?)
     }
 }

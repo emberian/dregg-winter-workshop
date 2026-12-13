@@ -19,8 +19,8 @@
 //! * round by round, `max(l (K - 1)/q, 319 l / q, 2 l / q, theta^t 2^-g + sum_j eps_j)` for `K`
 //!   claims, `t` queries and `g` grinding bits credited, `q = 2^320`.
 //!
-//! The envelopes turn that into the targets: classical ROM `t eps + 4 t^2 / 2^400` at `t = 2^64`,
-//! and `[CDHZ25]` QROM `slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^400)` with
+//! The envelopes turn that into the targets: classical ROM `t eps + 4 t^2 / 2^384` at `t = 2^64`,
+//! and `[CDHZ25]` QROM `slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^384)` with
 //! `slack = 1016071/10^6 >= 2^0.023`, `k` the challenge rounds. `Dsig.ConcreteSecurity.BinPcsPlan`
 //! states the same arithmetic over exact fractions and proves every table row.
 //!
@@ -113,10 +113,10 @@ pub fn least_queries(log_inv_rate: usize, d0: usize, meets: impl Fn(usize) -> bo
 
 /// The unique-decoding query count of a scalar-fold BaseFold with no grinding on `word_vars` word
 /// variables at rate `2^-log_inv_rate` for the QROM target (`[CDHZ25]` at `2^64` queries,
-/// `challenge_rounds` rounds, 400-bit digests): what [`crate::zk_pcs`] opens with.
+/// `challenge_rounds` rounds, 384-bit digests): what [`crate::zk_pcs`] opens with.
 pub fn unique_decoding_qrom_queries(word_vars: usize, log_inv_rate: usize, challenge_rounds: usize) -> Option<usize> {
     let d0 = word_vars + log_inv_rate;
-    least_queries(log_inv_rate, d0, |q| qrom_bits(rbr_bits(q, log_inv_rate, 0.0, d0), challenge_rounds, CLASSICAL_LOG_QUERY_BUDGET, 400.0) >= 128.0)
+    least_queries(log_inv_rate, d0, |q| qrom_bits(rbr_bits(q, log_inv_rate, 0.0, d0), challenge_rounds, CLASSICAL_LOG_QUERY_BUDGET, 384.0) >= 128.0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -652,9 +652,9 @@ pub fn soundness_error(p: &Proximity, word_vars: usize, queries: usize, credit: 
     field.add(&mca).add(&query)
 }
 
-/// Classical ROM at `t = 2^64` queries, 400-bit digests: `t eps + 4 t^2 / 2^400`.
+/// Classical ROM at `t = 2^64` queries, 384-bit digests: `t eps + 4 t^2 / 2^384`.
 pub fn classical_envelope(eps: &Rat) -> Rat {
-    classical_envelope_at(400, eps)
+    classical_envelope_at(384, eps)
 }
 
 /// Classical ROM at `t = 2^64` queries, `digest_bits`-bit digests: `t eps + 4 t^2 / 2^digest_bits`.
@@ -662,10 +662,10 @@ pub fn classical_envelope_at(digest_bits: u64, eps: &Rat) -> Rat {
     Rat::int(1 << 64).mul(eps).add(&Rat::new(Big::from_u128(4).shl(128), Big::pow2(digest_bits)))
 }
 
-/// `[CDHZ25]` QROM at `t = 2^64` queries, `k` rounds, 400-bit digests:
-/// `(1016071/10^6) (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^400)`.
+/// `[CDHZ25]` QROM at `t = 2^64` queries, `k` rounds, 384-bit digests:
+/// `(1016071/10^6) (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^384)`.
 pub fn qrom_envelope(k: usize, eps: &Rat) -> Rat {
-    qrom_envelope_at(64, k, 400, eps)
+    qrom_envelope_at(64, k, 384, eps)
 }
 
 /// `[CDHZ25]` QROM at `t = 2^log_t` queries, `k` rounds, `digest_bits`-bit digests:
@@ -721,8 +721,8 @@ pub struct HidingTarget {
 
 /// `Everyday80`: 80 QROM bits at `2^40` queries, 104 classical bits, 256-bit digests, 20 grinding bits.
 pub const EVERYDAY80: HidingTarget = HidingTarget { qrom_bits: 80, log_qrom_queries: 40, classical_bits: 104, digest_bits: 256, pow_bits: 20 };
-/// `Standard128`: 128 QROM bits at `2^64` queries, 200 classical bits, 400-bit digests, 20 grinding bits.
-pub const STANDARD128: HidingTarget = HidingTarget { qrom_bits: 128, log_qrom_queries: 64, classical_bits: 200, digest_bits: 400, pow_bits: 20 };
+/// `Standard128`: 128 QROM bits at `2^64` queries, 200 classical bits, 384-bit digests, 20 grinding bits.
+pub const STANDARD128: HidingTarget = HidingTarget { qrom_bits: 128, log_qrom_queries: 64, classical_bits: 200, digest_bits: 384, pow_bits: 20 };
 
 /// The round-by-round error of `queries` queries at the unique-decoding radius of rate
 /// `2^-log_inv_rate` with `credit` grinding bits credited, and the proximity term `2^mca_log / |E|`:
@@ -871,10 +871,74 @@ mod tests {
         assert!(!hiding_meets(&STANDARD128, 3, 20, 25, 64, 306));
         assert!(!hiding_meets(&EVERYDAY80, 3, 20, 25, 64, 190));
         // The `f64` report agrees to within its rounding.
-        let bits = qrom_bits(rbr_bits(297, 3, 10.0, 25), 64, 64.0, 400.0);
+        let bits = qrom_bits(rbr_bits(297, 3, 10.0, 25), 64, 64.0, 384.0);
         assert!((bits - 120.19).abs() < 0.01, "{bits}");
         // A proximity term above the target leaves no count.
         assert_eq!(least_hiding_queries(&STANDARD128, 3, 20, 60, 64), None);
+    }
+
+    /// Pre-flip test required by `report-t1b`: every shipped transparent row, every `Standard128`
+    /// ZK-BaseFold row, `Standard128` ZK-Ligero, and every feasible `zk_pcs` shape meets its
+    /// security target at 384-bit digests and is tight (one query fewer misses).
+    #[test]
+    fn binary_rows_are_tight_at_384_bits() {
+        use crate::pcs::{BinPcsParams, BinTarget, MAX_CLAIMS};
+        use crate::pcs_plan::rows::BIN_PLANS;
+        use crate::zk_basefold::{challenge_rounds_of, plan_rows::ZK_BASEFOLD_PLANS};
+        use crate::zk_ligero::{BinZkProfile, LIGERO_LOG_INV_RATE, LIGERO_MCA_LOG, LIGERO_ROUNDS};
+        use crate::zk_pcs::ZkPcsParams;
+
+        assert_eq!(STANDARD128.digest_bits, 384);
+
+        let check_transparent_row = |row: &crate::pcs_plan::BinPlan, queries: usize| -> bool {
+            let p = crate::pcs::BinPcsParams::from_row(row).unwrap();
+            let qrom = (row.target == BinTarget::Qrom128).then_some(p.challenge_rounds());
+            let credit = if row.target == BinTarget::Qrom128 { row.pow_bits / 2 } else { row.pow_bits };
+            let prox = p.proximity();
+            meets(&rbr(&prox, queries, credit, MAX_CLAIMS), qrom)
+        };
+
+        assert_eq!(BIN_PLANS.len(), 104);
+        for row in BIN_PLANS {
+            assert!(check_transparent_row(row, row.queries), "transparent row misses at 384: {row:?}");
+            assert!(!check_transparent_row(row, row.queries - 1), "transparent row not tight at 384: {row:?}");
+        }
+
+        let mut std_zkbf = 0usize;
+        for row in ZK_BASEFOLD_PLANS {
+            if row.profile != BinZkProfile::Standard128 {
+                continue;
+            }
+            std_zkbf += 1;
+            let rounds = challenge_rounds_of(row.code_word_vars, row.folds.len(), STANDARD128.pow_bits);
+            let mca_log = (row.code_word_vars + 3) as u64;
+            assert!(
+                hiding_meets(&STANDARD128, 3, STANDARD128.pow_bits, mca_log, rounds, row.queries),
+                "zkbf row misses at 384: {row:?}"
+            );
+            assert!(
+                !hiding_meets(&STANDARD128, 3, STANDARD128.pow_bits, mca_log, rounds, row.queries - 1),
+                "zkbf row not tight at 384: {row:?}"
+            );
+        }
+        assert_eq!(std_zkbf, 123);
+
+        let ligero_q = BinZkProfile::Standard128.queries();
+        assert_eq!(ligero_q, 307);
+        assert!(hiding_meets(&STANDARD128, LIGERO_LOG_INV_RATE, STANDARD128.pow_bits, LIGERO_MCA_LOG, LIGERO_ROUNDS, ligero_q));
+        assert!(!hiding_meets(&STANDARD128, LIGERO_LOG_INV_RATE, STANDARD128.pow_bits, LIGERO_MCA_LOG, LIGERO_ROUNDS, ligero_q - 1));
+
+        let mut checked_zk_pcs = 0usize;
+        for vars in 7..=52 {
+            let Ok(p) = ZkPcsParams::qrom_128(vars) else { continue };
+            checked_zk_pcs += 1;
+            let word_vars = p.vars + 1;
+            let d0 = word_vars + p.log_inv_rate;
+            let k = BinPcsParams::challenge_rounds_of(word_vars, p.fold_schedule.len(), 0);
+            assert!(qrom_bits(rbr_bits(p.queries, p.log_inv_rate, 0.0, d0), k, CLASSICAL_LOG_QUERY_BUDGET, 384.0) >= 128.0);
+            assert!(qrom_bits(rbr_bits(p.queries - 1, p.log_inv_rate, 0.0, d0), k, CLASSICAL_LOG_QUERY_BUDGET, 384.0) < 128.0);
+        }
+        assert!(checked_zk_pcs >= 40);
     }
 
     /// The least agreement is least for its search: one step lower, no interpolation pair at the

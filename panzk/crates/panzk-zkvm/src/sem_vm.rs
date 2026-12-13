@@ -60,9 +60,9 @@
 
 use std::sync::OnceLock;
 
-use dsig_binfield::{BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile};
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
-use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_SEM_BOOK, Digest, RC, keccak_p, round as keccak_round};
+use dsig_field::keccak::{DOMAIN_SEM_BOOK, RC, State as DuplexState, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::binext_mul::{BinExtSystem, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof};
@@ -1216,6 +1216,25 @@ pub struct SemTileCounts {
 }
 
 impl SemTraceShape {
+    /// Canonical whole-word representation of the trace shape for header statement binding.
+    fn write_statement_words(&self, out: &mut Vec<u8>) {
+        let mut put = |w: u64| out.extend_from_slice(&w.to_le_bytes());
+        put(self.region_lane_vars.len() as u64);
+        for opt in &self.region_lane_vars {
+            put(opt.map_or(u64::MAX, |lv| lv as u64));
+        }
+        put(self.arena.map_or(u64::MAX, |a| a.log_k as u64));
+        put(self.hash_log_instances.map_or(u64::MAX, |lh| lh as u64));
+        put(self.intmul_log_n.map_or(u64::MAX, |lm| lm as u64));
+        put(u64::from(self.akita_pad));
+        put(u64::from(self.tiles.is_some()));
+        if let Some(c) = &self.tiles {
+            for &n in c.activations.iter().chain([&c.arena_words, &c.hash_ops]) {
+                put(n as u64);
+            }
+        }
+    }
+
     fn write_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.region_lane_vars.len() as u32).to_le_bytes());
         for opt in &self.region_lane_vars {
@@ -1569,7 +1588,7 @@ pub struct SemVmProgram {
     hash_kind: HashSpongeKind,
     root_mode: StateRootMode,
     /// [`Self::book_digest`].
-    book_digest: Digest,
+    book_digest: BinDigest,
 }
 
 impl SemVmProgram {
@@ -1601,7 +1620,7 @@ impl SemVmProgram {
     /// a proof, what the checks themselves read from the book: each region's sizes and port lists
     /// (the layout and the links) and the value of each region's and field system's constraint
     /// rows at the points the sum-checks end on.
-    pub fn book_digest(&self) -> &Digest {
+    pub fn book_digest(&self) -> &BinDigest {
         &self.book_digest
     }
 
@@ -1610,7 +1629,7 @@ impl SemVmProgram {
         regions: Vec<SemRegion>,
         hash_kind: HashSpongeKind,
         root_mode: StateRootMode,
-        book_digest: Digest,
+        book_digest: BinDigest,
     ) -> Result<Self, SemVmError> {
         if regions.is_empty() {
             return Err(SemVmError::InvalidProgram("program book must contain at least one region".into()));
@@ -1957,7 +1976,7 @@ impl SemVmProgram {
             return Err(SemVmError::Codec);
         }
         Self::check_static_reads(&regions)?;
-        let mut book_digest: Digest = [0; DIGEST_BYTES];
+        let mut book_digest: BinDigest = [0; BIN_DIGEST_BYTES];
         dsig_field::keccak::turboshake256(bytes, DOMAIN_SEM_BOOK, &mut book_digest);
         Self::new(book_name, regions, hash_kind, root_mode, book_digest)
     }
@@ -2525,19 +2544,19 @@ impl SemVmProgram {
         Ok(())
     }
 
-    /// What a proof's transcript absorbs as its statement: the program, by its book's digest
-    /// ([`Self::book_digest`]: name, root mode and every region with its ports, effects and field
-    /// system are in the bytes it hashes); the hash kind in force; the public statement; the
-    /// trace's shape.
+    /// What a proof's transcript absorbs as its statement (`wire.md` §2.3): the 48-byte program
+    /// digest ([`Self::book_digest`]: six words), the active hash kind's domain word and round
+    /// count word (one word each), then the public statement values and trace shape as words.
     fn statement_bytes(&self, stmt: &SemVmStatement, shape: &SemTraceShape) -> Vec<u8> {
         let mut out = Vec::new();
         if !skip_check("book") {
             out.extend_from_slice(&self.book_digest);
         }
-        out.push(self.hash_kind.domain_byte());
-        out.push(self.hash_kind.rounds() as u8);
+        out.extend_from_slice(&(self.hash_kind.domain_byte() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.hash_kind.rounds() as u64).to_le_bytes());
         out.extend_from_slice(&stmt.to_bytes());
-        shape.write_to(&mut out);
+        shape.write_statement_words(&mut out);
+        debug_assert_eq!(out.len() % 8, 0);
         out
     }
 
@@ -3505,28 +3524,29 @@ impl SemVmProgram {
         self.prove_plain_table_binpcs(&exec.statement, assembled, target, seed)
     }
 
-    /// Verify a transparent `BinPcs` (`SPO1`) proof against `(self, stmt, target)`.
+    /// Verify a transparent `BinPcs` (`SPO2`) proof against `(self, stmt, target)`.
     pub fn verify_binpcs(
         &self,
         stmt: &SemVmStatement,
         target: BinTarget,
         proof: &SemVmBinPcsProof,
     ) -> Result<(), SemVmError> {
-        let (params, claims, mut t) = self.binpcs_opening_input(stmt, target, proof)?;
-        verify_traced("opening", || dsig_binfield::pcs::verify(&params, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t))
+        let (params, claims, state) = self.binpcs_opening_input(stmt, target, proof)?;
+        let bound = dsig_binfield::pcs::BoundStatement::new(&params, &proof.opening.commitment);
+        let mut t = BinTranscript::from_aligned_state(state);
+        verify_traced("opening", || dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{:?}", dsig_slab::OpeningError::from(e))))
     }
 
     /// Everything [`Self::verify_binpcs`] checks before the table's one `BinPcs` opening, and that
-    /// opening's input: its parameters, its claims, and the transcript as `pcs::verify` starts from it.
-    /// The opening's verifier as a `sem_vm` program (`SemVmQueryPhase`, embedded start) takes this
-    /// transcript's sponge as part of its statement.
+    /// opening's input: its parameters, its claims, and the 25 state words of the aligned duplex
+    /// transcript where `pcs::verify_bound` resumes (`wire.md` §2.3, §9.3).
     pub fn binpcs_opening_input(
         &self,
         stmt: &SemVmStatement,
         target: BinTarget,
         proof: &SemVmBinPcsProof,
-    ) -> Result<(BinPcsParams, Vec<(Vec<BinExt>, BinExt)>, BinTranscript), SemVmError> {
+    ) -> Result<(BinPcsParams, Vec<(Vec<BinExt>, BinExt)>, DuplexState), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
@@ -3536,7 +3556,8 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
         let claims = verify_traced("claim_batch", || sv.opening_claims(&proof.opening, &mut t)).map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
-        Ok((sv.params().clone(), claims, t))
+        assert!(t.is_aligned(), "opening_claims leaves the transcript aligned");
+        Ok((sv.params().clone(), claims, *t.state()))
     }
 
     /// Prove a compressed [`SlabAkitaProof`] (a table opening under 64 KiB) from an assembled table.
@@ -5642,7 +5663,7 @@ mod tests {
         let b = SemVmProgram::from_lean_book_bytes(&renamed).unwrap();
         assert_ne!(a.name, b.name);
         assert_ne!(a.book_digest(), b.book_digest());
-        let mut want = [0u8; 50];
+        let mut want = [0u8; BIN_DIGEST_BYTES];
         dsig_field::keccak::turboshake256(RECURSIVE_TREE_SEMBOOK, 0x2F, &mut want);
         assert_eq!(a.book_digest(), &want);
 

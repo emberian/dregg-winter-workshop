@@ -37,7 +37,8 @@
 
 use dsig_binfield::ext::{dot, mul_slice, pair_products_c02, scale_slice};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
-use dsig_binfield::{BinExt, BinTranscript};
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -132,53 +133,43 @@ impl WiringProof {
         self.parts.iter().map(|p| dsig_binfield::BIN_EXT_BYTES * (2 * p.rounds.len() + 2)).sum()
     }
 
-    /// Length of [`Self::to_bytes`]: [`Self::byte_len`] plus the `u32` counts.
+    /// Length of [`Self::to_bytes`]: [`Self::byte_len`] plus the word counts.
     pub fn wire_len(&self) -> usize {
-        4 + 4 * self.parts.len() + self.byte_len()
+        COUNT_BYTES + COUNT_BYTES * self.parts.len() + self.byte_len()
     }
 
-    /// `u32_le(parts)`, then per part `u32_le(rounds)`, `sum`, each round's `c0, c2`, `value`,
+    /// `count(parts)`, then per part `count(rounds)`, `sum`, each round's `c0, c2`, `value`,
     /// every element as [`BinExt::to_bytes`] (40 bytes, five little-endian limbs).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.wire_len());
-        out.extend_from_slice(&u32::try_from(self.parts.len()).expect("fewer than 2^32 parts").to_le_bytes());
+        let mut w = Writer::with_capacity(self.wire_len());
+        w.count(self.parts.len());
         for p in &self.parts {
-            out.extend_from_slice(&u32::try_from(p.rounds.len()).expect("fewer than 2^32 rounds").to_le_bytes());
-            out.extend_from_slice(&p.sum.to_bytes());
-            for [c0, c2] in &p.rounds {
-                out.extend_from_slice(&c0.to_bytes());
-                out.extend_from_slice(&c2.to_bytes());
+            w.count(p.rounds.len());
+            w.ext(p.sum);
+            for r in &p.rounds {
+                w.exts(r);
             }
-            out.extend_from_slice(&p.value.to_bytes());
+            w.ext(p.value);
         }
-        out
+        w.finish()
     }
 
     /// The inverse of [`Self::to_bytes`]. Every 40-byte string is a field element, so the
     /// encoding is canonical once the length is exact; a short or long input is refused.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        const E: usize = dsig_binfield::BIN_EXT_BYTES;
-        let (count, mut rest) = bytes.split_first_chunk::<4>()?;
-        let parts = u32::from_le_bytes(*count) as usize;
-        let ext = |rest: &mut &[u8]| -> Option<BinExt> {
-            let (head, tail) = rest.split_first_chunk::<E>()?;
-            *rest = tail;
-            Some(BinExt::from_bytes(head))
-        };
-        let mut out = Vec::with_capacity(parts.min(1 << 10));
+        let mut r = Reader::new(bytes);
+        let parts = r.count_within(usize::MAX, COUNT_BYTES + 2 * BIN_EXT_BYTES)?;
+        let mut out = Vec::with_capacity(parts);
         for _ in 0..parts {
-            let (rc, tail) = rest.split_first_chunk::<4>()?;
-            rest = tail;
-            let rounds = u32::from_le_bytes(*rc) as usize;
-            if rest.len() < rounds.checked_mul(2 * E)?.checked_add(2 * E)? {
-                return None;
-            }
-            let sum = ext(&mut rest)?;
-            let rounds = (0..rounds).map(|_| Some([ext(&mut rest)?, ext(&mut rest)?])).collect::<Option<Vec<_>>>()?;
-            let value = ext(&mut rest)?;
+            let rounds = r.count_within(usize::MAX, 2 * BIN_EXT_BYTES)?;
+            let sum = r.ext()?;
+            let flat = r.exts(rounds.checked_mul(2)?)?;
+            let rounds = flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+            let value = r.ext()?;
             out.push(WiringPart { sum, rounds, value });
         }
-        rest.is_empty().then_some(Self { parts: out })
+        r.finish()?;
+        Some(Self { parts: out })
     }
 }
 
@@ -1888,32 +1879,29 @@ impl WordWiringProof {
         dsig_binfield::BIN_EXT_BYTES * (2 * self.rounds.len() + 1)
     }
 
-    /// Length of [`Self::to_bytes`]: `u32` round count followed by [`Self::byte_len`].
+    /// Length of [`Self::to_bytes`]: word round count followed by [`Self::byte_len`].
     pub fn wire_len(&self) -> usize {
-        4 + self.byte_len()
+        COUNT_BYTES + self.byte_len()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.wire_len());
-        let rounds = u32::try_from(self.rounds.len()).expect("fewer than 2^32 rounds");
-        out.extend_from_slice(&rounds.to_le_bytes());
-        for [c0, c2] in &self.rounds {
-            out.extend_from_slice(&c0.to_bytes());
-            out.extend_from_slice(&c2.to_bytes());
+        let mut w = Writer::with_capacity(self.wire_len());
+        w.count(self.rounds.len());
+        for r in &self.rounds {
+            w.exts(r);
         }
-        out.extend_from_slice(&self.value.to_bytes());
-        out
+        w.ext(self.value);
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        const E: usize = dsig_binfield::BIN_EXT_BYTES;
-        let (count, rest) = bytes.split_first_chunk::<4>()?;
-        let rounds = u32::from_le_bytes(*count) as usize;
-        if rest.len() != rounds.checked_mul(2 * E)?.checked_add(E)? {
-            return None;
-        }
-        let ext = |i: usize| BinExt::from_bytes(rest[i * E..(i + 1) * E].try_into().expect("40 bytes"));
-        Some(Self { rounds: (0..rounds).map(|r| [ext(2 * r), ext(2 * r + 1)]).collect(), value: ext(2 * rounds) })
+        let mut r = Reader::new(bytes);
+        let rounds = r.count_within(usize::MAX, 2 * BIN_EXT_BYTES)?;
+        let flat = r.exts(rounds.checked_mul(2)?)?;
+        let rounds = flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+        let value = r.ext()?;
+        r.finish()?;
+        Some(Self { rounds, value })
     }
 }
 
@@ -2660,13 +2648,13 @@ mod codec_tests {
         w.rounds(&rounds);
         w.rounds(&[]);
         let bytes = w.finish();
-        assert_eq!(bytes.len(), 8 + 4 * 40 + 8);
+        assert_eq!(bytes.len(), 2 * super::COUNT_BYTES + 4 * 40 + 2 * super::COUNT_BYTES);
         let mut r = Reader::new(&bytes);
         assert_eq!(r.rounds(), Some(rounds));
         assert_eq!(r.rounds(), Some(Vec::new()));
         assert_eq!(r.finish(), Some(()));
         // Zero rounds of nonzero width, rounds of zero width, and a count past the end are refused.
-        for bad in [[0u32, 2], [3, 0], [u32::MAX, u32::MAX]] {
+        for bad in [[0u64, 2], [3, 0], [u64::MAX, u64::MAX]] {
             let b: Vec<u8> = bad.iter().flat_map(|x| x.to_le_bytes()).collect();
             assert_eq!(Reader::new(&b).rounds(), None, "{bad:?}");
         }

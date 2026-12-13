@@ -223,9 +223,9 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for row in rows::BIN_PLANS {
             let p = BinPcsParams::from_row(row).unwrap();
-            assert!(seen.insert(p.descriptor()), "{row:?}");
+            assert!(seen.insert(p.descriptor_words()), "{row:?}");
             let legacy = BinPcsParams::new(row.bit_vars, 2, 3, row.target).unwrap();
-            assert_ne!(p.descriptor(), legacy.descriptor(), "{row:?}");
+            assert_ne!(p.descriptor_words(), legacy.descriptor_words(), "{row:?}");
         }
     }
 
@@ -286,7 +286,7 @@ mod tests {
                     }
                     q.sort_unstable();
                     q.dedup();
-                    let tree = BinMerkleTree::new(vec![[0u8; crate::merkle::BIN_DIGEST_BYTES]; 1 << h]);
+                    let tree = BinMerkleTree::new(i as u64, vec![[0u8; crate::merkle::BIN_DIGEST_BYTES]; 1 << h]);
                     assert_eq!(counts[i], OpenedCounts { fibers: q.len(), siblings: tree.open(&q).len() });
                 }
             }

@@ -98,6 +98,35 @@ impl Duplex {
         w
     }
 
+    /// Close the pending block (wire.md 2.3, the rule for an opening inside a proof): if words are
+    /// pending, permute them as a call; unread output of a draw is dropped. Afterwards the duplex
+    /// is absorbing with nothing pending, so [`Self::state`] is all a program needs to resume it
+    /// ([`Self::from_aligned_state`]). At most one permutation; none at a block boundary or after
+    /// a draw.
+    pub fn align(&mut self) {
+        if !self.squeezing && self.len > 0 {
+            call(&mut self.state, &self.pending[..self.len]);
+        }
+        self.squeezing = false;
+        self.len = 0;
+        self.pos = 0;
+    }
+
+    /// Whether the duplex is absorbing with nothing pending (as after [`Self::align`]).
+    pub fn is_aligned(&self) -> bool {
+        !self.squeezing && self.len == 0
+    }
+
+    /// The 25 state words.
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// The duplex at `state`, absorbing, nothing pending: the duplex an aligned one hands over.
+    pub const fn from_aligned_state(state: State) -> Self {
+        Self { state, pending: [0; DUPLEX_BLOCK], len: 0, squeezing: false, pos: 0 }
+    }
+
     /// Absorb words in order.
     pub fn absorb_words(&mut self, words: &[u64]) {
         for &w in words {
@@ -320,6 +349,62 @@ mod tests {
     fn turn(rng: &mut SplitMix64, ops: &mut Vec<Op>, absorbs: usize, draws: usize) {
         ops.extend((0..absorbs).map(|_| Op::Absorb(rng.next_u64())));
         ops.extend((0..draws).map(|_| Op::Draw));
+    }
+
+    #[test]
+    fn align_flushes_pending_words_and_preserves_state() {
+        let words: Vec<u64> = (0..40u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 7).collect();
+        for n in 0..=words.len() {
+            let mut d = Duplex::new();
+            d.absorb_words(&words[..n]);
+            // What align must leave: the state after the calls of every absorbed word, the last
+            // (possibly partial) block included; nothing pending.
+            let mut want: State = [0; 25];
+            let mut rest = &words[..n];
+            while rest.len() > DUPLEX_BLOCK {
+                call(&mut want, &rest[..DUPLEX_BLOCK]);
+                rest = &rest[DUPLEX_BLOCK..];
+            }
+            if !rest.is_empty() {
+                call(&mut want, rest);
+            }
+            d.align();
+            assert!(d.is_aligned());
+            assert_eq!(d.state(), &want, "{n} words");
+            // Twice is once, and the handed-over duplex continues exactly as the original.
+            let mut again = d.clone();
+            again.align();
+            assert_eq!(again.state(), d.state());
+            let mut resumed = Duplex::from_aligned_state(*d.state());
+            for k in 0..20u64 {
+                if k % 3 == 2 {
+                    assert_eq!(d.draw(), resumed.draw());
+                } else {
+                    d.absorb(k);
+                    resumed.absorb(k);
+                }
+            }
+            assert_eq!(d.draw(), resumed.draw());
+        }
+        // The pending words are in the aligned state: one word changed changes it.
+        let mut a = Duplex::new();
+        let mut b = Duplex::new();
+        a.absorb_words(&[1, 2, 3]);
+        b.absorb_words(&[1, 2, 4]);
+        a.align();
+        b.align();
+        assert_ne!(a.state(), b.state());
+        // After a draw, align drops the unread output and does not permute.
+        let mut c = Duplex::new();
+        c.absorb_words(&[5, 6]);
+        let _ = c.draw();
+        let before = *c.state();
+        c.align();
+        assert_eq!(c.state(), &before);
+        let mut c2 = Duplex::from_aligned_state(*c.state());
+        c.absorb(9);
+        c2.absorb(9);
+        assert_eq!(c.draw(), c2.draw());
     }
 
     /// Schedules that reach every case of `absorb` and `draw`: a draw-only call from the start, a

@@ -224,7 +224,7 @@ fn absorb_wrong_order(c_p: &WitnessCommitment, bp: &BinPcsParams, cb: &BinCommit
     t.absorb_header(b"dsig-rs-seam/c-p", &c_p.0.to_bytes());
     let r = t.challenge_exts(LOG_N);
     t.absorb_small(b"dsig-rs-seam/c-bin", &[1]);
-    t.absorb_header(b"dsig-rs-seam/c-bin", &bp.descriptor());
+    t.absorb_words(b"dsig-rs-seam/c-bin", &bp.descriptor_words());
     t.absorb_digest(b"dsig-rs-seam/c-bin", &cb.root);
     r
 }

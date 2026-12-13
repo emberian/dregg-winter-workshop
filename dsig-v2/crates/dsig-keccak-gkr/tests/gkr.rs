@@ -114,14 +114,14 @@ fn bit_flips(r: &mut Run, variant: Variant, count: usize) {
 
 fn tamper_element(proof: &GkrProof, e: usize) -> GkrProof {
     let mut bytes = proof.to_bytes();
-    let off = 2 + BIN_EXT_BYTES * e;
+    let off = 2 * dsig_binfield::wire::COUNT_BYTES + BIN_EXT_BYTES * e;
     let x = BinExt::from_bytes(bytes[off..off + BIN_EXT_BYTES].try_into().unwrap()) ^ BinExt::ONE;
     bytes[off..off + BIN_EXT_BYTES].copy_from_slice(&x.to_bytes());
     GkrProof::from_bytes(&bytes).unwrap()
 }
 
 fn tampering(r: &Run, variant: Variant, count: usize) {
-    let elements = (r.proof.proof_size_bytes() - 2) / BIN_EXT_BYTES;
+    let elements = (r.proof.proof_size_bytes() - 2 * dsig_binfield::wire::COUNT_BYTES) / BIN_EXT_BYTES;
     let mut rng = SplitMix64::new(7);
     let mut picks = vec![0, 1, elements - 1];
     picks.extend((0..12).map(|_| rng.next_u64() as usize % elements));
@@ -175,7 +175,7 @@ fn tampered_messages_are_caught_where_they_are_checked() {
     assert_eq!(verdict(packs), Err(GkrError::Layer { layer: 12 }));
     assert_eq!(verdict(positions + 1), Err(GkrError::Layer { layer: 12 }));
     assert_eq!(verdict(values + 2), Err(GkrError::Layer { layer: 12 }));
-    let elements = (r.proof.proof_size_bytes() - 2) / BIN_EXT_BYTES;
+    let elements = (r.proof.proof_size_bytes() - 2 * dsig_binfield::wire::COUNT_BYTES) / BIN_EXT_BYTES;
     assert_eq!(verdict(elements - 2), Err(GkrError::Input), "an input-round coefficient");
     // The value below is checked against the input reduction too.
     assert_eq!(verdict(elements - 1), Err(GkrError::Input), "the input value");
@@ -214,29 +214,33 @@ fn turboshake_matches_hash_node() {
     let mut rng = SplitMix64::new(40);
     let mut pairs = Vec::new();
     let mut inputs = Vec::new();
-    for _ in 0..16 {
+    for i in 0..16u64 {
         let mut l: BinDigest = [0; BIN_DIGEST_BYTES];
         let mut r: BinDigest = [0; BIN_DIGEST_BYTES];
         rng.fill(&mut l);
         rng.fill(&mut r);
+        let (tree, level, index) = (i % 5, (i as u32 % 7) + 1, i * 13);
         let mut block = [0u8; RATE];
         block[..BIN_DIGEST_BYTES].copy_from_slice(&l);
         block[BIN_DIGEST_BYTES..2 * BIN_DIGEST_BYTES].copy_from_slice(&r);
-        block[2 * BIN_DIGEST_BYTES] = DOMAIN_NODE;
+        block[96..104].copy_from_slice(&tree.to_le_bytes());
+        block[104..112].copy_from_slice(&(level as u64).to_le_bytes());
+        block[112..120].copy_from_slice(&index.to_le_bytes());
+        block[120] = DOMAIN_NODE;
         block[RATE - 1] |= 0x80;
         let mut s = [0u64; 25];
         for (word, chunk) in s.iter_mut().zip(block.chunks_exact(8)) {
             *word = u64::from_le_bytes(chunk.try_into().unwrap());
         }
         inputs.push(s);
-        pairs.push((l, r));
+        pairs.push((tree, level, index, l, r));
     }
     let (states, proof) = prove(Variant::TurboShake12, b"hash-node-boundary", &inputs, &mut transcript());
     let claims = verify(Variant::TurboShake12, 16, b"hash-node-boundary", &proof, &mut transcript()).unwrap();
     let tables = Tables { input: boundary_words(&inputs), midpoint: Vec::new(), output: boundary_words(&states.outputs) };
     assert!(tables.failing(&claims).is_empty());
-    for ((l, r), out) in pairs.iter().zip(&states.outputs) {
+    for ((tree, level, index, l, r), out) in pairs.iter().zip(&states.outputs) {
         let bytes: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(&bytes[..BIN_DIGEST_BYTES], &bin_hash_node(l, r)[..]);
+        assert_eq!(&bytes[..BIN_DIGEST_BYTES], &bin_hash_node(*tree, *level, *index, l, r)[..]);
     }
 }

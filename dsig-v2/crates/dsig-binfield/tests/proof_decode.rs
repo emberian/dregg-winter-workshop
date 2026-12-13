@@ -1,15 +1,18 @@
 //! With `dsig-field/memstat`, this isolated test binary also checks the peak
 //! heap requested while decoding each header.
 
+use dsig_binfield::wire::COUNT_BYTES;
 use dsig_binfield::{BIN_EXT_BYTES, BinPcsProof};
 
 #[test]
 fn truncated_opening_counts_are_rejected_before_reservation() {
     for field in 0..3 {
-        let mut bytes = vec![0; 8 + BIN_EXT_BYTES + 12];
-        bytes.extend_from_slice(&1u32.to_le_bytes()); // one opening
-        bytes.resize(bytes.len() + 4 * field, 0);
-        bytes.extend_from_slice(&(1u32 << 20).to_le_bytes());
+        // Five zero top-level counts (`lane_evals`, `sumcheck`, `fold_terms`, `inner_roots`, `final_coeffs`),
+        // then `n_open = 1`, then `field` zero sub-counts, then an oversize sub-count `1 << 20`.
+        let mut bytes = vec![0u8; 5 * COUNT_BYTES];
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.resize(bytes.len() + COUNT_BYTES * field, 0);
+        bytes.extend_from_slice(&(1u64 << 20).to_le_bytes());
         bytes.resize(1024, 0);
         dsig_field::memstat::phase("before");
         assert!(BinPcsProof::from_bytes(&bytes).is_none());
@@ -30,6 +33,6 @@ fn hiding_sumcheck_encoding_is_canonical_and_length_bounded() {
     assert_eq!(ZkSumcheckProof::from_bytes(&bytes), Some(proof));
     bytes.push(0);
     assert!(ZkSumcheckProof::from_bytes(&bytes).is_none());
-    bytes[4+BIN_EXT_BYTES..12+BIN_EXT_BYTES].fill(0xff);
+    bytes[4 + BIN_EXT_BYTES..12 + BIN_EXT_BYTES].fill(0xff);
     assert!(ZkSumcheckProof::from_bytes(&bytes).is_none());
 }

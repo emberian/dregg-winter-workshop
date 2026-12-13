@@ -1,7 +1,7 @@
 //! The fixed-shape GKR proof object: the top values, one [`LayerProof`] per round from the top,
 //! the input reduction's rounds and the boundary values below it.
 
-use dsig_binfield::wire::{Reader, Writer};
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt};
 
 use crate::layer::{LayerProof, Shape, layer_shape};
@@ -69,7 +69,7 @@ impl GkrProof {
 
     /// Bytes of the proof of `instances` (a power of two) permutations of `variant`.
     pub fn encoded_len(variant: Variant, instances: usize) -> usize {
-        2 + BIN_EXT_BYTES * elements(variant, instances.trailing_zeros() as usize)
+        2 * COUNT_BYTES + BIN_EXT_BYTES * elements(variant, instances.trailing_zeros() as usize)
     }
 
     fn all(&self) -> impl Iterator<Item = &BinExt> {
@@ -81,7 +81,7 @@ impl GkrProof {
     }
 
     pub fn proof_size_bytes(&self) -> usize {
-        2 + BIN_EXT_BYTES * self.all().count()
+        2 * COUNT_BYTES + BIN_EXT_BYTES * self.all().count()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {

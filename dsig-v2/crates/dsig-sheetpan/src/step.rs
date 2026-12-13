@@ -62,7 +62,7 @@ impl SheetpanStepProof {
     /// Wire byte length of the standalone verifiable proof (excluding the prover-side Merkle canopy
     /// hint slices used only by child recursive provers).
     pub fn verifier_proof_bytes(&self) -> usize {
-        SHEETPAN_STEP_MAGIC.len()
+        COUNT_BYTES
             + STEP_STMT_BYTES
             + 5 * COUNT_BYTES
             + self.opening.to_bytes().len()

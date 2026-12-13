@@ -963,31 +963,31 @@ pub struct ParentTranscriptTrace {
 /// Build a canonical self-consistent all-zero dummy [`ParentProofInput`] used both by
 /// `StepVk::build()` (to capture exact static transcript structure) and by `height == 0` genesis steps!
 pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
-    let zero_leaf0 = dsig_binfield::merkle::hash_leaf_gf64(&[GF2_64::ZERO; 64]);
+    let zero_leaf0 = dsig_binfield::merkle::hash_leaf_gf64(0, 0, &[GF2_64::ZERO; 64]);
     let mut h0 = zero_leaf0;
-    for _ in 0..STEP_MERKLE0_LEVELS {
-        h0 = bin_hash_node(&h0, &h0);
+    for lvl in 1..=STEP_MERKLE0_LEVELS {
+        h0 = bin_hash_node(0, lvl as u32, 0, &h0, &h0);
     }
     let canopy0 = vec![h0; CANOPY_LEAVES];
     let mut root0 = h0;
-    for _ in 0..CANOPY_DEPTH {
-        root0 = bin_hash_node(&root0, &root0);
+    for lvl in (STEP_MERKLE0_LEVELS + 1)..=(STEP_MERKLE0_LEVELS + CANOPY_DEPTH) {
+        root0 = bin_hash_node(0, lvl as u32, 0, &root0, &root0);
     }
 
-    let zero_leaf1 = dsig_binfield::merkle::hash_leaf_ext(&[BinExt::ZERO; 16]);
+    let zero_leaf1 = dsig_binfield::merkle::hash_leaf_ext(1, 0, &[BinExt::ZERO; 16]);
     let mut h1 = zero_leaf1;
-    for _ in 0..STEP_MERKLE1_LEVELS {
-        h1 = bin_hash_node(&h1, &h1);
+    for lvl in 1..=STEP_MERKLE1_LEVELS {
+        h1 = bin_hash_node(1, lvl as u32, 0, &h1, &h1);
     }
     let canopy1 = vec![h1; CANOPY_LEAVES];
     let mut root1 = h1;
-    for _ in 0..CANOPY_DEPTH {
-        root1 = bin_hash_node(&root1, &root1);
+    for lvl in (STEP_MERKLE1_LEVELS + 1)..=(STEP_MERKLE1_LEVELS + CANOPY_DEPTH) {
+        root1 = bin_hash_node(1, lvl as u32, 0, &root1, &root1);
     }
 
     let mut gkr_bytes = vec![0u8; GkrProof::encoded_len(Variant::TurboShake12, STEP_KECCAK_INSTANCES)];
     gkr_bytes[0] = Variant::TurboShake12.tag();
-    gkr_bytes[1] = STEP_KECCAK_LOG_INSTANCES as u8;
+    gkr_bytes[8] = STEP_KECCAK_LOG_INSTANCES as u8;
     let keccak = GkrProof::from_bytes(&gkr_bytes).expect("zero TurboShake12 GkrProof");
 
     let batch = SimdWordAndProof {
@@ -1192,7 +1192,8 @@ pub fn record_parent_transcript(
     // --------------------------------------------------------------------------------------------
     rec.absorb_const(b"dsig-spine/layout", &layout.descriptor());
     rec.absorb_const(b"dsig-spine/layout", &[pcs_params.target.transcript_tag()]);
-    rec.absorb_const(b"dsig-spine/pcs-params", &pcs_params.descriptor());
+    let pcs_desc_bytes: Vec<u8> = pcs_params.descriptor_words().into_iter().flat_map(u64::to_le_bytes).collect();
+    rec.absorb_const(b"dsig-spine/pcs-params", &pcs_desc_bytes);
     let parent_stmt_bytes = parent.stmt.to_bytes();
     rec.absorb_witness_raw(b"dsig-spine/statement", segs.words, SW_PARENT_BYTES_LANE * 32, &parent_stmt_bytes);
     rec.absorb_witness_raw(
@@ -1701,7 +1702,7 @@ pub fn record_parent_transcript(
     // --------------------------------------------------------------------------------------------
     // 5. BinPcs::verify (1 claim `(uni_rho, uni_table_val)`)
     // --------------------------------------------------------------------------------------------
-    rec.absorb_const(b"binpcs/params", &pcs_params.descriptor());
+    rec.absorb_const(b"binpcs/params", &pcs_desc_bytes);
     rec.absorb_witness_raw(
         b"binpcs/root0",
         segs.words,

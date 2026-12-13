@@ -1750,7 +1750,7 @@ mod tests {
             assert!(SlabBatchProof::from_wire_bytes(&trailing).is_err());
             assert!(SlabBatchProof::from_wire_bytes(&wire[..wire.len() - 1]).is_err());
             let mut bomb = wire.clone();
-            bomb[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+            bomb[8..16].copy_from_slice(&(u32::MAX as u64).to_le_bytes());
             assert!(SlabBatchProof::from_wire_bytes(&bomb).is_err());
             assert_eq!(verify_slab_circuit_batch(&items, profile, mode, &proof), Ok(()));
 
