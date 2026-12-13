@@ -25,7 +25,11 @@
 //!   statement and witness so seed reuse never leaks masks.
 
 use dsig_binfield::accounting::{CLASSICAL_LOG_QUERY_BUDGET, qrom_bits, sum_bits};
-use dsig_binfield::ext::{BIN_EXT_BYTES, BinExt, dot, mul_add_slice, mul_slice, scale_slice};
+use dsig_binfield::ext::{
+    BIN_EXT_BYTES, BinExt, PreparedBinExt, dot, dot_prepared, dot2_prepared, mul_slice_narrow,
+};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use dsig_binfield::ext::dot4_prepared;
 use dsig_binfield::gf64::GF2_64;
 use dsig_binfield::poly::transpose64;
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
@@ -395,6 +399,34 @@ fn copy_state_bytes(st: &State, out: &mut [u8]) {
     }
 }
 
+#[inline(always)]
+fn xor_seed_right(parent: &[u8; MAX_SEED_BYTES], left: &[u8; MAX_SEED_BYTES], seed_bytes: usize) -> [u8; MAX_SEED_BYTES] {
+    let mut right = [0u8; MAX_SEED_BYTES];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        // SAFETY: `MAX_SEED_BYTES == 32`, `seed_bytes` is 16 or 32.
+        unsafe {
+            let p0 = v128_load(parent.as_ptr().cast());
+            let l0 = v128_load(left.as_ptr().cast());
+            v128_store(right.as_mut_ptr().cast(), v128_xor(p0, l0));
+            if seed_bytes == 32 {
+                let p1 = v128_load(parent.as_ptr().add(16).cast());
+                let l1 = v128_load(left.as_ptr().add(16).cast());
+                v128_store(right.as_mut_ptr().add(16).cast(), v128_xor(p1, l1));
+            }
+        }
+        return right;
+    }
+    #[allow(unreachable_code)]
+    {
+        for b in 0..seed_bytes {
+            right[b] = parent[b] ^ left[b];
+        }
+        right
+    }
+}
+
 /// Expand one Half-Tree GGM heap (`2^(depth + 1)` nodes, `node = 1` is root) using 8-wide SIMD
 /// `TurboSHAKE128`: `left = H(iv, tree, node, parent)[..sb]`, `right = parent ^ left`.
 fn expand_half_tree(
@@ -424,10 +456,7 @@ fn expand_half_tree(
                 let p_idx = start + off + k;
                 let mut left = [0u8; MAX_SEED_BYTES];
                 copy_state_bytes(&states[k], &mut left[..seed_bytes]);
-                let mut right = [0u8; MAX_SEED_BYTES];
-                for b in 0..seed_bytes {
-                    right[b] = heap[p_idx][b] ^ left[b];
-                }
+                let right = xor_seed_right(&heap[p_idx], &left, seed_bytes);
                 heap[2 * p_idx] = left;
                 heap[2 * p_idx + 1] = right;
             }
@@ -488,10 +517,7 @@ fn reconstruct_half_tree(
                         let parent = heap[pi].unwrap();
                         let mut left = [0u8; MAX_SEED_BYTES];
                         copy_state_bytes(&states[k], &mut left[..seed_bytes]);
-                        let mut right = [0u8; MAX_SEED_BYTES];
-                        for j in 0..seed_bytes {
-                            right[j] = parent[j] ^ left[j];
-                        }
+                        let right = xor_seed_right(&parent, &left, seed_bytes);
                         heap[2 * pi] = Some(left);
                         heap[2 * pi + 1] = Some(right);
                     }
@@ -506,10 +532,7 @@ fn reconstruct_half_tree(
                 let parent = heap[pi].unwrap();
                 let mut left = [0u8; MAX_SEED_BYTES];
                 copy_state_bytes(&states[k], &mut left[..seed_bytes]);
-                let mut right = [0u8; MAX_SEED_BYTES];
-                for j in 0..seed_bytes {
-                    right[j] = parent[j] ^ left[j];
-                }
+                let right = xor_seed_right(&parent, &left, seed_bytes);
                 heap[2 * pi] = Some(left);
                 heap[2 * pi + 1] = Some(right);
             }
@@ -605,7 +628,47 @@ fn derive_tree_leaves_verifier(
 
 #[inline(always)]
 fn xor_slice(dst: &mut [u64], src: &[u64]) {
-    for (d, s) in dst.iter_mut().zip(src) {
+    let n = dst.len().min(src.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let d_ptr = dst.as_mut_ptr();
+        let s_ptr = src.as_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n <= dst.len(), src.len()`; `v128_load`/`v128_store` handle unaligned loads/stores.
+            unsafe {
+                let d0 = v128_load(d_ptr.add(i).cast());
+                let d1 = v128_load(d_ptr.add(i + 2).cast());
+                let d2 = v128_load(d_ptr.add(i + 4).cast());
+                let d3 = v128_load(d_ptr.add(i + 6).cast());
+                let s0 = v128_load(s_ptr.add(i).cast());
+                let s1 = v128_load(s_ptr.add(i + 2).cast());
+                let s2 = v128_load(s_ptr.add(i + 4).cast());
+                let s3 = v128_load(s_ptr.add(i + 6).cast());
+                v128_store(d_ptr.add(i).cast(), v128_xor(d0, s0));
+                v128_store(d_ptr.add(i + 2).cast(), v128_xor(d1, s1));
+                v128_store(d_ptr.add(i + 4).cast(), v128_xor(d2, s2));
+                v128_store(d_ptr.add(i + 6).cast(), v128_xor(d3, s3));
+            }
+            i += 8;
+        }
+        while i + 2 <= n {
+            // SAFETY: `i + 2 <= n`.
+            unsafe {
+                let d0 = v128_load(d_ptr.add(i).cast());
+                let s0 = v128_load(s_ptr.add(i).cast());
+                v128_store(d_ptr.add(i).cast(), v128_xor(d0, s0));
+            }
+            i += 2;
+        }
+        if i < n {
+            dst[i] ^= src[i];
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (d, s) in dst[..n].iter_mut().zip(&src[..n]) {
         *d ^= *s;
     }
 }
@@ -622,19 +685,66 @@ fn expand_leaf_prgs_batch(
 ) {
     let take = leaf_indices.len();
     debug_assert!(take > 0 && take <= SIMD_BATCH);
-    let mut states = [[0u64; 25]; SIMD_BATCH];
-    for k in 0..take {
-        let tag = (tree as u64) | ((leaf_indices[k] as u64) << 32);
-        states[k] = build_short_ts128_state(iv_words, tag, &seeds[k], seed_bytes, DOM_LEAF_PRG);
-    }
-    let mut off = 0usize;
-    while off < lhat_words {
-        keccak_p12_batch(&mut states[..take]);
-        let chunk = RATE128_LANES.min(lhat_words - off);
-        for k in 0..take {
-            out_bufs[k][off..off + chunk].copy_from_slice(&states[k][..chunk]);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        use dsig_field::keccak::simd::keccak_p12_x2_wasm_core;
+        let blocks = lhat_words.div_ceil(RATE128_LANES);
+        dsig_field::opcount::count(
+            dsig_field::opcount::Op::Permutation12,
+            (take * blocks) as u64,
+        );
+        let mut k = 0usize;
+        while k + 2 <= take {
+            let tag0 = (tree as u64) | ((leaf_indices[k] as u64) << 32);
+            let tag1 = (tree as u64) | ((leaf_indices[k + 1] as u64) << 32);
+            let s0 = build_short_ts128_state(iv_words, tag0, &seeds[k], seed_bytes, DOM_LEAF_PRG);
+            let s1 = build_short_ts128_state(iv_words, tag1, &seeds[k + 1], seed_bytes, DOM_LEAF_PRG);
+            let mut a: [v128; 25] = core::array::from_fn(|l| u64x2(s0[l], s1[l]));
+            let (left_bufs, right_bufs) = out_bufs.split_at_mut(k + 1);
+            let dst0 = &mut left_bufs[k];
+            let dst1 = &mut right_bufs[0];
+            let mut off = 0usize;
+            while off < lhat_words {
+                keccak_p12_x2_wasm_core(&mut a);
+                let chunk = RATE128_LANES.min(lhat_words - off);
+                for lane in 0..chunk {
+                    dst0[off + lane] = u64x2_extract_lane::<0>(a[lane]);
+                    dst1[off + lane] = u64x2_extract_lane::<1>(a[lane]);
+                }
+                off += chunk;
+            }
+            k += 2;
         }
-        off += chunk;
+        if k < take {
+            let tag = (tree as u64) | ((leaf_indices[k] as u64) << 32);
+            let mut st = build_short_ts128_state(iv_words, tag, &seeds[k], seed_bytes, DOM_LEAF_PRG);
+            let mut off = 0usize;
+            while off < lhat_words {
+                keccak_p12(&mut st);
+                let chunk = RATE128_LANES.min(lhat_words - off);
+                out_bufs[k][off..off + chunk].copy_from_slice(&st[..chunk]);
+                off += chunk;
+            }
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut states = [[0u64; 25]; SIMD_BATCH];
+        for k in 0..take {
+            let tag = (tree as u64) | ((leaf_indices[k] as u64) << 32);
+            states[k] = build_short_ts128_state(iv_words, tag, &seeds[k], seed_bytes, DOM_LEAF_PRG);
+        }
+        let mut off = 0usize;
+        while off < lhat_words {
+            keccak_p12_batch(&mut states[..take]);
+            let chunk = RATE128_LANES.min(lhat_words - off);
+            for k in 0..take {
+                out_bufs[k][off..off + chunk].copy_from_slice(&states[k][..chunk]);
+            }
+            off += chunk;
+        }
     }
 }
 
@@ -651,13 +761,18 @@ fn small_vole_prover_tree(
     let mut cols = vec![vec![0u64; lhat_words]; depth];
     let mut stack = vec![vec![0u64; lhat_words]; depth];
     let mut cur = vec![0u64; lhat_words];
-    let mut out_bufs: [Vec<u64>; SIMD_BATCH] = core::array::from_fn(|_| vec![0u64; lhat_words]);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    const LEAF_BATCH: usize = 2;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    const LEAF_BATCH: usize = SIMD_BATCH;
+    let mut out_bufs: [Vec<u64>; SIMD_BATCH] =
+        core::array::from_fn(|i| if i < LEAF_BATCH { vec![0u64; lhat_words] } else { Vec::new() });
     let mut idxs = [0usize; SIMD_BATCH];
     let mut batch_seeds = [[0u8; MAX_SEED_BYTES]; SIMD_BATCH];
 
     let mut j = 0usize;
     while j < n {
-        let take = SIMD_BATCH.min(n - j);
+        let take = LEAF_BATCH.min(n - j);
         for k in 0..take {
             idxs[k] = j + k;
             batch_seeds[k] = seeds[j + k];
@@ -695,14 +810,19 @@ fn small_vole_verifier_tree(
     let mut cols = vec![vec![0u64; lhat_words]; depth];
     let mut stack = vec![vec![0u64; lhat_words]; depth];
     let mut cur = vec![0u64; lhat_words];
-    let mut out_bufs: [Vec<u64>; SIMD_BATCH] = core::array::from_fn(|_| vec![0u64; lhat_words]);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    const LEAF_BATCH: usize = 2;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    const LEAF_BATCH: usize = SIMD_BATCH;
+    let mut out_bufs: [Vec<u64>; SIMD_BATCH] =
+        core::array::from_fn(|i| if i < LEAF_BATCH { vec![0u64; lhat_words] } else { Vec::new() });
     let mut idxs = [0usize; SIMD_BATCH];
     let mut batch_seeds = [[0u8; MAX_SEED_BYTES]; SIMD_BATCH];
     let mut active_pos = [0usize; SIMD_BATCH];
 
     let mut jp = 0usize;
     while jp < n {
-        let take = SIMD_BATCH.min(n - jp);
+        let take = LEAF_BATCH.min(n - jp);
         let mut active = 0usize;
         for k in 0..take {
             let real_idx = (jp + k) ^ hidden;
@@ -814,42 +934,135 @@ fn hash_system_statement(
     h.squeeze(out);
 }
 
-/// Derive `hash_rows` polynomial-hash evaluation power tables `pows[r][k] = s_r^(k+1)` from `chall1`.
-fn derive_hash_pows(chall1: &[u8], hash_rows: usize, num_blocks: usize) -> Vec<Vec<BinExt>> {
-    let mut xof = Ts128::new(b"dsig-slab/micro-voleith/uhash");
-    xof.absorb(chall1);
-    (0..hash_rows)
-        .map(|_| {
-            let s = xof.squeeze_ext();
-            let mut pows = Vec::with_capacity(num_blocks);
-            let mut cur = s;
-            for _ in 0..num_blocks {
-                pows.push(cur);
-                cur *= s;
-            }
-            pows
-        })
-        .collect()
+/// Precomputed polynomial universal-hash evaluator (`H_r(x) = sum_k block_k * s_r^(k+1) ^ mask_r`).
+///
+/// On `wasm32 +simd128`, uses 4-way Horner over `[PreparedBinExt; 4]` = `[s_r, s_r^2, s_r^3, s_r^4]`
+/// so all `hash_rows` precomputed tables fit in L1 cache and every column evaluates in one sequential
+/// pass with zero table rebuilding. On native hardware (`PCLMULQDQ` / `PMULL`), uses direct `dot`
+/// over the materialized power table `s_r^(k+1)`.
+struct PolyHashEvaluator {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    s_pows4: Vec<[PreparedBinExt; 4]>,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    num_blocks: usize,
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    pows: Vec<Vec<BinExt>>,
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    blocks_buf: Vec<BinExt>,
 }
 
-/// Evaluate the `GF(2)`-linear polynomial universal hash `H_r(x) = sum_k block_k * s_r^(k+1) ^ mask_r`.
-fn eval_poly_hash(words: &[u64], l_words: usize, pows: &[Vec<BinExt>], blocks_buf: &mut [BinExt]) -> Vec<BinExt> {
-    let num_blocks = blocks_buf.len();
-    for k in 0..num_blocks {
-        let base = k * FIELD_WORDS;
-        let limbs = core::array::from_fn(|l| {
-            if base + l < l_words { GF2_64(words[base + l]) } else { GF2_64::ZERO }
-        });
-        blocks_buf[k] = BinExt(limbs);
+impl PolyHashEvaluator {
+    fn new(chall1: &[u8], hash_rows: usize, num_blocks: usize) -> Self {
+        let mut xof = Ts128::new(b"dsig-slab/micro-voleith/uhash");
+        xof.absorb(chall1);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let s_pows4 = (0..hash_rows)
+                .map(|_| {
+                    let s1 = xof.squeeze_ext();
+                    let s2 = s1 * s1;
+                    let s3 = s2 * s1;
+                    let s4 = s2 * s2;
+                    [
+                        PreparedBinExt::new(&s1),
+                        PreparedBinExt::new(&s2),
+                        PreparedBinExt::new(&s3),
+                        PreparedBinExt::new(&s4),
+                    ]
+                })
+                .collect();
+            Self { s_pows4, num_blocks }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let pows = (0..hash_rows)
+                .map(|_| {
+                    let s = xof.squeeze_ext();
+                    let mut pows = Vec::with_capacity(num_blocks);
+                    let mut cur = s;
+                    for _ in 0..num_blocks {
+                        pows.push(cur);
+                        cur *= s;
+                    }
+                    pows
+                })
+                .collect();
+            Self {
+                pows,
+                blocks_buf: vec![BinExt::ZERO; num_blocks],
+            }
+        }
     }
-    pows.iter()
-        .enumerate()
-        .map(|(r, p)| {
-            let m_off = l_words + r * FIELD_WORDS;
-            let mask = BinExt(core::array::from_fn(|l| GF2_64(words[m_off + l])));
-            dot(p, blocks_buf) ^ mask
-        })
-        .collect()
+
+    #[inline(always)]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn load_block(words: &[u64], l_words: usize, k: usize) -> BinExt {
+        let base = k * FIELD_WORDS;
+        if base + FIELD_WORDS <= l_words {
+            BinExt([
+                GF2_64(words[base]),
+                GF2_64(words[base + 1]),
+                GF2_64(words[base + 2]),
+                GF2_64(words[base + 3]),
+                GF2_64(words[base + 4]),
+            ])
+        } else {
+            BinExt(core::array::from_fn(|l| {
+                if base + l < l_words { GF2_64(words[base + l]) } else { GF2_64::ZERO }
+            }))
+        }
+    }
+
+    fn eval(&mut self, words: &[u64], l_words: usize) -> Vec<BinExt> {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let num_blocks = self.num_blocks;
+            self.s_pows4
+                .iter()
+                .enumerate()
+                .map(|(r, sp4)| {
+                    let mut acc = BinExt::ZERO;
+                    let mut k = num_blocks;
+                    while k % 4 != 0 {
+                        k -= 1;
+                        acc ^= Self::load_block(words, l_words, k);
+                        acc = sp4[0].mul(&acc);
+                    }
+                    while k >= 4 {
+                        k -= 4;
+                        let b0 = Self::load_block(words, l_words, k);
+                        let b1 = Self::load_block(words, l_words, k + 1);
+                        let b2 = Self::load_block(words, l_words, k + 2);
+                        let b3 = Self::load_block(words, l_words, k + 3) ^ acc;
+                        acc = dot4_prepared(sp4, &[b0, b1, b2, b3]);
+                    }
+                    let m_off = l_words + r * FIELD_WORDS;
+                    let mask = BinExt(core::array::from_fn(|l| GF2_64(words[m_off + l])));
+                    acc ^ mask
+                })
+                .collect()
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let num_blocks = self.blocks_buf.len();
+            for k in 0..num_blocks {
+                let base = k * FIELD_WORDS;
+                let limbs = core::array::from_fn(|l| {
+                    if base + l < l_words { GF2_64(words[base + l]) } else { GF2_64::ZERO }
+                });
+                self.blocks_buf[k] = BinExt(limbs);
+            }
+            self.pows
+                .iter()
+                .enumerate()
+                .map(|(r, p)| {
+                    let m_off = l_words + r * FIELD_WORDS;
+                    let mask = BinExt(core::array::from_fn(|l| GF2_64(words[m_off + l])));
+                    dot(p, &self.blocks_buf) ^ mask
+                })
+                .collect()
+        }
+    }
 }
 
 /// Canonical 320-bit `GF(2)` basis of `BinExt`: `basis[64 * limb + bit]` has bit `bit` in `limb`.
@@ -884,20 +1097,45 @@ fn transpose_vole_to_wires<S: AsRef<[u64]>>(cols: &[S], n_words: usize, delta_li
     wires
 }
 
+#[inline(always)]
+fn xor_binext(dst: &mut BinExt, src: &BinExt) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let d_ptr = dst.0.as_mut_ptr().cast::<u64>();
+        let s_ptr = src.0.as_ptr().cast::<u64>();
+        // SAFETY: `BinExt` holds 5 contiguous `GF2_64` (`u64`) limbs (40 bytes).
+        unsafe {
+            let d0 = v128_load(d_ptr.cast());
+            let s0 = v128_load(s_ptr.cast());
+            v128_store(d_ptr.cast(), v128_xor(d0, s0));
+            let d1 = v128_load(d_ptr.add(2).cast());
+            let s1 = v128_load(s_ptr.add(2).cast());
+            v128_store(d_ptr.add(2).cast(), v128_xor(d1, s1));
+        }
+        dst.0[4].0 ^= src.0[4].0;
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        *dst ^= *src;
+    }
+}
+
 #[inline]
 fn apply_shift_xor_ext(op: ShiftOp, src: &[BinExt], dst: &mut [BinExt; 64]) {
     debug_assert_eq!(src.len(), 64);
     match op {
         ShiftOp::Id => {
             for b in 0..64 {
-                dst[b] ^= src[b];
+                xor_binext(&mut dst[b], &src[b]);
             }
         }
         ShiftOp::Sll(s) => {
             let s = s as usize;
             if s < 64 {
                 for b in s..64 {
-                    dst[b] ^= src[b - s];
+                    xor_binext(&mut dst[b], &src[b - s]);
                 }
             }
         }
@@ -905,14 +1143,14 @@ fn apply_shift_xor_ext(op: ShiftOp, src: &[BinExt], dst: &mut [BinExt; 64]) {
             let s = s as usize;
             if s < 64 {
                 for b in 0..64 - s {
-                    dst[b] ^= src[b + s];
+                    xor_binext(&mut dst[b], &src[b + s]);
                 }
             }
         }
         other => {
             for b in 0..64 {
                 if let Some(sb) = other.src_bit(b) {
-                    dst[b] ^= src[sb];
+                    xor_binext(&mut dst[b], &src[sb]);
                 }
             }
         }
@@ -937,8 +1175,10 @@ fn quicksilver_prove(
     witness: &[u64],
     v_wires: &[BinExt],
     chi: BinExt,
+    delta_limbs: usize,
 ) -> (BinExt, BinExt) {
     let (chi64, chi_pow64) = chi_powers_64(chi);
+    let chi64_prep: [PreparedBinExt; 64] = core::array::from_fn(|b| PreparedBinExt::new(&chi64[b]));
     let mut total_a0 = BinExt::ZERO;
     let mut total_a1 = BinExt::ZERO;
     let mut row_scale = BinExt::ONE;
@@ -950,19 +1190,18 @@ fn quicksilver_prove(
     let mut a1_buf = [BinExt::ZERO; 64];
 
     let mut accum_row = |wa: u64, wb: u64, va: &[BinExt; 64], vb: &[BinExt; 64], vc: &[BinExt; 64]| {
-        mul_slice(va, vb, &mut prod);
-        let r0 = dot(&chi64, &prod);
+        mul_slice_narrow(va, vb, &mut prod, delta_limbs);
         for b in 0..64 {
             let mut acc = vc[b];
             if ((wa >> b) & 1) == 1 {
-                acc ^= vb[b];
+                xor_binext(&mut acc, &vb[b]);
             }
             if ((wb >> b) & 1) == 1 {
-                acc ^= va[b];
+                xor_binext(&mut acc, &va[b]);
             }
             a1_buf[b] = acc;
         }
-        let r1 = dot(&chi64, &a1_buf);
+        let [r0, r1] = dot2_prepared(&chi64_prep, &prod, &a1_buf);
         total_a0 ^= row_scale * r0;
         total_a1 ^= row_scale * r1;
         row_scale *= chi_pow64;
@@ -1004,7 +1243,7 @@ fn quicksilver_prove(
     }
 
     for &(w_idx, _pub_val) in pub_io {
-        let r1 = dot(&chi64, &v_wires[w_idx * 64..(w_idx + 1) * 64]);
+        let r1 = dot_prepared(&chi64_prep, &v_wires[w_idx * 64..(w_idx + 1) * 64]);
         total_a1 ^= row_scale * r1;
         row_scale *= chi_pow64;
     }
@@ -1013,15 +1252,21 @@ fn quicksilver_prove(
 }
 
 /// Verifier QuickSilver evaluation over all block rows, flat rows, and `pub_io` pins of `system`.
+///
+/// Factors the global `delta` scalar out of the per-row and `pub_io` linear terms:
+/// `sum_row row_scale * dot(chi64, qa*qb + delta*qc) = sum_row row_scale * dot(chi64, qa*qb) + delta * sum_row row_scale * dot(chi64, qc)`.
 fn quicksilver_verify(
     system: &WordSystem,
     pub_io: &[(usize, u64)],
     q_wires: &[BinExt],
     delta: BinExt,
     chi: BinExt,
+    delta_limbs: usize,
 ) -> BinExt {
     let (chi64, chi_pow64) = chi_powers_64(chi);
-    let mut total_q = BinExt::ZERO;
+    let chi64_prep: [PreparedBinExt; 64] = core::array::from_fn(|b| PreparedBinExt::new(&chi64[b]));
+    let mut total_q_quad = BinExt::ZERO;
+    let mut total_q_lin = BinExt::ZERO;
     let mut row_scale = BinExt::ONE;
 
     let mut qa = [BinExt::ZERO; 64];
@@ -1059,9 +1304,10 @@ fn quicksilver_verify(
                         }
                     }
                 }
-                mul_slice(&qa, &qb, &mut prod);
-                mul_add_slice(delta, &qc, &mut prod);
-                total_q ^= row_scale * dot(&chi64, &prod);
+                mul_slice_narrow(&qa, &qb, &mut prod, delta_limbs);
+                let [rq, rl] = dot2_prepared(&chi64_prep, &prod, &qc);
+                total_q_quad ^= row_scale * rq;
+                total_q_lin ^= row_scale * rl;
                 row_scale *= chi_pow64;
             }
         }
@@ -1078,9 +1324,10 @@ fn quicksilver_verify(
                 apply_shift_xor_ext(term.shift_op(), &q_wires[w_idx * 64..(w_idx + 1) * 64], dst);
             }
         }
-        mul_slice(&qa, &qb, &mut prod);
-        mul_add_slice(delta, &qc, &mut prod);
-        total_q ^= row_scale * dot(&chi64, &prod);
+        mul_slice_narrow(&qa, &qb, &mut prod, delta_limbs);
+        let [rq, rl] = dot2_prepared(&chi64_prep, &prod, &qc);
+        total_q_quad ^= row_scale * rq;
+        total_q_lin ^= row_scale * rl;
         row_scale *= chi_pow64;
     }
 
@@ -1089,12 +1336,12 @@ fn quicksilver_verify(
         for b in 0..64 {
             qc[b] = if ((pub_val >> b) & 1) == 1 { slice[b] ^ delta } else { slice[b] };
         }
-        scale_slice(delta, &qc, &mut prod);
-        total_q ^= row_scale * dot(&chi64, &prod);
+        let rl = dot_prepared(&chi64_prep, &qc);
+        total_q_lin ^= row_scale * rl;
         row_scale *= chi_pow64;
     }
 
-    total_q
+    total_q_quad ^ (delta * total_q_lin)
 }
 
 #[inline]
@@ -1329,9 +1576,8 @@ impl MicroVoleithProver {
         c1_h.squeeze(&mut chall1);
 
         // 4. Universal-hash VOLE consistency check (`u_tilde`, `h_V`).
-        let pows = derive_hash_pows(&chall1, hash_rows, num_blocks);
-        let mut blocks_buf = vec![BinExt::ZERO; num_blocks];
-        let u_tilde = eval_poly_hash(u0, l_words, &pows, &mut blocks_buf);
+        let mut poly_hash = PolyHashEvaluator::new(&chall1, hash_rows, num_blocks);
+        let u_tilde = poly_hash.eval(u0, l_words);
 
         let mut all_v_cols: Vec<&Vec<u64>> = Vec::with_capacity(profile.n_delta());
         for (_, _, _, v_cols) in &tree_results {
@@ -1341,7 +1587,7 @@ impl MicroVoleithProver {
         }
         let mut hv_hasher = Ts128::new(b"mv/hv");
         for col in &all_v_cols {
-            let v_tilde = eval_poly_hash(col, l_words, &pows, &mut blocks_buf);
+            let v_tilde = poly_hash.eval(col, l_words);
             for e in v_tilde {
                 hv_hasher.absorb_ext(e);
             }
@@ -1370,7 +1616,8 @@ impl MicroVoleithProver {
 
         // 6. Transpose `V` columns to per-wire `BinExt` tags and run 64-wide SIMD QuickSilver.
         let v_wires = transpose_vole_to_wires(&all_v_cols, l_words, profile.delta_limbs());
-        let (total_a0, total_a1) = quicksilver_prove(system, pub_io, witness, &v_wires, chi);
+        let (total_a0, total_a1) =
+            quicksilver_prove(system, pub_io, witness, &v_wires, chi, profile.delta_limbs());
 
         let basis = binext_basis_320();
         let u_star = BinExt(core::array::from_fn(|l| GF2_64(u0[word_count + l])));
@@ -1507,13 +1754,12 @@ impl MicroVoleithProver {
         let mut chall1 = vec![0u8; com_bytes];
         c1_h.squeeze(&mut chall1);
 
-        let pows = derive_hash_pows(&chall1, hash_rows, num_blocks);
-        let mut blocks_buf = vec![BinExt::ZERO; num_blocks];
+        let mut poly_hash = PolyHashEvaluator::new(&chall1, hash_rows, num_blocks);
         let mut all_q_cols: Vec<Vec<u64>> = Vec::with_capacity(profile.n_delta());
         let mut hv_hasher = Ts128::new(b"mv/hv");
         for (t, (_, q_cols)) in rebuilt.into_iter().enumerate() {
             for (b, col) in q_cols.into_iter().enumerate() {
-                let mut v_tilde = eval_poly_hash(&col, l_words, &pows, &mut blocks_buf);
+                let mut v_tilde = poly_hash.eval(&col, l_words);
                 if ((hidden[t] >> b) & 1) == 1 {
                     for (vt, &ut) in v_tilde.iter_mut().zip(&proof.u_tilde) {
                         *vt ^= ut;
@@ -1562,7 +1808,7 @@ impl MicroVoleithProver {
             x.absorb(&chall2);
             x.squeeze_ext()
         };
-        let total_q = quicksilver_verify(system, pub_io, &q_wires, delta, chi);
+        let total_q = quicksilver_verify(system, pub_io, &q_wires, delta, chi, profile.delta_limbs());
         let basis = binext_basis_320();
         let q_star = dot(&basis, &q_wires[64 * word_count..64 * word_count + FIELD_BITS]);
         let lhs = total_q ^ q_star;

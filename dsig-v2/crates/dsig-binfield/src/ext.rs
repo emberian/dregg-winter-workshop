@@ -568,6 +568,9 @@ macro_rules! dispatch {
             // SAFETY: PMULL was detected.
             return unsafe { pmull::$f($($arg),*) };
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        return unsafe { wasm_simd128::$f($($arg),*) };
+        #[allow(unreachable_code)]
         // SAFETY: the portable backend needs no CPU feature.
         unsafe { portable::$f($($arg),*) }
     }};
@@ -606,6 +609,498 @@ impl Backend for Portable {
 }
 
 kernels!(portable, Portable);
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_simd {
+    use core::arch::wasm32::*;
+
+    use super::{Backend, BinExt, GF2_64};
+    use crate::clmul::wasm_clmul::{
+        PreparedGf64Wasm, clmul_square_v128, clmul64_pair_v128, clmul64_v128, nibbles_v128,
+        reduce_pair_v128,
+    };
+
+    /// Delayed-shift plane-major accumulator: 5 limbs x 9 unshifted byte planes (`0` shifts inside
+    /// `dot_prepared` / `dot2_prepared` / `dot4_prepared`; shifted and reduced ONCE at the end).
+    pub(super) type Raw9Acc = [[v128; 9]; 5];
+
+    #[inline(always)]
+    pub(super) fn raw9_zero() -> Raw9Acc {
+        [[u64x2_splat(0); 9]; 5]
+    }
+
+    #[inline(always)]
+    pub(super) fn reduce5_v128(x: [v128; 5]) -> BinExt {
+        let r01 = reduce_pair_v128(x[0], x[1]);
+        let r23 = reduce_pair_v128(x[2], x[3]);
+        let r4 = reduce_pair_v128(x[4], x[4]);
+        BinExt([
+            GF2_64(u64x2_extract_lane::<0>(r01)),
+            GF2_64(u64x2_extract_lane::<1>(r01)),
+            GF2_64(u64x2_extract_lane::<0>(r23)),
+            GF2_64(u64x2_extract_lane::<1>(r23)),
+            GF2_64(u64x2_extract_lane::<0>(r4)),
+        ])
+    }
+
+    #[inline(always)]
+    pub(super) fn reduce5_raw9(acc: Raw9Acc) -> BinExt {
+        reduce5_v128([
+            PreparedGf64Wasm::fold_raw9_to_v128(acc[0]),
+            PreparedGf64Wasm::fold_raw9_to_v128(acc[1]),
+            PreparedGf64Wasm::fold_raw9_to_v128(acc[2]),
+            PreparedGf64Wasm::fold_raw9_to_v128(acc[3]),
+            PreparedGf64Wasm::fold_raw9_to_v128(acc[4]),
+        ])
+    }
+
+    /// Precomputed plane-major 15-table Karatsuba5 `i8x16_swizzle` multiplier for a fixed `BinExt`
+    /// operand: stores `planes[k][0..15]` contiguously per byte plane `k in 0..9` (built from 5
+    /// base `PreparedGf64Wasm` transposes + 10 XORs), delaying all 14 byte shifts per limb until
+    /// final reduction.
+    #[derive(Clone, Copy)]
+    pub(super) struct PreparedBinExtWasm {
+        planes: [[v128; 15]; 9],
+    }
+
+    impl PreparedBinExtWasm {
+        #[inline]
+        pub(super) fn new(a: &BinExt) -> Self {
+            let p0 = PreparedGf64Wasm::new(a.0[0].0);
+            let p1 = PreparedGf64Wasm::new(a.0[1].0);
+            let p2 = PreparedGf64Wasm::new(a.0[2].0);
+            let p3 = PreparedGf64Wasm::new(a.0[3].0);
+            let p4 = PreparedGf64Wasm::new(a.0[4].0);
+            let planes = core::array::from_fn(|k| {
+                let l0 = p0.lut_plane(k);
+                let l1 = p1.lut_plane(k);
+                let l2 = p2.lut_plane(k);
+                let l3 = p3.lut_plane(k);
+                let l4 = p4.lut_plane(k);
+                [
+                    l0,
+                    l1,
+                    l2,
+                    l3,
+                    l4,
+                    v128_xor(l0, l1),
+                    v128_xor(l0, l2),
+                    v128_xor(l0, l3),
+                    v128_xor(l0, l4),
+                    v128_xor(l1, l2),
+                    v128_xor(l1, l3),
+                    v128_xor(l1, l4),
+                    v128_xor(l2, l3),
+                    v128_xor(l2, l4),
+                    v128_xor(l3, l4),
+                ]
+            });
+            Self { planes }
+        }
+
+        /// Accumulate `self * b` into `acc` across all 9 byte planes with ZERO shifts!
+        #[inline(always)]
+        pub(super) fn mul_acc_raw9(&self, b: &BinExt, acc: &mut Raw9Acc) {
+            let b0 = nibbles_v128(b.0[0].0);
+            let b1 = nibbles_v128(b.0[1].0);
+            let b2 = nibbles_v128(b.0[2].0);
+            let b3 = nibbles_v128(b.0[3].0);
+            let b4 = nibbles_v128(b.0[4].0);
+            let bn = [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                v128_xor(b0, b1),
+                v128_xor(b0, b2),
+                v128_xor(b0, b3),
+                v128_xor(b0, b4),
+                v128_xor(b1, b2),
+                v128_xor(b1, b3),
+                v128_xor(b1, b4),
+                v128_xor(b2, b3),
+                v128_xor(b2, b4),
+                v128_xor(b3, b4),
+            ];
+
+            for k in 0..9 {
+                let pl = &self.planes[k];
+                let d0 = i8x16_swizzle(pl[0], bn[0]);
+                let d1 = i8x16_swizzle(pl[1], bn[1]);
+                let d2 = i8x16_swizzle(pl[2], bn[2]);
+                let d3 = i8x16_swizzle(pl[3], bn[3]);
+                let d4 = i8x16_swizzle(pl[4], bn[4]);
+                let p01 = i8x16_swizzle(pl[5], bn[5]);
+                let p02 = i8x16_swizzle(pl[6], bn[6]);
+                let p03 = i8x16_swizzle(pl[7], bn[7]);
+                let p04 = i8x16_swizzle(pl[8], bn[8]);
+                let p12 = i8x16_swizzle(pl[9], bn[9]);
+                let p13 = i8x16_swizzle(pl[10], bn[10]);
+                let p14 = i8x16_swizzle(pl[11], bn[11]);
+                let p23 = i8x16_swizzle(pl[12], bn[12]);
+                let p24 = i8x16_swizzle(pl[13], bn[13]);
+                let p34 = i8x16_swizzle(pl[14], bn[14]);
+
+                let d01 = v128_xor(d0, d1);
+                let d23 = v128_xor(d2, d3);
+                let d0123 = v128_xor(d01, d23);
+                let p14_23 = v128_xor(p14, p23);
+
+                acc[0][k] = v128_xor(acc[0][k], v128_xor(p14_23, d0123));
+                acc[1][k] = v128_xor(acc[1][k], v128_xor(v128_xor(p01, p24), v128_xor(d0123, d4)));
+                acc[2][k] = v128_xor(
+                    acc[2][k],
+                    v128_xor(v128_xor(p02, p34), v128_xor(p14_23, v128_xor(d0, d4))),
+                );
+                acc[3][k] = v128_xor(acc[3][k], v128_xor(v128_xor(p03, p12), v128_xor(p24, d01)));
+                acc[4][k] = v128_xor(
+                    acc[4][k],
+                    v128_xor(v128_xor(p04, p13), v128_xor(p34, v128_xor(d01, d2))),
+                );
+            }
+        }
+
+        /// Accumulate `self * s` (`s: GF2_64`) into `acc` with ZERO shifts!
+        #[inline(always)]
+        pub(super) fn mul_gf64_acc_raw9(&self, s: u64, acc: &mut Raw9Acc) {
+            let sn = nibbles_v128(s);
+            for k in 0..9 {
+                let pl = &self.planes[k];
+                acc[0][k] = v128_xor(acc[0][k], i8x16_swizzle(pl[0], sn));
+                acc[1][k] = v128_xor(acc[1][k], i8x16_swizzle(pl[1], sn));
+                acc[2][k] = v128_xor(acc[2][k], i8x16_swizzle(pl[2], sn));
+                acc[3][k] = v128_xor(acc[3][k], i8x16_swizzle(pl[3], sn));
+                acc[4][k] = v128_xor(acc[4][k], i8x16_swizzle(pl[4], sn));
+            }
+        }
+
+        #[inline(always)]
+        pub(super) fn mul(&self, b: &BinExt) -> BinExt {
+            let mut acc = raw9_zero();
+            self.mul_acc_raw9(b, &mut acc);
+            reduce5_raw9(acc)
+        }
+
+        #[inline(always)]
+        pub(super) fn mul_gf64(&self, s: u64) -> BinExt {
+            let mut acc = raw9_zero();
+            self.mul_gf64_acc_raw9(s, &mut acc);
+            reduce5_raw9(acc)
+        }
+    }
+
+    /// 15-product Karatsuba5 over `GF(2^64)[Y]/(Y^5+Y^2+1)` via 7 pairs of 2-wide
+    /// `u64x2_extmul_{low,high}_u32x4` carryless multiplies (`clmul64_pair_v128`) + 1 tail `clmul64_v128`.
+    #[inline]
+    pub(super) fn mul_unreduced_v128(a: &BinExt, b: &BinExt) -> [v128; 5] {
+        let (a0, a1, a2, a3, a4) = (a.0[0].0, a.0[1].0, a.0[2].0, a.0[3].0, a.0[4].0);
+        let (b0, b1, b2, b3, b4) = (b.0[0].0, b.0[1].0, b.0[2].0, b.0[3].0, b.0[4].0);
+
+        let (d0, d1) = clmul64_pair_v128(a0, b0, a1, b1);
+        let (d2, d3) = clmul64_pair_v128(a2, b2, a3, b3);
+        let (d4, p01) = clmul64_pair_v128(a4, b4, a0 ^ a1, b0 ^ b1);
+        let (p02, p03) = clmul64_pair_v128(a0 ^ a2, b0 ^ b2, a0 ^ a3, b0 ^ b3);
+        let (p04, p12) = clmul64_pair_v128(a0 ^ a4, b0 ^ b4, a1 ^ a2, b1 ^ b2);
+        let (p13, p14) = clmul64_pair_v128(a1 ^ a3, b1 ^ b3, a1 ^ a4, b1 ^ b4);
+        let (p23, p24) = clmul64_pair_v128(a2 ^ a3, b2 ^ b3, a2 ^ a4, b2 ^ b4);
+        let p34 = clmul64_v128(a3 ^ a4, b3 ^ b4);
+
+        let d01 = v128_xor(d0, d1);
+        let d23 = v128_xor(d2, d3);
+        let d0123 = v128_xor(d01, d23);
+        let p14_23 = v128_xor(p14, p23);
+
+        [
+            v128_xor(p14_23, d0123),
+            v128_xor(v128_xor(p01, p24), v128_xor(d0123, d4)),
+            v128_xor(v128_xor(p02, p34), v128_xor(p14_23, v128_xor(d0, d4))),
+            v128_xor(v128_xor(p03, p12), v128_xor(p24, d01)),
+            v128_xor(v128_xor(p04, p13), v128_xor(p34, v128_xor(d01, d2))),
+        ]
+    }
+
+    /// 4x4 limb multiply (`a.0[4] == 0 && b.0[4] == 0`) via 9-product 2-level Karatsuba using
+    /// 4× `clmul64_pair_v128` + 1× `clmul64_v128` (zero shuffles, zero spills!).
+    #[inline]
+    pub(super) fn mul_limbs4_v128(a: &BinExt, b: &BinExt) -> [v128; 5] {
+        let (a0, a1, a2, a3) = (a.0[0].0, a.0[1].0, a.0[2].0, a.0[3].0);
+        let (b0, b1, b2, b3) = (b.0[0].0, b.0[1].0, b.0[2].0, b.0[3].0);
+        let (am0, am1) = (a0 ^ a2, a1 ^ a3);
+        let (bm0, bm1) = (b0 ^ b2, b1 ^ b3);
+
+        let (l0, l2) = clmul64_pair_v128(a0, b0, a1, b1);
+        let (lm, h0) = clmul64_pair_v128(a0 ^ a1, b0 ^ b1, a2, b2);
+        let (h2, hm) = clmul64_pair_v128(a3, b3, a2 ^ a3, b2 ^ b3);
+        let (m0, m2) = clmul64_pair_v128(am0, bm0, am1, bm1);
+        let mm = clmul64_v128(am0 ^ am1, bm0 ^ bm1);
+
+        let l1 = v128_xor(lm, v128_xor(l0, l2));
+        let h1 = v128_xor(hm, v128_xor(h0, h2));
+        let m1 = v128_xor(mm, v128_xor(m0, m2));
+
+        let k0 = v128_xor(m0, v128_xor(l0, h0));
+        let k1 = v128_xor(m1, v128_xor(l1, h1));
+        let k2 = v128_xor(m2, v128_xor(l2, h2));
+
+        [
+            v128_xor(l0, h1),
+            v128_xor(l1, h2),
+            v128_xor(v128_xor(l2, k0), h1),
+            v128_xor(k1, h2),
+            v128_xor(k2, h0),
+        ]
+    }
+
+    /// 2x2 limb multiply (`a.0[2..5] == 0 && b.0[2..5] == 0`) via 3-product Karatsuba.
+    #[inline]
+    pub(super) fn mul_limbs2_v128(a: &BinExt, b: &BinExt) -> [v128; 5] {
+        let (a0, a1) = (a.0[0].0, a.0[1].0);
+        let (b0, b1) = (b.0[0].0, b.0[1].0);
+        let (l0, l2) = clmul64_pair_v128(a0, b0, a1, b1);
+        let lm = clmul64_v128(a0 ^ a1, b0 ^ b1);
+        let l1 = v128_xor(lm, v128_xor(l0, l2));
+        let z = u64x2_splat(0);
+        [l0, l1, l2, z, z]
+    }
+
+    pub(super) struct WasmSimd128;
+
+    impl Backend for WasmSimd128 {
+        type Acc = [v128; 5];
+        #[inline(always)]
+        unsafe fn zero() -> Self::Acc {
+            [u64x2_splat(0); 5]
+        }
+        #[inline(always)]
+        unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc {
+            [
+                v128_xor(x[0], y[0]),
+                v128_xor(x[1], y[1]),
+                v128_xor(x[2], y[2]),
+                v128_xor(x[3], y[3]),
+                v128_xor(x[4], y[4]),
+            ]
+        }
+        #[inline(always)]
+        unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
+            mul_unreduced_v128(a, b)
+        }
+        #[inline(always)]
+        unsafe fn mul_gf64(a: &BinExt, s: u64) -> Self::Acc {
+            let (p0, p1) = clmul64_pair_v128(a.0[0].0, s, a.0[1].0, s);
+            let (p2, p3) = clmul64_pair_v128(a.0[2].0, s, a.0[3].0, s);
+            let p4 = clmul64_v128(a.0[4].0, s);
+            [p0, p1, p2, p3, p4]
+        }
+        #[inline(always)]
+        unsafe fn square(a: &BinExt) -> Self::Acc {
+            let s0 = clmul_square_v128(a.0[0].0);
+            let s1 = clmul_square_v128(a.0[1].0);
+            let s2 = clmul_square_v128(a.0[2].0);
+            let s3 = clmul_square_v128(a.0[3].0);
+            let s4 = clmul_square_v128(a.0[4].0);
+            [v128_xor(s0, s4), s3, v128_xor(s1, s4), v128_xor(s3, s4), s2]
+        }
+        #[inline(always)]
+        unsafe fn reduce(x: Self::Acc) -> BinExt {
+            reduce5_v128(x)
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_simd128 {
+    use super::wasm_simd::{PreparedBinExtWasm, WasmSimd128, raw9_zero, reduce5_raw9, reduce5_v128};
+    use super::*;
+
+    pub(super) unsafe fn mul(a: &BinExt, b: &BinExt) -> BinExt {
+        unsafe { mul_with::<WasmSimd128>(a, b) }
+    }
+    pub(super) unsafe fn mul_gf64(a: &BinExt, s: GF2_64) -> BinExt {
+        unsafe { mul_gf64_with::<WasmSimd128>(a, s) }
+    }
+    pub(super) unsafe fn square(a: &BinExt) -> BinExt {
+        unsafe { square_with::<WasmSimd128>(a) }
+    }
+    pub(super) unsafe fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
+        unsafe { dot_with::<WasmSimd128>(a, b) }
+    }
+    pub(super) unsafe fn dot_gf64(a: &[BinExt], b: &[GF2_64]) -> BinExt {
+        unsafe { dot_gf64_with::<WasmSimd128>(a, b) }
+    }
+    pub(super) unsafe fn pair_products(a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+        unsafe { pair_products_with::<WasmSimd128>(a, b) }
+    }
+    pub(super) unsafe fn fold(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+        if dst.len() >= 16 {
+            let pr = PreparedBinExtWasm::new(&r);
+            for (out, p) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                let diff = xor_limbs(&p[0], &p[1]);
+                *out = xor_limbs(&p[0], &pr.mul(&diff));
+            }
+        } else {
+            unsafe { fold_with::<WasmSimd128>(src, r, dst) }
+        }
+    }
+    pub(super) unsafe fn scale(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+        if dst.len() >= 16 {
+            let ps = PreparedBinExtWasm::new(&s);
+            for (out, x) in dst.iter_mut().zip(src) {
+                *out = ps.mul(x);
+            }
+        } else {
+            unsafe { scale_with::<WasmSimd128>(s, src, dst) }
+        }
+    }
+    pub(super) unsafe fn mul_add(s: BinExt, src: &[BinExt], dst: &mut [BinExt]) {
+        if dst.len() >= 16 {
+            let ps = PreparedBinExtWasm::new(&s);
+            for (out, x) in dst.iter_mut().zip(src) {
+                *out = xor_limbs(out, &ps.mul(x));
+            }
+        } else {
+            unsafe { mul_add_with::<WasmSimd128>(s, src, dst) }
+        }
+    }
+    pub(super) unsafe fn pair_products_c02(a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
+        unsafe { pair_products_c02_with::<WasmSimd128>(a, b) }
+    }
+    pub(super) unsafe fn pair_products_c02_gf64(a: &[BinExt], b: &[GF2_64]) -> [BinExt; 2] {
+        unsafe { pair_products_c02_gf64_with::<WasmSimd128>(a, b) }
+    }
+    pub(super) unsafe fn pair_dot_diff(a0: &[BinExt], a1: &[BinExt], b0: &[BinExt], b1: &[BinExt]) -> [BinExt; 2] {
+        unsafe { pair_dot_diff_with::<WasmSimd128>(a0, a1, b0, b1) }
+    }
+    pub(super) unsafe fn pair_dot_diff_gf64(
+        a0: &[BinExt],
+        a1: &[BinExt],
+        b0: &[GF2_64],
+        b1: &[GF2_64],
+    ) -> [BinExt; 2] {
+        unsafe { pair_dot_diff_gf64_with::<WasmSimd128>(a0, a1, b0, b1) }
+    }
+    pub(super) unsafe fn weighted_pair_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
+        unsafe { weighted_pair_products_with::<WasmSimd128>(w, a, b) }
+    }
+    pub(super) unsafe fn weighted_pair_products_01inf(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> [BinExt; 3] {
+        unsafe { weighted_pair_products_01inf_with::<WasmSimd128>(w, a, b) }
+    }
+    pub(super) unsafe fn weighted_zerocheck_t0_tinf(
+        w: &[BinExt],
+        a: &[BinExt],
+        b: &[BinExt],
+        c: &[BinExt],
+    ) -> [BinExt; 2] {
+        unsafe { weighted_zerocheck_t0_tinf_with::<WasmSimd128>(w, a, b, c) }
+    }
+    pub(super) unsafe fn weighted_diff_products(w: &[BinExt], a: &[BinExt], b: &[BinExt]) -> BinExt {
+        unsafe { weighted_diff_products_with::<WasmSimd128>(w, a, b) }
+    }
+    pub(super) unsafe fn mul_gf64_add(s: BinExt, src: &[GF2_64], dst: &mut [BinExt]) {
+        if dst.len() >= 16 {
+            let ps = PreparedBinExtWasm::new(&s);
+            for (d, g) in dst.iter_mut().zip(src) {
+                *d = xor_limbs(d, &ps.mul_gf64(g.0));
+            }
+        } else {
+            unsafe { mul_gf64_add_with::<WasmSimd128>(s, src, dst) }
+        }
+    }
+    pub(super) unsafe fn fold_gf64(src: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
+        if dst.len() >= 16 {
+            let pr = PreparedBinExtWasm::new(&r);
+            for (out, p) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                let mut v = pr.mul_gf64(p[0].0 ^ p[1].0);
+                v.0[0].0 ^= p[0].0;
+                *out = v;
+            }
+        } else {
+            unsafe { fold_gf64_with::<WasmSimd128>(src, r, dst) }
+        }
+    }
+    pub(super) unsafe fn fold_pair(src0: &[BinExt], src1: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+        if dst.len() >= 16 {
+            let pr = PreparedBinExtWasm::new(&r);
+            for i in 0..dst.len() {
+                let diff = xor_limbs(&src0[i], &src1[i]);
+                dst[i] = xor_limbs(&src0[i], &pr.mul(&diff));
+            }
+        } else {
+            unsafe { fold_pair_with::<WasmSimd128>(src0, src1, r, dst) }
+        }
+    }
+    pub(super) unsafe fn fold_pair_gf64(src0: &[GF2_64], src1: &[GF2_64], r: BinExt, dst: &mut [BinExt]) {
+        if dst.len() >= 16 {
+            let pr = PreparedBinExtWasm::new(&r);
+            for i in 0..dst.len() {
+                let mut v = pr.mul_gf64(src0[i].0 ^ src1[i].0);
+                v.0[0].0 ^= src0[i].0;
+                dst[i] = v;
+            }
+        } else {
+            unsafe { fold_pair_gf64_with::<WasmSimd128>(src0, src1, r, dst) }
+        }
+    }
+    pub(super) unsafe fn dot2_shared_lhs(a: &[BinExt], b0: &[BinExt], b1: &[BinExt]) -> [BinExt; 2] {
+        unsafe { dot2_shared_lhs_with::<WasmSimd128>(a, b0, b1) }
+    }
+    pub(super) unsafe fn dot3_shared_lhs(
+        a: &[BinExt],
+        b0: &[BinExt],
+        b1: &[BinExt],
+        b2: &[BinExt],
+    ) -> [BinExt; 3] {
+        unsafe { dot3_shared_lhs_with::<WasmSimd128>(a, b0, b1, b2) }
+    }
+    pub(super) unsafe fn coset_fold_ext(
+        src: &[BinExt],
+        r: BinExt,
+        lut: &[[GF2_64; 256]; 4],
+        j_start: usize,
+        dst: &mut [BinExt],
+    ) {
+        if dst.len() >= 16 {
+            let pr = PreparedBinExtWasm::new(&r);
+            for (k, (out, p)) in dst.iter_mut().zip(src.chunks_exact(2)).enumerate() {
+                let jb = ((j_start + k) as u32).to_le_bytes();
+                let tw = lut[0][jb[0] as usize].0
+                    ^ lut[1][jb[1] as usize].0
+                    ^ lut[2][jb[2] as usize].0
+                    ^ lut[3][jb[3] as usize].0;
+                let diff = xor_limbs(&p[0], &p[1]);
+                let pr_v = pr.mul(&diff);
+                let tw_v = reduce5_v128(unsafe { WasmSimd128::mul_gf64(&diff, tw) });
+                *out = xor_limbs(&p[0], &xor_limbs(&pr_v, &tw_v));
+            }
+        } else {
+            unsafe { coset_fold_ext_with::<WasmSimd128>(src, r, lut, j_start, dst) }
+        }
+    }
+    pub(super) unsafe fn lerp_gf64_ext(
+        s_a: BinExt,
+        a: &[GF2_64],
+        s_b: BinExt,
+        b: &[BinExt],
+        dst: &mut [BinExt],
+    ) {
+        if dst.len() >= 16 {
+            let psa = PreparedBinExtWasm::new(&s_a);
+            let psb = PreparedBinExtWasm::new(&s_b);
+            for i in 0..dst.len() {
+                let mut acc = raw9_zero();
+                psa.mul_gf64_acc_raw9(a[i].0, &mut acc);
+                psb.mul_acc_raw9(&b[i], &mut acc);
+                dst[i] = reduce5_raw9(acc);
+            }
+        } else {
+            unsafe { lerp_gf64_ext_with::<WasmSimd128>(s_a, a, s_b, b, dst) }
+        }
+    }
+    pub(super) unsafe fn mul_slice(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
+        unsafe { mul_slice_with::<WasmSimd128>(a, b, dst) }
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 mod x86_simd {
@@ -2944,6 +3439,250 @@ pub fn mul_slice(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt]) {
     dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
     dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
     dispatch!(mul_slice(a, b, dst))
+}
+
+/// Elementwise `dst[i] = a[i] * b[i]` where the caller publicly guarantees `a[i].0[active_limbs..]`
+/// and `b[i].0[active_limbs..]` are identically zero (`active_limbs` is public, e.g., `2` for
+/// 128-bit VOLE or `4` for 256-bit QROM VOLE).
+pub fn mul_slice_narrow(a: &[BinExt], b: &[BinExt], dst: &mut [BinExt], active_limbs: usize) {
+    assert!(a.len() == dst.len() && b.len() == dst.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        match active_limbs {
+            0..=2 => {
+                dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+                dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 3 * dst.len() as u64);
+                for i in 0..dst.len() {
+                    dst[i] = wasm_simd::reduce5_v128(wasm_simd::mul_limbs2_v128(&a[i], &b[i]));
+                }
+                return;
+            }
+            3..=4 => {
+                dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+                dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 9 * dst.len() as u64);
+                for i in 0..dst.len() {
+                    dst[i] = wasm_simd::reduce5_v128(wasm_simd::mul_limbs4_v128(&a[i], &b[i]));
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    let _ = active_limbs;
+    mul_slice(a, b, dst);
+}
+
+/// Precomputed [`BinExt`] left-hand operand optimized for repeated multiplications against varying
+/// right-hand operands (e.g., QuickSilver `chi^b` vectors and universal-hash keys).
+///
+/// On `wasm32 +simd128`, caches the 15 byte-transposed 4-bit nibble `i8x16_swizzle` lookup tables
+/// (built once via 5 transposes + 10 XORs), turning every subsequent `BinExt` multiply into pure
+/// register-only `i8x16_swizzle` lookups with zero table reconstruction. On native ISAs with
+/// hardware `PCLMULQDQ` / `PMULL`, wraps [`BinExt`] directly with zero overhead.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(all(target_arch = "wasm32", target_feature = "simd128")), repr(transparent))]
+pub struct PreparedBinExt {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    inner: wasm_simd::PreparedBinExtWasm,
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    raw: BinExt,
+}
+
+impl PreparedBinExt {
+    #[inline]
+    pub fn new(a: &BinExt) -> Self {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            Self {
+                inner: wasm_simd::PreparedBinExtWasm::new(a),
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            Self { raw: *a }
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul(&self, b: &BinExt) -> BinExt {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 1);
+            dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15);
+            self.inner.mul(b)
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            self.raw * *b
+        }
+    }
+}
+
+/// `sum_i a[i] * b[i]` with precomputed left-hand operands `a`.
+pub fn dot_prepared(a: &[PreparedBinExt], b: &[BinExt]) -> BinExt {
+    assert_eq!(a.len(), b.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * a.len() as u64);
+        let mut acc = wasm_simd::raw9_zero();
+        for (pa, y) in a.iter().zip(b) {
+            pa.inner.mul_acc_raw9(y, &mut acc);
+        }
+        wasm_simd::reduce5_raw9(acc)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        // SAFETY: `PreparedBinExt` is a single `BinExt` field on non-`wasm32+simd128`.
+        let raw_a: &[BinExt] = unsafe { core::slice::from_raw_parts(a.as_ptr().cast::<BinExt>(), a.len()) };
+        dot(raw_a, b)
+    }
+}
+
+/// `[sum_i a[i] * b0[i], sum_i a[i] * b1[i]]` with precomputed shared left-hand operands `a`.
+pub fn dot2_prepared(a: &[PreparedBinExt], b0: &[BinExt], b1: &[BinExt]) -> [BinExt; 2] {
+    assert!(a.len() == b0.len() && a.len() == b1.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 2 * a.len() as u64);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 30 * a.len() as u64);
+        let (mut c0, mut c1) = (wasm_simd::raw9_zero(), wasm_simd::raw9_zero());
+        for i in 0..a.len() {
+            let pa = &a[i].inner;
+            pa.mul_acc_raw9(&b0[i], &mut c0);
+            pa.mul_acc_raw9(&b1[i], &mut c1);
+        }
+        [wasm_simd::reduce5_raw9(c0), wasm_simd::reduce5_raw9(c1)]
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let raw_a: &[BinExt] = unsafe { core::slice::from_raw_parts(a.as_ptr().cast::<BinExt>(), a.len()) };
+        dot2_shared_lhs(raw_a, b0, b1)
+    }
+}
+
+/// Evaluate `sum_{j=0}^{3} b[j] * s_pows4[j]` with a single final shift-fold and reduction.
+#[inline(always)]
+pub fn dot4_prepared(s_pows4: &[PreparedBinExt; 4], b: &[BinExt; 4]) -> BinExt {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 4);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 60);
+        let mut acc = wasm_simd::raw9_zero();
+        s_pows4[0].inner.mul_acc_raw9(&b[0], &mut acc);
+        s_pows4[1].inner.mul_acc_raw9(&b[1], &mut acc);
+        s_pows4[2].inner.mul_acc_raw9(&b[2], &mut acc);
+        s_pows4[3].inner.mul_acc_raw9(&b[3], &mut acc);
+        wasm_simd::reduce5_raw9(acc)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        dot_prepared(s_pows4, b)
+    }
+}
+
+/// Bit-exact runtime self-check verifying `wasm32 +simd128` carryless multiply (`clmul64_wasm_simd128`
+/// and `clmul64_nibble_swizzle_wasm_simd128`) and `WasmSimd128` / `PreparedBinExt` / `mul_slice_narrow`
+/// kernels against scalar [`clmul_imul`] and `Portable` `BinExt` arithmetic.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub fn wasm_simd128_parity_selfcheck() -> bool {
+    use crate::clmul::{clmul_portable, clmul64_nibble_swizzle_wasm_simd128, clmul64_wasm_simd128};
+    use dsig_field::rng::SplitMix64;
+
+    let edges = [0u64, 1, 2, 3, 7, 15, 0xFFFF_FFFF, 1u64 << 61, 1u64 << 62, 1u64 << 63, u64::MAX];
+    for &a in &edges {
+        for &b in &edges {
+            let want = clmul_imul(a, b);
+            if want != clmul_portable(a, b)
+                || clmul64_wasm_simd128(a, b) != want
+                || clmul64_nibble_swizzle_wasm_simd128(a, b) != want
+            {
+                return false;
+            }
+        }
+    }
+    let mut rng = SplitMix64::new(0x51D1_2800);
+    for _ in 0..2_048 {
+        let (a, b) = (rng.next_u64(), rng.next_u64());
+        let want = clmul_imul(a, b);
+        if clmul64_wasm_simd128(a, b) != want || clmul64_nibble_swizzle_wasm_simd128(a, b) != want {
+            return false;
+        }
+    }
+    let rand_ext = |rng: &mut SplitMix64| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+    let n = 36usize;
+    let a: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+    let b: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+    let c: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
+    let g: Vec<GF2_64> = (0..n).map(|_| GF2_64(rng.next_u64())).collect();
+    let s = rand_ext(&mut rng);
+
+    // Verify dynamic `WasmSimd128` vs `Portable` on `mul`, `mul_gf64`, `square`, `dot`, `scale`, `fold`, `mul_add`.
+    unsafe {
+        for i in 0..n {
+            if wasm_simd128::mul(&a[i], &b[i]) != portable::mul(&a[i], &b[i])
+                || wasm_simd128::mul_gf64(&a[i], g[i]) != portable::mul_gf64(&a[i], g[i])
+                || wasm_simd128::square(&a[i]) != portable::square(&a[i])
+            {
+                return false;
+            }
+        }
+        if wasm_simd128::dot(&a, &b) != portable::dot(&a, &b) {
+            return false;
+        }
+        let mut out_w = vec![BinExt::ZERO; n];
+        let mut out_p = vec![BinExt::ZERO; n];
+        wasm_simd128::scale(s, &b, &mut out_w);
+        portable::scale(s, &b, &mut out_p);
+        if out_w != out_p {
+            return false;
+        }
+        let mut add_w = a.clone();
+        let mut add_p = a.clone();
+        wasm_simd128::mul_add(s, &b, &mut add_w);
+        portable::mul_add(s, &b, &mut add_p);
+        if add_w != add_p {
+            return false;
+        }
+        let mut fold_w = vec![BinExt::ZERO; n / 2];
+        let mut fold_p = vec![BinExt::ZERO; n / 2];
+        wasm_simd128::fold(&a, s, &mut fold_w);
+        portable::fold(&a, s, &mut fold_p);
+        if fold_w != fold_p {
+            return false;
+        }
+        // Verify plane-major delayed-shift `PreparedBinExt`: `mul`, `dot_prepared`, `dot2_prepared`, `dot4_prepared`.
+        let pa: Vec<PreparedBinExt> = a.iter().map(PreparedBinExt::new).collect();
+        if dot_prepared(&pa, &b) != portable::dot(&a, &b) {
+            return false;
+        }
+        let [d0, d1] = dot2_prepared(&pa, &b, &c);
+        if d0 != portable::dot(&a, &b) || d1 != portable::dot(&a, &c) {
+            return false;
+        }
+        let p4 = [pa[0], pa[1], pa[2], pa[3]];
+        let b4 = [b[0], b[1], b[2], b[3]];
+        if dot4_prepared(&p4, &b4) != portable::dot(&a[..4], &b[..4]) {
+            return false;
+        }
+        // Verify narrow-limb `mul_slice_narrow` at 2 limbs (Fast128) and 4 limbs (Qrom128).
+        for active in [2usize, 4usize] {
+            let mut a_nar = a.clone();
+            let mut b_nar = b.clone();
+            for x in a_nar.iter_mut().chain(b_nar.iter_mut()) {
+                for l in active..5 {
+                    x.0[l] = GF2_64::ZERO;
+                }
+            }
+            let mut got = vec![BinExt::ZERO; n];
+            let mut want = vec![BinExt::ZERO; n];
+            mul_slice_narrow(&a_nar, &b_nar, &mut got, active);
+            portable::mul_slice(&a_nar, &b_nar, &mut want);
+            if got != want {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

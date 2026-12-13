@@ -1,5 +1,6 @@
 //! Carryless `64 x 64 -> 128`-bit multiplication over `GF(2)[X]` and runtime-cached SIMD
-//! dispatch (`avx512+vpclmulqdq`, `vpclmulqdq+avx2`, `pclmulqdq+avx2`, `pclmulqdq`, `aarch64 pmull`).
+//! dispatch (`avx512+vpclmulqdq`, `vpclmulqdq+avx2`, `pclmulqdq+avx2`, `pclmulqdq`, `aarch64 pmull`,
+//! `wasm32 simd128` `i8x16_swizzle` 4-bit nibble LUT).
 
 use std::sync::OnceLock;
 
@@ -108,6 +109,8 @@ pub(crate) enum SimdLevel {
     Pclmul,
     #[cfg(target_arch = "aarch64")]
     ArmPmull,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    WasmSimd128,
     Portable,
 }
 
@@ -139,6 +142,9 @@ pub(crate) fn simd_level() -> SimdLevel {
                 return SimdLevel::ArmPmull;
             }
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        return SimdLevel::WasmSimd128;
+        #[allow(unreachable_code)]
         SimdLevel::Portable
     })
 }
@@ -238,11 +244,339 @@ unsafe fn clmul_arm(a: u64, b: u64) -> u128 {
     core::arch::aarch64::vmull_p64(a, b)
 }
 
+/// Constant-time `wasm32` `+simd128` 4-bit nibble lookup table for carryless multiplication over
+/// `GF(2)[X]` using register-only `i8x16_swizzle` (zero secret-dependent memory loads).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) mod wasm_clmul {
+    use core::arch::wasm32::*;
+
+    const NIB_MASK: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+    const T8_C0: v128 = u8x16(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    const T8_C1: v128 = u8x16(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const T8_C2: v128 = u8x16(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    const SQ_NIB_LUT: v128 = u8x16(
+        0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
+        0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
+    );
+
+    /// Split a `u64` into `[even_nibbles, odd_nibbles]` (8 low nibbles in lane 0, 8 high nibbles in lane 1).
+    #[inline(always)]
+    pub(crate) fn nibbles_v128(b: u64) -> v128 {
+        u64x2(b & NIB_MASK, (b >> 4) & NIB_MASK)
+    }
+
+    /// Combine split `([even_lo, odd_lo], [even_hi, odd_hi])` into `[lo, hi]` `v128` in registers.
+    #[inline(always)]
+    pub(crate) fn combine_split_v128(acc_lo: v128, acc_hi: v128) -> v128 {
+        let even = i64x2_shuffle::<0, 2>(acc_lo, acc_hi);
+        let odd = i64x2_shuffle::<1, 3>(acc_lo, acc_hi);
+        let odd_shl4 = i64x2_shl(odd, 4);
+        let carry = i64x2_shuffle::<2, 0>(u64x2_shr(odd, 60), u64x2_splat(0));
+        v128_xor(v128_xor(even, odd_shl4), carry)
+    }
+
+    /// Combine split `([even_lo, odd_lo], [even_hi, odd_hi])` into a `u128`.
+    #[inline(always)]
+    pub(crate) fn combine_split_u128(acc_lo: v128, acc_hi: v128) -> u128 {
+        let v = combine_split_v128(acc_lo, acc_hi);
+        (u64x2_extract_lane::<0>(v) as u128) | ((u64x2_extract_lane::<1>(v) as u128) << 64)
+    }
+
+    /// Reduce two 128-bit polynomials `[lo_a, hi_a]` and `[lo_b, hi_b]` modulo `X^64 + X^4 + X^3 + X + 1`.
+    #[inline(always)]
+    pub(crate) fn reduce_pair_v128(a: v128, b: v128) -> v128 {
+        let l = i64x2_shuffle::<0, 2>(a, b);
+        let h = i64x2_shuffle::<1, 3>(a, b);
+        let g = v128_xor(
+            v128_xor(h, u64x2_shr(h, 63)),
+            v128_xor(u64x2_shr(h, 61), u64x2_shr(h, 60)),
+        );
+        let lg = v128_xor(l, g);
+        let g13 = v128_xor(i64x2_shl(g, 1), i64x2_shl(g, 3));
+        v128_xor(v128_xor(lg, g13), i64x2_shl(g, 4))
+    }
+
+    /// Bit-interleaved `64 -> 128` carryless squaring `a * a` in 3 `v128` instructions.
+    #[inline(always)]
+    pub(crate) fn clmul_square_v128(a: u64) -> v128 {
+        let lo_n = i8x16_swizzle(SQ_NIB_LUT, u64x2(a & NIB_MASK, 0));
+        let hi_n = i8x16_swizzle(SQ_NIB_LUT, u64x2((a >> 4) & NIB_MASK, 0));
+        i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(lo_n, hi_n)
+    }
+
+    /// Byte-transposed 4-bit nibble lookup table `lut[k][u] = byte_k((a as u128) * u)` (`k = 0..9`,
+    /// `u = 0..16`). Built purely in `v128` registers (zero memory loads) and reusable across
+    /// arbitrarily many right-hand operands at 9 `i8x16_swizzle` instructions per `64 x 64 -> 128` product.
+    #[derive(Clone, Copy)]
+    pub(crate) struct PreparedGf64Wasm {
+        lut: [v128; 9],
+    }
+
+    impl PreparedGf64Wasm {
+        #[inline]
+        pub(crate) fn new(a: u64) -> Self {
+            // 16-entry nibble multiples in low 64 bits (bytes 0..8); byte 8 depends only on `a >> 61`.
+            let t0 = u64x2_splat(0);
+            let t1 = u64x2(a, 0);
+            let t2 = u64x2(a << 1, 0);
+            let t3 = v128_xor(t2, t1);
+            let t4 = u64x2(a << 2, 0);
+            let t5 = v128_xor(t4, t1);
+            let t6 = v128_xor(t4, t2);
+            let t7 = v128_xor(t6, t1);
+            let t8 = u64x2(a << 3, 0);
+            let t9 = v128_xor(t8, t1);
+            let t10 = v128_xor(t8, t2);
+            let t11 = v128_xor(t8, t3);
+            let t12 = v128_xor(t8, t4);
+            let t13 = v128_xor(t8, t5);
+            let t14 = v128_xor(t8, t6);
+            let t15 = v128_xor(t8, t7);
+
+            // 16x8 byte transpose in 4 stages (32 shuffles -> 8 column vectors `lut[0..8]`).
+            let s1_0 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(t0, t1);
+            let s1_1 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(t2, t3);
+            let s1_2 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(t4, t5);
+            let s1_3 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(t6, t7);
+            let s1_4 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(t8, t9);
+            let s1_5 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(t10, t11);
+            let s1_6 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(t12, t13);
+            let s1_7 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(t14, t15);
+
+            let s2_l0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(s1_0, s1_1);
+            let s2_h0 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(s1_0, s1_1);
+            let s2_l1 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(s1_2, s1_3);
+            let s2_h1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(s1_2, s1_3);
+            let s2_l2 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(s1_4, s1_5);
+            let s2_h2 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(s1_4, s1_5);
+            let s2_l3 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(s1_6, s1_7);
+            let s2_h3 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(s1_6, s1_7);
+
+            let s3_01_0 = i32x4_shuffle::<0, 4, 1, 5>(s2_l0, s2_l1);
+            let s3_23_0 = i32x4_shuffle::<2, 6, 3, 7>(s2_l0, s2_l1);
+            let s3_45_0 = i32x4_shuffle::<0, 4, 1, 5>(s2_h0, s2_h1);
+            let s3_67_0 = i32x4_shuffle::<2, 6, 3, 7>(s2_h0, s2_h1);
+
+            let s3_01_1 = i32x4_shuffle::<0, 4, 1, 5>(s2_l2, s2_l3);
+            let s3_23_1 = i32x4_shuffle::<2, 6, 3, 7>(s2_l2, s2_l3);
+            let s3_45_1 = i32x4_shuffle::<0, 4, 1, 5>(s2_h2, s2_h3);
+            let s3_67_1 = i32x4_shuffle::<2, 6, 3, 7>(s2_h2, s2_h3);
+
+            let lut0 = i64x2_shuffle::<0, 2>(s3_01_0, s3_01_1);
+            let lut1 = i64x2_shuffle::<1, 3>(s3_01_0, s3_01_1);
+            let lut2 = i64x2_shuffle::<0, 2>(s3_23_0, s3_23_1);
+            let lut3 = i64x2_shuffle::<1, 3>(s3_23_0, s3_23_1);
+            let lut4 = i64x2_shuffle::<0, 2>(s3_45_0, s3_45_1);
+            let lut5 = i64x2_shuffle::<1, 3>(s3_45_0, s3_45_1);
+            let lut6 = i64x2_shuffle::<0, 2>(s3_67_0, s3_67_1);
+            let lut7 = i64x2_shuffle::<1, 3>(s3_67_0, s3_67_1);
+
+            let m0 = i8x16_splat(0i8.wrapping_sub(((a >> 61) & 1) as i8));
+            let m1 = i8x16_splat(0i8.wrapping_sub(((a >> 62) & 1) as i8));
+            let m2 = i8x16_splat(0i8.wrapping_sub(((a >> 63) & 1) as i8));
+            let lut8 = v128_xor(
+                v128_and(T8_C0, m0),
+                v128_xor(v128_and(T8_C1, m1), v128_and(T8_C2, m2)),
+            );
+
+            Self {
+                lut: [lut0, lut1, lut2, lut3, lut4, lut5, lut6, lut7, lut8],
+            }
+        }
+
+        /// Return the 16-entry nibble table for byte plane `k in 0..9`.
+        #[inline(always)]
+        pub(crate) fn lut_plane(&self, k: usize) -> v128 {
+            self.lut[k]
+        }
+
+        /// Fold 9 accumulated unshifted byte-plane vectors `r[0..9]` into `[lo, hi]` `v128` once!
+        #[inline(always)]
+        pub(crate) fn fold_raw9_to_v128(r: [v128; 9]) -> v128 {
+            let lo01 = v128_xor(r[0], i64x2_shl(r[1], 8));
+            let lo23 = v128_xor(i64x2_shl(r[2], 16), i64x2_shl(r[3], 24));
+            let lo45 = v128_xor(i64x2_shl(r[4], 32), i64x2_shl(r[5], 40));
+            let lo67 = v128_xor(i64x2_shl(r[6], 48), i64x2_shl(r[7], 56));
+            let acc_lo = v128_xor(v128_xor(lo01, lo23), v128_xor(lo45, lo67));
+
+            let hi12 = v128_xor(u64x2_shr(r[1], 56), u64x2_shr(r[2], 48));
+            let hi34 = v128_xor(u64x2_shr(r[3], 40), u64x2_shr(r[4], 32));
+            let hi56 = v128_xor(u64x2_shr(r[5], 24), u64x2_shr(r[6], 16));
+            let hi78 = v128_xor(u64x2_shr(r[7], 8), r[8]);
+            let acc_hi = v128_xor(v128_xor(hi12, hi34), v128_xor(hi56, hi78));
+            combine_split_v128(acc_lo, acc_hi)
+        }
+
+        /// Compute `a * b` in split `([even_lo, odd_lo], [even_hi, odd_hi])` form via 9 `i8x16_swizzle`s.
+        #[inline(always)]
+        pub(crate) fn mul_nibbles_split(&self, b_nib: v128) -> (v128, v128) {
+            let r0 = i8x16_swizzle(self.lut[0], b_nib);
+            let r1 = i8x16_swizzle(self.lut[1], b_nib);
+            let r2 = i8x16_swizzle(self.lut[2], b_nib);
+            let r3 = i8x16_swizzle(self.lut[3], b_nib);
+            let r4 = i8x16_swizzle(self.lut[4], b_nib);
+            let r5 = i8x16_swizzle(self.lut[5], b_nib);
+            let r6 = i8x16_swizzle(self.lut[6], b_nib);
+            let r7 = i8x16_swizzle(self.lut[7], b_nib);
+            let r8 = i8x16_swizzle(self.lut[8], b_nib);
+
+            let lo01 = v128_xor(r0, i64x2_shl(r1, 8));
+            let lo23 = v128_xor(i64x2_shl(r2, 16), i64x2_shl(r3, 24));
+            let lo45 = v128_xor(i64x2_shl(r4, 32), i64x2_shl(r5, 40));
+            let lo67 = v128_xor(i64x2_shl(r6, 48), i64x2_shl(r7, 56));
+            let acc_lo = v128_xor(v128_xor(lo01, lo23), v128_xor(lo45, lo67));
+
+            let hi12 = v128_xor(u64x2_shr(r1, 56), u64x2_shr(r2, 48));
+            let hi34 = v128_xor(u64x2_shr(r3, 40), u64x2_shr(r4, 32));
+            let hi56 = v128_xor(u64x2_shr(r5, 24), u64x2_shr(r6, 16));
+            let hi78 = v128_xor(u64x2_shr(r7, 8), r8);
+            let acc_hi = v128_xor(v128_xor(hi12, hi34), v128_xor(hi56, hi78));
+            (acc_lo, acc_hi)
+        }
+
+        #[inline(always)]
+        pub(crate) fn mul_v128(&self, b: u64) -> v128 {
+            let (lo, hi) = self.mul_nibbles_split(nibbles_v128(b));
+            combine_split_v128(lo, hi)
+        }
+
+        #[inline(always)]
+        pub(crate) fn mul_u64(&self, b: u64) -> u128 {
+            let (lo, hi) = self.mul_nibbles_split(nibbles_v128(b));
+            combine_split_u128(lo, hi)
+        }
+    }
+
+    const M0_32: v128 = u32x4(0x1111_1111, 0x1111_1111, 0x1111_1111, 0x1111_1111);
+    const M1_32: v128 = u32x4(0x2222_2222, 0x2222_2222, 0x2222_2222, 0x2222_2222);
+    const M2_32: v128 = u32x4(0x4444_4444, 0x4444_4444, 0x4444_4444, 0x4444_4444);
+    const M3_32: v128 = u32x4(0x8888_8888, 0x8888_8888, 0x8888_8888, 0x8888_8888);
+    const M0_64: v128 = u64x2(0x1111_1111_1111_1111, 0x1111_1111_1111_1111);
+    const M1_64: v128 = u64x2(0x2222_2222_2222_2222, 0x2222_2222_2222_2222);
+    const M2_64: v128 = u64x2(0x4444_4444_4444_4444, 0x4444_4444_4444_4444);
+    const M3_64: v128 = u64x2(0x8888_8888_8888_8888, 0x8888_8888_8888_8888);
+
+    /// Two simultaneous `32 x 32 -> 64` carryless products in the low two `u32` lanes using
+    /// single-instruction `u64x2_extmul_low_u32x4` (`umull` on ARM64 / `pmuludq` on x86-64).
+    #[inline(always)]
+    fn clmul32_x2_low(x: v128, y: v128) -> v128 {
+        let (x0, x1, x2, x3) = (v128_and(x, M0_32), v128_and(x, M1_32), v128_and(x, M2_32), v128_and(x, M3_32));
+        let (y0, y1, y2, y3) = (v128_and(y, M0_32), v128_and(y, M1_32), v128_and(y, M2_32), v128_and(y, M3_32));
+        let z0 = v128_xor(
+            v128_xor(u64x2_extmul_low_u32x4(x0, y0), u64x2_extmul_low_u32x4(x1, y3)),
+            v128_xor(u64x2_extmul_low_u32x4(x2, y2), u64x2_extmul_low_u32x4(x3, y1)),
+        );
+        let z1 = v128_xor(
+            v128_xor(u64x2_extmul_low_u32x4(x0, y1), u64x2_extmul_low_u32x4(x1, y0)),
+            v128_xor(u64x2_extmul_low_u32x4(x2, y3), u64x2_extmul_low_u32x4(x3, y2)),
+        );
+        let z2 = v128_xor(
+            v128_xor(u64x2_extmul_low_u32x4(x0, y2), u64x2_extmul_low_u32x4(x1, y1)),
+            v128_xor(u64x2_extmul_low_u32x4(x2, y0), u64x2_extmul_low_u32x4(x3, y3)),
+        );
+        let z3 = v128_xor(
+            v128_xor(u64x2_extmul_low_u32x4(x0, y3), u64x2_extmul_low_u32x4(x1, y2)),
+            v128_xor(u64x2_extmul_low_u32x4(x2, y1), u64x2_extmul_low_u32x4(x3, y0)),
+        );
+        v128_or(
+            v128_or(v128_and(z0, M0_64), v128_and(z1, M1_64)),
+            v128_or(v128_and(z2, M2_64), v128_and(z3, M3_64)),
+        )
+    }
+
+    /// Two simultaneous `32 x 32 -> 64` carryless products in the high two `u32` lanes using
+    /// `u64x2_extmul_high_u32x4`.
+    #[inline(always)]
+    fn clmul32_x2_high(x: v128, y: v128) -> v128 {
+        let (x0, x1, x2, x3) = (v128_and(x, M0_32), v128_and(x, M1_32), v128_and(x, M2_32), v128_and(x, M3_32));
+        let (y0, y1, y2, y3) = (v128_and(y, M0_32), v128_and(y, M1_32), v128_and(y, M2_32), v128_and(y, M3_32));
+        let z0 = v128_xor(
+            v128_xor(u64x2_extmul_high_u32x4(x0, y0), u64x2_extmul_high_u32x4(x1, y3)),
+            v128_xor(u64x2_extmul_high_u32x4(x2, y2), u64x2_extmul_high_u32x4(x3, y1)),
+        );
+        let z1 = v128_xor(
+            v128_xor(u64x2_extmul_high_u32x4(x0, y1), u64x2_extmul_high_u32x4(x1, y0)),
+            v128_xor(u64x2_extmul_high_u32x4(x2, y3), u64x2_extmul_high_u32x4(x3, y2)),
+        );
+        let z2 = v128_xor(
+            v128_xor(u64x2_extmul_high_u32x4(x0, y2), u64x2_extmul_high_u32x4(x1, y1)),
+            v128_xor(u64x2_extmul_high_u32x4(x2, y0), u64x2_extmul_high_u32x4(x3, y3)),
+        );
+        let z3 = v128_xor(
+            v128_xor(u64x2_extmul_high_u32x4(x0, y3), u64x2_extmul_high_u32x4(x1, y2)),
+            v128_xor(u64x2_extmul_high_u32x4(x2, y1), u64x2_extmul_high_u32x4(x3, y0)),
+        );
+        v128_or(
+            v128_or(v128_and(z0, M0_64), v128_and(z1, M1_64)),
+            v128_or(v128_and(z2, M2_64), v128_and(z3, M3_64)),
+        )
+    }
+
+    /// Two simultaneous `64 x 64 -> 128` carryless products `(a * b, c * d)` as `v128` `[lo, hi]`
+    /// via 2-wide Karatsuba over `u64x2_extmul_{low,high}_u32x4` (24 SIMD `umull`/`pmuludq` ops
+    /// per `clmul64`, zero shuffles, zero register spills).
+    #[inline(always)]
+    pub(crate) fn clmul64_pair_v128(a: u64, b: u64, c: u64, d: u64) -> (v128, v128) {
+        let (a0, a1) = (a as u32, (a >> 32) as u32);
+        let (b0, b1) = (b as u32, (b >> 32) as u32);
+        let (c0, c1) = (c as u32, (c >> 32) as u32);
+        let (d0, d1) = (d as u32, (d >> 32) as u32);
+        let vx = u32x4(a0, a1, a0 ^ a1, c0 ^ c1);
+        let vy = u32x4(b0, b1, b0 ^ b1, d0 ^ d1);
+        let lh_ab = clmul32_x2_low(vx, vy);
+        let mid_ab_cd = clmul32_x2_high(vx, vy);
+        let lh_cd = clmul32_x2_low(u32x4(c0, c1, 0, 0), u32x4(d0, d1, 0, 0));
+
+        let lo_ab = u64x2_extract_lane::<0>(lh_ab);
+        let hi_ab = u64x2_extract_lane::<1>(lh_ab);
+        let mid_ab = u64x2_extract_lane::<0>(mid_ab_cd) ^ lo_ab ^ hi_ab;
+        let res_ab = u64x2(lo_ab ^ (mid_ab << 32), hi_ab ^ (mid_ab >> 32));
+
+        let lo_cd = u64x2_extract_lane::<0>(lh_cd);
+        let hi_cd = u64x2_extract_lane::<1>(lh_cd);
+        let mid_cd = u64x2_extract_lane::<1>(mid_ab_cd) ^ lo_cd ^ hi_cd;
+        let res_cd = u64x2(lo_cd ^ (mid_cd << 32), hi_cd ^ (mid_cd >> 32));
+        (res_ab, res_cd)
+    }
+
+    /// Single `64 x 64 -> 128` carryless product as `v128` `[lo, hi]` via `u64x2_extmul_low_u32x4`
+    /// + scalar middle Karatsuba term.
+    #[inline(always)]
+    pub(crate) fn clmul64_v128(a: u64, b: u64) -> v128 {
+        let (a0, a1) = (a as u32, (a >> 32) as u32);
+        let (b0, b1) = (b as u32, (b >> 32) as u32);
+        let lh = clmul32_x2_low(u32x4(a0, a1, 0, 0), u32x4(b0, b1, 0, 0));
+        let lo = u64x2_extract_lane::<0>(lh);
+        let hi = u64x2_extract_lane::<1>(lh);
+        let mid = super::clmul32_imul((a0 ^ a1) as u64, (b0 ^ b1) as u64) ^ lo ^ hi;
+        u64x2(lo ^ (mid << 32), hi ^ (mid >> 32))
+    }
+}
+
+/// Constant-time `wasm32` `+simd128` carryless `64 x 64 -> 128` multiply (verified bit-identical
+/// to [`clmul_imul`] / [`clmul_portable`]).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+pub fn clmul64_wasm_simd128(a: u64, b: u64) -> u128 {
+    use core::arch::wasm32::*;
+    let v = wasm_clmul::clmul64_v128(a, b);
+    (u64x2_extract_lane::<0>(v) as u128) | ((u64x2_extract_lane::<1>(v) as u128) << 64)
+}
+
+/// Constant-time `wasm32` `+simd128` carryless `64 x 64 -> 128` multiply via `i8x16_swizzle`
+/// 4-bit nibble lookup table (used in amortized `PreparedBinExt` / fixed-scalar SIMD kernels).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+pub fn clmul64_nibble_swizzle_wasm_simd128(a: u64, b: u64) -> u128 {
+    wasm_clmul::PreparedGf64Wasm::new(a).mul_u64(b)
+}
+
 /// The implementation [`clmul_u64`] uses.
 pub fn backend() -> Backend {
     #[cfg(any(
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-        all(target_arch = "aarch64", target_feature = "aes")
+        all(target_arch = "aarch64", target_feature = "aes"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     ))]
     return Backend::Inline;
     #[allow(unreachable_code)]
@@ -254,7 +588,8 @@ pub fn backend() -> Backend {
 }
 
 /// Carryless `64 x 64 -> 128` multiplication: `PCLMULQDQ` on `x86_64`, `PMULL` on `aarch64`,
-/// and constant-time table-free [`clmul_imul`] on portable targets.
+/// `i8x16_swizzle` nibble-LUT SIMD on `wasm32 +simd128`, and constant-time table-free
+/// [`clmul_imul`] on portable targets.
 #[inline(always)]
 pub fn clmul_u64(a: u64, b: u64) -> u128 {
     dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 1);
@@ -263,6 +598,8 @@ pub fn clmul_u64(a: u64, b: u64) -> u128 {
         all(target_arch = "aarch64", target_endian = "little", target_feature = "aes")
     ))]
     return clmul_hw_inline(a, b);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return clmul64_wasm_simd128(a, b);
     #[cfg(all(target_arch = "x86_64", not(target_feature = "pclmulqdq")))]
     return match simd_level() {
         SimdLevel::Avx512Vpclmul | SimdLevel::VpclmulAvx2 | SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => {
@@ -279,7 +616,11 @@ pub fn clmul_u64(a: u64, b: u64) -> u128 {
         }
         SimdLevel::Portable => clmul_imul(a, b),
     };
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     return clmul_imul(a, b);
 }
 
@@ -331,7 +672,116 @@ pub(crate) fn additive_fft_chunk(
         }
         return;
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        additive_fft_chunk_wasm(src, out_chunk, p_start, half_bits, half, half_mask, block, lut);
+        return;
+    }
+    #[allow(unreachable_code)]
     additive_fft_chunk_portable(src, out_chunk, p_start, half_bits, half, half_mask, block, lut);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn additive_fft_chunk_wasm(
+    src: &[crate::gf64::GF2_64],
+    out_chunk: &mut [crate::gf64::GF2_64],
+    p_start: usize,
+    half_bits: usize,
+    half: usize,
+    half_mask: usize,
+    block: usize,
+    lut: &[[crate::gf64::GF2_64; 256]; 4],
+) {
+    use core::arch::wasm32::*;
+    use wasm_clmul::{PreparedGf64Wasm, reduce_pair_v128};
+
+    let pairs = out_chunk.len() / 2;
+    // Small-stride rounds (`half` in `{1, 2, 4}`): hoist the 1..4 distinct twiddle tables once.
+    if half <= 4 {
+        let tw_hi = lut[1][0].0 ^ lut[2][0].0 ^ lut[3][0].0;
+        let prep: [PreparedGf64Wasm; 4] = [
+            PreparedGf64Wasm::new(lut[0][0].0 ^ tw_hi),
+            PreparedGf64Wasm::new(lut[0][1.min(half - 1)].0 ^ tw_hi),
+            PreparedGf64Wasm::new(lut[0][2.min(half - 1)].0 ^ tw_hi),
+            PreparedGf64Wasm::new(lut[0][3.min(half - 1)].0 ^ tw_hi),
+        ];
+        let mut k = 0usize;
+        while k + 2 <= pairs {
+            let p0 = p_start + k;
+            let p1 = p0 + 1;
+            let (b0, j0) = (p0 >> half_bits, p0 & half_mask);
+            let (b1, j1) = (p1 >> half_bits, p1 & half_mask);
+            let (base0, base1) = (b0 * block, b1 * block);
+            let o0 = src[base0 + half + j0].0;
+            let o1 = src[base1 + half + j1].0;
+            let prod0 = prep[j0].mul_v128(o0);
+            let prod1 = prep[j1].mul_v128(o1);
+            let red = reduce_pair_v128(prod0, prod1);
+            let lo0 = src[base0 + j0].0 ^ u64x2_extract_lane::<0>(red);
+            let lo1 = src[base1 + j1].0 ^ u64x2_extract_lane::<1>(red);
+            out_chunk[2 * k] = crate::gf64::GF2_64(lo0);
+            out_chunk[2 * k + 1] = crate::gf64::GF2_64(lo0 ^ o0);
+            out_chunk[2 * k + 2] = crate::gf64::GF2_64(lo1);
+            out_chunk[2 * k + 3] = crate::gf64::GF2_64(lo1 ^ o1);
+            k += 2;
+        }
+        if k < pairs {
+            let p = p_start + k;
+            let (b, j) = (p >> half_bits, p & half_mask);
+            let base = b * block;
+            let o = src[base + half + j].0;
+            let prod = crate::gf64::reduce128(prep[j].mul_u64(o));
+            let lo = src[base + j].0 ^ prod;
+            out_chunk[2 * k] = crate::gf64::GF2_64(lo);
+            out_chunk[2 * k + 1] = crate::gf64::GF2_64(lo ^ o);
+        }
+        return;
+    }
+
+    let mut k = 0usize;
+    while k + 2 <= pairs {
+        let p0 = p_start + k;
+        let p1 = p0 + 1;
+        let (b0, j0) = (p0 >> half_bits, p0 & half_mask);
+        let (b1, j1) = (p1 >> half_bits, p1 & half_mask);
+        let (base0, base1) = (b0 * block, b1 * block);
+        let jb0 = (j0 as u32).to_le_bytes();
+        let jb1 = (j1 as u32).to_le_bytes();
+        let tw0 = lut[0][jb0[0] as usize].0
+            ^ lut[1][jb0[1] as usize].0
+            ^ lut[2][jb0[2] as usize].0
+            ^ lut[3][jb0[3] as usize].0;
+        let tw1 = lut[0][jb1[0] as usize].0
+            ^ lut[1][jb1[1] as usize].0
+            ^ lut[2][jb1[2] as usize].0
+            ^ lut[3][jb1[3] as usize].0;
+        let o0 = src[base0 + half + j0].0;
+        let o1 = src[base1 + half + j1].0;
+        let (prod0, prod1) = wasm_clmul::clmul64_pair_v128(tw0, o0, tw1, o1);
+        let red = reduce_pair_v128(prod0, prod1);
+        let lo0 = src[base0 + j0].0 ^ u64x2_extract_lane::<0>(red);
+        let lo1 = src[base1 + j1].0 ^ u64x2_extract_lane::<1>(red);
+        out_chunk[2 * k] = crate::gf64::GF2_64(lo0);
+        out_chunk[2 * k + 1] = crate::gf64::GF2_64(lo0 ^ o0);
+        out_chunk[2 * k + 2] = crate::gf64::GF2_64(lo1);
+        out_chunk[2 * k + 3] = crate::gf64::GF2_64(lo1 ^ o1);
+        k += 2;
+    }
+    if k < pairs {
+        let p = p_start + k;
+        let (b, j) = (p >> half_bits, p & half_mask);
+        let base = b * block;
+        let jb = (j as u32).to_le_bytes();
+        let tw = lut[0][jb[0] as usize].0
+            ^ lut[1][jb[1] as usize].0
+            ^ lut[2][jb[2] as usize].0
+            ^ lut[3][jb[3] as usize].0;
+        let o = src[base + half + j].0;
+        let prod = crate::gf64::reduce128(clmul64_wasm_simd128(tw, o));
+        let lo = src[base + j].0 ^ prod;
+        out_chunk[2 * k] = crate::gf64::GF2_64(lo);
+        out_chunk[2 * k + 1] = crate::gf64::GF2_64(lo ^ o);
+    }
 }
 
 fn additive_fft_chunk_portable(
@@ -1104,6 +1554,12 @@ pub fn gf64_mul_add_slice(
         unsafe { gf64_mul_add_arm(&mut dst[..n], &src[..n], scalar.0) };
         return;
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        gf64_mul_add_wasm(&mut dst[..n], &src[..n], scalar.0);
+        return;
+    }
+    #[allow(unreachable_code)]
     gf64_mul_add_portable(&mut dst[..n], &src[..n], scalar.0);
 }
 
@@ -1144,7 +1600,55 @@ pub fn gf64_scale_slice(dst: &mut [crate::gf64::GF2_64], scalar: crate::gf64::GF
         unsafe { gf64_scale_arm(dst, scalar.0) };
         return;
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        gf64_scale_wasm(dst, scalar.0);
+        return;
+    }
+    #[allow(unreachable_code)]
     gf64_scale_portable(dst, scalar.0);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn gf64_mul_add_wasm(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::GF2_64], scalar: u64) {
+    use core::arch::wasm32::*;
+    use wasm_clmul::{PreparedGf64Wasm, reduce_pair_v128};
+
+    let prep = PreparedGf64Wasm::new(scalar);
+    let n = dst.len();
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let p0 = prep.mul_v128(src[i].0);
+        let p1 = prep.mul_v128(src[i + 1].0);
+        let red = reduce_pair_v128(p0, p1);
+        dst[i].0 ^= u64x2_extract_lane::<0>(red);
+        dst[i + 1].0 ^= u64x2_extract_lane::<1>(red);
+        i += 2;
+    }
+    if i < n {
+        dst[i].0 ^= crate::gf64::reduce128(prep.mul_u64(src[i].0));
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn gf64_scale_wasm(dst: &mut [crate::gf64::GF2_64], scalar: u64) {
+    use core::arch::wasm32::*;
+    use wasm_clmul::{PreparedGf64Wasm, reduce_pair_v128};
+
+    let prep = PreparedGf64Wasm::new(scalar);
+    let n = dst.len();
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let p0 = prep.mul_v128(dst[i].0);
+        let p1 = prep.mul_v128(dst[i + 1].0);
+        let red = reduce_pair_v128(p0, p1);
+        dst[i].0 = u64x2_extract_lane::<0>(red);
+        dst[i + 1].0 = u64x2_extract_lane::<1>(red);
+        i += 2;
+    }
+    if i < n {
+        dst[i].0 = crate::gf64::reduce128(prep.mul_u64(dst[i].0));
+    }
 }
 
 fn gf64_mul_add_portable(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::GF2_64], scalar: u64) {
