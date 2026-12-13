@@ -310,6 +310,7 @@ impl<'a, W: WordWeights> WordStreamOracle<'a, W> {
     }
 
     /// The same oracle, constant time in the table's bits (module docs).
+    #[cfg(test)]
     pub(crate) fn new_ct(bits: PackedBits<'a>, weights: W) -> Self {
         Self { ct: true, ..Self::new(bits, weights) }
     }

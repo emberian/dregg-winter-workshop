@@ -16,17 +16,17 @@
 
 use crate::chain::{ChainClient, RpcChainClient};
 use crate::stream_dispute::{
-    defend_dispute58_with_executor, DisputeTxError, DisputeTxExecutor, StreamModelCommitments,
-    StreamWorkerDefense, Verdict,
+    defend_dispute58_with_executor, step_dispute58_with_executor, DefenseStepOutcome,
+    DisputeTxError, DisputeTxExecutor, StreamModelCommitments, StreamWorkerDefense, Verdict,
 };
 use dreggference_sdk::bond_dispute::{bond_dispute_record_pda, ix_release_bond_dispute};
-use dreggference_sdk::ix_d58_close_dispute;
+use dreggference_sdk::{ix_d58_claim_timeout, ix_d58_close_dispute};
 use dreggference_wire::col_dispute::dispute58::{
     check_state_magic, off, Dispute58Status, DISPUTE58_CLOSED_MAGIC, DISPUTE58_MAGIC, DISPUTE58_STATE_LEN,
 };
 use solana_address::Address;
 use solana_signer::Signer;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -235,6 +235,84 @@ pub fn defend_case<E: DisputeTxExecutor + ?Sized>(
     Ok(verdict)
 }
 
+/// Non-blocking single-turn counterpart to [`defend_case`] used by [`CourtWatcher`]:
+/// answers one ready worker turn, collects an already-exonerated case, or claims an expired
+/// challenger timeout, and returns [`DefenseStepOutcome::WaitingChallenger`] immediately without
+/// blocking whenever a remote challenger holds an unexpired turn.
+pub fn step_case<E: DisputeTxExecutor + ?Sized>(
+    exec: &mut E,
+    program_id: &Address,
+    court_id: &Address,
+    case: &WorkerCase,
+    worker: &dyn Signer,
+    source: &dyn CaseDefenseSource,
+) -> Result<DefenseStepOutcome, String> {
+    let outcome = match case.status {
+        Dispute58Status::SlashWorker => DefenseStepOutcome::Decided(Verdict::SlashWorker),
+        Dispute58Status::ExonerateWorker => DefenseStepOutcome::Decided(Verdict::ExonerateWorker),
+        _ => {
+            let st = exec
+                .account_data(&case.pda)?
+                .ok_or_else(|| format!("Dispute58 case {} disappeared", case.pda))?;
+            if let Some(live) = WorkerCase::from_account(case.pda, &st) {
+                if live.status == Dispute58Status::SlashWorker {
+                    DefenseStepOutcome::Decided(Verdict::SlashWorker)
+                } else if live.status == Dispute58Status::ExonerateWorker {
+                    DefenseStepOutcome::Decided(Verdict::ExonerateWorker)
+                } else if !live.worker_turn() {
+                    let now = exec.current_slot()?;
+                    if now <= live.deadline_slot {
+                        return Ok(DefenseStepOutcome::WaitingChallenger {
+                            deadline_slot: live.deadline_slot,
+                        });
+                    }
+                    let worker_addr = worker.pubkey();
+                    match exec.submit(&[ix_d58_claim_timeout(court_id, &case.pda, &worker_addr)], worker) {
+                        Ok(()) | Err(DisputeTxError::Rejected(_)) => {}
+                        Err(e) => return Err(format!("CLAIM_TIMEOUT(challenger round): {e}")),
+                    }
+                    let after = exec.account_data(&case.pda)?;
+                    match after
+                        .as_deref()
+                        .and_then(|d| WorkerCase::from_account(case.pda, d))
+                        .map(|c| c.status)
+                    {
+                        Some(Dispute58Status::ExonerateWorker) => {
+                            DefenseStepOutcome::Decided(Verdict::ExonerateWorker)
+                        }
+                        Some(Dispute58Status::SlashWorker) => {
+                            DefenseStepOutcome::Decided(Verdict::SlashWorker)
+                        }
+                        _ => DefenseStepOutcome::Progressed,
+                    }
+                } else {
+                    let (defense, model) = source.defense_for_case(&st)?.ok_or_else(|| {
+                        format!(
+                            "no retained defense for Dispute58 case {} (receipt {})",
+                            case.pda,
+                            hex(&case.receipt_digest)
+                        )
+                    })?;
+                    step_dispute58_with_executor(exec, *court_id, case.pda, worker, &defense, &model)?
+                }
+            } else {
+                let (defense, model) = source.defense_for_case(&st)?.ok_or_else(|| {
+                    format!(
+                        "no retained defense for Dispute58 case {} (receipt {})",
+                        case.pda,
+                        hex(&case.receipt_digest)
+                    )
+                })?;
+                step_dispute58_with_executor(exec, *court_id, case.pda, worker, &defense, &model)?
+            }
+        }
+    };
+    if outcome == DefenseStepOutcome::Decided(Verdict::ExonerateWorker) {
+        collect_exoneration(exec, program_id, court_id, case, worker)?;
+    }
+    Ok(outcome)
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -306,6 +384,125 @@ impl Drop for CourtWatcher {
     }
 }
 
+/// Cached terminal verdict for a PDA; always re-checked against live on-chain PDA state before
+/// suppressing dispatch so reorgs, uncollected exonerations, or PDA reuse can never be missed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FinishedCase {
+    receipt_digest: [u8; 32],
+    verdict: Verdict,
+}
+
+/// Recheck live on-chain PDA state before suppressing a cached `finished` entry.
+///
+/// Only suppresses when:
+/// - `case` is cached as `SlashWorker` for the exact same `receipt_digest` AND a fresh on-chain
+///   read of `case.pda` still shows `SlashWorker` with that same `receipt_digest`, OR
+/// - the fresh on-chain read shows `case.pda` is already closed/tombstoned (evicting the cache).
+///
+/// Any live worker-turn case, uncollected `ExonerateWorker` case, changed `receipt_digest`, or
+/// reorged state evicts the cached entry and returns `false` so the watcher defends/collects it.
+fn should_suppress_finished<C: ChainClient + ?Sized>(
+    scanner: &C,
+    case: &WorkerCase,
+    finished: &Mutex<BTreeMap<Address, FinishedCase>>,
+) -> bool {
+    let cached = {
+        let guard = finished.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&case.pda).copied()
+    };
+    let Some(cached) = cached else {
+        return false;
+    };
+    if case.status != Dispute58Status::SlashWorker
+        || cached.verdict != Verdict::SlashWorker
+        || case.receipt_digest != cached.receipt_digest
+    {
+        finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&case.pda);
+        return false;
+    }
+    match scanner.get_account_data(&case.pda) {
+        Ok(Some(data)) => match WorkerCase::from_account(case.pda, &data) {
+            Some(live)
+                if live.status == Dispute58Status::SlashWorker
+                    && live.receipt_digest == cached.receipt_digest =>
+            {
+                true
+            }
+            None => {
+                // Already closed or tombstoned on chain.
+                finished
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&case.pda);
+                true
+            }
+            Some(_) => {
+                // State changed (reorg, reopened PDA, or uncollected exoneration): defend now.
+                finished
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&case.pda);
+                false
+            }
+        },
+        Ok(None) => {
+            finished
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&case.pda);
+            true
+        }
+        Err(_) => {
+            // Fail open on transient RPC error: do not blindly suppress without live confirmation.
+            false
+        }
+    }
+}
+
+/// Filter & reserve the cases ready to dispatch on this scan without letting stalled remote
+/// challengers consume defense threads or starve ready worker turns.
+fn select_dispatchable_cases<C: ChainClient + ?Sized>(
+    scanner: &C,
+    cases: Vec<WorkerCase>,
+    current_slot: Option<u64>,
+    in_flight: &Mutex<BTreeSet<Address>>,
+    finished: &Mutex<BTreeMap<Address, FinishedCase>>,
+    max_parallel: usize,
+) -> Vec<WorkerCase> {
+    let live: BTreeSet<Address> = cases.iter().map(|c| c.pda).collect();
+    finished
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p, _| live.contains(p));
+    let mut selected = Vec::new();
+    for case in cases {
+        if should_suppress_finished(scanner, &case, finished) {
+            continue;
+        }
+        // A remote challenger holding an unexpired turn needs no defense thread yet; skipping it
+        // here keeps all `MAX_PARALLEL_CASES` slots free for ready worker turns and expirations.
+        if !case.worker_turn()
+            && !case.decided()
+            && current_slot.is_some_and(|now| now <= case.deadline_slot)
+        {
+            continue;
+        }
+        let mut busy = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.contains(&case.pda) {
+            continue;
+        }
+        if busy.len() >= max_parallel {
+            break;
+        }
+        busy.insert(case.pda);
+        selected.push(case);
+    }
+    selected
+}
+
 fn watch_loop(
     cfg: CourtWatcherConfig,
     scanner: RpcChainClient,
@@ -316,27 +513,24 @@ fn watch_loop(
 ) {
     let worker_addr = worker.pubkey();
     let in_flight: Arc<Mutex<BTreeSet<Address>>> = Arc::default();
-    // Cases already driven to a verdict this run; pruned to what the scan still sees.
-    let finished: Arc<Mutex<BTreeSet<Address>>> = Arc::default();
+    // Terminal SlashWorker verdicts cached to avoid redundant work; always re-checked against live
+    // on-chain PDA state before suppressing dispatch.
+    let finished: Arc<Mutex<BTreeMap<Address, FinishedCase>>> = Arc::default();
     while !stop.load(Ordering::Relaxed) {
         stats.scans.fetch_add(1, Ordering::Relaxed);
         match list_worker_cases(&scanner, &cfg.court_id, &worker_addr) {
             Ok(cases) => {
-                let live: BTreeSet<Address> = cases.iter().map(|c| c.pda).collect();
-                finished.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| live.contains(p));
-                for case in cases {
-                    if finished.lock().unwrap_or_else(|e| e.into_inner()).contains(&case.pda) {
-                        continue;
-                    }
-                    let mut busy = in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                    if busy.contains(&case.pda) {
-                        continue;
-                    }
-                    if busy.len() >= MAX_PARALLEL_CASES {
-                        break;
-                    }
-                    busy.insert(case.pda);
-                    drop(busy);
+                let current_slot = scanner.get_slot().ok();
+                let to_run = select_dispatchable_cases(
+                    &scanner,
+                    cases,
+                    current_slot,
+                    &in_flight,
+                    &finished,
+                    MAX_PARALLEL_CASES,
+                );
+                for case in to_run {
+                    let pda = case.pda;
                     let job = CaseJob {
                         cfg: cfg.clone(),
                         case,
@@ -350,6 +544,7 @@ fn watch_loop(
                         .name("dispute58-defense".into())
                         .spawn(move || job.run())
                     {
+                        in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&pda);
                         eprintln!("[court-watcher] spawn defense thread: {e}");
                     }
                 }
@@ -374,7 +569,7 @@ struct CaseJob {
     worker: Arc<dyn Signer + Send + Sync>,
     source: Arc<dyn CaseDefenseSource>,
     in_flight: Arc<Mutex<BTreeSet<Address>>>,
-    finished: Arc<Mutex<BTreeSet<Address>>>,
+    finished: Arc<Mutex<BTreeMap<Address, FinishedCase>>>,
     stats: Arc<CourtWatcherStats>,
 }
 
@@ -407,31 +602,35 @@ impl CaseJob {
     /// [`Self::run`] over the executor `connect` opens for `cfg.rpc_url`.
     fn run_with<E: DisputeTxExecutor, F: FnOnce(&str) -> Result<E, String>>(self, connect: F) {
         let pda = self.case.pda;
+        let receipt_digest = self.case.receipt_digest;
         let _guard = InFlightGuard { in_flight: Arc::clone(&self.in_flight), pda };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            connect(&self.cfg.rpc_url)
-                .and_then(|mut exec| {
-                    defend_case(
-                        &mut exec,
-                        &self.cfg.program_id,
-                        &self.cfg.court_id,
-                        &self.case,
-                        &self.worker,
-                        self.source.as_ref(),
-                    )
-                })
+            connect(&self.cfg.rpc_url).and_then(|mut exec| {
+                step_case(
+                    &mut exec,
+                    &self.cfg.program_id,
+                    &self.cfg.court_id,
+                    &self.case,
+                    &self.worker,
+                    self.source.as_ref(),
+                )
+            })
         }))
         .unwrap_or_else(|p| Err(format!("defense panicked: {}", panic_message(p.as_ref()))));
         match result {
-            Ok(verdict) => {
+            Ok(DefenseStepOutcome::Decided(verdict)) => {
                 let counter = match verdict {
                     Verdict::ExonerateWorker => &self.stats.exonerated,
                     Verdict::SlashWorker => &self.stats.slashed,
                 };
                 counter.fetch_add(1, Ordering::Relaxed);
                 eprintln!("[court-watcher] case {pda}: {verdict:?}");
-                self.finished.lock().unwrap_or_else(|e| e.into_inner()).insert(pda);
+                self.finished
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(pda, FinishedCase { receipt_digest, verdict });
             }
+            Ok(DefenseStepOutcome::Progressed | DefenseStepOutcome::WaitingChallenger { .. }) => {}
             Err(e) => {
                 self.stats.defense_errors.fetch_add(1, Ordering::Relaxed);
                 eprintln!("[court-watcher] case {pda}: {e}; retrying next scan");
@@ -497,7 +696,7 @@ mod order_tests {
     #[test]
     fn case_job_run_survives_a_panicking_defense_and_frees_the_case() {
         let in_flight: Arc<Mutex<BTreeSet<Address>>> = Arc::default();
-        let finished: Arc<Mutex<BTreeSet<Address>>> = Arc::default();
+        let finished: Arc<Mutex<BTreeMap<Address, FinishedCase>>> = Arc::default();
         let stats: Arc<CourtWatcherStats> = Arc::default();
         let live = case(Dispute58Status::WaitingWorkerY, 4_320);
         in_flight.lock().unwrap().insert(live.pda);
@@ -517,7 +716,7 @@ mod order_tests {
         };
         job.run_with(|_| Ok(CaseStateOnly(vec![0u8; 8])));
         assert!(!in_flight.lock().unwrap().contains(&live.pda), "case left busy");
-        assert!(!finished.lock().unwrap().contains(&live.pda), "a panicked defense is not a verdict");
+        assert!(!finished.lock().unwrap().contains_key(&live.pda), "a panicked defense is not a verdict");
         assert_eq!(stats.defense_errors.load(Ordering::Relaxed), 1);
     }
 
@@ -575,6 +774,190 @@ mod order_tests {
         .join();
         assert!(joined.is_err());
         assert!(!in_flight.lock().unwrap_or_else(|e| e.into_inner()).contains(&pda));
+    }
+
+    struct StubScanner {
+        slot: u64,
+        accounts: BTreeMap<Address, Vec<u8>>,
+    }
+
+    impl ChainClient for StubScanner {
+        fn get_slot(&self) -> Result<u64, crate::chain::ChainError> {
+            Ok(self.slot)
+        }
+        fn get_account_data(&self, addr: &Address) -> Result<Option<Vec<u8>>, crate::chain::ChainError> {
+            Ok(self.accounts.get(addr).cloned())
+        }
+        fn get_account_info(
+            &self,
+            _: &Address,
+        ) -> Result<Option<crate::chain::AccountInfoSummary>, crate::chain::ChainError> {
+            unimplemented!()
+        }
+        fn get_account_owner(&self, _: &Address) -> Result<Option<Address>, crate::chain::ChainError> {
+            unimplemented!()
+        }
+        fn get_lamports(&self, _: &Address) -> Result<u64, crate::chain::ChainError> {
+            unimplemented!()
+        }
+        fn get_program_accounts(
+            &self,
+            _: &Address,
+            _: &[u8; 8],
+        ) -> Result<Vec<crate::chain::ProgramAccount>, crate::chain::ChainError> {
+            unimplemented!()
+        }
+        fn send_and_confirm(
+            &mut self,
+            _: &[solana_instruction::Instruction],
+            _: &dyn Signer,
+            _: &[&dyn Signer],
+        ) -> Result<crate::chain::TxReceipt, crate::chain::ChainError> {
+            unimplemented!()
+        }
+        fn request_airdrop(&mut self, _: &Address, _: u64) -> Result<String, crate::chain::ChainError> {
+            unimplemented!()
+        }
+    }
+
+    fn raw_case_account(worker: &Address, status: Dispute58Status, receipt_digest: [u8; 32], deadline: u64) -> Vec<u8> {
+        let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+        st[..8].copy_from_slice(&DISPUTE58_MAGIC);
+        st[off::STATUS] = status as u8;
+        st[off::RECEIPT_DIGEST..off::RECEIPT_DIGEST + 32].copy_from_slice(&receipt_digest);
+        st[off::WORKER..off::WORKER + 32].copy_from_slice(&worker.to_bytes());
+        st[off::CHALLENGER..off::CHALLENGER + 32].fill(0xC1);
+        st[off::DEADLINE_SLOT..off::DEADLINE_SLOT + 8].copy_from_slice(&deadline.to_le_bytes());
+        st
+    }
+
+    /// Regression: 64 stalled remote challenger cases (`> MAX_PARALLEL_CASES`) must consume 0
+    /// defense slots and never block ready worker turns or expired timeout claims; `step_case`
+    /// returns `WaitingChallenger` immediately without calling `wait_until_slot`.
+    #[test]
+    fn stalled_challengers_cannot_starve_ready_worker_turns() {
+        let worker = Keypair::new();
+        let now = 1_000u64;
+        let mut cases = Vec::new();
+        for i in 0..64u64 {
+            cases.push(case(Dispute58Status::WaitingPickChunk, now + 500 + i));
+        }
+        let ready_y = case(Dispute58Status::WaitingWorkerY, now + 4_000);
+        let ready_fine = case(Dispute58Status::WaitingWorkerFine, now + 4_100);
+        let expired_challenger = case(Dispute58Status::WaitingPickChunk, now - 1);
+        cases.push(ready_y.clone());
+        cases.push(ready_fine.clone());
+        cases.push(expired_challenger.clone());
+        sort_cases(&mut cases);
+
+        let scanner = StubScanner { slot: now, accounts: BTreeMap::new() };
+        let in_flight: Mutex<BTreeSet<Address>> = Mutex::default();
+        let finished: Mutex<BTreeMap<Address, FinishedCase>> = Mutex::default();
+        let dispatched = select_dispatchable_cases(
+            &scanner,
+            cases,
+            Some(now),
+            &in_flight,
+            &finished,
+            MAX_PARALLEL_CASES,
+        );
+        let ids: Vec<Address> = dispatched.iter().map(|c| c.pda).collect();
+        assert_eq!(
+            ids,
+            vec![ready_y.pda, ready_fine.pda, expired_challenger.pda],
+            "stalled unexpired challengers must not occupy slots or starve ready worker turns"
+        );
+
+        // Even if a thread starts right as a case enters a challenger turn, `step_case` must
+        // return `WaitingChallenger` immediately without blocking or calling `wait_until_slot`.
+        struct NonBlockingExec {
+            slot: u64,
+            state: Vec<u8>,
+        }
+        impl DisputeTxExecutor for NonBlockingExec {
+            fn submit(&mut self, _: &[solana_instruction::Instruction], _: &dyn Signer) -> Result<(), DisputeTxError> {
+                panic!("must not submit tx on unexpired challenger turn")
+            }
+            fn account_data(&self, _: &Address) -> Result<Option<Vec<u8>>, String> {
+                Ok(Some(self.state.clone()))
+            }
+            fn current_slot(&self) -> Result<u64, String> {
+                Ok(self.slot)
+            }
+            fn wait_until_slot(&mut self, _: u64) -> Result<(), String> {
+                panic!("step_case must NEVER block in wait_until_slot")
+            }
+        }
+        let stalled = case(Dispute58Status::WaitingPickChunk, now + 500);
+        let mut exec = NonBlockingExec {
+            slot: now,
+            state: raw_case_account(&worker.pubkey(), Dispute58Status::WaitingPickChunk, [0x44; 32], now + 500),
+        };
+        let out = step_case(
+            &mut exec,
+            &Address::new_unique(),
+            &Address::new_unique(),
+            &stalled,
+            &worker,
+            &PanickingSource,
+        )
+        .unwrap();
+        assert_eq!(out, DefenseStepOutcome::WaitingChallenger { deadline_slot: now + 500 });
+    }
+
+    /// Regression: cached `finished` PDAs are rechecked on chain before suppressing dispatch so
+    /// reorged/reopened cases or uncollected exonerations are never suppressed.
+    #[test]
+    fn cached_finished_pda_rechecks_onchain_state_before_suppressing() {
+        let worker = Address::new_unique();
+        let digest_a = [0xAA; 32];
+        let digest_b = [0xBB; 32];
+
+        let pda_slashed = Address::new_unique();
+        let pda_reorged = Address::new_unique();
+        let pda_uncollected_exon = Address::new_unique();
+        let pda_reused = Address::new_unique();
+
+        let mut accounts = BTreeMap::new();
+        accounts.insert(pda_slashed, raw_case_account(&worker, Dispute58Status::SlashWorker, digest_a, 100));
+        // Scan saw SlashWorker, but live point-read shows reorg back to WaitingWorkerY!
+        accounts.insert(pda_reorged, raw_case_account(&worker, Dispute58Status::WaitingWorkerY, digest_a, 5_000));
+        accounts.insert(pda_uncollected_exon, raw_case_account(&worker, Dispute58Status::ExonerateWorker, digest_a, 100));
+        // Live PDA now has a different receipt digest.
+        accounts.insert(pda_reused, raw_case_account(&worker, Dispute58Status::SlashWorker, digest_b, 100));
+
+        let scanner = StubScanner { slot: 200, accounts };
+        let finished: Mutex<BTreeMap<Address, FinishedCase>> = Mutex::new(BTreeMap::from([
+            (pda_slashed, FinishedCase { receipt_digest: digest_a, verdict: Verdict::SlashWorker }),
+            (pda_reorged, FinishedCase { receipt_digest: digest_a, verdict: Verdict::SlashWorker }),
+            (pda_uncollected_exon, FinishedCase { receipt_digest: digest_a, verdict: Verdict::ExonerateWorker }),
+            (pda_reused, FinishedCase { receipt_digest: digest_a, verdict: Verdict::SlashWorker }),
+        ]));
+
+        let mk = |pda, status, digest| WorkerCase {
+            pda,
+            status,
+            receipt_digest: digest,
+            challenger: Address::new_unique(),
+            deadline_slot: 100,
+            source_record: None,
+        };
+
+        // Only the still-slashed identical-receipt PDA is suppressed.
+        assert!(should_suppress_finished(&scanner, &mk(pda_slashed, Dispute58Status::SlashWorker, digest_a), &finished));
+        assert!(finished.lock().unwrap().contains_key(&pda_slashed));
+
+        // Reorged back to WaitingWorkerY on live chain read -> evicted & NOT suppressed!
+        assert!(!should_suppress_finished(&scanner, &mk(pda_reorged, Dispute58Status::SlashWorker, digest_a), &finished));
+        assert!(!finished.lock().unwrap().contains_key(&pda_reorged));
+
+        // ExonerateWorker still live on chain -> NOT collected yet -> evicted & NOT suppressed!
+        assert!(!should_suppress_finished(&scanner, &mk(pda_uncollected_exon, Dispute58Status::ExonerateWorker, digest_a), &finished));
+        assert!(!finished.lock().unwrap().contains_key(&pda_uncollected_exon));
+
+        // Different receipt_digest at same PDA -> evicted & NOT suppressed!
+        assert!(!should_suppress_finished(&scanner, &mk(pda_reused, Dispute58Status::SlashWorker, digest_a), &finished));
+        assert!(!finished.lock().unwrap().contains_key(&pda_reused));
     }
 }
 

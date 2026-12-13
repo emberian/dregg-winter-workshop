@@ -308,6 +308,56 @@ pub enum DreggError {
     SpineUnprovenPayout = 85,
     /// The outbox payout exceeds the vault's finalized liability or its spendable lamports.
     SpineLiabilityExceeded = 86,
+    /// `DRGPOOL5` multi-asset pool or vault invalid, already initialized, or mismatched.
+    Pool5Invalid = 96,
+    /// `DRGPOOL5` conservation, asset uniformity, or note commitment invariant failed.
+    Pool5ConservationFailed = 97,
+    /// `ShieldedCoReceipt` terms invalid, below `min_lot`, or outside allowed expiry window.
+    CoReceiptInvalid = 98,
+    /// Solver `buy_delivered` fell below `Phi_min(sold, now_slot)` in `FLASH_SETTLE_CORECEIPT_FILL`.
+    CoReceiptShortfall = 99,
+    /// `FLASH_BEGIN_CORECEIPT_FILL` lacked a matching atomic `FLASH_SETTLE_CORECEIPT_FILL` in the same tx.
+    CoReceiptAtomicPairMissing = 100,
+    /// Linked `PQMMRA02` `.zolean` theorem / `pqtlsn` oracle verification or `DRGLINK/BUS/v1` binding failed.
+    CoReceiptMmrLinkFailed = 101,
+}
+
+impl From<crate::pool5::Pool5Error> for DreggError {
+    #[inline]
+    fn from(e: crate::pool5::Pool5Error) -> Self {
+        use crate::pool5::Pool5Error;
+        match e {
+            Pool5Error::NullifierAlreadySpent => Self::NullifierAlreadySpent,
+            Pool5Error::UnknownRoot => Self::AnonPoolUnknownRoot,
+            Pool5Error::PoolFull => Self::AnonPoolFull,
+            Pool5Error::ZeroLeaf => Self::AnonPoolZeroLeaf,
+            Pool5Error::InsufficientVaultFunds => Self::AnonPoolInsufficientVaultFunds,
+            Pool5Error::Overflow => Self::ArithmeticOverflow,
+            Pool5Error::MintMismatch => Self::MintMismatch,
+            Pool5Error::ConservationViolation
+            | Pool5Error::AssetMismatch
+            | Pool5Error::PublicAssetMismatch => Self::Pool5ConservationFailed,
+            _ => Self::Pool5Invalid,
+        }
+    }
+}
+
+impl From<crate::coreceipt_flash::CoReceiptFlashError> for DreggError {
+    #[inline]
+    fn from(e: crate::coreceipt_flash::CoReceiptFlashError) -> Self {
+        use crate::coreceipt_flash::CoReceiptFlashError;
+        match e {
+            CoReceiptFlashError::ShortfallBuyDelivered => Self::CoReceiptShortfall,
+            CoReceiptFlashError::MissingAtomicSettleInstruction
+            | CoReceiptFlashError::FlashLockMismatch => Self::CoReceiptAtomicPairMissing,
+            CoReceiptFlashError::MissingLinkedMmrFact
+            | CoReceiptFlashError::LinkedVkMismatch
+            | CoReceiptFlashError::InvalidMmrLink => Self::CoReceiptMmrLinkFailed,
+            CoReceiptFlashError::Overflow => Self::ArithmeticOverflow,
+            CoReceiptFlashError::Pool5(pe) => Self::from(pe),
+            _ => Self::CoReceiptInvalid,
+        }
+    }
 }
 
 impl From<crate::spine_vault::SpineError> for DreggError {

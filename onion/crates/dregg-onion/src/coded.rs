@@ -37,7 +37,9 @@ use rand::RngCore;
 
 use crate::conveyor::{CellClass, ConveyorError};
 use crate::hornet::{
-    BackwardPacket, ClientCircuit, ForwardPacket, SurbEnvelope, SurbState, SURB_ENVELOPE_LEN,
+    AffineBackwardPacket, AffineSurbEnvelope, AffineSurbMode, AffineSurbState, BackwardPacket,
+    ClientCircuit, CompactForwardPacket, ForwardPacket, SurbEnvelope, SurbState,
+    SURB_ENVELOPE_LEN,
 };
 use dregg_id::node::{EpochDirectory, OperatorId, ROLE_ONION_RELAY};
 
@@ -45,10 +47,22 @@ use dregg_id::node::{EpochDirectory, OperatorId, ROLE_ONION_RELAY};
 pub const CODED_PROTOCOL_TAG: &[u8] = b"DRGCODE1";
 /// Magic prefix for an in-band return-SURB bundle carried inside a [`StripeDirection::ForwardWithSurbs`] stripe.
 pub const CODED_SURB_BUNDLE_MAGIC: &[u8; 8] = b"DRGSURB1";
+/// Magic prefix for an in-band compact affine-compiled return-SURB bundle carried inside a
+/// [`StripeDirection::ForwardWithAffineSurbs`] stripe.
+pub const CODED_AFFINE_SURB_BUNDLE_MAGIC: &[u8; 8] = b"DRGAFNS1";
 /// Header length of an in-band return-SURB bundle: `magic[8] || reply_tick_id u64 LE || surb_count u8 || reserved[3]`.
 pub const CODED_SURB_HEADER_LEN: usize = 20;
-/// Serialized length of one in-band return-SURB entry: `cohort_id u32 LE || SurbEnvelope[3692]`.
+/// Header length of an in-band compact affine-SURB bundle:
+/// `magic[8] || reply_tick_id u64 LE || surb_count u8 || mode u8 || reserved[2]` (`20 B`).
+pub const CODED_AFFINE_SURB_HEADER_LEN: usize = 20;
+/// Serialized length of one stateless in-band return-SURB entry: `cohort_id u32 LE || SurbEnvelope[3,892] = 3,896 B`.
 pub const CODED_SURB_ENTRY_LEN: usize = 4 + SURB_ENVELOPE_LEN;
+
+/// Serialized length of one compact affine-compiled in-band return-SURB entry (`180 B` 1-MAC /
+/// `276 B` 2-MAC; `cohort_id` is encoded inside [`AffineSurbEnvelope`]).
+pub const fn coded_affine_surb_entry_len(mode: AffineSurbMode) -> usize {
+    mode.envelope_len()
+}
 /// Shard header: `stripe_id[16] || k u8 || m u8 || index u8 || dir u8 || payload_len u32 LE`.
 ///
 /// On the wire the header is encrypted (QUIC-style header protection) under a key derived from
@@ -73,6 +87,10 @@ pub enum StripeDirection {
     StreamForward = 3,
     /// One chunk of a multi-tick `DRGSTRM1` reply stream ([`stream`]).
     StreamReply = 4,
+    /// Single-tick forward stripe carrying in-band compact affine-compiled return SURBs (`DRGAFNS1`).
+    ForwardWithAffineSurbs = 5,
+    /// Single-tick coded reply returned over compact affine-compiled return packets.
+    AffineReply = 6,
 }
 
 /// Errors produced by `DRGCODE1` coding and coded conveyor construction.
@@ -818,6 +836,12 @@ impl CodedMultiCircuitConveyor {
         CODED_SURB_HEADER_LEN + n * CODED_SURB_ENTRY_LEN
     }
 
+    /// Total in-band overhead of packing `n` compact [`AffineSurbEnvelope`] tickets inside a
+    /// [`Self::emit_tick_with_affine_surbs`] forward stripe (`20 + n * 180 B` 1-MAC / `20 + n * 276 B` 2-MAC).
+    pub const fn affine_surb_bundle_overhead(mode: AffineSurbMode, n: usize) -> usize {
+        CODED_AFFINE_SURB_HEADER_LEN + n * coded_affine_surb_entry_len(mode)
+    }
+
     /// Smallest `k` whose stripe carries `payload_bytes` in one tick of `class` forward cells.
     pub const fn data_shards_for(class: CellClass, payload_bytes: usize) -> usize {
         let k = payload_bytes.div_ceil(Self::shard_capacity(class));
@@ -837,6 +861,29 @@ impl CodedMultiCircuitConveyor {
     ) -> usize {
         let net = Self::shard_capacity(class) - CODED_SURB_ENTRY_LEN;
         let needed = payload_bytes + CODED_SURB_HEADER_LEN + m * CODED_SURB_ENTRY_LEN;
+        let k = needed.div_ceil(net);
+        if k == 0 {
+            1
+        } else {
+            k
+        }
+    }
+
+    /// Smallest `k` whose `(k, m)` stripe carries `payload_bytes` **plus** all `n = k + m` in-band
+    /// compact affine-compiled [`AffineSurbEnvelope`] return tickets in one tick of `class` cells.
+    ///
+    /// For a `37,120 B` `StreamReinsPIRe` query on [`CellClass::Small4KiB`] with `m = 3`:
+    /// - `SingleMac` (`180 B`): `k = 10` (`10 + 3 = 13` shards, vs `306 > 255` impossible for stateless `3,896 B`)
+    /// - `DualMac` (`276 B`): `k = 11` (`11 + 3 = 14` shards, full 128-bit integrity)
+    pub const fn data_shards_for_with_affine_surbs(
+        class: CellClass,
+        mode: AffineSurbMode,
+        payload_bytes: usize,
+        m: usize,
+    ) -> usize {
+        let entry = coded_affine_surb_entry_len(mode);
+        let net = Self::shard_capacity(class) - entry;
+        let needed = payload_bytes + CODED_AFFINE_SURB_HEADER_LEN + m * entry;
         let k = needed.div_ceil(net);
         if k == 0 {
             1
@@ -871,6 +918,13 @@ impl CodedMultiCircuitConveyor {
     pub fn max_payload_with_surbs(&self) -> usize {
         self.max_payload()
             .saturating_sub(Self::surb_bundle_overhead(self.params.n()))
+    }
+
+    /// Largest forward payload deliverable in one tick together with all `n` in-band compact
+    /// affine-compiled return SURBs.
+    pub fn max_payload_with_affine_surbs(&self, mode: AffineSurbMode) -> usize {
+        self.max_payload()
+            .saturating_sub(Self::affine_surb_bundle_overhead(mode, self.params.n()))
     }
 
     /// Largest reply payload deliverable in one tick.
@@ -975,6 +1029,139 @@ impl CodedMultiCircuitConveyor {
             .iter()
             .map(|c| c.build_surb_envelope(tick_id, self.class.payload_bytes()))
             .unzip()
+    }
+
+    /// Build one compact affine-compiled [`AffineSurbEnvelope`] (`180 B` 1-MAC / `276 B` 2-MAC,
+    /// zero `ML-KEM-768` ops) per circuit for `tick_id`.
+    pub fn build_affine_surbs(
+        &self,
+        mode: AffineSurbMode,
+        tick_id: u64,
+    ) -> (Vec<AffineSurbEnvelope>, Vec<AffineSurbState>) {
+        self.circuits
+            .iter()
+            .map(|c| c.build_affine_surb_envelope(mode, tick_id, self.class.payload_bytes()))
+            .unzip()
+    }
+
+    /// Encode `payload` and emit one fixed-size compact label-switched forward cell (`132 B`
+    /// header, zero `ML-KEM-768` ops) per circuit for `tick_id`.
+    pub fn emit_tick_compact(
+        &self,
+        tick_id: u64,
+        payload: &[u8],
+    ) -> Result<Vec<CompactForwardPacket>, CodedError> {
+        self.check_tick(tick_id)?;
+        let shard_msgs = seal_stripe(
+            &self.stripe_key,
+            StripeDirection::Forward,
+            tick_id,
+            self.params,
+            Self::shard_capacity(self.class),
+            payload,
+        )?;
+        Ok(shard_msgs
+            .iter()
+            .zip(&self.circuits)
+            .map(|(msg, circuit)| circuit.build_compact_forward(tick_id, msg))
+            .collect())
+    }
+
+    /// Build `n` compact affine-compiled return SURBs (`180 B` 1-MAC / `276 B` 2-MAC) for
+    /// `reply_tick_id`, pack them in-band with `payload` inside a
+    /// [`StripeDirection::ForwardWithAffineSurbs`] RS stripe, and emit one compact forward cell
+    /// per circuit (`0` `ML-KEM-768` operations across the entire round trip).
+    pub fn emit_tick_with_affine_surbs(
+        &self,
+        mode: AffineSurbMode,
+        tick_id: u64,
+        reply_tick_id: u64,
+        payload: &[u8],
+    ) -> Result<(Vec<CompactForwardPacket>, Vec<AffineSurbState>), CodedError> {
+        self.check_tick(tick_id)?;
+        self.check_tick(reply_tick_id)?;
+        let max = self.max_payload_with_affine_surbs(mode);
+        if payload.len() > max {
+            return Err(CodedError::PayloadTooLarge {
+                have: payload.len(),
+                max,
+            });
+        }
+        let (envelopes, states) = self.build_affine_surbs(mode, reply_tick_id);
+        let n = self.params.n();
+        let mut bundle =
+            Vec::with_capacity(Self::affine_surb_bundle_overhead(mode, n) + payload.len());
+        bundle.extend_from_slice(CODED_AFFINE_SURB_BUNDLE_MAGIC);
+        bundle.extend_from_slice(&reply_tick_id.to_le_bytes());
+        bundle.push(n as u8);
+        bundle.push(mode as u8);
+        bundle.extend_from_slice(&[0u8; 2]);
+        for env in &envelopes {
+            bundle.extend_from_slice(&env.to_bytes());
+        }
+        bundle.extend_from_slice(payload);
+
+        let shard_msgs_res = seal_stripe(
+            &self.stripe_key,
+            StripeDirection::ForwardWithAffineSurbs,
+            tick_id,
+            self.params,
+            Self::shard_capacity(self.class),
+            &bundle,
+        );
+        zeroize::Zeroize::zeroize(&mut bundle);
+        drop(envelopes);
+        let shard_msgs = shard_msgs_res?;
+        let pkts = shard_msgs
+            .iter()
+            .zip(&self.circuits)
+            .map(|(msg, circuit)| circuit.build_compact_forward(tick_id, msg))
+            .collect();
+        Ok((pkts, states))
+    }
+
+    /// Reconstruct a coded reply from compact [`AffineBackwardPacket`] arrivals (`replies[i]`
+    /// returned over circuit `i` against `states[i]`). Missing or tampered replies are erasures.
+    pub fn open_coded_affine_reply(
+        &self,
+        tick_id: u64,
+        states: &[AffineSurbState],
+        replies: &[Option<AffineBackwardPacket>],
+    ) -> Result<OpenedStripe, CodedError> {
+        if states.len() != self.circuits.len() {
+            return Err(CodedError::CircuitCountMismatch {
+                have: states.len(),
+                want: self.circuits.len(),
+            });
+        }
+        if replies.len() != self.circuits.len() {
+            return Err(CodedError::CircuitCountMismatch {
+                have: replies.len(),
+                want: self.circuits.len(),
+            });
+        }
+        let mut msgs = Vec::with_capacity(replies.len());
+        let mut unopened = 0usize;
+        let want_plain = self.class.reply_plaintext_bytes();
+        for ((circuit, state), reply) in self.circuits.iter().zip(states).zip(replies) {
+            let Some(bwd) = reply else { continue };
+            match circuit
+                .open_affine_surb_reply(state, bwd)
+                .ok()
+                .filter(|plain| plain.len() == want_plain)
+            {
+                Some(msg) => msgs.push(msg),
+                None => unopened += 1,
+            }
+        }
+        let mut opened = open_stripe(
+            &self.stripe_key,
+            StripeDirection::AffineReply,
+            tick_id,
+            msgs.iter().map(Vec::as_slice),
+        )?;
+        opened.rejected += unopened;
+        Ok(opened)
     }
 
     /// Reconstruct a coded reply from whatever backward packets arrived (`replies[i]` returned over
@@ -1150,6 +1337,164 @@ pub fn seal_coded_reply(
         .map(|(msg, (surb, cohort_id))| {
             Ok(surb
                 .try_seal_reply(tick_id, cohort_id, msg)
+                .map_err(ConveyorError::from)?)
+        })
+        .collect()
+}
+
+/// Reconstructed forward stripe carrying in-band compact affine-compiled return SURBs
+/// (`180 B` 1-MAC / `276 B` 2-MAC; single-use, not `Clone`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct OpenedStripeWithAffineSurbs {
+    pub payload: Vec<u8>,
+    pub mode: AffineSurbMode,
+    /// Return [`AffineSurbEnvelope`] tickets unpacked in-band (`len == params.n()`).
+    pub surbs: Vec<AffineSurbEnvelope>,
+    pub reply_tick_id: u64,
+    pub params: CodeParams,
+    pub authentic: usize,
+    pub rejected: usize,
+}
+
+impl OpenedStripeWithAffineSurbs {
+    /// Seal a coded reply using the in-band compact affine SURBs and the same `(k, m)` parameters.
+    pub fn seal_reply(
+        self,
+        class: CellClass,
+        stripe_key: &[u8; 32],
+        payload: &[u8],
+    ) -> Result<Vec<AffineBackwardPacket>, CodedError> {
+        let params = self.params;
+        self.seal_reply_with_params(class, stripe_key, params, payload)
+    }
+
+    /// Seal a coded reply using the in-band compact affine SURBs with caller-chosen `reply_params`.
+    pub fn seal_reply_with_params(
+        self,
+        class: CellClass,
+        stripe_key: &[u8; 32],
+        reply_params: CodeParams,
+        payload: &[u8],
+    ) -> Result<Vec<AffineBackwardPacket>, CodedError> {
+        seal_coded_affine_reply(
+            class,
+            stripe_key,
+            self.reply_tick_id,
+            reply_params,
+            self.surbs,
+            payload,
+        )
+    }
+}
+
+/// Receiver (worker) side: reconstruct a forward stripe emitted by
+/// [`CodedMultiCircuitConveyor::emit_tick_with_affine_surbs`], unpacking both `payload` and all `n`
+/// compact [`AffineSurbEnvelope`] tickets (`180 B` 1-MAC / `276 B` 2-MAC).
+pub fn open_coded_cells_with_affine_surbs(
+    class: CellClass,
+    stripe_key: &[u8; 32],
+    tick_id: u64,
+    cells: &[Vec<u8>],
+) -> Result<OpenedStripeWithAffineSurbs, CodedError> {
+    let want_len = class.payload_bytes();
+    let mut unparsed = 0usize;
+    let msgs: Vec<&[u8]> = cells
+        .iter()
+        .filter_map(|cell| {
+            if cell.len() == want_len {
+                Some(cell.as_slice())
+            } else {
+                unparsed += 1;
+                None
+            }
+        })
+        .collect();
+    let (mut opened, params) = open_stripe_with_params(
+        stripe_key,
+        StripeDirection::ForwardWithAffineSurbs,
+        tick_id,
+        msgs,
+    )?;
+    opened.rejected += unparsed;
+
+    let buf = &mut opened.payload;
+    if buf.len() < CODED_AFFINE_SURB_HEADER_LEN || &buf[..8] != CODED_AFFINE_SURB_BUNDLE_MAGIC {
+        zeroize::Zeroize::zeroize(buf);
+        return Err(CodedError::MalformedSurbBundle);
+    }
+    if buf[18..20] != [0, 0] {
+        zeroize::Zeroize::zeroize(buf);
+        return Err(CodedError::MalformedSurbBundle);
+    }
+    let reply_tick_id = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    let surb_count = buf[16] as usize;
+    let Some(mode) = AffineSurbMode::from_u8(buf[17]) else {
+        zeroize::Zeroize::zeroize(buf);
+        return Err(CodedError::MalformedSurbBundle);
+    };
+    let entry_len = coded_affine_surb_entry_len(mode);
+    let surbs_end = CODED_AFFINE_SURB_HEADER_LEN + surb_count * entry_len;
+    if surb_count != params.n() || buf.len() < surbs_end {
+        zeroize::Zeroize::zeroize(buf);
+        return Err(CodedError::MalformedSurbBundle);
+    }
+    let mut surbs = Vec::with_capacity(surb_count);
+    for i in 0..surb_count {
+        let off = CODED_AFFINE_SURB_HEADER_LEN + i * entry_len;
+        let env = match AffineSurbEnvelope::from_bytes(mode, &buf[off..off + entry_len]) {
+            Ok(e) => e,
+            Err(_) => {
+                zeroize::Zeroize::zeroize(buf);
+                return Err(CodedError::MalformedSurbBundle);
+            }
+        };
+        surbs.push(env);
+    }
+    let payload = buf[surbs_end..].to_vec();
+    zeroize::Zeroize::zeroize(buf);
+
+    Ok(OpenedStripeWithAffineSurbs {
+        payload,
+        mode,
+        surbs,
+        reply_tick_id,
+        params,
+        authentic: opened.authentic,
+        rejected: opened.rejected,
+    })
+}
+
+/// Receiver (worker) side: encode `payload` into one compact [`AffineBackwardPacket`] per
+/// [`AffineSurbEnvelope`], consuming the single-use SURBs.
+pub fn seal_coded_affine_reply(
+    class: CellClass,
+    stripe_key: &[u8; 32],
+    tick_id: u64,
+    params: CodeParams,
+    surbs: Vec<AffineSurbEnvelope>,
+    payload: &[u8],
+) -> Result<Vec<AffineBackwardPacket>, CodedError> {
+    if surbs.len() != params.n() {
+        return Err(CodedError::CircuitCountMismatch {
+            have: surbs.len(),
+            want: params.n(),
+        });
+    }
+    let shard_msgs = seal_stripe(
+        stripe_key,
+        StripeDirection::AffineReply,
+        tick_id,
+        params,
+        CodedMultiCircuitConveyor::reply_shard_capacity(class),
+        payload,
+    )?;
+    let reply_payload_len = class.payload_bytes();
+    shard_msgs
+        .iter()
+        .zip(surbs)
+        .map(|(msg, surb)| {
+            Ok(surb
+                .try_seal_reply(tick_id, reply_payload_len, msg)
                 .map_err(ConveyorError::from)?)
         })
         .collect()

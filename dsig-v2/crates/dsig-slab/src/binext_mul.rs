@@ -1,5 +1,6 @@
 //! `GF(2^320)` extension-field multiplication and zero-gate Frobenius coprocessors
-//! ([`BinExtMulCo`], [`SimdBinExtMulCo`], and [`BinExtMulZkCo`]) over a flat CSR [`BinExtSystem`].
+//! ([`BinExtMulCo`] and [`SimdBinExtMulCo`], transparent and hiding via [`crate::hidden::Coprocessor`])
+//! over a flat CSR [`BinExtSystem`].
 //!
 //! Each slot `s in 0..2^slot_vars` occupies `SLOT_WORD_STRIDE = 8` aligned 64-bit words (`512`
 //! bits, `SLOT_BIT_VARS = 9`):
@@ -18,17 +19,15 @@ use std::sync::OnceLock;
 
 use dsig_binfield::ext::{dot, pair_products_c02};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold, mle_eval_bits};
-use dsig_binfield::zk_bitpcs::eq_spans_gf320;
-use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
+use dsig_field::sumcheck::encode_round_evals;
 
+use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use dsig_binfield::wire::{Reader, Writer};
-use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
 /// Eight 64-bit words (`512` bits) per slot: words `0..5` hold `BinExt` (`320` bits), words `5..8` are zero.
 pub const SLOT_WORD_STRIDE: usize = 8;
@@ -37,7 +36,6 @@ pub const SLOT_BIT_VARS: usize = 9;
 
 const BINEXT_BITS: usize = 320;
 const MIN_ROW_VARS: usize = 4;
-const MIN_ZK_SLOT_VARS: usize = 2;
 const MAX_SLOT_VARS: usize = 30;
 /// Maximum `slot_vars` for dense `eq_table(rho_slot)` materialization in [`eval_step_weight`].
 const MAX_DENSE_SLOT_EQ_VARS: usize = 14;
@@ -70,12 +68,6 @@ const LABEL_SIMD_OUTER: &[u8] = LABEL_SIMD_BINEXT_MUL_OUTER;
 const LABEL_SIMD_FINALS: &[u8] = LABEL_SIMD_BINEXT_MUL_FINALS;
 const LABEL_SIMD_INNER: &[u8] = LABEL_SIMD_BINEXT_MUL_INNER;
 const LABEL_SIMD_VAL: &[u8] = LABEL_SIMD_BINEXT_MUL_VAL;
-
-const LABEL_ZK: &[u8] = b"dsig-spine/binext-mul-zk";
-const LABEL_ZK_OUTER: &[u8] = b"dsig-spine/binext-mul-zk/outer";
-const LABEL_ZK_FINALS: &[u8] = b"dsig-spine/binext-mul-zk/finals";
-const LABEL_ZK_INNER: &[u8] = b"dsig-spine/binext-mul-zk/inner";
-const LABEL_ZK_VAL: &[u8] = b"dsig-spine/binext-mul-zk/val";
 
 // ------------------------------------------------------------------------------------------------
 // Frobenius algebra & rank-1 basis evaluation
@@ -382,12 +374,6 @@ impl BinExtSystem {
     #[inline]
     pub fn simd_segment_vars(&self, lane_vars: usize) -> usize {
         SLOT_BIT_VARS + self.slot_vars + lane_vars
-    }
-
-    /// Segment variable count for [`BinExtMulZkCo`] (`9 + slot_vars + 1`).
-    #[inline]
-    pub fn zk_segment_vars(&self) -> usize {
-        SLOT_BIT_VARS + self.slot_vars + 1
     }
 
     /// Append one `A(X) * B(X) ^ C(X) == 0` constraint row and return its row index.
@@ -904,7 +890,7 @@ fn prove_ext_outer_zerocheck(
     mut b: Vec<BinExt>,
     mut c: Vec<BinExt>,
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
 ) -> (Vec<Vec<BinExt>>, Vec<BinExt>, [BinExt; 3]) {
     assert_eq!(e.len(), 1usize << vars);
     let x2 = BinExt::domain_node(2);
@@ -927,9 +913,9 @@ fn prove_ext_outer_zerocheck(
             s3 ^= (e0 ^ (x3 * de)) * (((a0 ^ (x3 * da)) * (b0 ^ (x3 * db))) ^ (c0 ^ (x3 * dc)));
         }
         let msg = encode_round_evals(&[s0, s1, s2, s3]);
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
+        let sent = tx.send(label, &msg);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
         challenges.push(r);
         e = fold(&e, r);
         a = fold(&a, r);
@@ -939,16 +925,11 @@ fn prove_ext_outer_zerocheck(
     (rounds, challenges, [a[0], b[0], c[0]])
 }
 
-#[inline]
-fn quad_next_claim(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
-    c0 ^ (r * ((claim ^ c2) ^ (c2 * r)))
-}
-
 fn prove_quad_inner(
     mut w: Vec<BinExt>,
     mut m: Vec<BinExt>,
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
     assert_eq!(w.len(), m.len());
     assert!(w.len().is_power_of_two());
@@ -957,9 +938,9 @@ fn prove_quad_inner(
     let mut point = Vec::with_capacity(vars);
     for _ in 0..vars {
         let msg = pair_products_c02(&w, &m);
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
+        let sent = tx.send_pair(label, msg);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
         point.push(r);
         w = fold(&w, r);
         m = fold(&m, r);
@@ -971,7 +952,7 @@ fn prove_quad_inner_bits(
     mut w: Vec<BinExt>,
     seg_words: &[u64],
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
     let size = w.len();
     assert!(size >= 64 && size.is_power_of_two() && seg_words.len() == (size >> 6));
@@ -1002,9 +983,9 @@ fn prove_quad_inner_bits(
         }
     }
     let msg0 = [c0, c2];
-    t.absorb_ext(label, &msg0);
-    let r0 = t.challenge_ext();
-    rounds.push(msg0);
+    let sent0 = tx.send_pair(label, msg0);
+    let r0 = tx.draw_challenge();
+    rounds.push(sent0);
     point.push(r0);
 
     let fold_bit = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
@@ -1018,34 +999,14 @@ fn prove_quad_inner_bits(
 
     for _ in 1..vars {
         let msg = pair_products_c02(&w, &m);
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
+        let sent = tx.send_pair(label, msg);
+        let r = tx.draw_challenge();
+        rounds.push(sent);
         point.push(r);
         w = fold(&w, r);
         m = fold(&m, r);
     }
     (rounds, point, m[0])
-}
-
-fn verify_quad_inner(
-    mut claim: BinExt,
-    rounds: &[[BinExt; 2]],
-    expected_vars: usize,
-    label: &[u8],
-    t: &mut BinTranscript,
-) -> Option<(Vec<BinExt>, BinExt)> {
-    if rounds.len() != expected_vars {
-        return None;
-    }
-    let mut point = Vec::with_capacity(expected_vars);
-    for &msg in rounds {
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        claim = quad_next_claim(claim, msg, r);
-        point.push(r);
-    }
-    Some((point, claim))
 }
 
 fn write_quad_rounds(w: &mut Writer, rounds: &[[BinExt; 2]]) {
@@ -1059,24 +1020,6 @@ fn read_quad_rounds(r: &mut Reader<'_>) -> Option<Vec<[BinExt; 2]>> {
     let count = r.count()?;
     let elems = r.exts(count.checked_mul(2)?)?;
     Some(elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
-}
-
-fn write_zk_sumcheck(w: &mut Writer, p: &ZkSumcheckProof) {
-    w.ext(p.mask_sum);
-    w.rounds(&p.rounds);
-    w.count(p.mask_evals.len());
-    w.exts(&p.mask_evals);
-}
-
-fn read_zk_sumcheck(r: &mut Reader<'_>) -> Option<ZkSumcheckProof> {
-    let mask_sum = r.ext()?;
-    let rounds = r.rounds()?;
-    let eval_count = r.count()?;
-    if eval_count != rounds.len() {
-        return None;
-    }
-    let mask_evals = r.exts(eval_count)?;
-    Some(ZkSumcheckProof { mask_sum, rounds, mask_evals })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1161,13 +1104,13 @@ impl<'a> BinExtMulCo<'a> {
         layout.position(self.seg, (slot << SLOT_BIT_VARS) | bit_in_slot)
     }
 
-    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, BinExtMulError> {
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<Vec<BinExt>, BinExtMulError> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.transparent_segment_vars()) {
             return Err(BinExtMulError::Segment);
         }
         t.absorb_digest32(LABEL_PLAIN, &self.digest);
         t.absorb_word(LABEL_PLAIN, self.seg.0 as u64);
-        Ok(t.challenge_exts(self.system.row_vars()))
+        Ok(t.draw_challenges(self.system.row_vars()))
     }
 }
 
@@ -1178,11 +1121,48 @@ impl CoProver for BinExtMulCo<'_> {
     fn prove(
         &self,
         table: &Bits<'_>,
-        _rng: &mut XofRng,
+        rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(BinExtMulProof, Vec<Claim>), BinExtMulError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for BinExtMulCo<'_> {
+    type Proof = BinExtMulProof;
+    type Error = BinExtMulError;
+
+    fn verify(
+        &self,
+        layout: &Layout,
+        proof: &BinExtMulProof,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<Claim>, BinExtMulError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// One implementation for the transparent and the hiding mode ([`crate::hidden`]): every round
+/// message, final and segment value is sent through `Tx`, and `A * B + C` at the outer point is
+/// the one product of hidden values.
+impl Coprocessor for BinExtMulCo<'_> {
+    type Proof = BinExtMulProof;
+    type Error = BinExtMulError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        let outer = self.system.row_vars();
+        let inner = self.system.transparent_segment_vars();
+        HiddenShape { sends: 3 * outer + 3 + 2 * inner + 1, products: 1 }
+    }
+
+    fn prove_in(
+        &self,
+        table: &Bits<'_>,
+        _rng: &mut XofRng,
+        tx: &mut Tx<'_>,
+    ) -> Result<(BinExtMulProof, Vec<Claim>), BinExtMulError> {
         let mut phase = crate::slab::Span::now();
-        let tau_i = self.bind(table.layout, t)?;
+        let tau_i = tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let seg_words = table.segment(self.seg);
         let rv = self.system.row_vars();
         let rows_pad = 1usize << rv;
@@ -1203,12 +1183,12 @@ impl CoProver for BinExtMulCo<'_> {
             c_tbl[i] = vc;
         }
 
-        let (outer, r_i, finals) = prove_ext_outer_zerocheck(rv, e_tbl, a_tbl, b_tbl, c_tbl, LABEL_PLAIN_OUTER, t);
+        let (outer, r_i, finals) = prove_ext_outer_zerocheck(rv, e_tbl, a_tbl, b_tbl, c_tbl, LABEL_PLAIN_OUTER, tx);
         lap(&mut phase, "binext/outer");
-        t.absorb_ext(LABEL_PLAIN_FINALS, &finals);
-        let gamma = t.challenge_ext();
-        let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
-        let tau_tail_slot = t.challenge_exts(self.system.slot_vars);
+        let sent_finals: [BinExt; 3] = tx.send(LABEL_PLAIN_FINALS, &finals).try_into().expect("three finals");
+        let gamma = tx.draw_challenge();
+        let tau_tail_bit = tx.draw_challenges(SLOT_BIT_VARS);
+        let tau_tail_slot = tx.draw_challenges(self.system.slot_vars);
 
         let eq_r_i = eq_table(&r_i);
         let mut w_tbl = vec![BinExt::ZERO; 1usize << self.system.transparent_segment_vars()];
@@ -1223,31 +1203,28 @@ impl CoProver for BinExtMulCo<'_> {
         );
         lap(&mut phase, "binext/weights");
 
-        let (inner, rho, seg_val) = prove_quad_inner_bits(w_tbl, seg_words, LABEL_PLAIN_INNER, t);
+        let (inner, rho, seg_val) = prove_quad_inner_bits(w_tbl, seg_words, LABEL_PLAIN_INNER, tx);
         lap(&mut phase, "binext/inner");
         debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho));
-        t.absorb_ext(LABEL_PLAIN_VAL, &[seg_val]);
+        let sent_val = tx.send(LABEL_PLAIN_VAL, &[seg_val])[0];
 
         let claim = (table.layout.lift(self.seg, &rho), seg_val);
-        Ok((BinExtMulProof { outer, finals, inner, seg_val }, vec![claim]))
+        Ok((BinExtMulProof { outer, finals: sent_finals, inner, seg_val: sent_val }, vec![claim]))
     }
-}
 
-impl CoVerifier for BinExtMulCo<'_> {
-    type Proof = BinExtMulProof;
-    type Error = BinExtMulError;
-
-    fn verify(
+    fn verify_in<A: Algebra>(
         &self,
         layout: &Layout,
         proof: &BinExtMulProof,
+        a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Vec<Claim>, BinExtMulError> {
-        let tau_i = self.bind(layout, t)?;
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, BinExtMulError> {
+        let tau_i = self.bind(layout, &mut PublicHeader::new(t))?;
         let rv = self.system.row_vars();
-        let (r_i, f_outer) = verify_rounds(t, LABEL_PLAIN_OUTER, BinExt::ZERO, &proof.outer, rv, 3)
+        let (r_i, f_outer) = hidden::verify_rounds(a, t, LABEL_PLAIN_OUTER, A::V::from(BinExt::ZERO), &proof.outer, rv, 3)
             .ok_or(BinExtMulError::ProofShape)?;
-        t.absorb_ext(LABEL_PLAIN_FINALS, &proof.finals);
+        let fin = a.recv(t, LABEL_PLAIN_FINALS, &proof.finals);
+        let [va, vb, vc] = [fin[0].clone(), fin[1].clone(), fin[2].clone()];
         let gamma = t.challenge_ext();
         let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
         let tau_tail_slot = t.challenge_exts(self.system.slot_vars);
@@ -1259,19 +1236,20 @@ impl CoVerifier for BinExtMulCo<'_> {
             let eq_tau_i = eq_table(&tau_i);
             (0..self.system.num_rows()).fold(BinExt::ZERO, |acc, i| acc ^ (eq_tau_i[i] * eq_r_i[i]))
         };
-        let [va, vb, vc] = proof.finals;
-        if f_outer != e_eval * ((va * vb) ^ vc) {
+        let gate = a.mul(va.clone(), vb.clone()) + vc.clone();
+        if !a.zero(f_outer + gate * e_eval) {
             return Err(BinExtMulError::OuterFinal);
         }
 
         let const_sum = compute_const_sum(self.system, &eq_r_i, BinExt::ONE, gamma);
         let g2 = gamma.square();
-        let target = va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum;
+        let target = va + vb * gamma + vc * g2 + A::V::from(const_sum);
 
         let inner_vars = self.system.transparent_segment_vars();
         let (rho, f_inner) =
-            verify_quad_inner(target, &proof.inner, inner_vars, LABEL_PLAIN_INNER, t).ok_or(BinExtMulError::ProofShape)?;
-        t.absorb_ext(LABEL_PLAIN_VAL, &[proof.seg_val]);
+            hidden::verify_quad_rounds(a, t, LABEL_PLAIN_INNER, target, &proof.inner, inner_vars)
+                .ok_or(BinExtMulError::ProofShape)?;
+        let seg_val = a.recv(t, LABEL_PLAIN_VAL, &[proof.seg_val]).remove(0);
 
         let rho_bit = &rho[..SLOT_BIT_VARS];
         let rho_slot = &rho[SLOT_BIT_VARS..];
@@ -1285,11 +1263,11 @@ impl CoVerifier for BinExtMulCo<'_> {
             BinExt::ONE,
             gamma,
         );
-        if f_inner != w_rho * proof.seg_val {
+        if !a.zero(f_inner + seg_val.clone() * w_rho) {
             return Err(BinExtMulError::InnerFinal);
         }
 
-        Ok(vec![(layout.lift(self.seg, &rho), proof.seg_val)])
+        Ok(vec![(layout.lift(self.seg, &rho), seg_val)])
     }
 }
 
@@ -1442,7 +1420,7 @@ impl<'a> SimdBinExtMulCo<'a> {
         rho
     }
 
-    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, Vec<BinExt>), BinExtMulError> {
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, Vec<BinExt>), BinExtMulError> {
         self.check_layout(layout)?;
         match &self.digest {
             Some(d) => t.absorb_digest32(LABEL_SIMD, d),
@@ -1452,8 +1430,8 @@ impl<'a> SimdBinExtMulCo<'a> {
         t.absorb_word(LABEL_SIMD, self.lane_bit_vars as u64);
         t.absorb_word(LABEL_SIMD, self.block as u64);
         t.absorb_word(LABEL_SIMD, self.seg.0 as u64);
-        let tau_i = t.challenge_exts(self.system.row_vars());
-        let tau_l = t.challenge_exts(self.lane_vars);
+        let tau_i = t.draw_challenges(self.system.row_vars());
+        let tau_l = t.draw_challenges(self.lane_vars);
         Ok((tau_i, tau_l))
     }
 }
@@ -1465,11 +1443,48 @@ impl CoProver for SimdBinExtMulCo<'_> {
     fn prove(
         &self,
         table: &Bits<'_>,
-        _rng: &mut XofRng,
+        rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(SimdBinExtMulProof, Vec<Claim>), BinExtMulError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for SimdBinExtMulCo<'_> {
+    type Proof = SimdBinExtMulProof;
+    type Error = BinExtMulError;
+
+    fn verify(
+        &self,
+        layout: &Layout,
+        proof: &SimdBinExtMulProof,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<Claim>, BinExtMulError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// One implementation for the transparent and the hiding mode ([`crate::hidden`]): every round
+/// message, final and segment value is sent through `Tx`, and `A * B + C` at the outer point is
+/// the one product of hidden values.
+impl Coprocessor for SimdBinExtMulCo<'_> {
+    type Proof = SimdBinExtMulProof;
+    type Error = BinExtMulError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        let outer = self.system.row_vars() + self.lane_vars;
+        let inner = SLOT_BIT_VARS + self.system.slot_vars;
+        HiddenShape { sends: 3 * outer + 3 + 2 * inner + 1, products: 1 }
+    }
+
+    fn prove_in(
+        &self,
+        table: &Bits<'_>,
+        _rng: &mut XofRng,
+        tx: &mut Tx<'_>,
+    ) -> Result<(SimdBinExtMulProof, Vec<Claim>), BinExtMulError> {
         let mut phase = crate::slab::Span::now();
-        let (tau_i, tau_l) = self.bind(table.layout, t)?;
+        let (tau_i, tau_l) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
         let seg_words = table.segment(self.seg);
         let rv = self.system.row_vars();
         let sv = self.system.slot_vars;
@@ -1509,12 +1524,12 @@ impl CoProver for SimdBinExtMulCo<'_> {
         }
 
         let (outer, r_outer, finals) =
-            prove_ext_outer_zerocheck(rv + lv, e_tbl, a_tbl, b_tbl, c_tbl, LABEL_SIMD_OUTER, t);
+            prove_ext_outer_zerocheck(rv + lv, e_tbl, a_tbl, b_tbl, c_tbl, LABEL_SIMD_OUTER, tx);
         lap(&mut phase, "simd-binext/outer");
-        t.absorb_ext(LABEL_SIMD_FINALS, &finals);
-        let gamma = t.challenge_ext();
-        let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
-        let tau_tail_slot = t.challenge_exts(sv);
+        let sent_finals: [BinExt; 3] = tx.send(LABEL_SIMD_FINALS, &finals).try_into().expect("three finals");
+        let gamma = tx.draw_challenge();
+        let tau_tail_bit = tx.draw_challenges(SLOT_BIT_VARS);
+        let tau_tail_slot = tx.draw_challenges(sv);
 
         let r_i = &r_outer[..rv];
         let rho_lane = &r_outer[rv..];
@@ -1549,36 +1564,33 @@ impl CoProver for SimdBinExtMulCo<'_> {
         );
         lap(&mut phase, "simd-binext/weights");
 
-        let (inner, rho_step, seg_val) = prove_quad_inner(w_step, m_folded, LABEL_SIMD_INNER, t);
+        let (inner, rho_step, seg_val) = prove_quad_inner(w_step, m_folded, LABEL_SIMD_INNER, tx);
         lap(&mut phase, "simd-binext/inner");
         let rho_full = self.full_point(&rho_step, rho_lane);
         debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho_full));
-        t.absorb_ext(LABEL_SIMD_VAL, &[seg_val]);
+        let sent_val = tx.send(LABEL_SIMD_VAL, &[seg_val])[0];
 
         let claim = (table.layout.lift(self.seg, &rho_full), seg_val);
-        Ok((SimdBinExtMulProof { outer, finals, inner, seg_val }, vec![claim]))
+        Ok((SimdBinExtMulProof { outer, finals: sent_finals, inner, seg_val: sent_val }, vec![claim]))
     }
-}
 
-impl CoVerifier for SimdBinExtMulCo<'_> {
-    type Proof = SimdBinExtMulProof;
-    type Error = BinExtMulError;
-
-    fn verify(
+    fn verify_in<A: Algebra>(
         &self,
         layout: &Layout,
         proof: &SimdBinExtMulProof,
+        a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Vec<Claim>, BinExtMulError> {
-        let (tau_i, tau_l) = self.bind(layout, t)?;
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, BinExtMulError> {
+        let (tau_i, tau_l) = self.bind(layout, &mut PublicHeader::new(t))?;
         let rv = self.system.row_vars();
         let sv = self.system.slot_vars;
         let lv = self.lane_vars;
 
         let (r_outer, f_outer) =
-            verify_rounds(t, LABEL_SIMD_OUTER, BinExt::ZERO, &proof.outer, rv + lv, 3)
+            hidden::verify_rounds(a, t, LABEL_SIMD_OUTER, A::V::from(BinExt::ZERO), &proof.outer, rv + lv, 3)
                 .ok_or(BinExtMulError::ProofShape)?;
-        t.absorb_ext(LABEL_SIMD_FINALS, &proof.finals);
+        let fin = a.recv(t, LABEL_SIMD_FINALS, &proof.finals);
+        let [va, vb, vc] = [fin[0].clone(), fin[1].clone(), fin[2].clone()];
         let gamma = t.challenge_ext();
         let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
         let tau_tail_slot = t.challenge_exts(sv);
@@ -1593,8 +1605,8 @@ impl CoVerifier for SimdBinExtMulCo<'_> {
             (0..self.system.num_rows()).fold(BinExt::ZERO, |acc, i| acc ^ (eq_tau_i[i] * eq_r_i[i]))
         };
         let e_eval = i_dot * eq_eval(&tau_l, rho_lane);
-        let [va, vb, vc] = proof.finals;
-        if f_outer != e_eval * ((va * vb) ^ vc) {
+        let gate = a.mul(va.clone(), vb.clone()) + vc.clone();
+        if !a.zero(f_outer + gate * e_eval) {
             return Err(BinExtMulError::OuterFinal);
         }
 
@@ -1602,12 +1614,12 @@ impl CoVerifier for SimdBinExtMulCo<'_> {
         // run once, in `O(|terms| + slot_vars)`, whatever `B = 2^lane_vars`.
         let const_sum = compute_const_sum(self.system, &eq_r_i, BinExt::ONE, gamma);
         let g2 = gamma.square();
-        let target = va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum;
+        let target = va + vb * gamma + vc * g2 + A::V::from(const_sum);
 
         let (rho_step, f_inner) =
-            verify_quad_inner(target, &proof.inner, SLOT_BIT_VARS + sv, LABEL_SIMD_INNER, t)
+            hidden::verify_quad_rounds(a, t, LABEL_SIMD_INNER, target, &proof.inner, SLOT_BIT_VARS + sv)
                 .ok_or(BinExtMulError::ProofShape)?;
-        t.absorb_ext(LABEL_SIMD_VAL, &[proof.seg_val]);
+        let seg_val = a.recv(t, LABEL_SIMD_VAL, &[proof.seg_val]).remove(0);
 
         let rho_bit = &rho_step[..SLOT_BIT_VARS];
         let rho_slot = &rho_step[SLOT_BIT_VARS..];
@@ -1621,456 +1633,22 @@ impl CoVerifier for SimdBinExtMulCo<'_> {
             BinExt::ONE,
             gamma,
         );
-        if f_inner != w_rho * proof.seg_val {
+        if !a.zero(f_inner + seg_val.clone() * w_rho) {
             return Err(BinExtMulError::InnerFinal);
         }
 
-        Ok(vec![(layout.lift(self.seg, &self.full_point(&rho_step, rho_lane)), proof.seg_val)])
-    }
-}
-
-// ------------------------------------------------------------------------------------------------
-// Zero-knowledge coprocessor (`BinExtMulZkCo`)
-// ------------------------------------------------------------------------------------------------
-
-/// Zero-knowledge proof produced by [`BinExtMulZkCo`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BinExtMulZkProof {
-    pub outer: ZkSumcheckProof,
-    /// Blinded outer final evaluations `[A~(r), B~(r), C~(r)]`.
-    pub finals: [BinExt; 3],
-    pub inner: ZkSumcheckProof,
-    /// Final segment evaluation `m_seg~(rho)`.
-    pub seg_val: BinExt,
-}
-
-impl BinExtMulZkProof {
-    pub fn byte_len(&self) -> usize {
-        self.outer.byte_len() + self.inner.byte_len() + 4 * BIN_EXT_BYTES
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        write_zk_sumcheck(&mut w, &self.outer);
-        w.exts(&self.finals);
-        write_zk_sumcheck(&mut w, &self.inner);
-        w.ext(self.seg_val);
-        w.finish()
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader::new(bytes);
-        let outer = read_zk_sumcheck(&mut r)?;
-        let finals: [BinExt; 3] = r.exts(3)?.try_into().ok()?;
-        let inner = read_zk_sumcheck(&mut r)?;
-        let seg_val = r.ext()?;
-        r.finish()?;
-        Some(Self { outer, finals, inner, seg_val })
-    }
-}
-
-struct BinExtOuterOracle {
-    e: Vec<BinExt>,
-    a: Vec<BinExt>,
-    b: Vec<BinExt>,
-    c: Vec<BinExt>,
-}
-
-impl RoundOracle for BinExtOuterOracle {
-    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        debug_assert_eq!(degree, 3);
-        let x2 = BinExt::domain_node(2);
-        let x3 = BinExt::domain_node(3);
-        let half = self.e.len() / 2;
-        let (mut s0, mut s1, mut s2, mut s3) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-        for k in 0..half {
-            let (e0, e1) = (self.e[2 * k], self.e[2 * k + 1]);
-            let (a0, a1) = (self.a[2 * k], self.a[2 * k + 1]);
-            let (b0, b1) = (self.b[2 * k], self.b[2 * k + 1]);
-            let (c0, c1) = (self.c[2 * k], self.c[2 * k + 1]);
-            s0 ^= e0 * ((a0 * b0) ^ c0);
-            s1 ^= e1 * ((a1 * b1) ^ c1);
-            let (de, da, db, dc) = (e0 ^ e1, a0 ^ a1, b0 ^ b1, c0 ^ c1);
-            s2 ^= (e0 ^ (x2 * de)) * (((a0 ^ (x2 * da)) * (b0 ^ (x2 * db))) ^ (c0 ^ (x2 * dc)));
-            s3 ^= (e0 ^ (x3 * de)) * (((a0 ^ (x3 * da)) * (b0 ^ (x3 * db))) ^ (c0 ^ (x3 * dc)));
-        }
-        vec![s0, s1, s2, s3]
-    }
-
-    fn bind(&mut self, r: BinExt) {
-        self.e = fold(&self.e, r);
-        self.a = fold(&self.a, r);
-        self.b = fold(&self.b, r);
-        self.c = fold(&self.c, r);
-    }
-}
-
-struct BinExtInnerOracle {
-    w: Vec<BinExt>,
-    m: Vec<BinExt>,
-}
-
-impl RoundOracle for BinExtInnerOracle {
-    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        debug_assert_eq!(degree, 2);
-        let x2 = BinExt::domain_node(2);
-        let half = self.w.len() / 2;
-        let (mut s0, mut s1, mut s2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-        for k in 0..half {
-            let (w0, w1) = (self.w[2 * k], self.w[2 * k + 1]);
-            let (m0, m1) = (self.m[2 * k], self.m[2 * k + 1]);
-            s0 ^= w0 * m0;
-            s1 ^= w1 * m1;
-            let w2 = w0 ^ (x2 * (w0 ^ w1));
-            let m2 = m0 ^ (x2 * (m0 ^ m1));
-            s2 ^= w2 * m2;
-        }
-        vec![s0, s1, s2]
-    }
-
-    fn bind(&mut self, r: BinExt) {
-        self.w = fold(&self.w, r);
-        self.m = fold(&self.m, r);
-    }
-}
-
-/// Zero-knowledge `GF(2^320)` multiplication & Frobenius coprocessor on one
-/// `9 + slot_vars + 1`-bit segment (`slot_vars >= 2`).
-///
-/// The `b = 1` blinding half is partitioned into 4 disjoint quadrants (`sub = slot_vars - 2`):
-/// quadrants `00`, `01`, `10` supply independent uniform `BinExt` pads `(U_A, U_B, U_C)` hiding
-/// `finals`, while quadrant `11` (`W = 0`) hides the [`Blinding::Segment`] claim `m_seg~(rho)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BinExtMulZkCo<'a> {
-    pub system: &'a BinExtSystem,
-    pub seg: SegId,
-    digest: [u8; 32],
-}
-
-impl<'a> BinExtMulZkCo<'a> {
-    pub fn segment_vars(system: &BinExtSystem) -> usize {
-        system.zk_segment_vars()
-    }
-
-    pub fn new(layout: &Layout, name: &str, system: &'a BinExtSystem) -> Result<Self, BinExtMulError> {
-        let seg = layout.id(name).ok_or(BinExtMulError::Segment)?;
-        Self::from_seg(layout, seg, system)
-    }
-
-    pub fn from_seg(layout: &Layout, seg: SegId, system: &'a BinExtSystem) -> Result<Self, BinExtMulError> {
-        system.validate()?;
-        if system.slot_vars < MIN_ZK_SLOT_VARS {
-            return Err(BinExtMulError::Segment);
-        }
-        if layout.segments().get(seg.0).is_none_or(|s| s.vars != system.zk_segment_vars()) {
-            return Err(BinExtMulError::Segment);
-        }
-        Ok(Self { system, seg, digest: system.digest() })
-    }
-
-    /// Fill the `b = 1` blinding half of `self.seg` inside `table_words` with uniform random `u64` words.
-    pub fn fill_blinding(&self, layout: &Layout, table_words: &mut [u64], rng: &mut XofRng) {
-        let range = layout.word_range(self.seg);
-        let half_words = self.system.num_slots() * SLOT_WORD_STRIDE;
-        assert_eq!(range.len(), 2 * half_words);
-        let seg_words = &mut table_words[range];
-        for slot in &mut seg_words[half_words..] {
-            *slot = rng.next_u64();
-        }
-    }
-
-    /// Write witness slots into `b = 0` (zeroing unused slots and tail words) and randomize `b = 1`.
-    pub fn fill(&self, layout: &Layout, slots: &[BinExt], table_words: &mut [u64], rng: &mut XofRng) {
-        assert!(slots.len() <= self.system.num_slots());
-        let range = layout.word_range(self.seg);
-        let half_words = self.system.num_slots() * SLOT_WORD_STRIDE;
-        assert_eq!(range.len(), 2 * half_words);
-        let seg_words = &mut table_words[range];
-        seg_words[..half_words].fill(0);
-        for (s, &val) in slots.iter().enumerate() {
-            BinExtSystem::write_slot(&mut seg_words[..half_words], s, val);
-        }
-        for w in &mut seg_words[half_words..] {
-            *w = rng.next_u64();
-        }
-    }
-
-    /// Global 64-bit word index in `table_words` of word `limb in 0..8` of data `slot`.
-    pub fn word_index(&self, layout: &Layout, slot: usize, limb: usize) -> usize {
-        assert!(slot < self.system.num_slots() && limb < SLOT_WORD_STRIDE);
-        layout.word_range(self.seg).start + slot * SLOT_WORD_STRIDE + limb
-    }
-
-    /// Global bit position in the spine data half of `bit_in_slot in 0..512` of data `slot`.
-    pub fn bit_position(&self, layout: &Layout, slot: usize, bit_in_slot: usize) -> usize {
-        assert!(slot < self.system.num_slots() && bit_in_slot < (1 << SLOT_BIT_VARS));
-        layout.position(self.seg, (slot << SLOT_BIT_VARS) | bit_in_slot)
-    }
-
-    fn outer_vars(&self) -> usize {
-        self.system.row_vars() + 1
-    }
-
-    fn inner_vars(&self) -> usize {
-        self.system.zk_segment_vars()
-    }
-
-    fn sub_slot_vars(&self) -> usize {
-        self.system.slot_vars - 2
-    }
-
-    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, BinExtMulError> {
-        if self.system.slot_vars < MIN_ZK_SLOT_VARS
-            || layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.zk_segment_vars())
-        {
-            return Err(BinExtMulError::Segment);
-        }
-        t.absorb_digest32(LABEL_ZK, &self.digest);
-        t.absorb_word(LABEL_ZK, self.seg.0 as u64);
-        Ok(t.challenge_exts(self.system.row_vars()))
-    }
-
-    fn check_blinding_points(&self, r_outer: &[BinExt], rho: &[BinExt]) -> Result<(), BinExtMulError> {
-        let rv = self.system.row_vars();
-        let sv = self.system.slot_vars;
-        let sub = self.sub_slot_vars();
-        let r_rb = r_outer[rv];
-        if r_rb == BinExt::ZERO || r_rb == BinExt::ONE {
-            return Err(BinExtMulError::Blinding);
-        }
-        let rho_slot = &rho[SLOT_BIT_VARS..SLOT_BIT_VARS + sv];
-        let rho_b = rho[SLOT_BIT_VARS + sv];
-        if rho_b == BinExt::ZERO || rho_slot[sub] == BinExt::ZERO || rho_slot[sub + 1] == BinExt::ZERO {
-            return Err(BinExtMulError::Blinding);
-        }
-        if !eq_spans_gf320(&rho[..SLOT_BIT_VARS + sub]) {
-            return Err(BinExtMulError::Blinding);
-        }
-        Ok(())
-    }
-
-    fn build_claim(&self, layout: &Layout, rho: &[BinExt], val: BinExt) -> ZkClaim {
-        let mut point = layout.lift(self.seg, rho);
-        point.push(BinExt::ZERO);
-        let data_vars = SLOT_BIT_VARS + self.system.slot_vars;
-        ZkClaim {
-            point,
-            value: val,
-            blind: Blinding::Segment { coord: data_vars, span: 0..data_vars },
-        }
-    }
-}
-
-impl ZkCoProver for BinExtMulZkCo<'_> {
-    type Proof = BinExtMulZkProof;
-    type Error = BinExtMulError;
-
-    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
-        vec![vec![3; self.outer_vars()], vec![2; self.inner_vars()]]
-    }
-
-    fn prove_zk(
-        &self,
-        table: &ZkBits<'_>,
-        masks: &[Char2Mask],
-        _rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<ZkProved<BinExtMulZkProof>, BinExtMulError> {
-        let [outer_mask, inner_mask] = masks else { return Err(BinExtMulError::ProofShape) };
-        let tau_i = self.bind(table.layout, t)?;
-        let seg_words = &table.data_words[table.layout.word_range(self.seg)];
-        let num_slots = self.system.num_slots();
-        let half_words = num_slots * SLOT_WORD_STRIDE;
-        let data_words = &seg_words[..half_words];
-        let blind_words = &seg_words[half_words..2 * half_words];
-
-        let rv = self.system.row_vars();
-        let rows_half = 1usize << rv;
-        let sub = self.sub_slot_vars();
-        let quad_stride = 1usize << sub;
-        let outer_size = 1usize << self.outer_vars();
-
-        let eq_tau_i = eq_table(&tau_i);
-        let slots: Vec<BinExt> = (0..num_slots).map(|s| BinExtSystem::read_slot(data_words, s)).collect();
-        let u_a = BinExtSystem::read_slot(blind_words, 0);
-        let u_b = BinExtSystem::read_slot(blind_words, quad_stride);
-        let u_c = BinExtSystem::read_slot(blind_words, 2 * quad_stride);
-
-        let mut e_tbl = vec![BinExt::ZERO; outer_size];
-        let mut a_tbl = vec![BinExt::ZERO; outer_size];
-        let mut b_tbl = vec![BinExt::ZERO; outer_size];
-        let mut c_tbl = vec![BinExt::ZERO; outer_size];
-
-        for i in 0..self.system.num_rows() {
-            e_tbl[i] = eq_tau_i[i];
-            let [va, vb, vc] = self.system.eval_row_slots(i, &slots);
-            a_tbl[i] = va;
-            b_tbl[i] = vb;
-            c_tbl[i] = vc;
-        }
-        // On `rb = 1`, `e_tbl = 0` and `(A, B, C)` is constant `(U_A, U_B, U_C)` across all `i`,
-        // so `sum_i eq(r_i, i) * U == U` unconditionally hides `finals` with zero `r_i` degeneracy!
-        for i in 0..rows_half {
-            a_tbl[rows_half | i] = u_a;
-            b_tbl[rows_half | i] = u_b;
-            c_tbl[rows_half | i] = u_c;
-        }
-
-        let mut outer_oracle = BinExtOuterOracle { e: e_tbl, a: a_tbl, b: b_tbl, c: c_tbl };
-        let outer_deg = vec![3; self.outer_vars()];
-        let (outer_proof, r_outer) =
-            zk_sumcheck::prove(BinExt::ZERO, &mut outer_oracle, &outer_deg, outer_mask, LABEL_ZK_OUTER, t);
-        let finals = [outer_oracle.a[0], outer_oracle.b[0], outer_oracle.c[0]];
-        t.absorb_ext(LABEL_ZK_FINALS, &finals);
-        let gamma = t.challenge_ext();
-        let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
-        let tau_tail_slot = t.challenge_exts(self.system.slot_vars);
-
-        let r_i = &r_outer[..rv];
-        let r_rb = r_outer[rv];
-        let eq_r_i = eq_table(r_i);
-        let scale_data = BinExt::ONE ^ r_rb;
-        let const_sum = compute_const_sum(self.system, &eq_r_i, scale_data, gamma);
-        let g2 = gamma.square();
-        let target = finals[0] ^ (gamma * finals[1]) ^ (g2 * finals[2]) ^ const_sum;
-
-        let inner_size = 1usize << self.inner_vars();
-        let b1_off = num_slots << SLOT_BIT_VARS;
-        let mut w_tbl = vec![BinExt::ZERO; inner_size];
-        accumulate_step_weights(
-            self.system,
-            &eq_r_i,
-            &tau_tail_bit,
-            &tau_tail_slot,
-            scale_data,
-            gamma,
-            &mut w_tbl[..b1_off],
-        );
-
-        // Blinding half (`b = 1`): slots `0`, `quad_stride`, `2 * quad_stride` (`b < 320`); quadrant `11` stays 0.
-        let off_a = b1_off;
-        let off_b = b1_off | (quad_stride << SLOT_BIT_VARS);
-        let off_c = b1_off | ((2 * quad_stride) << SLOT_BIT_VARS);
-        expand_term_into_slot(&mut w_tbl[off_a..off_a + BINEXT_BITS], 0, r_rb);
-        expand_term_into_slot(&mut w_tbl[off_b..off_b + BINEXT_BITS], 0, r_rb * gamma);
-        expand_term_into_slot(&mut w_tbl[off_c..off_c + BINEXT_BITS], 0, r_rb * g2);
-
-        let m_tbl: Vec<BinExt> = (0..inner_size)
-            .map(|idx| BinExt::from_bit(((seg_words[idx >> 6] >> (idx & 63)) & 1) == 1))
-            .collect();
-        let mut inner_oracle = BinExtInnerOracle { w: w_tbl, m: m_tbl };
-        let inner_deg = vec![2; self.inner_vars()];
-        let (inner_proof, rho) =
-            zk_sumcheck::prove(target, &mut inner_oracle, &inner_deg, inner_mask, LABEL_ZK_INNER, t);
-        let seg_val = inner_oracle.m[0];
-        debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho));
-        t.absorb_ext(LABEL_ZK_VAL, &[seg_val]);
-
-        self.check_blinding_points(&r_outer, &rho)?;
-
-        let q_outer = MaskQueries { point: r_outer, evals: outer_proof.mask_evals.clone() };
-        let q_inner = MaskQueries { point: rho.clone(), evals: inner_proof.mask_evals.clone() };
-        let claim = self.build_claim(table.layout, &rho, seg_val);
-        Ok((
-            BinExtMulZkProof { outer: outer_proof, finals, inner: inner_proof, seg_val },
-            vec![claim],
-            vec![q_outer, q_inner],
-        ))
-    }
-}
-
-impl ZkCoVerifier for BinExtMulZkCo<'_> {
-    type Proof = BinExtMulZkProof;
-    type Error = BinExtMulError;
-
-    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
-        vec![vec![3; self.outer_vars()], vec![2; self.inner_vars()]]
-    }
-
-    fn verify_zk(
-        &self,
-        layout: &Layout,
-        proof: &BinExtMulZkProof,
-        t: &mut BinTranscript,
-    ) -> Result<(Vec<ZkClaim>, Vec<MaskQueries>), BinExtMulError> {
-        let tau_i = self.bind(layout, t)?;
-        let rv = self.system.row_vars();
-        let sv = self.system.slot_vars;
-        let sub = self.sub_slot_vars();
-        let outer_deg = vec![3; self.outer_vars()];
-        let (r_outer, f_outer, q_outer) =
-            zk_sumcheck::verify(BinExt::ZERO, &proof.outer, &outer_deg, LABEL_ZK_OUTER, t)
-                .ok_or(BinExtMulError::ProofShape)?;
-        t.absorb_ext(LABEL_ZK_FINALS, &proof.finals);
-        let gamma = t.challenge_ext();
-        let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
-        let tau_tail_slot = t.challenge_exts(sv);
-
-        let r_i = &r_outer[..rv];
-        let r_rb = r_outer[rv];
-        let eq_r_i = eq_table(r_i);
-        let i_dot = if self.system.num_rows() == (1usize << rv) {
-            eq_eval(&tau_i, r_i)
-        } else {
-            let eq_tau_i = eq_table(&tau_i);
-            (0..self.system.num_rows()).fold(BinExt::ZERO, |acc, i| acc ^ (eq_tau_i[i] * eq_r_i[i]))
-        };
-        let scale_data = BinExt::ONE ^ r_rb;
-        let e_eval = scale_data * i_dot;
-        let [va, vb, vc] = proof.finals;
-        if f_outer != e_eval * ((va * vb) ^ vc) {
-            return Err(BinExtMulError::OuterFinal);
-        }
-
-        let const_sum = compute_const_sum(self.system, &eq_r_i, scale_data, gamma);
-        let g2 = gamma.square();
-        let target = va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum;
-
-        let inner_deg = vec![2; self.inner_vars()];
-        let (rho, f_inner, q_inner) =
-            zk_sumcheck::verify(target, &proof.inner, &inner_deg, LABEL_ZK_INNER, t)
-                .ok_or(BinExtMulError::ProofShape)?;
-        t.absorb_ext(LABEL_ZK_VAL, &[proof.seg_val]);
-        self.check_blinding_points(&r_outer, &rho)?;
-
-        let rho_bit = &rho[..SLOT_BIT_VARS];
-        let rho_slot = &rho[SLOT_BIT_VARS..SLOT_BIT_VARS + sv];
-        let rho_b = rho[SLOT_BIT_VARS + sv];
-
-        let w_data = eval_step_weight(
-            self.system,
-            &eq_r_i,
-            &tau_tail_bit,
-            &tau_tail_slot,
-            rho_bit,
-            rho_slot,
-            scale_data,
-            gamma,
-        );
-
-        let pad_slot = rho_slot[..sub].iter().fold(BinExt::ONE, |acc, &x| acc * (BinExt::ONE ^ x));
-        let eq_quad = eq_table(&rho_slot[sub..sv]);
-        let quad_factor = eq_quad[0] ^ (gamma * eq_quad[1]) ^ (g2 * eq_quad[2]);
-        let w_blind = r_rb * pad_slot * quad_factor * tilde_beta_frob(0, rho_bit);
-
-        let w_rho = ((BinExt::ONE ^ rho_b) * w_data) ^ (rho_b * w_blind);
-        if f_inner != w_rho * proof.seg_val {
-            return Err(BinExtMulError::InnerFinal);
-        }
-
-        let claim = self.build_claim(layout, &rho, proof.seg_val);
-        Ok((vec![claim], vec![q_outer, q_inner]))
+        Ok(vec![(layout.lift(self.seg, &self.full_point(&rho_step, rho_lane)), seg_val)])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hidden::harness::{self, Cheat};
     use crate::slab::{SlabError, SlabProver, SlabVerifier};
     use crate::wiring::WordWiring;
-    use crate::zk::{ZkSlabProver, ZkSlabVerifier};
+    use crate::zk::ZkPcsMode;
     use dsig_binfield::BinTarget;
-    use dsig_binfield::zk_ligero::BinZkProfile;
     use std::time::Instant;
 
     fn rand_ext(rng: &mut XofRng) -> BinExt {
@@ -2093,9 +1671,10 @@ mod tests {
         for slot in s.iter_mut().take(6) {
             *slot = rand_ext(rng);
         }
-        let c0 = rand_ext(rng);
-        let c1 = rand_ext(rng);
-        let c2 = rand_ext(rng);
+        let mut const_rng = XofRng::from_seed([0x11; 32]);
+        let c0 = rand_ext(&mut const_rng);
+        let c1 = rand_ext(&mut const_rng);
+        let c2 = rand_ext(&mut const_rng);
 
         // Row 0: `(s0 + c0) * (s1^{2^1} + s2^{2^64}) = s6`
         let a0 = BinExtLin::slot(0).with_const(c0);
@@ -2137,7 +1716,12 @@ mod tests {
         sys.push_mul_eq(a6, BinExtLin::slot(10), BinExtLin::slot(11));
 
         // Row 7: coefficients on both factors, `(k1 s0^{2^5} + s1) * (k2 s2) = s12`.
-        let (k1, k2, k3, k4) = (rand_ext(rng), rand_ext(rng), rand_ext(rng), rand_ext(rng));
+        let (k1, k2, k3, k4) = (
+            rand_ext(&mut const_rng),
+            rand_ext(&mut const_rng),
+            rand_ext(&mut const_rng),
+            rand_ext(&mut const_rng),
+        );
         let a7 = BinExtLin::zero().with_scaled_term(0, 5, k1).with_slot(1);
         let b7 = BinExtLin::zero().with_scaled_term(2, 0, k2);
         s[12] = a7.eval_slots(&s) * b7.eval_slots(&s);
@@ -2515,75 +2099,131 @@ mod tests {
     }
 
     #[test]
-    fn binext_mul_zk_co_everyday80_standard128_and_forgery_rejection() {
+    fn binext_mul_and_simd_hidden_roundtrip_refusals_and_two_witnesses() {
         let mut rng = XofRng::from_seed([0x88; 32]);
-        let (mut sys, slots) = sample_system_and_slots(&mut rng);
+        let (mut sys, slots_a) = sample_system_and_slots(&mut rng);
         sys.pad_to_power_of_two();
+        let (mut sys_b, slots_b) = sample_system_and_slots(&mut rng);
+        sys_b.pad_to_power_of_two();
+        assert_eq!(sys, sys_b);
 
-        let layout = Layout::new(&[("bx_zk", BinExtMulZkCo::segment_vars(&sys))]).unwrap();
-        let co = BinExtMulZkCo::new(&layout, "bx_zk", &sys).unwrap();
-        let shapes = vec![ZkCoProver::mask_degrees(&co, &layout)];
-
-        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
-            let mut data = vec![0u64; layout.words()];
-            co.fill(&layout, &slots, &mut data, &mut rng);
-
-            let t0 = Instant::now();
-            let mut tp = BinTranscript::new(b"test-binext-mul-zk");
-            let mut sp =
-                ZkSlabProver::commit_with_profile(layout.clone(), &data, &shapes, b"zk-bx", profile, &mut rng, &mut tp)
-                    .unwrap();
-            let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
-            let opening = sp.open(&mut tp).unwrap();
-            let dt_prove = t0.elapsed();
-
-            let raw = proof.to_bytes();
-            let dec = BinExtMulZkProof::from_bytes(&raw).expect("valid BinExtMulZkProof");
-            assert_eq!(dec, proof);
-            assert!(BinExtMulZkProof::from_bytes(&raw[..raw.len() - 1]).is_none());
-            assert!(BinExtMulZkProof::from_bytes(&[raw.as_slice(), &[0]].concat()).is_none());
-
-            let t_v = Instant::now();
-            let mut tv = BinTranscript::new(b"test-binext-mul-zk");
-            let mut sv =
-                ZkSlabVerifier::new_with_profile(layout.clone(), &shapes, &opening, b"zk-bx", profile, &mut tv)
-                    .unwrap();
-            sv.run(&co, &dec, &mut tv).unwrap();
-            sv.finish(&opening, &mut tv).unwrap();
-            eprintln!(
-                "[bench] BinExtMulZkCo ({profile:?}): prove={dt_prove:?}, verify={:?}, co_proof={}B",
-                t_v.elapsed(),
-                raw.len()
-            );
+        // 1. Single-lane `BinExtMulCo` under `run_hidden`: roundtrip on both PCS modes, refusals
+        //    (wrong product -> check 0 `OuterFinal`; nonzero tail bit -> check 1 `InnerFinal`),
+        //    proof tamper, and two witnesses under one view.
+        let layout = Layout::new(&[("bx", BinExtMulCo::segment_vars(&sys))]).unwrap();
+        let co = BinExtMulCo::new(&layout, "bx", &sys).unwrap();
+        let pack_single = |slots: &[BinExt]| {
+            let mut words = vec![0u64; layout.words()];
+            let r = layout.word_range(co.seg);
+            for (idx, &v) in slots.iter().enumerate() {
+                BinExtSystem::write_slot(&mut words[r.clone()], idx, v);
+            }
+            words
+        };
+        let words_a = pack_single(&slots_a);
+        let words_b = pack_single(&slots_b);
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            let proof = harness::run(&layout, &words_a, &co, mode, Cheat::default())
+                .unwrap_or_else(|e| panic!("BinExtMulCo {mode:?}: {e}"));
+            assert_eq!(proof.added_bytes(), 3 * BIN_EXT_BYTES);
+            let err = harness::run_tampered(&layout, &words_a, &co, mode, Cheat::default(), &|p| {
+                p.inner.finals[0] += BinExt::ONE;
+            })
+            .unwrap_err();
+            assert!(err.starts_with("finish: "), "{mode:?}: {err}");
         }
-
-        // Forgery 1: flip a witness product bit in `b = 0` -> rejected (`OuterFinal`).
-        let mut bad_prod = vec![0u64; layout.words()];
-        co.fill(&layout, &slots, &mut bad_prod, &mut rng);
+        let mut bad_prod = words_a.clone();
         let p_prod = co.bit_position(&layout, 9, 44);
         bad_prod[p_prod / 64] ^= 1u64 << (p_prod % 64);
-        let mut tp_bad = BinTranscript::new(b"test-zk-bad-prod");
-        let mut sp_bad =
-            ZkSlabProver::commit(layout.clone(), &bad_prod, &shapes, b"zk-bx", &mut rng, &mut tp_bad).unwrap();
-        let pr_bad = sp_bad.run(&co, &mut rng, &mut tp_bad).unwrap();
-        let op_bad = sp_bad.open(&mut tp_bad).unwrap();
-        let mut tv_bad = BinTranscript::new(b"test-zk-bad-prod");
-        let mut sv_bad = ZkSlabVerifier::new(layout.clone(), &shapes, &op_bad, b"zk-bx", &mut tv_bad).unwrap();
-        assert_eq!(sv_bad.run(&co, &pr_bad, &mut tv_bad), Err(crate::zk::ZkSlabError::Coprocessor(BinExtMulError::OuterFinal)));
+        harness::refusals(&layout, &bad_prod, &co, 0);
 
-        // Forgery 2: flip a tail bit `320..511` in `b = 0` -> rejected (`InnerFinal`).
-        let mut bad_tail = vec![0u64; layout.words()];
-        co.fill(&layout, &slots, &mut bad_tail, &mut rng);
+        let mut bad_tail = words_a.clone();
         let p_tail = co.bit_position(&layout, 4, 450);
         bad_tail[p_tail / 64] ^= 1u64 << (p_tail % 64);
-        let mut tp_tail = BinTranscript::new(b"test-zk-bad-tail");
-        let mut sp_tail =
-            ZkSlabProver::commit(layout.clone(), &bad_tail, &shapes, b"zk-bx", &mut rng, &mut tp_tail).unwrap();
-        let pr_tail = sp_tail.run(&co, &mut rng, &mut tp_tail).unwrap();
-        let op_tail = sp_tail.open(&mut tp_tail).unwrap();
-        let mut tv_tail = BinTranscript::new(b"test-zk-bad-tail");
-        let mut sv_tail = ZkSlabVerifier::new(layout, &shapes, &op_tail, b"zk-bx", &mut tv_tail).unwrap();
-        assert_eq!(sv_tail.run(&co, &pr_tail, &mut tv_tail), Err(crate::zk::ZkSlabError::Coprocessor(BinExtMulError::InnerFinal)));
+        harness::refusals(&layout, &bad_tail, &co, 1);
+
+        let sent_single = |p: &BinExtMulProof| {
+            let mut v = Vec::new();
+            v.extend(p.outer.iter().flatten().copied());
+            v.extend(p.finals);
+            v.extend(p.inner.iter().flatten().copied());
+            v.push(p.seg_val);
+            v
+        };
+        harness::one_view_two_witnesses(&layout, &co, &words_a, &words_b, &sent_single);
+
+        // 2. Multi-lane `SimdBinExtMulCo` (with non-zero block offset, as in a `sem_vm` region)
+        //    under `run_hidden`: roundtrip, refusals, tamper, and two witnesses under one view.
+        let c_pub = rand_ext(&mut rng);
+        let mut simd_sys = BinExtSystem::new(2);
+        simd_sys.push_mul_eq(BinExtLin::slot(0), BinExtLin::slot_frob(1, 64), BinExtLin::slot(2));
+        simd_sys.push_mul_eq(
+            BinExtLin::slot_frob(2, 3).with_const(c_pub),
+            BinExtLin::slot_frob(0, 129),
+            BinExtLin::slot(3),
+        );
+        simd_sys.pad_to_power_of_two();
+        let lane_vars = 2usize;
+        let lane_bit_vars = SLOT_BIT_VARS + simd_sys.slot_vars + 1;
+        let simd_layout = Layout::new(&[("simd_bx", lane_bit_vars + lane_vars)]).unwrap();
+        let simd_co = SimdBinExtMulCo::from_seg(
+            &simd_layout,
+            simd_layout.id("simd_bx").unwrap(),
+            &simd_sys,
+            lane_vars,
+            lane_bit_vars,
+            1,
+        )
+        .unwrap();
+        let make_simd_table = |rng: &mut XofRng| {
+            let mut words = vec![0u64; simd_layout.words()];
+            let r = simd_layout.word_range(simd_co.seg);
+            for w in &mut words[r.clone()] {
+                *w = rng.next_u64();
+            }
+            for lane in 0..simd_co.num_lanes() {
+                let x0 = rand_ext(rng);
+                let x1 = rand_ext(rng);
+                let x2 = x0 * apply_frob(x1, 64);
+                let x3 = (apply_frob(x2, 3) ^ c_pub) * apply_frob(x0, 129);
+                let blk = r.start + simd_co.lane_slot_word(lane, 0, 0);
+                for (s, val) in [x0, x1, x2, x3].into_iter().enumerate() {
+                    BinExtSystem::write_slot(&mut words[blk..], s, val);
+                }
+            }
+            words
+        };
+        let simd_a = make_simd_table(&mut rng);
+        let simd_b = make_simd_table(&mut rng);
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            let proof = harness::run(&simd_layout, &simd_a, &simd_co, mode, Cheat::default())
+                .unwrap_or_else(|e| panic!("SimdBinExtMulCo {mode:?}: {e}"));
+            assert_eq!(proof.added_bytes(), 3 * BIN_EXT_BYTES);
+            let err = harness::run_tampered(&simd_layout, &simd_a, &simd_co, mode, Cheat::default(), &|p| {
+                p.inner.seg_val += BinExt::ONE;
+            })
+            .unwrap_err();
+            assert!(err.starts_with("finish: "), "{mode:?}: {err}");
+        }
+        let mut simd_bad_prod = simd_a.clone();
+        let p = simd_co.bit_position(&simd_layout, 3, 3, 211);
+        simd_bad_prod[p / 64] ^= 1u64 << (p % 64);
+        harness::refusals(&simd_layout, &simd_bad_prod, &simd_co, 0);
+
+        let mut simd_bad_tail = simd_a.clone();
+        let p = simd_co.bit_position(&simd_layout, 2, 1, 385);
+        simd_bad_tail[p / 64] ^= 1u64 << (p % 64);
+        harness::refusals(&simd_layout, &simd_bad_tail, &simd_co, 1);
+
+        let sent_simd = |p: &SimdBinExtMulProof| {
+            let mut v = Vec::new();
+            v.extend(p.outer.iter().flatten().copied());
+            v.extend(p.finals);
+            v.extend(p.inner.iter().flatten().copied());
+            v.push(p.seg_val);
+            v
+        };
+        harness::one_view_two_witnesses(&simd_layout, &simd_co, &simd_a, &simd_b, &sent_simd);
     }
 
     #[test]

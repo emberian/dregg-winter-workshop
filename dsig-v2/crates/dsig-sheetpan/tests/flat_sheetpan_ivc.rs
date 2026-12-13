@@ -77,14 +77,13 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
     let vk_ms = t_vk.elapsed().as_secs_f64() * 1000.0;
     let kp = &vk.keccak_plan;
     println!(
-        "[IVC] StepVk built in {vk_ms:.1} ms | bit_vars={} Q={} pow_bits={} | Keccak={}/{} (t_abs={} t_refill={} n_prog={}) | bshout_q={}/{}",
+        "[IVC] StepVk built in {vk_ms:.1} ms | bit_vars={} Q={} pow_bits={} | Keccak={}/{} (t_calls={} n_prog={}) | bshout_q={}/{}",
         vk.layout.bit_vars(),
         dsig_sheetpan::circuit_layout::STEP_Q,
         dsig_sheetpan::circuit_layout::STEP_POW_BITS,
         kp.total_used,
         dsig_sheetpan::circuit_layout::STEP_KECCAK_INSTANCES,
-        kp.t_abs,
-        kp.t_refill,
+        kp.t_calls,
         kp.n_prog,
         vk.q_end,
         1usize << dsig_sheetpan::circuit_layout::STEP_BSHOUT_LOG_N,
@@ -308,7 +307,7 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
             ("input round", bottom + 7, 0x41),
         ] {
             let mut bytes = pi_1.keccak.to_bytes();
-            bytes[2 + 40 * e] ^= 1;
+            bytes[16 + 40 * e] ^= 1;
             let mut bad = pi_1.clone();
             bad.keccak = dsig_keccak_gkr::GkrProof::from_bytes(&bytes).unwrap();
             assert!(verify_sheetpan_step(&vk, &bad).is_err(), "tampered Keccak GKR {what} must fail verify");

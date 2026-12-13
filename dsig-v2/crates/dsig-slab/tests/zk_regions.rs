@@ -8,8 +8,8 @@ use dsig_binfield::zk_sumcheck::Char2Mask;
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
-use dsig_slab::circuit::{CircuitTable, CircuitZkCo};
 use dsig_slab::twist::{TwistZkCo, params, zk_segments};
+use dsig_slab::word_ops::{ShiftOp, WordAndZkCo, WordLin, WordSystem};
 use dsig_slab::zk::{ZkBits, ZkClaim, ZkCoProver, region};
 use dsig_twist::{Init, Op, TwistWitness};
 
@@ -47,24 +47,30 @@ fn claims_of(co: &impl ZkCoProver, layout: &Layout, words: &[u64]) -> Vec<ZkClai
 }
 
 #[test]
-fn the_gate_circuits_regions_are_its_random_blinding_rows() {
-    let mut text = String::from("gates 300 inputs 8 outputs 8\n");
-    let mut rng = XofRng::from_seed([1; 32]);
-    for r in 0..300 {
-        if r < 8 {
-            text.push_str("0 0 0 0 0 0 0\n");
-        } else {
-            let (a, b) = (rng.next_u64() as usize % r, rng.next_u64() as usize % r);
-            text.push_str(&format!("1 0 1 1 1 {a} {b}\n"));
-        }
+fn word_and_zk_regions_are_its_random_blinding_half() {
+    let mut sys = WordSystem::new(16);
+    for lane in 0..4usize {
+        let base = lane * 4;
+        sys.push_lin(
+            &WordLin::word(base),
+            &WordLin::word(base + 1),
+            &WordLin::word(base + 2).xor_with(&WordLin::shifted(base, ShiftOp::Rotr64(7))),
+        );
     }
-    let table = CircuitTable::parse(&text).unwrap();
-    let layout = Layout::new(&[("prog", CircuitZkCo::segment_vars(&table)), ("pad", 17)]).unwrap();
-    let co = CircuitZkCo::new(&layout, "prog", &table).unwrap();
-    let o = table.eval(&[true, false, true, true, false, false, true, false]);
+    let layout = Layout::new(&[("prog", sys.segment_vars()), ("pad", 17)]).unwrap();
+    let co = WordAndZkCo::new(&layout, "prog", &sys).unwrap();
+    let mut rng = XofRng::from_seed([1; 32]);
+    let mut wit = vec![0u64; 16];
+    for lane in 0..4usize {
+        let base = lane * 4;
+        let (a, b) = (rng.next_u64(), rng.next_u64());
+        wit[base] = a;
+        wit[base + 1] = b;
+        wit[base + 2] = (a & b) ^ a.rotate_right(7);
+    }
     let fill = |seed: u8| {
         let mut words = vec![0u64; layout.words()];
-        co.fill(&layout, &o, &mut words, &mut XofRng::from_seed([seed; 32]));
+        co.fill(&layout, &wit, &mut words, &mut XofRng::from_seed([seed; 32]));
         words
     };
     let fills: Vec<Vec<u64>> = (0..SEEDS).map(fill).collect();

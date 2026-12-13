@@ -1729,76 +1729,6 @@ impl EvalVmBuilder {
         self.dot(&a_terms, &b_terms)
     }
 
-    /// Evaluate [`crate::transcript_tape::weighted_eq_shifted_range`] on VM slots:
-    /// `sum_{k=0..count-1} eta^k * eq(r_lo, k) * eq(rho_hi, base_rho + k)`.
-    pub fn weighted_eq_shifted_range(
-        &mut self,
-        eta: SlotId,
-        r_lo: &[SlotId],
-        rho_hi: &[SlotId],
-        base_rho: usize,
-        count: usize,
-    ) -> SlotId {
-        let l = rho_hi.len();
-        let lr = r_lo.len();
-        assert!(lr <= l);
-        if count == 0 {
-            return self.zero;
-        }
-        let lim = 1usize << l;
-        assert!(count <= (1usize << lr) && base_rho + count <= lim);
-        let end_r = count;
-        let end_is_full = end_r == lim;
-        let delta = base_rho & (lim - 1);
-
-        let mut dp = [self.zero; 8];
-        dp[(0 << 2) | (1 << 1) | usize::from(end_is_full)] = self.one;
-        let mut eta_2u = eta;
-        for u in 0..l {
-            let r_pair = if u < lr {
-                let ru = r_lo[u];
-                let r0 = self.xor_one(ru);
-                let r1 = self.mul(eta_2u, ru);
-                eta_2u = self.square(eta_2u);
-                [r0, r1]
-            } else {
-                [self.one, self.zero]
-            };
-            let rhou = rho_hi[u];
-            let (prod_01, prod_00) = self.mul_split(r_pair[0], rhou);
-            let (prod_11, prod_10) = self.mul_split(r_pair[1], rhou);
-            let prod_tbl = [[prod_00, prod_01], [prod_10, prod_11]];
-            let d_bit = (delta >> u) & 1;
-            let hi_bit = if end_is_full { 1 } else { (end_r >> u) & 1 };
-            let mut acc_a: [Vec<SlotId>; 8] = core::array::from_fn(|_| Vec::new());
-            let mut acc_b: [Vec<SlotId>; 8] = core::array::from_fn(|_| Vec::new());
-            for state in 0..8usize {
-                let val = dp[state];
-                if val == self.zero {
-                    continue;
-                }
-                let carry = (state >> 2) & 1;
-                let ge_lo = (state >> 1) & 1;
-                let lt_hi = state & 1;
-                let max_xb = if u < lr { 2 } else { 1 };
-                for xb in 0..max_xb {
-                    let s = xb + d_bit + carry;
-                    let yb = s & 1;
-                    let n_carry = s >> 1;
-                    let n_ge_lo = if xb > 0 { 1 } else { ge_lo };
-                    let n_lt_hi = if end_is_full { 1 } else if xb < hi_bit { 1 } else if xb > hi_bit { 0 } else { lt_hi };
-                    let n_st = (n_carry << 2) | (n_ge_lo << 1) | n_lt_hi;
-                    acc_a[n_st].push(val);
-                    acc_b[n_st].push(prod_tbl[xb][yb]);
-                }
-            }
-            for st in 0..8usize {
-                dp[st] = self.dot(&acc_a[st], &acc_b[st]);
-            }
-        }
-        self.xor(dp[(0 << 2) | (1 << 1) | 1], dp[(1 << 2) | (1 << 1) | 1])
-    }
-
     /// 2-state carry DP for `sum_{t=0..2^m - 1} eq(r_s, t) * eq(rho_s, (d + t) mod 2^m)` split by
     /// carry-out `c in {0, 1}` (`d` odd, `1 <= d < 2^m`, `m >= 1`). Costs only `~3` muls/bit and is
     /// aggressively CSE-cached across shifted blocks sharing low-bit offsets.
@@ -2197,84 +2127,6 @@ impl EvalVmBuilder {
         acc
     }
 
-    /// Evaluate `h_zeta_full_word_bit_weight(zeta, rho_6)`.
-    pub fn h_zeta_full_word_bit_weight(&mut self, zeta: SlotId, rho_6: &[SlotId]) -> SlotId {
-        assert_eq!(rho_6.len(), 6);
-        let mut lo3 = self.one;
-        for (u, x_val) in [(0, GF2_64(2)), (1, GF2_64(4)), (2, GF2_64(16))] {
-            let c_xor_1 = self.const_gf64(x_val ^ GF2_64::ONE);
-            let term = self.fma(rho_6[u], c_xor_1, self.one);
-            lo3 = self.mul(lo3, term);
-        }
-        let z2 = self.square(zeta);
-        let z4 = self.square(z2);
-        let mut hi3 = self.one;
-        for (u, zp) in [(3, zeta), (4, z2), (5, z4)] {
-            let z_xor_1 = self.xor_one(zp);
-            let term = self.fma(rho_6[u], z_xor_1, self.one);
-            hi3 = self.mul(hi3, term);
-        }
-        self.mul(lo3, hi3)
-    }
-
-    /// Evaluate `h_zeta_partial_word_bit_weight(zeta, rho_6, n_bytes)`.
-    pub fn h_zeta_partial_word_bit_weight(&mut self, zeta: SlotId, rho_6: &[SlotId], n_bytes: usize) -> SlotId {
-        if n_bytes == 8 {
-            return self.h_zeta_full_word_bit_weight(zeta, rho_6);
-        }
-        let mut lo3 = self.one;
-        for (u, x_val) in [(0, GF2_64(2)), (1, GF2_64(4)), (2, GF2_64(16))] {
-            let c_xor_1 = self.const_gf64(x_val ^ GF2_64::ONE);
-            let term = self.fma(rho_6[u], c_xor_1, self.one);
-            lo3 = self.mul(lo3, term);
-        }
-        let eq_hi3 = self.eq_table(&rho_6[3..6]);
-        let mut zps = Vec::with_capacity(n_bytes);
-        let mut zp = self.one;
-        for b in 0..n_bytes {
-            zps.push(zp);
-            if b + 1 < n_bytes {
-                zp = self.mul(zp, zeta);
-            }
-        }
-        let hi_sum = self.dot(&zps, &eq_hi3[..n_bytes]);
-        self.mul(lo3, hi_sum)
-    }
-
-    /// Evaluate `hash_bytes_zeta(bytes, zeta) = sum_i bytes[i] * zeta^i` using bit-sliced
-    /// `GF(2^8)` decomposition (`sum_{b=0..7} X^b * sum_{i: bit b of bytes[i] == 1} zeta^i`).
-    ///
-    /// Skips zero bytes completely (avoiding unused `zeta^i` powers on sparse 40-byte field encodings)
-    /// and uses at most **7 shared constants** (`X^1..X^7`) across ALL constant strings!
-    pub fn hash_bytes_zeta(&mut self, bytes: &[u8], zeta: SlotId) -> SlotId {
-        if bytes.is_empty() {
-            return self.zero;
-        }
-        let mut bit_terms: [Vec<SlotId>; 8] = core::array::from_fn(|_| Vec::new());
-        for (i, &byte) in bytes.iter().enumerate() {
-            if byte == 0 {
-                continue;
-            }
-            let zp = self.pow_ext(zeta, i as u64);
-            let mut rem = byte;
-            while rem != 0 {
-                let b = rem.trailing_zeros() as usize;
-                bit_terms[b].push(zp);
-                rem &= rem - 1;
-            }
-        }
-        let mut bit_a = Vec::with_capacity(8);
-        let mut bit_b = Vec::with_capacity(8);
-        for (bit, terms) in bit_terms.iter().enumerate() {
-            if !terms.is_empty() {
-                let s = self.sum_xor(terms);
-                bit_a.push(self.const_gf64(GF2_64(1u64 << bit)));
-                bit_b.push(s);
-            }
-        }
-        self.dot(&bit_a, &bit_b)
-    }
-
     /// Evaluate `ShiftOp` bit-bilinear weight `sum_{dst} eq(r_j, dst) * eq(rho_j, src(dst))` in `O(6)` ops.
     pub fn shift_bilinear(&mut self, op: ShiftOp, r_j: &[SlotId], rho_j: &[SlotId]) -> SlotId {
         assert_eq!(r_j.len(), 6);
@@ -2359,8 +2211,8 @@ impl EvalVmBuilder {
 mod tests {
     use super::*;
     use crate::bshout::BinExtShoutSpec;
-    use crate::structured::{eq_child_range, eq_range_sum, eq_shifted_range, eq_stride4_range, shift_bilinear};
-    use crate::transcript_tape::{geom_range_weight, h_zeta_full_word_bit_weight, h_zeta_partial_word_bit_weight, hash_bytes_zeta};
+    use crate::structured::{eq_child_range, eq_range_sum, eq_shifted_range, eq_stride4_range, shift_bilinear, tilde_beta_gf64};
+    use crate::transcript_tape::geom_range_weight;
     use crate::unified::{UnifiedStepCo, UnifiedStepSpec};
     use dsig_binfield::{BinTarget, BinTranscript};
     use dsig_field::rng::{SplitMix64, XofRng};
@@ -2477,16 +2329,13 @@ mod tests {
         let s_rsum = b.eq_range_sum(&r6_s, 9, 27);
         let s_geom = b.geom_range_weight(zeta_s, &r6_s, 5, 29);
         let s_beta = b.tilde_beta_frob(73, &rho9_s);
-        let s_hz8 = b.h_zeta_full_word_bit_weight(zeta_s, &rho6_s);
-        let s_hz5 = b.h_zeta_partial_word_bit_weight(zeta_s, &rho6_s, 5);
-        let s_hbytes = b.hash_bytes_zeta(b"squeeze", zeta_s);
+        let s_bg64 = b.tilde_beta_gf64_frob(0, &rho6_s);
         let s_rotr = b.shift_bilinear(ShiftOp::Rotr64(17), &r6_s, &rho6_s);
         let s_sar = b.shift_bilinear(ShiftOp::Sar(63), &r6_s, &rho6_s);
         let s_dot = b.dot(&r6_s, &rho6_s);
         let s_dot2 = b.dot(&r6_s[..2], &rho6_s[..2]);
         let s_eq6 = b.eq_eval(&r6_s, &rho6_s);
         let s_xsum = b.sum_xor(&rho9_s);
-        let s_weq = b.weighted_eq_shifted_range(zeta_s, &r6_s, &rho9_s, 137, 29);
 
         let exp_shift = eq_shifted_range(&r6, &rho6, 7, 19, 25);
         let exp_blk = eq_shifted_range(&r6, &rho6, 32, 16, 12);
@@ -2496,9 +2345,7 @@ mod tests {
         let exp_rsum = eq_range_sum(&r6, 9, 27);
         let exp_geom = geom_range_weight(zeta, &r6, 5, 29);
         let exp_beta = tilde_beta_frob(73, &rho9);
-        let exp_hz8 = h_zeta_full_word_bit_weight(zeta, &rho6);
-        let exp_hz5 = h_zeta_partial_word_bit_weight(zeta, &rho6, 5);
-        let exp_hbytes = hash_bytes_zeta(b"squeeze", zeta);
+        let exp_bg64 = tilde_beta_gf64(0, &rho6);
         let eq_r6 = dsig_binfield::poly::eq_table(&r6);
         let eq_rho6 = dsig_binfield::poly::eq_table(&rho6);
         let exp_rotr = shift_bilinear(ShiftOp::Rotr64(17), &eq_r6, &eq_rho6);
@@ -2507,7 +2354,6 @@ mod tests {
         let exp_dot2 = (r6[0] * rho6[0]) ^ (r6[1] * rho6[1]);
         let exp_eq6 = dsig_binfield::poly::eq_eval(&r6, &rho6);
         let exp_xsum = rho9.iter().copied().fold(BinExt::ZERO, |a, x| a ^ x);
-        let exp_weq = crate::transcript_tape::weighted_eq_shifted_range(zeta, &r6, &rho9, 137, 29);
 
         assert!(b.used_dot2_pair_lanes() > 0, "expected Dot2Pair bank usage");
         assert!(b.used_eq2_lanes() > 0, "expected EqStep bank usage");
@@ -2521,16 +2367,13 @@ mod tests {
             (s_rsum, exp_rsum),
             (s_geom, exp_geom),
             (s_beta, exp_beta),
-            (s_hz8, exp_hz8),
-            (s_hz5, exp_hz5),
-            (s_hbytes, exp_hbytes),
+            (s_bg64, exp_bg64),
             (s_rotr, exp_rotr),
             (s_sar, exp_sar),
             (s_dot, exp_dot),
             (s_dot2, exp_dot2),
             (s_eq6, exp_eq6),
             (s_xsum, exp_xsum),
-            (s_weq, exp_weq),
         ] {
             let c_exp = b.const_ext(exp_v);
             b.assert_eq_if_nz(got_s, c_exp);
@@ -2569,7 +2412,6 @@ mod tests {
             bshout: Some(bshout),
             ring_frob: None,
             fft_gkr: None,
-            refill_eval: None,
             transcript: None,
             squeeze: None,
         };

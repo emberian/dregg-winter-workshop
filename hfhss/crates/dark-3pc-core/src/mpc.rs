@@ -47,6 +47,7 @@ use dark_nonlin::turboshake::turboshake128;
 use dark_nonlin::vec_spline3pc::{blend_adjacent_leaf_slots, VecSplineTable};
 
 mod dealerfree;
+pub mod fliop;
 pub mod gemm_m61;
 pub mod vgates;
 pub mod rnsgates;
@@ -54,12 +55,57 @@ pub mod rnsspline;
 pub mod modconv;
 pub mod ring;
 pub mod ringmpc;
+pub use fliop::{FlIopBatchAccumulator, FlIopVerifyStats};
 pub use ringmpc::{client_masked_input_r, client_verify_output_macs_r};
 #[allow(unused_imports)]
 pub use vgates::interp_coeffs;
 mod pcgcorr;
 mod dfgates;
 pub mod rss;
+
+/// Structured active-malicious abort / verification error for `dark-3pc-core`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MpcError {
+    /// Identifiable abort pinpointing the deviating custodian (e.g., FLIOP prover/dealer whose
+    /// quadratic bit, carry, one-hot, payload, or proof-polynomial check failed with valid `Ext2`
+    /// MACs, or an equivocating challenge sender).
+    IdentifiableAbort {
+        culprit: usize,
+        stage: String,
+        reason: String,
+    },
+    /// Pairwise `Ext2(p61) x Ext2(m61)` MAC digest mismatch between two custodians.
+    MacCheckFailed {
+        me: usize,
+        peer: usize,
+        stage: String,
+        flush: u64,
+    },
+    /// Unreduced field element, invalid length, or authenticated transport error.
+    Wire(WireError),
+}
+
+impl std::fmt::Display for MpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MpcError::IdentifiableAbort { culprit, stage, reason } => {
+                write!(f, "identifiable abort (culprit custodian {culprit}, stage {stage}): {reason}")
+            }
+            MpcError::MacCheckFailed { me, peer, stage, flush } => {
+                write!(f, "custodian {me}: MAC check with custodian {peer} failed (stage {stage}, flush {flush})")
+            }
+            MpcError::Wire(e) => write!(f, "wire error: {e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for MpcError {}
+
+impl From<WireError> for MpcError {
+    fn from(e: WireError) -> Self {
+        MpcError::Wire(e)
+    }
+}
 
 pub const STAT_BITS: u32 = 40;
 
@@ -284,6 +330,9 @@ pub struct Party {
     pub no_mask_reject: bool,
     /// `pcg_rush` exploit: the coin contributions `a` already used.
     rush_coin: Option<([u8; 32], Option<Vec<u8>>)>,
+    /// Optional active deferred degree-2 FLIOP accumulator ([`FlIopBatchAccumulator`]) for
+    /// layer-end or token-end compressed spline & quadratic verification.
+    pub fliop: Option<fliop::FlIopBatchAccumulator>,
 }
 
 impl Party {
@@ -327,6 +376,7 @@ impl Party {
             tamper: None,
             tamper_fired: false,
             rush_coin: None,
+            fliop: None,
             #[cfg(test)]
             sac_views: Vec::new(),
             #[cfg(test)]
@@ -565,8 +615,27 @@ impl Party {
         self.sig[other].push(if self.id == b { fp61_sub(0, z) } else { z });
     }
 
-    /// Batched check of every opening and sacrifice since the last flush: each pair compares stream digests.
-    pub fn flush(&mut self) {
+    /// Start deferred layer-end / token-end batched degree-2 FLIOP verification on this [`Party`].
+    /// Subsequent `spline_v2_ext2` calls execute in 1 wide vectorized round (`0` inline square
+    /// openings) and accumulate checks until [`Party::verify_fliop_batch`].
+    pub fn begin_fliop_batch(&mut self) {
+        self.fliop = Some(fliop::FlIopBatchAccumulator::new());
+    }
+
+    /// Verify and drain the active [`FlIopBatchAccumulator`] in one constant-round `< 2^-121` check.
+    pub fn verify_fliop_batch(&mut self) -> Result<fliop::FlIopVerifyStats, MpcError> {
+        match self.fliop.take() {
+            Some(mut acc) => acc.verify(self),
+            None => Ok(fliop::FlIopVerifyStats {
+                soundness_error_log2: fliop::fliop_soundness_error_log2(0),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Checked batched check of every opening and sacrifice since the last flush: each pair compares
+    /// stream digests and returns [`MpcError::MacCheckFailed`] on any mismatch without panicking.
+    pub fn try_flush(&mut self) -> Result<(), MpcError> {
         let me = self.id;
         let f = self.flushes;
         self.flushes += 1;
@@ -604,7 +673,7 @@ impl Party {
             self.sig[j].clear();
         }
         if sends.is_empty() {
-            return;
+            return Ok(());
         }
         let theirs = if self.echo_digests {
             // Rushing custodian (malicious-custodian suite): receive the peers' digests first and send them back.
@@ -616,10 +685,25 @@ impl Party {
         };
         if self.echo_digests {
             // The rushing custodian does not abort itself.
-            return;
+            return Ok(());
         }
-        for ((j, h), t) in from.iter().zip(&expect).zip(&theirs) {
-            assert_eq!(&h[..], &t[..], "custodian {me}: MAC check with custodian {j} failed (stage {}, flush {f})", self.net.stage);
+        for ((&j, h), t) in from.iter().zip(&expect).zip(&theirs) {
+            if h[..] != t[..] {
+                return Err(MpcError::MacCheckFailed {
+                    me,
+                    peer: j,
+                    stage: self.net.stage.clone(),
+                    flush: f,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched check of every opening and sacrifice since the last flush: each pair compares stream digests.
+    pub fn flush(&mut self) {
+        if let Err(err) = self.try_flush() {
+            panic!("{err}");
         }
     }
 

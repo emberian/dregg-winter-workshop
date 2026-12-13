@@ -262,7 +262,7 @@ fn finals_that_cancel_in_the_row_summand_are_caught_by_the_host_batch() {
     let (proof, _) = f.co.prove(&table, &mut XofRng::from_seed([3; 32]), &mut t).unwrap();
     let mut tv = BinTranscript::new(b"gather");
     assert!(f.co.verify(&f.layout, &proof, &mut tv).is_ok());
-    let gamma = f.co.bind(&f.layout, &mut BinTranscript::new(b"gather")).unwrap().gamma;
+    let gamma = f.co.bind(&f.layout, &mut PublicHeader::new(&mut BinTranscript::new(b"gather"))).unwrap().gamma;
     for k in 0..2 {
         let mut bad = proof.clone();
         bad.hosts[k].coords[0] ^= gamma[1];
@@ -283,7 +283,7 @@ fn a_gather_is_the_row_columns_extension_and_a_false_one_is_refused() {
     let f = fixture(10);
     let table = Bits { layout: &f.layout, words: &f.words };
     let mut t = BinTranscript::new(b"gather-definition");
-    let coins = f.co.bind(&f.layout, &mut t).unwrap();
+    let coins = f.co.bind(&f.layout, &mut PublicHeader::new(&mut t)).unwrap();
     let eq_b = eq_table(&coins.tau_b);
     let r = t.challenge_exts(W);
     for (k, h) in f.co.hosts.iter().enumerate() {
@@ -303,18 +303,13 @@ fn a_gather_is_the_row_columns_extension_and_a_false_one_is_refused() {
                 .collect();
             mle_eval(&col, &point)
         };
-        let hp = HostLinkProof {
-            access: BinExt::ZERO,
-            rv: BinExt::ZERO,
-            row_rounds: vec![],
-            en: column(&|p| p.en_word, true),
-            coords: vec![column(&|p| p.val_words[0], false), column(&|p| p.addr_word.unwrap(), false)],
-            chunk: vec![BinExt::ZERO; f.co.widths().len()],
-            mirror: vec![BinExt::ZERO; f.co.widths().len()],
-            host_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
-            ptr_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
-        };
-        let (mut host_g, _) = f.co.row_claims(&coins, k, &r, &point, &hp);
+        let mut vals = vec![
+            column(&|p| p.en_word, true),
+            column(&|p| p.val_words[0], false),
+            column(&|p| p.addr_word.unwrap(), false),
+        ];
+        vals.extend(core::iter::repeat_n(BinExt::ZERO, 2 * f.co.widths().len()));
+        let (mut host_g, _) = f.co.row_claims(&coins, k, &r, &point, &vals);
         let m = fold_shared(host, host_g.vars, host_g.lo, &host_g.shared);
         let x = t.challenge_exts(host_g.vars - host_g.shared.len());
         for (c, (l, v)) in host_g.claims.iter().enumerate() {
@@ -415,14 +410,14 @@ mod records {
 
     const W: usize = 5;
 
-    struct Rec {
-        layout: Layout,
-        co: PointerLinkCo,
-        words: Vec<u64>,
+    pub(super) struct Rec {
+        pub(super) layout: Layout,
+        pub(super) co: PointerLinkCo,
+        pub(super) words: Vec<u64>,
     }
 
     /// Host: 4 lanes of 4 words, one port at `(en 0, a 1, b 2)`.
-    fn rec_fixture() -> Rec {
+    pub(super) fn rec_fixture() -> Rec {
         // Records of 2^7 bits (two words) in the lower half; the second column is in the upper
         // half of the segment, like a sponge's `Output`.
         let layout = Layout::new(&[("tbl", 7 + W + 1), ("h", 2 + 8), ("p", 2 + 6)]).unwrap();
@@ -525,7 +520,7 @@ mod coin_order {
 
     fn forge(co: &PointerLinkCo, table: &Bits<'_>, t: &mut BinTranscript) -> PointerLinkProof {
         let layout = table.layout;
-        let mut coins = co.bind(layout, t).unwrap();
+        let mut coins = co.bind(layout, &mut PublicHeader::new(t)).unwrap();
         // The forger needs `lambda2` before it commits to `rv'`. If `bind` drew it (the broken
         // order), it has the real coin; otherwise it guesses from a fork of the transcript.
         let lam2 = if coins.lambda2 != BinExt::ZERO {
@@ -620,7 +615,7 @@ mod coin_order {
         let (rho, fin) = prove_multivariate_with(
             tabs,
             co.row_degree(),
-            |v: &[BinExt]| v[0] * co.row_summand(&coins, 0, &v[1..]),
+            |v: &[BinExt]| v[0] * co.row_summand(&mut Plain, &coins, 0, &v[1..]),
             transcript_channel(t, LABEL_ROW, &mut row_rounds),
         );
         let vals = &fin[1..];
@@ -636,7 +631,7 @@ mod coin_order {
             host_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
             ptr_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
         };
-        let (hg, pg) = co.row_claims(&coins, 0, &r, &rho, &hp);
+        let (hg, pg) = co.row_claims(&coins, 0, &r, &rho, vals);
         hp.host_batch = PointerLinkCo::prove_batch(table, &hg, None, t).0;
         hp.ptr_batch = PointerLinkCo::prove_batch(table, &pg, None, t).0;
         PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batches, hosts: vec![hp] }
@@ -649,13 +644,13 @@ mod coin_order {
 mod parts {
     use super::*;
 
-    struct Parts {
-        layout: Layout,
-        co: PointerLinkCo,
-        words: Vec<u64>,
+    pub(super) struct Parts {
+        pub(super) layout: Layout,
+        pub(super) co: PointerLinkCo,
+        pub(super) words: Vec<u64>,
     }
 
-    fn fixture() -> Parts {
+    pub(super) fn fixture() -> Parts {
         let layout = Layout::new(&[("a", 7 + 3), ("b", 8 + 1), ("h", 3 + 8), ("p", 3 + 6)]).unwrap();
         let id = |n: &str| layout.id(n).unwrap();
         let target = LinkTarget::records(vec![
@@ -739,7 +734,7 @@ mod parts {
 /// zero words, high variables above the shared block, and blocks of 0 to 12 variables.
 mod lane_passes {
     use dsig_binfield::poly::mle_eval;
-    use dsig_field::sumcheck::prove_multivariate_with;
+    use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel};
 
     use super::*;
 
@@ -846,8 +841,153 @@ mod lane_passes {
             for (p, pc) in tg.parts.iter().zip(&cols) {
                 let want: Vec<BinExt> = pc.iter().map(|col| mle_eval(col, &r[..p.entry_vars])).collect();
                 assert_eq!(part_values(p, &part_lanes(&layout, &words, p, &r), &eq_b), want);
-                assert_eq!(column_values(&layout, &words, p, &r, &eq_b), want);
             }
         }
+    }
+}
+
+/// The hiding mode of [`PointerLinkCo`] through [`crate::hidden::Coprocessor`]: roundtrips on
+/// both openings (indexed arena, non-indexed records, multi-part target), refusals of false
+/// lookups, non-one-hot pointers, rows of no port, and tampered proofs, plus two witnesses under
+/// one view.
+mod hiding {
+    use super::*;
+    use crate::hidden::harness::{self, Cheat};
+    use crate::zk::ZkPcsMode;
+    use dsig_binfield::BIN_EXT_BYTES;
+
+    fn sent_in_order(proof: &PointerLinkProof) -> Vec<BinExt> {
+        let mut log = Vec::new();
+        log.push(proof.rv);
+        log.extend(proof.index_rounds.iter().flatten().copied());
+        log.extend(&proof.t_vals);
+        log.push(proof.access);
+        for b in &proof.target_batches {
+            log.extend(b.rounds.iter().flatten().copied());
+            log.push(b.value);
+        }
+        for h in &proof.hosts {
+            log.push(h.access);
+            log.push(h.rv);
+        }
+        for h in &proof.hosts {
+            log.extend(h.row_rounds.iter().flatten().copied());
+            log.push(h.en);
+            log.extend(&h.coords);
+            log.extend(&h.chunk);
+            log.extend(&h.mirror);
+            log.extend(h.host_batch.rounds.iter().flatten().copied());
+            log.push(h.host_batch.value);
+            log.extend(h.ptr_batch.rounds.iter().flatten().copied());
+            log.push(h.ptr_batch.value);
+        }
+        log
+    }
+
+    #[test]
+    fn the_hiding_link_accepts_what_the_transparent_link_accepts() {
+        let f = fixture(1);
+        let r = records::rec_fixture();
+        let p = parts::fixture();
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            for (name, layout, words, co) in [
+                ("indexed", &f.layout, &f.words, &f.co),
+                ("records", &r.layout, &r.words, &r.co),
+                ("parts", &p.layout, &p.words, &p.co),
+            ] {
+                let proof = harness::run(layout, words, co, mode, Cheat::default())
+                    .unwrap_or_else(|e| panic!("{name} {mode:?}: {e}"));
+                let shape = co.hidden_shape(layout);
+                assert_eq!(proof.added_bytes(), 3 * BIN_EXT_BYTES * shape.products, "{name} {mode:?}");
+                assert_eq!(sent_in_order(&proof.inner).len(), shape.sends, "{name} {mode:?}");
+                let bits = Bits { layout, words };
+                let (plain, _) = co.prove(&bits, &mut XofRng::from_seed([1; 32]), &mut BinTranscript::new(b"p")).unwrap();
+                assert_eq!(plain.to_bytes().len(), proof.inner.to_bytes().len(), "{name} {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_hiding_link_refuses_lies_non_onehot_pointers_and_tampered_proofs() {
+        // 1. Wrong value on an enabled port -> check 0 (`IndexFinal`) carries it.
+        let f = fixture(2);
+        let mut wrong_val = f.words.clone();
+        wrong_val[host_word(&f, 0, 0, f.co.hosts[0].ports[0].val_words[0])] ^= 1 << 37;
+        harness::refusals(&f.layout, &wrong_val, &f.co, 0);
+
+        // 2. Weight-3 low chunk passing the lookup identity -> check 4 (`RowFinal` of host 0:
+        //    check 0 IndexFinal, 1 target batch, 2-3 shares, 4 host 0 RowFinal).
+        let f6 = fixture(6);
+        let w0 = f6.co.widths()[0];
+        let arena = f6.layout.word_range(f6.co.target.parts[0].seg).start;
+        let addr_of = |h: usize, lane: usize, p: usize| {
+            f6.words[host_word(&f6, h, lane, f6.co.hosts[h].ports[p].addr_word.unwrap())] as usize
+        };
+        let mut all_ports = vec![];
+        for (h, host) in f6.co.hosts.iter().enumerate() {
+            for lane in 0..1usize << host.lane_vars {
+                for p in 0..host.ports.len() {
+                    if enabled(&f6, h, lane, p) {
+                        all_ports.push((h, lane, p));
+                    }
+                }
+            }
+        }
+        let (h, lane, p) = all_ports
+            .iter()
+            .copied()
+            .find(|&(h, lane, p)| {
+                h == 0 && {
+                    let addr = addr_of(h, lane, p);
+                    let (k, base) = (addr & ((1 << w0) - 1), addr & !((1 << w0) - 1));
+                    let cells = [base | (k ^ 1), base | (k ^ 2), base | (k ^ 3)];
+                    !all_ports.iter().any(|&(h2, l2, p2)| (h2, l2, p2) != (h, lane, p) && cells.contains(&addr_of(h2, l2, p2)))
+                }
+            })
+            .expect("isolated port on host 0");
+        let addr = addr_of(h, lane, p);
+        let (k, base) = (addr & ((1 << w0) - 1), addr & !((1 << w0) - 1));
+        let cells = [base | (k ^ 1), base | (k ^ 2), base | (k ^ 3)];
+        let mut w3 = f6.words.clone();
+        let pw = ptr_word(&f6, h, lane, p);
+        w3[pw] = f6.words[pw] & !(1u64 << k) | cells.iter().fold(0u64, |acc, &c| acc | 1 << (c & ((1 << w0) - 1)));
+        let val = f6.words[host_word(&f6, h, lane, f6.co.hosts[h].ports[p].val_words[0])];
+        for c in cells {
+            w3[arena + c] = val;
+        }
+        harness::refusals(&f6.layout, &w3, &f6.co, 4);
+
+        // 3. A row of no port carrying a pointer -> check 4 (`RowFinal` of host 0).
+        let mut extra_ptr = f.words.clone();
+        extra_ptr[ptr_word(&f, 0, 2, 3)] = PointerLinkCo::encode_pointer(f.co.widths(), 7);
+        harness::refusals(&f.layout, &extra_ptr, &f.co, 4);
+
+        // 4. Tampered hiding proofs refused on both openings.
+        let tampers: [(&str, &dyn Fn(&mut crate::hidden::HiddenProof<PointerLinkProof>)); 6] = [
+            ("rv", &|p| p.inner.rv += BinExt::ONE),
+            ("t_vals[0]", &|p| p.inner.t_vals[0] += BinExt::ONE),
+            ("shares", &|p| {
+                p.inner.hosts[0].access += BinExt::ONE;
+                p.inner.hosts[1].access += BinExt::ONE;
+            }),
+            ("row en", &|p| p.inner.hosts[0].en += BinExt::ONE),
+            ("product wire", &|p| p.products[0] += BinExt::ONE),
+            ("opened z", &|p| p.opened[0] += BinExt::ONE),
+        ];
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            for (what, tamper) in tampers {
+                let err = harness::run_tampered(&f.layout, &f.words, &f.co, mode, Cheat::default(), tamper).unwrap_err();
+                assert!(err.starts_with("finish: "), "{mode:?} {what}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pads_of_one_witness_explain_the_view_of_another() {
+        let a = fixture(11);
+        let b = fixture(12);
+        assert_eq!(a.layout, b.layout);
+        assert_eq!(a.co, b.co);
+        harness::one_view_two_witnesses(&a.layout, &a.co, &a.words, &b.words, &sent_in_order);
     }
 }

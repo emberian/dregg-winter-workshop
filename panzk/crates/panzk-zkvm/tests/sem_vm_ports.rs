@@ -207,3 +207,27 @@ fn fc_butterfly_matches_final_codeword_layers() {
         prove_verify(&prog, &exec).unwrap();
     }
 }
+
+/// Adjacent loops + field rows + carried inputs (`fc_butterfly`, `fc_butterfly_rows`) prove and
+/// verify in hiding mode (`prove_zk` / `verify_zk`), while books with aligned ports (`perm_chain`)
+/// remain explicitly refused until `AlignedLinkCo` and `KeccakInPlaceCo` move onto `run_hidden`.
+#[test]
+fn adjacent_field_butterfly_proves_hiding_and_aligned_ports_still_refused() {
+    use dsig_binfield::BinZkProfile;
+
+    for prog in [SemVmProgram::embedded_fc_butterfly_rows().unwrap(), SemVmProgram::embedded_fc_butterfly().unwrap()] {
+        let exec = prog.execute(0, 4, 0x0123_4567_89ab_cdef, 1 << 40, [0; 4], vec![]).unwrap();
+        assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+        let proof = prog.prove_zk(&exec, BinZkProfile::Everyday80, [0x71; 32]).unwrap();
+        assert!(proof.adjacent.is_some());
+        assert!(!proof.fields.is_empty());
+        prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &proof).unwrap();
+    }
+
+    let perm = SemVmProgram::embedded_perm_chain().unwrap();
+    let exec_perm = perm.execute(0, 3, 0, 1 << 20, [0; 4], vec![]).unwrap();
+    assert!(matches!(
+        perm.prove_zk(&exec_perm, BinZkProfile::Everyday80, [0x72; 32]),
+        Err(SemVmError::InvalidProgram(_))
+    ));
+}

@@ -46,9 +46,9 @@ use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::proof_freivalds::weight_digest_i8;
 use dark_pouw::stream_reinspire::sketch_io::PackedSketchRecord;
 use dark_pouw::stream_reinspire::{
-    default_packed_block_cols, BundleError, KskUpload, PackedStreamBatchQuery, PackedStreamLayerParams,
-    PackedStreamPending, PackedStreamResponse, PackedStreamServerLayer, SketchBundle, StreamError, StreamParams,
-    StreamReject, StreamSession,
+    default_packed_block_cols, BsgsSketchRecord, BsgsSubringConfig, BsgsSubringLayerParams, BundleError,
+    KskUpload, PackedStreamBatchQuery, PackedStreamLayerParams, PackedStreamPending, PackedStreamResponse,
+    PackedStreamServerLayer, SketchBundle, StreamError, StreamParams, StreamReject, StreamSession,
 };
 use dark_pouw::xof::{Digest, SeedSource};
 use dreggference_wire::protocol::ModelRecord;
@@ -95,6 +95,9 @@ pub enum DsketchKind {
     SketchBankState = 3,
     /// [`SketchProvenance`]: the CRS seed and the weight commitment every entry was built from.
     Provenance = 4,
+    /// [`BsgsSketchRecord`]: `8x4` BSGS subring layer record, single public mask `A_pub`, and
+    /// constant-time 3-probe shift-equivariant row-0 sketch (`c_0` only, `T`-fold smaller adjoint).
+    BsgsSubring = 5,
 }
 
 impl DsketchKind {
@@ -104,6 +107,7 @@ impl DsketchKind {
             2 => Some(Self::Packed),
             3 => Some(Self::SketchBankState),
             4 => Some(Self::Provenance),
+            5 => Some(Self::BsgsSubring),
             _ => None,
         }
     }
@@ -658,6 +662,25 @@ impl<'k> DsketchWriter<'k> {
         Ok(body.len())
     }
 
+    /// Append a `BSGS-Epoch-StreamReinsPIRe` record (single public mask `A_pub` + 3-probe
+    /// shift-equivariant row-0 sketch storing only `c_0`). Refuses retired sketches.
+    pub fn append_bsgs_subring(
+        &mut self,
+        name: &str,
+        rec: &BsgsSketchRecord,
+        binding: WeightBinding,
+    ) -> Result<usize, DsketchError> {
+        let lp = &rec.layer;
+        self.check_record_binding(&lp.seed, &lp.w_digest, lp.k, lp.n_cols, &binding)?;
+        if rec.sketch.is_retired() {
+            return Err(DsketchError::Record(BundleError::Retired));
+        }
+        let body = rec.encode().map_err(DsketchError::Record)?;
+        self.append(name, DsketchKind::BsgsSubring, &body)?;
+        self.bind(name, binding)?;
+        Ok(body.len())
+    }
+
     /// Write provenance, index and the keyed footer MAC, sync, and atomically replace `path`.
     /// Returns the file size.
     pub fn finish(mut self) -> Result<u64, DsketchError> {
@@ -844,6 +867,17 @@ impl DsketchReader {
         let lp = &bundle.layer;
         self.check_bound(name, &lp.seed, &lp.w_digest, lp.k, lp.n_cols)?;
         Ok(bundle)
+    }
+
+    pub fn load_bsgs_subring(&mut self, name: &str) -> Result<BsgsSketchRecord, DsketchError> {
+        let record =
+            BsgsSketchRecord::decode(&self.read_kind(name, DsketchKind::BsgsSubring)?).map_err(DsketchError::Record)?;
+        if record.sketch.is_retired() {
+            return Err(DsketchError::Retired(name.to_string()));
+        }
+        let lp = &record.layer;
+        self.check_bound(name, &lp.seed, &lp.w_digest, lp.k, lp.n_cols)?;
+        Ok(record)
     }
 }
 
@@ -1262,8 +1296,8 @@ pub fn direct_dsketch_entry_name(matrix_idx: u32) -> String {
     format!("matrix.{matrix_idx}")
 }
 
-/// Enumerate exactly the fused projection names and one-based layer ids registered by
-/// `bonsai-infer --packed-gpu`, without loading any tensor bodies.
+/// Enumerate exactly the fused projection names and zero-based canonical manifest indices (`0..m`)
+/// registered by `bonsai-infer --packed-gpu`, without loading any tensor bodies.
 pub fn bonsai_dsketch_spec_from_gguf(
     gguf: &Path,
     params: StreamParams,
@@ -1275,7 +1309,7 @@ pub fn bonsai_dsketch_spec_from_gguf(
     let header = GgufHeader::read(&mut f)?;
     let config = header.to_bonsai_config()?;
     let mut tensors = Vec::new();
-    let mut next_layer = 1u64;
+    let mut next_layer = 0u64;
     let mut push = |name: String| {
         tensors.push((name, next_layer));
         next_layer += 1;
@@ -1421,6 +1455,37 @@ pub fn validate_packed_record(
     .map_err(DsketchError::Stream)?;
     if rec.layer != expected {
         return Err(DsketchError::Mismatch(format!("entry {:?} packed layer parameters mismatch", iw.name)));
+    }
+    Ok(())
+}
+
+/// Verify a `BSGS-Epoch-StreamReinsPIRe` record against an integer weight matrix and expected
+/// `(config, crs, layer)`: non-degenerate single mask + 3-probe shift-equivariant row-0 sketch,
+/// matching weight digest and exact coherent MGF layer parameters.
+pub fn validate_bsgs_record(
+    rec: &BsgsSketchRecord,
+    config: &BsgsSubringConfig,
+    crs: &Digest,
+    layer: u64,
+    iw: &IntWeight,
+) -> Result<(), DsketchError> {
+    if rec.is_degenerate() {
+        return Err(DsketchError::Mismatch(format!(
+            "entry {:?} has a zero BSGS mask or a degenerate 3-probe shift-equivariant sketch",
+            iw.name
+        )));
+    }
+    let expected_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
+    if rec.layer.w_digest != expected_digest {
+        return Err(DsketchError::Mismatch(format!("entry {:?} weight digest mismatch", iw.name)));
+    }
+    let expected = BsgsSubringLayerParams::derive(config, crs, layer, iw, rec.layer.mask_digest)
+        .map_err(DsketchError::Stream)?;
+    if rec.layer != expected {
+        return Err(DsketchError::Mismatch(format!(
+            "entry {:?} BSGS subring layer parameters mismatch",
+            iw.name
+        )));
     }
     Ok(())
 }
@@ -2384,5 +2449,80 @@ mod tests {
             peak_rss_bytes() as f64 / (1 << 20) as f64,
             rss0 as f64 / (1 << 20) as f64,
         );
+    }
+
+    #[test]
+    fn dsketch_bsgs_subring_3probe_shift_equivariant_round_trip_and_tamper_retire() {
+        use dark_pouw::stream_reinspire::{
+            BsgsSubringServerLayer, BsgsSubringSession, BSGS_SKETCH_TAU,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bsgs.dsketch");
+        let cfg = BsgsSubringConfig::insecure_test(64, 16, 4, 4).unwrap();
+        let w = weight(32, 32, 0xB565_D5);
+        let (srv, mask, sketch) =
+            BsgsSubringServerLayer::setup_and_build_sketch(&cfg, &CRS, 5, &w, &SeedSource::OsEntropy).unwrap();
+        assert_eq!(sketch.probes(), BSGS_SKETCH_TAU);
+        assert_eq!(sketch.row0_adjoint().len(), BSGS_SKETCH_TAU);
+
+        let rec = BsgsSketchRecord::new(srv.public, mask, sketch).unwrap();
+        validate_bsgs_record(&rec, &cfg, &CRS, 5, &w).unwrap();
+        assert!(validate_bsgs_record(&rec, &cfg, &CRS, 6, &w).is_err());
+
+        let key = key();
+        let mut writer = DsketchWriter::create(&path, &key, &CRS).unwrap();
+        writer.append_bsgs_subring("blk.5.bsgs", &rec, binding(0, &w, None)).unwrap();
+        writer.finish().unwrap();
+
+        let mut rd = DsketchReader::open(&path, &key).unwrap();
+        assert!(matches!(rd.load_packed("blk.5.bsgs"), Err(DsketchError::Kind { .. })));
+        let back = rd.load_bsgs_subring("blk.5.bsgs").unwrap();
+        assert_eq!(back.layer, rec.layer);
+        assert_eq!(back.mask, rec.mask);
+        assert_eq!(back.sketch.probes(), 3);
+        validate_bsgs_record(&back, &cfg, &CRS, 5, &w).unwrap();
+
+        // Verify honest multi-row slices across t=0 and t=1..3 using ONLY row-0 adjoint c_0.
+        let session = BsgsSubringSession::new(&cfg, &CRS, &SeedSource::OsEntropy).unwrap();
+        let prestaged = srv.prestage_ksk(session.ksk()).unwrap();
+        let x0 = vec![2i8; 32];
+        let (q0, p0) = session.query_slice(&back.layer, &x0, 0, 1).unwrap();
+        let r0 = srv.respond_slice(&w, &q0, &prestaged).unwrap();
+        let y0 = session.verify_and_decrypt_slice(p0, &back.layer, &r0, &back.mask, &back.sketch).unwrap();
+        assert_eq!(y0, clear_packed_product(&x0, &w, 1));
+
+        let x12: Vec<i8> = (0..64).map(|i| ((i % 9) as i8) - 4).collect();
+        let (q12, p12) = session.query_slice(&back.layer, &x12, 1, 2).unwrap();
+        let r12 = srv.respond_slice(&w, &q12, &prestaged).unwrap();
+        let y12 = session.verify_and_decrypt_slice(p12, &back.layer, &r12, &back.mask, &back.sketch).unwrap();
+        assert_eq!(y12, clear_packed_product(&x12, &w, 2));
+        assert_eq!(session.sk_reads(), 2);
+
+        // Cancelling tamper (+1 on row 0, -1 on row 1) MUST be caught by per-row constant-time 3-probe guard!
+        let sess_t = BsgsSubringSession::new(&cfg, &CRS, &SeedSource::OsEntropy).unwrap();
+        let pre_t = srv.prestage_ksk(sess_t.ksk()).unwrap();
+        let (qt, pt) = sess_t.query_slice(&back.layer, &x12, 2, 2).unwrap();
+        let mut rt = srv.respond_slice(&w, &qt, &pre_t).unwrap();
+        rt.b_star[3] = (rt.b_star[3] + 1) % Q_STREAM;
+        rt.b_star[w.n + 3] = (rt.b_star[w.n + 3] + Q_STREAM - 1) % Q_STREAM;
+        assert_eq!(
+            sess_t.verify_and_decrypt_slice(pt, &back.layer, &rt, &back.mask, &back.sketch),
+            Err(StreamReject::Direct)
+        );
+        assert_eq!(sess_t.sk_reads(), 0, "sk_reads MUST remain 0 on tampered BSGS reply");
+        assert!(back.sketch.is_retired());
+
+        // Persisting a retired BsgsSketchRecord is refused, and in-place retire_entry blocks reload.
+        let retired_path = dir.path().join("retired_bsgs.dsketch");
+        let mut w_ret = DsketchWriter::create(&retired_path, &key, &CRS).unwrap();
+        assert!(matches!(
+            w_ret.append_bsgs_subring("blk.5.bsgs", &back, binding(0, &w, None)),
+            Err(DsketchError::Record(BundleError::Retired))
+        ));
+        retire_entry(&path, &key, "blk.5.bsgs").unwrap();
+        assert!(matches!(
+            DsketchReader::open(&path, &key).unwrap().load_bsgs_subring("blk.5.bsgs"),
+            Err(DsketchError::Retired(_))
+        ));
     }
 }

@@ -194,12 +194,13 @@ pub(crate) fn admit_worker(
 }
 
 /// Admit the model a new escrow pays for: registered as `model_id` and judgeable by the
-/// `Dispute58` court.
+/// `Dispute58` court (`w_mat_root != 0`).
 pub(crate) fn admit_model(program: &Address, model: &AccountView, model_id: u64) -> ProgramResult {
     let model = load_model(model, program)?;
     if model.model_id != model_id
         || model.block_admissible_flag != 1
         || model.dim_r != 128
+        || model.w_mat_root == [0u8; 32]
         || model.num_layers == 0
         || model.num_layers > MAX_MANIFEST_MATRICES
         || (model.num_layers == 1 && !dispute58_width(model.dim_k))
@@ -1880,5 +1881,49 @@ mod tests {
             .err(),
             Some(err(DreggError::NullifierAlreadySpent))
         );
+    }
+
+    #[test]
+    fn admit_model_rejects_zero_w_mat_root_record() {
+        let program_id = Address::new_from_array([0x77; 32]);
+        let model_id = 42u64;
+        let (model_pda, model_bump) = Address::find_program_address(
+            &[dreggference_wire::protocol::seeds::MODEL, &model_id.to_le_bytes()],
+            &program_id,
+        );
+        let mut rec = ModelRecord {
+            model_id,
+            registrar: [0x11; 32],
+            ptq1_merkle_root: [0xAB; 32],
+            dim_m: 1,
+            dim_k: 5120,
+            dim_n: 128,
+            dim_r: 128,
+            num_layers: 1,
+            block_admissible_flag: 1,
+            creator_royalty_pubkey: [0xEE; 32],
+            royalty_bps: 0,
+            bump: model_bump,
+            w_mat_root: [0u8; 32],
+            h_mat_root: [0u8; 32],
+            case_a_len: 0,
+            scale_mode: 0,
+            scale_shift_s: 0,
+        };
+        let mut bytes = vec![0u8; ModelRecord::LEN];
+        rec.pack(&mut bytes).unwrap();
+        let mut zero_buf =
+            HostAccountBuf::new(model_pda, program_id, 1_000_000, &bytes, false, false, false);
+        assert_eq!(
+            admit_model(&program_id, &zero_buf.view(), model_id),
+            Err(err(DreggError::PqTabInvalid)),
+            "bonded stream tabs must refuse undisputable ModelRecord with w_mat_root == 0"
+        );
+
+        rec.w_mat_root = [0xCD; 32];
+        rec.pack(&mut bytes).unwrap();
+        let mut valid_buf =
+            HostAccountBuf::new(model_pda, program_id, 1_000_000, &bytes, false, false, false);
+        assert_eq!(admit_model(&program_id, &valid_buf.view(), model_id), Ok(()));
     }
 }

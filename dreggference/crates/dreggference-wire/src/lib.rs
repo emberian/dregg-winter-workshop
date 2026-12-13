@@ -20,10 +20,12 @@ pub use hfhss_wire::erasure;
 pub use hfhss_wire::pouw;
 
 pub mod anon_pool;
+pub mod coreceipt_flash;
 pub mod ed25519_strict;
 pub mod ed448_slash;
 pub mod mldsa44;
 pub mod pay_channel;
+pub mod pool5;
 pub mod pool_spend;
 pub mod pq_receipt;
 pub mod protocol;

@@ -1,35 +1,55 @@
-//! The `BinPcs` verifier's query phase as a `sem_vm` program (Lean `SemVmQueryPhase`, the
-//! hash-bound part), run after the transcript on the known-answer openings of
-//! `dsig-binfield/src/pcs_verify_kat.rs`: the program accepts the honest openings and traps on every
-//! opening the model (`Dsig.Spine.BinPcsVerify.queryPhase`) refuses with `merkle:0`, `merkle:1` or
-//! `shape`; each check's refusal is shown to be that check's by the book without it.
+//! The `BinPcs` verifier as a `sem_vm` program (Lean `SemVmQueryPhase` + `SemVmTranscript`, on
+//! the flipped Phase-F wire: `0x30` word duplex, coset domain, 48-byte addressed Merkle trees,
+//! aligned 25-word `DuplexState` `Binding::InProof` handoff, and both `OpeningEncoding::Merged`
+//! and `OpeningEncoding::CanopyPaths`).
+//!
+//! * All 51 KAT cases of `Dsig.Spine.BinPcsVerifyKatData` get the model's verdict (`Merged`).
+//! * `c27` (3-stage `2^27` fresh) and `t13` (3-stage `2^27` `Binding::InProof` opening inside a
+//!   `sem_vm` proof of `recursive_tree` depth 13) accept honest openings, refuse all 6 tamper
+//!   classes, and resume cleanly from any aligned 25-word duplex state.
+//! * `c18_canopy`, `c22_canopy`, and `t13_canopy` exercise `OpeningEncoding::CanopyPaths` with
+//!   100% fixed activation counts, proving end-to-end (`prove_verify`) with per-check refusal teeth.
 
 use super::tests::prove_verify;
 use super::transcript_tests::{arena, kat, kat_case, queries, replay, sampled, tx_plan, Kat, TxPlan};
 use super::*;
 use dsig_binfield::merkle::{bin_hash_node, hash_leaf_ext, hash_leaf_gf64};
-use dsig_binfield::pcs::{dual_x_frob_tables, dual_y_frob_tables, final_codeword, powers_alpha, OpenedFibers, RingFrobCoeffs, Subspaces};
+use dsig_binfield::pcs::{
+    dual_x_frob_tables, dual_y_frob_tables, final_codeword, powers_alpha, OpenedFibers, OpeningEncoding,
+    RingFrobCoeffs, Subspaces, TreeOpening,
+};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinPcsProof, GF2_64};
 
 const KAT: &str = include_str!("../../../../dsig-v2/lean/Dsig/Spine/BinPcsVerifyKatData.lean");
 
-/// `SemVmQueryPhase.encodeQpPlan`: the header cell, `pow_bits`, per stage `(k, h, rootPos)`.
+/// `SemVmQueryPhase.encodeQpPlan`: header cell, `pow_bits`, encoding tag, bound flag, and per stage
+/// `(k, h, canopy_depth, root_word_pos)`.
 struct QpPlan {
     hdr: usize,
     pow_bits: usize,
-    stages: Vec<(usize, usize, usize)>,
+    encoding: OpeningEncoding,
+    is_bound: bool,
+    stages: Vec<(usize, usize, usize, usize)>,
 }
 
 fn qp_plan(b: &[u8]) -> QpPlan {
-    let w: Vec<usize> = b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()) as usize).collect();
-    let n = w[2];
-    QpPlan { hdr: w[0], pow_bits: w[1], stages: (0..n).map(|s| (w[3 + 3 * s], w[4 + 3 * s], w[5 + 3 * s])).collect() }
+    let w: Vec<usize> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()) as usize).collect();
+    let encoding = match w[2] {
+        0 => OpeningEncoding::Merged,
+        1 => OpeningEncoding::CanopyPaths,
+        x => panic!("unknown encoding tag {x}"),
+    };
+    let is_bound = w[3] != 0;
+    let n = w[4];
+    let stages = (0..n).map(|s| (w[5 + 4 * s], w[6 + 4 * s], w[7 + 4 * s], w[8 + 4 * s])).collect();
+    QpPlan { hdr: w[0], pow_bits: w[1], encoding, is_bound, stages }
 }
 
 struct Shape {
     name: &'static str,
     bits: usize,
     target: BinTarget,
+    encoding: OpeningEncoding,
     book: &'static [u8],
     tx: &'static [u8],
     qp: &'static [u8],
@@ -39,6 +59,7 @@ const C13: Shape = Shape {
     name: "c13",
     bits: 13,
     target: BinTarget::Classical128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_c13.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_c13.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_c13.qpplan"),
@@ -47,6 +68,7 @@ const C17: Shape = Shape {
     name: "c17",
     bits: 17,
     target: BinTarget::Classical128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_c17.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_c17.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_c17.qpplan"),
@@ -55,42 +77,43 @@ const C22: Shape = Shape {
     name: "c22",
     bits: 22,
     target: BinTarget::Classical128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_c22.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_c22.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_c22.qpplan"),
 };
-
 const C16: Shape = Shape {
     name: "c16",
     bits: 16,
     target: BinTarget::Classical128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_c16.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_c16.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_c16.qpplan"),
 };
-/// The off-code openings (`pcs_verify_kat.rs`, `off_code`): the c16 row, each case its own protocol
-/// label and so its own program.
 const OFF0: Shape = Shape {
     name: "offcode0",
     bits: 16,
     target: BinTarget::Classical128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_offcode0.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_offcode0.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_offcode0.qpplan"),
 };
-const OFF33: Shape = Shape {
-    name: "offcode33",
+const OFF25: Shape = Shape {
+    name: "offcode25",
     bits: 16,
     target: BinTarget::Classical128,
-    book: include_bytes!("../artifacts/sem_vm/vp_offcode33.sembook"),
-    tx: include_bytes!("../artifacts/sem_vm/tx_offcode33.txplan"),
-    qp: include_bytes!("../artifacts/sem_vm/vp_offcode33.qpplan"),
+    encoding: OpeningEncoding::Merged,
+    book: include_bytes!("../artifacts/sem_vm/vp_offcode25.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_offcode25.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_offcode25.qpplan"),
 };
-
 const Q13: Shape = Shape {
     name: "q13",
     bits: 13,
     target: BinTarget::Qrom128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_q13.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_q13.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_q13.qpplan"),
@@ -99,6 +122,7 @@ const Q17: Shape = Shape {
     name: "q17",
     bits: 17,
     target: BinTarget::Qrom128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_q17.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_q17.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_q17.qpplan"),
@@ -107,41 +131,75 @@ const Q18: Shape = Shape {
     name: "q18",
     bits: 18,
     target: BinTarget::Qrom128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_q18.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_q18.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_q18.qpplan"),
 };
-/// The `2^27`-bit row, three stages, on an opening generated at run time (`generated_kat`).
 const C27: Shape = Shape {
     name: "c27",
     bits: 27,
     target: BinTarget::Classical128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_c27.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_c27.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_c27.qpplan"),
 };
-/// The same row on the opening inside the `tree 13` proof: the transcript resumes the sponge the
-/// rest of that proof's verifier leaves (`tree_opening`).
 const T13: Shape = Shape {
     name: "t13",
     bits: 27,
     target: BinTarget::Classical128,
+    encoding: OpeningEncoding::Merged,
     book: include_bytes!("../artifacts/sem_vm/vp_t13.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_t13.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_t13.qpplan"),
 };
-const SHAPES: [&Shape; 11] = [&C13, &C17, &C22, &C16, &OFF0, &OFF33, &Q13, &Q17, &Q18, &C27, &T13];
+const C18_CANOPY: Shape = Shape {
+    name: "c18_canopy",
+    bits: 18,
+    target: BinTarget::Classical128,
+    encoding: OpeningEncoding::CanopyPaths,
+    book: include_bytes!("../artifacts/sem_vm/vp_c18_canopy.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_c18_canopy.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_c18_canopy.qpplan"),
+};
+const C22_CANOPY: Shape = Shape {
+    name: "c22_canopy",
+    bits: 22,
+    target: BinTarget::Classical128,
+    encoding: OpeningEncoding::CanopyPaths,
+    book: include_bytes!("../artifacts/sem_vm/vp_c22_canopy.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_c22_canopy.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_c22_canopy.qpplan"),
+};
+const T13_CANOPY: Shape = Shape {
+    name: "t13_canopy",
+    bits: 27,
+    target: BinTarget::Classical128,
+    encoding: OpeningEncoding::CanopyPaths,
+    book: include_bytes!("../artifacts/sem_vm/vp_t13_canopy.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_t13_canopy.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_t13_canopy.qpplan"),
+};
+
+const SHAPES: [&Shape; 14] = [
+    &C13, &C17, &C22, &C16, &OFF0, &OFF25, &Q13, &Q17, &Q18, &C27, &T13, &C18_CANOPY, &C22_CANOPY, &T13_CANOPY,
+];
 
 fn shape(name: &str) -> &'static Shape {
     SHAPES.into_iter().find(|s| s.name == name).unwrap()
 }
 
-/// An honest opening generated at run time (a row too large for the Lean data file): a random
-/// table of the row's size, `n_claims` random claims, opened on a fresh transcript on `binpcs-kat/<name>`.
-fn generated_kat(name: &str, bit_vars: usize, target: BinTarget, n_claims: usize, seed: u64) -> Kat {
+fn params_of(sh: &Shape) -> BinPcsParams {
+    BinPcsParams::for_target(sh.bits, sh.target).unwrap().with_encoding(sh.encoding)
+}
+
+/// An honest opening generated at run time: random table of `bit_vars` bits, `n_claims` claims,
+/// opened on a fresh transcript under `encoding`.
+fn generated_kat(name: &str, bit_vars: usize, target: BinTarget, encoding: OpeningEncoding, n_claims: usize, seed: u64) -> Kat {
     use dsig_field::rng::SplitMix64;
     let mut rng = SplitMix64::new(seed);
-    let p = BinPcsParams::for_target(bit_vars, target).unwrap();
+    let p = BinPcsParams::for_target(bit_vars, target).unwrap().with_encoding(encoding);
     let words: Vec<u64> = (0..1usize << p.word_vars).map(|_| rng.next_u64()).collect();
     let (comm, state) = dsig_binfield::pcs::commit(&p, &words);
     let claims: Vec<(Vec<BinExt>, BinExt)> = (0..n_claims)
@@ -157,33 +215,37 @@ fn generated_kat(name: &str, bit_vars: usize, target: BinTarget, n_claims: usize
     kat_of(proto, &p, &comm.root, &claims, &proof, None)
 }
 
-fn kat_of(proto: Vec<u8>, p: &BinPcsParams, root: &BinDigest, claims: &[(Vec<BinExt>, BinExt)], proof: &BinPcsProof,
-    start: Option<([u64; 25], usize)>) -> Kat {
+fn kat_of(
+    proto: Vec<u8>,
+    p: &BinPcsParams,
+    root: &BinDigest,
+    claims: &[(Vec<BinExt>, BinExt)],
+    proof: &BinPcsProof,
+    bound_state: Option<[u64; 25]>,
+) -> Kat {
     Kat {
         proto,
         desc: p.descriptor_words().into_iter().flat_map(u64::to_le_bytes).collect(),
         root: root.to_vec(),
         claims: claims.iter().map(|(z, v)| (z.iter().flat_map(|e| e.to_bytes()).collect(), v.to_bytes().to_vec())).collect(),
         proof: proof.to_bytes(),
-        start,
+        bound_state,
     }
 }
 
-/// The `sem_vm` proof of the recursive-tree book on a tree of depth `depth` (the bus profile's
-/// `tree <depth>` workload), and the opening inside it: its `BinPcs` proof, claims and parameters,
-/// and the aligned duplex state `pcs::verify_bound` resumes from (`SemVmProgram::binpcs_opening_input`).
-fn tree_opening(depth: usize) -> (BinPcsParams, Kat, BinTranscript) {
+/// The `sem_vm` proof of `recursive_tree` depth `depth`, and the `BinPcs` opening inside it under
+/// `encoding` with its aligned 25-word `DuplexState` (`SemVmProgram::binpcs_opening_input_with_encoding`).
+fn tree_opening(depth: usize, encoding: OpeningEncoding) -> (BinPcsParams, Kat, BinTranscript) {
     let (prog, e) = tree_run(depth);
-    let proof = prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
-    let (p, claims, state) = prog.binpcs_opening_input(&e.statement, BinTarget::Classical128, &proof).unwrap();
+    let proof = prog.prove_binpcs_with_encoding(&e, BinTarget::Classical128, encoding, [0x5a; 32]).unwrap();
+    let (p, claims, state) = prog.binpcs_opening_input_with_encoding(&e.statement, BinTarget::Classical128, encoding, &proof).unwrap();
     let t = BinTranscript::from_aligned_state(state);
-    let k = kat_of(Vec::new(), &p, &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some((state, 0)));
+    let k = kat_of(Vec::new(), &p, &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some(state));
     let bound = dsig_binfield::pcs::BoundStatement::new(&p, &proof.opening.commitment);
     dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
     (p, k, t)
 }
 
-/// The recursive-tree book run on a tree of depth `depth`.
 fn tree_run(depth: usize) -> (SemVmProgram, SemExecution) {
     fn cons(a: &mut Vec<u64>, x: u64, y: u64) -> u64 {
         let p = (a.len() / 2) as u64;
@@ -206,54 +268,53 @@ fn tree_run(depth: usize) -> (SemVmProgram, SemExecution) {
     (prog, e)
 }
 
-/// [`tree_opening`] for a proof whose verifier absorbs one thing more before the claim batch (on
-/// both sides: the steps of `prove_plain_table_binpcs` and `binpcs_opening_input`, with the extra
-/// absorb), so its opening is honest and starts at another byte of the rate.
-fn tree_opening_moved(depth: usize) -> Kat {
+/// [`tree_opening`] with one extra absorb before the claim batch (on both sides): moves the
+/// aligned 25-word duplex state handed to `verify_bound` while remaining aligned (`t.align()`).
+fn tree_opening_moved(depth: usize, encoding: OpeningEncoding) -> Kat {
     let (prog, e) = tree_run(depth);
     let target = BinTarget::Classical128;
     let tbl = prog.assemble_plain_table(&e, false).unwrap();
     let (layout, shape) = (tbl.layout, tbl.shape);
+    let pcs_params = BinPcsParams::for_target(layout.committed_vars(), target).unwrap().with_encoding(encoding);
     let stmt_bytes = prog.statement_bytes(&e.statement, &shape);
     let mut t = BinTranscript::new(PROTOCOL_BINPCS);
-    let mut sp = SlabProver::commit(layout.clone(), tbl.words, target, &stmt_bytes, &mut t).unwrap();
+    let mut sp = SlabProver::commit_with_params(layout.clone(), tbl.words, pcs_params.clone(), &stmt_bytes, &mut t).unwrap();
     let inner = prog.prove_transparent(&mut sp, &layout, &e.statement, &shape, &mut XofRng::from_seed([0x5a; 32]), &mut t).unwrap();
-    t.absorb_header(b"moved", &[]);
+    t.absorb_header(b"moved", &[1, 2, 3, 4, 5]);
     let opening = sp.open(&mut t).unwrap();
 
     let mut t = BinTranscript::new(PROTOCOL_BINPCS);
-    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, &stmt_bytes, &mut t).unwrap();
+    let mut sv = SlabVerifier::new_with_params(layout.clone(), &opening.commitment, pcs_params, &stmt_bytes, &mut t).unwrap();
     prog.verify_transparent(&mut sv, &layout, &e.statement, &shape, &inner, &mut t).unwrap();
-    t.absorb_header(b"moved", &[]);
+    t.absorb_header(b"moved", &[1, 2, 3, 4, 5]);
     let claims = sv.opening_claims(&opening, &mut t).unwrap();
+    assert!(t.is_aligned());
     let bound = dsig_binfield::pcs::BoundStatement::new(sv.params(), &opening.commitment);
     dsig_binfield::pcs::verify_bound(&bound, &opening.commitment, &claims, &opening.pcs, &mut t.clone()).unwrap();
-    kat_of(Vec::new(), sv.params(), &opening.commitment.root, &claims, &opening.pcs, Some((*t.state(), 0)))
+    kat_of(Vec::new(), sv.params(), &opening.commitment.root, &claims, &opening.pcs, Some(*t.state()))
 }
 
 #[test]
 #[ignore]
 fn tree_opening_probe() {
     let d: usize = std::env::var("TREE_DEPTH").map(|x| x.parse().unwrap()).unwrap_or(13);
-    let (p, k, _) = tree_opening(d);
-    println!("tree {d}: bit_vars {} folds {:?} claims {} pos {} proof {} B", p.bit_vars, p.fold_schedule, k.claims.len(),
-        k.start.unwrap().1, k.proof.len());
+    for enc in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
+        let (p, k, _) = tree_opening(d, enc);
+        println!("tree {d} ({enc:?}): bit_vars {} folds {:?} claims {} proof {} B",
+            p.bit_vars, p.fold_schedule, k.claims.len(), k.proof.len());
+    }
 }
 
-/// A digest as the program holds it: seven little-endian words, the seventh two bytes.
-fn dwords(d: &BinDigest) -> [u64; 7] {
-    let mut b = [0u8; 56];
-    b[..BIN_DIGEST_BYTES].copy_from_slice(d);
-    core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
+/// A 48-byte digest as six exact little-endian words.
+fn dwords(d: &BinDigest) -> [u64; 6] {
+    core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
 fn ext_of(w: &[u64]) -> BinExt {
     BinExt(core::array::from_fn(|i| GF2_64(w[i])))
 }
 
-/// The climb in the program's order, natively: one queue, a node per lane (the front item with its
-/// partner, or with the next sibling), until a node of index `1`. The queue, and whether every
-/// sibling was used.
+/// The addressed merged climb in the program's queue order.
 fn queue_climb(tree: u64, h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDigest]) -> (Vec<(u64, BinDigest)>, bool) {
     let mut q: Vec<(u64, BinDigest)> = leaves.iter().map(|&(i, d)| ((1u64 << h) + i, d)).collect();
     let (mut hp, mut sp) = (0, 0);
@@ -280,16 +341,35 @@ fn queue_climb(tree: u64, h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDige
     (q, false)
 }
 
-/// One stage's advice: the opening's counts and lists, the stage's list (after stage 0), the queue,
-/// and the folds of its fibers (the field half's values).
+/// Build the `2^(c + 1)`-slot addressed canopy heap (`heap[2^c + i] = canopy[i]`, `heap[1] = root`,
+/// `heap[node] = bin_hash_node(tree, h - depth, idx, heap[2*node], heap[2*node+1])`).
+fn build_canopy_heap(tree: u64, h: usize, c: usize, canopy: &[BinDigest]) -> Vec<[u64; 6]> {
+    let mut heap = vec![[0u8; BIN_DIGEST_BYTES]; 1usize << (c + 1)];
+    let base = 1usize << c;
+    let take = canopy.len().min(base);
+    heap[base..base + take].copy_from_slice(&canopy[..take]);
+    for d in (0..c).rev() {
+        let lvl = (h - d) as u32;
+        let start = 1usize << d;
+        for idx in 0..start {
+            let node = start + idx;
+            heap[node] = bin_hash_node(tree, lvl, idx as u64, &heap[2 * node], &heap[2 * node + 1]);
+        }
+    }
+    heap.iter().map(dwords).collect()
+}
+
+/// One stage's advice (covers both `Merged` and `CanopyPaths`).
 #[derive(Clone)]
 struct StageAdvice {
     nbase: u64,
     next: u64,
     nsib: u64,
+    ncan: u64,
     syms: Vec<u64>,
-    sibs: Vec<[u64; 7]>,
-    queue: Vec<(u64, [u64; 7])>,
+    sibs: Vec<[u64; 6]>,
+    queue: Vec<(u64, [u64; 6])>,
+    canopy_heap: Vec<[u64; 6]>,
     list: Vec<u64>,
     folds: Vec<[u64; 5]>,
 }
@@ -297,36 +377,36 @@ struct StageAdvice {
 #[derive(Clone)]
 struct Advice {
     stages: Vec<StageAdvice>,
-    nonce: u64,
-    /// The final codeword (`final_codeword`), the table the last stage's folds are checked against.
     fcw: Vec<[u64; 5]>,
-    /// The field half's advice after it (`SemVmQueryPhase.AdvLay`): the codeword between its two
-    /// chains, the combined lanes' prefixes, `sTab`, `tTab[j mod 5]` (`j < 12`), the claims' `W`
-    /// terms, `sigma`, `P_low~(r_tail)`.
     field: Vec<[u64; 5]>,
-    /// The statement digest's words (`SemVmQueryPhase.stmtDigest`).
     stmt: [u64; 4],
-    /// A resumed transcript's starting sponge (`SemVmQueryPhase.spCell`).
     sponge: Option<[u64; 25]>,
+    bound_root: Option<[u64; 6]>,
+    bound_claims: Vec<u64>,
 }
 
-/// `SemVmQueryPhase.stmtCell`: the even cell after the header and the nonce cell.
 fn stmt_cell(qp: &QpPlan) -> usize {
     (qp.hdr + 4 * qp.stages.len() + 2) / 2 * 2
 }
 
-/// `SemVmQueryPhase.spCell`: a resumed transcript's sponge, from the cell after the digest's two.
 fn sp_cell(qp: &QpPlan) -> usize {
     stmt_cell(qp) + 2
 }
 
-/// `SemVmQueryPhase.stmtDigest`: TurboSHAKE256 (domain `0x2E`, 32 bytes) of the starting sponge's
-/// words (a resumed transcript only), the root, six zero bytes, and per claim its point's and
-/// value's bytes; as four little-endian words.
+fn bound_root_cell(qp: &QpPlan) -> usize {
+    sp_cell(qp) + 13
+}
+
+fn bound_claims_cell(qp: &QpPlan) -> usize {
+    bound_root_cell(qp) + 3
+}
+
+/// `SemVmQueryPhase.stmtDigest`: TurboSHAKE256 (domain `0x2E`, 32 bytes) of the aligned 25-word
+/// starting state (for `.bound` openings), the 48-byte (6-word) root with no zero padding, and
+/// each claim's `(z, v)` bytes.
 fn stmt_digest(k: &Kat) -> [u64; 4] {
-    let mut m: Vec<u8> = k.start.map_or(Vec::new(), |(st, _)| st.iter().flat_map(|w| w.to_le_bytes()).collect());
+    let mut m: Vec<u8> = k.bound_state.map_or(Vec::new(), |st| st.iter().flat_map(|w| w.to_le_bytes()).collect());
     m.extend_from_slice(&k.root);
-    m.extend_from_slice(&[0; 6]);
     for (z, v) in &k.claims {
         m.extend_from_slice(z);
         m.extend_from_slice(v);
@@ -336,8 +416,6 @@ fn stmt_digest(k: &Kat) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
-/// The fixed-count fields of a proof have the row's counts: otherwise there is no advice of the
-/// row's layout (the stream's positions and the program's stages are the row's).
 fn encodable(pf: &BinPcsProof, p: &BinPcsParams, k: &Kat, n_claims: usize) -> bool {
     k.claims.len() == n_claims
         && k.claims.iter().all(|(z, _)| z.len() == 40 * p.bit_vars)
@@ -347,16 +425,18 @@ fn encodable(pf: &BinPcsProof, p: &BinPcsParams, k: &Kat, n_claims: usize) -> bo
         && pf.inner_roots.len() + 1 == p.fold_schedule.len()
         && pf.final_coeffs.len() == (1 << p.final_vars) + 1
         && pf.openings.len() == p.fold_schedule.len()
+        && match p.encoding {
+            OpeningEncoding::Merged => pf.canopies.is_empty(),
+            OpeningEncoding::CanopyPaths => pf.canopies.len() == p.fold_schedule.len(),
+        }
 }
 
-/// The fold challenges of a replay's coins.
 fn fold_challenges(native: &[Vec<u64>], p: &BinPcsParams) -> Vec<(BinExt, BinExt)> {
     (0..p.total_folds()).map(|i| (ext_of(&native[2 + 2 * i]), ext_of(&native[3 + 2 * i]))).collect()
 }
 
-/// Per stage, the folds of its fibers (`OpenedFibers::rebuild`; a stage's are the elided symbols of
-/// the next, the last stage's the last folds).
-fn stage_folds(p: &BinPcsParams, pf: &BinPcsProof, qs: &[u64], fc: &[(BinExt, BinExt)]) -> Option<Vec<Vec<BinExt>>> {
+/// Per stage, the folds of its fibers for `OpeningEncoding::Merged`.
+fn stage_folds_merged(p: &BinPcsParams, pf: &BinPcsProof, qs: &[u64], fc: &[(BinExt, BinExt)]) -> Option<Vec<Vec<BinExt>>> {
     let d0 = p.word_vars + p.log_inv_rate;
     let subs = Subspaces::coset(d0, p.word_vars + 1);
     let of = OpenedFibers::rebuild(p, pf, qs.iter().map(|&q| q as usize).collect(), fc, &subs).ok()?;
@@ -376,74 +456,185 @@ fn stage_folds(p: &BinPcsParams, pf: &BinPcsProof, qs: &[u64], fc: &[(BinExt, Bi
     Some(out)
 }
 
+/// Per stage, the folds of all `nq` drawn queries for `OpeningEncoding::CanopyPaths`.
+fn stage_folds_canopy(p: &BinPcsParams, pf: &BinPcsProof, drawn: &[u64], fc: &[(BinExt, BinExt)]) -> Option<Vec<Vec<BinExt>>> {
+    let d0 = p.word_vars + p.log_inv_rate;
+    let subs = Subspaces::coset(d0, p.word_vars + 1);
+    let n_stages = p.fold_schedule.len();
+    let n = drawn.len();
+    let mut out = vec![Vec::with_capacity(n); n_stages];
+    for (j, &q) in drawn.iter().enumerate() {
+        let mut one = Vec::with_capacity(n_stages);
+        for (s, &k) in p.fold_schedule.iter().enumerate() {
+            let op = &pf.openings[s];
+            let len = if s == 0 { 1usize << k } else { (1usize << k) - 1 };
+            if s == 0 {
+                let slice = op.base_fibers.get(j * len..(j + 1) * len)?;
+                one.push(TreeOpening { base_fibers: slice.to_vec(), ext_fibers: Vec::new(), siblings: Vec::new() });
+            } else {
+                let slice = op.ext_fibers.get(j * len..(j + 1) * len)?;
+                one.push(TreeOpening { base_fibers: Vec::new(), ext_fibers: slice.to_vec(), siblings: Vec::new() });
+            }
+        }
+        let of = OpenedFibers::rebuild_openings(p, &one, vec![q as usize], fc, &subs).ok()?;
+        for s in 0..n_stages {
+            if s + 1 < n_stages {
+                let k_next = p.fold_schedule[s + 1];
+                let q_s = of.stages[s].queries[0];
+                let off = q_s & ((1 << k_next) - 1);
+                out[s].push(of.stages[s + 1].fibers[off]);
+            } else {
+                out[s].push(of.last_folds[0].1);
+            }
+        }
+    }
+    Some(out)
+}
+
 fn ext_words(f: &BinExt) -> [u64; 5] {
     core::array::from_fn(|i| f.0[i].0)
 }
 
-/// The honest prover's advice for proof `pf` at the stage-0 list `qs`, with the folds `folds` and
-/// the final codeword `fcw`.
-fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw: &[BinExt], field: Vec<[u64; 5]>, stmt: [u64; 4],
-    sponge: Option<[u64; 25]>) -> Advice {
-    let mut stages = Vec::new();
-    let mut prev: Vec<u64> = qs.to_vec();
-    for (s, &(k, h, _)) in qp.stages.iter().enumerate() {
-        let op = &pf.openings[s];
-        let w = 1usize << k;
-        let fw = |f: &BinExt| -> [u64; 5] { core::array::from_fn(|i| f.0[i].0) };
-        let (syms, list, leaves): (Vec<u64>, Vec<u64>, Vec<(u64, BinDigest)>) = if s == 0 {
-            let base: Vec<u64> = op.base_fibers.iter().map(|x| x.0).collect();
-            let leaves = qs.iter().enumerate().map(|(j, &q)| {
-                let f: Vec<GF2_64> = (0..w).map(|t| GF2_64(base.get(j * w + t).copied().unwrap_or(0))).collect();
-                (q, hash_leaf_gf64(0, q, &f))
-            }).collect();
-            (base, Vec::new(), leaves)
-        } else {
-            let mut nq: Vec<u64> = prev.iter().map(|&x| x >> k).collect();
-            nq.dedup();
-            let (mut pp, mut ep) = (0, 0);
-            let leaves = nq.iter().map(|&q| {
-                let f: Vec<BinExt> = (0..w as u64).map(|t| {
-                    if pp < prev.len() && prev[pp] == (q << k) + t {
-                        pp += 1;
-                        folds[s - 1].get(pp - 1).copied().unwrap_or(BinExt::ZERO)
-                    } else {
-                        ep += 1;
-                        op.ext_fibers.get(ep - 1).copied().unwrap_or(BinExt::ZERO)
-                    }
-                }).collect();
-                (q, hash_leaf_ext(s as u64, q, &f))
-            }).collect();
-            (op.ext_fibers.iter().flat_map(|e| e.0.map(|x| x.0)).collect(), nq, leaves)
-        };
-        let (queue, _) = queue_climb(s as u64, h, &leaves, &op.siblings);
-        if s > 0 {
-            prev = list.clone();
-        }
-        stages.push(StageAdvice {
-            nbase: op.base_fibers.len() as u64,
-            next: op.ext_fibers.len() as u64,
-            nsib: op.siblings.len() as u64,
-            syms,
-            sibs: op.siblings.iter().map(dwords).collect(),
-            queue: queue.iter().map(|(n, d)| (*n, dwords(d))).collect(),
-            list,
-            folds: folds[s].iter().map(fw).collect(),
-        });
-    }
-    Advice { stages, nonce: pf.pow_nonce, fcw: fcw.iter().map(ext_words).collect(), field, stmt, sponge }
+fn bytes_to_words(b: &[u8]) -> Vec<u64> {
+    assert_eq!(b.len() % 8, 0);
+    b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
-/// The arena: the transcript's, then the header cells and the lists (`SemVmQueryPhase.qpHdr`).
+/// Build honest prover advice for either `OpeningEncoding::Merged` or `OpeningEncoding::CanopyPaths`.
+fn advice(
+    qp: &QpPlan,
+    pf: &BinPcsProof,
+    qs_sorted: &[u64],
+    folds: &[Vec<BinExt>],
+    fcw: &[BinExt],
+    field: Vec<[u64; 5]>,
+    k: &Kat,
+) -> Advice {
+    let mut stages = Vec::new();
+    let fw = |f: &BinExt| -> [u64; 5] { core::array::from_fn(|i| f.0[i].0) };
+    match qp.encoding {
+        OpeningEncoding::Merged => {
+            let mut prev: Vec<u64> = qs_sorted.to_vec();
+            for (s, &(kf, h, _, _)) in qp.stages.iter().enumerate() {
+                let op = &pf.openings[s];
+                let w = 1usize << kf;
+                let (syms, list, leaves): (Vec<u64>, Vec<u64>, Vec<(u64, BinDigest)>) = if s == 0 {
+                    let base: Vec<u64> = op.base_fibers.iter().map(|x| x.0).collect();
+                    let leaves = qs_sorted
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &q)| {
+                            let f: Vec<GF2_64> = (0..w).map(|t| GF2_64(base.get(j * w + t).copied().unwrap_or(0))).collect();
+                            (q, hash_leaf_gf64(0, q, &f))
+                        })
+                        .collect();
+                    (base, Vec::new(), leaves)
+                } else {
+                    let mut nq: Vec<u64> = prev.iter().map(|&x| x >> kf).collect();
+                    nq.dedup();
+                    let (mut pp, mut ep) = (0, 0);
+                    let leaves = nq
+                        .iter()
+                        .map(|&q| {
+                            let f: Vec<BinExt> = (0..w as u64)
+                                .map(|t| {
+                                    if pp < prev.len() && prev[pp] == (q << kf) + t {
+                                        pp += 1;
+                                        folds[s - 1].get(pp - 1).copied().unwrap_or(BinExt::ZERO)
+                                    } else {
+                                        ep += 1;
+                                        op.ext_fibers.get(ep - 1).copied().unwrap_or(BinExt::ZERO)
+                                    }
+                                })
+                                .collect();
+                            (q, hash_leaf_ext(s as u64, q, &f))
+                        })
+                        .collect();
+                    (op.ext_fibers.iter().flat_map(|e| e.0.map(|x| x.0)).collect(), nq, leaves)
+                };
+                let (queue, _) = queue_climb(s as u64, h, &leaves, &op.siblings);
+                if s > 0 {
+                    prev = list.clone();
+                }
+                stages.push(StageAdvice {
+                    nbase: op.base_fibers.len() as u64,
+                    next: op.ext_fibers.len() as u64,
+                    nsib: op.siblings.len() as u64,
+                    ncan: 0,
+                    syms,
+                    sibs: op.siblings.iter().map(dwords).collect(),
+                    queue: queue.iter().map(|(n, d)| (*n, dwords(d))).collect(),
+                    canopy_heap: Vec::new(),
+                    list,
+                    folds: folds[s].iter().map(fw).collect(),
+                });
+            }
+        }
+        OpeningEncoding::CanopyPaths => {
+            for (s, &(_, h, c, _)) in qp.stages.iter().enumerate() {
+                let op = &pf.openings[s];
+                let can = &pf.canopies[s];
+                let syms = if s == 0 {
+                    op.base_fibers.iter().map(|x| x.0).collect()
+                } else {
+                    op.ext_fibers.iter().flat_map(|e| e.0.map(|x| x.0)).collect()
+                };
+                stages.push(StageAdvice {
+                    nbase: op.base_fibers.len() as u64,
+                    next: op.ext_fibers.len() as u64,
+                    nsib: op.siblings.len() as u64,
+                    ncan: can.len() as u64,
+                    syms,
+                    sibs: op.siblings.iter().map(dwords).collect(),
+                    queue: Vec::new(),
+                    canopy_heap: build_canopy_heap(s as u64, h, c, can),
+                    list: Vec::new(),
+                    folds: folds[s].iter().map(fw).collect(),
+                });
+            }
+        }
+    }
+    let (bound_root, bound_claims) = if qp.is_bound {
+        let root: BinDigest = k.root.clone().try_into().unwrap();
+        let mut cw = Vec::new();
+        for (z, v) in &k.claims {
+            cw.extend(bytes_to_words(z));
+            cw.extend(bytes_to_words(v));
+        }
+        (Some(dwords(&root)), cw)
+    } else {
+        (None, Vec::new())
+    };
+    Advice {
+        stages,
+        fcw: fcw.iter().map(ext_words).collect(),
+        field,
+        stmt: stmt_digest(k),
+        sponge: k.bound_state,
+        bound_root,
+        bound_claims,
+    }
+}
+
+/// Lay out the full arena: transcript arena, header cells, statement cell, bound inputs (when
+/// `.bound`), per-stage opening arrays, and final codeword + field advice.
 fn lay_out(mut a: Vec<u64>, qp: &QpPlan, adv: &Advice) -> Vec<u64> {
     let n = qp.stages.len();
     assert_eq!(a.len(), 2 * qp.hdr, "the header follows the transcript's arena");
     let dc = stmt_cell(qp);
     a.resize(2 * (dc + 2), 0);
     a[2 * dc..2 * dc + 4].copy_from_slice(&adv.stmt);
-    if let Some(st) = adv.sponge {
-        let c = sp_cell(qp);
-        a.resize(2 * (c + 13), 0);
-        a[2 * c..2 * c + 25].copy_from_slice(&st);
+    if qp.is_bound {
+        let sc = sp_cell(qp);
+        a.resize(2 * (sc + 13), 0);
+        a[2 * sc..2 * sc + 25].copy_from_slice(&adv.sponge.expect("bound sponge"));
+        let rc = bound_root_cell(qp);
+        a.resize(2 * (rc + 3), 0);
+        a[2 * rc..2 * rc + 6].copy_from_slice(&adv.bound_root.expect("bound root"));
+        let cc = bound_claims_cell(qp);
+        let ccells = adv.bound_claims.len().div_ceil(2);
+        a.resize(2 * (cc + ccells), 0);
+        a[2 * cc..2 * cc + adv.bound_claims.len()].copy_from_slice(&adv.bound_claims);
     }
     let alloc = |a: &mut Vec<u64>, ws: &[u64]| -> u64 {
         let c = a.len() / 2;
@@ -455,37 +646,42 @@ fn lay_out(mut a: Vec<u64>, qp: &QpPlan, adv: &Advice) -> Vec<u64> {
     };
     for (s, st) in adv.stages.iter().enumerate() {
         let p_sym = alloc(&mut a, &st.syms);
-        let p_sib = alloc(&mut a, &st.sibs.iter().flat_map(|d| d.iter().copied().chain([0])).collect::<Vec<_>>());
-        let p_q = alloc(&mut a, &st.queue.iter().flat_map(|(n, d)| [*n].into_iter().chain(d.iter().copied())).collect::<Vec<_>>());
-        let p_l = if st.list.is_empty() { 0 } else { alloc(&mut a, &st.list.iter().flat_map(|&q| [q, 0]).collect::<Vec<_>>()) };
+        let p_sib = alloc(&mut a, &st.sibs.iter().flat_map(|d| d.iter().copied()).collect::<Vec<_>>());
         let p_f = alloc(&mut a, &st.folds.iter().flat_map(|f| f.iter().copied().chain([0])).collect::<Vec<_>>());
         let h = 2 * (qp.hdr + 4 * s);
-        a[h..h + 8].copy_from_slice(&[st.nbase, st.next, st.nsib, p_sib, p_sym, p_q, p_l, p_f]);
+        match qp.encoding {
+            OpeningEncoding::Merged => {
+                let p_q = alloc(
+                    &mut a,
+                    &st.queue.iter().flat_map(|(n, d)| [*n].into_iter().chain(d.iter().copied()).chain([0])).collect::<Vec<_>>(),
+                );
+                let p_l = if st.list.is_empty() { 0 } else { alloc(&mut a, &st.list.iter().flat_map(|&q| [q, 0]).collect::<Vec<_>>()) };
+                a[h..h + 8].copy_from_slice(&[st.nbase, st.next, st.nsib, p_sib, p_sym, p_q, p_l, p_f]);
+            }
+            OpeningEncoding::CanopyPaths => {
+                let p_can = alloc(&mut a, &st.canopy_heap.iter().flat_map(|d| d.iter().copied()).collect::<Vec<_>>());
+                a[h..h + 8].copy_from_slice(&[st.nbase, st.next, st.nsib, p_sib, p_sym, p_can, st.ncan, p_f]);
+            }
+        }
     }
     let p_fc = alloc(&mut a, &adv.fcw.iter().chain(&adv.field).flat_map(|f| f.iter().copied().chain([0])).collect::<Vec<_>>());
-    a[2 * (qp.hdr + 4 * n)] = adv.nonce;
+    a[2 * (qp.hdr + 4 * n)] = 0;
     a[2 * (qp.hdr + 4 * n) + 1] = p_fc;
     a.resize(a.len() + 64, 0);
     a
 }
 
-
 fn bitrev(x: usize, bits: usize) -> usize {
     (0..bits).fold(0, |acc, i| if (x >> i) & 1 == 1 { acc | 1 << (bits - 1 - i) } else { acc })
 }
 
-/// The final codeword after the first chain's `A = vars / 2` layers (`fcLayer`'s order), laid out
-/// as the second chain reads it (`SemVmQueryPhase.fcaSrc`): array index
-/// `τ'' + β 2^A + g 2^(A + r)` at `(β 2^A + τ'') 2^B + bitRev(g, B)`.
 fn fc_mid(p: &BinPcsParams, fin: &[BinExt], subs: &Subspaces) -> Vec<BinExt> {
     let vars = p.final_vars + 1;
     let df = p.final_vars + p.log_inv_rate;
     let r = df - vars;
     let (a, b) = (vars / 2, vars - vars / 2);
     let n = 1usize << df;
-    let mut cur: Vec<BinExt> = (0..n)
-        .map(|i| fin.get(bitrev(i >> r, vars)).copied().unwrap_or(BinExt::ZERO))
-        .collect();
+    let mut cur: Vec<BinExt> = (0..n).map(|i| fin.get(bitrev(i >> r, vars)).copied().unwrap_or(BinExt::ZERO)).collect();
     for li in 0..a {
         let s = vars - 1 - li;
         let step = p.total_folds() + s;
@@ -508,8 +704,6 @@ fn fc_mid(p: &BinPcsParams, fin: &[BinExt], subs: &Subspaces) -> Vec<BinExt> {
     out
 }
 
-/// The field half's advice for proof `pf` (claims of `k`, the replay's coins `native`):
-/// `SemVmQueryPhase.AdvLay`'s tables, computed natively.
 fn field_advice(p: &BinPcsParams, pf: &BinPcsProof, k: &Kat, native: &[Vec<u64>], subs: &Subspaces) -> Vec<[u64; 5]> {
     let ext40 = |b: &[u8]| BinExt::from_bytes(b.try_into().unwrap());
     let tf = p.total_folds();
@@ -519,7 +713,6 @@ fn field_advice(p: &BinPcsParams, pf: &BinPcsProof, k: &Kat, native: &[Vec<u64>]
         .map(|t| if t < tf { ext_of(&native[2 + 2 * t]) } else { ext_of(&native[2 + 2 * tf + (t - tf)]) })
         .collect();
     let mut out: Vec<BinExt> = fc_mid(p, &pf.final_coeffs, subs);
-    // the combined lanes' prefixes
     let mut c = [BinExt::ZERO; 64];
     let mut ep = BinExt::ONE;
     for lanes in &pf.lane_evals {
@@ -529,7 +722,6 @@ fn field_advice(p: &BinPcsParams, pf: &BinPcsProof, k: &Kat, native: &[Vec<u64>]
         out.extend_from_slice(&c);
         ep *= eta;
     }
-    // `frobCoeffs`' tables (`RingFrobCoeffs::new`)
     let pows = powers_alpha(alpha);
     let dx = dual_x_frob_tables();
     let s_tab: Vec<BinExt> = (0..64)
@@ -553,15 +745,13 @@ fn field_advice(p: &BinPcsParams, pf: &BinPcsProof, k: &Kat, native: &[Vec<u64>]
         .collect();
     out.extend_from_slice(&s_tab);
     out.extend((0..12).map(|j| t_tab[j % 5]));
-    // the claims' `W` terms
     let fc = RingFrobCoeffs::new(&pows);
     let mut ep = BinExt::ONE;
     for (z, _) in &k.claims {
-        let zs: Vec<BinExt> = z.chunks(40).map(ext40).collect();
+        let zs: Vec<BinExt> = z.chunks_exact(40).map(ext40).collect();
         out.push(fc.eval(&rp, &zs[6..], ep));
         ep *= eta;
     }
-    // `sigma`: row `k` holds bit `k` of each combined lane
     let mut sig = BinExt::ZERO;
     let mut ap = BinExt::ONE;
     for kk in 0..320 {
@@ -570,7 +760,6 @@ fn field_advice(p: &BinPcsParams, pf: &BinPcsProof, k: &Kat, native: &[Vec<u64>]
         ap *= alpha;
     }
     out.push(sig);
-    // `P_low~(r_tail) = Σ_c fin_c Π_(t ∈ c) r_t`
     let mut v: Vec<BinExt> = pf.final_coeffs[..1 << p.final_vars].to_vec();
     for t in 0..p.final_vars {
         v = (0..v.len() / 2).map(|j| v[2 * j] ^ (rp[tf + t] * v[2 * j + 1])).collect();
@@ -579,8 +768,6 @@ fn field_advice(p: &BinPcsParams, pf: &BinPcsProof, k: &Kat, native: &[Vec<u64>]
     out.iter().map(ext_words).collect()
 }
 
-/// The lanes of the field half's regions: the codeword's two chains, the claims, `W`, `frobCoeffs`,
-/// `sigma`, `P_low~(r_tail)` and the end (`SemVmQueryPhase.vpBook`).
 fn field_lanes(p: &BinPcsParams, k_claims: usize) -> [usize; 8] {
     let vars = p.final_vars + 1;
     let r = p.log_inv_rate - 1;
@@ -588,17 +775,33 @@ fn field_lanes(p: &BinPcsParams, k_claims: usize) -> [usize; 8] {
     [1 << (r + b), 1 << (r + a), k_claims, 40 * k_claims, 1, 5, 1 << (p.final_vars - p.final_vars.min(4)), 1]
 }
 
-/// A case of a shape: the program, the transcript's plan, the query phase's plan, the proof, its
-/// stream's arena and the honest prover's advice.
+/// Expected fixed activation counts for `OpeningEncoding::CanopyPaths` (independent of sampled
+/// queries!).
+fn canopy_expected_activations(plan: &TxPlan, qp: &QpPlan, p: &BinPcsParams, k_claims: usize) -> Vec<usize> {
+    let mut want = vec![1, plan.lanes];
+    for &(_, h, c, _) in &qp.stages {
+        want.push(plan.nq);
+        if c > 0 {
+            want.push((1usize << c) - 1);
+        }
+        if h > c {
+            want.push(plan.nq * (h - c));
+        }
+    }
+    want.extend(field_lanes(p, k_claims));
+    want
+}
+
 struct Run {
     prog: SemVmProgram,
+    plan: TxPlan,
     qp: QpPlan,
     tx_arena: Vec<u64>,
     adv: Advice,
 }
 
 fn the_case(sh: &Shape, k: &Kat, honest_folds: Option<&[Vec<BinExt>]>) -> Option<(Run, BinPcsProof, Vec<u64>)> {
-    let p = BinPcsParams::for_target(sh.bits, sh.target).unwrap();
+    let p = params_of(sh);
     let pf = BinPcsProof::from_bytes(&k.proof)?;
     let plan: TxPlan = tx_plan(sh.tx);
     let n_claims = reference(sh).claims.len();
@@ -607,38 +810,56 @@ fn the_case(sh: &Shape, k: &Kat, honest_folds: Option<&[Vec<BinExt>]>) -> Option
     }
     let qp = qp_plan(sh.qp);
     assert_eq!(qp.pow_bits, p.pow_bits as usize);
-    let (stream, native) = replay(k, &p);
-    let qs = queries(&sampled(&native, &plan));
+    assert_eq!(qp.encoding, p.encoding);
+    assert_eq!(plan.is_bound, qp.is_bound);
+    let (rep, native) = replay(k, &p);
+    let drawn = sampled(&native, &plan);
+    let qs = queries(&drawn);
     let fc = fold_challenges(&native, &p);
-    let folds = stage_folds(&p, &pf, &qs.s, &fc).or_else(|| honest_folds.map(<[_]>::to_vec)).expect("folds");
+    let folds = match p.encoding {
+        OpeningEncoding::Merged => stage_folds_merged(&p, &pf, &qs.s, &fc),
+        OpeningEncoding::CanopyPaths => stage_folds_canopy(&p, &pf, &drawn, &fc),
+    }
+    .or_else(|| honest_folds.map(<[_]>::to_vec))
+    .expect("folds");
     let subs = Subspaces::coset(p.word_vars + p.log_inv_rate, p.word_vars + 1);
     let fcw = if pf.final_coeffs.len() == (1 << p.final_vars) + 1 { final_codeword(&p, &pf.final_coeffs, &subs) } else { Vec::new() };
     let field = field_advice(&p, &pf, k, &native, &subs);
-    let adv = advice(&qp, &pf, &qs.s, &folds, &fcw, field, stmt_digest(k), k.start.map(|(st, _)| st));
+    let adv = advice(&qp, &pf, &qs.s, &folds, &fcw, field, k);
     let prog = SemVmProgram::from_lean_book_bytes(sh.book).unwrap();
-    Some((Run { prog, qp, tx_arena: arena(&stream, &plan, &qs), adv }, pf, qs.s))
+    let tx_arena = arena(&rep, &plan, &qs);
+    Some((Run { prog, plan, qp, tx_arena, adv }, pf, qs.s))
 }
 
-/// A shape's reference opening: the honest one, or for an off-code label its only case; for the
-/// `2^27`-bit shapes, generated once per process (`c27` a fresh opening, `t13` the opening inside
-/// the `tree 13` proof).
 fn reference(sh: &Shape) -> Kat {
     static C27: std::sync::OnceLock<Kat> = std::sync::OnceLock::new();
+    static C18C: std::sync::OnceLock<Kat> = std::sync::OnceLock::new();
+    static C22C: std::sync::OnceLock<Kat> = std::sync::OnceLock::new();
 
     match sh.name {
         "offcode0" => kat_case(sh.name, "hit"),
-        "offcode33" => kat_case(sh.name, "missed"),
-        "c27" => C27.get_or_init(|| generated_kat("c27", 27, BinTarget::Classical128, 1, 27)).clone(),
-        "t13" => t13().0.clone(),
+        "offcode25" => kat_case(sh.name, "missed"),
+        "c27" => C27.get_or_init(|| generated_kat("c27", 27, BinTarget::Classical128, OpeningEncoding::Merged, 1, 27)).clone(),
+        "t13" => t13_merged().0.clone(),
+        "c18_canopy" => C18C.get_or_init(|| generated_kat("c18_canopy", 18, BinTarget::Classical128, OpeningEncoding::CanopyPaths, 1, 18)).clone(),
+        "c22_canopy" => C22C.get_or_init(|| generated_kat("c22_canopy", 22, BinTarget::Classical128, OpeningEncoding::CanopyPaths, 2, 22)).clone(),
+        "t13_canopy" => t13_canopy().0.clone(),
         n => kat(n),
     }
 }
 
-/// The opening inside the `tree 13` proof and the transcript `pcs::verify` starts from there.
-fn t13() -> &'static (Kat, BinTranscript) {
+fn t13_merged() -> &'static (Kat, BinTranscript) {
     static T13: std::sync::OnceLock<(Kat, BinTranscript)> = std::sync::OnceLock::new();
     T13.get_or_init(|| {
-        let (_, k, t) = tree_opening(13);
+        let (_, k, t) = tree_opening(13, OpeningEncoding::Merged);
+        (k, t)
+    })
+}
+
+fn t13_canopy() -> &'static (Kat, BinTranscript) {
+    static T13C: std::sync::OnceLock<(Kat, BinTranscript)> = std::sync::OnceLock::new();
+    T13C.get_or_init(|| {
+        let (_, k, t) = tree_opening(13, OpeningEncoding::CanopyPaths);
         (k, t)
     })
 }
@@ -659,11 +880,10 @@ fn verdict(case: &str) -> &'static str {
 
 #[test]
 fn query_phase_accepts_the_honest_openings() {
-    for sh in [&C13, &C17, &C22, &C16, &OFF33, &Q13, &Q17, &Q18] {
+    for sh in [&C13, &C17, &C22, &C16, &OFF25, &Q13, &Q17, &Q18] {
         let (r, pf, qs) = honest(sh);
         let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
         assert_eq!(e.statement.outcome, SemOutcome::Ok, "{}", sh.name);
-        // A leaf lane per queried fiber, a climb lane per Merkle node.
         let mut want = Vec::new();
         for (s, st) in r.adv.stages.iter().enumerate() {
             let leaves = if s == 0 { qs.len() } else { st.list.len() };
@@ -671,16 +891,13 @@ fn query_phase_accepts_the_honest_openings() {
             want.push(st.queue.len() - leaves);
             assert_eq!(st.nsib as usize, pf.openings[s].siblings.len());
         }
-        want.extend(field_lanes(&BinPcsParams::for_target(sh.bits, sh.target).unwrap(), pf.lane_evals.len()));
+        want.extend(field_lanes(&params_of(sh), pf.lane_evals.len()));
         assert_eq!(e.statement.settled_root, r.adv.stmt, "{}: the statement is the root and the claims", sh.name);
         assert_eq!(e.activation_counts[3..], want[..], "{}", sh.name);
         println!("{}: leaf / climb lanes per stage {:?}", sh.name, want);
     }
 }
 
-/// Every known-answer opening the model refuses in the query phase (`merkle:0`, `merkle:1`,
-/// `shape`) traps; the fixed-count `shape` cases have no advice of the row's layout, and a
-/// descriptor that is not the row's traps in the transcript.
 #[test]
 fn query_phase_refuses_the_tampered_openings() {
     let reached = [
@@ -711,10 +928,77 @@ fn query_phase_refuses_the_tampered_openings() {
     assert_eq!(exec(&r.prog, lay_out(r.tx_arena, &r.qp, &r.adv)).statement.outcome, SemOutcome::Trap, "a descriptor not the row's");
 }
 
-/// The honest c13 run proves; each check refuses a forgery that is consistent everywhere else and
-/// that the book without the check runs to the end and proves. A queue read by position means the
-/// queue item the check pinned: a leaf item and a node item that are not the hash of what they
-/// claim are each refused at that item's check.
+/// Build an otherwise-valid `c13` opening with `pow_nonce = 1` (at `pow_bits = 0`): every
+/// transcript, field, leaf, Merkle, and codeword check is honest, so ONLY `ck.nonce` refuses it.
+fn c13_with_nonzero_nonce() -> Kat {
+    use dsig_field::rng::SplitMix64;
+    let mut rng = SplitMix64::new(0xC13_0001);
+    let p = BinPcsParams::for_target(13, BinTarget::Classical128).unwrap();
+    assert_eq!(p.pow_bits, 0);
+    assert_eq!(p.fold_schedule.len(), 1);
+    let words: Vec<u64> = (0..1usize << p.word_vars).map(|_| rng.next_u64()).collect();
+    let (comm, state) = dsig_binfield::pcs::commit(&p, &words);
+    let z: Vec<BinExt> = (0..13).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
+    let v = dsig_binfield::poly::mle_eval_bits(&words, &z);
+    let claims = vec![(z, v)];
+    let proto = b"binpcs-kat/c13".to_vec();
+    let mut proof = dsig_binfield::pcs::open(&p, &state, &claims, &mut BinTranscript::new(&proto)).unwrap();
+    proof.pow_nonce = 1;
+    let mut k = kat_of(proto.clone(), &p, &comm.root, &claims, &proof, None);
+    let (_, native) = replay(&k, &p);
+    let plan = tx_plan(C13.tx);
+    let qs = queries(&sampled(&native, &plan));
+    let f0 = 1usize << p.fold_schedule[0];
+    // Recompute the 256-symbol stage-0 codeword and Merkle tree for `words` (`c13` is 128 words).
+    let mut coeffs: Vec<GF2_64> = words.iter().map(|&w| GF2_64(w)).collect();
+    let mut half = 1usize;
+    while half < coeffs.len() {
+        for blk in coeffs.chunks_exact_mut(half << 1) {
+            let (lo, hi) = blk.split_at_mut(half);
+            for (a, b) in lo.iter().zip(hi.iter_mut()) {
+                *b ^= *a;
+            }
+        }
+        half <<= 1;
+    }
+    let d0 = p.word_vars + p.log_inv_rate;
+    let subs = p.subspaces(p.word_vars);
+    let rep = 1usize << (d0 - p.word_vars);
+    let mut code0 = vec![GF2_64::ZERO; 1 << d0];
+    for blk in 0..(1usize << p.word_vars) {
+        code0[blk * rep..(blk + 1) * rep].fill(coeffs[bitrev(blk, p.word_vars)]);
+    }
+    let mut next = vec![GF2_64::ZERO; 1 << d0];
+    for s_local in (0..p.word_vars).rev() {
+        let half = 1usize << (d0 - s_local - 1);
+        let block = half << 1;
+        for b in 0..(1 << s_local) {
+            let base = b * block;
+            for j in 0..half {
+                let o = code0[base + half + j];
+                let lo = code0[base + j] ^ (o * subs.twiddle(s_local, j));
+                next[base + 2 * j] = lo;
+                next[base + 2 * j + 1] = lo ^ o;
+            }
+        }
+        core::mem::swap(&mut code0, &mut next);
+    }
+    let tree0 = dsig_binfield::merkle::tree_of_gf64_fibers(0, &code0, f0);
+    assert_eq!(tree0.root(), comm.root, "recomputed stage-0 tree matches pcs::commit");
+    let mut base_fibers = Vec::with_capacity(qs.s.len() * f0);
+    let qs_usize: Vec<usize> = qs.s.iter().map(|&q| q as usize).collect();
+    for &q in &qs_usize {
+        base_fibers.extend_from_slice(&code0[q * f0..(q + 1) * f0]);
+    }
+    proof.openings[0] = TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: tree0.open(&qs_usize) };
+    assert_eq!(
+        dsig_binfield::pcs::verify(&p, &comm, &claims, &proof, &mut BinTranscript::new(&proto)),
+        Err(dsig_binfield::pcs::BinPcsError::Shape)
+    );
+    k.proof = proof.to_bytes();
+    k
+}
+
 #[test]
 fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
     let (r, pf, qs) = honest(&C13);
@@ -724,31 +1008,28 @@ fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
     prove_verify(&r.prog, &e, "").unwrap();
     let k = 1usize << r.qp.stages[0].0;
     let h = r.qp.stages[0].1;
-    let mut forgeries: Vec<(&str, Advice, &[u8])> = Vec::new();
-    // 1. A base word changed, the queue's leaf item still the honest digest (and the climb above it);
-    // its fold changes too, so the book without the check is the one without the leaf and fold checks.
+    let mut forgeries: Vec<(&str, Vec<u64>, &[u8])> = Vec::new();
+    // 1. Base word changed, queue still honest.
     let mut adv = r.adv.clone();
     adv.stages[0].syms[3 * k] ^= 1;
-    forgeries.push(("leaf", adv, include_bytes!("../artifacts/sem_vm/vp_c13_noleaf.sembook")));
-    // 2. The first sibling changed, the queue still the honest one.
+    forgeries.push(("leaf", lay_out(r.tx_arena.clone(), &r.qp, &adv), include_bytes!("../artifacts/sem_vm/vp_c13_noleaf.sembook")));
+    // 2. First sibling changed, queue still honest.
     let mut adv = r.adv.clone();
     adv.stages[0].sibs[0][2] ^= 1 << 9;
-    forgeries.push(("climb", adv, include_bytes!("../artifacts/sem_vm/vp_c13_noclimb.sembook")));
-    // 3. The base count one short, the words all there.
+    forgeries.push(("climb", lay_out(r.tx_arena.clone(), &r.qp, &adv), include_bytes!("../artifacts/sem_vm/vp_c13_noclimb.sembook")));
+    // 3. Base count one short.
     let mut adv = r.adv.clone();
     adv.stages[0].nbase -= 1;
-    forgeries.push(("count", adv, include_bytes!("../artifacts/sem_vm/vp_c13_nocount.sembook")));
+    forgeries.push(("count", lay_out(r.tx_arena.clone(), &r.qp, &adv), include_bytes!("../artifacts/sem_vm/vp_c13_nocount.sembook")));
     // 4. One sibling more than the climb uses.
     let mut adv = r.adv.clone();
-    adv.stages[0].sibs.push([5; 7].map(|x: u64| x & 0xFFFF));
+    adv.stages[0].sibs.push([5; 6]);
     adv.stages[0].nsib += 1;
-    forgeries.push(("sib", adv, include_bytes!("../artifacts/sem_vm/vp_c13_nosib.sembook")));
-    // 5. A nonzero nonce at a row without grinding.
-    let mut adv = r.adv.clone();
-    adv.nonce = 1;
-    forgeries.push(("nonce", adv, include_bytes!("../artifacts/sem_vm/vp_c13_nononce.sembook")));
-    for (what, adv, without) in forgeries {
-        let a = lay_out(r.tx_arena.clone(), &r.qp, &adv);
+    forgeries.push(("sib", lay_out(r.tx_arena.clone(), &r.qp, &adv), include_bytes!("../artifacts/sem_vm/vp_c13_nosib.sembook")));
+    // 5. Nonzero nonce at a row without grinding (all Merkle/field checks consistent with nonce = 1).
+    let (rn, _, _) = the_case(&C13, &c13_with_nonzero_nonce(), None).unwrap();
+    forgeries.push(("nonce", lay_out(rn.tx_arena, &rn.qp, &rn.adv), include_bytes!("../artifacts/sem_vm/vp_c13_nononce.sembook")));
+    for (what, a, without) in forgeries {
         assert_ne!(a, a0, "{what}");
         assert_eq!(exec(&r.prog, a.clone()).statement.outcome, SemOutcome::Trap, "{what}: the program refuses it");
         let weak = SemVmProgram::from_lean_book_bytes(without).unwrap();
@@ -756,16 +1037,16 @@ fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
         assert_eq!(w.statement.outcome, SemOutcome::Ok, "{what}: without the check the forgery runs");
         prove_verify(&weak, &w, "").unwrap_or_else(|x| panic!("{what}: and proves: {x}"));
     }
-    // The leaf forgery's queue is the honest one: the model's verdict on the forged opening is
-    // `merkle:0`, so the book without the leaf check accepts what the model refuses.
     let mut forged = pf.clone();
     forged.openings[0].base_fibers[3 * k] ^= GF2_64(1);
-    let leaves: Vec<(u64, BinDigest)> = qs.iter().enumerate()
-        .map(|(j, &q)| (q, hash_leaf_gf64(0, q, &forged.openings[0].base_fibers[j * k..(j + 1) * k]))).collect();
+    let leaves: Vec<(u64, BinDigest)> = qs
+        .iter()
+        .enumerate()
+        .map(|(j, &q)| (q, hash_leaf_gf64(0, q, &forged.openings[0].base_fibers[j * k..(j + 1) * k])))
+        .collect();
     let (queue, used) = queue_climb(0, h, &leaves, &forged.openings[0].siblings);
     assert!(used);
     assert_ne!(queue.last().unwrap().1[..], kat("c13").root[..], "the forged opening misses the root");
-    // A changed advice word after the run is refused by the arena link.
     let mut e2 = e.clone();
     let i = 2 * r.qp.hdr + 8 + 64;
     assert!(i < e2.arena_words.len());
@@ -775,9 +1056,6 @@ fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
     prove_verify(&r.prog, &e2, "arena").expect("without the arena link the changed word verifies");
 }
 
-/// A later stage's list and sent-symbol count are the ones the leaf lanes derive: a list entry
-/// changed and a count one short (the symbols all there) each trap; the count forgery runs and
-/// proves without the count checks.
 #[test]
 fn query_phase_later_stage_list_and_count() {
     let (r, _, _) = honest(&C17);
@@ -794,14 +1072,10 @@ fn query_phase_later_stage_list_and_count() {
     prove_verify(&weak, &w, "").unwrap();
 }
 
-/// The field half: every fiber's fold is checked, the last stage's against the final codeword.
-/// The off-code opening the model refuses with `finalpoly` traps, and runs and proves under the book
-/// without the fold check; its twin that misses the off-code fiber is accepted (the honest test). A
-/// codeword entry no query reads, changed, is refused by the codeword table's check alone.
 #[test]
 fn query_phase_final_codeword() {
     assert_eq!(verdict("offcode0/hit"), "finalpoly");
-    assert_eq!(verdict("offcode33/missed"), "ok");
+    assert_eq!(verdict("offcode25/missed"), "ok");
     let (r, _, _) = honest(&OFF0);
     let a = lay_out(r.tx_arena.clone(), &r.qp, &r.adv);
     assert_eq!(exec(&r.prog, a.clone()).statement.outcome, SemOutcome::Trap, "offcode0/hit traps");
@@ -821,9 +1095,6 @@ fn query_phase_final_codeword() {
     prove_verify(&weak, &w, "").unwrap();
 }
 
-/// The field half's advice is pinned: one entry of each table changed (the rest the honest
-/// advice) traps, and runs and proves under the book with every field check off. Each entry is
-/// checked by the one lane that computes it, and read only by later lanes.
 #[test]
 fn field_advice_is_pinned() {
     let (r, pf, _) = honest(&C13);
@@ -838,8 +1109,15 @@ fn field_advice_is_pinned() {
     let t_tab = s_tab + 64;
     let w_at = t_tab + 12;
     assert_eq!(r.adv.field.len(), w_at + kc + 2);
-    for (what, i) in [("between the codeword's chains", 3), ("combined lanes", comb + 64 * (kc - 1) + 5),
-        ("sTab", s_tab + 7), ("tTab", t_tab + 9), ("W", w_at), ("sigma", w_at + kc), ("P_low", w_at + kc + 1)] {
+    for (what, i) in [
+        ("between the codeword's chains", 3),
+        ("combined lanes", comb + 64 * (kc - 1) + 5),
+        ("sTab", s_tab + 7),
+        ("tTab", t_tab + 9),
+        ("W", w_at),
+        ("sigma", w_at + kc),
+        ("P_low", w_at + kc + 1),
+    ] {
         let mut adv = r.adv.clone();
         adv.field[i][1] ^= 1;
         let a = lay_out(r.tx_arena.clone(), &r.qp, &adv);
@@ -850,10 +1128,6 @@ fn field_advice_is_pinned() {
     }
 }
 
-/// **Every known-answer case gets the model's verdict.** A case with advice of the program's
-/// layout (the proof decodes, and its fixed counts and the claims' count and lengths are the row's)
-/// runs to `Ok` exactly when `Dsig.Spine.BinPcsVerify.verifyDescriptor` accepts it; a case without
-/// one is one the model refuses with `decode`, `claims` or `shape`.
 #[test]
 fn verifier_program_gives_every_case_the_models_verdict() {
     let mut ran = Vec::new();
@@ -886,10 +1160,6 @@ fn verifier_program_gives_every_case_the_models_verdict() {
     assert_eq!(ran.len() + by_construction.len(), 51);
 }
 
-/// The field checks refuse on their own: with the query phase not run, every c13 case the model
-/// refuses with `ringswitch` or `sumcheck` traps and the honest one runs; with the column and
-/// sum-check checks off as well, those cases run. (These two books leave the query phase's regions
-/// without lanes, which the prover does not take; the runs are executions, not proofs.)
 #[test]
 fn field_checks_refuse_on_their_own() {
     let noq = SemVmProgram::from_lean_book_bytes(include_bytes!("../artifacts/sem_vm/vp_c13_noquery.sembook")).unwrap();
@@ -908,9 +1178,6 @@ fn field_checks_refuse_on_their_own() {
     }
 }
 
-/// The statement: an accepting run's root is the digest of the commitment root and the claims,
-/// computed from the words the transcript absorbed; a digest cell that is not it traps, and the
-/// statement of another opening's run differs.
 #[test]
 fn verifier_program_states_the_root_and_the_claims() {
     let (r, _, _) = honest(&C13);
@@ -925,8 +1192,6 @@ fn verifier_program_states_the_root_and_the_claims() {
     assert_ne!(e16.statement.settled_root, e.statement.settled_root);
 }
 
-/// Counts and times of the verifier program at each shape (`VP_SHAPES`, default `c13,c17,c22`; run
-/// with `-- --ignored --nocapture`, and `--features dsig-field/opcount` for the operation counts).
 #[test]
 #[ignore]
 fn query_phase_measure() {
@@ -935,7 +1200,7 @@ fn query_phase_measure() {
         let a = snapshot();
         OPS.iter().zip(b.iter().zip(a)).map(|(op, (b, a))| format!("{op:?}={}", a - b)).collect::<Vec<_>>().join(" ")
     };
-    let names = std::env::var("VP_SHAPES").unwrap_or_else(|_| "c13,c17,c22".into());
+    let names = std::env::var("VP_SHAPES").unwrap_or_else(|_| "c13,c17,c22,c18_canopy,c22_canopy".into());
     for sh in names.split(',').map(shape) {
         let (r, _, _) = honest(sh);
         let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
@@ -943,16 +1208,15 @@ fn query_phase_measure() {
         let layout = &table.layout;
         println!("=== vp {} activations {:?} arena_words {}", sh.name, e.activation_counts, e.arena_words.len());
         println!("table logical 2^{} committed 2^{} data_bits {} pieces {}", layout.bit_vars(), layout.committed_vars(), layout.committed_data_bits(), layout.pieces());
-        for (si, s) in layout.segments().iter().enumerate() {
-            println!("  seg {:<10} 2^{} pieces {}", s.name, s.vars, layout.segment_pieces(dsig_slab::SegId(si)));
-        }
         for (ri, rg) in r.prog.regions.iter().enumerate() {
             let live = rg.field.as_ref().map_or(String::new(), |f| format!(" body {} slots {} of {} at {}", f.body_words, f.live_slots, f.system.num_slots(), f.slot_base));
             assert!(rg.field.as_ref().is_none_or(|f| f.body_words == rg.ret0_word + 1), "the body ends at ret0");
-            println!("  region {ri:>2} {:<22} lanes {:>6} words {:>6} and_rows {:>6} field_rows {:>4} ports: arena {:>3} exec {:>2} adj {:>2} static {:>2} hashal {:>2}{live}",
+            println!(
+                "  region {ri:>2} {:<22} lanes {:>6} words {:>6} and_rows {:>6} field_rows {:>4} ports: arena {:>3} exec {:>2} adj {:>2} static {:>2} hashal {:>2}{live}",
                 rg.name, e.activation_counts.get(ri).copied().unwrap_or(0), rg.system.word_count, rg.system.num_rows(),
                 rg.field.as_ref().map_or(0, |f| f.system.num_rows()), rg.arena_ports.len(), rg.exec_ports.len(),
-                rg.adj_ports.len(), rg.static_ports.len(), rg.effects.iter().filter(|x| matches!(x, SemEffect::HashAl { .. })).count());
+                rg.adj_ports.len(), rg.static_ports.len(), rg.effects.iter().filter(|x| matches!(x, SemEffect::HashAl { .. })).count()
+            );
         }
         let t0 = std::time::Instant::now();
         let b = snapshot();
@@ -963,47 +1227,23 @@ fn query_phase_measure() {
         let b = snapshot();
         r.prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();
         let tv = t1.elapsed().as_secs_f64() * 1e3;
-        // Counted here: the digest printed below hashes the proof's bytes, which is not the verifier's work.
         let ops_v = delta(b);
         let pb = proof.to_bytes();
-        let i = &proof.inner;
-        let opt = |x: Option<Vec<u8>>| x.map_or(0, |v| v.len());
-        println!(
-            "proof parts: opening {} (batch {}, pcs {}) entry {} regions {} fields {} arena_link {} exec_link {} wide_exec {} adjacent {} perm {} aligned {} wiring {}",
-            proof.opening.to_bytes().len(),
-            opt(proof.opening.batch.as_ref().map(|b| b.to_bytes())),
-            proof.opening.pcs.to_bytes().len(),
-            i.entry.to_bytes().len(),
-            i.regions.to_bytes().len(),
-            i.fields.iter().map(|x| x.to_bytes().len()).sum::<usize>(),
-            opt(i.arena_link.as_ref().map(|x| x.to_bytes())),
-            i.exec_link.to_bytes().len(),
-            i.wide_exec_links.iter().map(|x| x.to_bytes().len()).sum::<usize>(),
-            opt(i.adjacent.as_ref().map(|x| x.to_bytes())),
-            opt(i.perm.as_ref().map(|x| x.to_bytes())),
-            opt(i.aligned.as_ref().map(|x| x.to_bytes())),
-            i.wiring.to_bytes().len()
-        );
-        let mut dg = [0u8; 8];
-        dsig_field::keccak::turboshake256(&pb, 0x01, &mut dg);
-        println!("proof {} B (opening {} B), digest {}", pb.len(), proof.opening.to_bytes().len(),
-            dg.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        println!("proof {} B (opening {} B)", pb.len(), proof.opening.to_bytes().len());
         println!("prove ops: {ops_p}");
         println!("verify ops: {ops_v}");
         println!("prove_ms {tp:.1} verify_ms {tv:.2}");
     }
 }
 
-/// The claims of a case as field values.
 fn claims_of(k: &Kat) -> Vec<(Vec<BinExt>, BinExt)> {
     let e = |b: &[u8]| BinExt::from_bytes(b.try_into().unwrap());
-    k.claims.iter().map(|(z, v)| (z.chunks(40).map(e).collect(), e(v))).collect()
+    k.claims.iter().map(|(z, v)| (z.chunks_exact(40).map(e).collect(), e(v))).collect()
 }
 
-/// One tampered proof per refusal class the query phase and the field checks own: a lane value,
-/// a round message, a stage-0 fiber, a later stage's sent fiber, a sibling, the final polynomial.
-fn tampered(pf: &BinPcsProof) -> Vec<(&'static str, BinPcsProof)> {
+fn tampered(pf: &BinPcsProof, encoding: OpeningEncoding) -> Vec<(&'static str, BinPcsProof)> {
     let last = pf.openings.len() - 1;
+    let mut out = Vec::new();
     let edits: [(&'static str, fn(&mut BinPcsProof, usize)); 6] = [
         ("lane", |p, _| p.lane_evals[0][7] ^= BinExt::ONE),
         ("round", |p, _| p.sumcheck[2][1] ^= BinExt::ONE),
@@ -1012,35 +1252,58 @@ fn tampered(pf: &BinPcsProof) -> Vec<(&'static str, BinPcsProof)> {
         ("sibling", |p, _| p.openings[1].siblings[0][3] ^= 1),
         ("final", |p, _| p.final_coeffs[7] ^= BinExt::ONE),
     ];
-    edits.into_iter().map(|(what, f)| {
+    for (what, f) in edits {
+        if what == "fiber_later" && last == 0 {
+            continue;
+        }
+        if what == "sibling" && pf.openings.get(1).is_none_or(|o| o.siblings.is_empty()) {
+            continue;
+        }
         let mut p = pf.clone();
         f(&mut p, last);
-        (what, p)
-    }).collect()
+        out.push((what, p));
+    }
+    if encoding == OpeningEncoding::CanopyPaths {
+        let mut p = pf.clone();
+        p.canopies[0][0][5] ^= 1;
+        out.push(("canopy0", p));
+        if last > 0 {
+            let mut p = pf.clone();
+            p.canopies[last][0][2] ^= 1;
+            out.push(("canopy_later", p));
+        }
+        let mut p = pf.clone();
+        p.openings[0].siblings[0][7] ^= 1;
+        out.push(("sibling0", p));
+    }
+    out
 }
 
-/// Run a shape's program on its honest opening and on each tampered one: the honest one is
-/// accepted with a leaf lane per queried fiber and a climb lane per node, and its statement is
-/// `stmt_digest`; each tampered one is refused by `oracle` (the Rust verifier) and traps.
 fn accept_and_refuse(sh: &Shape, oracle: impl Fn(&Kat, &BinPcsProof) -> bool) {
     let (r, pf, qs) = honest(sh);
     let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
     assert_eq!(e.statement.outcome, SemOutcome::Ok, "{}", sh.name);
     let k0 = reference(sh);
     assert_eq!(e.statement.settled_root, stmt_digest(&k0), "{}", sh.name);
-    let p = BinPcsParams::for_target(sh.bits, sh.target).unwrap();
-    assert_eq!(p.fold_schedule.len(), 3, "a three-stage row");
-    let mut want = Vec::new();
-    for (s, st) in r.adv.stages.iter().enumerate() {
-        let leaves = if s == 0 { qs.len() } else { st.list.len() };
-        want.push(leaves);
-        want.push(st.queue.len() - leaves);
+    let p = params_of(sh);
+    match sh.encoding {
+        OpeningEncoding::Merged => {
+            let mut want = Vec::new();
+            for (s, st) in r.adv.stages.iter().enumerate() {
+                let leaves = if s == 0 { qs.len() } else { st.list.len() };
+                want.push(leaves);
+                want.push(st.queue.len() - leaves);
+            }
+            want.extend(field_lanes(&p, pf.lane_evals.len()));
+            assert_eq!(e.activation_counts[3..], want[..], "{}", sh.name);
+        }
+        OpeningEncoding::CanopyPaths => {
+            let want = canopy_expected_activations(&r.plan, &r.qp, &p, pf.lane_evals.len());
+            assert_eq!(e.activation_counts, want, "{}: fixed canopy activation counts", sh.name);
+        }
     }
-    want.extend(field_lanes(&p, pf.lane_evals.len()));
-    assert_eq!(e.activation_counts[3..], want[..], "{}", sh.name);
-    println!("{}: leaf / climb / field lanes {:?}", sh.name, want);
     let hf: Vec<Vec<BinExt>> = r.adv.stages.iter().map(|s| s.folds.iter().map(|f| ext_of(f)).collect()).collect();
-    for (what, bad) in tampered(&pf) {
+    for (what, bad) in tampered(&pf, sh.encoding) {
         assert!(!oracle(&k0, &bad), "{}: {what}: the Rust verifier refuses it", sh.name);
         let mut k = k0.clone();
         k.proof = bad.to_bytes();
@@ -1050,36 +1313,31 @@ fn accept_and_refuse(sh: &Shape, oracle: impl Fn(&Kat, &BinPcsProof) -> bool) {
     }
 }
 
-/// **The `2^27`-bit row** (`Classical128`, folds `[6, 3, 3]`, 117 queries, the first three-stage row
-/// the program runs): an opening generated at run time is accepted, and each tampered opening
-/// `pcs::verify` refuses traps. The book (`vp_c27`) is emitted by `SemVmQueryPhase.emitQpArtifacts`.
 #[test]
 fn verifier_program_at_the_2_27_row() {
     accept_and_refuse(&C27, |k, pf| {
-        let p = BinPcsParams::for_target(27, BinTarget::Classical128).unwrap();
+        let p = params_of(&C27);
         let root: BinDigest = k.root.clone().try_into().unwrap();
         dsig_binfield::pcs::verify(&p, &dsig_binfield::BinCommitment { root }, &claims_of(k), pf, &mut BinTranscript::new(&k.proto)).is_ok()
     });
 }
 
-/// **The opening inside a `sem_vm` proof** (`tree 13`, its table `2^27` bits): the program starts
-/// from the sponge the rest of the proof's verifier leaves (`binpcs_opening_input`), which is part
-/// of its statement; the honest opening is accepted, each tampered one refused by `pcs::verify` from
-/// that sponge traps, and a run whose sponge words differ (the digest recomputed to match) traps.
 #[test]
 fn verifier_program_on_the_opening_of_a_sem_vm_proof() {
-    let t = &t13().1;
+    let t = &t13_merged().1;
     accept_and_refuse(&T13, |k, pf| {
-        let p = BinPcsParams::for_target(27, BinTarget::Classical128).unwrap();
+        let p = params_of(&T13);
         let root: BinDigest = k.root.clone().try_into().unwrap();
-        dsig_binfield::pcs::verify(&p, &dsig_binfield::BinCommitment { root }, &claims_of(k), pf, &mut t.clone()).is_ok()
+        let comm = dsig_binfield::BinCommitment { root };
+        let bound = dsig_binfield::pcs::BoundStatement::new(&p, &comm);
+        dsig_binfield::pcs::verify_bound(&bound, &comm, &claims_of(k), pf, &mut t.clone()).is_ok()
     });
     let (r, _, _) = honest(&T13);
     let mut adv = r.adv.clone();
     let mut k = reference(&T13);
-    let (mut st, pos) = k.start.unwrap();
+    let mut st = k.bound_state.unwrap();
     st[4] ^= 1 << 17;
-    k.start = Some((st, pos));
+    k.bound_state = Some(st);
     adv.sponge = Some(st);
     adv.stmt = stmt_digest(&k);
     assert_ne!(adv.stmt, r.adv.stmt, "the sponge is in the statement");
@@ -1087,19 +1345,115 @@ fn verifier_program_on_the_opening_of_a_sem_vm_proof() {
     assert_eq!(e.statement.outcome, SemOutcome::Trap, "another starting sponge draws other challenges");
 }
 
-/// **The position the opening starts at is the program's**: the byte of the rate at which the
-/// transcript resumes is a constant of the book (`SemVmQueryPhase.vpShapes`, `TxStart.resume`), and
-/// the program refuses an honest opening that starts at another one. Here the same `tree 13` proof
-/// is made with one more absorb before the claim batch; `pcs::verify` accepts its opening from
-/// the sponge that proof's verifier leaves, and the program, given that sponge, traps.
+/// **Block-boundary alignment (`t.align()`) removes the brittle resume-position pin**:
+/// an honest opening of `tree 13` with an extra absorb before the claim batch resumes from a
+/// different aligned 25-word `DuplexState` and is accepted by the SAME `vp_t13` book with its own
+/// `stmt_digest`, while mixing the moved proof with the unmoved state traps.
 #[test]
-fn verifier_program_refuses_an_opening_at_another_position() {
-    let at = t13().0.start.unwrap().1;
-    let k = tree_opening_moved(13);
-    let moved = k.start.unwrap().1;
-    assert_ne!(moved, at, "the extra absorb moves the position");
-    println!("the book's position {at}, this opening's {moved}");
-    let (r, _, _) = the_case(&T13, &k, None).expect("encodable");
-    let e = exec(&r.prog, lay_out(r.tx_arena, &r.qp, &r.adv));
-    assert_eq!(e.statement.outcome, SemOutcome::Trap, "an opening that starts at another byte of the rate");
+fn verifier_program_resumes_from_any_aligned_sponge_and_binds_it() {
+    let orig = reference(&T13);
+    let moved = tree_opening_moved(13, OpeningEncoding::Merged);
+    assert_ne!(moved.bound_state, orig.bound_state, "the extra absorb changes the aligned state");
+    let (r, _, _) = the_case(&T13, &moved, None).expect("encodable");
+    let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
+    assert_eq!(e.statement.outcome, SemOutcome::Ok, "same vp_t13 book verifies any aligned in-proof opening");
+    assert_eq!(e.statement.settled_root, stmt_digest(&moved));
+    assert_ne!(e.statement.settled_root, stmt_digest(&orig));
+    // Mixing the moved proof with the unmoved state traps.
+    let mut mixed = moved.clone();
+    mixed.bound_state = orig.bound_state;
+    let hf: Vec<Vec<BinExt>> = r.adv.stages.iter().map(|s| s.folds.iter().map(|f| ext_of(f)).collect()).collect();
+    let (rm, _, _) = the_case(&T13, &mixed, Some(&hf)).expect("encodable");
+    assert_eq!(exec(&rm.prog, lay_out(rm.tx_arena, &rm.qp, &rm.adv)).statement.outcome, SemOutcome::Trap);
+}
+
+/// **`OpeningEncoding::CanopyPaths` end-to-end (`c18_canopy`, `h=11, c=8, pathLen=3`)**:
+/// honest run executes with fixed activation counts and proves (`prove_verify`); each refusal
+/// (`leaf`, `path`, `canopy`, `count`) traps on the honest book and runs + proves when its check
+/// is disabled.
+#[test]
+fn canopy_paths_program_proves_and_each_check_refuses_its_forgery() {
+    let (r, pf, _) = honest(&C18_CANOPY);
+    let p = params_of(&C18_CANOPY);
+    let a0 = lay_out(r.tx_arena.clone(), &r.qp, &r.adv);
+    let e = exec(&r.prog, a0.clone());
+    assert_eq!(e.statement.outcome, SemOutcome::Ok);
+    assert_eq!(e.statement.settled_root, stmt_digest(&reference(&C18_CANOPY)));
+    assert_eq!(e.activation_counts, canopy_expected_activations(&r.plan, &r.qp, &p, pf.lane_evals.len()));
+    prove_verify(&r.prog, &e, "").unwrap();
+
+    let mut forgeries: Vec<(&str, Advice, &[u8])> = Vec::new();
+    // 1. Base fiber word tampered (path/leaf + fold check off).
+    let mut adv = r.adv.clone();
+    adv.stages[0].syms[5] ^= 1;
+    forgeries.push(("leaf", adv, include_bytes!("../artifacts/sem_vm/vp_c18_canopy_noleaf.sembook")));
+    // 2. Path sibling tampered (path check off).
+    let mut adv = r.adv.clone();
+    adv.stages[0].sibs[0][3] ^= 1;
+    forgeries.push(("path", adv, include_bytes!("../artifacts/sem_vm/vp_c18_canopy_nopath.sembook")));
+    // 3. Internal canopy heap node tampered (canopy check off).
+    let mut adv = r.adv.clone();
+    adv.stages[0].canopy_heap[3][1] ^= 1;
+    forgeries.push(("canopy", adv, include_bytes!("../artifacts/sem_vm/vp_c18_canopy_nocanopy.sembook")));
+    // 4. Canopy count tampered (count check off).
+    let mut adv = r.adv.clone();
+    adv.stages[0].ncan -= 1;
+    forgeries.push(("count", adv, include_bytes!("../artifacts/sem_vm/vp_c18_canopy_nocount.sembook")));
+    for (what, adv, without) in forgeries {
+        let a = lay_out(r.tx_arena.clone(), &r.qp, &adv);
+        assert_ne!(a, a0, "{what}");
+        assert_eq!(exec(&r.prog, a.clone()).statement.outcome, SemOutcome::Trap, "c18_canopy {what} traps");
+        let weak = SemVmProgram::from_lean_book_bytes(without).unwrap();
+        let w = exec(&weak, a);
+        assert_eq!(w.statement.outcome, SemOutcome::Ok, "c18_canopy {what}: without check it runs");
+        prove_verify(&weak, &w, "").unwrap_or_else(|x| panic!("c18_canopy {what}: and proves: {x}"));
+    }
+}
+
+/// **Multi-stage `CanopyPaths` (`c22_canopy`, 2 stages, `pow_bits = 18`, 2 claims)**:
+/// accepts honest opening with fixed activation counts and traps on every tampered class
+/// (lane, round, stage-0/stage-1 fibers, stage-0/stage-1 path siblings, stage-0/stage-1 canopies,
+/// final polynomial).
+#[test]
+fn canopy_paths_multi_stage_accepts_and_refuses_tampers() {
+    accept_and_refuse(&C22_CANOPY, |k, pf| {
+        let p = params_of(&C22_CANOPY);
+        let root: BinDigest = k.root.clone().try_into().unwrap();
+        dsig_binfield::pcs::verify(&p, &dsig_binfield::BinCommitment { root }, &claims_of(k), pf, &mut BinTranscript::new(&k.proto)).is_ok()
+    });
+}
+
+/// **3-stage `2^27` `CanopyPaths` opening inside a `sem_vm` proof (`t13_canopy`, `Binding::InProof`)**:
+/// proves `recursive_tree` depth 13 under `OpeningEncoding::CanopyPaths`, hands the aligned
+/// 25-word `DuplexState` to `vp_t13_canopy`, checks fixed activation counts, refuses all tamper
+/// classes, refuses a mutated sponge, and accepts a moved-transcript `CanopyPaths` opening with
+/// the same book.
+#[test]
+fn verifier_program_canopy_on_the_opening_of_a_sem_vm_proof() {
+    let t = &t13_canopy().1;
+    accept_and_refuse(&T13_CANOPY, |k, pf| {
+        let p = params_of(&T13_CANOPY);
+        let root: BinDigest = k.root.clone().try_into().unwrap();
+        let comm = dsig_binfield::BinCommitment { root };
+        let bound = dsig_binfield::pcs::BoundStatement::new(&p, &comm);
+        dsig_binfield::pcs::verify_bound(&bound, &comm, &claims_of(k), pf, &mut t.clone()).is_ok()
+    });
+    // Mutating the starting sponge traps.
+    let (r, _, _) = honest(&T13_CANOPY);
+    let mut adv = r.adv.clone();
+    let mut k = reference(&T13_CANOPY);
+    let mut st = k.bound_state.unwrap();
+    st[9] ^= 1 << 3;
+    k.bound_state = Some(st);
+    adv.sponge = Some(st);
+    adv.stmt = stmt_digest(&k);
+    assert_ne!(adv.stmt, r.adv.stmt);
+    assert_eq!(exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &adv)).statement.outcome, SemOutcome::Trap);
+    // Moving the pre-opening transcript still succeeds on the exact same `vp_t13_canopy` book!
+    let moved = tree_opening_moved(13, OpeningEncoding::CanopyPaths);
+    let (rm, pf_m, _) = the_case(&T13_CANOPY, &moved, None).expect("encodable");
+    let em = exec(&rm.prog, lay_out(rm.tx_arena, &rm.qp, &rm.adv));
+    assert_eq!(em.statement.outcome, SemOutcome::Ok);
+    assert_eq!(em.statement.settled_root, stmt_digest(&moved));
+    assert_eq!(em.activation_counts, canopy_expected_activations(&rm.plan, &rm.qp, &params_of(&T13_CANOPY), pf_m.lane_evals.len()));
 }

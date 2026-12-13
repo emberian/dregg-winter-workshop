@@ -1015,7 +1015,7 @@ fn prepare_packed_dsketch(
         tensors: weights
             .iter()
             .enumerate()
-            .map(|(i, w)| (w.name.clone(), i as u64 + 1))
+            .map(|(i, w)| (w.name.clone(), i as u64))
             .collect(),
     };
     if let Some((path, slots)) = sketch_bank {

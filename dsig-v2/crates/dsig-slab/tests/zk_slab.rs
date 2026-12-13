@@ -1,4 +1,4 @@
-//! The zero-knowledge spine end to end on a boolean circuit with its copies: honest proofs
+//! The zero-knowledge spine end to end on a word system with its wiring: honest proofs
 //! verify under both `Everyday80` (default) and `Standard128` (`QROM-128`), and a wrong wire,
 //! wrong public input, tampered `mu_blind`, swapped commitment, swapped trace opening, non-zero
 //! trace `U_k`, bad PoW nonce, flipped Merkle leaf/sibling, and profile downgrade are each rejected.
@@ -6,46 +6,47 @@
 use dsig_binfield::{BinExt, BinTranscript, BinZkProfile, GF2_64};
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
-use dsig_slab::circuit::{CircuitTable, CircuitZkCo, Wire};
 use dsig_slab::wiring::{Wiring, WiringZk};
+use dsig_slab::word_ops::{ShiftOp, WordAndZkCo, WordLin, WordSystem};
 use dsig_slab::zk::{ZkCoProver, ZkSlabError, ZkSlabProver, ZkSlabVerifier};
 
-fn random_table(inputs: usize, n: usize, seed: u8) -> String {
-    let mut rng = XofRng::from_seed([seed; 32]);
-    let patterns = ["0 0 0 1", "0 1 1 0", "0 1 1 1", "1 1 0 0"];
-    let mut s = format!("gates {n} inputs {inputs} outputs 8\n");
-    for r in 0..n {
-        if r < inputs {
-            s.push_str("0 0 0 0 0 0 0\n");
-        } else {
-            let p = patterns[(rng.next_u64() % patterns.len() as u64) as usize];
-            let (a, b) = (rng.next_u64() as usize % r, rng.next_u64() as usize % r);
-            s.push_str(&format!("1 {p} {a} {b}\n"));
-        }
-    }
-    s
-}
-
 struct Setup {
-    table: CircuitTable,
+    sys: WordSystem,
     layout: Layout,
-    inputs: Vec<bool>,
+    inputs: Vec<u64>,
+    witness: Vec<u64>,
 }
 
 fn setup() -> Setup {
-    let table = CircuitTable::parse(&random_table(64, 9000, 3)).unwrap();
-    let layout = Layout::new(&[("prog", CircuitZkCo::segment_vars(&table))]).unwrap();
-    assert_eq!(layout.bit_vars() + 1, 18);
+    // 32 words (`word_vars = 5`, `segment_vars = 12`, `b = 1` blinding half has `2048` bits so
+    // two runs on the same segment comfortably span `640` bits).
+    let mut sys = WordSystem::new(32);
     let mut rng = XofRng::from_seed([4; 32]);
-    let inputs = (0..64).map(|_| rng.next_u64() & 1 == 1).collect();
-    Setup { table, layout, inputs }
+    let inputs: Vec<u64> = (0..8).map(|_| rng.next_u64()).collect();
+    let mut witness = vec![0u64; 32];
+    witness[..8].copy_from_slice(&inputs);
+    for r in 8..31usize {
+        let a = (r - 8) % 8;
+        let b = (r - 5) % r;
+        let rot = ((r * 5) % 63 + 1) as u8;
+        sys.push_lin(
+            &WordLin::word(a),
+            &WordLin::word(b),
+            &WordLin::word(r).xor_with(&WordLin::shifted(a, ShiftOp::Rotr64(rot))),
+        );
+        witness[r] = (witness[a] & witness[b]) ^ witness[a].rotate_right(u32::from(rot));
+    }
+    witness[31] = witness[8];
+    assert!(sys.eval_check(&witness));
+    let layout = Layout::new(&[("prog", sys.segment_vars())]).unwrap();
+    Setup { sys, layout, inputs, witness }
 }
 
-fn wiring(s: &Setup, co: &CircuitZkCo<'_>, public: &[bool]) -> Wiring {
+fn wiring(s: &Setup, co: &WordAndZkCo<'_>, public: &[u64]) -> Wiring {
     let mut w = Wiring::default();
-    co.copies(&s.layout, &mut w);
-    for (r, &b) in public.iter().enumerate() {
-        w.fix(co.position(&s.layout, Wire::O, r), b);
+    w.equal_run(co.bit_position(&s.layout, 8, 0), co.bit_position(&s.layout, 31, 0), 64);
+    for (r, &val) in public.iter().enumerate() {
+        w.fix_word(co.bit_position(&s.layout, r, 0), val, 64);
     }
     w
 }
@@ -66,12 +67,12 @@ enum Tamper {
     FlippedLeaf,
     /// Flipped byte in Merkle sibling.
     FlippedSibling,
-    /// The circuit runs twice on the same segment.
+    /// The coprocessor runs twice on the same segment.
     TwiceOnOneSegment,
 }
 
-fn prove_once(s: &Setup, data: &[u64], public: &[bool], profile: BinZkProfile, seed: u8) -> dsig_slab::zk::ZkOpening {
-    let co = CircuitZkCo::new(&s.layout, "prog", &s.table).unwrap();
+fn prove_once(s: &Setup, data: &[u64], public: &[u64], profile: BinZkProfile, seed: u8) -> dsig_slab::zk::ZkOpening {
+    let co = WordAndZkCo::new(&s.layout, "prog", &s.sys).unwrap();
     let w = wiring(s, &co, public);
     let wz = WiringZk(&w);
     let shapes = vec![co.mask_degrees(&s.layout), wz.mask_degrees(&s.layout)];
@@ -83,18 +84,18 @@ fn prove_once(s: &Setup, data: &[u64], public: &[bool], profile: BinZkProfile, s
     p.open(&mut t).unwrap()
 }
 
-fn run(s: &Setup, data: Vec<u64>, public: &[bool], tamper_mu: bool) -> Result<(usize, usize), String> {
+fn run(s: &Setup, data: Vec<u64>, public: &[u64], tamper_mu: bool) -> Result<(usize, usize), String> {
     run_t(s, data, public, BinZkProfile::Everyday80, if tamper_mu { Tamper::MuBlind } else { Tamper::None })
 }
 
 fn run_t(
     s: &Setup,
     data: Vec<u64>,
-    public: &[bool],
+    public: &[u64],
     profile: BinZkProfile,
     tamper: Tamper,
 ) -> Result<(usize, usize), String> {
-    let co = CircuitZkCo::new(&s.layout, "prog", &s.table).unwrap();
+    let co = WordAndZkCo::new(&s.layout, "prog", &s.sys).unwrap();
     let w = wiring(s, &co, public);
     let wz = WiringZk(&w);
     let twice = tamper == Tamper::TwiceOnOneSegment;
@@ -153,10 +154,9 @@ fn run_t(
 }
 
 fn honest(s: &Setup) -> Vec<u64> {
-    let co = CircuitZkCo::new(&s.layout, "prog", &s.table).unwrap();
-    let o = s.table.eval(&s.inputs);
+    let co = WordAndZkCo::new(&s.layout, "prog", &s.sys).unwrap();
     let mut data = vec![0u64; s.layout.words()];
-    co.fill(&s.layout, &o, &mut data, &mut XofRng::from_seed([5; 32]));
+    co.fill(&s.layout, &s.witness, &mut data, &mut XofRng::from_seed([5; 32]));
     data
 }
 
@@ -169,24 +169,22 @@ fn honest_proofs_verify_and_tampering_is_rejected() {
         let start = std::time::Instant::now();
         let (total, opening) = run_t(&s, data.clone(), &s.inputs, profile, Tamper::None).unwrap();
         println!(
-            "zk spine ({profile:?}), 9000 gates: total={total} B (opening={opening} B), prove+verify {:?}",
+            "zk spine ({profile:?}), 23 word rows: total={total} B (opening={opening} B), prove+verify {:?}",
             start.elapsed()
         );
     }
 
-    // A wrong output wire that nothing reads: every copy holds, its gate row does not.
-    let co = CircuitZkCo::new(&s.layout, "prog", &s.table).unwrap();
-    let read: std::collections::HashSet<u32> = s.table.rows().iter().flat_map(|g| [g.opx, g.opy]).collect();
-    let lonely = (64..s.table.rows().len()).rev().find(|&r| !read.contains(&(r as u32))).unwrap();
+    // A wrong output word that nothing reads: every copy holds, its row equation does not.
+    let co = WordAndZkCo::new(&s.layout, "prog", &s.sys).unwrap();
     let mut bad = data.clone();
-    let p = co.position(&s.layout, Wire::O, lonely);
+    let p = co.bit_position(&s.layout, 30, 17);
     bad[p / 64] ^= 1 << (p % 64);
     let err = run(&s, bad, &s.inputs, false).unwrap_err();
-    assert!(err.starts_with("circuit: Coprocessor(Final)"), "{err}");
+    assert!(err.starts_with("circuit: Coprocessor(OuterFinal)"), "{err}");
 
     // The verifier's public inputs differ in one bit.
     let mut public = s.inputs.clone();
-    public[7] = !public[7];
+    public[7] ^= 1;
     let err = run(&s, data.clone(), &public, false).unwrap_err();
     assert!(err.starts_with("wiring:"), "{err}");
 
@@ -239,7 +237,7 @@ fn regression_mask_opening_of_another_proof() {
 fn profile_downgrade_is_rejected_by_verifier() {
     let s = setup();
     let data = honest(&s);
-    let co = CircuitZkCo::new(&s.layout, "prog", &s.table).unwrap();
+    let co = WordAndZkCo::new(&s.layout, "prog", &s.sys).unwrap();
     let w = wiring(&s, &co, &s.inputs);
     let wz = WiringZk(&w);
     let shapes = vec![co.mask_degrees(&s.layout), wz.mask_degrees(&s.layout)];
@@ -268,9 +266,9 @@ fn profile_downgrade_is_rejected_by_verifier() {
     assert_eq!(err_up, Some(ZkSlabError::ProfileMismatch));
 }
 
-/// A second run of the circuit on the same segment evaluates each column's blinding rows at a
-/// second point. The spine accepts it when the two points' `eq` vectors have joint rank 640 on
-/// the column's blinding rows (`check_regions`), and the two runs then verify.
+/// A second run of the coprocessor on the same segment evaluates the blinding half at a second
+/// point. The spine accepts it when the two points' `eq` vectors have joint rank 640 on the
+/// blinding half (`check_regions`), and the two runs then verify.
 #[test]
 fn a_second_run_on_one_segment_verifies_with_joint_rank() {
     let s = setup();
@@ -278,15 +276,16 @@ fn a_second_run_on_one_segment_verifies_with_joint_rank() {
 }
 
 /// End-to-end test of `ZkPcsMode::CosetBaseFold` welded into `ZkSlabProver` / `ZkSlabVerifier`,
-/// composing a multi-lane tiled `WordAndZkCo` + `ChannelZkCo` (unequal-depth ragged ports) +
-/// ZK 1-block TurboSHAKE12 sponge `WordAndZkCo` + `WiringZk`, verifying both `Everyday80` and
-/// `Standard128`, canonical `ZKB1` wire roundtrip, and adversarial tamper rejections.
+/// composing hiding `WordAndCo` + `PointerLinkCo` (via `run_hidden`) + ZK 1-block TurboSHAKE12
+/// sponge `WordAndZkCo` + `WiringZk`, verifying both `Everyday80` and `Standard128`, canonical
+/// `ZKB1` wire roundtrip, and adversarial tamper rejections.
 #[test]
 fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
     use dsig_binfield::zk_basefold::ZkBaseFoldError;
     use dsig_field::keccak::keccak_p;
-    use dsig_slab::channel::{ChannelPort, ChannelZkCo};
-    use dsig_slab::word_ops::{ShiftOp, WordAndZkCo, WordLin, WordSystem};
+    use dsig_slab::hidden::Coprocessor;
+    use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, TargetPart};
+    use dsig_slab::word_ops::{ShiftOp, WordAndCo, WordAndZkCo, WordLin, WordSystem};
     use dsig_slab::zk::{ZkCosetBaseFoldOpening, ZkPcsMode, ZkSlabOpening};
 
     const RC: [u64; 24] = [
@@ -401,14 +400,15 @@ fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
     }
 
     let layout = Layout::new(&[
-        ("simd", simd_sys.segment_vars()),
-        ("sink", sink_sys.segment_vars()),
+        ("simd", WordAndCo::segment_vars(&simd_sys)),
+        ("sink", WordAndCo::segment_vars(&sink_sys)),
+        ("ptr", 2 + 6),
         ("keccak", keccak_sys.segment_vars()),
     ])
     .unwrap();
 
-    let simd_co = WordAndZkCo::new(&layout, "simd", &simd_sys).unwrap();
-    let sink_co = WordAndZkCo::new(&layout, "sink", &sink_sys).unwrap();
+    let simd_co = WordAndCo::new(&layout, "simd", &simd_sys).unwrap();
+    let sink_co = WordAndCo::new(&layout, "sink", &sink_sys).unwrap();
     let keccak_co = WordAndZkCo::new(&layout, "keccak", &keccak_sys).unwrap();
 
     // Populate honest witnesses: 3 enabled SIMD rows + 1 disabled row, permuted into the 8-row sink,
@@ -489,14 +489,29 @@ fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
 
     let mut data = vec![0u64; layout.words()];
     let mut fill_rng = XofRng::from_seed([0x31; 32]);
-    simd_co.fill(&layout, &simd_wit, &mut data, &mut fill_rng);
-    sink_co.fill(&layout, &sink_wit, &mut data, &mut fill_rng);
+    simd_co.fill(&layout, &simd_wit, &mut data);
+    sink_co.fill(&layout, &sink_wit, &mut data);
     keccak_co.fill(&layout, &keccak_wit, &mut data, &mut fill_rng);
 
-    // Unequal-depth `ChannelZkCo`: 4-row emitter (`depth = 2`) -> 8-row receiver (`depth = 3`).
-    let emit_port = ChannelPort::from_word_layout(layout.id("simd").unwrap(), 4, 2, 0, 0, &[1, 2, 3]).unwrap();
-    let recv_port = ChannelPort::from_word_layout(layout.id("sink").unwrap(), 8, 2, 0, 0, &[1, 2, 3]).unwrap();
-    let chan_co = ChannelZkCo::new_oblivious(vec![emit_port], vec![recv_port]).unwrap();
+    // Unequal-depth `PointerLinkCo` (via `run_hidden`): 4-row emitter -> 8-row receiver (`[a, b, out]`).
+    let link_co = PointerLinkCo::new(
+        &layout,
+        LinkTarget::records(vec![TargetPart {
+            seg: layout.id("sink").unwrap(),
+            entry_vars: 3,
+            slot_vars: 8,
+            columns: vec![0, 64, 128, 192],
+        }]),
+        vec![LinkHost {
+            seg: layout.id("simd").unwrap(),
+            lane_vars: 2,
+            stride_vars: 8,
+            ptr_seg: layout.id("ptr").unwrap(),
+            ports: vec![LinkPort { en_word: 0, addr_word: None, val_words: vec![0, 1, 2, 3] }],
+        }],
+    )
+    .unwrap();
+    link_co.fill_pointers(&layout, &mut data);
 
     // Wire SIMD outputs into Keccak input words `0..4` and pin the public 256-bit sponge digest!
     let mut wiring = Wiring::default();
@@ -513,10 +528,10 @@ fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
     let wz = WiringZk(&wiring);
 
     let shapes = vec![
-        simd_co.mask_degrees(&layout),
-        sink_co.mask_degrees(&layout),
+        simd_co.hidden_shape(&layout).mask_shape(),
+        sink_co.hidden_shape(&layout).mask_shape(),
         keccak_co.mask_degrees(&layout),
-        chan_co.mask_degrees(&layout),
+        link_co.hidden_shape(&layout).mask_shape(),
         wz.mask_degrees(&layout),
     ];
 
@@ -534,10 +549,10 @@ fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
         )
         .unwrap();
         assert_eq!(prover.pcs_mode(), ZkPcsMode::CosetBaseFold);
-        let p_simd = prover.run(&simd_co, &mut rng, &mut tp).unwrap();
-        let p_sink = prover.run(&sink_co, &mut rng, &mut tp).unwrap();
+        let p_simd = prover.run_hidden(&simd_co, &mut rng, &mut tp).unwrap();
+        let p_sink = prover.run_hidden(&sink_co, &mut rng, &mut tp).unwrap();
         let p_keccak = prover.run(&keccak_co, &mut rng, &mut tp).unwrap();
-        let p_chan = prover.run(&chan_co, &mut rng, &mut tp).unwrap();
+        let p_link = prover.run_hidden(&link_co, &mut rng, &mut tp).unwrap();
         let p_wire = prover.run(&wz, &mut rng, &mut tp).unwrap();
         let opening = prover.open_coset_basefold(&mut tp).unwrap();
 
@@ -563,10 +578,10 @@ fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
         )
         .unwrap();
         assert_eq!(verifier.pcs_mode(), ZkPcsMode::CosetBaseFold);
-        verifier.run(&simd_co, &p_simd, &mut tv).unwrap();
-        verifier.run(&sink_co, &p_sink, &mut tv).unwrap();
+        verifier.run_hidden(&simd_co, &p_simd, &mut tv).unwrap();
+        verifier.run_hidden(&sink_co, &p_sink, &mut tv).unwrap();
         verifier.run(&keccak_co, &p_keccak, &mut tv).unwrap();
-        verifier.run(&chan_co, &p_chan, &mut tv).unwrap();
+        verifier.run_hidden(&link_co, &p_link, &mut tv).unwrap();
         verifier.run(&wz, &p_wire, &mut tv).unwrap();
         verifier.finish_coset_basefold(&opening, &mut tv).unwrap();
 
@@ -582,10 +597,10 @@ fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
             &mut tv_u,
         )
         .unwrap();
-        vu.run(&simd_co, &p_simd, &mut tv_u).unwrap();
-        vu.run(&sink_co, &p_sink, &mut tv_u).unwrap();
+        vu.run_hidden(&simd_co, &p_simd, &mut tv_u).unwrap();
+        vu.run_hidden(&sink_co, &p_sink, &mut tv_u).unwrap();
         vu.run(&keccak_co, &p_keccak, &mut tv_u).unwrap();
-        vu.run(&chan_co, &p_chan, &mut tv_u).unwrap();
+        vu.run_hidden(&link_co, &p_link, &mut tv_u).unwrap();
         vu.run(&wz, &p_wire, &mut tv_u).unwrap();
         vu.finish_slab(&unified, &mut tv_u).unwrap();
 
@@ -634,10 +649,10 @@ fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
                 &mut tv_b,
             )
             .unwrap();
-            vb.run(&simd_co, &p_simd, &mut tv_b).unwrap();
-            vb.run(&sink_co, &p_sink, &mut tv_b).unwrap();
+            vb.run_hidden(&simd_co, &p_simd, &mut tv_b).unwrap();
+            vb.run_hidden(&sink_co, &p_sink, &mut tv_b).unwrap();
             vb.run(&keccak_co, &p_keccak, &mut tv_b).unwrap();
-            vb.run(&chan_co, &p_chan, &mut tv_b).unwrap();
+            vb.run_hidden(&link_co, &p_link, &mut tv_b).unwrap();
             vb.run(&wz, &p_wire, &mut tv_b).unwrap();
             vb.finish_coset_basefold(&bad, &mut tv_b).unwrap_err()
         };

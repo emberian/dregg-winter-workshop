@@ -862,7 +862,6 @@ mod tests {
             bshout: None,
             ring_frob: Some(rf_spec),
             fft_gkr: None,
-            refill_eval: None,
             transcript: None,
             squeeze: None,
         };

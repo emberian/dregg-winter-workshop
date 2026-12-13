@@ -42,6 +42,7 @@ use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
+use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, verify_quad_rounds};
 use crate::layout::Layout;
 use crate::word_ops::{eq_inner_prefix, eq_prefix_sum};
 use crate::slab::{Claim, CoProver, CoVerifier, Bits};
@@ -1401,6 +1402,12 @@ impl Wiring {
 
     /// Absorb the constraints and draw the challenge weights.
     fn weights(&self, layout: &Layout, t: &mut BinTranscript) -> Result<WiringChallenges, WiringError> {
+        self.weights_in(layout, &mut PublicHeader::new(t))
+    }
+
+    /// Absorb the constraints into `h` and draw the challenge weights (shared by transparent and
+    /// hiding runs).
+    fn weights_in(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<WiringChallenges, WiringError> {
         self.validate_bounds(layout)?;
         if self.is_legacy_flat() {
             let mut bytes = Vec::with_capacity(16 + 16 * self.equal.len() + 9 * self.fixed.len());
@@ -1414,10 +1421,10 @@ impl Wiring {
                 bytes.extend_from_slice(&(p as u64).to_le_bytes());
                 bytes.push(c as u8);
             }
-            t.absorb_header(LABEL, &bytes);
+            h.absorb_header(LABEL, &bytes);
             drop(bytes);
             let mu = self.legacy_count().max(1).next_power_of_two().trailing_zeros() as usize;
-            let r = t.challenge_exts(mu);
+            let r = h.draw_challenges(mu);
             let e = EqWeights::new(&r);
             return Ok(WiringChallenges { r, legacy_e: Some(e), blocks: Vec::new() });
         }
@@ -1489,10 +1496,10 @@ impl Wiring {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
         }
-        t.absorb_header(LABEL_COMPACT, &bytes);
+        h.absorb_header(LABEL_COMPACT, &bytes);
         drop(bytes);
 
-        let r = t.challenge_exts(mu);
+        let r = h.draw_challenges(mu);
         let blocks = placed_raw
             .into_iter()
             .map(|(kind, base, b_vars, _k_vars, vars)| PlacedBlock {
@@ -1681,13 +1688,14 @@ impl Wiring {
         }
     }
 
-    /// One degree-2 sumcheck of `sum_{x < 2^v} w(x) m(x) = claim`, `m` the `2^v` bits of `words`.
-    /// Returns the rounds, the point and `m~(point)`.
-    fn block_sumcheck(
+    /// One degree-2 sumcheck of `sum_{x < 2^v} w(x) m(x) = claim`, `m` the `2^v` bits of `words`,
+    /// sending each round message `[c0, c2]` through `tx`. Returns the sent rounds, the point, and
+    /// the clear `m~(point)`.
+    fn block_sumcheck_in(
         words: &[u64],
         mut w: Vec<BinExt>,
         mut claim: BinExt,
-        t: &mut BinTranscript,
+        tx: &mut Tx<'_>,
     ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
         let n = w.len().trailing_zeros() as usize;
         // Round 0 reads the block as bits.
@@ -1703,15 +1711,15 @@ impl Wiring {
         }
         let mut rounds = Vec::with_capacity(n);
         let mut point = Vec::with_capacity(n);
-        let mut step = |c0: BinExt, c2: BinExt, claim: &mut BinExt, t: &mut BinTranscript| {
-            t.absorb_ext(LABEL_ROUND, &[c0, c2]);
-            let r = t.challenge_ext();
+        let mut step = |c0: BinExt, c2: BinExt, claim: &mut BinExt, tx: &mut Tx<'_>| {
+            let sent = tx.send_pair(LABEL_ROUND, [c0, c2]);
+            let r = tx.draw_challenge();
             *claim = c0 ^ (r * ((*claim ^ c2) ^ (r * c2)));
-            rounds.push([c0, c2]);
+            rounds.push(sent);
             point.push(r);
             r
         };
-        let r = step(c0, c2, &mut claim, t);
+        let r = step(c0, c2, &mut claim, tx);
         // `lo + r (lo + hi)` for the bit pair `lo | hi << 1`.
         let folded = [BinExt::ZERO, BinExt::ONE ^ r, r, BinExt::ONE];
         let mut m: Vec<BinExt> =
@@ -1723,7 +1731,7 @@ impl Wiring {
             } else {
                 pair_products_c02(&w, &m)
             };
-            let r = step(c0, c2, &mut claim, t);
+            let r = step(c0, c2, &mut claim, tx);
             w = fold(&w, r);
             m = fold(&m, r);
         }
@@ -1737,13 +1745,20 @@ fn block_table_point(point: &[BinExt], off: usize, vars: usize, n: usize) -> Vec
     point.iter().copied().chain((0..n - vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1))).collect()
 }
 
-impl CoProver for Wiring {
+impl Coprocessor for Wiring {
     type Proof = WiringProof;
     type Error = WiringError;
 
-    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WiringProof, Vec<Claim>), WiringError> {
+    fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
+        let cover = cover(layout);
+        let touched = self.touched_blocks(&cover);
+        let sends: usize = (0..cover.len()).filter(|&i| touched[i]).map(|i| 1 + 2 * cover[i].1 + 1).sum();
+        HiddenShape { sends, products: 0 }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
         let n = table.layout.bit_vars();
-        let ch = self.weights(table.layout, t)?;
+        let ch = tx.bind_public_header(|h| self.weights_in(table.layout, h))?;
         let cover = cover(table.layout);
         let touched = self.touched_blocks(&cover);
         let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
@@ -1789,28 +1804,29 @@ impl CoProver for Wiring {
                 acc
             })
             .collect();
-        t.absorb_ext(LABEL_PARTS, &sums);
+        let sent_sums = tx.send(LABEL_PARTS, &sums);
 
         let mut parts = Vec::with_capacity(blocks.len());
         let mut claims = Vec::with_capacity(blocks.len());
-        for ((&i, wb), &sum) in blocks.iter().zip(w).zip(&sums) {
+        for (((&i, wb), &sum), sent_sum) in blocks.iter().zip(w).zip(&sums).zip(sent_sums) {
             let (off, vars) = cover[i];
-            let (rounds, point, value) = Self::block_sumcheck(block_words(i), wb, sum, t);
-            t.absorb_ext(LABEL_VALUE, &[value]);
+            let (rounds, point, value) = Self::block_sumcheck_in(block_words(i), wb, sum, tx);
+            let sent_value = tx.send(LABEL_VALUE, &[value])[0];
             claims.push((block_table_point(&point, off, vars, n), value));
-            parts.push(WiringPart { sum, rounds, value });
+            parts.push(WiringPart { sum: sent_sum, rounds, value: sent_value });
         }
         Ok((WiringProof { parts }, claims))
     }
-}
 
-impl CoVerifier for Wiring {
-    type Proof = WiringProof;
-    type Error = WiringError;
-
-    fn verify(&self, layout: &Layout, proof: &WiringProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WiringError> {
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &WiringProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
         let n = layout.bit_vars();
-        let ch = self.weights(layout, t)?;
+        let ch = self.weights_in(layout, &mut PublicHeader::new(t))?;
         let cover = cover(layout);
         let touched = self.touched_blocks(&cover);
         let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
@@ -1819,31 +1835,44 @@ impl CoVerifier for Wiring {
         {
             return Err(WiringError::Shape);
         }
-        let sums: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
-        if sums.iter().fold(BinExt::ZERO, |a, &x| a ^ x) != self.target(&ch) {
+        let raw_sums: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
+        let sums = a.recv(t, LABEL_PARTS, &raw_sums);
+        let total = sums.iter().cloned().fold(A::V::from(self.target(&ch)), |acc, x| acc + x);
+        if !a.zero(total) {
             return Err(WiringError::Final);
         }
-        t.absorb_ext(LABEL_PARTS, &sums);
 
         let mut claims = Vec::with_capacity(blocks.len());
-        for (&i, part) in blocks.iter().zip(&proof.parts) {
+        for ((&i, part), sum) in blocks.iter().zip(&proof.parts).zip(sums) {
             let (off, vars) = cover[i];
-            let mut claim = part.sum;
-            let mut point = Vec::with_capacity(vars);
-            for &[c0, c2] in &part.rounds {
-                t.absorb_ext(LABEL_ROUND, &[c0, c2]);
-                let r = t.challenge_ext();
-                claim = c0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-                point.push(r);
-            }
-            t.absorb_ext(LABEL_VALUE, &[part.value]);
+            let (point, claim) = verify_quad_rounds(a, t, LABEL_ROUND, sum, &part.rounds, vars).ok_or(WiringError::Shape)?;
+            let value = a.recv(t, LABEL_VALUE, &[part.value])[0].clone();
             let full = block_table_point(&point, off, vars, n);
-            if claim != self.eval_weight_at_rho(&ch, &full) * part.value {
+            let w_at = self.eval_weight_at_rho(&ch, &full);
+            if !a.zero(claim + value.clone() * w_at) {
                 return Err(WiringError::Final);
             }
-            claims.push((full, part.value));
+            claims.push((full, value));
         }
         Ok(claims)
+    }
+}
+
+impl CoProver for Wiring {
+    type Proof = WiringProof;
+    type Error = WiringError;
+
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WiringProof, Vec<Claim>), WiringError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for Wiring {
+    type Proof = WiringProof;
+    type Error = WiringError;
+
+    fn verify(&self, layout: &Layout, proof: &WiringProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WiringError> {
+        self.verify_in(layout, proof, &mut Plain, t)
     }
 }
 

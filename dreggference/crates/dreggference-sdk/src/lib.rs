@@ -8,6 +8,7 @@
 //! ([`ed448_slash`]).
 
 pub mod bond_dispute;
+pub mod coreceipt_flash;
 pub mod ed448_slash;
 pub mod pay_channel;
 pub mod pool_tab;

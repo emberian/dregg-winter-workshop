@@ -87,9 +87,9 @@ use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::par;
 use dsig_field::poly::{eq_at_index as eq_index, eq_eval, eq_table, fold};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{pair_products, prove_multivariate_with, transcript_channel, verify_rounds};
+use dsig_field::sumcheck::{pair_products, prove_multivariate_with};
 
-use crate::hidden::{self, Algebra, Plain, Tx, Val};
+use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, Val};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use dsig_binfield::wire::{Reader, Writer};
@@ -343,6 +343,23 @@ fn read_batch(r: &mut Reader<'_>) -> Option<ClaimBatchProof> {
 }
 
 impl PointerLinkProof {
+    /// Bytes of all field elements carried by this proof.
+    pub fn byte_len(&self) -> usize {
+        let batch = |b: &ClaimBatchProof| b.rounds.iter().map(Vec::len).sum::<usize>() + 1;
+        let mut elems = 2 + self.index_rounds.iter().map(Vec::len).sum::<usize>() + self.t_vals.len();
+        elems += self.target_batches.iter().map(batch).sum::<usize>();
+        for h in &self.hosts {
+            elems += 3
+                + h.row_rounds.iter().map(Vec::len).sum::<usize>()
+                + h.coords.len()
+                + h.chunk.len()
+                + h.mirror.len()
+                + batch(&h.host_batch)
+                + batch(&h.ptr_batch);
+        }
+        dsig_binfield::BIN_EXT_BYTES * elems
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.ext(self.rv);
@@ -629,8 +646,8 @@ pub(crate) fn touched_pairs(mut touched: Vec<usize>) -> Vec<usize> {
 }
 
 /// Write every pointer word of `hosts` from the host and target words already in `words` (see
-/// [`PointerLinkCo::fill_pointers`]); the hiding [`crate::pointer_link_zk::PointerLinkZkCo`] shares it.
-pub(crate) fn fill_link_pointers(t: &LinkTarget, hosts: &[LinkHost], widths: &[usize], layout: &Layout, words: &mut [u64]) {
+/// [`PointerLinkCo::fill_pointers`]).
+fn fill_link_pointers(t: &LinkTarget, hosts: &[LinkHost], widths: &[usize], layout: &Layout, words: &mut [u64]) {
     let (w, first) = t.placement();
     let mut by_record: HashMap<Vec<u64>, usize> = HashMap::new();
     if !t.indexed {
@@ -767,22 +784,9 @@ pub(crate) fn part_lanes(layout: &Layout, words: &[u64], p: &TargetPart, r: &[Bi
     fold_shared(&words[layout.word_range(p.seg)], layout.segment(p.seg).vars, p.slot_vars, &r[..p.entry_vars])
 }
 
-/// `T_pc,tau~(r_<w_p)` per column of part `p`, reading only the columns' words: one lane pass
-/// per column ([`lane_evals_strided`] over the column's words). For the hiding link, which has
-/// no claim batch on the part; the transparent link takes them from its [`part_lanes`] instead.
-pub(crate) fn column_values(layout: &Layout, words: &[u64], p: &TargetPart, r: &[BinExt], eq_b: &[BinExt]) -> Vec<BinExt> {
-    let seg = &words[layout.word_range(p.seg)];
-    (0..p.columns.len())
-        .map(|c| {
-            let lanes = lane_evals_strided(1 << p.entry_vars, 1, |j| seg[p.word_of(c, j)], &r[..p.entry_vars]);
-            lanes[0].iter().zip(eq_b).fold(BinExt::ZERO, |acc, (&l, &e)| acc ^ (l * e))
-        })
-        .collect()
-}
-
 /// `T_pc,tau~(r_<w_p)` per column of part `p` from its [`part_lanes`]: column `c`'s 64 lane
 /// values weighted by `eq(tau_b, .)`.
-pub(crate) fn part_values(p: &TargetPart, lanes: &[BinExt], eq_b: &[BinExt]) -> Vec<BinExt> {
+fn part_values(p: &TargetPart, lanes: &[BinExt], eq_b: &[BinExt]) -> Vec<BinExt> {
     let (s, w) = (p.slot_vars, p.entry_vars);
     p.columns
         .iter()
@@ -878,7 +882,7 @@ impl PointerLinkCo {
         self
     }
 
-    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Coins, PointerLinkError> {
+    fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<Coins, PointerLinkError> {
         self.check(layout)?;
         let tg = &self.target;
         let mut desc = Vec::new();
@@ -894,14 +898,14 @@ impl PointerLinkCo {
             }
         }
         t.absorb_words(LABEL, &desc);
-        let tau_b = t.challenge_exts(BIT_VARS);
-        let gamma = t.challenge_exts(tg.coords());
+        let tau_b = t.draw_challenges(BIT_VARS);
+        let gamma = t.draw_challenges(tg.coords());
         let d = self.widths.len();
         let mut coins = Coins { tau_b, gamma, tau: vec![], mu: vec![], alpha: vec![], lambda: BinExt::ZERO, lambda2: BinExt::ZERO };
         for h in &self.hosts {
-            coins.tau.push(t.challenge_exts(h.row_vars()));
-            coins.mu.push(t.challenge_ext());
-            coins.alpha.push(t.challenge_exts(d));
+            coins.tau.push(t.draw_challenges(h.row_vars()));
+            coins.mu.push(t.draw_challenge());
+            coins.alpha.push(t.draw_challenges(d));
         }
         Ok(coins)
     }
@@ -919,17 +923,20 @@ impl PointerLinkCo {
 
     /// `M~(r)` from the sent part column values (`T_c~(r)` is their selector-weighted sum) and,
     /// for an indexed target, `idx_tau~(r) = sum_{b < w} eq(tau_b, b) r_b`.
-    fn entry_eval(&self, coins: &Coins, eq_b: &[BinExt], t_vals: &[BinExt], r: &[BinExt]) -> BinExt {
+    fn entry_eval<V: Val>(&self, coins: &Coins, eq_b: &[BinExt], t_vals: &[V], r: &[BinExt]) -> V {
         let nc = self.target.columns();
         let sel = self.target.part_selectors(r);
-        let mut m = BinExt::ZERO;
+        let mut m = V::from(BinExt::ZERO);
         for (k, &sk) in sel.iter().enumerate() {
-            let part = t_vals[k * nc..(k + 1) * nc].iter().zip(&coins.gamma).fold(BinExt::ZERO, |acc, (&t, &g)| acc ^ (g * t));
-            m ^= sk * part;
+            let part = t_vals[k * nc..(k + 1) * nc]
+                .iter()
+                .zip(&coins.gamma)
+                .fold(V::from(BinExt::ZERO), |acc, (t, &g)| acc + t.clone() * g);
+            m = m + part * sk;
         }
         if self.target.indexed {
             let idx = r.iter().enumerate().fold(BinExt::ZERO, |acc, (b, &x)| acc ^ (eq_b[b] * x));
-            m ^= coins.gamma[nc] * idx;
+            m = m + V::from(coins.gamma[nc] * idx);
         }
         m
     }
@@ -940,29 +947,34 @@ impl PointerLinkCo {
 
     /// The row summand without `eq(tau_k, x)`, from the values of one row in the order of the row
     /// tables: `en`, the coordinates, the chunk forms, the mirror forms (Lean `rowSummandRs`).
-    fn row_summand(&self, coins: &Coins, k: usize, v: &[BinExt]) -> BinExt {
+    fn row_summand<A: Algebra>(&self, a: &mut A, coins: &Coins, k: usize, v: &[A::V]) -> A::V {
         let (d, nc) = (self.widths.len(), self.target.coords());
         let (coords, chunk, mirror) = (&v[1..1 + nc], &v[1 + nc..1 + nc + d], &v[1 + nc + d..]);
-        let prod = chunk.iter().copied().fold(BinExt::ONE, |acc, x| acc * x);
-        let val = coords.iter().zip(&coins.gamma).fold(BinExt::ZERO, |acc, (&x, &g)| acc ^ (g * x));
-        let oh = (0..d).fold(BinExt::ZERO, |acc, i| acc ^ (coins.alpha[k][i] * chunk[i] * mirror[i]));
-        (coins.mu[k] * v[0] * (prod ^ (coins.lambda2 * val))) ^ (coins.lambda * oh)
+        let mut prod = chunk[0].clone();
+        for c in &chunk[1..] {
+            prod = a.mul(prod, c.clone());
+        }
+        let val = coords.iter().zip(&coins.gamma).fold(A::V::from(BinExt::ZERO), |acc, (x, &g)| acc + x.clone() * g);
+        let oh = (0..d).fold(A::V::from(BinExt::ZERO), |acc, i| {
+            acc + a.mul(chunk[i].clone(), mirror[i].clone()) * coins.alpha[k][i]
+        });
+        a.mul(v[0].clone(), prod + val * coins.lambda2) * coins.mu[k] + oh * coins.lambda
     }
 
     /// `access ^ lambda2 rv ^ lambda live sum_i alpha_i pi(r_i)`, `live` the weight of the rows
     /// that are ports: the sum of the first `P` entries of the `eq` table of the row point's port
     /// variables (Lean `rowTargetRs`, `Dsig.Piop.PointerLinkRows.live_weight`).
-    fn row_target(&self, coins: &Coins, k: usize, access: BinExt, rv: BinExt, r: &[BinExt]) -> BinExt {
+    fn row_target<V: Val>(&self, coins: &Coins, k: usize, access: V, rv: V, r: &[BinExt]) -> V {
         let h = &self.hosts[k];
         let live = eq_table(&coins.tau[k][..h.port_vars()])[..h.ports.len()].iter().fold(BinExt::ZERO, |acc, &e| acc ^ e);
         let oh = (0..self.widths.len()).fold(BinExt::ZERO, |acc, i| {
             acc ^ (coins.alpha[k][i] * mirror_pi(&r[self.chunk_shift(i)..self.chunk_shift(i) + self.widths[i]]))
         });
-        access ^ (coins.lambda2 * rv) ^ (coins.lambda * live * oh)
+        access + rv * coins.lambda2 + V::from(coins.lambda * live * oh)
     }
 
     /// The claims on each part at its entry point `r_<w_k`: one per column.
-    fn target_claims(&self, layout: &Layout, coins: &Coins, r: &[BinExt], t_vals: &[BinExt]) -> Vec<SegClaims> {
+    fn target_claims<V: Val>(&self, layout: &Layout, coins: &Coins, r: &[BinExt], t_vals: &[V]) -> Vec<SegClaims<V>> {
         let nc = self.target.columns();
         self.target
             .parts
@@ -971,21 +983,23 @@ impl PointerLinkCo {
             .map(|(k, part)| {
                 let vars = layout.segment(part.seg).vars;
                 let claims = (0..nc)
-                    .map(|c| (part.column_point(vars, c, &coins.tau_b, &[]), t_vals[k * nc + c]))
+                    .map(|c| (part.column_point(vars, c, &coins.tau_b, &[]), t_vals[k * nc + c].clone()))
                     .collect();
                 SegClaims { seg: part.seg, vars, lo: part.slot_vars, shared: r[..part.entry_vars].to_vec(), claims }
             })
             .collect()
     }
 
-    /// The claims the row side of host `k` leaves at its row point `(pi, rho)`. On the host, at
-    /// `rho`: the gather of each row column (`en`, the coordinates) over the ports, with the
-    /// weights `eq(pi, port)`. On the pointer segment, at `(pi, rho)`: each chunk's two forms.
-    fn row_claims(&self, coins: &Coins, k: usize, r: &[BinExt], point: &[BinExt], hp: &HostLinkProof) -> (SegClaims<BinExt, Gather>, SegClaims) {
+    /// The claims the row side of host `k` leaves at its row point `(pi, rho)`, from the row
+    /// values in the order `[en, coords..., chunk..., mirror...]`. On the host, at `rho`: the
+    /// gather of each row column (`en`, the coordinates) over the ports, with the weights
+    /// `eq(pi, port)`. On the pointer segment, at `(pi, rho)`: each chunk's two forms.
+    fn row_claims<V: Val>(&self, coins: &Coins, k: usize, r: &[BinExt], point: &[BinExt], vals: &[V]) -> (SegClaims<V, Gather>, SegClaims<V>) {
         let h = &self.hosts[k];
         let (pi, rho) = point.split_at(h.port_vars());
         let eq_pi = eq_table(pi);
         let nc = self.target.coords();
+        let d = self.widths.len();
         // Per port: its `en` word, then its coordinate words.
         let words: Vec<usize> = h.ports.iter().flat_map(|port| core::iter::once(port.en_word).chain(port.coord_words())).collect();
         let gather = |low: &[BinExt], col: usize| Gather {
@@ -993,19 +1007,19 @@ impl PointerLinkCo {
             terms: eq_pi.iter().zip(words.chunks(1 + nc)).map(|(&e, w)| (e, w[col])).collect(),
         };
         let mut host = Vec::with_capacity(1 + nc);
-        host.push((gather(&[BinExt::ZERO; BIT_VARS], 0), hp.en));
-        for (c, &v) in hp.coords.iter().enumerate() {
-            host.push((gather(&coins.tau_b, 1 + c), v));
+        host.push((gather(&[BinExt::ZERO; BIT_VARS], 0), vals[0].clone()));
+        for (c, v) in vals[1..1 + nc].iter().enumerate() {
+            host.push((gather(&coins.tau_b, 1 + c), v.clone()));
         }
-        let d = self.widths.len();
+        let (chunk, mirror) = (&vals[1 + nc..1 + nc + d], &vals[1 + nc + d..]);
         let mut ptr = Vec::with_capacity(2 * d);
         for i in 0..d {
             let (wi, off) = (self.widths[i], self.chunk_offset(i));
             let ri = &r[self.chunk_shift(i)..self.chunk_shift(i) + wi];
             let tail = bits_point(off >> wi, BIT_VARS - wi);
             let pt = |x: Vec<BinExt>| -> Vec<BinExt> { x.into_iter().chain(tail.iter().copied()).collect() };
-            ptr.push((pt(ri.to_vec()), hp.chunk[i]));
-            ptr.push((pt(ri.iter().map(|&x| BinExt::ONE ^ x).collect()), hp.mirror[i]));
+            ptr.push((pt(ri.to_vec()), chunk[i].clone()));
+            ptr.push((pt(ri.iter().map(|&x| BinExt::ONE ^ x).collect()), mirror[i].clone()));
         }
         (
             SegClaims { seg: h.seg, vars: h.lane_vars + h.stride_vars, lo: h.stride_vars, shared: rho.to_vec(), claims: host },
@@ -1031,7 +1045,7 @@ impl PointerLinkCo {
         m: Option<Vec<BinExt>>,
         tx: &mut Tx<'_>,
     ) -> (ClaimBatchProof, Claim) {
-        let beta = tx.t().challenge_ext();
+        let beta = tx.draw_challenge();
         let m = m.unwrap_or_else(|| fold_shared(table.segment(g.seg), g.vars, g.lo, &g.shared));
         let mut rounds = Vec::with_capacity(g.free_vars());
         let (x, fin) =
@@ -1073,9 +1087,52 @@ impl CoProver for PointerLinkCo {
     type Proof = PointerLinkProof;
     type Error = PointerLinkError;
 
-    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(PointerLinkProof, Vec<Claim>), PointerLinkError> {
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(PointerLinkProof, Vec<Claim>), PointerLinkError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for PointerLinkCo {
+    type Proof = PointerLinkProof;
+    type Error = PointerLinkError;
+
+    fn verify(&self, layout: &Layout, proof: &PointerLinkProof, t: &mut BinTranscript) -> Result<Vec<Claim>, PointerLinkError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// One implementation for the transparent and the hiding mode ([`crate::hidden`]): the prover
+/// sends every round message, share, final and claim-batch value through `Tx`, and the verifier's
+/// checks are stated on `A::V`. Because ports are rows (`notes/pointer-link.md`), neither the
+/// padded values nor the products (`1` for the index final plus `2 d` per host) grow with the
+/// number of ports.
+impl Coprocessor for PointerLinkCo {
+    type Proof = PointerLinkProof;
+    type Error = PointerLinkError;
+
+    fn hidden_shape(&self, layout: &Layout) -> HiddenShape {
+        let tg = &self.target;
+        let (w, d, nc) = (tg.entry_vars(), self.widths.len(), tg.coords());
+        let batch = |free_vars: usize| 2 * free_vars + 1;
+        // `rv`, `index_rounds`, `t_vals`, `access`, and one claim batch per target part.
+        let mut sends = 1 + 2 * w + tg.parts.len() * tg.columns() + 1;
+        for part in &tg.parts {
+            let free = layout.segments().get(part.seg.0).map_or(0, |s| s.vars.saturating_sub(part.entry_vars));
+            sends += batch(free);
+        }
+        let row_deg = self.row_degree();
+        for h in &self.hosts {
+            // `[share_access, share_rv]`, `row_rounds`, `[en, coords, chunk, mirror]`, host batch, ptr batch.
+            sends += 2 + h.row_vars() * row_deg + (1 + nc + 2 * d) + batch(h.stride_vars) + batch(BIT_VARS);
+        }
+        // 1 index final (`access * M~(r)`) + per host: `(d - 1)` chunk product chain + `1` (`en * ...`) + `d` mirrors.
+        let products = 1 + 2 * d * self.hosts.len();
+        HiddenShape { sends, products }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(PointerLinkProof, Vec<Claim>), PointerLinkError> {
         let layout = table.layout;
-        let mut coins = self.bind(layout, t)?;
+        let mut coins = tx.bind_public_header(|h| self.bind(layout, h))?;
         let tg = &self.target;
         let (w, d, nc) = (tg.entry_vars(), self.widths.len(), tg.coords());
         let eq_b = eq_table(&coins.tau_b);
@@ -1139,7 +1196,7 @@ impl CoProver for PointerLinkCo {
                 touched.push(s);
             }
         }
-        t.absorb_ext(LABEL_RV, &[rv]);
+        let sent_rv = tx.send(LABEL_RV, &[rv])[0];
         lap("link/access");
 
         // Index side: `access` and `M` (read from the words); each part's lane values at `r`.
@@ -1147,20 +1204,20 @@ impl CoProver for PointerLinkCo {
         let pairs = touched_pairs(touched);
         lap("link/entry-table");
         let mut index_rounds = Vec::with_capacity(w);
-        let (r, fin) = prove_index(access, &pairs, &entries, transcript_channel(t, LABEL_INDEX, &mut index_rounds));
+        let (r, fin) = prove_index(access, &pairs, &entries, tx.rounds(LABEL_INDEX, &mut index_rounds));
         let access_r = fin[0];
         lap("link/index-sumcheck");
         // Each part's lane values at `r`: its columns' values, and the `m` of its claim batch.
         let lanes: Vec<Vec<BinExt>> = tg.parts.iter().map(|p| part_lanes(layout, table.words, p, &r)).collect();
         let t_vals: Vec<BinExt> = tg.parts.iter().zip(&lanes).flat_map(|(p, l)| part_values(p, l, &eq_b)).collect();
         debug_assert_eq!(fin[1], self.entry_eval(&coins, &eq_b, &t_vals, &r));
-        t.absorb_ext(LABEL_INDEX_FINALS, &t_vals);
-        t.absorb_ext(LABEL_INDEX_FINALS, &[access_r]);
+        let sent_t_vals = tx.send(LABEL_INDEX_FINALS, &t_vals);
+        let sent_access = tx.send(LABEL_INDEX_FINALS, &[access_r])[0];
         lap("link/part-evals");
         let mut claims = Vec::new();
         let mut target_batches = Vec::with_capacity(tg.parts.len());
         for (g, m) in self.target_claims(layout, &coins, &r, &t_vals).iter().zip(lanes) {
-            let (b, c) = Self::prove_batch(table, g, Some(m), t);
+            let (b, c) = Self::prove_batch_in(table, g, Some(m), tx);
             target_batches.push(b);
             claims.push(c);
         }
@@ -1233,10 +1290,11 @@ impl CoProver for PointerLinkCo {
                 },
                 |(a, b), (c, e)| (a ^ c, b ^ e),
             );
-            t.absorb_ext(LABEL_SHARES, &[share_access, share_rv]);
-            row_tables.push((tabs, share_access, share_rv));
+            let sent_shares = tx.send(LABEL_SHARES, &[share_access, share_rv]);
+            row_tables.push((tabs, sent_shares[0], sent_shares[1]));
         }
-        Self::draw_row_coins(&mut coins, t);
+        coins.lambda = tx.draw_challenge();
+        coins.lambda2 = tx.draw_challenge();
         lap("link/row-tables");
         let mut hosts = Vec::with_capacity(self.hosts.len());
         for (k, (h, (tabs, share_access, share_rv))) in self.hosts.iter().zip(row_tables).enumerate() {
@@ -1244,87 +1302,92 @@ impl CoProver for PointerLinkCo {
             let (point, fin) = prove_multivariate_with(
                 tabs,
                 self.row_degree(),
-                |v: &[BinExt]| v[0] * self.row_summand(&coins, k, &v[1..]),
-                transcript_channel(t, LABEL_ROW, &mut row_rounds),
+                |v: &[BinExt]| v[0] * self.row_summand(&mut Plain, &coins, k, &v[1..]),
+                tx.rounds(LABEL_ROW, &mut row_rounds),
             );
             let vals = &fin[1..];
-            t.absorb_ext(LABEL_ROW_FINALS, vals);
+            let sent_vals = tx.send(LABEL_ROW_FINALS, vals);
             lap("link/row-sumcheck");
-            let mut hp = HostLinkProof {
+            let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, vals);
+            let (host_batch, hc) = Self::prove_batch_in(table, &host_g, None, tx);
+            let (ptr_batch, pc) = Self::prove_batch_in(table, &ptr_g, None, tx);
+            claims.extend([hc, pc]);
+            hosts.push(HostLinkProof {
                 access: share_access,
                 rv: share_rv,
                 row_rounds,
-                en: vals[0],
-                coords: vals[1..1 + nc].to_vec(),
-                chunk: vals[1 + nc..1 + nc + d].to_vec(),
-                mirror: vals[1 + nc + d..].to_vec(),
-                host_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
-                ptr_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
-            };
-            let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, &hp);
-            let (hb, hc) = Self::prove_batch(table, &host_g, None, t);
-            let (pb, pc) = Self::prove_batch(table, &ptr_g, None, t);
-            claims.extend([hc, pc]);
-            (hp.host_batch, hp.ptr_batch) = (hb, pb);
-            hosts.push(hp);
+                en: sent_vals[0],
+                coords: sent_vals[1..1 + nc].to_vec(),
+                chunk: sent_vals[1 + nc..1 + nc + d].to_vec(),
+                mirror: sent_vals[1 + nc + d..].to_vec(),
+                host_batch,
+                ptr_batch,
+            });
             lap("link/row-batches");
         }
-        Ok((PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batches, hosts }, claims))
+        Ok((PointerLinkProof { rv: sent_rv, index_rounds, t_vals: sent_t_vals, access: sent_access, target_batches, hosts }, claims))
     }
-}
 
-impl CoVerifier for PointerLinkCo {
-    type Proof = PointerLinkProof;
-    type Error = PointerLinkError;
-
-    fn verify(&self, layout: &Layout, proof: &PointerLinkProof, t: &mut BinTranscript) -> Result<Vec<Claim>, PointerLinkError> {
-        let mut coins = self.bind(layout, t)?;
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &PointerLinkProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, PointerLinkError> {
+        let mut coins = self.bind(layout, &mut PublicHeader::new(t))?;
         let (w, d, nc) = (self.target.entry_vars(), self.widths.len(), self.target.coords());
         let n_parts = self.target.parts.len();
         if proof.hosts.len() != self.hosts.len()
             || proof.t_vals.len() != n_parts * self.target.columns()
             || proof.target_batches.len() != n_parts
+            || proof.hosts.iter().any(|hp| hp.coords.len() != nc || hp.chunk.len() != d || hp.mirror.len() != d)
         {
             return Err(PointerLinkError::ProofShape);
         }
         let eq_b = eq_table(&coins.tau_b);
-        t.absorb_ext(LABEL_RV, &[proof.rv]);
-        let (r, reduced) =
-            verify_rounds(t, LABEL_INDEX, proof.rv, &proof.index_rounds, w, 2).ok_or(PointerLinkError::ProofShape)?;
-        if reduced != proof.access * self.entry_eval(&coins, &eq_b, &proof.t_vals, &r) {
+        let rv = a.recv(t, LABEL_RV, &[proof.rv]).remove(0);
+        let (r, reduced) = hidden::verify_rounds(a, t, LABEL_INDEX, rv.clone(), &proof.index_rounds, w, 2)
+            .ok_or(PointerLinkError::ProofShape)?;
+        let t_vals = a.recv(t, LABEL_INDEX_FINALS, &proof.t_vals);
+        let access = a.recv(t, LABEL_INDEX_FINALS, &[proof.access]).remove(0);
+        let m_r = self.entry_eval(&coins, &eq_b, &t_vals, &r);
+        let prod = a.mul(access.clone(), m_r);
+        if !a.zero(reduced + prod) {
             return Err(PointerLinkError::IndexFinal);
         }
-        t.absorb_ext(LABEL_INDEX_FINALS, &proof.t_vals);
-        t.absorb_ext(LABEL_INDEX_FINALS, &[proof.access]);
-        if proof.hosts.iter().fold(BinExt::ZERO, |acc, h| acc ^ h.access) != proof.access
-            || proof.hosts.iter().fold(BinExt::ZERO, |acc, h| acc ^ h.rv) != proof.rv
-        {
-            return Err(PointerLinkError::Shares);
-        }
         let mut claims = Vec::with_capacity(n_parts + 2 * self.hosts.len());
-        for (g, b) in self.target_claims(layout, &coins, &r, &proof.t_vals).iter().zip(&proof.target_batches) {
-            claims.push(Self::verify_batch(layout, g, b, t)?);
+        for (g, b) in self.target_claims(layout, &coins, &r, &t_vals).iter().zip(&proof.target_batches) {
+            claims.push(Self::verify_batch_in(a, layout, g, b, t)?);
         }
 
+        let mut shares = Vec::with_capacity(self.hosts.len());
+        let (mut sum_access, mut sum_rv) = (A::V::from(BinExt::ZERO), A::V::from(BinExt::ZERO));
         for hp in &proof.hosts {
-            if hp.coords.len() != nc || hp.chunk.len() != d || hp.mirror.len() != d {
-                return Err(PointerLinkError::ProofShape);
-            }
-            t.absorb_ext(LABEL_SHARES, &[hp.access, hp.rv]);
+            let sh = a.recv(t, LABEL_SHARES, &[hp.access, hp.rv]);
+            sum_access = sum_access + sh[0].clone();
+            sum_rv = sum_rv + sh[1].clone();
+            shares.push((sh[0].clone(), sh[1].clone()));
+        }
+        let ok_a = a.zero(sum_access + access);
+        let ok_rv = a.zero(sum_rv + rv);
+        if !(ok_a & ok_rv) {
+            return Err(PointerLinkError::Shares);
         }
         Self::draw_row_coins(&mut coins, t);
-        for (k, (h, hp)) in self.hosts.iter().zip(&proof.hosts).enumerate() {
-            let target = self.row_target(&coins, k, hp.access, hp.rv, &r);
-            let (point, reduced) = verify_rounds(t, LABEL_ROW, target, &hp.row_rounds, h.row_vars(), self.row_degree())
+        for (k, ((h, hp), (sh_access, sh_rv))) in self.hosts.iter().zip(&proof.hosts).zip(shares).enumerate() {
+            let target = self.row_target(&coins, k, sh_access, sh_rv, &r);
+            let (point, reduced) = hidden::verify_rounds(a, t, LABEL_ROW, target, &hp.row_rounds, h.row_vars(), self.row_degree())
                 .ok_or(PointerLinkError::ProofShape)?;
-            let vals: Vec<BinExt> = core::iter::once(&hp.en).chain(&hp.coords).chain(&hp.chunk).chain(&hp.mirror).copied().collect();
-            if reduced != eq_eval(&coins.tau[k], &point) * self.row_summand(&coins, k, &vals) {
+            let raw_vals: Vec<BinExt> = core::iter::once(&hp.en).chain(&hp.coords).chain(&hp.chunk).chain(&hp.mirror).copied().collect();
+            let vals = a.recv(t, LABEL_ROW_FINALS, &raw_vals);
+            let summand = self.row_summand(a, &coins, k, &vals);
+            if !a.zero(reduced + summand * eq_eval(&coins.tau[k], &point)) {
                 return Err(PointerLinkError::RowFinal);
             }
-            t.absorb_ext(LABEL_ROW_FINALS, &vals);
-            let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, hp);
-            claims.push(Self::verify_batch(layout, &host_g, &hp.host_batch, t)?);
-            claims.push(Self::verify_batch(layout, &ptr_g, &hp.ptr_batch, t)?);
+            let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, &vals);
+            claims.push(Self::verify_batch_in(a, layout, &host_g, &hp.host_batch, t)?);
+            claims.push(Self::verify_batch_in(a, layout, &ptr_g, &hp.ptr_batch, t)?);
         }
         Ok(claims)
     }

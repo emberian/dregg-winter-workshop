@@ -17,10 +17,10 @@
 //! (one Merkle node: two 32-byte children), transparent. Each rep commits the table, runs the
 //! sponge and opens; the first rep verifies.
 //!
-//! `digests`: Keccak-256 digests of `PointerLinkCo` and `PointerLinkZkCo` proofs (with their slab
-//! openings) on fixed fixtures (an indexed one-word target with a zero-lane host, 12-column
-//! records, multi-part indexed and multi-part record targets) at fixed seeds. A prover-only change
-//! must leave every line identical.
+//! `digests`: Keccak-256 digests of `PointerLinkCo` transparent and hiding (`run_hidden`) proofs
+//! (with their slab openings) on fixed fixtures (an indexed one-word target with a zero-lane host,
+//! 12-column records, multi-part indexed and multi-part record targets) at fixed seeds. A
+//! prover-only change must leave every line identical.
 //!
 //! Every rep prints one `REP` line on stdout after its phase lines on stderr; run with `2>&1` and
 //! parse. `DSIG_THREADS` sets the worker count. The build profile is printed (`test` has debug
@@ -34,10 +34,11 @@ use dsig_binfield::pcs::lane_evals;
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
+use dsig_slab::hidden::Coprocessor;
 use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, Variant};
-use dsig_slab::zk::{ZkCoProver, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::zk::{ZkSlabProver, ZkSlabVerifier};
 use dsig_slab::{
-    Bits, Claim, CoProver, CoVerifier, Layout, LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkZkCo, SegId, SlabProver,
+    Bits, Claim, CoProver, CoVerifier, Layout, LinkHost, LinkPort, LinkTarget, PointerLinkCo, SegId, SlabProver,
     SlabVerifier, TargetPart,
 };
 
@@ -204,9 +205,8 @@ const DIGEST_CASES: &[DigestCase] = &[
     DigestCase { name: "multipart-records", parts: &[(5, 6), (3, 6), (5, 6)], cols: 1, indexed: false, hosts: &[(4, 3)] },
 ];
 
-/// Layout, target, hosts and a filled table (without pointers or blinding) for `case`; `zk` gives
-/// every host one more variable (a hiding host's blinding half) and adds the blinding segment.
-fn digest_fixture(case: &DigestCase, zk: bool, seed: u8) -> (Layout, LinkTarget, Vec<LinkHost>, Vec<u64>) {
+/// Layout, target, hosts and a filled table (without pointers) for `case`.
+fn digest_fixture(case: &DigestCase, seed: u8) -> (Layout, LinkTarget, Vec<LinkHost>, Vec<u64>) {
     let max_ports = case.hosts.iter().map(|&(_, np)| np).max().unwrap();
     let stride = 6 + (max_ports * (case.cols + 2)).max(4).next_power_of_two().trailing_zeros() as usize;
     let word_of = |p: &TargetPart, c: usize, j: usize| (p.columns[c] >> 6) + (j << (p.slot_vars - 6));
@@ -215,7 +215,7 @@ fn digest_fixture(case: &DigestCase, zk: bool, seed: u8) -> (Layout, LinkTarget,
         names.push((format!("t{i}"), w + s));
     }
     for (i, &(lv, np)) in case.hosts.iter().enumerate() {
-        names.push((format!("h{i}"), lv + stride + usize::from(zk)));
+        names.push((format!("h{i}"), lv + stride));
         let pv = np.max(1).next_power_of_two().trailing_zeros() as usize;
         names.push((format!("p{i}"), lv + 6 + pv));
     }
@@ -250,11 +250,6 @@ fn digest_fixture(case: &DigestCase, zk: bool, seed: u8) -> (Layout, LinkTarget,
             })
             .collect()
     };
-    if zk {
-        let probe = mk_target(&|_| SegId(0));
-        let bv = PointerLinkZkCo::blind_seg_vars(&probe, &mk_hosts(&|_| SegId(0))).unwrap();
-        names.push(("blind".into(), bv));
-    }
     let specs: Vec<(&str, usize)> = names.iter().map(|(n, v)| (n.as_str(), *v)).collect();
     let layout = Layout::new(&specs).unwrap();
     let id = |n: &str| layout.id(n).unwrap();
@@ -290,14 +285,6 @@ fn digest_fixture(case: &DigestCase, zk: bool, seed: u8) -> (Layout, LinkTarget,
                 }
             }
         }
-        if zk {
-            // The host's own blinding half: random words the link never reads.
-            let r = layout.word_range(h.seg);
-            let half = r.len() / 2;
-            for w in &mut words[r.start + half..r.end] {
-                *w = rng.next_u64();
-            }
-        }
     }
     (layout, target, hosts, words)
 }
@@ -308,7 +295,7 @@ fn hex(d: &[u8]) -> String {
 
 fn run_digests() {
     for case in DIGEST_CASES {
-        let (layout, target, hosts, mut words) = digest_fixture(case, false, 11);
+        let (layout, target, hosts, mut words) = digest_fixture(case, 11);
         let co = PointerLinkCo::new(&layout, target, hosts).expect("transparent fixture");
         co.fill_pointers(&layout, &mut words);
         let mut t = BinTranscript::new(b"link-digest");
@@ -322,23 +309,26 @@ fn run_digests() {
         let bytes = [proof.to_bytes(), opening.to_bytes()].concat();
         println!("DIGEST transparent {:<18} {} ({} B)", case.name, hex(&dsig_field::keccak::keccak256(&bytes)), bytes.len());
 
-        let (layout, target, hosts, mut words) = digest_fixture(case, true, 12);
-        let blind = layout.id("blind").unwrap();
-        let co = PointerLinkZkCo::new(&layout, target, hosts, blind).expect("hiding fixture");
+        let (layout, target, hosts, mut words) = digest_fixture(case, 12);
+        let co = PointerLinkCo::new(&layout, target, hosts).expect("hiding fixture");
         co.fill_pointers(&layout, &mut words);
-        co.fill_blind(&layout, &mut words, &mut XofRng::from_seed([13; 32]));
-        let shapes = vec![ZkCoProver::mask_degrees(&co, &layout)];
+        let shapes = vec![co.hidden_shape(&layout).mask_shape()];
         let mut rng = XofRng::from_seed([14; 32]);
         let mut t = BinTranscript::new(b"link-digest-zk");
         let mut zp = ZkSlabProver::commit(layout.clone(), &words, &shapes, b"d", &mut rng, &mut t).unwrap();
-        let proof = zp.run(&co, &mut rng, &mut t).expect("prove zk");
+        let proof = zp.run_hidden(&co, &mut rng, &mut t).expect("prove zk");
         let opening = zp.open(&mut t).unwrap();
         let mut tv = BinTranscript::new(b"link-digest-zk");
         let mut zv = ZkSlabVerifier::new(layout.clone(), &shapes, &opening, b"d", &mut tv).unwrap();
-        zv.run(&co, &proof, &mut tv).expect("verify zk");
+        zv.run_hidden(&co, &proof, &mut tv).expect("verify zk");
         zv.finish(&opening, &mut tv).expect("opening zk");
         let text = format!("{proof:?}{opening:?}");
-        println!("DIGEST hiding      {:<18} {} ({} B)", case.name, hex(&dsig_field::keccak::keccak256(text.as_bytes())), proof.byte_len());
+        println!(
+            "DIGEST hiding      {:<18} {} ({} B)",
+            case.name,
+            hex(&dsig_field::keccak::keccak256(text.as_bytes())),
+            proof.inner().byte_len() + proof.added_bytes()
+        );
     }
 }
 

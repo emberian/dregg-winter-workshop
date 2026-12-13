@@ -2353,6 +2353,110 @@ fn tombstone_verdict(st: &[u8]) -> Option<Verdict> {
     }
 }
 
+/// Outcome of one non-blocking worker defense step ([`step_dispute58_with_executor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefenseStepOutcome {
+    /// The case reached a terminal verdict (`ExonerateWorker` or `SlashWorker`).
+    Decided(Verdict),
+    /// The worker submitted its current move or claimed an expired challenger timeout; the
+    /// watcher will revisit the case on the next scan once the challenger reacts.
+    Progressed,
+    /// The case is waiting on a remote challenger whose round deadline has not yet elapsed; the
+    /// defense thread exits immediately so stalled challengers cannot starve ready worker turns.
+    WaitingChallenger { deadline_slot: u64 },
+}
+
+/// Non-blocking single-turn worker step for background court watchers: answers the worker's
+/// current move immediately or claims an already-expired challenger timeout, and returns
+/// [`DefenseStepOutcome::WaitingChallenger`] without sleeping whenever a remote challenger still
+/// holds the turn before `deadline_slot`.
+pub fn step_dispute58_with_executor<E: DisputeTxExecutor + ?Sized>(
+    exec: &mut E,
+    court_id: Address,
+    pda: Address,
+    worker: &dyn SolSigner,
+    defense: &StreamWorkerDefense,
+    model: &StreamModelCommitments,
+) -> Result<DefenseStepOutcome, String> {
+    let worker_addr = worker.pubkey();
+    let mut log = CourtTxLog::default();
+    let st = court_state(&*exec, &pda)?;
+    if let Some(verdict) = tombstone_verdict(&st) {
+        return Ok(DefenseStepOutcome::Decided(verdict));
+    }
+    let status = check_state_magic(&st).map_err(|e| format!("{e:?}"))?;
+    if st[off::WORKER..off::WORKER + 32] != worker_addr.to_bytes() {
+        return Err("Dispute58 case names a different worker".into());
+    }
+    match status {
+        Dispute58Status::SlashWorker => Ok(DefenseStepOutcome::Decided(Verdict::SlashWorker)),
+        Dispute58Status::ExonerateWorker => Ok(DefenseStepOutcome::Decided(Verdict::ExonerateWorker)),
+        Dispute58Status::WaitingWorkerY
+        | Dispute58Status::WaitingWorkerCoarse
+        | Dispute58Status::WaitingWorkerFine => {
+            worker_court_move(
+                exec,
+                &mut log,
+                &court_id,
+                &pda,
+                worker,
+                defense,
+                model,
+                &st,
+                status,
+                None,
+            )?;
+            let st_after = court_state(&*exec, &pda)?;
+            if let Some(verdict) = tombstone_verdict(&st_after) {
+                return Ok(DefenseStepOutcome::Decided(verdict));
+            }
+            match check_state_magic(&st_after).ok() {
+                Some(Dispute58Status::SlashWorker) => {
+                    Ok(DefenseStepOutcome::Decided(Verdict::SlashWorker))
+                }
+                Some(Dispute58Status::ExonerateWorker) => {
+                    Ok(DefenseStepOutcome::Decided(Verdict::ExonerateWorker))
+                }
+                _ => Ok(DefenseStepOutcome::Progressed),
+            }
+        }
+        _ => {
+            let deadline_slot = u64::from_le_bytes(
+                st[off::DEADLINE_SLOT..off::DEADLINE_SLOT + 8]
+                    .try_into()
+                    .map_err(|_| "malformed Dispute58 deadline_slot".to_string())?,
+            );
+            let now = exec.current_slot()?;
+            if now <= deadline_slot {
+                return Ok(DefenseStepOutcome::WaitingChallenger { deadline_slot });
+            }
+            match court_send(
+                exec,
+                &mut log,
+                &[ix_d58_claim_timeout(&court_id, &pda, &worker_addr)],
+                worker,
+                "CLAIM_TIMEOUT(challenger round)",
+            ) {
+                Ok(()) | Err(DisputeTxError::Rejected(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let st_after = court_state(&*exec, &pda)?;
+            if let Some(verdict) = tombstone_verdict(&st_after) {
+                return Ok(DefenseStepOutcome::Decided(verdict));
+            }
+            match check_state_magic(&st_after).ok() {
+                Some(Dispute58Status::SlashWorker) => {
+                    Ok(DefenseStepOutcome::Decided(Verdict::SlashWorker))
+                }
+                Some(Dispute58Status::ExonerateWorker) => {
+                    Ok(DefenseStepOutcome::Decided(Verdict::ExonerateWorker))
+                }
+                _ => Ok(DefenseStepOutcome::Progressed),
+            }
+        }
+    }
+}
+
 /// Worker side of a case another process opened against `worker`: answer every worker round of
 /// the case at `pda` from `defense` and the public `model` commitments, and claim the timeout of a
 /// round the challenger lets expire. Returns the verdict once the case is decided.

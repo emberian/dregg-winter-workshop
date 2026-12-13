@@ -19,11 +19,9 @@
 //!   hiding `WordAndZkCo`.
 //! * [`intmul`]: 130x130->260 (and 64x64->128) Frobenius integer multiplication ([`IntMulCo`] and
 //!   `IntMulZkCo`).
-//! * [`shout`]: public-table read-only lookups ([`ShoutCo`] and `ShoutZkCo`).
 //! * [`self_shout`]: read-only lookups into a committed write-once arena segment, no Twist
 //!   ([`SelfShoutCo`] and [`SelfShoutZkCo`]).
-//! * [`channel`]: zero-extra-column char-2 UFD multiplicative multiset channels ([`ChannelCo`] and
-//!   [`ChannelZkCo`]).
+//! * [`channel`]: zero-extra-column char-2 UFD multiplicative multiset channels ([`ChannelCo`]).
 //! * [`piop`]: a `dsig-piop` descriptor whose committed columns are bit columns of a segment,
 //!   its `Ext5` evaluation claims bridged by [`dsig_ring_switch::bitz_bridge`].
 //! * [`circuit`]: a boolean gate circuit, as the Lean-emitted table of `GF(2)` rows.
@@ -64,9 +62,7 @@ pub mod keccak_in_place;
 pub mod layout;
 pub mod piop;
 pub mod pointer_link;
-pub mod pointer_link_zk;
 pub mod self_shout;
-pub mod shout;
 pub mod slab;
 pub mod slab_circuit;
 pub mod twist;
@@ -77,22 +73,19 @@ pub mod zk;
 pub use adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkError, AdjacentLinkProof};
 pub use aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkError, AlignedLinkProof, AlignedPort};
 pub use binext_mul::{
-    BinExtLin, BinExtMulCo, BinExtMulError, BinExtMulProof, BinExtMulZkCo, BinExtMulZkProof,
-    BinExtSystem, PackedBinExtTerm, SLOT_BIT_VARS, SLOT_WORD_STRIDE, SimdBinExtMulCo,
-    SimdBinExtMulProof, apply_frob, tilde_beta_frob,
+    BinExtLin, BinExtMulCo, BinExtMulError, BinExtMulProof, BinExtSystem, PackedBinExtTerm,
+    SLOT_BIT_VARS, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof, apply_frob,
+    tilde_beta_frob,
 };
 pub use channel::{
-    ChannelCo, ChannelError, ChannelPort, ChannelProof, ChannelZkCo, ChannelZkProof,
-    RaggedChannelCo, RaggedGpLayer, RaggedGrandProductProof, prove_ragged_grand_product,
-    verify_ragged_grand_product,
+    ChannelCo, ChannelError, ChannelPort, ChannelProof, RaggedChannelCo, RaggedGpLayer,
+    RaggedGrandProductProof, prove_ragged_grand_product, verify_ragged_grand_product,
 };
 pub use intmul::{IntMulCo, IntMulProof, mul_u64_to_u128};
 pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
 pub use layout::{Axis, Layout, LayoutError, Pad, PaddingError, SegId, Segment};
 pub use pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof, TargetPart};
-pub use pointer_link_zk::{PointerLinkZkCo, PointerLinkZkError, PointerLinkZkProof};
-pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof};
-pub use shout::{ShoutCo, ShoutProof};
+pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof, ShoutDigitBase};
 pub use slab_circuit::{
     LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError, SlabCircuitPlan,
     SlabCircuitProof, decode_coprocessor_proofs, encode_coprocessor_proofs, prove_slab_circuit,

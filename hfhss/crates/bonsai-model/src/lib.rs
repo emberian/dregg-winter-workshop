@@ -19,12 +19,14 @@
 //! - [`argmax`]: exact 3PC integer comparison and knockout argmax tree.
 //! - [`distributed`]: one custodian of a 3-host deployment over the authenticated TCP mesh.
 
+pub mod algebraic;
 pub mod argmax;
 pub mod attn_rns;
 pub mod backend;
 pub mod config;
 pub mod distributed;
 pub mod fast_lm_head;
+pub mod four_russians_sumcheck;
 pub mod hadamard;
 pub mod layer;
 pub mod layer_rns;
@@ -34,12 +36,24 @@ pub mod model_rns;
 pub mod mtp;
 pub mod provision;
 
+pub use algebraic::{
+    apply_norm_mode, decode_ptq1_0_matrix, decode_q4_0_matrix, encode_ptq1_0_matrix, f32_to_f16,
+    pack_ptq1_0_block, spow2_f64, unpack_ptq1_0_block, verify_golden_parity_json,
+    AlgebraicAttnWeights, AlgebraicBonsaiModel, AlgebraicForwardOut, AlgebraicGdnWeights,
+    AlgebraicHadamardMeta, AlgebraicLayer, AlgebraicLayerMixer, AlgebraicLayerState,
+    AlgebraicModelState, AlgebraicMtpWeights, AlgebraicOperatorAudit, AlgebraicPtq1Proj,
+    AttnKvState, CrossLangParityReport, EmbeddingStorage, GoldenParityBundle,
+    PowerRetentionChunkState, StockGdnState,
+};
 pub use backend::{
     ClearProjectionBackend, DropletFleetBackend, DropletFleetExecutor, LocalClearMatmul, LocalShareMatmul,
     OverrideProjection, ProjectionBackend, ShareFountainBackend, ShareFountainExecutor, ShareFountainRegime,
     StreamReinsPIReBackend, StreamReinsPIReExecutor, M31, M61,
 };
-pub use config::{BonsaiConfig, LayerKind, MtpConfig, ProjDescriptor, ProjKind};
+pub use config::{
+    AlgebraicProfile, BonsaiConfig, FfnMode, LayerKind, MixerMode, MtpConfig, NormMode, NormPolicy,
+    ProjDescriptor, ProjKind,
+};
 pub use layer_rns::{
     gdn_mixer_chunkbuf_r, gdn_mixer_chunkbuf_with_backend, mlp_with_backend_eps, rmsnorm_r_eps,
     ChunkBufClear, ChunkBufConfig, ChunkBufRns, ClearTruncMode, GdnChunkBufState, GdnPast,

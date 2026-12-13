@@ -530,8 +530,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     };
     use dsig_slab::channel::{ChannelCo, ChannelPort};
     use dsig_slab::layout::Layout;
-    use dsig_slab::self_shout::SelfShoutCo;
-    use dsig_slab::shout::ShoutDigitBase;
+    use dsig_slab::self_shout::{SelfShoutCo, ShoutDigitBase};
     use dsig_slab::slab::{Bits, CoProver, CoVerifier};
     use dsig_slab::word_ops::{ShiftOp, SimdWordAndCo, WordLin, WordSystem};
 

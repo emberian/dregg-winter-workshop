@@ -975,6 +975,7 @@ pub unsafe extern "C" fn chan_clear(ptr: *const u8, len: usize) -> i32 {
     run(|| {
         Fields(req).finish()?;
         *SESSION.lock().expect("session") = None;
+        *PRF_CUSTODY.lock().expect("prf_custody") = None;
         Ok((0, Vec::new()))
     })
 }
@@ -1549,6 +1550,175 @@ pub fn verify_pool_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, Strin
     }
 }
 
+// =================================================================================================
+// Dual FaceID-to-Chain Post-Quantum `WebAuthn prf` Custody (`FaceIdPrfCustody`) WASM ABI
+// =================================================================================================
+
+static PRF_CUSTODY: Mutex<Option<chan::FaceIdPrfCustody>> = Mutex::new(None);
+
+fn with_prf_custody(
+    f: impl FnOnce(&chan::FaceIdPrfCustody) -> Result<(i32, Vec<u8>), String>,
+) -> Result<(i32, Vec<u8>), String> {
+    let guard = PRF_CUSTODY.lock().expect("prf_custody");
+    let c = guard
+        .as_ref()
+        .ok_or_else(|| "PRF custody is locked: call prf_custody_open first".to_string())?;
+    f(c)
+}
+
+/// Derive consecutive `WebAuthn prf` `evalByCredential` salts (`first = epoch`, `second = epoch + 1`).
+/// Fields: `rp_id`, `epoch (8 LE)`. Answers `0` with `first (32) || second (32)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prf_rotation_salts(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let rp_id = f.next()?;
+        let epoch = le64(f.next()?, "epoch")?;
+        f.finish()?;
+        let salts = chan::PrfRotationSalts::for_epoch(rp_id, epoch).map_err(|e| format!("{e:?}"))?;
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(&salts.first);
+        out.extend_from_slice(&salts.second);
+        Ok((0, out))
+    })
+}
+
+/// Unlock the 100% post-quantum `TurboSHAKE256` + FIPS 203 `ML-KEM-1024` custody hierarchy in WASM
+/// linear memory from one 32-byte `WebAuthn prf` (`CTAP2 hmac-secret`) output (zero IndexedDB
+/// mnemonics).
+/// Fields: `prf_secret (32)`. Answers `0` with packed `pk_prf (32)`, `dir_id (32)`, `ek_1024 (1,568)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prf_custody_open(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let prf_secret = f.array::<32>("prf_secret")?;
+        f.finish()?;
+        match open_prf_custody_bytes(prf_secret) {
+            Ok((custody, packed)) => {
+                *PRF_CUSTODY.lock().expect("prf_custody") = Some(custody);
+                Ok((0, packed))
+            }
+            Err(why) => Ok((1, why.into_bytes())),
+        }
+    })
+}
+
+/// Rust twin of [`prf_custody_open`].
+pub fn open_prf_custody_bytes(
+    prf_secret: [u8; 32],
+) -> Result<(chan::FaceIdPrfCustody, Vec<u8>), String> {
+    let custody = chan::FaceIdPrfCustody::from_prf_secret(prf_secret)
+        .map_err(|e| format!("{e:?}"))?;
+    let pk_prf = custody.pk_prf();
+    let dir_id = custody.dir_id();
+    let ek = custody.mlkem1024_encapsulation_key();
+    let packed = pack_fields(&[&pk_prf, &dir_id, ek]);
+    Ok((custody, packed))
+}
+
+/// Compute the two-branch `DRGPOOL5` `owner_root = TurboSHAKE256("DRGOWN/v1" || pk_prf || guardian_policy_root)`.
+/// Fields: `guardian_policy_root (32)`. Answers `0` with `owner_root (32)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prf_custody_owner_root(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let guard_root = f.array::<32>("guardian_policy_root")?;
+        f.finish()?;
+        with_prf_custody(|c| Ok((0, c.owner_root(&guard_root).to_vec())))
+    })
+}
+
+/// Derive an isolated `32 B` selective audit viewing key for one note commitment `note_cm`.
+/// Fields: `note_cm (32)`. Answers `0` with `note_view_key (32)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prf_custody_note_view_key(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let note_cm = f.array::<32>("note_cm")?;
+        f.finish()?;
+        with_prf_custody(|c| Ok((0, c.derive_note_viewing_key(&note_cm).to_vec())))
+    })
+}
+
+/// Mask or unmask a `32 B` self-recovery action hint bound to `note_cm`.
+/// Fields: `note_cm (32)`, `hint_or_payload (32)`. Answers `0` with `32 B`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prf_custody_action_hint_xor(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let note_cm = f.array::<32>("note_cm")?;
+        let payload = f.array::<32>("payload")?;
+        f.finish()?;
+        with_prf_custody(|c| Ok((0, c.seal_action_hint(&note_cm, &payload).to_vec())))
+    })
+}
+
+/// Decapsulate and authenticate a `DRGDISC1` FIPS 203 `ML-KEM-1024` note-discovery envelope.
+/// Fields: `envelope_bytes`. Answers `0` with plaintext or `1` with UTF-8 rejection reason.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prf_custody_discover_open(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let raw = f.next()?;
+        f.finish()?;
+        with_prf_custody(|c| {
+            let env = match chan::NoteDiscoveryEnvelope::decode(raw) {
+                Ok(e) => e,
+                Err(e) => return Ok((1, format!("{e:?}").into_bytes())),
+            };
+            match c.open_note_discovery(&env) {
+                Ok(pt) => Ok((0, pt)),
+                Err(e) => Ok((1, format!("{e:?}").into_bytes())),
+            }
+        })
+    })
+}
+
+/// Drop and zeroize the active `FaceIdPrfCustody` in WASM linear memory.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prf_custody_clear(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        Fields(req).finish()?;
+        *PRF_CUSTODY.lock().expect("prf_custody") = None;
+        Ok((0, Vec::new()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1576,5 +1746,45 @@ mod tests {
         assert_eq!(delegation_statement_policy(true, 0), Ok(()));
         assert!(delegation_statement_policy(false, 0).is_err());
         assert!(delegation_statement_policy(true, 1).is_err());
+    }
+
+    #[test]
+    fn wasm_session_and_prf_custody_roundtrip_end_to_end() {
+        let prf = [0x6Au8; 32];
+        let mut sess = chan::Session::new(3, [0x17u8; 32]).unwrap();
+        let _wrapped = sess.open(&prf, [0x22u8; 12]);
+        let custody = sess.prf_custody().expect("session_open unlocks FaceIdPrfCustody");
+
+        let (direct, packed) = open_prf_custody_bytes(prf).unwrap();
+        assert_eq!(custody.pk_prf(), direct.pk_prf());
+        assert_eq!(custody.dir_id(), direct.dir_id());
+        assert_eq!(
+            custody.mlkem1024_encapsulation_key(),
+            direct.mlkem1024_encapsulation_key()
+        );
+        // Unpack packed fields: pk_prf (32), dir_id (32), ek_1024 (1,568).
+        let mut f = Fields(&packed);
+        assert_eq!(f.array::<32>("pk_prf").unwrap(), direct.pk_prf());
+        assert_eq!(f.array::<32>("dir_id").unwrap(), direct.dir_id());
+        assert_eq!(f.next().unwrap(), direct.mlkem1024_encapsulation_key());
+        f.finish().unwrap();
+
+        // Streaming DTIK0001 tab rooted purely in sk_payword works inside Session.
+        let tab_id = [0x44u8; 32];
+        let allow_id = [0x55u8; 32];
+        let chain_id = [0x66u8; 32];
+        let pay_root = sess.init_prf_tab(tab_id, allow_id, chain_id, 8, 100).unwrap();
+        let frame = sess.emit_tab_tick(&tab_id, 1).unwrap();
+        assert_eq!(chan::payword_iterate(&tab_id, &chain_id, frame.preimage, 1), pay_root);
+
+        // ML-KEM-1024 note discovery roundtrip via direct custody.
+        let env = chan::seal_note_discovery(
+            direct.mlkem1024_encapsulation_key(),
+            &direct.dir_id(),
+            b"DRGPN5:note_discovery_ok",
+            &[0x88u8; 32],
+        )
+        .unwrap();
+        assert_eq!(direct.open_note_discovery(&env).unwrap(), b"DRGPN5:note_discovery_ok");
     }
 }

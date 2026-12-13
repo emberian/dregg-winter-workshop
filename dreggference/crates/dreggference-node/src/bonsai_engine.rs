@@ -103,6 +103,7 @@ use crate::stream_failover::{
 use crate::worker_ed448::{
     WorkerQueryAuth, WorkerStreamReceipt, WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES,
 };
+pub use crate::verifiable_math::sample_verifiable_token;
 
 /// Dynamic bit-width of `Q_STREAM` (`54` or `58` depending on active modulus).
 #[inline]
@@ -189,19 +190,215 @@ impl VerifiableTokenMode {
     }
 }
 
-/// Bit commitment to every committed activation surface and sampled token of one forward pass.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Domain separator for chained whole-token verifiable pass transcripts (`DRGVTOK2`).
+pub const VERIFIABLE_TOKEN_DOMAIN_V2: &[u8; 8] = b"DRGVTOK2";
+
+/// Compute the chained `DRGVTOK2` pass digest over the exact fixed-width preimage:
+/// `BLAKE3("DRGVTOK2" || prev_pass_digest || model_plan_digest || pos_le64 || input_token_le32
+///         || activation_digest || logit_digest || selected_token_le32)`.
+pub fn compute_verifiable_pass_digest(
+    prev_pass_digest: &[u8; 32],
+    model_plan_digest: &[u8; 32],
+    pos: u64,
+    input_token: u32,
+    activation_digest: &[u8; 32],
+    logit_digest: &[u8; 32],
+    selected_token: u32,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(VERIFIABLE_TOKEN_DOMAIN_V2);
+    h.update(prev_pass_digest);
+    h.update(model_plan_digest);
+    h.update(&pos.to_le_bytes());
+    h.update(&input_token.to_le_bytes());
+    h.update(activation_digest);
+    h.update(logit_digest);
+    h.update(&selected_token.to_le_bytes());
+    h.finalize().into()
+}
+
+/// Chained `DRGVTOK2` commitment linking one forward pass's model plan, position, input token,
+/// activation surface, logit surface, and deterministically selected output token to the prior pass.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiableTokenProof {
+    pub prev_pass_digest: [u8; 32],
+    pub model_plan_digest: [u8; 32],
+    pub pos: u64,
+    pub input_token: u32,
     pub token_id: u32,
     pub activation_digest: [u8; 32],
     pub logit_digest: [u8; 32],
+    pub pass_digest: [u8; 32],
 }
 
-/// Greedy generation plus one independently reproducible proof per emitted token.
+impl VerifiableTokenProof {
+    /// Construct a chained `DRGVTOK2` proof record and compute its canonical [`Self::pass_digest`].
+    pub fn new(
+        prev_pass_digest: [u8; 32],
+        model_plan_digest: [u8; 32],
+        pos: u64,
+        input_token: u32,
+        activation_digest: [u8; 32],
+        logit_digest: [u8; 32],
+        selected_token: u32,
+    ) -> Self {
+        let pass_digest = compute_verifiable_pass_digest(
+            &prev_pass_digest,
+            &model_plan_digest,
+            pos,
+            input_token,
+            &activation_digest,
+            &logit_digest,
+            selected_token,
+        );
+        Self {
+            prev_pass_digest,
+            model_plan_digest,
+            pos,
+            input_token,
+            token_id: selected_token,
+            activation_digest,
+            logit_digest,
+            pass_digest,
+        }
+    }
+
+    /// Recompute the expected `DRGVTOK2` pass digest from this record's committed fields.
+    pub fn recompute_pass_digest(&self) -> [u8; 32] {
+        compute_verifiable_pass_digest(
+            &self.prev_pass_digest,
+            &self.model_plan_digest,
+            self.pos,
+            self.input_token,
+            &self.activation_digest,
+            &self.logit_digest,
+            self.token_id,
+        )
+    }
+
+    /// Check that [`Self::pass_digest`] matches [`Self::recompute_pass_digest`].
+    pub fn verify_digest(&self) -> bool {
+        self.pass_digest == self.recompute_pass_digest()
+    }
+}
+
+/// Complete hash-chained `DRGVTOK2` transcript across a verifiable generation session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiablePassTranscript {
+    pub model_plan_digest: [u8; 32],
+    /// Optional 32-byte VRF / deterministic sampling seed (`None` when `temperature_q16 == 0`).
+    pub sampling_seed: Option<[u8; 32]>,
+    /// Fixed-point Q16.16 sampling temperature (`0` = deterministic greedy argmax).
+    pub temperature_q16: u32,
+    /// Ordered per-pass proofs chained via `prev_pass_digest -> pass_digest`.
+    pub passes: Vec<VerifiableTokenProof>,
+    /// Final tip digest of the chain (`[0u8; 32]` when `passes` is empty).
+    pub final_pass_digest: [u8; 32],
+}
+
+impl VerifiablePassTranscript {
+    /// Start a fresh genesis `DRGVTOK2` transcript bound to `model_plan_digest`.
+    pub fn new(
+        model_plan_digest: [u8; 32],
+        sampling_seed: Option<[u8; 32]>,
+        temperature_q16: u32,
+    ) -> Self {
+        Self {
+            model_plan_digest,
+            sampling_seed,
+            temperature_q16,
+            passes: Vec::new(),
+            final_pass_digest: [0u8; 32],
+        }
+    }
+
+    /// Current head digest of the chain (`[0u8; 32]` before the first pass).
+    #[inline]
+    pub fn head_digest(&self) -> [u8; 32] {
+        self.final_pass_digest
+    }
+
+    /// Append one verifiable pass onto the `DRGVTOK2` chain and advance [`Self::final_pass_digest`].
+    pub fn push_pass(
+        &mut self,
+        pos: u64,
+        input_token: u32,
+        activation_digest: [u8; 32],
+        logit_digest: [u8; 32],
+        selected_token: u32,
+    ) -> &VerifiableTokenProof {
+        let proof = VerifiableTokenProof::new(
+            self.final_pass_digest,
+            self.model_plan_digest,
+            pos,
+            input_token,
+            activation_digest,
+            logit_digest,
+            selected_token,
+        );
+        self.final_pass_digest = proof.pass_digest;
+        self.passes.push(proof);
+        self.passes.last().expect("just pushed pass")
+    }
+
+    /// Verify every hash link, model-plan binding, monotonic position progression, autoregressive
+    /// token linkage (`passes[i].input_token == passes[i - 1].token_id`), and tip digest.
+    pub fn verify(&self) -> Result<[u8; 32], InferenceError> {
+        let mut expected_prev = [0u8; 32];
+        let mut prev_pos: Option<u64> = None;
+        let mut prev_selected: Option<u32> = None;
+        for (idx, pass) in self.passes.iter().enumerate() {
+            if pass.prev_pass_digest != expected_prev {
+                return Err(engine_err(format!(
+                    "DRGVTOK2 transcript pass {idx}: prev_pass_digest chain break"
+                )));
+            }
+            if pass.model_plan_digest != self.model_plan_digest {
+                return Err(engine_err(format!(
+                    "DRGVTOK2 transcript pass {idx}: model_plan_digest mismatch"
+                )));
+            }
+            if let Some(pp) = prev_pos {
+                if pass.pos <= pp {
+                    return Err(engine_err(format!(
+                        "DRGVTOK2 transcript pass {idx}: non-monotonic pos {} <= {pp}",
+                        pass.pos
+                    )));
+                }
+            }
+            if let Some(ps) = prev_selected {
+                if pass.input_token != ps {
+                    return Err(engine_err(format!(
+                        "DRGVTOK2 transcript pass {idx}: input_token {} != prev selected token {ps}",
+                        pass.input_token
+                    )));
+                }
+            }
+            let recomputed = pass.recompute_pass_digest();
+            if pass.pass_digest != recomputed {
+                return Err(engine_err(format!(
+                    "DRGVTOK2 transcript pass {idx}: pass_digest mismatch"
+                )));
+            }
+            expected_prev = pass.pass_digest;
+            prev_pos = Some(pass.pos);
+            prev_selected = Some(pass.token_id);
+        }
+        if self.final_pass_digest != expected_prev {
+            return Err(engine_err(
+                "DRGVTOK2 transcript final_pass_digest does not match last pass",
+            ));
+        }
+        Ok(self.final_pass_digest)
+    }
+}
+
+/// Verifiable generation plus its chained `DRGVTOK2` pass transcript and per-token proof records.
 #[derive(Clone, Debug)]
 pub struct VerifiableGenerationResult {
     pub generation: BonsaiGenerationResult,
     pub token_proofs: Vec<VerifiableTokenProof>,
+    pub transcript: VerifiablePassTranscript,
 }
 
 fn hash_f32_row(hasher: &mut blake3::Hasher, values: &[f32]) {
@@ -209,6 +406,19 @@ fn hash_f32_row(hasher: &mut blake3::Hasher, values: &[f32]) {
     for &v in values {
         hasher.update(&v.to_bits().to_le_bytes());
     }
+}
+
+fn hash_ptq1_weight(hasher: &mut blake3::Hasher, w: &BonsaiPtq1Weight) {
+    hasher.update(&(w.k as u64).to_le_bytes());
+    hasher.update(&(w.n as u64).to_le_bytes());
+    hasher.update(&[u8::from(w.rotated)]);
+    let q_tag = match w.quant {
+        BonsaiWeightQuant::Ptq1_0 => 0u8,
+        BonsaiWeightQuant::Q4_0 => 1u8,
+    };
+    hasher.update(&[q_tag]);
+    hasher.update(&(w.raw_blocks.len() as u64).to_le_bytes());
+    hasher.update(&w.raw_blocks);
 }
 
 /// Runtime configuration for confidential Ternary Bonsai 2.5 execution.
@@ -1198,6 +1408,111 @@ impl BonsaiGgufModel {
         }
         Some(out)
     }
+
+    /// Deterministic BLAKE3 commitment to the complete mathematical execution plan:
+    /// model geometry, Hadamard rotation metadata, every trunk + embedding + LM-head tensor,
+    /// [`VerifiableTokenMode`], `ChunkBuf` cadence/EF settings, trunk `act_bits`, and effective
+    /// LM-head quantization plan `(ScaleQuantMode, b_act)`.
+    ///
+    /// Deliberately independent of transport/parallelism choices (`stream_lm_head`,
+    /// `packed_batch_rows`, thread count) so unpacked-local and packed-streamed runs of the same
+    /// mathematical model share the exact same `model_plan_digest`.
+    pub fn verifiable_model_plan_digest(
+        &self,
+        mode: VerifiableTokenMode,
+        chunk_cfg: ChunkBufConfig,
+        act_bits: u8,
+        lm_quant: (ScaleQuantMode, u8),
+    ) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/model-plan/v2");
+        let mode_tag = match mode {
+            VerifiableTokenMode::ChunkBuf => 0u8,
+        };
+        h.update(&[mode_tag]);
+        h.update(&(chunk_cfg.chunk_size as u64).to_le_bytes());
+        h.update(&[u8::from(chunk_cfg.decayed_ef), act_bits]);
+        let (lm_mode, lm_b_act) = lm_quant;
+        match lm_mode {
+            ScaleQuantMode::ColMaxNorm7 => h.update(&[0u8, 7u8]),
+            ScaleQuantMode::ColMaxNorm8 => h.update(&[1u8, 8u8]),
+            ScaleQuantMode::ColSharedExp(m) => h.update(&[2u8, m]),
+        };
+        h.update(&[lm_b_act]);
+
+        let c = &self.config;
+        for v in [
+            c.num_layers,
+            c.full_attention_interval,
+            c.hidden_size,
+            c.intermediate_size,
+            c.vocab_size,
+            c.hadamard_block,
+            c.group_size,
+            c.linear_num_key_heads,
+            c.linear_num_value_heads,
+            c.linear_head_dim,
+            c.linear_conv_kernel_dim,
+            c.num_attention_heads,
+            c.num_key_value_heads,
+            c.head_dim,
+            c.rotary_dim,
+        ] {
+            h.update(&(v as u64).to_le_bytes());
+        }
+        h.update(&[u8::from(c.tie_word_embeddings), u8::from(c.gdn_v_grouped)]);
+        h.update(&c.rms_norm_eps.to_bits().to_le_bytes());
+        h.update(&c.rope_theta.to_bits().to_le_bytes());
+
+        h.update(&self.hadamard.block_size.to_le_bytes());
+        h.update(&[
+            u8::from(self.hadamard.gdn_v_grouped),
+            u8::from(self.hadamard.tied_output),
+        ]);
+        h.update(&(self.hadamard.sign_widths.len() as u64).to_le_bytes());
+        for &w in &self.hadamard.sign_widths {
+            h.update(&w.to_le_bytes());
+        }
+        h.update(&(self.hadamard.sign_values.len() as u64).to_le_bytes());
+        for &s in &self.hadamard.sign_values {
+            h.update(&[s as u8]);
+        }
+
+        h.update(&(self.layers.len() as u64).to_le_bytes());
+        for lw in &self.layers {
+            h.update(&(lw.layer_idx as u64).to_le_bytes());
+            hash_f32_row(&mut h, &lw.attn_norm);
+            match &lw.mixer {
+                BonsaiMixerWeights::Gdn(g) => {
+                    h.update(&[0u8]);
+                    hash_ptq1_weight(&mut h, &g.in_proj.weight);
+                    hash_ptq1_weight(&mut h, &g.ssm_out);
+                    hash_f32_row(&mut h, &g.ssm_conv1d);
+                    hash_f32_row(&mut h, &g.ssm_a);
+                    hash_f32_row(&mut h, &g.ssm_dt_bias);
+                    hash_f32_row(&mut h, &g.ssm_alpha);
+                    hash_f32_row(&mut h, &g.ssm_beta);
+                    hash_f32_row(&mut h, &g.ssm_norm);
+                }
+                BonsaiMixerWeights::FullAttn(a) => {
+                    h.update(&[1u8]);
+                    hash_ptq1_weight(&mut h, &a.in_proj.weight);
+                    hash_ptq1_weight(&mut h, &a.attn_output);
+                    hash_f32_row(&mut h, &a.attn_q_norm);
+                    hash_f32_row(&mut h, &a.attn_k_norm);
+                }
+            }
+            hash_f32_row(&mut h, &lw.post_attention_norm);
+            hash_ptq1_weight(&mut h, &lw.ffn_gate_up.weight);
+            hash_ptq1_weight(&mut h, &lw.ffn_down);
+        }
+
+        hash_f32_row(&mut h, &self.output_norm);
+        h.update(&[u8::from(self.token_embd_inverse_rotated)]);
+        h.update(&(self.token_embd_raw.len() as u64).to_le_bytes());
+        h.update(&self.token_embd_raw);
+        hash_ptq1_weight(&mut h, &self.lm_head);
+        h.finalize().into()
+    }
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -1210,11 +1525,6 @@ fn silu_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
         TokenMathMode::Platform => x / (1.0 + (-x).exp()),
         TokenMathMode::Portable => crate::verifiable_math::silu(x),
     }
-}
-
-#[inline]
-fn silu_f64(x: f64) -> f64 {
-    silu_f64_mode(x, TokenMathMode::Platform)
 }
 
 #[inline]
@@ -8403,18 +8713,6 @@ fn run_full_attention_mixer_mode<B: BonsaiProjectionBackend>(
     run_projection(model, backend, &attn.attn_output, &gated, rows)
 }
 
-fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
-    model: &BonsaiGgufModel,
-    backend: &mut B,
-    attn: &BonsaiAttnWeights,
-    kv: &mut BonsaiAttnLayerState,
-    xn1: &[f32],
-    rows: usize,
-    pos0: usize,
-) -> Result<Vec<f32>, InferenceError> {
-    run_full_attention_mixer_mode(model, backend, attn, kv, xn1, rows, pos0, TokenMathMode::Platform)
-}
-
 /// Evaluate residual add + post-attention RMSNorm + SwiGLU MLP + residual add for one layer.
 fn run_layer_ffn_tail_mode<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
@@ -8447,18 +8745,13 @@ fn run_layer_ffn_tail_mode<B: BonsaiProjectionBackend>(
     Ok(h2)
 }
 
-fn run_layer_ffn_tail<B: BonsaiProjectionBackend>(
-    model: &BonsaiGgufModel,
-    backend: &mut B,
-    lw: &BonsaiLayerWeights,
-    x: &[f32],
-    attn_out: &[f32],
-    rows: usize,
-) -> Result<Vec<f32>, InferenceError> {
-    run_layer_ffn_tail_mode(model, backend, lw, x, attn_out, rows, TokenMathMode::Platform)
-}
-
-/// Run one trunk layer (`GDN` or `FullAttn` + SwiGLU MLP) over `rows` tokens.
+/// Single-source trunk layer executor (`GDN` or `FullAttn` + SwiGLU MLP) over `rows` tokens.
+///
+/// When `spec_trace` is `Some(slot)`, records an exact division-free [`LayerSpecTrace`] and
+/// atomically rolls back this layer's own recurrent/KV state mutations (`accepted = 0`) if any
+/// downstream projection inside the layer returns `Err` (e.g., `StreamReject::Direct` on tamper).
+/// When `spec_trace` is `None`, executes with zero rollback-checkpoint allocation overhead.
+#[allow(clippy::too_many_arguments)]
 fn run_layer_mode<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
@@ -8468,120 +8761,8 @@ fn run_layer_mode<B: BonsaiProjectionBackend>(
     rows: usize,
     pos0: usize,
     math: TokenMathMode,
+    spec_trace: Option<&mut Option<LayerSpecTrace>>,
 ) -> Result<Vec<f32>, InferenceError> {
-    let cfg = &model.config;
-    let d = cfg.hidden_size;
-    let xn1 = rmsnorm_rows(x, &lw.attn_norm, rows, d, cfg.rms_norm_eps)?;
-
-    let attn_out = match (&lw.mixer, st) {
-        (BonsaiMixerWeights::Gdn(gdn), BonsaiLayerState::Gdn(gst)) => {
-            let nk = cfg.linear_num_key_heads;
-            let nv = cfg.linear_num_value_heads;
-            let hd = cfg.linear_head_dim;
-            let kdim = cfg.key_dim();
-            let vdim = cfg.val_dim();
-            let qkv_dim = cfg.qkv_dim();
-
-            let [qkv, z] = run_fused_projection(model, backend, &gdn.in_proj, &xn1, rows)?;
-            let a_raw = f32_linear_rows(&xn1, &gdn.ssm_alpha, rows, d, nv)?;
-            let b_raw = f32_linear_rows(&xn1, &gdn.ssm_beta, rows, d, nv)?;
-
-            let conv_act = gst.causal_conv1d_silu_mode(&qkv, &gdn.ssm_conv1d, rows, math)?;
-
-            let mut core = vec![0f32; rows * vdim];
-            let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
-            let mut q_unit = vec![0f32; kdim];
-            let mut k_unit = vec![0f32; kdim];
-            let mut q_scaled = if matches!(gst.mode, GdnStateMode::ExactFp32(_)) {
-                vec![0f32; kdim]
-            } else {
-                Vec::new()
-            };
-            let mut alpha = vec![0f32; nv];
-            let mut beta = vec![0f32; nv];
-            for r in 0..rows {
-                let ca = &conv_act[r * qkv_dim..(r + 1) * qkv_dim];
-                let q_slice = &ca[..kdim];
-                let k_slice = &ca[kdim..2 * kdim];
-                let v_slice = &ca[2 * kdim..qkv_dim];
-
-                for kh in 0..nk {
-                    let mut qss = 0f64;
-                    let mut kss = 0f64;
-                    for i in 0..hd {
-                        let qv = f64::from(q_slice[kh * hd + i]);
-                        let kv = f64::from(k_slice[kh * hd + i]);
-                        qss += qv * qv;
-                        kss += kv * kv;
-                    }
-                    let qinv = 1.0 / (qss + cfg.rms_norm_eps).sqrt();
-                    let kinv = 1.0 / (kss + cfg.rms_norm_eps).sqrt();
-                    for i in 0..hd {
-                        q_unit[kh * hd + i] = (f64::from(q_slice[kh * hd + i]) * qinv) as f32;
-                        k_unit[kh * hd + i] = (f64::from(k_slice[kh * hd + i]) * kinv) as f32;
-                    }
-                }
-
-                // Both `ChunkBufClear` and `ClearFp32GdnState` pair tiled value head `h` directly
-                // with key head `h % nk`.
-                for h in 0..nv {
-                    beta[h] = sigmoid_f64_mode(f64::from(b_raw[r * nv + h]), math) as f32;
-                    let g = f64::from(gdn.ssm_a[h])
-                        * softplus_f64_mode(f64::from(a_raw[r * nv + h]) + f64::from(gdn.ssm_dt_bias[h]), math);
-                    alpha[h] = exp_f64_mode(g, math) as f32;
-                }
-
-                let step_out = match &mut gst.mode {
-                    GdnStateMode::ChunkBuf(cb) => {
-                        // Unit-norm `q_tilde = sqrt(hd) * q` -> readout `o_tilde = sqrt(hd) * o`.
-                        cb.step_layer_f32(&q_unit, &k_unit, v_slice, &alpha, &beta)
-                    }
-                    GdnStateMode::ExactFp32(fp) => {
-                        for (dst, &v) in q_scaled.iter_mut().zip(q_unit.iter()) {
-                            *dst = (f64::from(v) * inv_sqrt_hd) as f32;
-                        }
-                        fp.step(&q_scaled, &k_unit, v_slice, &alpha, &beta)
-                    }
-                };
-                core[r * vdim..(r + 1) * vdim].copy_from_slice(&step_out);
-            }
-
-            // Gated RMSNorm: fold `128` into `eps_scaled = hd * eps` for ChunkBuf's unit-norm readout!
-            let ssm_eps = match gst.mode {
-                GdnStateMode::ChunkBuf(_) => (hd as f64) * cfg.rms_norm_eps,
-                GdnStateMode::ExactFp32(_) => cfg.rms_norm_eps,
-            };
-            let normed = rmsnorm_rows(&core, &gdn.ssm_norm, rows * nv, hd, ssm_eps)?;
-            let mut gated = vec![0f32; rows * vdim];
-            for i in 0..rows * vdim {
-                gated[i] = (f64::from(normed[i]) * silu_f64_mode(f64::from(z[i]), math)) as f32;
-            }
-            let gated = gdn_out_activation(model, gated, rows, nk, nv, hd);
-            run_projection(model, backend, &gdn.ssm_out, &gated, rows)?
-        }
-        (BonsaiMixerWeights::FullAttn(attn), BonsaiLayerState::FullAttn(kv)) => {
-            run_full_attention_mixer_mode(model, backend, attn, kv, &xn1, rows, pos0, math)?
-        }
-        _ => return Err(engine_err("layer mixer / state mismatch")),
-    };
-
-    run_layer_ffn_tail_mode(model, backend, lw, x, &attn_out, rows, math)
-}
-
-/// Run one trunk layer speculatively over `rows` candidate tokens (`1 <= rows <= 8` batched into
-/// ONE packed projection per matrix) while recording an exact division-free [`LayerSpecTrace`].
-/// If any downstream projection inside this layer fails (e.g. `StreamReject::Direct` on tamper),
-/// this layer's own state mutations are rolled back atomically to `accepted = 0` before returning.
-fn run_layer_speculative<B: BonsaiProjectionBackend>(
-    model: &BonsaiGgufModel,
-    backend: &mut B,
-    lw: &BonsaiLayerWeights,
-    st: &mut BonsaiLayerState,
-    x: &[f32],
-    rows: usize,
-    pos0: usize,
-) -> Result<(Vec<f32>, LayerSpecTrace), InferenceError> {
-    let math = TokenMathMode::Platform;
     let cfg = &model.config;
     let d = cfg.hidden_size;
     let xn1 = rmsnorm_rows(x, &lw.attn_norm, rows, d, cfg.rms_norm_eps)?;
@@ -8599,19 +8780,19 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
             let a_raw = f32_linear_rows(&xn1, &gdn.ssm_alpha, rows, d, nv)?;
             let b_raw = f32_linear_rows(&xn1, &gdn.ssm_beta, rows, d, nv)?;
 
-            let conv_ckpt = Conv1dRollbackCheckpoint {
+            let conv_ckpt = spec_trace.is_some().then(|| Conv1dRollbackCheckpoint {
                 prev_tail: gst.conv_tail.clone(),
                 batch_qkv: qkv.clone(),
                 rows,
                 qkv_dim,
                 conv_kernel: gst.conv_kernel,
-            };
+            });
             let conv_act = gst.causal_conv1d_silu_mode(&qkv, &gdn.ssm_conv1d, rows, math)?;
 
-            let mut gdn_trace = match &gst.mode {
+            let mut gdn_trace = spec_trace.is_some().then(|| match &gst.mode {
                 GdnStateMode::ChunkBuf(cb) => GdnSpecTrace::ChunkBuf(cb.begin_speculative()),
                 GdnStateMode::ExactFp32(fp) => GdnSpecTrace::ExactFp32(fp.begin_speculative()),
-            };
+            });
 
             let mut core = vec![0f32; rows * vdim];
             let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
@@ -8657,10 +8838,20 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
                 }
 
                 let step_out = match (&mut gst.mode, &mut gdn_trace) {
-                    (GdnStateMode::ChunkBuf(cb), GdnSpecTrace::ChunkBuf(tr)) => {
+                    (GdnStateMode::ChunkBuf(cb), None) => {
+                        // Unit-norm `q_tilde = sqrt(hd) * q` -> readout `o_tilde = sqrt(hd) * o`.
+                        cb.step_layer_f32(&q_unit, &k_unit, v_slice, &alpha, &beta)
+                    }
+                    (GdnStateMode::ChunkBuf(cb), Some(GdnSpecTrace::ChunkBuf(tr))) => {
                         cb.step_speculative_f32(tr, &q_unit, &k_unit, v_slice, &alpha, &beta)
                     }
-                    (GdnStateMode::ExactFp32(fp), GdnSpecTrace::ExactFp32(tr)) => {
+                    (GdnStateMode::ExactFp32(fp), None) => {
+                        for (dst, &v) in q_scaled.iter_mut().zip(q_unit.iter()) {
+                            *dst = (f64::from(v) * inv_sqrt_hd) as f32;
+                        }
+                        fp.step(&q_scaled, &k_unit, v_slice, &alpha, &beta)
+                    }
+                    (GdnStateMode::ExactFp32(fp), Some(GdnSpecTrace::ExactFp32(tr))) => {
                         for (dst, &v) in q_scaled.iter_mut().zip(q_unit.iter()) {
                             *dst = (f64::from(v) * inv_sqrt_hd) as f32;
                         }
@@ -8671,10 +8862,7 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
                 core[r * vdim..(r + 1) * vdim].copy_from_slice(&step_out);
             }
 
-            let layer_trace = GdnLayerSpecTrace {
-                gdn: gdn_trace,
-                conv: conv_ckpt,
-            };
+            // Gated RMSNorm: fold `128` into `eps_scaled = hd * eps` for ChunkBuf's unit-norm readout!
             let ssm_eps = match gst.mode {
                 GdnStateMode::ChunkBuf(_) => (hd as f64) * cfg.rms_norm_eps,
                 GdnStateMode::ExactFp32(_) => cfg.rms_norm_eps,
@@ -8687,118 +8875,56 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
                 }
                 let gated = gdn_out_activation(model, gated, rows, nk, nv, hd);
                 let attn_out = run_projection(model, backend, &gdn.ssm_out, &gated, rows)?;
-                run_layer_ffn_tail(model, backend, lw, x, &attn_out, rows)
+                run_layer_ffn_tail_mode(model, backend, lw, x, &attn_out, rows, math)
             })();
-            match post_res {
-                Ok(h2) => Ok((h2, LayerSpecTrace::Gdn(layer_trace))),
-                Err(err) => {
-                    let _ = gst.rollback_speculative(layer_trace, 0);
-                    Err(err)
+            if let Some(slot) = spec_trace {
+                let layer_trace = GdnLayerSpecTrace {
+                    gdn: gdn_trace.expect("gdn_trace recorded when spec_trace is Some"),
+                    conv: conv_ckpt.expect("conv_ckpt recorded when spec_trace is Some"),
+                };
+                match post_res {
+                    Ok(h2) => {
+                        *slot = Some(LayerSpecTrace::Gdn(layer_trace));
+                        Ok(h2)
+                    }
+                    Err(err) => {
+                        let _ = gst.rollback_speculative(layer_trace, 0);
+                        Err(err)
+                    }
                 }
+            } else {
+                post_res
             }
         }
         (BonsaiMixerWeights::FullAttn(attn), BonsaiLayerState::FullAttn(kv)) => {
             let prev_seq_len = kv.seq_len;
             let kv_stride = cfg.attn_kv_dim();
             let post_res = (|| -> Result<Vec<f32>, InferenceError> {
-                let attn_out = run_full_attention_mixer(model, backend, attn, kv, &xn1, rows, pos0)?;
-                run_layer_ffn_tail(model, backend, lw, x, &attn_out, rows)
+                let attn_out =
+                    run_full_attention_mixer_mode(model, backend, attn, kv, &xn1, rows, pos0, math)?;
+                run_layer_ffn_tail_mode(model, backend, lw, x, &attn_out, rows, math)
             })();
-            match post_res {
-                Ok(h2) => Ok((
-                    h2,
-                    LayerSpecTrace::FullAttn(AttnLayerSpecTrace {
-                        prev_seq_len,
-                        kv_stride,
-                        rows,
-                    }),
-                )),
-                Err(err) => {
-                    let _ = kv.truncate_to(prev_seq_len, kv_stride);
-                    Err(err)
+            if let Some(slot) = spec_trace {
+                match post_res {
+                    Ok(h2) => {
+                        *slot = Some(LayerSpecTrace::FullAttn(AttnLayerSpecTrace {
+                            prev_seq_len,
+                            kv_stride,
+                            rows,
+                        }));
+                        Ok(h2)
+                    }
+                    Err(err) => {
+                        let _ = kv.truncate_to(prev_seq_len, kv_stride);
+                        Err(err)
+                    }
                 }
+            } else {
+                post_res
             }
         }
         _ => Err(engine_err("layer mixer / state mismatch")),
     }
-}
-
-/// Forward `token_ids` (`1 <= T`) speculatively through all trunk layers in ONE packed multi-row
-/// pass per projection matrix (`1` shared `KskUpload`), returning ALL `T` final hidden states,
-/// ALL `T` target logit rows, and an exact division-free [`BonsaiSpecStepCheckpoint`] to commit
-/// `k_acc in 0..=T` tokens and roll back `k_acc..T`.
-///
-/// Transactionally atomic on error: if any projection fails (e.g., `StreamReject::Direct` on
-/// worker tamper), all mutated trunk layers are rolled back to `accepted = 0` before returning `Err`.
-pub fn forward_tokens_speculative<B: BonsaiProjectionBackend>(
-    model: &BonsaiGgufModel,
-    backend: &mut B,
-    state: &mut BonsaiModelState,
-    token_ids: &[u32],
-    stream_lm_head: bool,
-    local_lm_quant: Option<(ScaleQuantMode, u8)>,
-) -> Result<SpeculativeForwardOutput, InferenceError> {
-    if token_ids.is_empty() {
-        return Err(engine_err("forward_tokens_speculative requires at least 1 token"));
-    }
-    if model.layers.len() != state.layers.len() {
-        return Err(engine_err("model / state layer count mismatch"));
-    }
-    let rows = token_ids.len();
-    let pos0 = state.pos;
-
-    backend.begin_step(rows)?;
-    let mut x = model.embed(token_ids)?;
-    let mut layer_traces = Vec::with_capacity(model.layers.len());
-    for (idx, (lw, st)) in model.layers.iter().zip(state.layers.iter_mut()).enumerate() {
-        match run_layer_speculative(model, backend, lw, st, &x, rows, pos0) {
-            Ok((next_x, trace)) => {
-                x = next_x;
-                layer_traces.push(trace);
-            }
-            Err(err) => {
-                // Roll back all already-executed prefix layers `0..idx` atomically (`k_acc = 0`).
-                for (prev_st, tr) in state.layers[..idx].iter_mut().zip(layer_traces.into_iter()) {
-                    match (prev_st, tr) {
-                        (BonsaiLayerState::Gdn(gst), LayerSpecTrace::Gdn(gt)) => {
-                            let _ = gst.rollback_speculative(gt, 0);
-                        }
-                        (BonsaiLayerState::FullAttn(kv), LayerSpecTrace::FullAttn(at)) => {
-                            let _ = kv.truncate_to(at.prev_seq_len, at.kv_stride);
-                        }
-                        _ => {}
-                    }
-                }
-                return Err(err);
-            }
-        }
-    }
-    state.pos += rows;
-
-    let checkpoint = BonsaiSpecStepCheckpoint {
-        prev_pos: pos0,
-        batch_rows: rows,
-        layers: layer_traces,
-    };
-    let all_logits = match model.lm_head_rows(
-        backend,
-        &x,
-        rows,
-        &model.output_norm,
-        stream_lm_head,
-        local_lm_quant,
-    ) {
-        Ok(l) => l,
-        Err(err) => {
-            let _ = state.rollback_speculative(checkpoint, 0);
-            return Err(err);
-        }
-    };
-    Ok(SpeculativeForwardOutput {
-        all_hidden: x,
-        all_logits,
-        checkpoint,
-    })
 }
 
 struct ForwardTokenOutput {
@@ -8806,8 +8932,12 @@ struct ForwardTokenOutput {
     logits: Vec<f32>,
     activation_digest: Option<[u8; 32]>,
     logit_digest: Option<[u8; 32]>,
+    checkpoint: Option<BonsaiSpecStepCheckpoint>,
 }
 
+/// Single-source trunk forward engine shared by sequential, verifiable whole-token, and
+/// speculative MTP multi-token execution.
+#[allow(clippy::too_many_arguments)]
 fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
@@ -8816,9 +8946,18 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     stream_lm_head: bool,
     local_lm_quant: Option<(ScaleQuantMode, u8)>,
     math: TokenMathMode,
+    speculative: bool,
 ) -> Result<ForwardTokenOutput, InferenceError> {
     if token_ids.is_empty() {
-        return Err(engine_err("forward_tokens requires at least 1 token"));
+        let fn_name = if speculative {
+            "forward_tokens_speculative"
+        } else {
+            "forward_tokens"
+        };
+        return Err(engine_err(format!("{fn_name} requires at least 1 token")));
+    }
+    if model.layers.len() != state.layers.len() {
+        return Err(engine_err("model / state layer count mismatch"));
     }
     let rows = token_ids.len();
     let d = model.config.hidden_size;
@@ -8840,13 +8979,84 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     if let Some(h) = transcript.as_mut() {
         hash_f32_row(h, &x);
     }
-    for (lw, st) in model.layers.iter().zip(state.layers.iter_mut()) {
-        x = run_layer_mode(model, backend, lw, st, &x, rows, pos0, math)?;
-        if let Some(h) = transcript.as_mut() {
-            hash_f32_row(h, &x);
+
+    let mut layer_traces = if speculative {
+        Vec::with_capacity(model.layers.len())
+    } else {
+        Vec::new()
+    };
+    for (idx, (lw, st)) in model.layers.iter().zip(state.layers.iter_mut()).enumerate() {
+        let mut trace_slot: Option<LayerSpecTrace> = None;
+        let res = run_layer_mode(
+            model,
+            backend,
+            lw,
+            st,
+            &x,
+            rows,
+            pos0,
+            math,
+            speculative.then_some(&mut trace_slot),
+        );
+        match res {
+            Ok(next_x) => {
+                x = next_x;
+                if speculative {
+                    layer_traces.push(trace_slot.expect("layer trace recorded in speculative mode"));
+                }
+                if let Some(h) = transcript.as_mut() {
+                    hash_f32_row(h, &x);
+                }
+            }
+            Err(err) => {
+                if speculative {
+                    // Roll back all already-executed prefix layers `0..idx` atomically (`k_acc = 0`).
+                    for (prev_st, tr) in state.layers[..idx].iter_mut().zip(layer_traces.into_iter()) {
+                        match (prev_st, tr) {
+                            (BonsaiLayerState::Gdn(gst), LayerSpecTrace::Gdn(gt)) => {
+                                let _ = gst.rollback_speculative(gt, 0);
+                            }
+                            (BonsaiLayerState::FullAttn(kv), LayerSpecTrace::FullAttn(at)) => {
+                                let _ = kv.truncate_to(at.prev_seq_len, at.kv_stride);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return Err(err);
+            }
         }
     }
     state.pos += rows;
+
+    if speculative {
+        let checkpoint = BonsaiSpecStepCheckpoint {
+            prev_pos: pos0,
+            batch_rows: rows,
+            layers: layer_traces,
+        };
+        let all_logits = match model.lm_head_rows(
+            backend,
+            &x,
+            rows,
+            &model.output_norm,
+            stream_lm_head,
+            local_lm_quant,
+        ) {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = state.rollback_speculative(checkpoint, 0);
+                return Err(err);
+            }
+        };
+        return Ok(ForwardTokenOutput {
+            hidden: x,
+            logits: all_logits,
+            activation_digest: None,
+            logit_digest: None,
+            checkpoint: Some(checkpoint),
+        });
+    }
 
     let last_hidden = x[(rows - 1) * d..rows * d].to_vec();
     let logits = model.lm_head_rows(
@@ -8866,7 +9076,45 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
         }
         TokenMathMode::Platform => None,
     };
-    Ok(ForwardTokenOutput { hidden: last_hidden, logits, activation_digest, logit_digest })
+    Ok(ForwardTokenOutput {
+        hidden: last_hidden,
+        logits,
+        activation_digest,
+        logit_digest,
+        checkpoint: None,
+    })
+}
+
+/// Forward `token_ids` (`1 <= T`) speculatively through all trunk layers in ONE packed multi-row
+/// pass per projection matrix (`1` shared `KskUpload`), returning ALL `T` final hidden states,
+/// ALL `T` target logit rows, and an exact division-free [`BonsaiSpecStepCheckpoint`] to commit
+/// `k_acc in 0..=T` tokens and roll back `k_acc..T`.
+///
+/// Transactionally atomic on error: if any projection fails (e.g., `StreamReject::Direct` on
+/// worker tamper), all mutated trunk layers are rolled back to `accepted = 0` before returning `Err`.
+pub fn forward_tokens_speculative<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    state: &mut BonsaiModelState,
+    token_ids: &[u32],
+    stream_lm_head: bool,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+) -> Result<SpeculativeForwardOutput, InferenceError> {
+    let out = forward_tokens_impl(
+        model,
+        backend,
+        state,
+        token_ids,
+        stream_lm_head,
+        local_lm_quant,
+        TokenMathMode::Platform,
+        true,
+    )?;
+    Ok(SpeculativeForwardOutput {
+        all_hidden: out.hidden,
+        all_logits: out.logits,
+        checkpoint: out.checkpoint.expect("speculative checkpoint"),
+    })
 }
 
 /// Forward `token_ids` through all trunk layers, updating `state` and returning `(last_hidden, logits)`.
@@ -8886,6 +9134,7 @@ pub fn forward_tokens<B: BonsaiProjectionBackend>(
         stream_lm_head,
         local_lm_quant,
         TokenMathMode::Platform,
+        false,
     )?;
     Ok((out.hidden, out.logits))
 }
@@ -8909,6 +9158,7 @@ pub fn forward_tokens_verifiable<B: BonsaiProjectionBackend>(
         stream_lm_head,
         local_lm_quant,
         TokenMathMode::Portable,
+        false,
     )?;
     Ok((
         out.hidden,
@@ -8964,18 +9214,25 @@ pub fn forward_mtp<B: BonsaiProjectionBackend>(
         return Err(engine_err("MTP block must be full attention"));
     };
     let step_res = (|| -> Result<(Vec<f32>, Vec<f32>), InferenceError> {
-        let attn_out = run_full_attention_mixer(model, backend, attn, kv, &xn1, rows, pos0)?;
-        let h1: Vec<f32> = fused.iter().zip(attn_out.iter()).map(|(&a, &b)| a + b).collect();
-
-        let xn2 = rmsnorm_rows(&h1, &mtp.block.post_attention_norm, rows, d, cfg.rms_norm_eps)?;
-        let [gt, up] = run_fused_projection(model, backend, &mtp.block.ffn_gate_up, &xn2, rows)?;
-        let act: Vec<f32> = gt
-            .iter()
-            .zip(up.iter())
-            .map(|(&g, &u)| (silu_f64(f64::from(g)) * f64::from(u)) as f32)
-            .collect();
-        let dn = run_projection(model, backend, &mtp.block.ffn_down, &act, rows)?;
-        let mtp_hidden: Vec<f32> = h1.iter().zip(dn.iter()).map(|(&a, &b)| a + b).collect();
+        let attn_out = run_full_attention_mixer_mode(
+            model,
+            backend,
+            attn,
+            kv,
+            &xn1,
+            rows,
+            pos0,
+            TokenMathMode::Platform,
+        )?;
+        let mtp_hidden = run_layer_ffn_tail_mode(
+            model,
+            backend,
+            &mtp.block,
+            &fused,
+            &attn_out,
+            rows,
+            TokenMathMode::Platform,
+        )?;
 
         let last = &mtp_hidden[(rows - 1) * d..rows * d];
         let logits = model.lm_head_rows(
@@ -9101,9 +9358,11 @@ pub fn generate_greedy<B: BonsaiProjectionBackend>(
     })
 }
 
-/// Multi-token greedy generation whose every emitted token is reproducible bit-for-bit by an
-/// independent party using the same model bytes, prompt and [`VerifiableTokenMode`].
-pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
+/// Multi-token deterministic generation (greedy when `temperature_q16 == 0`, seeded Gumbel-max
+/// when `temperature_q16 > 0`) producing a hash-chained `DRGVTOK2` [`VerifiablePassTranscript`]
+/// whose every emitted token is reproducible bit-for-bit by an independent verifier.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_sampled_verifiable<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
     prompt_tokens: &[u32],
@@ -9111,13 +9370,28 @@ pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
     cfg: &BonsaiRunConfig,
     local_lm_quant: Option<(ScaleQuantMode, u8)>,
     mode: VerifiableTokenMode,
+    seed_32b: [u8; 32],
+    temperature_q16: u32,
 ) -> Result<VerifiableGenerationResult, InferenceError> {
     cfg.validate()?;
     mode.validate_lm_head(cfg.stream_lm_head, local_lm_quant, false)?;
-    let mut state = BonsaiModelState::new_chunkbuf(&model.config, cfg.try_chunk_buf_config()?);
+    let chunk_cfg = cfg.try_chunk_buf_config()?;
+    let effective_lm_quant = if cfg.stream_lm_head {
+        (ScaleQuantMode::ColMaxNorm7, cfg.act_bits)
+    } else {
+        local_lm_quant.expect("validate_lm_head guarantees Some when !stream_lm_head")
+    };
+    let model_plan_digest =
+        model.verifiable_model_plan_digest(mode, chunk_cfg, cfg.act_bits, effective_lm_quant);
+    let mut transcript = VerifiablePassTranscript::new(
+        model_plan_digest,
+        (temperature_q16 > 0).then_some(seed_32b),
+        temperature_q16,
+    );
+    let mut state = BonsaiModelState::new_chunkbuf(&model.config, chunk_cfg);
     let mut steps = Vec::with_capacity(max_new.max(1));
-    let mut token_proofs = Vec::with_capacity(max_new);
     let t_step = Instant::now();
+    let pos0 = state.pos as u64;
     let (_, mut logits, activation_digest, logit_digest) = forward_tokens_verifiable(
         model,
         backend,
@@ -9135,24 +9409,27 @@ pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
     });
     let mut generated = Vec::with_capacity(max_new);
     if max_new > 0 {
-        let mut next = argmax_f32(&logits);
+        let prompt_last = *prompt_tokens.last().expect("prompt_tokens validated non-empty");
+        let mut next = sample_verifiable_token(&logits, &seed_32b, 0, temperature_q16);
         generated.push(next);
-        token_proofs.push(VerifiableTokenProof { token_id: next, activation_digest, logit_digest });
-        for _ in 1..max_new {
+        transcript.push_pass(pos0, prompt_last, activation_digest, logit_digest, next);
+        for step_idx in 1..max_new {
             let t_step = Instant::now();
+            let step_pos = state.pos as u64;
+            let input_token = next;
             let (_, step_logits, activation_digest, logit_digest) = forward_tokens_verifiable(
                 model,
                 backend,
                 &mut state,
-                &[next],
+                &[input_token],
                 mode,
                 cfg.stream_lm_head,
                 local_lm_quant,
             )?;
             logits = step_logits;
-            next = argmax_f32(&logits);
+            next = sample_verifiable_token(&logits, &seed_32b, step_idx as u64, temperature_q16);
             generated.push(next);
-            token_proofs.push(VerifiableTokenProof { token_id: next, activation_digest, logit_digest });
+            transcript.push_pass(step_pos, input_token, activation_digest, logit_digest, next);
             steps.push(BonsaiStepReport {
                 rows: 1,
                 emitted: 1,
@@ -9170,6 +9447,7 @@ pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
     let mut all_ids = prompt_tokens.to_vec();
     all_ids.extend_from_slice(&generated);
     let text = model.decode_tokens_lossy(&all_ids);
+    let token_proofs = transcript.passes.clone();
     Ok(VerifiableGenerationResult {
         generation: BonsaiGenerationResult {
             prompt_tokens: prompt_tokens.to_vec(),
@@ -9180,7 +9458,32 @@ pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
             steps,
         },
         token_proofs,
+        transcript,
     })
+}
+
+/// Multi-token greedy generation whose every emitted token is reproducible bit-for-bit by an
+/// independent party using the same model bytes, prompt and [`VerifiableTokenMode`].
+pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    prompt_tokens: &[u32],
+    max_new: usize,
+    cfg: &BonsaiRunConfig,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+    mode: VerifiableTokenMode,
+) -> Result<VerifiableGenerationResult, InferenceError> {
+    generate_sampled_verifiable(
+        model,
+        backend,
+        prompt_tokens,
+        max_new,
+        cfg,
+        local_lm_quant,
+        mode,
+        [0u8; 32],
+        0,
+    )
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -9509,13 +9812,25 @@ pub(crate) mod tests {
         assert_eq!(a.token_proofs.len(), max_new);
         assert_eq!(a.generation.generated_tokens.len(), max_new);
         assert_eq!(a.token_proofs, b.token_proofs, "per-token activation/logit commitments must be bit-identical");
+        assert_eq!(a.transcript, b.transcript, "chained DRGVTOK2 transcripts must be bit-identical");
+        assert_eq!(a.transcript.verify().unwrap(), a.transcript.final_pass_digest);
         assert_eq!(a.generation.generated_tokens, b.generation.generated_tokens);
         assert_eq!(
             a.generation.final_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             b.generation.final_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         );
-        for (p, &t) in a.token_proofs.iter().zip(&a.generation.generated_tokens) {
+        for (i, (p, &t)) in a.token_proofs.iter().zip(&a.generation.generated_tokens).enumerate() {
             assert_eq!(p.token_id, t);
+            assert!(p.verify_digest(), "pass {i} digest must verify under DRGVTOK2");
+            if i == 0 {
+                assert_eq!(p.prev_pass_digest, [0u8; 32]);
+                assert_eq!(p.pos, 0);
+                assert_eq!(p.input_token, *prompt.last().unwrap());
+            } else {
+                assert_eq!(p.prev_pass_digest, a.token_proofs[i - 1].pass_digest);
+                assert_eq!(p.pos, (prompt.len() + i - 1) as u64);
+                assert_eq!(p.input_token, a.token_proofs[i - 1].token_id);
+            }
         }
         // Each pass commits to a different prefix, so no digest repeats across tokens.
         let mut digests: Vec<[u8; 32]> = a.token_proofs.iter().map(|p| p.activation_digest).collect();
@@ -9526,16 +9841,190 @@ pub(crate) mod tests {
         assert!(b.generation.stats.packed_queries > 0);
         assert_eq!(a.generation.stats.packed_queries, 0);
 
+        // Tamper controls on DRGVTOK2 transcript verification: breaking any link or field fails.
+        for tamper in 0..7u8 {
+            let mut bad = a.transcript.clone();
+            match tamper {
+                0 => bad.passes[1].prev_pass_digest[0] ^= 1,
+                1 => bad.passes[0].model_plan_digest[0] ^= 1,
+                2 => bad.passes[1].pos = bad.passes[0].pos,
+                3 => bad.passes[1].input_token ^= 1,
+                4 => bad.passes[1].token_id ^= 1,
+                5 => bad.passes[1].pass_digest[0] ^= 1,
+                _ => bad.final_pass_digest[0] ^= 1,
+            }
+            assert!(bad.verify().is_err(), "tamper case {tamper} went undetected");
+        }
+
         // Negative control: one ternary step in one layer-0 `ffn_down` weight of the second
-        // instance must change every activation commitment from the prompt pass on.
+        // instance must change model_plan_digest, every activation commitment, and every pass_digest.
         let mut model_c = synth_verifiable_model(0xB05A_7E57);
         perturb_one_ptq1_trit(&mut model_c.layers[0].ffn_down);
         assert_ne!(model_c.layers[0].ffn_down.raw_blocks, model_a.layers[0].ffn_down.raw_blocks);
         let c = verifiable_run_packed(&model_c, &prompt, max_new);
+        assert_ne!(a.transcript.model_plan_digest, c.transcript.model_plan_digest);
+        assert_ne!(a.transcript.final_pass_digest, c.transcript.final_pass_digest);
         for (i, (pa, pc)) in a.token_proofs.iter().zip(&c.token_proofs).enumerate() {
             assert_ne!(pa.activation_digest, pc.activation_digest, "pass {i} missed a one-trit weight change");
             assert_ne!(pa.logit_digest, pc.logit_digest, "pass {i} logits missed a one-trit weight change");
+            assert_ne!(pa.pass_digest, pc.pass_digest, "pass {i} pass_digest missed a one-trit weight change");
         }
+    }
+
+    #[test]
+    fn verifiable_sampled_transcript_cross_backend_bit_exact_and_non_rerollable() {
+        let prompt = [1u32, 5, 11, 23];
+        let max_new = 4;
+        let seed_a = [0xA5u8; 32];
+        let seed_b = [0x5Au8; 32];
+        let temp_q16 = 65_536u32; // T = 1.0 exact
+        let model_a = synth_verifiable_model(0xB05A_5A11);
+        let model_b = synth_verifiable_model(0xB05A_5A11);
+
+        let cfg_unpacked = verifiable_run_cfg(0, false);
+        let local_lm = Some((ScaleQuantMode::ColMaxNorm7, cfg_unpacked.act_bits));
+        let run_unpacked = |seed: [u8; 32]| {
+            let mut be = InProcessStreamReinsPireBackend::new(cfg_unpacked.clone());
+            be.prepare_all_parallel(&model_a.trunk_weights()).unwrap();
+            generate_sampled_verifiable(
+                &model_a,
+                &mut be,
+                &prompt,
+                max_new,
+                &cfg_unpacked,
+                local_lm,
+                VerifiableTokenMode::ChunkBuf,
+                seed,
+                temp_q16,
+            )
+            .unwrap()
+        };
+        let cfg_packed = verifiable_run_cfg(8, true);
+        let run_packed = |seed: [u8; 32]| {
+            let mut be = InProcessStreamReinsPireBackend::new(cfg_packed.clone());
+            let mut weights = model_b.trunk_weights();
+            weights.push(&model_b.lm_head);
+            be.prepare_packed_all_parallel(&weights, 8).unwrap();
+            generate_sampled_verifiable(
+                &model_b,
+                &mut be,
+                &prompt,
+                max_new,
+                &cfg_packed,
+                None,
+                VerifiableTokenMode::ChunkBuf,
+                seed,
+                temp_q16,
+            )
+            .unwrap()
+        };
+
+        let a = run_unpacked(seed_a);
+        let b = run_packed(seed_a);
+        assert_eq!(a.generation.generated_tokens, b.generation.generated_tokens);
+        assert_eq!(a.transcript, b.transcript);
+        assert_eq!(a.transcript.sampling_seed, Some(seed_a));
+        assert_eq!(a.transcript.temperature_q16, temp_q16);
+        assert_eq!(a.transcript.verify().unwrap(), a.transcript.final_pass_digest);
+
+        // Changing seed preserves pass-0 activation & logit digests and model_plan_digest,
+        // while binding any diverged draw into the DRGVTOK2 chain tip.
+        let c = run_unpacked(seed_b);
+        assert_eq!(a.transcript.model_plan_digest, c.transcript.model_plan_digest);
+        assert_eq!(a.token_proofs[0].activation_digest, c.token_proofs[0].activation_digest);
+        assert_eq!(a.token_proofs[0].logit_digest, c.token_proofs[0].logit_digest);
+        assert_eq!(c.transcript.verify().unwrap(), c.transcript.final_pass_digest);
+        assert_ne!(
+            a.generation.generated_tokens, c.generation.generated_tokens,
+            "distinct VRF seeds should not reroll identical multi-token trajectories at T=1.0"
+        );
+        assert_ne!(a.transcript.final_pass_digest, c.transcript.final_pass_digest);
+    }
+
+    #[test]
+    fn forward_tokens_speculative_unified_partial_rollback_and_atomic_error_rollback() {
+        let mut seed = 0x59EC_0001u64;
+        let model = synth_bonsai_model(false, &mut seed);
+        let cfg = verifiable_run_cfg(8, false);
+        let local_lm = Some((ScaleQuantMode::ColMaxNorm7, cfg.act_bits));
+        let prompt = [1u32, 3, 5, 7, 9, 11]; // 6 tokens: batch of 4 crosses W=8 ChunkBuf flush!
+        let cand = [2u32, 4, 6, 8];
+
+        // 1. Both ChunkBuf and ExactFp32 speculative rollbacks match sequential forward bit-for-bit
+        //    across every k_acc in 0..=cand.len(), including across a W=8 chunk flush boundary.
+        for use_exact in [false, true] {
+            let mut be = ClearFp32Backend::default();
+            let mut base_state = if use_exact {
+                BonsaiModelState::new_exact_fp32(&model.config)
+            } else {
+                BonsaiModelState::new_chunkbuf(&model.config, cfg.chunk_buf_config())
+            };
+            forward_tokens(&model, &mut be, &mut base_state, &prompt, false, local_lm).unwrap();
+
+            for k_acc in 0..=cand.len() {
+                let mut spec_state = base_state.clone();
+                let spec_out = forward_tokens_speculative(
+                    &model,
+                    &mut be,
+                    &mut spec_state,
+                    &cand,
+                    false,
+                    local_lm,
+                )
+                .unwrap();
+                spec_state.rollback_speculative(spec_out.checkpoint, k_acc).unwrap();
+
+                let mut seq_state = base_state.clone();
+                for &tok in &cand[..k_acc] {
+                    forward_tokens(&model, &mut be, &mut seq_state, &[tok], false, local_lm).unwrap();
+                }
+                assert!(
+                    spec_state.state_bit_eq(&seq_state, true),
+                    "use_exact={use_exact} k_acc={k_acc}: unified speculative rollback diverged from sequential"
+                );
+                if k_acc > 0 {
+                    let v = model.config.vocab_size;
+                    let (_, seq_logits) = forward_tokens(
+                        &model,
+                        &mut be,
+                        &mut base_state.clone(),
+                        &cand[..k_acc],
+                        false,
+                        local_lm,
+                    )
+                    .unwrap();
+                    let spec_logits = &spec_out.all_logits[(k_acc - 1) * v..k_acc * v];
+                    let sb: Vec<u32> = spec_logits.iter().map(|x| x.to_bits()).collect();
+                    let qb: Vec<u32> = seq_logits.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(sb, qb, "use_exact={use_exact} k_acc={k_acc}: speculative logits mismatch");
+                }
+            }
+        }
+
+        // 2. Atomic error rollback on mid-trunk StreamReject::Direct leaves state bit-identical
+        //    with zero secret-key reads.
+        let mut be = InProcessStreamReinsPireBackend::new(cfg.clone());
+        be.prepare_packed_all_parallel(&model.trunk_weights(), 8).unwrap();
+        let mut state = BonsaiModelState::new_chunkbuf(&model.config, cfg.chunk_buf_config());
+        forward_tokens(&model, &mut be, &mut state, &prompt, false, local_lm).unwrap();
+        let before = state.clone();
+        let sk_before = be.stats().sk_reads;
+        be.set_detailed_fault_for_test(Some(InProcessFaultInjection {
+            target_weight: Some(model.layers[2].ffn_down.name.clone()),
+            target_query_1based: None,
+            mode: InProcessFaultMode::CorruptBStarPacking { row: 2, col: 3, delta: 1 },
+        }));
+        let err = forward_tokens_speculative(&model, &mut be, &mut state, &cand, false, local_lm)
+            .expect_err("corrupted layer-2 ffn_down must fail");
+        assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)), "{err:?}");
+        assert_eq!(be.stats().rejected_queries, 1, "faulted projection must be rejected pre-decrypt");
+        assert_eq!(be.stats().rejected_sk_reads, 0, "faulted projection must perform 0 sk reads");
+        assert_eq!(
+            be.stats().sk_reads,
+            sk_before + 11,
+            "only the 11 honest projections before layer-2 ffn_down may touch sk"
+        );
+        assert!(state.state_bit_eq(&before, true), "atomic error rollback must restore exact pre-step state");
     }
 
     #[test]

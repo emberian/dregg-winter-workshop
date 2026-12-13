@@ -309,6 +309,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --keypair "${AUTH_KP}" \
         --model-id 1 \
         --merkle-root-hex "${MATRIX_ROOT}" \
+        --weights "${MATRIX_WEIGHTS}" \
         --dim-m "${MATRIX_ROWS}" --dim-k 5120 --dim-n 128 \
         --creator "${TREASURY_PK}" \
         --royalty-bps 0

@@ -1,13 +1,13 @@
 //! Compiler translating every algebraic verification equation of the parent `SpineStep`
 //! (`SimdWordAndCo`, `KeccakCo`, `SelfShoutCo`, `UnifiedStepCo` including `BinExtShout`,
-//! `RingFrobGkr`, `Radix4FftGkr`, `RefillEval`, `TranscriptCheckSpec`, and `BinPcs::verify`)
+//! `RingFrobGkr`, `Radix4FftGkr`, `TranscriptCheckSpec`, `SqueezeCheckSpec`, and `BinPcs::verify_bound`)
 //! into a static multi-bank [`EvalVmProgram`].
 
 use std::collections::{BTreeMap, HashMap};
 
 use dsig_binfield::pcs::{Subspaces, dual_y_frob_tables};
 use dsig_binfield::{BinExt, GF2_64};
-use dsig_field::keccak::{DOMAIN_TRANSCRIPT, RATE};
+use dsig_field::keccak::DOMAIN_DUPLEX;
 use dsig_slab::word_ops::{ShiftOp, WordSystem};
 use dsig_slab::{Layout, SegId};
 
@@ -22,7 +22,7 @@ use crate::ring_frob_gkr::{RF_FROB_COUNT, RF_I_VARS, RF_LAYER_WIRES, RF_WORD_VAR
 use crate::stmt::STEP_STMT_WORDS;
 use crate::structured::{LaneRef, RowBinExtRegion, StructWordRegion};
 use crate::transcript_tape::{
-    CAP_WORDS, HK_WORDS, RATE_WORDS, TranscriptCheckSpec, WitnessElemKind,
+    BLOCK_WORDS, PAD_TOP_WORD, RATE_WORDS, WitnessElemKind,
 };
 use crate::unified::UnifiedStepSpec;
 use crate::vm::{EvalVmBuilder, EvalVmGeometry, EvalVmProgram, SlotId};
@@ -519,8 +519,11 @@ pub fn compile_parent_verifier_vm(
             let b0_hi: Vec<SlotId> = (0..q_bits).map(|u| vm.const_gf64(basis0[u + 1])).collect();
             let b1_lo: Vec<SlotId> = (0..q_bits).map(|u| vm.const_gf64(basis1[u])).collect();
             let a_dot = vm.dot(&rho_j, &b0_hi);
-            let a_val = vm.xor(r_u0, a_dot);
-            let b_val = vm.dot(&rho_j, &b1_lo);
+            let o0 = vm.const_gf64(subs.twiddle(step0, 0));
+            let a_val = vm.sum_xor(&[r_u0, a_dot, o0]);
+            let b_dot = vm.dot(&rho_j, &b1_lo);
+            let o1 = vm.const_gf64(subs.twiddle(step1, 0));
+            let b_val = vm.xor(b_dot, o1);
             let k_c = vm.const_gf64(basis0[0]);
             let u1_k = vm.mul(r_u1, k_c);
             let b_u1 = vm.xor(b_val, r_u1);
@@ -555,44 +558,6 @@ pub fn compile_parent_verifier_vm(
         (r_coeffs, v_cur)
     };
 
-    // 4e. `RefillEvalSpec`:
-    //   - Pin THIS step's own `re_*_loc` witness slots (`eta == uni_tr_eta`, `rho_kl == uni_rho[11..25]`),
-    //     whose `(c_pad_sum, w_out_refill, w_a_sum)` feed section `4f` & `4g(ix)` below;
-    //   - Compute `re_linear_target` for the PARENT proof from `slots.par_re_*`!
-    let re_spec = spec.refill_eval.as_ref().expect("step refill_eval spec");
-    let re_eta_slot = SumcheckMap::slot_of(slots.re_eta_loc.0, slots.re_eta_loc.1);
-    let re_rho_kl_slots: Vec<SlotId> = slots
-        .re_rho_kl_locs
-        .iter()
-        .map(|&(l, s)| SumcheckMap::slot_of(l, s))
-        .collect();
-    let re_c_pad_sum_slot = SumcheckMap::slot_of(slots.re_c_pad_sum_loc.0, slots.re_c_pad_sum_loc.1);
-    let re_w_out_refill_slot = SumcheckMap::slot_of(slots.re_w_out_refill_loc.0, slots.re_w_out_refill_loc.1);
-    let re_w_a_sum_slot = SumcheckMap::slot_of(slots.re_w_a_sum_loc.0, slots.re_w_a_sum_loc.1);
-
-    vm.assert_eq_if_nz(re_eta_slot, slots.uni_tr_eta);
-    for (u, &rk) in re_rho_kl_slots.iter().enumerate() {
-        vm.assert_eq_if_nz(rk, uni_rho[11 + u]);
-    }
-    let re_linear_target = {
-        let mut msg = Vec::with_capacity(1 + STEP_KECCAK_LOG_INSTANCES + 6);
-        msg.push(slots.par_re_eta);
-        msg.extend_from_slice(&slots.par_re_rho_kl);
-        msg.push(slots.par_re_c_pad_sum);
-        msg.push(slots.par_re_w_out_refill);
-        msg.push(slots.par_re_w_a_sum);
-        msg.push(slots.par_re_c_pad_sum);
-        msg.push(slots.par_re_w_out_refill);
-        msg.push(slots.par_re_w_a_sum);
-        let mut bp_vec = Vec::with_capacity(msg.len());
-        let mut bp = vm.one();
-        for _ in 0..msg.len() {
-            bp_vec.push(bp);
-            bp = vm.mul(bp, slots.re_beta_re);
-        }
-        vm.dot(&bp_vec, &msg)
-    };
-
     // 4f. Inner sumcheck batching powers (`alpha_in^k`) and scalar target (`uni_inner` init).
     let mut a_cur = vm.one();
     let mut next_a = |vm: &mut EvalVmBuilder| -> SlotId {
@@ -610,7 +575,6 @@ pub fn compile_parent_verifier_vm(
     let sc_rf = next_a(&mut vm);
     let sc_fft_cw = next_a(&mut vm);
     let sc_fft_coeffs = next_a(&mut vm);
-    let sc_re = next_a(&mut vm);
     let sc_tr = next_a(&mut vm);
     let sc_sq = if spec.squeeze.is_some() { Some(next_a(&mut vm)) } else { None };
 
@@ -627,12 +591,8 @@ pub fn compile_parent_verifier_vm(
     let ts_spec = spec.transcript.as_ref().expect("step transcript spec");
     let zeta = slots.uni_tr_zeta;
     let eta = slots.uni_tr_eta;
-    let refill_scale = slots.uni_tr_refill_scale;
-    let z7 = vm.pow_ext(zeta, 7);
-    let z8 = vm.pow_ext(zeta, 8);
-    let z135 = vm.pow_ext(zeta, 135);
-    let z136 = vm.pow_ext(zeta, RATE as u64);
-    let z280 = vm.pow_ext(zeta, 280);
+    let z5 = vm.pow_ext(zeta, 5);
+    let z16 = vm.pow_ext(zeta, 16);
 
     {
         let mut target_a = Vec::with_capacity(32);
@@ -769,8 +729,8 @@ pub fn compile_parent_verifier_vm(
         target_a.push(sc_dyn);
         target_b.push(dyn_sum);
 
-        // `BinExtShout`, `RingFrobGkr`, `Radix4FftGkr`, `RefillEval`.
-        target_a.extend_from_slice(&[sc_bs_arena, sc_bs_val, sc_bs_ind, sc_rf, sc_fft_cw, sc_fft_coeffs, sc_re]);
+        // `BinExtShout`, `RingFrobGkr`, `Radix4FftGkr`.
+        target_a.extend_from_slice(&[sc_bs_arena, sc_bs_val, sc_bs_ind, sc_rf, sc_fft_cw, sc_fft_coeffs]);
         target_b.extend_from_slice(&[
             slots.bs_t_val,
             slots.bs_read,
@@ -778,67 +738,56 @@ pub fn compile_parent_verifier_vm(
             rf_linear_target,
             slots.r4fft_cw_val,
             r4fft_coeffs_val,
-            re_linear_target,
         ]);
 
-        // `TranscriptCheckSpec::eval_public_target` (when `const_bytes_table` is `Some`, constant bytes
-        // are pinned in committed LHS -> ZERO `hash_bytes_zeta` on `const_runs` here!).
+        // `TranscriptCheckSpec::eval_public_target` (word duplex: `C_const ^ C_pad`).
         #[cfg(test)]
         eprintln!("[VM-PROF] after 4f-regions (before tr_pub): {}", vm.usage_summary());
-        let c_stream_const = if ts_spec.const_bytes_table.is_some() {
+        let c_const = if ts_spec.const_words_table.is_some() {
             vm.zero()
         } else {
-            let const_spans = TranscriptCheckSpec::coalesce_const_runs(&ts_spec.const_runs);
-            let mut by_bytes: BTreeMap<&[u8], Vec<(usize, usize, usize)>> = BTreeMap::new();
-            for sp in &const_spans {
-                by_bytes.entry(sp.bytes.as_slice()).or_default().push((sp.offset, sp.byte_stride, sp.count));
-            }
-            let mut cs_a = Vec::with_capacity(by_bytes.len());
-            let mut cs_b = Vec::with_capacity(by_bytes.len());
-            for (bytes, spans) in by_bytes {
-                let h_b = vm.hash_bytes_zeta(bytes, zeta);
-                let mut sum_z = Vec::with_capacity(spans.len());
-                for (off, stride, count) in spans {
-                    let z_off = vm.pow_ext(zeta, off as u64);
-                    let term = if count == 1 {
-                        z_off
-                    } else {
-                        let z_st = vm.pow_ext(zeta, stride as u64);
-                        let gs = vm.geom_sum(z_st, count);
-                        vm.mul(z_off, gs)
-                    };
-                    sum_z.push(term);
+            let mut ca = Vec::new();
+            let mut cb = Vec::new();
+            for (off, words) in &ts_spec.const_runs {
+                for (i, &w) in words.iter().enumerate() {
+                    if w != 0 {
+                        ca.push(vm.pow_ext(zeta, (*off + i) as u64));
+                        cb.push(vm.const_gf64(GF2_64(w)));
+                    }
                 }
-                let z_tot = vm.sum_xor(&sum_z);
-                cs_a.push(z_tot);
-                cs_b.push(h_b);
             }
-            vm.dot(&cs_a, &cs_b)
+            vm.dot(&ca, &cb)
         };
 
-        let h_sqz = vm.hash_bytes_zeta(b"squeeze", zeta);
-        let c_1c = vm.const_gf64(GF2_64(DOMAIN_TRANSCRIPT as u64));
-        let c_80_byte = vm.const_gf64(GF2_64(0x80));
-        let c_80 = vm.mul(c_80_byte, z135);
-        let c_1c_sqz = vm.xor(c_1c, h_sqz);
-        let eta_gsum = vm.geom_sum(eta, ts_spec.t_refill);
-        let c_pad = vm.dot(&[c_1c_sqz, c_80], &[re_c_pad_sum_slot, eta_gsum]);
-
-        let refill_runs = TranscriptCheckSpec::coalesce_refill_runs(&ts_spec.refills);
-        let mut sqz_terms = Vec::with_capacity(refill_runs.len());
-        for run in &refill_runs {
-            let z_off = vm.pow_ext(zeta, run.offset_0 as u64);
-            let t = if run.count == 1 {
-                z_off
+        let top_gsum = vm.geom_sum(z16, ts_spec.t_calls);
+        let eta_top = vm.mul(eta, top_gsum);
+        let c_top_w = vm.const_gf64(GF2_64(PAD_TOP_WORD));
+        let c_dom_w = vm.const_gf64(GF2_64(DOMAIN_DUPLEX as u64));
+        let mut dom_lo_terms = Vec::with_capacity(ts_spec.pad_runs.len());
+        let mut dom_hi_terms = Vec::with_capacity(ts_spec.pad_runs.len());
+        for r in &ts_spec.pad_runs {
+            let base = if r.k_words < BLOCK_WORDS {
+                vm.pow_ext(zeta, (16 * r.p_start + r.k_words) as u64)
             } else {
-                let z_st = vm.pow_ext(zeta, run.byte_stride as u64);
-                let gs = vm.geom_sum(z_st, run.count);
-                vm.mul(z_off, gs)
+                vm.pow_ext(z16, r.p_start as u64)
             };
-            sqz_terms.push(t);
+            let term = if r.count == 1 {
+                base
+            } else {
+                let step = vm.pow_ext(z16, r.p_stride as u64);
+                let gs = vm.geom_sum(step, r.count);
+                vm.mul(base, gs)
+            };
+            if r.k_words < BLOCK_WORDS {
+                dom_lo_terms.push(term);
+            } else {
+                dom_hi_terms.push(term);
+            }
         }
-        let c_sqz = vm.sum_xor(&sqz_terms);
-        let tr_pub_target = vm.dot(&[vm.one(), h_sqz, refill_scale], &[c_stream_const, c_sqz, c_pad]);
+        let dom_lo = vm.sum_xor(&dom_lo_terms);
+        let dom_hi = vm.sum_xor(&dom_hi_terms);
+        let dom_inner = vm.fma(eta, dom_hi, dom_lo);
+        let tr_pub_target = vm.dot(&[vm.one(), c_top_w, c_dom_w], &[c_const, eta_top, dom_inner]);
 
         target_a.push(sc_tr);
         target_b.push(tr_pub_target);
@@ -847,8 +796,8 @@ pub fn compile_parent_verifier_vm(
         vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.uni_inner), uni_target);
         #[cfg(test)]
         eprintln!(
-            "[VM-PROF] after 4f (uni_inner_init; refill_runs={} wit_spans={}): {}",
-            refill_runs.len(),
+            "[VM-PROF] after 4f (uni_inner_init; pad_runs={} wit_spans={}): {}",
+            ts_spec.pad_runs.len(),
             ts_spec.witness_spans.len(),
             vm.usage_summary()
         );
@@ -1398,135 +1347,53 @@ pub fn compile_parent_verifier_vm(
             w_terms.push(vm.xor(w_cw, w_coeffs));
         }
 
-        // (viii) `RefillEvalSpec::eval_weight`.
-        {
-            let sc_seg = layout.segment(re_spec.scalar_seg);
-            let sc_sel = seg_selector_eq(&mut vm, layout, re_spec.scalar_seg, &uni_rho);
-            let sc_rho_lane = &uni_rho[SLOT_BIT_VARS + 3..sc_seg.vars];
-            let n_pins = 1 + re_spec.rho_kl_locs.len() + 3;
-            let mut bp_vec = Vec::with_capacity(n_pins + 3);
-            let mut bp = vm.one();
-            for _ in 0..(n_pins + 3) {
-                bp_vec.push(bp);
-                bp = vm.mul(bp, slots.re_beta_re);
-            }
-            let mut pin_locs = Vec::with_capacity(n_pins);
-            pin_locs.push(re_spec.eta_loc);
-            pin_locs.extend_from_slice(&re_spec.rho_kl_locs);
-            pin_locs.push(re_spec.c_pad_sum_loc);
-            pin_locs.push(re_spec.w_out_refill_loc);
-            pin_locs.push(re_spec.w_a_sum_loc);
-            let mut pa = Vec::with_capacity(n_pins);
-            let mut pb = Vec::with_capacity(n_pins);
-            for (idx, &(l, s)) in pin_locs.iter().enumerate() {
-                pa.push(vm.mul(bp_vec[idx], eq_uni_rho_slot3[s]));
-                pb.push(vm.eq_at_index(sc_rho_lane, l));
-            }
-            let sc_acc = vm.dot(&pa, &pb);
-
-            let d_seg = layout.segment(re_spec.data_seg);
-            let d_sel = seg_selector_eq(&mut vm, layout, re_spec.data_seg, &uni_rho);
-            let rho_k_10 = &uni_rho[SLOT_BIT_VARS..SLOT_BIT_VARS + 10];
-            let d_rho_hi = &uni_rho[SLOT_BIT_VARS + 10..d_seg.vars];
-            let zpk_hi = vm.eq_at_index(d_rho_hi, re_spec.zpk_lane_start >> 7);
-            let eqa_hi = vm.eq_at_index(d_rho_hi, re_spec.eq_a_lo_lane_start >> 7);
-
-            let w_pad = vm.geom_range_weight(slots.par_re_eta, rho_k_10, 0, re_spec.t_refill);
-            let w_out = vm.weighted_eq_shifted_range(slots.par_re_eta, rho_k_10, &slots.par_re_rho_kl, re_spec.t_abs, re_spec.t_refill);
-            let mut wa_a = Vec::with_capacity(re_spec.a_hi_runs.len());
-            let mut wa_b = Vec::with_capacity(re_spec.a_hi_runs.len());
-            for &(a_hi, ks, kc) in &re_spec.a_hi_runs {
-                let eq_hi = vm.eq_at_index(&slots.par_re_rho_kl[6..], a_hi);
-                let ep = vm.pow_ext(slots.par_re_eta, ks as u64);
-                let g = vm.geom_range_weight(slots.par_re_eta, rho_k_10, ks, kc);
-                wa_a.push(vm.mul(eq_hi, ep));
-                wa_b.push(g);
-            }
-            let w_a = vm.dot(&wa_a, &wa_b);
-            let zpk_part = vm.dot(&[bp_vec[n_pins], bp_vec[n_pins + 1]], &[w_pad, w_out]);
-            let eqa_hi_bp = vm.mul(eqa_hi, bp_vec[n_pins + 2]);
-            let data_acc = vm.dot(&[zpk_hi, eqa_hi_bp], &[zpk_part, w_a]);
-            let w_re_l = vm.mul(sc_re, beta_0_rho);
-            let w_re_r = vm.dot(&[sc_sel, d_sel], &[sc_acc, data_acc]);
-            let w_re = vm.mul(w_re_l, w_re_r);
-            w_terms.push(w_re);
-        }
-
-        // (ix) `TranscriptCheckSpec::eval_weight` + (x) `SqueezeCheckSpec::eval_weight`.
+        // (viii) Word-duplex `TranscriptCheckSpec::eval_weight` + (ix) `SqueezeCheckSpec::eval_weight`.
         #[cfg(test)]
-        eprintln!("[VM-PROF] after 4g(v..viii) (bshout+rf+fft+re): {}", vm.usage_summary());
+        eprintln!("[VM-PROF] after 4g(v..vii) (bshout+rf+fft): {}", vm.usage_summary());
         {
-            let full_w_bit = vm.h_zeta_full_word_bit_weight(zeta, rho_lo6);
             let k_sel_eq = seg_selector_eq(&mut vm, layout, ts_spec.keccak_seg, &uni_rho);
             let rho_kw = &uni_rho[6..11];
             let rho_kl = &uni_rho[11..11 + STEP_KECCAK_LOG_INSTANCES];
             let rho_kh = uni_rho[11 + STEP_KECCAK_LOG_INSTANCES];
 
             let eq_kw = vm.eq_table(rho_kw);
-            let mut z8_pows = Vec::with_capacity(RATE_WORDS);
-            let mut zp = vm.one();
-            for _ in 0..RATE_WORDS {
-                z8_pows.push(zp);
-                zp = vm.mul(zp, z8);
-            }
-            let rate_w_sum = vm.dot(&z8_pows, &eq_kw[..RATE_WORDS]);
-            let cap_w_sum = vm.dot(&z8_pows[..CAP_WORDS], &eq_kw[RATE_WORDS..RATE_WORDS + CAP_WORDS]);
-            let rate_factor = vm.mul(full_w_bit, rate_w_sum);
-            let psi_inner = vm.fma(z280, cap_w_sum, rate_w_sum);
-            let psi_factor = vm.mul(full_w_bit, psi_inner);
+            let g_blk = vm.geom_range_weight(zeta, &rho_kw[..4], 0, BLOCK_WORDS);
+            let block_w_sum = vm.mul_one_xor(g_blk, rho_kw[4]);
+            let rate_w_sum = vm.fma(eta, eq_kw[BLOCK_WORDS], block_w_sum);
 
             let (out_sel, in_sel) = vm.mul_split(k_sel_eq, rho_kh);
 
-            // 1a. Absorb stream `M[a]` (factor `sc_tr` ONCE across all `tr_terms`!).
-            let g_in = vm.geom_range_weight(z136, rho_kl, 0, ts_spec.t_abs);
-            let g_out = if ts_spec.t_abs > 1 {
-                let g = vm.geom_range_weight(z136, rho_kl, 0, ts_spec.t_abs - 1);
-                vm.mul(z136, g)
+            // 1. Duplex `M[p][0..17] = Input[p][0..17] ^ Output[p-1][0..17]`.
+            let g_in = vm.geom_range_weight(z16, rho_kl, 0, ts_spec.t_calls);
+            let g_out = if ts_spec.t_calls > 1 {
+                let g = vm.geom_range_weight(z16, rho_kl, 0, ts_spec.t_calls - 1);
+                vm.mul(z16, g)
             } else {
                 vm.zero()
             };
-            let mut tr_terms = Vec::with_capacity(16);
+            let mut tr_word_terms = Vec::with_capacity(16);
             let abs_r = vm.dot(&[in_sel, out_sel], &[g_in, g_out]);
-            tr_terms.push(vm.mul(rate_factor, abs_r));
+            tr_word_terms.push(vm.mul(rate_w_sum, abs_r));
 
-            // 1b. Tail block.
-            if ts_spec.tail_len > 0 {
-                let t_start = layout.word_range(ts_spec.tail_seg).start + ts_spec.tail_base_word;
-                let mut rem = ts_spec.tail_len;
-                let mut w_off = 0usize;
-                let mut zw = vm.pow_ext(zeta, (ts_spec.t_abs * RATE) as u64);
-                let mut ta = Vec::new();
-                let mut tb = Vec::new();
-                while rem > 0 {
-                    let take = rem.min(8);
-                    let bw = if take == 8 { full_w_bit } else { vm.h_zeta_partial_word_bit_weight(zeta, rho_lo6, take) };
-                    ta.push(vm.mul(zw, bw));
-                    tb.push(vm.eq_at_index(rho_hi20, t_start + w_off));
-                    rem -= take;
-                    w_off += 1;
-                    if rem > 0 {
-                        zw = vm.mul(zw, z8);
-                    }
-                }
-                tr_terms.push(vm.dot(&ta, &tb));
-            }
+            // 2. Witness spans (factor `limb5_factor` ONCE across all aligned `BinExtSlots` spans!).
+            let z2 = vm.pow_ext(zeta, 2);
+            let z3 = vm.pow_ext(zeta, 3);
+            let z4 = vm.pow_ext(zeta, 4);
+            let tr_limb5_factor = vm.dot(&[vm.one(), zeta, z2, z3, z4], &eq_rho_lo3[..5]);
 
-            // 1c. Witness spans (exact match of `WitnessSpan::eval_weight`, factoring `full_w_bit * limb_factor` ONCE!).
-            let z40 = vm.pow_ext(zeta, 40);
-            let limb_factor = vm.dot(&z8_pows[..5], &eq_rho_lo3[..5]);
-            let fw_lf = vm.mul(full_w_bit, limb_factor);
-            let mut span_full_single_by_blk: BTreeMap<usize, Vec<(usize, SlotId)>> = BTreeMap::new();
+            let mut span_single_by_blk: BTreeMap<usize, Vec<(usize, SlotId)>> = BTreeMap::new();
+            let mut span_raw_a: Vec<SlotId> = Vec::new();
+            let mut span_raw_b: Vec<SlotId> = Vec::new();
             let mut span_ext_a: Vec<SlotId> = Vec::new();
             let mut span_ext_b: Vec<SlotId> = Vec::new();
             let mut span_ext_sum_terms: Vec<SlotId> = Vec::new();
-            let mut span_other_terms: Vec<SlotId> = Vec::new();
             for sp in &ts_spec.witness_spans {
                 if sp.count == 0 {
                     continue;
                 }
-                let seg_start = layout.word_range(sp.seg).start + sp.base_word;
-                let z_off0 = vm.pow_ext(zeta, sp.stream_byte_offset as u64);
-                let z_step = if sp.count > 1 { vm.pow_ext(zeta, sp.stream_byte_stride as u64) } else { vm.one() };
+                let base_g0 = layout.word_range(sp.seg).start + sp.base_word;
+                let z_off0 = vm.pow_ext(zeta, sp.stream_word_offset as u64);
+                let z_step = if sp.count > 1 { vm.pow_ext(zeta, sp.stream_word_stride as u64) } else { vm.one() };
                 let sl = if sp.count > 1 {
                     debug_assert!(sp.stride_words.is_power_of_two());
                     sp.stride_words.trailing_zeros() as usize
@@ -1536,80 +1403,67 @@ pub fn compile_parent_verifier_vm(
                 let low_mask = (1usize << sl) - 1;
 
                 match sp.elem_kind {
-                    WitnessElemKind::RawBytes { byte_len } => {
-                        let mut rem = byte_len;
-                        let mut w_off = 0usize;
-                        let mut zw = z_off0;
-                        while rem > 0 {
-                            let take = rem.min(8);
-                            let base_g = seg_start + w_off;
-                            if sp.count == 1 && take == 8 {
-                                span_full_single_by_blk.entry(base_g >> 5).or_default().push((base_g & 31, zw));
+                    WitnessElemKind::RawWords { num_words } => {
+                        if sp.count == 1 {
+                            if num_words == 1 {
+                                span_single_by_blk.entry(base_g0 >> 5).or_default().push((base_g0 & 31, z_off0));
                             } else {
-                                let bw = if take == 8 { full_w_bit } else { vm.h_zeta_partial_word_bit_weight(zeta, rho_lo6, take) };
-                                let w_eq = if sp.count == 1 {
-                                    vm.eq_at_index(rho_hi20, base_g)
-                                } else {
-                                    let low_eq = vm.eq_at_index(&rho_hi20[..sl], base_g & low_mask);
-                                    let hi_g = vm.geom_range_weight(z_step, &rho_hi20[sl..], base_g >> sl, sp.count);
-                                    vm.mul(low_eq, hi_g)
-                                };
-                                let zw_bw = vm.mul(zw, bw);
-                                span_other_terms.push(vm.mul(zw_bw, w_eq));
+                                span_raw_a.push(z_off0);
+                                span_raw_b.push(vm.geom_range_weight(zeta, rho_hi20, base_g0, num_words));
                             }
-                            rem -= take;
-                            w_off += 1;
-                            if rem > 0 {
-                                zw = vm.mul(zw, z8);
+                        } else {
+                            let mut zw = z_off0;
+                            for w_off in 0..num_words {
+                                let bg = base_g0 + w_off;
+                                let low_eq = vm.eq_at_index(&rho_hi20[..sl], bg & low_mask);
+                                let hi_g = vm.geom_range_weight(z_step, &rho_hi20[sl..], bg >> sl, sp.count);
+                                span_raw_a.push(zw);
+                                span_raw_b.push(vm.mul(low_eq, hi_g));
+                                if w_off + 1 < num_words {
+                                    zw = vm.mul(zw, zeta);
+                                }
                             }
                         }
                     }
                     WitnessElemKind::BinExtSlots { num_exts } => {
-                        if (seg_start & 7) == 0 && sp.count == 1 {
+                        if (base_g0 & 7) == 0 && sp.count == 1 {
                             let g_slots = if num_exts == 1 {
-                                vm.eq_at_index(&rho_hi20[3..], seg_start >> 3)
+                                vm.eq_at_index(&rho_hi20[3..], base_g0 >> 3)
                             } else {
-                                vm.geom_range_weight(z40, &rho_hi20[3..], seg_start >> 3, num_exts)
+                                vm.geom_range_weight(z5, &rho_hi20[3..], base_g0 >> 3, num_exts)
                             };
                             span_ext_a.push(z_off0);
                             span_ext_b.push(g_slots);
-                        } else if (seg_start & 7) == 0 && sp.count > 1 && sl >= 3 {
+                        } else if (base_g0 & 7) == 0 && sp.count > 1 && sl >= 3 {
                             let mut za = Vec::with_capacity(num_exts);
                             let mut zb = Vec::with_capacity(num_exts);
                             let mut ze = z_off0;
                             for e in 0..num_exts {
-                                let slot_g = (seg_start >> 3) + e;
+                                let slot_g = (base_g0 >> 3) + e;
                                 let sl_slot = sl - 3;
                                 let low_s = vm.eq_at_index(&rho_hi20[3..3 + sl_slot], slot_g & ((1usize << sl_slot) - 1));
                                 let hi_s = vm.geom_range_weight(z_step, &rho_hi20[sl..], slot_g >> sl_slot, sp.count);
                                 za.push(ze);
                                 zb.push(vm.mul(low_s, hi_s));
                                 if e + 1 < num_exts {
-                                    ze = vm.mul(ze, z40);
+                                    ze = vm.mul(ze, z5);
                                 }
                             }
                             span_ext_sum_terms.push(vm.dot(&za, &zb));
                         } else {
-                            let mut ze = z_off0;
+                            let mut zw = z_off0;
                             for e in 0..num_exts {
-                                let mut zw = ze;
                                 for limb in 0..5usize {
-                                    let base_g = seg_start + e * 8 + limb;
+                                    let bg = base_g0 + e * 8 + limb;
                                     if sp.count == 1 {
-                                        span_full_single_by_blk.entry(base_g >> 5).or_default().push((base_g & 31, zw));
+                                        span_single_by_blk.entry(bg >> 5).or_default().push((bg & 31, zw));
                                     } else {
-                                        let low_eq = vm.eq_at_index(&rho_hi20[..sl], base_g & low_mask);
-                                        let hi_g = vm.geom_range_weight(z_step, &rho_hi20[sl..], base_g >> sl, sp.count);
-                                        let sp_l = vm.mul(zw, full_w_bit);
-                                        let sp_r = vm.mul(low_eq, hi_g);
-                                        span_other_terms.push(vm.mul(sp_l, sp_r));
+                                        let low_eq = vm.eq_at_index(&rho_hi20[..sl], bg & low_mask);
+                                        let hi_g = vm.geom_range_weight(z_step, &rho_hi20[sl..], bg >> sl, sp.count);
+                                        span_raw_a.push(zw);
+                                        span_raw_b.push(vm.mul(low_eq, hi_g));
                                     }
-                                    if limb + 1 < 5 {
-                                        zw = vm.mul(zw, z8);
-                                    }
-                                }
-                                if e + 1 < num_exts {
-                                    ze = vm.mul(ze, z40);
+                                    zw = vm.mul(zw, zeta);
                                 }
                             }
                         }
@@ -1621,12 +1475,12 @@ pub fn compile_parent_verifier_vm(
             }
             if !span_ext_sum_terms.is_empty() {
                 let ext_tot = vm.sum_xor(&span_ext_sum_terms);
-                tr_terms.push(vm.mul(fw_lf, ext_tot));
+                tr_word_terms.push(vm.mul(tr_limb5_factor, ext_tot));
             }
-            if !span_full_single_by_blk.is_empty() {
-                let mut ba = Vec::with_capacity(span_full_single_by_blk.len());
-                let mut bb = Vec::with_capacity(span_full_single_by_blk.len());
-                for (blk, items) in span_full_single_by_blk {
+            if !span_single_by_blk.is_empty() {
+                let mut ba = Vec::with_capacity(span_single_by_blk.len());
+                let mut bb = Vec::with_capacity(span_single_by_blk.len());
+                for (blk, items) in span_single_by_blk {
                     let hi_eq = vm.eq_at_index(&rho_hi20[5..], blk);
                     let mut by_lo: BTreeMap<usize, Vec<SlotId>> = BTreeMap::new();
                     for (lo, c) in items {
@@ -1641,23 +1495,21 @@ pub fn compile_parent_verifier_vm(
                     ba.push(hi_eq);
                     bb.push(vm.dot(&ia, &ib));
                 }
-                let single_tot = vm.dot(&ba, &bb);
-                tr_terms.push(vm.mul(full_w_bit, single_tot));
+                tr_word_terms.push(vm.dot(&ba, &bb));
             }
-            if !span_other_terms.is_empty() {
-                tr_terms.push(vm.sum_xor(&span_other_terms));
+            if !span_raw_a.is_empty() {
+                tr_word_terms.push(vm.dot(&span_raw_a, &span_raw_b));
             }
             #[cfg(test)]
             eprintln!("[VM-PROF]   tr after wit_spans: {}", vm.usage_summary());
 
-            // 1c'. Optional `P_PROG`-pinned `ConstBytesTable` (factored ONCE over `full_w_bit` & per `rem in 1..8`!).
-            if let Some(ct) = &ts_spec.const_bytes_table {
+            // 3. Optional `P_PROG`-pinned `ConstWordsTable`.
+            if let Some(ct) = &ts_spec.const_words_table {
                 let c_start = layout.word_range(ct.seg).start + ct.base_word;
                 let bb = ct.block_bits;
                 let hi_blk = vm.eq_at_index(&rho_hi20[bb..], c_start >> bb);
-                let mut full_a = Vec::with_capacity(ct.entries.len());
-                let mut full_b = Vec::with_capacity(ct.entries.len());
-                let mut rem_by_len: [Vec<(SlotId, SlotId)>; 8] = core::array::from_fn(|_| Vec::new());
+                let mut ct_a = Vec::with_capacity(ct.entries.len());
+                let mut ct_b = Vec::with_capacity(ct.entries.len());
                 #[cfg(test)]
                 let ct_occ_total: usize = ct.entries.iter().map(|e| e.occurrences.len()).sum();
                 for e in &ct.entries {
@@ -1674,102 +1526,25 @@ pub fn compile_parent_verifier_vm(
                         occ_terms.push(term);
                     }
                     let z_occ = vm.sum_xor(&occ_terms);
-                    let n_full = e.byte_len / 8;
-                    let rem = e.byte_len % 8;
-                    if n_full > 0 {
-                        let g = if n_full == 1 {
-                            vm.eq_at_index(&rho_hi20[..bb], e.word_offset)
-                        } else {
-                            vm.geom_range_weight(z8, &rho_hi20[..bb], e.word_offset, n_full)
-                        };
-                        full_a.push(z_occ);
-                        full_b.push(g);
-                    }
-                    if rem > 0 {
-                        let coeff = if n_full == 0 {
-                            z_occ
-                        } else {
-                            let zn = vm.pow_ext(z8, n_full as u64);
-                            vm.mul(z_occ, zn)
-                        };
-                        let eq_rem = vm.eq_at_index(&rho_hi20[..bb], e.word_offset + n_full);
-                        rem_by_len[rem].push((coeff, eq_rem));
-                    }
+                    let g = if e.word_len == 1 {
+                        vm.eq_at_index(&rho_hi20[..bb], e.word_offset)
+                    } else {
+                        vm.geom_range_weight(zeta, &rho_hi20[..bb], e.word_offset, e.word_len)
+                    };
+                    ct_a.push(z_occ);
+                    ct_b.push(g);
                 }
-                let mut ct_parts_a = Vec::with_capacity(8);
-                let mut ct_parts_b = Vec::with_capacity(8);
-                if !full_a.is_empty() {
-                    ct_parts_a.push(full_w_bit);
-                    ct_parts_b.push(vm.dot(&full_a, &full_b));
-                }
-                for (rem, pairs) in rem_by_len.into_iter().enumerate().skip(1) {
-                    if !pairs.is_empty() {
-                        let bw = vm.h_zeta_partial_word_bit_weight(zeta, rho_lo6, rem);
-                        let (ra, rb): (Vec<SlotId>, Vec<SlotId>) = pairs.into_iter().unzip();
-                        ct_parts_a.push(bw);
-                        ct_parts_b.push(vm.dot(&ra, &rb));
-                    }
-                }
-                let ct_acc = vm.dot(&ct_parts_a, &ct_parts_b);
-                tr_terms.push(vm.mul(hi_blk, ct_acc));
+                let ct_acc = vm.dot(&ct_a, &ct_b);
+                tr_word_terms.push(vm.mul(hi_blk, ct_acc));
                 #[cfg(test)]
-                eprintln!("[VM-PROF]   tr after const_bytes (entries={} occs={}): {}", ct.entries.len(), ct_occ_total, vm.usage_summary());
+                eprintln!("[VM-PROF]   tr after const_words (entries={} occs={}): {}", ct.entries.len(), ct_occ_total, vm.usage_summary());
             }
 
-            // 1d + 2. Refill terms (`re_w_a_sum`, `re_w_out_refill`, and coalesced `w_out_stream`!).
-            let g_sqz_in = vm.geom_range_weight(eta, rho_kl, ts_spec.t_abs, ts_spec.t_refill);
-            let in_ref_l = vm.mul(in_sel, psi_factor);
-            let in_ref_x = vm.xor(g_sqz_in, re_w_a_sum_slot);
-            let in_ref_r = vm.mul(refill_scale, in_ref_x);
-            let in_refill = vm.mul(in_ref_l, in_ref_r);
-            tr_terms.push(in_refill);
+            let tr_word_sum = vm.sum_xor(&tr_word_terms);
+            let tr_sc = vm.mul(sc_tr, beta_gf64_0);
+            w_terms.push(vm.mul(tr_sc, tr_word_sum));
 
-            let refill_runs = TranscriptCheckSpec::coalesce_refill_runs(&ts_spec.refills);
-            let mut wo_a = Vec::with_capacity(refill_runs.len());
-            let mut wo_b = Vec::with_capacity(refill_runs.len());
-            for run in &refill_runs {
-                let z_off = vm.pow_ext(zeta, run.offset_0 as u64);
-                let g = if run.count == 1 {
-                    vm.eq_at_index(rho_kl, ts_spec.t_abs + run.k_start)
-                } else {
-                    let z_st = vm.pow_ext(zeta, run.byte_stride as u64);
-                    vm.geom_range_weight(z_st, rho_kl, ts_spec.t_abs + run.k_start, run.count)
-                };
-                wo_a.push(z_off);
-                wo_b.push(g);
-            }
-            let w_out_stream = vm.dot(&wo_a, &wo_b);
-            let rf_z7 = vm.mul(rate_factor, z7);
-            let out_ref_l = vm.mul(out_sel, rf_z7);
-            let out_ref_r = vm.fma(refill_scale, re_w_out_refill_slot, w_out_stream);
-            let out_refill = vm.mul(out_ref_l, out_ref_r);
-            tr_terms.push(out_refill);
-
-            // `H_k` words (`HK_WORDS = 18`, stride `32` -> `sl = 5`, factored ONCE over `g_hk`!).
-            let hk_start = layout.word_range(ts_spec.hk_seg).start + ts_spec.hk_base_word;
-            let sl = ts_spec.hk_stride_words.trailing_zeros() as usize;
-            debug_assert_eq!(sl, 5);
-            debug_assert_eq!(hk_start & 31, 0);
-            let g_hk = vm.geom_range_weight(eta, &rho_hi20[sl..], hk_start >> sl, ts_spec.t_refill);
-            let mut hk_z_pows = Vec::with_capacity(HK_WORDS);
-            let mut hzp = vm.one();
-            for _ in 0..HK_WORDS {
-                hk_z_pows.push(hzp);
-                hzp = vm.mul(hzp, z8);
-            }
-            let hk_lo_dot = vm.dot(&hk_z_pows, &eq_rho_lo5[..HK_WORDS]);
-            let rs_z136 = vm.mul(refill_scale, z136);
-            let hk_l = vm.mul(full_w_bit, rs_z136);
-            let hk_r = vm.mul(hk_lo_dot, g_hk);
-            let hk_part = vm.mul(hk_l, hk_r);
-            tr_terms.push(hk_part);
-
-            let tr_sum = vm.sum_xor(&tr_terms);
-            w_terms.push(vm.mul(sc_tr, tr_sum));
-            #[cfg(test)]
-            eprintln!("[VM-PROF]   tr after refill+hk (before squeeze): {}", vm.usage_summary());
-
-            // (x) Optional `SqueezeCheckSpec::eval_weight`.
+            // (ix) Optional `SqueezeCheckSpec::eval_weight`.
             if let (Some(sq_spec), Some(sc_sq_val)) = (&spec.squeeze, sc_sq) {
                 let z_sq = slots.uni_sqz_zeta;
                 let mut z_sq_pows = Vec::with_capacity(RATE_WORDS);
@@ -1784,15 +1559,23 @@ pub fn compile_parent_verifier_vm(
                     prefix_kw[w + 1] = vm.xor(prefix_kw[w], prod);
                 }
 
-                // Group `refill_runs` by `used_words` so `prefix_kw[u]` is multiplied ONCE per distinct `u`!
+                // Group `call_runs` by `used_words` so `prefix_kw[u]` is multiplied ONCE per distinct `u`!
                 let mut by_uw: BTreeMap<usize, Vec<(SlotId, SlotId)>> = BTreeMap::new();
-                for r in &sq_spec.refill_runs {
+                for r in &sq_spec.call_runs {
                     let z_off = vm.pow_ext(z_sq, r.sqz_word_offset as u64);
                     let g = if r.count == 1 {
-                        vm.eq_at_index(rho_kl, sq_spec.t_abs + r.k_start)
+                        vm.eq_at_index(rho_kl, r.p_start)
                     } else {
                         let z_u = vm.pow_ext(z_sq, r.used_words as u64);
-                        vm.geom_range_weight(z_u, rho_kl, sq_spec.t_abs + r.k_start, r.count)
+                        let sl = r.p_stride.trailing_zeros() as usize;
+                        if sl == 0 {
+                            vm.geom_range_weight(z_u, rho_kl, r.p_start, r.count)
+                        } else {
+                            let low_mask = (1usize << sl) - 1;
+                            let low_e = vm.eq_at_index(&rho_kl[..sl], r.p_start & low_mask);
+                            let hi_g = vm.geom_range_weight(z_u, &rho_kl[sl..], r.p_start >> sl, r.count);
+                            vm.mul(low_e, hi_g)
+                        }
                     };
                     by_uw.entry(r.used_words).or_default().push((z_off, g));
                 }

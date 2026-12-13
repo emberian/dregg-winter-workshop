@@ -177,6 +177,7 @@ import PanZk.Bushel.VatProofs.CarrierInstances
 import PanZk.Bushel.VatProofs.CommonsMindSimulation
 import PanZk.Authmesh.OnionStampSlabEmit
 import PanZk.Authmesh.PoolSpendSlabEmit
+import PanZk.Authmesh.Pool5SpendSlabEmit
 import PanZk.Bushel.HolDerivExport
 import PanZk.ZkTls.ChaChaPolyEmit
 import PanZk.ZkTls.HkdfSha256Emit

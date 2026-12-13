@@ -268,12 +268,12 @@ pub struct SessionResponseClaim {
 }
 
 /// The reading of a template that prover and verifier share.
-struct TemplateReading {
+pub(crate) struct TemplateReading {
     /// The public byte runs of the record.
-    public: Vec<Range<usize>>,
-    head: HttpResponseHead,
+    pub(crate) public: Vec<Range<usize>>,
+    pub(crate) head: HttpResponseHead,
     /// The JSON value at the path, when a path is asked for.
-    value: Option<(Vec<u8>, JsonKind)>,
+    pub(crate) value: Option<(Vec<u8>, JsonKind)>,
 }
 
 impl TemplateReading {
@@ -287,7 +287,7 @@ impl TemplateReading {
 
 /// Read a response template. Without a `path` the body is only checked for its framing, and no
 /// JSON string may be hidden: nothing would say where the strings are.
-fn read_template(
+pub(crate) fn read_template(
     template: &[u8],
     hidden_header_values: &[Range<usize>],
     hidden_json_strings: &[Range<usize>],

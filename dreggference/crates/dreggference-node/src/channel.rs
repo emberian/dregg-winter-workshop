@@ -31,11 +31,12 @@ use dreggference_sdk::{
 };
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, spend_ticket_nonce, AnonPoolError, AnonPoolParams, AnonPoolState,
-    OpenAnonPoolTabArgs, PoolNullifierRecord, PoolOpenClaim, PoolSpendGate, PoolVaultState,
-    SparseAnonPoolTree,
+    OpenAnonPoolTabArgs, PoolNullifierRecord, PoolOpenClaim, PoolSpendGate, PoolTree,
+    PoolVaultState, SparseAnonPoolTree,
 };
+use dreggference_wire::pool_spend::{QuadStep, SparseQuadPoolTree, POOL_QUAD_DEPTH};
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
-use dreggference_wire::receipt::sha256;
+use dreggference_wire::receipt::{sha256, TabPayerProof};
 use dreggference_wire::tab_escrow::{
     OpenPqTabArgs, PoolTabTerms, TabEscrow, TabEscrowError, MAX_CLAIM_STEP_TICKS,
 };
@@ -257,8 +258,10 @@ pub struct PqTabPayer {
     payer: Address,
     worker: Address,
     tab: Address,
-    /// The `tab_id` ticks, queries and receipts of this escrow carry: `tab` itself, or the
-    /// pool-derived id of a pool-funded escrow.
+    /// The `tab_id` PayWord ticks (`DTIK0001`) and vouchers (`DVCH0001`) of this escrow carry:
+    /// `tab` itself for a direct escrow, or the pool-derived id of a pool-funded escrow. Queries,
+    /// `QAUTH`, and `StreamReceipt.tab` always carry [`Self::tab`] (`tab_pda`) so pool payers can
+    /// open `StreamReceipt.tab` with [`TabPayerProof::PqTab`] for the 10% slash finder share.
     payword_id: [u8; 32],
     /// Pool a pool-funded escrow spends from.
     pool_id: Option<[u8; 32]>,
@@ -440,10 +443,23 @@ impl PqTabPayer {
         })
     }
 
-    /// The `tab_id` this escrow's ticks, queries and receipts carry: [`Self::tab`], or the
-    /// pool-derived id of a pool-funded escrow.
+    /// The `tab_id` this escrow's PayWord ticks (`DTIK0001`) and vouchers (`DVCH0001`) carry:
+    /// [`Self::tab`], or the pool-derived id of a pool-funded escrow. Queries and `StreamReceipt.tab`
+    /// carry [`Self::tab`] (`tab_pda`) so pool payers satisfy `TabPayerProof` on slash.
     pub fn payword_id(&self) -> [u8; 32] {
         self.payword_id
+    }
+
+    /// `TabPayerProof::PqTab` opening [`Self::tab`] (`tab_pda`) to this escrow's payer
+    /// (`refund_owner` for a pool-funded escrow), unlocking the `10%` slash finder share in
+    /// `SETTLE_BOND_SLASH` and `INSTANT_SCAN_COLUMN_SLASH`.
+    pub fn tab_payer_proof(&self) -> TabPayerProof {
+        let (_, bump) = pq_tab_pda(&self.program, &self.payer, &self.open.nonce);
+        TabPayerProof::PqTab {
+            payer: *self.payer.as_array(),
+            nonce: self.open.nonce,
+            bump,
+        }
     }
 
     /// Bind this session to `path`, take its exclusive advisory lock, and write it there. Every
@@ -722,7 +738,7 @@ impl PqTabPayer {
         let m = r.m_rows as usize;
         let (n, k) = (a.lp.n_cols, a.lp.k);
         let blocks = a.lp.blocks();
-        if r.tab != self.payword_id
+        if r.tab != *self.tab.as_array()
             || r.seq != self.next_seq
             || r.model_id != self.open.model_id
             || u64::from(r.matrix_idx) != a.lp.layer
@@ -1305,8 +1321,22 @@ pub struct AnonPoolMerkleProof {
     pub current_root: [u8; 32],
 }
 
-/// Authoritative off-chain `DRGPOOL2` pool mirror paired with `SparseAnonPoolTree`,
-/// `PoolVaultState` conservation tracking, and `PoolNullifierRecord` double-spend protection.
+/// Inclusion proof against the on-chain 4-ary `TurboSHAKE256` `DRGPOOL4` tree, automatically
+/// targeting [`AnonPoolState::checkpoint_root_covering`] once available and falling back to
+/// [`AnonPoolState::current_root`] before the next `64`-deposit checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnonPoolQuadMerkleProof {
+    pub path: Vec<QuadStep>,
+    pub pool_root: [u8; 32],
+    pub is_checkpoint_root: bool,
+    pub checkpoint_root: Option<[u8; 32]>,
+    pub current_root: [u8; 32],
+}
+
+/// Authoritative off-chain anonymous pool coordinator mirroring the on-chain 4-ary
+/// `TurboSHAKE256` `DRGPOOL4` account (`quad_state` + `SparseQuadPoolTree`) alongside the
+/// binary `DRGDEL02` delegation tree (`state` + `SparseAnonPoolTree`), `PoolVaultState`
+/// conservation tracking, and `PoolNullifierRecord` double-spend protection.
 #[derive(Clone)]
 pub struct AnonPoolLedger {
     program_id: Address,
@@ -1316,6 +1346,12 @@ pub struct AnonPoolLedger {
     payer: Address,
     policy: AnonPoolPolicyConfig,
     rp_id_hash: [u8; 32],
+    /// Authoritative mirror of the on-chain `DRGPOOL4` 4-ary `TurboSHAKE256` account (`10,006 B`,
+    /// `depth == POOL_QUAD_DEPTH`).
+    quad_state: AnonPoolState<Box<[u8]>>,
+    /// Sparse 4-ary `TurboSHAKE256` mirror producing `DRGPOOL4` `QuadStep` openings for `op 19`.
+    quad_tree: SparseQuadPoolTree,
+    /// Binary `sol_blake3` delegation tree for `panzk-passkey` `DRGDEL02` bundles.
     state: AnonPoolState<Box<[u8]>>,
     vault: PoolVaultState<Box<[u8]>>,
     tree: SparseAnonPoolTree,
@@ -1359,12 +1395,27 @@ impl AnonPoolLedger {
     ) -> Result<Self, AnonPoolError> {
         let (_, pool_bump) = anon_pool_pda(&program_id, &policy.pool_id);
         let (_, vault_bump) = anon_pool_vault_pda(&program_id, &policy.pool_id);
+        let qsag_program = policy
+            .qsag_program_id
+            .map_or([0u8; 32], |program| program.to_bytes());
+        let quad_state = AnonPoolState::new_boxed_quad(&AnonPoolParams {
+            pool_id: policy.pool_id,
+            payment_mint: NATIVE_SOL_MINT,
+            denomination: policy.denomination,
+            qsag_vault: policy.qsag_vault,
+            qsag_program,
+            depth: POOL_QUAD_DEPTH as u8,
+            bump: pool_bump,
+        })?;
+        let quad_tree =
+            SparseQuadPoolTree::new(POOL_QUAD_DEPTH).ok_or(AnonPoolError::InvalidDepth)?;
+        debug_assert_eq!(quad_state.current_root(), quad_tree.root());
         let state = AnonPoolState::new_boxed(&AnonPoolParams {
             pool_id: policy.pool_id,
             payment_mint: NATIVE_SOL_MINT,
             denomination: policy.denomination,
             qsag_vault: policy.qsag_vault,
-            qsag_program: policy.qsag_program_id.map_or([0u8; 32], |program| program.to_bytes()),
+            qsag_program,
             depth: policy.depth,
             bump: pool_bump,
         })?;
@@ -1380,6 +1431,8 @@ impl AnonPoolLedger {
             payer,
             policy,
             rp_id_hash,
+            quad_state,
+            quad_tree,
             state,
             vault,
             tree,
@@ -1414,6 +1467,33 @@ impl AnonPoolLedger {
 
     pub fn state(&self) -> &AnonPoolState<Box<[u8]>> {
         &self.state
+    }
+
+    /// Authoritative 4-ary `TurboSHAKE256` `DRGPOOL4` state matching on-chain op `17`/`18`/`19`.
+    pub fn quad_state(&self) -> &AnonPoolState<Box<[u8]>> {
+        &self.quad_state
+    }
+
+    /// Validate live on-chain RPC account bytes of `pool_pda` against this ledger's 4-ary
+    /// `TurboSHAKE256` `DRGPOOL4` header and root rings (refusing legacy `DRGPOOL2` accounts,
+    /// mismatched parameters, wrong leaf index, or mismatched root history).
+    pub fn confirm_onchain_quad_state(&self, account_data: &[u8]) -> bool {
+        let Some(chain) = AnonPoolState::load_strict(account_data) else {
+            return false;
+        };
+        if chain.tree() != PoolTree::TurboShakeQuad {
+            return false;
+        }
+        if chain.header() != self.quad_state.header() {
+            return false;
+        }
+        let expected_root = self.quad_state.current_root();
+        chain.current_root() == expected_root
+            && chain.is_known_root(&expected_root)
+            && chain.root_count() == self.quad_state.root_count()
+            && chain.checkpoint_count() == self.quad_state.checkpoint_count()
+            && chain.recent_roots().eq(self.quad_state.recent_roots())
+            && chain.checkpoint_roots().eq(self.quad_state.checkpoint_roots())
     }
 
     pub fn vault(&self) -> &PoolVaultState<Box<[u8]>> {
@@ -1499,6 +1579,16 @@ impl AnonPoolLedger {
             ),
         };
 
+        let (idx_q, root_q) = self
+            .quad_state
+            .insert_leaf_quad(id_leaf)
+            .map_err(AnonPoolOpenError::Pool)?;
+        let (idx_qt, root_qt) = self
+            .quad_tree
+            .insert(id_leaf)
+            .ok_or(AnonPoolOpenError::Pool(AnonPoolError::PoolFull))?;
+        debug_assert_eq!(idx_q, idx_qt);
+        debug_assert_eq!(root_q, root_qt);
         let (idx_p, root_p) = self
             .state
             .insert_leaf(id_leaf)
@@ -1507,6 +1597,7 @@ impl AnonPoolLedger {
             .tree
             .insert(id_leaf)
             .map_err(AnonPoolOpenError::Pool)?;
+        debug_assert_eq!(idx_p, idx_q);
         debug_assert_eq!(idx_p, idx_t);
         debug_assert_eq!(root_p, root_t);
         let liability = self
@@ -1559,6 +1650,37 @@ impl AnonPoolLedger {
     pub fn merkle_proof(&self, leaf_index: u32) -> Option<(Vec<[u8; 32]>, Vec<bool>, [u8; 32])> {
         let p = self.merkle_proof_detailed(leaf_index)?;
         Some((p.merkle_sibs, p.merkle_dirs, p.pool_root))
+    }
+
+    /// Generate the 4-ary `TurboSHAKE256` `DRGPOOL4` inclusion proof for `leaf_index`, targeting
+    /// [`AnonPoolState::checkpoint_root_covering`] on `quad_state` once available and falling back
+    /// to [`AnonPoolState::current_root`].
+    pub fn quad_merkle_proof_detailed(&self, leaf_index: u32) -> Option<AnonPoolQuadMerkleProof> {
+        let current_root = self.quad_state.current_root();
+        if let (Some(ckpt_n), Some(ckpt_root)) = (
+            self.quad_state.checkpoint_deposit_count_covering(leaf_index),
+            self.quad_state.checkpoint_root_covering(leaf_index),
+        ) {
+            let (path, opened_root) = self.quad_tree.opening_at(leaf_index, ckpt_n)?;
+            debug_assert_eq!(opened_root, ckpt_root);
+            Some(AnonPoolQuadMerkleProof {
+                path,
+                pool_root: ckpt_root,
+                is_checkpoint_root: true,
+                checkpoint_root: Some(ckpt_root),
+                current_root,
+            })
+        } else {
+            let (path, opened_root) = self.quad_tree.opening(leaf_index)?;
+            debug_assert_eq!(opened_root, current_root);
+            Some(AnonPoolQuadMerkleProof {
+                path,
+                pool_root: current_root,
+                is_checkpoint_root: false,
+                checkpoint_root: None,
+                current_root,
+            })
+        }
     }
 
     /// Cheap metadata + policy + root + nullifier check of a `DRGDEL02` v3

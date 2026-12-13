@@ -505,7 +505,7 @@ impl CoVerifier for AdditiveFftCo {
             let tw_val = rho_j
                 .iter()
                 .enumerate()
-                .fold(BinExt::ZERO, |acc, (u, &rj)| acc ^ rj.mul_gf64(basis[u]));
+                .fold(BinExt::from_gf64(subs.twiddle(step_global, 0)), |acc, (u, &rj)| acc ^ rj.mul_gf64(basis[u]));
             let [v0, v1] = lp.finals;
             if reduced != eq_eval(r_j, &rho_j) * (v0 ^ ((r_u ^ tw_val) * v1)) {
                 return Err(AdditiveFftError::LayerFinal { layer: s });
@@ -919,11 +919,11 @@ impl Radix4FftGkrSpec {
             let a_val = rho_j
                 .iter()
                 .enumerate()
-                .fold(r_u0, |acc, (u, &rj)| acc ^ rj.mul_gf64(basis0[u + 1]));
+                .fold(r_u0 ^ BinExt::from_gf64(subs.twiddle(step0, 0)), |acc, (u, &rj)| acc ^ rj.mul_gf64(basis0[u + 1]));
             let b_val = rho_j
                 .iter()
                 .enumerate()
-                .fold(BinExt::ZERO, |acc, (u, &rj)| acc ^ rj.mul_gf64(basis1[u]));
+                .fold(BinExt::from_gf64(subs.twiddle(step1, 0)), |acc, (u, &rj)| acc ^ rj.mul_gf64(basis1[u]));
             let u1_k = r_u1.mul_gf64(basis0[0]);
             let b_u1 = b_val ^ r_u1;
             let a_u1k = a_val ^ u1_k;

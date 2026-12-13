@@ -42,6 +42,13 @@ pub use panzk_passkey::delegation::{
     delegation_challenge, derive_commitment_blind, derive_nullifier_key, drgtab_chain_id,
     payword_iterate, payword_step, pool_chan_nym, pool_nullifier,
 };
+pub use panzk_passkey::prf_custody::{
+    FaceIdPrfCustody, GuardianMember, GuardianPolicy, GuardianRecoveryApproval, GuardianVendor,
+    NoteDiscoveryEnvelope, PrfDirectoryEntry, PrfRotationSalts, compute_dir_id, compute_owner_root,
+    derive_pk_prf, guardian_recovery_challenge, open_audit_note_opening, prf_master_salt,
+    seal_audit_note_opening, seal_note_discovery, verify_owner_branch0_fast_path,
+    verify_owner_branch1_guardian_recovery,
+};
 use panzk_xorand::blake3::{blake3_hash, blake3_keyed_hash};
 pub use qsag_core::belt_latch::{
     BELT_LATCH_MAX_STATE_BYTES, BELT_LATCH_MIN_STATE_BYTES, BeltLatchFixedState,
@@ -949,6 +956,9 @@ pub struct Session {
     kv_index_key: Option<Zeroizing<[u8; 32]>>,
     latch_key: Option<Zeroizing<[u8; 32]>>,
     nk: Option<Zeroizing<[u8; 32]>>,
+    /// Deterministic 100% post-quantum `TurboSHAKE256` (`0x1F`) + `ML-KEM-1024` custody hierarchy
+    /// derived in linear memory from the same `WebAuthn prf` output (zero IndexedDB mnemonics).
+    prf_custody: Option<FaceIdPrfCustody>,
     /// Per-`chan_nym` monotonic `QSAGBLT1` belt latch state (never shared across tabs).
     belts: BTreeMap<[u8; 32], BeltLatchFixedState>,
     /// Trusted TEE enclave keys pinned once for this session (never supplied per-call).
@@ -999,6 +1009,7 @@ impl Session {
             kv_index_key: None,
             latch_key: None,
             nk: None,
+            prf_custody: None,
             belts: BTreeMap::new(),
             pinned_enclaves: None,
             nonce_counter: 0,
@@ -1072,10 +1083,62 @@ impl Session {
         self.kv_index_key = Some(Zeroizing::new(hkdf32(b"", prf, KV_INDEX_INFO)));
         self.latch_key = Some(Zeroizing::new(hkdf32(b"", prf, SNAPSHOT_LATCH_INFO)));
         self.nk = Some(Zeroizing::new(derive_nullifier_key(prf)));
+        self.prf_custody = FaceIdPrfCustody::from_prf_secret(*prf).ok();
         let wrap = Zeroizing::new(hkdf32(b"", prf, WRAP_INFO));
         let aad = self.wrap_aad();
         let sk_bytes = Zeroizing::new(self.key.to_bytes());
         seal_siv(&*wrap, nonce, &aad, &*sk_bytes)
+    }
+
+    /// Post-quantum `DRGPOOL5` & `CoReceipt` custody hierarchy unlocked by `WebAuthn prf`, if open.
+    pub fn prf_custody(&self) -> Option<&FaceIdPrfCustody> {
+        self.prf_custody.as_ref()
+    }
+
+    /// Initialize a `DTIK0001` PayWord tab whose root seed derives directly from the unlocked
+    /// [`FaceIdPrfCustody::sk_payword`] (zero elliptic-curve key dependency).
+    pub fn init_prf_tab(
+        &mut self,
+        tab_id: [u8; 32],
+        allowance_id: [u8; 32],
+        chain_id: [u8; 32],
+        max_ticks: u32,
+        unit_price: u64,
+    ) -> Result<[u8; 32], String> {
+        if self.awaiting_anchor_sync {
+            return Err(
+                "DRGSNAP1 recovery latch armed: open a snapshot at or above the committed high-water anchor before initializing tabs"
+                    .into(),
+            );
+        }
+        if tab_id == [0u8; 32] || allowance_id == [0u8; 32] || chain_id == [0u8; 32] {
+            return Err("DRGTAB01 tab_id, allowance_id, and chain_id must be non-zero".into());
+        }
+        if max_ticks == 0 || max_ticks > MAX_ALLOWANCE_TICKS {
+            return Err("DRGTAB01 max_ticks out of range (1..=MAX_ALLOWANCE_TICKS)".into());
+        }
+        if unit_price == 0 || u64::from(max_ticks).checked_mul(unit_price).is_none() {
+            return Err("DRGTAB01 unit_price invalid or overflows u64".into());
+        }
+        if let Some(existing) = self.tabs.get(&tab_id) {
+            if existing.payer.allowance_id() == allowance_id
+                && existing.payer.chain_id() == chain_id
+                && existing.payer.max_ticks() == max_ticks
+                && existing.unit_price == unit_price
+            {
+                return Ok(existing.payer.pay_root());
+            }
+            return Err("DRGTAB01 tab_id already initialized with different terms".into());
+        }
+        let custody = self
+            .prf_custody
+            .as_ref()
+            .ok_or_else(|| "PRF custody is locked: call session_open or session_restore_anchored first".to_string())?;
+        let (payer, pay_root) = custody
+            .open_tab_payer(tab_id, allowance_id, chain_id, max_ticks)
+            .map_err(|e| format!("{e:?}"))?;
+        self.tabs.insert(tab_id, ActiveTab { payer, unit_price });
+        Ok(pay_root)
     }
 
     /// Derive the unlinkable per-channel pseudonym `chan_nym = BLAKE3_KEYED(K_CHANYM, nk || channel_pda)`.
@@ -1699,6 +1762,7 @@ impl Session {
                 kv_index_key: Some(Zeroizing::new(hkdf32(b"", prf, KV_INDEX_INFO))),
                 latch_key: Some(Zeroizing::new(hkdf32(b"", prf, SNAPSHOT_LATCH_INFO))),
                 nk: Some(Zeroizing::new(derive_nullifier_key(prf))),
+                prf_custody: FaceIdPrfCustody::from_prf_secret(*prf).ok(),
                 belts: BTreeMap::new(),
                 pinned_enclaves: None,
                 nonce_counter: 0,

@@ -93,3 +93,4 @@ __pycache__/
 *.swp
 *.swo
 *~
+panzk/crates/panzk-zkvm/artifacts

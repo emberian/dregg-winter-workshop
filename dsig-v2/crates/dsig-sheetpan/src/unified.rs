@@ -6,8 +6,8 @@
 //! 2. Multi-region [`RowBinExtRegion`] constraints (one shared ragged degree-3 outer sumcheck);
 //! 3. Structured 2-way [`LinkRangeRule`] copies, 3-way [`LinkTripleRule`] XORs, and dynamic public
 //!    statement word pinning (`dynamic_positions` / `dynamic_values`);
-//! 4. Optional [`TranscriptCheckSpec`] verifying the entire parent `BinTranscript` duplex sponge
-//!    (global `H_zeta` absorb stream + per-refill `Psi_zeta` squeeze-clone/feedback identity);
+//! 4. Optional [`TranscriptCheckSpec`] verifying the entire parent `BinTranscript` word duplex
+//!    (single bivariate polynomial identity over `(zeta, eta)`);
 //! 5. Optional prior coprocessor claims (`prior_claims`) folded directly into the same single
 //!    `bit_vars`-round degree-2 inner sumcheck on the whole committed table.
 
@@ -30,7 +30,7 @@ use crate::structured::{
     expand_binext_frob_weights, expand_gf64_frob_weights, read_quad_rounds, shift_bilinear,
     tilde_beta_gf64, verify_quad_inner, write_quad_rounds,
 };
-use crate::transcript_tape::{RefillEvalProof, RefillEvalSpec, SqueezeCheckSpec, TranscriptCheckSpec};
+use crate::transcript_tape::{SqueezeCheckSpec, TranscriptCheckSpec};
 
 const BIT_VARS: usize = 6;
 const BINEXT_BITS: usize = 320;
@@ -60,7 +60,6 @@ pub struct UnifiedStepProof {
     pub bshout: Option<BinExtShoutProof>,
     pub ring_frob: Option<RingFrobGkrProof>,
     pub fft_gkr: Option<Radix4FftGkrProof>,
-    pub refill_eval: Option<RefillEvalProof>,
     pub inner: Vec<[BinExt; 2]>,
     pub table_val: BinExt,
 }
@@ -71,8 +70,7 @@ impl UnifiedStepProof {
         let bs = self.bshout.as_ref().map_or(0, BinExtShoutProof::byte_len);
         let rf = self.ring_frob.as_ref().map_or(0, RingFrobGkrProof::byte_len);
         let fg = self.fft_gkr.as_ref().map_or(0, Radix4FftGkrProof::byte_len);
-        let re = self.refill_eval.as_ref().map_or(0, RefillEvalProof::byte_len);
-        bs + rf + fg + re + BIN_EXT_BYTES * (oo + 3 * self.word_finals.len() + 3 * self.be_finals.len() + 2 * self.inner.len() + 1)
+        bs + rf + fg + BIN_EXT_BYTES * (oo + 3 * self.word_finals.len() + 3 * self.be_finals.len() + 2 * self.inner.len() + 1)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -109,15 +107,6 @@ impl UnifiedStepProof {
             Some(fg) => {
                 w.flag(1);
                 let b = fg.to_bytes();
-                w.count(b.len());
-                w.part(&b);
-            }
-        }
-        match &self.refill_eval {
-            None => w.flag(0),
-            Some(re) => {
-                w.flag(1);
-                let b = re.to_bytes();
                 w.count(b.len());
                 w.part(&b);
             }
@@ -166,18 +155,10 @@ impl UnifiedStepProof {
             }
             _ => return None,
         };
-        let refill_eval = match r.flag()? {
-            0 => None,
-            1 => {
-                let len = r.count()?;
-                Some(RefillEvalProof::from_bytes(r.part(len)?)?)
-            }
-            _ => return None,
-        };
         let inner = read_quad_rounds(&mut r)?;
         let table_val = r.ext()?;
         r.finish()?;
-        Some(Self { outer, word_finals, be_finals, bshout, ring_frob, fft_gkr, refill_eval, inner, table_val })
+        Some(Self { outer, word_finals, be_finals, bshout, ring_frob, fft_gkr, inner, table_val })
     }
 }
 
@@ -195,7 +176,6 @@ pub struct UnifiedStepSpec {
     pub bshout: Option<BinExtShoutSpec>,
     pub ring_frob: Option<RingFrobGkrSpec>,
     pub fft_gkr: Option<Radix4FftGkrSpec>,
-    pub refill_eval: Option<RefillEvalSpec>,
     pub transcript: Option<TranscriptCheckSpec>,
     pub squeeze: Option<SqueezeCheckSpec>,
 }
@@ -323,63 +303,11 @@ impl UnifiedStepSpec {
                 fg.append_digest_bytes(out);
             }
         }
-        match &self.refill_eval {
-            None => out.push(0),
-            Some(re) => {
-                out.push(1);
-                re.append_digest_bytes(out);
-            }
-        }
         match &self.transcript {
             None => out.push(0),
             Some(ts) => {
                 out.push(1);
-                for x in [
-                    ts.keccak_seg.0,
-                    ts.hk_seg.0,
-                    ts.hk_base_word,
-                    ts.hk_stride_words,
-                    ts.tail_seg.0,
-                    ts.tail_base_word,
-                    ts.t_abs,
-                    ts.t_refill,
-                    ts.tail_len,
-                    ts.refills.len(),
-                    ts.const_runs.len(),
-                    ts.witness_spans.len(),
-                ] {
-                    out.extend_from_slice(&(x as u64).to_le_bytes());
-                }
-                for rf in &ts.refills {
-                    out.extend_from_slice(&(rf.offset_bytes as u64).to_le_bytes());
-                    out.extend_from_slice(&(rf.a_k as u64).to_le_bytes());
-                    out.extend_from_slice(&(rf.p_k as u64).to_le_bytes());
-                }
-                for (off, bytes) in &ts.const_runs {
-                    out.extend_from_slice(&(*off as u64).to_le_bytes());
-                    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                    out.extend_from_slice(bytes);
-                }
-                match &ts.const_bytes_table {
-                    None => out.push(0),
-                    Some(ct) => {
-                        out.push(1);
-                        ct.append_digest_bytes(out);
-                    }
-                }
-                for sp in &ts.witness_spans {
-                    for x in [
-                        sp.stream_byte_offset,
-                        sp.seg.0,
-                        sp.base_word,
-                        sp.stride_words,
-                        sp.count,
-                        sp.stream_byte_stride,
-                        sp.bytes_per_lane(),
-                    ] {
-                        out.extend_from_slice(&(x as u64).to_le_bytes());
-                    }
-                }
+                ts.append_digest_bytes(out);
             }
         }
         match &self.squeeze {
@@ -479,16 +407,9 @@ impl UnifiedStepSpec {
                 return Err(UnifiedError::Shape);
             }
         }
-        if let Some(re) = &self.refill_eval {
-            if !re.validate(layout) {
-                return Err(UnifiedError::Shape);
-            }
-        }
         if let Some(ts) = &self.transcript {
-            if let Some(ct) = &ts.const_bytes_table {
-                if !ts.const_runs.is_empty() || !ct.validate(layout) {
-                    return Err(UnifiedError::Shape);
-                }
+            if !ts.validate(layout) {
+                return Err(UnifiedError::Shape);
             }
         }
         if let Some(sq) = &self.squeeze {
@@ -550,47 +471,6 @@ impl UnifiedStepSpec {
         for (fi, (&wp, &val)) in self.dynamic_positions.iter().zip(dynamic_values).enumerate() {
             if table.words[wp] != val {
                 return Err(format!("dynamic_pin[{fi}] at word {wp}: {:#x} != {:#x}", table.words[wp], val));
-            }
-        }
-        if let Some(re) = &self.refill_eval {
-            let sw = &table.words[table.layout.word_range(re.scalar_seg)];
-            let dw = &table.words[table.layout.word_range(re.data_seg)];
-            let eta = RowBinExtRegion::read_slot(sw, 3, re.eta_loc.0, re.eta_loc.1);
-            let rho_kl: Vec<BinExt> = re
-                .rho_kl_locs
-                .iter()
-                .map(|&(l, s)| RowBinExtRegion::read_slot(sw, 3, l, s))
-                .collect();
-            let c_pad = RowBinExtRegion::read_slot(sw, 3, re.c_pad_sum_loc.0, re.c_pad_sum_loc.1);
-            let w_out = RowBinExtRegion::read_slot(sw, 3, re.w_out_refill_loc.0, re.w_out_refill_loc.1);
-            let w_a = RowBinExtRegion::read_slot(sw, 3, re.w_a_sum_loc.0, re.w_a_sum_loc.1);
-            let mut exp_pad = BinExt::ZERO;
-            let mut exp_out = BinExt::ZERO;
-            let mut eta_p = BinExt::ONE;
-            for k in 0..re.t_refill {
-                let z_pk = RowBinExtRegion::read_slot(dw, 3, re.zpk_lane_start + (k >> 3), k & 7);
-                exp_pad ^= eta_p * z_pk;
-                exp_out ^= (eta_p * eq_at_index(&rho_kl, re.t_abs + k)) * z_pk;
-                eta_p *= eta;
-            }
-            let mut exp_a = BinExt::ZERO;
-            for &(a_hi, ks, kc) in &re.a_hi_runs {
-                let eq_hi = eq_at_index(&rho_kl[6..], a_hi);
-                let mut ep = crate::transcript_tape::pow_ext(eta, ks as u64);
-                for t in 0..kc {
-                    let k = ks + t;
-                    let eqa = RowBinExtRegion::read_slot(dw, 3, re.eq_a_lo_lane_start + (k >> 3), k & 7);
-                    exp_a ^= (eq_hi * ep) * eqa;
-                    ep *= eta;
-                }
-            }
-            if c_pad != exp_pad || w_out != exp_out || w_a != exp_a {
-                return Err(format!(
-                    "refill_eval mismatch: pad_ok={} out_ok={} a_ok={}",
-                    c_pad == exp_pad,
-                    w_out == exp_out,
-                    w_a == exp_a
-                ));
             }
         }
         if let Some(sq) = &self.squeeze {
@@ -1132,8 +1012,6 @@ impl CoProver for UnifiedStepCo<'_> {
         let rf_res = self.spec.ring_frob.as_ref().map(|rf| rf.prove(layout, table.words, t));
         // 2d. Optional Radix-4 Additive FFT GKR (folded into single inner sumcheck below!).
         let fft_res = self.spec.fft_gkr.as_ref().map(|fg| fg.prove(layout, table.words, t));
-        // 2e. Optional RefillEval linear fold (folded into single inner sumcheck below!).
-        let re_res = self.spec.refill_eval.as_ref().map(|re| re.prove(layout, table.words, t));
 
         // 3. Draw inner batching & sub-protocol challenges.
         let alpha_in = t.challenge_ext();
@@ -1461,22 +1339,12 @@ impl CoProver for UnifiedStepCo<'_> {
             None
         };
 
-        // 3e'''. Optional RefillEval linear obligations.
-        let refill_eval_proof = if let (Some(re), Some((re_proof, re_ob))) = (&self.spec.refill_eval, re_res) {
-            let sc_re = next_a();
-            re.accumulate_weights(layout, &re_ob, sc_re, &mut w_table);
-            Some(re_proof)
-        } else {
-            None
-        };
-
-        // 3f. Optional BinTranscript byte-stream & refill-squeeze identity.
+        // 3f. Optional BinTranscript word-duplex identity.
         if let Some(ts) = &self.spec.transcript {
             let sc_tr = next_a();
             let zeta = t.challenge_ext();
             let eta = t.challenge_ext();
-            let refill_scale = t.challenge_ext();
-            ts.accumulate_weights(layout, sc_tr, zeta, eta, refill_scale, &mut w_table);
+            ts.accumulate_weights(layout, sc_tr, zeta, eta, &mut w_table);
         }
 
         // 3g. Optional SqueezeCheckSpec polynomial squeeze-stream binding (homogeneous, target += 0).
@@ -1498,7 +1366,6 @@ impl CoProver for UnifiedStepCo<'_> {
                 bshout: bshout_proof,
                 ring_frob: ring_frob_proof,
                 fft_gkr: fft_gkr_proof,
-                refill_eval: refill_eval_proof,
                 inner,
                 table_val,
             },
@@ -1582,12 +1449,6 @@ impl CoVerifier for UnifiedStepCo<'_> {
         // 2d. Optional Radix4FftGkr verification.
         let fft_ob = match (&self.spec.fft_gkr, &proof.fft_gkr) {
             (Some(fg), Some(fg_proof)) => Some(fg.verify(fg_proof, t).ok_or(UnifiedError::Shape)?),
-            (None, None) => None,
-            _ => return Err(UnifiedError::Shape),
-        };
-        // 2e. Optional RefillEval verification.
-        let re_ob = match (&self.spec.refill_eval, &proof.refill_eval) {
-            (Some(re), Some(re_proof)) => Some(re.verify(re_proof, t).ok_or(UnifiedError::Shape)?),
             (None, None) => None,
             _ => return Err(UnifiedError::Shape),
         };
@@ -1695,21 +1556,12 @@ impl CoVerifier for UnifiedStepCo<'_> {
             None
         };
 
-        let re_scale = if let Some(ob) = &re_ob {
-            let sc_re = next_a();
-            target ^= sc_re * ob.linear_target;
-            Some(sc_re)
-        } else {
-            None
-        };
-
         let tr_params = if let Some(ts) = &self.spec.transcript {
             let sc_tr = next_a();
             let zeta = t.challenge_ext();
             let eta = t.challenge_ext();
-            let refill_scale = t.challenge_ext();
-            target ^= sc_tr * ts.eval_public_target(zeta, eta, refill_scale);
-            Some((sc_tr, zeta, eta, refill_scale))
+            target ^= sc_tr * ts.eval_public_target(zeta, eta);
+            Some((sc_tr, zeta, eta))
         } else {
             None
         };
@@ -1846,12 +1698,8 @@ impl CoVerifier for UnifiedStepCo<'_> {
             w_total ^= fg.eval_weight(layout, ob, sc_cw, sc_coeffs, &rho);
         }
 
-        if let (Some(re), Some(ob), Some(sc_re)) = (&self.spec.refill_eval, &re_ob, re_scale) {
-            w_total ^= re.eval_weight(layout, ob, sc_re, &rho);
-        }
-
-        if let (Some(ts), Some((sc_tr, zeta, eta, refill_scale))) = (&self.spec.transcript, tr_params) {
-            w_total ^= ts.eval_weight(layout, sc_tr, zeta, eta, refill_scale, &rho);
+        if let (Some(ts), Some((sc_tr, zeta, eta))) = (&self.spec.transcript, tr_params) {
+            w_total ^= ts.eval_weight(layout, sc_tr, zeta, eta, &rho);
         }
 
         if let (Some(sq), Some((sc_sq, zeta_sqz))) = (&self.spec.squeeze, sq_params) {
@@ -1869,7 +1717,7 @@ impl CoVerifier for UnifiedStepCo<'_> {
 mod tests {
     use super::*;
     use crate::structured::{RowBinExtLin, RowBinExtTerm, StructWordLin, StructWordTerm};
-    use crate::transcript_tape::{HK_WORDS, RATE_WORDS, TranscriptRecorder};
+    use crate::transcript_tape::TranscriptRecorder;
     use dsig_binfield::BinTarget;
     use dsig_field::rng::SplitMix64;
     use dsig_slab::word_ops::ShiftOp;
@@ -1880,16 +1728,15 @@ mod tests {
         let mut rng = SplitMix64::new(0x1234_5678);
         let mut rand_ext = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
 
-        // Layout: keccak (128 perms -> 19), alg (16 lanes x 4 slots -> 15), hk (64 lanes x 32 words -> 17), tail (32w -> 11)
-        let layout = Layout::new(&[("keccak", 19), ("alg", 15), ("hk", 17), ("tail", 11)]).unwrap();
+        // Layout: keccak (128 perms -> 19), alg (16 lanes x 4 slots -> 15), aux (32w -> 11)
+        let layout = Layout::new(&[("keccak", 19), ("alg", 15), ("aux", 11)]).unwrap();
         let k_seg = layout.id("keccak").unwrap();
         let alg_seg = layout.id("alg").unwrap();
-        let hk_seg = layout.id("hk").unwrap();
-        let tail_seg = layout.id("tail").unwrap();
+        let aux_seg = layout.id("aux").unwrap();
 
         let mut words = vec![0u64; layout.words()];
 
-        // Fill alg: lanes 0..8 compute slot1 = slot0 * fixed(0, slot3) and slot2 = slot0 ^ slot1
+        // Fill alg: lanes 0..8 compute slot1 = slot0 * fixed(0, slot3)
         let shared = rand_ext();
         let mut alg_reg = RowBinExtRegion::new(alg_seg, 4, 2);
         alg_reg.push_mul(
@@ -1915,67 +1762,49 @@ mod tests {
         let alg_start = layout.word_range(alg_seg).start;
         for l in 0..4usize {
             let x = RowBinExtRegion::read_slot(&words[layout.word_range(alg_seg)], 2, l, 0);
-            rec.absorb_witness_exts(b"r", alg_seg, l * 32, &[x]);
+            rec.absorb_witness_exts(alg_seg, l * 32, &[x]);
             let _ = rec.challenge_ext();
         }
         let trace = rec.finish();
-        let t_abs = trace.absorb_inputs.len();
-        let t_refill = trace.squeeze_inputs.len();
-        assert!(t_abs + t_refill <= 128);
+        let t_calls = trace.call_inputs.len();
+        assert!(t_calls <= 128);
 
         let mut zero_out = [0u64; 25];
-        dsig_field::keccak::keccak_p(&mut zero_out, 12);
+        dsig_field::keccak::keccak_p12(&mut zero_out);
         let mut k_in = vec![[0u64; 25]; 128];
         let mut k_out = vec![zero_out; 128];
-        for a in 0..t_abs {
-            k_in[a] = trace.absorb_inputs[a];
-            k_out[a] = trace.absorb_outputs[a];
-        }
-        for k in 0..t_refill {
-            k_in[t_abs + k] = trace.squeeze_inputs[k];
-            k_out[t_abs + k] = trace.squeeze_outputs[k];
+        for p in 0..t_calls {
+            k_in[p] = trace.call_inputs[p];
+            k_out[p] = trace.call_outputs[p];
         }
         words[layout.word_range(k_seg)].copy_from_slice(&dsig_keccak_gkr::stacked_boundary_words(&k_in, &k_out));
 
-        let hk_start = layout.word_range(hk_seg).start;
-        for (k, hk) in trace.hk_words.iter().enumerate() {
-            words[hk_start + k * 32..hk_start + k * 32 + HK_WORDS].copy_from_slice(hk);
-        }
-        let tail_start = layout.word_range(tail_seg).start;
-        words[tail_start..tail_start + RATE_WORDS].copy_from_slice(&trace.tail_block);
-
-        // Co-resident StructuredWordRegion on S_KECCAK checking absorb capacity chaining!
+        // Co-resident StructuredWordRegion on S_KECCAK checking duplex capacity chaining!
         let mut k_wreg = StructWordRegion::new(k_seg, 8, 5); // 256 half-states x 32 words
         for w in 17..25u32 {
             k_wreg.push_xor(0, 1, StructWordLin::same(w));
-            if t_abs > 1 {
+            if t_calls > 1 {
                 k_wreg.push_xor(
                     1,
-                    t_abs - 1,
+                    t_calls - 1,
                     StructWordLin::same(w).with_term(StructWordTerm::shifted(w, ShiftOp::Id, 128 - 1)),
                 );
             }
         }
 
-        // Put a 3-way XOR check: tail[20] = alg[0].limb0 ^ alg[1].limb0
-        words[tail_start + 20] = words[alg_start] ^ words[alg_start + 32];
-        let pub_word_pos = tail_start + 21;
+        // Put a 3-way XOR check: aux[20] = alg[0].limb0 ^ alg[1].limb0
+        let aux_start = layout.word_range(aux_seg).start;
+        words[aux_start + 20] = words[alg_start] ^ words[alg_start + 32];
+        let pub_word_pos = aux_start + 21;
         let pub_word_val = 0xCAFE_BABE_1337_0042u64;
         words[pub_word_pos] = pub_word_val;
 
         let ts_spec = TranscriptCheckSpec {
             keccak_seg: k_seg,
-            hk_seg,
-            hk_base_word: 0,
-            hk_stride_words: 32,
-            tail_seg,
-            tail_base_word: 0,
-            t_abs,
-            t_refill,
-            tail_len: trace.tail_len,
-            refills: trace.refills,
+            t_calls,
+            pad_runs: TranscriptCheckSpec::coalesce_pad_runs(&trace.call_k_words),
             const_runs: trace.const_runs,
-            const_bytes_table: None,
+            const_words_table: None,
             witness_spans: TranscriptCheckSpec::coalesce_spans(&trace.witness_spans),
         };
 
@@ -1990,7 +1819,7 @@ mod tests {
                 b_seg: alg_seg,
                 b_word_base: 32,
                 b_stride_log: 5,
-                c_seg: tail_seg,
+                c_seg: aux_seg,
                 c_word_base: 20,
                 c_stride_log: 0,
                 count: 1,
@@ -2001,7 +1830,6 @@ mod tests {
             bshout: None,
             ring_frob: None,
             fft_gkr: None,
-            refill_eval: None,
             transcript: Some(ts_spec),
             squeeze: None,
         };
@@ -2038,11 +1866,11 @@ mod tests {
         assert!(run(words.clone(), pub_word_val ^ 1).is_err());
         // Tamper 3-way XOR word -> rejected!
         let mut bad_xor = words.clone();
-        bad_xor[tail_start + 20] ^= 1;
+        bad_xor[aux_start + 20] ^= 1;
         assert!(run(bad_xor, pub_word_val).is_err());
-        // Tamper H_k transcript tail -> rejected!
-        let mut bad_hk = words;
-        bad_hk[hk_start + 1] ^= 1;
-        assert!(run(bad_hk, pub_word_val).is_err());
+        // Tamper duplex input padding word 16 -> rejected!
+        let mut bad_tr = words;
+        bad_tr[layout.word_range(k_seg).start + 16] ^= 1;
+        assert!(run(bad_tr, pub_word_val).is_err());
     }
 }

@@ -104,6 +104,8 @@ fn slab_err<E>(e: ZkSlabError<E>, co: impl FnOnce(E) -> SlabCircuitError) -> Sla
         ZkSlabError::Blinding => ZkSlabError::Blinding,
         ZkSlabError::Masks => ZkSlabError::Masks,
         ZkSlabError::Batch => ZkSlabError::Batch,
+        ZkSlabError::Padding(x) => ZkSlabError::Padding(x),
+        ZkSlabError::GeneralPosition => ZkSlabError::GeneralPosition,
         ZkSlabError::Bit(x) => ZkSlabError::Bit(x),
         ZkSlabError::Pcs(x) => ZkSlabError::Pcs(x),
         ZkSlabError::Ligero(x) => ZkSlabError::Ligero(x),

@@ -613,6 +613,13 @@ theorem turboShake12Sponge64_sound (w : Nat → BitVec 64) (hsat : turboShake12S
 
 /-! ### 3c. Top-Level Entry Settlement Boundary Circuits (`entryCircuit`, all 4 modes) -/
 
+/-- How the top-level entry settlement boundary derives `post_root` when `status = 0` (`Ok`).
+**Existential heap regime (`DRIFT_LEDGER` V2-8):** the arena commits a single immutable heap
+consistent with every read and allocation in the trace (`∃ heap, BookSem ...`), and `pre_root` is
+a public revert fallback value wired solely into the entry revert mux
+(`settled_root = if status = 0 then post_root else pre_root`). Neither mode authenticates
+`initial_arena` against `pre_root`; books whose inputs live in the arena must authenticate them
+explicitly if a pre-state transition claim is desired. -/
 inductive SemRootMode where
   | retWord
   | arenaHashPtr
@@ -910,6 +917,10 @@ structure CallPort where
   /-- An adjacent port: the callee is the next lane of the caller's own region (a shift check
   certifies it), not a lane found through a pointer. -/
   adj : Bool
+  /-- Optional fixed target region whose physical row `0` answers this call (`AdjacentLinkCo` static
+  `.row 0` link, anchoring the callee's entry origin to physical row `0` while keeping full call
+  and strict fuel-descent semantics). Mutually exclusive with `adj`. -/
+  row0 : Option Nat := none
   deriving DecidableEq, Repr
 
 /-- Where a static read finds its record, a fixed function of the reader's own row `u` in its
@@ -1193,6 +1204,10 @@ inductive SOp where
   /-- A call of `callee` on `(a0, a1)` and the carried words `carry`; `adj` makes it an adjacent
   call (answered by the next lane of the caller's region). -/
   | call (c callee a0 a1 : Nat) (carry : List Nat) (adj : Bool)
+  /-- A positional call directly targeting physical row `0` of region `src` on `(a0, a1)` and
+  `carry`: same big-step call and fuel semantics as `.call`, certified by a static `.row 0` link
+  so the callee chain's entry origin is anchored to physical row `0`. -/
+  | callRow0 (c src a0 a1 : Nat) (carry : List Nat)
   /-- An aligned hash of `ins` with `nout` output words: performed in every lane, its instance the
   companion table's entry at the lane's index. -/
   | hashAl (ins : List Nat) (nout : Nat)
@@ -1295,7 +1310,7 @@ def Effect.execPorts : Effect → List Port
 
 /-- The exec ports a lookup certifies (a call through a pointer). -/
 def Effect.lookupExecPorts : Effect → List Port
-  | .call p => if p.adj then [] else [⟨p.en, none, p.vals⟩]
+  | .call p => if p.adj || p.row0.isSome then [] else [⟨p.en, none, p.vals⟩]
   | _ => []
 
 /-- The exec ports the shift check certifies (a call answered by the next lane). -/
@@ -1303,9 +1318,10 @@ def Effect.adjPorts : Effect → List Port
   | .call p => if p.adj then [⟨p.en, none, p.vals⟩] else []
   | _ => []
 
-/-- The exec ports a static link certifies (a static read, at the row its `pos` names). -/
+/-- The exec ports a static link certifies (a static read, or a row-0 anchored call). -/
 def Effect.staticPorts : Effect → List Port
   | .look p => [⟨p.en, none, p.portVals⟩]
+  | .call p => if !p.adj && p.row0.isSome then [⟨p.en, none, p.vals⟩] else []
   | _ => []
 
 /-- The table ports a static link checks against a public table (a table read). -/
@@ -1347,8 +1363,8 @@ def CompiledSemRegion.tablePorts (r : CompiledSemRegion) : List Port := r.effect
 def CompiledSemRegion.lookupHashPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.lookupHashPorts
 def CompiledSemRegion.alignedPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.alignedPorts
 
-/-- **Every exec port has one kind**: a lookup, an adjacent port or a static read, fixed by the
-program. -/
+/-- **Every exec port has one kind**: a lookup, an adjacent port or a static port (read or row-0
+call), fixed by the program. -/
 theorem execPorts_kinds (r : CompiledSemRegion) (p : Port) :
     p ∈ r.execPorts ↔ p ∈ r.lookupExecPorts ∨ p ∈ r.adjPorts ∨ p ∈ r.staticPorts := by
   simp only [CompiledSemRegion.execPorts, CompiledSemRegion.lookupExecPorts, CompiledSemRegion.adjPorts,
@@ -1358,14 +1374,17 @@ theorem execPorts_kinds (r : CompiledSemRegion) (p : Port) :
     cases e with
     | call cp =>
       cases ha : cp.adj
-      · exact Or.inl ⟨_, he, by simpa [Effect.lookupExecPorts, ha, Effect.execPorts] using hp⟩
+      · cases hr : cp.row0
+        · exact Or.inl ⟨_, he, by simpa [Effect.lookupExecPorts, ha, hr, Effect.execPorts] using hp⟩
+        · exact Or.inr (Or.inr ⟨_, he, by simpa [Effect.staticPorts, ha, hr, Effect.execPorts] using hp⟩)
       · exact Or.inr (Or.inl ⟨_, he, by simpa [Effect.adjPorts, ha, Effect.execPorts] using hp⟩)
     | look lp => exact Or.inr (Or.inr ⟨_, he, by simpa [Effect.staticPorts, Effect.execPorts] using hp⟩)
     | _ => simp [Effect.execPorts] at hp
   · rintro (⟨e, he, hp⟩ | ⟨e, he, hp⟩ | ⟨e, he, hp⟩)
     · refine ⟨e, he, ?_⟩
       cases e with
-      | call cp => cases ha : cp.adj <;> simp_all [Effect.lookupExecPorts, Effect.execPorts]
+      | call cp =>
+        cases ha : cp.adj <;> cases hr : cp.row0 <;> simp_all [Effect.lookupExecPorts, Effect.execPorts]
       | _ => simp [Effect.lookupExecPorts] at hp
     · refine ⟨e, he, ?_⟩
       cases e with
@@ -1374,17 +1393,33 @@ theorem execPorts_kinds (r : CompiledSemRegion) (p : Port) :
     · refine ⟨e, he, ?_⟩
       cases e with
       | look lp => simpa [Effect.staticPorts, Effect.execPorts] using hp
+      | call cp =>
+        cases ha : cp.adj <;> cases hr : cp.row0 <;> simp_all [Effect.staticPorts, Effect.execPorts]
       | _ => simp [Effect.staticPorts] at hp
 
 theorem mem_staticPorts {r : CompiledSemRegion} {p : Port} :
-    p ∈ r.staticPorts ↔ ∃ lp, Effect.look lp ∈ r.effects ∧ p = ⟨lp.en, none, lp.portVals⟩ := by
+    p ∈ r.staticPorts ↔
+      (∃ lp, Effect.look lp ∈ r.effects ∧ p = ⟨lp.en, none, lp.portVals⟩) ∨
+      (∃ cp target, Effect.call cp ∈ r.effects ∧ cp.adj = false ∧ cp.row0 = some target ∧ p = ⟨cp.en, none, cp.vals⟩) := by
   simp only [CompiledSemRegion.staticPorts, List.mem_flatMap]
   constructor
   · rintro ⟨e, he, hp⟩
-    cases e <;> simp [Effect.staticPorts] at hp
-    subst hp; exact ⟨_, he, rfl⟩
-  · rintro ⟨lp, he, rfl⟩
-    exact ⟨_, he, by simp [Effect.staticPorts]⟩
+    cases e with
+    | look lp =>
+      simp [Effect.staticPorts] at hp
+      subst hp; exact Or.inl ⟨_, he, rfl⟩
+    | call cp =>
+      cases ha : cp.adj
+      · cases hr : cp.row0 with
+        | none => simp [Effect.staticPorts, ha, hr] at hp
+        | some target =>
+          simp [Effect.staticPorts, ha, hr] at hp
+          subst hp; exact Or.inr ⟨cp, target, he, ha, hr, rfl⟩
+      · simp [Effect.staticPorts, ha] at hp
+    | _ => simp [Effect.staticPorts] at hp
+  · rintro (⟨lp, he, rfl⟩ | ⟨cp, target, he, ha, hr, rfl⟩)
+    · exact ⟨_, he, by simp [Effect.staticPorts]⟩
+    · exact ⟨_, he, by simp [Effect.staticPorts, ha, hr]⟩
 
 /-- **Every hash port has one kind**: a lookup or an aligned port, fixed by the program. -/
 theorem hashPorts_kinds (r : CompiledSemRegion) (p : Port) :
@@ -1874,14 +1909,15 @@ def opHash (c : WordLin) (ins : List WordLin) (st : RSt) : RSt :=
              muls := s.muls, effects := [Effect.hash r1.1.1 r2.1 outs] ++ s.effects }
 
 /-- The state after a call's rows (see `opCall`). -/
-def callState (s : RSt) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : Bool) (enL : WordLin) : RSt :=
+def callState (s : RSt) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : Bool) (enL : WordLin)
+    (row0 : Option Nat := none) : RSt :=
   { s with next := s.next + 5,
            rows := [pinRow enL s.next WordLin.zero, pinRow enL (s.next + 1) (WordLin.word fw),
                     pinRow enL (s.next + 2) WordLin.zero,
                     borrowRow (WordLin.word fw) (WordLin.word (s.next + 1)) (s.next + 3),
                     WordAndRow.eqLin (WordLin.shift (s.next + 3) (.srl 63)) WordLin.zero,
                     borrowRow WordLin.zero (WordLin.word (s.next + 2)) (s.next + 4)] ++ s.rows,
-           effects := [Effect.call ⟨en, kw, a0w, a1w, fw, s.next, s.next + 1, s.next + 2, cw, adj⟩] ++ s.effects,
+           effects := [Effect.call ⟨en, kw, a0w, a1w, fw, s.next, s.next + 1, s.next + 2, cw, adj, row0⟩] ++ s.effects,
            ok := s.ok.xorC (WordLin.shift (s.next + 4) (.sar 63)),
            status := s.status.xorC (WordLin.word (s.next + 2)),
            fuel := WordLin.word (s.next + 1) }
@@ -1894,14 +1930,14 @@ def trapState (s : RSt) (enL : WordLin) : RSt :=
 /-- A call: three oracle words (`ret0`, `fuel_out`, `status`) pinned to `(0, fuel, 0)` when the
 port is disabled, one borrow scan for `fuel_out ≤ fuel`, one OR-scan of `status`. The running
 fuel becomes `fuel_out`, the status `status ^ child status`, the ok mask `ok ^ (child status ≠ 0)`. -/
-def opCall (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : RSt) : RSt :=
+def opCall (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : RSt) (row0 : Option Nat := none) : RSt :=
   let r1 := enable c st
   let r2 := materialize k r1.2
   let r3 := materialize a0 r2.2
   let r4 := materialize a1 r3.2
   let rc := matList cs r4.2
   let r5 := materialize rc.2.fuel rc.2
-  pushVal (WordLin.word r5.2.next) (callState r5.2 r1.1.1 r2.1 r3.1 r4.1 r5.1 rc.1 adj r1.1.2)
+  pushVal (WordLin.word r5.2.next) (callState r5.2 r1.1.1 r2.1 r3.1 r4.1 r5.1 rc.1 adj r1.1.2 row0)
 
 /-- An aligned hash: the inputs committed, `nout` oracle words, no rows. -/
 def opHashAl (ins : List WordLin) (nout : Nat) (st : RSt) : RSt :=
@@ -2130,11 +2166,11 @@ theorem good_hash (c : WordLin) (ins : List WordLin) (st : RSt) (hinv : Inv cost
   rcases ho with rfl | rfl | rfl | rfl <;> (apply pinRow_sat0 ?_ hE; exact hw _ (by simp))
 
 theorem good_call_core (st s1 s2 s3 s4 s5 : RSt) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : Bool)
-    (enL : WordLin)
+    (enL : WordLin) (row0 : Option Nat := none)
     (hinv : Inv cost st) (hg1 : Grow st s1) (hf1 : EnFact st en enL s1) (hg2 : Grow s1 s2) (hg3 : Grow s2 s3)
     (hg4 : Grow s3 s4) (hi5 : Inv cost s5) (hg5 : Grow s4 s5)
     (hf5 : ∀ w, RowsSat s5.rows w → w fw = s4.fuel.eval w) :
-    Inv cost (callState s5 en kw a0w a1w fw cw adj enL) := by
+    Inv cost (callState s5 en kw a0w a1w fw cw adj enL row0) := by
   have g : Grow s1 s5 := hg2.trans (hg3.trans (hg4.trans hg5))
   have g0 : Grow st s5 := hg1.trans g
   have hfu4 : s4.fuel = st.fuel := (hg1.trans (hg2.trans (hg3.trans hg4))).fuel
@@ -2206,15 +2242,16 @@ theorem good_call_core (st s1 s2 s3 s4 s5 : RSt) (en kw a0w a1w fw : Nat) (cw : 
       simp only [callState, WordLin.eval_word]
       rw [hfu, ← hfw]; exact hle
 
-theorem good_call (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : RSt) (hinv : Inv cost st) :
-    Inv cost (opCall c k a0 a1 cs adj st) := by
+theorem good_call (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : RSt) (hinv : Inv cost st)
+    (row0 : Option Nat := none) :
+    Inv cost (opCall c k a0 a1 cs adj st row0) := by
   obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
   obtain ⟨hi2, hg2, _⟩ := materialize_spec k _ hi1
   obtain ⟨hi3, hg3, _⟩ := materialize_spec a0 _ hi2
   obtain ⟨hi4, hg4, _⟩ := materialize_spec a1 _ hi3
   obtain ⟨hic, hgc⟩ := matList_spec cs _ hi4
   obtain ⟨hi5, hg5, hf5⟩ := materialize_spec _ _ hic
-  exact inv_pushVal _ (good_call_core st _ _ _ _ _ _ _ _ _ _ _ _ _ hinv hg1 hf1 hg2 hg3 (hg4.trans hgc) hi5 hg5 hf5)
+  exact inv_pushVal _ (good_call_core st _ _ _ _ _ _ _ _ _ _ _ _ _ row0 hinv hg1 hf1 hg2 hg3 (hg4.trans hgc) hi5 hg5 hf5)
 
 theorem good_hashAl (ins : List WordLin) (nout : Nat) (st : RSt) (hinv : Inv cost st) :
     Inv cost (opHashAl ins nout st) := by
@@ -2459,6 +2496,8 @@ def stepOp (st : RSt) : SOp → RSt
   | .hashAlloc c v0 v1 v2 v3 => opHashAlloc (val st c) [val st v0, val st v1, val st v2, val st v3] st
   | .hash c ins => opHash (val st c) (ins.map (val st)) st
   | .call c k a0 a1 cs adj => opCall (val st c) (val st k) (val st a0) (val st a1) (cs.map (val st)) adj st
+  | .callRow0 c src a0 a1 cs =>
+    opCall (val st c) (WordLin.const (BitVec.ofNat 64 src)) (val st a0) (val st a1) (cs.map (val st)) false st (some src)
   | .hashAl ins nout => opHashAl (ins.map (val st)) nout st
   | .look c src pos a0 a1 cs => opLook (val st c) src pos (val st a0) (val st a1) (cs.map (val st)) st
   | .peek c src pos n => opPeek (val st c) src pos n st
@@ -2492,6 +2531,7 @@ theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st 
   | hashAlloc c v0 v1 v2 v3 => exact good_hashAlloc _ _ _ h
   | hash c ins => exact good_hash _ _ _ h
   | call c k a0 a1 cs adj => exact good_call _ _ _ _ _ _ _ h
+  | callRow0 c src a0 a1 cs => exact good_call _ _ _ _ _ _ _ h (some src)
   | hashAl ins nout => exact good_hashAl _ _ _ h
   | look c src pos a0 a1 cs => exact good_look _ _ _ _ _ _ _ h
   | peek c src pos n => exact good_peek _ _ _ _ _ h
@@ -2955,6 +2995,9 @@ def call (c callee a0 a1 : Nat) : SP Nat := emit (.call c callee a0 a1 [] false)
 def callC (c callee a0 a1 : Nat) (carry : List Nat) : SP Nat := emit (.call c callee a0 a1 carry false)
 /-- An adjacent call: answered by the next lane of this region (`callee` must be its id). -/
 def callNext (c callee a0 a1 : Nat) (carry : List Nat := []) : SP Nat := emit (.call c callee a0 a1 carry true)
+/-- A positional call directly targeting physical row `0` of region `src` (same call and fuel
+semantics, certified by `AdjacentLinkCo`'s `.row 0` link so the callee's entry origin is pinned). -/
+def callRow0 (c src a0 a1 : Nat) (carry : List Nat := []) : SP Nat := emit (.callRow0 c src a0 a1 carry)
 /-- An aligned hash of `ins` with `nout` output words (their first id). -/
 def hashAl (ins : List Nat) (nout : Nat) : SP Nat := emit (.hashAl ins nout)
 /-- A keyed static read under `c`: the lane of region `src` that ran on `(a0, a1)` and the carried
@@ -3573,29 +3616,28 @@ def digest50ClimbBook : SemBook :=
     SP.mux cont loopRet one
   { name := "digest50_climb", hashKind := .turboShake12, rootMode := .retWord, srcs := [start, chain] }
 
-/-- **Static reads** (`SP.look`, `SP.peek`). Region 1 is a chain of `n` rows carrying a state:
+/-- **Static reads** (`SP.callRow0`, `SP.peek`). Region 1 is a chain of `n ≥ 1` rows carrying a state:
 `s₀ = arg1` of the start and `s_{i+1} = rotr(s_i, 7) ^ (i + 0x9e3779b97f4a7c15)`. Region 2 is a
 chain of `n` rows; row `u` reads by position, without a call, row `u + 1` of region 1's table (a
 shift across regions; disabled on the last row) and row `0` (a broadcast), traps unless the first
 read's `arg0` is `u + 1`, and folds `s_{u+1} ^ (s₀ << 3)` into its carried accumulator. Region 0
-runs region 1 and then region 2, makes a keyed read of row `0` of region 1 on the chain's head
-`(0, n, s₀)`, and returns the accumulator.
+traps when `n = 0`, calls row `0` of region 1 on `(0, n, s₀)` via `SP.callRow0`, then calls row `0`
+of region 2 on `(0, n, 0)` via `SP.callRow0`, and returns the accumulator.
 
-The keyed read is what makes the reader's reads mean the chain: a read by position holds the
-record of *some* valid lane at its row, and region 1's lanes have free inputs (a second chain from
-another `s₀` is valid too, and the prover lays the table out). The static link holds row `0` to
-the head's inputs; the adjacent links pin rows `1 .. n - 1` to its successors. -/
+Anchoring **both** the producer head (`region 1` row `0`) and the reader head (`region 2` row `0`)
+with `SP.callRow0` keeps full call and strict fuel-descent semantics while binding both chain
+origins to physical row `0`: together with `AdjacentHost::chain` on both chains, neither a second
+chain, a spare-row displacement, nor an uncalled single-chain prefix `D[0] -> ... -> D[k]` can
+displace the reader's `.shift 1` reads. -/
 def staticReadsStart : SemSrc := SP.region 0 "static_reads_start" 1 do
     let one ← SP.const 1#64
-    let tblId ← SP.const 1#64
-    let rdId ← SP.const 2#64
     let z ← SP.const 0#64
     let n ← SP.arg0
     let s0 ← SP.arg1
-    let _ ← SP.callC one tblId z n [s0]
-    let r ← SP.callC one rdId z n [z]
-    let _ ← SP.look one 1 (.row 0) z n [s0]
-    return r
+    let nZero ← SP.isZero n
+    SP.trapIf nZero
+    let _ ← SP.callRow0 one 1 z n [s0]
+    SP.callRow0 one 2 z n [z]
 
 /-- Region 1 of `staticReadsBook`: the state chain. -/
 def staticReadsTbl : SemSrc := SP.regionC 1 "static_reads_tbl" 1 1 do
@@ -3679,8 +3721,12 @@ def Effect.isBlock : Effect → Bool
 /-- One effect: a tag byte and its words. -/
 private def encodeEffect (ba : ByteArray) : Effect → ByteArray
   | .call p =>
-    (pushU32List (pushU32s (ba.push 0) [p.en, p.callee, p.arg0, p.arg1, p.fuelIn, p.ret, p.fuelOut, p.status])
-      p.carry).push (if p.adj then 1 else 0)
+    let ba := pushU32List (pushU32s (ba.push 0) [p.en, p.callee, p.arg0, p.arg1, p.fuelIn, p.ret, p.fuelOut, p.status])
+      p.carry
+    match p.adj, p.row0 with
+    | true, _ => ba.push 1
+    | false, none => ba.push 0
+    | false, some target => pushU32 (ba.push 2) target
   | .read en addr f s => pushU32s (ba.push 1) [en, addr, f, s]
   | .alloc en ptr cells =>
     cells.foldl (fun acc c => pushU32s acc [c.1, c.2.1, c.2.2]) (pushU32s (ba.push 2) [en, ptr, cells.length])
@@ -3975,7 +4021,9 @@ private theorem toL_encodeEffect' (ba : ByteArray) (e : Effect) :
     fun acc row => toL_foldl u64Bytes toL_pushU64Nat_bv row acc
   cases e with
   | call p =>
-    simp [encodeEffect, toL_push, toL_pushU32s', toL_pushU32List', toL_empty, List.append_assoc]
+    rcases p with ⟨en, callee, a0, a1, fi, ret, fo, st, carry, adj, row0⟩
+    cases adj <;> cases row0 <;>
+      simp [encodeEffect, toL_push, toL_pushU32', toL_pushU32s', toL_pushU32List', toL_empty, List.append_assoc]
   | read en addr f s =>
     simp [encodeEffect, toL_push, toL_pushU32s', toL_empty, List.append_assoc]
   | alloc en ptr cells =>
@@ -4171,7 +4219,7 @@ private theorem stepOp_withEffects (st : RSt) (es : List Effect) (op : SOp) :
     unfold opHashAlloc; simp only [enable_withEffects, matList_withEffects]; rfl
   case hash =>
     unfold opHash; simp only [enable_withEffects, matList_withEffects]; rfl
-  case call =>
+  case call | callRow0 =>
     unfold opCall callState; simp only [enable_withEffects, materialize_withEffects, matList_withEffects]; rfl
   case hashAl =>
     unfold opHashAl; simp only [matList_withEffects]; rfl

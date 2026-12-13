@@ -36,8 +36,9 @@ use dreggference_sdk::pq_tab::{
 };
 use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
 use dreggference_wire::anon_pool::{
-    spend_ticket_nonce, AnonPoolState, PoolNullifierRecord,
+    spend_ticket_nonce, AnonPoolState, PoolNullifierRecord, PoolTree,
 };
+use dreggference_wire::pool_spend::POOL_QUAD_DEPTH;
 use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
 use dreggference_wire::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS;
 use dreggference_wire::tab_escrow::{
@@ -775,6 +776,16 @@ pub struct PoolDepositResponse {
     /// after confirmation. An unconfirmed response never changes the worker's tree or liability.
     pub confirmed: bool,
     pub deposit_ix_data_b64: String,
+    /// On-chain 4-ary `TurboSHAKE256` `DRGPOOL4` root matching `INIT_ANON_POOL`/`DEPOSIT_ANON_POOL_LEAF`.
+    #[serde(default)]
+    pub quad_pool_root_hex: Option<String>,
+}
+
+/// One level of a 4-ary `TurboSHAKE256` `DRGPOOL4` Merkle inclusion path (`QuadStep`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuadStepWire {
+    pub position: u8,
+    pub siblings_hex: [String; 3],
 }
 
 /// Optional JSON request payload for `POST /v1/pool/merkle-proof`.
@@ -807,6 +818,18 @@ pub struct PoolMerkleProofResponse {
     /// Live head root of the pool at response time.
     #[serde(default)]
     pub current_root_hex: Option<String>,
+    /// On-chain 4-ary `TurboSHAKE256` `DRGPOOL4` root matched by `quad_path`.
+    #[serde(default)]
+    pub quad_pool_root_hex: Option<String>,
+    #[serde(default)]
+    pub quad_is_checkpoint_root: bool,
+    #[serde(default)]
+    pub quad_checkpoint_root_hex: Option<String>,
+    #[serde(default)]
+    pub quad_current_root_hex: Option<String>,
+    /// 4-ary `TurboSHAKE256` `DRGPOOL4` inclusion path (`POOL_QUAD_DEPTH` steps) for on-chain `op 19`.
+    #[serde(default)]
+    pub quad_path: Option<Vec<QuadStepWire>>,
 }
 
 /// The `92 B` `PoolTabTerms` of an anonymous-pool open, as JSON.
@@ -877,6 +900,10 @@ pub struct PoolOpenTabRequest {
     /// `submit_onchain`; the chain refuses the open for any other stage.
     #[serde(default)]
     pub zk_stage_hex: Option<String>,
+    /// Optional 4-ary `TurboSHAKE256` `DRGPOOL4` root proven by `zk_stage_hex` when submitting
+    /// `OPEN_ANON_POOL_TAB` on-chain (`op 19`).
+    #[serde(default)]
+    pub quad_pool_root_hex: Option<String>,
 }
 
 /// Response payload for `POST /v1/pool/open-tab`.
@@ -1427,6 +1454,31 @@ fn evict_expired_tabs(map: &mut BTreeMap<(TabId, AllowanceId), TabAccount>, slot
     let before = map.len();
     map.retain(|_, acct| acct.in_flight > 0 || acct.last_claim_slot.is_none_or(|last| slot <= last));
     before - map.len()
+}
+
+/// Find the registered `DRGTAB01` escrow whose canonical on-chain PDA (`acct.address`) is `tab_pda`.
+///
+/// `tab_verifiers` stays keyed by `(escrow.payword_id, escrow.allowance_id)` so `DTIK0001` PayWord
+/// ticks resolve in `O(log N)` while queries, `SessionBind`, `QAUTH`, and `StreamReceipt.tab`
+/// bind to `tab_pda` (enabling `TabPayerProof` 10% slash recovery for pool-funded tabs too).
+fn find_tab_by_address<'a>(
+    map: &'a BTreeMap<(TabId, AllowanceId), TabAccount>,
+    tab_pda: &[u8; 32],
+) -> Option<(&'a (TabId, AllowanceId), &'a TabAccount)> {
+    if let Some((k, a)) = map.range((*tab_pda, [0u8; 32])..=(*tab_pda, [0xFFu8; 32])).next() {
+        if a.address.as_array() == tab_pda {
+            return Some((k, a));
+        }
+    }
+    map.iter().find(|(_, a)| a.address.as_array() == tab_pda)
+}
+
+fn find_tab_by_address_mut<'a>(
+    map: &'a mut BTreeMap<(TabId, AllowanceId), TabAccount>,
+    tab_pda: &[u8; 32],
+) -> Option<((TabId, AllowanceId), &'a mut TabAccount)> {
+    let key = find_tab_by_address(map, tab_pda).map(|(k, _)| *k)?;
+    map.get_mut(&key).map(|a| (key, a))
 }
 
 impl TabAccount {
@@ -2231,15 +2283,21 @@ impl WorkerState {
         last_claim_slot: Option<u64>,
     ) -> Result<(), String> {
         let tab = verifier.tab_id();
+        let addr_bytes = address.to_bytes();
         // One 32-byte id names one payer: an escrow cannot shadow a registered channel.
-        if self.pay_channels.lock().unwrap_or_else(|e| e.into_inner()).contains_channel(&tab) {
-            return Err("this id is a registered PayChannel on this worker".into());
+        {
+            let channels = self.pay_channels.lock().unwrap_or_else(|e| e.into_inner());
+            if channels.contains_channel(&tab) || channels.contains_channel(&addr_bytes) {
+                return Err("this id is a registered PayChannel on this worker".into());
+            }
         }
         if self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_TABS {
             self.tab_capacity_at(self.chain_slot());
         }
         let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
-        if map.range((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next().is_some() {
+        if map.range((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next().is_some()
+            || find_tab_by_address(&map, &addr_bytes).is_some()
+        {
             return Err("escrow is already registered on this worker".into());
         }
         if map.len() >= MAX_TABS {
@@ -2267,24 +2325,21 @@ impl WorkerState {
         Ok(())
     }
 
-    /// Whether this worker holds a verifier for escrow `tab`.
-    fn tab_registered(&self, tab: &TabId) -> bool {
-        self.tab_verifiers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .range((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32]))
-            .next()
-            .is_some()
+    /// Whether this worker holds a verifier for escrow PDA `tab_pda`.
+    fn tab_registered(&self, tab_pda: &TabId) -> bool {
+        let map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+        find_tab_by_address(&map, tab_pda).is_some()
     }
 
-    /// Whether `payer` names a registered escrow or a registered `PayChannel`.
+    /// Whether `payer` names a registered escrow PDA or a registered `PayChannel`.
     fn payer_registered(&self, payer: &[u8; 32]) -> bool {
         self.tab_registered(payer)
             || self.pay_channels.lock().unwrap_or_else(|e| e.into_inner()).contains_channel(payer)
     }
 
     /// Run `f` on the account `payer` names, under its table's lock: the registered escrow whose
-    /// `payword_id` it is, else the registered `PayChannel` at that address. `None` if neither.
+    /// canonical on-chain PDA (`acct.address`) it is, else the registered `PayChannel` at that
+    /// address. `None` if neither.
     fn with_payer<R>(
         &self,
         payer: &[u8; 32],
@@ -2292,8 +2347,8 @@ impl WorkerState {
     ) -> Option<R> {
         {
             let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((key, acct)) = map.range_mut((*payer, [0u8; 32])..=(*payer, [0xFFu8; 32])).next() {
-                return Some(f(PayerKey::Tab(*key), acct));
+            if let Some((key, acct)) = find_tab_by_address_mut(&mut map, payer) {
+                return Some(f(PayerKey::Tab(key), acct));
             }
         }
         let mut channels = self.pay_channels.lock().unwrap_or_else(|e| e.into_inner());
@@ -2326,7 +2381,7 @@ impl WorkerState {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&k)
                     .map(|acct| TabRecord::Bill {
-                        tab: k.0,
+                        tab: acct.address.to_bytes(),
                         last_seq: acct.last_seq,
                         answered_fee: acct.answered_fee,
                     });
@@ -2369,8 +2424,11 @@ impl WorkerState {
                     .map_err(|(_, msg)| msg),
                 TabRecord::Bill { tab, last_seq, answered_fee } => {
                     let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
-                    match map.range_mut((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next() {
-                        Some((_, acct)) => {
+                    let key = find_tab_by_address(&map, &tab)
+                        .or_else(|| map.range((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next())
+                        .map(|(k, _)| *k);
+                    match key.and_then(|k| map.get_mut(&k)) {
+                        Some(acct) => {
                             // The latest bill is authoritative: a refund lowers it again.
                             acct.last_seq = last_seq;
                             acct.answered_fee = answered_fee;
@@ -2662,13 +2720,14 @@ impl WorkerState {
     fn tab_backlog(&self) -> Vec<(TabId, TabBacklog)> {
         let map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
         map.iter()
-            .map(|((tab, _), a)| {
+            .map(|(_, a)| {
                 let highest = a.highest_tick();
                 let unit_price = a.verifier.unit_price();
+                let tab_pda = a.address.to_bytes();
                 (
-                    *tab,
+                    tab_pda,
                     TabBacklog {
-                        tab_hex: hex_encode(tab),
+                        tab_hex: hex_encode(&tab_pda),
                         address: a.address.to_string(),
                         claimed_tick: a.claimed_tick,
                         highest_tick: highest,
@@ -4116,6 +4175,12 @@ impl WorkerHttpServer {
         Some(guard.state().clone())
     }
 
+    pub fn anon_pool_quad_state(&self, pool_id: &[u8; 32]) -> Option<AnonPoolState<Box<[u8]>>> {
+        let ledger = self.state.anon_pools.lock().unwrap_or_else(|e| e.into_inner()).get(pool_id).cloned()?;
+        let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        Some(guard.quad_state().clone())
+    }
+
     pub fn anon_pool_nullifier(
         &self,
         pool_id: &[u8; 32],
@@ -4513,23 +4578,20 @@ fn claim_tab_now(
         .rpc_client
         .clone()
         .ok_or(("400 Bad Request", "worker has no Solana RPC configured".into()))?;
-    let (address, claim_lock) = state
-        .tab_verifiers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((tab, [0u8; 32])..=(tab, [0xFFu8; 32]))
-        .next()
-        .map(|(_, a)| (a.address, Arc::clone(&a.claim_lock)))
-        .ok_or_else(|| ("404 Not Found", "no tick verifier is registered for this escrow".into()))?;
+    let (address, claim_lock) = {
+        let map = state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+        find_tab_by_address(&map, &tab)
+            .or_else(|| map.range((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next())
+            .map(|(_, a)| (a.address, Arc::clone(&a.claim_lock)))
+            .ok_or_else(|| ("404 Not Found", "no tick verifier is registered for this escrow".into()))?
+    };
     let _claim = claim_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let voucher = state
-        .tab_verifiers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((tab, [0u8; 32])..=(tab, [0xFFu8; 32]))
-        .next()
-        .map(|(_, a)| absolute_voucher(&a.verifier, a.settled_tick))
-        .ok_or_else(|| ("404 Not Found", "escrow disappeared before its claim".into()))?;
+    let voucher = {
+        let map = state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+        find_tab_by_address(&map, address.as_array())
+            .map(|(_, a)| absolute_voucher(&a.verifier, a.settled_tick))
+            .ok_or_else(|| ("404 Not Found", "escrow disappeared before its claim".into()))?
+    };
     let rep = submit_tab_claim(
         &mut rpc,
         &state.program_id,
@@ -4542,7 +4604,7 @@ fn claim_tab_now(
         ("500 Internal Server Error", e.to_string())
     })?;
     let mut map = state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, acct)) = map.range_mut((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next() {
+    if let Some((_, acct)) = find_tab_by_address_mut(&mut map, address.as_array()) {
         acct.claimed_tick = acct.claimed_tick.max(rep.settled_tick);
     }
     Ok(rep)
@@ -4615,7 +4677,7 @@ fn handle_tab_register(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         }
     }
     let map = state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
-    match map.range((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next() {
+    match find_tab_by_address(&map, &tab) {
         Some((_, a)) => (
             "200 OK",
             serde_json::to_vec(&TabTickResponse {
@@ -4939,36 +5001,41 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         .as_ref()
         .map(|(profile, raw)| (*profile, raw.as_slice()));
     let (
-        base_state,
+        base_quad_state,
         mut candidate,
         leaf_index,
         candidate_root,
+        candidate_quad_root,
         candidate_next,
         deposit_ix,
         depth,
         denomination,
         current_root,
+        current_quad_root,
         current_next,
     ) = {
         let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-        let base_state = guard.state().as_bytes().to_vec();
+        let base_quad_state = guard.quad_state().as_bytes().to_vec();
         let mut candidate = guard.clone();
         let (leaf_index, candidate_root, deposit_ix) =
             match candidate.deposit_leaf(id_leaf, req.amount, qsag_ref) {
                 Ok(v) => v,
                 Err(e) => return (e.http_status(), err_json(e)),
             };
+        let candidate_quad_root = candidate.quad_state().current_root();
         (
-            base_state,
+            base_quad_state,
             candidate.clone(),
             leaf_index,
             candidate_root,
-            candidate.state().next_leaf_index(),
+            candidate_quad_root,
+            candidate.quad_state().next_leaf_index(),
             deposit_ix,
             guard.state().depth(),
-            guard.state().denomination(),
+            guard.quad_state().denomination(),
             guard.state().current_root(),
-            guard.state().next_leaf_index(),
+            guard.quad_state().current_root(),
+            guard.quad_state().next_leaf_index(),
         )
     };
 
@@ -4977,8 +5044,9 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
     if let Some(rpc) = state.rpc_client.as_ref() {
         match rpc.get_account_info(&pool_pda) {
             Ok(Some(info)) if info.owner == state.program_id => {
-                confirmed = AnonPoolState::load_strict(info.data.as_slice())
-                    .is_some_and(|chain| chain.as_bytes() == candidate.state().as_bytes());
+                // Validate the live on-chain 10,006 B 4-ary TurboSHAKE256 `DRGPOOL4` account
+                // header and root rings (op 17/18) instead of comparing against binary `DRGPOOL2`.
+                confirmed = candidate.confirm_onchain_quad_state(info.data.as_slice());
             }
             Ok(_) => {}
             Err(e) => return ("502 Bad Gateway", err_json(format!("pool confirmation RPC: {e}"))),
@@ -4991,7 +5059,7 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
     }
     if confirmed {
         let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.state().as_bytes() != base_state.as_slice() {
+        if guard.quad_state().as_bytes() != base_quad_state.as_slice() {
             return (
                 "409 Conflict",
                 err_json("pool changed while confirming deposit; repeat the confirmation request"),
@@ -4999,10 +5067,10 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         }
         std::mem::swap(&mut *guard, &mut candidate);
     }
-    let (pool_root, next_leaf_index) = if confirmed {
-        (candidate_root, candidate_next)
+    let (pool_root, quad_pool_root, next_leaf_index) = if confirmed {
+        (candidate_root, candidate_quad_root, candidate_next)
     } else {
-        (current_root, current_next)
+        (current_root, current_quad_root, current_next)
     };
     let (pool_vault_pda, _) = anon_pool_vault_pda(&state.program_id, &pool_id);
     let resp = PoolDepositResponse {
@@ -5016,6 +5084,7 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         next_leaf_index,
         confirmed,
         deposit_ix_data_b64: BASE64.encode(&deposit_ix.data),
+        quad_pool_root_hex: Some(hex_encode(&quad_pool_root)),
     };
     (if confirmed { "200 OK" } else { "202 Accepted" }, serde_json::to_vec(&resp).unwrap())
 }
@@ -5036,9 +5105,39 @@ fn respond_pool_merkle_proof(
             err_json(format!("leaf_index {leaf_index} out of range")),
         );
     };
+    let quad_proof = guard.quad_merkle_proof_detailed(leaf_index);
     let depth = guard.state().depth();
-    let denomination = guard.state().denomination();
+    let denomination = guard.quad_state().denomination();
     drop(guard);
+
+    let (
+        quad_pool_root_hex,
+        quad_is_checkpoint_root,
+        quad_checkpoint_root_hex,
+        quad_current_root_hex,
+        quad_path,
+    ) = match quad_proof {
+        Some(qp) => (
+            Some(hex_encode(&qp.pool_root)),
+            qp.is_checkpoint_root,
+            qp.checkpoint_root.as_ref().map(|r| hex_encode(r)),
+            Some(hex_encode(&qp.current_root)),
+            Some(
+                qp.path
+                    .iter()
+                    .map(|step| QuadStepWire {
+                        position: step.position,
+                        siblings_hex: [
+                            hex_encode(&step.siblings[0]),
+                            hex_encode(&step.siblings[1]),
+                            hex_encode(&step.siblings[2]),
+                        ],
+                    })
+                    .collect(),
+            ),
+        ),
+        None => (None, false, None, None, None),
+    };
 
     let resp = PoolMerkleProofResponse {
         pool_id_hex: hex_encode(&pool_id),
@@ -5052,6 +5151,11 @@ fn respond_pool_merkle_proof(
         is_checkpoint_root: proof.is_checkpoint_root,
         checkpoint_root_hex: proof.checkpoint_root.as_ref().map(|r| hex_encode(r)),
         current_root_hex: Some(hex_encode(&proof.current_root)),
+        quad_pool_root_hex,
+        quad_is_checkpoint_root,
+        quad_checkpoint_root_hex,
+        quad_current_root_hex,
+        quad_path,
     };
     ("200 OK", serde_json::to_vec(&resp).unwrap())
 }
@@ -5350,7 +5454,15 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
     }
 
     // The bundle check above is this worker's own admission decision. What moves pool funds is
-    // the spend proof the chain's pinned verifier accepted: the open consumes its stage.
+    // the spend proof the chain's pinned verifier accepted: the open consumes its stage against
+    // the on-chain 4-ary `TurboSHAKE256` `DRGPOOL4` root ring.
+    let quad_root_override = match &req.quad_pool_root_hex {
+        Some(h) => match hex_decode_fixed::<32>(h) {
+            Ok(r) => Some(r),
+            Err(e) => return ("400 Bad Request", err_json(e)),
+        },
+        None => None,
+    };
     let mut tx_signature = None;
     if req.submit_onchain {
         if let Some(rpc) = rpc.as_mut() {
@@ -5360,10 +5472,52 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
                     err_json("submit_onchain requires zk_stage_hex: the verified spend-proof stage this open consumes"),
                 );
             };
+            let (pool_pda, _) = anon_pool_pda(&state.program_id, &pool_id);
+            let onchain_quad_root = match quad_root_override {
+                Some(r) => r,
+                None => ledger
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .quad_state()
+                    .current_root(),
+            };
+            match rpc.get_account_info(&pool_pda) {
+                Ok(Some(info)) if info.owner == state.program_id => {
+                    let valid = AnonPoolState::load_strict(info.data.as_slice()).is_some_and(|chain| {
+                        chain.tree() == PoolTree::TurboShakeQuad
+                            && chain.pool_id() == &pool_id
+                            && chain.depth() == POOL_QUAD_DEPTH as u8
+                            && chain.is_known_root(&onchain_quad_root)
+                    });
+                    if !valid {
+                        return (
+                            "400 Bad Request",
+                            err_json("on-chain DRGPOOL4 pool does not hold the requested 4-ary spend root"),
+                        );
+                    }
+                }
+                Ok(_) => {
+                    return (
+                        "404 Not Found",
+                        err_json("on-chain DRGPOOL4 pool account missing or wrong owner"),
+                    );
+                }
+                Err(e) => {
+                    return (
+                        "502 Bad Gateway",
+                        err_json(format!("on-chain DRGPOOL4 pool read: {e}")),
+                    );
+                }
+            }
+            let mut onchain_prepared = prepared.clone();
+            onchain_prepared.claim.depth = POOL_QUAD_DEPTH as u8;
+            onchain_prepared.claim.pool_root = onchain_quad_root;
+            onchain_prepared.open_args.claim.depth = POOL_QUAD_DEPTH as u8;
+            onchain_prepared.open_args.claim.pool_root = onchain_quad_root;
             let open_ix = ledger
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .open_ix(&prepared, &zk_stage);
+                .open_ix(&onchain_prepared, &zk_stage);
             let worker_signer = state.signer.solana_signer();
             match rpc.send_and_confirm(&[open_ix], &*worker_signer, &[&*worker_signer]) {
                 Ok(tx) => tx_signature = Some(tx.signature),
@@ -6477,6 +6631,7 @@ mod tests {
             current_slot,
             submit_onchain,
             zk_stage_hex: None,
+            quad_pool_root_hex: None,
         }
     }
 
@@ -6897,8 +7052,10 @@ mod tests {
         assert_eq!(null_rec.spent_slot, open_slot + 3);
 
         // 6. Execute a real `StreamReinsPIRe` `DRGBIN01` query over HTTP billed to the newly opened
-        //    unlinkable escrow, covered by a tick released before the query. The escrow's ticks and
-        //    receipts carry its pool-derived `payword_id`, not its address.
+        //    unlinkable escrow, covered by a tick released before the query. PayWord ticks carry
+        //    its pool-derived `payword_id` (`TabTickVerifier`), while SessionBind, QAUTH, queries,
+        //    and `StreamReceipt.tab` carry `tab_pda` (`channel_pda`) so pool payers satisfy
+        //    `TabPayerProof::PqTab` and recover the 10% slash finder share!
         assert_ne!(keys.payword_id(), channel_pda);
         let (lp, mask) = client
             .stream_params_for_matrix(0)
@@ -6913,18 +7070,19 @@ mod tests {
         assert!(client.stage_ksk_bin(0, &session_id, s_client.upload(), None).is_err());
         let ksk_root = ksk_upload_dispute58_root(s_client.upload()).unwrap();
         let stranger = SigningKey::from_bytes(&[0x63u8; 32]);
-        let forged = SessionBind::sign_payer(keys.payword_id(), &session_id, &ksk_root, &stranger);
+        let forged = SessionBind::sign_payer(channel_pda, &session_id, &ksk_root, &stranger);
         assert!(client
             .stage_ksk_bin(0, &session_id, s_client.upload(), Some(&forged))
             .is_err());
-        let bind = SessionBind::sign_payer(keys.payword_id(), &session_id, &ksk_root, &refund_key);
+        let bind = SessionBind::sign_payer(channel_pda, &session_id, &ksk_root, &refund_key);
         // A pool-funded escrow gets no credit: nothing is staged for it before its first tick.
         assert!(client
             .stage_ksk_bin(0, &session_id, s_client.upload(), Some(&bind))
             .is_err());
         let prepaid = keys.prepay(1_000).unwrap();
-        // 1,000 lamports rounds up to one tick of the 100-tick escrow.
+        // 1,000 lamports rounds up to one tick of the 100-tick escrow, keyed by `payword_id`.
         assert_eq!(prepaid.len(), 1);
+        assert_eq!(prepaid[0].tab_id, keys.payword_id());
         let paid = client.pay_tab_tick(&prepaid[0]).unwrap();
         assert_eq!((paid.highest_tick, paid.accrued_payout), (1, denomination / 100));
         client
@@ -6940,16 +7098,42 @@ mod tests {
         let query_key = Ed448SigningKey::from_seed([0x64; 57]);
         let query_sig = refund_key
             .sign(&qauth_key_bind_message(
-                &keys.payword_id(),
+                &channel_pda,
                 &query_key.verifying_key().0,
             ))
             .to_bytes();
         client
-            .bind_tab_qauth(&keys.payword_id(), &query_key.verifying_key().0, &query_sig)
+            .bind_tab_qauth(&channel_pda, &query_key.verifying_key().0, &query_sig)
             .unwrap();
         let seq = keys.next_seq();
-        let qauth = WorkerQueryAuth::sign(
+        // Passing `payword_id` instead of `tab_pda` in a query MUST be rejected (never mint an
+        // unrecoverable receipt whose `tab` fails `TabPayerProof`).
+        let bad_qauth = WorkerQueryAuth::sign(
             keys.payword_id(),
+            seq,
+            stream_query.dispute58_query_root().unwrap(),
+            ksk_root,
+            min_slot,
+            1_000,
+            &query_key,
+        );
+        assert!(client
+            .query_compact_bin(
+                0,
+                &QueryBinReq {
+                    tab: keys.payword_id(),
+                    seq,
+                    fee: 1_000,
+                    min_slot,
+                    m_rows: 1,
+                    session_id: Some(session_id.clone()),
+                    qauth: Some(bad_qauth),
+                    query: q_bytes.clone(),
+                },
+            )
+            .is_err());
+        let qauth = WorkerQueryAuth::sign(
+            channel_pda,
             seq,
             stream_query.dispute58_query_root().unwrap(),
             ksk_root,
@@ -6961,7 +7145,7 @@ mod tests {
             .query_compact_bin(
                 0,
                 &QueryBinReq {
-                    tab: keys.payword_id(),
+                    tab: channel_pda,
                     seq,
                     fee: 1_000,
                     min_slot,
@@ -6972,6 +7156,16 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(receipt.receipt.tab, channel_pda);
+        assert_ne!(receipt.receipt.tab, keys.payword_id());
+        // Pool payer opens `StreamReceipt.tab` with `TabPayerProof::PqTab` to claim the 10% slash share.
+        let payer_proof = keys.tab_payer_proof();
+        assert_eq!(payer_proof.payer(), &refund_owner);
+        assert!(payer_proof.derives(&receipt.receipt.tab, |seeds| {
+            Address::create_program_address(seeds, &program_id)
+                .ok()
+                .map(|a| *a.as_array())
+        }));
         let ticks = keys
             .accept_stream(&StreamAnswer {
                 pending: &pending,
@@ -8269,5 +8463,175 @@ mod tests {
             .note_chain_state(&vault, &channel_id, &closing)
             .unwrap();
         assert_eq!(status(srv.state.charge_tab(&channel, 4, fee, Some(&key))).0, "410 Gone");
+    }
+
+    /// Regression: `POST /v1/pool/deposit` confirms against the real on-chain `10,006 B` 4-ary
+    /// `TurboSHAKE256` `DRGPOOL4` account (written by op 17/18), rejects dead binary `DRGPOOL2`
+    /// accounts and tampered roots, and `/v1/pool/merkle-proof` serves the matching 4-ary
+    /// `QuadStep` path.
+    #[test]
+    fn http_anon_pool_deposit_confirms_against_real_drgpool4_rpc_and_rejects_drgpool2() {
+        use dreggference_wire::anon_pool::{AnonPoolParams, ANON_POOL_FAST_DEPTH};
+        use dreggference_wire::pool_spend::{quad_path_root, QuadStep};
+        use dreggference_wire::protocol::NATIVE_SOL_MINT;
+
+        let program_id = Address::new_unique();
+        let worker_kp = Keypair::new();
+        let pool_id = [0x4Cu8; 32];
+        let denomination = 100_000_000u64;
+        let (pool_pda, pool_bump) = anon_pool_pda(&program_id, &pool_id);
+        let leaf_0 = [0x7Au8; 32];
+
+        // Shared mock Solana JSON-RPC account bytes returned for `getAccountInfo(pool_pda)`.
+        let rpc_account_bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let stop_rpc = Arc::new(AtomicBool::new(false));
+        let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        rpc_listener.set_nonblocking(true).unwrap();
+        let rpc_addr = rpc_listener.local_addr().unwrap();
+        let rpc_bytes_t = Arc::clone(&rpc_account_bytes);
+        let stop_rpc_t = Arc::clone(&stop_rpc);
+        let owner_b58 = program_id.to_string();
+        let rpc_thread = thread::spawn(move || {
+            while !stop_rpc_t.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = rpc_listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let Ok(Some(req)) = read_http_request_keepalive(&mut reader) else {
+                    continue;
+                };
+                let body_str = String::from_utf8_lossy(&req.body);
+                let json = if body_str.contains("\"getSlot\"") {
+                    r#"{"jsonrpc":"2.0","result":500,"id":1}"#.to_string()
+                } else if body_str.contains("\"getAccountInfo\"") {
+                    let bytes = rpc_bytes_t.lock().unwrap().clone();
+                    match bytes {
+                        Some(raw) => format!(
+                            r#"{{"jsonrpc":"2.0","result":{{"context":{{"slot":500}},"value":{{"data":["{}","base64"],"executable":false,"lamports":70000000,"owner":"{}","rentEpoch":0}}}},"id":1}}"#,
+                            BASE64.encode(&raw),
+                            owner_b58
+                        ),
+                        None => r#"{"jsonrpc":"2.0","result":{"context":{"slot":500},"value":null},"id":1}"#.to_string(),
+                    }
+                } else {
+                    r#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let srv = WorkerHttpServer::start_with_anon_pool(
+            "127.0.0.1:0",
+            WorkerServerConfig {
+                program_id,
+                model_id: 1,
+                worker_keypair: worker_kp.insecure_clone(),
+                weights: tiny_worker_weights(),
+                extra_matrices: Vec::new(),
+                security: SecurityTier::Everyday80,
+                stream_params_override: Some(StreamParams::insecure_test(16)),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
+                fee_per_prompt: 1_000,
+                rpc_url: Some(format!("http://{rpc_addr}")),
+                defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+                ed448_signer: None,
+            },
+            AnonPoolPolicyConfig {
+                pool_id,
+                depth: ANON_POOL_FAST_DEPTH as u8,
+                denomination,
+                qsag_vault: [0u8; 32],
+                qsag_program_id: None,
+                rp_id: TEST_RP_ID.as_bytes().to_vec(),
+                origin: TEST_ORIGIN.into(),
+                require_uv: true,
+                worker_ed448_id: TEST_WORKER_ED448_ID,
+                min_epoch: 1,
+                spend_gate: TEST_SPEND_GATE,
+            },
+        )
+        .unwrap();
+
+        let client = HttpWorkerClient::new(srv.base_url());
+        let dep_req = PoolDepositRequest {
+            pool_id_hex: hex_encode(&pool_id),
+            id_leaf_hex: hex_encode(&leaf_0),
+            amount: denomination,
+            funding_mode: "direct".into(),
+            qsag_spend_ix_b64: None,
+            qsag_profile: None,
+        };
+
+        // 1. Dead binary `DRGPOOL2` bytes on chain MUST NOT confirm.
+        let mut legacy_bin = AnonPoolState::new_boxed(&AnonPoolParams {
+            pool_id,
+            payment_mint: NATIVE_SOL_MINT,
+            denomination,
+            qsag_vault: [0u8; 32],
+            qsag_program: [0u8; 32],
+            depth: ANON_POOL_FAST_DEPTH as u8,
+            bump: pool_bump,
+        })
+        .unwrap();
+        legacy_bin.insert_leaf(leaf_0).unwrap();
+        *rpc_account_bytes.lock().unwrap() = Some(legacy_bin.as_bytes().to_vec());
+        let r_bin = client.pool_deposit(&dep_req).unwrap();
+        assert!(!r_bin.confirmed, "dead binary DRGPOOL2 account must be rejected");
+        assert_eq!(srv.anon_pool_quad_state(&pool_id).unwrap().next_leaf_index(), 0);
+
+        // 2. Real on-chain 10,006 B 4-ary `TurboSHAKE256` `DRGPOOL4` bytes (matching op 17/18)
+        //    MUST confirm cleanly!
+        let mut onchain_quad = AnonPoolState::new_boxed_quad(&AnonPoolParams {
+            pool_id,
+            payment_mint: NATIVE_SOL_MINT,
+            denomination,
+            qsag_vault: [0u8; 32],
+            qsag_program: [0u8; 32],
+            depth: POOL_QUAD_DEPTH as u8,
+            bump: pool_bump,
+        })
+        .unwrap();
+        let (idx_q, quad_root) = onchain_quad.insert_leaf_quad(leaf_0).unwrap();
+        assert_eq!(idx_q, 0);
+        *rpc_account_bytes.lock().unwrap() = Some(onchain_quad.as_bytes().to_vec());
+        let r_quad = client.pool_deposit(&dep_req).unwrap();
+        assert!(r_quad.confirmed, "real DRGPOOL4 on-chain account must confirm");
+        assert_eq!(r_quad.leaf_index, 0);
+        assert_eq!(r_quad.next_leaf_index, 1);
+        assert_eq!(r_quad.quad_pool_root_hex.as_deref(), Some(hex_encode(&quad_root).as_str()));
+        assert_eq!(srv.anon_pool_quad_state(&pool_id).unwrap().current_root(), quad_root);
+        assert_eq!(r_quad.pool_pda, pool_pda.to_string());
+
+        // 3. `/v1/pool/merkle-proof` serves the matching 4-ary `DRGPOOL4` `QuadStep` path.
+        let proof = client.pool_merkle_proof(&pool_id, 0).unwrap();
+        assert_eq!(proof.quad_pool_root_hex.as_deref(), Some(hex_encode(&quad_root).as_str()));
+        let steps: Vec<QuadStep> = proof
+            .quad_path
+            .expect("quad_path present")
+            .iter()
+            .map(|w| QuadStep {
+                position: w.position,
+                siblings: [
+                    hex_decode_fixed::<32>(&w.siblings_hex[0]).unwrap(),
+                    hex_decode_fixed::<32>(&w.siblings_hex[1]).unwrap(),
+                    hex_decode_fixed::<32>(&w.siblings_hex[2]).unwrap(),
+                ],
+            })
+            .collect();
+        assert_eq!(steps.len(), POOL_QUAD_DEPTH);
+        assert_eq!(quad_path_root(&leaf_0, &steps), quad_root);
+
+        stop_rpc.store(true, Ordering::Relaxed);
+        drop(srv);
+        rpc_thread.join().unwrap();
     }
 }

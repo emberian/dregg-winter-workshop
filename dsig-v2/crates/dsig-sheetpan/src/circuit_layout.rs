@@ -1,41 +1,32 @@
 //! Static `bit_vars = 26` segment map, slot allocator, and deterministic parent-transcript
 //! recorder shared identically between `StepVk::build()` and `synthesize_step_witness()`.
 
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use dsig_binfield::merkle::{bin_hash_node, bin_leaf_addr};
 use dsig_binfield::pcs::{BinCommitment, BinPcsParams, BinPcsProof, TreeOpening};
-use dsig_binfield::merkle::bin_hash_node;
-use dsig_binfield::{BinDigest, BinExt, BinTarget, GF2_64};
-use dsig_field::keccak::Digest;
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTarget, GF2_64};
+use dsig_field::keccak::{DOMAIN_LEAF, Digest, hash_addressed_nodes48_batch, keccak_p12, keccak_p12_batch};
+use dsig_field::par;
 use dsig_keccak_gkr::{GkrProof, Variant};
 use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, ShoutDigitBase};
 use dsig_slab::word_ops::{SimdWordAndProof, WordSystem};
 use dsig_slab::{KeccakCo, Layout, SegId, SlabOpening};
 
-use crate::bshout::{
-    BinExtShoutProof, LABEL_BS_K, LABEL_BS_K_FIN, LABEL_BS_OH, LABEL_BS_OH_FIN, LABEL_BS_PROD,
-    LABEL_BS_PROD_FIN, LABEL_BS_READ,
-};
-use crate::fft_gkr::{
-    LABEL_R4FFT_CW_VAL, LABEL_R4FFT_FIN, LABEL_R4FFT_LAYER, Radix4FftGkrProof, Radix4FftGkrSpec,
-    Radix4FftLayerProof,
-};
+use crate::bshout::BinExtShoutProof;
+use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftGkrSpec, Radix4FftLayerProof};
 use crate::gadgets::{
     EqTreeLayout, FinalMleLayout, Layer0BaseFoldLayout, Layer1BaseFoldLayout, SigmaLayout, SumcheckHighDegLayout,
 };
 use crate::keccak_gkr::{KECCAK_GKR_LAYERS, KeccakGkrLayout};
 use crate::ring_frob_gkr::{
-    LABEL_RF_LAYER, LABEL_RF_LAYER_FIN, LABEL_RF_SC0, LABEL_RF_SC0_FIN, LABEL_RF_W_EVAL,
     RF_I_VARS, RF_LAYER_WIRES, RingFrobGkrProof, RingFrobGkrSpec, RingFrobLayerProof,
 };
 use crate::receipt_step::receipt_slot_word_system;
-use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_WORDS, StepStmt};
-use crate::transcript_tape::{
-    FramedPart, LABEL_REFILL_EVAL, RecordedTranscript, RefillEvalProof, SqueezeDstSpan,
-    TranscriptRecorder,
-};
-use crate::unified::{
-    LABEL_UNI_BE_FINALS, LABEL_UNI_BIND, LABEL_UNI_INNER, LABEL_UNI_OUTER, LABEL_UNI_PRIOR,
-    LABEL_UNI_STMT, LABEL_UNI_VAL, LABEL_UNI_VK, LABEL_UNI_W_FINALS, UnifiedStepProof,
-};
+use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_WORDS, StepStmt, digest_to_words};
+use crate::transcript_tape::{RecordedTranscript, SqueezeDstSpan, TranscriptRecorder};
+use crate::unified::UnifiedStepProof;
 use crate::vm::SlotId;
 
 /// Canonical Fiat-Shamir domain label for every flat `SpineStep` proof.
@@ -77,9 +68,10 @@ pub const STEP_CANOPY_D: usize = STEP_CANOPY_LOG_K / 2; // 9
 pub const STEP_CANOPY_DV: usize = 4; // 2^4 = 16 >= 9
 pub const STEP_CANOPY_LOG_N: usize = 12;
 pub const STEP_CANOPY_VAL_BITS: usize = 6;
-/// `canopy_q` (`4,096` queries): slots `0..16` packed in lanes `q in 0..STEP_Q` (`query = 16*q + s`),
-/// tail slots `16, 17, 18` (`Canopy1` words `4, 5, 6`) at `256`-aligned bases `3328, 3584, 3840`!
-pub const CANOPY_Q_TAIL_BASES: [usize; 3] = [13 * 256, 14 * 256, 15 * 256];
+/// `canopy_q` (`4,096` queries): slots `0..16` packed in lanes `q in 0..STEP_Q` (`query = 16*q + s`:
+/// `5` CW limbs + `6` Stage-0 canopy words + `5` Stage-1 canopy words `0..5`), and tail slot `16`
+/// (`Canopy1` word `5`) at `256`-aligned base `3328`!
+pub const CANOPY_Q_TAIL_BASES: [usize; 1] = [13 * 256];
 
 pub const STEP_BSHOUT_LOG_K: usize = 16;
 pub const STEP_BSHOUT_D: usize = STEP_BSHOUT_LOG_K / 2; // 8
@@ -93,12 +85,14 @@ pub const STEP_NUM_BINEXT_REGIONS: usize = 10; // fold0, alg_main, alg_aux, kecc
 pub const STEP_OUTER_VARS: usize = 27; // max(keccak: 6+6+15=27)
 pub const STEP_MIN_LINK_DIMS: [usize; 3] = [8, 12, 5]; // shared (r_vars, l_vars, p_vars)
 
-/// Planar codeword (`5 * 32,768 = 163,840` words) + Layer 0 & 1 Canopies + `[const_bytes || P_w || const_pool]`
-/// inside `canopy` (`262,144` words), followed by `1,024` co-resident external `EvalVm` lanes (`3,072..4,096`).
+/// Planar codeword (`5 * 32,768 = 163,840` words) + Layer 0 & 1 Canopies +
+/// `[const_words || canopy_tli (512 words) || P_w || const_pool]` inside `canopy` (`262,144` words),
+/// followed by `1,024` co-resident external `EvalVm` lanes (`3,072..4,096`).
 pub const CANOPY0_ARENA_BASE: usize = 5 * (1 << STEP_D_FINAL); // 163,840 (multiple of 16)
 pub const CANOPY1_ARENA_BASE: usize = CANOPY0_ARENA_BASE + CANOPY_LEAVES * 8; // 165,888 (multiple of 16)
 pub const CANOPY_PROG_BASE: usize = CANOPY1_ARENA_BASE + CANOPY_LEAVES * 8; // 167,936 = 164 * 1024 (1024-aligned!)
-pub const CANOPY_CONST_BLOCK_BITS: usize = 10; // `<= 1,024` words for deduplicated `ConstBytesTable`
+pub const CANOPY_CONST_BLOCK_BITS: usize = 10; // `<= 1,024` words for deduplicated `ConstWordsTable`
+pub const CANOPY_TLI_WORDS: usize = 512; // `Canopy01[0..512]` packed `(tree | level<<8 | index<<16)` words
 pub const CANOPY_VM_BASE_LANE: usize = 3072; // word 196,608 .. 262,144 (`1,024` lanes!)
 pub const CANOPY_VM_LANES: usize = 1024;
 
@@ -136,15 +130,14 @@ pub const SW_W_L_T0: usize = 21;
 pub const SW_W_L_T1: usize = 22;
 pub const SW_W_L: usize = 23;
 
-// Control-plane lanes (`1024..1032`, using ONLY words `0..18`, safely above `t_refill <= 1024`!).
+// Control-plane lanes (`1024..1031`, using words `0..18`).
 pub const SW_CTRL_LANE: usize = 1024;
 pub const SW_PVK_IN_LANE: usize = 1025; // words 0..13 = P_VK Keccak input
 pub const SW_DIGESTS_LANE: usize = 1026; // words 0..7 spec_digest_wit, 7..14 prog_digest
-pub const SW_ROOTS_LANE: usize = 1027; // words 0..7 parent_root0, 7..14 parent_inner_root0
+pub const SW_ROOTS_LANE: usize = 1027; // words 0..6 parent_root0 (48B), 7..13 parent_inner_root0 (48B)
 pub const SW_PARENT_WORDS_LANE: usize = 1028; // words 0..17 = parent_stmt.to_words()
 pub const SW_SELF_WORDS_LANE: usize = 1029; // words 0..17 = self_stmt.to_words() (pinned by dynamic_positions!)
-pub const SW_PARENT_BYTES_LANE: usize = 1030; // words 0..17 = parent_stmt.to_bytes() (130 bytes)
-pub const SW_TAIL_LANE: usize = 1031; // words 0..17 = tail_block
+pub const SW_PARENT_BYTES_LANE: usize = 1030; // words 0..17 = parent_stmt.to_bytes() (130 bytes zero-padded)
 
 /// Starting lane of `18 * STEP_Q = 3,744` `(pos_cur, mask)` pairs in `wf_reg` (`lane_vars = 15, word_vars = 1`):
 /// `65 * 256 = 16,640` (`256`-aligned; word offset `33,280 = 1,040 * 32 .. 40,768 <= 65,536`).
@@ -173,8 +166,6 @@ pub const AUX_FINAL_MLE_FOLD: usize = 512; // 512..1026
 pub const AUX_BSHOUT_PROD_BASE: usize = 1056; // 160 lanes (1056..1216, 32-aligned, deg=9)
 pub const AUX_CANOPY_PROD_BASE: usize = 1216; // 224 lanes (1216..1440, 32-aligned, deg=10)
 pub const AUX_RING_FROB_BASE: usize = 1472; // 256 lanes (1472..1728, 64-aligned)
-pub const AUX_ZPK_BASE: usize = 1792; // 128 lanes (1792..1920, 128-aligned)
-pub const AUX_EQ_A_LO_BASE: usize = 1920; // 128 lanes (1920..2048, 128-aligned)
 pub const AUX_SIGMA_BASE: usize = 2048; // 65 lanes (2048..2113)
 pub const AUX_VM_BASE: usize = 2176; // 1,920 external VM lanes (2176..4096, multiple of 8!)
 pub const AUX_VM_LANES: usize = 1920;
@@ -452,14 +443,8 @@ pub struct ParentSlots {
     /// First lane of the `const_slots` in `slot 7` (after the `192` in the Deg-2 block).
     pub const_slot7_lane_start: usize,
     pub assert_ranges: Vec<(usize, usize, usize)>, // `(lane_start, lane_count, slot_idx)`
-    pub z_pow_lane_start: usize, // 136 lanes in `slot 6` (`Z_POW[0..136] = zeta^0..zeta^135`)
     pub nz_bit_lane: usize,
     pub nz_bit_slot: usize,
-    pub re_eta_loc: (usize, usize),
-    pub re_rho_kl_locs: Vec<(usize, usize)>,
-    pub re_c_pad_sum_loc: (usize, usize),
-    pub re_w_out_refill_loc: (usize, usize),
-    pub re_w_a_sum_loc: (usize, usize),
     pub parent_stmt_ext_lane_start: usize, // `17` lanes in `slot 7` (`GF2_64(parent_stmt.to_words()[0..17])`)
     pub parent_stmt_ext_slots: [SlotId; STEP_STMT_WORDS],
     pub r4fft_t3_slot7_base: usize, // contiguous `39`-lane `t3` scratch in `slot 7` of Deg-2!
@@ -507,12 +492,6 @@ pub struct ParentSlots {
     pub rf_layer_finals: Vec<Vec<SlotId>>, // lens 2, 3, 5, 10, 20
     pub r4fft_cw_val: SlotId,
     pub r4fft_layer_finals: [[SlotId; 4]; STEP_R4FFT_LAYERS],
-    /// Parent proof's `RefillEvalProof` inputs (distinct from THIS step's `re_*_loc` witness slots!).
-    pub par_re_eta: SlotId,
-    pub par_re_rho_kl: Vec<SlotId>,
-    pub par_re_c_pad_sum: SlotId,
-    pub par_re_w_out_refill: SlotId,
-    pub par_re_w_a_sum: SlotId,
     pub uni_table_val: SlotId,
 
     pub pcs_sigma_mirror: SlotId,
@@ -553,24 +532,22 @@ pub struct ParentSlots {
     pub rf_layer_gammas: [SlotId; 4],
     pub rf_beta_f: SlotId,
     pub rf_beta_rf: SlotId,
-    pub r4fft_r0: Vec<SlotId>, // 13
+    pub r4fft_r0: Vec<SlotId>, // 15
     pub r4fft_betas: [[SlotId; 2]; STEP_R4FFT_LAYERS],
-    pub re_beta_re: SlotId,
     pub uni_alpha_in: SlotId,
     pub uni_gamma_w: SlotId,
     pub uni_gamma_be: SlotId,
     pub uni_tail_bit: Vec<SlotId>, // 9
-    pub uni_tail_slot: Vec<SlotId>, // 3
-    pub uni_tail_lane: Vec<SlotId>, // 11
+    pub uni_tail_slot: Vec<SlotId>, // 9
+    pub uni_tail_lane: Vec<SlotId>, // 13
     pub uni_tau_b: Vec<SlotId>, // 6
-    pub uni_tau_r: Vec<SlotId>, // 9
-    pub uni_tau_l: Vec<SlotId>, // 10
+    pub uni_tau_r: Vec<SlotId>, // 8
+    pub uni_tau_l: Vec<SlotId>, // 12
     pub uni_tau_p: Vec<SlotId>, // 5
     pub uni_beta_t: SlotId,
     pub uni_beta_f: SlotId,
     pub uni_tr_zeta: SlotId,
     pub uni_tr_eta: SlotId,
-    pub uni_tr_refill_scale: SlotId,
     pub uni_sqz_zeta: SlotId,
 
     pub pcs_eta: SlotId,
@@ -583,7 +560,6 @@ pub struct ParentSlots {
     pub eq_be_ri: EqTreeLayout, // `r_outer[0..9]` (`512` entries)
     pub eq_kg_slot: EqTreeLayout, // `uni_rho[9..18]` (`512` entries for `keccak_gkr` `slot_vars = 9`!)
     pub eq_word_ri: EqTreeLayout, // `r_outer[6..14]` (`256` entries)
-    pub eq_rho_kl_lo: EqTreeLayout, // `uni_inner rho[11..17]` (`64` entries for `EQ_A_LO`!)
     pub vm_lane_start: usize,
 }
 
@@ -602,21 +578,11 @@ impl ParentSlots {
         for l in d0..d0 + 64 {
             const_slots.push(SumcheckMap::slot_of(l, 6));
         }
-        // - `Z_POW[0..136]` in `slot 6` of `d0 + 64 .. d0 + 200`, `nz_bit` at `(d0 + 200, 6)`.
-        let z_pow_lane_start = d0 + 64;
-        let nz_bit_lane = z_pow_lane_start + 136;
+        // - `nz_bit` at `(d0 + 64, 6)`, remaining `slot 5` & `slot 6` lanes hold `assert_ranges`.
+        let nz_bit_lane = d0 + 64;
         let nz_bit_slot = 6;
-        // - `RefillEval` scalars in `slot 6` of `nz_bit_lane + 1 .. + 1 + (4 + STEP_KECCAK_LOG_INSTANCES)`.
-        let re_eta_loc = (nz_bit_lane + 1, 6);
-        let re_rho_kl_locs: Vec<(usize, usize)> =
-            (0..STEP_KECCAK_LOG_INSTANCES).map(|i| (nz_bit_lane + 2 + i, 6)).collect();
-        let re_tail = nz_bit_lane + 2 + STEP_KECCAK_LOG_INSTANCES;
-        let re_c_pad_sum_loc = (re_tail, 6);
-        let re_w_out_refill_loc = (re_tail + 1, 6);
-        let re_w_a_sum_loc = (re_tail + 2, 6);
-        let s6_assert_start = re_tail + 3;
+        let s6_assert_start = nz_bit_lane + 1;
         assert!(s6_assert_start <= sc.deg2_end, "Deg-2 slot 6 overflow: {s6_assert_start} > {}", sc.deg2_end);
-        // - `assert_ranges`: `slot 5` of `d0 + 128 .. sc.deg2_end` + `slot 6` of `s6_assert_start .. sc.deg2_end`.
         let assert_ranges = vec![
             (d0 + 128, sc.deg2_end - (d0 + 128), 5),
             (s6_assert_start, sc.deg2_end - s6_assert_start, 6),
@@ -677,11 +643,6 @@ impl ParentSlots {
 
         let r4fft_cw_val = alloc1(&mut cur_slot);
         let r4fft_layer_finals = core::array::from_fn(|_| [alloc1(&mut cur_slot), alloc1(&mut cur_slot), alloc1(&mut cur_slot), alloc1(&mut cur_slot)]);
-        let par_re_eta = alloc1(&mut cur_slot);
-        let par_re_rho_kl = alloc_n(&mut cur_slot, STEP_KECCAK_LOG_INSTANCES);
-        let par_re_c_pad_sum = alloc1(&mut cur_slot);
-        let par_re_w_out_refill = alloc1(&mut cur_slot);
-        let par_re_w_a_sum = alloc1(&mut cur_slot);
         let uni_table_val = alloc1(&mut cur_slot);
 
         let pcs_sigma_mirror = alloc1(&mut cur_slot);
@@ -722,7 +683,6 @@ impl ParentSlots {
         let rf_beta_rf = alloc1(&mut cur_slot);
         let r4fft_r0 = alloc_n(&mut cur_slot, STEP_D_FINAL);
         let r4fft_betas = core::array::from_fn(|_| [alloc1(&mut cur_slot), alloc1(&mut cur_slot)]);
-        let re_beta_re = alloc1(&mut cur_slot);
         let uni_alpha_in = alloc1(&mut cur_slot);
         let uni_gamma_w = alloc1(&mut cur_slot);
         let uni_gamma_be = alloc1(&mut cur_slot);
@@ -737,7 +697,6 @@ impl ParentSlots {
         let uni_beta_f = alloc1(&mut cur_slot);
         let uni_tr_zeta = alloc1(&mut cur_slot);
         let uni_tr_eta = alloc1(&mut cur_slot);
-        let uni_tr_refill_scale = alloc1(&mut cur_slot);
         let uni_sqz_zeta = alloc1(&mut cur_slot);
 
         let pcs_eta = alloc1(&mut cur_slot);
@@ -772,22 +731,19 @@ impl ParentSlots {
         let l_after_kg = l_after_be + eq_kg_slot.total_lanes();
 
         let eq_word_ri = EqTreeLayout { base_lane: l_after_kg, vars: 8, hi_slot7_base: s7_cur };
-        s7_cur += eq_word_ri.hi_slot7_lanes_used(); // +40 -> 913
+        s7_cur += eq_word_ri.hi_slot7_lanes_used();
         let l_after_w = l_after_kg + eq_word_ri.total_lanes();
-
-        let eq_rho_kl_lo = EqTreeLayout { base_lane: l_after_w, vars: 6, hi_slot7_base: s7_cur };
-        s7_cur += eq_rho_kl_lo.hi_slot7_lanes_used(); // +8 -> 921
 
         let parent_stmt_ext_lane_start = s7_cur;
         let parent_stmt_ext_slots: [SlotId; STEP_STMT_WORDS] =
             core::array::from_fn(|i| SumcheckMap::slot_of(parent_stmt_ext_lane_start + i, 7));
-        s7_cur += STEP_STMT_WORDS; // +17 -> 938
+        s7_cur += STEP_STMT_WORDS;
 
         let r4fft_t3_slot7_base = s7_cur;
-        s7_cur += sc.deg4_end - 1 - sc.deg4_start; // +39 -> 977 <= 1040!
+        s7_cur += sc.deg4_end - 1 - sc.deg4_start;
         assert!(s7_cur <= sc.deg2_end, "Deg-2 slot 7 overflow: {s7_cur} > {}", sc.deg2_end);
 
-        let vm_lane_start = l_after_w + eq_rho_kl_lo.total_lanes();
+        let vm_lane_start = l_after_w;
         assert!(vm_lane_start <= 1960, "EqTree overflow: vm_lane_start={vm_lane_start}");
 
         Self {
@@ -795,14 +751,8 @@ impl ParentSlots {
             const_slots,
             const_slot7_lane_start,
             assert_ranges,
-            z_pow_lane_start,
             nz_bit_lane,
             nz_bit_slot,
-            re_eta_loc,
-            re_rho_kl_locs,
-            re_c_pad_sum_loc,
-            re_w_out_refill_loc,
-            re_w_a_sum_loc,
             parent_stmt_ext_lane_start,
             parent_stmt_ext_slots,
             r4fft_t3_slot7_base,
@@ -842,11 +792,6 @@ impl ParentSlots {
             rf_layer_finals,
             r4fft_cw_val,
             r4fft_layer_finals,
-            par_re_eta,
-            par_re_rho_kl,
-            par_re_c_pad_sum,
-            par_re_w_out_refill,
-            par_re_w_a_sum,
             uni_table_val,
             pcs_sigma_mirror,
             pcs_final_mle_mirror,
@@ -880,7 +825,6 @@ impl ParentSlots {
             rf_beta_rf,
             r4fft_r0,
             r4fft_betas,
-            re_beta_re,
             uni_alpha_in,
             uni_gamma_w,
             uni_gamma_be,
@@ -895,7 +839,6 @@ impl ParentSlots {
             uni_beta_f,
             uni_tr_zeta,
             uni_tr_eta,
-            uni_tr_refill_scale,
             uni_sqz_zeta,
             pcs_eta,
             pcs_alpha,
@@ -903,7 +846,6 @@ impl ParentSlots {
             eq_be_ri,
             eq_kg_slot,
             eq_word_ri,
-            eq_rho_kl_lo,
             vm_lane_start,
         }
     }
@@ -960,30 +902,117 @@ pub struct ParentTranscriptTrace {
     pub pcs_betas: Vec<BinExt>,
 }
 
+/// Precomputed Keccak prefix state for all-zero addressed leaves of `tree` (`0`: 64 `GF2_64` words
+/// -> 3 zero blocks + trailer at word 13; `1`: 16 `BinExt` = 80 words -> 4 zero blocks + trailer at word 12).
+fn zero_leaf_prefix(tree: u64) -> ([u64; 25], usize) {
+    let (n_blocks, addr_word) = match tree {
+        0 => (3usize, 13usize),
+        1 => (4usize, 12usize),
+        _ => unreachable!("unexpected tree {tree}"),
+    };
+    let mut st = [0u64; 25];
+    for _ in 0..n_blocks {
+        keccak_p12(&mut st);
+    }
+    st[addr_word + 1] ^= DOMAIN_LEAF as u64;
+    st[16] ^= 0x80u64 << 56;
+    (st, addr_word)
+}
+
+/// Build one addressed all-zero subtree of `1 << subtree_levels` leaves starting at
+/// `base_leaf = top << subtree_levels` in `tree`, returning heap-ordered nodes `[1..2*n]`
+/// (`nodes[1]` is the subtree root = `canopy[top]`).
+fn build_zero_subtree_nodes(tree: u64, top: usize, subtree_levels: usize) -> Vec<BinDigest> {
+    let n = 1usize << subtree_levels;
+    let base_leaf = top << subtree_levels;
+    let (prefix, addr_word) = zero_leaf_prefix(tree);
+    let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * n];
+    let mut states = [[0u64; 25]; 8];
+    let mut off = 0usize;
+    while off < n {
+        let batch = 8.min(n - off);
+        for k in 0..batch {
+            let mut st = prefix;
+            st[addr_word] ^= bin_leaf_addr(tree, (base_leaf + off + k) as u64);
+            states[k] = st;
+        }
+        keccak_p12_batch(&mut states[..batch]);
+        for k in 0..batch {
+            let dst = &mut nodes[n + off + k];
+            for w in 0..6 {
+                dst[8 * w..8 * w + 8].copy_from_slice(&states[k][w].to_le_bytes());
+            }
+        }
+        off += batch;
+    }
+    let mut width = n;
+    let mut level = 1u32;
+    while width > 1 {
+        let half = width / 2;
+        let base_idx = (base_leaf >> level) as u64;
+        let (upper, lower) = nodes.split_at_mut(width);
+        hash_addressed_nodes48_batch(tree, level, base_idx, &lower[..width], &mut upper[half..width]);
+        width = half;
+        level += 1;
+    }
+    nodes
+}
+
+/// Exact addressed bottom-subtree siblings for queried `positions` inside the all-zero genesis
+/// dummy tree (`tree in {0, 1}`, `SUB_LEVELS = STEP_MERKLE0_LEVELS` or `STEP_MERKLE1_LEVELS`).
+pub fn genesis_zero_subtree_siblings<const SUB_LEVELS: usize>(
+    tree: u64,
+    positions: &[usize],
+) -> Vec<[BinDigest; SUB_LEVELS]> {
+    let n = 1usize << SUB_LEVELS;
+    let mask = n - 1;
+    let mut subtrees: BTreeMap<usize, Vec<BinDigest>> = BTreeMap::new();
+    for &p in positions {
+        let top = p >> SUB_LEVELS;
+        subtrees.entry(top).or_insert_with(|| build_zero_subtree_nodes(tree, top, SUB_LEVELS));
+    }
+    positions
+        .iter()
+        .map(|&p| {
+            let nodes = &subtrees[&(p >> SUB_LEVELS)];
+            let off = p & mask;
+            core::array::from_fn(|lvl| nodes[((n + off) >> lvl) ^ 1])
+        })
+        .collect()
+}
+
+/// Cached `(root0, canopy0, root1, canopy1)` of the canonical all-zero addressed Merkle trees
+/// used by the genesis (`height == 0`) dummy parent.
+fn genesis_zero_trees() -> &'static (BinDigest, Vec<BinDigest>, BinDigest, Vec<BinDigest>) {
+    static CACHE: OnceLock<(BinDigest, Vec<BinDigest>, BinDigest, Vec<BinDigest>)> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let build_stage = |tree: u64, sub_levels: usize| -> (BinDigest, Vec<BinDigest>) {
+            let canopy: Vec<BinDigest> = par::map_range(CANOPY_LEAVES, 4, |top| {
+                build_zero_subtree_nodes(tree, top, sub_levels)[1]
+            });
+            let mut cur = canopy.clone();
+            let mut lvl = (sub_levels + 1) as u32;
+            while cur.len() > 1 {
+                let mut next = vec![[0u8; BIN_DIGEST_BYTES]; cur.len() / 2];
+                for i in 0..next.len() {
+                    next[i] = bin_hash_node(tree, lvl, i as u64, &cur[2 * i], &cur[2 * i + 1]);
+                }
+                cur = next;
+                lvl += 1;
+            }
+            (cur[0], canopy)
+        };
+        let (root0, canopy0) = build_stage(0, STEP_MERKLE0_LEVELS);
+        let (root1, canopy1) = build_stage(1, STEP_MERKLE1_LEVELS);
+        (root0, canopy0, root1, canopy1)
+    })
+}
+
 /// Build a canonical self-consistent all-zero dummy [`ParentProofInput`] used both by
 /// `StepVk::build()` (to capture exact static transcript structure) and by `height == 0` genesis steps!
 pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
-    let zero_leaf0 = dsig_binfield::merkle::hash_leaf_gf64(0, 0, &[GF2_64::ZERO; 64]);
-    let mut h0 = zero_leaf0;
-    for lvl in 1..=STEP_MERKLE0_LEVELS {
-        h0 = bin_hash_node(0, lvl as u32, 0, &h0, &h0);
-    }
-    let canopy0 = vec![h0; CANOPY_LEAVES];
-    let mut root0 = h0;
-    for lvl in (STEP_MERKLE0_LEVELS + 1)..=(STEP_MERKLE0_LEVELS + CANOPY_DEPTH) {
-        root0 = bin_hash_node(0, lvl as u32, 0, &root0, &root0);
-    }
-
-    let zero_leaf1 = dsig_binfield::merkle::hash_leaf_ext(1, 0, &[BinExt::ZERO; 16]);
-    let mut h1 = zero_leaf1;
-    for lvl in 1..=STEP_MERKLE1_LEVELS {
-        h1 = bin_hash_node(1, lvl as u32, 0, &h1, &h1);
-    }
-    let canopy1 = vec![h1; CANOPY_LEAVES];
-    let mut root1 = h1;
-    for lvl in (STEP_MERKLE1_LEVELS + 1)..=(STEP_MERKLE1_LEVELS + CANOPY_DEPTH) {
-        root1 = bin_hash_node(1, lvl as u32, 0, &root1, &root1);
-    }
+    let (root0, canopy0, root1, canopy1) = genesis_zero_trees();
+    let (root0, canopy0, root1, canopy1) = (*root0, canopy0.clone(), *root1, canopy1.clone());
 
     let mut gkr_bytes = vec![0u8; GkrProof::encoded_len(Variant::TurboShake12, STEP_KECCAK_INSTANCES)];
     gkr_bytes[0] = Variant::TurboShake12.tag();
@@ -1045,13 +1074,6 @@ pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
                     finals: [BinExt::ZERO; 4],
                 })
                 .collect(),
-        }),
-        refill_eval: Some(RefillEvalProof {
-            eta: BinExt::ZERO,
-            rho_kl: vec![BinExt::ZERO; STEP_KECCAK_LOG_INSTANCES],
-            c_pad_sum: BinExt::ZERO,
-            w_out_refill: BinExt::ZERO,
-            w_a_sum: BinExt::ZERO,
         }),
         inner: vec![[BinExt::ZERO; 2]; STEP_BIT_VARS],
         table_val: BinExt::ZERO,
@@ -1171,98 +1193,78 @@ pub fn record_parent_transcript(
         dst_slots.iter().map(|&s| squeeze_to_slot(rec, dst_seg, s)).collect()
     };
 
-    let sel_const_bytes = |seg: SegId, sub_vars: usize, sub_idx: usize| -> Vec<u8> {
+    let sel_const_exts = |seg: SegId, sub_vars: usize, sub_idx: usize| -> Vec<BinExt> {
         let s = layout.segment(seg);
         let mut out = Vec::new();
         let in_seg_top = s.vars - sub_vars;
         for b in 0..in_seg_top {
-            let v = if ((sub_idx >> b) & 1) == 1 { BinExt::ONE } else { BinExt::ZERO };
-            out.extend_from_slice(&v.to_bytes());
+            out.push(if ((sub_idx >> b) & 1) == 1 { BinExt::ONE } else { BinExt::ZERO });
         }
         let sel = s.offset >> s.vars;
         for b in 0..(layout.bit_vars() - s.vars) {
-            let v = if ((sel >> b) & 1) == 1 { BinExt::ONE } else { BinExt::ZERO };
-            out.extend_from_slice(&v.to_bytes());
+            out.push(if ((sel >> b) & 1) == 1 { BinExt::ONE } else { BinExt::ZERO });
         }
         out
     };
 
     // --------------------------------------------------------------------------------------------
-    // 0. SlabVerifier::new_with_params
+    // 0. SlabVerifier::new_with_params (`wire.md` §2.3 bind order: pcs-params, layout, stmt, root)
     // --------------------------------------------------------------------------------------------
-    rec.absorb_const(b"dsig-spine/layout", &layout.descriptor());
-    rec.absorb_const(b"dsig-spine/layout", &[pcs_params.target.transcript_tag()]);
-    let pcs_desc_bytes: Vec<u8> = pcs_params.descriptor_words().into_iter().flat_map(u64::to_le_bytes).collect();
-    rec.absorb_const(b"dsig-spine/pcs-params", &pcs_desc_bytes);
+    rec.absorb_const_words(&pcs_params.descriptor_words());
+    rec.absorb_const_words(&layout.descriptor_words());
     let parent_stmt_bytes = parent.stmt.to_bytes();
-    rec.absorb_witness_raw(b"dsig-spine/statement", segs.words, SW_PARENT_BYTES_LANE * 32, &parent_stmt_bytes);
-    rec.absorb_witness_raw(
-        b"dsig-spine/root",
-        segs.words,
-        SW_ROOTS_LANE * 32,
-        &parent.opening.commitment.root,
-    );
+    let mut parent_stmt_byte_words = [0u64; 17];
+    for w in 0..16 {
+        parent_stmt_byte_words[w] = u64::from_le_bytes(parent_stmt_bytes[8 * w..8 * w + 8].try_into().unwrap());
+    }
+    parent_stmt_byte_words[16] = u16::from_le_bytes([parent_stmt_bytes[128], parent_stmt_bytes[129]]) as u64;
+    rec.absorb_const_count(parent_stmt_bytes.len());
+    rec.absorb_witness_words(segs.words, SW_PARENT_BYTES_LANE * 32, &parent_stmt_byte_words);
+    let root0_words: [u64; 6] = core::array::from_fn(|w| {
+        u64::from_le_bytes(parent.opening.commitment.root[8 * w..8 * w + 8].try_into().unwrap())
+    });
+    rec.absorb_witness_words(segs.words, SW_ROOTS_LANE * 32, &root0_words);
 
     // --------------------------------------------------------------------------------------------
     // 1. Coprocessor 0 (`runs = 0`): SimdWordAndCo on `batch`
     // --------------------------------------------------------------------------------------------
-    rec.absorb_const(b"dsig-spine/coprocessor", &0u64.to_le_bytes());
+    rec.absorb_const_word(0);
     let batch_sys_digest = {
         let buf = batch_sys.to_bytes();
         let mut out = [0u8; 32];
         dsig_field::keccak::turboshake256(&buf, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut out);
         out
     };
-    rec.absorb_const(b"dsig-spine/simd-word-and", &batch_sys_digest);
-    rec.absorb_const(b"dsig-spine/simd-word-and", &(BATCH_LANE_VARS as u64).to_le_bytes());
-    rec.absorb_const(b"dsig-spine/simd-word-and", &(segs.batch.0 as u64).to_le_bytes());
+    rec.absorb_const_digest32(&batch_sys_digest);
+    rec.absorb_const_word(BATCH_LANE_VARS as u64);
+    rec.absorb_const_word(segs.batch.0 as u64);
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.batch_tau_j);
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.batch_tau_i);
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.batch_tau_l);
 
     let mut batch_r_outer = Vec::with_capacity(17);
     for (k, msg) in parent.batch.outer.iter().enumerate() {
-        rec.absorb_witness_exts(
-            b"dsig-spine/simd-word-and/outer",
-            segs.alg_main,
-            loc_word(slots.sc.batch_outer + k, 1),
-            msg,
-        );
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.batch_outer + k, 1), msg);
         batch_r_outer.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.batch_outer + k, 4));
     }
-    rec.absorb_witness_exts(
-        b"dsig-spine/simd-word-and/finals",
-        segs.alg_main,
-        slot_word(slots.batch_finals[0]),
-        &parent.batch.finals,
-    );
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.batch_finals[0]), &parent.batch.finals);
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.batch_gamma);
 
     let mut batch_rho_step = Vec::with_capacity(12);
     for (k, msg) in parent.batch.inner.iter().enumerate() {
-        rec.absorb_witness_exts(
-            b"dsig-spine/simd-word-and/inner",
-            segs.alg_main,
-            loc_word(slots.sc.batch_inner + k, 1),
-            msg,
-        );
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.batch_inner + k, 1), msg);
         batch_rho_step.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.batch_inner + k, 3));
     }
-    rec.absorb_witness_exts(
-        b"dsig-spine/simd-word-and/val",
-        segs.alg_main,
-        slot_word(slots.batch_seg_val),
-        &[parent.batch.seg_val],
-    );
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.batch_seg_val), &[parent.batch.seg_val]);
 
     // --------------------------------------------------------------------------------------------
-    // 2. Coprocessor 1 (`runs = 1`): KeccakCo(TurboShake12, keccak, 8192)
+    // 2. Coprocessor 1 (`runs = 1`): KeccakCo(TurboShake12, keccak, 16384)
     // --------------------------------------------------------------------------------------------
-    rec.absorb_const(b"dsig-spine/coprocessor", &1u64.to_le_bytes());
-    rec.absorb_const(b"keccak-bin-gkr/params", &[1u8, STEP_KECCAK_LOG_INSTANCES as u8]);
-    rec.absorb_const(b"keccak-bin-gkr/statement-boundary", b"dsig-spine/keccak");
+    rec.absorb_const_word(1);
+    rec.absorb_const_small(&[1u8, STEP_KECCAK_LOG_INSTANCES as u8]);
+    rec.absorb_const_header(b"dsig-spine/keccak");
     let keccak_r0 = squeeze_vec(&mut rec, segs.alg_main, &slots.keccak_r0);
-    rec.absorb_witness_exts(b"keccak-gkr/top", segs.alg_main, slot_word(slots.keccak_top), keccak.top());
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.keccak_top), keccak.top());
 
     // A `KeccakGkrLayout` slot as an 8-slot location of the segment.
     let kg_loc = |lane: usize, slot: usize| ((lane << (KeccakGkrLayout::SLOT_VARS - 3)) | (slot >> 3), slot & 7);
@@ -1273,7 +1275,6 @@ pub fn record_parent_transcript(
     for (l, lp) in keccak.layers().iter().enumerate() {
         let kb = KeccakGkrLayout::kb_lane(l);
         rec.absorb_witness_exts(
-            b"keccak-gkr/product",
             segs.keccak_gkr,
             KeccakGkrLayout::slot_word_off(kb, KeccakGkrLayout::B_U),
             &lp.product,
@@ -1288,17 +1289,16 @@ pub fn record_parent_transcript(
         let mut rho_y = Vec::with_capacity(KECCAK_PACK_ROUNDS);
         for (k, chunk) in lp.packs.chunks_exact(2).enumerate() {
             let lane = slots.sc.keccak_pack[l] + k;
-            rec.absorb_witness_exts(b"keccak-gkr/pack", segs.alg_main, loc_word(lane, 1), chunk);
+            rec.absorb_witness_exts(segs.alg_main, loc_word(lane, 1), chunk);
             rho_y.push(squeeze_to_loc(&mut rec, segs.alg_main, lane, 4));
         }
         let mut rho_x = Vec::with_capacity(11);
         for (k, chunk) in lp.positions.chunks_exact(3).enumerate() {
             let lane = slots.sc.keccak_pos[l] + k;
-            rec.absorb_witness_exts(b"keccak-gkr/position", segs.alg_main, loc_word(lane, 1), chunk);
+            rec.absorb_witness_exts(segs.alg_main, loc_word(lane, 1), chunk);
             rho_x.push(squeeze_to_loc(&mut rec, segs.alg_main, lane, 4));
         }
         rec.absorb_witness_exts(
-            b"keccak-gkr/values",
             segs.keccak_gkr,
             KeccakGkrLayout::slot_word_off(kb, KeccakGkrLayout::B_T),
             &lp.values,
@@ -1312,67 +1312,36 @@ pub fn record_parent_transcript(
     let mut keccak_rho_in = Vec::with_capacity(KECCAK_IN_ROUNDS);
     for (k, chunk) in keccak.bottom().chunks_exact(2).enumerate() {
         let lane = slots.sc.keccak_in + k;
-        rec.absorb_witness_exts(b"keccak-gkr/input", segs.alg_main, loc_word(lane, 1), chunk);
+        rec.absorb_witness_exts(segs.alg_main, loc_word(lane, 1), chunk);
         keccak_rho_in.push(squeeze_to_loc(&mut rec, segs.alg_main, lane, 3));
     }
-    rec.absorb_witness_exts(b"keccak-gkr/below", segs.alg_main, slot_word(slots.keccak_below), keccak.below());
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.keccak_below), keccak.below());
 
     // --------------------------------------------------------------------------------------------
-    // 3. Coprocessor 2 (`runs = 2`): SelfShoutCo(canopy, canopy_q, 16, 12, 6, Base4)
+    // 3. Coprocessor 2 (`runs = 2`): SelfShoutCo(canopy, canopy_q, 18, 12, 6, Base4)
     // --------------------------------------------------------------------------------------------
-    rec.absorb_const(b"dsig-spine/coprocessor", &2u64.to_le_bytes());
-    rec.absorb_const(
-        b"dsig-spine/self-shout",
-        &[4u8, STEP_CANOPY_LOG_K as u8, STEP_CANOPY_LOG_N as u8, STEP_CANOPY_VAL_BITS as u8],
-    );
-    rec.absorb_const(b"dsig-spine/self-shout", &(segs.canopy.0 as u64).to_le_bytes());
-    rec.absorb_const(b"dsig-spine/self-shout", &(segs.canopy_q.0 as u64).to_le_bytes());
+    rec.absorb_const_word(2);
+    rec.absorb_const_small(&[4u8, STEP_CANOPY_LOG_K as u8, STEP_CANOPY_LOG_N as u8, STEP_CANOPY_VAL_BITS as u8]);
+    rec.absorb_const_word(segs.canopy.0 as u64);
+    rec.absorb_const_word(segs.canopy_q.0 as u64);
     let ss_tau_j_v = squeeze_vec(&mut rec, segs.alg_main, &slots.ss_tau_j);
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.ss_tau_i);
-    rec.absorb_witness_exts(b"dsig-spine/self-shout/read", segs.alg_main, slot_word(slots.ss_read), &[parent.canopy.read]);
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_read), &[parent.canopy.read]);
 
     let mut ss_r_k = Vec::with_capacity(STEP_CANOPY_LOG_K);
     for (k, msg) in parent.canopy.k_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(
-            b"dsig-spine/self-shout/k",
-            segs.alg_main,
-            loc_word(slots.sc.ss_k + k, 1),
-            msg,
-        );
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_k + k, 1), msg);
         ss_r_k.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.ss_k + k, 3));
     }
-    rec.absorb_witness_exts(
-        b"dsig-spine/self-shout/k-finals",
-        segs.alg_main,
-        slot_word(slots.ss_t_val),
-        &[parent.canopy.t_val, parent.canopy.e_val],
-    );
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_t_val), &[parent.canopy.t_val, parent.canopy.e_val]);
 
     let mut ss_r_i = Vec::with_capacity(STEP_CANOPY_LOG_N);
     for (k, msg) in parent.canopy.prod_rounds.iter().enumerate() {
-        rec.absorb_framed_parts(
-            b"dsig-spine/self-shout/prod",
-            &[
-                FramedPart::WitExts {
-                    seg: segs.alg_aux,
-                    base_word: loc_word(AUX_CANOPY_PROD_BASE + k, 2),
-                    values: &msg[..6],
-                },
-                FramedPart::WitExts {
-                    seg: segs.alg_aux,
-                    base_word: loc_word(AUX_CANOPY_PROD_BASE + SumcheckHighDegLayout::STRIDE + k, 0),
-                    values: &msg[6..],
-                },
-            ],
-        );
+        rec.absorb_witness_exts(segs.alg_aux, loc_word(AUX_CANOPY_PROD_BASE + k, 2), &msg[..6]);
+        rec.absorb_witness_exts(segs.alg_aux, loc_word(AUX_CANOPY_PROD_BASE + SumcheckHighDegLayout::STRIDE + k, 0), &msg[6..]);
         ss_r_i.push(squeeze_to_loc(&mut rec, segs.alg_aux, AUX_CANOPY_PROD_BASE + k, 1));
     }
-    rec.absorb_witness_exts(
-        b"dsig-spine/self-shout/prod-finals",
-        segs.alg_main,
-        slot_word(slots.ss_prod_finals[0]),
-        &parent.canopy.prod_finals,
-    );
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_prod_finals[0]), &parent.canopy.prod_finals);
 
     let (ss_oh_rounds, ss_oh_finals) = parent.canopy.one_hot.as_ref().ok_or("missing Base4 one_hot")?;
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.ss_tau_m);
@@ -1380,158 +1349,83 @@ pub fn record_parent_transcript(
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.ss_beta);
     let mut ss_zp = Vec::with_capacity(STEP_CANOPY_DV + STEP_CANOPY_LOG_N);
     for (k, msg) in ss_oh_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(
-            b"dsig-spine/self-shout/one-hot",
-            segs.alg_main,
-            loc_word(slots.sc.ss_oh + k, 1),
-            msg,
-        );
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_oh + k, 1), msg);
         ss_zp.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.ss_oh + k, 4));
     }
-    rec.absorb_witness_exts(
-        b"dsig-spine/self-shout/one-hot-finals",
-        segs.alg_main,
-        slot_word(slots.ss_oh_finals[0]),
-        ss_oh_finals,
-    );
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_oh_finals[0]), ss_oh_finals);
 
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.ss_gamma);
     let mut ss_rho_q = Vec::with_capacity(7 + STEP_CANOPY_LOG_N);
     for (k, msg) in parent.canopy.lin_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(
-            b"dsig-spine/self-shout/linear",
-            segs.alg_main,
-            loc_word(slots.sc.ss_lin + k, 1),
-            msg,
-        );
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_lin + k, 1), msg);
         ss_rho_q.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.ss_lin + k, 3));
     }
-    rec.absorb_witness_exts(
-        b"dsig-spine/self-shout/value",
-        segs.alg_main,
-        slot_word(slots.ss_value),
-        &[parent.canopy.value],
-    );
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_value), &[parent.canopy.value]);
 
     // --------------------------------------------------------------------------------------------
     // 4. Coprocessor 3 (`runs = 3`): UnifiedStepCo (folding 5 prior claims + Radix4FftGkr!)
     // --------------------------------------------------------------------------------------------
-    rec.absorb_const(b"dsig-spine/coprocessor", &3u64.to_le_bytes());
-    rec.absorb_witness_raw(LABEL_UNI_BIND, segs.words, SW_DIGESTS_LANE * 32, spec_digest_wit);
-    rec.absorb_witness_raw(
-        LABEL_UNI_VK,
-        segs.words,
-        SW_PARENT_WORDS_LANE * 32,
-        &parent.stmt.step_vk_digest,
-    );
-    let mut parent_stmt_word_bytes = Vec::with_capacity(STEP_STMT_WORDS * 8);
-    for w in parent.stmt.to_words() {
-        parent_stmt_word_bytes.extend_from_slice(&w.to_le_bytes());
-    }
-    rec.absorb_witness_raw(LABEL_UNI_STMT, segs.words, SW_PARENT_WORDS_LANE * 32, &parent_stmt_word_bytes);
+    rec.absorb_const_word(3);
+    let spec_dw = digest_to_words(spec_digest_wit);
+    rec.absorb_witness_words(segs.words, SW_DIGESTS_LANE * 32, &spec_dw);
+    let vk_dw = digest_to_words(&parent.stmt.step_vk_digest);
+    rec.absorb_witness_words(segs.words, SW_PARENT_WORDS_LANE * 32, &vk_dw);
+    let parent_stmt_words = parent.stmt.to_words();
+    rec.absorb_witness_words(segs.words, SW_PARENT_WORDS_LANE * 32, &parent_stmt_words);
 
     // Absorb 5 prior claims `(z, v)` directly from their existing challenge/value witness slots + constant selector bits!
-    rec.absorb_const(LABEL_UNI_PRIOR, &(STEP_NUM_PRIOR_CLAIMS as u64).to_le_bytes());
-    let zero_ext_b = BinExt::ZERO.to_bytes();
-    let one_ext_b = BinExt::ONE.to_bytes();
+    rec.absorb_const_count(STEP_NUM_PRIOR_CLAIMS);
 
     // Prior claim 0: `batch` (`word_vars = 6, row_vars = 5, lane_vars = 6 -> 18` bit vars)
     {
-        let sel_b = sel_const_bytes(segs.batch, 18, 0);
-        let mut parts: Vec<FramedPart<'_>> = Vec::with_capacity(19);
         for k in 0..12 {
-            parts.push(FramedPart::WitExts {
-                seg: segs.alg_main,
-                base_word: loc_word(slots.sc.batch_inner + k, 3),
-                values: &batch_rho_step[k..k + 1],
-            });
+            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.batch_inner + k, 3), &batch_rho_step[k..k + 1]);
         }
         for k in 0..6 {
-            parts.push(FramedPart::WitExts {
-                seg: segs.alg_main,
-                base_word: loc_word(slots.sc.batch_outer + 11 + k, 4),
-                values: &batch_r_outer[11 + k..12 + k],
-            });
+            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.batch_outer + 11 + k, 4), &batch_r_outer[11 + k..12 + k]);
         }
-        parts.push(FramedPart::Const(&sel_b));
-        rec.absorb_framed_parts(LABEL_UNI_PRIOR, &parts);
-        rec.absorb_witness_exts(LABEL_UNI_PRIOR, segs.alg_main, slot_word(slots.batch_seg_val), &[parent.batch.seg_val]);
+        rec.absorb_const_exts(&sel_const_exts(segs.batch, 18, 0));
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.batch_seg_val), &[parent.batch.seg_val]);
     }
     // Prior claim 1: `keccak` Output
     {
-        let sel_b = sel_const_bytes(segs.keccak, 12 + STEP_KECCAK_LOG_INSTANCES, 0);
-        rec.absorb_framed_parts(
-            LABEL_UNI_PRIOR,
-            &[
-                FramedPart::WitExts {
-                    seg: segs.alg_main,
-                    base_word: slot_word(slots.keccak_r0[0]),
-                    values: &keccak_r0,
-                },
-                FramedPart::Const(&one_ext_b),
-                FramedPart::Const(&sel_b),
-            ],
-        );
-        rec.absorb_witness_exts(LABEL_UNI_PRIOR, segs.alg_main, slot_word(slots.keccak_top), keccak.top());
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.keccak_r0[0]), &keccak_r0);
+        rec.absorb_const_exts(&[BinExt::ONE]);
+        rec.absorb_const_exts(&sel_const_exts(segs.keccak, 12 + STEP_KECCAK_LOG_INSTANCES, 0));
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.keccak_top), keccak.top());
     }
     // Prior claim 2: `keccak` Input
     {
-        let sel_b = sel_const_bytes(segs.keccak, 12 + STEP_KECCAK_LOG_INSTANCES, 0);
-        let mut parts: Vec<FramedPart<'_>> = Vec::with_capacity(13 + STEP_KECCAK_LOG_INSTANCES);
-        // The input point: the reduction's positions and places, then the last layer's packs.
         for k in 0..KECCAK_IN_ROUNDS {
-            parts.push(FramedPart::WitExts {
-                seg: segs.alg_main,
-                base_word: loc_word(slots.sc.keccak_in + k, 3),
-                values: &keccak_rho_in[k..k + 1],
-            });
+            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.keccak_in + k, 3), &keccak_rho_in[k..k + 1]);
         }
         for k in 0..KECCAK_PACK_ROUNDS {
-            parts.push(FramedPart::WitExts {
-                seg: segs.alg_main,
-                base_word: loc_word(slots.sc.keccak_pack[KECCAK_GKR_LAYERS - 1] + k, 4),
-                values: &keccak_rho_y[KECCAK_GKR_LAYERS - 1][k..k + 1],
-            });
+            rec.absorb_witness_exts(
+                segs.alg_main,
+                loc_word(slots.sc.keccak_pack[KECCAK_GKR_LAYERS - 1] + k, 4),
+                &keccak_rho_y[KECCAK_GKR_LAYERS - 1][k..k + 1],
+            );
         }
-        parts.push(FramedPart::Const(&zero_ext_b));
-        parts.push(FramedPart::Const(&sel_b));
-        rec.absorb_framed_parts(LABEL_UNI_PRIOR, &parts);
-        rec.absorb_witness_exts(LABEL_UNI_PRIOR, segs.alg_main, slot_word(slots.keccak_below), keccak.below());
+        rec.absorb_const_exts(&[BinExt::ZERO]);
+        rec.absorb_const_exts(&sel_const_exts(segs.keccak, 12 + STEP_KECCAK_LOG_INSTANCES, 0));
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.keccak_below), keccak.below());
     }
     // Prior claim 3: `canopy` arena
     {
-        let sel_b = sel_const_bytes(segs.canopy, STEP_CANOPY_VAL_BITS + STEP_CANOPY_LOG_K, 0);
-        let mut parts: Vec<FramedPart<'_>> = Vec::with_capacity(18);
-        parts.push(FramedPart::WitExts {
-            seg: segs.alg_main,
-            base_word: slot_word(slots.ss_tau_j[0]),
-            values: &ss_tau_j_v,
-        });
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_tau_j[0]), &ss_tau_j_v);
         for k in 0..STEP_CANOPY_LOG_K {
-            parts.push(FramedPart::WitExts {
-                seg: segs.alg_main,
-                base_word: loc_word(slots.sc.ss_k + k, 3),
-                values: &ss_r_k[k..k + 1],
-            });
+            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_k + k, 3), &ss_r_k[k..k + 1]);
         }
-        parts.push(FramedPart::Const(&sel_b));
-        rec.absorb_framed_parts(LABEL_UNI_PRIOR, &parts);
-        rec.absorb_witness_exts(LABEL_UNI_PRIOR, segs.alg_main, slot_word(slots.ss_t_val), &[parent.canopy.t_val]);
+        rec.absorb_const_exts(&sel_const_exts(segs.canopy, STEP_CANOPY_VAL_BITS + STEP_CANOPY_LOG_K, 0));
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_t_val), &[parent.canopy.t_val]);
     }
     // Prior claim 4: `canopy_q`
     {
-        let sel_b = sel_const_bytes(segs.canopy_q, 19, 0);
-        let mut parts: Vec<FramedPart<'_>> = Vec::with_capacity(20);
         for k in 0..(7 + STEP_CANOPY_LOG_N) {
-            parts.push(FramedPart::WitExts {
-                seg: segs.alg_main,
-                base_word: loc_word(slots.sc.ss_lin + k, 3),
-                values: &ss_rho_q[k..k + 1],
-            });
+            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.ss_lin + k, 3), &ss_rho_q[k..k + 1]);
         }
-        parts.push(FramedPart::Const(&sel_b));
-        rec.absorb_framed_parts(LABEL_UNI_PRIOR, &parts);
-        rec.absorb_witness_exts(LABEL_UNI_PRIOR, segs.alg_main, slot_word(slots.ss_value), &[parent.canopy.value]);
+        rec.absorb_const_exts(&sel_const_exts(segs.canopy_q, 19, 0));
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_value), &[parent.canopy.value]);
     }
 
     // 4a. Merged ragged outer sumcheck.
@@ -1539,63 +1433,50 @@ pub fn record_parent_transcript(
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_alpha_outer);
     let mut uni_r_outer = Vec::with_capacity(STEP_OUTER_VARS);
     for (k, msg) in parent.unified.outer.iter().enumerate() {
-        rec.absorb_witness_exts(LABEL_UNI_OUTER, segs.alg_main, loc_word(slots.sc.uni_outer + k, 1), msg);
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.uni_outer + k, 1), msg);
         uni_r_outer.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.uni_outer + k, 4));
     }
     for (m, fin) in parent.unified.word_finals.iter().enumerate() {
-        rec.absorb_witness_exts(LABEL_UNI_W_FINALS, segs.alg_main, slot_word(slots.uni_word_finals[m][0]), fin);
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.uni_word_finals[m][0]), fin);
     }
     for (m, fin) in parent.unified.be_finals.iter().enumerate() {
-        rec.absorb_witness_exts(LABEL_UNI_BE_FINALS, segs.alg_main, slot_word(slots.uni_be_finals[m][0]), fin);
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.uni_be_finals[m][0]), fin);
     }
 
     // 4b. BinExtShout.
     let bs_p = parent.unified.bshout.as_ref().ok_or("missing bshout proof")?;
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.bs_tau_i);
-    rec.absorb_witness_exts(LABEL_BS_READ, segs.alg_main, slot_word(slots.bs_read), &[bs_p.read]);
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.bs_read), &[bs_p.read]);
     let mut bs_r_k = Vec::with_capacity(STEP_BSHOUT_LOG_K);
     for (k, msg) in bs_p.k_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(LABEL_BS_K, segs.alg_main, loc_word(slots.sc.bshout_k + k, 1), msg);
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.bshout_k + k, 1), msg);
         bs_r_k.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.bshout_k + k, 3));
     }
-    rec.absorb_witness_exts(LABEL_BS_K_FIN, segs.alg_main, slot_word(slots.bs_t_val), &[bs_p.t_val, bs_p.e_val]);
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.bs_t_val), &[bs_p.t_val, bs_p.e_val]);
     let mut bs_r_i = Vec::with_capacity(STEP_BSHOUT_LOG_N);
     for (k, msg) in bs_p.prod_rounds.iter().enumerate() {
-        rec.absorb_framed_parts(
-            LABEL_BS_PROD,
-            &[
-                FramedPart::WitExts {
-                    seg: segs.alg_aux,
-                    base_word: loc_word(AUX_BSHOUT_PROD_BASE + k, 2),
-                    values: &msg[..6],
-                },
-                FramedPart::WitExts {
-                    seg: segs.alg_aux,
-                    base_word: loc_word(AUX_BSHOUT_PROD_BASE + SumcheckHighDegLayout::STRIDE + k, 0),
-                    values: &msg[6..],
-                },
-            ],
-        );
+        rec.absorb_witness_exts(segs.alg_aux, loc_word(AUX_BSHOUT_PROD_BASE + k, 2), &msg[..6]);
+        rec.absorb_witness_exts(segs.alg_aux, loc_word(AUX_BSHOUT_PROD_BASE + SumcheckHighDegLayout::STRIDE + k, 0), &msg[6..]);
         bs_r_i.push(squeeze_to_loc(&mut rec, segs.alg_aux, AUX_BSHOUT_PROD_BASE + k, 1));
     }
-    rec.absorb_witness_exts(LABEL_BS_PROD_FIN, segs.alg_main, slot_word(slots.bs_prod_finals[0]), &bs_p.prod_finals);
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.bs_prod_finals[0]), &bs_p.prod_finals);
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.bs_tau_m);
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.bs_tau_i2);
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.bs_beta);
     let mut bs_zp = Vec::with_capacity(3 + STEP_BSHOUT_LOG_N);
     for (k, msg) in bs_p.oh_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(LABEL_BS_OH, segs.alg_main, loc_word(slots.sc.bshout_oh + k, 1), msg);
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.bshout_oh + k, 1), msg);
         bs_zp.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.bshout_oh + k, 4));
     }
-    rec.absorb_witness_exts(LABEL_BS_OH_FIN, segs.alg_main, slot_word(slots.bs_oh_finals[0]), &bs_p.oh_finals);
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.bs_oh_finals[0]), &bs_p.oh_finals);
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.bs_gamma_ind);
 
     // 4c. RingFrobGkr.
     let rf_p = parent.unified.ring_frob.as_ref().ok_or("missing ring_frob proof")?;
-    rec.absorb_witness_exts(LABEL_RF_W_EVAL, segs.alg_main, slot_word(slots.rf_w_eval), &[rf_p.w_eval]);
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.rf_w_eval), &[rf_p.w_eval]);
     let mut rf_r0 = Vec::with_capacity(RF_I_VARS);
     for (k, msg) in rf_p.sc0_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(LABEL_RF_SC0, segs.alg_main, loc_word(slots.sc.rf_sc0 + k, 1), msg);
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.rf_sc0 + k, 1), msg);
         rf_r0.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.rf_sc0 + k, 3));
     }
     let mut sc0_fin_vals = Vec::with_capacity(12);
@@ -1603,7 +1484,7 @@ pub fn record_parent_transcript(
     sc0_fin_vals.push(rf_p.p_val);
     sc0_fin_vals.extend_from_slice(&rf_p.t_tab);
     sc0_fin_vals.extend_from_slice(&rf_p.s_res);
-    rec.absorb_witness_exts(LABEL_RF_SC0_FIN, segs.alg_main, slot_word(slots.rf_c_val), &sc0_fin_vals);
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.rf_c_val), &sc0_fin_vals);
 
     let mut rf_layer_r = Vec::with_capacity(5);
     for (d, lp) in rf_p.layers.iter().enumerate() {
@@ -1612,15 +1493,10 @@ pub fn record_parent_transcript(
         }
         let mut lr = Vec::with_capacity(RF_I_VARS);
         for (k, msg) in lp.rounds.iter().enumerate() {
-            rec.absorb_witness_exts(LABEL_RF_LAYER, segs.alg_main, loc_word(slots.sc.rf_layers[d] + k, 1), msg);
+            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.rf_layers[d] + k, 1), msg);
             lr.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.rf_layers[d] + k, 4));
         }
-        rec.absorb_witness_exts(
-            LABEL_RF_LAYER_FIN,
-            segs.alg_main,
-            slot_word(slots.rf_layer_finals[d][0]),
-            &lp.finals,
-        );
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.rf_layer_finals[d][0]), &lp.finals);
         rf_layer_r.push(lr);
     }
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.rf_beta_f);
@@ -1629,45 +1505,21 @@ pub fn record_parent_transcript(
     // 4d. Radix4FftGkr.
     let fg_p = parent.unified.fft_gkr.as_ref().ok_or("missing fft_gkr proof")?;
     let r4fft_r0 = squeeze_vec(&mut rec, segs.alg_main, &slots.r4fft_r0);
-    rec.absorb_witness_exts(LABEL_R4FFT_CW_VAL, segs.alg_main, slot_word(slots.r4fft_cw_val), &[fg_p.cw_val]);
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.r4fft_cw_val), &[fg_p.cw_val]);
     let mut r4fft_layer_rho_j = Vec::with_capacity(STEP_R4FFT_LAYERS);
     let mut r4fft_betas = Vec::with_capacity(STEP_R4FFT_LAYERS);
     for (l, lp) in fg_p.layers.iter().enumerate() {
         let mut rj = Vec::with_capacity(lp.rounds.len());
         for (k, msg) in lp.rounds.iter().enumerate() {
-            rec.absorb_witness_exts(
-                LABEL_R4FFT_LAYER,
-                segs.alg_main,
-                loc_word(slots.sc.r4fft_layers[l] + k, 1),
-                msg,
-            );
+            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.r4fft_layers[l] + k, 1), msg);
             rj.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.r4fft_layers[l] + k, 5));
         }
-        rec.absorb_witness_exts(
-            LABEL_R4FFT_FIN,
-            segs.alg_main,
-            slot_word(slots.r4fft_layer_finals[l][0]),
-            &lp.finals,
-        );
+        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.r4fft_layer_finals[l][0]), &lp.finals);
         let b0 = squeeze_to_slot(&mut rec, segs.alg_main, slots.r4fft_betas[l][0]);
         let b1 = squeeze_to_slot(&mut rec, segs.alg_main, slots.r4fft_betas[l][1]);
         r4fft_layer_rho_j.push(rj);
         r4fft_betas.push([b0, b1]);
     }
-
-    // 4e. RefillEval (parent proof's `RefillEvalProof`, stored contiguously in `slots.par_re_*`,
-    //     distinct from THIS step's own `slots.re_*_loc` witness slots!).
-    let re_p = parent.unified.refill_eval.as_ref().ok_or("missing refill_eval proof")?;
-    {
-        let mut msg = Vec::with_capacity(4 + STEP_KECCAK_LOG_INSTANCES);
-        msg.push(re_p.eta);
-        msg.extend_from_slice(&re_p.rho_kl);
-        msg.push(re_p.c_pad_sum);
-        msg.push(re_p.w_out_refill);
-        msg.push(re_p.w_a_sum);
-        rec.absorb_witness_exts(LABEL_REFILL_EVAL, segs.alg_main, slot_word(slots.par_re_eta), &msg);
-    }
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.re_beta_re);
 
     // 4f. Inner sumcheck challenges (exact order of `UnifiedStepCo::verify`!).
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_alpha_in);
@@ -1684,52 +1536,21 @@ pub fn record_parent_transcript(
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_beta_f);
     let uni_tr_zeta = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_tr_zeta);
     let uni_tr_eta = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_tr_eta);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_tr_refill_scale);
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_sqz_zeta);
 
     let mut uni_rho = Vec::with_capacity(STEP_BIT_VARS);
     for (k, msg) in parent.unified.inner.iter().enumerate() {
-        rec.absorb_witness_exts(LABEL_UNI_INNER, segs.alg_main, loc_word(slots.sc.uni_inner + k, 1), msg);
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.uni_inner + k, 1), msg);
         uni_rho.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.uni_inner + k, 3));
     }
-    rec.absorb_witness_exts(
-        LABEL_UNI_VAL,
-        segs.alg_main,
-        slot_word(slots.uni_table_val),
-        &[parent.unified.table_val],
-    );
+    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.uni_table_val), &[parent.unified.table_val]);
 
     // --------------------------------------------------------------------------------------------
-    // 5. BinPcs::verify (1 claim `(uni_rho, uni_table_val)`)
+    // 5. BinPcs::verify_bound (`Binding::InProof`: `align()` only, no re-absorbed statement!)
     // --------------------------------------------------------------------------------------------
-    rec.absorb_const(b"binpcs/params", &pcs_desc_bytes);
-    rec.absorb_witness_raw(
-        b"binpcs/root0",
-        segs.words,
-        SW_ROOTS_LANE * 32,
-        &parent.opening.commitment.root,
-    );
-    rec.absorb_const(b"binpcs/num_claims", &1u64.to_le_bytes());
-    {
-        let mut parts: Vec<FramedPart<'_>> = Vec::with_capacity(STEP_BIT_VARS);
-        for k in 0..STEP_BIT_VARS {
-            parts.push(FramedPart::WitExts {
-                seg: segs.alg_main,
-                base_word: loc_word(slots.sc.uni_inner + k, 3),
-                values: &uni_rho[k..k + 1],
-            });
-        }
-        rec.absorb_framed_parts(b"binpcs/point", &parts);
-    }
-    rec.absorb_witness_exts(
-        b"binpcs/value",
-        segs.alg_main,
-        slot_word(slots.uni_table_val),
-        &[parent.unified.table_val],
-    );
+    rec.align();
 
     rec.absorb_witness_exts(
-        b"binpcs/lanes",
         segs.alg_main,
         loc_word(slots.lane_evals_lane_start, 0),
         &parent.opening.pcs.lane_evals[0],
@@ -1737,53 +1558,41 @@ pub fn record_parent_transcript(
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.pcs_eta);
     let pcs_alpha = squeeze_to_slot(&mut rec, segs.alg_main, slots.pcs_alpha);
 
-    // The opening's one sum-check. A fold round (`0..10`) absorbs `(c0, c2)` (`c0` from its own
-    // slot, `c2` from the chain) and `(e0, e1)`, and squeezes `alpha` into the chain and `beta`;
-    // the stage-1 root follows round 5. Then the final polynomial (its `2^12` low coefficients in
-    // `alg_aux`, its high coefficient in the layer-1 gadget) and the tail rounds `10..22`.
+    // The opening's one sum-check. A fold round (`0..10`) absorbs `(c0, c2)` and `(e0, e1)`, and
+    // squeezes `alpha` into the chain and `beta`; the stage-1 root follows round 5. Then the final
+    // polynomial (`2^12` low coefficients in `alg_aux`, high coefficient in layer-1 gadget) and
+    // tail rounds `10..22`.
     let pcs = &parent.opening.pcs;
     let mut pcs_r_prime = Vec::with_capacity(STEP_WORD_VARS);
     let mut pcs_betas = Vec::with_capacity(STEP_TOTAL_FOLDS);
     for (k, msg) in pcs.sumcheck.iter().enumerate() {
         if k < STEP_TOTAL_FOLDS {
-            rec.absorb_framed_parts(
-                b"binpcs/sumcheck",
-                &[
-                    FramedPart::WitExts { seg: segs.alg_main, base_word: slot_word(slots.pcs_fold_c0[k]), values: &msg[..1] },
-                    FramedPart::WitExts { seg: segs.alg_main, base_word: loc_word(slots.sc.pcs_ring_sc + k, 2), values: &msg[1..] },
-                ],
-            );
-            rec.absorb_witness_exts(b"binpcs/fold_terms", segs.alg_main, slot_word(slots.pcs_fold_terms[2 * k]), &pcs.fold_terms[k]);
+            rec.absorb_witness_exts(segs.alg_main, slot_word(slots.pcs_fold_c0[k]), &msg[..1]);
+            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.pcs_ring_sc + k, 2), &msg[1..]);
+            rec.absorb_witness_exts(segs.alg_main, slot_word(slots.pcs_fold_terms[2 * k]), &pcs.fold_terms[k]);
             pcs_r_prime.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.pcs_ring_sc + k, 3));
             pcs_betas.push(squeeze_to_slot(&mut rec, segs.alg_main, slots.pcs_fold_beta[k]));
             if k == 5 {
-                rec.absorb_witness_raw(b"binpcs/inner_root", segs.words, SW_ROOTS_LANE * 32 + 7, &pcs.inner_roots[0]);
+                let root1_words: [u64; 6] = core::array::from_fn(|w| {
+                    u64::from_le_bytes(pcs.inner_roots[0][8 * w..8 * w + 8].try_into().unwrap())
+                });
+                rec.absorb_witness_words(segs.words, SW_ROOTS_LANE * 32 + 7, &root1_words);
             }
             continue;
         }
         if k == STEP_TOTAL_FOLDS {
             let (hl, hs) = StepGadgets::layer1_layout().high_loc();
-            rec.absorb_framed_parts(
-                b"binpcs/final",
-                &[
-                    FramedPart::WitExts { seg: segs.alg_aux, base_word: loc_word(AUX_FINAL_MLE_COEFFS, 0), values: &pcs.final_coeffs[..1 << STEP_FINAL_VARS] },
-                    FramedPart::WitExts { seg: segs.alg_main, base_word: loc_word(hl, hs), values: &pcs.final_coeffs[1 << STEP_FINAL_VARS..] },
-                ],
-            );
+            rec.absorb_witness_exts(segs.alg_aux, loc_word(AUX_FINAL_MLE_COEFFS, 0), &pcs.final_coeffs[..1 << STEP_FINAL_VARS]);
+            rec.absorb_witness_exts(segs.alg_main, loc_word(hl, hs), &pcs.final_coeffs[1 << STEP_FINAL_VARS..]);
         }
-        rec.absorb_witness_exts(b"binpcs/sumcheck", segs.alg_main, loc_word(slots.sc.pcs_ring_sc + k, 1), msg);
+        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.pcs_ring_sc + k, 1), msg);
         pcs_r_prime.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.pcs_ring_sc + k, 3));
     }
 
-    // Pre-query PoW nonce & check word.
-    rec.absorb_witness_raw(
-        b"binpcs/pow",
-        segs.words,
-        SW_CTRL_LANE * 32 + CTRL_POW_NONCE,
-        &parent.opening.pcs.pow_nonce.to_le_bytes(),
-    );
+    // Pre-query PoW nonce & grinding word (wire.md §2.4).
+    rec.absorb_witness_words(segs.words, SW_CTRL_LANE * 32 + CTRL_POW_NONCE, &[parent.opening.pcs.pow_nonce]);
     let pow_off = rec.squeezed_words();
-    let pow_sqz = rec.next_u64();
+    let pow_sqz = rec.draw_word();
     squeeze_dst_spans.borrow_mut().push(SqueezeDstSpan {
         sqz_word_offset: pow_off,
         sqz_word_stride: 0,
@@ -1798,7 +1607,7 @@ pub fn record_parent_transcript(
     let raw_q_off = rec.squeezed_words();
     let mut raw_queries = Vec::with_capacity(STEP_Q);
     for _ in 0..STEP_Q {
-        raw_queries.push(rec.next_u64());
+        raw_queries.push(rec.draw_word());
     }
     squeeze_dst_spans.borrow_mut().push(SqueezeDstSpan {
         sqz_word_offset: raw_q_off,
@@ -1870,11 +1679,10 @@ pub fn build_fixed_coprocessors(layout: &Layout, segs: &StepSegs) -> (WordSystem
 /// Permutations of the receipt chain in `S_KECCAK`: `BATCH_LANES` absorbs and two openings.
 pub const RECEIPT_PERMS: usize = BATCH_LANES + 2;
 
-/// Fixed `S_KECCAK` permutation partition (`total_perms <= 8,192`).
+/// Fixed `S_KECCAK` permutation partition (`total_used <= STEP_KECCAK_INSTANCES`).
 #[derive(Clone, Copy, Debug)]
 pub struct KeccakPlan {
-    pub t_abs: usize,
-    pub t_refill: usize,
+    pub t_calls: usize,
     /// `Leaf0` blocks `1, 2` (`2 * Q`) + `Leaf1` blocks `1, 2, 3` (`3 * Q`).
     pub k_leaf0_b1: usize,
     pub k_leaf0_b2: usize,
@@ -1885,7 +1693,7 @@ pub struct KeccakPlan {
     pub k_leaf0_b3: usize,
     pub k_leaf1_b4: usize,
     /// Contiguous Merkle + Canopy + P_VK + Leaf0_b0 + Leaf1_b0 zero-capacity block!
-    pub k_merkle: usize, // `14 * Q`: M0[0..6] & M1[0..5] interleaved (`11 * Q`) + M0[6..9] (`3 * Q`)
+    pub k_merkle: usize, // `18 * Q`: M0[0..8] & M1[0..7] interleaved (`15 * Q`) + M0[8..11] (`3 * Q`)
     pub k_canopy01: usize, // `512` perms (`[2..256]` internal, `[256..512]` leaf parents; `[2]=C0 root`, `[3]=C1 root`)
     pub k_p_vk: usize, // `1` perm (`hash_node(spec_digest_wit, prog_digest) == self.step_vk_digest`)
     pub k_leaf0_b0: usize, // `Q` perms
@@ -1897,23 +1705,23 @@ pub struct KeccakPlan {
     pub k_rcpt_b1: usize,
     /// Receipt chain Block 2 (`RECEIPT_PERMS`, chained from `k_rcpt_b1` with RFC 9861 `0x2C`/`0x80` pad).
     pub k_rcpt_b2: usize,
-    pub k_prog: usize, // `n_prog` perms (`P_PROG` hashing `P_w || const_pool`)
+    pub k_prog: usize, // `n_prog` perms (`P_PROG` hashing `[const_words || canopy_tli || P_w || const_pool]`)
     pub n_prog: usize,
     pub total_used: usize,
 }
 
 impl KeccakPlan {
-    pub fn build(t_abs: usize, t_refill: usize, n_prog: usize) -> Self {
+    pub fn build(t_calls: usize, n_prog: usize) -> Self {
         let q = STEP_Q;
         let m_tot = STEP_MERKLE0_LEVELS + STEP_MERKLE1_LEVELS; // 11 + 7 = 18
-        let mut cur = t_abs + t_refill;
+        let mut cur = t_calls;
         let k_leaf0_b1 = cur; cur += q;
         let k_leaf0_b2 = cur; cur += q;
         let k_leaf1_b1 = cur; cur += q;
         let k_leaf0_b3 = cur; cur += q;
         let k_leaf1_b4 = cur; cur += q;
         let k_merkle = cur; cur += m_tot * q;
-        // 256-align `k_canopy01` so both `[+2..+256]` (`Child`) and `[+256..+512]` (`CrossSegMask`) have 0 carry DP!
+        // 256-align `k_canopy01` so both `[+2..+256]` (`Child`) and `[+256..+512]` have 0 carry DP!
         let k_canopy01 = cur.next_multiple_of(256);
         cur = k_canopy01 + 512;
         let k_p_vk = cur; cur += 1;
@@ -1928,11 +1736,10 @@ impl KeccakPlan {
         let total_used = cur;
         assert!(
             total_used <= STEP_KECCAK_INSTANCES,
-            "S_KECCAK overflow: used {total_used} > {STEP_KECCAK_INSTANCES} (t_abs={t_abs}, t_refill={t_refill}, n_prog={n_prog})"
+            "S_KECCAK overflow: used {total_used} > {STEP_KECCAK_INSTANCES} (t_calls={t_calls}, n_prog={n_prog})"
         );
         Self {
-            t_abs,
-            t_refill,
+            t_calls,
             k_leaf0_b1,
             k_leaf0_b2,
             k_leaf1_b1,

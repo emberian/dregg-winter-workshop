@@ -11,8 +11,12 @@
 //!   independent forward/backward hop keys, `3,648 B` `AHDR_fwd` with freshly re-sealed per-tick
 //!   ephemeral FIPS 203 `ML-KEM-768` `FS_wire` headers (`1,196 B`/hop gated by `O(1)` symmetric
 //!   pre-screen cookies), backward-precomputed RFC 8439 Poly1305 active-tagging rejection, chained
-//!   unlinkable IVs, per-tick PRF dedup tokens, hybrid PQ `worker_key` E2E encryption, and
-//!   `3,648 B` `SURB-AHDR` return onions (`3,692 B` [`hornet::SurbEnvelope`]).
+//!   unlinkable IVs, per-tick PRF dedup tokens, hybrid PQ `worker_key` E2E encryption,
+//!   stateless `3,840 B` `SURB-AHDR` return onions (`3,892 B` [`hornet::SurbEnvelope`]), and
+//!   compact fixed-class stateful routing with `PreauthTable`-cached sealed segments (`132 B`
+//!   [`hornet::CompactForwardPacket`] headers + triangular affine-compiled `POLYVAL`
+//!   [`hornet::AffineSurbEnvelope`] return tickets at `180 B` 1-MAC / `276 B` 2-MAC with `108 B` /
+//!   `156 B` reply headers and zero per-packet `ML-KEM-768` operations).
 //! - [`conveyor`] (**`DRGCONV01`**): Fixed-size cell classes (`4 KiB` droplets/PIR, `40 KiB` 58-bit
 //!   `StreamReinsPIRe` queries/responses with PQ `SURB-AHDR` headroom, `64 KiB` session keys,
 //!   `512 KiB` stateless PQ-ZK stamped dead-drop cells), `worker_key`-encrypted single-circuit

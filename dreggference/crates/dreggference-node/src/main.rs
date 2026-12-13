@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use dark_pouw::stream_reinspire::{
-    derive_epoch_stream_crs, ksk_upload_dispute58_root, DirectStreamSketch, StreamParams,
+    derive_epoch_stream_crs, ksk_upload_dispute58_root, DirectStreamSketch, StreamLayerParams,
+    StreamMaskPublic, StreamParams, StreamPending, StreamQuery, StreamResponse,
 };
 use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::Ed448SigningKey;
@@ -22,7 +23,9 @@ use dregg_onion::hornet::{
 use dreggference_node::binwire::{QueryBinReq, SessionSigner};
 use dreggference_node::cli_total;
 use dreggference_node::chain::{derive_ata, load_keypair_file, ChainClient, RpcChainClient};
-use dreggference_node::channel::{PqTabPayer, PqTabSessionError, PqTabTerms, StreamAnswer};
+use dreggference_node::channel::{
+    PqTabPayer, PqTabSessionError, PqTabTerms, StreamAnswer, RECEIPT_MAX_SLOT_SKEW,
+};
 use dreggference_node::court_watcher::{
     defend_case, list_worker_cases, CourtWatcherConfig, DEFAULT_COURT_POLL,
 };
@@ -44,7 +47,13 @@ use dreggference_node::inference::{
 use dreggference_node::operator_keys::{
     derive_operator_keys_from_file, derive_operator_keys_from_keypair,
 };
+use dreggference_node::gguf_import::w_matrix_root_from_ptq1_tiles;
 use dreggference_node::preflight::{run_preflight, PreflightSpec};
+use dreggference_node::slot_clock::SlotClock;
+use dreggference_node::stream_dispute::{SignedStreamQueryAuth, SignedStreamReceipt};
+use dreggference_node::verified_receipt::{
+    sketch_verify_direct, ReceiptExpectation, VerifiedReceipt,
+};
 use dreggference_node::worker_ed448::{WorkerQueryAuth, DEFAULT_SIGNER_CACHE_CAPACITY};
 use dreggference_sdk::ed448_slash::{
     ix_finalize_node_id, ix_register_operator_node_id, ix_step_ed448, node_id_pda,
@@ -56,7 +65,8 @@ use dreggference_sdk::pay_channel::{
 use dreggference_sdk::pq_tab::{ix_finalize_tab_expiry, ix_initiate_tab_expiry, tab_token, TabToken};
 use dreggference_sdk::{
     dregg_mint_address, ix_bond_operator, ix_close_operator, ix_compute_unit_limit, ix_init_config,
-    ix_register_model, ix_request_unbond, ix_withdraw_unbond, token_2022_program_address,
+    ix_register_model, ix_register_stream_model, ix_request_unbond, ix_withdraw_unbond,
+    token_2022_program_address,
 };
 use dreggference_wire::ed448_slash::{Ed448Job, OperatorNodeIdentity, NODE_ID_DISC};
 use dreggference_node::settlement::settle_pay_channel_ixs;
@@ -66,10 +76,10 @@ use dreggference_wire::pay_channel::{
 };
 use dreggference_wire::tab_escrow::{TabEscrow, TabEscrowStatus, MIN_CLAIM_GRACE_SLOTS, PQ_TAB_DISC};
 use dreggference_wire::tab_voucher::merkle::{keccak256_block104, MERKLE_TICK_MAX_WIRE_BYTES};
-use dreggference_wire::tab_voucher::{TabTickVoucher, TAB_VOUCHER_WIRE_BYTES};
+use dreggference_wire::tab_voucher::{TabTickFrame, TabTickVoucher, TAB_VOUCHER_WIRE_BYTES};
 use dreggference_wire::protocol::{
     close_operator_accounts, disc, CloseOperatorBlock, InitConfigArgs, ModelRecord, OperatorBond,
-    ProtocolConfig, RegisterModelArgs,
+    ProtocolConfig, RegisterModelArgs, RegisterStreamModelArgs,
     DEFAULT_DISPUTE_OPEN_SLOTS, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_DISPUTE_WINDOW_SLOTS,
     NATIVE_SOL_MINT,
 };
@@ -101,7 +111,9 @@ ON-CHAIN ADMIN, PREFLIGHT, USERVAULT/PAYCHANNEL & DRGTAB01 ESCROWS:
                          (--keypair KP_OR_SEED [--write-ed448-key FILE])
   init-config            Initialize the ProtocolConfig PDA (DRGCONF5, 174 B); --challenge-window-slots
                          defaults to 14,400 and is refused below 1,500 without --unsafe-dev-short-window
-  register-model         Register a PTQ1_0 model (Dispute58 widths: K any multiple of 128 up to 32,640)
+  register-model         Register a stream-disputable PTQ1_0 model with non-zero Dispute58 w_mat_root
+                         (--w-mat-root-hex HEX64 | --weights PTQ1 | --matrix K:N:PATH... | --import-dir DIR |
+                          --dsketch DRGSKT04; pass --registry-only for a non-stream record that cannot back tabs)
   bond                   Bond Token-2022 $DREGG stake into an OperatorBondVault PDA (DRGOPBD4)
   unbond                 Start the unbond cooldown for N atoms of bonded stake (--keypair KP --amount N)
   withdraw-unbond        Withdraw the unbonding stake once its cooldown and any dispute lock have passed
@@ -917,24 +929,46 @@ fn cmd_init_config(
     Ok(())
 }
 
-fn cmd_register_model(
-    rpc: &mut RpcChainClient,
+struct BuiltRegisterModel {
+    ix: solana_instruction::Instruction,
+    model_id: u64,
+    num_layers: u32,
+    dim_k: u32,
+    dim_n: u32,
+    w_mat_root: [u8; 32],
+    registry_only: bool,
+}
+
+fn build_register_model_instruction(
     program_id: Address,
+    registrar: Address,
     p: &mut ArgParser,
-) -> Result<(), String> {
-    let mut keypair_path: Option<PathBuf> = None;
+    keypair_out: &mut Option<PathBuf>,
+) -> Result<BuiltRegisterModel, String> {
     let mut model_id: u64 = 1;
     let mut merkle_root: Option<[u8; 32]> = None;
+    let mut w_mat_root_opt: Option<[u8; 32]> = None;
+    let mut h_mat_root: [u8; 32] = [0u8; 32];
+    let mut case_a_len: u32 = 0;
+    let mut scale_mode: u8 = 0;
+    let mut scale_shift_s: i8 = 0;
     let mut dim_m: u32 = 1;
     let mut dim_k: u32 = 5120;
     let mut dim_n: u32 = 128;
     let mut num_layers: u32 = 1;
+    let mut num_layers_explicit = false;
     let mut creator: Option<Address> = None;
     let mut royalty_bps: u16 = 0;
+    let mut weights_path: Option<PathBuf> = None;
+    let mut matrix_specs: Vec<(u32, u32, PathBuf)> = Vec::new();
+    let mut dsketch_path: Option<PathBuf> = None;
+    let mut sketch_keyfile: Option<PathBuf> = None;
+    let mut registry_only = false;
+    let mut stream_flags_seen = false;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
-            "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--keypair" => *keypair_out = Some(PathBuf::from(p.take_val("--keypair")?)),
             "--model-id" => model_id = p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?,
             "--merkle-root-hex" => {
                 merkle_root = Some(parse_hex_fixed::<32>(
@@ -942,11 +976,61 @@ fn cmd_register_model(
                     "merkle-root-hex",
                 )?)
             }
+            "--w-mat-root-hex" => {
+                stream_flags_seen = true;
+                w_mat_root_opt = Some(parse_hex_fixed::<32>(
+                    &p.take_val("--w-mat-root-hex")?,
+                    "w-mat-root-hex",
+                )?)
+            }
+            "--h-mat-root-hex" => {
+                stream_flags_seen = true;
+                h_mat_root = parse_hex_fixed::<32>(
+                    &p.take_val("--h-mat-root-hex")?,
+                    "h-mat-root-hex",
+                )?;
+            }
+            "--case-a-len" => {
+                stream_flags_seen = true;
+                case_a_len = p.take_val("--case-a-len")?.parse().map_err(|e| format!("{e}"))?;
+            }
+            "--scale-mode" => {
+                stream_flags_seen = true;
+                scale_mode = p.take_val("--scale-mode")?.parse().map_err(|e| format!("{e}"))?;
+            }
+            "--scale-shift-s" => {
+                stream_flags_seen = true;
+                scale_shift_s = p.take_val("--scale-shift-s")?.parse().map_err(|e| format!("{e}"))?;
+            }
+            "--weights" => {
+                stream_flags_seen = true;
+                weights_path = Some(PathBuf::from(p.take_val("--weights")?));
+            }
+            "--matrix" => {
+                stream_flags_seen = true;
+                matrix_specs.push(parse_matrix_spec(&p.take_val("--matrix")?)?);
+            }
+            "--import-dir" => {
+                stream_flags_seen = true;
+                let dir = PathBuf::from(p.take_val("--import-dir")?);
+                let m = dreggference_node::gguf_import::ImportManifest::load(&dir)
+                    .map_err(|e| e.to_string())?;
+                matrix_specs.extend(m.matrix_specs(&dir));
+            }
+            "--dsketch" => {
+                stream_flags_seen = true;
+                dsketch_path = Some(PathBuf::from(p.take_val("--dsketch")?));
+            }
+            "--sketch-keyfile" => {
+                sketch_keyfile = Some(PathBuf::from(p.take_val("--sketch-keyfile")?));
+            }
+            "--registry-only" => registry_only = true,
             "--dim-m" => dim_m = p.take_val("--dim-m")?.parse().map_err(|e| format!("{e}"))?,
             "--dim-k" => dim_k = p.take_val("--dim-k")?.parse().map_err(|e| format!("{e}"))?,
             "--dim-n" => dim_n = p.take_val("--dim-n")?.parse().map_err(|e| format!("{e}"))?,
             "--num-layers" => {
-                num_layers = p.take_val("--num-layers")?.parse().map_err(|e| format!("{e}"))?
+                num_layers = p.take_val("--num-layers")?.parse().map_err(|e| format!("{e}"))?;
+                num_layers_explicit = true;
             }
             "--creator" => creator = Some(parse_addr(&p.take_val("--creator")?, "creator")?),
             "--royalty-bps" => {
@@ -956,29 +1040,232 @@ fn cmd_register_model(
         }
     }
 
-    let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
-        .map_err(|e| e.to_string())?;
-    let creator_addr = creator.unwrap_or_else(|| kp.pubkey());
-    let ix = ix_register_model(
-        &program_id,
-        &kp.pubkey(),
-        &RegisterModelArgs {
+    if registry_only && stream_flags_seen {
+        return Err(
+            "--registry-only cannot be combined with stream model commitment flags (--w-mat-root-hex, --weights, --matrix, --import-dir, --dsketch, --h-mat-root-hex, --case-a-len, --scale-mode, --scale-shift-s)".into(),
+        );
+    }
+
+    let creator_addr = creator.unwrap_or(registrar);
+    if registry_only {
+        let ptq1_merkle_root = merkle_root.ok_or("missing --merkle-root-hex")?;
+        let ix = ix_register_model(
+            &program_id,
+            &registrar,
+            &RegisterModelArgs {
+                model_id,
+                ptq1_merkle_root,
+                dim_m,
+                dim_k,
+                dim_n,
+                dim_r: 128,
+                num_layers,
+                block_admissible_flag: 1,
+                creator_royalty_pubkey: *creator_addr.as_array(),
+                royalty_bps,
+            },
+        );
+        return Ok(BuiltRegisterModel {
+            ix,
             model_id,
-            ptq1_merkle_root: merkle_root.ok_or("missing --merkle-root-hex")?,
-            dim_m,
+            num_layers,
             dim_k,
             dim_n,
-            dim_r: 128,
-            num_layers,
-            block_admissible_flag: 1,
-            creator_royalty_pubkey: *creator_addr.as_array(),
-            royalty_bps,
+            w_mat_root: [0u8; 32],
+            registry_only: true,
+        });
+    }
+
+    // Derive Dispute58 w_mat_root (and optional ptq1_merkle_root) from any weight files / manifest.
+    let mut workers = Vec::new();
+    if let Some(wp) = weights_path {
+        workers.push(
+            Ptq1MatrixWorker::from_mmap(1, dim_k, dim_n, &wp).map_err(|e| e.to_string())?,
+        );
+    }
+    for (mk, mn, mp) in matrix_specs {
+        workers.push(Ptq1MatrixWorker::from_mmap(1, mk, mn, &mp).map_err(|e| e.to_string())?);
+    }
+    let mut derived_w_mat_root: Option<[u8; 32]> = None;
+    if !workers.is_empty() {
+        let count = u32::try_from(workers.len())
+            .map_err(|_| "matrix count exceeds u32".to_string())?;
+        if num_layers_explicit && num_layers != count {
+            return Err(format!(
+                "--num-layers {num_layers} does not match the {count} weight matrix file(s) provided"
+            ));
+        }
+        num_layers = count;
+        if workers.len() == 1 {
+            let w = &workers[0];
+            dim_k = w.k_cols;
+            dim_n = w.n_cols;
+            let (w_root, _) = w_matrix_root_from_ptq1_tiles(
+                w.weight_tiles(),
+                w.k_cols as usize,
+                w.n_cols as usize,
+            )
+            .map_err(|e| e.to_string())?;
+            derived_w_mat_root = Some(w_root);
+            if merkle_root.is_none() {
+                merkle_root = Some(w.weight_root().map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut w_entries = Vec::with_capacity(workers.len());
+            let mut ptq1_entries = Vec::with_capacity(workers.len());
+            for (i, w) in workers.iter().enumerate() {
+                let (w_root, _) = w_matrix_root_from_ptq1_tiles(
+                    w.weight_tiles(),
+                    w.k_cols as usize,
+                    w.n_cols as usize,
+                )
+                .map_err(|e| e.to_string())?;
+                w_entries.push(ManifestEntry {
+                    matrix_idx: i as u32,
+                    dim_k: w.k_cols,
+                    dim_n: w.n_cols,
+                    matrix_ptq1_root: w_root,
+                });
+                ptq1_entries.push(ManifestEntry {
+                    matrix_idx: i as u32,
+                    dim_k: w.k_cols,
+                    dim_n: w.n_cols,
+                    matrix_ptq1_root: w.weight_root().map_err(|e| e.to_string())?,
+                });
+            }
+            derived_w_mat_root = Some(
+                manifest_root(sha256, &w_entries)
+                    .ok_or("failed to compute Dispute58 w_mat_root manifest")?,
+            );
+            if merkle_root.is_none() {
+                merkle_root = Some(
+                    manifest_root(sha256, &ptq1_entries)
+                        .ok_or("failed to compute PTQ1 ModelManifest root")?,
+                );
+            }
+        }
+    }
+
+    if let Some(path) = dsketch_path {
+        let key = SketchMacKey::load_or_create(sketch_keyfile.as_deref())
+            .map_err(|e| e.to_string())?;
+        let reader = DsketchReader::open(&path, &key).map_err(|e| e.to_string())?;
+        let dsketch_root = reader
+            .provenance()
+            .model_w_mat_root()
+            .ok_or("dsketch provenance lacks a complete Dispute58 w_mat_root")?;
+        if let Some(prev) = derived_w_mat_root {
+            if prev != dsketch_root {
+                return Err("Dispute58 w_mat_root from --dsketch disagrees with --weights/--matrix".into());
+            }
+        }
+        derived_w_mat_root = Some(dsketch_root);
+    }
+
+    let w_mat_root = match (w_mat_root_opt, derived_w_mat_root) {
+        (Some(explicit), Some(derived)) => {
+            if explicit != derived {
+                return Err(format!(
+                    "--w-mat-root-hex {} disagrees with derived weight commitment {}",
+                    hex_of(&explicit),
+                    hex_of(&derived)
+                ));
+            }
+            explicit
+        }
+        (Some(explicit), None) => explicit,
+        (None, Some(derived)) => derived,
+        (None, None) => {
+            return Err(
+                "refusing to register a stream model with all-zero w_mat_root: pass --w-mat-root-hex <HEX64>, --weights <PTQ1>, --matrix <K:N:PATH>, --import-dir <DIR>, or --dsketch <DRGSKT04> (or --registry-only for a non-stream record that cannot back DRGTAB01 escrows)".into(),
+            );
+        }
+    };
+    if w_mat_root == [0u8; 32] {
+        return Err(
+            "refusing all-zero w_mat_root for a stream-disputable model (pass a real Dispute58 commitment or --registry-only)".into(),
+        );
+    }
+    if scale_mode > 2 {
+        return Err(format!("invalid --scale-mode {scale_mode} (expected 0, 1, or 2)"));
+    }
+    if (h_mat_root == [0u8; 32]) != (case_a_len == 0) {
+        return Err(
+            "--h-mat-root-hex and --case-a-len must either both be zero or both be non-zero".into(),
+        );
+    }
+
+    let ptq1_merkle_root = merkle_root.ok_or("missing --merkle-root-hex (or --weights/--matrix)")?;
+    let ix = ix_register_stream_model(
+        &program_id,
+        &registrar,
+        &RegisterStreamModelArgs {
+            base: RegisterModelArgs {
+                model_id,
+                ptq1_merkle_root,
+                dim_m,
+                dim_k,
+                dim_n,
+                dim_r: 128,
+                num_layers,
+                block_admissible_flag: 1,
+                creator_royalty_pubkey: *creator_addr.as_array(),
+                royalty_bps,
+            },
+            w_mat_root,
+            h_mat_root,
+            case_a_len,
+            scale_mode,
+            scale_shift_s,
         },
     );
-    let tx = rpc.send_and_confirm(&[ix], &kp, &[&kp]).map_err(|e| e.to_string())?;
+    Ok(BuiltRegisterModel {
+        ix,
+        model_id,
+        num_layers,
+        dim_k,
+        dim_n,
+        w_mat_root,
+        registry_only: false,
+    })
+}
+
+fn cmd_register_model(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    // Peek/parse all arguments cleanly, loading --keypair first to obtain the registrar address.
+    let raw_args: Vec<String> = std::iter::from_fn(|| p.next()).collect();
+    let mut keypair_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < raw_args.len() {
+        if raw_args[i] == "--keypair" && i + 1 < raw_args.len() {
+            keypair_path = Some(PathBuf::from(&raw_args[i + 1]));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let mut replay = ArgParser::new(raw_args);
+    let mut ignored_kp = None;
+    let built = build_register_model_instruction(program_id, kp.pubkey(), &mut replay, &mut ignored_kp)?;
+    let tx = rpc
+        .send_and_confirm(&[built.ix], &kp, &[&kp])
+        .map_err(|e| e.to_string())?;
     println!(
-        "register-model OK | model_id={model_id} num_layers={num_layers} dims={dim_k}x{dim_n} sig={} slot={} cu={}",
-        tx.signature, tx.slot, tx.compute_units
+        "register-model OK | model_id={} num_layers={} dims={}x{} mode={} w_mat_root={} sig={} slot={} cu={}",
+        built.model_id,
+        built.num_layers,
+        built.dim_k,
+        built.dim_n,
+        if built.registry_only { "registry-only" } else { "stream" },
+        hex_of(&built.w_mat_root),
+        tx.signature,
+        tx.slot,
+        tx.compute_units
     );
     Ok(())
 }
@@ -2168,6 +2455,93 @@ fn cmd_expire_tab(
     Ok(())
 }
 
+/// Strict post-verify tick release for direct `StreamReinsPIRe` CLI queries:
+/// 1. `VerifiedReceipt::verify` (Ed25519 + pinned non-zero ML-DSA-44 + QAUTH + response roots + clock),
+/// 2. `PqTabPayer::verify_stream` (pre-decrypt sketch check with `sk_reads == 0`, releases 0 ticks),
+/// 3. `sketch_verify_direct` (`verify_and_decrypt`, consuming `pending` and producing `SketchVerifiedOutput`),
+/// 4. `VerifiedReceipt::into_payment` (binds the verified receipt to the decrypted output),
+/// 5. ONLY after all four succeed, `PqTabPayer::pay` releases PayWord ticks.
+#[allow(clippy::too_many_arguments)]
+fn verify_decrypt_and_pay_direct_reply(
+    payer: &mut PqTabPayer,
+    client: &StreamReinsPireClient,
+    pending: StreamPending,
+    stream_query: &StreamQuery,
+    lp: &StreamLayerParams,
+    mask: &StreamMaskPublic,
+    sketch: &DirectStreamSketch,
+    receipt: &SignedStreamReceipt,
+    resp: &StreamResponse,
+    expected: ReceiptExpectation<[u8; 32]>,
+    stream_qauth: &SignedStreamQueryAuth,
+    clock: &SlotClock,
+    min_slot: u64,
+    max_fee: u64,
+    dsketch_path: Option<&std::path::Path>,
+    sketch_key: Option<&SketchMacKey>,
+    direct_entry: &str,
+) -> Result<(Vec<i64>, Vec<TabTickFrame>), String> {
+    let seq = payer.next_seq();
+    let verified_receipt = VerifiedReceipt::verify(receipt, expected, stream_qauth, resp, clock)
+        .map_err(|e| format!("prompt {seq} receipt rejected before decrypt (0 sk reads, 0 ticks released): {e}"))?;
+
+    let accepted_fee = match payer.verify_stream(&StreamAnswer {
+        pending: &pending,
+        query: stream_query,
+        lp,
+        mask,
+        sketch,
+        ksk: client.upload(),
+        min_slot,
+        max_fee,
+        receipt,
+        resp,
+    }) {
+        Ok(fee) => fee,
+        Err(PqTabSessionError::CompactCheckFailed { row }) => {
+            if let (Some(path), Some(key)) = (dsketch_path, sketch_key) {
+                retire_entry(path, key, direct_entry).map_err(|e| {
+                    format!("direct check rejected; failed to retire {direct_entry:?}: {e}")
+                })?;
+            }
+            return Err(format!(
+                "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads, 0 ticks released, sketch retired); \
+                 the worker-signed receipt commits to y_root={}",
+                hex_of(&resp.y_root)
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "prompt {seq} rejected before decrypt (0 sk reads, 0 ticks released): {e}"
+            ))
+        }
+    };
+
+    let (clear, sketch_output) =
+        match sketch_verify_direct(client.session(), pending, lp, resp, mask, sketch) {
+            Ok(out) => out,
+            Err(e) => {
+                if sketch.is_retired() {
+                    if let (Some(path), Some(key)) = (dsketch_path, sketch_key) {
+                        retire_entry(path, key, direct_entry).map_err(|re| {
+                            format!("StreamReinsPIRe reject: {e:?}; failed to retire {direct_entry:?}: {re}")
+                        })?;
+                    }
+                }
+                return Err(format!(
+                    "StreamReinsPIRe reject (0 ticks released): {e:?}"
+                ));
+            }
+        };
+
+    let _verified_payment = verified_receipt.bind_decrypted_output(sketch_output).map_err(|e| {
+        format!("prompt {seq} payment binding rejected (0 ticks released): {e}")
+    })?;
+
+    let ticks = payer.pay(accepted_fee).map_err(|e| e.to_string())?;
+    Ok((clear, ticks))
+}
+
 fn cmd_claim_tab(
     rpc: &mut RpcChainClient,
     program_id: Address,
@@ -3133,7 +3507,9 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     }
     let tab_pk = payer.tab();
     // A worker that bills stages key material only for a session the escrow's payer signed.
-    let (session_signer, query_key, qauth_key_sig) = match payer_kp_path {
+    // All query, QAUTH, session-bind, and receipt bindings name the canonical escrow PDA `tab_pk`
+    // (never `payword_id`), so both direct and pool-funded tabs satisfy `TabPayerProof` on slash.
+    let (payer_key, session_signer, query_key, qauth_key_sig) = match payer_kp_path {
         Some(path) => {
             let kp = load_keypair_file(&path).map_err(|e| e.to_string())?;
             let seed: [u8; 32] = kp.to_bytes()[..32]
@@ -3148,12 +3524,13 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
             query_seed.zeroize();
             let sig = payer_key
                 .sign(&qauth_key_bind_message(
-                    &payer.payword_id(),
+                    tab_pk.as_array(),
                     &query_key.verifying_key().0,
                 ))
                 .to_bytes();
             (
-                Some(SessionSigner::new(payer.payword_id(), payer_key)),
+                Some(payer_key.clone()),
+                Some(SessionSigner::new(tab_pk.to_bytes(), payer_key)),
                 Some(query_key),
                 Some(sig),
             )
@@ -3161,7 +3538,7 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
         None if info.fee_per_prompt > 0 => {
             return Err("this worker bills its queries: pass --keypair FILE (the escrow's payer) to bind sessions to the escrow".into());
         }
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     // Bind the query key in the same registration flow, including an idempotent retry after crash.
     if let (Some(query_key), Some(sig)) = (&query_key, &qauth_key_sig) {
@@ -3174,6 +3551,16 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
             .map_err(|e| format!("worker refused escrow {tab_pk}: {e}"))?;
     }
     let rpc = RpcChainClient::new(&rpc_url).map_err(|e| e.to_string())?;
+    let worker_node_id = rpc
+        .get_account_data(&node_id_pda(&program_id, &worker_pk).0)
+        .map_err(|e| e.to_string())?
+        .and_then(|d| OperatorNodeIdentity::unpack(&d))
+        .ok_or_else(|| format!("worker {worker_pk} has no OperatorNodeIdentity on chain"))?;
+    if worker_node_id.verified != 1 || worker_node_id.mldsa44_pk_hash == [0u8; 32] {
+        return Err(format!(
+            "worker {worker_pk} lacks a verified non-zero on-chain ML-DSA-44 identity pin"
+        ));
+    }
 
     let stream_wire = worker_client
         .stream_params_for_matrix(matrix_idx)
@@ -3309,14 +3696,9 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                     "row-scaled query fee {fee} exceeds --max-fee {max_fee}"
                 ));
             }
-            // Zero-credit workers require the answer's ticks before staging or execution. The
-            // post-receipt `pay` below accounts for the answer but releases no second payment.
-            let prepaid = payer.prepay(fee).map_err(|e| e.to_string())?;
-            for tick in &prepaid {
-                worker_client.pay_tab_tick_bin(tick).map_err(|e| e.to_string())?;
-            }
 
-            // Wavefront ksk pre-staging ahead of query execution!
+            // Wavefront ksk pre-staging ahead of query execution (strictly zero prepayment: ticks
+            // are released ONLY after `VerifiedReceipt` and `verify_and_decrypt` succeed below).
             let bind = session_signer
                 .as_ref()
                 .map(|signer| signer.bind_at(&sid, client.upload(), min_slot))
@@ -3334,7 +3716,7 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 let ksk_root = ksk_upload_dispute58_root(client.upload())
                     .ok_or("non-canonical staged KSK residues")?;
                 Ok::<_, &'static str>(WorkerQueryAuth::sign(
-                    payer.payword_id(),
+                    tab_pk.to_bytes(),
                     seq,
                     query_root,
                     ksk_root,
@@ -3343,6 +3725,25 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                     key,
                 ))
             }).transpose()?;
+            let auth_sk_owned;
+            let auth_sk = match payer_key.as_ref() {
+                Some(sk) => sk,
+                None => {
+                    let mut tmp_seed = [0u8; 32];
+                    OsRng.fill_bytes(&mut tmp_seed);
+                    auth_sk_owned = SigningKey::from_bytes(&tmp_seed);
+                    &auth_sk_owned
+                }
+            };
+            let stream_qauth = SignedStreamQueryAuth::sign(
+                tab_pk.to_bytes(),
+                seq,
+                &stream_query,
+                client.upload(),
+                min_slot,
+                fee,
+                auth_sk,
+            )?;
 
             let (receipt, resp, wire_bytes) = worker_client
                 .query_compact_bin(
@@ -3360,53 +3761,37 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 )
                 .map_err(|e| e.to_string())?;
 
-            // 1. Pre-decrypt check strictly before any secret is read. Prepayment above already
-            // covered the answer; this validation must pass before its sequence is accepted.
-            let ticks = match payer.accept_stream(&StreamAnswer {
-                pending: &pending,
-                query: &stream_query,
-                lp: &lp,
-                mask: &mask,
+            let observed_slot = rpc.get_slot().map_err(|e| e.to_string())?;
+            let clock = SlotClock::manual(observed_slot);
+            let expected = ReceiptExpectation {
+                expected_worker_pk: worker_pk.to_bytes(),
+                expected_model_id: payer.open_args().model_id,
+                expected_matrix_idx: matrix_idx,
+                expected_m_rows: m_rows as u32,
+                non_zero_mldsa44_pin: worker_node_id.mldsa44_pk_hash,
+                max_slot_skew: RECEIPT_MAX_SLOT_SKEW,
+            };
+            let (clear, ticks) = verify_decrypt_and_pay_direct_reply(
+                &mut payer,
+                &client,
+                pending,
+                &stream_query,
+                &lp,
+                &mask,
                 sketch,
-                ksk: client.upload(),
+                &receipt,
+                &resp,
+                expected,
+                &stream_qauth,
+                &clock,
                 min_slot,
                 max_fee,
-                receipt: &receipt,
-                resp: &resp,
-            }) {
-                Ok(t) => t,
-                Err(PqTabSessionError::CompactCheckFailed { row }) => {
-                    if let (Some(path), Some(key)) = (&dsketch_path, &sketch_key) {
-                        retire_entry(path, key, &direct_entry).map_err(|e| {
-                            format!("direct check rejected; failed to retire {direct_entry:?}: {e}")
-                        })?;
-                    }
-                    return Err(format!(
-                        "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads; prepaid answer disputed, sketch retired); \
-                         the worker-signed receipt commits to y_root={}",
-                        hex_of(&resp.y_root)
-                    ));
-                }
-                Err(e) => return Err(format!("prompt {seq} rejected before decrypt: {e}")),
-            };
-            // 2. Both public relations hold: decrypt (consumes `pending`).
-            let clear = match client.verify_and_decrypt(pending, &lp, &resp, &mask, sketch) {
-                Ok(clear) => clear,
-                Err(e) => {
-                    // A relation failure retired the in-memory sketch; make that durable before
-                    // reporting, or the next run reloads the burned probes from the cache file.
-                    if sketch.is_retired() {
-                        if let (Some(path), Some(key)) = (&dsketch_path, &sketch_key) {
-                            retire_entry(path, key, &direct_entry).map_err(|re| {
-                                format!("StreamReinsPIRe reject: {e}; failed to retire {direct_entry:?}: {re}")
-                            })?;
-                        }
-                    }
-                    return Err(format!("StreamReinsPIRe reject: {e}"));
-                }
-            };
+                dsketch_path.as_deref(),
+                sketch_key.as_ref(),
+                &direct_entry,
+            )?;
 
-            // 3. Deliver any ticks not already covered by prepayment (normally none).
+            // Deliver newly released PayWord ticks ONLY after VerifiedReceipt + verify_and_decrypt succeeded.
             let mut paid_tick = payer.released_ticks();
             for tick in &ticks {
                 paid_tick = worker_client.pay_tab_tick_bin(tick).map_err(|e| e.to_string())?.highest_tick;
@@ -3799,5 +4184,227 @@ mod tests {
             dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&loaded).pk_hash(),
             expected.mldsa44_pk_hash()
         );
+    }
+
+    #[test]
+    fn register_model_requires_non_zero_w_mat_root_unless_registry_only() {
+        let program_id = Address::new_unique();
+        let registrar = Address::new_unique();
+        let merkle_hex = hex_of(&[0xAB; 32]);
+        let w_root = [0xCD; 32];
+        let w_hex = hex_of(&w_root);
+        let zero_hex = hex_of(&[0u8; 32]);
+
+        // Missing w_mat_root without --registry-only must fail closed.
+        let mut p_missing = ArgParser::new(vec![
+            "--model-id".into(),
+            "7".into(),
+            "--merkle-root-hex".into(),
+            merkle_hex.clone(),
+        ]);
+        let mut kp = None;
+        let err = build_register_model_instruction(program_id, registrar, &mut p_missing, &mut kp)
+            .err()
+            .expect("must refuse missing w_mat_root");
+        assert!(err.contains("all-zero w_mat_root"), "{err}");
+
+        // Explicit all-zero w_mat_root must also fail closed.
+        let mut p_zero = ArgParser::new(vec![
+            "--model-id".into(),
+            "7".into(),
+            "--merkle-root-hex".into(),
+            merkle_hex.clone(),
+            "--w-mat-root-hex".into(),
+            zero_hex,
+        ]);
+        let err_zero = build_register_model_instruction(program_id, registrar, &mut p_zero, &mut kp)
+            .err()
+            .expect("must refuse all-zero w_mat_root");
+        assert!(err_zero.contains("all-zero w_mat_root"), "{err_zero}");
+
+        // Non-zero --w-mat-root-hex emits ix_register_stream_model with RegisterStreamModelArgs.
+        let mut p_stream = ArgParser::new(vec![
+            "--model-id".into(),
+            "7".into(),
+            "--merkle-root-hex".into(),
+            merkle_hex.clone(),
+            "--w-mat-root-hex".into(),
+            w_hex.clone(),
+        ]);
+        let built = build_register_model_instruction(program_id, registrar, &mut p_stream, &mut kp)
+            .expect("stream registration");
+        assert!(!built.registry_only);
+        assert_eq!(built.w_mat_root, w_root);
+        assert_eq!(built.ix.data.len(), 1 + RegisterStreamModelArgs::BODY_LEN);
+        let decoded = RegisterStreamModelArgs::decode(&built.ix.data[1..]).unwrap();
+        assert_eq!(decoded.w_mat_root, w_root);
+        assert_eq!(decoded.base.model_id, 7);
+
+        // Explicit --registry-only emits legacy RegisterModelArgs (rejected by OPEN_PQ_TAB).
+        let mut p_reg = ArgParser::new(vec![
+            "--model-id".into(),
+            "8".into(),
+            "--merkle-root-hex".into(),
+            merkle_hex.clone(),
+            "--registry-only".into(),
+        ]);
+        let built_reg = build_register_model_instruction(program_id, registrar, &mut p_reg, &mut kp)
+            .expect("registry-only opt-in");
+        assert!(built_reg.registry_only);
+        assert_eq!(built_reg.w_mat_root, [0u8; 32]);
+        assert_eq!(built_reg.ix.data.len(), 1 + RegisterModelArgs::BODY_LEN);
+
+        // Combining --registry-only with --w-mat-root-hex is refused.
+        let mut p_both = ArgParser::new(vec![
+            "--merkle-root-hex".into(),
+            merkle_hex,
+            "--w-mat-root-hex".into(),
+            w_hex,
+            "--registry-only".into(),
+        ]);
+        assert!(build_register_model_instruction(program_id, registrar, &mut p_both, &mut kp).is_err());
+    }
+
+    #[test]
+    fn query_releases_ticks_strictly_after_verified_receipt_and_decrypt() {
+        use dark_pouw::bonsai_ternary_pouw::IntWeight;
+        use dark_pouw::stream_reinspire::{StreamServerLayer, Q_STREAM};
+        use dreggference_node::receipt_pq::ReceiptPqKey;
+        use dreggference_node::stream_dispute::build_stream_receipt_and_defense;
+
+        let program_id = Address::new_unique();
+        let payer_sk = SigningKey::from_bytes(&[0x41; 32]);
+        let payer_addr = Address::new_from_array(payer_sk.verifying_key().to_bytes());
+        let worker_sk = SigningKey::from_bytes(&[0x52; 32]);
+        let worker_addr = Address::new_from_array(worker_sk.verifying_key().to_bytes());
+        let worker_pq = ReceiptPqKey::from_ed25519(&worker_sk);
+        let worker_pin = worker_pq.pk_hash();
+
+        let params = StreamParams::insecure_test(16);
+        let crs = [0x99u8; 32];
+        let (k, n) = (32usize, 16usize);
+        let w_vals: Vec<i8> = (0..k * n).map(|i| ((i % 3) as i8) - 1).collect();
+        let iw = IntWeight::from_integers(k, n, w_vals).unwrap();
+        let (server, mask) = StreamServerLayer::setup(&params, &crs, 0, &iw, 1).unwrap();
+        let lp = server.public;
+        let x: Vec<i8> = (0..k).map(|i| ((i % 5) as i8) - 2).collect();
+
+        let mut payer = PqTabPayer::new(
+            program_id,
+            &payer_addr,
+            worker_addr,
+            PqTabTerms {
+                nonce: [0x11; 32],
+                allowance_id: [0x22; 32],
+                max_ticks: 100,
+                unit_price: 100,
+                expiry_slot: 10_000,
+                claim_grace_slots: 150,
+                payer_pq_root: [0x33; 32],
+                worker_ed448_id: [0x44; 32],
+                model_id: 1,
+                payment_decimals: 9,
+            },
+            None,
+            [0x55; 32],
+        )
+        .unwrap();
+
+        let slot = 1_000u64;
+        let fee = 100u64;
+        let clock = SlotClock::manual(slot);
+        let tab_bytes = payer.tab().to_bytes();
+        let make_exchange = |tamper_b_star: bool| {
+            let client = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
+            let (_q_bytes, stream_query, pending) = client.encrypt(&lp, &x).unwrap();
+            let (mut resp, scan, _) = server.respond(&iw, &stream_query, client.upload()).unwrap();
+            if tamper_b_star {
+                resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
+            }
+            let (unsigned, _) = build_stream_receipt_and_defense(
+                tab_bytes,
+                1,
+                0,
+                1,
+                slot,
+                fee,
+                &stream_query,
+                client.upload(),
+                &resp,
+                scan.y(),
+                worker_addr.to_bytes(),
+            )
+            .unwrap();
+            let receipt = SignedStreamReceipt::sign_with(unsigned, &worker_sk, &worker_pq);
+            let qauth = SignedStreamQueryAuth::sign(
+                tab_bytes,
+                1,
+                &stream_query,
+                client.upload(),
+                slot,
+                fee,
+                &payer_sk,
+            )
+            .unwrap();
+            (client, stream_query, pending, resp, receipt, qauth)
+        };
+
+        let expected = ReceiptExpectation {
+            expected_worker_pk: worker_addr.to_bytes(),
+            expected_model_id: 1,
+            expected_matrix_idx: 0,
+            expected_m_rows: 1,
+            non_zero_mldsa44_pin: worker_pin,
+            max_slot_skew: RECEIPT_MAX_SLOT_SKEW,
+        };
+
+        // 1. Wrong ML-DSA pin -> fails VerifiedReceipt with 0 sk reads and 0 ticks released.
+        {
+            let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy).unwrap();
+            let (client, sq, pending, resp, receipt, qauth) = make_exchange(false);
+            let bad_expected = ReceiptExpectation { non_zero_mldsa44_pin: [0xEE; 32], ..expected };
+            let err = verify_decrypt_and_pay_direct_reply(
+                &mut payer, &client, pending, &sq, &lp, &mask, &sketch, &receipt, &resp,
+                bad_expected, &qauth, &clock, slot, fee, None, None, "matrix.0",
+            )
+            .unwrap_err();
+            assert!(err.contains("0 ticks released"), "{err}");
+            assert_eq!(client.sk_reads(), 0);
+            assert_eq!((payer.released_ticks(), payer.accepted_fee(), payer.next_seq()), (0, 0, 1));
+        }
+
+        // 2. Corrupted b* -> fails pre-decrypt sketch check with 0 sk reads and 0 ticks released.
+        {
+            let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy).unwrap();
+            let (client, sq, pending, resp, receipt, qauth) = make_exchange(true);
+            let err = verify_decrypt_and_pay_direct_reply(
+                &mut payer, &client, pending, &sq, &lp, &mask, &sketch, &receipt, &resp,
+                expected, &qauth, &clock, slot, fee, None, None, "matrix.0",
+            )
+            .unwrap_err();
+            assert!(err.contains("0 sk reads, 0 ticks released, sketch retired"), "{err}");
+            assert_eq!(client.sk_reads(), 0);
+            assert_eq!((payer.released_ticks(), payer.accepted_fee(), payer.next_seq()), (0, 0, 1));
+        }
+
+        // 3. Honest reply -> VerifiedReceipt + verify_stream + sketch_verify_direct + into_payment
+        //    all succeed, and only then is 1 PayWord tick released.
+        {
+            let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy).unwrap();
+            let (client, sq, pending, resp, receipt, qauth) = make_exchange(false);
+            let (clear, ticks) = verify_decrypt_and_pay_direct_reply(
+                &mut payer, &client, pending, &sq, &lp, &mask, &sketch, &receipt, &resp,
+                expected, &qauth, &clock, slot, fee, None, None, "matrix.0",
+            )
+            .unwrap();
+            assert_eq!(clear.len(), n);
+            for col in 0..n {
+                let want: i64 = (0..k).map(|r| i64::from(x[r]) * i64::from(iw.w[r * n + col])).sum();
+                assert_eq!(clear[col], want);
+            }
+            assert_eq!(ticks.len(), 1);
+            assert_eq!(ticks[0].tick, 1);
+            assert_eq!((payer.released_ticks(), payer.accepted_fee(), payer.next_seq()), (1, 100, 2));
+        }
     }
 }
