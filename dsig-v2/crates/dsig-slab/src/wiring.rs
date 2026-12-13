@@ -649,33 +649,6 @@ impl Wiring {
             && self.fixed_word_slices.is_empty()
     }
 
-    /// Total logical bit constraints across all legacy and compact descriptors.
-    pub fn logical_constraints(&self) -> usize {
-        self.equal.len()
-            + self.fixed.len()
-            + self.word_copies.len() * 64
-            + self.fixed_words.len() * 64
-            + self.subword_copies.iter().map(|&(_, _, l)| l as usize).sum::<usize>()
-            + self.subword_fixed.iter().map(|&(_, _, l)| l as usize).sum::<usize>()
-            + self.strided_copies.iter().map(|s| s.count * s.bit_width).sum::<usize>()
-            + self.strided_zeros.iter().map(|s| s.count * s.bit_width).sum::<usize>()
-            + self.fixed_word_slices.iter().map(|s| s.values.len() * 64).sum::<usize>()
-    }
-
-    /// Heap bytes occupied by this [`Wiring`] plan's constraint buffers.
-    pub fn heap_bytes(&self) -> usize {
-        self.equal.len() * core::mem::size_of::<(usize, usize)>()
-            + self.fixed.len() * core::mem::size_of::<(usize, bool)>()
-            + self.word_copies.len() * core::mem::size_of::<(usize, usize)>()
-            + self.fixed_words.len() * core::mem::size_of::<(usize, u64)>()
-            + self.subword_copies.len() * core::mem::size_of::<(usize, usize, u8)>()
-            + self.subword_fixed.len() * core::mem::size_of::<(usize, u64, u8)>()
-            + self.strided_copies.len() * core::mem::size_of::<StridedCopy>()
-            + self.strided_zeros.len() * core::mem::size_of::<StridedZero>()
-            + self.fixed_word_slices.len() * core::mem::size_of::<FixedWordSlice>()
-            + self.fixed_word_slices.iter().map(|s| s.values.len() * core::mem::size_of::<u64>()).sum::<usize>()
-    }
-
     /// Build aligned power-of-2 sub-cube placements (largest-first) for compact mode.
     fn place_compact_blocks(&self) -> Result<(Vec<(BlockKind, usize, usize, usize, usize)>, usize), WiringError> {
         let mut items: Vec<(BlockKind, usize, usize, usize)> = Vec::new();

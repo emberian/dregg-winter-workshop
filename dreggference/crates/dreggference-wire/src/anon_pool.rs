@@ -582,27 +582,6 @@ pub fn check_spend_receipt_min_tier(
 }
 
 /// Accept `receipt`, the return data `returning_program` set after a verifier finalize, as a
-/// well-formed receipt from `verifier_program` for a proof under `vk_digest` of one statement
-/// at tier `>= Everyday80` (`Everyday80` or `Standard128`) with statements root `statements_root`.
-pub fn check_zk_receipt(
-    verifier_program: &[u8; 32],
-    vk_digest: &[u8; 32],
-    statements_root: &[u8; 32],
-    returning_program: &[u8; 32],
-    receipt: &[u8],
-) -> Result<(), AnonPoolError> {
-    check_zk_receipt_min_tier(
-        verifier_program,
-        vk_digest,
-        statements_root,
-        ZK_RECEIPT_TIER,
-        returning_program,
-        receipt,
-    )
-    .map(|_| ())
-}
-
-/// Accept `receipt`, the return data `returning_program` set after a verifier finalize, as a
 /// well-formed `PQVERF02` receipt from `verifier_program` for a proof under `vk_digest` of one
 /// statement with `statements_root`, enforcing `actual_tier >= min_tier` (`1` = `Everyday80`,
 /// `2` = `Standard128`) and rejecting any downgrade with [`AnonPoolError::SpendReceiptTierDowngrade`].

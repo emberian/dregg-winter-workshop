@@ -294,17 +294,6 @@ pub fn ixs_zk_write_vk(
     ixs_zk_write_vk_with_chunk(verifier, writer, salt, payload, ZK_MAX_CHUNK_V1)
 }
 
-/// The in-order writes of a verifying-key `payload` sized for legacy / v0 `1,232 B` transactions
-/// (`ZK_MAX_CHUNK_LEGACY = 920 B` per chunk).
-pub fn ixs_zk_write_vk_legacy(
-    verifier: &Address,
-    writer: &Address,
-    salt: &[u8; 32],
-    payload: &[u8],
-) -> Vec<Instruction> {
-    ixs_zk_write_vk_with_chunk(verifier, writer, salt, payload, ZK_MAX_CHUNK_LEGACY)
-}
-
 /// The in-order writes of a verifying-key `payload` using an explicit `max_chunk` (`1..=3,800`).
 pub fn ixs_zk_write_vk_with_chunk(
     verifier: &Address,
@@ -443,17 +432,6 @@ pub fn ixs_zk_write_stage(
     proof: &[u8],
 ) -> Vec<Instruction> {
     ixs_zk_write_stage_with_chunk(verifier, writer, stage, proof, ZK_MAX_CHUNK_V1)
-}
-
-/// The in-order writes of `proof` into `stage` sized for legacy / v0 `1,232 B` transactions
-/// (`ZK_MAX_CHUNK_LEGACY = 920 B` per chunk).
-pub fn ixs_zk_write_stage_legacy(
-    verifier: &Address,
-    writer: &Address,
-    stage: &Address,
-    proof: &[u8],
-) -> Vec<Instruction> {
-    ixs_zk_write_stage_with_chunk(verifier, writer, stage, proof, ZK_MAX_CHUNK_LEGACY)
 }
 
 /// The in-order writes of `proof` into `stage` using an explicit `max_chunk` (`1..=3,800`).

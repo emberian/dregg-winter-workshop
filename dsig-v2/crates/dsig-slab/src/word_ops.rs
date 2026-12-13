@@ -960,41 +960,6 @@ impl WordSystem {
         out
     }
 
-    /// Replicate this already-loaded single-instance [`WordSystem`] across `instances` tightly
-    /// packed copies at stride `self.word_count`.
-    pub fn repeat_packed(&self, instances: usize) -> Self {
-        self.repeat_with_stride(instances, self.word_count)
-    }
-
-    fn repeat_with_stride(&self, instances: usize, stride: usize) -> Self {
-        assert!(self.blocks.is_empty(), "repeat_with_stride requires a flat WordSystem");
-        assert!(stride >= self.word_count, "stride must be >= word_count");
-        let total_words = instances.checked_mul(stride).expect("tiled word count fits usize");
-        let m = self.consts.len();
-        let mut out = Self::with_capacity(
-            total_words,
-            instances.checked_mul(m).expect("tiled rows fit usize"),
-            instances.checked_mul(self.num_terms()).expect("tiled terms fit usize"),
-        );
-        for l in 0..instances {
-            let off = u32::try_from(l.wrapping_mul(stride)).expect("instance offset fits u32");
-            for r in 0..m {
-                for side in 0..3 {
-                    for &t in self.row_terms(r, side) {
-                        out.terms.push(PackedWordTerm {
-                            word_idx: t.word_idx.wrapping_add(off),
-                            op: t.op,
-                        });
-                    }
-                    let next_off = u32::try_from(out.terms.len()).expect("tiled term count fits u32");
-                    out.row_offs.push(next_off);
-                }
-                out.consts.push(self.consts[r]);
-            }
-        }
-        out
-    }
-
     /// Validate CSR structural invariants, compact block templates, row layout, and term bounds.
     pub fn validate(&self) -> Result<(), WordOpsError> {
         let expected_offs = self.consts.len().checked_mul(3).and_then(|v| v.checked_add(1)).ok_or(WordOpsError::Segment)?;
@@ -4792,11 +4757,6 @@ impl<'a> SimdWordAndCo<'a> {
         assert!(lane < self.num_lanes() && word_idx < self.system.word_count && bit_idx < 64);
         let wv = self.system.transparent_word_vars();
         layout.position(self.seg, (lane << (BIT_VARS + wv)) | (word_idx << BIT_VARS) | bit_idx)
-    }
-
-    /// Segment-relative bit stride `6 + word_vars` between consecutive lanes (for [`crate::channel::ChannelPort`]).
-    pub fn lane_stride_vars(&self) -> usize {
-        BIT_VARS + self.system.transparent_word_vars()
     }
 
     fn bind(
