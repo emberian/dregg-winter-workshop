@@ -377,12 +377,12 @@ def HasRing71SisKernel {k m : Nat} (q sisBound : Nat) (aMat : Fin k → Fin m �
 def HasTraceCollision {k : Nat} {Digest : Type} (roCommit : (Fin k → Int) → Digest) : Prop :=
   ∃ w₁ w₂ : Fin k → Int, w₁ ≠ w₂ ∧ roCommit w₁ = roCommit w₂
 
-/-- Composed buyer pre-settlement view `(aux, adaptorRejectionTrial Γ Γ' cs y)` binding auxiliary
+/-- Composed buyer pre-settlement view `(aux, adaptorRejectionTrial Γ Γ' cs)` binding auxiliary
 workpool offer data `auxDist` with a tightened pre-signature rejection trial over `Fin (nAux * (2*Γ+1))`. -/
 def buyerPreSettlementView {Aux : Type} {nAux : Nat}
-    (auxDist : Dist nAux Aux) (gamma1 gammaPre : Nat) (cs y : Int) :
+    (auxDist : Dist nAux Aux) (gamma1 gammaPre : Nat) (cs _y : Int) :
     Dist (nAux * (2 * gamma1 + 1)) (Aux × Option Int) :=
-  auxDist.bind (fun aux => (adaptorRejectionTrial gamma1 gammaPre cs y).map (fun r => (aux, r)))
+  auxDist.bind (fun aux => (adaptorRejectionTrial gamma1 gammaPre cs).map (fun r => (aux, r)))
 
 /-- Multi-coordinate (`m`-entry) independent rejection-sampling vector over `(2 * Γ + 1)^m` coins. -/
 def adaptorRejectionVecDist (gamma1 gammaPre : Nat) :
@@ -390,7 +390,7 @@ def adaptorRejectionVecDist (gamma1 gammaPre : Nat) :
   | 0, _, _ => Dist.pure (fun j => nomatch j)
   | m + 1, cs, y =>
     let tail := adaptorRejectionVecDist gamma1 gammaPre m (fun j => cs j.castSucc) (fun j => y j.castSucc)
-    let head := adaptorRejectionTrial gamma1 gammaPre (cs (Fin.last m)) (y (Fin.last m))
+    let head := adaptorRejectionTrial gamma1 gammaPre (cs (Fin.last m))
     fun w =>
       let p := finProdSplit (Fin.cast (Nat.pow_succ (2 * gamma1 + 1) m) w)
       fun j =>
@@ -432,8 +432,8 @@ theorem pq_adaptor_presig_vec_witness_independent
       fun t h j => if hj : j.val < m then t ⟨j.val, hj⟩ else h
     have hFiber : ∀ (t₁ t₂ : Fin m → Option Int), t₁ = t₂ →
         PrhlTriple (2 * gamma1 + 1)
-          ((adaptorRejectionTrial gamma1 gammaPre (cs₁ (Fin.last m)) (y₁ (Fin.last m))).map (combine t₁))
-          ((adaptorRejectionTrial gamma1 gammaPre (cs₂ (Fin.last m)) (y₂ (Fin.last m))).map (combine t₂))
+          ((adaptorRejectionTrial gamma1 gammaPre (cs₁ (Fin.last m))).map (combine t₁))
+          ((adaptorRejectionTrial gamma1 gammaPre (cs₂ (Fin.last m))).map (combine t₂))
           Eq 0 := by
       intro t₁ t₂ ht
       subst ht
@@ -581,8 +581,8 @@ theorem atomic_proof_exchange_fairness
       cs₁ cs₂ y₁ y₂ hcs₁ hcs₂ hy₁ hy₂).1
     have hFiber : ∀ a₁ a₂ : Aux, a₁ = a₂ →
         PrhlTriple (2 * gamma1 + 1)
-          ((adaptorRejectionTrial gamma1 gammaPre cs₁ y₁).map (fun r => (a₁, r)))
-          ((adaptorRejectionTrial gamma1 gammaPre cs₂ y₂).map (fun r => (a₂, r)))
+          ((adaptorRejectionTrial gamma1 gammaPre cs₁).map (fun r => (a₁, r)))
+          ((adaptorRejectionTrial gamma1 gammaPre cs₂).map (fun r => (a₂, r)))
           Eq 0 := by
       intro a₁ a₂ ha
       subst ha

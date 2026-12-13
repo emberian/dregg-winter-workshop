@@ -31,6 +31,7 @@
 //!      `f in forbidden_directions` would fall into `span_Q(W union {w})` (catching multi-query
 //!      linear-combination reconstruction attacks such as querying `e_0 + e_1` followed by `e_1`).
 
+use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -43,6 +44,8 @@ use dsig_lattice_pcs::ring71::{
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{Signed, Zero};
+
+use crate::lwe_estimator::{assert_lwe_security_tier, uniform_lwe_sigma, zeroize_rings};
 
 /// RFC 9861 `TurboSHAKE256` domain byte (`0x1F`).
 const TURBOSHAKE_DOMAIN: u8 = 0x1F;
@@ -114,16 +117,16 @@ impl Default for IpfeParams {
             dimension: 256,
             bound_x: 128,
             bound_w: 128,
-            eta_secret: 2,
-            eta_encrypt: 2,
-            smudging_bound: 131_072,
+            eta_secret: 4,
+            eta_encrypt: 4,
+            smudging_bound: 32_768,
             max_subspace_rank: 64,
         }
     }
 }
 
 impl IpfeParams {
-    /// Construct validated `Standard128` (`k = 8`, `560` secret dimensions) IPFE parameters.
+    /// Construct validated `Standard128` (`k = 43`, `3010` secret dimensions) IPFE parameters.
     pub fn standard128(
         dimension: usize,
         bound_x: i64,
@@ -135,16 +138,16 @@ impl IpfeParams {
             dimension,
             bound_x,
             bound_w,
-            eta_secret: 2,
-            eta_encrypt: 2,
-            smudging_bound: 131_072,
+            eta_secret: 4,
+            eta_encrypt: 4,
+            smudging_bound: 32_768,
             max_subspace_rank,
         };
         p.validate()?;
         Ok(p)
     }
 
-    /// Construct validated `Everyday80` (`k = 4`, `280` secret dimensions) IPFE parameters.
+    /// Construct validated `Everyday80` (`k = 31`, `2170` secret dimensions) IPFE parameters.
     pub fn everyday80(
         dimension: usize,
         bound_x: i64,
@@ -156,20 +159,20 @@ impl IpfeParams {
             dimension,
             bound_x,
             bound_w,
-            eta_secret: 2,
-            eta_encrypt: 2,
-            smudging_bound: 65_536,
+            eta_secret: 4,
+            eta_encrypt: 4,
+            smudging_bound: 32_768,
             max_subspace_rank,
         };
         p.validate()?;
         Ok(p)
     }
 
-    /// Module rank `k` over `Ring71` (`4` for `Everyday80`, `8` for `Standard128`).
+    /// Module rank `k` over `Ring71` (`31` for `Everyday80`, `43` for `Standard128`).
     pub const fn module_rank(&self) -> usize {
         match self.tier {
-            SecurityTier::Everyday80 => 4,
-            SecurityTier::Standard128 => 8,
+            SecurityTier::Everyday80 => 31,
+            SecurityTier::Standard128 => 43,
         }
     }
 
@@ -244,7 +247,7 @@ impl IpfeParams {
         cond_quarter && cond_round && cond_wrap && cond_sk
     }
 
-    /// Validate all structural and noise-budget invariants.
+    /// Validate all structural, noise-budget, and primal-uSVP BKZ Core-SVP invariants.
     pub fn validate(&self) -> Result<(), IpfeError> {
         if self.dimension < 2
             || self.dimension > MAX_IPFE_DIMENSION
@@ -258,17 +261,43 @@ impl IpfeParams {
         {
             return Err(IpfeError::InvalidParameters);
         }
+        let n_sec = self.module_rank() * DEG71;
+        let min_beta = match self.tier {
+            SecurityTier::Standard128 => 490usize,
+            SecurityTier::Everyday80 => 310usize,
+        };
+        let beta_mpk = assert_lwe_security_tier(
+            n_sec,
+            n_sec,
+            P as u128,
+            uniform_lwe_sigma(self.eta_secret),
+            self.tier,
+        )
+        .map_err(|_| IpfeError::InvalidParameters)?;
+        let beta_ct = assert_lwe_security_tier(
+            n_sec,
+            n_sec + self.dimension,
+            P as u128,
+            uniform_lwe_sigma(self.eta_encrypt.min(self.smudging_bound)),
+            self.tier,
+        )
+        .map_err(|_| IpfeError::InvalidParameters)?;
+        if beta_mpk < min_beta || beta_ct < min_beta {
+            return Err(IpfeError::InvalidParameters);
+        }
         if !self.satisfies_exact_recovery_bound() {
             return Err(IpfeError::NoiseBudgetExceeded);
         }
         Ok(())
     }
 
-    /// Canonical 32-byte domain-separated digest pinning these parameters and `crs_seed`.
+    /// Canonical 32-byte domain-separated digest pinning every [`IpfeParams`] field, derived grid
+    /// step `encoding_step_delta`, `noise_bound`, `max_functional_key_norm`, and `crs_seed`.
     pub fn binding_digest(&self, crs_seed: &[u8; 32]) -> [u8; 32] {
         let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        h.absorb(b"DRG/RLWE-IPFE/PARAMS/v1");
+        h.absorb(b"DRG/RLWE-IPFE/PARAMS/v2");
         h.absorb(&[self.tier as u8]);
+        h.absorb_u64(self.module_rank() as u64);
         h.absorb_u64(self.dimension as u64);
         h.absorb_u64(self.bound_x as u64);
         h.absorb_u64(self.bound_w as u64);
@@ -276,6 +305,9 @@ impl IpfeParams {
         h.absorb_u64(self.eta_encrypt as u64);
         h.absorb_u64(self.smudging_bound as u64);
         h.absorb_u64(self.max_subspace_rank as u64);
+        h.absorb_u64(self.encoding_step_delta() as u64);
+        h.absorb_u64(self.noise_bound() as u64);
+        h.absorb_u64(self.max_functional_key_norm() as u64);
         h.absorb(crs_seed);
         h.digest32()
     }
@@ -533,8 +565,8 @@ pub struct IpfeMasterPublicKey {
     pub b_cols: Vec<Ring71Coeff>,
 }
 
-/// Master secret key `msk` paired with an inline thread-safe [`QuerySubspaceGuard`].
-#[derive(Debug)]
+/// Master secret key `msk` paired with an inline thread-safe [`QuerySubspaceGuard`]
+/// (secret columns redacted in `Debug` and zeroized on `Drop`).
 pub struct IpfeMasterKey {
     pub params: IpfeParams,
     pub crs_seed: [u8; 32],
@@ -544,7 +576,29 @@ pub struct IpfeMasterKey {
     guard: Mutex<QuerySubspaceGuard>,
 }
 
+impl fmt::Debug for IpfeMasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpfeMasterKey")
+            .field("params", &self.params)
+            .field("crs_seed", &self.crs_seed)
+            .field("params_digest", &self.params_digest)
+            .field("s_cols", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for IpfeMasterKey {
+    fn drop(&mut self) {
+        zeroize_rings(&mut self.s_cols);
+    }
+}
+
 /// Compact `0`-round `RLWE-IPFE` ciphertext encrypting `x in [-B_x, B_x]^d`.
+///
+/// Note: ALS16 linear `RLWE-IPFE` is an IND-CPA linear functional encryption primitive; parameter
+/// fields (`dimension`, `bound_x`, `bound_w`, `encoding_delta`, `noise_bound`) are cryptographically
+/// verified against `params_digest` during [`eval_inner_product`], while callers requiring
+/// chosen-ciphertext non-malleability on `v_i` should authenticate ciphertexts externally.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IpfeCiphertext {
     pub params_digest: [u8; 32],
@@ -559,9 +613,12 @@ pub struct IpfeCiphertext {
     pub v: Vec<Fp>,
 }
 
-/// Restricted functional secret key `sk_w` authorizing evaluation of `<w, x>` and nothing orthogonal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Restricted functional secret key `sk_w` authorizing evaluation of `<w, x>` and nothing orthogonal
+/// (`sk_w` secret redacted in `Debug` and zeroized on `Drop`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct IpfeFunctionalKey {
+    pub params: IpfeParams,
+    pub crs_seed: [u8; 32],
     pub params_digest: [u8; 32],
     pub scope_id: [u8; 32],
     pub max_key_norm: u64,
@@ -569,6 +626,25 @@ pub struct IpfeFunctionalKey {
     pub w: Vec<i64>,
     /// Linear functional secret `sk_w = sum_{i < d} w_i * s_i in R^k`.
     pub sk_w: Vec<Ring71Coeff>,
+}
+
+impl fmt::Debug for IpfeFunctionalKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpfeFunctionalKey")
+            .field("params", &self.params)
+            .field("params_digest", &self.params_digest)
+            .field("scope_id", &self.scope_id)
+            .field("max_key_norm", &self.max_key_norm)
+            .field("w", &self.w)
+            .field("sk_w", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for IpfeFunctionalKey {
+    fn drop(&mut self) {
+        zeroize_rings(&mut self.sk_w);
+    }
 }
 
 impl IpfeMasterKey {
@@ -607,13 +683,16 @@ impl IpfeMasterKey {
         }
 
         let s_cols = sample_bounded_rings(rng, d * k, params.eta_secret);
-        let e_cols = sample_bounded_rings(rng, d * k, params.eta_secret);
-        let mut b_cols = Vec::with_capacity(d * k);
-        for i in 0..d {
+        let mut e_cols = sample_bounded_rings(rng, d * k, params.eta_secret);
+        let b_chunks: Vec<Vec<Ring71Coeff>> = dsig_field::par::map_range(d, 8, |i| {
             let s_slice = &s_cols[i * k..(i + 1) * k];
             let e_slice = &e_cols[i * k..(i + 1) * k];
-            let b_i = mul_matrix_vec_plus_e(&a_t_ntt, k, k, s_slice, e_slice);
-            b_cols.extend_from_slice(&b_i);
+            mul_matrix_vec_plus_e(&a_t_ntt, k, k, s_slice, e_slice)
+        });
+        zeroize_rings(&mut e_cols);
+        let mut b_cols = Vec::with_capacity(d * k);
+        for chunk in b_chunks {
+            b_cols.extend_from_slice(&chunk);
         }
 
         let guard = QuerySubspaceGuard::new(d, params.max_subspace_rank)?;
@@ -673,9 +752,10 @@ pub fn encrypt_with_rng(
         }
     }
 
-    let r_vec = sample_bounded_rings(rng, k, mpk.params.eta_encrypt);
-    let e_u = sample_bounded_rings(rng, k, mpk.params.eta_encrypt);
+    let mut r_vec = sample_bounded_rings(rng, k, mpk.params.eta_encrypt);
+    let mut e_u = sample_bounded_rings(rng, k, mpk.params.eta_encrypt);
     let u = mul_matrix_vec_plus_e(&mpk.a_ntt, k, k, &r_vec, &e_u);
+    zeroize_rings(&mut e_u);
 
     let delta_u64 = mpk.params.encoding_step_delta() as u64;
     let delta_fp = Fp::new(delta_u64);
@@ -687,6 +767,7 @@ pub fn encrypt_with_rng(
         let msg_term = delta_fp * fp_from_signed(xi);
         v.push(br0 + fp_from_signed(e_vi) + msg_term);
     }
+    zeroize_rings(&mut r_vec);
 
     Ok(IpfeCiphertext {
         params_digest: mpk.params_digest,
@@ -745,6 +826,8 @@ pub fn derive_functional_key(
     }
 
     Ok(IpfeFunctionalKey {
+        params: msk.params,
+        crs_seed: msk.crs_seed,
         params_digest: msk.params_digest,
         scope_id: policy_scope.scope_id,
         max_key_norm: msk.params.max_functional_key_norm() as u64,
@@ -758,7 +841,17 @@ pub fn eval_inner_product(
     ct: &IpfeCiphertext,
     sk_w: &IpfeFunctionalKey,
 ) -> Result<i64, IpfeError> {
-    if ct.params_digest != sk_w.params_digest {
+    sk_w.params.validate()?;
+    let expected_digest = sk_w.params.binding_digest(&sk_w.crs_seed);
+    if ct.params_digest != expected_digest
+        || sk_w.params_digest != expected_digest
+        || ct.dimension != sk_w.params.dimension
+        || ct.bound_x != sk_w.params.bound_x
+        || ct.bound_w != sk_w.params.bound_w
+        || ct.encoding_delta != (sk_w.params.encoding_step_delta() as u64)
+        || ct.noise_bound != (sk_w.params.noise_bound() as u64)
+        || sk_w.max_key_norm != (sk_w.params.max_functional_key_norm() as u64)
+    {
         return Err(IpfeError::ParamsMismatch);
     }
     if ct.v.len() != ct.dimension || sk_w.w.len() != ct.dimension {
@@ -767,7 +860,7 @@ pub fn eval_inner_product(
             got: sk_w.w.len(),
         });
     }
-    if ct.u.is_empty() || ct.u.len() != sk_w.sk_w.len() || ct.encoding_delta < 2 {
+    if ct.u.len() != sk_w.params.module_rank() || ct.u.len() != sk_w.sk_w.len() || ct.encoding_delta < 2 {
         return Err(IpfeError::InvalidParameters);
     }
     for &wi in &sk_w.w {
@@ -1067,5 +1160,33 @@ mod tests {
         let other_scope = IpfePolicyScope::new(b"other", 2);
         let other_sk = derive_functional_key(&other_msk, &w_c, &other_scope).expect("other sk");
         assert_eq!(eval_inner_product(&ct, &other_sk), Err(IpfeError::ParamsMismatch));
+
+        // M15 regression: tampering with `encoding_delta`, `noise_bound`, or `bound_x` while keeping
+        // `params_digest` unchanged MUST be rejected as `ParamsMismatch`.
+        let mut bad_delta_ct = ct.clone();
+        bad_delta_ct.encoding_delta += 1;
+        assert_eq!(eval_inner_product(&bad_delta_ct, &sk_a), Err(IpfeError::ParamsMismatch));
+
+        let mut bad_noise_ct = ct.clone();
+        bad_noise_ct.noise_bound += 1;
+        assert_eq!(eval_inner_product(&bad_noise_ct, &sk_a), Err(IpfeError::ParamsMismatch));
+
+        let mut bad_bound_ct = ct;
+        bad_bound_ct.bound_x += 1;
+        assert_eq!(eval_inner_product(&bad_bound_ct, &sk_a), Err(IpfeError::ParamsMismatch));
+
+        // M8 & C2 regression: Debug redaction and BKZ rejection of weak `eta = 2` parameters.
+        assert!(format!("{msk:?}").contains("<redacted>"));
+        assert!(format!("{sk_a:?}").contains("<redacted>"));
+        for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
+            let weak = IpfeParams {
+                tier,
+                eta_secret: 2,
+                eta_encrypt: 2,
+                ..IpfeParams::default()
+            };
+            assert_eq!(weak.validate(), Err(IpfeError::InvalidParameters));
+            assert!(IpfeMasterKey::keygen(weak).is_err());
+        }
     }
 }

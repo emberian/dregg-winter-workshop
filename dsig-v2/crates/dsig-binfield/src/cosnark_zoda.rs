@@ -3328,18 +3328,59 @@ mod tests {
             )
             .unwrap();
             assert_eq!(open_eval, expected_eval);
-            let verified_eval = verify_co_zoda(
-                &plan,
+            let zoda_stmt = CoZodaStatement {
+                plan: plan.clone(),
                 n_parties,
+                r_row: r_row.clone(),
+                r_col: r_col.clone(),
+                expected_eval,
+                linear_constraints: lcs.to_vec(),
+                hiding_shape: None,
+            };
+            let verified_eval = verify_co_zoda(
+                &zoda_stmt,
                 &com,
-                &r_row,
-                &r_col,
                 &proof,
                 &mut BinTranscript::new(b"cozoda-qrom"),
             )
             .unwrap();
             assert_eq!(verified_eval, expected_eval);
             assert!(proof.combined_sample_proof().is_some());
+
+            // Public verifier rejects tampered statement fields (expected_eval, linear_constraints, r_row).
+            let mut bad_eval_stmt = zoda_stmt.clone();
+            bad_eval_stmt.expected_eval ^= BinExt::ONE;
+            assert!(
+                verify_co_zoda(
+                    &bad_eval_stmt,
+                    &com,
+                    &proof,
+                    &mut BinTranscript::new(b"cozoda-qrom"),
+                )
+                .is_err()
+            );
+            let mut bad_lc_stmt = zoda_stmt.clone();
+            bad_lc_stmt.linear_constraints[0].target ^= BinExt::ONE;
+            assert!(
+                verify_co_zoda(
+                    &bad_lc_stmt,
+                    &com,
+                    &proof,
+                    &mut BinTranscript::new(b"cozoda-qrom"),
+                )
+                .is_err()
+            );
+            let mut bad_pt_stmt = zoda_stmt.clone();
+            bad_pt_stmt.r_row[0] ^= BinExt::ONE;
+            assert!(
+                verify_co_zoda(
+                    &bad_pt_stmt,
+                    &com,
+                    &proof,
+                    &mut BinTranscript::new(b"cozoda-qrom"),
+                )
+                .is_err()
+            );
 
             // 2. Insufficient hiding padding explicitly rejected (never mislabeled as t-ZK!).
             let bad_hide = CoZodaHidingShape { data_rows: 8, data_cols: 8, hiding_rows: 8, hiding_cols: 8 };
@@ -3383,9 +3424,10 @@ mod tests {
             assert_eq!(tel.emitted_stage0_rounds, 0);
             assert_eq!(tel.emitted_fibers, 0);
 
-            // 4. Active tampering on `y_r`, `w_r_prime`, and MACs yields exact `IdentifiableAbort { culprit }`.
+            // 4. Active tampering on coin commit-reveal, `y_r`, `w_r_prime`, and MACs yields exact `IdentifiableAbort { culprit }`.
             let culprit = n_parties - 1;
             for tamper in [
+                TamperSpec::CoinCommitReveal { culprit },
                 TamperSpec::ZodaPartialYShare { culprit, row: 3, delta: BinExt::ONE },
                 TamperSpec::ZodaPartialWShare { culprit, col: 5, delta: BinExt::Y },
                 TamperSpec::ZodaPartialMac { culprit, delta: BinExt::ONE },
@@ -3411,5 +3453,364 @@ mod tests {
                 assert_eq!(res.unwrap_err(), CoSnarkError::IdentifiableAbort { culprit });
             }
         }
+    }
+
+    #[test]
+    fn co_zoda_0ofn_colluding_committee_bypassing_precheck_rejected_by_verifier() {
+        // 0-of-N public-verifier soundness check:
+        // All N seats collude (`0`-of-`N`), choose `r_row = 0, r_col = 0` so `X~(0, 0) = X[0]`
+        // matches `expected_eval`, set `X[1] = 1` violating `LinearWordConstraint: X[1] == 0`,
+        // bypass the Phase-0 MPC precheck, and execute Phases 1..3 to build a proof.
+        // `verify_co_zoda` must reject deterministically!
+        let plan = TensorZodaPlan::new(3, 3, 2, 2, ZodaSecurityTarget::Das80).unwrap();
+        let n_parties = 3usize;
+        let nr = plan.rows();
+        let nc = plan.cols();
+        let mut witness = vec![0u64; nr * nc];
+        witness[0] = 0x1234_5678_9abc_def0;
+        witness[1] = 1; // violates X[1] == 0 while leaving X~(0, 0) = X[0] untouched!
+        let r_row = vec![BinExt::ZERO; plan.row_vars];
+        let r_col = vec![BinExt::ZERO; plan.col_vars];
+        let expected_eval = BinExt::from_gf64(GF2_64(witness[0]));
+        let bad_lc = LinearWordConstraint {
+            terms: vec![(1, BinExt::ONE)],
+            target: BinExt::ZERO,
+        };
+        let bad_stmt = CoZodaStatement {
+            plan: plan.clone(),
+            n_parties,
+            r_row: r_row.clone(),
+            r_col: r_col.clone(),
+            expected_eval,
+            linear_constraints: vec![bad_lc],
+            hiding_shape: None,
+        };
+
+        let mut rng = SeatRng::from_fixed_seed_for_testing([0x81; 32]);
+        let shares = split_additive_binary_shares_with_rng(&witness, n_parties, &mut rng);
+        let seat_mats: Vec<Vec<GF2_64>> = shares
+            .iter()
+            .map(|s| s.iter().map(|&w| GF2_64(w)).collect())
+            .collect();
+        let mut seat_rngs: Vec<SeatRng> = (0..n_parties)
+            .map(|i| SeatRng::from_fixed_seed_for_testing([0x82 + i as u8; 32]))
+            .collect();
+        let net = PairwiseMacNetwork::new(n_parties, &mut seat_rngs, vec![0]);
+        let mat_auth = AuthVec::authenticate_gf64_rows(&net, &seat_mats, &mut seat_rngs);
+
+        // Colluding committee skips Phase 0 and runs Phases 1..3 directly against `bad_stmt`.
+        let mut seat_commitments = Vec::with_capacity(n_parties);
+        let mut seat_states = Vec::with_capacity(n_parties);
+        for mat in &seat_mats {
+            let (c_i, s_i) = commit_zoda(&plan, mat).unwrap();
+            seat_commitments.push(c_i);
+            seat_states.push(s_i);
+        }
+        let com = CoZodaCommitment {
+            seat_commitments,
+            hiding_mask_commitments: None,
+        };
+        let mut tp = BinTranscript::new(b"cozoda-0ofn-forge");
+        absorb_co_zoda_statement_and_header(&bad_stmt, &com, &mut tp);
+        let gamma = tp.challenge_ext();
+        let g_r = eq_table(&r_col);
+        let g_r_prime = eq_table(&r_row);
+        let mut m_pub = vec![BinExt::ZERO; nr * nc];
+        for r in 0..nr {
+            for c in 0..nc {
+                m_pub[r * nc + c] = g_r_prime[r] * g_r[c];
+            }
+        }
+        m_pub[1] ^= gamma; // linear constraint X[1] == 0
+        let mut running_claim = expected_eval; // false claim because X[1] = 1 != 0
+        let mut work_auth = mat_auth.clone();
+        let total_vars = plan.col_vars + plan.row_vars;
+        let mut relation_sumcheck_rounds = Vec::with_capacity(total_vars);
+        let mut z_star = Vec::with_capacity(total_vars);
+        for _ in 0..total_vars {
+            let (c0_a, c2_a) = work_auth.sumcheck_round_c0_c2(&m_pub);
+            let c0 = net.open_and_verify(&c0_a, None, None).unwrap();
+            let c2 = net.open_and_verify(&c2_a, None, None).unwrap();
+            let msg = [c0, c2];
+            relation_sumcheck_rounds.push(msg);
+            let c1 = running_claim ^ c2;
+            tp.absorb_ext(b"cozod/rel_sc", &msg);
+            let r_chal = tp.challenge_ext();
+            running_claim = c0 ^ (r_chal * (c1 ^ (r_chal * c2)));
+            z_star.push(r_chal);
+            m_pub = fold(&m_pub, r_chal);
+            work_auth = work_auth.fold_var0(r_chal);
+        }
+        let (z_col, z_row) = z_star.split_at(plan.col_vars);
+        let g_z_col = eq_table(z_col);
+        let g_z_row = eq_table(z_row);
+        let mut y_r = Vec::with_capacity(nr);
+        for r in 0..nr {
+            let mut acc = net.zero();
+            for c in 0..nc {
+                acc.add_assign(&mat_auth.get(r * nc + c).scale(g_z_col[c]));
+            }
+            y_r.push(net.open_and_verify(&acc, None, None).unwrap());
+        }
+        let mut w_r_prime = Vec::with_capacity(nc);
+        for c in 0..nc {
+            let mut acc = net.zero();
+            for r in 0..nr {
+                acc.add_assign(&mat_auth.get(r * nc + c).scale(g_z_row[r]));
+            }
+            w_r_prime.push(net.open_and_verify(&acc, None, None).unwrap());
+        }
+        tp.absorb_ext(b"cozod/y_r", &y_r);
+        tp.absorb_ext(b"cozod/w_r_prime", &w_r_prime);
+        let pow_nonce = if plan.pow_bits > 0 {
+            let n_pow = tp.find_pow_nonce(b"cozod/pow", plan.pow_bits, None);
+            tp.absorb_word(b"cozod/pow", n_pow);
+            let _ = tp.draw_word();
+            n_pow
+        } else {
+            0
+        };
+        let row_indices = draw_unique_zoda_samples(plan.sample_rows, plan.row_vars + plan.log_inv_rate_r, &mut tp);
+        let col_indices = draw_unique_zoda_samples(plan.sample_cols, plan.col_vars + plan.log_inv_rate_c, &mut tp);
+        let mut seat_x_rows = Vec::new();
+        let mut seat_y_cols = Vec::new();
+        let mut seat_siblings_x = Vec::new();
+        let mut seat_siblings_y = Vec::new();
+        let mut seat_siblings_z = Vec::new();
+        for st in &seat_states {
+            seat_x_rows.push(row_indices.iter().map(|&r| st.x_row(r).to_vec()).collect());
+            seat_y_cols.push(col_indices.iter().map(|&c| st.y_col(c).to_vec()).collect());
+            let (sx, sy, sz) = open_zoda_seat_siblings(&plan, st.data(), &row_indices, &col_indices);
+            seat_siblings_x.push(sx);
+            seat_siblings_y.push(sy);
+            seat_siblings_z.push(sz);
+        }
+        let forged_proof = CoZodaProof {
+            relation_sumcheck_rounds,
+            hiding_mask_sum: None,
+            y_r,
+            w_r_prime,
+            seat_x_rows,
+            seat_y_cols,
+            seat_siblings_x,
+            seat_siblings_y,
+            seat_siblings_z,
+            hiding_mask_openings: None,
+            pow_nonce,
+        };
+        assert_eq!(
+            verify_co_zoda(
+                &bad_stmt,
+                &com,
+                &forged_proof,
+                &mut BinTranscript::new(b"cozoda-0ofn-forge"),
+            ),
+            Err(CoSnarkError::VerificationFailed)
+        );
+    }
+
+    #[test]
+    fn co_zoda_hiding_mode_enforces_unmasked_eval_and_rejects_blinding_constraints() {
+        let plan = TensorZodaPlan::new(7, 7, 2, 2, ZodaSecurityTarget::Das80).unwrap();
+        let nr = plan.rows();
+        let nc = plan.cols();
+        let hiding_rows = plan.sample_rows + 5;
+        let hiding_cols = plan.sample_cols + 5;
+        assert!(hiding_rows < nr && hiding_cols < nc);
+        let hs = CoZodaHidingShape {
+            data_rows: nr - hiding_rows,
+            data_cols: nc - hiding_cols,
+            hiding_rows,
+            hiding_cols,
+        };
+        hs.validate(&plan).unwrap();
+
+        let mut rng = SeatRng::from_fixed_seed_for_testing([0x73; 32]);
+        let mut witness = vec![0u64; nr * nc];
+        for r in 0..hs.data_rows {
+            for c in 0..hs.data_cols {
+                witness[r * nc + c] = rng.next_u64();
+            }
+        }
+        // Even if caller puts garbage in the blinding region of input shares, `expected_eval` is
+        // defined strictly over the unmasked `0..data_rows x 0..data_cols` logical submatrix.
+        let r_row: Vec<BinExt> = (0..plan.row_vars).map(|_| rng.next_ext()).collect();
+        let r_col: Vec<BinExt> = (0..plan.col_vars).map(|_| rng.next_ext()).collect();
+        let g_r = eq_table(&r_col);
+        let g_rp = eq_table(&r_row);
+        let mut expected_eval = BinExt::ZERO;
+        for r in 0..hs.data_rows {
+            for c in 0..hs.data_cols {
+                expected_eval ^= (g_rp[r] * g_r[c]).mul_gf64(GF2_64(witness[r * nc + c]));
+            }
+        }
+        let c0 = rng.next_ext();
+        let c1 = rng.next_ext();
+        let idx1 = nc + 1; // (row = 1, col = 1), strictly inside data submatrix
+        let lc = LinearWordConstraint {
+            terms: vec![(0, c0), (idx1, c1)],
+            target: c0.mul_gf64(GF2_64(witness[0])) ^ c1.mul_gf64(GF2_64(witness[idx1])),
+        };
+
+        let cfg = CoProverConfig::dishonest_majority(3).unwrap();
+        let shares = split_additive_binary_shares_with_rng(&witness, 3, &mut rng);
+        let (com, proof, open_eval) = prove_co_zoda(
+            cfg,
+            &plan,
+            &shares,
+            &r_row,
+            &r_col,
+            expected_eval,
+            core::slice::from_ref(&lc),
+            Some(hs),
+            &mut BinTranscript::new(b"cozoda-hiding-e2e"),
+        )
+        .unwrap();
+        assert_eq!(open_eval, expected_eval);
+        assert!(com.hiding_mask_commitments.is_some());
+        assert!(proof.hiding_mask_sum.is_some());
+        assert!(proof.hiding_mask_openings.is_some());
+
+        let stmt = CoZodaStatement {
+            plan: plan.clone(),
+            n_parties: 3,
+            r_row: r_row.clone(),
+            r_col: r_col.clone(),
+            expected_eval,
+            linear_constraints: vec![lc.clone()],
+            hiding_shape: Some(hs),
+        };
+        let verified = verify_co_zoda(
+            &stmt,
+            &com,
+            &proof,
+            &mut BinTranscript::new(b"cozoda-hiding-e2e"),
+        )
+        .unwrap();
+        assert_eq!(verified, expected_eval);
+
+        // Wrong `expected_eval` under `hiding_shape = Some(hs)` is rejected in Phase 0 AND by verifier!
+        assert_eq!(
+            prove_co_zoda(
+                cfg,
+                &plan,
+                &shares,
+                &r_row,
+                &r_col,
+                expected_eval ^ BinExt::ONE,
+                core::slice::from_ref(&lc),
+                Some(hs),
+                &mut BinTranscript::new(b"cozoda-hiding-bad-eval"),
+            )
+            .unwrap_err(),
+            CoSnarkError::InvalidWitnessRelation
+        );
+        let mut bad_stmt = stmt.clone();
+        bad_stmt.expected_eval ^= BinExt::ONE;
+        assert!(
+            verify_co_zoda(
+                &bad_stmt,
+                &com,
+                &proof,
+                &mut BinTranscript::new(b"cozoda-hiding-e2e"),
+            )
+            .is_err()
+        );
+
+        // Linear constraint touching hiding row or hiding column is rejected (`CoSnarkError::Shape`).
+        for bad_idx in [hs.data_rows * nc, hs.data_cols] {
+            let mut touch_hide = stmt.clone();
+            touch_hide.linear_constraints.push(LinearWordConstraint {
+                terms: vec![(bad_idx, BinExt::ONE)],
+                target: BinExt::ZERO,
+            });
+            assert_eq!(touch_hide.validate(), Err(CoSnarkError::Shape));
+        }
+    }
+
+    #[test]
+    fn co_prefix_rejects_mutable_blinding_constraints_zero_lambda_and_device_only_state() {
+        use crate::pcs::BinCommitment;
+        use crate::pcs::prefix::{
+            AcceleratedPrefixProverState, PrefixBinPcsAccelerator, PrefixOpeningCoins,
+            with_prefix_accelerator,
+        };
+
+        let plan = qrom128_hiding_plan();
+        let (stmt, witness) = make_valid_prefix_instance(&plan, 3, 0x99);
+        let qb = stmt.quad_block.unwrap();
+        let dt = qb.data_triples();
+
+        // 1. LinearWordConstraint touching mutable upper halves of A/B/C or Char2Mask is rejected!
+        for mutable_idx in [
+            qb.a_word_offset + dt,
+            qb.b_word_offset + dt,
+            qb.c_word_offset + dt,
+            qb.mask_word_offset,
+        ] {
+            let mut bad_stmt = stmt.clone();
+            bad_stmt.linear_constraints.push(LinearWordConstraint {
+                terms: vec![(mutable_idx, BinExt::ONE)],
+                target: BinExt::ZERO,
+            });
+            assert_eq!(bad_stmt.validate(), Err(CoSnarkError::Shape));
+        }
+
+        // 2. Forced `lambda = 0` is deterministically rejected by Bar-Ilan-Beaver check,
+        //    and `TamperSpec::CoinCommitReveal` triggers runtime `IdentifiableAbort`.
+        let mut rngs: Vec<SeatRng> = (0..3)
+            .map(|i| SeatRng::from_fixed_seed_for_testing([0xA0 + i as u8; 32]))
+            .collect();
+        let net = PairwiseMacNetwork::new(3, &mut rngs, vec![0]);
+        let zero_lambda = net.zero();
+        assert!(!net.verify_nonzero_lambda_candidate(&zero_lambda, &mut rngs).unwrap());
+        let valid_lambda = net.sample_joint_nonzero_lambda(&mut rngs).unwrap();
+        assert_ne!(net.open_and_verify(&valid_lambda, None, None).unwrap(), BinExt::ZERO);
+
+        let shares = split_additive_binary_shares(&witness, 3).unwrap();
+        let cfg = CoProverConfig::dishonest_majority(3).unwrap();
+        let mut rngs_coin: Vec<SeatRng> = (0..3)
+            .map(|i| SeatRng::from_fixed_seed_for_testing([0xB0 + i as u8; 32]))
+            .collect();
+        let coin_err = prove_co_prefix_binpcs_with_fault_injection_for_testing(
+            cfg,
+            &stmt,
+            &shares,
+            &mut rngs_coin,
+            vec![0],
+            TamperSpec::CoinCommitReveal { culprit: 2 },
+            None,
+            &mut BinTranscript::new(b"coin-fault"),
+        )
+        .unwrap_err();
+        assert_eq!(coin_err, CoSnarkError::IdentifiableAbort { culprit: 2 });
+
+        // 3. Device-only `PrefixProverState` without CPU Stage-0 rows returns clean `Err`, never panics!
+        struct DummyAccelState;
+        impl AcceleratedPrefixProverState for DummyAccelState {
+            fn open_after_bind(
+                &self,
+                _plan: &PrefixBinPcs,
+                _claims: &[(Vec<BinExt>, BinExt)],
+                _words: Option<&WordClaim>,
+                _t: &mut BinTranscript,
+            ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
+                Err(BinPcsError::Shape)
+            }
+        }
+        struct DummyAccel;
+        impl PrefixBinPcsAccelerator for DummyAccel {
+            fn commit_active_rows(
+                &self,
+                _plan: &PrefixBinPcs,
+                _active_words: &[u64],
+            ) -> Result<(BinCommitment, Box<dyn AcceleratedPrefixProverState>), BinPcsError> {
+                Ok((BinCommitment { root: [0x42; BIN_DIGEST_BYTES] }, Box::new(DummyAccelState)))
+            }
+        }
+        let accel_res = with_prefix_accelerator(std::rc::Rc::new(DummyAccel), || {
+            prove_co_prefix_binpcs(cfg, &stmt, &shares, &mut BinTranscript::new(b"co-accel"))
+        });
+        assert_eq!(accel_res.unwrap_err(), CoSnarkError::UnsupportedAcceleratedState);
     }
 }

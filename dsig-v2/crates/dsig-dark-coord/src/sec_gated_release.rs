@@ -46,14 +46,32 @@
 //!      `O(1)` quorum work, and every accepted `sk_id` is unconditionally guaranteed to decrypt
 //!      all honest ciphertexts cleanly (`worst_case_accepted_noise < floor(p61 / 4)`).
 
-use std::collections::BTreeSet;
+use core::fmt;
+use std::sync::{Arc, Mutex};
 
 use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
-use dsig_lattice_pcs::ring71::{DEG71, Ring71Acc, Ring71Coeff, Ring71Ntt, centered_fp, fp_from_signed};
+use dsig_lattice_pcs::ring71::{
+    DEG71, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, centered_fp, fp_from_signed,
+};
+use num_integer::Integer;
 
-use crate::pq_vdf::{PqVdfCheckpointProof, verify_parallel as verify_vdf_parallel};
+use crate::lwe_estimator::{
+    assert_lwe_security_tier, uniform_lwe_sigma, zeroize_bytes, zeroize_rings,
+};
+use crate::pq_adaptor_sig::{
+    PqAdaptorParams, PqPublicKey, PqSecretKey, PqSignature, sign_with_rng as pq_sign_with_rng,
+    verify as pq_verify,
+};
+use crate::pq_vdf::{PqVdfCheckpointProof, verify_parallel_with_limit};
+
+/// Custom deterministic verifier hook consulted by honest seats before releasing partial shares.
+pub type GatePredicateVerifierFn =
+    Arc<dyn Fn(&GateCondition, &GatePredicateWitness) -> bool + Send + Sync>;
+
+/// Default upper bound on `TemporalEpoch` VDF steps verified by a committee seat (`M4` CPU cap).
+pub const DEFAULT_MAX_TEMPORAL_VDF_STEPS: u64 = 1 << 20;
 
 /// RFC 9861 `TurboSHAKE256` domain byte (`0x1F`).
 const TURBOSHAKE_DOMAIN: u8 = 0x1F;
@@ -71,53 +89,58 @@ pub const QUARTER_MODULUS: u64 = P / 4;
 /// (`||a * b||_inf <= 2 * ||a||_1 * ||b||_inf <= 140 * ||a||_inf * ||b||_inf`).
 const RING71_INF_EXPANSION: u128 = (2 * DEG71) as u128;
 
-/// Concrete Module-LWE security and cover-free capacity profile.
+/// Concrete Module-LWE security and `< 2^-128`-collision-resistant selector profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecGatedProfile {
-    /// Rank `k = 8` over `Ring71` (`560` integer secret dimensions), `p_cf = 11` (`m_s = 121`
-    /// columns, weight `w_phi = 11`, degree `d_cf = 2`).
+    /// Rank `k = 43` over `Ring71` (`3010` integer secret dimensions, `beta = 500`, `132.5b`
+    /// quantum Core-SVP), `m_s = 256` columns, selector weight `w_phi = 32` (`C(256, 32) > 2^135`).
     Standard128,
-    /// Rank `k = 4` over `Ring71` (`280` integer secret dimensions), `p_cf = 7` (`m_s = 49`
-    /// columns, weight `w_phi = 7`, degree `d_cf = 2`).
+    /// Rank `k = 31` over `Ring71` (`2170` integer secret dimensions, `beta = 316`, `83.7b`
+    /// quantum Core-SVP), `m_s = 256` columns, selector weight `w_phi = 32` (`C(256, 32) > 2^135`).
     CompactEveryday,
 }
 
 impl SecGatedProfile {
+    /// Corresponding lattice [`SecurityTier`].
+    pub const fn security_tier(self) -> SecurityTier {
+        match self {
+            Self::Standard128 => SecurityTier::Standard128,
+            Self::CompactEveryday => SecurityTier::Everyday80,
+        }
+    }
+
     /// Module rank `k` over `Ring71`.
     pub const fn module_rank(self) -> usize {
         match self {
-            Self::Standard128 => 8,
-            Self::CompactEveryday => 4,
+            Self::Standard128 => 43,
+            Self::CompactEveryday => 31,
         }
     }
 
-    /// Prime `p_cf` of the Reed-Solomon cover-free selector code (`m_s = p_cf^2`, `w_phi = p_cf`).
+    /// Fixed Hamming weight `w_phi = 32` of each condition's selector support in `0..m_s`.
+    pub const fn selector_weight(self) -> usize {
+        32
+    }
+
+    /// Legacy alias returning [`Self::selector_weight`].
     pub const fn cover_free_prime(self) -> usize {
-        match self {
-            Self::Standard128 => 11,
-            Self::CompactEveryday => 7,
-        }
+        self.selector_weight()
     }
 
-    /// Polynomial degree `d_cf` over `GF(p_cf)` for cover-free condition selectors.
-    pub const fn cover_free_degree(self) -> usize {
-        2
-    }
-
-    /// Number of columns `m_s = p_cf^2` in each seat's Module-LWE secret and abort key.
+    /// Number of columns `m_s = 256` in each seat's Module-LWE secret and abort key
+    /// (`binom(256, 32) > 2^135.4 > 2^128` distinct condition supports).
     pub const fn selector_columns(self) -> usize {
-        let p = self.cover_free_prime();
-        p * p
+        256
     }
 
-    /// Centered binomial / short noise bound `eta` for per-seat DKG secrets and encryption coins.
+    /// Short noise bound `eta` for per-seat DKG secrets and encryption coins (`beta >= 500` / `316`).
     pub const fn short_eta(self) -> i64 {
-        2
+        4
     }
 
     /// Per-seat `SEC` randomness infinity-norm bound `beta_r`.
     pub const fn sec_randomness_bound(self) -> i64 {
-        3
+        5
     }
 }
 
@@ -166,17 +189,22 @@ impl SecAccessPolicy {
 /// Errors produced during DKG, predicate verification, partial share checking, or decryption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateReleaseError {
-    /// Invalid `(t, N)` / ramp parameters or noise budget exceeds `floor(p61 / 4)`.
+    /// Invalid `(t, N)` / ramp parameters, BKZ Core-SVP failure, or noise budget exceeds `floor(p61 / 4)`.
     InvalidParameters,
     /// Operating-system CSPRNG (`/dev/urandom`) read failed.
     Entropy,
     /// Malformed or insufficient active seat set (`|act| < t`, out-of-range, or uncertified).
     InsufficientOrInvalidQuorum,
-    /// A seat broadcast an inconsistent or out-of-norm DKG share or komitmen.
+    /// A seat broadcast an inconsistent or out-of-norm DKG share, commitment, or PoP signature.
     InvalidDkgContribution { culprit: usize },
-    /// Gating predicate certificate/witness failed deterministic verification.
+    /// Gating predicate certificate/witness failed cryptographic trust-anchor or VDF verification.
     PredicateUnsatisfied,
-    /// Non-interactive linear check against `abort_key_i` or norm check failed for seat `culprit`.
+    /// Distinct `gate_id` collided on selector support or exhausted cover-free column isolation.
+    SelectorCollision,
+    /// Partial share failed per-seat post-quantum signature authentication (anti-framing guard:
+    /// an unauthenticated message cannot blame `claimed_seat` as an `IdentifiableAbort` culprit).
+    UnauthenticatedPartialShare { claimed_seat: usize },
+    /// Authenticated seat signature verified, and linear `abort_key_i` or norm check pinpointed `culprit`.
     IdentifiableAbort { culprit: usize },
     /// Decryption failed key-committing AEAD tag check (wrong condition key or tampered payload).
     DecryptionFailed,
@@ -186,20 +214,24 @@ pub enum GateReleaseError {
 /// completely offline and non-interactively.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GateCondition {
-    /// Theorem-gated release (`"zolean-verified"`): unlocks once a deterministic kernel checks a
-    /// certificate proving `goal_expr_hash` under `env_root`.
+    /// Theorem-gated release (`"zolean-verified"`): unlocks once a certificate proving
+    /// `goal_expr_hash` under `env_root` is signed by the encryptor-pinned `.zolean` kernel key
+    /// (`required_vk_or_cert_anchor == vk_anchor_digest(&kernel_pk)`) or matches the encryptor-pinned
+    /// certificate anchor digest.
     TheoremVerified {
         env_root: [u8; 32],
         goal_expr_hash: [u8; 32],
+        required_vk_or_cert_anchor: [u8; 32],
     },
     /// External world-fact gate: unlocks once an attested notary quorum (`notary_quorum_root`)
-    /// certifies `predicate_digest`.
+    /// certifies `predicate_digest` under encryptor-pinned `required_notary_anchor`.
     AttestedWebFact {
         notary_quorum_root: [u8; 32],
         predicate_digest: [u8; 32],
+        required_notary_anchor: [u8; 32],
     },
     /// Sequential wall-clock / unbiasable beacon epoch gate (`"temporal-epoch"`): unlocks once the
-    /// `TurboSHAKE12` VDF or beacon finalizes `(beacon_scope, epoch)`.
+    /// `TurboSHAKE12` VDF finalizes `(beacon_scope, epoch)` within `params.max_temporal_vdf_steps`.
     TemporalEpoch {
         beacon_scope: [u8; 32],
         epoch: u64,
@@ -216,21 +248,31 @@ impl GateCondition {
         }
     }
 
-    /// Canonical 32-byte predicate identity `id = TurboSHAKE256("DRG/GATE/v1" || kind_tag || ...)`.
+    /// Canonical 32-byte predicate identity `id = TurboSHAKE256("DRG/GATE/v2" || kind_tag || ...)`.
     pub fn gate_id(&self) -> [u8; 32] {
         let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        h.absorb(b"DRG/GATE/v1");
+        h.absorb(b"DRG/GATE/v2");
         h.absorb(&[self.kind_tag()]);
         match self {
-            Self::TheoremVerified { env_root, goal_expr_hash } => {
+            Self::TheoremVerified {
+                env_root,
+                goal_expr_hash,
+                required_vk_or_cert_anchor,
+            } => {
                 h.absorb(b"zolean-verified");
                 h.absorb(env_root);
                 h.absorb(goal_expr_hash);
+                h.absorb(required_vk_or_cert_anchor);
             }
-            Self::AttestedWebFact { notary_quorum_root, predicate_digest } => {
+            Self::AttestedWebFact {
+                notary_quorum_root,
+                predicate_digest,
+                required_notary_anchor,
+            } => {
                 h.absorb(b"attested-web-fact");
                 h.absorb(notary_quorum_root);
                 h.absorb(predicate_digest);
+                h.absorb(required_notary_anchor);
             }
             Self::TemporalEpoch { beacon_scope, epoch } => {
                 h.absorb(b"temporal-epoch");
@@ -242,20 +284,21 @@ impl GateCondition {
     }
 }
 
-/// Publicly verifiable certificate proving that a [`GateCondition`] has been satisfied, inspected
-/// by honest committee seats before broadcasting their 1-round partial extraction share.
+/// Publicly verifiable certificate proving that a [`GateCondition`] has been satisfied, verified
+/// against the encryptor-chosen trust anchor in [`GateCondition`] and [`SecGatedParams`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GatePredicateWitness {
-    /// Deterministic `.zolean` kernel proof commitment (`TurboSHAKE256("DRG/ZOLEAN/CERT/v1" || env_root || goal_expr_hash || proof_transcript)`
-    /// matching `expected_cert_digest`, or general deterministic checker closure).
+    /// `.zolean` kernel proof transcript verified against `condition.required_vk_or_cert_anchor`
+    /// (either via post-quantum kernel signature `(kernel_pk, kernel_sig)` or exact anchor hash).
     TheoremCertificate {
         proof_transcript: Vec<u8>,
-        expected_cert_digest: [u8; 32],
+        kernel_attestation: Option<(PqPublicKey, PqSignature)>,
     },
-    /// Attested notary quorum statement binding `(notary_quorum_root, predicate_digest)`.
+    /// Attested notary quorum payload verified against `condition.required_notary_anchor`
+    /// (either via post-quantum notary signature `(notary_pk, notary_sig)` or exact anchor hash).
     WebFactAttestation {
         attestation_payload: Vec<u8>,
-        expected_attestation_digest: [u8; 32],
+        notary_attestation: Option<(PqPublicKey, PqSignature)>,
     },
     /// Verifiable `TurboSHAKE12` sequential VDF checkpoint tree proof reaching `epoch` steps on
     /// `beacon_scope`.
@@ -265,6 +308,18 @@ pub enum GatePredicateWitness {
 }
 
 impl GatePredicateWitness {
+    /// Canonical 32-byte trust-anchor digest of a post-quantum kernel or notary verification key.
+    pub fn vk_anchor_digest(pk: &PqPublicKey) -> [u8; 32] {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRG/GATE/VK-ANCHOR/v1");
+        h.absorb(&pk.params_digest);
+        h.absorb_u32(pk.pk_t.len() as u32);
+        for t_i in &pk.pk_t {
+            h.absorb(&t_i.to_wire_bytes());
+        }
+        h.digest32()
+    }
+
     /// Compute canonical theorem certificate digest for `(env_root, goal_expr_hash, proof_transcript)`.
     pub fn theorem_cert_digest(
         env_root: &[u8; 32],
@@ -295,35 +350,79 @@ impl GatePredicateWitness {
         h.digest32()
     }
 
-    /// Deterministically verify that `self` satisfies `condition`.
-    pub fn verify_for(&self, condition: &GateCondition) -> bool {
+    /// Deterministically verify that `self` satisfies `condition` under `params` (checking both
+    /// any registered `params.predicate_verifier` callback and the encryptor-pinned anchor / VDF cap).
+    pub fn verify_for(&self, params: &SecGatedParams, condition: &GateCondition) -> bool {
+        if let Some(verifier) = &params.predicate_verifier
+            && !verifier(condition, self)
+        {
+            return false;
+        }
         match (condition, self) {
             (
-                GateCondition::TheoremVerified { env_root, goal_expr_hash },
-                Self::TheoremCertificate { proof_transcript, expected_cert_digest },
+                GateCondition::TheoremVerified {
+                    env_root,
+                    goal_expr_hash,
+                    required_vk_or_cert_anchor,
+                },
+                Self::TheoremCertificate {
+                    proof_transcript,
+                    kernel_attestation,
+                },
             ) => {
-                !proof_transcript.is_empty()
-                    && Self::theorem_cert_digest(env_root, goal_expr_hash, proof_transcript)
-                        == *expected_cert_digest
+                if proof_transcript.is_empty() {
+                    return false;
+                }
+                let digest = Self::theorem_cert_digest(env_root, goal_expr_hash, proof_transcript);
+                match kernel_attestation {
+                    Some((pk, sig)) => {
+                        Self::vk_anchor_digest(pk) == *required_vk_or_cert_anchor
+                            && pq_verify(pk, &digest, sig)
+                    }
+                    None => digest == *required_vk_or_cert_anchor,
+                }
             }
             (
-                GateCondition::AttestedWebFact { notary_quorum_root, predicate_digest },
-                Self::WebFactAttestation { attestation_payload, expected_attestation_digest },
+                GateCondition::AttestedWebFact {
+                    notary_quorum_root,
+                    predicate_digest,
+                    required_notary_anchor,
+                },
+                Self::WebFactAttestation {
+                    attestation_payload,
+                    notary_attestation,
+                },
             ) => {
-                !attestation_payload.is_empty()
-                    && Self::web_attestation_digest(
-                        notary_quorum_root,
-                        predicate_digest,
-                        attestation_payload,
-                    ) == *expected_attestation_digest
+                if attestation_payload.is_empty() {
+                    return false;
+                }
+                let digest = Self::web_attestation_digest(
+                    notary_quorum_root,
+                    predicate_digest,
+                    attestation_payload,
+                );
+                match notary_attestation {
+                    Some((pk, sig)) => {
+                        Self::vk_anchor_digest(pk) == *required_notary_anchor
+                            && pq_verify(pk, &digest, sig)
+                    }
+                    None => digest == *required_notary_anchor,
+                }
             }
             (
                 GateCondition::TemporalEpoch { beacon_scope, epoch },
                 Self::TemporalVdfProof { vdf_proof },
             ) => {
-                vdf_proof.input == *beacon_scope
+                *epoch > 0
+                    && *epoch <= params.max_temporal_vdf_steps
+                    && vdf_proof.input == *beacon_scope
                     && vdf_proof.total_steps == *epoch
-                    && verify_vdf_parallel(vdf_proof, b"DRG/GATE/TEMPORAL-VDF/v1").is_ok()
+                    && verify_parallel_with_limit(
+                        vdf_proof,
+                        b"DRG/GATE/TEMPORAL-VDF/v1",
+                        params.max_temporal_vdf_steps,
+                    )
+                    .is_ok()
             }
             _ => false,
         }
@@ -376,13 +475,10 @@ impl SecSharingMatrix {
                     }
                     max_row_tail_l1 = max_row_tail_l1.max(tail_l1);
                 }
-                // Wait: with centered points `x_j in {1, -1, 2, -2, ...}`, maximum span `|x_v - x_u|`
-                // is `<= num_seats`, so `num_seats!` clears every Lagrange denominator!
-                let clearing_delta = if num_seats <= 2 {
-                    factorial_i64(num_seats.saturating_sub(1))
-                } else {
-                    factorial_i64(num_seats)
-                };
+                // With centered points `x_j in {1, -1, 2, -2, ...}`, maximum span `|x_v - x_u|`
+                // is `<= num_seats` (e.g. `|1 - (-1)| = 2` for `N = 2`), so `num_seats!` clears
+                // every Lagrange denominator across all `1 <= threshold <= num_seats <= 10`.
+                let clearing_delta = factorial_i64(num_seats);
                 // Compute exact worst-case `||lambda||_inf` and `||lambda||_1` over all `t`-subsets
                 // (`binom(N, t) <= 252` for `N <= 10`).
                 let (max_lambda_inf, max_lambda_l1) =
@@ -403,50 +499,14 @@ impl SecSharingMatrix {
                 recon_threshold,
                 num_seats,
                 left_degree,
-            } => {
-                if privacy_threshold == 0
-                    || recon_threshold <= privacy_threshold
-                    || recon_threshold > num_seats
-                    || num_seats > 64
-                    || left_degree == 0
-                    || left_degree > privacy_threshold
-                {
-                    return Err(GateReleaseError::InvalidParameters);
-                }
-                let cols = privacy_threshold + 1;
-                let mut entries = vec![0i64; num_seats * cols];
-                let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
-                xof.absorb(b"DRG/SEC-EXPANDER/v1");
-                xof.absorb(crs_seed);
-                xof.absorb_u32(num_seats as u32);
-                xof.absorb_u32(privacy_threshold as u32);
-                xof.absorb_u32(left_degree as u32);
-                for j in 0..num_seats {
-                    entries[j * cols] = 1;
-                    // Sample `left_degree` distinct neighbor columns in `1..cols` with `+-1` signs.
-                    let mut chosen = BTreeSet::new();
-                    while chosen.len() < left_degree {
-                        let idx = 1 + ((xof.squeeze_u64() as usize) % privacy_threshold);
-                        chosen.insert(idx);
-                    }
-                    for c in chosen {
-                        let sign = if (xof.squeeze_u64() & 1) == 0 { 1i64 } else { -1i64 };
-                        entries[j * cols + c] = sign;
-                    }
-                }
-                let max_lambda_inf = 64u64;
-                let max_lambda_l1 = (num_seats as u64) * max_lambda_inf;
-                Ok(Self {
-                    policy,
-                    rows: num_seats,
-                    cols,
-                    entries,
-                    clearing_delta: 1,
-                    max_row_tail_l1: left_degree as u64,
-                    max_lambda_inf,
-                    max_lambda_l1,
-                })
-            }
+            } => build_certified_expander_ramp(
+                policy,
+                privacy_threshold,
+                recon_threshold,
+                num_seats,
+                left_degree,
+                crs_seed,
+            ),
         }
     }
 
@@ -481,8 +541,12 @@ impl SecSharingMatrix {
                 out[..threshold].copy_from_slice(&weights);
                 out
             }
-            SecAccessPolicy::LosslessExpanderRamp { .. } => {
-                solve_integer_sec_reconstruction(self, active_seats)?
+            SecAccessPolicy::LosslessExpanderRamp { recon_threshold, .. } => {
+                let mut out = vec![0i64; active_seats.len()];
+                let chosen = &active_seats[..recon_threshold];
+                let weights = solve_integer_sec_reconstruction(self, chosen)?;
+                out[..recon_threshold].copy_from_slice(&weights);
+                out
             }
         };
 
@@ -538,8 +602,8 @@ impl SecSharingMatrix {
 }
 
 /// Complete validated public parameters for `SecGatedRelease`, including public CRS matrix `A`,
-/// `SEC` sharing matrix `G`, and verified worst-case decryption noise safety bounds.
-#[derive(Clone, Debug)]
+/// certified `SEC` sharing matrix `G`, BKZ Core-SVP verification, and decryption noise bounds.
+#[derive(Clone)]
 pub struct SecGatedParams {
     pub profile: SecGatedProfile,
     pub crs_seed: [u8; 32],
@@ -562,6 +626,28 @@ pub struct SecGatedParams {
     /// Certified worst-case decryption error infinity norm across any accepted partial shares
     /// (guaranteed strictly `< QUARTER_MODULUS`).
     pub worst_case_accepted_noise: u128,
+    /// Maximum `TemporalEpoch` VDF steps a seat will evaluate during verification (`M4` CPU bound).
+    pub max_temporal_vdf_steps: u64,
+    /// Optional cryptographic / kernel predicate verifier callback enforced inside `verify_for`.
+    pub predicate_verifier: Option<GatePredicateVerifierFn>,
+}
+
+impl fmt::Debug for SecGatedParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecGatedParams")
+            .field("profile", &self.profile)
+            .field("crs_seed", &self.crs_seed)
+            .field("sharing", &self.sharing)
+            .field("max_single_deal_norm", &self.max_single_deal_norm)
+            .field("max_agg_share_norm", &self.max_agg_share_norm)
+            .field("beta_pert", &self.beta_pert)
+            .field("max_partial_z_s_norm", &self.max_partial_z_s_norm)
+            .field("max_partial_z_e_norm", &self.max_partial_z_e_norm)
+            .field("worst_case_accepted_noise", &self.worst_case_accepted_noise)
+            .field("max_temporal_vdf_steps", &self.max_temporal_vdf_steps)
+            .field("has_predicate_verifier", &self.predicate_verifier.is_some())
+            .finish()
+    }
 }
 
 impl SecGatedParams {
@@ -571,12 +657,35 @@ impl SecGatedParams {
         policy: SecAccessPolicy,
         crs_seed: [u8; 32],
     ) -> Result<Self, GateReleaseError> {
-        let sharing = SecSharingMatrix::build(policy, &crs_seed)?;
         let k = profile.module_rank();
+        let eta_i64 = profile.short_eta();
+        let beta_r_i64 = profile.sec_randomness_bound();
+        if eta_i64 <= 0 || beta_r_i64 <= 0 {
+            return Err(GateReleaseError::InvalidParameters);
+        }
+        // Primal-uSVP BKZ Core-SVP gate on both DKG / abort keys (`70*k` samples) and Dual-Regev
+        // offline ciphertexts (`70*(k + 1)` samples per key-carrier column).
+        let min_beta = match profile.security_tier() {
+            SecurityTier::Standard128 => 490usize,
+            SecurityTier::Everyday80 => 310usize,
+        };
+        let beta_lwe = assert_lwe_security_tier(
+            k * DEG71,
+            (k + 1) * DEG71,
+            P as u128,
+            uniform_lwe_sigma(eta_i64.min(beta_r_i64)),
+            profile.security_tier(),
+        )
+        .map_err(|_| GateReleaseError::InvalidParameters)?;
+        if beta_lwe < min_beta {
+            return Err(GateReleaseError::InvalidParameters);
+        }
+
+        let sharing = SecSharingMatrix::build(policy, &crs_seed)?;
         let n = policy.num_seats() as u64;
-        let eta = profile.short_eta() as u64;
-        let beta_r = profile.sec_randomness_bound() as u64;
-        let w_phi = profile.cover_free_prime() as u64;
+        let eta = eta_i64 as u64;
+        let beta_r = beta_r_i64 as u64;
+        let w_phi = profile.selector_weight() as u64;
 
         let max_single_deal_norm = eta
             .checked_add(
@@ -601,18 +710,17 @@ impl SecGatedParams {
             .checked_add(beta_pert)
             .ok_or(GateReleaseError::InvalidParameters)?;
 
-        // Unconditional decryption noise bound for ANY shares passing `verify_partial_share`:
-        // `||e_sk||_inf <= ||lambda||_1 * (beta_pert + max_partial_z_e_norm)`,
-        // `||sk_id||_inf <= ||lambda||_1 * max_partial_z_s_norm`,
-        // `||noise||_inf <= k * 140 * eta * (||e_sk||_inf + ||sk_id||_inf) + eta`.
         let lam_l1 = sharing.max_lambda_l1 as u128;
-        let e_sk_bound = lam_l1 * ((beta_pert as u128) + (max_partial_z_e_norm as u128));
-        let sk_bound = lam_l1 * (max_partial_z_s_norm as u128);
-        let worst_case_accepted_noise = (k as u128)
-            * RING71_INF_EXPANSION
-            * (eta as u128)
-            * (e_sk_bound + sk_bound)
-            + (eta as u128);
+        let e_sk_bound = lam_l1
+            .checked_mul((beta_pert as u128) + (max_partial_z_e_norm as u128))
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let sk_bound = lam_l1
+            .checked_mul(max_partial_z_s_norm as u128)
+            .ok_or(GateReleaseError::InvalidParameters)?;
+        let worst_case_accepted_noise = ((k as u128) * RING71_INF_EXPANSION * (eta as u128))
+            .checked_mul(e_sk_bound.checked_add(sk_bound).ok_or(GateReleaseError::InvalidParameters)?)
+            .and_then(|v| v.checked_add(eta as u128))
+            .ok_or(GateReleaseError::InvalidParameters)?;
 
         if worst_case_accepted_noise >= (QUARTER_MODULUS as u128) {
             return Err(GateReleaseError::InvalidParameters);
@@ -640,7 +748,21 @@ impl SecGatedParams {
             max_partial_z_s_norm,
             max_partial_z_e_norm,
             worst_case_accepted_noise,
+            max_temporal_vdf_steps: DEFAULT_MAX_TEMPORAL_VDF_STEPS,
+            predicate_verifier: None,
         })
+    }
+
+    /// Attach a custom deterministic kernel / notary predicate verifier callback.
+    pub fn with_predicate_verifier(mut self, verifier: GatePredicateVerifierFn) -> Self {
+        self.predicate_verifier = Some(verifier);
+        self
+    }
+
+    /// Override the maximum `TemporalEpoch` VDF step limit enforced by `verify_for`.
+    pub fn with_max_temporal_vdf_steps(mut self, max_steps: u64) -> Self {
+        self.max_temporal_vdf_steps = max_steps;
+        self
     }
 
     /// Construct parameters sampling `crs_seed` from `/dev/urandom`.
@@ -654,32 +776,36 @@ impl SecGatedParams {
         Self::setup(profile, policy, seed)
     }
 
-    /// Deterministically map a 32-byte `gate_id` to its sparse cover-free column indices in
-    /// `0..m_s` (exact Hamming weight `p_cf`, one column per evaluation x-coordinate `0..p_cf`).
+    /// Deterministically map a 32-byte `gate_id` to a `< 2^-128`-collision-resistant sorted
+    /// `w_phi`-element subset of `0..m_s` (`binom(256, 32) > 2^135.4`) via unbiased domain-separated
+    /// Fisher–Yates sampling.
     pub fn cover_free_support(&self, gate_id: &[u8; 32]) -> Vec<usize> {
-        let p = self.profile.cover_free_prime();
-        let d = self.profile.cover_free_degree();
+        let m_s = self.profile.selector_columns();
+        let w_phi = self.profile.selector_weight();
         let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
-        xof.absorb(b"DRG/GATE/PHI/v1");
+        xof.absorb(b"DRG/GATE/PHI/v2");
         xof.absorb(&self.crs_seed);
         xof.absorb(gate_id);
-        let coeffs: Vec<usize> = (0..=d).map(|_| (xof.squeeze_u64() as usize) % p).collect();
-        (0..p)
-            .map(|x| {
-                let mut y = 0usize;
-                let mut xp = 1usize;
-                for &c in &coeffs {
-                    y = (y + c * xp) % p;
-                    xp = (xp * x) % p;
+        let mut pool: Vec<usize> = (0..m_s).collect();
+        for i in 0..w_phi {
+            let span = (m_s - i) as u64;
+            let limit = u64::MAX - (u64::MAX % span);
+            let offset = loop {
+                let v = xof.squeeze_u64();
+                if v < limit {
+                    break (v % span) as usize;
                 }
-                x * p + y
-            })
-            .collect()
+            };
+            pool.swap(i, i + offset);
+        }
+        let mut supp = pool[..w_phi].to_vec();
+        supp.sort_unstable();
+        supp
     }
 }
 
-/// Broadcast DKG contribution from seat `seat_idx`: `B_i = A * S_i + E_i` and `SEC` row commitments
-/// `C_{i, r} = A * R_{S, r}^{(i)} + R_{E, r}^{(i)}` for `r in 1..cols`.
+/// Broadcast DKG contribution from seat `seat_idx`: `B_i = A * S_i + E_i`, `SEC` row commitments,
+/// and per-seat post-quantum share-authentication key (`M2` anti-framing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeatDkgBroadcast {
     pub seat_idx: usize,
@@ -687,10 +813,15 @@ pub struct SeatDkgBroadcast {
     pub b_i: Vec<Ring71Coeff>,
     /// `(cols - 1)` matrices, each `k x m_s` row-major, committing the `SEC` randomness rows.
     pub row_commitments: Vec<Vec<Ring71Coeff>>,
+    /// Per-seat post-quantum public key authenticating `PartialExtractionShare` broadcasts.
+    pub auth_pk: PqPublicKey,
+    /// Proof-of-possession signature over `(crs_seed, seat_idx, auth_pk)`.
+    pub auth_pop_sig: PqSignature,
 }
 
-/// Private bounded-norm DKG share sent from `from_seat` to `to_seat`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Private bounded-norm DKG share sent from `from_seat` to `to_seat` (redacted in `Debug` and
+/// zeroized on `Drop`).
+#[derive(Clone)]
 pub struct SeatDkgPrivatePackage {
     pub from_seat: usize,
     pub to_seat: usize,
@@ -698,26 +829,133 @@ pub struct SeatDkgPrivatePackage {
     pub s_share: Vec<Ring71Coeff>,
     /// `k x m_s` short error share `g_{to} * E_{from} + sum_{r>0} G_{to, r} * R_{E, r}^{(from)}`.
     pub e_share: Vec<Ring71Coeff>,
+    /// Self-delivered per-seat signing key (`Some` iff `from_seat == to_seat`).
+    auth_sk: Option<PqSecretKey>,
 }
 
-/// Aggregated long-term secret share held by seat `seat_idx` after dealer-free `(t, N)` DKG.
-#[derive(Clone, Debug)]
+impl fmt::Debug for SeatDkgPrivatePackage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SeatDkgPrivatePackage")
+            .field("from_seat", &self.from_seat)
+            .field("to_seat", &self.to_seat)
+            .field("s_share", &"<redacted>")
+            .field("e_share", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for SeatDkgPrivatePackage {
+    fn drop(&mut self) {
+        zeroize_rings(&mut self.s_share);
+        zeroize_rings(&mut self.e_share);
+    }
+}
+
+/// Aggregated long-term secret share held by seat `seat_idx` after dealer-free `(t, N)` DKG
+/// (secrets redacted in `Debug` and zeroized on `Drop`; tracks released selector supports `H1`).
 pub struct SeatSecretShare {
     pub seat_idx: usize,
     /// Aggregated `k x m_s` short share `S^{(j)}`.
     pub s_j: Vec<Ring71Coeff>,
     /// Aggregated `k x m_s` short share `E^{(j)}`.
     pub e_j: Vec<Ring71Coeff>,
+    /// Per-seat post-quantum signing key authenticating outgoing partial release shares (`M2`).
+    auth_sk: PqSecretKey,
+    /// Stateful registry of `(gate_id, support)` released by this seat (`H1` collision & isolation guard).
+    released_gates: Mutex<Vec<([u8; 32], Vec<usize>)>>,
 }
 
-/// Master public key `mpk = sum_i B_i` and per-seat public abort keys `abort_key_j` derived
-/// deterministically from the verified DKG broadcasts (zero trusted dealer).
+impl Clone for SeatSecretShare {
+    fn clone(&self) -> Self {
+        let snap = self.released_gates.lock().map(|g| g.clone()).unwrap_or_default();
+        Self {
+            seat_idx: self.seat_idx,
+            s_j: self.s_j.clone(),
+            e_j: self.e_j.clone(),
+            auth_sk: self.auth_sk.clone(),
+            released_gates: Mutex::new(snap),
+        }
+    }
+}
+
+impl fmt::Debug for SeatSecretShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SeatSecretShare")
+            .field("seat_idx", &self.seat_idx)
+            .field("s_j", &"<redacted>")
+            .field("e_j", &"<redacted>")
+            .field("auth_sk", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for SeatSecretShare {
+    fn drop(&mut self) {
+        zeroize_rings(&mut self.s_j);
+        zeroize_rings(&mut self.e_j);
+    }
+}
+
+impl SeatSecretShare {
+    fn check_and_record_support(
+        &self,
+        gate_id: &[u8; 32],
+        supp: &[usize],
+    ) -> Result<(), GateReleaseError> {
+        let mut guard = self
+            .released_gates
+            .lock()
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
+        if guard.iter().any(|(id, _)| id == gate_id) {
+            return Ok(());
+        }
+        if guard.iter().any(|(_, prev_supp)| prev_supp.as_slice() == supp) {
+            return Err(GateReleaseError::SelectorCollision);
+        }
+        if !guard.is_empty()
+            && supp
+                .iter()
+                .all(|col| guard.iter().any(|(_, prev)| prev.binary_search(col).is_ok()))
+        {
+            return Err(GateReleaseError::SelectorCollision);
+        }
+        guard.push((*gate_id, supp.to_vec()));
+        Ok(())
+    }
+
+    /// Re-sign an explicit `(gate_id, z_s, z_e)` tuple under this seat's `auth_sk` (used to test
+    /// authenticated Byzantine seat deviations vs unauthenticated third-party framing).
+    pub fn sign_partial_payload_with_rng(
+        &self,
+        params: &SecGatedParams,
+        gate_id: [u8; 32],
+        z_s: Vec<Ring71Coeff>,
+        z_e: Vec<Ring71Coeff>,
+        rng: &mut XofRng,
+    ) -> Result<PartialExtractionShare, GateReleaseError> {
+        let msg = partial_share_auth_digest(&params.crs_seed, self.seat_idx, &gate_id, &z_s, &z_e);
+        let auth_sig = pq_sign_with_rng(&self.auth_sk, &msg, rng)
+            .map_err(|_| GateReleaseError::InvalidParameters)?;
+        Ok(PartialExtractionShare {
+            seat_idx: self.seat_idx,
+            gate_id,
+            z_s,
+            z_e,
+            auth_sig,
+        })
+    }
+}
+
+/// Master public key `mpk = sum_i B_i`, per-seat public abort keys `abort_key_j`, and per-seat
+/// post-quantum share verification keys `seat_auth_pks`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MasterPublicKey {
     /// `k x m_s` master Module-LWE matrix `B = sum_{i=0}^{N-1} B_i = A * S + E`.
     pub b_master: Vec<Ring71Coeff>,
     /// Per-seat public abort key `abort_key_j = A * S^{(j)} + E^{(j)}` (`N` matrices of `k x m_s`).
     pub abort_keys: Vec<Vec<Ring71Coeff>>,
+    /// Per-seat post-quantum signature verification keys (`N` keys, verified by PoP during DKG).
+    pub seat_auth_pks: Vec<PqPublicKey>,
 }
 
 impl MasterPublicKey {
@@ -759,7 +997,8 @@ pub struct GatedCiphertext {
     pub encrypted_payload: Vec<u8>,
 }
 
-/// 1-round local centered-perturbation masked partial extraction share broadcast by an active seat.
+/// 1-round local centered-perturbation masked partial extraction share broadcast by an active seat,
+/// authenticated by the seat's post-quantum signing key `auth_sig` (`M2` zero-framing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartialExtractionShare {
     pub seat_idx: usize,
@@ -768,6 +1007,8 @@ pub struct PartialExtractionShare {
     pub z_s: Vec<Ring71Coeff>,
     /// `z_E^{(i)} = E^{(i)} * phi(id) + p_E^{(i)} in R^k` (perturbation-masked error share).
     pub z_e: Vec<Ring71Coeff>,
+    /// Post-quantum signature authenticating `(crs_seed, seat_idx, gate_id, z_s, z_e)`.
+    pub auth_sig: PqSignature,
 }
 
 /// Compact aggregated `O(1)` condition decryption key `sk_id` unlocking arbitrarily many sealed
@@ -805,8 +1046,8 @@ pub fn dkg_deal_seat_with_rng(
     let eta = params.profile.short_eta();
     let beta_r = params.profile.sec_randomness_bound();
 
-    let s_i = sample_bounded_matrix(rng, k, m_s, eta);
-    let e_i = sample_bounded_matrix(rng, k, m_s, eta);
+    let mut s_i = sample_bounded_matrix(rng, k, m_s, eta);
+    let mut e_i = sample_bounded_matrix(rng, k, m_s, eta);
     let b_i = mul_a_matrix_plus_e(&params.a_ntt, k, m_s, &s_i, &e_i);
 
     let mut r_s_rows = Vec::with_capacity(cols - 1);
@@ -820,6 +1061,13 @@ pub fn dkg_deal_seat_with_rng(
         r_e_rows.push(re);
         row_commitments.push(comm);
     }
+
+    let auth_params = PqAdaptorParams::with_crs_seed(params.profile.security_tier(), params.crs_seed);
+    let (auth_pk, auth_sk) = PqSecretKey::keygen_with_rng(auth_params, rng)
+        .map_err(|_| GateReleaseError::InvalidParameters)?;
+    let pop_msg = dkg_auth_pop_digest(&params.crs_seed, seat_idx, &auth_pk);
+    let auth_pop_sig =
+        pq_sign_with_rng(&auth_sk, &pop_msg, rng).map_err(|_| GateReleaseError::InvalidParameters)?;
 
     let mut packages = Vec::with_capacity(n);
     for to_seat in 0..n {
@@ -838,7 +1086,20 @@ pub fn dkg_deal_seat_with_rng(
             to_seat,
             s_share,
             e_share,
+            auth_sk: if to_seat == seat_idx {
+                Some(auth_sk.clone())
+            } else {
+                None
+            },
         });
+    }
+    zeroize_rings(&mut s_i);
+    zeroize_rings(&mut e_i);
+    for rs in &mut r_s_rows {
+        zeroize_rings(rs);
+    }
+    for re in &mut r_e_rows {
+        zeroize_rings(re);
     }
 
     Ok((
@@ -846,6 +1107,8 @@ pub fn dkg_deal_seat_with_rng(
             seat_idx,
             b_i,
             row_commitments,
+            auth_pk,
+            auth_pop_sig,
         },
         packages,
     ))
@@ -866,14 +1129,18 @@ pub fn dkg_derive_master_public_key(
     if broadcasts.len() != n {
         return Err(GateReleaseError::InvalidParameters);
     }
+    let mut seat_auth_pks = Vec::with_capacity(n);
     for (idx, b) in broadcasts.iter().enumerate() {
+        let pop_msg = dkg_auth_pop_digest(&params.crs_seed, idx, &b.auth_pk);
         if b.seat_idx != idx
             || b.b_i.len() != mat_len
             || b.row_commitments.len() != cols - 1
             || b.row_commitments.iter().any(|c| c.len() != mat_len)
+            || !pq_verify(&b.auth_pk, &pop_msg, &b.auth_pop_sig)
         {
             return Err(GateReleaseError::InvalidDkgContribution { culprit: idx });
         }
+        seat_auth_pks.push(b.auth_pk.clone());
     }
 
     let mut b_master = vec![Ring71Coeff::ZERO; mat_len];
@@ -900,6 +1167,7 @@ pub fn dkg_derive_master_public_key(
     Ok(MasterPublicKey {
         b_master,
         abort_keys,
+        seat_auth_pks,
     })
 }
 
@@ -940,7 +1208,11 @@ pub fn dkg_finalize_seat(
         }
 
         let b = &broadcasts[from_idx];
-        if b.seat_idx != from_idx || b.row_commitments.len() != cols - 1 {
+        let pop_msg = dkg_auth_pop_digest(&params.crs_seed, from_idx, &b.auth_pk);
+        if b.seat_idx != from_idx
+            || b.row_commitments.len() != cols - 1
+            || !pq_verify(&b.auth_pk, &pop_msg, &b.auth_pop_sig)
+        {
             return Err(GateReleaseError::InvalidDkgContribution { culprit: from_idx });
         }
 
@@ -960,7 +1232,20 @@ pub fn dkg_finalize_seat(
         add_matrix_in_place(&mut e_j, &pkg.e_share);
     }
 
-    Ok(SeatSecretShare { seat_idx, s_j, e_j })
+    let Some(auth_sk) = incoming[seat_idx].auth_sk.clone() else {
+        return Err(GateReleaseError::InvalidDkgContribution { culprit: seat_idx });
+    };
+    if auth_sk.pk != broadcasts[seat_idx].auth_pk {
+        return Err(GateReleaseError::InvalidDkgContribution { culprit: seat_idx });
+    }
+
+    Ok(SeatSecretShare {
+        seat_idx,
+        s_j,
+        e_j,
+        auth_sk,
+        released_gates: Mutex::new(Vec::new()),
+    })
 }
 
 /// Convenience helper executing the full dealer-free `N`-seat linear DKG ceremony in memory using
@@ -1021,15 +1306,15 @@ pub fn encrypt_offline_with_rng(
         .collect();
 
     // Sample short Dual-Regev coins `R_c in R^{k x 4}`, `E_u in R^{k x 4}`, `e_v in R^4`.
-    let r_c = sample_bounded_matrix(rng, k, KEY_CARRIER_RINGS, eta);
-    let e_u = sample_bounded_matrix(rng, k, KEY_CARRIER_RINGS, eta);
-    let e_v = sample_bounded_matrix(rng, 1, KEY_CARRIER_RINGS, eta);
+    let mut r_c = sample_bounded_matrix(rng, k, KEY_CARRIER_RINGS, eta);
+    let mut e_u = sample_bounded_matrix(rng, k, KEY_CARRIER_RINGS, eta);
+    let mut e_v = sample_bounded_matrix(rng, 1, KEY_CARRIER_RINGS, eta);
 
     // `U = A^T * R_c + E_u in R_q^{k x 4}`.
     let u_matrix = mul_a_matrix_plus_e(&params.a_t_ntt, k, KEY_CARRIER_RINGS, &r_c, &e_u);
 
     // `v_col = sum_{row=0}^{k-1} (Delta * b_id[row]) * R_c[row, col] + e_v[col] + floor(q/2) * key_bits`.
-    let encoded_key = encode_key_256(&sym_key);
+    let mut encoded_key = encode_key_256(&sym_key);
     let v_carriers: [Ring71Coeff; KEY_CARRIER_RINGS] = core::array::from_fn(|col| {
         let mut acc = Ring71Acc::ZERO;
         for row in 0..k {
@@ -1038,10 +1323,15 @@ pub fn encrypt_offline_with_rng(
         }
         acc.reduce().add(&e_v[col]).add(&encoded_key[col])
     });
+    zeroize_rings(&mut r_c);
+    zeroize_rings(&mut e_u);
+    zeroize_rings(&mut e_v);
+    zeroize_rings(&mut encoded_key);
 
     let header_digest = hash_ciphertext_header(&gate_id, &u_matrix, &v_carriers);
     let encrypted_payload = xor_keystream(&sym_key, &header_digest, payload);
     let siv_tag = compute_siv_tag(&sym_key, &header_digest, payload);
+    zeroize_bytes(&mut sym_key);
 
     GatedCiphertext {
         gate_id,
@@ -1052,28 +1342,23 @@ pub fn encrypt_offline_with_rng(
     }
 }
 
-/// Seat `share.seat_idx` verifies `witness` for `condition` and emits **1** local
-/// centered-perturbation masked partial extraction share `z^{(i)}` using OS CSPRNG (`/dev/urandom`).
+/// Seat `share.seat_idx` verifies `witness` for `condition`, enforces selector collision / column
+/// isolation safety (`H1`), and emits **1** authenticated partial extraction share `z^{(i)}`.
 pub fn extract_partial_gated_os(
     params: &SecGatedParams,
     share: &SeatSecretShare,
     condition: &GateCondition,
     witness: &GatePredicateWitness,
 ) -> Result<PartialExtractionShare, GateReleaseError> {
-    if !witness.verify_for(condition) {
+    if !witness.verify_for(params, condition) {
         return Err(GateReleaseError::PredicateUnsatisfied);
     }
     let mut rng = XofRng::from_os().map_err(|_| GateReleaseError::Entropy)?;
-    Ok(extract_partial_unchecked_with_rng(
-        params,
-        share,
-        &condition.gate_id(),
-        &mut rng,
-    ))
+    extract_partial_checked_with_rng(params, share, &condition.gate_id(), &mut rng)
 }
 
 /// Alias matching concise call-sites: verifies `witness` against `condition` and generates seat's
-/// 1-round centered-perturbation masked partial extraction share from OS CSPRNG.
+/// 1-round authenticated centered-perturbation masked partial extraction share from OS CSPRNG.
 pub fn release_partial_share_os(
     params: &SecGatedParams,
     share: &SeatSecretShare,
@@ -1083,34 +1368,30 @@ pub fn release_partial_share_os(
     extract_partial_gated_os(params, share, condition, witness)
 }
 
-/// Internal / KAT helper producing a partial share for `gate_id` after predicate check.
-pub fn extract_partial_unchecked_with_rng(
+/// Internal / KAT helper producing an authenticated partial share after selector collision check.
+pub(crate) fn extract_partial_checked_with_rng(
     params: &SecGatedParams,
     share: &SeatSecretShare,
     gate_id: &[u8; 32],
     rng: &mut XofRng,
-) -> PartialExtractionShare {
+) -> Result<PartialExtractionShare, GateReleaseError> {
     let k = params.profile.module_rank();
     let m_s = params.profile.selector_columns();
     let supp = params.cover_free_support(gate_id);
+    share.check_and_record_support(gate_id, &supp)?;
 
     let z_s = project_columns(&share.s_j, k, m_s, &supp);
     let e_proj = project_columns(&share.e_j, k, m_s, &supp);
-    // Local centered perturbation sampled symmetrically around `0` in `[-beta_pert, beta_pert]`
-    // (zero secret-dependent center or Klein/FFT Gaussian side-channel!).
     let p_e = sample_bounded_matrix(rng, k, 1, params.beta_pert as i64);
     let z_e: Vec<Ring71Coeff> = e_proj.iter().zip(p_e.iter()).map(|(e, p)| e.add(p)).collect();
 
-    PartialExtractionShare {
-        seat_idx: share.seat_idx,
-        gate_id: *gate_id,
-        z_s,
-        z_e,
-    }
+    share.sign_partial_payload_with_rng(params, *gate_id, z_s, z_e, rng)
 }
 
-/// Non-interactive identifiable-abort check of a single seat's partial extraction share against its
-/// public `abort_key_i` + norm bounds (**zero NIZKs**).
+/// Non-interactive authenticated identifiable-abort check of a single seat's partial extraction share:
+/// verifies the seat's post-quantum signature FIRST (`M2` zero-framing: forged shares return
+/// [`GateReleaseError::UnauthenticatedPartialShare`] instead of blaming an honest seat) and then
+/// verifies norm bounds and `abort_key_i` linear consistency (**zero NIZKs**).
 pub fn verify_partial_share(
     params: &SecGatedParams,
     mpk: &MasterPublicKey,
@@ -1120,10 +1401,24 @@ pub fn verify_partial_share(
     let k = params.profile.module_rank();
     let culprit = partial.seat_idx;
     if culprit >= params.sharing.rows
-        || partial.gate_id != *gate_id
-        || partial.z_s.len() != k
-        || partial.z_e.len() != k
+        || mpk.seat_auth_pks.len() != params.sharing.rows
+        || mpk.abort_keys.len() != params.sharing.rows
     {
+        return Err(GateReleaseError::InsufficientOrInvalidQuorum);
+    }
+    let auth_msg = partial_share_auth_digest(
+        &params.crs_seed,
+        culprit,
+        &partial.gate_id,
+        &partial.z_s,
+        &partial.z_e,
+    );
+    if !pq_verify(&mpk.seat_auth_pks[culprit], &auth_msg, &partial.auth_sig) {
+        return Err(GateReleaseError::UnauthenticatedPartialShare {
+            claimed_seat: culprit,
+        });
+    }
+    if partial.gate_id != *gate_id || partial.z_s.len() != k || partial.z_e.len() != k {
         return Err(GateReleaseError::IdentifiableAbort { culprit });
     }
 
@@ -1205,16 +1500,18 @@ pub fn decrypt_with_condition_key(
         noisy_carriers[col] = ct.v_carriers[col].sub(&inner.reduce());
     }
 
-    let sym_key = decode_key_256(&noisy_carriers);
+    let mut sym_key = decode_key_256(&noisy_carriers);
     let header_digest = hash_ciphertext_header(&ct.gate_id, &ct.u_matrix, &ct.v_carriers);
-    let plaintext = xor_keystream(&sym_key, &header_digest, &ct.encrypted_payload);
+    let mut plaintext = xor_keystream(&sym_key, &header_digest, &ct.encrypted_payload);
     let expected_tag = compute_siv_tag(&sym_key, &header_digest, &plaintext);
+    zeroize_bytes(&mut sym_key);
     // Constant-time tag comparison.
     let mut diff = 0u8;
     for (a, b) in expected_tag.iter().zip(ct.siv_tag.iter()) {
         diff |= a ^ b;
     }
     if diff != 0 {
+        zeroize_bytes(&mut plaintext);
         return Err(GateReleaseError::DecryptionFailed);
     }
     Ok(plaintext)
@@ -1316,74 +1613,86 @@ fn exact_max_vandermonde_weights(
     Ok((max_inf, max_l1))
 }
 
-/// Unimodular column Hermite Normal Form (HNF) integer linear solver for `SEC` expander ramp
-/// reconstruction: finds `lambda in Z^{|act|}` such that `G_act^T * lambda = (clearing_delta, 0, ..., 0)^T`.
-fn solve_integer_sec_reconstruction(
-    sharing: &SecSharingMatrix,
-    active_seats: &[usize],
-) -> Result<Vec<i64>, GateReleaseError> {
-    let m = sharing.cols;
-    let s = active_seats.len();
-    // `a` is `m x s` (`G_act^T`), `u` is `s x s` unimodular column transform (`A_orig * U = H`).
-    let mut a = vec![vec![0i128; s]; m];
-    for r in 0..m {
-        for (c, &seat) in active_seats.iter().enumerate() {
-            a[r][c] = sharing.get(seat, r) as i128;
-        }
+fn binom_capped(n: usize, k: usize) -> usize {
+    if k > n {
+        return 0;
     }
-    let mut u = vec![vec![0i128; s]; s];
-    for i in 0..s {
-        u[i][i] = 1;
+    let k = k.min(n - k);
+    let mut acc = 1usize;
+    for i in 0..k {
+        acc = acc.saturating_mul(n - i) / (i + 1);
     }
+    acc
+}
 
-    let mut pivot_col = 0usize;
-    let mut pivot_cols = Vec::with_capacity(m);
-    for r in 0..m {
-        if pivot_col >= s {
-            return Err(GateReleaseError::InsufficientOrInvalidQuorum);
+fn next_combination(subset: &mut [usize], n: usize) -> bool {
+    let k = subset.len();
+    let mut pos = k;
+    while pos > 0 && subset[pos - 1] == n - k + (pos - 1) {
+        pos -= 1;
+    }
+    if pos == 0 {
+        return false;
+    }
+    subset[pos - 1] += 1;
+    for j in pos..k {
+        subset[j] = subset[j - 1] + 1;
+    }
+    true
+}
+
+/// Exact integer column-HNF rank test (`rank_Q(mat) == rows`) for `rows x cols` matrix `mat`.
+fn matrix_has_full_row_rank(mat: &[Vec<i128>]) -> bool {
+    let rows = mat.len();
+    if rows == 0 {
+        return true;
+    }
+    let cols = mat[0].len();
+    if cols < rows {
+        return false;
+    }
+    let mut a = mat.to_vec();
+    let mut piv_col = 0usize;
+    for r in 0..rows {
+        if piv_col >= cols {
+            return false;
         }
-        // Reduce row `r` across columns `pivot_col..s` via Euclidean column operations until at
-        // most one nonzero entry remains at `pivot_col`.
         loop {
             let mut best: Option<(usize, i128)> = None;
-            for c in pivot_col..s {
-                let val = a[r][c].abs();
-                if val > 0 && best.is_none_or(|(_, b)| val < b) {
-                    best = Some((c, val));
+            for c in piv_col..cols {
+                let v = a[r][c].abs();
+                if v > 0 && best.is_none_or(|(_, b)| v < b) {
+                    best = Some((c, v));
                 }
             }
-            let Some((best_c, _)) = best else {
+            let Some((bc, _)) = best else {
                 break;
             };
-            if best_c != pivot_col {
-                for row in 0..m {
-                    a[row].swap(pivot_col, best_c);
-                }
-                for row in 0..s {
-                    u[row].swap(pivot_col, best_c);
+            if bc != piv_col {
+                for row in &mut a {
+                    row.swap(piv_col, bc);
                 }
             }
-            if a[r][pivot_col] < 0 {
-                for row in 0..m {
-                    a[row][pivot_col] = -a[row][pivot_col];
-                }
-                for row in 0..s {
-                    u[row][pivot_col] = -u[row][pivot_col];
+            if a[r][piv_col] < 0 {
+                for row in &mut a {
+                    row[piv_col] = -row[piv_col];
                 }
             }
-            let piv = a[r][pivot_col];
+            let piv = a[r][piv_col];
             let mut any_other = false;
-            for c in (pivot_col + 1)..s {
+            for c in (piv_col + 1)..cols {
                 if a[r][c] != 0 {
                     any_other = true;
                     let q = a[r][c].div_euclid(piv);
-                    for row in 0..m {
-                        let sub = q * a[row][pivot_col];
-                        a[row][c] -= sub;
-                    }
-                    for row in 0..s {
-                        let sub = q * u[row][pivot_col];
-                        u[row][c] -= sub;
+                    for row in 0..rows {
+                        let sub = match q.checked_mul(a[row][piv_col]) {
+                            Some(v) => v,
+                            None => return false,
+                        };
+                        a[row][c] = match a[row][c].checked_sub(sub) {
+                            Some(v) => v,
+                            None => return false,
+                        };
                     }
                 }
             }
@@ -1391,59 +1700,320 @@ fn solve_integer_sec_reconstruction(
                 break;
             }
         }
-        if a[r][pivot_col] == 0 {
-            return Err(GateReleaseError::InsufficientOrInvalidQuorum);
+        if a[r][piv_col] == 0 {
+            return false;
         }
-        pivot_cols.push(pivot_col);
-        pivot_col += 1;
+        piv_col += 1;
+    }
+    true
+}
+
+/// Place `G_hat` rows `1..cols` FIRST and secret column `0` (`g = 1_N`) LAST so forward-substitution
+/// has `y[0..m-1] == 0` and a single minimal integer clearing scalar `piv_last = H[m-1, m-1] > 0`
+/// with Babai-reduced `base_lam` satisfying `G_act^T * base_lam = (piv_last, 0, ..., 0)^T`.
+fn hnf_minimal_sec_kernel(
+    entries: &[i64],
+    cols: usize,
+    active_seats: &[usize],
+) -> Option<(i128, Vec<i128>)> {
+    let m = cols;
+    let s = active_seats.len();
+    if s < m || m == 0 {
+        return None;
+    }
+    let mut a = vec![vec![0i128; s]; m];
+    for r in 0..(m - 1) {
+        for (c, &seat) in active_seats.iter().enumerate() {
+            a[r][c] = entries[seat * cols + (r + 1)] as i128;
+        }
+    }
+    for (c, &seat) in active_seats.iter().enumerate() {
+        a[m - 1][c] = entries[seat * cols] as i128;
+    }
+    let mut u = vec![vec![0i128; s]; s];
+    for (i, row) in u.iter_mut().enumerate() {
+        row[i] = 1;
     }
 
-    // Forward-substitute `H * y = target` across the lower-triangular pivot columns.
-    let mut y = vec![0i128; s];
     for r in 0..m {
-        let pc = pivot_cols[r];
-        let target = if r == 0 { sharing.clearing_delta as i128 } else { 0 };
-        let mut sum = 0i128;
-        for prev in 0..r {
-            let ppc = pivot_cols[prev];
-            sum += a[r][ppc] * y[ppc];
+        loop {
+            let mut best: Option<(usize, i128)> = None;
+            for c in r..s {
+                let val = a[r][c].abs();
+                if val > 0 && best.is_none_or(|(_, b)| val < b) {
+                    best = Some((c, val));
+                }
+            }
+            let (best_c, _) = best?;
+            if best_c != r {
+                for row in &mut a {
+                    row.swap(r, best_c);
+                }
+                for row in &mut u {
+                    row.swap(r, best_c);
+                }
+            }
+            if a[r][r] < 0 {
+                for row in &mut a {
+                    row[r] = -row[r];
+                }
+                for row in &mut u {
+                    row[r] = -row[r];
+                }
+            }
+            let piv = a[r][r];
+            let mut any_other = false;
+            for c in (r + 1)..s {
+                if a[r][c] != 0 {
+                    any_other = true;
+                    let q = a[r][c].div_euclid(piv);
+                    for row in 0..m {
+                        a[row][c] = a[row][c].checked_sub(q.checked_mul(a[row][r])?)?;
+                    }
+                    for row in 0..s {
+                        u[row][c] = u[row][c].checked_sub(q.checked_mul(u[row][r])?)?;
+                    }
+                }
+            }
+            if !any_other {
+                break;
+            }
         }
-        let rem = target - sum;
-        let piv = a[r][pc];
-        if rem % piv != 0 {
-            return Err(GateReleaseError::InsufficientOrInvalidQuorum);
+        if a[r][r] <= 0 {
+            return None;
         }
-        y[pc] = rem / piv;
     }
 
-    // Reduce `lambda = U * y` against kernel columns `pivot_col..s` via Babai size-reduction so
-    // `lambda` is short.
-    let mut lam = vec![0i128; s];
-    for row in 0..s {
-        for c in 0..pivot_col {
-            lam[row] += u[row][c] * y[c];
-        }
-    }
-    for kc in pivot_col..s {
+    let piv_last = a[m - 1][m - 1];
+    let mut lam: Vec<i128> = (0..s).map(|row| u[row][m - 1]).collect();
+    for kc in m..s {
         let mut dot = 0i128;
         let mut norm_sq = 0i128;
         for row in 0..s {
-            dot += lam[row] * u[row][kc];
-            norm_sq += u[row][kc] * u[row][kc];
+            dot = dot.checked_add(lam[row].checked_mul(u[row][kc])?)?;
+            norm_sq = norm_sq.checked_add(u[row][kc].checked_mul(u[row][kc])?)?;
         }
         if norm_sq > 0 {
-            // Nearest integer rounding `(2 * dot + norm_sq) / (2 * norm_sq)`.
-            let q = (2 * dot + norm_sq).div_euclid(2 * norm_sq);
+            let q = (2i128.checked_mul(dot)?.checked_add(norm_sq)?).div_euclid(2 * norm_sq);
             if q != 0 {
                 for row in 0..s {
-                    lam[row] -= q * u[row][kc];
+                    lam[row] = lam[row].checked_sub(q.checked_mul(u[row][kc])?)?;
                 }
             }
         }
     }
+    Some((piv_last, lam))
+}
 
-    lam.into_iter()
-        .map(|v| i64::try_from(v).map_err(|_| GateReleaseError::InsufficientOrInvalidQuorum))
+/// Deterministic certified builder for `SecAccessPolicy::LosslessExpanderRamp` (`H2`):
+/// exhaustively verifies (1) `rank_Q(G_hat|_U) == privacy_threshold` across **every** coalition `U`
+/// of size `privacy_threshold` (so `1_U in col_span_Q(G_hat|_U)` and zero `< recon`-unauthorized
+/// coalitions of size `<= privacy_threshold` can reconstruct) and (2) exact integer reconstruction
+/// across **every** active set of size `recon_threshold`, recording the exact certified
+/// `clearing_delta`, `max_lambda_inf`, and `max_lambda_l1`.
+fn build_certified_expander_ramp(
+    policy: SecAccessPolicy,
+    privacy_threshold: usize,
+    recon_threshold: usize,
+    num_seats: usize,
+    left_degree: usize,
+    crs_seed: &[u8; 32],
+) -> Result<SecSharingMatrix, GateReleaseError> {
+    if privacy_threshold == 0
+        || recon_threshold <= privacy_threshold
+        || recon_threshold > num_seats
+        || num_seats > 16
+        || left_degree == 0
+        || left_degree > privacy_threshold
+    {
+        return Err(GateReleaseError::InvalidParameters);
+    }
+    if binom_capped(num_seats, privacy_threshold) + binom_capped(num_seats, recon_threshold)
+        > 25_000
+    {
+        return Err(GateReleaseError::InvalidParameters);
+    }
+    // Use `m_hat = (privacy_threshold + 1).min(recon_threshold - 1).max(privacy_threshold)` right
+    // vertices so column degrees stay balanced above `num_seats - recon_threshold` and no
+    // `privacy_threshold`-coalition suffers an all-zero column by pigeonhole.
+    let m_hat = (privacy_threshold + 1)
+        .min(recon_threshold - 1)
+        .max(privacy_threshold);
+    let cols = m_hat + 1;
+
+    // Enumerate all `binom(m_hat, left_degree)` supports and sort greedily by balanced column usage.
+    let mut all_supports = Vec::new();
+    let mut cur_supp: Vec<usize> = (0..left_degree).collect();
+    loop {
+        all_supports.push(cur_supp.clone());
+        if !next_combination(&mut cur_supp, m_hat) {
+            break;
+        }
+    }
+    let mut balanced_supports = Vec::with_capacity(all_supports.len());
+    let mut col_counts = vec![0usize; m_hat];
+    let mut used = vec![false; all_supports.len()];
+    for _ in 0..all_supports.len() {
+        let mut best_idx = 0usize;
+        let mut best_score = usize::MAX;
+        for (idx, s) in all_supports.iter().enumerate() {
+            if !used[idx] {
+                let score: usize = s.iter().map(|&c| col_counts[c] * 16 + c).sum();
+                if score < best_score {
+                    best_score = score;
+                    best_idx = idx;
+                }
+            }
+        }
+        used[best_idx] = true;
+        for &c in &all_supports[best_idx] {
+            col_counts[c] += 1;
+        }
+        balanced_supports.push(all_supports[best_idx].clone());
+    }
+
+    const COEFF_POOL: [i64; 4] = [-2, -1, 1, 2];
+    for trial in 0..256u32 {
+        let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        xof.absorb(b"DRG/SEC-EXPANDER/v2");
+        xof.absorb(crs_seed);
+        xof.absorb_u32(num_seats as u32);
+        xof.absorb_u32(privacy_threshold as u32);
+        xof.absorb_u32(recon_threshold as u32);
+        xof.absorb_u32(left_degree as u32);
+        xof.absorb_u32(trial);
+
+        let mut entries = vec![0i64; num_seats * cols];
+        let mut max_row_tail_l1 = 0u64;
+        for j in 0..num_seats {
+            entries[j * cols] = 1;
+            let supp = &balanced_supports[j % balanced_supports.len()];
+            let mut row_l1 = 0u64;
+            for &c in supp {
+                let val = COEFF_POOL[(xof.squeeze_u64() as usize) % COEFF_POOL.len()];
+                entries[j * cols + 1 + c] = val;
+                row_l1 += val.unsigned_abs();
+            }
+            max_row_tail_l1 = max_row_tail_l1.max(row_l1);
+        }
+
+        // 1. Exhaustively certify privacy across EVERY coalition of size `privacy_threshold`:
+        //    `rank_Q(G_hat|_U) == privacy_threshold` => `1_U in col_span_Q(G_hat|_U)`.
+        let mut coal: Vec<usize> = (0..privacy_threshold).collect();
+        let mut priv_ok = true;
+        loop {
+            // `G_hat|_U` is `privacy_threshold x m_hat`.
+            let g_hat_u: Vec<Vec<i128>> = coal
+                .iter()
+                .map(|&seat| {
+                    (1..cols)
+                        .map(|c| entries[seat * cols + c] as i128)
+                        .collect()
+                })
+                .collect();
+            if !matrix_has_full_row_rank(&g_hat_u) {
+                priv_ok = false;
+                break;
+            }
+            if !next_combination(&mut coal, num_seats) {
+                break;
+            }
+        }
+        if !priv_ok {
+            continue;
+        }
+
+        // 2. Exhaustively certify integer reconstruction across EVERY active set of size `recon_threshold`.
+        let mut act: Vec<usize> = (0..recon_threshold).collect();
+        let mut rec_ok = true;
+        let mut lcm_delta = 1i128;
+        let mut per_act_sols = Vec::with_capacity(binom_capped(num_seats, recon_threshold));
+        loop {
+            let Some((piv_d, base_lam)) = hnf_minimal_sec_kernel(&entries, cols, &act) else {
+                rec_ok = false;
+                break;
+            };
+            let g = lcm_delta.gcd(&piv_d);
+            let Some(next_lcm) = (lcm_delta / g).checked_mul(piv_d) else {
+                rec_ok = false;
+                break;
+            };
+            if next_lcm > 25_000_000 {
+                rec_ok = false;
+                break;
+            }
+            lcm_delta = next_lcm;
+            per_act_sols.push((piv_d, base_lam));
+            if !next_combination(&mut act, num_seats) {
+                break;
+            }
+        }
+        if !rec_ok {
+            continue;
+        }
+        let Ok(clearing_delta) = i64::try_from(lcm_delta) else {
+            continue;
+        };
+        let mut max_lambda_inf = 0u64;
+        let mut max_lambda_l1 = 0u64;
+        let mut scale_ok = true;
+        for (piv_d, base_lam) in &per_act_sols {
+            let mult = lcm_delta / *piv_d;
+            let mut l1 = 0u64;
+            for &v in base_lam {
+                let Some(scaled) = v.checked_mul(mult) else {
+                    scale_ok = false;
+                    break;
+                };
+                if i64::try_from(scaled).is_err() {
+                    scale_ok = false;
+                    break;
+                }
+                let a = scaled.unsigned_abs() as u64;
+                max_lambda_inf = max_lambda_inf.max(a);
+                l1 = l1.saturating_add(a);
+            }
+            if !scale_ok {
+                break;
+            }
+            max_lambda_l1 = max_lambda_l1.max(l1);
+        }
+        if scale_ok && max_lambda_l1 <= 50_000_000 {
+            return Ok(SecSharingMatrix {
+                policy,
+                rows: num_seats,
+                cols,
+                entries,
+                clearing_delta,
+                max_row_tail_l1,
+                max_lambda_inf,
+                max_lambda_l1,
+            });
+        }
+    }
+    Err(GateReleaseError::InvalidParameters)
+}
+
+/// Unimodular column Hermite Normal Form (HNF) integer linear solver for `SEC` expander ramp
+/// reconstruction: finds `lambda in Z^{|act|}` such that `G_act^T * lambda = (clearing_delta, 0, ..., 0)^T`.
+fn solve_integer_sec_reconstruction(
+    sharing: &SecSharingMatrix,
+    active_seats: &[usize],
+) -> Result<Vec<i64>, GateReleaseError> {
+    let (piv_d, base_lam) = hnf_minimal_sec_kernel(&sharing.entries, sharing.cols, active_seats)
+        .ok_or(GateReleaseError::InsufficientOrInvalidQuorum)?;
+    let cd = sharing.clearing_delta as i128;
+    if piv_d <= 0 || cd % piv_d != 0 {
+        return Err(GateReleaseError::InsufficientOrInvalidQuorum);
+    }
+    let mult = cd / piv_d;
+    base_lam
+        .into_iter()
+        .map(|v| {
+            v.checked_mul(mult)
+                .and_then(|x| i64::try_from(x).ok())
+                .ok_or(GateReleaseError::InsufficientOrInvalidQuorum)
+        })
         .collect()
 }
 
@@ -1490,17 +2060,68 @@ fn mul_a_matrix_plus_e(
     e: &[Ring71Coeff],
 ) -> Vec<Ring71Coeff> {
     let x_ntt: Vec<Ring71Ntt> = x.iter().map(Ring71Coeff::to_ntt).collect();
-    let mut out = vec![Ring71Coeff::ZERO; k * cols];
-    for r in 0..k {
-        for c in 0..cols {
-            let mut acc = Ring71Acc::ZERO;
-            for mid in 0..k {
-                acc.add_assign(&m_ntt[r * k + mid].mul(&x_ntt[mid * cols + c]));
+    if k * cols >= 64 {
+        let rows: Vec<Vec<Ring71Coeff>> = dsig_field::par::map_range(k, 1, |r| {
+            let mut row_out = vec![Ring71Coeff::ZERO; cols];
+            for c in 0..cols {
+                let mut acc = Ring71Acc::ZERO;
+                for mid in 0..k {
+                    acc.add_assign(&m_ntt[r * k + mid].mul(&x_ntt[mid * cols + c]));
+                }
+                row_out[c] = acc.reduce().add(&e[r * cols + c]);
             }
-            out[r * cols + c] = acc.reduce().add(&e[r * cols + c]);
+            row_out
+        });
+        let mut out = Vec::with_capacity(k * cols);
+        for row_out in rows {
+            out.extend_from_slice(&row_out);
         }
+        out
+    } else {
+        let mut out = vec![Ring71Coeff::ZERO; k * cols];
+        for r in 0..k {
+            for c in 0..cols {
+                let mut acc = Ring71Acc::ZERO;
+                for mid in 0..k {
+                    acc.add_assign(&m_ntt[r * k + mid].mul(&x_ntt[mid * cols + c]));
+                }
+                out[r * cols + c] = acc.reduce().add(&e[r * cols + c]);
+            }
+        }
+        out
     }
-    out
+}
+
+fn dkg_auth_pop_digest(crs_seed: &[u8; 32], seat_idx: usize, auth_pk: &PqPublicKey) -> [u8; 32] {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/SEC-GATE/DKG-AUTH-POP/v1");
+    h.absorb(crs_seed);
+    h.absorb_u64(seat_idx as u64);
+    h.absorb(&GatePredicateWitness::vk_anchor_digest(auth_pk));
+    h.digest32()
+}
+
+fn partial_share_auth_digest(
+    crs_seed: &[u8; 32],
+    seat_idx: usize,
+    gate_id: &[u8; 32],
+    z_s: &[Ring71Coeff],
+    z_e: &[Ring71Coeff],
+) -> [u8; 32] {
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRG/SEC-GATE/PARTIAL-AUTH/v1");
+    h.absorb(crs_seed);
+    h.absorb_u64(seat_idx as u64);
+    h.absorb(gate_id);
+    h.absorb_u32(z_s.len() as u32);
+    for r in z_s {
+        h.absorb(&r.to_wire_bytes());
+    }
+    h.absorb_u32(z_e.len() as u32);
+    for r in z_e {
+        h.absorb(&r.to_wire_bytes());
+    }
+    h.digest32()
 }
 
 fn scale_ring(elem: &Ring71Coeff, scalar: i64) -> Ring71Coeff {
@@ -1632,30 +2253,41 @@ fn compute_siv_tag(sym_key: &[u8; 32], header_digest: &[u8; 32], plaintext: &[u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pq_adaptor_sig::sign as pq_sign;
     use crate::pq_vdf::prove_streaming_checkpoints;
 
     fn sample_theorem_gate(tag: u8) -> (GateCondition, GatePredicateWitness) {
         let env_root = [tag; 32];
         let goal_expr_hash = [tag.wrapping_add(0x40); 32];
         let proof_transcript = vec![0xA5, tag, 0x5A, 0x01, 0x02, 0x03];
-        let expected_cert_digest =
+        let mut rng = XofRng::from_seed([tag.wrapping_add(0x17); 32]);
+        let (kernel_pk, kernel_sk) = PqSecretKey::keygen_with_rng(
+            PqAdaptorParams::new(SecurityTier::Everyday80),
+            &mut rng,
+        )
+        .expect("kernel keygen");
+        let required_vk_or_cert_anchor = GatePredicateWitness::vk_anchor_digest(&kernel_pk);
+        let cert_digest =
             GatePredicateWitness::theorem_cert_digest(&env_root, &goal_expr_hash, &proof_transcript);
+        let kernel_sig = pq_sign(&kernel_sk, &cert_digest).expect("kernel sign");
         (
             GateCondition::TheoremVerified {
                 env_root,
                 goal_expr_hash,
+                required_vk_or_cert_anchor,
             },
             GatePredicateWitness::TheoremCertificate {
                 proof_transcript,
-                expected_cert_digest,
+                kernel_attestation: Some((kernel_pk, kernel_sig)),
             },
         )
     }
 
     #[test]
-    fn dealer_free_dkg_and_gated_release_across_2of3_3of5_5of8() {
+    fn dealer_free_dkg_and_gated_release_across_2of2_2of3_3of5_5of8() {
         for (t, n, active) in [
-            (2usize, 3usize, vec![0usize, 2]),
+            (2usize, 2usize, vec![0usize, 1]),
+            (2, 3, vec![0, 2]),
             (3, 5, vec![1, 3, 4]),
             (5, 8, vec![0, 2, 3, 5, 7]),
         ] {
@@ -1770,7 +2402,31 @@ mod tests {
         let web_cond = GateCondition::AttestedWebFact {
             notary_quorum_root: [0x77; 32],
             predicate_digest: [0x88; 32],
+            required_notary_anchor: [0x99; 32],
         };
+
+        // C1 regression: empty `[]` and bogus `[0x00]` transcripts MUST be rejected!
+        let bogus_zero_witness = GatePredicateWitness::TheoremCertificate {
+            proof_transcript: vec![0x00],
+            kernel_attestation: None,
+        };
+        let empty_witness = GatePredicateWitness::TheoremCertificate {
+            proof_transcript: Vec::new(),
+            kernel_attestation: None,
+        };
+        assert!(!bogus_zero_witness.verify_for(&params, &cond_a));
+        assert!(!empty_witness.verify_for(&params, &cond_a));
+        assert_eq!(
+            release_partial_share_os(&params, &shares[0], &cond_a, &bogus_zero_witness),
+            Err(GateReleaseError::PredicateUnsatisfied)
+        );
+        // Custom verifier callback rejection check.
+        let strict_params =
+            params.clone().with_predicate_verifier(Arc::new(|_, _| false));
+        assert_eq!(
+            release_partial_share_os(&strict_params, &shares[0], &cond_a, &witness_a),
+            Err(GateReleaseError::PredicateUnsatisfied)
+        );
 
         // Witness for theorem A cannot satisfy theorem B or web-fact condition.
         assert_eq!(
@@ -1822,25 +2478,49 @@ mod tests {
         let (cond, witness) = sample_theorem_gate(0x55);
 
         let p1 = release_partial_share_os(&params, &shares[1], &cond, &witness).unwrap();
-        let mut p3_corrupt =
-            release_partial_share_os(&params, &shares[3], &cond, &witness).unwrap();
+        let p3_base = release_partial_share_os(&params, &shares[3], &cond, &witness).unwrap();
         let p4 = release_partial_share_os(&params, &shares[4], &cond, &witness).unwrap();
 
-        // Case 1: Seat 3 shifts `z_s[0]` by 1 (still tiny norm, violates linear `abort_key_3` check!).
-        p3_corrupt.z_s[0].0[0] += Fp::ONE;
+        // M2 anti-framing regression: unauthenticated third-party tampering of seat 3's share MUST
+        // return `UnauthenticatedPartialShare { claimed_seat: 3 }` and NEVER frame honest seat 3!
+        let mut p3_framed = p3_base.clone();
+        p3_framed.z_s[0].0[0] += Fp::ONE;
+        assert_eq!(
+            aggregate_condition_key(&params, &mpk, &cond, &[p4.clone(), p3_framed, p1.clone()]),
+            Err(GateReleaseError::UnauthenticatedPartialShare { claimed_seat: 3 })
+        );
+
+        // Case 1: Malicious seat 3 signs a shifted `z_s[0] + 1` with its own `auth_sk` -> pinpoints `culprit: 3`!
+        let mut rng = XofRng::from_seed([0x3A; 32]);
+        let mut z_s_bad = p3_base.z_s.clone();
+        z_s_bad[0].0[0] += Fp::ONE;
+        let p3_corrupt = shares[3]
+            .sign_partial_payload_with_rng(&params, cond.gate_id(), z_s_bad, p3_base.z_e.clone(), &mut rng)
+            .unwrap();
         assert_eq!(
             aggregate_condition_key(&params, &mpk, &cond, &[p4.clone(), p3_corrupt, p1.clone()]),
             Err(GateReleaseError::IdentifiableAbort { culprit: 3 })
         );
 
-        // Case 2: Seat 4 inflates `z_e` beyond `max_partial_z_e_norm` (norm-bound abort!).
-        let mut p4_huge = p4;
-        p4_huge.z_e[0].0[0] = fp_from_signed((params.max_partial_z_e_norm as i64) + 5);
-        let p3_honest = release_partial_share_os(&params, &shares[3], &cond, &witness).unwrap();
+        // Case 2: Malicious seat 4 signs an inflated `z_e` beyond `max_partial_z_e_norm` -> pinpoints `culprit: 4`!
+        let mut z_e_huge = p4.z_e.clone();
+        z_e_huge[0].0[0] = fp_from_signed((params.max_partial_z_e_norm as i64) + 5);
+        let p4_huge = shares[4]
+            .sign_partial_payload_with_rng(&params, cond.gate_id(), p4.z_s.clone(), z_e_huge, &mut rng)
+            .unwrap();
         assert_eq!(
-            aggregate_condition_key(&params, &mpk, &cond, &[p1, p3_honest, p4_huge]),
+            aggregate_condition_key(&params, &mpk, &cond, &[p1, p3_base, p4_huge]),
             Err(GateReleaseError::IdentifiableAbort { culprit: 4 })
         );
+
+        // M8 & H1 regression: Debug redacts secret shares, and distinct gate supports do not collide across 2048 gates.
+        assert!(format!("{:?}", shares[0]).contains("<redacted>"));
+        let mut seen_supports = std::collections::BTreeSet::new();
+        for idx in 0..2048u32 {
+            let mut gid = [0u8; 32];
+            gid[..4].copy_from_slice(&idx.to_le_bytes());
+            assert!(seen_supports.insert(params.cover_free_support(&gid)));
+        }
     }
 
     #[test]
@@ -1856,6 +2536,11 @@ mod tests {
             [0x42u8; 32],
         )
         .expect("expander ramp setup");
+        // H2 regression: no unauthorized coalition of size `<= privacy_threshold` can certify reconstruction!
+        assert_eq!(
+            params.sharing.reconstruction_weights(&[0, 1, 2]),
+            Err(GateReleaseError::InsufficientOrInvalidQuorum)
+        );
         let (mpk, shares) = run_dealer_free_dkg_os(&params).expect("expander DKG");
         let (cond, witness) = sample_theorem_gate(0x99);
         let ct = encrypt_offline_os(&params, &mpk, &cond, b"SEC lossless-expander ramp unlock")
