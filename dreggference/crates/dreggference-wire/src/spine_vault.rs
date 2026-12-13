@@ -72,11 +72,13 @@ pub const SEED_ZK_SPINE_VAULT: &[u8] = b"zk_spine_vault";
 pub const SEED_SPINE_TIP: &[u8] = b"spine_tip";
 pub const SEED_SPINE_CHALLENGE: &[u8] = b"spine_challenge";
 pub const SEED_SPINE_PAYOUT_NF: &[u8] = b"spine_payout_nf";
+pub const SEED_SPINE_DOMAIN_CAP: &[u8] = b"spine_domain_cap";
 
 pub const SPINE_VAULT_DISC: [u8; 8] = *b"DRGSPV02";
 pub const SPINE_TIP_DISC: [u8; 8] = *b"DRGSPT04";
 pub const SPINE_CHALLENGE_DISC: [u8; 8] = *b"DRGSPC01";
 pub const SPINE_PAYOUT_DISC: [u8; 8] = *b"DRGSPN01";
+pub const SPINE_DOMAIN_CAP_DISC: [u8; 8] = *b"DRGDOM01";
 
 /// Lanes of a block (`dsig_sheetpan::stmt::BATCH_LANES`).
 pub const SPINE_LANES: usize = 64;
@@ -127,7 +129,7 @@ pub mod outbox_rail {
 /// Largest key of the nullifier tree.
 pub const NFT_KEY_MAX: [u8; 32] = [0xFF; 32];
 
-/// Instruction opcodes (`80..=90`).
+/// Instruction opcodes (`80..=92`).
 pub mod ix {
     pub const INIT_ZK_SPINE_VAULT: u8 = 80;
     pub const ASSERT_SPINE_TIP: u8 = 81;
@@ -141,7 +143,19 @@ pub mod ix {
     pub const FINALIZE_SPINE_TIP: u8 = 87;
     pub const CLAIM_ZK_SPINE_OUTBOX: u8 = 88;
     pub const CLOSE_SPINE_CHALLENGE: u8 = 89;
+    /// Upfront post-quantum validity settlement (`PikkuFold` / `DagPcd` `PQVERF02` receipt verified
+    /// in the same instruction: `0` challenge window, `0` asserter bond, `0` watcher-censorship risk,
+    /// enforcing non-zero sentinels and pessimistic per-domain balance caps).
+    pub const SETTLE_SPINE_TIP_VERIFIED: u8 = 91;
+    /// Deposit native SOL into a `ZkSpineVault` credited to an external domain's pessimistic
+    /// [`super::DomainBalanceSheet`] (`[SEED_SPINE_DOMAIN_CAP, vault, domain_id_le8, asset]`).
+    pub const DEPOSIT_DOMAIN_INFLOW: u8 = 92;
 }
+
+/// Top-level opcode alias for upfront validity settlement (`91`).
+pub const OP_SETTLE_SPINE_TIP_VERIFIED: u8 = ix::SETTLE_SPINE_TIP_VERIFIED;
+/// Top-level opcode alias for pessimistic per-domain inflow recording (`92`).
+pub const OP_DEPOSIT_DOMAIN_INFLOW: u8 = ix::DEPOSIT_DOMAIN_INFLOW;
 
 /// Account lists.
 pub mod accounts {
@@ -193,6 +207,22 @@ pub mod accounts {
     pub const CLAIM_RECIPIENT: usize = 4;
     pub const CLAIM_ZK_VERIFIER: usize = 5;
     pub const CLAIM_SYSTEM: usize = 6;
+    /// `SETTLE_SPINE_TIP_VERIFIED`:
+    /// - Zero-payout tip (`4`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier]`.
+    /// - Paying tip (`5`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier, domain_cap (w)]`.
+    pub const SETTLE_VERIFIED_BASE_LEN: usize = 4;
+    pub const SETTLE_VERIFIED_CAP_LEN: usize = 5;
+    pub const SETTLE_SETTLER: usize = 0;
+    pub const SETTLE_ZK_STAGE: usize = 1;
+    pub const SETTLE_VAULT: usize = 2;
+    pub const SETTLE_ZK_VERIFIER: usize = 3;
+    pub const SETTLE_DOMAIN_CAP: usize = 4;
+    /// `DEPOSIT_DOMAIN_INFLOW`: `[depositor (signer, w), vault (w), domain_cap (w), system]`.
+    pub const DEPOSIT_DOMAIN_LEN: usize = 4;
+    pub const DEPOSIT_DOMAIN_DEPOSITOR: usize = 0;
+    pub const DEPOSIT_DOMAIN_VAULT: usize = 1;
+    pub const DEPOSIT_DOMAIN_CAP: usize = 2;
+    pub const DEPOSIT_DOMAIN_SYSTEM: usize = 3;
 }
 
 /// Why a spine instruction is refused.
@@ -213,6 +243,10 @@ pub enum SpineError {
     UnprovenPayout,
     /// The payout exceeds the vault's finalized liability or its spendable lamports.
     LiabilityExceeded,
+    /// External domain attempted to authorize outflows exceeding its cumulative verified inflows.
+    DomainCapExceeded,
+    /// Rejected zero sentinel (`tip_root == 0`, `statements_root == 0`, etc.; Nomad regression guard).
+    ZeroSentinel,
     Overflow,
 }
 
@@ -235,6 +269,8 @@ const NFT_NODE_DOMAIN: &[u8] = b"DRGSPNFT/NODE/v1";
 const NFT_STATE_DOMAIN: &[u8] = b"DRGSPNFT/STATE/v1";
 const PAYOUT_SEED_DOMAIN: &[u8] = b"DRGSPV01/PAYOUT/v1";
 const PAYOUT_BINDING_DOMAIN: &[u8] = b"DRGSPV01/PAYBIND/v1";
+const VALIDITY_STMT_DOMAIN: &[u8] = b"DRGSPT05/VALIDITY/STMT/v1";
+const PKF_STMT_DOMAIN: &[u8] = b"PQPKF1/STMT/v1";
 
 /// `keccak256(parts[0] || parts[1] || ...)` over at most `384` bytes, `sol_keccak256` on-chain.
 fn keccak_cat(parts: &[&[u8]]) -> [u8; 32] {
@@ -652,12 +688,18 @@ impl ZkSpineVault {
     pub fn admit_tip(&self, fields: &SpineTipFields, spendable: u64) -> Result<(), SpineError> {
         let next = self.finalized_height.checked_add(1).ok_or(SpineError::Overflow)?;
         let capacity = outbox_capacity(self.rules.outbox_rail).ok_or(SpineError::InvalidAccount)?;
+        if is_zero(&fields.tip_root)
+            || is_zero(&fields.prev_tip_root)
+            || is_zero(&fields.outbox_root)
+            || is_zero(&fields.nft_root)
+            || is_zero(&fields.agent_state_root)
+        {
+            return Err(SpineError::ZeroSentinel);
+        }
         if self.pending_tip_seq != 0
             || fields.height != next
             || !ct_eq(&fields.prev_tip_root, &self.finalized_tip_root)
             || !ct_eq(&fields.prev_agent_state_root, &self.finalized_agent_state_root)
-            || is_zero(&fields.outbox_root)
-            || is_zero(&fields.agent_state_root)
             || ct_eq(&fields.agent_state_root, &fields.prev_agent_state_root)
             || fields.outbox_count < self.finalized_outbox_count
             || fields.outbox_count > capacity
@@ -671,6 +713,28 @@ impl ZkSpineVault {
         if owed > spendable {
             return Err(SpineError::InvalidTip);
         }
+        Ok(())
+    }
+
+    /// Immediately finalize a cryptographically validity-proven tip (`OP_SETTLE_SPINE_TIP_VERIFIED`)
+    /// with `0` challenge window, `0` asserter bond, and `0` pending tip PDA.
+    pub fn finalize_verified(&mut self, fields: &SpineTipFields, spendable: u64) -> Result<(), SpineError> {
+        self.admit_tip(fields, spendable)?;
+        if !fields.root_matches() {
+            return Err(SpineError::InvalidTip);
+        }
+        self.finalized_height = fields.height;
+        self.finalized_tip_root = fields.tip_root;
+        self.finalized_outbox_root = fields.outbox_root;
+        self.finalized_nft_root = fields.nft_root;
+        self.finalized_agent_state_root = fields.agent_state_root;
+        self.finalized_outbox_count = fields.outbox_count;
+        self.outbox_ring[(fields.height % SPINE_OUTBOX_RING as u64) as usize] = fields.outbox_root;
+        self.outbox_liability = self
+            .outbox_liability
+            .checked_add(fields.payouts_total)
+            .ok_or(SpineError::Overflow)?;
+        self.next_tip_seq = self.next_tip_seq.checked_add(1).ok_or(SpineError::Overflow)?;
         Ok(())
     }
 
@@ -2305,6 +2369,343 @@ impl SpineBlock {
     }
 }
 
+// =================================================================================================
+// Upfront PQ Validity Settlement (`OP_SETTLE_SPINE_TIP_VERIFIED`) & Pessimistic Per-Domain Caps
+// =================================================================================================
+
+/// Pessimistic per-domain balance sheet PDA (`DRGDOM01`), addressed at
+/// `[SEED_SPINE_DOMAIN_CAP, vault, domain_id_le8, asset]`.
+///
+/// Guarantees blast-radius containment: no external domain/chain (`domain_id`) can ever authorize
+/// outflows exceeding its own cumulative verified inflows (`cumulative_outflows + net_deposited ==
+/// cumulative_inflows`, `cumulative_outflows <= cumulative_inflows`), even if another domain holds
+/// large reserves in the same vault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomainBalanceSheet {
+    pub vault: [u8; 32],
+    pub domain_id: u64,
+    pub asset: [u8; 32],
+    pub cumulative_inflows: u64,
+    pub cumulative_outflows: u64,
+    pub net_deposited: u64,
+    pub bump: u8,
+}
+
+impl DomainBalanceSheet {
+    pub const LEN: usize = 8 + 32 + 8 + 32 + 8 + 8 + 8 + 1;
+
+    pub const fn new(vault: [u8; 32], domain_id: u64, asset: [u8; 32], bump: u8) -> Self {
+        Self {
+            vault,
+            domain_id,
+            asset,
+            cumulative_inflows: 0,
+            cumulative_outflows: 0,
+            net_deposited: 0,
+            bump,
+        }
+    }
+
+    pub fn credit_inflow(&mut self, amount: u64) -> Result<(), SpineError> {
+        if self.domain_id == 0 || amount == 0 {
+            return Err(SpineError::InvalidAccount);
+        }
+        self.cumulative_inflows = self
+            .cumulative_inflows
+            .checked_add(amount)
+            .ok_or(SpineError::Overflow)?;
+        self.net_deposited = self
+            .net_deposited
+            .checked_add(amount)
+            .ok_or(SpineError::Overflow)?;
+        Ok(())
+    }
+
+    pub fn debit_outflow(&mut self, amount: u64) -> Result<(), SpineError> {
+        if self.domain_id == 0 {
+            return Err(SpineError::InvalidAccount);
+        }
+        if amount > self.net_deposited {
+            return Err(SpineError::DomainCapExceeded);
+        }
+        self.net_deposited -= amount;
+        self.cumulative_outflows = self
+            .cumulative_outflows
+            .checked_add(amount)
+            .ok_or(SpineError::Overflow)?;
+        Ok(())
+    }
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        let d = dst.get_mut(..Self::LEN)?;
+        d[..8].copy_from_slice(&SPINE_DOMAIN_CAP_DISC);
+        d[8..40].copy_from_slice(&self.vault);
+        d[40..48].copy_from_slice(&self.domain_id.to_le_bytes());
+        d[48..80].copy_from_slice(&self.asset);
+        d[80..88].copy_from_slice(&self.cumulative_inflows.to_le_bytes());
+        d[88..96].copy_from_slice(&self.cumulative_outflows.to_le_bytes());
+        d[96..104].copy_from_slice(&self.net_deposited.to_le_bytes());
+        d[104] = self.bump;
+        Some(())
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::LEN || src[..8] != SPINE_DOMAIN_CAP_DISC {
+            return None;
+        }
+        let s = Self {
+            vault: rd32(src, 8),
+            domain_id: rd64(src, 40),
+            asset: rd32(src, 48),
+            cumulative_inflows: rd64(src, 80),
+            cumulative_outflows: rd64(src, 88),
+            net_deposited: rd64(src, 96),
+            bump: src[104],
+        };
+        (s.domain_id != 0 && s.cumulative_outflows.checked_add(s.net_deposited) == Some(s.cumulative_inflows))
+            .then_some(s)
+    }
+}
+
+/// `DEPOSIT_DOMAIN_INFLOW` (`92`) arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepositDomainInflowArgs {
+    pub domain_id: u64,
+    pub amount_lamports: u64,
+}
+
+impl DepositDomainInflowArgs {
+    pub const BODY_LEN: usize = 16;
+
+    pub fn encode(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut o = [0u8; 1 + Self::BODY_LEN];
+        o[0] = ix::DEPOSIT_DOMAIN_INFLOW;
+        o[1..9].copy_from_slice(&self.domain_id.to_le_bytes());
+        o[9..17].copy_from_slice(&self.amount_lamports.to_le_bytes());
+        o
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        Some(Self {
+            domain_id: rd64(body, 0),
+            amount_lamports: rd64(body, 8),
+        })
+    }
+}
+
+/// How the upfront `PQVERF02` receipt commits to the settled [`SpineTipFields`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ValidityReceiptMode {
+    /// Direct `DagPcd` / `SLBZ` validity receipt whose `statements_root` is
+    /// [`spine_tip_validity_statements_root`].
+    DirectValidity = 0,
+    /// `PikkuFold` `PKA1` accumulator receipt from `dsig-solana-sbf` (`PQPKF1/STMT/v1`) binding
+    /// `bps2_bind_digest = spine_tip_validity_statements_root(...)`.
+    PikkuFoldAccum = 1,
+}
+
+impl ValidityReceiptMode {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::DirectValidity),
+            1 => Some(Self::PikkuFoldAccum),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical domain-separated validity binding digest for a `SpineTipFields` transition:
+/// `keccak256("DRGSPT05/VALIDITY/STMT/v1" || vault || spine_id || fields || source_domain_id_le8)`.
+pub fn spine_tip_validity_statements_root(
+    vault: &[u8; 32],
+    spine_id: &[u8; 32],
+    fields: &SpineTipFields,
+    source_domain_id: u64,
+) -> [u8; 32] {
+    let fb = fields.to_bytes();
+    keccak_cat(&[
+        VALIDITY_STMT_DOMAIN,
+        vault,
+        spine_id,
+        &fb,
+        &source_domain_id.to_le_bytes(),
+    ])
+}
+
+/// Canonical `PQVERF02` `statements_root` emitted by `dsig-solana-sbf` after a verified
+/// `PikkuFold` crank whose `bps2_bind_digest` is [`spine_tip_validity_statements_root`].
+pub fn spine_tip_pikkufold_statements_root(
+    vault: &[u8; 32],
+    spine_id: &[u8; 32],
+    fields: &SpineTipFields,
+    source_domain_id: u64,
+    epoch_after: u32,
+    b_acc_after: u64,
+    cm_acc_digest: &[u8; 32],
+    u_acc_digest: &[u8; 32],
+) -> [u8; 32] {
+    let bps2_bind = spine_tip_validity_statements_root(vault, spine_id, fields, source_domain_id);
+    keccak_cat(&[
+        PKF_STMT_DOMAIN,
+        &epoch_after.to_le_bytes(),
+        &b_acc_after.to_le_bytes(),
+        cm_acc_digest,
+        u_acc_digest,
+        &bps2_bind,
+    ])
+}
+
+/// `SETTLE_SPINE_TIP_VERIFIED` (`91`) instruction payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettleSpineTipVerifiedArgs {
+    pub fields: SpineTipFields,
+    pub validity_vk_digest: [u8; 32],
+    pub vk_index: u8,
+    pub vk_path: [[u8; 32]; ADMITTED_VK_DEPTH],
+    pub source_domain_id: u64,
+    pub receipt_mode: ValidityReceiptMode,
+    /// Minimum accepted `PQVERF02` security tier (`1` = `Everyday80`, `2` = `Standard128`).
+    pub min_tier: u8,
+    /// Only used when `receipt_mode == PikkuFoldAccum` (must be zero in `DirectValidity`).
+    pub pkf_epoch_after: u32,
+    pub pkf_b_acc_after: u64,
+    pub pkf_cm_acc_digest: [u8; 32],
+    pub pkf_u_acc_digest: [u8; 32],
+}
+
+impl SettleSpineTipVerifiedArgs {
+    pub const BODY_LEN: usize =
+        SpineTipFields::LEN + 32 + 1 + 32 * ADMITTED_VK_DEPTH + 8 + 1 + 1 + 4 + 8 + 32 + 32;
+
+    pub fn encode(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut o = [0u8; 1 + Self::BODY_LEN];
+        o[0] = ix::SETTLE_SPINE_TIP_VERIFIED;
+        let mut at = 1;
+        o[at..at + SpineTipFields::LEN].copy_from_slice(&self.fields.to_bytes());
+        at += SpineTipFields::LEN;
+        o[at..at + 32].copy_from_slice(&self.validity_vk_digest);
+        at += 32;
+        o[at] = self.vk_index;
+        at += 1;
+        for sib in &self.vk_path {
+            o[at..at + 32].copy_from_slice(sib);
+            at += 32;
+        }
+        o[at..at + 8].copy_from_slice(&self.source_domain_id.to_le_bytes());
+        at += 8;
+        o[at] = self.receipt_mode as u8;
+        o[at + 1] = self.min_tier;
+        at += 2;
+        o[at..at + 4].copy_from_slice(&self.pkf_epoch_after.to_le_bytes());
+        at += 4;
+        o[at..at + 8].copy_from_slice(&self.pkf_b_acc_after.to_le_bytes());
+        at += 8;
+        o[at..at + 32].copy_from_slice(&self.pkf_cm_acc_digest);
+        at += 32;
+        o[at..at + 32].copy_from_slice(&self.pkf_u_acc_digest);
+        o
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        let mut at = 0;
+        let fields = SpineTipFields::from_bytes(&body[at..at + SpineTipFields::LEN])?;
+        at += SpineTipFields::LEN;
+        let validity_vk_digest = rd32(body, at);
+        at += 32;
+        let vk_index = body[at];
+        at += 1;
+        let mut vk_path = [[0u8; 32]; ADMITTED_VK_DEPTH];
+        for sib in vk_path.iter_mut() {
+            *sib = rd32(body, at);
+            at += 32;
+        }
+        let source_domain_id = rd64(body, at);
+        at += 8;
+        let receipt_mode = ValidityReceiptMode::from_u8(body[at])?;
+        let min_tier = body[at + 1];
+        at += 2;
+        let pkf_epoch_after = rd32u(body, at);
+        at += 4;
+        let pkf_b_acc_after = rd64(body, at);
+        at += 8;
+        let pkf_cm_acc_digest = rd32(body, at);
+        at += 32;
+        let pkf_u_acc_digest = rd32(body, at);
+        Some(Self {
+            fields,
+            validity_vk_digest,
+            vk_index,
+            vk_path,
+            source_domain_id,
+            receipt_mode,
+            min_tier,
+            pkf_epoch_after,
+            pkf_b_acc_after,
+            pkf_cm_acc_digest,
+            pkf_u_acc_digest,
+        })
+    }
+
+    /// Derive the deterministic expected `PQVERF02` `statements_root` on-chain (rejecting zero
+    /// sentinels or malformed `PikkuFoldAccum` metadata).
+    pub fn expected_statements_root(
+        &self,
+        vault: &[u8; 32],
+        spine_id: &[u8; 32],
+    ) -> Result<[u8; 32], SpineError> {
+        if is_zero(&self.validity_vk_digest)
+            || is_zero(&self.fields.tip_root)
+            || is_zero(&self.fields.outbox_root)
+            || is_zero(&self.fields.nft_root)
+            || is_zero(&self.fields.agent_state_root)
+        {
+            return Err(SpineError::ZeroSentinel);
+        }
+        let stmts = match self.receipt_mode {
+            ValidityReceiptMode::DirectValidity => {
+                if self.pkf_epoch_after != 0
+                    || self.pkf_b_acc_after != 0
+                    || !is_zero(&self.pkf_cm_acc_digest)
+                    || !is_zero(&self.pkf_u_acc_digest)
+                {
+                    return Err(SpineError::InvalidResponse);
+                }
+                spine_tip_validity_statements_root(vault, spine_id, &self.fields, self.source_domain_id)
+            }
+            ValidityReceiptMode::PikkuFoldAccum => {
+                if self.pkf_epoch_after == 0
+                    || self.pkf_b_acc_after == 0
+                    || is_zero(&self.pkf_cm_acc_digest)
+                    || is_zero(&self.pkf_u_acc_digest)
+                {
+                    return Err(SpineError::ZeroSentinel);
+                }
+                spine_tip_pikkufold_statements_root(
+                    vault,
+                    spine_id,
+                    &self.fields,
+                    self.source_domain_id,
+                    self.pkf_epoch_after,
+                    self.pkf_b_acc_after,
+                    &self.pkf_cm_acc_digest,
+                    &self.pkf_u_acc_digest,
+                )
+            }
+        };
+        if is_zero(&stmts) {
+            return Err(SpineError::ZeroSentinel);
+        }
+        Ok(stmts)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2989,5 +3390,87 @@ mod tests {
         assert_eq!(OutboxPayoutClaim { outbox_root: [0x12; 32], ..claim }.note(), note);
         let enc = encode_claim_outbox(&claim);
         assert_eq!(decode_claim_outbox(&enc[1..]), Some((claim.outbox_root, claim.amount_lamports, claim.payout_nonce)));
+    }
+
+    #[test]
+    fn upfront_verified_settlement_rejects_zero_sentinels_and_domain_overwithdrawal() {
+        let rules = SpineVaultRules {
+            spine_id: [1; 32],
+            agent_bushel_id: 7,
+            agent_instance_id: 1,
+            verifier_program: [2; 32],
+            outbox_vk_digest: [3; 32],
+            challenge_window_slots: MIN_SPINE_WINDOW_SLOTS,
+            asserter_bond_lamports: MIN_ASSERTER_BOND_LAMPORTS,
+            challenger_bond_lamports: MIN_CHALLENGER_RESPONSE_BOND,
+            genesis_tip_root: [4; 32],
+            admitted_lane_vk_root: [5; 32],
+            genesis_agent_state_root: [6; 32],
+            outbox_rail: outbox_rail::POOL_QUAD,
+        };
+        let mut vault = ZkSpineVault::genesis(rules, 255).unwrap();
+        let mut fields = SpineTipFields {
+            height: 1,
+            prev_tip_root: rules.genesis_tip_root,
+            tip_root: [0u8; 32],
+            outbox_root: [0xAA; 32],
+            nft_root: [0xBB; 32],
+            receipts_commitment: [0xCC; 32],
+            lane_vk_commitment: [0xDD; 32],
+            prev_agent_state_root: rules.genesis_agent_state_root,
+            agent_state_root: [0xEE; 32],
+            payouts_total: 500,
+            outbox_count: 1,
+        };
+        // Nomad confirmAt[0x00..00] regression: tip_root == 0 MUST be rejected with ZeroSentinel!
+        assert_eq!(vault.finalize_verified(&fields, 10_000), Err(SpineError::ZeroSentinel));
+
+        // Valid non-zero tip settles immediately with 0 challenge window!
+        fields.tip_root = spine_tip_root(&fields);
+        let mut dom1 = DomainBalanceSheet::new(VAULT, 1, [0u8; 32], 254);
+        dom1.credit_inflow(400).unwrap();
+        // Domain 1 only deposited 400 -> trying to settle 500 MUST fail with DomainCapExceeded!
+        assert_eq!(dom1.debit_outflow(500), Err(SpineError::DomainCapExceeded));
+        assert_eq!(dom1.net_deposited, 400);
+        // Topping up +200 -> 600 net -> debit 500 succeeds cleanly, leaving 100 net!
+        dom1.credit_inflow(200).unwrap();
+        dom1.debit_outflow(500).unwrap();
+        assert_eq!((dom1.cumulative_inflows, dom1.cumulative_outflows, dom1.net_deposited), (600, 500, 100));
+
+        // Pack/unpack roundtrip of DomainBalanceSheet
+        let mut buf = [0u8; DomainBalanceSheet::LEN];
+        dom1.pack(&mut buf).unwrap();
+        assert_eq!(DomainBalanceSheet::unpack(&buf), Some(dom1));
+
+        // Upfront finalize promotes height immediately with pending_tip_seq == 0!
+        vault.finalize_verified(&fields, 10_000).unwrap();
+        assert_eq!(vault.finalized_height, 1);
+        assert_eq!(vault.finalized_tip_root, fields.tip_root);
+        assert_eq!(vault.outbox_liability, 500);
+        assert_eq!(vault.pending_tip_seq, 0);
+        assert!(vault.knows_outbox_root(&fields.outbox_root));
+
+        // SettleSpineTipVerifiedArgs encode/decode + PikkuFoldAccum statement binding roundtrip
+        let args = SettleSpineTipVerifiedArgs {
+            fields,
+            validity_vk_digest: [0x99; 32],
+            vk_index: 0,
+            vk_path: [[0x11; 32]; ADMITTED_VK_DEPTH],
+            source_domain_id: 1,
+            receipt_mode: ValidityReceiptMode::PikkuFoldAccum,
+            min_tier: 2,
+            pkf_epoch_after: 1,
+            pkf_b_acc_after: 18 * 64,
+            pkf_cm_acc_digest: [0x22; 32],
+            pkf_u_acc_digest: [0x33; 32],
+        };
+        let enc_args = args.encode();
+        assert_eq!(enc_args[0], OP_SETTLE_SPINE_TIP_VERIFIED);
+        assert_eq!(SettleSpineTipVerifiedArgs::decode(&enc_args[1..]), Some(args));
+        let stmts = args.expected_statements_root(&VAULT, &rules.spine_id).unwrap();
+        assert_ne!(stmts, [0u8; 32]);
+        let mut zero_vk = args;
+        zero_vk.validity_vk_digest = [0u8; 32];
+        assert_eq!(zero_vk.expected_statements_root(&VAULT, &rules.spine_id), Err(SpineError::ZeroSentinel));
     }
 }

@@ -15,16 +15,19 @@
 
 use dreggference_wire::anon_pool::{
     check_zk_receipt_min_tier, ZK_OP_FINALIZE_EPHEMERAL_CLOSE, ZK_RECEIPT_TIER,
+    ZK_RECEIPT_TIER_STANDARD128,
 };
-use dreggference_wire::protocol::DreggError;
+use dreggference_wire::protocol::{DreggError, NATIVE_SOL_MINT};
 use dreggference_wire::scan_slash::ScanEvidenceHeader;
 use dreggference_wire::spine_outbox::{decode_spine_claim_body, SpineOutboxClaim};
 use dreggference_wire::spine_vault::{
     accounts as acc, decode_claim_outbox, object_lane_obligation, outbox_rail, spine_slash_split,
-    tip_status, verify_header_fold, verify_nft_gap_step, verify_outbox_append_step, FaultKind,
-    InitSpineVaultArgs, ObjectLaneAnswer, OutboxPayoutClaim, SpineChallenge, SpineError,
-    SpinePayoutRecord, SpineTipAssertion, SpineTipFields, ZkSpineVault, SEED_SPINE_CHALLENGE,
-    SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP, SEED_ZK_SPINE_VAULT, SPINE_FAULT_CODES,
+    tip_status, verify_header_fold, verify_nft_gap_step, verify_outbox_append_step,
+    DepositDomainInflowArgs, DomainBalanceSheet, FaultKind, InitSpineVaultArgs, ObjectLaneAnswer,
+    OutboxPayoutClaim, SettleSpineTipVerifiedArgs, SpineChallenge, SpineError, SpinePayoutRecord,
+    SpineTipAssertion, SpineTipFields, ValidityReceiptMode, ZkSpineVault, SEED_SPINE_CHALLENGE,
+    SEED_SPINE_DOMAIN_CAP, SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP, SEED_ZK_SPINE_VAULT,
+    SPINE_FAULT_CODES,
 };
 use pinocchio::{
     cpi::Seed,
@@ -143,6 +146,32 @@ fn consume_verified_stage(
     statements_root: &[u8; 32],
     refused: SpineError,
 ) -> ProgramResult {
+    consume_verified_stage_min_tier(
+        accounts,
+        writer,
+        stage,
+        verifier,
+        verifier_program,
+        vk_digest,
+        statements_root,
+        ZK_RECEIPT_TIER,
+        refused,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn consume_verified_stage_min_tier(
+    accounts: &[AccountView],
+    writer: usize,
+    stage: usize,
+    verifier: usize,
+    verifier_program: &[u8; 32],
+    vk_digest: &[u8; 32],
+    statements_root: &[u8; 32],
+    min_tier: u8,
+    refused: SpineError,
+) -> ProgramResult {
     let verifier_account = &accounts[verifier];
     if verifier_account.address().as_array() != verifier_program {
         return Err(serr(refused));
@@ -167,7 +196,7 @@ fn consume_verified_stage(
         verifier_program,
         vk_digest,
         statements_root,
-        ZK_RECEIPT_TIER,
+        min_tier,
         returned.program_id().as_array(),
         returned.as_slice(),
     )
@@ -756,4 +785,193 @@ pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body
         .pack(&mut writable_data(&mut accounts[acc::CLAIM_PAYOUT_NF])?)
         .ok_or(invalid())?;
     store_vault(&mut accounts[acc::CLAIM_VAULT], &vault)
+}
+
+// -------------------------------------------------------------------------------------------------
+// DEPOSIT_DOMAIN_INFLOW (92) — Pessimistic Per-Domain Balance Sheet Accounting
+// -------------------------------------------------------------------------------------------------
+
+fn load_domain_cap(
+    account: &AccountView,
+    program: &Address,
+    vault: &[u8; 32],
+    domain_id: u64,
+    asset: &[u8; 32],
+) -> Result<DomainBalanceSheet, ProgramError> {
+    require_program_owned(account, program)?;
+    let cap = DomainBalanceSheet::unpack(&account.try_borrow()?).ok_or(invalid())?;
+    if &cap.vault != vault || cap.domain_id != domain_id || &cap.asset != asset {
+        return Err(invalid());
+    }
+    let dom_le = domain_id.to_le_bytes();
+    check_bump(account, program, &[SEED_SPINE_DOMAIN_CAP, vault, &dom_le, asset], cap.bump)?;
+    Ok(cap)
+}
+
+/// `DEPOSIT_DOMAIN_INFLOW` (`92`), body [`DepositDomainInflowArgs`]:
+/// `[depositor (signer, w), vault (w), domain_cap (w), system]`.
+///
+/// Transfers `amount_lamports` into `vault` and credits the external domain's pessimistic
+/// [`DomainBalanceSheet`] PDA (creating it on first inflow for that `(vault, domain_id, NATIVE_SOL)`).
+#[inline(never)]
+pub(crate) fn deposit_domain_inflow(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != acc::DEPOSIT_DOMAIN_LEN {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let args = DepositDomainInflowArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[acc::DEPOSIT_DOMAIN_DEPOSITOR].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if args.domain_id == 0 || args.amount_lamports == 0 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let _vault = load_vault(&accounts[acc::DEPOSIT_DOMAIN_VAULT], program)?;
+    distinct(
+        accounts,
+        &[acc::DEPOSIT_DOMAIN_DEPOSITOR, acc::DEPOSIT_DOMAIN_VAULT, acc::DEPOSIT_DOMAIN_CAP],
+    )?;
+    let vault_key = *accounts[acc::DEPOSIT_DOMAIN_VAULT].address().as_array();
+    let dom_le = args.domain_id.to_le_bytes();
+    let bump = verify_pda(
+        accounts[acc::DEPOSIT_DOMAIN_CAP].address(),
+        &[SEED_SPINE_DOMAIN_CAP, &vault_key, &dom_le, &NATIVE_SOL_MINT],
+        program,
+    )?;
+    let mut cap = if accounts[acc::DEPOSIT_DOMAIN_CAP].data_len() == 0 {
+        let bump_s = [bump];
+        create_pda_account(
+            &accounts[acc::DEPOSIT_DOMAIN_DEPOSITOR],
+            &accounts[acc::DEPOSIT_DOMAIN_CAP],
+            DomainBalanceSheet::LEN,
+            program,
+            &[
+                Seed::from(SEED_SPINE_DOMAIN_CAP),
+                Seed::from(&vault_key[..]),
+                Seed::from(&dom_le[..]),
+                Seed::from(&NATIVE_SOL_MINT[..]),
+                Seed::from(&bump_s),
+            ],
+        )?;
+        DomainBalanceSheet::new(vault_key, args.domain_id, NATIVE_SOL_MINT, bump)
+    } else {
+        load_domain_cap(
+            &accounts[acc::DEPOSIT_DOMAIN_CAP],
+            program,
+            &vault_key,
+            args.domain_id,
+            &NATIVE_SOL_MINT,
+        )?
+    };
+    Transfer {
+        from: &accounts[acc::DEPOSIT_DOMAIN_DEPOSITOR],
+        to: &accounts[acc::DEPOSIT_DOMAIN_VAULT],
+        lamports: args.amount_lamports,
+    }
+    .invoke()?;
+    cap.credit_inflow(args.amount_lamports).map_err(serr)?;
+    cap.pack(&mut writable_data(&mut accounts[acc::DEPOSIT_DOMAIN_CAP])?)
+        .ok_or(invalid())
+}
+
+// -------------------------------------------------------------------------------------------------
+// SETTLE_SPINE_TIP_VERIFIED (91) — Upfront PQ Validity Settlement (0 Challenge Window!)
+// -------------------------------------------------------------------------------------------------
+
+/// Separate `#[inline(never)]` frame for decoding [`SettleSpineTipVerifiedArgs`] and verifying
+/// the upfront `PQVERF02` receipt (`PikkuFold` / `DagPcd`) so every SBF stack frame stays `< 2 KiB`.
+#[inline(never)]
+fn verify_upfront_tip_receipt(
+    accounts: &[AccountView],
+    vault_key: &[u8; 32],
+    vault: &ZkSpineVault,
+    body: &[u8],
+) -> Result<(SpineTipFields, u64), ProgramError> {
+    let args = SettleSpineTipVerifiedArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let statements_root = args
+        .expected_statements_root(vault_key, &vault.rules.spine_id)
+        .map_err(serr)?;
+    if !vault
+        .rules
+        .admits_lane_vk(&args.validity_vk_digest, args.vk_index, &args.vk_path)
+    {
+        return Err(serr(SpineError::InvalidResponse));
+    }
+    let min_tier = match args.receipt_mode {
+        ValidityReceiptMode::PikkuFoldAccum => ZK_RECEIPT_TIER_STANDARD128,
+        ValidityReceiptMode::DirectValidity => args.min_tier.max(ZK_RECEIPT_TIER),
+    };
+    consume_verified_stage_min_tier(
+        accounts,
+        acc::SETTLE_SETTLER,
+        acc::SETTLE_ZK_STAGE,
+        acc::SETTLE_ZK_VERIFIER,
+        &vault.rules.verifier_program,
+        &args.validity_vk_digest,
+        &statements_root,
+        min_tier,
+        SpineError::InvalidResponse,
+    )?;
+    Ok((args.fields, args.source_domain_id))
+}
+
+/// `SETTLE_SPINE_TIP_VERIFIED` (`91`), body [`SettleSpineTipVerifiedArgs`]:
+/// - Zero-payout tip (`4`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier]`
+/// - Paying tip (`5`): `[settler (signer, w), zk_stage (w), vault (w), zk_verifier, domain_cap (w)]`
+///
+/// Verifies a `PQVERF02` (`PikkuFold` / `DagPcd`) validity receipt upfront via the pinned verifier
+/// and promotes the tip **immediately in the same transaction** (`0` challenge window, `0` asserter
+/// bond, `0` watcher-censorship risk), enforcing non-zero sentinels and pessimistic per-domain
+/// balance caps on all outflows.
+#[inline(never)]
+pub(crate) fn settle_tip_verified(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != acc::SETTLE_VERIFIED_BASE_LEN
+        && accounts.len() != acc::SETTLE_VERIFIED_CAP_LEN
+    {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    if !accounts[acc::SETTLE_SETTLER].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    distinct(
+        accounts,
+        &[acc::SETTLE_SETTLER, acc::SETTLE_ZK_STAGE, acc::SETTLE_VAULT],
+    )?;
+    let vault_key = *accounts[acc::SETTLE_VAULT].address().as_array();
+    let mut vault = load_vault(&accounts[acc::SETTLE_VAULT], program)?;
+    let (fields, source_domain_id) =
+        verify_upfront_tip_receipt(accounts, &vault_key, &vault, body)?;
+    let vault_spendable = spendable(&accounts[acc::SETTLE_VAULT])?;
+
+    // Pessimistic per-domain balance sheet: any outflow MUST be backed by cumulative verified
+    // inflows from `source_domain_id` (`payouts_total <= domain_cap.net_deposited`).
+    if fields.payouts_total > 0 {
+        if accounts.len() != acc::SETTLE_VERIFIED_CAP_LEN || source_domain_id == 0 {
+            return Err(serr(SpineError::DomainCapExceeded));
+        }
+        distinct(
+            accounts,
+            &[acc::SETTLE_VAULT, acc::SETTLE_ZK_STAGE, acc::SETTLE_DOMAIN_CAP],
+        )?;
+        let mut cap = load_domain_cap(
+            &accounts[acc::SETTLE_DOMAIN_CAP],
+            program,
+            &vault_key,
+            source_domain_id,
+            &NATIVE_SOL_MINT,
+        )?;
+        cap.debit_outflow(fields.payouts_total).map_err(serr)?;
+        cap.pack(&mut writable_data(&mut accounts[acc::SETTLE_DOMAIN_CAP])?)
+            .ok_or(invalid())?;
+    }
+
+    vault.finalize_verified(&fields, vault_spendable).map_err(serr)?;
+    store_vault(&mut accounts[acc::SETTLE_VAULT], &vault)
 }

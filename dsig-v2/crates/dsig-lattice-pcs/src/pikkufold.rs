@@ -744,15 +744,72 @@ pub fn phi_alpha_ring(coords: &[K8; 32], alpha: K8, tier: SecurityTier) -> K8 {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Zero-dependency `#![no_std]` SHA-256 + `Hash32` trait (plugs straight into Solana `sol_sha256`!)
+// Zero-dependency `#![no_std]` SHA-256 & Ethereum Keccak-256 + `Hash32` trait
 
-/// Pluggable 32-byte SHA-256 hash oracle (`SoftwareSha256` on host, `sol_sha256` syscall on SBF).
+/// Hash oracle mode for `TTRP-PikkuFold` Fiat-Shamir transcripts, commitment digests, and Merkle
+/// bindings:
+/// * `Sha256`: FIPS 180-4 SHA-256 (`SoftwareSha256` on host, `sol_sha256` syscall on Solana SBF).
+/// * `Keccak256`: Ethereum-native 24-round `0x01`-padded `Keccak-f[1600]` (`SoftwareKeccak256` on
+///   host, `30`-gas native `KECCAK256` opcode in Lean-emitted EVM `PikkuFoldVerifier.bin`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PikkuFoldHashMode {
+    #[default]
+    Sha256 = 0,
+    Keccak256 = 1,
+}
+
+impl PikkuFoldHashMode {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Sha256),
+            1 => Some(Self::Keccak256),
+            _ => None,
+        }
+    }
+
+    /// Domain-separated 4-byte wire magic (`PKF1` for SHA-256, `PKFK` for Keccak-256).
+    pub const fn proof_magic(self) -> [u8; 4] {
+        match self {
+            Self::Sha256 => PIKKUFOLD_PROOF_MAGIC,
+            Self::Keccak256 => PIKKUFOLD_KECCAK_PROOF_MAGIC,
+        }
+    }
+
+    /// Domain-separated Fiat-Shamir protocol banner so SHA-256 and Keccak-256 proofs never cross-verify.
+    pub const fn fs_protocol_tag(self) -> &'static [u8] {
+        match self {
+            Self::Sha256 => b"dsig/ttrp-pikkufold/v1",
+            Self::Keccak256 => b"dsig/ttrp-pikkufold-keccak/v1",
+        }
+    }
+}
+
+/// Pluggable 32-byte hash oracle (`SoftwareSha256` / `sol_sha256` on SBF, `SoftwareKeccak256` on EVM).
 pub trait Hash32 {
+    const MODE: PikkuFoldHashMode = PikkuFoldHashMode::Sha256;
     fn hash_slices(slices: &[&[u8]]) -> [u8; 32];
 }
 
 /// Pure `#![no_std]` FIPS 180-4 SHA-256 (zero external crate dependencies, bit-exact with `sol_sha256`).
 pub struct SoftwareSha256;
+
+/// Pure `#![no_std]` Ethereum Keccak-256 (`24`-round `0x01`-padded `Keccak-f[1600]`, bit-exact with
+/// EVM `KECCAK256` opcode and `Jaune.Bytes.keccak`).
+pub struct SoftwareKeccak256;
+
+impl Hash32 for SoftwareKeccak256 {
+    const MODE: PikkuFoldHashMode = PikkuFoldHashMode::Keccak256;
+
+    #[inline(never)]
+    fn hash_slices(slices: &[&[u8]]) -> [u8; 32] {
+        let mut h = dsig_field::keccak::Keccak256::new();
+        for &sl in slices {
+            h.update(sl);
+        }
+        h.finalize()
+    }
+}
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -1135,6 +1192,7 @@ pub const MAX_G_GROUPS: usize = 17; // m_JL = 17 * 32 = 544
 pub const MAX_N_TRACE: usize = 6;
 pub const MAX_KAPPA: usize = 6;
 pub const PIKKUFOLD_PROOF_MAGIC: [u8; 4] = *b"PKF1";
+pub const PIKKUFOLD_KECCAK_PROOF_MAGIC: [u8; 4] = *b"PKFK";
 pub const PIKKUFOLD_PROOF_HDR_LEN: usize = 64;
 pub const PIKKUFOLD_ACC_MAGIC: [u8; 4] = *b"PKA1";
 
@@ -1143,6 +1201,7 @@ pub const PIKKUFOLD_ACC_MAGIC: [u8; 4] = *b"PKA1";
 pub struct PikkuFoldParams {
     pub tier: SecurityTier,
     pub proj_mode: ProjectionMode,
+    pub hash_mode: PikkuFoldHashMode,
     pub v_rings: u8,
     pub kappa: u8,
     pub g_groups: u8,
@@ -1174,10 +1233,56 @@ impl PikkuFoldParams {
         Self::build(SecurityTier::Standard128, ProjectionMode::Lrp3Layer, v_rings, 64)
     }
 
-    /// Construct exact deterministic `LEASH`-safe parameters for `(tier, proj_mode, v_rings, t_max)`.
+    /// EVM-native Keccak-256 `Everyday80` profile (`PKFK`).
+    pub const fn everyday80_keccak(v_rings: u8) -> Self {
+        Self::build_with_hash(
+            SecurityTier::Everyday80,
+            ProjectionMode::Ttrp,
+            PikkuFoldHashMode::Keccak256,
+            v_rings,
+            64,
+        )
+    }
+
+    /// EVM-native Keccak-256 `Standard128` TTRP profile (`>= 128.2b` quantum Core-SVP, `PKFK`).
+    pub const fn standard128_keccak(v_rings: u8) -> Self {
+        Self::build_with_hash(
+            SecurityTier::Standard128,
+            ProjectionMode::Ttrp,
+            PikkuFoldHashMode::Keccak256,
+            v_rings,
+            64,
+        )
+    }
+
+    /// EVM-native Keccak-256 `Standard128` 3-layer LRP profile (`kappa = 4`, `>= 138.8b` quantum
+    /// Core-SVP at `N = 2^28`, `PKFK`), minimizing EVM calldata while preserving `>= 128.2b` QROM/SVP.
+    pub const fn standard128_lrp_keccak(v_rings: u8) -> Self {
+        Self::build_with_hash(
+            SecurityTier::Standard128,
+            ProjectionMode::Lrp3Layer,
+            PikkuFoldHashMode::Keccak256,
+            v_rings,
+            64,
+        )
+    }
+
+    /// Construct exact deterministic `LEASH`-safe parameters for `(tier, proj_mode, v_rings, t_max)`
+    /// using the default Solana SHA-256 hash mode.
     pub const fn build(
         tier: SecurityTier,
         proj_mode: ProjectionMode,
+        v_rings: u8,
+        t_max: u16,
+    ) -> Self {
+        Self::build_with_hash(tier, proj_mode, PikkuFoldHashMode::Sha256, v_rings, t_max)
+    }
+
+    /// Construct exact deterministic `LEASH`-safe parameters for `(tier, proj_mode, hash_mode, v_rings, t_max)`.
+    pub const fn build_with_hash(
+        tier: SecurityTier,
+        proj_mode: ProjectionMode,
+        hash_mode: PikkuFoldHashMode,
         v_rings: u8,
         t_max: u16,
     ) -> Self {
@@ -1201,6 +1306,7 @@ impl PikkuFoldParams {
         Self {
             tier,
             proj_mode,
+            hash_mode,
             v_rings,
             kappa,
             g_groups,
@@ -1291,6 +1397,7 @@ pub const PKA_OFF_DECIDER_READY: usize = 10; // 1 B (1 once decider checkpoint a
 pub const PKA_OFF_RESERVED: usize = 11; // 1 B
 pub const PKA_OFF_EPOCH_COUNT: usize = 12; // 4 B (u32)
 pub const PKA_OFF_DECIDER_WINDOWS: usize = 16; // 4 B (u32 completed periodic decider windows)
+pub const PKA_OFF_HASH_MODE: usize = 20; // 1 B (0 = Sha256, 1 = Keccak256; bytes 21..24 zeroed)
 pub const PKA_OFF_B_ACC: usize = 24; // 8 B (u64 deterministic LEASH-safe norm ceiling)
 pub const PKA_OFF_AUTHORITY: usize = 32; // 32 B
 pub const PKA_OFF_CRS_SEED: usize = 64; // 32 B
@@ -1358,6 +1465,8 @@ pub fn init_pka_state(
     state[PKA_OFF_RESERVED] = 0;
     state[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4].copy_from_slice(&0u32.to_le_bytes());
     state[PKA_OFF_DECIDER_WINDOWS..PKA_OFF_DECIDER_WINDOWS + 4].copy_from_slice(&0u32.to_le_bytes());
+    state[PKA_OFF_HASH_MODE] = params.hash_mode as u8;
+    state[PKA_OFF_HASH_MODE + 1..PKA_OFF_B_ACC].fill(0);
     state[PKA_OFF_B_ACC..PKA_OFF_B_ACC + 8].copy_from_slice(&0u64.to_le_bytes());
     state[PKA_OFF_AUTHORITY..PKA_OFF_AUTHORITY + 32].copy_from_slice(authority);
     state[PKA_OFF_CRS_SEED..PKA_OFF_CRS_SEED + 32].copy_from_slice(crs_seed);
@@ -1376,12 +1485,14 @@ pub fn read_pka_params(state: &[u8]) -> Result<PikkuFoldParams, PikkuFoldError> 
     let tier = SecurityTier::from_u8(state[PKA_OFF_TIER]).ok_or(PikkuFoldError::CorruptState)?;
     let proj_mode =
         ProjectionMode::from_u8(state[PKA_OFF_PROJ_MODE]).ok_or(PikkuFoldError::CorruptState)?;
+    let hash_mode =
+        PikkuFoldHashMode::from_u8(state[PKA_OFF_HASH_MODE]).ok_or(PikkuFoldError::CorruptState)?;
     let v_rings = state[PKA_OFF_V_RINGS];
     let t_max = u16::from_le_bytes([state[PKA_OFF_T_MAX], state[PKA_OFF_T_MAX + 1]]);
     if v_rings == 0 || (v_rings as usize) > MAX_V_RINGS || t_max == 0 {
         return Err(PikkuFoldError::CorruptState);
     }
-    let params = PikkuFoldParams::build(tier, proj_mode, v_rings, t_max);
+    let params = PikkuFoldParams::build_with_hash(tier, proj_mode, hash_mode, v_rings, t_max);
     if state[PKA_OFF_KAPPA] != params.kappa || state.len() < pka_state_bytes(params.kappa as usize) {
         return Err(PikkuFoldError::CorruptState);
     }
@@ -1411,6 +1522,9 @@ pub fn apply_periodic_decider<H: Hash32>(
     decider_proof_digest: &[u8; 32],
 ) -> Result<(), PikkuFoldError> {
     let params = read_pka_params(state)?;
+    if params.hash_mode != H::MODE {
+        return Err(PikkuFoldError::InvalidParams);
+    }
     let epoch_count = u32::from_le_bytes([
         state[PKA_OFF_EPOCH_COUNT],
         state[PKA_OFF_EPOCH_COUNT + 1],
@@ -1786,12 +1900,15 @@ fn pkf_crank_phase0<H: Hash32>(
     scratch: &mut PikkuFoldScratch,
 ) -> Result<(), PikkuFoldError> {
     let params = read_pka_params(state)?;
+    if params.hash_mode != H::MODE {
+        return Err(PikkuFoldError::InvalidParams);
+    }
     if proof.len() != params.proof_wire_bytes()
         || cm_fresh_packed.len() != params.cm_packed_bytes()
     {
         return Err(PikkuFoldError::InvalidProof);
     }
-    if proof[0..4] != PIKKUFOLD_PROOF_MAGIC {
+    if proof[0..4] != params.hash_mode.proof_magic() {
         return Err(PikkuFoldError::InvalidProof);
     }
     if proof[4] != params.tier as u8
@@ -1870,7 +1987,7 @@ fn pkf_crank_phase0<H: Hash32>(
         return Err(PikkuFoldError::JlNormExceeded);
     }
 
-    let mut tr = FsTranscript::<H>::new(tier, b"dsig/ttrp-pikkufold/v1");
+    let mut tr = FsTranscript::<H>::new(tier, params.hash_mode.fs_protocol_tag());
     let desc = params.descriptor_bytes();
     tr.absorb_tagged(0x01, &desc);
     tr.absorb_tagged(0x02, &state[PKA_OFF_CRS_SEED..PKA_OFF_CRS_SEED + 32]);
@@ -2299,6 +2416,9 @@ impl PikkuFoldProverState {
         bps2_bind_digest: &[u8; 32],
     ) -> Result<(Vec<u8>, Chal256), PikkuFoldError> {
         let params = self.params;
+        if params.hash_mode != H::MODE {
+            return Err(PikkuFoldError::InvalidParams);
+        }
         let tier = params.tier;
         let v_rings = params.v_rings as usize;
         let n_rings = 1usize << v_rings;
@@ -2323,7 +2443,7 @@ impl PikkuFoldProverState {
         let cm_fresh_dig = H::hash_slices(&[b"dsig/cm-fresh/v1", cm_fresh_packed]);
 
         // 1. Transcript prefix identical to `verify_fold_step`.
-        let mut tr = FsTranscript::<H>::new(tier, b"dsig/ttrp-pikkufold/v1");
+        let mut tr = FsTranscript::<H>::new(tier, params.hash_mode.fs_protocol_tag());
         let desc = params.descriptor_bytes();
         tr.absorb_tagged(0x01, &desc);
         tr.absorb_tagged(0x02, &self.acc_state[PKA_OFF_CRS_SEED..PKA_OFF_CRS_SEED + 32]);
@@ -2621,9 +2741,9 @@ impl PikkuFoldProverState {
         let (rej_nonce, chal) = Chal256::sample_rejected_op18::<H>(&chal_seed)
             .ok_or(PikkuFoldError::ChallengeOpNormExceeded)?;
 
-        // Assemble final `PKF1` wire proof!
+        // Assemble final `PKF1` / `PKFK` wire proof!
         let mut proof = Vec::with_capacity(params.proof_wire_bytes());
-        proof.extend_from_slice(&PIKKUFOLD_PROOF_MAGIC);
+        proof.extend_from_slice(&params.hash_mode.proof_magic());
         proof.push(tier as u8);
         proof.push(params.proj_mode as u8);
         proof.push(params.v_rings);
@@ -2688,6 +2808,9 @@ impl PikkuFoldProverState {
         bps2_bind_digest: &[u8; 32],
     ) -> Result<(Vec<u8>, Chal256), PikkuFoldError> {
         let params = self.params;
+        if params.hash_mode != H::MODE {
+            return Err(PikkuFoldError::InvalidParams);
+        }
         let tier = params.tier;
         let v_rings = params.v_rings as usize;
         let n_rings = 1usize << v_rings;
@@ -2710,7 +2833,7 @@ impl PikkuFoldProverState {
         let b_acc_prev = 0u64;
         let cm_fresh_dig = H::hash_slices(&[b"dsig/cm-fresh/v1", cm_fresh_packed]);
 
-        let mut tr = FsTranscript::<H>::new(tier, b"dsig/ttrp-pikkufold/v1");
+        let mut tr = FsTranscript::<H>::new(tier, params.hash_mode.fs_protocol_tag());
         let desc = params.descriptor_bytes();
         tr.absorb_tagged(0x01, &desc);
         tr.absorb_tagged(0x02, &self.acc_state[PKA_OFF_CRS_SEED..PKA_OFF_CRS_SEED + 32]);
@@ -3047,7 +3170,7 @@ impl PikkuFoldProverState {
             .ok_or(PikkuFoldError::ChallengeOpNormExceeded)?;
 
         let mut proof = Vec::with_capacity(params.proof_wire_bytes());
-        proof.extend_from_slice(&PIKKUFOLD_PROOF_MAGIC);
+        proof.extend_from_slice(&params.hash_mode.proof_magic());
         proof.push(tier as u8);
         proof.push(params.proj_mode as u8);
         proof.push(params.v_rings);
@@ -3071,6 +3194,415 @@ impl PikkuFoldProverState {
         debug_assert_eq!(v_chal, chal);
         Ok((proof, chal))
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// EVM-Native `PikkuFoldKeccak` VK/Merkle Bindings, Zero-Alloc Envelope Verifier & Foundry KATs
+
+/// Domain-separated Keccak-256 verifying-key digest for EVM `PikkuFoldVerifier.bin`:
+/// `keccak256("DRGFI/PKFK/VK/v1" || crs_seed || params.descriptor_bytes())`.
+#[inline(never)]
+pub fn pikkufold_keccak_vk_digest(crs_seed: &[u8; 32], params: &PikkuFoldParams) -> [u8; 32] {
+    let desc = params.descriptor_bytes();
+    SoftwareKeccak256::hash_slices(&[b"DRGFI/PKFK/VK/v1", crs_seed, &desc])
+}
+
+/// Domain-separated Keccak-256 Merkle leaf for `PikkuFoldKeccak` commitments.
+#[inline(never)]
+pub fn pikkufold_keccak_merkle_leaf(domain: &[u8], data: &[u8]) -> [u8; 32] {
+    SoftwareKeccak256::hash_slices(&[b"DRGFI/PKFK/LEAF/v1", domain, data])
+}
+
+/// Domain-separated Keccak-256 binary Merkle internal node for `PikkuFoldKeccak` commitments.
+#[inline(never)]
+pub fn pikkufold_keccak_merkle_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    SoftwareKeccak256::hash_slices(&[b"DRGFI/PKFK/NODE/v1", left, right])
+}
+
+/// Zero-alloc Keccak-256 Merkle inclusion verifier (`siblings` ordered leaf -> root).
+#[inline(never)]
+pub fn pikkufold_keccak_verify_merkle(
+    leaf: &[u8; 32],
+    mut index: u64,
+    siblings: &[[u8; 32]],
+    expected_root: &[u8; 32],
+) -> bool {
+    if siblings.len() > 64 || (siblings.len() < 64 && (index >> siblings.len()) != 0) {
+        return false;
+    }
+    let mut cur = *leaf;
+    let mut i = 0usize;
+    while i < siblings.len() {
+        cur = if (index & 1) == 0 {
+            pikkufold_keccak_merkle_node(&cur, &siblings[i])
+        } else {
+            pikkufold_keccak_merkle_node(&siblings[i], &cur)
+        };
+        index >>= 1;
+        i += 1;
+    }
+    cur == *expected_root
+}
+
+/// Deterministic zero-accumulator `cm_acc` Keccak-256 digest at epoch 0 (`kappa * 256 * 8` zero bytes),
+/// mirrored as a compile-time constant in `Dreggference.Evm.PikkuFoldVerifier`.
+#[inline(never)]
+pub fn pikkufold_keccak_zero_cm_acc_digest(kappa: usize) -> [u8; 32] {
+    let mut h = dsig_field::keccak::Keccak256::new();
+    h.update(b"dsig/pka-cm-acc/v1");
+    let zeros = [0u8; 256];
+    let total = kappa * DEG256 * 8;
+    let mut done = 0usize;
+    while done < total {
+        h.update(&zeros);
+        done += 256;
+    }
+    h.finalize()
+}
+
+/// Deterministic zero-accumulator `u_acc` Keccak-256 digest at epoch 0 (`256 * 8` zero bytes),
+/// mirrored as a compile-time constant in `Dreggference.Evm.PikkuFoldVerifier`.
+#[inline(never)]
+pub fn pikkufold_keccak_zero_u_acc_digest() -> [u8; 32] {
+    let mut h = dsig_field::keccak::Keccak256::new();
+    h.update(b"dsig/pka-u-acc/v1");
+    let zeros = [0u8; 256];
+    let mut done = 0usize;
+    while done < DEG256 * 8 {
+        h.update(&zeros);
+        done += 256;
+    }
+    h.finalize()
+}
+
+/// Exact `#![no_std]` zero-alloc verifier for a single-transaction EVM `PikkuFoldKeccak` proof
+/// envelope (`crs_seed (32 B) || cm_fresh_packed (kappa * 1568 B) || pkfk_proof`), enforcing:
+/// 1. Non-zero `vk_digest` & `statements_root` sentinels;
+/// 2. `Standard128` (`>= 128.2b` quantum Core-SVP) `PKFK` epoch-0 validity proof;
+/// 3. Exact `vk_digest == pikkufold_keccak_vk_digest(crs_seed, &params)` binding;
+/// 4. Complete `TTRP-PikkuFold` Keccak-256 verification (JL norm, `N_tr = 6` trace constants,
+///    `v_rings` degree-2 sumcheck rounds over `K_8`, Kronecker-TT `pi_ring`, `6` trace-dual
+///    openings, canonical `u_fresh`, and exact Q16 `||c||_op <= 18.0` check).
+///
+/// Mirrors `Dreggference.Evm.PikkuFoldVerifier.verifyReceipt` bit-for-bit!
+#[inline(never)]
+pub fn verify_evm_pikkufold_keccak_envelope_with_scratch(
+    vk_digest: &[u8; 32],
+    statements_root: &[u8; 32],
+    envelope: &[u8],
+    scratch: &mut PikkuFoldScratch,
+) -> Result<Chal256, PikkuFoldError> {
+    if vk_digest == &[0u8; 32] || statements_root == &[0u8; 32] {
+        return Err(PikkuFoldError::InvalidProof);
+    }
+    if envelope.len() < 32 + PIKKUFOLD_PROOF_HDR_LEN {
+        return Err(PikkuFoldError::InvalidProof);
+    }
+    let crs_seed: [u8; 32] = envelope[0..32].try_into().unwrap();
+    // Peek `(proj_mode, v_rings)` after skipping `crs_seed` + `cm_fresh_packed`:
+    // Notice `kappa` is uniquely determined by `(Standard128, proj_mode, v_rings, t_max=64)`.
+    // Try `kappa = 4` (LRP) or `kappa = 6` (TTRP) based on the embedded `PKFK` header offset!
+    let mut matched_params: Option<PikkuFoldParams> = None;
+    for proj in [ProjectionMode::Lrp3Layer, ProjectionMode::Ttrp] {
+        // Compute possible `kappa` for this `proj`: for `v_rings in 1..=20` at `Standard128, t_max=64`,
+        // check exact proof header offset!
+        let mut v_cand = 1u8;
+        while v_cand <= MAX_V_RINGS as u8 {
+            let p = PikkuFoldParams::build_with_hash(
+                SecurityTier::Standard128,
+                proj,
+                PikkuFoldHashMode::Keccak256,
+                v_cand,
+                64,
+            );
+            let hdr_off = 32 + p.cm_packed_bytes();
+            if envelope.len() == hdr_off + p.proof_wire_bytes()
+                && envelope[hdr_off..hdr_off + 4] == PIKKUFOLD_KECCAK_PROOF_MAGIC
+                && envelope[hdr_off + 4] == SecurityTier::Standard128 as u8
+                && envelope[hdr_off + 5] == proj as u8
+                && envelope[hdr_off + 6] == v_cand
+            {
+                matched_params = Some(p);
+                break;
+            }
+            v_cand += 1;
+        }
+        if matched_params.is_some() {
+            break;
+        }
+    }
+    let params = matched_params.ok_or(PikkuFoldError::InvalidProof)?;
+    if &pikkufold_keccak_vk_digest(&crs_seed, &params) != vk_digest {
+        return Err(PikkuFoldError::InvalidParams);
+    }
+    let cm_bytes = params.cm_packed_bytes();
+    let cm_fresh_packed = &envelope[32..32 + cm_bytes];
+    let proof = &envelope[32 + cm_bytes..];
+
+    // Check epoch == 0 (single-tx standalone validity envelope).
+    let proof_epoch = u32::from_le_bytes([proof[8], proof[9], proof[10], proof[11]]);
+    if proof_epoch != 0 {
+        return Err(PikkuFoldError::EpochMismatch);
+    }
+    let rej_nonce = proof[7];
+    if rej_nonce >= CHAL256_MAX_TRIALS {
+        return Err(PikkuFoldError::ChallengeOpNormExceeded);
+    }
+    let b_fresh = u64::from_le_bytes([
+        proof[12], proof[13], proof[14], proof[15], proof[16], proof[17], proof[18], proof[19],
+    ]);
+    if b_fresh == 0 || b_fresh > params.b_fresh {
+        return Err(PikkuFoldError::JlNormExceeded);
+    }
+    let cm_fresh_dig = SoftwareKeccak256::hash_slices(&[b"dsig/cm-fresh/v1", cm_fresh_packed]);
+    if cm_fresh_dig[..] != proof[20..52] {
+        return Err(PikkuFoldError::CmFreshDigestMismatch);
+    }
+
+    let tier = params.tier;
+    let ext_b = params.ext_bytes();
+    let n_tr = params.n_trace as usize;
+    let v_rings = params.v_rings as usize;
+    let m_jl = params.m_jl();
+    let g_groups = params.g_groups as usize;
+
+    let off_trace = PIKKUFOLD_PROOF_HDR_LEN;
+    let off_sc = off_trace + n_tr * ext_b;
+    let off_jl = off_sc + v_rings * 2 * ext_b;
+    let off_u_acc = off_jl + m_jl * 4;
+    let off_u_fresh = off_u_acc + RING256_Q49_BYTES;
+
+    let jl_limit_sq = (m_jl as u128) * (b_fresh as u128) * (b_fresh as u128);
+    let mut jl_norm_sq = 0u128;
+    let mut idx = 0usize;
+    while idx < m_jl {
+        let p = off_jl + idx * 4;
+        let v = i32::from_le_bytes([proof[p], proof[p + 1], proof[p + 2], proof[p + 3]]) as i64;
+        jl_norm_sq = jl_norm_sq.saturating_add((v * v) as u128);
+        idx += 1;
+    }
+    if jl_norm_sq > jl_limit_sq {
+        return Err(PikkuFoldError::JlNormExceeded);
+    }
+
+    let mut tr = FsTranscript::<SoftwareKeccak256>::new(tier, PikkuFoldHashMode::Keccak256.fs_protocol_tag());
+    let desc = params.descriptor_bytes();
+    let cm_acc_dig = pikkufold_keccak_zero_cm_acc_digest(params.kappa as usize);
+    let u_acc_dig = pikkufold_keccak_zero_u_acc_digest();
+    let zero_r_acc = [0u8; MAX_V_RINGS * K8_PACKED_BYTES];
+    tr.absorb_tagged(0x01, &desc);
+    tr.absorb_tagged(0x02, &crs_seed);
+    tr.absorb_tagged(0x03, &0u32.to_le_bytes());
+    tr.absorb_tagged(0x04, &cm_acc_dig);
+    tr.absorb_tagged(0x05, &u_acc_dig);
+    tr.absorb_tagged(0x06, &zero_r_acc[..v_rings * ext_b]);
+    tr.absorb_tagged(0x07, &0u64.to_le_bytes());
+    tr.absorb_tagged(0x08, &cm_fresh_dig);
+    tr.absorb_tagged(0x09, &b_fresh.to_le_bytes());
+    tr.absorb_tagged(0x0A, statements_root);
+
+    let tt_seed = tr.squeeze_32(b"ttrp-seed");
+    tr.absorb_tagged(0x10, &proof[off_jl..off_jl + m_jl * 4]);
+
+    let mut t = 0usize;
+    while t < n_tr {
+        let mut g = 0usize;
+        while g < g_groups {
+            scratch.lam_grp[t][g] = tr.challenge_fq49();
+            g += 1;
+        }
+        let mut j = 0usize;
+        while j < J_COEFF_ROWS {
+            scratch.mu_row[t][j] = tr.challenge_fq49();
+            j += 1;
+        }
+        let tv = K8::unpack_for_tier(tier, &proof[off_trace + t * ext_b..off_trace + (t + 1) * ext_b])
+            .ok_or(PikkuFoldError::NonCanonicalField)?;
+        let mut rhs = 0u64;
+        let mut gg = 0usize;
+        while gg < g_groups {
+            let mut row_sum = 0u64;
+            let mut jj = 0usize;
+            while jj < J_COEFF_ROWS {
+                let p = off_jl + (gg * J_COEFF_ROWS + jj) * 4;
+                let pv = i32::from_le_bytes([proof[p], proof[p + 1], proof[p + 2], proof[p + 3]]) as i64;
+                row_sum = fq49_add(row_sum, fq49_mul(scratch.mu_row[t][jj], fq49_from_i64(pv)));
+                jj += 1;
+            }
+            rhs = fq49_add(rhs, fq49_mul(scratch.lam_grp[t][gg], row_sum));
+            gg += 1;
+        }
+        if tv.const_term() != rhs {
+            return Err(PikkuFoldError::TraceConstantMismatch);
+        }
+        scratch.trace_vals[t] = tv;
+        t += 1;
+    }
+    tr.absorb_tagged(0x11, &proof[off_trace..off_trace + n_tr * ext_b]);
+
+    let mut t2 = 0usize;
+    while t2 < n_tr {
+        scratch.gamma_tr[t2] = tr.challenge_k();
+        t2 += 1;
+    }
+    let _gamma_acc = tr.challenge_k();
+    let _alpha_acc = tr.challenge_k();
+
+    let mut claim = K8::ZERO;
+    let mut t3 = 0usize;
+    while t3 < n_tr {
+        claim = claim.add(scratch.gamma_tr[t3].mul_for_tier(scratch.trace_vals[t3], tier));
+        t3 += 1;
+    }
+    let mut rd = 0usize;
+    while rd < v_rings {
+        let ro = off_sc + rd * 2 * ext_b;
+        let y0 = K8::unpack_for_tier(tier, &proof[ro..ro + ext_b])
+            .ok_or(PikkuFoldError::NonCanonicalField)?;
+        let y2 = K8::unpack_for_tier(tier, &proof[ro + ext_b..ro + 2 * ext_b])
+            .ok_or(PikkuFoldError::NonCanonicalField)?;
+        tr.absorb_tagged(0x20, &proof[ro..ro + 2 * ext_b]);
+        let r = tr.challenge_k();
+        claim = reduce_deg2_k(claim, y0, y2, r, tier);
+        scratch.r_sc[rd] = r;
+        rd += 1;
+    }
+    tr.absorb_tagged(0x30, &proof[off_u_acc..off_u_acc + 2 * RING256_Q49_BYTES]);
+    let chal_seed = tr.squeeze_32(b"pikkufold-chal-c80");
+
+    // Epoch 0: `u_acc_term` bytes MUST be identically zero.
+    let mut z = 0usize;
+    while z < RING256_Q49_BYTES {
+        if proof[off_u_acc + z] != 0 {
+            return Err(PikkuFoldError::SumcheckBoundaryMismatch);
+        }
+        z += 1;
+    }
+    if !unpack_ring256_q49(&proof[off_u_fresh..off_u_fresh + RING256_Q49_BYTES], &mut scratch.ring_a) {
+        return Err(PikkuFoldError::NonCanonicalField);
+    }
+    ring_to_k8_coords(&scratch.ring_a, &mut scratch.coords_a);
+    eval_ttrp_ring_mle::<SoftwareKeccak256>(
+        &tt_seed,
+        &scratch.r_sc[..v_rings],
+        g_groups,
+        tier,
+        &mut scratch.pi_ring,
+    );
+    let mut expected = K8::ZERO;
+    let mut t4 = 0usize;
+    while t4 < n_tr {
+        let mut pi_t = K8::ZERO;
+        let mut gg = 0usize;
+        while gg < g_groups {
+            pi_t = pi_t.add(scratch.pi_ring[gg].mul_base(scratch.lam_grp[t4][gg]));
+            gg += 1;
+        }
+        let dual_val = eval_trace_dual_term::<SoftwareKeccak256>(
+            &tt_seed,
+            &scratch.mu_row[t4],
+            &scratch.coords_a,
+            tier,
+            &mut scratch.h_scratch,
+            &mut scratch.coords_b,
+        );
+        expected = expected.add(
+            scratch.gamma_tr[t4]
+                .mul_for_tier(pi_t, tier)
+                .mul_for_tier(dual_val, tier),
+        );
+        t4 += 1;
+    }
+    if claim != expected {
+        return Err(PikkuFoldError::SumcheckBoundaryMismatch);
+    }
+    let chal = Chal256::sample::<SoftwareKeccak256>(&chal_seed, rej_nonce);
+    if !chal.check_op_norm_le_18_q16() {
+        return Err(PikkuFoldError::ChallengeOpNormExceeded);
+    }
+    Ok(chal)
+}
+
+/// Assemble the canonical single-transaction EVM `PikkuFoldVerifier.bin` proof envelope:
+/// `crs_seed (32 B) || cm_fresh_packed (kappa * 1568 B) || pkfk_proof`.
+#[cfg(feature = "alloc")]
+pub fn encode_evm_pikkufold_proof(
+    crs_seed: &[u8; 32],
+    cm_fresh_packed: &[u8],
+    pkfk_proof: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + cm_fresh_packed.len() + pkfk_proof.len());
+    out.extend_from_slice(crs_seed);
+    out.extend_from_slice(cm_fresh_packed);
+    out.extend_from_slice(pkfk_proof);
+    out
+}
+
+/// Lower-case hex encoding helper (zero external dependencies) for Foundry `vm.etch` KAT fixtures.
+#[cfg(feature = "alloc")]
+pub fn pikkufold_bytes_to_hex(bytes: &[u8]) -> alloc::string::String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = alloc::string::String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Real Rust-generated EVM `PikkuFoldKeccak` KAT fixture (positive + 1-bit tamper cases) for
+/// Foundry `vm.etch` verification against Lean-emitted `PikkuFoldVerifier.bin`.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+pub struct EvmPikkuFoldKat {
+    pub params: PikkuFoldParams,
+    pub vk_digest: [u8; 32],
+    pub statements_root: [u8; 32],
+    pub proof_envelope: Vec<u8>,
+    pub vk_digest_hex: alloc::string::String,
+    pub statements_root_hex: alloc::string::String,
+    pub proof_envelope_hex: alloc::string::String,
+}
+
+/// Generate and self-verify a real `Standard128` `PikkuFoldKeccak` EVM KAT fixture for a dense
+/// witness `w_fresh_i8` and commitment `cm_fresh_packed`, returning both raw bytes and lowercase
+/// hex strings ready for Foundry `vm.readFile` / `hex"..."` KAT tests!
+#[cfg(feature = "alloc")]
+pub fn build_evm_pikkufold_keccak_kat(
+    params: PikkuFoldParams,
+    crs_seed: [u8; 32],
+    statements_root: [u8; 32],
+    w_fresh_i8: &[i8],
+    cm_fresh_packed: &[u8],
+) -> Result<EvmPikkuFoldKat, PikkuFoldError> {
+    if params.hash_mode != PikkuFoldHashMode::Keccak256 || params.tier != SecurityTier::Standard128 {
+        return Err(PikkuFoldError::InvalidParams);
+    }
+    let mut prover = PikkuFoldProverState::new([0u8; 32], crs_seed, params);
+    let (pkfk_proof, _chal) = prover.prove_fold_step::<SoftwareKeccak256>(
+        w_fresh_i8,
+        params.b_fresh,
+        cm_fresh_packed,
+        &statements_root,
+    )?;
+    let vk_digest = pikkufold_keccak_vk_digest(&crs_seed, &params);
+    let proof_envelope = encode_evm_pikkufold_proof(&crs_seed, cm_fresh_packed, &pkfk_proof);
+    let mut scratch = alloc::boxed::Box::new(PikkuFoldScratch::zeroed());
+    verify_evm_pikkufold_keccak_envelope_with_scratch(
+        &vk_digest,
+        &statements_root,
+        &proof_envelope,
+        &mut scratch,
+    )?;
+    Ok(EvmPikkuFoldKat {
+        params,
+        vk_digest,
+        statements_root,
+        vk_digest_hex: pikkufold_bytes_to_hex(&vk_digest),
+        statements_root_hex: pikkufold_bytes_to_hex(&statements_root),
+        proof_envelope_hex: pikkufold_bytes_to_hex(&proof_envelope),
+        proof_envelope,
+    })
 }
 
 #[cfg(all(test, feature = "alloc"))]
@@ -3351,5 +3883,151 @@ mod tests {
             assert!(chal.check_op_norm_le_18_q16());
             assert_eq!(proof.len(), params.proof_wire_bytes());
         }
+    }
+
+    #[test]
+    fn software_keccak256_matches_ethereum_vectors() {
+        let h_empty = SoftwareKeccak256::hash_slices(&[b""]);
+        assert_eq!(
+            pikkufold_bytes_to_hex(&h_empty),
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+        let h_abc = SoftwareKeccak256::hash_slices(&[b"a", b"bc"]);
+        assert_eq!(
+            pikkufold_bytes_to_hex(&h_abc),
+            "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+        );
+    }
+
+    #[test]
+    fn pikkufold_keccak_standard128_multi_epoch_merkle_and_evm_kat_verification() {
+        for proj in [ProjectionMode::Lrp3Layer, ProjectionMode::Ttrp] {
+            let v_rings = 4u8;
+            let params = PikkuFoldParams::build_with_hash(
+                SecurityTier::Standard128,
+                proj,
+                PikkuFoldHashMode::Keccak256,
+                v_rings,
+                64,
+            );
+            // Enforce >= 128.2b quantum Core-SVP (`delta_0 <= 1.003409`)!
+            let d0 = root_hermite_delta0_pow2(
+                params.extracted_beta_sis() * params.extracted_beta_sis(),
+                params.kappa as usize,
+                DEG256,
+                Q49,
+            );
+            assert!(d0 <= 1.003409, "PikkuFoldKeccak Standard128 delta0={d0}");
+
+            let crs_seed = [0x6B; 32];
+            let crs = Radix8AjtaiCrs::setup(Radix8Modulus::Q49, params.kappa as usize, 1 << v_rings, crs_seed);
+            let mut rng = SplitMix64::new(0x504B_464B + proj as u64);
+            let w0: Vec<i8> = (0..(1 << v_rings) * DEG256)
+                .map(|_| ((rng.next_u64() % 3) as i8) - 1)
+                .collect();
+            let cm0 = commit_witness_packed(&crs, &w0);
+            let stmt0 = SoftwareKeccak256::hash_slices(&[b"DRGFI/TEST/STMT/v1", &[proj as u8]]);
+
+            // 1. Real Rust -> EVM hex KAT fixture + standalone zero-alloc envelope verifier!
+            let kat = build_evm_pikkufold_keccak_kat(params, crs_seed, stmt0, &w0, &cm0)
+                .expect("EVM PikkuFoldKeccak KAT must self-verify");
+            assert_eq!(kat.vk_digest_hex.len(), 64);
+            assert_eq!(kat.statements_root_hex.len(), 64);
+            assert_eq!(kat.proof_envelope_hex.len(), kat.proof_envelope.len() * 2);
+
+            // 1-bit tamper rejections on EVM envelope:
+            let mut scratch = alloc::boxed::Box::new(PikkuFoldScratch::zeroed());
+            // (a) Non-zero sentinel rejection (Nomad defense)
+            assert_eq!(
+                verify_evm_pikkufold_keccak_envelope_with_scratch(&[0u8; 32], &stmt0, &kat.proof_envelope, &mut scratch),
+                Err(PikkuFoldError::InvalidProof)
+            );
+            assert_eq!(
+                verify_evm_pikkufold_keccak_envelope_with_scratch(&kat.vk_digest, &[0u8; 32], &kat.proof_envelope, &mut scratch),
+                Err(PikkuFoldError::InvalidProof)
+            );
+            // (b) 1-bit flip in `statements_root`
+            let mut bad_stmt = stmt0;
+            bad_stmt[0] ^= 1;
+            assert!(verify_evm_pikkufold_keccak_envelope_with_scratch(&kat.vk_digest, &bad_stmt, &kat.proof_envelope, &mut scratch).is_err());
+            // (c) 1-bit flip in `cm_fresh_packed`
+            let mut bad_cm = kat.proof_envelope.clone();
+            bad_cm[32] ^= 1;
+            assert_eq!(
+                verify_evm_pikkufold_keccak_envelope_with_scratch(&kat.vk_digest, &stmt0, &bad_cm, &mut scratch),
+                Err(PikkuFoldError::CmFreshDigestMismatch)
+            );
+            // (d) 1-bit flip in sumcheck round
+            let mut bad_sc = kat.proof_envelope.clone();
+            let off_sc = 32 + params.cm_packed_bytes() + PIKKUFOLD_PROOF_HDR_LEN + (params.n_trace as usize) * params.ext_bytes();
+            bad_sc[off_sc] ^= 1;
+            assert_eq!(
+                verify_evm_pikkufold_keccak_envelope_with_scratch(&kat.vk_digest, &stmt0, &bad_sc, &mut scratch),
+                Err(PikkuFoldError::SumcheckBoundaryMismatch)
+            );
+
+            // 2. Multi-epoch Keccak folding + cross-mode Sha256 rejection!
+            let mut prover = PikkuFoldProverState::new([0x11; 32], crs_seed, params);
+            let before0 = prover.acc_state.clone();
+            let (proof0, _) = prover
+                .prove_fold_step::<SoftwareKeccak256>(&w0, params.b_fresh, &cm0, &stmt0)
+                .expect("epoch 0 Keccak fold must pass");
+            assert_eq!(&proof0[0..4], &PIKKUFOLD_KECCAK_PROOF_MAGIC);
+            let mut st_wrong_oracle = before0;
+            assert_eq!(
+                verify_fold_step::<SoftwareSha256>(&mut st_wrong_oracle, &cm0, &stmt0, &proof0),
+                Err(PikkuFoldError::InvalidParams)
+            );
+
+            // Epoch 1 chained Keccak fold
+            let w1: Vec<i8> = (0..(1 << v_rings) * DEG256)
+                .map(|_| ((rng.next_u64() % 3) as i8) - 1)
+                .collect();
+            let cm1 = commit_witness_packed(&crs, &w1);
+            let (proof1, _) = prover
+                .prove_fold_step::<SoftwareKeccak256>(&w1, params.b_fresh, &cm1, &[0x22; 32])
+                .expect("epoch 1 Keccak fold must pass");
+            assert_eq!(&proof1[0..4], &PIKKUFOLD_KECCAK_PROOF_MAGIC);
+
+            // 3. Keccak-256 Merkle commitment inclusion + tamper rejection
+            let l0 = pikkufold_keccak_merkle_leaf(b"CM", &cm0);
+            let l1 = pikkufold_keccak_merkle_leaf(b"CM", &cm1);
+            let root = pikkufold_keccak_merkle_node(&l0, &l1);
+            assert!(pikkufold_keccak_verify_merkle(&l0, 0, &[l1], &root));
+            assert!(pikkufold_keccak_verify_merkle(&l1, 1, &[l0], &root));
+            assert!(!pikkufold_keccak_verify_merkle(&l0, 1, &[l1], &root));
+            assert!(!pikkufold_keccak_verify_merkle(&l0, 2, &[l1], &root));
+        }
+    }
+
+    #[test]
+    fn pikkufold_keccak_n28_standard128_lrp_verifies() {
+        let mut rng = SplitMix64::new(0x28_4B4B);
+        // Periodic 1/8-sparse ternary tile (`||w||_2 = sqrt(N/8) < b_fresh` so repeated-tile
+        // Kronecker-TT projection stays well inside the strict JL norm ceiling).
+        let tile: Vec<i8> = (0..16 * DEG256)
+            .map(|_| match rng.next_u64() & 15 {
+                0 => -1,
+                1 => 1,
+                _ => 0,
+            })
+            .collect();
+        let params = PikkuFoldParams::standard128_lrp_keccak(20);
+        assert_eq!(params.kappa, 4);
+        assert_eq!(params.hash_mode, PikkuFoldHashMode::Keccak256);
+        let cm_fresh = vec![0u8; params.cm_packed_bytes()];
+        let mut prover = PikkuFoldProverState::new([0x22; 32], [0x33; 32], params);
+        let (proof, chal) = prover
+            .prove_fold_step_periodic_n28::<SoftwareKeccak256>(&tile, params.b_fresh, &cm_fresh, &[0x55; 32])
+            .expect("full N=2^28 Standard128 LRP Keccak proof must verify");
+        assert!(chal.check_op_norm_le_18_q16());
+        assert_eq!(&proof[0..4], &PIKKUFOLD_KECCAK_PROOF_MAGIC);
+        assert_eq!(proof.len(), params.proof_wire_bytes());
+
+        let vk_dig = pikkufold_keccak_vk_digest(&[0x33; 32], &params);
+        let env = encode_evm_pikkufold_proof(&[0x33; 32], &cm_fresh, &proof);
+        let mut scratch = alloc::boxed::Box::new(PikkuFoldScratch::zeroed());
+        verify_evm_pikkufold_keccak_envelope_with_scratch(&vk_dig, &[0x55; 32], &env, &mut scratch)
+            .expect("N=2^28 EVM Keccak envelope must verify");
     }
 }

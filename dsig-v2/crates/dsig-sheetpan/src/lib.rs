@@ -48,6 +48,7 @@ pub mod bshout;
 pub mod circuit;
 pub mod circuit_layout;
 pub mod circuit_vm;
+pub mod clock_wheel;
 pub mod fft_gkr;
 pub mod gadgets;
 pub mod keccak_gkr;
@@ -55,6 +56,7 @@ pub mod nft_step;
 pub mod receipt_step;
 pub mod ring_frob_gkr;
 pub mod sorted_gap_nft;
+pub mod stateless_gap;
 pub mod step;
 pub mod stmt;
 pub mod structured;
@@ -70,6 +72,13 @@ pub use block::{
     verify_block_body, verify_sheetpan_block, verify_sheetpan_chain,
 };
 pub use circuit::{StepError, StepVk, synthesize_step_witness};
+pub use clock_wheel::{
+    CLOCK_WHEEL_BITS_PER_LEVEL, CLOCK_WHEEL_LEVELS, CLOCK_WHEEL_MERKLE_DEPTH, CLOCK_WHEEL_SLOTS,
+    CLOCK_WHEEL_SPAN, CLOCK_WHEEL_TOTAL_SLOTS, ClockWheelCommit, ClockWheelError, ClockWheelItem,
+    ClockWheelSlotProof, CoReceiptIntentTimeout, EmergencyRevocationEntry, HierarchicalClockWheel,
+    MortalClockWheel, MortalGapBucket, PendingHoleTimeout, TickOutcome, WheelEntry,
+    select_wheel_level_and_slot, wheel_level_stride,
+};
 pub use nft_step::{
     SHEETPAN_NFT_BLOCK_MAGIC, SHEETPAN_NFT_PROTOCOL_LABEL, SheetpanNftBlockProof, SheetpanNftBlockStmt,
     apply_and_prove_sheetpan_nft_block, prove_sheetpan_nft_block, receipt_block_nullifier,
@@ -87,5 +96,11 @@ pub use step::{
     SHEETPAN_STEP_AKITA_MAGIC, SHEETPAN_STEP_MAGIC, SheetpanAkitaTipProof, SheetpanStepProof,
     prove_sheetpan_step, prove_sheetpan_akita_tip, prove_sheetpan_step_from_witness, verify_sheetpan_step,
     verify_sheetpan_akita_tip,
+};
+pub use stateless_gap::{
+    DELTA_RING_CAPACITY, DeltaRing, DeltaRingEntry, GapBatchDelta, GapSplitRecord, GapWitness,
+    MAX_SHARD_PREFIX_BITS, PrefixShardedGapAccumulator, PrefixShardedGapForest,
+    StatelessGapAccumulator, StatelessGapError, VerifiedNonMembership, gap_root_48,
+    shard_index_for_nf, verify_batch_witness_stateless,
 };
 pub use stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_BYTES, STEP_STMT_WIRE_BYTES, STEP_STMT_WORDS, StepStmt};

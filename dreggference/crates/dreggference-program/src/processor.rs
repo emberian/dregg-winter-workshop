@@ -84,6 +84,7 @@ pub fn process_instruction(
         spine_ix::ASSERT_SPINE_TIP => Some(spine_accounts::ASSERT_SYSTEM),
         spine_ix::CHALLENGE_SPINE_TIP => Some(spine_accounts::CHALLENGE_SYSTEM),
         spine_ix::CLAIM_ZK_SPINE_OUTBOX => Some(spine_accounts::CLAIM_SYSTEM),
+        spine_ix::DEPOSIT_DOMAIN_INFLOW => Some(spine_accounts::DEPOSIT_DOMAIN_SYSTEM),
         cf_ix::INIT_POOL5 => Some(cf_accounts::INIT_SYSTEM),
         cf_ix::DEPOSIT_POOL5_NOTE => Some(cf_accounts::DEPOSIT_SYSTEM),
         cf_ix::SPEND_POOL5_PRIVATE => Some(cf_accounts::SPEND_SYSTEM),
@@ -176,6 +177,12 @@ pub fn process_instruction(
         spine_ix::FINALIZE_SPINE_TIP => spine_vault::finalize_tip(program_id, accounts, body),
         spine_ix::CLAIM_ZK_SPINE_OUTBOX => spine_vault::claim_outbox(program_id, accounts, body),
         spine_ix::CLOSE_SPINE_CHALLENGE => spine_vault::close_challenge(program_id, accounts, body),
+        spine_ix::SETTLE_SPINE_TIP_VERIFIED => {
+            spine_vault::settle_tip_verified(program_id, accounts, body)
+        }
+        spine_ix::DEPOSIT_DOMAIN_INFLOW => {
+            spine_vault::deposit_domain_inflow(program_id, accounts, body)
+        }
         cf_ix::INIT_POOL5 => coreceipt_flash::init_pool5(program_id, accounts, body),
         cf_ix::DEPOSIT_POOL5_NOTE => coreceipt_flash::deposit_pool5_note(program_id, accounts, body),
         cf_ix::SPEND_POOL5_PRIVATE => {

@@ -308,6 +308,10 @@ pub enum DreggError {
     SpineUnprovenPayout = 85,
     /// The outbox payout exceeds the vault's finalized liability or its spendable lamports.
     SpineLiabilityExceeded = 86,
+    /// External domain attempted to authorize outflows exceeding its cumulative verified inflows.
+    SpineDomainCapExceeded = 87,
+    /// Rejected zero sentinel (`tip_root == 0`, `statements_root == 0`, etc.).
+    SpineZeroSentinel = 88,
     /// `DRGPOOL5` multi-asset pool or vault invalid, already initialized, or mismatched.
     Pool5Invalid = 96,
     /// `DRGPOOL5` conservation, asset uniformity, or note commitment invariant failed.
@@ -400,6 +404,8 @@ impl From<crate::spine_vault::SpineError> for DreggError {
             SpineError::InvalidResponse => Self::SpineResponseInvalid,
             SpineError::UnprovenPayout => Self::SpineUnprovenPayout,
             SpineError::LiabilityExceeded => Self::SpineLiabilityExceeded,
+            SpineError::DomainCapExceeded => Self::SpineDomainCapExceeded,
+            SpineError::ZeroSentinel => Self::SpineZeroSentinel,
             SpineError::Overflow => Self::ArithmeticOverflow,
         }
     }
