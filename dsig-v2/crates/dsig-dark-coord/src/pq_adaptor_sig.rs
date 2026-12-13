@@ -282,7 +282,7 @@ impl Drop for PqSecretKey {
 pub struct PqStatementY {
     pub params: PqAdaptorParams,
     pub params_digest: [u8; 32],
-    a_left_ntt: Vec<Ring71Ntt>,
+    pub(crate) a_left_ntt: Vec<Ring71Ntt>,
     pub y_target: Vec<Ring71Coeff>,
 }
 
@@ -425,9 +425,68 @@ impl ShortWitness {
         Self::from_rings(params, y)
     }
 
+    /// Deterministic-seed entrypoint embedding a 256-bit secret key (`secret_key32`) with fresh
+    /// per-hop magnitudes `m_k(seed_rho) in [1, B_y]^256` and tail rings `u_k(seed_rho)` expanded
+    /// from `(params.binding_digest(), seed_rho)`.
+    ///
+    /// Because the magnitudes and tail depend solely on `(params, seed_rho)`, any party holding
+    /// `seed_rho` obtains an explicit public affine embedding of `secret_key32` into
+    /// `[-B_y, B_y]^{70 * m}` with constant norm independent of path length `H`.
+    pub fn sample_for_key32_from_seed(
+        params: PqAdaptorParams,
+        secret_key32: &[u8; 32],
+        seed_rho: &[u8; 32],
+    ) -> Result<(PqStatementY, Self), AdaptorError> {
+        params.validate()?;
+        let (mags, mut y) = Self::expand_key32_seed_components(params, seed_rho)?;
+        for bit_idx in 0..256usize {
+            let bit = (secret_key32[bit_idx / 8] >> (bit_idx % 8)) & 1;
+            let signed = if bit == 1 { mags[bit_idx] } else { -mags[bit_idx] };
+            y[bit_idx / DEG71].0[bit_idx % DEG71] = fp_from_signed(signed);
+        }
+        Self::from_rings(params, y)
+    }
+
+    /// Deterministically expand `(mags[0..256], tail_rings)` from `(params, seed_rho)` identically
+    /// to [`Self::sample_for_key32_from_seed`], with `tail_rings` zeroed in the first `256`
+    /// coefficient slots (`0..256`) and populated in all remaining `70 * m - 256` slots.
+    pub fn expand_key32_seed_components(
+        params: PqAdaptorParams,
+        seed_rho: &[u8; 32],
+    ) -> Result<([i64; 256], Vec<Ring71Coeff>), AdaptorError> {
+        params.validate()?;
+        let digest = params.binding_digest();
+        let mut rng = XofRng::bound(*seed_rho, b"DRG/PQ-PTLC/KEY32-SEED/v1", &[&digest], &[]);
+        let mut tail_rings = sample_bounded_rings(&mut rng, params.vec_len(), params.witness_bound);
+        let mag_span = params.witness_bound as u64;
+        let mag_limit = u64::MAX - (u64::MAX % mag_span);
+        let mut mags = [0i64; 256];
+        for (bit_idx, slot) in mags.iter_mut().enumerate() {
+            let mag = loop {
+                let v = rng.next_u64();
+                if v < mag_limit {
+                    break ((v % mag_span) + 1) as i64;
+                }
+            };
+            *slot = mag;
+            tail_rings[bit_idx / DEG71].0[bit_idx % DEG71] = Fp::ZERO;
+        }
+        Ok((mags, tail_rings))
+    }
+
     /// Construct a validated `(PqStatementY, ShortWitness)` from explicit short ring elements.
     pub fn from_rings(
         params: PqAdaptorParams,
+        y: Vec<Ring71Coeff>,
+    ) -> Result<(PqStatementY, Self), AdaptorError> {
+        params.validate()?;
+        let a_left_ntt = expand_a_left_ntt(&params);
+        Self::from_rings_with_a_left(params, a_left_ntt, y)
+    }
+
+    pub(crate) fn from_rings_with_a_left(
+        params: PqAdaptorParams,
+        a_left_ntt: Vec<Ring71Ntt>,
         y: Vec<Ring71Coeff>,
     ) -> Result<(PqStatementY, Self), AdaptorError> {
         params.validate()?;
@@ -437,7 +496,6 @@ impl ShortWitness {
             return Err(AdaptorError::WitnessNormExceeded);
         }
         let params_digest = params.binding_digest();
-        let a_left_ntt = expand_a_left_ntt(&params);
         let y_target = mul_a_full(&a_left_ntt, params.module_rank(), params.left_cols(), &y);
         Ok((
             PqStatementY {
@@ -848,7 +906,7 @@ pub fn open_drglink_witness_payload(
     Ok((payload, bus_salt))
 }
 
-fn expand_a_left_ntt(params: &PqAdaptorParams) -> Vec<Ring71Ntt> {
+pub(crate) fn expand_a_left_ntt(params: &PqAdaptorParams) -> Vec<Ring71Ntt> {
     let k = params.module_rank();
     let cols = params.left_cols();
     let mut xof = TurboShake256::new(TURBOSHAKE_DOMAIN);
@@ -862,7 +920,7 @@ fn expand_a_left_ntt(params: &PqAdaptorParams) -> Vec<Ring71Ntt> {
 }
 
 /// Compute `A_full * v = A_left * v[0..left_cols] + v[left_cols..left_cols + k] in R_q^k`.
-fn mul_a_full(
+pub(crate) fn mul_a_full(
     a_left_ntt: &[Ring71Ntt],
     k: usize,
     left_cols: usize,
@@ -879,6 +937,28 @@ fn mul_a_full(
         }
         out.push(acc.reduce().add(&v[left_cols + r]));
     }
+    out
+}
+
+/// Compute `A_full^T * g in R_q^{left_cols + k}` where `A_full = [A_left | I_k]`.
+pub(crate) fn mul_a_full_transpose(
+    a_left_ntt: &[Ring71Ntt],
+    k: usize,
+    left_cols: usize,
+    g: &[Ring71Coeff],
+) -> Vec<Ring71Coeff> {
+    debug_assert_eq!(a_left_ntt.len(), k * left_cols);
+    debug_assert_eq!(g.len(), k);
+    let g_ntt: Vec<Ring71Ntt> = g.iter().map(Ring71Coeff::to_ntt).collect();
+    let mut out = Vec::with_capacity(left_cols + k);
+    for c in 0..left_cols {
+        let mut acc = Ring71Acc::ZERO;
+        for r in 0..k {
+            acc.add_assign(&a_left_ntt[r * left_cols + c].mul(&g_ntt[r]));
+        }
+        out.push(acc.reduce());
+    }
+    out.extend_from_slice(g);
     out
 }
 
