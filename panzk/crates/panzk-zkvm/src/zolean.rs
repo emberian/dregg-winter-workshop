@@ -6,7 +6,7 @@
 //! * `zklean_semvm.sembook` (24 narrow regions `R_0..R_23`, compiled by `SemReg.compile`);
 //! * `zkhol_semvm.sembook` (12 universal rule-hiding HOL regions `R_0..R_11`, compiled by `SemReg.compile`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use dsig_binfield::wire::{Reader, Writer};
@@ -380,7 +380,7 @@ fn compute_zolean_roots(
 // ------------------------------------------------------------------------------------------------
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ZoleanDeclKind {
     Axiom = 0,
     Defn = 1,
@@ -418,7 +418,7 @@ impl StdAxiomKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ZoleanEnvEntry {
     /// Constant typing entry (`entryKind = 0`). For pre-instantiated closed universe lists (`num_us > 0`),
     /// `raw_hash = ts12(lvl_list_hash || type_expr_hash)`; for monomorphic (`num_us == 0`) or
@@ -459,6 +459,9 @@ pub enum ZoleanEnvEntry {
         summary_lo32: u64,
         expr_hash: [u64; 4],
     },
+    /// Zero-hash Merkle alignment pad (`[0; 4]`) created when lifting a base subtree to `2^d_half`
+    /// during multi-block custom inductive extension (`R_22`/`R_23`); never citable as a declaration.
+    EmptyPad,
 }
 
 /// Canonical `summary_lo32` tag for `ZoleanEnvEntry::OpaqueSubterm` (`R_6` in `SemVmBook.lean`).
@@ -532,6 +535,7 @@ impl ZoleanEnvEntry {
                 expr_hash[2],
                 expr_hash[3],
             ]),
+            ZoleanEnvEntry::EmptyPad => [0u64; 4],
         }
     }
 }
@@ -541,6 +545,10 @@ pub struct HolographicEnv {
     pub entries: Vec<ZoleanEnvEntry>,
     merkle: MerkleTable,
     pub env_root: BinDigest,
+    /// `O(1)` content-keyed lookup from exact `ZoleanEnvEntry` to Merkle leaf index.
+    entry_index: HashMap<ZoleanEnvEntry, usize>,
+    /// `O(1)` lookup from monomorphic `Ctor` `const_id` to `(leaf_idx, raw_hash)` (`Err` = conflicting duplicate).
+    ctor_zero_index: HashMap<u64, Result<(usize, [u64; 4]), ()>>,
 }
 
 impl HolographicEnv {
@@ -571,7 +579,55 @@ impl HolographicEnv {
         // deterministically from the 48-byte `env_root` alone (with 376 bits of collision entropy!).
         let w5 = (hi[1] & !0xFF) | ((merkle.depth as u64) & 0xFF);
         let env_root = words_to_digest48([lo[0], lo[1], lo[2], lo[3], hi[0], w5]);
-        Self { entries, merkle, env_root }
+        let mut entry_index: HashMap<ZoleanEnvEntry, usize> = HashMap::with_capacity(entries.len());
+        let mut ctor_zero_index: HashMap<u64, Result<(usize, [u64; 4]), ()>> = HashMap::new();
+        for (idx, e) in entries.iter().enumerate() {
+            if matches!(e, ZoleanEnvEntry::EmptyPad) {
+                continue;
+            }
+            entry_index.entry(e.clone()).or_insert(idx);
+            if let ZoleanEnvEntry::DeclTyping {
+                const_id,
+                num_us: 0,
+                decl_kind: ZoleanDeclKind::Ctor,
+                raw_hash,
+            } = *e
+            {
+                ctor_zero_index
+                    .entry(const_id)
+                    .and_modify(|slot| {
+                        if let Ok((_, prev_h)) = *slot {
+                            if prev_h != raw_hash {
+                                *slot = Err(());
+                            }
+                        }
+                    })
+                    .or_insert(Ok((idx, raw_hash)));
+            }
+        }
+        Self { entries, merkle, env_root, entry_index, ctor_zero_index }
+    }
+
+    /// `O(1)` content-keyed lookup of an exact `ZoleanEnvEntry` in this environment.
+    pub fn find_entry_index(&self, entry: &ZoleanEnvEntry) -> Option<usize> {
+        if matches!(entry, ZoleanEnvEntry::EmptyPad) {
+            return None;
+        }
+        self.entry_index.get(entry).copied()
+    }
+
+    /// `O(1)` lookup of a monomorphic (`num_us = 0`) constructor entry, detecting conflicting
+    /// duplicate declarations explicitly.
+    pub fn find_ctor_zero_index(&self, const_id: u64) -> Result<usize, ZoleanError> {
+        match self.ctor_zero_index.get(&const_id) {
+            Some(Ok((idx, _))) => Ok(*idx),
+            Some(Err(())) => Err(ZoleanError::InvalidWitness(format!(
+                "conflicting duplicate ctor entries for const_id {const_id} in HolographicEnv"
+            ))),
+            None => Err(ZoleanError::InvalidWitness(format!(
+                "ctor const_id {const_id} missing from pinned HolographicEnv"
+            ))),
+        }
     }
 
     pub fn build(mut entries: Vec<ZoleanEnvEntry>) -> Self {
@@ -608,13 +664,7 @@ impl HolographicEnv {
             raw_leaves.push(e.leaf_hash());
         }
         let mut entries = self.entries.clone();
-        entries.resize(
-            half_cap,
-            ZoleanEnvEntry::OpaqueSubterm {
-                summary_lo32: OPAQUE_SUBTERM_SUMMARY_LO32,
-                expr_hash: [0; 4],
-            },
-        );
+        entries.resize(half_cap, ZoleanEnvEntry::EmptyPad);
         entries.extend_from_slice(delta);
         Ok((Self::from_raw_leaves(entries, &raw_leaves), half_cap))
     }
@@ -731,17 +781,30 @@ impl HolographicEnv {
         let mut env_entries: Vec<ZoleanEnvEntry> = Vec::with_capacity(f_words.len() / 17);
         let mut seen_ctors: BTreeSet<u64> = BTreeSet::new();
         for r in f_words.chunks_exact(17) {
-            let cls = r[0] as u8;
-            let a_e = r[9] as usize;
-            let b_e = r[10] as usize;
-            let c_e = r[11] as usize;
-            if a_e >= cert_exprs.len() || b_e >= cert_exprs.len() || (cls == 6 && c_e >= cert_exprs.len()) {
-                return Err(ZoleanError::InvalidWitness("ZLFACE fact expression handle out of bounds".into()));
+            let cls = u8::try_from(r[0])
+                .map_err(|_| ZoleanError::InvalidWitness("ZLFACE fact cls out of u8 range".into()))?;
+            let a_e = usize::try_from(r[9])
+                .map_err(|_| ZoleanError::InvalidWitness("ZLFACE a_e handle overflow".into()))?;
+            let b_e = usize::try_from(r[10])
+                .map_err(|_| ZoleanError::InvalidWitness("ZLFACE b_e handle overflow".into()))?;
+            let c_e = usize::try_from(r[11])
+                .map_err(|_| ZoleanError::InvalidWitness("ZLFACE c_e handle overflow".into()))?;
+            let ce_a = cert_exprs
+                .get(a_e)
+                .ok_or_else(|| ZoleanError::InvalidWitness("ZLFACE fact a_e handle out of bounds".into()))?;
+            let ce_b = cert_exprs
+                .get(b_e)
+                .ok_or_else(|| ZoleanError::InvalidWitness("ZLFACE fact b_e handle out of bounds".into()))?;
+            if cls == 6 && c_e >= cert_exprs.len() {
+                return Err(ZoleanError::InvalidWitness("ZLFACE fact c_e handle out of bounds".into()));
             }
-            let ulst_a = (cert_exprs[a_e].aux >> 32) as u32;
-            let cl_a = &cert_lvls[ulst_a as usize];
-            let num_us = cl_a.lval as u8;
-            let bh = cert_exprs[b_e].expr_hash;
+            let ulst_a = (ce_a.aux >> 32) as usize;
+            let cl_a = cert_lvls.get(ulst_a).ok_or_else(|| {
+                ZoleanError::InvalidWitness("ZLFACE fact ulst handle out of bounds".into())
+            })?;
+            let num_us = u8::try_from(cl_a.lval)
+                .map_err(|_| ZoleanError::InvalidWitness("ZLFACE num_us exceeds u8".into()))?;
+            let bh = ce_b.expr_hash;
             let raw_hash = if num_us == 0 {
                 bh
             } else {
@@ -756,7 +819,7 @@ impl HolographicEnv {
                     bh[3],
                 ])
             };
-            let const_id = cert_exprs[a_e].d1;
+            let const_id = ce_a.d1;
             let entry = match cls {
                 8 => {
                     let decl_kind = if ctor_const_ids.contains(&const_id) {
@@ -774,10 +837,14 @@ impl HolographicEnv {
                     rec_id: const_id,
                     ctor_id: cert_exprs[c_e].d1,
                     num_us,
-                    n_before_major: r[13] as u16,
-                    n_ctor_args: r[14] as u16,
-                    n_keep_pre: r[15] as u16,
-                    n_drop_params: r[16] as u16,
+                    n_before_major: u16::try_from(r[13])
+                        .map_err(|_| ZoleanError::InvalidWitness("ZLFACE n_before_major exceeds u16".into()))?,
+                    n_ctor_args: u16::try_from(r[14])
+                        .map_err(|_| ZoleanError::InvalidWitness("ZLFACE n_ctor_args exceeds u16".into()))?,
+                    n_keep_pre: u16::try_from(r[15])
+                        .map_err(|_| ZoleanError::InvalidWitness("ZLFACE n_keep_pre exceeds u16".into()))?,
+                    n_drop_params: u16::try_from(r[16])
+                        .map_err(|_| ZoleanError::InvalidWitness("ZLFACE n_drop_params exceeds u16".into()))?,
                     raw_rhs_hash: raw_hash,
                 },
                 _ => {
@@ -873,6 +940,16 @@ pub enum ZoleanFactRule {
         env_idx: usize,
         raw_hash: [u64; 4],
         poly_prem: Option<usize>,
+    },
+    /// `R_8`: `sub ∈ 0..2` direct closed-level citation where `a_expr`'s universe list is
+    /// non-canonical (e.g. `[max 1 0]`), verified elementwise equal to canonical `canon_ulst` via
+    /// `R_16` (`hdr >>> 16 = canon_ulst + 1`).
+    CiteEnvCanon {
+        sub: u8,
+        decl_kind: ZoleanDeclKind,
+        env_idx: usize,
+        raw_hash: [u64; 4],
+        canon_ulst: u32,
     },
     /// `R_8`: `sub = 3` (`BusImportHyp` opening `port_idx` in `portRoot`).
     BusImportHyp { port_idx: usize, schema: u64 },
@@ -1237,9 +1314,18 @@ impl CustomInductiveWitness {
                 .collect();
             let rec_fields_arr = ar.alloc_pairs(&rec_field_pairs);
 
+            let n_fields_u16 = u16::try_from(c.fields.len()).map_err(|_| {
+                ZoleanError::InvalidWitness(format!("custom ctor fields count {} exceeds u16", c.fields.len()))
+            })?;
+            let n_recs_u16 = u16::try_from(c.rec_fields.len()).map_err(|_| {
+                ZoleanError::InvalidWitness(format!(
+                    "custom ctor rec_fields count {} exceeds u16",
+                    c.rec_fields.len()
+                ))
+            })?;
             let c_meta = (c.ctor_type_expr as u64)
-                | ((c.fields.len() as u64) << 32)
-                | ((c.rec_fields.len() as u64) << 48);
+                | ((n_fields_u16 as u64) << 32)
+                | ((n_recs_u16 as u64) << 48);
             let init_ctx_cut = tmp_packed.ctx_cut_id(c.init_ctx_fact);
             let ctor_rec_ptr = ar.alloc_even_words(&[
                 c.ctor_id,
@@ -1255,11 +1341,23 @@ impl CustomInductiveWitness {
         }
         let ctor_info_arr = ar.alloc_pairs(&ctor_info_pairs);
 
+        let num_ctors_u8 = u8::try_from(self.ctors.len()).map_err(|_| {
+            ZoleanError::InvalidWitness(format!(
+                "custom inductive constructor count {} exceeds wire limit 255",
+                self.ctors.len()
+            ))
+        })?;
+        if self.rec_insts.len() > 4 {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "custom inductive recursor instantiation count {} exceeds R_23 limit 4",
+                self.rec_insts.len()
+            )));
+        }
         let meta_word = (self.ind_ulst as u64)
             | ((self.ind_num_lparams as u64) << 32)
             | ((self.num_params as u64) << 40)
             | ((self.num_indices as u64) << 48)
-            | ((self.ctors.len() as u64) << 56);
+            | ((num_ctors_u8 as u64) << 56);
         let ind_meta_ptr = ar.alloc_even_words(&[
             self.ind_id,
             self.rec_id,
@@ -1386,6 +1484,375 @@ pub struct ZoleanWitness {
     pub reflect: Option<ReflectUpgradeInput>,
 }
 
+/// Canonical Rust `Level` / `List Level` summary & TurboSHAKE12 hash encoder shared by
+/// `ZoleanWitness::certify_levels` and `DagArena::intern_lvl` (matching `SemVmBook.lvlHash`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EncodedLevel {
+    pub ch1: Option<u32>,
+    pub ch2: Option<u32>,
+    pub has_param: bool,
+    pub lval: u64,
+    pub mword: u64,
+    pub kids: u64,
+    pub hash256: [u64; 4],
+}
+
+pub(crate) fn encode_level_node(
+    kind: ZoleanLevelKind,
+    get_child: impl Fn(u32) -> Result<(bool, u64, [u64; 4]), ZoleanError>,
+) -> Result<EncodedLevel, ZoleanError> {
+    let (ltag, ch1, ch2, has_param, lval, hash256) = match kind {
+        ZoleanLevelKind::Zero => (
+            0u64,
+            None,
+            None,
+            false,
+            0u64,
+            ts12([DOM_LVL_NODE, 0, 0, 0, 0, 0, 0, 0]),
+        ),
+        ZoleanLevelKind::Succ(u) => {
+            let (hp, lv, h_u) = get_child(u)?;
+            let h = ts12([DOM_LVL_NODE, 1, h_u[0], h_u[1], h_u[2], h_u[3], 0, 0]);
+            (1, Some(u), None, hp, lv.wrapping_add(1), h)
+        }
+        ZoleanLevelKind::Max(a, b) => {
+            let (hp_a, lv_a, ha) = get_child(a)?;
+            let (hp_b, lv_b, hb) = get_child(b)?;
+            let p = ts12([ha[0], ha[1], ha[2], ha[3], hb[0], hb[1], hb[2], hb[3]]);
+            let h = ts12([DOM_LVL_NODE, 2, p[0], p[1], p[2], p[3], 0, 0]);
+            (2, Some(a), Some(b), hp_a || hp_b, lv_a.max(lv_b), h)
+        }
+        ZoleanLevelKind::Imax(a, b) => {
+            let (hp_a, lv_a, ha) = get_child(a)?;
+            let (hp_b, lv_b, hb) = get_child(b)?;
+            let p = ts12([ha[0], ha[1], ha[2], ha[3], hb[0], hb[1], hb[2], hb[3]]);
+            let h = ts12([DOM_LVL_NODE, 3, p[0], p[1], p[2], p[3], 0, 0]);
+            let v = if !hp_b && lv_b == 0 { 0 } else { lv_a.max(lv_b) };
+            (3, Some(a), Some(b), hp_a || hp_b, v, h)
+        }
+        ZoleanLevelKind::Param(p) => {
+            let h = ts12([DOM_LVL_NODE, 4, p as u64, 0, 0, 0, 0, 0]);
+            (4, Some(p), None, true, p as u64, h)
+        }
+        ZoleanLevelKind::ListNil => (
+            5,
+            None,
+            None,
+            false,
+            0,
+            ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]),
+        ),
+        ZoleanLevelKind::ListCons(hd, tl) => {
+            let (hp_a, _, ha) = get_child(hd)?;
+            let (hp_b, lv_b, hb) = get_child(tl)?;
+            let p = ts12([ha[0], ha[1], ha[2], ha[3], hb[0], hb[1], hb[2], hb[3]]);
+            let h = ts12([DOM_LVL_NODE, 6, p[0], p[1], p[2], p[3], 0, 0]);
+            (6, Some(hd), Some(tl), hp_a || hp_b, lv_b.wrapping_add(1), h)
+        }
+    };
+    let mword = ltag | (u64::from(has_param) << 8) | (lval << 16);
+    let kids = pack32(ch1.unwrap_or(0) as u64, ch2.unwrap_or(0) as u64);
+    Ok(EncodedLevel { ch1, ch2, has_param, lval, mword, kids, hash256 })
+}
+
+/// Child expression summary input to [`encode_expr_node`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChildExprSummary {
+    pub bvar_range: u16,
+    pub fvb: u32,
+    pub has_fvar: bool,
+    pub has_lparam: bool,
+    pub is_ctor_nf: bool,
+    pub hash256: [u64; 4],
+}
+
+/// Canonical Rust `Expr` summary & TurboSHAKE12 hash encoder shared by `ZoleanWitness::certify_exprs`
+/// and `DagArena::intern_expr` (matching `SemVmBook.exprHash` bit-for-bit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EncodedExpr {
+    pub is_node: bool,
+    pub bvar_range: u16,
+    pub fvb: u32,
+    pub has_fvar: bool,
+    pub has_lparam: bool,
+    pub is_ctor_nf: bool,
+    pub mword: u64,
+    pub d1: u64,
+    pub kids: u64,
+    pub aux: u64,
+    pub hash256: [u64; 4],
+}
+
+pub(crate) fn encode_expr_node(
+    kind: ZoleanExprKind,
+    get_lvl: impl Fn(u32) -> Result<(bool, u64, [u64; 4]), ZoleanError>,
+    get_expr: impl Fn(u32) -> Result<ChildExprSummary, ZoleanError>,
+) -> Result<EncodedExpr, ZoleanError> {
+    match kind {
+        ZoleanExprKind::Bvar(i) => {
+            let rng = (i.wrapping_add(1) & 0xFFFF) as u16;
+            let mword = (rng as u64) << 16;
+            let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, i, 0, 0, 0, 0, 0]);
+            Ok(EncodedExpr {
+                is_node: false,
+                bvar_range: rng,
+                fvb: 0,
+                has_fvar: false,
+                has_lparam: false,
+                is_ctor_nf: false,
+                mword,
+                d1: i,
+                kids: 0,
+                aux: 0,
+                hash256,
+            })
+        }
+        ZoleanExprKind::Fvar(x) => {
+            let fvb = (x.wrapping_add(1) & 0xFFFF_FFFF) as u32;
+            let mword = 1 | (1 << 8) | ((fvb as u64) << 32);
+            let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, x, 0, 0, 0, 0, 0]);
+            Ok(EncodedExpr {
+                is_node: false,
+                bvar_range: 0,
+                fvb,
+                has_fvar: true,
+                has_lparam: false,
+                is_ctor_nf: false,
+                mword,
+                d1: x,
+                kids: 0,
+                aux: 0,
+                hash256,
+            })
+        }
+        ZoleanExprKind::Sort(u) => {
+            let (hp, _, lh) = get_lvl(u)?;
+            let mword = 2 | (u64::from(hp) << 9);
+            let aux = (u as u64) << 32;
+            let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, lh[0], lh[1], lh[2], lh[3], 0, 0]);
+            Ok(EncodedExpr {
+                is_node: false,
+                bvar_range: 0,
+                fvb: 0,
+                has_fvar: false,
+                has_lparam: hp,
+                is_ctor_nf: false,
+                mword,
+                d1: 0,
+                kids: 0,
+                aux,
+                hash256,
+            })
+        }
+        ZoleanExprKind::Const { const_id, ulst, is_ctor_nf, .. } => {
+            let (hp, lval, lh) = get_lvl(ulst)?;
+            let mword = 3 | (u64::from(hp) << 9) | (u64::from(is_ctor_nf) << 10);
+            let aux = (ulst as u64) << 32;
+            let hash256 = ts12([
+                DOM_EXPR_NODE,
+                mword & 0xFFFF_FFFF,
+                const_id,
+                lval,
+                lh[0],
+                lh[1],
+                lh[2],
+                lh[3],
+            ]);
+            Ok(EncodedExpr {
+                is_node: false,
+                bvar_range: 0,
+                fvb: 0,
+                has_fvar: false,
+                has_lparam: hp,
+                is_ctor_nf,
+                mword,
+                d1: const_id,
+                kids: 0,
+                aux,
+                hash256,
+            })
+        }
+        ZoleanExprKind::LitNat(n) => {
+            let mword = 8u64;
+            let hash256 = ts12([DOM_EXPR_NODE, mword, n, 0, 0, 0, 0, 0]);
+            Ok(EncodedExpr {
+                is_node: false,
+                bvar_range: 0,
+                fvb: 0,
+                has_fvar: false,
+                has_lparam: false,
+                is_ctor_nf: false,
+                mword,
+                d1: n,
+                kids: 0,
+                aux: 0,
+                hash256,
+            })
+        }
+        ZoleanExprKind::OpaqueSubterm {
+            has_fvar,
+            has_lparam,
+            is_ctor_nf,
+            bvar_range,
+            fvb,
+            expr_hash,
+            ..
+        } => {
+            let mword = 10
+                | (u64::from(has_fvar) << 8)
+                | (u64::from(has_lparam) << 9)
+                | (u64::from(is_ctor_nf) << 10)
+                | ((bvar_range as u64) << 16)
+                | ((fvb as u64) << 32);
+            Ok(EncodedExpr {
+                is_node: false,
+                bvar_range,
+                fvb,
+                has_fvar,
+                has_lparam,
+                is_ctor_nf,
+                mword,
+                d1: 0,
+                kids: 0,
+                aux: 0,
+                hash256: expr_hash,
+            })
+        }
+        ZoleanExprKind::App(f, a) | ZoleanExprKind::Lam(f, a) | ZoleanExprKind::ForallE(f, a) => {
+            let etag = match kind {
+                ZoleanExprKind::App(..) => 4u64,
+                ZoleanExprKind::Lam(..) => 5u64,
+                _ => 6u64,
+            };
+            let c1 = get_expr(f)?;
+            let c2 = get_expr(a)?;
+            let rng = if etag == 4 {
+                c1.bvar_range.max(c2.bvar_range)
+            } else {
+                c1.bvar_range.max(c2.bvar_range.saturating_sub(1))
+            };
+            let fvb = c1.fvb.max(c2.fvb);
+            let fv = c1.has_fvar || c2.has_fvar;
+            let lp = c1.has_lparam || c2.has_lparam;
+            let nf = etag == 4 && c1.is_ctor_nf && c2.is_ctor_nf;
+            let mword = etag
+                | (u64::from(fv) << 8)
+                | (u64::from(lp) << 9)
+                | (u64::from(nf) << 10)
+                | ((rng as u64) << 16)
+                | ((fvb as u64) << 32);
+            let kids = pack32(f as u64, a as u64);
+            let p12 = ts12([
+                c1.hash256[0],
+                c1.hash256[1],
+                c1.hash256[2],
+                c1.hash256[3],
+                c2.hash256[0],
+                c2.hash256[1],
+                c2.hash256[2],
+                c2.hash256[3],
+            ]);
+            let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, p12[0], p12[1], p12[2], p12[3], 0, 0]);
+            Ok(EncodedExpr {
+                is_node: true,
+                bvar_range: rng,
+                fvb,
+                has_fvar: fv,
+                has_lparam: lp,
+                is_ctor_nf: nf,
+                mword,
+                d1: 0,
+                kids,
+                aux: 0,
+                hash256,
+            })
+        }
+        ZoleanExprKind::LetE(t, v, b) => {
+            let c1 = get_expr(t)?;
+            let c2 = get_expr(v)?;
+            let c3 = get_expr(b)?;
+            let rng = c1.bvar_range.max(c2.bvar_range).max(c3.bvar_range.saturating_sub(1));
+            let fvb = c1.fvb.max(c2.fvb).max(c3.fvb);
+            let fv = c1.has_fvar || c2.has_fvar || c3.has_fvar;
+            let lp = c1.has_lparam || c2.has_lparam || c3.has_lparam;
+            let mword = 7
+                | (u64::from(fv) << 8)
+                | (u64::from(lp) << 9)
+                | ((rng as u64) << 16)
+                | ((fvb as u64) << 32);
+            let kids = pack32(t as u64, v as u64);
+            let aux = b as u64;
+            let p12 = ts12([
+                c1.hash256[0],
+                c1.hash256[1],
+                c1.hash256[2],
+                c1.hash256[3],
+                c2.hash256[0],
+                c2.hash256[1],
+                c2.hash256[2],
+                c2.hash256[3],
+            ]);
+            let p123 = ts12([
+                p12[0],
+                p12[1],
+                p12[2],
+                p12[3],
+                c3.hash256[0],
+                c3.hash256[1],
+                c3.hash256[2],
+                c3.hash256[3],
+            ]);
+            let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, p123[0], p123[1], p123[2], p123[3], 0, 0]);
+            Ok(EncodedExpr {
+                is_node: true,
+                bvar_range: rng,
+                fvb,
+                has_fvar: fv,
+                has_lparam: lp,
+                is_ctor_nf: false,
+                mword,
+                d1: 0,
+                kids,
+                aux,
+                hash256,
+            })
+        }
+        ZoleanExprKind::Proj { struct_id, field_idx, expr } => {
+            let c1 = get_expr(expr)?;
+            let mword = 9
+                | (u64::from(c1.has_fvar) << 8)
+                | (u64::from(c1.has_lparam) << 9)
+                | ((c1.bvar_range as u64) << 16)
+                | ((c1.fvb as u64) << 32);
+            let kids = expr as u64;
+            let aux = field_idx << 32;
+            let hash256 = ts12([
+                DOM_EXPR_NODE,
+                mword & 0xFFFF_FFFF,
+                struct_id,
+                field_idx,
+                c1.hash256[0],
+                c1.hash256[1],
+                c1.hash256[2],
+                c1.hash256[3],
+            ]);
+            Ok(EncodedExpr {
+                is_node: true,
+                bvar_range: c1.bvar_range,
+                fvb: c1.fvb,
+                has_fvar: c1.has_fvar,
+                has_lparam: c1.has_lparam,
+                is_ctor_nf: false,
+                mword,
+                d1: struct_id,
+                kids,
+                aux,
+                hash256,
+            })
+        }
+    }
+}
+
 impl ZoleanWitness {
     /// Compute the canonical 48-byte `goal_expr_hash` of this witness.
     pub fn compute_goal_hash(&self) -> Result<BinDigest, ZoleanError> {
@@ -1400,64 +1867,32 @@ impl ZoleanWitness {
     fn certify_levels(&self) -> Result<Vec<CertLevel>, ZoleanError> {
         let mut out: Vec<CertLevel> = Vec::with_capacity(self.levels.len());
         for (idx, &k) in self.levels.iter().enumerate() {
-            let (ltag, ch1, ch2, has_param, lval, hash) = match k {
-                ZoleanLevelKind::Zero => (0u64, None, None, 0u64, 0u64, ts12([DOM_LVL_NODE, 0, 0, 0, 0, 0, 0, 0])),
-                ZoleanLevelKind::Succ(u) => {
-                    let prev = out
-                        .get(u as usize)
-                        .ok_or_else(|| ZoleanError::InvalidWitness("level succ child out of order".into()))?;
-                    let h = ts12([DOM_LVL_NODE, 1, prev.hash[0], prev.hash[1], prev.hash[2], prev.hash[3], 0, 0]);
-                    (1, Some(u), None, prev.has_param, prev.lval + 1, h)
-                }
-                ZoleanLevelKind::Max(a, b) => {
-                    let la = out.get(a as usize).ok_or_else(|| ZoleanError::InvalidWitness("max a".into()))?;
-                    let lb = out.get(b as usize).ok_or_else(|| ZoleanError::InvalidWitness("max b".into()))?;
-                    let p = ts12([
-                        la.hash[0], la.hash[1], la.hash[2], la.hash[3], lb.hash[0], lb.hash[1], lb.hash[2], lb.hash[3],
-                    ]);
-                    let h = ts12([DOM_LVL_NODE, 2, p[0], p[1], p[2], p[3], 0, 0]);
-                    (2, Some(a), Some(b), la.has_param | lb.has_param, la.lval.max(lb.lval), h)
-                }
-                ZoleanLevelKind::Imax(a, b) => {
-                    let la = out.get(a as usize).ok_or_else(|| ZoleanError::InvalidWitness("imax a".into()))?;
-                    let lb = out.get(b as usize).ok_or_else(|| ZoleanError::InvalidWitness("imax b".into()))?;
-                    let p = ts12([
-                        la.hash[0], la.hash[1], la.hash[2], la.hash[3], lb.hash[0], lb.hash[1], lb.hash[2], lb.hash[3],
-                    ]);
-                    let h = ts12([DOM_LVL_NODE, 3, p[0], p[1], p[2], p[3], 0, 0]);
-                    let v = if lb.lval == 0 && lb.has_param == 0 { 0 } else { la.lval.max(lb.lval) };
-                    (3, Some(a), Some(b), la.has_param | lb.has_param, v, h)
-                }
-                ZoleanLevelKind::Param(p) => {
-                    let h = ts12([DOM_LVL_NODE, 4, p as u64, 0, 0, 0, 0, 0]);
-                    (4, Some(p), None, 1, p as u64, h)
-                }
-                ZoleanLevelKind::ListNil => {
-                    (5, None, None, 0, 0, ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]))
-                }
-                ZoleanLevelKind::ListCons(hd, tl) => {
-                    let la = out.get(hd as usize).ok_or_else(|| ZoleanError::InvalidWitness("cons hd".into()))?;
-                    let lb = out.get(tl as usize).ok_or_else(|| ZoleanError::InvalidWitness("cons tl".into()))?;
-                    let p = ts12([
-                        la.hash[0], la.hash[1], la.hash[2], la.hash[3], lb.hash[0], lb.hash[1], lb.hash[2], lb.hash[3],
-                    ]);
-                    let h = ts12([DOM_LVL_NODE, 6, p[0], p[1], p[2], p[3], 0, 0]);
-                    (6, Some(hd), Some(tl), la.has_param | lb.has_param, lb.lval + 1, h)
-                }
-            };
-            let mword = ltag | (has_param << 8) | (lval << 16);
-            let kids = pack32(ch1.unwrap_or(0) as u64, ch2.unwrap_or(0) as u64);
+            let enc = encode_level_node(k, |u| {
+                let prev = out
+                    .get(u as usize)
+                    .ok_or_else(|| ZoleanError::InvalidWitness("level child out of bounds/order".into()))?;
+                Ok((prev.has_param != 0, prev.lval, prev.hash))
+            })?;
             let cert_leaf = ts12([
                 DOM_LVL_CERT,
                 idx as u64,
-                mword,
-                kids,
-                hash[0],
-                hash[1],
-                hash[2],
-                hash[3],
+                enc.mword,
+                enc.kids,
+                enc.hash256[0],
+                enc.hash256[1],
+                enc.hash256[2],
+                enc.hash256[3],
             ]);
-            out.push(CertLevel { mword, kids, ch1, ch2, lval, has_param, hash, cert_leaf });
+            out.push(CertLevel {
+                mword: enc.mword,
+                kids: enc.kids,
+                ch1: enc.ch1,
+                ch2: enc.ch2,
+                lval: enc.lval,
+                has_param: u64::from(enc.has_param),
+                hash: enc.hash256,
+                cert_leaf,
+            });
         }
         Ok(out)
     }
@@ -1465,221 +1900,49 @@ impl ZoleanWitness {
     fn certify_exprs(&self, lvls: &[CertLevel]) -> Result<Vec<CertExpr>, ZoleanError> {
         let mut out: Vec<CertExpr> = Vec::with_capacity(self.exprs.len());
         for (idx, &k) in self.exprs.iter().enumerate() {
-            let ce = match k {
-                ZoleanExprKind::Bvar(i) => {
-                    // An index past the 16-bit range field has no valid summary. The row is still
-                    // built (with the wrapped range a cheating prover would claim) so the book,
-                    // not this builder, is what refuses it: `R_6` traps on `i >= 65535`.
-                    let rng = i.wrapping_add(1) & 0xFFFF;
-                    let mword = rng << 16;
-                    let eh = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, i, 0, 0, 0, 0, 0]);
-                    let bd = ts12([i, 0, 0, eh[0], eh[1], eh[2], eh[3], 0]);
-                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
-                    CertExpr { is_node: false, mword, d1: i, kids: 0, aux: 0, expr_hash: eh, cert_leaf: cl, kind: k }
-                }
-                ZoleanExprKind::Fvar(x) => {
-                    // As for `Bvar`: `R_6` traps on `x >= 2^32 - 1`.
-                    let fvb = x.wrapping_add(1) & 0xFFFF_FFFF;
-                    let mword = 1 | (1 << 8) | (fvb << 32);
-                    let eh = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, x, 0, 0, 0, 0, 0]);
-                    let bd = ts12([x, 0, 0, eh[0], eh[1], eh[2], eh[3], 0]);
-                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
-                    CertExpr { is_node: false, mword, d1: x, kids: 0, aux: 0, expr_hash: eh, cert_leaf: cl, kind: k }
-                }
-                ZoleanExprKind::Sort(u) => {
-                    let lu = lvls.get(u as usize).ok_or_else(|| ZoleanError::InvalidWitness("sort lvl".into()))?;
-                    let mword = 2 | (lu.has_param << 9);
-                    let aux = (u as u64) << 32;
-                    let eh = ts12([
-                        DOM_EXPR_NODE,
-                        mword & 0xFFFF_FFFF,
-                        lu.hash[0],
-                        lu.hash[1],
-                        lu.hash[2],
-                        lu.hash[3],
-                        0,
-                        0,
-                    ]);
-                    let bd = ts12([0, 0, aux, eh[0], eh[1], eh[2], eh[3], 0]);
-                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
-                    CertExpr { is_node: false, mword, d1: 0, kids: 0, aux, expr_hash: eh, cert_leaf: cl, kind: k }
-                }
-                ZoleanExprKind::Const { const_id, ulst, is_ctor_nf, .. } => {
-                    let lu = lvls.get(ulst as usize).ok_or_else(|| ZoleanError::InvalidWitness("const ulst".into()))?;
-                    let nf_bit = u64::from(is_ctor_nf);
-                    let mword = 3 | (lu.has_param << 9) | (nf_bit << 10);
-                    let aux = (ulst as u64) << 32;
-                    let eh = ts12([
-                        DOM_EXPR_NODE,
-                        mword & 0xFFFF_FFFF,
-                        const_id,
-                        lu.lval,
-                        lu.hash[0],
-                        lu.hash[1],
-                        lu.hash[2],
-                        lu.hash[3],
-                    ]);
-                    let bd = ts12([const_id, 0, aux, eh[0], eh[1], eh[2], eh[3], 0]);
-                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
-                    CertExpr { is_node: false, mword, d1: const_id, kids: 0, aux, expr_hash: eh, cert_leaf: cl, kind: k }
-                }
-                ZoleanExprKind::LitNat(n) => {
-                    let mword = 8u64;
-                    let eh = ts12([DOM_EXPR_NODE, mword, n, 0, 0, 0, 0, 0]);
-                    let bd = ts12([n, 0, 0, eh[0], eh[1], eh[2], eh[3], 0]);
-                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
-                    CertExpr { is_node: false, mword, d1: n, kids: 0, aux: 0, expr_hash: eh, cert_leaf: cl, kind: k }
-                }
-                ZoleanExprKind::OpaqueSubterm {
-                    has_fvar,
-                    has_lparam,
-                    is_ctor_nf,
-                    bvar_range,
-                    fvb,
-                    expr_hash,
-                    ..
-                } => {
-                    let mword = 10
-                        | (u64::from(has_fvar) << 8)
-                        | (u64::from(has_lparam) << 9)
-                        | (u64::from(is_ctor_nf) << 10)
-                        | ((bvar_range as u64) << 16)
-                        | ((fvb as u64) << 32);
-                    let bd = ts12([0, 0, 0, expr_hash[0], expr_hash[1], expr_hash[2], expr_hash[3], 0]);
-                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
-                    CertExpr { is_node: false, mword, d1: 0, kids: 0, aux: 0, expr_hash, cert_leaf: cl, kind: k }
-                }
-                ZoleanExprKind::App(f, a) | ZoleanExprKind::Lam(f, a) | ZoleanExprKind::ForallE(f, a) => {
-                    let etag = match k {
-                        ZoleanExprKind::App(..) => 4u64,
-                        ZoleanExprKind::Lam(..) => 5u64,
-                        _ => 6u64,
-                    };
-                    let c1 = out.get(f as usize).cloned().unwrap_or(CertExpr {
-                        is_node: false,
-                        mword: 0,
-                        d1: 0,
-                        kids: 0,
-                        aux: 0,
-                        expr_hash: [0; 4],
-                        cert_leaf: [0; 4],
-                        kind: ZoleanExprKind::Bvar(0),
-                    });
-                    let c2 = out.get(a as usize).cloned().unwrap_or(c1);
-                    let fv1 = (c1.mword >> 8) & 1;
-                    let lp1 = (c1.mword >> 9) & 1;
-                    let nf1 = (c1.mword >> 10) & 1;
-                    let r1 = (c1.mword >> 16) & 0xFFFF;
-                    let fb1 = c1.mword >> 32;
-                    let fv2 = (c2.mword >> 8) & 1;
-                    let lp2 = (c2.mword >> 9) & 1;
-                    let nf2 = (c2.mword >> 10) & 1;
-                    let r2 = (c2.mword >> 16) & 0xFFFF;
-                    let fb2 = c2.mword >> 32;
-                    let rng = if etag == 4 { r1.max(r2) } else { r1.max(r2.saturating_sub(1)) };
-                    let fvb = fb1.max(fb2);
-                    let fv = fv1 | fv2;
-                    let lp = lp1 | lp2;
-                    let nf = if etag == 4 { nf1 & nf2 } else { 0 };
-                    let mword = etag | (fv << 8) | (lp << 9) | (nf << 10) | (rng << 16) | (fvb << 32);
-                    let kids = pack32(f as u64, a as u64);
-                    let p12 = ts12([
-                        c1.expr_hash[0],
-                        c1.expr_hash[1],
-                        c1.expr_hash[2],
-                        c1.expr_hash[3],
-                        c2.expr_hash[0],
-                        c2.expr_hash[1],
-                        c2.expr_hash[2],
-                        c2.expr_hash[3],
-                    ]);
-                    let eh = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, p12[0], p12[1], p12[2], p12[3], 0, 0]);
-                    let bd = ts12([0, kids, 0, eh[0], eh[1], eh[2], eh[3], 0]);
-                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
-                    CertExpr { is_node: true, mword, d1: 0, kids, aux: 0, expr_hash: eh, cert_leaf: cl, kind: k }
-                }
-                ZoleanExprKind::LetE(t, v, b) => {
-                    let c1 = out.get(t as usize).ok_or_else(|| ZoleanError::InvalidWitness("let t".into()))?;
-                    let c2 = out.get(v as usize).ok_or_else(|| ZoleanError::InvalidWitness("let v".into()))?;
-                    let c3 = out.get(b as usize).ok_or_else(|| ZoleanError::InvalidWitness("let b".into()))?;
-                    let r1 = (c1.mword >> 16) & 0xFFFF;
-                    let r2 = (c2.mword >> 16) & 0xFFFF;
-                    let r3 = (c3.mword >> 16) & 0xFFFF;
-                    let rng = r1.max(r2).max(r3.saturating_sub(1));
-                    let fvb = (c1.mword >> 32).max(c2.mword >> 32).max(c3.mword >> 32);
-                    let fv = ((c1.mword >> 8) & 1) | ((c2.mword >> 8) & 1) | ((c3.mword >> 8) & 1);
-                    let lp = ((c1.mword >> 9) & 1) | ((c2.mword >> 9) & 1) | ((c3.mword >> 9) & 1);
-                    let mword = 7 | (fv << 8) | (lp << 9) | (rng << 16) | (fvb << 32);
-                    let kids = pack32(t as u64, v as u64);
-                    let aux = b as u64;
-                    let p12 = ts12([
-                        c1.expr_hash[0],
-                        c1.expr_hash[1],
-                        c1.expr_hash[2],
-                        c1.expr_hash[3],
-                        c2.expr_hash[0],
-                        c2.expr_hash[1],
-                        c2.expr_hash[2],
-                        c2.expr_hash[3],
-                    ]);
-                    let p123 = ts12([
-                        p12[0],
-                        p12[1],
-                        p12[2],
-                        p12[3],
-                        c3.expr_hash[0],
-                        c3.expr_hash[1],
-                        c3.expr_hash[2],
-                        c3.expr_hash[3],
-                    ]);
-                    let eh = ts12([
-                        DOM_EXPR_NODE,
-                        mword & 0xFFFF_FFFF,
-                        p123[0],
-                        p123[1],
-                        p123[2],
-                        p123[3],
-                        0,
-                        0,
-                    ]);
-                    let bd = ts12([0, kids, aux, eh[0], eh[1], eh[2], eh[3], 0]);
-                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
-                    CertExpr { is_node: true, mword, d1: 0, kids, aux, expr_hash: eh, cert_leaf: cl, kind: k }
-                }
-                ZoleanExprKind::Proj { struct_id, field_idx, expr } => {
-                    let c1 = out.get(expr as usize).ok_or_else(|| ZoleanError::InvalidWitness("proj expr".into()))?;
-                    let fv = (c1.mword >> 8) & 1;
-                    let lp = (c1.mword >> 9) & 1;
-                    let rng = (c1.mword >> 16) & 0xFFFF;
-                    let fvb = c1.mword >> 32;
-                    let mword = 9 | (fv << 8) | (lp << 9) | (rng << 16) | (fvb << 32);
-                    let kids = expr as u64;
-                    let aux = field_idx << 32;
-                    let eh = ts12([
-                        DOM_EXPR_NODE,
-                        mword & 0xFFFF_FFFF,
-                        struct_id,
-                        field_idx,
-                        c1.expr_hash[0],
-                        c1.expr_hash[1],
-                        c1.expr_hash[2],
-                        c1.expr_hash[3],
-                    ]);
-                    let bd = ts12([struct_id, kids, aux, eh[0], eh[1], eh[2], eh[3], 0]);
-                    let cl = ts12([DOM_EXPR_CERT, idx as u64, mword, bd[0], bd[1], bd[2], bd[3], 0]);
-                    CertExpr {
-                        is_node: true,
-                        mword,
-                        d1: struct_id,
-                        kids,
-                        aux,
-                        expr_hash: eh,
-                        cert_leaf: cl,
-                        kind: k,
-                    }
-                }
-            };
-            out.push(ce);
+            let enc = encode_expr_node(
+                k,
+                |u| {
+                    let lu = lvls
+                        .get(u as usize)
+                        .ok_or_else(|| ZoleanError::InvalidWitness("expr level handle out of bounds".into()))?;
+                    Ok((lu.has_param != 0, lu.lval, lu.hash))
+                },
+                |child| {
+                    let c = out
+                        .get(child as usize)
+                        .ok_or_else(|| ZoleanError::InvalidWitness("expr child handle out of bounds/order".into()))?;
+                    Ok(ChildExprSummary {
+                        bvar_range: ((c.mword >> 16) & 0xFFFF) as u16,
+                        fvb: (c.mword >> 32) as u32,
+                        has_fvar: ((c.mword >> 8) & 1) != 0,
+                        has_lparam: ((c.mword >> 9) & 1) != 0,
+                        is_ctor_nf: ((c.mword >> 10) & 1) != 0,
+                        hash256: c.expr_hash,
+                    })
+                },
+            )?;
+            let bd = ts12([
+                enc.d1,
+                enc.kids,
+                enc.aux,
+                enc.hash256[0],
+                enc.hash256[1],
+                enc.hash256[2],
+                enc.hash256[3],
+                0,
+            ]);
+            let cert_leaf = ts12([DOM_EXPR_CERT, idx as u64, enc.mword, bd[0], bd[1], bd[2], bd[3], 0]);
+            out.push(CertExpr {
+                is_node: enc.is_node,
+                mword: enc.mword,
+                d1: enc.d1,
+                kids: enc.kids,
+                aux: enc.aux,
+                expr_hash: enc.hash256,
+                cert_leaf,
+                kind: k,
+            });
         }
         Ok(out)
     }
@@ -2133,6 +2396,38 @@ impl ZoleanWitness {
                     ]);
                     (8u64, ptr)
                 }
+                ZoleanFactRule::CiteEnvCanon { sub, decl_kind, env_idx, raw_hash, canon_ulst } => {
+                    let hdr = (*sub as u64)
+                        | ((*decl_kind as u64) << 8)
+                        | (((*canon_ulst as u64) + 1) << 16);
+                    let e1_adv = alloc_expr_open(ar, &mut expr_open_cache, f.a_expr);
+                    let e2_adv = alloc_expr_open(ar, &mut expr_open_cache, f.b_expr);
+                    let e3_adv = alloc_lvl_open(ar, &mut lvl_open_cache, *canon_ulst);
+                    let env_pp = ar.alloc_merkle_path(&env.path(*env_idx));
+                    let raw_hp = ar.alloc_even_quad(*raw_hash);
+                    let ctor_adv = if *sub == 2 {
+                        alloc_expr_open(ar, &mut expr_open_cache, f.c_field)
+                    } else {
+                        0
+                    };
+                    let ptr = ar.alloc_even_words(&[
+                        hdr,
+                        fw[0],
+                        fw[1],
+                        fw[2],
+                        fw[3],
+                        0,
+                        e1_adv,
+                        e2_adv,
+                        *env_idx as u64,
+                        env_pp,
+                        raw_hp,
+                        e3_adv,
+                        0,
+                        ctor_adv,
+                    ]);
+                    (8u64, ptr)
+                }
                 ZoleanFactRule::BusImportHyp { port_idx, schema } => {
                     let hdr = 3u64 | (*schema << 16);
                     let e2_adv = alloc_expr_open(ar, &mut expr_open_cache, f.b_expr);
@@ -2473,18 +2768,30 @@ impl ZoleanWitness {
                 continue;
             }
             let r = &e_raw[ei].1;
+            let mark_e = |slot: u64, reach_e: &mut [bool]| -> Result<(), ZoleanError> {
+                let idx = usize::try_from(slot)
+                    .map_err(|_| ZoleanError::InvalidWitness("ZLWIT expr child handle overflow".into()))?;
+                if idx >= reach_e.len() {
+                    return Err(ZoleanError::InvalidWitness(format!(
+                        "ZLWIT expr child handle {idx} out of bounds ({})",
+                        reach_e.len()
+                    )));
+                }
+                reach_e[idx] = true;
+                Ok(())
+            };
             match r[0] {
                 4..=6 => {
-                    reach_e[r[2] as usize] = true;
-                    reach_e[r[3] as usize] = true;
+                    mark_e(r[2], &mut reach_e)?;
+                    mark_e(r[3], &mut reach_e)?;
                 }
                 7 => {
-                    reach_e[r[2] as usize] = true;
-                    reach_e[r[3] as usize] = true;
-                    reach_e[r[4] as usize] = true;
+                    mark_e(r[2], &mut reach_e)?;
+                    mark_e(r[3], &mut reach_e)?;
+                    mark_e(r[4], &mut reach_e)?;
                 }
                 9 => {
-                    reach_e[r[2] as usize] = true;
+                    mark_e(r[2], &mut reach_e)?;
                 }
                 _ => {}
             }
@@ -2532,25 +2839,7 @@ impl ZoleanWitness {
         let mut ctor_env_map: BTreeMap<u64, usize> = BTreeMap::new();
         if let Some(env) = pinned_env {
             for &cid in ctor_const_ids {
-                let ei = env
-                    .entries
-                    .iter()
-                    .position(|e| {
-                        matches!(
-                            e,
-                            ZoleanEnvEntry::DeclTyping {
-                                const_id,
-                                num_us: 0,
-                                decl_kind: ZoleanDeclKind::Ctor,
-                                ..
-                            } if *const_id == cid
-                        )
-                    })
-                    .ok_or_else(|| {
-                        ZoleanError::InvalidWitness(format!(
-                            "ctor const_id {cid} missing from pinned HolographicEnv"
-                        ))
-                    })?;
+                let ei = env.find_ctor_zero_index(cid)?;
                 ctor_env_map.insert(cid, ei);
             }
         } else {
@@ -2573,12 +2862,32 @@ impl ZoleanWitness {
                 continue;
             }
             let r = &e_raw[ei].1;
+            let lookup_e = |raw: u64, e_remap: &[u32]| -> Result<u32, ZoleanError> {
+                let idx = usize::try_from(raw)
+                    .map_err(|_| ZoleanError::InvalidWitness("ZLWIT expr handle overflow".into()))?;
+                let mapped = *e_remap
+                    .get(idx)
+                    .ok_or_else(|| ZoleanError::InvalidWitness("ZLWIT expr handle out of bounds".into()))?;
+                if mapped == u32::MAX {
+                    return Err(ZoleanError::InvalidWitness(
+                        "ZLWIT expr child out of topological order".into(),
+                    ));
+                }
+                Ok(mapped)
+            };
             let ek = match r[0] {
                 0 => ZoleanExprKind::Bvar(r[1]),
                 1 => ZoleanExprKind::Fvar(r[1]),
-                2 => ZoleanExprKind::Sort(r[6] as u32),
+                2 => ZoleanExprKind::Sort(
+                    u32::try_from(r[6])
+                        .map_err(|_| ZoleanError::InvalidWitness("ZLWIT sort level overflow".into()))?,
+                ),
                 3 => {
-                    let ulst = intern_ulst(r[5], r[6] as u32, r[7] as u32);
+                    let l1 = u32::try_from(r[6])
+                        .map_err(|_| ZoleanError::InvalidWitness("ZLWIT const l1 overflow".into()))?;
+                    let l2 = u32::try_from(r[7])
+                        .map_err(|_| ZoleanError::InvalidWitness("ZLWIT const l2 overflow".into()))?;
+                    let ulst = intern_ulst(r[5], l1, l2);
                     let is_ctor = r[5] == 0 && ctor_const_ids.contains(&r[1]);
                     ZoleanExprKind::Const {
                         const_id: r[1],
@@ -2587,19 +2896,19 @@ impl ZoleanWitness {
                         ctor_env_idx: if is_ctor { ctor_env_map.get(&r[1]).copied() } else { None },
                     }
                 }
-                4 => ZoleanExprKind::App(e_remap[r[2] as usize], e_remap[r[3] as usize]),
-                5 => ZoleanExprKind::Lam(e_remap[r[2] as usize], e_remap[r[3] as usize]),
-                6 => ZoleanExprKind::ForallE(e_remap[r[2] as usize], e_remap[r[3] as usize]),
+                4 => ZoleanExprKind::App(lookup_e(r[2], &e_remap)?, lookup_e(r[3], &e_remap)?),
+                5 => ZoleanExprKind::Lam(lookup_e(r[2], &e_remap)?, lookup_e(r[3], &e_remap)?),
+                6 => ZoleanExprKind::ForallE(lookup_e(r[2], &e_remap)?, lookup_e(r[3], &e_remap)?),
                 7 => ZoleanExprKind::LetE(
-                    e_remap[r[2] as usize],
-                    e_remap[r[3] as usize],
-                    e_remap[r[4] as usize],
+                    lookup_e(r[2], &e_remap)?,
+                    lookup_e(r[3], &e_remap)?,
+                    lookup_e(r[4], &e_remap)?,
                 ),
                 8 => ZoleanExprKind::LitNat(r[1]),
                 9 => ZoleanExprKind::Proj {
                     struct_id: r[1],
                     field_idx: r[5],
-                    expr: e_remap[r[2] as usize],
+                    expr: lookup_e(r[2], &e_remap)?,
                 },
                 t => return Err(ZoleanError::InvalidWitness(format!("unknown ZLWIT expr tag {t}"))),
             };
@@ -2624,12 +2933,19 @@ impl ZoleanWitness {
         // 4. Translate reachable `F` rows into `ZoleanFactStep`s!
         let mut f_remap: Vec<usize> = vec![usize::MAX; f_raw.len()];
         let mut facts: Vec<ZoleanFactStep> = Vec::new();
-        let me = |old_e: u64| -> u32 {
-            let idx = old_e as usize;
+        let me = |old_e: u64| -> Result<u32, ZoleanError> {
+            let idx = usize::try_from(old_e).map_err(|_| {
+                ZoleanError::InvalidWitness(format!("ZLWIT expr handle {old_e} overflow"))
+            })?;
             if idx < e_remap.len() && e_remap[idx] != u32::MAX {
-                e_remap[idx]
+                Ok(e_remap[idx])
+            } else if old_e == 0 {
+                Ok(0)
             } else {
-                0
+                Err(ZoleanError::InvalidWitness(format!(
+                    "ZLWIT expr handle {old_e} out of bounds ({})",
+                    e_remap.len()
+                )))
             }
         };
 
@@ -2642,9 +2958,9 @@ impl ZoleanWitness {
             f_remap[fi] = my_new_idx;
             let rank = (my_new_idx + 1) as u32;
             let cls = r[0] as u8;
-            let a_e = me(r[9]);
-            let b_e = me(r[10]);
-            let c_e = me(r[11]);
+            let a_e = me(r[9])?;
+            let b_e = me(r[10])?;
+            let c_e = me(r[11])?;
 
             if fi == goal_raw_idx {
                 // `kGoal` (`cls == 9` in `Flat.lean`): `r[1]` is `CtxNil`, `r[2]` is `(TY, r[1], pf, goalTy)` -> `R_9` `sub = 4: CloseEmptyCtx`!
@@ -2674,10 +2990,20 @@ impl ZoleanWitness {
             match kind_opt {
                 None => {
                     // Public declaration citation (`cls ∈ {8=CiteTyping, 7=CiteDelta, 6=CiteRecSchema}`):
-                    let ulst_a = (cert_exprs[a_e as usize].aux >> 32) as u32;
-                    let cl_a = &cert_lvls[ulst_a as usize];
-                    let num_us = cl_a.lval as u8;
-                    let bh = cert_exprs[b_e as usize].expr_hash;
+                    let ce_a = cert_exprs.get(a_e as usize).ok_or_else(|| {
+                        ZoleanError::InvalidWitness("ZLWIT public fact a_e handle out of bounds".into())
+                    })?;
+                    let ce_b = cert_exprs.get(b_e as usize).ok_or_else(|| {
+                        ZoleanError::InvalidWitness("ZLWIT public fact b_e handle out of bounds".into())
+                    })?;
+                    let ulst_a = (ce_a.aux >> 32) as usize;
+                    let cl_a = cert_lvls.get(ulst_a).ok_or_else(|| {
+                        ZoleanError::InvalidWitness("ZLWIT public fact ulst handle out of bounds".into())
+                    })?;
+                    let num_us = u8::try_from(cl_a.lval).map_err(|_| {
+                        ZoleanError::InvalidWitness("ZLWIT public fact num_us exceeds u8".into())
+                    })?;
+                    let bh = ce_b.expr_hash;
                     let raw_hash = if num_us == 0 {
                         bh
                     } else {
@@ -2692,7 +3018,7 @@ impl ZoleanWitness {
                             bh[3],
                         ])
                     };
-                    let const_id = cert_exprs[a_e as usize].d1;
+                    let const_id = ce_a.d1;
                     let (sub, decl_kind, n3_or_cut, f3_lo, f3_hi) = match cls {
                         8 => {
                             let dk = if ctor_const_ids.contains(&const_id) {
@@ -2704,10 +3030,18 @@ impl ZoleanWitness {
                         }
                         7 => (1u8, ZoleanDeclKind::Defn, 0u16, 0u32, 0u32),
                         6 => {
-                            let n_before = r[13] as u16;
-                            let n_cargs = r[14] as u16;
-                            let n_keep = r[15] as u16;
-                            let n_drop = r[16] as u16;
+                            let n_before = u16::try_from(r[13]).map_err(|_| {
+                                ZoleanError::InvalidWitness("ZLWIT n_before_major exceeds u16".into())
+                            })?;
+                            let n_cargs = u16::try_from(r[14]).map_err(|_| {
+                                ZoleanError::InvalidWitness("ZLWIT n_ctor_args exceeds u16".into())
+                            })?;
+                            let n_keep = u16::try_from(r[15]).map_err(|_| {
+                                ZoleanError::InvalidWitness("ZLWIT n_keep_pre exceeds u16".into())
+                            })?;
+                            let n_drop = u16::try_from(r[16]).map_err(|_| {
+                                ZoleanError::InvalidWitness("ZLWIT n_drop_params exceeds u16".into())
+                            })?;
                             let lo = (n_before as u32) | ((n_cargs as u32) << 16);
                             let hi = (n_keep as u32) | ((n_drop as u32) << 16);
                             (2u8, ZoleanDeclKind::Rec, n_keep, lo, hi)
@@ -2721,26 +3055,28 @@ impl ZoleanWitness {
                     let env_entry = match sub {
                         0 => ZoleanEnvEntry::DeclTyping { const_id, num_us, decl_kind, raw_hash },
                         1 => ZoleanEnvEntry::DeclDelta { const_id, num_us, raw_hash },
-                        _ => ZoleanEnvEntry::RecRuleSchema {
-                            rec_id: const_id,
-                            ctor_id: cert_exprs[c_e as usize].d1,
-                            num_us,
-                            n_before_major: r[13] as u16,
-                            n_ctor_args: r[14] as u16,
-                            n_keep_pre: r[15] as u16,
-                            n_drop_params: r[16] as u16,
-                            raw_rhs_hash: raw_hash,
-                        },
+                        _ => {
+                            let ce_c = cert_exprs.get(c_e as usize).ok_or_else(|| {
+                                ZoleanError::InvalidWitness("ZLWIT public fact c_e handle out of bounds".into())
+                            })?;
+                            ZoleanEnvEntry::RecRuleSchema {
+                                rec_id: const_id,
+                                ctor_id: ce_c.d1,
+                                num_us,
+                                n_before_major: r[13] as u16,
+                                n_ctor_args: r[14] as u16,
+                                n_keep_pre: r[15] as u16,
+                                n_drop_params: r[16] as u16,
+                                raw_rhs_hash: raw_hash,
+                            }
+                        }
                     };
                     let env_idx = if let Some(env) = pinned_env {
-                        env.entries
-                            .iter()
-                            .position(|e| e == &env_entry)
-                            .ok_or_else(|| {
-                                ZoleanError::InvalidWitness(
-                                    "public citation not present in pinned HolographicEnv".into(),
-                                )
-                            })?
+                        env.find_entry_index(&env_entry).ok_or_else(|| {
+                            ZoleanError::InvalidWitness(
+                                "public citation not present in pinned HolographicEnv".into(),
+                            )
+                        })?
                     } else {
                         let idx = env_entries.len();
                         env_entries.push(env_entry);
@@ -3426,7 +3762,7 @@ impl ZoleanWitness {
                                 rule: ZoleanFactRule::BindIota {
                                     sub: 11,
                                     prems: [Some(fp(1)), Some(fp(2)), None, None, None, None, None],
-                                    step_arg_expr: Some(arg_e),
+                                    step_arg_expr: Some(arg_e?),
                                     e1: Some(a_e),
                                     e2: if in_cargs { Some(c_e) } else { None },
                                     e3: Some(b_e),
@@ -3505,7 +3841,9 @@ impl ZoleanFactStep {
                     out.push(p);
                 }
             }
-            ZoleanFactRule::BusImportHyp { .. } | ZoleanFactRule::CtxNil => {}
+            ZoleanFactRule::CiteEnvCanon { .. }
+            | ZoleanFactRule::BusImportHyp { .. }
+            | ZoleanFactRule::CtxNil => {}
             ZoleanFactRule::CtxDecl { parent_fact } => out.push(*parent_fact),
             ZoleanFactRule::MemHere { ctx_fact } => out.push(*ctx_fact),
             ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {
@@ -4231,6 +4569,7 @@ impl ZoleanCert {
 
     /// Reproducible fixed-seed variant of [`Self::prove_zklean_zk`] for differential parity tests
     /// and deterministic benchmarks (never use in production).
+    #[cfg(any(test, feature = "deterministic-testing"))]
     pub fn prove_zklean_zk_with_fixed_seed_for_testing(
         env: &HolographicEnv,
         wit: &ZoleanWitness,
@@ -4568,11 +4907,16 @@ impl ZoleanCert {
         if self.book_digest != *prog.book_digest() {
             return Err(ZoleanError::BookDigestMismatch);
         }
-        let (entry_region, arg1, mode_flag) = match self.entry_mode {
-            ZoleanEntryMode::Theorem => (0u64, 0u64, 0u64),
-            ZoleanEntryMode::ReflectedUpgrade { cmd_word } => (15u64, cmd_word, 1u64),
-            ZoleanEntryMode::CustomInductive => (23u64, 0u64, 2u64),
+        let (entry_region, expected_entry_arg0, arg1, mode_flag) = match self.entry_mode {
+            ZoleanEntryMode::Theorem => (0u64, 2u64, 0u64, 0u64),
+            ZoleanEntryMode::ReflectedUpgrade { cmd_word } => (15u64, 10u64, cmd_word, 1u64),
+            ZoleanEntryMode::CustomInductive => (23u64, 2u64, 0u64, 2u64),
         };
+        if self.entry_arg0 != expected_entry_arg0 {
+            return Err(ZoleanError::StatementMismatch(
+                "entry_arg0 does not match canonical header cell pointer",
+            ));
+        }
         let bus_acc = fold_bus_port_commits(&self.bus_port_commits);
         let (pre_root, settled_root) =
             compute_zolean_roots(&self.env_root, bus_acc, &self.goal_expr_hash, mode_flag);
@@ -5152,15 +5496,8 @@ pub fn eval_upgrade_code_step(code: UpgradeCode, st: TabState, call: TabCall) ->
         (UpgradeAct::Refuse, _) => None,
         (UpgradeAct::Close, TabCall::Close) => Some(TabState { live: false, expired: st.expired, balance: 0 }),
         (UpgradeAct::Settle, TabCall::Settle) => Some(TabState { live: false, expired: st.expired, balance: st.balance }),
-        (UpgradeAct::SpendBatch, TabCall::Spend(amt)) if amt <= st.balance => {
+        (UpgradeAct::SpendBatch | UpgradeAct::SpendIter, TabCall::Spend(amt)) if amt <= st.balance => {
             Some(TabState { live: true, expired: st.expired, balance: st.balance - amt })
-        }
-        (UpgradeAct::SpendIter, TabCall::Spend(amt)) if amt <= st.balance => {
-            let mut bal = st.balance;
-            for _ in 0..amt {
-                bal -= 1;
-            }
-            Some(TabState { live: true, expired: st.expired, balance: bal })
         }
         _ => None,
     }

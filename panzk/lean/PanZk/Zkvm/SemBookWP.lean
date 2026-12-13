@@ -1132,6 +1132,28 @@ theorem ValEnv.get_set_ne :
     · by_cases hi : i % 2 = 0 <;> by_cases hj : j' % 2 = 0 <;>
         first | omega | simp [ValEnv.set, ValEnv.get, hi, hj]
 
+theorem ValEnv.get_empty (k : Nat) : ValEnv.empty.get k = 0#64 := rfl
+
+theorem ValEnv.get_node_zero (v : BitVec 64) (l r : ValEnv) :
+    (ValEnv.node v l r).get 0 = v := rfl
+
+theorem ValEnv.get_node_left (v : BitVec 64) (l r : ValEnv) (m : Nat) (x : BitVec 64)
+    (h : l.get m = x) : (ValEnv.node v l r).get (2 * m + 1) = x := by
+  have hdiv : (2 * m) / 2 = m := by omega
+  simp [ValEnv.get, hdiv, h]
+
+theorem ValEnv.get_node_right (v : BitVec 64) (l r : ValEnv) (m : Nat) (x : BitVec 64)
+    (h : r.get m = x) : (ValEnv.node v l r).get (2 * m + 2) = x := by
+  have hdiv : (2 * m + 1) / 2 = m := by omega
+  simp [ValEnv.get, hdiv, h]
+
+theorem ValEnv.map_get_nil (t : ValEnv) : ([] : List Nat).map t.get = [] := rfl
+
+theorem ValEnv.map_get_cons (t : ValEnv) (k : Nat) (ks : List Nat)
+    (v : BitVec 64) (vs : List (BitVec 64)) (hv : t.get k = v) (hvs : ks.map t.get = vs) :
+    (k :: ks).map t.get = v :: vs := by
+  simp [hv, hvs]
+
 /-- Total SSA equivalence between `t : ValEnv` and `vals : List (BitVec 64)`. -/
 def EnvMatches (t : ValEnv) (vals : List (BitVec 64)) : Prop :=
   ∀ j : Nat, t.get j = vals.getD j 0#64
@@ -2271,6 +2293,60 @@ private partial def mkSetEnv (t : Expr) (idx : Nat) (v : Expr) : Expr :=
   else
     mkApp3 (mkConst ``ValEnv.set) t (mkNatLit idx) v
 
+/-- Proves `t.get idx = val` structurally along the concrete `ValEnv.node` trie in $O(\log N)$
+steps without ever asking `isDefEq` to compare `ValEnv.get t idx` against a `let`-bound wire
+(preventing `zetaDelta` unfolding of arithmetic/SWAR `BitVec` expressions inside `ValEnv.get`
+lookups). -/
+private partial def mkGetEnvProof (t : Expr) (idx : Nat) (val : Expr) : Expr :=
+  if t.isConstOf ``ValEnv.empty then
+    mkApp (mkConst ``ValEnv.get_empty) (mkNatLit idx)
+  else if t.isAppOfArity ``ValEnv.node 3 then
+    let args := t.getAppArgs
+    let curV := args[0]!; let l := args[1]!; let r := args[2]!
+    match idx with
+    | 0 => mkApp3 (mkConst ``ValEnv.get_node_zero) curV l r
+    | i + 1 =>
+      if i % 2 == 0 then
+        mkApp6 (mkConst ``ValEnv.get_node_left) curV l r (mkNatLit (i / 2)) val
+          (mkGetEnvProof l (i / 2) val)
+      else
+        mkApp6 (mkConst ``ValEnv.get_node_right) curV l r (mkNatLit (i / 2)) val
+          (mkGetEnvProof r (i / 2) val)
+  else
+    mkApp2 (mkConst ``Eq.refl [Level.succ Level.zero]) mkBv64Ty val
+
+private def mkMapGetEnvProof (t : Expr) (ks : Array Nat) (vars : Array Expr) : Expr :=
+  let bv64 := mkBv64Ty
+  let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
+  let rec go (i : Nat) : Expr × Expr × Expr :=
+    if h : i < ks.size then
+      let k := ks[i]
+      let vk := if hk : k < vars.size then vars[k] else z
+      let (ksRest, vsRest, pfRest) := go (i + 1)
+      let ksE := mkApp3 (mkConst ``List.cons [Level.zero]) (mkConst ``Nat) (mkNatLit k) ksRest
+      let vsE := mkApp3 (mkConst ``List.cons [Level.zero]) bv64 vk vsRest
+      let pfK := mkGetEnvProof t k vk
+      let pf := mkAppN (mkConst ``ValEnv.map_get_cons) #[t, mkNatLit k, ksRest, vk, vsRest, pfK, pfRest]
+      (ksE, vsE, pf)
+    else
+      (mkApp (mkConst ``List.nil [Level.zero]) (mkConst ``Nat),
+       mkApp (mkConst ``List.nil [Level.zero]) bv64,
+       mkApp (mkConst ``ValEnv.map_get_nil) t)
+  (go 0).2.2
+
+private def isMaskLetVar (lctx : LocalContext) (v : Expr) : Bool :=
+  if v.isFVar then
+    match lctx.find? v.fvarId! with
+    | some decl =>
+      match decl.value? with
+      | some rhs =>
+        let fn := rhs.getAppFn
+        fn.isConstOf ``isZeroMask64 || fn.isConstOf ``neZeroMask64 ||
+          fn.isConstOf ``ltuMask64 || fn.isConstOf ``muxVal64
+      | none => false
+    | none => false
+  else false
+
 private partial def buildOpsBWPProof
     (mem sponge callOk post : Expr)
     (opsArr : Array Expr) (tailsArr : Array Expr)
@@ -2301,7 +2377,11 @@ private partial def buildOpsBWPProof
     let getVar (iExpr : Expr) : MetaM (Nat × Expr × Expr) := do
       let k ← evalConcreteNat iExpr
       let vk := if hk : k < vars.size then vars[k] else mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
-      let rflK ← mkEqRefl vk
+      let rflK ←
+        if isMaskLetVar (← getLCtx) vk then
+          pure (mkGetEnvProof tCur k vk)
+        else
+          mkEqRefl vk
       return (k, vk, rflK)
     let lookupTruePf? (v : Expr) : Option Expr :=
       if v.isFVar then trueProofs.get? v.fvarId! else none
@@ -2586,7 +2666,10 @@ private partial def buildOpsBWPProof
       let insIdxs ← evalConcreteNatList args[1]!
       let vinsArr := insIdxs.map fun k => vars[k]!
       let vinsExpr := mkListExpr bv64 vinsArr
-      let rflIns ← mkEqRefl vinsExpr
+      let lctx ← getLCtx
+      let rflIns ←
+        if vinsArr.any (isMaskLetVar lctx) then pure (mkMapGetEnvProof tCur insIdxs vars)
+        else mkEqRefl vinsExpr
       let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
       let repTy := mkConst ``Reply
       let mkSpongeBody (o0 o1 o2 o3 : Expr) : MetaM Expr :=
@@ -2643,8 +2726,12 @@ private partial def buildOpsBWPProof
       let (_, va0, r0) ← getVar args[2]!
       let (_, va1, r1) ← getVar args[3]!
       let csIdxs ← evalConcreteNatList args[4]!
-      let vcsExpr := mkListExpr bv64 (csIdxs.map fun k => vars[k]!)
-      let rflCs ← mkEqRefl vcsExpr
+      let vcsArr := csIdxs.map fun k => vars[k]!
+      let vcsExpr := mkListExpr bv64 vcsArr
+      let lctx ← getLCtx
+      let rflCs ←
+        if vcsArr.any (isMaskLetVar lctx) then pure (mkMapGetEnvProof tCur csIdxs vars)
+        else mkEqRefl vcsExpr
       let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
       if let some rflOn := lookupTruePf? vc then
         withLocalDeclD (Name.mkSimple s!"v{nCur}") bv64 fun ret => do
@@ -2688,8 +2775,12 @@ private partial def buildOpsBWPProof
       let (_, va0, r0) ← getVar args[2]!
       let (_, va1, r1) ← getVar args[3]!
       let csIdxs ← evalConcreteNatList args[4]!
-      let vcsExpr := mkListExpr bv64 (csIdxs.map fun k => vars[k]!)
-      let rflCs ← mkEqRefl vcsExpr
+      let vcsArr := csIdxs.map fun k => vars[k]!
+      let vcsExpr := mkListExpr bv64 vcsArr
+      let lctx ← getLCtx
+      let rflCs ←
+        if vcsArr.any (isMaskLetVar lctx) then pure (mkMapGetEnvProof tCur csIdxs vars)
+        else mkEqRefl vcsExpr
       let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
       let srcBv := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) srcExpr
       if let some rflOn := lookupTruePf? vc then

@@ -1485,7 +1485,7 @@ impl ExecState {
         let a = usize::try_from(cell)
             .ok()
             .and_then(|c| c.checked_mul(2))
-            .filter(|&a| a + 2 <= self.arena_words.len())
+            .filter(|&a| a.checked_add(2).is_some_and(|end| end <= self.arena_words.len()))
             .ok_or_else(|| SemVmError::Execution(format!("arena cell {cell} out of bounds ({} cells)", self.arena_words.len() / 2)))?;
         let v = [self.arena_words[a], self.arena_words[a + 1]];
         self.arena_queries.push((cell, v));
@@ -2853,18 +2853,43 @@ impl SemVmProgram {
             )));
         }
         // Every active chained region (peeked producer or cross-region unkeyed shift reader) must
-        // have an active row-0 origin anchor in `shape`, preventing dead-region `callRow0` anchors
-        // (`None` in `SemTraceShape`) from satisfying `check_static_reads` (`H-02`).
+        // have a unique active row-0 origin anchor in `shape` (either on entry region 0 or on a
+        // single-lane `lv == 0` caller), preventing dead-region or unpinned multi-caller/multi-lane
+        // `callRow0` anchors from bypassing `pin_active_row0_anchors` (`H-02`).
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             if opt_lv.is_none() {
                 continue;
             }
             if (self.read_by_position(k) || self.shifts_by_position_across_regions(k)) && k != 0 {
-                let anchors = Self::row0_anchors_for(&self.regions, k);
-                if !anchors.iter().any(|&(caller, _)| shape.region_lane_vars.get(caller).copied().flatten().is_some()) {
+                let active_anchors: Vec<(usize, usize)> = Self::row0_anchors_for(&self.regions, k)
+                    .into_iter()
+                    .filter_map(|(caller, _)| {
+                        shape
+                            .region_lane_vars
+                            .get(caller)
+                            .copied()
+                            .flatten()
+                            .map(|lv_c| (caller, lv_c))
+                    })
+                    .collect();
+                if active_anchors.is_empty() {
                     return Err(SemVmError::InvalidStatement(format!(
                         "active chained region '{}' lacks an active row-0 anchor caller in trace_shape",
                         self.regions[k].name
+                    )));
+                }
+                if active_anchors.len() != 1 {
+                    return Err(SemVmError::InvalidStatement(format!(
+                        "active chained region '{}' has {} active row-0 anchor callers; unique origin anchor required",
+                        self.regions[k].name,
+                        active_anchors.len()
+                    )));
+                }
+                let (caller, lv_c) = active_anchors[0];
+                if caller != 0 && lv_c != 0 {
+                    return Err(SemVmError::InvalidStatement(format!(
+                        "active chained region '{}' has multi-lane non-entry anchor caller '{}' (lane_vars={lv_c}); row-0 origin cannot be uniquely pinned",
+                        self.regions[k].name, self.regions[caller].name
                     )));
                 }
             }
@@ -3689,16 +3714,25 @@ impl SemVmProgram {
                     r_k.name, stmt.entry_region
                 )));
             }
-            if active_anchors.len() == 1 {
-                let (caller, lv_c, anchor_en_w) = active_anchors[0];
-                if caller as u64 == stmt.entry_region || lv_c == 0 {
-                    let c_co = SimdWordAndCo::bound(layout, &format!("r{caller}"), &self.regions[caller].system, lv_c)
-                        .map_err(|e| SemVmError::Layout(format!("r{caller} anchor pin: {e:?}")))?;
-                    let dst_en_bit0 = k_co.bit_position(layout, 0, r_k.en_word, 0);
-                    let src_en_bit0 = c_co.bit_position(layout, 0, anchor_en_w, 0);
-                    w.equal(dst_en_bit0, src_en_bit0);
-                }
+            if active_anchors.len() != 1 {
+                return Err(SemVmError::InvalidStatement(format!(
+                    "active chained region '{}' has {} active row-0 anchor callers; multi-anchor origin pinning is unsupported",
+                    r_k.name,
+                    active_anchors.len()
+                )));
             }
+            let (caller, lv_c, anchor_en_w) = active_anchors[0];
+            if caller as u64 != stmt.entry_region && lv_c != 0 {
+                return Err(SemVmError::InvalidStatement(format!(
+                    "active chained region '{}' has multi-lane non-entry anchor caller '{}' (lane_vars={lv_c}); row-0 origin cannot be uniquely pinned",
+                    r_k.name, self.regions[caller].name
+                )));
+            }
+            let c_co = SimdWordAndCo::bound(layout, &format!("r{caller}"), &self.regions[caller].system, lv_c)
+                .map_err(|e| SemVmError::Layout(format!("r{caller} anchor pin: {e:?}")))?;
+            let dst_en_bit0 = k_co.bit_position(layout, 0, r_k.en_word, 0);
+            let src_en_bit0 = c_co.bit_position(layout, 0, anchor_en_w, 0);
+            w.equal(dst_en_bit0, src_en_bit0);
         }
         Ok(())
     }
@@ -4344,13 +4378,14 @@ impl SemVmProgram {
     /// [`Self::prove_zk`] with every mask, pad and blind a function of `seed` and the execution
     /// alone, so the proof is reproducible. Anyone who knows `seed` can test a guessed witness by
     /// proving it again and comparing bytes: tests and measurements only.
+    #[cfg(any(test, feature = "deterministic-testing"))]
     pub fn prove_zk_with_fixed_seed_for_testing(
         &self,
         exec: &SemExecution,
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_with_mode_with_fixed_seed_for_testing(exec, profile, ZkPcsMode::Uniform, seed)
+        self.prove_zk_with_mode_seeded(exec, profile, ZkPcsMode::Uniform, seed)
     }
 
     /// Prove a hiding zero-knowledge [`SemVmZkProof`] under an explicit [`ZkPcsMode`]
@@ -4363,12 +4398,23 @@ impl SemVmProgram {
         mode: ZkPcsMode,
         caller_entropy: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_with_mode_with_fixed_seed_for_testing(exec, profile, mode, fresh_zk_seed(caller_entropy)?)
+        self.prove_zk_with_mode_seeded(exec, profile, mode, fresh_zk_seed(caller_entropy)?)
     }
 
     /// [`Self::prove_zk_with_mode`] reproducibly from `seed` alone
     /// ([`Self::prove_zk_with_fixed_seed_for_testing`]): tests and measurements only.
+    #[cfg(any(test, feature = "deterministic-testing"))]
     pub fn prove_zk_with_mode_with_fixed_seed_for_testing(
+        &self,
+        exec: &SemExecution,
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
+        seed: [u8; 32],
+    ) -> Result<SemVmZkProof, SemVmError> {
+        self.prove_zk_with_mode_seeded(exec, profile, mode, seed)
+    }
+
+    fn prove_zk_with_mode_seeded(
         &self,
         exec: &SemExecution,
         profile: BinZkProfile,
@@ -4398,6 +4444,7 @@ impl SemVmProgram {
 
     /// [`Self::prove_zk_oblivious`] reproducibly from `seed` alone
     /// ([`Self::prove_zk_with_fixed_seed_for_testing`]): tests and measurements only.
+    #[cfg(any(test, feature = "deterministic-testing"))]
     pub fn prove_zk_oblivious_with_fixed_seed_for_testing(
         &self,
         exec: &SemExecution,
@@ -4405,7 +4452,7 @@ impl SemVmProgram {
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
-        self.prove_zk_oblivious_with_mode_with_fixed_seed_for_testing(exec, envelope, profile, ZkPcsMode::Uniform, seed)
+        self.prove_zk_oblivious_with_mode_seeded(exec, envelope, profile, ZkPcsMode::Uniform, seed)
     }
 
     /// Prove a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] padded to a public
@@ -4420,12 +4467,24 @@ impl SemVmProgram {
         caller_entropy: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
         let seed = fresh_zk_seed(caller_entropy)?;
-        self.prove_zk_oblivious_with_mode_with_fixed_seed_for_testing(exec, envelope, profile, mode, seed)
+        self.prove_zk_oblivious_with_mode_seeded(exec, envelope, profile, mode, seed)
     }
 
     /// [`Self::prove_zk_oblivious_with_mode`] reproducibly from `seed` alone
     /// ([`Self::prove_zk_with_fixed_seed_for_testing`]): tests and measurements only.
+    #[cfg(any(test, feature = "deterministic-testing"))]
     pub fn prove_zk_oblivious_with_mode_with_fixed_seed_for_testing(
+        &self,
+        exec: &SemExecution,
+        envelope: &CondSClkEnvelope,
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
+        seed: [u8; 32],
+    ) -> Result<SemVmZkProof, SemVmError> {
+        self.prove_zk_oblivious_with_mode_seeded(exec, envelope, profile, mode, seed)
+    }
+
+    fn prove_zk_oblivious_with_mode_seeded(
         &self,
         exec: &SemExecution,
         envelope: &CondSClkEnvelope,
@@ -4475,13 +4534,13 @@ impl SemVmProgram {
         profile: BinZkProfile,
         caller_entropy: [u8; 32],
     ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
-        self.prove_zk_vulkan_with_fixed_seed_for_testing(dev, exec, profile, fresh_zk_seed(caller_entropy)?)
+        self.prove_zk_vulkan_seeded(dev, exec, profile, fresh_zk_seed(caller_entropy)?)
     }
 
     /// [`Self::prove_zk_vulkan`] reproducibly from `seed` alone: the proof bytes are 100%
     /// bit-identical to [`Self::prove_zk_with_fixed_seed_for_testing`] under the same `seed`.
     /// Tests and measurements only.
-    #[cfg(feature = "vulkan")]
+    #[cfg(all(feature = "vulkan", any(test, feature = "deterministic-testing")))]
     pub fn prove_zk_vulkan_with_fixed_seed_for_testing(
         &self,
         dev: std::rc::Rc<dsig_slab::gpu::Device>,
@@ -4489,8 +4548,19 @@ impl SemVmProgram {
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
+        self.prove_zk_vulkan_seeded(dev, exec, profile, seed)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn prove_zk_vulkan_seeded(
+        &self,
+        dev: std::rc::Rc<dsig_slab::gpu::Device>,
+        exec: &SemExecution,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
         let (res, stats) = dsig_slab::gpu::try_with_vulkan_device(dev, || {
-            self.prove_zk_with_fixed_seed_for_testing(exec, profile, seed)
+            self.prove_zk_with_mode_seeded(exec, profile, ZkPcsMode::Uniform, seed)
         })
         .map_err(|e| SemVmError::Prove(format!("vulkan device error: {e:?}")))?;
         Ok((res?, stats))
@@ -4509,13 +4579,13 @@ impl SemVmProgram {
         caller_entropy: [u8; 32],
     ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
         let seed = fresh_zk_seed(caller_entropy)?;
-        self.prove_zk_oblivious_vulkan_with_fixed_seed_for_testing(dev, exec, envelope, profile, seed)
+        self.prove_zk_oblivious_vulkan_seeded(dev, exec, envelope, profile, seed)
     }
 
     /// [`Self::prove_zk_oblivious_vulkan`] reproducibly from `seed` alone: bit-identical to
     /// [`Self::prove_zk_oblivious_with_fixed_seed_for_testing`] under the same `seed`. Tests and
     /// measurements only.
-    #[cfg(feature = "vulkan")]
+    #[cfg(all(feature = "vulkan", any(test, feature = "deterministic-testing")))]
     pub fn prove_zk_oblivious_vulkan_with_fixed_seed_for_testing(
         &self,
         dev: std::rc::Rc<dsig_slab::gpu::Device>,
@@ -4524,8 +4594,20 @@ impl SemVmProgram {
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
+        self.prove_zk_oblivious_vulkan_seeded(dev, exec, envelope, profile, seed)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn prove_zk_oblivious_vulkan_seeded(
+        &self,
+        dev: std::rc::Rc<dsig_slab::gpu::Device>,
+        exec: &SemExecution,
+        envelope: &CondSClkEnvelope,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<(SemVmZkProof, dsig_slab::gpu::GpuScopeStats), SemVmError> {
         let (res, stats) = dsig_slab::gpu::try_with_vulkan_device(dev, || {
-            self.prove_zk_oblivious_with_fixed_seed_for_testing(exec, envelope, profile, seed)
+            self.prove_zk_oblivious_with_mode_seeded(exec, envelope, profile, ZkPcsMode::Uniform, seed)
         })
         .map_err(|e| SemVmError::Prove(format!("vulkan device error: {e:?}")))?;
         Ok((res?, stats))
@@ -7549,6 +7631,58 @@ mod tests {
         };
         let err = format!("{:?}", dead_caller_prog.validate_shape(&dead_caller_shape, false).unwrap_err());
         assert!(err.contains("lacks an active row-0 anchor caller"), "{err}");
+
+        // H-02(d) (multi-lane non-entry anchor caller): region 3 (non-entry) has `lv_c = 1` (2 lanes),
+        // so row 0 of chained region 1 cannot be uniquely pinned -> MUST be rejected fail-closed!
+        let multi_lane_anchor_shape = SemTraceShape {
+            region_lane_vars: vec![Some(0), Some(0), Some(0), Some(1)],
+            arena: None,
+            hash_log_instances: None,
+            intmul_log_n: None,
+            akita_pad: false,
+            tiles: Some(SemTileCounts { activations: vec![1, 1, 1, 2], arena_words: 0, hash_ops: 0 }),
+        };
+        let err = format!("{:?}", dead_caller_prog.validate_shape(&multi_lane_anchor_shape, false).unwrap_err());
+        assert!(err.contains("multi-lane non-entry anchor caller"), "{err}");
+
+        // H-02(e) (two active anchor callers): both region 0 AND region 3 anchor region 1 ->
+        // MUST be rejected fail-closed instead of silently omitting origin pinning!
+        let mut two_anchor_prog = prog.clone();
+        let mut second_anchor = two_anchor_prog.regions[0].clone();
+        second_anchor.region_id = 3;
+        second_anchor.name = "second_anchor_caller".into();
+        second_anchor.effects.retain(|e| matches!(e, SemEffect::Call(c) if c.row0 == Some(1)));
+        two_anchor_prog.regions.push(second_anchor);
+        let two_anchor_shape = SemTraceShape {
+            region_lane_vars: vec![Some(0), Some(0), Some(0), Some(0)],
+            arena: None,
+            hash_log_instances: None,
+            intmul_log_n: None,
+            akita_pad: false,
+            tiles: Some(SemTileCounts { activations: vec![1, 1, 1, 1], arena_words: 0, hash_ops: 0 }),
+        };
+        let err = format!("{:?}", two_anchor_prog.validate_shape(&two_anchor_shape, false).unwrap_err());
+        assert!(err.contains("active row-0 anchor callers"), "{err}");
+    }
+
+    #[test]
+    fn exec_state_read_cell_huge_index_returns_error_without_overflow_panic() {
+        let mut st = ExecState {
+            arena_words: vec![11, 22, 33, 44],
+            arena_queries: Vec::new(),
+            hash_ops: Vec::new(),
+            region_lane_inputs: Vec::new(),
+            region_records: Vec::new(),
+            pending: Vec::new(),
+        };
+        assert_eq!(st.read_cell(0).unwrap(), [11, 22]);
+        assert_eq!(st.read_cell(1).unwrap(), [33, 44]);
+        // First out-of-range cell:
+        assert!(matches!(st.read_cell(2), Err(SemVmError::Execution(_))));
+        // Near usize::MAX / 2 (where `cell * 2 == usize::MAX - 1` previously overflowed `a + 2`!):
+        assert!(matches!(st.read_cell((usize::MAX / 2) as u64), Err(SemVmError::Execution(_))));
+        assert!(matches!(st.read_cell(((usize::MAX / 2) - 1) as u64), Err(SemVmError::Execution(_))));
+        assert!(matches!(st.read_cell(u64::MAX), Err(SemVmError::Execution(_))));
     }
 
     /// Single-chain `[1, 4, 4]` displaced-reader origin anchor tooth + `n = 0` empty-case guard

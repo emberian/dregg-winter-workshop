@@ -118,7 +118,7 @@ pub unsafe extern "C" fn zk_init_export(export_ptr: *const u8, export_len: usize
         Ok(f) => f,
         Err(e) => return set_err(format!("LeanExportFile::parse failed: {e:?}")),
     };
-    let env = match HolographicExportEnv::from_export_prefix(&file, Some("ZkLeanBench.one_add_one"))
+    let env = match HolographicExportEnv::from_trusted_lean_export_prefix(&file, Some("ZkLeanBench.one_add_one"))
     {
         Ok(e) => e,
         Err(e) => return set_err(format!("HolographicExportEnv failed: {e:?}")),

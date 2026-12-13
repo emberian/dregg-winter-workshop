@@ -31,13 +31,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use dsig_binfield::{BinDigest, BinZkProfile};
 
 use crate::zolean::{
-    BusPortDir, CUSTOM_IND_CONST_ID_BASE, CustomInductiveCtorWitness, CustomInductiveFieldWitness,
-    CustomInductiveOpenLink, CustomInductiveParamCtx, CustomInductiveRecInstWitness,
-    CustomInductiveWitness, DOM_EXPR_NODE, DOM_LVL_NODE, EMPTY_CTX_SENTINEL, HolographicEnv,
+    BusPortDir, CUSTOM_IND_CONST_ID_BASE, ChildExprSummary, CustomInductiveCtorWitness,
+    CustomInductiveFieldWitness, CustomInductiveOpenLink, CustomInductiveParamCtx,
+    CustomInductiveRecInstWitness, CustomInductiveWitness, EMPTY_CTX_SENTINEL, HolographicEnv,
     StdAxiomKind, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusWitness, ZoleanCert, ZoleanDeclKind,
     ZoleanEnvEntry, ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind,
-    ZoleanWitness, build_modus_ponens_linker_witness, expr_hash_to_digest48, swar128_is_never_zero,
-    swar128_is_zero, swar128_leq, ts12,
+    ZoleanWitness, build_modus_ponens_linker_witness, encode_expr_node, encode_level_node,
+    expr_hash_to_digest48, swar128_is_never_zero, swar128_is_zero, swar128_leq, ts12,
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -1149,101 +1149,33 @@ impl DagArena {
         if let Some(&id) = self.lvl_map.get(&lkey) {
             return id;
         }
-        let (has_param, lval, swar128, hash256) = match kind {
-            ZoleanLevelKind::Zero => (
-                false,
-                0,
-                Some((0, 0)),
-                ts12([DOM_LVL_NODE, 0, 0, 0, 0, 0, 0, 0]),
-            ),
-            ZoleanLevelKind::Succ(u) => {
-                let prev = self.levels[u as usize];
-                let h = ts12([
-                    DOM_LVL_NODE,
-                    1,
-                    prev.hash256[0],
-                    prev.hash256[1],
-                    prev.hash256[2],
-                    prev.hash256[3],
-                    0,
-                    0,
-                ]);
-                (prev.has_param, prev.lval + 1, prev.swar128.and_then(swar128_succ), h)
-            }
-            ZoleanLevelKind::Max(a, b) => {
-                let la = self.levels[a as usize];
-                let lb = self.levels[b as usize];
-                let p = ts12([
-                    la.hash256[0],
-                    la.hash256[1],
-                    la.hash256[2],
-                    la.hash256[3],
-                    lb.hash256[0],
-                    lb.hash256[1],
-                    lb.hash256[2],
-                    lb.hash256[3],
-                ]);
-                let h = ts12([DOM_LVL_NODE, 2, p[0], p[1], p[2], p[3], 0, 0]);
-                let sw = match (la.swar128, lb.swar128) {
-                    (Some(sa), Some(sb)) => Some(swar128_max(sa, sb)),
-                    _ => None,
-                };
-                (la.has_param || lb.has_param, la.lval.max(lb.lval), sw, h)
-            }
-            ZoleanLevelKind::Imax(a, b) => {
-                let la = self.levels[a as usize];
-                let lb = self.levels[b as usize];
-                let p = ts12([
-                    la.hash256[0],
-                    la.hash256[1],
-                    la.hash256[2],
-                    la.hash256[3],
-                    lb.hash256[0],
-                    lb.hash256[1],
-                    lb.hash256[2],
-                    lb.hash256[3],
-                ]);
-                let h = ts12([DOM_LVL_NODE, 3, p[0], p[1], p[2], p[3], 0, 0]);
-                let v = if !lb.has_param && lb.lval == 0 {
-                    0
-                } else {
-                    la.lval.max(lb.lval)
-                };
-                let sw = match (la.swar128, lb.swar128) {
-                    (Some(sa), Some(sb)) => Some(swar128_imax(sa, sb)),
-                    _ => None,
-                };
-                (la.has_param || lb.has_param, v, sw, h)
-            }
-            ZoleanLevelKind::Param(p) => {
-                let h = ts12([DOM_LVL_NODE, 4, p as u64, 0, 0, 0, 0, 0]);
-                (true, p as u64, swar128_param(p), h)
-            }
-            ZoleanLevelKind::ListNil => (
-                false,
-                0,
-                None,
-                ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]),
-            ),
-            ZoleanLevelKind::ListCons(hd, tl) => {
-                let la = self.levels[hd as usize];
-                let lb = self.levels[tl as usize];
-                let p = ts12([
-                    la.hash256[0],
-                    la.hash256[1],
-                    la.hash256[2],
-                    la.hash256[3],
-                    lb.hash256[0],
-                    lb.hash256[1],
-                    lb.hash256[2],
-                    lb.hash256[3],
-                ]);
-                let h = ts12([DOM_LVL_NODE, 6, p[0], p[1], p[2], p[3], 0, 0]);
-                (la.has_param || lb.has_param, lb.lval + 1, None, h)
-            }
+        let enc = encode_level_node(kind, |u| {
+            let prev = self.levels[u as usize];
+            Ok((prev.has_param, prev.lval, prev.hash256))
+        })
+        .expect("intern_lvl child handle already interned");
+        let swar128 = match kind {
+            ZoleanLevelKind::Zero => Some((0, 0)),
+            ZoleanLevelKind::Succ(u) => self.levels[u as usize].swar128.and_then(swar128_succ),
+            ZoleanLevelKind::Max(a, b) => match (self.levels[a as usize].swar128, self.levels[b as usize].swar128) {
+                (Some(sa), Some(sb)) => Some(swar128_max(sa, sb)),
+                _ => None,
+            },
+            ZoleanLevelKind::Imax(a, b) => match (self.levels[a as usize].swar128, self.levels[b as usize].swar128) {
+                (Some(sa), Some(sb)) => Some(swar128_imax(sa, sb)),
+                _ => None,
+            },
+            ZoleanLevelKind::Param(p) => swar128_param(p),
+            ZoleanLevelKind::ListNil | ZoleanLevelKind::ListCons(..) => None,
         };
         let id = self.levels.len() as LvlId;
-        self.levels.push(ArenaLevel { kind, has_param, lval, swar128, hash256 });
+        self.levels.push(ArenaLevel {
+            kind,
+            has_param: enc.has_param,
+            lval: enc.lval,
+            swar128,
+            hash256: enc.hash256,
+        });
         self.lvl_map.insert(lkey, id);
         id
     }
@@ -1346,7 +1278,10 @@ impl DagArena {
         self.lvl_leq(a, b) && self.lvl_leq(b, a)
     }
 
-    /// Exact semantic `a ≤ b` (`∀ σ, eval σ a ≤ eval σ b`) via `PanZk.ZkLean.Level.leq`.
+    /// Exact semantic `a ≤ b` (`∀ σ, eval σ a ≤ eval σ b`) via symbolic normalization with lazy
+    /// case splitting ONLY on parameters that genuinely appear in an undetermined `imax` right-hand
+    /// side (handling arbitrary numbers of universe parameters — 17, 64, 1000+ — without a 16-param
+    /// cutoff or exponential blowup on `max`/`succ` expressions).
     pub fn lvl_leq(&self, a: LvlId, b: LvlId) -> bool {
         if a == b {
             return true;
@@ -1358,22 +1293,27 @@ impl DagArena {
         }
         #[derive(Clone, Debug)]
         struct LevelNf {
-            c: u64,
+            /// Constant floor `cHat = max(c, max_{p ∈ xs} xs[p])` evaluated at `τ = 0`
+            /// (where `σ(p) = lb(p) + τ(p)` with `lb(p) = 1` for split-positive params, `0` otherwise).
+            c_hat: u64,
             xs: BTreeMap<u32, u64>,
         }
         impl LevelNf {
             fn zero() -> Self {
-                Self { c: 0, xs: BTreeMap::new() }
+                Self { c_hat: 0, xs: BTreeMap::new() }
             }
-            fn is_zero(&self) -> bool {
-                self.c == 0 && self.xs.is_empty()
+            fn is_always_zero(&self) -> bool {
+                self.c_hat == 0 && self.xs.is_empty()
+            }
+            fn is_never_zero(&self) -> bool {
+                self.c_hat > 0
             }
             fn succ(&self) -> Self {
                 let mut xs = self.xs.clone();
                 for k in xs.values_mut() {
-                    *k += 1;
+                    *k = k.saturating_add(1);
                 }
-                Self { c: self.c + 1, xs }
+                Self { c_hat: self.c_hat.saturating_add(1), xs }
             }
             fn max_with(&self, other: &Self) -> Self {
                 let mut xs = self.xs.clone();
@@ -1383,80 +1323,106 @@ impl DagArena {
                         *e = k;
                     }
                 }
-                Self { c: self.c.max(other.c), xs }
-            }
-            fn eval_at_zero(&self) -> u64 {
-                self.xs.values().copied().fold(self.c, u64::max)
+                Self { c_hat: self.c_hat.max(other.c_hat), xs }
             }
             fn leq(&self, other: &Self) -> bool {
-                self.c <= other.eval_at_zero()
+                self.c_hat <= other.c_hat
                     && self
                         .xs
                         .iter()
                         .all(|(p, &ka)| other.xs.get(p).is_some_and(|&kb| ka <= kb))
             }
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ParamConstraint {
+            Zero,
+            Positive,
+        }
+        /// Normalize `l` under `constraints`. If an `Imax(_, y)` has an undetermined right-hand side
+        /// (`y` can be both 0 and >0), returns `Err(p)` naming a parameter `p` to case-split on.
         fn norm_lvl(
             arena: &DagArena,
             l: LvlId,
-            zero_mask: u32,
-            ps: &[u32],
+            constraints: &BTreeMap<u32, ParamConstraint>,
             memo: &mut HashMap<LvlId, LevelNf>,
-        ) -> LevelNf {
+        ) -> Result<LevelNf, u32> {
             if let Some(cached) = memo.get(&l) {
-                return cached.clone();
+                return Ok(cached.clone());
             }
             let nf = match arena.levels[l as usize].kind {
-                ZoleanLevelKind::Zero | ZoleanLevelKind::ListNil => LevelNf::zero(),
-                ZoleanLevelKind::Succ(u) => norm_lvl(arena, u, zero_mask, ps, memo).succ(),
+                ZoleanLevelKind::Zero | ZoleanLevelKind::ListNil | ZoleanLevelKind::ListCons(..) => {
+                    LevelNf::zero()
+                }
+                ZoleanLevelKind::Succ(u) => norm_lvl(arena, u, constraints, memo)?.succ(),
                 ZoleanLevelKind::Max(x, y) => {
-                    let nx = norm_lvl(arena, x, zero_mask, ps, memo);
-                    let ny = norm_lvl(arena, y, zero_mask, ps, memo);
+                    let nx = norm_lvl(arena, x, constraints, memo)?;
+                    let ny = norm_lvl(arena, y, constraints, memo)?;
                     nx.max_with(&ny)
                 }
                 ZoleanLevelKind::Imax(x, y) => {
-                    let ny = norm_lvl(arena, y, zero_mask, ps, memo);
-                    if ny.is_zero() {
+                    let ny = norm_lvl(arena, y, constraints, memo)?;
+                    if ny.is_always_zero() {
                         LevelNf::zero()
-                    } else {
-                        let nx = norm_lvl(arena, x, zero_mask, ps, memo);
+                    } else if ny.is_never_zero() {
+                        let nx = norm_lvl(arena, x, constraints, memo)?;
                         nx.max_with(&ny)
+                    } else {
+                        // `ny.c_hat == 0` and `ny.xs` is non-empty: split on its first free parameter!
+                        let split_p = *ny.xs.keys().next().expect("non-zero xs when not always_zero");
+                        return Err(split_p);
                     }
                 }
-                ZoleanLevelKind::Param(p) => {
-                    let idx = ps.binary_search(&p).expect("collected param");
-                    if ((zero_mask >> idx) & 1) != 0 {
-                        LevelNf::zero()
-                    } else {
+                ZoleanLevelKind::Param(p) => match constraints.get(&p) {
+                    Some(ParamConstraint::Zero) => LevelNf::zero(),
+                    Some(ParamConstraint::Positive) => {
                         let mut xs = BTreeMap::new();
                         xs.insert(p, 1);
-                        LevelNf { c: 0, xs }
+                        LevelNf { c_hat: 1, xs }
                     }
-                }
-                ZoleanLevelKind::ListCons(_, _) => LevelNf::zero(),
+                    None => {
+                        let mut xs = BTreeMap::new();
+                        xs.insert(p, 0);
+                        LevelNf { c_hat: 0, xs }
+                    }
+                },
             };
             memo.insert(l, nf.clone());
-            nf
+            Ok(nf)
+        }
+        fn leq_rec(
+            arena: &DagArena,
+            a: LvlId,
+            b: LvlId,
+            constraints: &mut BTreeMap<u32, ParamConstraint>,
+        ) -> bool {
+            let mut memo = HashMap::new();
+            let na = match norm_lvl(arena, a, constraints, &mut memo) {
+                Ok(n) => n,
+                Err(split_p) => {
+                    constraints.insert(split_p, ParamConstraint::Zero);
+                    let ok0 = leq_rec(arena, a, b, constraints);
+                    constraints.insert(split_p, ParamConstraint::Positive);
+                    let ok1 = ok0 && leq_rec(arena, a, b, constraints);
+                    constraints.remove(&split_p);
+                    return ok1;
+                }
+            };
+            let nb = match norm_lvl(arena, b, constraints, &mut memo) {
+                Ok(n) => n,
+                Err(split_p) => {
+                    constraints.insert(split_p, ParamConstraint::Zero);
+                    let ok0 = leq_rec(arena, a, b, constraints);
+                    constraints.insert(split_p, ParamConstraint::Positive);
+                    let ok1 = ok0 && leq_rec(arena, a, b, constraints);
+                    constraints.remove(&split_p);
+                    return ok1;
+                }
+            };
+            na.leq(&nb)
         }
 
-        let mut params = BTreeSet::new();
-        self.collect_lvl_params(a, &mut params);
-        self.collect_lvl_params(b, &mut params);
-        let ps: Vec<u32> = params.into_iter().collect();
-        if ps.len() > 16 {
-            return false;
-        }
-        let n = ps.len();
-        let mut memo = HashMap::new();
-        for zero_mask in 0..(1u32 << n) {
-            memo.clear();
-            let na = norm_lvl(self, a, zero_mask, &ps, &mut memo);
-            let nb = norm_lvl(self, b, zero_mask, &ps, &mut memo);
-            if !na.leq(&nb) {
-                return false;
-            }
-        }
-        true
+        let mut constraints = BTreeMap::new();
+        leq_rec(self, a, b, &mut constraints)
     }
 
     pub fn ulst_equiv(&self, a: LvlId, b: LvlId) -> bool {
@@ -1466,22 +1432,6 @@ impl DagArena {
         let va = self.ulst_to_vec(a);
         let vb = self.ulst_to_vec(b);
         va.len() == vb.len() && va.iter().zip(&vb).all(|(&x, &y)| self.lvl_equiv(x, y))
-    }
-
-    fn collect_lvl_params(&self, l: LvlId, out: &mut BTreeSet<u32>) {
-        match self.levels[l as usize].kind {
-            ZoleanLevelKind::Zero | ZoleanLevelKind::ListNil => {}
-            ZoleanLevelKind::Succ(u) => self.collect_lvl_params(u, out),
-            ZoleanLevelKind::Max(a, b)
-            | ZoleanLevelKind::Imax(a, b)
-            | ZoleanLevelKind::ListCons(a, b) => {
-                self.collect_lvl_params(a, out);
-                self.collect_lvl_params(b, out);
-            }
-            ZoleanLevelKind::Param(p) => {
-                out.insert(p);
-            }
-        }
     }
 
     fn expr_key(kind: ZoleanExprKind) -> ExprKey {
@@ -1511,193 +1461,55 @@ impl DagArena {
         if let Some(&id) = self.expr_map.get(&key) {
             return id;
         }
-        let (bvar_range, fvb, fvar_bloom, has_fvar, has_lparam, is_ctor_nf, hash256) = match kind {
-            ZoleanExprKind::Bvar(i) => {
-                let rng = (i + 1) as u16;
-                let mword = (rng as u64) << 16;
-                let eh = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, i, 0, 0, 0, 0, 0]);
-                (rng, 0, 0, false, false, false, eh)
-            }
-            ZoleanExprKind::Fvar(x) => {
-                let fvb = (x + 1) as u32;
-                let mword = 1 | (1 << 8) | ((fvb as u64) << 32);
-                let eh = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, x, 0, 0, 0, 0, 0]);
-                (0, fvb, fvar_bit_mask(x), true, false, false, eh)
-            }
-            ZoleanExprKind::Sort(u) => {
+        let enc = encode_expr_node(
+            kind,
+            |u| {
                 let lu = self.levels[u as usize];
-                let mword = 2 | (u64::from(lu.has_param) << 9);
-                let eh = ts12([
-                    DOM_EXPR_NODE,
-                    mword & 0xFFFF_FFFF,
-                    lu.hash256[0],
-                    lu.hash256[1],
-                    lu.hash256[2],
-                    lu.hash256[3],
-                    0,
-                    0,
-                ]);
-                (0, 0, 0, false, lu.has_param, false, eh)
+                Ok((lu.has_param, lu.lval, lu.hash256))
+            },
+            |child| {
+                let c = self.exprs[child as usize];
+                Ok(ChildExprSummary {
+                    bvar_range: c.bvar_range,
+                    fvb: c.fvb,
+                    has_fvar: c.has_fvar,
+                    has_lparam: c.has_lparam,
+                    is_ctor_nf: c.is_ctor_nf,
+                    hash256: c.hash256,
+                })
+            },
+        )
+        .expect("intern_expr child handle already interned");
+        let fvar_bloom = match kind {
+            ZoleanExprKind::Bvar(_)
+            | ZoleanExprKind::Sort(_)
+            | ZoleanExprKind::Const { .. }
+            | ZoleanExprKind::LitNat(_) => 0,
+            ZoleanExprKind::Fvar(x) => fvar_bit_mask(x),
+            ZoleanExprKind::OpaqueSubterm { has_fvar, .. } => {
+                if has_fvar { u64::MAX } else { 0 }
             }
-            ZoleanExprKind::Const { const_id, ulst, is_ctor_nf, .. } => {
-                let lu = self.levels[ulst as usize];
-                let mword = 3 | (u64::from(lu.has_param) << 9) | (u64::from(is_ctor_nf) << 10);
-                let eh = ts12([
-                    DOM_EXPR_NODE,
-                    mword & 0xFFFF_FFFF,
-                    const_id,
-                    lu.lval,
-                    lu.hash256[0],
-                    lu.hash256[1],
-                    lu.hash256[2],
-                    lu.hash256[3],
-                ]);
-                (0, 0, 0, false, lu.has_param, is_ctor_nf, eh)
-            }
-            ZoleanExprKind::LitNat(n) => {
-                let eh = ts12([DOM_EXPR_NODE, 8, n, 0, 0, 0, 0, 0]);
-                (0, 0, 0, false, false, false, eh)
-            }
-            ZoleanExprKind::OpaqueSubterm {
-                has_fvar,
-                has_lparam,
-                is_ctor_nf,
-                bvar_range,
-                fvb,
-                expr_hash,
-                ..
-            } => (
-                bvar_range,
-                fvb,
-                if has_fvar { u64::MAX } else { 0 },
-                has_fvar,
-                has_lparam,
-                is_ctor_nf,
-                expr_hash,
-            ),
             ZoleanExprKind::App(f, a) | ZoleanExprKind::Lam(f, a) | ZoleanExprKind::ForallE(f, a) => {
-                let etag = match kind {
-                    ZoleanExprKind::App(..) => 4u64,
-                    ZoleanExprKind::Lam(..) => 5u64,
-                    _ => 6u64,
-                };
-                let c1 = self.exprs[f as usize];
-                let c2 = self.exprs[a as usize];
-                let rng = if etag == 4 {
-                    c1.bvar_range.max(c2.bvar_range)
-                } else {
-                    c1.bvar_range.max(c2.bvar_range.saturating_sub(1))
-                };
-                let fvb = c1.fvb.max(c2.fvb);
-                let bloom = c1.fvar_bloom | c2.fvar_bloom;
-                let fv = c1.has_fvar || c2.has_fvar;
-                let lp = c1.has_lparam || c2.has_lparam;
-                let nf = etag == 4 && c1.is_ctor_nf && c2.is_ctor_nf;
-                let mword = etag
-                    | (u64::from(fv) << 8)
-                    | (u64::from(lp) << 9)
-                    | (u64::from(nf) << 10)
-                    | ((rng as u64) << 16)
-                    | ((fvb as u64) << 32);
-                let p12 = ts12([
-                    c1.hash256[0],
-                    c1.hash256[1],
-                    c1.hash256[2],
-                    c1.hash256[3],
-                    c2.hash256[0],
-                    c2.hash256[1],
-                    c2.hash256[2],
-                    c2.hash256[3],
-                ]);
-                let eh = ts12([
-                    DOM_EXPR_NODE,
-                    mword & 0xFFFF_FFFF,
-                    p12[0],
-                    p12[1],
-                    p12[2],
-                    p12[3],
-                    0,
-                    0,
-                ]);
-                (rng, fvb, bloom, fv, lp, nf, eh)
+                self.exprs[f as usize].fvar_bloom | self.exprs[a as usize].fvar_bloom
             }
             ZoleanExprKind::LetE(t, v, b) => {
-                let c1 = self.exprs[t as usize];
-                let c2 = self.exprs[v as usize];
-                let c3 = self.exprs[b as usize];
-                let rng = c1.bvar_range.max(c2.bvar_range).max(c3.bvar_range.saturating_sub(1));
-                let fvb = c1.fvb.max(c2.fvb).max(c3.fvb);
-                let bloom = c1.fvar_bloom | c2.fvar_bloom | c3.fvar_bloom;
-                let fv = c1.has_fvar || c2.has_fvar || c3.has_fvar;
-                let lp = c1.has_lparam || c2.has_lparam || c3.has_lparam;
-                let mword = 7
-                    | (u64::from(fv) << 8)
-                    | (u64::from(lp) << 9)
-                    | ((rng as u64) << 16)
-                    | ((fvb as u64) << 32);
-                let p12 = ts12([
-                    c1.hash256[0],
-                    c1.hash256[1],
-                    c1.hash256[2],
-                    c1.hash256[3],
-                    c2.hash256[0],
-                    c2.hash256[1],
-                    c2.hash256[2],
-                    c2.hash256[3],
-                ]);
-                let p123 = ts12([
-                    p12[0],
-                    p12[1],
-                    p12[2],
-                    p12[3],
-                    c3.hash256[0],
-                    c3.hash256[1],
-                    c3.hash256[2],
-                    c3.hash256[3],
-                ]);
-                let eh = ts12([
-                    DOM_EXPR_NODE,
-                    mword & 0xFFFF_FFFF,
-                    p123[0],
-                    p123[1],
-                    p123[2],
-                    p123[3],
-                    0,
-                    0,
-                ]);
-                (rng, fvb, bloom, fv, lp, false, eh)
+                self.exprs[t as usize].fvar_bloom
+                    | self.exprs[v as usize].fvar_bloom
+                    | self.exprs[b as usize].fvar_bloom
             }
-            ZoleanExprKind::Proj { struct_id, field_idx, expr } => {
-                let c1 = self.exprs[expr as usize];
-                let mword = 9
-                    | (u64::from(c1.has_fvar) << 8)
-                    | (u64::from(c1.has_lparam) << 9)
-                    | ((c1.bvar_range as u64) << 16)
-                    | ((c1.fvb as u64) << 32);
-                let eh = ts12([
-                    DOM_EXPR_NODE,
-                    mword & 0xFFFF_FFFF,
-                    struct_id,
-                    field_idx,
-                    c1.hash256[0],
-                    c1.hash256[1],
-                    c1.hash256[2],
-                    c1.hash256[3],
-                ]);
-                (c1.bvar_range, c1.fvb, c1.fvar_bloom, c1.has_fvar, c1.has_lparam, false, eh)
-            }
+            ZoleanExprKind::Proj { expr, .. } => self.exprs[expr as usize].fvar_bloom,
         };
-        let digest48 = expr_hash_to_digest48(hash256);
+        let digest48 = expr_hash_to_digest48(enc.hash256);
         let id = self.exprs.len() as ExprId;
         self.exprs.push(ArenaExpr {
             kind,
-            bvar_range,
-            fvb,
+            bvar_range: enc.bvar_range,
+            fvb: enc.fvb,
             fvar_bloom,
-            has_fvar,
-            has_lparam,
-            is_ctor_nf,
-            hash256,
+            has_fvar: enc.has_fvar,
+            has_lparam: enc.has_lparam,
+            is_ctor_nf: enc.is_ctor_nf,
+            hash256: enc.hash256,
             digest48,
         });
         self.expr_map.insert(key, id);
@@ -2300,19 +2112,37 @@ impl Default for ExportEnvConfig {
 }
 
 impl HolographicExportEnv {
-    /// Compile all declarations of `file` into a [`HolographicExportEnv`] under [`AxiomPolicy::StdOnly`].
-    pub fn from_export(file: &LeanExportFile) -> Result<Self, ZoleanError> {
-        Self::from_export_with_config(file, ExportEnvConfig::default())
+    /// Next fresh non-colliding constant ID `>= CUSTOM_IND_CONST_ID_BASE` above every declaration
+    /// already present in this environment (enabling multi-block custom inductive composition).
+    pub fn next_custom_const_id(&self) -> u64 {
+        self.decls
+            .keys()
+            .copied()
+            .max()
+            .map_or(CUSTOM_IND_CONST_ID_BASE, |m| {
+                m.saturating_add(1).max(CUSTOM_IND_CONST_ID_BASE)
+            })
     }
 
-    /// Compile the ambient prefix of `file` strictly before `stop_before` into a
-    /// [`HolographicExportEnv`] (`env_root_0`), scanning the whole file's `#EC` calls so all closed
-    /// universe instantiations used by target theorems are Merkle-committed in `env_root_0`.
-    pub fn from_export_prefix(
+    /// Compile all declarations of a **trusted** Lean 4 kernel `.export` artifact into a
+    /// [`HolographicExportEnv`] under [`AxiomPolicy::StdOnly`].
+    ///
+    /// **Trust boundary:** [`AxiomPolicy::StdOnly`] structurally validates explicit `#AX`
+    /// declarations (`propext`, `Classical.choice`, `Quot.sound`) and refuses `sorryAx`, while
+    /// trusting Lean's kernel provenance for `#THM`, `#OPAQUE`, `#DEF`, and `#IND`/`#REC` bodies.
+    /// For untrusted / user-supplied `.export` text, use [`Self::from_untrusted_export_checked`].
+    pub fn from_trusted_lean_export(file: &LeanExportFile) -> Result<Self, ZoleanError> {
+        Self::from_trusted_lean_export_with_config(file, ExportEnvConfig::default())
+    }
+
+    /// Compile the ambient prefix of a **trusted** Lean 4 `.export` strictly before `stop_before`
+    /// into a [`HolographicExportEnv`] (`env_root_0`), scanning the whole file's `#EC` calls so
+    /// all closed universe instantiations used by target theorems are Merkle-committed.
+    pub fn from_trusted_lean_export_prefix(
         file: &LeanExportFile,
         stop_before: Option<&str>,
     ) -> Result<Self, ZoleanError> {
-        Self::from_export_with_config(
+        Self::from_trusted_lean_export_with_config(
             file,
             ExportEnvConfig {
                 stop_before: stop_before.map(str::to_owned),
@@ -2321,15 +2151,15 @@ impl HolographicExportEnv {
         )
     }
 
-    /// The environment to check `decl_name` at closed levels `lvl_args` in: every declaration of
-    /// `file` strictly before it, and nothing of the declaration itself. No certificate against
-    /// this root can cite `decl_name`, because it has no entry here.
-    pub fn from_export_prefix_for_target(
+    /// Build the trusted ambient prefix strictly before `decl_name` (seeded for checking
+    /// `decl_name` at closed levels `lvl_args`). No certificate against this root can cite
+    /// `decl_name`, because it has no entry here.
+    pub fn from_trusted_lean_export_prefix_for_target(
         file: &LeanExportFile,
         decl_name: &str,
         lvl_args: &[u64],
     ) -> Result<Self, ZoleanError> {
-        Self::from_export_with_config(
+        Self::from_trusted_lean_export_with_config(
             file,
             ExportEnvConfig {
                 stop_before: Some(decl_name.to_owned()),
@@ -2339,7 +2169,253 @@ impl HolographicExportEnv {
         )
     }
 
-    pub fn from_export_with_config(
+    /// Validate and compile an **untrusted** `.export` file declaration-by-declaration before
+    /// admitting any leaf into [`HolographicExportEnv`]:
+    /// - `#AX`: structurally verified against [`AxiomPolicy::StdOnly`];
+    /// - `#THM`, `#OPAQUE`, `#DEF`: proof/definition body `val` is type-checked against `ty` in the
+    ///   strictly preceding verified prefix environment AND executed through `zklean_semvm.sembook`
+    ///   (rejecting forged `#THM evil False bogus` / `#OPAQUE` / `#DEF` injections!);
+    /// - `#IND` / `#CTOR` / `#REC`: validated for safety, strict positivity, universe fit, and
+    ///   canonical recursor rules before admitting leaves.
+    pub fn from_untrusted_export_checked(file: &LeanExportFile) -> Result<Self, ZoleanError> {
+        Self::from_untrusted_export_checked_with_config(file, ExportEnvConfig::default())
+    }
+
+    /// Checked untrusted loader with explicit [`ExportEnvConfig`].
+    pub fn from_untrusted_export_checked_with_config(
+        file: &LeanExportFile,
+        cfg: ExportEnvConfig,
+    ) -> Result<Self, ZoleanError> {
+        let prefix_len = match &cfg.stop_before {
+            None => file.decls.len(),
+            Some(stop_name) => file.decl_index(stop_name).ok_or_else(|| {
+                ZoleanError::InvalidWitness(format!("stop_before declaration '{stop_name}' not found"))
+            })?,
+        };
+        let mut validated_ind_blocks: HashSet<String> = HashSet::new();
+        for (decl_idx, decl) in file.decls[..prefix_len].iter().enumerate() {
+            match decl {
+                ExportDecl::QuotBundle | ExportDecl::QuotPrim { .. } => {}
+                ExportDecl::Axiom { .. } => {
+                    // Validated by `validate_std_axiom` inside `from_trusted_lean_export_with_config`.
+                }
+                ExportDecl::Def { name, ty, val, lparams, .. }
+                | ExportDecl::Thm { name, ty, val, lparams, .. }
+                | ExportDecl::Opaque { name, ty, val, lparams, .. } => {
+                    let decl_name = file.name_str(*name)?;
+                    let closed_lvls = vec![0u64; lparams.len()];
+                    let prefix_env = Self::from_trusted_lean_export_with_config(
+                        file,
+                        ExportEnvConfig {
+                            policy: cfg.policy,
+                            stop_before: Some(decl_name.to_owned()),
+                            opaque_subterms: Vec::new(),
+                            extra_level_insts: cfg.extra_level_insts.clone(),
+                            check_targets: Vec::new(),
+                        },
+                    )?;
+                    // Verify body `val` has type definitionally equal to `ty` against the strictly
+                    // preceding prefix environment (rejecting arbitrary/missing proof injection!).
+                    let is_thm = matches!(decl, ExportDecl::Thm { .. });
+                    let mut staging = prefix_env.arena.clone();
+                    let subst: Vec<LvlId> = closed_lvls
+                        .iter()
+                        .map(|&v| staging.intern_lvl_nat(v))
+                        .collect();
+                    let raw_ty = lower_export_expr(
+                        file,
+                        *ty,
+                        lparams,
+                        &prefix_env.name_to_const_id,
+                        &mut staging,
+                    )?;
+                    let raw_val = lower_export_expr(
+                        file,
+                        *val,
+                        lparams,
+                        &prefix_env.name_to_const_id,
+                        &mut staging,
+                    )?;
+                    let inst_ty = staging.inst_levels_expr(raw_ty, &subst);
+                    let inst_val = staging.inst_levels_expr(raw_val, &subst);
+                    let clean_ty = if expr_contains_proj(&staging, inst_ty) {
+                        desugar_projs_in_expr(&mut staging, &prefix_env.decls, inst_ty, &[])?
+                    } else {
+                        inst_ty
+                    };
+                    let clean_val = if expr_contains_proj(&staging, inst_val) {
+                        desugar_projs_in_expr(&mut staging, &prefix_env.decls, inst_val, &[])?
+                    } else {
+                        inst_val
+                    };
+                    let mut comp = ZoleanDerivationCompiler::new(&prefix_env);
+                    let goal_ty = comp.arena.copy_expr_from(&staging, clean_ty);
+                    let proof_val = comp.arena.copy_expr_from(&staging, clean_val);
+                    let compiled = comp
+                        .compile_checked_term(decl_name, goal_ty, proof_val, is_thm, None)
+                        .map_err(|e| {
+                            ZoleanError::InvalidWitness(format!(
+                                "untrusted declaration '{decl_name}' failed body typecheck: {e:?}"
+                            ))
+                        })?;
+                    compiled.witness.execute(&prefix_env.holo).map_err(|e| {
+                        ZoleanError::InvalidWitness(format!(
+                            "untrusted declaration '{decl_name}' failed SemVM verification: {e:?}"
+                        ))
+                    })?;
+                }
+                ExportDecl::Inductive {
+                    name,
+                    ty,
+                    num_params,
+                    num_indices,
+                    all,
+                    ctors,
+                    is_unsafe,
+                    num_nested,
+                    lparams,
+                    ..
+                } => {
+                    let ind_name = file.name_str(*name)?.to_owned();
+                    if *is_unsafe || *num_nested != 0 || all.len() != 1 {
+                        return Err(ZoleanError::InvalidWitness(format!(
+                            "untrusted #IND '{ind_name}' must be safe, single-type, non-nested"
+                        )));
+                    }
+                    let prefix_env = Self::from_trusted_lean_export_with_config(
+                        file,
+                        ExportEnvConfig {
+                            policy: cfg.policy,
+                            stop_before: Some(ind_name.clone()),
+                            opaque_subterms: Vec::new(),
+                            extra_level_insts: cfg.extra_level_insts.clone(),
+                            check_targets: Vec::new(),
+                        },
+                    )?;
+                    // Build local checking arena with `ind_id` above all prior constants so strict
+                    // positivity rejects any negative occurrence or unapproved alias of `ind_name`.
+                    let ind_id = prefix_env.next_custom_const_id();
+                    let mut sym = prefix_env.name_to_const_id.clone();
+                    sym.insert(ind_name.clone(), ind_id);
+                    let mut arena = prefix_env.arena.clone();
+                    let ind_ty_e = lower_export_expr(file, *ty, lparams, &sym, &mut arena)?;
+                    expr_ind_free_check(&arena, ind_ty_e, ind_id)?;
+                    // Walk params + indices to result sort `u_res`.
+                    let np = *num_params as usize;
+                    let ni = *num_indices as usize;
+                    let mut param_tys = Vec::with_capacity(np);
+                    let mut cur = ind_ty_e;
+                    for _ in 0..np {
+                        let ZoleanExprKind::ForallE(dom, body) = arena.exprs[cur as usize].kind else {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "untrusted #IND '{ind_name}' has too few param binders"
+                            )));
+                        };
+                        param_tys.push(dom);
+                        cur = body;
+                    }
+                    for _ in 0..ni {
+                        let ZoleanExprKind::ForallE(_, body) = arena.exprs[cur as usize].kind else {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "untrusted #IND '{ind_name}' has too few index binders"
+                            )));
+                        };
+                        cur = body;
+                    }
+                    let ZoleanExprKind::Sort(_) = arena.exprs[cur as usize].kind else {
+                        return Err(ZoleanError::InvalidWitness(format!(
+                            "untrusted #IND '{ind_name}' does not end in a Sort"
+                        )));
+                    };
+                    let ind_param_lvls: Vec<LvlId> = (0..lparams.len())
+                        .map(|p| arena.intern_lvl(ZoleanLevelKind::Param(p as u32)))
+                        .collect();
+                    let ind_ulst = arena.intern_ulst(&ind_param_lvls);
+                    for &cid_nid in ctors {
+                        let cname = file.name_str(cid_nid)?;
+                        let Some(ExportDecl::Ctor {
+                            ty: cty_id,
+                            num_fields,
+                            lparams: clparams,
+                            ..
+                        }) = file.find_decl(cname)
+                        else {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "untrusted #IND '{ind_name}' missing #CTOR '{cname}'"
+                            )));
+                        };
+                        let cty = lower_export_expr(file, *cty_id, clparams, &sym, &mut arena)?;
+                        let mut c_cur = cty;
+                        for (p_i, &exp_par) in param_tys.iter().enumerate() {
+                            let ZoleanExprKind::ForallE(dom, body) = arena.exprs[c_cur as usize].kind else {
+                                return Err(ZoleanError::InvalidWitness(format!(
+                                    "untrusted #CTOR '{cname}' missing param {p_i}"
+                                )));
+                            };
+                            if dom != exp_par {
+                                return Err(ZoleanError::InvalidWitness(format!(
+                                    "untrusted #CTOR '{cname}' param {p_i} mismatch"
+                                )));
+                            }
+                            c_cur = body;
+                        }
+                        for j in 0..(*num_fields as usize) {
+                            let ZoleanExprKind::ForallE(dom, body) = arena.exprs[c_cur as usize].kind else {
+                                return Err(ZoleanError::InvalidWitness(format!(
+                                    "untrusted #CTOR '{cname}' missing field {j}"
+                                )));
+                            };
+                            check_strict_pos_field(&arena, dom, ind_id, ind_ulst, np, ni, j)?;
+                            c_cur = body;
+                        }
+                        check_valid_ind_app(
+                            &arena,
+                            c_cur,
+                            ind_id,
+                            ind_ulst,
+                            np,
+                            ni,
+                            *num_fields as usize,
+                        )?;
+                    }
+                    validated_ind_blocks.insert(ind_name);
+                }
+                ExportDecl::Ctor { induct, name, .. } => {
+                    let iname = file.name_str(*induct)?;
+                    if !validated_ind_blocks.contains(iname) {
+                        let cname = file.name_str(*name)?;
+                        return Err(ZoleanError::InvalidWitness(format!(
+                            "untrusted #CTOR '{cname}' references unvalidated #IND '{iname}' (decl #{decl_idx})"
+                        )));
+                    }
+                }
+                ExportDecl::Recursor { name, all, rules, .. } => {
+                    let rname = file.name_str(*name)?;
+                    let Some(&ind_nid) = all.first() else {
+                        return Err(ZoleanError::InvalidWitness(format!(
+                            "untrusted #REC '{rname}' missing parent inductive"
+                        )));
+                    };
+                    let iname = file.name_str(ind_nid)?;
+                    if !validated_ind_blocks.contains(iname) {
+                        return Err(ZoleanError::InvalidWitness(format!(
+                            "untrusted #REC '{rname}' references unvalidated #IND '{iname}'"
+                        )));
+                    }
+                    if let Some(ExportDecl::Inductive { ctors, .. }) = file.find_decl(iname) {
+                        if rules.len() != ctors.len() {
+                            return Err(ZoleanError::InvalidWitness(format!(
+                                "untrusted #REC '{rname}' rule count mismatch"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Self::from_trusted_lean_export_with_config(file, cfg)
+    }
+
+    pub fn from_trusted_lean_export_with_config(
         file: &LeanExportFile,
         cfg: ExportEnvConfig,
     ) -> Result<Self, ZoleanError> {
@@ -3336,9 +3412,15 @@ fn lower_export_level(
     lparams: &[ExportNameId],
     arena: &mut DagArena,
     memo: &mut HashMap<ExportLvlId, LvlId>,
+    visiting: &mut HashSet<ExportLvlId>,
 ) -> Result<LvlId, ZoleanError> {
     if let Some(&id) = memo.get(&lid) {
         return Ok(id);
+    }
+    if !visiting.insert(lid) {
+        return Err(ZoleanError::InvalidWitness(format!(
+            "cyclic universe level reference at level id {lid} in .export"
+        )));
     }
     let lv = *file
         .levels
@@ -3347,17 +3429,17 @@ fn lower_export_level(
     let res = match lv {
         ExportLevel::Zero => arena.zero_lvl,
         ExportLevel::Succ(u) => {
-            let u2 = lower_export_level(file, u, lparams, arena, memo)?;
+            let u2 = lower_export_level(file, u, lparams, arena, memo, visiting)?;
             arena.intern_lvl(ZoleanLevelKind::Succ(u2))
         }
         ExportLevel::Max(a, b) => {
-            let a2 = lower_export_level(file, a, lparams, arena, memo)?;
-            let b2 = lower_export_level(file, b, lparams, arena, memo)?;
+            let a2 = lower_export_level(file, a, lparams, arena, memo, visiting)?;
+            let b2 = lower_export_level(file, b, lparams, arena, memo, visiting)?;
             arena.intern_lvl(ZoleanLevelKind::Max(a2, b2))
         }
         ExportLevel::IMax(a, b) => {
-            let a2 = lower_export_level(file, a, lparams, arena, memo)?;
-            let b2 = lower_export_level(file, b, lparams, arena, memo)?;
+            let a2 = lower_export_level(file, a, lparams, arena, memo, visiting)?;
+            let b2 = lower_export_level(file, b, lparams, arena, memo, visiting)?;
             arena.intern_lvl(ZoleanLevelKind::Imax(a2, b2))
         }
         ExportLevel::Param(nid) => {
@@ -3368,6 +3450,7 @@ fn lower_export_level(
             arena.intern_lvl(ZoleanLevelKind::Param(p_idx as u32))
         }
     };
+    visiting.remove(&lid);
     memo.insert(lid, res);
     Ok(res)
 }
@@ -3381,9 +3464,22 @@ fn lower_export_expr(
 ) -> Result<ExprId, ZoleanError> {
     let mut lmemo = HashMap::new();
     let mut ememo = HashMap::new();
-    lower_export_expr_memo(file, eid, lparams, name_to_id, arena, &mut lmemo, &mut ememo)
+    let mut lvisiting = HashSet::new();
+    let mut evisiting = HashSet::new();
+    lower_export_expr_memo(
+        file,
+        eid,
+        lparams,
+        name_to_id,
+        arena,
+        &mut lmemo,
+        &mut ememo,
+        &mut lvisiting,
+        &mut evisiting,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_export_expr_memo(
     file: &LeanExportFile,
     eid: ExportExprId,
@@ -3392,9 +3488,16 @@ fn lower_export_expr_memo(
     arena: &mut DagArena,
     lmemo: &mut HashMap<ExportLvlId, LvlId>,
     ememo: &mut HashMap<ExportExprId, ExprId>,
+    lvisiting: &mut HashSet<ExportLvlId>,
+    evisiting: &mut HashSet<ExportExprId>,
 ) -> Result<ExprId, ZoleanError> {
     if let Some(&id) = ememo.get(&eid) {
         return Ok(id);
+    }
+    if !evisiting.insert(eid) {
+        return Err(ZoleanError::InvalidWitness(format!(
+            "cyclic expression reference at expr id {eid} in .export"
+        )));
     }
     let ex = file
         .exprs
@@ -3403,7 +3506,7 @@ fn lower_export_expr_memo(
     let res = match ex {
         ExportExpr::BVar(i) => arena.intern_expr(ZoleanExprKind::Bvar(*i)),
         ExportExpr::Sort(l) => {
-            let l2 = lower_export_level(file, *l, lparams, arena, lmemo)?;
+            let l2 = lower_export_level(file, *l, lparams, arena, lmemo, lvisiting)?;
             arena.intern_expr(ZoleanExprKind::Sort(l2))
         }
         ExportExpr::Const(nid, us) => {
@@ -3415,30 +3518,30 @@ fn lower_export_expr_memo(
             })?;
             let mut lvls = Vec::with_capacity(us.len());
             for &u in us {
-                lvls.push(lower_export_level(file, u, lparams, arena, lmemo)?);
+                lvls.push(lower_export_level(file, u, lparams, arena, lmemo, lvisiting)?);
             }
             let ulst = arena.intern_ulst(&lvls);
             arena.mk_const(const_id, ulst)
         }
         ExportExpr::App(f, a) => {
-            let f2 = lower_export_expr_memo(file, *f, lparams, name_to_id, arena, lmemo, ememo)?;
-            let a2 = lower_export_expr_memo(file, *a, lparams, name_to_id, arena, lmemo, ememo)?;
+            let f2 = lower_export_expr_memo(file, *f, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let a2 = lower_export_expr_memo(file, *a, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
             arena.mk_app(f2, a2)
         }
         ExportExpr::Lam { ty, body, .. } => {
-            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, lmemo, ememo)?;
-            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, lmemo, ememo)?;
+            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
             arena.intern_expr(ZoleanExprKind::Lam(t2, b2))
         }
         ExportExpr::ForallE { ty, body, .. } => {
-            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, lmemo, ememo)?;
-            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, lmemo, ememo)?;
+            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
             arena.intern_expr(ZoleanExprKind::ForallE(t2, b2))
         }
         ExportExpr::LetE { ty, val, body, .. } => {
-            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, lmemo, ememo)?;
-            let v2 = lower_export_expr_memo(file, *val, lparams, name_to_id, arena, lmemo, ememo)?;
-            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, lmemo, ememo)?;
+            let t2 = lower_export_expr_memo(file, *ty, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let v2 = lower_export_expr_memo(file, *val, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
+            let b2 = lower_export_expr_memo(file, *body, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
             arena.intern_expr(ZoleanExprKind::LetE(t2, v2, b2))
         }
         ExportExpr::Proj { struct_name, field_idx, expr } => {
@@ -3446,7 +3549,7 @@ fn lower_export_expr_memo(
             let struct_id = *name_to_id.get(sname).ok_or_else(|| {
                 ZoleanError::InvalidWitness(format!("projection struct '{sname}' not in env"))
             })?;
-            let e2 = lower_export_expr_memo(file, *expr, lparams, name_to_id, arena, lmemo, ememo)?;
+            let e2 = lower_export_expr_memo(file, *expr, lparams, name_to_id, arena, lmemo, ememo, lvisiting, evisiting)?;
             arena.intern_expr(ZoleanExprKind::Proj {
                 struct_id,
                 field_idx: *field_idx,
@@ -3456,6 +3559,7 @@ fn lower_export_expr_memo(
         ExportExpr::LitNat(n) => lower_nat_lit_u128(*n, name_to_id, arena)?,
         ExportExpr::LitStr(bytes) => lower_str_lit(bytes, name_to_id, arena)?,
     };
+    evisiting.remove(&eid);
     ememo.insert(eid, res);
     Ok(res)
 }
@@ -3534,25 +3638,40 @@ fn lower_str_lit(
     Ok(arena.mk_app(str_of_list, acc))
 }
 
-fn eval_export_lvl_closed(file: &LeanExportFile, lid: ExportLvlId) -> Option<u64> {
-    match *file.levels.get(&lid)? {
+fn eval_export_lvl_closed_guarded(
+    file: &LeanExportFile,
+    lid: ExportLvlId,
+    visiting: &mut HashSet<ExportLvlId>,
+) -> Option<u64> {
+    if !visiting.insert(lid) {
+        return None;
+    }
+    let res = match *file.levels.get(&lid)? {
         ExportLevel::Zero => Some(0),
-        ExportLevel::Succ(u) => Some(eval_export_lvl_closed(file, u)? + 1),
-        ExportLevel::Max(a, b) => Some(eval_export_lvl_closed(file, a)?.max(eval_export_lvl_closed(file, b)?)),
+        ExportLevel::Succ(u) => eval_export_lvl_closed_guarded(file, u, visiting)?.checked_add(1),
+        ExportLevel::Max(a, b) => Some(
+            eval_export_lvl_closed_guarded(file, a, visiting)?
+                .max(eval_export_lvl_closed_guarded(file, b, visiting)?),
+        ),
         ExportLevel::IMax(a, b) => {
-            let vb = eval_export_lvl_closed(file, b)?;
+            let vb = eval_export_lvl_closed_guarded(file, b, visiting)?;
             if vb == 0 {
                 Some(0)
             } else {
-                Some(eval_export_lvl_closed(file, a)?.max(vb))
+                Some(eval_export_lvl_closed_guarded(file, a, visiting)?.max(vb))
             }
         }
         ExportLevel::Param(_) => None,
-    }
+    };
+    visiting.remove(&lid);
+    res
 }
 
 fn eval_export_lvls_closed(file: &LeanExportFile, lvls: &[ExportLvlId]) -> Option<Vec<u64>> {
-    lvls.iter().map(|&l| eval_export_lvl_closed(file, l)).collect()
+    let mut visiting = HashSet::new();
+    lvls.iter()
+        .map(|&l| eval_export_lvl_closed_guarded(file, l, &mut visiting))
+        .collect()
 }
 
 fn collect_closed_const_insts(
@@ -5345,17 +5464,46 @@ impl<'a> ZoleanDerivationCompiler<'a> {
                 (f, res_e)
             }
             ZoleanExprKind::Const { const_id, ulst, .. } => {
-                let (eq_opt, canon_e, canon_ulst, vals) =
-                    self.canonicalize_const_ulst(ctx, e, const_id, ulst)?;
-                if eq_opt.is_some() {
-                    // For a non-canonical closed level list (e.g. `max 1 0`), `CiteEnv` requires the
-                    // canonical `ulst` hash committed in `EnvRoot`. Wait: `e` itself must be the
-                    // `a_expr` of the typing judgement! Look up direct `(const_id, vals)` with
-                    // `canon_e == e` — if `e` had a non-canonical closed level expression like
-                    // `max 1 0`, we only ever get here if the `.export` literally wrote `Const c [max 1 0]`.
-                    let _ = canon_e;
-                }
-                let (cite_f, ty_e) = self.emit_cite_typing(const_id, canon_ulst, &vals)?;
+                let vals = self.closed_ulst_vals(ulst)?;
+                let canon_lvls: Vec<LvlId> =
+                    vals.iter().map(|&v| self.arena.intern_lvl_nat(v)).collect();
+                let canon_ulst = self.arena.intern_ulst(&canon_lvls);
+                let (cite_f, ty_e) = if canon_ulst == ulst {
+                    self.emit_cite_typing(const_id, canon_ulst, &vals)?
+                } else {
+                    // Non-canonical closed universe list (e.g. `Const c [max 1 0]`):
+                    // emit `R_8` `CiteEnvCanon` so `R_16` proves `ulst ≡ canon_ulst` elementwise,
+                    // `EnvRoot` authenticates `(const_id, canon_ulst, ty_e)`, and the resulting
+                    // typing fact directly types the ORIGINAL expression `a_expr = e`!
+                    let tref = self.env.typing_table.get(&(const_id, vals.clone())).ok_or_else(|| {
+                        let nm = self.env.const_name(const_id).unwrap_or("<unknown>");
+                        ZoleanError::InvalidWitness(format!(
+                            "missing HolographicEnv DeclTyping for '{nm}' at levels {vals:?}"
+                        ))
+                    })?;
+                    let ty_e = self.arena.copy_expr_from(&self.env.arena, tref.inst_ty);
+                    let cf_cite = self.push_fact(ZoleanFactStep {
+                        rank: 0,
+                        cls: 8,
+                        n3_or_cut: 0,
+                        op_tag: 0,
+                        g_ctx: EMPTY_CTX_SENTINEL,
+                        c_field: 0,
+                        a_expr: e,
+                        b_expr: ty_e,
+                        f3_lo: 0,
+                        f3_hi: 0,
+                        force_cut: false,
+                        rule: ZoleanFactRule::CiteEnvCanon {
+                            sub: 0,
+                            decl_kind: tref.decl_kind,
+                            env_idx: tref.env_idx,
+                            raw_hash: tref.raw_hash,
+                            canon_ulst,
+                        },
+                    });
+                    (cf_cite, ty_e)
+                };
                 let f = self.push_fact(ZoleanFactStep {
                     rank: 0,
                     cls: 1,
@@ -5363,7 +5511,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
                     op_tag: 0,
                     g_ctx: cf as u32,
                     c_field: 0,
-                    a_expr: canon_e,
+                    a_expr: e,
                     b_expr: ty_e,
                     f3_lo: 0,
                     f3_hi: 0,
@@ -6920,6 +7068,9 @@ impl<'a> ZoleanDerivationCompiler<'a> {
                 continue;
             }
             match &self.facts[fi].rule {
+                ZoleanFactRule::CiteEnvCanon { canon_ulst, .. } => {
+                    reach_l[*canon_ulst as usize] = true;
+                }
                 ZoleanFactRule::CongSubstApp { l1, l2, .. } => {
                     if let Some(l) = *l1 { reach_l[l as usize] = true; }
                     if let Some(l) = *l2 { reach_l[l as usize] = true; }
@@ -7035,6 +7186,15 @@ impl<'a> ZoleanDerivationCompiler<'a> {
                         env_idx: *env_idx,
                         raw_hash: *raw_hash,
                         poly_prem: mp(*poly_prem),
+                    }
+                }
+                ZoleanFactRule::CiteEnvCanon { sub, decl_kind, env_idx, raw_hash, canon_ulst } => {
+                    ZoleanFactRule::CiteEnvCanon {
+                        sub: *sub,
+                        decl_kind: *decl_kind,
+                        env_idx: *env_idx,
+                        raw_hash: *raw_hash,
+                        canon_ulst: ml(*canon_ulst),
                     }
                 }
                 ZoleanFactRule::BusImportHyp { port_idx, schema } => {
@@ -7182,45 +7342,58 @@ impl<'a> ZoleanDerivationCompiler<'a> {
 
 /// Result of compiling a user-submitted `#IND / #CTOR / #REC` block + theorem against a base
 /// [`HolographicExportEnv`] that contains **zero** pre-trusted entries for the custom inductive.
+///
+/// Includes the verified extended environment [`Self::ext_env`] with dynamically allocated
+/// non-colliding IDs (`ind_id < rec_id < ctor_ids[0] < ...`) so subsequent custom inductive blocks
+/// can compose directly on top of this block!
 #[derive(Clone, Debug)]
 pub struct CompiledCustomInductive {
     pub ind_name: String,
     pub thm_name: String,
+    pub ind_id: u64,
+    pub rec_id: u64,
+    pub ctor_ids: Vec<u64>,
     pub base_env_root: BinDigest,
+    pub ext_env_root: BinDigest,
+    pub ext_env: HolographicExportEnv,
     pub goal_expr_hash: BinDigest,
     pub witness: CustomInductiveWitness,
     pub tmp_stats: DerivationStats,
     pub ext_stats: DerivationStats,
 }
 
-fn expr_ind_free_check(arena: &DagArena, e: ExprId) -> Result<(), ZoleanError> {
+fn expr_ind_free_check(
+    arena: &DagArena,
+    e: ExprId,
+    forbidden_min_const_id: u64,
+) -> Result<(), ZoleanError> {
     match arena.exprs[e as usize].kind {
         ZoleanExprKind::Bvar(_) | ZoleanExprKind::Fvar(_) | ZoleanExprKind::Sort(_) | ZoleanExprKind::LitNat(_) => Ok(()),
         ZoleanExprKind::Const { const_id, .. } => {
-            if const_id >= CUSTOM_IND_CONST_ID_BASE {
+            if const_id >= forbidden_min_const_id {
                 Err(ZoleanError::InvalidWitness(format!(
-                    "non-positive or forbidden custom inductive occurrence (const_id {const_id})"
+                    "non-positive or forbidden custom inductive occurrence (const_id {const_id} >= {forbidden_min_const_id})"
                 )))
             } else {
                 Ok(())
             }
         }
         ZoleanExprKind::App(f, a) | ZoleanExprKind::Lam(f, a) | ZoleanExprKind::ForallE(f, a) => {
-            expr_ind_free_check(arena, f)?;
-            expr_ind_free_check(arena, a)
+            expr_ind_free_check(arena, f, forbidden_min_const_id)?;
+            expr_ind_free_check(arena, a, forbidden_min_const_id)
         }
         ZoleanExprKind::LetE(t, v, b) => {
-            expr_ind_free_check(arena, t)?;
-            expr_ind_free_check(arena, v)?;
-            expr_ind_free_check(arena, b)
+            expr_ind_free_check(arena, t, forbidden_min_const_id)?;
+            expr_ind_free_check(arena, v, forbidden_min_const_id)?;
+            expr_ind_free_check(arena, b, forbidden_min_const_id)
         }
         ZoleanExprKind::Proj { struct_id, expr, .. } => {
-            if struct_id >= CUSTOM_IND_CONST_ID_BASE {
+            if struct_id >= forbidden_min_const_id {
                 return Err(ZoleanError::InvalidWitness(format!(
-                    "forbidden custom inductive projection (struct_id {struct_id})"
+                    "forbidden custom inductive projection (struct_id {struct_id} >= {forbidden_min_const_id})"
                 )));
             }
-            expr_ind_free_check(arena, expr)
+            expr_ind_free_check(arena, expr, forbidden_min_const_id)
         }
         ZoleanExprKind::OpaqueSubterm { .. } => Err(ZoleanError::InvalidWitness(
             "opaque subterms are forbidden in custom inductive definitions".into(),
@@ -7263,7 +7436,7 @@ fn check_valid_ind_app(
         }
     }
     for &idx_arg in &args[np..] {
-        expr_ind_free_check(arena, idx_arg)?;
+        expr_ind_free_check(arena, idx_arg, ind_id)?;
     }
     Ok(args[np..].to_vec())
 }
@@ -7277,14 +7450,14 @@ fn check_strict_pos_field(
     ni: usize,
     depth: usize,
 ) -> Result<(bool, u16), ZoleanError> {
-    if expr_ind_free_check(arena, e).is_ok() {
+    if expr_ind_free_check(arena, e, ind_id).is_ok() {
         return Ok((false, 0));
     }
     let mut cur = e;
     let mut n_ys = 0u16;
     while let ZoleanExprKind::ForallE(dom, body) = arena.exprs[cur as usize].kind {
-        // Strict positivity: left arrow domain MUST be strictly free of `ind_id`!
-        expr_ind_free_check(arena, dom)?;
+        // Strict positivity: left arrow domain MUST be strictly free of `ind_id` (and `>= ind_id`)!
+        expr_ind_free_check(arena, dom, ind_id)?;
         n_ys = n_ys.checked_add(1).ok_or_else(|| {
             ZoleanError::InvalidWitness("recursive field arrow depth overflow".into())
         })?;
@@ -7296,11 +7469,13 @@ fn check_strict_pos_field(
 
 /// Compile a brand-new user-defined custom inductive (`#IND / #CTOR / #REC`) + theorem (`#THM`)
 /// against `base_env` (which contains **zero** pre-trusted entries for `ind_name`, its constructors,
-/// or `rec_name`), producing a ready-to-prove [`CustomInductiveWitness`] for `R_23: custom_ind_root`!
+/// or `rec_name`), producing a ready-to-prove [`CustomInductiveWitness`] for `R_23: custom_ind_root`
+/// together with the verified extended environment [`CompiledCustomInductive::ext_env`]!
 ///
-/// Validates strict positivity (rejecting `(Bad -> False) -> Bad` and `Hide Bad` aliases),
-/// 2-word 128-bit SWAR universe bounds (`Type 1` in `Type 0` rejected), the `Prop` large-elimination
-/// guard (`PropBool` 2-ctor large elim rejected), and canonical `#REC` + `#RR` `ι`-reduction equations.
+/// Validates strict positivity (first-order recursive fields `n_ys == 0`, rejecting `(Bad -> False) -> Bad`
+/// and `Hide Bad` aliases), 2-word 128-bit SWAR universe bounds (`Type 1` in `Type 0` rejected),
+/// the `Prop` large-elimination guard (`PropBool` 2-ctor large elim rejected), wire capacities
+/// (`num_params, num_indices, ctors <= 255`, `rec_motive_lvls.len() <= 4`), and canonical `#REC` + `#RR`.
 pub fn compile_custom_inductive_and_theorem(
     base_env: &HolographicExportEnv,
     file: &LeanExportFile,
@@ -7314,9 +7489,41 @@ pub fn compile_custom_inductive_and_theorem(
         base_env,
         file,
         ind_name,
+        &[],
         rec_name,
         rec_motive_lvls,
         thm_name,
+        &[],
+        export_salt,
+        true,
+    )
+}
+
+/// Universe-polymorphic variant of [`compile_custom_inductive_and_theorem`]: instantiates the
+/// custom inductive & constructors at concrete closed universe arguments `ind_lvl_args` (`len <= 3`)
+/// and checks `thm_name` at `thm_lvl_args`, wiring all closed `DeclTyping` & `RecRuleSchema`
+/// leaves into `ext_env` for downstream citations and multi-block composition.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_custom_inductive_and_theorem_with_levels(
+    base_env: &HolographicExportEnv,
+    file: &LeanExportFile,
+    ind_name: &str,
+    ind_lvl_args: &[u64],
+    rec_name: &str,
+    rec_motive_lvls: &[u64],
+    thm_name: &str,
+    thm_lvl_args: &[u64],
+    export_salt: Option<[u64; 4]>,
+) -> Result<CompiledCustomInductive, ZoleanError> {
+    compile_custom_inductive_inner(
+        base_env,
+        file,
+        ind_name,
+        ind_lvl_args,
+        rec_name,
+        rec_motive_lvls,
+        thm_name,
+        thm_lvl_args,
         export_salt,
         true,
     )
@@ -7337,9 +7544,11 @@ pub(crate) fn compile_custom_inductive_unchecked(
         base_env,
         file,
         ind_name,
+        &[],
         rec_name,
         rec_motive_lvls,
         thm_name,
+        &[],
         export_salt,
         false,
     )
@@ -7350,9 +7559,11 @@ fn compile_custom_inductive_inner(
     base_env: &HolographicExportEnv,
     file: &LeanExportFile,
     ind_name: &str,
+    ind_lvl_args: &[u64],
     rec_name: &str,
     rec_motive_lvls: &[u64],
     thm_name: &str,
+    thm_lvl_args: &[u64],
     export_salt: Option<[u64; 4]>,
     strict_check: bool,
 ) -> Result<CompiledCustomInductive, ZoleanError> {
@@ -7361,12 +7572,18 @@ fn compile_custom_inductive_inner(
             "custom inductive '{ind_name}' or recursor '{rec_name}' already exists in base_env"
         )));
     }
+    if strict_check && rec_motive_lvls.len() > 4 {
+        return Err(ZoleanError::InvalidWitness(format!(
+            "custom inductive supports at most 4 recursor motive instantiations in R_23 (got {})",
+            rec_motive_lvls.len()
+        )));
+    }
 
-    // 1. Locate `#IND`, `#CTOR`s, and `#REC` in `file`.
+    // 1. Locate `#IND`, `#CTOR`s, and `#REC` in `file` and validate wire capacities early!
     let ind_decl = file.find_decl(ind_name).ok_or_else(|| {
         ZoleanError::InvalidWitness(format!("custom #IND '{ind_name}' not found in .export"))
     })?;
-    let (ind_ty_id, num_params, num_indices, ind_ctor_nids, ind_lparams) = match ind_decl {
+    let (ind_ty_id, num_params_u8, num_indices_u8, ind_ctor_nids, ind_lparams) = match ind_decl {
         ExportDecl::Inductive {
             ty,
             num_params,
@@ -7393,13 +7610,42 @@ fn compile_custom_inductive_inner(
                     "in-circuit custom inductive recursor currently requires num_indices == 0".into(),
                 ));
             }
-            (*ty, *num_params as usize, *num_indices as usize, ctors.clone(), lparams.clone())
+            let np_u8 = u8::try_from(*num_params).map_err(|_| {
+                ZoleanError::InvalidWitness(format!(
+                    "custom inductive '{ind_name}' num_params ({num_params}) exceeds wire limit 255"
+                ))
+            })?;
+            let ni_u8 = u8::try_from(*num_indices).map_err(|_| {
+                ZoleanError::InvalidWitness(format!(
+                    "custom inductive '{ind_name}' num_indices ({num_indices}) exceeds wire limit 255"
+                ))
+            })?;
+            let _ = u8::try_from(ctors.len()).map_err(|_| {
+                ZoleanError::InvalidWitness(format!(
+                    "custom inductive '{ind_name}' constructor count ({}) exceeds wire limit 255",
+                    ctors.len()
+                ))
+            })?;
+            (*ty, np_u8, ni_u8, ctors.clone(), lparams.clone())
         }
         _ => {
             return Err(ZoleanError::InvalidWitness(format!(
                 "declaration '{ind_name}' is not a #IND"
             )));
         }
+    };
+    let num_params = num_params_u8 as usize;
+    let num_indices = num_indices_u8 as usize;
+    let ind_lvl_vals: Vec<u64> = if ind_lvl_args.is_empty() && ind_lparams.is_empty() {
+        Vec::new()
+    } else if ind_lvl_args.len() == ind_lparams.len() {
+        ind_lvl_args.to_vec()
+    } else {
+        return Err(ZoleanError::InvalidWitness(format!(
+            "custom inductive '{ind_name}' expects {} closed universe args, got {}",
+            ind_lparams.len(),
+            ind_lvl_args.len()
+        )));
     };
 
     let rec_decl = file.find_decl(rec_name).ok_or_else(|| {
@@ -7440,31 +7686,36 @@ fn compile_custom_inductive_inner(
         }
     }
 
-    // 2. Assign strictly monotonic custom constant IDs >= CUSTOM_IND_CONST_ID_BASE:
-    //    `ind_id < rec_id < ctor_ids[0] < ... < ctor_ids[K-1]`.
-    let ind_id = CUSTOM_IND_CONST_ID_BASE;
-    let rec_id = CUSTOM_IND_CONST_ID_BASE + 1;
+    // 2. Dynamically allocate strictly monotonic fresh custom constant IDs above `base_env`:
+    //    `base_max < ind_id < rec_id < ctor_ids[0] < ... < ctor_ids[K-1]`,
+    //    allowing multi-block custom inductive chains with zero ID collisions!
+    let ind_id = base_env.next_custom_const_id();
+    let rec_id = ind_id + 1;
     let ctor_ids: Vec<u64> = (0..ctor_specs.len())
-        .map(|r| CUSTOM_IND_CONST_ID_BASE + 2 + r as u64)
+        .map(|r| ind_id + 2 + r as u64)
         .collect();
     let num_ctors = ctor_specs.len();
-    let ind_num_lparams = ind_lparams.len() as u8;
+    let ind_num_lparams = u8::try_from(ind_lparams.len()).map_err(|_| {
+        ZoleanError::InvalidWitness("custom inductive lparams exceeds u8".into())
+    })?;
 
-    // 3. Build `tmp_env = base_env U { ind_id : ind_type }` (ZERO ctors, ZERO recursor!).
+    // 3. Build `tmp_env = base_env U { ind_id : ind_type[ind_lvl_vals] }` (ZERO ctors, ZERO recursor!).
     let mut tmp_env = base_env.clone();
     tmp_env.name_to_const_id.insert(ind_name.to_owned(), ind_id);
     tmp_env.const_id_to_name.insert(ind_id, ind_name.to_owned());
-    let ind_type_env = lower_export_expr(
+    let ind_type_poly_env = lower_export_expr(
         file,
         ind_ty_id,
         &ind_lparams,
         &tmp_env.name_to_const_id,
         &mut tmp_env.arena,
     )?;
-    let ind_param_lvls_env: Vec<LvlId> = (0..ind_lparams.len())
-        .map(|p| tmp_env.arena.intern_lvl(ZoleanLevelKind::Param(p as u32)))
+    let ind_inst_lvls_env: Vec<LvlId> = ind_lvl_vals
+        .iter()
+        .map(|&v| tmp_env.arena.intern_lvl_nat(v))
         .collect();
-    let ind_ulst_env = tmp_env.arena.intern_ulst(&ind_param_lvls_env);
+    let ind_type_env = tmp_env.arena.inst_levels_expr(ind_type_poly_env, &ind_inst_lvls_env);
+    let ind_ulst_env = tmp_env.arena.intern_ulst(&ind_inst_lvls_env);
     let ind_ulst_h = tmp_env.arena.levels[ind_ulst_env as usize].hash256;
     let ind_ty_h = tmp_env.arena.exprs[ind_type_env as usize].hash256;
     let ind_raw_hash = if ind_num_lparams == 0 {
@@ -7495,7 +7746,7 @@ fn compile_custom_inductive_inner(
             name: ind_name.to_owned(),
             const_id: ind_id,
             num_lparams: ind_num_lparams,
-            ty: ind_type_env,
+            ty: ind_type_poly_env,
             kind: CompiledDeclKind::Inductive(CompiledIndInfo {
                 num_params: num_params as u16,
                 num_indices: num_indices as u16,
@@ -7505,17 +7756,15 @@ fn compile_custom_inductive_inner(
             }),
         },
     );
-    if ind_num_lparams == 0 {
-        tmp_env.typing_table.insert(
-            (ind_id, Vec::new()),
-            EnvTypingRef {
-                env_idx: tmp_ind_idx,
-                decl_kind: ZoleanDeclKind::Inductive,
-                raw_hash: ind_raw_hash,
-                inst_ty: ind_type_env,
-            },
-        );
-    }
+    tmp_env.typing_table.insert(
+        (ind_id, ind_lvl_vals.clone()),
+        EnvTypingRef {
+            env_idx: tmp_ind_idx,
+            decl_kind: ZoleanDeclKind::Inductive,
+            raw_hash: ind_raw_hash,
+            inst_ty: ind_type_env,
+        },
+    );
 
     // Symbol table containing `ind`, `rec`, and `ctors` for lowering `#REC` and `#RR` RHSs.
     let mut full_sym = tmp_env.name_to_const_id.clone();
@@ -7530,16 +7779,17 @@ fn compile_custom_inductive_inner(
     let mut extra_exprs: Vec<ExprId> = Vec::new();
     let mut extra_lvls: Vec<LvlId> = Vec::new();
 
-    let ind_param_lvls: Vec<LvlId> = (0..ind_lparams.len())
-        .map(|p| tmp_comp.arena.intern_lvl(ZoleanLevelKind::Param(p as u32)))
+    let ind_inst_lvls: Vec<LvlId> = ind_lvl_vals
+        .iter()
+        .map(|&v| tmp_comp.arena.intern_lvl_nat(v))
         .collect();
-    let ind_ulst = tmp_comp.arena.intern_ulst(&ind_param_lvls);
+    let ind_ulst = tmp_comp.arena.intern_ulst(&ind_inst_lvls);
     extra_lvls.push(ind_ulst);
 
     let ind_type_expr = tmp_comp.arena.copy_expr_from(&tmp_env.arena, ind_type_env);
     extra_exprs.push(ind_type_expr);
     if strict_check {
-        expr_ind_free_check(&tmp_comp.arena, ind_type_expr)?;
+        expr_ind_free_check(&tmp_comp.arena, ind_type_expr, ind_id)?;
     }
 
     // Derive `∅ ⊢ ind_type : Sort _` (closed via `CloseEmptyCtx` for `R_23`).
@@ -7634,18 +7884,21 @@ fn compile_custom_inductive_inner(
     let mut delta_entries: Vec<ZoleanEnvEntry> = vec![tmp_ind_leaf];
     let mut ctor_wits: Vec<CustomInductiveCtorWitness> = Vec::with_capacity(num_ctors);
     let mut ctor_type_exprs_env: Vec<ExprId> = Vec::with_capacity(num_ctors);
+    let mut ctor_type_poly_env: Vec<ExprId> = Vec::with_capacity(num_ctors);
     let mut all_prop = true;
 
     for (r, (_cname, cty_id, exp_nfields, clparams)) in ctor_specs.iter().enumerate() {
         let ctor_id = ctor_ids[r];
-        let ctor_type_expr = lower_export_expr(
+        let ctor_type_poly = lower_export_expr(
             file,
             *cty_id,
             clparams,
             &tmp_env.name_to_const_id,
             &mut tmp_comp.arena,
         )?;
+        let ctor_type_expr = tmp_comp.arena.inst_levels_expr(ctor_type_poly, &ind_inst_lvls);
         extra_exprs.push(ctor_type_expr);
+        ctor_type_poly_env.push(ctor_type_poly);
         ctor_type_exprs_env.push(ctor_type_expr);
 
         let ct_h = tmp_comp.arena.exprs[ctor_type_expr as usize].hash256;
@@ -7714,6 +7967,11 @@ fn compile_custom_inductive_inner(
                 Err(_) => (false, 0),
             };
             if is_rec {
+                if strict_check && exp_n_ys != 0 {
+                    return Err(ZoleanError::InvalidWitness(format!(
+                        "higher-order recursive constructor field (ctor {r} field {j}, n_ys = {exp_n_ys} > 0) is not supported by R_20"
+                    )));
+                }
                 rec_fields.push((j as u16, exp_n_ys));
             }
 
@@ -7879,13 +8137,13 @@ fn compile_custom_inductive_inner(
         }
         let (rec_num_us, rec_ulst, rec_subst_vals, rec_subst_lvls) = if rec_has_mot_param {
             let mut vals = vec![mot_val];
-            vals.extend(std::iter::repeat_n(0u64, ind_lparams.len()));
+            vals.extend_from_slice(&ind_lvl_vals);
             let mut lvls = vec![motive_lvl];
-            lvls.extend_from_slice(&ind_param_lvls);
+            lvls.extend_from_slice(&ind_inst_lvls);
             let ul = tmp_comp.arena.intern_ulst(&lvls);
             (lvls.len() as u8, ul, vals, lvls)
         } else {
-            (ind_num_lparams, ind_ulst, vec![0u64; ind_lparams.len()], ind_param_lvls.clone())
+            (ind_num_lparams, ind_ulst, ind_lvl_vals.clone(), ind_inst_lvls.clone())
         };
         extra_lvls.push(rec_ulst);
 
@@ -8057,6 +8315,7 @@ fn compile_custom_inductive_inner(
     ext_env.holo = ext_holo;
 
     // Register `ind`, `ctors`, `rec`, and `RecRuleSchema` into `ext_env`'s tables at exact `delta_base` offsets!
+    let ind_ty_poly_ext = ext_env.arena.copy_expr_from(&tmp_env.arena, ind_type_poly_env);
     let ind_ty_ext = ext_env.arena.copy_expr_from(&tmp_arena_snapshot, ind_type_expr);
     ext_env.decls.insert(
         ind_id,
@@ -8064,7 +8323,7 @@ fn compile_custom_inductive_inner(
             name: ind_name.to_owned(),
             const_id: ind_id,
             num_lparams: ind_num_lparams,
-            ty: ind_ty_ext,
+            ty: ind_ty_poly_ext,
             kind: CompiledDeclKind::Inductive(CompiledIndInfo {
                 num_params: num_params as u16,
                 num_indices: num_indices as u16,
@@ -8074,19 +8333,18 @@ fn compile_custom_inductive_inner(
             }),
         },
     );
-    if ind_num_lparams == 0 {
-        ext_env.typing_table.insert(
-            (ind_id, Vec::new()),
-            EnvTypingRef {
-                env_idx: delta_base,
-                decl_kind: ZoleanDeclKind::Inductive,
-                raw_hash: ind_raw_hash,
-                inst_ty: ind_ty_ext,
-            },
-        );
-    }
+    ext_env.typing_table.insert(
+        (ind_id, ind_lvl_vals.clone()),
+        EnvTypingRef {
+            env_idx: delta_base,
+            decl_kind: ZoleanDeclKind::Inductive,
+            raw_hash: ind_raw_hash,
+            inst_ty: ind_ty_ext,
+        },
+    );
 
     for (r, (cname, _, nfields, _)) in ctor_specs.iter().enumerate() {
+        let cty_poly_ext = ext_env.arena.copy_expr_from(&tmp_arena_snapshot, ctor_type_poly_env[r]);
         let cty_ext = ext_env.arena.copy_expr_from(&tmp_arena_snapshot, ctor_type_exprs_env[r]);
         ext_env.decls.insert(
             ctor_ids[r],
@@ -8094,25 +8352,23 @@ fn compile_custom_inductive_inner(
                 name: cname.clone(),
                 const_id: ctor_ids[r],
                 num_lparams: ind_num_lparams,
-                ty: cty_ext,
+                ty: cty_poly_ext,
                 kind: CompiledDeclKind::Ctor(CompiledCtorInfo { num_fields: *nfields as u16 }),
             },
         );
-        if ind_num_lparams == 0 {
-            let raw_h = match delta_entries[1 + r] {
-                ZoleanEnvEntry::DeclTyping { raw_hash, .. } => raw_hash,
-                _ => [0; 4],
-            };
-            ext_env.typing_table.insert(
-                (ctor_ids[r], Vec::new()),
-                EnvTypingRef {
-                    env_idx: delta_base + 1 + r,
-                    decl_kind: ZoleanDeclKind::Ctor,
-                    raw_hash: raw_h,
-                    inst_ty: cty_ext,
-                },
-            );
-        }
+        let raw_h = match delta_entries[1 + r] {
+            ZoleanEnvEntry::DeclTyping { raw_hash, .. } => raw_hash,
+            _ => [0; 4],
+        };
+        ext_env.typing_table.insert(
+            (ctor_ids[r], ind_lvl_vals.clone()),
+            EnvTypingRef {
+                env_idx: delta_base + 1 + r,
+                decl_kind: ZoleanDeclKind::Ctor,
+                raw_hash: raw_h,
+                inst_ty: cty_ext,
+            },
+        );
     }
 
     let rec_ty_ext_poly = ext_env.arena.copy_expr_from(&tmp_arena_snapshot, rec_ty_poly);
@@ -8179,7 +8435,7 @@ fn compile_custom_inductive_inner(
         &ext_env,
         file,
         thm_name,
-        &[],
+        thm_lvl_args,
         export_salt,
         true,
     )?;
@@ -8189,8 +8445,8 @@ fn compile_custom_inductive_inner(
         rec_id,
         ind_ulst: ml(ind_ulst),
         ind_num_lparams,
-        num_params: num_params as u8,
-        num_indices: num_indices as u8,
+        num_params: num_params_u8,
+        num_indices: num_indices_u8,
         ind_type_expr: me(ind_type_expr),
         u_res_lvl: ml(u_res_lvl),
         ind_type_sort_fact: mf(ind_type_sort_fact),
@@ -8204,11 +8460,17 @@ fn compile_custom_inductive_inner(
         tmp_witness,
         ext_witness: compiled_thm.witness,
     };
+    let ext_env_root = ext_env.env_root();
 
     Ok(CompiledCustomInductive {
         ind_name: ind_name.to_owned(),
         thm_name: thm_name.to_owned(),
+        ind_id,
+        rec_id,
+        ctor_ids,
         base_env_root: base_env.env_root(),
+        ext_env_root,
+        ext_env,
         goal_expr_hash: compiled_thm.goal_expr_hash,
         witness,
         tmp_stats,
@@ -8224,7 +8486,9 @@ fn fact_premises(f: &ZoleanFactStep) -> Vec<usize> {
                 out.push(p);
             }
         }
-        ZoleanFactRule::BusImportHyp { .. } | ZoleanFactRule::CtxNil => {}
+        ZoleanFactRule::CiteEnvCanon { .. }
+        | ZoleanFactRule::BusImportHyp { .. }
+        | ZoleanFactRule::CtxNil => {}
         ZoleanFactRule::CtxDecl { parent_fact } => out.push(*parent_fact),
         ZoleanFactRule::MemHere { ctx_fact } => out.push(*ctx_fact),
         ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {
@@ -9330,7 +9594,7 @@ mod tests {
 
         // Build ambient HolographicEnv (`env_root_0`) from the whole corpus prefix before `lemma1`:
         // note that un-cited ambient defs cost 0 circuit rows!
-        let env = HolographicExportEnv::from_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
+        let env = HolographicExportEnv::from_trusted_lean_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
             .expect("build ambient HolographicExportEnv under StdOnly policy");
 
         let corpus_theorems: &[(&str, &str)] = &[
@@ -9468,7 +9732,7 @@ mod tests {
     fn zolean_export_incremental_multi_lemma_zk_linking_without_reproving_lemma1() {
         let file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse corpus");
         // Ambient `env_root_0` stops BEFORE `lemma1` & `lemma2`: neither theorem is in `EnvRoot`!
-        let env = HolographicExportEnv::from_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
+        let env = HolographicExportEnv::from_trusted_lean_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
             .expect("build ambient env_root_0");
         assert!(env.const_id("ZoleanCorpus.lemma1").is_none());
         assert!(env.const_id("ZoleanCorpus.lemma2").is_none());
@@ -9601,7 +9865,7 @@ mod tests {
         // commit ONLY its 256-bit `exprHash` as an `OpaqueSubterm` leaf in `HolographicEnv`, and
         // prove `Eq Nat big_term big_term` via `Eq.refl` using O(1) `R_6/R_7` expression rows!
         let file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse corpus");
-        let base_env = HolographicExportEnv::from_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
+        let base_env = HolographicExportEnv::from_trusted_lean_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
             .expect("base env");
         let nat_id = base_env.const_id("Nat").unwrap();
         let zero_id = base_env.const_id("Nat.zero").unwrap();
@@ -9618,7 +9882,7 @@ mod tests {
         }
         let big_hash256 = off_arena.exprs[big as usize].hash256;
 
-        let env = HolographicExportEnv::from_export_with_config(
+        let env = HolographicExportEnv::from_trusted_lean_export_with_config(
             &file,
             ExportEnvConfig {
                 stop_before: Some("ZoleanCorpus.lemma1".to_owned()),
@@ -9756,7 +10020,7 @@ mod tests {
              #THM 900 907 908\n"
         );
         let file = LeanExportFile::parse(&poisoned).expect("parse poisoned .export");
-        let env = HolographicExportEnv::from_export_prefix(&file, Some("ZoleanCorpus.poisoned_bad_mul"))
+        let env = HolographicExportEnv::from_trusted_lean_export_prefix(&file, Some("ZoleanCorpus.poisoned_bad_mul"))
             .expect("ambient env");
 
         // 1. `ZoleanDerivationCompiler` MUST reject the poisoned proof term!
@@ -9804,7 +10068,7 @@ mod tests {
 #THM 3 1 2
 ";
         let file_bad = LeanExportFile::parse(custom_ax_export).expect("parse custom_ax");
-        let err_bad = HolographicExportEnv::from_export(&file_bad)
+        let err_bad = HolographicExportEnv::from_trusted_lean_export(&file_bad)
             .expect_err("custom #AX bad : False must be rejected under StdOnly");
         assert!(
             matches!(&err_bad, ZoleanError::InvalidWitness(m) if m.contains("bad")),
@@ -9813,7 +10077,7 @@ mod tests {
 
         // Even if we stop before `#AX bad` so `HolographicEnv` only contains `False` (no `bad`),
         // compiling `#THM thm_from_bad` fails in compiler AND hand-forging a `CiteEnv` traps in `sem_vm`!
-        let honest_env = HolographicExportEnv::from_export_prefix(&file_bad, Some("bad"))
+        let honest_env = HolographicExportEnv::from_trusted_lean_export_prefix(&file_bad, Some("bad"))
             .expect("honest env before bad");
         assert!(
             ZoleanDerivationCompiler::compile_theorem(&honest_env, &file_bad, "thm_from_bad").is_err(),
@@ -9890,7 +10154,7 @@ mod tests {
 ";
         let file_sorry = LeanExportFile::parse(sorry_export).expect("parse sorryAx");
         assert_eq!(
-            HolographicExportEnv::from_export(&file_sorry).unwrap_err(),
+            HolographicExportEnv::from_trusted_lean_export(&file_sorry).unwrap_err(),
             ZoleanError::SorryAxiomRefused
         );
 
@@ -9910,7 +10174,7 @@ mod tests {
 ";
         let file_spoof = LeanExportFile::parse(spoof_propext).expect("parse spoofed propext");
         assert!(
-            HolographicExportEnv::from_export(&file_spoof).is_err(),
+            HolographicExportEnv::from_trusted_lean_export(&file_spoof).is_err(),
             "spoofed #AX propext : False must be rejected by structural StdAxiom type check"
         );
     }
@@ -9921,7 +10185,7 @@ mod tests {
         // (`OpaqueSubterm` leaf vs hydrated AST): previously `emit_refl(ctx, lhs)` emitted
         // `b_expr = lhs != rhs`, causing downstream `Trans` / `TyConv` (`R_9`) to trap!
         let file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse corpus");
-        let base_env = HolographicExportEnv::from_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
+        let base_env = HolographicExportEnv::from_trusted_lean_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
             .expect("base env");
         let true_id = base_env.const_id("Nat").unwrap();
         let trivial_id = base_env.const_id("Nat.zero").unwrap();
@@ -9931,7 +10195,7 @@ mod tests {
         let true_off = off_arena.mk_const(true_id, nil);
         let true_hash256 = off_arena.exprs[true_off as usize].hash256;
 
-        let env = HolographicExportEnv::from_export_with_config(
+        let env = HolographicExportEnv::from_trusted_lean_export_with_config(
             &file,
             ExportEnvConfig {
                 stop_before: Some("ZoleanCorpus.lemma1".to_owned()),
@@ -10130,7 +10394,7 @@ mod tests {
     #[test]
     fn zolean_m1_m4_m6_corpus_ab_compression_and_soundness() {
         let file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse corpus");
-        let env = HolographicExportEnv::from_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
+        let env = HolographicExportEnv::from_trusted_lean_export_prefix(&file, Some("ZoleanCorpus.lemma1"))
             .expect("build ambient env");
 
         let bench_decls = [
@@ -10327,7 +10591,7 @@ mod tests {
         );
         let file_tgbp = LeanExportFile::parse(&true_goal_bad_proof).expect("parse true_goal_bad_pf");
         let env_tgbp =
-            HolographicExportEnv::from_export_prefix(&file_tgbp, Some("ZoleanCorpus.true_goal_bad_pf"))
+            HolographicExportEnv::from_trusted_lean_export_prefix(&file_tgbp, Some("ZoleanCorpus.true_goal_bad_pf"))
                 .expect("ambient env");
         assert!(
             ZoleanDerivationCompiler::compile_theorem(
@@ -10375,6 +10639,25 @@ mod tests {
             self.next_u += 1;
             self.buf.push_str(&format!("{id} #US {u}\n"));
             id
+        }
+
+        fn u_max(&mut self, a: u32, b: u32) -> u32 {
+            let id = self.next_u;
+            self.next_u += 1;
+            self.buf.push_str(&format!("{id} #UM {a} {b}\n"));
+            id
+        }
+
+        fn u_param(&mut self, name_id: u32) -> u32 {
+            let id = self.next_u;
+            self.next_u += 1;
+            self.buf.push_str(&format!("{id} #UP {name_id}\n"));
+            id
+        }
+
+        fn raw_line(&mut self, line: &str) {
+            self.buf.push_str(line);
+            self.buf.push('\n');
         }
 
         fn bvar(&mut self, i: u64) -> u32 {
@@ -10514,7 +10797,7 @@ mod tests {
 
         // Base ambient environment: REAL_LEAN4_CORPUS ONLY — ZERO custom inductive entries!
         let corpus_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse corpus");
-        let base_env = HolographicExportEnv::from_export(&corpus_file).expect("base env");
+        let base_env = HolographicExportEnv::from_trusted_lean_export(&corpus_file).expect("base env");
         assert!(base_env.const_id("CustomEscrowState").is_none());
         assert!(base_env.const_id("CustomMyNat").is_none());
         assert!(base_env.const_id("CustomBox").is_none());
@@ -10964,7 +11247,7 @@ mod tests {
         base_b.defn(n_hide, ty_hide, val_hide, &[]);
         let base_prefix = base_b.finish();
         let base_file = LeanExportFile::parse(&base_prefix).expect("parse base with TestFalse + Hide");
-        let base_env = HolographicExportEnv::from_export(&base_file).expect("build base_env");
+        let base_env = HolographicExportEnv::from_trusted_lean_export(&base_file).expect("build base_env");
         let prog = zklean_semvm_program();
 
         // --- REFUTER #1a: Non-positive `inductive Bad : Type | mk : (Bad -> TestFalse) -> Bad` ---
@@ -11254,5 +11537,528 @@ mod tests {
         w_iota.rec_insts[0].rhs_exprs[0] = w_iota.ind_type_expr;
         let (ex_io, _) = w_iota.execute_on(prog, &base_env.holo).expect("run forged iota");
         assert_eq!(ex_io.statement.outcome, SemOutcome::Trap, "R_20 must trap on forged iota RHS!");
+    }
+
+    #[test]
+    fn zolean_seal_untrusted_export_checked_rejects_forged_thm_def_ind_and_accepts_valid() {
+        // 1. Valid self-contained prefix of `REAL_LEAN4_CORPUS` (before Lean 4's self-referential
+        //    opaque `Nat.mul` placeholder) MUST pass `from_untrusted_export_checked_with_config`,
+        //    matching the trusted loader's `env_root` bit-for-bit! Meanwhile, the full corpus
+        //    containing the self-referential `#OPAQUE Nat.mul := Nat.mul` MUST be rejected as
+        //    untrusted!
+        let valid_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse corpus");
+        let cfg_before_opaque = ExportEnvConfig {
+            stop_before: Some("Nat.mul".into()),
+            ..ExportEnvConfig::default()
+        };
+        let checked = HolographicExportEnv::from_untrusted_export_checked_with_config(
+            &valid_file,
+            cfg_before_opaque.clone(),
+        )
+        .expect("valid self-contained prefix of REAL_LEAN4_CORPUS must pass untrusted checked loader");
+        assert_eq!(
+            checked.holo.env_root,
+            HolographicExportEnv::from_trusted_lean_export_with_config(&valid_file, cfg_before_opaque)
+                .expect("trusted")
+                .holo
+                .env_root,
+            "checked env root must match trusted env root on valid export prefix"
+        );
+        assert!(
+            HolographicExportEnv::from_untrusted_export_checked(&valid_file).is_err(),
+            "from_untrusted_export_checked MUST reject self-referential #OPAQUE Nat.mul := Nat.mul"
+        );
+
+        // Build a valid base prefix (before opaque `Nat.mul`) for testing forged injections below.
+        let valid_prefix_lines: String = REAL_LEAN4_CORPUS
+            .lines()
+            .take(811)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // 2. Forged `#THM evil : (0 = 1) := rfl 0` (ill-typed theorem body!) MUST be rejected!
+        let mut b_thm = ExportSnippetBuilder::new(&valid_prefix_lines);
+        let n_evil = b_thm.ns(0, "evil_forged_thm");
+        let lit0 = b_thm.lit_nat(0);
+        let lit1 = b_thm.lit_nat(1);
+        let eq1 = b_thm.cnst(20, &[5]);
+        let rfl1 = b_thm.cnst(26, &[5]);
+        let ty_false_eq = b_thm.apps(eq1, &[65, lit0, lit1]);
+        let pf_bogus = b_thm.apps(rfl1, &[65, lit0]);
+        b_thm.thm(n_evil, ty_false_eq, pf_bogus);
+        let f_thm = LeanExportFile::parse(&b_thm.finish()).expect("parse forged thm");
+        assert!(
+            HolographicExportEnv::from_untrusted_export_checked(&f_thm).is_err(),
+            "from_untrusted_export_checked MUST reject forged #THM claiming 0 = 1"
+        );
+
+        // 3. Forged `#DEF evil : Nat := Prop` (ill-typed definition!) MUST be rejected!
+        let mut b_def = ExportSnippetBuilder::new(&valid_prefix_lines);
+        let n_edef = b_def.ns(0, "evil_forged_def");
+        b_def.defn(n_edef, 65, 29, &[]);
+        let f_def = LeanExportFile::parse(&b_def.finish()).expect("parse forged def");
+        assert!(
+            HolographicExportEnv::from_untrusted_export_checked(&f_def).is_err(),
+            "from_untrusted_export_checked MUST reject ill-typed #DEF"
+        );
+
+        // 4. Forged `#OPAQUE evil : Nat := Prop` MUST be rejected!
+        let mut b_op = ExportSnippetBuilder::new(&valid_prefix_lines);
+        let n_eop = b_op.ns(0, "evil_forged_opaque");
+        b_op.raw_line(&format!("#OPAQUE {n_eop} 65 29"));
+        let f_op = LeanExportFile::parse(&b_op.finish()).expect("parse forged opaque");
+        assert!(
+            HolographicExportEnv::from_untrusted_export_checked(&f_op).is_err(),
+            "from_untrusted_export_checked MUST reject ill-typed #OPAQUE"
+        );
+
+        // 5. Forged non-positive `#IND Bad` (`mk : (Bad -> Nat) -> Bad`) MUST be rejected!
+        let mut b_ind = ExportSnippetBuilder::new(&valid_prefix_lines);
+        let n_bad = b_ind.ns(0, "EvilNonPos");
+        let n_mk = b_ind.ns(n_bad, "mk");
+        let e_bad = b_ind.cnst(n_bad, &[]);
+        let neg = b_ind.pi(5, e_bad, 65);
+        let ty_mk = b_ind.pi(5, neg, e_bad);
+        b_ind.ind(n_bad, 64, 0, 0, &[n_mk], true, &[]);
+        b_ind.ctor(n_mk, ty_mk, n_bad, 0, 0, 1, &[]);
+        let f_ind = LeanExportFile::parse(&b_ind.finish()).expect("parse forged ind");
+        assert!(
+            HolographicExportEnv::from_untrusted_export_checked(&f_ind).is_err(),
+            "from_untrusted_export_checked MUST reject non-positive #IND"
+        );
+    }
+
+    #[test]
+    fn zolean_seal_higher_order_recursive_field_rejected_early() {
+        // `inductive HOTree : Type | leaf : HOTree | node : (Nat -> HOTree) -> HOTree`
+        // Strictly positive, but higher-order (`n_ys = 1 != 0`), so compiler MUST reject early
+        // (matching `R_20`'s first-order `n_ys == 0` guard) rather than building a trapping witness!
+        let base_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse base");
+        let base_env = HolographicExportEnv::from_trusted_lean_export(&base_file).expect("base env");
+        let mut b = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_ho = b.ns(0, "HOTree");
+        let n_leaf = b.ns(n_ho, "leaf");
+        let n_node = b.ns(n_ho, "node");
+        let n_rec = b.ns(n_ho, "rec");
+        let n_thm = b.ns(0, "thm_ho_dummy");
+        let e_ho = b.cnst(n_ho, &[]);
+        let e_leaf = b.cnst(n_leaf, &[]);
+        let e_node = b.cnst(n_node, &[]);
+        let nat_to_ho = b.pi(5, 65, e_ho);
+        let ty_node = b.pi(5, nat_to_ho, e_ho);
+        b.ind(n_ho, 64, 0, 0, &[n_leaf, n_node], true, &[]);
+        b.ctor(n_leaf, e_ho, n_ho, 0, 0, 0, &[]);
+        b.ctor(n_node, ty_node, n_ho, 1, 0, 1, &[]);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b3 = b.bvar(3);
+        let mot = b.pi(29, e_ho, 0);
+        let m0 = b.app(b0, e_leaf);
+        let ih_dom = b.app(b1, b0);
+        let ih_ret = b.app(b3, ih_dom);
+        let ih_ty = b.pi(5, 65, ih_ret);
+        let node_b1 = b.app(e_node, b1);
+        let m1_ret = b.app(b3, node_b1);
+        let m1_inner = b.pi(5, ih_ty, m1_ret);
+        let m1 = b.pi(5, nat_to_ho, m1_inner);
+        let fin = b.app(b3, b0);
+        let rt0 = b.pi(29, e_ho, fin);
+        let rt1 = b.pi(5, m1, rt0);
+        let rt2 = b.pi(5, m0, rt1);
+        let rt = b.pi(28, mot, rt2);
+        let r0_1 = b.lam(5, m1, b1);
+        let r0_2 = b.lam(5, m0, r0_1);
+        let r0 = b.lam(28, mot, r0_2);
+        let r1_0 = b.lam(5, nat_to_ho, b0);
+        let r1_1 = b.lam(5, m1, r1_0);
+        let r1_2 = b.lam(5, m0, r1_1);
+        let r1 = b.lam(28, mot, r1_2);
+        let rr0 = b.rr(n_leaf, 0, r0);
+        let rr1 = b.rr(n_node, 1, r1);
+        b.rec(n_rec, rt, n_ho, 0, 0, 2, &[rr0, rr1], &[1]);
+        let lit0 = b.lit_nat(0);
+        let eq1 = b.cnst(20, &[5]);
+        let rfl1 = b.cnst(26, &[5]);
+        let ty = b.apps(eq1, &[65, lit0, lit0]);
+        let pf = b.apps(rfl1, &[65, lit0]);
+        b.thm(n_thm, ty, pf);
+
+        let file = LeanExportFile::parse(&b.finish()).expect("parse HOTree");
+        let err = compile_custom_inductive_and_theorem(&base_env, &file, "HOTree", "HOTree.rec", &[1], "thm_ho_dummy", None)
+            .expect_err("higher-order recursive field (n_ys = 1) must be rejected early");
+        assert!(
+            format!("{err:?}").contains("higher-order"),
+            "expected explicit higher-order rejection message, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn zolean_seal_universe_polymorphic_custom_inductive_nonzero_level_e2e() {
+        // Universe-polymorphic `inductive PolyBox.{u} : Sort (u + 1) | mk : PolyBox.{u}`
+        // instantiated at NONZERO concrete universe `u = 1` (`PolyBox.{1} : Type 1`) with
+        // motive universe `2` (`PolyBox.rec.{2, 1}`), proving `PolyBox.rec.{2, 1} (fun _ => Nat) 7 PolyBox.mk.{1} = 7`!
+        let base_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse base");
+        let base_env = HolographicExportEnv::from_trusted_lean_export(&base_file).expect("base env");
+        let mut b = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_u = b.ns(0, "u_poly");
+        let n_m = b.ns(0, "m_poly");
+        let up_u = b.u_param(n_u);
+        let up_m = b.u_param(n_m);
+        let up_u_p1 = b.u_succ(up_u);
+        let sort_u_p1 = b.sort(up_u_p1);
+        let sort_m = b.sort(up_m);
+
+        let n_pb = b.ns(0, "PolyBox");
+        let n_mk = b.ns(n_pb, "mk");
+        let n_rec = b.ns(n_pb, "rec");
+        let n_thm = b.ns(0, "thm_polybox_u1");
+        let e_pb_u = b.cnst(n_pb, &[up_u]);
+        let e_mk_u = b.cnst(n_mk, &[up_u]);
+        b.ind(n_pb, sort_u_p1, 0, 0, &[n_mk], false, &[n_u]);
+        b.ctor(n_mk, e_pb_u, n_pb, 0, 0, 0, &[n_u]);
+
+        // `PolyBox.rec.{m, u} : (motive : PolyBox.{u} -> Sort m) -> motive PolyBox.mk.{u} -> (t : PolyBox.{u}) -> motive t`
+        let b0 = b.bvar(0);
+        let b2 = b.bvar(2);
+        let mot_ty = b.pi(29, e_pb_u, sort_m);
+        let m0_ty = b.app(b0, e_mk_u);
+        let fin = b.app(b2, b0);
+        let rt0 = b.pi(29, e_pb_u, fin);
+        let rt1 = b.pi(5, m0_ty, rt0);
+        let rt = b.pi(28, mot_ty, rt1);
+        let rhs0_1 = b.lam(5, m0_ty, b0);
+        let rhs0 = b.lam(28, mot_ty, rhs0_1);
+        let rr0 = b.rr(n_mk, 0, rhs0);
+        b.rec(n_rec, rt, n_pb, 0, 0, 1, &[rr0], &[n_m, n_u]);
+
+        // Theorem at closed level `u = 1` (`u1 = 5`): `PolyBox.rec.{1, 1} (fun _ => Nat) 7 PolyBox.mk.{1} = 7`.
+        let u1 = 5u32;
+        let e_pb_1 = b.cnst(n_pb, &[u1]);
+        let e_mk_1 = b.cnst(n_mk, &[u1]);
+        let e_rec_1_1 = b.cnst(n_rec, &[u1, u1]);
+        let lit7 = b.lit_nat(7);
+        let mot_nat = b.lam(29, e_pb_1, 65);
+        let lhs = b.apps(e_rec_1_1, &[mot_nat, lit7, e_mk_1]);
+        let eq1 = b.cnst(20, &[u1]);
+        let rfl1 = b.cnst(26, &[u1]);
+        let thm_ty = b.apps(eq1, &[65, lhs, lit7]);
+        let thm_pf = b.apps(rfl1, &[65, lit7]);
+        b.thm(n_thm, thm_ty, thm_pf);
+
+        let file = LeanExportFile::parse(&b.finish()).expect("parse PolyBox");
+        let compiled = compile_custom_inductive_and_theorem_with_levels(
+            &base_env,
+            &file,
+            "PolyBox",
+            &[1],
+            "PolyBox.rec",
+            &[1],
+            "thm_polybox_u1",
+            &[],
+            None,
+        )
+        .expect("compile universe-polymorphic PolyBox.{1} at nonzero concrete universe");
+        compiled
+            .witness
+            .execute(&base_env.holo)
+            .expect("R_23 must accept universe-polymorphic PolyBox.{1} at nonzero level u = 1");
+    }
+
+    #[test]
+    fn zolean_seal_noncanonical_const_universe_list_typing_and_r8_r16() {
+        // Construct a theorem using `@Eq.{max 1 0} Nat 5 5` (non-canonical closed universe list
+        // `[max 1 0]` equivalent to `[1]`!). `infer_type` MUST emit `CiteEnvCanon` with `a_expr`
+        // equal to the ORIGINAL non-canonical `Const` node, and `zklean_semvm.sembook` (`R_8` +
+        // `R_16`) MUST verify it cleanly!
+        let base_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse base");
+        let base_env = HolographicExportEnv::from_trusted_lean_export(&base_file).expect("base env");
+        let mut b = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_thm = b.ns(0, "thm_noncanon_ulst");
+        let u_max_1_0 = b.u_max(5, 0); // `max 1 0` (non-canonical closed equivalent of `1`!)
+        let eq_nc = b.cnst(20, &[u_max_1_0]);
+        let rfl_nc = b.cnst(26, &[u_max_1_0]);
+        let lit5 = b.lit_nat(5);
+        let ty = b.apps(eq_nc, &[65, lit5, lit5]);
+        let pf = b.apps(rfl_nc, &[65, lit5]);
+        b.thm(n_thm, ty, pf);
+
+        let file = LeanExportFile::parse(&b.finish()).expect("parse noncanon");
+        let compiled = ZoleanDerivationCompiler::compile_theorem(&base_env, &file, "thm_noncanon_ulst")
+            .expect("compile theorem with non-canonical Const level list [max 1 0]");
+        assert!(
+            compiled
+                .witness
+                .facts
+                .iter()
+                .any(|f| matches!(f.rule, crate::zolean::ZoleanFactRule::CiteEnvCanon { .. })),
+            "compiler must emit CiteEnvCanon for non-canonical closed Const level list"
+        );
+        compiled
+            .witness
+            .execute(&base_env.holo)
+            .expect("R_8 CiteEnvCanon + R_16 must verify theorem with Const c [max 1 0]");
+    }
+
+    #[test]
+    fn zolean_seal_export_level_and_expr_cycle_guards_return_err() {
+        // 1. Self-referential level cycle `999 #US 999` MUST return `Err`, never stack-overflow!
+        let cyc_lvl_txt = format!(
+            "{REAL_LEAN4_CORPUS}\n9000 #NS 0 cyc_lvl_thm\n9000 #US 9000\n9000 #ES 9000\n#THM 9000 9000 9000\n"
+        );
+        let cyc_lvl_file = LeanExportFile::parse(&cyc_lvl_txt).expect("parse cyc lvl");
+        assert!(
+            HolographicExportEnv::from_trusted_lean_export(&cyc_lvl_file).is_err(),
+            "cyclic #US level graph must fail with Err, never stack-overflow"
+        );
+
+        // 2. Mutual expression cycle `9001 #EA 9002 9002`, `9002 #EA 9001 9001` MUST return `Err`!
+        let cyc_expr_txt = format!(
+            "{REAL_LEAN4_CORPUS}\n9001 #NS 0 cyc_expr_thm\n9001 #EA 9002 9002\n9002 #EA 9001 9001\n#THM 9001 9001 9001\n"
+        );
+        let cyc_expr_file = LeanExportFile::parse(&cyc_expr_txt).expect("parse cyc expr");
+        assert!(
+            HolographicExportEnv::from_trusted_lean_export(&cyc_expr_file).is_err(),
+            "cyclic #EA expr graph must fail with Err, never stack-overflow"
+        );
+    }
+
+    #[test]
+    fn zolean_seal_custom_inductive_wire_capacity_bounds_rejected_early() {
+        let base_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse base");
+        let base_env = HolographicExportEnv::from_trusted_lean_export(&base_file).expect("base env");
+        let mut b = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_u = b.ns(0, "CapUnit");
+        let n_mk = b.ns(n_u, "mk");
+        let n_rec = b.ns(n_u, "rec");
+        let n_thm = b.ns(0, "thm_cap");
+        let e_u = b.cnst(n_u, &[]);
+        let e_mk = b.cnst(n_mk, &[]);
+        b.ind(n_u, 64, 0, 0, &[n_mk], false, &[]);
+        b.ctor(n_mk, e_u, n_u, 0, 0, 0, &[]);
+        let b0 = b.bvar(0);
+        let b2 = b.bvar(2);
+        let mot = b.pi(29, e_u, 0);
+        let m0 = b.app(b0, e_mk);
+        let fin = b.app(b2, b0);
+        let rt0 = b.pi(29, e_u, fin);
+        let rt1 = b.pi(5, m0, rt0);
+        let rt = b.pi(28, mot, rt1);
+        let rhs0_1 = b.lam(5, m0, b0);
+        let rhs0 = b.lam(28, mot, rhs0_1);
+        let rr0 = b.rr(n_mk, 0, rhs0);
+        b.rec(n_rec, rt, n_u, 0, 0, 1, &[rr0], &[1]);
+        let lit0 = b.lit_nat(0);
+        let eq1 = b.cnst(20, &[5]);
+        let rfl1 = b.cnst(26, &[5]);
+        let cap_ty = b.apps(eq1, &[65, lit0, lit0]);
+        let cap_pf = b.apps(rfl1, &[65, lit0]);
+        b.thm(n_thm, cap_ty, cap_pf);
+        let file = LeanExportFile::parse(&b.finish()).expect("parse CapUnit");
+
+        // 4 motive levels (boundary max) succeeds; 5 motive levels (> 4) is rejected early!
+        compile_custom_inductive_and_theorem(&base_env, &file, "CapUnit", "CapUnit.rec", &[0, 1, 2, 3], "thm_cap", None)
+            .expect("4 motive levels is at the exact R_23 capacity limit");
+        let err5 = compile_custom_inductive_and_theorem(
+            &base_env, &file, "CapUnit", "CapUnit.rec", &[0, 1, 2, 3, 4], "thm_cap", None,
+        )
+        .expect_err("5 motive levels (> 4) must be rejected early");
+        assert!(format!("{err5:?}").contains("at most 4"), "unexpected error: {err5:?}");
+
+        // 256 constructors (`> u8::MAX`) is rejected early by `compile_custom_inductive_and_theorem`!
+        let mut b256 = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_big = b256.ns(0, "Big256");
+        let n_brec = b256.ns(n_big, "rec");
+        let n_bthm = b256.ns(0, "thm_big256");
+        let e_big = b256.cnst(n_big, &[]);
+        let mut ctor_ids = Vec::with_capacity(256);
+        for i in 0..256u16 {
+            let nc = b256.ns(n_big, &format!("c{i}"));
+            ctor_ids.push(nc);
+        }
+        b256.ind(n_big, 64, 0, 0, &ctor_ids, false, &[]);
+        for (i, &nc) in ctor_ids.iter().enumerate() {
+            b256.ctor(nc, e_big, n_big, i as u16, 0, 0, &[]);
+        }
+        b256.rec(n_brec, e_big, n_big, 0, 0, 256, &[], &[1]);
+        let l0 = b256.lit_nat(0);
+        let eq1b = b256.cnst(20, &[5]);
+        let rfl1b = b256.cnst(26, &[5]);
+        let big_ty = b256.apps(eq1b, &[65, l0, l0]);
+        let big_pf = b256.apps(rfl1b, &[65, l0]);
+        b256.thm(n_bthm, big_ty, big_pf);
+        let f256 = LeanExportFile::parse(&b256.finish()).expect("parse Big256");
+        assert!(
+            compile_custom_inductive_and_theorem(&base_env, &f256, "Big256", "Big256.rec", &[1], "thm_big256", None)
+                .is_err(),
+            "256 constructors (> u8::MAX) must be rejected early without u8 truncation"
+        );
+    }
+
+    #[test]
+    fn zolean_seal_two_block_chained_custom_inductive_composition_e2e() {
+        use dsig_binfield::{BinTarget, BinZkProfile};
+
+        // End-to-end 2-block custom-inductive composition:
+        //   Block A: `inductive BlockA : Type | mkA : Nat -> BlockA`
+        //   Block B: `inductive BlockB : Type | mkB : BlockA -> BlockB` (references Block A!)
+        //   Theorem B: `BlockB.rec (fun _ => Nat) (fun a => BlockA.rec (fun _ => Nat) (fun n => n) a) (BlockB.mkB (BlockA.mkA 42)) = 42`
+        // Verifies:
+        //   1. Block A compiles against `base_env`, executes on `R_23`, and returns `compiled_a.ext_env`;
+        //   2. Block B compiles against `&compiled_a.ext_env`, allocates strictly disjoint IDs
+        //      (`compiled_b.ind_id > *compiled_a.ctor_ids.last().unwrap()`), executes on `R_23`
+        //      (with `R_18` allowing `BlockA` `< compiled_b.ind_id`), AND verifies a real hiding ZK
+        //      proof anchored directly on `compiled_a.ext_env_root`!
+        let base_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse base");
+        let base_env = HolographicExportEnv::from_trusted_lean_export(&base_file).expect("base env");
+
+        // --- Block A ---
+        let mut ba = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+        let n_a = ba.ns(0, "BlockA");
+        let n_mka = ba.ns(n_a, "mkA");
+        let n_reca = ba.ns(n_a, "rec");
+        let n_thma = ba.ns(0, "thm_block_a");
+        let e_a = ba.cnst(n_a, &[]);
+        let e_mka = ba.cnst(n_mka, &[]);
+        let e_reca1 = ba.cnst(n_reca, &[5]);
+        let b0 = ba.bvar(0);
+        let b1 = ba.bvar(1);
+        let b2 = ba.bvar(2);
+        let ty_mka = ba.pi(5, 65, e_a);
+        ba.ind(n_a, 64, 0, 0, &[n_mka], false, &[]);
+        ba.ctor(n_mka, ty_mka, n_a, 0, 0, 1, &[]);
+        let a_mot = ba.pi(29, e_a, 0);
+        let a_mka_0 = ba.app(e_mka, b0);
+        let a_m0_ret = ba.app(b1, a_mka_0);
+        let a_m0 = ba.pi(5, 65, a_m0_ret);
+        let a_fin = ba.app(b2, b0);
+        let a_rt0 = ba.pi(29, e_a, a_fin);
+        let a_rt1 = ba.pi(5, a_m0, a_rt0);
+        let a_rt = ba.pi(28, a_mot, a_rt1);
+        let a_rhs_b = ba.app(b1, b0);
+        let a_rhs_1 = ba.lam(5, 65, a_rhs_b);
+        let a_rhs_2 = ba.lam(5, a_m0, a_rhs_1);
+        let a_rhs = ba.lam(28, a_mot, a_rhs_2);
+        let a_rr = ba.rr(n_mka, 1, a_rhs);
+        ba.rec(n_reca, a_rt, n_a, 0, 0, 1, &[a_rr], &[1]);
+        let lit42 = ba.lit_nat(42);
+        let a_mot_nat = ba.lam(29, e_a, 65);
+        let a_id_nat = ba.lam(5, 65, b0);
+        let mka_42 = ba.app(e_mka, lit42);
+        let a_lhs = ba.apps(e_reca1, &[a_mot_nat, a_id_nat, mka_42]);
+        let eq1 = ba.cnst(20, &[5]);
+        let rfl1 = ba.cnst(26, &[5]);
+        let a_ty = ba.apps(eq1, &[65, a_lhs, lit42]);
+        let a_pf = ba.apps(rfl1, &[65, lit42]);
+        ba.thm(n_thma, a_ty, a_pf);
+        let prefix_with_a = ba.finish();
+        let file_a = LeanExportFile::parse(&prefix_with_a).expect("parse BlockA");
+
+        let compiled_a = compile_custom_inductive_and_theorem(
+            &base_env,
+            &file_a,
+            "BlockA",
+            "BlockA.rec",
+            &[1],
+            "thm_block_a",
+            None,
+        )
+        .expect("compile BlockA");
+        compiled_a
+            .witness
+            .execute(&base_env.holo)
+            .expect("BlockA must pass R_23 against base_env");
+        assert_eq!(compiled_a.ext_env.holo.env_root, compiled_a.ext_env_root);
+
+        // --- Block B (references `BlockA` directly in `mkB : BlockA -> BlockB`!) ---
+        let mut bb = ExportSnippetBuilder::new_at(&prefix_with_a, 30_000);
+        let n_b = bb.ns(0, "BlockB");
+        let n_mkb = bb.ns(n_b, "mkB");
+        let n_recb = bb.ns(n_b, "rec");
+        let n_thmb = bb.ns(0, "thm_block_b_uses_a");
+        let e_b = bb.cnst(n_b, &[]);
+        let e_mkb = bb.cnst(n_mkb, &[]);
+        let e_recb1 = bb.cnst(n_recb, &[5]);
+        let blk_b_bv0 = bb.bvar(0);
+        let blk_b_bv1 = bb.bvar(1);
+        let blk_b_bv2 = bb.bvar(2);
+        let ty_mkb = bb.pi(5, e_a, e_b);
+        bb.ind(n_b, 64, 0, 0, &[n_mkb], false, &[]);
+        bb.ctor(n_mkb, ty_mkb, n_b, 0, 0, 1, &[]);
+        let b_mot = bb.pi(29, e_b, 0);
+        let b_mkb_0 = bb.app(e_mkb, blk_b_bv0);
+        let b_m0_ret = bb.app(blk_b_bv1, b_mkb_0);
+        let b_m0 = bb.pi(5, e_a, b_m0_ret);
+        let b_fin = bb.app(blk_b_bv2, blk_b_bv0);
+        let b_rt0 = bb.pi(29, e_b, b_fin);
+        let b_rt1 = bb.pi(5, b_m0, b_rt0);
+        let b_rt = bb.pi(28, b_mot, b_rt1);
+        let b_rhs_b = bb.app(blk_b_bv1, blk_b_bv0);
+        let b_rhs_1 = bb.lam(5, e_a, b_rhs_b);
+        let b_rhs_2 = bb.lam(5, b_m0, b_rhs_1);
+        let b_rhs = bb.lam(28, b_mot, b_rhs_2);
+        let b_rr = bb.rr(n_mkb, 1, b_rhs);
+        bb.rec(n_recb, b_rt, n_b, 0, 0, 1, &[b_rr], &[1]);
+
+        let b_mot_nat = bb.lam(29, e_b, 65);
+        let unwrap_body = bb.apps(e_reca1, &[a_mot_nat, a_id_nat, blk_b_bv0]);
+        let unwrap_a = bb.lam(5, e_a, unwrap_body);
+        let mka_42_b = bb.app(e_mka, lit42);
+        let val_ab = bb.app(e_mkb, mka_42_b);
+        let b_lhs = bb.apps(e_recb1, &[b_mot_nat, unwrap_a, val_ab]);
+        let eq1b = bb.cnst(20, &[5]);
+        let rfl1b = bb.cnst(26, &[5]);
+        let b_ty = bb.apps(eq1b, &[65, b_lhs, lit42]);
+        let b_pf = bb.apps(rfl1b, &[65, lit42]);
+        bb.thm(n_thmb, b_ty, b_pf);
+        let file_b = LeanExportFile::parse(&bb.finish()).expect("parse BlockB");
+
+        let compiled_b = compile_custom_inductive_and_theorem(
+            &compiled_a.ext_env,
+            &file_b,
+            "BlockB",
+            "BlockB.rec",
+            &[1],
+            "thm_block_b_uses_a",
+            None,
+        )
+        .expect("compile BlockB referencing BlockA on compiled_a.ext_env");
+        assert!(
+            compiled_b.ind_id > *compiled_a.ctor_ids.last().unwrap(),
+            "BlockB IDs ({}) must be strictly above BlockA IDs ({:?})",
+            compiled_b.ind_id,
+            compiled_a.ctor_ids
+        );
+        compiled_b
+            .witness
+            .execute(&compiled_a.ext_env.holo)
+            .expect("BlockB referencing BlockA MUST pass R_23 on compiled_a.ext_env!");
+
+        // Full hiding ZK proof + closed verification of Block B chained onto Block A's `ext_env_root`!
+        let cert_b = crate::zolean::ZoleanCert::prove_zklean_custom_inductive_zk(
+            &compiled_a.ext_env.holo,
+            &compiled_b.witness,
+            BinZkProfile::Standard128,
+            [0xB2u8; 32],
+        )
+        .expect("prove BlockB hiding ZK cert");
+        cert_b
+            .verify_closed(
+                &compiled_a.ext_env_root,
+                &cert_b.goal_expr_hash,
+                BinZkProfile::Standard128,
+                BinTarget::Qrom128,
+            )
+            .expect("BlockB hiding ZK cert must verify against BlockA's ext_env_root!");
+        assert!(
+            cert_b
+                .verify_closed(
+                    &base_env.holo.env_root,
+                    &cert_b.goal_expr_hash,
+                    BinZkProfile::Standard128,
+                    BinTarget::Qrom128,
+                )
+                .is_err(),
+            "BlockB cert must NOT verify against base_env without BlockA!"
+        );
     }
 }

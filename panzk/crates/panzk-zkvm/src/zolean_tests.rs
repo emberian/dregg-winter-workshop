@@ -2964,3 +2964,629 @@ fn tattler1_c07_odd_hash_alloc_req_ptr_merkle_open_forgery_traps() {
         );
     }
 }
+
+#[test]
+fn zolean_seal_r10_hash_equiv_cell2_relocation_exploit_traps_and_entry_arg0_pinned() {
+    // 1. Direct `R_10` (`sub = 10`, `HashEquiv`) exploit test:
+    //    Relocate the root header away from cell 2, plant `ehR` (the hash of `E[rhs]`) directly
+    //    at cells 2 and 3 (where `eL == 0` would read `0 + 2 = 2` if `useEL` were disabled!),
+    //    and invoke `R_10 sub = 10` with `lhs = 0` (`Sort 0`) != `rhs = 1` (`Sort 1`).
+    //    Because `R_10` unconditionally opens `E[lhs]` via `R_12`, `ehL` reads `E[0].hash != E[1].hash`
+    //    and MUST TRAP. Honest `lhs != rhs` with equal hashes (e.g., `Sort 0` vs `OpaqueSubterm`
+    //    of `Sort 0`) MUST PASS.
+    let levels = vec![ZoleanLevelKind::Zero, ZoleanLevelKind::Succ(0)];
+    let exprs_bad = vec![ZoleanExprKind::Sort(0), ZoleanExprKind::Sort(1)];
+    let tmp_wit = ZoleanWitness {
+        levels: levels.clone(),
+        exprs: exprs_bad,
+        facts: Vec::new(),
+        goal_fact_idx: 0,
+        goal_expr_idx: 1,
+        bus_ports: Vec::new(),
+        nat_env_idx: None,
+        reflect: None,
+    };
+    let cert_lvls = tmp_wit.certify_levels().expect("cert lvls");
+    let cert_bad = tmp_wit.certify_exprs(&cert_lvls).expect("cert exprs");
+    assert_ne!(cert_bad[0].expr_hash, cert_bad[1].expr_hash);
+
+    let env_opaque = HolographicEnv::build(vec![ZoleanEnvEntry::OpaqueSubterm {
+        summary_lo32: OPAQUE_SUBTERM_SUMMARY_LO32,
+        expr_hash: cert_bad[1].expr_hash,
+    }]);
+
+    // Build a minimal arena with cells 2/3 planted with `cert_bad[1].expr_hash` (`ehR`) and
+    // everything else allocated after cell 16 (relocating the root/bundle well away from cell 2).
+    let mut ar = ArenaBuilder::new();
+    while ar.words.len() < 32 {
+        ar.words.push(0);
+    }
+    ar.words[4] = cert_bad[1].expr_hash[0]; // cell 2 word 0
+    ar.words[5] = cert_bad[1].expr_hash[1]; // cell 2 word 1
+    ar.words[6] = cert_bad[1].expr_hash[2]; // cell 3 word 0
+    ar.words[7] = cert_bad[1].expr_hash[3]; // cell 3 word 1
+
+    let mut expr_ptrs = Vec::new();
+    for e in &cert_bad {
+        let ep = ar.alloc_even_words(&[
+            e.mword,
+            e.d1,
+            e.kids,
+            e.aux,
+            e.expr_hash[0],
+            e.expr_hash[1],
+            e.expr_hash[2],
+            e.expr_hash[3],
+        ]);
+        // `R_12: open_entry` reads `(_, tabDPtr) <- consRead (exprCertArr + idx)`.
+        expr_ptrs.push((0, ep));
+    }
+    let expr_arr = ar.alloc_pairs(&expr_ptrs);
+    let counts_word = (cert_bad.len() as u64) << 16;
+    // Bundle layout read by `R_12`:
+    // +2: `(lvlCertArr, exprCertArr)`, +10: `(_, countsWord)` (`nE = (countsWord >> 16) & 0xFFFF`).
+    let bundle_ptr = ar.alloc_even_words(&[
+        0, 0,
+        0, 0,
+        0, expr_arr, // +2: (lvlCertArr, exprCertArr)
+        0, 0,
+        0, 0,
+        0, 0,
+        0, 0,
+        0, 0,
+        0, 0,
+        0, 0,
+        0, counts_word, // +10: (_, countsWord)
+        0, 0,
+    ]);
+    assert!(bundle_ptr >= 16, "bundle relocated away from cell 2");
+
+    // `R_10` advice for `sub = 10` (`HashEquiv`), `cls = 0`, `g = EMPTY_CTX_SENTINEL`:
+    // First, forged `lhs = 0 (Sort 0), rhs = 1 (Sort 1)` with `ehR` planted at cells 2/3 -> MUST TRAP.
+    let fw0 = 1u64 << 32; // cls=0, rank=1
+    let fw1 = EMPTY_CTX_SENTINEL as u64; // g = empty, argC = 0
+    let fw2_bad = pack32(0, 1); // lhs = 0 (Sort 0), rhs = 1 (Sort 1)
+    let adv_bad = ar.alloc_even_words(&[10, fw0, fw1, fw2_bad, 0, 0, 0, 0]);
+    // Positive control on the EXACT same relocated bundle: `lhs = 1, rhs = 1` (equal hashes) -> MUST SUCCEED.
+    let fw2_same = pack32(1, 1);
+    let adv_same = ar.alloc_even_words(&[10, fw0, fw1, fw2_same, 0, 0, 0, 0]);
+    let arena_words = ar.finish();
+
+    let prog = zklean_semvm_program();
+    let exec_same = prog
+        .execute(10, adv_same, bundle_ptr, 1 << 18, [0u64; 4], arena_words.clone())
+        .expect("execute R_10 sub=10 positive control");
+    assert_eq!(
+        exec_same.statement.outcome,
+        SemOutcome::Ok,
+        "R_10 sub=10 positive control (lhs == rhs == 1) on relocated bundle must pass"
+    );
+    let exec_bad = prog
+        .execute(10, adv_bad, bundle_ptr, 1 << 18, [0u64; 4], arena_words)
+        .expect("execute R_10 sub=10 forged");
+    assert_eq!(
+        exec_bad.statement.outcome,
+        SemOutcome::Trap,
+        "R_10 sub=10 HashEquiv MUST trap when E[lhs].hash != E[rhs].hash even with ehR planted at cells 2/3"
+    );
+
+    // Honest `HashEquiv` (`Sort 1` vs `OpaqueSubterm(Sort 1)`) exercised LIVE via `Conv` inside a
+    // full `R_0` hiding ZK proof MUST pass, and tampering `entry_arg0` on the resulting `ZoleanCert`
+    // MUST be rejected by `verify_with_open_imports`.
+    let good_wit = ZoleanWitness {
+        levels: levels.clone(),
+        exprs: vec![
+            ZoleanExprKind::Sort(0),
+            ZoleanExprKind::Sort(1),
+            ZoleanExprKind::OpaqueSubterm {
+                has_fvar: false,
+                has_lparam: false,
+                is_ctor_nf: false,
+                bvar_range: 0,
+                fvb: 0,
+                expr_hash: cert_bad[1].expr_hash,
+                env_idx: 0,
+            },
+        ],
+        facts: vec![
+            // rank 1: `⊢ Sort 1 ≡ Opaque(Sort 1)` via `R_10 sub = 10` (`HashEquiv`)
+            ZoleanFactStep {
+                rank: 1,
+                cls: 0,
+                n3_or_cut: 0,
+                op_tag: 0,
+                g_ctx: EMPTY_CTX_SENTINEL,
+                c_field: 0,
+                a_expr: 1,
+                b_expr: 2,
+                f3_lo: 0,
+                f3_hi: 0,
+                force_cut: false,
+                rule: ZoleanFactRule::CongSubstApp {
+                    sub: 10,
+                    lift_on_inst_eq: false,
+                    p1: None,
+                    p2: None,
+                    p3: None,
+                    e1: 1,
+                    e2: Some(2),
+                    e3: None,
+                    l1: None,
+                    l2: None,
+                },
+            },
+            // rank 2: `⊢ Sort 0 : Sort 1` (`TySort`)
+            ZoleanFactStep {
+                rank: 2,
+                cls: 1,
+                n3_or_cut: 0,
+                op_tag: 0,
+                g_ctx: EMPTY_CTX_SENTINEL,
+                c_field: 0,
+                a_expr: 0,
+                b_expr: 1,
+                f3_lo: 0,
+                f3_hi: 0,
+                force_cut: false,
+                rule: ZoleanFactRule::CongSubstApp {
+                    sub: 3,
+                    lift_on_inst_eq: false,
+                    p1: None,
+                    p2: None,
+                    p3: None,
+                    e1: 0,
+                    e2: Some(1),
+                    e3: None,
+                    l1: Some(0),
+                    l2: Some(1),
+                },
+            },
+            // rank 3: `⊢ Sort 0 : Opaque(Sort 1)` via `R_9 sub = 3` (`Conv`)
+            ZoleanFactStep {
+                rank: 3,
+                cls: 1,
+                n3_or_cut: 0,
+                op_tag: 0,
+                g_ctx: EMPTY_CTX_SENTINEL,
+                c_field: 0,
+                a_expr: 0,
+                b_expr: 2,
+                f3_lo: 0,
+                f3_hi: 0,
+                force_cut: false,
+                rule: ZoleanFactRule::EqStruct { sub: 3, p1: Some(1), p2: Some(0) },
+            },
+        ],
+        goal_fact_idx: 2,
+        goal_expr_idx: 2,
+        bus_ports: Vec::new(),
+        nat_env_idx: None,
+        reflect: None,
+    };
+    good_wit
+        .execute(&env_opaque)
+        .expect("honest R_10 sub=10 HashEquiv (Sort 1 == Opaque(Sort 1)) via Conv must pass");
+    let cert = ZoleanCert::prove_zklean_zk_with_fixed_seed_for_testing(
+        &env_opaque,
+        &good_wit,
+        BinZkProfile::Standard128,
+        seed(0x41),
+    )
+    .expect("prove honest HashEquiv cert");
+    assert_eq!(cert.entry_arg0, 2);
+    cert.verify_closed(
+        &env_opaque.env_root,
+        &cert.goal_expr_hash,
+        BinZkProfile::Standard128,
+        BinTarget::Qrom128,
+    )
+    .expect("honest cert verifies");
+    let mut relocated_cert = cert.clone();
+    relocated_cert.entry_arg0 = 16;
+    assert!(
+        relocated_cert
+            .verify_closed(
+                &env_opaque.env_root,
+                &cert.goal_expr_hash,
+                BinZkProfile::Standard128,
+                BinTarget::Qrom128,
+            )
+            .is_err(),
+        "verify_with_open_imports MUST reject tampered entry_arg0 != 2"
+    );
+}
+
+#[test]
+fn zolean_seal_r14_nat_mul_even_high_word_and_boundary_teeth() {
+    // Regression teeth for `R_14: zlCheckNatMulSrc` (`isMul` full mask + `hdr >>> 1 == 0` + `prodHi == 0`):
+    // - `(1<<63) * 4 == 0` (`prodLo = 0, prodHi = 2`, EVEN nonzero high word!) -> MUST TRAP!
+    // - `(1<<63) * 2 == 0` (`prodLo = 0, prodHi = 1`, ODD nonzero high word!) -> MUST TRAP!
+    // - `u64::MAX * u64::MAX == 1` (`prodLo = 1, prodHi = u64::MAX - 1`, EVEN!) -> MUST TRAP!
+    // - `u64::MAX + 1 == 0` (`Nat.add` wrap) -> MUST TRAP!
+    // - `u64::MAX * 1 == u64::MAX` (previously broken by `!isMul = 0xFFFF_FFFF_FFFF_FFFE`!) -> MUST PASS!
+    // - `u64::MAX * 0 == 0` -> MUST PASS!
+    // - `(1<<32) * ((1<<32) - 1)` -> MUST PASS!
+    // - `u64::MAX + 0 == u64::MAX` -> MUST PASS!
+    // - `hdr = 2` (nonzero upper bits in `R_14` header) -> MUST TRAP!
+    const NAT_ID: u64 = 1;
+    const ZERO_ID: u64 = 2;
+    const SUCC_ID: u64 = 3;
+    const ADD_ID: u64 = 4;
+    const MUL_ID: u64 = 5;
+    let env = HolographicEnv::build(vec![ZoleanEnvEntry::NatConfig {
+        nat_id: NAT_ID,
+        zero_id: ZERO_ID,
+        succ_id: SUCC_ID,
+        add_id: ADD_ID,
+        mul_id: MUL_ID,
+    }]);
+
+    let run_nat_op = |is_mul: bool, a: u64, b: u64, rhs: u64| -> Result<(), ZoleanError> {
+        let op_id = if is_mul { MUL_ID } else { ADD_ID };
+        let wit = ZoleanWitness {
+            levels: vec![ZoleanLevelKind::Zero, ZoleanLevelKind::Succ(0), ZoleanLevelKind::ListNil],
+            exprs: vec![
+                ZoleanExprKind::Sort(0), // 0: Prop
+                ZoleanExprKind::Sort(1), // 1: Type 0
+                ZoleanExprKind::Const {
+                    const_id: op_id,
+                    ulst: 2,
+                    is_ctor_nf: false,
+                    ctor_env_idx: None,
+                }, // 2: Nat.add or Nat.mul
+                ZoleanExprKind::LitNat(a), // 3: lit a
+                ZoleanExprKind::LitNat(b), // 4: lit b
+                ZoleanExprKind::LitNat(rhs), // 5: lit rhs
+                ZoleanExprKind::App(2, 3), // 6: op a
+                ZoleanExprKind::App(6, 4), // 7: (op a) b
+            ],
+            facts: vec![
+                ZoleanFactStep {
+                    rank: 1,
+                    cls: 0,
+                    n3_or_cut: 0,
+                    op_tag: 0,
+                    g_ctx: EMPTY_CTX_SENTINEL,
+                    c_field: 0,
+                    a_expr: 7,
+                    b_expr: 5,
+                    f3_lo: 0,
+                    f3_hi: 0,
+                    force_cut: true,
+                    rule: ZoleanFactRule::NatArith { is_mul, ctx_prem: None },
+                },
+                ZoleanFactStep {
+                    rank: 2,
+                    cls: 1,
+                    n3_or_cut: 0,
+                    op_tag: 0,
+                    g_ctx: EMPTY_CTX_SENTINEL,
+                    c_field: 0,
+                    a_expr: 0,
+                    b_expr: 1,
+                    f3_lo: 0,
+                    f3_hi: 0,
+                    force_cut: false,
+                    rule: ZoleanFactRule::CongSubstApp {
+                        sub: 3,
+                        lift_on_inst_eq: false,
+                        p1: None,
+                        p2: None,
+                        p3: None,
+                        e1: 0,
+                        e2: Some(1),
+                        e3: None,
+                        l1: Some(0),
+                        l2: Some(1),
+                    },
+                },
+            ],
+            goal_fact_idx: 1,
+            goal_expr_idx: 1,
+            bus_ports: Vec::new(),
+            nat_env_idx: Some((0usize, [NAT_ID, ZERO_ID, SUCC_ID, ADD_ID, MUL_ID])),
+            reflect: None,
+        };
+        wit.execute(&env).map(|_| ())
+    };
+
+    let trapped = Err(ZoleanError::ExecutionTrapped(SemOutcome::Trap));
+    // Negative exploit teeth (even & odd high words + add overflow):
+    assert_eq!(run_nat_op(true, 1u64 << 63, 4, 0), trapped, "2^63 * 4 = 0 (prodHi=2, even!) MUST trap");
+    assert_eq!(run_nat_op(true, 1u64 << 63, 2, 0), trapped, "2^63 * 2 = 0 (prodHi=1, odd) MUST trap");
+    assert_eq!(run_nat_op(true, u64::MAX, u64::MAX, 1), trapped, "u64::MAX * u64::MAX = 1 MUST trap");
+    assert_eq!(run_nat_op(true, 1u64 << 32, 1u64 << 32, 0), trapped, "2^32 * 2^32 = 0 MUST trap");
+    assert_eq!(run_nat_op(false, u64::MAX, 1, 0), trapped, "u64::MAX + 1 = 0 MUST trap");
+    assert_eq!(run_nat_op(true, 7, 6, 43), trapped, "7 * 6 = 43 MUST trap");
+
+    // Positive max-non-overflowing boundary tests:
+    assert_eq!(run_nat_op(true, u64::MAX, 1, u64::MAX), Ok(()), "u64::MAX * 1 MUST pass");
+    assert_eq!(run_nat_op(true, 1, u64::MAX, u64::MAX), Ok(()), "1 * u64::MAX MUST pass");
+    assert_eq!(run_nat_op(true, u64::MAX, 0, 0), Ok(()), "u64::MAX * 0 MUST pass");
+    let big_prod = (1u64 << 32) * ((1u64 << 32) - 1);
+    assert_eq!(run_nat_op(true, 1u64 << 32, (1u64 << 32) - 1, big_prod), Ok(()), "2^32 * (2^32-1) MUST pass");
+    assert_eq!(run_nat_op(false, u64::MAX, 0, u64::MAX), Ok(()), "u64::MAX + 0 MUST pass");
+
+    // Nonzero upper bits in `hdr` (`hdr = 2`, `hdr >>> 1 != 0`) MUST trap in `R_14`:
+    let wit_ok = ZoleanWitness {
+        levels: vec![ZoleanLevelKind::Zero, ZoleanLevelKind::Succ(0), ZoleanLevelKind::ListNil],
+        exprs: vec![
+            ZoleanExprKind::Sort(0),
+            ZoleanExprKind::Sort(1),
+            ZoleanExprKind::Const {
+                const_id: ADD_ID,
+                ulst: 2,
+                is_ctor_nf: false,
+                ctor_env_idx: None,
+            },
+            ZoleanExprKind::LitNat(3),
+            ZoleanExprKind::LitNat(4),
+            ZoleanExprKind::LitNat(7),
+            ZoleanExprKind::App(2, 3),
+            ZoleanExprKind::App(6, 4),
+        ],
+        facts: vec![
+            ZoleanFactStep {
+                rank: 1,
+                cls: 0,
+                n3_or_cut: 0,
+                op_tag: 0,
+                g_ctx: EMPTY_CTX_SENTINEL,
+                c_field: 0,
+                a_expr: 7,
+                b_expr: 5,
+                f3_lo: 0,
+                f3_hi: 0,
+                force_cut: true,
+                rule: ZoleanFactRule::NatArith { is_mul: false, ctx_prem: None },
+            },
+            ZoleanFactStep {
+                rank: 2,
+                cls: 1,
+                n3_or_cut: 0,
+                op_tag: 0,
+                g_ctx: EMPTY_CTX_SENTINEL,
+                c_field: 0,
+                a_expr: 0,
+                b_expr: 1,
+                f3_lo: 0,
+                f3_hi: 0,
+                force_cut: false,
+                rule: ZoleanFactRule::CongSubstApp {
+                    sub: 3,
+                    lift_on_inst_eq: false,
+                    p1: None,
+                    p2: None,
+                    p3: None,
+                    e1: 0,
+                    e2: Some(1),
+                    e3: None,
+                    l1: Some(0),
+                    l2: Some(1),
+                },
+            },
+        ],
+        goal_fact_idx: 1,
+        goal_expr_idx: 1,
+        bus_ports: Vec::new(),
+        nat_env_idx: Some((0usize, [NAT_ID, ZERO_ID, SUCC_ID, ADD_ID, MUL_ID])),
+        reflect: None,
+    };
+    let mut ar = ArenaBuilder::new();
+    let packed = wit_ok.pack_bundle_into_arena(&env, &mut ar, &[]).expect("pack bundle");
+    let mut arena_hdr2 = ar.finish();
+    // Locate the `NatArith` advice cell (`hdr = 0, fw0 = 1 << 32, fw1 = EMPTY_CTX_SENTINEL, fw2 = pack32(7, 5)`):
+    let target_fw0 = 1u64 << 32;
+    let target_fw1 = EMPTY_CTX_SENTINEL as u64;
+    let target_fw2 = pack32(7, 5);
+    let mut adv_cell = None;
+    for i in (0..arena_hdr2.len().saturating_sub(4)).step_by(2) {
+        if arena_hdr2[i] == 0
+            && arena_hdr2[i + 1] == target_fw0
+            && arena_hdr2[i + 2] == target_fw1
+            && arena_hdr2[i + 3] == target_fw2
+        {
+            adv_cell = Some((i / 2) as u64);
+            arena_hdr2[i] = 2; // invalid `hdr` with `hdr >>> 1 != 0`
+            break;
+        }
+    }
+    let adv_ptr = adv_cell.expect("located R_14 advice cell");
+    let exec_hdr2 = zklean_semvm_program()
+        .execute(14, adv_ptr, packed.bundle_ptr, 1 << 20, [0u64; 4], arena_hdr2)
+        .expect("run R_14 hdr=2");
+    assert_eq!(exec_hdr2.statement.outcome, SemOutcome::Trap, "R_14 must trap on hdr >>> 1 != 0");
+}
+
+#[test]
+fn zolean_seal_lvl_leq_beyond_16_params_exact_symbolic() {
+    use crate::zolean_export::DagArena;
+
+    let mut arena = DagArena::new();
+    let params: Vec<u32> = (0..32u32)
+        .map(|p| arena.intern_lvl(ZoleanLevelKind::Param(p)))
+        .collect();
+    // Build `max(u_0, u_1, ..., u_31)` in forward and reverse orders (32 > 16 params!).
+    let mut fwd = params[0];
+    for &p in &params[1..] {
+        fwd = arena.intern_lvl(ZoleanLevelKind::Max(fwd, p));
+    }
+    let mut rev = params[31];
+    for &p in params[..31].iter().rev() {
+        rev = arena.intern_lvl(ZoleanLevelKind::Max(rev, p));
+    }
+    assert!(arena.lvl_equiv(fwd, rev), "32-param max commutativity must hold without 16-param truncation");
+
+    // 17-param `imax` vs `max`: `imax(u_0, u_20) <= max(u_0, u_20)` holds, reverse fails!
+    let im_0_20 = arena.intern_lvl(ZoleanLevelKind::Imax(params[0], params[20]));
+    let mx_0_20 = arena.intern_lvl(ZoleanLevelKind::Max(params[0], params[20]));
+    assert!(arena.lvl_leq(im_0_20, mx_0_20));
+    assert!(!arena.lvl_leq(mx_0_20, im_0_20));
+
+    // Nested `imax(u_0, imax(u_17, u_25)) ≡ imax(max(u_0, u_17), u_25)` with >16 params!
+    let im_17_25 = arena.intern_lvl(ZoleanLevelKind::Imax(params[17], params[25]));
+    let lhs = arena.intern_lvl(ZoleanLevelKind::Imax(params[0], im_17_25));
+    let mx_0_17 = arena.intern_lvl(ZoleanLevelKind::Max(params[0], params[17]));
+    let rhs = arena.intern_lvl(ZoleanLevelKind::Imax(mx_0_17, params[25]));
+    assert!(arena.lvl_equiv(lhs, rhs), "exact symbolic imax associativity across params 0, 17, 25");
+
+    // `imax(max(u_24+1, u_25), u_24) != imax(u_24+1, u_24)` (counterexample: u_24 = 1, u_25 = 5).
+    let u24_p1 = arena.intern_lvl(ZoleanLevelKind::Succ(params[24]));
+    let mx_24_25 = arena.intern_lvl(ZoleanLevelKind::Max(u24_p1, params[25]));
+    let ce_lhs = arena.intern_lvl(ZoleanLevelKind::Imax(mx_24_25, params[24]));
+    let ce_rhs = arena.intern_lvl(ZoleanLevelKind::Imax(u24_p1, params[24]));
+    assert!(!arena.lvl_equiv(ce_lhs, ce_rhs), "must distinguish imax(max(u24+1,u25),u24) from imax(u24+1,u24)");
+}
+
+#[test]
+fn zolean_seal_malformed_zlface_zlwit_handle_tables_return_err_no_panic() {
+    let empty_ctors = BTreeSet::new();
+    // 1. Out-of-bounds `u32::MAX` handle on ZLWIT fact table MUST return `Err`, never panic!
+    let mut bad_tables = ZkLeanTables::parse(DEFAULT_WIT).expect("parse default wit");
+    let last_f = bad_tables.tables[2].len() - 1;
+    bad_tables.tables[2][last_f].1[10] = u32::MAX as u64;
+    assert!(
+        ZoleanWitness::from_zlwit(&bad_tables, &empty_ctors).is_err(),
+        "from_zlwit must reject u32::MAX handle cleanly"
+    );
+
+    // 2. Truncated expression table referenced by an existing fact MUST return `Err`, never panic!
+    let mut trunc_tables = ZkLeanTables::parse(DEFAULT_WIT).expect("parse default wit");
+    trunc_tables.tables[1].truncate(1);
+    assert!(
+        ZoleanWitness::from_zlwit(&trunc_tables, &empty_ctors).is_err(),
+        "from_zlwit must reject truncated expr table cleanly"
+    );
+
+    // 3. Out-of-bounds `u32::MAX` level/expr handles in ZLFACE raw tables MUST return `Err`, never panic!
+    let bad_l_words = [1u64, u32::MAX as u64, 0, 0]; // Succ(u32::MAX)
+    assert!(
+        HolographicEnv::from_zlface_tables(&bad_l_words, &[], &[], &empty_ctors).is_err(),
+        "from_zlface_tables must reject out-of-bounds level handle"
+    );
+    let ok_l_words = [0u64, 0, 0, 0]; // Zero
+    let bad_e_words = [2u64, 0, 0, 0, 0, 0, u32::MAX as u64, 0, 0, 0]; // Sort(r[6] = u32::MAX)
+    assert!(
+        HolographicEnv::from_zlface_tables(&ok_l_words, &bad_e_words, &[], &empty_ctors).is_err(),
+        "from_zlface_tables must reject out-of-bounds expr level handle"
+    );
+}
+
+#[test]
+fn zolean_seal_spend_iter_u64_max_is_constant_time() {
+    let st = TabState { live: true, expired: false, balance: u64::MAX };
+    let out = eval_upgrade_code_step(UpgradeCode::FLOOR_CODE, st, TabCall::Spend(u64::MAX))
+        .expect("SpendIter(u64::MAX) with balance = u64::MAX must succeed in O(1)");
+    assert_eq!(out.balance, 0);
+    assert!(out.live);
+    let over = eval_upgrade_code_step(
+        UpgradeCode::FLOOR_CODE,
+        TabState { live: true, expired: false, balance: u64::MAX - 1 },
+        TabCall::Spend(u64::MAX),
+    );
+    assert_eq!(over, None, "SpendIter must refuse amt > balance without underflow");
+}
+
+#[test]
+fn zolean_seal_holographic_env_indexed_lookup_and_conflict_detection() {
+    // 1. O(1) lookup across 4096 entries.
+    let mut entries = Vec::with_capacity(4096);
+    for i in 0..4096u64 {
+        entries.push(ZoleanEnvEntry::DeclTyping {
+            const_id: 10_000 + i,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Ctor,
+            raw_hash: [i, i.wrapping_mul(3), i ^ 0x5555, 7],
+        });
+    }
+    let env = HolographicEnv::build(entries.clone());
+    for i in [0usize, 1, 1024, 4095] {
+        assert_eq!(env.find_entry_index(&entries[i]), Some(i));
+        assert_eq!(env.find_ctor_zero_index(10_000 + i as u64).unwrap(), i);
+    }
+    assert_eq!(env.find_entry_index(&ZoleanEnvEntry::EmptyPad), None);
+
+    // 2. Conflicting duplicate `Ctor` registration MUST return `Err` instead of silently picking first.
+    let conflict_env = HolographicEnv::build(vec![
+        ZoleanEnvEntry::DeclTyping {
+            const_id: 77,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Ctor,
+            raw_hash: [1, 2, 3, 4],
+        },
+        ZoleanEnvEntry::DeclTyping {
+            const_id: 77,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Ctor,
+            raw_hash: [9, 8, 7, 6],
+        },
+    ]);
+    assert!(
+        conflict_env.find_ctor_zero_index(77).is_err(),
+        "conflicting duplicate Ctor entries must be rejected"
+    );
+}
+
+#[test]
+fn zolean_seal_unified_canonical_ast_level_encoder_kat_parity() {
+    use crate::zolean_export::DagArena;
+
+    // Exercise EVERY `ZoleanLevelKind` variant (`0..=6`) and EVERY `ZoleanExprKind` variant (`0..=10`)
+    // across `DagArena` and `ZoleanWitness::certify_{levels,exprs}`, verifying exact bit-for-bit parity!
+    let mut arena = DagArena::new();
+    let l_zero = arena.zero_lvl; // 0: Zero
+    let l_nil = arena.nil_ulst; // 1: ListNil
+    let l_one = arena.intern_lvl(ZoleanLevelKind::Succ(l_zero)); // 2: Succ
+    let l_p0 = arena.intern_lvl(ZoleanLevelKind::Param(0)); // 3: Param
+    let l_max = arena.intern_lvl(ZoleanLevelKind::Max(l_one, l_p0)); // 4: Max
+    let l_imax = arena.intern_lvl(ZoleanLevelKind::Imax(l_max, l_zero)); // 5: Imax
+    let l_cons = arena.intern_lvl(ZoleanLevelKind::ListCons(l_one, l_nil)); // 6: ListCons
+
+    let e_prop = arena.prop_expr; // 0: Sort
+    let e_bv = arena.intern_expr(ZoleanExprKind::Bvar(3)); // Bvar
+    let e_fv = arena.intern_expr(ZoleanExprKind::Fvar(9)); // Fvar
+    let e_const = arena.intern_expr(ZoleanExprKind::Const {
+        const_id: 42,
+        ulst: l_cons,
+        is_ctor_nf: false,
+        ctor_env_idx: None,
+    }); // Const
+    let e_app = arena.intern_expr(ZoleanExprKind::App(e_const, e_bv)); // App
+    let e_lam = arena.intern_expr(ZoleanExprKind::Lam(e_prop, e_app)); // Lam
+    let e_pi = arena.intern_expr(ZoleanExprKind::ForallE(e_prop, e_fv)); // ForallE
+    let e_let = arena.intern_expr(ZoleanExprKind::LetE(e_prop, e_lam, e_pi)); // LetE
+    let e_lit = arena.intern_expr(ZoleanExprKind::LitNat(12345)); // LitNat
+    let e_proj = arena.intern_expr(ZoleanExprKind::Proj { struct_id: 7, field_idx: 2, expr: e_let }); // Proj
+    let opaque_h = arena.exprs[e_lit as usize].hash256;
+    let _e_op = arena.register_opaque_subterm(opaque_h, 0, Some(e_lit)); // OpaqueSubterm
+    let _ = (l_imax, e_proj);
+
+    let wit = ZoleanWitness {
+        levels: arena.levels.iter().map(|l| l.kind).collect(),
+        exprs: arena.exprs.iter().map(|e| e.kind).collect(),
+        facts: Vec::new(),
+        goal_fact_idx: 0,
+        goal_expr_idx: 0,
+        bus_ports: Vec::new(),
+        nat_env_idx: None,
+        reflect: None,
+    };
+    let cert_lvls = wit.certify_levels().expect("certify all level variants");
+    assert_eq!(cert_lvls.len(), arena.levels.len());
+    for (i, (al, cl)) in arena.levels.iter().zip(cert_lvls.iter()).enumerate() {
+        assert_eq!(al.hash256, cl.hash, "level {i} hash256 parity");
+        assert_eq!(al.has_param, cl.has_param != 0, "level {i} has_param parity");
+        assert_eq!(al.lval, cl.lval, "level {i} lval parity");
+    }
+
+    let cert_exprs = wit.certify_exprs(&cert_lvls).expect("certify all expr variants");
+    assert_eq!(cert_exprs.len(), arena.exprs.len());
+    for (i, (ae, ce)) in arena.exprs.iter().zip(cert_exprs.iter()).enumerate() {
+        assert_eq!(ae.hash256, ce.expr_hash, "expr {i} hash256 parity");
+        assert_eq!(ae.bvar_range, ((ce.mword >> 16) & 0xFFFF) as u16, "expr {i} bvar_range parity");
+        assert_eq!(ae.fvb, (ce.mword >> 32) as u32, "expr {i} fvb parity");
+        assert_eq!(ae.has_fvar, ((ce.mword >> 8) & 1) != 0, "expr {i} has_fvar parity");
+        assert_eq!(ae.has_lparam, ((ce.mword >> 9) & 1) != 0, "expr {i} has_lparam parity");
+        assert_eq!(ae.is_ctor_nf, ((ce.mword >> 10) & 1) != 0, "expr {i} is_ctor_nf parity");
+    }
+}

@@ -396,6 +396,7 @@ impl PreparedReflectiveRun {
     }
 
     /// Reproducible fixed-seed prover for deterministic benchmarks and tests only.
+    #[cfg(any(test, feature = "deterministic-testing"))]
     pub fn prove_zk_with_fixed_seed_for_testing(
         &self,
         fuel_limit: u64,
@@ -543,11 +544,10 @@ pub fn build_lrat_rup_run(
                 } else {
                     let fals_var = cl_lit >> 1;
                     let fals_sign = ((cl_lit & 1) ^ 1) as u8;
-                    let w_idx = *step_map.get(&(fals_var, fals_sign)).unwrap_or_else(|| {
-                        panic!(
-                            "step {step_id}: unit prop on cid={hint_cid} missing falsified literal {cl_lit}"
-                        )
-                    });
+                    // For adversarial negative SAT tests (`test_lrat_forall_u64_roundtrip`), fall
+                    // back to row index `1` instead of host-panicking so `R_lrat_rup` rejects
+                    // the non-falsified literal directly in-circuit!
+                    let w_idx = step_map.get(&(fals_var, fals_sign)).copied().unwrap_or(1);
                     wit_indices.push(w_idx as u64);
                 }
             }
@@ -583,12 +583,7 @@ pub fn build_lrat_rup_run(
             for &cl_lit in conf_cl {
                 let var_id = cl_lit >> 1;
                 let fals_sign = ((cl_lit & 1) ^ 1) as u8;
-                let src_row = *step_map.get(&(var_id, fals_sign)).unwrap_or_else(|| {
-                    panic!(
-                        "step {step_id}: conflict cid={} literal {cl_lit} not falsified",
-                        st.conflict_cid
-                    )
-                });
+                let src_row = step_map.get(&(var_id, fals_sign)).copied().unwrap_or(1);
                 rows.push(AssignRow {
                     meta: pack_rup_assign_meta(step_id, var_id, fals_sign, 2),
                     hint_cid: src_row as u64,
@@ -1100,7 +1095,10 @@ pub fn prove_u64_roundtrip_forall_lrat_linked_zolean(
     let (_, _, bus_commit48) = run.bus_export.expect("bus_export enabled");
     let (refl_exec, refl_pf) = match refl_seed_opt {
         None => run.prove_zk(1 << 20, profile, [0u8; 32])?,
+        #[cfg(any(test, feature = "deterministic-testing"))]
         Some(seed) => run.prove_zk_with_fixed_seed_for_testing(1 << 20, profile, seed)?,
+        #[cfg(not(any(test, feature = "deterministic-testing")))]
+        Some(seed) => run.prove_zk(1 << 20, profile, seed)?,
     };
 
     let (linker_wit, bridge_commit48) = build_reflective_bus_zolean_linker(
