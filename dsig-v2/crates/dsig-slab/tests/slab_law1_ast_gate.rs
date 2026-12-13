@@ -752,7 +752,15 @@ fn zero_entropy_seed_sites(src: &str) -> Vec<usize> {
     while k + 1 < t.len() {
         if at(k) == "fn" && is_fresh_seed_helper_name(at(k + 1)) {
             let mut j = k + 2;
-            while j < t.len() && at(j) != "(" && at(j) != ";" && at(j) != "{" {
+            let mut gdepth = 0isize;
+            while j < t.len() {
+                match at(j) {
+                    "(" if gdepth == 0 => break,
+                    ";" | "{" if gdepth == 0 => break,
+                    "[" | "(" => gdepth += 1,
+                    "]" | ")" => gdepth -= 1,
+                    _ => {}
+                }
                 j += 1;
             }
             if at(j) != "(" {
@@ -768,7 +776,14 @@ fn zero_entropy_seed_sites(src: &str) -> Vec<usize> {
                     break;
                 }
             }
-            while j < t.len() && at(j) != "{" && at(j) != ";" {
+            let mut rdepth = 0isize;
+            while j < t.len() {
+                match at(j) {
+                    "{" | ";" if rdepth == 0 => break,
+                    "[" | "(" => rdepth += 1,
+                    "]" | ")" => rdepth -= 1,
+                    _ => {}
+                }
                 j += 1;
             }
             if at(j) != "{" {
