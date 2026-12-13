@@ -806,8 +806,9 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
                     .check_against_wire_statement(wire_statement, &tls_fix.leaf_spki_hash, &tls_fix.wire)
                     .map_err(|e| DreggFiRouterError::ZkTls(format!("{e:?}")))?;
 
-                // (c) Enforce TLS session replay guard BEFORE mutating any ledger!
-                replay_guard.consume(wire_statement.sid, wire_statement.transcript_id)?;
+                // (c) Verify TLS session freshness BEFORE mutating any ledger (`#32`: consume ONLY
+                //     after BushelHost + pool settlement succeed, so failed validation never burns a session!).
+                replay_guard.check_fresh(&wire_statement.sid, &wire_statement.transcript_id)?;
 
                 // (d) Commit `AssembledCoReceipt` onto `BushelHost` (verifying `SemBusPredicateKind::PqTlsnFact`)!
                 let sub = bushel_host
@@ -840,29 +841,44 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
                 assert!(step.remainder_note.is_none());
 
                 let cur_root = usdc_pool.current_root();
-                usdc_pool.consume_coreceipt_note(
-                    &cur_root,
-                    escrow_nf,
-                    &usdc_asset,
-                    fiat_spec.escrow_usdc_amount,
-                    None,
-                )?;
+                let usdc_scope = usdc_pool.pool_scope();
                 let taker_usdc_note = DrgPool5Note::standard(
                     usdc_asset,
                     fiat_spec.escrow_usdc_amount,
                     recip_owner,
                     draw_os_bytes::<24>()?,
                 );
-                let settled = usdc_pool.settle_shielded_proceeds(&usdc_asset, &[taker_usdc_note])?;
-                let (leaf_idx, settled_note) = settled[0];
+                let expected_leaf_idx = u64::from(usdc_pool.tree().len());
                 let memo = seal_dreggfi_discovery_memo(
                     &recip_ek,
                     &recip_dir,
-                    &settled_note,
-                    u64::from(leaf_idx),
+                    &usdc_scope,
+                    &taker_usdc_note,
+                    expected_leaf_idx,
                     b"pqtlsn-fiat-usdc",
                 )?;
+                let pool_snap = usdc_pool.clone();
+                let commit_res = (|| -> Result<(u32, DrgPool5Note), DreggFiRouterError> {
+                    usdc_pool.consume_coreceipt_note(
+                        &cur_root,
+                        escrow_nf,
+                        &usdc_asset,
+                        fiat_spec.escrow_usdc_amount,
+                        None,
+                    )?;
+                    let settled = usdc_pool.settle_shielded_proceeds(&usdc_asset, &[taker_usdc_note])?;
+                    Ok(settled[0])
+                })();
+                let (leaf_idx, settled_note) = match commit_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        usdc_pool = pool_snap;
+                        return Err(e);
+                    }
+                };
                 usdc_pool.publish_memo(memo);
+                // Atomically commit TLS session replay consumption AFTER all ledger mutations succeeded!
+                replay_guard.consume(wire_statement.sid, wire_statement.transcript_id)?;
 
                 // Return settled receipt bytes to be sealed into Taker's `180 B` `AffineSurbEnvelope`!
                 let mut receipt_out = Vec::with_capacity(4 + 32 + 48);
@@ -902,7 +918,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
         NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES
     );
 
-    let taker_sync = taker.scan_chain_memos_fmd(&usdc_pool.pool_scope(), &memo_refs);
+    let taker_sync = taker.scan_chain_memos_fmd(&usdc_pool, &memo_refs);
     assert_eq!(taker_sync.discovered_notes.len(), 1);
     assert_eq!(taker_sync.discovered_notes[0].note.amount, 1_500_000_000);
     assert_eq!(taker_sync.discovered_notes[0].note.asset_id, usdc_asset);
@@ -1215,5 +1231,82 @@ fn dregg_onion_180b_surb_blind_relayer_ingress_joinsplit_swap_and_tamper_refuter
     assert!(
         open_onion_blind_reply(&circuit, &honest_swap.surb_state, &bwd_swap).is_err(),
         "tampered 180 B SURB reply payload MUST fail SIV-AEAD verification"
+    );
+
+    // 5. Tick-alternation replay attack `A(t1) -> B(t2) -> A(t1)` MUST be rejected (`#6`)
+    //    AND handler MUST NOT be invoked on the replayed packet!
+    let pkt_a = seal_onion_blind_submission(
+        &circuit,
+        ingress.worker_public_key(),
+        10,
+        OnionBlindRouteKind::JoinSplit,
+        ONION_DEFAULT_REPLY_PAYLOAD_LEN,
+        b"packet-A-tick-10",
+    )
+    .unwrap();
+    let pkt_a_replay = pkt_a.packet.clone();
+    let pkt_b = seal_onion_blind_submission(
+        &circuit,
+        ingress.worker_public_key(),
+        11,
+        OnionBlindRouteKind::JoinSplit,
+        ONION_DEFAULT_REPLY_PAYLOAD_LEN,
+        b"packet-B-tick-11",
+    )
+    .unwrap();
+    ingress
+        .process_blind_3hop(pkt_a.packet, |_r, _b| Ok(b"ok-A".to_vec()))
+        .unwrap();
+    ingress
+        .process_blind_3hop(pkt_b.packet, |_r, _b| Ok(b"ok-B".to_vec()))
+        .unwrap();
+    let mut replay_handler_called = false;
+    let alt_replay_err = ingress.process_blind_3hop(pkt_a_replay, |_r, _b| {
+        replay_handler_called = true;
+        Ok(b"should-not-run".to_vec())
+    });
+    assert!(
+        alt_replay_err.is_err() && !replay_handler_called,
+        "A(t1) -> B(t2) -> A(t1) tick-alternation replay MUST be rejected without invoking handler"
+    );
+
+    // 6. Direct `worker_sealed` duplicate replay (`#6`) MUST be rejected, including after tick alternation!
+    let (surb_ws, _) =
+        circuit.build_affine_surb_envelope(AffineSurbMode::SingleMac, 20, ONION_DEFAULT_REPLY_PAYLOAD_LEN);
+    let surb_ws_bytes = surb_ws.to_bytes();
+    let mut ws_inner = Vec::new();
+    ws_inner.extend_from_slice(dreggference_sdk::dreggfi_router::ONION_BLIND_MAGIC);
+    ws_inner.push(OnionBlindRouteKind::CoReceiptSwap as u8);
+    ws_inner.push(AffineSurbMode::SingleMac as u8);
+    ws_inner.extend_from_slice(&(ONION_DEFAULT_REPLY_PAYLOAD_LEN as u32).to_le_bytes());
+    ws_inner.extend_from_slice(&surb_ws_bytes);
+    ws_inner.extend_from_slice(&(4u32).to_le_bytes());
+    ws_inner.extend_from_slice(b"ws20");
+    let ws_ct = dregg_onion::hornet::seal_worker_payload_anonymous(
+        ingress.worker_public_key(),
+        20,
+        circuit.cohort_id,
+        &ws_inner,
+    )
+    .unwrap();
+    assert!(ingress.unwrap_worker_sealed(20, circuit.cohort_id, &ws_ct).is_ok());
+    assert!(
+        ingress.unwrap_worker_sealed(20, circuit.cohort_id, &ws_ct).is_err(),
+        "duplicate worker_sealed packet MUST be rejected by sliding replay ring"
+    );
+
+    // 7. Oversized `reply_payload_len = u32::MAX` (`#7`) MUST be rejected during decode BEFORE allocation!
+    let mut huge_inner = ws_inner.clone();
+    huge_inner[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+    let huge_ct = dregg_onion::hornet::seal_worker_payload_anonymous(
+        ingress.worker_public_key(),
+        21,
+        circuit.cohort_id,
+        &huge_inner,
+    )
+    .unwrap();
+    assert!(
+        ingress.unwrap_worker_sealed(21, circuit.cohort_id, &huge_ct).is_err(),
+        "reply_payload_len = u32::MAX MUST be rejected before allocation or handler execution"
     );
 }

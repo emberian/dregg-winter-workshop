@@ -11,6 +11,7 @@ import Dreggference.CourtNoFramingReduction
 import Dreggference.ZivCanonicalMatmul
 import Dreggference.InterchainConservation
 import Dreggference.ObliviousNaming
+import Dreggference.FlappyRunSlabEmit
 import Dreggference.Evm.VaultRefine
 
 /-!
@@ -72,4 +73,9 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   `directory_zone_non_enumerable_pRHL`, `pir_query_zero_leak_pRHL`,
   `pir_lookup_gap_verifies_existence_and_nonexistence`, Sprague–Miller `PetnameBook` collision/pin
   invariants, and four negative `#tooth` refuters).
+- `Dreggference.FlappyRunSlabEmit`: single-source `SlabDsl` `SLBC` circuit (`flappy_run_v1.slbc`)
+  for Flappy DREGGon post-quantum `MicroVoleith` run attestation & `DRGPOOL5` bounty claim policy
+  (full-width 35-word public I/O, `proverPkCommit` key anchor, 2-stage chained `TurboSHAKE256`
+  attestation binding `causalVoleRoot` + `inputTapeCommit`, nonzero bounty/ticks guards, and
+  negative `#tooth` refuters).
 -/

@@ -328,6 +328,9 @@ export class VaultWasm {
     const free = functionExport(this.exports, `${family}_free`);
     const resultPointer = functionExport(this.exports, `${family}_result_ptr`);
     const resultLength = functionExport(this.exports, `${family}_result_len`);
+    const clearResult = family === "dw" && typeof this.exports.dw_result_clear === "function"
+      ? (this.exports.dw_result_clear as WasmFunction)
+      : undefined;
     const pointer = allocate(request.length);
     try {
       new Uint8Array(this.exports.memory.buffer, pointer, request.length).set(request);
@@ -339,6 +342,7 @@ export class VaultWasm {
       return output;
     } finally {
       request.fill(0);
+      clearResult?.();
       free(pointer, request.length);
     }
   }
@@ -353,7 +357,15 @@ export class VaultWasm {
 
   clear(): void {
     this.call("dw_vault_clear", []);
+    if (typeof this.exports.dw_result_clear === "function") {
+      (this.exports.dw_result_clear as WasmFunction)();
+    }
     this.call("chan_clear", [], "pz");
+  }
+
+  simd128Active(): boolean {
+    if (typeof this.exports.dw_simd128_parity_check !== "function") return false;
+    return (this.exports.dw_simd128_parity_check as WasmFunction)() === 1;
   }
 
   descriptor(): WalletDescriptor {

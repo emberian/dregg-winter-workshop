@@ -734,6 +734,103 @@ For every `B ≥ 2` (in particular `B = 2^17`), the distinguishing gap is `4 * B
   · rw [hReal, hFresh, hDiffEq]
     exact Nat.mul_pos (by omega) (by omega)
 
+/-- Canonical session/hop context bound into the production `PtlcHopLinkProof` Fiat-Shamir
+transcript (`AUDIT_W5_02 X-03` & `AUDIT_W5_01 H-08`: `(escrowId, networkScope, hopIdx, expiryTsSec)`). -/
+structure PtlcHopContext where
+  escrowId     : Nat
+  networkScope : Nat
+  hopIdx       : Nat
+  expiryTsSec  : Nat
+  deriving DecidableEq, Repr
+
+/-- **Verified Production Hop-Link Proof Bridge (`VerifiedPtlcHopLink`, `AUDIT_W5_02 F-05`).**
+Captures the exact knowledge-soundness extraction output of `verify_hop_link_with_context` in
+`pq_ptlc.rs` (`FastBool` bit-vector decomposition + affine `Ring71` hop-link equation bound to
+`ctx : PtlcHopContext`), eliminating raw unproved `hNextRel/hNextNorm/hNextSign/hLinkRel`
+passthrough hypotheses in `ptlc_verified_hop_link_atomic_extract_or_msis`! -/
+structure VerifiedPtlcHopLink {k m : Nat} (h256 : ptlcSignBits ≤ m)
+    (q : Nat) (aMat : Fin k → Fin m → Int)
+    (yStmtK yStmtNext : Fin k → Int)
+    (deltaK : Fin ptlcSignBits → Bool)
+    (magsK : Fin ptlcSignBits → Nat) (tailK : Fin m → Int)
+    (ctx : PtlcHopContext) : Type where
+  sNextBits : Fin ptlcSignBits → Bool
+  eNextBits : Fin ptlcSignBits → Fin 17 → Bool
+  tNextBits : Fin m → Fin 19 → Bool
+  hNextMatEq : ∀ r : Fin k,
+    ModEqQ (q : Int)
+      (qsumInt m (fun j =>
+        aMat r j * (if hj : j.val < ptlcSignBits then
+          signedBitCoord (sNextBits ⟨j.val, hj⟩) (eNextBits ⟨j.val, hj⟩)
+        else
+          tailBitCoord (tNextBits j))))
+      (yStmtNext r)
+  hAffineLinkEq : ∀ r : Fin k,
+    ModEqQ (q : Int)
+      (qsumInt m (fun j => aMat r j * ptlcEmbed h256 (xorKey sNextBits deltaK) magsK tailK j))
+      (yStmtK r)
+
+/-- Any [`VerifiedPtlcHopLink`] deterministically discharges ALL FOUR algebraic premises of
+`ptlc_atomic_extract_or_msis` via `ptlc_signed_bit_decomp_exact` and `ptlc_tail_bit_decomp_exact`,
+yielding the concrete verified-proof extraction-or-MSIS corollary (`AUDIT_W5_02 F-05`)! -/
+theorem ptlc_verified_hop_link_atomic_extract_or_msis {k m : Nat} (h256 : ptlcSignBits ≤ m)
+    (q gammaPre gammaSig : Nat)
+    (hq : 4 ≤ q) (hRadius : gammaPre + ptlcBound ≤ gammaSig)
+    (roChal : (Fin k → Int) → Nat → (Fin k → Int) → Int)
+    (aMat : Fin k → Fin m → Int)
+    (pkK pkNext : Fin k → Int) (msgK msgNext : Nat)
+    (yStmtK yStmtNext : Fin k → Int)
+    (psK psNext : AdaptorPreSig k m)
+    (sigNext : AdaptorSig k m)
+    (deltaK : Fin ptlcSignBits → Bool)
+    (magsK : Fin ptlcSignBits → Nat) (tailK : Fin m → Int)
+    (ctx : PtlcHopContext)
+    (hPreK : preverifyBool q gammaPre roChal aMat pkK msgK yStmtK psK = true)
+    (hPreNext : preverifyBool q gammaPre roChal aMat pkNext msgNext yStmtNext psNext = true)
+    (hVerNext : verifyBool q gammaSig roChal aMat pkNext msgNext sigNext = true)
+    (hCommitNext : sigNext.wCommit = psNext.wCommit)
+    (hMagsK : ∀ i : Fin ptlcSignBits, 1 ≤ magsK i ∧ magsK i ≤ ptlcBound)
+    (hTailK : ∀ j : Fin m, (tailK j).natAbs ≤ ptlcBound)
+    (hProof : VerifiedPtlcHopLink h256 q aMat yStmtK yStmtNext deltaK magsK tailK ctx) :
+    let yWit : Fin m → Int := fun j =>
+      if hj : j.val < ptlcSignBits then
+        signedBitCoord (hProof.sNextBits ⟨j.val, hj⟩) (hProof.eNextBits ⟨j.val, hj⟩)
+      else
+        tailBitCoord (hProof.tNextBits j)
+    let yExt : Fin m → Int := fun j => sigNext.z j - psNext.zTilde j
+    let sExt : Fin ptlcSignBits → Bool := fun i =>
+      decide (0 < yExt ⟨i.val, Nat.lt_of_lt_of_le i.isLt h256⟩)
+    let yRecK : Fin m → Int := ptlcEmbed h256 (xorKey sExt deltaK) magsK tailK
+    let sisVec : Fin m → Int := fun j => yExt j - yWit j
+    (yExt = yWit ∧
+      sExt = hProof.sNextBits ∧
+      verifyBool q gammaSig roChal aMat pkK msgK (adaptPreSig psK yRecK) = true ∧
+      ∀ j : Fin m, ((adaptPreSig psK yRecK).z j).natAbs ≤ gammaSig) ∨
+    ((∃ j : Fin m, sisVec j ≠ 0) ∧
+      (∀ r : Fin k, ModEqQ (q : Int) (qsumInt m (fun j => aMat r j * sisVec j)) 0) ∧
+      (∀ j : Fin m, (sisVec j).natAbs ≤ gammaSig + gammaPre + ptlcBound)) := by
+  intro yWit yExt sExt yRecK sisVec
+  have hNextNorm : ∀ j : Fin m, (yWit j).natAbs ≤ ptlcBound := by
+    intro j
+    dsimp [yWit]
+    by_cases hj : j.val < ptlcSignBits
+    · simp only [hj, ↓reduceDIte]
+      exact (ptlc_signed_bit_decomp_exact (hProof.sNextBits ⟨j.val, hj⟩) (hProof.eNextBits ⟨j.val, hj⟩)).2.1
+    · simp only [hj, ↓reduceDIte]
+      exact ptlc_tail_bit_decomp_exact (hProof.tNextBits j)
+  have hNextSign : ∀ i : Fin ptlcSignBits,
+      yWit ⟨i.val, Nat.lt_of_lt_of_le i.isLt h256⟩ ≠ 0 ∧
+      decide (0 < yWit ⟨i.val, Nat.lt_of_lt_of_le i.isLt h256⟩) = hProof.sNextBits i := by
+    intro i
+    dsimp [yWit]
+    simp only [i.isLt]
+    have hD := ptlc_signed_bit_decomp_exact (hProof.sNextBits i) (hProof.eNextBits i)
+    exact ⟨hD.1, hD.2.2⟩
+  exact ptlc_atomic_extract_or_msis h256 q gammaPre ptlcBound gammaSig hq hRadius
+    roChal aMat pkK pkNext msgK msgNext yStmtK yStmtNext psK psNext sigNext
+    yWit hProof.sNextBits deltaK magsK tailK hPreK hPreNext hVerNext hCommitNext
+    hProof.hNextMatEq hNextNorm hNextSign hProof.hAffineLinkEq hMagsK hTailK
+
 end Dsig.Crypto.PqPtlcUnboundedHops
 
 #assert_std_axioms
@@ -745,6 +842,7 @@ end Dsig.Crypto.PqPtlcUnboundedHops
   Dsig.Crypto.PqPtlcUnboundedHops.ptlc_tail_bit_decomp_exact
   Dsig.Crypto.PqPtlcUnboundedHops.ptlc_affine_hop_link_eq
   Dsig.Crypto.PqPtlcUnboundedHops.ptlc_atomic_extract_or_msis
+  Dsig.Crypto.PqPtlcUnboundedHops.ptlc_verified_hop_link_atomic_extract_or_msis
   Dsig.Crypto.PqPtlcUnboundedHops.finXor_invol_left
   Dsig.Crypto.PqPtlcUnboundedHops.finXor_injective_right
   Dsig.Crypto.PqPtlcUnboundedHops.ptlc_post_settlement_prhl_zero_loss

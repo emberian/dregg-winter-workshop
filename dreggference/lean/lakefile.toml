@@ -18,3 +18,7 @@ rev = "90038ce5e8a40a8ae3d27226c4ea46b0ddb43737"
 [[lean_exe]]
 name = "emit-dreggfi-evm"
 root = "Dreggference.Evm.EmitMain"
+
+[[lean_exe]]
+name = "emit-oblivious-name"
+root = "Dreggference.ObliviousNamingEmitMain"

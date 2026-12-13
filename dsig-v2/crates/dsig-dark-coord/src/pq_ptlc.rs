@@ -71,7 +71,7 @@ use crate::lwe_estimator::{
 use crate::pq_adaptor_sig::{
     AdaptorError, PqAdaptorParams, PqPreSignature, PqPublicKey, PqSecretKey, PqSignature,
     PqStatementY, ShortWitness, adapt, expand_a_left_ntt, extract_witness, mul_a_full_transpose,
-    presign_with_rng, preverify, verify,
+    presign_with_rng, verify, verify_presignature,
 };
 
 /// RFC 9861 `TurboSHAKE256` domain byte (`0x1F`).
@@ -174,6 +174,93 @@ impl Drop for PtlcOnionHopPayload {
 // 1. Symmetric Non-Execution Griefing Bond Escrow (`PtlcEscrowTerms`)
 // =================================================================================================
 
+/// Conservative per-network slot-to-UTC clock conversion parameters (`H-06`) enabling safe
+/// real-time timelock monotonicity checks across heterogeneous networks with different genesis
+/// timestamps and slot durations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtlcNetworkClockSpec {
+    /// Network genesis Unix timestamp in whole seconds.
+    pub genesis_ts_sec: u64,
+    /// Conservative slot duration in milliseconds (`>= 1`).
+    pub slot_duration_ms: u64,
+    /// Conservative clock-skew / finality safety margin in seconds.
+    pub clock_skew_margin_sec: u64,
+}
+
+/// Canonical session/hop context absorbed with explicit length prefixes into every
+/// [`PtlcHopLinkProof`] transcript (`H-06`, `H-08`, `X-03`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtlcHopContext {
+    /// Globally unique 32-byte escrow/session identifier for this hop.
+    pub escrow_id: [u8; 32],
+    /// Native network scope label (length-prefixed on absorption).
+    pub network_scope: String,
+    /// Zero-based hop index along the path or ring.
+    pub hop_idx: u32,
+    /// Absolute expiry deadline in UTC seconds (or normalized monotonic epoch).
+    pub expiry_ts_sec: u64,
+}
+
+impl PtlcHopContext {
+    /// Default standalone context bound to `(y_k, y_next)` for standalone unit proofs where no
+    /// outer session escrow has been constructed yet.
+    pub fn standalone_for(y_k_stmt: &PqStatementY, y_next_stmt: &PqStatementY) -> Self {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRG/PQ-PTLC/STANDALONE-ESCROW/v1");
+        h.absorb(&y_k_stmt.params_digest);
+        for y in &y_k_stmt.y_target {
+            h.absorb(&y.to_wire_bytes());
+        }
+        for y in &y_next_stmt.y_target {
+            h.absorb(&y.to_wire_bytes());
+        }
+        Self {
+            escrow_id: h.digest32(),
+            network_scope: "standalone".to_string(),
+            hop_idx: 0,
+            expiry_ts_sec: 0,
+        }
+    }
+
+    /// Derive a canonical hop context for hop `hop_idx` inside a multi-hop PTLC session.
+    pub fn for_session_hop(
+        session_id: &[u8; 32],
+        hop_idx: usize,
+        desc: &PtlcHopDescriptor,
+        y_k_stmt: &PqStatementY,
+    ) -> Self {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRG/PQ-PTLC/HOP-ESCROW-ID/v1");
+        h.absorb(session_id);
+        h.absorb_u32(hop_idx as u32);
+        h.absorb_u32(desc.network_label.len() as u32);
+        h.absorb(desc.network_label.as_bytes());
+        h.absorb_u64(desc.escrow.timelock_expiry_slot);
+        h.absorb_u32(desc.payment_msg.len() as u32);
+        h.absorb(&desc.payment_msg);
+        for y in &y_k_stmt.y_target {
+            h.absorb(&y.to_wire_bytes());
+        }
+        Self {
+            escrow_id: h.digest32(),
+            network_scope: desc.network_label.clone(),
+            hop_idx: hop_idx as u32,
+            expiry_ts_sec: desc.escrow.timelock_expiry_slot,
+        }
+    }
+
+    fn absorb_into(&self, tr: &mut Transcript) {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRG/PQ-PTLC/HOP-CTX/v1");
+        h.absorb(&self.escrow_id);
+        h.absorb_u32(self.network_scope.len() as u32);
+        h.absorb(self.network_scope.as_bytes());
+        h.absorb_u32(self.hop_idx);
+        h.absorb_u64(self.expiry_ts_sec);
+        tr.absorb_bytes(b"ptlc/hop-ctx", &h.digest32());
+    }
+}
+
 /// Symmetric cross-asset PTLC escrow terms eliminating the free American option on cross-asset
 /// hops: both the upstream sender and the downstream liquidity provider post non-execution /
 /// liveness griefing bonds in native asset units.
@@ -236,6 +323,52 @@ impl PtlcEscrowTerms {
             .checked_add(u128::from(self.counterparty_liveness_bond))
             .ok_or(PtlcError::ConservationViolation("escrow collateral overflow"))?;
         Ok(total)
+    }
+
+    /// Convert `timelock_expiry_slot` to a conservative Unix timestamp in seconds using `clock` (`H-06`).
+    pub fn expiry_unix_ts_sec(&self, clock: &PtlcNetworkClockSpec) -> Result<u64, PtlcError> {
+        if clock.slot_duration_ms == 0 {
+            return Err(PtlcError::TimelockViolation("slot_duration_ms must be positive"));
+        }
+        let elapsed_ms = u128::from(self.timelock_expiry_slot)
+            .checked_mul(u128::from(clock.slot_duration_ms))
+            .ok_or(PtlcError::TimelockViolation("slot-to-timestamp overflow"))?;
+        let elapsed_sec = u64::try_from(elapsed_ms / 1_000)
+            .map_err(|_| PtlcError::TimelockViolation("timestamp seconds overflow"))?;
+        clock
+            .genesis_ts_sec
+            .checked_add(elapsed_sec)
+            .ok_or(PtlcError::TimelockViolation("unix timestamp overflow"))
+    }
+
+    /// Enforce strict real-time UTC timelock monotonicity across heterogeneous networks (`H-06`),
+    /// rejecting already-expired locks and accounting for per-network genesis, slot rates, and skew.
+    pub fn check_monotonic_utc_against_outbound(
+        &self,
+        inbound_clock: &PtlcNetworkClockSpec,
+        outbound: &Self,
+        outbound_clock: &PtlcNetworkClockSpec,
+        min_delta_sec: u64,
+        now_ts_sec: u64,
+    ) -> Result<(), PtlcError> {
+        let in_ts = self.expiry_unix_ts_sec(inbound_clock)?;
+        let out_ts = outbound.expiry_unix_ts_sec(outbound_clock)?;
+        if out_ts <= now_ts_sec || in_ts <= now_ts_sec {
+            return Err(PtlcError::TimelockViolation(
+                "PTLC hop timelock is already expired relative to current UTC time",
+            ));
+        }
+        let conservative_out = out_ts
+            .checked_add(outbound_clock.clock_skew_margin_sec)
+            .and_then(|v| v.checked_add(inbound_clock.clock_skew_margin_sec))
+            .and_then(|v| v.checked_add(min_delta_sec))
+            .ok_or(PtlcError::TimelockViolation("UTC timelock margin overflow"))?;
+        if in_ts < conservative_out {
+            return Err(PtlcError::TimelockViolation(
+                "inbound UTC expiry does not exceed outbound UTC expiry by required safety margin",
+            ));
+        }
+        Ok(())
     }
 
     /// Enforce strict timelock monotonicity `inbound.timelock_expiry_slot >= outbound + delta`.
@@ -305,10 +438,15 @@ pub struct PtlcEscrowPayouts {
 }
 
 impl PtlcEscrowPayouts {
-    /// Verify `upstream_receives + downstream_receives == terms.total_locked_collateral()`.
+    /// Verify `upstream_receives + downstream_receives == terms.total_locked_collateral()` using
+    /// overflow-checked `u128` addition (`M-02`).
     pub fn verify_conservation(&self, terms: &PtlcEscrowTerms) -> Result<(), PtlcError> {
         let total = terms.total_locked_collateral()?;
-        if self.upstream_receives + self.downstream_receives != total {
+        let sum = self
+            .upstream_receives
+            .checked_add(self.downstream_receives)
+            .ok_or(PtlcError::ConservationViolation("escrow payout sum overflow"))?;
+        if sum != total {
             return Err(PtlcError::ConservationViolation(
                 "escrow payout sum does not conserve total locked collateral",
             ));
@@ -1198,9 +1336,11 @@ fn init_hop_link_transcript(
     y_k_stmt: &PqStatementY,
     y_next_stmt: &PqStatementY,
     onion: &PtlcOnionHopPayload,
+    ctx: &PtlcHopContext,
 ) -> Transcript {
-    let mut tr = Transcript::new(b"DRG/PQ-PTLC/HOP-LINK-PROOF/v1");
+    let mut tr = Transcript::new(b"DRG/PQ-PTLC/HOP-LINK-PROOF/v2");
     tr.absorb_bytes(b"ptlc/params", &crs.params_digest);
+    ctx.absorb_into(&mut tr);
     absorb_ring_slice(&mut tr, b"ptlc/yk", &y_k_stmt.y_target);
     absorb_ring_slice(&mut tr, b"ptlc/ynext", &y_next_stmt.y_target);
     tr.absorb_bytes(b"ptlc/delta", &onion.delta_k);
@@ -1256,7 +1396,7 @@ pub fn prove_hop_link(
     prove_hop_link_with_rng(crs, y_k_stmt, y_next_stmt, onion, y_next_wit, &mut rng)
 }
 
-/// Deterministic-RNG entrypoint for [`prove_hop_link`].
+/// Deterministic-RNG entrypoint for [`prove_hop_link`] (uses standalone context).
 pub fn prove_hop_link_with_rng(
     crs: &PtlcHopLinkCrs,
     y_k_stmt: &PqStatementY,
@@ -1265,13 +1405,31 @@ pub fn prove_hop_link_with_rng(
     y_next_wit: &ShortWitness,
     rng: &mut XofRng,
 ) -> Result<PtlcHopLinkProof, PtlcError> {
+    let ctx = PtlcHopContext::standalone_for(y_k_stmt, y_next_stmt);
+    prove_hop_link_with_context_and_rng(crs, y_k_stmt, y_next_stmt, onion, &ctx, y_next_wit, rng)
+}
+
+/// Context-bound deterministic-RNG hop-link prover binding `(escrow_id, network_scope, hop_idx,
+/// y_target_digest, expiry_ts_sec)` directly into the Fiat-Shamir transcript (`H-08`, `X-03`).
+pub fn prove_hop_link_with_context_and_rng(
+    crs: &PtlcHopLinkCrs,
+    y_k_stmt: &PqStatementY,
+    y_next_stmt: &PqStatementY,
+    onion: &PtlcOnionHopPayload,
+    ctx: &PtlcHopContext,
+    y_next_wit: &ShortWitness,
+    rng: &mut XofRng,
+) -> Result<PtlcHopLinkProof, PtlcError> {
     let p = &crs.params;
+    let k_rank = p.adaptor.module_rank();
     let adaptor_digest = p.adaptor.binding_digest();
     if y_k_stmt.params_digest != adaptor_digest
         || y_next_stmt.params_digest != adaptor_digest
         || y_next_wit.params_digest != adaptor_digest
+        || y_k_stmt.y_target.len() != k_rank
+        || y_next_stmt.y_target.len() != k_rank
     {
-        return Err(PtlcError::HopMismatch("statement/witness parameter digest mismatch"));
+        return Err(PtlcError::HopMismatch("statement/witness parameter or rank mismatch"));
     }
 
     // 1. Encode `y_{k+1}` into exact signed bits `b in {0, 1}^{n_bits}` and verify affine linkage.
@@ -1312,7 +1470,7 @@ pub fn prove_hop_link_with_rng(
         dot71(row, &x_prefix_ntt)
     });
 
-    let base_tr = init_hop_link_transcript(crs, y_k_stmt, y_next_stmt, onion);
+    let base_tr = init_hop_link_transcript(crs, y_k_stmt, y_next_stmt, onion, ctx);
 
     // Round 1-2: Commit `(x_prefix || D_proj)` + MLWE blinder `e_b`, sample `Pi`, and rejection-sample
     // `z_proj = Pi * b + y_proj in [-T_proj, T_proj]^256` (exact uniform box -> 0 leakage!).
@@ -1482,8 +1640,7 @@ pub fn prove_hop_link_with_rng(
     ))
 }
 
-/// Verify a [`PtlcHopLinkProof`] against public `(Y_k, Y_{k+1}, delta_k, rho_k)` before locking
-/// outbound funds on Network `k + 1`.
+/// Verify a [`PtlcHopLinkProof`] against public `(Y_k, Y_{k+1}, delta_k, rho_k)` (standalone context).
 pub fn verify_hop_link(
     crs: &PtlcHopLinkCrs,
     y_k_stmt: &PqStatementY,
@@ -1491,7 +1648,22 @@ pub fn verify_hop_link(
     onion: &PtlcOnionHopPayload,
     proof: &PtlcHopLinkProof,
 ) -> Result<(), PtlcError> {
+    let ctx = PtlcHopContext::standalone_for(y_k_stmt, y_next_stmt);
+    verify_hop_link_with_context(crs, y_k_stmt, y_next_stmt, onion, &ctx, proof)
+}
+
+/// Context-bound [`PtlcHopLinkProof`] verifier binding `(escrow_id, network_scope, hop_idx,
+/// y_target_digest, expiry_ts_sec)` (`H-08`, `H-10`, `M-03`, `X-03`).
+pub fn verify_hop_link_with_context(
+    crs: &PtlcHopLinkCrs,
+    y_k_stmt: &PqStatementY,
+    y_next_stmt: &PqStatementY,
+    onion: &PtlcOnionHopPayload,
+    ctx: &PtlcHopContext,
+    proof: &PtlcHopLinkProof,
+) -> Result<(), PtlcError> {
     let p = &crs.params;
+    let k_rank = p.adaptor.module_rank();
     let adaptor_digest = p.adaptor.binding_digest();
     if proof.params_digest != crs.params_digest
         || y_k_stmt.params_digest != adaptor_digest
@@ -1499,13 +1671,24 @@ pub fn verify_hop_link(
     {
         return Err(PtlcError::ProofVerificationFailed("parameter digest mismatch"));
     }
+    // M-03: verify both public statement targets have exact rank `k` before transcript/form construction!
+    if y_k_stmt.y_target.len() != k_rank || y_next_stmt.y_target.len() != k_rank {
+        return Err(PtlcError::ProofVerificationFailed(
+            "statement y_target length does not match module rank",
+        ));
+    }
     if proof.t_commit.len() != p.kappa
         || proof.w_commit.len() != p.kappa
         || proof.z_proj.len() != PTLC_PROJ_ROWS
     {
         return Err(PtlcError::ProofVerificationFailed("malformed proof vector length"));
     }
-    if proof.z_proj.iter().any(|&v| v.abs() > PTLC_PROJ_ACCEPT_MAX) {
+    // H-10: use `unsigned_abs()` so `i64::MIN` never panics or wraps past the FastBool box gate!
+    if proof
+        .z_proj
+        .iter()
+        .any(|&v| v.unsigned_abs() > (PTLC_PROJ_ACCEPT_MAX as u64))
+    {
         return Err(PtlcError::ProofVerificationFailed(
             "z_proj exceeds FastBool no-wraparound box",
         ));
@@ -1523,7 +1706,7 @@ pub fn verify_hop_link(
         }
     }
 
-    let mut tr = init_hop_link_transcript(crs, y_k_stmt, y_next_stmt, onion);
+    let mut tr = init_hop_link_transcript(crs, y_k_stmt, y_next_stmt, onion, ctx);
     absorb_ring_slice(&mut tr, b"ptlc/t-commit", &proof.t_commit);
     tr.absorb_field(b"ptlc/tau", &proof.tau);
     tr.absorb_bytes(b"ptlc/proj-seed", &[]);
@@ -1627,7 +1810,8 @@ pub fn simulate_hop_link_hvzk(
         .map(|_| sample_uniform_signed(rng, PTLC_PROJ_ACCEPT_MAX))
         .collect();
 
-    let mut tr = init_hop_link_transcript(crs, y_k_stmt, y_next_stmt, onion);
+    let ctx = PtlcHopContext::standalone_for(y_k_stmt, y_next_stmt);
+    let mut tr = init_hop_link_transcript(crs, y_k_stmt, y_next_stmt, onion, &ctx);
     absorb_ring_slice(&mut tr, b"ptlc/t-commit", &t_commit);
     tr.absorb_field(b"ptlc/tau", &tau);
     tr.absorb_bytes(b"ptlc/proj-seed", &[]);
@@ -1747,6 +1931,8 @@ pub struct PtlcHopLock {
     pub escrow: PtlcEscrowTerms,
     pub statement_y: PqStatementY,
     pub presig: PqPreSignature,
+    /// Unique canonical hop context bound into `hop_link_proof` (`H-08`, `X-03`).
+    pub hop_context: PtlcHopContext,
     /// Onion payload `(delta_k, rho_k)` held by Vat `B_k` (`Some` for `k < H - 1`; `None` on final hop).
     pub onion_to_next: Option<PtlcOnionHopPayload>,
     /// Verified zero-hash pre-forward hop-consistency proof linking `Y_k` and `Y_{k+1}` (`k < H - 1`).
@@ -1865,29 +2051,45 @@ pub fn setup_unbounded_ptlc_path_with_rng(
         witnesses.push(wit);
     }
 
-    // 3. Forward lock cascade: each Vat `B_k` verifies inbound `preverify` + `verify_hop_link`
-    //    BEFORE signing its outbound pre-signature on Network `k + 1`!
+    // 3. Forward lock cascade: each Vat `B_k` verifies inbound `verify_presignature` +
+    //    context-bound `verify_hop_link_with_context` BEFORE signing its outbound pre-signature!
+    let mut session_id = [0u8; 32];
+    rng.fill(&mut session_id);
     let mut hops = Vec::with_capacity(h);
     for k in 0..h {
         let presig = presign_with_rng(payer_sks[k], &hop_descriptors[k].payment_msg, &statements[k], rng)?;
-        if !preverify(
+        let _verified_pre = verify_presignature(
             &hop_descriptors[k].payer_pk,
             &hop_descriptors[k].payment_msg,
             &statements[k],
             &presig,
-        ) {
-            return Err(PtlcError::Adaptor(AdaptorError::PreSignatureInvalid));
-        }
+        )?;
+        let hop_context =
+            PtlcHopContext::for_session_hop(&session_id, k, &hop_descriptors[k], &statements[k]);
 
         let (onion_to_next, hop_link_proof) = if k + 1 < h {
             let onion = PtlcOnionHopPayload {
                 delta_k: deltas[k],
                 rho_k: rhos[k],
             };
-            let proof =
-                prove_hop_link_with_rng(crs, &statements[k], &statements[k + 1], &onion, &witnesses[k + 1], rng)?;
+            let proof = prove_hop_link_with_context_and_rng(
+                crs,
+                &statements[k],
+                &statements[k + 1],
+                &onion,
+                &hop_context,
+                &witnesses[k + 1],
+                rng,
+            )?;
             // Mandatory pre-forward Vat check before locking hop `k + 1`!
-            verify_hop_link(crs, &statements[k], &statements[k + 1], &onion, &proof)?;
+            verify_hop_link_with_context(
+                crs,
+                &statements[k],
+                &statements[k + 1],
+                &onion,
+                &hop_context,
+                &proof,
+            )?;
             (Some(onion), Some(proof))
         } else {
             (None, None)
@@ -1902,6 +2104,7 @@ pub fn setup_unbounded_ptlc_path_with_rng(
             escrow: hop_descriptors[k].escrow,
             statement_y: statements[k].clone(),
             presig,
+            hop_context,
             onion_to_next,
             hop_link_proof,
             hop_lwe_beta: crs.params.adaptor_lwe_beta,
@@ -1946,48 +2149,93 @@ pub fn execute_ptlc_path_backward(
         return Err(PtlcError::InvalidParameters("empty PTLC session"));
     }
     let adaptor = crs.params.adaptor;
-    let mut records_rev = Vec::with_capacity(h);
-
-    // Step 1: Receiver settles final hop `H - 1`.
     let last_idx = h - 1;
-    let last_sig = adapt(&session.hops[last_idx].presig, &session.receiver_final_witness)?;
-    if !verify(
-        &session.hops[last_idx].payer_pk,
-        &session.hops[last_idx].payment_msg,
-        &last_sig,
-    ) {
+
+    // C-01 Transactional Phase 1: Preflight EVERY hop as `Locked`, validate escrow terms,
+    // timelock monotonicity, pre-signatures, and intermediate onion/proof presence BEFORE any mutation!
+    for k in 0..h {
+        let hop = &session.hops[k];
+        if !matches!(hop.state, PtlcHopEscrowState::Locked) {
+            return Err(PtlcError::EscrowTermsInvalid(
+                "all PTLC hops must be in Locked state before settlement",
+            ));
+        }
+        hop.escrow.validate()?;
+        if k > 0 {
+            session.hops[k - 1]
+                .escrow
+                .check_monotonic_against_outbound(&hop.escrow)?;
+        }
+        let _verified_pre = verify_presignature(
+            &hop.payer_pk,
+            &hop.payment_msg,
+            &hop.statement_y,
+            &hop.presig,
+        )?;
+        if k < last_idx {
+            let onion = hop
+                .onion_to_next
+                .as_ref()
+                .ok_or(PtlcError::HopMismatch("missing onion payload at intermediate Vat"))?;
+            if let Some(proof) = &hop.hop_link_proof {
+                verify_hop_link_with_context(
+                    crs,
+                    &hop.statement_y,
+                    &session.hops[k + 1].statement_y,
+                    onion,
+                    &hop.hop_context,
+                    proof,
+                )?;
+            } else {
+                return Err(PtlcError::HopMismatch(
+                    "missing hop_link_proof at intermediate Vat",
+                ));
+            }
+        }
+    }
+
+    // C-01 Transactional Phase 2: Compute and verify ALL `H` backward adaptations, extractions,
+    // and payouts into a staging buffer without mutating ANY `session.hops[k].state`!
+    struct PendingHopCommit {
+        hop_index: usize,
+        adapted_sig: PqSignature,
+        extracted_key32: [u8; 32],
+        extracted_witness_norm_inf: u64,
+        payouts: PtlcEscrowPayouts,
+    }
+    let mut staged_rev: Vec<PendingHopCommit> = Vec::with_capacity(h);
+
+    let last_hop = &session.hops[last_idx];
+    let last_verified_pre = verify_presignature(
+        &last_hop.payer_pk,
+        &last_hop.payment_msg,
+        &last_hop.statement_y,
+        &last_hop.presig,
+    )?;
+    let last_sig = adapt(&last_verified_pre, &session.receiver_final_witness)?;
+    if !verify(&last_hop.payer_pk, &last_hop.payment_msg, &last_sig) {
         return Err(PtlcError::Adaptor(AdaptorError::SignatureInvalid));
     }
-    let mut prev_extracted = extract_witness(
-        &session.hops[last_idx].presig,
-        &last_sig,
-        &session.hops[last_idx].statement_y,
-    )?;
+    let mut prev_extracted = extract_witness(&last_hop.presig, &last_sig, &last_hop.statement_y)?;
     let mut prev_key32 = prev_extracted.recover_secret_key32()?;
-    let last_payouts = session.hops[last_idx].escrow.settle_payouts()?;
-    last_payouts.verify_conservation(&session.hops[last_idx].escrow)?;
-    session.hops[last_idx].state = PtlcHopEscrowState::Settled {
-        adapted_sig: last_sig.clone(),
-        extracted_key32: prev_key32,
-        payouts: last_payouts,
-    };
-    records_rev.push(PtlcHopSettlementRecord {
+    let last_payouts = last_hop.escrow.settle_payouts()?;
+    last_payouts.verify_conservation(&last_hop.escrow)?;
+    staged_rev.push(PendingHopCommit {
         hop_index: last_idx,
-        network_label: session.hops[last_idx].network_label.clone(),
         adapted_sig: last_sig,
+        extracted_key32: prev_key32,
         extracted_witness_norm_inf: prev_extracted
             .y
             .iter()
             .map(Ring71Coeff::norm_inf)
             .max()
             .unwrap_or(0),
-        recovered_key32: prev_key32,
         payouts: last_payouts,
     });
 
-    // Step 2: Atomic backward cascade from `k = H - 2` down to `0`.
     for k in (0..last_idx).rev() {
-        let onion = session.hops[k]
+        let hop = &session.hops[k];
+        let onion = hop
             .onion_to_next
             .as_ref()
             .ok_or(PtlcError::HopMismatch("missing onion payload at intermediate Vat"))?;
@@ -2000,48 +2248,59 @@ pub fn execute_ptlc_path_backward(
         }
         let (rebuilt_stmt, rebuilt_wit) =
             ShortWitness::from_rings_with_a_left(adaptor, crs.a_left_ntt.clone(), y_k)?;
-        if rebuilt_stmt.y_target != session.hops[k].statement_y.y_target {
+        if rebuilt_stmt.y_target != hop.statement_y.y_target {
             return Err(PtlcError::HopMismatch(
                 "reconstructed y_k does not match locked Y_k (Module-SIS violation)",
             ));
         }
-        let sig_k = adapt(&session.hops[k].presig, &rebuilt_wit)?;
-        if !verify(
-            &session.hops[k].payer_pk,
-            &session.hops[k].payment_msg,
-            &sig_k,
-        ) {
+        let verified_pre =
+            verify_presignature(&hop.payer_pk, &hop.payment_msg, &hop.statement_y, &hop.presig)?;
+        let sig_k = adapt(&verified_pre, &rebuilt_wit)?;
+        if !verify(&hop.payer_pk, &hop.payment_msg, &sig_k) {
             return Err(PtlcError::Adaptor(AdaptorError::SignatureInvalid));
         }
-        prev_extracted = extract_witness(&session.hops[k].presig, &sig_k, &session.hops[k].statement_y)?;
+        prev_extracted = extract_witness(&hop.presig, &sig_k, &hop.statement_y)?;
         prev_key32 = prev_extracted.recover_secret_key32()?;
         if prev_key32 != s_k {
             return Err(PtlcError::HopMismatch("recovered key mismatch after adapt"));
         }
-        let payouts = session.hops[k].escrow.settle_payouts()?;
-        payouts.verify_conservation(&session.hops[k].escrow)?;
-        session.hops[k].state = PtlcHopEscrowState::Settled {
-            adapted_sig: sig_k.clone(),
-            extracted_key32: prev_key32,
-            payouts,
-        };
-        records_rev.push(PtlcHopSettlementRecord {
+        let payouts = hop.escrow.settle_payouts()?;
+        payouts.verify_conservation(&hop.escrow)?;
+        staged_rev.push(PendingHopCommit {
             hop_index: k,
-            network_label: session.hops[k].network_label.clone(),
             adapted_sig: sig_k,
+            extracted_key32: prev_key32,
             extracted_witness_norm_inf: prev_extracted
                 .y
                 .iter()
                 .map(Ring71Coeff::norm_inf)
                 .max()
                 .unwrap_or(0),
-            recovered_key32: prev_key32,
             payouts,
         });
     }
 
-    records_rev.reverse();
-    let max_witness_norm_inf = records_rev
+    // C-01 Transactional Phase 3: Commit infallibly ONLY AFTER every hop succeeded!
+    staged_rev.reverse();
+    let mut records = Vec::with_capacity(h);
+    for commit in staged_rev {
+        let hop = &mut session.hops[commit.hop_index];
+        hop.state = PtlcHopEscrowState::Settled {
+            adapted_sig: commit.adapted_sig.clone(),
+            extracted_key32: commit.extracted_key32,
+            payouts: commit.payouts,
+        };
+        records.push(PtlcHopSettlementRecord {
+            hop_index: commit.hop_index,
+            network_label: hop.network_label.clone(),
+            adapted_sig: commit.adapted_sig,
+            extracted_witness_norm_inf: commit.extracted_witness_norm_inf,
+            recovered_key32: commit.extracted_key32,
+            payouts: commit.payouts,
+        });
+    }
+
+    let max_witness_norm_inf = records
         .iter()
         .map(|r| r.extracted_witness_norm_inf)
         .max()
@@ -2054,7 +2313,7 @@ pub fn execute_ptlc_path_backward(
         zero_aborts: true,
         all_signatures_verified: true,
         all_escrows_conserved: true,
-        hop_records: records_rev,
+        hop_records: records,
     })
 }
 
@@ -2435,9 +2694,78 @@ pub fn detect_and_clear_conservation_cycles(
     })
 }
 
+/// Revalidate every linkage, uniqueness, and native-asset conservation invariant on a
+/// [`ConservationCycleClear`] before settling (`H-09`).
+pub fn validate_conservation_cycle_clear(cycle: &ConservationCycleClear) -> Result<[u8; 32], PtlcError> {
+    let k = cycle.cycle_len;
+    if k < 2 || cycle.legs.len() != k {
+        return Err(PtlcError::InvalidParameters(
+            "conservation cycle requires K >= 2 legs",
+        ));
+    }
+    let mut seen_intents: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut recomputed_deltas: BTreeMap<(String, [u8; 32]), i128> = BTreeMap::new();
+    let mut cycle_hasher = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    cycle_hasher.absorb(b"DRG/PTLC-CYCLE-DIGEST/v2");
+    cycle_hasher.absorb_u32(k as u32);
+    for j in 0..k {
+        let leg = &cycle.legs[j];
+        let next = &cycle.legs[(j + 1) % k];
+        if leg.sell_cleared == 0
+            || leg.buy_received == 0
+            || leg.src_network.is_empty()
+            || leg.dst_network.is_empty()
+        {
+            return Err(PtlcError::ConservationViolation(
+                "cycle leg must have positive amounts and non-empty networks",
+            ));
+        }
+        if !seen_intents.insert(leg.intent_id) {
+            return Err(PtlcError::ConservationViolation(
+                "duplicate intent_id inside conservation cycle",
+            ));
+        }
+        if leg.dst_network != next.src_network
+            || leg.dst_asset != next.src_asset
+            || leg.buy_received != next.sell_cleared
+        {
+            return Err(PtlcError::ConservationViolation(
+                "adjacent conservation cycle legs fail asset/network/flow linkage",
+            ));
+        }
+        *recomputed_deltas
+            .entry((leg.src_network.clone(), leg.src_asset))
+            .or_insert(0) -= i128::from(leg.sell_cleared);
+        *recomputed_deltas
+            .entry((leg.dst_network.clone(), leg.dst_asset))
+            .or_insert(0) += i128::from(leg.buy_received);
+
+        cycle_hasher.absorb_u32(j as u32);
+        cycle_hasher.absorb(&leg.intent_id);
+        cycle_hasher.absorb_u64(leg.principal_id);
+        cycle_hasher.absorb_u32(leg.src_network.len() as u32);
+        cycle_hasher.absorb(leg.src_network.as_bytes());
+        cycle_hasher.absorb(&leg.src_asset);
+        cycle_hasher.absorb_u32(leg.dst_network.len() as u32);
+        cycle_hasher.absorb(leg.dst_network.as_bytes());
+        cycle_hasher.absorb(&leg.dst_asset);
+        cycle_hasher.absorb_u64(leg.sell_cleared);
+        cycle_hasher.absorb_u64(leg.buy_received);
+    }
+    if recomputed_deltas.values().any(|&d| d != 0)
+        || recomputed_deltas != cycle.net_native_supply_deltas
+    {
+        return Err(PtlcError::ConservationViolation(
+            "conservation cycle net native supply delta verification failed",
+        ));
+    }
+    Ok(cycle_hasher.digest32())
+}
+
 /// Atomically settle a detected `K`-network [`ConservationCycleClear`] across all `K` networks
 /// using an unbounded-`H` constant-norm `Ring71` PTLC ring (`0` wrapped IOU tokens, `0` aborts,
-/// full [`PtlcHopLinkProof`] verification at every intersection vertex!).
+/// full context-bound [`PtlcHopLinkProof`] verification, length-prefixed non-replayable leg
+/// messages (`H-08`), and full cycle conservation revalidation (`H-09`)!).
 pub fn settle_conservation_cycle_with_ptlc_ring(
     crs: &PtlcHopLinkCrs,
     cycle: &ConservationCycleClear,
@@ -2453,6 +2781,11 @@ pub fn settle_conservation_cycle_with_ptlc_ring(
             "conservation cycle PTLC settlement requires K >= 2 legs and matching payer keys",
         ));
     }
+    // H-09: revalidate all cycle linkage, uniqueness, and zero-delta conservation invariants!
+    let cycle_digest = validate_conservation_cycle_clear(cycle)?;
+    let mut ring_nonce = [0u8; 32];
+    rng.fill(&mut ring_nonce);
+
     let mut descriptors = Vec::with_capacity(k);
     for (idx, leg) in cycle.legs.iter().enumerate() {
         let min_bond = ((u128::from(leg.sell_cleared) * u128::from(min_grief_bond_bps))
@@ -2460,14 +2793,34 @@ pub fn settle_conservation_cycle_with_ptlc_ring(
         let expiry = base_expiry_slot
             .checked_add(((k - idx) as u64).saturating_mul(timelock_delta_slots))
             .ok_or(PtlcError::TimelockViolation("ring timelock overflow"))?;
-        let mut msg = Vec::with_capacity(64 + leg.src_network.len() + leg.dst_network.len());
-        msg.extend_from_slice(b"DRG/PTLC-CYCLE-LEG/v1|");
+
+        // H-08: globally unique escrow ID + canonical length-prefixed message binding all terms!
+        let escrow_id = {
+            let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+            h.absorb(b"DRG/PTLC-CYCLE-ESCROW/v2");
+            h.absorb(&ring_nonce);
+            h.absorb(&cycle_digest);
+            h.absorb_u32(idx as u32);
+            h.digest32()
+        };
+        let mut msg = Vec::with_capacity(192 + leg.src_network.len() + leg.dst_network.len());
+        msg.extend_from_slice(b"DRG/PTLC-CYCLE-LEG/v2");
+        msg.extend_from_slice(&escrow_id);
+        msg.extend_from_slice(&cycle_digest);
+        msg.extend_from_slice(&(idx as u32).to_le_bytes());
         msg.extend_from_slice(&leg.intent_id);
+        msg.extend_from_slice(&leg.principal_id.to_le_bytes());
+        msg.extend_from_slice(&(leg.src_network.len() as u32).to_le_bytes());
         msg.extend_from_slice(leg.src_network.as_bytes());
-        msg.extend_from_slice(b"->");
+        msg.extend_from_slice(&leg.src_asset);
+        msg.extend_from_slice(&(leg.dst_network.len() as u32).to_le_bytes());
         msg.extend_from_slice(leg.dst_network.as_bytes());
+        msg.extend_from_slice(&leg.dst_asset);
         msg.extend_from_slice(&leg.sell_cleared.to_le_bytes());
         msg.extend_from_slice(&leg.buy_received.to_le_bytes());
+        msg.extend_from_slice(&min_bond.to_le_bytes());
+        msg.extend_from_slice(&min_grief_bond_bps.to_le_bytes());
+        msg.extend_from_slice(&expiry.to_le_bytes());
 
         descriptors.push(PtlcHopDescriptor {
             network_label: leg.src_network.clone(),
@@ -2816,5 +3169,174 @@ mod tests {
         .expect("4-cycle PTLC ring settlement");
         assert_eq!(report.hop_count, 4);
         assert!(report.zero_aborts && report.all_signatures_verified && report.all_escrows_conserved);
+    }
+
+    #[test]
+    fn ptlc_closes_c01_terminal_replay_atomicity_h06_h08_h09_h10_m02_m03_x03() {
+        let params = PqAdaptorParams::new(SecurityTier::Everyday80);
+        let crs = PtlcHopLinkCrs::setup(params).expect("CRS");
+        let mut rng = XofRng::from_seed([0xD1; 32]);
+
+        let build_3hop = |rng: &mut XofRng| -> PtlcPathSession {
+            let mut sks = Vec::new();
+            let mut descs = Vec::new();
+            for k in 0..3usize {
+                let (pk, sk) = PqSecretKey::keygen_with_rng(params, rng).unwrap();
+                descs.push(PtlcHopDescriptor {
+                    network_label: format!("chain-{k}"),
+                    payer_pk: pk,
+                    payment_msg: format!("ptlc-c01-hop-{k}").into_bytes(),
+                    escrow: PtlcEscrowTerms {
+                        principal_amount: 50_000,
+                        fee_amount: 100,
+                        sender_grief_bond: 500,
+                        counterparty_liveness_bond: 500,
+                        min_grief_bond_bps: 50,
+                        timelock_expiry_slot: 10_000 + ((3 - k) as u64) * 100,
+                        min_timelock_delta_slots: 100,
+                    },
+                });
+                sks.push(sk);
+            }
+            let sk_refs: Vec<&PqSecretKey> = sks.iter().collect();
+            setup_unbounded_ptlc_path_with_rng(&crs, &sk_refs, &descs, rng).unwrap()
+        };
+
+        // C-01 test A: `timeout -> execute` MUST be rejected and leave timed-out hop terminal!
+        let mut sess_timeout = build_3hop(&mut rng);
+        let _to = settle_ptlc_hop_timeout(&mut sess_timeout.hops[1], 10_250).unwrap();
+        assert!(execute_ptlc_path_backward(&crs, &mut sess_timeout).is_err());
+        assert!(matches!(sess_timeout.hops[0].state, PtlcHopEscrowState::Locked));
+        assert!(matches!(
+            sess_timeout.hops[1].state,
+            PtlcHopEscrowState::TimedOutAndCompensated { .. }
+        ));
+        assert!(matches!(sess_timeout.hops[2].state, PtlcHopEscrowState::Locked));
+
+        // C-01 test B: `execute -> execute` double-settlement MUST be rejected!
+        let mut sess_double = build_3hop(&mut rng);
+        let _rep = execute_ptlc_path_backward(&crs, &mut sess_double).unwrap();
+        assert!(execute_ptlc_path_backward(&crs, &mut sess_double).is_err());
+
+        // C-01 test C: intermediate onion corruption MUST fail atomically with ZERO hops mutated!
+        let mut sess_corrupt = build_3hop(&mut rng);
+        sess_corrupt.hops[1].onion_to_next = None;
+        assert!(execute_ptlc_path_backward(&crs, &mut sess_corrupt).is_err());
+        assert!(sess_corrupt
+            .hops
+            .iter()
+            .all(|h| matches!(h.state, PtlcHopEscrowState::Locked)));
+
+        // H-10 negative test: `i64::MIN` in `z_proj` MUST return `Err`, never panic or bypass!
+        let mut sess_ok = build_3hop(&mut rng);
+        let mut min_proof = sess_ok.hops[0].hop_link_proof.clone().unwrap();
+        min_proof.z_proj[0] = i64::MIN;
+        let res = verify_hop_link_with_context(
+            &crs,
+            &sess_ok.hops[0].statement_y,
+            &sess_ok.hops[1].statement_y,
+            sess_ok.hops[0].onion_to_next.as_ref().unwrap(),
+            &sess_ok.hops[0].hop_context,
+            &min_proof,
+        );
+        assert!(res.is_err(), "i64::MIN in z_proj must be rejected cleanly");
+
+        // X-03 negative test: cross-network replay of a valid hop-link proof with a different
+        // `network_scope` or `hop_idx` MUST fail verification!
+        let mut cross_net_ctx = sess_ok.hops[0].hop_context.clone();
+        cross_net_ctx.network_scope = "other-chain".to_string();
+        assert!(verify_hop_link_with_context(
+            &crs,
+            &sess_ok.hops[0].statement_y,
+            &sess_ok.hops[1].statement_y,
+            sess_ok.hops[0].onion_to_next.as_ref().unwrap(),
+            &cross_net_ctx,
+            sess_ok.hops[0].hop_link_proof.as_ref().unwrap(),
+        )
+        .is_err());
+
+        // M-03 negative test: empty / truncated `y_target` MUST return `Err` without panicking!
+        let mut empty_stmt = sess_ok.hops[0].statement_y.clone();
+        empty_stmt.y_target.clear();
+        assert!(verify_hop_link_with_context(
+            &crs,
+            &empty_stmt,
+            &sess_ok.hops[1].statement_y,
+            sess_ok.hops[0].onion_to_next.as_ref().unwrap(),
+            &sess_ok.hops[0].hop_context,
+            sess_ok.hops[0].hop_link_proof.as_ref().unwrap(),
+        )
+        .is_err());
+
+        // M-02 negative test: overflowing `u128::MAX` payout conservation returns `Err` cleanly!
+        let bad_payout = PtlcEscrowPayouts {
+            upstream_receives: u128::MAX,
+            downstream_receives: 2,
+            grief_bond_slashed: 0,
+        };
+        assert!(bad_payout.verify_conservation(&sess_ok.hops[0].escrow).is_err());
+
+        // H-06 negative test: heterogeneous slot durations where inbound slot > outbound slot
+        // numerically YET inbound occurs EARLIER in real UTC seconds MUST be rejected!
+        let fast_chain = PtlcNetworkClockSpec {
+            genesis_ts_sec: 1_700_000_000,
+            slot_duration_ms: 400, // Solana-like 400ms
+            clock_skew_margin_sec: 5,
+        };
+        let slow_chain = PtlcNetworkClockSpec {
+            genesis_ts_sec: 1_700_000_000,
+            slot_duration_ms: 12_000, // Ethereum-like 12s
+            clock_skew_margin_sec: 12,
+        };
+        let mut in_terms = sess_ok.hops[0].escrow;
+        let mut out_terms = sess_ok.hops[1].escrow;
+        in_terms.timelock_expiry_slot = 5_000; // +2,000s UTC
+        out_terms.timelock_expiry_slot = 1_000; // +12,000s UTC!
+        assert!(in_terms
+            .check_monotonic_utc_against_outbound(&fast_chain, &out_terms, &slow_chain, 60, 1_700_000_100)
+            .is_err());
+
+        // H-09 negative test: forged non-conserving cycle clear MUST be rejected!
+        let forged_cycle = ConservationCycleClear {
+            cycle_len: 2,
+            legs: vec![
+                ClearedCycleLeg {
+                    edge_index: 0,
+                    intent_id: [1; 32],
+                    principal_id: 1,
+                    src_network: "a".into(),
+                    dst_network: "b->c".into(),
+                    src_asset: [1; 32],
+                    dst_asset: [2; 32],
+                    sell_cleared: 1_000,
+                    buy_received: 9_999, // mismatch with next.sell_cleared!
+                },
+                ClearedCycleLeg {
+                    edge_index: 1,
+                    intent_id: [2; 32],
+                    principal_id: 2,
+                    src_network: "b->c".into(),
+                    dst_network: "a".into(),
+                    src_asset: [2; 32],
+                    dst_asset: [1; 32],
+                    sell_cleared: 500,
+                    buy_received: 1_000,
+                },
+            ],
+            net_native_supply_deltas: BTreeMap::new(),
+        };
+        let sk0 = PqSecretKey::keygen_with_rng(params, &mut rng).unwrap().1;
+        let sk1 = PqSecretKey::keygen_with_rng(params, &mut rng).unwrap().1;
+        assert!(settle_conservation_cycle_with_ptlc_ring(
+            &crs,
+            &forged_cycle,
+            &[&sk0, &sk1],
+            20_000,
+            100,
+            50,
+            &mut rng,
+        )
+        .is_err());
+        let _ = execute_ptlc_path_backward(&crs, &mut sess_ok).unwrap();
     }
 }

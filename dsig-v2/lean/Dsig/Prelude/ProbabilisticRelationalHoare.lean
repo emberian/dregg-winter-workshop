@@ -925,7 +925,8 @@ theorem qsum_fiber_partition : ∀ (n₁ n₂ : Nat) (w : Fin n₁ → Fin n₂)
 /-- **Constructive Bounded-Fiber Rényi-`∞` Scaling Lemma (`renyi_inf_of_bounded_fiber`).**
 If `c₁ : Dist n₁ A` factors through `c₂ : Dist n₂ A` via a map `w : Fin n₁ → Fin n₂`
 (`∀ i, c₁ i = c₂ (w i)`) whose fibers each have size at most `M`, then for *every* event
-`E : A → Bool`, `c₁.mass E ≤ M * c₂.mass E` (and `MaxDivergenceBound n₁ n₂ c₁ c₂ (M * n₁) n₂`). -/
+`E : A → Bool`, `c₁.mass E ≤ M * c₂.mass E` (yielding the normalized max-divergence bound
+`MaxDivergenceBound n₁ n₂ c₁ c₂ (M * n₂) n₁` in `max_divergence_of_bounded_fiber`, `AUDIT_W5_02 F-09`). -/
 theorem renyi_inf_of_bounded_fiber {A : Type} (n₁ n₂ M : Nat)
     (c₁ : Dist n₁ A) (c₂ : Dist n₂ A)
     (w : Fin n₁ → Fin n₂)
@@ -955,6 +956,63 @@ theorem renyi_inf_of_bounded_fiber {A : Type} (n₁ n₂ M : Nat)
       · rw [hFactor i, hwij, hej]; simp
       · simp [hwij]
   rwa [qsum_mul_left] at hfib
+
+/-- **Normalized Bounded-Fiber Max-Divergence Theorem (`max_divergence_of_bounded_fiber`, `F-09`).**
+Derives the exact cross-multiplied Rényi-`∞` bound `MaxDivergenceBound n₁ n₂ c₁ c₂ (M * n₂) n₁`
+directly from `renyi_inf_of_bounded_fiber` (`n₁ * (n₂ * c₁.mass E) ≤ (M * n₂) * (n₁ * c₂.mass E)`). -/
+theorem max_divergence_of_bounded_fiber {A : Type} (n₁ n₂ M : Nat)
+    (c₁ : Dist n₁ A) (c₂ : Dist n₂ A)
+    (w : Fin n₁ → Fin n₂)
+    (hFactor : ∀ i : Fin n₁, c₁ i = c₂ (w i))
+    (hFiber : ∀ j : Fin n₂, qsum n₁ (fun i => if w i = j then 1 else 0) ≤ M) :
+    MaxDivergenceBound n₁ n₂ c₁ c₂ (M * n₂) n₁ := by
+  intro E
+  have hCount := renyi_inf_of_bounded_fiber n₁ n₂ M c₁ c₂ w hFactor hFiber E
+  have hMul := Nat.mul_le_mul_left (n₁ * n₂) hCount
+  have hLhs : n₁ * (n₂ * c₁.mass E) = n₁ * n₂ * c₁.mass E := (Nat.mul_assoc _ _ _).symm
+  have hRhs : M * n₂ * (n₁ * c₂.mass E) = n₁ * n₂ * (M * c₂.mass E) := by
+    calc
+      M * n₂ * (n₁ * c₂.mass E) = M * (n₂ * (n₁ * c₂.mass E)) := Nat.mul_assoc _ _ _
+      _ = M * (n₁ * n₂ * c₂.mass E) := by rw [← Nat.mul_assoc n₂ n₁, Nat.mul_comm n₂ n₁]
+      _ = n₁ * n₂ * (M * c₂.mass E) := by rw [← Nat.mul_assoc M (n₁ * n₂), Nat.mul_comm M (n₁ * n₂), Nat.mul_assoc]
+  rw [hLhs, hRhs]
+  exact hMul
+
+/-- **Non-empty Probability-Bearing pRHL Judgment (`NonemptyPrhlTriple`, `F-14`).**
+Requires `0 < n` so probability-facing security statements can never hold vacuously on `Fin 0`. -/
+structure NonemptyPrhlTriple {A B : Type} (n : Nat) (c₁ : Dist n A) (c₂ : Dist n B)
+    (R : A → B → Prop) (eps : Nat) : Prop where
+  nonempty : 0 < n
+  triple : PrhlTriple n c₁ c₂ R eps
+
+/-- Negative `#tooth` (`F-09`): refutes the inverted normalization `MaxDivergenceBound 1 4 c1 c2 (1 * 1) 4`
+while confirming the proved normalization `MaxDivergenceBound 1 4 c1 c2 (1 * 4) 1`! -/
+theorem tooth_renyi_bounded_fiber_normalization :
+    let c1 : Dist 1 Bool := fun _ => true
+    let c2 : Dist 4 Bool := fun _ => true
+    (¬ MaxDivergenceBound 1 4 c1 c2 (1 * 1) 4) ∧
+    MaxDivergenceBound 1 4 c1 c2 (1 * 4) 1 := by
+  refine ⟨?_, ?_⟩
+  · intro hBad
+    have hE := hBad id
+    have hm1 : Dist.mass (n := 1) (fun _ => true) id = 1 := by decide
+    have hm2 : Dist.mass (n := 4) (fun _ => true) id = 4 := by decide
+    rw [hm1, hm2] at hE
+    omega
+  · apply max_divergence_of_bounded_fiber 1 4 1 (fun _ => true) (fun _ => true) (fun _ => ⟨0, by decide⟩)
+    · intro _; rfl
+    · intro j
+      simp [qsum]
+      split <;> omega
+
+/-- Negative `#tooth` (`F-14`): documents that an empty `Dist 0` admits `PrhlTriple 0 _ _ (fun _ _ => False) 0`
+vacuously, whereas `NonemptyPrhlTriple 0` is strictly uninhabited! -/
+theorem tooth_empty_dist_prhl_vacuous :
+    (PrhlTriple 0 (fun i : Fin 0 => nomatch i) (fun i : Fin 0 => nomatch i) (fun (_ _ : Bool) => False) 0) ∧
+    (¬ NonemptyPrhlTriple 0 (fun i : Fin 0 => nomatch i) (fun i : Fin 0 => nomatch i) (fun (_ _ : Bool) => True) 0) := by
+  refine ⟨?_, ?_⟩
+  · exact ⟨id, id, fun _ => false, (fun _ _ h => h), (fun _ _ h => h), (fun i _ => nomatch i), Nat.le_refl 0⟩
+  · intro h; exact Nat.lt_irrefl 0 h.nonempty
 
 /-- **Rényi-`∞` Bad-Event Game-Hop Scaling (`prhl_upto_bad_renyi_inf_scaling`).**
 If `f₁, f₂` over shifted measure `c₁ : Dist n Dom` agree outside rare event `bad : Dom → Bool`,
@@ -1208,6 +1266,9 @@ end Dsig.Prelude.ProbabilisticRelationalHoare
   Dsig.Prelude.ProbabilisticRelationalHoare.prhl_cond_pointwise
   Dsig.Prelude.ProbabilisticRelationalHoare.qsum_fiber_partition
   Dsig.Prelude.ProbabilisticRelationalHoare.renyi_inf_of_bounded_fiber
+  Dsig.Prelude.ProbabilisticRelationalHoare.max_divergence_of_bounded_fiber
+  Dsig.Prelude.ProbabilisticRelationalHoare.tooth_renyi_bounded_fiber_normalization
+  Dsig.Prelude.ProbabilisticRelationalHoare.tooth_empty_dist_prhl_vacuous
   Dsig.Prelude.ProbabilisticRelationalHoare.prhl_upto_bad_renyi_inf_scaling
   Dsig.Prelude.ProbabilisticRelationalHoare.martingale_step_pythagoras
   Dsig.Prelude.ProbabilisticRelationalHoare.martingale_second_moment_bound

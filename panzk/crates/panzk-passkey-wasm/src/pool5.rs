@@ -49,8 +49,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Canonical magic header of a structured `DRGPOOL5` discovery memo plaintext inside `DRGDISC1`.
 pub const POOL5_MEMO_MAGIC: &[u8; 8] = b"DRGPM5\x01\0";
-/// Fixed prefix length of a [`Pool5DiscoveryMemo`] (`magic(8) || note_preimage(135) || leaf_idx(8)`).
+/// Pool-scope-bound magic header (`DRGPM5\x02\0 || pool_scope(32) || note_preimage(135) || leaf_idx(8)`).
+pub const POOL5_MEMO_MAGIC_SCOPED: &[u8; 8] = b"DRGPM5\x02\0";
+/// Fixed prefix length of a legacy [`Pool5DiscoveryMemo`] (`magic(8) || note_preimage(135) || leaf_idx(8)`).
 pub const POOL5_MEMO_FIXED_LEN: usize = 8 + POOL5_NOTE_PREIMAGE_LEN + 8;
+/// Fixed prefix length of a pool-scope-bound [`Pool5DiscoveryMemo`] (`magic(8) || pool_scope(32) || note_preimage(135) || leaf_idx(8)`).
+pub const POOL5_MEMO_SCOPED_FIXED_LEN: usize = 8 + 32 + POOL5_NOTE_PREIMAGE_LEN + 8;
 /// Exact encoded byte length of [`Pool5WalletDescriptor`] (`5 * 32 + 1,568 = 1,728 B`).
 pub const POOL5_DESCRIPTOR_LEN: usize = 32 * 5 + MLKEM1024_EK_BYTES;
 /// Exact encoded byte length of one [`QuadStep`] (`position(1) || siblings(3 * 32) = 97 B`).
@@ -259,6 +263,31 @@ impl Pool5DiscoveryMemo {
         Ok(out)
     }
 
+    pub fn decode_with_scope(bytes: &[u8]) -> Result<(Option<[u8; 32]>, Self), String> {
+        if bytes.len() >= POOL5_MEMO_SCOPED_FIXED_LEN && &bytes[0..8] == POOL5_MEMO_MAGIC_SCOPED {
+            let scope: [u8; 32] = bytes[8..40].try_into().unwrap();
+            let pre: &[u8; POOL5_NOTE_PREIMAGE_LEN] = bytes[40..40 + POOL5_NOTE_PREIMAGE_LEN]
+                .try_into()
+                .unwrap();
+            let note = DrgPool5Note::from_preimage(pre)
+                .ok_or_else(|| "invalid 135 B DRGPN5 note preimage in scoped memo".to_string())?;
+            let leaf_idx = u64::from_le_bytes(
+                bytes[40 + POOL5_NOTE_PREIMAGE_LEN..POOL5_MEMO_SCOPED_FIXED_LEN]
+                    .try_into()
+                    .unwrap(),
+            );
+            return Ok((
+                Some(scope),
+                Self {
+                    note,
+                    leaf_idx,
+                    app_metadata: bytes[POOL5_MEMO_SCOPED_FIXED_LEN..].to_vec(),
+                },
+            ));
+        }
+        Self::decode(bytes).map(|m| (None, m))
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < POOL5_MEMO_FIXED_LEN || &bytes[0..8] != POOL5_MEMO_MAGIC {
             return Err("malformed DRGPM5 note discovery memo".into());
@@ -279,6 +308,34 @@ impl Pool5DiscoveryMemo {
             app_metadata: bytes[POOL5_MEMO_FIXED_LEN..].to_vec(),
         })
     }
+}
+
+/// Encrypt a pool-scope-bound [`DrgPool5Note`] (`DRGPM5\x02\0`) into a serialized `DRGDISC2`
+/// FIPS 203 `ML-KEM-1024` + `TurboSHAKE256` Encrypt-then-MAC note-discovery envelope.
+pub fn seal_pool5_discovery_memo_scoped(
+    recipient_ek_1024: &[u8; MLKEM1024_EK_BYTES],
+    recipient_dir_id: &[u8; 32],
+    pool_scope: &[u8; 32],
+    note: &DrgPool5Note,
+    leaf_idx: u64,
+    app_metadata: &[u8],
+    encaps_seed: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let total = POOL5_MEMO_SCOPED_FIXED_LEN + app_metadata.len();
+    if total > MAX_NOTE_DISCOVERY_PLAINTEXT {
+        return Err(format!(
+            "DRGPOOL5 scoped discovery memo length {total} exceeds max {MAX_NOTE_DISCOVERY_PLAINTEXT}"
+        ));
+    }
+    let mut pt = Zeroizing::new(Vec::with_capacity(total));
+    pt.extend_from_slice(POOL5_MEMO_MAGIC_SCOPED);
+    pt.extend_from_slice(pool_scope);
+    pt.extend_from_slice(&note.preimage());
+    pt.extend_from_slice(&leaf_idx.to_le_bytes());
+    pt.extend_from_slice(app_metadata);
+    let env = seal_note_discovery_with_host_entropy(recipient_ek_1024, recipient_dir_id, &pt, encaps_seed)
+        .map_err(|e| format!("{e:?}"))?;
+    env.encode().map_err(|e| format!("{e:?}"))
 }
 
 /// Encrypt a [`DrgPool5Note`] (+ `leaf_idx` + optional `app_metadata`) into a serialized
@@ -688,6 +745,8 @@ impl WasmPool5Vault {
         let my_dir_id = self.custody.dir_id();
         let my_owner_root = self.owner_root();
         let mut discovered = Vec::new();
+        let mut seen_notes: std::collections::BTreeSet<(u64, [u8; 32], [u8; 32])> =
+            std::collections::BTreeSet::new();
         for (memo_index, raw) in envelopes.iter().enumerate() {
             // Fast-path ephemeral FMD hint pre-filter before full decoding or ML-KEM-1024 decapsulation.
             if raw.len() < NoteDiscoveryEnvelope::HEADER_BYTES || &raw[0..8] != NOTE_DISCOVERY_MAGIC {
@@ -708,9 +767,14 @@ impl WasmPool5Vault {
             let Ok(pt) = self.custody.open_note_discovery(&env) else {
                 continue;
             };
-            let Ok(memo) = Pool5DiscoveryMemo::decode(&pt) else {
+            let Ok((memo_scope, memo)) = Pool5DiscoveryMemo::decode_with_scope(&pt) else {
                 continue;
             };
+            if let Some(bound_scope) = memo_scope {
+                if !ct_eq_32(&bound_scope, pool_scope) {
+                    continue;
+                }
+            }
             let commitment = memo.note.commitment();
             let nullifier = if ct_eq_32(&memo.note.owner_root, &my_owner_root) {
                 pool5_nullifier(self.custody.sk_spend(), &commitment, memo.leaf_idx, pool_scope)
@@ -734,6 +798,9 @@ impl WasmPool5Vault {
             } else {
                 continue;
             };
+            if !seen_notes.insert((memo.leaf_idx, commitment, nullifier)) {
+                continue;
+            }
             discovered.push(DiscoveredPool5Note {
                 memo_index,
                 note: memo.note,

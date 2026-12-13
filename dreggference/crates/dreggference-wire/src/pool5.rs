@@ -677,10 +677,13 @@ impl<D: AsRef<[u8]>> Pool5State<D> {
             || is_zero_32(arr32(b, pool5_off::POOL_ID))
             || is_zero_32(arr32(b, pool5_off::CLUSTER_GENESIS))
             || is_zero_32(arr32(b, pool5_off::VERIFIER_PROGRAM))
-            || is_zero_32(arr32(b, pool5_off::SPEND_VK_DIGEST))
-            || is_zero_32(arr32(b, pool5_off::CORECEIPT_FILL_VK_DIGEST))
-            || is_zero_32(arr32(b, pool5_off::PAYWORD_VK_DIGEST))
-            || is_zero_32(arr32(b, pool5_off::JOINSPLIT_VK_DIGEST))
+            || check_pool5_vk_digests(
+                arr32(b, pool5_off::SPEND_VK_DIGEST),
+                arr32(b, pool5_off::CORECEIPT_FILL_VK_DIGEST),
+                arr32(b, pool5_off::PAYWORD_VK_DIGEST),
+                arr32(b, pool5_off::JOINSPLIT_VK_DIGEST),
+            )
+            .is_err()
             || b[pool5_off::RESERVED] != 0
         {
             return None;
@@ -2074,10 +2077,21 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn lean_emitted_pool5_wprg_parity_when_artifact_provided() {
-        let Ok(path) = std::env::var("POOL5_LEAN_WPRG_PATH") else {
-            return;
+        use std::io::Read;
+        let wprg = match std::env::var("POOL5_LEAN_WPRG_PATH") {
+            Ok(path) => std::fs::read(&path).expect("read POOL5_LEAN_WPRG_PATH"),
+            Err(_) => {
+                // Always verify against the embedded Lean-emitted depth-12 `pool5_spend_d12.wprg.gz`
+                // artifact by default so routine CI/test runs NEVER silently skip depth-12 parity.
+                let mut dec = flate2::read::GzDecoder::new(
+                    include_bytes!("../artifacts/pool5_spend_d12.wprg.gz").as_slice(),
+                );
+                let mut buf = Vec::new();
+                dec.read_to_end(&mut buf)
+                    .expect("decompress embedded pool5_spend_d12.wprg.gz");
+                buf
+            }
         };
-        let wprg = std::fs::read(&path).expect("read POOL5_LEAN_WPRG_PATH");
 
         let sk0 = [0x12u8; 32];
         let sk1 = [0x21u8; 32];
@@ -2135,7 +2149,7 @@ mod tests {
         let (stmt1, trace1) = wit_private.build_statement_and_trace().unwrap();
         assert_eq!(stmt1.pub_asset, [0u8; 32]);
         let rows1 = check_wprg_v1_all_rows_sat(&wprg, &trace1);
-        assert_eq!(rows1, 12_067);
+        assert_eq!(rows1, 12_078);
 
         // Case 2: 1 real + 1 dummy input (with distinct asset & huge amount ignored!), pub_out = 400.
         let dummy_path = alloc::vec![
@@ -2177,7 +2191,17 @@ mod tests {
         let (stmt2, trace2) = wit_dummy_pub.build_statement_and_trace().unwrap();
         assert_eq!(stmt2.pub_asset, asset);
         let rows2 = check_wprg_v1_all_rows_sat(&wprg, &trace2);
-        assert_eq!(rows2, 12_067);
+        assert_eq!(rows2, 12_078);
+
+        // Negative tooth: mutating `nf1 = nf0` in depth-12 trace MUST violate Lean WPRG rows!
+        let mut forged_d12 = trace1.clone();
+        for k in 0..4 {
+            forged_d12[12 + k] = forged_d12[8 + k];
+        }
+        assert!(
+            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &forged_d12)).is_err(),
+            "depth-12 Lean Pool5Spend WPRG must reject nf0 == nf1"
+        );
 
         // Negative tooth: standard Pool5Spend MUST reject non-zero app_tag (1-Note-1-Nullifier Law)!
         let mut typed_wit = wit_dummy_pub;
@@ -2421,5 +2445,43 @@ mod tests {
             std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&spend_wprg, &forged_spend_trace)).is_err(),
             "Lean Pool5Spend WPRG must reject nf0 == nf1"
         );
+    }
+
+    #[test]
+    fn pool5_state_load_enforces_vk_distinctness_invariant() {
+        let params = Pool5Params {
+            pool_id: [0x11; 32],
+            cluster_genesis: [0x22; 32],
+            verifier_program: [0x33; 32],
+            spend_vk_digest: [0x44; 32],
+            coreceipt_fill_vk_digest: [0x55; 32],
+            payword_vk_digest: [0x66; 32],
+            joinsplit_vk_digest: [0x77; 32],
+            depth: POOL5_QUAD_DEPTH as u8,
+            bump: 254,
+            min_security_tier: ZK_RECEIPT_TIER_STANDARD128,
+        };
+        let mut raw = alloc::vec![0u8; POOL5_STATE_LEN];
+        Pool5State::init(&mut raw[..], &params).expect("valid Pool5State::init");
+        assert!(Pool5State::load(&raw[..]).is_some());
+
+        // Pairwise aliasing any two VK digests in serialized state MUST be rejected by `Pool5State::load`.
+        let vk_offsets = [
+            pool5_off::SPEND_VK_DIGEST,
+            pool5_off::CORECEIPT_FILL_VK_DIGEST,
+            pool5_off::PAYWORD_VK_DIGEST,
+            pool5_off::JOINSPLIT_VK_DIGEST,
+        ];
+        for i in 0..vk_offsets.len() {
+            for j in (i + 1)..vk_offsets.len() {
+                let mut corrupted = raw.clone();
+                let src = corrupted[vk_offsets[i]..vk_offsets[i] + 32].to_vec();
+                corrupted[vk_offsets[j]..vk_offsets[j] + 32].copy_from_slice(&src);
+                assert!(
+                    Pool5State::load(&corrupted[..]).is_none(),
+                    "Pool5State::load must reject aliased VK digests ({i}, {j})"
+                );
+            }
+        }
     }
 }

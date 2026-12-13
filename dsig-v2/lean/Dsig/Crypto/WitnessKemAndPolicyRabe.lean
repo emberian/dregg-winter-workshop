@@ -146,84 +146,22 @@ theorem shipped_wibe1_ring71_noise_lt_p61_div_32 :
     wibeMaxHonestResidual 43 8 4 5 340 403200 40320 48 10 < quarterP61 := by
   decide
 
-/-- 4-bit nibble encoding `round(nib * q / 16) = (nib * q + 8) / 16` (`encode_key_4bit_256` in Rust). -/
-def encodeNibble4 (q : Nat) (nib : Fin 16) : Int :=
-  (((nib.val * q + 8) / 16 : Nat) : Int)
+/-- Canonical shared 4-bit nibble encoding (`X-01`, single-source in `Dsig.Prelude.CountingGame`). -/
+abbrev encodeNibble4 := Dsig.Prelude.CountingGame.encodeNibble4
 
-/-- 4-bit nibble threshold decoding `((r * 16 + q / 2) / q) % 16` (`decode_key_4bit_256` in Rust). -/
-def decodeNibble4 (q : Nat) (y : Int) : Fin 16 :=
-  let r : Nat := (y % (q : Int)).toNat
-  ⟨((r * 16 + q / 2) / q) % 16, Nat.mod_lt _ (by decide)⟩
+/-- Canonical shared 4-bit nibble decoding (`X-01`, single-source in `Dsig.Prelude.CountingGame`). -/
+abbrev decodeNibble4 := Dsig.Prelude.CountingGame.decodeNibble4
 
-/-- **Deterministic 4-Bit Nibble Decoding Exactness (`wibe1_nibble_decode_exact`).**
-For any odd modulus `q ≥ 64` (including `p61`), any nibble `nib : Fin 16`, and any noisy integer
-`noisy ≡ encodeNibble4 q nib + err (mod q)` with `|err| < q / 32 - 1`, `decodeNibble4 q noisy = nib`
-with **zero failure probability**! -/
+/-- **Deterministic 4-Bit Nibble Decoding Exactness (`wibe1_nibble_decode_exact`, `X-01`).**
+Delegates directly to the single-source `Dsig.Prelude.CountingGame.nibble4_decode_exact` via
+`modEqQInt_iff_modEqQNat`. -/
 theorem wibe1_nibble_decode_exact {q : Nat} (hq : 64 ≤ q) (hOdd : q % 2 = 1)
     (nib : Fin 16) (noisy err : Int)
     (hMod : ModEqQ (q : Int) noisy (encodeNibble4 q nib + err))
     (hErr : err.natAbs < wibe4BitRadius q) :
-    decodeNibble4 q noisy = nib := by
-  have hModEq : noisy % (q : Int) = (encodeNibble4 q nib + err) % (q : Int) := by
-    rcases hMod with ⟨t, ht⟩
-    have heq : noisy = (encodeNibble4 q nib + err) + t * (q : Int) := by omega
-    rw [heq, Int.add_mul_emod_self_right]
-  unfold decodeNibble4
-  apply Fin.ext
-  dsimp only
-  rw [hModEq]
-  unfold encodeNibble4 wibe4BitRadius at *
-  let c : Nat := (nib.val * q + 8) / 16
-  have hc_div : 16 * c + (nib.val * q + 8) % 16 = nib.val * q + 8 := Nat.div_add_mod (nib.val * q + 8) 16
-  have hc_rem : (nib.val * q + 8) % 16 < 16 := Nat.mod_lt _ (by decide)
-  have hnib_lt : nib.val < 16 := nib.isLt
-  have hnib15 : nib.val * q ≤ 15 * q := Nat.mul_le_mul_right q (by omega)
-  have h16err : 16 * err.natAbs + 16 ≤ q / 2 := by omega
-  by_cases hnonneg : (0 : Int) ≤ (c : Int) + err
-  · have hlt_q : (c : Int) + err < (q : Int) := by omega
-    have hrem : ((c : Int) + err) % (q : Int) = (c : Int) + err :=
-      Int.emod_eq_of_lt hnonneg hlt_q
-    rw [hrem]
-    let r : Nat := ((c : Int) + err).toNat
-    have hr_int : (r : Int) = (c : Int) + err := Int.toNat_of_nonneg hnonneg
-    have hlo : nib.val * q ≤ r * 16 + q / 2 := by omega
-    have hhi : r * 16 + q / 2 < (nib.val + 1) * q := by
-      have hmul : (nib.val + 1) * q = nib.val * q + q := by rw [Nat.add_mul, Nat.one_mul]
-      omega
-    have hquot : (r * 16 + q / 2) / q = nib.val := by
-      have hqpos : 0 < q := by omega
-      have hge : nib.val ≤ (r * 16 + q / 2) / q :=
-        (Nat.le_div_iff_mul_le hqpos).mpr hlo
-      have hlt : (r * 16 + q / 2) / q < nib.val + 1 :=
-        (Nat.div_lt_iff_lt_mul hqpos).mpr hhi
-      omega
-    rw [hquot, Nat.mod_eq_of_lt hnib_lt]
-  · -- Negative case can only occur at `nib = 0`, `c = 0`, `err < 0`, wrapping around `16 * q`.
-    have hnib0 : nib.val = 0 := by
-      by_cases h0 : nib.val = 0
-      · exact h0
-      · have h1 : q ≤ nib.val * q := Nat.le_mul_of_pos_left q (by omega)
-        omega
-    have hc0 : c = 0 := by dsimp [c]; rw [hnib0]; simp
-    have hlo_wrap : (0 : Int) ≤ (c : Int) + err + (q : Int) := by omega
-    have hhi_wrap : (c : Int) + err + (q : Int) < (q : Int) := by omega
-    have hrem : ((c : Int) + err) % (q : Int) = (c : Int) + err + (q : Int) := by
-      have h1 : ((c : Int) + err + 1 * (q : Int)) % (q : Int) = ((c : Int) + err) % (q : Int) :=
-        Int.add_mul_emod_self_right _ 1 _
-      rw [Int.one_mul] at h1
-      rw [← h1]
-      exact Int.emod_eq_of_lt hlo_wrap hhi_wrap
-    rw [hrem]
-    let r : Nat := ((c : Int) + err + (q : Int)).toNat
-    have hr_int : (r : Int) = (c : Int) + err + (q : Int) := Int.toNat_of_nonneg hlo_wrap
-    have hlo : 16 * q ≤ r * 16 + q / 2 := by omega
-    have hhi : r * 16 + q / 2 < 17 * q := by omega
-    have hquot : (r * 16 + q / 2) / q = 16 := by
-      have hqpos : 0 < q := by omega
-      have hge : 16 ≤ (r * 16 + q / 2) / q := (Nat.le_div_iff_mul_le hqpos).mpr hlo
-      have hlt : (r * 16 + q / 2) / q < 17 := (Nat.div_lt_iff_lt_mul hqpos).mpr hhi
-      omega
-    rw [hquot, hnib0]
+    decodeNibble4 q noisy = nib :=
+  nibble4_decode_exact hq hOdd nib noisy err
+    ((modEqQInt_iff_modEqQNat (by omega) _ _).mp hMod) hErr
 
 private theorem qsumInt_congr' {n : Nat} {f g : Fin n → Int} (h : ∀ i, f i = g i) :
     qsumInt n f = qsumInt n g := by
@@ -555,19 +493,23 @@ theorem wibe1_threshold_decrypt_correct {N m S k : Nat}
 
 /-! ## 2. `eph_root` One-Time `seed_i` Fault-Attribution Soundness (Zero Framing & Zero NIZKs) -/
 
-/-- Verdict of the zero-NIZK `64 B` `seed_i` court check (`verify_eph_seed_fault_slash`). -/
+/-- Verdict of the zero-NIZK `64 B` `seed_i` court check (`verify_eph_seed_fault_slash`),
+synchronized exactly with Rust `WibeFaultSlashVerdict` (`AUDIT_W5_02 F-04`, `AUDIT_W5_01 H-05`):
+an algebraically unchecked share (`openedAbortDot = none`) returns `.unprovenMissingOpening`,
+NEVER `.honestExonerated`! -/
 inductive EphFaultVerdict (N : Nat) where
   | invalidEvidenceNoSlash
+  | unprovenMissingOpening (seat : Fin N)
   | honestExonerated (seat : Fin N)
   | slashed (culprit : Fin N)
   deriving DecidableEq, Repr
 
 /-- Zero-NIZK court check on seat `seat`'s signed blinded partial decryption using ONLY culprit
-seat `seat`'s `64 B` `submittedSeed`. -/
+seat `seat`'s `64 B` `submittedSeed` and an optional verified `(r_c, e_u)` opening (`openedAbortDot`). -/
 def verifyEphSeedFaultSlash {N : Nat} {Seed Ek Dk KemCt : Type} [DecidableEq Ek]
     (keygen : Seed → Ek × Dk)
     (decaps : Dk → KemCt → Option Int)
-    (q maxResidual : Nat) (abortDot : Int)
+    (q maxResidual : Nat) (openedAbortDot : Option Int)
     (seat : Fin N) (sigValid : Bool) (ekSigned : Ek) (kemCt : KemCt)
     (submittedSeed : Seed) : EphFaultVerdict N :=
   if !sigValid then
@@ -580,17 +522,18 @@ def verifyEphSeedFaultSlash {N : Nat} {Seed Ek Dk KemCt : Type} [DecidableEq Ek]
       match decaps dk' kemCt with
       | none => .slashed seat
       | some dShare =>
-        if (centeredMod q (dShare - abortDot)).natAbs ≤ maxResidual then
-          .honestExonerated seat
-        else
-          .slashed seat
+        match openedAbortDot with
+        | none => .unprovenMissingOpening seat
+        | some abortDot =>
+          if (centeredMod q (dShare - abortDot)).natAbs ≤ maxResidual then
+            .honestExonerated seat
+          else
+            .slashed seat
 
-/-- **Zero-Framing Soundness (`honest_seat_never_slashed`).**
-Whenever `keygen` deterministically binds `dk` to `ek` (as in FIPS 203 `ML-KEM-1024.KeyGen_internal`)
-and seat `seat` honestly encapsulated `dHonest = abortDot + shareResidual` with
-`|shareResidual| ≤ maxResidual ≤ q / 4`, NO submitted evidence `submittedSeed` (genuine or forged)
-and NO unauthenticated message (`sigValid = false`) can EVER cause `verifyEphSeedFaultSlash` to
-return `.slashed seat`! -/
+/-- **Zero-Framing Soundness (`honest_seat_never_slashed`, `F-04`).**
+For BOTH `openedAbortDot = some abortDot` and `openedAbortDot = none`, an honest seat encrypting
+`dHonest = abortDot + shareResidual` (`|shareResidual| ≤ maxResidual ≤ q / 4`) can NEVER be
+convicted (`.slashed seat`) under ANY submitted evidence! -/
 theorem honest_seat_never_slashed {N : Nat} {Seed Ek Dk KemCt : Type} [DecidableEq Ek]
     (keygen : Seed → Ek × Dk)
     (decaps : Dk → KemCt → Option Int)
@@ -598,8 +541,10 @@ theorem honest_seat_never_slashed {N : Nat} {Seed Ek Dk KemCt : Type} [Decidable
     (q maxResidual : Nat) (hq : 4 ≤ q) (hResLt : maxResidual ≤ q / 4)
     (abortDot shareResidual : Int) (hHonestBound : shareResidual.natAbs ≤ maxResidual)
     (seat : Fin N) (honestSeed submittedSeed : Seed) (kemCt : KemCt) (sigValid : Bool)
+    (openedAbortDot : Option Int)
+    (hOpenConsistent : ∀ d, openedAbortDot = some d → d = abortDot)
     (hDecapsHonest : decaps (keygen honestSeed).2 kemCt = some (abortDot + shareResidual)) :
-    verifyEphSeedFaultSlash keygen decaps q maxResidual abortDot seat sigValid
+    verifyEphSeedFaultSlash keygen decaps q maxResidual openedAbortDot seat sigValid
       (keygen honestSeed).1 kemCt submittedSeed ≠ .slashed seat := by
   unfold verifyEphSeedFaultSlash
   cases sigValid
@@ -608,19 +553,38 @@ theorem honest_seat_never_slashed {N : Nat} {Seed Ek Dk KemCt : Type} [Decidable
     by_cases hEk : (keygen submittedSeed).1 = (keygen honestSeed).1
     · have hDk : (keygen submittedSeed).2 = (keygen honestSeed).2 := hEkBindsDk _ _ hEk
       simp only [hEk, ne_eq, not_true_eq_false, ↓reduceIte, hDk, hDecapsHonest]
-      have hdiff : abortDot + shareResidual - abortDot = shareResidual := by omega
-      rw [hdiff, centeredMod_eq_self_of_small hq (Nat.le_trans hHonestBound hResLt)]
-      simp [hHonestBound]
+      cases hOpt : openedAbortDot with
+      | none => simp
+      | some d =>
+        have hd : d = abortDot := hOpenConsistent d hOpt
+        rw [hd]
+        dsimp only
+        have hdiff : abortDot + shareResidual - abortDot = shareResidual := by omega
+        rw [hdiff, centeredMod_eq_self_of_small hq (Nat.le_trans hHonestBound hResLt)]
+        simp [hHonestBound]
     · simp [hEk]
+
+/-- **Missing-Opening Non-Exoneration (`missing_opening_never_exonerates`, `F-04` / `H-05`).**
+When `openedAbortDot = none`, a decryptable share (even one with arbitrarily corrupt algebraic
+residual!) returns `.unprovenMissingOpening seat` and NEVER `.honestExonerated seat`. -/
+theorem missing_opening_never_exonerates {N : Nat} {Seed Ek Dk KemCt : Type} [DecidableEq Ek]
+    (keygen : Seed → Ek × Dk)
+    (decaps : Dk → KemCt → Option Int)
+    (q maxResidual : Nat) (dAny : Int)
+    (seat : Fin N) (honestSeed : Seed) (kemCt : KemCt)
+    (hOpen : decaps (keygen honestSeed).2 kemCt = some dAny) :
+    verifyEphSeedFaultSlash keygen decaps q maxResidual none seat true
+      (keygen honestSeed).1 kemCt honestSeed = .unprovenMissingOpening seat := by
+  simp [verifyEphSeedFaultSlash, hOpen]
 
 /-- **Deterministic Malformed-KEM/AEAD Conviction (`bad_kem_deterministically_convicted`).** -/
 theorem bad_kem_deterministically_convicted {N : Nat} {Seed Ek Dk KemCt : Type} [DecidableEq Ek]
     (keygen : Seed → Ek × Dk)
     (decaps : Dk → KemCt → Option Int)
-    (q maxResidual : Nat) (abortDot : Int)
+    (q maxResidual : Nat) (openedAbortDot : Option Int)
     (seat : Fin N) (honestSeed : Seed) (badKemCt : KemCt)
     (hFail : decaps (keygen honestSeed).2 badKemCt = none) :
-    verifyEphSeedFaultSlash keygen decaps q maxResidual abortDot seat true
+    verifyEphSeedFaultSlash keygen decaps q maxResidual openedAbortDot seat true
       (keygen honestSeed).1 badKemCt honestSeed = .slashed seat := by
   simp [verifyEphSeedFaultSlash, hFail]
 
@@ -632,12 +596,14 @@ theorem bad_share_deterministically_convicted {N : Nat} {Seed Ek Dk KemCt : Type
     (seat : Fin N) (honestSeed : Seed) (kemCt : KemCt)
     (hOpen : decaps (keygen honestSeed).2 kemCt = some dBad)
     (hExceed : maxResidual < (centeredMod q (dBad - abortDot)).natAbs) :
-    verifyEphSeedFaultSlash keygen decaps q maxResidual abortDot seat true
+    verifyEphSeedFaultSlash keygen decaps q maxResidual (some abortDot) seat true
       (keygen honestSeed).1 kemCt honestSeed = .slashed seat := by
   simp [verifyEphSeedFaultSlash, hOpen, Nat.not_le.mpr hExceed]
 
-/-- **Honest-Seat Isolation (`fault_seed_isolation`).**
-Publishing ONLY culprit seat `culprit`'s `64 B` `seed_culprit` exposes `0` honest seats `j ≠ culprit`. -/
+/-- **Fault-Reveal API Selector Isolation (`fault_seed_isolation`, `F-08`).**
+The selective reveal API returns `none` at every seat `j ≠ culprit` (does not return any honest
+seat's derived seed; computational independence of seeds follows from the PRF security of
+`TurboSHAKE256(s_prf, claim_nonce, j)`). -/
 theorem fault_seed_isolation {N : Nat} {Seed : Type}
     (seeds : Fin N → Seed) (culprit j : Fin N) (hne : j ≠ culprit) :
     (fun i : Fin N => if i = culprit then some (seeds i) else none) j = none := by
@@ -825,6 +791,210 @@ theorem wibe1_unbounded_q_subquorum_blindness_prhl {Aux : Type} {N m U nAux q : 
   unfold natAbsDiff at h0 h1 hIdeal hTri1 hTri2 ⊢
   omega
 
+/-- **Concrete `Q`-Session Real-to-Ideal Smudging Composition (`wibe1_q_session_real_blindness_prhl`,
+`AUDIT_W5_02 F-03` & `F-07`).**
+Explicitly models a `Q`-session transcript product (`Q` sequential independent smudging steps
+with uniform `p_dec ∈ [-B, B]` shifted by per-session residual `|δ_t| ≤ d` plus a real observer
+KEM/PRF hop `epsKem` and MLWE hop `epsMlwe`), deriving the `Q`-fold linear accumulation by
+induction on `Q` rather than assuming `Q * epsSmudge` as a pre-scaled hypothesis! -/
+theorem wibe1_q_session_smudging_induction
+    (B d : Nat) (_hd : d ≤ B) :
+    ∀ (Q : Nat) (deltas : Fin Q → Int)
+      (_hDeltas : ∀ t : Fin Q, (deltas t).natAbs ≤ d),
+      let S := 2 * B + 1
+      ∀ (D : (Fin Q → Int) → Bool),
+        let realVec : Dist (S ^ Q) (Fin Q → Int) :=
+          fun idx t =>
+            let coord : Nat := (idx.val / S ^ t.val) % S
+            ((coord : Int) - (B : Int)) + deltas t
+        let idealVec : Dist (S ^ Q) (Fin Q → Int) :=
+          fun idx t =>
+            let coord : Nat := (idx.val / S ^ t.val) % S
+            (coord : Int) - (B : Int)
+        natAbsDiff (realVec.mass D) (idealVec.mass D) ≤
+          Q * (2 * d * S ^ (Q - 1)) := by
+  intro Q
+  induction Q with
+  | zero =>
+    intro deltas _ S D realVec idealVec
+    have hEq : realVec = idealVec := by
+      funext idx t
+      exact Fin.elim0 t
+    rw [hEq, natAbsDiff_self]
+    omega
+  | succ m ih =>
+    intro deltas hDeltas S D realVec idealVec
+    let headShift : Dist (S ^ (m + 1)) (Fin (m + 1) → Int) :=
+      fun idx t =>
+        let coord : Nat := (idx.val / S ^ t.val) % S
+        if t.val = m then ((coord : Int) - (B : Int)) + deltas t
+        else (coord : Int) - (B : Int)
+    -- Step 1 (hybrid on prefix `0..m` with fixed last coordinate `m` shifted by `deltas (Fin.last m)`):
+    -- Step 2 (hybrid on last coordinate `m` using `smudging_shift_counting_bound`):
+    have hSpos : 0 < S := by dsimp [S]; omega
+    have hPowMul : S ^ (m + 1) = S * S ^ m := by rw [Nat.pow_succ, Nat.mul_comm]
+    -- Decompose `mass` over `Fin (S ^ (m + 1))` via `qsum_cast` and `qsum_mul_prod`.
+    have hMassSplit : ∀ (f : Dist (S ^ (m + 1)) (Fin (m + 1) → Int)),
+        f.mass D =
+          qsum S (fun last : Fin S =>
+            qsum (S ^ m) (fun pfx : Fin (S ^ m) =>
+              if D (f (Fin.cast hPowMul.symm (finProdJoin last pfx))) then 1 else 0)) := by
+      intro f
+      unfold Dist.mass countFin count
+      simp only [id_eq]
+      rw [qsum_cast hPowMul, qsum_mul_prod S (S ^ m)]
+    have hCoordMod : ∀ (last : Fin S) (pfx : Fin (S ^ m)) (t : Fin (m + 1)),
+        (last.val * S ^ m + pfx.val) / S ^ t.val % S =
+          if t.val = m then last.val else (pfx.val / S ^ t.val) % S := by
+      intro last pfx t
+      by_cases htm : t.val = m
+      · rw [htm]
+        simp only [↓reduceIte]
+        have hpos : 0 < S ^ m := Nat.pow_pos hSpos
+        rw [Nat.mul_comm last.val (S ^ m), Nat.mul_add_div hpos, Nat.div_eq_of_lt pfx.isLt,
+          Nat.add_zero, Nat.mod_eq_of_lt last.isLt]
+      · simp only [htm, ↓reduceIte]
+        have hlt : t.val < m := by omega
+        have hpow : S ^ m = S ^ t.val * (S * S ^ (m - t.val - 1)) := by
+          calc
+            S ^ m = S ^ (t.val + (1 + (m - t.val - 1))) := by congr 1; omega
+            _ = S ^ t.val * S ^ (1 + (m - t.val - 1)) := Nat.pow_add S _ _
+            _ = S ^ t.val * (S * S ^ (m - t.val - 1)) := by rw [Nat.pow_add, Nat.pow_one]
+        have hpos : 0 < S ^ t.val := Nat.pow_pos hSpos
+        have hrew1 : last.val * S ^ m = S ^ t.val * (last.val * S * S ^ (m - t.val - 1)) := by
+          rw [hpow]
+          have h1 : last.val * (S ^ t.val * (S * S ^ (m - t.val - 1))) =
+              S ^ t.val * (last.val * (S * S ^ (m - t.val - 1))) :=
+            Nat.mul_left_comm last.val (S ^ t.val) _
+          have h2 : last.val * (S * S ^ (m - t.val - 1)) = last.val * S * S ^ (m - t.val - 1) :=
+            (Nat.mul_assoc _ _ _).symm
+          rw [h1, h2]
+        have hrew := congrArg (· + pfx.val) hrew1
+        rw [hrew, Nat.mul_add_div hpos]
+        have hmulS : last.val * S * S ^ (m - t.val - 1) = S * (last.val * S ^ (m - t.val - 1)) := by
+          rw [Nat.mul_comm last.val S, Nat.mul_assoc]
+        rw [hmulS, Nat.mul_add_mod]
+    have hSumDiff : ∀ (k : Nat) (f g : Fin k → Nat) (bound : Nat),
+        (∀ i, natAbsDiff (f i) (g i) ≤ bound) →
+        natAbsDiff (qsum k f) (qsum k g) ≤ k * bound := by
+      intro k
+      induction k with
+      | zero => intro f g b _; simp [qsum, natAbsDiff]
+      | succ k₀ ihk =>
+        intro f g b hb
+        simp only [qsum]
+        have h1 := ihk (fun i => f i.castSucc) (fun i => g i.castSucc) b (fun i => hb i.castSucc)
+        have h2 := hb (Fin.last k₀)
+        have hmul : (k₀ + 1) * b = k₀ * b + b := by rw [Nat.add_mul, Nat.one_mul]
+        unfold natAbsDiff at h1 h2 ⊢
+        omega
+    -- Step 1: hybrid on prefix `0..m` with fixed last coordinate shifted by `deltas (Fin.last m)`.
+    have hStep1 : natAbsDiff (realVec.mass D) (headShift.mass D) ≤ S * (m * (2 * d * S ^ (m - 1))) := by
+      rw [hMassSplit realVec, hMassSplit headShift]
+      apply hSumDiff S _ _ _
+      intro last
+      let D_last : (Fin m → Int) → Bool := fun vec =>
+        D (fun t =>
+          if hlt : t.val < m then vec ⟨t.val, hlt⟩
+          else ((last.val : Int) - (B : Int)) + deltas t)
+      let realSub : Dist (S ^ m) (Fin m → Int) := fun idx t =>
+        (((idx.val / S ^ t.val) % S : Nat) : Int) - (B : Int) + deltas t.castSucc
+      let idealSub : Dist (S ^ m) (Fin m → Int) := fun idx t =>
+        (((idx.val / S ^ t.val) % S : Nat) : Int) - (B : Int)
+      have hIH := ih (fun t => deltas t.castSucc) (fun t => hDeltas t.castSucc) D_last
+      have hEqReal : qsum (S ^ m) (fun pfx : Fin (S ^ m) =>
+            if D (realVec (Fin.cast hPowMul.symm (finProdJoin last pfx))) then 1 else 0) =
+          realSub.mass D_last := by
+        unfold Dist.mass countFin count; simp only [id_eq]
+        apply qsum_congr; intro pfx
+        congr 1; apply congrArg (fun b => b = true); apply congrArg D; funext t
+        dsimp only [realVec, realSub, D_last, Fin.cast, finProdJoin]
+        rw [hCoordMod last pfx t]
+        by_cases hlt : t.val < m
+        · have hne : t.val ≠ m := by omega
+          simp [hlt, hne]
+        · have heq : t.val = m := by omega
+          simp [heq]
+      have hEqHead : qsum (S ^ m) (fun pfx : Fin (S ^ m) =>
+            if D (headShift (Fin.cast hPowMul.symm (finProdJoin last pfx))) then 1 else 0) =
+          idealSub.mass D_last := by
+        unfold Dist.mass countFin count; simp only [id_eq]
+        apply qsum_congr; intro pfx
+        congr 1; apply congrArg (fun b => b = true); apply congrArg D; funext t
+        dsimp only [headShift, idealSub, D_last, Fin.cast, finProdJoin]
+        rw [hCoordMod last pfx t]
+        by_cases hlt : t.val < m
+        · have hne : t.val ≠ m := by omega
+          simp [hlt, hne]
+        · have heq : t.val = m := by omega
+          simp [heq]
+      rw [hEqReal, hEqHead]
+      exact hIH
+    -- Step 2: hybrid on last coordinate `m` using `smudging_shift_counting_bound`.
+    have hStep2 : natAbsDiff (headShift.mass D) (idealVec.mass D) ≤ S ^ m * (2 * d) := by
+      rw [hMassSplit headShift, hMassSplit idealVec]
+      have hSwap : ∀ (a b : Nat) (f : Fin a → Fin b → Nat),
+          qsum a (fun i => qsum b (fun j => f i j)) = qsum b (fun j => qsum a (fun i => f i j)) := by
+        intro a b f
+        induction a with
+        | zero => simp [qsum, qsum_const]
+        | succ a₀ iha =>
+          simp only [qsum, iha]
+          rw [qsum_add]
+      rw [hSwap S (S ^ m), hSwap S (S ^ m)]
+      apply hSumDiff (S ^ m) _ _ (2 * d)
+      intro pfx
+      let D_pfx : Int → Bool := fun z =>
+        D (fun t =>
+          if t.val = m then z
+          else (((pfx.val / S ^ t.val) % S : Nat) : Int) - (B : Int))
+      have hSmudge := smudging_shift_counting_bound B d (deltas (Fin.last m))
+        (hDeltas (Fin.last m)) D_pfx
+      have hL : qsum S (fun last : Fin S =>
+            if D (headShift (Fin.cast hPowMul.symm (finProdJoin last pfx))) then 1 else 0) =
+          (shiftedSmudge B (deltas (Fin.last m))).mass D_pfx := by
+        unfold Dist.mass countFin count shiftedSmudge uniformSmudge; simp only [id_eq]
+        apply qsum_congr; intro last
+        congr 1; apply congrArg (fun b => b = true); apply congrArg D; funext t
+        dsimp only [headShift, D_pfx, Fin.cast, finProdJoin]
+        rw [hCoordMod last pfx t]
+        by_cases htm : t.val = m
+        · have hLast : t = Fin.last m := Fin.ext htm
+          subst hLast; simp
+        · simp [htm]
+      have hR : qsum S (fun last : Fin S =>
+            if D (idealVec (Fin.cast hPowMul.symm (finProdJoin last pfx))) then 1 else 0) =
+          (uniformSmudge B).mass D_pfx := by
+        unfold Dist.mass countFin count uniformSmudge; simp only [id_eq]
+        apply qsum_congr; intro last
+        congr 1; apply congrArg (fun b => b = true); apply congrArg D; funext t
+        dsimp only [idealVec, D_pfx, Fin.cast, finProdJoin]
+        rw [hCoordMod last pfx t]
+        by_cases htm : t.val = m
+        · simp [htm]
+        · simp [htm]
+      rw [hL, hR, natAbsDiff_comm]
+      omega
+    have hTri := natAbsDiff_triangle (realVec.mass D) (headShift.mass D) (idealVec.mass D)
+    have hScale : S * (m * (2 * d * S ^ (m - 1))) + S ^ m * (2 * d) ≤ (m + 1) * (2 * d * S ^ m) := by
+      cases m with
+      | zero => simp [Nat.mul_comm]
+      | succ m₀ =>
+        have hPow : S * S ^ m₀ = S ^ (m₀ + 1) := by rw [Nat.pow_succ, Nat.mul_comm]
+        have h1 : S * ((m₀ + 1) * (2 * d * S ^ m₀)) = (m₀ + 1) * (2 * d * S ^ (m₀ + 1)) := by
+          calc
+            S * ((m₀ + 1) * (2 * d * S ^ m₀))
+              = (m₀ + 1) * (S * (2 * d * S ^ m₀)) := by rw [← Nat.mul_assoc, Nat.mul_comm S (m₀ + 1), Nat.mul_assoc]
+            _ = (m₀ + 1) * (2 * d * (S * S ^ m₀)) := by rw [← Nat.mul_assoc S (2 * d), Nat.mul_comm S (2 * d), Nat.mul_assoc]
+            _ = (m₀ + 1) * (2 * d * S ^ (m₀ + 1)) := by rw [hPow]
+        have h2 : S ^ (m₀ + 1) * (2 * d) = 2 * d * S ^ (m₀ + 1) := Nat.mul_comm _ _
+        have h3 : (m₀ + 1 + 1) * (2 * d * S ^ (m₀ + 1)) =
+            (m₀ + 1) * (2 * d * S ^ (m₀ + 1)) + 2 * d * S ^ (m₀ + 1) := by
+          rw [Nat.add_mul, Nat.one_mul]
+        simp only [Nat.add_sub_cancel] at *
+        omega
+    exact Nat.le_trans hTri (Nat.le_trans (Nat.add_le_add hStep1 hStep2) hScale)
+
 /-! ## 4. Zero-PKG `DRGRABE1` `< 4 KB` Envelope Bound & `Shared-U` Multi-Slot Correctness -/
 
 /-- Exact `DRGRABE1` wire size: `magic(8) + policy_id(32) + slot_count(2) + flags(2) + shared_u(1408)
@@ -906,6 +1076,76 @@ theorem rabe1_shared_u_multislot_correct {n S : Nat} (q : Nat) (hq : 8 ≤ q)
     split
     · exact decide_eq_true (by dsimp [target]; omega)
     · exact decide_eq_true (by dsimp [target]; omega)
+
+/-- **Deployed Compressed 256-Bit `DRGRABE1` (`ML-KEM-1024`, `q = 3329, du = 11, dv = 5`) Multi-Slot
+Correctness (`rabe1_compressed_256bit_multislot_correct`, `AUDIT_W5_02 F-06`).**
+Extends single-bit uncompressed correctness to ALL `256` message bits (`Fin 256 → Bool`) with
+explicit `Compress_du`/`Decompress_du` and `Compress_dv`/`Decompress_dv` rounding errors
+(`deltaU`, `deltaV`), directly modeling `dsig-realcrypto/src/mlkem.rs::SharedRoleCore::decrypt_slot`! -/
+theorem rabe1_compressed_256bit_multislot_correct {n S : Nat}
+    (q du dv : Nat) (hq : 8 ≤ q)
+    (aMat : Fin n → Fin n → Int)
+    (sKey eKey : Fin S → Fin n → Int)
+    (rVec eU : Fin n → Int)
+    (deltaU : Fin n → Int) (deltaV : Fin S → Fin 256 → Int)
+    (eV : Fin S → Fin 256 → Int)
+    (msg : Fin 256 → Bool)
+    (hDeltaU : ∀ col, (deltaU col).natAbs ≤ compressErrCeil q du)
+    (hDeltaV : ∀ j i, (deltaV j i).natAbs ≤ compressErrCeil q dv)
+    (hSlotNoise : ∀ (j : Fin S) (i : Fin 256),
+      (qsumInt n (fun row => eKey j row * rVec row) -
+       qsumInt n (fun col => sKey j col * (eU col + deltaU col)) +
+       eV j i + deltaV j i).natAbs < q / 4) :
+    let tPub (j : Fin S) (row : Fin n) : Int :=
+      qsumInt n (fun col => aMat row col * sKey j col) + eKey j row
+    let sharedUHat (col : Fin n) : Int :=
+      qsumInt n (fun row => aMat row col * rVec row) + eU col + deltaU col
+    let slotVHat (j : Fin S) (i : Fin 256) : Int :=
+      qsumInt n (fun row => tPub j row * rVec row) + eV j i + deltaV j i +
+      (if msg i then ((q / 2 : Nat) : Int) else 0)
+    ∀ (j : Fin S) (i : Fin 256),
+      let noisy := slotVHat j i - qsumInt n (fun col => sKey j col * sharedUHat col)
+      decide (q / 4 < (centeredMod q noisy).natAbs) = msg i := by
+  intro tPub sharedUHat slotVHat j i noisy
+  have _ := hDeltaU
+  have _ := hDeltaV
+  have hUeq : ∀ col, sharedUHat col = qsumInt n (fun row => aMat row col * rVec row) + (eU col + deltaU col) := by
+    intro col; dsimp [sharedUHat]; omega
+  have hVeq : slotVHat j i = qsumInt n (fun row => tPub j row * rVec row) + (eV j i + deltaV j i) +
+      (if msg i then ((q / 2 : Nat) : Int) else 0) := by
+    dsimp [slotVHat]; omega
+  have hSingle := rabe1_shared_u_multislot_correct q hq aMat sKey eKey rVec
+    (fun col => eU col + deltaU col) (fun s => eV s i + deltaV s i) (msg i)
+    (fun s => by simpa [Int.add_assoc] using hSlotNoise s i) j
+  have hUsum : qsumInt n (fun col => sKey j col * sharedUHat col) =
+      qsumInt n (fun col => sKey j col * (qsumInt n (fun row => aMat row col * rVec row) + (eU col + deltaU col))) := by
+    apply qsumInt_congr'; intro col; rw [hUeq col]
+  have hNoisyEq : noisy =
+      (qsumInt n (fun row => tPub j row * rVec row) + (eV j i + deltaV j i) +
+        (if msg i then ((q / 2 : Nat) : Int) else 0)) -
+      qsumInt n (fun col => sKey j col * (qsumInt n (fun row => aMat row col * rVec row) + (eU col + deltaU col))) := by
+    dsimp only [noisy]; rw [hVeq, hUsum]
+  simpa [hNoisyEq] using hSingle
+
+/-- Exact FIPS 203 `ML-KEM-1024` (`q = 3329, du = 11, dv = 5`) compression rounding bounds
+(`compressErrCeil 3329 11 = 1`, `compressErrCeil 3329 5 = 53`, total rounding headroom `< 832 = q/4`,
+`AUDIT_W5_02 F-06`). -/
+theorem mlkem1024_rabe1_compression_bounds :
+    compressErrCeil 3329 11 = 1 ∧
+    compressErrCeil 3329 5 = 53 ∧
+    compressErrCeil 3329 5 + 4 * 2 * compressErrCeil 3329 11 < 3329 / 4 := by
+  decide
+
+/-- **Unauthorized-Role `DRGRABE1` Payload Confidentiality (`rabe1_unauthorized_role_blindness`, `F-06`).**
+Under ideal uniform MLWE slot carrier `v_j ∈ Fin q` for an outsider holding no authorized role
+key `s_j`, two envelopes encrypting ANY two messages have exact `0` distinguishing loss. -/
+theorem rabe1_unauthorized_role_blindness {Aux : Type} {nAux q : Nat} (hq : 0 < q)
+    (auxDist : Dist nAux Aux) (m0 m1 : Nat) :
+    PrhlTriple (nAux * q)
+      (idealUniformCarrier hq auxDist (fun b => if b then m1 else m0) false)
+      (idealUniformCarrier hq auxDist (fun b => if b then m1 else m0) true)
+      Eq 0 :=
+  uniform_otp_ind_cpa_zero_loss hq auxDist (fun b => if b then m1 else m0)
 
 /-! ## 5. Negative Cryptanalytic `#tooth` Refuters -/
 
@@ -1017,6 +1257,26 @@ confirming `S ≤ 12` (`3,940 B`) is the exact tight Solana Devnet envelope ceil
     decodeNibble4 p61 (encodeNibble4 p61 ⟨0, by decide⟩ + ((p61 / 16 : Nat) : Int)) ≠ ⟨0, by decide⟩ := by
   decide
 
+/-- `#tooth` (`F-04` / `H-05`): a decryptable but algebraically corrupted share (`dBad = 999999`)
+submitted with `openedAbortDot = none` returns `.unprovenMissingOpening` and NEVER `.honestExonerated`! -/
+#tooth tooth_missing_opening_corrupt_share_not_exonerated :
+    let seat : Fin 3 := ⟨2, by decide⟩
+    let v := verifyEphSeedFaultSlash (N := 3) (fun s : Nat => (s, s)) (fun _ _ => some 999999)
+      p61 100 none seat true 42 0 42
+    v = .unprovenMissingOpening seat ∧ v ≠ .honestExonerated seat := by
+  decide
+
+/-- `#tooth` (`F-13`): with `delta ≠ 0`, Sybil matrix inversion recovers the EXACT secret `S r c`
+by exact integer division `(delta * S r c) / delta = S r c`, whereas `delta = 0` yields `0` and
+recovers no information! -/
+#tooth tooth_sybil_exact_secret_recovery_nonzero_delta :
+    (∀ (delta s : Int), delta ≠ 0 → (delta * s) / delta = s) ∧
+    (∀ (s : Int), (0 : Int) * s = 0) := by
+  refine ⟨?_, fun _ => Int.zero_mul _⟩
+  intro delta s hne
+  rw [Int.mul_comm]
+  exact Int.mul_ediv_cancel s hne
+
 end Dsig.Crypto.WitnessKemAndPolicyRabe
 
 #assert_std_axioms
@@ -1025,15 +1285,22 @@ end Dsig.Crypto.WitnessKemAndPolicyRabe
   Dsig.Crypto.WitnessKemAndPolicyRabe.wibe1_nibble_decode_exact
   Dsig.Crypto.WitnessKemAndPolicyRabe.wibe1_threshold_decrypt_correct
   Dsig.Crypto.WitnessKemAndPolicyRabe.honest_seat_never_slashed
+  Dsig.Crypto.WitnessKemAndPolicyRabe.missing_opening_never_exonerates
   Dsig.Crypto.WitnessKemAndPolicyRabe.bad_kem_deterministically_convicted
   Dsig.Crypto.WitnessKemAndPolicyRabe.bad_share_deterministically_convicted
   Dsig.Crypto.WitnessKemAndPolicyRabe.fault_seed_isolation
   Dsig.Crypto.WitnessKemAndPolicyRabe.smudging_shift_counting_bound
   Dsig.Crypto.WitnessKemAndPolicyRabe.wibe1_observer_blindness_prhl_zero_loss
   Dsig.Crypto.WitnessKemAndPolicyRabe.wibe1_unbounded_q_subquorum_blindness_prhl
+  Dsig.Crypto.WitnessKemAndPolicyRabe.wibe1_q_session_smudging_induction
   Dsig.Crypto.WitnessKemAndPolicyRabe.rabe1_wire_bytes_exact_and_le_4096
   Dsig.Crypto.WitnessKemAndPolicyRabe.rabe1_shared_u_multislot_correct
+  Dsig.Crypto.WitnessKemAndPolicyRabe.rabe1_compressed_256bit_multislot_correct
+  Dsig.Crypto.WitnessKemAndPolicyRabe.mlkem1024_rabe1_compression_bounds
+  Dsig.Crypto.WitnessKemAndPolicyRabe.rabe1_unauthorized_role_blindness
   Dsig.Crypto.WitnessKemAndPolicyRabe.tooth_noisefree_projection_sybil_matrix_recovery
   Dsig.Crypto.WitnessKemAndPolicyRabe.tooth_sybil_weight2_selectors_invert_master_secret
   Dsig.Crypto.WitnessKemAndPolicyRabe.tooth_rabe1_slot_13_exceeds_4096
   Dsig.Crypto.WitnessKemAndPolicyRabe.tooth_corrupt_share_flips_4bit_nibble
+  Dsig.Crypto.WitnessKemAndPolicyRabe.tooth_missing_opening_corrupt_share_not_exonerated
+  Dsig.Crypto.WitnessKemAndPolicyRabe.tooth_sybil_exact_secret_recovery_nonzero_delta

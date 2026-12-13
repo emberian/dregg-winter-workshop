@@ -538,9 +538,114 @@ def pack32BV (lo hi : BitVec 32) : BitVec 64 :=
     have hsub : 32 + i - 32 = i := by omega
     simp [split32BV, pack32BV, hi_lt, hnot, h64, hsub]
 
+/-! ## 5. Canonical Shared Positive-Modulus Congruence (`X-02`) & 4-Bit Nibble Codec (`X-01`) -/
+
+/-- Positive-modulus integer congruence via Euclidean remainder (`a % q = b % q`). -/
+abbrev ModEqQNat (q : Nat) (a b : Int) : Prop :=
+  a % (q : Int) = b % (q : Int)
+
+/-- Integer congruence via existential quotient (`a - b = t * q`). -/
+def ModEqQInt (q : Int) (a b : Int) : Prop :=
+  ∃ t : Int, a - b = t * q
+
+/-- Canonical equivalence between existential and remainder modular congruence at any positive
+modulus `q > 0` (`AUDIT_W5_02 X-02`). -/
+theorem modEqQInt_iff_modEqQNat {q : Nat} (_hq : 0 < q) (a b : Int) :
+    ModEqQInt (q : Int) a b ↔ ModEqQNat q a b := by
+  constructor
+  · rintro ⟨t, ht⟩
+    unfold ModEqQNat
+    have heq : a = b + t * (q : Int) := by omega
+    rw [heq, Int.add_mul_emod_self_right]
+  · intro h
+    unfold ModEqQNat at h
+    unfold ModEqQInt
+    refine ⟨a / (q : Int) - b / (q : Int), ?_⟩
+    have ha := Int.mul_ediv_add_emod a (q : Int)
+    have hb := Int.mul_ediv_add_emod b (q : Int)
+    rw [Int.sub_mul]
+    have hm1 : (q : Int) * (a / (q : Int)) = a / (q : Int) * (q : Int) := Int.mul_comm _ _
+    have hm2 : (q : Int) * (b / (q : Int)) = b / (q : Int) * (q : Int) := Int.mul_comm _ _
+    omega
+
+/-- Strict 4-bit-per-coefficient threshold decoding radius `floor(q / 32) - 1`. -/
+def nibble4DecodeRadius (q : Nat) : Nat := q / 32 - 1
+
+/-- Canonical 4-bit nibble encoding `round(nib * q / 16) = (nib * q + 8) / 16` shared by
+`DRGWIBE1` (`sec_gated_release.rs`) and `DRGBLE1` (`cuckoo_module_ble.rs`) (`AUDIT_W5_02 X-01`). -/
+def encodeNibble4 (q : Nat) (nib : Fin 16) : Int :=
+  (((nib.val * q + 8) / 16 : Nat) : Int)
+
+/-- Canonical 4-bit nibble threshold decoding `((r * 16 + q / 2) / q) % 16` (`AUDIT_W5_02 X-01`). -/
+def decodeNibble4 (q : Nat) (y : Int) : Fin 16 :=
+  let r : Nat := (y % (q : Int)).toNat
+  ⟨((r * 16 + q / 2) / q) % 16, Nat.mod_lt _ (by decide)⟩
+
+/-- **Canonical Shared 4-Bit Nibble Decoding Exactness (`nibble4_decode_exact`, `X-01`).**
+For any odd modulus `q ≥ 64` (including `p61`), any nibble `nib : Fin 16`, and any noisy integer
+`noisy % q = (encodeNibble4 q nib + err) % q` with `|err| < q / 32 - 1`, `decodeNibble4 q noisy = nib`
+with zero failure probability! -/
+theorem nibble4_decode_exact {q : Nat} (hq : 64 ≤ q) (hOdd : q % 2 = 1)
+    (nib : Fin 16) (noisy err : Int)
+    (hMod : ModEqQNat q noisy (encodeNibble4 q nib + err))
+    (hErr : err.natAbs < nibble4DecodeRadius q) :
+    decodeNibble4 q noisy = nib := by
+  unfold decodeNibble4
+  apply Fin.ext
+  dsimp only
+  unfold ModEqQNat at hMod
+  rw [hMod]
+  unfold encodeNibble4 nibble4DecodeRadius at *
+  let c : Nat := (nib.val * q + 8) / 16
+  have hc_div : 16 * c + (nib.val * q + 8) % 16 = nib.val * q + 8 := Nat.div_add_mod _ 16
+  have hc_rem : (nib.val * q + 8) % 16 < 16 := Nat.mod_lt _ (by decide)
+  have hnib_lt : nib.val < 16 := nib.isLt
+  have hnib15 : nib.val * q ≤ 15 * q := Nat.mul_le_mul_right q (by omega)
+  have h16err : 16 * err.natAbs + 16 ≤ q / 2 := by omega
+  by_cases hnonneg : (0 : Int) ≤ (c : Int) + err
+  · have hlt_q : (c : Int) + err < (q : Int) := by omega
+    rw [Int.emod_eq_of_lt hnonneg hlt_q]
+    let r : Nat := ((c : Int) + err).toNat
+    have hr_int : (r : Int) = (c : Int) + err := Int.toNat_of_nonneg hnonneg
+    have hlo : nib.val * q ≤ r * 16 + q / 2 := by omega
+    have hhi : r * 16 + q / 2 < (nib.val + 1) * q := by
+      have hmul : (nib.val + 1) * q = nib.val * q + q := by rw [Nat.add_mul, Nat.one_mul]
+      omega
+    have hquot : (r * 16 + q / 2) / q = nib.val := by
+      have hqpos : 0 < q := by omega
+      have hge : nib.val ≤ (r * 16 + q / 2) / q := (Nat.le_div_iff_mul_le hqpos).mpr hlo
+      have hlt : (r * 16 + q / 2) / q < nib.val + 1 := (Nat.div_lt_iff_lt_mul hqpos).mpr hhi
+      omega
+    rw [hquot, Nat.mod_eq_of_lt hnib_lt]
+  · have hnib0 : nib.val = 0 := by
+      by_cases h0 : nib.val = 0
+      · exact h0
+      · have h1 : q ≤ nib.val * q := Nat.le_mul_of_pos_left q (by omega)
+        omega
+    have hc0 : c = 0 := by dsimp [c]; rw [hnib0]; simp
+    have hlo_wrap : (0 : Int) ≤ (c : Int) + err + (q : Int) := by omega
+    have hhi_wrap : (c : Int) + err + (q : Int) < (q : Int) := by omega
+    have hrem : ((c : Int) + err) % (q : Int) = (c : Int) + err + (q : Int) := by
+      have h1 := Int.add_emod_right ((c : Int) + err) (q : Int)
+      rw [Int.emod_eq_of_lt hlo_wrap hhi_wrap] at h1
+      exact h1.symm
+    rw [hrem]
+    let r : Nat := ((c : Int) + err + (q : Int)).toNat
+    have hr_int : (r : Int) = (c : Int) + err + (q : Int) := Int.toNat_of_nonneg hlo_wrap
+    have hlo : 16 * q ≤ r * 16 + q / 2 := by omega
+    have hhi : r * 16 + q / 2 < 17 * q := by omega
+    have hquot : (r * 16 + q / 2) / q = 16 := by
+      have hqpos : 0 < q := by omega
+      have hge : 16 ≤ (r * 16 + q / 2) / q := (Nat.le_div_iff_mul_le hqpos).mpr hlo
+      have hlt : (r * 16 + q / 2) / q < 17 := (Nat.div_lt_iff_lt_mul hqpos).mpr hhi
+      omega
+    rw [hquot, hnib0]
+
 end Dsig.Prelude.CountingGame
 
 #assert_std_axioms
+  Dsig.Prelude.CountingGame.modEqQInt_iff_modEqQNat
+  Dsig.Prelude.CountingGame.nibble4_decode_exact
   Dsig.Prelude.CountingGame.qsum_congr
   Dsig.Prelude.CountingGame.qsum_const
   Dsig.Prelude.CountingGame.qsum_add

@@ -29,6 +29,7 @@ dregg-id = { path = "../../../identity/crates/dregg-id" }
 dregg-onion = { workspace = true }
 dreggference-sdk = { path = "../dreggference-sdk" }
 dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
+dsig-binfield = { workspace = true }
 dsig-dark-coord = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-realcrypto = { workspace = true }
@@ -40,6 +41,7 @@ libc = "0.2"
 litesvm = { version = "0.18.3", optional = true }
 panzk-passkey = { workspace = true }
 panzk-passkey-wasm = { workspace = true }
+panzk-zktls = { workspace = true }
 panzk-zkvm = { workspace = true }
 qsag-core = { workspace = true }
 qsag-cred = { workspace = true }

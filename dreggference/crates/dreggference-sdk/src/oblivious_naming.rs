@@ -39,7 +39,7 @@
 //!      with Unicode/homograph/lookalike confusable-skeleton refusal and unexpected-owner-swap alarms.
 
 use core::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::OnceLock;
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
@@ -53,12 +53,23 @@ use dregg_onion::hornet::{
     AffineSurbEnvelope, AffineSurbMode, AFFINE_SURB_LEN_1MAC, AFFINE_SURB_LEN_2MAC,
 };
 use dsig_binfield::BinZkProfile;
+use dsig_dark_coord::cuckoo_module_ble::{
+    BleDirectoryRoot, BleError, CuckooBleCiphertext, CuckooBleContext, DaEscrowReceipt,
+    DaIntermediatedBleEscrow, OnChainBleAnchor,
+};
+use dsig_dark_coord::sec_gated_release::{
+    encrypt_witness_kem_os, GateCondition, GateReleaseError, WitnessKemCiphertext,
+    WitnessKemMasterPk, WitnessKemParams,
+};
 use dsig_field::keccak::{
     cmp_digest50, digest50_to_words, hash_leaf, hash_node, round, turboshake256, State,
     DIGEST_BYTES, RC12,
 };
 use dsig_field::rng::XofRng;
-use dsig_realcrypto::mlkem1024::{self, EK_BYTES as MLKEM1024_EK_BYTES};
+use dsig_realcrypto::mlkem1024::{
+    self, CT_BYTES as MLKEM1024_CT_BYTES, DK_BYTES as MLKEM1024_DK_BYTES,
+    EK_BYTES as MLKEM1024_EK_BYTES,
+};
 use dsig_realcrypto::sha256::sha256;
 use dsig_sheetpan::sorted_gap_nft::{
     merkle_root_from_path, Digest50, GapLeaf, GapNftError, NftStateDigest, SortedGapTree, KEY_MAX,
@@ -71,7 +82,13 @@ use dsig_slab::slab_circuit::{
     prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof,
 };
 use dsig_slab::zk::ZkPcsMode;
-use panzk_passkey::prf_custody::{compute_dir_id, compute_owner_root, derive_pk_prf};
+use panzk_passkey::prf_custody::{
+    compute_dir_id, compute_owner_root, derive_pk_prf, seal_note_discovery, NoteDiscoveryEnvelope,
+};
+use panzk_zktls::{
+    verify_pqtlsn_session_exchange, ExchangeWire, JsonPathSegment, PqGroupPolicy, PqNamedGroup,
+    PqTlsnCommittee, PqTlsnQuorumAttestation, PqTlsnSessionExchangeReceipt, PqTlsnSessionPolicy,
+};
 use zeroize::Zeroizing;
 
 // ------------------------------------------------------------------------------------------------
@@ -123,14 +140,30 @@ const DIR_ROOT_TAG: &[u8] = b"DRGNAME/ROOT/v1";
 const FORCED_QUEUE_TAG: &[u8] = b"DRGNAME/FORCED/v1";
 const CIRCUIT_CONTEXT_TAG: &[u8] = b"dreggference/oblivious-naming/v1";
 const RECORD_WIRE_MAGIC: &[u8; 8] = b"DRGNREC1";
+const SCOPED_SECRET_KEY_TAG: &[u8] = b"DRGNAME/SCOPED-SECRET-KEY/v1";
+const SCOPED_SECRET_AEAD_TAG: &[u8] = b"DRGNAME/SCOPED-SECRET-AEAD/v1";
+const SCOPED_PUBLIC_KEY_TAG: &[u8] = b"DRGNAME/SCOPED-PUBLIC-KEY/v1";
+const SCOPED_PUBLIC_READER_TAG: &[u8] = b"DRGNAME/SCOPED-PUBLIC-READER/v1";
+const WEB_ATTESTED_KEY_TAG: &[u8] = b"DRGNAME/WEB-ATTESTED-KEY/v1";
+const WEB_ATTESTED_AEAD_TAG: &[u8] = b"DRGNAME/WEB-ATTESTED-AEAD/v1";
 
 /// Fixed nonce length (`24 B`, 192-bit OS entropy) for `AEAD_{K_enc(name)}`.
 pub const NAMING_AEAD_NONCE_BYTES: usize = 24;
 /// Fixed authentication tag length (`32 B`, 256-bit post-quantum MAC) for `AEAD_{K_enc(name)}`.
 pub const NAMING_AEAD_TAG_BYTES: usize = 32;
-/// Constant-width padded plaintext cell size (`1,920 B`) eliminating length side channels across
-/// all `NamingRecord` ciphertexts (fits `ML-KEM-1024` `1,568 B` + `2-MAC` `276 B` SURB + metadata).
-pub const RECORD_PLAINTEXT_BYTES: usize = 1_920;
+/// Constant-width padded plaintext cell size (`2,048 B`, `AUDIT_W5_09 M1`) eliminating length side
+/// channels across ALL `NamingRecord` ciphertexts while comfortably fitting `ML-KEM-1024`
+/// (`1,568 B`) + fixed metadata (`91 B`) + both `1-MAC` (`180 B`) and `2-MAC` (`276 B`) SURBs!
+pub const RECORD_PLAINTEXT_BYTES: usize = 2_048;
+
+/// Compile-time guard verifying Dual-MAC `276 B` SURBs always fit inside [`RECORD_PLAINTEXT_BYTES`].
+const _: () = assert!(
+    8 + MLKEM1024_EK_BYTES + 32 + 32 + 8 + 8 + 1 + 2 + AFFINE_SURB_LEN_2MAC
+        <= RECORD_PLAINTEXT_BYTES
+);
+
+/// Maximum number of pending items allowed in the L1 forced-inclusion box (`AUDIT_W5_09 H10`).
+pub const MAX_FORCED_BOX_LEN: usize = 4_096;
 
 /// Action kind constant for 1-Step Zero-Reveal Registration.
 pub const ACTION_REGISTER: u64 = 0;
@@ -159,9 +192,19 @@ pub enum NamingError {
     NameAlreadyRegistered,
     NameNotRegistered,
     OwnerAuthMismatch,
+    ExpectedRecordSeqMismatch {
+        expected: u64,
+        got: u64,
+    },
+    RecordSeqOverflow,
     CiphertextDigestMismatch,
     AeadAuthFailed,
     MalformedRecord(&'static str),
+    InvalidScopeMode(&'static str),
+    WebAttestationFailed(String),
+    DeliveryFallbackUnavailable(&'static str),
+    WibeSealFailed(GateReleaseError),
+    BleEscrowFailed(BleError),
     GapTree(GapNftError),
     ForcedInclusionOverdue {
         enqueued_slot: u64,
@@ -173,6 +216,7 @@ pub enum NamingError {
         attempted_slot: u64,
     },
     ForcedBoxEmpty,
+    ForcedBoxFull,
     PirConfig(&'static str),
     PirStream(StreamError),
     PirSketchRejected(StreamReject),
@@ -238,6 +282,11 @@ pub enum PetnameError {
         petname: String,
         min_seq: u64,
         got_seq: u64,
+    },
+    EpochRollback {
+        petname: String,
+        min_epoch: u64,
+        got_epoch: u64,
     },
 }
 
@@ -1137,12 +1186,313 @@ impl SealedNamingRecord {
         Ok(rec)
     }
 
+    /// Seal a [`NamingRecord`] under `K_enc(gate_id)` for a cryptographically verified `DRGWIBE1`
+    /// graduation registered directly into [`ObliviousDirectory`] (`AUDIT_W5_10 #4`).
+    pub fn seal_for_wibe_gate(
+        gate_id: &[u8; 32],
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        record: &NamingRecord,
+    ) -> Result<Self, NamingError> {
+        let nonce = *fresh_random_bytes::<NAMING_AEAD_NONCE_BYTES>()?;
+        let name_key = derive_wibe_gate_name_key(gate_id);
+        let k_enc = derive_wibe_gate_aead_key(gate_id);
+        let pt = record.encode_padded()?;
+        let ad_hash = record_aead_ad_hash(
+            directory_scope,
+            &name_key,
+            owner_auth_root,
+            record.lease_era,
+            record.record_seq,
+        );
+        let mut ks = Zeroizing::new(vec![0u8; RECORD_PLAINTEXT_BYTES]);
+        tshake_into(&[AEAD_KS_TAG, &k_enc[..], &nonce, &ad_hash], &mut ks[..]);
+        let mut ciphertext = vec![0u8; RECORD_PLAINTEXT_BYTES];
+        for i in 0..RECORD_PLAINTEXT_BYTES {
+            ciphertext[i] = pt[i] ^ ks[i];
+        }
+        let tag = tshake32(&[AEAD_TAG_TAG, &k_enc[..], &nonce, &ad_hash, &ciphertext]);
+        Ok(Self {
+            nonce,
+            tag,
+            ciphertext,
+        })
+    }
+
+    /// Authenticate and decrypt a `DRGWIBE1`-graduated [`SealedNamingRecord`] under `K_enc(gate_id)`.
+    pub fn open_for_wibe_gate(
+        &self,
+        gate_id: &[u8; 32],
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        lease_era: u64,
+        record_seq: u64,
+    ) -> Result<NamingRecord, NamingError> {
+        if self.ciphertext.len() != RECORD_PLAINTEXT_BYTES {
+            return Err(NamingError::AeadAuthFailed);
+        }
+        let name_key = derive_wibe_gate_name_key(gate_id);
+        let k_enc = derive_wibe_gate_aead_key(gate_id);
+        let ad_hash = record_aead_ad_hash(
+            directory_scope,
+            &name_key,
+            owner_auth_root,
+            lease_era,
+            record_seq,
+        );
+        let expected_tag = tshake32(&[
+            AEAD_TAG_TAG,
+            &k_enc[..],
+            &self.nonce,
+            &ad_hash,
+            &self.ciphertext,
+        ]);
+        if !ct_eq_32(&expected_tag, &self.tag) {
+            return Err(NamingError::AeadAuthFailed);
+        }
+        let mut ks = Zeroizing::new(vec![0u8; RECORD_PLAINTEXT_BYTES]);
+        tshake_into(&[AEAD_KS_TAG, &k_enc[..], &self.nonce, &ad_hash], &mut ks[..]);
+        let mut pt = Zeroizing::new([0u8; RECORD_PLAINTEXT_BYTES]);
+        for i in 0..RECORD_PLAINTEXT_BYTES {
+            pt[i] = self.ciphertext[i] ^ ks[i];
+        }
+        let rec = NamingRecord::decode_padded(&pt)?;
+        if rec.lease_era != lease_era || rec.record_seq != record_seq {
+            return Err(NamingError::AeadAuthFailed);
+        }
+        Ok(rec)
+    }
+
+    /// Seal a [`NamingRecord`] under an explicit 32-byte AEAD key and 24-byte nonce.
+    pub fn seal_with_key_and_nonce(
+        name_key: &Digest50,
+        k_enc: &[u8; 32],
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        record: &NamingRecord,
+        nonce: [u8; NAMING_AEAD_NONCE_BYTES],
+    ) -> Result<Self, NamingError> {
+        let pt = record.encode_padded()?;
+        let ad_hash = record_aead_ad_hash(
+            directory_scope,
+            name_key,
+            owner_auth_root,
+            record.lease_era,
+            record.record_seq,
+        );
+        let mut ks = Zeroizing::new(vec![0u8; RECORD_PLAINTEXT_BYTES]);
+        tshake_into(&[AEAD_KS_TAG, &k_enc[..], &nonce, &ad_hash], &mut ks[..]);
+        let mut ciphertext = vec![0u8; RECORD_PLAINTEXT_BYTES];
+        for i in 0..RECORD_PLAINTEXT_BYTES {
+            ciphertext[i] = pt[i] ^ ks[i];
+        }
+        let tag = tshake32(&[AEAD_TAG_TAG, &k_enc[..], &nonce, &ad_hash, &ciphertext]);
+        Ok(Self {
+            nonce,
+            tag,
+            ciphertext,
+        })
+    }
+
+    /// Authenticate tag in constant time BEFORE decrypting under an explicit 32-byte AEAD key.
+    pub fn open_with_key(
+        &self,
+        name_key: &Digest50,
+        k_enc: &[u8; 32],
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        lease_era: u64,
+        record_seq: u64,
+    ) -> Result<NamingRecord, NamingError> {
+        if self.ciphertext.len() != RECORD_PLAINTEXT_BYTES {
+            return Err(NamingError::AeadAuthFailed);
+        }
+        let ad_hash = record_aead_ad_hash(
+            directory_scope,
+            name_key,
+            owner_auth_root,
+            lease_era,
+            record_seq,
+        );
+        let expected_tag = tshake32(&[
+            AEAD_TAG_TAG,
+            &k_enc[..],
+            &self.nonce,
+            &ad_hash,
+            &self.ciphertext,
+        ]);
+        if !ct_eq_32(&expected_tag, &self.tag) {
+            return Err(NamingError::AeadAuthFailed);
+        }
+        let mut ks = Zeroizing::new(vec![0u8; RECORD_PLAINTEXT_BYTES]);
+        tshake_into(&[AEAD_KS_TAG, &k_enc[..], &self.nonce, &ad_hash], &mut ks[..]);
+        let mut pt = Zeroizing::new([0u8; RECORD_PLAINTEXT_BYTES]);
+        for i in 0..RECORD_PLAINTEXT_BYTES {
+            pt[i] = self.ciphertext[i] ^ ks[i];
+        }
+        let rec = NamingRecord::decode_padded(&pt)?;
+        if rec.lease_era != lease_era || rec.record_seq != record_seq {
+            return Err(NamingError::AeadAuthFailed);
+        }
+        Ok(rec)
+    }
+
+    /// **Mode 1 (`ScopedSecret`):** Seal `record` under `K_enc(secret_salt, label)` feeding 256-bit
+    /// uniform salt entropy into both `name_key` and `K_enc` (`AUDIT_W5_09 C1`).
+    pub fn seal_for_scoped_secret(
+        secret_salt: &[u8; 32],
+        label: &str,
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        record: &NamingRecord,
+    ) -> Result<Self, NamingError> {
+        let nonce = *fresh_random_bytes::<NAMING_AEAD_NONCE_BYTES>()?;
+        let name_key = derive_scoped_secret_name_key(secret_salt, label)?;
+        let k_enc = derive_scoped_secret_aead_key(secret_salt, label)?;
+        Self::seal_with_key_and_nonce(&name_key, &k_enc, directory_scope, owner_auth_root, record, nonce)
+    }
+
+    /// **Mode 1 (`ScopedSecret`):** Authenticate and decrypt using `(secret_salt, label)`.
+    pub fn open_for_scoped_secret(
+        &self,
+        secret_salt: &[u8; 32],
+        label: &str,
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        lease_era: u64,
+        record_seq: u64,
+    ) -> Result<NamingRecord, NamingError> {
+        let name_key = derive_scoped_secret_name_key(secret_salt, label)?;
+        let k_enc = derive_scoped_secret_aead_key(secret_salt, label)?;
+        self.open_with_key(&name_key, &k_enc, directory_scope, owner_auth_root, lease_era, record_seq)
+    }
+
+    /// **Mode 2 (`ScopedPublic`):** Seal `record` under an authorized reader's FIPS 203
+    /// `ML-KEM-1024` encapsulation key (NOT the bare public label! — `AUDIT_W5_09 C1`), returning
+    /// `(SealedNamingRecord, kem_ciphertext)`.
+    pub fn seal_for_reader_kem(
+        owner_root: &[u8; 32],
+        label: &str,
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        reader_ek_mlkem1024: &[u8; MLKEM1024_EK_BYTES],
+        record: &NamingRecord,
+    ) -> Result<(Self, [u8; MLKEM1024_CT_BYTES]), NamingError> {
+        let seed = fresh_random_bytes::<32>()?;
+        let nonce = *fresh_random_bytes::<NAMING_AEAD_NONCE_BYTES>()?;
+        Self::seal_for_reader_kem_with_seed(
+            owner_root,
+            label,
+            directory_scope,
+            owner_auth_root,
+            reader_ek_mlkem1024,
+            record,
+            &seed,
+            nonce,
+        )
+    }
+
+    /// Deterministic `ML-KEM-1024` reader-key sealing helper for `ScopedPublic`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_for_reader_kem_with_seed(
+        owner_root: &[u8; 32],
+        label: &str,
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        reader_ek_mlkem1024: &[u8; MLKEM1024_EK_BYTES],
+        record: &NamingRecord,
+        encaps_seed: &[u8; 32],
+        nonce: [u8; NAMING_AEAD_NONCE_BYTES],
+    ) -> Result<(Self, [u8; MLKEM1024_CT_BYTES]), NamingError> {
+        let name_key = derive_scoped_public_name_key(owner_root, label)?;
+        mlkem1024::validate_ek(reader_ek_mlkem1024)
+            .map_err(|e| NamingError::InvalidMlKemKey(format!("{e}")))?;
+        let (kem_ct, ss_raw) =
+            mlkem1024::encapsulate_deterministic(reader_ek_mlkem1024, encaps_seed)
+                .map_err(|e| NamingError::InvalidMlKemKey(format!("{e}")))?;
+        let ss = Zeroizing::new(ss_raw);
+        let mut k_enc = Zeroizing::new([0u8; 32]);
+        tshake_into(
+            &[SCOPED_PUBLIC_READER_TAG, &ss[..], &name_key, &kem_ct],
+            &mut k_enc[..],
+        );
+        let sealed = Self::seal_with_key_and_nonce(
+            &name_key,
+            &k_enc,
+            directory_scope,
+            owner_auth_root,
+            record,
+            nonce,
+        )?;
+        Ok((sealed, kem_ct))
+    }
+
+    /// **Mode 2 (`ScopedPublic`):** Decapsulate `kem_ct` with the authorized reader's `ML-KEM-1024`
+    /// decapsulation key and open the sealed record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_reader_dk(
+        &self,
+        owner_root: &[u8; 32],
+        label: &str,
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        lease_era: u64,
+        record_seq: u64,
+        reader_dk_mlkem1024: &[u8; MLKEM1024_DK_BYTES],
+        kem_ct: &[u8; MLKEM1024_CT_BYTES],
+    ) -> Result<NamingRecord, NamingError> {
+        let name_key = derive_scoped_public_name_key(owner_root, label)?;
+        let ss = Zeroizing::new(
+            mlkem1024::MlKem1024DecapsKey::from_bytes(reader_dk_mlkem1024)
+                .and_then(|dk| dk.decapsulate(kem_ct))
+                .map_err(|_| NamingError::AeadAuthFailed)?,
+        );
+        let mut k_enc = Zeroizing::new([0u8; 32]);
+        tshake_into(
+            &[SCOPED_PUBLIC_READER_TAG, &ss[..], &name_key, kem_ct],
+            &mut k_enc[..],
+        );
+        self.open_with_key(&name_key, &k_enc, directory_scope, owner_auth_root, lease_era, record_seq)
+    }
+
+    /// **Mode 3 (`WebAttested`):** Seal `record` for a `panzk-zktls` TLS 1.3 attested web domain.
+    pub fn seal_for_web_domain(
+        domain: &str,
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        record: &NamingRecord,
+    ) -> Result<Self, NamingError> {
+        let nonce = *fresh_random_bytes::<NAMING_AEAD_NONCE_BYTES>()?;
+        let name_key = derive_web_attested_name_key(domain)?;
+        let k_enc = derive_web_attested_aead_key(domain)?;
+        Self::seal_with_key_and_nonce(&name_key, &k_enc, directory_scope, owner_auth_root, record, nonce)
+    }
+
+    /// **Mode 3 (`WebAttested`):** Open a web-attested record for `domain`.
+    pub fn open_for_web_domain(
+        &self,
+        domain: &str,
+        directory_scope: &[u8; 32],
+        owner_auth_root: &[u8; 32],
+        lease_era: u64,
+        record_seq: u64,
+    ) -> Result<NamingRecord, NamingError> {
+        let name_key = derive_web_attested_name_key(domain)?;
+        let k_enc = derive_web_attested_aead_key(domain)?;
+        self.open_with_key(&name_key, &k_enc, directory_scope, owner_auth_root, lease_era, record_seq)
+    }
+
     /// Canonical `32 B` ciphertext digest committed inside the 1-step ZK proof.
     pub fn ct_digest(&self) -> [u8; 32] {
         tshake32(&[CT_DIGEST_TAG, &self.nonce, &self.tag, &self.ciphertext])
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
+        assert_eq!(
+            self.ciphertext.len(),
+            RECORD_PLAINTEXT_BYTES,
+            "SealedNamingRecord ciphertext length must equal RECORD_PLAINTEXT_BYTES"
+        );
         let mut out = Vec::with_capacity(SEALED_RECORD_WIRE_BYTES);
         out.extend_from_slice(&self.nonce);
         out.extend_from_slice(&self.tag);
@@ -1248,12 +1598,15 @@ impl SealedDirectoryEntry {
 }
 
 /// Self-verifying 1-Step Zero-Reveal transaction (`Register` or `Update`), containing ZERO
-/// cleartext name bytes and requiring ZERO privileged coordinator signature.
+/// cleartext name bytes, binding `expected_record_seq` for strict compare-and-swap update ordering
+/// (`AUDIT_W5_09 M2`), and requiring ZERO privileged coordinator signature.
 #[derive(Clone, Debug)]
 pub struct ZeroRevealTx {
     pub statement: ZeroRevealStatement,
     pub sealed_record: SealedNamingRecord,
     pub proof: ZeroRevealProof,
+    /// Required sequence guard (`0` for `ACTION_REGISTER`, `old_entry.record_seq` for `ACTION_UPDATE`).
+    pub expected_record_seq: u64,
 }
 
 impl ZeroRevealTx {
@@ -1264,7 +1617,371 @@ impl ZeroRevealTx {
             &self.statement.name_key,
             &self.statement.fee_nullifier,
             &self.statement.action_digest,
+            &self.expected_record_seq.to_le_bytes(),
         ])
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 3B. Explicit 4-Mode PKI Naming (`C1`: ScopedSecret / ScopedPublic / WebAttested / GlobalHandle)
+// ------------------------------------------------------------------------------------------------
+
+/// Explicit 4-mode PKI & privacy model for DreggOS oblivious naming (`AUDIT_W5_09 C1`).
+///
+/// Explicitly separates:
+/// 1. [`NamingScopeMode::ScopedSecret`] — secret-salted dead-drop / private rendezvous
+///    (*"registered by Alice — you gotta know her 256-bit salt!"*): genuinely realizes
+///    `directory_zone_non_enumerable_pRHL` against offline dictionary attackers!
+/// 2. [`NamingScopeMode::ScopedPublic`] — SDSI relative namespace keyed by `(owner_root, label)`
+///    whose record is encrypted under the recipient's `ML-KEM-1024` / reader key rather than the
+///    bare public label!
+/// 3. [`NamingScopeMode::WebAttested`] — WebPKI domain (e.g. `ember.software`, `*.github.io`,
+///    `gist.githubusercontent.com`, `*.bsky.network`) gated by a live `panzk-zktls` TLS 1.3
+///    `X25519MLKEM768` ownership proof (`VerifiedWebAttestation`)!
+/// 4. [`NamingScopeMode::GlobalHandle`] — pseudonymous public-existence global handle with
+///    0-leak 2-phase `EpochPIR` reads and ClockWheel lease expiry (`lease_era`), explicitly
+///    documented as testable by offline dictionary search (zero false non-enumerability claims!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NamingScopeMode {
+    ScopedSecret {
+        secret_salt: [u8; 32],
+        label: String,
+    },
+    ScopedPublic {
+        owner_root: [u8; 32],
+        label: String,
+    },
+    WebAttested {
+        domain: String,
+    },
+    GlobalHandle {
+        handle: String,
+    },
+}
+
+impl NamingScopeMode {
+    /// Returns `true` ONLY for [`NamingScopeMode::ScopedSecret`], which injects 256-bit secret salt
+    /// entropy against offline dictionary attacks (`AUDIT_W5_09 C1`).
+    pub const fn has_offline_dictionary_resistance(&self) -> bool {
+        matches!(self, Self::ScopedSecret { .. })
+    }
+
+    /// Derive the canonical 400-bit (`Digest50`) directory key for this naming mode.
+    pub fn derive_name_key(&self) -> Result<Digest50, NamingError> {
+        match self {
+            Self::ScopedSecret { secret_salt, label } => {
+                derive_scoped_secret_name_key(secret_salt, label)
+            }
+            Self::ScopedPublic { owner_root, label } => {
+                derive_scoped_public_name_key(owner_root, label)
+            }
+            Self::WebAttested { domain } => derive_web_attested_name_key(domain),
+            Self::GlobalHandle { handle } => derive_name_key(handle),
+        }
+    }
+
+    /// Canonical display/hint string identifying this mode's label/domain/handle.
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::ScopedSecret { label, .. } => format!("secret:{label}"),
+            Self::ScopedPublic { label, .. } => format!("sdsi:{label}"),
+            Self::WebAttested { domain } => format!("web:{domain}"),
+            Self::GlobalHandle { handle } => handle.clone(),
+        }
+    }
+}
+
+fn clamp_digest50_open_domain(mut out: Digest50) -> Digest50 {
+    if out == KEY_MIN {
+        out[49] = 1;
+    } else if out == KEY_MAX {
+        out[49] = 0xFE;
+    }
+    out
+}
+
+/// Validate a canonical lowercase DNS domain for [`NamingScopeMode::WebAttested`]
+/// (e.g. `ember.software`, `alice.github.io`, `gist.githubusercontent.com`, `alice.bsky.network`).
+pub fn validate_web_domain(domain: &str) -> Result<(), NamingError> {
+    let bytes = domain.as_bytes();
+    if bytes.len() < 4 || bytes.len() > 253 {
+        return Err(NamingError::InvalidScopeMode("web domain length must be 4..=253 bytes"));
+    }
+    if bytes.starts_with(b".") || bytes.ends_with(b".") || !bytes.contains(&b'.') {
+        return Err(NamingError::InvalidScopeMode(
+            "web domain must contain at least one dot and no leading/trailing dot",
+        ));
+    }
+    for label in domain.split('.') {
+        let lb = label.as_bytes();
+        if lb.is_empty() || lb.len() > 63 {
+            return Err(NamingError::InvalidScopeMode("web domain label length must be 1..=63"));
+        }
+        if lb[0] == b'-' || lb[lb.len() - 1] == b'-' {
+            return Err(NamingError::InvalidScopeMode("web domain label cannot start/end with '-'"));
+        }
+        if !lb
+            .iter()
+            .all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return Err(NamingError::InvalidScopeMode(
+                "web domain must be canonical lowercase [a-z0-9.-]",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if `domain` is a recognized WebPKI / GitHub Pages / GitHub Gist / Bluesky origin
+/// eligible for pre-onboarding `DRGWIBE1` fallback on EpochPIR miss.
+pub fn is_web_wibe_miss_domain(domain: &str) -> bool {
+    validate_web_domain(domain).is_ok()
+        && (domain.ends_with(".github.io")
+            || domain == "gist.githubusercontent.com"
+            || domain.ends_with(".bsky.network")
+            || domain.ends_with(".bsky.social")
+            || domain.contains('.'))
+}
+
+/// Mode 1 (`ScopedSecret`): derive 400-bit directory key from 256-bit uniform `secret_salt` + `label`.
+pub fn derive_scoped_secret_name_key(
+    secret_salt: &[u8; 32],
+    label: &str,
+) -> Result<Digest50, NamingError> {
+    if ct_eq_32(secret_salt, &[0u8; 32]) {
+        return Err(NamingError::InvalidScopeMode(
+            "ScopedSecret requires non-zero 256-bit secret_salt",
+        ));
+    }
+    validate_canonical_name(label.as_bytes())?;
+    let mut pad64 = [0u8; 64];
+    pad64[..label.len()].copy_from_slice(label.as_bytes());
+    let len_le = (label.len() as u64).to_le_bytes();
+    Ok(clamp_digest50_open_domain(tshake50(&[
+        SCOPED_SECRET_KEY_TAG,
+        secret_salt,
+        &len_le,
+        &pad64,
+    ])))
+}
+
+/// Mode 1 (`ScopedSecret`): derive 256-bit AEAD record key from 256-bit `secret_salt` + `label`.
+pub fn derive_scoped_secret_aead_key(
+    secret_salt: &[u8; 32],
+    label: &str,
+) -> Result<Zeroizing<[u8; 32]>, NamingError> {
+    if ct_eq_32(secret_salt, &[0u8; 32]) {
+        return Err(NamingError::InvalidScopeMode(
+            "ScopedSecret requires non-zero 256-bit secret_salt",
+        ));
+    }
+    validate_canonical_name(label.as_bytes())?;
+    let mut pad64 = [0u8; 64];
+    pad64[..label.len()].copy_from_slice(label.as_bytes());
+    let len_le = (label.len() as u64).to_le_bytes();
+    let mut k = Zeroizing::new([0u8; 32]);
+    tshake_into(&[SCOPED_SECRET_AEAD_TAG, secret_salt, &len_le, &pad64], &mut k[..]);
+    Ok(k)
+}
+
+/// Mode 2 (`ScopedPublic`): derive 400-bit SDSI relative namespace key from `(owner_root, label)`.
+pub fn derive_scoped_public_name_key(
+    owner_root: &[u8; 32],
+    label: &str,
+) -> Result<Digest50, NamingError> {
+    if ct_eq_32(owner_root, &[0u8; 32]) {
+        return Err(NamingError::InvalidScopeMode(
+            "ScopedPublic requires non-zero owner_root",
+        ));
+    }
+    validate_canonical_name(label.as_bytes())?;
+    let mut pad64 = [0u8; 64];
+    pad64[..label.len()].copy_from_slice(label.as_bytes());
+    let len_le = (label.len() as u64).to_le_bytes();
+    Ok(clamp_digest50_open_domain(tshake50(&[
+        SCOPED_PUBLIC_KEY_TAG,
+        owner_root,
+        &len_le,
+        &pad64,
+    ])))
+}
+
+/// Mode 3 (`WebAttested`): derive 400-bit directory key from a canonical lowercase DNS domain.
+pub fn derive_web_attested_name_key(domain: &str) -> Result<Digest50, NamingError> {
+    validate_web_domain(domain)?;
+    let len_le = (domain.len() as u64).to_le_bytes();
+    Ok(clamp_digest50_open_domain(tshake50(&[
+        WEB_ATTESTED_KEY_TAG,
+        &len_le,
+        domain.as_bytes(),
+    ])))
+}
+
+/// Mode 3 (`WebAttested`): derive 256-bit AEAD record key from a canonical lowercase DNS domain.
+pub fn derive_web_attested_aead_key(domain: &str) -> Result<Zeroizing<[u8; 32]>, NamingError> {
+    validate_web_domain(domain)?;
+    let len_le = (domain.len() as u64).to_le_bytes();
+    let mut k = Zeroizing::new([0u8; 32]);
+    tshake_into(&[WEB_ATTESTED_AEAD_TAG, &len_le, domain.as_bytes()], &mut k[..]);
+    Ok(k)
+}
+
+fn hex_decode_32(bytes: &[u8]) -> Option<[u8; 32]> {
+    let trimmed = if bytes.len() == 66 && bytes[0] == b'"' && bytes[65] == b'"' {
+        &bytes[1..65]
+    } else if bytes.len() == 64 {
+        bytes
+    } else {
+        return None;
+    };
+    let mut out = [0u8; 32];
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    for i in 0..32 {
+        out[i] = (nibble(trimmed[2 * i])? << 4) | nibble(trimmed[2 * i + 1])?;
+    }
+    Some(out)
+}
+
+/// Proof-carrying `panzk-zktls` (`PqTlsnFact`) TLS 1.3 `X25519MLKEM768` / post-quantum WebPKI
+/// domain ownership attestation (`AUDIT_W5_09 C1`).
+///
+/// Fields are strictly private: the ONLY ways to construct a [`VerifiedWebAttestation`] are
+/// [`Self::verify_pqtlsn_session_exchange`] (full word-spine ZK HTTP/JSON exchange) or
+/// [`Self::verify_pqtlsn_quorum_attestation`] (quorum-notarized PQ TLS 1.3 transcript), both
+/// unconditionally refusing classical TLS 1.3 downgrades (`0x0017`, `0x001D`)!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedWebAttestation {
+    domain: String,
+    owner_auth_root: [u8; 32],
+    named_group: PqNamedGroup,
+    transcript_digest: Digest50,
+    attestation_nullifier: [u8; 32],
+}
+
+impl VerifiedWebAttestation {
+    /// Verify a full `panzk-zktls` TLS 1.3 word-spine HTTP/JSON session exchange proving that
+    /// `https://<domain>/...` served `owner_auth_root` (64-hex JSON string at `owner_json_path`)
+    /// over a post-quantum TLS 1.3 group (e.g. `X25519MLKEM768` `0x11EC` / `MLKEM1024`).
+    pub fn verify_pqtlsn_session_exchange(
+        domain: &str,
+        owner_auth_root: [u8; 32],
+        policy: &PqTlsnSessionPolicy,
+        wire: &ExchangeWire,
+        owner_json_path: &[JsonPathSegment<'_>],
+        profile: BinZkProfile,
+        receipt: &PqTlsnSessionExchangeReceipt,
+    ) -> Result<Self, NamingError> {
+        validate_web_domain(domain)?;
+        if policy.sni_hostname != domain.as_bytes() {
+            return Err(NamingError::WebAttestationFailed(
+                "PqTlsnSessionPolicy.sni_hostname does not match claimed domain".into(),
+            ));
+        }
+        let group = policy
+            .group_policy
+            .admits(receipt.attestation.transcript.named_group)
+            .map_err(|e| NamingError::WebAttestationFailed(format!("PQ group rejected: {e:?}")))?;
+        let claim = verify_pqtlsn_session_exchange(
+            policy,
+            wire,
+            Some(owner_json_path),
+            profile,
+            receipt,
+        )
+        .map_err(|e| NamingError::WebAttestationFailed(format!("pqtlsn exchange failed: {e:?}")))?;
+        let Some((val_bytes, _kind)) = claim.value else {
+            return Err(NamingError::WebAttestationFailed(
+                "pqtlsn exchange response missing owner_auth_root JSON claim".into(),
+            ));
+        };
+        let claimed_root = hex_decode_32(&val_bytes).ok_or_else(|| {
+            NamingError::WebAttestationFailed(
+                "pqtlsn owner_auth_root JSON value is not 64-char hex".into(),
+            )
+        })?;
+        if !ct_eq_32(&claimed_root, &owner_auth_root) {
+            return Err(NamingError::WebAttestationFailed(
+                "pqtlsn response owner_auth_root mismatch".into(),
+            ));
+        }
+        let transcript_digest = receipt.attestation.transcript.digest();
+        let attestation_nullifier = tshake32(&[
+            b"DRGNAME/WEB-ATTEST-NF/v1",
+            domain.as_bytes(),
+            &owner_auth_root,
+            &transcript_digest,
+        ]);
+        Ok(Self {
+            domain: domain.to_string(),
+            owner_auth_root,
+            named_group: group,
+            transcript_digest,
+            attestation_nullifier,
+        })
+    }
+
+    /// Verify a `(t, N)` PQ notary [`PqTlsnQuorumAttestation`] over TLS 1.3 `X25519MLKEM768` /
+    /// post-quantum group binding `sni_hostname == domain` and `owner_auth_root`.
+    pub fn verify_pqtlsn_quorum_attestation(
+        domain: &str,
+        owner_auth_root: [u8; 32],
+        committee: &PqTlsnCommittee,
+        group_policy: &PqGroupPolicy,
+        wire: &ExchangeWire,
+        attestation: &PqTlsnQuorumAttestation,
+    ) -> Result<Self, NamingError> {
+        validate_web_domain(domain)?;
+        let group = group_policy
+            .admits(attestation.transcript.named_group)
+            .map_err(|e| NamingError::WebAttestationFailed(format!("PQ group rejected: {e:?}")))?;
+        if attestation.transcript.sni_hostname != domain.as_bytes() {
+            return Err(NamingError::WebAttestationFailed(
+                "pqtlsn transcript SNI hostname does not match claimed domain".into(),
+            ));
+        }
+        let transcript_digest = attestation
+            .verify(committee, group_policy, wire)
+            .map_err(|e| NamingError::WebAttestationFailed(format!("quorum verify failed: {e:?}")))?;
+        let attestation_nullifier = tshake32(&[
+            b"DRGNAME/WEB-ATTEST-NF/v1",
+            domain.as_bytes(),
+            &owner_auth_root,
+            &transcript_digest,
+        ]);
+        Ok(Self {
+            domain: domain.to_string(),
+            owner_auth_root,
+            named_group: group,
+            transcript_digest,
+            attestation_nullifier,
+        })
+    }
+
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    pub fn owner_auth_root(&self) -> [u8; 32] {
+        self.owner_auth_root
+    }
+
+    pub fn named_group(&self) -> PqNamedGroup {
+        self.named_group
+    }
+
+    pub fn transcript_digest(&self) -> Digest50 {
+        self.transcript_digest
+    }
+
+    pub fn attestation_nullifier(&self) -> [u8; 32] {
+        self.attestation_nullifier
     }
 }
 
@@ -1363,6 +2080,24 @@ impl SlotRecordMerkleTree {
     }
 }
 
+fn derive_wibe_gate_name_key(gate_id: &[u8; 32]) -> Digest50 {
+    let mut out = [0u8; 50];
+    tshake_into(&[b"DRGNAME/WIBE-GATE-KEY/v1", gate_id], &mut out);
+    // Keep strictly inside `(KEY_MIN, KEY_MAX)` for SortedGapTree insertion.
+    if out == KEY_MIN {
+        out[49] = 1;
+    } else if out == KEY_MAX {
+        out[49] = 0xFE;
+    }
+    out
+}
+
+fn derive_wibe_gate_aead_key(gate_id: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    tshake_into(&[b"DRGNAME/WIBE-GATE-AEAD/v1", gate_id], &mut out[..]);
+    out
+}
+
 /// Coordinator-free Oblivious Naming Directory backed by [`SortedGapTree`], a slot-aligned record
 /// Merkle tree, single-use fee nullifiers, and an L1 forced-inclusion anti-censorship queue.
 #[derive(Clone, Debug)]
@@ -1372,11 +2107,13 @@ pub struct ObliviousDirectory {
     record_tree: SlotRecordMerkleTree,
     entries_by_slot: BTreeMap<u64, SealedDirectoryEntry>,
     slot_by_name_key: BTreeMap<Digest50, u64>,
+    scoped_public_kem_ct: BTreeMap<u64, [u8; MLKEM1024_CT_BYTES]>,
     spent_fee_nullifiers: BTreeSet<[u8; 32]>,
-    forced_box: Vec<ForcedInclusionItem>,
+    forced_box: VecDeque<ForcedInclusionItem>,
     force_inclusion_window: u64,
     current_slot: u64,
     epoch: u64,
+    last_finalized_root: Option<DirectoryRoot>,
 }
 
 impl ObliviousDirectory {
@@ -1394,12 +2131,25 @@ impl ObliviousDirectory {
             record_tree,
             entries_by_slot: BTreeMap::new(),
             slot_by_name_key: BTreeMap::new(),
+            scoped_public_kem_ct: BTreeMap::new(),
             spent_fee_nullifiers: BTreeSet::new(),
-            forced_box: Vec::new(),
+            forced_box: VecDeque::new(),
             force_inclusion_window: force_inclusion_window.max(1),
             current_slot: 0,
             epoch: 0,
+            last_finalized_root: None,
         })
+    }
+
+    /// Last consensus-finalized [`DirectoryRoot`] produced by [`Self::finalize_epoch`] (`F2`).
+    pub fn last_finalized_root(&self) -> Option<DirectoryRoot> {
+        self.last_finalized_root
+    }
+
+    /// Look up the companion `ML-KEM-1024` reader encapsulation ciphertext for a Mode-2
+    /// [`NamingScopeMode::ScopedPublic`] slot.
+    pub fn scoped_public_kem_ct(&self, slot_idx: u64) -> Option<&[u8; MLKEM1024_CT_BYTES]> {
+        self.scoped_public_kem_ct.get(&slot_idx)
     }
 
     pub fn directory_scope(&self) -> [u8; 32] {
@@ -1486,6 +2236,12 @@ impl ObliviousDirectory {
     /// Permissionlessly apply a 1-step zero-reveal [`ZeroRevealTx`] (register OR unlinkable update).
     /// Zero privileged coordinator signature is checked or required.
     pub fn apply_tx(&mut self, tx: &ZeroRevealTx) -> Result<u64, NamingError> {
+        // H5: enforce exact fixed ciphertext width BEFORE proof verification or state mutation!
+        if tx.sealed_record.ciphertext.len() != RECORD_PLAINTEXT_BYTES {
+            return Err(NamingError::MalformedRecord(
+                "sealed_record ciphertext length must equal RECORD_PLAINTEXT_BYTES",
+            ));
+        }
         let stmt = &tx.statement;
         if !ct_eq_32(&stmt.directory_scope, &self.directory_scope) {
             return Err(NamingError::ScopeMismatch);
@@ -1502,6 +2258,12 @@ impl ObliviousDirectory {
             ACTION_REGISTER => {
                 if !ct_eq_32(&stmt.new_owner_auth_root, &stmt.auth_root) {
                     return Err(NamingError::RegisterOwnerMismatch);
+                }
+                if tx.expected_record_seq != 0 {
+                    return Err(NamingError::ExpectedRecordSeqMismatch {
+                        expected: 0,
+                        got: tx.expected_record_seq,
+                    });
                 }
                 if self.slot_by_name_key.contains_key(&stmt.name_key)
                     || self.gap_tree.contains_nullifier(&stmt.name_key)
@@ -1536,12 +2298,22 @@ impl ObliviousDirectory {
                 if !ct_eq_32(&old_entry.owner_auth_root, &stmt.auth_root) {
                     return Err(NamingError::OwnerAuthMismatch);
                 }
+                if tx.expected_record_seq != old_entry.record_seq {
+                    return Err(NamingError::ExpectedRecordSeqMismatch {
+                        expected: old_entry.record_seq,
+                        got: tx.expected_record_seq,
+                    });
+                }
+                let next_seq = old_entry
+                    .record_seq
+                    .checked_add(1)
+                    .ok_or(NamingError::RecordSeqOverflow)?;
                 let updated = SealedDirectoryEntry {
                     slot_idx,
                     name_key: stmt.name_key,
                     owner_auth_root: stmt.new_owner_auth_root,
                     lease_era: stmt.lease_era,
-                    record_seq: old_entry.record_seq.saturating_add(1),
+                    record_seq: next_seq,
                     sealed_record: tx.sealed_record.clone(),
                 };
                 self.record_tree.set_leaf(slot_idx, updated.leaf_hash());
@@ -1553,23 +2325,266 @@ impl ObliviousDirectory {
         }
     }
 
-    /// Post a self-verifying [`ZeroRevealTx`] directly into the L1 forced-inclusion box.
-    pub fn enqueue_forced(&mut self, tx: ZeroRevealTx) -> u64 {
+    fn insert_authenticated_entry(
+        &mut self,
+        name_key: Digest50,
+        owner_auth_root: [u8; 32],
+        lease_era: u64,
+        record_seq: u64,
+        sealed_record: SealedNamingRecord,
+        nullifier: [u8; 32],
+    ) -> Result<u64, NamingError> {
+        if sealed_record.ciphertext.len() != RECORD_PLAINTEXT_BYTES {
+            return Err(NamingError::MalformedRecord(
+                "sealed_record ciphertext length must equal RECORD_PLAINTEXT_BYTES",
+            ));
+        }
+        if nullifier == [0u8; 32] || self.spent_fee_nullifiers.contains(&nullifier) {
+            return Err(NamingError::FeeNullifierAlreadySpent);
+        }
+        if self.slot_by_name_key.contains_key(&name_key)
+            || self.gap_tree.contains_nullifier(&name_key)
+        {
+            return Err(NamingError::NameAlreadyRegistered);
+        }
+        let new_slot = self.gap_tree.next_free_idx();
+        let _witness = self.gap_tree.apply_batch(&[name_key])?;
+        let entry = SealedDirectoryEntry {
+            slot_idx: new_slot,
+            name_key,
+            owner_auth_root,
+            lease_era,
+            record_seq,
+            sealed_record,
+        };
+        self.record_tree.set_leaf(new_slot, entry.leaf_hash());
+        self.entries_by_slot.insert(new_slot, entry);
+        self.slot_by_name_key.insert(name_key, new_slot);
+        self.spent_fee_nullifiers.insert(nullifier);
+        Ok(new_slot)
+    }
+
+    /// **Mode 1 (`ScopedSecret`):** Register a secret-salted dead-drop / private rendezvous entry
+    /// (*"registered by Alice — you gotta know her 256-bit salt!"* — `AUDIT_W5_09 C1`), sealing the
+    /// record under `K_enc(secret_salt, label)` with 256-bit offline dictionary resistance.
+    pub fn register_scoped_secret(
+        &mut self,
+        secret_salt: &[u8; 32],
+        label: &str,
+        owner_auth_root: [u8; 32],
+        record: &NamingRecord,
+        fee_nullifier: [u8; 32],
+    ) -> Result<u64, NamingError> {
+        record.validate()?;
+        if record.record_seq != 0 {
+            return Err(NamingError::ExpectedRecordSeqMismatch {
+                expected: 0,
+                got: record.record_seq,
+            });
+        }
+        let name_key = derive_scoped_secret_name_key(secret_salt, label)?;
+        let sealed = SealedNamingRecord::seal_for_scoped_secret(
+            secret_salt,
+            label,
+            &self.directory_scope,
+            &owner_auth_root,
+            record,
+        )?;
+        self.insert_authenticated_entry(
+            name_key,
+            owner_auth_root,
+            record.lease_era,
+            0,
+            sealed,
+            fee_nullifier,
+        )
+    }
+
+    /// **Mode 2 (`ScopedPublic`):** Register an SDSI relative-namespace entry keyed by
+    /// `(owner_root, label)` whose record is encrypted under the authorized reader's `ML-KEM-1024`
+    /// key (`reader_ek_mlkem1024`) rather than the bare public label (`AUDIT_W5_09 C1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_scoped_public(
+        &mut self,
+        owner_root: &[u8; 32],
+        label: &str,
+        owner_auth_root: [u8; 32],
+        reader_ek_mlkem1024: &[u8; MLKEM1024_EK_BYTES],
+        record: &NamingRecord,
+        fee_nullifier: [u8; 32],
+    ) -> Result<(u64, [u8; MLKEM1024_CT_BYTES]), NamingError> {
+        record.validate()?;
+        if record.record_seq != 0 {
+            return Err(NamingError::ExpectedRecordSeqMismatch {
+                expected: 0,
+                got: record.record_seq,
+            });
+        }
+        let name_key = derive_scoped_public_name_key(owner_root, label)?;
+        let (sealed, kem_ct) = SealedNamingRecord::seal_for_reader_kem(
+            owner_root,
+            label,
+            &self.directory_scope,
+            &owner_auth_root,
+            reader_ek_mlkem1024,
+            record,
+        )?;
+        let slot = self.insert_authenticated_entry(
+            name_key,
+            owner_auth_root,
+            record.lease_era,
+            0,
+            sealed,
+            fee_nullifier,
+        )?;
+        self.scoped_public_kem_ct.insert(slot, kem_ct);
+        Ok((slot, kem_ct))
+    }
+
+    /// **Mode 3 (`WebAttested`):** Register a WebPKI domain (e.g. `ember.software`, `*.github.io`,
+    /// `gist.githubusercontent.com`, `*.bsky.network`) gated by a proof-carrying
+    /// [`VerifiedWebAttestation`] from `panzk-zktls` TLS 1.3 `X25519MLKEM768` (`AUDIT_W5_09 C1`).
+    pub fn register_web_attested(
+        &mut self,
+        attestation: &VerifiedWebAttestation,
+        record: &NamingRecord,
+    ) -> Result<u64, NamingError> {
+        record.validate()?;
+        if record.record_seq != 0 {
+            return Err(NamingError::ExpectedRecordSeqMismatch {
+                expected: 0,
+                got: record.record_seq,
+            });
+        }
+        let computed_owner = compute_owner_root(&record.pk_prf, &record.owner_cap_commit);
+        if !ct_eq_32(&computed_owner, &attestation.owner_auth_root()) {
+            return Err(NamingError::OwnerAuthMismatch);
+        }
+        let name_key = derive_web_attested_name_key(attestation.domain())?;
+        let sealed = SealedNamingRecord::seal_for_web_domain(
+            attestation.domain(),
+            &self.directory_scope,
+            &attestation.owner_auth_root(),
+            record,
+        )?;
+        self.insert_authenticated_entry(
+            name_key,
+            attestation.owner_auth_root(),
+            record.lease_era,
+            0,
+            sealed,
+            attestation.attestation_nullifier(),
+        )
+    }
+
+    /// Register a cryptographically verified `DRGWIBE1` escrow graduation directly inside this
+    /// [`ObliviousDirectory`] (`SortedGapTree` + `SlotRecordMerkleTree` + single-use escrow
+    /// nullifier guard), replacing standalone unverified graduation maps (`AUDIT_W5_10 #4`).
+    pub fn register_wibe_graduated(
+        &mut self,
+        gate_id: &[u8; 32],
+        owner_auth_root: [u8; 32],
+        record: &NamingRecord,
+        escrow_nullifier: [u8; 32],
+    ) -> Result<(u64, DirectoryRoot), NamingError> {
+        record.validate()?;
+        let computed_owner = compute_owner_root(&record.pk_prf, &record.owner_cap_commit);
+        if !ct_eq_32(&computed_owner, &owner_auth_root) {
+            return Err(NamingError::OwnerAuthMismatch);
+        }
+        if escrow_nullifier == [0u8; 32] || self.spent_fee_nullifiers.contains(&escrow_nullifier) {
+            return Err(NamingError::FeeNullifierAlreadySpent);
+        }
+        let name_key = derive_wibe_gate_name_key(gate_id);
+        let sealed_record = SealedNamingRecord::seal_for_wibe_gate(
+            gate_id,
+            &self.directory_scope,
+            &owner_auth_root,
+            record,
+        )?;
+        let slot_idx = if let Some(&existing_slot) = self.slot_by_name_key.get(&name_key) {
+            let old = self
+                .entries_by_slot
+                .get(&existing_slot)
+                .ok_or(NamingError::NameNotRegistered)?;
+            if !ct_eq_32(&old.owner_auth_root, &owner_auth_root) {
+                return Err(NamingError::OwnerAuthMismatch);
+            }
+            let updated = SealedDirectoryEntry {
+                slot_idx: existing_slot,
+                name_key,
+                owner_auth_root,
+                lease_era: record.lease_era,
+                record_seq: record.record_seq,
+                sealed_record,
+            };
+            self.record_tree.set_leaf(existing_slot, updated.leaf_hash());
+            self.entries_by_slot.insert(existing_slot, updated);
+            existing_slot
+        } else {
+            let new_slot = self.gap_tree.next_free_idx();
+            let _witness = self.gap_tree.apply_batch(&[name_key])?;
+            let entry = SealedDirectoryEntry {
+                slot_idx: new_slot,
+                name_key,
+                owner_auth_root,
+                lease_era: record.lease_era,
+                record_seq: record.record_seq,
+                sealed_record,
+            };
+            self.record_tree.set_leaf(new_slot, entry.leaf_hash());
+            self.entries_by_slot.insert(new_slot, entry);
+            self.slot_by_name_key.insert(name_key, new_slot);
+            new_slot
+        };
+        self.spent_fee_nullifiers.insert(escrow_nullifier);
+        Ok((slot_idx, self.directory_root()))
+    }
+
+    /// Look up and authenticate a `DRGWIBE1`-graduated identity directly from [`ObliviousDirectory`].
+    pub fn lookup_wibe_graduated(
+        &self,
+        gate_id: &[u8; 32],
+    ) -> Option<(u64, [u8; 32], NamingRecord)> {
+        let name_key = derive_wibe_gate_name_key(gate_id);
+        let &slot_idx = self.slot_by_name_key.get(&name_key)?;
+        let entry = self.entries_by_slot.get(&slot_idx)?;
+        let rec = entry
+            .sealed_record
+            .open_for_wibe_gate(
+                gate_id,
+                &self.directory_scope,
+                &entry.owner_auth_root,
+                entry.lease_era,
+                entry.record_seq,
+            )
+            .ok()?;
+        Some((slot_idx, entry.owner_auth_root, rec))
+    }
+
+    /// Post a self-verifying [`ZeroRevealTx`] directly into the bounded L1 forced-inclusion box
+    /// (`MAX_FORCED_BOX_LEN`, `AUDIT_W5_09 H10` & `H5`).
+    pub fn enqueue_forced(&mut self, tx: ZeroRevealTx) -> Result<u64, NamingError> {
+        if self.forced_box.len() >= MAX_FORCED_BOX_LEN {
+            return Err(NamingError::ForcedBoxFull);
+        }
+        if tx.sealed_record.ciphertext.len() != RECORD_PLAINTEXT_BYTES {
+            return Err(NamingError::MalformedRecord(
+                "sealed_record ciphertext length must equal RECORD_PLAINTEXT_BYTES",
+            ));
+        }
         let deadline_slot = self.current_slot.saturating_add(self.force_inclusion_window);
-        self.forced_box.push(ForcedInclusionItem {
+        self.forced_box.push_back(ForcedInclusionItem {
             tx,
             enqueued_slot: self.current_slot,
             deadline_slot,
         });
-        deadline_slot
+        Ok(deadline_slot)
     }
 
-    /// Permissionlessly drain and execute the oldest item in the L1 forced-inclusion box.
+    /// Permissionlessly drain and execute the oldest item in the L1 forced-inclusion box (`O(1)` pop).
     pub fn drain_forced_one(&mut self) -> Result<ForcedDrainOutcome, NamingError> {
-        if self.forced_box.is_empty() {
-            return Err(NamingError::ForcedBoxEmpty);
-        }
-        let item = self.forced_box.remove(0);
+        let item = self.forced_box.pop_front().ok_or(NamingError::ForcedBoxEmpty)?;
         let name_key = item.tx.statement.name_key;
         let action_kind = item.tx.statement.action_kind;
         match self.apply_tx(&item.tx) {
@@ -1616,7 +2631,9 @@ impl ObliviousDirectory {
         }
         self.current_slot = new_slot;
         self.epoch = self.epoch.saturating_add(1);
-        Ok(self.directory_root())
+        let root = self.directory_root();
+        self.last_finalized_root = Some(root);
+        Ok(root)
     }
 }
 
@@ -1860,9 +2877,42 @@ impl EpochPirMirror {
     /// Layer index for Phase-2 Slot-Record PIR table.
     pub const LAYER_SLOT_RECORDS: u64 = 1;
 
-    /// Compile an immutable epoch snapshot of `dir` into two [`BsgsSubringServerLayer`] PIR tables
-    /// (Table 1: `2^bucket_bits` range-partitioned gap buckets; Table 2: slot-indexed sealed records).
+    /// Compile an immutable production epoch snapshot of `dir` into two [`BsgsSubringServerLayer`]
+    /// PIR tables (`AUDIT_W5_09 H6`: requires `config.is_production()` AND rejects
+    /// `SeedSource::FixedForBenchmark`!).
     pub fn compile_snapshot(
+        dir: &ObliviousDirectory,
+        config: BsgsSubringConfig,
+        bucket_bits: u8,
+        crs: PouwDigest,
+        entropy: &SeedSource<'_>,
+    ) -> Result<Self, NamingError> {
+        if !config.is_production() {
+            return Err(NamingError::PirConfig(
+                "production EpochPirMirror requires BsgsSubringConfig::is_production()",
+            ));
+        }
+        if matches!(entropy, SeedSource::FixedForBenchmark(_)) {
+            return Err(NamingError::PirConfig(
+                "production EpochPirMirror forbids SeedSource::FixedForBenchmark (use SeedSource::OsEntropy)",
+            ));
+        }
+        Self::compile_snapshot_unchecked(dir, config, bucket_bits, crs, entropy)
+    }
+
+    /// Deterministic test/benchmark snapshot compiler allowing `SeedSource::FixedForBenchmark` or
+    /// non-production rings (explicitly separated from [`Self::compile_snapshot`], `AUDIT_W5_09 H6`).
+    pub fn compile_snapshot_for_testing(
+        dir: &ObliviousDirectory,
+        config: BsgsSubringConfig,
+        bucket_bits: u8,
+        crs: PouwDigest,
+        entropy: &SeedSource<'_>,
+    ) -> Result<Self, NamingError> {
+        Self::compile_snapshot_unchecked(dir, config, bucket_bits, crs, entropy)
+    }
+
+    fn compile_snapshot_unchecked(
         dir: &ObliviousDirectory,
         config: BsgsSubringConfig,
         bucket_bits: u8,
@@ -1993,8 +3043,37 @@ pub struct EpochPirClient {
 }
 
 impl EpochPirClient {
-    /// Start a new private EpochPIR client session for `(config, crs)`.
+    /// Start a new private production EpochPIR client session for `(config, crs)`
+    /// (`AUDIT_W5_09 H6`: requires `config.is_production()` AND forbids `SeedSource::FixedForBenchmark`!).
     pub fn new(
+        config: BsgsSubringConfig,
+        crs: PouwDigest,
+        entropy: &SeedSource<'_>,
+    ) -> Result<Self, NamingError> {
+        if !config.is_production() {
+            return Err(NamingError::PirConfig(
+                "production EpochPirClient requires BsgsSubringConfig::is_production()",
+            ));
+        }
+        if matches!(entropy, SeedSource::FixedForBenchmark(_)) {
+            return Err(NamingError::PirConfig(
+                "production EpochPirClient forbids SeedSource::FixedForBenchmark (use SeedSource::OsEntropy)",
+            ));
+        }
+        Self::new_unchecked(config, crs, entropy)
+    }
+
+    /// Deterministic test/benchmark EpochPIR client constructor allowing `FixedForBenchmark`
+    /// (`AUDIT_W5_09 H6`).
+    pub fn new_for_testing(
+        config: BsgsSubringConfig,
+        crs: PouwDigest,
+        entropy: &SeedSource<'_>,
+    ) -> Result<Self, NamingError> {
+        Self::new_unchecked(config, crs, entropy)
+    }
+
+    fn new_unchecked(
         config: BsgsSubringConfig,
         crs: PouwDigest,
         entropy: &SeedSource<'_>,
@@ -2125,6 +3204,101 @@ impl EpochPirClient {
                     canonical_name,
                     &name_key,
                     gap_item,
+                )?;
+                Ok(ObliviousLookupResult::Found(resolved))
+            }
+        }
+    }
+
+    /// Execute a full 2-phase constant-traffic [`BsgsSubringEngine`] EpochPIR lookup for ANY of the
+    /// 4 explicit [`NamingScopeMode`]s (`ScopedSecret`, `ScopedPublic`, `WebAttested`,
+    /// `GlobalHandle` — `AUDIT_W5_09 C1`).
+    ///
+    /// For [`NamingScopeMode::ScopedPublic`], pass `scoped_public_reader = Some((reader_dk, kem_ct))`
+    /// so the record is decrypted via the authorized reader's FIPS 203 `ML-KEM-1024` decapsulation key!
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_mode(
+        &mut self,
+        mirror: &EpochPirMirror,
+        prestaged_gap: &BsgsPrestagedMasks,
+        prestaged_record: &BsgsPrestagedMasks,
+        trusted_root: &DirectoryRoot,
+        mode: &NamingScopeMode,
+        scoped_public_reader: Option<(&[u8; MLKEM1024_DK_BYTES], &[u8; MLKEM1024_CT_BYTES])>,
+    ) -> Result<ObliviousLookupResult, NamingError> {
+        let name_key = mode.derive_name_key()?;
+        let bucket_idx = bucket_of_name_key(&name_key, mirror.bucket_bits)?;
+
+        // Phase 1: Oblivious PIR query for range bucket `bucket_idx`.
+        let k_gap = mirror.gap_params().k;
+        let mut x_gap = vec![0i8; k_gap];
+        x_gap[bucket_idx] = 1;
+        let t_gap = self.next_gap_slot;
+        self.next_gap_slot += 1;
+        let (q_gap, pend_gap) = self
+            .session
+            .query_slice(mirror.gap_params(), &x_gap, t_gap, 1)?;
+        let resp_gap =
+            mirror
+                .gap_layer
+                .respond_slice(&mirror.gap_weight, &q_gap, prestaged_gap)?;
+        let clear_gap = self
+            .session
+            .verify_and_decrypt_slice(
+                pend_gap,
+                mirror.gap_params(),
+                &resp_gap,
+                &mirror.gap_mask,
+                &mirror.gap_sketch,
+            )
+            .map_err(NamingError::PirSketchRejected)?;
+        let gap_bytes = decode_pir_row_bytes(&clear_gap, mirror.gap_row_bytes)?;
+        let phase1 = verify_gap_bucket_bytes(&gap_bytes, trusted_root, &name_key)?;
+
+        // Phase 2: ALWAYS query Table 2 (real `slot_idx` on hit, dummy slot `0` on miss).
+        let target_slot = match &phase1 {
+            Phase1Verdict::Found(it) => it.slot_idx as usize,
+            Phase1Verdict::NotFound(_) => 0usize,
+        };
+        let k_rec = mirror.record_params().k;
+        if target_slot >= k_rec {
+            return Err(NamingError::LyingMirror(
+                "slot_idx exceeds mirror record table rows".into(),
+            ));
+        }
+        let mut x_rec = vec![0i8; k_rec];
+        x_rec[target_slot] = 1;
+        let t_rec = self.next_record_slot;
+        self.next_record_slot += 1;
+        let (q_rec, pend_rec) = self
+            .session
+            .query_slice(mirror.record_params(), &x_rec, t_rec, 1)?;
+        let resp_rec =
+            mirror
+                .record_layer
+                .respond_slice(&mirror.record_weight, &q_rec, prestaged_record)?;
+        let clear_rec = self
+            .session
+            .verify_and_decrypt_slice(
+                pend_rec,
+                mirror.record_params(),
+                &resp_rec,
+                &mirror.record_mask,
+                &mirror.record_sketch,
+            )
+            .map_err(NamingError::PirSketchRejected)?;
+        let rec_bytes = decode_pir_row_bytes(&clear_rec, mirror.record_row_bytes)?;
+
+        match phase1 {
+            Phase1Verdict::NotFound(proof) => Ok(ObliviousLookupResult::NotFound(proof)),
+            Phase1Verdict::Found(gap_item) => {
+                let resolved = verify_and_open_record_row_for_mode(
+                    &rec_bytes,
+                    trusted_root,
+                    mode,
+                    &name_key,
+                    gap_item,
+                    scoped_public_reader,
                 )?;
                 Ok(ObliviousLookupResult::Found(resolved))
             }
@@ -2275,6 +3449,91 @@ fn verify_and_open_record_row(
     })
 }
 
+fn verify_and_open_record_row_for_mode(
+    rec_bytes: &[u8],
+    trusted_root: &DirectoryRoot,
+    mode: &NamingScopeMode,
+    name_key: &Digest50,
+    gap_item: BucketGapItem,
+    scoped_public_reader: Option<(&[u8; MLKEM1024_DK_BYTES], &[u8; MLKEM1024_CT_BYTES])>,
+) -> Result<ResolvedNameRecord, NamingError> {
+    let want_len = 1 + SEALED_ENTRY_WIRE_BYTES + trusted_root.depth * DIGEST_BYTES;
+    if rec_bytes.len() != want_len || rec_bytes[0] != 1 {
+        return Err(NamingError::LyingMirror(
+            "missing or malformed record row for registered slot".into(),
+        ));
+    }
+    let entry = SealedDirectoryEntry::from_bytes(&rec_bytes[1..1 + SEALED_ENTRY_WIRE_BYTES])?;
+    if entry.slot_idx != gap_item.slot_idx || entry.name_key != *name_key {
+        return Err(NamingError::LyingMirror(
+            "record row slot_idx or name_key mismatch".into(),
+        ));
+    }
+    let mut record_merkle_path = Vec::with_capacity(trusted_root.depth);
+    let mut off = 1 + SEALED_ENTRY_WIRE_BYTES;
+    for _ in 0..trusted_root.depth {
+        let mut sib = [0u8; DIGEST_BYTES];
+        sib.copy_from_slice(&rec_bytes[off..off + DIGEST_BYTES]);
+        off += DIGEST_BYTES;
+        record_merkle_path.push(sib);
+    }
+    let rec_root = merkle_root_from_path(entry.leaf_hash(), entry.slot_idx, &record_merkle_path);
+    if rec_root != trusted_root.record_root {
+        return Err(NamingError::LyingMirror(
+            "record Merkle opening does not match trusted DirectoryRoot.record_root".into(),
+        ));
+    }
+    let record = match mode {
+        NamingScopeMode::ScopedSecret { secret_salt, label } => entry
+            .sealed_record
+            .open_for_scoped_secret(
+                secret_salt,
+                label,
+                &trusted_root.directory_scope,
+                &entry.owner_auth_root,
+                entry.lease_era,
+                entry.record_seq,
+            )?,
+        NamingScopeMode::ScopedPublic { owner_root, label } => {
+            let (dk, kem_ct) = scoped_public_reader.ok_or(NamingError::AeadAuthFailed)?;
+            entry.sealed_record.open_with_reader_dk(
+                owner_root,
+                label,
+                &trusted_root.directory_scope,
+                &entry.owner_auth_root,
+                entry.lease_era,
+                entry.record_seq,
+                dk,
+                kem_ct,
+            )?
+        }
+        NamingScopeMode::WebAttested { domain } => entry.sealed_record.open_for_web_domain(
+            domain,
+            &trusted_root.directory_scope,
+            &entry.owner_auth_root,
+            entry.lease_era,
+            entry.record_seq,
+        )?,
+        NamingScopeMode::GlobalHandle { handle } => entry.sealed_record.open(
+            handle,
+            &trusted_root.directory_scope,
+            &entry.owner_auth_root,
+            entry.lease_era,
+            entry.record_seq,
+        )?,
+    };
+    Ok(ResolvedNameRecord {
+        canonical_name: mode.display_label(),
+        name_key: *name_key,
+        slot_idx: entry.slot_idx,
+        owner_auth_root: entry.owner_auth_root,
+        record,
+        gap_leaf: gap_item.leaf,
+        gap_merkle_path: gap_item.gap_merkle_path,
+        record_merkle_path,
+    })
+}
+
 // ------------------------------------------------------------------------------------------------
 // 6. Sprague–Miller Petname Book (`PetnameBook`) with Confusable / Homograph & Pin-Swap Refusal
 // ------------------------------------------------------------------------------------------------
@@ -2306,6 +3565,9 @@ pub fn petname_confusable_skeleton(raw: &str) -> Result<String, PetnameError> {
         } else {
             ch
         };
+        // AUDIT_W5_09 M4: map vertical bar `'|'` (and fullwidth `'｜'` after normalization) -> `'i'`
+        // BEFORE ASCII punctuation stripping so `"a|ice"` collides with `"alice"`!
+        let ch = if ch == '|' { 'i' } else { ch };
         if ch.is_whitespace() || ch.is_ascii_punctuation() {
             continue;
         }
@@ -2348,6 +3610,8 @@ pub struct PetnameEntry {
     pub pinned_name_key: Digest50,
     pub canonical_name_hint: Option<String>,
     pub min_record_seq: u64,
+    /// Monotonically advancing authenticated directory epoch (`AUDIT_W5_09 M3`).
+    pub last_verified_epoch: u64,
 }
 
 /// Sprague–Miller bidirectional Petname Book pinning human-memorable local petnames to
@@ -2410,6 +3674,7 @@ impl PetnameBook {
             pinned_name_key,
             canonical_name_hint,
             min_record_seq,
+            last_verified_epoch: 0,
         };
         self.skeleton_by_owner
             .insert(owner_auth_root, skeleton.clone());
@@ -2482,6 +3747,71 @@ impl PetnameBook {
         Ok(Some(pinned))
     }
 
+    /// Verify a freshly PIR-resolved record AND monotonically advance `min_record_seq` and
+    /// `last_verified_epoch` (`AUDIT_W5_09 M3`: closes rollback gaps after sequence bumps!).
+    pub fn verify_resolved_and_advance(
+        &mut self,
+        canonical_name: &str,
+        resolved: &ResolvedNameRecord,
+        verified_epoch: u64,
+    ) -> Result<Option<&PetnameEntry>, PetnameError> {
+        let expected_key =
+            derive_name_key(canonical_name).map_err(|_| PetnameError::NameKeyMismatch)?;
+        self.verify_resolved_key_and_advance(&expected_key, resolved, verified_epoch)
+    }
+
+    /// Mode-aware variant of [`Self::verify_resolved_and_advance`] supporting all 4 [`NamingScopeMode`]s.
+    pub fn verify_resolved_mode_and_advance(
+        &mut self,
+        mode: &NamingScopeMode,
+        resolved: &ResolvedNameRecord,
+        verified_epoch: u64,
+    ) -> Result<Option<&PetnameEntry>, PetnameError> {
+        let expected_key = mode
+            .derive_name_key()
+            .map_err(|_| PetnameError::NameKeyMismatch)?;
+        self.verify_resolved_key_and_advance(&expected_key, resolved, verified_epoch)
+    }
+
+    fn verify_resolved_key_and_advance(
+        &mut self,
+        expected_key: &Digest50,
+        resolved: &ResolvedNameRecord,
+        verified_epoch: u64,
+    ) -> Result<Option<&PetnameEntry>, PetnameError> {
+        if *expected_key != resolved.name_key {
+            return Err(PetnameError::NameKeyMismatch);
+        }
+        let Some(skel) = self.skeleton_by_name_key.get(&resolved.name_key).cloned() else {
+            return Ok(None);
+        };
+        let pinned = self.by_skeleton.get_mut(&skel).unwrap();
+        if !ct_eq_32(&pinned.owner_auth_root, &resolved.owner_auth_root) {
+            return Err(PetnameError::PinnedOwnerMismatch {
+                petname: pinned.display_petname.clone(),
+                expected_owner: pinned.owner_auth_root,
+                resolved_owner: resolved.owner_auth_root,
+            });
+        }
+        if resolved.record.record_seq < pinned.min_record_seq {
+            return Err(PetnameError::RecordSequenceRollback {
+                petname: pinned.display_petname.clone(),
+                min_seq: pinned.min_record_seq,
+                got_seq: resolved.record.record_seq,
+            });
+        }
+        if verified_epoch < pinned.last_verified_epoch {
+            return Err(PetnameError::EpochRollback {
+                petname: pinned.display_petname.clone(),
+                min_epoch: pinned.last_verified_epoch,
+                got_epoch: verified_epoch,
+            });
+        }
+        pinned.min_record_seq = pinned.min_record_seq.max(resolved.record.record_seq);
+        pinned.last_verified_epoch = pinned.last_verified_epoch.max(verified_epoch);
+        Ok(Some(&self.by_skeleton[&skel]))
+    }
+
     /// Explicitly accept a verified owner key rotation for an existing petname (e.g. after
     /// out-of-band confirmation), updating the bidirectional owner index atomically.
     pub fn confirm_owner_rotation(
@@ -2510,6 +3840,203 @@ impl PetnameBook {
         entry.owner_auth_root = new_owner_auth_root;
         entry.min_record_seq = entry.min_record_seq.max(new_record_seq);
         Ok(&self.by_skeleton[&skel])
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 7. Unified Address Resolver (`PetnameBook -> EpochPIR -> DRGDISC2 / DRGWIBE1 / hiding DRGBLE1`)
+// ------------------------------------------------------------------------------------------------
+
+/// Configuration for pre-onboarding `DRGWIBE1` fallback when a WebPKI / GitHub / Bluesky domain
+/// (`NamingScopeMode::WebAttested`) is not yet registered in [`ObliviousDirectory`].
+pub struct WibeWebMissContext<'a> {
+    pub params: &'a WitnessKemParams,
+    pub mpk: &'a WitnessKemMasterPk,
+    /// Pinned `(t_notary, N_notary)` `pqtlsn` notary quorum root for the web/GitHub/Bluesky gate.
+    pub notary_quorum_root: [u8; 32],
+    /// Canonical `.well-known` / endpoint path hash bound into [`GateCondition::PqtlsnDnsOrigin`].
+    pub well_known_path_hash: [u8; 32],
+}
+
+/// Configuration for air-gapped hiding-ZK `DRGBLE1` (`Phi71LnpLiteZk`) fallback when the sender has
+/// no live directory / EpochPIR mirror connection.
+pub struct BleAirGapContext<'a> {
+    pub ctx: &'a CuckooBleContext,
+    pub directory_root: &'a BleDirectoryRoot,
+    /// 32-byte note key `k_note` sealed via hiding `DRGBLE1` DA escrow.
+    pub k_note: [u8; 32],
+    /// 32-byte hiding note commitment blinding nonce `rho`.
+    pub rho: [u8; 32],
+    /// 32-byte encryption seed (OS CSPRNG in production).
+    pub enc_seed: [u8; 32],
+}
+
+/// Unified end-to-end delivery output returned by [`UnifiedAddressResolver::resolve_and_seal`].
+#[derive(Clone, Debug)]
+pub enum SealedAddressDelivery {
+    /// **Directory Hit (`DRGDISC2`, 0-cohort `2,126 B`):** Verified via 2-phase `EpochPIR` +
+    /// `PetnameBook` pin guard and sealed under the recipient's `ML-KEM-1024` key (`dir_id`).
+    DirectoryHitDrgDisc2 {
+        resolved: ResolvedNameRecord,
+        pinned_petname: Option<String>,
+        envelope: NoteDiscoveryEnvelope,
+        wire_bytes: Vec<u8>,
+    },
+    /// **Web / GitHub / Bluesky Miss (`DRGWIBE1` with `Π_wf`):** Verified cryptographic gap
+    /// non-existence proof + `Phi71LnpLiteZk`-proved `DRGWIBE1` ciphertext gated on
+    /// `GateCondition::PqtlsnDnsOrigin` / `PqtlsnGithubHandle`!
+    WebMissDrgWibe1 {
+        domain: String,
+        non_existence_proof: GapNonExistenceProof,
+        gate_condition: GateCondition,
+        ciphertext: WitnessKemCiphertext,
+        wire_bytes: Vec<u8>,
+    },
+    /// **Air-Gapped Fallback (hiding `Phi71LnpLiteZk` `DRGBLE1`):** Zero sender directory query;
+    /// `96 B` [`OnChainBleAnchor`] + hiding 3-path `LNP-Lite` [`DaEscrowReceipt`]!
+    AirGappedDrgBle1 {
+        recipient_id: Vec<u8>,
+        anchor: OnChainBleAnchor,
+        ciphertext: CuckooBleCiphertext,
+        receipt: DaEscrowReceipt,
+    },
+}
+
+/// Online 2-phase `EpochPIR` resolution inputs for [`UnifiedAddressResolver::resolve_and_seal`].
+pub struct OnlinePirResolution<'a> {
+    pub client: &'a mut EpochPirClient,
+    pub mirror: &'a EpochPirMirror,
+    pub prestaged_gap: &'a BsgsPrestagedMasks,
+    pub prestaged_record: &'a BsgsPrestagedMasks,
+    pub trusted_root: &'a DirectoryRoot,
+    /// Optional authorized reader `ML-KEM-1024` `(dk, kem_ct)` when resolving [`NamingScopeMode::ScopedPublic`].
+    pub scoped_public_reader: Option<(&'a [u8; MLKEM1024_DK_BYTES], &'a [u8; MLKEM1024_CT_BYTES])>,
+}
+
+/// Unified DreggOS address resolver connecting:
+/// `PetnameBook` (confusable refusal + monotonic pin advancement)
+/// → 2-phase `BsgsSubringEngine` `EpochPIR`
+/// → `DRGDISC2` on Hit (`2,126 B`) / `DRGWIBE1` (`Π_wf`) on Web/GitHub/Bluesky Miss /
+///   hiding-`Phi71LnpLiteZk` `DRGBLE1` when air-gapped!
+pub struct UnifiedAddressResolver;
+
+impl UnifiedAddressResolver {
+    /// Resolve `mode` (online via 2-phase `EpochPIR` when `online` is `Some`, or air-gapped via
+    /// hiding `DRGBLE1` when `online` is `None`) and seal `note_plaintext` into the appropriate
+    /// post-quantum delivery envelope!
+    pub fn resolve_and_seal(
+        petname_book: &mut PetnameBook,
+        mode: &NamingScopeMode,
+        note_plaintext: &[u8],
+        online: Option<OnlinePirResolution<'_>>,
+        wibe_web_fallback: Option<WibeWebMissContext<'_>>,
+        ble_airgap_fallback: Option<BleAirGapContext<'_>>,
+    ) -> Result<SealedAddressDelivery, NamingError> {
+        let Some(pir) = online else {
+            // Air-gapped path: seal directly via hiding-ZK `DRGBLE1` with zero sender directory query!
+            let ble = ble_airgap_fallback.ok_or(NamingError::DeliveryFallbackUnavailable(
+                "air-gapped resolution requires BleAirGapContext",
+            ))?;
+            let recipient_id = mode.display_label().into_bytes();
+            let (anchor, ciphertext, receipt) = DaIntermediatedBleEscrow::prove(
+                ble.ctx,
+                ble.directory_root,
+                &recipient_id,
+                &ble.k_note,
+                &ble.rho,
+                ble.enc_seed,
+            )
+            .map_err(NamingError::BleEscrowFailed)?;
+            return Ok(SealedAddressDelivery::AirGappedDrgBle1 {
+                recipient_id,
+                anchor,
+                ciphertext,
+                receipt,
+            });
+        };
+
+        let lookup = pir.client.lookup_mode(
+            pir.mirror,
+            pir.prestaged_gap,
+            pir.prestaged_record,
+            pir.trusted_root,
+            mode,
+            pir.scoped_public_reader,
+        )?;
+
+        match lookup {
+            ObliviousLookupResult::Found(resolved) => {
+                // Verify pin AND monotonically advance `min_record_seq` + `last_verified_epoch` (`M3`).
+                let pinned_petname = petname_book
+                    .verify_resolved_mode_and_advance(mode, &resolved, pir.trusted_root.epoch)?
+                    .map(|p| p.display_petname.clone());
+                let envelope = seal_note_discovery(
+                    &resolved.record.ek_mlkem1024,
+                    &resolved.record.dir_id(),
+                    note_plaintext,
+                )
+                .map_err(|e| NamingError::MalformedRecord(match e {
+                    _ => "DRGDISC2 seal_note_discovery failed",
+                }))?;
+                let wire_bytes = envelope
+                    .encode()
+                    .map_err(|_| NamingError::MalformedRecord("DRGDISC2 encode failed"))?;
+                Ok(SealedAddressDelivery::DirectoryHitDrgDisc2 {
+                    resolved,
+                    pinned_petname,
+                    envelope,
+                    wire_bytes,
+                })
+            }
+            ObliviousLookupResult::NotFound(non_exist) => {
+                verify_non_existence_proof(&non_exist, pir.trusted_root)?;
+                if let NamingScopeMode::WebAttested { domain } = mode {
+                    if is_web_wibe_miss_domain(domain) {
+                        if let Some(wibe) = wibe_web_fallback {
+                            let gate_condition = GateCondition::PqtlsnDnsOrigin {
+                                domain_lc: domain.clone(),
+                                well_known_path_hash: wibe.well_known_path_hash,
+                                notary_quorum_root: wibe.notary_quorum_root,
+                            };
+                            let ciphertext = encrypt_witness_kem_os(
+                                wibe.params,
+                                wibe.mpk,
+                                &gate_condition,
+                                note_plaintext,
+                            )
+                            .map_err(NamingError::WibeSealFailed)?;
+                            let wire_bytes = ciphertext.encode();
+                            return Ok(SealedAddressDelivery::WebMissDrgWibe1 {
+                                domain: domain.clone(),
+                                non_existence_proof: non_exist,
+                                gate_condition,
+                                ciphertext,
+                                wire_bytes,
+                            });
+                        }
+                    }
+                }
+                if let Some(ble) = ble_airgap_fallback {
+                    let recipient_id = mode.display_label().into_bytes();
+                    let (anchor, ciphertext, receipt) = DaIntermediatedBleEscrow::prove(
+                        ble.ctx,
+                        ble.directory_root,
+                        &recipient_id,
+                        &ble.k_note,
+                        &ble.rho,
+                        ble.enc_seed,
+                    )
+                    .map_err(NamingError::BleEscrowFailed)?;
+                    return Ok(SealedAddressDelivery::AirGappedDrgBle1 {
+                        recipient_id,
+                        anchor,
+                        ciphertext,
+                        receipt,
+                    });
+                }
+                Err(NamingError::NameNotRegistered)
+            }
+        }
     }
 }
 
@@ -2572,6 +4099,11 @@ mod tests {
         backend: ZeroRevealProofBackend,
         rng: &mut XofRng,
     ) -> ZeroRevealTx {
+        let expected_record_seq = if action_kind == ACTION_UPDATE {
+            record.record_seq.saturating_sub(1)
+        } else {
+            0
+        };
         let nonce = [fee_nonce as u8 ^ 0x3C; NAMING_AEAD_NONCE_BYTES];
         let sealed_record =
             SealedNamingRecord::seal_with_nonce(name, &scope, &new_owner_auth_root, record, nonce)
@@ -2593,6 +4125,7 @@ mod tests {
             statement,
             sealed_record,
             proof,
+            expected_record_seq,
         }
     }
 
@@ -2819,7 +4352,7 @@ mod tests {
             ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128),
             &mut rng,
         );
-        let deadline = dir.enqueue_forced(tx_charlie);
+        let deadline = dir.enqueue_forced(tx_charlie).expect("enqueue forced");
         assert_eq!(deadline, 50);
 
         // Malicious coordinator trying to skip Charlie and finalize at slot 50 is REJECTED!
@@ -2905,11 +4438,11 @@ mod tests {
         let crs = tshake32(&[b"TEST/PIR-CRS/v1"]);
         let entropy = SeedSource::FixedForBenchmark(b"oblivious-naming-pir-e2e-v1");
         let t_compile = Instant::now();
-        let mirror = EpochPirMirror::compile_snapshot(&dir, pir_cfg, 4, crs, &entropy)
+        let mirror = EpochPirMirror::compile_snapshot_for_testing(&dir, pir_cfg, 4, crs, &entropy)
             .expect("compile BsgsSubringEngine EpochPIR mirror");
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1e3;
 
-        let mut client = EpochPirClient::new(pir_cfg, crs, &entropy).expect("PIR client");
+        let mut client = EpochPirClient::new_for_testing(pir_cfg, crs, &entropy).expect("PIR client");
         let t_stage = Instant::now();
         let (pre_gap, pre_rec) = mirror.prestage_client(&client).expect("prestage ksk");
         let stage_ms = t_stage.elapsed().as_secs_f64() * 1e3;
@@ -3081,11 +4614,11 @@ mod tests {
         let crs = tshake32(&[b"TEST/STD128-PIR-CRS/v1"]);
         let entropy = SeedSource::FixedForBenchmark(b"oblivious-naming-std128-pir-v1");
         let t_c = Instant::now();
-        let mirror = EpochPirMirror::compile_snapshot(&dir, pir_cfg, 3, crs, &entropy)
+        let mirror = EpochPirMirror::compile_snapshot_for_testing(&dir, pir_cfg, 3, crs, &entropy)
             .expect("compile Standard128 EpochPIR mirror");
         let compile_ms = t_c.elapsed().as_secs_f64() * 1e3;
 
-        let mut client = EpochPirClient::new(pir_cfg, crs, &entropy).expect("Standard128 client");
+        let mut client = EpochPirClient::new_for_testing(pir_cfg, crs, &entropy).expect("Standard128 client");
         let t_s = Instant::now();
         let (pre_gap, pre_rec) = mirror.prestage_client(&client).expect("prestage Standard128 ksk");
         let stage_ms = t_s.elapsed().as_secs_f64() * 1e3;
@@ -3115,5 +4648,542 @@ mod tests {
             "[MicroVoleith(Fast128)] {} B prove={fast_prove_ms:.1}ms verify={fast_verify_ms:.1}ms | [BsgsSubringEngine Standard128 (n=4096, T=128)] buckets=8 compile={compile_ms:.1}ms prestage={stage_ms:.1}ms lookup(2-phase)={lookup_ms:.1}ms",
             tx.proof.byte_len(),
         );
+    }
+
+    #[test]
+    fn closes_w5_09_m1_h5_h6_h10_m2_m3_m4_adversarial_checks() {
+        let scope = tshake32(&[b"TEST/HARDEN-W5-09/v1"]);
+        let mut dir = ObliviousDirectory::new(scope, 10, 50).expect("dir");
+        let mut rng = XofRng::from_seed([0xD4; 32]);
+        let (alice_c, alice_g, alice_owner) = test_custody(31);
+
+        // M1: Dual-MAC 276 B SURB fits cleanly inside `RECORD_PLAINTEXT_BYTES = 2_048`!
+        let relays: [RelayNode; HOPS] = [RelayNode::new(301), RelayNode::new(302), RelayNode::new(303)];
+        let circuit = ClientCircuit::setup(&relays, 399, 1, 0, 100).expect("circuit");
+        let (surb2, _) =
+            circuit.build_affine_surb_envelope(AffineSurbMode::DualMac, 9, SURB_E2E_TAG_LEN + 64);
+        let surb2_bytes = surb2.to_bytes();
+        assert_eq!(surb2_bytes.len(), AFFINE_SURB_LEN_2MAC);
+        let dual_rec = NamingRecord {
+            ek_mlkem1024: *alice_c.mlkem1024_encapsulation_key(),
+            pk_prf: alice_c.pk_prf(),
+            onion_intro_surb: surb2_bytes,
+            onion_surb_mode: AffineSurbMode::DualMac,
+            owner_cap_commit: alice_g,
+            lease_era: 50,
+            record_seq: 0,
+        };
+        let encoded = dual_rec.encode_padded().expect("M1: DualMac 276 B SURB must fit in 2048 B");
+        assert_eq!(NamingRecord::decode_padded(&encoded).expect("decode DualMac"), dual_rec);
+
+        // H5: Malformed ciphertext lengths (0, 2047, 2049) rejected BEFORE proof verify / mutation!
+        let tx_ok = make_signed_tx(
+            "dualmac-user",
+            &alice_c,
+            &alice_g,
+            alice_owner,
+            scope,
+            &dual_rec,
+            9001,
+            ACTION_REGISTER,
+            ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128),
+            &mut rng,
+        );
+        for bad_len in [0usize, RECORD_PLAINTEXT_BYTES - 1, RECORD_PLAINTEXT_BYTES + 1] {
+            let mut bad_tx = tx_ok.clone();
+            bad_tx.sealed_record.ciphertext = vec![0xAA; bad_len];
+            assert!(
+                matches!(dir.apply_tx(&bad_tx), Err(NamingError::MalformedRecord(_))),
+                "H5: apply_tx MUST reject ciphertext length {bad_len}"
+            );
+            assert!(
+                matches!(dir.enqueue_forced(bad_tx), Err(NamingError::MalformedRecord(_))),
+                "H5: enqueue_forced MUST reject ciphertext length {bad_len}"
+            );
+        }
+        assert_eq!(dir.registered_count(), 0);
+
+        // M2: Wrong expected_record_seq rejected on BOTH register (`!= 0`) and update (`!= old_seq`)!
+        let mut bad_reg_seq = tx_ok.clone();
+        bad_reg_seq.expected_record_seq = 1;
+        assert_eq!(
+            dir.apply_tx(&bad_reg_seq),
+            Err(NamingError::ExpectedRecordSeqMismatch { expected: 0, got: 1 })
+        );
+        let slot = dir.apply_tx(&tx_ok).expect("valid DualMac register");
+
+        let mut upd_rec1 = dual_rec.clone();
+        upd_rec1.record_seq = 1;
+        let mut bad_upd = make_signed_tx(
+            "dualmac-user",
+            &alice_c,
+            &alice_g,
+            alice_owner,
+            scope,
+            &upd_rec1,
+            9002,
+            ACTION_UPDATE,
+            ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128),
+            &mut rng,
+        );
+        bad_upd.expected_record_seq = 5;
+        assert_eq!(
+            dir.apply_tx(&bad_upd),
+            Err(NamingError::ExpectedRecordSeqMismatch { expected: 0, got: 5 })
+        );
+        bad_upd.expected_record_seq = 0;
+        assert_eq!(dir.apply_tx(&bad_upd).expect("valid CAS update"), slot);
+        assert_eq!(dir.entry_at_slot(slot).unwrap().record_seq, 1);
+
+        // H6: Production `EpochPirMirror::compile_snapshot` & `EpochPirClient::new` MUST reject
+        //     `FixedForBenchmark` AND non-production ring configs!
+        let crs = tshake32(&[b"TEST/H6-CRS"]);
+        let bench_ent = SeedSource::FixedForBenchmark(b"forbidden-in-prod");
+        let prod_cfg = BsgsSubringConfig::everyday80();
+        assert!(matches!(
+            EpochPirMirror::compile_snapshot(&dir, prod_cfg, 3, crs, &bench_ent),
+            Err(NamingError::PirConfig(_))
+        ));
+        assert!(matches!(
+            EpochPirClient::new(prod_cfg, crs, &bench_ent),
+            Err(NamingError::PirConfig(_))
+        ));
+        let mut toy_cfg = prod_cfg;
+        toy_cfg.n = 64; // non-production insecure ring
+        assert!(!toy_cfg.is_production());
+        assert!(matches!(
+            EpochPirMirror::compile_snapshot(&dir, toy_cfg, 3, crs, &SeedSource::OsEntropy),
+            Err(NamingError::PirConfig(_))
+        ));
+        assert!(matches!(
+            EpochPirClient::new(toy_cfg, crs, &SeedSource::OsEntropy),
+            Err(NamingError::PirConfig(_))
+        ));
+
+        // M4: `'|'` and fullwidth `'｜'` map to `'i'` BEFORE punctuation stripping!
+        assert_eq!(petname_confusable_skeleton("a|ice").unwrap(), "aiice");
+        assert_eq!(petname_confusable_skeleton("alice").unwrap(), "aiice");
+        assert_eq!(petname_confusable_skeleton("ａ｜ｉｃｅ").unwrap(), "aiice");
+
+        // M3: `PetnameBook::verify_resolved_and_advance` advances `min_record_seq` & `last_verified_epoch`
+        //     monotonically and rejects subsequent seq OR epoch rollbacks!
+        let mut book = PetnameBook::new();
+        let nk = derive_name_key("dualmac-user").unwrap();
+        let mk_res = |seq: u64| {
+            let mut r = dual_rec.clone();
+            r.record_seq = seq;
+            ResolvedNameRecord {
+                canonical_name: "dualmac-user".into(),
+                name_key: nk,
+                slot_idx: slot,
+                owner_auth_root: alice_owner,
+                record: r,
+                gap_leaf: GapLeaf { lo: nk, hi: KEY_MAX },
+                gap_merkle_path: vec![],
+                record_merkle_path: vec![],
+            }
+        };
+        let res0 = mk_res(0);
+        book.pin_from_resolved("Alice", &res0).unwrap();
+        // Confusable `a|ice` and fullwidth `ａ｜ｉｃｅ` MUST be refused!
+        assert!(book.pin_petname("a|ice", [0x11; 32], [0x22; 50], None, 0).is_err());
+        assert!(book.pin_petname("ａ｜ｉｃｅ", [0x11; 32], [0x22; 50], None, 0).is_err());
+        // Advance to seq=2 at epoch=5
+        let res2 = mk_res(2);
+        let pinned = book.verify_resolved_and_advance("dualmac-user", &res2, 5).unwrap().unwrap();
+        assert_eq!(pinned.min_record_seq, 2);
+        assert_eq!(pinned.last_verified_epoch, 5);
+        // Rollback to seq=1 at epoch=6 MUST be rejected!
+        assert!(matches!(
+            book.verify_resolved_and_advance("dualmac-user", &mk_res(1), 6),
+            Err(PetnameError::RecordSequenceRollback { min_seq: 2, got_seq: 1, .. })
+        ));
+        // Rollback to epoch=4 at seq=2 MUST be rejected!
+        assert!(matches!(
+            book.verify_resolved_and_advance("dualmac-user", &res2, 4),
+            Err(PetnameError::EpochRollback { min_epoch: 5, got_epoch: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn four_pki_modes_and_unified_address_resolver_hit_webmiss_airgap() {
+        use dsig_dark_coord::cuckoo_module_ble::{
+            CuckooBleContext, CuckooBleCurator, DaIntermediatedBleEscrow,
+            decrypt_local as ble_decrypt_local, keygen_with_seed as ble_keygen,
+        };
+        use dsig_dark_coord::sec_gated_release::{
+            SecAccessPolicy, SecGatedProfile, WitnessKemParams, wibe_dkg_deal_seat_with_rng,
+            wibe_dkg_derive_master_pk,
+        };
+        use panzk_zktls::pqtlsn_bridge::{
+            GROUP_SECP256R1, GROUP_X25519_MLKEM768, PQTLSN_BRIDGE_DOMAIN,
+            PQTLSN_ENGINE_AUTHENTICATED, PqSeatPin, PqSeatScheme, PqTlsnCommittee,
+            PqTlsnDeferredTranscript, PqTlsnQuorumAttestation, PqTlsnReleaseBinding,
+            PqTlsnSeatEndorsement,
+        };
+        use panzk_zktls::{ExchangeWire, WireRecord};
+        use qsag_cred::{
+            MlDsaLevel, ml_dsa_keygen_from_seed as mldsa_keygen,
+            ml_dsa_sign_deterministic as mldsa_sign,
+        };
+
+        let scope = tshake32(&[b"TEST/4MODE-UNIFIED/v1"]);
+        let mut dir = ObliviousDirectory::new(scope, 8, 50).expect("dir");
+        let (alice_c, _alice_g, alice_owner) = test_custody(41);
+        let (bob_c, _bob_g, bob_owner) = test_custody(42);
+
+        // Mode 1 (`ScopedSecret`): Alice's 256-bit secret salt + label `"alice"`!
+        let salt = tshake32(&[b"ALICE/256B-SECRET-SALT"]);
+        let mode_secret = NamingScopeMode::ScopedSecret {
+            secret_salt: salt,
+            label: "alice".into(),
+        };
+        assert!(mode_secret.has_offline_dictionary_resistance());
+        assert!(!NamingScopeMode::GlobalHandle { handle: "alice".into() }.has_offline_dictionary_resistance());
+        let alice_rec = make_record(&alice_c, 61, 100, 0);
+        dir.register_scoped_secret(&salt, "alice", alice_owner, &alice_rec, [0x11; 32])
+            .expect("register ScopedSecret");
+        // All-zero salt MUST be refused!
+        assert!(dir
+            .register_scoped_secret(&[0u8; 32], "alice", alice_owner, &alice_rec, [0x12; 32])
+            .is_err());
+
+        // Mode 2 (`ScopedPublic`): SDSI relative namespace sealed under reader's ML-KEM-1024 key!
+        let reader_kp = mlkem1024::MlKem1024DecapsKey::keygen_from_seed(&[0x55; 32], &[0x56; 32]);
+        let reader_ek = *reader_kp.encapsulation_key();
+        let reader_dk = reader_kp.to_bytes();
+        let wrong_kp = mlkem1024::MlKem1024DecapsKey::keygen_from_seed(&[0x66; 32], &[0x67; 32]);
+        let wrong_dk = wrong_kp.to_bytes();
+        let mode_sdsi = NamingScopeMode::ScopedPublic {
+            owner_root: alice_owner,
+            label: "inbox".into(),
+        };
+        let bob_rec = make_record(&bob_c, 62, 100, 0);
+        let (sdsi_slot, sdsi_kem_ct) = dir
+            .register_scoped_public(
+                &alice_owner,
+                "inbox",
+                bob_owner,
+                &reader_ek,
+                &bob_rec,
+                [0x22; 32],
+            )
+            .expect("register ScopedPublic");
+        assert_eq!(dir.scoped_public_kem_ct(sdsi_slot), Some(&sdsi_kem_ct));
+
+        // Mode 3 (`WebAttested`): Gate `ember.software` via live `panzk-zktls` TLS 1.3 `X25519MLKEM768`!
+        let (web_c, web_g, web_owner) = test_custody(43);
+        let web_rec = NamingRecord {
+            ek_mlkem1024: *web_c.mlkem1024_encapsulation_key(),
+            pk_prf: web_c.pk_prf(),
+            onion_intro_surb: test_onion_surb(63),
+            onion_surb_mode: AffineSurbMode::SingleMac,
+            owner_cap_commit: web_g,
+            lease_era: 100,
+            record_seq: 0,
+        };
+        assert_eq!(compute_owner_root(&web_rec.pk_prf, &web_rec.owner_cap_commit), web_owner);
+        // Build a real 2-of-3 ML-DSA-87 PQ-TLSN notary quorum attesting `ember.software` under X25519MLKEM768!
+        let keys: Vec<_> = (0..3u8)
+            .map(|i| mldsa_keygen(MlDsaLevel::MlDsa87, &[0x70 + i; 32]))
+            .collect();
+        let pins: Vec<_> = keys
+            .iter()
+            .map(|(pk, _)| PqSeatPin::from_public_key(PqSeatScheme::MlDsa87, pk).unwrap())
+            .collect();
+        let committee = PqTlsnCommittee::new(2, pins).unwrap();
+        let group_policy = PqGroupPolicy::Exact(PqNamedGroup::X25519MlKem768);
+        let wire = ExchangeWire {
+            request_seq: 0,
+            request: WireRecord {
+                ciphertext: b"GET /.well-known/dregg.json HTTP/1.1\r\nHost: ember.software\r\n\r\n".to_vec(),
+                tag: [0x11; 16],
+            },
+            response_seq: 0,
+            response: WireRecord {
+                ciphertext: b"HTTP/1.1 200 OK\r\n\r\n{\"owner\":\"ok\"}".to_vec(),
+                tag: [0x22; 16],
+            },
+        };
+        let (req_record_digest, resp_record_digest) = wire.record_digests().unwrap();
+        let transcript = PqTlsnDeferredTranscript {
+            threshold: committee.threshold(),
+            committee_size: committee.size(),
+            committee_digest: committee.digest(),
+            share_commitments: vec![[0x31; 50], [0x32; 50], [0x33; 50]],
+            session_id: [0x44; 32],
+            context: [0x55; 32],
+            engine: PQTLSN_ENGINE_AUTHENTICATED,
+            sni_hostname: b"ember.software".to_vec(),
+            timestamp_unix_s: 1_760_000_000,
+            named_group: GROUP_X25519_MLKEM768,
+            cipher_suite: 0x1303, // TLS_CHACHA20_POLY1305_SHA256
+            hello_hash: [0x66; 32],
+            handshake_hash: [0x77; 32],
+            opened_shts: [0x88; 32],
+            request_seq: 0,
+            req_record_digest,
+            response_seq: 0,
+            resp_record_digest,
+            release_binding: PqTlsnReleaseBinding::Deferred {
+                sats_commit: [0x91; 32],
+                pad_commit: [0x92; 32],
+                release_lock: [0x93; 32],
+            },
+        };
+        let sign_msg = transcript.signing_message();
+        let e0 = PqTlsnSeatEndorsement {
+            seat: 0,
+            scheme: PqSeatScheme::MlDsa87,
+            public_key: keys[0].0.clone(),
+            signature: mldsa_sign(&keys[0].1, &sign_msg, PQTLSN_BRIDGE_DOMAIN).unwrap(),
+        };
+        let e2 = PqTlsnSeatEndorsement {
+            seat: 2,
+            scheme: PqSeatScheme::MlDsa87,
+            public_key: keys[2].0.clone(),
+            signature: mldsa_sign(&keys[2].1, &sign_msg, PQTLSN_BRIDGE_DOMAIN).unwrap(),
+        };
+        let pq_att = PqTlsnQuorumAttestation::assemble(transcript.clone(), vec![e0, e2]);
+        let verified_web = VerifiedWebAttestation::verify_pqtlsn_quorum_attestation(
+            "ember.software",
+            web_owner,
+            &committee,
+            &group_policy,
+            &wire,
+            &pq_att,
+        )
+        .expect("X25519MLKEM768 WebAttested verification succeeds");
+        // Classical secp256r1 downgrade MUST be rejected fail-closed!
+        let mut classical_tr = transcript.clone();
+        classical_tr.named_group = GROUP_SECP256R1;
+        let classical_att = PqTlsnQuorumAttestation::assemble(classical_tr, pq_att.endorsements.clone());
+        assert!(
+            VerifiedWebAttestation::verify_pqtlsn_quorum_attestation(
+                "ember.software",
+                web_owner,
+                &committee,
+                &group_policy,
+                &wire,
+                &classical_att,
+            )
+            .is_err(),
+            "classical secp256r1 downgrade MUST be rejected!"
+        );
+        // Wrong domain SNI MUST be rejected!
+        assert!(
+            VerifiedWebAttestation::verify_pqtlsn_quorum_attestation(
+                "evil.github.io",
+                web_owner,
+                &committee,
+                &group_policy,
+                &wire,
+                &pq_att,
+            )
+            .is_err()
+        );
+        dir.register_web_attested(&verified_web, &web_rec)
+            .expect("register WebAttested ember.software");
+
+        let trusted_root = dir.finalize_epoch(20).expect("finalize");
+        assert_eq!(dir.last_finalized_root(), Some(trusted_root));
+
+        // Compile production `Everyday80` 2-Phase EpochPIR mirror using real `SeedSource::OsEntropy` (`H6`)!
+        let pir_cfg = BsgsSubringConfig::everyday80();
+        let crs = tshake32(&[b"TEST/4MODE-PIR-CRS"]);
+        let mirror = EpochPirMirror::compile_snapshot(
+            &dir,
+            pir_cfg,
+            3,
+            crs,
+            &SeedSource::OsEntropy,
+        )
+        .expect("production OsEntropy EpochPirMirror");
+        let mut client =
+            EpochPirClient::new(pir_cfg, crs, &SeedSource::OsEntropy).expect("production OsEntropy client");
+        let (pre_gap, pre_rec) = mirror.prestage_client(&client).expect("prestage");
+
+        // Verify Mode 1 (`ScopedSecret`) wrong salt yields NotFound (zero offline match!), right salt yields Hit!
+        let wrong_secret = NamingScopeMode::ScopedSecret {
+            secret_salt: [0xEE; 32],
+            label: "alice".into(),
+        };
+        assert!(matches!(
+            client.lookup_mode(&mirror, &pre_gap, &pre_rec, &trusted_root, &wrong_secret, None).unwrap(),
+            ObliviousLookupResult::NotFound(_)
+        ));
+        // Verify Mode 2 (`ScopedPublic`) wrong reader ML-KEM dk MUST fail AEAD decryption!
+        assert!(matches!(
+            client.lookup_mode(
+                &mirror,
+                &pre_gap,
+                &pre_rec,
+                &trusted_root,
+                &mode_sdsi,
+                Some((&wrong_dk, &sdsi_kem_ct)),
+            ),
+            Err(NamingError::AeadAuthFailed)
+        ));
+        let sdsi_res = client
+            .lookup_mode(
+                &mirror,
+                &pre_gap,
+                &pre_rec,
+                &trusted_root,
+                &mode_sdsi,
+                Some((&reader_dk, &sdsi_kem_ct)),
+            )
+            .expect("ScopedPublic lookup with authorized reader dk");
+        assert!(matches!(sdsi_res, ObliviousLookupResult::Found(r) if r.record == bob_rec));
+
+        // === UNIFIED ADDRESS RESOLVER PATH 1: Directory HIT -> `DRGDISC2` (2,126 B) ===
+        let mut book = PetnameBook::new();
+        let secret_note = b"transfer-100-dregg-to-alice-secret-drop";
+        let delivery_hit = UnifiedAddressResolver::resolve_and_seal(
+            &mut book,
+            &mode_secret,
+            secret_note,
+            Some(OnlinePirResolution {
+                client: &mut client,
+                mirror: &mirror,
+                prestaged_gap: &pre_gap,
+                prestaged_record: &pre_rec,
+                trusted_root: &trusted_root,
+                scoped_public_reader: None,
+            }),
+            None,
+            None,
+        )
+        .expect("UnifiedAddressResolver Hit -> DRGDISC2");
+        match delivery_hit {
+            SealedAddressDelivery::DirectoryHitDrgDisc2 {
+                resolved,
+                envelope,
+                wire_bytes,
+                ..
+            } => {
+                assert_eq!(resolved.record, alice_rec);
+                assert_eq!(wire_bytes.len(), NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES);
+                let opened = alice_c
+                    .open_note_discovery(&envelope)
+                    .expect("Alice opens DRGDISC2 discovery envelope");
+                assert_eq!(opened.as_slice(), secret_note);
+            }
+            other => panic!("expected DirectoryHitDrgDisc2, got {other:?}"),
+        }
+
+        // === UNIFIED ADDRESS RESOLVER PATH 2: Web/GitHub/Bluesky MISS -> `DRGWIBE1` (with `Π_wf`) ===
+        let wibe_params = WitnessKemParams::setup(
+            SecGatedProfile::CompactEveryday,
+            SecAccessPolicy::ExactThreshold {
+                threshold: 2,
+                num_seats: 3,
+            },
+            [0x71; 32],
+        )
+        .expect("WIBE params");
+        let mut dkg_rng = XofRng::from_seed([0x72; 32]);
+        let mut broadcasts = Vec::with_capacity(3);
+        for seat in 0..3 {
+            let (bcast, _pkgs) =
+                wibe_dkg_deal_seat_with_rng(&wibe_params, seat, &mut dkg_rng).unwrap();
+            broadcasts.push(bcast);
+        }
+        let wibe_mpk = wibe_dkg_derive_master_pk(&wibe_params, &broadcasts).unwrap();
+        let unregistered_gh = NamingScopeMode::WebAttested {
+            domain: "newcomer.github.io".into(),
+        };
+        let mut notary_root32 = [0u8; 32];
+        notary_root32.copy_from_slice(&committee.digest()[..32]);
+        let delivery_wibe = UnifiedAddressResolver::resolve_and_seal(
+            &mut book,
+            &unregistered_gh,
+            b"pre-onboarding-github-drop",
+            Some(OnlinePirResolution {
+                client: &mut client,
+                mirror: &mirror,
+                prestaged_gap: &pre_gap,
+                prestaged_record: &pre_rec,
+                trusted_root: &trusted_root,
+                scoped_public_reader: None,
+            }),
+            Some(WibeWebMissContext {
+                params: &wibe_params,
+                mpk: &wibe_mpk,
+                notary_quorum_root: notary_root32,
+                well_known_path_hash: tshake32(&[b"/.well-known/dregg.json"]),
+            }),
+            None,
+        )
+        .expect("UnifiedAddressResolver Web Miss -> DRGWIBE1");
+        match delivery_wibe {
+            SealedAddressDelivery::WebMissDrgWibe1 {
+                domain,
+                non_existence_proof,
+                ciphertext,
+                ..
+            } => {
+                assert_eq!(domain, "newcomer.github.io");
+                verify_non_existence_proof(&non_existence_proof, &trusted_root)
+                    .expect("valid gap non-existence proof");
+                assert!(
+                    !ciphertext.wf_proof_bytes.is_empty(),
+                    "C-02: DRGWIBE1 miss ciphertext MUST carry verifiable Π_wf!"
+                );
+            }
+            other => panic!("expected WebMissDrgWibe1, got {other:?}"),
+        }
+
+        // === UNIFIED ADDRESS RESOLVER PATH 3: Air-Gapped -> hiding `Phi71LnpLiteZk` `DRGBLE1` ===
+        let ble_ctx = CuckooBleContext::everyday80(2, [0x81; 32]).expect("BLE context");
+        let mut ble_cur = CuckooBleCurator::new(ble_ctx.clone());
+        let (ble_sk, ble_pk) = ble_keygen(&ble_ctx, [0x82; 32]);
+        let ble_mode = NamingScopeMode::GlobalHandle {
+            handle: "airgap-bob".into(),
+        };
+        let reg = ble_cur
+            .register(ble_mode.display_label().as_bytes(), &ble_pk)
+            .expect("register BLE");
+        let k_note = [0x9Au8; 32];
+        let delivery_ble = UnifiedAddressResolver::resolve_and_seal(
+            &mut book,
+            &ble_mode,
+            b"unused-for-ble-kem",
+            None, // air-gapped!
+            None,
+            Some(BleAirGapContext {
+                ctx: &ble_ctx,
+                directory_root: &reg.root,
+                k_note,
+                rho: [0x83; 32],
+                enc_seed: [0x84; 32],
+            }),
+        )
+        .expect("UnifiedAddressResolver Air-Gapped -> hiding DRGBLE1");
+        match delivery_ble {
+            SealedAddressDelivery::AirGappedDrgBle1 {
+                recipient_id,
+                anchor,
+                ciphertext,
+                receipt,
+            } => {
+                let ct_bytes = ciphertext.to_bytes();
+                DaIntermediatedBleEscrow::verify(
+                    &ble_ctx,
+                    &reg.root,
+                    &recipient_id,
+                    &anchor,
+                    &ct_bytes,
+                    &receipt,
+                )
+                .expect("hiding LNP-Lite DRGBLE1 escrow receipt verifies!");
+                let wit = ble_cur.witness_for(&recipient_id).unwrap();
+                assert_eq!(
+                    ble_decrypt_local(&ble_ctx, &ble_sk, &wit, &ciphertext).unwrap(),
+                    k_note
+                );
+            }
+            other => panic!("expected AirGappedDrgBle1, got {other:?}"),
+        }
     }
 }

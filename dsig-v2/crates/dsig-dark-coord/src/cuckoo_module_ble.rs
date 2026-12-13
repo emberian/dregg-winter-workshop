@@ -1,5 +1,5 @@
 //! 3-Choice Cuckoo Ternary `Ring71` Batched Laconic Registration-Based Encryption (`DRGBLE1`)
-//! & Proof-Intermediated Off-Chain `PikkuFold` DA Escrow (`96 B` On-Chain Anchor).
+//! & Hiding Zero-Knowledge Off-Chain DA Escrow (`96 B` On-Chain Anchor).
 //!
 //! # Architecture & Cryptographic Properties
 //!
@@ -7,56 +7,39 @@
 //!    - Users independently generate plain normal-form Module-LWE keypairs
 //!      `pk_id = B * s_id + e_pk (mod p61)` over `Ring71 = Z_{p61}[X] / Phi_71(X)` (`deg = 70`).
 //!    - A deterministic transparent 3-choice Cuckoo curator maps each identity `id` to three
-//!      distinct candidate leaf slots `{h_0(id), h_1(id), h_2(id)} ⊂ [0, 3^L)` and commits the
-//!      ternary directory tree root `root_y in Ring71^kappa` from a single 32-byte transparent CRS
-//!      seed (zero trapdoors, zero Leftover Hash Lemma).
+//!      distinct candidate leaf slots `{h_0(id), h_1(id), h_2(id)} ⊂ [0, 3^L)` with transactional
+//!      kick rollback (`H-13`), versioned historical root snapshots (`witness_for_at_root`, `H-12`),
+//!      and a 384-bit identity tag (`H-14` for 128-bit quantum birthday isolation).
 //!    - Senders hold ONLY `(crs_seed, root_y)` and encrypt air-gapped to any registered `id` along
-//!      all three candidate paths with independent per-path Module-LWE secrets (avoiding split-node
-//!      secret-reuse cancellation attacks).
-//! 2. **1-Digit Approximate Internal Gadget + Exact Leaf Tag/PK Binding + Modulus Switching:**
-//!    - Internal tree nodes use an approximate 1-digit balanced gadget
-//!      `G_int = 2^{36} * I_kappa` (`w = round(y / 2^{36})`, `|rem| <= 2^{35}`, `|w| < 2^{24}`),
-//!      cutting raw ciphertext size `4×` below exact 6-digit `Ring71` decomposition while preserving
-//!      constructive normal-form Module-SIS binding (`[A_0 | A_1 | A_2 | I_kappa] z = 0 mod p61`,
-//!      mechanized in `Dsig.Crypto.CuckooModuleBleRbe.cuckoo_tree_binding_extracts_short_msis`).
-//!    - Leaf commitments bind BOTH a non-zero identity tag and the user public key via exact
-//!      balanced gadgets:
-//!      `y_leaf = A_tag * G_tag^{-1}(tag(id)) + A_pk * G_leaf^{-1}(pk_id) (mod p61)`.
-//!      This isolates corrupted Cuckoo roommates even when a roommate registers an arbitrary
-//!      malicious `pk_bob` (`Dsig.Crypto.CuckooModuleBleRbe.ble_leaf_corrupted_roommate_hop`).
-//!    - Every MLWE parameter is gated live against `ADPS16` primal-uSVP BKZ (`lwe_estimator.rs`):
-//!      `Standard128` selects `kappa = 43, eta = 4` (`beta = 500`, `132.5b` quantum Core-SVP across
-//!      keygen, internal nodes, and leaves; `sis_rank = 21 <= 43`), with deterministic 4-bit nibble
-//!      decoding carrying all 256 bits of `msg32` in one `Ring71` scalar (`> 3×` deterministic
-//!      margin below `p61 / 32 - 1`, `0` decryption failure across `L = 1..=12`).
-//! 3. **Proof-Intermediated Off-Chain DA Escrow (`96 B` On-Chain Anchor):**
-//!    - [`DaIntermediatedBleEscrow`] commits the serialized ciphertext to a 48-byte chunked
-//!      `TurboSHAKE256` Merkle DA root `da_root`, pairs it with `note_commit: [u8; 48]` in a
-//!      **`96 B`** [`OnChainBleAnchor`], and binds `(note_commit, da_root, root_y, id_tag, ct)` with
-//!      a real `PikkuFold` (`PikkuFoldHashMode::Keccak256`, `SecurityTier::Standard128`, `Lrp3Layer`)
-//!      witness-consistency proof (`6,062 B`), eliminating unclaimable-funds griefing while reducing
-//!      on-chain state by `> 76,000×` vs the `7.0 MB` IEEE S&P '26 plain-LWE baseline.
+//!      all three candidate paths with independent per-path Module-LWE secrets.
+//! 2. **Hiding Zero-Knowledge Proof-Intermediated Off-Chain DA Escrow (`96 B` On-Chain Anchor):**
+//!    - [`DaIntermediatedBleEscrow`] binds `k_note` inside a Module-LWE hiding, Module-SIS binding
+//!      `Ring71` note commitment `cm_note_ring = A_note_k * k_bits + A_note_r * r_note (mod p61)`
+//!      hashed into the `48 B` `anchor.note_commit`, commits the serialized ciphertext to a `48 B`
+//!      `da_root` (`96 B` [`OnChainBleAnchor`]), and proves in **zero knowledge** via
+//!      `Phi71LnpLiteZk` (`LNP-Lite`) that **all 3 ciphertext paths** encrypt the **exact `k_note`**
+//!      opening `cm_note_ring` with short encryption coins — zero unblinded secret projections!
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
-use dsig_lattice_pcs::pikkufold::{
-    Hash32, PikkuFoldParams, PikkuFoldProverState, SoftwareKeccak256, init_pka_state,
-    pka_state_bytes, verify_fold_step,
+use dsig_field::transcript::{Transcript, WordChannel};
+use dsig_lattice_pcs::lnp_lite::{
+    LnpLiteCrs, LnpLiteProof, LnpLiteShape, LnpSegment, LnpStatement, prove_lnp_lite,
+    verify_lnp_lite,
 };
-use dsig_lattice_pcs::radix8_ajtai::{
-    DEG256, RING256_Q49_BYTES, Radix8AjtaiCrs, Radix8Modulus, pack_ring256_q49,
-};
+use dsig_lattice_pcs::mlwe_hiding::mlwe_hiding_min_blinders;
 use dsig_lattice_pcs::ring71::{
     DEG71, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, centered_fp,
-    decompose_balanced71, dot71_acc, fp_from_signed, sis_rank_ring71_for_tier,
+    decompose_balanced71, dot71_acc, fp_from_signed, sample_uniform71, sis_rank_ring71_for_tier,
 };
 
 use crate::lwe_estimator::{
-    core_svp_quantum_bits, estimate_lwe_usvp_bkz_blocksize, uniform_lwe_sigma, zeroize_rings,
+    core_svp_quantum_bits, estimate_lwe_usvp_bkz_blocksize, uniform_lwe_sigma, zeroize_bytes,
+    zeroize_rings,
 };
 
 /// RFC 9861 `TurboSHAKE256` domain separator byte.
@@ -108,13 +91,22 @@ pub const DRGBLE1_MAGIC: [u8; 8] = *b"DRGBLE1\0";
 /// DA erasure/Merkle chunk size in bytes.
 pub const DA_CHUNK_BYTES: usize = 256;
 
-/// `PikkuFold` `v_rings = 4` (`16 * 256 = 4,096` witness entries) for DA escrow receipts.
-pub const ESCROW_PIKKUFOLD_V_RINGS: u8 = 4;
+/// Identity tag digest byte width (`48 B` = `384` bits for `>= 128`-bit quantum birthday isolation, `H-14`).
+pub const BLE_TAG_DIGEST_BYTES: usize = 48;
+
+/// Maximum serialized `DRGBLE1` ciphertext header bytes:
+/// `magic(8) + tier(1) + depth(1) + kappa(2) + root_digest(32) + tag_digest(48) = 92 B`.
+pub const BLE_CT_HEADER_BYTES: usize = 8 + 1 + 1 + 2 + 32 + BLE_TAG_DIGEST_BYTES;
+
+/// Default hiding-ZK-compatible smudging bound `2^14 = 16,384` (`4,096×` wider than `eta = 4`
+/// while retaining `k_bits <= 22` single-ring `Phi71LnpLiteZk` extraction through `L = 12`).
+pub const BLE_DEFAULT_SMUDGE_BOUND: i64 = 1i64 << 14;
 
 /// Errors returned by `DRGBLE1` setup, Cuckoo registration, encryption, decryption, or DA escrow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BleError {
     InvalidParams,
+    Entropy,
     SecurityGateFailed {
         keygen_beta: usize,
         enc_beta: usize,
@@ -131,15 +123,18 @@ pub enum BleError {
     },
     AlreadyRegistered,
     NotRegistered,
+    UnknownRootVersion,
     TableFull {
         kicks: usize,
     },
     MalformedKey,
+    InvalidWitness,
     MalformedCiphertext,
     RootMismatch,
     TagMismatch,
     DaRootMismatch,
     ZeroAnchorRejected,
+    UnregisteredRecipient,
     EscrowProofRejected,
     NoteCommitMismatch,
 }
@@ -217,24 +212,26 @@ impl CuckooBleParams {
         let (kappa, keygen_beta, enc_beta, leaf_beta, sis_rank_required) =
             chosen.ok_or(BleError::InvalidParams)?;
 
-        // Size modulus-switching bit-widths so total deterministic rounding error stays <= R4 / 5.
+        // Size modulus-switching bit-widths >= 52 bits (`err <= 255`) so every ciphertext block
+        // maintains compact `k_bits <= 22` rounding noise directly provable inside hiding
+        // `Phi71LnpLiteZk` (`C-03`) through `L = 12` while staying > 3.6x smaller than 7 MiB at L = 10.
         let w_int = (depth as u128)
             * (TERNARY_ARITY as u128)
             * (kappa as u128)
             * RING71_INF_EXPANSION
             * (APPROX_INT_DIGIT_BOUND as u128);
-        let b_ct_int = Self::min_compress_bits(w_int, NIBBLE4_DECODE_RADIUS / 6);
+        let b_ct_int = Self::min_compress_bits(w_int, NIBBLE4_DECODE_RADIUS / 6).max(52);
 
         let w_leaf = (kappa as u128)
             * (LEAF_PK_DIGITS as u128)
             * RING71_INF_EXPANSION
             * (LEAF_PK_DIGIT_BOUND as u128);
-        let b_ct_leaf = Self::min_compress_bits(w_leaf, NIBBLE4_DECODE_RADIUS / 16);
+        let b_ct_leaf = Self::min_compress_bits(w_leaf, NIBBLE4_DECODE_RADIUS / 16).max(52);
 
         let w_enc = (kappa as u128) * RING71_INF_EXPANSION * (eta_r as u128);
-        let b_ct_enc = Self::min_compress_bits(w_enc, NIBBLE4_DECODE_RADIUS / 64);
+        let b_ct_enc = Self::min_compress_bits(w_enc, NIBBLE4_DECODE_RADIUS / 64).max(52);
 
-        let b_ct_d = 10u32;
+        let b_ct_d = 52u32;
 
         let mut params = Self {
             tier,
@@ -264,10 +261,8 @@ impl CuckooBleParams {
                 limit: safe_half,
             });
         }
-        // Size `smudge_bound` cleanly within `(safe_half - base_noise) / 2` so total noise with
-        // smudging still retains > 2x deterministic margin below `p61 / 32 - 1`.
-        let smudge_u128 = ((safe_half - base_noise) / 2).min(i64::MAX as u128);
-        params.smudge_bound = smudge_u128 as i64;
+        let max_smudge = ((safe_half - base_noise) / 2).min(BLE_DEFAULT_SMUDGE_BOUND as u128);
+        params.smudge_bound = max_smudge as i64;
         params.validate()?;
         Ok(params)
     }
@@ -353,6 +348,7 @@ impl CuckooBleParams {
         if self.depth == 0
             || self.depth > MAX_TREE_DEPTH
             || self.kappa == 0
+            || self.kappa > 64
             || self.eta_r <= 0
             || self.eta_e <= 0
             || self.smudge_bound < 0
@@ -419,8 +415,8 @@ impl CuckooBleParams {
 
     /// Exact serialized byte length of a full 3-choice `DRGBLE1` ciphertext.
     pub const fn ciphertext_wire_bytes(&self) -> usize {
-        // Header: magic(8) + tier(1) + depth(1) + kappa(2) + root_digest(32) + tag_digest(32) = 76 B
-        76 + CUCKOO_CHOICES * self.path_wire_bytes()
+        // Header: magic(8) + tier(1) + depth(1) + kappa(2) + root_digest(32) + tag_digest(48) = 92 B
+        BLE_CT_HEADER_BYTES + CUCKOO_CHOICES * self.path_wire_bytes()
     }
 }
 
@@ -435,6 +431,14 @@ pub struct CuckooBleMatrices {
     pub a_tag: Vec<Vec<Ring71Ntt>>,
     /// User normal-form Module-LWE public matrix `B` of shape `kappa x kappa`.
     pub b_pk: Vec<Vec<Ring71Ntt>>,
+    /// Hiding Module-LWE / binding Module-SIS note commitment matrix `A_note_k` (`kappa_note x 4`).
+    pub a_note_k: Vec<Vec<Ring71Ntt>>,
+    /// Hiding Module-LWE blinding matrix `A_note_r` (`kappa_note x note_blinders`).
+    pub a_note_r: Vec<Vec<Ring71Ntt>>,
+    /// Rank `kappa_note` of the hiding `Ring71` note commitment.
+    pub note_kappa: usize,
+    /// Number of short `Ring71` Module-LWE blinder rings `r_note` for `cm_note_ring`.
+    pub note_blinders: usize,
 }
 
 impl CuckooBleMatrices {
@@ -469,27 +473,55 @@ impl CuckooBleMatrices {
         let a_pk = Self::sample_matrix(&params.crs_seed, b"A_LEAF_PK", k, k * LEAF_PK_DIGITS);
         let a_tag = Self::sample_matrix(&params.crs_seed, b"A_LEAF_TAG", k, LEAF_TAG_DIGITS);
         let b_pk = Self::sample_matrix(&params.crs_seed, b"B_USER_PK", k, k);
+        // Size `note_kappa` for extracted `LNP-Lite` MSIS binding + `note_blinders` for MLWE hiding!
+        let note_kappa = sis_rank_ring71_for_tier(1u128 << 56, 1, params.tier).max(16);
+        let note_blinders = mlwe_hiding_min_blinders(note_kappa, params.eta_r as u64, params.tier);
+        let a_note_k = Self::sample_matrix(&params.crs_seed, b"A_NOTE_K", note_kappa, 4);
+        let a_note_r = Self::sample_matrix(&params.crs_seed, b"A_NOTE_R", note_kappa, note_blinders);
         Self {
             a_int,
             a_pk,
             a_tag,
             b_pk,
+            a_note_k,
+            a_note_r,
+            note_kappa,
+            note_blinders,
         }
     }
 }
 
-/// Shared execution context pairing validated [`CuckooBleParams`] with pre-expanded `Ring71Ntt` matrices.
+/// Shared execution context pairing immutable validated [`CuckooBleParams`] with pre-expanded
+/// `Ring71Ntt` matrices and lazily-cached hiding `Phi71LnpLiteZk` CRS (`M-17`).
 #[derive(Clone)]
 pub struct CuckooBleContext {
-    pub params: CuckooBleParams,
-    pub mats: Arc<CuckooBleMatrices>,
+    params: CuckooBleParams,
+    mats: Arc<CuckooBleMatrices>,
+    escrow_lnp_shape: Arc<LnpLiteShape>,
+    escrow_lnp_crs_seed: [u8; 32],
+    escrow_lnp_crs: Arc<OnceLock<Arc<LnpLiteCrs>>>,
 }
 
 impl CuckooBleContext {
     pub fn new(params: CuckooBleParams) -> Result<Self, BleError> {
         params.validate()?;
         let mats = Arc::new(CuckooBleMatrices::expand(&params));
-        Ok(Self { params, mats })
+        let escrow_lnp_shape = Arc::new(build_ble_escrow_lnp_shape(&params, &mats)?);
+        let escrow_lnp_crs_seed = {
+            let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+            h.absorb(b"DRGBLE1/ESCROW-LNP-CRS/v2");
+            h.absorb(&params.crs_seed);
+            h.absorb_u64(params.depth as u64);
+            h.absorb_u64(params.kappa as u64);
+            h.digest32()
+        };
+        Ok(Self {
+            params,
+            mats,
+            escrow_lnp_shape,
+            escrow_lnp_crs_seed,
+            escrow_lnp_crs: Arc::new(OnceLock::new()),
+        })
     }
 
     pub fn standard128(depth: usize, crs_seed: [u8; 32]) -> Result<Self, BleError> {
@@ -498,6 +530,33 @@ impl CuckooBleContext {
 
     pub fn everyday80(depth: usize, crs_seed: [u8; 32]) -> Result<Self, BleError> {
         Self::new(CuckooBleParams::everyday80(depth, crs_seed)?)
+    }
+
+    /// Read-only access to the validated [`CuckooBleParams`] (`M-17` invariant preservation).
+    #[inline]
+    pub fn params(&self) -> &CuckooBleParams {
+        &self.params
+    }
+
+    /// Read-only access to the pre-expanded transparent `Ring71Ntt` matrices.
+    #[inline]
+    pub fn mats(&self) -> &CuckooBleMatrices {
+        &self.mats
+    }
+
+    pub(crate) fn escrow_lnp_shape(&self) -> &LnpLiteShape {
+        &self.escrow_lnp_shape
+    }
+
+    pub(crate) fn escrow_lnp_crs(&self) -> &LnpLiteCrs {
+        self.escrow_lnp_crs
+            .get_or_init(|| {
+                Arc::new(LnpLiteCrs::setup(
+                    &self.escrow_lnp_shape,
+                    self.escrow_lnp_crs_seed,
+                ))
+            })
+            .as_ref()
     }
 }
 
@@ -589,22 +648,25 @@ pub struct CuckooBleCiphertext {
     pub depth: usize,
     pub kappa: usize,
     pub root_digest: [u8; 32],
-    pub tag_digest: [u8; 32],
+    /// 384-bit (`48 B`) identity tag commitment (`H-14`: 128-bit quantum birthday collision isolation).
+    pub tag_digest: [u8; BLE_TAG_DIGEST_BYTES],
     pub paths: [BlePathCiphertextWire; CUCKOO_CHOICES],
 }
 
 // ---------------------------------------------------------------------------------------------
 // Core `Ring71` Gadget, Compression, Packing, Nibble Encoding & Sampling Primitives
 
-/// Deterministically map an arbitrary identity byte slice to a guaranteed non-zero `Ring71` tag.
+/// Deterministically map an arbitrary identity byte slice to a guaranteed non-zero 384-bit-entropy
+/// `Ring71` tag (`12 x u32` = `48 B` for `>= 128`-bit quantum birthday isolation, `H-14`).
 pub fn id_to_tag_ring(id: &[u8]) -> Ring71Coeff {
     let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRGBLE1/ID_TAG/v1");
+    h.absorb(b"DRGBLE1/ID_TAG/v2");
     h.absorb_u64(id.len() as u64);
     h.absorb(id);
-    let dig = h.digest32();
+    let mut dig = [0u8; BLE_TAG_DIGEST_BYTES];
+    h.squeeze(&mut dig);
     let mut c = [Fp::ZERO; DEG71];
-    for i in 0..8 {
+    for i in 0..12 {
         let mut w = u32::from_le_bytes(dig[4 * i..4 * (i + 1)].try_into().expect("4 bytes"));
         if i == 0 {
             w |= 1; // Guarantees `tag != 0` in `Ring71 = GF(p61^70)`.
@@ -614,13 +676,15 @@ pub fn id_to_tag_ring(id: &[u8]) -> Ring71Coeff {
     Ring71Coeff(c)
 }
 
-/// Canonical 32-byte digest of an identity's non-zero `Ring71` tag.
-pub fn id_tag_digest(id: &[u8]) -> [u8; 32] {
+/// Canonical 48-byte (`384`-bit) digest of an identity's non-zero `Ring71` tag (`H-14`).
+pub fn id_tag_digest(id: &[u8]) -> [u8; BLE_TAG_DIGEST_BYTES] {
     let tag = id_to_tag_ring(id);
     let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
-    h.absorb(b"DRGBLE1/ID_TAG_DIGEST/v1");
+    h.absorb(b"DRGBLE1/ID_TAG_DIGEST/v2");
     h.absorb(&tag.to_wire_bytes());
-    h.digest32()
+    let mut out = [0u8; BLE_TAG_DIGEST_BYTES];
+    h.squeeze(&mut out);
+    out
 }
 
 /// Derive 3 guaranteed-distinct candidate leaf slots `{h_0(id), h_1(id), h_2(id)} ⊂ [0, 3^depth)`.
@@ -886,19 +950,38 @@ fn scale_ring_fp(r: &Ring71Coeff, s: Fp) -> Ring71Coeff {
 // ---------------------------------------------------------------------------------------------
 // User Keygen
 
-/// Generate a plain normal-form Module-LWE user keypair `pk = B * s + e_pk (mod p61)`.
+/// Generate a plain normal-form Module-LWE user keypair `pk = B * s + e_pk (mod p61)` using
+/// OS CSPRNG entropy (`M-16`).
+pub fn keygen_os(ctx: &CuckooBleContext) -> Result<(BleUserSecretKey, BleUserPublicKey), BleError> {
+    let mut rng = XofRng::from_os().map_err(|_| BleError::Entropy)?;
+    let mut seed = [0u8; 32];
+    rng.fill(&mut seed);
+    let pair = keygen_with_seed(ctx, seed);
+    zeroize_bytes(&mut seed);
+    Ok(pair)
+}
+
+/// Generate a plain normal-form Module-LWE user keypair `pk = B * s + e_pk (mod p61)` from a
+/// caller-supplied seed, domain-separated from encryption streams (`M-16`).
 pub fn keygen_with_seed(ctx: &CuckooBleContext, seed32: [u8; 32]) -> (BleUserSecretKey, BleUserPublicKey) {
-    let mut rng = XofRng::from_seed(seed32);
+    let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+    h.absorb(b"DRGBLE1/KEYGEN-SEED/v2");
+    h.absorb(&ctx.params.crs_seed);
+    h.absorb(&seed32);
+    let mut kg_seed = h.digest32();
+    let mut rng = XofRng::from_seed(kg_seed);
+    zeroize_bytes(&mut kg_seed);
     let k = ctx.params.kappa;
     let s = sample_short_vec(&mut rng, k, ctx.params.eta_r);
-    let e_pk = sample_short_vec(&mut rng, k, ctx.params.eta_e);
+    let mut e_pk = sample_short_vec(&mut rng, k, ctx.params.eta_e);
     let bs = mat_mul_vec(&ctx.mats.b_pk, &s);
     let pk = vec_add_rings(&bs, &e_pk);
+    zeroize_rings(&mut e_pk);
     (BleUserSecretKey { s }, BleUserPublicKey { pk })
 }
 
 // ---------------------------------------------------------------------------------------------
-// Deterministic 3-Choice Cuckoo Ternary Directory Curator
+// Deterministic 3-Choice Cuckoo Ternary Directory Curator (Transactional + Versioned Snapshots)
 
 #[derive(Clone)]
 struct LeafEntry {
@@ -907,10 +990,19 @@ struct LeafEntry {
     leaf_commit: Vec<Ring71Coeff>,
 }
 
+/// Immutable historical directory snapshot enabling `witness_for_at_root` (`H-12`).
+#[derive(Clone)]
+struct DirectorySnapshot {
+    leaves: BTreeMap<usize, LeafEntry>,
+    id_to_slot: BTreeMap<Vec<u8>, usize>,
+    nodes: Vec<BTreeMap<usize, Vec<Ring71Coeff>>>,
+    root: BleDirectoryRoot,
+}
+
 /// Transparent deterministic 3-choice Cuckoo Ternary directory curator.
 ///
-/// Supports `O(L)` additive `Ring71` delta updates upon every registration or Cuckoo eviction kick
-/// and emits `O(L)` local decryption witnesses without any trapdoor or secret curator state.
+/// Supports transactional `O(L)` additive `Ring71` delta updates (`H-13`), versioned historical
+/// snapshots (`witness_for_at_root`, `H-12`), and authenticated `O(L)` local decryption witnesses.
 pub struct CuckooBleCurator {
     ctx: CuckooBleContext,
     /// Occupied leaves indexed by slot `0..3^depth`.
@@ -921,18 +1013,42 @@ pub struct CuckooBleCurator {
     /// `level = depth - 1, node_id = 0` is the directory root!).
     nodes: Vec<BTreeMap<usize, Vec<Ring71Coeff>>>,
     total_evictions: usize,
+    /// Versioned root history keyed by `root.digest32()` (`H-12`).
+    root_history: BTreeMap<[u8; 32], DirectorySnapshot>,
 }
 
 impl CuckooBleCurator {
     pub fn new(ctx: CuckooBleContext) -> Self {
         let depth = ctx.params.depth;
-        Self {
+        let mut curator = Self {
             ctx,
             leaves: BTreeMap::new(),
             id_to_slot: BTreeMap::new(),
             nodes: vec![BTreeMap::new(); depth],
             total_evictions: 0,
-        }
+            root_history: BTreeMap::new(),
+        };
+        curator.record_snapshot();
+        curator
+    }
+
+    fn record_snapshot(&mut self) {
+        let root = self.root();
+        let dig = root.digest32();
+        self.root_history.insert(
+            dig,
+            DirectorySnapshot {
+                leaves: self.leaves.clone(),
+                id_to_slot: self.id_to_slot.clone(),
+                nodes: self.nodes.clone(),
+                root,
+            },
+        );
+    }
+
+    /// Retrieve a previously committed directory root by its 32-byte digest (`H-12`).
+    pub fn root_by_digest(&self, root_digest: &[u8; 32]) -> Option<BleDirectoryRoot> {
+        self.root_history.get(root_digest).map(|s| s.root.clone())
     }
 
     pub fn context(&self) -> &CuckooBleContext {
@@ -972,20 +1088,6 @@ impl CuckooBleCurator {
         let c_tag = mat_mul_vec(&self.ctx.mats.a_tag, &tag_digits);
         let c_pk = mat_mul_vec(&self.ctx.mats.a_pk, &pk_digits);
         vec_add_rings(&c_tag, &c_pk)
-    }
-
-    fn get_child_commit(&self, level: usize, child_id: usize) -> Vec<Ring71Coeff> {
-        if level == 0 {
-            self.leaves
-                .get(&child_id)
-                .map(|e| e.leaf_commit.clone())
-                .unwrap_or_else(|| vec![Ring71Coeff::ZERO; self.ctx.params.kappa])
-        } else {
-            self.nodes[level - 1]
-                .get(&child_id)
-                .cloned()
-                .unwrap_or_else(|| vec![Ring71Coeff::ZERO; self.ctx.params.kappa])
-        }
     }
 
     fn get_node(&self, level: usize, node_id: usize) -> Vec<Ring71Coeff> {
@@ -1036,13 +1138,18 @@ impl CuckooBleCurator {
         old_entry
     }
 
-    /// Register `(id, pk)` via deterministic 3-choice Cuckoo hashing with bounded kick loop.
+    /// Register `(id, pk)` via transactional deterministic 3-choice Cuckoo hashing with bounded kick
+    /// loop (`H-13`: on `TableFull`, directory leaves, reverse maps, nodes, and counters remain
+    /// byte-for-byte unchanged!).
     pub fn register(
         &mut self,
         id: &[u8],
         pk: &BleUserPublicKey,
     ) -> Result<RegistrationOutcome, BleError> {
         if pk.pk.len() != self.ctx.params.kappa {
+            return Err(BleError::MalformedKey);
+        }
+        if pk.pk.iter().all(Ring71Coeff::is_zero) {
             return Err(BleError::MalformedKey);
         }
         if self.id_to_slot.contains_key(id) {
@@ -1052,7 +1159,7 @@ impl CuckooBleCurator {
         let target_cands = candidate_slots(depth, id)?;
         let tag = id_to_tag_ring(id);
         let leaf_commit = self.compute_leaf_commit(&tag, pk);
-        let mut cur_entry = LeafEntry {
+        let new_entry = LeafEntry {
             id: id.to_vec(),
             pk: pk.clone(),
             leaf_commit,
@@ -1061,8 +1168,9 @@ impl CuckooBleCurator {
         // Fast path: pick first empty candidate slot among `{h_0(id), h_1(id), h_2(id)}`.
         for (choice_idx, &slot) in target_cands.iter().enumerate() {
             if !self.leaves.contains_key(&slot) {
-                self.id_to_slot.insert(cur_entry.id.clone(), slot);
-                self.place_entry_at(slot, cur_entry);
+                self.id_to_slot.insert(new_entry.id.clone(), slot);
+                self.place_entry_at(slot, new_entry);
+                self.record_snapshot();
                 return Ok(RegistrationOutcome {
                     slot,
                     choice_index: choice_idx,
@@ -1072,33 +1180,24 @@ impl CuckooBleCurator {
             }
         }
 
-        // Deterministic 3-choice Cuckoo kick loop: always move an evicted resident to a DIFFERENT
-        // candidate slot (deterministic rotation by `kick_step`), updating affected paths in O(L).
+        // H-13 Transactional Phase 1: Precompute the exact eviction sequence on a lightweight
+        // slot->id overlay WITHOUT mutating `self.leaves`, `self.id_to_slot`, `self.nodes`, or
+        // `self.total_evictions`. If `MAX_CUCKOO_KICKS` is exhausted, return `TableFull` cleanly!
+        let mut sim_overlay: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let mut kick_slots: Vec<usize> = Vec::new();
+        let mut cur_id = id.to_vec();
         let mut prev_slot: Option<usize> = None;
-        let mut evictions = 0usize;
+        let mut free_slot: Option<usize> = None;
+
         for kick in 0..MAX_CUCKOO_KICKS {
-            let cands = candidate_slots(depth, &cur_entry.id)?;
-            // First check if any of `cur_entry`'s slots is now free!
-            for &s in &cands {
-                if !self.leaves.contains_key(&s) {
-                    let cid = cur_entry.id.clone();
-                    self.id_to_slot.insert(cid, s);
-                    self.place_entry_at(s, cur_entry);
-                    self.total_evictions += evictions;
-                    let final_slot = *self.id_to_slot.get(id).expect("registered");
-                    let choice_index = target_cands
-                        .iter()
-                        .position(|&cs| cs == final_slot)
-                        .expect("slot is one of 3 candidates");
-                    return Ok(RegistrationOutcome {
-                        slot: final_slot,
-                        choice_index,
-                        evictions,
-                        root: self.root(),
-                    });
-                }
+            let cands = candidate_slots(depth, &cur_id)?;
+            if let Some(&s) = cands
+                .iter()
+                .find(|&&s| !sim_overlay.contains_key(&s) && !self.leaves.contains_key(&s))
+            {
+                free_slot = Some(s);
+                break;
             }
-            // Otherwise deterministically pick a slot != `prev_slot` to evict.
             let pick_idx = {
                 let base = kick % CUCKOO_CHOICES;
                 if Some(cands[base]) == prev_slot {
@@ -1108,16 +1207,51 @@ impl CuckooBleCurator {
                 }
             };
             let evict_slot = cands[pick_idx];
+            let evicted_id = sim_overlay
+                .get(&evict_slot)
+                .cloned()
+                .or_else(|| self.leaves.get(&evict_slot).map(|e| e.id.clone()))
+                .expect("slot must be occupied");
+            sim_overlay.insert(evict_slot, cur_id);
+            kick_slots.push(evict_slot);
+            prev_slot = Some(evict_slot);
+            cur_id = evicted_id;
+        }
+
+        let Some(final_free) = free_slot else {
+            return Err(BleError::TableFull {
+                kicks: MAX_CUCKOO_KICKS,
+            });
+        };
+
+        // H-13 Transactional Phase 2: Replay the verified eviction plan infallibly onto `self`.
+        let evictions = kick_slots.len();
+        let mut cur_entry = new_entry;
+        for evict_slot in kick_slots {
             let incoming_id = cur_entry.id.clone();
             let evicted = self
                 .place_entry_at(evict_slot, cur_entry)
                 .expect("slot was occupied");
             self.id_to_slot.insert(incoming_id, evict_slot);
-            prev_slot = Some(evict_slot);
             cur_entry = evicted;
-            evictions += 1;
         }
-        Err(BleError::TableFull { kicks: evictions })
+        let last_id = cur_entry.id.clone();
+        self.id_to_slot.insert(last_id, final_free);
+        self.place_entry_at(final_free, cur_entry);
+        self.total_evictions += evictions;
+        self.record_snapshot();
+
+        let final_slot = *self.id_to_slot.get(id).expect("registered");
+        let choice_index = target_cands
+            .iter()
+            .position(|&cs| cs == final_slot)
+            .expect("slot is one of 3 candidates");
+        Ok(RegistrationOutcome {
+            slot: final_slot,
+            choice_index,
+            evictions,
+            root: self.root(),
+        })
     }
 
     /// Reference bottom-up full recomputation of the entire directory root (for audit tests).
@@ -1148,29 +1282,48 @@ impl CuckooBleCurator {
         }
     }
 
-    /// Extract the `O(L)` local decryption witness for a registered identity.
-    pub fn witness_for(&self, id: &[u8]) -> Result<BleDecryptionWitness, BleError> {
-        let &slot = self.id_to_slot.get(id).ok_or(BleError::NotRegistered)?;
-        let depth = self.ctx.params.depth;
+    fn witness_from_state(
+        ctx: &CuckooBleContext,
+        leaves: &BTreeMap<usize, LeafEntry>,
+        id_to_slot: &BTreeMap<Vec<u8>, usize>,
+        nodes: &[BTreeMap<usize, Vec<Ring71Coeff>>],
+        root_digest: [u8; 32],
+        id: &[u8],
+    ) -> Result<BleDecryptionWitness, BleError> {
+        let &slot = id_to_slot.get(id).ok_or(BleError::NotRegistered)?;
+        let depth = ctx.params.depth;
+        let k = ctx.params.kappa;
         let cands = candidate_slots(depth, id)?;
         let choice_index = cands
             .iter()
             .position(|&s| s == slot)
             .ok_or(BleError::NotRegistered)?;
-        let entry = self.leaves.get(&slot).ok_or(BleError::NotRegistered)?;
+        let entry = leaves.get(&slot).ok_or(BleError::NotRegistered)?;
         let path_trits = slot_to_path_trits(depth, slot);
 
-        // Collect 3 sibling commitments at every top-down level `l = 0..depth`.
-        // Bottom-up `tree_level = depth - 1 - l` corresponds to top-down `l`!
+        let get_child = |level: usize, child_id: usize| -> Vec<Ring71Coeff> {
+            if level == 0 {
+                leaves
+                    .get(&child_id)
+                    .map(|e| e.leaf_commit.clone())
+                    .unwrap_or_else(|| vec![Ring71Coeff::ZERO; k])
+            } else {
+                nodes[level - 1]
+                    .get(&child_id)
+                    .cloned()
+                    .unwrap_or_else(|| vec![Ring71Coeff::ZERO; k])
+            }
+        };
+
         let mut level_siblings = Vec::with_capacity(depth);
         let mut cur_node_id = 0usize;
         for &trit in &path_trits {
             let tree_level = depth - 1 - level_siblings.len();
             let base = cur_node_id * TERNARY_ARITY;
             let sibs = [
-                self.get_child_commit(tree_level, base),
-                self.get_child_commit(tree_level, base + 1),
-                self.get_child_commit(tree_level, base + 2),
+                get_child(tree_level, base),
+                get_child(tree_level, base + 1),
+                get_child(tree_level, base + 2),
             ];
             level_siblings.push(sibs);
             cur_node_id = base + (trit as usize);
@@ -1184,19 +1337,138 @@ impl CuckooBleCurator {
             path_trits,
             level_siblings,
             leaf_pk: entry.pk.clone(),
-            root_digest: self.root().digest32(),
+            root_digest,
         })
     }
+
+    /// Extract the `O(L)` local decryption witness for a registered identity at the current root.
+    pub fn witness_for(&self, id: &[u8]) -> Result<BleDecryptionWitness, BleError> {
+        Self::witness_from_state(
+            &self.ctx,
+            &self.leaves,
+            &self.id_to_slot,
+            &self.nodes,
+            self.root().digest32(),
+            id,
+        )
+    }
+
+    /// Extract the historical `O(L)` local decryption witness for `id` at a previously committed
+    /// directory root `root_digest` (`H-12`: prevents subsequent registrations/evictions from
+    /// stranding offline ciphertexts!).
+    pub fn witness_for_at_root(
+        &self,
+        id: &[u8],
+        root_digest: &[u8; 32],
+    ) -> Result<BleDecryptionWitness, BleError> {
+        let snap = self
+            .root_history
+            .get(root_digest)
+            .ok_or(BleError::UnknownRootVersion)?;
+        Self::witness_from_state(
+            &self.ctx,
+            &snap.leaves,
+            &snap.id_to_slot,
+            &snap.nodes,
+            *root_digest,
+            id,
+        )
+    }
+}
+
+/// Authenticate a [`BleDecryptionWitness`] end-to-end against `ctx` (`M-14`): verifies candidate
+/// slot derivation, trit path encoding, active leaf commitment `A_tag G^{-1}(tag) + A_pk G^{-1}(pk)`,
+/// and bottom-up ternary tree reconstruction up to `wit.root_digest`.
+pub fn verify_witness(
+    ctx: &CuckooBleContext,
+    wit: &BleDecryptionWitness,
+) -> Result<BleDirectoryRoot, BleError> {
+    let p = &ctx.params;
+    let k = p.kappa;
+    let depth = p.depth;
+    if wit.choice_index >= CUCKOO_CHOICES
+        || wit.path_trits.len() != depth
+        || wit.level_siblings.len() != depth
+        || wit.leaf_pk.pk.len() != k
+        || wit.leaf_pk.pk.iter().all(Ring71Coeff::is_zero)
+    {
+        return Err(BleError::InvalidWitness);
+    }
+    let cands = candidate_slots(depth, &wit.id)?;
+    if cands[wit.choice_index] != wit.slot {
+        return Err(BleError::InvalidWitness);
+    }
+    let expected_trits = slot_to_path_trits(depth, wit.slot);
+    if wit.path_trits != expected_trits {
+        return Err(BleError::InvalidWitness);
+    }
+    let tag = id_to_tag_ring(&wit.id);
+    let tag_digits = decompose_leaf_tag(&tag);
+    let pk_digits = decompose_leaf_pk_vec(&wit.leaf_pk.pk);
+    let expected_leaf = vec_add_rings(
+        &mat_mul_vec(&ctx.mats.a_tag, &tag_digits),
+        &mat_mul_vec(&ctx.mats.a_pk, &pk_digits),
+    );
+    let mut cur_expected = expected_leaf;
+    for l in (0..depth).rev() {
+        let trit = wit.path_trits[l] as usize;
+        if trit >= TERNARY_ARITY {
+            return Err(BleError::InvalidWitness);
+        }
+        for b in 0..TERNARY_ARITY {
+            if wit.level_siblings[l][b].len() != k {
+                return Err(BleError::InvalidWitness);
+            }
+        }
+        if wit.level_siblings[l][trit] != cur_expected {
+            return Err(BleError::InvalidWitness);
+        }
+        let mut parent = vec![Ring71Coeff::ZERO; k];
+        for b in 0..TERNARY_ARITY {
+            let w_b = decompose_approx_int_vec(&wit.level_siblings[l][b]);
+            let contrib = mat_mul_vec(&ctx.mats.a_int[b], &w_b);
+            parent = vec_add_rings(&parent, &contrib);
+        }
+        cur_expected = parent;
+    }
+    let root = BleDirectoryRoot { root: cur_expected };
+    if root.digest32() != wit.root_digest {
+        return Err(BleError::InvalidWitness);
+    }
+    Ok(root)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Air-Gapped 3-Choice Batched Encryption & Local Decryption
 
-/// Internal encryption witness coins retained for proof-intermediated DA escrow proving.
+/// Full per-path encryption witness coins retained exclusively for hiding `Phi71LnpLiteZk`
+/// proving (`C-03`/`C-04`: zeroized on drop, NEVER exposed unblinded!).
+struct PathEncryptWitnessCoins {
+    r_nodes: Vec<Vec<Ring71Coeff>>,
+    r_enc: Vec<Ring71Coeff>,
+    e_tag: Vec<Ring71Coeff>,
+    e_int_eff: Vec<Ring71Coeff>,
+    e_leaf_eff: Vec<Ring71Coeff>,
+    e_enc_eff: Vec<Ring71Coeff>,
+    e_d_eff: Ring71Coeff,
+}
+
+impl Drop for PathEncryptWitnessCoins {
+    fn drop(&mut self) {
+        for v in &mut self.r_nodes {
+            zeroize_rings(v);
+        }
+        zeroize_rings(&mut self.r_enc);
+        zeroize_rings(&mut self.e_tag);
+        zeroize_rings(&mut self.e_int_eff);
+        zeroize_rings(&mut self.e_leaf_eff);
+        zeroize_rings(&mut self.e_enc_eff);
+        self.e_d_eff = Ring71Coeff::ZERO;
+    }
+}
+
 struct EncryptWitnessCoins {
-    path0_r0_first: Ring71Coeff,
-    path0_r_enc_first: Ring71Coeff,
-    path0_e_enc_first: Ring71Coeff,
+    paths: Vec<PathEncryptWitnessCoins>,
 }
 
 fn encrypt_airgapped_with_coins(
@@ -1215,17 +1487,26 @@ fn encrypt_airgapped_with_coins(
     let cands = candidate_slots(depth, id)?;
     let tag_ring = id_to_tag_ring(id);
     let tag_digits = decompose_leaf_tag(&tag_ring);
-    let msg_ring = encode_msg32_nibble4(msg32);
+    let mut msg_ring = encode_msg32_nibble4(msg32);
     let int_scale = Fp::new(1u64 << p.drop_bits_int);
     let leaf_scales: [Fp; LEAF_PK_DIGITS] = core::array::from_fn(|d| Fp::new(1u64 << (LEAF_PK_DIGIT_BITS * d as u32)));
 
-    let mut rng = XofRng::from_seed(seed32);
-    let mut paths_out: Vec<BlePathCiphertextWire> = Vec::with_capacity(CUCKOO_CHOICES);
-    let mut saved_coins: Option<EncryptWitnessCoins> = None;
+    // M-16: domain-separate encryption seed from keygen seed.
+    let mut enc_seed = {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRGBLE1/ENC-SEED/v2");
+        h.absorb(&p.crs_seed);
+        h.absorb(&seed32);
+        h.digest32()
+    };
+    let mut rng = XofRng::from_seed(enc_seed);
+    zeroize_bytes(&mut enc_seed);
 
-    for (choice_idx, &slot) in cands.iter().enumerate() {
+    let mut paths_out: Vec<BlePathCiphertextWire> = Vec::with_capacity(CUCKOO_CHOICES);
+    let mut coins_out: Vec<PathEncryptWitnessCoins> = Vec::with_capacity(CUCKOO_CHOICES);
+
+    for &slot in &cands {
         let trits = slot_to_path_trits(depth, slot);
-        // Sample `depth + 1` independent internal secrets `r_0..r_depth` plus leaf secret `r_enc`.
         let mut r_nodes: Vec<Vec<Ring71Coeff>> = Vec::with_capacity(depth + 1);
         for _ in 0..=depth {
             r_nodes.push(sample_short_vec(&mut rng, k, p.eta_r));
@@ -1234,6 +1515,7 @@ fn encrypt_airgapped_with_coins(
 
         // Encrypt each top-down internal level `l = 0..depth`.
         let mut c_int_all: Vec<Ring71Coeff> = Vec::with_capacity(depth * TERNARY_ARITY * k);
+        let mut e_int_orig: Vec<Ring71Coeff> = Vec::with_capacity(depth * TERNARY_ARITY * k);
         for l in 0..depth {
             let active_branch = trits[l] as usize;
             let r_cur_ntt: Vec<Ring71Ntt> = r_nodes[l].iter().map(Ring71Coeff::to_ntt).collect();
@@ -1251,25 +1533,26 @@ fn encrypt_airgapped_with_coins(
                     }
                 }
                 c_int_all.extend(row_c);
+                e_int_orig.extend(e_b);
             }
         }
 
         // Leaf PK vector: `c_leaf = r_L^T A_pk - r_enc^T G_leaf + e_leaf`.
         let r_last_ntt: Vec<Ring71Ntt> = r_nodes[depth].iter().map(Ring71Coeff::to_ntt).collect();
         let mut c_leaf = vec_mul_mat(&r_last_ntt, &ctx.mats.a_pk);
-        let e_leaf = sample_short_vec(&mut rng, k * LEAF_PK_DIGITS, p.eta_e);
+        let e_leaf_orig = sample_short_vec(&mut rng, k * LEAF_PK_DIGITS, p.eta_e);
         for j in 0..k {
             for dig in 0..LEAF_PK_DIGITS {
                 let col = j * LEAF_PK_DIGITS + dig;
                 let shift = scale_ring_fp(&r_enc[j], leaf_scales[dig]);
-                c_leaf[col] = c_leaf[col].sub(&shift).add(&e_leaf[col]);
+                c_leaf[col] = c_leaf[col].sub(&shift).add(&e_leaf_orig[col]);
             }
         }
 
         // User PK encryption vector: `c_enc = r_enc^T B + e_enc`.
         let r_enc_ntt: Vec<Ring71Ntt> = r_enc.iter().map(Ring71Coeff::to_ntt).collect();
-        let e_enc = sample_short_vec(&mut rng, k, p.eta_e);
-        let c_enc = vec_add_rings(&vec_mul_mat(&r_enc_ntt, &ctx.mats.b_pk), &e_enc);
+        let e_enc_orig = sample_short_vec(&mut rng, k, p.eta_e);
+        let c_enc = vec_add_rings(&vec_mul_mat(&r_enc_ntt, &ctx.mats.b_pk), &e_enc_orig);
 
         // Tag term folded directly into `d` (`-(r_L^T A_tag + e_tag) * G_tag^{-1}(tag*)`)!
         let e_tag = sample_short_vec(&mut rng, LEAF_TAG_DIGITS, p.eta_e);
@@ -1278,24 +1561,55 @@ fn encrypt_airgapped_with_coins(
 
         // Payload carrier `d = <r_0, root_y> - tag_mask + e_d + encode_nibble4(msg32)`.
         let root_dot = dot_rings(&r_nodes[0], &root.root);
-        let e_d = sample_short_ring(&mut rng, p.smudge_bound);
-        let d_ring = root_dot.sub(&tag_mask).add(&e_d).add(&msg_ring);
+        let e_d_orig = sample_short_ring(&mut rng, p.smudge_bound);
+        let d_ring = root_dot.sub(&tag_mask).add(&e_d_orig).add(&msg_ring);
 
-        if choice_idx == 0 {
-            saved_coins = Some(EncryptWitnessCoins {
-                path0_r0_first: r_nodes[0][0],
-                path0_r_enc_first: r_enc[0],
-                path0_e_enc_first: e_enc[0],
-            });
-        }
+        let c_int_packed = pack_compressed_rings(&c_int_all, p.b_ct_int);
+        let c_leaf_packed = pack_compressed_rings(&c_leaf, p.b_ct_leaf);
+        let c_enc_packed = pack_compressed_rings(&c_enc, p.b_ct_enc);
+        let d_packed = pack_compressed_rings(&[d_ring], p.b_ct_d);
 
+        // Effective short errors absorbing exact `Compress/Decompress` rounding deltas.
+        let c_int_hat = unpack_compressed_rings(&c_int_packed, depth * TERNARY_ARITY * k, p.b_ct_int)?;
+        let c_leaf_hat = unpack_compressed_rings(&c_leaf_packed, k * LEAF_PK_DIGITS, p.b_ct_leaf)?;
+        let c_enc_hat = unpack_compressed_rings(&c_enc_packed, k, p.b_ct_enc)?;
+        let d_hat = unpack_compressed_rings(&d_packed, 1, p.b_ct_d)?[0];
+
+        let e_int_eff: Vec<Ring71Coeff> = e_int_orig
+            .iter()
+            .zip(c_int_hat.iter().zip(c_int_all.iter()))
+            .map(|(e, (h, r))| e.add(&h.sub(r)))
+            .collect();
+        let e_leaf_eff: Vec<Ring71Coeff> = e_leaf_orig
+            .iter()
+            .zip(c_leaf_hat.iter().zip(c_leaf.iter()))
+            .map(|(e, (h, r))| e.add(&h.sub(r)))
+            .collect();
+        let e_enc_eff: Vec<Ring71Coeff> = e_enc_orig
+            .iter()
+            .zip(c_enc_hat.iter().zip(c_enc.iter()))
+            .map(|(e, (h, r))| e.add(&h.sub(r)))
+            .collect();
+        let e_d_eff = e_d_orig.add(&d_hat.sub(&d_ring));
+
+        coins_out.push(PathEncryptWitnessCoins {
+            r_nodes,
+            r_enc,
+            e_tag,
+            e_int_eff,
+            e_leaf_eff,
+            e_enc_eff,
+            e_d_eff,
+        });
         paths_out.push(BlePathCiphertextWire {
-            c_int_packed: pack_compressed_rings(&c_int_all, p.b_ct_int),
-            c_leaf_packed: pack_compressed_rings(&c_leaf, p.b_ct_leaf),
-            c_enc_packed: pack_compressed_rings(&c_enc, p.b_ct_enc),
-            d_packed: pack_compressed_rings(&[d_ring], p.b_ct_d),
+            c_int_packed,
+            c_leaf_packed,
+            c_enc_packed,
+            d_packed,
         });
     }
+    msg_ring = Ring71Coeff::ZERO;
+    core::hint::black_box(&msg_ring);
 
     let paths: [BlePathCiphertextWire; CUCKOO_CHOICES] =
         paths_out.try_into().expect("exactly 3 Cuckoo paths");
@@ -1307,7 +1621,22 @@ fn encrypt_airgapped_with_coins(
         tag_digest: id_tag_digest(id),
         paths,
     };
-    Ok((ct, saved_coins.expect("saved coins")))
+    Ok((ct, EncryptWitnessCoins { paths: coins_out }))
+}
+
+/// Encrypt a 32-byte payload `msg32` air-gapped using fresh OS CSPRNG entropy (`M-16`).
+pub fn encrypt_airgapped_os(
+    ctx: &CuckooBleContext,
+    root: &BleDirectoryRoot,
+    id: &[u8],
+    msg32: &[u8; 32],
+) -> Result<CuckooBleCiphertext, BleError> {
+    let mut rng = XofRng::from_os().map_err(|_| BleError::Entropy)?;
+    let mut seed = [0u8; 32];
+    rng.fill(&mut seed);
+    let res = encrypt_airgapped(ctx, root, id, msg32, seed);
+    zeroize_bytes(&mut seed);
+    res
 }
 
 /// Encrypt a 32-byte payload `msg32` completely air-gapped (zero directory queries!) to `id` under `root`.
@@ -1322,7 +1651,9 @@ pub fn encrypt_airgapped(
     Ok(ct)
 }
 
-/// Decrypt a `DRGBLE1` ciphertext locally using the user's secret key `sk` and `O(L)` witness `wit`.
+/// Decrypt a `DRGBLE1` ciphertext locally using the user's secret key `sk` and authenticated `O(L)`
+/// witness `wit` (`M-14`: verifies candidate slot, trits, active leaf, and sibling-to-root path
+/// BEFORE decrypting!).
 pub fn decrypt_local(
     ctx: &CuckooBleContext,
     sk: &BleUserSecretKey,
@@ -1333,10 +1664,7 @@ pub fn decrypt_local(
     if ct.tier != p.tier || ct.depth != p.depth || ct.kappa != p.kappa {
         return Err(BleError::MalformedCiphertext);
     }
-    if sk.s.len() != p.kappa || wit.leaf_pk.pk.len() != p.kappa || wit.level_siblings.len() != p.depth {
-        return Err(BleError::MalformedKey);
-    }
-    if wit.choice_index >= CUCKOO_CHOICES {
+    if sk.s.len() != p.kappa {
         return Err(BleError::MalformedKey);
     }
     if ct.root_digest != wit.root_digest {
@@ -1345,6 +1673,8 @@ pub fn decrypt_local(
     if ct.tag_digest != id_tag_digest(&wit.id) {
         return Err(BleError::TagMismatch);
     }
+    // M-14: authenticate the full witness path and active leaf against `wit.root_digest` first!
+    let _verified_root = verify_witness(ctx, wit)?;
     decrypt_path_unchecked(ctx, sk, wit, &ct.paths[wit.choice_index])
 }
 
@@ -1418,15 +1748,15 @@ impl CuckooBleCiphertext {
         }
         let mut root_digest = [0u8; 32];
         root_digest.copy_from_slice(&bytes[12..44]);
-        let mut tag_digest = [0u8; 32];
-        tag_digest.copy_from_slice(&bytes[44..76]);
+        let mut tag_digest = [0u8; BLE_TAG_DIGEST_BYTES];
+        tag_digest.copy_from_slice(&bytes[44..BLE_CT_HEADER_BYTES]);
 
         let int_len = (depth * TERNARY_ARITY * kappa * DEG71 * (params.b_ct_int as usize)).div_ceil(8);
         let leaf_len = (LEAF_PK_DIGITS * kappa * DEG71 * (params.b_ct_leaf as usize)).div_ceil(8);
         let enc_len = (kappa * DEG71 * (params.b_ct_enc as usize)).div_ceil(8);
         let d_len = (DEG71 * (params.b_ct_d as usize)).div_ceil(8);
 
-        let mut pos = 76usize;
+        let mut pos = BLE_CT_HEADER_BYTES;
         let mut paths_v = Vec::with_capacity(CUCKOO_CHOICES);
         for _ in 0..CUCKOO_CHOICES {
             let c_int_packed = bytes[pos..pos + int_len].to_vec();
@@ -1496,15 +1826,90 @@ impl OnChainBleAnchor {
     }
 }
 
-/// Succinct `PikkuFold` (`PikkuFoldHashMode::Keccak256`, `Standard128`, `Lrp3Layer`) DA escrow
-/// witness-consistency receipt accompanying an [`OnChainBleAnchor`].
+/// Hiding `Phi71LnpLiteZk` (`LNP-Lite`) DA escrow receipt accompanying an [`OnChainBleAnchor`],
+/// proving in **zero knowledge** (zero unblinded secret projections, `C-03`/`C-04`) that all 3
+/// candidate Cuckoo paths of `ct` encrypt the exact `k_note` opening the hiding Module-LWE note
+/// commitment `cm_note_ring` bound inside `anchor.note_commit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DaEscrowReceipt {
-    pub crs_seed: [u8; 32],
-    pub authority: [u8; 32],
     pub ct_body_digest: [u8; 32],
-    pub cm_fresh_packed: Vec<u8>,
-    pub pikkufold_proof: Vec<u8>,
+    /// Module-LWE hiding, Module-SIS binding note commitment `A_note_k * k_bits + A_note_r * r_note`.
+    pub cm_note_ring: Vec<Ring71Coeff>,
+    /// Three hiding `Phi71LnpLiteZk` proofs (one per candidate Cuckoo path `0, 1, 2`), each binding
+    /// both `cm_note_ring` and every ciphertext equation `(c_int, c_leaf, c_enc, d)` of that path!
+    pub path_lnp_proofs: [Vec<u8>; CUCKOO_CHOICES],
+}
+
+impl DaEscrowReceipt {
+    /// Exact total wire bytes across ALL verifier-required receipt fields (`P-04`).
+    pub fn wire_bytes(&self) -> usize {
+        32 + 4
+            + self.cm_note_ring.len() * RING71_WIRE_BYTES
+            + 12
+            + self.path_lnp_proofs.iter().map(Vec::len).sum::<usize>()
+    }
+
+    /// Canonical wire serialization of the full receipt.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire_bytes());
+        out.extend_from_slice(&self.ct_body_digest);
+        out.extend_from_slice(&(self.cm_note_ring.len() as u32).to_le_bytes());
+        for r in &self.cm_note_ring {
+            out.extend_from_slice(&r.to_wire_bytes());
+        }
+        for p in &self.path_lnp_proofs {
+            out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+            out.extend_from_slice(p);
+        }
+        out
+    }
+
+    /// Fail-closed canonical deserialization of a [`DaEscrowReceipt`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BleError> {
+        if bytes.len() < 36 {
+            return Err(BleError::EscrowProofRejected);
+        }
+        let ct_body_digest: [u8; 32] = bytes[0..32].try_into().unwrap();
+        let cm_len = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        if cm_len == 0 || cm_len > 128 {
+            return Err(BleError::EscrowProofRejected);
+        }
+        let mut off = 36usize;
+        let cm_bytes = cm_len
+            .checked_mul(RING71_WIRE_BYTES)
+            .ok_or(BleError::EscrowProofRejected)?;
+        if bytes.len() < off.saturating_add(cm_bytes) {
+            return Err(BleError::EscrowProofRejected);
+        }
+        let mut cm_note_ring = Vec::with_capacity(cm_len);
+        for chunk in bytes[off..off + cm_bytes].chunks_exact(RING71_WIRE_BYTES) {
+            let arr: &[u8; RING71_WIRE_BYTES] = chunk.try_into().unwrap();
+            let elem = Ring71Coeff::from_wire_bytes(arr).ok_or(BleError::EscrowProofRejected)?;
+            cm_note_ring.push(elem);
+        }
+        off += cm_bytes;
+        let mut proofs = Vec::with_capacity(CUCKOO_CHOICES);
+        for _ in 0..CUCKOO_CHOICES {
+            if bytes.len() < off.saturating_add(4) {
+                return Err(BleError::EscrowProofRejected);
+            }
+            let plen = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            if plen == 0 || plen > 512 * 1024 || bytes.len() < off.saturating_add(plen) {
+                return Err(BleError::EscrowProofRejected);
+            }
+            proofs.push(bytes[off..off + plen].to_vec());
+            off += plen;
+        }
+        if off != bytes.len() {
+            return Err(BleError::EscrowProofRejected);
+        }
+        Ok(Self {
+            ct_body_digest,
+            cm_note_ring,
+            path_lnp_proofs: proofs.try_into().expect("3 proofs"),
+        })
+    }
 }
 
 /// 48-byte `TurboSHAKE256` output helper.
@@ -1547,91 +1952,328 @@ pub fn compute_da_root(ct_bytes: &[u8]) -> [u8; 48] {
     turboshake_48(b"DRGBLE1/DA_ROOT/v1", &[&len_le, &level[0]])
 }
 
-/// Compute the 48-byte note commitment binding `(k_note, rho, directory_root, id_tag)`.
+/// Encode 32-byte `k_note` into 4 bit-plane `Ring71Coeff` elements `k_b[0..4]` where
+/// `k_b[bit].0[nib_idx] in {0, 1}` for `nib_idx in 0..64` and `0` for `64..70`, so
+/// `encode_msg32_nibble4(k_note) == Q16*k_b[0] + 2*Q16*k_b[1] + 4*Q16*k_b[2] + (8*Q16 + 1)*k_b[3]`!
+fn encode_key_bit_planes(k_note: &[u8; 32]) -> [Ring71Coeff; 4] {
+    let mut planes = [[Fp::ZERO; DEG71]; 4];
+    for (byte_idx, &byte) in k_note.iter().enumerate() {
+        let lo = byte & 0x0F;
+        let hi = byte >> 4;
+        for b in 0..4usize {
+            planes[b][2 * byte_idx] = Fp::new(((lo >> b) & 1) as u64);
+            planes[b][2 * byte_idx + 1] = Fp::new(((hi >> b) & 1) as u64);
+        }
+    }
+    core::array::from_fn(|b| Ring71Coeff(planes[b]))
+}
+
+/// Derive short Module-LWE blinding vector `r_note` for the hiding `Ring71` note commitment.
+fn derive_note_blinders(ctx: &CuckooBleContext, rho: &[u8; 32]) -> Vec<Ring71Coeff> {
+    let mut seed = {
+        let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+        h.absorb(b"DRGBLE1/NOTE-BLIND/v2");
+        h.absorb(&ctx.params.crs_seed);
+        h.absorb(rho);
+        h.digest32()
+    };
+    let mut rng = XofRng::from_seed(seed);
+    zeroize_bytes(&mut seed);
+    sample_short_vec(&mut rng, ctx.mats.note_blinders, ctx.params.eta_r)
+}
+
+/// Compute the hiding Module-LWE / binding Module-SIS `Ring71` note commitment
+/// `cm_note_ring = A_note_k * k_b + A_note_r * r_note (mod p61)`.
+fn compute_note_commit_ring(
+    ctx: &CuckooBleContext,
+    k_note: &[u8; 32],
+    rho: &[u8; 32],
+) -> (Vec<Ring71Coeff>, [Ring71Coeff; 4], Vec<Ring71Coeff>) {
+    let k_b = encode_key_bit_planes(k_note);
+    let r_note = derive_note_blinders(ctx, rho);
+    let cm_k = mat_mul_vec(&ctx.mats.a_note_k, &k_b);
+    let cm_r = mat_mul_vec(&ctx.mats.a_note_r, &r_note);
+    (vec_add_rings(&cm_k, &cm_r), k_b, r_note)
+}
+
+fn note_commit_from_ring(
+    cm_note_ring: &[Ring71Coeff],
+    root: &BleDirectoryRoot,
+    id: &[u8],
+) -> [u8; 48] {
+    let mut cm_bytes = Vec::with_capacity(cm_note_ring.len() * RING71_WIRE_BYTES);
+    for r in cm_note_ring {
+        cm_bytes.extend_from_slice(&r.to_wire_bytes());
+    }
+    let root_dig = root.digest32();
+    let tag_dig = id_tag_digest(id);
+    turboshake_48(b"DRGBLE1/NOTE_COMMIT/v2", &[&cm_bytes, &root_dig, &tag_dig])
+}
+
+/// Compute the 48-byte hiding note commitment binding `(k_note, rho, directory_root, id_tag)` via
+/// the Module-LWE hiding `Ring71` commitment `cm_note_ring`.
 pub fn compute_note_commit(
+    ctx: &CuckooBleContext,
     k_note: &[u8; 32],
     rho: &[u8; 32],
     root: &BleDirectoryRoot,
     id: &[u8],
 ) -> [u8; 48] {
-    let root_dig = root.digest32();
-    let tag_dig = id_tag_digest(id);
-    turboshake_48(b"DRGBLE1/NOTE_COMMIT/v1", &[k_note, rho, &root_dig, &tag_dig])
+    let (cm_ring, mut k_b, mut r_note) = compute_note_commit_ring(ctx, k_note, rho);
+    zeroize_rings(&mut k_b);
+    zeroize_rings(&mut r_note);
+    note_commit_from_ring(&cm_ring, root, id)
 }
 
-/// Encode signed encryption witness coins & `k_note` bits into a balanced ternary `{-1, 0, 1}`
-/// witness vector of length `16 * 256 = 4,096` (`||w||_2 <= 64 = b_fresh` strictly guaranteed!).
-fn encode_escrow_witness_ternary(
-    k_note: &[u8; 32],
-    rho: &[u8; 32],
-    coins: &EncryptWitnessCoins,
-) -> Vec<i8> {
-    let total = (1usize << ESCROW_PIKKUFOLD_V_RINGS) * DEG256;
-    let mut w = vec![0i8; total];
-    let mut cursor = 0usize;
-
-    let push_trits = |val: i64, w: &mut [i8], cursor: &mut usize| {
-        let mut v = val;
-        for _ in 0..3 {
-            if *cursor >= w.len() {
-                return;
-            }
-            let mut rem = v.rem_euclid(3);
-            if rem == 2 {
-                rem = -1;
-            }
-            w[*cursor] = rem as i8;
-            *cursor += 1;
-            v = (v - rem) / 3;
+fn split_e_d_base256(e_d: &Ring71Coeff) -> (Ring71Coeff, Ring71Coeff) {
+    let mut lo = [Fp::ZERO; DEG71];
+    let mut hi = [Fp::ZERO; DEG71];
+    for i in 0..DEG71 {
+        let v = centered_fp(e_d.0[i]);
+        let mut q = v.div_euclid(256);
+        let mut r = v.rem_euclid(256);
+        if r > 128 {
+            r -= 256;
+            q += 1;
         }
-    };
-
-    // Pack `k_note` (256 bits) and `rho` (256 bits) as `{-1, +1}`.
-    for &byte in k_note.iter().chain(rho.iter()) {
-        for bit in 0..8 {
-            w[cursor] = if ((byte >> bit) & 1) == 1 { 1 } else { -1 };
-            cursor += 1;
-        }
+        debug_assert_eq!(r + 256 * q, v);
+        lo[i] = fp_from_signed(r);
+        hi[i] = fp_from_signed(q);
     }
-    // Pack exact ternary digits of short encryption coins `(r_0[0], r_enc[0], e_enc[0])`.
-    for ring in [&coins.path0_r0_first, &coins.path0_r_enc_first, &coins.path0_e_enc_first] {
-        for &c in &ring.0 {
-            push_trits(centered_fp(c), &mut w, &mut cursor);
-        }
-    }
-    w
+    (Ring71Coeff(lo), Ring71Coeff(hi))
 }
 
-/// Canonical `Keccak256` statement digest binding `(note_commit, da_root, dir_root, id_tag, ct_body)`.
-fn escrow_statement_digest(
+fn build_ble_escrow_lnp_shape(
+    params: &CuckooBleParams,
+    mats: &CuckooBleMatrices,
+) -> Result<LnpLiteShape, BleError> {
+    let k = params.kappa;
+    let depth = params.depth;
+    let eta_r = params.eta_r as u64;
+    let eta_e = params.eta_e as u64;
+    let err_int = u64::try_from(CuckooBleParams::compress_err_ceil(params.b_ct_int))
+        .map_err(|_| BleError::InvalidParams)?;
+    let err_leaf = u64::try_from(CuckooBleParams::compress_err_ceil(params.b_ct_leaf))
+        .map_err(|_| BleError::InvalidParams)?;
+    let err_enc = u64::try_from(CuckooBleParams::compress_err_ceil(params.b_ct_enc))
+        .map_err(|_| BleError::InvalidParams)?;
+    let err_d = u64::try_from(CuckooBleParams::compress_err_ceil(params.b_ct_d))
+        .map_err(|_| BleError::InvalidParams)?;
+
+    let inf_e_int = eta_e.checked_add(err_int).ok_or(BleError::InvalidParams)?;
+    let inf_e_leaf = eta_e.checked_add(err_leaf).ok_or(BleError::InvalidParams)?;
+    let inf_e_enc = eta_e.checked_add(err_enc).ok_or(BleError::InvalidParams)?;
+    let inf_e_d = (params.smudge_bound as u64)
+        .checked_add(err_d)
+        .ok_or(BleError::InvalidParams)?;
+    let inf_e_d_limb = inf_e_d.min(128).max(inf_e_d.saturating_add(128) / 256);
+
+    let short_coins_rings = mats.note_blinders + (depth + 1) * k + k + LEAF_TAG_DIGITS;
+    let int_err_rings = depth * TERNARY_ARITY * k;
+    let leaf_err_rings = k * LEAF_PK_DIGITS;
+    let enc_err_rings = k;
+
+    let segments = [
+        LnpSegment { rings: 4, inf: 1 },
+        LnpSegment { rings: short_coins_rings, inf: eta_r.max(eta_e) },
+        LnpSegment { rings: int_err_rings, inf: inf_e_int },
+        LnpSegment { rings: leaf_err_rings, inf: inf_e_leaf },
+        LnpSegment { rings: enc_err_rings, inf: inf_e_enc },
+        LnpSegment { rings: 2, inf: inf_e_d_limb.max(1) },
+    ];
+    let mut s_bound_sq = 0u128;
+    for seg in &segments {
+        let term = (seg.rings as u128)
+            .checked_mul(DEG71 as u128)
+            .and_then(|c| c.checked_mul((seg.inf as u128) * (seg.inf as u128)))
+            .ok_or(BleError::InvalidParams)?;
+        s_bound_sq = s_bound_sq.checked_add(term).ok_or(BleError::InvalidParams)?;
+    }
+    LnpLiteShape::new(params.tier, &segments, s_bound_sq).ok_or(BleError::InvalidParams)
+}
+
+fn init_ble_escrow_path_transcript(
+    ctx: &CuckooBleContext,
     anchor: &OnChainBleAnchor,
     root: &BleDirectoryRoot,
     id: &[u8],
     ct_body_digest: &[u8; 32],
-) -> [u8; 32] {
-    let root_dig = root.digest32();
-    let tag_dig = id_tag_digest(id);
-    SoftwareKeccak256::hash_slices(&[
-        b"DRGBLE1/DA_ESCROW/STMT/v1",
-        &anchor.note_commit,
-        &anchor.da_root,
-        &root_dig,
-        &tag_dig,
-        ct_body_digest,
-    ])
+    cm_note_ring: &[Ring71Coeff],
+    choice_idx: usize,
+) -> Transcript {
+    let mut tr = Transcript::new(b"DRGBLE1/HIDING-ESCROW-LNP/v2");
+    tr.absorb_bytes(b"ble/crs", &ctx.params.crs_seed);
+    tr.absorb_bytes(b"ble/note-cm", &anchor.note_commit);
+    tr.absorb_bytes(b"ble/da-root", &anchor.da_root);
+    tr.absorb_bytes(b"ble/dir-root", &root.digest32());
+    tr.absorb_bytes(b"ble/tag", &id_tag_digest(id));
+    tr.absorb_bytes(b"ble/ct-body", ct_body_digest);
+    tr.absorb_bytes(b"ble/choice", &(choice_idx as u64).to_le_bytes());
+    let mut cm_bytes = Vec::with_capacity(cm_note_ring.len() * RING71_WIRE_BYTES);
+    for r in cm_note_ring {
+        cm_bytes.extend_from_slice(&r.to_wire_bytes());
+    }
+    tr.absorb_bytes(b"ble/cm-note-ring", &cm_bytes);
+    tr
 }
 
-/// Proof-intermediated off-chain DA escrow using `PikkuFold` (`Keccak256`, `Standard128`, `Lrp3Layer`).
+fn build_ble_escrow_path_statement<T: WordChannel>(
+    ctx: &CuckooBleContext,
+    root: &BleDirectoryRoot,
+    id: &[u8],
+    cm_note_ring: &[Ring71Coeff],
+    choice_idx: usize,
+    path_ct: &BlePathCiphertextWire,
+    tr: &mut T,
+) -> Result<LnpStatement, BleError> {
+    let p = &ctx.params;
+    let m = &ctx.mats;
+    let k = p.kappa;
+    let depth = p.depth;
+    let cands = candidate_slots(depth, id)?;
+    let trits = slot_to_path_trits(depth, cands[choice_idx]);
+    let tag_ring = id_to_tag_ring(id);
+    let tag_digits_ntt: Vec<Ring71Ntt> = decompose_leaf_tag(&tag_ring)
+        .iter()
+        .map(Ring71Coeff::to_ntt)
+        .collect();
+    let root_ntt: Vec<Ring71Ntt> = root.root.iter().map(Ring71Coeff::to_ntt).collect();
+
+    let c_int_hat = unpack_compressed_rings(&path_ct.c_int_packed, depth * TERNARY_ARITY * k, p.b_ct_int)?;
+    let c_leaf_hat = unpack_compressed_rings(&path_ct.c_leaf_packed, k * LEAF_PK_DIGITS, p.b_ct_leaf)?;
+    let c_enc_hat = unpack_compressed_rings(&path_ct.c_enc_packed, k, p.b_ct_enc)?;
+    let d_hat = unpack_compressed_rings(&path_ct.d_packed, 1, p.b_ct_d)?[0];
+
+    let off_kb = 0usize;
+    let off_rnote = 4usize;
+    let off_rnodes = off_rnote + m.note_blinders;
+    let off_renc = off_rnodes + (depth + 1) * k;
+    let off_etag = off_renc + k;
+    let off_eint = off_etag + LEAF_TAG_DIGITS;
+    let off_eleaf = off_eint + depth * TERNARY_ARITY * k;
+    let off_eenc = off_eleaf + k * LEAF_PK_DIGITS;
+    let off_ed = off_eenc + k;
+    let total_rings = off_ed + 2;
+
+    let one_ntt = Ring71Coeff::one().to_ntt();
+    let mut lin_acc = vec![Ring71Acc::ZERO; total_rings];
+    let mut rhs_acc = Ring71Acc::ZERO;
+
+    // 1. Hiding note commitment relation: `A_note_k * k_b + A_note_r * r_note == cm_note_ring`.
+    for row in 0..m.note_kappa {
+        let g = sample_uniform71(tr, b"ble/g-note").to_ntt();
+        for j in 0..4 {
+            lin_acc[off_kb + j].add_assign(&g.mul(&m.a_note_k[row][j]));
+        }
+        for j in 0..m.note_blinders {
+            lin_acc[off_rnote + j].add_assign(&g.mul(&m.a_note_r[row][j]));
+        }
+        rhs_acc.add_assign(&g.mul(&cm_note_ring[row].to_ntt()));
+    }
+
+    // 2. Internal ternary tree equations for all `depth * 3 * k` entries of `c_int_hat`.
+    let neg_int_scale = (Fp::ZERO - Fp::new(1u64 << p.drop_bits_int)).value();
+    let neg_int_scale_ntt = Ring71Coeff::constant(Fp::new(neg_int_scale)).to_ntt();
+    for l in 0..depth {
+        let active_branch = trits[l] as usize;
+        for b in 0..TERNARY_ARITY {
+            for col in 0..k {
+                let idx = (l * TERNARY_ARITY + b) * k + col;
+                let g = sample_uniform71(tr, b"ble/g-int").to_ntt();
+                for row in 0..k {
+                    lin_acc[off_rnodes + l * k + row].add_assign(&g.mul(&m.a_int[b][row][col]));
+                }
+                if b == active_branch {
+                    lin_acc[off_rnodes + (l + 1) * k + col].add_assign(&g.mul(&neg_int_scale_ntt));
+                }
+                lin_acc[off_eint + idx].add_assign(&g.mul(&one_ntt));
+                rhs_acc.add_assign(&g.mul(&c_int_hat[idx].to_ntt()));
+            }
+        }
+    }
+
+    // 3. Leaf PK equations: `r_L^T A_pk - r_enc^T G_leaf + e_leaf_eff == c_leaf_hat`.
+    let neg_leaf_scales: [Ring71Ntt; LEAF_PK_DIGITS] = core::array::from_fn(|dig| {
+        let s = Fp::ZERO - Fp::new(1u64 << (LEAF_PK_DIGIT_BITS * dig as u32));
+        Ring71Coeff::constant(s).to_ntt()
+    });
+    for j in 0..k {
+        for dig in 0..LEAF_PK_DIGITS {
+            let col = j * LEAF_PK_DIGITS + dig;
+            let g = sample_uniform71(tr, b"ble/g-leaf").to_ntt();
+            for row in 0..k {
+                lin_acc[off_rnodes + depth * k + row].add_assign(&g.mul(&m.a_pk[row][col]));
+            }
+            lin_acc[off_renc + j].add_assign(&g.mul(&neg_leaf_scales[dig]));
+            lin_acc[off_eleaf + col].add_assign(&g.mul(&one_ntt));
+            rhs_acc.add_assign(&g.mul(&c_leaf_hat[col].to_ntt()));
+        }
+    }
+
+    // 4. User PK equations: `r_enc^T B + e_enc_eff == c_enc_hat`.
+    for col in 0..k {
+        let g = sample_uniform71(tr, b"ble/g-enc").to_ntt();
+        for row in 0..k {
+            lin_acc[off_renc + row].add_assign(&g.mul(&m.b_pk[row][col]));
+        }
+        lin_acc[off_eenc + col].add_assign(&g.mul(&one_ntt));
+        rhs_acc.add_assign(&g.mul(&c_enc_hat[col].to_ntt()));
+    }
+
+    // 5. Payload carrier equation `d_hat` constraining `encode_msg32_nibble4(k_note)` linearly via `k_b[0..4]`!
+    let g_d_coeff = sample_uniform71(tr, b"ble/g-d");
+    let g_d = g_d_coeff.to_ntt();
+    let neg_g_d = Ring71Coeff::ZERO.sub(&g_d_coeff).to_ntt();
+    for row in 0..k {
+        lin_acc[off_rnodes + row].add_assign(&g_d.mul(&root_ntt[row]));
+    }
+    for d in 0..LEAF_TAG_DIGITS {
+        let neg_gd_td = neg_g_d.mul(&tag_digits_ntt[d]).reduce().to_ntt();
+        for row in 0..k {
+            lin_acc[off_rnodes + depth * k + row].add_assign(&neg_gd_td.mul(&m.a_tag[row][d]));
+        }
+        lin_acc[off_etag + d].add_assign(&neg_gd_td.mul(&one_ntt));
+    }
+    lin_acc[off_ed].add_assign(&g_d.mul(&one_ntt));
+    let scale256_ntt = Ring71Coeff::constant(Fp::new(256)).to_ntt();
+    lin_acc[off_ed + 1].add_assign(&g_d.mul(&scale256_ntt));
+    let q16 = (P - 1) / 16;
+    let nibble_scalars = [
+        Ring71Coeff::constant(Fp::new(q16)).to_ntt(),
+        Ring71Coeff::constant(Fp::new(2 * q16)).to_ntt(),
+        Ring71Coeff::constant(Fp::new(4 * q16)).to_ntt(),
+        Ring71Coeff::constant(Fp::new(8 * q16 + 1)).to_ntt(),
+    ];
+    for plane in 0..4 {
+        lin_acc[off_kb + plane].add_assign(&g_d.mul(&nibble_scalars[plane]));
+    }
+    rhs_acc.add_assign(&g_d.mul(&d_hat.to_ntt()));
+
+    // 6. Enforce zero padding in `k_b[0..4]` coefficients `64..70` via one randomized trace check.
+    let mut pad_weights = vec![Fp::ZERO; total_rings * DEG71];
+    let pad_chal = sample_uniform71(tr, b"ble/kb-pad");
+    for plane in 0..4 {
+        for c in 64..DEG71 {
+            pad_weights[plane * DEG71 + c] = pad_chal.0[plane * 6 + (c - 64)];
+        }
+    }
+
+    let lin: Vec<Ring71Ntt> = lin_acc.into_iter().map(|a| a.reduce().to_ntt()).collect();
+    Ok(LnpStatement {
+        lin,
+        rhs: rhs_acc.reduce(),
+        traces: vec![(pad_weights, Fp::ZERO)],
+    })
+}
+
+/// Proof-intermediated off-chain DA escrow using hiding `Phi71LnpLiteZk` (`LNP-Lite`) over all
+/// 3 Cuckoo ciphertext paths and the Module-LWE hiding `Ring71` note commitment (`C-03`/`C-04`).
 pub struct DaIntermediatedBleEscrow;
 
 impl DaIntermediatedBleEscrow {
-    /// Canonical `PikkuFold` parameters (`Standard128`, `Lrp3Layer`, `Keccak256`, `v_rings = 4`).
-    pub const fn pikkufold_params() -> PikkuFoldParams {
-        PikkuFoldParams::standard128_lrp_keccak(ESCROW_PIKKUFOLD_V_RINGS)
-    }
-
-    /// Encrypt `k_note` air-gapped to `id` under `root`, build the `96 B` [`OnChainBleAnchor`],
-    /// and generate a real `PikkuFold` (`Keccak256`, `Standard128`) witness-consistency receipt.
+    /// Encrypt `k_note` air-gapped to `id` under non-empty `root`, build the `96 B`
+    /// [`OnChainBleAnchor`], and generate a hiding `Phi71LnpLiteZk` escrow receipt proving
+    /// consistency of `note_commit` and ALL 3 ciphertext paths with zero unblinded projections!
     pub fn prove(
         ctx: &CuckooBleContext,
         root: &BleDirectoryRoot,
@@ -1640,67 +2282,102 @@ impl DaIntermediatedBleEscrow {
         rho: &[u8; 32],
         enc_seed: [u8; 32],
     ) -> Result<(OnChainBleAnchor, CuckooBleCiphertext, DaEscrowReceipt), BleError> {
+        if root.root.len() != ctx.params.kappa || root.root.iter().all(Ring71Coeff::is_zero) {
+            return Err(BleError::UnregisteredRecipient);
+        }
         let (ct, coins) = encrypt_airgapped_with_coins(ctx, root, id, k_note, enc_seed)?;
         let ct_bytes = ct.to_bytes();
         let da_root = compute_da_root(&ct_bytes);
-        let note_commit = compute_note_commit(k_note, rho, root, id);
+        let (cm_note_ring, mut k_b, mut r_note) = compute_note_commit_ring(ctx, k_note, rho);
+        let note_commit = note_commit_from_ring(&cm_note_ring, root, id);
         let anchor = OnChainBleAnchor {
             note_commit,
             da_root,
         };
         let ct_body_digest = ct.body_digest();
-        let stmt_digest = escrow_statement_digest(&anchor, root, id, &ct_body_digest);
 
-        let pf_params = Self::pikkufold_params();
-        let crs_seed = SoftwareKeccak256::hash_slices(&[
-            b"DRGBLE1/DA_ESCROW/CRS/v1",
-            &ctx.params.crs_seed,
-        ]);
-        let authority = SoftwareKeccak256::hash_slices(&[
-            b"DRGBLE1/DA_ESCROW/AUTH/v1",
-            &root.digest32(),
-        ]);
+        let shape = ctx.escrow_lnp_shape();
+        let crs = ctx.escrow_lnp_crs();
+        let mut path_proofs = Vec::with_capacity(CUCKOO_CHOICES);
 
-        let w_i8 = encode_escrow_witness_ternary(k_note, rho, &coins);
-        let crs = Radix8AjtaiCrs::setup(
-            Radix8Modulus::Q49,
-            pf_params.kappa as usize,
-            1usize << ESCROW_PIKKUFOLD_V_RINGS,
-            crs_seed,
-        );
-        let cm_rings = crs.commit_vector_ring_schoolbook(&w_i8);
-        let mut cm_fresh_packed = vec![0u8; pf_params.cm_packed_bytes()];
-        for (r, poly) in cm_rings.iter().enumerate() {
-            let dst: &mut [u8; RING256_Q49_BYTES] = (&mut cm_fresh_packed
-                [r * RING256_Q49_BYTES..(r + 1) * RING256_Q49_BYTES])
-                .try_into()
-                .expect("RING256_Q49_BYTES");
-            pack_ring256_q49(poly, dst);
+        for choice_idx in 0..CUCKOO_CHOICES {
+            let pc = &coins.paths[choice_idx];
+            let mut s = Vec::with_capacity(shape.s_rings);
+            s.extend_from_slice(&k_b);
+            s.extend_from_slice(&r_note);
+            for lvl in &pc.r_nodes {
+                s.extend_from_slice(lvl);
+            }
+            s.extend_from_slice(&pc.r_enc);
+            s.extend_from_slice(&pc.e_tag);
+            s.extend_from_slice(&pc.e_int_eff);
+            s.extend_from_slice(&pc.e_leaf_eff);
+            s.extend_from_slice(&pc.e_enc_eff);
+            let (e_d_lo, e_d_hi) = split_e_d_base256(&pc.e_d_eff);
+            s.push(e_d_lo);
+            s.push(e_d_hi);
+
+            let mut tr = init_ble_escrow_path_transcript(
+                ctx,
+                &anchor,
+                root,
+                id,
+                &ct_body_digest,
+                &cm_note_ring,
+                choice_idx,
+            );
+            let mut prove_seed = {
+                let mut h = TurboShake256::new(TURBOSHAKE_DOMAIN);
+                h.absorb(b"DRGBLE1/ESCROW-LNP-RNG/v2");
+                h.absorb(&enc_seed);
+                h.absorb(rho);
+                h.absorb_u64(choice_idx as u64);
+                h.digest32()
+            };
+            let mut rng = XofRng::from_seed(prove_seed);
+            zeroize_bytes(&mut prove_seed);
+
+            let res = prove_lnp_lite(
+                crs,
+                shape,
+                &mut tr,
+                &s,
+                |ch| {
+                    build_ble_escrow_path_statement(
+                        ctx,
+                        root,
+                        id,
+                        &cm_note_ring,
+                        choice_idx,
+                        &ct.paths[choice_idx],
+                        ch,
+                    )
+                    .expect("valid honest ciphertext path")
+                },
+                &mut rng,
+            );
+            zeroize_rings(&mut s);
+            let (proof, _) = res.map_err(|_| BleError::EscrowProofRejected)?;
+            path_proofs.push(proof.to_bytes(shape));
         }
-
-        let mut prover = PikkuFoldProverState::new(authority, crs_seed, pf_params);
-        let (pikkufold_proof, _chal) = prover
-            .prove_fold_step::<SoftwareKeccak256>(&w_i8, pf_params.b_fresh, &cm_fresh_packed, &stmt_digest)
-            .map_err(|_| BleError::EscrowProofRejected)?;
+        zeroize_rings(&mut k_b);
+        zeroize_rings(&mut r_note);
 
         let receipt = DaEscrowReceipt {
-            crs_seed,
-            authority,
             ct_body_digest,
-            cm_fresh_packed,
-            pikkufold_proof,
+            cm_note_ring,
+            path_lnp_proofs: path_proofs.try_into().expect("3 proofs"),
         };
         Ok((anchor, ct, receipt))
     }
 
-    /// Fail-closed verification of `(anchor, ct_bytes, receipt)` against `(root, id)`.
-    ///
-    /// Checks:
-    /// 1. Non-zero anchor sentinels (`note_commit != 0`, `da_root != 0`).
-    /// 2. Exact DA root match (`compute_da_root(ct_bytes) == anchor.da_root`).
-    /// 3. Canonical `DRGBLE1` ciphertext parse, directory root match, identity tag match, and body digest match.
-    /// 4. Real `PikkuFold` (`Keccak256`, `Standard128`) verification of `receipt.pikkufold_proof`
-    ///    against the recomputed statement digest binding `(note_commit, da_root, root, id, ct_body)`.
+    /// Fail-closed verification of `(anchor, ct_bytes, receipt)` against `(root, id)`:
+    /// 1. Reject zeroed Nomad sentinel anchors and empty/all-zero directory roots (`H-11`).
+    /// 2. Check exact ciphertext byte length & magic FIRST BEFORE DA Merkle hashing (`M-15`/`F-15`).
+    /// 3. Verify `compute_da_root(ct_bytes) == anchor.da_root`, canonical ciphertext parse, root &
+    ///    384-bit tag match, `ct_body_digest`, and `anchor.note_commit == H(cm_note_ring, root, id)`.
+    /// 4. Verify all 3 hiding `Phi71LnpLiteZk` path proofs constraining `cm_note_ring` AND all
+    ///    3 paths of `ct` (`C-03`/`C-04`).
     pub fn verify(
         ctx: &CuckooBleContext,
         root: &BleDirectoryRoot,
@@ -1711,6 +2388,15 @@ impl DaIntermediatedBleEscrow {
     ) -> Result<CuckooBleCiphertext, BleError> {
         if anchor.note_commit == [0u8; 48] || anchor.da_root == [0u8; 48] {
             return Err(BleError::ZeroAnchorRejected);
+        }
+        if root.root.len() != ctx.params.kappa || root.root.iter().all(Ring71Coeff::is_zero) {
+            return Err(BleError::UnregisteredRecipient);
+        }
+        // M-15 / F-15: enforce exact fixed ciphertext length & magic BEFORE DA Merkle hashing!
+        if ct_bytes.len() != ctx.params.ciphertext_wire_bytes()
+            || &ct_bytes[0..8] != &DRGBLE1_MAGIC
+        {
+            return Err(BleError::MalformedCiphertext);
         }
         if compute_da_root(ct_bytes) != anchor.da_root {
             return Err(BleError::DaRootMismatch);
@@ -1725,33 +2411,80 @@ impl DaIntermediatedBleEscrow {
         if ct.body_digest() != receipt.ct_body_digest {
             return Err(BleError::EscrowProofRejected);
         }
-
-        let pf_params = Self::pikkufold_params();
-        let expected_crs = SoftwareKeccak256::hash_slices(&[
-            b"DRGBLE1/DA_ESCROW/CRS/v1",
-            &ctx.params.crs_seed,
-        ]);
-        let expected_auth = SoftwareKeccak256::hash_slices(&[
-            b"DRGBLE1/DA_ESCROW/AUTH/v1",
-            &root.digest32(),
-        ]);
-        if receipt.crs_seed != expected_crs || receipt.authority != expected_auth {
+        if receipt.cm_note_ring.len() != ctx.mats.note_kappa {
             return Err(BleError::EscrowProofRejected);
         }
+        if note_commit_from_ring(&receipt.cm_note_ring, root, id) != anchor.note_commit {
+            return Err(BleError::NoteCommitMismatch);
+        }
 
-        let stmt_digest = escrow_statement_digest(anchor, root, id, &receipt.ct_body_digest);
-        let mut pka_state = vec![0u8; pka_state_bytes(pf_params.kappa as usize)];
-        init_pka_state(&mut pka_state, &receipt.authority, &receipt.crs_seed, pf_params)
-            .map_err(|_| BleError::EscrowProofRejected)?;
-        verify_fold_step::<SoftwareKeccak256>(
-            &mut pka_state,
-            &receipt.cm_fresh_packed,
-            &stmt_digest,
-            &receipt.pikkufold_proof,
-        )
-        .map_err(|_| BleError::EscrowProofRejected)?;
-
+        let shape = ctx.escrow_lnp_shape();
+        let crs = ctx.escrow_lnp_crs();
+        for choice_idx in 0..CUCKOO_CHOICES {
+            let proof = LnpLiteProof::from_bytes(shape, &receipt.path_lnp_proofs[choice_idx])
+                .ok_or(BleError::EscrowProofRejected)?;
+            let mut tr = init_ble_escrow_path_transcript(
+                ctx,
+                anchor,
+                root,
+                id,
+                &receipt.ct_body_digest,
+                &receipt.cm_note_ring,
+                choice_idx,
+            );
+            let mut stmt_err = false;
+            let ver_res = verify_lnp_lite(
+                crs,
+                shape,
+                &mut tr,
+                |ch| match build_ble_escrow_path_statement(
+                    ctx,
+                    root,
+                    id,
+                    &receipt.cm_note_ring,
+                    choice_idx,
+                    &ct.paths[choice_idx],
+                    ch,
+                ) {
+                    Ok(st) => st,
+                    Err(_) => {
+                        stmt_err = true;
+                        LnpStatement {
+                            lin: vec![Ring71Coeff::ZERO.to_ntt(); shape.s_rings],
+                            rhs: Ring71Coeff::one(),
+                            traces: Vec::new(),
+                        }
+                    }
+                },
+                &proof,
+            );
+            if stmt_err || ver_res.is_err() {
+                return Err(BleError::EscrowProofRejected);
+            }
+        }
         Ok(ct)
+    }
+
+    /// Registry-enforced verification (`H-11`): verifies BOTH the hiding DA escrow receipt AND a
+    /// valid non-empty registered-leaf witness proving `id` is actually registered under `root`
+    /// with a non-zero public key before funds lock!
+    pub fn verify_with_registration(
+        ctx: &CuckooBleContext,
+        root: &BleDirectoryRoot,
+        id: &[u8],
+        reg_witness: &BleDecryptionWitness,
+        anchor: &OnChainBleAnchor,
+        ct_bytes: &[u8],
+        receipt: &DaEscrowReceipt,
+    ) -> Result<CuckooBleCiphertext, BleError> {
+        if reg_witness.id.as_slice() != id || reg_witness.root_digest != root.digest32() {
+            return Err(BleError::UnregisteredRecipient);
+        }
+        let verified_root = verify_witness(ctx, reg_witness).map_err(|_| BleError::UnregisteredRecipient)?;
+        if verified_root != *root {
+            return Err(BleError::UnregisteredRecipient);
+        }
+        Self::verify(ctx, root, id, anchor, ct_bytes, receipt)
     }
 }
 
@@ -1849,23 +2582,24 @@ mod tests {
         assert_eq!(decrypt_local(&ctx, &sk, &wit, &verified_ct).unwrap(), msg32);
 
         let anchor_bytes = anchor.to_bytes().len();
-        let pf_proof_bytes = receipt.pikkufold_proof.len();
+        let receipt_bytes = receipt.wire_bytes();
+        assert_eq!(DaEscrowReceipt::from_bytes(&receipt.to_bytes()).unwrap(), receipt);
         assert_eq!(anchor_bytes, ON_CHAIN_BLE_ANCHOR_BYTES);
         let onchain_ratio = (IEEE_SP26_BASELINE_BYTES as f64) / (anchor_bytes as f64);
-        let proof_plus_anchor_ratio =
-            (IEEE_SP26_BASELINE_BYTES as f64) / ((anchor_bytes + pf_proof_bytes) as f64);
+        let full_receipt_ratio =
+            (IEEE_SP26_BASELINE_BYTES as f64) / ((anchor_bytes + receipt_bytes) as f64);
         let raw_ratio = (IEEE_SP26_BASELINE_BYTES as f64) / (ct_bytes.len() as f64);
         assert!(onchain_ratio > 70_000.0, "expected >70,000x on-chain compression, got {onchain_ratio:.1}x");
         assert!(
-            proof_plus_anchor_ratio > 1_000.0,
-            "expected >1,000x compression including PikkuFold proof, got {proof_plus_anchor_ratio:.1}x"
+            full_receipt_ratio > 15.0,
+            "expected >15x compression including full hiding 3-path LNP-Lite receipt, got {full_receipt_ratio:.1}x"
         );
         assert!(raw_ratio > 3.5, "expected >3.5x raw Ring71 compression vs 7MB, got {raw_ratio:.2}x");
 
         eprintln!(
             "[DRGBLE1 Standard128 L=10 (59,049 slots)] kappa={} eta={} beta=({},{},{}) ({:.1}b qu) sis_req={} | \
              raw_ct={} B ({:.1} KiB, {:.2}x vs 7MiB) | L=12_raw_ct={} B ({:.1} KiB) | \
-             on_chain_anchor={} B ({:.0}x vs 7MiB) | pikkufold_keccak_proof={} B ({:.0}x incl. proof) | \
+             on_chain_anchor={} B ({:.0}x vs 7MiB) | hiding_lnp_receipt={} B ({:.1}x incl. receipt) | \
              reg={:.2}ms wit={:.2}ms enc={:.2}ms dec={:.2}ms da_prove={:.2}ms da_verify={:.2}ms",
             p10.kappa,
             p10.eta_r,
@@ -1881,8 +2615,8 @@ mod tests {
             p12.ciphertext_wire_bytes() as f64 / 1024.0,
             anchor_bytes,
             onchain_ratio,
-            pf_proof_bytes,
-            proof_plus_anchor_ratio,
+            receipt_bytes,
+            full_receipt_ratio,
             reg_ms,
             wit_ms,
             enc_ms,
@@ -2003,20 +2737,21 @@ mod tests {
         .expect("honest DA escrow prove");
         let ct_bytes = ct.to_bytes();
 
-        // 1. Honest verification succeeds and decrypts to exact `k_note` opening `anchor.note_commit`.
-        let verified_ct = DaIntermediatedBleEscrow::verify(
+        // 1. Honest verification succeeds (including H-11 registration check) and decrypts to exact `k_note`.
+        let verified_ct = DaIntermediatedBleEscrow::verify_with_registration(
             &ctx,
             &reg1.root,
             b"alice@dregg.net",
+            &wit_alice,
             &anchor,
             &ct_bytes,
             &receipt,
         )
-        .expect("honest DA escrow verify");
+        .expect("honest DA escrow verify_with_registration");
         let recovered_k = decrypt_local(&ctx, &sk_alice, &wit_alice, &verified_ct).expect("decrypt");
         assert_eq!(recovered_k, k_note);
         assert_eq!(
-            compute_note_commit(&recovered_k, &rho, &reg1.root, b"alice@dregg.net"),
+            compute_note_commit(&ctx, &recovered_k, &rho, &reg1.root, b"alice@dregg.net"),
             anchor.note_commit
         );
 
@@ -2026,6 +2761,24 @@ mod tests {
         assert_eq!(
             DaIntermediatedBleEscrow::verify(&ctx, &reg1.root, b"alice@dregg.net", &anchor, &bad_ct, &receipt),
             Err(BleError::DaRootMismatch)
+        );
+
+        // 2b. M-15 / F-15: oversized ciphertext rejected BEFORE DA Merkle hashing!
+        let oversized = vec![0xABu8; ct_bytes.len() + 4096];
+        let oversized_anchor = OnChainBleAnchor {
+            note_commit: anchor.note_commit,
+            da_root: compute_da_root(&oversized),
+        };
+        assert_eq!(
+            DaIntermediatedBleEscrow::verify(
+                &ctx,
+                &reg1.root,
+                b"alice@dregg.net",
+                &oversized_anchor,
+                &oversized,
+                &receipt
+            ),
+            Err(BleError::MalformedCiphertext)
         );
 
         // 3. Reject garbage ciphertext bytes even if `anchor.da_root` is recomputed to match garbage!
@@ -2046,15 +2799,22 @@ mod tests {
             Err(BleError::MalformedCiphertext)
         );
 
-        // 3b. Reject syntactically-valid garbage ciphertext (valid magic/packing/root/tag + matching
-        //     `da_root`, yet encrypting random garbage `wrong_key` not bound by `receipt`!).
-        let wrong_ct = encrypt_airgapped(&ctx, &reg1.root, b"alice@dregg.net", &[0xFFu8; 32], [0xEEu8; 32])
-            .expect("wrong ct");
+        // 3b. C-03 / W5_02 F-01 ADVERSARIAL FRESH-PROOF-FOR-CTWRONG REFUTER:
+        //     Attacker creates a valid canonical `ctWrong` encrypting `kWrong != k_note` under the
+        //     same `(root, id)`, builds a matching `anchorWrong = (victim.note_commit, da_root(ctWrong))`,
+        //     AND runs the real `prove_lnp_lite` prover to generate a BRAND-NEW FRESH proof for
+        //     `(victim.cm_note_ring, ctWrong)` using `kWrong`'s real encryption coins (and even
+        //     trying the all-zero witness!). `DaIntermediatedBleEscrow::verify` MUST REJECT BOTH!
+        let k_wrong = [0xFFu8; 32];
+        let (wrong_ct, wrong_coins) =
+            encrypt_airgapped_with_coins(&ctx, &reg1.root, b"alice@dregg.net", &k_wrong, [0xEEu8; 32])
+                .expect("wrong ct");
         let wrong_ct_bytes = wrong_ct.to_bytes();
         let wrong_ct_anchor = OnChainBleAnchor {
             note_commit: anchor.note_commit,
             da_root: compute_da_root(&wrong_ct_bytes),
         };
+        // (i) Replayed receipt rejected:
         assert_eq!(
             DaIntermediatedBleEscrow::verify(
                 &ctx,
@@ -2066,8 +2826,180 @@ mod tests {
             ),
             Err(BleError::EscrowProofRejected)
         );
+        // (ii) Fresh honest `DaIntermediatedBleEscrow::prove` for `k_wrong` (`ctWrong`) MUST fail
+        //      against victim's `anchor.note_commit` (`NoteCommitMismatch`), AND splicing victim's
+        //      `cm_note_ring` into `wrong_receipt` MUST fail LNP-Lite verification!
+        let (wrong_anchor_honest, wrong_ct_honest, wrong_receipt_honest) =
+            DaIntermediatedBleEscrow::prove(&ctx, &reg1.root, b"alice@dregg.net", &k_wrong, &rho, [0x77; 32])
+                .expect("honest prove for k_wrong");
+        let wrong_ct_honest_bytes = wrong_ct_honest.to_bytes();
+        let spliced_anchor = OnChainBleAnchor {
+            note_commit: anchor.note_commit,
+            da_root: wrong_anchor_honest.da_root,
+        };
+        assert_eq!(
+            DaIntermediatedBleEscrow::verify(
+                &ctx,
+                &reg1.root,
+                b"alice@dregg.net",
+                &spliced_anchor,
+                &wrong_ct_honest_bytes,
+                &wrong_receipt_honest
+            ),
+            Err(BleError::NoteCommitMismatch),
+            "C-03 / F-01: honest escrow proof for k_wrong MUST fail victim note_commit check!"
+        );
+        let mut spliced_receipt = wrong_receipt_honest.clone();
+        spliced_receipt.cm_note_ring = receipt.cm_note_ring.clone();
+        assert_eq!(
+            DaIntermediatedBleEscrow::verify(
+                &ctx,
+                &reg1.root,
+                b"alice@dregg.net",
+                &spliced_anchor,
+                &wrong_ct_honest_bytes,
+                &spliced_receipt
+            ),
+            Err(BleError::EscrowProofRejected),
+            "C-03 / F-01: splicing victim cm_note_ring into k_wrong's proof MUST fail LNP-Lite verification!"
+        );
 
-        // 4. Reject mismatched `BleDirectoryRoot` (e.g., after another registration changes root).
+        // (iii) Explicitly forged `LNP-Lite` proofs (`prove_lnp_lite_tampered` bypassing honest
+        //       prover constraint assert) for `ctWrong` with all-zero witness AND with `ctWrong`'s
+        //       real encryption coins against victim's `cm_note_ring` MUST both be rejected!
+        let shape = ctx.escrow_lnp_shape();
+        let crs = ctx.escrow_lnp_crs();
+        let forge_tamper = dsig_lattice_pcs::lnp_lite::LnpTamper {
+            skip_bounds: true,
+            ..Default::default()
+        };
+        let wrong_body = wrong_ct.body_digest();
+        let mut forged_proofs = Vec::with_capacity(CUCKOO_CHOICES);
+        for choice_idx in 0..CUCKOO_CHOICES {
+            let zero_s = vec![Ring71Coeff::ZERO; shape.s_rings];
+            let mut tr = init_ble_escrow_path_transcript(
+                &ctx,
+                &wrong_ct_anchor,
+                &reg1.root,
+                b"alice@dregg.net",
+                &wrong_body,
+                &receipt.cm_note_ring,
+                choice_idx,
+            );
+            let mut rng = XofRng::from_seed([0x99u8; 32]);
+            let (p, _) = dsig_lattice_pcs::lnp_lite::prove_lnp_lite_tampered(
+                crs,
+                shape,
+                &mut tr,
+                &zero_s,
+                |ch| {
+                    build_ble_escrow_path_statement(
+                        &ctx,
+                        &reg1.root,
+                        b"alice@dregg.net",
+                        &receipt.cm_note_ring,
+                        choice_idx,
+                        &wrong_ct.paths[choice_idx],
+                        ch,
+                    )
+                    .unwrap()
+                },
+                &mut rng,
+                &forge_tamper,
+            )
+            .expect("freshly generate forged LNP-Lite proof on unsatisfied witness");
+            forged_proofs.push(p.to_bytes(shape));
+        }
+        let forged_zero_receipt = DaEscrowReceipt {
+            ct_body_digest: wrong_body,
+            cm_note_ring: receipt.cm_note_ring.clone(),
+            path_lnp_proofs: forged_proofs.try_into().unwrap(),
+        };
+        assert_eq!(
+            DaIntermediatedBleEscrow::verify(
+                &ctx,
+                &reg1.root,
+                b"alice@dregg.net",
+                &wrong_ct_anchor,
+                &wrong_ct_bytes,
+                &forged_zero_receipt
+            ),
+            Err(BleError::EscrowProofRejected),
+            "C-03 / F-01: fresh proof with zero witness for ctWrong MUST fail verification!"
+        );
+        // (iv) Freshly forged proof using `ctWrong`'s real encryption coins + victim's `cm_note_ring`!
+        let k_wrong_b = encode_key_bit_planes(&k_wrong);
+        let r_wrong = derive_note_blinders(&ctx, &rho);
+        let mut forged_coins_proofs = Vec::with_capacity(CUCKOO_CHOICES);
+        for choice_idx in 0..CUCKOO_CHOICES {
+            let pc = &wrong_coins.paths[choice_idx];
+            let mut s = Vec::with_capacity(shape.s_rings);
+            s.extend_from_slice(&k_wrong_b);
+            s.extend_from_slice(&r_wrong);
+            for lvl in &pc.r_nodes {
+                s.extend_from_slice(lvl);
+            }
+            s.extend_from_slice(&pc.r_enc);
+            s.extend_from_slice(&pc.e_tag);
+            s.extend_from_slice(&pc.e_int_eff);
+            s.extend_from_slice(&pc.e_leaf_eff);
+            s.extend_from_slice(&pc.e_enc_eff);
+            let (e_d_lo, e_d_hi) = split_e_d_base256(&pc.e_d_eff);
+            s.push(e_d_lo);
+            s.push(e_d_hi);
+            let mut tr = init_ble_escrow_path_transcript(
+                &ctx,
+                &wrong_ct_anchor,
+                &reg1.root,
+                b"alice@dregg.net",
+                &wrong_body,
+                &receipt.cm_note_ring,
+                choice_idx,
+            );
+            let mut rng = XofRng::from_seed([0xAAu8; 32]);
+            let (p, _) = dsig_lattice_pcs::lnp_lite::prove_lnp_lite_tampered(
+                crs,
+                shape,
+                &mut tr,
+                &s,
+                |ch| {
+                    build_ble_escrow_path_statement(
+                        &ctx,
+                        &reg1.root,
+                        b"alice@dregg.net",
+                        &receipt.cm_note_ring,
+                        choice_idx,
+                        &wrong_ct.paths[choice_idx],
+                        ch,
+                    )
+                    .unwrap()
+                },
+                &mut rng,
+                &forge_tamper,
+            )
+            .expect("freshly generate forged LNP-Lite proof with wrong key coins");
+            forged_coins_proofs.push(p.to_bytes(shape));
+        }
+        let forged_coins_receipt = DaEscrowReceipt {
+            ct_body_digest: wrong_body,
+            cm_note_ring: receipt.cm_note_ring.clone(),
+            path_lnp_proofs: forged_coins_proofs.try_into().unwrap(),
+        };
+        assert_eq!(
+            DaIntermediatedBleEscrow::verify(
+                &ctx,
+                &reg1.root,
+                b"alice@dregg.net",
+                &wrong_ct_anchor,
+                &wrong_ct_bytes,
+                &forged_coins_receipt
+            ),
+            Err(BleError::EscrowProofRejected),
+            "C-03 / F-01: fresh proof with ctWrong's real coins against victim note_commit MUST fail!"
+        );
+
+        // 4. Reject mismatched `BleDirectoryRoot` (e.g., after another registration changes root),
+        //    AND verify H-12 historical `witness_for_at_root` recovers Alice's pre-update ciphertext!
         let (_, pk_bob) = keygen_with_seed(&ctx, [0x34u8; 32]);
         let reg2 = curator.register(b"bob@dregg.net", &pk_bob).expect("register bob");
         assert_ne!(reg1.root, reg2.root);
@@ -2075,24 +3007,29 @@ mod tests {
             DaIntermediatedBleEscrow::verify(&ctx, &reg2.root, b"alice@dregg.net", &anchor, &ct_bytes, &receipt),
             Err(BleError::RootMismatch)
         );
+        // H-12: Alice recovers historical witness at `ct.root_digest` after Bob registered!
+        let hist_wit = curator
+            .witness_for_at_root(b"alice@dregg.net", &ct.root_digest)
+            .expect("historical witness at send-time root");
+        assert_eq!(decrypt_local(&ctx, &sk_alice, &hist_wit, &ct).unwrap(), k_note);
 
-        // 5. Reject mismatched `note_commit` (`PikkuFold` statement binding fails closed!).
+        // 5. Reject mismatched `note_commit` (`NoteCommitMismatch` now actively enforced!).
         let mut bad_anchor = anchor;
         bad_anchor.note_commit[0] ^= 0x01;
         assert_eq!(
             DaIntermediatedBleEscrow::verify(&ctx, &reg1.root, b"alice@dregg.net", &bad_anchor, &ct_bytes, &receipt),
-            Err(BleError::EscrowProofRejected)
+            Err(BleError::NoteCommitMismatch)
         );
 
-        // 6. Reject 1-bit flip in `PikkuFold` proof!
+        // 6. Reject 1-bit flip in hiding `LNP-Lite` proof (on path 2 as well as path 0!).
         let mut bad_receipt = receipt.clone();
-        bad_receipt.pikkufold_proof[70] ^= 0x01;
+        bad_receipt.path_lnp_proofs[2][70] ^= 0x01;
         assert_eq!(
             DaIntermediatedBleEscrow::verify(&ctx, &reg1.root, b"alice@dregg.net", &anchor, &ct_bytes, &bad_receipt),
             Err(BleError::EscrowProofRejected)
         );
 
-        // 7. Reject zeroed Nomad sentinel anchor!
+        // 7. Reject zeroed Nomad sentinel anchor & H-11 empty directory / unregistered recipient!
         let zero_anchor = OnChainBleAnchor {
             note_commit: [0u8; 48],
             da_root: anchor.da_root,
@@ -2101,5 +3038,86 @@ mod tests {
             DaIntermediatedBleEscrow::verify(&ctx, &reg1.root, b"alice@dregg.net", &zero_anchor, &ct_bytes, &receipt),
             Err(BleError::ZeroAnchorRejected)
         );
+        let empty_root = BleDirectoryRoot::zero(ctx.params().kappa);
+        assert_eq!(
+            DaIntermediatedBleEscrow::prove(&ctx, &empty_root, b"nobody", &k_note, &rho, [0x11; 32]),
+            Err(BleError::UnregisteredRecipient)
+        );
+        assert_eq!(
+            DaIntermediatedBleEscrow::verify_with_registration(
+                &ctx,
+                &reg1.root,
+                b"bob@dregg.net",
+                &wit_alice,
+                &anchor,
+                &ct_bytes,
+                &receipt
+            ),
+            Err(BleError::UnregisteredRecipient)
+        );
+    }
+
+    #[test]
+    fn cuckoo_table_full_is_transactional_and_witness_path_is_authenticated() {
+        // H-13 transactional TableFull rollback at depth = 1 (`3^1 = 3` slots total!).
+        let ctx = CuckooBleContext::everyday80(1, [0x51u8; 32]).expect("L=1 Everyday80 context");
+        let mut curator = CuckooBleCurator::new(ctx.clone());
+        let (_, pk0) = keygen_with_seed(&ctx, [0x01; 32]);
+        let (_, pk1) = keygen_with_seed(&ctx, [0x02; 32]);
+        let (_, pk2) = keygen_with_seed(&ctx, [0x03; 32]);
+        let (_, pk3) = keygen_with_seed(&ctx, [0x04; 32]);
+
+        let (sk0, _) = keygen_with_seed(&ctx, [0x01; 32]);
+        curator.register(b"u0", &pk0).unwrap();
+        curator.register(b"u1", &pk1).unwrap();
+        let reg2 = curator.register(b"u2", &pk2).unwrap();
+        assert_eq!(curator.len(), 3);
+        let root_before = curator.root();
+        let evictions_before = curator.total_evictions();
+        let wit0_before = curator.witness_for(b"u0").unwrap();
+
+        // Registering a 4th user into a full 3-slot table MUST return `TableFull` and leave
+        // EVERY leaf, reverse mapping, root, and counter byte-for-byte identical!
+        assert!(matches!(
+            curator.register(b"u3", &pk3),
+            Err(BleError::TableFull { .. })
+        ));
+        assert_eq!(curator.len(), 3);
+        assert_eq!(curator.root(), root_before);
+        assert_eq!(curator.total_evictions(), evictions_before);
+        assert_eq!(curator.witness_for(b"u0").unwrap(), wit0_before);
+        assert!(curator.witness_for(b"u3").is_err());
+        // Retry MUST still return `TableFull`, NEVER `AlreadyRegistered`!
+        assert!(matches!(
+            curator.register(b"u3", &pk3),
+            Err(BleError::TableFull { .. })
+        ));
+
+        // H-14: 384-bit identity tag digest (48 B) and 12 populated u32 coefficients.
+        assert_eq!(id_tag_digest(b"u0").len(), 48);
+        let tag0 = id_to_tag_ring(b"u0");
+        assert_eq!(tag0.0[0].value() & 1, 1);
+        assert!(tag0.0[8..12].iter().any(|c| c.value() != 0));
+
+        // M-14: `decrypt_local` authenticates witness slot, trits, siblings, and leaf PK BEFORE decrypting!
+        let msg = *b"authenticated-witness-test-32byt";
+        let ct = encrypt_airgapped(&ctx, &reg2.root, b"u0", &msg, [0x77; 32]).unwrap();
+        assert_eq!(decrypt_local(&ctx, &sk0, &wit0_before, &ct).unwrap(), msg);
+
+        let mut bad_slot_wit = wit0_before.clone();
+        bad_slot_wit.slot = (bad_slot_wit.slot + 1) % 3;
+        assert_eq!(decrypt_local(&ctx, &sk0, &bad_slot_wit, &ct), Err(BleError::InvalidWitness));
+
+        let mut bad_trit_wit = wit0_before.clone();
+        bad_trit_wit.path_trits[0] = (bad_trit_wit.path_trits[0] + 1) % 3;
+        assert_eq!(decrypt_local(&ctx, &sk0, &bad_trit_wit, &ct), Err(BleError::InvalidWitness));
+
+        let mut bad_sib_wit = wit0_before.clone();
+        bad_sib_wit.level_siblings[0][0][0].0[0] += Fp::new(1u64 << 40);
+        assert_eq!(decrypt_local(&ctx, &sk0, &bad_sib_wit, &ct), Err(BleError::InvalidWitness));
+
+        let mut bad_leaf_wit = wit0_before;
+        bad_leaf_wit.leaf_pk.pk[0].0[0] += Fp::ONE;
+        assert_eq!(decrypt_local(&ctx, &sk0, &bad_leaf_wit, &ct), Err(BleError::InvalidWitness));
     }
 }

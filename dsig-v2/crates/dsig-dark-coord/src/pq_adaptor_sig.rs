@@ -150,23 +150,74 @@ impl PqAdaptorParams {
         2 * self.module_rank() + WITNESS_KEY_RINGS
     }
 
-    /// Exact worst-case infinity norm `beta = 2 * ||c||_1 * eta_sk` of `c * s` in `Ring71`
-    /// (`||c * s||_inf <= 2 * ||c||_1 * ||s||_inf` under `Phi_71` reduction).
-    pub const fn beta_sk(&self) -> i64 {
+    /// Checked `i128` worst-case infinity norm `beta = 2 * ||c||_1 * eta_sk` (`M-01`).
+    pub const fn checked_beta_sk(&self) -> Option<i64> {
         if self.eta_sk <= 0 {
-            return 0;
+            return None;
         }
-        2 * (self.tier.chal71_l1() as i64) * self.eta_sk
+        let chal_l1 = self.tier.chal71_l1() as i128;
+        let prod = 2i128.checked_mul(chal_l1);
+        let Some(p) = prod else { return None };
+        let Some(b) = p.checked_mul(self.eta_sk as i128) else { return None };
+        if b <= 0 || b > i64::MAX as i128 {
+            None
+        } else {
+            Some(b as i64)
+        }
+    }
+
+    /// Checked `i128` tightened pre-signature acceptance radius `gamma_pre = gamma_1 - beta - B_y` (`M-01`).
+    pub const fn checked_gamma_pre(&self) -> Option<i64> {
+        let Some(beta) = self.checked_beta_sk() else { return None };
+        if self.gamma_1 <= 0 || self.witness_bound <= 0 {
+            return None;
+        }
+        let diff = (self.gamma_1 as i128) - (beta as i128) - (self.witness_bound as i128);
+        if diff <= 0 || diff > i64::MAX as i128 {
+            None
+        } else {
+            Some(diff as i64)
+        }
+    }
+
+    /// Checked `i128` public signature acceptance radius `gamma_sig = gamma_1 - beta` (`M-01`).
+    pub const fn checked_gamma_sig(&self) -> Option<i64> {
+        let Some(beta) = self.checked_beta_sk() else { return None };
+        if self.gamma_1 <= 0 {
+            return None;
+        }
+        let diff = (self.gamma_1 as i128) - (beta as i128);
+        if diff <= 0 || diff > i64::MAX as i128 {
+            None
+        } else {
+            Some(diff as i64)
+        }
+    }
+
+    /// Exact worst-case infinity norm `beta = 2 * ||c||_1 * eta_sk` of `c * s` in `Ring71`
+    /// (`||c * s||_inf <= 2 * ||c||_1 * ||s||_inf` under `Phi_71` reduction; saturates on overflow).
+    pub const fn beta_sk(&self) -> i64 {
+        match self.checked_beta_sk() {
+            Some(b) => b,
+            None if self.eta_sk <= 0 => 0,
+            None => i64::MAX,
+        }
     }
 
     /// Tightened pre-signature acceptance radius `gamma_pre = gamma_1 - beta - B_y`.
     pub const fn gamma_pre(&self) -> i64 {
-        self.gamma_1 - self.beta_sk() - self.witness_bound
+        match self.checked_gamma_pre() {
+            Some(v) => v,
+            None => 0,
+        }
     }
 
     /// Public signature acceptance radius `gamma_sig = gamma_1 - beta`.
     pub const fn gamma_sig(&self) -> i64 {
-        self.gamma_1 - self.beta_sk()
+        match self.checked_gamma_sig() {
+            Some(v) => v,
+            None => 0,
+        }
     }
 
     /// Algebraic worst-case extracted witness norm `B_extract = gamma_sig + gamma_pre`.
@@ -193,15 +244,26 @@ impl PqAdaptorParams {
         ((self.vec_len() * DEG71) as u128).saturating_mul(two_eta.saturating_mul(two_eta))
     }
 
-    /// Validate norm bounds, Module-SIS forgery rank, and primal-uSVP BKZ Core-SVP resistance of
-    /// both `pk = A_full * s` and `Y = A_full * y`.
+    /// Validate norm bounds, checked `i128` parameter derivation (`M-01`), Module-SIS forgery rank,
+    /// and primal-uSVP BKZ Core-SVP resistance of both `pk = A_full * s` and `Y = A_full * y`.
     pub fn validate(&self) -> Result<(), AdaptorError> {
+        let quarter_p = ((P - 1) / 4) as i64;
         if self.eta_sk <= 0
             || self.witness_bound <= 0
-            || self.gamma_pre() <= 0
-            || self.gamma_sig() <= self.gamma_pre()
-            || (self.gamma_sig() as u128) >= (((P - 1) / 4) as u128)
+            || self.gamma_1 <= 0
+            || self.eta_sk >= quarter_p
+            || self.witness_bound >= quarter_p
+            || self.gamma_1 >= (P as i64)
         {
+            return Err(AdaptorError::InvalidParameters);
+        }
+        let g_pre = self
+            .checked_gamma_pre()
+            .ok_or(AdaptorError::InvalidParameters)?;
+        let g_sig = self
+            .checked_gamma_sig()
+            .ok_or(AdaptorError::InvalidParameters)?;
+        if g_pre <= 0 || g_sig <= g_pre || (g_sig as u128) >= (((P - 1) / 4) as u128) {
             return Err(AdaptorError::InvalidParameters);
         }
         let k = self.module_rank();
@@ -769,12 +831,71 @@ pub fn preverify(
     hash_commitment(pk, msg, &w_pre) == presig.c_tilde
 }
 
-/// Seller adapts `presig` with short witness `witness_y` (`z = z_tilde + y`) to claim payment
-/// on-chain with **100% deterministic success (`0` aborts)**.
+/// Proof-carrying handle certifying that `presig` passed full [`preverify`] against
+/// `(pk, msg, statement_y)` (`H-07`: prevents raw adaptation from disclosing `y` on a forged
+/// `z_tilde = 0` pre-signature).
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedPreSignature<'a> {
+    pk: &'a PqPublicKey,
+    msg: &'a [u8],
+    statement_y: &'a PqStatementY,
+    presig: &'a PqPreSignature,
+}
+
+impl<'a> VerifiedPreSignature<'a> {
+    /// Verify `(pk, msg, statement_y, presig)` and return a proof-carrying [`VerifiedPreSignature`].
+    pub fn verify(
+        pk: &'a PqPublicKey,
+        msg: &'a [u8],
+        statement_y: &'a PqStatementY,
+        presig: &'a PqPreSignature,
+    ) -> Result<Self, AdaptorError> {
+        if !preverify(pk, msg, statement_y, presig) {
+            return Err(AdaptorError::PreSignatureInvalid);
+        }
+        Ok(Self {
+            pk,
+            msg,
+            statement_y,
+            presig,
+        })
+    }
+
+    /// Adapt this verified pre-signature with `witness_y` (`z = z_tilde + y`) AND confirm final
+    /// signature validity [`verify`] BEFORE returning `sig` (`H-07`).
+    pub fn adapt(&self, witness_y: &ShortWitness) -> Result<PqSignature, AdaptorError> {
+        adapt(self, witness_y)
+    }
+
+    #[inline]
+    pub fn presignature(&self) -> &'a PqPreSignature {
+        self.presig
+    }
+
+    #[inline]
+    pub fn statement_y(&self) -> &'a PqStatementY {
+        self.statement_y
+    }
+}
+
+/// Verify `(pk, msg, statement_y, presig)` and construct a [`VerifiedPreSignature`] required by
+/// [`adapt`] (`H-07`).
+pub fn verify_presignature<'a>(
+    pk: &'a PqPublicKey,
+    msg: &'a [u8],
+    statement_y: &'a PqStatementY,
+    presig: &'a PqPreSignature,
+) -> Result<VerifiedPreSignature<'a>, AdaptorError> {
+    VerifiedPreSignature::verify(pk, msg, statement_y, presig)
+}
+
+/// Seller adapts a [`VerifiedPreSignature`] with short witness `witness_y` (`z = z_tilde + y`)
+/// and verifies the final adapted signature against `(pk, msg)` BEFORE returning it (`H-07`).
 pub fn adapt(
-    presig: &PqPreSignature,
+    verified: &VerifiedPreSignature<'_>,
     witness_y: &ShortWitness,
 ) -> Result<PqSignature, AdaptorError> {
+    let presig = verified.presig;
     if presig.params_digest != witness_y.params_digest {
         return Err(AdaptorError::ParamsMismatch);
     }
@@ -790,20 +911,25 @@ pub fn adapt(
     if presig.gamma_pre.saturating_add(witness_y.witness_bound as u64) != presig.gamma_sig {
         return Err(AdaptorError::PreSignatureInvalid);
     }
-    let z: Vec<Ring71Coeff> = presig
+    let mut z: Vec<Ring71Coeff> = presig
         .z_tilde
         .iter()
         .zip(witness_y.y.iter())
         .map(|(zt, y)| zt.add(y))
         .collect();
     if vec_norm_inf(&z) > presig.gamma_sig {
+        zeroize_rings(&mut z);
         return Err(AdaptorError::SignatureInvalid);
     }
-    Ok(PqSignature {
+    let sig = PqSignature {
         params_digest: presig.params_digest,
         c_tilde: presig.c_tilde,
         z,
-    })
+    };
+    if !verify(verified.pk, verified.msg, &sig) {
+        return Err(AdaptorError::SignatureInvalid);
+    }
+    Ok(sig)
 }
 
 /// Standard public signature verifier (`||z||_inf <= gamma_1 - beta` and
@@ -995,7 +1121,11 @@ pub fn open_drglink_witness_payload(
     );
     let expected_siv = compute_siv_tag(&secret_key32, &aad, &plain_with_salt);
     zeroize_bytes(&mut secret_key32);
-    if expected_siv != envelope.siv_tag {
+    let mut siv_diff = 0u8;
+    for (a, b) in expected_siv.iter().zip(envelope.siv_tag.iter()) {
+        siv_diff |= a ^ b;
+    }
+    if siv_diff != 0 {
         zeroize_bytes(&mut plain_with_salt);
         return Err(AdaptorError::PayloadVerificationFailed);
     }
@@ -1004,7 +1134,11 @@ pub fn open_drglink_witness_payload(
     let payload = plain_with_salt[32..].to_vec();
     zeroize_bytes(&mut plain_with_salt);
     let expected_bus = compute_drglink_bus_commit48(&envelope.bus_schema, &payload, &bus_salt);
-    if expected_bus != envelope.bus_commit48 {
+    let mut bus_diff = 0u8;
+    for (a, b) in expected_bus.iter().zip(envelope.bus_commit48.iter()) {
+        bus_diff |= a ^ b;
+    }
+    if bus_diff != 0 {
         zeroize_bytes(&mut bus_salt);
         return Err(AdaptorError::PayloadVerificationFailed);
     }
@@ -1209,8 +1343,10 @@ mod tests {
         };
         assert!(!verify(&buyer_pk, payment_tx, &premature_sig));
 
-        // 3. Seller adapts `presig` with `seller_witness_y` (0 aborts) and claims payment on-chain.
-        let onchain_sig = adapt(&presig, &seller_witness_y).expect("seller adapt");
+        // 3. Seller adapts verified `presig` with `seller_witness_y` (0 aborts) and claims payment on-chain.
+        let verified_presig =
+            verify_presignature(&buyer_pk, payment_tx, &statement_y, &presig).expect("verify presig");
+        let onchain_sig = verified_presig.adapt(&seller_witness_y).expect("seller adapt");
         assert!(verify(&buyer_pk, payment_tx, &onchain_sig));
 
         // 4. Buyer extracts `y = z - z_tilde` directly from on-chain `onchain_sig` + `presig` and
@@ -1238,28 +1374,38 @@ mod tests {
         assert!(!preverify(&pk, msg, &other_stmt, &presig));
 
         // Boundary tamper: inflating a `z_tilde` coordinate into `(gamma_pre, gamma_sig]` MUST be
-        // rejected by `preverify` and `adapt` (preventing untightened boundary sign leakage!).
+        // rejected by `preverify` and `verify_presignature` (preventing untightened boundary sign leakage!).
         let mut untightened_presig = presig.clone();
         untightened_presig.z_tilde[0].0[0] = fp_from_signed(params.gamma_pre() + 1);
         assert!(!preverify(&pk, msg, &stmt_y, &untightened_presig));
-        assert_eq!(
-            adapt(&untightened_presig, &wit_y),
-            Err(AdaptorError::PreSignatureInvalid)
-        );
+        assert!(verify_presignature(&pk, msg, &stmt_y, &untightened_presig).is_err());
+
+        // H-07 negative test: forged `z_tilde = 0` pre-signature CANNOT construct `VerifiedPreSignature`,
+        // preventing witness disclosure without a valid payment pre-signature!
+        let forged_zero_presig = PqPreSignature {
+            params_digest: presig.params_digest,
+            gamma_pre: presig.gamma_pre,
+            gamma_sig: presig.gamma_sig,
+            c_tilde: [0x5Au8; 32],
+            z_tilde: vec![Ring71Coeff::ZERO; presig.z_tilde.len()],
+        };
+        assert!(verify_presignature(&pk, msg, &stmt_y, &forged_zero_presig).is_err());
 
         // Out-of-norm witness must be rejected by `adapt`.
+        let verified_presig = verify_presignature(&pk, msg, &stmt_y, &presig).expect("valid presig");
         let mut bad_wit = wit_y.clone();
         bad_wit.y[0].0[0] = fp_from_signed(params.witness_bound + 1);
-        assert_eq!(adapt(&presig, &bad_wit), Err(AdaptorError::WitnessNormExceeded));
+        assert_eq!(adapt(&verified_presig, &bad_wit), Err(AdaptorError::WitnessNormExceeded));
 
-        // Adapting with a valid-norm witness for the WRONG statement `other_stmt` fails `verify`
-        // and fails `extract_witness` against `stmt_y`!
-        let wrong_adapted = adapt(&presig, &other_wit).expect("norm-valid wrong witness");
-        assert!(!verify(&pk, msg, &wrong_adapted));
-        assert_eq!(
-            extract_witness(&presig, &wrong_adapted, &stmt_y),
-            Err(AdaptorError::ExtractedWitnessInvalid)
-        );
+        // H-07: Adapting with a valid-norm witness for the WRONG statement `other_stmt` now fails
+        // INSIDE `adapt` (before returning or disclosing any adapted signature)!
+        assert_eq!(adapt(&verified_presig, &other_wit), Err(AdaptorError::SignatureInvalid));
+
+        // M-01 negative test: overflowing `eta_sk = 1 << 61` decoded from untrusted wire bytes MUST
+        // return `Err(InvalidParameters)` without panicking or wrapping `beta_sk` to 0!
+        let mut bad_pk_bytes = pk.to_bytes();
+        bad_pk_bytes[33..41].copy_from_slice(&(1i64 << 61).to_le_bytes());
+        assert_eq!(PqPublicKey::from_bytes(&bad_pk_bytes), Err(AdaptorError::InvalidParameters));
 
         // Unrelated direct signature on the same message has a different `c_tilde` -> `CommitmentMismatch`.
         let unrelated_sig = sign_with_rng(&sk, msg, &mut rng).expect("unrelated sign");

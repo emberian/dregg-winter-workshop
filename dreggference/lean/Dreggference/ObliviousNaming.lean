@@ -4,6 +4,7 @@ import Dsig.Digest50
 import Dsig.Compiler.SlabDsl
 import Dsig.Prelude.CountingGame
 import Dsig.Prelude.ProbabilisticRelationalHoare
+import Dsig.Spine.StatelessGapAndClockWheel
 import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 
@@ -51,6 +52,9 @@ open Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
 open Dsig.Prelude.CountingGame
 open Dsig.Prelude.ProbabilisticRelationalHoare
+open Dsig.Spine.StatelessGapAndClockWheel
+  (GapLeaf PartitionsDomain InSomeGap genesis_partitions_domain inSomeGap_iff_not_spent
+   ValidGapSplit applyGapSplit applyGapSplit_preserves_partition)
 
 set_option autoImplicit false
 
@@ -1660,202 +1664,32 @@ theorem obliviousNameCircuit_shape :
   slabSoundPub_pubLen (obliviousNameBody_pubSound (fun _ => 0#64)) 33 (fun h => by
     simp [mkNamingPubIo, WVec.vals, WVec.len_eq])
 
-/-! ## 3. Coordinator-Free `SortedGapTree` Directory + L1 Forced-Inclusion Anti-Censorship -/
-
-/-- A gap leaf `(lo, hi)` of the Sorted-Gap directory tree. -/
-structure GapLeaf where
-  lo : Nat
-  hi : Nat
-  deriving DecidableEq, Repr
-
-/-- Global partition invariant of a Sorted-Gap tree over `(0, MAX)` matching `SortedGapTree`. -/
-structure PartitionsDomain (MAX : Nat) (leaves : List GapLeaf) (spent : List Nat) : Prop where
-  validBounds : ∀ g ∈ leaves, g.lo < g.hi ∧ g.hi ≤ MAX
-  pairwiseDisjoint : ∀ (i j : Nat) (hi : i < leaves.length) (hj : j < leaves.length),
-    i ≠ j → leaves[i].hi ≤ leaves[j].lo ∨ leaves[j].hi ≤ leaves[i].lo
-  spentIffLo : ∀ x : Nat, x ∈ spent ↔ (0 < x ∧ x < MAX ∧ ∃ g ∈ leaves, g.lo = x)
-  coversDomain : ∀ x : Nat, 0 < x → x < MAX → x ∈ spent ∨ ∃ g ∈ leaves, g.lo < x ∧ x < g.hi
-
-/-- Key `nf` lies strictly inside some live gap leaf `(lo, hi)` of `leaves`. -/
-def InSomeGap (leaves : List GapLeaf) (nf : Nat) : Prop :=
-  ∃ g ∈ leaves, g.lo < nf ∧ nf < g.hi
-
-theorem genesis_partitions_domain {MAX : Nat} (hMax : 0 < MAX) :
-    PartitionsDomain MAX [⟨0, MAX⟩] [] where
-  validBounds := by
-    intro g hg
-    simp only [List.mem_singleton] at hg
-    subst hg
-    exact ⟨hMax, Nat.le_refl MAX⟩
-  pairwiseDisjoint := by
-    intro i j hi hj hne
-    simp at hi hj
-    omega
-  spentIffLo := by
-    intro x
-    simp only [List.not_mem_nil, false_iff, not_and]
-    intro _ _ ⟨g, hg, hlo⟩
-    simp only [List.mem_singleton] at hg
-    subst hg
-    dsimp only at hlo
-    omega
-  coversDomain := by
-    intro x hx0 hxM
-    exact Or.inr ⟨⟨0, MAX⟩, List.mem_cons_self, hx0, hxM⟩
-
-theorem inSomeGap_iff_not_spent {MAX : Nat} {leaves : List GapLeaf} {spent : List Nat}
-    (hP : PartitionsDomain MAX leaves spent) {nf : Nat} (h0 : 0 < nf) (hM : nf < MAX) :
-    InSomeGap leaves nf ↔ nf ∉ spent := by
-  constructor
-  · rintro ⟨g, hg, hlo, hhi⟩ hSpent
-    rcases (hP.spentIffLo nf).mp hSpent with ⟨_, _, g', hg', hg'lo⟩
-    rcases List.getElem_of_mem hg with ⟨i, hi, rfl⟩
-    rcases List.getElem_of_mem hg' with ⟨j, hj, rfl⟩
-    by_cases hij : i = j
-    · subst hij; omega
-    · have hgb := hP.validBounds leaves[j] (List.getElem_mem hj)
-      rcases hP.pairwiseDisjoint i j hi hj hij with h1 | h2 <;> omega
-  · intro hNotSpent
-    rcases hP.coversDomain nf h0 hM with hS | hG
-    · exact False.elim (hNotSpent hS)
-    · exact hG
-
-def ValidGapSplit (leaves : List GapLeaf) (idx nf : Nat) : Prop :=
-  ∃ (hIdx : idx < leaves.length), leaves[idx].lo < nf ∧ nf < leaves[idx].hi
-
-def applyGapSplit (leaves : List GapLeaf) (idx nf : Nat) : List GapLeaf :=
-  match leaves[idx]? with
-  | none => leaves
-  | some g => (leaves.set idx ⟨g.lo, nf⟩) ++ [⟨nf, g.hi⟩]
-
-theorem applyGapSplit_preserves_partition {MAX : Nat} {leaves : List GapLeaf} {spent : List Nat}
-    (hP : PartitionsDomain MAX leaves spent) {idx nf : Nat}
-    (hSplit : ValidGapSplit leaves idx nf) :
-    PartitionsDomain MAX (applyGapSplit leaves idx nf) (spent ++ [nf]) := by
-  rcases hSplit with ⟨hIdx, hLo, hHi⟩
-  have hEq : applyGapSplit leaves idx nf =
-      (leaves.set idx ⟨leaves[idx].lo, nf⟩) ++ [⟨nf, leaves[idx].hi⟩] := by
-    unfold applyGapSplit; rw [List.getElem?_eq_getElem hIdx]
-  rw [hEq]
-  have hGB := hP.validBounds leaves[idx] (List.getElem_mem hIdx)
-  have hSetLen : (leaves.set idx ⟨leaves[idx].lo, nf⟩).length = leaves.length := List.length_set
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro leaf hMem
-    rcases List.mem_append.mp hMem with hLeft | hRight
-    · rcases List.getElem_of_mem hLeft with ⟨k, hk, rfl⟩
-      have hkL : k < leaves.length := by rw [hSetLen] at hk; exact hk
-      by_cases hki : k = idx
-      · subst hki; simp [List.getElem_set_self]; omega
-      · rw [List.getElem_set_ne (Ne.symm hki)]
-        exact hP.validBounds leaves[k] (List.getElem_mem hkL)
-    · simp only [List.mem_singleton] at hRight; subst hRight; dsimp only; omega
-  · intro i j hi hj hne
-    have hTotLen : ((leaves.set idx ⟨leaves[idx].lo, nf⟩) ++ [GapLeaf.mk nf leaves[idx].hi]).length =
-        leaves.length + 1 := by simp [hSetLen]
-    have hi' : i < leaves.length + 1 := by rw [hTotLen] at hi; exact hi
-    have hj' : j < leaves.length + 1 := by rw [hTotLen] at hj; exact hj
-    by_cases hiLast : i = leaves.length
-    · have hjLt : j < leaves.length := by omega
-      have hGetI : ((leaves.set idx ⟨leaves[idx].lo, nf⟩) ++ [⟨nf, leaves[idx].hi⟩])[i] =
-          ⟨nf, leaves[idx].hi⟩ := by
-        rw [List.getElem_append_right (by rw [hSetLen]; omega)]
-        simp [hSetLen, hiLast]
-      have hGetJ : ((leaves.set idx ⟨leaves[idx].lo, nf⟩) ++ [⟨nf, leaves[idx].hi⟩])[j] =
-          (leaves.set idx ⟨leaves[idx].lo, nf⟩)[j] :=
-        List.getElem_append_left (by rw [hSetLen]; exact hjLt)
-      rw [hGetI, hGetJ]
-      by_cases hji : j = idx
-      · subst hji; rw [List.getElem_set_self]; exact Or.inr (Nat.le_refl nf)
-      · rw [List.getElem_set_ne (Ne.symm hji)]
-        rcases hP.pairwiseDisjoint idx j hIdx hjLt (Ne.symm hji) with h1 | h2
-        · exact Or.inl h1
-        · exact Or.inr (by dsimp only; omega)
-    · by_cases hjLast : j = leaves.length
-      · have hiLt : i < leaves.length := by omega
-        have hGetJ : ((leaves.set idx ⟨leaves[idx].lo, nf⟩) ++ [⟨nf, leaves[idx].hi⟩])[j] =
-            ⟨nf, leaves[idx].hi⟩ := by
-          rw [List.getElem_append_right (by rw [hSetLen]; omega)]
-          simp [hSetLen, hjLast]
-        have hGetI : ((leaves.set idx ⟨leaves[idx].lo, nf⟩) ++ [⟨nf, leaves[idx].hi⟩])[i] =
-            (leaves.set idx ⟨leaves[idx].lo, nf⟩)[i] :=
-          List.getElem_append_left (by rw [hSetLen]; exact hiLt)
-        rw [hGetI, hGetJ]
-        by_cases hii : i = idx
-        · subst hii; rw [List.getElem_set_self]; exact Or.inl (Nat.le_refl nf)
-        · rw [List.getElem_set_ne (Ne.symm hii)]
-          rcases hP.pairwiseDisjoint idx i hIdx hiLt (Ne.symm hii) with h1 | h2
-          · exact Or.inr h1
-          · exact Or.inl (by dsimp only; omega)
-      · have hiLt : i < leaves.length := by omega
-        have hjLt : j < leaves.length := by omega
-        rw [List.getElem_append_left (by rw [hSetLen]; exact hiLt),
-            List.getElem_append_left (by rw [hSetLen]; exact hjLt)]
-        by_cases hii : i = idx
-        · subst hii
-          rw [List.getElem_set_self, List.getElem_set_ne hne]
-          rcases hP.pairwiseDisjoint i j hIdx hjLt hne with h1 | h2
-          · exact Or.inl (by dsimp only; omega)
-          · exact Or.inr h2
-        · by_cases hji : j = idx
-          · subst hji
-            rw [List.getElem_set_ne (Ne.symm hii), List.getElem_set_self]
-            rcases hP.pairwiseDisjoint i j hiLt hIdx hne with h1 | h2
-            · exact Or.inl h1
-            · exact Or.inr (by dsimp only; omega)
-          · rw [List.getElem_set_ne (Ne.symm hii), List.getElem_set_ne (Ne.symm hji)]
-            exact hP.pairwiseDisjoint i j hiLt hjLt hne
-  · intro x
-    simp only [List.mem_append, List.mem_singleton]
-    constructor
-    · intro hx
-      rcases hx with hOld | hEqX
-      · rcases (hP.spentIffLo x).mp hOld with ⟨hx0, hxM, g, hg, hlo⟩
-        rcases List.getElem_of_mem hg with ⟨k, hk, rfl⟩
-        refine ⟨hx0, hxM, ?_⟩
-        by_cases hki : k = idx
-        · subst hki
-          refine ⟨⟨leaves[k].lo, nf⟩, Or.inl ?_, hlo⟩
-          have hmem : (leaves.set k ⟨leaves[k].lo, nf⟩)[k]'(by rw [hSetLen]; exact hk) ∈
-              leaves.set k ⟨leaves[k].lo, nf⟩ := List.getElem_mem _
-          rwa [List.getElem_set_self] at hmem
-        · refine ⟨leaves[k], Or.inl ?_, hlo⟩
-          have hmem : (leaves.set idx ⟨leaves[idx].lo, nf⟩)[k]'(by rw [hSetLen]; exact hk) ∈
-              leaves.set idx ⟨leaves[idx].lo, nf⟩ := List.getElem_mem _
-          rwa [List.getElem_set_ne (Ne.symm hki)] at hmem
-      · subst hEqX
-        exact ⟨by omega, by omega, ⟨x, leaves[idx].hi⟩, Or.inr rfl, rfl⟩
-    · rintro ⟨hx0, hxM, g, hLeft | rfl, hlo⟩
-      · rcases List.getElem_of_mem hLeft with ⟨k, hk, rfl⟩
-        have hkL : k < leaves.length := by rw [hSetLen] at hk; exact hk
-        by_cases hki : k = idx
-        · subst hki
-          rw [List.getElem_set_self] at hlo
-          exact Or.inl ((hP.spentIffLo x).mpr ⟨hx0, hxM, leaves[k], List.getElem_mem hkL, hlo⟩)
-        · rw [List.getElem_set_ne (Ne.symm hki)] at hlo
-          exact Or.inl ((hP.spentIffLo x).mpr ⟨hx0, hxM, leaves[k], List.getElem_mem hkL, hlo⟩)
-      · exact Or.inr hlo.symm
-  · intro x hx0 hxM
-    by_cases hxf : x = nf
-    · exact Or.inl (by simp [hxf])
-    · rcases hP.coversDomain x hx0 hxM with hOld | ⟨g, hg, hlo, hhi⟩
-      · exact Or.inl (by simp [hOld])
-      · rcases List.getElem_of_mem hg with ⟨k, hk, rfl⟩
-        by_cases hki : k = idx
-        · subst hki
-          by_cases hlt : x < nf
-          · refine Or.inr ⟨⟨leaves[k].lo, nf⟩, List.mem_append_left _ ?_, hlo, hlt⟩
-            have hmem : (leaves.set k ⟨leaves[k].lo, nf⟩)[k]'(by rw [hSetLen]; exact hk) ∈
-                leaves.set k ⟨leaves[k].lo, nf⟩ := List.getElem_mem _
-            rwa [List.getElem_set_self] at hmem
-          · exact Or.inr ⟨⟨nf, leaves[k].hi⟩, List.mem_append_right _ List.mem_cons_self,
-              by dsimp only; omega, hhi⟩
-        · refine Or.inr ⟨leaves[k], List.mem_append_left _ ?_, hlo, hhi⟩
-          have hmem : (leaves.set idx ⟨leaves[idx].lo, nf⟩)[k]'(by rw [hSetLen]; exact hk) ∈
-              leaves.set idx ⟨leaves[idx].lo, nf⟩ := List.getElem_mem _
-          rwa [List.getElem_set_ne (Ne.symm hki)] at hmem
+/-! ## 3. Coordinator-Free `SortedGapTree` Directory + L1 Forced-Inclusion Anti-Censorship
+(Reuses single-source `GapLeaf`, `PartitionsDomain`, `InSomeGap`, `applyGapSplit`, and
+`applyGapSplit_preserves_partition` from `Dsig.Spine.StatelessGapAndClockWheel` — `AUDIT_W5_09 F3`!) -/
 
 /-- Canonical 400-bit maximum sentinel key `2^400 - 1` matching `Digest50.max`. -/
 def maxKey400 : Nat := 2 ^ 400 - 1
+
+/-- Explicit 4-mode PKI & privacy taxonomy for DreggOS oblivious naming (`AUDIT_W5_09 C1`).
+Separates secret-salted dead drops (`scopedSecret`, the ONLY mode providing offline dictionary
+non-enumerability), SDSI reader-encrypted relative names (`scopedPublic`), PQ-TLS 1.3
+(`X25519MLKEM768`) web-attested domains (`webAttested`), and pseudonymous public-existence global
+handles (`globalHandle`, 0-leak EpochPIR reads with ClockWheel lease expiry). -/
+inductive NamingScopeMode where
+  | scopedSecret (secretSalt : Nat) (label : List UInt8)
+  | scopedPublic (ownerRoot : Nat) (label : List UInt8)
+  | webAttested (domain : List UInt8) (pqTlsnTranscriptDigest : Nat)
+  | globalHandle (handle : List UInt8)
+  deriving DecidableEq, Repr
+
+/-- Only `scopedSecret` supplies fresh 256-bit secret salt entropy resisting offline dictionary
+enumeration of published directory keys (`AUDIT_W5_09 C1`). -/
+def NamingScopeMode.hasOfflineEntropy : NamingScopeMode → Bool
+  | .scopedSecret _ _ => true
+  | .scopedPublic _ _ => false
+  | .webAttested _ _ => false
+  | .globalHandle _ => false
 
 /-- Sealed directory entry committed on-chain (`0` cleartext name bytes). -/
 structure SealedEntry where
@@ -1866,18 +1700,65 @@ structure SealedEntry where
   recordSeq     : Nat
   deriving DecidableEq, Repr
 
-/-- A self-verifying 1-step zero-reveal transaction (`Register` or `Update`). -/
+/-- A self-verifying 1-step zero-reveal transaction (`Register` or `Update`), binding
+`expectedRecordSeq` for strict compare-and-swap update ordering (`AUDIT_W5_09 M2`). -/
 structure ZeroRevealTx where
-  isUpdate      : Bool
-  nameKey       : Nat
-  authRoot      : Nat
-  newOwnerRoot  : Nat
-  ctDigest      : Nat
-  feeNullifier  : Nat
-  leaseEra      : Nat
-  /-- Witness that the 1-step ZK proof verified (i.e. canonical name syntax + `name_key` + PRF auth). -/
-  zkValid       : Bool
+  isUpdate          : Bool
+  nameKey           : Nat
+  authRoot          : Nat
+  newOwnerRoot      : Nat
+  ctDigest          : Nat
+  feeNullifier      : Nat
+  leaseEra          : Nat
+  expectedRecordSeq : Nat
+  /-- Witness flag (discharged directly from `obliviousNameCircuit.Sat` via [`VerifiedZeroRevealTx`]). -/
+  zkValid           : Bool
   deriving DecidableEq, Repr
+
+/-- Little-endian natural number decoded from a list of 64-bit words (`words[0] + 2^64 * words[1] + ...`). -/
+def wordsToNat : List (BitVec 64) → Nat
+  | [] => 0
+  | w :: ws => w.toNat + (2 ^ 64) * wordsToNat ws
+
+/-- **Circuit-Verified 1-Step Zero-Reveal Transaction (`VerifiedZeroRevealTx`, `AUDIT_W5_09 H8`).**
+Eliminates the bare `zkValid : Bool` oracle by carrying an actual satisfying trace `w` of the
+single-source `obliviousNameCircuit` (`SlabCircuit.Sat`) directly alongside the public I/O words,
+so every accepted transition inherits `obliviousNameCircuit_sound`! -/
+structure VerifiedZeroRevealTx where
+  nameKeyWords      : List (BitVec 64)
+  authRootWords     : List (BitVec 64)
+  newOwnerRootWords : List (BitVec 64)
+  dirScopeWords     : List (BitVec 64)
+  feeNullifierWords : List (BitVec 64)
+  ctDigestWords     : List (BitVec 64)
+  leaseEraWord      : BitVec 64
+  actionKindWord    : BitVec 64
+  actionDigestWords : List (BitVec 64)
+  expectedRecordSeq : Nat
+  hNkLen            : nameKeyWords.length = 7
+  hAuthLen          : authRootWords.length = 4
+  hNewLen           : newOwnerRootWords.length = 4
+  hScopeLen         : dirScopeWords.length = 4
+  hNfLen            : feeNullifierWords.length = 4
+  hCtLen            : ctDigestWords.length = 4
+  hActLen           : actionDigestWords.length = 4
+  trace             : Nat → BitVec 64
+  hCircuitSat       : obliviousNameCircuit.Sat
+    (mkNamingPubIo nameKeyWords authRootWords newOwnerRootWords dirScopeWords feeNullifierWords
+      ctDigestWords leaseEraWord actionKindWord actionDigestWords) trace
+
+/-- Project a circuit-verified [`VerifiedZeroRevealTx`] into a [`ZeroRevealTx`] whose `zkValid = true`
+is backed by an actual `obliviousNameCircuit.Sat` witness rather than a boolean assumption! -/
+def VerifiedZeroRevealTx.toTx (vtx : VerifiedZeroRevealTx) : ZeroRevealTx where
+  isUpdate := vtx.actionKindWord == 1#64
+  nameKey := wordsToNat vtx.nameKeyWords
+  authRoot := wordsToNat vtx.authRootWords
+  newOwnerRoot := wordsToNat vtx.newOwnerRootWords
+  ctDigest := wordsToNat vtx.ctDigestWords
+  feeNullifier := wordsToNat vtx.feeNullifierWords
+  leaseEra := vtx.leaseEraWord.toNat
+  expectedRecordSeq := vtx.expectedRecordSeq
+  zkValid := true
 
 /-- Pending L1 forced-inclusion box item (timestamped by L1 slot). -/
 structure ForcedItem where
@@ -1898,7 +1779,8 @@ structure DirectoryState where
   epoch              : Nat
   deriving DecidableEq, Repr
 
-/-- Genesis coordinator-free directory state (`[⟨0, 2^400 - 1⟩]`, empty entries and forced box). -/
+/-- Genesis coordinator-free directory state (`[⟨0, 2^400 - 1⟩]`, `forceWindow ≥ 1` matching Rust
+`force_inclusion_window.max(1)` — `AUDIT_W5_09 F3`). -/
 def DirectoryState.genesis (forceWindow : Nat) : DirectoryState where
   gapLeaves := [⟨0, maxKey400⟩]
   registered := []
@@ -1906,7 +1788,7 @@ def DirectoryState.genesis (forceWindow : Nat) : DirectoryState where
   spentFeeNullifiers := []
   forcedBox := []
   currentSlot := 0
-  forceWindow := forceWindow
+  forceWindow := max forceWindow 1
   epoch := 0
 
 /-- Find the slot index of the gap leaf `(lo, hi)` strictly containing `k` (`lo < k < hi`). -/
@@ -1928,8 +1810,8 @@ def applyZeroRevealTx (st : DirectoryState) (tx : ZeroRevealTx) : Option Directo
   else if tx.feeNullifier ∈ st.spentFeeNullifiers then none
   else if !(0 < tx.nameKey ∧ tx.nameKey < maxKey400) then none
   else if !tx.isUpdate then
-    -- 1-Step Zero-Reveal Registration
-    if tx.newOwnerRoot ≠ tx.authRoot then none
+    -- 1-Step Zero-Reveal Registration (initial sequence must be `0`)
+    if tx.newOwnerRoot ≠ tx.authRoot ∨ tx.expectedRecordSeq ≠ 0 then none
     else
       match findContainingGapIdx? st.gapLeaves tx.nameKey with
       | none => none
@@ -1944,11 +1826,11 @@ def applyZeroRevealTx (st : DirectoryState) (tx : ZeroRevealTx) : Option Directo
             entries := st.entries ++ [entry]
             spentFeeNullifiers := tx.feeNullifier :: st.spentFeeNullifiers }
   else
-    -- 1-Step Unlinkable Update / Ownership Rotation
+    -- 1-Step Unlinkable Update / Ownership Rotation with strict CAS `expectedRecordSeq` (`M2`)
     match findEntry? st.entries tx.nameKey with
     | none => none
     | some oldE =>
-      if oldE.ownerAuthRoot ≠ tx.authRoot then none
+      if oldE.ownerAuthRoot ≠ tx.authRoot ∨ oldE.recordSeq ≠ tx.expectedRecordSeq then none
       else
         let newE : SealedEntry :=
           ⟨tx.nameKey, tx.newOwnerRoot, tx.ctDigest, tx.leaseEra, oldE.recordSeq + 1⟩
@@ -2032,7 +1914,7 @@ theorem applyZeroRevealTx_preserves_inv {st st' : DirectoryState} {tx : ZeroReve
   · simp only [hRng.1, hRng.2, and_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hStep
     by_cases hUpd : tx.isUpdate = false
     · simp only [hUpd, Bool.not_false, ↓reduceIte] at hStep
-      by_cases hOwn : tx.newOwnerRoot ≠ tx.authRoot
+      by_cases hOwn : tx.newOwnerRoot ≠ tx.authRoot ∨ tx.expectedRecordSeq ≠ 0
       · simp [hOwn] at hStep
       simp only [hOwn, ↓reduceIte] at hStep
       cases hFind : findContainingGapIdx? st.gapLeaves tx.nameKey with
@@ -2070,7 +1952,7 @@ theorem applyZeroRevealTx_preserves_inv {st st' : DirectoryState} {tx : ZeroReve
       | none => rw [hFind] at hStep; nomatch hStep
       | some oldE =>
         rw [hFind] at hStep
-        by_cases hAuth : oldE.ownerAuthRoot ≠ tx.authRoot
+        by_cases hAuth : oldE.ownerAuthRoot ≠ tx.authRoot ∨ oldE.recordSeq ≠ tx.expectedRecordSeq
         · simp [hAuth] at hStep
         simp only [hAuth, ↓reduceIte, Option.some.injEq] at hStep
         subst hStep
@@ -2141,7 +2023,7 @@ theorem zero_reveal_name_syntax_and_gap_uniqueness_sound
       · simp only [h2, ↓reduceIte]
         by_cases h3 : 0 < tx.nameKey ∧ tx.nameKey < maxKey400
         · simp only [h3.1, h3.2, and_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hReg, Bool.not_false]
-          by_cases h4 : tx.newOwnerRoot ≠ tx.authRoot
+          by_cases h4 : tx.newOwnerRoot ≠ tx.authRoot ∨ tx.expectedRecordSeq ≠ 0
           · simp [h4]
           · simp only [h4, ↓reduceIte]
             cases hFind : findContainingGapIdx? st.gapLeaves tx.nameKey with
@@ -2181,7 +2063,7 @@ theorem zero_reveal_name_syntax_and_gap_uniqueness_sound
         · simp only [h3.1, h3.2, and_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hApp
           by_cases hu : item.tx.isUpdate = false
           · simp only [hu, Bool.not_false, ↓reduceIte] at hApp
-            by_cases h4 : item.tx.newOwnerRoot ≠ item.tx.authRoot
+            by_cases h4 : item.tx.newOwnerRoot ≠ item.tx.authRoot ∨ item.tx.expectedRecordSeq ≠ 0
             · simp [h4] at hApp
             simp only [h4, ↓reduceIte] at hApp
             cases hf : findContainingGapIdx? st.gapLeaves item.tx.nameKey with
@@ -2193,7 +2075,7 @@ theorem zero_reveal_name_syntax_and_gap_uniqueness_sound
             | none => rw [hf] at hApp; nomatch hApp
             | some oldE =>
               rw [hf] at hApp
-              by_cases h5 : oldE.ownerAuthRoot ≠ item.tx.authRoot
+              by_cases h5 : oldE.ownerAuthRoot ≠ item.tx.authRoot ∨ oldE.recordSeq ≠ item.tx.expectedRecordSeq
               · simp [h5] at hApp
               simp only [h5, ↓reduceIte, Option.some.injEq] at hApp
               subst hApp; rfl
@@ -2201,6 +2083,28 @@ theorem zero_reveal_name_syntax_and_gap_uniqueness_sound
       rw [hUnch, hHead]
       simp
     exact ⟨hDrain, hLen, drainForcedOne_preserves_inv hInv hDrain⟩
+
+/-- **Circuit-Backed Transition Soundness (`verified_zero_reveal_tx_sound_and_preserves_inv`,
+`AUDIT_W5_09 H8`).**
+Connects `obliviousNameCircuit.Sat` directly to `applyZeroRevealTx`: any [`VerifiedZeroRevealTx`]
+accepted by `applyZeroRevealTx` simultaneously extracts a real canonical `3..=63`-byte
+`[a-z0-9-]` opening (`ValidZeroRevealOpening` + `IsCanonicalName`) AND preserves `DirectoryInv`
+with zero bare `zkValid : Bool` oracle assumptions! -/
+theorem verified_zero_reveal_tx_sound_and_preserves_inv
+    {st st' : DirectoryState} (hInv : DirectoryInv st) (vtx : VerifiedZeroRevealTx)
+    (hStep : applyZeroRevealTx st vtx.toTx = some st') :
+    Nonempty (ValidZeroRevealOpening
+      vtx.nameKeyWords vtx.authRootWords vtx.newOwnerRootWords vtx.dirScopeWords
+      vtx.feeNullifierWords vtx.ctDigestWords vtx.leaseEraWord vtx.actionKindWord
+      vtx.actionDigestWords) ∧
+    DirectoryInv st' :=
+  ⟨obliviousNameCircuit_sound
+      vtx.nameKeyWords vtx.authRootWords vtx.newOwnerRootWords vtx.dirScopeWords
+      vtx.feeNullifierWords vtx.ctDigestWords vtx.leaseEraWord vtx.actionKindWord
+      vtx.actionDigestWords
+      vtx.hNkLen vtx.hAuthLen vtx.hNewLen vtx.hScopeLen vtx.hNfLen vtx.hCtLen vtx.hActLen
+      vtx.trace vtx.hCircuitSat,
+   applyZeroRevealTx_preserves_inv hInv hStep⟩
 
 /-! ## 4. EpochPIR Bucket Coverage, Gap-Verified Lookup Soundness, & Non-Reflexive `pRHL` Privacy -/
 
@@ -2265,79 +2169,128 @@ def ValidMerkleOpen {D : Type} (nodeHash : D → D → D) (root leafHash : D)
     (idx depth : Nat) (path : List D) : Prop :=
   path.length = depth ∧ merkleFold nodeHash leafHash idx path = root
 
-/-- **Gap-Verified PIR Lookup Soundness (`pir_lookup_gap_verifies_existence_and_nonexistence`):**
-Under collision-free leaf & internal Merkle hashes against a committed `DirectoryRoot` whose leaves
-form a `PartitionsDomain` tree (`slotMap` authenticates each slot `idx` with `merkleFold` against
-`root.gapRoot` and `root.recordRoot`):
-1. A verified **existence opening** (`leaf.lo = nameKey`, `leaf.lo < leaf.hi`) plus record opening
-   at `slot` guarantees `nameKey ∈ registered` AND the returned `SealedEntry` equals the exact
-   committed entry at `slot`.
-2. A verified **non-existence opening** (`leaf.lo < nameKey < leaf.hi`) guarantees
-   `nameKey ∉ registered` (a lying mirror CANNOT censor a registered name!).
-3. **Mutual exclusion**: no adversary can simultaneously present valid existence and non-existence
-   openings for the same `nameKey` against the same `DirectoryRoot`! -/
+/-- Explicit internal Merkle-node hash collision witness (`AUDIT_W5_09 H7`: replaces uninhabited
+`800 → 400`-bit `Function.Injective` hypotheses!). -/
+def HashPairCollision {D : Type} (nodeHash : D → D → D) : Prop :=
+  ∃ l₁ r₁ l₂ r₂, nodeHash l₁ r₁ = nodeHash l₂ r₂ ∧ (l₁ ≠ l₂ ∨ r₁ ≠ r₂)
+
+/-- Explicit leaf/entry hash collision witness (`AUDIT_W5_09 H7`). -/
+def HashCollision {A D : Type} (h : A → D) : Prop :=
+  ∃ x y, h x = h y ∧ x ≠ y
+
+/-- **Collision-or-Unique-Leaf Merkle Fold Lemma (`merkleFold_same_index_unique_or_collision`, `H7`).**
+Zero injectivity assumptions: any two equal-depth Merkle paths at the same slot index hashing to
+the same root EITHER open to identical leaf hashes OR exhibit an explicit `HashPairCollision`! -/
+theorem merkleFold_same_index_unique_or_collision {D : Type} (nodeHash : D → D → D) :
+    ∀ (p₁ p₂ : List D) (leaf₁ leaf₂ : D) (idx : Nat),
+      p₁.length = p₂.length →
+      merkleFold nodeHash leaf₁ idx p₁ = merkleFold nodeHash leaf₂ idx p₂ →
+      leaf₁ = leaf₂ ∨ HashPairCollision nodeHash
+  | [], [], leaf₁, leaf₂, _, _, hEq => Or.inl hEq
+  | _ :: _, [], _, _, _, hLen, _ => absurd hLen (by simp)
+  | [], _ :: _, _, _, _, hLen, _ => absurd hLen (by simp)
+  | s₁ :: r₁, s₂ :: r₂, leaf₁, leaf₂, idx, hLen, hEq => by
+    simp only [List.length_cons, Nat.add_right_cancel_iff] at hLen
+    dsimp only [merkleFold] at hEq
+    rcases merkleFold_same_index_unique_or_collision nodeHash r₁ r₂ _ _ (idx / 2) hLen hEq with
+      hParentEq | hCol
+    · by_cases hEven : idx % 2 = 0
+      · rw [ite_eq_left hEven, ite_eq_left hEven] at hParentEq
+        by_cases hL : leaf₁ = leaf₂
+        · exact Or.inl hL
+        · exact Or.inr ⟨leaf₁, s₁, leaf₂, s₂, hParentEq, Or.inl hL⟩
+      · rw [ite_eq_right hEven, ite_eq_right hEven] at hParentEq
+        by_cases hL : leaf₁ = leaf₂
+        · exact Or.inl hL
+        · exact Or.inr ⟨s₁, leaf₁, s₂, leaf₂, hParentEq, Or.inr hL⟩
+    · exact Or.inr hCol
+
+/-- **Gap-Verified PIR Lookup Soundness with Explicit Collision Extraction
+(`pir_lookup_gap_verifies_existence_and_nonexistence`, `AUDIT_W5_09 H7`):**
+Requires **ZERO** uninhabited `Function.Injective` assumptions on compressing 800→400-bit hashes!
+Against any committed `DirectoryRoot` whose leaves satisfy `PartitionsDomain`:
+1. A verified **existence opening** (`leaf.lo = nameKey`) plus record opening at `slot` guarantees
+   EITHER `(nameKey ∈ registered ∧ e = e0)` OR an explicit hash collision in `nodeHash`,
+   `gapLeafHash`, or `entryHash`.
+2. A verified **non-existence opening** (`leaf.lo < nameKey < leaf.hi`) guarantees EITHER
+   `nameKey ∉ registered` OR an explicit hash collision in `nodeHash` or `gapLeafHash`.
+3. **Mutual exclusion**: simultaneously presenting valid existence and non-existence openings for
+   the same `nameKey` extracts an explicit hash collision in `nodeHash` or `gapLeafHash`! -/
 theorem pir_lookup_gap_verifies_existence_and_nonexistence
     {D : Type} (nodeHash : D → D → D) (gapLeafHash : GapLeaf → D) (entryHash : SealedEntry → D)
-    (hNodeCF : ∀ l₁ r₁ l₂ r₂, nodeHash l₁ r₁ = nodeHash l₂ r₂ → l₁ = l₂ ∧ r₁ = r₂)
-    (hGapInj : Function.Injective gapLeafHash)
-    (hEntryInj : Function.Injective entryHash)
     (leaves : List GapLeaf) (registered : List Nat) (slotEntry : Nat → Option SealedEntry)
     (hPart : PartitionsDomain maxKey400 leaves registered)
     (root : CommittedDirRoot D)
     (hGapTree : ∀ idx (h : idx < leaves.length), ∃ p, ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash leaves[idx]) idx root.depth p)
     (hRecTree : ∀ idx e, slotEntry idx = some e → ∃ p, ValidMerkleOpen nodeHash root.recordRoot (entryHash e) idx root.depth p)
     (nameKey : Nat) (hk0 : 0 < nameKey) (hkM : nameKey < maxKey400) :
-    -- (1) Verified existence opening => `nameKey ∈ registered` and exact entry authenticity
+    -- (1) Verified existence opening => authentic entry OR explicit hash collision
     (∀ slot (_hSlot : slot < leaves.length) (g : GapLeaf) (pGap : List D) (e : SealedEntry) (pRec : List D),
       ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g) slot root.depth pGap →
       g.lo = nameKey → g.lo < g.hi →
       (∀ e0, slotEntry slot = some e0 →
         ValidMerkleOpen nodeHash root.recordRoot (entryHash e) slot root.depth pRec →
-        nameKey ∈ registered ∧ e = e0)) ∧
-    -- (2) Verified non-existence opening => `nameKey ∉ registered`
+        (nameKey ∈ registered ∧ e = e0) ∨
+          HashPairCollision nodeHash ∨ HashCollision gapLeafHash ∨ HashCollision entryHash)) ∧
+    -- (2) Verified non-existence opening => `nameKey ∉ registered` OR explicit hash collision
     (∀ slot (_hSlot : slot < leaves.length) (g : GapLeaf) (pGap : List D),
       ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g) slot root.depth pGap →
       g.lo < nameKey → nameKey < g.hi →
-      nameKey ∉ registered) ∧
-    -- (3) Mutual exclusion: cannot hold both verified existence AND verified non-existence
+      nameKey ∉ registered ∨ HashPairCollision nodeHash ∨ HashCollision gapLeafHash) ∧
+    -- (3) Mutual exclusion: existence + non-existence simultaneously extracts an explicit hash collision
     (∀ slot₁ slot₂ (_h1 : slot₁ < leaves.length) (_h2 : slot₂ < leaves.length)
        (g₁ g₂ : GapLeaf) (p₁ p₂ : List D),
       ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g₁) slot₁ root.depth p₁ →
       ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g₂) slot₂ root.depth p₂ →
-      g₁.lo = nameKey → g₂.lo < nameKey → nameKey < g₂.hi → False) := by
-  have hLeafUnique : ∀ slot (hSlot : slot < leaves.length) (g : GapLeaf) (p : List D),
+      g₁.lo = nameKey → g₂.lo < nameKey → nameKey < g₂.hi →
+      HashPairCollision nodeHash ∨ HashCollision gapLeafHash) := by
+  have hLeafOrCol : ∀ slot (hSlot : slot < leaves.length) (g : GapLeaf) (p : List D),
       ValidMerkleOpen nodeHash root.gapRoot (gapLeafHash g) slot root.depth p →
-      g = leaves[slot] := by
+      g = leaves[slot] ∨ HashPairCollision nodeHash ∨ HashCollision gapLeafHash := by
     intro slot hSlot g p ⟨hpLen, hpRoot⟩
     obtain ⟨p0, hp0Len, hp0Root⟩ := hGapTree slot hSlot
-    have hHashEq := merkleFold_same_index_unique_leaf nodeHash hNodeCF p p0
-      (gapLeafHash g) (gapLeafHash leaves[slot]) slot (hpLen.trans hp0Len.symm)
-      (hpRoot.trans hp0Root.symm)
-    exact hGapInj hHashEq
+    rcases merkleFold_same_index_unique_or_collision nodeHash p p0
+        (gapLeafHash g) (gapLeafHash leaves[slot]) slot (hpLen.trans hp0Len.symm)
+        (hpRoot.trans hp0Root.symm) with hHashEq | hNodeCol
+    · by_cases hEq : g = leaves[slot]
+      · exact Or.inl hEq
+      · exact Or.inr (Or.inr ⟨g, leaves[slot], hHashEq, hEq⟩)
+    · exact Or.inr (Or.inl hNodeCol)
   refine ⟨?_, ?_, ?_⟩
   · intro slot hSlot g pGap e pRec hOpenG hLo _ e0 hSlotE hOpenR
-    have hgEq := hLeafUnique slot hSlot g pGap hOpenG
-    subst hgEq
-    have hReg : nameKey ∈ registered :=
-      (hPart.spentIffLo nameKey).mpr ⟨hk0, hkM, leaves[slot], List.getElem_mem hSlot, hLo⟩
-    obtain ⟨p0, hp0Len, hp0Root⟩ := hRecTree slot e0 hSlotE
-    have hEHash := merkleFold_same_index_unique_leaf nodeHash hNodeCF pRec p0
-      (entryHash e) (entryHash e0) slot (hOpenR.1.trans hp0Len.symm)
-      (hOpenR.2.trans hp0Root.symm)
-    exact ⟨hReg, hEntryInj hEHash⟩
+    rcases hLeafOrCol slot hSlot g pGap hOpenG with hgEq | hNodeCol | hGapCol
+    · subst hgEq
+      have hReg : nameKey ∈ registered :=
+        (hPart.spentIffLo nameKey).mpr ⟨hk0, hkM, leaves[slot], List.getElem_mem hSlot, hLo⟩
+      obtain ⟨p0, hp0Len, hp0Root⟩ := hRecTree slot e0 hSlotE
+      rcases merkleFold_same_index_unique_or_collision nodeHash pRec p0
+          (entryHash e) (entryHash e0) slot (hOpenR.1.trans hp0Len.symm)
+          (hOpenR.2.trans hp0Root.symm) with hEHash | hNodeCol
+      · by_cases hEq : e = e0
+        · exact Or.inl ⟨hReg, hEq⟩
+        · exact Or.inr (Or.inr (Or.inr ⟨e, e0, hEHash, hEq⟩))
+      · exact Or.inr (Or.inl hNodeCol)
+    · exact Or.inr (Or.inl hNodeCol)
+    · exact Or.inr (Or.inr (Or.inl hGapCol))
   · intro slot hSlot g pGap hOpenG hLo hHi
-    have hgEq := hLeafUnique slot hSlot g pGap hOpenG
-    subst hgEq
-    exact (inSomeGap_iff_not_spent hPart hk0 hkM).mp ⟨leaves[slot], List.getElem_mem hSlot, hLo, hHi⟩
+    rcases hLeafOrCol slot hSlot g pGap hOpenG with hgEq | hNodeCol | hGapCol
+    · subst hgEq
+      exact Or.inl ((inSomeGap_iff_not_spent hPart hk0 hkM).mp ⟨leaves[slot], List.getElem_mem hSlot, hLo, hHi⟩)
+    · exact Or.inr (Or.inl hNodeCol)
+    · exact Or.inr (Or.inr hGapCol)
   · intro slot₁ slot₂ h1 h2 g₁ g₂ p₁ p₂ hO1 hO2 hEq1 hLo2 hHi2
-    have hg1 := hLeafUnique slot₁ h1 g₁ p₁ hO1
-    have hg2 := hLeafUnique slot₂ h2 g₂ p₂ hO2
-    subst hg1; subst hg2
-    have hIn : nameKey ∈ registered :=
-      (hPart.spentIffLo nameKey).mpr ⟨hk0, hkM, leaves[slot₁], List.getElem_mem h1, hEq1⟩
-    have hOut : nameKey ∉ registered :=
-      (inSomeGap_iff_not_spent hPart hk0 hkM).mp ⟨leaves[slot₂], List.getElem_mem h2, hLo2, hHi2⟩
-    exact hOut hIn
+    rcases hLeafOrCol slot₁ h1 g₁ p₁ hO1 with hg1 | hNodeCol | hGapCol
+    · rcases hLeafOrCol slot₂ h2 g₂ p₂ hO2 with hg2 | hNodeCol | hGapCol
+      · subst hg1; subst hg2
+        have hIn : nameKey ∈ registered :=
+          (hPart.spentIffLo nameKey).mpr ⟨hk0, hkM, leaves[slot₁], List.getElem_mem h1, hEq1⟩
+        have hOut : nameKey ∉ registered :=
+          (inSomeGap_iff_not_spent hPart hk0 hkM).mp ⟨leaves[slot₂], List.getElem_mem h2, hLo2, hHi2⟩
+        exact False.elim (hOut hIn)
+      · exact Or.inl hNodeCol
+      · exact Or.inr hGapCol
+    · exact Or.inl hNodeCol
+    · exact Or.inr hGapCol
 
 /-! ### Non-Reflexive `pRHL` Privacy Proofs (Zero Zone Enumeration & Zero-Leak PIR Query) -/
 
@@ -2374,12 +2327,15 @@ def realDirEntryView (nKey nCt : Nat) (hnK : 0 < nKey) (hnC : 0 < nCt)
 def idealDirEntryView (nKey nCt : Nat) : Dist (nKey * nCt) (Fin nKey × Fin nCt) :=
   fun u => finProdSplit u
 
-/-- **Zone Non-Enumerability & Record Confidentiality (`directory_zone_non_enumerable_pRHL`):**
-For ANY two distinct secret names (`nameDigest₀ ≠ nameDigest₁`) and ANY two equal-width plaintext
-records (`rec₀, rec₁`), the published `(name_key, AEAD_ct)` distribution under idealized PRF/stream
-masking is coupled to the name-independent uniform distribution via an explicit **non-identity**
-bijection `π` (`PrhlTriple` with `0` error!), yielding exact `0` advantage (`c₀.mass D = c₁.mass D`)
-for EVERY zone-walking / scraper distinguisher `D`! -/
+/-- **Scoped-Secret Zone Non-Enumerability & Record Confidentiality
+(`directory_zone_non_enumerable_pRHL`, explicitly scoped to `NamingScopeMode.scopedSecret` — `C1`):**
+When the registration uses [`NamingScopeMode.scopedSecret`] (supplying a uniform secret salt
+`rKey ∈ Fin nKey` unknown to offline zone scrapers, plus fresh AEAD keystream `rCt ∈ Fin nCt`),
+the published `(name_key, AEAD_ct)` distribution for ANY two labels and equal-width plaintext
+records is coupled to the uniform distribution via an explicit **non-identity** bijection `π`
+(`PrhlTriple` with `0` error!), yielding exact `0` advantage (`c₀.mass D = c₁.mass D`) for EVERY
+zone-walking / offline dictionary distinguisher `D`!
+(Contrast `#tooth tooth_global_handle_offline_dictionary_enumerable` for unkeyed `GlobalHandle`!) -/
 theorem directory_zone_non_enumerable_pRHL (nKey nCt : Nat) (hnK : 0 < nKey) (hnC : 0 < nCt)
     (nameDigest₀ rec₀ nameDigest₁ rec₁ : Nat) :
     PrhlTriple (nKey * nCt)
@@ -2452,13 +2408,24 @@ structure PetnameRecord where
 /-- Local Sprague–Miller Petname Book. -/
 abbrev PetnameBook := List PetnameRecord
 
-/-- Insert a new petname binding, refusing any confusable skeleton collision or duplicate owner key. -/
+/-- Insert a new petname binding, refusing any confusable skeleton collision, duplicate owner
+key, OR duplicate `pinnedNameKey` (`AUDIT_W5_09 M5` parity with Rust `PetnameBook::pin_petname`). -/
 def addPetname (book : PetnameBook) (rec : PetnameRecord) : Option PetnameBook :=
   if rec.skeleton.isEmpty then none
-  else if book.any (fun r => decide (r.skeleton = rec.skeleton ∨ r.ownerAuthRoot = rec.ownerAuthRoot)) then
+  else if book.any (fun r => decide (
+      r.skeleton = rec.skeleton ∨
+      r.ownerAuthRoot = rec.ownerAuthRoot ∨
+      r.pinnedNameKey = rec.pinnedNameKey)) then
     none
   else
     some (rec :: book)
+
+/-- All-three-index uniqueness invariant on [`PetnameBook`] (`skeleton`, `ownerAuthRoot`, AND
+`pinnedNameKey`, `AUDIT_W5_09 M5`). -/
+structure PetnameBookUnique (book : PetnameBook) : Prop where
+  uniqueSkeleton : ∀ r₁ ∈ book, ∀ r₂ ∈ book, r₁.skeleton = r₂.skeleton → r₁ = r₂
+  uniqueOwner    : ∀ r₁ ∈ book, ∀ r₂ ∈ book, r₁.ownerAuthRoot = r₂.ownerAuthRoot → r₁ = r₂
+  uniqueNameKey  : ∀ r₁ ∈ book, ∀ r₂ ∈ book, r₁.pinnedNameKey = r₂.pinnedNameKey → r₁ = r₂
 
 /-- Verify a PIR-resolved `(nameKey, ownerAuthRoot)` against local petname pins:
 if `nameKey` is pinned in `book`, the resolved `ownerAuthRoot` MUST equal the pinned owner! -/
@@ -2466,6 +2433,64 @@ def verifyPetnamePin (book : PetnameBook) (nameKey resolvedOwner : Nat) : Bool :
   match book.find? (fun r => decide (r.pinnedNameKey = nameKey)) with
   | none => true
   | some pinned => decide (pinned.ownerAuthRoot = resolvedOwner)
+
+theorem addPetname_preserves_all_three_unique {book book' : PetnameBook} {rec : PetnameRecord}
+    (hInv : PetnameBookUnique book)
+    (hAdd : addPetname book rec = some book') :
+    PetnameBookUnique book' := by
+  unfold addPetname at hAdd
+  cases hEmpty : rec.skeleton.isEmpty with
+  | true => rw [hEmpty] at hAdd; simp at hAdd
+  | false =>
+    rw [hEmpty] at hAdd
+    simp only [Bool.false_eq_true, ↓reduceIte] at hAdd
+    cases hAny : book.any (fun r => decide (
+        r.skeleton = rec.skeleton ∨ r.ownerAuthRoot = rec.ownerAuthRoot ∨
+        r.pinnedNameKey = rec.pinnedNameKey)) with
+    | true => rw [hAny] at hAdd; simp at hAdd
+    | false =>
+      rw [hAny] at hAdd
+      simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hAdd
+      subst hAdd
+      have hNone : ∀ r ∈ book,
+          r.skeleton ≠ rec.skeleton ∧ r.ownerAuthRoot ≠ rec.ownerAuthRoot ∧
+          r.pinnedNameKey ≠ rec.pinnedNameKey := by
+        intro r hr
+        refine ⟨?_, ?_, ?_⟩
+        · intro hEq
+          have hT : book.any (fun x => decide (x.skeleton = rec.skeleton ∨ x.ownerAuthRoot = rec.ownerAuthRoot ∨ x.pinnedNameKey = rec.pinnedNameKey)) = true :=
+            List.any_eq_true.mpr ⟨r, hr, decide_eq_true (Or.inl hEq)⟩
+          rw [hAny] at hT; cases hT
+        · intro hEq
+          have hT : book.any (fun x => decide (x.skeleton = rec.skeleton ∨ x.ownerAuthRoot = rec.ownerAuthRoot ∨ x.pinnedNameKey = rec.pinnedNameKey)) = true :=
+            List.any_eq_true.mpr ⟨r, hr, decide_eq_true (Or.inr (Or.inl hEq))⟩
+          rw [hAny] at hT; cases hT
+        · intro hEq
+          have hT : book.any (fun x => decide (x.skeleton = rec.skeleton ∨ x.ownerAuthRoot = rec.ownerAuthRoot ∨ x.pinnedNameKey = rec.pinnedNameKey)) = true :=
+            List.any_eq_true.mpr ⟨r, hr, decide_eq_true (Or.inr (Or.inr hEq))⟩
+          rw [hAny] at hT; cases hT
+      refine ⟨?_, ?_, ?_⟩
+      · intro r₁ h1 r₂ h2 hEq
+        simp only [List.mem_cons] at h1 h2
+        rcases h1 with rfl | h1 <;> rcases h2 with rfl | h2
+        · rfl
+        · exact False.elim ((hNone r₂ h2).1 hEq.symm)
+        · exact False.elim ((hNone r₁ h1).1 hEq)
+        · exact hInv.uniqueSkeleton r₁ h1 r₂ h2 hEq
+      · intro r₁ h1 r₂ h2 hEq
+        simp only [List.mem_cons] at h1 h2
+        rcases h1 with rfl | h1 <;> rcases h2 with rfl | h2
+        · rfl
+        · exact False.elim ((hNone r₂ h2).2.1 hEq.symm)
+        · exact False.elim ((hNone r₁ h1).2.1 hEq)
+        · exact hInv.uniqueOwner r₁ h1 r₂ h2 hEq
+      · intro r₁ h1 r₂ h2 hEq
+        simp only [List.mem_cons] at h1 h2
+        rcases h1 with rfl | h1 <;> rcases h2 with rfl | h2
+        · rfl
+        · exact False.elim ((hNone r₂ h2).2.2 hEq.symm)
+        · exact False.elim ((hNone r₁ h1).2.2 hEq)
+        · exact hInv.uniqueNameKey r₁ h1 r₂ h2 hEq
 
 theorem addPetname_preserves_unique_skeletons {book book' : PetnameBook} {rec : PetnameRecord}
     (hNoDup : ∀ r₁ ∈ book, ∀ r₂ ∈ book, r₁.skeleton = r₂.skeleton → r₁ = r₂)
@@ -2477,7 +2502,9 @@ theorem addPetname_preserves_unique_skeletons {book book' : PetnameBook} {rec : 
   | false =>
     rw [hEmpty] at hAdd
     simp only [Bool.false_eq_true, ↓reduceIte] at hAdd
-    cases hAny : book.any (fun r => decide (r.skeleton = rec.skeleton ∨ r.ownerAuthRoot = rec.ownerAuthRoot)) with
+    cases hAny : book.any (fun r => decide (
+        r.skeleton = rec.skeleton ∨ r.ownerAuthRoot = rec.ownerAuthRoot ∨
+        r.pinnedNameKey = rec.pinnedNameKey)) with
     | true => rw [hAny] at hAdd; simp at hAdd
     | false =>
       rw [hAny] at hAdd
@@ -2485,7 +2512,7 @@ theorem addPetname_preserves_unique_skeletons {book book' : PetnameBook} {rec : 
       subst hAdd
       have hNone : ∀ r ∈ book, r.skeleton ≠ rec.skeleton := by
         intro r hr hSkel
-        have hT : book.any (fun x => decide (x.skeleton = rec.skeleton ∨ x.ownerAuthRoot = rec.ownerAuthRoot)) = true :=
+        have hT : book.any (fun x => decide (x.skeleton = rec.skeleton ∨ x.ownerAuthRoot = rec.ownerAuthRoot ∨ x.pinnedNameKey = rec.pinnedNameKey)) = true :=
           List.any_eq_true.mpr ⟨r, hr, decide_eq_true (Or.inl hSkel)⟩
         rw [hAny] at hT; cases hT
       intro r₁ h1 r₂ h2 hSkel
@@ -2505,12 +2532,12 @@ queued in the L1 `forcedBox` at slot `0` (`forceWindow = 50`) is unconditionally
 while permissionless `drainForcedOne` succeeds without any coordinator and inserts `nameKey = 777`
 into the `SortedGapTree`! -/
 #tooth tooth_coordinator_censorship_bypassed_by_l1_forced_box :
-    let tx : ZeroRevealTx := ⟨false, 777, 1001, 1001, 9999, 42, 1, true⟩
+    let tx : ZeroRevealTx := ⟨false, 777, 1001, 1001, 9999, 42, 1, 0, true⟩
     let st0 := enqueueForced (DirectoryState.genesis 50) tx
     finalizeEpoch st0 100 = none ∧
     ∃ st1, drainForcedOne st0 = some st1 ∧ 777 ∈ st1.registered ∧ st1.forcedBox = [] := by
   refine ⟨by decide, ?_⟩
-  let tx : ZeroRevealTx := ⟨false, 777, 1001, 1001, 9999, 42, 1, true⟩
+  let tx : ZeroRevealTx := ⟨false, 777, 1001, 1001, 9999, 42, 1, 0, true⟩
   let st0 := enqueueForced (DirectoryState.genesis 50) tx
   have h777 : 777 < maxKey400 := by
     unfold maxKey400
@@ -2577,6 +2604,43 @@ pinned `1001` to attacker `2002` is unconditionally caught by `verifyPetnamePin`
     verifyPetnamePin [alice] 777 1001 = true := by
   decide
 
+/-- **Tooth 5 (`tooth_petname_duplicate_name_key_rejected`, `AUDIT_W5_09 M5`):**
+Attempting to bind a second distinct petname & owner to an already-pinned `pinnedNameKey = 777`
+is unconditionally rejected (`addPetname [alice] dupKey = none`), closing the Lean/Rust gap! -/
+#tooth tooth_petname_duplicate_name_key_rejected :
+    let alice : PetnameRecord := ⟨[0x61, 0x6C, 0x69, 0x63, 0x65], 1001, 777⟩
+    let dupKey : PetnameRecord := ⟨[0x62, 0x6F, 0x62], 2002, 777⟩
+    addPetname [alice] dupKey = none := by
+  decide
+
+/-- **Tooth 6 (`tooth_global_handle_offline_dictionary_enumerable`, `AUDIT_W5_09 C1`):**
+Proves that unkeyed deterministic public key derivation (`GlobalHandle`, zero secret salt) is
+**NOT** offline-dictionary non-enumerable: for any deterministic public key function `Hpub`
+distinguishing two handles `h₀, h₁` (`Hpub h₀ ≠ Hpub h₁`), the offline dictionary distinguisher
+`D(k) := decide (k = Hpub h₀)` achieves distinguishing advantage `1` (full mass separation `n vs 0`),
+demonstrating why offline non-enumerability holds ONLY for `NamingScopeMode.scopedSecret`! -/
+#tooth tooth_global_handle_offline_dictionary_enumerable :
+    ∀ (Hpub : List UInt8 → Nat) (h₀ h₁ : List UInt8),
+      Hpub h₀ ≠ Hpub h₁ →
+      let D : Nat → Bool := fun k => decide (k = Hpub h₀)
+      let dist₀ : Dist 1 Nat := fun _ => Hpub h₀
+      let dist₁ : Dist 1 Nat := fun _ => Hpub h₁
+      dist₀.mass D = 1 ∧ dist₁.mass D = 0 ∧
+      (NamingScopeMode.globalHandle h₀).hasOfflineEntropy = false ∧
+      (NamingScopeMode.scopedSecret 42 h₀).hasOfflineEntropy = true := by
+  intro Hpub h₀ h₁ hne D dist₀ dist₁
+  refine ⟨?_, ?_, rfl, rfl⟩
+  · unfold Dist.mass countFin count qsum
+    simp [D, dist₀]
+  · unfold Dist.mass countFin count qsum
+    simp [D, dist₁, Ne.symm hne]
+
+/-- **Tooth 7 (`tooth_zero_force_window_normalized`, `AUDIT_W5_09 F3`):**
+Confirms `DirectoryState.genesis 0` normalizes `forceWindow` to `1` (matching Rust). -/
+#tooth tooth_zero_force_window_normalized :
+    (DirectoryState.genesis 0).forceWindow = 1 := by
+  decide
+
 /-- Emit the single-source `SLBC` binary for `obliviousNameCircuit` to `outPath` and print
 exact circuit dimensions for Rust pin verification. -/
 def emitObliviousNameSlbc (outPath : String) : IO Unit := do
@@ -2600,20 +2664,23 @@ end Dreggference.ObliviousNaming
   Dreggference.ObliviousNaming.obliviousNameBody_pubSound
   Dreggference.ObliviousNaming.obliviousNameCircuit_sound
   Dreggference.ObliviousNaming.obliviousNameCircuit_shape
-  Dreggference.ObliviousNaming.genesis_partitions_domain
-  Dreggference.ObliviousNaming.inSomeGap_iff_not_spent
-  Dreggference.ObliviousNaming.applyGapSplit_preserves_partition
   Dreggference.ObliviousNaming.directory_genesis_inv
   Dreggference.ObliviousNaming.applyZeroRevealTx_preserves_inv
   Dreggference.ObliviousNaming.drainForcedOne_preserves_inv
   Dreggference.ObliviousNaming.zero_reveal_name_syntax_and_gap_uniqueness_sound
+  Dreggference.ObliviousNaming.verified_zero_reveal_tx_sound_and_preserves_inv
   Dreggference.ObliviousNaming.bucket_contains_witnessing_leaf
+  Dreggference.ObliviousNaming.merkleFold_same_index_unique_or_collision
   Dreggference.ObliviousNaming.pir_lookup_gap_verifies_existence_and_nonexistence
   Dreggference.ObliviousNaming.finAddShift_injective
   Dreggference.ObliviousNaming.directory_zone_non_enumerable_pRHL
   Dreggference.ObliviousNaming.pir_query_zero_leak_pRHL
+  Dreggference.ObliviousNaming.addPetname_preserves_all_three_unique
   Dreggference.ObliviousNaming.addPetname_preserves_unique_skeletons
   Dreggference.ObliviousNaming.tooth_coordinator_censorship_bypassed_by_l1_forced_box
   Dreggference.ObliviousNaming.tooth_lying_mirror_nonexistence_spoof_caught_by_gap_check
   Dreggference.ObliviousNaming.tooth_uppercase_and_homograph_name_rejected_in_zk
   Dreggference.ObliviousNaming.tooth_petname_confusable_and_owner_swap_rejected
+  Dreggference.ObliviousNaming.tooth_petname_duplicate_name_key_rejected
+  Dreggference.ObliviousNaming.tooth_global_handle_offline_dictionary_enumerable
+  Dreggference.ObliviousNaming.tooth_zero_force_window_normalized

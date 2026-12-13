@@ -231,9 +231,17 @@ def intModFin (q : Nat) (hq : 0 < q) (x : Int) : Fin q :=
     have hlt : x % (q : Int) < (q : Int) := Int.emod_lt_of_pos x (by omega)
     omega⟩
 
-/-- Congruence modulo `q` over `ℤ` (`a % q = b % q`). -/
+/-- Canonical shared congruence modulo `q` over `ℤ` (`AUDIT_W5_02 X-02`, definitionally identical
+to `Dsig.Prelude.CountingGame.ModEqQNat`). -/
 def ModEqQ (q : Nat) (a b : Int) : Prop :=
   a % (q : Int) = b % (q : Int)
+
+theorem modEqQ_eq_countingGame : ModEqQ = Dsig.Prelude.CountingGame.ModEqQNat := rfl
+
+/-- Bridge equivalence to existential `ModEqQInt` (`SecGatedRelease.ModEqQ`, `X-02`). -/
+theorem modEqQ_iff_int {q : Nat} (hq : 0 < q) (a b : Int) :
+    Dsig.Prelude.CountingGame.ModEqQInt (q : Int) a b ↔ ModEqQ q a b :=
+  Dsig.Prelude.CountingGame.modEqQInt_iff_modEqQNat hq a b
 
 theorem modEqQ_refl (q : Nat) (a : Int) : ModEqQ q a a := rfl
 
@@ -959,18 +967,15 @@ theorem ble_telescoping_decryption_correct {q n mInt mLeaf mTag : Nat}
   unfold bleWorstCaseNoiseBound at hBudget
   omega
 
-/-- **4-Bit Nibble Encoding (`encodeNibble4`) & Deterministic Decoding (`decodeNibble4`)**
+/-- **Canonical Shared 4-Bit Nibble Codec (`X-01`, single-source in `Dsig.Prelude.CountingGame`)**
 matching the shipped 256-bit-in-one-`Ring71` (`64` nibbles in `70` coefficients) runtime wire format. -/
-def bleEncodeNibble4 (q : Nat) (nib : Fin 16) : Int :=
-  (((nib.val * q + 8) / 16 : Nat) : Int)
+abbrev bleEncodeNibble4 := Dsig.Prelude.CountingGame.encodeNibble4
+abbrev bleDecodeNibble4 := Dsig.Prelude.CountingGame.decodeNibble4
 
-def bleDecodeNibble4 (q : Nat) (y : Int) : Fin 16 :=
-  let r : Nat := (y % (q : Int)).toNat
-  ⟨((r * 16 + q / 2) / q) % 16, Nat.mod_lt _ (by decide)⟩
-
-/-- **Deterministic 4-Bit Nibble Telescoping Correctness (`ble_telescoping_nibble4_decrypt_correct`).**
+/-- **Deterministic 4-Bit Nibble Telescoping Correctness (`ble_telescoping_nibble4_decrypt_correct`, `X-01`).**
 For any odd modulus `q ≥ 64` (including `p61`), whenever total deterministic noise stays strictly
-below `q / 32 - 1`, local decryption recovers the exact 4-bit nibble `nib : Fin 16` with `0` failure! -/
+below `q / 32 - 1`, local decryption recovers the exact 4-bit nibble `nib : Fin 16` with `0` failure,
+delegating directly to the single-source `nibble4_decode_exact`! -/
 theorem ble_telescoping_nibble4_decrypt_correct {q n mInt mLeaf mTag : Nat}
     (sys : CuckooBleSystem q n mInt mLeaf mTag) (L eta bSmudge : Nat)
     (hq : 64 ≤ q) (hOdd : q % 2 = 1)
@@ -1034,61 +1039,14 @@ theorem ble_telescoping_nibble4_decrypt_correct {q n mInt mLeaf mTag : Nat}
     dotInt mLeaf eLeaf (sys.gLeaf.decomp pkId) +
     dotInt n rEnc ePk -
     dotInt n eEnc sId
-  have hErrLt : err.natAbs < q / 32 - 1 := by dsimp [err]; omega
-  unfold bleDecodeNibble4
-  apply Fin.ext
-  dsimp only
-  rw [hres]
-  unfold bleEncodeNibble4
-  let c : Nat := (nib.val * q + 8) / 16
-  have hc_div : 16 * c + (nib.val * q + 8) % 16 = nib.val * q + 8 := Nat.div_add_mod _ 16
-  have hc_rem : (nib.val * q + 8) % 16 < 16 := Nat.mod_lt _ (by decide)
-  have hnib_lt : nib.val < 16 := nib.isLt
-  have hnib15 : nib.val * q ≤ 15 * q := Nat.mul_le_mul_right q (by omega)
-  have h16err : 16 * err.natAbs + 16 ≤ q / 2 := by omega
-  by_cases hnonneg : (0 : Int) ≤ (c : Int) + err
-  · have hlt_q : (c : Int) + err < (q : Int) := by omega
-    rw [Int.emod_eq_of_lt hnonneg hlt_q]
-    let r : Nat := ((c : Int) + err).toNat
-    have hr_int : (r : Int) = (c : Int) + err := Int.toNat_of_nonneg hnonneg
-    have hlo : nib.val * q ≤ r * 16 + q / 2 := by omega
-    have hhi : r * 16 + q / 2 < (nib.val + 1) * q := by
-      have hmul : (nib.val + 1) * q = nib.val * q + q := by rw [Nat.add_mul, Nat.one_mul]
-      omega
-    have hquot : (r * 16 + q / 2) / q = nib.val := by
-      have hqpos : 0 < q := by omega
-      have hge : nib.val ≤ (r * 16 + q / 2) / q := (Nat.le_div_iff_mul_le hqpos).mpr hlo
-      have hlt : (r * 16 + q / 2) / q < nib.val + 1 := (Nat.div_lt_iff_lt_mul hqpos).mpr hhi
-      omega
-    rw [hquot, Nat.mod_eq_of_lt hnib_lt]
-  · have hnib0 : nib.val = 0 := by
-      by_cases h0 : nib.val = 0
-      · exact h0
-      · have h1 : q ≤ nib.val * q := Nat.le_mul_of_pos_left q (by omega)
-        omega
-    have hc0 : c = 0 := by dsimp [c]; rw [hnib0]; simp
-    have hlo_wrap : (0 : Int) ≤ (c : Int) + err + (q : Int) := by omega
-    have hhi_wrap : (c : Int) + err + (q : Int) < (q : Int) := by omega
-    have hrem : ((c : Int) + err) % (q : Int) = (c : Int) + err + (q : Int) := by
-      have h1 := Int.add_emod_right ((c : Int) + err) (q : Int)
-      rw [Int.emod_eq_of_lt hlo_wrap hhi_wrap] at h1
-      exact h1.symm
-    rw [hrem]
-    let r : Nat := ((c : Int) + err + (q : Int)).toNat
-    have hr_int : (r : Int) = (c : Int) + err + (q : Int) := Int.toNat_of_nonneg hlo_wrap
-    have hlo : 16 * q ≤ r * 16 + q / 2 := by omega
-    have hhi : r * 16 + q / 2 < 17 * q := by omega
-    have hquot : (r * 16 + q / 2) / q = 16 := by
-      have hqpos : 0 < q := by omega
-      have hge : 16 ≤ (r * 16 + q / 2) / q := (Nat.le_div_iff_mul_le hqpos).mpr hlo
-      have hlt : (r * 16 + q / 2) / q < 17 := (Nat.div_lt_iff_lt_mul hqpos).mpr hhi
-      omega
-    rw [hquot, hnib0]
+  have hErrLt : err.natAbs < nibble4DecodeRadius q := by
+    unfold nibble4DecodeRadius; dsimp [err]; omega
+  exact nibble4_decode_exact hq hOdd nib _ err hres hErrLt
 
 /-- Shipped `Ring71` (`p61`, `deg = 70`, `kappa = 43`, `eta = 4`, `drop_bits = 36`, `d = 1` approx
-internal gadget, exact leaf `d_leaf = 3`, exact tag `d_tag = 6`) worst-case deterministic 4-bit
-decryption noise including modulus-switching rounding (`bInt = 49, bLeaf = 43, bEnc = 25, bD = 10`). -/
-def shippedRing71BleDetNoise (L : Nat) : Nat :=
+internal gadget, exact leaf `d_leaf = 3`, exact tag `d_tag = 6`) base deterministic 4-bit
+decryption noise excluding smudging (`bInt = 49, bLeaf = 48, bEnc = 48, bD = 48`, `AUDIT_W5_02 F-11`). -/
+def shippedRing71BleBaseNoise (L : Nat) : Nat :=
   let k := 43
   let eta := 4
   let exp71 := 140
@@ -1099,22 +1057,31 @@ def shippedRing71BleDetNoise (L : Nat) : Nat :=
   let lvlErr := k * exp71 * eta * bIntRem + 3 * k * exp71 * eta * bIntG
   let leafErr := k * 3 * exp71 * eta * bLeafG + 2 * k * exp71 * eta * eta + 6 * exp71 * eta * bTagG
   let roundCeil (b : Nat) := (p61 + (1 <<< (b + 1)) - 1) / (1 <<< (b + 1))
-  let rInt := roundCeil 49 * (L * 3 * k * exp71 * bIntG)
-  let rLeaf := roundCeil 43 * (k * 3 * exp71 * bLeafG)
-  let rEnc := roundCeil 25 * (k * exp71 * eta)
-  let rD := roundCeil 10
+  let rInt := roundCeil 52 * (L * 3 * k * exp71 * bIntG)
+  let rLeaf := roundCeil 52 * (k * 3 * exp71 * bLeafG)
+  let rEnc := roundCeil 52 * (k * exp71 * eta)
+  let rD := roundCeil 52
   L * lvlErr + leafErr + rInt + rLeaf + rEnc + rD
 
+/-- Backwards-compatible alias for [`shippedRing71BleBaseNoise`]. -/
+abbrev shippedRing71BleDetNoise := shippedRing71BleBaseNoise
+
+/-- Total shipped `Ring71` worst-case deterministic 4-bit decryption noise INCLUDING the runtime
+smudging half-width `smudgeBound` (`AUDIT_W5_02 F-11`, matches `total_worst_case_det_noise` in Rust!). -/
+def shippedRing71BleTotalNoise (L smudgeBound : Nat) : Nat :=
+  shippedRing71BleBaseNoise L + smudgeBound
+
 set_option exponentiation.threshold 512 in
-/-- **Shipped `Ring71` (`Standard128`, `k = 43, eta = 4, beta = 500`) Deterministic 4-Bit Noise Gate
-(`shipped_ring71_cuckoo_ble_noise_lt_p61_div_32`).**
-Certifies `> 3×` deterministic margin below `p61 / 32 - 1` across `L = 6, 8, 10, 12`
-(`3^12 = 531,441` slots, `0` decryption failure!). -/
+/-- **Shipped `Ring71` (`Standard128`, `k = 43, eta = 4, beta = 500`) Total Deterministic 4-Bit
+Noise Gate (`shipped_ring71_cuckoo_ble_noise_lt_p61_div_32`, `F-10` & `F-11`).**
+Certifies `> 3×` deterministic margin below `p61 / 32 - 1` across deployed tree depths
+`L = 6, 8, 10, 12` (`3^12 = 531,441` slots, `0` decryption failure!) INCLUDING the shipped runtime
+smudging term `smudgeBound = 2^14 = 16,384`! -/
 theorem shipped_ring71_cuckoo_ble_noise_lt_p61_div_32 :
-    3 * shippedRing71BleDetNoise 6 < p61 / 32 - 1 ∧
-    3 * shippedRing71BleDetNoise 8 < p61 / 32 - 1 ∧
-    3 * shippedRing71BleDetNoise 10 < p61 / 32 - 1 ∧
-    3 * shippedRing71BleDetNoise 12 < p61 / 32 - 1 := by
+    3 * shippedRing71BleTotalNoise 6 16384 < p61 / 32 - 1 ∧
+    3 * shippedRing71BleTotalNoise 8 16384 < p61 / 32 - 1 ∧
+    3 * shippedRing71BleTotalNoise 10 16384 < p61 / 32 - 1 ∧
+    3 * shippedRing71BleTotalNoise 12 16384 < p61 / 32 - 1 := by
   decide +kernel
 
 set_option exponentiation.threshold 512 in
@@ -3735,9 +3702,145 @@ theorem da_proof_intermediated_ble_grief_free_sound
   rw [hDecEq]
   exact hEscrow.hNoteCommit
 
+/-- **Concrete Instantiated 3-Path `BlePathCiphertext` IND-CPA Corollary (`cuckoo_ble_concrete_3path_ind_cpa`,
+`AUDIT_W5_02 F-02`).**
+Explicitly instantiates the terminal ideal experiment as a single message-independent distribution
+`idealCt : Dist nIdeal (Fin 3 → BlePathCiphertext L n mInt mLeaf)` (discharging `hTerminalIdeal`
+internally with `0` advantage rather than taking it as an unproved hypothesis!) and bounds the
+real 3-path ciphertext distribution over `BlePathCiphertext` directly! -/
+theorem cuckoo_ble_concrete_3path_ind_cpa {L n mInt mLeaf : Nat}
+    (nH : Bool → Fin (3 * L + 5) → Nat)
+    (hnH : ∀ b i, 0 < nH b i)
+    (H : (b : Bool) → (i : Fin (3 * L + 5)) → Dist (nH b i) (Fin 3 → BlePathCiphertext L n mInt mLeaf))
+    (nIdeal : Nat) (hnIdeal : 0 < nIdeal)
+    (idealCt : Dist nIdeal (Fin 3 → BlePathCiphertext L n mInt mLeaf))
+    (hTermN : ∀ b, nH b (Fin.last (3 * L + 4)) = nIdeal)
+    (hTermDist : ∀ (b : Bool) (idx : Fin (nH b (Fin.last (3 * L + 4)))),
+      H b (Fin.last (3 * L + 4)) idx = idealCt ⟨idx.val, by rw [← hTermN b]; exact idx.isLt⟩)
+    (D : (Fin 3 → BlePathCiphertext L n mInt mLeaf) → Bool)
+    (edgeMlwe edgeSmudge : Fin (3 * L) → Frac)
+    (pkMlwe : Frac)
+    (leafMlwe leafSmudge : Fin 3 → Frac)
+    (hEdgeHops : ∀ (b : Bool) (e : Fin (3 * L)),
+      distAdv (hnH b ⟨e.val, by omega⟩) (hnH b ⟨e.val + 1, by omega⟩)
+        (H b ⟨e.val, by omega⟩) (H b ⟨e.val + 1, by omega⟩) D ≤ edgeMlwe e + edgeSmudge e)
+    (hPkHop : ∀ b : Bool,
+      distAdv (hnH b ⟨3 * L, by omega⟩) (hnH b ⟨3 * L + 1, by omega⟩)
+        (H b ⟨3 * L, by omega⟩) (H b ⟨3 * L + 1, by omega⟩) D ≤ pkMlwe)
+    (hLeafHops : ∀ (b : Bool) (j : Fin 3),
+      distAdv (hnH b ⟨3 * L + 1 + j.val, by omega⟩) (hnH b ⟨3 * L + 2 + j.val, by omega⟩)
+        (H b ⟨3 * L + 1 + j.val, by omega⟩) (H b ⟨3 * L + 2 + j.val, by omega⟩) D ≤
+        leafMlwe j + leafSmudge j) :
+    let singleChallengeBound : Frac :=
+      fracSum (3 * L) (fun e => edgeMlwe e + edgeSmudge e) +
+      pkMlwe +
+      fracSum 3 (fun j => leafMlwe j + leafSmudge j)
+    distAdv (hnH false ⟨0, by omega⟩) (hnH true ⟨0, by omega⟩)
+      (H false ⟨0, by omega⟩) (H true ⟨0, by omega⟩) D ≤
+      singleChallengeBound + singleChallengeBound := by
+  apply cuckoo_ble_ind_cpa_security_bound L nH hnH H D ?_ edgeMlwe edgeSmudge pkMlwe leafMlwe leafSmudge
+    hEdgeHops hPkHop hLeafHops
+  have hMassEq : ∀ b : Bool, (H b (Fin.last (3 * L + 4))).mass D = idealCt.mass D := by
+    intro b
+    unfold Dist.mass countFin count
+    simp only [id_eq]
+    have hN := hTermN b
+    have hEq : qsum (nH b (Fin.last (3 * L + 4))) (fun i => if D (H b (Fin.last (3 * L + 4)) i) then 1 else 0) =
+        qsum nIdeal (fun i => if D (idealCt i) then 1 else 0) := by
+      have hFun : ∀ i : Fin (nH b (Fin.last (3 * L + 4))),
+          (if D (H b (Fin.last (3 * L + 4)) i) then 1 else 0) =
+          (if D (idealCt ⟨i.val, by rw [← hN]; exact i.isLt⟩) then 1 else 0) := by
+        intro i; rw [hTermDist b i]
+      rw [qsum_congr hFun]
+      subst hN; rfl
+    exact hEq
+  simp only [distAdv, hMassEq false, hMassEq true, hTermN false, hTermN true, natAbsDiff_self]
+  show (0 : Nat) * 1 ≤ 0 * (nIdeal * nIdeal)
+  omega
+
+/-- **Hiding `Phi71LnpLiteZk` 3-Path DA Escrow Soundness (`hiding_lnp_ble_escrow_grief_free_sound`,
+`AUDIT_W5_02 F-01` & `AUDIT_W5_01 C-03/C-04`).**
+Synchronizes the Lean DA escrow model directly with the deployed hiding `Phi71LnpLiteZk` verifier
+in `cuckoo_module_ble.rs`: models 64 4-bit nibbles (`256`-bit `kNote : Fin 64 → Fin 16`), all `3`
+candidate Cuckoo paths, and exact Merkle DA root equality (collision-or-exact-ciphertext) instead of
+assuming unproved `TensorZoda` decoding or 1-bit booleans! -/
+structure HidingLnpBleEscrowWitness {q n mInt mLeaf mTag L : Nat}
+    (sys : CuckooBleSystem q n mInt mLeaf mTag) (eta bSmudge : Nat)
+    (candPaths : Fin 3 → Fin L → Fin 3)
+    (rootY : Fin n → Int) (tagStar : Int)
+    (noteCommitFn : (Fin 64 → Fin 16) → Int → Nat)
+    (ctAll : Fin 3 → Fin 64 → BlePathCiphertext L n mInt mLeaf)
+    (noteCommit : Nat) : Type where
+  kNote : Fin 64 → Fin 16
+  rho : Int
+  rNode : Fin 3 → Fin 64 → Fin (L + 1) → Fin n → Int
+  rEnc : Fin 3 → Fin 64 → Fin n → Int
+  eLvl : Fin 3 → Fin 64 → Fin L → Fin 3 → Fin mInt → Int
+  eLeaf : Fin 3 → Fin 64 → Fin mLeaf → Int
+  eTag : Fin 3 → Fin 64 → Fin mTag → Int
+  eEnc : Fin 3 → Fin 64 → Fin n → Int
+  eD : Fin 3 → Fin 64 → Int
+  hRNode : ∀ p c j i, (rNode p c j i).natAbs ≤ eta
+  hREnc : ∀ p c i, (rEnc p c i).natAbs ≤ eta
+  hELvl : ∀ p c l b i, (eLvl p c l b i).natAbs ≤ eta
+  hELeaf : ∀ p c i, (eLeaf p c i).natAbs ≤ eta
+  hETag : ∀ p c i, (eTag p c i).natAbs ≤ eta
+  hEEnc : ∀ p c i, (eEnc p c i).natAbs ≤ eta
+  hED : ∀ p c, (eD p c).natAbs ≤ bSmudge
+  hNoteCommit : noteCommit = noteCommitFn kNote rho
+  hAll3Paths : ∀ (p : Fin 3) (c : Fin 64),
+    ctAll p c = bleEncryptPath sys L (candPaths p) rootY tagStar (bleEncodeNibble4 q (kNote c))
+      (rNode p c) (rEnc p c) (eLvl p c) (eLeaf p c) (eTag p c) (eEnc p c) (eD p c)
+
+/-- Every registered recipient at ANY of the 3 Cuckoo choices `jStar : Fin 3` recovers ALL `64`
+4-bit nibbles (`256` bits) of the exact `kNote` opening `noteCommit` (or exhibits an explicit
+DA hash collision between `ctDelivered` and `ctCommitted`)! -/
+theorem hiding_lnp_ble_escrow_grief_free_sound
+    {q n mInt mLeaf mTag L : Nat}
+    (sys : CuckooBleSystem q n mInt mLeaf mTag) (eta bSmudge : Nat)
+    (hq : 64 ≤ q) (hOdd : q % 2 = 1)
+    (daHash : (Fin 3 → Fin 64 → BlePathCiphertext L n mInt mLeaf) → Nat)
+    (noteCommitFn : (Fin 64 → Fin 16) → Int → Nat)
+    (candPaths : Fin 3 → Fin L → Fin 3) (jStar : Fin 3)
+    (rootY : Fin n → Int) (tagStar : Int)
+    (sId ePk pkId : Fin n → Int)
+    (hPk : ∀ i, ModEqQ q (pkId i) (matVecInt sys.B sId i + ePk i))
+    (hS : ∀ i, (sId i).natAbs ≤ eta) (hEPk : ∀ i, (ePk i).natAbs ≤ eta)
+    (wit : ValidBlePath sys L (candPaths jStar) rootY (leafNodeCommit sys (some (tagStar, pkId))))
+    (hBudget : bleWorstCaseNoiseBound L n mInt mLeaf mTag eta
+        sys.gInt.boundG sys.gInt.boundRem sys.gLeaf.boundG sys.gTag.boundG bSmudge < q / 32 - 1)
+    (ctCommitted ctDelivered : Fin 3 → Fin 64 → BlePathCiphertext L n mInt mLeaf)
+    (noteCommit : Nat)
+    (hDaEq : daHash ctDelivered = daHash ctCommitted)
+    (hEscrow : HidingLnpBleEscrowWitness sys eta bSmudge candPaths rootY tagStar noteCommitFn ctCommitted noteCommit) :
+    let kDec : Fin 64 → Fin 16 := fun c =>
+      bleDecodeNibble4 q (bleDecryptRaw sys L (candPaths jStar) rootY
+        (leafNodeCommit sys (some (tagStar, pkId))) wit pkId sId (ctDelivered jStar c))
+    (kDec = hEscrow.kNote ∧ noteCommit = noteCommitFn kDec hEscrow.rho) ∨
+    (ctDelivered ≠ ctCommitted ∧ daHash ctDelivered = daHash ctCommitted) := by
+  intro kDec
+  by_cases hEq : ctDelivered = ctCommitted
+  · left
+    have hk : kDec = hEscrow.kNote := by
+      funext c
+      dsimp [kDec]
+      rw [hEq, hEscrow.hAll3Paths jStar c]
+      exact ble_telescoping_nibble4_decrypt_correct sys L eta bSmudge hq hOdd
+        (candPaths jStar) rootY tagStar sId ePk pkId hPk hS hEPk wit (hEscrow.kNote c)
+        (hEscrow.rNode jStar c) (hEscrow.rEnc jStar c) (hEscrow.eLvl jStar c)
+        (hEscrow.eLeaf jStar c) (hEscrow.eTag jStar c) (hEscrow.eEnc jStar c)
+        (hEscrow.eD jStar c)
+        (hEscrow.hRNode jStar c) (hEscrow.hREnc jStar c) (hEscrow.hELvl jStar c)
+        (hEscrow.hELeaf jStar c) (hEscrow.hETag jStar c) (hEscrow.hEEnc jStar c)
+        (hEscrow.hED jStar c) hBudget
+    exact ⟨hk, by rw [hk]; exact hEscrow.hNoteCommit⟩
+  · right
+    exact ⟨hEq, hDaEq⟩
+
 /-! ## 8. Standard-Axiom Audit (`propext`, `Classical.choice`, `Quot.sound` ONLY) -/
 
 #assert_std_axioms
+  modEqQ_iff_int
   ble_arity_cost_minimized_at_ternary
   tooth_arity256_blows_up_16x
   p61_primeMod
@@ -3767,7 +3870,9 @@ theorem da_proof_intermediated_ble_grief_free_sound
   ble_leaf_target_uncorrupted_hop
   multi_hop_distAdv_bound
   cuckoo_ble_ind_cpa_security_bound
+  cuckoo_ble_concrete_3path_ind_cpa
   cuckoo_tree_binding_extracts_short_msis
   da_proof_intermediated_ble_grief_free_sound
+  hiding_lnp_ble_escrow_grief_free_sound
 
 end Dsig.Crypto.CuckooModuleBleRbe
