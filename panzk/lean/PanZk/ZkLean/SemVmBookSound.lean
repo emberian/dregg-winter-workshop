@@ -27,7 +27,15 @@ collision/preimage escape clause to trace-scoped finite-query predicates (`Colli
 #assert_std_axioms
   PanZk.ZkLean.SemVmBookSound.zlBuildTableTreeSrc_eval_sound
   PanZk.ZkLean.SemVmBookSound.zlCheckStructuralSrc_eval_sound
+  PanZk.ZkLean.SemVmBookSound.zlCheckNatMulSrc_eval_sound
   PanZk.ZkLean.SemVmBookSound.zlCheckDefeqSrc_eval_sound
+  PanZk.ZkLean.InductiveKernelCheck.zlIndSwarLvlSrc_eval_sound
+  PanZk.ZkLean.InductiveKernelCheck.zlIndExprPosSrc_eval_sound
+  PanZk.ZkLean.InductiveKernelCheck.zlIndCheckCtorSrc_eval_sound
+  PanZk.ZkLean.InductiveKernelCheck.zlIndCheckMinorRhsSrc_eval_sound
+  PanZk.ZkLean.InductiveKernelCheck.zlIndCheckRecInstSrc_eval_sound
+  PanZk.ZkLean.InductiveKernelCheck.zlIndMerkleFoldSrc_eval_sound
+  PanZk.ZkLean.InductiveKernelCheck.zlCustomIndRootSrc_eval_sound
   PanZk.ZkLean.SemVmBookSound.zlCheckEqStructSrc_refines_kernel
   PanZk.ZkLean.SemVmBookSound.zlCheckModusPonens_refines_hasType
   PanZk.ZkLean.SemVmBookSound.zlCheckOpKeep_refines_kernel

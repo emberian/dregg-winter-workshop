@@ -878,7 +878,9 @@ fn fact_premises(f: &ZoleanFactStep) -> Vec<usize> {
                 out.push(p);
             }
         }
-        ZoleanFactRule::BusImportHyp { .. } | ZoleanFactRule::CtxNil => {}
+        ZoleanFactRule::CiteEnvCanon { .. }
+        | ZoleanFactRule::BusImportHyp { .. }
+        | ZoleanFactRule::CtxNil => {}
         ZoleanFactRule::CtxDecl { parent_fact } => out.push(*parent_fact),
         ZoleanFactRule::MemHere { ctx_fact } => out.push(*ctx_fact),
         ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {
@@ -930,7 +932,9 @@ fn remap_fact_premise_refs(f: &mut ZoleanFactStep, resolve: impl Fn(usize) -> us
                 *p = resolve(*p);
             }
         }
-        ZoleanFactRule::BusImportHyp { .. } | ZoleanFactRule::CtxNil => {}
+        ZoleanFactRule::CiteEnvCanon { .. }
+        | ZoleanFactRule::BusImportHyp { .. }
+        | ZoleanFactRule::CtxNil => {}
         ZoleanFactRule::CtxDecl { parent_fact } => *parent_fact = resolve(*parent_fact),
         ZoleanFactRule::MemHere { ctx_fact } => *ctx_fact = resolve(*ctx_fact),
         ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {

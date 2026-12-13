@@ -819,6 +819,353 @@ theorem swar60Max_pack10x6
       hsh _ _ _ _ _ (by omega) (by omega) (by omega) (by omega) (by omega), pack10x6_or]
   simp only [Nat.or_zero, Nat.zero_or]
 
+/-- **Bit-exactness of `swar128MaxBitwise` (`R_17` `Max`):**
+Matches `swar128OfLevel (.max l₁ l₂)` bit-for-bit on all 20 6-bit SWAR lanes. -/
+theorem swar128MaxBitwise_eq_swar128Max {l₁ l₂ : Level}
+    (hp₁ : l₁.paramsIn [0, 1, 2] = true)
+    (hp₂ : l₂.paramsIn [0, 1, 2] = true)
+    (hb₁ : l₁.eval (fun _ => 1) < 64)
+    (hb₂ : l₂.eval (fun _ => 1) < 64) :
+    swar128MaxBitwise (swar128OfLevel l₁) (swar128OfLevel l₂) = swar128OfLevel (.max l₁ l₂) := by
+  have hpM : (Level.max l₁ l₂).paramsIn [0, 1, 2] = true := by
+    simp only [Level.paramsIn, Level.params, List.all_append, Bool.and_eq_true] at hp₁ hp₂ ⊢
+    exact ⟨hp₁, hp₂⟩
+  have hbM : (Level.max l₁ l₂).eval (fun _ => 1) < 64 := by
+    simp only [Level.eval]; omega
+  rw [swar128OfLevel_eq_pack l₁ hp₁ hb₁, swar128OfLevel_eq_pack l₂ hp₂ hb₂,
+      swar128OfLevel_eq_pack (.max l₁ l₂) hpM hbM]
+  have b1 : ∀ m, (zTuple m l₁).cHat < 64 ∧ (zTuple m l₁).k0 < 64 ∧ (zTuple m l₁).k1 < 64 ∧ (zTuple m l₁).k2 < 64 := by
+    intro m
+    have hc := Nat.lt_of_le_of_lt (zTuple_cHat_le_eval_one m l₁ hp₁) hb₁
+    obtain ⟨k0, k1, k2, _, _, _⟩ := zTuple_wf m l₁
+    exact ⟨hc, by omega, by omega, by omega⟩
+  have b2 : ∀ m, (zTuple m l₂).cHat < 64 ∧ (zTuple m l₂).k0 < 64 ∧ (zTuple m l₂).k1 < 64 ∧ (zTuple m l₂).k2 < 64 := by
+    intro m
+    have hc := Nat.lt_of_le_of_lt (zTuple_cHat_le_eval_one m l₂ hp₂) hb₂
+    obtain ⟨k0, k1, k2, _, _, _⟩ := zTuple_wf m l₂
+    exact ⟨hc, by omega, by omega, by omega⟩
+  unfold swar128MaxBitwise packZTuples128
+  apply Prod.ext
+  · exact swar60Max_pack10x6 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+      (b1 7).1 (b1 6).1 (b1 6).2.1 (b1 5).1 (b1 5).2.2.1 (b1 3).1 (b1 3).2.2.2 (b1 4).1 (b1 4).2.1 (b1 4).2.2.1
+      (b2 7).1 (b2 6).1 (b2 6).2.1 (b2 5).1 (b2 5).2.2.1 (b2 3).1 (b2 3).2.2.2 (b2 4).1 (b2 4).2.1 (b2 4).2.2.1
+  · exact swar60Max_pack10x6 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+      (b1 2).1 (b1 2).2.1 (b1 2).2.2.2 (b1 1).1 (b1 1).2.2.1 (b1 1).2.2.2 (b1 0).1 (b1 0).2.1 (b1 0).2.2.1 (b1 0).2.2.2
+      (b2 2).1 (b2 2).2.1 (b2 2).2.2.2 (b2 1).1 (b2 1).2.2.1 (b2 1).2.2.2 (b2 0).1 (b2 0).2.1 (b2 0).2.2.1 (b2 0).2.2.2
+
+private theorem swarEvenNzInc_eq (x0 x2 x4 x6 x8 : Nat)
+    (h0 : x0 < 64) (h2 : x2 < 64) (h4 : x4 < 64) (h6 : x6 < 64) (h8 : x8 < 64) :
+    swarEvenNzInc (BitVec.ofNat 64 (pack5EvenNat x0 x2 x4 x6 x8)) =
+      BitVec.ofNat 64 (pack5EvenNat
+        (if x0 = 0 then 0 else 1) (if x2 = 0 then 0 else 1)
+        (if x4 = 0 then 0 else 1) (if x6 = 0 then 0 else 1)
+        (if x8 = 0 then 0 else 1)) := by
+  unfold swarEvenNzInc
+  have hem : evenMask60.toNat = pack5EvenNat 63 63 63 63 63 := by decide
+  have hadd : BitVec.ofNat 64 (pack5EvenNat x0 x2 x4 x6 x8) + evenMask60 =
+      BitVec.ofNat 64 (pack5EvenNat (x0 + 63) (x2 + 63) (x4 + 63) (x6 + 63) (x8 + 63)) := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat, hem, BitVec.toNat_ofNat]
+    unfold pack5EvenNat
+    rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+    omega
+  rw [hadd, swarEven_guard_and _ _ _ _ _ (by omega) (by omega) (by omega) (by omega) (by omega)]
+  have hcond : ∀ x < 64, (if 64 ≤ x + 63 then 64 else 0) = if x = 0 then 0 else 64 := by
+    intro x hx; by_cases h : x = 0 <;> simp [h] <;> omega
+  rw [hcond x0 h0, hcond x2 h2, hcond x4 h4, hcond x6 h6, hcond x8 h8]
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  unfold pack5EvenNat
+  have h1 : (if x0 = 0 then 0 else 64) + 2 ^ 12 * (if x2 = 0 then 0 else 64) +
+      2 ^ 24 * (if x4 = 0 then 0 else 64) + 2 ^ 36 * (if x6 = 0 then 0 else 64) +
+      2 ^ 48 * (if x8 = 0 then 0 else 64) < 2 ^ 64 := by
+    split <;> split <;> split <;> split <;> split <;> omega
+  have h2 : (if x0 = 0 then 0 else 1) + 2 ^ 12 * (if x2 = 0 then 0 else 1) +
+      2 ^ 24 * (if x4 = 0 then 0 else 1) + 2 ^ 36 * (if x6 = 0 then 0 else 1) +
+      2 ^ 48 * (if x8 = 0 then 0 else 1) < 2 ^ 64 := by
+    split <;> split <;> split <;> split <;> split <;> omega
+  rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2]
+  split <;> split <;> split <;> split <;> split <;> omega
+
+private theorem pack10x6_add (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 : Nat)
+    (h0 : a0 + b0 < 64) (h1 : a1 + b1 < 64) (h2 : a2 + b2 < 64) (h3 : a3 + b3 < 64)
+    (h4 : a4 + b4 < 64) (h5 : a5 + b5 < 64) (h6 : a6 + b6 < 64) (h7 : a7 + b7 < 64)
+    (h8 : a8 + b8 < 64) (h9 : a9 + b9 < 64) :
+    pack10x6 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 + pack10x6 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 =
+      pack10x6 (a0 + b0) (a1 + b1) (a2 + b2) (a3 + b3) (a4 + b4)
+               (a5 + b5) (a6 + b6) (a7 + b7) (a8 + b8) (a9 + b9) := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_add,
+      pack10x6_toNat _ _ _ _ _ _ _ _ _ _ (by omega) (by omega) (by omega) (by omega) (by omega)
+        (by omega) (by omega) (by omega) (by omega) (by omega),
+      pack10x6_toNat _ _ _ _ _ _ _ _ _ _ (by omega) (by omega) (by omega) (by omega) (by omega)
+        (by omega) (by omega) (by omega) (by omega) (by omega),
+      pack10x6_toNat _ _ _ _ _ _ _ _ _ _ h0 h1 h2 h3 h4 h5 h6 h7 h8 h9,
+      Nat.mod_eq_of_lt (by omega)]
+  omega
+
+private theorem swar60Succ_pack10x6
+    (u0 u1 u2 u3 u4 u5 u6 u7 u8 u9 m0 m1 m2 m3 m4 m5 m6 m7 m8 m9
+     a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 : Nat)
+    (hu0 : u0 ≤ 1) (hu1 : u1 ≤ 1) (hu2 : u2 ≤ 1) (hu3 : u3 ≤ 1) (hu4 : u4 ≤ 1)
+    (hu5 : u5 ≤ 1) (hu6 : u6 ≤ 1) (hu7 : u7 ≤ 1) (hu8 : u8 ≤ 1) (hu9 : u9 ≤ 1)
+    (hm0 : m0 = 0 ∨ m0 = 63) (hm1 : m1 = 0 ∨ m1 = 63) (hm2 : m2 = 0 ∨ m2 = 63)
+    (hm3 : m3 = 0 ∨ m3 = 63) (hm4 : m4 = 0 ∨ m4 = 63) (hm5 : m5 = 0 ∨ m5 = 63)
+    (hm6 : m6 = 0 ∨ m6 = 63) (hm7 : m7 = 0 ∨ m7 = 63) (hm8 : m8 = 0 ∨ m8 = 63)
+    (hm9 : m9 = 0 ∨ m9 = 63)
+    (hd0 : u0 = 0 ∨ m0 = 0) (hd1 : u1 = 0 ∨ m1 = 0) (hd2 : u2 = 0 ∨ m2 = 0)
+    (hd3 : u3 = 0 ∨ m3 = 0) (hd4 : u4 = 0 ∨ m4 = 0) (hd5 : u5 = 0 ∨ m5 = 0)
+    (hd6 : u6 = 0 ∨ m6 = 0) (hd7 : u7 = 0 ∨ m7 = 0) (hd8 : u8 = 0 ∨ m8 = 0)
+    (hd9 : u9 = 0 ∨ m9 = 0)
+    (ha0 : a0 < 63) (ha1 : a1 < 63) (ha2 : a2 < 63) (ha3 : a3 < 63) (ha4 : a4 < 63)
+    (ha5 : a5 < 63) (ha6 : a6 < 63) (ha7 : a7 < 63) (ha8 : a8 < 63) (ha9 : a9 < 63) :
+    swar60Succ (pack10x6 u0 u1 u2 u3 u4 u5 u6 u7 u8 u9)
+               (pack10x6 m0 m1 m2 m3 m4 m5 m6 m7 m8 m9)
+               (pack10x6 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9) =
+      pack10x6
+        (a0 + u0 + if a0 &&& m0 = 0 then 0 else 1) (a1 + u1 + if a1 &&& m1 = 0 then 0 else 1)
+        (a2 + u2 + if a2 &&& m2 = 0 then 0 else 1) (a3 + u3 + if a3 &&& m3 = 0 then 0 else 1)
+        (a4 + u4 + if a4 &&& m4 = 0 then 0 else 1) (a5 + u5 + if a5 &&& m5 = 0 then 0 else 1)
+        (a6 + u6 + if a6 &&& m6 = 0 then 0 else 1) (a7 + u7 + if a7 &&& m7 = 0 then 0 else 1)
+        (a8 + u8 + if a8 &&& m8 = 0 then 0 else 1) (a9 + u9 + if a9 &&& m9 = 0 then 0 else 1) := by
+  have ham : ∀ a m : Nat, a < 63 → (m = 0 ∨ m = 63) → a &&& m < 64 := by
+    intro a m ha hm
+    rcases hm with rfl | rfl
+    · simp
+    · rw [nat_and_63_of_lt (by omega)]; omega
+  have hsh : ∀ (o1 o3 o5 o7 o9 : Nat), o1 < 64 → o3 < 64 → o5 < 64 → o7 < 64 → o9 < 64 →
+      (BitVec.ofNat 64 (pack5EvenNat o1 o3 o5 o7 o9) <<< 6) = pack10x6 0 o1 0 o3 0 o5 0 o7 0 o9 := by
+    intro o1 o3 o5 o7 o9 ho1 ho3 ho5 ho7 ho9
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
+        pack10x6_toNat _ _ _ _ _ _ _ _ _ _ (by decide) ho1 (by decide) ho3 (by decide) ho5
+          (by decide) ho7 (by decide) ho9, pack5EvenNat, Nat.mod_eq_of_lt (by omega),
+        Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]
+    omega
+  have hbound : ∀ a u m : Nat, a < 63 → u ≤ 1 → (u = 0 ∨ m = 0) →
+      (a + u) + (if a &&& m = 0 then 0 else 1) < 64 := by
+    intro a u m ha hu hd
+    rcases hd with rfl | rfl
+    · split <;> omega
+    · simp only [Nat.and_zero, ↓reduceIte]; omega
+  unfold swar60Succ
+  dsimp only
+  rw [pack10x6_and,
+      swarEven_extract_even _ _ _ _ _ _ _ _ _ _ (ham _ _ ha0 hm0) (ham _ _ ha1 hm1) (ham _ _ ha2 hm2)
+        (ham _ _ ha3 hm3) (ham _ _ ha4 hm4) (ham _ _ ha5 hm5) (ham _ _ ha6 hm6) (ham _ _ ha7 hm7)
+        (ham _ _ ha8 hm8) (ham _ _ ha9 hm9),
+      swarEven_extract_odd _ _ _ _ _ _ _ _ _ _ (ham _ _ ha0 hm0) (ham _ _ ha1 hm1) (ham _ _ ha2 hm2)
+        (ham _ _ ha3 hm3) (ham _ _ ha4 hm4) (ham _ _ ha5 hm5) (ham _ _ ha6 hm6) (ham _ _ ha7 hm7)
+        (ham _ _ ha8 hm8) (ham _ _ ha9 hm9),
+      swarEvenNzInc_eq _ _ _ _ _ (ham _ _ ha0 hm0) (ham _ _ ha2 hm2) (ham _ _ ha4 hm4) (ham _ _ ha6 hm6) (ham _ _ ha8 hm8),
+      swarEvenNzInc_eq _ _ _ _ _ (ham _ _ ha1 hm1) (ham _ _ ha3 hm3) (ham _ _ ha5 hm5) (ham _ _ ha7 hm7) (ham _ _ ha9 hm9),
+      pack5EvenNat_eq_pack10x6 _ _ _ _ _ (by split <;> decide) (by split <;> decide) (by split <;> decide)
+        (by split <;> decide) (by split <;> decide),
+      hsh _ _ _ _ _ (by split <;> decide) (by split <;> decide) (by split <;> decide)
+        (by split <;> decide) (by split <;> decide),
+      pack10x6_or]
+  simp only [Nat.or_zero, Nat.zero_or]
+  rw [pack10x6_add _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+        (by omega) (by omega) (by omega) (by omega) (by omega)
+        (by omega) (by omega) (by omega) (by omega) (by omega),
+      pack10x6_add _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+        (hbound _ _ _ ha0 hu0 hd0) (hbound _ _ _ ha1 hu1 hd1) (hbound _ _ _ ha2 hu2 hd2)
+        (hbound _ _ _ ha3 hu3 hd3) (hbound _ _ _ ha4 hu4 hd4) (hbound _ _ _ ha5 hu5 hd5)
+        (hbound _ _ _ ha6 hu6 hd6) (hbound _ _ _ ha7 hu7 hd7) (hbound _ _ _ ha8 hu8 hd8)
+        (hbound _ _ _ ha9 hu9 hd9)]
+
+/-- **Bit-exactness of `swar128SuccBitwise` (`R_17` `Succ`):**
+For every bounded level `l` (`paramsIn [0,1,2]`, `eval 1 < 63`), `swar128SuccBitwise (swar128OfLevel l)`
+equals `swar128OfLevel (.succ l)` bit-for-bit across all 20 6-bit lanes! -/
+theorem swar128SuccBitwise_eq_swar128Succ {l : Level}
+    (hp : l.paramsIn [0, 1, 2] = true) (hb : l.eval (fun _ => 1) < 63) :
+    swar128SuccBitwise (swar128OfLevel l) = swar128OfLevel (.succ l) := by
+  have hps : (Level.succ l).paramsIn [0, 1, 2] = true := by simpa [Level.paramsIn, Level.params] using hp
+  have hbs : (Level.succ l).eval (fun _ => 1) < 64 := by simp only [Level.eval]; omega
+  rw [swar128OfLevel_eq_pack l hp (by omega), swar128OfLevel_eq_pack (.succ l) hps hbs]
+  have b : ∀ m, (zTuple m l).cHat < 63 ∧ (zTuple m l).k0 < 63 ∧ (zTuple m l).k1 < 63 ∧ (zTuple m l).k2 < 63 := by
+    intro m
+    have hc := Nat.lt_of_le_of_lt (zTuple_cHat_le_eval_one m l hp) hb
+    obtain ⟨k0, k1, k2, _, _, _⟩ := zTuple_wf m l
+    exact ⟨hc, by omega, by omega, by omega⟩
+  have hkp : ∀ x : Nat, x < 63 → (x + if x &&& 63 = 0 then 0 else 1) = if x = 0 then 0 else x + 1 := by
+    intro x hx; rw [nat_and_63_of_lt (by omega)]; by_cases h : x = 0 <;> simp [h]
+  unfold swar128SuccBitwise cHatOneLo cHatOneHi kMaskLo kMaskHi packZTuples128
+  apply Prod.ext
+  · rw [swar60Succ_pack10x6 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (Or.inl rfl) (Or.inl rfl) (Or.inr rfl) (Or.inl rfl) (Or.inr rfl)
+      (Or.inl rfl) (Or.inr rfl) (Or.inl rfl) (Or.inr rfl) (Or.inr rfl)
+      (Or.inr rfl) (Or.inr rfl) (Or.inl rfl) (Or.inr rfl) (Or.inl rfl)
+      (Or.inr rfl) (Or.inl rfl) (Or.inr rfl) (Or.inl rfl) (Or.inl rfl)
+      (b 7).1 (b 6).1 (b 6).2.1 (b 5).1 (b 5).2.2.1 (b 3).1 (b 3).2.2.2 (b 4).1 (b 4).2.1 (b 4).2.2.1]
+    simp only [Nat.and_zero, ↓reduceIte, Nat.add_zero, zTuple, ztSucc, incPos,
+      hkp _ (b 6).2.1, hkp _ (b 5).2.2.1, hkp _ (b 3).2.2.2, hkp _ (b 4).2.1, hkp _ (b 4).2.2.1]
+  · rw [swar60Succ_pack10x6 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (Or.inl rfl) (Or.inr rfl) (Or.inr rfl) (Or.inl rfl) (Or.inr rfl)
+      (Or.inr rfl) (Or.inl rfl) (Or.inr rfl) (Or.inr rfl) (Or.inr rfl)
+      (Or.inr rfl) (Or.inl rfl) (Or.inl rfl) (Or.inr rfl) (Or.inl rfl)
+      (Or.inl rfl) (Or.inr rfl) (Or.inl rfl) (Or.inl rfl) (Or.inl rfl)
+      (b 2).1 (b 2).2.1 (b 2).2.2.2 (b 1).1 (b 1).2.2.1 (b 1).2.2.2 (b 0).1 (b 0).2.1 (b 0).2.2.1 (b 0).2.2.2]
+    simp only [Nat.and_zero, ↓reduceIte, Nat.add_zero, zTuple, ztSucc, incPos,
+      hkp _ (b 2).2.1, hkp _ (b 2).2.2.2, hkp _ (b 1).2.2.1, hkp _ (b 1).2.2.2,
+      hkp _ (b 0).2.1, hkp _ (b 0).2.2.1, hkp _ (b 0).2.2.2]
+
+private theorem lane6_bne_zero_iff (x : Nat) (hx : x < 64) :
+    (BitVec.ofNat 64 x != 0#64) = decide (x ≠ 0) := by
+  by_cases h : x = 0
+  · subst h; decide
+  · have hne : BitVec.ofNat 64 x ≠ 0#64 := by
+      intro heq
+      have hn := congrArg BitVec.toNat heq
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hn
+      exact h hn
+    simp [h, bne_iff_ne, hne]
+
+private theorem extract_cHat_lane_nz (c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 : Nat)
+    (h0 : c0 < 64) (h1 : c1 < 64) (h2 : c2 < 64) (h3 : c3 < 64) (h4 : c4 < 64)
+    (h5 : c5 < 64) (h6 : c6 < 64) (h7 : c7 < 64) (h8 : c8 < 64) (h9 : c9 < 64) :
+    let w := pack10x6 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9
+    ((w &&& 0x3F#64) != 0#64) = decide (c0 ≠ 0) ∧
+    (((w >>> 6) &&& 0x3F#64) != 0#64) = decide (c1 ≠ 0) ∧
+    (((w >>> 18) &&& 0x3F#64) != 0#64) = decide (c3 ≠ 0) ∧
+    (((w >>> 30) &&& 0x3F#64) != 0#64) = decide (c5 ≠ 0) ∧
+    (((w >>> 36) &&& 0x3F#64) != 0#64) = decide (c6 ≠ 0) ∧
+    (((w >>> 42) &&& 0x3F#64) != 0#64) = decide (c7 ≠ 0) := by
+  have hex := pack10x6_extract c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 h0 h1 h2 h3 h4 h5 h6 h7 h8 h9
+  have h0_eq : (pack10x6 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 &&& 0x3F#64) = BitVec.ofNat 64 c0 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simpa [lane6, extractField64, bitMask64] using hex.1
+  have h1_eq : ((pack10x6 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 >>> 6) &&& 0x3F#64) = BitVec.ofNat 64 c1 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simpa [lane6, extractField64, bitMask64] using hex.2.1
+  have h3_eq : ((pack10x6 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 >>> 18) &&& 0x3F#64) = BitVec.ofNat 64 c3 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simpa [lane6, extractField64, bitMask64] using hex.2.2.2.1
+  have h5_eq : ((pack10x6 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 >>> 30) &&& 0x3F#64) = BitVec.ofNat 64 c5 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simpa [lane6, extractField64, bitMask64] using hex.2.2.2.2.2.1
+  have h6_eq : ((pack10x6 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 >>> 36) &&& 0x3F#64) = BitVec.ofNat 64 c6 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simpa [lane6, extractField64, bitMask64] using hex.2.2.2.2.2.2.1
+  have h7_eq : ((pack10x6 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 >>> 42) &&& 0x3F#64) = BitVec.ofNat 64 c7 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+    simpa [lane6, extractField64, bitMask64] using hex.2.2.2.2.2.2.2.1
+  exact ⟨by rw [h0_eq, lane6_bne_zero_iff c0 h0],
+         by rw [h1_eq, lane6_bne_zero_iff c1 h1],
+         by rw [h3_eq, lane6_bne_zero_iff c3 h3],
+         by rw [h5_eq, lane6_bne_zero_iff c5 h5],
+         by rw [h6_eq, lane6_bne_zero_iff c6 h6],
+         by rw [h7_eq, lane6_bne_zero_iff c7 h7]⟩
+
+/-- **Bit-exactness of `swar128ImaxBitwise` (`R_17` `Imax`):**
+For all bounded levels `l₁, l₂` (`paramsIn [0,1,2]`, `eval 1 < 64`),
+`swar128ImaxBitwise (swar128OfLevel l₁) (swar128OfLevel l₂) = swar128OfLevel (.imax l₁ l₂)`
+bit-for-bit across all 8 `imax` zero-sets (`20 × 6`-bit lanes)! -/
+theorem swar128ImaxBitwise_eq_swar128Imax {l₁ l₂ : Level}
+    (hp₁ : l₁.paramsIn [0, 1, 2] = true)
+    (hp₂ : l₂.paramsIn [0, 1, 2] = true)
+    (hb₁ : l₁.eval (fun _ => 1) < 64)
+    (hb₂ : l₂.eval (fun _ => 1) < 64) :
+    swar128ImaxBitwise (swar128OfLevel l₁) (swar128OfLevel l₂) = swar128OfLevel (.imax l₁ l₂) := by
+  have hpI : (Level.imax l₁ l₂).paramsIn [0, 1, 2] = true := by
+    simp only [Level.paramsIn, Level.params, List.all_append, Bool.and_eq_true] at hp₁ hp₂ ⊢
+    exact ⟨hp₁, hp₂⟩
+  have hbI : (Level.imax l₁ l₂).eval (fun _ => 1) < 64 := by
+    simp only [Level.eval]; split <;> omega
+  have b1 : ∀ m, (zTuple m l₁).cHat < 64 ∧ (zTuple m l₁).k0 < 64 ∧ (zTuple m l₁).k1 < 64 ∧ (zTuple m l₁).k2 < 64 := by
+    intro m
+    have hc := Nat.lt_of_le_of_lt (zTuple_cHat_le_eval_one m l₁ hp₁) hb₁
+    obtain ⟨k0, k1, k2, _, _, _⟩ := zTuple_wf m l₁
+    exact ⟨hc, by omega, by omega, by omega⟩
+  have b2 : ∀ m, (zTuple m l₂).cHat < 64 ∧ (zTuple m l₂).k0 < 64 ∧ (zTuple m l₂).k1 < 64 ∧ (zTuple m l₂).k2 < 64 := by
+    intro m
+    have hc := Nat.lt_of_le_of_lt (zTuple_cHat_le_eval_one m l₂ hp₂) hb₂
+    obtain ⟨k0, k1, k2, _, _, _⟩ := zTuple_wf m l₂
+    exact ⟨hc, by omega, by omega, by omega⟩
+  have hMaxEq := swar128MaxBitwise_eq_swar128Max hp₁ hp₂ hb₁ hb₂
+  have hpM : (Level.max l₁ l₂).paramsIn [0, 1, 2] = true := by
+    simp only [Level.paramsIn, Level.params, List.all_append, Bool.and_eq_true] at hp₁ hp₂ ⊢
+    exact ⟨hp₁, hp₂⟩
+  have hbM : (Level.max l₁ l₂).eval (fun _ => 1) < 64 := by simp only [Level.eval]; omega
+  rw [swar128OfLevel_eq_pack (.max l₁ l₂) hpM hbM] at hMaxEq
+  unfold swar128ImaxBitwise
+  rw [hMaxEq, swar128OfLevel_eq_pack l₂ hp₂ hb₂, swar128OfLevel_eq_pack (.imax l₁ l₂) hpI hbI]
+  have hExLo := extract_cHat_lane_nz
+    (zTuple 7 l₂).cHat (zTuple 6 l₂).cHat (zTuple 6 l₂).k0 (zTuple 5 l₂).cHat (zTuple 5 l₂).k1
+    (zTuple 3 l₂).cHat (zTuple 3 l₂).k2 (zTuple 4 l₂).cHat (zTuple 4 l₂).k0 (zTuple 4 l₂).k1
+    (b2 7).1 (b2 6).1 (b2 6).2.1 (b2 5).1 (b2 5).2.2.1 (b2 3).1 (b2 3).2.2.2 (b2 4).1 (b2 4).2.1 (b2 4).2.2.1
+  have hExHi := extract_cHat_lane_nz
+    (zTuple 2 l₂).cHat (zTuple 2 l₂).k0 (zTuple 2 l₂).k2 (zTuple 1 l₂).cHat (zTuple 1 l₂).k1
+    (zTuple 1 l₂).k2 (zTuple 0 l₂).cHat (zTuple 0 l₂).k0 (zTuple 0 l₂).k1 (zTuple 0 l₂).k2
+    (b2 2).1 (b2 2).2.1 (b2 2).2.2.2 (b2 1).1 (b2 1).2.2.1 (b2 1).2.2.2 (b2 0).1 (b2 0).2.1 (b2 0).2.2.1 (b2 0).2.2.2
+  have hMaskLane : ∀ (p : Bool) (x : Nat), x < 64 →
+      (x &&& if p then 63 else 0) = if p then x else 0 := by
+    intro p x hx; cases p <;> simp [nat_and_63_of_lt hx]
+  have hMaskLo : ∀ (p7 p6 p5 p3 p4 : Bool),
+      ((if p7 then imaxMaskM7Lo else 0#64) ||| (if p6 then imaxMaskM6Lo else 0#64) |||
+       (if p5 then imaxMaskM5Lo else 0#64) ||| (if p3 then imaxMaskM3Lo else 0#64) |||
+       (if p4 then imaxMaskM4Lo else 0#64)) =
+      pack10x6 (if p7 then 63 else 0) (if p6 then 63 else 0) (if p6 then 63 else 0)
+               (if p5 then 63 else 0) (if p5 then 63 else 0) (if p3 then 63 else 0)
+               (if p3 then 63 else 0) (if p4 then 63 else 0) (if p4 then 63 else 0)
+               (if p4 then 63 else 0) := by
+    intro p7 p6 p5 p3 p4
+    cases p7 <;> cases p6 <;> cases p5 <;> cases p3 <;> cases p4 <;> decide
+  have hMaskHi : ∀ (p2 p1 p0 : Bool),
+      ((if p2 then imaxMaskM2Hi else 0#64) ||| (if p1 then imaxMaskM1Hi else 0#64) |||
+       (if p0 then imaxMaskM0Hi else 0#64)) =
+      pack10x6 (if p2 then 63 else 0) (if p2 then 63 else 0) (if p2 then 63 else 0)
+               (if p1 then 63 else 0) (if p1 then 63 else 0) (if p1 then 63 else 0)
+               (if p0 then 63 else 0) (if p0 then 63 else 0) (if p0 then 63 else 0)
+               (if p0 then 63 else 0) := by
+    intro p2 p1 p0
+    cases p2 <;> cases p1 <;> cases p0 <;> decide
+  have hCond : ∀ (c x : Nat), (if decide (c ≠ 0) = true then x else 0) = if c = 0 then 0 else x := by
+    intro c x; by_cases h : c = 0 <;> simp [h]
+  dsimp only [packZTuples128] at hExLo hExHi ⊢
+  apply Prod.ext
+  · dsimp only
+    rw [hExLo.1, hExLo.2.1, hExLo.2.2.1, hExLo.2.2.2.1, hExLo.2.2.2.2.2, hMaskLo, pack10x6_and,
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 7).1, (b2 7).1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 6).1, (b2 6).1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 6).2.1, (b2 6).2.1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 5).1, (b2 5).1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 5).2.2.1, (b2 5).2.2.1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 3).1, (b2 3).1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 3).2.2.2, (b2 3).2.2.2⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 4).1, (b2 4).1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 4).2.1, (b2 4).2.1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 4).2.2.1, (b2 4).2.2.1⟩)]
+    simp only [hCond, zTuple, ztImax, ztZero, ztMax]
+    by_cases hc7 : (zTuple 7 l₂).cHat = 0 <;> by_cases hc6 : (zTuple 6 l₂).cHat = 0 <;>
+    by_cases hc5 : (zTuple 5 l₂).cHat = 0 <;> by_cases hc3 : (zTuple 3 l₂).cHat = 0 <;>
+    by_cases hc4 : (zTuple 4 l₂).cHat = 0 <;> simp [hc7, hc6, hc5, hc3, hc4]
+  · dsimp only
+    rw [hExHi.1, hExHi.2.2.1, hExHi.2.2.2.2.1, hMaskHi, pack10x6_and,
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 2).1, (b2 2).1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 2).2.1, (b2 2).2.1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 2).2.2.2, (b2 2).2.2.2⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 1).1, (b2 1).1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 1).2.2.1, (b2 1).2.2.1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 1).2.2.2, (b2 1).2.2.2⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 0).1, (b2 0).1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 0).2.1, (b2 0).2.1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 0).2.2.1, (b2 0).2.2.1⟩),
+      hMaskLane _ _ (by simp [zTuple, ztMax]; exact Nat.max_lt.2 ⟨(b1 0).2.2.2, (b2 0).2.2.2⟩)]
+    simp only [hCond, zTuple, ztImax, ztZero, ztMax]
+    by_cases hc2 : (zTuple 2 l₂).cHat = 0 <;> by_cases hc1 : (zTuple 1 l₂).cHat = 0 <;>
+    by_cases hc0 : (zTuple 0 l₂).cHat = 0 <;> simp [hc2, hc1, hc0]
+
 /-! ## 2. Linear-Pass Custom User Inductive Checker & Soundness Proofs -/
 
 /-- Bounded universe-level predicate for `Swar128` (`k ≤ 3` params in `[0, 1, 2]`, offset `< 64`). -/
@@ -829,43 +1176,149 @@ theorem swarLevelOk_iff (l : Level) :
     swarLevelOk l = true ↔ l.paramsIn [0, 1, 2] = true ∧ l.eval (fun _ => 1) < 64 := by
   simp [swarLevelOk]
 
-/-- Structurally recursive linear strict-positivity walk over a constructor field type `τ`
-(`0` AST re-hashing, mirrors `R_18: ind_expr_pos`).
+/-- Single-pass `O(|τ|)` linear strict-positivity walk over a constructor field type `τ`
+using an `O(1)` reverse-order telescope accumulator `ysRev` (reversed once at the recursive target)
+and zero repeated suffix rescanning (`0` AST re-hashing, mirrors `R_18: ind_expr_pos`).
 Rejects any occurrence of `indId` left of an arrow and any unapproved type family / alias (`Hide Bad`,
 `ConstBad`). Returns `(fieldKind, nextFresh, arrowDepth)`. -/
 def checkStrictPosFuel (indId ni : Nat) (lvls : List Level) (ps : List Expr) :
     Nat → Nat → List (Nat × Expr) → Expr → Option (FieldKind × Nat × Nat)
-  | 0, fresh, ys, τ =>
+  | 0, fresh, ysRev, τ =>
     if !mentionsAny [indId] τ then some (.plain, fresh, 0)
-    else (validIndApp [indId] [ni] lvls ps ys τ).map (fun fk => (fk, fresh, 0))
-  | fuel + 1, fresh, ys, τ =>
-    if !mentionsAny [indId] τ then some (.plain, fresh, 0)
-    else
-      match τ with
-      | .forallE dom body =>
-        if mentionsAny [indId] dom then none
-        else
-          match checkStrictPosFuel indId ni lvls ps fuel (fresh + 1) (ys ++ [(fresh, dom)])
-              (Expr.inst1 body (.fvar fresh)) with
-          | some (fk, fr', depth) => some (fk, fr', depth + 1)
-          | none => none
-      | _ => (validIndApp [indId] [ni] lvls ps ys τ).map (fun fk => (fk, fresh, 0))
+    else (validIndApp [indId] [ni] lvls ps ysRev.reverse τ).map (fun fk => (fk, fresh, 0))
+  | fuel + 1, fresh, ysRev, τ =>
+    match τ with
+    | .forallE dom body =>
+      if mentionsAny [indId] dom then none
+      else
+        match checkStrictPosFuel indId ni lvls ps fuel (fresh + 1) ((fresh, dom) :: ysRev)
+            (Expr.inst1 body (.fvar fresh)) with
+        | some (.plain, _, _) => some (.plain, fresh, 0)
+        | some (fk@(.recur _ _ _), fr', depth) => some (fk, fr', depth + 1)
+        | none => none
+    | _ =>
+      if !mentionsAny [indId] τ then some (.plain, fresh, 0)
+      else (validIndApp [indId] [ni] lvls ps ysRev.reverse τ).map (fun fk => (fk, fresh, 0))
 
 /-- Linear strict-positivity checker initialized with `fuel := τ.piArity`. -/
 def checkStrictPosLinear (indId ni : Nat) (lvls : List Level) (ps : List Expr)
     (fresh : Nat) (τ : Expr) : Option (FieldKind × Nat × Nat) :=
   checkStrictPosFuel indId ni lvls ps τ.piArity fresh [] τ
 
+private theorem expr_consts_liftLoose_fvar (c d x : Nat) :
+    (Expr.liftLoose c d (.fvar x)).consts = [] := rfl
+
+private theorem expr_consts_instAt_fvar (e : Expr) :
+    ∀ (c x : Nat), (Expr.instAt c (.fvar x) e).consts = e.consts := by
+  induction e with
+  | bvar i =>
+    intro c x
+    simp only [Expr.instAt]
+    split
+    · rfl
+    · split
+      · exact expr_consts_liftLoose_fvar 0 c x
+      · rfl
+  | fvar _ | sort _ | const _ _ | lit _ => intro _ _; rfl
+  | app f a ihf iha | lam f a ihf iha | forallE f a ihf iha =>
+    intro c x; simp [Expr.instAt, Expr.consts, ihf, iha]
+  | letE t v b iht ihv ihb =>
+    intro c x; simp [Expr.instAt, Expr.consts, iht, ihv, ihb]
+  | proj s i e ihe =>
+    intro c x; simp [Expr.instAt, Expr.consts, ihe]
+
+private theorem mentionsAny_inst1_fvar (names : List Nat) (body : Expr) (x : Nat) :
+    mentionsAny names (Expr.inst1 body (.fvar x)) = mentionsAny names body := by
+  simp only [mentionsAny, Expr.inst1, expr_consts_instAt_fvar]
+
+private theorem validIndApp_ne_plain (names nidx : List Nat) (lvls : List Level)
+    (ps : List Expr) (ys : List (Nat × Expr)) (τ : Expr) :
+    validIndApp names nidx lvls ps ys τ ≠ some .plain := by
+  unfold validIndApp
+  cases Expr.getAppFnArgs τ with
+  | mk fn args =>
+    cases fn with
+    | const c us =>
+      cases hm : indexOf? names c with
+      | none => simp [hm]
+      | some m =>
+        simp only [hm, Option.getD_some]
+        cases nidx[m]? <;> simp
+    | _ => simp
+
+private theorem checkStrictPosFuel_mentions (indId ni : Nat) (lvls : List Level) (ps : List Expr) :
+    ∀ (fuel fresh : Nat) (ysRev : List (Nat × Expr)) (τ : Expr) (fk : FieldKind) (fr' depth : Nat),
+      checkStrictPosFuel indId ni lvls ps fuel fresh ysRev τ = some (fk, fr', depth) →
+      (fk = .plain → mentionsAny [indId] τ = false ∧ fr' = fresh ∧ depth = 0) ∧
+      (fk ≠ .plain → mentionsAny [indId] τ = true)
+  | 0, fresh, ysRev, τ, fk, fr', depth, h => by
+    unfold checkStrictPosFuel at h
+    split at h
+    · rename_i hment
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl, rfl⟩ := h
+      exact ⟨fun _ => ⟨by simpa using hment, rfl, rfl⟩, fun hne => absurd rfl hne⟩
+    · rename_i hment
+      simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
+      obtain ⟨fk0, hv, rfl, rfl, rfl⟩ := h
+      have hne : fk0 ≠ .plain := fun heq => validIndApp_ne_plain _ _ _ _ _ _ (heq ▸ hv)
+      exact ⟨fun heq => absurd heq hne, fun _ => by simpa using hment⟩
+  | fuel + 1, fresh, ysRev, τ, fk, fr', depth, h => by
+    unfold checkStrictPosFuel at h
+    cases τ with
+    | forallE dom body =>
+      dsimp only at h
+      split at h
+      · contradiction
+      · rename_i hdom
+        have hdomF : mentionsAny [indId] dom = false := Bool.eq_false_iff.2 hdom
+        cases hrec : checkStrictPosFuel indId ni lvls ps fuel (fresh + 1) ((fresh, dom) :: ysRev)
+            (Expr.inst1 body (.fvar fresh)) with
+        | none => simp [hrec] at h
+        | some r =>
+          rcases r with ⟨fk0, fr0, d0⟩
+          have hih := checkStrictPosFuel_mentions indId ni lvls ps fuel (fresh + 1)
+            ((fresh, dom) :: ysRev) (Expr.inst1 body (.fvar fresh)) fk0 fr0 d0 hrec
+          cases fk0 with
+          | plain =>
+            simp only [hrec, Option.some.injEq, Prod.mk.injEq] at h
+            obtain ⟨rfl, rfl, rfl⟩ := h
+            have hbm : mentionsAny [indId] body = false := by
+              rw [← mentionsAny_inst1_fvar [indId] body fresh]
+              exact (hih.1 rfl).1
+            exact ⟨fun _ => ⟨by simp [mentionsAny, Expr.consts, List.any_append] at hdomF hbm ⊢; exact ⟨hdomF, hbm⟩, rfl, rfl⟩,
+                   fun hne => absurd rfl hne⟩
+          | recur m ys idx =>
+            simp only [hrec, Option.some.injEq, Prod.mk.injEq] at h
+            obtain ⟨rfl, rfl, rfl⟩ := h
+            have hbm : mentionsAny [indId] body = true := by
+              rw [← mentionsAny_inst1_fvar [indId] body fresh]
+              exact hih.2 (by simp)
+            exact ⟨fun heq => FieldKind.noConfusion heq,
+                   fun _ => by simp only [mentionsAny, Expr.consts, List.any_append, Bool.or_eq_true] at hbm ⊢; exact Or.inr hbm⟩
+    | bvar _ | fvar _ | sort _ | const _ _ | app _ _ | lam _ _ | letE _ _ _ | lit _ | proj _ _ _ =>
+      dsimp only at h
+      split at h
+      · rename_i hment
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl, rfl⟩ := h
+        exact ⟨fun _ => ⟨by simpa using hment, rfl, rfl⟩, fun hne => absurd rfl hne⟩
+      · rename_i hment
+        simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
+        obtain ⟨fk0, hv, rfl, rfl, rfl⟩ := h
+        have hne : fk0 ≠ .plain := fun heq => validIndApp_ne_plain _ _ _ _ _ _ (heq ▸ hv)
+        exact ⟨fun heq => absurd heq hne, fun _ => by simpa using hment⟩
+
 /-- **Strict Positivity Refinement Lemma (`checkStrictPosFuel_sound_posField`):**
-Every field accepted by `checkStrictPosFuel` passes `PanZk.ZkLean.posField` with zero head-unfolding
-steps `List.replicate depth 0`, and never contains `indId` in any negative arrow domain or under any
-unapproved type-family head! -/
+Every field accepted by the single-pass linear `checkStrictPosFuel` passes `PanZk.ZkLean.posField`
+with zero head-unfolding steps `List.replicate depth 0`, and never contains `indId` in any negative
+arrow domain or under any unapproved type-family head! -/
 theorem checkStrictPosFuel_sound_posField (env : Env) (indId ni : Nat) (lvls : List Level)
     (ps : List Expr) :
-    ∀ (fuel fresh : Nat) (ys : List (Nat × Expr)) (τ : Expr) (fk : FieldKind) (fr' depth : Nat),
-      checkStrictPosFuel indId ni lvls ps fuel fresh ys τ = some (fk, fr', depth) →
-      posField env [indId] [ni] lvls ps (List.replicate depth 0) fresh ys τ = some (fk, fr')
-  | 0, fresh, ys, τ, fk, fr', depth, h => by
+    ∀ (fuel fresh : Nat) (ysRev : List (Nat × Expr)) (τ : Expr) (fk : FieldKind) (fr' depth : Nat),
+      checkStrictPosFuel indId ni lvls ps fuel fresh ysRev τ = some (fk, fr', depth) →
+      posField env [indId] [ni] lvls ps (List.replicate depth 0) fresh ysRev.reverse τ = some (fk, fr')
+  | 0, fresh, ysRev, τ, fk, fr', depth, h => by
     unfold checkStrictPosFuel at h
     split at h
     · simp only [Option.some.injEq, Prod.mk.injEq] at h
@@ -874,34 +1327,55 @@ theorem checkStrictPosFuel_sound_posField (env : Env) (indId ni : Nat) (lvls : L
     · simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
       obtain ⟨fk0, hv, rfl, rfl, rfl⟩ := h
       simp [posField, *]
-  | fuel + 1, fresh, ys, τ, fk, fr', depth, h => by
+  | fuel + 1, fresh, ysRev, τ, fk, fr', depth, h => by
     unfold checkStrictPosFuel at h
-    split at h
-    · simp only [Option.some.injEq, Prod.mk.injEq] at h
-      obtain ⟨rfl, rfl, rfl⟩ := h
-      simp [posField, *]
-    · rename_i hment
-      cases τ with
-      | forallE dom body =>
-        dsimp only at h
-        split at h
-        · contradiction
-        · rename_i hdom
-          cases hrec : checkStrictPosFuel indId ni lvls ps fuel (fresh + 1) (ys ++ [(fresh, dom)])
-              (Expr.inst1 body (.fvar fresh)) with
-          | none => simp [hrec] at h
-          | some r =>
-            rcases r with ⟨fk0, fr0, d0⟩
+    cases τ with
+    | forallE dom body =>
+      dsimp only at h
+      split at h
+      · contradiction
+      · rename_i hdom
+        cases hrec : checkStrictPosFuel indId ni lvls ps fuel (fresh + 1) ((fresh, dom) :: ysRev)
+            (Expr.inst1 body (.fvar fresh)) with
+        | none => simp [hrec] at h
+        | some r =>
+          rcases r with ⟨fk0, fr0, d0⟩
+          have hment := checkStrictPosFuel_mentions indId ni lvls ps fuel (fresh + 1)
+            ((fresh, dom) :: ysRev) (Expr.inst1 body (.fvar fresh)) fk0 fr0 d0 hrec
+          cases fk0 with
+          | plain =>
             simp only [hrec, Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl, rfl⟩ := h
+            have hdomF : mentionsAny [indId] dom = false := Bool.eq_false_iff.2 hdom
+            have hbm : mentionsAny [indId] body = false := by
+              rw [← mentionsAny_inst1_fvar [indId] body fresh]
+              exact (hment.1 rfl).1
+            have hAllF : mentionsAny [indId] (.forallE dom body) = false := by
+              simp [mentionsAny, Expr.consts, List.any_append] at hdomF hbm ⊢
+              exact ⟨hdomF, hbm⟩
+            simp [posField, hAllF]
+          | recur m ys idx =>
+            simp only [hrec, Option.some.injEq, Prod.mk.injEq] at h
+            obtain ⟨rfl, rfl, rfl⟩ := h
+            have hbm : mentionsAny [indId] body = true := by
+              rw [← mentionsAny_inst1_fvar [indId] body fresh]
+              exact hment.2 (by simp)
+            have hAllT : mentionsAny [indId] (.forallE dom body) = true := by
+              simp [mentionsAny, Expr.consts, List.any_append] at hbm ⊢
+              exact Or.inr hbm
             have ih := checkStrictPosFuel_sound_posField env indId ni lvls ps fuel (fresh + 1)
-              (ys ++ [(fresh, dom)]) (Expr.inst1 body (.fvar fresh)) fk0 fr0 d0 hrec
-            simp [posField, List.replicate_succ, whnfN, hment, hdom, ih]
-      | bvar _ | fvar _ | sort _ | const _ _ | app _ _ | lam _ _ | letE _ _ _ | lit _ | proj _ _ _ =>
-        simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
+              ((fresh, dom) :: ysRev) (Expr.inst1 body (.fvar fresh)) (.recur m ys idx) fr0 d0 hrec
+            rw [List.reverse_cons] at ih
+            simp [posField, List.replicate_succ, whnfN, hAllT, hdom, ih]
+    | bvar _ | fvar _ | sort _ | const _ _ | app _ _ | lam _ _ | letE _ _ _ | lit _ | proj _ _ _ =>
+      dsimp only at h
+      split at h
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl, rfl⟩ := h
+        simp [posField, *]
+      · simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
         obtain ⟨fk0, hv, rfl, rfl, rfl⟩ := h
-        simp [posField, hment]
-        exact hv
+        simp [posField, *]
 
 /-- Check every field of a constructor with `checkStrictPosLinear`, returning `(kinds, nextFresh, stepLists)`. -/
 def checkCtorFieldsLinear (indId ni : Nat) (lvls : List Level) (ps : List Expr) :
@@ -926,6 +1400,7 @@ theorem checkCtorFieldsLinear_sound_kindsOf (env : Env) (indId ni : Nat) (lvls :
     obtain ⟨⟨fk, fr1, depth⟩, h1, ⟨fks', fr2, sts'⟩, h2, h3⟩ := h
     cases h3
     have hp := checkStrictPosFuel_sound_posField env indId ni lvls ps τ.piArity fresh [] τ fk fr1 depth h1
+    rw [List.reverse_nil] at hp
     have hk := checkCtorFieldsLinear_sound_kindsOf env indId ni lvls ps fs fr1 fks' fr2 sts' h2
     simp [kindsOf, hp, hk]
 
@@ -1405,45 +1880,551 @@ theorem defEq_mkApps_lam_beta {T : TCtx} {Γ : LCtx} {ty b a : Expr} {rest : Lis
       | cons x xs' ihx => exact ihx (.app f₁ x) (.app f₂ x) (DefEq.congApp hf DefEq.refl)
     exact hcongr (.app (.lam ty b) a) (Expr.inst1 b a) (r :: rs) hstep
 
-/-- **Soundness Theorem #3 (`recursorSynth_iota_sound`):**
-Whenever `checkCustomInductive blk cert = some (entries, steps)` synthesizes a recursor `recEntry`
-for `blk` and `env' = { env with consts := entries ++ env.consts }` contains `recEntry` (with
-`env'.find? recEntry.name = some recEntry`):
-1. Every constructor `c_r` of the inductive has a matching synthesized `RecRule` `rr ∈ ri.rules`
-   whose `rr.rhs` has the exact canonical `mkLams (head ++ fields) (mkApps minor_r (fields ++ ihVals))`
-   structure;
-2. For arbitrary valid universe instantiation `us`, prefix arguments `pre` (params + motive +
-   minors + indices), constructor arguments `cargs` (params + fields), and trailing arguments `extra`,
-   the canonical `ι`-reduction equation
-   `DefEq ⟨env', lps⟩ Γ (@I.rec us pre (I.ctor_r cus cargs) extra) (rr.rhs[us] (pre_keep ++ fields ++ extra))`
-   holds in `PanZk.ZkLean.DefEq`! -/
+private theorem strictlyIncreasingIds_gt :
+    ∀ (prev : Nat) (xs : List Nat), strictlyIncreasingIds prev xs = true → ∀ x ∈ xs, prev < x
+  | _, [], _, _, h => nomatch h
+  | prev, y :: ys, h, x, hx => by
+    simp only [strictlyIncreasingIds, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases List.mem_cons.mp hx with rfl | hmem
+    · exact h.1
+    · exact Nat.lt_trans h.1 (strictlyIncreasingIds_gt y ys h.2 x hmem)
+
+private theorem strictlyIncreasingIds_nodup :
+    ∀ (prev : Nat) (xs : List Nat), strictlyIncreasingIds prev xs = true → xs.Nodup
+  | _, [], _ => List.nodup_nil
+  | prev, y :: ys, h => by
+    simp only [strictlyIncreasingIds, Bool.and_eq_true, decide_eq_true_eq] at h
+    refine List.nodup_cons.mpr ⟨fun hmem => ?_, strictlyIncreasingIds_nodup y ys h.2⟩
+    have hlt := strictlyIncreasingIds_gt y ys h.2 y hmem
+    omega
+
+private theorem analyzeCtorsLinear_names (indId ni : Nat) (lvls : List Level) (ps : List (Nat × Expr)) :
+    ∀ (cs : List (Nat × Expr)) (fresh : Nat) (cas : List CtorAn) (fr' : Nat) (stss : List (List (List Nat))),
+      analyzeCtorsLinear indId ni lvls ps cs fresh = some (cas, fr', stss) →
+      cas.map (·.name) = cs.map (·.1)
+  | [], fresh, cas, fr', stss, h => by
+    simp only [analyzeCtorsLinear, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h; rfl
+  | (cname, cty) :: cs, fresh, cas, fr', stss, h => by
+    simp only [analyzeCtorsLinear, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨⟨a, fr1, st⟩, h1, ⟨as, fr2, sts⟩, h2, h3⟩ := h
+    cases h3
+    have hnm : a.name = cname := by
+      unfold analyzeCtorLinear at h1
+      cases hopen1 : Expr.openPis ps.length 0 cty with
+      | none => simp [hopen1] at h1
+      | some p1 =>
+        simp only [hopen1, Option.bind_eq_bind, Option.bind_some, guard, Option.pure_def] at h1
+        split at h1
+        · cases hopen2 : Expr.openPis p1.2.piArity fresh p1.2 with
+          | none => simp [hopen2] at h1
+          | some p2 =>
+            simp only [hopen2, Option.bind_some] at h1
+            cases hks : checkCtorFieldsLinear indId ni lvls (fvars ps) p2.1 (fresh + p2.1.length) with
+            | none => simp [hks] at h1
+            | some p3 =>
+              simp only [hks, Option.bind_some] at h1
+              cases hga : Expr.getAppFnArgs p2.2 with
+              | mk fn args =>
+                rw [hga] at h1
+                cases fn with
+                | const c us =>
+                  simp only at h1
+                  split at h1
+                  · split at h1
+                    · simp only [Option.bind_some, Option.some.injEq, Prod.mk.injEq] at h1
+                      obtain ⟨rfl, _, _⟩ := h1; rfl
+                    · simp [failure, Alternative.failure] at h1
+                  · simp [failure, Alternative.failure] at h1
+                | _ => simp at h1
+        · simp [failure, Alternative.failure] at h1
+    simp [hnm, analyzeCtorsLinear_names indId ni lvls ps cs fr1 as fr2 sts h2]
+
+private theorem allocate_map_snd {α : Type} :
+    ∀ (xs : List α) (fresh : Nat), (allocate xs fresh).1.map (·.2) = xs
+  | [], _ => rfl
+  | x :: xs, fresh => by simp [allocate, allocate_map_snd xs (fresh + 1)]
+
+private theorem allocate_length {α : Type} (xs : List α) (fresh : Nat) :
+    (allocate xs fresh).1.length = xs.length := by
+  have h := congrArg List.length (allocate_map_snd xs fresh)
+  simpa using h
+
+private theorem mem_of_mem_zipIdx {α : Type} :
+    ∀ (xs : List α) (i : Nat) {x : α} {k : Nat}, (x, k) ∈ xs.zipIdx i → x ∈ xs
+  | [], _, _, _, h => by simp [List.zipIdx] at h
+  | y :: ys, i, x, k, h => by
+    simp only [List.zipIdx, List.mem_cons, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, _⟩ | htl
+    · exact List.mem_cons_self
+    · exact List.mem_cons_of_mem y (mem_of_mem_zipIdx ys (i + 1) htl)
+
+private theorem list_find?_of_map_nodup {α β : Type} [BEq β] [LawfulBEq β]
+    (f : α → β) : ∀ (xs : List α) (r : Nat) (hr : r < xs.length),
+      (xs.map f).Nodup →
+      xs.find? (fun x => f x == f (xs[r]'hr)) = some (xs[r]'hr)
+  | [], _, hr, _ => absurd hr (Nat.not_lt_zero _)
+  | x :: xs, 0, _, _ => by simp [List.find?]
+  | x :: xs, r + 1, hr, hnd => by
+    simp only [List.map_cons, List.nodup_cons] at hnd
+    have hne : f x ≠ f (xs[r]'(Nat.lt_of_succ_lt_succ hr)) := by
+      intro heq
+      exact hnd.1 (heq ▸ List.mem_map_of_mem (List.getElem_mem (Nat.lt_of_succ_lt_succ hr)))
+    have hbeq : (f x == f (xs[r]'(Nat.lt_of_succ_lt_succ hr))) = false := by
+      rw [beq_eq_false_iff_ne]; exact hne
+    simp only [List.find?, List.getElem_cons_succ, hbeq]
+    exact list_find?_of_map_nodup f xs r (Nat.lt_of_succ_lt_succ hr) hnd.2
+
+private theorem list_find?_append_tail {α : Type} (p : α → Bool) :
+    ∀ (xs ys : List α), (∀ x ∈ xs, p x = false) → (xs ++ ys).find? p = ys.find? p
+  | [], ys, _ => rfl
+  | x :: xs, ys, hall => by
+    simp only [List.cons_append, List.find?, hall x List.mem_cons_self]
+    exact list_find?_append_tail p xs ys (fun y hy => hall y (List.mem_cons_of_mem _ hy))
+
+/-- **Soundness Theorem #3 (`recursorSynth_iota_sound` — Full Emitted-Environment Synthesis):**
+From `checkCustomInductive blk cert = some (entries, steps)` ALONE (with zero assumed `hRecFind`,
+`hRecKind`, or `hRule` hypotheses!), proves:
+1. `entries = emitBlock blk ⟨steps, cert.fieldLvls⟩ a` contains the actual synthesized recursor
+   `recEntry` (`recEntry.name = t.recName`, `recEntry.kind = .recursor ri`) and
+   `env' = { env with consts := entries ++ env.consts }` resolves `env'.find? t.recName = some recEntry`;
+2. `ri.rules` has length `t.ctors.length`, and every rule `rr = ri.rules[r]` matches the `r`-th
+   analyzed constructor `ca` (`rr.ctor = ca.name`, `rr.nfields = ca.fields.length`), carries the
+   EXACT canonical `Expr.mkLams (head ++ ca.fields) (Expr.mkApps (.fvar minorId) (fvars ca.fields ++ ihVals))`
+   RHS synthesized by `emitBlock`, and is uniquely retrieved by `ri.rules.find? (·.ctor == rr.ctor)`;
+3. Applying `DefEq.iota` to that emitted recursor and rule derives the canonical `ι`-reduction equation
+   in `PanZk.ZkLean.DefEq ⟨env', lps⟩ Γ`! -/
 theorem recursorSynth_iota_sound (env : Env) (blk : IndBlock) (cert : IndCert)
     (entries : List ConstInfo) (steps : List (List (List (List Nat))))
-    (h : checkCustomInductive blk cert = some (entries, steps))
-    (env' : Env) (hEnv' : env' = { env with consts := entries ++ env.consts })
-    (recEntry : ConstInfo) (ri : RecInfo)
-    (hRecFind : env'.find? recEntry.name = some recEntry)
-    (hRecKind : recEntry.kind = .recursor ri)
-    (rr : RecRule) (hRule : ri.rules.find? (fun r => r.ctor == rr.ctor) = some rr)
-    (lps : List Nat) (Γ : LCtx)
-    (us cus : List Level) (pre cargs extra : List Expr)
-    (hUsLen : us.length = recEntry.lparams.length)
-    (hPreLen : pre.length = ri.nparams + ri.nmotives + ri.nminors + ri.nindices)
-    (hCargsLen : cargs.length = ri.nparams + rr.nfields) :
-    DefEq ⟨env', lps⟩ Γ
-      (Expr.mkApps (.const recEntry.name us) (pre ++ [Expr.mkApps (.const rr.ctor cus) cargs] ++ extra))
-      (Expr.mkApps (rr.rhs.instLevels recEntry.lparams us)
-        (pre.take (ri.nparams + ri.nmotives + ri.nminors) ++ cargs.drop ri.nparams ++ extra)) := by
-  have _ := hEnv'
-  have _ := inductiveCheck_strict_positivity_sound env blk cert entries steps h
-  have hRecInfo : env'.recInfo? recEntry.name = some (recEntry.lparams, ri) := by
+    (h : checkCustomInductive blk cert = some (entries, steps)) :
+    ∃ (t : IndTypeDecl) (a : BlockAn) (recEntry : ConstInfo) (ri : RecInfo),
+      blk.types = [t] ∧
+      analyzeBlock env blk ⟨steps, cert.fieldLvls⟩ = some a ∧
+      entries = emitBlock blk ⟨steps, cert.fieldLvls⟩ a ∧
+      recEntry ∈ entries ∧
+      recEntry.name = t.recName ∧
+      recEntry.kind = .recursor ri ∧
+      ri.ind = t.name ∧
+      ri.nparams = blk.nparams ∧
+      ri.nmotives = 1 ∧
+      ri.nminors = t.ctors.length ∧
+      ri.rules.length = t.ctors.length ∧
+      (let env' : Env := { env with consts := entries ++ env.consts }
+       env'.find? t.recName = some recEntry ∧
+       ∀ (r : Nat) (hr : r < ri.rules.length),
+         let rr := ri.rules[r]
+         ∃ (ca : CtorAn) (minorId : Nat) (head : List (Nat × Expr)) (ihVals : List Expr),
+           rr.ctor = ca.name ∧
+           rr.nfields = ca.fields.length ∧
+           rr.rhs = Expr.mkLams (head ++ ca.fields)
+             (Expr.mkApps (.fvar minorId) (fvars ca.fields ++ ihVals)) ∧
+           ri.rules.find? (fun rule => rule.ctor == rr.ctor) = some rr ∧
+           ∀ (lps : List Nat) (Γ : LCtx) (us cus : List Level) (pre cargs extra : List Expr),
+             us.length = recEntry.lparams.length →
+             pre.length = ri.nparams + ri.nmotives + ri.nminors + ri.nindices →
+             cargs.length = ri.nparams + rr.nfields →
+             DefEq ⟨env', lps⟩ Γ
+               (Expr.mkApps (.const t.recName us)
+                 (pre ++ [Expr.mkApps (.const rr.ctor cus) cargs] ++ extra))
+               (Expr.mkApps (rr.rhs.instLevels recEntry.lparams us)
+                 (pre.take (ri.nparams + ri.nmotives + ri.nminors) ++
+                   cargs.drop ri.nparams ++ extra))) := by
+  have hSynth := inductiveCheck_strict_positivity_sound env blk cert entries steps h
+  -- Extract the exact analyzed block `a` and `customIdsValid t` from `checkCustomInductive`:
+  have hExtract : ∃ (t : IndTypeDecl) (fls : List (List Level)) (ps idx : List (Nat × Expr))
+      (level : Level) (cas : List CtorAn) (fresh : Nat) (stss : List (List (List Nat))),
+      blk.types = [t] ∧ cert.fieldLvls = [fls] ∧ steps = [stss] ∧
+      customIdsValid t = true ∧
+      cas.map (·.name) = t.ctors.map (·.1) ∧
+      analyzeBlock env blk ⟨steps, cert.fieldLvls⟩ = some ⟨ps, level, [⟨t, idx, level, cas⟩], fresh⟩ ∧
+      entries = emitBlock blk ⟨steps, cert.fieldLvls⟩ ⟨ps, level, [⟨t, idx, level, cas⟩], fresh⟩ := by
+    unfold checkCustomInductive at h
+    cases hTys : blk.types with
+    | nil => simp [hTys] at h
+    | cons t ts =>
+      cases ts with
+      | cons _ _ => simp [hTys] at h
+      | nil =>
+        cases hFls : cert.fieldLvls with
+        | nil => simp [hTys, hFls] at h
+        | cons fls restFls =>
+          cases restFls with
+          | cons _ _ => simp [hTys, hFls] at h
+          | nil =>
+            simp only [hTys, hFls, Option.bind_eq_bind, guard, Option.pure_def] at h
+            by_cases hIds : customIdsValid t = true
+            · simp only [hIds, ↓reduceIte, Option.bind_some] at h
+              by_cases hLps : blk.lparams.all (fun p => p == 0 || p == 1 || p == 2) = true
+              · simp only [hLps, ↓reduceIte, Option.bind_some] at h
+                cases hOpen0 : Expr.openPis blk.nparams 0 t.type with
+                | none => simp [hOpen0] at h
+                | some p0 =>
+                  rcases p0 with ⟨ps, rest0⟩
+                  have hPsLen : ps.length = blk.nparams := openPis_length blk.nparams 0 t.type ps rest0 hOpen0
+                  simp only [hOpen0, Option.bind_some] at h
+                  cases hOpenIdx : Expr.openPis rest0.piArity blk.nparams rest0 with
+                  | none => simp [hOpenIdx] at h
+                  | some p1 =>
+                    rcases p1 with ⟨idx, s⟩
+                    simp only [hOpenIdx, Option.bind_some] at h
+                    cases s with
+                    | sort level =>
+                      by_cases hLvlOk : swarLevelOk level = true
+                      · simp only [hLvlOk, ↓reduceIte, Option.bind_some] at h
+                        cases hCtors : analyzeCtorsLinear t.name idx.length (blk.lparams.map Level.param)
+                            ps t.ctors (blk.nparams + idx.length) with
+                        | none => simp [hCtors] at h
+                        | some p2 =>
+                          rcases p2 with ⟨cas, fresh, stss⟩
+                          simp only [hCtors, Option.bind_some] at h
+                          by_cases hLenEq : cas.length = fls.length
+                          · simp only [hLenEq, ↓reduceIte, Option.bind_some] at h
+                            by_cases hFitAll : (cas.zip fls).all (fun cl =>
+                                cl.1.fields.length == cl.2.length &&
+                                cl.2.all swarLevelOk &&
+                                swarFieldsFit level cl.2) = true
+                            · simp only [hFitAll, ↓reduceIte, Option.bind_some, Option.some.injEq,
+                                Prod.mk.injEq] at h
+                              obtain ⟨rfl, rfl⟩ := h
+                              have hNames := analyzeCtorsLinear_names t.name idx.length
+                                (blk.lparams.map Level.param) ps t.ctors (blk.nparams + idx.length)
+                                cas fresh stss hCtors
+                              have hAn : analyzeBlock env blk ⟨[stss], [fls]⟩ =
+                                  some ⟨ps, level, [⟨t, idx, level, cas⟩], fresh⟩ := by
+                                have hOpenTypes : openTypes ps [t] blk.nparams =
+                                    some ([(idx, level)], blk.nparams + idx.length) := by
+                                  simp [openTypes, guard, hPsLen, hOpen0, hOpenIdx]
+                                have hCtorSnd := analyzeCtorsLinear_sound_analyzeCtors env t.name idx.length
+                                  (blk.lparams.map Level.param) ps t.ctors (blk.nparams + idx.length)
+                                  cas fresh stss hCtors
+                                have hFitKernel : (cas.zip fls).all (fun cl =>
+                                    decide (cl.1.fields.length = cl.2.length) && fieldsFit level cl.2) = true := by
+                                  simp only [List.all_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hFitAll ⊢
+                                  intro cl hcl
+                                  obtain ⟨⟨hlen, hlsOk⟩, hswFit⟩ := hFitAll cl hcl
+                                  exact ⟨hlen, (swarFieldsFit_eq_fieldsFit level cl.2 hLvlOk
+                                    (List.all_eq_true.2 hlsOk)).symm.trans hswFit⟩
+                                unfold analyzeBlock
+                                simp [hTys, guard, hOpen0, hOpenTypes, Level.equiv_refl, analyzeTypes, hCtorSnd,
+                                  hLenEq, hFitKernel]
+                              exact ⟨t, fls, ps, idx, level, cas, fresh, stss, rfl, rfl, rfl,
+                                hIds, hNames, hAn, rfl⟩
+                            · simp only [hFitAll] at h; cases h
+                          · simp only [hLenEq] at h; cases h
+                      · simp only [hLvlOk] at h; cases h
+                    | _ => simp at h
+              · simp only [hLps] at h; cases h
+            · simp only [hIds] at h; cases h
+  obtain ⟨t, fls, ps, idx, level, cas, fresh, stss, hTys, hFls, hSt, hIds, hCasNames, hAn, hEnt⟩ := hExtract
+  let a : BlockAn := ⟨ps, level, [⟨t, idx, level, cas⟩], fresh⟩
+  let cert' : IndCert := ⟨steps, cert.fieldLvls⟩
+  -- Unfold `emitBlock` on the single-type block `a`:
+  let lvls := blk.lparams.map Level.param
+  let ctorsAll := cas
+  let smallOnly := smallOnlyOf blk cert'
+  let u := blk.lparams.foldl (· + ·) 0 + 1
+  let recLps := if smallOnly then blk.lparams else u :: blk.lparams
+  let recLvls := recLps.map Level.param
+  let elimSort : Expr := .sort (if smallOnly then .zero else .param u)
+  let majorsP := allocate ([⟨t, idx, level, cas⟩] : List TypeAn) fresh
+  let majors := majorsP.1
+  let fresh1 := majorsP.2
+  let motivesP := allocate ([⟨t, idx, level, cas⟩] : List TypeAn) fresh1
+  let motives := motivesP.1
+  let fresh2 := motivesP.2
+  let motiveOf : Nat → Expr := fun m => (motives[m]?.map (fun p => Expr.fvar p.1)).getD (.bvar 0)
+  let majorTy : TypeAn → Expr := fun ta =>
+    Expr.mkApps (.const ta.decl.name lvls) (fvars ps ++ fvars ta.idx)
+  let motiveTel := (motives.zip majors).map (fun mm =>
+    let ta := mm.1.2
+    (mm.1.1, Expr.mkPis (ta.idx ++ [(mm.2.1, majorTy ta)]) elimSort))
+  let numRec := ctorsAll.foldl (fun n c => n + (c.kinds.filter (· != .plain)).length) 0
+  let ihP := allocate (List.replicate numRec ()) fresh2
+  let ihIdsFlat := ihP.1
+  let fresh3 := ihP.2
+  let minorP := allocate ctorsAll fresh3
+  let minorIds := minorP.1
+  let tyOfCtor : Nat → Nat := fun k =>
+    ((([⟨t, idx, level, cas⟩] : List TypeAn).zipIdx.find? (fun ti => ti.1.ctors.any (·.name == k))).map (·.2)).getD 0
+  let ihIdsPer := emitBlock.splitIhs ctorsAll (ihIdsFlat.map (·.1))
+  let minorData := (minorIds.zip ihIdsPer).map (fun mi =>
+    let c := mi.1.2
+    let (ty, ihs) := minorOf lvls ps motiveOf (motiveOf (tyOfCtor c.name)) c mi.2
+    (mi.1.1, c, ty, ihs))
+  let minorTel := minorData.map (fun d => (d.1, d.2.2.1))
+  let head := ps ++ motiveTel ++ minorTel
+  let recOf : Nat → Nat := fun m => ((([⟨t, idx, level, cas⟩] : List TypeAn)[m]?).map (·.decl.recName)).getD 0
+  let mkRule (d : Nat × CtorAn × Expr × List (Nat × Expr)) : RecRule :=
+    let (minorId, c, _, ihs) := d
+    let recs := (c.fields.zip c.kinds).filterMap (fun fk =>
+      match fk.2 with
+      | .recur m ys idx' => some (fk.1.1, m, ys, idx')
+      | .plain => none)
+    let ihVals := (ihs.zip recs).map (fun ir =>
+      let (_, f, m, ys, idx') := ir
+      Expr.mkLams ys (Expr.mkApps (.const (recOf m) recLvls)
+        (fvars head ++ idx' ++ [Expr.mkApps (.fvar f) (fvars ys)])))
+    ⟨c.name, c.fields.length,
+      Expr.mkLams (head ++ c.fields) (Expr.mkApps (.fvar minorId) (fvars c.fields ++ ihVals))⟩
+  have hSplitLen : ∀ cs ids, (emitBlock.splitIhs cs ids).length = cs.length := by
+    intro cs
+    induction cs with
+    | nil => intro _; rfl
+    | cons _ cs' ihc => intro ids; simp [emitBlock.splitIhs, ihc]
+  have hMinorIdsLen : minorIds.length = cas.length := allocate_length cas fresh3
+  have hIhPerLen : ihIdsPer.length = cas.length := hSplitLen cas (ihIdsFlat.map (·.1))
+  have hMinorDataLen : minorData.length = cas.length := by
+    simp [minorData, List.length_zip, hMinorIdsLen, hIhPerLen]
+  have hCasLen : cas.length = t.ctors.length := by
+    have := congrArg List.length hCasNames; simpa using this
+  have hTyOfCtor0 : ∀ d ∈ minorData, (tyOfCtor d.2.1.name == 0) = true := by
+    intro d _
+    dsimp only [tyOfCtor, List.zipIdx, List.find?]
+    cases hAny : cas.any (fun x => x.name == d.2.1.name) <;> simp
+  have hRulesEq : (minorData.filter (fun d => tyOfCtor d.2.1.name == 0)).map mkRule = minorData.map mkRule := by
+    have hFilt : minorData.filter (fun d => tyOfCtor d.2.1.name == 0) = minorData :=
+      List.filter_eq_self.mpr hTyOfCtor0
+    rw [hFilt]
+  let rules := minorData.map mkRule
+  let ri : RecInfo := ⟨t.name, blk.nparams, 1, cas.length, idx.length, rules, !smallOnly⟩
+  let major := majors[0]?.map (·.1) |>.getD 0
+  let recTy := Expr.mkPis (head ++ idx ++ [(major, majorTy ⟨t, idx, level, cas⟩)])
+    (Expr.mkApps (motiveOf 0) (fvars idx ++ [.fvar major]))
+  let recEntry : ConstInfo := ⟨t.recName, recLps, recTy, .recursor ri⟩
+  let indInfo : IndInfo :=
+    ⟨blk.nparams, idx.length, cas.map (·.name), blk.types.map (·.name),
+      ctorsAll.any (fun c => c.kinds.any (· != .plain)), level,
+      match (generalizing := false) cas, (cert'.fieldLvls[0]?).getD [] with
+      | [_], [ls] => ls.map Level.isZero
+      | _, _ => []⟩
+  let indEntry : ConstInfo := ⟨t.name, blk.lparams, t.type, .induct indInfo⟩
+  let ctorEntries : List ConstInfo := cas.zipIdx.map (fun ci =>
+    ⟨ci.1.name, blk.lparams, ci.1.type, .ctor t.name ci.2 blk.nparams ci.1.fields.length⟩)
+  have hEntriesShape : entries = (indEntry :: ctorEntries) ++ [recEntry] := by
+    rw [hEnt]
+    unfold emitBlock
+    simp only [List.zipIdx, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+    change indEntry :: ctorEntries ++ [⟨t.recName, recLps, recTy,
+      .recursor ⟨t.name, blk.nparams, 1, cas.length, idx.length,
+        (minorData.filter (fun d => tyOfCtor d.2.1.name == 0)).map mkRule, !smallOnly⟩⟩] =
+      indEntry :: ctorEntries ++ [recEntry]
+    rw [hRulesEq]
+  -- Extract strict monotonicity from `customIdsValid t = true`:
+  simp only [customIdsValid, Bool.and_eq_true, decide_eq_true_eq, strictlyIncreasingIds] at hIds
+  obtain ⟨_, hNameLtRec, hRecLtCtors⟩ := hIds
+  have hCtorGtRec : ∀ nm ∈ t.ctors.map (·.1), t.recName < nm :=
+    strictlyIncreasingIds_gt t.recName (t.ctors.map (·.1)) hRecLtCtors
+  have hCtorsNodup : (t.ctors.map (·.1)).Nodup :=
+    strictlyIncreasingIds_nodup t.recName (t.ctors.map (·.1)) hRecLtCtors
+  -- Prove `env'.find? t.recName = some recEntry`:
+  let env' : Env := { env with consts := entries ++ env.consts }
+  have hRecFind : env'.find? t.recName = some recEntry := by
+    dsimp only [env', Env.find?]
+    rw [hEntriesShape, List.append_assoc, List.cons_append]
+    have hPreFalse : ∀ ci ∈ (indEntry :: ctorEntries), (ci.name == t.recName) = false := by
+      intro ci hci
+      rw [beq_eq_false_iff_ne]
+      rcases List.mem_cons.mp hci with rfl | hcm
+      · dsimp only [indEntry]; omega
+      · obtain ⟨⟨c, k⟩, hmem, rfl⟩ := List.mem_map.mp hcm
+        have hcmem : c ∈ cas := mem_of_mem_zipIdx cas 0 hmem
+        have hnmMem : c.name ∈ t.ctors.map (·.1) := hCasNames ▸ List.mem_map_of_mem hcmem
+        have hlt := hCtorGtRec c.name hnmMem
+        dsimp only; omega
+    have hSkip := list_find?_append_tail (fun ci : ConstInfo => ci.name == t.recName)
+      (indEntry :: ctorEntries) (recEntry :: env.consts) hPreFalse
+    simp only [List.cons_append] at hSkip
+    simp only [List.singleton_append]
+    rw [hSkip]
+    simp [List.find?, recEntry]
+  -- Prove `ri.rules.map (·.ctor) = t.ctors.map (·.1)` (hence `Nodup`!):
+  have hRuleCtors : rules.map (·.ctor) = cas.map (·.name) := by
+    have hZipFst : (minorIds.zip ihIdsPer).map Prod.fst = minorIds :=
+      List.map_fst_zip (by omega)
+    have hZipSnd : (minorIds.zip ihIdsPer).map (fun mi => mi.1.2) = cas := by
+      have h1 : (minorIds.zip ihIdsPer).map (fun mi => mi.1.2) =
+          ((minorIds.zip ihIdsPer).map Prod.fst).map Prod.snd := by
+        rw [List.map_map]; rfl
+      rw [h1, hZipFst]
+      exact allocate_map_snd cas fresh3
+    have hMapName := congrArg (List.map CtorAn.name) hZipSnd
+    rw [List.map_map] at hMapName
+    dsimp only [rules, minorData, mkRule]
+    rw [List.map_map, List.map_map]
+    exact hMapName
+  have hRulesNodup : (rules.map (·.ctor)).Nodup := by
+    rw [hRuleCtors, hCasNames]; exact hCtorsNodup
+  refine ⟨t, a, recEntry, ri, hTys, hAn, hEnt,
+    by rw [hEntriesShape]; simp, rfl, rfl, rfl, rfl, rfl, hCasLen,
+    by simp [ri, rules, hMinorDataLen, hCasLen], hRecFind, ?_⟩
+  intro r hr
+  have hrM : r < minorData.length := by simpa [ri, rules] using hr
+  let d := minorData[r]'hrM
+  have hrrEq : ri.rules[r]'hr = mkRule d := by
+    simp [ri, rules, d]
+  have hRuleFind : ri.rules.find? (fun rule => rule.ctor == (ri.rules[r]'hr).ctor) = some (ri.rules[r]'hr) :=
+    list_find?_of_map_nodup RecRule.ctor rules r hr hRulesNodup
+  let recs := (d.2.1.fields.zip d.2.1.kinds).filterMap (fun fk =>
+    match fk.2 with
+    | .recur m ys idx' => some (fk.1.1, m, ys, idx')
+    | .plain => none)
+  let ihVals := (d.2.2.2.zip recs).map (fun ir =>
+    let (_, f, m, ys, idx') := ir
+    Expr.mkLams ys (Expr.mkApps (.const (recOf m) recLvls)
+      (fvars head ++ idx' ++ [Expr.mkApps (.fvar f) (fvars ys)])))
+  refine ⟨d.2.1, d.1, head, ihVals, by rw [hrrEq], by rw [hrrEq], by rw [hrrEq], hRuleFind, ?_⟩
+  intro lps Γ us cus pre cargs extra hUsLen hPreLen hCargsLen
+  have hRecInfo : env'.recInfo? t.recName = some (recEntry.lparams, ri) := by
     unfold Env.recInfo?
     rw [hRecFind]
-    rcases recEntry with ⟨nm, rlps, rty, rk⟩
-    simp only at hRecKind
-    subst hRecKind
-    rfl
-  exact DefEq.iota hRecInfo hRule hUsLen hPreLen hCargsLen
+  exact DefEq.iota hRecInfo hRuleFind hUsLen hPreLen hCargsLen
+
+/-- **Mutant-RHS Negative Tooth (`tooth_mutated_recursor_rhs_rejected`):**
+For a valid custom inductive (`CustomNat`), mutating the emitted `RecRule.rhs` to any distinct
+expression `badRhs` provably disagrees with the unique rule synthesized by `checkCustomInductive`,
+confirming `recursorSynth_iota_sound` binds the actual emitted rule rather than an arbitrary `hRule`. -/
+theorem tooth_mutated_recursor_rhs_rejected (env : Env) :
+    let natId  := customIndConstIdBase + 40
+    let recId  := customIndConstIdBase + 41
+    let zeroId := customIndConstIdBase + 42
+    let succId := customIndConstIdBase + 43
+    let blk : IndBlock :=
+      ⟨[], 0, [⟨natId, .sort (.succ .zero),
+        [(zeroId, .const natId []),
+         (succId, .forallE (.const natId []) (.const natId []))],
+        recId⟩]⟩
+    let cert : IndCert := ⟨[], [[[], [.succ .zero]]]⟩
+    ∃ entries steps t a recEntry ri,
+      checkCustomInductive blk cert = some (entries, steps) ∧
+      blk.types = [t] ∧
+      analyzeBlock env blk ⟨steps, cert.fieldLvls⟩ = some a ∧
+      recEntry ∈ entries ∧
+      recEntry.kind = .recursor ri ∧
+      ∀ (hr : 0 < ri.rules.length) (badRhs : Expr),
+        badRhs ≠ (ri.rules[0]'hr).rhs →
+        ri.rules.find? (fun r => r.ctor == zeroId) ≠ some ⟨zeroId, 0, badRhs⟩ := by
+  intro natId recId zeroId succId blk cert
+  have hOk : checkCustomInductive blk cert =
+      some (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+        ⟨[], .succ .zero,
+          [⟨⟨natId, .sort (.succ .zero),
+            [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+            [], .succ .zero,
+            [⟨zeroId, .const natId [], [], [], []⟩,
+             ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+          1⟩,
+        [[[], [[]]]]) := by decide
+  obtain ⟨t, a, recEntry, ri, hTys, hAn, hEnt, hMem, hName, hKind, _, _, _, _, hLen, _, hRules⟩ :=
+    recursorSynth_iota_sound env blk cert _ _ hOk
+  refine ⟨_, _, t, a, recEntry, ri, hOk, hTys, hAn, hMem, hKind, ?_⟩
+  intro hr badRhs hne hBad
+  obtain ⟨_, _, _, _, _, _, _, hFind0, _⟩ := hRules 0 hr
+  have hZero : (ri.rules[0]'hr).ctor = zeroId := by
+    have hEqRec : recEntry =
+        (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+          ⟨[], .succ .zero,
+            [⟨⟨natId, .sort (.succ .zero),
+              [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+              [], .succ .zero,
+              [⟨zeroId, .const natId [], [], [], []⟩,
+               ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+            1⟩)[3]'(by decide) := by
+      have htEq : t.recName = recId := by
+        simp only [blk, List.cons.injEq, and_true] at hTys
+        rw [← hTys]
+      rw [htEq] at hName
+      change recEntry ∈
+        (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+          ⟨[], .succ .zero,
+            [⟨⟨natId, .sort (.succ .zero),
+              [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+              [], .succ .zero,
+              [⟨zeroId, .const natId [], [], [], []⟩,
+               ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+            1⟩) at hMem
+      have hMem4 : recEntry = (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+          ⟨[], .succ .zero,
+            [⟨⟨natId, .sort (.succ .zero),
+              [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+              [], .succ .zero,
+              [⟨zeroId, .const natId [], [], [], []⟩,
+               ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+            1⟩)[0]'(by decide) ∨
+        recEntry = (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+          ⟨[], .succ .zero,
+            [⟨⟨natId, .sort (.succ .zero),
+              [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+              [], .succ .zero,
+              [⟨zeroId, .const natId [], [], [], []⟩,
+               ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+            1⟩)[1]'(by decide) ∨
+        recEntry = (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+          ⟨[], .succ .zero,
+            [⟨⟨natId, .sort (.succ .zero),
+              [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+              [], .succ .zero,
+              [⟨zeroId, .const natId [], [], [], []⟩,
+               ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+            1⟩)[2]'(by decide) ∨
+        recEntry = (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+          ⟨[], .succ .zero,
+            [⟨⟨natId, .sort (.succ .zero),
+              [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+              [], .succ .zero,
+              [⟨zeroId, .const natId [], [], [], []⟩,
+               ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+            1⟩)[3]'(by decide) := by
+        obtain ⟨idxE, hIdxLt, hIdxEq⟩ := List.getElem_of_mem hMem
+        have hLen4 : (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+          ⟨[], .succ .zero,
+            [⟨⟨natId, .sort (.succ .zero),
+              [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+              [], .succ .zero,
+              [⟨zeroId, .const natId [], [], [], []⟩,
+               ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+            1⟩).length = 4 := by decide
+        rcases idxE with _ | _ | _ | _ | k
+        · exact Or.inl hIdxEq.symm
+        · exact Or.inr (Or.inl hIdxEq.symm)
+        · exact Or.inr (Or.inr (Or.inl hIdxEq.symm))
+        · exact Or.inr (Or.inr (Or.inr hIdxEq.symm))
+        · omega
+      rcases hMem4 with rfl | rfl | rfl | hEq3
+      · exact absurd hName (by decide)
+      · exact absurd hName (by decide)
+      · exact absurd hName (by decide)
+      · exact hEq3
+    rw [hEqRec] at hKind
+    let expectedRec : RecInfo := match (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+        ⟨[], .succ .zero,
+          [⟨⟨natId, .sort (.succ .zero),
+            [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+            [], .succ .zero,
+            [⟨zeroId, .const natId [], [], [], []⟩,
+             ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+          1⟩)[3]'(by decide) with
+      | ⟨_, _, _, .recursor r⟩ => r
+      | _ => default
+    have hRiEq : ri = expectedRec := by
+      dsimp only [expectedRec]
+      cases hk : (emitBlock blk ⟨[[[], [[]]]], [[[], [.succ .zero]]]⟩
+        ⟨[], .succ .zero,
+          [⟨⟨natId, .sort (.succ .zero),
+            [(zeroId, .const natId []), (succId, .forallE (.const natId []) (.const natId []))], recId⟩,
+            [], .succ .zero,
+            [⟨zeroId, .const natId [], [], [], []⟩,
+             ⟨succId, .forallE (.const natId []) (.const natId []), [(0, .const natId [])], [.recur 0 [] []], []⟩]⟩],
+          1⟩)[3]'(by decide) with
+      | mk nm lps ty kd =>
+        rw [hk] at hKind
+        cases kd <;> simp at hKind
+        exact hKind.symm
+    subst hRiEq
+    exact (by decide : (expectedRec.rules[0]'(by decide)).ctor = zeroId)
+  rw [hZero] at hFind0
+  rw [hFind0] at hBad
+  simp only [Option.some.injEq] at hBad
+  exact hne (congrArg RecRule.rhs hBad).symm
 
 /-! ## 3. Adversarial Negative Exploit Teeth (`#assert_std_axioms`) -/
 
@@ -2125,7 +3106,6 @@ def zlIndExprPosSrc : SemSrc := SP.region 18 "ind_expr_pos" 1 do
   let m8 ← SP.const 0xFF#64
   let m12 ← SP.const 0xFFF#64
   let m32 ← SP.const 0xFFFFFFFF#64
-  let cBase ← SP.const customIndConstIdBaseBv
   let a0 ← SP.arg0
   let ctxPtr ← SP.arg1
   let exprIdx ← SP.and a0 m32
@@ -2153,7 +3133,9 @@ def zlIndExprPosSrc : SemSrc := SP.region 18 "ind_expr_pos" 1 do
   let tag ← SP.and ew m8
   let (ch1, ch2) ← sp32 kids
   let (ch3, d2) ← sp32 aux
-  -- `mode = 0` (`IND_FREE`): ban `OpaqueSubterm (10)` and any const/proj `>= customIndConstIdBase`!
+  -- `mode = 0` (`IND_FREE`): ban `OpaqueSubterm (10)` and any const/proj `>= indId`
+  -- (permits references to previously verified custom blocks `< indId` while forbidding
+  -- this block's own `indId`, `recId`, constructors, and any unapproved IDs `>= indId`!).
   reqLtWhen m0 tag (← SP.const 10#64)
   let t3 ← SP.eq tag (← SP.const 3#64)
   let t4 ← SP.eq tag (← SP.const 4#64)
@@ -2161,7 +3143,7 @@ def zlIndExprPosSrc : SemSrc := SP.region 18 "ind_expr_pos" 1 do
   let t6 ← SP.eq tag (← SP.const 6#64)
   let t7 ← SP.eq tag (← SP.const 7#64)
   let t9 ← SP.eq tag (← SP.const 9#64)
-  reqLtWhen (← SP.and m0 (← SP.or t3 t9)) d1 cBase
+  reqLtWhen (← SP.and m0 (← SP.or t3 t9)) d1 indId
   let rec1_0 ← SP.and m0 (← SP.or (← SP.or (← SP.or t4 t5) (← SP.or t6 t7)) t9)
   let rec2_0 ← SP.and m0 (← SP.or (← SP.or t4 t5) (← SP.or t6 t7))
   let rec3_0 ← SP.and m0 t7
@@ -3175,10 +4157,14 @@ end PanZk.ZkLean.InductiveKernelCheck
   PanZk.ZkLean.InductiveKernelCheck.level_isZero_iff_swar128IsZero
   PanZk.ZkLean.InductiveKernelCheck.level_isNeverZero_iff_swar128IsNeverZero
   PanZk.ZkLean.InductiveKernelCheck.swar60Max_pack10x6
+  PanZk.ZkLean.InductiveKernelCheck.swar128MaxBitwise_eq_swar128Max
+  PanZk.ZkLean.InductiveKernelCheck.swar128SuccBitwise_eq_swar128Succ
+  PanZk.ZkLean.InductiveKernelCheck.swar128ImaxBitwise_eq_swar128Imax
   PanZk.ZkLean.InductiveKernelCheck.checkStrictPosFuel_sound_posField
   PanZk.ZkLean.InductiveKernelCheck.inductiveCheck_strict_positivity_sound
   PanZk.ZkLean.InductiveKernelCheck.inductiveCheck_prop_large_elim_guard_sound
   PanZk.ZkLean.InductiveKernelCheck.recursorSynth_iota_sound
+  PanZk.ZkLean.InductiveKernelCheck.tooth_mutated_recursor_rhs_rejected
   PanZk.ZkLean.InductiveKernelCheck.tooth_nonpositive_inductive_bad_rejected
   PanZk.ZkLean.InductiveKernelCheck.tooth_prop_two_ctor_large_elim_rejected
   PanZk.ZkLean.InductiveKernelCheck.tooth_universe_bump_smuggling_rejected

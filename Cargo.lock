@@ -1736,7 +1736,11 @@ dependencies = [
  "dreggference-node",
  "dreggference-sdk",
  "dreggference-wire",
+ "dsig-binfield",
+ "dsig-dark-coord",
  "dsig-field",
+ "dsig-lattice-pcs",
+ "dsig-realcrypto",
  "dsig-slab",
  "dsig-solana-wire",
  "ed25519-dalek 2.2.0",
@@ -1746,6 +1750,7 @@ dependencies = [
  "p256 0.13.2",
  "panzk-passkey",
  "panzk-passkey-wasm",
+ "panzk-zktls",
  "panzk-zkvm",
  "qsag-accel",
  "qsag-core",
@@ -1783,13 +1788,18 @@ dependencies = [
 name = "dreggference-sdk"
 version = "0.1.0"
 dependencies = [
+ "dark-pouw",
  "dragons-breath-condenser",
  "dragons-breath-core",
+ "dregg-onion",
  "dreggference-node",
  "dreggference-wire",
+ "dsig-binfield",
  "dsig-dark-coord",
  "dsig-field",
  "dsig-realcrypto",
+ "dsig-sheetpan",
+ "dsig-slab",
  "dsig-solana-sbf",
  "dsig-solana-wire",
  "ed25519-dalek 2.2.0",
@@ -3855,6 +3865,7 @@ dependencies = [
  "dsig-twist",
  "getrandom 0.2.17",
  "panzk-zktls",
+ "panzk-zkvm",
  "qsag-cred",
 ]
 

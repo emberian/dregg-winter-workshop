@@ -184,7 +184,7 @@ fn expected_goal(
 /// else. In particular the declaration is not an entry of its own environment, so no certificate
 /// against this root can cite the statement it claims to prove.
 fn prefix_env(file: &LeanExportFile, decl_name: &str, lvls: &[u64]) -> HolographicExportEnv {
-    let env = HolographicExportEnv::from_export_prefix_for_target(file, decl_name, lvls)
+    let env = HolographicExportEnv::from_trusted_lean_export_prefix_for_target(file, decl_name, lvls)
         .unwrap_or_else(|e| panic!("prefix environment before {decl_name} failed: {e:?}"));
     assert!(
         env.const_id(decl_name).is_none(),
@@ -475,7 +475,7 @@ fn run_regime1b_reflective_lrat(
 
         let tlv0 = Instant::now();
         bundle
-            .verify(
+            .verify_conditional(
                 &env_root,
                 &want_goal,
                 standalone_run.stmt_digest,
@@ -857,7 +857,7 @@ fn run_regime3b_full_cone(
         ],
     );
     let t_env0 = Instant::now();
-    let full_env = HolographicExportEnv::from_export(file).expect("build full HolographicExportEnv");
+    let full_env = HolographicExportEnv::from_trusted_lean_export(file).expect("build full HolographicExportEnv");
     let full_env_ms = t_env0.elapsed().as_secs_f64() * 1e3;
     println!(
         "  whole-file env : entries={} build={full_env_ms:.2} ms (for scale only: each declaration below gets its own prefix environment)",
@@ -905,7 +905,7 @@ fn run_regime3b_full_cone(
                     let selected = !skip_prove
                         && (cold_prove_all
                             || (cold_prove_sample > 0 && (i % sample_stride == 0 || i + 1 == to_check.len())));
-                    let res = match HolographicExportEnv::from_export_prefix_for_target(file, name, lvls)
+                    let res = match HolographicExportEnv::from_trusted_lean_export_prefix_for_target(file, name, lvls)
                         .and_then(|env| {
                             ZoleanDerivationCompiler::compile_poly_theorem_with_options(
                                 &env, file, name, lvls, None, false,

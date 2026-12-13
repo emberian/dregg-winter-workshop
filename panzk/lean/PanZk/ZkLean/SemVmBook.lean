@@ -24,8 +24,9 @@ proof-carrying `.zolean` theorem certificates native inside `sem_vm`:
    with zero `native_decide` trust extension and strict `status = 0` (`SemOutcome.Ok`) gating.
 4. **Multi-ZKP Bus-Port Theorem Linking (`ModusPonens` over `DRGLINK/BUS/v1`):**
    Links private proof witnesses across separate `.zolean` ZKPs via salted 48-byte
-   `TurboShake12("DRGLINK/BUS/v1" || ...)` commitments (`modusPonens_busLink_sound`).
-5. **Narrow Ragged `zkLeanSemBook` (16 Regions) & Universal Rule-Hiding `zkHolSemBook` (8 Regions):**
+   `TurboShake12("DRGLINK/BUS/v1" || ...)` commitments (`modusPonens_busLink48_sound_on`,
+   non-vacuous trace-scoped `SpongeInjOn` / `CollisionAmong` security).
+5. **Narrow Ragged `zkLeanSemBook` (24 Regions) & Universal Rule-Hiding `zkHolSemBook` (12 Regions):**
    Compiled directly by `SemVmRegionsEmit.SemReg.compile` into canonical `SVB6` `.sembook` artifacts
    with narrow specialized lanes (`R_eq_struct` = `27` words vs `284` words/fact in `SlabEmit.lean`
    — `10.5×` shrink!, and universal `zkhol_semvm.sembook` vs `7.97 MB` unrolled `zkhol_upgrade.slbc`).
@@ -149,6 +150,8 @@ theorem block64_eq {a b : Block64} (h : a = b) :
   subst h
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-- Legacy compatibility shim under the uninhabited `SpongeCollisionFree H` predicate.
+Do NOT cite as security evidence; use `SpongeInjOn.hashPair_inj` instead. -/
 theorem hashPair_inj {H : Sponge64} (hH : SpongeCollisionFree H) {a₁ b₁ a₂ b₂ : Hash256}
     (heq : hashPair H a₁ b₁ = hashPair H a₂ b₂) : a₁ = a₂ ∧ b₁ = b₂ := by
   obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩ := block64_eq (hH _ _ heq)
@@ -313,7 +316,7 @@ private theorem hash256_ext {x y : Hash256}
   simp only at h0 h1 h2 h3
   subst h0 h1 h2 h3; rfl
 
-theorem lvlHash_inj {H : Sponge64} (hH : SpongeCollisionFree H) :
+private theorem lvlHash_inj {H : Sponge64} (hH : SpongeCollisionFree H) :
     ∀ {l₁ l₂ : Level}, levelBounded64 l₁ → levelBounded64 l₂ → lvlHash H l₁ = lvlHash H l₂ → l₁ = l₂
   | .zero, .zero, _, _, _ => rfl
   | .succ u₁, .succ u₂, hb1, hb2, heq => by
@@ -342,7 +345,7 @@ theorem lvlHash_inj {H : Sponge64} (hH : SpongeCollisionFree H) :
     dsimp only at h1
     exact absurd h1 (by decide)
 
-theorem lvlListHash_inj {H : Sponge64} (hH : SpongeCollisionFree H) :
+private theorem lvlListHash_inj {H : Sponge64} (hH : SpongeCollisionFree H) :
     ∀ {us₁ us₂ : List Level}, (∀ u ∈ us₁, levelBounded64 u) → (∀ u ∈ us₂, levelBounded64 u) →
       lvlListHash H us₁ = lvlListHash H us₂ → us₁ = us₂
   | [], [], _, _, _ => rfl
@@ -432,7 +435,8 @@ private theorem exprHash_tag_eq {H : Sponge64} (hH : SpongeCollisionFree H) (env
   have := congrArg (fun w : BitVec 64 => w.toNat % 256) hw
   simpa only [exprSummaryWord_tag_mod] using this
 
-/-- **Collision-resistant canonical AST injectivity of `exprHash` (Fable `T3`).** -/
+/-- Legacy compatibility shim under the uninhabited `SpongeCollisionFree H` predicate.
+Do NOT cite as security evidence; use `SemVmBookSound.exprHash_inj_on` instead. -/
 theorem exprHash_inj {H : Sponge64} (hH : SpongeCollisionFree H) (env : Env) :
     ∀ {e₁ e₂ : Expr}, exprBounded64 e₁ → exprBounded64 e₂ → exprHash H env e₁ = exprHash H env e₂ → e₁ = e₂
   | .bvar i₁, .bvar i₂, hb1, hb2, heq => by
@@ -576,49 +580,9 @@ theorem merkleClimb_mask_high (H : Sponge64) :
     simp only [merkleClimb, hmod, hdiv]
     exact merkleClimb_mask_high H rest _ (idx / 2) hge_half hlt_half
 
-private theorem list_snoc_of_ne_nil {α : Type} :
-    ∀ (xs : List α), xs ≠ [] → ∃ init last, xs = init ++ [last]
-  | [], h => absurd rfl h
-  | [x], _ => ⟨[], x, rfl⟩
-  | x :: y :: zs, _ =>
-    let ⟨init, last, h⟩ := list_snoc_of_ne_nil (y :: zs) (by simp)
-    ⟨x :: init, last, by simp [h]⟩
-
-/-- **Soundness of `merkleClimb` (`R_1` / `R_2`):**
-Under `SpongeCollisionFree H`, any `(leaf, idx, path)` of length `d` with `idx < 2^d` whose
-`merkleClimb` equals `tree.root` authenticates the exact leaf `tree.getLeaf idx`. -/
-theorem merkleClimb_sound {H : Sponge64} (hH : SpongeCollisionFree H) :
-    ∀ {d : Nat} (tree : MerkleTree H d) (leaf : Hash256) (idx : Nat) (path : List Hash256),
-      path.length = d → idx < 2 ^ d → merkleClimb H leaf idx path = tree.root →
-      leaf = tree.getLeaf idx
-  | 0, .leaf h, leaf, _, path, hlen, _, heq => by
-    cases path with
-    | nil => exact heq
-    | cons _ _ => simp at hlen
-  | d + 1, .branch l r, leaf, idx, path, hlen, hidx, heq => by
-    have hne : path ≠ [] := by intro hp; rw [hp] at hlen; simp at hlen
-    obtain ⟨p₁, topSib, rfl⟩ := list_snoc_of_ne_nil path hne
-    have hp1 : p₁.length = d := by
-      simp only [List.length_append, List.length_singleton] at hlen; omega
-    rw [merkleClimb_append, hp1] at heq
-    simp only [merkleClimb, MerkleTree.root, MerkleTree.getLeaf] at heq ⊢
-    have hpow : 2 ^ (d + 1) = 2 * 2 ^ d := by rw [Nat.pow_succ, Nat.mul_comm]
-    have hpos : 0 < 2 ^ d := Nat.two_pow_pos d
-    by_cases hlt : idx < 2 ^ d
-    · have hdiv0 : idx / 2 ^ d = 0 := Nat.div_eq_of_lt hlt
-      simp only [hdiv0, Nat.zero_mod, ↓reduceIte, hlt] at heq ⊢
-      exact merkleClimb_sound hH l leaf idx p₁ hp1 hlt (hashPair_inj hH heq).1
-    · have hge : 2 ^ d ≤ idx := Nat.le_of_not_lt hlt
-      have hsub : idx - 2 ^ d < 2 ^ d := by rw [hpow] at hidx; omega
-      have hdiv1 : idx / 2 ^ d = 1 := by
-        rw [Nat.div_eq_sub_div hpos hge, Nat.div_eq_of_lt hsub]
-      simp only [hdiv1, show ¬ (1 % 2 = 0) by decide, ↓reduceIte, hlt] at heq ⊢
-      have hmid := (hashPair_inj hH heq).2
-      have hge' : idx ≥ 2 ^ p₁.length := by rw [hp1]; exact hge
-      have hidx' : idx < 2 ^ (p₁.length + 1) := by rw [hp1]; exact hidx
-      have hmask := merkleClimb_mask_high H p₁ leaf idx hge' hidx'
-      rw [hp1] at hmask
-      exact merkleClimb_sound hH r leaf (idx - 2 ^ d) p₁ hp1 hsub (hmask.trans hmid)
+-- Note: Soundness of `merkleClimb` (`R_1` / `R_2`) is proved non-vacuously under finite-query
+-- `SpongeInjOn H Q` in `PanZk.ZkLean.SemVmBookSound.merkleClimb_sound_on` (never global
+-- `SpongeCollisionFree H`).
 
 /-! ## 5. Strict Rank Well-Foundedness (Fable `T1` & `T2`), Salted Bus-Port `ModusPonens`, and `ReflectsCode` -/
 
@@ -686,7 +650,7 @@ def busPortCommit256 (H : Sponge64) (schema : BitVec 64) (witness salt : Hash256
   let sh := H (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 4#64)
   hashPair H sh witness
 
-theorem busPortCommit256_inj {H : Sponge64} (hH : SpongeCollisionFree H)
+private theorem busPortCommit256_inj {H : Sponge64} (hH : SpongeCollisionFree H)
     {schema₁ schema₂ : BitVec 64} {w₁ s₁ w₂ s₂ : Hash256}
     (heq : busPortCommit256 H schema₁ w₁ s₁ = busPortCommit256 H schema₂ w₂ s₂) :
     schema₁ = schema₂ ∧ w₁ = w₂ ∧ s₁ = s₂ := by
@@ -694,11 +658,8 @@ theorem busPortCommit256_inj {H : Sponge64} (hH : SpongeCollisionFree H)
   obtain ⟨_, _, hsc, hs0, hs1, hs2, hs3, _⟩ := block64_eq (hH _ _ hsh)
   exact ⟨hsc, hw, hash256_ext hs0 hs1 hs2 hs3⟩
 
-/-- **Multi-ZKP Theorem-to-Theorem Bus-Port Linking (`modusPonens_busLink_sound`):**
-If ZKP #1 proves `.forallE P₁ Q` (`P₁ → Q`, with `Q` locally closed: `Q.bvarRange = 0`) and exports
-`commit₁ = busPortCommit256 H schema (exprHash H env P₁) salt₁`, and ZKP #2 proves `P₂` and exports
-matching `commit₂ = commit₁`, then under `SpongeCollisionFree H`, `P₁ = P₂` and `Q` has a closed
-inhabitant `HasType ⟨env, []⟩ [] (.app pfImp pfHyp) Q`! -/
+/-- Legacy compatibility shim under the uninhabited `SpongeCollisionFree H` predicate.
+Do NOT cite as security evidence; use `modusPonens_busLink48_sound_on` below instead. -/
 theorem modusPonens_busLink_sound {H : Sponge64} (hH : SpongeCollisionFree H)
     (env : Env) (schema : BitVec 64) (P₁ P₂ Q pfImp pfHyp : Expr) (salt₁ salt₂ : Hash256)
     (hb1 : exprBounded64 P₁) (hb2 : exprBounded64 P₂)
@@ -715,27 +676,6 @@ theorem modusPonens_busLink_sound {H : Sponge64} (hH : SpongeCollisionFree H)
   have hinst : Expr.inst1 Q pfHyp = Q := Expr.instAt_of_range_le Q 0 pfHyp (by omega)
   rw [hinst] at happ
   exact ⟨rfl, happ⟩
-
-/-- **Computation <-> Theorem Reflection Soundness (`reflectsCode_upgradeFloor_sound`, Fable `T3`/`T5`):**
-If `R_15: reflect_upgrade` reflects a synthesized runtime term `code` with `isCtorNF env code = true`
-into `codeHash = exprHash H env code` and `R_0: zklean_root` certifies `goal` with
-`exprHash H env goal = exprHash H env (.app (.const floorHead []) code)` and `HasType ⟨env, []⟩ [] pf goal`,
-then `code` is a closed constructor normal form and `∃ pf, HasType ⟨env, []⟩ [] pf (.app (.const floorHead []) code)`. -/
-theorem reflectsCode_upgradeFloor_sound {H : Sponge64} (hH : SpongeCollisionFree H)
-    (env : Env) (floorHead : Nat) (code goal pf : Expr)
-    (hFloorB : floorHead < 2 ^ 64) (hCodeB : exprBounded64 code) (hGoalB : exprBounded64 goal)
-    (hNF : isCtorNF env code = true)
-    (hGoalHash : exprHash H env goal = exprHash H env (.app (.const floorHead []) code))
-    (hTyped : HasType ⟨env, []⟩ [] pf goal) :
-    code.bvarRange = 0 ∧ code.hasFVar = false ∧ isCtorNF env code = true ∧
-      HasType ⟨env, []⟩ [] pf (.app (.const floorHead []) code) := by
-  have hTargetB : exprBounded64 (Expr.app (.const floorHead []) code) :=
-    ⟨⟨hFloorB, fun _ h => nomatch h⟩, hCodeB⟩
-  have hEq : goal = .app (.const floorHead []) code :=
-    exprHash_inj hH env hGoalB hTargetB hGoalHash
-  subst hEq
-  obtain ⟨hc1, hc2, _⟩ := isCtorNF_closed env code hNF
-  exact ⟨hc1, hc2, hNF, hTyped⟩
 
 /-- Salted 48-byte (`384`-bit, tagged `6#64`) `DRGLINK/BUS/v1` commitment computed by
 `R_3: bus_port_chain` (`SemVmBook.lean:979-985`, `panzk-zkvm/src/lib.rs:116-152`). -/
@@ -1671,6 +1611,7 @@ def zlCheckCiteAndCtxSrc : SemSrc := SP.region 8 "check_cite_and_ctx" 1 do
   let openId ← SP.const 2#64
   let openEntId ← SP.const 12#64
   let premId ← SP.const 13#64
+  let lvlListEqId ← SP.const 16#64
   let m8 ← SP.const 0xFF#64
   let m16 ← SP.const 0xFFFF#64
   let advPtr ← SP.arg0
@@ -1707,7 +1648,16 @@ def zlCheckCiteAndCtxSrc : SemSrc := SP.region 8 "check_cite_and_ctx" 1 do
   let (ma, constIdA, _, auxA) ← SP.hashRead isCite eaPtr
   requireEqWhen isCite (← SP.and ma m8) (← SP.const 3#64)
   let (_, ulstA) ← split32 auxA
-  let lAPtr ← SP.call isCite openEntId (← SP.or ulstA (← SP.const 0x100000000#64)) bundlePtr
+  -- Optional canonical closed universe list (`hdr >>> 16 = canonUlst + 1`) for non-canonical
+  -- closed `Const c [max 1 0]` citations: verify `ulstA ≡ canonUlst` via `R_16` and authenticate
+  -- `canonUlst` in `EnvRoot` while emitting the typing/delta/schema fact for original `aField`!
+  let canonUlstP1 ← SP.shr hdr 16
+  let hasCanonUlst ← SP.and isCite (← SP.neZero canonUlstP1)
+  let canonUlst ← SP.subK canonUlstP1 1#64
+  requireEqWhen hasCanonUlst (← SP.shr canonUlst 32) z
+  let _ ← SP.call hasCanonUlst lvlListEqId (← pack32 ulstA canonUlst) bundlePtr
+  let effUlst ← SP.mux hasCanonUlst canonUlst ulstA
+  let lAPtr ← SP.call isCite openEntId (← SP.or effUlst (← SP.const 0x100000000#64)) bundlePtr
   let (lMetaA, _) ← SP.consRead isCite lAPtr
   let (la0, la1, la2, la3) ← SP.hashRead isCite (← SP.addK lAPtr 2#64)
   let lHasParam ← SP.and (← SP.shr lMetaA 8) one
@@ -1719,6 +1669,7 @@ def zlCheckCiteAndCtxSrc : SemSrc := SP.region 8 "check_cite_and_ctx" 1 do
   let (rh0, rh1, rh2, rh3) ← SP.hashRead isCite rawHPtr
   let directCite ← SP.and isCite (← SP.isZero p1Spec)
   let poly ← SP.and isCite (← SP.neZero p1Spec)
+  requireEqWhen poly canonUlstP1 z
   requireEqWhen directCite lHasParam z
   let dirHasUs ← SP.and directCite (← SP.neZero numUs)
   let (ib0, ib1, ib2, ib3) ← hash8 dirHasUs la0 la1 la2 la3 bh0 bh1 bh2 bh3
@@ -2593,7 +2544,8 @@ def zlCheckNatMulSrc : SemSrc := SP.region 14 "check_nat_mul" 2 do
   let (hdr, fw0, fw1, fw2) ← SP.hashRead one advPtr
   let adv4 ← SP.addK advPtr 4#64
   let (_, _, _, ctxP1Spec) ← SP.hashRead one adv4
-  let isMul ← SP.and hdr one
+  requireEq (← SP.shr hdr 1) z
+  let isMul ← SP.bit0 hdr
   requireEq (← SP.and fw0 m8) z
   let myRank ← SP.shr fw0 32
   let (g, _) ← split32 fw1
