@@ -13,6 +13,7 @@ pub mod cce;
 mod circuit;
 pub mod optcert;
 pub mod committee;
+pub mod cuckoo_module_ble;
 pub mod dark_dispatch;
 pub mod dark_fba;
 pub mod gr128_flow_fba;
