@@ -17,12 +17,12 @@ Bridges `PanZk.Zkvm.SemDsl` and arbitrary emitted `SemSrc` programs directly to
    Assigns each `regionId : Nat` a relational specification
    `Spec_r (mem : Heap) (arg0 arg1 : BitVec 64) (carry : List (BitVec 64)) (ret : BitVec 64) : Prop`.
 2. **Certified Read-Only Arena Tables (`CertifiedTable`, `readCertifiedPtrW`):**
-   Formalizes table-tree certification (`cnt ≤ 2 ^ depth`, blocking `TATTLER1` `[C-01]` by
+   Formalizes table-tree certification (`cnt ≤ 2 ^ depth`, blocking `audit1` `[C-01]` by
    construction) together with a negative falsifiability tooth `tooth_c01_uncertified_depth_overflow`.
 3. **Decidable Active Row-0 Anchoring Gate (`checkBookAnchors`, Typed `AnchoredTarget`):**
    Statically verifies unique region IDs, valid costs, single-port chains (`peeksChains`), and
    *unconditionally active* row-0 anchoring across **all** `chainedRegions` (`peeked ++ shiftReaders`)
-   while forbidding unanchored `PointerLink` calls into chained tables — closing `TATTLER1` `[H-02]`
+   while forbidding unanchored `PointerLink` calls into chained tables — closing `audit1` `[H-02]`
    (both unanchored `SOp.peek` producers and dead `en = 0` `callRow0` guards!).
 4. **Dual Modular Verification Engines (`SemBWP` + `sem_bvcgen` & `OpsBWPEnv` + `sop_bvcgen`):**
    - `SemBWP` + `sem_bvcgen`: automatic backward-propagating environment WP over `SemDsl` (`SemM`)
@@ -201,7 +201,7 @@ theorem certifiedTable_of_tree_freeze {mem : Heap} {arrBase : BitVec 64}
 /-- **Negative Tooth (`tooth_c01_uncertified_depth_overflow`):**
 If `cnt ≤ 2 ^ depth` is omitted (`depth = 0, cnt = 2`, so `2 ^ depth = 1 < 2`), a forged heap
 entry at `idx = 1` satisfies `CertifiedTableRange mem 0#64 0 (2 ^ 0) 2` while violating
-`CertifiedTable mem 0#64 2` — mechanizing `TATTLER1` `[C-01]`. -/
+`CertifiedTable mem 0#64 2` — mechanizing `audit1` `[C-01]`. -/
 theorem tooth_c01_uncertified_depth_overflow :
     let forgedHeap : Heap := fun a => if a = 0#64 then (0#64, 42#64) else (0#64, 0xDEAD#64)
     let GoodEntry : Nat → BitVec 64 → Prop := fun _ v => v = 42#64
@@ -384,7 +384,7 @@ def checkBookAnchors (book : SemBook) (entryId : Nat := 0) : Bool :=
   book.srcs.all (fun s => (scanRegionOps chained s).lookupSafe)
 
 /-- Phantom-certified row-0 anchored target handle for `SemDsl`: makes unanchored `SOp.peek`
-(`TATTLER1` `[H-02]`) unrepresentable by typing! -/
+(`audit1` `[H-02]`) unrepresentable by typing! -/
 structure AnchoredTarget (book : SemBook) (entryId : Nat) where
   regionId : Nat
   anchored : activelyRow0Anchored book entryId regionId = true
@@ -1102,7 +1102,7 @@ private theorem ValEnv.get_singleton_ne :
     ∀ (fuel k j : Nat) (x : BitVec 64), j ≠ k → (ValEnv.singleton fuel k x).get j = 0#64
   | 0, _, _, _, _ => rfl
   | _ + 1, 0, 0, _, hne => absurd rfl hne
-  | _ + 1, 0, _ + 1, _, _ => by simp [ValEnv.singleton, ValEnv.get]
+  | _ + 1, 0, j' + 1, _, _ => by by_cases hp : j' % 2 = 0 <;> simp [ValEnv.singleton, ValEnv.get, hp]
   | _ + 1, i + 1, 0, _, _ => by by_cases hp : i % 2 = 0 <;> simp [ValEnv.singleton, ValEnv.get, hp]
   | fuel + 1, i + 1, j' + 1, x, hne => by
     by_cases hpar : j' % 2 = i % 2

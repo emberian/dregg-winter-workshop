@@ -115,8 +115,8 @@ impl Pool5DepthMode {
 
 const _: () = {
     assert!(Pool5DepthMode::ProductionD12.expected_words() == POOL5_DEPTH12_WORDS);
-    assert!(POOL5_DEPTH12_WORDS == 11_982);
-    assert!(Pool5DepthMode::FastD2.expected_words() == 5_082);
+    assert!(POOL5_DEPTH12_WORDS == 11_992);
+    assert!(Pool5DepthMode::FastD2.expected_words() == 5_092);
     assert!(POOL5_MEMO_FIXED_LEN == 151);
 };
 

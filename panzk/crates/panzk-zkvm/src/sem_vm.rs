@@ -5192,14 +5192,14 @@ impl SemVmProgram {
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = BinPcsParams::for_target(layout.committed_vars(), target)
             .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?;
-        let entry = self.entry_layout(false);
+        let entry = load_entry_system(self.root_mode, false);
         let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(&layout, shape)?;
         let field_cos = self.field_cos(&layout, shape)?;
-        let arena_link = self.build_plain_link(LinkKind::Arena, &layout, &entry, shape)?;
-        let hash_link = self.build_plain_link(LinkKind::Hash, &layout, &entry, shape)?;
-        let exec_co = self.exec_plain_link(&layout, &entry, shape)?;
+        let arena_link = self.build_link(LinkKind::Arena, &layout, &entry, shape)?;
+        let hash_link = self.build_link(LinkKind::Hash, &layout, &entry, shape)?;
+        let exec_co = self.exec_link(&layout, &entry, shape)?;
         let wide_cos = self.wide_exec_links(&layout, &entry, shape)?;
         let adjacent_co = self.adjacent_co(&layout, shape)?;
         let perm_co = self.perm_co(&layout, shape)?.filter(|_| !skip_check("perm"));
@@ -5275,7 +5275,7 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
 
         let mut oracles: Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>> = Vec::new();
-        oracles.push(Box::new(dsig_slab::carried_public::ClaimBatchTilingOracle::new(&layout)));
+        oracles.push(Box::new(OwnedTilingOracle::new(layout)));
         if perm_advice.is_some() {
             oracles.push(Box::new(dsig_slab::carried_public::KeccakThetaRhoPiOracle::new()));
             oracles.push(Box::new(dsig_slab::carried_public::KeccakIotaOracle::new()));
@@ -5314,17 +5314,17 @@ impl SemVmProgram {
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = BinPcsParams::for_target(layout.committed_vars(), target)
             .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?;
-        let entry = self.entry_layout(false);
+        let entry = load_entry_system(self.root_mode, false);
         let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(&layout, shape)?;
         let region_ids = regions_co.matrix_ids();
         let tiling_oracle = dsig_slab::carried_public::ClaimBatchTilingOracle::new(&layout);
-        let tiling_id = tiling_oracle.matrix_id();
+        let tiling_id = dsig_slab::carried_public::PublicMatrixOracle::matrix_id(&tiling_oracle);
         let field_cos = self.field_cos(&layout, shape)?;
-        let arena_link = self.build_plain_link(LinkKind::Arena, &layout, &entry, shape)?;
-        let hash_link = self.build_plain_link(LinkKind::Hash, &layout, &entry, shape)?;
-        let exec_co = self.exec_plain_link(&layout, &entry, shape)?;
+        let arena_link = self.build_link(LinkKind::Arena, &layout, &entry, shape)?;
+        let hash_link = self.build_link(LinkKind::Hash, &layout, &entry, shape)?;
+        let exec_co = self.exec_link(&layout, &entry, shape)?;
         let wide_cos = self.wide_exec_links(&layout, &entry, shape)?;
         let adjacent_co = self.adjacent_co(&layout, shape)?;
         let perm_co = self.perm_co(&layout, shape)?.filter(|_| !skip_check("perm"));
@@ -5412,7 +5412,7 @@ impl SemVmProgram {
         }
 
         let mut oracles: Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>> = Vec::new();
-        oracles.push(Box::new(tiling_oracle));
+        oracles.push(Box::new(OwnedTilingOracle::new(layout.clone())));
         if perm_co.is_some() {
             oracles.push(Box::new(dsig_slab::carried_public::KeccakThetaRhoPiOracle::new()));
             oracles.push(Box::new(dsig_slab::carried_public::KeccakIotaOracle::new()));
@@ -5678,7 +5678,7 @@ impl SemVmProgram {
         let batch_offset_c = batch_q.as_ref().map_or(BinExt::ZERO, |q| q.value);
 
         // Compute `batch_init_claim_c` and `batch_weight_at_rho` directly by replaying the 5-line constant recurrence:
-        let (_, _, _) = (&tiling_oracle, &batch_q);
+        let (_, _) = (&tiling_oracle, &batch_q);
         // Squeeze `gamma` came from `sq_before_cb` words `0..5` — we also compute `final_c` in caller from `tap.squeezed[sq_before_cb][0..5]`,
         // or directly from a 4-line clone before `verify_claim_batch_hidden`? NEVER clone `t` inside `with_duplex_tap`!
         // Instead, compute `final_c` from `(gamma_sq_idx = sq_before_cb)` OR let caller read `tap.squeezed[sq_before_cb]`!
@@ -5762,6 +5762,46 @@ impl SemVmProgram {
     }
 }
 
+/// Owned wrapper around [`dsig_slab::carried_public::ClaimBatchTilingOracle`] so deferred
+/// verification helpers can return a boxed oracle without borrowing a transient local [`Layout`].
+struct OwnedTilingOracle {
+    layout: Layout,
+    matrix_id: BinDigest,
+}
+
+impl OwnedTilingOracle {
+    fn new(layout: Layout) -> Self {
+        let matrix_id = dsig_slab::carried_public::PublicMatrixOracle::matrix_id(
+            &dsig_slab::carried_public::ClaimBatchTilingOracle::new(&layout),
+        );
+        Self { layout, matrix_id }
+    }
+}
+
+impl dsig_slab::carried_public::PublicMatrixOracle for OwnedTilingOracle {
+    fn matrix_id(&self) -> BinDigest {
+        self.matrix_id
+    }
+
+    fn kind(&self) -> dsig_slab::carried_public::PublicMatrixKind {
+        dsig_slab::carried_public::ClaimBatchTilingOracle::new(&self.layout).kind()
+    }
+
+    fn eval(&self, point: &[BinExt]) -> BinExt {
+        dsig_slab::carried_public::ClaimBatchTilingOracle::new(&self.layout).eval(point)
+    }
+
+    fn prove_fold_sumcheck(
+        &self,
+        points: &[&[BinExt]],
+        alphas: &[BinExt],
+        t: &mut BinTranscript,
+    ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+        dsig_slab::carried_public::ClaimBatchTilingOracle::new(&self.layout)
+            .prove_fold_sumcheck(points, alphas, t)
+    }
+}
+
 /// Prover-side deferred public-matrix advice for [`SemVmProgram::verify_binpcs_deferred`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemVmDeferredAdvice {
@@ -5783,6 +5823,7 @@ pub(crate) struct ExtractedCoprocessorStep {
 #[derive(Clone, Debug)]
 pub(crate) struct ExtractedChildZkTrace {
     pub uniform_plan: dsig_binfield::pcs::uniform::UniformPlan,
+    #[allow(dead_code)]
     pub num_masks: usize,
     pub stmt_total_words: usize,
     pub a_params_off: usize,

@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinDigest, BinExt, GF2_64};
-use dsig_field::Field;
 use dsig_field::keccak::keccak_p;
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
@@ -285,11 +284,14 @@ pub struct GigacircuitTreeProof {
 }
 
 fn shard_twist_layout(num_slots: usize, num_ops: usize) -> Result<( usize, usize, TwistParams, Layout ), DagPcdError> {
-    let log_k = (num_slots.max(4)).next_power_of_two().trailing_zeros() as usize;
-    let log_t = (num_ops.max(4)).next_power_of_two().trailing_zeros() as usize;
+    let log_k = (num_slots.max(16)).next_power_of_two().trailing_zeros() as usize;
+    let log_t = (num_ops.max(16)).next_power_of_two().trailing_zeros() as usize;
     let tp = twist_params(log_k, log_t)
         .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("twist params: {e:?}"))))?;
-    let segs = twist_segments(&tp, "ram");
+    let segs: Vec<(String, usize)> = twist_segments(&tp)
+        .iter()
+        .map(|(s, v)| (format!("ram/{s}"), *v))
+        .collect();
     let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
     let layout = Layout::new(&seg_refs)
         .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("twist layout: {e:?}"))))?;
@@ -828,7 +830,10 @@ impl GigacircuitSparseRamSharder {
             }
             let tp = twist_params(leaf.log_k, leaf.log_t)
                 .map_err(|e| DagPcdError::SemVm(SemVmError::Opening(format!("{e:?}"))))?;
-            let segs = twist_segments(&tp, "ram");
+            let segs: Vec<(String, usize)> = twist_segments(&tp)
+                .iter()
+                .map(|(s, v)| (format!("ram/{s}"), *v))
+                .collect();
             let seg_refs: Vec<(&str, usize)> = segs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
             let layout = Layout::new(&seg_refs)
                 .map_err(|e| DagPcdError::SemVm(SemVmError::Layout(format!("{e:?}"))))?;
@@ -1197,7 +1202,7 @@ mod tests {
         // 5. Negative Tooth C: `fixed_point_semvm_verifier.sembook` traps in-circuit on degraded
         //    `Qrom148` budget header (`target=128, headroom=20` with `reqProf=1 (Standard128)` downgrade)!
         let fp_prog = fixed_point_semvm_verifier_program().unwrap();
-        let mut bad_fp_arena = vec![0u64; 128];
+        let mut bad_fp_arena = vec![0u64; 256];
         // `targetBits=128, headroomBits=20 => reqQrom=148 > 128`, but `reqProf=1, reqTag=1` (downgrade!):
         bad_fp_arena[0..16].copy_from_slice(&[128, 20, 1, 1, 1, 30, 64, 40, 1, 50, 1, 55, 0, 0, 1, 58]);
         // Minimal valid 1-block duplex reset with `FORMAT_WORD` so Region 1 succeeds and Region 0/3 catches downgrade:

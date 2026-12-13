@@ -68,7 +68,7 @@ def reqQromBits (b : FixedPointSecurityBudget) : Nat :=
   b.targetBits + b.headroomBits
 
 def reqRbrBits (b : FixedPointSecurityBudget) : Nat :=
-  b.reqQromBits + 137
+  b.reqQromBits + 136
 
 /-- Structural and deployable-profile invariants on `FixedPointSecurityBudget`:
 - `reqQromBits > 128` requires `BinZkProfile.Qrom148` (`id = 2`) and `BinTarget.Qrom148` (`tag = 3`);
@@ -154,7 +154,7 @@ theorem uniformPlanGuard_sound (b : FixedPointSecurityBudget) (u : UniformPlanCo
     u.multiples = (344 + 20 * u.f0 + 10) / 11 ∧
     u.queries + u.multiples + 2 ≤ 2 ^ (u.bitVars - 6 - u.f0) ∧
     b.targetBits + b.headroomBits ≤ u.certifiedQromBits ∧
-    b.targetBits + b.headroomBits + 137 ≤ u.certifiedRbrBits ∧
+    b.targetBits + b.headroomBits + 136 ≤ u.certifiedRbrBits ∧
     (128 < b.targetBits + b.headroomBits → u.profileId = 2 ∧ u.targetTag = 3) ∧
     (∀ nodeErrs : List Frac,
       nodeErrs.length ≤ 2 ^ b.headroomBits →

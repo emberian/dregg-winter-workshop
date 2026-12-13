@@ -293,11 +293,13 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let m11 ← mul11NoMulSP multiples
   let mPrev11 ← mul11NoMulSP (← SP.subK multiples 1#64)
   let colUsed ← SP.addK (← SP.add queries multiples) 2#64
-  let reqRbr ← SP.addK reqQrom 137#64
+  let reqRbr ← SP.addK reqQrom 136#64
   let lirQPow ← SP.add (← mulLir6SP lir queries) powBits
+  let wantCoset ← pow2Lt32SP (← SP.add wordVars lir)
+  let binpcsV4 ← SP.const 0x342F7363706E6962#64 -- "binpcs/4" (`DESCRIPTOR_VERSION`)
 
   let badPlan ← orAll [
-    ← neqWords [ver, descZ, unifRows, targetTag, profId] [one, z, ← SP.const 16#64, reqTag, reqProf],
+    ← neqWords [ver, descZ, unifRows, targetTag, profId] [binpcsV4, wantCoset, ← SP.const 16#64, reqTag, reqProf],
     ← SP.ltu bitVars (← SP.const 18#64), ← SP.ltu (← SP.const 40#64) bitVars,
     ← SP.ltu f0 (← SP.const 5#64), ← SP.isZero (← SP.ltu f0 wordVars),
     ← SP.isZero (← SP.ltu encTag two), ← SP.isZero (← SP.ltu z nFolds), ← SP.ltu (← SP.const 8#64) nFolds,

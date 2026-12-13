@@ -36,10 +36,8 @@ use dsig_field::Field;
 use dsig_field::keccak::{DOMAIN_DUPLEX, DOMAIN_SEM_STATEMENT, keccak_p, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_slab::carried_public::{
-    CarriedMatrixAccumulator, CarriedMatrixError, KeccakIotaOracle,
-    KeccakThetaRhoPiOracle, PendingMatrixClaims, PublicMatrixClaim, PublicMatrixFoldProof,
-    PublicMatrixKind, PublicMatrixOracle, WordSystemConstOracle, WordSystemWiringOracle,
-    prove_fold_public_matrix_claims,
+    CarriedMatrixAccumulator, CarriedMatrixError, PendingMatrixClaims, PublicMatrixClaim,
+    PublicMatrixFoldProof, PublicMatrixKind, PublicMatrixOracle, prove_fold_public_matrix_claims,
 };
 
 use crate::sem_vm::{

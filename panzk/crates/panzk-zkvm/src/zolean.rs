@@ -419,6 +419,9 @@ pub enum ZoleanEnvEntry {
     },
 }
 
+/// Canonical `summary_lo32` tag for `ZoleanEnvEntry::OpaqueSubterm` (`R_6` in `SemVmBook.lean`).
+pub const OPAQUE_SUBTERM_SUMMARY_LO32: u64 = 10;
+
 impl ZoleanEnvEntry {
     pub fn leaf_hash(&self) -> [u64; 4] {
         match *self {
@@ -502,7 +505,10 @@ impl HolographicEnv {
     pub fn build(mut entries: Vec<ZoleanEnvEntry>) -> Self {
         if entries.is_empty() {
             // Ensure non-empty Merkle tree with depth >= 0.
-            entries.push(ZoleanEnvEntry::OpaqueSubterm { summary_lo32: 0, expr_hash: [0; 4] });
+            entries.push(ZoleanEnvEntry::OpaqueSubterm {
+                summary_lo32: OPAQUE_SUBTERM_SUMMARY_LO32,
+                expr_hash: [0; 4],
+            });
         }
         let leaves: Vec<[u64; 4]> = entries.iter().map(ZoleanEnvEntry::leaf_hash).collect();
         let merkle = MerkleTable::build(&leaves);
@@ -4667,13 +4673,11 @@ pub struct ZkHolToZkLeanBundle {
 }
 
 impl ZkHolToZkLeanBundle {
-    /// Verify both certificates and their shared 48-byte `DRGLINK/BUS/v1` commitment:
-    /// 1. `zkhol_cert.verify_closed` against `expected_hol_theory_root` & `expected_hol_goal_hash`;
-    /// 2. `zkhol_cert` exports `shared_bus_commit48` on slot `0` (`BusPortDir::Export`);
-    /// 3. `zklean_cert` matches `expected_lean_env_root` & `expected_lean_goal_hash`, imports
-    ///    `expected_bridge_imp_commit48` on slot `0` and `shared_bus_commit48` on slot `1`, and
-    ///    passes `verify_with_open_imports`.
-    pub fn verify(
+    /// **Conditional** verification (`REVIEW_06 H-3`): checks `zkhol_cert.verify_closed` and
+    /// binds slot 1 (`shared_bus_commit48`), while import slot 0 (`expected_bridge_imp_commit48`)
+    /// remains an undischarged open import (`verify_with_open_imports`). For a closed theorem check
+    /// discharging slot 0 with a real proof certificate, call [`Self::verify_with_bridge_cert`].
+    pub fn verify_conditional(
         &self,
         expected_hol_theory_root: &BinDigest,
         expected_hol_goal_hash: &BinDigest,
@@ -4717,6 +4721,8 @@ impl ZkHolToZkLeanBundle {
         let imp1 = &self.zklean_cert.bus_port_commits[1];
         if imp0.direction != BusPortDir::ImportHyp
             || imp1.direction != BusPortDir::ImportHyp
+            || imp0.schema != ZOLEAN_PROP_BUS_SCHEMA
+            || imp1.schema != ZOLEAN_PROP_BUS_SCHEMA
             || imp0.commit != *expected_bridge_imp_commit48
             || imp1.commit != self.shared_bus_commit48
         {
@@ -4725,6 +4731,46 @@ impl ZkHolToZkLeanBundle {
             ));
         }
         self.zklean_cert.verify_with_open_imports(profile, target)
+    }
+
+    /// Closed end-to-end verification discharging BOTH open imports of `zklean_cert` (`REVIEW_06 H-3`):
+    /// slot 0 via a closed `bridge_imp_cert` exporting `P -> Q`, and slot 1 via `zkhol_cert` exporting `P`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_bridge_cert(
+        &self,
+        bridge_imp_cert: &ZoleanCert,
+        expected_hol_theory_root: &BinDigest,
+        expected_hol_goal_hash: &BinDigest,
+        expected_lean_env_root: &BinDigest,
+        expected_bridge_goal_hash: &BinDigest,
+        expected_lean_goal_hash: &BinDigest,
+        profile: BinZkProfile,
+        target: BinTarget,
+    ) -> Result<(), ZoleanError> {
+        bridge_imp_cert.verify_closed(
+            expected_lean_env_root,
+            expected_bridge_goal_hash,
+            profile,
+            target,
+        )?;
+        if bridge_imp_cert.bus_port_commits.len() != 1 {
+            return Err(ZoleanError::Codec);
+        }
+        let bridge_exp = &bridge_imp_cert.bus_port_commits[0];
+        if bridge_exp.direction != BusPortDir::Export || bridge_exp.schema != ZOLEAN_PROP_BUS_SCHEMA {
+            return Err(ZoleanError::StatementMismatch(
+                "bridge certificate must export a ZOLEAN_PROP_BUS_SCHEMA proposition",
+            ));
+        }
+        self.verify_conditional(
+            expected_hol_theory_root,
+            expected_hol_goal_hash,
+            expected_lean_env_root,
+            expected_lean_goal_hash,
+            &bridge_exp.commit,
+            profile,
+            target,
+        )
     }
 }
 
@@ -4776,9 +4822,10 @@ pub fn prove_zkhol_to_zklean_bus_bridge(
     )?;
 
     // Register the reflected HOL sequent proposition as an `OpaqueSubterm` AST handle (NOT an Axiom!):
+    // `R_6` forces an opaque row's low summary word to `OPAQUE_SUBTERM_SUMMARY_LO32` (`10`, `REVIEW_06 H-5`).
     let opaque_env_idx = lean_env_entries.len();
     lean_env_entries.push(ZoleanEnvEntry::OpaqueSubterm {
-        summary_lo32: 0,
+        summary_lo32: OPAQUE_SUBTERM_SUMMARY_LO32,
         expr_hash: hol_seq_lo,
     });
     let holo_env = HolographicEnv::build(lean_env_entries);

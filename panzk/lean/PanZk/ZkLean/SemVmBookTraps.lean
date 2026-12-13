@@ -82,59 +82,15 @@ def SemSponge (H : Sponge64) : SpongeRel
 
 /-- Some two distinct blocks collide under `H` (`¬ SpongeCollisionFree H`). This holds for every
 `H : Sponge64` by counting (512 bits in, 256 out), so it must never be the escape disjunct of a
-soundness statement: use `CollisionAmong`. -/
+soundness statement: use `CollisionAmong` (defined in `PanZk.ZkLean.SemVmBook`). -/
 def TurboShakeCollision (H : Sponge64) : Prop :=
   ∃ b₁ b₂ : Block64, b₁ ≠ b₂ ∧ H b₁ = H b₂
-
-/-- `H` is injective on the blocks in `Q`. -/
-def SpongeInjOn (H : Sponge64) (Q : Block64 → Prop) : Prop :=
-  ∀ b₁ b₂ : Block64, Q b₁ → Q b₂ → H b₁ = H b₂ → b₁ = b₂
-
-/-- Two distinct blocks, both in `Q`, collide under `H`. With `Q` the blocks a run and its
-statement hash, this is a collision computed from that run, not one that merely exists. -/
-def CollisionAmong (H : Sponge64) (Q : Block64 → Prop) : Prop :=
-  ∃ b₁ b₂ : Block64, Q b₁ ∧ Q b₂ ∧ b₁ ≠ b₂ ∧ H b₁ = H b₂
-
-theorem collisionAmong_or_injOn (H : Sponge64) (Q : Block64 → Prop) :
-    CollisionAmong H Q ∨ SpongeInjOn H Q := by
-  by_cases h : SpongeInjOn H Q
-  · exact Or.inr h
-  · refine Or.inl ?_
-    unfold SpongeInjOn at h
-    have ⟨b₁, hb₁⟩ := Classical.not_forall.mp h
-    have ⟨b₂, hb₂⟩ := Classical.not_forall.mp hb₁
-    have ⟨hq₁, h₁⟩ := Classical.not_imp.mp hb₂
-    have ⟨hq₂, h₂⟩ := Classical.not_imp.mp h₁
-    have ⟨heq, hne⟩ := Classical.not_imp.mp h₂
-    exact ⟨b₁, b₂, hq₁, hq₂, hne, heq⟩
 
 /-- A collision among `Q` is a collision; the converse is what fails. -/
 theorem CollisionAmong.toCollision {H : Sponge64} {Q : Block64 → Prop}
     (h : CollisionAmong H Q) : TurboShakeCollision H :=
   let ⟨b₁, b₂, _, _, hne, heq⟩ := h
   ⟨b₁, b₂, hne, heq⟩
-
-/-- Monotonicity: a collision among a smaller set is one among any larger set. -/
-theorem CollisionAmong.mono {H : Sponge64} {Q Q' : Block64 → Prop}
-    (hQ : ∀ b, Q b → Q' b) (h : CollisionAmong H Q) : CollisionAmong H Q' :=
-  let ⟨b₁, b₂, h₁, h₂, hne, heq⟩ := h
-  ⟨b₁, b₂, hQ _ h₁, hQ _ h₂, hne, heq⟩
-
-/-- The block `hashPair H a b` hashes. -/
-def hashPairBlock (a b : Hash256) : Block64 :=
-  (a.1, a.2.1, a.2.2.1, a.2.2.2, b.1, b.2.1, b.2.2.1, b.2.2.2)
-
-/-- Pair-hash injectivity from injectivity on a set holding both pair blocks. -/
-theorem SpongeInjOn.hashPair_inj {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn H Q)
-    {a₁ b₁ a₂ b₂ : Hash256} (h₁ : Q (hashPairBlock a₁ b₁)) (h₂ : Q (hashPairBlock a₂ b₂))
-    (h : H (hashPairBlock a₁ b₁) = H (hashPairBlock a₂ b₂)) : a₁ = a₂ ∧ b₁ = b₂ := by
-  have hb := hH _ _ h₁ h₂ h
-  rcases a₁ with ⟨a0, a1, a2, a3⟩; rcases b₁ with ⟨b0, b1, b2, b3⟩
-  rcases a₂ with ⟨c0, c1, c2, c3⟩; rcases b₂ with ⟨d0, d1, d2, d3⟩
-  simp only [hashPairBlock, Prod.mk.injEq] at hb
-  obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩ := hb
-  subst h0 h1 h2 h3 h4 h5 h6 h7
-  exact ⟨rfl, rfl⟩
 
 theorem spongeCollisionFree_or_collision (H : Sponge64) :
     TurboShakeCollision H ∨ SpongeCollisionFree H := by

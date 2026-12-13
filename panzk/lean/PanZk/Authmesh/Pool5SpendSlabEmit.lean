@@ -1,4 +1,5 @@
 import Dsig.Tactics.StdAxioms
+import Dsig.Compiler.SlabDsl
 import PanZk.Authmesh.PoolSpendSlabEmit
 
 /-!
@@ -304,15 +305,81 @@ def conservation5Rows (d : Nat) : List SlabAndRow :=
   addNoOverflowRows 45 (outB d 2) 46 ++
   addNoOverflowRows 46 32 44
 
+/-- Base word of the 10-word `nf0 ≠ nf1` inequality gadget (`C1`). -/
+def neqB (d : Nat) : Nat := 47 + 2 * inStride d + 3 * outStride
+
+/-- In-circuit 4-word nullifier inequality (`nf0 ≠ nf1`, 10 private words, 11 AND rows). -/
+def neqNfRows (d : Nat) : List SlabAndRow :=
+  let b := neqB d
+  [ Dsig.Compiler.SlabDsl.carryRow ((SlabLin.word 8).xor (SlabLin.word 12))
+      (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero b
+  , SlabAndRow.eqLin (SlabLin.word (b + 1)) (SlabLin.shift b (.sar 63))
+  , Dsig.Compiler.SlabDsl.carryRow ((SlabLin.word 9).xor (SlabLin.word 13))
+      (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero (b + 2)
+  , SlabAndRow.eqLin (SlabLin.word (b + 3)) (SlabLin.shift (b + 2) (.sar 63))
+  , Dsig.Compiler.SlabDsl.carryRow ((SlabLin.word 10).xor (SlabLin.word 14))
+      (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero (b + 4)
+  , SlabAndRow.eqLin (SlabLin.word (b + 5)) (SlabLin.shift (b + 4) (.sar 63))
+  , Dsig.Compiler.SlabDsl.carryRow ((SlabLin.word 11).xor (SlabLin.word 15))
+      (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero (b + 6)
+  , SlabAndRow.eqLin (SlabLin.word (b + 7)) (SlabLin.shift (b + 6) (.sar 63))
+  , ⟨SlabLin.not (SlabLin.word (b + 1)), SlabLin.not (SlabLin.word (b + 3)), SlabLin.word (b + 8)⟩
+  , ⟨SlabLin.not (SlabLin.word (b + 5)), SlabLin.not (SlabLin.word (b + 7)), SlabLin.word (b + 9)⟩
+  , ⟨SlabLin.word (b + 8), SlabLin.word (b + 9), SlabLin.zero⟩ ]
+
+/-- If `w a = w b`, the carry + sign-extend non-zero mask on `w a ^^^ w b` is `0#64`. -/
+theorem zero_mask_of_carry_eq {w : Nat → BitVec 64} {a b c m : Nat}
+    (hcr : (Dsig.Compiler.SlabDsl.carryRow ((SlabLin.word a).xor (SlabLin.word b))
+      (SlabLin.const (BitVec.allOnes 64)) SlabLin.zero c).Sat w)
+    (hmr : (SlabAndRow.eqLin (SlabLin.word m) (SlabLin.shift c (.sar 63))).Sat w)
+    (heq : w a = w b) : w m = 0#64 := by
+  have hc := (Dsig.Compiler.SlabDsl.carryRow_spec
+    (by rw [eval_zero]; exact Dsig.Compiler.SlabDsl.zero_bits) hcr).1
+  rw [eval_xor, eval_word, eval_word, heq, BitVec.xor_self, eval_const, eval_zero,
+    BitVec.toNat_zero, BitVec.toNat_allOnes, show ((0#64).getLsbD 0).toNat = 0 from rfl] at hc
+  have htop : (w c >>> 63).toNat = 0 := by simpa using hc
+  have hmsb : (w c).msb = false := by
+    rw [BitVec.msb_eq_getLsbD_last, BitVec.getLsbD, Nat.testBit, Nat.shiftRight_eq_div_pow]
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at htop
+    simp [htop]
+  rw [eqLin_sat_iff, eval_word, eval_shift] at hmr
+  have hsar : (SlabShiftOp.sar 63).eval (w c) = (w c).sshiftRight 63 := rfl
+  rw [hsar] at hmr
+  rw [hmr]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_sshiftRight, BitVec.getLsbD_zero]
+  by_cases hi0 : i = 0
+  · subst hi0; simpa [BitVec.msb_eq_getLsbD_last] using hmsb
+  · simp [show ¬ (63 + i < 64) by omega, show ¬ (64 ≤ i) by omega, hmsb]
+
+theorem neqNfRows_sound {w : Nat → BitVec 64} {d : Nat}
+    (h : ∀ r ∈ neqNfRows d, r.Sat w) : w4 w 8 ≠ w4 w 12 := by
+  unfold neqNfRows at h
+  simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at h
+  obtain ⟨hc0, hm0, hc1, hm1, hc2, hm2, hc3, hm3, hz01, hz23, hfin⟩ := h
+  intro heq
+  simp only [w4, List.cons.injEq, and_true] at heq
+  obtain ⟨e0, e1, e2, e3⟩ := heq
+  have z0 := zero_mask_of_carry_eq hc0 hm0 e0
+  have z1 := zero_mask_of_carry_eq hc1 hm1 e1
+  have z2 := zero_mask_of_carry_eq hc2 hm2 e2
+  have z3 := zero_mask_of_carry_eq hc3 hm3 e3
+  unfold SlabAndRow.Sat at hz01 hz23
+  simp only [eval_not, eval_word, z0, z1, z2, z3, BitVec.not_zero, BitVec.allOnes_and,
+    BitVec.xor_eq_zero_iff] at hz01 hz23
+  rw [andZero_sat_iff, eval_word, eval_word, ← hz01, ← hz23, BitVec.allOnes_and] at hfin
+  exact absurd hfin (by decide)
+
 /-- The `DRGPOOL5` `2-in / 3-out` multi-asset variable-amount spend circuit at tree depth `d`
-(`37` public words; `11,982` words at `d = 12`). -/
+(`37` public words; `11,992` words at `d = 12`). -/
 def pool5SpendCircuit (d : Nat) : SlabCircuit where
-  numWords := 47 + 2 * inStride d + 3 * outStride
+  numWords := 57 + 2 * inStride d + 3 * outStride
   pubIoWords := List.range 37
   andRows :=
     input5Rows d 0 ++ input5Rows d 1 ++
     output5Rows d 0 ++ output5Rows d 1 ++ output5Rows d 2 ++
-    conservation5Rows d
+    conservation5Rows d ++ neqNfRows d
 
 /-! ## Strict One-Hot and Exact `leafIdx = pathIdx` Lemmas -/
 
@@ -733,7 +800,8 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
       Nonempty (ValidOutput5 txAsset cmOut1 o1) ∧
       Nonempty (ValidOutput5 txAsset cmOut2 o2) ∧
       eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
-      (pubOut ≠ 0#64 → pubAsset = txAsset) := by
+      (pubOut ≠ 0#64 → pubAsset = txAsset) ∧
+      nf0 ≠ nf1 := by
   rw [sat_iff_pubIo] at h
   obtain ⟨hio, hand, -, -⟩ := h
   have hio' : poolRoot ++ poolScope ++ nf0 ++ nf1 ++ cmOut0 ++ cmOut1 ++ cmOut2 ++
@@ -752,7 +820,8 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
   have hpo : pubOut = w 32 := List.cons.inj hPubOutEq |>.1
   simp only [pool5SpendCircuit, SlabCircuit.allAndRows, List.flatMap_nil, List.nil_append,
     forall_mem_append'] at hand
-  obtain ⟨⟨⟨⟨⟨hi0, hi1⟩, ho0⟩, ho1⟩, ho2⟩, hcons⟩ := hand
+  obtain ⟨⟨⟨⟨⟨⟨hi0, hi1⟩, ho0⟩, ho1⟩, ho2⟩, hcons⟩, hneq⟩ := hand
+  have hNfNeq : w4 w 8 ≠ w4 w 12 := neqNfRows_sound hneq
   have dIn0 := decode_input5 w d 0 hd hi0
   have dIn1 := decode_input5 w d 1 hd hi1
   let dOut0 := decode_output5 w d 0 ho0
@@ -783,7 +852,7 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
       exact list4_congr (f 0 (by decide)) (f 1 (by decide)) (f 2 (by decide)) (f 3 (by decide))
   rw [hRootEq, hScopeEq, hNf0Eq, hNf1Eq, hCm0Eq, hCm1Eq, hCm2Eq, hPubAEq, hpo]
   exact ⟨w4 w 37, w 42, w 43, w (outB d 0), w (outB d 1), w (outB d 2),
-    rfl, dIn0, dIn1, ⟨dOut0⟩, ⟨dOut1⟩, ⟨dOut2⟩, hBal, hPubNz⟩
+    rfl, dIn0, dIn1, ⟨dOut0⟩, ⟨dOut1⟩, ⟨dOut2⟩, hBal, hPubNz, hNfNeq⟩
 
 /-- A non-dummy `ValidInput5` witness against `pool5Root d leaves` resolves its slot. -/
 theorem validInput5_extract_slot (d : Nat) (leaves : Pool)
@@ -831,16 +900,17 @@ theorem pool5SpendCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
       Nonempty (ValidOutput5 txAsset cmOut1 o1) ∧
       Nonempty (ValidOutput5 txAsset cmOut2 o2) ∧
       eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
-      (pubOut ≠ 0#64 → pubAsset = txAsset) := by
+      (pubOut ≠ 0#64 → pubAsset = txAsset) ∧
+      nf0 ≠ nf1 := by
   have hRootLen : (pool5Root d leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
-  obtain ⟨txAsset, eff0, eff1, o0, o1, o2, htx, ⟨v0⟩, ⟨v1⟩, vo0, vo1, vo2, hbal, hpub⟩ :=
+  obtain ⟨txAsset, eff0, eff1, o0, o1, o2, htx, ⟨v0⟩, ⟨v1⟩, vo0, vo1, vo2, hbal, hpub, hneq⟩ :=
     pool5SpendCircuit_sat_implies_valid d hd (pool5Root d leaves) poolScope nf0 nf1
       cmOut0 cmOut1 cmOut2 pubAsset binding pubOut hRootLen hScope hNf0 hNf1
       hCm0 hCm1 hCm2 hPubA hBind w h
   exact ⟨txAsset, eff0, eff1, o0, o1, o2, v0, v1, htx,
     validInput5_extract_slot d leaves hleaves v0, validInput5_extract_slot d leaves hleaves v1,
-    vo0, vo1, vo2, hbal, hpub⟩
+    vo0, vo1, vo2, hbal, hpub, hneq⟩
 
 /-- **One commitment, one note.** Two distinct `DRGPOOL5` note tuples with equal `135 B`
 commitments are a one-block `TurboSHAKE256` collision between those two commitment calls. -/
@@ -927,9 +997,29 @@ theorem tooth_spend_typed_note_pool_collision {d : Nat} {leaves : Pool}
     vin.hasset rfl vin.happ vin.hsalt ha ho ht hs hcm
     (fun heq => htyped ((congrArg (fun x => x.2.2.2.1) heq).symm.trans hzero))
 
+/-- **Negative Duplicate-Nullifier Tooth (`tooth_spend_duplicate_nullifier_unsat`, C1):**
+No trace with `nf0 = nf1` can satisfy `pool5SpendCircuit d`, preventing spending one real note
+twice in a single proof. -/
+theorem tooth_spend_duplicate_nullifier_unsat (d : Nat) (hd : 2 * d < 64)
+    (poolRoot poolScope nf cmOut0 cmOut1 cmOut2 pubAsset binding : List (BitVec 64))
+    (pubOut : BitVec 64)
+    (hRoot : poolRoot.length = 4) (hScope : poolScope.length = 4) (hNf : nf.length = 4)
+    (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4) (hCm2 : cmOut2.length = 4)
+    (hPubA : pubAsset.length = 4) (hBind : binding.length = 4)
+    (w : Nat → BitVec 64) :
+    ¬ (pool5SpendCircuit d).Sat
+      (poolRoot ++ poolScope ++ nf ++ nf ++ cmOut0 ++ cmOut1 ++ cmOut2 ++
+        pubAsset ++ [pubOut] ++ binding) w := by
+  intro hsat
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hneq⟩ :=
+    pool5SpendCircuit_sat_implies_valid d hd poolRoot poolScope nf nf
+      cmOut0 cmOut1 cmOut2 pubAsset binding pubOut
+      hRoot hScope hNf hNf hCm0 hCm1 hCm2 hPubA hBind w hsat
+  exact hneq rfl
+
 /-! ## `WPRG` v1 Emission -/
 
-/-- Production depth-12 `DRGPOOL5` `2-in / 3-out` circuit (`11,982` words, `37` public words). -/
+/-- Production depth-12 `DRGPOOL5` `2-in / 3-out` circuit (`11,992` words, `37` public words). -/
 def pool5SpendCircuit12 : SlabCircuit := pool5SpendCircuit pool5Depth
 
 /-- Canonical `WPRG` v1 bytes of `pool5SpendCircuit d` (`37` public words at offset `0`). -/
@@ -960,3 +1050,4 @@ end PanZk.Authmesh.Pool5Spend
   PanZk.Authmesh.Pool5Spend.pool5_scope_separation_collision
   PanZk.Authmesh.Pool5Spend.tooth_spend_typed_note_unsat
   PanZk.Authmesh.Pool5Spend.tooth_spend_typed_note_pool_collision
+  PanZk.Authmesh.Pool5Spend.tooth_spend_duplicate_nullifier_unsat

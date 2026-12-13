@@ -13,6 +13,7 @@ required-features = ["full"]
 [dependencies]
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
+dsig-keccak-gkr = { workspace = true }
 dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 dsig-compress = { workspace = true }

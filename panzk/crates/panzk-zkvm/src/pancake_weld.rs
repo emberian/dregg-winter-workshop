@@ -41,19 +41,8 @@ fn ts12(inputs: [u64; 8]) -> [u64; 4] {
 }
 
 fn os_fresh_seed(domain: &[u8], caller_entropy: [u8; 32]) -> Result<[u8; 32], PancakeWeldError> {
-    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    let os = {
-        let mut os = [0u8; 32];
-        XofRng::from_os()
-            .map_err(|e| PancakeWeldError::EntropyUnavailable(e.to_string()))?
-            .fill(&mut os);
-        os
-    };
-    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-    let os = [0u8; 32];
-    let mut seed = [0u8; 32];
-    XofRng::bound(os, domain, &[&caller_entropy], &[]).fill(&mut seed);
-    Ok(seed)
+    crate::fresh_zk_seed(domain, caller_entropy)
+        .map_err(|e| PancakeWeldError::EntropyUnavailable(e.to_string()))
 }
 
 #[cfg(feature = "full")]
@@ -110,6 +99,7 @@ pub enum PancakeWeldError {
     #[cfg(feature = "full")]
     PrefixUmem(PrefixUmemError),
     InvalidMemoryLength(usize),
+    UnsafeInitialState,
     ForgedRamResponse { event_idx: usize, expected: u64, got: u64 },
     OutOfBoundsAddress(u64),
     KernelTrapped(SemOutcome),
@@ -424,6 +414,9 @@ pub fn trace_cap_ring_push(
     req_mask: u64,
     init_clock: u64,
 ) -> Result<CapRingTrace, PancakeWeldError> {
+    if !state.is_safe() {
+        return Err(PancakeWeldError::UnsafeInitialState);
+    }
     let mut mem = state.cells;
     let mut resps = [0u64; CAP_RING_STATIC_EVENTS];
     let mut events = [RamEvent { live: false, is_write: false, addr: 0, val: 0 }; CAP_RING_STATIC_EVENTS];
@@ -858,6 +851,9 @@ pub fn prove_pancake_cap_ring_weld(
     profile: BinZkProfile,
     caller_entropy: [u8; 32],
 ) -> Result<(PancakeWeldCert, CapRingTrace, PancakeHoareZoleanEnv), PancakeWeldError> {
+    if !state.is_safe() {
+        return Err(PancakeWeldError::UnsafeInitialState);
+    }
     let trace = trace_cap_ring_push(state, new_cap_word, req_mask, init_clock)?;
     let (tp, layout) = cap_ring_twist_layout()?;
 
@@ -1274,5 +1270,29 @@ mod tests {
         let low_clk_arena = pack_pancake_initial_arena(salt, pre_r, post_r, 2, &honest_trace.resps);
         let trapped = execute_raw_pancake_cap_ring(0xCAFE, 0x0F, low_clk_arena).unwrap();
         assert_eq!(trapped.statement.outcome, SemOutcome::Trap);
+
+        // Tooth 4 (REVIEW_05 #4): Unsafe initial states (`head >= 8`, `count > 8`, or bad checksum)
+        // must be rejected before tracing or proving `CapRingSafetyInvariant`!
+        let bad_head = CapRingState::new(8, 0, 0, [0; 8], 0xFF);
+        assert!(!bad_head.is_safe());
+        assert_eq!(
+            trace_cap_ring_push(&bad_head, 0xCAFE, 0x0F, 16),
+            Err(PancakeWeldError::UnsafeInitialState)
+        );
+        assert!(matches!(
+            prove_pancake_cap_ring_weld(&bad_head, 0xCAFE, 0x0F, 16, BinZkProfile::Everyday80, [0x11; 32]),
+            Err(PancakeWeldError::UnsafeInitialState)
+        ));
+        let bad_count = CapRingState::new(0, 9, 0, [0; 8], 0xFF);
+        assert_eq!(
+            trace_cap_ring_push(&bad_count, 0xCAFE, 0x0F, 16),
+            Err(PancakeWeldError::UnsafeInitialState)
+        );
+        let mut bad_csum = init_state.clone();
+        bad_csum.cells[3] ^= 1;
+        assert_eq!(
+            trace_cap_ring_push(&bad_csum, 0xCAFE, 0x0F, 16),
+            Err(PancakeWeldError::UnsafeInitialState)
+        );
     }
 }
