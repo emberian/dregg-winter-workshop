@@ -1,6 +1,8 @@
 # `bonsai-algebraic`: 3-Stage Co-Design QAT Distillation for `Bonsai-2B-Algebraic3`
 
-Turnkey PyTorch Quantization-Aware Training (QAT) self-distillation, `PTQ1_0` GGUF v3 / Safetensors I/O, and cross-language parity verification for converting **`Ternary-Bonsai-2.5-2B`** (`24` layers = `18` Gated-DeltaNet + `6` Full-GQA, `D = 2048`, `I = 6144`, `H_512` Walsh-Hadamard, group-128 ternary `{-1, 0, +1}` + FP16 scale, tied `248,320` vocabulary) into **`Bonsai-2B-Algebraic3`** with a **`blk.24` 1-layer Multi-Token Prediction (`MTP`)** speculative draft head.
+> **Running the Homelab Experiment?** Read **[`HOMELAB_EXPERIMENT.md`](./HOMELAB_EXPERIMENT.md)** first for the complete scientific hypothesis, the 5-dataset ungated **agentic trajectory + `<think>` reasoning mixture (`--mix trajectory-agentic`)**, `prism-ml/Ternary-Bonsai-2-2B-gguf` download snippet, VRAM/time budgets, and falsification & ablation gates.
+
+Turnkey PyTorch Quantization-Aware Training (QAT) self-distillation, `PTQ1_0` GGUF v3 / Safetensors I/O, and cross-language parity verification for converting **`prism-ml/Ternary-Bonsai-2-2B-gguf`** (`Ternary-Bonsai-2-2B-PTQ1_0.gguf`: `24` layers = `18` Gated-DeltaNet + `6` Full-GQA, `D = 2048`, `I = 6144`, `H_512` Walsh-Hadamard, group-128 ternary `{-1, 0, +1}` + FP16 scale, tied `248,320` vocabulary) into **`Bonsai-2B-Algebraic3`** with a **`blk.24` 1-layer Multi-Token Prediction (`MTP`)** speculative draft head.
 
 Designed for confidential and verifiable execution across short-chain lattice HE, `dark-3pc` secret-sharing, sumcheck provers, and `C127` FHE engines.
 
@@ -52,28 +54,19 @@ pip install -e ".[data,dev]"
 # Synthetic tiny_test (4L, D=256) smoke check
 python3 -m bonsai_algebraic.verify_parity
 
-# Real Ternary-Bonsai-2.5-2B GGUF
-python3 -m bonsai_algebraic.verify_parity --gguf /path/to/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf
+# Real Ternary-Bonsai-2-2B GGUF (prism-ml/Ternary-Bonsai-2-2B-gguf)
+python3 -m bonsai_algebraic.verify_parity --gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf
 ```
 
-### 2. Single-GPU (`< 14 GB` VRAM) 3-Stage Distillation on `Ternary-Bonsai-2.5-2B`
-With BF16 mixed precision and per-layer activation checkpointing (`--bf16 --gradient-checkpointing`), full 24-layer `Bonsai-2B` QAT distillation fits under **14 GB VRAM** on a single consumer GPU:
+### 2. Single-GPU (`< 14 GB` VRAM) 3-Stage Trajectory Distillation on `Ternary-Bonsai-2-2B`
+With BF16 mixed precision and per-layer activation checkpointing (`--preset bonsai-2b-homelab`), full 24-layer `Bonsai-2B` QAT distillation fits under **14 GB VRAM** on a single consumer GPU and defaults to **`--mix trajectory-agentic`** (90% verified SWE/terminal/tool-call/`<think>` trajectories across `nanoswe/nanoswe-trajs-261002`, `open-thoughts/OpenThoughts-Agent-SFT-100K`, `nvidia/Nemotron-Post-Training-Dataset-v1` `tool_calling`, and `open-thoughts/OpenThoughts3-1.2M`, plus 10% `FineWeb-Edu` fluency anchor):
 
 ```bash
-# Streaming FineWeb-Edu from HuggingFace
 python3 -m bonsai_algebraic.distill \
-  --teacher-gguf /path/to/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf \
+  --preset bonsai-2b-homelab \
+  --teacher-gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf \
   --out-dir ./checkpoints/bonsai-2b-algebraic3 \
-  --stage all \
-  --steps 2000 \
-  --batch-size 2 \
-  --seq-len 512 \
-  --lr 1.5e-4 \
-  --hf-dataset HuggingFaceFW/fineweb-edu \
-  --hf-subset sample-10BT \
-  --tokenizer Qwen/Qwen3-1.7B \
-  --bf16 \
-  --gradient-checkpointing
+  --stage all
 ```
 
 Or stage-by-stage with a local JSONL corpus (`{"text": "..."}` or `{"input_ids": [...]}`):
@@ -81,29 +74,32 @@ Or stage-by-stage with a local JSONL corpus (`{"text": "..."}` or `{"input_ids":
 ```bash
 # Stage 1: TaperNorm (45/48 internal norms -> IdentityScale, 3 barriers @ [7,15,23]) + BilinearGLU
 python3 -m bonsai_algebraic.distill \
+  --preset bonsai-2b-homelab \
   --teacher-gguf /path/to/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf \
   --out-dir ./checkpoints/stage1-bilinear \
   --stage tapernorm-bilinear \
   --jsonl-corpus ./data/train.jsonl \
-  --steps 1500 --bf16 --gradient-checkpointing
+  --tokenizer Qwen/Qwen3.5-4B
 
 # Stage 2: Taylor-Calibrate Chunked Power-Retention (p=2, W=32) + BPMax (p=4)
 python3 -m bonsai_algebraic.distill \
+  --preset bonsai-2b-homelab \
   --teacher-gguf /path/to/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf \
   --student-gguf ./checkpoints/stage1-bilinear/bonsai-algebraic.ptq1_0.gguf \
   --out-dir ./checkpoints/stage2-algebraic3 \
   --stage algebraic3 \
   --jsonl-corpus ./data/train.jsonl \
-  --steps 2500 --bf16 --gradient-checkpointing
+  --tokenizer Qwen/Qwen3.5-4B
 
 # Stage 3: blk.24 1-Layer Multi-Token Prediction (MTP) speculative draft head
 python3 -m bonsai_algebraic.distill \
+  --preset bonsai-2b-homelab \
   --teacher-gguf /path/to/Ternary-Bonsai-2.5-2B-PTQ1_0.gguf \
   --student-gguf ./checkpoints/stage2-algebraic3/bonsai-algebraic.ptq1_0.gguf \
   --out-dir ./checkpoints/stage3-algebraic3-mtp \
   --stage mtp-head \
   --jsonl-corpus ./data/train.jsonl \
-  --steps 1500 --bf16
+  --tokenizer Qwen/Qwen3.5-4B
 ```
 
 ### 3. Multi-GPU `torchrun` DDP Distillation
