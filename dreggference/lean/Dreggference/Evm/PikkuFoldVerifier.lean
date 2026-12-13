@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Dsl
+import Dsig.Crypto.PikkuFoldSound
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -33,21 +34,21 @@ open EvmDsl
 
 /-! ## 1. Exact `F_{q_49}` & 4-Lane SWAR Constants -/
 
-def pkfQ49 : Nat := (1 <<< 49) - 2911             -- 562949953418401
+def pkfQ49 : Nat := (1 <<< 49) - 2911             -- 562949953418401 (== Dsig.Crypto.PikkuFoldSound.q49)
 def pkfQ49C : Nat := 2911
 def pkfQ49Mask : Nat := (1 <<< 49) - 1
 def pkfMask64 : Nat := (1 <<< 64) - 1
 def pkfMask32 : Nat := (1 <<< 32) - 1
 def pkfMask15 : Nat := (1 <<< 15) - 1
 
-def pkfW32 : Nat := 122546805118407
-def pkfW16 : Nat := 69565020411273
+def pkfW32 : Nat := Dsig.Crypto.PikkuFoldSound.w32Q49
+def pkfW16 : Nat := Dsig.Crypto.PikkuFoldSound.w16Q49
 def pkfW32Inv : Nat := 254362286557914
 def pkfW16Inv : Nat := (pkfW32Inv * pkfW32Inv) % pkfQ49
 def pkfInv16 : Nat := 527765581329751
 def pkfInv2 : Nat := 281474976709201
 
-def pkfOp18MaxSq : Nat := 1391434927281           -- (18 * 65536 - 57)^2
+def pkfOp18MaxSq : Nat := Dsig.Crypto.PikkuFoldSound.op18Q16MaxSq.toNat -- (18 * 65536 - 57)^2
 def pkfCosBias : Nat := 1 <<< 32                  -- 2^32 per-lane bias for signed Q16 sum
 def pkfCosBias80 : Nat := 80 * pkfCosBias
 
@@ -1297,14 +1298,14 @@ private def pkfVerifyReceipt : EvmStmt :=
           setVar 6 (eAnd (eShr (getVar 23) (pushNat 200)) (pushNat 0xff)), -- vRings
           whenDo (eAnd (eLe (getVar 5) (pushNat 1))
                        (eAnd (eGe (getVar 6) (pushNat 1)) (eLe (getVar 6) (pushNat 20)))) (seqList [
-            -- Expected kappa for (Standard128, projMode, vRings, t_max=64)
-            ifThenElse (eEq (getVar 5) (pushNat 1))
+            -- Expected kappa for (Standard128, projMode, vRings, t_max=64) under TTRP's sound
+            -- `S_JL = 1024` (`W5_09 H1`: both projMode 0 and 1 execute TTRP so never under-size
+            -- kappa = 4 at vRings = 20!): vRings <= 12 -> 4; vRings <= 18 -> 5; vRings <= 20 -> 6!
+            ifThenElse (eLe (getVar 6) (pushNat 12))
               (setVar 24 (pushNat 4))
-              (ifThenElse (eLe (getVar 6) (pushNat 12))
-                (setVar 24 (pushNat 4))
-                (ifThenElse (eLe (getVar 6) (pushNat 18))
-                  (setVar 24 (pushNat 5))
-                  (setVar 24 (pushNat 6)))),
+              (ifThenElse (eLe (getVar 6) (pushNat 18))
+                (setVar 24 (pushNat 5))
+                (setVar 24 (pushNat 6))),
             -- Expected total envelope length = 32 + kappa*1568 + 64 + 6*49 + vRings*98 + 544*4 + 3136
             --                                = 5702 + kappa*1568 + vRings*98
             setVar 25 (eAdd (pushNat 5702) (eAdd (eMul (getVar 24) (pushNat 1568)) (eMul (getVar 6) (pushNat 98)))),
@@ -1343,6 +1344,24 @@ private def pkfVerifyReceipt : EvmStmt :=
     calldataCopy (pushNat (memFsScratch + 16)) (eAdd (getVar 3) (pushNat 32)) (getVar 25),
     setVar 26 (eKeccakMem (pushNat memFsScratch) (eAdd (pushNat 16) (getVar 25))), -- cm_fresh_dig
     whenDo (eNe (getVar 26) (eCalldataLoad (eAdd (getVar 10) (pushNat 20)))) pkfReturnFalse,
+
+    -- W5_09 M6: verify header bytes `52..64` equal `statementsRoot[..12]` (zero header malleability!)
+    whenDo
+      (eNe (eShr (eCalldataLoad (eAdd (getVar 10) (pushNat 52))) (pushNat 160))
+           (eShr (getVar 2) (pushNat 160)))
+      pkfReturnFalse,
+
+    -- W5_09 M8: canonical-validate ALL `kappa * 256` 49-bit limbs (`< pkfQ49`) of `cm_fresh_packed`!
+    -- Keep `var 24` (`bFreshMax`) and `var 26` (`cm_fresh_dig`) intact for Fiat-Shamir absorption.
+    setVar 22 (pushNat 0),
+    setVar 27 (eShl (getVar 7) (pushNat 8)),
+    whileDo (eLt (getVar 22) (getVar 27)) (seqList [
+      setVar 23 (eMul (getVar 22) (pushNat 49)),
+      callBswap64 (eShr (eCalldataLoad (eAdd (eAdd (getVar 3) (pushNat 32)) (eDiv (getVar 23) (pushNat 8)))) (pushNat 192)),
+      setVar 25 (eAnd (eShr (getVar 43) (eAnd (getVar 23) (pushNat 7))) (pushNat pkfQ49Mask)),
+      whenDo (eGe (getVar 25) (pushNat pkfQ49)) pkfReturnFalse,
+      setVar 22 (eAdd (getVar 22) (pushNat 1))
+    ]),
 
     -- Compute section offsets inside `pkfk_proof`
     setVar 11 (eAdd (getVar 10) (pushNat 64)),                          -- offTrace
@@ -1766,18 +1785,27 @@ private def pkfVkDigestView : EvmStmt :=
     decodeAbiUintToVar 8 (pushNat 68) 6,
     require (eAnd (eLe (getVar 5) (pushNat 1))
                   (eAnd (eGe (getVar 6) (pushNat 1)) (eLe (getVar 6) (pushNat 20)))) "InvalidTerms()",
-    ifThenElse (eEq (getVar 5) (pushNat 1))
+    ifThenElse (eLe (getVar 6) (pushNat 12))
       (setVar 7 (pushNat 4))
-      (ifThenElse (eLe (getVar 6) (pushNat 12))
-        (setVar 7 (pushNat 4))
-        (ifThenElse (eLe (getVar 6) (pushNat 18))
-          (setVar 7 (pushNat 5))
-          (setVar 7 (pushNat 6)))),
+      (ifThenElse (eLe (getVar 6) (pushNat 18))
+        (setVar 7 (pushNat 5))
+        (setVar 7 (pushNat 6))),
     setVar 24 (eShl (pushNat 1) (eDiv (eAdd (getVar 6) (pushNat 9)) (pushNat 2))),
     mstore (pushNat 0x0600) (pushWord (bytesToWordBE (asciiBytes "DRGFI/PKFK/VK/v1" ++ List.replicate 16 0))),
     mstore (pushNat 0x0610) (getVar 1),
     writeDescriptor16 0x0630 (getVar 5) (getVar 6) (getVar 7) (getVar 24),
     returnWords [eKeccakMem (pushNat 0x0600) (pushNat 64)]
+  ]
+
+/-- Guard enforcing all 4 64-bit SWAR lanes in `varIdx` are strictly canonical `< pkfQ49`
+    (discharging the preconditions of `swar_add4_exact` / `swar_sub4_exact` on public calldata,
+    `W5_08 #6`). -/
+private def requireSwarCanonical4 (varIdx : Nat) : EvmStmt :=
+  seqList [
+    require (eLt (eAnd (getVar varIdx) (pushNat pkfMask64)) (pushNat pkfQ49)) "InvalidTerms()",
+    require (eLt (eAnd (eShr (getVar varIdx) (pushNat 64)) (pushNat pkfMask64)) (pushNat pkfQ49)) "InvalidTerms()",
+    require (eLt (eAnd (eShr (getVar varIdx) (pushNat 128)) (pushNat pkfMask64)) (pushNat pkfQ49)) "InvalidTerms()",
+    require (eLt (eAnd (eShr (getVar varIdx) (pushNat 192)) (pushNat pkfMask64)) (pushNat pkfQ49)) "InvalidTerms()"
   ]
 
 /-- Single-source structured EVM program for `PikkuFoldVerifier` (`Standard128` `PikkuFoldKeccak`). -/
@@ -1817,19 +1845,196 @@ def pikkuFoldVerifierProg : EvmProg := {
             (seqList [
               require (eIsZero eCallvalue) "TransferFailed()",
               requireCalldataMin 68,
-              callAdd4 (eCalldataLoad (pushNat 4)) (eCalldataLoad (pushNat 36)),
+              setVar 1 (eCalldataLoad (pushNat 4)),
+              setVar 2 (eCalldataLoad (pushNat 36)),
+              requireSwarCanonical4 1,
+              requireSwarCanonical4 2,
+              callAdd4 (getVar 1) (getVar 2),
               returnWords [getVar 43]
             ])
             (ifThenElse (eEq (getVar 0) (pushU32 (abiSelector32 "swarSub4(uint256,uint256)")))
               (seqList [
                 require (eIsZero eCallvalue) "TransferFailed()",
                 requireCalldataMin 68,
-                callSub4 (eCalldataLoad (pushNat 4)) (eCalldataLoad (pushNat 36)),
+                setVar 1 (eCalldataLoad (pushNat 4)),
+                setVar 2 (eCalldataLoad (pushNat 36)),
+                requireSwarCanonical4 1,
+                requireSwarCanonical4 2,
+                callSub4 (getVar 1) (getVar 2),
                 returnWords [getVar 43]
               ])
               (revertErr "InvalidTerms()"))))
     ])
 }
+
+/-! ## 6. Mechanized Bridge to `Dsig.Crypto.PikkuFoldSound` (`W5_08 #1`) -/
+
+/-- Exact sound Module-SIS rank `kappa` enforced by `PikkuFoldVerifier` for every admitted
+    `vRings ∈ 1..20` under TTRP's `S_JL = 1024`. -/
+def pkfExpectedKappa (vRings : Nat) : Nat :=
+  if vRings ≤ 12 then 4 else if vRings ≤ 18 then 5 else 6
+
+/-- Exact `b_fresh` ceiling `1 << ((vRings + 9) / 2)` enforced by `PikkuFoldVerifier`. -/
+def pkfExpectedBFreshMax (vRings : Nat) : Nat :=
+  1 <<< ((vRings + 9) / 2)
+
+/-- Exact `Dsig.Crypto.PikkuFoldSound.PikkuFoldParamsSpec` corresponding to EVM `PikkuFoldVerifier`
+    at any admitted `vRings ∈ 1..20`. -/
+def pkfParamsForVRings (vRings : Nat) : Dsig.Crypto.PikkuFoldSound.PikkuFoldParamsSpec :=
+  { tier := .Standard128
+    degree := 256
+    modulus := pkfQ49
+    log2QX100 := 4899
+    kappa := pkfExpectedKappa vRings
+    gGroups := 17
+    nTrace := 6
+    extDeg := 8
+    fsBits := 384
+    tMax := 64
+    opBound := 18
+    bFresh := pkfExpectedBFreshMax vRings
+    jlSlack := 1024 }
+
+/-- Exact wire envelope byte length enforced by `PikkuFoldVerifier` (`5702 + kappa*1568 + vRings*98`). -/
+def pkfEnvelopeByteLen (vRings : Nat) : Nat :=
+  5702 + pkfExpectedKappa vRings * 1568 + vRings * 98
+
+/-- **Single-Source Constant & Parameter Parity (`pkf_constants_match_soundness`, `W5_08 #1`):**
+    EVM `PikkuFoldVerifier` shares `q49`, `w32`, `w16`, `op18Q16MaxSq`, and `deployedStandard128_n28`
+    definitionally/propositionally with `Dsig.Crypto.PikkuFoldSound` (zero constant drift!). -/
+theorem pkf_constants_match_soundness :
+    pkfQ49 = Dsig.Crypto.PikkuFoldSound.q49 ∧
+    pkfW32 = Dsig.Crypto.PikkuFoldSound.w32Q49 ∧
+    pkfW16 = Dsig.Crypto.PikkuFoldSound.w16Q49 ∧
+    (pkfOp18MaxSq : Int) = Dsig.Crypto.PikkuFoldSound.op18Q16MaxSq ∧
+    pkfParamsForVRings 20 = Dsig.Crypto.PikkuFoldSound.deployedStandard128_n28 := by
+  decide
+
+/-- **All 20 Admitted Ranks Satisfy `Standard128` Core-SVP (`pkf_all_admitted_ranks_satisfy_standard128_sis`):**
+    Kernel-verified across EVERY admitted `vRings ∈ 1..20`: `sisRankOkPow2 (pkfParamsForVRings vRings) .Standard128 = true`,
+    `extractedBetaSis < q49 / 2`, AND every envelope fits within `12,072 .. 17,070` bytes (`≤ 0x8000`)! -/
+theorem pkf_all_admitted_ranks_satisfy_standard128_sis :
+    ∀ vRings : Nat, 1 ≤ vRings → vRings ≤ 20 →
+      Dsig.Crypto.PikkuFoldSound.sisRankOkPow2 (pkfParamsForVRings vRings) .Standard128 = true ∧
+      (pkfParamsForVRings vRings).extractedBetaSis < (pkfParamsForVRings vRings).modulus / 2 ∧
+      12072 ≤ pkfEnvelopeByteLen vRings ∧ pkfEnvelopeByteLen vRings ≤ 17070 := by
+  have hAll :
+      ((List.range 20).all fun k =>
+        let v := k + 1
+        let p := pkfParamsForVRings v
+        Dsig.Crypto.PikkuFoldSound.sisRankOkPow2 p .Standard128 &&
+        decide (p.extractedBetaSis < p.modulus / 2) &&
+        decide (12072 ≤ pkfEnvelopeByteLen v) &&
+        decide (pkfEnvelopeByteLen v ≤ 17070)) = true := by
+    decide +kernel
+  intro vRings hLo hHi
+  have hMem : vRings - 1 ∈ List.range 20 := List.mem_range.mpr (by omega)
+  have hStep := List.all_eq_true.mp hAll (vRings - 1) hMem
+  have hEq : vRings - 1 + 1 = vRings := by omega
+  rw [hEq] at hStep
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hStep
+  exact ⟨hStep.1.1.1, hStep.1.1.2, hStep.1.2, hStep.2⟩
+
+/-- Concrete functional wire-verifier acceptance specification mirroring every guard of
+    `pkfVerifyReceipt` (`vkDigest ≠ 0`, `statementsRoot ≠ 0`, `vRings ∈ 1..20`, sound `kappa`,
+    exact envelope length, `epoch = 0`, `rejNonce < 64`, `0 < bFresh ≤ bFreshMax`, header
+    `52..64` binding, canonical `< q49` `cm_fresh` limbs, integer JL norm, terminal sumcheck
+    equality, and Q16 spectral operator norm `≤ pkfOp18MaxSq`). -/
+structure PkfkWireAcceptance where
+  vkDigest : Word
+  statementsRoot : Word
+  projMode : Nat
+  vRings : Nat
+  kappa : Nat
+  envelopeLen : Nat
+  epoch : Nat
+  rejNonce : Nat
+  bFresh : Nat
+  headerBindMatches : Bool
+  cmFreshCanonical : Bool
+  jlNormSq : Nat
+  sumcheckMatches : Bool
+  chalOpNormSq : Nat
+
+def PkfkWireAcceptance.accepted (a : PkfkWireAcceptance) : Prop :=
+  a.vkDigest ≠ 0 ∧
+  a.statementsRoot ≠ 0 ∧
+  a.projMode ≤ 1 ∧
+  1 ≤ a.vRings ∧ a.vRings ≤ 20 ∧
+  a.kappa = pkfExpectedKappa a.vRings ∧
+  a.envelopeLen = pkfEnvelopeByteLen a.vRings ∧
+  a.epoch = 0 ∧
+  a.rejNonce < 64 ∧
+  0 < a.bFresh ∧ a.bFresh ≤ pkfExpectedBFreshMax a.vRings ∧
+  a.headerBindMatches = true ∧
+  a.cmFreshCanonical = true ∧
+  a.jlNormSq ≤ 544 * a.bFresh * a.bFresh ∧
+  a.sumcheckMatches = true ∧
+  a.chalOpNormSq ≤ pkfOp18MaxSq
+
+/-- **EVM Acceptance -> `Dsig.Crypto.PikkuFoldSound` Module-SIS Extraction Soundness (`W5_08 #1`):**
+    For ANY accepted EVM `PikkuFoldVerifier` wire envelope `acc` (at ANY admitted `vRings ∈ 1..20`),
+    its deployed parameter spec `p = pkfParamsForVRings acc.vRings` satisfies `Standard128` Core-SVP
+    and `extractedBetaSis < q49 / 2`; therefore any two distinct JL-bounded witness openings
+    `z1 ≠ z2` of the same commitment under `A` yield a **nonzero-mod-`q49` Module-SIS solution**
+    `extractSisCollision z1 z2` of norm `≤ p.extractedBetaSis`! -/
+theorem pkf_evm_accepted_implies_module_sis_soundness
+    (acc : PkfkWireAcceptance) (hAcc : acc.accepted)
+    (n : Nat) (A : Nat → Nat → Nat → Int) (z1 z2 cm : Nat → Nat → Int)
+    (hOpen1 : Dsig.Crypto.PikkuFoldSound.Opens 256 n acc.kappa pkfQ49 A z1 cm)
+    (hOpen2 : Dsig.Crypto.PikkuFoldSound.Opens 256 n acc.kappa pkfQ49 A z2 cm)
+    (hNorm1 : Dsig.Crypto.PikkuFoldSound.mnorm 256 n z1 ≤
+      (((pkfParamsForVRings acc.vRings).jlSlack * (pkfParamsForVRings acc.vRings).maxBAcc : Nat) : Int) *
+      (((pkfParamsForVRings acc.vRings).jlSlack * (pkfParamsForVRings acc.vRings).maxBAcc : Nat) : Int))
+    (hNorm2 : Dsig.Crypto.PikkuFoldSound.mnorm 256 n z2 ≤
+      (((pkfParamsForVRings acc.vRings).jlSlack * (pkfParamsForVRings acc.vRings).maxBAcc : Nat) : Int) *
+      (((pkfParamsForVRings acc.vRings).jlSlack * (pkfParamsForVRings acc.vRings).maxBAcc : Nat) : Int))
+    (hDistinct : ∃ j, j < n ∧ ∃ k, k < 256 ∧ z1 j k ≠ z2 j k) :
+    let p := pkfParamsForVRings acc.vRings
+    Dsig.Crypto.PikkuFoldSound.Opens 256 n acc.kappa p.modulus A
+      (Dsig.Crypto.PikkuFoldSound.extractSisCollision z1 z2) (fun _ _ => 0) ∧
+    Dsig.Crypto.PikkuFoldSound.mnorm 256 n
+      (Dsig.Crypto.PikkuFoldSound.extractSisCollision z1 z2) ≤
+      (p.extractedBetaSis : Int) * (p.extractedBetaSis : Int) ∧
+    (∃ j, j < n ∧ ∃ k, k < 256 ∧
+      ¬ (p.modulus : Int) ∣ Dsig.Crypto.PikkuFoldSound.extractSisCollision z1 z2 j k) ∧
+    Dsig.Crypto.PikkuFoldSound.sisRankOkPow2 p .Standard128 = true := by
+  have hVR := pkf_all_admitted_ranks_satisfy_standard128_sis acc.vRings hAcc.2.2.2.1 hAcc.2.2.2.2.1
+  exact Dsig.Crypto.PikkuFoldSound.extractSisCollision_sound_for_deployed_params
+    (pkfParamsForVRings acc.vRings) .Standard128 hVR.1 hVR.2.1
+    256 n acc.kappa A z1 z2 cm hOpen1 hOpen2 hNorm1 hNorm2 hDistinct
+
+/-- **Non-Vacuity & Adversarial Acceptance Teeth (`pkf_acceptance_inhabited_and_refuters`):**
+    1. Honest `N = 2^28` (`vRings = 20, kappa = 6, len = 17,070 B`) witness satisfies `accepted`;
+    2. Under-sized `kappa = 4` at `vRings = 20` (`W5_09 H1`) FAILS `accepted`;
+    3. Non-canonical `cm_fresh` limb (`W5_09 M8`) FAILS `accepted`;
+    4. Nomad zero sentinel (`vkDigest = 0`) FAILS `accepted`. -/
+theorem pkf_acceptance_inhabited_and_refuters :
+    let honest : PkfkWireAcceptance :=
+      { vkDigest := BitVec.ofNat 256 1
+        statementsRoot := BitVec.ofNat 256 2
+        projMode := 1
+        vRings := 20
+        kappa := 6
+        envelopeLen := 17070
+        epoch := 0
+        rejNonce := 0
+        bFresh := 16384
+        headerBindMatches := true
+        cmFreshCanonical := true
+        jlNormSq := 544 * 16384 * 16384
+        sumcheckMatches := true
+        chalOpNormSq := pkfOp18MaxSq }
+    honest.accepted ∧
+    ¬ ({ honest with kappa := 4 } : PkfkWireAcceptance).accepted ∧
+    ¬ ({ honest with cmFreshCanonical := false } : PkfkWireAcceptance).accepted ∧
+    ¬ ({ honest with vkDigest := 0 } : PkfkWireAcceptance).accepted := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · refine ⟨by decide, by decide, by decide, by decide, by decide, rfl, rfl, rfl,
+            by decide, by decide, by decide, rfl, rfl, by decide, rfl, Nat.le_refl _⟩
+  · intro h; have := h.2.2.2.2.2.1; revert this; decide
+  · intro h; cases h.2.2.2.2.2.2.2.2.2.2.2.2.1
+  · intro h; exact h.1 rfl
 
 end Dreggference.Evm
 
@@ -1838,3 +2043,7 @@ end Dreggference.Evm
   Dreggference.Evm.swar_sub4_exact
   Dreggference.Evm.swar_reduce4_32sum_exact
   Dreggference.Evm.tooth_swar_add4_unreduced_noncanonical
+  Dreggference.Evm.pkf_constants_match_soundness
+  Dreggference.Evm.pkf_all_admitted_ranks_satisfy_standard128_sis
+  Dreggference.Evm.pkf_evm_accepted_implies_module_sis_soundness
+  Dreggference.Evm.pkf_acceptance_inhabited_and_refuters

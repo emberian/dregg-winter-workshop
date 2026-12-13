@@ -3140,9 +3140,17 @@ mod tests {
             ZkPcsMode::Uniform,
             |tag| crate::bushel_host::digest50(b"spined.test.commit", &[&[tag]]),
         );
+        let single_edges = four_party_ring_edges(
+            1,
+            Some(2),
+            BinZkProfile::Standard128,
+            ZkPcsMode::Uniform,
+            |tag| crate::bushel_host::digest50(b"spined.test.single", &[&[tag]]),
+        )
+        .0;
         let single_env: TurnEnvelope = assemble_co_receipt_turn(
-            edges[0].co_receipt.clone(),
-            edges[0].fill.clone(),
+            single_edges[0].co_receipt.clone(),
+            single_edges[0].fill.clone(),
             [0xAA; 50],
             1,
             0,
@@ -3160,6 +3168,12 @@ mod tests {
         trailing.push(0);
         assert!(AssembledCoReceipt::from_wire_bytes(&trailing).is_err());
         assert!(client.accept_co_receipt(&single).unwrap().accepted());
+        // Tooth H-2: Replaying the ordinary co-receipt through SpinedHost MUST be rejected!
+        assert!(client.accept_co_receipt(&single).is_err());
+        // Tooth H-1: Corrupted conservation proof on co-receipt through SpinedHost MUST be rejected!
+        let mut bad_cons = (*single).clone();
+        bad_cons.conservation.fee ^= 1;
+        assert!(client.accept_co_receipt(&bad_cons).is_err());
 
         let batch_env: TurnEnvelope = assemble_batch_co_receipts(
             edges,
@@ -3224,12 +3238,19 @@ mod tests {
             proof: TurnProof::PureHashSlabBatch(Box::new(members[0].claim())),
         };
         let nft_proof = initial_host.prepare_nft_witness(std::slice::from_ref(&turn)).unwrap();
-        assert!(matches!(nft_proof, NftBatchProof::MerkleWitness(_)));
+        let post_nft_root = match &nft_proof {
+            NftBatchProof::MerkleWitness(w) => w.post_root,
+            _ => panic!("expected MerkleWitness"),
+        };
+        let turns_root =
+            crate::layerless_spine::canonical_spine_turns_root(std::slice::from_ref(&turn), &[]);
+        let content_commitment =
+            crate::layerless_spine::spine_block_content_commitment(&turns_root, &post_nft_root, fee);
 
         let chain = initial_host.dpwt_chain();
         let next_height = chain.next_height();
         let payload_digest = job.a_root();
-        let tx_root = derive_job_miner_sigma(
+        let job_sigma = derive_job_miner_sigma(
             &chain.tip_hash,
             next_height,
             chain.required_target(),
@@ -3237,6 +3258,7 @@ mod tests {
             &payload_digest,
             &miner_id,
         );
+        let tx_root = dark_pouw::chain::bind_job_sigma_to_content(&job_sigma, &content_commitment);
         let template = chain.next_template(miner_id, tx_root);
         let mined = mine_block_lpn_cpu_one_pass(
             &template,

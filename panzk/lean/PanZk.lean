@@ -206,4 +206,6 @@ import PanZk.Zkvm.Rv64ImGptTeeth
 import PanZk.Bushel.CapTpVatMesh
 import PanZk.Bushel.ProtocolClassElab
 import PanZk.Bushel.Pool5CellBridge
+import PanZk.Bushel.Soonvar
+import PanZk.Bushel.Lair
 import PanZk.ZkLean.InductiveKernelCheck

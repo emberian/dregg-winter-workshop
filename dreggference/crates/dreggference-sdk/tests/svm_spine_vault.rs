@@ -28,11 +28,12 @@ use dreggference_sdk::pool_tab::{
 };
 use dreggference_sdk::spine_vault::{
     ix_assert_spine_tip, ix_challenge_spine_tip, ix_claim_zk_spine_outbox,
-    ix_close_spine_challenge, ix_finalize_spine_tip, ix_fund_zk_spine_vault,
-    ix_init_zk_spine_vault, ix_respond_spine_evidence, ix_respond_spine_object_zk,
-    ix_slash_unanswered_spine_tip, ixs_stage_spine_evidence, spine_challenge_pda,
-    spine_evidence_account_len, spine_payout_nf_pda, spine_tip_pda, zk_spine_vault_pda,
-    AdmittedLaneVks, OutboxPayout, SpineBlock, SpineDispute, SpineNftTree, SpineObject, SpineOutbox,
+    ix_close_spine_challenge, ix_deposit_domain_inflow, ix_finalize_spine_tip,
+    ix_finalize_spine_tip_with_domain_cap, ix_fund_zk_spine_vault, ix_init_zk_spine_vault,
+    ix_respond_spine_evidence, ix_respond_spine_object_zk, ix_slash_unanswered_spine_tip,
+    ixs_stage_spine_evidence, spine_challenge_pda, spine_evidence_account_len,
+    spine_payout_nf_pda, spine_tip_pda, zk_spine_vault_pda, AdmittedLaneVks, OutboxPayout,
+    SpineBlock, SpineDispute, SpineNftTree, SpineObject, SpineOutbox,
 };
 use dreggference_wire::anon_pool::{ZK_MAX_CHUNK, ZK_STAGE_PAYLOAD_OFF};
 use dreggference_wire::anon_pool::zk_public_words;
@@ -42,9 +43,10 @@ use dreggference_wire::pool_spend::{
 };
 use dreggference_wire::protocol::DreggError;
 use dreggference_wire::spine_vault::{
-    lane_binding, outbox_rail, spine_slash_split, spine_tip_root, tip_status, FaultKind,
-    InitSpineVaultArgs, OutboxPayoutClaim, SpineOutboxAppend, SpinePayoutRecord, SpineTipAssertion,
-    SpineTipFields, SpineVaultRules, ZkSpineVault, MIN_SPINE_WINDOW_SLOTS,
+    deterministic_seal_nullifier, lane_binding, outbox_rail, spine_slash_split, spine_tip_root,
+    tip_status, FaultKind, InitSpineVaultArgs, OutboxPayoutClaim, SpineOutboxAppend,
+    SpinePayoutRecord, SpineTipAssertion, SpineTipFields, SpineVaultRules, ZkSpineVault,
+    MIN_SPINE_WINDOW_SLOTS,
 };
 use litesvm::LiteSVM;
 use solana_address::Address;
@@ -280,7 +282,7 @@ fn honest_block(
     objects: &[SpineObject],
     outbox: &mut dyn SpineOutboxAppend,
 ) -> SpineBlock {
-    let seal_nf = [0xEE - vault.finalized_height as u8; 32];
+    let seal_nf = deterministic_seal_nullifier(&vault.finalized_tip_root, vault.finalized_height + 1);
     SpineBlock::build(&addr.to_bytes(), vault, objects, &seal_nf, nft, outbox).expect("a well-formed block")
 }
 
@@ -376,12 +378,20 @@ fn keyless_vault_funds_finalizes_a_tip_and_pays_a_proven_outbox_payout_once() {
     let e = send_err(&mut env.svm, &[ix_assert_spine_tip(&program, &asserter.pubkey(), &vault, 2, &block.fields)], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineTipInvalid);
 
+    // Credit domain 1's pessimistic inflow cap (`H3` domain containment on optimistic tips)
+    let dom1_funder = funded(&mut env.svm, 4);
+    send(&mut env.svm, &[ix_deposit_domain_inflow(&program, &dom1_funder.pubkey(), &vault, 1, 2 * SOL)], &dom1_funder, &[&dom1_funder]);
     // Not before the window has passed.
     let keeper = funded(&mut env.svm, 30);
-    let fin = ix_finalize_spine_tip(&program, &vault, &tip, &asserter.pubkey());
+    let fin = ix_finalize_spine_tip_with_domain_cap(&program, &vault, &tip, &asserter.pubkey(), 1);
     warp(&mut env.svm, asserted_at + WINDOW);
     expect(&send_err(&mut env.svm, &[fin.clone()], &keeper, &[&keeper]), DreggError::SpineWindow);
     warp(&mut env.svm, asserted_at + WINDOW + 1);
+    // Finalizing a paying optimistic tip WITHOUT domain_cap MUST be rejected (`H3`)!
+    expect(
+        &send_err(&mut env.svm, &[ix_finalize_spine_tip(&program, &vault, &tip, &asserter.pubkey())], &keeper, &[&keeper]),
+        DreggError::SpineDomainCapExceeded,
+    );
     let asserter_before = lamports(&env.svm, &asserter.pubkey());
     let tip_lamports = lamports(&env.svm, &tip);
     send(&mut env.svm, &[fin], &keeper, &[&keeper]);
@@ -562,8 +572,10 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
         assert_eq!(lamports(&env.svm, &c.pubkey()), before[i] - FEE - CHALLENGER_BOND, "challenger {i} lost its bond, nothing else");
     }
     assert_eq!(env.tip(&tip).open_challenges, 0);
+    let dom1_funder = funded(&mut env.svm, 3);
+    send(&mut env.svm, &[ix_deposit_domain_inflow(&program, &dom1_funder.pubkey(), &vault, 1, 2 * SOL)], &dom1_funder, &[&dom1_funder]);
     warp(&mut env.svm, asserted_at + WINDOW + 1);
-    send(&mut env.svm, &[ix_finalize_spine_tip(&program, &vault, &tip, &asserter.pubkey())], &asserter, &[&asserter]);
+    send(&mut env.svm, &[ix_finalize_spine_tip_with_domain_cap(&program, &vault, &tip, &asserter.pubkey(), 1)], &asserter, &[&asserter]);
     assert_eq!(env.vault(&vault).finalized_tip_root, block.fields.tip_root);
 }
 
@@ -642,15 +654,17 @@ fn a_tip_inflating_its_payouts_cannot_answer_and_is_slashed_ten_ninety() {
     assert_eq!(env.vault(&vault).total_slashed_in, to_vault + bond);
 
     // The honest block lands at the same height as tip number 2.
+    let dom1_funder = funded(&mut env.svm, 3);
+    send(&mut env.svm, &[ix_deposit_domain_inflow(&program, &dom1_funder.pubkey(), &vault, 1, SOL)], &dom1_funder, &[&dom1_funder]);
     let honest_asserter = funded(&mut env.svm, 3);
     send(&mut env.svm, &[ix_assert_spine_tip(&program, &honest_asserter.pubkey(), &vault, 2, &honest.fields)], &honest_asserter, &[&honest_asserter]);
     let tip2 = spine_tip_pda(&program, &vault, 2).0;
     let asserted2 = slot(&env.svm);
     warp(&mut env.svm, asserted2 + WINDOW + 1);
-    send(&mut env.svm, &[ix_finalize_spine_tip(&program, &vault, &tip2, &honest_asserter.pubkey())], &keeper, &[&keeper]);
+    send(&mut env.svm, &[ix_finalize_spine_tip_with_domain_cap(&program, &vault, &tip2, &honest_asserter.pubkey(), 1)], &keeper, &[&keeper]);
     let v2 = env.vault(&vault);
     assert_eq!((v2.finalized_height, v2.finalized_tip_root, v2.outbox_liability), (1, honest.fields.tip_root, SOL / 2));
-    assert_eq!(lamports(&env.svm, &vault), vault_before + to_vault + bond, "the vault is intact plus the slash");
+    assert_eq!(lamports(&env.svm, &vault), vault_before + to_vault + bond + SOL, "the vault is intact plus the slash and domain inflow");
 }
 
 #[test]
@@ -675,8 +689,10 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     let dispute = |fault: FaultKind, c: &Keypair| SpineDispute { vault, tip, fault, asserter: a_key, challenger: c.pubkey() };
     let fold_ev = env.stage_evidence(&asserter, &block.header_fold_evidence());
     let gap_ev = env.stage_evidence(&asserter, &block.nft_gap_evidence(1));
+    let dom1_funder = funded(&mut env.svm, 3);
+    send(&mut env.svm, &[ix_deposit_domain_inflow(&program, &dom1_funder.pubkey(), &vault, 1, 2 * SOL)], &dom1_funder, &[&dom1_funder]);
     let keeper = funded(&mut env.svm, 2);
-    let finalize = ix_finalize_spine_tip(&program, &vault, &tip, &a_key);
+    let finalize = ix_finalize_spine_tip_with_domain_cap(&program, &vault, &tip, &a_key, 1);
 
     // The fold is challenged at once; the gap step on the last slot of the window.
     send(&mut env.svm, &[ix_challenge_spine_tip(&program, &c_fold.pubkey(), &vault, &tip, fold)], &c_fold, &[&c_fold]);
@@ -847,9 +863,11 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
     let tip = spine_tip_pda(&program, &vault, 1).0;
     send(&mut env.svm, &[ix_assert_spine_tip(&program, &asserter.pubkey(), &vault, 1, &block.fields)], &asserter, &[&asserter]);
     let asserted_at = slot(&env.svm);
+    let dom1_funder = funded(&mut env.svm, 4);
+    send(&mut env.svm, &[ix_deposit_domain_inflow(&program, &dom1_funder.pubkey(), &vault, 1, 2 * SOL)], &dom1_funder, &[&dom1_funder]);
     let keeper = funded(&mut env.svm, 40);
     warp(&mut env.svm, asserted_at + WINDOW + 1);
-    send(&mut env.svm, &[ix_finalize_spine_tip(&program, &vault, &tip, &asserter.pubkey())], &keeper, &[&keeper]);
+    send(&mut env.svm, &[ix_finalize_spine_tip_with_domain_cap(&program, &vault, &tip, &asserter.pubkey(), 1)], &keeper, &[&keeper]);
     assert_eq!(env.vault(&vault).finalized_outbox_root, outbox.root());
 
     // Alice's payout under the Lean circuit.

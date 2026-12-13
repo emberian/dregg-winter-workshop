@@ -5,6 +5,7 @@ import Dreggference.Evm.DreggFiVault
 import Dreggference.Evm.KeccakReceiptVerifier
 import Dreggference.Evm.DreggFiSpineBridge
 import Dreggference.Evm.PikkuFoldVerifier
+import Dreggference.Evm.DreggPortal
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -48,7 +49,8 @@ def dreggFiArtifacts : List (String × EvmProg) := [
   ("KeccakReceiptVerifier", keccakReceiptVerifierProg),
   ("DreggFiVault", dreggFiVaultProg),
   ("DreggFiSpineBridge", dreggFiSpineBridgeProg),
-  ("PikkuFoldVerifier", pikkuFoldVerifierProg)
+  ("PikkuFoldVerifier", pikkuFoldVerifierProg),
+  ("DreggPortal", dreggPortalProg)
 ]
 
 /-! ## 1. Direct `emberian/jaune` Refinement Theorems -/
@@ -136,6 +138,25 @@ theorem pikkuFoldVerifier_refine_entered (code : ByteArray)
     (Jaune.Frame.run r >>= Jaune.settle f) =
       (pikkuFoldVerifierProg.eval r.context r.state >>= Jaune.settle f) :=
   evmCompile_sound_jaune_entered pikkuFoldVerifierProg code hComp f r hEnter hCode
+
+/-- The emitted `DreggPortal.bin` (`IDreggPortal` Anchorcall + Powercall ABI) refines
+    `dreggPortalProg` directly under `Jaune`. -/
+theorem dreggPortal_refine (code : ByteArray)
+    (hComp : EvmProg.compile dreggPortalProg = .ok code)
+    (f : Jaune.Frame) (hCode : f.message.context.code = code)
+    (s : Jaune.Frame.State) (hEmpty : s.machine.stack = []) :
+    (Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) =
+      (dreggPortalProg.eval f.message.context s >>= Jaune.settle f) :=
+  evmCompile_sound_jaune dreggPortalProg code hComp f hCode s hEmpty
+
+/-- The emitted `DreggPortal.bin` refines `dreggPortalProg` from any `Jaune.enter` call frame. -/
+theorem dreggPortal_refine_entered (code : ByteArray)
+    (hComp : EvmProg.compile dreggPortalProg = .ok code)
+    (f : Jaune.Frame) (r : Jaune.Frame.Running)
+    (hEnter : Jaune.enter f = .run r) (hCode : f.message.context.code = code) :
+    (Jaune.Frame.run r >>= Jaune.settle f) =
+      (dreggPortalProg.eval r.context r.state >>= Jaune.settle f) :=
+  evmCompile_sound_jaune_entered dreggPortalProg code hComp f r hEnter hCode
 
 /-! ## 2. `evm_frame` World, Persistent-Storage & Transient-Storage Frame-Purity Proofs -/
 
@@ -264,6 +285,11 @@ end Dreggference.Evm
   Dreggference.Evm.keccakReceiptVerifier_refine
   Dreggference.Evm.pikkuFoldVerifier_refine
   Dreggference.Evm.pikkuFoldVerifier_refine_entered
+  Dreggference.Evm.dreggPortal_refine
+  Dreggference.Evm.dreggPortal_refine_entered
+  Dreggference.Evm.EvmDsl.dsl_ascii_chunks_and_max_stack_depth_teeth
+  Dreggference.Evm.Elab.runEntrypointChecked_bounds
+  Dreggference.Evm.Elab.elab_allocator_hard_limit_teeth
   Dreggference.Evm.evmCompile_sound_jaune_exit
   Dreggference.Evm.evmCompile_sound_jaune
   Dreggference.Evm.evmCompile_sound_jaune_entered

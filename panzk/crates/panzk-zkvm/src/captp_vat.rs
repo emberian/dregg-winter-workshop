@@ -38,6 +38,7 @@
 //!    laundering attempts deterministically at the border).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
 use dreggference_wire::pool5_payword::{
@@ -59,6 +60,7 @@ use crate::prefix_umem::{
     BitPrefix, BlindFrameSpine, PrefixRadixUmem, PrefixUmemError, RegionScope, UmemRegionSlot,
     umem_node_digest,
 };
+use crate::soonvar::full_membrane_stack_root;
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
 use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
 
@@ -112,12 +114,16 @@ pub enum CapTpError {
     RegionScopeViolation,
     HandoffRejected(&'static str),
     HandoffReplay,
+    PromiseIdExhausted,
     PromiseUnknown(PromiseId),
+    PromiseAlreadyResolved(PromiseId),
     PromisePortMismatch,
+    PromiseOutputMismatch,
     PromiseNotResolved(PromiseId),
     TransclusionRequiresPersistentSensory,
     TransclusionDigestMismatch,
     TransclusionNotFound(Digest50),
+    XanaduChannelTooLarge { requested: u64, max: u64 },
     WormholeRefused(WormholeRefusal),
     Entropy(String),
     SigningFailed,
@@ -130,6 +136,9 @@ pub enum WormholeRefusal {
     ForeignPhysicsDomain { expected: u64, got: u64 },
     ConservationFloorViolated { cumulative_violation: u64 },
     AncestorAnchorMismatch,
+    DisconnectedCausalCone,
+    CrossingReplay,
+    MissingOrSpentCraftInput,
     ItemBindingMismatch(&'static str),
     UnbalancedItemCraft { consumed_mass: u64, produced_mass: u64 },
     InvalidCausalCone(DagPcdError),
@@ -352,11 +361,15 @@ impl SwissCap {
         digest32_ts(b"captp.swiss_hash.v1", &[&self.host_vat.to_le_bytes(), &self.swiss_num])
     }
 
-    /// Verify this capability's `DRGLINK/BUS/v1` port commitment against its private `bus_salt`.
+    /// Verify this capability's `DRGLINK/BUS/v1` port commitment against its private `bus_salt`
+    /// over the COMPLETE canonical 256-bit descriptor hash (`M-1`: zero 64-bit truncation!).
     pub fn verify_bus_port(&self, bus_salt: [u64; 4]) -> bool {
         let payload = swiss_cap_bus_payload(
             self.host_vat,
             self.cell_id,
+            self.target,
+            &self.region_scope,
+            &self.grant,
             &self.swiss_hash(),
             &self.membrane_stack,
         );
@@ -367,19 +380,35 @@ impl SwissCap {
     }
 }
 
+/// Complete 256-bit (`4 x u64`) canonical `SwissCap` descriptor commitment binding `host_vat`,
+/// `cell_id`, `target`, `region_scope`, `grant`, full 256-bit `swiss_hash`, AND full 256-bit
+/// `full_membrane_stack_root` (closing `M-1` — zero 64-bit truncation or omitted authority fields!).
 fn swiss_cap_bus_payload(
     host_vat: VatId,
     cell_id: CellId,
+    target: Target,
+    region_scope: &RegionScope,
+    grant: &AuthGrant,
     swiss_hash: &[u8; 32],
     membranes: &[MembraneId],
 ) -> [u64; 4] {
-    let mem_digest = digest32_ts(b"captp.membrane_stack.v1", &[&words_bytes(membranes)]);
-    [
-        host_vat,
-        cell_id,
-        first_u64_le(swiss_hash),
-        first_u64_le(&mem_digest),
-    ]
+    let scope_bytes = region_scope.canonical_bytes();
+    let grant_bytes = grant.bytes();
+    let mem_root = full_membrane_stack_root(membranes);
+    let full_digest = digest32_ts(
+        b"captp.swiss_cap.descriptor.v2",
+        &[
+            &host_vat.to_le_bytes(),
+            &cell_id.to_le_bytes(),
+            &target.0.to_le_bytes(),
+            &target.1.to_le_bytes(),
+            &scope_bytes,
+            &grant_bytes,
+            swiss_hash,
+            &mem_root,
+        ],
+    );
+    bytes32_to_words4(&full_digest)
 }
 
 /// Exporter-side record keeping the mapping from a public epistemic [`SwissCap`] back to the vat's
@@ -425,11 +454,17 @@ pub struct WormholeHandoffGive {
 
 impl WormholeHandoffGive {
     /// Canonical byte message signed by `introducer_vat` under [`WORMHOLE_HANDOFF_MLDSA_CTX`].
+    /// Uses single-source `RegionScope::canonical_bytes()` (`F-5`) and binds `handoff_bus_port`
+    /// direction + schema + commit48 (`M-2`).
     pub fn sign_message(&self) -> Vec<u8> {
-        let scope_bytes = region_scope_bytes(&self.attenuated_scope);
+        let scope_bytes = self.attenuated_scope.canonical_bytes();
         let mem_bytes = words_bytes(&self.inherited_membranes);
+        let dir_byte = match self.handoff_bus_port.direction {
+            BusPortDir::ImportHyp => 0u8,
+            BusPortDir::Export => 1u8,
+        };
         let mut msg = Vec::with_capacity(256);
-        msg.extend_from_slice(b"CAPTP.WORMHOLE.GIVE.V1");
+        msg.extend_from_slice(b"CAPTP.WORMHOLE.GIVE.V2");
         msg.extend_from_slice(&self.handoff_id);
         msg.extend_from_slice(&self.introducer_vat.to_le_bytes());
         msg.extend_from_slice(&self.receiver_vat.to_le_bytes());
@@ -441,6 +476,7 @@ impl WormholeHandoffGive {
         msg.extend_from_slice(&(self.inherited_membranes.len() as u64).to_le_bytes());
         msg.extend_from_slice(&mem_bytes);
         msg.extend_from_slice(&self.receiver_pk_hash);
+        msg.push(dir_byte);
         msg.extend_from_slice(&self.handoff_bus_port.schema.to_le_bytes());
         msg.extend_from_slice(&self.handoff_bus_port.commit);
         msg
@@ -472,32 +508,73 @@ impl WormholeHandoffCert {
     }
 }
 
-fn region_scope_bytes(scope: &RegionScope) -> Vec<u8> {
-    let mut out = Vec::new();
-    match scope {
-        RegionScope::Any => out.push(0),
-        RegionScope::Bushel(b) => {
-            out.push(1);
-            out.extend_from_slice(&b.to_le_bytes());
-        }
-        RegionScope::Object(b, i) => {
-            out.push(2);
-            out.extend_from_slice(&b.to_le_bytes());
-            out.extend_from_slice(&i.to_le_bytes());
-        }
-        RegionScope::Region { bushel_id, instance_id, prefix } => {
-            out.push(3);
-            out.extend_from_slice(&bushel_id.to_le_bytes());
-            out.extend_from_slice(&instance_id.to_le_bytes());
-            out.extend_from_slice(&prefix.canonical_bytes());
-        }
-    }
-    out
+// ================================================================================================
+// 2. 1-RTT ZkPromise / Soonvar Pipelining (a <- b() <- c()) Folded via Qrom148 DagPcd
+// ================================================================================================
+
+/// Canonical 256-bit origin-packet binding (`H-6`): commits `promise_id`, `origin_vat`,
+/// `resolver_vat`, `target_cap_port`, complete `VatOp` (`op_bit`, `target_prefix`, all 4 `args`),
+/// AND full 256-bit `full_membrane_stack_root` directly into the `DagPcd` origin `local_secret`!
+fn promise_origin_binding_words(
+    promise_id: PromiseId,
+    origin_vat: VatId,
+    resolver_vat: VatId,
+    target_cap_port: &ZoleanBusPort,
+    op: &VatOp,
+    membranes: &[MembraneId],
+) -> [u64; 4] {
+    let mem_root = full_membrane_stack_root(membranes);
+    let dig = digest32_ts(
+        b"captp.promise.origin.v2",
+        &[
+            &promise_id.to_le_bytes(),
+            &origin_vat.to_le_bytes(),
+            &resolver_vat.to_le_bytes(),
+            &target_cap_port.schema.to_le_bytes(),
+            &target_cap_port.commit,
+            &op.op_bit.to_le_bytes(),
+            &op.target_prefix.canonical_bytes(),
+            &words_bytes(&op.args),
+            &mem_root,
+        ],
+    );
+    bytes32_to_words4(&dig)
 }
 
-// ================================================================================================
-// 2. 1-RTT ZkPromise Pipelining (a <- b() <- c()) Folded via Qrom148 DagPcd
-// ================================================================================================
+/// Canonical 256-bit binding committing `resolved_output` into Vat B's `DagPcd` `local_secret` (`C-4`).
+fn promise_resolved_output_binding_words(
+    promise_id: PromiseId,
+    origin_port: &ZoleanBusPort,
+    resolved_output: [u64; 4],
+) -> [u64; 4] {
+    let dig = digest32_ts(
+        b"captp.promise.resolved_output.v2",
+        &[
+            &promise_id.to_le_bytes(),
+            &origin_port.commit,
+            &words_bytes(&resolved_output),
+        ],
+    );
+    bytes32_to_words4(&dig)
+}
+
+/// Canonical 256-bit binding committing `final_output` into Vat C's folded diamond `DagPcd`
+/// `local_secret` (`C-4`) so mutating `receipt.final_output` is deterministically rejected!
+fn promise_final_output_binding_words(
+    resolved_promise_port: &ZoleanBusPort,
+    pipelined_ingress_port: &ZoleanBusPort,
+    final_output: [u64; 4],
+) -> [u64; 4] {
+    let dig = digest32_ts(
+        b"captp.promise.final_output.v2",
+        &[
+            &resolved_promise_port.commit,
+            &pipelined_ingress_port.commit,
+            &words_bytes(&final_output),
+        ],
+    );
+    bytes32_to_words4(&dig)
+}
 
 /// Structured Vat operation sent across an eventual or pipelined message turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -549,6 +626,12 @@ pub struct PipelinedSendPacket {
     pub pipelined_promise: ZkPromise,
     pub awaited_promise_id: PromiseId,
     pub awaited_origin_port: ZoleanBusPort,
+    /// Authenticated A->B target capability port, operation, and membrane stack committed inside
+    /// `origin_open.payload.state_tag` (blocking `H-6` A->B membrane stripping!).
+    pub awaited_resolver_vat: VatId,
+    pub awaited_target_cap_port: ZoleanBusPort,
+    pub awaited_op: VatOp,
+    pub awaited_membrane_stack: Vec<MembraneId>,
     pub target_cap: SwissCap,
     pub op: VatOp,
     pub origin_cert: DagPcdCertificate,
@@ -568,6 +651,9 @@ pub struct PromiseResolutionPacket {
 /// Constant-size folded 3-vat causal diamond receipt (`v_a -> {v_b, v_c_pre} -> v_c_merge`)
 /// proved under [`DagPcdSecurityBudget::ZERO_LOSS_128_1M`] (`Qrom148`) and verifiable locally by
 /// any 4th peer in milliseconds with **zero blockchain**.
+///
+/// Carries `folded_open`, `resolved_open`, and `c_pre_open` so [`verify_pipelined_diamond_receipt`]
+/// cryptographically binds `final_output` to `folded_cert`'s `state_tag` (`C-4`).
 #[derive(Clone, Debug)]
 pub struct PipelinedDiamondReceipt {
     pub vk_domain: u64,
@@ -576,6 +662,9 @@ pub struct PipelinedDiamondReceipt {
     pub resolved_promise_port: ZoleanBusPort,
     pub pipelined_ingress_port: ZoleanBusPort,
     pub folded_cert: DagPcdCertificate,
+    pub folded_open: DagPcdPrivateOpening,
+    pub resolved_open: DagPcdPrivateOpening,
+    pub c_pre_open: DagPcdPrivateOpening,
     pub final_output: [u64; 4],
     /// Optional full 4-node linked frontier `[v_a, v_b, v_c_pre, v_c_merge]` for frontier audits.
     pub diamond_frontier: Option<Vec<DagPcdCertificate>>,
@@ -583,11 +672,10 @@ pub struct PipelinedDiamondReceipt {
 
 /// Local succinct verification of a 3-vat [`PipelinedDiamondReceipt`] by any 4th peer (zero chain!).
 ///
-/// Enforces `Qrom148` (`ZERO_LOSS_128_1M`, `>= 148`-bit per-node QROM headroom => `>= 128` bits
-/// across `2^20`-node causal cones), rejects profile downgrades (`Standard128` / `Everyday80`),
-/// checks exact `DRGLINK/BUS/v1` parent port binding `[resolved_promise_port, pipelined_ingress_port]`,
-/// and (when `diamond_frontier` is attached) verifies the full linked 4-node reconvergent diamond
-/// `0 -> {1, 2} -> 3`!
+/// Enforces `Qrom148` (`ZERO_LOSS_128_1M`), binds `final_output` directly into `folded_cert`'s
+/// verified `DRGLINK/BUS/v1` `state_tag` (`C-4`: mutating `final_output` fails immediately!),
+/// checks exact parent port binding `[resolved_promise_port, pipelined_ingress_port]`, and
+/// (when `diamond_frontier` is attached) verifies the full linked 4-node reconvergent diamond!
 pub fn verify_pipelined_diamond_receipt(
     receipt: &PipelinedDiamondReceipt,
 ) -> Result<(), CapTpError> {
@@ -605,14 +693,50 @@ pub fn verify_pipelined_diamond_receipt(
     {
         return Err(CapTpError::PromisePortMismatch);
     }
-    // 1. Succinct O(1) verification of the single constant-size folded `Qrom148` receipt.
+    // 1. Verify exact `DRGLINK/BUS/v1` openings of `resolved`, `c_pre`, and `folded`, and bind
+    //    `receipt.final_output` into `folded_open.payload.state_tag` (`C-4`)!
+    let res_com = drglink_commit48(
+        DAG_PCD_BUS_SCHEMA,
+        receipt.resolved_open.payload.to_words(),
+        receipt.resolved_open.export_salt,
+    );
+    let cpre_com = drglink_commit48(
+        DAG_PCD_BUS_SCHEMA,
+        receipt.c_pre_open.payload.to_words(),
+        receipt.c_pre_open.export_salt,
+    );
+    let fold_com = drglink_commit48(
+        DAG_PCD_BUS_SCHEMA,
+        receipt.folded_open.payload.to_words(),
+        receipt.folded_open.export_salt,
+    );
+    if receipt.resolved_promise_port.commit != res_com
+        || receipt.pipelined_ingress_port.commit != cpre_com
+        || receipt.folded_cert.export_bus_port.commit != fold_com
+    {
+        return Err(CapTpError::PromisePortMismatch);
+    }
+    let want_final_secret = promise_final_output_binding_words(
+        &receipt.resolved_promise_port,
+        &receipt.pipelined_ingress_port,
+        receipt.final_output,
+    );
+    let want_final_tag = expected_dag_pcd_state_tag(
+        receipt.vk_domain,
+        &[receipt.resolved_open.payload, receipt.c_pre_open.payload],
+        want_final_secret,
+    );
+    if receipt.folded_open.payload.state_tag != want_final_tag {
+        return Err(CapTpError::PromiseOutputMismatch);
+    }
+    // 2. Succinct O(1) verification of the single constant-size folded `Qrom148` receipt.
     DagPcdEngine::verify_node_with_budget(
         receipt.vk_domain,
         receipt.budget,
         None,
         &receipt.folded_cert,
     )?;
-    // 2. If full diamond frontier is attached, verify all 4 nodes & reconvergent edges `0 -> {1,2} -> 3`.
+    // 3. If full diamond frontier is attached, verify all 4 nodes & reconvergent edges `0 -> {1,2} -> 3`.
     if let Some(frontier) = &receipt.diamond_frontier {
         if frontier.len() != 4
             || frontier[0].export_bus_port != receipt.origin_port
@@ -695,6 +819,9 @@ pub fn xanadu_payword_scope(
 /// Checkpoint stride inside [`XanaduReaderChannel`] for `O(1)` amortized `TurboSHAKE12` tick emission.
 const XANADU_PAYWORD_STRIDE: u32 = 64;
 
+/// Upper bound on ticks per Xanadu channel open (`P-1`: prevents `u32::MAX` 2 GiB startup DoS).
+pub const MAX_XANADU_CHANNEL_TICKS: u64 = 1 << 20;
+
 /// Reader-side (`vat_b`) `O(1)` checkpointed streaming micro-royalty emitter backed by
 /// `dreggference_wire::pool5_payword::payword_step_ts12` (`TurboSHAKE12` `Keccak-p[1600,12]` hash
 /// chain, emitting canonical `108 B` `DTIK0001` wire frames verified by [`ShieldedPayWordVerifier`]).
@@ -722,6 +849,12 @@ impl XanaduReaderChannel {
         expiry_slot: u64,
         payer_refund_owner_root: [u8; 32],
     ) -> Result<Self, CapTpError> {
+        if max_ticks > MAX_XANADU_CHANNEL_TICKS {
+            return Err(CapTpError::XanaduChannelTooLarge {
+                requested: max_ticks,
+                max: MAX_XANADU_CHANNEL_TICKS,
+            });
+        }
         let terms = Pool5PayWordChannelTerms::open_from_seed(
             &pay_seed,
             max_ticks,
@@ -820,20 +953,25 @@ pub struct XanaduAuthorMeter {
 }
 
 impl XanaduAuthorMeter {
-    /// Verify an incoming `108 B` `DTIK0001` micro-royalty tick and credit the author's meter.
+    /// Failure-atomically verify an incoming `108 B` `DTIK0001` micro-royalty tick and credit the
+    /// author's meter (`M-5`: stages verifier & arithmetic before mutating `self`!).
     pub fn accept_tick(&mut self, wire_tick: &[u8]) -> Result<u64, CapTpError> {
-        let delta = self.verifier.verify_wire_tick(wire_tick)?;
+        let mut staged_verifier = self.verifier;
+        let delta = staged_verifier.verify_wire_tick(wire_tick)?;
         let earned = u64::from(delta)
             .checked_mul(self.royalty_per_tick)
             .ok_or(Pool5PayWordError::Overflow)?;
-        self.accepted_ticks = self
+        let next_ticks = self
             .accepted_ticks
             .checked_add(u64::from(delta))
             .ok_or(Pool5PayWordError::Overflow)?;
-        self.total_royalties_earned = self
+        let next_earned = self
             .total_royalties_earned
             .checked_add(earned)
             .ok_or(Pool5PayWordError::Overflow)?;
+        self.verifier = staged_verifier;
+        self.accepted_ticks = next_ticks;
+        self.total_royalties_earned = next_earned;
         Ok(earned)
     }
 
@@ -871,6 +1009,10 @@ pub struct CapTpVat {
     consumed_handoffs: BTreeSet<[u8; 32]>,
     next_promise_id: PromiseId,
     promises: BTreeMap<PromiseId, ZkPromise>,
+    /// Exactly-once resolver execution log (`H-5`): `(origin_vat, promise_id)`.
+    resolved_promises: BTreeSet<(VatId, PromiseId)>,
+    /// Exactly-once pipelined settlement log (`H-5`): `(origin_vat, pipelined_promise_id)`.
+    settled_pipelined: BTreeSet<(VatId, PromiseId)>,
 }
 
 impl CapTpVat {
@@ -892,6 +1034,8 @@ impl CapTpVat {
             consumed_handoffs: BTreeSet::new(),
             next_promise_id: 1,
             promises: BTreeMap::new(),
+            resolved_promises: BTreeSet::new(),
+            settled_pipelined: BTreeSet::new(),
         }
     }
 
@@ -1015,7 +1159,15 @@ impl CapTpVat {
         let bus_salt = sample_words4(b"captp/phi/bus-salt/v1", caller_entropy)?;
         let swiss_hash =
             digest32_ts(b"captp.swiss_hash.v1", &[&self.vat_id.to_le_bytes(), &swiss_num]);
-        let payload = swiss_cap_bus_payload(self.vat_id, cell_id, &swiss_hash, &membrane_stack);
+        let payload = swiss_cap_bus_payload(
+            self.vat_id,
+            cell_id,
+            cell.target,
+            &region_scope,
+            &attenuated_grant,
+            &swiss_hash,
+            &membrane_stack,
+        );
         let bus_port = ZoleanBusWitness {
             direction: BusPortDir::Export,
             schema: CAPTP_SWISS_BUS_SCHEMA,
@@ -1412,6 +1564,11 @@ impl CapTpVat {
         ) {
             return Err(CapTpError::HandoffRejected("invalid receiver ML-DSA-44 signature"));
         }
+        if give.handoff_bus_port.direction != BusPortDir::Export
+            || give.handoff_bus_port.schema != CAPTP_HANDOFF_BUS_SCHEMA
+        {
+            return Err(CapTpError::HandoffRejected("invalid handoff_bus_port direction or schema"));
+        }
         if let Some(pcd) = &give.pcd_cert {
             DagPcdEngine::verify_node_with_budget(
                 VK_WORMHOLE_HANDOFF_DOMAIN,
@@ -1493,13 +1650,17 @@ impl CapTpVat {
         }
 
         let promise_id = self.next_promise_id;
-        self.next_promise_id += 1;
-        let op_secret = [
+        let next_pid = promise_id
+            .checked_add(1)
+            .ok_or(CapTpError::PromiseIdExhausted)?;
+        let op_secret = promise_origin_binding_words(
             promise_id,
             self.vat_id,
             target_cap.host_vat,
-            op.args[0] ^ op.args[1],
-        ];
+            &target_cap.bus_port,
+            &op,
+            &target_cap.membrane_stack,
+        );
         let (origin_cert, origin_open) = DagPcdEngine::prove_node_zk_with_budget(
             &DagPcdNode {
                 vk_domain: CAPTP_PROMISE_VK_DOMAIN,
@@ -1510,6 +1671,7 @@ impl CapTpVat {
             DagPcdSecurityBudget::ZERO_LOSS_128_1M,
             caller_entropy,
         )?;
+        self.next_promise_id = next_pid;
 
         let promise = ZkPromise {
             promise_id,
@@ -1534,7 +1696,7 @@ impl CapTpVat {
     /// **1-RTT `ZkPromise` Step 2 (`p2 = vat_a.pipeline_send(p1, vat_c_cap, op2)`):**
     /// Immediately pipelines `op2` to Vat C wired to `p1`'s `DRGLINK/BUS/v1` origin port in the
     /// **same 1 RTT** before Vat B has replied, preserving every membrane from BOTH `p1` and
-    /// `target_cap`!
+    /// `target_cap` and authenticating `p1`'s A->B membrane stack against `origin_open` (`H-6`)!
     pub fn pipeline_send(
         &mut self,
         awaited_eventual: &EventualSendPacket,
@@ -1560,7 +1722,10 @@ impl CapTpVat {
         }
 
         let p2_id = self.next_promise_id;
-        self.next_promise_id += 1;
+        let next_pid = p2_id
+            .checked_add(1)
+            .ok_or(CapTpError::PromiseIdExhausted)?;
+        self.next_promise_id = next_pid;
         let pipelined_promise = ZkPromise {
             promise_id: p2_id,
             origin_vat: self.vat_id,
@@ -1575,6 +1740,10 @@ impl CapTpVat {
             pipelined_promise: pipelined_promise.clone(),
             awaited_promise_id: p1.promise_id,
             awaited_origin_port: p1.origin_bus_port.clone(),
+            awaited_resolver_vat: p1.resolver_vat,
+            awaited_target_cap_port: p1.target_cap_port.clone(),
+            awaited_op: awaited_eventual.op.clone(),
+            awaited_membrane_stack: p1.membrane_stack.clone(),
             target_cap: target_cap.clone(),
             op,
             origin_cert: awaited_eventual.origin_cert.clone(),
@@ -1584,8 +1753,11 @@ impl CapTpVat {
     }
 
     /// **1-RTT `ZkPromise` Step 3 (Vat B):**
-    /// Executes `op1` on Vat B's cell through `packet.target_cap`, verifies `packet.origin_cert`
-    /// under `Qrom148`, and resolves `C_p1` with an `m = 1` `Qrom148` `DagPcd` vertex.
+    /// Executes `op1` on Vat B's cell through `packet.target_cap` with:
+    /// - Exactly-once replay refusal (`H-5`),
+    /// - Full origin `state_tag` verification over `(op, target_cap_port, membrane_stack)` (`H-6`),
+    /// - Authenticated `resolved_output` binding inside `resolver_cert` (`C-4`),
+    /// - Failure-atomic cell staging BEFORE proof generation (`H-5`)!
     pub fn resolve_eventual<F>(
         &mut self,
         packet: &EventualSendPacket,
@@ -1596,7 +1768,36 @@ impl CapTpVat {
     where
         F: FnOnce(&mut VatCell, &VatOp) -> Result<[u64; 4], CapTpError>,
     {
+        let key = (packet.promise.origin_vat, packet.promise.promise_id);
+        if self.resolved_promises.contains(&key) {
+            return Err(CapTpError::PromiseAlreadyResolved(packet.promise.promise_id));
+        }
         if packet.origin_cert.export_bus_port != packet.promise.origin_bus_port {
+            return Err(CapTpError::PromisePortMismatch);
+        }
+        // Authenticate `origin_open` and verify full origin packet + membrane stack (`H-6`)!
+        let origin_com = drglink_commit48(
+            DAG_PCD_BUS_SCHEMA,
+            packet.origin_open.payload.to_words(),
+            packet.origin_open.export_salt,
+        );
+        if packet.origin_cert.export_bus_port.commit != origin_com {
+            return Err(CapTpError::PromisePortMismatch);
+        }
+        let want_origin_secret = promise_origin_binding_words(
+            packet.promise.promise_id,
+            packet.promise.origin_vat,
+            self.vat_id,
+            &packet.target_cap.bus_port,
+            &packet.op,
+            &packet.promise.membrane_stack,
+        );
+        let want_origin_tag = expected_dag_pcd_state_tag(
+            CAPTP_PROMISE_VK_DOMAIN,
+            &[],
+            want_origin_secret,
+        );
+        if packet.origin_open.payload.state_tag != want_origin_tag {
             return Err(CapTpError::PromisePortMismatch);
         }
         DagPcdEngine::verify_node_with_budget(
@@ -1606,6 +1807,14 @@ impl CapTpVat {
             &packet.origin_cert,
         )?;
         registry.check_stack_live(&packet.promise.membrane_stack)?;
+
+        // Stage cell execution on a snapshot BEFORE proving so proof/entropy failure rolls back (`H-5`)!
+        let cell_id = packet.target_cap.cell_id;
+        let backup_cell = self
+            .cells
+            .get(&cell_id)
+            .cloned()
+            .ok_or(CapTpError::CellNotFound(cell_id))?;
         let op_ref = &packet.op;
         let (resolved_output, _) = self.invoke_exported_cap(
             &packet.target_cap,
@@ -1617,16 +1826,30 @@ impl CapTpVat {
             caller_entropy,
             |cell| exec_fn(cell, op_ref),
         )?;
-        let (resolver_cert, resolver_open) = DagPcdEngine::prove_node_zk_with_budget(
+        let resolved_secret = promise_resolved_output_binding_words(
+            packet.promise.promise_id,
+            &packet.origin_cert.export_bus_port,
+            resolved_output,
+        );
+        let proved = DagPcdEngine::prove_node_zk_with_budget(
             &DagPcdNode {
                 vk_domain: CAPTP_PROMISE_VK_DOMAIN,
                 parents: vec![(&packet.origin_cert, &packet.origin_open)],
                 local_delta: 0,
-                local_secret: resolved_output,
+                local_secret: resolved_secret,
             },
             DagPcdSecurityBudget::ZERO_LOSS_128_1M,
             caller_entropy,
-        )?;
+        );
+        let (resolver_cert, resolver_open) = match proved {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Rollback staged cell mutation on proof/entropy failure!
+                self.cells.insert(cell_id, backup_cell);
+                return Err(e.into());
+            }
+        };
+        self.resolved_promises.insert(key);
         Ok(PromiseResolutionPacket {
             promise_id: packet.promise.promise_id,
             resolved_output,
@@ -1637,10 +1860,13 @@ impl CapTpVat {
 
     /// **1-RTT `ZkPromise` Step 4 (Vat C):**
     /// Receives the open-ingress [`PipelinedSendPacket`] (from Vat A) and [`PromiseResolutionPacket`]
-    /// (directly from Vat B), checks every membrane on `p2` (union of `p1` and `cap_ac`), proves
-    /// Vat C's local open-ingress leg `v_c_pre` (`parent = [v_a]`), executes `op2` with Vat B's
-    /// resolved output, and folds `[v_b, v_c_pre]` via `Qrom148` `DagPcd` into **one constant-size
-    /// [`PipelinedDiamondReceipt`]**!
+    /// (directly from Vat B) with:
+    /// - Exactly-once settlement replay refusal (`H-5`),
+    /// - Cryptographic authentication of `resolution.resolved_output` against `resolver_open` (`C-4`),
+    /// - Cryptographic authentication of the A->B membrane stack against `origin_open` & recomputed
+    ///   union with `target_cap.membrane_stack` (`H-6`: stripping A->B membrane is impossible!),
+    /// - Failure-atomic cell staging BEFORE proving (`H-5`),
+    /// - Bound `final_output` inside `folded_cert` (`C-4`)!
     pub fn settle_pipelined<F>(
         &mut self,
         packet: &PipelinedSendPacket,
@@ -1652,17 +1878,73 @@ impl CapTpVat {
     where
         F: FnOnce(&mut VatCell, &VatOp, [u64; 4]) -> Result<[u64; 4], CapTpError>,
     {
+        let settle_key = (
+            packet.pipelined_promise.origin_vat,
+            packet.pipelined_promise.promise_id,
+        );
+        if self.settled_pipelined.contains(&settle_key) {
+            return Err(CapTpError::PromiseAlreadyResolved(
+                packet.pipelined_promise.promise_id,
+            ));
+        }
         if resolution.promise_id != packet.awaited_promise_id {
             return Err(CapTpError::PromisePortMismatch);
         }
         if packet.origin_cert.export_bus_port != packet.awaited_origin_port {
             return Err(CapTpError::PromisePortMismatch);
         }
-        // Verify Vat B's resolution certificate genuinely extends Vat A's exact origin port `C_a`!
+        // Verify `origin_open` opens `awaited_origin_port` AND authenticates `awaited_membrane_stack` (`H-6`)!
+        let origin_com = drglink_commit48(
+            DAG_PCD_BUS_SCHEMA,
+            packet.origin_open.payload.to_words(),
+            packet.origin_open.export_salt,
+        );
+        if packet.awaited_origin_port.commit != origin_com {
+            return Err(CapTpError::PromisePortMismatch);
+        }
+        let want_origin_secret = promise_origin_binding_words(
+            packet.awaited_promise_id,
+            packet.pipelined_promise.origin_vat,
+            packet.awaited_resolver_vat,
+            &packet.awaited_target_cap_port,
+            &packet.awaited_op,
+            &packet.awaited_membrane_stack,
+        );
+        let want_origin_tag = expected_dag_pcd_state_tag(
+            CAPTP_PROMISE_VK_DOMAIN,
+            &[],
+            want_origin_secret,
+        );
+        if packet.origin_open.payload.state_tag != want_origin_tag {
+            return Err(CapTpError::PromisePortMismatch);
+        }
+        // Verify Vat B's resolution certificate genuinely extends Vat A's exact origin port `C_a`
+        // AND cryptographically authenticates `resolution.resolved_output` (`C-4`)!
         if resolution.resolver_cert.parent_bus_ports.len() != 1
             || resolution.resolver_cert.parent_bus_ports[0] != packet.awaited_origin_port
         {
             return Err(CapTpError::PromisePortMismatch);
+        }
+        let res_com = drglink_commit48(
+            DAG_PCD_BUS_SCHEMA,
+            resolution.resolver_open.payload.to_words(),
+            resolution.resolver_open.export_salt,
+        );
+        if resolution.resolver_cert.export_bus_port.commit != res_com {
+            return Err(CapTpError::PromisePortMismatch);
+        }
+        let want_res_secret = promise_resolved_output_binding_words(
+            resolution.promise_id,
+            &packet.awaited_origin_port,
+            resolution.resolved_output,
+        );
+        let want_res_tag = expected_dag_pcd_state_tag(
+            CAPTP_PROMISE_VK_DOMAIN,
+            &[packet.origin_open.payload],
+            want_res_secret,
+        );
+        if resolution.resolver_open.payload.state_tag != want_res_tag {
+            return Err(CapTpError::PromiseOutputMismatch);
         }
         DagPcdEngine::verify_node_with_budget(
             CAPTP_PROMISE_VK_DOMAIN,
@@ -1670,9 +1952,25 @@ impl CapTpVat {
             None,
             &resolution.resolver_cert,
         )?;
-        // Enforce transitive membrane liveness across BOTH `p1` and `cap_ac`!
-        registry.check_stack_live(&packet.pipelined_promise.membrane_stack)?;
+        // Recompute the authoritative membrane union from authenticated constituents (`H-6`)!
+        let auth_membranes = merge_membrane_stacks(
+            &packet.awaited_membrane_stack,
+            &packet.target_cap.membrane_stack,
+        );
+        for &m in &auth_membranes {
+            if !packet.pipelined_promise.membrane_stack.contains(&m) {
+                return Err(CapTpError::MembraneStripped(m));
+            }
+        }
+        registry.check_stack_live(&auth_membranes)?;
 
+        // Stage cell mutation on a backup snapshot BEFORE proving (`H-5`)!
+        let cell_id = packet.target_cap.cell_id;
+        let backup_cell = self
+            .cells
+            .get(&cell_id)
+            .cloned()
+            .ok_or(CapTpError::CellNotFound(cell_id))?;
         let op_ref = &packet.op;
         let resolved_in = resolution.resolved_output;
         let (final_output, _) = self.invoke_exported_cap(
@@ -1688,25 +1986,39 @@ impl CapTpVat {
 
         let mut ent_pre = caller_entropy;
         ent_pre[0] ^= 0x5A;
-        let (c_pre_cert, c_pre_open) = DagPcdEngine::prove_node_zk_with_budget(
+        let c_pre_res = DagPcdEngine::prove_node_zk_with_budget(
             &DagPcdNode {
                 vk_domain: CAPTP_PROMISE_VK_DOMAIN,
                 parents: vec![(&packet.origin_cert, &packet.origin_open)],
                 local_delta: 0,
-                local_secret: [
+                local_secret: promise_origin_binding_words(
                     packet.pipelined_promise.promise_id,
+                    packet.pipelined_promise.origin_vat,
                     self.vat_id,
-                    packet.op.args[0],
-                    packet.op.args[1],
-                ],
+                    &packet.target_cap.bus_port,
+                    &packet.op,
+                    &auth_membranes,
+                ),
             },
             DagPcdSecurityBudget::ZERO_LOSS_128_1M,
             ent_pre,
-        )?;
+        );
+        let (c_pre_cert, c_pre_open) = match c_pre_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.cells.insert(cell_id, backup_cell);
+                return Err(e.into());
+            }
+        };
 
         let mut ent_merge = caller_entropy;
         ent_merge[0] ^= 0xA5;
-        let (folded_cert, _) = DagPcdEngine::prove_node_zk_with_budget(
+        let final_secret = promise_final_output_binding_words(
+            &resolution.resolver_cert.export_bus_port,
+            &c_pre_cert.export_bus_port,
+            final_output,
+        );
+        let merge_res = DagPcdEngine::prove_node_zk_with_budget(
             &DagPcdNode {
                 vk_domain: CAPTP_PROMISE_VK_DOMAIN,
                 parents: vec![
@@ -1714,11 +2026,19 @@ impl CapTpVat {
                     (&c_pre_cert, &c_pre_open),
                 ],
                 local_delta: 0,
-                local_secret: final_output,
+                local_secret: final_secret,
             },
             DagPcdSecurityBudget::ZERO_LOSS_128_1M,
             ent_merge,
-        )?;
+        );
+        let (folded_cert, folded_open) = match merge_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.cells.insert(cell_id, backup_cell);
+                return Err(e.into());
+            }
+        };
+        self.settled_pipelined.insert(settle_key);
 
         Ok(PipelinedDiamondReceipt {
             vk_domain: CAPTP_PROMISE_VK_DOMAIN,
@@ -1727,6 +2047,9 @@ impl CapTpVat {
             resolved_promise_port: resolution.resolver_cert.export_bus_port.clone(),
             pipelined_ingress_port: c_pre_cert.export_bus_port.clone(),
             folded_cert: folded_cert.clone(),
+            folded_open,
+            resolved_open: resolution.resolver_open.clone(),
+            c_pre_open,
             final_output,
             diamond_frontier: Some(vec![
                 packet.origin_cert.clone(),
@@ -1785,18 +2108,14 @@ impl CapTpVat {
             return Err(CapTpError::TransclusionDigestMismatch);
         }
 
-        // Mount ONLY the `50 B` `BlindSibling(content_root)` Merkle commitment into `vat_b`'s cell
-        // tree (`50 B` structural sharing, zero byte copy of the authored subtree, and strictly
-        // read-only / non-mutable!).
-        let cell = self
+        // Validate & construct both PayWord channel halves BEFORE mutating `cell.tree` (`M-4`)!
+        let cell_ref = self
             .cells
-            .get_mut(&cell_id)
+            .get(&cell_id)
             .ok_or(CapTpError::CellNotFound(cell_id))?;
-        cell.tree = cell
+        let staged_tree = cell_ref
             .tree
             .set_at(&mount_prefix, PrefixRadixUmem::BlindSibling(citation.content_root))?;
-        cell.mounted_xanadu
-            .insert(mount_prefix, citation.clone());
 
         let scope = xanadu_payword_scope(citation.author_vat, self.vat_id, &citation.content_root);
         let reader = XanaduReaderChannel::open(
@@ -1810,6 +2129,15 @@ impl CapTpVat {
         )?;
         let terms = *reader.terms();
         let verifier = ShieldedPayWordVerifier::new(terms, scope, max_step_ticks)?;
+
+        // Commit cell mount ONLY after both channel halves succeeded!
+        let cell = self
+            .cells
+            .get_mut(&cell_id)
+            .ok_or(CapTpError::CellNotFound(cell_id))?;
+        cell.tree = staged_tree;
+        cell.mounted_xanadu
+            .insert(mount_prefix, citation.clone());
         Ok((
             reader,
             XanaduAuthorMeter {
@@ -1845,22 +2173,48 @@ pub struct MatterItem {
     pub leaf_slot: UmemRegionSlot,
 }
 
-/// Canonical 4-word cryptographic commitment binding a [`MatterItem`] and post-step world root
-/// into `dag_pcd_node.sembook`'s `local_secret` / `state_tag`.
+/// Canonical 32-byte nullifier for a consumed [`MatterItem`] bound to the universe's genesis
+/// anchor (`C-3`: prevents reusing a consumed input item across multiple crafts).
+pub fn matter_item_nullifier(genesis_commit: &[u8; 48], item: &MatterItem) -> [u8; 32] {
+    let leaf_dig = item.leaf_slot.leaf_digest();
+    digest32_ts(
+        b"captp.multiverse.item_nullifier.v1",
+        &[
+            genesis_commit,
+            &item.item_id.to_le_bytes(),
+            &item.label,
+            &item.mass.to_le_bytes(),
+            &item.prefix.canonical_bytes(),
+            &leaf_dig,
+        ],
+    )
+}
+
+/// Canonical 4-word cryptographic commitment binding a [`MatterItem`], pre/post world roots, and
+/// consumed input nullifiers into `dag_pcd_node.sembook`'s `local_secret` / `state_tag` (`C-3`).
 pub fn item_craft_binding_words(
     item: &MatterItem,
+    pre_world_root: &Digest50,
     post_world_root: &Digest50,
+    consumed_nullifiers: &[[u8; 32]],
 ) -> [u64; 4] {
     let leaf_dig = item.leaf_slot.leaf_digest();
+    let mut nf_bytes = Vec::with_capacity(8 + consumed_nullifiers.len() * 32);
+    nf_bytes.extend_from_slice(&(consumed_nullifiers.len() as u64).to_le_bytes());
+    for nf in consumed_nullifiers {
+        nf_bytes.extend_from_slice(nf);
+    }
     let d = digest32_ts(
-        b"captp.multiverse.item_bind.v1",
+        b"captp.multiverse.item_bind.v2",
         &[
             &item.item_id.to_le_bytes(),
             &item.label,
             &item.mass.to_le_bytes(),
             &item.prefix.canonical_bytes(),
             &leaf_dig,
+            pre_world_root,
             post_world_root,
+            &nf_bytes,
         ],
     );
     bytes32_to_words4(&d)
@@ -1904,7 +2258,8 @@ fn expected_dag_pcd_state_tag(
 }
 
 /// One timeline inside the multiverse: represented by its `50 B` copy-on-write `world_root`,
-/// physics domain, and `Qrom148` `DagPcd` causal cone frontier.
+/// physics domain, `Arc`-shared `Qrom148` `DagPcd` causal cone frontier (`P-2`: O(1) fork without
+/// cloning history vectors!), live conserved matter inventory, and consumed item nullifiers (`C-3`).
 #[derive(Clone, Debug)]
 pub struct UniverseTimeline {
     pub universe_id: UniverseId,
@@ -1915,10 +2270,14 @@ pub struct UniverseTimeline {
     pub genesis_port: ZoleanBusPort,
     pub tip_cert: DagPcdCertificate,
     pub tip_open: DagPcdPrivateOpening,
-    pub frontier_certs: Vec<DagPcdCertificate>,
-    pub frontier_edges: Vec<Vec<usize>>,
+    pub frontier_certs: Arc<Vec<DagPcdCertificate>>,
+    pub frontier_edges: Arc<Vec<Vec<usize>>>,
     /// Immediate parent bus openings of the current tip (checked against `tip_cert.parent_bus_ports`).
-    pub tip_parent_openings: Vec<DagPcdPrivateOpening>,
+    pub tip_parent_openings: Arc<Vec<DagPcdPrivateOpening>>,
+    /// Live tracked matter items indexed by `BitPrefix` (`C-3` real input accounting).
+    pub live_items: Arc<BTreeMap<BitPrefix, MatterItem>>,
+    /// Consumed matter-item nullifiers (`C-3` prevents double-consuming the same input!).
+    pub consumed_nullifiers: Arc<BTreeSet<[u8; 32]>>,
 }
 
 /// Persistent copy-on-write Merkle CAS storing shared [`PrefixRadixUmem`] multiverse timelines.
@@ -1956,7 +2315,7 @@ impl MultiverseStore {
                 Ok(r)
             }
             PrefixRadixUmem::BlindSibling(h) => Ok(*h),
-            PrefixRadixUmem::Branch { left, right } => {
+            PrefixRadixUmem::Branch { left, right, .. } => {
                 let lr = self.intern_tree(left)?;
                 let rr = self.intern_tree(right)?;
                 let r = umem_node_digest(&lr, &rr);
@@ -2034,14 +2393,29 @@ impl MultiverseStore {
         Ok(BlindFrameSpine::of_step(target, prefix, &pre_tree, &post_tree, None)?)
     }
 
-    /// Create a genesis universe timeline obeying `ConservationOfMatterFloor` (`cumulative_violation = 0`).
-    pub fn create_genesis_universe(
+    /// Create a genesis universe timeline obeying `ConservationOfMatterFloor` (`cumulative_violation = 0`)
+    /// with explicit genesis conserved `initial_items` anchored in `initial_world` (`C-3`).
+    pub fn create_genesis_universe_with_items(
         &mut self,
         universe_id: UniverseId,
         target: Target,
         initial_world: &PrefixRadixUmem,
+        initial_items: Vec<MatterItem>,
         caller_entropy: [u8; 32],
     ) -> Result<UniverseTimeline, CapTpError> {
+        let mut live_items = BTreeMap::new();
+        for item in initial_items {
+            match initial_world.get_at(&item.prefix) {
+                Some(PrefixRadixUmem::Leaf(slot)) if slot == &item.leaf_slot => {
+                    live_items.insert(item.prefix.clone(), item);
+                }
+                _ => {
+                    return Err(CapTpError::WormholeRefused(
+                        WormholeRefusal::MissingOrSpentCraftInput,
+                    ));
+                }
+            }
+        }
         let world_root = self.intern_tree(initial_world)?;
         let root_words = bytes32_to_words4(&digest32_ts(b"captp.genesis_root.v1", &[&world_root]));
         let (tip_cert, tip_open) = DagPcdEngine::prove_node_zk_with_budget(
@@ -2061,17 +2435,36 @@ impl MultiverseStore {
             physics_domain: VK_CONSERVATION_FLOOR_DOMAIN,
             world_root,
             genesis_port,
-            frontier_certs: vec![tip_cert.clone()],
-            frontier_edges: vec![vec![]],
+            frontier_certs: Arc::new(vec![tip_cert.clone()]),
+            frontier_edges: Arc::new(vec![vec![]]),
             tip_cert,
             tip_open,
-            tip_parent_openings: vec![],
+            tip_parent_openings: Arc::new(vec![]),
+            live_items: Arc::new(live_items),
+            consumed_nullifiers: Arc::new(BTreeSet::new()),
         })
     }
 
-    /// **`O(1)` Multiverse Timeline Fork (`50 B` Copy-on-Write):**
-    /// Forks `source` into `new_universe_id` without copying a single subtree node in the CAS!
-    /// Returns the new timeline sharing the exact `50 B` `world_root` and `genesis_port`.
+    /// Create a genesis universe timeline obeying `ConservationOfMatterFloor` with no initial items.
+    pub fn create_genesis_universe(
+        &mut self,
+        universe_id: UniverseId,
+        target: Target,
+        initial_world: &PrefixRadixUmem,
+        caller_entropy: [u8; 32],
+    ) -> Result<UniverseTimeline, CapTpError> {
+        self.create_genesis_universe_with_items(
+            universe_id,
+            target,
+            initial_world,
+            Vec::new(),
+            caller_entropy,
+        )
+    }
+
+    /// **`O(1)` Multiverse Timeline Fork (`50 B` Copy-on-Write + `Arc` History Sharing, `P-2`):**
+    /// Forks `source` into `new_universe_id` without copying a single CAS node OR cloning the
+    /// frontier proof history vectors (`Arc::clone` only!).
     pub fn fork_universe(
         &self,
         source: &UniverseTimeline,
@@ -2082,31 +2475,96 @@ impl MultiverseStore {
         forked
     }
 
-    /// Execute a `ConservationOfMatterFloor`-obeying craft/transform step on `timeline`
-    /// (`consumed_mass == produced_mass`, `local_delta = 0`), returning a [`WormholeCrossingRequest`]
-    /// proving the item's entire causal cone conserved matter.
+    /// Execute a REAL `ConservationOfMatterFloor`-obeying craft/transform step on `timeline` (`C-3`):
+    /// - Looks up EVERY prefix in `consumed_prefixes` in `timeline.live_items`,
+    /// - Verifies each consumed item actually lives at that prefix in `self` (matching leaf digest!)
+    ///   and its nullifier is NOT in `timeline.consumed_nullifiers`,
+    /// - Sums the real masses of the consumed items and enforces `actual_consumed_mass == item.mass`,
+    /// - Consumes those items (recording their nullifiers and clearing unused source slots), writes
+    ///   `item`, and binds `(pre_world_root, post_world_root, consumed_nullifiers, item)` into the
+    ///   `Qrom148` `DagPcd` `state_tag`!
     pub fn step_conserving_craft(
         &mut self,
         timeline: &mut UniverseTimeline,
+        consumed_prefixes: &[BitPrefix],
         item: MatterItem,
-        consumed_mass: u64,
-        produced_mass: u64,
         caller_entropy: [u8; 32],
     ) -> Result<WormholeCrossingRequest, CapTpError> {
-        if consumed_mass != produced_mass || item.mass != produced_mass {
+        let pre_world_root = timeline.world_root;
+        let pre_tree = self.materialize(pre_world_root);
+        let mut consumed_mass = 0u64;
+        let mut consumed_nullifiers = Vec::with_capacity(consumed_prefixes.len());
+        let mut seen_prefixes = BTreeSet::new();
+        for pfx in consumed_prefixes {
+            if !seen_prefixes.insert(pfx.clone()) {
+                return Err(CapTpError::WormholeRefused(
+                    WormholeRefusal::MissingOrSpentCraftInput,
+                ));
+            }
+            let Some(src_item) = timeline.live_items.get(pfx) else {
+                return Err(CapTpError::WormholeRefused(
+                    WormholeRefusal::MissingOrSpentCraftInput,
+                ));
+            };
+            match pre_tree.get_at(pfx) {
+                Some(PrefixRadixUmem::Leaf(slot)) if slot == &src_item.leaf_slot => {}
+                _ => {
+                    return Err(CapTpError::WormholeRefused(
+                        WormholeRefusal::MissingOrSpentCraftInput,
+                    ));
+                }
+            }
+            let nf = matter_item_nullifier(&timeline.genesis_port.commit, src_item);
+            if timeline.consumed_nullifiers.contains(&nf) {
+                return Err(CapTpError::WormholeRefused(
+                    WormholeRefusal::MissingOrSpentCraftInput,
+                ));
+            }
+            consumed_mass = consumed_mass
+                .checked_add(src_item.mass)
+                .ok_or(CapTpError::WormholeRefused(
+                    WormholeRefusal::UnbalancedItemCraft {
+                        consumed_mass: u64::MAX,
+                        produced_mass: item.mass,
+                    },
+                ))?;
+            consumed_nullifiers.push(nf);
+        }
+        if consumed_mass != item.mass {
             return Err(CapTpError::WormholeRefused(
                 WormholeRefusal::UnbalancedItemCraft {
                     consumed_mass,
-                    produced_mass,
+                    produced_mass: item.mass,
                 },
             ));
         }
-        let pre_world_root = timeline.world_root;
+
+        // Apply world-root COW update: clear any consumed prefix distinct from `item.prefix`, then write `item`.
+        let mut cur_root = pre_world_root;
+        for pfx in consumed_prefixes {
+            if pfx != &item.prefix {
+                cur_root = self.set_leaf_cow(
+                    cur_root,
+                    pfx,
+                    UmemRegionSlot::ConfluentJoin { carrier_digest: [0u8; 50] },
+                )?;
+            }
+        }
+        let step_pre_root = cur_root;
         let post_world_root =
-            self.set_leaf_cow(pre_world_root, &item.prefix, item.leaf_slot.clone())?;
-        let blind_frame =
-            self.blind_frame_for_step(timeline.target, &item.prefix, pre_world_root, post_world_root)?;
-        let bind_secret = item_craft_binding_words(&item, &post_world_root);
+            self.set_leaf_cow(step_pre_root, &item.prefix, item.leaf_slot.clone())?;
+        let blind_frame = self.blind_frame_for_step(
+            timeline.target,
+            &item.prefix,
+            step_pre_root,
+            post_world_root,
+        )?;
+        let bind_secret = item_craft_binding_words(
+            &item,
+            &step_pre_root,
+            &post_world_root,
+            &consumed_nullifiers,
+        );
         let parent_open = timeline.tip_open.clone();
         let parent_idx = timeline.frontier_certs.len() - 1;
 
@@ -2121,34 +2579,45 @@ impl MultiverseStore {
             caller_entropy,
         )?;
 
+        let mut next_items = (*timeline.live_items).clone();
+        for pfx in consumed_prefixes {
+            next_items.remove(pfx);
+        }
+        next_items.insert(item.prefix.clone(), item.clone());
+        let mut next_nfs = (*timeline.consumed_nullifiers).clone();
+        for &nf in &consumed_nullifiers {
+            next_nfs.insert(nf);
+        }
+        let mut next_certs = (*timeline.frontier_certs).clone();
+        next_certs.push(next_cert.clone());
+        let mut next_edges = (*timeline.frontier_edges).clone();
+        next_edges.push(vec![parent_idx]);
+
         timeline.world_root = post_world_root;
         timeline.tip_cert = next_cert.clone();
         timeline.tip_open = next_open.clone();
-        timeline.tip_parent_openings = vec![parent_open.clone()];
-        timeline.frontier_certs.push(next_cert.clone());
-        timeline.frontier_edges.push(vec![parent_idx]);
+        timeline.tip_parent_openings = Arc::new(vec![parent_open.clone()]);
+        timeline.frontier_certs = Arc::new(next_certs);
+        timeline.frontier_edges = Arc::new(next_edges);
+        timeline.live_items = Arc::new(next_items);
+        timeline.consumed_nullifiers = Arc::new(next_nfs);
 
         Ok(WormholeCrossingRequest {
             item,
             source_universe: timeline.universe_id,
-            pre_world_root,
+            pre_world_root: step_pre_root,
             post_world_root,
+            consumed_nullifiers,
             blind_frame,
             tip_cert: next_cert,
             tip_open: next_open,
             tip_parent_openings: vec![parent_open],
-            frontier_certs: timeline.frontier_certs.clone(),
-            frontier_edges: timeline.frontier_edges.clone(),
+            frontier_certs: (*timeline.frontier_certs).clone(),
+            frontier_edges: (*timeline.frontier_edges).clone(),
         })
     }
 
     /// Execute a "creative-mode infinite-spawn" step (`spawned_mass > 0` conjured out of thin air!).
-    ///
-    /// - When `switch_to_creative_domain == true`, restarts under [`VK_CREATIVE_SPAWN_DOMAIN`].
-    /// - When `switch_to_creative_domain == false`, stays on [`VK_CONSERVATION_FLOOR_DOMAIN`] but
-    ///   commits `local_delta = spawned_mass > 0` into the `Qrom148` `DagPcd` causal cone,
-    ///   monotonically tainting `cumulative_value > 0` for EVERY descendant (even downstream honest
-    ///   crafts attempting to launder the item!).
     pub fn step_creative_spawn(
         &mut self,
         timeline: &mut UniverseTimeline,
@@ -2170,7 +2639,7 @@ impl MultiverseStore {
             self.set_leaf_cow(pre_world_root, &item.prefix, item.leaf_slot.clone())?;
         let blind_frame =
             self.blind_frame_for_step(timeline.target, &item.prefix, pre_world_root, post_world_root)?;
-        let bind_secret = item_craft_binding_words(&item, &post_world_root);
+        let bind_secret = item_craft_binding_words(&item, &pre_world_root, &post_world_root, &[]);
 
         if switch_to_creative_domain {
             timeline.physics_domain = VK_CREATIVE_SPAWN_DOMAIN;
@@ -2184,23 +2653,27 @@ impl MultiverseStore {
                 DagPcdSecurityBudget::ZERO_LOSS_128_1M,
                 caller_entropy,
             )?;
+            let mut next_items = (*timeline.live_items).clone();
+            next_items.insert(item.prefix.clone(), item.clone());
             timeline.world_root = post_world_root;
             timeline.tip_cert = next_cert.clone();
             timeline.tip_open = next_open.clone();
-            timeline.tip_parent_openings = vec![];
-            timeline.frontier_certs = vec![next_cert.clone()];
-            timeline.frontier_edges = vec![vec![]];
+            timeline.tip_parent_openings = Arc::new(vec![]);
+            timeline.frontier_certs = Arc::new(vec![next_cert.clone()]);
+            timeline.frontier_edges = Arc::new(vec![vec![]]);
+            timeline.live_items = Arc::new(next_items);
             return Ok(WormholeCrossingRequest {
                 item,
                 source_universe: timeline.universe_id,
                 pre_world_root,
                 post_world_root,
+                consumed_nullifiers: vec![],
                 blind_frame,
                 tip_cert: next_cert,
                 tip_open: next_open,
                 tip_parent_openings: vec![],
-                frontier_certs: timeline.frontier_certs.clone(),
-                frontier_edges: timeline.frontier_edges.clone(),
+                frontier_certs: (*timeline.frontier_certs).clone(),
+                frontier_edges: (*timeline.frontier_edges).clone(),
             });
         }
 
@@ -2217,24 +2690,32 @@ impl MultiverseStore {
             caller_entropy,
         )?;
 
+        let mut next_items = (*timeline.live_items).clone();
+        next_items.insert(item.prefix.clone(), item.clone());
+        let mut next_certs = (*timeline.frontier_certs).clone();
+        next_certs.push(next_cert.clone());
+        let mut next_edges = (*timeline.frontier_edges).clone();
+        next_edges.push(vec![parent_idx]);
         timeline.world_root = post_world_root;
         timeline.tip_cert = next_cert.clone();
         timeline.tip_open = next_open.clone();
-        timeline.tip_parent_openings = vec![parent_open.clone()];
-        timeline.frontier_certs.push(next_cert.clone());
-        timeline.frontier_edges.push(vec![parent_idx]);
+        timeline.tip_parent_openings = Arc::new(vec![parent_open.clone()]);
+        timeline.frontier_certs = Arc::new(next_certs);
+        timeline.frontier_edges = Arc::new(next_edges);
+        timeline.live_items = Arc::new(next_items);
 
         Ok(WormholeCrossingRequest {
             item,
             source_universe: timeline.universe_id,
             pre_world_root,
             post_world_root,
+            consumed_nullifiers: vec![],
             blind_frame,
             tip_cert: next_cert,
             tip_open: next_open,
             tip_parent_openings: vec![parent_open],
-            frontier_certs: timeline.frontier_certs.clone(),
-            frontier_edges: timeline.frontier_edges.clone(),
+            frontier_certs: (*timeline.frontier_certs).clone(),
+            frontier_edges: (*timeline.frontier_edges).clone(),
         })
     }
 }
@@ -2247,6 +2728,7 @@ pub struct WormholeCrossingRequest {
     pub source_universe: UniverseId,
     pub pre_world_root: Digest50,
     pub post_world_root: Digest50,
+    pub consumed_nullifiers: Vec<[u8; 32]>,
     pub blind_frame: BlindFrameSpine,
     pub tip_cert: DagPcdCertificate,
     pub tip_open: DagPcdPrivateOpening,
@@ -2257,13 +2739,15 @@ pub struct WormholeCrossingRequest {
 
 /// Law-checked inter-timeline border membrane admitting an item/avatar from `Universe_B` into
 /// `Universe_A` **iff**:
-/// 1. Its revocable [`MembraneId`] is live (not severed in `O(1)`!);
-/// 2. Its `Qrom148` `DagPcd` causal cone anchors at `common_ancestor_port` under
-///    [`VK_CONSERVATION_FLOOR_DOMAIN`];
-/// 3. Every ancestor turn in the entire causal cone obeyed `ConservationOfMatterFloor`
-///    (`cumulative_value == 0`);
-/// 4. The item's [`BlindFrameSpine`] and `state_tag` cryptographically bind the exact admitted
-///    [`MatterItem`].
+/// 1. Its revocable [`MembraneId`] is live;
+/// 2. The crossing has NOT already been admitted (`M-3` replay guard);
+/// 3. Its `Qrom148` `DagPcd` causal cone is a **connected topological DAG** where node `0` is
+///    `common_ancestor_port`, every node `i > 0` has parents and is reachable from `0`, AND every
+///    node reaches `tip = n - 1` (`C-2`: rejects disconnected `[ancestor, orphan_tip]` frontiers!);
+/// 4. Every ancestor turn obeyed `ConservationOfMatterFloor` (`cumulative_value == 0`);
+/// 5. The item's [`BlindFrameSpine`] and `state_tag` cryptographically bind `(pre_world_root,
+///    post_world_root, consumed_nullifiers, item)` (`C-3`);
+/// 6. Destination `live_items` and causal history advance on admission (`M-3`)!
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WormholeBorderMembrane {
     pub membrane_id: MembraneId,
@@ -2271,6 +2755,69 @@ pub struct WormholeBorderMembrane {
     pub common_ancestor_port: ZoleanBusPort,
     pub required_physics_domain: u64,
     pub budget: DagPcdSecurityBudget,
+    /// Non-replayable admitted crossing digests (`M-3`).
+    pub consumed_crossings: BTreeSet<[u8; 32]>,
+}
+
+/// Enforce full connected topological reachability from pinned root `0` (`common_ancestor`) to
+/// `tip = n - 1` (`C-2`):
+/// - `edges[0]` is empty,
+/// - every node `i > 0` has `!edges[i].is_empty()` and `∀ p ∈ edges[i], p < i`,
+/// - every node `i` is reachable forward from `0`, AND every node `i` reaches `n - 1` backward.
+fn verify_connected_ancestor_to_tip(edges: &[Vec<usize>]) -> Result<(), CapTpError> {
+    let n = edges.len();
+    if n < 2 || !edges[0].is_empty() {
+        return Err(CapTpError::WormholeRefused(
+            WormholeRefusal::DisconnectedCausalCone,
+        ));
+    }
+    let mut from_root = vec![false; n];
+    from_root[0] = true;
+    for (i, parents) in edges.iter().enumerate().skip(1) {
+        if parents.is_empty() {
+            return Err(CapTpError::WormholeRefused(
+                WormholeRefusal::DisconnectedCausalCone,
+            ));
+        }
+        let mut reaches_from_root = false;
+        for &p in parents {
+            if p >= i {
+                return Err(CapTpError::WormholeRefused(
+                    WormholeRefusal::DisconnectedCausalCone,
+                ));
+            }
+            if from_root[p] {
+                reaches_from_root = true;
+            }
+        }
+        if !reaches_from_root {
+            return Err(CapTpError::WormholeRefused(
+                WormholeRefusal::DisconnectedCausalCone,
+            ));
+        }
+        from_root[i] = true;
+    }
+    if !from_root[n - 1] {
+        return Err(CapTpError::WormholeRefused(
+            WormholeRefusal::DisconnectedCausalCone,
+        ));
+    }
+    // Also verify every listed node lies in the backward causal cone of `tip = n - 1` (no unrelated islands).
+    let mut to_tip = vec![false; n];
+    to_tip[n - 1] = true;
+    for i in (0..n).rev() {
+        if to_tip[i] {
+            for &p in &edges[i] {
+                to_tip[p] = true;
+            }
+        }
+    }
+    if !to_tip.into_iter().all(|b| b) {
+        return Err(CapTpError::WormholeRefused(
+            WormholeRefusal::DisconnectedCausalCone,
+        ));
+    }
+    Ok(())
 }
 
 impl WormholeBorderMembrane {
@@ -2290,13 +2837,16 @@ impl WormholeBorderMembrane {
             common_ancestor_port: dest_timeline.genesis_port.clone(),
             required_physics_domain: VK_CONSERVATION_FLOOR_DOMAIN,
             budget: DagPcdSecurityBudget::ZERO_LOSS_128_1M,
+            consumed_crossings: BTreeSet::new(),
         })
     }
 
-    /// Inspect `req` and, iff every border invariant holds, mount `req.item` into `dest_timeline`
-    /// at `dest_mount_prefix` via copy-on-write and return the updated `50 B` world root.
+    /// Inspect `req` and, iff every border invariant holds (connected cone `C-2`, non-replayable
+    /// crossing `M-3`, real conserved inputs `C-3`, live membrane), mount `req.item` into
+    /// `dest_timeline` at `dest_mount_prefix` via copy-on-write and advance `dest_timeline`'s
+    /// causal history (`M-3`)!
     pub fn admit_crossing(
-        &self,
+        &mut self,
         registry: &MembraneRegistry,
         store: &mut MultiverseStore,
         dest_timeline: &mut UniverseTimeline,
@@ -2312,6 +2862,17 @@ impl WormholeBorderMembrane {
             return Err(CapTpError::WormholeRefused(
                 WormholeRefusal::ItemBindingMismatch("destination universe id mismatch"),
             ));
+        }
+        let crossing_id = digest32_ts(
+            b"captp.wormhole.crossing.v1",
+            &[
+                &req.source_universe.to_le_bytes(),
+                &req.tip_cert.export_bus_port.commit,
+                &req.post_world_root,
+            ],
+        );
+        if self.consumed_crossings.contains(&crossing_id) {
+            return Err(CapTpError::WormholeRefused(WormholeRefusal::CrossingReplay));
         }
         if req.tip_cert.vk_domain != self.required_physics_domain {
             return Err(CapTpError::WormholeRefused(
@@ -2335,6 +2896,8 @@ impl WormholeBorderMembrane {
                 WormholeRefusal::ItemBindingMismatch("frontier tip does not match tip_cert"),
             ));
         }
+        // Enforce FULL connected topological reachability from `0` (`common_ancestor`) to `tip` (`C-2`)!
+        verify_connected_ancestor_to_tip(&req.frontier_edges)?;
 
         // Verify the entire linked causal-cone DAG frontier under `Qrom148` (`ZERO_LOSS_128_1M`)!
         DagPcdEngine::verify_linked_dag_frontier_with_budget(
@@ -2357,10 +2920,6 @@ impl WormholeBorderMembrane {
                 WormholeRefusal::ItemBindingMismatch("tip_open does not match tip_cert commit48"),
             ));
         }
-
-        // EXACT `ConservationOfMatterFloor` invariant: because `dag_pcd_node.sembook` accumulates
-        // `out_bal = sum(parents) + local_delta` without wraparound, `cumulative_value == 0` holds
-        // iff EVERY ancestor turn in the entire causal cone had `spawned_matter == 0`!
         if req.tip_open.payload.cumulative_value != 0 {
             return Err(CapTpError::WormholeRefused(
                 WormholeRefusal::ConservationFloorViolated {
@@ -2368,9 +2927,6 @@ impl WormholeBorderMembrane {
                 },
             ));
         }
-
-        // Verify `BlindFrameSpine` of the item in `source_universe` and cryptographic `state_tag`
-        // binding to `req.item` (blocking item-swapping onto an honest proof!).
         req.blind_frame
             .verify_climb()
             .map_err(|e| CapTpError::WormholeRefused(WormholeRefusal::InvalidBlindFrame(e)))?;
@@ -2383,8 +2939,6 @@ impl WormholeBorderMembrane {
                 WormholeRefusal::ItemBindingMismatch("blind frame does not match claimed item"),
             ));
         }
-        // Bind immediate parent openings against `tip_cert.parent_bus_ports` (384-bit `DRGLINK/BUS/v1`
-        // commitment) before checking `state_tag`, closing any parent-payload grinding surface!
         if req.tip_parent_openings.len() != req.tip_cert.parent_bus_ports.len() {
             return Err(CapTpError::WormholeRefused(
                 WormholeRefusal::ItemBindingMismatch("tip_parent_openings count mismatch"),
@@ -2410,7 +2964,12 @@ impl WormholeBorderMembrane {
             }
             parent_payloads.push(p_open.payload);
         }
-        let bind_secret = item_craft_binding_words(&req.item, &req.post_world_root);
+        let bind_secret = item_craft_binding_words(
+            &req.item,
+            &req.pre_world_root,
+            &req.post_world_root,
+            &req.consumed_nullifiers,
+        );
         let want_tag = expected_dag_pcd_state_tag(
             self.required_physics_domain,
             &parent_payloads,
@@ -2424,7 +2983,50 @@ impl WormholeBorderMembrane {
 
         let new_dest_root =
             store.set_leaf_cow(dest_timeline.world_root, dest_mount_prefix, req.item.leaf_slot.clone())?;
+
+        // Advance `dest_timeline`'s causal history (`M-3`) with a real conservation-domain merge node!
+        let mut mounted_item = req.item.clone();
+        mounted_item.prefix = dest_mount_prefix.clone();
+        let merge_secret = item_craft_binding_words(
+            &mounted_item,
+            &dest_timeline.world_root,
+            &new_dest_root,
+            &[crossing_id],
+        );
+        let dest_parent_open = dest_timeline.tip_open.clone();
+        let dest_parent_idx = dest_timeline.frontier_certs.len() - 1;
+        let (merge_cert, merge_open) = DagPcdEngine::prove_node_zk_with_budget(
+            &DagPcdNode {
+                vk_domain: dest_timeline.physics_domain,
+                parents: vec![
+                    (&dest_timeline.tip_cert, &dest_timeline.tip_open),
+                    (&req.tip_cert, &req.tip_open),
+                ],
+                local_delta: 0,
+                local_secret: merge_secret,
+            },
+            self.budget,
+            crossing_id,
+        )?;
+
+        self.consumed_crossings.insert(crossing_id);
+        let mut next_items = (*dest_timeline.live_items).clone();
+        next_items.insert(dest_mount_prefix.clone(), mounted_item);
+        let mut next_certs = (*dest_timeline.frontier_certs).clone();
+        let src_tip_idx = next_certs.len();
+        next_certs.push(req.tip_cert.clone());
+        next_certs.push(merge_cert.clone());
+        let mut next_edges = (*dest_timeline.frontier_edges).clone();
+        next_edges.push(vec![]); // imported verified external tip
+        next_edges.push(vec![dest_parent_idx, src_tip_idx]);
+
         dest_timeline.world_root = new_dest_root;
+        dest_timeline.tip_cert = merge_cert;
+        dest_timeline.tip_open = merge_open;
+        dest_timeline.tip_parent_openings = Arc::new(vec![dest_parent_open, req.tip_open.clone()]);
+        dest_timeline.frontier_certs = Arc::new(next_certs);
+        dest_timeline.frontier_edges = Arc::new(next_edges);
+        dest_timeline.live_items = Arc::new(next_items);
         Ok(new_dest_root)
     }
 }
@@ -2801,7 +3403,7 @@ mod tests {
             .unwrap();
         assert!(p1.resolved.is_none());
         let (p2, pkt_ac) = vat_a
-            .pipeline_send(&pkt_ab, &cap_ac, op2, &reg)
+            .pipeline_send(&pkt_ab, &cap_ac, op2.clone(), &reg)
             .unwrap();
         assert!(p2.membrane_stack.contains(&m_ab));
         assert!(p2.membrane_stack.contains(&m_ac));
@@ -2841,13 +3443,82 @@ mod tests {
         assert!(succinct_ms < 5_000.0 && verify_ms < 5_000.0);
 
         // Tooth 1: Revoking `m_ab` (from leg A->B!) blocks Vat C from settling pipelined `p2`!
+        let mut vat_c_rev = CapTpVat::new(vc, pc, signer_c.public_key());
+        vat_c_rev.add_cell(1, tc, make_world_tree(0x60));
+        vat_c_rev.mint_local_cap(pc, 0).unwrap();
+        let cap_ac_rev = vat_c_rev
+            .export_via_phi(
+                pc,
+                0,
+                1,
+                RegionScope::Object(tc.0, tc.1),
+                attenuated_grant(pc, pa, tc, 0b11),
+                &[m_ac],
+                &reg,
+                [0x62; 32],
+            )
+            .unwrap();
+        let (_, pkt_ac_rev) = vat_a
+            .pipeline_send(&pkt_ab, &cap_ac_rev, op2.clone(), &reg)
+            .unwrap();
         let mut reg_revoked = reg.clone();
         reg_revoked.revoke_membrane(m_ab).unwrap();
         assert_eq!(
-            vat_c
-                .settle_pipelined(&pkt_ac, &res_bc, &reg_revoked, [0x66; 32], |_, _, x| Ok(x))
+            vat_c_rev
+                .settle_pipelined(&pkt_ac_rev, &res_bc, &reg_revoked, [0x66; 32], |_, _, x| Ok(x))
                 .unwrap_err(),
             CapTpError::MembraneRevoked(m_ab)
+        );
+
+        // Tooth H-6: Stripping `m_ab` from `pkt_ac.pipelined_promise.membrane_stack` OR
+        // `pkt_ac.awaited_membrane_stack` MUST be rejected!
+        let mut stripped_mem_pkt = pkt_ac_rev.clone();
+        stripped_mem_pkt.pipelined_promise.membrane_stack.retain(|&m| m != m_ab);
+        assert_eq!(
+            vat_c_rev
+                .settle_pipelined(&stripped_mem_pkt, &res_bc, &reg, [0x66; 32], |_, _, x| Ok(x))
+                .unwrap_err(),
+            CapTpError::MembraneStripped(m_ab)
+        );
+        let mut stripped_awaited_pkt = pkt_ac_rev.clone();
+        stripped_awaited_pkt.awaited_membrane_stack.clear();
+        assert_eq!(
+            vat_c_rev
+                .settle_pipelined(&stripped_awaited_pkt, &res_bc, &reg, [0x66; 32], |_, _, x| Ok(x))
+                .unwrap_err(),
+            CapTpError::PromisePortMismatch
+        );
+
+        // Tooth C-4a: Mutating `res_bc.resolved_output` without re-proving MUST be rejected by Vat C!
+        let mut tampered_res = res_bc.clone();
+        tampered_res.resolved_output[0] ^= 0xDEAD;
+        assert_eq!(
+            vat_c_rev
+                .settle_pipelined(&pkt_ac_rev, &tampered_res, &reg, [0x66; 32], |_, _, x| Ok(x))
+                .unwrap_err(),
+            CapTpError::PromiseOutputMismatch
+        );
+
+        // Tooth H-5: Replaying `resolve_eventual` on Vat B or `settle_pipelined` on Vat C MUST be rejected!
+        assert_eq!(
+            vat_b
+                .resolve_eventual(&pkt_ab, &reg, [0x67; 32], |_, _| Ok([0; 4]))
+                .unwrap_err(),
+            CapTpError::PromiseAlreadyResolved(p1.promise_id)
+        );
+        assert_eq!(
+            vat_c
+                .settle_pipelined(&pkt_ac, &res_bc, &reg, [0x68; 32], |_, _, x| Ok(x))
+                .unwrap_err(),
+            CapTpError::PromiseAlreadyResolved(p2.promise_id)
+        );
+
+        // Tooth C-4b: Mutating `receipt.final_output` MUST be rejected by 4th-peer verifier!
+        let mut tampered_final = receipt.clone();
+        tampered_final.final_output[0] ^= 0x1337;
+        assert_eq!(
+            verify_pipelined_diamond_receipt(&tampered_final),
+            Err(CapTpError::PromiseOutputMismatch)
         );
 
         // Tooth 2: Downgrading the receipt budget from `Qrom148` (`ZERO_LOSS_128_1M`) to
@@ -2947,6 +3618,28 @@ mod tests {
         // Tooth 2: Replaying the last tick is rejected (`StaleOrReplayTick`)!
         assert!(meter.accept_tick(&last_wire).is_err());
 
+        // Tooth M-4 & P-1: Oversized Xanadu channel open fails WITHOUT mutating cell tree!
+        let pre_fail_root = vat_b.cell(1).unwrap().tree.root();
+        assert!(matches!(
+            vat_b.mount_xanadu_transclusion(
+                1,
+                BitPrefix::from_bits([false]),
+                &citation,
+                &bank,
+                [0x5E; 32],
+                MAX_XANADU_CHANNEL_TICKS + 1,
+                9_999,
+                [0xBB; 32],
+                64,
+            ),
+            Err(CapTpError::XanaduChannelTooLarge { .. })
+        ));
+        assert_eq!(
+            vat_b.cell(1).unwrap().tree.root(),
+            pre_fail_root,
+            "failed Xanadu open must not mutate cell tree (M-4)"
+        );
+
         // Tooth 3: Forging a tick preimage by flipping 1 bit is rejected (`InvalidTickPreimage`)!
         let mut forged = reader.emit_next_tick().unwrap();
         forged[107] ^= 1;
@@ -2958,26 +3651,65 @@ mod tests {
         let mut store = MultiverseStore::new();
         let target: Target = (42, 1);
         let genesis_world = make_world_tree(0x01);
+        let genesis_left = MatterItem {
+            item_id: 1,
+            label: *b"GENESIS_IRON____",
+            mass: 50,
+            prefix: BitPrefix::from_bits([false]),
+            leaf_slot: UmemRegionSlot::from_twist_root(8, UmemRoot::D32([0x01; 32])),
+        };
+        let genesis_right = MatterItem {
+            item_id: 2,
+            label: *b"GENESIS_ORE_____",
+            mass: 40,
+            prefix: BitPrefix::from_bits([true, false]),
+            leaf_slot: UmemRegionSlot::from_twist_root(8, UmemRoot::D32([0x02; 32])),
+        };
         let mut universe_a = store
-            .create_genesis_universe(1, target, &genesis_world, [0x81; 32])
+            .create_genesis_universe_with_items(
+                1,
+                target,
+                &genesis_world,
+                vec![genesis_left, genesis_right],
+                [0x81; 32],
+            )
             .unwrap();
         let nodes_at_genesis = store.node_count();
 
         // Fork `Universe_A` into `Universe_B` (honest timeline) and `Universe_C` (creative spawn)
-        // in strictly O(1) (`50 B` root copy-on-write, ZERO new CAS nodes allocated!).
+        // in strictly O(1) (`50 B` root copy-on-write + `Arc` history sharing, ZERO new CAS nodes!).
         let mut universe_b = store.fork_universe(&universe_a, 2);
         let mut universe_c_foreign = store.fork_universe(&universe_a, 3);
         let mut universe_c_launder = store.fork_universe(&universe_a, 4);
         assert_eq!(store.node_count(), nodes_at_genesis, "O(1) fork allocates 0 CAS nodes");
+        assert!(Arc::ptr_eq(&universe_a.frontier_certs, &universe_b.frontier_certs), "P-2: O(1) Arc history share");
         assert_eq!(universe_b.world_root, universe_a.world_root);
 
         // Open a `WormholeBorderMembrane` protecting `Universe_A`!
         let mut reg = MembraneRegistry::new();
         let border_m: MembraneId = 7777;
         reg.create_membrane(border_m, 1, [0x77; 50]).unwrap();
-        let border = WormholeBorderMembrane::open(border_m, &universe_a, &reg).unwrap();
+        let mut border = WormholeBorderMembrane::open(border_m, &universe_a, &reg).unwrap();
 
-        // Run an independent history on `Universe_A` (mutates `[false]`, leaving `[true, false]` untouched).
+        // Tooth C-3: Zero-input arbitrary-mass "craft" MUST be rejected (`UnbalancedItemCraft`)!
+        let fake_item = MatterItem {
+            item_id: 999,
+            label: *b"CONJURED_GOLD___",
+            mass: 500,
+            prefix: BitPrefix::from_bits([false]),
+            leaf_slot: UmemRegionSlot::from_twist_root(8, UmemRoot::D32([0xFF; 32])),
+        };
+        assert_eq!(
+            store
+                .step_conserving_craft(&mut universe_a, &[], fake_item, [0x82; 32])
+                .unwrap_err(),
+            CapTpError::WormholeRefused(WormholeRefusal::UnbalancedItemCraft {
+                consumed_mass: 0,
+                produced_mass: 500,
+            })
+        );
+
+        // Run an independent conserving craft on `Universe_A` consuming real genesis `[false]` (mass 50)!
         let a_item = MatterItem {
             item_id: 10,
             label: *b"A_IRON_INGOT____",
@@ -2986,10 +3718,15 @@ mod tests {
             leaf_slot: UmemRegionSlot::from_twist_root(8, UmemRoot::D32([0xA0; 32])),
         };
         store
-            .step_conserving_craft(&mut universe_a, a_item, 50, 50, [0x82; 32])
+            .step_conserving_craft(
+                &mut universe_a,
+                &[BitPrefix::from_bits([false])],
+                a_item,
+                [0x82; 32],
+            )
             .unwrap();
 
-        // 1. HONEST ALTERNATE TIMELINE (`Universe_B`): 2-step conserving craft (`40 -> 40 -> 40`)!
+        // 1. HONEST ALTERNATE TIMELINE (`Universe_B`): 2-step conserving craft consuming real `[true, false]` (40 -> 40 -> 40)!
         let b_ore = MatterItem {
             item_id: 20,
             label: *b"B_SMELTED_STEEL_",
@@ -2998,7 +3735,12 @@ mod tests {
             leaf_slot: UmemRegionSlot::from_twist_root(8, UmemRoot::D32([0xB1; 32])),
         };
         store
-            .step_conserving_craft(&mut universe_b, b_ore, 40, 40, [0x83; 32])
+            .step_conserving_craft(
+                &mut universe_b,
+                &[BitPrefix::from_bits([true, false])],
+                b_ore,
+                [0x83; 32],
+            )
             .unwrap();
         let b_sword = MatterItem {
             item_id: 21,
@@ -3008,11 +3750,63 @@ mod tests {
             leaf_slot: UmemRegionSlot::from_twist_root(8, UmemRoot::D32([0xB2; 32])),
         };
         let honest_req = store
-            .step_conserving_craft(&mut universe_b, b_sword.clone(), 40, 40, [0x84; 32])
+            .step_conserving_craft(
+                &mut universe_b,
+                &[BitPrefix::from_bits([true, false])],
+                b_sword.clone(),
+                [0x84; 32],
+            )
             .unwrap();
         assert_eq!(honest_req.tip_open.payload.cumulative_value, 0);
 
-        // Legitimate alternate-timeline craft crosses cleanly into `Universe_A`!
+        // Tooth C-2: Disconnected `[common_ancestor, orphan_tip]` frontier with `edges = [[], []]`
+        // MUST be strictly rejected with `DisconnectedCausalCone`!
+        let orphan_world = store
+            .set_leaf_cow(universe_a.world_root, &b_sword.prefix, b_sword.leaf_slot.clone())
+            .unwrap();
+        let orphan_frame = store
+            .blind_frame_for_step(target, &b_sword.prefix, universe_a.world_root, orphan_world)
+            .unwrap();
+        let orphan_secret = item_craft_binding_words(&b_sword, &universe_a.world_root, &orphan_world, &[]);
+        let (orphan_cert, orphan_open) = DagPcdEngine::prove_node_zk_with_budget(
+            &DagPcdNode {
+                vk_domain: VK_CONSERVATION_FLOOR_DOMAIN,
+                parents: vec![],
+                local_delta: 0,
+                local_secret: orphan_secret,
+            },
+            DagPcdSecurityBudget::ZERO_LOSS_128_1M,
+            [0xC2; 32],
+        )
+        .unwrap();
+        let disconnected_req = WormholeCrossingRequest {
+            item: b_sword.clone(),
+            source_universe: 99,
+            pre_world_root: universe_a.world_root,
+            post_world_root: orphan_world,
+            consumed_nullifiers: vec![],
+            blind_frame: orphan_frame,
+            tip_cert: orphan_cert.clone(),
+            tip_open: orphan_open,
+            tip_parent_openings: vec![],
+            frontier_certs: vec![universe_a.frontier_certs[0].clone(), orphan_cert],
+            frontier_edges: vec![vec![], vec![]],
+        };
+        assert_eq!(
+            border.admit_crossing(
+                &reg,
+                &mut store,
+                &mut universe_a,
+                &BitPrefix::from_bits([true, false]),
+                &disconnected_req,
+            ),
+            Err(CapTpError::WormholeRefused(
+                WormholeRefusal::DisconnectedCausalCone
+            ))
+        );
+
+        // Legitimate alternate-timeline craft crosses cleanly into `Universe_A` AND advances dest tip (`M-3`)!
+        let pre_a_frontier_len = universe_a.frontier_certs.len();
         let new_a_root = border
             .admit_crossing(
                 &reg,
@@ -3023,11 +3817,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(universe_a.world_root, new_a_root);
+        assert!(universe_a.frontier_certs.len() > pre_a_frontier_len, "M-3: dest causal tip must advance");
         assert_eq!(
             store
                 .materialize(universe_a.world_root)
                 .get_at(&BitPrefix::from_bits([true, false])),
             Some(&PrefixRadixUmem::Leaf(b_sword.leaf_slot.clone()))
+        );
+
+        // Tooth M-3: Replaying the exact same `honest_req` crossing MUST be rejected (`CrossingReplay`)!
+        assert_eq!(
+            border.admit_crossing(
+                &reg,
+                &mut store,
+                &mut universe_a,
+                &BitPrefix::from_bits([true, false]),
+                &honest_req,
+            ),
+            Err(CapTpError::WormholeRefused(WormholeRefusal::CrossingReplay))
         );
 
         // 2. TOOTH A (Foreign Creative-Mode Physics Domain): rejected at border!
@@ -3058,9 +3865,6 @@ mod tests {
         );
 
         // 3. TOOTH B (Same-Domain Creative Spawn + Multi-Hop Laundering Craft):
-        // Step 1 spawns +5000 matter; Step 2 runs an honest 5000 -> 5000 craft trying to launder
-        // it! Because `dag_pcd_node.sembook` monotonically accumulates `cumulative_value = 5000 > 0`,
-        // the border deterministically rejects the laundered item!
         let spawned_ingot = MatterItem {
             item_id: 100,
             label: *b"SPAWNED_MITHRIL_",
@@ -3081,9 +3885,8 @@ mod tests {
         let laundered_req = store
             .step_conserving_craft(
                 &mut universe_c_launder,
+                &[BitPrefix::from_bits([true, false])],
                 laundered_blade,
-                5_000,
-                5_000,
                 [0x87; 32],
             )
             .unwrap();
@@ -3103,12 +3906,12 @@ mod tests {
             ))
         );
 
-        // 4. TOOTH C (Item-Swapping Attack on Honest Receipt): substituting a different item mass
-        // onto `honest_req` is caught by `DagPcd` `state_tag` binding!
+        // 4. TOOTH C (Item-Swapping Attack on Honest Receipt) — tested on a fresh border instance!
+        let mut border2 = WormholeBorderMembrane::open(border_m, &universe_a, &reg).unwrap();
         let mut swapped_req = honest_req.clone();
         swapped_req.item.mass = 999_999;
         assert!(matches!(
-            border.admit_crossing(
+            border2.admit_crossing(
                 &reg,
                 &mut store,
                 &mut universe_a,
@@ -3120,12 +3923,11 @@ mod tests {
             ))
         ));
 
-        // 4b. TOOTH C2 (Tampered Parent Bus Opening Grinding Attempt): forging `tip_parent_openings`
-        // is rejected immediately against `tip_cert.parent_bus_ports` (384-bit `DRGLINK/BUS/v1`)!
+        // 4b. TOOTH C2 (Tampered Parent Bus Opening Grinding Attempt):
         let mut bad_parent_req = honest_req.clone();
         bad_parent_req.tip_parent_openings[0].payload.state_tag ^= 1;
         assert!(matches!(
-            border.admit_crossing(
+            border2.admit_crossing(
                 &reg,
                 &mut store,
                 &mut universe_a,
@@ -3140,7 +3942,7 @@ mod tests {
         // 5. TOOTH D (O(1) Border Membrane Revocation): revoking `border_m` shuts the wormhole!
         reg.revoke_membrane(border_m).unwrap();
         assert_eq!(
-            border.admit_crossing(
+            border2.admit_crossing(
                 &reg,
                 &mut store,
                 &mut universe_a,

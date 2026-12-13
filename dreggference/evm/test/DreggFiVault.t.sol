@@ -438,44 +438,168 @@ contract DreggFiVaultTest is DreggFiLeanFixture {
         );
         uint64 expiry = uint64(block.timestamp + 30 minutes);
 
-        DreggFiTypes.CrossChainCoReceiptTerms memory terms = DreggFiTypes.CrossChainCoReceiptTerms({
-            originChainScope: vault.poolScope(),
-            targetChainScope: solanaPoolScope,
-            originNullifier: keccak256("origin.nf.refund.1"),
-            sellAsset: DreggFiTypes.NATIVE_ASSET,
-            sellAmount: 2 ether,
-            buyAsset: keccak256("solana.usdc.mint"),
-            minBuyAmount: 6_000e6,
-            receivePrecommit: keccak256("maker.sol.recv"),
-            ownerRoot: keccak256("maker.owner"),
-            targetProceedsCm: bytes32(0),
-            expiryTimestamp: expiry,
-            drglinkBusCommitLo: bytes32(0),
-            drglinkBusCommitHi: bytes16(0),
-            nonce: keccak256("xc.refund.nonce.1")
-        });
+        DreggFiTypes.CrossChainCoReceiptTerms memory terms;
+        terms.originChainScope = vault.poolScope();
+        terms.targetChainScope = solanaPoolScope;
+        terms.originNullifier = keccak256("origin.nf.refund.1");
+        terms.sellAsset = DreggFiTypes.NATIVE_ASSET;
+        terms.sellAmount = 2 ether;
+        terms.buyAsset = keccak256("solana.usdc.mint");
+        terms.minBuyAmount = 6_000e6;
+        terms.receivePrecommit = keccak256("maker.sol.recv");
+        terms.ownerRoot = keccak256("maker.owner");
+        terms.expiryTimestamp = expiry;
+        terms.nonce = keccak256("xc.refund.nonce.1");
 
         vm.prank(MAKER);
         vault.escrowCrossChainIntent{value: 2 ether}(terms);
 
-        // Reclaim before expiry + finalityGracePeriod MUST revert!
+        // Direct 1-phase reclaim on an OPEN escrow is unconditionally refused (`RefundNotRequested`, W5_09 C2)!
+        vm.warp(expiry + FINALITY_GRACE + 1);
+        vm.prank(MAKER);
+        vm.expectRevert(IDreggFiVault.RefundNotRequested.selector);
+        vault.reclaimExpiredCrossChainIntent(terms, "");
+
+        // Phase-1 request before expiry + finalityGracePeriod MUST revert!
         vm.warp(expiry + FINALITY_GRACE);
         vm.prank(MAKER);
         vm.expectRevert(IDreggFiVault.IntentNotYetExpired.selector);
-        vault.reclaimExpiredCrossChainIntent(terms, "");
+        vault.requestOriginRefund(terms, "");
 
-        // Reclaim after expiry + finalityGracePeriod succeeds and restores maker balance!
+        // Phase-1 request after expiry + finalityGracePeriod opens challenge window (status 1 -> 4).
         vm.warp(expiry + FINALITY_GRACE + 1);
+        vm.prank(MAKER);
+        vault.requestOriginRefund(terms, "");
+        uint64 challengeDl = vault.refundDeadlines(DreggFiTypes.crossChainIntentId(terms));
+        assertEq(challengeDl, uint64(block.timestamp) + FINALITY_GRACE);
+
+        // Phase-2 finalize during challenge window MUST revert (`RefundChallengeWindowOpen`)!
+        vm.warp(challengeDl);
+        vm.prank(MAKER);
+        vm.expectRevert(IDreggFiVault.RefundChallengeWindowOpen.selector);
+        vault.finalizeOriginRefund(terms);
+
+        // Phase-2 finalize strictly after challenge window restores maker balance!
+        vm.warp(challengeDl + 1);
         uint256 beforeBal = MAKER.balance;
         vm.prank(MAKER);
-        vault.reclaimExpiredCrossChainIntent(terms, "");
+        vault.finalizeOriginRefund(terms);
         assertEq(MAKER.balance - beforeBal, 2 ether);
         assertEq(vault.vaultLiability(DreggFiTypes.NATIVE_ASSET), 0);
 
         // Double-refund reverts IntentNotOpen.
         vm.prank(MAKER);
         vm.expectRevert(IDreggFiVault.IntentNotOpen.selector);
-        vault.reclaimExpiredCrossChainIntent(terms, "");
+        vault.finalizeOriginRefund(terms);
+    }
+
+    function test_ChainId64BitMaxBoundaryMatchesCanonicalPoolScope() public {
+        // W5_08 #4: Vault enforces `CHAINID < 2^64` (no silent high-bit truncation); verify the
+        // maximal 64-bit chain ID `type(uint64).max` initializes and matches `poolScope` bit-for-bit!
+        // (Foundry's own `vm.chainId` enforces `< 2^64`, and Lean verifies the `>= 2^64` revert.)
+        uint256 origChainId = block.chainid;
+        vm.chainId(type(uint64).max);
+        bytes32 maxPoolId = keccak256("pool.maxchain64");
+        IDreggFiVault maxChainVault = IDreggFiVault(_etchLean("DreggFiVault", maxPoolId));
+        maxChainVault.initialize(
+            maxPoolId,
+            address(verifier),
+            address(bridge),
+            SPEND_VK,
+            FILL_VK,
+            FINALITY_GRACE
+        );
+        bytes32 expectedScope = keccak256(
+            abi.encodePacked("DRGPOOL5/EVM/SCOPE/v1", type(uint64).max, address(maxChainVault), maxPoolId)
+        );
+        assertEq(maxChainVault.poolScope(), expectedScope);
+        vm.chainId(origChainId);
+    }
+
+    function _buildRaceTerms(bytes32 solanaPoolScope, uint64 expiry)
+        internal
+        view
+        returns (DreggFiTypes.CrossChainCoReceiptTerms memory t)
+    {
+        t.originChainScope = vault.poolScope();
+        t.targetChainScope = solanaPoolScope;
+        t.originNullifier = keccak256("origin.nf.race.c2");
+        t.sellAsset = DreggFiTypes.NATIVE_ASSET;
+        t.sellAmount = 3 ether;
+        t.buyAsset = keccak256("solana.usdc.mint");
+        t.minBuyAmount = 9_000e6;
+        t.receivePrecommit = keccak256("maker.sol.recv.c2");
+        t.ownerRoot = keccak256("maker.owner");
+        t.expiryTimestamp = expiry;
+        t.drglinkBusCommitLo = keccak256("bus.lo.c2");
+        t.drglinkBusCommitHi = bytes16(keccak256("bus.hi.c2"));
+        t.nonce = keccak256("xc.race.nonce.c2");
+    }
+
+    function test_CrossChain2PhaseRefundBlockedByInFlightTargetFill() public {
+        // W5_09 C2: In-flight pre-expiry target fill arriving during the 2-phase refund challenge
+        // window MUST preempt the maker's pending refund and settle the solver!
+        bytes32 solanaPoolScope = keccak256(
+            abi.encodePacked("DRGPOOL5/SCOPE/v1", keccak256("sol.prog"), keccak256("sol.gen"), keccak256("sol.pool"))
+        );
+        uint64 expiry = uint64(block.timestamp + 30 minutes);
+        DreggFiTypes.CrossChainCoReceiptTerms memory terms = _buildRaceTerms(solanaPoolScope, expiry);
+
+        vm.prank(MAKER);
+        bytes32 intentId = vault.escrowCrossChainIntent{value: 3 ether}(terms);
+        uint64 fillTs = uint64(block.timestamp + 10 minutes); // pre-expiry!
+
+        // Maker opens Phase-1 refund after expiry + finalityGracePeriod while target fill is still in flight.
+        vm.warp(expiry + FINALITY_GRACE + 1);
+        vm.prank(MAKER);
+        vault.requestOriginRefund(terms, "");
+        uint64 challengeDl = vault.refundDeadlines(intentId);
+
+        // Target fill arrives on Spine during the challenge window!
+        DreggFiTypes.OutboxPayoutClaim memory claim;
+        claim.spineScope = bridge.spineScope();
+        claim.targetChainScope = solanaPoolScope;
+        claim.intentId = intentId;
+        claim.fillKey = DreggFiTypes.crossChainFillKey(intentId, solanaPoolScope);
+        claim.asset = DreggFiTypes.NATIVE_ASSET;
+        claim.recipient = SOLVER_EOA;
+        claim.payoutNonce = keccak256("race.c2.nonce");
+        claim.fillTimestamp = fillTs;
+        claim.drglinkBusCommitLo = terms.drglinkBusCommitLo;
+        claim.drglinkBusCommitHi = terms.drglinkBusCommitHi;
+        claim.outboxRoot = DreggFiTypes.merkleNodeHash(DreggFiTypes.outboxLeafHash(claim), bytes32(0));
+
+        {
+            DreggFiTypes.SpineTipFields memory tip;
+            tip.height = 1;
+            tip.prevTipRoot = GENESIS_TIP;
+            tip.outboxRoot = claim.outboxRoot;
+            tip.nftRoot = keccak256("nft.c2");
+            tip.receiptsCommitment = keccak256("rc.c2");
+            tip.laneVkCommitment = keccak256("lvk.c2");
+            tip.prevAgentStateRoot = GENESIS_AGENT;
+            tip.agentStateRoot = keccak256("agent.c2");
+            tip.outboxCount = 1;
+            tip.batchCount = 1;
+            tip.tipRoot = DreggFiTypes.spineTipRoot(tip);
+            vm.prank(ASSERTER);
+            bridge.assertSpineTip{value: MIN_ASSERTER_BOND}(tip);
+            vm.warp(block.timestamp + CHALLENGE_WINDOW + 1);
+            bridge.finalizeSpineTip(tip);
+        }
+
+        bytes32[] memory proof = new bytes32[](1);
+        uint256 solverBefore = SOLVER_EOA.balance;
+        // Solver settles cleanly EVEN THOUGH status is REFUND_REQUESTED (4)!
+        vault.settleOriginEscrowViaSpine(terms, claim, 0, proof);
+        assertEq(SOLVER_EOA.balance - solverBefore, 3 ether);
+        assertEq(vault.vaultLiability(DreggFiTypes.NATIVE_ASSET), 0);
+
+        // Maker's subsequent finalizeOriginRefund after challenge deadline MUST fail!
+        vm.warp(challengeDl + 10);
+        vm.prank(MAKER);
+        vm.expectRevert(IDreggFiVault.IntentNotOpen.selector);
+        vault.finalizeOriginRefund(terms);
     }
 
     // -------------------------------------------------------------------------

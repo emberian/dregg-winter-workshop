@@ -68,8 +68,8 @@ use crate::bushel_host::{
 };
 use crate::dark_batch::{DarkBatchError, DarkFbaSettlement, DarkSettled, edge_flows, verify_dark_fba_settlement};
 use crate::defeasible_intent::{
-    ATOM_FILL_AUTHORIZED, DefeasiblePolicyCert, WfStatus, policy_program, status_bits,
-    verify_defeasible_policy, wf_bits,
+    ATOM_FILL_AUTHORIZED, DefeasiblePolicyCert, PolicyWindowInput, WfStatus, policy_program,
+    status_bits, verify_defeasible_policy, wf_bits,
 };
 use crate::layerless_spine::{
     ConservationK4Leg, ConservationK4Proof, EnvelopeBucket, PermutedConservationK4Proof,
@@ -802,6 +802,14 @@ impl SemBusPredicateDischarge {
                 verify_defeasible_policy(cert).map_err(|e| {
                     CoReceiptError::SemBusPredicateRejected(format!("DefeasiblePolicy rejected: {e:?}"))
                 })?;
+                // Bind certified fill amount directly to the co-receipt's `traded_amount` (`M-8`)!
+                let win = PolicyWindowInput::unpack_raw(cert.statement.arg1);
+                if u64::from(win.fill_amount) != traded_amount {
+                    return Err(CoReceiptError::SemBusPredicateRejected(format!(
+                        "DefeasiblePolicy fill_amount {} != traded_amount {traded_amount}",
+                        win.fill_amount
+                    )));
+                }
                 let model = wf_bits(&policy_program(cert.statement.arg0, cert.statement.arg1));
                 if status_bits(model, ATOM_FILL_AUTHORIZED) != WfStatus::Supported
                     || (model.0 & *required_supported_mask) != *required_supported_mask
@@ -997,10 +1005,15 @@ pub type PendingForm = CoReceipt;
 
 /// Verified `DRGLINK/BUS/v1`-linked `SVB6` residual membrane discharge presented for an `AssetId`
 /// whose issuer class pins `MetaState.transfer_hook = Some(hook_digest)` (`PanZk.Bushel.IssuerHookDischarge`).
+///
+/// Binds BOTH `action_digest` and `traded_amount` (`H-8`) so a discharge cannot be spliced or
+/// replayed across different receipts or transfer sizes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuerHookDischarge {
     pub asset: BushelId,
     pub commit48: BinDigest,
+    pub action_digest: Digest50,
+    pub traded_amount: u64,
     pub stmt: SemDslMembraneFillStatement,
     pub proof: SemDslMembraneFillProof,
 }
@@ -1008,9 +1021,11 @@ pub struct IssuerHookDischarge {
 impl IssuerHookDischarge {
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut out = WireWriter::new();
-        out.raw(b"IHD1");
+        out.raw(b"IHD2");
         out.u64(self.asset);
         out.raw(&self.commit48);
+        out.raw(&self.action_digest);
+        out.u64(self.traded_amount);
         out.blob(&self.stmt.to_wire_bytes());
         out.blob(&self.proof.to_wire_bytes());
         out.finish()
@@ -1018,16 +1033,50 @@ impl IssuerHookDischarge {
 
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
         let mut r = WireReader::new(bytes)?;
-        if r.take(4)? != b"IHD1" {
+        if r.take(4)? != b"IHD2" {
             return Err(WireError::Invalid("IssuerHookDischarge magic"));
         }
         let asset = r.u64()?;
         let commit48: [u8; BIN_DIGEST_BYTES] = r.arr()?;
+        let action_digest: Digest50 = r.arr()?;
+        let traded_amount = r.u64()?;
         let stmt = SemDslMembraneFillStatement::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?;
         let proof = SemDslMembraneFillProof::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?;
         r.end()?;
-        Ok(Self { asset, commit48, stmt, proof })
+        Ok(Self {
+            asset,
+            commit48,
+            action_digest,
+            traded_amount,
+            stmt,
+            proof,
+        })
     }
+}
+
+/// Canonical 50-byte action digest binding a 2-party `(CoReceipt, CounterpartyFill)` transfer
+/// for one-shot action-bound [`IssuerHookDischarge`] checks (`H-8`).
+pub fn co_receipt_action_digest(co: &CoReceipt, fill: &CounterpartyFill) -> Digest50 {
+    let mut d_a = Vec::with_capacity(co.delta_a.len() * 16);
+    for d in &co.delta_a {
+        d_a.extend_from_slice(&words_bytes(&[d.asset, d.delta]));
+    }
+    let mut d_b = Vec::with_capacity(fill.delta_b.len() * 16);
+    for d in &fill.delta_b {
+        d_b.extend_from_slice(&words_bytes(&[d.asset, d.delta]));
+    }
+    digest50(
+        b"bushel.co_receipt.action_digest.v1",
+        &[
+            &words_bytes(&[co.owner_a, fill.owner_b, co.bushel_id, co.instance_id]),
+            &co.pre_commit_a,
+            &co.post_commit_a,
+            &fill.pre_commit_b,
+            &fill.post_commit_b,
+            &d_a,
+            &d_b,
+        ],
+    )
 }
 
 /// Party B's independent fill of a [`CoReceipt`], generated without ever learning Party A's
@@ -1144,6 +1193,7 @@ fn co_receipt_leg_b_statement(
     fill_stmt: &MembraneFillStatement,
     cap_handoff_digest: Option<&Digest50>,
     sem_bus_commit48: Option<&BinDigest>,
+    issuer_hook_discharges: &[IssuerHookDischarge],
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"panzk-zkvm/co-receipt/leg-b/v2");
@@ -1165,6 +1215,16 @@ fn co_receipt_leg_b_statement(
     if let Some(c48) = sem_bus_commit48 {
         out.push(1);
         out.extend_from_slice(c48);
+    }
+    if !issuer_hook_discharges.is_empty() {
+        out.push(2);
+        out.extend_from_slice(&(issuer_hook_discharges.len() as u64).to_le_bytes());
+        for h in issuer_hook_discharges {
+            out.extend_from_slice(&h.asset.to_le_bytes());
+            out.extend_from_slice(&h.commit48);
+            out.extend_from_slice(&h.action_digest);
+            out.extend_from_slice(&h.traded_amount.to_le_bytes());
+        }
     }
     out
 }
@@ -1221,6 +1281,7 @@ impl CounterpartyFill {
             &self.fill_stmt,
             cap_handoff_digest,
             c48,
+            &self.issuer_hook_discharges,
         )
     }
 }
@@ -1722,6 +1783,7 @@ pub fn fill_co_receipt_parametric_with_sem_bus(
         &fill_stmt,
         handoff_digest.as_ref(),
         sem_bus_discharge.as_ref().map(|d| &d.commit48),
+        &[],
     );
     let spec_b = BlindedPortLegSpec {
         side: PortSide::Right,
@@ -3688,14 +3750,18 @@ mod tests {
         assert!(host.accept_batch_co_receipt(batch).is_err(), "an Everyday80 batch at a Standard128 host");
         assert_eq!(host.log().len(), before);
         let mut host = host.with_zk_profile(profile);
-        assert!(host.accept_batch_co_receipt(&broken).is_ok(), "three balanced edges are a batch of their own");
-        assert_eq!(host.log().len(), before + 3);
+        // Tooth H-1: `broken` dropped 1 edge without updating `batch.conservation` — MUST be rejected!
+        assert!(host.accept_batch_co_receipt(&broken).is_err(), "H-1: mismatched batch conservation proof must be refused");
+        assert_eq!(host.log().len(), before);
         let mut tampered = (**batch).clone();
         tampered.clearing = vec![100, 1, 3];
         assert!(host.accept_batch_co_receipt(&tampered).is_err());
-        assert_eq!(host.log().len(), before + 3);
+        assert_eq!(host.log().len(), before);
         host.accept_batch_co_receipt(batch).expect("BushelHost accepts the ring");
-        assert_eq!(host.log().len(), before + 7);
+        assert_eq!(host.log().len(), before + 4);
+        // Tooth H-2: Replaying a non-dark BatchCoReceipt MUST be rejected!
+        assert!(host.accept_batch_co_receipt(batch).is_err(), "H-2: replayed non-dark batch co-receipt must be refused");
+        assert_eq!(host.log().len(), before + 4);
         assert!(host.verify_log());
 
         // A one-edge batch has the same silhouette: eight slots of a large envelope.

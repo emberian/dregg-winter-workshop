@@ -56,123 +56,33 @@ open PanZk.Authmesh.Pool5Spend
 
 set_option autoImplicit false
 
-/-! ## 1. 48-Byte `DRGLINK/BUS/v1` Sponge & Collision-or-Binding -/
-
-/-- 256-bit (4-word) digest/payload/salt matching `panzk_zkvm::[u64; 4]`. -/
-abbrev Hash256 := BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64
-
-/-- 512-bit (8-word) single-block `TurboShake12` input matching `panzk_zkvm::ts12`. -/
-abbrev Block64 :=
-  BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64 ×
-  BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64
-
-/-- 384-bit (`48`-byte) `DRGLINK/BUS/v1` digest matching `dsig_binfield::BinDigest`. -/
-structure Digest48 where
-  lo : Hash256
-  w4 : BitVec 64
-  w5 : BitVec 64
-  deriving DecidableEq, Repr
-
-/-- Abstract 64-byte -> 32-byte sponge (`TurboShake12` in Rust `panzk_zkvm::ts12`). -/
-abbrev Sponge64 := Block64 → Hash256
+/-! ## 1. Canonical `DRGLINK/BUS/v1` Sponge Reuse (`PanZk.Bushel`) & Collision-or-Binding -/
 
 /-- Explicit concrete collision of `H : Sponge64` restricted to a finite query list `qs`. -/
 def SpongeCollisionIn (H : Sponge64) (qs : List Block64) : Prop :=
   ∃ b₁ ∈ qs, ∃ b₂ ∈ qs, b₁ ≠ b₂ ∧ H b₁ = H b₂
 
-/-- Canonical `DRGLINK/BUS/v1` first domain word (`"DRGLINK/"` LE). -/
-def domDrgLinkA : BitVec 64 := 0x2F4B4E494C475244#64
-
-/-- Canonical `DRGLINK/BUS/v1` second domain word (`"BUS/v1\0\0"` LE). -/
-def domDrgLinkB : BitVec 64 := 0x000031762F535542#64
-
 /-- Canonical `DRGLINK/BUS/v1` schema ID for `Pool5CellValuePort` (`"P5CELL\x00\x01"`). -/
 def schemaPool5CellPortV1 : BitVec 64 := 0x503543454C4C0001#64
 
-/-- Exact 48-byte (`Digest48`) salted `DRGLINK/BUS/v1` commitment matching
-`panzk_zkvm::drglink_bus_commit48` word-for-word. -/
-def drglinkBusCommit48 (H : Sponge64) (schema : BitVec 64)
-    (payload salt : Hash256) : Digest48 :=
-  let sh := H (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 6#64)
-  let lo := H (sh.1, sh.2.1, sh.2.2.1, sh.2.2.2, payload.1, payload.2.1, payload.2.2.1, payload.2.2.2)
-  let hi := H (domDrgLinkA ^^^ 1#64, schema,
-    payload.1 ^^^ salt.1, payload.2.1 ^^^ salt.2.1,
-    payload.2.2.1 ^^^ salt.2.2.1, payload.2.2.2 ^^^ salt.2.2.2,
-    lo.1, lo.2.1)
-  { lo := lo, w4 := hi.1, w5 := hi.2.1 }
-
-/-- All 3 `Block64` queries evaluated by `drglinkBusCommit48`. -/
-def drglinkBusCommit48Blocks (H : Sponge64) (schema : BitVec 64)
-    (payload salt : Hash256) : List Block64 :=
-  let b1 : Block64 :=
-    (domDrgLinkA, domDrgLinkB, schema, salt.1, salt.2.1, salt.2.2.1, salt.2.2.2, 6#64)
-  let sh := H b1
-  let b2 : Block64 :=
-    (sh.1, sh.2.1, sh.2.2.1, sh.2.2.2, payload.1, payload.2.1, payload.2.2.1, payload.2.2.2)
-  let lo := H b2
-  let b3 : Block64 :=
-    (domDrgLinkA ^^^ 1#64, schema,
-      payload.1 ^^^ salt.1, payload.2.1 ^^^ salt.2.1,
-      payload.2.2.1 ^^^ salt.2.2.1, payload.2.2.2 ^^^ salt.2.2.2,
-      lo.1, lo.2.1)
-  [b1, b2, b3]
+/-- Domain tag for `canonicalPortPayload` (`"P5CPAY01"` LE). -/
+def domPool5CellPayload : BitVec 64 := 0x3130594150433550#64
 
 /-- **48-Byte `DRGLINK/BUS/v1` Full Binding or Concrete Sponge Collision:**
-If two bus-port witnesses produce the identical 48-byte `commit48`, then either their
-`(schema, payload, salt)` tuples are identical bit-for-bit, OR the 6 queried sponge blocks
-contain an explicit collision of `H`. Zero hash-injectivity axioms! -/
+Delegates directly to canonical `PanZk.Bushel.drglinkBusCommit48_or_collision`:
+two witnesses sharing a 48-byte `commit48` either carry identical `(schema, payload, salt)`
+OR exhibit an explicit collision among their queried sponge blocks. Zero hash-injectivity axioms! -/
 theorem drglinkBusCommit48_binding_or_collision (H : Sponge64)
     (schema₁ schema₂ : BitVec 64) (p₁ s₁ p₂ s₂ : Hash256)
     (hEq : drglinkBusCommit48 H schema₁ p₁ s₁ = drglinkBusCommit48 H schema₂ p₂ s₂) :
     (schema₁ = schema₂ ∧ p₁ = p₂ ∧ s₁ = s₂) ∨
       SpongeCollisionIn H
         (drglinkBusCommit48Blocks H schema₁ p₁ s₁ ++ drglinkBusCommit48Blocks H schema₂ p₂ s₂) := by
-  let b1₁ : Block64 :=
-    (domDrgLinkA, domDrgLinkB, schema₁, s₁.1, s₁.2.1, s₁.2.2.1, s₁.2.2.2, 6#64)
-  let b1₂ : Block64 :=
-    (domDrgLinkA, domDrgLinkB, schema₂, s₂.1, s₂.2.1, s₂.2.2.1, s₂.2.2.2, 6#64)
-  let sh₁ := H b1₁
-  let sh₂ := H b1₂
-  let b2₁ : Block64 :=
-    (sh₁.1, sh₁.2.1, sh₁.2.2.1, sh₁.2.2.2, p₁.1, p₁.2.1, p₁.2.2.1, p₁.2.2.2)
-  let b2₂ : Block64 :=
-    (sh₂.1, sh₂.2.1, sh₂.2.2.1, sh₂.2.2.2, p₂.1, p₂.2.1, p₂.2.2.1, p₂.2.2.2)
-  have hLoEq : H b2₁ = H b2₂ := congrArg Digest48.lo hEq
-  have hb1₁Mem : b1₁ ∈ drglinkBusCommit48Blocks H schema₁ p₁ s₁ ++ drglinkBusCommit48Blocks H schema₂ p₂ s₂ := by
-    simp [drglinkBusCommit48Blocks, b1₁]
-  have hb1₂Mem : b1₂ ∈ drglinkBusCommit48Blocks H schema₁ p₁ s₁ ++ drglinkBusCommit48Blocks H schema₂ p₂ s₂ := by
-    simp [drglinkBusCommit48Blocks, b1₂]
-  have hb2₁Mem : b2₁ ∈ drglinkBusCommit48Blocks H schema₁ p₁ s₁ ++ drglinkBusCommit48Blocks H schema₂ p₂ s₂ := by
-    simp [drglinkBusCommit48Blocks, b2₁, sh₁, b1₁]
-  have hb2₂Mem : b2₂ ∈ drglinkBusCommit48Blocks H schema₁ p₁ s₁ ++ drglinkBusCommit48Blocks H schema₂ p₂ s₂ := by
-    simp [drglinkBusCommit48Blocks, b2₂, sh₂, b1₂]
-  by_cases hB2 : b2₁ = b2₂
-  · have hShEq : sh₁ = sh₂ := by
-      rcases sh₁ with ⟨a0, a1, a2, a3⟩
-      rcases sh₂ with ⟨c0, c1, c2, c3⟩
-      simp only [b2₁, b2₂, Prod.mk.injEq] at hB2
-      exact Prod.ext hB2.1 (Prod.ext hB2.2.1 (Prod.ext hB2.2.2.1 hB2.2.2.2.1))
-    have hPEq : p₁ = p₂ := by
-      rcases p₁ with ⟨x0, x1, x2, x3⟩
-      rcases p₂ with ⟨y0, y1, y2, y3⟩
-      simp only [b2₁, b2₂, Prod.mk.injEq] at hB2
-      exact Prod.ext hB2.2.2.2.2.1
-        (Prod.ext hB2.2.2.2.2.2.1
-          (Prod.ext hB2.2.2.2.2.2.2.1 hB2.2.2.2.2.2.2.2))
-    by_cases hB1 : b1₁ = b1₂
-    · have hScEq : schema₁ = schema₂ := by
-        simp only [b1₁, b1₂, Prod.mk.injEq] at hB1
-        exact hB1.2.2.1
-      have hSEq : s₁ = s₂ := by
-        rcases s₁ with ⟨x0, x1, x2, x3⟩
-        rcases s₂ with ⟨y0, y1, y2, y3⟩
-        simp only [b1₁, b1₂, Prod.mk.injEq] at hB1
-        exact Prod.ext hB1.2.2.2.1
-          (Prod.ext hB1.2.2.2.2.1
-            (Prod.ext hB1.2.2.2.2.2.1 hB1.2.2.2.2.2.2.1))
-      exact Or.inl ⟨hScEq, hPEq, hSEq⟩
-    · exact Or.inr ⟨b1₁, hb1₁Mem, b1₂, hb1₂Mem, hB1, hShEq⟩
-  · exact Or.inr ⟨b2₁, hb2₁Mem, b2₂, hb2₂Mem, hB2, hLoEq⟩
+  rcases PanZk.Bushel.drglinkBusCommit48_or_collision H
+    schema₁ schema₂ p₁ s₁ p₂ s₂ hEq with hCol | hSame
+  · rcases hCol with ⟨b₁, b₂, hb₁, hb₂, hne, hHeq⟩
+    refine Or.inr ⟨b₁, List.mem_append.mpr hb₁, b₂, List.mem_append.mpr hb₂, hne, hHeq⟩
+  · exact Or.inl hSame
 
 /-! ## 2. Exact `135 B` `DRGPOOL5` Notes & Injective `AssetBridge` -/
 
@@ -311,6 +221,32 @@ structure Pool5CellValuePort where
   busCommit48 : Digest48
   deriving DecidableEq
 
+/-- Authenticated spend witness for one consumed `135 B` `DRGPOOL5` note entering a
+`Pool5CellValuePort` (mirroring Rust `Pool5NoteSpendInput`). -/
+structure Pool5NoteSpendWitness where
+  note : Pool5Note
+  leafIdx : Nat
+  skSpend : List (BitVec 64)
+  guardianPolicyRoot : List (BitVec 64)
+  deriving DecidableEq, Repr
+
+/-- Authentication of a single consumed `DRGPOOL5` note spend witness against `(depth, poolRoot,
+poolScope, spentNullifiers)` and claimed nullifier `nf`. -/
+def Pool5NoteSpendWitness.ValidSpend (depth : Nat) (poolRoot poolScope : List (BitVec 64))
+    (spentNullifiers : List (List (BitVec 64)))
+    (w : Pool5NoteSpendWitness) (nf : List (BitVec 64)) : Prop :=
+  w.note.WF ∧
+  w.note.isStandard = true ∧
+  w.skSpend.length = 4 ∧
+  w.guardianPolicyRoot.length = 4 ∧
+  ownerRoot5 (pkPrf5 w.skSpend) w.guardianPolicyRoot = w.note.ownerRoot ∧
+  w.note.commitment ≠ List.replicate 4 0#64 ∧
+  QuadMemberAt depth poolRoot w.note.commitment w.leafIdx ∧
+  nf = note5Nullifier w.skSpend w.note.commitment (BitVec.ofNat 64 w.leafIdx) poolScope ∧
+  nf.length = 4 ∧
+  nf ≠ List.replicate 4 0#64 ∧
+  nf ∉ spentNullifiers
+
 namespace Pool5CellValuePort
 
 /-- **Per-Asset Conservation Predicate (`sum(notes_in) + cell_delta = sum(notes_out)`):**
@@ -326,22 +262,79 @@ def PortConserves (bridge : AssetBridge) (p : Pool5CellValuePort) : Prop :=
   (∀ aid : List (BitVec 64), (∀ a : AssetId, bridge.toPool5 a ≠ aid) →
     rawAssetSum p.notesIn aid = rawAssetSum p.notesOut aid)
 
-/-- Full structural & cryptographic validity of a `Pool5CellValuePort`:
+/-- Extract four 64-bit words from a 32-byte word list (zero-padded if short). -/
+def listToHash256 (ws : List (BitVec 64)) : Hash256 :=
+  (ws.getD 0 0#64, ws.getD 1 0#64, ws.getD 2 0#64, ws.getD 3 0#64)
+
+/-- Split a 50-byte `Digest50` (`BitVec 400`) into 7 little-endian 64-bit words. -/
+def digest50To7Words (d : Digest50) : List (BitVec 64) :=
+  (List.range 7).map fun k => BitVec.ofNat 64 (d.toNat / (2 ^ (64 * k)))
+
+/-- Sponge-absorb a finite list of 64-bit words 4 words at a time into `acc : Hash256`. -/
+def absorbWords (H : Sponge64) (acc : Hash256) : List (BitVec 64) → Hash256
+  | [] => acc
+  | [w0] => H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, w0, 0#64, 0#64, 1#64)
+  | [w0, w1] => H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, w0, w1, 0#64, 2#64)
+  | [w0, w1, w2] => H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, w0, w1, w2, 3#64)
+  | w0 :: w1 :: w2 :: w3 :: rest =>
+    absorbWords H (H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, w0, w1, w2, w3)) rest
+
+/-- Canonical serialization of EVERY public boundary field of a `Pool5CellValuePort`:
+`(cellId, preStateCommit, postStateCommit, poolRoot, poolScope, cellDeltas, inNullifiers,
+outCommitments)` — eliminates arbitrary caller-supplied `payloadOf` functions! -/
+def canonicalPayloadWords (p : Pool5CellValuePort) : List (BitVec 64) :=
+  let hdr : List (BitVec 64) :=
+    [ domPool5CellPayload, p.cellId.1, p.cellId.2
+    , BitVec.ofNat 64 p.cellDeltas.length
+    , BitVec.ofNat 64 p.inNullifiers.length
+    , BitVec.ofNat 64 p.notesOut.length ]
+  let deltasFlat := p.cellDeltas.flatMap fun d => [d.asset, d.delta]
+  let nfsFlat := p.inNullifiers.flatten
+  let outCmsFlat := (p.notesOut.map Pool5Note.commitment).flatten
+  hdr ++ digest50To7Words p.preStateCommit ++ digest50To7Words p.postStateCommit ++
+    p.poolRoot ++ p.poolScope ++ deltasFlat ++ nfsFlat ++ outCmsFlat
+
+/-- Single canonical 256-bit `DRGLINK/BUS/v1` payload hash for `Pool5CellValuePort`, binding every
+public field (`cellId`, pre/post `Umem` roots, `poolRoot`, `poolScope`, `cellDeltas`, `inNullifiers`,
+and minted `outCommitments`) without any arbitrary `payloadOf` parameter. -/
+def canonicalPayload (H : Sponge64) (p : Pool5CellValuePort) : Hash256 :=
+  absorbWords H (domPool5CellPayload, schemaPool5CellPortV1, 0#64, 0#64) p.canonicalPayloadWords
+
+/-- Canonical `DrgLinkPort` projection of a `Pool5CellValuePort` (`256b / 384b / 400b`). -/
+def toDrgLinkPort (H : Sponge64) (salt : Hash256)
+    (p : Pool5CellValuePort) : DrgLinkPort :=
+  DrgLinkPort.mkCanonical H .exportPort p.busSchema (p.canonicalPayload H) salt
+
+/-- Full structural & cryptographic validity of a `Pool5CellValuePort` closing `C2`, `H1`, `H-3`:
 - Exact per-asset conservation (`PortConserves`),
-- Every input and output note is well-formed (`135 B` preimage) and standard (`appTag = [0; 4]`),
-- One distinct non-zero 32-byte nullifier per consumed input note (`inNullifiers.Nodup`),
-- `busSchema = schemaPool5CellPortV1` and `busCommit48 = drglinkBusCommit48 H busSchema payload salt`. -/
-def Valid (bridge : AssetBridge) (H : Sponge64)
-    (payloadOf : Pool5CellValuePort → Hash256) (salt : Hash256)
+- `p.poolRoot ∈ knownRoots` and `p.poolRoot.length = 4`, `p.poolScope.length = 4`,
+- Authenticated per-input `Pool5NoteSpendWitness` matching `p.notesIn` and `p.inNullifiers`
+  (ownership, `QuadMemberAt`, `note5Nullifier`, global `spentNullifiers` freshness, local `Nodup`),
+- Every output note well-formed (`135 B`), standard, nonzero commitment, pairwise distinct (`Nodup`),
+  and fresh against `existingCommitments` (blocking duplicate-commitment double-nullifier mints!),
+- Nonzero `salt ≠ (0, 0, 0, 0)`, `p.busSchema = schemaPool5CellPortV1`, and exact canonical
+  `busCommit48 = drglinkBusCommit48 H p.busSchema (p.canonicalPayload H) salt`. -/
+def Valid (bridge : AssetBridge) (H : Sponge64) (depth : Nat)
+    (knownRoots spentNullifiers existingCommitments : List (List (BitVec 64)))
+    (inWits : List Pool5NoteSpendWitness) (salt : Hash256)
     (p : Pool5CellValuePort) : Prop :=
   p.PortConserves bridge ∧
-  (∀ n ∈ p.notesIn, n.WF ∧ n.isStandard = true) ∧
-  (∀ n ∈ p.notesOut, n.WF ∧ n.isStandard = true) ∧
-  p.inNullifiers.length = p.notesIn.length ∧
+  p.poolRoot ∈ knownRoots ∧
+  p.poolRoot.length = 4 ∧
+  p.poolScope.length = 4 ∧
+  inWits.map (·.note) = p.notesIn ∧
+  p.inNullifiers.length = inWits.length ∧
   p.inNullifiers.Nodup ∧
-  (∀ nf ∈ p.inNullifiers, nf.length = 4 ∧ nf ≠ List.replicate 4 0#64) ∧
+  (∀ wn ∈ inWits.zip p.inNullifiers,
+    wn.1.ValidSpend depth p.poolRoot p.poolScope spentNullifiers wn.2) ∧
+  (∀ n ∈ p.notesOut,
+    n.WF ∧ n.isStandard = true ∧
+    n.commitment ≠ List.replicate 4 0#64 ∧
+    n.commitment ∉ existingCommitments) ∧
+  (p.notesOut.map Pool5Note.commitment).Nodup ∧
+  salt ≠ (0#64, 0#64, 0#64, 0#64) ∧
   p.busSchema = schemaPool5CellPortV1 ∧
-  p.busCommit48 = drglinkBusCommit48 H p.busSchema (payloadOf p) salt
+  p.busCommit48 = drglinkBusCommit48 H p.busSchema (p.canonicalPayload H) salt
 
 /-- Executable conservation checker given a finite list `registered` of `AssetId`s covering every
 asset appearing in `cellDeltas`, `notesIn`, and `notesOut`. -/
@@ -463,33 +456,66 @@ theorem pool5_port_balanced_iff_conserves (bridge : AssetBridge) (port : Pool5Ce
     have h1 := hCons a
     omega
 
+/-- Helper: every note in `notesIn` of a `Valid` port is well-formed (`WF`). -/
+theorem Pool5CellValuePort.valid_notesIn_wf {bridge : AssetBridge} {H : Sponge64} {depth : Nat}
+    {knownRoots spentNullifiers existingCommitments : List (List (BitVec 64))}
+    {inWits : List Pool5NoteSpendWitness} {salt : Hash256} {p : Pool5CellValuePort}
+    (hValid : p.Valid bridge H depth knownRoots spentNullifiers existingCommitments inWits salt)
+    {n : Pool5Note} (hn : n ∈ p.notesIn) : n.WF ∧ n.isStandard = true := by
+  rcases hValid with ⟨_, _, _, _, hMap, hLen, _, hWits, _, _, _, _, _⟩
+  rw [← hMap] at hn
+  obtain ⟨w, hwMem, rfl⟩ := List.mem_map.mp hn
+  have hPair : ∃ nf, (w, nf) ∈ inWits.zip p.inNullifiers := by
+    have hIdx : ∀ (xs : List Pool5NoteSpendWitness) (ys : List (List (BitVec 64))),
+        ys.length = xs.length → w ∈ xs → ∃ nf, (w, nf) ∈ xs.zip ys := by
+      intro xs
+      induction xs with
+      | nil => intro _ _ h; cases h
+      | cons x xs ih =>
+        intro ys hl hm
+        cases ys with
+        | nil => cases hl
+        | cons y ys =>
+          simp only [List.length_cons, Nat.succ.injEq] at hl
+          rcases List.mem_cons.mp hm with rfl | hrest
+          · exact ⟨y, List.mem_cons_self⟩
+          · obtain ⟨nf, hnf⟩ := ih ys hl hrest
+            exact ⟨nf, List.mem_cons_of_mem _ hnf⟩
+    exact hIdx inWits p.inNullifiers hLen hwMem
+  obtain ⟨nf, hmem⟩ := hPair
+  have hvs := hWits (w, nf) hmem
+  exact ⟨hvs.1, hvs.2.1⟩
+
 /-- **Main Conservation Theorem (`pool5_cell_port_delta_conservation`):**
 For any stateful `BushelSpec` `B` with state commitment `HState`, faithful `Umem` balance
-accounting `CellBalanceAccounting B cellBal`, injective `AssetBridge` `bridge`, and valid
-`DRGLINK/BUS/v1`-linked `Pool5CellValuePort` `port` whose cell leg opens an accepted transition
-`B.step c params s op = .accepted (s', port.cellDeltas)` from an invariant-holding state `s`
-against shielded pool supply `poolSupply` covering `notesIn`:
+accounting `CellBalanceAccounting B cellBal`, injective `AssetBridge` `bridge`, and fully
+authenticated `DRGLINK/BUS/v1`-linked `Pool5CellValuePort` `port` (checking `knownRoots`,
+`QuadMemberAt`, `note5Nullifier`, global `spentNullifiers` freshness, output commitment
+uniqueness, nonzero salt, and canonical `canonicalPayload`) whose cell leg opens an accepted
+self-bound transition `B.step c params s op = .accepted (s', port.cellDeltas)`:
 1. **Exact Per-Asset Port Equation:**
    `∀ a, (sum(notes_in, a) : Int) + DeltaVec.net port.cellDeltas a = (sum(notes_out, a) : Int)`
    and zero unmapped-asset inflation;
 2. **Exact Zero-Inflation Global Value Invariance:**
    `∀ a, nextPool5Supply bridge poolSupply port a + cellBal s' a = poolSupply a + cellBal s a`;
-3. **Invariant Preservation & `MixedJoint` Ledger Conservation:**
-   `B.Inv params s'`, AND for any `poolDeltas` encoding the `DRGPOOL5` port flow, the 2-leg
-   `MixedJoint` `[cellLeg, poolLeg]` commits (`MixedJoint.Commits`) and conserves every asset
-   across all ledger holdings (`total (settle h es) a n = total h a n`);
+3. **Invariant Preservation, `ValidJoint` & Ledger Conservation:**
+   `B.Inv params s'`, AND for any `poolDeltas` encoding the `DRGPOOL5` port flow together with
+   a valid `PrivLegOpening` for the pool leg, the 2-leg `MixedJoint` `[cellLeg, poolLeg]`
+   satisfies BOTH `MixedJoint.ValidJoint j` AND `MixedJoint.Commits j` and conserves every asset;
 4. **Exact `135 B` Preimage Length:**
    every input and output `DrgPool5Note` has exact `135 B` single-block preimage length. -/
 theorem pool5_cell_port_delta_conservation
     (B : BushelSpec) (HState : B.State → Digest50)
     (cellBal : B.State → AssetId → Nat)
     (hAcct : CellBalanceAccounting B cellBal)
-    (bridge : AssetBridge) (HBus : Sponge64)
-    (payloadOf : Pool5CellValuePort → Hash256) (busSalt : Hash256)
+    (bridge : AssetBridge) (HBus : Sponge64) (depth : Nat)
+    (knownRoots spentNullifiers existingCommitments : List (List (BitVec 64)))
+    (inWits : List Pool5NoteSpendWitness) (busSalt : Hash256)
     (params : B.Params) (c : AuthCtx) (s : B.State) (op : B.Op)
     (hInv : B.Inv params s)
     (port : Pool5CellValuePort)
-    (hValid : port.Valid bridge HBus payloadOf busSalt)
+    (hSelf : c.target = port.cellId.toTarget)
+    (hValid : port.Valid bridge HBus depth knownRoots spentNullifiers existingCommitments inWits busSalt)
     (hOpen : PrivLeg.Opens B HState params port.toCellPrivLeg c s op)
     (poolSupply : Pool5Supply)
     (hSolvent : ∀ a, assetNotesSum bridge port.notesIn a ≤ poolSupply a) :
@@ -503,20 +529,21 @@ theorem pool5_cell_port_delta_conservation
       (∀ (cellOwner poolOwner : Nat) (vkCell vkPool poolBefore poolAfter : Digest50)
           (poolDeltas : DeltaVec),
         EncodesPoolPortFlow bridge port poolDeltas →
+        let poolLeg := Pool5CellValuePort.toPoolPrivLeg poolBefore poolAfter poolDeltas
         let j : MixedJoint :=
           [ { owner := cellOwner, vk := vkCell, body := .priv port.toCellPrivLeg },
-            { owner := poolOwner, vk := vkPool,
-              body := .priv (Pool5CellValuePort.toPoolPrivLeg poolBefore poolAfter poolDeltas) } ]
+            { owner := poolOwner, vk := vkPool, body := .priv poolLeg } ]
         MixedJoint.Commits j ∧
+        (Nonempty (PrivLegOpening poolLeg) → MixedJoint.ValidJoint j) ∧
         ∀ (n : Nat), cellOwner < n → poolOwner < n → ∀ (h : Holdings) (a : AssetId),
           ∃ es, MixedJoint.entries? j = some es ∧ total (settle h es) a n = total h a n) ∧
       (∀ n ∈ port.notesIn ++ port.notesOut,
         note5Tag.length + 8 * (note5Words n.assetId n.amount n.ownerRoot n.appTag n.salt).length = 135) := by
   obtain ⟨s', hStep, hPost, hInv'⟩ := privLeg_inv B HState params port.toCellPrivLeg c s op hOpen hInv
-  rcases hValid with ⟨hCons, hInWf, hOutWf, _, _, _, _, _⟩
+  have hCons : port.PortConserves bridge := hValid.1
+  have hOutWf := hValid.2.2.2.2.2.2.2.2.1
   refine ⟨s', hStep, hPost, hInv', hCons, ?_, ?_, ?_⟩
-  · -- Exact global zero-inflation value conservation over `Nat`:
-    intro a
+  · intro a
     have hPortA :
         (assetNotesSum bridge port.notesIn a : Int) + DeltaVec.net port.cellDeltas a =
           (assetNotesSum bridge port.notesOut a : Int) := hCons.1 a
@@ -526,89 +553,129 @@ theorem pool5_cell_port_delta_conservation
     have hSolvA : assetNotesSum bridge port.notesIn a ≤ poolSupply a := hSolvent a
     unfold nextPool5Supply
     omega
-  · -- `MixedJoint` commitment and ledger settlement conservation:
-    intro cellOwner poolOwner vkCell vkPool poolBefore poolAfter poolDeltas hEnc
+  · intro cellOwner poolOwner vkCell vkPool poolBefore poolAfter poolDeltas hEnc
+    let poolLeg := Pool5CellValuePort.toPoolPrivLeg poolBefore poolAfter poolDeltas
     let j : MixedJoint :=
       [ { owner := cellOwner, vk := vkCell, body := .priv port.toCellPrivLeg },
-        { owner := poolOwner, vk := vkPool,
-          body := .priv (Pool5CellValuePort.toPoolPrivLeg poolBefore poolAfter poolDeltas) } ]
+        { owner := poolOwner, vk := vkPool, body := .priv poolLeg } ]
     have hBal : Balanced (port.cellDeltas ++ poolDeltas) :=
       (pool5_port_balanced_iff_conserves bridge port poolDeltas hEnc).mpr hCons.1
     have hDeltas : MixedJoint.deltas? j = some (port.cellDeltas ++ poolDeltas) := by
-      simp [j, MixedJoint.deltas?, LegBody.deltas?, Pool5CellValuePort.toCellPrivLeg,
+      simp [j, poolLeg, MixedJoint.deltas?, LegBody.deltas?, Pool5CellValuePort.toCellPrivLeg,
         Pool5CellValuePort.toPoolPrivLeg]
     have hComm : MixedJoint.Commits j := ⟨port.cellDeltas ++ poolDeltas, hDeltas, hBal⟩
-    refine ⟨hComm, fun n hCO hPO h a => ?_⟩
-    apply MixedJoint.commit_conserves j n _ hComm h a
-    intro l hl
-    simp only [j, List.mem_cons, List.not_mem_nil, or_false] at hl
-    rcases hl with rfl | rfl
-    · exact hCO
-    · exact hPO
-  · -- Every consumed and minted `DrgPool5Note` fits in exactly `135 B`:
-    intro n hn
+    have hCellOpening : Nonempty (PrivLegOpening port.toCellPrivLeg) :=
+      ⟨{ B := B, H := HState, params := params, selfTarget := port.cellId.toTarget, ctx := c,
+         state := s, op := op, hSelf := hSelf, hInv := hInv, hOpens := hOpen }⟩
+    refine ⟨hComm, fun hPoolOpen => ⟨hComm, fun l hl => ?_⟩, fun n hCO hPO h a => ?_⟩
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+      rcases hl with rfl | rfl
+      · exact hCellOpening
+      · exact hPoolOpen
+    · apply MixedJoint.commit_conserves j n _ hComm h a
+      intro l hl
+      simp only [j, List.mem_cons, List.not_mem_nil, or_false] at hl
+      rcases hl with rfl | rfl
+      · exact hCO
+      · exact hPO
+  · intro n hn
     rcases List.mem_append.mp hn with hIn | hOut
-    · exact Pool5Note.preimageBytes_eq_135 n (hInWf n hIn).1
+    · exact Pool5Note.preimageBytes_eq_135 n (Pool5CellValuePort.valid_notesIn_wf hValid hIn).1
     · exact Pool5Note.preimageBytes_eq_135 n (hOutWf n hOut).1
 
-/-- One verified turn in a multi-turn unified `DRGPOOL5` ↔ `Bushel`/`Cell` execution trace. -/
+/-- Full threaded ledger state for multi-turn `DRGPOOL5` ↔ `Bushel`/`Cell` execution traces
+(closing `C3`: carries `cellId`, `cellState`, `poolSupply`, `knownRoots`, `spentNullifiers`,
+and `existingCommitments` across every turn). -/
+structure Pool5LedgerState (B : BushelSpec) where
+  cellId : CellId
+  cellState : B.State
+  poolSupply : Pool5Supply
+  knownRoots : List (List (BitVec 64))
+  spentNullifiers : List (List (BitVec 64))
+  existingCommitments : List (List (BitVec 64))
+
+/-- One verified turn in a multi-turn unified `DRGPOOL5` ↔ `Bushel`/`Cell` execution trace:
+- Binds `port.cellId = stBefore.cellId` and self-bound `c.target = stBefore.cellId`;
+- Checks full `port.Valid` against `stBefore.{knownRoots, spentNullifiers, existingCommitments}`;
+- Atomically inserts `port.inNullifiers` into `spentNullifiers`, minted note commitments into
+  `existingCommitments`, and `newPoolRoot` into `knownRoots`. -/
 def Pool5CellTurn (B : BushelSpec) (HState : B.State → Digest50)
-    (bridge : AssetBridge) (HBus : Sponge64)
-    (payloadOf : Pool5CellValuePort → Hash256) (params : B.Params)
-    (sBefore sAfter : B.State) (supplyBefore supplyAfter : Pool5Supply) : Prop :=
-  ∃ (c : AuthCtx) (op : B.Op) (busSalt : Hash256) (port : Pool5CellValuePort),
-    port.Valid bridge HBus payloadOf busSalt ∧
-    B.step c params sBefore op = .accepted (sAfter, port.cellDeltas) ∧
-    HState sBefore = port.preStateCommit ∧
-    HState sAfter = port.postStateCommit ∧
-    (∀ a, assetNotesSum bridge port.notesIn a ≤ supplyBefore a) ∧
-    supplyAfter = nextPool5Supply bridge supplyBefore port
+    (bridge : AssetBridge) (HBus : Sponge64) (depth : Nat) (params : B.Params)
+    (stBefore stAfter : Pool5LedgerState B) : Prop :=
+  ∃ (c : AuthCtx) (op : B.Op) (inWits : List Pool5NoteSpendWitness) (busSalt : Hash256)
+    (port : Pool5CellValuePort) (newPoolRoot : List (BitVec 64)),
+    port.cellId = stBefore.cellId ∧
+    c.target = stBefore.cellId.toTarget ∧
+    port.Valid bridge HBus depth stBefore.knownRoots stBefore.spentNullifiers
+      stBefore.existingCommitments inWits busSalt ∧
+    B.step c params stBefore.cellState op = .accepted (stAfter.cellState, port.cellDeltas) ∧
+    HState stBefore.cellState = port.preStateCommit ∧
+    HState stAfter.cellState = port.postStateCommit ∧
+    (∀ a, assetNotesSum bridge port.notesIn a ≤ stBefore.poolSupply a) ∧
+    stAfter.cellId = stBefore.cellId ∧
+    stAfter.poolSupply = nextPool5Supply bridge stBefore.poolSupply port ∧
+    stAfter.knownRoots = newPoolRoot :: stBefore.knownRoots ∧
+    stAfter.spentNullifiers = port.inNullifiers ++ stBefore.spentNullifiers ∧
+    stAfter.existingCommitments = (port.notesOut.map Pool5Note.commitment) ++ stBefore.existingCommitments
 
 /-- Multi-turn reflexive-transitive closure of verified `Pool5CellTurn` transitions
-(e.g., shielded deposit into `Umem` -> stateful cell mutation -> shielded payout + change). -/
+threading `spentNullifiers`, `knownRoots`, `existingCommitments`, `cellState`, and `poolSupply`. -/
 inductive Pool5CellTrace (B : BushelSpec) (HState : B.State → Digest50)
-    (bridge : AssetBridge) (HBus : Sponge64)
-    (payloadOf : Pool5CellValuePort → Hash256) (params : B.Params) :
-    B.State → Pool5Supply → B.State → Pool5Supply → Prop where
-  | refl (s : B.State) (sup : Pool5Supply) :
-      Pool5CellTrace B HState bridge HBus payloadOf params s sup s sup
-  | step {s₀ s₁ s₂ : B.State} {sup₀ sup₁ sup₂ : Pool5Supply} :
-      Pool5CellTurn B HState bridge HBus payloadOf params s₀ s₁ sup₀ sup₁ →
-      Pool5CellTrace B HState bridge HBus payloadOf params s₁ sup₁ s₂ sup₂ →
-      Pool5CellTrace B HState bridge HBus payloadOf params s₀ sup₀ s₂ sup₂
+    (bridge : AssetBridge) (HBus : Sponge64) (depth : Nat) (params : B.Params) :
+    Pool5LedgerState B → Pool5LedgerState B → Prop where
+  | refl (st : Pool5LedgerState B) :
+      Pool5CellTrace B HState bridge HBus depth params st st
+  | step {st₀ st₁ st₂ : Pool5LedgerState B} :
+      Pool5CellTurn B HState bridge HBus depth params st₀ st₁ →
+      Pool5CellTrace B HState bridge HBus depth params st₁ st₂ →
+      Pool5CellTrace B HState bridge HBus depth params st₀ st₂
 
-/-- **Inductive Multi-Turn Zero-Inflation Theorem (`pool5_cell_port_seq_zero_inflation`):**
-Across ANY finite sequence of verified `Pool5CellValuePort` transitions, the cell invariant holds
-at the final state AND total value (`poolSupply a + cellBal s a`) is strictly invariant for every
-asset `a : AssetId` — zero inflation across deposits, `Umem` mutations, payouts, and change notes! -/
+/-- **Inductive Multi-Turn Zero-Inflation & Monotonic Nullifier-Set Theorem (`pool5_cell_port_seq_zero_inflation`):**
+Across ANY finite sequence of verified `Pool5CellTurn` transitions:
+1. `B.Inv params stₙ.cellState` holds;
+2. `∀ a, stₙ.poolSupply a + cellBal stₙ.cellState a = st₀.poolSupply a + cellBal st₀.cellState a`;
+3. `spentNullifiers` and `existingCommitments` grow monotonically (no spent nullifier is ever cleared). -/
 theorem pool5_cell_port_seq_zero_inflation
     (B : BushelSpec) (HState : B.State → Digest50)
     (cellBal : B.State → AssetId → Nat)
     (hAcct : CellBalanceAccounting B cellBal)
-    (bridge : AssetBridge) (HBus : Sponge64)
-    (payloadOf : Pool5CellValuePort → Hash256)
+    (bridge : AssetBridge) (HBus : Sponge64) (depth : Nat)
     (params : B.Params)
-    {s₀ sₙ : B.State} {sup₀ supₙ : Pool5Supply}
-    (hInv₀ : B.Inv params s₀)
-    (hTrace : Pool5CellTrace B HState bridge HBus payloadOf params s₀ sup₀ sₙ supₙ) :
-    B.Inv params sₙ ∧ ∀ a : AssetId, supₙ a + cellBal sₙ a = sup₀ a + cellBal s₀ a := by
+    {st₀ stₙ : Pool5LedgerState B}
+    (hInv₀ : B.Inv params st₀.cellState)
+    (hTrace : Pool5CellTrace B HState bridge HBus depth params st₀ stₙ) :
+    B.Inv params stₙ.cellState ∧
+    (∀ a : AssetId, stₙ.poolSupply a + cellBal stₙ.cellState a =
+      st₀.poolSupply a + cellBal st₀.cellState a) ∧
+    (∀ nf ∈ st₀.spentNullifiers, nf ∈ stₙ.spentNullifiers) ∧
+    (∀ cm ∈ st₀.existingCommitments, cm ∈ stₙ.existingCommitments) := by
   induction hTrace with
-  | refl s sup =>
-    exact ⟨hInv₀, fun _ => rfl⟩
-  | @step s₀ s₁ s₂ sup₀ sup₁ sup₂ hTurn _ ih =>
-    obtain ⟨c, op, busSalt, port, hValid, hStep, _, _, hSolvent, hSupply⟩ := hTurn
-    have hInv₁ : B.Inv params s₁ :=
-      B.inv_step c params s₀ op s₁ port.cellDeltas hInv₀ hStep
-    have hCons₁ : ∀ a, sup₁ a + cellBal s₁ a = sup₀ a + cellBal s₀ a := by
+  | refl st =>
+    exact ⟨hInv₀, fun _ => rfl, fun _ h => h, fun _ h => h⟩
+  | @step st₀ st₁ st₂ hTurn _ ih =>
+    obtain ⟨c, op, inWits, busSalt, port, newRoot, _, _, hValid, hStep, _, _, hSolvent,
+      _, hSupply, _, hSpent, hCms⟩ := hTurn
+    have hInv₁ : B.Inv params st₁.cellState :=
+      B.inv_step c params st₀.cellState op st₁.cellState port.cellDeltas hInv₀ hStep
+    have hCons₁ : ∀ a, st₁.poolSupply a + cellBal st₁.cellState a =
+        st₀.poolSupply a + cellBal st₀.cellState a := by
       intro a
       rw [hSupply]
       have hPortA := hValid.1.1 a
-      have hCellA := hAcct c params s₀ op s₁ port.cellDeltas hStep a
+      have hCellA := hAcct c params st₀.cellState op st₁.cellState port.cellDeltas hStep a
       have hSolvA := hSolvent a
       unfold nextPool5Supply
       omega
-    obtain ⟨hInv₂, hCons₂⟩ := ih hInv₁
-    exact ⟨hInv₂, fun a => (hCons₂ a).trans (hCons₁ a)⟩
+    obtain ⟨hInv₂, hCons₂, hMonoNf, hMonoCm⟩ := ih hInv₁
+    refine ⟨hInv₂, fun a => (hCons₂ a).trans (hCons₁ a), ?_, ?_⟩
+    · intro nf hnf
+      apply hMonoNf
+      rw [hSpent]
+      exact List.mem_append_right _ hnf
+    · intro cm hcm
+      apply hMonoCm
+      rw [hCms]
+      exact List.mem_append_right _ hcm
 
 /-- **Spatial Blind-Frame Preservation Across Shielded Value Turns:**
 Updating an active `Umem` leaf at `pActive` (e.g. an escrow/treasury cell's balance page) while
@@ -752,6 +819,54 @@ commitment `commit48`, it constructively exhibits a concrete `Sponge64` collisio
   · exact absurd hp hne
   · exact hColl
 
+/-- **Negative Tooth 6 (`tooth_pool5_unknown_root_and_zero_salt_rejected`):**
+A `Pool5CellValuePort` citing an unknown `poolRoot` OR a zero `busSalt` is strictly rejected by
+`Valid` even when its arithmetic balances. -/
+#tooth tooth_pool5_unknown_root_and_zero_salt_rejected :
+    ∀ (bridge : AssetBridge) (H : Sponge64) (depth : Nat)
+      (knownRoots spent existing : List (List (BitVec 64)))
+      (inWits : List Pool5NoteSpendWitness) (salt : Hash256) (p : Pool5CellValuePort),
+      (p.poolRoot ∉ knownRoots → ¬ p.Valid bridge H depth knownRoots spent existing inWits salt) ∧
+      ¬ p.Valid bridge H depth knownRoots spent existing inWits (0#64, 0#64, 0#64, 0#64) := by
+  intro bridge H depth knownRoots spent existing inWits salt p
+  exact ⟨fun hNotMem hV => hNotMem hV.2.1, fun hV => hV.2.2.2.2.2.2.2.2.2.2.1 rfl⟩
+
+/-- **Negative Tooth 7 (`tooth_pool5_wrong_nullifier_or_replayed_nullifier_rejected`):**
+A `Pool5CellValuePort` whose claimed nullifier `nf` either does NOT equal `note5Nullifier` of its
+witness OR already appears in `spentNullifiers` is strictly rejected by `Valid` — closing both
+single-turn fabrication (`C2`) and cross-turn replay (`C3`)! -/
+#tooth tooth_pool5_wrong_nullifier_or_replayed_nullifier_rejected :
+    ∀ (bridge : AssetBridge) (H : Sponge64) (depth : Nat)
+      (knownRoots spent existing : List (List (BitVec 64)))
+      (w : Pool5NoteSpendWitness) (restW : List Pool5NoteSpendWitness)
+      (nf : List (BitVec 64)) (restNf : List (List (BitVec 64)))
+      (salt : Hash256) (p : Pool5CellValuePort),
+      p.inNullifiers = nf :: restNf →
+      (nf ≠ note5Nullifier w.skSpend w.note.commitment (BitVec.ofNat 64 w.leafIdx) p.poolScope ∨
+       nf ∈ spent) →
+      ¬ p.Valid bridge H depth knownRoots spent existing (w :: restW) salt := by
+  intro bridge H depth knownRoots spent existing w restW nf restNf salt p hNfs hBad hV
+  have hWits := hV.2.2.2.2.2.2.2.1
+  rw [hNfs] at hWits
+  have hHead := hWits (w, nf) List.mem_cons_self
+  rcases hHead with ⟨_, _, _, _, _, _, _, hNfEq, _, _, hNotSpent⟩
+  rcases hBad with hNe | hMem
+  · exact hNe hNfEq
+  · exact hNotSpent hMem
+
+/-- **Negative Tooth 8 (`tooth_pool5_duplicate_commitment_rejected`):**
+Attempting to mint an output note whose `DRGPN5` commitment already exists in `existingCommitments`
+(or duplicating the same commitment twice in `notesOut`) is strictly rejected by `Valid`. -/
+#tooth tooth_pool5_duplicate_commitment_rejected :
+    ∀ (bridge : AssetBridge) (H : Sponge64) (depth : Nat)
+      (knownRoots spent existing : List (List (BitVec 64)))
+      (inWits : List Pool5NoteSpendWitness) (salt : Hash256)
+      (p : Pool5CellValuePort) (n : Pool5Note),
+      n ∈ p.notesOut → n.commitment ∈ existing →
+      ¬ p.Valid bridge H depth knownRoots spent existing inWits salt := by
+  intro bridge H depth knownRoots spent existing inWits salt p n hn hEx hV
+  exact (hV.2.2.2.2.2.2.2.2.1 n hn).2.2.2 hEx
+
 end PanZk.Bushel.Pool5CellBridge
 
 #assert_std_axioms
@@ -762,6 +877,7 @@ end PanZk.Bushel.Pool5CellBridge
   PanZk.Bushel.Pool5CellBridge.rawAssetSum_append
   PanZk.Bushel.Pool5CellBridge.rawAssetSum_eq_zero_of_not_mem
   PanZk.Bushel.Pool5CellBridge.Pool5CellValuePort.conservesForListB_sound
+  PanZk.Bushel.Pool5CellBridge.Pool5CellValuePort.valid_notesIn_wf
   PanZk.Bushel.Pool5CellBridge.pool5_port_balanced_iff_conserves
   PanZk.Bushel.Pool5CellBridge.pool5_cell_port_delta_conservation
   PanZk.Bushel.Pool5CellBridge.pool5_cell_port_seq_zero_inflation
@@ -771,3 +887,6 @@ end PanZk.Bushel.Pool5CellBridge
   PanZk.Bushel.Pool5CellBridge.tooth_pool5_cell_nonstandard_appTag_rejected
   PanZk.Bushel.Pool5CellBridge.tooth_pool5_cell_unmapped_shadow_mint_rejected
   PanZk.Bushel.Pool5CellBridge.tooth_pool5_cell_wrong_bus48_payload_collision
+  PanZk.Bushel.Pool5CellBridge.tooth_pool5_unknown_root_and_zero_salt_rejected
+  PanZk.Bushel.Pool5CellBridge.tooth_pool5_wrong_nullifier_or_replayed_nullifier_rejected
+  PanZk.Bushel.Pool5CellBridge.tooth_pool5_duplicate_commitment_rejected

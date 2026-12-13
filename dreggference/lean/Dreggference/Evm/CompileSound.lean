@@ -1236,13 +1236,904 @@ private def smokeInitState : Jaune.Frame.State :=
 private def smokeExpectedDigest : Jaune.Bytes :=
   (Jaune.Bytes.keccak (Jaune.U256.toBytes (Jaune.Nat.toU256 6))).toBytes
 
-/-- Non-vacuity tooth: compiling `smokeProg` (exercising `callFn`, `whileNz`, `ifNz`, EIP-1153
-    `TSTORE`/`TLOAD`, `MSTORE`, `KECCAK256`, and `RETURN`) succeeds and produces real Osaka EVM
-    bytecode whose settled `Jaune.Frame.run` result equals `smokeProg.eval` on every frame. -/
+private def smokeAddr : Jaune.Address :=
+  0x2222222222222222222222222222222222222222
+
+private def smokeMkState (stk : List Jaune.U256) (mem : Jaune.Memory) (gas : Nat)
+    (τ : Jaune.TransientStorage) : Jaune.Frame.State :=
+  { smokeInitState with
+    machine := { smokeInitState.machine with stack := stk, memory := mem, gasLeft := gas }
+    world := { smokeInitState.world with transientStorage := τ } }
+
+private theorem smoke_transient_get_set_self (τ : Jaune.TransientStorage) (a : Jaune.Address)
+    (k v : Jaune.U256) :
+    ((τ.setStorageValue a k v).getD a .empty).get k = v := by
+  unfold Jaune.TransientStorage.setStorageValue
+  let s : Std.TreeMap Jaune.U256 Jaune.U256 compare := τ.getD a .empty
+  change ((τ.set a (Jaune.Storage.set s k v)).getD a .empty).get k = v
+  rw [Std.TreeMap.getD_eq_getD_getElem?, Jaune.TransientStorage.getElem?_set]
+  simp only [↓reduceIte]
+  split
+  · rename_i hEmpty
+    have hEq : Jaune.Storage.set s k v = Std.TreeMap.empty :=
+      Jaune.Std.TreeMap.eq_empty_of_isEmpty hEmpty
+    by_cases hv : v = 0
+    · subst hv; rfl
+    · exfalso
+      have hSet : Jaune.Storage.set s k v = s.insert k v := by
+        simp only [Jaune.Storage.set, hv, ↓reduceIte]; rfl
+      have hIns : (s.insert k v)[k]? = some v := by simp
+      rw [← hSet, hEq] at hIns
+      simp at hIns
+  · simp only [Option.getD_some, Jaune.Storage.get, Jaune.Storage.set]
+    by_cases hv : v = 0
+    · subst hv
+      simp [↓reduceIte, Std.TreeMap.getD_eq_getD_getElem?]
+    · simp [hv, ↓reduceIte, Std.TreeMap.getD_eq_getD_getElem?]
+
+private theorem smoke_getD_writeIfInBounds_lt {α : Type} (xs : Array α) (m : Nat) (zs : List α)
+    (k : Nat) (d : α) (hk : k < m) :
+    (Jaune.Array.writeIfInBounds xs m zs).getD k d = xs.getD k d := by
+  induction zs generalizing xs m with
+  | nil => rfl
+  | cons z zs' ih =>
+    simp only [Jaune.Array.writeIfInBounds]
+    split
+    · rename_i hLt
+      rw [ih (xs.set m z hLt) (m + 1) (by omega)]
+      simp only [Array.getD, Array.size_set]
+      split
+      · rename_i hkLt
+        exact Array.getElem_set_ne hLt hkLt (Nat.ne_of_gt hk)
+      · rfl
+    · rfl
+
+private theorem smoke_getD_writeIfInBounds {α : Type} (xs : Array α) (n : Nat) (bs : List α)
+    (i : Nat) (d : α) (hFit : n + bs.length ≤ xs.size) (hi : i < bs.length) :
+    (Jaune.Array.writeIfInBounds xs n bs).getD (n + i) d = bs[i] := by
+  induction bs generalizing xs n i with
+  | nil => cases hi
+  | cons y ys ih =>
+    simp only [Jaune.Array.writeIfInBounds]
+    have hLt : n < xs.size := by simp at hFit; omega
+    simp only [hLt, ↓reduceDIte]
+    cases i with
+    | zero =>
+      simp only [Nat.add_zero]
+      rw [smoke_getD_writeIfInBounds_lt (xs.set n y hLt) (n + 1) ys n d (by omega)]
+      simp [Array.getD, Array.size_set, hLt]
+    | succ i' =>
+      have hFit' : (n + 1) + ys.length ≤ (xs.set n y hLt).size := by
+        simp only [Array.size_set]; simp at hFit; omega
+      have hi' : i' < ys.length := by simp at hi; omega
+      have hIdx : n + (i' + 1) = (n + 1) + i' := by omega
+      rw [hIdx]
+      exact ih (xs.set n y hLt) (n + 1) i' hFit' hi'
+
+private theorem smoke_sliceD_go_eq {α : Type} (xs : Array α) (m : Nat) (bs : List α) (d : α)
+    (hAt : ∀ i, (hi : i < bs.length) → xs.getD (m + i) d = bs[i])
+    (k : Nat) (hk : k ≤ bs.length) (acc : List α) :
+    Jaune.Array.sliceD.go xs acc m k d = bs.take k ++ acc := by
+  induction k generalizing acc with
+  | zero => rfl
+  | succ k ih =>
+    simp only [Jaune.Array.sliceD.go]
+    rw [hAt k (by omega), ih (by omega) (bs[k] :: acc)]
+    have hTk : bs.take (k + 1) = bs.take k ++ [bs[k]] := by
+      rw [List.take_add_one, List.getElem?_eq_getElem (by omega)]; rfl
+    rw [hTk, List.append_assoc, List.singleton_append]
+
+private theorem smoke_memory_read_write_32 (mem : Jaune.Memory) (off : Nat) (w : Jaune.U256) :
+    ((mem.write off w.toBytes).read off 32).1 = w.toBytes := by
+  have hLen : w.toBytes.length = 32 := Jaune.U256.length_toBytes w
+  have hSlice : ∀ (arr : Array UInt8), off + w.toBytes.length ≤ arr.size →
+      Jaune.Array.sliceD (Jaune.Array.writeIfInBounds arr off w.toBytes) off 32 0 = w.toBytes := by
+    intro arr hFit
+    have hEq : Jaune.Array.sliceD (Jaune.Array.writeIfInBounds arr off w.toBytes) off w.toBytes.length 0 =
+        w.toBytes.take w.toBytes.length ++ [] :=
+      smoke_sliceD_go_eq (Jaune.Array.writeIfInBounds arr off w.toBytes) off w.toBytes 0
+        (fun i hi => smoke_getD_writeIfInBounds arr off w.toBytes i 0 hFit hi)
+        w.toBytes.length (Nat.le_refl _) []
+    rw [List.take_length, List.append_nil, hLen] at hEq
+    exact hEq
+  cases hBs : w.toBytes with
+  | nil => rw [hBs] at hLen; cases hLen
+  | cons b0 bs' =>
+    simp only [Jaune.Memory.read, Jaune.Memory.write]
+    split
+    · split
+      · rename_i hData
+        simpa only [hBs] using hSlice mem.data (by rw [hBs]; exact hData)
+      · have hSz : off + (b0 :: bs').length ≤
+            (Jaune.Array.copyIfInBounds mem.data (Array.replicate (off + (b0 :: bs').length) 0)).size := by
+          simp [Jaune.Array.size_copyIfInBounds]
+        simpa only [hBs] using hSlice _ (by rw [hBs]; exact hSz)
+    · have hCeil : off + (b0 :: bs').length ≤ Jaune.ceil32 (off + (b0 :: bs').length) := by
+        unfold Jaune.ceil32; split <;> omega
+      have hSz : off + (b0 :: bs').length ≤
+          (Jaune.Array.copyIfInBounds mem.data
+            (Array.replicate (Jaune.ceil32 (off + (b0 :: bs').length)) 0)).size := by
+        simpa [Jaune.Array.size_copyIfInBounds] using hCeil
+      simpa only [hBs] using hSlice _ (by rw [hBs]; exact hSz)
+
+private theorem smoke_memory_write_32_size (mem : Jaune.Memory) (off : Nat) (w : Jaune.U256)
+    (h32 : 32 ∣ mem.size) :
+    (mem.write off w.toBytes).size = Jaune.memorySizeAfterAccess mem.size off 32 := by
+  simpa only [Jaune.U256.length_toBytes] using Jaune.MemoryEffect.write_size h32 off w.toBytes
+
+private theorem smoke_memory_extend_eq (mem : Jaune.Memory) (off : Nat)
+    (h32 : 32 ∣ mem.size) (hLe : off + 32 ≤ mem.size) :
+    mem.extend off 32 = mem := by
+  rcases mem with ⟨data, sz, wf⟩
+  obtain ⟨k, rfl⟩ := h32
+  dsimp only at hLe
+  have hSz : Jaune.memorySizeAfterAccess (32 * k) off 32 = 32 * k := by
+    have hNe : (32 : Nat) ≠ 0 := by decide
+    have h1 : 32 * k / 32 = k := by omega
+    have h2 : 32 * k % 32 = 0 := by omega
+    have h3 : (off + 32) / 32 + (if (off + 32) % 32 = 0 then 0 else 1) ≤ k := by
+      split <;> omega
+    simp only [Jaune.memorySizeAfterAccess, hNe, ↓reduceIte, Jaune.ceilDiv, h1, h2, Nat.add_zero]
+    omega
+  simp only [Jaune.Memory.extend, hSz]
+
+private theorem smoke_padHidden (hidden : Nat) (stk : List Jaune.U256) (mem : Jaune.Memory)
+    (gas : Nat) (τ : Jaune.TransientStorage) :
+    padHiddenStack hidden (smokeMkState stk mem gas τ) =
+      smokeMkState (stk ++ List.replicate hidden 0) mem gas τ := rfl
+
+private theorem smoke_stripHidden (hidden : Nat) (stk : List Jaune.U256) (mem : Jaune.Memory)
+    (gas : Nat) (τ : Jaune.TransientStorage) :
+    stripHiddenStack hidden (smokeMkState (stk ++ List.replicate hidden 0) mem gas τ) =
+      smokeMkState stk mem gas τ := by
+  unfold stripHiddenStack setStateStack smokeMkState
+  simp [Jaune.Frame.State.withMachine, List.length_append, List.length_replicate, List.take_left']
+
+private theorem smoke_osaka_push0 (code : ByteArray) :
+    (smokeTestContext code).block.rules.opcodes.push0 = true := rfl
+
+private theorem smoke_osaka_transient (code : ByteArray) :
+    (smokeTestContext code).block.rules.opcodes.transient = true := rfl
+
+private theorem smoke_osaka_stateGas (code : ByteArray) :
+    (smokeTestContext code).block.rules.stateGas.isSome = false := rfl
+
+private theorem smoke_step_push0 (code : ByteArray) (hidden : Nat) (stk : List Jaune.U256)
+    (mem : Jaune.Memory) (gas : Nat) (τ : Jaune.TransientStorage)
+    (hGas : 2 ≤ gas) (hRoom : stk.length + hidden < 1024) :
+    evalPrimOp hidden (.coreOp 0x5f) (smokeTestContext code) (smokeMkState stk mem gas τ) =
+      .cont (smokeMkState (0 :: stk) mem (gas - 2) τ) := by
+  have hPrim : primOpToNextOp (.coreOp 0x5f) = some (.push [] (by decide)) := rfl
+  unfold evalPrimOp runNextOpJaune
+  rw [hPrim]
+  dsimp only
+  have hStep := Jaune.SymbolicPush.step_success
+    ⟨0, smokeTestContext code, padHiddenStack hidden (smokeMkState stk mem gas τ)⟩ [] (by decide)
+    (by simp [Jaune.SymbolicPush.cost, padHiddenStack, setStateStack, smokeMkState, Jaune.Gas.base]; exact hGas)
+    (by simp [padHiddenStack, setStateStack, smokeMkState]; exact hRoom)
+    (Or.inr (smoke_osaka_push0 code))
+  rw [hStep]
+  dsimp only [Jaune.SymbolicPush.post, Jaune.SymbolicPush.cost, Jaune.Gas.base,
+    padHiddenStack, setStateStack, smokeMkState, Jaune.Frame.State.withMachine]
+  change StmtResult.cont (stripHiddenStack hidden
+    (smokeMkState ((0 :: stk) ++ List.replicate hidden 0) mem (gas - 2) τ)) = _
+  rw [smoke_stripHidden]; rfl
+
+private theorem smoke_step_push1 (code : ByteArray) (hidden : Nat) (b : UInt8)
+    (stk : List Jaune.U256) (mem : Jaune.Memory) (gas : Nat) (τ : Jaune.TransientStorage)
+    (hGas : 3 ≤ gas) (hRoom : stk.length + hidden < 1024) :
+    evalPrimOp hidden (.pushBytes [b]) (smokeTestContext code) (smokeMkState stk mem gas τ) =
+      .cont (smokeMkState (Jaune.Bytes.toU256 [b] :: stk) mem (gas - 3) τ) := by
+  have hLen : (1 : Nat) ≤ ([b] : List UInt8).length ∧ ([b] : List UInt8).length ≤ 32 := by simp
+  have hPrim : primOpToNextOp (.pushBytes [b]) = some (.push [b] hLen.2) := by
+    simp [primOpToNextOp]
+  unfold evalPrimOp runNextOpJaune
+  rw [hPrim]
+  dsimp only
+  have hStep := Jaune.SymbolicPush.step_success
+    ⟨0, smokeTestContext code, padHiddenStack hidden (smokeMkState stk mem gas τ)⟩ [b] hLen.2
+    (by simp [Jaune.SymbolicPush.cost, padHiddenStack, setStateStack, smokeMkState, Jaune.Gas.veryLow]; exact hGas)
+    (by simp [padHiddenStack, setStateStack, smokeMkState]; exact hRoom)
+    (Or.inl (by simp))
+  rw [hStep]
+  dsimp only [Jaune.SymbolicPush.post, Jaune.SymbolicPush.cost, Jaune.Gas.veryLow,
+    padHiddenStack, setStateStack, smokeMkState, Jaune.Frame.State.withMachine]
+  change StmtResult.cont (stripHiddenStack hidden
+    (smokeMkState ((Jaune.Bytes.toU256 [b] :: stk) ++ List.replicate hidden 0) mem (gas - 3) τ)) = _
+  rw [smoke_stripHidden]; rfl
+
+private theorem smoke_step_word2 (code : ByteArray) (hidden : Nat) (op : UInt8)
+    (pOp : Jaune.PlainOp) (f : Jaune.U256 → Jaune.U256 → Jaune.U256)
+    (hPrim : primOpToNextOp (.coreOp op) = some (.plain pOp))
+    (hFam : Jaune.PlainOp.family pOp = .word (.binary f Jaune.Gas.veryLow))
+    (a b : Jaune.U256) (stk : List Jaune.U256) (mem : Jaune.Memory) (gas : Nat)
+    (τ : Jaune.TransientStorage) (hGas : 3 ≤ gas) (hRoom : stk.length + hidden < 1024) :
+    evalPrimOp hidden (.coreOp op) (smokeTestContext code) (smokeMkState (a :: b :: stk) mem gas τ) =
+      .cont (smokeMkState (f a b :: stk) mem (gas - 3) τ) := by
+  unfold evalPrimOp runNextOpJaune
+  rw [hPrim]
+  dsimp only
+  simp only [Jaune.NextOp.step, Jaune.PlainOp.step, Jaune.PlainOp.stepCore, Jaune.Family.step, hFam,
+    Jaune.Frame.State.liftMachine, Jaune.WordRow.step, Jaune.WordRow.binary,
+    Jaune.Machine.popWords, Jaune.Machine.pop, Jaune.Machine.chargeGas, Jaune.safeSub,
+    Jaune.Machine.push, Jaune.Gas.veryLow, padHiddenStack, setStateStack, smokeMkState,
+    Jaune.Frame.State.withMachine, List.cons_append, bind, Except.bind, pure, Except.pure,
+    ↓reduceIte]
+  have hRoom' : (stk ++ List.replicate hidden 0).length < 1024 := by
+    simp [List.length_append, List.length_replicate]; exact hRoom
+  simp only [hGas, hRoom', ↓reduceIte, Jaune.Step.ofHalt]
+  change StmtResult.cont (stripHiddenStack hidden
+    (smokeMkState ((f a b :: stk) ++ List.replicate hidden 0) mem (gas - 3) τ)) = _
+  rw [smoke_stripHidden]; rfl
+
+private theorem smoke_step_mstore (code : ByteArray) (hidden : Nat) (off val : Jaune.U256)
+    (stk : List Jaune.U256) (mem : Jaune.Memory) (gas cost : Nat) (τ : Jaune.TransientStorage)
+    (hCost : cost = 3 + (Jaune.calculateMemoryGasCost (Jaune.memorySizeAfterAccesses mem.size [(off.toNat, 32)]) -
+        Jaune.calculateMemoryGasCost mem.size))
+    (hGas : cost ≤ gas) :
+    evalPrimOp hidden (.coreOp 0x52) (smokeTestContext code) (smokeMkState (off :: val :: stk) mem gas τ) =
+      .cont (smokeMkState stk (mem.write off.toNat val.toBytes) (gas - cost) τ) := by
+  have hPrim : primOpToNextOp (.coreOp 0x52) = some (.plain .mstore) := by decide
+  have hGas' : 3 + (Jaune.calculateMemoryGasCost (Jaune.memorySizeAfterAccesses mem.size [(off.toNat, 32)]) -
+      Jaune.calculateMemoryGasCost mem.size) ≤ gas := by rw [← hCost]; exact hGas
+  unfold evalPrimOp runNextOpJaune
+  rw [hPrim]
+  dsimp only
+  simp only [Jaune.NextOp.step, Jaune.PlainOp.step, Jaune.PlainOp.stepCore, Jaune.Family.step,
+    Jaune.PlainOp.family, Jaune.Frame.State.liftMachine, Jaune.MemoryRow.step,
+    Jaune.MemoryEffect.ranges, Jaune.MemoryEffect.apply, Jaune.Machine.popWords, Jaune.Machine.pop,
+    Jaune.Machine.chargeGas, Jaune.safeSub, Jaune.Machine.memoryExpansionCost, Jaune.Gas.veryLow,
+    padHiddenStack, setStateStack, smokeMkState, Jaune.Frame.State.withMachine,
+    List.cons_append, bind, Except.bind, pure, Except.pure, ↓reduceIte, hGas', Jaune.Step.ofHalt]
+  rw [← hCost]
+  change StmtResult.cont (stripHiddenStack hidden
+    (smokeMkState (stk ++ List.replicate hidden 0) (mem.write off.toNat val.toBytes) (gas - cost) τ)) = _
+  rw [smoke_stripHidden]; rfl
+
+private theorem smoke_step_mload (code : ByteArray) (hidden : Nat) (off : Jaune.U256)
+    (stk : List Jaune.U256) (mem : Jaune.Memory) (gas cost : Nat) (τ : Jaune.TransientStorage)
+    (hCost : cost = 3 + (Jaune.calculateMemoryGasCost (Jaune.memorySizeAfterAccesses mem.size [(off.toNat, 32)]) -
+        Jaune.calculateMemoryGasCost mem.size))
+    (hGas : cost ≤ gas) (hRoom : stk.length + hidden < 1024) :
+    evalPrimOp hidden (.coreOp 0x51) (smokeTestContext code) (smokeMkState (off :: stk) mem gas τ) =
+      .cont (smokeMkState (Jaune.Bytes.toU256 (mem.read off.toNat 32).1 :: stk)
+        (mem.read off.toNat 32).2 (gas - cost) τ) := by
+  have hPrim : primOpToNextOp (.coreOp 0x51) = some (.plain .mload) := by decide
+  have hGas' : 3 + (Jaune.calculateMemoryGasCost (Jaune.memorySizeAfterAccesses mem.size [(off.toNat, 32)]) -
+      Jaune.calculateMemoryGasCost mem.size) ≤ gas := by rw [← hCost]; exact hGas
+  have hRoom' : (stk ++ List.replicate hidden 0).length < 1024 := by
+    simp [List.length_append, List.length_replicate]; exact hRoom
+  unfold evalPrimOp runNextOpJaune
+  rw [hPrim]
+  dsimp only
+  simp only [Jaune.NextOp.step, Jaune.PlainOp.step, Jaune.PlainOp.stepCore, Jaune.Family.step,
+    Jaune.PlainOp.family, Jaune.Frame.State.liftMachine, Jaune.MemoryRow.step,
+    Jaune.MemoryEffect.ranges, Jaune.MemoryEffect.apply, Jaune.Machine.popWords, Jaune.Machine.pop,
+    Jaune.Machine.chargeGas, Jaune.safeSub, Jaune.Machine.push, Jaune.Machine.memoryExpansionCost,
+    Jaune.Gas.veryLow, padHiddenStack, setStateStack, smokeMkState, Jaune.Frame.State.withMachine,
+    List.cons_append, bind, Except.bind, ↓reduceIte, hGas', hRoom',
+    Jaune.Step.ofHalt]
+  rw [← hCost]
+  change StmtResult.cont (stripHiddenStack hidden
+    (smokeMkState ((Jaune.Bytes.toU256 (mem.read off.toNat 32).1 :: stk) ++ List.replicate hidden 0)
+      (mem.read off.toNat 32).2 (gas - cost) τ)) = _
+  rw [smoke_stripHidden]; rfl
+
+private theorem smoke_step_tload (code : ByteArray) (hidden : Nat) (k : Jaune.U256)
+    (stk : List Jaune.U256) (mem : Jaune.Memory) (gas : Nat) (τ : Jaune.TransientStorage)
+    (hGas : 100 ≤ gas) (hRoom : stk.length + hidden < 1024) :
+    evalPrimOp hidden (.coreOp 0x5c) (smokeTestContext code) (smokeMkState (k :: stk) mem gas τ) =
+      .cont (smokeMkState ((τ.getD smokeAddr .empty).get k :: stk) mem (gas - 100) τ) := by
+  have hPrim : primOpToNextOp (.coreOp 0x5c) = some (.plain .tload) := by decide
+  have hAvail : (smokeTestContext code).block.rules.opcodes.transient = true := smoke_osaka_transient code
+  have hRecip : (smokeTestContext code).recipient = smokeAddr := rfl
+  have hRoom' : (stk ++ List.replicate hidden 0).length < 1024 := by
+    simp [List.length_append, List.length_replicate]; exact hRoom
+  unfold evalPrimOp runNextOpJaune
+  rw [hPrim]
+  dsimp only
+  simp only [Jaune.NextOp.step, Jaune.PlainOp.step, Jaune.PlainOp.stepCore, Jaune.Family.step,
+    Jaune.PlainOp.family, Jaune.Frame.State.liftRead, Jaune.Frame.State.applyReadTouch,
+    Jaune.Frame.State.readView, Jaune.Frame.State.withMachine, Jaune.ReadRow.step,
+    Jaune.ReadTarget.pop, Jaune.ReadTarget.readKey, Jaune.ReadPrice.quote,
+    Jaune.ReadResult.finish, Jaune.Machine.pop, Jaune.Machine.chargeGas, Jaune.safeSub,
+    Jaune.Machine.push, Jaune.Gas.warmStorageReadCost, hAvail, hRecip, Bool.not_true,
+    Bool.false_eq_true, ↓reduceIte, padHiddenStack, setStateStack, smokeMkState,
+    List.cons_append, hGas, hRoom', Jaune.Step.ofHalt]
+  change StmtResult.cont (stripHiddenStack hidden
+    (smokeMkState (((τ.getD smokeAddr .empty).get k :: stk) ++ List.replicate hidden 0) mem (gas - 100) τ)) = _
+  rw [smoke_stripHidden]; rfl
+
+private theorem smoke_step_tstore (code : ByteArray) (hidden : Nat) (k v : Jaune.U256)
+    (stk : List Jaune.U256) (mem : Jaune.Memory) (gas : Nat) (τ : Jaune.TransientStorage)
+    (hGas : 100 ≤ gas) :
+    evalPrimOp hidden (.coreOp 0x5d) (smokeTestContext code) (smokeMkState (k :: v :: stk) mem gas τ) =
+      .cont (smokeMkState stk mem (gas - 100) (τ.setStorageValue smokeAddr k v)) := by
+  have hPrim : primOpToNextOp (.coreOp 0x5d) = some (.plain .tstore) := by decide
+  have hAvail : (smokeTestContext code).block.rules.opcodes.transient = true := smoke_osaka_transient code
+  have hSg : (smokeTestContext code).block.rules.stateGas.isSome = false := smoke_osaka_stateGas code
+  have hRecip : (smokeTestContext code).recipient = smokeAddr := rfl
+  have hStatic : (smokeTestContext code).isStatic = false := rfl
+  unfold evalPrimOp runNextOpJaune
+  rw [hPrim]
+  dsimp only
+  simp only [Jaune.NextOp.step, Jaune.PlainOp.step, Jaune.PlainOp.stepCore, Jaune.Family.step,
+    Jaune.PlainOp.family, Jaune.Frame.State.liftStore, Jaune.Frame.State.applyStoreTouch,
+    Jaune.Frame.State.setTransientValue, Jaune.Frame.State.withTransientStorage,
+    Jaune.Frame.State.withWorld, Jaune.Frame.State.withMachine, Jaune.TstoreRow.ofRules,
+    Jaune.TstoreRow.step, Jaune.Machine.pop, Jaune.Machine.chargeGas, Jaune.safeSub,
+    Jaune.Gas.warmStorageReadCost, hAvail, hSg, hRecip, hStatic, Bool.not_true, Bool.false_eq_true,
+    Bool.and_false, ↓reduceIte, padHiddenStack, setStateStack, smokeMkState,
+    List.cons_append, hGas, Jaune.Step.ofHalt]
+  change StmtResult.cont (stripHiddenStack hidden
+    (smokeMkState (stk ++ List.replicate hidden 0) mem (gas - 100) (τ.setStorageValue smokeAddr k v))) = _
+  rw [smoke_stripHidden]; rfl
+
+private theorem smoke_step_keccak (code : ByteArray) (hidden : Nat) (off len : Jaune.U256)
+    (stk : List Jaune.U256) (mem : Jaune.Memory) (gas cost : Nat) (τ : Jaune.TransientStorage)
+    (hCost : cost = 30 + 6 * Jaune.ceilDiv len.toNat 32 +
+        (Jaune.calculateMemoryGasCost (Jaune.memorySizeAfterAccesses mem.size [(off.toNat, len.toNat)]) -
+         Jaune.calculateMemoryGasCost mem.size))
+    (hGas : cost ≤ gas) (hRoom : stk.length + hidden < 1024) :
+    evalPrimOp hidden (.coreOp 0x20) (smokeTestContext code) (smokeMkState (off :: len :: stk) mem gas τ) =
+      .cont (smokeMkState ((mem.read off.toNat len.toNat).1.keccak :: stk)
+        (mem.read off.toNat len.toNat).2 (gas - cost) τ) := by
+  have hPrim : primOpToNextOp (.coreOp 0x20) = some (.plain .keccak256) := by decide
+  have hGas' : 30 + 6 * Jaune.ceilDiv len.toNat 32 +
+      (Jaune.calculateMemoryGasCost (Jaune.memorySizeAfterAccesses mem.size [(off.toNat, len.toNat)]) -
+       Jaune.calculateMemoryGasCost mem.size) ≤ gas := by rw [← hCost]; exact hGas
+  have hRoom' : (stk ++ List.replicate hidden 0).length < 1024 := by
+    simp [List.length_append, List.length_replicate]; exact hRoom
+  unfold evalPrimOp runNextOpJaune
+  rw [hPrim]
+  dsimp only
+  simp only [Jaune.NextOp.step, Jaune.PlainOp.step]
+  rw [Jaune.PlainOp.stepCore_keccak256_eq_reference]
+  simp only [Jaune.Frame.State.liftMachine, Jaune.Frame.State.withMachine, Jaune.Machine.popToNat,
+    Jaune.Machine.pop, Jaune.Machine.chargeGas, Jaune.safeSub, Jaune.Machine.readMemory,
+    Jaune.Machine.push, Jaune.Machine.memoryExpansionCost, Jaune.Gas.keccak256,
+    Jaune.Gas.keccak256Word, padHiddenStack, setStateStack, smokeMkState, List.cons_append,
+    bind, Except.bind, hGas', hRoom', ↓reduceIte, Jaune.Step.ofHalt]
+  rw [← hCost]
+  change StmtResult.cont (stripHiddenStack hidden
+    (smokeMkState (((mem.read off.toNat len.toNat).1.keccak :: stk) ++ List.replicate hidden 0)
+      (mem.read off.toNat len.toNat).2 (gas - cost) τ)) = _
+  rw [smoke_stripHidden]; rfl
+
+private theorem smoke_step_return (code : ByteArray) (off len : Jaune.U256)
+    (mem : Jaune.Memory) (gas cost : Nat) (τ : Jaune.TransientStorage)
+    (hCost : cost = Jaune.calculateMemoryGasCost (Jaune.memorySizeAfterAccesses mem.size [(off.toNat, len.toNat)]) -
+        Jaune.calculateMemoryGasCost mem.size)
+    (hGas : cost ≤ gas) :
+    evalHaltOp 0 .returnOp (smokeTestContext code) (smokeMkState [off, len] mem gas τ) =
+      .ok (.finished (mem.read off.toNat len.toNat).1
+        (smokeMkState [] (mem.read off.toNat len.toNat).2 (gas - cost) τ)) := by
+  have hGas' : Jaune.calculateMemoryGasCost (Jaune.memorySizeAfterAccesses mem.size [(off.toNat, len.toNat)]) -
+      Jaune.calculateMemoryGasCost mem.size ≤ gas := by rw [← hCost]; exact hGas
+  unfold evalHaltOp Jaune.HaltOp.step Jaune.Frame.Exit.catchHalt
+  simp only [padHiddenStack, setStateStack, List.replicate_zero, List.append_nil, smokeMkState,
+    Jaune.Frame.State.withMachine, Jaune.Frame.State.popToNat, Jaune.Frame.State.liftMachineValue,
+    Jaune.Frame.State.liftMachine, Jaune.Frame.State.chargeGas,
+    Jaune.Frame.State.memoryExpansionCost,
+    Jaune.Machine.popToNat, Jaune.Machine.pop, Jaune.Machine.chargeGas, Jaune.safeSub,
+    Jaune.Machine.memoryExpansionCost, Jaune.Machine.readMemory, bind, Except.bind, pure,
+    Except.pure, hGas', ↓reduceIte]
+  rw [← hCost]
+
+private theorem smoke_glue_jumpdest (stk : List Jaune.U256) (mem : Jaune.Memory) (gas : Nat)
+    (τ : Jaune.TransientStorage) (hGas : 1 ≤ gas) :
+    stepGlueJumpdest (smokeMkState stk mem gas τ) = .ok (smokeMkState stk mem (gas - 1) τ) := by
+  unfold stepGlueJumpdest
+  simp [Jaune.Frame.State.chargeGas, Jaune.Frame.State.liftMachine, Jaune.Frame.State.withMachine,
+    Jaune.Machine.chargeGas, Jaune.safeSub, Jaune.Gas.jumpdest, smokeMkState, hGas]
+
+private theorem smoke_glue_push2 (stk : List Jaune.U256) (mem : Jaune.Memory) (gas : Nat)
+    (τ : Jaune.TransientStorage) (w : Jaune.U256) (hGas : 3 ≤ gas) (hRoom : stk.length < 1024) :
+    stepGluePush2 (smokeMkState stk mem gas τ) w = .ok (smokeMkState (w :: stk) mem (gas - 3) τ) := by
+  unfold stepGluePush2
+  simp [Jaune.Frame.State.chargeGas, Jaune.Frame.State.push, Jaune.Frame.State.liftMachine,
+    Jaune.Frame.State.withMachine, Jaune.Machine.chargeGas, Jaune.Machine.push, Jaune.safeSub,
+    Jaune.Gas.veryLow, smokeMkState, hGas, hRoom]
+
+private theorem smoke_glue_jump (t : Jaune.U256) (stk : List Jaune.U256) (mem : Jaune.Memory)
+    (gas : Nat) (τ : Jaune.TransientStorage) (hGas : 8 ≤ gas) :
+    stepGlueJump (smokeMkState (t :: stk) mem gas τ) = .ok (smokeMkState stk mem (gas - 8) τ) := by
+  unfold stepGlueJump
+  simp [Jaune.Frame.State.pop, Jaune.Frame.State.liftMachineValue, Jaune.Frame.State.chargeGas,
+    Jaune.Frame.State.liftMachine, Jaune.Frame.State.withMachine, Jaune.Machine.pop,
+    Jaune.Machine.chargeGas, Jaune.safeSub, Jaune.Gas.mid, smokeMkState, hGas]
+
+private theorem smoke_glue_jumpi (t cond : Jaune.U256) (stk : List Jaune.U256) (mem : Jaune.Memory)
+    (gas : Nat) (τ : Jaune.TransientStorage) (hGas : 10 ≤ gas) :
+    stepGlueJumpi (smokeMkState (t :: cond :: stk) mem gas τ) =
+      .ok (cond, smokeMkState stk mem (gas - 10) τ) := by
+  unfold stepGlueJumpi
+  simp [Jaune.Frame.State.pop, Jaune.Frame.State.liftMachineValue, Jaune.Frame.State.chargeGas,
+    Jaune.Frame.State.liftMachine, Jaune.Frame.State.withMachine, Jaune.Machine.pop,
+    Jaune.Machine.chargeGas, Jaune.safeSub, Jaune.Gas.high, smokeMkState, hGas]
+
+private theorem smoke_glue_iszero (code : ByteArray) (x : Jaune.U256) (stk : List Jaune.U256)
+    (mem : Jaune.Memory) (gas : Nat) (τ : Jaune.TransientStorage)
+    (hGas : 3 ≤ gas) (hRoom : stk.length < 1024) :
+    stepGlueIszero (smokeTestContext code) (smokeMkState (x :: stk) mem gas τ) =
+      .ok (smokeMkState (Jaune.U256.eqCheck x 0 :: stk) mem (gas - 3) τ) := by
+  unfold stepGlueIszero
+  simp only [Jaune.PlainOp.stepCore, Jaune.Family.step, Jaune.PlainOp.family,
+    Jaune.Frame.State.liftMachine, Jaune.Frame.State.withMachine, Jaune.WordRow.step,
+    Jaune.WordRow.unary, Jaune.Machine.popWords, Jaune.Machine.pop, Jaune.Machine.chargeGas,
+    Jaune.safeSub, Jaune.Machine.push, Jaune.Gas.veryLow, smokeMkState, bind, Except.bind,
+    ↓reduceIte, hGas, hRoom]
+
+private theorem smoke_push0_def : EvmDsl.pushNat 0 = .prim (.coreOp 0x5f) := rfl
+private theorem smoke_push1_def : EvmDsl.pushNat 1 = .prim (.pushBytes [1]) := rfl
+private theorem smoke_push3_def : EvmDsl.pushNat 3 = .prim (.pushBytes [3]) := rfl
+private theorem smoke_push6_def : EvmDsl.pushNat 6 = .prim (.pushBytes [6]) := rfl
+private theorem smoke_push7_def : EvmDsl.pushNat 7 = .prim (.pushBytes [7]) := rfl
+private theorem smoke_push32_def : EvmDsl.pushNat 32 = .prim (.pushBytes [32]) := rfl
+private theorem smoke_push64_def : EvmDsl.pushNat 64 = .prim (.pushBytes [64]) := rfl
+
+private theorem smoke_eval_loop_iter (code : ByteArray) (mem : Jaune.Memory)
+    (n acc : Jaune.U256) (gas : Nat) (τ : Jaune.TransientStorage)
+    (hMemSz : mem.size = 64)
+    (hMemRead : (mem.read 32 32).1 = n.toBytes)
+    (hT7 : (τ.getD smokeAddr .empty).get (Jaune.Nat.toU256 7) = acc)
+    (hNz : Jaune.U256.eqCheck n 0 = 0)
+    (hGas : 291 ≤ gas) :
+    let condS := EvmDsl.eMload (EvmDsl.pushNat 0x20)
+    let bodyS := EvmDsl.seqList
+      [ EvmStmt.callFn 0
+      , EvmDsl.mstore (EvmDsl.pushNat 0x20)
+          (EvmDsl.eSub (EvmDsl.eMload (EvmDsl.pushNat 0x20)) (EvmDsl.pushNat 1)) ]
+    ∀ fuel,
+      evalWhileLoop (smokeTestContext code)
+        (evalStmt smokeProg.fns (smokeTestContext code) 1 condS 0)
+        (evalStmt smokeProg.fns (smokeTestContext code) 1 bodyS 0)
+        0 (fuel + 1) (smokeMkState [] mem gas τ) =
+      evalWhileLoop (smokeTestContext code)
+        (evalStmt smokeProg.fns (smokeTestContext code) 1 condS 0)
+        (evalStmt smokeProg.fns (smokeTestContext code) 1 bodyS 0)
+        0 fuel (smokeMkState [] (mem.write 32 (n - 1).toBytes) (gas - 291)
+          (τ.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (acc + n))) := by
+  intro condS bodyS fuel
+  have hExt : (mem.read 32 32).2 = mem :=
+    smoke_memory_extend_eq mem 32 (by rw [hMemSz]; decide) (by omega)
+  have hReadVal : Jaune.Bytes.toU256 (mem.read 32 32).1 = n := by
+    rw [hMemRead]; exact Jaune.U256.toU256_toBytes n
+  have hMemCost0 :
+      3 + (Jaune.calculateMemoryGasCost (Jaune.memorySizeAfterAccesses mem.size [(32, 32)]) -
+           Jaune.calculateMemoryGasCost mem.size) = 3 := by
+    rw [hMemSz]; decide
+  have hAddPrim : primOpToNextOp (.coreOp 0x01) = some (.plain .add) := by decide
+  have hSubPrim : primOpToNextOp (.coreOp 0x03) = some (.plain .sub) := by decide
+  have hAddFam : Jaune.PlainOp.family .add = .word (.binary (· + ·) Jaune.Gas.veryLow) := rfl
+  have hSubFam : Jaune.PlainOp.family .sub = .word (.binary (· - ·) Jaune.Gas.veryLow) := rfl
+  have hCond :
+      evalStmt smokeProg.fns (smokeTestContext code) 1 condS 0 (smokeMkState [] mem (gas - 1) τ) =
+        .cont (smokeMkState [n] mem (gas - 7) τ) := by
+    simp only [condS, EvmDsl.eMload, EvmDsl.unOp, smoke_push32_def, evalStmt]
+    rw [smoke_step_push1 code 0 0x20 [] mem (gas - 1) τ (by omega) (by decide)]
+    dsimp only
+    rw [smoke_step_mload code 0 (Jaune.Bytes.toU256 [0x20]) [] mem (gas - 1 - 3) 3 τ
+      hMemCost0.symm (by omega) (by decide)]
+    have hEqG : gas - 1 - 3 - 3 = gas - 7 := by omega
+    change StmtResult.cont (smokeMkState [Jaune.Bytes.toU256 (mem.read 32 32).1] (mem.read 32 32).2 _ τ) = _
+    rw [hReadVal, hExt, hEqG]
+  have hCall :
+      evalStmt smokeProg.fns (smokeTestContext code) 1 (.callFn 0) 0 (smokeMkState [] mem (gas - 23) τ) =
+        .cont (smokeMkState [] mem (gas - 262) (τ.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (acc + n))) := by
+    have hFn0 : smokeProg.fns[0]? = some
+        { name := "acc_tslot7"
+          body := EvmDsl.tstore (EvmDsl.pushNat 7)
+            (EvmDsl.eAdd (EvmDsl.eTload (EvmDsl.pushNat 7)) (EvmDsl.eMload (EvmDsl.pushNat 0x20))) } := rfl
+    unfold evalStmt
+    simp only [Nat.lt_succ_self, ↓reduceIte, hFn0, smoke_padHidden, List.replicate_zero,
+      List.append_nil]
+    rw [smoke_glue_push2 [] mem (gas - 23) τ 0 (by omega) (by decide)]
+    dsimp only
+    rw [smoke_glue_push2 [0] mem (gas - 23 - 3) τ 0 (by omega) (by decide)]
+    dsimp only
+    rw [smoke_glue_jump 0 [0] mem (gas - 23 - 3 - 3) τ (by omega)]
+    dsimp only
+    rw [smoke_glue_jumpdest [0] mem (gas - 23 - 3 - 3 - 8) τ (by omega)]
+    dsimp only
+    have hBody :
+        evalStmt smokeProg.fns (smokeTestContext code) 0
+          (EvmDsl.tstore (EvmDsl.pushNat 7)
+            (EvmDsl.eAdd (EvmDsl.eTload (EvmDsl.pushNat 7)) (EvmDsl.eMload (EvmDsl.pushNat 0x20))))
+          1 (smokeMkState [] mem (gas - 38) τ) =
+        .cont (smokeMkState [] mem (gas - 253) (τ.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (acc + n))) := by
+      simp only [EvmDsl.tstore, EvmDsl.eAdd, EvmDsl.eTload, EvmDsl.eMload, EvmDsl.binOp, EvmDsl.unOp,
+        EvmDsl.seqList, smoke_push7_def, smoke_push32_def, evalStmt]
+      rw [smoke_step_push1 code 1 0x20 [] mem (gas - 38) τ (by omega) (by decide)]
+      dsimp only
+      rw [smoke_step_mload code 1 (Jaune.Bytes.toU256 [0x20]) [] mem (gas - 38 - 3) 3 τ
+        hMemCost0.symm (by omega) (by decide)]
+      dsimp only
+      have h32Nat : (Jaune.Bytes.toU256 [0x20]).toNat = 32 := rfl
+      rw [h32Nat, hReadVal, hExt]
+      rw [smoke_step_push1 code 1 7 [n] mem (gas - 38 - 3 - 3) τ (by omega) (by simp)]
+      dsimp only
+      rw [smoke_step_tload code 1 (Jaune.Bytes.toU256 [7]) [n] mem (gas - 38 - 3 - 3 - 3) τ (by omega) (by simp)]
+      have h7 : Jaune.Bytes.toU256 [7] = Jaune.Nat.toU256 7 := rfl
+      rw [h7, hT7]
+      dsimp only
+      rw [smoke_step_word2 code 1 0x01 .add (· + ·) hAddPrim hAddFam acc n [] mem
+        (gas - 38 - 3 - 3 - 3 - 100) τ (by omega) (by decide)]
+      dsimp only
+      rw [smoke_step_push1 code 1 7 [acc + n] mem (gas - 38 - 3 - 3 - 3 - 100 - 3) τ (by omega) (by simp)]
+      dsimp only
+      rw [smoke_step_tstore code 1 (Jaune.Bytes.toU256 [7]) (acc + n) [] mem
+        (gas - 38 - 3 - 3 - 3 - 100 - 3 - 3) τ (by omega)]
+      have hEqG : gas - 38 - 3 - 3 - 3 - 100 - 3 - 3 - 100 = gas - 253 := by omega
+      rw [h7, hEqG]
+    have hEq38 : gas - 23 - 3 - 3 - 8 - 1 = gas - 38 := by omega
+    change (match evalStmt smokeProg.fns (smokeTestContext code) 0 _ 1
+      (smokeMkState [] mem (gas - 23 - 3 - 3 - 8 - 1) τ) with | StmtResult.halt r => StmtResult.halt r | StmtResult.cont s => _) = _
+    rw [hEq38, hBody]
+    dsimp only
+    have hStkLen0 : (smokeMkState [] mem (gas - 23) τ).machine.stack = [] := rfl
+    simp only [smoke_padHidden, hStkLen0, List.length_nil, Nat.add_zero, List.nil_append, List.replicate_one]
+    rw [smoke_glue_jump 0 [] mem (gas - 253) _ (by omega)]
+    dsimp only
+    rw [smoke_glue_jumpdest [] mem (gas - 253 - 8) _ (by omega)]
+    dsimp only
+    have hEq262 : gas - 253 - 8 - 1 = gas - 262 := by omega
+    rw [hEq262]; rfl
+  have hDec :
+      evalStmt smokeProg.fns (smokeTestContext code) 1
+        (EvmDsl.mstore (EvmDsl.pushNat 0x20)
+          (EvmDsl.eSub (EvmDsl.eMload (EvmDsl.pushNat 0x20)) (EvmDsl.pushNat 1)))
+        0 (smokeMkState [] mem (gas - 262) (τ.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (acc + n))) =
+      .cont (smokeMkState [] (mem.write 32 (n - 1).toBytes) (gas - 280)
+        (τ.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (acc + n))) := by
+    simp only [EvmDsl.mstore, EvmDsl.eSub, EvmDsl.eMload, EvmDsl.binOp, EvmDsl.unOp,
+      EvmDsl.seqList, smoke_push1_def, smoke_push32_def, evalStmt]
+    rw [smoke_step_push1 code 0 1 [] mem (gas - 262) _ (by omega) (by decide)]
+    dsimp only
+    rw [smoke_step_push1 code 0 0x20 [Jaune.Bytes.toU256 [1]] mem (gas - 262 - 3) _ (by omega) (by decide)]
+    dsimp only
+    rw [smoke_step_mload code 0 (Jaune.Bytes.toU256 [0x20]) [Jaune.Bytes.toU256 [1]] mem
+      (gas - 262 - 3 - 3) 3 _ hMemCost0.symm (by omega) (by decide)]
+    dsimp only
+    have h32Nat : (Jaune.Bytes.toU256 [0x20]).toNat = 32 := rfl
+    rw [h32Nat, hReadVal, hExt]
+    rw [smoke_step_word2 code 0 0x03 .sub (· - ·) hSubPrim hSubFam n (Jaune.Bytes.toU256 [1]) [] mem
+      (gas - 262 - 3 - 3 - 3) _ (by omega) (by decide)]
+    dsimp only
+    rw [smoke_step_push1 code 0 0x20 [n - Jaune.Bytes.toU256 [1]] mem
+      (gas - 262 - 3 - 3 - 3 - 3) _ (by omega) (by simp)]
+    dsimp only
+    rw [smoke_step_mstore code 0 (Jaune.Bytes.toU256 [0x20]) (n - Jaune.Bytes.toU256 [1]) [] mem
+      (gas - 262 - 3 - 3 - 3 - 3 - 3) 3 _ hMemCost0.symm (by omega)]
+    have h1 : Jaune.Bytes.toU256 [1] = 1 := rfl
+    have hEq280 : gas - 262 - 3 - 3 - 3 - 3 - 3 - 3 = gas - 280 := by omega
+    rw [h1, h32Nat, hEq280]
+  conv => lhs; unfold evalWhileLoop
+  simp only [smoke_padHidden, List.replicate_zero, List.append_nil]
+  rw [smoke_glue_jumpdest [] mem gas τ (by omega)]
+  dsimp only
+  have hStrip1 : stripHiddenStack 0 (smokeMkState [] mem (gas - 1) τ) = smokeMkState [] mem (gas - 1) τ := by
+    simpa only [List.replicate_zero, List.append_nil] using smoke_stripHidden 0 [] mem (gas - 1) τ
+  rw [hStrip1, hCond]
+  dsimp only
+  simp only [smoke_padHidden, List.replicate_zero, List.append_nil]
+  rw [smoke_glue_iszero code n [] mem (gas - 7) τ (by omega) (by decide)]
+  dsimp only
+  rw [smoke_glue_push2 [Jaune.U256.eqCheck n 0] mem (gas - 7 - 3) τ 0 (by omega) (by simp)]
+  dsimp only
+  rw [smoke_glue_jumpi 0 (Jaune.U256.eqCheck n 0) [] mem (gas - 7 - 3 - 3) τ (by omega)]
+  dsimp only
+  simp only [hNz, ↓reduceIte]
+  have hEq23 : gas - 7 - 3 - 3 - 10 = gas - 23 := by omega
+  rw [hEq23]
+  have hStrip2 : stripHiddenStack 0 (smokeMkState [] mem (gas - 23) τ) = smokeMkState [] mem (gas - 23) τ := by
+    simpa only [List.replicate_zero, List.append_nil] using smoke_stripHidden 0 [] mem (gas - 23) τ
+  rw [hStrip2]
+  have hBodyBoth :
+      evalStmt smokeProg.fns (smokeTestContext code) 1 bodyS 0 (smokeMkState [] mem (gas - 23) τ) =
+        .cont (smokeMkState [] (mem.write 32 (n - 1).toBytes) (gas - 280)
+          (τ.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (acc + n))) := by
+    simp only [bodyS, EvmDsl.seqList]
+    conv => lhs; unfold evalStmt
+    rw [hCall]
+    dsimp only
+    exact hDec
+  rw [hBodyBoth]
+  dsimp only
+  simp only [smoke_padHidden, List.replicate_zero, List.append_nil]
+  rw [smoke_glue_push2 [] _ (gas - 280) _ 0 (by omega) (by decide)]
+  dsimp only
+  rw [smoke_glue_jump 0 [] _ (gas - 280 - 3) _ (by omega)]
+  dsimp only
+  have hEq291 : gas - 280 - 3 - 8 = gas - 291 := by omega
+  rw [hEq291]
+  have hStrip3 : stripHiddenStack 0 (smokeMkState [] (mem.write 32 (n - 1).toBytes) (gas - 291)
+      (τ.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (acc + n))) =
+      smokeMkState [] (mem.write 32 (n - 1).toBytes) (gas - 291)
+        (τ.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (acc + n)) := by
+    simpa only [List.replicate_zero, List.append_nil] using smoke_stripHidden 0 [] _ (gas - 291) _
+  rw [hStrip3]
+
+private theorem smokeProg_eval_concrete (code : ByteArray) :
+    ∃ sOut : Jaune.Frame.State,
+      smokeProg.eval (smokeTestContext code) smokeInitState =
+        .ok (.finished smokeExpectedDigest sOut) ∧
+      sOut.machine.gasLeft > 0 := by
+  let mem1 := Jaune.Memory.empty.write 32 (Jaune.Nat.toU256 3).toBytes
+  let mem2 := mem1.write 32 (Jaune.Nat.toU256 2).toBytes
+  let mem3 := mem2.write 32 (Jaune.Nat.toU256 1).toBytes
+  let mem4 := mem3.write 32 (Jaune.Nat.toU256 0).toBytes
+  let mem5 := mem4.write 0 (Jaune.Nat.toU256 6).toBytes
+  let dWord : Jaune.U256 := Jaune.Bytes.keccak (Jaune.U256.toBytes (Jaune.Nat.toU256 6))
+  let mem6 := mem5.write 64 dWord.toBytes
+  let τ0 : Jaune.TransientStorage := .empty
+  let τ1 := τ0.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (Jaune.Nat.toU256 3)
+  let τ2 := τ1.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (Jaune.Nat.toU256 5)
+  let τ3 := τ2.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (Jaune.Nat.toU256 6)
+  have hSz1 : mem1.size = 64 := by
+    rw [smoke_memory_write_32_size .empty 32 _ (by decide)]; decide
+  have hSz2 : mem2.size = 64 := by
+    rw [smoke_memory_write_32_size mem1 32 _ (by rw [hSz1]; decide), hSz1]; decide
+  have hSz3 : mem3.size = 64 := by
+    rw [smoke_memory_write_32_size mem2 32 _ (by rw [hSz2]; decide), hSz2]; decide
+  have hSz4 : mem4.size = 64 := by
+    rw [smoke_memory_write_32_size mem3 32 _ (by rw [hSz3]; decide), hSz3]; decide
+  have hSz5 : mem5.size = 64 := by
+    rw [smoke_memory_write_32_size mem4 0 _ (by rw [hSz4]; decide), hSz4]; decide
+  have hSz6 : mem6.size = 96 := by
+    rw [smoke_memory_write_32_size mem5 64 _ (by rw [hSz5]; decide), hSz5]; decide
+  -- Step 1: initial `mstore 0x20 3`
+  have hS1 :
+      evalStmt smokeProg.fns (smokeTestContext code) 1
+        (EvmDsl.mstore (EvmDsl.pushNat 0x20) (EvmDsl.pushNat 3)) 0 smokeInitState =
+      .cont (smokeMkState [] mem1 1985 τ0) := by
+    have hInit : smokeInitState = smokeMkState [] .empty 2000 τ0 := rfl
+    rw [hInit]
+    simp only [EvmDsl.mstore, EvmDsl.seqList, smoke_push3_def, smoke_push32_def, evalStmt]
+    rw [smoke_step_push1 code 0 3 [] .empty 2000 τ0 (by decide) (by decide)]
+    dsimp only
+    rw [smoke_step_push1 code 0 0x20 [Jaune.Bytes.toU256 [3]] .empty 1997 τ0 (by decide) (by decide)]
+    dsimp only
+    rw [smoke_step_mstore code 0 (Jaune.Bytes.toU256 [0x20]) (Jaune.Bytes.toU256 [3]) [] .empty 1994 9 τ0
+      (by decide) (by decide)]
+    rfl
+  -- Step 2: 3 iterations + exit of `whileNz` loop
+  have hT0 : (τ0.getD smokeAddr .empty).get (Jaune.Nat.toU256 7) = 0 := rfl
+  have hT1 : (τ1.getD smokeAddr .empty).get (Jaune.Nat.toU256 7) = Jaune.Nat.toU256 3 :=
+    smoke_transient_get_set_self τ0 smokeAddr (Jaune.Nat.toU256 7) (Jaune.Nat.toU256 3)
+  have hT2 : (τ2.getD smokeAddr .empty).get (Jaune.Nat.toU256 7) = Jaune.Nat.toU256 5 :=
+    smoke_transient_get_set_self τ1 smokeAddr (Jaune.Nat.toU256 7) (Jaune.Nat.toU256 5)
+  have hT3 : (τ3.getD smokeAddr .empty).get (Jaune.Nat.toU256 7) = Jaune.Nat.toU256 6 :=
+    smoke_transient_get_set_self τ2 smokeAddr (Jaune.Nat.toU256 7) (Jaune.Nat.toU256 6)
+  have hLoop :
+      evalStmt smokeProg.fns (smokeTestContext code) 1
+        (EvmStmt.whileNz (EvmDsl.eMload (EvmDsl.pushNat 0x20))
+          (EvmDsl.seqList
+            [ EvmStmt.callFn 0
+            , EvmDsl.mstore (EvmDsl.pushNat 0x20)
+                (EvmDsl.eSub (EvmDsl.eMload (EvmDsl.pushNat 0x20)) (EvmDsl.pushNat 1)) ]))
+        0 (smokeMkState [] mem1 1985 τ0) =
+      .cont (smokeMkState [] mem4 1088 τ3) := by
+    unfold evalStmt
+    have hFuel : (smokeMkState [] mem1 1985 τ0).machine.gasMeasure + 1 = 1982 + 4 := rfl
+    rw [hFuel]
+    have hIter1 := smoke_eval_loop_iter code mem1 (Jaune.Nat.toU256 3) 0 1985 τ0 hSz1
+      (smoke_memory_read_write_32 .empty 32 _) hT0 (by decide) (by decide) (1982 + 3)
+    have hIter2 := smoke_eval_loop_iter code mem2 (Jaune.Nat.toU256 2) (Jaune.Nat.toU256 3) 1694 τ1 hSz2
+      (smoke_memory_read_write_32 mem1 32 _) hT1 (by decide) (by decide) (1982 + 2)
+    have hIter3 := smoke_eval_loop_iter code mem3 (Jaune.Nat.toU256 1) (Jaune.Nat.toU256 5) 1403 τ2 hSz3
+      (smoke_memory_read_write_32 mem2 32 _) hT2 (by decide) (by decide) (1982 + 1)
+    rw [hIter1]
+    have hStep1Eq :
+        smokeMkState [] (mem1.write 32 (Jaune.Nat.toU256 3 - 1).toBytes) (1985 - 291)
+          (τ0.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (0 + Jaune.Nat.toU256 3)) =
+        smokeMkState [] mem2 1694 τ1 := rfl
+    rw [hStep1Eq, hIter2]
+    have hStep2Eq :
+        smokeMkState [] (mem2.write 32 (Jaune.Nat.toU256 2 - 1).toBytes) (1694 - 291)
+          (τ1.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (Jaune.Nat.toU256 3 + Jaune.Nat.toU256 2)) =
+        smokeMkState [] mem3 1403 τ2 := rfl
+    rw [hStep2Eq, hIter3]
+    have hStep3Eq :
+        smokeMkState [] (mem3.write 32 (Jaune.Nat.toU256 1 - 1).toBytes) (1403 - 291)
+          (τ2.setStorageValue smokeAddr (Jaune.Nat.toU256 7) (Jaune.Nat.toU256 5 + Jaune.Nat.toU256 1)) =
+        smokeMkState [] mem4 1112 τ3 := rfl
+    rw [hStep3Eq]
+    -- 4th check: `mload 0x20 = 0`, `iszero 0 = 1 ≠ 0` -> exits loop!
+    unfold evalWhileLoop
+    simp only [smoke_padHidden, List.replicate_zero, List.append_nil]
+    rw [smoke_glue_jumpdest [] mem4 1112 τ3 (by decide)]
+    dsimp only
+    have hStrip0 : stripHiddenStack 0 (smokeMkState [] mem4 1111 τ3) = smokeMkState [] mem4 1111 τ3 := by
+      simpa only [List.replicate_zero, List.append_nil] using smoke_stripHidden 0 [] mem4 1111 τ3
+    rw [hStrip0]
+    have hMem4Ext : (mem4.read 32 32).2 = mem4 :=
+      smoke_memory_extend_eq mem4 32 (by rw [hSz4]; decide) (by omega)
+    have hMem4Read : Jaune.Bytes.toU256 (mem4.read 32 32).1 = 0 := by
+      rw [smoke_memory_read_write_32 mem3 32 (Jaune.Nat.toU256 0)]
+      exact Jaune.U256.toU256_toBytes (Jaune.Nat.toU256 0)
+    have hCond0 :
+        evalStmt smokeProg.fns (smokeTestContext code) 1
+          (EvmDsl.eMload (EvmDsl.pushNat 0x20)) 0 (smokeMkState [] mem4 1111 τ3) =
+        .cont (smokeMkState [0] mem4 1105 τ3) := by
+      simp only [EvmDsl.eMload, EvmDsl.unOp, smoke_push32_def, evalStmt]
+      rw [smoke_step_push1 code 0 0x20 [] mem4 1111 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_mload code 0 (Jaune.Bytes.toU256 [0x20]) [] mem4 1108 3 τ3
+        (by rw [hSz4]; decide) (by decide) (by decide)]
+      change StmtResult.cont (smokeMkState [Jaune.Bytes.toU256 (mem4.read 32 32).1] (mem4.read 32 32).2 1105 τ3) = _
+      rw [hMem4Read, hMem4Ext]
+    rw [hCond0]
+    dsimp only
+    simp only [smoke_padHidden, List.replicate_zero, List.append_nil]
+    rw [smoke_glue_iszero code 0 [] mem4 1105 τ3 (by decide) (by decide)]
+    dsimp only
+    rw [smoke_glue_push2 [Jaune.U256.eqCheck 0 0] mem4 1102 τ3 0 (by decide) (by decide)]
+    dsimp only
+    rw [smoke_glue_jumpi 0 (Jaune.U256.eqCheck 0 0) [] mem4 1099 τ3 (by decide)]
+    dsimp only
+    have hIz1 : Jaune.U256.eqCheck 0 0 ≠ 0 := by decide
+    simp only [hIz1, ↓reduceIte]
+    rw [smoke_glue_jumpdest [] mem4 1089 τ3 (by decide)]
+    dsimp only
+    simpa only [List.replicate_zero, List.append_nil] using
+      congrArg StmtResult.cont (smoke_stripHidden 0 [] mem4 1088 τ3)
+  -- Step 3: `eq (tload 7) 6` + `ifNz` THEN branch + `mstore 0x00 6` + `mstore 0x40 (keccak 0 32)` + `return 0x40 32`
+  have hTail :
+      evalStmt smokeProg.fns (smokeTestContext code) 1
+        (EvmStmt.seq (EvmDsl.eEq (EvmDsl.eTload (EvmDsl.pushNat 7)) (EvmDsl.pushNat 6))
+          (EvmStmt.ifNz
+            (EvmDsl.seqList
+              [ EvmDsl.mstore (EvmDsl.pushNat 0x00) (EvmDsl.eTload (EvmDsl.pushNat 7))
+              , EvmDsl.mstore (EvmDsl.pushNat 0x40) (EvmDsl.eKeccakMem (EvmDsl.pushNat 0x00) (EvmDsl.pushNat 32))
+              , EvmDsl.seqList [EvmDsl.pushNat 32, EvmDsl.pushNat 0x40, .halt .returnOp] ])
+            (EvmDsl.seqList [EvmDsl.pushNat 0, EvmDsl.pushNat 0, .halt .revertOp])))
+        0 (smokeMkState [] mem4 1088 τ3) =
+      .halt (.ok (.finished smokeExpectedDigest (smokeMkState [] (mem6.read 64 32).2 799 τ3))) := by
+    have hEqPrim : primOpToNextOp (.coreOp 0x14) = some (.plain .eq) := by decide
+    have hEqFam : Jaune.PlainOp.family .eq = .word (.binary Jaune.U256.eqCheck Jaune.Gas.veryLow) := rfl
+    have hCheckEq :
+        evalStmt smokeProg.fns (smokeTestContext code) 1
+          (EvmDsl.eEq (EvmDsl.eTload (EvmDsl.pushNat 7)) (EvmDsl.pushNat 6))
+          0 (smokeMkState [] mem4 1088 τ3) =
+        .cont (smokeMkState [1] mem4 979 τ3) := by
+      simp only [EvmDsl.eEq, EvmDsl.eTload, EvmDsl.binOp, EvmDsl.unOp, EvmDsl.seqList,
+        smoke_push6_def, smoke_push7_def, evalStmt]
+      rw [smoke_step_push1 code 0 6 [] mem4 1088 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_push1 code 0 7 [Jaune.Bytes.toU256 [6]] mem4 1085 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_tload code 0 (Jaune.Bytes.toU256 [7]) [Jaune.Bytes.toU256 [6]] mem4 1082 τ3
+        (by decide) (by decide)]
+      have h7 : Jaune.Bytes.toU256 [7] = Jaune.Nat.toU256 7 := rfl
+      rw [h7, hT3]
+      dsimp only
+      rw [smoke_step_word2 code 0 0x14 .eq Jaune.U256.eqCheck hEqPrim hEqFam
+        (Jaune.Nat.toU256 6) (Jaune.Bytes.toU256 [6]) [] mem4 982 τ3 (by decide) (by decide)]
+      rfl
+    have hThen :
+        evalStmt smokeProg.fns (smokeTestContext code) 1
+          (EvmDsl.seqList
+            [ EvmDsl.mstore (EvmDsl.pushNat 0x00) (EvmDsl.eTload (EvmDsl.pushNat 7))
+            , EvmDsl.mstore (EvmDsl.pushNat 0x40) (EvmDsl.eKeccakMem (EvmDsl.pushNat 0x00) (EvmDsl.pushNat 32))
+            , EvmDsl.seqList [EvmDsl.pushNat 32, EvmDsl.pushNat 0x40, .halt .returnOp] ])
+          0 (smokeMkState [] mem4 963 τ3) =
+        .halt (.ok (.finished smokeExpectedDigest (smokeMkState [] (mem6.read 64 32).2 799 τ3))) := by
+      simp only [EvmDsl.mstore, EvmDsl.eTload, EvmDsl.eKeccakMem, EvmDsl.unOp, EvmDsl.seqList,
+        smoke_push0_def, smoke_push7_def, smoke_push32_def, smoke_push64_def, evalStmt]
+      -- `mstore 0x00 (tload 7)` -> writes `6` at offset 0 (`mem5`, gas `963 -> 855`)
+      rw [smoke_step_push1 code 0 7 [] mem4 963 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_tload code 0 (Jaune.Bytes.toU256 [7]) [] mem4 960 τ3 (by decide) (by decide)]
+      have h7 : Jaune.Bytes.toU256 [7] = Jaune.Nat.toU256 7 := rfl
+      rw [h7, hT3]
+      dsimp only
+      rw [smoke_step_push0 code 0 [Jaune.Nat.toU256 6] mem4 860 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_mstore code 0 0 (Jaune.Nat.toU256 6) [] mem4 858 3 τ3
+        (by rw [hSz4]; decide) (by decide)]
+      dsimp only
+      have hM5Eq : smokeMkState [] (mem4.write (0 : Jaune.U256).toNat (Jaune.Nat.toU256 6).toBytes) (858 - 3) τ3 =
+          smokeMkState [] mem5 855 τ3 := rfl
+      rw [hM5Eq]
+      -- `mstore 0x40 (keccak 0x00 32)` -> pushes `dWord`, writes `dWord.toBytes` at offset 64 (`mem6`, gas `855 -> 805`)
+      rw [smoke_step_push1 code 0 32 [] mem5 855 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_push0 code 0 [Jaune.Bytes.toU256 [32]] mem5 852 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_keccak code 0 0 (Jaune.Bytes.toU256 [32]) [] mem5 850 36 τ3
+        (by rw [hSz5]; decide) (by decide) (by decide)]
+      dsimp only
+      have h0Nat : (0 : Jaune.U256).toNat = 0 := rfl
+      have h32Nat : (Jaune.Bytes.toU256 [32]).toNat = 32 := rfl
+      have h814 : 850 - 36 = 814 := rfl
+      have hMem5Read : (mem5.read 0 32).1 = (Jaune.Nat.toU256 6).toBytes :=
+        smoke_memory_read_write_32 mem4 0 (Jaune.Nat.toU256 6)
+      have hMem5Ext : (mem5.read 0 32).2 = mem5 :=
+        smoke_memory_extend_eq mem5 0 (by rw [hSz5]; decide) (by omega)
+      rw [h0Nat, h32Nat, hMem5Read, hMem5Ext, h814]
+      rw [smoke_step_push1 code 0 0x40 [dWord] mem5 814 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_mstore code 0 (Jaune.Bytes.toU256 [0x40]) dWord [] mem5 811 6 τ3
+        (by rw [hSz5]; decide) (by decide)]
+      dsimp only
+      have hM6Eq : smokeMkState [] (mem5.write (Jaune.Bytes.toU256 [0x40]).toNat dWord.toBytes) (811 - 6) τ3 =
+          smokeMkState [] mem6 805 τ3 := rfl
+      rw [hM6Eq]
+      -- `push 32; push 0x40; returnOp` -> returns `(mem6.read 64 32).1 = dWord.toBytes = smokeExpectedDigest` (`805 -> 799`)
+      rw [smoke_step_push1 code 0 32 [] mem6 805 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_push1 code 0 0x40 [Jaune.Bytes.toU256 [32]] mem6 802 τ3 (by decide) (by decide)]
+      dsimp only
+      rw [smoke_step_return code (Jaune.Bytes.toU256 [0x40]) (Jaune.Bytes.toU256 [32]) mem6 799 0 τ3
+        (by rw [hSz6]; decide) (by decide)]
+      have hMem6Read : (mem6.read 64 32).1 = smokeExpectedDigest :=
+        smoke_memory_read_write_32 mem5 64 dWord
+      change StmtResult.halt (.ok (.finished (mem6.read 64 32).1 (smokeMkState [] (mem6.read 64 32).2 799 τ3))) = _
+      rw [hMem6Read]
+    conv => lhs; unfold evalStmt
+    rw [hCheckEq]
+    dsimp only
+    unfold evalStmt
+    simp only [smoke_padHidden, List.replicate_zero, List.append_nil]
+    rw [smoke_glue_iszero code 1 [] mem4 979 τ3 (by decide) (by decide)]
+    dsimp only
+    rw [smoke_glue_push2 [Jaune.U256.eqCheck 1 0] mem4 976 τ3 0 (by decide) (by decide)]
+    dsimp only
+    rw [smoke_glue_jumpi 0 (Jaune.U256.eqCheck 1 0) [] mem4 973 τ3 (by decide)]
+    dsimp only
+    have hIz0 : Jaune.U256.eqCheck 1 0 = 0 := rfl
+    simp only [hIz0, ↓reduceIte]
+    have hStripT : stripHiddenStack 0 (smokeMkState [] mem4 963 τ3) = smokeMkState [] mem4 963 τ3 := by
+      simpa only [List.replicate_zero, List.append_nil] using smoke_stripHidden 0 [] mem4 963 τ3
+    rw [hStripT, hThen]
+  refine ⟨smokeMkState [] (mem6.read 64 32).2 799 τ3, ?_, by decide⟩
+  unfold EvmProg.eval
+  have hMain :
+      evalStmt smokeProg.fns (smokeTestContext code) smokeProg.fns.size smokeProg.main 0 smokeInitState =
+        .halt (.ok (.finished smokeExpectedDigest (smokeMkState [] (mem6.read 64 32).2 799 τ3))) := by
+    have hSzFns : smokeProg.fns.size = 1 := rfl
+    have hMainDef : smokeProg.main =
+        EvmStmt.seq (EvmDsl.mstore (EvmDsl.pushNat 0x20) (EvmDsl.pushNat 3))
+          (EvmStmt.seq
+            (EvmStmt.whileNz (EvmDsl.eMload (EvmDsl.pushNat 0x20))
+              (EvmDsl.seqList
+                [ EvmStmt.callFn 0
+                , EvmDsl.mstore (EvmDsl.pushNat 0x20)
+                    (EvmDsl.eSub (EvmDsl.eMload (EvmDsl.pushNat 0x20)) (EvmDsl.pushNat 1)) ]))
+            (EvmStmt.seq (EvmDsl.eEq (EvmDsl.eTload (EvmDsl.pushNat 7)) (EvmDsl.pushNat 6))
+              (EvmStmt.ifNz
+                (EvmDsl.seqList
+                  [ EvmDsl.mstore (EvmDsl.pushNat 0x00) (EvmDsl.eTload (EvmDsl.pushNat 7))
+                  , EvmDsl.mstore (EvmDsl.pushNat 0x40) (EvmDsl.eKeccakMem (EvmDsl.pushNat 0x00) (EvmDsl.pushNat 32))
+                  , EvmDsl.seqList [EvmDsl.pushNat 32, EvmDsl.pushNat 0x40, .halt .returnOp] ])
+                (EvmDsl.seqList [EvmDsl.pushNat 0, EvmDsl.pushNat 0, .halt .revertOp])))) := rfl
+    rw [hSzFns, hMainDef]
+    conv => lhs; unfold evalStmt
+    rw [hS1]
+    dsimp only
+    conv => lhs; unfold evalStmt
+    rw [hLoop]
+    dsimp only
+    exact hTail
+  rw [hMain]
+
+/-- **Concrete Behavioral Non-Vacuity Tooth (`jaune_compiled_tstore_loop_tooth`, `W5_08 #7`):**
+    1. Compiling `smokeProg` (exercising `callFn`, `whileNz`, `ifNz`, EIP-1153 `TSTORE`/`TLOAD`,
+       `MSTORE`, `KECCAK256`, and `RETURN`) succeeds and produces real non-empty Osaka bytecode `code`;
+    2. Running the actual compiled bytecode in `Jaune.Frame.run ⟨0, smokeTestContext code, smokeInitState⟩`
+       exits cleanly with `.ok (.finished smokeExpectedDigest sOut)` — returning the EXACT 32-byte
+       `keccak256(abi.encode(6))` digest (`smokeExpectedDigest`) with strictly positive remaining gas
+       `sOut.machine.gasLeft > 0` (NOT a revert, NOT OOG, NOT self-agreement on a bug!);
+    3. Generic compiler refinement holds on every frame. -/
 theorem jaune_compiled_tstore_loop_tooth :
     ∃ code : ByteArray,
       smokeProg.compile = .ok code ∧
       code.size > 0 ∧
+      (∃ sOut : Jaune.Frame.State,
+        Jaune.Frame.run ⟨0, smokeTestContext code, smokeInitState⟩ =
+          .ok (.finished smokeExpectedDigest sOut) ∧
+        sOut.machine.gasLeft > 0) ∧
       ∀ (f : Jaune.Frame) (s : Jaune.Frame.State),
         f.message.context.code = code → s.machine.stack = [] →
         (Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) =
@@ -1251,11 +2142,32 @@ theorem jaune_compiled_tstore_loop_tooth :
   cases hComp : smokeProg.compile with
   | error _ => rw [hComp] at hCompOk; cases hCompOk
   | ok code =>
+    have hCodeEq : code = (match smokeProg.compile with | .ok c => c | .error _ => ByteArray.empty) := by
+      rw [hComp]
     have hSz : code.size > 0 := by
-      have hCodeEq : code = (match smokeProg.compile with | .ok c => c | .error _ => ByteArray.empty) := by
-        rw [hComp]
       rw [hCodeEq]
       decide
-    exact ⟨code, rfl, hSz, fun f s hCode hEmpty => evmCompile_sound_jaune smokeProg code hComp f hCode s hEmpty⟩
+    obtain ⟨sEv, hEv, hGasEv⟩ := smokeProg_eval_concrete code
+    have hObs :
+        ExitObsEq
+          (Jaune.Frame.run ⟨0, smokeTestContext code, smokeInitState⟩)
+          (smokeProg.eval (smokeTestContext code) smokeInitState) :=
+      evmCompile_sound_jaune_exit smokeProg code hComp (smokeTestContext code) rfl smokeInitState rfl
+    have hConcrete :
+        ∃ sOut : Jaune.Frame.State,
+          Jaune.Frame.run ⟨0, smokeTestContext code, smokeInitState⟩ =
+            .ok (.finished smokeExpectedDigest sOut) ∧
+          sOut.machine.gasLeft > 0 := by
+      rw [hEv] at hObs
+      cases hRun : Jaune.Frame.run ⟨0, smokeTestContext code, smokeInitState⟩ with
+      | error _ => rw [hRun] at hObs; exact False.elim hObs
+      | ok exitRun =>
+        cases exitRun with
+        | finished outRun sRun =>
+          rw [hRun] at hObs
+          rcases hObs with ⟨hOutEq, hStObs⟩
+          exact ⟨sRun, by rw [hOutEq], by rw [hStObs.gasLeft]; exact hGasEv⟩
+        | _ => rw [hRun] at hObs; exact False.elim hObs
+    exact ⟨code, rfl, hSz, hConcrete, fun f s hCode hEmpty => evmCompile_sound_jaune smokeProg code hComp f hCode s hEmpty⟩
 
 end Dreggference.Evm

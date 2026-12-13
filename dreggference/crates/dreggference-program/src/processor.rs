@@ -85,6 +85,10 @@ pub fn process_instruction(
         spine_ix::CHALLENGE_SPINE_TIP => Some(spine_accounts::CHALLENGE_SYSTEM),
         spine_ix::CLAIM_ZK_SPINE_OUTBOX => Some(spine_accounts::CLAIM_SYSTEM),
         spine_ix::DEPOSIT_DOMAIN_INFLOW => Some(spine_accounts::DEPOSIT_DOMAIN_SYSTEM),
+        spine_ix::POWERCALL_CONSUME_PORT => Some(spine_accounts::PC_CONSUME_SYSTEM),
+        spine_ix::POWERCALL_SEND_ASYNC => Some(spine_accounts::PC_SEND_SYSTEM),
+        spine_ix::FULFILL_POWERCALL => Some(spine_accounts::PC_FULFILL_SYSTEM),
+        spine_ix::EXECUTE_ANCHORCALL => Some(spine_accounts::ANCHORCALL_SYSTEM),
         cf_ix::INIT_POOL5 => Some(cf_accounts::INIT_SYSTEM),
         cf_ix::DEPOSIT_POOL5_NOTE => Some(cf_accounts::DEPOSIT_SYSTEM),
         cf_ix::SPEND_POOL5_PRIVATE => Some(cf_accounts::SPEND_SYSTEM),
@@ -182,6 +186,19 @@ pub fn process_instruction(
         }
         spine_ix::DEPOSIT_DOMAIN_INFLOW => {
             spine_vault::deposit_domain_inflow(program_id, accounts, body)
+        }
+        spine_ix::POWERCALL_CONSUME_PORT => {
+            spine_vault::powercall_consume_port(program_id, accounts, body)
+        }
+        spine_ix::POWERCALL_SEND_ASYNC => {
+            spine_vault::powercall_send_async(program_id, accounts, body)
+        }
+        spine_ix::FULFILL_POWERCALL => spine_vault::fulfill_powercall(program_id, accounts, body),
+        spine_ix::REFUND_EXPIRED_POWERCALL => {
+            spine_vault::refund_expired_powercall(program_id, accounts, body)
+        }
+        spine_ix::EXECUTE_ANCHORCALL => {
+            spine_vault::execute_anchorcall(program_id, accounts, body)
         }
         cf_ix::INIT_POOL5 => coreceipt_flash::init_pool5(program_id, accounts, body),
         cf_ix::DEPOSIT_POOL5_NOTE => coreceipt_flash::deposit_pool5_note(program_id, accounts, body),

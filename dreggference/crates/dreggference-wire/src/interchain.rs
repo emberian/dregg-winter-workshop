@@ -69,6 +69,8 @@ pub enum InterchainError {
     IntentAlreadySettled,
     FillAfterExpiry,
     InvalidTipRoot,
+    RefundNotRequested,
+    RefundChallengeWindowOpen,
     Overflow,
 }
 
@@ -738,6 +740,13 @@ pub struct InterchainSettlementVerifier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscrowLifecycle {
     Open,
+    /// Phase-1 refund requested at `requested_at`; cannot finalize until `now_ts > challenge_deadline`.
+    /// Any solver presenting a finalized Spine pre-expiry target fill before finalization cancels
+    /// the refund request and settles to `SettledToSolver` (`W5_09 C2`).
+    RefundRequested {
+        requested_at: u64,
+        challenge_deadline: u64,
+    },
     SettledToSolver,
     RefundedToMaker,
 }
@@ -781,7 +790,11 @@ impl InterchainSettlementVerifier {
     }
 
     /// Settle an origin-chain escrow (Solana `DRGPOOL5` or EVM `DreggFiVault`) using a finalized
-    /// Layerless Spine outbox Merkle proof of pre-expiry target fill (EVM, Solana, or `pqtlsn`!).
+    /// Layerless Spine outbox Merkle proof of pre-expiry target fill (EVM, Solana, or `pqtlsn`).
+    ///
+    /// Accepts BOTH [`EscrowLifecycle::Open`] AND [`EscrowLifecycle::RefundRequested`] so an
+    /// in-flight pre-expiry target fill arriving during the 2-phase refund challenge window
+    /// unconditionally blocks the maker's refund and settles the solver (`W5_09 C2`).
     pub fn settle_origin_escrow_via_spine(
         &mut self,
         terms: &CrossChainCoReceiptTerms,
@@ -793,7 +806,10 @@ impl InterchainSettlementVerifier {
         let Some((esc_terms, status)) = self.escrows.get(&id).copied() else {
             return Err(InterchainError::IntentNotOpen);
         };
-        if status != EscrowLifecycle::Open {
+        if !matches!(
+            status,
+            EscrowLifecycle::Open | EscrowLifecycle::RefundRequested { .. }
+        ) {
             return Err(InterchainError::IntentNotOpen);
         }
         if !self.finalized_outbox_roots.contains(&claim.outbox_root) {
@@ -827,13 +843,16 @@ impl InterchainSettlementVerifier {
         Ok(())
     }
 
-    /// Reclaim an expired origin-chain escrow strictly after `expiry + finality_grace_period`
-    /// and ONLY if no pre-expiry target fill has settled via the Layerless Spine.
-    pub fn reclaim_expired_origin_escrow(
+    /// **Phase 1 of 2-phase async-safe origin refund (`W5_09 C2`):**
+    /// After `expiry + finality_grace_period`, opens a refund challenge window
+    /// `[now_ts, now_ts + finality_grace_period]` without releasing funds yet. Any solver
+    /// presenting a finalized pre-expiry target fill during this window cancels the refund via
+    /// [`Self::settle_origin_escrow_via_spine`].
+    pub fn request_origin_refund(
         &mut self,
         terms: &CrossChainCoReceiptTerms,
         now_ts: u64,
-    ) -> Result<(), InterchainError> {
+    ) -> Result<u64, InterchainError> {
         let id = terms.intent_id();
         let Some((esc_terms, status)) = self.escrows.get(&id).copied() else {
             return Err(InterchainError::IntentNotOpen);
@@ -851,8 +870,60 @@ impl InterchainSettlementVerifier {
         if self.filled_on_target.contains(&id) {
             return Err(InterchainError::IntentAlreadySettled);
         }
+        let challenge_deadline = now_ts
+            .checked_add(self.finality_grace_period)
+            .ok_or(InterchainError::Overflow)?;
+        self.escrows.insert(
+            id,
+            (
+                esc_terms,
+                EscrowLifecycle::RefundRequested {
+                    requested_at: now_ts,
+                    challenge_deadline,
+                },
+            ),
+        );
+        Ok(challenge_deadline)
+    }
+
+    /// **Phase 2 of 2-phase async-safe origin refund (`W5_09 C2`):**
+    /// Finalizes a previously requested refund strictly after `now_ts > challenge_deadline`,
+    /// provided no pre-expiry target fill arrived during the challenge window to preempt it.
+    pub fn finalize_origin_refund(
+        &mut self,
+        terms: &CrossChainCoReceiptTerms,
+        now_ts: u64,
+    ) -> Result<(), InterchainError> {
+        let id = terms.intent_id();
+        let Some((esc_terms, status)) = self.escrows.get(&id).copied() else {
+            return Err(InterchainError::IntentNotOpen);
+        };
+        let challenge_deadline = match status {
+            EscrowLifecycle::RefundRequested { challenge_deadline, .. } => challenge_deadline,
+            EscrowLifecycle::Open => return Err(InterchainError::RefundNotRequested),
+            EscrowLifecycle::SettledToSolver | EscrowLifecycle::RefundedToMaker => {
+                return Err(InterchainError::IntentNotOpen);
+            }
+        };
+        if now_ts <= challenge_deadline {
+            return Err(InterchainError::RefundChallengeWindowOpen);
+        }
+        if self.filled_on_target.contains(&id) {
+            return Err(InterchainError::IntentAlreadySettled);
+        }
         self.escrows.insert(id, (esc_terms, EscrowLifecycle::RefundedToMaker));
         Ok(())
+    }
+
+    /// Safe 2-phase-enforcing alias for [`Self::finalize_origin_refund`]: refuses direct 1-phase
+    /// refund of an `Open` escrow with [`InterchainError::RefundNotRequested`] so an in-flight
+    /// pre-expiry target fill can never be raced without a challenge window (`W5_09 C2`).
+    pub fn reclaim_expired_origin_escrow(
+        &mut self,
+        terms: &CrossChainCoReceiptTerms,
+        now_ts: u64,
+    ) -> Result<(), InterchainError> {
+        self.finalize_origin_refund(terms, now_ts)
     }
 }
 
@@ -1052,5 +1123,68 @@ mod tests {
         let mut late_gram = gram;
         late_gram.attested_timestamp = fiat_terms.expiry_timestamp + 1;
         assert_eq!(late_gram.verify_against_terms(&fiat_terms), Err(InterchainError::FillAfterExpiry));
+
+        // C2 async race negative test:
+        // 1. Direct 1-phase reclaim on an OPEN escrow is rejected (`RefundNotRequested`).
+        // 2. Maker opens Phase-1 `request_origin_refund` after `expiry + grace`.
+        // 3. Early Phase-2 `finalize_origin_refund` during challenge window is rejected.
+        // 4. In-flight pre-expiry target fill arrives during challenge window and settles solver!
+        // 5. Maker's subsequent `finalize_origin_refund` after challenge window fails (`IntentNotOpen`)!
+        let mut race_terms = terms;
+        race_terms.origin_nullifier = [0x99; 32];
+        race_terms.nonce = [0x88; 32];
+        let race_id = verifier.escrow_on_origin(race_terms, 1_700_000_000).unwrap();
+        let req_ts = race_terms.expiry_timestamp + 7_201;
+        assert_eq!(
+            verifier.finalize_origin_refund(&race_terms, req_ts),
+            Err(InterchainError::RefundNotRequested)
+        );
+        let challenge_dl = verifier.request_origin_refund(&race_terms, req_ts).unwrap();
+        assert_eq!(challenge_dl, req_ts + 7_200);
+        assert_eq!(
+            verifier.finalize_origin_refund(&race_terms, challenge_dl),
+            Err(InterchainError::RefundChallengeWindowOpen)
+        );
+        // Delayed target fill arrives during the challenge window and preempts the pending refund!
+        let mut race_claim = EvmOutboxPayoutClaim {
+            spine_scope,
+            outbox_root: [0u8; 32],
+            target_chain_scope: evm_scope,
+            intent_id: race_id,
+            fill_key: race_terms.fill_key(),
+            asset: INTERCHAIN_NATIVE_ASSET,
+            recipient: [0x50; 20],
+            amount: 0,
+            payout_nonce: [0xD2; 32],
+            fill_timestamp: 1_700_001_500, // strictly <= expiry
+            drglink_bus_commit48: bus_commit48,
+        };
+        let race_leaf = race_claim.leaf_hash();
+        let race_outbox = evm_merkle_node_hash(&race_leaf, &sib);
+        race_claim.outbox_root = race_outbox;
+        let race_tip = EvmSpineTipFields {
+            height: 2,
+            prev_tip_root: tip.tip_root,
+            tip_root: [0u8; 32],
+            outbox_root: race_outbox,
+            nft_root: [0x13; 32],
+            receipts_commitment: [0x35; 32],
+            lane_vk_commitment: [0x57; 32],
+            prev_agent_state_root: [0x9A; 32],
+            agent_state_root: [0x9B; 32],
+            payouts_total: 0,
+            outbox_count: 1001,
+            batch_count: 1001,
+        }
+        .with_computed_root();
+        verifier.record_finalized_tip(&race_tip).unwrap();
+        verifier
+            .settle_origin_escrow_via_spine(&race_terms, &race_claim, 0, &[sib])
+            .expect("in-flight target fill during refund challenge window must settle solver");
+        assert_eq!(
+            verifier.finalize_origin_refund(&race_terms, challenge_dl + 1),
+            Err(InterchainError::IntentNotOpen),
+            "maker refund must remain permanently blocked after solver settlement"
+        );
     }
 }

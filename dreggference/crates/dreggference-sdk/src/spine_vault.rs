@@ -22,10 +22,12 @@ use dreggference_wire::spine_outbox::{
 };
 use dreggference_wire::spine_vault::{
     encode_assert_tip, encode_challenge, encode_claim_outbox, encode_respond_object, ix,
-    outbox_rail, DepositDomainInflowArgs, FaultKind, InitSpineVaultArgs, ObjectLaneAnswer,
-    OutboxPayoutClaim, SettleSpineTipVerifiedArgs, SpineOutboxAppend, SpineTipFields,
-    SpineVaultRules, SEED_SPINE_CHALLENGE, SEED_SPINE_DOMAIN_CAP, SEED_SPINE_PAYOUT_NF,
-    SEED_SPINE_TIP, SEED_ZK_SPINE_VAULT,
+    outbox_rail, DepositDomainInflowArgs, ExecuteAnchorcallSolArgs, FaultKind,
+    FulfillPowercallArgs, InitSpineVaultArgs, ObjectLaneAnswer, OutboxPayoutClaim,
+    PowercallConsumePortArgs, PowercallSendAsyncArgs, SettleSpineTipVerifiedArgs,
+    SpineOutboxAppend, SpineTipFields, SpineVaultRules, SEED_POWERCALL_ASYNC, SEED_POWERCALL_PORT,
+    SEED_SPINE_CHALLENGE, SEED_SPINE_DOMAIN_CAP, SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP,
+    SEED_ZK_SPINE_VAULT,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -257,7 +259,7 @@ pub fn ix_close_spine_challenge(program: &Address, d: &SpineDispute) -> Instruct
     )
 }
 
-/// `FINALIZE_SPINE_TIP`: anyone, after the window with no open challenge.
+/// `FINALIZE_SPINE_TIP` for a zero-payout tip: anyone, after the window with no open challenge.
 pub fn ix_finalize_spine_tip(program: &Address, vault: &Address, tip: &Address, asserter: &Address) -> Instruction {
     instruction(
         program,
@@ -266,6 +268,28 @@ pub fn ix_finalize_spine_tip(program: &Address, vault: &Address, tip: &Address, 
             AccountMeta::new(*vault, false),
             AccountMeta::new(*tip, false),
             AccountMeta::new(*asserter, false),
+        ],
+    )
+}
+
+/// `FINALIZE_SPINE_TIP` for a paying optimistic tip (`H3`): attaches the originating domain's
+/// pessimistic `DomainBalanceSheet` PDA (`source_domain_id`) to enforce per-domain outflow caps.
+pub fn ix_finalize_spine_tip_with_domain_cap(
+    program: &Address,
+    vault: &Address,
+    tip: &Address,
+    asserter: &Address,
+    source_domain_id: u64,
+) -> Instruction {
+    let cap = spine_domain_cap_pda(program, vault, source_domain_id, &[0u8; 32]).0;
+    instruction(
+        program,
+        vec![ix::FINALIZE_SPINE_TIP],
+        vec![
+            AccountMeta::new(*vault, false),
+            AccountMeta::new(*tip, false),
+            AccountMeta::new(*asserter, false),
+            AccountMeta::new(cap, false),
         ],
     )
 }
@@ -340,6 +364,160 @@ pub fn ix_settle_spine_tip_verified(
         metas.push(AccountMeta::new(cap, false));
     }
     instruction(program, args.encode().to_vec(), metas)
+}
+
+/// `SETTLE_SPINE_TIP_VERIFIED` (`91`) in paired `PikkuFoldAccum + VerifiedTipCircuit` mode (`C3`):
+/// appends the verified whole-tip transition stage account `tip_validity_stage`.
+pub fn ix_settle_spine_tip_verified_paired(
+    program: &Address,
+    settler: &Address,
+    pkf_stage: &Address,
+    tip_validity_stage: &Address,
+    vault: &Address,
+    verifier: &Address,
+    args: &SettleSpineTipVerifiedArgs,
+) -> Instruction {
+    let mut metas = vec![
+        AccountMeta::new(*settler, true),
+        AccountMeta::new(*pkf_stage, false),
+        AccountMeta::new(*vault, false),
+        AccountMeta::new_readonly(*verifier, false),
+    ];
+    if args.fields.payouts_total > 0 {
+        let cap = spine_domain_cap_pda(program, vault, args.source_domain_id, &[0u8; 32]).0;
+        metas.push(AccountMeta::new(cap, false));
+    }
+    metas.push(AccountMeta::new(*tip_validity_stage, false));
+    instruction(program, args.encode().to_vec(), metas)
+}
+
+/// PDA `[SEED_POWERCALL_PORT, vault, port_key]` (`DRGPCP01`).
+pub fn powercall_port_pda(program: &Address, vault: &Address, port_key: &[u8; 32]) -> (Address, u8) {
+    Address::find_program_address(&[SEED_POWERCALL_PORT, vault.as_ref(), port_key], program)
+}
+
+/// PDA `[SEED_POWERCALL_ASYNC, vault, soon_id_le8]` (`DRGPCA01`).
+pub fn powercall_async_pda(program: &Address, vault: &Address, soon_id: u64) -> (Address, u8) {
+    Address::find_program_address(
+        &[SEED_POWERCALL_ASYNC, vault.as_ref(), &soon_id.to_le_bytes()],
+        program,
+    )
+}
+
+/// `POWERCALL_CONSUME_PORT` (`104`) instruction builder.
+pub fn ix_powercall_consume_port(
+    program: &Address,
+    caller: &Address,
+    zk_stage: &Address,
+    vault: &Address,
+    verifier: &Address,
+    args: &PowercallConsumePortArgs,
+) -> Option<Instruction> {
+    let port_key = args.port_key(vault.as_array()).ok()?;
+    let port_nf = powercall_port_pda(program, vault, &port_key).0;
+    Some(instruction(
+        program,
+        args.encode().to_vec(),
+        vec![
+            AccountMeta::new(*caller, true),
+            AccountMeta::new(*zk_stage, false),
+            AccountMeta::new_readonly(*vault, false),
+            AccountMeta::new(port_nf, false),
+            AccountMeta::new_readonly(*verifier, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    ))
+}
+
+/// `POWERCALL_SEND_ASYNC` (`105`) instruction builder.
+pub fn ix_powercall_send_async(
+    program: &Address,
+    caller: &Address,
+    vault: &Address,
+    args: &PowercallSendAsyncArgs,
+) -> Instruction {
+    let escrow = powercall_async_pda(program, vault, args.soon_id).0;
+    instruction(
+        program,
+        args.encode().to_vec(),
+        vec![
+            AccountMeta::new(*caller, true),
+            AccountMeta::new_readonly(*vault, false),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    )
+}
+
+/// `FULFILL_POWERCALL` (`106`) instruction builder.
+pub fn ix_fulfill_powercall(
+    program: &Address,
+    fulfiller: &Address,
+    zk_stage: &Address,
+    vault: &Address,
+    callback_recipient: &Address,
+    verifier: &Address,
+    args: &FulfillPowercallArgs,
+) -> Instruction {
+    let escrow = powercall_async_pda(program, vault, args.soon_id).0;
+    instruction(
+        program,
+        args.encode().to_vec(),
+        vec![
+            AccountMeta::new(*fulfiller, true),
+            AccountMeta::new(*zk_stage, false),
+            AccountMeta::new_readonly(*vault, false),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new(*callback_recipient, false),
+            AccountMeta::new_readonly(*verifier, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    )
+}
+
+/// `REFUND_EXPIRED_POWERCALL` (`107`) instruction builder.
+pub fn ix_refund_expired_powercall(
+    program: &Address,
+    vault: &Address,
+    soon_id: u64,
+    caller: &Address,
+) -> Instruction {
+    let escrow = powercall_async_pda(program, vault, soon_id).0;
+    instruction(
+        program,
+        vec![ix::REFUND_EXPIRED_POWERCALL],
+        vec![
+            AccountMeta::new_readonly(*vault, false),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new(*caller, false),
+        ],
+    )
+}
+
+/// `EXECUTE_ANCHORCALL` (`108`) instruction builder.
+pub fn ix_execute_anchorcall(
+    program: &Address,
+    relayer: &Address,
+    zk_stage: &Address,
+    vault: &Address,
+    recipient: &Address,
+    verifier: &Address,
+    args: &ExecuteAnchorcallSolArgs,
+) -> Instruction {
+    let nf_marker = spine_payout_nf_pda(program, vault, &args.nullifier).0;
+    instruction(
+        program,
+        args.encode().to_vec(),
+        vec![
+            AccountMeta::new(*relayer, true),
+            AccountMeta::new(*zk_stage, false),
+            AccountMeta::new(*vault, false),
+            AccountMeta::new(nf_marker, false),
+            AccountMeta::new(*recipient, false),
+            AccountMeta::new_readonly(*verifier, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    )
 }
 
 /// The transactions that stage `payload` in the fresh evidence account `evidence` (a keypair

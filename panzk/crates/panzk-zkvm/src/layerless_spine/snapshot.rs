@@ -204,14 +204,24 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             put_u32(&mut out, *height);
             out.extend_from_slice(peak);
         }
-        put_tree(&mut out, &self.nft_tree);
-        put_u64(&mut out, self.mortal_ring.current_era);
-        put_u64(&mut out, self.mortal_ring.max_window);
-        put_u64(&mut out, self.mortal_ring.bucket_stride);
-        put_u64(&mut out, self.mortal_ring.nft_depth as u64);
-        count(&mut out, self.mortal_ring.buckets.len());
-        for (expiry, tree) in &self.mortal_ring.buckets {
-            put_u64(&mut out, *expiry);
+        let prover_tree = self.prover_nft_mirror.as_ref().ok_or(SpinedError::Malformed(
+            "stateless host cannot serialize full eternal SortedGapTree snapshot",
+        ))?;
+        put_tree(&mut out, prover_tree);
+        put_u64(&mut out, self.nullifier_validator.current_era());
+        put_u64(&mut out, self.nullifier_validator.max_window());
+        put_u64(&mut out, self.nullifier_validator.bucket_stride());
+        put_u64(&mut out, self.nullifier_validator.mortal_wheel().nft_depth() as u64);
+        let mut live_buckets: Vec<(u64, &SortedGapTree)> = self
+            .nullifier_validator
+            .mortal_wheel()
+            .iter_live_buckets()
+            .filter_map(|b| Some((b.expiry_era.checked_sub(1)?, &b.tree)))
+            .collect();
+        live_buckets.sort_by_key(|(exp, _)| *exp);
+        count(&mut out, live_buckets.len());
+        for (expiry, tree) in live_buckets {
+            put_u64(&mut out, expiry);
             put_tree(&mut out, tree);
         }
         put_blob(&mut out, &self.dpwt_chain.snapshot_bytes());
@@ -317,19 +327,26 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                 return Err(SpinedError::Malformed("expired or duplicate mortal bucket"));
             }
         }
-        let mortal_ring = MortalNullifierRing {
-            current_era,
-            max_window,
-            bucket_stride,
-            nft_depth: mortal_depth,
-            buckets,
-        };
         if current_era != state.era_ring.era
             || max_window != params.mortal_window_eras
             || bucket_stride != params.mortal_bucket_stride
             || mortal_depth != params.nft_depth
-            || mortal_ring.commit() != state.mortal_ring
         {
+            return Err(SpinedError::Malformed(
+                "mortal ring differs from consensus state",
+            ));
+        }
+        let nullifier_validator = StatelessSpineNullifierValidator::from_verified_snapshot(
+            current_era,
+            max_window,
+            bucket_stride,
+            mortal_depth,
+            nft_tree.root(),
+            nft_tree.next_free_idx(),
+            buckets,
+        )
+        .map_err(|_| SpinedError::Malformed("invalid stateless nullifier validator snapshot"))?;
+        if nullifier_validator.mortal_ring_commit() != state.mortal_ring {
             return Err(SpinedError::Malformed(
                 "mortal ring differs from consensus state",
             ));
@@ -420,8 +437,8 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             params,
             state,
             tct,
-            nft_tree,
-            mortal_ring,
+            nullifier_validator,
+            prover_nft_mirror: Some(nft_tree),
             dpwt_chain,
             workers,
             validator_now_ms: base.validator_now_ms,

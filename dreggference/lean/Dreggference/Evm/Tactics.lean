@@ -1659,6 +1659,341 @@ theorem requireTMutexZero_halts_when_locked (fns : Array EvmFn) (ctx : Jaune.Cal
                             | cont _ => rw [hEvR] at hRev; exact False.elim hRev
                             | halt out => rw [hEvR] at hRev; exact hRev
 
+/-! ### Overflow-Sentinel Frame & Halt Preservation (`W5_08 #2`) -/
+
+theorem allocatorOverflowSentinel_worldPure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} :
+    EvmWorldPure fns ctx rank hidden Elab.allocatorOverflowSentinel := by
+  intro s
+  have hNone : primOpToNextOp (.coreOp 0xfe) = none := by decide
+  simp [Elab.allocatorOverflowSentinel, evalStmt, evalPrimOp, hNone, exitState,
+    padHiddenStack, setStateStack]
+
+theorem allocatorOverflowSentinel_halts {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {P : Jaune.Frame.State → Prop} :
+    EvmHaltsWhen fns ctx rank hidden P IsRevertOrHalt Elab.allocatorOverflowSentinel := by
+  intro s _
+  have hNone : primOpToNextOp (.coreOp 0xfe) = none := by decide
+  simp [Elab.allocatorOverflowSentinel, evalStmt, evalPrimOp, hNone, IsRevertOrHalt]
+
+theorem ite_worldPure_sentinel {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {c : Bool} {s1 : EvmStmt}
+    (h1 : EvmWorldPure fns ctx rank hidden s1) :
+    EvmWorldPure fns ctx rank hidden (if c = true then s1 else Elab.allocatorOverflowSentinel) := by
+  cases c
+  · exact allocatorOverflowSentinel_worldPure
+  · exact h1
+
+theorem ite_storagePure_sentinel {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {c : Bool} {s1 : EvmStmt}
+    (h1 : EvmStoragePure fns ctx rank hidden s1) :
+    EvmStoragePure fns ctx rank hidden (if c = true then s1 else Elab.allocatorOverflowSentinel) := by
+  cases c
+  · exact allocatorOverflowSentinel_worldPure.toStoragePure
+  · exact h1
+
+theorem ite_tstoragePure_sentinel {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {c : Bool} {s1 : EvmStmt}
+    (h1 : EvmTStoragePure fns ctx rank hidden s1) :
+    EvmTStoragePure fns ctx rank hidden (if c = true then s1 else Elab.allocatorOverflowSentinel) := by
+  cases c
+  · exact allocatorOverflowSentinel_worldPure.toTStoragePure
+  · exact h1
+
+theorem ite_haltsWhen_sentinel {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {P : Jaune.Frame.State → Prop} {c : Bool} {s1 : EvmStmt}
+    (h1 : EvmHaltsWhen fns ctx rank hidden P IsRevertOrHalt s1) :
+    EvmHaltsWhen fns ctx rank hidden P IsRevertOrHalt
+      (if c = true then s1 else Elab.allocatorOverflowSentinel) := by
+  cases c
+  · exact allocatorOverflowSentinel_halts
+  · exact h1
+
+theorem runEntrypoint_worldPure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {m : Elab.EvmBuildM Unit}
+    (h : EvmWorldPure fns ctx rank hidden
+      (EvmDsl.seqList (m.run Elab.EvmBuildState.entrypoint).2.stmts)) :
+    EvmWorldPure fns ctx rank hidden (Elab.runEntrypoint m) := by
+  unfold Elab.runEntrypoint; exact ite_worldPure_sentinel h
+
+theorem runEntrypoint_storagePure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {m : Elab.EvmBuildM Unit}
+    (h : EvmStoragePure fns ctx rank hidden
+      (EvmDsl.seqList (m.run Elab.EvmBuildState.entrypoint).2.stmts)) :
+    EvmStoragePure fns ctx rank hidden (Elab.runEntrypoint m) := by
+  unfold Elab.runEntrypoint; exact ite_storagePure_sentinel h
+
+theorem runEntrypoint_tstoragePure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {m : Elab.EvmBuildM Unit}
+    (h : EvmTStoragePure fns ctx rank hidden
+      (EvmDsl.seqList (m.run Elab.EvmBuildState.entrypoint).2.stmts)) :
+    EvmTStoragePure fns ctx rank hidden (Elab.runEntrypoint m) := by
+  unfold Elab.runEntrypoint; exact ite_tstoragePure_sentinel h
+
+theorem runEntrypoint_haltsWhen {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {P : Jaune.Frame.State → Prop} {m : Elab.EvmBuildM Unit}
+    (h : EvmHaltsWhen fns ctx rank hidden P IsRevertOrHalt
+      (EvmDsl.seqList (m.run Elab.EvmBuildState.entrypoint).2.stmts)) :
+    EvmHaltsWhen fns ctx rank hidden P IsRevertOrHalt (Elab.runEntrypoint m) := by
+  unfold Elab.runEntrypoint; exact ite_haltsWhen_sentinel h
+
+theorem runSubroutine_worldPure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {name : String} {m : Elab.EvmBuildM Unit}
+    (h : EvmWorldPure fns ctx rank hidden
+      (EvmDsl.seqList (m.run Elab.EvmBuildState.subroutine).2.stmts)) :
+    EvmWorldPure fns ctx rank hidden (Elab.runSubroutine name m).body := by
+  unfold Elab.runSubroutine; exact ite_worldPure_sentinel h
+
+theorem runSubroutine_storagePure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {name : String} {m : Elab.EvmBuildM Unit}
+    (h : EvmStoragePure fns ctx rank hidden
+      (EvmDsl.seqList (m.run Elab.EvmBuildState.subroutine).2.stmts)) :
+    EvmStoragePure fns ctx rank hidden (Elab.runSubroutine name m).body := by
+  unfold Elab.runSubroutine; exact ite_storagePure_sentinel h
+
+theorem runSubroutine_tstoragePure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {name : String} {m : Elab.EvmBuildM Unit}
+    (h : EvmTStoragePure fns ctx rank hidden
+      (EvmDsl.seqList (m.run Elab.EvmBuildState.subroutine).2.stmts)) :
+    EvmTStoragePure fns ctx rank hidden (Elab.runSubroutine name m).body := by
+  unfold Elab.runSubroutine; exact ite_tstoragePure_sentinel h
+
+theorem runSubroutine_haltsWhen {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {P : Jaune.Frame.State → Prop} {name : String} {m : Elab.EvmBuildM Unit}
+    (h : EvmHaltsWhen fns ctx rank hidden P IsRevertOrHalt
+      (EvmDsl.seqList (m.run Elab.EvmBuildState.subroutine).2.stmts)) :
+    EvmHaltsWhen fns ctx rank hidden P IsRevertOrHalt (Elab.runSubroutine name m).body := by
+  unfold Elab.runSubroutine; exact ite_haltsWhen_sentinel h
+
+theorem runExpr_worldPure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {m : Elab.EvmExprM}
+    (h : EvmWorldPure fns ctx rank hidden (m.run Elab.EvmBuildState.entrypoint).1) :
+    EvmWorldPure fns ctx rank hidden (Elab.runExpr m) := by
+  unfold Elab.runExpr; exact ite_worldPure_sentinel h
+
+theorem runExpr_storagePure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {m : Elab.EvmExprM}
+    (h : EvmStoragePure fns ctx rank hidden (m.run Elab.EvmBuildState.entrypoint).1) :
+    EvmStoragePure fns ctx rank hidden (Elab.runExpr m) := by
+  unfold Elab.runExpr; exact ite_storagePure_sentinel h
+
+theorem runExpr_tstoragePure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {m : Elab.EvmExprM}
+    (h : EvmTStoragePure fns ctx rank hidden (m.run Elab.EvmBuildState.entrypoint).1) :
+    EvmTStoragePure fns ctx rank hidden (Elab.runExpr m) := by
+  unfold Elab.runExpr; exact ite_tstoragePure_sentinel h
+
+theorem projPure_seqList_all {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    {xs : List EvmStmt} (h : ∀ s ∈ xs, EvmProjPure proj fns ctx rank hidden s) :
+    EvmProjPure proj fns ctx rank hidden (EvmDsl.seqList xs) := by
+  induction xs with
+  | nil => exact projPure_skip
+  | cons x xs ih =>
+    cases xs with
+    | nil => exact h x (List.mem_cons_self ..)
+    | cons y ys =>
+      exact projPure_seq (h x (List.mem_cons_self ..))
+        (ih fun s hs => h s (List.mem_cons_of_mem _ hs))
+
+theorem all_mem_nil {α : Type} {P : α → Prop} : ∀ x ∈ ([] : List α), P x := by
+  intro _ h; cases h
+
+theorem all_mem_cons {α : Type} {P : α → Prop} {x : α} {xs : List α}
+    (hx : P x) (hxs : ∀ y ∈ xs, P y) : ∀ y ∈ x :: xs, P y := by
+  intro y hy
+  simp only [List.mem_cons] at hy
+  rcases hy with rfl | hy
+  · exact hx
+  · exact hxs y hy
+
+theorem writeAsciiChunksAux_worldPure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {fuel off : Nat} {bs : List UInt8} :
+    ∀ s ∈ EvmDsl.writeAsciiChunksAux fuel off bs, EvmWorldPure fns ctx rank hidden s := by
+  induction fuel generalizing off bs with
+  | zero => intro s hs; cases hs
+  | succ fuel ih =>
+    unfold EvmDsl.writeAsciiChunksAux
+    cases bs with
+    | nil => intro s hs; cases hs
+    | cons b rest =>
+      intro s hs
+      simp only [List.mem_cons] at hs
+      rcases hs with rfl | hTail
+      · unfold EvmDsl.mstore EvmDsl.seqList
+        exact projPure_seq (projPure_pushWord _)
+          (projPure_seq (projPure_pushNat _) (projPure_prim_world (by decide)))
+      · exact ih s hTail
+
+/-- Embedded expression purity predicate for `EvmDsl.PackedField`. -/
+def PackedField.ProjPure {α : Type} (proj : Jaune.World → α)
+    (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hidden : Nat) :
+    EvmDsl.PackedField → Prop
+  | .ascii _ => True
+  | .b32 e   => EvmProjPure proj fns ctx rank hidden e
+  | .b24 e   => EvmProjPure proj fns ctx rank hidden e
+  | .b16 e   => EvmProjPure proj fns ctx rank hidden e
+  | .addr e  => EvmProjPure proj fns ctx rank hidden e
+  | .u128 e  => EvmProjPure proj fns ctx rank hidden e
+  | .u64 e   => EvmProjPure proj fns ctx rank hidden e
+  | .u32 e   => EvmProjPure proj fns ctx rank hidden e
+
+private theorem eKeccakPackedAt_projPure_gen {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    (hLift : ∀ s, EvmWorldPure fns ctx rank hidden s → EvmProjPure proj fns ctx rank hidden s)
+    (bufBase : Nat) (fields : List EvmDsl.PackedField)
+    (hFields : ∀ f ∈ fields, PackedField.ProjPure proj fns ctx rank hidden f) :
+    EvmProjPure proj fns ctx rank hidden (EvmDsl.eKeccakPackedAt bufBase fields) := by
+  unfold EvmDsl.eKeccakPackedAt
+  have hMstore : ∀ (off : Nat) (e : EvmStmt),
+      EvmProjPure proj fns ctx rank hidden e →
+      EvmProjPure proj fns ctx rank hidden (EvmDsl.mstore (EvmDsl.pushNat off) e) := by
+    intro off e he
+    unfold EvmDsl.mstore EvmDsl.seqList
+    exact projPure_seq he (projPure_seq (projPure_pushNat off) (hLift _ (projPure_prim_world (by decide))))
+  have hShl : ∀ (e : EvmStmt) (n : Nat),
+      EvmProjPure proj fns ctx rank hidden e →
+      EvmProjPure proj fns ctx rank hidden (EvmDsl.eShl e (EvmDsl.pushNat n)) := by
+    intro e n he
+    unfold EvmDsl.eShl EvmDsl.seqList
+    exact projPure_seq he (projPure_seq (projPure_pushNat n) (hLift _ (projPure_prim_world (by decide))))
+  have hFold : ∀ (fs : List EvmDsl.PackedField) (acc : List EvmStmt × Nat),
+      (∀ s ∈ acc.1, EvmProjPure proj fns ctx rank hidden s) →
+      (∀ f ∈ fs, PackedField.ProjPure proj fns ctx rank hidden f) →
+      ∀ s ∈ (fs.foldl (fun (acc : List EvmStmt × Nat) (f : EvmDsl.PackedField) =>
+        let (revStmts, curOff) := acc
+        match f with
+        | .ascii tag =>
+          let bs := asciiBytes tag
+          let chunks := EvmDsl.writeAsciiChunksAux bs.length (bufBase + curOff) bs
+          (chunks.reverse ++ revStmts, curOff + bs.length)
+        | .b32 e  => (EvmDsl.mstore (EvmDsl.pushNat (bufBase + curOff)) e :: revStmts, curOff + 32)
+        | .b24 e  => (EvmDsl.mstore (EvmDsl.pushNat (bufBase + curOff)) e :: revStmts, curOff + 24)
+        | .b16 e  => (EvmDsl.mstore (EvmDsl.pushNat (bufBase + curOff)) e :: revStmts, curOff + 16)
+        | .addr e => (EvmDsl.mstore (EvmDsl.pushNat (bufBase + curOff)) (EvmDsl.eShl e (EvmDsl.pushNat 96)) :: revStmts, curOff + 20)
+        | .u128 e => (EvmDsl.mstore (EvmDsl.pushNat (bufBase + curOff)) (EvmDsl.eShl e (EvmDsl.pushNat 128)) :: revStmts, curOff + 16)
+        | .u64 e  => (EvmDsl.mstore (EvmDsl.pushNat (bufBase + curOff)) (EvmDsl.eShl e (EvmDsl.pushNat 192)) :: revStmts, curOff + 8)
+        | .u32 e  => (EvmDsl.mstore (EvmDsl.pushNat (bufBase + curOff)) (EvmDsl.eShl e (EvmDsl.pushNat 224)) :: revStmts, curOff + 4))
+        acc).1, EvmProjPure proj fns ctx rank hidden s := by
+    intro fs
+    induction fs with
+    | nil => intro acc hAcc _; exact hAcc
+    | cons f fs ih =>
+      intro acc hAcc hFs
+      rcases acc with ⟨revStmts, curOff⟩
+      have hf := hFs f (List.mem_cons_self ..)
+      have hTail := fun x hx => hFs x (List.mem_cons_of_mem _ hx)
+      cases f with
+      | ascii tag =>
+        apply ih _ _ hTail
+        intro s hs
+        rw [List.mem_append, List.mem_reverse] at hs
+        rcases hs with hs | hs
+        · exact hLift s (writeAsciiChunksAux_worldPure s hs)
+        · exact hAcc s hs
+      | b32 e => exact ih _ (all_mem_cons (hMstore _ e hf) hAcc) hTail
+      | b24 e => exact ih _ (all_mem_cons (hMstore _ e hf) hAcc) hTail
+      | b16 e => exact ih _ (all_mem_cons (hMstore _ e hf) hAcc) hTail
+      | addr e => exact ih _ (all_mem_cons (hMstore _ _ (hShl e 96 hf)) hAcc) hTail
+      | u128 e => exact ih _ (all_mem_cons (hMstore _ _ (hShl e 128 hf)) hAcc) hTail
+      | u64 e => exact ih _ (all_mem_cons (hMstore _ _ (hShl e 192 hf)) hAcc) hTail
+      | u32 e => exact ih _ (all_mem_cons (hMstore _ _ (hShl e 224 hf)) hAcc) hTail
+  have hWrites := hFold fields ([], 0) all_mem_nil hFields
+  apply projPure_seqList_all
+  intro s hs
+  rw [List.mem_append, List.mem_reverse, List.mem_singleton] at hs
+  rcases hs with hs | rfl
+  · exact hWrites s hs
+  · unfold EvmDsl.eKeccakMem EvmDsl.seqList
+    exact projPure_seq (projPure_pushNat _)
+      (projPure_seq (projPure_pushNat _) (hLift _ (projPure_prim_world (by decide))))
+
+theorem eKeccakPackedAt_worldPure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {bufBase : Nat} {fields : List EvmDsl.PackedField}
+    (hFields : ∀ f ∈ fields, PackedField.ProjPure id fns ctx rank hidden f) :
+    EvmWorldPure fns ctx rank hidden (EvmDsl.eKeccakPackedAt bufBase fields) :=
+  eKeccakPackedAt_projPure_gen (fun _ h => h) bufBase fields hFields
+
+theorem eKeccakPackedAt_storagePure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {bufBase : Nat} {fields : List EvmDsl.PackedField}
+    (hFields : ∀ f ∈ fields, PackedField.ProjPure Jaune.World.state fns ctx rank hidden f) :
+    EvmStoragePure fns ctx rank hidden (EvmDsl.eKeccakPackedAt bufBase fields) :=
+  eKeccakPackedAt_projPure_gen (fun _ h => h.toStoragePure) bufBase fields hFields
+
+theorem eKeccakPackedAt_tstoragePure {fns : Array EvmFn} {ctx : Jaune.CallContext}
+    {rank hidden : Nat} {bufBase : Nat} {fields : List EvmDsl.PackedField}
+    (hFields : ∀ f ∈ fields, PackedField.ProjPure Jaune.World.transientStorage fns ctx rank hidden f) :
+    EvmTStoragePure fns ctx rank hidden (EvmDsl.eKeccakPackedAt bufBase fields) :=
+  eKeccakPackedAt_projPure_gen (fun _ h => h.toTStoragePure) bufBase fields hFields
+
+theorem packedFields_nil {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat} :
+    ∀ f ∈ ([] : List EvmDsl.PackedField), PackedField.ProjPure proj fns ctx rank hidden f :=
+  all_mem_nil
+
+theorem packedFields_cons_ascii {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    {tag : String} {fs : List EvmDsl.PackedField}
+    (hfs : ∀ f ∈ fs, PackedField.ProjPure proj fns ctx rank hidden f) :
+    ∀ f ∈ (EvmDsl.PackedField.ascii tag :: fs), PackedField.ProjPure proj fns ctx rank hidden f :=
+  all_mem_cons trivial hfs
+
+theorem packedFields_cons_b32 {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    {e : EvmStmt} {fs : List EvmDsl.PackedField}
+    (he : EvmProjPure proj fns ctx rank hidden e)
+    (hfs : ∀ f ∈ fs, PackedField.ProjPure proj fns ctx rank hidden f) :
+    ∀ f ∈ (EvmDsl.PackedField.b32 e :: fs), PackedField.ProjPure proj fns ctx rank hidden f :=
+  all_mem_cons he hfs
+
+theorem packedFields_cons_b24 {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    {e : EvmStmt} {fs : List EvmDsl.PackedField}
+    (he : EvmProjPure proj fns ctx rank hidden e)
+    (hfs : ∀ f ∈ fs, PackedField.ProjPure proj fns ctx rank hidden f) :
+    ∀ f ∈ (EvmDsl.PackedField.b24 e :: fs), PackedField.ProjPure proj fns ctx rank hidden f :=
+  all_mem_cons he hfs
+
+theorem packedFields_cons_b16 {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    {e : EvmStmt} {fs : List EvmDsl.PackedField}
+    (he : EvmProjPure proj fns ctx rank hidden e)
+    (hfs : ∀ f ∈ fs, PackedField.ProjPure proj fns ctx rank hidden f) :
+    ∀ f ∈ (EvmDsl.PackedField.b16 e :: fs), PackedField.ProjPure proj fns ctx rank hidden f :=
+  all_mem_cons he hfs
+
+theorem packedFields_cons_addr {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    {e : EvmStmt} {fs : List EvmDsl.PackedField}
+    (he : EvmProjPure proj fns ctx rank hidden e)
+    (hfs : ∀ f ∈ fs, PackedField.ProjPure proj fns ctx rank hidden f) :
+    ∀ f ∈ (EvmDsl.PackedField.addr e :: fs), PackedField.ProjPure proj fns ctx rank hidden f :=
+  all_mem_cons he hfs
+
+theorem packedFields_cons_u128 {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    {e : EvmStmt} {fs : List EvmDsl.PackedField}
+    (he : EvmProjPure proj fns ctx rank hidden e)
+    (hfs : ∀ f ∈ fs, PackedField.ProjPure proj fns ctx rank hidden f) :
+    ∀ f ∈ (EvmDsl.PackedField.u128 e :: fs), PackedField.ProjPure proj fns ctx rank hidden f :=
+  all_mem_cons he hfs
+
+theorem packedFields_cons_u64 {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    {e : EvmStmt} {fs : List EvmDsl.PackedField}
+    (he : EvmProjPure proj fns ctx rank hidden e)
+    (hfs : ∀ f ∈ fs, PackedField.ProjPure proj fns ctx rank hidden f) :
+    ∀ f ∈ (EvmDsl.PackedField.u64 e :: fs), PackedField.ProjPure proj fns ctx rank hidden f :=
+  all_mem_cons he hfs
+
+theorem packedFields_cons_u32 {α : Type} {proj : Jaune.World → α}
+    {fns : Array EvmFn} {ctx : Jaune.CallContext} {rank hidden : Nat}
+    {e : EvmStmt} {fs : List EvmDsl.PackedField}
+    (he : EvmProjPure proj fns ctx rank hidden e)
+    (hfs : ∀ f ∈ fs, PackedField.ProjPure proj fns ctx rank hidden f) :
+    ∀ f ∈ (EvmDsl.PackedField.u32 e :: fs), PackedField.ProjPure proj fns ctx rank hidden f :=
+  all_mem_cons he hfs
+
 /-! ## 4. Lean 4 Proof Tactics (`evm_step`, `evm_vcgen`, `evm_frame`) -/
 
 /-- Helper syntax: normalize `Elab` monad builders (`evm_block` / `evm_fn` / `evm_expr`) down to
@@ -1667,7 +2002,6 @@ theorem requireTMutexZero_halts_when_locked (fns : Array EvmFn) (ctx : Jaune.Cal
 macro "evm_unfold_elab" : tactic =>
   `(tactic| (
     try simp only [
-      Elab.runEntrypoint, Elab.runSubroutine, Elab.runExpr,
       Elab.EvmBuildState.entrypoint, Elab.EvmBuildState.subroutine,
       Elab.emitM, Elab.allocVarM, Elab.letVarM, Elab.assignVarM,
       Elab.letAbiUintM, Elab.letAbiFixedBytesM, Elab.buildSubBlockM,
@@ -1690,7 +2024,8 @@ macro "evm_unfold_elab" : tactic =>
   ))
 
 /-- Helper syntax: normalize pure `EvmDsl` combinators down to core `EvmStmt` constructors while
-    keeping `pushWord` / `pushNat` / `pushU32` opaque (so `keccak256Word` is never reduced). -/
+    keeping `pushWord` / `pushNat` / `pushU32` / `eKeccakPackedAt` opaque (so `keccak256Word` and
+    `asciiBytes` are never reduced). -/
 macro "evm_unfold_dsl" : tactic =>
   `(tactic| (
     try simp only [
@@ -1701,7 +2036,7 @@ macro "evm_unfold_dsl" : tactic =>
       EvmDsl.sstore, EvmDsl.sstoreMap, EvmDsl.tstore, EvmDsl.tstoreMap,
       EvmDsl.eSload, EvmDsl.eSloadMap, EvmDsl.eTload, EvmDsl.eTloadMap,
       EvmDsl.eMapSlot, EvmDsl.eMapSlot2, EvmDsl.eMload, EvmDsl.eKeccakMem,
-      EvmDsl.eKeccakPacked, EvmDsl.eKeccakPackedAt,
+      EvmDsl.eKeccakPacked,
       EvmDsl.PackedField.byteLen, EvmDsl.eCalldataLoad, EvmDsl.eCallSelector,
       EvmDsl.eCallvalue, EvmDsl.eCaller, EvmDsl.eCalldataSize, EvmDsl.eAddress,
       EvmDsl.eChainId, EvmDsl.eTimestamp, EvmDsl.eSelfBalance, EvmDsl.eGas,
@@ -1720,6 +2055,17 @@ macro "evm_unfold_dsl" : tactic =>
     current goal (unfolding `Elab` / `EvmDsl` combinators while keeping `pushWord` opaque). -/
 macro "evm_step" : tactic =>
   `(tactic| (
+    try with_reducible apply runEntrypoint_haltsWhen
+    try with_reducible apply runSubroutine_haltsWhen
+    try with_reducible apply runEntrypoint_worldPure
+    try with_reducible apply runEntrypoint_storagePure
+    try with_reducible apply runEntrypoint_tstoragePure
+    try with_reducible apply runSubroutine_worldPure
+    try with_reducible apply runSubroutine_storagePure
+    try with_reducible apply runSubroutine_tstoragePure
+    try with_reducible apply runExpr_worldPure
+    try with_reducible apply runExpr_storagePure
+    try with_reducible apply runExpr_tstoragePure
     evm_unfold_elab
     first
       | exact hoare_skip (fun _ h => h)
@@ -1729,6 +2075,9 @@ macro "evm_step" : tactic =>
       | with_reducible apply haltsWhen_seq_left
       | with_reducible apply hoare_seq
       | with_reducible apply hoare_halt
+      | with_reducible apply eKeccakPackedAt_worldPure
+      | with_reducible apply eKeccakPackedAt_storagePure
+      | with_reducible apply eKeccakPackedAt_tstoragePure
       | with_reducible apply projPure_skip
       | with_reducible apply projPure_halt
       | with_reducible apply projPure_pushWord
@@ -1748,6 +2097,8 @@ macro "evm_step" : tactic =>
     guards, automatically discharging pure VCs and short-circuiting revert guards in milliseconds. -/
 macro "evm_vcgen" : tactic =>
   `(tactic| (
+    try with_reducible apply runEntrypoint_haltsWhen
+    try with_reducible apply runSubroutine_haltsWhen
     evm_unfold_elab
     repeat (first
       | assumption
@@ -1766,10 +2117,31 @@ macro "evm_frame" : tactic =>
   `(tactic| (
     first
       | (with_reducible apply jaune_run_worldPure; assumption; decide; assumption; assumption)
-      | (evm_unfold_elab
+      | (try with_reducible apply runEntrypoint_worldPure
+         try with_reducible apply runEntrypoint_storagePure
+         try with_reducible apply runEntrypoint_tstoragePure
+         try with_reducible apply runSubroutine_worldPure
+         try with_reducible apply runSubroutine_storagePure
+         try with_reducible apply runSubroutine_tstoragePure
+         try with_reducible apply runExpr_worldPure
+         try with_reducible apply runExpr_storagePure
+         try with_reducible apply runExpr_tstoragePure
+         evm_unfold_elab
          evm_unfold_dsl
          repeat (first
            | assumption
+           | with_reducible apply packedFields_nil
+           | with_reducible apply packedFields_cons_ascii
+           | with_reducible apply packedFields_cons_b32
+           | with_reducible apply packedFields_cons_b24
+           | with_reducible apply packedFields_cons_b16
+           | with_reducible apply packedFields_cons_addr
+           | with_reducible apply packedFields_cons_u128
+           | with_reducible apply packedFields_cons_u64
+           | with_reducible apply packedFields_cons_u32
+           | with_reducible apply eKeccakPackedAt_worldPure
+           | with_reducible apply eKeccakPackedAt_storagePure
+           | with_reducible apply eKeccakPackedAt_tstoragePure
            | with_reducible apply projPure_skip
            | with_reducible apply projPure_halt
            | with_reducible apply projPure_seq

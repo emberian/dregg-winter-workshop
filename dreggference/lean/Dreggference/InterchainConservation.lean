@@ -1303,6 +1303,330 @@ theorem tooth_two_domain_blast_radius_contained (chains : List Nat) :
   left
   simp [updateChainAsset]
 
+/-! ## 5. Asynchronous Independent-Chain 2-Phase Refund Challenge Model (`W5_09 C2`) -/
+
+/-- Origin-chain local escrow lifecycle with 2-phase refund challenge window (`W5_09 C2`). -/
+inductive AsyncEscrowStatus where
+  | open
+  | refundRequested (challengeDeadline : Nat)
+  | settledToSolver
+  | refundedToMaker
+  deriving DecidableEq, Repr
+
+/-- Independent asynchronous origin/target chain state:
+    - `originClock` and `targetClock` advance independently;
+    - origin chain observes ONLY `originEscrow` and `originFinalizedFills` (never `targetFills`!);
+    - target chain observes ONLY `targetFills` (never `originEscrow`!). -/
+structure AsyncCrossChainState where
+  intentId : Nat
+  expiry : Nat
+  gracePeriod : Nat
+  challengeWindow : Nat
+  originClock : Nat
+  targetClock : Nat
+  originEscrow : AsyncEscrowStatus
+  targetFills : List Nat          -- timestamps of target-chain fills (invisible to origin!)
+  originFinalizedFills : List Nat -- target fill timestamps relayed & finalized on origin
+  deriving DecidableEq, Repr
+
+/-- Naive 1-phase origin refund (only checks origin-local clock and origin-local finalized fills;
+    cannot see un-relayed `targetFills`!). -/
+def asyncNaive1PhaseRefund (st : AsyncCrossChainState) : Option AsyncCrossChainState :=
+  if st.originEscrow = .open ∧
+     st.expiry + st.gracePeriod < st.originClock ∧
+     st.originFinalizedFills = [] then
+    some { st with originEscrow := .refundedToMaker }
+  else none
+
+/-- Target-chain fill (checks ONLY target-local clock `targetClock ≤ expiry` and target-local
+    uniqueness; never inspects `originEscrow`!). -/
+def asyncTargetFill (st : AsyncCrossChainState) : Option AsyncCrossChainState :=
+  if st.targetClock ≤ st.expiry ∧ st.targetFills = [] then
+    some { st with targetFills := [st.targetClock] }
+  else none
+
+/-- Relay a target fill to origin-chain Spine finality. -/
+def asyncRelayFillToOrigin (st : AsyncCrossChainState) (ts : Nat) : Option AsyncCrossChainState :=
+  if ts ∈ st.targetFills ∧ ts ∉ st.originFinalizedFills then
+    some { st with originFinalizedFills := ts :: st.originFinalizedFills }
+  else none
+
+/-- **Phase 1 (`requestOriginRefund`)**: after `originClock > expiry + gracePeriod`, opens a refund
+    challenge window `[originClock, originClock + challengeWindow]` without releasing funds. -/
+def asyncRequestOriginRefund (st : AsyncCrossChainState) : Option AsyncCrossChainState :=
+  if st.originEscrow = .open ∧
+     st.expiry + st.gracePeriod < st.originClock ∧
+     st.originFinalizedFills = [] then
+    some { st with originEscrow := .refundRequested (st.originClock + st.challengeWindow) }
+  else none
+
+/-- **Origin solver settlement (`settleOriginViaSpine`)**: accepts BOTH `.open` AND
+    `.refundRequested _`, so an in-flight pre-expiry target fill arriving during the challenge
+    window preempts the pending refund and pays the solver! -/
+def asyncSettleOriginViaSpine (st : AsyncCrossChainState) (fillTs : Nat) :
+    Option AsyncCrossChainState :=
+  match st.originEscrow with
+  | .open | .refundRequested _ =>
+      if fillTs ∈ st.originFinalizedFills ∧ fillTs ≤ st.expiry then
+        some { st with originEscrow := .settledToSolver }
+      else none
+  | .settledToSolver | .refundedToMaker => none
+
+/-- **Phase 2 (`finalizeOriginRefund`)**: completes maker refund strictly after
+    `originClock > challengeDeadline` and ONLY if status is still `.refundRequested`. -/
+def asyncFinalizeOriginRefund (st : AsyncCrossChainState) : Option AsyncCrossChainState :=
+  match st.originEscrow with
+  | .refundRequested dl =>
+      if dl < st.originClock ∧ st.originFinalizedFills = [] then
+        some { st with originEscrow := .refundedToMaker }
+      else none
+  | _ => none
+
+/-- **Negative Async Race Tooth (`tooth_naive_1phase_refund_races_inflight_target_fill`):**
+Under naive 1-phase origin refund (without the 2-phase challenge window), a pre-expiry target fill
+(`targetClock = 900 ≤ expiry = 1000`) still in flight on the Spine coexists with a completed
+origin refund at `originClock = 1601 > 1000 + 600` (`originEscrow = .refundedToMaker` AND
+`targetFills = [900]`), causing solver fund loss! -/
+theorem tooth_naive_1phase_refund_races_inflight_target_fill :
+    let st0 : AsyncCrossChainState :=
+      { intentId := 7, expiry := 1000, gracePeriod := 600, challengeWindow := 600,
+        originClock := 1601, targetClock := 900, originEscrow := .open,
+        targetFills := [], originFinalizedFills := [] }
+    ∃ st1 st2 : AsyncCrossChainState,
+      asyncTargetFill st0 = some st1 ∧
+      asyncNaive1PhaseRefund st1 = some st2 ∧
+      st2.targetFills = [900] ∧
+      st2.originEscrow = .refundedToMaker := by
+  dsimp only
+  refine ⟨_, _, rfl, rfl, rfl, rfl⟩
+
+/-- **2-Phase Refund Challenge Safety Theorem (`async_2phase_refund_challenge_blocks_inflight_race`):**
+For ANY independent-chain state `st0` where an escrow is `.open` and no fill is finalized on origin
+yet:
+1. Direct 1-phase finalization is unconditionally refused (`asyncFinalizeOriginRefund st0 = none`);
+2. After a pre-expiry target fill (`targetClock ≤ expiry`) and Phase-1 `requestOriginRefund`
+   (at `originClock > expiry + gracePeriod`), early finalization during the challenge window
+   (`originClock' ≤ challengeDeadline`) is refused (`= none`);
+3. When the delayed target fill is relayed to origin during the challenge window,
+   `asyncSettleOriginViaSpine` SUCCEEDS even though status is `.refundRequested`, sets
+   `originEscrow = .settledToSolver`, and permanently blocks `asyncFinalizeOriginRefund` at EVERY
+   later origin clock `tLater`! -/
+theorem async_2phase_refund_challenge_blocks_inflight_race
+    (st0 : AsyncCrossChainState)
+    (hOpen : st0.originEscrow = .open)
+    (hNoTarget : st0.targetFills = [])
+    (hNoOrig : st0.originFinalizedFills = [])
+    (hTargetPre : st0.targetClock ≤ st0.expiry)
+    (hOrigPast : st0.expiry + st0.gracePeriod < st0.originClock) :
+    asyncFinalizeOriginRefund st0 = none ∧
+    ∃ stFill stReq stRel stSet : AsyncCrossChainState,
+      asyncTargetFill st0 = some stFill ∧
+      asyncRequestOriginRefund stFill = some stReq ∧
+      stReq.originEscrow = .refundRequested (st0.originClock + st0.challengeWindow) ∧
+      (∀ tEarly, tEarly ≤ st0.originClock + st0.challengeWindow →
+        asyncFinalizeOriginRefund { stReq with originClock := tEarly } = none) ∧
+      asyncRelayFillToOrigin stReq st0.targetClock = some stRel ∧
+      asyncSettleOriginViaSpine stRel st0.targetClock = some stSet ∧
+      stSet.originEscrow = .settledToSolver ∧
+      (∀ tLater, asyncFinalizeOriginRefund { stSet with originClock := tLater } = none) := by
+  have hDirectNone : asyncFinalizeOriginRefund st0 = none := by
+    simp [asyncFinalizeOriginRefund, hOpen]
+  refine ⟨hDirectNone, ?_⟩
+  let stFill : AsyncCrossChainState := { st0 with targetFills := [st0.targetClock] }
+  let stReq : AsyncCrossChainState :=
+    { stFill with originEscrow := .refundRequested (st0.originClock + st0.challengeWindow) }
+  let stRel : AsyncCrossChainState :=
+    { stReq with originFinalizedFills := [st0.targetClock] }
+  let stSet : AsyncCrossChainState :=
+    { stRel with originEscrow := .settledToSolver }
+  refine ⟨stFill, stReq, stRel, stSet, ?_, ?_, rfl, ?_, ?_, ?_, rfl, ?_⟩
+  · simp [asyncTargetFill, hTargetPre, hNoTarget, stFill]
+  · simp [asyncRequestOriginRefund, stFill, hOpen, hOrigPast, hNoOrig, stReq]
+  · intro tEarly hEarly
+    simp only [asyncFinalizeOriginRefund, stReq]
+    split
+    · next hOk => omega
+    · rfl
+  · simp [asyncRelayFillToOrigin, stReq, stFill, hNoOrig, stRel]
+  · simp [asyncSettleOriginViaSpine, stRel, stReq, stFill, hTargetPre, stSet]
+  · intro tLater
+    simp [asyncFinalizeOriginRefund, stSet]
+
+/-! ## 6. Full `SpineTipFields` Lineage, Proof-Relation & Anti-Replay Model (`W5_09 H9`) -/
+
+/-- Canonical whole-tip fields for verified Spine settlement (replaces bare unconstrained roots). -/
+structure SpineTipFieldsSpec where
+  height : Nat
+  prevTipRoot : Nat
+  tipRoot : Nat
+  outboxRoot : Nat
+  nftRoot : Nat
+  agentStateRoot : Nat
+  payoutAmount : Nat
+  sourceDomainId : Nat
+  deriving DecidableEq, Repr
+
+/-- Ledger enforcing full `SpineTipFieldsSpec` height monotonicity, lineage, canonical root
+    computation, admitted VK membership, a real verification relation (not a caller Boolean!),
+    anti-replay, and pessimistic per-domain balance sheets (`W5_09 H9`). -/
+structure VerifiedTipLedger where
+  finalizedHeight : Nat
+  finalizedTipRoot : Nat
+  finalizedTipRoots : List Nat
+  admittedVks : List Nat
+  spineTreasury : Nat
+  spineOutboxLiability : Nat
+  domainTotalInflows : Nat → Nat
+  domainTotalOutflows : Nat → Nat
+  domainNetDeposited : Nat → Nat
+
+def VerifiedTipLedger.init (genesisTip : Nat) (vks : List Nat) : VerifiedTipLedger :=
+  { finalizedHeight := 0
+    finalizedTipRoot := genesisTip
+    finalizedTipRoots := [genesisTip]
+    admittedVks := vks
+    spineTreasury := 0
+    spineOutboxLiability := 0
+    domainTotalInflows := fun _ => 0
+    domainTotalOutflows := fun _ => 0
+    domainNetDeposited := fun _ => 0 }
+
+def VerifiedTipLedger.depositDomain (st : VerifiedTipLedger) (d amt : Nat) : VerifiedTipLedger :=
+  if 0 < d ∧ 0 < amt then
+    { st with
+      spineTreasury := st.spineTreasury + amt
+      domainTotalInflows := fun x => if x = d then st.domainTotalInflows d + amt else st.domainTotalInflows x
+      domainNetDeposited := fun x => if x = d then st.domainNetDeposited d + amt else st.domainNetDeposited x }
+  else st
+
+/-- Verified whole-tip settlement parameterized over canonical root function `canonicalRoot`,
+    canonical statement derivation `stmtOf`, and a cryptographic verification relation `VerifyRel`
+    (`vk → tipRoot → stmtsRoot → Prop`, never an unconstrained caller `Bool`!). -/
+def stepVerifiedTip
+    (canonicalRoot : SpineTipFieldsSpec → Nat)
+    (stmtOf : SpineTipFieldsSpec → Nat)
+    (VerifyRel : Nat → Nat → Nat → Prop) [∀ vk tr sr, Decidable (VerifyRel vk tr sr)]
+    (st : VerifiedTipLedger) (fields : SpineTipFieldsSpec) (vk : Nat) : Option VerifiedTipLedger :=
+  let stmtsRoot := stmtOf fields
+  if fields.height = st.finalizedHeight + 1 ∧
+     fields.prevTipRoot = st.finalizedTipRoot ∧
+     fields.tipRoot = canonicalRoot fields ∧
+     fields.tipRoot ≠ 0 ∧
+     stmtsRoot ≠ 0 ∧
+     fields.tipRoot ∉ st.finalizedTipRoots ∧
+     vk ∈ st.admittedVks ∧
+     VerifyRel vk fields.tipRoot stmtsRoot ∧
+     st.spineOutboxLiability + fields.payoutAmount ≤ st.spineTreasury ∧
+     fields.payoutAmount ≤ st.domainNetDeposited fields.sourceDomainId ∧
+     (fields.payoutAmount = 0 ∨ 0 < fields.sourceDomainId) then
+    let d := fields.sourceDomainId
+    some { st with
+      finalizedHeight := fields.height
+      finalizedTipRoot := fields.tipRoot
+      finalizedTipRoots := fields.tipRoot :: st.finalizedTipRoots
+      spineOutboxLiability := st.spineOutboxLiability + fields.payoutAmount
+      domainTotalOutflows := fun x =>
+        if x = d then st.domainTotalOutflows d + fields.payoutAmount else st.domainTotalOutflows x
+      domainNetDeposited := fun x =>
+        if x = d then st.domainNetDeposited d - fields.payoutAmount else st.domainNetDeposited x }
+  else none
+
+/-- **Lineage, Anti-Replay & Conservation Theorem (`verified_tip_step_sound_and_no_replay`):**
+Every accepted `stepVerifiedTip` transition:
+1. Advances height by strictly `+1` and chains `prevTipRoot = st.finalizedTipRoot`;
+2. Preserves `finalizedTipRoots.Nodup` (no tip can ever settle twice);
+3. Preserves per-domain balance conservation `outflows d + net d = inflows d` and treasury backing;
+4. Immediately refuses replaying the **exact same** `fields` in the post-state `st'`! -/
+theorem verified_tip_step_sound_and_no_replay
+    (canonicalRoot : SpineTipFieldsSpec → Nat)
+    (stmtOf : SpineTipFieldsSpec → Nat)
+    (VerifyRel : Nat → Nat → Nat → Prop) [∀ vk tr sr, Decidable (VerifyRel vk tr sr)]
+    (st st' : VerifiedTipLedger) (fields : SpineTipFieldsSpec) (vk : Nat)
+    (hNodup : st.finalizedTipRoots.Nodup)
+    (hBal : ∀ d, st.domainTotalOutflows d + st.domainNetDeposited d = st.domainTotalInflows d)
+    (hStep : stepVerifiedTip canonicalRoot stmtOf VerifyRel st fields vk = some st') :
+    st'.finalizedHeight = st.finalizedHeight + 1 ∧
+    st'.finalizedTipRoots.Nodup ∧
+    st'.spineOutboxLiability ≤ st'.spineTreasury ∧
+    (∀ d, st'.domainTotalOutflows d + st'.domainNetDeposited d = st'.domainTotalInflows d) ∧
+    (∀ vk', stepVerifiedTip canonicalRoot stmtOf VerifyRel st' fields vk' = none) := by
+  unfold stepVerifiedTip at hStep
+  dsimp only at hStep
+  split at hStep
+  · next hOk =>
+    cases hStep
+    obtain ⟨hH, _, _, _, _, hNotMem, _, _, hTreas, hCap, _⟩ := hOk
+    refine ⟨hH, List.nodup_cons.mpr ⟨hNotMem, hNodup⟩, hTreas, ?_, ?_⟩
+    · intro d
+      by_cases hEq : d = fields.sourceDomainId
+      · subst hEq; simp only [↓reduceIte]; have := hBal fields.sourceDomainId; omega
+      · simp only [hEq, ↓reduceIte]; exact hBal d
+    · intro vk'
+      unfold stepVerifiedTip
+      dsimp only
+      apply ite_eq_right_of_eq_false
+      exact eq_false fun hRep => by have := hRep.1; omega
+  · cases hStep
+
+/-- **Negative Same-Tip Replay Tooth (`tooth_same_tip_replay_rejected`):**
+Concrete `W5_09 H9` audit refuter: Domain `1` deposits `100` units, settles a valid `40`-unit
+tip at height `1` (`liability = 40`, `net = 60`), and attempting to settle the exact same `40`-unit
+tip a second time is UNCONDITIONALLY rejected (`= none`)! -/
+theorem tooth_same_tip_replay_rejected :
+    let canonicalRoot : SpineTipFieldsSpec → Nat := fun f =>
+      1000003 + f.height * 31 + f.prevTipRoot * 17 + f.outboxRoot * 13 + f.payoutAmount * 7 + f.sourceDomainId
+    let stmtOf : SpineTipFieldsSpec → Nat := fun f => canonicalRoot f + 99
+    let VerifyRel : Nat → Nat → Nat → Prop := fun vk tr sr => vk = 0x55 ∧ sr = tr + 99
+    let st0 := (VerifiedTipLedger.init 0x10 [0x55]).depositDomain 1 100
+    let f1Base : SpineTipFieldsSpec :=
+      { height := 1, prevTipRoot := 0x10, tipRoot := 0, outboxRoot := 0xAA,
+        nftRoot := 0xBB, agentStateRoot := 0xCC, payoutAmount := 40, sourceDomainId := 1 }
+    let f1 : SpineTipFieldsSpec := { f1Base with tipRoot := canonicalRoot f1Base }
+    ∃ st1 : VerifiedTipLedger,
+      stepVerifiedTip canonicalRoot stmtOf VerifyRel st0 f1 0x55 = some st1 ∧
+      st1.spineOutboxLiability = 40 ∧
+      st1.domainNetDeposited 1 = 60 ∧
+      stepVerifiedTip canonicalRoot stmtOf VerifyRel st1 f1 0x55 = none := by
+  dsimp only
+  let canonicalRoot : SpineTipFieldsSpec → Nat := fun f =>
+    1000003 + f.height * 31 + f.prevTipRoot * 17 + f.outboxRoot * 13 + f.payoutAmount * 7 + f.sourceDomainId
+  let stmtOf : SpineTipFieldsSpec → Nat := fun f => canonicalRoot f + 99
+  let VerifyRel : Nat → Nat → Nat → Prop := fun vk tr sr => vk = 0x55 ∧ sr = tr + 99
+  let st0 := (VerifiedTipLedger.init 0x10 [0x55]).depositDomain 1 100
+  let f1Base : SpineTipFieldsSpec :=
+    { height := 1, prevTipRoot := 0x10, tipRoot := 0, outboxRoot := 0xAA,
+      nftRoot := 0xBB, agentStateRoot := 0xCC, payoutAmount := 40, sourceDomainId := 1 }
+  let f1 : SpineTipFieldsSpec := { f1Base with tipRoot := canonicalRoot f1Base }
+  have hStep1 :
+      stepVerifiedTip canonicalRoot stmtOf VerifyRel st0 f1 0x55 =
+      some { st0 with
+        finalizedHeight := f1.height
+        finalizedTipRoot := f1.tipRoot
+        finalizedTipRoots := f1.tipRoot :: st0.finalizedTipRoots
+        spineOutboxLiability := st0.spineOutboxLiability + f1.payoutAmount
+        domainTotalOutflows := fun x =>
+          if x = f1.sourceDomainId then st0.domainTotalOutflows f1.sourceDomainId + f1.payoutAmount
+          else st0.domainTotalOutflows x
+        domainNetDeposited := fun x =>
+          if x = f1.sourceDomainId then st0.domainNetDeposited f1.sourceDomainId - f1.payoutAmount
+          else st0.domainNetDeposited x } := by
+    unfold stepVerifiedTip
+    dsimp only
+    apply ite_eq_left_of_eq_true
+    exact eq_true
+      ⟨rfl, rfl, rfl, by decide, by decide, by decide, by decide, ⟨rfl, rfl⟩,
+       by decide, by decide, Or.inr (by decide)⟩
+  have hBal0 : ∀ d, st0.domainTotalOutflows d + st0.domainNetDeposited d = st0.domainTotalInflows d := by
+    intro d
+    simp only [st0, VerifiedTipLedger.depositDomain, VerifiedTipLedger.init]
+    by_cases h1 : d = 1
+    · subst h1; simp
+    · simp [h1]
+  have hNoReplay :=
+    (verified_tip_step_sound_and_no_replay canonicalRoot stmtOf VerifyRel st0 _ f1 0x55
+      (by simp [st0, VerifiedTipLedger.depositDomain, VerifiedTipLedger.init]) hBal0 hStep1).2.2.2.2 0x55
+  exact ⟨_, hStep1, rfl, rfl, hNoReplay⟩
+
 end Dreggference.InterchainConservation
 
 #assert_std_axioms
@@ -1316,4 +1640,12 @@ end Dreggference.InterchainConservation
   Dreggference.InterchainConservation.upfront_verified_settlement_zero_window_and_domain_isolated
   Dreggference.InterchainConservation.tooth_nomad_zero_sentinel_and_unverified_rejected
   Dreggference.InterchainConservation.tooth_pessimistic_domain_overwithdrawal_rejected
+  Dreggference.InterchainConservation.tooth_naive_1phase_refund_races_inflight_target_fill
+  Dreggference.InterchainConservation.async_2phase_refund_challenge_blocks_inflight_race
+  Dreggference.InterchainConservation.verified_tip_step_sound_and_no_replay
+  Dreggference.InterchainConservation.tooth_same_tip_replay_rejected
   Dreggference.InterchainConservation.tooth_two_domain_blast_radius_contained
+  Dreggference.InterchainConservation.tooth_naive_1phase_refund_races_inflight_target_fill
+  Dreggference.InterchainConservation.async_2phase_refund_challenge_blocks_inflight_race
+  Dreggference.InterchainConservation.verified_tip_step_sound_and_no_replay
+  Dreggference.InterchainConservation.tooth_same_tip_replay_rejected

@@ -55,7 +55,7 @@ contract PikkuFoldVerifierTest is DreggFiLeanFixture {
     // 1. EIP-170 runtime code size & 4-lane SWAR uint256 modular ADD/SUB edge cases
     // ---------------------------------------------------------------------------------------
 
-    function test_Eip170CodeSizeAndSwarAddSub4EdgeCases() public view {
+    function test_Eip170CodeSizeAndSwarAddSub4EdgeCases() public {
         bytes memory code = vm.readFileBinary("artifacts/PikkuFoldVerifier.bin");
         assertTrue(code.length > 0 && code.length <= 24576);
         bytes memory bridgeCode = vm.readFileBinary("artifacts/DreggFiSpineBridge.bin");
@@ -71,6 +71,14 @@ contract PikkuFoldVerifierTest is DreggFiLeanFixture {
         uint256 c = _pack4(0, 0, Q49 - 1, 42);
         uint256 d = _pack4(1, Q49 - 1, Q49 - 1, 100);
         assertEq(pkf.swarSub4(c, d), _pack4(Q49 - 1, 1, 0, Q49 + 42 - 100));
+
+        // W5_08 #6: Non-canonical lanes (>= Q49 or dirty guard bits) MUST revert on public SWAR!
+        vm.expectRevert(abi.encodeWithSignature("InvalidTerms()"));
+        pkf.swarAdd4(_pack4(Q49, 0, 0, 0), _pack4(1, 0, 0, 0));
+        vm.expectRevert(abi.encodeWithSignature("InvalidTerms()"));
+        pkf.swarAdd4(_pack4(type(uint64).max, 0, 0, 0), _pack4(1, 0, 0, 0));
+        vm.expectRevert(abi.encodeWithSignature("InvalidTerms()"));
+        pkf.swarSub4(_pack4(0, uint256(1) << 50, 0, 0), _pack4(1, 0, 0, 0));
     }
 
     // ---------------------------------------------------------------------------------------
@@ -144,6 +152,29 @@ contract PikkuFoldVerifierTest is DreggFiLeanFixture {
         bytes memory badNonce = abi.encodePacked(proof);
         badNonce[6311] = bytes1(uint8(64));
         assertFalse(pkf.verifyReceipt(vk, stmt, badNonce));
+
+        // (j) W5_09 M6: Corrupt header bytes 52..64 (`statementsRoot[..12]`, offset 32 + 4*1568 + 52 = 6356)
+        bytes memory badHdrBind = abi.encodePacked(proof);
+        badHdrBind[6356] = bytes1(uint8(badHdrBind[6356]) ^ 1);
+        assertFalse(pkf.verifyReceipt(vk, stmt, badHdrBind));
+
+        // (k) W5_09 M8: Non-canonical late `cm_fresh` limb (`>= Q49`) with recomputed `cm_fresh_dig`
+        //     must STILL be rejected by upfront canonical limb check!
+        bytes memory nonCanonCm = abi.encodePacked(proof);
+        uint256 lateOff = 32 + 3 * 1568;
+        for (uint256 j = 0; j < 7; j++) {
+            nonCanonCm[lateOff + j] = bytes1(0xFF);
+        }
+        bytes memory cmSlice = new bytes(4 * 1568);
+        for (uint256 j = 0; j < 4 * 1568; j++) {
+            cmSlice[j] = nonCanonCm[32 + j];
+        }
+        bytes32 recomputedDig = keccak256(abi.encodePacked("dsig/cm-fresh/v1", cmSlice));
+        uint256 digOff = 32 + 4 * 1568 + 20;
+        for (uint256 j = 0; j < 32; j++) {
+            nonCanonCm[digOff + j] = recomputedDig[j];
+        }
+        assertFalse(pkf.verifyReceipt(vk, stmt, nonCanonCm));
     }
 
     // ---------------------------------------------------------------------------------------
@@ -300,5 +331,34 @@ contract PikkuFoldVerifierTest is DreggFiLeanFixture {
         assertEq(RECIPIENT.balance - recipBefore, 1.5 ether);
         assertEq(pqBridge.outboxLiability(), 0);
         assertTrue(pqBridge.verifyCrossChainFillProof(fillClaim, 1, _two(payLeaf, emptyPair)));
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // 5. W5_08 #12 & #13: Real CREATE Deployment Parity + Vault `spendPrivate` > 6,144 B Cap!
+    // ---------------------------------------------------------------------------------------
+
+    function test_RealCreateDeploymentParityAndVaultAcceptsLargePikkuFoldEnvelopes() public {
+        // W5_08 #13: Deploy `PikkuFoldVerifier.init.bin` through real EVM `CREATE` and assert
+        // deployed `addr.code` equals `PikkuFoldVerifier.bin` byte-for-byte!
+        bytes memory initCode = vm.readFileBinary("artifacts/PikkuFoldVerifier.init.bin");
+        bytes memory expectedRuntime = vm.readFileBinary("artifacts/PikkuFoldVerifier.bin");
+        address deployed;
+        assembly {
+            deployed := create(0, add(initCode, 32), mload(initCode))
+        }
+        assertTrue(deployed != address(0));
+        assertEq(deployed.code.length, expectedRuntime.length);
+        assertEq(keccak256(deployed.code), keccak256(expectedRuntime));
+
+        // W5_08 #12: Wire `DreggFiVault` directly to `PikkuFoldVerifier` and submit a > 12 KiB
+        // envelope (previously blocked by the old 6,144 B cap!): proof reaches `PikkuFoldVerifier`
+        // (verified via `0x8000` cap + non-overlapping `0x0f00` return buffer).
+        (bytes32 pkfkVk, bytes32 katStmt, bytes memory pkfkProof) = _loadKat("s128_lrp_v4");
+        assertTrue(pkfkProof.length >= 12_072);
+        assertTrue(IPikkuFoldVerifier(deployed).verifyReceipt(pkfkVk, katStmt, pkfkProof));
+        // Also verify worst-rank N=2^28 (vRings=20, kappa=6, 17,070 B) through CREATE-deployed verifier!
+        (bytes32 vkN28, bytes32 stmtN28, bytes memory proofN28) = _loadKat("s128_lrp_n28");
+        assertEq(proofN28.length, 17_070);
+        assertTrue(IPikkuFoldVerifier(deployed).verifyReceipt(vkN28, stmtN28, proofN28));
     }
 }

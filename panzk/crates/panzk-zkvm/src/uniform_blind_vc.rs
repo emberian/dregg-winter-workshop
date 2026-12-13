@@ -850,8 +850,21 @@ pub struct IssuerEraHeartbeat {
     pub signature: PqSignature,
 }
 
+/// Independent slot and era expiry bounds for an accepted presentation under a positive era
+/// heartbeat. Slot numbers and era numbers occupy distinct units and must never be mixed via `min`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveLeaseBounds {
+    pub slot_expiry: u64,
+    pub era_expiry: u64,
+}
+
 impl IssuerEraHeartbeat {
-    /// Sign a positive era lease heartbeat active over `[era, lease_expiry_era]`.
+    /// Sign a single-era positive era lease heartbeat (`lease_expiry_era == era`).
+    ///
+    /// **Single-Era Lease Invariant (`AUDIT_W5_04 #01`):** because mid-era emergency revocations
+    /// live in a 1-era Wheel-0 bucket (`deadline = era + 1`) that evicts to `0` bytes at `era + 1`,
+    /// a positive heartbeat MUST cover strictly one era (`lease_expiry_era == era`) so an evicted
+    /// emergency revocation can NEVER resurrect in a later era under the same heartbeat.
     pub fn issue(
         issuer: &mut TabSigner,
         era: u64,
@@ -859,7 +872,7 @@ impl IssuerEraHeartbeat {
         cred_root: [u8; 32],
         reg_root: [u8; 32],
     ) -> Result<Self, UniformBlindVcError> {
-        if lease_expiry_era < era {
+        if lease_expiry_era != era {
             return Err(UniformBlindVcError::InvalidLeaseWindow { era, lease_expiry_era });
         }
         let issuer_vk = issuer.verifier_key();
@@ -880,8 +893,8 @@ impl IssuerEraHeartbeat {
         })
     }
 
-    /// Verify the issuer's `ML-DSA-44` signature, 32-byte digest integrity, valid lease window,
-    /// and optional verifier-pinned 32-byte heartbeat digest.
+    /// Verify the issuer's `ML-DSA-44` signature, 32-byte digest integrity, strict single-era
+    /// lease invariant (`lease_expiry_era == era`), and optional verifier-pinned 32-byte digest.
     pub fn verify(
         &self,
         expected_issuer_vk: &PqVerifierKey,
@@ -890,7 +903,7 @@ impl IssuerEraHeartbeat {
         if self.issuer_vk != *expected_issuer_vk {
             return Err(UniformBlindVcError::IssuerMismatch);
         }
-        if self.lease_expiry_era < self.era {
+        if self.lease_expiry_era != self.era {
             return Err(UniformBlindVcError::InvalidLeaseWindow {
                 era: self.era,
                 lease_expiry_era: self.lease_expiry_era,
@@ -918,13 +931,13 @@ impl IssuerEraHeartbeat {
         Ok(())
     }
 
-    /// Positive-lease non-amplification bound: no capability may outlive `self.lease_expiry_era`.
+    /// Typed independent slot and era expiry bounds (`cap_eff_expiry_slot` is in slots;
+    /// `self.lease_expiry_era` is in eras).
     #[inline]
-    pub const fn effective_lease_expiry(&self, cap_eff_expiry: u64) -> u64 {
-        if cap_eff_expiry < self.lease_expiry_era {
-            cap_eff_expiry
-        } else {
-            self.lease_expiry_era
+    pub const fn effective_lease_bounds(&self, cap_eff_expiry_slot: u64) -> EffectiveLeaseBounds {
+        EffectiveLeaseBounds {
+            slot_expiry: cap_eff_expiry_slot,
+            era_expiry: self.lease_expiry_era,
         }
     }
 }
@@ -1561,7 +1574,9 @@ impl UniformBlindVcCircuit {
                 lease_era: policy.heartbeat.era,
             });
         }
-        if policy.current_era > policy.heartbeat.lease_expiry_era {
+        if policy.current_era > policy.heartbeat.lease_expiry_era
+            || policy.current_era != policy.heartbeat.era
+        {
             return Err(UniformBlindVcError::LeaseExpired {
                 current_era: policy.current_era,
                 lease_expiry_era: policy.heartbeat.lease_expiry_era,
@@ -2002,8 +2017,10 @@ mod tests {
         .unwrap();
         assert_eq!(hb_era7.heartbeat_digest.len(), 32);
 
-        // Capability claims `eff_expiry = 800`, far beyond `lease_expiry_era = 7`!
-        assert_eq!(hb_era7.effective_lease_expiry(fx.leaf_cap.expiry), era);
+        // Capability slot expiry (`800` slots) and heartbeat era expiry (`7` eras) stay in typed units!
+        let bounds = hb_era7.effective_lease_bounds(fx.leaf_cap.expiry);
+        assert_eq!(bounds.slot_expiry, fx.leaf_cap.expiry);
+        assert_eq!(bounds.era_expiry, era);
 
         let pres = fx
             .circuit
@@ -2171,6 +2188,62 @@ mod tests {
             Err(UniformBlindVcError::StaleIssuerEpoch {
                 got: era,
                 min_expected: era + 1,
+            })
+        );
+
+        // 5. Negative multi-era resurrection test (`[7, 8]` era-7 revoke -> era-8 replay):
+        //    Issuing a multi-era `[7, 8]` heartbeat is rejected outright, AND even a directly
+        //    signed `[7, 8]` heartbeat crafted around `issue` is rejected at verification so the
+        //    wheel-evicted era-7 revocation can NEVER resurrect at era 8!
+        assert_eq!(
+            IssuerEraHeartbeat::issue(
+                &mut fx.issuer,
+                era,
+                era + 1,
+                fx.cred_tree.root(),
+                fx.registry.root(),
+            ),
+            Err(UniformBlindVcError::InvalidLeaseWindow {
+                era,
+                lease_expiry_era: era + 1,
+            })
+        );
+        let pk_dig = issuer_pk_digest(&issuer_vk);
+        let forged_digest = vc_era_heartbeat_digest(
+            &pk_dig,
+            era,
+            era + 1,
+            &fx.cred_tree.root(),
+            &fx.registry.root(),
+        );
+        let forged_sig = fx.issuer.sign(DOM_ERA_HEARTBEAT, &forged_digest).unwrap();
+        let multi_era_hb = IssuerEraHeartbeat {
+            issuer_vk: issuer_vk.clone(),
+            era,
+            lease_expiry_era: era + 1,
+            cred_root: fx.cred_tree.root(),
+            reg_root: fx.registry.root(),
+            heartbeat_digest: forged_digest,
+            signature: forged_sig,
+        };
+        assert_eq!(
+            fx.circuit.verify_with_era_lease(
+                &pres,
+                &EraLeaseVerificationPolicy {
+                    expected_issuer_vk: &issuer_vk,
+                    heartbeat: &multi_era_hb,
+                    pinned_heartbeat_digest: Some(&multi_era_hb.heartbeat_digest),
+                    expected_cap_root_digest: &cap_root,
+                    current_era: era + 1,
+                    current_slot: 500,
+                    emergency_wheel: Some(&wheel),
+                    context: ctx,
+                    expected_profile: BinZkProfile::Everyday80,
+                },
+            ),
+            Err(UniformBlindVcError::InvalidLeaseWindow {
+                era,
+                lease_expiry_era: era + 1,
             })
         );
     }

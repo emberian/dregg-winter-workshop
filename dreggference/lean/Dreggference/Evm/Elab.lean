@@ -71,7 +71,9 @@ structure EvmVar where
   name : String
   deriving DecidableEq, Repr
 
-/-- Compile-time allocator state for structured `evm_block` / `evm_subroutine` elaboration. -/
+/-- Compile-time allocator state for structured `evm_block` / `evm_subroutine` elaboration.
+    Enforces hard bounds `nextVar ≤ varLimit` (`31` for entrypoints, `46` for subroutines) and
+    `scratchPeak ≤ scratchArenaLimit` (`0x0c00`) via `overflowErr` (`W5_08 #2`). -/
 structure EvmBuildState where
   nextVar       : Nat := 1
   varLimit      : Nat := 32
@@ -79,6 +81,7 @@ structure EvmBuildState where
   scratchPeak   : Nat := scratchArenaBase
   allocLog      : List ScratchRegion := []
   stmts         : List EvmStmt := []
+  overflowErr   : Option String := none
   deriving Repr
 
 /-- Initial builder state for a top-level contract entrypoint (`vars 1..31`, scratch `0x0600+`). -/
@@ -106,11 +109,16 @@ instance : Coe EvmStmt EvmExprM where
 def emitM (s : EvmStmt) : EvmBuildM Unit :=
   modify fun st => { st with stmts := st.stmts ++ [s] }
 
-/-- Allocate a fresh named local variable slot (`slot < varLimit` in well-sized blocks). -/
+/-- Allocate a fresh named local variable slot, enforcing `nextVar < varLimit` (`W5_08 #2`).
+    Any allocation reaching `varLimit` records a compile-time `overflowErr` rejected by BOTH
+    `runEntrypointChecked`/`runSubroutineChecked` AND `EvmProg.compile`. -/
 def allocVarM (name : String) : EvmBuildM EvmVar := do
   let st ← get
   let v : EvmVar := { slot := st.nextVar, name := name }
-  set { st with nextVar := st.nextVar + 1 }
+  let err' := st.overflowErr.orElse fun _ =>
+    if st.nextVar < st.varLimit then none
+    else some s!"EvmBuildM local variable limit exceeded allocating '{name}' at slot {st.nextVar} >= {st.varLimit}"
+  set { st with nextVar := st.nextVar + 1, overflowErr := err' }
   return v
 
 /-- Allocate a fresh named local variable and initialize it with an elaborated expression. -/
@@ -149,17 +157,61 @@ def buildSubBlockM (m : EvmBuildM Unit) : EvmBuildM EvmStmt := do
   set { st' with stmts := st.stmts }
   return seqList st'.stmts
 
-/-- Run a top-level entrypoint `EvmBuildM` block into a single `EvmStmt`. -/
-def runEntrypoint (m : EvmBuildM Unit) : EvmStmt :=
-  seqList (m.run EvmBuildState.entrypoint).2.stmts
+/-- Sentinel uncompilable statement emitted by `runEntrypoint`/`runSubroutine` when checked
+    local-variable or scratch-arena limits are exceeded (`EvmProg.compile` unconditionally rejects
+    disallowed opcode `0xfe`, making silent aliasing/overflow impossible to compile!). -/
+def allocatorOverflowSentinel : EvmStmt :=
+  .prim (.coreOp 0xfe)
 
-/-- Run a subroutine `EvmBuildM` block into a verified `EvmFn` (vars `36..46`). -/
+/-- Checked finalizer predicate: true iff zero allocator errors occurred, `nextVar ≤ varLimit`,
+    and `scratchPeak ≤ scratchArenaLimit`. -/
+def EvmBuildState.withinLimits (st : EvmBuildState) : Bool :=
+  st.overflowErr.isNone && decide (st.nextVar ≤ st.varLimit) && decide (st.scratchPeak ≤ scratchArenaLimit)
+
+/-- Checked top-level entrypoint runner returning `.error` if local-variable or scratch-arena
+    hard limits (`vars 1..31`, `scratch < 0x0c00`) were exceeded (`W5_08 #2`). -/
+def runEntrypointChecked (m : EvmBuildM Unit) : Except String EvmStmt :=
+  let st := (m.run EvmBuildState.entrypoint).2
+  match st.overflowErr with
+  | some err => .error err
+  | none =>
+      if 32 < st.nextVar || st.varLimit < st.nextVar then
+        .error s!"entrypoint local limit exceeded: {st.nextVar} > {st.varLimit}"
+      else if scratchArenaLimit < st.scratchPeak then
+        .error s!"entrypoint scratch arena limit exceeded: {st.scratchPeak} > {scratchArenaLimit}"
+      else
+        .ok (seqList st.stmts)
+
+/-- Checked subroutine runner returning `.error` if local-variable or scratch-arena hard limits
+    (`vars 36..46`, `scratch < 0x0c00`) were exceeded (`W5_08 #2`). -/
+def runSubroutineChecked (name : String) (m : EvmBuildM Unit) : Except String EvmFn :=
+  let st := (m.run EvmBuildState.subroutine).2
+  match st.overflowErr with
+  | some err => .error err
+  | none =>
+      if 47 < st.nextVar || st.varLimit < st.nextVar then
+        .error s!"subroutine '{name}' local limit exceeded: {st.nextVar} > {st.varLimit}"
+      else if scratchArenaLimit < st.scratchPeak then
+        .error s!"subroutine '{name}' scratch arena limit exceeded: {st.scratchPeak} > {scratchArenaLimit}"
+      else
+        .ok { name := name, body := seqList st.stmts }
+
+/-- Run a top-level entrypoint `EvmBuildM` block into a single `EvmStmt`. Fails closed to
+    `allocatorOverflowSentinel` (rejected by `EvmProg.compile`) if any hard limit is exceeded. -/
+def runEntrypoint (m : EvmBuildM Unit) : EvmStmt :=
+  let st := (m.run EvmBuildState.entrypoint).2
+  if st.withinLimits then seqList st.stmts else allocatorOverflowSentinel
+
+/-- Run a subroutine `EvmBuildM` block into a verified `EvmFn` (vars `36..46`). Fails closed to
+    `allocatorOverflowSentinel` (rejected by `EvmProg.compile`) if any hard limit is exceeded. -/
 def runSubroutine (name : String) (m : EvmBuildM Unit) : EvmFn :=
-  { name := name, body := seqList (m.run EvmBuildState.subroutine).2.stmts }
+  let st := (m.run EvmBuildState.subroutine).2
+  { name := name, body := if st.withinLimits then seqList st.stmts else allocatorOverflowSentinel }
 
 /-- Run a standalone expression builder starting from scratch base `0x0600`. -/
 def runExpr (m : EvmExprM) : EvmStmt :=
-  (m.run EvmBuildState.entrypoint).1
+  let (e, st) := m.run EvmBuildState.entrypoint
+  if st.withinLimits then e else allocatorOverflowSentinel
 
 /-- Inspect all scratch regions allocated while elaborating `m` (for static non-overlap checks). -/
 def traceScratchAllocs {α : Type} (m : EvmBuildM α)
@@ -224,10 +276,14 @@ def keccakPackM (fields : List PackedFieldM) : EvmExprM := do
   let frameSize := keccakFrameSize totalLen
   let region : ScratchRegion := { base := base, size := frameSize }
   let bumped := base + frameSize
+  let err' := st0.overflowErr.orElse fun _ =>
+    if bumped ≤ scratchArenaLimit then none
+    else some s!"EvmBuildM scratch arena overflow: [{base}, {bumped}) exceeds 0x0c00"
   set { st0 with
     scratchCursor := bumped
     scratchPeak := Nat.max st0.scratchPeak bumped
-    allocLog := st0.allocLog ++ [region] }
+    allocLog := st0.allocLog ++ [region]
+    overflowErr := err' }
   let elabFields ← elabPackedFieldsM fields
   let st1 ← get
   set { st1 with scratchCursor := base }
@@ -331,11 +387,16 @@ theorem keccakPackM_nested_disjoint (fields : List PackedFieldM)
   · intro st
     let rOuter : ScratchRegion :=
       { base := st.scratchCursor, size := keccakFrameSize (packedFieldsMByteLen fields) }
+    let bumped := st.scratchCursor + rOuter.size
+    let err' := st.overflowErr.orElse fun _ =>
+      if bumped ≤ scratchArenaLimit then none
+      else some s!"EvmBuildM scratch arena overflow: [{st.scratchCursor}, {bumped}) exceeds 0x0c00"
     let stMid : EvmBuildState :=
       { st with
-        scratchCursor := st.scratchCursor + rOuter.size
-        scratchPeak := Nat.max st.scratchPeak (st.scratchCursor + rOuter.size)
-        allocLog := st.allocLog ++ [rOuter] }
+        scratchCursor := bumped
+        scratchPeak := Nat.max st.scratchPeak bumped
+        allocLog := st.allocLog ++ [rOuter]
+        overflowErr := err' }
     obtain ⟨_, ext, hLog, hGe⟩ := hElab stMid
     have hRunEq : ((keccakPackM fields).run st).2 =
         { ((elabPackedFieldsM fields).run stMid).2 with scratchCursor := st.scratchCursor } := by
@@ -351,16 +412,21 @@ theorem keccakPackM_nested_disjoint (fields : List PackedFieldM)
       rcases List.mem_cons.mp hr with rfl | hIn
       · exact Nat.le_refl _
       · have h1 := hGe r hIn
-        dsimp only [stMid] at h1
+        dsimp only [stMid, bumped] at h1
         omega
   · intro st
     let rOuter : ScratchRegion :=
       { base := st.scratchCursor, size := keccakFrameSize (packedFieldsMByteLen fields) }
+    let bumped := st.scratchCursor + rOuter.size
+    let err' := st.overflowErr.orElse fun _ =>
+      if bumped ≤ scratchArenaLimit then none
+      else some s!"EvmBuildM scratch arena overflow: [{st.scratchCursor}, {bumped}) exceeds 0x0c00"
     let stMid : EvmBuildState :=
       { st with
-        scratchCursor := st.scratchCursor + rOuter.size
-        scratchPeak := Nat.max st.scratchPeak (st.scratchCursor + rOuter.size)
-        allocLog := st.allocLog ++ [rOuter] }
+        scratchCursor := bumped
+        scratchPeak := Nat.max st.scratchPeak bumped
+        allocLog := st.allocLog ++ [rOuter]
+        overflowErr := err' }
     obtain ⟨_, ext, hLog, hGe⟩ := hElab stMid
     have hRunEq : ((keccakPackM fields).run st).2 =
         { ((elabPackedFieldsM fields).run stMid).2 with scratchCursor := st.scratchCursor } := by
@@ -664,5 +730,68 @@ theorem nestedKeccakDemo_disjoint :
       [{ base := 0x0600, size := 128 }, { base := 0x0680, size := 96 }] ∧
     ScratchRegion.disjoint { base := 0x0600, size := 128 } { base := 0x0680, size := 96 } := by
   refine ⟨by decide, Or.inl (by decide)⟩
+
+/-- **Checked Allocator Bounds Soundness (`runEntrypointChecked_bounds`, `W5_08 #2`):**
+    Whenever `runEntrypointChecked m = .ok s`, the final builder state is guaranteed to satisfy
+    `nextVar ≤ 32` (every allocated local lies strictly in `1..31`) AND `scratchPeak ≤ 0x0c00`
+    (every scratch allocation stays strictly below the `0x0c00` return-buffer boundary)! -/
+theorem runEntrypointChecked_bounds (m : EvmBuildM Unit) (s : EvmStmt)
+    (hOk : runEntrypointChecked m = .ok s) :
+    let st := (m.run EvmBuildState.entrypoint).2
+    st.overflowErr = none ∧ st.nextVar ≤ 32 ∧ st.scratchPeak ≤ scratchArenaLimit := by
+  unfold runEntrypointChecked at hOk
+  dsimp only at hOk
+  cases hErr : (m.run EvmBuildState.entrypoint).2.overflowErr with
+  | some _ => rw [hErr] at hOk; cases hOk
+  | none =>
+    rw [hErr] at hOk
+    dsimp only at hOk
+    split at hOk
+    · cases hOk
+    · next hNotVar =>
+      split at hOk
+      · cases hOk
+      · next hNotScr =>
+        have hVar : ¬ (32 < (m.run EvmBuildState.entrypoint).2.nextVar) := by
+          intro hGt
+          apply hNotVar
+          simp [hGt]
+        exact ⟨hErr, Nat.le_of_not_lt hVar, Nat.le_of_not_lt hNotScr⟩
+
+/-- **Allocator Hard-Limit Boundary Teeth (`elab_allocator_hard_limit_teeth`, `W5_08 #2`):**
+    1. Entrypoint locals: `31` locals (slots `1..31`) SUCCEED & compile; `32` locals (reaching arg
+       slot `32`!) FAIL both `runEntrypointChecked` AND `EvmProg.compile`!
+    2. Subroutine locals: `11` locals (slots `36..46`) SUCCEED & compile; `12` locals (reaching
+       return slot `47`!) FAIL both `runSubroutineChecked` AND `EvmProg.compile`!
+    3. Scratch arena (`0x0600..0x0c00`, `1,536` B): a `47`-field `b32` pack (`frame = 1,536 B`,
+       ending at exact `0x0c00`) SUCCEEDS & compiles; a `48`-field `b32` pack (`frame = 1,568 B`,
+       ending at `0x0c20 > 0x0c00`) AND a nested pack exceeding `0x0c00` FAIL BOTH
+       `runEntrypointChecked` AND `EvmProg.compile`! -/
+theorem elab_allocator_hard_limit_teeth :
+    let allocN (n : Nat) : EvmBuildM Unit :=
+      (List.range n).forM fun _ => do let _ ← letVarM "v" (pushNat 1); pure ()
+    let packN (n : Nat) : EvmBuildM Unit := do
+      let _ ← letVarM "h" (keccakPackM (List.replicate n (.b32 (pushNat 0))))
+      pure ()
+    let nestedOver : EvmBuildM Unit := do
+      let _ ← letVarM "h" (keccakPackM (
+        .b32 (keccakPackM (List.replicate 24 (.b32 (pushNat 0)))) ::
+        List.replicate 23 (.b32 (pushNat 0))))
+      pure ()
+    (runEntrypointChecked (allocN 31)).isOk = true ∧
+    ({ fns := #[], main := runEntrypoint (allocN 31) } : EvmProg).compile.isOk = true ∧
+    (runEntrypointChecked (allocN 32)).isOk = false ∧
+    ({ fns := #[], main := runEntrypoint (allocN 32) } : EvmProg).compile.isOk = false ∧
+    (runSubroutineChecked "ok11" (allocN 11)).isOk = true ∧
+    ({ fns := #[runSubroutine "ok11" (allocN 11)], main := .callFn 0 } : EvmProg).compile.isOk = true ∧
+    (runSubroutineChecked "over12" (allocN 12)).isOk = false ∧
+    ({ fns := #[runSubroutine "over12" (allocN 12)], main := .callFn 0 } : EvmProg).compile.isOk = false ∧
+    (runEntrypointChecked (packN 47)).isOk = true ∧
+    ({ fns := #[], main := runEntrypoint (packN 47) } : EvmProg).compile.isOk = true ∧
+    (runEntrypointChecked (packN 48)).isOk = false ∧
+    ({ fns := #[], main := runEntrypoint (packN 48) } : EvmProg).compile.isOk = false ∧
+    (runEntrypointChecked nestedOver).isOk = false ∧
+    ({ fns := #[], main := runEntrypoint nestedOver } : EvmProg).compile.isOk = false := by
+  decide +kernel
 
 end Dreggference.Evm.Elab

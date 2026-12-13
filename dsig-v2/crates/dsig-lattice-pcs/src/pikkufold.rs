@@ -1180,8 +1180,11 @@ impl ProjectionMode {
 
     pub const fn jl_slack(self) -> u64 {
         match self {
-            Self::Ttrp => 1024,
-            Self::Lrp3Layer => 32,
+            // Both `Ttrp` and `Lrp3Layer` currently execute the TTRP Kronecker-TT projection
+            // path (`eval_ttrp_ring_mle`), so both MUST size Module-SIS rank `kappa` with TTRP's
+            // sound extraction slack `S_JL = 1024` (`kappa = 6` at `v_rings = 20`, never
+            // under-sizing `kappa = 4` on a TTRP execution path!).
+            Self::Ttrp | Self::Lrp3Layer => 1024,
         }
     }
 }
@@ -1227,8 +1230,8 @@ impl PikkuFoldParams {
         Self::build(SecurityTier::Standard128, ProjectionMode::Ttrp, v_rings, 64)
     }
 
-    /// `Standard128` with 3-layer LRP (`S_JL = 32`), achieving **`kappa = 4` (`n_sis = 1024`)**
-    /// and `delta_0 = 1.00314 <= 1.003409` (`>= 138.8b` CL21 quantum Core-SVP) at `N = 2^28`.
+    /// `Standard128` with `Lrp3Layer` tag sized with TTRP's sound `S_JL = 1024` (`kappa = 6` at
+    /// `N = 2^28`, `kappa = 4` for `v_rings <= 12`, `>= 128.2b` CL21 quantum Core-SVP).
     pub const fn standard128_lrp(v_rings: u8) -> Self {
         Self::build(SecurityTier::Standard128, ProjectionMode::Lrp3Layer, v_rings, 64)
     }
@@ -1255,8 +1258,8 @@ impl PikkuFoldParams {
         )
     }
 
-    /// EVM-native Keccak-256 `Standard128` 3-layer LRP profile (`kappa = 4`, `>= 138.8b` quantum
-    /// Core-SVP at `N = 2^28`, `PKFK`), minimizing EVM calldata while preserving `>= 128.2b` QROM/SVP.
+    /// EVM-native Keccak-256 `Standard128` LRP-tagged profile sized with TTRP's sound `S_JL = 1024`
+    /// (`kappa = 4` for `v_rings <= 12`, `kappa = 6` at `N = 2^28`, `>= 128.2b` QROM/SVP, `PKFK`).
     pub const fn standard128_lrp_keccak(v_rings: u8) -> Self {
         Self::build_with_hash(
             SecurityTier::Standard128,
@@ -1943,6 +1946,23 @@ fn pkf_crank_phase0<H: Hash32>(
     let cm_fresh_dig = H::hash_slices(&[b"dsig/cm-fresh/v1", cm_fresh_packed]);
     if cm_fresh_dig[..] != proof[20..52] {
         return Err(PikkuFoldError::CmFreshDigestMismatch);
+    }
+    // Enforce canonical header bytes `52..64 == bps2_bind_digest[..12]` (zero header malleability).
+    if proof[52..64] != bps2_bind_digest[..12] {
+        return Err(PikkuFoldError::InvalidProof);
+    }
+    // Canonical-validate ALL `kappa` rows of `cm_fresh_packed` upfront in Phase 0 before any
+    // PKA accumulator mutation or Phase-4 fold lock can occur (`H2`).
+    let mut r_check = 0usize;
+    while r_check < params.kappa as usize {
+        let p_off = r_check * RING256_Q49_BYTES;
+        if !unpack_ring256_q49(
+            &cm_fresh_packed[p_off..p_off + RING256_Q49_BYTES],
+            &mut scratch.ring_a,
+        ) {
+            return Err(PikkuFoldError::NonCanonicalField);
+        }
+        r_check += 1;
     }
     let b_acc_prev = u64::from_le_bytes([
         state[PKA_OFF_B_ACC],
@@ -3358,6 +3378,22 @@ pub fn verify_evm_pikkufold_keccak_envelope_with_scratch(
     if cm_fresh_dig[..] != proof[20..52] {
         return Err(PikkuFoldError::CmFreshDigestMismatch);
     }
+    // Enforce canonical header bytes `52..64 == statements_root[..12]` (`M6`).
+    if proof[52..64] != statements_root[..12] {
+        return Err(PikkuFoldError::InvalidProof);
+    }
+    // Canonical-validate ALL `kappa` rows of `cm_fresh_packed` upfront (`M8`).
+    let mut r_check = 0usize;
+    while r_check < params.kappa as usize {
+        let p_off = r_check * RING256_Q49_BYTES;
+        if !unpack_ring256_q49(
+            &cm_fresh_packed[p_off..p_off + RING256_Q49_BYTES],
+            &mut scratch.ring_a,
+        ) {
+            return Err(PikkuFoldError::NonCanonicalField);
+        }
+        r_check += 1;
+    }
 
     let tier = params.tier;
     let ext_b = params.ext_bytes();
@@ -3702,7 +3738,7 @@ mod tests {
         assert!(d0_lrp <= 1.003409, "Standard128 LRP delta0={d0_lrp}");
         assert_eq!(e80.kappa, 4);
         assert_eq!(s128.kappa, 6);
-        assert_eq!(s128_lrp.kappa, 4);
+        assert_eq!(s128_lrp.kappa, 6, "Lrp3Layer executing TTRP must size kappa with S_JL = 1024");
         assert_eq!(e80.m_jl(), 320);
         assert_eq!(s128.m_jl(), 544);
         assert!(e80.proof_wire_bytes() <= 6 * 1024, "e80={}", e80.proof_wire_bytes());
@@ -4013,7 +4049,7 @@ mod tests {
             })
             .collect();
         let params = PikkuFoldParams::standard128_lrp_keccak(20);
-        assert_eq!(params.kappa, 4);
+        assert_eq!(params.kappa, 6);
         assert_eq!(params.hash_mode, PikkuFoldHashMode::Keccak256);
         let cm_fresh = vec![0u8; params.cm_packed_bytes()];
         let mut prover = PikkuFoldProverState::new([0x22; 32], [0x33; 32], params);
@@ -4029,5 +4065,84 @@ mod tests {
         let mut scratch = alloc::boxed::Box::new(PikkuFoldScratch::zeroed());
         verify_evm_pikkufold_keccak_envelope_with_scratch(&vk_dig, &[0x55; 32], &env, &mut scratch)
             .expect("N=2^28 EVM Keccak envelope must verify");
+
+        // M6: flipping ANY byte in header `52..64` (`bps2_bind_digest[..12]`) MUST be rejected!
+        for hdr_byte in 52..64 {
+            let mut bad_env = env.clone();
+            bad_env[32 + cm_fresh.len() + hdr_byte] ^= 1;
+            assert_eq!(
+                verify_evm_pikkufold_keccak_envelope_with_scratch(&vk_dig, &[0x55; 32], &bad_env, &mut scratch),
+                Err(PikkuFoldError::InvalidProof),
+                "header byte {hdr_byte} must not be malleable"
+            );
+        }
+    }
+
+    #[test]
+    fn late_non_canonical_cm_fresh_rejected_in_phase0_without_mutating_pka_or_evm() {
+        let params = PikkuFoldParams::standard128(4);
+        assert_eq!(params.kappa, 4);
+        let mut state = vec![0u8; pka_state_bytes(params.kappa as usize)];
+        init_pka_state(&mut state, &[0x11; 32], &[0x22; 32], params).unwrap();
+        let state_before = state.clone();
+
+        // Craft `cm_fresh_packed` whose rows 0..2 are canonical (`0`) but late row 3 has a
+        // non-canonical 49-bit limb (`all 1s = 2^49 - 1 >= Q49`)!
+        let mut bad_cm = vec![0u8; params.cm_packed_bytes()];
+        let late_row_off = (params.kappa as usize - 1) * RING256_Q49_BYTES;
+        for b in &mut bad_cm[late_row_off..late_row_off + 7] {
+            *b = 0xFF;
+        }
+
+        // Build a matching proof header whose `cm_fresh_dig` & `bps2_bind_digest[..12]` match `bad_cm`!
+        let bps2_bind = [0x77u8; 32];
+        let mut proof = vec![0u8; params.proof_wire_bytes()];
+        proof[0..4].copy_from_slice(&PIKKUFOLD_PROOF_MAGIC);
+        proof[4] = params.tier as u8;
+        proof[5] = params.proj_mode as u8;
+        proof[6] = params.v_rings;
+        proof[7] = 0; // rej_nonce
+        proof[8..12].copy_from_slice(&0u32.to_le_bytes());
+        proof[12..20].copy_from_slice(&params.b_fresh.to_le_bytes());
+        let dig = SoftwareSha256::hash_slices(&[b"dsig/cm-fresh/v1", &bad_cm]);
+        proof[20..52].copy_from_slice(&dig);
+        proof[52..64].copy_from_slice(&bps2_bind[..12]);
+
+        // Phase 0 MUST reject immediately before any fold phase or PKA state mutation!
+        let mut scratch = alloc::boxed::Box::new(PikkuFoldScratch::zeroed());
+        assert_eq!(
+            verify_fold_step_crank::<SoftwareSha256>(&mut state, &bad_cm, &bps2_bind, &proof, &mut scratch),
+            Err(PikkuFoldError::NonCanonicalField)
+        );
+        assert_eq!(scratch.phase_done, 0, "stage must remain at phase 0 so it can be cleanly closed");
+        assert_eq!(state, state_before, "PKA state and lock byte must remain completely untouched");
+
+        // M6 on stateful verifier: flipping header byte 52 MUST fail immediately in Phase 0!
+        let good_cm = vec![0u8; params.cm_packed_bytes()];
+        let good_dig = SoftwareSha256::hash_slices(&[b"dsig/cm-fresh/v1", &good_cm]);
+        proof[20..52].copy_from_slice(&good_dig);
+        proof[52] ^= 1;
+        assert_eq!(
+            verify_fold_step_crank::<SoftwareSha256>(&mut state, &good_cm, &bps2_bind, &proof, &mut scratch),
+            Err(PikkuFoldError::InvalidProof)
+        );
+
+        // M8 on EVM Keccak envelope verifier: non-canonical late `cm_fresh` row MUST be rejected!
+        let k_params = PikkuFoldParams::standard128_keccak(4);
+        let mut k_proof = vec![0u8; k_params.proof_wire_bytes()];
+        k_proof[0..4].copy_from_slice(&PIKKUFOLD_KECCAK_PROOF_MAGIC);
+        k_proof[4] = k_params.tier as u8;
+        k_proof[5] = k_params.proj_mode as u8;
+        k_proof[6] = k_params.v_rings;
+        k_proof[12..20].copy_from_slice(&k_params.b_fresh.to_le_bytes());
+        let k_dig = SoftwareKeccak256::hash_slices(&[b"dsig/cm-fresh/v1", &bad_cm]);
+        k_proof[20..52].copy_from_slice(&k_dig);
+        k_proof[52..64].copy_from_slice(&bps2_bind[..12]);
+        let k_vk = pikkufold_keccak_vk_digest(&[0x22; 32], &k_params);
+        let k_env = encode_evm_pikkufold_proof(&[0x22; 32], &bad_cm, &k_proof);
+        assert_eq!(
+            verify_evm_pikkufold_keccak_envelope_with_scratch(&k_vk, &bps2_bind, &k_env, &mut scratch),
+            Err(PikkuFoldError::NonCanonicalField)
+        );
     }
 }

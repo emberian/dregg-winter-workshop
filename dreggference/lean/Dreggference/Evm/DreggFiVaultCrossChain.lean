@@ -48,7 +48,8 @@ evm_fn vaultEscrowCrossChainIntent := {
   raw! vRequireInitialized;
   raw! vAcquireOuterMutex;
   require_calldata_min! 452;
-  raw! (validateCrossChainTermsAbiAt 4 1);
+  raw! (.callFn vFnIdxValidateCrossChainIntent);
+  let_var intentId := getVar 47;
   let_var poolScope := sload[pushNat vSlotPoolScope];
   require!
     (eAnd (eEq (eCalldataLoad (pushNat 4)) poolScope)
@@ -64,7 +65,6 @@ evm_fn vaultEscrowCrossChainIntent := {
   require! eIsZero (eSloadMap originNullifier vMapNullifiers) else revert "NullifierAlreadySpent()";
   let_var expiryTimestamp := cd[pushNat 324];
   require! eGt expiryTimestamp eTimestamp else revert "OrderExpired()";
-  let_var intentId := eCrossChainIntentIdAt 4;
   require! eIsZero (eSloadMap intentId vMapEscStatus) else revert "IntentAlreadyExists()";
   let_var sellAsset  := cd[pushNat 100];
   let_var sellAmount := cd[pushNat 132];
@@ -106,7 +106,8 @@ def vaultFillCrossChainIntentOnTarget : EvmStmt :=
     vRequireInitialized,
     vAcquireOuterMutex,
     requireCalldataMin 516,
-    validateCrossChainTermsAbiAt 4 1,
+    .callFn vFnIdxValidateCrossChainIntent,
+    setVar 6 (getVar 47),
     decodeAbiUintToVar 128 (pushNat 452) 2, -- buyDelivered
     decodeAbiUintToVar 160 (pushNat 484) 3, -- solverOriginRecipient
     setVar 4 (eSload (pushNat vSlotPoolScope)),
@@ -115,7 +116,6 @@ def vaultFillCrossChainIntentOnTarget : EvmStmt :=
     setVar 5 (eCalldataLoad (pushNat 196)), -- minBuyAmount
     whenDo (eLt (getVar 2) (getVar 5))
       (revertErr2 "ShortfallBuyDelivered(uint128,uint128)" (getVar 2) (getVar 5)),
-    setVar 6 (eCrossChainIntentIdAt 4),
     setVar 7 (eCrossChainFillKey (getVar 6) (getVar 4)),
     require (eIsZero (eSloadMap (getVar 7) vMapTargetChainFilled)) "IntentAlreadyFilled()",
     setVar 8 (eCalldataLoad (pushNat 164)), -- buyAsset
@@ -164,14 +164,17 @@ def vaultSettleOriginEscrowViaSpine : EvmStmt :=
     vRequireNonPayable,
     vAcquireOuterMutex,
     requireCalldataMin 932,
-    validateCrossChainTermsAbiAt 4 1,
+    .callFn vFnIdxValidateCrossChainIntent,
+    setVar 6 (getVar 47),
     -- Validate OutboxPayoutClaim ABI padding at offset 452
     decodeAbiUintToVar 160      (pushNat 644) 2, -- claim.recipient
     decodeAbiUintToVar 128      (pushNat 676) 3, -- claim.amount
     decodeAbiUintToVar 64       (pushNat 740) 4, -- claim.fillTimestamp
     decodeAbiFixedBytesToVar 16 (pushNat 804) 5, -- claim.drglinkBusCommitHi
-    setVar 6 (eCrossChainIntentIdAt 4),
-    require (eEq (eSloadMap (getVar 6) vMapEscStatus) (pushNat 1)) "IntentNotOpen()",
+    -- W5_09 C2: accept BOTH `OPEN (1)` AND `REFUND_REQUESTED (4)` so an in-flight pre-expiry
+    -- target fill arriving during the 2-phase refund challenge window preempts the maker refund!
+    setVar 15 (eSloadMap (getVar 6) vMapEscStatus),
+    require (eOr (eEq (getVar 15) (pushNat 1)) (eEq (getVar 15) (pushNat 4))) "IntentNotOpen()",
     whenDo
       (eOr (eNe (eCalldataLoad (pushNat 548)) (getVar 6))
         (eOr (eNe (eCalldataLoad (pushNat 580)) (eSloadMap (getVar 6) vMapEscFillKey))
@@ -215,6 +218,7 @@ def vaultSettleOriginEscrowViaSpine : EvmStmt :=
     setVar 12 (eSloadMap (getVar 10) vMapVaultLiability),
     require (eGe (getVar 12) (getVar 11)) "InsufficientVaultLiability()",
     sstoreMap (getVar 6) vMapEscStatus (pushNat 2),
+    sstoreMap (getVar 6) vMapEscRefundDeadline (pushNat 0),
     sstoreMap (getVar 10) vMapVaultLiability (eSub (getVar 12) (getVar 11)),
     setVar 32 (getVar 10),
     setVar 33 (getVar 2),
@@ -227,25 +231,28 @@ def vaultSettleOriginEscrowViaSpine : EvmStmt :=
     vReleaseOuterAndStop
   ]
 
-/-- `reclaimExpiredCrossChainIntent(CrossChainCoReceiptTerms,bytes)` (`2a2ffcc1`). -/
-evm_fn vaultReclaimExpiredCrossChainIntent := {
+/-- **Phase 1 (`requestOriginRefund`, `W5_09 C2`):**
+    After `timestamp > expiry + finalityGracePeriod`, opens a refund challenge window
+    `[timestamp, timestamp + finalityGracePeriod]` (`OPEN (1) -> REFUND_REQUESTED (4)`) without
+    releasing funds yet, giving any solver with an in-flight pre-expiry target fill a full
+    challenge window to call `settleOriginEscrowViaSpine` and preempt the refund! -/
+evm_fn vaultRequestOriginRefund := {
   raw! vRequireInitialized;
   require_non_payable! "TransferFailed()";
   with_tmutex! vTSlotOuterMutex, "FlashLockAlreadyOpen()" => {
     require_calldata_min! 516;
-    raw! (validateCrossChainTermsAbiAt 4 1);
+    raw! (.callFn vFnIdxValidateCrossChainIntent);
+    let_var intentId := getVar 47;
     let_var ownerProofRelOff := cd[pushNat 452];
     require!
       (eAnd (eGe ownerProofRelOff (pushNat 480))
         (eAnd (eLe ownerProofRelOff (pushNat 0x100000))
           (eLe (eAdd (pushNat 36) ownerProofRelOff) eCalldataSize)))
       else revert "InvalidTerms()";
-    let_var intentId := eCrossChainIntentIdAt 4;
     require! eEq (eSloadMap intentId vMapEscStatus) (pushNat 1) else revert "IntentNotOpen()";
-    let_var reclaimAfter := eAdd (eSloadMap intentId vMapEscExpiry) (eSload (pushNat vSlotFinalityGrace));
+    let_var grace := sload[pushNat vSlotFinalityGrace];
+    let_var reclaimAfter := eAdd (eSloadMap intentId vMapEscExpiry) grace;
     require! eGt eTimestamp reclaimAfter else revert "IntentNotYetExpired()";
-    -- REVIEW_08 H-2: escrow status (checked OPEN above) is the sole settle/refund mutual exclusion;
-    -- the bridge keeps no consumable per-intent state.
     let_var maker := sload_map[vMapEscMaker, intentId];
     when! eNe eCaller maker => {
       let_var reclaimDigest := keccak_pack[
@@ -262,11 +269,41 @@ evm_fn vaultReclaimExpiredCrossChainIntent := {
       );
       require! proofOk else revert "UnauthorizedReclaim()";
     }
+    let_var challengeDeadline := eAdd eTimestamp grace;
+    sstore_map[vMapEscStatus, intentId] := pushNat 4;
+    sstore_map[vMapEscRefundDeadline, intentId] := challengeDeadline;
+    emit_event! "CrossChainRefundRequested(bytes32,address,uint64)"
+      [intentId, maker]
+      [challengeDeadline];
+  }
+  stop!;
+}
+
+/-- **Phase 2 (`finalizeOriginRefund` / 2-phase `reclaimExpiredCrossChainIntent`, `W5_09 C2`):**
+    Completes `REFUND_REQUESTED (4) -> REFUNDED_TO_MAKER (3)` strictly after
+    `timestamp > vMapEscRefundDeadline[intentId]`. Direct 1-phase refund on an `OPEN (1)` escrow
+    is unconditionally refused (`RefundNotRequested()`), eliminating the async target-fill race! -/
+evm_fn vaultFinalizeOriginRefund := {
+  raw! vRequireInitialized;
+  require_non_payable! "TransferFailed()";
+  with_tmutex! vTSlotOuterMutex, "FlashLockAlreadyOpen()" => {
+    require_calldata_min! 452;
+    raw! (.callFn vFnIdxValidateCrossChainIntent);
+    let_var intentId := getVar 47;
+    let_var status := sload_map[vMapEscStatus, intentId];
+    when! eEq status (pushNat 1) => {
+      revert! "RefundNotRequested()";
+    }
+    require! eEq status (pushNat 4) else revert "IntentNotOpen()";
+    let_var deadline := sload_map[vMapEscRefundDeadline, intentId];
+    require! eGt eTimestamp deadline else revert "RefundChallengeWindowOpen()";
+    let_var maker      := sload_map[vMapEscMaker, intentId];
     let_var sellAsset  := sload_map[vMapEscSellAsset, intentId];
     let_var sellAmount := sload_map[vMapEscSellAmount, intentId];
     let_var curLiab    := sload_map[vMapVaultLiability, sellAsset];
     require! eGe curLiab sellAmount else revert "InsufficientVaultLiability()";
     sstore_map[vMapEscStatus, intentId] := pushNat 3;
+    sstore_map[vMapEscRefundDeadline, intentId] := pushNat 0;
     sstore_map[vMapVaultLiability, sellAsset] := eSub curLiab sellAmount;
     call_sub! vFnIdxTransferOut (sellAsset, maker, sellAmount);
     emit_event! "CrossChainEscrowRefundedToMaker(bytes32,address,uint128)"
@@ -275,6 +312,9 @@ evm_fn vaultReclaimExpiredCrossChainIntent := {
   }
   stop!;
 }
+
+/-- Alias preserving name for 2-phase refund finalization. -/
+abbrev vaultReclaimExpiredCrossChainIntent : EvmStmt := vaultFinalizeOriginRefund
 
 /-- View routes for `DreggFiVault` (including Cancun EIP-1153 `TLOAD`-backed `activeLocks(bytes32)`!). -/
 def vaultViewRoutes : List (String × EvmStmt) := [
@@ -333,6 +373,11 @@ def vaultViewRoutes : List (String × EvmStmt) := [
       tload_map[vTMapLockBusPortCommit, lockKey],
       tload_map[vTMapLockOpen, lockKey]
     ];
+  }),
+  ("refundDeadlines(bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    return_words! [sload_map[vMapEscRefundDeadline, cd[pushNat 4]]];
   }),
   ("crossChainEscrows(bytes32)", evm_block {
     require_non_payable! "TransferFailed()";

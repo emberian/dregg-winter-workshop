@@ -14,13 +14,19 @@
 //! Nothing here knows what a region is used for; applications (for example
 //! [`crate::commons_mind`]) pin prefixes of a tree and give them meaning.
 
+use std::sync::Arc;
+
+use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, digest50_to_words, turboshake256};
 use dsig_sheetpan::block::SheetpanSpineBlock;
+use dsig_slab::slab_circuit::SlabCircuitProof;
+use dsig_slab::zk::ZkPcsMode;
 use dsig_twist::{UmemBoundary as TwistUmemBoundary, UmemRoot};
 
 use crate::bushel_host::{
     AssetDelta, BushelId, Digest50, InstanceId, PrincipalId, Target, digest50, words_bytes,
 };
+use crate::prefix_umem_circuit::{PrivSpineCircuit, PrivSpineStatement};
 
 // ---------------------------------------------------------------------------------------------
 // BitPrefix and spatial orthogonality
@@ -427,6 +433,10 @@ pub fn climb_spine(prefix: &BitPrefix, siblings: &[Digest50], region_root: &Dige
 // ---------------------------------------------------------------------------------------------
 
 /// Prefix-radix `Digest50` spatial `Umem` state tree (`PanZk.Bushel.PrefixUmem.UmemTree`).
+///
+/// Uses persistent `Arc`-shared branch children with cached `Digest50` roots so `root()` is
+/// `O(1)` and path updates (`set_at`, `reanchor_frame`, `frame_view`) clone strictly `O(depth)`
+/// nodes without deep-copying untouched subtrees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrefixRadixUmem {
     Empty,
@@ -434,14 +444,30 @@ pub enum PrefixRadixUmem {
     /// `50 B` unopened sibling subtree (`BlindFrame`).
     BlindSibling(Digest50),
     Branch {
-        left: Box<PrefixRadixUmem>,
-        right: Box<PrefixRadixUmem>,
+        left: Arc<PrefixRadixUmem>,
+        right: Arc<PrefixRadixUmem>,
+        cached_root: Digest50,
     },
+}
+
+/// One changed subtree/leaf reported by [`PrefixRadixUmem::diff_since`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UmemDiffEntry {
+    pub prefix: BitPrefix,
+    pub old_root: Digest50,
+    pub new_root: Digest50,
+    pub new_slot: Option<UmemRegionSlot>,
 }
 
 impl PrefixRadixUmem {
     pub fn branch(left: Self, right: Self) -> Self {
-        Self::Branch { left: Box::new(left), right: Box::new(right) }
+        Self::branch_arc(Arc::new(left), Arc::new(right))
+    }
+
+    /// Construct a `Branch` directly from persistent `Arc` children while caching its `Digest50` root.
+    pub fn branch_arc(left: Arc<Self>, right: Arc<Self>) -> Self {
+        let cached_root = umem_node_digest(&left.root(), &right.root());
+        Self::Branch { left, right, cached_root }
     }
 
     pub fn root(&self) -> Digest50 {
@@ -449,7 +475,7 @@ impl PrefixRadixUmem {
             Self::Empty => digest50(b"bushel.umem.empty.v1", &[]),
             Self::Leaf(slot) => slot.leaf_digest(),
             Self::BlindSibling(h) => *h,
-            Self::Branch { left, right } => umem_node_digest(&left.root(), &right.root()),
+            Self::Branch { cached_root, .. } => *cached_root,
         }
     }
 
@@ -462,7 +488,7 @@ impl PrefixRadixUmem {
             Self::BlindSibling(h) => Self::BlindSibling(*h),
             Self::Leaf(slot) if slot.is_persistent() => Self::Leaf(slot.clone()),
             Self::Leaf(slot) => Self::BlindSibling(slot.leaf_digest()),
-            Self::Branch { left, right } => Self::branch(left.sensory_core(), right.sensory_core()),
+            Self::Branch { left, right, .. } => Self::branch(left.sensory_core(), right.sensory_core()),
         }
     }
 
@@ -493,18 +519,17 @@ impl PrefixRadixUmem {
                     Err(PrefixUmemError::IncompatibleViews)
                 }
             }
-            (Self::Branch { left: l1, right: r1 }, Self::Branch { left: l2, right: r2 }) => {
-                Ok(Self::branch(l1.pcm_op(l2)?, r1.pcm_op(r2)?))
-            }
+            (
+                Self::Branch { left: l1, right: r1, .. },
+                Self::Branch { left: l2, right: r2, .. },
+            ) => Ok(Self::branch(l1.pcm_op(l2)?, r1.pcm_op(r2)?)),
             _ => Err(PrefixUmemError::IncompatibleViews),
         }
     }
 
     /// Mirrors `UmemPcm.reanchorFrame`: re-point the frame `self` (a view composing with the
-    /// pre-state of an update along `active`) at the post-state `post`. The blind sibling that
-    /// stood for the updated subtree is replaced by `post`'s digest of it; every subtree off the
-    /// path is untouched (`exclusive_leaf_update_reanchored`). `None` when `self` and `post` do
-    /// not follow `active` the same way.
+    /// pre-state of an update along `active`) at the post-state `post`. Shares untouched sibling
+    /// `Arc` subtrees in `O(1)` per level!
     pub fn reanchor_frame(&self, active: &BitPrefix, post: &Self) -> Option<Self> {
         fn go(f: &PrefixRadixUmem, bits: &[bool], post: &PrefixRadixUmem) -> Option<PrefixRadixUmem> {
             if let PrefixRadixUmem::BlindSibling(_) = f {
@@ -513,14 +538,14 @@ impl PrefixRadixUmem {
             match (bits.split_first(), f, post) {
                 (
                     Some((&false, rest)),
-                    PrefixRadixUmem::Branch { left: fl, right: fr },
+                    PrefixRadixUmem::Branch { left: fl, right: fr, .. },
                     PrefixRadixUmem::Branch { left: pl, .. },
-                ) => go(fl, rest, pl).map(|l| PrefixRadixUmem::branch(l, (**fr).clone())),
+                ) => go(fl, rest, pl).map(|l| PrefixRadixUmem::branch_arc(Arc::new(l), Arc::clone(fr))),
                 (
                     Some((&true, rest)),
-                    PrefixRadixUmem::Branch { left: fl, right: fr },
+                    PrefixRadixUmem::Branch { left: fl, right: fr, .. },
                     PrefixRadixUmem::Branch { right: pr, .. },
-                ) => go(fr, rest, pr).map(|r| PrefixRadixUmem::branch((**fl).clone(), r)),
+                ) => go(fr, rest, pr).map(|r| PrefixRadixUmem::branch_arc(Arc::clone(fl), Arc::new(r))),
                 _ => None,
             }
         }
@@ -531,7 +556,7 @@ impl PrefixRadixUmem {
         let mut cur = self;
         for &bit in prefix.bits() {
             match cur {
-                Self::Branch { left, right } => {
+                Self::Branch { left, right, .. } => {
                     cur = if bit { right } else { left };
                 }
                 Self::Empty | Self::Leaf(_) | Self::BlindSibling(_) => return None,
@@ -540,6 +565,8 @@ impl PrefixRadixUmem {
         Some(cur)
     }
 
+    /// Persistent `O(depth)` path copy: clones only `Arc` handles of untouched sibling subtrees
+    /// and caches the updated `Digest50` root at every ancestor along `prefix`.
     pub fn set_at(&self, prefix: &BitPrefix, replacement: Self) -> Result<Self, PrefixUmemError> {
         fn go(
             tree: &PrefixRadixUmem,
@@ -550,11 +577,17 @@ impl PrefixRadixUmem {
                 return Ok(replacement);
             };
             match tree {
-                PrefixRadixUmem::Branch { left, right } => {
+                PrefixRadixUmem::Branch { left, right, .. } => {
                     if bit {
-                        Ok(PrefixRadixUmem::branch((**left).clone(), go(right, rest, replacement)?))
+                        Ok(PrefixRadixUmem::branch_arc(
+                            Arc::clone(left),
+                            Arc::new(go(right, rest, replacement)?),
+                        ))
                     } else {
-                        Ok(PrefixRadixUmem::branch(go(left, rest, replacement)?, (**right).clone()))
+                        Ok(PrefixRadixUmem::branch_arc(
+                            Arc::new(go(left, rest, replacement)?),
+                            Arc::clone(right),
+                        ))
                     }
                 }
                 PrefixRadixUmem::Empty
@@ -572,13 +605,13 @@ impl PrefixRadixUmem {
     }
 
     /// The view of `self` that opens only the subtree at `active`: every sibling met on the way
-    /// down is a `BlindSibling` of its root. Same root as `self`.
+    /// down is a `BlindSibling` of its cached `O(1)` root. Same root as `self`.
     pub fn frame_view(&self, active: &BitPrefix) -> Result<Self, PrefixUmemError> {
         fn go(tree: &PrefixRadixUmem, bits: &[bool]) -> Result<PrefixRadixUmem, PrefixUmemError> {
             let Some((&bit, rest)) = bits.split_first() else {
                 return Ok(tree.clone());
             };
-            let PrefixRadixUmem::Branch { left, right } = tree else {
+            let PrefixRadixUmem::Branch { left, right, .. } = tree else {
                 return Err(PrefixUmemError::PrefixNotResolvable);
             };
             Ok(if bit {
@@ -596,7 +629,7 @@ impl PrefixRadixUmem {
         let mut cur = self;
         let mut out = Vec::with_capacity(active.len());
         for &bit in active.bits() {
-            let Self::Branch { left, right } = cur else {
+            let Self::Branch { left, right, .. } = cur else {
                 return Err(PrefixUmemError::PrefixNotResolvable);
             };
             let (next, sib) = if bit { (right, left) } else { (left, right) };
@@ -604,6 +637,107 @@ impl PrefixRadixUmem {
             cur = next;
         }
         Ok(out)
+    }
+
+    /// **`O(Δ · depth)` Spatial Merkle Diff (`diff_since`):**
+    /// Compares `self` (old snapshot) against `new_tree` restricted to `frustum_scope` on `target`,
+    /// returning `(diffs, nodes_visited)`:
+    /// - Skips EVERY subtree whose cached 50-byte `Digest50` root is equal (`old.root() == new.root()`),
+    ///   including unchanged 50 B `BlindSibling` subtrees and shared `Arc` pointers in `O(1)`!
+    /// - Skips EVERY subtree spatially disjoint from `frustum_scope`'s prefix in `O(1)`!
+    pub fn diff_since(
+        &self,
+        new_tree: &Self,
+        frustum_scope: &RegionScope,
+        target: Target,
+    ) -> (Vec<UmemDiffEntry>, usize) {
+        let scope_prefix: Option<&BitPrefix> = match frustum_scope {
+            RegionScope::Any => None,
+            RegionScope::Bushel(b) => {
+                if target.0 != *b {
+                    return (Vec::new(), 0);
+                }
+                None
+            }
+            RegionScope::Object(b, i) => {
+                if target != (*b, *i) {
+                    return (Vec::new(), 0);
+                }
+                None
+            }
+            RegionScope::Region { bushel_id, instance_id, prefix } => {
+                if target != (*bushel_id, *instance_id) {
+                    return (Vec::new(), 0);
+                }
+                Some(prefix)
+            }
+        };
+
+        fn path_intersects_frustum(path: &[bool], scope_prefix: Option<&BitPrefix>) -> bool {
+            let Some(sp) = scope_prefix else {
+                return true;
+            };
+            let n = path.len().min(sp.len());
+            path[..n] == sp.bits()[..n]
+        }
+
+        fn go(
+            old: &PrefixRadixUmem,
+            new: &PrefixRadixUmem,
+            path: &mut Vec<bool>,
+            scope_prefix: Option<&BitPrefix>,
+            out: &mut Vec<UmemDiffEntry>,
+            visited: &mut usize,
+        ) {
+            if !path_intersects_frustum(path, scope_prefix) {
+                return;
+            }
+            *visited += 1;
+            let old_r = old.root();
+            let new_r = new.root();
+            if old_r == new_r {
+                return;
+            }
+            match (old, new) {
+                (
+                    PrefixRadixUmem::Branch { left: ol, right: or, .. },
+                    PrefixRadixUmem::Branch { left: nl, right: nr, .. },
+                ) => {
+                    path.push(false);
+                    if !Arc::ptr_eq(ol, nl) {
+                        go(ol, nl, path, scope_prefix, out, visited);
+                    }
+                    path.pop();
+                    path.push(true);
+                    if !Arc::ptr_eq(or, nr) {
+                        go(or, nr, path, scope_prefix, out, visited);
+                    }
+                    path.pop();
+                }
+                (_, PrefixRadixUmem::Leaf(slot)) => {
+                    out.push(UmemDiffEntry {
+                        prefix: BitPrefix(path.clone()),
+                        old_root: old_r,
+                        new_root: new_r,
+                        new_slot: Some(slot.clone()),
+                    });
+                }
+                _ => {
+                    out.push(UmemDiffEntry {
+                        prefix: BitPrefix(path.clone()),
+                        old_root: old_r,
+                        new_root: new_r,
+                        new_slot: None,
+                    });
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut visited = 0usize;
+        let mut path = Vec::new();
+        go(self, new_tree, &mut path, scope_prefix, &mut out, &mut visited);
+        (out, visited)
     }
 
     pub fn check_frameable(
@@ -748,6 +882,10 @@ impl BlindFrameSpine {
             sib_bytes.extend_from_slice(&s.sibling_prefix.canonical_bytes());
             sib_bytes.extend_from_slice(&s.sibling_root);
         }
+        let (sb_flag, sb_bytes): ([u8; 1], Vec<u8>) = match &self.spine_block {
+            Some(b) => ([1u8], b.step.stmt.to_bytes().to_vec()),
+            None => ([0u8], Vec::new()),
+        };
         digest50(
             b"bushel.umem.blind_frame_spine.v1",
             &[
@@ -760,6 +898,8 @@ impl BlindFrameSpine {
                 &tw_flag,
                 &tw_bytes,
                 &sib_bytes,
+                &sb_flag,
+                &sb_bytes,
             ],
         )
     }
@@ -819,6 +959,80 @@ impl BlindFrameSpine {
 
 pub trait BlindFrameVerifier {
     fn verify_blind_frame(&self, frame: &BlindFrameSpine) -> Result<(), PrefixUmemError>;
+}
+
+/// Unified `Umem` Merkle transition certificate welding the public [`BlindFrameSpine`] path
+/// and the zero-knowledge hidden-prefix [`PrivSpineCircuit`] (`prefix_spine_d4.slbc`) path
+/// under ONE canonical verifier surface (closing `F-1`).
+#[derive(Clone, Debug)]
+pub enum VerifiedUmemTransition {
+    PublicClimb(BlindFrameSpine),
+    HiddenPrivSpine {
+        target: Target,
+        statement: PrivSpineStatement,
+        context: Vec<u8>,
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
+        proof: Box<SlabCircuitProof>,
+    },
+}
+
+impl VerifiedUmemTransition {
+    pub fn target(&self) -> Target {
+        match self {
+            Self::PublicClimb(s) => s.target,
+            Self::HiddenPrivSpine { target, .. } => *target,
+        }
+    }
+
+    pub fn pre_root(&self) -> Digest50 {
+        match self {
+            Self::PublicClimb(s) => s.pre_tree_root,
+            Self::HiddenPrivSpine { statement, .. } => statement.pre_tree_root,
+        }
+    }
+
+    pub fn post_root(&self) -> Digest50 {
+        match self {
+            Self::PublicClimb(s) => s.post_tree_root,
+            Self::HiddenPrivSpine { statement, .. } => statement.post_tree_root,
+        }
+    }
+
+    /// Cryptographically verify the Merkle transition (host climb for `PublicClimb`, real
+    /// `PrivSpineCircuit::verify` over `PREFIX_SPINE_D4_SLBC` for `HiddenPrivSpine`).
+    pub fn verify(&self) -> Result<(), PrefixUmemError> {
+        match self {
+            Self::PublicClimb(spine) => spine.verify_climb(),
+            Self::HiddenPrivSpine { statement, context, profile, mode, proof, .. } => {
+                let circuit = PrivSpineCircuit::load()
+                    .map_err(|e| PrefixUmemError::VerifierRejected(format!("{e}")))?;
+                circuit
+                    .verify(statement, context, *profile, *mode, proof)
+                    .map_err(|e| PrefixUmemError::VerifierRejected(format!("{e}")))
+            }
+        }
+    }
+}
+
+/// Concrete [`BlindFrameVerifier`] implementation verifying both `BlindFrameSpine::verify_climb`
+/// and (via [`Self::verify_transition`]) hidden [`PrivSpineCircuit`] proofs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CanonicalBlindFrameVerifier;
+
+impl BlindFrameVerifier for CanonicalBlindFrameVerifier {
+    fn verify_blind_frame(&self, frame: &BlindFrameSpine) -> Result<(), PrefixUmemError> {
+        frame.verify_climb()
+    }
+}
+
+impl CanonicalBlindFrameVerifier {
+    pub fn verify_transition(
+        &self,
+        transition: &VerifiedUmemTransition,
+    ) -> Result<(), PrefixUmemError> {
+        transition.verify()
+    }
 }
 
 #[cfg(test)]
@@ -939,5 +1153,69 @@ mod tests {
             .set_at(&BitPrefix::from_bits([false]), PrefixRadixUmem::Empty)
             .unwrap();
         assert!(BlindFrameSpine::of_step((9, 1), &p_rom, &tree, &both, None).is_err());
+    }
+
+    #[test]
+    fn arc_persistent_set_at_shares_subtrees_and_diff_since_is_o_delta_depth() {
+        // Build a balanced depth-6 tree (64 leaves) and verify O(depth) Arc sharing + O(Δ·depth) diff.
+        fn build_balanced(depth: usize, seed: u8) -> PrefixRadixUmem {
+            if depth == 0 {
+                PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin {
+                    carrier_digest: [seed; 50],
+                })
+            } else {
+                PrefixRadixUmem::branch(
+                    build_balanced(depth - 1, seed.wrapping_mul(3).wrapping_add(1)),
+                    build_balanced(depth - 1, seed.wrapping_mul(5).wrapping_add(2)),
+                )
+            }
+        }
+        let tree0 = build_balanced(6, 7);
+        let target_pfx = BitPrefix::from_bits([false, true, false, true, false, true]);
+        let tree1 = tree0
+            .set_at(
+                &target_pfx,
+                PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin {
+                    carrier_digest: [0xEE; 50],
+                }),
+            )
+            .unwrap();
+
+        // Untouched right half (`[true]`) MUST share the exact same `Arc` pointer (zero deep clone)!
+        if let (
+            PrefixRadixUmem::Branch { right: r0, .. },
+            PrefixRadixUmem::Branch { right: r1, .. },
+        ) = (&tree0, &tree1)
+        {
+            assert!(Arc::ptr_eq(r0, r1), "untouched sibling subtree must share Arc");
+        } else {
+            panic!("expected branches");
+        }
+
+        // `diff_since` over full scope visits strictly O(depth) nodes (~7), NOT 127!
+        let (diffs, visited) = tree0.diff_since(&tree1, &RegionScope::Any, (1, 1));
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].prefix, target_pfx);
+        assert!(visited <= 14, "expected O(depth) visited nodes, got {visited}");
+
+        // Frustum-scoped `diff_since` on disjoint right subtree (`[true]`) visits 0 changed entries!
+        let right_frustum = RegionScope::Region {
+            bushel_id: 1,
+            instance_id: 1,
+            prefix: BitPrefix::from_bits([true]),
+        };
+        let (right_diffs, right_visited) = tree0.diff_since(&tree1, &right_frustum, (1, 1));
+        assert!(right_diffs.is_empty());
+        assert!(right_visited <= 2);
+
+        // BlindSibling unchanged subtree is skipped in O(1)!
+        let blinded0 = tree0.blind_at(&BitPrefix::from_bits([true])).unwrap();
+        let blinded1 = tree1.blind_at(&BitPrefix::from_bits([true])).unwrap();
+        assert_eq!(blinded0.root(), tree0.root());
+        assert_eq!(blinded1.root(), tree1.root());
+        let (blind_diffs, blind_visited) = blinded0.diff_since(&blinded1, &RegionScope::Any, (1, 1));
+        assert_eq!(blind_diffs.len(), 1);
+        assert_eq!(blind_diffs[0].prefix, target_pfx);
+        assert!(blind_visited <= 14);
     }
 }

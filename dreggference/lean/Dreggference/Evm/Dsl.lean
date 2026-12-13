@@ -287,6 +287,60 @@ def checkProgValid (prog : EvmProg) : Except String (Option Nat) := do
   checkFnsAux prog.fns prog.fns.size
   checkStmtStack prog.fns.size prog.main 0
 
+/-- Whole-program physical EVM stack peak analysis across the non-recursive subroutine call DAG
+    (`W5_08 #5`). Tracks hidden caller words, `PUSH2` jump targets in `ifNz`/`whileNz`, and the
+    return PC + callee peak on `callFn`. Returns `(peakPhysicalDepth, exitLocalHeight?)`. -/
+def stmtMaxStackDepth (fnPeaks : Array Nat) : EvmStmt → Nat → Nat × Option Nat
+  | .skip, h => (h, some h)
+  | .prim p, h =>
+      match primOpStepStack p h with
+      | .ok h' => (Nat.max h h', some h')
+      | .error _ => (maxStackDepth + 1, none)
+  | .halt _, h => (h, none)
+  | .seq s1 s2, h =>
+      let (p1, out1) := stmtMaxStackDepth fnPeaks s1 h
+      match out1 with
+      | none => (p1, none)
+      | some hMid =>
+          let (p2, out2) := stmtMaxStackDepth fnPeaks s2 hMid
+          (Nat.max p1 p2, out2)
+  | .ifNz thenS elseS, h =>
+      -- `ISZERO` (`h`), `PUSH2 elsePc` (`h + 1`), `JUMPI` (`h - 1`), then branches;
+      -- then-branch fallthrough pushes `joinPc` (`ht + 1`) before `JUMP`.
+      let (pt, ot) := stmtMaxStackDepth fnPeaks thenS (h - 1)
+      let (pe, oe) := stmtMaxStackDepth fnPeaks elseS (h - 1)
+      let ptFall := match ot with | some ht => Nat.max pt (ht + 1) | none => pt
+      let peak := Nat.max (h + 1) (Nat.max ptFall pe)
+      let out := match ot, oe with
+        | some ht, _ => some ht
+        | none, some he => some he
+        | none, none => none
+      (peak, out)
+  | .whileNz condS bodyS, h =>
+      -- `condS` reaches `h + 1`; `ISZERO` (`h + 1`), `PUSH2 exitPc` (`h + 2`), `JUMPI` (`h`),
+      -- `bodyS` at `h`, fallthrough `PUSH2 loopPc` (`h + 1`), `JUMP` (`h`).
+      let (pc, _) := stmtMaxStackDepth fnPeaks condS h
+      let (pb, ob) := stmtMaxStackDepth fnPeaks bodyS h
+      let pbFall := match ob with | some hb => Nat.max pb (hb + 1) | none => pb
+      (Nat.max (Nat.max pc (h + 2)) pbFall, some h)
+  | .callFn idx, h =>
+      -- Prologue pushes `retPc` (`h + 1`) and `fnPc` (`h + 2`), `JUMP` (`h + 1`), then callee
+      -- runs with `h + 1` hidden words on the physical EVM stack!
+      let calleePeak := fnPeaks.getD idx 0
+      (Nat.max (h + 2) (h + 1 + calleePeak), some h)
+
+/-- Bottom-up physical stack peak for every subroutine `0 .. fns.size - 1` in DAG order. -/
+def computeFnMaxStackPeaks (fns : Array EvmFn) : Array Nat :=
+  fns.foldl (fun peaks fn =>
+    let (p, _) := stmtMaxStackDepth peaks fn.body 0
+    peaks.push p) #[]
+
+/-- Exact worst-case physical EVM stack depth across `prog.main` and every reachable subroutine
+    (including hidden caller frames, return PCs, and `PUSH2` glue words). -/
+def progMaxStackDepth (prog : EvmProg) : Nat :=
+  let fnPeaks := computeFnMaxStackPeaks prog.fns
+  (stmtMaxStackDepth fnPeaks prog.main 0).1
+
 /-! ## 4. Direct `Jaune`-Backed Exact-Gas Operational Evaluator (`EvmProg.eval`) -/
 
 /-- Replace the operand stack in a `Jaune.Frame.State`. -/
@@ -605,19 +659,25 @@ def emitFnsFrom (fnOffsets : Array Nat) : List EvmFn → Nat → List UInt8
 /-- Compile a structured `EvmProg` into raw Cancun/Osaka EVM runtime bytecode, enforcing:
     1. All `PrimOp` / `HaltOp` invariants, stack-underflow freedom, branch-join stack agreement,
        and non-recursive subroutine call-DAG ordering (`checkProgValid`);
-    2. EIP-170 deployed runtime bytecode cap (`≤ 24,576` bytes, guaranteeing all `PUSH2` jump
+    2. Whole-program physical EVM stack depth bound (`progMaxStackDepth prog ≤ maxStackDepth = 1024`,
+       including hidden caller frames, return PCs, and nested calls, `W5_08 #5`);
+    3. EIP-170 deployed runtime bytecode cap (`≤ 24,576` bytes, guaranteeing all `PUSH2` jump
        targets fit strictly inside `16` bits `< 65,536`). -/
 def EvmProg.compile (prog : EvmProg) : Except String ByteArray := do
   let _ ← checkProgValid prog
-  let mainStopSize := stmtByteSize prog.main + 1
-  let fnOffsets := computeFnOffsets mainStopSize prog.fns
-  let mainBytes := emitStmt fnOffsets prog.main 0 ++ [0x00]
-  let fnBytes := emitFnsFrom fnOffsets prog.fns.toList mainStopSize
-  let allBytes := mainBytes ++ fnBytes
-  if maxCodeSize < allBytes.length then
-    .error s!"EIP-170 code size exceeded: {allBytes.length} > {maxCodeSize}"
+  let peak := progMaxStackDepth prog
+  if maxStackDepth < peak then
+    .error s!"EVM max stack depth exceeded: {peak} > {maxStackDepth}"
   else
-    .ok (ByteArray.mk allBytes.toArray)
+    let mainStopSize := stmtByteSize prog.main + 1
+    let fnOffsets := computeFnOffsets mainStopSize prog.fns
+    let mainBytes := emitStmt fnOffsets prog.main 0 ++ [0x00]
+    let fnBytes := emitFnsFrom fnOffsets prog.fns.toList mainStopSize
+    let allBytes := mainBytes ++ fnBytes
+    if maxCodeSize < allBytes.length then
+      .error s!"EIP-170 code size exceeded: {allBytes.length} > {maxCodeSize}"
+    else
+      .ok (ByteArray.mk allBytes.toArray)
 
 /-- Wrap runtime bytecode in minimal standard EVM `CREATE` deployment initcode
     (`PUSH2 len; DUP1; PUSH2 11; PUSH0; CODECOPY; PUSH0; RETURN ++ runtime`). -/
@@ -864,36 +924,86 @@ def PackedField.byteLen : PackedField → Nat
 def packedFieldsByteLen (fields : List PackedField) : Nat :=
   fields.foldl (fun acc f => acc + f.byteLen) 0
 
+/-- Emit exact 32-byte big-endian `MSTORE` chunks covering every byte of `bs` without silent
+    truncation or stale hashed memory gaps (`W5_08 #3`). For `1 ≤ bs.length ≤ 32`, emits one
+    identical 32-byte `MSTORE`; for `bs.length > 32`, emits consecutive chunks at `base, base+32, ...`. -/
+def writeAsciiChunksAux : Nat → Nat → List UInt8 → List EvmStmt
+  | 0, _, _ => []
+  | _, _, [] => []
+  | fuel + 1, base, bs =>
+      let chunk := bs.take 32
+      let padded := chunk ++ List.replicate (32 - chunk.length) 0
+      let w := bytesToWordBE padded
+      mstore (pushNat base) (pushWord w) ::
+        writeAsciiChunksAux fuel (base + 32) (bs.drop 32)
+
 /-- Pack a list of `PackedField`s sequentially into scratch memory starting at `bufBase`
-    and push their exact `KECCAK256` digest onto the operand stack. -/
+    and push their exact `KECCAK256` digest onto the operand stack. Uses `O(n)` prepend+reverse
+    accumulation (`W5_08 #11`) and multi-word ASCII chunking (`W5_08 #3`). -/
 def eKeccakPackedAt (bufBase : Nat) (fields : List PackedField) : EvmStmt :=
   let step (acc : List EvmStmt × Nat) (f : PackedField) : List EvmStmt × Nat :=
-    let (stmts, curOff) := acc
+    let (revStmts, curOff) := acc
     match f with
     | .ascii tag =>
       let bs := asciiBytes tag
-      let padded := bs ++ List.replicate (32 - bs.length) 0
-      let w := bytesToWordBE (padded.take 32)
-      (stmts ++ [mstore (pushNat (bufBase + curOff)) (pushWord w)], curOff + bs.length)
+      let chunks := writeAsciiChunksAux bs.length (bufBase + curOff) bs
+      (chunks.reverse ++ revStmts, curOff + bs.length)
     | .b32 e =>
-      (stmts ++ [mstore (pushNat (bufBase + curOff)) e], curOff + 32)
+      (mstore (pushNat (bufBase + curOff)) e :: revStmts, curOff + 32)
     | .b24 e =>
-      (stmts ++ [mstore (pushNat (bufBase + curOff)) e], curOff + 24)
+      (mstore (pushNat (bufBase + curOff)) e :: revStmts, curOff + 24)
     | .b16 e =>
-      (stmts ++ [mstore (pushNat (bufBase + curOff)) e], curOff + 16)
+      (mstore (pushNat (bufBase + curOff)) e :: revStmts, curOff + 16)
     | .addr e =>
-      (stmts ++ [mstore (pushNat (bufBase + curOff)) (eShl e (pushNat 96))], curOff + 20)
+      (mstore (pushNat (bufBase + curOff)) (eShl e (pushNat 96)) :: revStmts, curOff + 20)
     | .u128 e =>
-      (stmts ++ [mstore (pushNat (bufBase + curOff)) (eShl e (pushNat 128))], curOff + 16)
+      (mstore (pushNat (bufBase + curOff)) (eShl e (pushNat 128)) :: revStmts, curOff + 16)
     | .u64 e =>
-      (stmts ++ [mstore (pushNat (bufBase + curOff)) (eShl e (pushNat 192))], curOff + 8)
+      (mstore (pushNat (bufBase + curOff)) (eShl e (pushNat 192)) :: revStmts, curOff + 8)
     | .u32 e =>
-      (stmts ++ [mstore (pushNat (bufBase + curOff)) (eShl e (pushNat 224))], curOff + 4)
-  let (writes, totalLen) := fields.foldl step ([], 0)
-  seqList (writes ++ [eKeccakMem (pushNat bufBase) (pushNat totalLen)])
+      (mstore (pushNat (bufBase + curOff)) (eShl e (pushNat 224)) :: revStmts, curOff + 4)
+  let (revWrites, totalLen) := fields.foldl step ([], 0)
+  seqList (revWrites.reverse ++ [eKeccakMem (pushNat bufBase) (pushNat totalLen)])
 
 def eKeccakPacked (fields : List PackedField) : EvmStmt :=
   eKeccakPackedAt 0x0600 fields
+
+/-- Balanced binary tree repeating `s` exactly `2^k` times (depth `k`, avoiding deep linear ASTs). -/
+def repeatPow2 : Nat → EvmStmt → EvmStmt
+  | 0, s => s
+  | k + 1, s =>
+      let half := repeatPow2 k s
+      .seq half half
+
+/-- **Boundary Teeth for `W5_08 #3` (multi-word ASCII chunking) & `#5` (`maxStackDepth ≤ 1024`):**
+    1. `.ascii` tags of lengths `0, 1, 31, 32, 33, 63, 64` emit `0, 1, 1, 1, 2, 2, 2` `MSTORE` chunks
+       (covering all 33..64 bytes with zero unwritten stale gap!).
+    2. A program reaching exact physical depth `1024` compiles (`.isOk = true`), while `1025` net
+       pushes OR a shallow caller (`512` words) calling a shallow subroutine (`512` words,
+       physical peak `512 + 1 (retPc) + 512 = 1025 > 1024`) is statically rejected by `EvmProg.compile`! -/
+theorem dsl_ascii_chunks_and_max_stack_depth_teeth :
+    (writeAsciiChunksAux 0 0x0600 (List.replicate 0 0x41)).length = 0 ∧
+    (writeAsciiChunksAux 1 0x0600 (List.replicate 1 0x41)).length = 1 ∧
+    (writeAsciiChunksAux 31 0x0600 (List.replicate 31 0x41)).length = 1 ∧
+    (writeAsciiChunksAux 32 0x0600 (List.replicate 32 0x41)).length = 1 ∧
+    (writeAsciiChunksAux 33 0x0600 (List.replicate 33 0x41)).length = 2 ∧
+    (writeAsciiChunksAux 63 0x0600 (List.replicate 63 0x41)).length = 2 ∧
+    (writeAsciiChunksAux 64 0x0600 (List.replicate 64 0x41)).length = 2 ∧
+    (let push512 := repeatPow2 9 (pushNat 0)
+     let pop512  := repeatPow2 9 (.prim (.coreOp 0x50))
+     let push1024 := repeatPow2 10 (pushNat 0)
+     let p1024 : EvmProg := { fns := #[], main := push1024 }
+     let p1025 : EvmProg := { fns := #[], main := .seq push1024 (pushNat 0) }
+     let pNestedOver : EvmProg :=
+       { fns := #[{ name := "deep", body := .seq push512 pop512 }]
+         main := seqList [push512, .callFn 0, pop512] }
+     progMaxStackDepth p1024 = 1024 ∧
+     p1024.compile.isOk = true ∧
+     progMaxStackDepth p1025 = 1025 ∧
+     p1025.compile.isOk = false ∧
+     progMaxStackDepth pNestedOver = 1025 ∧
+     pNestedOver.compile.isOk = false) := by
+  decide +kernel
 
 /-- Build a 4-byte selector dispatch table (`[(sig, handlerStmt), ...]`), falling back to `fallback`
     when `CALLDATASIZE < 4` or no selector matches. -/
