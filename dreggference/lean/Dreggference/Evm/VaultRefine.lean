@@ -7,6 +7,7 @@ import Dreggference.Evm.DreggFiSpineBridge
 import Dreggference.Evm.PikkuFoldVerifier
 import Dreggference.Evm.DreggPortal
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # DreggFi EVM Artifacts: Direct `emberian/jaune` Refinement & Tactic-Driven Contract Proofs
@@ -273,6 +274,129 @@ theorem vWithSettleMutex_reverts_on_reentrancy (fns : Array EvmFn) (ctx : Jaune.
   unfold vWithSettleMutex
   evm_vcgen
 
+/-! ## 4. Chained spine rotation
+
+`DreggPortal.rotateSpineTip` packs, under `DRG/SPINE/ROTATE/v1`, the portal's scope and
+`vkKernel`, the era and roots it holds (read from storage, never from the caller), and the next
+era and roots with `batchDaRoot`, `outboxRoot` and `reserveDelta`; it stores the next roots only
+after `verifyReceipt(vkKernel, statement, proof)`. `RotateStmt` is that statement, field for field.
+The model takes the statement digest `H` and the verifier `verify` as parameters, and states the
+two cryptographic assumptions as hypotheses where they are used: `H` is collision resistant
+(injective on statements), and a proof that verifies attests one digest (`attest`). Under them a
+proof made from one set of roots moves only those roots (`rotate_chained`). The tooth is the
+contract this replaces: a statement without the previous roots accepts a proof made from other
+roots (`tooth_unchained_rotation_accepts_foreign_prev`). -/
+
+/-- The era and roots a portal pins. -/
+structure PortalRoots where
+  era : Nat
+  stateRoot : Nat
+  gapRoot : Nat
+  wheelRoot : Nat
+  deriving DecidableEq
+
+/-- What a rotation claims beyond where it starts. -/
+structure RotateNext where
+  next : PortalRoots
+  batchDaRoot : Nat
+  outboxRoot : Nat
+  reserveDelta : Nat
+  deriving DecidableEq
+
+/-- The statement `rotateSpineTip` packs, in its order. -/
+structure RotateStmt where
+  scope : Nat
+  vk : Nat
+  prev : PortalRoots
+  step : RotateNext
+  deriving DecidableEq
+
+/-- One rotation of the pinned roots `cur`: the era does not go back, the next state root is not
+zero, and the proof verifies the statement built from `cur`. -/
+def rotateStep {D P : Type} (H : RotateStmt → D) (verify : Nat → D → P → Bool) (scope vk : Nat)
+    (cur : PortalRoots) (step : RotateNext) (proof : P) : Option PortalRoots :=
+  if cur.era ≤ step.next.era ∧ step.next.stateRoot ≠ 0 ∧
+      verify vk (H ⟨scope, vk, cur, step⟩) proof = true then
+    some step.next
+  else none
+
+theorem rotateStep_some {D P : Type} {H : RotateStmt → D} {verify : Nat → D → P → Bool}
+    {scope vk : Nat} {cur : PortalRoots} {step : RotateNext} {proof : P} {r : PortalRoots}
+    (h : rotateStep H verify scope vk cur step proof = some r) :
+    cur.era ≤ step.next.era ∧ step.next.stateRoot ≠ 0 ∧
+      verify vk (H ⟨scope, vk, cur, step⟩) proof = true ∧ r = step.next := by
+  unfold rotateStep at h
+  split at h
+  · rename_i hc
+    exact ⟨hc.1, hc.2.1, hc.2.2, (Option.some.inj h).symm⟩
+  · cases h
+
+/-- **A rotation proof moves only the roots it was made from.** If `proof` attests the
+statement of a rotation from `prev`, and it rotates the pinned roots `cur`, then `cur = prev`
+(and the scope, key and step are the ones it was made for). -/
+theorem rotate_chained {D P : Type} (H : RotateStmt → D) (verify : Nat → D → P → Bool)
+    (attest : P → D) (hsound : ∀ vk d p, verify vk d p = true → d = attest p)
+    (hcr : ∀ a b, H a = H b → a = b) (scope vk : Nat) (cur : PortalRoots) (step : RotateNext)
+    (proof : P) (made : RotateStmt) (hmade : attest proof = H made) (r : PortalRoots)
+    (h : rotateStep H verify scope vk cur step proof = some r) :
+    made = ⟨scope, vk, cur, step⟩ ∧ made.prev = cur ∧ r = made.step.next := by
+  obtain ⟨_, _, hv, hr⟩ := rotateStep_some h
+  have e := hcr _ _ ((hsound _ _ _ hv).trans hmade)
+  subst e
+  exact ⟨rfl, rfl, hr⟩
+
+/-- An accepted rotation never takes the era back and never pins a zero state root. -/
+theorem rotate_monotone {D P : Type} (H : RotateStmt → D) (verify : Nat → D → P → Bool)
+    (scope vk : Nat) (cur : PortalRoots) (step : RotateNext) (proof : P) (r : PortalRoots)
+    (h : rotateStep H verify scope vk cur step proof = some r) :
+    cur.era ≤ r.era ∧ r.stateRoot ≠ 0 := by
+  obtain ⟨he, hz, _, rfl⟩ := rotateStep_some h
+  exact ⟨he, hz⟩
+
+/-- **A chain of accepted rotations is a chain.** Each proof was made from the roots the one
+before it left pinned. -/
+theorem rotate_two_steps_chain {D P : Type} (H : RotateStmt → D) (verify : Nat → D → P → Bool)
+    (attest : P → D) (hsound : ∀ vk d p, verify vk d p = true → d = attest p)
+    (hcr : ∀ a b, H a = H b → a = b) (scope vk : Nat) (r0 r1 r2 : PortalRoots)
+    (s1 s2 : RotateNext) (p1 p2 : P) (m1 m2 : RotateStmt)
+    (hm1 : attest p1 = H m1) (hm2 : attest p2 = H m2)
+    (h1 : rotateStep H verify scope vk r0 s1 p1 = some r1)
+    (h2 : rotateStep H verify scope vk r1 s2 p2 = some r2) :
+    m1.prev = r0 ∧ m2.prev = m1.step.next ∧ r2 = m2.step.next := by
+  obtain ⟨_, e1, n1⟩ := rotate_chained H verify attest hsound hcr scope vk r0 s1 p1 m1 hm1 r1 h1
+  obtain ⟨_, e2, n2⟩ := rotate_chained H verify attest hsound hcr scope vk r1 s2 p2 m2 hm2 r2 h2
+  exact ⟨e1, e2.trans n1, n2⟩
+
+/-- An anchorcall reads the pinned roots: it is admitted only when its frame names them, and it
+leaves them pinned. -/
+def anchorcallAdmits (cur frame : PortalRoots) : Bool := decide (frame = cur)
+
+/-- **The unchained rotation.** The statement the portal used to sign over: the next roots and
+the rest, with no previous roots in it. -/
+def unchainedRotateStep {D P : Type} (H : Nat × Nat × RotateNext → D)
+    (verify : Nat → D → P → Bool) (scope vk : Nat) (_cur : PortalRoots) (step : RotateNext)
+    (proof : P) : Option PortalRoots :=
+  if step.next.stateRoot ≠ 0 ∧ verify vk (H (scope, vk, step)) proof = true then some step.next
+  else none
+
+/-- **A statement without the previous roots accepts a proof made from other roots; the chained
+statement refuses it.** Digests are the statements themselves (so `H` is injective) and a proof
+is the statement it attests. A proof made for the rotation from `prev` is accepted by the
+unchained rotation at pinned roots `cur ≠ prev`, overwriting them, and refused by
+`rotateStep`. -/
+#tooth tooth_unchained_rotation_accepts_foreign_prev :
+    let prev : PortalRoots := ⟨5, 11, 12, 13⟩
+    let cur : PortalRoots := ⟨5, 21, 22, 23⟩
+    let step : RotateNext := ⟨⟨6, 31, 32, 33⟩, 1, 2, 3⟩
+    let verifyU : Nat → (Nat × Nat × RotateNext) → (Nat × Nat × RotateNext) → Bool :=
+      fun _ d p => decide (d = p)
+    let verifyC : Nat → RotateStmt → RotateStmt → Bool := fun _ d p => decide (d = p)
+    unchainedRotateStep id verifyU 7 9 cur step (7, 9, step) = some step.next ∧
+      prev ≠ cur ∧
+      rotateStep id verifyC 7 9 prev step ⟨7, 9, prev, step⟩ = some step.next ∧
+      rotateStep id verifyC 7 9 cur step ⟨7, 9, prev, step⟩ = none := by
+  decide
+
 end Dreggference.Evm
 
 #assert_std_axioms
@@ -332,3 +456,8 @@ end Dreggference.Evm
   Dreggference.Evm.vAcquireOuterMutex_reverts_on_reentrancy
   Dreggference.Evm.vWithOuterMutex_reverts_on_reentrancy
   Dreggference.Evm.vWithSettleMutex_reverts_on_reentrancy
+  Dreggference.Evm.rotateStep_some
+  Dreggference.Evm.rotate_chained
+  Dreggference.Evm.rotate_monotone
+  Dreggference.Evm.rotate_two_steps_chain
+  Dreggference.Evm.tooth_unchained_rotation_accepts_foreign_prev

@@ -7,7 +7,9 @@ import {DreggFiLeanFixture} from "./DreggFiTestHelpers.sol";
 /// @notice End-to-end Foundry suite for single-source Lean-emitted `DreggPortal.bin` (`IDreggPortal`):
 ///         1. Real EVM `CREATE` deployment via `DreggPortal.init.bin` matching `DreggPortal.bin`;
 ///         2. 4-verb `executeAnchorcall` downcall (`read_roots`, global nullifier burn, `emit_commits`,
-///            `host_io` ETH outflow + PTLC signal digest) verified against `vkKernel`;
+///            `host_io` ETH outflow + PTLC signal digest) verified against `vkKernel` at the pinned roots;
+///         2b. `rotateSpineTip`: the pinned roots move only by a proof of the rotation from the roots
+///            the portal holds (`DRG/SPINE/ROTATE/v1` packs both);
 ///         3. Synchronous `powercallConsumePort` returning exact 48 B `Digest48` with single-use replay guard;
 ///         4. Asynchronous `powercallSendAsync` -> `SoonId`, Zoe-offer-safe `fulfillPowercall`,
 ///            and `ClockWheel`-era `refundExpiredPowercall`!
@@ -57,6 +59,157 @@ contract DreggPortalTest is DreggFiLeanFixture {
         return keccak256(bytes.concat(p1, p2));
     }
 
+    struct Roots {
+        uint64 era;
+        bytes32 stateRoot;
+        bytes32 gapRoot;
+        bytes32 wheelRoot;
+    }
+
+    function _pinned() internal view returns (Roots memory) {
+        return Roots(portal.currentEra(), portal.stateRoot(), portal.eternalGapRoot(), portal.mortalWheelRoot());
+    }
+
+    function _rotateStmt(Roots memory prev, Roots memory next, bytes32 da, bytes32 outbox, uint128 reserve)
+        internal
+        view
+        returns (bytes32)
+    {
+        bytes memory p1 = abi.encodePacked(
+            "DRG/SPINE/ROTATE/v1",
+            portal.portalScope(),
+            VK_KERNEL,
+            prev.era,
+            prev.stateRoot,
+            prev.gapRoot,
+            prev.wheelRoot
+        );
+        bytes memory p2 = abi.encodePacked(
+            next.era, next.stateRoot, next.gapRoot, next.wheelRoot, da, outbox, reserve
+        );
+        return keccak256(bytes.concat(p1, p2));
+    }
+
+    /// Rotate the portal to `next` with a proof of the rotation from the roots it holds.
+    function _rotate(Roots memory next) internal {
+        bytes memory proof = _makeSingleReceiptProof(
+            VK_KERNEL, _rotateStmt(_pinned(), next, keccak256("da"), keccak256("outbox"), 0)
+        );
+        portal.rotateSpineTip(
+            next.era, next.stateRoot, next.gapRoot, next.wheelRoot, keccak256("da"), keccak256("outbox"), 0, proof
+        );
+    }
+
+    function test_RotateSpineTipChainsFromPinnedRoots() public {
+        Roots memory r1 = Roots(12, keccak256("lair.state.1"), keccak256("gap.root.1"), keccak256("wheel.root.1"));
+        _rotate(r1);
+        assertEq(portal.currentEra(), 12);
+        assertEq(portal.stateRoot(), r1.stateRoot);
+        assertEq(portal.eternalGapRoot(), r1.gapRoot);
+        assertEq(portal.mortalWheelRoot(), r1.wheelRoot);
+        // The same era is allowed; the next rotation starts from `r1`.
+        Roots memory r2 = Roots(12, keccak256("lair.state.2"), keccak256("gap.root.2"), keccak256("wheel.root.2"));
+        _rotate(r2);
+        assertEq(portal.stateRoot(), r2.stateRoot);
+    }
+
+    function test_RotateRefusesProofMadeFromOtherRoots() public {
+        Roots memory r1 = Roots(12, keccak256("lair.state.1"), keccak256("gap.root.1"), keccak256("wheel.root.1"));
+        _rotate(r1);
+        Roots memory r2 = Roots(13, keccak256("lair.state.2"), keccak256("gap.root.2"), keccak256("wheel.root.2"));
+        bytes32 da = keccak256("da");
+        bytes32 outbox = keccak256("outbox");
+        // A rotation proved from a state root the portal does not hold (the unchained overwrite).
+        Roots memory forged = _pinned();
+        forged.stateRoot = keccak256("lair.state.forged");
+        bytes memory badProof = _makeSingleReceiptProof(VK_KERNEL, _rotateStmt(forged, r2, da, outbox, 0));
+        vm.expectRevert(IDreggPortal.InvalidProof.selector);
+        portal.rotateSpineTip(r2.era, r2.stateRoot, r2.gapRoot, r2.wheelRoot, da, outbox, 0, badProof);
+        // ... from another gap root, wheel root, or era.
+        forged = _pinned();
+        forged.gapRoot = keccak256("gap.forged");
+        badProof = _makeSingleReceiptProof(VK_KERNEL, _rotateStmt(forged, r2, da, outbox, 0));
+        vm.expectRevert(IDreggPortal.InvalidProof.selector);
+        portal.rotateSpineTip(r2.era, r2.stateRoot, r2.gapRoot, r2.wheelRoot, da, outbox, 0, badProof);
+        forged = _pinned();
+        forged.era = 11;
+        badProof = _makeSingleReceiptProof(VK_KERNEL, _rotateStmt(forged, r2, da, outbox, 0));
+        vm.expectRevert(IDreggPortal.InvalidProof.selector);
+        portal.rotateSpineTip(r2.era, r2.stateRoot, r2.gapRoot, r2.wheelRoot, da, outbox, 0, badProof);
+        // A proof binds the attested fields too: another outbox root is another statement.
+        bytes memory okProof = _makeSingleReceiptProof(VK_KERNEL, _rotateStmt(_pinned(), r2, da, outbox, 0));
+        vm.expectRevert(IDreggPortal.InvalidProof.selector);
+        portal.rotateSpineTip(r2.era, r2.stateRoot, r2.gapRoot, r2.wheelRoot, da, keccak256("other"), 0, okProof);
+        assertEq(portal.stateRoot(), r1.stateRoot);
+        // The era may not go back, and the next state root may not be zero.
+        Roots memory back = Roots(11, keccak256("s"), keccak256("g"), keccak256("w"));
+        bytes memory backProof = _makeSingleReceiptProof(VK_KERNEL, _rotateStmt(_pinned(), back, da, outbox, 0));
+        vm.expectRevert(IDreggPortal.OrderExpired.selector);
+        portal.rotateSpineTip(back.era, back.stateRoot, back.gapRoot, back.wheelRoot, da, outbox, 0, backProof);
+        Roots memory zero = Roots(13, bytes32(0), keccak256("g"), keccak256("w"));
+        bytes memory zeroProof = _makeSingleReceiptProof(VK_KERNEL, _rotateStmt(_pinned(), zero, da, outbox, 0));
+        vm.expectRevert(IDreggPortal.InvalidTerms.selector);
+        portal.rotateSpineTip(zero.era, zero.stateRoot, zero.gapRoot, zero.wheelRoot, da, outbox, 0, zeroProof);
+        // The honest proof from the pinned roots goes through.
+        portal.rotateSpineTip(r2.era, r2.stateRoot, r2.gapRoot, r2.wheelRoot, da, outbox, 0, okProof);
+        assertEq(portal.stateRoot(), r2.stateRoot);
+        assertEq(portal.currentEra(), 13);
+    }
+
+    /// A fresh copy: assigning a memory struct only aliases it.
+    function _copyFrame(IDreggPortal.AnchorcallFrameEvm memory f)
+        internal
+        pure
+        returns (IDreggPortal.AnchorcallFrameEvm memory c)
+    {
+        c = abi.decode(abi.encode(f), (IDreggPortal.AnchorcallFrameEvm));
+    }
+
+    function test_AnchorcallReadsPinnedRootsAndNeverWritesThem() public {
+        // Nothing is pinned yet: no anchorcall can name the roots.
+        IDreggPortal.AnchorcallFrameEvm memory frame = IDreggPortal.AnchorcallFrameEvm({
+            stateRoot: keccak256("lair.state.1"),
+            era: 12,
+            eternalGapRoot: keccak256("gap.root.1"),
+            mortalWheelRoot: keccak256("wheel.root.1"),
+            nullifier: keccak256("global.nf.pinned"),
+            nullifierExpiryEra: 0,
+            emitCommit: bytes32(0),
+            daPayloadRoot: bytes32(0),
+            ptlcSignalDigest: bytes32(0),
+            recipient: address(0),
+            ethOutAmount: 0
+        });
+        bytes memory proof = _makeSingleReceiptProof(VK_KERNEL, _anchorcallStmt(frame));
+        vm.expectRevert(IDreggPortal.SpineRootMismatch.selector);
+        portal.executeAnchorcall(frame, proof);
+
+        _rotate(Roots(12, frame.stateRoot, frame.eternalGapRoot, frame.mortalWheelRoot));
+        // A frame naming other roots, or a later era, is refused even with a proof of its statement.
+        IDreggPortal.AnchorcallFrameEvm memory other = _copyFrame(frame);
+        other.stateRoot = keccak256("lair.state.other");
+        bytes memory otherProof = _makeSingleReceiptProof(VK_KERNEL, _anchorcallStmt(other));
+        vm.expectRevert(IDreggPortal.SpineRootMismatch.selector);
+        portal.executeAnchorcall(other, otherProof);
+        other = _copyFrame(frame);
+        other.mortalWheelRoot = keccak256("wheel.other");
+        otherProof = _makeSingleReceiptProof(VK_KERNEL, _anchorcallStmt(other));
+        vm.expectRevert(IDreggPortal.SpineRootMismatch.selector);
+        portal.executeAnchorcall(other, otherProof);
+        other = _copyFrame(frame);
+        other.era = 13;
+        otherProof = _makeSingleReceiptProof(VK_KERNEL, _anchorcallStmt(other));
+        vm.expectRevert(IDreggPortal.SpineRootMismatch.selector);
+        portal.executeAnchorcall(other, otherProof);
+
+        portal.executeAnchorcall(frame, proof);
+        assertTrue(portal.nullifiers(frame.nullifier));
+        assertEq(portal.currentEra(), 12);
+        assertEq(portal.stateRoot(), frame.stateRoot);
+        assertEq(portal.eternalGapRoot(), frame.eternalGapRoot);
+        assertEq(portal.mortalWheelRoot(), frame.mortalWheelRoot);
+    }
+
     function test_Anchorcall4VerbDowncallExecutesAndBlocksNullifierReplay() public {
         // Fund portal ETH reserve for `HOST_IO` outflow.
         vm.prank(MAKER);
@@ -76,6 +229,7 @@ contract DreggPortalTest is DreggFiLeanFixture {
             recipient: RECIPIENT,
             ethOutAmount: 1.5 ether
         });
+        _rotate(Roots(frame.era, frame.stateRoot, frame.eternalGapRoot, frame.mortalWheelRoot));
         bytes32 stmt = _anchorcallStmt(frame);
         bytes memory proof = _makeSingleReceiptProof(VK_KERNEL, stmt);
 
@@ -186,21 +340,8 @@ contract DreggPortalTest is DreggFiLeanFixture {
         vm.expectRevert(IDreggPortal.IntentNotYetExpired.selector);
         portal.refundExpiredPowercall(soonId);
 
-        // Advance portal era to 15 via an Anchorcall downcall!
-        IDreggPortal.AnchorcallFrameEvm memory tickFrame = IDreggPortal.AnchorcallFrameEvm({
-            stateRoot: keccak256("lair.state.era15"),
-            era: 15,
-            eternalGapRoot: keccak256("gap.15"),
-            mortalWheelRoot: keccak256("wheel.15"),
-            nullifier: keccak256("nf.era15"),
-            nullifierExpiryEra: 0,
-            emitCommit: bytes32(0),
-            daPayloadRoot: bytes32(0),
-            ptlcSignalDigest: bytes32(0),
-            recipient: address(0),
-            ethOutAmount: 0
-        });
-        portal.executeAnchorcall(tickFrame, _makeSingleReceiptProof(VK_KERNEL, _anchorcallStmt(tickFrame)));
+        // Advance portal era to 15 by a spine rotation.
+        _rotate(Roots(15, keccak256("lair.state.era15"), keccak256("gap.15"), keccak256("wheel.15")));
         assertEq(portal.currentEra(), 15);
 
         // Permissionless timeout refund restores 0.75 ETH strictly back to MAKER!

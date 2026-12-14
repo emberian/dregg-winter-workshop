@@ -5,6 +5,13 @@ import type { DiscoveredNote, PoiWitnessInput, QuadPathStep } from "./vault";
 
 export type AssetKey = "wsol" | "usdc" | "dregg";
 
+/**
+ * Which note tree a leaf lives in. `pool5_l1` is the on-chain `DRGPOOL5` tree; `layerless_spine` holds
+ * everything the daemon settles outside it (Layerless Spine JoinSplits, Dark CoW netting, fiat
+ * settlements). Leaf indices restart at 0 in each tree.
+ */
+export type LeafTree = "pool5_l1" | "layerless_spine";
+
 export interface AssetInfo {
   key: AssetKey;
   symbol: string;
@@ -21,6 +28,7 @@ export interface NetworkInfo {
   poolScope: Uint8Array | undefined;
   poolDepth: number;
   leafCount: number;
+  spineLeafCount: number;
   spineTip: number;
   currentSlot?: bigint;
   cleanAssociationRoot: Uint8Array | undefined;
@@ -31,19 +39,25 @@ export interface NetworkInfo {
   rpcUrl: string | undefined;
 }
 
-export interface SyncInfo {
+/** Roots, openings, PoI witnesses, and discovery memos of one note tree. */
+export interface TreeSync {
   poolRoot: Uint8Array | undefined;
-  poolScope: Uint8Array | undefined;
   leafCount: number | undefined;
-  spineTip: number | undefined;
   cleanAssociationRoot: Uint8Array | undefined;
   badGapRoot: Uint8Array | undefined;
-  poolDepth: number | undefined;
-  poiDepth: number;
   envelopes: Uint8Array[];
   paths: Map<string, QuadPathStep[]>;
-  spentNullifiers: Set<string>;
   associationWitnesses: unknown[];
+}
+
+export interface SyncInfo extends TreeSync {
+  poolScope: Uint8Array | undefined;
+  spineTip: number | undefined;
+  poolDepth: number | undefined;
+  poiDepth: number;
+  spentNullifiers: Set<string>;
+  /** The daemon's `spine_tree` section; absent from daemons that predate it. */
+  spine: TreeSync | undefined;
 }
 
 function optionalBytes32(value: unknown, ...keys: string[]): Uint8Array | undefined {
@@ -90,6 +104,7 @@ export function readNetworkStatus(raw: JsonObject): NetworkInfo {
     poolRoot: optionalBytes32(raw, "current_pool_root", "pool_root"),
     poolScope: optionalBytes32(raw, "pool_scope", "pool5_scope"),
     leafCount: safeCount(raw, "leaf_count", "leaves") ?? 0,
+    spineLeafCount: safeCount(objectValue(raw, "spine_tree"), "leaf_count") ?? 0,
     spineTip: safeCount(raw, "spine_tip_height", "spine_tip") ?? 0,
     ...(slot && /^\d+$/.test(slot) ? { currentSlot: BigInt(slot) } : {}),
     cleanAssociationRoot: optionalBytes32(raw, "clean_assoc_root"),
@@ -183,24 +198,35 @@ function readSpent(raw: JsonObject): Set<string> {
   }));
 }
 
-export function readSync(raw: JsonObject): SyncInfo {
+function readTree(raw: JsonObject): TreeSync {
   const association = objectValue(raw, "association_witnesses") ?? objectValue(raw, "poi_witnesses") ?? objectValue(raw, "association_paths") ?? [];
   if (!Array.isArray(association)) throw new Error("Association witnesses must be an array.");
-  const poiDepth = safeCount(raw, "poi_depth", "association_depth") ?? 2;
-  if (![2, 6, 12].includes(poiDepth)) throw new Error("Daemon returned an unsupported association-tree depth.");
   return {
     poolRoot: optionalBytes32(raw, "current_pool_root", "pool_root"),
-    poolScope: optionalBytes32(raw, "pool_scope", "pool5_scope"),
     leafCount: safeCount(raw, "leaf_count", "leaves"),
-    spineTip: safeCount(raw, "spine_tip_height", "spine_tip"),
     cleanAssociationRoot: optionalBytes32(raw, "clean_assoc_root"),
     badGapRoot: optionalBytes32(raw, "bad_gap_root"),
-    poolDepth: safeCount(raw, "pool_depth", "pool5_depth"),
-    poiDepth,
     envelopes: readEnvelopes(raw),
     paths: readPaths(raw),
-    spentNullifiers: readSpent(raw),
     associationWitnesses: association,
+  };
+}
+
+export function readSync(raw: JsonObject): SyncInfo {
+  const poiDepth = safeCount(raw, "poi_depth", "association_depth") ?? 2;
+  if (![2, 6, 12].includes(poiDepth)) throw new Error("Daemon returned an unsupported association-tree depth.");
+  const spineRaw = objectValue(raw, "spine_tree");
+  if (spineRaw !== undefined && (typeof spineRaw !== "object" || spineRaw === null || Array.isArray(spineRaw))) {
+    throw new Error("Daemon sync spine_tree must be an object.");
+  }
+  return {
+    ...readTree(raw),
+    poolScope: optionalBytes32(raw, "pool_scope", "pool5_scope"),
+    spineTip: safeCount(raw, "spine_tip_height", "spine_tip"),
+    poolDepth: safeCount(raw, "pool_depth", "pool5_depth"),
+    poiDepth,
+    spentNullifiers: readSpent(raw),
+    spine: spineRaw === undefined ? undefined : readTree(spineRaw as JsonObject),
   };
 }
 

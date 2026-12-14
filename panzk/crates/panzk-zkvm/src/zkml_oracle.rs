@@ -708,6 +708,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [0; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let anchor = AnchorView { root_era: 5, now_era: 5 };
         let mut host = BushelHost::new(keyring.clone(), AnyFloor, class_state(), anchor);

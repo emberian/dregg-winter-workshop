@@ -12,6 +12,12 @@ zero `solc`), refined directly against `emberian/jaune` via `evmCompile_sound_ja
    `burn_nullifiers` under one portal-wide global namespace, `emit_commits` + `da_payload_root`,
    `host_io` token outflow + public PTLC signal digest) verified against pinned `vkKernel` via
    `proofVerifier.verifyReceipt` (`0x8000` proof cap supporting full `PikkuFoldVerifier` envelopes!).
+   The frame's `read_roots` must be the roots the portal has pinned (`stateRoot`,
+   `eternalGapRoot`, `mortalWheelRoot`, at the current era), and an anchorcall never writes them.
+1b. **Spine rotation (`rotateSpineTip`):** the only way the pinned roots move. The portal reads
+   the roots it holds, packs them with the next ones under `DRG/SPINE/ROTATE/v1`, and stores the
+   next roots only after the kernel proof of that statement verifies, so a rotation proved from
+   any other roots does not verify here.
 2. **Synchronous Upcall (`powercallConsumePort`):** External Solidity contract -> DreggOS atomic
    single-use consumption of a verified `.zolean`, `pqtlsn`, `UniformBlindVC`, or `IssuerHook` port,
    returning its canonical `48 B` (`bytes32`, `bytes16`) `DRGLINK/BUS/v1` digest!
@@ -109,7 +115,7 @@ def pFnSendEth : EvmFn := {
   ]
 }
 
-/-! ## 3. Contract Entrypoints (`initialize`, `depositPortalEth`, `executeAnchorcall`, `powercall*`) -/
+/-! ## 3. Contract Entrypoints (`initialize`, `depositPortalEth`, `rotateSpineTip`, `executeAnchorcall`, `powercall*`) -/
 
 /-- `initialize(bytes32 portalId, address proofVerifier, bytes32 vkKernel, uint64 startEra)` -/
 evm_fn portalInitialize := {
@@ -156,7 +162,77 @@ evm_fn portalDepositEth := {
   stop!;
 }
 
+/-- `rotateSpineTip(uint64,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes)` — move the
+    pinned roots by one kernel-proved spine step. Static head (`7` words at calldata `4..227`),
+    then the offset of `bytes proof`:
+    - `+0`: `nextEra` (`uint64`), `+32`: `nextStateRoot`, `+64`: `nextGapRoot`,
+      `+96`: `nextWheelRoot`, `+128`: `batchDaRoot`, `+160`: `outboxRoot`,
+      `+192`: `reserveDelta` (`uint128`), `+224`: relative offset to `bytes proof`.
+
+    The previous roots are never taken from the caller: they are `SLOAD`ed and packed into the
+    statement with the next ones, so a proof is good for one starting point. `nextEra` may not go
+    back and `nextStateRoot` may not be zero. `batchDaRoot`, `outboxRoot` and `reserveDelta` are
+    attested by the proof and published in the event; this contract applies none of them. The
+    statement's domain tag keeps a rotation proof and an anchorcall proof under `vkKernel` apart. -/
+evm_fn portalRotateSpineTip := {
+  raw! pRequireInit;
+  raw! pRequireNonPayable;
+  with_tmutex! pTSlotMutex, "FlashLockAlreadyOpen()" => {
+    require_calldata_min! 292;
+    let_abi_u64 nextEra    @ 4;
+    let_var nextStateRoot  := cd[pushNat 36];
+    let_var nextGapRoot    := cd[pushNat 68];
+    let_var nextWheelRoot  := cd[pushNat 100];
+    let_var batchDaRoot    := cd[pushNat 132];
+    let_var outboxRoot     := cd[pushNat 164];
+    let_abi_u128 reserveDelta @ 196;
+    let_var proofRelOff    := cd[pushNat 228];
+    require!
+      (eAnd (eGe proofRelOff (pushNat 256))
+        (eAnd (eLe proofRelOff (pushNat 0x100000))
+          (eLe (eAdd (pushNat 36) proofRelOff) eCalldataSize)))
+      else revert "InvalidTerms()";
+    require! eNe nextStateRoot (pushNat 0) else revert "InvalidTerms()";
+    let_var prevEra       := sload[pushNat pSlotCurrentEra];
+    let_var prevStateRoot := sload[pushNat pSlotStateRoot];
+    let_var prevGapRoot   := sload[pushNat pSlotEternalGapRoot];
+    let_var prevWheelRoot := sload[pushNat pSlotMortalWheelRoot];
+    require! eGe nextEra prevEra else revert "OrderExpired()";
+    let_var vkKernel := sload[pushNat pSlotVkKernel];
+    let_var rotateStmt := keccak_pack[
+      ascii: "DRG/SPINE/ROTATE/v1",
+      b32:   sload[pushNat pSlotPortalScope],
+      b32:   vkKernel,
+      u64:   prevEra,
+      b32:   prevStateRoot,
+      b32:   prevGapRoot,
+      b32:   prevWheelRoot,
+      u64:   nextEra,
+      b32:   nextStateRoot,
+      b32:   nextGapRoot,
+      b32:   nextWheelRoot,
+      b32:   batchDaRoot,
+      b32:   outboxRoot,
+      u128:  reserveDelta
+    ];
+    let_sub! ok := pFnIdxVerifyProof (vkKernel, rotateStmt, eAdd (pushNat 4) proofRelOff);
+    require! ok else revert "InvalidProof()";
+
+    sstore[pushNat pSlotCurrentEra]      := nextEra;
+    sstore[pushNat pSlotStateRoot]       := nextStateRoot;
+    sstore[pushNat pSlotEternalGapRoot]  := nextGapRoot;
+    sstore[pushNat pSlotMortalWheelRoot] := nextWheelRoot;
+    emit_event! "SpineTipRotated(uint64,bytes32,bytes32,uint64,bytes32,bytes32,uint128)"
+      [nextEra, prevStateRoot, nextStateRoot]
+      [prevEra, batchDaRoot, outboxRoot, reserveDelta];
+  }
+  stop!;
+}
+
 /-- `executeAnchorcall(AnchorcallFrameEvm,bytes)` — Canonical 4-verb Lair -> EVM downcall!
+    The frame's `stateRoot`, `era`, `eternalGapRoot` and `mortalWheelRoot` must equal the roots
+    and era the portal has pinned (`rotateSpineTip` is what moves them); the statement packs the
+    pinned values, and the call writes none of them.
     Static tuple `AnchorcallFrameEvm` (`11` words = `352 B` at calldata `4..355`):
     - `+0`:   `stateRoot` (`bytes32`)
     - `+32`:  `era` (`uint64`)
@@ -193,8 +269,15 @@ evm_fn portalExecuteAnchorcall := {
           (eLe (eAdd (pushNat 36) proofRelOff) eCalldataSize)))
       else revert "InvalidTerms()";
     require! eAnd (eNe stateRoot (pushNat 0)) (eNe nullifier (pushNat 0)) else revert "ZeroNullifier()";
-    let_var curEra := sload[pushNat pSlotCurrentEra];
-    require! eGe era curEra else revert "OrderExpired()";
+    let_var curEra       := sload[pushNat pSlotCurrentEra];
+    let_var curStateRoot := sload[pushNat pSlotStateRoot];
+    let_var curGapRoot   := sload[pushNat pSlotEternalGapRoot];
+    let_var curWheelRoot := sload[pushNat pSlotMortalWheelRoot];
+    require!
+      (eAnd (eEq era curEra)
+        (eAnd (eEq stateRoot curStateRoot)
+          (eAnd (eEq gapRoot curGapRoot) (eEq wheelRoot curWheelRoot))))
+      else revert "SpineRootMismatch()";
     when! eNe nfExpiry (pushNat 0) => {
       require! eGe nfExpiry era else revert "OrderExpired()";
     }
@@ -205,10 +288,10 @@ evm_fn portalExecuteAnchorcall := {
       ascii: "DRG/ANCHORCALL/EVM/v1",
       b32:   sload[pushNat pSlotPortalScope],
       b32:   vkKernel,
-      b32:   stateRoot,
-      u64:   era,
-      b32:   gapRoot,
-      b32:   wheelRoot,
+      b32:   curStateRoot,
+      u64:   curEra,
+      b32:   curGapRoot,
+      b32:   curWheelRoot,
       b32:   nullifier,
       u64:   nfExpiry,
       b32:   emitCommit,
@@ -221,10 +304,6 @@ evm_fn portalExecuteAnchorcall := {
     require! ok else revert "InvalidProof()";
 
     sstore_map[pMapNullifiers, nullifier] := pushNat 1;
-    sstore[pushNat pSlotCurrentEra]       := era;
-    sstore[pushNat pSlotStateRoot]        := stateRoot;
-    sstore[pushNat pSlotEternalGapRoot]   := gapRoot;
-    sstore[pushNat pSlotMortalWheelRoot]  := wheelRoot;
     when! eNe emitCommit (pushNat 0) => {
       sstore_map[pMapEmittedCommits, emitCommit] := pushNat 1;
     }
@@ -456,6 +535,8 @@ def portalViewRoutes : List (String × EvmStmt) := [
   ("vkKernel()", seqList [pRequireNonPayable, returnWords [eSload (pushNat pSlotVkKernel)]]),
   ("currentEra()", seqList [pRequireNonPayable, returnWords [eSload (pushNat pSlotCurrentEra)]]),
   ("stateRoot()", seqList [pRequireNonPayable, returnWords [eSload (pushNat pSlotStateRoot)]]),
+  ("eternalGapRoot()", seqList [pRequireNonPayable, returnWords [eSload (pushNat pSlotEternalGapRoot)]]),
+  ("mortalWheelRoot()", seqList [pRequireNonPayable, returnWords [eSload (pushNat pSlotMortalWheelRoot)]]),
   ("ethReserve()", seqList [pRequireNonPayable, returnWords [eSload (pushNat pSlotEthReserve)]]),
   ("nextSoonId()", seqList [pRequireNonPayable, returnWords [eSload (pushNat pSlotNextSoonId)]]),
   ("nullifiers(bytes32)", evm_block {
@@ -482,6 +563,8 @@ def dreggPortalProg : EvmProg := {
   main := selectorDispatch ([
     ("executeAnchorcall((bytes32,uint64,bytes32,bytes32,bytes32,uint64,bytes32,bytes32,bytes32,address,uint128),bytes)",
       portalExecuteAnchorcall),
+    ("rotateSpineTip(uint64,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes)",
+      portalRotateSpineTip),
     ("powercallConsumePort(bytes32,bytes32,bytes32,bytes16,bytes)",
       portalPowercallConsumePort),
     ("powercallSendAsync(bytes32,bytes32,bytes32,uint128,uint64,address)",

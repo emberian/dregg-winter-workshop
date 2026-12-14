@@ -346,7 +346,7 @@ const PC_PORT_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/PORT/v1";
 const PC_REQ_LO_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/REQ/LO/v1";
 const PC_REQ_HI_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/REQ/HI/v1";
 const PC_FULFILL_DOMAIN: &[u8] = b"DRG/POWERCALL/SOL/FULFILL/v1";
-const ANCHORCALL_SOL_DOMAIN: &[u8] = b"DRG/ANCHORCALL/SOL/v1";
+const ANCHORCALL_SOL_DOMAIN: &[u8] = b"DRG/ANCHORCALL/SOL/v2";
 
 /// `keccak256(parts[0] || parts[1] || ...)` over at most `512` bytes, `sol_keccak256` on-chain.
 fn keccak_cat(parts: &[&[u8]]) -> [u8; 32] {
@@ -3336,16 +3336,32 @@ impl ExecuteAnchorcallSolArgs {
         })
     }
 
-    pub fn statements_root(&self, vault: &[u8; 32], recipient: &[u8; 32]) -> Result<[u8; 32], SpineError> {
+    /// The statement the kernel proof of this anchorcall must verify, against the vault's
+    /// finalized tip `pinned`. The anchorcall reads the roots the vault has pinned: its `era` must
+    /// be the finalized height, and the finalized tip root, taken from the vault and never from
+    /// the caller, is packed into the statement, so a proof made against any other tip does not
+    /// verify. An anchorcall moves no tip; tips move only by `ASSERT_SPINE_TIP` and its
+    /// finalization, or by `SETTLE_SPINE_TIP_VERIFIED`, each of which checks `prev_tip_root`
+    /// against the finalized one (`ZkSpineVault::admit_tip`).
+    pub fn statements_root(
+        &self,
+        vault: &[u8; 32],
+        recipient: &[u8; 32],
+        pinned: &ZkSpineVault,
+    ) -> Result<[u8; 32], SpineError> {
         if is_zero(&self.state_root) || is_zero(&self.nullifier) || is_zero(&self.vk_kernel) {
             return Err(SpineError::ZeroSentinel);
         }
         if self.nullifier_expiry_era != 0 && self.nullifier_expiry_era < self.era {
             return Err(SpineError::Window);
         }
+        if self.era != pinned.finalized_height {
+            return Err(SpineError::InvalidTip);
+        }
         Ok(keccak_cat(&[
             ANCHORCALL_SOL_DOMAIN,
             vault,
+            &pinned.finalized_tip_root,
             &self.vk_kernel,
             &self.state_root,
             &self.era.to_le_bytes(),
@@ -4268,6 +4284,7 @@ mod tests {
         assert_eq!(FulfillPowercallArgs::decode(&enc_f[1..]), Some(ful));
         assert!(ful.statements_root(&VAULT, &req_port).is_ok());
 
+        let pinned = ZkSpineVault { finalized_height: 10, ..ZkSpineVault::genesis(rules(), 1).unwrap() };
         let anc = ExecuteAnchorcallSolArgs {
             state_root: [0xD1; 32],
             era: 10,
@@ -4286,11 +4303,19 @@ mod tests {
         let enc_a = anc.encode();
         assert_eq!(enc_a[0], OP_EXECUTE_ANCHORCALL);
         assert_eq!(ExecuteAnchorcallSolArgs::decode(&enc_a[1..]), Some(anc));
-        assert!(anc.statements_root(&VAULT, &[0xEE; 32]).is_ok());
+        let stmt = anc.statements_root(&VAULT, &[0xEE; 32], &pinned).unwrap();
         // Expired mortal nullifier rejected!
         assert_eq!(
-            ExecuteAnchorcallSolArgs { nullifier_expiry_era: 9, ..anc }.statements_root(&VAULT, &[0xEE; 32]),
+            ExecuteAnchorcallSolArgs { nullifier_expiry_era: 9, ..anc }.statements_root(&VAULT, &[0xEE; 32], &pinned),
             Err(SpineError::Window)
         );
+        // An anchorcall reads the finalized tip: an era other than the finalized height is refused,
+        // and a proof made against another tip is a proof of another statement.
+        assert_eq!(
+            ExecuteAnchorcallSolArgs { era: 11, ..anc }.statements_root(&VAULT, &[0xEE; 32], &pinned),
+            Err(SpineError::InvalidTip)
+        );
+        let moved = ZkSpineVault { finalized_tip_root: [0x77; 32], ..pinned };
+        assert_ne!(anc.statements_root(&VAULT, &[0xEE; 32], &moved).unwrap(), stmt);
     }
 }

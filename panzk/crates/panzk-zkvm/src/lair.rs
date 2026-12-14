@@ -20,8 +20,9 @@ use crate::anchor_powercall::{
 };
 use crate::sorted_gap_nft::BatchInsertWitness;
 use crate::bushel_host::{
-    BushelHost, CallAuthenticator, Digest50, FloorChecker, HostError, PrincipalId, Target,
-    digest50, words_bytes,
+    BushelHost, BushelId, CallAuthenticator, Digest50, FloorChecker, HostError, HostOp,
+    META_BUSHEL_ID, MetaOp, PrincipalId, SignedCall, Submitted, Target, digest50, table_digest,
+    words_bytes,
 };
 use crate::captp_vat::{CapTpError, CapTpVat, MembraneId, MembraneRegistry, WormholeSigner};
 use crate::pool5_cell_port::{
@@ -53,6 +54,11 @@ pub enum LairError {
     LatchSequenceExhausted,
     LatchSigningFailed,
     EquivocationCheckFailed(&'static str),
+    /// The call handed to [`Lair::ratchet_optimize_class`] is not a ratchet on a class object.
+    NotARatchet,
+    /// A stapled [`RatchetBounty`] does not pay for this ratchet: another class, or code whose
+    /// measure is above the bounty's target.
+    BountyTermsUnmet(&'static str),
 }
 
 impl From<HostError> for LairError {
@@ -247,6 +253,28 @@ impl BeltLatch {
 // Unified Sovereign `Lair`
 // ================================================================================================
 
+/// An optimization bounty stapled to a ratchet: a `DRGPOOL5` cell turn that pays out when a
+/// ratchet on class `class_id` is accepted and brings its measure to `max_new_measure` or below.
+/// Who may spend the bounty cell is the cell's own business: `authorized_turn` carries its
+/// authorization, which the ledger checks as for any other cell turn.
+#[derive(Clone, Debug)]
+pub struct RatchetBounty {
+    pub class_id: BushelId,
+    pub max_new_measure: u64,
+    pub port: Pool5CellValuePort,
+    pub authorized_turn: AuthorizedCellTurn,
+    pub in_witnesses: Vec<Pool5NoteSpendInput>,
+    pub bus_salt: [u8; 32],
+}
+
+/// What [`Lair::ratchet_optimize_class`] did: the host's verdict on the ratchet and, when a
+/// bounty was stapled and the ratchet accepted, its settlement receipt and latch entry.
+#[derive(Clone, Debug)]
+pub struct RatchetOutcome {
+    pub submitted: Submitted,
+    pub bounty: Option<(Pool5CellPortReceipt, BeltLatchEntry)>,
+}
+
 /// Sovereign private execution & confinement home hosting `1..N` `Cell`s:
 /// unifies [`BushelHost`], [`CapTpVat`], [`SoonTable`], [`UnifiedPool5CellLedger`],
 /// standing multi-fire [`EventStream`] / [`ReactiveTrigger`] reactivity, and [`BeltLatch`].
@@ -333,6 +361,67 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
             let _ = stream.append(now_era, [rcpt.seq, port.cell_id.0, port.cell_id.1, 1]);
         }
         Ok((rcpt, latch_entry))
+    }
+
+    /// Submit a `MetaOp::RatchetOptimize` (`PanZk.Bushel.metaStep`, `ratchetOptimize`) and, when
+    /// it is accepted, settle a stapled [`RatchetBounty`].
+    ///
+    /// The host's meta step holds the ratchet to the floor, to every behaviour of the current code
+    /// (`FloorChecker::check_preserves`), and to a measure at least the class's drop below the
+    /// current one; when the class's `ratchet_min_drop` is positive the caller need not be the
+    /// controller. The bounty is all-or-nothing with the ratchet: its terms are checked and its
+    /// cell turn is settled on a staged copy of the ledger before the ratchet is submitted, and the
+    /// staged ledger replaces the live one only if the ratchet is accepted. A refused ratchet pays
+    /// nothing and leaves the ledger as it was.
+    pub fn ratchet_optimize_class(
+        &mut self,
+        call: &SignedCall<A::Folded>,
+        bounty: Option<&RatchetBounty>,
+        signer: &dyn WormholeSigner,
+    ) -> Result<RatchetOutcome, LairError> {
+        let HostOp::Meta(MetaOp::RatchetOptimize { new_table, .. }) = &call.op else {
+            return Err(LairError::NotARatchet);
+        };
+        if call.bushel_id != META_BUSHEL_ID {
+            return Err(LairError::NotARatchet);
+        }
+        let staged = match bounty {
+            None => None,
+            Some(b) => {
+                if b.class_id != call.instance_id {
+                    return Err(LairError::BountyTermsUnmet("bounty is for another class"));
+                }
+                let new_measure = self.bushel.floor_checker().measure_of(&table_digest(new_table));
+                if new_measure > b.max_new_measure {
+                    return Err(LairError::BountyTermsUnmet("new measure above the bounty target"));
+                }
+                let mut ledger = self
+                    .pool5
+                    .clone()
+                    .ok_or(LairError::Pool5LedgerNotAttached)?;
+                let rcpt = ledger.settle_cell_port_turn(
+                    &b.port,
+                    &b.authorized_turn,
+                    &b.in_witnesses,
+                    &b.bus_salt,
+                )?;
+                Some((ledger, rcpt))
+            }
+        };
+        let submitted = self.bushel.ratchet_bushel_vk(call)?;
+        let bounty = match (submitted.accepted(), staged) {
+            (Some(_), Some((ledger, rcpt))) => {
+                let digest = digest50(
+                    b"lair.ratchet.bounty.v1",
+                    &[&rcpt.bus_commit48, &rcpt.journal_head, &rcpt.post_state_commit],
+                );
+                let latch_entry = self.latch.emit(signer, digest)?;
+                self.pool5 = Some(ledger);
+                Some((rcpt, latch_entry))
+            }
+            _ => None,
+        };
+        Ok(RatchetOutcome { submitted, bounty })
     }
 
     /// Execute a canonical 4-verb `Anchorcall` downcall (`Lair -> Anchor`) on `portal` and commit
@@ -481,9 +570,7 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
 mod tests {
     use super::*;
     use crate::anchor_powercall::AsyncPowercallRequest;
-    use crate::bushel_host::{
-        AnchorView, CertGrade, MacKeyring, MetaState, OrderingDomain, table_digest,
-    };
+    use crate::bushel_host::{AnchorView, CertGrade, MacKeyring, MetaState, OrderingDomain};
     use crate::captp_vat::MlDsa44VatSigner;
     use crate::prefix_umem::{BitPrefix, UmemRegionSlot};
 
@@ -507,6 +594,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let host = BushelHost::new(
             MacKeyring::new(),
@@ -516,6 +605,76 @@ mod tests {
         );
         let lair = Lair::new(lair_id, 1, signer.public_key(), host);
         (lair, signer)
+    }
+
+    /// Code with no methods costs `1000`; any other `10`. Every certificate checks.
+    struct CheapFloor;
+    impl FloorChecker for CheapFloor {
+        fn check(&self, _: &Digest50, _: &Digest50, _: &[u8]) -> bool {
+            true
+        }
+        fn measure_of(&self, vk: &Digest50) -> u64 {
+            if *vk == table_digest(&[]) { 1000 } else { 10 }
+        }
+        fn check_preserves(&self, _: &Digest50, _: &Digest50, _: &[u8]) -> bool {
+            true
+        }
+    }
+
+    fn signed_meta(k: &MacKeyring, caller: PrincipalId, class_id: u64, seq: u64, op: HostOp) -> SignedCall {
+        let mut c = SignedCall {
+            caller,
+            root: caller,
+            authority: crate::bushel_host::CallAuthority::Chain(Vec::new()),
+            evidence: crate::bushel_host::CallEvidence::default(),
+            bushel_id: META_BUSHEL_ID,
+            instance_id: class_id,
+            seq,
+            op,
+            tag: Vec::new(),
+        };
+        c.tag = k
+            .tag(caller, &crate::bushel_host::host_bound_message(&crate::bushel_host::DEFAULT_LOCAL_HOST_ID, &c.message()))
+            .unwrap();
+        c
+    }
+
+    #[test]
+    fn lair_ratchet_is_open_to_strangers_and_takes_only_ratchets() {
+        let signer = MlDsa44VatSigner::from_seed([0x44; 32]);
+        let mut k = MacKeyring::new();
+        k.enroll(1, [1u8; 32]);
+        k.enroll(2, [2u8; 32]);
+        let genesis = MetaState {
+            vk: table_digest(&[]),
+            floor_spec: [0u8; 50],
+            controller: 1,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: CertGrade::ImmediateZk,
+            transfer_hook: None,
+            method_table: Vec::new(),
+            layout: [1u8; 50],
+            layout_epoch: 0,
+            ratchet_min_drop: Some(100),
+            current_measure: 1000,
+        };
+        let host = BushelHost::new(k.clone(), CheapFloor, genesis.clone(), AnchorView { root_era: 10, now_era: 10 });
+        let mut lair = Lair::new(9, 1, signer.public_key(), host);
+        let reg = signed_meta(&k, 1, 5, 0, HostOp::Register { genesis: genesis.clone(), cert: Vec::new() });
+        let r = lair.bushel.register_bushel(&reg).unwrap();
+        assert!(r.accepted().is_some(), "{:?}", r.refusal());
+
+        let table = vec![crate::bushel_host::MethodEntry { selector: 1, circuit: [7u8; 50], confluent: false, reads_era: false }];
+        let upgrade = signed_meta(&k, 2, 5, 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: table.clone(), new_layout: [1u8; 50], cert: Vec::new() }));
+        assert!(matches!(lair.ratchet_optimize_class(&upgrade, None, &signer), Err(LairError::NotARatchet)));
+
+        let ratchet = signed_meta(&k, 2, 5, 1, HostOp::Meta(MetaOp::RatchetOptimize { new_table: table.clone(), new_layout: [1u8; 50], cert: Vec::new() }));
+        let out = lair.ratchet_optimize_class(&ratchet, None, &signer).unwrap();
+        assert!(out.submitted.accepted().is_some());
+        assert!(out.bounty.is_none());
+        let cls = lair.bushel.class(5).unwrap();
+        assert_eq!((cls.vk, cls.current_measure, cls.controller), (table_digest(&table), 10, 1));
+        assert_eq!(lair.latch.next_seq(), 0);
     }
 
     #[test]

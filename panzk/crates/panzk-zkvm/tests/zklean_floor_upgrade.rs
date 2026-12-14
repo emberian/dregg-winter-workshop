@@ -123,6 +123,8 @@ fn upgrade_flow<F: FloorChecker>(checker: F, floor_spec: Digest50, genesis: &Flo
         method_table: Vec::new(),
         layout: LAYOUT,
         layout_epoch: 0,
+        ratchet_min_drop: None,
+        current_measure: 0,
     };
     let mut h = BushelHost::new(k.clone(), checker, meta, AnchorView { root_era: 0, now_era: 0 });
 
@@ -137,6 +139,8 @@ fn upgrade_flow<F: FloorChecker>(checker: F, floor_spec: Digest50, genesis: &Flo
         method_table: genesis.table.clone(),
         layout: LAYOUT,
         layout_epoch: 0,
+        ratchet_min_drop: None,
+        current_measure: 0,
     };
     let mut bad_genesis = class0.clone();
     bad_genesis.method_table = table_naming([9; 50], METHODS);

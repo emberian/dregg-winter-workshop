@@ -1836,6 +1836,7 @@ dependencies = [
  "blake3",
  "dregg-id",
  "dregg-tab",
+ "dsig-binfield",
  "dsig-field",
  "dsig-solana-wire",
  "ed25519-dalek 2.2.0",

@@ -4266,6 +4266,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let mut h = BushelHost::new(k.clone(), TestFloor, meta.clone(), AnchorView { root_era: 1, now_era: 1 })
             .with_host_id(TEST_CHAIN_ID);

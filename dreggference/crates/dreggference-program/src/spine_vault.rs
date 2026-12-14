@@ -1344,7 +1344,9 @@ pub(crate) fn refund_expired_powercall(
     close_indexed(accounts, acc::PC_REFUND_ESCROW, acc::PC_REFUND_CALLER)
 }
 
-/// `EXECUTE_ANCHORCALL` (`108`): canonical 4-verb Lair -> Solana Anchorcall downcall!
+/// `EXECUTE_ANCHORCALL` (`108`): canonical 4-verb Lair -> Solana Anchorcall downcall, verified
+/// against the vault's finalized tip ([`ExecuteAnchorcallSolArgs::statements_root`]). It reads
+/// the pinned tip and moves none of it.
 #[inline(never)]
 pub(crate) fn execute_anchorcall(
     program: &Address,
@@ -1378,7 +1380,7 @@ pub(crate) fn execute_anchorcall(
         return Err(serr(SpineError::InvalidResponse));
     }
     let stmts_root = args
-        .statements_root(&vault_key, &recipient_key)
+        .statements_root(&vault_key, &recipient_key, &vault)
         .map_err(serr)?;
     consume_verified_stage_min_tier(
         accounts,
