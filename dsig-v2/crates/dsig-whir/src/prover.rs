@@ -38,6 +38,24 @@ impl ProverState {
     pub fn commitment(&self) -> &Commitment {
         &self.commitment
     }
+
+    /// A second handle on a transparent (non-zero-knowledge) commitment, so a commitment made
+    /// once (a published weight checkpoint) can be opened again at new points without
+    /// re-encoding. `None` with zero knowledge: a blinded state covers exactly one opening.
+    pub fn try_clone_transparent(&self) -> Option<ProverState> {
+        if self.blinding.is_some() {
+            return None;
+        }
+        Some(ProverState {
+            params: self.params.clone(),
+            commitment: self.commitment,
+            coeffs: self.coeffs.clone(),
+            leaves: self.leaves.clone(),
+            blinding: None,
+            mask_values: Vec::new(),
+            tree: self.tree.clone(),
+        })
+    }
 }
 
 /// Commit using fresh OS entropy (`XofRng::from_os()`) for zero-knowledge blinding.

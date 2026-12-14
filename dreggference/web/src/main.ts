@@ -785,3 +785,26 @@ const cipherclerk = installCipherclerkBridge({
   lockVault: lockWallet,
 });
 void refreshStatus(true);
+
+// Developer protocol lab: loaded only on request (#lab, ?lab=1, Ctrl+Shift+L, footer trigger).
+function wantsLab(): boolean {
+  return window.location.hash === "#lab" || new URLSearchParams(window.location.search).get("lab") === "1";
+}
+async function protocolLab(mode: "open" | "toggle"): Promise<void> {
+  try {
+    const lab = await import("./lab");
+    if (mode === "open") lab.openProtocolLab(api);
+    else lab.toggleProtocolLab(api);
+  } catch (error) {
+    toast(`Protocol lab failed to load: ${errorMessage(error)}`, true);
+  }
+}
+document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === "l") {
+    event.preventDefault();
+    void protocolLab("toggle");
+  }
+});
+window.addEventListener("hashchange", () => { if (wantsLab()) void protocolLab("open"); });
+byId("lab-trigger").addEventListener("click", () => void protocolLab("toggle"));
+if (wantsLab()) void protocolLab("open");

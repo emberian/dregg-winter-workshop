@@ -55,6 +55,7 @@ pub fn hash_leaves(count: usize, leaf: impl Fn(usize) -> Digest + Sync) -> Vec<D
 }
 
 /// Heap-ordered `TurboSHAKE256` Merkle tree over `N`-byte digests.
+#[derive(Clone)]
 pub struct MerkleTreeN<const N: usize> {
     nodes: Vec<[u8; N]>,
     leaves: usize,

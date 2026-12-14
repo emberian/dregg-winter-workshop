@@ -287,3 +287,5 @@ dialog form > label { margin: 1rem 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
 }
+.lab-trigger { border: 0; background: transparent; color: var(--dim); font: .7rem var(--mono); padding: 0 .2rem; opacity: .45; }
+.lab-trigger:hover, .lab-trigger:focus-visible { opacity: 1; color: var(--mint); }

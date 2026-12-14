@@ -30,6 +30,20 @@
 //!    `u_t in [0, total_mass)`, enforces `total_mass > 0`, and verifies a boundary Merkle opening at
 //!    `vocab_size - 1` proving every out-of-vocab padding leaf `vocab_size..padded_size` carries
 //!    exact `0` mass with canonical zero-padding hashes.
+//! 5. **`T`-Token Batched Prefill over a Joint `dsig-whir` Weight Checkpoint ([`whir`]):** one
+//!    sumcheck per projection of a prefill block, every weight claim of the block opened by a
+//!    single transparent WHIR opening of [`WhirModelCheckpoint`] (or by an open-weight auditor with
+//!    no opening at all), and activations either shipped or committed with zero-knowledge WHIR.
+//!    The `Akita` path above stays for the homomorphic MPC callers.
+
+pub mod whir;
+
+pub use whir::{
+    prove_batched_prefill_four_russians_whir, verify_batched_prefill_four_russians_open_weight,
+    verify_batched_prefill_four_russians_whir, ActivationBinding, ActivationOpening, BatchedPrefillProof,
+    BatchedProjectionProof, PrefillProjection, TableLayout, TableSlot, WeightAuth, WhirCheckpointPublic,
+    WhirModelCheckpoint,
+};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
