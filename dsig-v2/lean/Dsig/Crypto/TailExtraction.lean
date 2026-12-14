@@ -692,6 +692,21 @@ private theorem factNat_mul_chooseNat (n k : Nat) :
         _ = (n + 1) * fallingNat n k := by rw [ih n]
         _ = fallingNat (n + 1) (k + 1) := rfl
 
+/-- `chooseNat` as `fallingNat n k / factNat k`: `O(k)` multiplications instead of Pascal's
+`O(C(n, k))` additions. The compiler substitutes it for every `chooseNat` call
+(`chooseNat_eq_chooseNatFast`), so compiled closed terms such as `chalSet30_11Card` are cheap to
+initialize; the kernel still reduces `chooseNat` itself. -/
+def chooseNatFast (n k : Nat) : Nat := fallingNat n k / factNat k
+
+private theorem factNat_pos : ∀ k, 0 < factNat k
+  | 0 => Nat.one_pos
+  | k + 1 => Nat.mul_pos (Nat.succ_pos k) (factNat_pos k)
+
+@[csimp] theorem chooseNat_eq_chooseNatFast : @chooseNat = @chooseNatFast := by
+  funext n k
+  unfold chooseNatFast
+  rw [← factNat_mul_chooseNat, Nat.mul_div_cancel_left _ (factNat_pos k)]
+
 private theorem chooseNat_70_30 : chooseNat 70 30 = 55_347_740_058_143_507_128 := by
   apply Nat.eq_of_mul_eq_mul_left (show 0 < factNat 30 by decide)
   rw [factNat_mul_chooseNat]
@@ -794,5 +809,7 @@ example : (List.range 3).map (conv 3 (-1) (fun i => if i ≤ 1 then 1 else 0) (f
 #assert_std_axioms standard128_chal30_11_soundness_and_op2
 
 #assert_std_axioms standard128_slb_union_bound
+
+#assert_std_axioms chooseNat_eq_chooseNatFast
 
 end Dsig.Crypto.TailExtraction

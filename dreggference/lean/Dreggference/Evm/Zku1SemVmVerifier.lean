@@ -873,7 +873,7 @@ def extWords (e : E) : List Nat := e.1.map (·.val)
 
 open Dsig.Spine.BinPcsVerify Dsig.Spine.BinPcsVerifyKat Dsig.BinField Dsig.Piop CommRingOps in
 /-- `(state, sigma, plan, wire, final claim, sumcheckOk)` of a `BinPcsVerifyKatData` case. -/
-def roundChainCase (name : String) : Option (List Nat × List Nat × List Nat × List UInt8 × List Nat × Bool) := do
+@[never_extract] def roundChainCase (name : String) : Option (List Nat × List Nat × List Nat × List UInt8 × List Nat × Bool) := do
   let c ← find name
   let pf ← decodeProof c.proof
   let r ← rowOf c.desc
@@ -928,8 +928,10 @@ def jsonWords (ws : List Nat) : String :=
   "[" ++ ",".intercalate (ws.map fun w => "\"0x" ++ hexOfBytes (natToBytesBE 32 w) ++ "\"") ++ "]"
 
 /-- `dreggference/evm/artifacts/kats/zku1_roundchain.json`, the Foundry copy of the round-chain
-cases above (`IO.println roundChainKatJson` under `lake env lean --run`). -/
-def roundChainKatJson : String :=
+cases above (`IO.println (roundChainKatJson ())` under `lake env lean --run`). It takes `Unit` so
+compiled code does not evaluate both round-chain cases at module initialization: every executable
+importing this module (`emit-dreggfi-evm`) would otherwise run them before `main`. -/
+def roundChainKatJson (_ : Unit) : String :=
   let one (name : String) : String :=
     match roundChainCase name with
     | some (st, sig, plan, wire, fin, _) =>

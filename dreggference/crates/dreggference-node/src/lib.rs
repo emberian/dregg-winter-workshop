@@ -26,6 +26,7 @@ pub mod onion_transport;
 pub mod operator_keys;
 pub mod paychannel;
 pub mod preflight;
+pub mod protocol_lab;
 pub mod receipt_pq;
 pub mod row_bucket;
 pub mod settlement;

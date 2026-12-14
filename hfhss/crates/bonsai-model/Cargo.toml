@@ -12,6 +12,7 @@ dark-nonlin = { path = "../dark-nonlin" }
 dark-pcg-custody = { path = "../dark-pcg-custody" }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-lattice-pcs = { workspace = true }
+dsig-whir = { workspace = true }
 hfhss-benches = { path = "../../benches" }
 serde = { workspace = true }
 serde_json = { workspace = true }

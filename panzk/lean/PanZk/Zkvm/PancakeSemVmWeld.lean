@@ -269,7 +269,7 @@ theorem crepSpecExpr_bounded64 (constId : Nat) (hId : constId < 2 ^ 64)
     exprBounded64 (crepSpecExpr constId pre post payload) :=
   appQuadExpr_bounded64
     (appQuadExpr_bounded64
-      (appQuadExpr_bounded64 ⟨hId, fun _ h => nomatch h⟩ pre) post) payload
+      (appQuadExpr_bounded64 (e := .const constId []) ⟨hId, fun _ h => nomatch h⟩ pre) post) payload
 
 /-- Closed-form `TurboShake12` step applying four `LitNat` words `w` to `hCur = exprHash H env e`. -/
 def appQuadExprHashDirect (H : Sponge64) (hCur w : Hash256) : Hash256 :=
@@ -1809,7 +1809,7 @@ theorem wp_reflectCrepSpecHashW {V : Nat → BitVec 64} {g : W .mask}
   dsimp only at lu0 lu1 lu2 lu3
   rw [lu0, lu1, lu2, lu3] at eHd
   change appQuadExprHashDirect H (appQuadExprHashDirect H (appQuadExprHashDirect H (hash256Val V hHead) _) _) _ = _
-  rw [eHd]
+  rw [show hash256Val V hHead = _ from eHd]
 
 /-- Compute salted 48-byte `DRGLINK/BUS/v1` `busCommit48` directly in-circuit (`3` `hash8W` calls). -/
 def busCommit48W (schema : BitVec 64) (payload salt : Hash256W) : SemM Hash384W := do

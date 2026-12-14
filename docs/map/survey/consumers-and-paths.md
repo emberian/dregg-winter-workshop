@@ -68,12 +68,13 @@ Freivalds probe set; the **court** is `Dispute58`; a **tip** is a `SpineTip` ass
 - **What**: a client without the weights fetches probe images from one untrusted server by
   Merkle-authenticated RAA PIR. [R] `dreggference-node/src/sketch_pir.rs:1-15`.
 - **Interface**: the PIR proof binds the probes only to a 32 B `raa_sketch_root`; the root is bound
-  to the weights by an **Ed25519 statement of the model's registrar** (`ModelRecord.registrar`).
-  [R] `sketch_pir.rs:4-10`.
+  to the weights by an **`ML-DSA-44` statement of the model's registrar** (`ModelRecord.registrar`,
+  context `dreggference/raa-sketch-pir/mldsa44/v1`), under the key the registrar's
+  `OperatorNodeIdentity` pins by `mldsa44_pk_hash`. [R] `sketch_pir.rs:4-14`.
 - **Security**: the registrar is trusted for the RAA database. [R] same lines.
 - **Lean**: `Hfhss/RaaMvmdSound.lean` exists (not read).
 - **Used by**: `fetch_pir_sketch_bank` → `SketchBank`; CLI `fetch-dsketch`, `attest-raa-sketch` (`main.rs`).
-- **State**: unchanged.
+- **State**: Ed25519 replaced by `ML-DSA-44` (`DRGRAA02`).
 
 ### C3. `VerifiedReceipt` / `VerifiedPayment` (client receipt acceptance)
 - **What**: typed capability: a tick leaves only by consuming a `VerifiedPayment`, which consumes a

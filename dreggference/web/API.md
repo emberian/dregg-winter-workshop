@@ -30,9 +30,20 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
   "bad_gap_root": "64 hex digits",
   "relayer_pubkey": "base58",
   "relayer_owner_root": "64 hex digits",
-  "recent_txs": []
+  "recent_txs": [],
+  "pqtlsn_committee": {
+    "threshold": 2,
+    "seats": [{ "scheme_tag": "0308", "public_key_b64": "base64" }],
+    "seat_keys_digest": "64 hex digits",
+    "committee_digest": "100 hex digits"
+  },
+  "fiat_escrows": { "total": 0, "pending": 0 },
+  "cross_layer_spent_l1_nullifiers": 0,
+  "pre_split_spine_migration": []
 }
 ```
+
+`pqtlsn_committee` is the daemon's pinned notary committee (from `config.json`, or a `(2, 3)` devnet committee whose seat seeds are `0600` keyfiles in the state directory). `cross_layer_spent_l1_nullifiers` counts `DRGPOOL5` note nullifiers spent by settlements that never reach `DRGPOOL5`. `pre_split_spine_migration` lists `{ l1_leaf_index, spine_leaf_index, note_cm_hex }` for leaves an older daemon had put in the L1 tree and startup moved to the spine tree; their memos still name `l1_leaf_index`.
 
 `asset_id` may be omitted when `mint` encodes the same 32 bytes. `current_slot` may be omitted when `rpc_url` supports `getSlot`. `recent_txs` entries use `tx_signature` and an optional `kind`.
 
@@ -182,6 +193,7 @@ The daemon checks internal netting first when enabled, then executes the atomic 
   "association_proofs": [],
   "poi_mode": "Both",
   "settlement_mode": "layerless_spine",
+  "input_tree": "pool5_l1",
   "relayer_fee": "100",
   "public_withdraw_amount": "0",
   "expected_leaf_index": "0"
@@ -190,7 +202,9 @@ The daemon checks internal netting first when enabled, then executes the atomic 
 
 Each association proof has `depth`, `profile: "Qrom128"`, `statement`, `proof_bytes`, `proof_encoding: "base64"`, and `locally_verified: true`. Its statement includes `pool_scope`, `bus_schema`, `poi_link_commit`, `clean_assoc_root`, `bad_gap_root`, and `mode`.
 
-The daemon must verify both proofs and their two JoinSplit bus links, the memo hash, relayer binding, roots, nullifiers, and tier. It must reject the request if `expected_leaf_index` is no longer the next insertion index of the tree the outputs land in; otherwise output memo leaf metadata would be ambiguous under concurrent deposits. `settlement_mode` is `layerless_spine` or `direct_l1`. `direct_l1` outputs land in `DRGPOOL5` (`expected_leaf_index` = `leaf_count`); `layerless_spine` outputs land in the spine tree (`expected_leaf_index` = `spine_tree.leaf_count`). `layerless_spine` may spend inputs proven against either a `DRGPOOL5` root or a spine root; `direct_l1` only against a `DRGPOOL5` root.
+The daemon must verify both proofs and their two JoinSplit bus links, the memo hash, relayer binding, roots, nullifiers, and tier. It must reject the request if `expected_leaf_index` is no longer the next insertion index of the tree the outputs land in; otherwise output memo leaf metadata would be ambiguous under concurrent deposits. `settlement_mode` is `layerless_spine` or `direct_l1`. `direct_l1` outputs land in `DRGPOOL5` (`expected_leaf_index` = `leaf_count`); `layerless_spine` outputs land in the spine tree (`expected_leaf_index` = `spine_tree.leaf_count`). `layerless_spine` may spend inputs proven against either a `DRGPOOL5` root or a spine root; `direct_l1` only against a `DRGPOOL5` root. The optional `input_tree` (`pool5_l1` or `layerless_spine`) declares which; it must hold `pool_root`, and it is required when both trees share `pool_root` (two empty trees).
+
+Nullifiers are exclusive across layers. A `layerless_spine` block carries both `nf0` and `nf1` as two `ZkSpineVault` object lanes, so the vault's nullifier tree refuses either input again. When it spends `DRGPOOL5` notes, both nullifiers are recorded as cross-layer spends, and any later request reusing them, including `direct_l1`, gets `409`. Before such a spend the daemon also checks that `DRGPOOL5` holds no nullifier PDA for either input. `DRGPOOL5` itself cannot see spine spends: a spend submitted to it directly, bypassing the daemon, is not refused on chain.
 
 Response:
 
@@ -238,7 +252,7 @@ Authenticated operator sanctions route (`Authorization: Bearer <admin_token>`) t
 
 ## `POST /v1/fiat/escrow` & `GET /v1/receipt/<pickup_token>`
 
-- `POST /v1/fiat/escrow` registers a maker's shielded fiat/Web2 HTTPS `CoReceipt` escrow pinned to a `(t, N)` post-quantum `pqtlsn` notary committee (`ML-DSA-87`, `ML-DSA-44`, `JortsEv80`). Neither the escrow note nor the USDC proceeds of its `pqtlsn` settlement are inserted into `DRGPOOL5`; both live in the spine tree (`escrow_tree` / `output_tree` are `"layerless_spine"`, and the proceeds memo is served under `spine_tree.drgdisc2_memos`).
+- `POST /v1/fiat/escrow` locks a maker's funded shielded fiat/Web2 HTTPS `CoReceipt` escrow. The body carries `asset`, `terms_bytes`, `fill_secret`, `escrow_salt`, `expected_server_id`, `expected_status`, `expected_recipient_iban_hash`, `min_amount_cents`, `min_timestamp`, `max_timestamp`, and `funding_joinsplit`: a `/v1/relay/joinsplit` body (mandatory `Qrom128` PoI, `expected_leaf_index` = `spine_tree.leaf_count`) whose `cm_out0` is the escrow note `terms.initial_note(fill_secret, escrow_salt)`, with `public_withdraw_amount = 0`, `relayer_fee = 0` and no `recipient`. The escrow is backed by the notes that JoinSplit spends. A request carrying `committee_seats` or `committee_threshold` is refused: settlement endorsements are checked only against the daemon's pinned committee (`/v1/status` `pqtlsn_committee`), and the statement's `seat_keys`, `seats` and `threshold` must name it. Neither the escrow note, its change, nor the USDC proceeds of its `pqtlsn` settlement are inserted into `DRGPOOL5`; all live in the spine tree (`escrow_tree` / `output_tree` are `"layerless_spine"`, and the proceeds memo is served under `spine_tree.drgdisc2_memos`). Escrows persist in `ledger.json` across restarts.
 - `GET /v1/receipt/<pickup_token>` retrieves deferred large onion responses that exceed the hard `2048 B` `AffineSurbEnvelope` cell width.
 
 ## `POST /v1/onion/submit`
@@ -264,3 +278,18 @@ When `mode` is `"worker_sealed"` (exit-hop relay delivery), also supply `"tick_i
   "ip_correlation": "zero"
 }
 ```
+
+## Developer protocol lab: `/v1/lab/*`
+
+Routes that run the named constructions on demand and report what they returned (digests, sizes, verdicts, refusal reasons, timings). The web app shows them in a hidden workbench (`#lab`, `?lab=1`, `Ctrl+Shift+L`, or the footer `π`). State lives apart from the daemon's ledger state; at most two lab requests run at once and the rest get `429`. Bodies are JSON objects (an empty body is `{}`), at most 64 KiB. Every object response carries `route` and `total_ms`. Unknown actions, modes, tactics or traps are `400`; a refusal by the construction is a normal `200` with `accepted: false` and `refusal` unless noted. `GET /v1/lab/catalog` lists the routes.
+
+For local work without devnet RPC: `cargo run -p dreggference-node --example protocol_lab_serve -- 127.0.0.1:47921`, then open the app with `?api=http://127.0.0.1:47921#lab`.
+
+| Route | Body | Runs |
+| --- | --- | --- |
+| `POST /v1/lab/naming/register` | `{mode: "scoped_secret" \| "scoped_public" \| "web_attested" \| "global_handle", name, domain?, scope_secret_hex?, owner_root_hex?, lab_notary?}` or `{reset: true}` | Registration into a lab-owned `ObliviousDirectory` (depth 8, 32 registrations, then `409`). `global_handle` runs the zero-reveal prove → verify → apply path; the scoped modes are authenticated insertions without a proof (`proof_bytes: 0`). `web_attested` is `422` unless `lab_notary: true`, which signs a fixture transcript with a lab-local 2-of-3 ML-DSA-87 committee (not a WebPKI attestation). |
+| `POST /v1/lab/naming/pir-query` | `{mode, name, domain?, scope_secret_hex?, owner_root_hex?, tamper?}` | `EpochPirMirror` snapshot of the lab directory (cached per root) and an `EpochPirClient` lookup: `result` `hit` \| `gap_miss` \| `rejected`, `gap_lo_hex`, `gap_hi_hex`, `non_existence_verified`, `record`, `sk_reads`, `pir_ms`, `compile_ms`. |
+| `POST /v1/lab/ble/demo` | `{message? (≤256 B), corrupt_roommate?, tier?: "everyday80" \| "standard128"}` | `DRGBLE1` depth-12, 3-choice Cuckoo: register alice and a roommate, encrypt, `Phi71LnpLiteZk` decryptability proof, verify, decrypt, roommate isolation. The message itself is sealed under the 32-byte `k_note` with AES-128-GCM by the route. |
+| `POST /v1/lab/lair/step` | `{action: "umem_turn" \| "soonvar_pipeline" \| "lvar_narrow" \| "reactive_stream" \| "ratchet" \| "reset", ...}` | `PrefixRadixUmem` turns with blind frames (50 B per blind sibling) and `diff_since`; `Soonvar` `call_on_soon` chains; LVar interval narrowing ending in `Unsatisfiable` (`disjoint: true`); a standing `ReactiveTrigger` with replay refusal; `MetaOp::RatchetOptimize` trials (`trial: "valid_optimization" \| "goodhart_lobotomy" \| "zero_drop_spam"`). |
+| `POST /v1/lab/poa/step` | `{action: "reset" \| "status" \| "post_mail" \| "spam_1000_mails" \| "seal_and_step_beacon" \| "self_scheduled_wakeup" \| "roll_epoch", amount?, attack?: "floor_breach" \| "epoch_overspend" \| "reroll_beacon" \| "mail_pump"}` | A Public Operatorless Agent (`CommonsMindState`): every step goes through `apply_keeper_step`; `state` reports `vault_free`, `floor_reserve`, `mail_gas_escrow`, `epoch`, `epoch_spent`, `max_epoch_spend`, `episode_seq`, `tree_root_hex`. |
+| `POST /v1/lab/zolean/prove` | `{tactic: "u64_lrat_forall" \| "farkas_lia" \| "pac_grobner_z" \| "union_find_cc" \| "swar_custom_inductive", trap?, profile?: "standard128" \| "everyday80"}` | Builds the certificate, proves on the SemVm, verifies: `accepted`, `refusal`, `refusal_stage`, `semvm_activations`, `region_histogram`, `proof_bytes`, `prove_ms`, `verify_ms`. Traps per tactic are listed in `traps_available`. |

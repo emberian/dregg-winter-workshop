@@ -156,7 +156,8 @@ OFF-CHAIN PREPARATION:
                          and print the Dispute58 w_mat_root the cache is bound to
   attest-raa-sketch      Registrar: sign matrix I's RAA PIR sketch root for thin clients (--matrix K:N:FILE ...
                          | --import-dir DIR --matrix-idx I --model-id N --keypair REGISTRAR --out att.json
-                         [--packed-rows R] [--security 80|128] [--cluster-genesis HEX64 [--crs-epoch N]])
+                         [--ed448-key FILE] [--packed-rows R] [--security 80|128] [--cluster-genesis HEX64 [--crs-epoch N]]);
+                         signs with the ML-DSA-44 key the registrar's OperatorNodeIdentity pins
   fetch-dsketch          Zero-weight client: fetch a packed SketchBank over 1-server RAA PIR (--pir-fetch-sketch
                          WORKER_URL --pir-attestation att.json --model-id N --matrix-idx I --out bank.dsketch
                          [--packed-rows R] [--slots S] [--sketch-keyfile FILE] [--cluster-genesis HEX64 [--crs-epoch N]]);
@@ -388,7 +389,9 @@ fn run() -> Result<(), String> {
 /// `ModelRecord` and the server's layer before the first PIR query; the bank is MACed under the
 /// client secret and bound to the attested weight commitment.
 fn cmd_fetch_dsketch(rpc: &RpcChainClient, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
-    use dreggference_node::sketch_pir::{fetch_pir_sketch_bank, HttpRaaPirOracle, PirSketchExpectation, RaaSketchAttestation};
+    use dreggference_node::sketch_pir::{
+        fetch_pir_sketch_bank, fetch_registrar_identity, HttpRaaPirOracle, PirSketchExpectation, RaaSketchAttestation,
+    };
     let mut url: Option<String> = None;
     let mut attestation: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
@@ -427,8 +430,18 @@ fn cmd_fetch_dsketch(rpc: &RpcChainClient, program_id: Address, p: &mut ArgParse
     let crs = epoch_stream_crs(&cluster_genesis, crs_epoch)?;
     let key = SketchMacKey::load_or_create(keyfile.as_deref()).map_err(|e| e.to_string())?;
     let model = rpc.fetch_model(&program_id, model_id).map_err(|e| format!("ModelRecord {model_id}: {e}"))?;
+    let slot = rpc.get_slot().map_err(|e| format!("getSlot: {e}"))?;
+    let registrar_identity = fetch_registrar_identity(rpc, &program_id, &Address::from(model.registrar))
+        .map_err(|e| e.to_string())?;
     let oracle = HttpRaaPirOracle::connect(&url, matrix_idx, packed_rows, false).map_err(|e| e.to_string())?;
-    let expect = PirSketchExpectation { program_id: program_id.to_bytes(), model: &model, crs, attestation: &att };
+    let expect = PirSketchExpectation {
+        program_id: program_id.to_bytes(),
+        model: &model,
+        crs,
+        attestation: &att,
+        registrar_identity: &registrar_identity,
+        slot,
+    };
     let bytes = fetch_pir_sketch_bank(
         &out,
         &key,
@@ -450,13 +463,16 @@ fn cmd_fetch_dsketch(rpc: &RpcChainClient, program_id: Address, p: &mut ArgParse
 
 /// `attest-raa-sketch`: the model registrar (holding the weights and the registering keypair)
 /// derives matrix `I`'s packed layer and RAA sketch root and signs the attestation thin clients
-/// check before fetching sketches over PIR.
+/// check before fetching sketches over PIR, with the `ML-DSA-44` key its `OperatorNodeIdentity`
+/// pins (derived from `--ed448-key` when given, else from `--keypair` as `register-node-id` does).
 fn cmd_attest_raa_sketch(rpc: &RpcChainClient, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
     use dark_pouw::stream_reinspire::{default_packed_block_cols, PackedStreamServerLayer};
     use dreggference_node::gguf_import::w_matrix_root_from_ptq1_tiles;
-    use dreggference_node::sketch_pir::{raa_sketch_root, RaaSketchAttestation};
+    use dreggference_node::receipt_pq::ReceiptPqKey;
+    use dreggference_node::sketch_pir::{fetch_registrar_identity, raa_sketch_root, RaaSketchAttestation};
     let mut specs: Vec<(u32, u32, PathBuf)> = Vec::new();
     let mut keypair: Option<PathBuf> = None;
+    let mut ed448_key: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
     let mut model_id: Option<u64> = None;
     let mut matrix_idx: usize = 0;
@@ -473,6 +489,7 @@ fn cmd_attest_raa_sketch(rpc: &RpcChainClient, program_id: Address, p: &mut ArgP
                 specs.extend(m.matrix_specs(&dir));
             }
             "--keypair" => keypair = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--ed448-key" => ed448_key = Some(PathBuf::from(p.take_val("--ed448-key")?)),
             "--out" => out = Some(PathBuf::from(p.take_val("--out")?)),
             "--model-id" => model_id = Some(p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?),
             "--matrix-idx" => matrix_idx = p.take_val("--matrix-idx")?.parse().map_err(|e| format!("{e}"))?,
@@ -496,6 +513,19 @@ fn cmd_attest_raa_sketch(rpc: &RpcChainClient, program_id: Address, p: &mut ArgP
     let model = rpc.fetch_model(&program_id, model_id).map_err(|e| format!("ModelRecord {model_id}: {e}"))?;
     if model.registrar != registrar.verifying_key().to_bytes() {
         return Err(format!("--keypair is not model {model_id}'s on-chain registrar"));
+    }
+    let registrar_pq = match &ed448_key {
+        Some(path) => ReceiptPqKey::from_ed448(&load_ed448_signing_key(path)?),
+        None => derive_operator_keys_from_keypair(&kp).mldsa44,
+    };
+    let identity = fetch_registrar_identity(rpc, &program_id, &Address::from(model.registrar))
+        .map_err(|e| e.to_string())?;
+    let slot = rpc.get_slot().map_err(|e| format!("getSlot: {e}"))?;
+    if identity.verified != 1 || !identity.accepts_mldsa_pin_at(slot, &registrar_pq.pk_hash()) {
+        return Err(format!(
+            "the registrar's OperatorNodeIdentity does not pin this ML-DSA-44 key ({}); run register-node-id first",
+            hex_of(&registrar_pq.pk_hash())
+        ));
     }
     let workers = specs
         .iter()
@@ -526,7 +556,8 @@ fn cmd_attest_raa_sketch(rpc: &RpcChainClient, program_id: Address, p: &mut ArgP
         .map_err(|e| format!("{e:?}"))?;
     let raa_root = raa_sketch_root(&srv.public, &iw).map_err(|e| e.to_string())?;
     let att = RaaSketchAttestation::sign(
-        &registrar,
+        &registrar_pq,
+        model.registrar,
         program_id.to_bytes(),
         model_id,
         matrix_idx as u32,

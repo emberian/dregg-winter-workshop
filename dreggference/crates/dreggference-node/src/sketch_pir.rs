@@ -4,16 +4,20 @@
 //! A client without the weights obtains fresh packed sketch probes from ONE untrusted server
 //! ([`fetch_raa_sketch_via_single_server_pir`]) without revealing which records it combined. The
 //! PIR proof only binds the probe images to a 32-byte `raa_sketch_root`; what binds that root to
-//! the weights the chain commits is a [`RaaSketchAttestation`]: an Ed25519 statement by the
-//! model's on-chain registrar (`ModelRecord.registrar`, the party that committed
-//! `ModelRecord.w_mat_root`) over `(program, model, matrix, dims, matrix W root, packed layer
-//! digest, raa_sketch_root)`. The matrix W root is proven against `ModelRecord.w_mat_root`
-//! itself (directly, or by its `ModelManifest` inclusion path), so the registrar is trusted only
-//! for the RAA database it derived from the weights it registered.
+//! the weights the chain commits is a [`RaaSketchAttestation`]: a FIPS 204 `ML-DSA-44` statement
+//! (context [`RAA_ATTESTATION_MLDSA44_CTX`]) by the model's on-chain registrar
+//! (`ModelRecord.registrar`, the party that committed `ModelRecord.w_mat_root`) over `(program,
+//! model, registrar, matrix, dims, matrix W root, packed layer digest, raa_sketch_root)`. The
+//! signing key is the one the registrar's own `OperatorNodeIdentity` (`DRGNDID1`) pins by
+//! `mldsa44_pk_hash` at the client's slot, so no step of the binding rests on a discrete-log key.
+//! The matrix W root is proven against `ModelRecord.w_mat_root` itself (directly, or by its
+//! `ModelManifest` inclusion path), so the registrar is trusted only for the RAA database it
+//! derived from the weights it registered.
 //!
-//! [`fetch_pir_sketch_bank`] checks the attestation against the chain record and the server's
-//! layer before any PIR query, fetches `slots` independent probe sets, and writes them as one
-//! [`SketchBank`](crate::dsketch::SketchBank) MACed under the client's [`SketchMacKey`].
+//! [`fetch_pir_sketch_bank`] checks the attestation against the chain record, the registrar's
+//! pinned identity and the server's layer before any PIR query, fetches `slots` independent probe
+//! sets, and writes them as one [`SketchBank`](crate::dsketch::SketchBank) MACed under the
+//! client's [`SketchMacKey`].
 //!
 //! Wire (`HTTP/1.1` JSON on the worker, [`RaaPirService`] behind it):
 //! `GET /v1/pir/raa/layer?matrix_idx=I&packed_rows=R` returns [`RaaPirLayerWire`];
@@ -34,16 +38,24 @@ use dark_pouw::stream_reinspire::{
     StreamMaskPublic, StreamParams, StreamReinsPireProfile, Q_STREAM, STREAM_Q_BITS,
 };
 use dark_pouw::xof::{Digest, SeedSource};
+use dreggference_sdk::ed448_slash::node_id_pda;
+use dreggference_wire::ed448_slash::{OperatorNodeIdentity, NODE_ID_DISC};
+use dreggference_wire::mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
 use dreggference_wire::protocol::ModelRecord;
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use dreggference_wire::receipt::sha256;
+use solana_address::Address;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::binwire::StagePackedKskBin;
+use crate::chain::ChainClient;
 use crate::dsketch::{DsketchError, DsketchWriter, SketchMacKey, SketchProvenance, WeightBinding};
+use crate::receipt_pq::ReceiptPqKey;
 
-/// Domain of the registrar's RAA sketch-root statement.
-pub const RAA_ATTESTATION_DOMAIN: &[u8; 8] = b"DRGRAA01";
+/// Domain of the registrar's RAA sketch-root statement (`02`: `ML-DSA-44`, registrar-bound).
+pub const RAA_ATTESTATION_DOMAIN: &[u8; 8] = b"DRGRAA02";
+/// FIPS 204 context string of the registrar's `ML-DSA-44` RAA sketch-root signature.
+pub const RAA_ATTESTATION_MLDSA44_CTX: &[u8] = b"dreggference/raa-sketch-pir/mldsa44/v1";
 /// Packing of the PIR record matrix the worker serves.
 pub const RAA_PIR_PACKED_ROWS: usize = 4;
 const RAA_PIR_SEED_CONTEXT: &str = "dreggference RAA PIR record-matrix seed v1";
@@ -253,7 +265,9 @@ pub fn decode_mask(bytes: &[u8], n: usize, blocks: usize) -> Result<StreamMaskPu
 /// The registrar's statement that `raa_root` is the RAA probe-image database of matrix
 /// `matrix_idx` of model `model_id` under packed layer `plp_digest`, whose weights have the
 /// `Dispute58` root `matrix_w_root`. `manifest_path` (unsigned: it is checked against the chain)
-/// proves `matrix_w_root` under a multi-matrix model's `w_mat_root`.
+/// proves `matrix_w_root` under a multi-matrix model's `w_mat_root`. `registrar_mldsa44_pk` is
+/// carried in full; what makes it the registrar's is the `SHA-256` pin in the registrar's
+/// `OperatorNodeIdentity`, checked by [`RaaSketchAttestation::verify`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RaaSketchAttestation {
     pub program_id: [u8; 32],
@@ -265,7 +279,8 @@ pub struct RaaSketchAttestation {
     pub plp_digest: Digest,
     pub raa_root: Digest,
     pub manifest_path: Vec<[u8; 32]>,
-    pub signature: [u8; 64],
+    pub registrar_mldsa44_pk: [u8; MLDSA44_PK_LEN],
+    pub signature: [u8; MLDSA44_SIG_LEN],
 }
 
 /// File form of a [`RaaSketchAttestation`] (`--pir-attestation FILE`).
@@ -281,7 +296,36 @@ pub struct RaaSketchAttestationJson {
     pub raa_root_hex: String,
     #[serde(default)]
     pub manifest_path_hex: Vec<String>,
-    pub registrar_sig_hex: String,
+    pub registrar_mldsa44_pk_hex: String,
+    pub registrar_mldsa44_sig_hex: String,
+}
+
+/// The registrar's on-chain `OperatorNodeIdentity`, checked the way `preflight` checks an
+/// operator's: owned by `program_id`, at the canonical PDA and bump for `registrar`, `DRGNDID1`
+/// layout, proof of possession accepted, and an `ML-DSA-44` key pinned.
+pub fn fetch_registrar_identity<C: ChainClient + ?Sized>(
+    chain: &C,
+    program_id: &Address,
+    registrar: &Address,
+) -> Result<OperatorNodeIdentity, SketchPirError> {
+    let refuse = |why: String| SketchPirError::Attestation(why);
+    let (pda, bump) = node_id_pda(program_id, registrar);
+    let info = chain
+        .get_account_info(&pda)
+        .map_err(|e| refuse(format!("registrar OperatorNodeIdentity ({pda}): {e}")))?
+        .ok_or_else(|| refuse(format!("registrar {registrar} has no OperatorNodeIdentity ({pda}) to pin an ML-DSA-44 key")))?;
+    if info.owner != *program_id {
+        return Err(refuse(format!("registrar OperatorNodeIdentity ({pda}) is owned by {}", info.owner)));
+    }
+    if info.data.len() != OperatorNodeIdentity::LEN || info.data.get(..8) != Some(&NODE_ID_DISC[..]) {
+        return Err(refuse(format!("registrar OperatorNodeIdentity ({pda}) is not a DRGNDID1 account")));
+    }
+    let id = OperatorNodeIdentity::unpack(&info.data)
+        .ok_or_else(|| refuse(format!("registrar OperatorNodeIdentity ({pda}) does not unpack")))?;
+    if id.operator != *registrar.as_array() || id.bump != bump {
+        return Err(refuse(format!("registrar OperatorNodeIdentity ({pda}) names another operator or bump")));
+    }
+    Ok(id)
 }
 
 impl RaaSketchAttestation {
@@ -289,6 +333,7 @@ impl RaaSketchAttestation {
     fn message(
         program_id: &[u8; 32],
         model_id: u64,
+        registrar: &[u8; 32],
         matrix_idx: u32,
         dim_k: u32,
         dim_n: u32,
@@ -296,10 +341,11 @@ impl RaaSketchAttestation {
         plp_digest: &Digest,
         raa_root: &Digest,
     ) -> Vec<u8> {
-        let mut m = Vec::with_capacity(8 + 32 + 8 + 12 + 96);
+        let mut m = Vec::with_capacity(8 + 32 + 8 + 32 + 12 + 96);
         m.extend_from_slice(RAA_ATTESTATION_DOMAIN);
         m.extend_from_slice(program_id);
         m.extend_from_slice(&model_id.to_le_bytes());
+        m.extend_from_slice(registrar);
         m.extend_from_slice(&matrix_idx.to_le_bytes());
         m.extend_from_slice(&dim_k.to_le_bytes());
         m.extend_from_slice(&dim_n.to_le_bytes());
@@ -309,11 +355,27 @@ impl RaaSketchAttestation {
         m
     }
 
-    /// Registrar side: sign the RAA root it derived ([`raa_sketch_root`]) from the weights whose
-    /// `Dispute58` root it registered.
+    fn signed_message(&self, registrar: &[u8; 32]) -> Vec<u8> {
+        Self::message(
+            &self.program_id,
+            self.model_id,
+            registrar,
+            self.matrix_idx,
+            self.dim_k,
+            self.dim_n,
+            &self.matrix_w_root,
+            &self.plp_digest,
+            &self.raa_root,
+        )
+    }
+
+    /// Registrar side: sign, with the `ML-DSA-44` key its `OperatorNodeIdentity` pins, the RAA
+    /// root it derived ([`raa_sketch_root`]) from the weights whose `Dispute58` root it registered.
+    /// `registrar` is the model's on-chain `ModelRecord.registrar`.
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
-        registrar: &SigningKey,
+        registrar_pq: &ReceiptPqKey,
+        registrar: [u8; 32],
         program_id: [u8; 32],
         model_id: u64,
         matrix_idx: u32,
@@ -324,20 +386,45 @@ impl RaaSketchAttestation {
     ) -> Self {
         let (dim_k, dim_n) = (plp.base.k as u32, plp.base.n_cols as u32);
         let plp_digest = plp.digest();
-        let msg = Self::message(&program_id, model_id, matrix_idx, dim_k, dim_n, &matrix_w_root, &plp_digest, &raa_root);
-        let signature = registrar.sign(&msg).to_bytes();
-        Self { program_id, model_id, matrix_idx, dim_k, dim_n, matrix_w_root, plp_digest, raa_root, manifest_path, signature }
+        let msg = Self::message(&program_id, model_id, &registrar, matrix_idx, dim_k, dim_n, &matrix_w_root, &plp_digest, &raa_root);
+        let signature = registrar_pq
+            .sign_message(&msg, RAA_ATTESTATION_MLDSA44_CTX)
+            .expect("RAA attestation context is shorter than 256 B");
+        Self {
+            program_id,
+            model_id,
+            matrix_idx,
+            dim_k,
+            dim_n,
+            matrix_w_root,
+            plp_digest,
+            raa_root,
+            manifest_path,
+            registrar_mldsa44_pk: *registrar_pq.pk(),
+            signature,
+        }
+    }
+
+    /// `SHA-256` of the carried `ML-DSA-44` key: what the registrar's identity must pin.
+    pub fn registrar_mldsa44_pk_hash(&self) -> [u8; 32] {
+        sha256(&[&self.registrar_mldsa44_pk])
     }
 
     /// Check the statement against the chain and the server's public layer, returning the
-    /// [`WeightBinding`] a cache of its sketches carries. Refuses: another program or model, a
-    /// signature not by `record.registrar`, a layer or RAA root other than the signed ones, a
-    /// layer whose dimensions differ, and a matrix W root that is not `record.w_mat_root` (or not
-    /// in its `ModelManifest`).
+    /// [`WeightBinding`] a cache of its sketches carries. `registrar_identity` is the registrar's
+    /// `OperatorNodeIdentity` as [`fetch_registrar_identity`] returns it and `slot` the slot it was
+    /// read at (a key rotated away stays accepted only inside its window). Refuses: another program
+    /// or model, an identity that is not `record.registrar`'s or has no accepted proof of
+    /// possession, an `ML-DSA-44` key the identity does not pin at `slot`, a signature that does
+    /// not verify under it, a layer or RAA root other than the signed ones, a layer whose
+    /// dimensions differ, and a matrix W root that is not `record.w_mat_root` (or not in its
+    /// `ModelManifest`).
     pub fn verify(
         &self,
         program_id: &[u8; 32],
         record: &ModelRecord,
+        registrar_identity: &OperatorNodeIdentity,
+        slot: u64,
         plp: &PackedStreamLayerParams,
         raa_root: &Digest,
     ) -> Result<WeightBinding, SketchPirError> {
@@ -345,19 +432,17 @@ impl RaaSketchAttestation {
         if &self.program_id != program_id || self.model_id != record.model_id {
             return refuse("attestation is for another program or model");
         }
-        let registrar = VerifyingKey::from_bytes(&record.registrar)
-            .map_err(|_| SketchPirError::Attestation("on-chain registrar is not an Ed25519 key".into()))?;
-        let msg = Self::message(
-            &self.program_id,
-            self.model_id,
-            self.matrix_idx,
-            self.dim_k,
-            self.dim_n,
-            &self.matrix_w_root,
-            &self.plp_digest,
-            &self.raa_root,
-        );
-        if registrar.verify_strict(&msg, &Signature::from_bytes(&self.signature)).is_err() {
+        if registrar_identity.operator != record.registrar {
+            return refuse("identity is not the model's on-chain registrar's");
+        }
+        if registrar_identity.verified != 1 {
+            return refuse("registrar identity's proof of possession is not accepted");
+        }
+        if !registrar_identity.accepts_mldsa_pin_at(slot, &self.registrar_mldsa44_pk_hash()) {
+            return refuse("ML-DSA-44 key is not the one the registrar's identity pins");
+        }
+        let msg = self.signed_message(&record.registrar);
+        if !mldsa44_verify(&self.registrar_mldsa44_pk, &msg, RAA_ATTESTATION_MLDSA44_CTX, &self.signature) {
             return refuse("not signed by the model's on-chain registrar");
         }
         if plp.digest() != self.plp_digest || plp.base.k != self.dim_k as usize || plp.base.n_cols != self.dim_n as usize {
@@ -391,7 +476,8 @@ impl RaaSketchAttestation {
             plp_digest_hex: hex(&self.plp_digest),
             raa_root_hex: hex(&self.raa_root),
             manifest_path_hex: self.manifest_path.iter().map(|s| hex(s)).collect(),
-            registrar_sig_hex: hex(&self.signature),
+            registrar_mldsa44_pk_hex: hex(&self.registrar_mldsa44_pk),
+            registrar_mldsa44_sig_hex: hex(&self.signature),
         }
     }
 
@@ -406,9 +492,12 @@ impl RaaSketchAttestation {
             plp_digest: unhex32(&j.plp_digest_hex)?,
             raa_root: unhex32(&j.raa_root_hex)?,
             manifest_path: j.manifest_path_hex.iter().map(|s| unhex32(s)).collect::<Result<_, _>>()?,
-            signature: unhex(&j.registrar_sig_hex)?
+            registrar_mldsa44_pk: unhex(&j.registrar_mldsa44_pk_hex)?
                 .try_into()
-                .map_err(|_| SketchPirError::Wire("signature must be 64 bytes".into()))?,
+                .map_err(|_| SketchPirError::Wire(format!("ML-DSA-44 public key must be {MLDSA44_PK_LEN} bytes")))?,
+            signature: unhex(&j.registrar_mldsa44_sig_hex)?
+                .try_into()
+                .map_err(|_| SketchPirError::Wire(format!("ML-DSA-44 signature must be {MLDSA44_SIG_LEN} bytes")))?,
         })
     }
 
@@ -576,9 +665,14 @@ pub struct PirSketchExpectation<'a> {
     /// The derived epoch CRS (`--cluster-genesis` / `--crs-epoch`) the target layer must use.
     pub crs: Digest,
     pub attestation: &'a RaaSketchAttestation,
+    /// `model.registrar`'s `OperatorNodeIdentity` ([`fetch_registrar_identity`]).
+    pub registrar_identity: &'a OperatorNodeIdentity,
+    /// The slot `registrar_identity` was read at.
+    pub slot: u64,
 }
 
-/// Verify the attestation against the chain record and the server's target layer and RAA root,
+/// Verify the attestation against the chain record, the registrar's pinned `ML-DSA-44` key and
+/// the server's target layer and RAA root,
 /// then fetch `slots` independent probe sets over 1-server PIR (production rings and the
 /// profile's [`RaaProfile`] floor only) and write them to `out` as one sketch bank named
 /// `entry_name`, MACed under `key` and bound to the attested weight commitment. Returns the bank
@@ -598,7 +692,14 @@ pub fn fetch_pir_sketch_bank(
             "server's layer is under another CRS seed (cluster genesis / CRS epoch)".into(),
         ));
     }
-    let binding = expect.attestation.verify(&expect.program_id, expect.model, plp, &oracle.raa_root)?;
+    let binding = expect.attestation.verify(
+        &expect.program_id,
+        expect.model,
+        expect.registrar_identity,
+        expect.slot,
+        plp,
+        &oracle.raa_root,
+    )?;
     let floor = RaaProfile::for_params(&plp.base.params)
         .ok_or_else(|| SketchPirError::Attestation("RAA PIR runs on production rings only".into()))?;
     let mut records = Vec::with_capacity(slots);
@@ -622,7 +723,7 @@ pub fn fetch_pir_sketch_bank(
 mod tests {
     use super::*;
     use dark_pouw::stream_reinspire::PackedDirectStreamSketch;
-    use dreggference_wire::receipt::{manifest_tree, sha256, ManifestEntry};
+    use dreggference_wire::receipt::{manifest_tree, ManifestEntry};
 
     const CRS: [u8; 32] = [0x2E; 32];
 
@@ -663,10 +764,12 @@ mod tests {
             .unwrap();
     }
 
-    fn record(num_layers: u32, k: u32, n: u32, w_mat_root: [u8; 32], registrar: &SigningKey) -> ModelRecord {
+    const REGISTRAR: [u8; 32] = [0x41; 32];
+
+    fn record(num_layers: u32, k: u32, n: u32, w_mat_root: [u8; 32]) -> ModelRecord {
         ModelRecord {
             model_id: 77,
-            registrar: registrar.verifying_key().to_bytes(),
+            registrar: REGISTRAR,
             ptq1_merkle_root: [3; 32],
             dim_m: 1,
             dim_k: k,
@@ -685,52 +788,127 @@ mod tests {
         }
     }
 
-    /// The registrar's statement binds the RAA root to the chain: every substitution a PIR server
-    /// or a relabelling attacker could make is refused, before any PIR query.
+    /// The registrar's `DRGNDID1` identity pinning `pq`'s `ML-DSA-44` key.
+    fn identity(operator: [u8; 32], pq: &ReceiptPqKey) -> OperatorNodeIdentity {
+        OperatorNodeIdentity {
+            operator,
+            operator_id: [0x0D; 32],
+            ed448_pk: [0x0E; _],
+            x448_pk: [0x0F; _],
+            pq_root: [0x10; 32],
+            verified: 1,
+            bump: 255,
+            mldsa44_pk_hash: pq.pk_hash(),
+            prev_operator_id: [0; 32],
+            prev_ed448_pk: [0; _],
+            prev_pq_root: [0; 32],
+            prev_mldsa44_pk_hash: [0; 32],
+            rotated_at_slot: 0,
+            prev_valid_until_slot: 0,
+            generation: 0,
+        }
+    }
+
+    /// The registrar's statement binds the RAA root to the chain under a post-quantum key: every
+    /// substitution a PIR server, a relabelling attacker or a classical-key forger could make is
+    /// refused, before any PIR query.
     #[test]
     fn raa_attestation_binds_raa_root_and_layer_to_onchain_w_mat_root() {
         let (plp, _, _) = layer(0x21);
         let (other_plp, _, _) = layer(0x22);
-        let registrar = SigningKey::from_bytes(&[0x41; 32]);
+        let pq = ReceiptPqKey::from_classical_seed(&[0x41; 32]);
+        let id = identity(REGISTRAR, &pq);
         let program = [0x50; 32];
         let (w_root, raa_root) = ([0xA1; 32], [0xB2; 32]);
         let (k, n) = (plp.base.k as u32, plp.base.n_cols as u32);
-        let rec = record(1, k, n, w_root, &registrar);
-        let att = RaaSketchAttestation::sign(&registrar, program, 77, 0, &plp, w_root, raa_root, Vec::new());
-        let binding = att.verify(&program, &rec, &plp, &raa_root).unwrap();
+        let rec = record(1, k, n, w_root);
+        let att = RaaSketchAttestation::sign(&pq, REGISTRAR, program, 77, 0, &plp, w_root, raa_root, Vec::new());
+        assert_eq!(att.signature.len(), MLDSA44_SIG_LEN);
+        let binding = att.verify(&program, &rec, &id, 0, &plp, &raa_root).unwrap();
         assert_eq!((binding.w_mat_root, binding.w_digest), (Some(w_root), plp.base.w_digest));
         // JSON round trip.
         assert_eq!(RaaSketchAttestation::from_json(&att.to_json()).unwrap(), att);
 
-        assert!(att.verify(&[0x51; 32], &rec, &plp, &raa_root).is_err(), "other program");
-        assert!(att.verify(&program, &rec, &other_plp, &raa_root).is_err(), "other layer");
-        assert!(att.verify(&program, &rec, &plp, &[0xB3; 32]).is_err(), "other RAA root");
+        assert!(att.verify(&[0x51; 32], &rec, &id, 0, &plp, &raa_root).is_err(), "other program");
+        assert!(att.verify(&program, &rec, &id, 0, &other_plp, &raa_root).is_err(), "other layer");
+        assert!(att.verify(&program, &rec, &id, 0, &plp, &[0xB3; 32]).is_err(), "other RAA root");
         let mut moved = rec;
         moved.w_mat_root = [0xA2; 32];
-        assert!(att.verify(&program, &moved, &plp, &raa_root).is_err(), "other weights on chain");
+        assert!(att.verify(&program, &moved, &id, 0, &plp, &raa_root).is_err(), "other weights on chain");
         let mut other_model = rec;
         other_model.model_id = 78;
-        assert!(att.verify(&program, &other_model, &plp, &raa_root).is_err());
-        let impostor = SigningKey::from_bytes(&[0x42; 32]);
-        let forged = RaaSketchAttestation::sign(&impostor, program, 77, 0, &plp, w_root, raa_root, Vec::new());
-        assert!(forged.verify(&program, &rec, &plp, &raa_root).is_err(), "not the registrar");
+        assert!(att.verify(&program, &other_model, &id, 0, &plp, &raa_root).is_err());
         let mut flipped = att.clone();
         flipped.raa_root[0] ^= 1;
-        assert!(flipped.verify(&program, &rec, &plp, &flipped.raa_root.clone()).is_err(), "signature covers the root");
+        assert!(flipped.verify(&program, &rec, &id, 0, &plp, &flipped.raa_root.clone()).is_err(), "signature covers the root");
+        let mut bad_sig = att.clone();
+        bad_sig.signature[100] ^= 1;
+        assert!(bad_sig.verify(&program, &rec, &id, 0, &plp, &raa_root).is_err(), "signature bytes");
+
+        // Key binding: an impostor's ML-DSA-44 key is refused unless the registrar's identity pins
+        // it; a pinned key whose signature is over another registrar is refused too.
+        let impostor = ReceiptPqKey::from_classical_seed(&[0x42; 32]);
+        let forged = RaaSketchAttestation::sign(&impostor, REGISTRAR, program, 77, 0, &plp, w_root, raa_root, Vec::new());
+        assert!(forged.verify(&program, &rec, &id, 0, &plp, &raa_root).is_err(), "not the pinned key");
+        let mut swapped_pk = att.clone();
+        swapped_pk.registrar_mldsa44_pk = *impostor.pk();
+        assert!(swapped_pk.verify(&program, &rec, &identity(REGISTRAR, &impostor), 0, &plp, &raa_root).is_err(), "pk swap");
+        let relabelled = RaaSketchAttestation::sign(&pq, [0x99; 32], program, 77, 0, &plp, w_root, raa_root, Vec::new());
+        assert!(relabelled.verify(&program, &rec, &id, 0, &plp, &raa_root).is_err(), "signed for another registrar");
+        assert!(att.verify(&program, &rec, &identity([0x99; 32], &pq), 0, &plp, &raa_root).is_err(), "another operator's identity");
+        let mut unproven = id;
+        unproven.verified = 0;
+        assert!(att.verify(&program, &rec, &unproven, 0, &plp, &raa_root).is_err(), "no proof of possession");
+        let mut unpinned = id;
+        unpinned.mldsa44_pk_hash = [0; 32];
+        assert!(att.verify(&program, &rec, &unpinned, 0, &plp, &raa_root).is_err(), "no pin");
+
+        // Rotation: the replaced key verifies inside its window and is refused after it.
+        let next = ReceiptPqKey::from_classical_seed(&[0x43; 32]);
+        let mut keys = id.current_keys();
+        keys.mldsa44_pk_hash = next.pk_hash();
+        let rotated = id.rotated(&keys, &id.x448_pk, 1_000, 500).unwrap();
+        assert!(att.verify(&program, &rec, &rotated, 1_499, &plp, &raa_root).is_ok(), "old key inside window");
+        assert!(att.verify(&program, &rec, &rotated, 1_500, &plp, &raa_root).is_err(), "old key after window");
+        let att_next = RaaSketchAttestation::sign(&next, REGISTRAR, program, 77, 0, &plp, w_root, raa_root, Vec::new());
+        assert!(att_next.verify(&program, &rec, &rotated, 1_500, &plp, &raa_root).is_ok(), "new key");
 
         // Matrix 1 of a three-matrix model: proven by its ModelManifest path, not by the signature.
         let entries: Vec<ManifestEntry> = (0..3u32)
             .map(|i| ManifestEntry { matrix_idx: i, dim_k: k, dim_n: n, matrix_ptq1_root: if i == 1 { w_root } else { [i as u8; 32] } })
             .collect();
         let (mroot, path) = manifest_tree(sha256, &entries, 1).unwrap();
-        let rec3 = record(3, 0, 0, mroot, &registrar);
-        let att1 = RaaSketchAttestation::sign(&registrar, program, 77, 1, &plp, w_root, raa_root, path.clone());
-        att1.verify(&program, &rec3, &plp, &raa_root).unwrap();
+        let rec3 = record(3, 0, 0, mroot);
+        let att1 = RaaSketchAttestation::sign(&pq, REGISTRAR, program, 77, 1, &plp, w_root, raa_root, path.clone());
+        att1.verify(&program, &rec3, &id, 0, &plp, &raa_root).unwrap();
         let mut bad_path = att1.clone();
         bad_path.manifest_path[0][0] ^= 1;
-        assert!(bad_path.verify(&program, &rec3, &plp, &raa_root).is_err());
-        let wrong_idx = RaaSketchAttestation::sign(&registrar, program, 77, 2, &plp, w_root, raa_root, path);
-        assert!(wrong_idx.verify(&program, &rec3, &plp, &raa_root).is_err());
+        assert!(bad_path.verify(&program, &rec3, &id, 0, &plp, &raa_root).is_err());
+        let wrong_idx = RaaSketchAttestation::sign(&pq, REGISTRAR, program, 77, 2, &plp, w_root, raa_root, path);
+        assert!(wrong_idx.verify(&program, &rec3, &id, 0, &plp, &raa_root).is_err());
+    }
+
+    /// `cargo test --release -p dreggference-node --lib raa_attestation_mldsa44_verify_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn raa_attestation_mldsa44_verify_timing() {
+        let (plp, _, _) = layer(0x21);
+        let pq = ReceiptPqKey::from_classical_seed(&[0x41; 32]);
+        let id = identity(REGISTRAR, &pq);
+        let program = [0x50; 32];
+        let (w_root, raa_root) = ([0xA1; 32], [0xB2; 32]);
+        let rec = record(1, plp.base.k as u32, plp.base.n_cols as u32, w_root);
+        let t = std::time::Instant::now();
+        let att = RaaSketchAttestation::sign(&pq, REGISTRAR, program, 77, 0, &plp, w_root, raa_root, Vec::new());
+        let sign_ms = t.elapsed().as_secs_f64() * 1e3;
+        let reps = 200;
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            att.verify(&program, &rec, &id, 0, &plp, &raa_root).unwrap();
+        }
+        let verify_ms = t.elapsed().as_secs_f64() * 1e3 / reps as f64;
+        let bytes = MLDSA44_PK_LEN + MLDSA44_SIG_LEN;
+        println!("RAA_ATTESTATION_MLDSA44 sign_ms={sign_ms:.3} verify_ms={verify_ms:.4} pk+sig_bytes={bytes}");
     }
 
     /// The service's wire answers are exactly the in-process host's answers.
