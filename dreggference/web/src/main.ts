@@ -8,7 +8,7 @@ import {
   asArrayBuffer, hexToBytes, parseDecimal, randomBytes, textBytes,
 } from "./encoding";
 import { associationWitness, readNetworkStatus, readSync } from "./sync";
-import type { AssetInfo, AssetKey, NetworkInfo, SyncInfo } from "./sync";
+import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, SyncInfo, TreeSync } from "./sync";
 import {
   VaultWasm, associationProofToJson, descriptorFromBytes, encodeCoReceiptTerms,
   makeStandardNote, spendProofToJson,
@@ -114,7 +114,9 @@ let syncState: SyncInfo | undefined;
 let vault: VaultWasm | undefined;
 let descriptor: WalletDescriptor | undefined;
 let credentialId = "";
-const notes = new Map<string, DiscoveredNote>();
+/** A discovered note plus the tree its memo was found in; its leaf index is relative to that tree. */
+type OwnedNote = DiscoveredNote & { tree: LeafTree };
+const notes = new Map<string, OwnedNote>();
 let spentNullifiers = new Set<string>();
 
 interface PaywordChannel {
@@ -210,10 +212,19 @@ function requirePool(): { root: Uint8Array; scope: Uint8Array; depth: number } {
 
 function isZero(bytes: Uint8Array): boolean { return bytes.every((byte) => byte === 0); }
 
-function availableNotes(asset: AssetInfo): DiscoveredNote[] {
+function availableNotes(asset: AssetInfo, trees: readonly LeafTree[] = ["pool5_l1", "layerless_spine"]): OwnedNote[] {
   return [...notes.values()].filter((note) =>
-    isZero(note.appTag) && bytesToHex(note.assetId) === bytesToHex(asset.id) && !spentNullifiers.has(bytesToHex(note.nullifier)),
+    trees.includes(note.tree) && isZero(note.appTag) && bytesToHex(note.assetId) === bytesToHex(asset.id)
+      && !spentNullifiers.has(bytesToHex(note.nullifier)),
   );
+}
+
+/** Synchronized openings, roots, and PoI witnesses of `tree`. */
+function treeSync(tree: LeafTree): TreeSync {
+  if (!syncState) throw new Error("Rescan before spending.");
+  if (tree === "pool5_l1") return syncState;
+  if (!syncState.spine) throw new Error("The daemon did not return a spine_tree section; spine notes cannot be spent.");
+  return syncState.spine;
 }
 
 function renderBalances(): void {
@@ -242,6 +253,7 @@ async function syncNotes(): Promise<void> {
       poolScope: next.poolScope ?? network.poolScope,
       poolDepth: next.poolDepth ?? network.poolDepth,
       leafCount: next.leafCount ?? network.leafCount,
+      spineLeafCount: next.spine?.leafCount ?? network.spineLeafCount,
       spineTip: next.spineTip ?? network.spineTip,
       cleanAssociationRoot: next.cleanAssociationRoot ?? network.cleanAssociationRoot,
       badGapRoot: next.badGapRoot ?? network.badGapRoot,
@@ -249,15 +261,20 @@ async function syncNotes(): Promise<void> {
     const { vault: activeVault } = requireVault();
     const { scope } = requirePool();
     const started = performance.now();
-    const found = activeVault.scan(scope, next.envelopes);
-    for (const note of found) notes.set(bytesToHex(note.commitment), note);
+    const spineEnvelopes = next.spine?.envelopes ?? [];
+    const found: OwnedNote[] = [
+      ...activeVault.scan(scope, next.envelopes).map((note) => ({ ...note, tree: "pool5_l1" as const })),
+      ...activeVault.scan(scope, spineEnvelopes).map((note) => ({ ...note, tree: "layerless_spine" as const })),
+    ];
+    for (const note of found) notes.set(`${note.tree}:${bytesToHex(note.commitment)}`, note);
     spentNullifiers = next.spentNullifiers;
     syncState = next;
     const elapsed = performance.now() - started;
-    setText("scan-status-text", `${next.envelopes.length} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms · ${notes.size} total this session`);
+    const envelopeCount = next.envelopes.length + spineEnvelopes.length;
+    setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms · ${notes.size} total this session`);
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
     renderNetwork();
-    cipherclerk.emit("sync", { envelopes: next.envelopes.length, found: found.length, ownedTotal: notes.size });
+    cipherclerk.emit("sync", { envelopes: envelopeCount, found: found.length, ownedTotal: notes.size });
   } finally {
     setBusy(syncButton, false);
   }
@@ -331,30 +348,45 @@ function zeroPath(depth: number): QuadPathStep[] {
   }));
 }
 
-function selectInputs(asset: AssetInfo, required: bigint): { inputs: [VaultInput, VaultInput]; real: DiscoveredNote[] } {
+interface SelectedInputs {
+  inputs: [VaultInput, VaultInput];
+  real: OwnedNote[];
+  /** Tree both real inputs come from: a 2x2 proof opens both against one `pool_root`. */
+  tree: LeafTree;
+  root: Uint8Array;
+}
+
+/** Pick up to two notes covering `required` from the first tree in `trees` that can cover it. */
+function selectInputs(asset: AssetInfo, required: bigint, trees: readonly LeafTree[]): SelectedInputs {
   const { descriptor: activeDescriptor } = requireVault();
   const { depth } = requirePool();
-  const candidates = availableNotes(asset).sort((left, right) => left.amount === right.amount ? 0 : left.amount > right.amount ? -1 : 1);
-  const real: DiscoveredNote[] = [];
-  let total = 0n;
-  for (const note of candidates) {
-    if (real.length >= 2 || total >= required) break;
-    const path = syncState?.paths.get(note.leafIndex.toString());
-    if (!path) throw new Error(`No Merkle path was returned for leaf ${note.leafIndex}. Rescan before spending.`);
-    real.push(note);
-    total += note.amount;
-  }
-  if (total < required) throw new Error(`Insufficient spendable ${asset.symbol}: a 2×2 proof needs two notes covering the amount and fee.`);
-  const realInputs = real.map((note): VaultInput => ({
-    note: note.preimage, isDummy: false, leafIndex: note.leafIndex,
-    path: syncState!.paths.get(note.leafIndex.toString())!,
-  }));
-  while (realInputs.length < 2) {
-    realInputs.push({
-      note: makeStandardNote(asset.id, 0n, activeDescriptor.ownerRoot), isDummy: true, leafIndex: 0n, path: zeroPath(depth),
+  for (const tree of trees) {
+    const candidates = availableNotes(asset, [tree])
+      .sort((left, right) => left.amount === right.amount ? 0 : left.amount > right.amount ? -1 : 1);
+    const real: OwnedNote[] = [];
+    let total = 0n;
+    for (const note of candidates) {
+      if (real.length >= 2 || total >= required) break;
+      real.push(note);
+      total += note.amount;
+    }
+    if (total < required) continue;
+    const synced = treeSync(tree);
+    if (!synced.poolRoot) throw new Error(`The daemon did not return a ${tree} pool_root. Rescan before spending.`);
+    const realInputs = real.map((note): VaultInput => {
+      const path = synced.paths.get(note.leafIndex.toString());
+      if (!path) throw new Error(`No ${tree} Merkle path was returned for leaf ${note.leafIndex}. Rescan before spending.`);
+      return { note: note.preimage, isDummy: false, leafIndex: note.leafIndex, path };
     });
+    while (realInputs.length < 2) {
+      realInputs.push({
+        note: makeStandardNote(asset.id, 0n, activeDescriptor.ownerRoot), isDummy: true, leafIndex: 0n, path: zeroPath(depth),
+      });
+    }
+    return { inputs: realInputs as [VaultInput, VaultInput], real, tree, root: synced.poolRoot };
   }
-  return { inputs: realInputs as [VaultInput, VaultInput], real };
+  const scope = trees.length === 1 ? `${trees[0]} ` : "";
+  throw new Error(`Insufficient spendable ${scope}${asset.symbol}: a 2×2 proof needs at most two notes from one tree covering the amount and fee.`);
 }
 
 function responseSignature(response: JsonObject): string | undefined {
@@ -422,9 +454,10 @@ async function swap(event: SubmitEvent): Promise<void> {
     if (startMinBuy < endMinBuy) throw new Error("A Dutch auction opening floor must be at least its final floor.");
     const fee = parseDecimal(input("swap-fee").value, sell.decimals, "Relayer fee", true);
     if (fee > 0n && !network?.relayerOwnerRoot) throw new Error("The daemon must provide relayer_owner_root for a shielded fee note.");
-    const { inputs } = selectInputs(sell, totalSell + fee);
+    // The CoReceipt proof is checked against DRGPOOL5 roots, so only DRGPOOL5 notes can fund it.
+    const { inputs, root } = selectInputs(sell, totalSell + fee, ["pool5_l1"]);
     const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
-    const { root, scope, depth } = requirePool();
+    const { scope, depth } = requirePool();
     const startSlot = await currentSlot();
     const durationSeconds = BigInt(input("swap-duration").value);
     const endSlot = startSlot + durationSeconds * 5n / 2n;
@@ -512,13 +545,18 @@ async function send(event: SubmitEvent): Promise<void> {
     const recipient = activeVault.validateDescriptor(decodeReceivingAddress(textarea("send-recipient").value).raw);
     const amount = parseDecimal(input("send-amount").value, asset.decimals, "Send amount");
     const fee = parseDecimal(input("send-fee").value, asset.decimals, "Relayer fee", true);
-    const { inputs, real } = selectInputs(asset, amount + fee);
+    const settlementMode = input('settlement-layerless').checked ? "layerless_spine" : "direct_l1";
+    // DRGPOOL5 only knows its own roots; the Layerless Spine can spend notes from either tree.
+    const { inputs, real, tree, root } = selectInputs(
+      asset, amount + fee, settlementMode === "direct_l1" ? ["pool5_l1"] : ["pool5_l1", "layerless_spine"],
+    );
     const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
-    const { root, scope, depth } = requirePool();
+    const { scope, depth } = requirePool();
     if (!network?.relayer) throw new Error("The daemon status must provide its relayer_pubkey.");
     const out0 = makeStandardNote(asset.id, amount, recipient.ownerRoot);
     const out1 = makeStandardNote(asset.id, inputTotal - amount - fee, activeDescriptor.ownerRoot);
-    const nextLeaf = BigInt(network.leafCount);
+    // Outputs land in the tree the settlement route inserts into; memos seal that tree's indices.
+    const nextLeaf = BigInt(settlementMode === "direct_l1" ? network.leafCount : network.spineLeafCount);
     const memos = [
       activeVault.sealMemo(recipient, out0, nextLeaf),
       activeVault.sealMemo(activeDescriptor, out1, nextLeaf + 1n),
@@ -534,19 +572,21 @@ async function send(event: SubmitEvent): Promise<void> {
     const joinSplitMs = performance.now() - joinSplitStarted;
     const poiStarted = performance.now();
     const poiDepth = syncState?.poiDepth ?? 2;
-    if (!network.cleanAssociationRoot || !network.badGapRoot) throw new Error("The daemon must provide clean_assoc_root and bad_gap_root.");
+    const inputTree = treeSync(tree);
+    const { cleanAssociationRoot, badGapRoot } = tree === "pool5_l1" ? network : inputTree;
+    if (!cleanAssociationRoot || !badGapRoot) throw new Error(`The daemon must provide ${tree} clean_assoc_root and bad_gap_root.`);
     const witnesses = inputs.map((item, index): PoiWitnessInput => {
       const realNote = real[index];
       if (!realNote) {
         const dummy = associationWitness([], undefined, true, activeBusSalts[index]!, poiDepth);
         return { ...dummy, noteCommitment: activeVault.noteCommitment(item.note) };
       }
-      return associationWitness(syncState?.associationWitnesses ?? [], realNote, false, activeBusSalts[index]!, poiDepth);
+      return associationWitness(inputTree.associationWitnesses, realNote, false, activeBusSalts[index]!, poiDepth);
     }) as [PoiWitnessInput, PoiWitnessInput];
     const poiMode = select("poi-mode").value as "CleanInclusion" | "BadGapExclusion" | "Both";
     const poiProofs = activeVault.provePoi({
-      depth: poiDepth, poolScope: scope, cleanAssociationRoot: network.cleanAssociationRoot,
-      badGapRoot: network.badGapRoot, mode: poiMode, witnesses, entropy: [randomBytes(32), randomBytes(32)],
+      depth: poiDepth, poolScope: scope, cleanAssociationRoot,
+      badGapRoot, mode: poiMode, witnesses, entropy: [randomBytes(32), randomBytes(32)],
     });
     poiProofs.forEach((poi, index) => {
       const expected = proof.statement[`poi_link_commit${index}`];
@@ -554,7 +594,6 @@ async function send(event: SubmitEvent): Promise<void> {
     });
     const poiMs = performance.now() - poiStarted;
     if (poiMs >= 75) toast(`PoI verified locally, but missed the <75 ms target: ${poiMs.toFixed(1)} ms.`, true);
-    const settlementMode = input('settlement-layerless').checked ? "layerless_spine" : "direct_l1";
     const response = await api.relayJoinSplit({
       joinsplit: spendProofToJson(proof, depth),
       memo_hash: bytesToHex(proof.memoHash),

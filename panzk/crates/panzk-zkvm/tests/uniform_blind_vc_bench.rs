@@ -236,6 +236,8 @@ fn uniform_blind_vc_e2e_teeth_bushel_host_and_benchmarks() {
         method_table: Vec::new(),
         layout: [1u8; 50],
         layout_epoch: 0,
+        ratchet_min_drop: None,
+        current_measure: 0,
     };
     let mut host = BushelHost::new(auth, AnyFloor, genesis.clone(), AnchorView { root_era: 0, now_era: 0 });
     let make_own = |host: &BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor>,

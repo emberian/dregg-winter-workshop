@@ -79,9 +79,13 @@ namespace PanZk.Bushel
 
 set_option autoImplicit false
 
-/-- Who may change a class: the principal its meta-operations are done for. -/
+/-- Who may change a class: the principal its meta-operations are done for, and whether anyone
+else may lower the cost of its code. -/
 structure AuthPolicy where
   controller : PrincipalId
+  /-- `some d` with `0 < d`: any principal may submit a `ratchetOptimize` that lowers the class's
+  measure by at least `d`. `none` or `some 0`: only the controller may ratchet. -/
+  ratchetMinDrop : Option Nat := none
   deriving DecidableEq, Repr
 
 /-- The context acts for the policy's controller on operation `bit`. -/
@@ -90,6 +94,26 @@ def AuthPolicy.allows (pol : AuthPolicy) (c : AuthCtx) (bit : Nat) : Prop :=
 
 instance (pol : AuthPolicy) (c : AuthCtx) (bit : Nat) : Decidable (pol.allows c bit) := by
   unfold AuthPolicy.allows; infer_instance
+
+/-- Ratchets are open to every principal: the policy names a positive least drop. -/
+def AuthPolicy.openRatchet (pol : AuthPolicy) : Bool :=
+  match pol.ratchetMinDrop with
+  | some d => decide (0 < d)
+  | none => false
+
+/-- The least measure drop an accepted ratchet achieves: the policy's, and never less than one,
+so a ratchet that leaves the measure where it was is refused from everyone. -/
+def AuthPolicy.ratchetDrop (pol : AuthPolicy) : Nat := max 1 (pol.ratchetMinDrop.getD 0)
+
+theorem AuthPolicy.ratchetDrop_pos (pol : AuthPolicy) : 0 < pol.ratchetDrop :=
+  Nat.lt_of_lt_of_le Nat.one_pos (Nat.le_max_left _ _)
+
+theorem AuthPolicy.openRatchet_iff (pol : AuthPolicy) :
+    pol.openRatchet = true ↔ ∃ d, pol.ratchetMinDrop = some d ∧ 0 < d := by
+  unfold AuthPolicy.openRatchet
+  cases pol.ratchetMinDrop with
+  | none => simp
+  | some d => simp
 
 /-- One method of a class: its selector, the digest of its compiled circuit, and its classes. -/
 structure MethodEntry where
@@ -119,6 +143,9 @@ structure MetaState where
   layout : Digest50
   /-- How many times the layout has changed. -/
   layoutEpoch : Nat
+  /-- The measure (`FloorTheory.measureOf`) of the code the class runs now. Every accepted change
+  of code sets it; a ratchet must bring it down. -/
+  currentMeasure : Nat := 0
 
 /-- The id of `MetaBushel`, the bushel whose instances are bushels. -/
 def metaBushelId : BushelId := 0#64
@@ -152,10 +179,31 @@ structure FloorTheory where
     ∀ commit, reads old commit → reads new commit
   /-- The digest of a method table. -/
   tableDigest : List MethodEntry → Digest50
+  /-- What running the code a digest names costs: rows, multiplications, constraints. A theory
+  that does not measure leaves every code at `0`, and no ratchet is ever accepted. -/
+  measureOf : Digest50 → Nat := fun _ => 0
+  /-- Checks that the code `newVk` shows every behaviour the code `oldVk` shows. -/
+  checkPreserves : (oldVk newVk : Digest50) → Cert → Bool := fun _ _ _ => false
+  /-- A checked preservation certificate loses no behaviour. -/
+  preserves_sound : ∀ oldVk newVk cert, checkPreserves oldVk newVk cert = true →
+    ∀ b, admits oldVk b → admits newVk b := by
+    intro _ _ _ h
+    exact absurd h (by simp)
 
 /-- `vk ≤ᶠ floor`: every behaviour of the code is one the floor permits. -/
 def FloorTheory.Refines (T : FloorTheory) (vk floor : Digest50) : Prop :=
   ∀ b, T.admits vk b → T.admits floor b
+
+/-- **Anti-Goodhart.** The new code shows every behaviour the old code shows, the ones beyond
+the floor's exit included, so a cheaper circuit cannot be had by refusing features. -/
+def FloorTheory.PreservesDefined (T : FloorTheory) (oldVk newVk : Digest50) : Prop :=
+  ∀ b, T.admits oldVk b → T.admits newVk b
+
+/-- The certificate check of a ratchet from `oldVk` to `newVk` under `floor`: the floor check of
+the new code, and the preservation check against the old. -/
+def FloorTheory.checkRatchet (T : FloorTheory) (oldVk newVk floor : Digest50) (cert : T.Cert) :
+    Bool :=
+  T.check newVk floor cert && T.checkPreserves oldVk newVk cert
 
 /-- The code admits a behaviour that makes progress out of the situation. -/
 def FloorTheory.canExit (T : FloorTheory) (vk : Digest50) (σ : T.Situation) : Prop :=
@@ -164,6 +212,14 @@ def FloorTheory.canExit (T : FloorTheory) (vk : Digest50) (σ : T.Situation) : P
 /-- The code leaves no situation the floor counts as live without a way on. -/
 def FloorTheory.FloorLive (T : FloorTheory) (vk floor : Digest50) : Prop :=
   ∀ σ, T.liveAt floor σ → T.canExit vk σ
+
+/-- **A checked ratchet certificate means three things**: the new code refines the floor, keeps
+it live, and shows every behaviour of the old code. -/
+theorem FloorTheory.checkRatchet_sound (T : FloorTheory) (oldVk newVk floor : Digest50)
+    (cert : T.Cert) (h : T.checkRatchet oldVk newVk floor cert = true) :
+    T.Refines newVk floor ∧ T.FloorLive newVk floor ∧ T.PreservesDefined oldVk newVk := by
+  obtain ⟨hc, hp⟩ := Bool.and_eq_true_iff.mp h
+  exact ⟨T.sound _ _ cert hc, T.live _ _ cert hc, T.preserves_sound _ _ cert hp⟩
 
 /-- The code admits no behaviour: it refuses every call. -/
 def FloorTheory.Dead (T : FloorTheory) (vk : Digest50) : Prop := ∀ b, ¬ T.admits vk b
@@ -200,6 +256,10 @@ inductive MetaOp (T : FloorTheory) where
   | setTransferHook (hook : Option Digest50)
   /-- Update the minimum certification grade required for conservation turns of this class. -/
   | setMinConservationGrade (grade : CertGrade)
+  /-- Replace the method table by cheaper code: a certificate that the new code refines the floor,
+  keeps it live and shows every behaviour of the current code, and a measure at least the
+  policy's drop below the current one. Open to every principal when the policy says so. -/
+  | ratchetOptimize (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert)
 
 /-- Why a class refuses a meta-operation. -/
 inductive MetaRefusal where
@@ -209,6 +269,11 @@ inductive MetaRefusal where
   /-- The upgrade names another layout and the certificate does not show that it reads every
   commitment the current one reads. -/
   | layoutIncompatible
+  /-- The ratchet's code is not at least the policy's drop cheaper than the current code. -/
+  | measureNotReduced
+  /-- The certificate does not show that the ratchet's code keeps every behaviour of the
+  current code. -/
+  | goodhartFeatureLoss
   deriving DecidableEq, Repr
 
 /-- The bit of a meta-operation in the mask of a grant. -/
@@ -217,16 +282,24 @@ def metaBit {T : FloorTheory} : MetaOp T → Nat
   | .setDefaultDomain _ => 1
   | .setTransferHook _ => 2
   | .setMinConservationGrade _ => 3
+  | .ratchetOptimize _ _ _ => 4
 
-/-- The class after an upgrade to `newTable` under `newLayout`: the epoch advances exactly when
-the layout changes. -/
+/-- The operation is open to every principal under the policy: a ratchet, when the policy opens
+ratchets. -/
+def MetaOp.permissionless {T : FloorTheory} (pol : AuthPolicy) : MetaOp T → Bool
+  | .ratchetOptimize _ _ _ => pol.openRatchet
+  | _ => false
+
+/-- The class after a change of code to `newTable` under `newLayout`: the epoch advances exactly
+when the layout changes, and the measure is the new code's. -/
 def MetaState.upgraded (T : FloorTheory) (s : MetaState) (newTable : List MethodEntry)
     (newLayout : Digest50) : MetaState :=
   { s with
     vk := T.tableDigest newTable
     methodTable := newTable
     layout := newLayout
-    layoutEpoch := if newLayout = s.layout then s.layoutEpoch else s.layoutEpoch + 1 }
+    layoutEpoch := if newLayout = s.layout then s.layoutEpoch else s.layoutEpoch + 1
+    currentMeasure := T.measureOf (T.tableDigest newTable) }
 
 def metaStep (T : FloorTheory) (c : AuthCtx) (s : MetaState) :
     MetaOp T → StepOutcome MetaRefusal (MetaState × DeltaVec)
@@ -237,6 +310,18 @@ def metaStep (T : FloorTheory) (c : AuthCtx) (s : MetaState) :
           .accepted (s.upgraded T newTable newLayout, [])
         else .refused .layoutIncompatible
       else .refused .floorRegression
+    else .refused .unauthorizedCaller
+  | .ratchetOptimize newTable newLayout cert =>
+    if s.upgradePolicy.allows c 4 ∨ s.upgradePolicy.openRatchet = true then
+      if T.measureOf (T.tableDigest newTable) + s.upgradePolicy.ratchetDrop ≤ s.currentMeasure then
+        if T.check (T.tableDigest newTable) s.floorSpec cert = true then
+          if T.checkPreserves s.vk (T.tableDigest newTable) cert = true then
+            if newLayout = s.layout ∨ T.checkLayout s.layout newLayout cert = true then
+              .accepted (s.upgraded T newTable newLayout, [])
+            else .refused .layoutIncompatible
+          else .refused .goodhartFeatureLoss
+        else .refused .floorRegression
+      else .refused .measureNotReduced
     else .refused .unauthorizedCaller
   | .setDefaultDomain to =>
     if s.upgradePolicy.allows c 1 then .accepted ({ s with defaultDomain := to }, [])
@@ -300,6 +385,34 @@ theorem metaStep_setMinConservationGrade_accepted {T : FloorTheory} {c : AuthCtx
     exact ⟨ha, e1.symm, e2.symm⟩
   · cases h
 
+theorem metaStep_ratchet_accepted {T : FloorTheory} {c : AuthCtx} {s s' : MetaState}
+    {newTable : List MethodEntry} {newLayout : Digest50} {cert : T.Cert} {ds : DeltaVec}
+    (h : metaStep T c s (.ratchetOptimize newTable newLayout cert) = .accepted (s', ds)) :
+    (s.upgradePolicy.allows c 4 ∨ s.upgradePolicy.openRatchet = true) ∧
+      T.measureOf (T.tableDigest newTable) + s.upgradePolicy.ratchetDrop ≤ s.currentMeasure ∧
+      T.check (T.tableDigest newTable) s.floorSpec cert = true ∧
+      T.checkPreserves s.vk (T.tableDigest newTable) cert = true ∧
+      (newLayout = s.layout ∨ T.checkLayout s.layout newLayout cert = true) ∧
+      s' = s.upgraded T newTable newLayout ∧ ds = [] := by
+  simp only [metaStep] at h
+  split at h
+  · rename_i ha
+    split at h
+    · rename_i hm
+      split at h
+      · rename_i hc
+        split at h
+        · rename_i hp
+          split at h
+          · rename_i hl
+            obtain ⟨e1, e2⟩ := Prod.mk.inj (StepOutcome.accepted.inj h)
+            exact ⟨ha, hm, hc, hp, hl, e1.symm, e2.symm⟩
+          · cases h
+        · cases h
+      · cases h
+    · cases h
+  · cases h
+
 /-- A genesis class descriptor: its code refines its floor and keeps it live, and its `vk` is the
 digest of its method table. -/
 structure MetaGenesis (T : FloorTheory) where
@@ -345,6 +458,27 @@ theorem layout_change_advances_epoch (T : FloorTheory) (c : AuthCtx) (s s' : Met
   · show (if newLayout = s.layout then s.layoutEpoch else s.layoutEpoch + 1) = s.layoutEpoch + 1
     simp [e]
 
+/-- A change of code never turns the layout epoch back. -/
+theorem upgraded_epoch_monotone (T : FloorTheory) (s : MetaState) (newTable : List MethodEntry)
+    (newLayout : Digest50) : s.layoutEpoch ≤ (s.upgraded T newTable newLayout).layoutEpoch := by
+  show s.layoutEpoch ≤ if newLayout = s.layout then s.layoutEpoch else s.layoutEpoch + 1
+  split
+  · exact Nat.le_refl _
+  · exact Nat.le_succ _
+
+/-- **An accepted ratchet loses no commitment.** -/
+theorem ratchet_keeps_commitments_readable (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c s (.ratchetOptimize newTable newLayout cert) = .accepted (s', ds)) :
+    ∀ commit, T.reads s.layout commit → T.reads s'.layout commit := by
+  obtain ⟨_, _, _, _, hl, rfl, _⟩ := metaStep_ratchet_accepted h
+  intro commit hr
+  show T.reads newLayout commit
+  rcases hl with e | hk
+  · rw [e]
+    exact hr
+  · exact T.layout_sound _ _ cert hk commit hr
+
 /-- The layout epoch never goes back. -/
 theorem layout_epoch_monotone (T : FloorTheory) (c : AuthCtx) (s s' : MetaState) (o : MetaOp T)
     (ds : DeltaVec) (h : metaStep T c s o = .accepted (s', ds)) :
@@ -357,6 +491,9 @@ theorem layout_epoch_monotone (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
       exact Nat.le_refl _
     · rw [hne e]
       exact Nat.le_succ _
+  | ratchetOptimize newTable newLayout cert =>
+    obtain ⟨_, _, _, _, _, rfl, _⟩ := metaStep_ratchet_accepted h
+    exact upgraded_epoch_monotone T s newTable newLayout
   | setDefaultDomain to =>
     obtain ⟨_, rfl, _⟩ := metaStep_setDefaultDomain_accepted h
     exact Nat.le_refl _
@@ -376,6 +513,11 @@ theorem metaInv_step (T : FloorTheory) (c : AuthCtx) (g : MetaGenesis T) (s : Me
   | upgradeVk newTable newLayout cert =>
     have hrd := upgrade_keeps_commitments_readable T c s s' newTable newLayout cert ds h
     obtain ⟨_, hc, _, rfl, _⟩ := metaStep_upgrade_accepted h
+    exact ⟨h1, T.sound _ _ cert hc, T.live _ _ cert hc, rfl,
+      fun commit hr => hrd commit (h5 commit hr), Nat.le_trans h6 hep⟩
+  | ratchetOptimize newTable newLayout cert =>
+    have hrd := ratchet_keeps_commitments_readable T c s s' newTable newLayout cert ds h
+    obtain ⟨_, _, hc, _, _, rfl, _⟩ := metaStep_ratchet_accepted h
     exact ⟨h1, T.sound _ _ cert hc, T.live _ _ cert hc, rfl,
       fun commit hr => hrd commit (h5 commit hr), Nat.le_trans h6 hep⟩
   | setDefaultDomain to =>
@@ -463,45 +605,70 @@ theorem vk_derived_id_forks (T : FloorTheory) (idOf : Digest50 → BushelId)
 
 /-! ## The gates -/
 
-/-- **An unauthorized caller changes no class.** -/
+/-- **An unauthorized caller changes no class.** A caller who does not act for the controller on
+the operation's bit is refused, unless the operation is open to everyone under the policy (a
+ratchet, when the policy opens ratchets). -/
 theorem meta_unauthorized_refused (T : FloorTheory) (c : AuthCtx) (s : MetaState) (o : MetaOp T)
-    (h : ¬ s.upgradePolicy.allows c (metaBit o)) :
+    (h : ¬ s.upgradePolicy.allows c (metaBit o))
+    (hp : o.permissionless s.upgradePolicy = false) :
     metaStep T c s o = .refused .unauthorizedCaller := by
-  cases o <;> simp only [metaBit] at h <;> simp only [metaStep, h, ↓reduceIte]
+  cases o <;> simp only [metaBit] at h <;> simp only [MetaOp.permissionless] at hp <;>
+    simp only [metaStep, h, hp, Bool.false_eq_true, or_self, ↓reduceIte]
 
-/-- A caller who is not the controller and holds no grant rooted at the controller is refused. -/
+/-- Every operation but a ratchet needs the controller, whatever the policy. -/
+theorem permissionless_only_ratchet {T : FloorTheory} (pol : AuthPolicy) (o : MetaOp T)
+    (h : o.permissionless pol = true) :
+    ∃ newTable newLayout cert, o = .ratchetOptimize newTable newLayout cert := by
+  cases o with
+  | ratchetOptimize newTable newLayout cert => exact ⟨newTable, newLayout, cert, rfl⟩
+  | _ => simp [MetaOp.permissionless] at h
+
+/-- A caller who is not the controller and holds no grant rooted at the controller is refused
+every operation the policy does not open to everyone. -/
 theorem meta_stranger_refused (T : FloorTheory) (c : AuthCtx) (s : MetaState) (o : MetaOp T)
-    (hc : c.caller ≠ s.upgradePolicy.controller) (hr : c.grant.root ≠ s.upgradePolicy.controller) :
+    (hc : c.caller ≠ s.upgradePolicy.controller) (hr : c.grant.root ≠ s.upgradePolicy.controller)
+    (hp : o.permissionless s.upgradePolicy = false) :
     metaStep T c s o = .refused .unauthorizedCaller :=
-  meta_unauthorized_refused T c s o (c.actsFor_ne _ _ hc hr)
+  meta_unauthorized_refused T c s o (c.actsFor_ne _ _ hc hr) hp
+
+/-- **A closed ratchet is the controller's.** When the policy names no positive least drop, a
+caller who does not act for the controller is refused every ratchet. -/
+theorem ratchet_closed_refuses_stranger (T : FloorTheory) (c : AuthCtx) (s : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert)
+    (h : ¬ s.upgradePolicy.allows c 4) (hclosed : s.upgradePolicy.openRatchet = false) :
+    metaStep T c s (.ratchetOptimize newTable newLayout cert) = .refused .unauthorizedCaller :=
+  meta_unauthorized_refused T c s _ h hclosed
 
 /-- **A grant on a bushel's instances is no authority over its class.** Bit `0` is `settle` on
 an escrow and `upgradeVk` on a class object, and bit `1` is `roll` and `migrate`. A caller who
 is not the controller, holding a grant scoped to the instances of a bushel other than
-`MetaBushel` or to one of them, is refused every meta-operation on every class object, whatever
-the grant's root and mask. -/
+`MetaBushel` or to one of them, is refused every meta-operation on every class object that the
+policy does not open to everyone, whatever the grant's root and mask. -/
 theorem tooth_tab_grant_cannot_upgrade_class (T : FloorTheory) (c : AuthCtx) (s : MetaState)
     (o : MetaOp T) (b : BushelId)
     (hs : c.grant.scope = .bushel b ∨ ∃ i, c.grant.scope = .object b i) (hb : b ≠ metaBushelId)
-    (ht : c.target.bushelId = metaBushelId) (hc : c.caller ≠ s.upgradePolicy.controller) :
+    (ht : c.target.bushelId = metaBushelId) (hc : c.caller ≠ s.upgradePolicy.controller)
+    (hp : o.permissionless s.upgradePolicy = false) :
     metaStep T c s o = .refused .unauthorizedCaller := by
-  refine meta_unauthorized_refused T c s o fun h => hc ?_
+  refine meta_unauthorized_refused T c s o (fun h => hc ?_) hp
   have hout : c.actsFor (metaBit o) = c.caller :=
     c.bushel_grant_cannot_cross_class b c.target (metaBit o) hs (by rw [ht]; exact Ne.symm hb)
   exact hout.symm.trans h
 
 /-- **Self-bound class refusal (no trusted `c.target` hypothesis).** Dispatching a meta-operation
-to the class object `⟨metaBushelId, b⟩` under a grant scoped to bushel `b`'s instances is refused
-unconditionally, even if `c.target` was spoofed to match the grant's scope. -/
+the policy does not open to everyone to the class object `⟨metaBushelId, b⟩` under a grant scoped
+to bushel `b`'s instances is refused unconditionally, even if `c.target` was spoofed to match the
+grant's scope. -/
 theorem tooth_tab_grant_cannot_upgrade_class_selfBound (T : FloorTheory) (c : AuthCtx)
     (g : MetaGenesis T) (s : MetaState) (o : MetaOp T) (b : BushelId)
     (hs : c.grant.scope = .bushel b ∨ ∃ i, c.grant.scope = .object b i) (hb : b ≠ metaBushelId)
-    (hc : c.caller ≠ s.upgradePolicy.controller) :
+    (hc : c.caller ≠ s.upgradePolicy.controller)
+    (hp : o.permissionless s.upgradePolicy = false) :
     (MetaBushel T).stepOn ⟨metaBushelId, b⟩ c g s o = none := by
   by_cases ht : c.target = ⟨metaBushelId, b⟩
   · rw [(MetaBushel T).stepOn_eq_step?_of_eq ⟨metaBushelId, b⟩ c g s o ht]
     show (metaStep T c s o).toOption = none
-    rw [tooth_tab_grant_cannot_upgrade_class T c s o b hs hb (by rw [ht]) hc]
+    rw [tooth_tab_grant_cannot_upgrade_class T c s o b hs hb (by rw [ht]) hc hp]
     rfl
   · exact (MetaBushel T).stepOn_refuses_spoofed_target ⟨metaBushelId, b⟩ c g s o ht
 
@@ -646,6 +813,348 @@ theorem unilateral_floor_exit_survives_any_upgrade (T : FloorTheory) (g : MetaGe
   refine ⟨fun vk => (admitsTurnVk_iff _ true _).2 (.inr ⟨rfl, hf.symm⟩), fun σ hσ => ?_⟩
   obtain ⟨b, hp, hb⟩ := g.live σ hσ
   exact ⟨b, hp, g.refines b hb⟩
+
+/-! ## The measure ratchet
+
+`ratchetOptimize` replaces a class's code by cheaper code. When the policy names a positive least
+drop, anyone may submit one, so the class can be optimized by whoever finds a cheaper circuit
+without the controller's say. What such a stranger can do is bounded three ways. The new code is
+held to the floor exactly as an upgrade is (`ratchet_preserves_floor_and_exit`). It must show
+every behaviour the current code shows (`ratchet_preserves_old_behaviours`): a measure that only
+counts rows rewards refusing calls, and code that keeps the exit and drops everything else is
+cheap, refines the floor and keeps it live, and is refused
+(`tooth_goodhart_feature_lobotomy_refused`). And it must be cheaper by at least the policy's drop,
+never less than one (`ratchet_strictly_decreases_measure`), so a no-op ratchet is refused from
+everyone and a run of ratchets is no longer than the measure it starts from
+(`ratchet_chain_finite_bounded_by_initial_measure`, `tooth_zero_drop_ratchet_grief_refused`).
+The ratchet is a `MetaOp`, so `meta_floor_invariant`, `upgrade_never_bricks` and
+`unilateral_floor_exit_survives_any_upgrade` cover every history mixing upgrades and ratchets. -/
+
+/-- Every meta-operation keeps the policy. -/
+theorem metaStep_keeps_policy (T : FloorTheory) (c : AuthCtx) (s s' : MetaState) (o : MetaOp T)
+    (ds : DeltaVec) (h : metaStep T c s o = .accepted (s', ds)) :
+    s'.upgradePolicy = s.upgradePolicy := by
+  cases o with
+  | upgradeVk newTable newLayout cert =>
+    obtain ⟨_, _, _, rfl, _⟩ := metaStep_upgrade_accepted h
+    rfl
+  | ratchetOptimize newTable newLayout cert =>
+    obtain ⟨_, _, _, _, _, rfl, _⟩ := metaStep_ratchet_accepted h
+    rfl
+  | setDefaultDomain to =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setDefaultDomain_accepted h
+    rfl
+  | setTransferHook hook =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setTransferHook_accepted h
+    rfl
+  | setMinConservationGrade grade =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setMinConservationGrade_accepted h
+    rfl
+
+/-- **The recorded measure is the measure of the code.** If it was before a meta-operation, it is
+after. -/
+theorem currentMeasure_tracks_vk (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (o : MetaOp T) (ds : DeltaVec) (h : metaStep T c s o = .accepted (s', ds))
+    (hm : s.currentMeasure = T.measureOf s.vk) : s'.currentMeasure = T.measureOf s'.vk := by
+  cases o with
+  | upgradeVk newTable newLayout cert =>
+    obtain ⟨_, _, _, rfl, _⟩ := metaStep_upgrade_accepted h
+    rfl
+  | ratchetOptimize newTable newLayout cert =>
+    obtain ⟨_, _, _, _, _, rfl, _⟩ := metaStep_ratchet_accepted h
+    rfl
+  | setDefaultDomain to =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setDefaultDomain_accepted h
+    exact hm
+  | setTransferHook hook =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setTransferHook_accepted h
+    exact hm
+  | setMinConservationGrade grade =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setMinConservationGrade_accepted h
+    exact hm
+
+/-- Along any run of accepted calls, a recorded measure that is the code's stays the code's. -/
+theorem currentMeasure_tracks_vk_run (T : FloorTheory) (g : MetaGenesis T) :
+    ∀ (os : List (MetaBushel T).Call) (s s' : MetaState) (ds : DeltaVec),
+      s.currentMeasure = T.measureOf s.vk → (MetaBushel T).run g s os = some (s', ds) →
+      s'.currentMeasure = T.measureOf s'.vk
+  | [], s, s', ds, hm, h => by
+    simp only [BushelSpec.run] at h
+    obtain ⟨rfl, _⟩ := h
+    exact hm
+  | (c, o) :: os, s, s', ds, hm, h => by
+    simp only [BushelSpec.run] at h
+    cases hs : (MetaBushel T).step? c g s o with
+    | none => simp [hs] at h
+    | some r =>
+      obtain ⟨s1, d1⟩ := r
+      simp only [hs] at h
+      cases hr : (MetaBushel T).run g s1 os with
+      | none => simp [hr] at h
+      | some r2 =>
+        obtain ⟨s2, d2⟩ := r2
+        simp only [hr] at h
+        obtain ⟨rfl, _⟩ := h
+        have hstep : metaStep T c s o = .accepted (s1, d1) := (MetaBushel T).step?_eq_some.mp hs
+        exact currentMeasure_tracks_vk_run T g os s1 _ d2
+          (currentMeasure_tracks_vk T c s s1 o d1 hstep hm) hr
+
+/-- **The recorded measure of every reachable class is the measure of its code**, when the
+genesis records its own. -/
+theorem currentMeasure_reachable (T : FloorTheory) (g : MetaGenesis T)
+    (hg : g.state.currentMeasure = T.measureOf g.state.vk)
+    (os : List (MetaBushel T).Call) (s' : MetaState) (ds : DeltaVec)
+    (h : (MetaBushel T).run g ((MetaBushel T).init g) os = some (s', ds)) :
+    s'.currentMeasure = T.measureOf s'.vk :=
+  currentMeasure_tracks_vk_run T g os _ s' ds hg h
+
+/-- **An accepted ratchet lowers the measure by at least the policy's drop**, and so strictly. -/
+theorem ratchet_strictly_decreases_measure (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c s (.ratchetOptimize newTable newLayout cert) = .accepted (s', ds)) :
+    s'.currentMeasure + s.upgradePolicy.ratchetDrop ≤ s.currentMeasure ∧
+      s'.currentMeasure < s.currentMeasure := by
+  obtain ⟨_, hm, _, _, _, rfl, _⟩ := metaStep_ratchet_accepted h
+  have hd := s.upgradePolicy.ratchetDrop_pos
+  have hm' : (s.upgraded T newTable newLayout).currentMeasure + s.upgradePolicy.ratchetDrop ≤
+      s.currentMeasure := hm
+  exact ⟨hm', by omega⟩
+
+/-- **A run of ratchets is no longer than the measure it starts from.** From any class object,
+calls that are all ratchets and all accepted lower the measure by at least the policy's drop
+each, so there are at most `s.currentMeasure` of them. -/
+theorem ratchet_chain_finite_bounded_by_initial_measure (T : FloorTheory) (g : MetaGenesis T) :
+    ∀ (os : List (MetaBushel T).Call) (s s' : MetaState) (ds : DeltaVec),
+      (∀ p ∈ os, ∃ newTable newLayout cert, p.2 = MetaOp.ratchetOptimize newTable newLayout cert) →
+      (MetaBushel T).run g s os = some (s', ds) →
+      s'.currentMeasure + os.length * s.upgradePolicy.ratchetDrop ≤ s.currentMeasure ∧
+        s'.upgradePolicy = s.upgradePolicy
+  | [], s, s', ds, _, h => by
+    simp only [BushelSpec.run] at h
+    obtain ⟨rfl, _⟩ := h
+    simp
+  | (c, o) :: os, s, s', ds, hall, h => by
+    simp only [BushelSpec.run] at h
+    cases hs : (MetaBushel T).step? c g s o with
+    | none => simp [hs] at h
+    | some r =>
+      obtain ⟨s1, d1⟩ := r
+      simp only [hs] at h
+      cases hr : (MetaBushel T).run g s1 os with
+      | none => simp [hr] at h
+      | some r2 =>
+        obtain ⟨s2, d2⟩ := r2
+        simp only [hr] at h
+        obtain ⟨rfl, _⟩ := h
+        have hstep : metaStep T c s o = .accepted (s1, d1) := (MetaBushel T).step?_eq_some.mp hs
+        obtain ⟨newTable, newLayout, cert, ho⟩ := hall (c, o) (List.mem_cons_self ..)
+        simp only at ho
+        subst ho
+        have hdec := (ratchet_strictly_decreases_measure T c s s1 newTable newLayout cert d1 hstep).1
+        have hpol := metaStep_keeps_policy T c s s1 _ d1 hstep
+        obtain ⟨ih, ihp⟩ := ratchet_chain_finite_bounded_by_initial_measure T g os s1 _ d2
+          (fun p hp => hall p (List.mem_cons_of_mem _ hp)) hr
+        rw [hpol] at ih
+        refine ⟨?_, ihp.trans hpol⟩
+        rw [List.length_cons, Nat.succ_mul]
+        omega
+
+/-- The number of accepted ratchets in a row is at most the starting measure. -/
+theorem ratchet_chain_length_le_initial_measure (T : FloorTheory) (g : MetaGenesis T)
+    (os : List (MetaBushel T).Call) (s s' : MetaState) (ds : DeltaVec)
+    (hall : ∀ p ∈ os, ∃ newTable newLayout cert, p.2 = MetaOp.ratchetOptimize newTable newLayout cert)
+    (h : (MetaBushel T).run g s os = some (s', ds)) : os.length ≤ s.currentMeasure := by
+  have hb := (ratchet_chain_finite_bounded_by_initial_measure T g os s s' ds hall h).1
+  have hk : os.length * 1 ≤ os.length * s.upgradePolicy.ratchetDrop :=
+    Nat.mul_le_mul_left _ s.upgradePolicy.ratchetDrop_pos
+  rw [Nat.mul_one] at hk
+  omega
+
+/-- **An accepted ratchet keeps the floor and its exit.** The floor is unchanged, the new code
+refines it and keeps it live, and an exit proved under the floor is admitted whatever the code. -/
+theorem ratchet_preserves_floor_and_exit (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c s (.ratchetOptimize newTable newLayout cert) = .accepted (s', ds)) :
+    s'.floorSpec = s.floorSpec ∧ T.Refines s'.vk s.floorSpec ∧ T.FloorLive s'.vk s.floorSpec ∧
+      ∀ vk, admitsTurnVk { s' with vk := vk } true s.floorSpec = true := by
+  obtain ⟨_, _, hc, _, _, rfl, _⟩ := metaStep_ratchet_accepted h
+  exact ⟨rfl, T.sound _ _ cert hc, T.live _ _ cert hc,
+    fun _ => (admitsTurnVk_iff _ true _).2 (.inr ⟨rfl, rfl⟩)⟩
+
+/-- **An accepted ratchet loses no behaviour.** Every behaviour the code showed before, it shows
+after. -/
+theorem ratchet_preserves_old_behaviours (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c s (.ratchetOptimize newTable newLayout cert) = .accepted (s', ds)) :
+    T.PreservesDefined s.vk s'.vk := by
+  obtain ⟨_, _, _, hp, _, rfl, _⟩ := metaStep_ratchet_accepted h
+  exact T.preserves_sound _ _ cert hp
+
+/-- An accepted ratchet's certificate passes `checkRatchet` from the old code to the new. -/
+theorem ratchet_accepted_checkRatchet (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c s (.ratchetOptimize newTable newLayout cert) = .accepted (s', ds)) :
+    T.checkRatchet s.vk s'.vk s.floorSpec cert = true := by
+  obtain ⟨_, _, hc, hp, _, rfl, _⟩ := metaStep_ratchet_accepted h
+  exact Bool.and_eq_true_iff.mpr ⟨hc, hp⟩
+
+/-- **A ratchet that is not cheaper enough is refused**, from anyone allowed to ratchet. -/
+theorem ratchet_without_drop_refused (T : FloorTheory) (c : AuthCtx) (s : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert)
+    (ha : s.upgradePolicy.allows c 4 ∨ s.upgradePolicy.openRatchet = true)
+    (hm : s.currentMeasure < T.measureOf (T.tableDigest newTable) + s.upgradePolicy.ratchetDrop) :
+    metaStep T c s (.ratchetOptimize newTable newLayout cert) = .refused .measureNotReduced := by
+  have hn := Nat.not_le.mpr hm
+  simp only [metaStep, ha, hn, ↓reduceIte]
+
+/-- **A ratchet that drops a behaviour is refused**, however cheap and however floor-safe. -/
+theorem ratchet_feature_loss_refused (T : FloorTheory) (c : AuthCtx) (s : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert)
+    (ha : s.upgradePolicy.allows c 4 ∨ s.upgradePolicy.openRatchet = true)
+    (hm : T.measureOf (T.tableDigest newTable) + s.upgradePolicy.ratchetDrop ≤ s.currentMeasure)
+    (hc : T.check (T.tableDigest newTable) s.floorSpec cert = true)
+    (hp : T.checkPreserves s.vk (T.tableDigest newTable) cert = false) :
+    metaStep T c s (.ratchetOptimize newTable newLayout cert) = .refused .goodhartFeatureLoss := by
+  simp only [metaStep, ha, hm, hc, hp, Bool.false_eq_true, ↓reduceIte]
+
+/-! ### A concrete ratchet
+
+A floor that permits an exit and a partial spend, code that shows both at measure `1000`, an
+optimization that shows both at `600`, and a lobotomy that keeps only the exit at `200`. -/
+
+namespace RatchetDemo
+
+set_option exponentiation.threshold 512
+
+inductive Feature where
+  | exit
+  | spendPartial
+  deriving DecidableEq, Repr
+
+def floorVk : Digest50 := 1#400
+def oldVk : Digest50 := 2#400
+def optVk : Digest50 := 3#400
+def lobotomizedVk : Digest50 := 4#400
+
+/-- What each code shows, and what the floor permits. -/
+def features (d : Digest50) : List Feature :=
+  if d = floorVk ∨ d = oldVk ∨ d = optVk then [.exit, .spendPartial]
+  else if d = lobotomizedVk then [.exit] else []
+
+def measure (d : Digest50) : Nat :=
+  if d = oldVk then 1000 else if d = optVk then 600 else if d = lobotomizedVk then 200 else 0
+
+def tableOf (d : Digest50) : List MethodEntry := [⟨0#64, d, false, false⟩]
+
+def digestOf : List MethodEntry → Digest50
+  | e :: _ => e.circuit
+  | [] => 0#400
+
+/-- The floor check asks for refinement and an exit; the preservation check asks that every
+feature of the old code is a feature of the new. -/
+def theory : FloorTheory where
+  Behaviour := Feature
+  admits := fun d b => b ∈ features d
+  Situation := Unit
+  liveAt := fun floor _ => floor = floorVk
+  progress := fun _ b => b = .exit
+  Cert := Unit
+  check := fun vk floor _ =>
+    decide (floor = floorVk) && decide (∀ b ∈ features vk, b ∈ features floor) &&
+      decide (Feature.exit ∈ features vk)
+  sound := by
+    intro vk floor _ hc b hb
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    exact hc.1.2 b hb
+  live := by
+    intro vk floor _ hc _ _
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    exact ⟨.exit, rfl, hc.2⟩
+  reads := fun _ _ => True
+  checkLayout := fun _ _ _ => true
+  layout_sound := fun _ _ _ _ _ h => h
+  tableDigest := digestOf
+  measureOf := measure
+  checkPreserves := fun old new _ => decide (∀ b ∈ features old, b ∈ features new)
+  preserves_sound := fun _ _ _ h b hb => of_decide_eq_true h b hb
+
+def controller : PrincipalId := 7#64
+def stranger : PrincipalId := 99#64
+
+/-- The class runs the old code at measure `1000`; `minDrop` is its ratchet policy. -/
+def cls (minDrop : Option Nat) : MetaState where
+  vk := oldVk
+  floorSpec := floorVk
+  upgradePolicy := { controller := controller, ratchetMinDrop := minDrop }
+  methodTable := tableOf oldVk
+  layout := 0#400
+  layoutEpoch := 0
+  currentMeasure := 1000
+
+theorem stranger_not_controller (minDrop : Option Nat) (t : Target) (era : BitVec 64) (bit : Nat) :
+    ¬ (cls minDrop).upgradePolicy.allows (AuthCtx.self stranger t era) bit := by
+  rw [AuthPolicy.allows, AuthCtx.self_actsFor]
+  show ¬ (99#64 : PrincipalId) = 7#64
+  decide
+
+/-- **A stranger's honest optimization is accepted.** Under a policy with least drop `100`, a
+principal who is not the controller replaces the code by the optimization, which keeps both
+features, and the measure goes from `1000` to `600`. -/
+theorem stranger_optimization_accepted (t : Target) (era : BitVec 64) :
+    metaStep theory (AuthCtx.self stranger t era) (cls (some 100))
+        (.ratchetOptimize (tableOf optVk) (0#400) ()) =
+      .accepted ((cls (some 100)).upgraded theory (tableOf optVk) (0#400), []) ∧
+    ((cls (some 100)).upgraded theory (tableOf optVk) (0#400)).currentMeasure = 600 := by
+  have ha : (cls (some 100)).upgradePolicy.openRatchet = true := by decide
+  have hm : theory.measureOf (theory.tableDigest (tableOf optVk)) +
+      (cls (some 100)).upgradePolicy.ratchetDrop ≤ (cls (some 100)).currentMeasure := by decide
+  have hc : theory.check (theory.tableDigest (tableOf optVk)) (cls (some 100)).floorSpec () =
+      true := by decide
+  have hp : theory.checkPreserves (cls (some 100)).vk (theory.tableDigest (tableOf optVk)) () =
+      true := by decide
+  have hl : (0#400 : Digest50) = (cls (some 100)).layout := rfl
+  refine ⟨?_, by decide⟩
+  simp only [metaStep, ha, hm, hc, hp, hl, or_true, true_or, ↓reduceIte]
+
+/-- **The optimizer cannot buy a smaller circuit by dropping a feature.** The lobotomized code
+keeps only the exit. It refines the floor, keeps the floor live, passes the floor check, and is
+cheap enough (`200` against `1000`, least drop `100`), so a gate that asked only for floor safety
+and a lower measure would take it. It does not show the partial spend the old code shows, and
+`metaStep` refuses it from every caller as `goodhartFeatureLoss`. -/
+#tooth tooth_goodhart_feature_lobotomy_refused :
+    theory.Refines lobotomizedVk floorVk ∧ theory.FloorLive lobotomizedVk floorVk ∧
+      theory.check lobotomizedVk floorVk () = true ∧
+      measure lobotomizedVk + (cls (some 100)).upgradePolicy.ratchetDrop ≤
+        (cls (some 100)).currentMeasure ∧
+      ¬ theory.PreservesDefined oldVk lobotomizedVk ∧
+      ∀ c : AuthCtx, metaStep theory c (cls (some 100))
+          (.ratchetOptimize (tableOf lobotomizedVk) (0#400) ()) = .refused .goodhartFeatureLoss := by
+  have hc : theory.check lobotomizedVk floorVk () = true := by decide
+  refine ⟨theory.sound _ _ () hc, theory.live _ _ () hc, hc, by decide, fun hp => ?_, fun c => ?_⟩
+  · have h := hp .spendPartial (show Feature.spendPartial ∈ features oldVk by decide)
+    exact absurd (show Feature.spendPartial ∈ features lobotomizedVk from h) (by decide)
+  · exact ratchet_feature_loss_refused theory c _ _ _ () (Or.inr (by decide)) (by decide) hc
+      (by decide)
+
+/-- **No-op churn is refused.** With least drop `0` the ratchet is closed to strangers; with least
+drop `100`, a ratchet back to the current code (measure `1000` against `1000`) is refused from
+every caller; and with least drop `0` even the controller's no-op ratchet is refused, because the
+drop is never less than one. -/
+#tooth tooth_zero_drop_ratchet_grief_refused :
+    (∀ t era, metaStep theory (AuthCtx.self stranger t era) (cls (some 0))
+        (.ratchetOptimize (tableOf optVk) (0#400) ()) = .refused .unauthorizedCaller) ∧
+    (∀ c : AuthCtx, metaStep theory c (cls (some 100))
+        (.ratchetOptimize (tableOf oldVk) (0#400) ()) = .refused .measureNotReduced) ∧
+    (∀ t era, metaStep theory (AuthCtx.self controller t era) (cls (some 0))
+        (.ratchetOptimize (tableOf oldVk) (0#400) ()) = .refused .measureNotReduced) := by
+  refine ⟨fun t era => ?_, fun c => ?_, fun t era => ?_⟩
+  · exact ratchet_closed_refuses_stranger theory _ _ _ _ ()
+      (stranger_not_controller _ t era 4) (by decide)
+  · exact ratchet_without_drop_refused theory c _ _ _ () (Or.inr (by decide)) (by decide)
+  · exact ratchet_without_drop_refused theory _ _ _ _ ()
+      (Or.inl (AuthCtx.self_actsFor _ _ _ _)) (by decide)
+
+end RatchetDemo
 
 /-! ## Ordering domains: freshness and exit -/
 
@@ -1200,3 +1709,37 @@ end PanZk.Bushel
   PanZk.Bushel.multiCell_freeze_preserves_siblings
   PanZk.Bushel.multiCell_migrate_two_phase
   PanZk.Bushel.tooth_freezing_one_cell_does_not_freeze_sibling_or_class
+  PanZk.Bushel.AuthPolicy.ratchetDrop_pos
+  PanZk.Bushel.AuthPolicy.openRatchet_iff
+  PanZk.Bushel.FloorTheory.checkRatchet_sound
+  PanZk.Bushel.metaStep_upgrade_accepted
+  PanZk.Bushel.metaStep_ratchet_accepted
+  PanZk.Bushel.upgraded_epoch_monotone
+  PanZk.Bushel.ratchet_keeps_commitments_readable
+  PanZk.Bushel.layout_epoch_monotone
+  PanZk.Bushel.metaInv_step
+  PanZk.Bushel.meta_unauthorized_refused
+  PanZk.Bushel.permissionless_only_ratchet
+  PanZk.Bushel.meta_stranger_refused
+  PanZk.Bushel.ratchet_closed_refuses_stranger
+  PanZk.Bushel.tooth_tab_grant_cannot_upgrade_class
+  PanZk.Bushel.tooth_tab_grant_cannot_upgrade_class_selfBound
+  PanZk.Bushel.meta_floor_invariant
+  PanZk.Bushel.upgrade_never_bricks
+  PanZk.Bushel.unilateral_floor_exit_survives_any_upgrade
+  PanZk.Bushel.metaStep_keeps_policy
+  PanZk.Bushel.currentMeasure_tracks_vk
+  PanZk.Bushel.currentMeasure_tracks_vk_run
+  PanZk.Bushel.currentMeasure_reachable
+  PanZk.Bushel.ratchet_strictly_decreases_measure
+  PanZk.Bushel.ratchet_chain_finite_bounded_by_initial_measure
+  PanZk.Bushel.ratchet_chain_length_le_initial_measure
+  PanZk.Bushel.ratchet_preserves_floor_and_exit
+  PanZk.Bushel.ratchet_preserves_old_behaviours
+  PanZk.Bushel.ratchet_accepted_checkRatchet
+  PanZk.Bushel.ratchet_without_drop_refused
+  PanZk.Bushel.ratchet_feature_loss_refused
+  PanZk.Bushel.RatchetDemo.stranger_not_controller
+  PanZk.Bushel.RatchetDemo.stranger_optimization_accepted
+  PanZk.Bushel.RatchetDemo.tooth_goodhart_feature_lobotomy_refused
+  PanZk.Bushel.RatchetDemo.tooth_zero_drop_ratchet_grief_refused

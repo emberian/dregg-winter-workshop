@@ -323,7 +323,7 @@ def ProtocolClassArtifact.toMetaState (art : ProtocolClassArtifact) (controller 
       readsEra := decide (op.modality = .ordered) }
   { vk := bkDigest
     floorSpec := bkDigest
-    upgradePolicy := ⟨controller⟩
+    upgradePolicy := { controller := controller }
     defaultDomain := some .localPeer
     minConservationGrade := art.minConservationGrade
     transferHook := art.transferHook

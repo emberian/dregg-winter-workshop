@@ -18,6 +18,7 @@ zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }
+dsig-binfield = { workspace = true }
 ed25519-dalek = "2.2"
 qsag-core = { workspace = true, features = ["testing-ephemeral"] }
 qsag-accel = { workspace = true, features = ["alloc"] }

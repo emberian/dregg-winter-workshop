@@ -138,6 +138,7 @@ pub const META_UPGRADE_BIT: u32 = 0;
 pub const META_MIGRATE_BIT: u32 = 1;
 pub const META_TRANSFER_HOOK_BIT: u32 = 2;
 pub const META_MIN_GRADE_BIT: u32 = 3;
+pub const META_RATCHET_BIT: u32 = 4;
 
 /// Canonical per-cell identifier `(BushelId, InstanceId)` (`PanZk.Bushel.CellId`).
 /// Mutable ordering custody and two-phase anchor migration live strictly per `CellId`.
@@ -1109,20 +1110,57 @@ pub struct MetaState {
     pub layout: Digest50,
     /// How many times the layout has changed.
     pub layout_epoch: u64,
+    /// `AuthPolicy.ratchetMinDrop`: `Some(d)` with `d > 0` opens [`MetaOp::RatchetOptimize`] to
+    /// every principal; `None` or `Some(0)` keeps it the controller's.
+    pub ratchet_min_drop: Option<u64>,
+    /// `MetaState.currentMeasure`: [`FloorChecker::measure_of`] of the current code. Every
+    /// accepted change of code sets it; a ratchet must bring it down.
+    pub current_measure: u64,
 }
 
+/// Bit `0` of the leading flag byte of an encoded [`MetaState`]: a default domain follows.
+pub const META_FLAG_DEFAULT_DOMAIN: u8 = 1;
+/// Bit `1`: the ratchet tail (`ratchet_min_drop`, `current_measure`) follows `layout_epoch`.
+/// A class with no ratchet policy and measure `0` sets neither the bit nor the tail, so its
+/// encoding, and every commitment and signature over it, is the one it had before ratchets.
+pub const META_FLAG_RATCHET: u8 = 2;
+
 impl MetaState {
+    /// Whether the encoding carries the ratchet tail ([`META_FLAG_RATCHET`]).
+    pub fn has_ratchet_fields(&self) -> bool {
+        self.ratchet_min_drop.is_some() || self.current_measure != 0
+    }
+
+    /// The leading flag byte of the encoding.
+    pub fn flag_byte(&self) -> u8 {
+        let mut f = 0u8;
+        if self.default_domain.is_some() {
+            f |= META_FLAG_DEFAULT_DOMAIN;
+        }
+        if self.has_ratchet_fields() {
+            f |= META_FLAG_RATCHET;
+        }
+        f
+    }
+
+    /// `AuthPolicy.openRatchet`.
+    pub fn open_ratchet(&self) -> bool {
+        matches!(self.ratchet_min_drop, Some(d) if d > 0)
+    }
+
+    /// `AuthPolicy.ratchetDrop`: the policy's least drop, never less than one.
+    pub fn ratchet_drop(&self) -> u64 {
+        self.ratchet_min_drop.unwrap_or(0).max(1)
+    }
+
     fn bytes(&self) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&self.vk);
         v.extend_from_slice(&self.floor_spec);
         v.extend_from_slice(&self.controller.to_le_bytes());
-        match self.default_domain {
-            Some(dom) => {
-                v.push(1);
-                v.extend_from_slice(&dom.bytes());
-            }
-            None => v.push(0),
+        v.push(self.flag_byte());
+        if let Some(dom) = self.default_domain {
+            v.extend_from_slice(&dom.bytes());
         }
         v.extend_from_slice(&self.min_conservation_grade.bytes());
         match self.transfer_hook {
@@ -1135,6 +1173,16 @@ impl MetaState {
         v.extend_from_slice(&table_digest(&self.method_table));
         v.extend_from_slice(&self.layout);
         v.extend_from_slice(&self.layout_epoch.to_le_bytes());
+        if self.has_ratchet_fields() {
+            match self.ratchet_min_drop {
+                Some(d) => {
+                    v.push(1);
+                    v.extend_from_slice(&d.to_le_bytes());
+                }
+                None => v.push(0),
+            }
+            v.extend_from_slice(&self.current_measure.to_le_bytes());
+        }
         v
     }
 }
@@ -1149,6 +1197,10 @@ pub enum MetaOp {
     SetTransferHook { hook: Option<Digest50> },
     /// Update the class's minimum certification grade for conservation turns.
     SetMinConservationGrade { grade: CertGrade },
+    /// Replace the method table by cheaper code that refines the floor, keeps it live and shows
+    /// every behaviour of the current code (`MetaOp.ratchetOptimize`). Open to every principal
+    /// when the class's `ratchet_min_drop` is positive.
+    RatchetOptimize { new_table: Vec<MethodEntry>, new_layout: Digest50, cert: Vec<u8> },
 }
 
 /// `PanZk.Bushel.MetaRefusal`.
@@ -1160,6 +1212,11 @@ pub enum MetaRefusal {
     /// The upgrade names another layout and the certificate does not show that it reads every
     /// commitment the current one reads, or the layout epoch is exhausted.
     LayoutIncompatible,
+    /// The ratchet's code is not at least the policy's drop cheaper than the current code.
+    MeasureNotReduced,
+    /// The certificate does not show that the ratchet's code keeps every behaviour of the
+    /// current code.
+    GoodhartFeatureLoss,
 }
 
 /// The certificate checks of a class upgrade (`PanZk.Bushel.FloorTheory`).
@@ -1176,6 +1233,31 @@ pub trait FloorChecker {
     fn check_layout(&self, _old: &Digest50, _new: &Digest50, _cert: &[u8]) -> bool {
         false
     }
+
+    /// `FloorTheory.measureOf`: what running code `vk` costs (rows, multiplications,
+    /// constraints). A checker that does not measure leaves every code at `0`, and no ratchet is
+    /// accepted.
+    fn measure_of(&self, _vk: &Digest50) -> u64 {
+        0
+    }
+
+    /// `FloorTheory.checkPreserves`: the certificate shows that code `new` shows every behaviour
+    /// code `old` shows. Without it a measure that counts rows rewards code that refuses calls.
+    fn check_preserves(&self, _old: &Digest50, _new: &Digest50, _cert: &[u8]) -> bool {
+        false
+    }
+}
+
+/// The layout epoch after a change of code to `new_layout`, or `None` when the layout changes and
+/// the certificate does not show it compatible or the epoch is exhausted (`MetaState.upgraded`).
+fn next_layout_epoch<F: FloorChecker>(floor: &F, s: &MetaState, new_layout: &Digest50, cert: &[u8]) -> Option<u64> {
+    if *new_layout == s.layout {
+        return Some(s.layout_epoch);
+    }
+    match s.layout_epoch.checked_add(1) {
+        Some(next) if floor.check_layout(&s.layout, new_layout, cert) => Some(next),
+        _ => None,
+    }
 }
 
 /// `PanZk.Bushel.metaStep`.
@@ -1189,16 +1271,46 @@ pub fn meta_step<F: FloorChecker>(floor: &F, ctx: &AuthCtx, s: &MetaState, op: &
             if !floor.check(&vk, &s.floor_spec, cert) {
                 return StepOutcome::Refused(MetaRefusal::FloorRegression);
             }
-            // The epoch advances exactly when the layout changes (`MetaState.upgraded`).
-            let layout_epoch = if *new_layout == s.layout {
-                s.layout_epoch
-            } else {
-                match s.layout_epoch.checked_add(1) {
-                    Some(next) if floor.check_layout(&s.layout, new_layout, cert) => next,
-                    _ => return StepOutcome::Refused(MetaRefusal::LayoutIncompatible),
-                }
+            let Some(layout_epoch) = next_layout_epoch(floor, s, new_layout, cert) else {
+                return StepOutcome::Refused(MetaRefusal::LayoutIncompatible);
             };
-            StepOutcome::Accepted(MetaState { vk, method_table: new_table.clone(), layout: *new_layout, layout_epoch, ..s.clone() })
+            let current_measure = floor.measure_of(&vk);
+            StepOutcome::Accepted(MetaState {
+                vk,
+                method_table: new_table.clone(),
+                layout: *new_layout,
+                layout_epoch,
+                current_measure,
+                ..s.clone()
+            })
+        }
+        MetaOp::RatchetOptimize { new_table, new_layout, cert } => {
+            if ctx.acts_for(META_RATCHET_BIT) != s.controller && !s.open_ratchet() {
+                return StepOutcome::Refused(MetaRefusal::UnauthorizedCaller);
+            }
+            let vk = table_digest(new_table);
+            let new_measure = floor.measure_of(&vk);
+            match new_measure.checked_add(s.ratchet_drop()) {
+                Some(bound) if bound <= s.current_measure => {}
+                _ => return StepOutcome::Refused(MetaRefusal::MeasureNotReduced),
+            }
+            if !floor.check(&vk, &s.floor_spec, cert) {
+                return StepOutcome::Refused(MetaRefusal::FloorRegression);
+            }
+            if !floor.check_preserves(&s.vk, &vk, cert) {
+                return StepOutcome::Refused(MetaRefusal::GoodhartFeatureLoss);
+            }
+            let Some(layout_epoch) = next_layout_epoch(floor, s, new_layout, cert) else {
+                return StepOutcome::Refused(MetaRefusal::LayoutIncompatible);
+            };
+            StepOutcome::Accepted(MetaState {
+                vk,
+                method_table: new_table.clone(),
+                layout: *new_layout,
+                layout_epoch,
+                current_measure: new_measure,
+                ..s.clone()
+            })
         }
         MetaOp::SetDefaultDomain { to } => {
             if ctx.acts_for(META_MIGRATE_BIT) != s.controller {
@@ -1596,6 +1708,9 @@ impl HostOp {
             },
             HostOp::Meta(MetaOp::SetMinConservationGrade { grade }) => [&[13u8][..], &grade.bytes()].concat(),
             HostOp::MigrateCell { to } => [&[14u8][..], &to.bytes()].concat(),
+            HostOp::Meta(MetaOp::RatchetOptimize { new_table, new_layout, cert }) => {
+                [&[15u8][..], &table_digest(new_table), new_layout, cert].concat()
+            }
         }
     }
 }
@@ -1705,6 +1820,8 @@ pub enum RegisterRefusal {
     FloorRegression,
     VkNotTableDigest,
     NotController,
+    /// The genesis `current_measure` is not the floor checker's measure of its code.
+    MeasureMismatch,
 }
 
 /// What an accepted call publishes.
@@ -2705,6 +2822,11 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         self.classes.get(&id).map(|c| c.1)
     }
 
+    /// The checker this host certifies changes of code with.
+    pub fn floor_checker(&self) -> &F {
+        &self.floor
+    }
+
     pub fn tab(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<&TabState> {
         self.tabs.get(&(bushel_id, instance_id)).map(|t| &t.0)
     }
@@ -3057,6 +3179,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     Some(Refusal::Register(RegisterRefusal::VkNotTableDigest))
                 } else if !self.floor.check(&genesis.vk, &genesis.floor_spec, cert) {
                     Some(Refusal::Register(RegisterRefusal::FloorRegression))
+                } else if genesis.current_measure != self.floor.measure_of(&genesis.vk) {
+                    Some(Refusal::Register(RegisterRefusal::MeasureMismatch))
                 } else if !self.genesis_admits(b, i, Some(&genesis.vk), &identity::class_init_commit(genesis)) {
                     Some(Refusal::Auth(AuthFailure::GenesisMismatch))
                 } else {
@@ -3307,6 +3431,15 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     pub fn upgrade_bushel_vk(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
         match call.op {
             HostOp::Meta(MetaOp::UpgradeVk { .. }) => self.submit(call),
+            _ => Err(HostError::WrongOp),
+        }
+    }
+
+    /// Replace a bushel's method table by cheaper code that keeps every behaviour
+    /// (`MetaOp::RatchetOptimize`). Anyone may submit it when the class's policy opens ratchets.
+    pub fn ratchet_bushel_vk(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
+        match call.op {
+            HostOp::Meta(MetaOp::RatchetOptimize { .. }) => self.submit(call),
             _ => Err(HostError::WrongOp),
         }
     }
@@ -6625,6 +6758,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let meta = class(admin);
         let mut host = BushelHost::new(k.clone(), AnyFloor, meta.clone(), AnchorView { root_era: 0, now_era: 0 }).with_content_addressed_ids();
@@ -6842,6 +6977,8 @@ mod tests {
             method_table: table,
             layout: LAYOUT,
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         }
     }
 
@@ -6981,6 +7118,154 @@ mod tests {
         // The escrow is still an instance of bushel 7 and its asset is still asset 7.
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().asset, TAB_BUSHEL);
         assert!(h.verify_log());
+    }
+
+    /// A floor checker for ratchets, mirroring `PanZk.Bushel.RatchetDemo`: each code's features
+    /// and measure are looked up by its table digest. The floor `[3; 50]` permits the exit and the
+    /// partial spend; the floor check asks for a subset of those with the exit in it, and the
+    /// preservation check asks that the new code has every feature of the old.
+    struct FeatureFloor {
+        codes: BTreeMap<Digest50, (u8, u64)>,
+    }
+
+    const F_EXIT: u8 = 1;
+    const F_SPEND_PARTIAL: u8 = 2;
+
+    impl FloorChecker for FeatureFloor {
+        fn check(&self, vk: &Digest50, floor: &Digest50, cert: &[u8]) -> bool {
+            *floor == [3u8; 50]
+                && cert == floor
+                && self
+                    .codes
+                    .get(vk)
+                    .is_some_and(|(f, _)| f & !(F_EXIT | F_SPEND_PARTIAL) == 0 && f & F_EXIT != 0)
+        }
+
+        fn measure_of(&self, vk: &Digest50) -> u64 {
+            self.codes.get(vk).map_or(0, |c| c.1)
+        }
+
+        fn check_preserves(&self, old: &Digest50, new: &Digest50, _cert: &[u8]) -> bool {
+            match (self.codes.get(old), self.codes.get(new)) {
+                (Some((fo, _)), Some((fnew, _))) => fo & !fnew == 0,
+                _ => false,
+            }
+        }
+    }
+
+    fn ratchet_tables() -> [Vec<MethodEntry>; 3] {
+        let t = |c: u8| vec![MethodEntry { selector: 1, circuit: [c; 50], confluent: false, reads_era: false }];
+        [t(0x21), t(0x22), t(0x23)]
+    }
+
+    /// The old code (both features, `1000`), the optimization (both, `600`), the lobotomy (exit
+    /// only, `200`).
+    fn ratchet_host() -> (BushelHost<MacKeyring, FeatureFloor>, MacKeyring) {
+        let [old, opt, lob] = ratchet_tables();
+        let mut codes = BTreeMap::new();
+        codes.insert(table_digest(&old), (F_EXIT | F_SPEND_PARTIAL, 1000));
+        codes.insert(table_digest(&opt), (F_EXIT | F_SPEND_PARTIAL, 600));
+        codes.insert(table_digest(&lob), (F_EXIT, 200));
+        let k = keyring();
+        let h = BushelHost::new(k.clone(), FeatureFloor { codes }, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
+        (h, k)
+    }
+
+    fn ratchet_class(min_drop: Option<u64>, measure: u64) -> MetaState {
+        let [old, _, _] = ratchet_tables();
+        MetaState { ratchet_min_drop: min_drop, current_measure: measure, ..class(old) }
+    }
+
+    fn ratchet_op(table: &[MethodEntry]) -> HostOp {
+        HostOp::Meta(MetaOp::RatchetOptimize { new_table: table.to_vec(), new_layout: LAYOUT, cert: vec![3u8; 50] })
+    }
+
+    #[test]
+    fn a_stranger_ratchets_to_cheaper_code_but_not_by_dropping_a_feature() {
+        let (mut h, k) = ratchet_host();
+        let [old, opt, lob] = ratchet_tables();
+        let reg = |k: &MacKeyring, id: BushelId, genesis: MetaState| {
+            signed(k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, id), 0, HostOp::Register { genesis, cert: vec![3u8; 50] })
+        };
+        // A genesis whose recorded measure is not its code's is refused.
+        let c = reg(&k, 8, ratchet_class(Some(100), 999));
+        assert_eq!(h.register_bushel(&c).unwrap().refusal(), Some(Refusal::Register(RegisterRefusal::MeasureMismatch)));
+        let c = reg(&k, TAB_BUSHEL, ratchet_class(Some(100), 1000));
+        assert!(h.register_bushel(&c).unwrap().accepted().is_some());
+        let before = h.class(TAB_BUSHEL).unwrap().clone();
+
+        // The lobotomy refines the floor, keeps the exit and is cheap enough: refused, it drops
+        // the partial spend.
+        assert!(h.floor_checker().check(&table_digest(&lob), &[3u8; 50], &[3u8; 50]));
+        let c = signed(&k, STRANGER, STRANGER, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, ratchet_op(&lob));
+        assert_eq!(h.ratchet_bushel_vk(&c).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::GoodhartFeatureLoss)));
+        // A ratchet back to the current code lowers nothing.
+        let c = signed(&k, STRANGER, STRANGER, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, ratchet_op(&old));
+        assert_eq!(h.ratchet_bushel_vk(&c).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::MeasureNotReduced)));
+        assert_eq!(h.class(TAB_BUSHEL), Some(&before));
+
+        // The optimization, from a principal who is not the controller.
+        let c = signed(&k, STRANGER, STRANGER, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, ratchet_op(&opt));
+        assert!(h.ratchet_bushel_vk(&c).unwrap().accepted().is_some());
+        let after = h.class(TAB_BUSHEL).unwrap();
+        assert_eq!((after.vk, after.current_measure), (table_digest(&opt), 600));
+        assert_eq!(after.controller, ADMIN);
+        // `upgrade_bushel_vk` takes no ratchet, and `ratchet_bushel_vk` no upgrade.
+        assert!(matches!(h.upgrade_bushel_vk(&c), Err(HostError::WrongOp)));
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn a_closed_ratchet_is_the_controllers_and_never_a_no_op() {
+        let (mut h, k) = ratchet_host();
+        let [old, opt, _] = ratchet_tables();
+        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis: ratchet_class(Some(0), 1000), cert: vec![3u8; 50] });
+        assert!(h.register_bushel(&c).unwrap().accepted().is_some());
+        let c = signed(&k, STRANGER, STRANGER, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, ratchet_op(&opt));
+        assert_eq!(h.ratchet_bushel_vk(&c).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::UnauthorizedCaller)));
+        // A least drop of `0` is still a drop of one for the controller.
+        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, ratchet_op(&old));
+        assert_eq!(h.ratchet_bushel_vk(&c).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::MeasureNotReduced)));
+        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, ratchet_op(&opt));
+        assert!(h.ratchet_bushel_vk(&c).unwrap().accepted().is_some());
+        assert_eq!(h.class(TAB_BUSHEL).unwrap().current_measure, 600);
+        // An upgrade sets the recorded measure to the new code's, cheaper or not.
+        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 2, HostOp::Meta(MetaOp::UpgradeVk { new_table: old.clone(), new_layout: LAYOUT, cert: vec![3u8; 50] }));
+        assert!(h.upgrade_bushel_vk(&c).unwrap().accepted().is_some());
+        assert_eq!(h.class(TAB_BUSHEL).unwrap().current_measure, 1000);
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn a_class_without_ratchet_fields_encodes_as_before() {
+        let ms = class(Vec::new());
+        let mut old = Vec::new();
+        old.extend_from_slice(&ms.vk);
+        old.extend_from_slice(&ms.floor_spec);
+        old.extend_from_slice(&ms.controller.to_le_bytes());
+        old.push(1);
+        old.extend_from_slice(&OrderingDomain::LocalPeer.bytes());
+        old.extend_from_slice(&ms.min_conservation_grade.bytes());
+        old.push(0);
+        old.extend_from_slice(&table_digest(&ms.method_table));
+        old.extend_from_slice(&ms.layout);
+        old.extend_from_slice(&ms.layout_epoch.to_le_bytes());
+        assert_eq!(ms.bytes(), old);
+        // With ratchet fields the flag bit announces the tail, and the journal codec round-trips.
+        for m in [ms.clone(), ratchet_class(Some(100), 1000), ratchet_class(None, 7), ratchet_class(Some(0), 0)] {
+            let mut enc = Vec::new();
+            crate::spined::put_meta_state(&mut enc, &m);
+            let mut d = crate::spined::Dec(&enc);
+            assert_eq!(crate::spined::get_meta_state(&mut d).unwrap(), m);
+            assert!(d.0.is_empty());
+            assert_eq!(m.bytes()[108] & META_FLAG_RATCHET != 0, m.has_ratchet_fields());
+        }
+        // A tail that only restates the defaults is refused: one class, one encoding.
+        let mut enc = Vec::new();
+        crate::spined::put_meta_state(&mut enc, &ms);
+        enc[108] |= META_FLAG_RATCHET;
+        enc.extend_from_slice(&[0u8; 9]);
+        assert!(crate::spined::get_meta_state(&mut crate::spined::Dec(&enc)).is_err());
     }
 
     #[test]

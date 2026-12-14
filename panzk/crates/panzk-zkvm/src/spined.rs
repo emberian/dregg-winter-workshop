@@ -83,7 +83,7 @@ use dsig_slab::zk::ZkPcsMode;
 use crate::bushel_host::{
     Amplification, AmplifyRule, AnchorView, AuthGrant, BushelHost, BushelId, CallAuthenticator, CallAuthority,
     CallEvidence, DelegationLink, Digest50, DischargeToken, FloorChecker, GrantScope, HostOp, InstanceId, LogEntry,
-    MetaOp, MetaState, MethodEntry, OrderingDomain, PAYWORD_PAYOUT_LEDGER, PaywordPayout, PrincipalId, SignedCall,
+    META_FLAG_DEFAULT_DOMAIN, META_FLAG_RATCHET, MetaOp, MetaState, MethodEntry, OrderingDomain, PAYWORD_PAYOUT_LEDGER, PaywordPayout, PrincipalId, SignedCall,
     SignedDischarge, SignedVaultOp, Submitted, TabOp, TabParams, TabPaywordParams, ThirdPartyCaveat, VaultOutcome,
     table_digest,
 };
@@ -470,7 +470,7 @@ pub(crate) fn put_meta_state(out: &mut Vec<u8>, m: &MetaState) {
     out.extend_from_slice(&m.vk);
     out.extend_from_slice(&m.floor_spec);
     put_u64(out, m.controller);
-    out.push(u8::from(m.default_domain.is_some()));
+    out.push(m.flag_byte());
     if let Some(dom) = &m.default_domain {
         put_domain(out, dom);
     }
@@ -482,19 +482,55 @@ pub(crate) fn put_meta_state(out: &mut Vec<u8>, m: &MetaState) {
     put_table(out, &m.method_table);
     out.extend_from_slice(&m.layout);
     put_u64(out, m.layout_epoch);
+    if m.has_ratchet_fields() {
+        out.push(u8::from(m.ratchet_min_drop.is_some()));
+        if let Some(drop) = m.ratchet_min_drop {
+            put_u64(out, drop);
+        }
+        put_u64(out, m.current_measure);
+    }
 }
 
+/// Decodes the encoding of [`put_meta_state`]. The flag byte after `controller` carries
+/// [`META_FLAG_DEFAULT_DOMAIN`] and [`META_FLAG_RATCHET`]; a journal written before ratchets has
+/// only bit `0` and decodes as before.
 pub(crate) fn get_meta_state(d: &mut Dec<'_>) -> Result<MetaState, SpinedError> {
+    let vk = d.arr()?;
+    let floor_spec = d.arr()?;
+    let controller = d.u64()?;
+    let flags = d.u8()?;
+    if flags & !(META_FLAG_DEFAULT_DOMAIN | META_FLAG_RATCHET) != 0 {
+        return Err(SpinedError::Malformed("unknown class flag bits"));
+    }
+    let default_domain = if flags & META_FLAG_DEFAULT_DOMAIN != 0 { Some(get_domain(d)?) } else { None };
+    let min_conservation_grade = get_cert_grade(d)?;
+    let transfer_hook = if d.flag()? { Some(d.arr()?) } else { None };
+    let method_table = get_table(d)?;
+    let layout = d.arr()?;
+    let layout_epoch = d.u64()?;
+    let (ratchet_min_drop, current_measure) = if flags & META_FLAG_RATCHET != 0 {
+        let drop = if d.flag()? { Some(d.u64()?) } else { None };
+        let measure = d.u64()?;
+        // A tail that encodes the defaults would give the class two encodings.
+        if drop.is_none() && measure == 0 {
+            return Err(SpinedError::Malformed("ratchet tail carries only defaults"));
+        }
+        (drop, measure)
+    } else {
+        (None, 0)
+    };
     Ok(MetaState {
-        vk: d.arr()?,
-        floor_spec: d.arr()?,
-        controller: d.u64()?,
-        default_domain: if d.flag()? { Some(get_domain(d)?) } else { None },
-        min_conservation_grade: get_cert_grade(d)?,
-        transfer_hook: if d.flag()? { Some(d.arr()?) } else { None },
-        method_table: get_table(d)?,
-        layout: d.arr()?,
-        layout_epoch: d.u64()?,
+        vk,
+        floor_spec,
+        controller,
+        default_domain,
+        min_conservation_grade,
+        transfer_hook,
+        method_table,
+        layout,
+        layout_epoch,
+        ratchet_min_drop,
+        current_measure,
     })
 }
 
@@ -574,6 +610,12 @@ fn put_op(out: &mut Vec<u8>, op: &HostOp) {
             out.push(14);
             put_domain(out, to);
         }
+        HostOp::Meta(MetaOp::RatchetOptimize { new_table, new_layout, cert }) => {
+            out.push(15);
+            put_table(out, new_table);
+            out.extend_from_slice(new_layout);
+            put_bytes(out, cert);
+        }
     }
 }
 
@@ -610,6 +652,7 @@ fn get_op(d: &mut Dec<'_>) -> Result<HostOp, SpinedError> {
         12 => HostOp::Meta(MetaOp::SetTransferHook { hook: if d.flag()? { Some(d.arr()?) } else { None } }),
         13 => HostOp::Meta(MetaOp::SetMinConservationGrade { grade: get_cert_grade(d)? }),
         14 => HostOp::MigrateCell { to: get_domain(d)? },
+        15 => HostOp::Meta(MetaOp::RatchetOptimize { new_table: get_table(d)?, new_layout: d.arr()?, cert: d.bytes()? }),
         _ => return Err(SpinedError::Malformed("host op tag")),
     })
 }
@@ -1231,6 +1274,8 @@ impl SpinedGenesis {
             method_table: Vec::new(),
             layout: self.meta_layout,
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let mut bushel_host = BushelHost::new(
             keyring,
@@ -2635,6 +2680,8 @@ mod tests {
             method_table: table.clone(),
             layout: [1; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let ops = vec![
             HostOp::Register { genesis: meta, cert: vec![3; 50] },

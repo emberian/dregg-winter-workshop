@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.VaultRefine
+import Dreggference.Evm.Zku1SemVmVerifier
 
 /-!
 # `emit-dreggfi-evm`: Lean-Emitted Cancun EVM Runtime Bytecode Artifacts
@@ -11,6 +12,10 @@ for every single-source DreggFi EVM contract (`dreggFiArtifacts`, enumerated in 
 
 Each `.bin` is the `code` for which `VaultRefine` proves `emberian/jaune` refinement:
 `(Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) = (EvmProg.eval prog f.message.context s >>= Jaune.settle f)`.
+`extraArtifacts` carry their own refinement theorem (`Zku1.zku1Prog_refines`).
+
+`lake exe emit-dreggfi-evm [outDir] --only <Name>` emits one contract and rewrites only its
+`MANIFEST.txt` line.
 -/
 
 open Dreggference.Evm
@@ -34,13 +39,40 @@ def emitOne (outDir : System.FilePath) (name : String) (prog : EvmProg) : IO Str
     IO.println s!"{name}: {code.size} B runtime (EIP-170 cap {maxCodeSize}, peakStack={progMaxStackDepth prog}) keccak256=0x{digest}"
     return s!"{name}.bin {code.size} 0x{digest}"
 
+/-- Contracts emitted with `dreggFiArtifacts` that are not in `VaultRefine`'s list. -/
+def extraArtifacts : List (String × EvmProg) := [("Zku1SemVmVerifier", Zku1.zku1Prog)]
+
+def manifestHeader : String :=
+  "# Lean-emitted runtime bytecode (Dreggference.Evm.EmitMain); name size keccak256"
+
+/-- `--only <Name>` and the remaining arguments. -/
+def splitOnly : List String → Option String × List String
+  | "--only" :: n :: rest => let (_, r) := splitOnly rest; (some n, r)
+  | a :: rest => let (o, r) := splitOnly rest; (o, a :: r)
+  | [] => (none, [])
+
 def main (args : List String) : IO UInt32 := do
-  let outDir : System.FilePath := (args.head?.getD "../evm/artifacts")
+  let (only, rest) := splitOnly args
+  let outDir : System.FilePath := (rest.head?.getD "../evm/artifacts")
   IO.FS.createDirAll outDir
-  let mut lines : Array String := #[]
-  for (name, prog) in dreggFiArtifacts do
-    lines := lines.push (← emitOne outDir name prog)
-  IO.FS.writeFile (outDir / "MANIFEST.txt")
-    ("# Lean-emitted runtime bytecode (Dreggference.Evm.EmitMain); name size keccak256\n" ++
-      String.intercalate "\n" lines.toList ++ "\n")
+  let all := dreggFiArtifacts ++ extraArtifacts
+  match only with
+  | none =>
+    let mut lines : Array String := #[]
+    for (name, prog) in all do
+      lines := lines.push (← emitOne outDir name prog)
+    IO.FS.writeFile (outDir / "MANIFEST.txt")
+      (manifestHeader ++ "\n" ++ String.intercalate "\n" lines.toList ++ "\n")
+  | some n =>
+    match all.find? (·.1 == n) with
+    | none => throw (IO.userError s!"--only {n}: no such artifact")
+    | some (name, prog) =>
+      let line ← emitOne outDir name prog
+      let path := outDir / "MANIFEST.txt"
+      let old ← if ← path.pathExists then IO.FS.readFile path else pure (manifestHeader ++ "\n")
+      let ls := (old.splitOn "\n").filter (· ≠ "")
+      let key := s!"{name}.bin "
+      let ls := if ls.any (·.startsWith key) then ls.map (fun l => if l.startsWith key then line else l)
+        else ls ++ [line]
+      IO.FS.writeFile path (String.intercalate "\n" ls ++ "\n")
   return 0

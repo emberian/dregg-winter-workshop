@@ -13,7 +13,7 @@
 
 use dsig_field::Field;
 use dsig_field::keccak::{
-    DOMAIN_LEAF, Sponge, State, hash_addressed_node48, hash_addressed_nodes48_batch,
+    DOMAIN_LEAF, Sponge, State, hash_addressed_nodes48_batch,
     keccak_p12_batch,
 };
 use dsig_field::par;
@@ -29,38 +29,9 @@ pub const BIN_DIGEST_BYTES: usize = dsig_field::keccak::DIGEST48_BYTES;
 /// A digest of the binary proof system's Merkle trees.
 pub type BinDigest = [u8; BIN_DIGEST_BYTES];
 
-/// Pack `(tree, index)` into the single trailing `u64` leaf-address word `(tree << 56) | index`.
-#[inline(always)]
-pub const fn bin_leaf_addr(tree: u64, index: u64) -> u64 {
-    assert!(tree < 256 && index < (1u64 << 56), "binary Merkle leaf address out of range");
-    (tree << 56) | index
-}
-
-/// The binary system's addressed node hash at `level >= 1`:
-/// `TurboSHAKE256(left | right | le64(tree) | le64(level) | le64(index), DOMAIN_NODE, 48)`.
-#[inline]
-pub fn bin_hash_node(
-    tree: u64,
-    level: u32,
-    index: u64,
-    left: &BinDigest,
-    right: &BinDigest,
-) -> BinDigest {
-    debug_assert!(level >= 1, "internal Merkle node level must be >= 1");
-    hash_addressed_node48(tree, level, index, left, right)
-}
-
-/// The binary system's addressed leaf hash of a byte string:
-/// `TurboSHAKE256(bytes | le64((tree << 56) | index), DOMAIN_LEAF, 48)`.
-#[inline]
-pub fn bin_hash_leaf(tree: u64, index: u64, bytes: &[u8]) -> BinDigest {
-    let mut sponge = Sponge::new(12);
-    sponge.absorb(bytes);
-    sponge.absorb_u64(bin_leaf_addr(tree, index));
-    let mut out = [0u8; BIN_DIGEST_BYTES];
-    sponge.finalize_into(DOMAIN_LEAF, &mut out);
-    out
-}
+/// The allocation-free leaf address, node, leaf and path hashes live in `dsig_field::binmerkle`,
+/// shared with no_std verifiers.
+pub use dsig_field::binmerkle::{bin_climb_path, bin_hash_leaf, bin_hash_node, bin_leaf_addr};
 
 /// The binary system's addressed leaf hash over a slice of field elements:
 /// `TurboSHAKE256(field_bytes | le64((tree << 56) | index), DOMAIN_LEAF, 48)`.
@@ -258,23 +229,6 @@ pub fn bin_root_from_opening(
         cur_level += 1;
     }
     sib.next().is_none().then_some(level[0].1)
-}
-
-/// The node above leaf `index` of stage `tree` that `path` (its siblings from level 0 up) climbs
-/// to: step `step` (`0 <= step < path.len()`) hashes the parent at `level = step + 1` and
-/// horizontal index `index >> (step + 1)`.
-pub fn bin_climb_path(tree: u64, index: usize, leaf: BinDigest, path: &[BinDigest]) -> BinDigest {
-    let mut node = leaf;
-    for (step, sibling) in path.iter().enumerate() {
-        let lvl = (step + 1) as u32;
-        let parent_idx = (index >> (step + 1)) as u64;
-        node = if (index >> step) & 1 == 0 {
-            bin_hash_node(tree, lvl, parent_idx, &node, sibling)
-        } else {
-            bin_hash_node(tree, lvl, parent_idx, sibling, &node)
-        };
-    }
-    node
 }
 
 /// Hash the `2^c` canopy digests (at depth `c <= height` below the root, i.e. height `height - c`

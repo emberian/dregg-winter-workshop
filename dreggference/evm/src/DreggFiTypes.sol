@@ -823,10 +823,31 @@ interface IDreggPortal {
     error IntentNotOpen();
     error IntentNotYetExpired();
     error OfferSafetyFloorViolated();
+    error SpineRootMismatch();
+
+    event SpineTipRotated(
+        uint64 indexed nextEra,
+        bytes32 indexed prevStateRoot,
+        bytes32 indexed nextStateRoot,
+        uint64 prevEra,
+        bytes32 batchDaRoot,
+        bytes32 outboxRoot,
+        uint128 reserveDelta
+    );
 
     function initialize(bytes32 portalId, address proofVerifier, bytes32 vkKernel, uint64 startEra) external;
     function depositPortalEth() external payable;
     function executeAnchorcall(AnchorcallFrameEvm calldata frame, bytes calldata proof) external;
+    function rotateSpineTip(
+        uint64 nextEra,
+        bytes32 nextStateRoot,
+        bytes32 nextGapRoot,
+        bytes32 nextWheelRoot,
+        bytes32 batchDaRoot,
+        bytes32 outboxRoot,
+        uint128 reserveDelta,
+        bytes calldata proof
+    ) external;
     function powercallConsumePort(
         bytes32 classOrBookId,
         bytes32 expectedPublicCtxHash,
@@ -854,6 +875,8 @@ interface IDreggPortal {
     function vkKernel() external view returns (bytes32);
     function currentEra() external view returns (uint64);
     function stateRoot() external view returns (bytes32);
+    function eternalGapRoot() external view returns (bytes32);
+    function mortalWheelRoot() external view returns (bytes32);
     function ethReserve() external view returns (uint128);
     function nextSoonId() external view returns (uint64);
     function nullifiers(bytes32 nf) external view returns (bool);

@@ -549,7 +549,7 @@ def demoController : PrincipalId := 7#64
 def demoClass : MetaState where
   vk := demoHonestDigest
   floorSpec := demoFloorDigest
-  upgradePolicy := ⟨demoController⟩
+  upgradePolicy := { controller := demoController }
   defaultDomain := some .localPeer
   minConservationGrade := .immediateZk
   transferHook := none

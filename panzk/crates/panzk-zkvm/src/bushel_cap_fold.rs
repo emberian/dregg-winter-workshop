@@ -296,6 +296,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         }
     }
 

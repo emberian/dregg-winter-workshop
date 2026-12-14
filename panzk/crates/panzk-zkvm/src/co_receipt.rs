@@ -2994,6 +2994,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let mut host = BushelHost::new(
             MacKeyring::new(),
@@ -3224,6 +3226,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let sign = |caller: PrincipalId, target: (BushelId, InstanceId), seq: u64, op: HostOp| {
             let mut c = SignedCall {
@@ -3509,6 +3513,8 @@ mod tests {
             method_table,
             layout: [2u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let root_meta = MetaState {
             vk: table_digest(&[]),
@@ -3520,6 +3526,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let mut host = BushelHost::new(
             k.clone(),
@@ -3744,6 +3752,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let mut host = BushelHost::new(MacKeyring::new(), AcceptFloor, meta, AnchorView { root_era: 0, now_era: 0 });
         let before = host.log().len();

@@ -16,6 +16,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod binmerkle;
 #[cfg(feature = "alloc")]
 pub mod dcbor;
 pub mod duplex;

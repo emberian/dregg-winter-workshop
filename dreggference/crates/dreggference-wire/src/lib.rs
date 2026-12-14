@@ -37,6 +37,7 @@ pub mod scan_slash;
 pub mod spine_outbox;
 pub mod spine_vault;
 pub mod tab_escrow;
+pub mod zku1_sub;
 
 /// The shared `PayWord` tick / voucher core (`DTIK0001` / `DVCH0001`, single-block `Keccak-256`).
 pub use dregg_tab as tab_voucher;

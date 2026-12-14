@@ -258,6 +258,7 @@ struct WibeEscrowRecord {
     l1_anchor_64b_hex: String,
     wibe_ct_b64: String,
     claimed: bool,
+    /// Spine-tree indices of the sweep outputs (`ledger.spine_leaves`).
     claimed_leaf_indices: Vec<u32>,
 }
 
@@ -332,6 +333,15 @@ struct PersistedLedger {
     flappy_bounties: Vec<PersistedFlappyBountyEscrow>,
     #[serde(default)]
     flappy_claimed_nullifiers_hex: Vec<String>,
+    /// Commitments the daemon settles outside `DRGPOOL5`: outputs asserted onto `ZkSpineVault`
+    /// (`ASSERT_SPINE_TIP`) and daemon-local settlements with no on-chain insert (Dark CoW netting,
+    /// `pqtlsn` fiat escrows and proceeds). Indexed in the spine tree, never in `leaves`, which
+    /// stays leaf-for-leaf equal to `DRGPOOL5`.
+    #[serde(default)]
+    spine_leaves: Vec<LeafEntry>,
+    /// `DRGDISC2` memos for `spine_leaves`; the leaf indices sealed inside refer to the spine tree.
+    #[serde(default)]
+    spine_drgdisc2_memos_b64: Vec<String>,
 }
 
 impl Default for PersistedLedger {
@@ -352,6 +362,8 @@ impl Default for PersistedLedger {
             onion_worker_replay_entries: Vec::new(),
             flappy_bounties: Vec::new(),
             flappy_claimed_nullifiers_hex: Vec::new(),
+            spine_leaves: Vec::new(),
+            spine_drgdisc2_memos_b64: Vec::new(),
         }
     }
 }
@@ -745,6 +757,182 @@ impl StapledAiModel {
     }
 }
 
+/// Which note-commitment tree a leaf lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeafTree {
+    /// The on-chain `DRGPOOL5` `Pool5State` tree, mirrored by `DaemonState::tree`.
+    Pool5L1,
+    /// Everything settled outside `DRGPOOL5` (spine-asserted or daemon-local), mirrored by
+    /// `DaemonState::spine`.
+    LayerlessSpine,
+}
+
+impl LeafTree {
+    fn as_str(self) -> &'static str {
+        match self {
+            LeafTree::Pool5L1 => "pool5_l1",
+            LeafTree::LayerlessSpine => "layerless_spine",
+        }
+    }
+}
+
+/// Settlement route of a relayed `Pool5JoinSplit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinSplitSettlement {
+    /// `ASSERT_SPINE_TIP` on `ZkSpineVault`; outputs go to the spine tree.
+    LayerlessSpine,
+    /// `EXECUTE_POOL5_JOINSPLIT` on `DRGPOOL5`; outputs are inserted on-chain.
+    DirectL1,
+}
+
+impl JoinSplitSettlement {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "layerless_spine" => Some(Self::LayerlessSpine),
+            "direct_l1" => Some(Self::DirectL1),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LayerlessSpine => "layerless_spine",
+            Self::DirectL1 => "direct_l1",
+        }
+    }
+
+    fn output_tree(self) -> LeafTree {
+        match self {
+            Self::LayerlessSpine => LeafTree::LayerlessSpine,
+            Self::DirectL1 => LeafTree::Pool5L1,
+        }
+    }
+
+    /// Whether inputs proven against `tree` can be spent on this route. `DRGPOOL5` only knows its
+    /// own roots, so direct L1 settlement can never spend a spine output.
+    fn accepts_inputs_from(self, tree: LeafTree) -> bool {
+        match self {
+            Self::LayerlessSpine => true,
+            Self::DirectL1 => tree == LeafTree::Pool5L1,
+        }
+    }
+}
+
+/// Mirror of the commitments the daemon settles outside `DRGPOOL5`: outputs asserted onto
+/// `ZkSpineVault` and daemon-local settlements (Dark CoW netting, `pqtlsn` fiat). These leaves never
+/// enter on-chain `DRGPOOL5`, so they get their own tree (indices from 0), root set, and association
+/// trees for Proof-of-Innocence. The `bad_gap` tree stays empty: sanctions name `DRGPOOL5`
+/// deposit indices.
+#[derive(Clone)]
+struct SpineLeafMirror {
+    tree: SparsePool5Tree,
+    known_roots: BTreeSet<[u8; 32]>,
+    clean_assoc: CleanAssociationTree,
+    bad_gap: BadDepositGapTree,
+}
+
+impl SpineLeafMirror {
+    /// Rebuild from the persisted `spine_leaves`, checking each recorded index.
+    fn replay(cfg: &DevnetConfig, entries: &[LeafEntry]) -> Result<Self, String> {
+        let (tree, known_roots, clean_assoc) =
+            replay_leaf_entries(cfg, entries, LeafTree::LayerlessSpine)?;
+        Ok(Self {
+            tree,
+            known_roots,
+            clean_assoc,
+            bad_gap: BadDepositGapTree::new(cfg.poi_depth).map_err(|e| format!("{e:?}"))?,
+        })
+    }
+}
+
+/// Insert `cm` into a pool tree and its clean-association tree, prechecking both capacities so a
+/// failure leaves every structure untouched. Returns `(leaf_index, new_root)`.
+fn insert_mirrored_leaf(
+    cfg: &DevnetConfig,
+    which: LeafTree,
+    tree: &mut SparsePool5Tree,
+    clean_assoc: &mut CleanAssociationTree,
+    known_roots: &mut BTreeSet<[u8; 32]>,
+    cm: [u8; 32],
+) -> Result<(u32, [u8; 32]), String> {
+    let label = which.as_str();
+    let pool_cap = 1u64 << (2 * cfg.pool_depth);
+    let poi_cap = 1u64 << (2 * cfg.poi_depth);
+    let next_idx = u64::from(tree.len());
+    if next_idx >= pool_cap {
+        return Err(format!("{label} tree full"));
+    }
+    if next_idx >= poi_cap {
+        return Err(format!(
+            "{label} clean association tree full at capacity {poi_cap} (poi_depth={})",
+            cfg.poi_depth
+        ));
+    }
+    let mut clean_clone = clean_assoc.clone();
+    clean_clone
+        .insert_clean(next_idx, cm)
+        .map_err(|e| format!("{label} clean_assoc precheck failed: {e:?}"))?;
+    let (idx, root) = tree.insert(cm).ok_or_else(|| format!("{label} tree full"))?;
+    *clean_assoc = clean_clone;
+    known_roots.insert(root);
+    Ok((idx, root))
+}
+
+/// Replay persisted leaves into a fresh tree, its root history, and its clean-association tree,
+/// rejecting a ledger whose recorded indices disagree with the replay.
+fn replay_leaf_entries(
+    cfg: &DevnetConfig,
+    entries: &[LeafEntry],
+    which: LeafTree,
+) -> Result<(SparsePool5Tree, BTreeSet<[u8; 32]>, CleanAssociationTree), String> {
+    let mut tree = SparsePool5Tree::new(cfg.pool_depth).ok_or("invalid pool_depth")?;
+    let mut known_roots = BTreeSet::new();
+    known_roots.insert(tree.root());
+    let mut clean_assoc = CleanAssociationTree::new(cfg.poi_depth).map_err(|e| format!("{e:?}"))?;
+    for entry in entries {
+        let cm = hex_decode_fixed::<32>(&entry.note_cm_hex)?;
+        let (idx, _) =
+            insert_mirrored_leaf(cfg, which, &mut tree, &mut clean_assoc, &mut known_roots, cm)
+                .map_err(|e| format!("replay {}: {e}", which.as_str()))?;
+        if idx != entry.leaf_index {
+            return Err(format!(
+                "corrupt ledger.json: {} leaf_index {} != replayed index {idx}",
+                which.as_str(),
+                entry.leaf_index
+            ));
+        }
+    }
+    Ok((tree, known_roots, clean_assoc))
+}
+
+/// Fail closed unless the local `DRGPOOL5` mirror equals the on-chain `Pool5State` exactly.
+fn check_pool5_mirror_parity<D: AsRef<[u8]>>(
+    onchain: &Pool5State<D>,
+    tree: &SparsePool5Tree,
+) -> Result<(), String> {
+    if onchain.next_leaf_index() != tree.len() || onchain.current_root() != tree.root() {
+        return Err(format!(
+            "fail-closed: local mirror (leaves={}, root={}) diverges from on-chain DRGPOOL5 (leaves={}, root={})",
+            tree.len(),
+            hex_encode(&tree.root()),
+            onchain.next_leaf_index(),
+            hex_encode(&onchain.current_root()),
+        ));
+    }
+    Ok(())
+}
+
+/// Copy of every mirror structure a settlement commit may mutate, restored wholesale when the
+/// commit or its `ledger.json` persist fails.
+struct MirrorSnapshot {
+    ledger: PersistedLedger,
+    tree: SparsePool5Tree,
+    known_roots: BTreeSet<[u8; 32]>,
+    clean_assoc: CleanAssociationTree,
+    spent_nullifiers: BTreeSet<[u8; 32]>,
+    spine: SpineLeafMirror,
+}
+
 struct DaemonState {
     state_dir: PathBuf,
     cfg: DevnetConfig,
@@ -759,6 +947,7 @@ struct DaemonState {
     spent_nullifiers: BTreeSet<[u8; 32]>,
     clean_assoc: CleanAssociationTree,
     bad_gap: BadDepositGapTree,
+    spine: SpineLeafMirror,
     oblivious_dir: ObliviousDirectory,
     spine_nft: SpineNftTree,
     spine_outbox: dreggference_sdk::spine_vault::SpineOutbox,
@@ -796,36 +985,145 @@ impl DaemonState {
             .collect();
     }
 
-    /// Atomically insert a leaf commitment into `tree`, `clean_assoc`, and `ledger.leaves`,
-    /// prechecking BOTH capacities before mutating any structure.
+    /// Atomically insert a leaf commitment into the `DRGPOOL5` mirror (`tree`, `clean_assoc`,
+    /// `known_roots`, `ledger.leaves`). Only for commitments that land in on-chain `Pool5State`.
     fn record_leaf(&mut self, cm: [u8; 32]) -> Result<(u32, [u8; 32]), String> {
-        let pool_cap = 1u64 << (2 * self.cfg.pool_depth);
-        let poi_cap = 1u64 << (2 * self.cfg.poi_depth);
-        let next_idx = u64::from(self.tree.len());
-        if next_idx >= pool_cap {
-            return Err("DRGPOOL5 tree full".to_string());
-        }
-        if next_idx >= poi_cap {
-            return Err(format!(
-                "clean association tree full at capacity {poi_cap} (poi_depth={})",
-                self.cfg.poi_depth
-            ));
-        }
-        let mut clean_clone = self.clean_assoc.clone();
-        clean_clone
-            .insert_clean(next_idx, cm)
-            .map_err(|e| format!("clean_assoc precheck failed: {e:?}"))?;
-        let (idx, root) = self
-            .tree
-            .insert(cm)
-            .ok_or_else(|| "DRGPOOL5 tree full".to_string())?;
-        self.clean_assoc = clean_clone;
-        self.known_roots.insert(root);
+        let (idx, root) = insert_mirrored_leaf(
+            &self.cfg,
+            LeafTree::Pool5L1,
+            &mut self.tree,
+            &mut self.clean_assoc,
+            &mut self.known_roots,
+            cm,
+        )?;
         self.ledger.leaves.push(LeafEntry {
             leaf_index: idx,
             note_cm_hex: hex_encode(&cm),
         });
         Ok((idx, root))
+    }
+
+    /// Atomically insert a commitment settled onto `ZkSpineVault` into the spine mirror and
+    /// `ledger.spine_leaves`, leaving the `DRGPOOL5` mirror untouched.
+    fn record_spine_leaf(&mut self, cm: [u8; 32]) -> Result<(u32, [u8; 32]), String> {
+        let spine = &mut self.spine;
+        let (idx, root) = insert_mirrored_leaf(
+            &self.cfg,
+            LeafTree::LayerlessSpine,
+            &mut spine.tree,
+            &mut spine.clean_assoc,
+            &mut spine.known_roots,
+            cm,
+        )?;
+        self.ledger.spine_leaves.push(LeafEntry {
+            leaf_index: idx,
+            note_cm_hex: hex_encode(&cm),
+        });
+        Ok((idx, root))
+    }
+
+    fn record_leaf_in(&mut self, which: LeafTree, cm: [u8; 32]) -> Result<(u32, [u8; 32]), String> {
+        match which {
+            LeafTree::Pool5L1 => self.record_leaf(cm),
+            LeafTree::LayerlessSpine => self.record_spine_leaf(cm),
+        }
+    }
+
+    /// Next insertion index of `which`.
+    fn leaf_count_of(&self, which: LeafTree) -> u32 {
+        match which {
+            LeafTree::Pool5L1 => self.tree.len(),
+            LeafTree::LayerlessSpine => self.spine.tree.len(),
+        }
+    }
+
+    /// The tree whose root history contains `pool_root`, restricted to trees `settlement` can
+    /// spend from. The `DRGPOOL5` mirror is consulted first.
+    fn joinsplit_input_tree(
+        &self,
+        pool_root: &[u8; 32],
+        settlement: JoinSplitSettlement,
+    ) -> Option<LeafTree> {
+        let found = if self.known_roots.contains(pool_root) {
+            LeafTree::Pool5L1
+        } else if self.spine.known_roots.contains(pool_root) {
+            LeafTree::LayerlessSpine
+        } else {
+            return None;
+        };
+        settlement.accepts_inputs_from(found).then_some(found)
+    }
+
+    /// Current `(clean_assoc_root, bad_gap_root)` that Proof-of-Innocence for inputs of `which`
+    /// must be proven against.
+    fn association_roots_of(&self, which: LeafTree) -> ([u8; 32], [u8; 32]) {
+        match which {
+            LeafTree::Pool5L1 => (self.clean_assoc.root(), self.bad_gap.root()),
+            LeafTree::LayerlessSpine => (self.spine.clean_assoc.root(), self.spine.bad_gap.root()),
+        }
+    }
+
+    fn snapshot_mirror(&self) -> MirrorSnapshot {
+        MirrorSnapshot {
+            ledger: self.ledger.clone(),
+            tree: self.tree.clone(),
+            known_roots: self.known_roots.clone(),
+            clean_assoc: self.clean_assoc.clone(),
+            spent_nullifiers: self.spent_nullifiers.clone(),
+            spine: self.spine.clone(),
+        }
+    }
+
+    fn restore_mirror(&mut self, snap: MirrorSnapshot) {
+        self.ledger = snap.ledger;
+        self.tree = snap.tree;
+        self.known_roots = snap.known_roots;
+        self.clean_assoc = snap.clean_assoc;
+        self.spent_nullifiers = snap.spent_nullifiers;
+        self.spine = snap.spine;
+    }
+
+    /// Record a settled JoinSplit: outputs into the tree its settlement route inserted them into,
+    /// nullifiers, discovery memos, and the tx, then persist. All-or-nothing: on any failure the
+    /// mirror is restored to its pre-call state. Returns `(out0_idx, out1_idx, output_tree_root)`.
+    fn commit_joinsplit_outputs(
+        &mut self,
+        settlement: JoinSplitSettlement,
+        stmt: &Pool5JoinSplitPublic,
+        memos_b64: Vec<String>,
+        tx_sig: &str,
+    ) -> Result<(u32, u32, [u8; 32]), String> {
+        let snap = self.snapshot_mirror();
+        let res = self.apply_joinsplit_outputs(settlement, stmt, memos_b64, tx_sig);
+        if res.is_err() {
+            self.restore_mirror(snap);
+        }
+        res
+    }
+
+    fn apply_joinsplit_outputs(
+        &mut self,
+        settlement: JoinSplitSettlement,
+        stmt: &Pool5JoinSplitPublic,
+        memos_b64: Vec<String>,
+        tx_sig: &str,
+    ) -> Result<(u32, u32, [u8; 32]), String> {
+        let out_tree = settlement.output_tree();
+        let (idx0, _) = self.record_leaf_in(out_tree, stmt.cm_out0)?;
+        let (idx1, root) = self.record_leaf_in(out_tree, stmt.cm_out1)?;
+        for nf in [stmt.nf0, stmt.nf1] {
+            if self.spent_nullifiers.insert(nf) {
+                self.ledger.spent_nullifiers_hex.push(hex_encode(&nf));
+            }
+        }
+        let memo_log = match out_tree {
+            LeafTree::Pool5L1 => &mut self.ledger.drgdisc2_memos_b64,
+            LeafTree::LayerlessSpine => &mut self.ledger.spine_drgdisc2_memos_b64,
+        };
+        memo_log.extend(memos_b64);
+        self.record_tx(tx_sig, &format!("joinsplit_{}", settlement.as_str()));
+        self.save_ledger()?;
+        Ok((idx0, idx1, root))
     }
 
     fn leaf_commitment_at(&self, idx: u32) -> Option<[u8; 32]> {
@@ -2302,6 +2600,8 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
         pool_depth,
         leaf_count,
         spine_tip_height,
+        spine_tree_root,
+        spine_leaf_count,
         clean_assoc_root,
         bad_gap_root,
         sanctioned_count,
@@ -2341,6 +2641,8 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             st.cfg.pool_depth,
             st.tree.len(),
             st.ledger.spine_tip_height,
+            st.spine.tree.root(),
+            st.spine.tree.len(),
             st.clean_assoc.root(),
             st.bad_gap.root(),
             st.ledger.sanctioned_leaves.len(),
@@ -2400,6 +2702,10 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             "pool_depth": pool_depth,
             "leaf_count": leaf_count,
             "spine_tip_height": spine_tip_height,
+            "spine_tree": {
+                "pool_root": hex_encode(&spine_tree_root),
+                "leaf_count": spine_leaf_count,
+            },
             "current_slot": current_slot_val,
             "slot_error": slot_error_val,
             "clean_assoc_root": hex_encode(&clean_assoc_root),
@@ -2435,6 +2741,86 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
     )
 }
 
+/// PoI association witness for one leaf, collected under the state lock and serialized after.
+struct AssocWitnessRaw {
+    leaf_index: u32,
+    note_cm_hex: String,
+    assoc_idx: u64,
+    clean_path: Vec<QuadStep>,
+    bad_gap_lo: u64,
+    bad_gap_hi: u64,
+    gap_slot: u64,
+    gap_path: Vec<QuadStep>,
+}
+
+/// Merkle openings and PoI witnesses for one page of a leaf tree's entries.
+struct LeafPageRaw {
+    paths: Vec<(u32, Vec<QuadStep>)>,
+    assoc: Vec<AssocWitnessRaw>,
+}
+
+fn collect_leaf_page(
+    tree: &SparsePool5Tree,
+    clean_assoc: &CleanAssociationTree,
+    bad_gap: &BadDepositGapTree,
+    entries: &[LeafEntry],
+    after: usize,
+    limit: usize,
+) -> LeafPageRaw {
+    let mut page = LeafPageRaw {
+        paths: Vec::new(),
+        assoc: Vec::new(),
+    };
+    for entry in entries.iter().skip(after.min(entries.len())).take(limit) {
+        if let Some((steps, _)) = tree.opening(entry.leaf_index) {
+            page.paths.push((entry.leaf_index, steps));
+        }
+        if let Ok(cm) = hex_decode_fixed::<32>(&entry.note_cm_hex) {
+            if let (Ok((assoc_idx, clean_path)), Ok((lo, hi, gap_slot, gap_path))) = (
+                clean_assoc.inclusion_proof(u64::from(entry.leaf_index), cm),
+                bad_gap.exclusion_proof(u64::from(entry.leaf_index)),
+            ) {
+                page.assoc.push(AssocWitnessRaw {
+                    leaf_index: entry.leaf_index,
+                    note_cm_hex: entry.note_cm_hex.clone(),
+                    assoc_idx,
+                    clean_path,
+                    bad_gap_lo: lo,
+                    bad_gap_hi: hi,
+                    gap_slot,
+                    gap_path,
+                });
+            }
+        }
+    }
+    page
+}
+
+/// `(paths, association_witnesses)` JSON for a collected page.
+fn leaf_page_json(page: LeafPageRaw) -> (Value, Value) {
+    let mut paths_map = serde_json::Map::new();
+    for (idx, steps) in page.paths {
+        paths_map.insert(idx.to_string(), quad_steps_to_json(&steps));
+    }
+    let witnesses: Vec<Value> = page
+        .assoc
+        .into_iter()
+        .map(|w| {
+            json!({
+                "deposit_leaf_idx": w.leaf_index.to_string(),
+                "note_cm": w.note_cm_hex,
+                "assoc_leaf_idx": w.assoc_idx.to_string(),
+                "clean_path": quad_steps_to_json(&w.clean_path),
+                "bad_gap_lo": w.bad_gap_lo.to_string(),
+                "bad_gap_hi": w.bad_gap_hi.to_string(),
+                "gap_slot_idx": w.gap_slot.to_string(),
+                "gap_path": quad_steps_to_json(&w.gap_path),
+            })
+        })
+        .collect();
+    (Value::Object(paths_map), Value::Array(witnesses))
+}
+
 fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (u16, Value) {
     let page_limit = limit.clamp(1, MAX_SYNC_PAGE_LIMIT);
     // Snapshot strictly the requested page slice under a short lock (`#12`, `#29`), then serialize outside!
@@ -2463,44 +2849,42 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
         rabe_page,
         escrows_page,
         nfs_page,
-        paths_raw,
-        assoc_raw,
+        l1_page,
+        spine_page,
+        spine_memos_page,
+        spine_tree_root,
+        spine_leaf_count,
+        spine_clean_root,
+        spine_bad_root,
         has_more,
     ) = {
         let st = state.lock().unwrap();
-        let leaf_slice: Vec<LeafEntry> = st
+        let l1_page = collect_leaf_page(
+            &st.tree,
+            &st.clean_assoc,
+            &st.bad_gap,
+            &st.ledger.leaves,
+            after,
+            page_limit,
+        );
+        // Spine outputs are opened against the spine tree and its own association trees; their
+        // indices collide with `DRGPOOL5` indices, so they are served in a separate section.
+        let spine_page = collect_leaf_page(
+            &st.spine.tree,
+            &st.spine.clean_assoc,
+            &st.spine.bad_gap,
+            &st.ledger.spine_leaves,
+            after,
+            page_limit,
+        );
+        let spine_memos_page: Vec<String> = st
             .ledger
-            .leaves
+            .spine_drgdisc2_memos_b64
             .iter()
-            .skip(after.min(st.ledger.leaves.len()))
+            .skip(after.min(st.ledger.spine_drgdisc2_memos_b64.len()))
             .take(page_limit)
             .cloned()
             .collect();
-        let mut paths_raw = Vec::with_capacity(leaf_slice.len());
-        let mut assoc_raw = Vec::with_capacity(leaf_slice.len());
-        for entry in &leaf_slice {
-            if let Some((steps, _)) = st.tree.opening(entry.leaf_index) {
-                paths_raw.push((entry.leaf_index, steps));
-            }
-            if let Ok(cm) = hex_decode_fixed::<32>(&entry.note_cm_hex) {
-                if let (Ok((assoc_idx, clean_path)), Ok((lo, hi, gap_slot, gap_path))) = (
-                    st.clean_assoc
-                        .inclusion_proof(u64::from(entry.leaf_index), cm),
-                    st.bad_gap.exclusion_proof(u64::from(entry.leaf_index)),
-                ) {
-                    assoc_raw.push((
-                        entry.leaf_index,
-                        entry.note_cm_hex.clone(),
-                        assoc_idx,
-                        clean_path,
-                        lo,
-                        hi,
-                        gap_slot,
-                        gap_path,
-                    ));
-                }
-            }
-        }
         let memos_page: Vec<String> = st
             .ledger
             .drgdisc2_memos_b64
@@ -2540,7 +2924,9 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
             .max(st.ledger.drgdisc2_memos_b64.len())
             .max(st.ledger.drgrabe1_memos_b64.len())
             .max(st.ledger.wibe_escrows.len())
-            .max(st.ledger.spent_nullifiers_hex.len());
+            .max(st.ledger.spent_nullifiers_hex.len())
+            .max(st.ledger.spine_leaves.len())
+            .max(st.ledger.spine_drgdisc2_memos_b64.len());
         let has_more = after.saturating_add(page_limit) < max_len;
         (
             st.tree.root(),
@@ -2567,33 +2953,19 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
             rabe_page,
             escrows_page,
             nfs_page,
-            paths_raw,
-            assoc_raw,
+            l1_page,
+            spine_page,
+            spine_memos_page,
+            st.spine.tree.root(),
+            st.spine.tree.len(),
+            st.spine.clean_assoc.root(),
+            st.spine.bad_gap.root(),
             has_more,
         )
     };
 
-    let mut paths_map = serde_json::Map::new();
-    for (idx, steps) in paths_raw {
-        paths_map.insert(idx.to_string(), quad_steps_to_json(&steps));
-    }
-    let assoc_witnesses: Vec<Value> = assoc_raw
-        .into_iter()
-        .map(
-            |(leaf_idx, note_cm_hex, assoc_idx, clean_path, lo, hi, gap_slot, gap_path)| {
-                json!({
-                    "deposit_leaf_idx": leaf_idx.to_string(),
-                    "note_cm": note_cm_hex,
-                    "assoc_leaf_idx": assoc_idx.to_string(),
-                    "clean_path": quad_steps_to_json(&clean_path),
-                    "bad_gap_lo": lo.to_string(),
-                    "bad_gap_hi": hi.to_string(),
-                    "gap_slot_idx": gap_slot.to_string(),
-                    "gap_path": quad_steps_to_json(&gap_path),
-                })
-            },
-        )
-        .collect();
+    let (paths_json, assoc_witnesses) = leaf_page_json(l1_page);
+    let (spine_paths_json, spine_assoc_witnesses) = leaf_page_json(spine_page);
     (
         200,
         json!({
@@ -2635,9 +3007,18 @@ fn handle_sync(state: &Arc<Mutex<DaemonState>>, after: usize, limit: usize) -> (
             "drgdisc2_memos": memos_page,
             "drgrabe1_memos": rabe_page,
             "wibe_escrows": escrows_page,
-            "paths": Value::Object(paths_map),
+            "paths": paths_json,
             "spent_nullifiers": nfs_page,
             "association_witnesses": assoc_witnesses,
+            "spine_tree": {
+                "pool_root": hex_encode(&spine_tree_root),
+                "leaf_count": spine_leaf_count,
+                "clean_assoc_root": hex_encode(&spine_clean_root),
+                "bad_gap_root": hex_encode(&spine_bad_root),
+                "paths": spine_paths_json,
+                "association_witnesses": spine_assoc_witnesses,
+                "drgdisc2_memos": spine_memos_page,
+            },
         }),
     )
 }
@@ -3193,14 +3574,12 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
                         let peer_proc_cm = peer_proceeds.commitment();
 
                         // Atomic mirror commit: snapshot before mutating!
-                        let ledger_snap = st.ledger.clone();
-                        let tree_snap = st.tree.clone();
-                        let clean_snap = st.clean_assoc.clone();
-                        let roots_snap = st.known_roots.clone();
-                        let nfs_snap = st.spent_nullifiers.clone();
+                        let mirror_snap = st.snapshot_mirror();
+                        // Netting settles inside the daemon with no on-chain insert, so the
+                        // proceeds go to the spine mirror and `DRGPOOL5` parity is untouched.
                         let commit_res = (|| -> Result<(u32, u32, String, String), String> {
-                            let (my_idx, _) = st.record_leaf(my_proc_cm)?;
-                            let (peer_idx, _) = st.record_leaf(peer_proc_cm)?;
+                            let (my_idx, _) = st.record_spine_leaf(my_proc_cm)?;
+                            let (peer_idx, _) = st.record_spine_leaf(peer_proc_cm)?;
                             let mut s1 = [0u8; 32];
                             let mut s2 = [0u8; 32];
                             OsRng.fill_bytes(&mut s1);
@@ -3234,8 +3613,8 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
                                     st.ledger.spent_nullifiers_hex.push(hex_encode(nf_item));
                                 }
                             }
-                            st.ledger.drgdisc2_memos_b64.push(m1_b64.clone());
-                            st.ledger.drgdisc2_memos_b64.push(m2_b64.clone());
+                            st.ledger.spine_drgdisc2_memos_b64.push(m1_b64.clone());
+                            st.ledger.spine_drgdisc2_memos_b64.push(m2_b64.clone());
                             st.dark_cow_book.remove(pos);
                             st.save_ledger()?;
                             Ok((my_idx, peer_idx, m1_b64, m2_b64))
@@ -3252,6 +3631,7 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
                                         "sold_amount": netted_sell.to_string(),
                                         "buy_delivered": netted_buy.to_string(),
                                         "buy_proceeds_cm": hex_encode(&my_proc_cm),
+                                        "output_tree": LeafTree::LayerlessSpine.as_str(),
                                         "proceeds_leaf_index": my_idx.to_string(),
                                         "peer_proceeds_cm": hex_encode(&peer_proc_cm),
                                         "peer_proceeds_leaf_index": peer_idx.to_string(),
@@ -3261,11 +3641,7 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
                                 );
                             }
                             Err(e) => {
-                                st.ledger = ledger_snap;
-                                st.tree = tree_snap;
-                                st.clean_assoc = clean_snap;
-                                st.known_roots = roots_snap;
-                                st.spent_nullifiers = nfs_snap;
+                                st.restore_mirror(mirror_snap);
                                 return (500, json!({"error": format!("Dark CoW atomic commit failed: {e}")}));
                             }
                         }
@@ -3721,13 +4097,15 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
         },
         None => [0u8; 32],
     };
-    let settlement_mode = body
-        .get("settlement_mode")
-        .and_then(Value::as_str)
-        .unwrap_or("layerless_spine");
-    if settlement_mode != "layerless_spine" && settlement_mode != "direct_l1" {
-        return (400, json!({"error": "settlement_mode must be layerless_spine or direct_l1"}));
-    }
+    let settlement = match JoinSplitSettlement::parse(
+        body.get("settlement_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("layerless_spine"),
+    ) {
+        Some(s) => s,
+        None => return (400, json!({"error": "settlement_mode must be layerless_spine or direct_l1"})),
+    };
+    let output_tree = settlement.output_tree();
 
     let target_chain_scope_override = match body.get("target_chain_scope").and_then(Value::as_str) {
         Some(s) => match hex_decode_fixed::<32>(s) {
@@ -3748,18 +4126,20 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
             json!({"error": format!("joinsplit security_tier {tier:?} below daemon minimum {:?}", st.min_tier)}),
         );
     }
-    // Require explicit exact `expected_leaf_index` (`#8`)!
+    // Require explicit exact `expected_leaf_index` (`#8`) of the tree the outputs will land in:
+    // the sealed memos name these indices, so a spine output's index is a spine-tree index.
     let exp_leaf = match getu64(body, "expected_leaf_index") {
         Ok(v) => v,
         Err(_) => return (400, json!({"error": "missing required expected_leaf_index"})),
     };
-    if exp_leaf != u64::from(st.tree.len()) {
+    let out_leaf_count = st.leaf_count_of(output_tree);
+    if exp_leaf != u64::from(out_leaf_count) {
         return (
             409,
             json!({
                 "error": format!(
-                    "stale expected_leaf_index {exp_leaf}; current leaf_count is {} — resync and re-seal memos",
-                    st.tree.len()
+                    "stale expected_leaf_index {exp_leaf}; current {} leaf_count is {out_leaf_count} — resync and re-seal memos",
+                    output_tree.as_str()
                 )
             }),
         );
@@ -3768,9 +4148,18 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
     if stmt.pool_scope != pool_scope {
         return (400, json!({"error": "joinsplit pool_scope mismatch"}));
     }
-    if !st.known_roots.contains(&stmt.pool_root) {
-        return (400, json!({"error": "joinsplit references unknown pool_root"}));
-    }
+    let input_tree = match st.joinsplit_input_tree(&stmt.pool_root, settlement) {
+        Some(t) => t,
+        None => {
+            return (
+                400,
+                json!({"error": format!(
+                    "joinsplit references unknown pool_root for settlement_mode {}",
+                    settlement.as_str()
+                )}),
+            );
+        }
+    };
     if stmt.nf0 == stmt.nf1 {
         return (400, json!({"error": "duplicate nullifiers nf0 == nf1"}));
     }
@@ -3823,8 +4212,7 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
         }
     };
     let expected_links = [stmt.poi_link_commit0, stmt.poi_link_commit1];
-    let expected_clean_root = st.clean_assoc.root();
-    let expected_bad_root = st.bad_gap.root();
+    let (expected_clean_root, expected_bad_root) = st.association_roots_of(input_tree);
     for (idx, item) in arr.iter().enumerate() {
         let p_depth = item
             .get("depth")
@@ -3924,7 +4312,7 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
     let pool_id = hex_decode_fixed::<32>(&st.cfg.pool_id_hex).unwrap();
     let relayer_copy = st.relayer.insecure_clone();
 
-    let tx_sig = if settlement_mode == "layerless_spine" {
+    let tx_sig = if settlement == JoinSplitSettlement::LayerlessSpine {
         let spine_vault_addr = Address::from_str(&st.cfg.spine_vault_pda).unwrap();
         let vault_raw = match st.rpc.get_account_data(&spine_vault_addr) {
             Ok(Some(d)) => d,
@@ -4069,34 +4457,13 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
     };
 
     // Commit nullifiers, output commitments, and discovery memos atomically and check persistence (`#11`)!
-    let ledger_snap = st.ledger.clone();
-    let tree_snap = st.tree.clone();
-    let clean_snap = st.clean_assoc.clone();
-    let roots_snap = st.known_roots.clone();
-    let nfs_snap = st.spent_nullifiers.clone();
-    let commit_res = (|| -> Result<(), String> {
-        st.record_leaf(stmt.cm_out0)?;
-        st.record_leaf(stmt.cm_out1)?;
-        if st.spent_nullifiers.insert(stmt.nf0) {
-            st.ledger.spent_nullifiers_hex.push(hex_encode(&stmt.nf0));
-        }
-        if st.spent_nullifiers.insert(stmt.nf1) {
-            st.ledger.spent_nullifiers_hex.push(hex_encode(&stmt.nf1));
-        }
-        for m in memos_b64 {
-            st.ledger.drgdisc2_memos_b64.push(m);
-        }
-        st.record_tx(&tx_sig, &format!("joinsplit_{settlement_mode}"));
-        st.save_ledger()
-    })();
-    if let Err(e) = commit_res {
-        st.ledger = ledger_snap;
-        st.tree = tree_snap;
-        st.clean_assoc = clean_snap;
-        st.known_roots = roots_snap;
-        st.spent_nullifiers = nfs_snap;
-        return (500, json!({"error": format!("post-settlement mirror commit/persist failed: {e}")}));
-    }
+    let (out0_idx, out1_idx, output_root) =
+        match st.commit_joinsplit_outputs(settlement, &stmt, memos_b64, &tx_sig) {
+            Ok(v) => v,
+            Err(e) => {
+                return (500, json!({"error": format!("post-settlement mirror commit/persist failed: {e}")}));
+            }
+        };
 
     (
         200,
@@ -4104,7 +4471,11 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
             "tx_signature": tx_sig,
             "explorer_url": explorer_url(&tx_sig),
             "poi_verified": poi_verified,
-            "settlement_mode": settlement_mode,
+            "settlement_mode": settlement.as_str(),
+            "output_tree": output_tree.as_str(),
+            "out0_leaf_index": out0_idx.to_string(),
+            "out1_leaf_index": out1_idx.to_string(),
+            "output_tree_root": hex_encode(&output_root),
         }),
     )
 }
@@ -4537,9 +4908,21 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     if terms.sell_mint != asset_mint {
         return (400, json!({"error": "escrow terms.sell_mint does not match asset"}));
     }
-    let (leaf_idx, pool_root) = match st.record_leaf(escrow_id) {
+    if st.fiat_escrows.contains_key(&escrow_id) {
+        return (409, json!({"error": "fiat escrow already registered"}));
+    }
+    // Registration inserts nothing into `DRGPOOL5`: the escrow note lives in the spine mirror,
+    // where the pqtlsn settlement later consumes it.
+    let mirror_snap = st.snapshot_mirror();
+    let (leaf_idx, escrow_tree_root) = match st.record_spine_leaf(escrow_id).and_then(|v| {
+        st.save_ledger()?;
+        Ok(v)
+    }) {
         Ok(v) => v,
-        Err(e) => return (500, json!({"error": e})),
+        Err(e) => {
+            st.restore_mirror(mirror_snap);
+            return (500, json!({"error": format!("record/persist fiat escrow failed: {e}")}));
+        }
     };
     let context_digest = spec.context_digest(&escrow_id, &asset_mint);
     let template_digest = spec.template_digest();
@@ -4561,16 +4944,14 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             claimed: false,
         },
     );
-    if let Err(e) = st.save_ledger() {
-        return (500, json!({"error": format!("persist fiat escrow failed: {e}")}));
-    }
     (
         200,
         json!({
             "registered": true,
             "escrow_id": hex_encode(&escrow_id),
+            "escrow_tree": LeafTree::LayerlessSpine.as_str(),
             "escrow_leaf_index": leaf_idx.to_string(),
-            "pool_root": hex_encode(&pool_root),
+            "escrow_tree_root": hex_encode(&escrow_tree_root),
             "template_digest": hex_encode(&template_digest),
             "context_digest": hex_encode(&context_digest),
         }),
@@ -4784,14 +5165,13 @@ fn handle_pqtlsn_fiat_coreceipt(state: &Arc<Mutex<DaemonState>>, body: &Value) -
     );
     let proceeds_cm = proceeds_note.commitment();
 
-    let ledger_snap = st.ledger.clone();
-    let tree_snap = st.tree.clone();
-    let clean_snap = st.clean_assoc.clone();
-    let roots_snap = st.known_roots.clone();
-    let nfs_snap = st.spent_nullifiers.clone();
+    // The fiat settlement has no on-chain insert, so the proceeds go to the spine mirror. The
+    // escrow's `claimed` flag flips only after the commit below is durable, so a failed commit
+    // leaves it claimable.
+    let mirror_snap = st.snapshot_mirror();
     let replay_snap = st.fiat_replay_guard.clone();
     let commit_res = (|| -> Result<(u32, String), String> {
-        let (leaf_idx, _) = st.record_leaf(proceeds_cm)?;
+        let (leaf_idx, _) = st.record_spine_leaf(proceeds_cm)?;
         let mut memo_seed = [0u8; 32];
         OsRng.fill_bytes(&mut memo_seed);
         let memo_env = seal_pool5_discovery_memo_scoped(
@@ -4806,39 +5186,38 @@ fn handle_pqtlsn_fiat_coreceipt(state: &Arc<Mutex<DaemonState>>, body: &Value) -
         let memo_b64 = BASE64.encode(&memo_env);
         st.spent_nullifiers.insert(escrow_nf);
         st.ledger.spent_nullifiers_hex.push(hex_encode(&escrow_nf));
-        st.ledger.drgdisc2_memos_b64.push(memo_b64.clone());
+        st.ledger.spine_drgdisc2_memos_b64.push(memo_b64.clone());
         st.fiat_replay_guard
             .consume(wire_stmt.sid, wire_stmt.transcript_id)
             .map_err(|e| format!("{e:?}"))?;
         st.ledger
             .consumed_fiat_sessions
             .push((hex_encode(&wire_stmt.sid), hex_encode(&wire_stmt.transcript_id)));
-        if let Some(rec) = st.fiat_escrows.get_mut(&escrow_id) {
-            rec.claimed = true;
-        }
         st.save_ledger()?;
         Ok((leaf_idx, memo_b64))
     })();
     match commit_res {
-        Ok((leaf_idx, _memo_b64)) => (
-            200,
-            json!({
-                "settled": true,
-                "route": "pqtlsn_fiat_coreceipt",
-                "escrow_id": hex_encode(&escrow_id),
-                "asset": escrow.asset_key,
-                "amount": escrow.spec.escrow_usdc_amount.to_string(),
-                "proceeds_leaf_index": leaf_idx.to_string(),
-                "proceeds_cm": hex_encode(&proceeds_cm),
-                "commit48": hex_encode(&commit48),
-            }),
-        ),
+        Ok((leaf_idx, _memo_b64)) => {
+            if let Some(rec) = st.fiat_escrows.get_mut(&escrow_id) {
+                rec.claimed = true;
+            }
+            (
+                200,
+                json!({
+                    "settled": true,
+                    "route": "pqtlsn_fiat_coreceipt",
+                    "escrow_id": hex_encode(&escrow_id),
+                    "asset": escrow.asset_key,
+                    "amount": escrow.spec.escrow_usdc_amount.to_string(),
+                    "output_tree": LeafTree::LayerlessSpine.as_str(),
+                    "proceeds_leaf_index": leaf_idx.to_string(),
+                    "proceeds_cm": hex_encode(&proceeds_cm),
+                    "commit48": hex_encode(&commit48),
+                }),
+            )
+        }
         Err(e) => {
-            st.ledger = ledger_snap;
-            st.tree = tree_snap;
-            st.clean_assoc = clean_snap;
-            st.known_roots = roots_snap;
-            st.spent_nullifiers = nfs_snap;
+            st.restore_mirror(mirror_snap);
             st.fiat_replay_guard = replay_snap;
             (500, json!({"error": format!("atomic fiat settlement failed: {e}")}))
         }
@@ -6109,16 +6488,15 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 record_seq: 0,
             };
 
-            let ledger_snap = st.ledger.clone();
-            let tree_snap = st.tree.clone();
-            let clean_snap = st.clean_assoc.clone();
-            let roots_snap = st.known_roots.clone();
-            let nfs_snap = st.spent_nullifiers.clone();
+            let mirror_snap = st.snapshot_mirror();
             let dir_snap = st.oblivious_dir.clone();
 
+            // The sweep settles through `ASSERT_SPINE_TIP`, never `DRGPOOL5`, so its outputs belong
+            // to the spine tree (also when on-chain submission is disabled: nothing reaches
+            // `DRGPOOL5` then either).
             let commit_res = (|| -> Result<(u32, u32, [u8; 32], u64, [u8; 32]), String> {
-                let (idx0, _) = st.record_leaf(stmt.cm_out0)?;
-                let (idx1, pool_root) = st.record_leaf(stmt.cm_out1)?;
+                let (idx0, _) = st.record_spine_leaf(stmt.cm_out0)?;
+                let (idx1, spine_root) = st.record_spine_leaf(stmt.cm_out1)?;
                 let (dir_slot, dir_root) = st
                     .oblivious_dir
                     .register_wibe_graduated(
@@ -6132,9 +6510,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 st.spent_nullifiers.insert(stmt.nf1);
                 st.ledger.spent_nullifiers_hex.push(hex_encode(&stmt.nf0));
                 st.ledger.spent_nullifiers_hex.push(hex_encode(&stmt.nf1));
-                for m in memos_b64 {
-                    st.ledger.drgdisc2_memos_b64.push(m);
-                }
+                st.ledger.spine_drgdisc2_memos_b64.extend(memos_b64);
                 st.ledger.wibe_escrows[escrow_pos].claimed = true;
                 st.ledger.wibe_escrows[escrow_pos].claimed_leaf_indices = vec![idx0, idx1];
                 st.ledger.wibe_graduations.push(PersistedWibeGraduation {
@@ -6147,10 +6523,10 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                     lease_era,
                 });
                 st.save_ledger()?;
-                Ok((idx0, idx1, pool_root, dir_slot, dir_root.root_digest))
+                Ok((idx0, idx1, spine_root, dir_slot, dir_root.root_digest))
             })();
             match commit_res {
-                Ok((idx0, idx1, pool_root, dir_slot, dir_root_digest)) => (
+                Ok((idx0, idx1, spine_root, dir_slot, dir_root_digest)) => (
                     200,
                     json!({
                         "action": "sweep_and_graduate",
@@ -6162,19 +6538,16 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                         "owner_root": hex_encode(&recipient_owner_root),
                         "oblivious_directory_slot": dir_slot,
                         "oblivious_directory_root": hex_encode(&dir_root_digest),
+                        "output_tree": LeafTree::LayerlessSpine.as_str(),
                         "out0_leaf_index": idx0.to_string(),
                         "out1_leaf_index": idx1.to_string(),
-                        "pool_root": hex_encode(&pool_root),
+                        "output_tree_root": hex_encode(&spine_root),
                         "tx_signature": onchain_tx_sig,
                         "subsequent_send_mode": "DRGDISC2_0_COHORT_2126B",
                     }),
                 ),
                 Err(e) => {
-                    st.ledger = ledger_snap;
-                    st.tree = tree_snap;
-                    st.clean_assoc = clean_snap;
-                    st.known_roots = roots_snap;
-                    st.spent_nullifiers = nfs_snap;
+                    st.restore_mirror(mirror_snap);
                     st.oblivious_dir = dir_snap;
                     (500, json!({"error": format!("atomic sweep_and_graduate failed: {e}")}))
                 }
@@ -6917,42 +7290,28 @@ fn load_persisted_ledger_strict(state_dir: &Path) -> Result<PersistedLedger, Str
         .map_err(|e| format!("fail-closed: corrupt {}: {e}", path.display()))
 }
 
+/// Every in-memory structure `cmd_serve` derives from `ledger.json`.
+struct RebuiltState {
+    tree: SparsePool5Tree,
+    known_roots: BTreeSet<[u8; 32]>,
+    spent_nullifiers: BTreeSet<[u8; 32]>,
+    clean_assoc: CleanAssociationTree,
+    bad_gap: BadDepositGapTree,
+    spine: SpineLeafMirror,
+    oblivious_dir: ObliviousDirectory,
+    payword_tabs: BTreeMap<([u8; 32], [u8; 32]), PaywordTabState>,
+    fiat_replay_guard: PqTlsnFiatSessionReplayGuard,
+}
+
 fn rebuild_state_from_ledger(
     cfg: &DevnetConfig,
     ledger: &PersistedLedger,
     onion_ingress: &mut OnionBlindRelayerIngress,
-) -> Result<
-    (
-        SparsePool5Tree,
-        BTreeSet<[u8; 32]>,
-        BTreeSet<[u8; 32]>,
-        CleanAssociationTree,
-        BadDepositGapTree,
-        ObliviousDirectory,
-        BTreeMap<([u8; 32], [u8; 32]), PaywordTabState>,
-        PqTlsnFiatSessionReplayGuard,
-    ),
-    String,
-> {
-    let mut tree = SparsePool5Tree::new(cfg.pool_depth).ok_or("invalid pool_depth")?;
-    let mut known_roots = BTreeSet::new();
-    known_roots.insert(tree.root());
-    let mut clean_assoc = CleanAssociationTree::new(cfg.poi_depth).map_err(|e| format!("{e:?}"))?;
+) -> Result<RebuiltState, String> {
+    let (tree, known_roots, clean_assoc) =
+        replay_leaf_entries(cfg, &ledger.leaves, LeafTree::Pool5L1)?;
+    let spine = SpineLeafMirror::replay(cfg, &ledger.spine_leaves)?;
     let mut bad_gap = BadDepositGapTree::new(cfg.poi_depth).map_err(|e| format!("{e:?}"))?;
-    for entry in &ledger.leaves {
-        let cm = hex_decode_fixed::<32>(&entry.note_cm_hex)?;
-        let (idx, root) = tree.insert(cm).ok_or("replay tree full")?;
-        if idx != entry.leaf_index {
-            return Err(format!(
-                "corrupt ledger.json: leaf_index {} != replayed index {idx}",
-                entry.leaf_index
-            ));
-        }
-        known_roots.insert(root);
-        clean_assoc
-            .insert_clean(u64::from(idx), cm)
-            .map_err(|e| format!("{e:?}"))?;
-    }
     for &sanctioned_idx in &ledger.sanctioned_leaves {
         bad_gap
             .sanction_deposit(sanctioned_idx)
@@ -7046,16 +7405,17 @@ fn rebuild_state_from_ledger(
     }
     onion_ingress.import_worker_replay_entries(&onion_entries);
 
-    Ok((
+    Ok(RebuiltState {
         tree,
         known_roots,
         spent_nullifiers,
         clean_assoc,
         bad_gap,
+        spine,
         oblivious_dir,
         payword_tabs,
         fiat_replay_guard,
-    ))
+    })
 }
 
 fn load_or_init_admin_token(state_dir: &Path) -> Result<String, String> {
@@ -7097,16 +7457,17 @@ fn cmd_serve(
     // Fail closed if `ledger.json` exists and is corrupt/unreadable (`#11`)!
     let ledger = load_persisted_ledger_strict(state_dir)?;
     let mut onion_ingress = OnionBlindRelayerIngress::new(777);
-    let (
+    let RebuiltState {
         tree,
         known_roots,
         spent_nullifiers,
         clean_assoc,
         bad_gap,
+        spine,
         oblivious_dir,
         payword_tabs,
         fiat_replay_guard,
-    ) = rebuild_state_from_ledger(&cfg, &ledger, &mut onion_ingress)?;
+    } = rebuild_state_from_ledger(&cfg, &ledger, &mut onion_ingress)?;
 
     // Fail closed on startup if on-chain Pool5State root or leaf_count mismatches local mirror (`#11`)!
     let pool5_addr = Address::from_str(&cfg.pool5_pda).unwrap();
@@ -7116,19 +7477,13 @@ fn cmd_serve(
         .ok_or_else(|| format!("fail-closed: on-chain DRGPOOL5 {pool5_addr} account missing"))?;
     let ps = Pool5State::load(onchain_pool.as_slice())
         .ok_or_else(|| "fail-closed: on-chain DRGPOOL5 account failed Pool5State::load invariants".to_string())?;
-    if ps.next_leaf_index() != tree.len() || ps.current_root() != tree.root() {
-        return Err(format!(
-            "fail-closed: local mirror (leaves={}, root={}) diverges from on-chain DRGPOOL5 (leaves={}, root={})",
-            tree.len(),
-            hex_encode(&tree.root()),
-            ps.next_leaf_index(),
-            hex_encode(&ps.current_root()),
-        ));
-    }
+    check_pool5_mirror_parity(&ps, &tree)?;
     eprintln!(
-        "[dreggfi-devnetd] Verified EXACT on-chain DRGPOOL5 parity {pool5_addr}: leaf_count={} root={}",
+        "[dreggfi-devnetd] Verified EXACT on-chain DRGPOOL5 parity {pool5_addr}: leaf_count={} root={} | spine mirror leaf_count={} root={}",
         ps.next_leaf_index(),
-        hex_encode(&ps.current_root())
+        hex_encode(&ps.current_root()),
+        spine.tree.len(),
+        hex_encode(&spine.tree.root()),
     );
 
     let spine_vault_addr = Address::from_str(&cfg.spine_vault_pda).unwrap();
@@ -7150,6 +7505,7 @@ fn cmd_serve(
         spent_nullifiers,
         clean_assoc,
         bad_gap,
+        spine,
         oblivious_dir,
         spine_nft: SpineNftTree::new(),
         spine_outbox: dreggference_sdk::spine_vault::SpineOutbox::new(&spine_vault_addr),
@@ -7298,7 +7654,9 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
     let clean_root = hex_decode_fixed::<32>(sync["clean_assoc_root"].as_str().unwrap())?;
     let bad_root = hex_decode_fixed::<32>(sync["bad_gap_root"].as_str().unwrap())?;
     let poi_depth = sync["poi_depth"].as_u64().unwrap() as usize;
-    let leaf_count = sync["leaf_count"].as_u64().unwrap();
+    // The JoinSplit below settles on the Layerless Spine, so its outputs (and the leaf indices
+    // sealed into their memos) land in the spine tree.
+    let spine_leaf_count = sync["spine_tree"]["leaf_count"].as_u64().unwrap();
     let usdc_leaf_idx: u64 = usdc_faucet["leaf_index"].as_str().unwrap().parse().unwrap();
     let usdc_note_raw = BASE64.decode(usdc_faucet["note_preimage"].as_str().unwrap()).unwrap();
     let usdc_note = DrgPool5Note::from_preimage(usdc_note_raw.as_slice().try_into().unwrap()).unwrap();
@@ -7443,8 +7801,8 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
     let mut m_seed1 = [0u8; 32];
     OsRng.fill_bytes(&mut m_seed0);
     OsRng.fill_bytes(&mut m_seed1);
-    let env0 = seal_pool5_discovery_memo(&desc.ek_1024, &desc.dir_id, &out0, leaf_count, b"js-out0", &m_seed0).unwrap();
-    let env1 = seal_pool5_discovery_memo(&desc.ek_1024, &desc.dir_id, &out1, leaf_count + 1, b"js-out1", &m_seed1).unwrap();
+    let env0 = seal_pool5_discovery_memo(&desc.ek_1024, &desc.dir_id, &out0, spine_leaf_count, b"js-out0", &m_seed0).unwrap();
+    let env1 = seal_pool5_discovery_memo(&desc.ek_1024, &desc.dir_id, &out1, spine_leaf_count + 1, b"js-out1", &m_seed1).unwrap();
     let memo_hash = pool5_joinsplit_memo_hash(&[&env0, &env1]);
     let relayer_terms = Pool5JoinSplitRelayerTerms {
         recipient: [0u8; 32],
@@ -7560,7 +7918,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
             "settlement_mode": "layerless_spine",
             "relayer_fee": "100000",
             "public_withdraw_amount": "0",
-            "expected_leaf_index": leaf_count.to_string(),
+            "expected_leaf_index": spine_leaf_count.to_string(),
         })),
     )?;
     println!(
@@ -7806,6 +8164,7 @@ mod tests {
         let admin_token = load_or_init_admin_token(dir.path()).unwrap();
         let oblivious_dir = ObliviousDirectory::new(pool_scope, 8, 64).unwrap();
         let rpc = RpcChainClient::new(DEFAULT_RPC_URL).unwrap();
+        let spine = SpineLeafMirror::replay(&cfg, &[]).unwrap();
         let state = Arc::new(Mutex::new(DaemonState {
             state_dir: dir.path().to_path_buf(),
             cfg,
@@ -7820,6 +8179,7 @@ mod tests {
             spent_nullifiers: BTreeSet::new(),
             clean_assoc: CleanAssociationTree::new(POI_DEPTH).unwrap(),
             bad_gap: BadDepositGapTree::new(POI_DEPTH).unwrap(),
+            spine,
             oblivious_dir,
             spine_nft: SpineNftTree::new(),
             spine_outbox: dreggference_sdk::spine_vault::SpineOutbox::new(&spine_addr),
@@ -8945,6 +9305,41 @@ mod tests {
         assert_eq!(match_resp["public_amm_volume"], json!("0"));
         assert_eq!(match_resp["sold_amount"], json!("50000000"));
         assert_eq!(match_resp["buy_delivered"], json!("10000000"));
+        assert_eq!(match_resp["output_tree"], json!("layerless_spine"));
+        assert_eq!(inner_ok["body"]["output_tree"], json!("layerless_spine"));
+
+        // `DRGPOOL5` parity: the only L1 inserts in this flow are the two deposits above. The fiat
+        // escrow, the fiat proceeds, and both Dark CoW proceeds settle outside `DRGPOOL5` and land
+        // in the spine mirror, in that order.
+        let mut onchain = onchain_pool5_stand_in();
+        onchain.insert_leaf(alice_in.commitment()).unwrap();
+        onchain.insert_leaf(bob_in.commitment()).unwrap();
+        {
+            let st = state.lock().unwrap();
+            check_pool5_mirror_parity(&onchain, &st.tree).unwrap();
+            assert_eq!(st.ledger.leaves.len(), 2);
+            let spine_cms: Vec<Value> = st
+                .ledger
+                .spine_leaves
+                .iter()
+                .map(|e| json!(e.note_cm_hex))
+                .collect();
+            assert_eq!(
+                spine_cms,
+                vec![
+                    json!(fiat_escrow_id),
+                    inner_ok["body"]["proceeds_cm"].clone(),
+                    match_resp["buy_proceeds_cm"].clone(),
+                    match_resp["peer_proceeds_cm"].clone(),
+                ]
+            );
+            assert_eq!(inner_ok["body"]["proceeds_leaf_index"], json!("1"));
+            assert_eq!(match_resp["proceeds_leaf_index"], json!("2"));
+            assert_eq!(match_resp["peer_proceeds_leaf_index"], json!("3"));
+            assert_eq!(st.ledger.spine_drgdisc2_memos_b64.len(), 3);
+            assert!(st.ledger.drgdisc2_memos_b64.is_empty());
+            assert!(st.fiat_escrows[&fiat_escrow_id_bytes].claimed);
+        }
 
         // 5. `#8, #9`: Authenticated `/v1/admin/sanction` + mandatory PoI on `/v1/relay/joinsplit`!
         assert!(
@@ -9117,12 +9512,15 @@ mod tests {
         let cfg_clone = { state.lock().unwrap().cfg.clone() };
         let reloaded_ledger = load_persisted_ledger_strict(tmp.path()).unwrap();
         let mut reloaded_onion = OnionBlindRelayerIngress::new(777);
-        let (_, _, _, _, reloaded_bad_gap, _, reloaded_pw, reloaded_fiat_guard) =
+        let reloaded =
             rebuild_state_from_ledger(&cfg_clone, &reloaded_ledger, &mut reloaded_onion).unwrap();
-        assert_eq!(hex_encode(&reloaded_bad_gap.root()), expected_bad_gap_root);
-        assert!(reloaded_fiat_guard.check_fresh(&sid, &tid).is_err());
-        assert!(reloaded_pw.contains_key(&(tab_id, allow_id)));
+        assert_eq!(hex_encode(&reloaded.bad_gap.root()), expected_bad_gap_root);
+        assert!(reloaded.fiat_replay_guard.check_fresh(&sid, &tid).is_err());
+        assert!(reloaded.payword_tabs.contains_key(&(tab_id, allow_id)));
         assert!(!reloaded_onion.export_worker_replay_entries().is_empty());
+        check_pool5_mirror_parity(&onchain, &reloaded.tree).unwrap();
+        assert_eq!(reloaded.spine.tree.len(), 4);
+        assert_eq!(reloaded.spine.tree.root(), state.lock().unwrap().spine.tree.root());
     }
 
     #[test]
@@ -9330,5 +9728,183 @@ mod tests {
             &json!({"action": "claim", "proof_hex": wire_hex}),
         );
         assert_eq!(st_dup, 409);
+    }
+
+    /// Stand-in for the on-chain `DRGPOOL5` account: a real `Pool5State` that only ever sees the
+    /// inserts `DRGPOOL5` itself performs (deposits, `EXECUTE_POOL5_JOINSPLIT` outputs).
+    fn onchain_pool5_stand_in() -> Pool5State<Box<[u8]>> {
+        use dreggference_wire::anon_pool::ZK_RECEIPT_TIER_STANDARD128;
+        use dreggference_wire::pool5::Pool5Params;
+        Pool5State::new_boxed(&Pool5Params {
+            pool_id: [0x11; 32],
+            cluster_genesis: [0x33; 32],
+            verifier_program: [0x55; 32],
+            spend_vk_digest: [0x61; 32],
+            coreceipt_fill_vk_digest: [0x62; 32],
+            payword_vk_digest: [0x63; 32],
+            joinsplit_vk_digest: [0x64; 32],
+            depth: POOL_DEPTH as u8,
+            bump: 255,
+            min_security_tier: ZK_RECEIPT_TIER_STANDARD128,
+        })
+        .unwrap()
+    }
+
+    fn joinsplit_public(pool_root: [u8; 32], tag: u8, pool_scope: [u8; 32]) -> Pool5JoinSplitPublic {
+        Pool5JoinSplitPublic {
+            pool_root,
+            pool_scope,
+            nf0: [tag; 32],
+            nf1: [tag ^ 0x80; 32],
+            cm_out0: [tag.wrapping_add(1); 32],
+            cm_out1: [tag.wrapping_add(2); 32],
+            pub_asset: [0u8; 32],
+            public_withdraw_amount: 0,
+            relayer_fee: 0,
+            relayer_recipient_binding: [0u8; 32],
+            poi_link_commit0: [0u8; 32],
+            poi_link_commit1: [0u8; 32],
+        }
+    }
+
+    #[test]
+    fn layerless_spine_joinsplit_outputs_keep_pool5_parity_across_restart() {
+        let (dir, state) = test_daemon_state();
+        let mut onchain = onchain_pool5_stand_in();
+        let mut st = state.lock().unwrap();
+        let pool_scope = hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap();
+
+        // Two deposits land in DRGPOOL5 and in the L1 mirror.
+        for cm in [[0xA1u8; 32], [0xA2u8; 32]] {
+            st.record_leaf(cm).unwrap();
+            onchain.insert_leaf(cm).unwrap();
+        }
+        check_pool5_mirror_parity(&onchain, &st.tree).unwrap();
+        let l1_root = st.tree.root();
+
+        // A Layerless Spine JoinSplit spending those deposits: settled on ZkSpineVault only.
+        let spine_js = joinsplit_public(l1_root, 0x10, pool_scope);
+        assert_eq!(
+            st.joinsplit_input_tree(&l1_root, JoinSplitSettlement::LayerlessSpine),
+            Some(LeafTree::Pool5L1)
+        );
+        assert_eq!(st.leaf_count_of(LeafTree::LayerlessSpine), 0);
+        let (s0, s1, spine_root) = st
+            .commit_joinsplit_outputs(
+                JoinSplitSettlement::LayerlessSpine,
+                &spine_js,
+                vec!["c3BpbmUtbWVtby0w".into(), "c3BpbmUtbWVtby0x".into()],
+                "spine-sig",
+            )
+            .unwrap();
+        assert_eq!((s0, s1), (0, 1));
+
+        // The old behaviour (outputs appended to the L1 mirror) is exactly what tripped the
+        // startup parity rejection.
+        let mut legacy_l1 = st.tree.clone();
+        legacy_l1.insert(spine_js.cm_out0).unwrap();
+        legacy_l1.insert(spine_js.cm_out1).unwrap();
+        assert!(check_pool5_mirror_parity(&onchain, &legacy_l1).is_err());
+
+        // L1 mirror untouched; spine mirror carries the outputs, its roots, and its memos.
+        check_pool5_mirror_parity(&onchain, &st.tree).unwrap();
+        assert_eq!(st.tree.root(), l1_root);
+        assert_eq!(st.ledger.leaves.len(), 2);
+        assert_eq!(st.ledger.spine_leaves.len(), 2);
+        assert_eq!(st.ledger.spine_leaves[1].note_cm_hex, hex_encode(&spine_js.cm_out1));
+        assert_eq!(st.ledger.spine_drgdisc2_memos_b64.len(), 2);
+        assert!(st.ledger.drgdisc2_memos_b64.is_empty());
+        assert_eq!(st.spine.tree.root(), spine_root);
+        assert!(st.spine.known_roots.contains(&spine_root));
+        assert!(!st.known_roots.contains(&spine_root));
+        assert!(st.spent_nullifiers.contains(&spine_js.nf0) && st.spent_nullifiers.contains(&spine_js.nf1));
+
+        // A spine output is spendable on the spine against spine PoI roots, never on DRGPOOL5.
+        assert_eq!(
+            st.joinsplit_input_tree(&spine_root, JoinSplitSettlement::LayerlessSpine),
+            Some(LeafTree::LayerlessSpine)
+        );
+        assert_eq!(st.joinsplit_input_tree(&spine_root, JoinSplitSettlement::DirectL1), None);
+        assert_eq!(
+            st.association_roots_of(LeafTree::LayerlessSpine),
+            (st.spine.clean_assoc.root(), st.spine.bad_gap.root())
+        );
+
+        // A direct-L1 JoinSplit is inserted by DRGPOOL5 and so by the L1 mirror.
+        let l1_js = joinsplit_public(l1_root, 0x20, pool_scope);
+        let (d0, d1, l1_after) = st
+            .commit_joinsplit_outputs(JoinSplitSettlement::DirectL1, &l1_js, Vec::new(), "l1-sig")
+            .unwrap();
+        assert_eq!((d0, d1), (2, 3));
+        onchain.insert_leaf(l1_js.cm_out0).unwrap();
+        onchain.insert_leaf(l1_js.cm_out1).unwrap();
+        check_pool5_mirror_parity(&onchain, &st.tree).unwrap();
+        assert_eq!(onchain.current_root(), l1_after);
+        assert_eq!(st.spine.tree.len(), 2);
+
+        // `/v1/sync` serves spine openings from the spine tree, separately from L1 openings.
+        let spine_open0 = st.spine.tree.opening(0).unwrap().0;
+        let l1_open0 = st.tree.opening(0).unwrap().0;
+        let spine_assoc = st.spine.clean_assoc.inclusion_proof(0, spine_js.cm_out0).unwrap();
+        drop(st);
+        let (sync_st, sync) = handle_sync(&state, 0, DEFAULT_SYNC_PAGE_LIMIT);
+        assert_eq!(sync_st, 200);
+        assert_eq!(sync["leaf_count"], json!(4));
+        assert_eq!(sync["pool_root"], json!(hex_encode(&l1_after)));
+        assert_eq!(sync["paths"]["0"], quad_steps_to_json(&l1_open0));
+        let spine_sync = &sync["spine_tree"];
+        assert_eq!(spine_sync["leaf_count"], json!(2));
+        assert_eq!(spine_sync["pool_root"], json!(hex_encode(&spine_root)));
+        assert_eq!(spine_sync["paths"]["0"], quad_steps_to_json(&spine_open0));
+        assert_ne!(spine_sync["paths"]["0"], sync["paths"]["0"]);
+        assert_eq!(spine_sync["drgdisc2_memos"].as_array().unwrap().len(), 2);
+        let w0 = &spine_sync["association_witnesses"][0];
+        assert_eq!(w0["note_cm"], json!(hex_encode(&spine_js.cm_out0)));
+        assert_eq!(w0["clean_path"], quad_steps_to_json(&spine_assoc.1));
+
+        // Restart: replay `ledger.json`, then the same startup parity check `cmd_serve` runs.
+        let reloaded_ledger = load_persisted_ledger_strict(dir.path()).unwrap();
+        let cfg = state.lock().unwrap().cfg.clone();
+        let mut onion = OnionBlindRelayerIngress::new(777);
+        let rebuilt = rebuild_state_from_ledger(&cfg, &reloaded_ledger, &mut onion).unwrap();
+        check_pool5_mirror_parity(&onchain, &rebuilt.tree).unwrap();
+        assert_eq!(rebuilt.spine.tree.root(), spine_root);
+        assert!(rebuilt.spine.known_roots.contains(&spine_root));
+        assert!(!rebuilt.known_roots.contains(&spine_root));
+        assert_eq!(rebuilt.spine.clean_assoc.root(), state.lock().unwrap().spine.clean_assoc.root());
+
+        // A ledger written before `spine_leaves` existed still loads, with an empty spine mirror.
+        let mut legacy_json = serde_json::to_value(&reloaded_ledger).unwrap();
+        let obj = legacy_json.as_object_mut().unwrap();
+        obj.remove("spine_leaves");
+        obj.remove("spine_drgdisc2_memos_b64");
+        let legacy: PersistedLedger = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.spine_leaves.is_empty() && legacy.spine_drgdisc2_memos_b64.is_empty());
+    }
+
+    #[test]
+    fn failed_spine_joinsplit_commit_rolls_back_spine_and_l1_mirrors() {
+        let (dir, state) = test_daemon_state();
+        let mut st = state.lock().unwrap();
+        let pool_scope = hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap();
+        st.record_leaf([0xB1; 32]).unwrap();
+        let l1_root = st.tree.root();
+        let spine_root_before = st.spine.tree.root();
+        let ledger_before = serde_json::to_value(&st.ledger).unwrap();
+
+        // Persisting into a missing directory fails after every in-memory insert has happened.
+        st.state_dir = dir.path().join("missing");
+        let js = joinsplit_public(l1_root, 0x30, pool_scope);
+        let err = st
+            .commit_joinsplit_outputs(JoinSplitSettlement::LayerlessSpine, &js, vec!["bWVtbw==".into()], "sig")
+            .unwrap_err();
+        assert!(err.contains("ledger"), "{err}");
+
+        assert_eq!(st.spine.tree.len(), 0);
+        assert_eq!(st.spine.tree.root(), spine_root_before);
+        assert_eq!(st.spine.known_roots.len(), 1);
+        assert_eq!(st.tree.root(), l1_root);
+        assert!(!st.spent_nullifiers.contains(&js.nf0));
+        assert_eq!(serde_json::to_value(&st.ledger).unwrap(), ledger_before);
     }
 }

@@ -814,6 +814,8 @@ mod tests {
             method_table: Vec::new(),
             layout: [0u8; 50],
             layout_epoch: 0,
+            ratchet_min_drop: None,
+            current_measure: 0,
         };
         let mut h = BushelHost::new(keys.clone(), NoFloors, meta, AnchorView { root_era: 1, now_era: 1 });
         assert!(h.bind_pay_vaults(DOM));
