@@ -165,7 +165,7 @@ An *adaptor signature* (or *Point Time-Locked Contract*, PTLC) ties the validity
 
 Between 2022 and 2026, several research proposals attempted to build post-quantum witness encryption, functional encryption, and lattice adaptors on *Evasive-LWE*—a strong non-falsifiable assumption asserting that certain public auxiliary trapdoor samples leak nothing beyond what a simulator can explain. Subsequent cryptanalytic attacks dismantled multiple Evasive-LWE constructions by exploiting concrete algebraic correlations between the auxiliary trapdoors and public matrices.
 
-DreggOS avoids Evasive-LWE and all non-falsifiable lattice assumptions entirely. Both `RLWE-IPFE` and `pq_ptlc` rest solely on plain normal-form Module-LWE and Module-SIS over `Ring71`, telescoping per-hop secrets cleanly via $s_k = s_(k+1) xor delta_k$ (or $y_i = y_(i+1) + delta_i$ in `RLWE-IPFE` functional release) while redrawing per-hop magnitudes and tail noise independently so witness norms never grow with hop count ($norm(y_k)_infinity <= 2^(17)$ for every $H in NN$).
+DreggOS avoids Evasive-LWE and all non-falsifiable lattice assumptions entirely. Both `RLWE-IPFE` and `pq_ptlc` rest solely on plain normal-form Module-LWE and Module-SIS over `Ring71`, telescoping the 256-bit per-hop sign key cleanly via $s_k = s_(k+1) xor delta_k$ while redrawing per-hop magnitudes and tail noise independently so witness norms never grow with hop count ($norm(y_k)_infinity <= 2^(17)$ for every $H in NN$).
 
 == Galois rings $"GR"(2^(128), 5)$, Hensel lifting, and post-quantum standards <appC-galois-rings>
 

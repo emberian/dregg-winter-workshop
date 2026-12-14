@@ -30,6 +30,16 @@ Publication-grade landscape (`1600pt × 1000pt`) technical posters authored in p
 
 ---
 
+## 4. Whole-System Incentive-Compatible Layering (Co-Design Blueprint — Retiring Multi-Step Courts)
+
+- **Vector PDF:** [`04-ic-layering.pdf`](04-ic-layering.pdf) · **200 DPI PNG:** [`04-ic-layering.png`](04-ic-layering.png) · **Typst Source:** [`04-ic-layering.typ`](04-ic-layering.typ)
+
+*(Note: `01-tokenomics` above reflects the earlier Dreggference-only court/split poster; `04-ic-layering` maps the unified DreggOS observability-typed layering across upfront `sem_vm`/`WHIR` validity, cryptographic FHE/local-`Lair` secrecy, atomic in-band duty micro-pay, fork-resistant fee capture, and 1-tx non-interactive fault attribution with `10 / 90` payer-locked/burn slashing.)*
+
+![Whole-System Incentive-Compatible Layering](04-ic-layering.png)
+
+---
+
 ## Reproducible Build Commands (Typst `>= 0.15`)
 
 All three posters share the zero-dependency dark-editorial design primitives in [`_theme.typ`](_theme.typ). From the repository root:
