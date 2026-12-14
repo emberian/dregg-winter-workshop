@@ -2,7 +2,16 @@
 // Modeled on the seL4 Reference Manual, Project Oberon, and Isabelle/HOL manuals:
 // single-column technical manual layout, plain lucid prose, structured reference cards.
 
-#let manual-version = "Revision 1.0 (December 2026)"
+#let manual-version = "Second Edition (December 2026)"
+
+#let in-appendix = state("in-appendix", false)
+
+#let appendices(body) = {
+  in-appendix.update(true)
+  counter(heading).update(0)
+  set heading(numbering: "A.1")
+  body
+}
 
 #let apply-manual-style(doc) = {
   set page(
@@ -10,7 +19,9 @@
     margin: (x: 1.0in, top: 0.95in, bottom: 0.95in),
     numbering: "1",
     header: context {
-      if counter(page).get().first() > 1 {
+      let pg = here().page()
+      let is-opener = query(selector(heading.where(level: 1))).any(h => h.location().page() == pg)
+      if counter(page).get().first() > 1 and not is-opener {
         let hs = query(selector(heading.where(level: 1)).before(here()))
         let ch-title = if hs.len() > 0 { hs.last().body } else { [] }
         set text(size: 8.4pt, fill: luma(95))
@@ -41,8 +52,9 @@
     v(6pt)
     if it.numbering != none {
       let nums = counter(heading).at(it.location())
+      let is-app = in-appendix.at(it.location())
       text(size: 10pt, weight: "bold", tracking: 0.08em, fill: rgb("#1f4e78"))[
-        CHAPTER #nums.first()
+        #if is-app [APPENDIX #numbering("A", nums.first())] else [CHAPTER #nums.first()]
       ]
       v(2pt)
     }
@@ -86,7 +98,10 @@
       radius: 3pt,
       inset: (x: 9pt, y: 7pt),
       breakable: true,
-      text(font: "DejaVu Sans Mono", size: 8.2pt, leading: 0.52em, it),
+      {
+        set par(justify: false, leading: 0.52em)
+        text(font: "DejaVu Sans Mono", size: 8.2pt, it)
+      },
     )
   }
 
@@ -195,8 +210,8 @@
   }
 ]
 
-// Failure Mode / Refutation Tooth box
-#let tooth-box(title, body, src: none) = block(
+// Counterexample / Refuted Failure Mode box
+#let counterexample-box(title, body, src: none) = block(
   width: 100%,
   stroke: (left: 2.2pt + rgb("#8a2424")),
   fill: rgb("#fcf6f6"),
@@ -206,11 +221,25 @@
   breakable: true,
 )[
   #set text(size: 9.5pt)
-  *Failure Mode Refuted (`#tooth`) — #title.* #body
+  *Counterexample — #title.* #body
   #if src != none {
     v(-2pt)
     align(right, text(font: "DejaVu Sans Mono", size: 7.6pt, fill: luma(80))[#src])
   }
+]
+
+// Concrete Worked Example box
+#let example-box(title, body) = block(
+  width: 100%,
+  stroke: (left: 2.2pt + rgb("#7a4b1e")),
+  fill: rgb("#fdf9f3"),
+  inset: (x: 9pt, y: 6.5pt),
+  above: 0.95em,
+  below: 0.95em,
+  breakable: true,
+)[
+  #set text(size: 9.4pt)
+  *Worked Example — #title.* #body
 ]
 
 // Algorithm / Pseudocode block

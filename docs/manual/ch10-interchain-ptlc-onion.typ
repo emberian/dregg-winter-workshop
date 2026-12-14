@@ -1,32 +1,27 @@
 #import "_style.typ": *
 #import "_diagrams.typ": *
 
-= Interchain Value Crawl and Network Privacy: Unbounded-Hop PQ-PTLCs and Onion SURBs
+= Interchain transfers and onion routing <ch-interchain>
 
-Moving private value across heterogeneous blockchains (Solana, Ethereum, Layerless Spine, and external rails) exposes two distinct metadata leaks. On-chain, classical hash-locked relays (HTLCs) publish the identical preimage hash across every intermediate chain, trivially linking sender and receiver. On the network layer, submitting even a zero-knowledge proof directly from a user's IP address exposes sender identity to relayers and network observers. DreggOS closes both leaks simultaneously through *constant-norm unbounded-hop `Ring71` PQ-PTLCs* and *3-hop post-quantum onion routing with `180 B` `AffineSurbEnvelope` blind replies*.
+Moving private value across heterogeneous blockchains (Solana, Ethereum, Layerless Spine, and external rails) opens two metadata leaks. On-chain, classical hash-locked relays (HTLCs) publish the identical preimage hash across every intermediate chain, linking sender and receiver trivially. On the network layer, submitting even a zero-knowledge proof directly from a client IP address exposes sender identity to relayers and traffic observers. DreggOS closes both leaks simultaneously through *constant-norm unbounded-hop `Ring71` PQ-PTLCs* (#link(<appC-adaptors-ptlc>)[Appendix C.5]) and *3-hop post-quantum onion routing with `180 B` `AffineSurbEnvelope` blind replies*.
 
-== Why Hashlocks Link and Naive Lattice Adaptors Break
+== Why hashlocks link and naive lattice adaptors break
 
-Point Time-Locked Contracts (PTLCs) replace static hashlocks with per-hop randomized cryptographic locks so no observer watching multiple chains can correlate hop $k$ with hop $k + 1$. On elliptic curves, additive Schnorr blinding achieves this trivially, but elliptic curves collapse under quantum computers. Naive lattice PTLCs avoid fragile assumptions such as Evasive-LWE by working strictly over plain normal-form Module-SIS / Module-LWE in `Ring71`, yet break along three sharp mechanized counterexamples:
+Point Time-Locked Contracts (PTLCs) replace static hashlocks with per-hop randomized cryptographic locks so an observer watching multiple chains cannot correlate hop $k$ with hop $k + 1$. On elliptic curves, additive Schnorr blinding achieves this directly, yet elliptic curves break under quantum algorithms. Building lattice PTLCs over plain normal-form Module-SIS and Module-LWE in `Ring71` avoids fragile assumptions such as Evasive-LWE (#link(<appC-adaptors-ptlc>)[Appendix C.5]), yet naive constructions fail along three concrete counterexamples:
 
-1. *Additive hop noise ($y_k = y_(k+1) + r_k$):* Adding a fresh short secret per hop causes witness norms to grow linearly in hop count $H$, breaching every finite verification bound $B_"max"$ at $H = floor(B_"max" slash B) + 1$ (`tooth_additive_ptlc_norm_blowup`).
-2. *Two-valued sign flip ($y_k in {-2^(17), +2^(17)}^m$):* Flipping signs over a single fixed magnitude collapses directly into `{0, 1}` binary-LWE upon multiplying $Y + 2^(17) A bold(1)$ by $(2^(18))^(-1) mod p_(61)$ (`tooth_binary_sign_flip_scalar_inversion_collapse`).
-3. *Fixed-magnitude sign flip:* Preserving per-coordinate magnitudes across hops lets any passive chain observer link transactions post-settlement because $|y_k[i]| = |y_(k+1)[i]|$ holds with probability `1` instead of $1 slash B$ (`tooth_sign_only_flip_leaks_magnitude_correlation`).
+First, *additive hop noise* ($y_k = y_(k+1) + r_k$) adds a fresh short secret at every hop, causing witness norms to grow linearly in hop count $H$ and breach any finite verification bound $B_"max"$ at $H = floor(B_"max" slash B) + 1$. Second, *two-valued sign flips* ($y_k in {-2^(17), +2^(17)}^m$) over a single fixed magnitude collapse algebraically into `{0, 1}` binary-LWE upon multiplying $Y + 2^(17) A bold(1)$ by $(2^(18))^(-1) mod p_(61)$. Third, *fixed-magnitude sign flips* leave per-coordinate absolute values unchanged across hops, letting a passive observer link post-settlement transactions with probability `1` instead of $1 slash B$ because $|y_k [i]| = |y_(k+1) [i]|$.
 
-== Constant-Norm Unbounded-Hop `Ring71` PQ-PTLCs and `RLWE-IPFE`
+== Constant-norm unbounded-hop Ring71 PTLCs and RLWE-IPFE
 
-DreggOS resolves all three hazards simultaneously in `PqPtlcUnboundedHops.lean` and `pq_ptlc.rs`. Across any route of unbounded length $H in NN$, each hop $k <= H$ carries:
-- a re-randomized 256-bit sign key $s_k = s_(k+1) xor delta_k$ (telescoping secret correlation linearly along the route),
-- *fresh* per-hop magnitudes $m_k(rho_k) in [1, 2^(17)]^(256)$ derived from the hop's onion seed $rho_k$, and
-- *fresh* tail noise $u_k(rho_k) in [-2^(17), 2^(17)]^(70 m - 256)$ also derived from $rho_k$.
+DreggOS defeats all three attacks in `PqPtlcUnboundedHops.lean` and `pq_ptlc.rs`. Across any route of unbounded length $H in NN$, each hop $k <= H$ combines a re-randomized 256-bit sign key $s_k = s_(k+1) xor delta_k$ (telescoping secret correlation linearly along the path) with *fresh* per-hop magnitudes $m_k (rho_k) in [1, 2^(17)]^(256)$ and *fresh* tail noise $u_k (rho_k) in [-2^(17), 2^(17)]^(70 m - 256)$ derived from the hop's onion seed $rho_k$.
 
-Because every hop redraws both magnitudes and tail coordinates independently inside $[-2^(17), +2^(17)]$, the witness infinity norm satisfies $norm(y_k)_infinity <= 2^(17)$ for *every* hop count $H in NN$ (`ptlc_unbounded_hop_norm_const`, BKZ $beta = 548..770$ at `Standard128`), and publishing $(y_k, y_(k+1))$ on-chain post-settlement achieves exact `0` total-variation distance from two unrelated transactions (`ptlc_post_settlement_prhl_zero_loss_256`).
+Because every hop redraws both magnitudes and tail coordinates independently inside $[-2^(17), +2^(17)]$, the witness infinity norm stays bounded by $norm(y_k)_infinity <= 2^(17)$ for *every* hop count $H in NN$ (`ptlc_unbounded_hop_norm_const`, BKZ $beta = 548..770$ at `Standard128`), and publishing $(y_k, y_(k+1))$ on-chain post-settlement yields zero total-variation distance from two unrelated transactions (`ptlc_post_settlement_prhl_zero_loss_256`).
 
-Crucially, because intersection router $B_k$ knows $(delta_k, rho_k)$, $y_k$ is an exact *affine* function of the 256 sign bits $s_(k+1)$, and every coordinate decomposes linearly without any quadratic sign-magnitude gates (`ptlc_signed_bit_decomp_exact`):
+Because intermediate router $B_k$ knows $(delta_k, rho_k)$, $y_k$ is an affine function of the 256 sign bits $s_(k+1)$, and every coordinate decomposes linearly without quadratic sign-magnitude gates (`ptlc_signed_bit_decomp_exact`):
 $ y_(k+1)[i] = (2^(17) + 1) s_i + sum_(j=0)^(16) 2^j e_(i,j) - 2^(17). $
-Before forwarding lock $k + 1$, router $B_k$ checks a compact `Phi71LnpLiteZk` affine hop-link proof (`|C_71^+| > 2^(136.7)` palindromic challenges, 3 trace-dual checks $< 2^(-182)$). During backward settlement (@fig-ptlc-multihop), observing $y_(k+1)$ on the downstream chain deterministically extracts $y_k$ with zero aborts—or else outputs an explicit short Module-SIS kernel vector (`ptlc_atomic_extract_or_msis`).
+Before forwarding lock $k + 1$, router $B_k$ verifies a compact `Phi71LnpLiteZk` affine hop-link proof (`|C_71^+| > 2^(136.7)` palindromic challenges, 3 trace-dual checks $< 2^(-182)$). During backward settlement (@fig-ptlc-multihop), observing $y_(k+1)$ on the downstream chain deterministically extracts $y_k$ with zero aborts—or else yields an explicit short Module-SIS kernel vector (`ptlc_atomic_extract_or_msis`).
 
-Complementarily, `Ring71` 0-round `RLWE-IPFE` (`shipped_ipfe_profiles_noise_valid`, `rlwe_ipfe_orthogonal_kernel_prhl_zero_loss`) and tightened-box PQ adaptor signatures (`tooth_untightened_adaptor_box_leaks_witness_sign`) support non-interactive functional release, while `detect_and_clear_conservation_cycles` nets arbitrary $K$-network liquidity cycles using exact integer rate-product feasibility with zero wrapped IOU minting.
+Complementarily, `Ring71` 0-round `RLWE-IPFE` (`shipped_ipfe_profiles_noise_valid`, `rlwe_ipfe_orthogonal_kernel_prhl_zero_loss`) and tightened-box PQ adaptor signatures (closing witness-sign leakage from untightened boxes) support non-interactive functional release, while `detect_and_clear_conservation_cycles` nets arbitrary $K$-network liquidity cycles using exact integer rate-product feasibility with zero wrapped IOU minting.
 
 #figure(
   sequence-ladder(
@@ -50,48 +45,41 @@ Complementarily, `Ring71` 0-round `RLWE-IPFE` (`shipped_ipfe_profiles_noise_vali
   caption: [Multi-hop interchain `Ring71` PQ-PTLC forward-locking and reverse-secret-extraction sweep across three chains. Fresh per-hop magnitudes and tail noise keep $norm(y_k)_infinity <= 2^(17)$ constant for unbounded hop counts while making on-chain settlement transcripts unlinkable.],
 ) <fig-ptlc-multihop>
 
-== Transactional Persistence and Timeout Refund Preemption
+== Transactional persistence and timeout refund preemption
 
-Crash safety across asynchronous multi-chain hops requires both local persistence and strict global timeout separation:
-
-1. *3-Phase transactional router state (`pq_ptlc.rs`):* Every router persists each hop transition through three durable phases (`Prepare -> LockCommitted -> Settled / Refunded`) so a process crash or network partition mid-forward never loses extraction secrets `(delta_k, rho_k)` or double-commits a lock.
-2. *Global multi-chain conservation:* Across $C$ host chains plus the Layerless Spine (`InterchainConservation.lean`), `multichain_value_conserved` proves exact global supply invariance:
-   $ "totalChainReserves" + "spineTreasury" + "totalWithdrawn" = "totalDeposited". $
-3. *Two-phase interchain timeout refund preemption:* Target fills are admitted strictly while `now <= expiry` (requiring zero inspection of the origin chain), whereas origin refunds unlock strictly at `now >= expiry + gracePeriod`. This temporal gap makes simultaneous target fill and origin refund provably impossible across every reachable trace (`tooth_cannot_both_fill_target_and_refund_origin`).
+Crash safety across asynchronous multi-chain hops requires local persistence paired with non-overlapping timeout windows. Every router (`pq_ptlc.rs`) persists each hop through three durable phases (`Prepare -> LockCommitted -> Settled / Refunded`) so a process crash or network partition mid-forward never loses extraction secrets `(delta_k, rho_k)` or double-commits a lock. Across $C$ host chains plus the Layerless Spine (`InterchainConservation.lean`), `multichain_value_conserved` proves global supply invariance:
+$ "totalChainReserves" + "spineTreasury" + "totalWithdrawn" = "totalDeposited". $
+To eliminate cross-chain race conditions, target fills are admitted only while `now <= expiry` (requiring zero inspection of the origin chain), whereas origin refunds unlock only at `now >= expiry + gracePeriod`. That temporal gap makes simultaneous target fill and origin refund impossible across every reachable trace.
 
 #spec-card(
-  "Unbounded-Hop Ring71 PQ-PTLC & Interchain Conservation",
+  "Unbounded-hop Ring71 PQ-PTLC and interchain conservation",
   tag: "pq_ptlc / Ring71 (B_y = 2^17) / RLWE-IPFE",
-  purpose: [Route unlinkable atomic post-quantum payments across arbitrarily many chains with $O(1)$ per-hop norm, crash-safe persistence, and strict refund-preemption conservation.],
+  purpose: [Route unlinkable atomic post-quantum payments across arbitrarily many chains with $O(1)$ per-hop norm, crash-safe persistence, and refund-preemption conservation.],
   inputs: [Per-hop onion seed `rho_k`, sign shift `delta_k`, `Phi71LnpLiteZk` affine 18-bit hop-link proof, staggered expiry deadlines `(expiry, gracePeriod)`.],
-  outputs: [Constant-norm witnesses $norm(y_k)_infinity <= 2^(17)$, deterministic reverse extraction `y_k`, and exact cross-chain reserve conservation.],
+  outputs: [Constant-norm witnesses $norm(y_k)_infinity <= 2^(17)$, deterministic reverse extraction `y_k`, and cross-chain reserve conservation.],
   law: [(1) `ptlc_unbounded_hop_norm_const`; (2) `ptlc_post_settlement_prhl_zero_loss_256` (`0` TV distance); (3) `ptlc_atomic_extract_or_msis`; (4) `multichain_value_conserved`.],
   refusals: [Additive/binary/fixed-magnitude witness formats, failed `Phi71LnpLiteZk` hop-link check, untightened adaptor boxes, target fill past `expiry`, or origin refund before `expiry + gracePeriod`.],
   proof: [Dsig/Crypto/{PqPtlcUnboundedHops,RlweIpfeAndPqAdaptor}.lean · Dreggference/InterchainConservation.lean],
 )
 
-#tooth-box(
-  "Four Interchain PTLC Failure Modes Refuted",
-  [1. `tooth_additive_ptlc_norm_blowup`: additive hop noise breaches every finite bound $B_"max"$ after $floor(B_"max"/B) + 1$ hops.\
-  2. `tooth_binary_sign_flip_scalar_inversion_collapse`: two-valued sign flips reduce algebraically to `{0, 1}` binary-LWE.\
-  3. `tooth_sign_only_flip_leaks_magnitude_correlation`: unchanged magnitudes link adjacent hops with probability `1` post-settlement.\
-  4. `tooth_cannot_both_fill_target_and_refund_origin`: proves mutual exclusion between target fills (`now <= expiry`) and origin refunds (`now >= expiry + gracePeriod`).],
+#counterexample-box(
+  "Four interchain PTLC attacks refuted",
+  [1. *Additive hop norm blowup:* additive hop noise breaches every finite bound $B_"max"$ after $floor(B_"max"/B) + 1$ hops.\
+  2. *Binary sign-flip scalar collapse:* two-valued sign flips reduce algebraically to `{0, 1}` binary-LWE.\
+  3. *Fixed-magnitude correlation:* unchanged magnitudes link adjacent hops with probability `1` post-settlement.\
+  4. *Simultaneous fill and refund:* mutual exclusion holds between target fills (`now <= expiry`) and origin refunds (`now >= expiry + gracePeriod`).],
   src: "Dsig/Crypto/PqPtlcUnboundedHops.lean · Dreggference/InterchainConservation.lean",
 )
 
-== Post-Quantum Onion Routing and `180 B` Blind SURBs (`dregg-onion`)
+== Post-quantum onion routing and 180-byte blind reply blocks
 
-To sever client IP addresses from submitted nullifiers, swaps, and claims, DreggOS routes user traffic through `dregg-onion` (`DRGHOR03`), a 3-hop (`R_1 -> R_2 -> R_3`) post-quantum HORNET onion data plane:
+To unlink client IP addresses from submitted nullifiers, swaps, and claims, DreggOS routes client submissions through `dregg-onion` (`DRGHOR03`), a 3-hop (`R_1 -> R_2 -> R_3`) post-quantum HORNET onion data plane. Clients establish forward-secret hop keys in 1 RTT using hybrid `ML-KEM-768 + Decaf448` (`1,144 B`/hop capsule) with epoch-rotated relay keys. Stateless mode requires `0 B` per-flow relay RAM, while stateful mode uses compact `132 B` `CompactForwardPacket` headers (`tick_id[8] || cohort_id[4] || iv[12] || ahdr[108]`). Before running any `ML-KEM-768` decapsulation, relays check a `16 B` symmetric pre-screen cookie MAC and authenticate each hop with `POLYVAL` tags, blocking DoS amplification and active-tagging attacks. Inside the end-to-end encrypted worker payload (magic `"DRGON1\x01\0"`, protected by a `64`-tick sliding replay window), clients send one of four `OnionBlindRouteKind` intents—`JoinSplit` (`1`), `CoReceiptSwap` (`2`), `PqTlsnFiatCoReceipt` (`3`), or `WibeClaim` (`4`)—alongside a single-use anonymous reply ticket, exposing zero client IP or return address to the exit relayer.
 
-- *1-RTT hybrid forward-secret setup:* Clients establish forward-secret hop keys in 1 RTT using hybrid `ML-KEM-768 + Decaf448` (`1,144 B`/hop capsule) with epoch-rotated relay keys. Stateless mode requires `0 B` per-flow relay RAM; stateful mode uses compact `132 B` `CompactForwardPacket` headers (`tick_id[8] || cohort_id[4] || iv[12] || ahdr[108]`).
-- *Active-tagging immunity:* Relays verify a `16 B` symmetric pre-screen cookie MAC before performing any `ML-KEM-768` decapsulation and authenticate every hop with `POLYVAL` tags, defeating DoS amplification and active-tagging attacks.
-- *Blind relayer ingress (`/v1/onion/submit`):* Inside the end-to-end encrypted worker payload (magic `"DRGON1\x01\0"`, protected by a `64`-tick sliding replay window), clients dispatch one of four `OnionBlindRouteKind` intents—`JoinSplit` (`1`), `CoReceiptSwap` (`2`), `PqTlsnFiatCoReceipt` (`3`), or `WibeClaim` (`4`)—alongside a single-use anonymous reply ticket, exposing zero client IP or return address to the exit relayer.
+=== The 180-byte AffineSurbEnvelope
 
-=== The `180 B` 1-MAC `AffineSurbEnvelope`
+Standard Single-Use Reply Blocks (SURBs) carrying raw per-hop asymmetric headers occupy `3,892 B`, bloating directory records and relayer ingress frames. `dregg-onion` replaces raw reply blocks with a triangular affine-compiled `POLYVAL` return ticket (`AffineSurbEnvelope`), cutting wire size by `21.6x` to *`180 B`* in 1-MAC mode (or `276 B` in 2-MAC mode for `>= 128`-bit multi-attempt integrity, @fig-affine-surb-180b).
 
-Traditional Single-Use Reply Blocks (SURBs) carrying full per-hop asymmetric headers occupy `3,892 B`, bloating directory records and relayer ingress frames. `dregg-onion` replaces raw reply blocks with a triangular affine-compiled `POLYVAL` return ticket (`AffineSurbEnvelope`), cutting wire size by `21.6x` to exactly *`180 B`* in 1-MAC mode (or `276 B` in 2-MAC mode for full `>= 128`-bit multi-attempt integrity, @fig-affine-surb-180b).
-
-Each `AffineSurbEnvelope` is single-use: sealing a uniform `2,048 B` reply cell (`len_u32_le || reply_bytes || zero_pad`) consumes the envelope under a 128-bit synthetic-IV (SIV) AEAD keyed by `reply_key` (so crash-replays can never trigger a two-time pad), evaluates the triangular affine `(h_i, v_i)` `POLYVAL` tags for hops `R_3 -> R_2 -> R_1`, and rejects any degenerate all-zero `h_key` at decode time.
+Each `AffineSurbEnvelope` is single-use: sealing a uniform `2,048 B` reply cell (`len_u32_le || reply_bytes || zero_pad`) consumes the envelope under a 128-bit synthetic-IV (SIV) AEAD keyed by `reply_key` (so crash-replays never trigger a two-time pad), evaluates the triangular affine `(h_i, v_i)` `POLYVAL` tags for hops `R_3 -> R_2 -> R_1`, and rejects any degenerate all-zero `h_key` at decode time.
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -121,11 +109,11 @@ Each `AffineSurbEnvelope` is single-use: sealing a uniform `2,048 B` reply cell 
     line((15.8, h), (15.8, h + 0.1), stroke: 0.45pt + luma(90))
     content((15.8, h + 0.24), text(font: "DejaVu Sans Mono", size: 7.2pt, fill: luma(70))[180])
   }),
-  caption: [Exact byte layout of the `180 B` 1-MAC `AffineSurbEnvelope` (`hornet.rs`; `cohort_id` tail widened slightly for legibility). Three `16 B` initial hop labels (`0..48`), three `32 B` triangular `(h_i, v_i)` `POLYVAL` evaluation keys (`48..144`), a `32 B` end-to-end SIV-AEAD `reply_key` (`144..176`), and a `4 B` little-endian `cohort_id` (`176..180`) shrink anonymous return tickets by `21.6x` relative to `3,892 B` raw SURBs.],
+  caption: [Byte layout of the `180 B` 1-MAC `AffineSurbEnvelope` (`hornet.rs`; `cohort_id` tail widened slightly for legibility). Three `16 B` initial hop labels (`0..48`), three `32 B` triangular `(h_i, v_i)` `POLYVAL` evaluation keys (`48..144`), a `32 B` end-to-end SIV-AEAD `reply_key` (`144..176`), and a `4 B` little-endian `cohort_id` (`176..180`) shrink anonymous return tickets by `21.6x` relative to `3,892 B` raw SURBs.],
 ) <fig-affine-surb-180b>
 
 #spec-card(
-  "Post-Quantum Onion Ingress & 180 B AffineSurbEnvelope",
+  "Post-quantum onion ingress and 180 B AffineSurbEnvelope",
   tag: "DRGHOR03 / DRGON1\\x01\\0 / AffineSurbEnvelope (180 B | 276 B)",
   purpose: [Hide client IP addresses during gasless `JoinSplit`, `CoReceipt`, `pqtlsn` fiat settlement, and `DRGWIBE1` claims, and deliver anonymous fixed-width replies through compact single-use tickets.],
   inputs: [3-hop `CompactForwardPacket` (`132 B` hdr), hybrid `ML-KEM-768 + Decaf448` sealed worker frame, `OnionBlindRouteKind ∈ {1..4}`, and `180 B` (1-MAC) or `276 B` (2-MAC) `AffineSurbEnvelope`.],

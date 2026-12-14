@@ -1,28 +1,25 @@
 #import "_style.typ": *
 #import "_diagrams.typ": *
 
-= Proof-Carrying Metatheory: `.zolean`, SWAR Custom Inductives, and Reflective Tactics
+= Proof-carrying metatheory <ch-zolean>
 
-A proof-carrying upgrade floor (`MetaBushel.upgradeVk`), a permissionless `MeasureRatchet`, or a contract-side `Powercall` theorem check requires verifying an arbitrary Lean 4 proposition inside a succinct zero-knowledge proof—without shipping the Lean compiler inside every verifier and without revealing proprietary proof terms. *`.zolean`* compiles Lean 4's Calculus of Inductive Constructions (CIC) kernel directly into a single-source `SVB6` `.sembook` executed on `sem_vm` under hiding `ZKU1` openings.
+A proof-carrying upgrade floor (`MetaBushel.upgradeVk`), a permissionless `MeasureRatchet`, or a contract-side `Powercall` theorem check requires checking an arbitrary Lean 4 proposition inside a succinct zero-knowledge proof—without shipping the Lean compiler inside every verifier and without revealing proprietary proof terms. *`.zolean`* compiles Lean 4's Calculus of Inductive Constructions (CIC) kernel (#link(<appD-cic>)[Appendix D.1]) directly into a single-source `SVB6` `.sembook` executed on `sem_vm` under hiding `ZKU1` openings.
 
-== Holographic `EnvRoot`, the 24-Region CIC Kernel, and the HOL Bridge
+== Holographic environments, the 24-region CIC kernel, and the HOL bridge
 
-Passing an entire ambient mathematical library linearly through public inputs scales as $O(|"env"| dot 2^|"lparams"|)$, drowning small proofs in environment setup costs. `.zolean` replaces linear environment ingestion with a single `48 B` holographic `TurboShake12` commitment `EnvRoot` over a Merkle-consed declaration and expression DAG (`domEnvRoot = "ZLENVRT1"`, `domEnvLeaf = "ZLENVLF1"`, `domExprNode = "ZLEXPND1"`, `domLvlNode = "ZLLVLND1"`). Uncited library declarations cost zero circuit rows, and uninspected subterms travel as $O(1)$ lazy `OpaqueSubterm` handles that short-circuit reflexivity and congruence steps.
+Passing an ambient mathematical library linearly through public inputs scales as $O(|"env"| dot 2^|"lparams"|)$, drowning small proofs in environment setup costs. `.zolean` replaces linear environment ingestion with a single `48 B` holographic `TurboShake12` commitment `EnvRoot` over a Merkle-consed declaration and expression DAG (`domEnvRoot = "ZLENVRT1"`, `domEnvLeaf = "ZLENVLF1"`, `domExprNode = "ZLEXPND1"`, `domLvlNode = "ZLLVLND1"`). Uncited library declarations cost zero circuit rows, and uninspected subterms travel as $O(1)$ lazy `OpaqueSubterm` handles that short-circuit reflexivity and congruence steps.
 
-Three structural invariants protect the kernel by construction:
-1. *Standard axiom whitelist (`StdAxiomKind`):* An explicit three-constructor enumeration admits strictly `propext`, `Classical.choice`, and `Quot.sound` with their closed canonical kernel types (`stdAxiomSpec_closed`). Every whitelisted axiom has `piArity >= 2`, whereas `sorryAx : ∀ α : Sort u, α` has `piArity = 1`, proving unconditionally that `sorryAx` can never enter `EnvRoot` (`tooth_sorryAx_refused`).
-2. *Strict rank well-foundedness:* Every certified `Level`, `Expr`, `Fact`, `HolNode`, `HolMemo`, and `HolStep` enforces `child_rank < my_rank` and `premise_rank < my_rank`, rendering cyclic or self-referential derivations (`A :- B, B :- A`) provably unsatisfiable (`tooth_cyclic_derivation_unsat`, `tooth_self_loop_unsat`).
-3. *Closed constructor normal-form reflection (`isCtorNF`):* Reflected runtime `CodeTerm`s are authenticated strictly as closed applications of `ConstKind.ctor` entries in `EnvRoot`, rejecting unreduced $beta$/$delta$-redexes and defined constants with zero `native_decide` trust extension.
+Three structural invariants hold by construction inside the kernel. First, an explicit three-constructor whitelist (`StdAxiomKind`) admits only `propext`, `Classical.choice`, and `Quot.sound` with their closed canonical kernel types (`stdAxiomSpec_closed`). Every whitelisted axiom has `piArity >= 2`, whereas `sorryAx : ∀ α : Sort u, α` has `piArity = 1`, proving unconditionally that `sorryAx` can never enter `EnvRoot`. Second, every certified `Level`, `Expr`, `Fact`, `HolNode`, `HolMemo`, and `HolStep` checks `child_rank < my_rank` and `premise_rank < my_rank`, rendering cyclic or self-referential derivations (`A :- B, B :- A`) unsatisfiable. Third, reflected runtime `CodeTerm`s are authenticated solely as closed applications of `ConstKind.ctor` entries in `EnvRoot` (`isCtorNF`), rejecting unreduced $beta$/$delta$-redexes and defined constants with zero `native_decide` trust extension.
 
 To avoid padding wide inference rules across narrow structural checks, `zklean_semvm.sembook` factors the CIC typechecker into 24 narrow ragged regions: `R_0..R_16` implement the core CIC kernel (including `R_8` `CiteEnvCanon`, with structural equality `R_eq_struct` taking just `27` words per fact versus `284` in earlier flat slabs—a `10.5x` width cut), while `R_17..R_23` check user-submitted universe-polymorphic custom inductives. Complementarily, the 12-region universal rule-hiding `zkhol_semvm.sembook` replaces `7.97 MB` unrolled HOL proofs and exports certified propositions across `48 B` `DRGLINK/BUS/v1` (`ZOLEAN_PROP_BUS_SCHEMA = "PROPV1"`) into `zkLean` via `ModusPonens`.
 
-== Zero-Rehash 128-Bit SWAR Custom Inductives (`R_17..R_23`)
+== Zero-rehash 128-bit SWAR custom inductives
 
-Checking user-declared universe-polymorphic inductives inside a zkVM normally explodes circuit width because `Level.leq u v` must hold across all $2^k$ zero-assignments of `imax` expressions. `InductiveKernelCheck` eliminates loops and branching completely via a two-word 128-bit SWAR normal-form algebra (`Swar128 = (nfLo, nfHi) : BitVec 64 × BitVec 64`) packing `20 × 6`-bit lanes (`10` lanes + `4` zero pad bits per 64-bit word), covering all $2^3 = 8$ `imax` zero-sets for up to 3 universe parameters.
+Checking user-declared universe-polymorphic inductives inside a zkVM normally blows up circuit width because `Level.leq u v` must hold across all $2^k$ zero-assignments of `imax` expressions (#link(<appD-cic>)[Appendix D.1]). `InductiveKernelCheck` eliminates loops and branching through a two-word 128-bit SWAR normal-form algebra (`Swar128 = (nfLo, nfHi) : BitVec 64 × BitVec 64`) packing `20 × 6`-bit lanes (`10` lanes + `4` zero pad bits per 64-bit word), covering all $2^3 = 8$ `imax` zero-sets for up to 3 universe parameters.
 
 Let `evenMask60 = 0x003F_03F0_3F03_F03F` isolate the five even 6-bit lanes `{0, 2, 4, 6, 8}`, and let `borrowGuard60 = 0x0040_0400_4004_0040` set the single guard bit immediately above each even lane (the LSB of odd slots `{1, 3, 5, 7, 9}`, @fig-swar64-layout). Five-lane unsigned comparison executes in one straight-line subtraction with zero inter-lane borrow:
 $ "swarEvenLeq"(a_E, b_E) := (((b_E | "borrowGuard60") - a_E) \& "borrowGuard60") == "borrowGuard60". $
-Each even lane computes $(64 + b_i) - a_i in [1, 127]$: bit 6 remains `1` if and only if $a_i <= b_i$. Applying `swarEvenLeq` to the even and odd halves of both 64-bit words decides full polymorphic `Level.leq u v` (`swar128Leq`) with zero loops and zero branches (`level_leq_iff_swar128Leq`). Exact zero (`Level.isZero`) takes 2 operations (`(nfLo | nfHi) == 0`), and `Level.isNeverZero` takes 1 operation (`(nfLo & 0x3F) != 0`).
+Each even lane computes $(64 + b_i) - a_i in [1, 127]$: bit 6 remains `1` if and only if $a_i <= b_i$. Applying `swarEvenLeq` to the even and odd halves of both 64-bit words decides full polymorphic `Level.leq u v` (`swar128Leq`) with zero loops and zero branches (`level_leq_iff_swar128Leq`). Zero testing (`Level.isZero`) takes 2 operations (`(nfLo | nfHi) == 0`), and `Level.isNeverZero` takes 1 operation (`(nfLo & 0x3F) != 0`).
 
 #figure(
   kind: image,
@@ -47,39 +44,33 @@ Each even lane computes $(64 + b_i) - a_i in [1, 127]$: bit 6 remains `1` if and
   caption: [Bit layout of a 64-bit `Swar128` half-word during `swarEvenLeq`. Separating active 6-bit lanes with 1-bit borrow guards in the adjacent odd slots allows five unsigned `<=` comparisons in a single 64-bit subtraction with zero inter-lane carry.],
 ) <fig-swar64-layout>
 
-The seven custom-inductive extension regions (`R_17: ind_swar_lvl`, `R_18: ind_expr_pos`, `R_19: ind_check_ctor`, `R_20: ind_check_minor_rhs`, `R_21: ind_check_rec_inst`, `R_22: ind_merkle_fold`, `R_23: custom_ind_root`) use zero multipliers and zero hash sponges across the AST/level checks (`R_17..R_20`), reusing already-authenticated `exprCertArr` and `lvlCertArr` DAG pointers:
-- *Constant-ID namespace isolation:* Custom inductive blocks receive constant IDs `>= customIndConstIdBase = 2^48`, preventing shadowing of base `EnvRoot` axioms or types in $O(1)$ while allowing later custom blocks to reference earlier verified custom blocks `< indId`.
-- *Linear strict positivity (`checkStrictPosFuel`):* Verifies every recursive occurrence of $I$ in constructor fields lies strictly to the right of arrows ($Pi y s, I "params" "idx"$), rejecting negative occurrences (`(Bad -> False) -> Bad`), alias wrappers (`Hide Bad`), and `OpaqueSubterm` smuggling.
-- *Universe bounds and `Prop` large-elimination guard:* Enforces `swar128Leq u_j u_res` on every constructor field when `not swar128IsZero u_res`, and mirrors Lean 4's `smallOnlyOf` rule identically so `Prop` inductives admit large elimination if and only if they have `0` constructors or `1` constructor whose every field lies in `Prop` or appears as a result index.
-- *Canonical recursor & $iota$-reduction synthesis:* Synthesizes canonical recursor types `(params, motive, minors, indices, major)` and proves the emitted `RecRule` $iota$-reduction equations inside `DefEq` (`recursorSynth_iota_sound`).
+The seven custom-inductive extension regions (`R_17: ind_swar_lvl`, `R_18: ind_expr_pos`, `R_19: ind_check_ctor`, `R_20: ind_check_minor_rhs`, `R_21: ind_check_rec_inst`, `R_22: ind_merkle_fold`, `R_23: custom_ind_root`) use zero multipliers and zero hash sponges across the AST and level checks (`R_17..R_20`), reusing already-authenticated `exprCertArr` and `lvlCertArr` DAG pointers. Custom inductive blocks receive constant IDs `>= customIndConstIdBase = 2^48`, preventing shadowing of base `EnvRoot` axioms or types in $O(1)$ while letting later custom blocks reference earlier verified custom blocks `< indId`. Linear strict positivity (`checkStrictPosFuel`) checks that every recursive occurrence of $I$ in constructor fields sits to the right of arrows ($Pi y s, I "params" "idx"$), blocking negative occurrences (`(Bad -> False) -> Bad`; #link(<appD-positivity>)[Appendix D.2]), alias wrappers (`Hide Bad`), and `OpaqueSubterm` smuggling. Universe bounds check `swar128Leq u_j u_res` on every constructor field when `not swar128IsZero u_res`, and mirror Lean 4's `smallOnlyOf` rule so `Prop` inductives admit large elimination if and only if they have `0` constructors or `1` constructor whose every field lies in `Prop` or appears as a result index. Finally, the checker synthesizes canonical recursor types `(params, motive, minors, indices, major)` and proves the emitted `RecRule` $iota$-reduction equations inside `DefEq` (`recursorSynth_iota_sound`).
 
 #spec-card(
-  "Zero-Rehash Custom Inductives (zklean_semvm.sembook R_17..R_23)",
+  "Zero-rehash custom inductives (zklean_semvm.sembook R_17..R_23)",
   tag: "Swar128 / customIndConstIdBase = 2^48",
   purpose: [Certify user-declared universe-polymorphic inductive types, constructors, and recursor $iota$-rules in zero knowledge with zero AST re-hashing and zero multipliers.],
   inputs: [Already-authenticated `exprCertArr`/`lvlCertArr` DAG pointers, custom block ID `>= 2^48`, `Swar128` universe normal forms, constructor list, and recursor rules.],
-  outputs: [Updated custom inductive Merkle root (`R_23`) extending `EnvRoot` with sound, strictly positive inductive and recursor declarations.],
+  outputs: [Updated custom inductive Merkle root (`R_23`) extending `EnvRoot` with sound, positive inductive and recursor declarations.],
   law: [(1) `level_leq_iff_swar128Leq`; (2) `inductiveCheck_strict_positivity_sound`; (3) `inductiveCheck_prop_large_elim_guard_sound`; (4) `recursorSynth_iota_sound`.],
-  refusals: [Negative recursion (`(Bad -> False) -> Bad`), alias/`OpaqueSubterm` smuggling, `Type 1` fields inside `Type 0` inductives (`tooth_universe_bump_smuggling_rejected`), large elimination on multi-constructor `Prop` inductives (`tooth_prop_two_ctor_large_elim_rejected`, `tooth_r21_smallOnly_nonzero_motive_traps`).],
+  refusals: [Negative recursion (`(Bad -> False) -> Bad`), alias/`OpaqueSubterm` smuggling, `Type 1` fields inside `Type 0` inductives, or large elimination on multi-constructor `Prop` inductives (`smallOnly` nonzero motive traps in `R_21`).],
   proof: [PanZk/ZkLean/InductiveKernelCheck.lean · PanZk/ZkLean/ZkLeanInductiveSound.lean],
 )
 
-== `ProofCompiler`, Untrusted `.export` Loading, and Four Reflective Tactics
+== Witness compression and reflective tactic engines
 
-Offline, `zolean_export.rs` parses standard `lean4export` text files (`#NS`, `#NI`, `#U*`, `#E*`, `#RR`, `#AX`, `#DEF`, `#THM`, `#IND`, `#CTOR`, `#REC`) through a search-free DAG-memoized derivation compiler (`ZoleanDerivationCompiler`). The parser and witness optimizer are completely *untrusted*—soundness rests solely on the verified `zklean_semvm.sembook` binary authenticated by its `48 B` digest pin (`SemVmBookPins.lean`).
+Offline, `zolean_export.rs` parses standard `lean4export` text files (`#NS`, `#NI`, `#U*`, `#E*`, `#RR`, `#AX`, `#DEF`, `#THM`, `#IND`, `#CTOR`, `#REC`) through a search-free DAG-memoized derivation compiler (`ZoleanDerivationCompiler`). Both the parser and witness optimizer are completely *untrusted*—soundness rests solely on the verified `zklean_semvm.sembook` binary authenticated by its `48 B` digest pin (`SemVmBookPins.lean`).
 
-`ProofCompiler` compresses `.zolean` witnesses along two orthogonal halves:
-- *Half B (universal `book_digest` preserved):* Four semantics-preserving passes leave `zklean_semvm.sembook`, `EnvRoot`, and `goal_expr_hash` untouched: (1) bottom-up structural hash-consing; (2) `CertCut` computational reflection collapsing `Nat.add`/`Nat.mul` chains to single-row `R_14` steps and replacing closed sub-proofs via `CiteEnv` or `BusImportHyp`; (3) elimination of reflexive `TyConv`/`Symm`/`Trans`/`CongApp` scaffolding; and (4) `Prop`-irrelevant minimum-cost sub-DAG quotienting (`quotientPropDag`) plus backward reachability pruning.
-- *Half A (`OneTimeFutamuraBridge`):* Specializes frequent public policies (such as the `44`-row, `0`-`IntMul` `futamura_upgrade_policy.sembook`) into a compact `SemVmBook` linked once to a hiding `.zolean` meta-implication `FastCheckOk -> Goal` across `DRGLINK/BUS/v1`.
+`ProofCompiler` compresses `.zolean` witnesses along two independent paths. On the universal path (*Half B*, leaving `zklean_semvm.sembook`, `EnvRoot`, and `goal_expr_hash` untouched), four semantics-preserving passes run bottom-up structural hash-consing, collapse `Nat.add`/`Nat.mul` chains via `CertCut` computational reflection to single-row `R_14` steps while replacing closed sub-proofs via `CiteEnv` or `BusImportHyp`, eliminate redundant `TyConv`/`Symm`/`Trans`/`CongApp` scaffolding, and quotient `Prop`-irrelevant sub-DAGs to minimum cost (`quotientPropDag`) followed by backward reachability pruning. On the specialized path (*Half A*, `OneTimeFutamuraBridge`), frequent public policies—such as the `44`-row, `0`-`IntMul` `futamura_upgrade_policy.sembook`—compile into a small `SemVmBook` linked once to a hiding `.zolean` meta-implication `FastCheckOk -> Goal` across `DRGLINK/BUS/v1`.
 
-=== Four Pre-Verified Reflective Tactic Engines (`reflective_tactics.sembook`)
+=== Four pre-verified reflective tactics
 
-Replaying SAT, integer linear arithmetic, polynomial ideal, or congruence-closure derivations as explicit CIC proof terms inflates witness size by orders of magnitude. Instead, the 15-region `reflective_tactics.sembook` verifies compact domain-specific certificates natively inside `sem_vm` and exports the resulting theorem across `R_11: bus_export` (`PROPV1`) into `zklean_semvm.sembook` (@fig-zolean-tactic-arch):
+Replaying SAT, integer linear arithmetic, polynomial ideal, or congruence-closure derivations as explicit CIC proof terms inflates witness size by orders of magnitude. Instead, the 15-region `reflective_tactics.sembook` checks compact domain-specific certificates natively inside `sem_vm` and exports the resulting theorem across `R_11: bus_export` (`PROPV1`) into `zklean_semvm.sembook` (@fig-zolean-tactic-arch):
 
-1. *`R_lrat_rup` (`R_1..R_4`):* Zero-hash, zero-mutable-RAM generation-stamped LRAT RUP SAT refutation checker (`lratRupBook_sound`, `lratRupBook_u64_roundtrip_forall_sound`).
-2. *`R_farkas_lia` (`R_5..R_6`):* Integer Linear Arithmetic Farkas refutation checker using 31-bit signed `SignedCoeff` magnitudes (`farkasLiaBook_sound`).
-3. *`R_pac_grobner` (`R_7..R_9, R_13..R_14`):* Characteristic-safe $ZZ[x_0..x_3]$ polynomial ideal membership supporting both exact sparse-merge mode (`subMode = 0`, `pacMergeBook_sound`) and 4-prime 61-bit CRT Horner mode (`subMode = 1`, `pacCrt4Book_sound`, over $2^(61)-1$, $2^(61)-31$, $2^(61)-45$, $2^(61)-229$).
-4. *`R_cc_node` (`R_10`):* Zero-hash ranked Union-Find congruence closure (`ccBook_sound`, `ccBook_defEq_sound`).
+- `R_lrat_rup` (`R_1..R_4`): zero-hash, zero-mutable-RAM generation-stamped LRAT RUP SAT refutation checker (#link(<appD-lrat-rup>)[Appendix D.3]; `lratRupBook_sound`, `lratRupBook_u64_roundtrip_forall_sound`).
+- `R_farkas_lia` (`R_5..R_6`): integer linear arithmetic Farkas refutation checker using 31-bit signed `SignedCoeff` magnitudes (`farkasLiaBook_sound`).
+- `R_pac_grobner` (`R_7..R_9, R_13..R_14`): characteristic-safe $ZZ[x_0..x_3]$ polynomial ideal membership supporting both exact sparse-merge mode (`subMode = 0`, `pacMergeBook_sound`) and 4-prime 61-bit CRT Horner mode (`subMode = 1`, `pacCrt4Book_sound`, over $2^(61)-1$, $2^(61)-31$, $2^(61)-45$, $2^(61)-229$).
+- `R_cc_node` (`R_10`): zero-hash ranked Union-Find congruence closure (`ccBook_sound`, `ccBook_defEq_sound`).
 
 #figure(
   diagram(
@@ -123,14 +114,14 @@ Replaying SAT, integer linear arithmetic, polynomial ideal, or congruence-closur
   caption: [`.zolean` verification pipeline. Untrusted `.export` derivations, custom inductives, and `reflective_tactics.sembook` certificates link across `48 B` `DRGLINK/BUS/v1` (`PROPV1`) into the pinned 24-region `zklean_semvm.sembook` kernel.],
 ) <fig-zolean-tactic-arch>
 
-== Sealed Kernel Teeth and Measured `Standard128` Benchmarks
+== Sealed kernel boundaries and Standard128 benchmarks
 
-Hostile auditing of the low-level `sem_vm` regions uncovered three subtle word-level boundary bugs that are now permanently sealed in `zklean_semvm.sembook` and pinned by mechanized `#tooth` refuters over `evalSrc`:
+Adversarial auditing of the word-level `sem_vm` regions uncovered three subtle boundary bugs that are now permanently sealed in `zklean_semvm.sembook` and pinned by mechanized counterexample proofs over `evalSrc`:
 
-#tooth-box(
-  "Sealed .zolean Kernel Boundaries (R_10, R_14, and R_6)",
-  [1. *`R_10` `HashEquiv` relocated-cell bypass:* `R_10` unconditionally opens `eL` via `CallOk ⟨12, lhs, ...⟩` before comparing `readHash4 mem (eL + 2) = readHash4 mem (eR + 2)` (`tooth_hashEquiv_mismatched_hash_rejected_by_R10`), preventing an unopened left-hand node from matching relocated hash cells.\
-  2. *`R_14` `Nat.mul` 64-bit overflow mask:* Checking only `prodHi & 1 == 0` allowed even nonzero high words such as $2^(63) times 4$ (`prodLo = 0, prodHi = 2`) to slip through as `0`. `R_14` now asserts full `prodHi == 0`, pinned by `tooth_r14_nat_mul_even_prodHi_traps`, `tooth_r14_nat_mul_odd_prodHi_traps`, and `tooth_r14_nat_mul_u64max_traps`.\
+#counterexample-box(
+  "Sealed .zolean kernel boundaries (R_10, R_14, and R_6)",
+  [1. *`R_10` `HashEquiv` relocated-cell bypass:* `R_10` unconditionally opens `eL` via `CallOk ⟨12, lhs, ...⟩` before comparing `readHash4 mem (eL + 2) = readHash4 mem (eR + 2)`, preventing an unopened left-hand node from matching relocated hash cells.\
+  2. *`R_14` `Nat.mul` 64-bit overflow mask:* Checking only `prodHi & 1 == 0` allowed even nonzero high words such as $2^(63) times 4$ (`prodLo = 0, prodHi = 2`) to slip through as `0`. `R_14` now asserts full `prodHi == 0`, catching even, odd, and `u64::MAX` high-word overflows.\
   3. *`R_6` `bvar`/`fvar` wraparound:* Computing `index + 1` in 64-bit arithmetic let `bvar (2^64 - 1)` wrap to `0` and pass as closed; `R_6` traps directly on `bvar >= 65535` and `fvar = 0xFFFF_FFFF`.],
   src: "PanZk/ZkLean/ZkLeanStructuralSound.lean",
 )
@@ -139,7 +130,7 @@ The table below summarizes reproducible `Standard128` (`ZkPcsMode::Uniform`, zer
 
 #manual-table(
   (180pt, 72pt, 72pt, 1fr),
-  [*Workload (`Standard128`, Hiding `ZKU1`)*], [*Prove*], [*Verify*], [*Engine / Active Regions*],
+  [*Workload (`Standard128`, hiding `ZKU1`)*], [*Prove*], [*Verify*], [*Engine / active regions*],
   [`one_add_one` (`.export` CIC theorem)], [`1.72 s`], [`21.5 ms`], [`zklean_semvm.sembook` (`R_0..R_16`)],
   [`∀ x : UInt64, u64_roundtrip x` (standalone)], [`0.83 s`], [—], [`R_lrat_rup` (`reflective_tactics.sembook`)],
   [`∀ x : UInt64, u64_roundtrip x` (linked `.zolean`)], [`1.59 s`], [`25.1 ms`], [`R_lrat_rup` $->$ `PROPV1` $->$ `zklean_semvm`],
