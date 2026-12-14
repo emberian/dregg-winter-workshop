@@ -69,9 +69,13 @@
 #include "ch07-zolean-metatheory.typ"
 #include "ch08-dreggfi-value-and-exchange.typ"
 #include "ch09-naming-and-pq-authmesh.typ"
-#include "ch10-interchain-ptlc-onion.typ"
-#include "ch11-public-operatorless-agent.typ"
-#include "ch12-mechanization-and-boundaries.typ"
+#include "ch10-interchain-ptlcs.typ"
+#include "ch11-onion-zktls-and-keygate.typ"
+#include "ch12-qsag-custody-and-credentials.typ"
+#include "ch13-verifiable-inference-and-zoda.typ"
+#include "ch14-confidential-and-droplet-tensors.typ"
+#include "ch15-realtime-worlds-and-poa.typ"
+#include "ch16-verification-and-boundaries.typ"
 
 #show: appendices
 #include "appA-capability-systems.typ"
