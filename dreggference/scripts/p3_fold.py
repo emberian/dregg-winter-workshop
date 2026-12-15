@@ -1,12 +1,12 @@
-"""Fold and select the 96 STIR rows of Plonky3 keccak64 profile 23/5/4/2.
+"""Fold and select the STIR rows of both Plonky3 keccak64 profiles.
 
 A pure arithmetic component. Inputs must already be transcript-derived
 and authenticated against the appropriate commitment by the caller.
 
-Input is P3Transcript's 1,152 bytes (32 × LE192 challenges, 96 × BE32
-query indices) then three trees of leaves in draw order. Return the 96
-folded values followed by all 948 query selector coordinates in 32-byte
-packed WIDE representation. The P3Constraints kernel consumes this order.
+Input is P3Transcript's 32 LE192 challenges, one BE32 index per query,
+then three trees of leaves in draw order. Return the folded values followed
+by the query selector coordinates in 32-byte packed WIDE representation.
+The 5 and 8 log inverse rates require 96 and 66 query rows, respectively. The P3Constraints kernel consumes this order.
 Each query's coordinates run from W_(k-1) through W_0. No authentication
 or sumcheck comparisons are performed in the folding kernel itself.
 """
@@ -17,7 +17,7 @@ from operator import xor
 from pathlib import Path
 
 from native_basis import transport
-from p3_profile import NORMAL
+from p3_profile import NORMAL, PROFILES
 from row_wide import WIDE_OPS
 from tower_fold import M, W
 
@@ -185,7 +185,32 @@ def check_final(path, data, profile=NORMAL):
         assert vals == [expected]
 
 
-def conversion(fixed_tab=None):
+def _table_steps():
+    # For a doubling of length 2^j, slots 128+j hold the generators
+    # through j=7. We load the last one before overwriting its half.
+    # Unroll the short prefixes exactly and tile longer ones by 32.
+    code = []
+    for j in range(8):
+        width = 1 << j
+        tile = min(width, 32)
+        code.append(f"{{ let x:=mload(add(base,{4096 + j * 32}))")
+        if tile < width:
+            code.append(
+                f"for {{let p:=base}} lt(p,add(base,{32 * width})) {{p:=add(p,{32 * tile})}} {{"
+            )
+        else:
+            code.append("let p:=base")
+        for i in range(tile):
+            code.append(
+                f"mstore(add(p,{32 * (i + width)}),xor(mload(add(p,{32 * i})),x))"
+            )
+        if tile < width:
+            code.append("}")
+        code.append("}")
+    return " ".join(code)
+
+
+def _conversion(fixed_tab, single_word):
     """Self-contained Yul. tab is caller-owned 65536-byte scratch memory."""
     stores = []
     loads = []
@@ -199,15 +224,29 @@ def conversion(fixed_tab=None):
             else str(fixed_tab + 8192 * block)
         )
         loads.append(f"mload(add({base},and(shr({187 + 8 * block},x),8160)))")
+    if single_word:
+        # One CALLDATALOAD covers all 24 bytes. Select each byte directly
+        # from its unshifted slot before combining the three packed limbs.
+        def coefficient(i):
+            return reduce(
+                lambda a, b: f"xor({a},{b})",
+                [
+                    f"mload(add({fixed_tab + 8192 * j},and(shr({187 - 64 * i + 8 * j},x),8160)))"
+                    for j in range(8)
+                ],
+            )
+
+        read = f"let x:=calldataload(src) r:=or({coefficient(0)},or(shl(2,{coefficient(1)}),shl(4,{coefficient(2)})))"
+    else:
+        read = "r:=or(readFold64(tab,src),or(shl(2,readFold64(tab,add(src,8))),shl(4,readFold64(tab,add(src,16)))))"
     expand = [
         f"mstore(add(add(p,delta),{i}),xor(mload(add(p,{i})),v))"
         for i in range(0, 256, 32)
     ]
-    return f"""
-            function initFoldBasis(tab) {{
-                {" ".join(stores)}
-                for {{let base:=tab}} lt(base,add(tab,65536)) {{base:=add(base,8192)}} {{
-                    mstore(base,0)
+    steps = (
+        _table_steps()
+        if single_word
+        else f"""
                     let addr:=add(base,4096)
                     for {{let delta:=32}} lt(delta,8192) {{delta:=shl(1,delta)}} {{
                         let v:=mload(addr)
@@ -216,6 +255,14 @@ def conversion(fixed_tab=None):
                             {" ".join(expand)}
                         }}
                     }}
+    """
+    )
+    return f"""
+            function initFoldBasis(tab) {{
+                {" ".join(stores)}
+                for {{let base:=tab}} lt(base,add(tab,65536)) {{base:=add(base,8192)}} {{
+                    mstore(base,0)
+                    {steps.strip()}
                 }}
             }}
             function readFold64(tab,src) -> r {{
@@ -223,9 +270,14 @@ def conversion(fixed_tab=None):
                 r:={reduce(lambda a, b: f"xor({a},{b})", loads)}
             }}
             function readFold192(tab,src) -> r {{
-                r:=or(readFold64(tab,src),or(shl(2,readFold64(tab,add(src,8))),shl(4,readFold64(tab,add(src,16)))))
+                {read}
             }}
     """
+
+
+def conversion(fixed_tab=None):
+    """Self-contained Yul. tab is caller-owned 65536-byte scratch memory."""
+    return _conversion(fixed_tab, False)
 
 
 def selector_basis(profile):
@@ -272,6 +324,75 @@ def selector_basis(profile):
                 mstore(add(tab,4096),0)
                 mstore(add(tab,6144),0)
                 {" ".join(init)}
+            }}
+    """
+
+
+def _packed_selectors(profile):
+    # In Plonky3's Cantor basis W_j(domain_point(i)) = domain_point(i>>j).
+    # Each used vector is in the GF32 subfield and needs one bit per byte
+    # after packing. Interleave eight consecutive W_j values in one word.
+    width = max(profile.depths)
+    assert width <= len(CANTOR)
+    basis = [pack64(x) for x in CANTOR[:width]]
+    assert all((x & ~int(W, 16)) == 0 for x in basis)
+    init = []
+    for j in range(width):
+        v = sum(basis[j - b] << b for b in range(min(8, j + 1)))
+        init.append(
+            f"addGenerator(add(tab,{2048 * (j // 6)}),{32 << (j % 6)},{hex(v)})"
+        )
+
+    # The same six-bit lookup tables apply at shifts 0 and 8. Emit the
+    # 13, 9 and 5 coordinate schedules in descending order for the caller.
+    def group(bits, depth):
+        def lookup(block, shift):
+            offset = block * 6 + shift - 5
+            part = f"shr({offset},x)" if offset >= 0 else f"shl({-offset},x)"
+            return f"mload(add({profile.fold + 128 + block * 2048},and({part},2016)))"
+
+        code = []
+        for j in range(0, bits, 8):
+            values = [lookup(i, j) for i in range((depth - j + 5) // 6)]
+            code.append("{ let y:=" + reduce(lambda a, b: f"xor({a},{b})", values))
+            for b in range(min(8, bits - j)):
+                code.append(
+                    f"mstore(add(p,{(bits - j - 1 - b) * 32}),and(shr({b},y),{W}))"
+                )
+            code.append("}")
+        return " ".join(code)
+
+    pos = 768
+    at = 128 + sum(profile.counts) * 32
+    loops = []
+    for k, d, n in zip(VARIABLES, profile.depths, profile.counts, strict=True):
+        loops.append(f"""
+            {{
+                let p:={at}
+                for {{let i:={pos}}} lt(i,{pos + 4 * n}) {{i:=add(i,4)}} {{
+                    let x:=shr(224,calldataload(i))
+                    if iszero(lt(x,{1 << d})) {{ revert(0,0) }}
+                    {group(k, d)}
+                    p:=add(p,{32 * k})
+                }}
+            }}
+        """)
+        pos += 4 * n
+        at += 32 * k * n
+    assert pos == profile.draws and at == 128 + profile.fold
+    return f"""
+            function addGenerator(p,delta,v) {{
+                for {{let end:=add(p,delta)}} lt(p,end) {{p:=add(p,32)}} {{
+                    mstore(add(p,delta),xor(mload(p),v))
+                }}
+            }}
+            function selectors(tab) {{
+                mstore(tab,0)
+                mstore(add(tab,2048),0)
+                mstore(add(tab,4096),0)
+                mstore(add(tab,6144),0)
+                {" ".join(init)}
+                {" ".join(loops)}
             }}
     """
 
@@ -341,13 +462,13 @@ def cached_arithmetic():
     )
 
 
-def row_loop(base):
+def _row_loop(base, tile):
     # Sum on each plane separately. The mixed-plane reduction is linear
     # and only needed once per output row. A base-field input has one
     # limb, so its partial products reduce to three scalar multiplications.
     stride, width = (32, 8) if base else (576, 24)
     terms = []
-    for i in range(4):
+    for i in range(tile):
         p = f"add(p,{i * stride})"
         if base:
             body = f"""
@@ -375,7 +496,7 @@ def row_loop(base):
                     let l:=0
                     let h:=0
                     let m:=0
-                    for {{let p:=wt}} lt(p,add(wt,{16 * stride})) {{p:=add(p,{4 * stride})}} {{
+                    for {{let p:=wt}} lt(p,add(wt,{16 * stride})) {{p:=add(p,{tile * stride})}} {{
                         {" ".join(terms)}
                     }}
                     mstore(out,combine(l,h,m))
@@ -384,9 +505,12 @@ def row_loop(base):
     """
 
 
+def row_loop(base):
+    return _row_loop(base, 4)
+
+
 def source(profile=NORMAL):
     n0, n1, n2 = profile.counts
-    h0, h1, h2 = profile.depths
     size = profile.draws
     total = size + sum(profile.rows)
     return f"""// SPDX-License-Identifier: MIT
@@ -395,10 +519,10 @@ contract P3Fold {{
     fallback() external {{
         assembly ("memory-safe") {{
             if or(callvalue(),iszero(eq(calldatasize(),{total}))) {{ revert(0,0) }}
-            {conversion(profile.fold + 128)}
+            {_conversion(profile.fold + 128, True)}
             {arithmetic()}
             {cached_arithmetic()}
-            {selector_basis(profile)}
+            {_packed_selectors(profile)}
             function weights(tab,dst,x) {{
                 mstore(dst,1)
                 for {{let stride:=32}} lt(stride,512) {{stride:=shl(1,stride)}} {{
@@ -419,8 +543,8 @@ contract P3Fold {{
                 let c:=planeScale({hex(1 << 200)},h)
                 z:=or(xor(l,c),shl(1,xor(l,m)))
             }}
-            {row_loop(True)}
-            {row_loop(False)}
+            {_row_loop(True, 8)}
+            {_row_loop(False, 8)}
             // The entry has no ABI decoder. Pinning this address lets
             // every table lookup use a single constant base offset.
             if gt(mload(64),128) {{ revert(0,0) }}
@@ -434,10 +558,7 @@ contract P3Fold {{
             extRows(tab,{size + n0 * 128},add(out,{n0 * 32}),{n1})
             weights(tab,wt,{23 * 24})
             extRows(tab,{size + n0 * 128 + n1 * 384},add(out,{(n0 + n1) * 32}),{n2})
-            initSelectors(tab)
-            let target:=selectors(tab,768,add(out,{sum(profile.counts) * 32}),{n0},13,{1 << h0})
-            target:=selectors(tab,{768 + n0 * 4},target,{n1},9,{1 << h1})
-            pop(selectors(tab,{768 + (n0 + n1) * 4},target,{n2},5,{1 << h2}))
+            selectors(tab)
             return(out,{profile.fold})
         }}
     }}
@@ -445,7 +566,7 @@ contract P3Fold {{
 """
 
 
-def compile_fold(compiler=None):
+def compile_fold(compiler=None, profile=NORMAL):
     import json
     import subprocess
 
@@ -453,7 +574,7 @@ def compile_fold(compiler=None):
         compiler = Path.home() / "Library/Application Support/svm/0.8.30/solc-0.8.30"
     build = {
         "language": "Solidity",
-        "sources": {"P3Fold.sol": {"content": source()}},
+        "sources": {"P3Fold.sol": {"content": source(profile)}},
         "settings": {
             "viaIR": True,
             "optimizer": {"enabled": True, "runs": 10000},
@@ -482,8 +603,12 @@ if __name__ == "__main__":
     parser.add_argument("paths", nargs="+", type=Path)
     parser.add_argument("--solc", type=Path, help="solc 0.8.30 executable")
     parser.add_argument("--emit", type=Path)
+    parser.add_argument("--rate", type=int, choices=PROFILES, default=NORMAL.rate)
     args = parser.parse_args()
-    code = compile_fold(args.solc)
+    profile = PROFILES[args.rate]
+    n0, n1, _ = profile.counts
+    offsets = (768, 768 + n0 * 4, 768 + (n0 + n1) * 4)
+    code = compile_fold(args.solc, profile)
     print("creation bytes", len(code))
     if args.emit:
         args.emit.write_bytes(code)
@@ -491,9 +616,9 @@ if __name__ == "__main__":
         send = transaction_sender(rpc)
         address = send(code)["contractAddress"]
         for path in args.paths:
-            data = payload(path, (path / "draws.bin").read_bytes())
-            expected = reference(data)
-            check_final(path, data)
+            data = payload(path, (path / "draws.bin").read_bytes(), profile)
+            expected = reference(data, profile)
+            check_final(path, data, profile)
             got = bytes.fromhex(
                 rpc("eth_call", {"to": address, "data": "0x" + data.hex()}, "latest")[
                     2:
@@ -524,7 +649,7 @@ if __name__ == "__main__":
                 "above ordinary intrinsic",
                 gas - 21000 - 16 * len(data) + 12 * data.count(0),
             )
-            for offset in (768, 768 + 43 * 4, 768 + 74 * 4):
+            for offset in offsets:
                 changed = bytearray(data)
                 changed[offset] = 255
                 send(changed, address, False)
@@ -534,19 +659,19 @@ if __name__ == "__main__":
         from random import Random
 
         rng = Random(124)
-        random_data = bytearray(rng.randbytes(IN_BYTES))
-        for n, d, at in zip(QUERIES, DEPTHS, (768, 940, 1064), strict=True):
+        random_data = bytearray(rng.randbytes(profile.draws + sum(profile.rows)))
+        for n, d, at in zip(profile.counts, profile.depths, offsets, strict=True):
             for j in range(n):
                 ix = (1 << d) - 1 if j == 0 else 0 if j == 1 else rng.randrange(1 << d)
                 struct.pack_into(">I", random_data, at + 4 * j, ix)
         for j in (11, 17, 23):
             random_data[24 * j : 24 * (j + 2)] = bytes(24) + (1).to_bytes(24, "little")
-        random_data[1152 : 1152 + 128] = bytes([255]) * 128
+        random_data[profile.draws : profile.draws + 128] = bytes([255]) * 128
         random_data[-384:] = bytes([255]) * 384
         got = bytes.fromhex(
             rpc(
                 "eth_call", {"to": address, "data": "0x" + random_data.hex()}, "latest"
             )[2:]
         )
-        assert got == reference(random_data)
+        assert got == reference(random_data, profile)
         print("boundary control passed")
