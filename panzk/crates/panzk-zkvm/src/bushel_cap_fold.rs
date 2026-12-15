@@ -133,6 +133,7 @@ impl CallAuthenticator for ZkCapFoldAuthenticator {
 /// Zero-knowledge `UniformPlan` pure-Keccak `BlindVC` + zero-hop-leak `CapFold` authenticator for
 /// [`BushelHost`](crate::bushel_host::BushelHost) calls (`< 280 KB`, `< 10 ms` verify, direct
 /// `DRGLINK/BUS/v1` multi-ZKP bus port composability).
+#[derive(Clone)]
 pub struct ZkUniformBlindVcAuthenticator {
     circuit: crate::uniform_blind_vc::UniformBlindVcCircuit,
     issuer_vk: PqVerifierKey,
@@ -263,6 +264,7 @@ mod tests {
     };
     use qsag_cred::cap_fold::{CapChain, CapRegistry};
 
+    #[derive(Clone)]
     struct AnyFloor;
     impl FloorChecker for AnyFloor {
         fn check(&self, _vk: &Digest50, floor: &Digest50, cert: &[u8]) -> bool {
@@ -434,6 +436,8 @@ mod tests {
         uniform_tab(dsig_binfield::BinZkProfile::Everyday80, true);
     }
 
+    mod cold;
+
     fn uniform_tab(profile: dsig_binfield::BinZkProfile, require_quote: bool) {
         use crate::bushel_host::{DischargeToken, SignedDischarge, ThirdPartyCaveat};
         use crate::zktls_oracle::{pqtlsn_discharge_message, tests::pqtlsn::discharge_pqtlsn_at_profile};
@@ -472,6 +476,19 @@ mod tests {
         auth.pin_root(PAYER, &root, GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
         let mut host = BushelHost::new(auth, AnyFloor, class(), AnchorView { root_era: 0, now_era: 0 })
             .with_zk_profile(profile);
+
+        let mut deployment = crate::wire::WireWriter::new();
+        if require_quote {
+            assert!(host.bind_pay_vaults(*host.host_id()));
+            // Only deployment pins. In particular, the hidden intermediate never enrolls on the new host.
+            for key in [issuer.verifier_key(), signers[&ADMIN].verifier_key(),
+                        signers[&PAYER].verifier_key(), signers[&PAYEE].verifier_key()] {
+                let PqVerifierKey::MlDsa44 { public_key } = key else { unreachable!() };
+                deployment.blob(&public_key);
+            }
+            deployment.raw(&registry.root());
+            deployment.raw(&cred_tree.root());
+        }
 
         let make_own = |host: &BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor>,
                         signers: &mut BTreeMap<PrincipalId, TabSigner>,
@@ -551,7 +568,25 @@ mod tests {
             assert_eq!(host.require_delegated_oracle(PAYER, target, condition, &digest), Err(AuthFailure::BadOracleCaveat));
             let mut notary = TabSigner::mldsa44([ADMIN as u8 + 10; 32]);
             let tag = ZkCapFoldAuthenticator::tag(&mut notary, &host.signing_message(&digest)).unwrap();
+            for seat in terms.committee.seats() {
+                deployment.raw(&seat.key_hash);
+            }
+            deployment.blob(&tag);
+            let deployment = deployment.finish();
+            let unconfigured = host.clone();
+            // Even an authentic registration of the same identifiers and graph
+            // with different terms must not stand in for the saved policy.
+            let mut changed_terms = host.clone();
+            let mut alternative = terms.clone();
+            alternative.expected_value = b"187420001".to_vec();
+            let alternate_digest = alternative.digest();
+            let alternate_tag = ZkCapFoldAuthenticator::tag(&mut notary, &host.signing_message(&alternate_digest)).unwrap();
+            changed_terms.register_pqtlsn_oracle_caveat(alternative, &alternate_tag).unwrap();
+            changed_terms.require_delegated_oracle(PAYER, target, condition, &alternate_digest).unwrap();
             host.register_pqtlsn_oracle_caveat(terms, &tag).unwrap();
+            let mut wrong_object = host.clone();
+            wrong_object.require_delegated_oracle(PAYER, (TAB_BUSHEL, 2), condition, &digest).unwrap();
+            let no_gate = host.clone();
             assert_eq!(host.require_delegated_oracle(PAYER, target, condition, &[0; 50]), Err(AuthFailure::BadOracleCaveat));
             host.require_delegated_oracle(PAYER, target, condition, &digest).unwrap();
             let refused = Some(Refusal::Auth(AuthFailure::BadOracleTranscript));
@@ -583,14 +618,24 @@ mod tests {
                     p.zk_proof_bytes(), transcript.receipt.request_receipt.byte_len(),
                     transcript.receipt.response_receipt.byte_len());
             }
+            let before = host.export_checkpoint().unwrap();
+            assert!(BushelHost::restore_checkpoint(&unconfigured, &before.0, &before.1).is_err());
+            assert!(BushelHost::restore_checkpoint(&no_gate, &before.0, &before.1).is_err());
+            assert!(BushelHost::restore_checkpoint(&wrong_object, &before.0, &before.1).is_err());
+            assert!(BushelHost::restore_checkpoint(&changed_terms, &before.0, &before.1).is_err());
+            assert!(BushelHost::from_snapshot_bytes(&host, &unconfigured.snapshot_bytes().unwrap()).is_err());
             assert!(host.submit(&call).unwrap().accepted().is_some());
             assert!(host.discharge_consumed(ADMIN, 73));
+            let after = host.export_checkpoint().unwrap();
+            assert!(BushelHost::restore_checkpoint(&host, &before.0, &after.1).is_err());
+            cold::check(&deployment, &before, &call, &after, false);
             let mut next = draft;
             next.seq = 2;
             next.op = HostOp::Tab(TabOp::Settle { tick: 351 });
             let new_bind = Some(next.action_digest());
             let replay = authorize(&host, next, new_bind, 0x46);
             assert_eq!(host.submit(&replay).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::DischargeReplayed)));
+            cold::check(&deployment, &after, &replay, &host.export_checkpoint().unwrap(), true);
         } else {
             assert!(host.submit(&call).unwrap().accepted().is_some());
         }
