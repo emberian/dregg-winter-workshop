@@ -12,11 +12,8 @@ use dsig_whir::{
     open, verify, Keccak256, WhirParams,
 };
 
-#[test]
-fn public_prefix() {
+fn quarter_table() -> (super::Public, Vec<Fp>, usize, WhirParams) {
     let (public, _, words) = fixture(0, 0).build_quarter_trace().unwrap();
-    let relation = Relation::load(Schedule::Quarter);
-    let (_, _, statement) = relation.plan(&public);
     assert_eq!(words.len(), 6176);
     assert_eq!(&words[..44], &public.public_words());
     // Reserve the first 128 cells for the public subcube. The actual
@@ -37,6 +34,15 @@ fn public_prefix() {
         profile.config(), vec![23, 22, 21], vec![5, 3, 2], profile.tier.grind_bits(),
     ).unwrap();
     assert_eq!(p.schedule.rounds.iter().map(|r| r.queries).collect::<Vec<_>>(), [25, 17, 15]);
+    (public, table, cells, p)
+}
+
+#[test]
+fn public_prefix() {
+    let (public, mut table, cells, p) = quarter_table();
+    let n = p.num_vars();
+    let relation = Relation::load(Schedule::Quarter);
+    let (_, _, statement) = relation.plan(&public);
     let ctx = keccak256(
         &[
             label_word(b"jsp2/u32/v1"),
@@ -85,6 +91,73 @@ fn public_prefix() {
         if let Some(d) = &dir {
             std::fs::write(d.join(file), bytes).unwrap();
         }
+    }
+}
+
+/// Encoding test only. Two one-variable products share the real n14 table
+/// and one WHIR opening with the public prefix. No private Keccak relation
+/// or verifier-side proof of the mask degrees is supplied here.
+#[test]
+fn exact_degree_shared_opening() {
+    use dsig_field::{
+        libra::{mask_sum, LibraRounds, LimbMaskBank, LIMB_SLOT_VARS},
+        sumcheck::{product_message, verifier_round},
+    };
+    use dsig_whir::{domain::zeta, stack_columns};
+
+    let (_, mut table, cells, p) = quarter_table();
+    let mut rng = XofRng::from_seed([74; 32]);
+    let degrees = [4, 6];
+    let mut bank = LimbMaskBank::sample(degrees.len(), &mut rng);
+    let mut coefficients = Vec::new();
+    for (slot, degree) in degrees.into_iter().enumerate() {
+        let mut coeff: Vec<_> = (0..=degree).map(|_| rng.ext5()).collect();
+        coefficients.push(coeff.clone());
+        // Zero high monomials before conversion. Zeroing high evaluations
+        // would not impose the desired degree at (r, r², r⁴).
+        coeff.resize(1 << LIMB_SLOT_VARS, Ext5::ZERO);
+        zeta(&mut coeff);
+        for (i, value) in coeff.iter().enumerate() {
+            for (limb, column) in bank.limbs.iter_mut().enumerate() {
+                column[(slot << LIMB_SLOT_VARS) + i] = value.0[limb];
+            }
+        }
+    }
+    let packed = stack_columns(&bank.limbs.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let offset = table.len() - packed.len();
+    assert!(offset >= cells);
+    table[offset..].copy_from_slice(&packed);
+    let (commitment, state) = commit_with::<Keccak256>(&p, &table, &mut rng);
+    let mut t = KeccakChannel::evm();
+    t.absorb(b"jsp2/exact-masks", &[commitment.root, commitment.tree_nonce.unwrap()].concat());
+    let mut z: Vec<Ext5> = (0..7).map(|_| t.challenge()).collect();
+    let public_eval = mle_eval_base(&table[..128], &z);
+    z.resize(p.num_vars(), Ext5::ZERO);
+    let mut claims = vec![(z, public_eval)];
+    for (slot, degree) in degrees.into_iter().enumerate() {
+        let mask = bank.view(slot, 1, 3);
+        let mut libra = LibraRounds::new(&mask);
+        let sum = mask_sum(&mask);
+        t.absorb_field(b"mask-sum", &[sum]);
+        let rho: Ext5 = t.challenge();
+        let mut msg = product_message(&vec![vec![Ext5::ZERO, Ext5::ONE]; degree], degree);
+        libra.mask_message(&mask, rho, &mut msg);
+        let (reduced, r) = verifier_round(&mut t, b"round", Ext5::ONE + rho * sum, &msg, degree).unwrap();
+        let eval = libra.bind(&mask, r);
+        assert_eq!(eval, coefficients[slot].iter().rev().fold(Ext5::ZERO, |acc, &x| acc * r + x));
+        assert_eq!(reduced - rho * eval, (0..degree).fold(Ext5::ONE, |acc, _| acc * r));
+        let (mut point, scale) = bank.opening_point(slot, r, 3);
+        point.resize(p.num_vars(), Ext5::ONE); // last aligned subcube
+        assert_eq!(mle_eval_base(&table, &point), scale * eval);
+        claims.push((point, scale * eval));
+    }
+    let proof = open(&p, state, &claims, &mut t.clone()).unwrap();
+    verify(&p, &commitment, &claims, &proof, &mut t.clone()).unwrap();
+    println!("exact masks: shared claims={} wire={}", claims.len(), encode_calldata(&p, &commitment, &claims, &proof).len());
+    for i in 1..claims.len() {
+        let mut wrong = claims.clone();
+        wrong[i].1 += Ext5::ONE;
+        assert!(verify(&p, &commitment, &wrong, &proof, &mut t.clone()).is_err());
     }
 }
 
