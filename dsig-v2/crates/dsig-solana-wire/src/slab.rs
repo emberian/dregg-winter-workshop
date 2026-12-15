@@ -1900,12 +1900,12 @@ fn tiled<L: TierLayout>(vk: &VkView<'_>) -> bool {
 }
 
 /// Charge the low-factor setup to the first equality crank and spread
-/// those 96 products over the remaining cranks. Keeps the large dense
-/// benchmark under 1.25M CU without an extra step for a 6,092-word key.
+/// those products over the remaining cranks. The faster GF64 kernel
+/// leaves room for five cranks on the 6,092-word key.
 #[inline(always)]
 fn eq_budget<L: TierLayout>(vk: &VkView<'_>, cursor: usize) -> usize {
     if tiled::<L>(vk) {
-        if cursor == 0 { L::EQ_CHUNK - 96 } else { L::EQ_CHUNK + 24 }
+        if cursor == 0 { 1128 } else { 1248 }
     } else {
         L::EQ_CHUNK
     }

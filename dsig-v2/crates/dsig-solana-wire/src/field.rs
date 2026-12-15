@@ -46,16 +46,26 @@ pub fn exp16_table() -> &'static [u16; EXP16_LEN] {
     unsafe { &*(TABLES.exp.as_ptr() as *const [u16; EXP16_LEN]) }
 }
 
+// The packed inputs already include log-table scaling. Masking the
+// scaled index discards the other lanes and the two low bits. Integer
+// address arithmetic lets SBF reuse the table base across all six loads.
+#[inline(always)]
+fn log_at(a: u64) -> usize {
+    let offset = (a & 0x3_fffc) as usize;
+    // SAFETY: offset is a multiple of four below LOG16_BYTE_LEN, the
+    // base is four-aligned, and the entire static allocation is live.
+    unsafe { *((TABLES.log.as_ptr() as usize + offset) as *const u32) as usize }
+}
+
 #[inline(always)]
 fn log_byte_off(a: u16) -> usize {
-    // SAFETY: `a` is `u16` (`0..=65535`), strictly in bounds of `TABLES.log` (`65536` `u32`s).
-    unsafe { *(TABLES.log.as_ptr() as *const u32).add(a as usize) as usize }
+    log_at((a as u64) << 2)
 }
 
 #[inline(always)]
 fn exp_at_byte(byte_off: usize) -> u16 {
-    // SAFETY: callers only pass even byte offsets `<= 2 * (EXP16_LEN - 1)` into `TABLES.exp`.
-    unsafe { *(TABLES.exp.as_ptr().add(byte_off) as *const u16) }
+    // SAFETY: callers only pass even byte offsets up to the last u16.
+    unsafe { *((TABLES.exp.as_ptr() as usize + byte_off) as *const u16) }
 }
 
 /// Encoded byte width of an [`Ext3`] element (`3 * 8 = 24` bytes).
@@ -97,49 +107,37 @@ pub fn gf16_inv(a: u16) -> u16 {
     exp_at_byte(65535 * 2 - log_byte_off(a))
 }
 
-/// `T_5 = GF(2^32)` Karatsuba multiplication over `T_4` (non-inlined on SBF, 0 stack spills!).
-#[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
-fn gf32_mul(a: u32, b: u32) -> u32 {
-    let a0 = a as u16;
-    let a1 = (a >> 16) as u16;
-    let b0 = b as u16;
-    let b1 = (b >> 16) as u16;
-
-    let s0 = log_byte_off(a0) + log_byte_off(b0);
-    let p0 = exp_at_byte(s0);
-
-    let s1 = log_byte_off(a1) + log_byte_off(b1);
-    let p1 = exp_at_byte(s1);
-    let p1_x3 = exp_at_byte(s1 + LOG_X3_BYTES);
-
-    let sm = log_byte_off(a0 ^ a1) + log_byte_off(b0 ^ b1);
-    let pm = exp_at_byte(sm);
-
-    let lo = p0 ^ p1;
-    let hi = pm ^ lo ^ p1_x3;
-    (lo as u32) | ((hi as u32) << 16)
+/// Karatsuba factors [low, high, low XOR high] of a packed T_5.
+/// Scale both 16-bit lanes together, before indexing. Input bits
+/// 32..64 are ignored, so callers can leave the upper half intact.
+#[inline(always)]
+fn logs32(a: u64) -> [usize; 3] {
+    let a = a << 2;
+    [log_at(a), log_at(a >> 16), log_at(a ^ (a >> 16))]
 }
 
-/// Pre-logged `T_5 = GF(2^32)` Karatsuba multiply taking all 3 pre-logged byte offsets directly
-/// in `SBPFv3` argument registers `r1..r4` (39 instructions, zero stack spills!).
+#[inline(always)]
+fn join32(s0: usize, s1: usize, sm: usize) -> u64 {
+    let lo = exp_at_byte(s0) as u64 ^ exp_at_byte(s1) as u64;
+    let cross = exp_at_byte(sm) as u64 ^ exp_at_byte(s1 + LOG_X3_BYTES) as u64;
+    // Broadcast lo into both disjoint halves. The high half is
+    // pm XOR lo XOR X_3 * p1 since X_4^2 = 1 + X_3 * X_4.
+    lo * 0x1_0001 ^ (cross << 16)
+}
+
 #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
-fn pre_gf32_mul(l0: usize, l1: usize, lm: usize, b: u32) -> u32 {
-    let b0 = b as u16;
-    let b1 = (b >> 16) as u16;
+fn gf32_mul(a: u64, b: u64) -> u64 {
+    let [a0, a1, am] = logs32(a);
+    let [b0, b1, bm] = logs32(b);
+    join32(a0 + b0, a1 + b1, am + bm)
+}
 
-    let p0 = exp_at_byte(l0 + log_byte_off(b0));
-
-    let s1 = l1 + log_byte_off(b1);
-    let p1 = exp_at_byte(s1);
-    let p1_x3 = exp_at_byte(s1 + LOG_X3_BYTES);
-
-    let pm = exp_at_byte(lm + log_byte_off(b0 ^ b1));
-
-    let lo = p0 ^ p1;
-    let hi = pm ^ lo ^ p1_x3;
-    (lo as u32) | ((hi as u32) << 16)
+#[cfg_attr(target_os = "solana", inline(never))]
+#[cfg_attr(not(target_os = "solana"), inline)]
+fn pre_gf32_mul(l0: usize, l1: usize, lm: usize, b: u64) -> u64 {
+    let [b0, b1, bm] = logs32(b);
+    join32(l0 + b0, l1 + b1, lm + bm)
 }
 
 /// `T_5 = GF(2^32)` multiplication by `X_4`: `(q0 + q1 X_4) X_4 = q1 + (q0 ^ q1 X_3) X_4`.
@@ -189,6 +187,10 @@ pub mod opcount {
     pub static GF64_MUL: AtomicU64 = AtomicU64::new(0);
     pub static GF64_SQUARE: AtomicU64 = AtomicU64::new(0);
     pub static EXT3_MUL: AtomicU64 = AtomicU64::new(0);
+    pub static EXT5_MUL: AtomicU64 = AtomicU64::new(0);
+    pub static EXT5_PRE: AtomicU64 = AtomicU64::new(0);
+    pub static GF64_PRE: AtomicU64 = AtomicU64::new(0);
+    pub static GF64_LOG: AtomicU64 = AtomicU64::new(0);
     static ENABLED: AtomicBool = AtomicBool::new(false);
 
     #[inline(always)]
@@ -208,6 +210,9 @@ pub mod opcount {
     }
 
     pub fn reset() {
+        for counter in [&EXT5_MUL, &EXT5_PRE, &GF64_PRE, &GF64_LOG] {
+            counter.store(0, Relaxed);
+        }
         GF64_MUL.store(0, Relaxed);
         GF64_SQUARE.store(0, Relaxed);
         EXT3_MUL.store(0, Relaxed);
@@ -220,14 +225,14 @@ pub mod opcount {
 pub fn gf64_mul(a: u64, b: u64) -> u64 {
     #[cfg(feature = "opcount")]
     opcount::bump(&opcount::GF64_MUL);
-    let (a0, a1) = (a as u32, (a >> 32) as u32);
-    let (b0, b1) = (b as u32, (b >> 32) as u32);
+    let (a0, a1) = (a, a >> 32);
+    let (b0, b1) = (b, b >> 32);
     let p0 = gf32_mul(a0, b0);
     let p1 = gf32_mul(a1, b1);
     let pm = gf32_mul(a0 ^ a1, b0 ^ b1);
     let lo = p0 ^ p1;
-    let hi = pm ^ lo ^ gf32_mul_x4(p1);
-    (lo as u64) | ((hi as u64) << 32)
+    let hi = pm ^ lo ^ gf32_mul_x4(p1 as u32) as u64;
+    lo | (hi << 32)
 }
 
 /// `T_6 = GF(2^64)` squaring: 4 `LOG16` loads + 7 immediate-offset `EXP16` loads (57 insns, 0 spills!).
@@ -310,10 +315,10 @@ pub fn gf64_inv(a: u64) -> u64 {
     let (a0, a1) = (a as u32, (a >> 32) as u32);
     let a1_x4 = gf32_mul_x4(a1);
     let conj0 = a0 ^ a1_x4;
-    let norm = gf32_mul(a0, conj0) ^ gf32_square(a1);
+    let norm = gf32_mul(a0 as u64, conj0 as u64) as u32 ^ gf32_square(a1);
     let norm_inv = gf32_inv(norm);
-    let r0 = gf32_mul(conj0, norm_inv);
-    let r1 = gf32_mul(a1, norm_inv);
+    let r0 = gf32_mul(conj0 as u64, norm_inv as u64) as u32;
+    let r1 = gf32_mul(a1 as u64, norm_inv as u64) as u32;
     (r0 as u64) | ((r1 as u64) << 32)
 }
 
@@ -376,24 +381,13 @@ impl PreMulGf64 {
     #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn new(a: GF2_64) -> Self {
-        let (a0, a1) = (a.0 as u32, (a.0 >> 32) as u32);
-        let am = a0 ^ a1;
-        let (a00, a01) = (a0 as u16, (a0 >> 16) as u16);
-        let (a10, a11) = (a1 as u16, (a1 >> 16) as u16);
-        let (am0, am1) = (am as u16, (am >> 16) as u16);
-        Self {
-            logs: [
-                log_byte_off(a00) as u32,
-                log_byte_off(a01) as u32,
-                log_byte_off(a00 ^ a01) as u32,
-                log_byte_off(a10) as u32,
-                log_byte_off(a11) as u32,
-                log_byte_off(a10 ^ a11) as u32,
-                log_byte_off(am0) as u32,
-                log_byte_off(am1) as u32,
-                log_byte_off(am0 ^ am1) as u32,
-            ],
-        }
+        #[cfg(feature = "opcount")]
+        opcount::bump(&opcount::GF64_LOG);
+        let a1 = a.0 >> 32;
+        let [x0, x1, xm] = logs32(a.0);
+        let [y0, y1, ym] = logs32(a1);
+        let [z0, z1, zm] = logs32(a.0 ^ a1);
+        Self { logs: [x0, x1, xm, y0, y1, ym, z0, z1, zm].map(|x| x as u32) }
     }
 
     /// Multiply this pre-logged `GF2_64` by `b` (`3` register-passed `pre_gf32_mul` calls!).
@@ -401,8 +395,10 @@ impl PreMulGf64 {
 #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_u64(&self, b: u64) -> u64 {
         #[cfg(feature = "opcount")]
+        opcount::bump(&opcount::GF64_PRE);
+        #[cfg(feature = "opcount")]
         opcount::bump(&opcount::GF64_MUL);
-        let (b0, b1) = (b as u32, (b >> 32) as u32);
+        let (b0, b1) = (b, b >> 32);
         let p0 = pre_gf32_mul(self.logs[0] as usize, self.logs[1] as usize, self.logs[2] as usize, b0);
         let p1 = pre_gf32_mul(self.logs[3] as usize, self.logs[4] as usize, self.logs[5] as usize, b1);
         let pm = pre_gf32_mul(
@@ -412,8 +408,8 @@ impl PreMulGf64 {
             b0 ^ b1,
         );
         let lo = p0 ^ p1;
-        let hi = pm ^ lo ^ gf32_mul_x4(p1);
-        (lo as u64) | ((hi as u64) << 32)
+        let hi = pm ^ lo ^ gf32_mul_x4(p1 as u32) as u64;
+        lo | (hi << 32)
     }
 
     #[inline(always)]
@@ -855,48 +851,16 @@ impl Ext5 {
         ])
     }
 
-    /// 14-multiply Karatsuba `(2 + 3)` multiplication in `T_6[Y] / (Y^5 + Y^2 + 1)`.
+    /// Direct symmetric bilinear product modulo Y^5 + Y^2 + 1.
+    /// Thirteen base products suffice when reduction is part of the map.
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_t(self, rhs: Self) -> Self {
-        let [a0, a1, a2, a3, a4] = self.0;
-        let [b0, b1, b2, b3, b4] = rhs.0;
-
-        let l0 = gf64_mul(a0, b0);
-        let l2 = gf64_mul(a1, b1);
-        let l1 = gf64_mul(a0 ^ a1, b0 ^ b1) ^ l0 ^ l2;
-
-        let h0 = gf64_mul(a2, b2);
-        let d3 = gf64_mul(a3, b3);
-        let h4 = gf64_mul(a4, b4);
-        let h1 = gf64_mul(a2 ^ a3, b2 ^ b3) ^ h0 ^ d3;
-        let h2 = gf64_mul(a2 ^ a4, b2 ^ b4) ^ h0 ^ h4 ^ d3;
-        let h3 = gf64_mul(a3 ^ a4, b3 ^ b4) ^ d3 ^ h4;
-
-        let (s0, s1) = (a0 ^ a2, a1 ^ a3);
-        let (t0, t1) = (b0 ^ b2, b1 ^ b3);
-        let q0 = gf64_mul(s0, t0);
-        let q1 = gf64_mul(s1, t1);
-        let m1 = gf64_mul(s0 ^ s1, t0 ^ t1) ^ q0 ^ q1;
-        let m2 = gf64_mul(s0 ^ a4, t0 ^ b4) ^ q0 ^ h4 ^ q1;
-        let m3 = gf64_mul(s1 ^ a4, t1 ^ b4) ^ q1 ^ h4;
-
-        let c0 = q0 ^ l0 ^ h0;
-        let c1 = m1 ^ l1 ^ h1;
-        let c2 = m2 ^ l2 ^ h2;
-        let c3 = m3 ^ h3;
-
-        let r0 = l0;
-        let r1 = l1;
-        let r2 = l2 ^ c0;
-        let r3 = c1;
-        let r4 = c2 ^ h0;
-        let r5 = c3 ^ h1;
-        let r6 = h2;
-        let r7 = h3;
-        let r8 = h4;
-
-        Self([r0 ^ r5 ^ r8, r1 ^ r6, r2 ^ r5 ^ r7 ^ r8, r3 ^ r6 ^ r8, r4 ^ r7])
+        #[cfg(feature = "opcount")]
+        opcount::bump(&opcount::EXT5_MUL);
+        let a = ext5_forms(self);
+        let b = ext5_forms(rhs);
+        ext5_combine(core::array::from_fn(|i| gf64_mul(a[i], b[i])))
     }
 
     /// Multiply by a base-field scalar `s in T_6`, pre-logging `s` ONCE across all 5 limbs.
@@ -1103,76 +1067,67 @@ impl MulAssign for Ext5 {
     }
 }
 
-/// Pre-logged fixed [`Ext5`] multiplier storing all 14 Karatsuba `GF2_64` factors (`504 B`).
+// Each input mask m contributes the symmetric outer product mm^T.
+// Over F2, the five reduced output matrices lie in the span of the
+// thirteen masks 1,2,6,7,8,9,10,12,17,19,20,23,30 (low bit first).
+// Check all 25 pairs of basis vectors below. Bilinearity extends this
+// certificate to any characteristic-two coefficient field.
+#[inline(always)]
+fn ext5_forms(Ext5([a,b,c,d,e]): Ext5) -> [u64; 13] {
+    let bc = b ^ c;
+    let ae = a ^ e;
+    [a, b, bc, a ^ bc, d, a ^ d, b ^ d, c ^ d, ae, ae ^ b, c ^ e, ae ^ bc, bc ^ d ^ e]
+}
+
+#[inline(always)]
+fn ext5_combine(p: [u64; 13]) -> Ext5 {
+    let ab = p[0] ^ p[1];
+    let de = p[3] ^ p[4] ^ p[11];
+    Ext5([
+        de ^ p[7] ^ p[8] ^ p[10],
+        ab ^ de ^ p[9],
+        p[1] ^ p[6] ^ p[9] ^ p[11] ^ p[12],
+        ab ^ p[2] ^ p[5] ^ p[10],
+        p[2] ^ p[3] ^ p[7] ^ p[11] ^ p[12],
+    ])
+}
+
+#[test]
+fn reduced_product_basis_certificate() {
+    for i in 0..5 {
+        for j in 0..5 {
+            let basis = |k| Ext5(core::array::from_fn(|l| u64::from(k == l)));
+            let mut reduced = 1u16 << (i+j);
+            for bit in (5..=8).rev() {
+                if reduced & (1 << bit) != 0 { reduced ^= 0b100101 << (bit-5); }
+            }
+            let want = Ext5(core::array::from_fn(|k| u64::from(reduced >> k & 1)));
+            assert_eq!(basis(i) * basis(j), want);
+            assert_eq!(PreMulExt5::new(basis(i)).mul(basis(j)), want);
+        }
+    }
+}
+
+/// Fixed multiplier using the same thirteen linear forms as direct multiplication.
 #[derive(Clone, Copy, Debug)]
 pub struct PreMulExt5 {
-    f: [PreMulGf64; 14],
+    f: [PreMulGf64; 13],
 }
 
 impl PreMulExt5 {
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn new(a: Ext5) -> Self {
-        let [a0, a1, a2, a3, a4] = a.0;
-        let (s0, s1) = (a0 ^ a2, a1 ^ a3);
-        Self {
-            f: [
-                PreMulGf64::new(GF2_64(a0)),
-                PreMulGf64::new(GF2_64(a1)),
-                PreMulGf64::new(GF2_64(a0 ^ a1)),
-                PreMulGf64::new(GF2_64(a2)),
-                PreMulGf64::new(GF2_64(a3)),
-                PreMulGf64::new(GF2_64(a4)),
-                PreMulGf64::new(GF2_64(a2 ^ a3)),
-                PreMulGf64::new(GF2_64(a2 ^ a4)),
-                PreMulGf64::new(GF2_64(a3 ^ a4)),
-                PreMulGf64::new(GF2_64(s0)),
-                PreMulGf64::new(GF2_64(s1)),
-                PreMulGf64::new(GF2_64(s0 ^ s1)),
-                PreMulGf64::new(GF2_64(s0 ^ a4)),
-                PreMulGf64::new(GF2_64(s1 ^ a4)),
-            ],
-        }
+        Self { f: ext5_forms(a).map(|x| PreMulGf64::new(GF2_64(x))) }
     }
 
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul(&self, rhs: Ext5) -> Ext5 {
-        let [b0, b1, b2, b3, b4] = rhs.0;
-        let l0 = self.f[0].mul_u64(b0);
-        let l2 = self.f[1].mul_u64(b1);
-        let l1 = self.f[2].mul_u64(b0 ^ b1) ^ l0 ^ l2;
-
-        let h0 = self.f[3].mul_u64(b2);
-        let d3 = self.f[4].mul_u64(b3);
-        let h4 = self.f[5].mul_u64(b4);
-        let h1 = self.f[6].mul_u64(b2 ^ b3) ^ h0 ^ d3;
-        let h2 = self.f[7].mul_u64(b2 ^ b4) ^ h0 ^ h4 ^ d3;
-        let h3 = self.f[8].mul_u64(b3 ^ b4) ^ d3 ^ h4;
-
-        let (t0, t1) = (b0 ^ b2, b1 ^ b3);
-        let q0 = self.f[9].mul_u64(t0);
-        let q1 = self.f[10].mul_u64(t1);
-        let m1 = self.f[11].mul_u64(t0 ^ t1) ^ q0 ^ q1;
-        let m2 = self.f[12].mul_u64(t0 ^ b4) ^ q0 ^ h4 ^ q1;
-        let m3 = self.f[13].mul_u64(t1 ^ b4) ^ q1 ^ h4;
-
-        let c0 = q0 ^ l0 ^ h0;
-        let c1 = m1 ^ l1 ^ h1;
-        let c2 = m2 ^ l2 ^ h2;
-        let c3 = m3 ^ h3;
-
-        let r0 = l0;
-        let r1 = l1;
-        let r2 = l2 ^ c0;
-        let r3 = c1;
-        let r4 = c2 ^ h0;
-        let r5 = c3 ^ h1;
-        let r6 = h2;
-        let r7 = h3;
-        let r8 = h4;
-
-        Ext5([r0 ^ r5 ^ r8, r1 ^ r6, r2 ^ r5 ^ r7 ^ r8, r3 ^ r6 ^ r8, r4 ^ r7])
+        #[cfg(feature = "opcount")]
+        opcount::bump(&opcount::EXT5_PRE);
+        let b = ext5_forms(rhs);
+        ext5_combine(core::array::from_fn(|i| self.f[i].mul_u64(b[i])))
     }
 }
 
@@ -1618,32 +1573,29 @@ pub fn prefix_eq_dot_f<F: SlabExt>(tau: &[F], r: &[F], count: usize) -> F {
         return F::ZERO;
     }
     if count >= (1usize << vars) {
-        let mut prod = F::ONE;
-        for j in 0..vars {
-            prod *= F::ONE ^ tau[j] ^ r[j];
-        }
-        return prod;
+        return eq_eval_f(tau, r);
     }
-    let mut full = [F::ONE; 24];
-    for j in 0..vars {
-        full[j + 1] = full[j] * (F::ONE ^ tau[j] ^ r[j]);
-    }
-    let mut acc = F::ZERO;
-    let mut hi_prefix = F::ONE;
-    for bit in (0..vars).rev() {
-        let b = (count >> bit) & 1;
-        let t_b = tau[bit];
-        let r_b = r[bit];
-        let f0 = (F::ONE ^ t_b) * (F::ONE ^ r_b);
-        let f1 = t_b * r_b;
-        if b == 1 {
-            acc ^= hi_prefix * f0 * full[bit];
-            hi_prefix *= f1;
+    // Fold from the low bits. If the next count bit is zero, only the
+    // lower half contributes. Otherwise subtract the unselected suffix
+    // of the upper half from the complete sum. In characteristic two
+    // lo + hi = (1+t)(1+r) + tr = 1+t+r.
+    let start = count.trailing_zeros() as usize;
+    let last = count.ilog2() as usize;
+    let mut full = eq_eval_f(&tau[..start], &r[..start]);
+    let mut part = F::ZERO;
+    for i in start..vars {
+        let hi = tau[i] * r[i];
+        let both = F::ONE ^ tau[i] ^ r[i];
+        if count >> i & 1 == 0 {
+            part *= both ^ hi;
+            if i < last { full *= both; }
         } else {
-            hi_prefix *= f0;
+            let missing = hi * (full ^ part);
+            full *= both;
+            part = full ^ missing;
         }
     }
-    acc
+    part
 }
 
 #[inline]
@@ -1703,87 +1655,26 @@ pub fn deg3_next_claim(claim: Ext3, g0: Ext3, g2: Ext3, g3: Ext3, r: Ext3) -> Ex
 /// Evaluate `eq(a, b) = prod_i (1 + a_i + b_i)` in characteristic 2.
 #[inline]
 pub fn eq_eval(a: &[Ext3], b: &[Ext3]) -> Ext3 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut acc = Ext3::ONE;
-    for i in 0..a.len() {
-        acc *= Ext3::ONE ^ a[i] ^ b[i];
-    }
-    acc
+    eq_eval_f(a, b)
 }
 
 /// Evaluate `eq(r, idx)` at a Boolean index `idx` without allocating a table.
 #[inline]
 pub fn eq_at_index(r: &[Ext3], idx: usize) -> Ext3 {
-    let mut acc = Ext3::ONE;
-    for (bit, &ri) in r.iter().enumerate() {
-        acc *= if ((idx >> bit) & 1) == 1 { ri } else { Ext3::ONE ^ ri };
-    }
-    acc
+    eq_at_index_f(r, idx)
 }
 
 /// Fill `out[..1 << r.len()]` with `eq(r, x)` in-place (LSB-first: bit `k` of `x` binds `r[k]`),
 /// pre-logging `r[var]` for layers with `half >= 4` via [`PreMulExt3`].
 pub fn fill_eq_table(r: &[Ext3], out: &mut [Ext3]) {
-    let len = 1usize << r.len();
-    debug_assert!(out.len() >= len);
-    out[0] = Ext3::ONE;
-    for (var, &rv) in r.iter().enumerate() {
-        let half = 1usize << var;
-        if half >= 4 {
-            let pre = PreMulExt3::new(rv);
-            for i in 0..half {
-                let cur = out[i];
-                let hi = pre.mul(cur);
-                out[i + half] = hi;
-                out[i] = cur ^ hi;
-            }
-        } else {
-            for i in 0..half {
-                let cur = out[i];
-                let hi = cur * rv;
-                out[i + half] = hi;
-                out[i] = cur ^ hi;
-            }
-        }
-    }
+    fill_eq_table_f(r, out)
 }
 
 /// Evaluate `sum_{i = 0}^{count - 1} eq(tau, i) * eq(r, i)` in `O(vars)` multiplications.
 #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
 pub fn prefix_eq_dot(tau: &[Ext3], r: &[Ext3], count: usize) -> Ext3 {
-    debug_assert_eq!(tau.len(), r.len());
-    let vars = tau.len();
-    if count == 0 {
-        return Ext3::ZERO;
-    }
-    if count >= (1usize << vars) {
-        let mut prod = Ext3::ONE;
-        for j in 0..vars {
-            prod *= Ext3::ONE ^ tau[j] ^ r[j];
-        }
-        return prod;
-    }
-    let mut full = [Ext3::ONE; 24];
-    for j in 0..vars {
-        full[j + 1] = full[j] * (Ext3::ONE ^ tau[j] ^ r[j]);
-    }
-    let mut acc = Ext3::ZERO;
-    let mut hi_prefix = Ext3::ONE;
-    for bit in (0..vars).rev() {
-        let b = (count >> bit) & 1;
-        let t_b = tau[bit];
-        let r_b = r[bit];
-        let f0 = (Ext3::ONE ^ t_b) * (Ext3::ONE ^ r_b);
-        let f1 = t_b * r_b;
-        if b == 1 {
-            acc ^= hi_prefix * f0 * full[bit];
-            hi_prefix *= f1;
-        } else {
-            hi_prefix *= f0;
-        }
-    }
-    acc
+    prefix_eq_dot_f(tau, r, count)
 }
 
 /// Evaluate `mle_u64(word, eq_j)` where `eq_j` has length 64 (zero multiplications: pure XORs!).
@@ -2098,10 +1989,10 @@ mod tests {
         let mut er = [Ext3::ZERO; 512];
         fill_eq_table(&tau, &mut et);
         fill_eq_table(&r, &mut er);
-        for cnt in [0usize, 1, 7, 16, 177, 440, 511, 512] {
-            let mut dense = Ext3::ZERO;
-            for i in 0..cnt {
-                dense ^= et[i] * er[i];
+        let mut dense = Ext3::ZERO;
+        for cnt in 0..=512 {
+            if cnt > 0 {
+                dense ^= et[cnt - 1] * er[cnt - 1];
             }
             assert_eq!(prefix_eq_dot(&tau, &r, cnt), dense, "cnt={cnt}");
         }

@@ -768,9 +768,9 @@ pub fn ix_zk_verify_crank_auto(
     };
     let (max_steps, row_chunk): (u8, Option<u16>) = if tier == ZK_RECEIPT_TIER {
         match step {
-            // Checked cycles with 32-row correlation tables. 225 rows reached
-            // 1.220M CU in LiteSVM, below the 1.4M transaction budget.
-            STEP_WPRG_WEIGHTS if profiled_pool5_weights(stage_data) => (1, Some(225)),
+            // Checked cycles with 32-row correlation tables. 260 rows reached
+            // 1.252M CU in LiteSVM, below the 1.4M transaction budget.
+            STEP_WPRG_WEIGHTS if profiled_pool5_weights(stage_data) => (1, Some(260)),
             STEP_OUTER_CONST if profiled_pool5_weights(stage_data) => (2, None),
             STEP_INNER_FINAL => (2, None), // inner final and ring switch
             _ => (1, None),
