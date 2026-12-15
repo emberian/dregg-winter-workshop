@@ -85,6 +85,36 @@ settlement cost above the proxy. Reprice the full transaction once those
 constraints are included. The [recursive tree experiment](README.md#settlement-experiments)
 also checks a partial claim and currently expands a single proof.
 
+### Immediate settlement and local acceptance
+
+Run [`python3 dreggference/scripts/settlement_budget.py`](../scripts/settlement_budget.py)
+to compare two proposed services. Immediate settlement would verify a spend
+on Ethereum before crediting it. With local acceptance the recipient would
+verify funded ancestry and wait for Ethereum to order authenticated spend
+tags. A later checkpoint would validate the ordered transfers on chain.
+Keep pending outputs separate from spendable vault roots.
+
+The model uses one order per transaction. Its illustrative 4,648 bytes
+include 352 public bytes and two 64-byte keys with 2,084-byte
+[one-time signatures](../../qsag/crates/qsag-core/src/jorts_keccak.rs).
+All bytes are priced as nonzero before framing. Each hidden note must bind
+its unique authorization key. The signatures must bind the entire order.
+The existing relation does neither. Standalone guard security needs review.
+
+With proof delivery off chain, the order floor is **206,920 gas**.
+Appending the same 93,656-byte JSPQ proof for availability raises it to
+**3,935,580**, already 163,920 above the immediate floor. At a target of
+one million gas per transfer the off-chain case leaves at most 793,080 gas
+for a solo checkpoint or 6,344,640 for eight orders. These are budgets.
+Use `--target`, `--order-exec` and `--checkpoint-gas` to vary the target,
+order execution (including 800 chain steps and state writes) and total
+checkpoint gas across all calls. Each call must fit its own gas limit.
+
+Count encrypted delivery, root publication, proof retention and recovery
+separately. Test a two-hop payment followed by a unilateral exit with both
+senders and the operator offline. Require bounded exit cost and hidden
+ancestry before treating local acceptance as a usable payment.
+
 ### Client comparison
 
 Both direct relations have two inputs, three output commitments, uint128
