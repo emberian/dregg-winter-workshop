@@ -592,6 +592,11 @@ interface IDreggFiVault {
         uint128 buyDelivered,
         address solverOriginRecipient
     ) external payable returns (bytes32 intentId, bytes32 fillKey, bytes32 proceedsCm);
+    function fillSolanaIntentOnTarget(
+        DreggFiTypes.CrossChainCoReceiptTerms calldata terms,
+        uint128 buyDelivered,
+        bytes32 solverSolanaAccount
+    ) external payable returns (bytes32 intentId, bytes32 fillKey, bytes32 proceedsCm);
     function settleOriginEscrowViaSpine(
         DreggFiTypes.CrossChainCoReceiptTerms calldata terms,
         DreggFiTypes.OutboxPayoutClaim calldata claim,

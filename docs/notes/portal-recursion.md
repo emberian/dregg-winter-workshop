@@ -40,7 +40,7 @@ DSIG_THREADS=2 cargo test --locked --offline -j2 -p panzk-zkvm --lib -- gigacirc
 
 ## Public interchain demonstration
 
-The [browser check](../../dreggference/web/scripts/evm-check.mjs) uses synthetic Solana terms and local spend verification. The [Lair watch](../../panzk/crates/panzk-zkvm/src/lair/interchain.rs) observes the authoritative origin escrow and exports XCESCR01. A watch cannot prove remote finality or absence. Keep one escrow lifecycle.
+The [browser check](../../dreggference/web/scripts/evm-check.mjs) uses synthetic Solana terms and local spend verification. The [Lair watch](../../panzk/crates/panzk-zkvm/src/lair/interchain.rs) observes the authoritative origin escrow. Preselected settlements and refunds export XCESCR01. Successful open-solver credits export XCSOLP01, committing the full 32-byte winning account along with the outcome. A watch cannot prove remote finality or absence. Keep one escrow lifecycle.
 
 Require a real origin reservation, a finalized destination fill, independent recipient recovery and a private spend accepted on Sepolia. Settle the origin against authenticated remote evidence. In a separate run demonstrate the refund path and delayed delivery. Bind the full 32-byte Solana payout key separately from an EVM address. Publish both chains' receipts and identify the public amounts and linking identifiers. The [payment milestones](../../dreggference/evm/COMPARISON.md) cover the destination leg.
 
@@ -150,7 +150,7 @@ On the four-shard RAM proof, thirteen Arena hosts sent 73,832 inner bytes before
 
 The Qrom148 diamond checks an independently authorized host cut with a signed Bushel class registration between fork and merge. It preserves 100 units and distinguishes the previous journal head. The [checkpoint regression](epoch-frontier.md) demonstrates that replaying a later block alone omits the earlier effects. Cross-frontier single use, consensus finality and the recursive binding of these roots remain separate.
 
-The [Lair watch regression](../../panzk/crates/panzk-zkvm/src/lair/tests/interchain.rs) now exercises the host payout callback. A failed credit leaves the watch unresolved. The [wire tests](../../dreggference/crates/dreggference-wire/src/interchain.rs) stage a balance-sheet debit and recipient credit and check that a failed credit leaves the refund deadline and nonce intact. A later successful application resolves the escrow once. The host must still arrange rollback for its own writes. The outbox root in the fixture is synthetic.
+The [Lair watch regression](../../panzk/crates/panzk-zkvm/src/lair/tests/interchain.rs) now exercises the host payout callback. A failed credit leaves the watch unresolved. In open mode the origin retains the winning account after credit so the callback can commit it without retaining the outbox path. Changing just byte 31 of the payout key changes the exported commitment for the same funded intent. The [wire tests](../../dreggference/crates/dreggference-wire/src/interchain.rs) stage a balance-sheet debit and recipient credit and check that a failed credit leaves the refund deadline and nonce intact. A later successful application resolves the escrow once. The host must still arrange rollback for its own writes. The outbox root in the fixture is synthetic.
 
 ## A useful receipt after two workers leave
 

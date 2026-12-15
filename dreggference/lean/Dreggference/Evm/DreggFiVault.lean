@@ -501,7 +501,8 @@ def dreggFiVaultProg : EvmProg := {
            -- Terminal handlers shared by the lazy and immediate selectors. Both
            -- return directly to the caller and use the entrypoint register bank.
            { name := "depositEth", body := vaultDepositEth },
-           { name := "depositErc20", body := vaultDepositErc20 }]
+           { name := "depositErc20", body := vaultDepositErc20 },
+           { name := "fillTarget", body := vaultFillCrossChainIntentOnTarget }]
   main := selectorDispatch ([
     ("flashSettleCoReceiptFill(bytes32,uint128)", vaultFlashSettleCoReceiptFill),
     ("flashBeginCoReceiptFill((bytes32,bytes32,(bytes32,bytes32,uint128,uint128,uint128,uint64,uint64,uint64,uint128,bytes32,bytes32,bytes32,bytes32),uint128,uint128,bytes32,bytes32),bytes,address,bytes)",
@@ -516,7 +517,8 @@ def dreggFiVaultProg : EvmProg := {
     ("escrowCrossChainIntent((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32))",
       vaultEscrowCrossChainIntent),
     ("fillCrossChainIntentOnTarget((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),uint128,address)",
-      vaultFillCrossChainIntentOnTarget),
+      .callFn 8),
+    (fillSolanaIntent, .callFn 8),
     ("settleOriginEscrowViaSpine((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,address,uint128,bytes32,uint64,bytes32,bytes16),uint256,bytes32[])",
       vaultSettleOriginEscrowViaSpine),
     ("requestOriginRefund((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),bytes)",

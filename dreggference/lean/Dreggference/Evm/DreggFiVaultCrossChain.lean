@@ -100,7 +100,14 @@ evm_fn vaultEscrowCrossChainIntent := {
   return_words! [intentId];
 }
 
-/-- `fillCrossChainIntentOnTarget(CrossChainCoReceiptTerms,uint128,address)` (`11d46fda`). -/
+/-- The open solver's payout belongs to the Solana origin. Preserve all 32 bytes. -/
+def fillSolanaIntent :=
+  "fillSolanaIntentOnTarget((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),uint128,bytes32)"
+
+def isSolanaFill : EvmStmt := eEq (getVar 0) (pushU32 (abiSelector32 fillSolanaIntent))
+
+/-- Shared target logic. Only the payout ABI and event differ. The fill key and
+    replay guard must be shared between both entry points. -/
 def vaultFillCrossChainIntentOnTarget : EvmStmt :=
   seqList [
     vRequireInitialized,
@@ -109,7 +116,12 @@ def vaultFillCrossChainIntentOnTarget : EvmStmt :=
     .callFn vFnIdxValidateCrossChainIntent,
     setVar 6 (getVar 47),
     decodeAbiUintToVar 128 (pushNat 452) 2, -- buyDelivered
-    decodeAbiUintToVar 160 (pushNat 484) 3, -- solverOriginRecipient
+    ifThenElse isSolanaFill
+      (seqList [
+        setVar 3 (eCalldataLoad (pushNat 484)),
+        require (eNe (getVar 3) (pushNat 0)) "InvalidTerms()"
+      ])
+      (decodeAbiUintToVar 160 (pushNat 484) 3),
     setVar 4 (eSload (pushNat vSlotPoolScope)),
     require (eEq (eCalldataLoad (pushNat 36)) (getVar 4)) "ScopeMismatch()",
     require (eLe eTimestamp (eCalldataLoad (pushNat 324))) "OrderExpired()",
@@ -150,10 +162,15 @@ def vaultFillCrossChainIntentOnTarget : EvmStmt :=
     sstoreMap (getVar 8) vMapVaultLiability (getVar 13),
     setVar 32 (getVar 11),
     .callFn vFnIdxInsertLeaf,
-    emitEvent
-      "CrossChainIntentFilledOnTarget(bytes32,bytes32,bytes32,address,uint128,bytes32,uint64)"
-      [getVar 6, getVar 7, eCalldataLoad (pushNat 4)]
-      [getVar 3, getVar 9, getVar 11, eTimestamp],
+    ifThenElse isSolanaFill
+      (emitEvent
+        "SolanaIntentFilledOnTarget(bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint64)"
+        [getVar 6, getVar 7, eCalldataLoad (pushNat 4)]
+        [getVar 3, getVar 9, getVar 11, eTimestamp])
+      (emitEvent
+        "CrossChainIntentFilledOnTarget(bytes32,bytes32,bytes32,address,uint128,bytes32,uint64)"
+        [getVar 6, getVar 7, eCalldataLoad (pushNat 4)]
+        [getVar 3, getVar 9, getVar 11, eTimestamp]),
     vReleaseOuterAndReturn [getVar 6, getVar 7, getVar 11]
   ]
 

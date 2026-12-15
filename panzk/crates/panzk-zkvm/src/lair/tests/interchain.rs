@@ -5,9 +5,43 @@ use crate::lair::interchain::{REFUNDED_TO_MAKER, SCHEMA_ESCROW_OUTCOME_V1, SETTL
 use crate::soonvar::{BrokenReason, SoonError};
 use dreggference_wire::interchain::{
     CrossChainCoReceiptTerms, EscrowLifecycle, EvmOutboxPayoutClaim, EvmSpineTipFields,
-    INTERCHAIN_NATIVE_ASSET, InterchainError, InterchainSettlementVerifier, evm_pool_scope,
-    layerless_spine_scope, solana_pool_scope, SolanaEvmPayoutRoute, SolanaToEvmScope,
+    INTERCHAIN_NATIVE_ASSET, InterchainError, InterchainSettlementVerifier, SolanaEvmPayoutRoute,
+    SolanaToEvmScope, evm_pool_scope, layerless_spine_scope, solana_pool_scope,
 };
+
+fn terms_for_nonce(nonce: [u8; 32]) -> CrossChainCoReceiptTerms {
+    CrossChainCoReceiptTerms {
+        origin_chain_scope: solana_pool_scope(&[3; 32], &[4; 32], &[5; 32]),
+        target_chain_scope: evm_pool_scope(8453, &[6; 20], &[7; 32]),
+        origin_nullifier: [8; 32],
+        sell_asset: INTERCHAIN_NATIVE_ASSET,
+        sell_amount: 500,
+        buy_asset: INTERCHAIN_NATIVE_ASSET,
+        min_buy_amount: 90,
+        receive_precommit: [10; 32],
+        owner_root: [11; 32],
+        target_proceeds_cm: [0; 32],
+        expiry_timestamp: 100,
+        drglink_bus_commit48: crate::drglink_bus_commit48(3, [12; 4], [13; 4]),
+        nonce,
+    }
+}
+
+fn delayed_claim(spine_scope: [u8; 32], terms: &CrossChainCoReceiptTerms) -> EvmOutboxPayoutClaim {
+    EvmOutboxPayoutClaim {
+        outbox_root: [0; 32],
+        spine_scope,
+        target_chain_scope: terms.target_chain_scope,
+        intent_id: terms.intent_id(),
+        fill_key: terms.fill_key(),
+        asset: terms.sell_asset,
+        recipient: [17; 20],
+        amount: 0,
+        payout_nonce: [18; 32],
+        fill_timestamp: 99,
+        drglink_bus_commit48: terms.drglink_bus_commit48,
+    }
+}
 
 #[test]
 fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
@@ -42,29 +76,20 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
         solver_alias: [17; 20],
         salt: [14; 32],
     };
-    let alternate = SolanaEvmPayoutRoute { salt: [16; 32], ..route };
-    let a = CrossChainCoReceiptTerms {
-        origin_chain_scope: solana_pool_scope(&[3; 32], &[4; 32], &[5; 32]),
-        target_chain_scope: evm_pool_scope(8453, &[6; 20], &[7; 32]),
-        origin_nullifier: [8; 32],
-        sell_asset: INTERCHAIN_NATIVE_ASSET,
-        sell_amount: 500,
-        buy_asset: INTERCHAIN_NATIVE_ASSET,
-        min_buy_amount: 90,
-        receive_precommit: [10; 32],
-        owner_root: [11; 32],
-        target_proceeds_cm: [0; 32],
-        expiry_timestamp: 100,
-        drglink_bus_commit48: crate::drglink_bus_commit48(3, [12; 4], [13; 4]),
-        nonce: route.intent_nonce(scope).unwrap(),
+    let alternate = SolanaEvmPayoutRoute {
+        salt: [16; 32],
+        ..route
     };
+    let a = terms_for_nonce(route.intent_nonce(scope).unwrap());
     let b = CrossChainCoReceiptTerms {
         origin_nullifier: [15; 32],
         nonce: alternate.intent_nonce(scope).unwrap(),
         ..a
     };
     let id_a = source.escrow_solana_origin(scope, &route, a, 90).unwrap();
-    let id_b = source.escrow_solana_origin(scope, &alternate, b, 90).unwrap();
+    let id_b = source
+        .escrow_solana_origin(scope, &alternate, b, 90)
+        .unwrap();
     let watch_a = lair
         .watch_escrow(&source, id_a, &reg, [9; 50], vec![], 10, 50, [1; 4])
         .unwrap();
@@ -122,19 +147,7 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
         assert_eq!(lair.poll_escrow(watch, &source, &reg, 13, [4; 4]), Ok(None));
     }
 
-    let mut claim = EvmOutboxPayoutClaim {
-        outbox_root: [0; 32],
-        spine_scope,
-        target_chain_scope: a.target_chain_scope,
-        intent_id: id_a,
-        fill_key: a.fill_key(),
-        asset: a.sell_asset,
-        recipient: [17; 20],
-        amount: 0,
-        payout_nonce: [18; 32],
-        fill_timestamp: 99,
-        drglink_bus_commit48: a.drglink_bus_commit48,
-    };
+    let mut claim = delayed_claim(spine_scope, &a);
     claim.outbox_root = claim.leaf_hash();
     assert_eq!(
         source.settle_solana_origin_via_spine(scope, &route, &a, &claim, 0, &[]),
@@ -171,7 +184,10 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
         }),
         Err(InterchainError::ScopeMismatch)
     );
-    assert_eq!(lair.poll_escrow(watch_a, &source, &reg, 14, [4; 4]), Ok(None));
+    assert_eq!(
+        lair.poll_escrow(watch_a, &source, &reg, 14, [4; 4]),
+        Ok(None)
+    );
     let mut credited = None;
     let payout = source
         .settle_solana_origin_and_apply(scope, &route, &a, &claim, 0, &[], |p| {
@@ -224,4 +240,74 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
         .unwrap();
     assert_eq!(refund.scalar_value, REFUNDED_TO_MAKER);
     assert_ne!(refund.resolved_port.commit, settled.resolved_port.commit);
+}
+
+#[test]
+fn open_solver_watch_commits_the_credited_account_after_retry() {
+    use crate::lair::interchain::SCHEMA_OPEN_SOLANA_PAYOUT_V1;
+    use dreggference_wire::interchain::{SolanaOpenFill, SolanaOpenOrder};
+
+    let run = |payout_account| {
+        let (mut lair, _) = make_test_lair(42, 0x55);
+        let registry = MembraneRegistry::new();
+        let spine_scope = layerless_spine_scope(&[1; 32], &[2; 32]);
+        let mut source = InterchainSettlementVerifier::new(spine_scope, 10);
+        let scope = SolanaToEvmScope::new(&[3; 32], &[4; 32], &[5; 32], 8453, &[6; 20], &[7; 32]);
+        let order = SolanaOpenOrder { salt: [14; 32] };
+        let terms = terms_for_nonce(order.intent_nonce(scope).unwrap());
+        let id = source
+            .escrow_open_solana_origin(scope, &order, terms, 90)
+            .unwrap();
+        let watch = lair
+            .watch_escrow(&source, id, &registry, [9; 50], vec![], 10, 50, [1; 4])
+            .unwrap();
+        assert_eq!(source.request_refund_by_id(&id, 111), Ok(121));
+        let mut fill = SolanaOpenFill {
+            payout_account,
+            claim: delayed_claim(spine_scope, &terms),
+        };
+        // Local observation model only. Finality is supplied by the host.
+        fill.claim.outbox_root = fill.leaf_hash();
+        source.finalized_outbox_roots.insert(fill.claim.outbox_root);
+        assert_eq!(
+            source.settle_open_solana_origin_and_apply(
+                scope,
+                &order,
+                &terms,
+                &fill,
+                0,
+                &[],
+                |_| { Err(InterchainError::Overflow) }
+            ),
+            Err(InterchainError::Overflow)
+        );
+        assert_eq!(
+            lair.poll_escrow(watch, &source, &registry, 14, [4; 4]),
+            Ok(None)
+        );
+        let mut credited = None;
+        source
+            .settle_open_solana_origin_and_apply(scope, &order, &terms, &fill, 0, &[], |p| {
+                credited = Some(p.account);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(credited, Some(payout_account));
+        // The callback uses only authoritative state. No solver receipt is passed to Lair.
+        let result = lair
+            .poll_escrow(watch, &source, &registry, 15, [4; 4])
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.scalar_value, SETTLED_TO_SOLVER);
+        assert_eq!(result.resolved_port.schema, SCHEMA_OPEN_SOLANA_PAYOUT_V1);
+        (id, result.resolved_port.commit)
+    };
+    let winner = [17; 32];
+    let mut other = winner;
+    other[31] ^= 1;
+    let (intent, first) = run(winner);
+    assert_eq!(run(winner), (intent, first));
+    let (same_intent, second) = run(other);
+    assert_eq!(same_intent, intent);
+    assert_ne!(first, second);
 }

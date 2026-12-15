@@ -834,6 +834,9 @@ pub enum EscrowLifecycle {
         challenge_deadline: u64,
     },
     SettledToSolver,
+    /// The winning Solana account is chosen at fill, so it cannot be recovered
+    /// from the original terms. Keep it with the successful local credit.
+    SettledOpenSolana { payout_account: [u8; 32] },
     RefundedToMaker,
 }
 
@@ -938,7 +941,10 @@ impl InterchainSettlementVerifier {
             amount,
         };
         self.settle_origin_with(
-            terms, &fill.claim, || fill.leaf_hash(), leaf_index, merkle_proof, || apply(payout),
+            terms, &fill.claim, || fill.leaf_hash(), leaf_index, merkle_proof, || {
+                apply(payout)?;
+                Ok(Some(payout.account))
+            },
         )?;
         Ok(payout)
     }
@@ -983,7 +989,7 @@ impl InterchainSettlementVerifier {
             amount,
         };
         self.settle_origin_with(
-            terms, claim, || claim.leaf_hash(), leaf_index, merkle_proof, || apply(payout),
+            terms, claim, || claim.leaf_hash(), leaf_index, merkle_proof, || apply(payout).map(|()| None),
         )?;
         Ok(payout)
     }
@@ -1001,7 +1007,7 @@ impl InterchainSettlementVerifier {
         leaf_index: u64,
         merkle_proof: &[[u8; 32]],
     ) -> Result<(), InterchainError> {
-        self.settle_origin_with(terms, claim, || claim.leaf_hash(), leaf_index, merkle_proof, || Ok(()))
+        self.settle_origin_with(terms, claim, || claim.leaf_hash(), leaf_index, merkle_proof, || Ok(None))
     }
 
     fn settle_origin_with(
@@ -1011,7 +1017,7 @@ impl InterchainSettlementVerifier {
         leaf_hash: impl FnOnce() -> [u8; 32],
         leaf_index: u64,
         merkle_proof: &[[u8; 32]],
-        apply: impl FnOnce() -> Result<(), InterchainError>,
+        apply: impl FnOnce() -> Result<Option<[u8; 32]>, InterchainError>,
     ) -> Result<(), InterchainError> {
         let id = terms.intent_id();
         let Some((esc_terms, status)) = self.escrows.get(&id).copied() else {
@@ -1048,10 +1054,13 @@ impl InterchainSettlementVerifier {
             return Err(InterchainError::InvalidMerkleProof);
         }
 
-        apply()?;
+        let settled = match apply()? {
+            Some(payout_account) => EscrowLifecycle::SettledOpenSolana { payout_account },
+            None => EscrowLifecycle::SettledToSolver,
+        };
         self.spent_outbox_nonces.insert(claim.payout_nonce);
         self.filled_on_target.insert(id);
-        self.escrows.insert(id, (esc_terms, EscrowLifecycle::SettledToSolver));
+        self.escrows.insert(id, (esc_terms, settled));
         Ok(())
     }
 
@@ -1065,7 +1074,8 @@ impl InterchainSettlementVerifier {
             ),
             EscrowLifecycle::RefundRequested { challenge_deadline, .. } =>
                 RecoveryStep::FinalizeFrom(challenge_deadline.checked_add(1).ok_or(InterchainError::Overflow)?),
-            EscrowLifecycle::SettledToSolver => RecoveryStep::PaidSolver,
+            EscrowLifecycle::SettledToSolver | EscrowLifecycle::SettledOpenSolana { .. } =>
+                RecoveryStep::PaidSolver,
             EscrowLifecycle::RefundedToMaker => RecoveryStep::RefundedMaker,
         })
     }
@@ -1126,7 +1136,9 @@ impl InterchainSettlementVerifier {
         let challenge_deadline = match *status {
             EscrowLifecycle::RefundRequested { challenge_deadline, .. } => challenge_deadline,
             EscrowLifecycle::Open => return Err(InterchainError::RefundNotRequested),
-            EscrowLifecycle::SettledToSolver | EscrowLifecycle::RefundedToMaker => {
+            EscrowLifecycle::SettledToSolver
+            | EscrowLifecycle::SettledOpenSolana { .. }
+            | EscrowLifecycle::RefundedToMaker => {
                 return Err(InterchainError::IntentNotOpen);
             }
         };
@@ -1389,6 +1401,7 @@ mod tests {
         }).unwrap();
         assert_eq!(v.recovery_step(&terms.intent_id()), Ok(RecoveryStep::PaidSolver));
         assert_eq!(paid, Some(SolanaOriginPayout { account: [19; 32], asset: [10; 32], amount: 73 }));
+        assert_eq!(v.escrows[&id].1, EscrowLifecycle::SettledOpenSolana { payout_account: [19; 32] });
         assert_eq!(v.finalize_origin_refund(&terms, 122), Err(InterchainError::IntentNotOpen));
         assert_eq!(
             v.settle_open_solana_origin_and_apply(scope, &order, &terms, &fill, 1, &path, |_| {
