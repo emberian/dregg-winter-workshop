@@ -28,6 +28,8 @@ The current browser check stops at local spend verification and EVM statement re
 | Wallet delivery | Expose the row prover and hint generation to the browser or relay. Resolve memo delivery and backup. Recover the recipient's note from published data with the sender offline, then use it for another spend. |
 | Public demo | Configure Sepolia chain scope, verifier digest, addresses, explorer and wallet network handling. Publish the app and reproduce the two-wallet test from a fresh browser with no privileged test RPC methods. Record addresses and transaction hashes here. |
 
+A December 15 Chrome 159 rerun of `node scripts/evm-check.mjs --fill-only` used local Anvil with a synthetic Solana origin. The ETH target fill used 92,397 gas and its root publication used 71,717 gas. Recovery took 8.9 ms. One browser thread generated a 94,232-byte Quarter spend in 2.48 s. Local verification and EVM statement reconstruction matched, with `settled=false`. This is a different proof from the experimental row opening below.
+
 The direct payment route bypasses general SemVM recursion. The [fixed-point verifier](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs) rebuilds public matrix evaluators from the books and decides carried claims on the host. The [EVM component library](../lean/Dreggference/Evm/Zku1SemVmVerifier.lean) has no verifyReceipt entry point. A constant-size universal receipt remains a research goal. Raising the separate Spine bridge limit cannot complete the payment verifier.
 
 ### December 15 joined cost check
@@ -48,6 +50,8 @@ Run [row_spend_budget.py](../scripts/row_spend_budget.py) after generating the s
 The subtotal combines a Cancun execution instrument with a separate settlement test and Osaka calldata accounting. The remaining margin must also cover call overhead, memory expansion and any gas needed to enter nested calls. The quotient already consumes packed tower hints. Counting their conversion as a future saving would double-count an existing optimization. The first target is a complete direct spend with no supplied intermediate claims. The reference price requires a further major reduction in execution.
 
 The [browser preflight](../web/src/evm-snapshot.ts) checks a Sepolia snapshot against independently configured addresses, scope and spend key digest. It checks code presence. Deployment and runtime identity still need independent confirmation.
+
+The [column weight diagnostic](../../docs/notes/row-h.md) matched all 512 entries on seeds 23–25. Factoring reduces the operation model from 35,145 to 1,829 extension products at the cost of extra bit operations and lookup tables. Its EVM cost is still unmeasured.
 
 The modeled opening alone exceeds the entire reference verifier allowance by 7,250,026 gas. The floor leaves 204,871 gas below the standalone reference. At the 3M stretch goal even zero execution would require removing the equivalent of at least 31,286 nonzero bytes. For one funded-pool deposit, one standalone root publication and one self-submitted transfer, the published reference totals 5,605,274 gas. The two measured local setup calls cost 150,530 gas, leaving 5,454,744 gas for a break-even transfer in this combination. Shared publication changes the economics. Neither comparison includes withdrawal.
 

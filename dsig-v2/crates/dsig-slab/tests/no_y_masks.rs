@@ -9,45 +9,9 @@ use dsig_slab::{
     layout::Layout,
 };
 
-// Find a right inverse on one aligned 256-word block. Each control bit
-// changes the final bit evaluation by its 20-variable equality weight.
-fn compensate(point: &[E], mut target: E) -> [u64; 56] {
-    let lanes = eq_table(&point[..6]);
-    let words = eq_table(&point[6..]);
-    let mut basis = vec![(E::ZERO, [0u64; 56]); 320];
-    let pivot = |x: E| {
-        x.0.iter()
-            .enumerate()
-            .find(|(_, k)| k.0 != 0)
-            .map(|(i, k)| 64 * i + k.0.trailing_zeros() as usize)
-    };
-    for (j, &w) in words[200..256].iter().enumerate() {
-        for (b, &a) in lanes.iter().enumerate() {
-            let mut x = a * w;
-            let mut v = [0; 56];
-            v[j] = 1u64 << b;
-            while let Some(i) = pivot(x) {
-                if basis[i].0 == E::ZERO {
-                    basis[i] = (x, v);
-                    break;
-                }
-                x ^= basis[i].0;
-                for (t, d) in v.iter_mut().zip(basis[i].1) {
-                    *t ^= d;
-                }
-            }
-        }
-    }
-    assert!(basis.iter().all(|(x, _)| *x != E::ZERO));
-    let mut out = [0; 56];
-    while let Some(i) = pivot(target) {
-        target ^= basis[i].0;
-        for (t, d) in out.iter_mut().zip(basis[i].1) {
-            *t ^= d;
-        }
-    }
-    out
-}
+#[path = "no_y_masks/controls.rs"]
+mod controls;
+use controls::compensate;
 
 #[test]
 fn scalar_only_replays_hidden_batch() {

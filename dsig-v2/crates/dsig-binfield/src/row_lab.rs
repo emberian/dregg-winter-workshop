@@ -12,6 +12,9 @@ use crate::{
     poly::eq_table,
 };
 
+#[cfg(any(test, debug_assertions))]
+#[path = "row_h.rs"]
+mod row_h;
 #[path = "row_rank.rs"]
 mod row_rank;
 #[path = "row_recover.rs"]
@@ -65,6 +68,8 @@ pub struct RowState {
 }
 
 struct Claim {
+    #[cfg(any(test, debug_assertions))]
+    coins: (E, E),
     sigma: E,
     right: Vec<E>,
     w: Vec<E>,
@@ -109,7 +114,13 @@ fn bind(
     for &(i, v) in &bank.terms {
         w[physical(i)] ^= eta * v;
     }
-    Ok(Claim { sigma, right, w })
+    Ok(Claim {
+        sigma,
+        right,
+        w,
+        #[cfg(any(test, debug_assertions))]
+        coins: (eta, powers[1]),
+    })
 }
 
 // Fold the low bit of the row address, leaving all column positions untouched.
@@ -200,6 +211,7 @@ impl RowState {
             mut sigma,
             right,
             w,
+            ..
         } = bind(eval, bank, &lanes, t)?;
         let mut f: Vec<_> = (0..ROWS * COLS)
             .map(|k| E::from_gf64(K(table[table_index(k / COLS, k % COLS)])))
@@ -358,7 +370,11 @@ fn verify_inner<T>(
         return Err(Error::Shape);
     }
     let Claim {
-        mut sigma, mut w, ..
+        mut sigma,
+        mut w,
+        #[cfg(any(test, debug_assertions))]
+        coins,
+        ..
     } = bind(eval, bank, &p.lane_evals[0], t)?;
     let mut r = Vec::with_capacity(ROUNDS);
     let fs = t.evm_pending_frame().unwrap_or_default().to_vec();
@@ -366,6 +382,10 @@ fn verify_inner<T>(
         let x = sumcheck_challenge(t, &mut sigma, m);
         r.push(x);
         fold(&mut w, x);
+    }
+    #[cfg(any(test, debug_assertions))]
+    if std::env::var_os("DSIG_ROW_H_CHECK").is_some() {
+        row_h::compare(&eval.0[6..], bank, coins, &r, &w);
     }
     let mut expanded = [E::ZERO; COLS];
     expanded[..PAD].copy_from_slice(&p.final_coeffs[..PAD]);

@@ -383,6 +383,10 @@ fn write_row_vectors(dir: &std::path::Path, row: dsig_binfield::pcs::row_lab::Ro
 }
 
 #[cfg(test)]
+#[path = "quarter_scalar_replay.rs"]
+mod no_y_masks;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
