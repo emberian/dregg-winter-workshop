@@ -93,12 +93,12 @@ The source count is hashed into the reconstructed child commitment.
 Changing that count while retaining every child statement and parent fold
 must trap in the emitted book.
 
-SemVM now records the hidden verifier once and retains an owned continuation
-for its PCS suffix. The continuation runs after transcript recording closes,
-using the same challenges, commitment and folded bank query. A nested recorder
-cannot be used with the current duplex tap cleanup. Twist still has its own
-host verification and extraction. Final public matrix evaluations remain
-host work.
+SemVM records the hidden verifier once. The duplex recorder now restores
+its parent exactly once, even during unwinding. Pausing it at the aligned
+handoff lets the host immediately verify the PCS suffix on the same
+transcript, commitment and bank query. This removes the previous owned
+copy of every child opening. Twist still has its own host verification and
+extraction. Final public matrix evaluations remain host work.
 
 The four static entry calls originally had only two widths unique among
 pointer sites. Reusing region 9 for child reconstruction gives it another
@@ -117,3 +117,78 @@ increased from 407,096 to 413,608 bytes, including the eight-byte opening
 length. The added obligation costs 6,512 fixed bytes. The earlier report's
 407,088 convention excludes that length. Cold registry construction plus
 verification took 51.58 ms. These runs use separate Arena rounds.
+
+## Contracting leaf side queries
+
+The hidden ragged verifier uses the same field challenge γ for wiring and
+constants, drawn after all outer finals. Both public oracles have the three
+sides A, B, C and a zero fourth side. Set x = γ/(1+γ). In characteristic
+two, the multilinear selector at (x,x²) has coefficients
+(1,γ,γ²,γ³)/(1+γ)³. One evaluation times (1+γ)³ thus gives the exact
+linear combination A + γB + γ²C. The folded claim carries the unscaled
+evaluation, which the ordinary matrix decider can check directly.
+At γ = 1 we retain all three Boolean queries with no redraw.
+
+This derivation uses the actual tapped challenge. The test compares the
+scaled result against the independent transparent verifier with nonzero
+constants on all three sides. The host still checks the hidden ragged
+equations. A future book consumer must bind the challenge and apply the
+scale when reconstructing those equations. No fresh mask or opening is
+needed for this public matrix identity.
+
+An isolated comparison on the same 13-region book used the induction
+lane's separate-side control and the contracted version. Both RAM runs use Qrom148 and separate Arena reductions.
+
+| Four shards | Separate sides | Contracted |
+|---|---:|---:|
+| Source claims per two-shard node | 36 | 12 |
+| First pair Arena words | 108,018 | 104,518 |
+| Second pair Arena words | 108,298 | 104,798 |
+| Terminal recursive source claims | 12 | 12 |
+| Terminal Arena words | 275,844 | 273,462 |
+| Terminal SemVM outside opening payload | 418,392 B | 418,392 B |
+| Opening payload | 568,488 B | 576,120 B |
+| Public receipt | 993,112 B | 1,000,744 B |
+
+Every terminal section except the randomized opening matched in size.
+The recursive fold still consumes one root per matrix per child. The
+smaller leaf transcript alone buys no fixed terminal wire savings here.
+On the sequential counter the first receipt measured 667,800 versus
+626,056 bytes and the fifth 913,472 versus 921,848. Each step reopened
+the preceding receipt in another process. Single observations include
+opening variability.
+
+### Bank residual boundary
+
+The Solana row verifier's fixed 578-slot schedule suggests a second use
+for transcript views. In the slab recorder the two product equations are
+`e·a + α + z` and `z·b + e·product + cross`, in that order. For a product
+at index j in a run of p products the absorbed product, cross and opened
+words start at `a_cross_off + 5*(j-p)`, `a_cross_off + 5*j` and
+`a_cross_off + 5*(j+p)`. The α mask has no public send. Its coefficient
+still enters the bank query. The same coefficient for each padded send
+also multiplies the corresponding public word in the residual.
+
+Region 5 currently checks slot totals and reads the seal challenge.
+It still needs the two factor expressions, the exact order of zero checks
+for each active family, and the bank opening that consumes the resulting
+coefficients. SemVM's variable shapes prevent transplanting the 578-slot
+schedule. The recorder and the Solana implementation agree on the local
+product equations. This observation alone closes no additional obligation.
+
+### Integrated check after inline PCS verification
+
+Seven duplex tests and four PanZK tests passed on the 13-region book.
+The sequential Qrom148 counter reopened across five processes and measured
+625,768 bytes at bootstrap and 909,584 at step five. The four-shard RAM
+receipt measured 990,280 bytes, including 6,232 public envelope bytes.
+Registry construction and cold verification took 50.37 ms. The same
+terminal execution produced 984,048 SemVM bytes under Qrom148 and 797,600
+under standalone Everyday80. Opening payloads were 565,656 and 379,208
+respectively, leaving 418,392 bytes in both. The Everyday80 proof failed
+under the recursive profile as required.
+
+```sh
+DSIG_THREADS=2 cargo test --offline --locked -j2 -p dsig-field --lib -- duplex::tests
+DSIG_THREADS=2 DSIG_FP_EVERYDAY80=1 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- sequential_receipt_survives_prover_exit gigacircuit_sparse_ram_qrom148 ragged_points_follow_hidden_round_draws zero_child_opening_retains_query_weight --nocapture --test-threads=1
+```

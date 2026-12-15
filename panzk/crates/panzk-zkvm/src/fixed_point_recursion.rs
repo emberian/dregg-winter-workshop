@@ -680,7 +680,7 @@ fn ragged_points(
     ends: &[usize],
     step: &ExtractedCoprocessorStep,
     proof: &dsig_slab::hidden::HiddenProof<dsig_slab::word_ops::RaggedSimdWordAndProof>,
-) -> Result<(Vec<BinExt>, Vec<BinExt>), DagPcdError> {
+) -> Result<(Vec<BinExt>, Vec<BinExt>, BinExt), DagPcdError> {
     let bad = || DagPcdError::StatementMismatch("invalid ragged matrix transcript");
     let ragged = proof.inner();
     // SemVM's regions are run 1. Its bound descriptor absorbs only the count
@@ -719,7 +719,7 @@ fn ragged_points(
     for finals in &ragged.finals {
         absorb(finals, &mut at)?;
     }
-    let _gamma = draw(at)?;
+    let gamma = draw(at)?;
     let mut inner = Vec::new();
     for (rounds, value) in ragged.inners.iter().zip(&ragged.seg_vals) {
         for msg in rounds {
@@ -737,7 +737,19 @@ fn ragged_points(
     if step.o_seal_chal_off != (sq - 1) * 18 {
         return Err(bad());
     }
-    Ok((outer, inner))
+    Ok((outer, inner, gamma))
+}
+
+fn side_selectors(gamma: BinExt) -> Vec<[BinExt; 2]> {
+    // The fourth side is identically zero. At (x,x²), x=γ/(1+γ),
+    // multiplying either oracle by (1+γ)³ recovers its 1,γ,γ² contraction.
+    // At the pole keep all three Boolean sides, without drawing again.
+    if gamma == BinExt::ONE {
+        vec![[BinExt::ZERO, BinExt::ZERO], [BinExt::ONE, BinExt::ZERO], [BinExt::ZERO, BinExt::ONE]]
+    } else {
+        let x = gamma * (BinExt::ONE ^ gamma).inverse();
+        vec![[x, x * x]]
+    }
 }
 
 fn append_word_claims(
@@ -745,12 +757,12 @@ fn append_word_claims(
     system: &dsig_slab::word_ops::WordSystem,
     row: &[BinExt],
     rho: &[BinExt],
+    selectors: &[[BinExt; 2]],
 ) {
     let wiring = WordSystemWiringOracle::new(system);
     let constants = WordSystemConstOracle::new(system);
-    for side in 0..3 {
-        let selector = [BinExt::from_bit(side & 1 != 0), BinExt::from_bit(side & 2 != 0)];
-        let c = [row, &selector].concat();
+    for selector in selectors {
+        let c = [row, selector.as_slice()].concat();
         let w = [rho, c.as_slice()].concat();
         for (oracle, point) in [(&wiring as &dyn PublicMatrixOracle, w), (&constants, c)] {
             claims.push(PublicMatrixClaim {
@@ -763,7 +775,7 @@ fn append_word_claims(
     }
 }
 
-// Mirror RaggedSimdWordAndCo::verify_deferred's side queries at the hidden
+// Contract RaggedSimdWordAndCo::verify_deferred's side queries at the hidden
 // verifier's actual points. Lane variables select the witness segment only.
 // These are still derived on the host. The book must ultimately constrain the
 // source claims to these points and consume their values in the child checks.
@@ -777,8 +789,9 @@ fn leaf_word_claims(
     let bad = || DagPcdError::StatementMismatch("invalid ragged matrix layout");
     let step = trace.coprocessors.get(1).filter(|s| s.family_tag == 1 && s.products > 0).ok_or_else(bad)?;
     let ragged = proof.regions.inner();
-    let (outer, inner) = ragged_points(tap, ends, step, &proof.regions)?;
-    let mut claims = Vec::with_capacity(6 * ragged.inners.len());
+    let (outer, inner, gamma) = ragged_points(tap, ends, step, &proof.regions)?;
+    let selectors = side_selectors(gamma);
+    let mut claims = Vec::with_capacity(2 * selectors.len() * ragged.inners.len());
     let mut cursor = 0;
     let mut active = proof.trace_shape.region_lane_vars.iter().enumerate().filter(|(_, lv)| lv.is_some());
     for rounds in &ragged.inners {
@@ -790,7 +803,7 @@ fn leaf_word_claims(
         }
         let rho = &inner[cursor..cursor + rounds.len()];
         cursor += rounds.len();
-        append_word_claims(&mut claims, system, row, rho);
+        append_word_claims(&mut claims, system, row, rho, &selectors);
     }
     if active.next().is_some() {
         return Err(bad());
@@ -828,7 +841,9 @@ fn check_ragged_draws(pad: BinExt) {
     use dsig_slab::hidden::run_coprocessor_prover;
     use dsig_slab::word_ops::{BitAndEntry, RaggedRegionSpec, RaggedSimdWordAndCo, WordLin, WordSystem};
     let system = WordSystem::from_entries(3, [BitAndEntry {
-        a: WordLin::word(0), b: WordLin::word(1), c: WordLin::word(2),
+        a: WordLin::word(0).xor_with(&WordLin::from_const(0x35)),
+        b: WordLin::word(1).xor_with(&WordLin::from_const(0x53)),
+        c: WordLin::word(2).xor_with(&WordLin::from_const(0x11)),
     }]);
     let width = system.transparent_segment_vars();
     let layout = Layout::new(&[("a", width), ("b", width + 2)]).unwrap();
@@ -862,12 +877,12 @@ fn check_ragged_draws(pad: BinExt) {
         })
     });
     let ends = squeeze_ends(&tap);
-    let (outer, inner) = ragged_points(&tap, &ends, &step, &proof).unwrap();
+    let (outer, inner, gamma) = ragged_points(&tap, &ends, &step, &proof).unwrap();
     let row = 6 + system.transparent_row_vars();
     let mut extracted = Vec::new();
     for (idx, region) in regions.iter().enumerate() {
         let mut point = inner[idx * width..(idx + 1) * width].to_vec();
-        append_word_claims(&mut extracted, &system, &outer[..row], &point);
+        append_word_claims(&mut extracted, &system, &outer[..row], &point, &side_selectors(gamma));
         point.extend_from_slice(&outer[row..row + region.lane_vars]);
         assert_eq!(claims[idx].0, layout.lift(region.seg, &point));
     }
@@ -879,7 +894,21 @@ fn check_ragged_draws(pad: BinExt) {
         co.verify_deferred(
             &layout, proof.inner(), &co.matrix_ids(), &advice, &mut expected, &mut transcript(),
         ).unwrap();
-        assert_eq!(expected.claims(), extracted.as_slice());
+        let scale = BinExt::ONE ^ gamma;
+        assert_eq!(extracted.len(), 2 * regions.len());
+        for (sides, pair) in expected.claims().chunks_exact(6).zip(extracted.chunks_exact(2)) {
+            for i in 0..2 {
+                let contracted = sides[i].claimed_val ^ gamma * sides[i + 2].claimed_val
+                    ^ gamma * gamma * sides[i + 4].claimed_val;
+                assert_eq!(pair[i].matrix_id, sides[i].matrix_id);
+                assert_eq!(pair[i].claimed_val * scale * scale * scale, contracted);
+                let n = pair[i].point.len() - 2;
+                assert_eq!(pair[i].point[..n], sides[i].point[..n]);
+            }
+        }
+        let mut pole = Vec::new();
+        append_word_claims(&mut pole, &system, &outer[..row], &inner[..width], &side_selectors(BinExt::ONE));
+        assert_eq!(pole, &expected.claims()[..6]);
         let mut pending = expected.into_claims();
         pending.decide(&WordSystemWiringOracle::new(&system)).unwrap();
         pending.decide(&WordSystemConstOracle::new(&system)).unwrap();
@@ -1057,7 +1086,6 @@ impl ClosedFixedPointRecursiveProver {
 
         // Verify and record children once, then append the independent fold transcripts
         // with rebased offsets. This avoids a second child replay for points.
-        let mut openings = Vec::new();
         let (tap_res, mut tap) = with_duplex_tap(|| -> Result<Vec<ChildArenaEntry>, DagPcdError> {
             let mut entries = Vec::with_capacity(children.len());
             for child in children {
@@ -1071,7 +1099,7 @@ impl ClosedFixedPointRecursiveProver {
                         vp_settled_root,
                         twist_turn,
                     } => {
-                        let trace = program.verify_zk_and_record(statement, profile, zk_proof, &mut openings)?;
+                        let trace = program.verify_zk_and_record(statement, profile, zk_proof)?;
                         if let Some(vp) = vp_settled_root {
                             if *vp != trace.opening_stmt_digest {
                                 return Err(DagPcdError::StatementMismatch(
@@ -1105,7 +1133,6 @@ impl ClosedFixedPointRecursiveProver {
                             &child_fixed_point.statement,
                             profile,
                             &child_fixed_point.zk_proof,
-                            &mut openings,
                         )?;
                         if let Some(vp) = vp_settled_root {
                             if *vp != trace.opening_stmt_digest {
@@ -1138,7 +1165,6 @@ impl ClosedFixedPointRecursiveProver {
             Ok(entries)
         });
         let child_entries = tap_res?;
-        for opening in openings { opening()?; }
         let ends = squeeze_ends(&tap);
         let mut acc = CarriedMatrixAccumulator::new();
         // Stable recursive prefix within each matrix, even at mixed levels.
