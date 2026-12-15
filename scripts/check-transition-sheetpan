@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Check the Sheetpan continuity proofs with two threads and warm Lean prerequisites."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+PANZK = ROOT / "panzk/lean"
+DSIG = ROOT / "dsig-v2/lean"
+NOTES = ROOT / "docs/notes"
+MODULES = [
+    (DSIG, "Dsig/Spine/SheetpanIvcBridge"),
+    (DSIG, "Dsig/Spine/SheetpanReceiptSlabEmit"),
+    (PANZK, "PanZk/Zkvm/StraightlineIvcReduction"),
+    (PANZK, "PanZk/Zkvm/SheetpanStepSound"),
+    (PANZK, "PanZk/Zkvm/ScopedSheetpan"),
+    (NOTES, "RecursiveContinuity"),
+    (NOTES, "CounterContinuity"),
+    (NOTES, "CounterSheetpan"),
+    (NOTES, "TransitionSheetpan"),
+]
+
+
+def overlay(cache, target, modules):
+    """Lean resolves a whole namespace at once. Shadow only the rebuilt modules."""
+    target.mkdir(exist_ok=True)
+    for source in cache.iterdir():
+        dest = target / source.name
+        if source.is_dir() and any(m.startswith(source.name + "/") for m in modules):
+            children = [m.split("/", 1)[1] for m in modules if m.startswith(source.name + "/")]
+            overlay(source, dest, children)
+        elif not any(source.name.startswith(m + ".") for m in modules):
+            dest.symlink_to(source)
+
+
+def check(tmp):
+    for project, namespace in [(DSIG, "Dsig"), (PANZK, "PanZk")]:
+        cache = project / ".lake/build/lib/lean" / namespace
+        if not cache.is_dir():
+            raise SystemExit(f"Missing warm Lean prerequisites in {cache}")
+        modules = [m.split("/", 1)[1] for root, m in MODULES if root == project]
+        overlay(cache, tmp / namespace, modules)
+    deps = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"], cwd=PANZK, text=True)
+    env = dict(os.environ, LEAN_NUM_THREADS="2", LEAN_PATH=str(tmp) + os.pathsep + deps.strip())
+    for project, module in MODULES:
+        print(f"Checking {module}", flush=True)
+        out = tmp / (module + ".olean")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["lean", "-j2", "-R", project, "-o", out, project / (module + ".lean")],
+            cwd=PANZK, env=env, check=True,
+        )
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="sheetpan-proof-") as tmp:
+        check(Path(tmp))
