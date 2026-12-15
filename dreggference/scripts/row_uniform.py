@@ -22,23 +22,25 @@ from row_proposal import dense_round
 PORTS = 43
 
 
-def address(port, state, lane):
+def address(port, state, lane, factored=False):
     assert 0 <= port < 64 and 0 <= state < 5 and 0 <= lane < 25
     if port >= PORTS:
         port -= 32
     if state == 0:
         if lane >= 17:
             return None
+        if factored:
+            return 128*port + (27 if lane == 16 else 32*(lane//4) + 28 + lane%4)
         segment, offset = divmod(lane, 7)
         return 128*port + 32*segment + 25 + offset
     return 128*port + 32*(state-1) + lane
 
 
-def gather():
+def gather(factored=False):
     """Replacement linear map for the eight boundary claims, same point arity."""
     x = ir.ch[222:241]
     lane, row, port = x[6:11], x[11:13], x[13:]
-    lanes, rows = ir.eq(lane), ir.eq(row)
+    rows = ir.eq(row)
     beta = ir.ch[221]
     acc = ir.zero
     for is_input in (True, False):
@@ -46,14 +48,26 @@ def gather():
         q, p = point[6:11], point[11:17]
         # Slots 43..63 are copies of 11..31. Equality on the low bits
         # is sufficient on this suffix, while the source high bit is zero.
-        mirrors = ir.match(p[:5],port[:5]) ^ ir.prefix(p[:5],port[:5],11)
-        w = ir.prefix(p,port,PORTS) ^ p[5]*(ir.one^port[5])*mirrors
+        if factored:
+            # High bit retained only on logical ports 32 through 42.
+            w = (ir.one^port[5])*ir.match(p[:5],port[:5]) ^ p[5]*ir.prefix(p[:5],port[:5],11)
+        else:
+            mirrors = ir.match(p[:5],port[:5]) ^ ir.prefix(p[:5],port[:5],11)
+            w = ir.prefix(p,port,PORTS) ^ p[5]*(ir.one^port[5])*mirrors
         w *= ir.match(x[:6], point[:6])
         active = ir.prefix(q,lane,25)
         if is_input:
-            weights = ir.eq(q)
-            rate = ir.total(rows[i]*ir.total(weights[j]*lanes[25+j%7]
-                            for j in range(7*i,min(17,7*i+7))) for i in range(3))
+            if factored:
+                # Four rate words occupy the last four lanes of each
+                # segment. The 17th word alone goes to row 0, lane 27.
+                block = (ir.one^q[4])*ir.match(q[:2],lane[:2])*ir.match(q[2:4],row)
+                high = lane[3]*lane[4]
+                last = ir.prod(ir.one^a for a in q[:4])*q[4]*rows[0]*lane[0]*lane[1]
+                rate = high*(block*lane[2] ^ last*(ir.one^lane[2]))
+            else:
+                weights,lanes = ir.eq(q),ir.eq(lane)
+                rate = ir.total(rows[i]*ir.total(weights[j]*lanes[25+j%7]
+                                for j in range(7*i,min(17,7*i+7))) for i in range(3))
             terms = [rate] + [s*active for s in rows[:3]]
         else:
             terms = [s*active for s in rows]
@@ -62,10 +76,10 @@ def gather():
     return acc, ir.zero
 
 
-def variant():
+def variant(factored=False):
     # Scope substitution to construction of the experimental graph. The
     # ordinary compiler and all canonical verifier fixtures stay untouched.
-    with patch.object(ir, 'pointer', gather):
+    with patch.object(ir, 'pointer', lambda: gather(factored)):
         return Map.payment()
 
 
@@ -77,7 +91,7 @@ def table(point):
     return a
 
 
-def literal(x, beta, bottom, top):
+def literal(x, beta, bottom, top, factored=False):
     """Enumerate 64 ports x four segments x two endpoints x 25 lanes."""
     h, bit = table(x[6:]), table(x[:6])
     acc = 0
@@ -88,15 +102,15 @@ def literal(x, beta, bottom, top):
             val = 0
             for i in range(64):
                 for j in range(25):
-                    k = address(i, s+direction, j)
+                    k = address(i, s+direction, j, factored)
                     if k is not None:
                         val ^= times(weights[32*i+j], h[k])
             acc = times(acc,beta) ^ times(bw,val)
     return acc
 
 
-def check_gather(model):
-    used = {address(i,s,j) for i in range(PORTS) for s in range(5) for j in range(25)}
+def check_gather(model,factored=False):
+    used = {address(i,s,j,factored) for i in range(PORTS) for s in range(5) for j in range(25)}
     used.remove(None)
     assert len(used) == PORTS*117 and max(used) < 8192
     weight, pad = model.maps[18:20]
@@ -111,13 +125,13 @@ def check_gather(model):
                 for i in range(5+j):
                     a[6+216+i if j == 0 else 6+190+i] = (val >> i) & 1
             for i in range(13):
-                a[6+228+i] = (address(43,0,16) >> i) & 1
+                a[6+228+i] = (address(43,0,16,factored) >> i) & 1
         values = dict(enumerate(a))
         for v,k,l,r in cut:
             values[v] = times(values[l],values[r]) if k else values[l]^values[r]
         ch = a[6:270]
         top = a[288:307]
-        assert values[weight] == literal(ch[222:241],ch[221],ch[210:221]+ch[190:196],top)
+        assert values[weight] == literal(ch[222:241],ch[221],ch[210:221]+ch[190:196],top,factored)
     print('uniform gather: 5031 distinct words, 2 x 12800 literal lane terms matched,',
           sum(k for _,k,_,_ in cut), 'products', flush=True)
 
@@ -149,7 +163,7 @@ fn main() {
         subprocess.run([exe], input=b''.join(bytes([len(x)])+x+y for x,y in vectors), check=True)
 
 
-def check_hashes(rpc):
+def check_hashes(rpc,factored=False):
     # Only deterministic test data. No private user inputs on the host.
     code = compile_control("""// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
@@ -168,12 +182,12 @@ contract SingleBlock {
         vectors.append((data,digest))
         return digest
     for solana in (False, True):
-        host_hashes(keccak, solana)
+        host_hashes(keccak, solana, factored)
     solana_host(vectors)
     print('EVM opcode and Solana host digests match on',len(vectors),'vectors',flush=True)
 
 
-def host_hashes(keccak, solana):
+def host_hashes(keccak, solana, factored):
     rng = Random(1234)
     def payment(incoming, paths, outgoing):
         states = []
@@ -212,7 +226,7 @@ def host_hashes(keccak, solana):
         for p, layers in enumerate(states):
             for s, words in enumerate(layers):
                 for j, w in enumerate(words):
-                    k = address(p,s,j)
+                    k = address(p,s,j,factored)
                     if k is None:
                         assert w == 0
                     else:
@@ -221,7 +235,7 @@ def host_hashes(keccak, solana):
         for p in range(64):
             for s in range(4):
                 def read(t):
-                    return [host[k] if (k:=address(p,t,j)) is not None else 0 for j in range(25)]
+                    return [host[k] if (k:=address(p,t,j,factored)) is not None else 0 for j in range(25)]
                 a = read(s)
                 for rc in ir.RC[6*s:6*s+6]:
                     a = dense_round(a,rc)

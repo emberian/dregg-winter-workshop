@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+// Local transport experiment. Every port still passes the Lean portal's
+// ordinary proof and one-use checks against its registered receipt root.
+interface Portal {
+    function portalScope() external view returns(bytes32);
+    function powercallConsumePort(bytes32,bytes32,bytes32,bytes16,bytes calldata)
+        external returns(bytes32,bytes16);
+}
+
+contract CostBatch {
+    Portal immutable portal;
+    bytes32 constant LEAF = keccak256("DRGFI/PQVERF02/LEAF/v1");
+    bytes32 constant NODE = keccak256("DRGFI/PQVERF02/NODE/v1");
+
+    constructor(address target) { portal = Portal(target); }
+
+    // class || (context || digestLo || digestHi)*, in root order
+    fallback(bytes calldata data) external returns(bytes memory) {
+        uint256 n = (data.length - 32) / 80;
+        require(n > 0 && n <= 64 && n & (n-1) == 0 && data.length == 32 + 80*n);
+        bytes32 book = bytes32(data[:32]);
+        bytes32 scope = portal.portalScope();
+        bytes32[] memory nodes = new bytes32[](2*n);
+        for (uint256 i; i<n; ++i) {
+            bytes32 key = keccak256(abi.encodePacked(
+                "DRG/POWERCALL/PORT/v1",scope,book,data[32+80*i:112+80*i]));
+            nodes[n+i] = keccak256(abi.encodePacked(LEAF,book,key));
+        }
+        for (uint256 i=n-1; i>0; --i)
+            nodes[i] = keccak256(abi.encodePacked(NODE,nodes[2*i],nodes[2*i+1]));
+        uint256 depth;
+        for (uint256 j=n; j>1; j>>=1) ++depth;
+        bytes32[] memory siblings = new bytes32[](depth);
+        uint256 applied;
+        for (uint256 i; i<n; ++i) {
+            uint256 cursor = n+i;
+            for (uint256 j; j<depth; ++j) {
+                siblings[j] = nodes[cursor^1];
+                cursor >>= 1;
+            }
+            uint256 p = 32+80*i;
+            bytes32 lo = bytes32(data[p+32:p+64]);
+            bytes16 hi = bytes16(data[p+64:p+80]);
+            try portal.powercallConsumePort(book,bytes32(data[p:p+32]),lo,hi,
+                abi.encode(nodes[1],i,siblings)) returns (bytes32 a,bytes16 b) {
+                require(a==lo && b==hi);
+                applied |= 1<<i;
+            } catch(bytes memory reason) {
+                // Only independent ports. Never use these semantics for
+                // the mutually contingent legs of a quote.
+                require(reason.length==4 && bytes4(reason)==bytes4(keccak256("NullifierAlreadySpent()")));
+            }
+        }
+        require(applied!=0);
+        return abi.encode(nodes[1],applied);
+    }
+}
