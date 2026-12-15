@@ -12,7 +12,7 @@
 #text(size: 24pt, fill: ink, weight: "bold")[#title]
 #v(8pt)
 
-*Abstract.* A buyer can bid above the settlement price and still receive nothing in a maximum-volume auction. We describe a bounded, single-good rule in which a second tick determines priority and certifies optimal reported surplus. Given a frozen order sequence, the rule determines a unique fill vector. We derive this construction and show how Lean’s decoded certificate checker supports direct settlement from funded notes. A successful transition conserves both assets and disables recovery of the consumed keys. Expired notes admit a local refund without any clearing certificate. We distinguish these claims from the obligations of a private or distributed implementation.
+*Abstract.* A buyer can bid above the settlement price and still receive nothing in a maximum-volume auction. We describe a bounded, single-good rule in which a second tick determines priority and certifies optimal reported surplus. Given a frozen order sequence, the rule determines a unique fill vector. We derive this construction and show how Lean’s decoded certificate checker supports direct settlement from funded notes. A successful transition conserves both assets and disables recovery of the consumed keys. Expired notes admit a local refund without any clearing certificate. Under a conservative policy, a payout inherits the possible origins of all filled suppliers of its asset. We derive conditions on admission and retention and exercise a cleartext Rust transition alongside the Lean model.
 
 = Two ticks for one trade
 
@@ -93,9 +93,45 @@ The bids contribute $2 dot 7+3 dot 5=29$ and the asks cost $4 dot 2+3=11$ in tic
 *Range rejection.* Let $L=1$, $B=2^63$, $H=0$. Two one-lot bids and one two-lot ask, all at tick 0, can each be funded within range. All lots clear at 0, yet the single seller would receive $2^64$ quote units. Settlement fails as a whole. Each live note remains recoverable at its own expiry. This example separates the existence of a clearing from the existence of a representable payout.
 
 #pagebreak()
+= Which origins follow a payout?
+
+Section 3’s interval pairing is unnecessary for accounting. Discarding it leaves a policy question. When a buyer receives ten goods units from a pool of fifty, which suppliers must meet a condition on the origins of those ten units? We analyze one conservative answer in `docs/notes/Provenance.lean`. It assigns possible origins to each asset component without quantifying how much came from each source.
+
+*Proposition 4 (pool admission).* Let $F_j$ be the authenticated origin set of deposit $j$. Define the origins of positive goods payouts and positive quote payouts respectively by
+$ C_G = union.big_(j : s_j=-1, f_j>0) F_j, quad
+  C_Q = union.big_(j : s_j=+1, f_j>0) F_j. $
+A positive refund retains its own deposit’s $F_i$. A zero component has empty source set. If every filled supplier’s origins are eligible for the asset supplied, every payout meets the corresponding eligibility condition. Conversely, a single ineligible origin of any filled supplier violates that condition for every positive payout of that asset.
+
+*Proof.* Membership in the union gives a filled supplier. Apply its admission condition. Conversely, an incompatible origin witnesses failure in the same union for each recipient. A refund inherits any original guarantee on $F_i$. Substituting zero fill returns the full holding and an empty source set for the nominal payout. These are `issue_guarantees`, `incompatible_supplier` and `unfilled`. #h(1fr) $square$
+
+In Section 4 both buyers receiving goods inherit $F_4 union F_5$. Both sellers receiving quote inherit $F_1 union F_2$. An origin unique to the unfilled third bid occurs only in its refund. A venue may screen every deposit in advance. The theorem only requires screening filled suppliers. The funded batch does not authenticate these sets.
+
+*Splitting.* An eligibility predicate survives copying a set to two branches and rejoining because $F union F=F$. Copying an allowance $a$ instead requires $2a <= a$, possible only for zero. If $l+r <= a$ and branch outputs are bounded by $l+u$ and $r+v$, their sum is bounded by $a+u+v$, counting local grants once.
+
+*Proposition 5 (future exclusions).* Let $K(x)$ be the retained view of history $x$, including available public information. Exact answers to “does the origin set $F(x)$ avoid $B$?” for every future forbidden set $B$ are possible precisely when
+$ K(x)=K(y) quad ==> quad F(x)=F(y). $
+
+*Proof.* If the sets differ, forbid one origin in their symmetric difference. One view would require two answers. Conversely, answer yes when some history with the retained view avoids $B$. Equality of the sets makes this answer correct on every realized view (`arbitrary_exclusions_iff`). This argument imposes no particular representation or efficient decoder. #h(1fr) $square$
+
+#pagebreak()
+= Recovery and cleartext execution
+
+*Knowing an answer versus retaining a witness.* For a restricted family of questions, equality of answers on shared views suffices by the proof of Proposition 5 (`exact_iff`). A single eligibility bit may thus suffice for one fixed policy. A requested recovery branch can demand more. Suppose two histories permit recovery but require incompatible openings. A common affirmative answer will not reconstruct either opening reliably.
+
+For each retained view and branch, consider all histories sharing that view and requiring that branch. If there are any, their valid witness sets must have a common element. A recovery function supplies one by returning the same witness on the same inputs. Conversely, choose one common witness for each such family and return no witness elsewhere (`recovery_iff`). This is an existence criterion. Obtaining a usable witness and managing wallet storage remain separate tasks.
+
+*Reference transition.* Rust’s `dark_fba/funded.rs` stores a frozen vector of optional locks. `FundedBatch::freeze` checks distinct keys, order encoding and reserves. Settlement verifies the certificate, compares the batch address, root, length and ordered slots, checks expiry and stages owner holdings. It uses 128-bit quote arithmetic and totals, checked 64-bit outputs and a final comparison of both asset sums before clearing the slots. Recovery removes one expired entry.
+
+The three-custodian test clears Section 1’s book with terms $(10,100,5)$. At slot 7 the seller receives $(0,110)$, the first bidder $(10,15)$ and the second $(0,125)$. Reuse fails. In a separate run reaching expiry 8, settlement fails and each reserve can be recovered once. A second test sets $B=2^63$, $H=1$, bid ticks 5 and ask tick 2. Two one-lot bids fund a two-lot sale whose quote receipt would equal $2^64+4$. The failed attempt leaves all three reserves recoverable.
+
+*Registration counterexample.* The Rust companion settles the five orders in Section 4 and then repeats the experiment with an alternative initial registration. It reverses the two identical bids’ locks, including keys and owners. The order bytes remain identical. The same certificate passes both times. Owner 13 now receives the 30 goods units previously issued to owner 12. Changing the fills in the certificate instead fails the priority check. Thus ordered locks must be authenticated separately from the order root.
+
+*Privacy boundary.* The funded transition sees orders, fills and owners and returns cleartext holdings. The application still needs shielded issuance if owners or amounts must remain private. Erasure in one batch cannot prevent reuse across independently frozen batches. Neither the Rust tests nor the Lean equations prove ledger-wide exclusion, Rust refinement or a binding of origin sets to spendable outputs.
+
+#pagebreak()
 = Scope and reproduction
 
-*Code boundary.* In the Dregg workshop source #link("https://github.com/emberian/dregg-winter-workshop/tree/4433efe91158038961ae91decad56e4b16af7fca")[revision `4433efe91158`], the Lean modules under `dsig-v2/lean/Dsig/DarkCoord/` separate the decoded and sealed settings.
+*Code boundary.* In the Dregg workshop source #link("https://github.com/emberian/dregg-winter-workshop/tree/9832d307937371f7aa8b0865b7ef3b612c23395a")[revision `9832d3079373`], the Lean modules under `dsig-v2/lean/Dsig/DarkCoord/` separate the decoded and sealed settings.
 
 - `DarkFbaSound.lean` checks decoded orders and fills. `DirectPayout.lean` proves `conserve`. `OrderLock.lean` adds the live book, with `settle_iff`, `recover_iff`, `exclusive`, `spent` and `erase_spec` specifying the local transitions.
 - `FbaBatchSound.lean` proves `batchR_sound`. For a canonical statement, a satisfying field witness for the batch constraint tape implies openings and a reference tick meeting `BatchSpec`. This relation uses fewer than $2^18$ orders, a 7-bit public tick and a 34-bit volume. Its lowest-price conclusion is conditional on positive volume. It does not directly furnish the decoded certificate, its zero-volume sentinel or a funded book.
@@ -107,8 +143,13 @@ In `dsig-v2/crates/dsig-dark-coord/src/dark_fba.rs`, Rust’s `scan_histogram` m
 *Reproduction.* From `dsig-v2/lean` with Lean 4.37.0-rc2, run
 ```
 lake build Dsig.DarkCoord.OrderLock Dsig.DarkCoord.FbaBatchSound
+lake env lean ../../docs/notes/Provenance.lean
 lake env lean ../../docs/papers/auction-locks/Example.lean
 ```
-The companion Lean file checks the five receipts, the rejected swap, range rejection and recovery. The Rust companion `example.rs` checks surplus and rejection using the certificate constructor. To run it, copy it as `examples/auction_paper.rs` in the `dsig-dark-coord` crate and run `cargo run -p dsig-dark-coord --example auction_paper`. The one-note expiry tests are in `OrderLock.lean`.
+The companion Lean file checks the five receipts, the rejected swap, range rejection and recovery. The Rust companion `example.rs` checks the alternative registrations. To run it, copy it as `examples/auction_paper.rs` in the `dsig-dark-coord` crate and run `cargo run -p dsig-dark-coord --example auction_paper`. From the repository root run the two funded tests with
+```
+DSIG_THREADS=2 cargo test --locked --offline -j2 \
+  -p dsig-dark-coord --lib -- funded_
+```
 
 *Related work.* Ramseyer, Goyal, Goel and Mazières, #link("https://arxiv.org/abs/2210.04929v7")[_Augmenting Batch Exchanges with Constant Function Market Makers_ (2024)], require best responses at quoted prices. Our rationed bids above $p$ illustrate why limit eligibility is weaker. Polychroniadou, Chan and Agrawal, #link("https://arxiv.org/abs/2502.13415v1")[_Indifferential Privacy: A New Paradigm and Its Applications to Optimal Matching in Dark Pool Auctions_ (2025)], study disclosure in matching, a separate question from correctness of a supplied allocation.
