@@ -1,14 +1,15 @@
 // DreggOS Protocol Lab: a developer workbench over the daemon's `/v1/lab/*` routes.
 //
 // Loaded on demand (`#lab`, `?lab=1`, Ctrl+Shift+L, or the footer trigger) so the public wallet
-// bundle never carries it. Every value shown comes from a daemon response, except the Browser
-// Prover tab, which times this browser's own vault. Server strings are written with textContent only.
+// bundle never carries it. The Prover tab runs locally and can read a vault snapshot
+// through the user's Ethereum provider. Server strings are written with textContent only.
 
 import labCssUrl from "./lab.css?url";
 import { ApiError } from "./api";
 import type { DreggFiApi, JsonObject } from "./api";
 import { type BenchReport, type BenchWorkload, JOINSPLIT_TIERS, runProverBench, workloadLabel } from "./prover-bench";
-import { defaultProverThreads, multiThreadAvailable } from "./vault";
+import { readEvmSnapshot, type Provider } from "./evm-snapshot";
+import { defaultProverThreads, multiThreadAvailable, VaultWasm } from "./vault";
 
 type Child = Node | string | number | null | undefined | false;
 type Attrs = Record<string, string | boolean | undefined>;
@@ -598,6 +599,9 @@ class ProtocolLab {
 
   private proverPanel(): HTMLElement {
     const workloads: [string, BenchWorkload][] = [
+      ...(["transfer", "fee", "withdraw", "single"] as const).flatMap(action =>
+        (["fast", "small"] as const).map((schedule): [string, BenchWorkload] =>
+          [`evm-${action}-${schedule}`, { kind: "evm", action, schedule }])),
       ["poi-2", { kind: "poi", depth: 2 }],
       ["poi-6", { kind: "poi", depth: 6 }],
       ["poi-12", { kind: "poi", depth: 12 }],
@@ -647,12 +651,52 @@ class ProtocolLab {
       }
     });
     const benchCard = card("CIPHERCLERK VAULT · WASM", "Single- vs multi-threaded proving in this browser",
-      "Proves dummy-input witnesses (the same circuits as real spends) on a fresh single-threaded +simd128 vault, then on a fresh threaded vault over SharedArrayBuffer workers. Nothing leaves the browser.",
+      "Ethereum runs spend synthetic notes and include local proof verification. Other runs use dummy inputs. Compare single-threaded and threaded WebAssembly here. No transactions are sent.",
       h("div", { class: "lab-form" }, field("Workload", workload), field("Proofs per mode", repetitions, "first is cold; warm is the median of the rest"),
         field("Threads", threads, "threaded run only"), pageMemory.el),
       h("div", { class: "lab-actions" }, run), status, results,
       h("details", { class: "lab-drawer" }, h("summary", {}, "Report JSON"), json));
-    return h("div", { class: "lab-grid one" }, benchCard);
+    const address = h("input", { placeholder: "0x…", autocomplete: "off", id: "evm-vault" });
+    const deployment = h("input", { type: "number", min: "0", placeholder: "Vault deployment block" });
+    const index = h("input", { type: "number", min: "0", value: "0" });
+    const check = h("button", { type: "button", class: "button ghost" }, "Check note inclusion");
+    const result = h("p", { class: "lab-blurb", role: "status" });
+    const details = h("pre", { class: "lab-json" });
+    check.addEventListener("click", async () => {
+      check.disabled = true;
+      details.textContent = "";
+      let reader: VaultWasm | undefined;
+      try {
+        const provider = (window as Window & {ethereum?: Provider}).ethereum;
+        if (!provider) throw new Error("Open this page in a browser with an Ethereum wallet provider.");
+        if (!/^\d+$/.test(deployment.value) || !/^\d+$/.test(index.value)) throw new Error("Enter a block and a zero-based leaf index.");
+        result.textContent = "Reading the vault and rebuilding its published tree…";
+        reader = await VaultWasm.load({ threads: 1 });
+        const i = Number(index.value);
+        const snapshot = await readEvmSnapshot(provider, reader, address.value, BigInt(deployment.value), [i, i]);
+        result.textContent = snapshot.state === "verified"
+          ? `Leaf ${i} is included. The root rebuilt from the logs matches the vault. Ownership and spent status are separate checks.`
+          : snapshot.state === "pending"
+            ? `Leaf ${i} is pending. Anyone can publish the root by calling commitRoot() on the vault.`
+            : `Leaf ${i} has not been inserted at this block.`;
+        details.textContent = [
+          `Chain ${BigInt(snapshot.chainId)} · block ${BigInt(snapshot.block)}`,
+          `Published ${snapshot.count} of ${snapshot.total} leaves`,
+          `Root ${snapshot.current}`,
+          `Scope ${snapshot.scope}`,
+        ].join("\n");
+      } catch (err) {
+        result.textContent = err instanceof Error ? err.message : "Could not read the vault.";
+      } finally {
+        reader?.dispose();
+        check.disabled = false;
+      }
+    });
+    const recovery = card("ETHEREUM · READ ONLY", "Check a vault snapshot",
+      "Use the network selected in your Ethereum wallet. Your provider sees the vault and block range. The leaf index stays in this browser.",
+      h("div", { class: "lab-form" }, field("Vault address", address), field("First block", deployment), field("Leaf index", index)),
+      h("div", { class: "lab-actions" }, check), result, details);
+    return h("div", { class: "lab-grid one" }, benchCard, recovery);
   }
 
   /** Raw request console for live daemon routes that need wallet-built inputs. */

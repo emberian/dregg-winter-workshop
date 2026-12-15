@@ -587,6 +587,27 @@ impl WasmPool5Vault {
         self.custody.owner_root(&self.guardian_policy_root)
     }
 
+    /// Fill both input credentials inside the vault and self-check the native EVM
+    /// statement before releasing it. Input credentials are wiped by Drop.
+    #[cfg(feature = "evm-proof")]
+    pub fn prove_evm_joinsplit(
+        &self,
+        mut witness: dreggference_wire::pool5_joinsplit_evm::Pool5JoinSplitEvmWitness,
+        schedule: dreggference_wire::evm_joinsplit::Schedule,
+        entropy: [u8; 32],
+    ) -> Result<(dreggference_wire::pool5_joinsplit_evm::Pool5JoinSplitEvmPublic, Vec<u8>), String> {
+        use dreggference_wire::evm_joinsplit::{prove_with_entropy, verify_with_schedule};
+        for input in &mut witness.inputs {
+            input.sk_spend = *self.custody.sk_spend();
+            input.guardian_policy_root = self.guardian_policy_root;
+        }
+        let (statement, proof) = prove_with_entropy(&witness, schedule, entropy)?;
+        if !verify_with_schedule(&statement, &proof, schedule) {
+            return Err("EVM JoinSplit self-check failed".into());
+        }
+        Ok((statement, proof))
+    }
+
     /// Shielded `receive_precommit` committed on `ShieldedCoReceipt` / `PayWord` proceeds notes.
     #[inline]
     pub fn receive_precommit(&self) -> [u8; 32] {
