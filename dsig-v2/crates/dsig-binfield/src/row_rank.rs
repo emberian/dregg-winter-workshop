@@ -15,6 +15,13 @@ pub(super) const OUTPUTS: usize = LANES + 10 * ROUNDS;
 /// Image of a change confined to column j. Pack the 64 lanes into 320
 /// K-words by transposing their bits. This makes the map K-linear.
 pub(super) fn image(shift: &[K; ROWS], j: usize, right: &[E], w: &[E], r: &[E]) -> [K; OUTPUTS] {
+    let (out, folded) = image_and_fold(shift, j, right, w, r);
+    debug_assert_eq!(folded, E::ZERO);
+    out
+}
+
+// In the hybrid experiment the separate basis rows absorb this final fold.
+fn image_and_fold(shift: &[K; ROWS], j: usize, right: &[E], w: &[E], r: &[E]) -> ([K; OUTPUTS], E) {
     let mut out = [K::ZERO; OUTPUTS];
     for (i, &delta) in shift.iter().enumerate() {
         if delta == K::ZERO {
@@ -41,8 +48,7 @@ pub(super) fn image(shift: &[K; ROWS], j: usize, right: &[E], w: &[E], r: &[E]) 
             g[i] = g[2 * i] ^ x * (g[2 * i] ^ g[2 * i + 1]);
         }
     }
-    debug_assert_eq!(f[0], E::ZERO);
-    out
+    (out, f[0])
 }
 
 pub(super) fn is_uniform_row(i: usize) -> bool {
@@ -188,31 +194,98 @@ mod tests {
     use crate::pcs::{PhiLut, powers_alpha};
     use dsig_field::rng::SplitMix64;
 
+    fn fixture(seed: u64) -> ([E; ROUNDS], Vec<E>, Vec<E>) {
+        let mut rng = SplitMix64::new(seed);
+        let mut draw = || E([(); 5].map(|_| K(rng.next_u64())));
+        let r = [(); ROUNDS].map(|_| draw());
+        let t = poly::eq_table(&[(); 14].map(|_| draw()));
+        let phi = PhiLut::new(&powers_alpha(draw()));
+        let right: Vec<_> = (0..ROWS * COLS)
+            .map(|i| t[table_index(i / COLS, i % COLS)])
+            .collect();
+        let mut w: Vec<_> = right.iter().map(|&x| phi.apply(x)).collect();
+        // Synthetic slot weights, with the 578-slot Quarter bank's
+        // actual front allocation and five correlated limbs per slot.
+        let mut positions = (0..48 * 256).filter(|i| i % 256 >= 64);
+        for _ in 0..578 {
+            let mut weight = draw();
+            for _ in 0..5 {
+                w[super::super::physical(positions.next().unwrap())] ^= weight;
+                weight = weight.mul_y();
+            }
+        }
+        (r, right, w)
+    }
+
+    #[test]
+    fn hybrid_rank_after_basis_compensation() {
+        for seed in [23, 24, 25] {
+            for u in (0..ROWS).filter(|&i| is_uniform_row(i)) {
+                // Only U and the original data rows enter the five quadratic rounds.
+                let (r, mut right, mut w) = fixture(seed);
+                for i in (0..ROWS).filter(|&i| is_uniform_row(i) && i != u) {
+                    right[i * COLS..(i + 1) * COLS].fill(E::ZERO);
+                    w[i * COLS..(i + 1) * COLS].fill(E::ZERO);
+                }
+                let samples: Vec<_> = (0..56).map(|i| i * 4507).collect();
+                let mut eval: Vec<_> = samples.iter().map(|&i| row_tree::weights(i)).collect();
+                let pivots = eliminate(&mut eval, PAD);
+                assert_eq!(pivots.len(), samples.len());
+                // Restore samples within each active row. The induced change of D
+                // vanishes there, so the unique B correction also vanishes there.
+                let mut directions = Vec::new();
+                for i in std::iter::once(u).chain((0..ROWS).filter(|&i| !is_uniform_row(i))) {
+                    let mut shift = [K::ZERO; ROWS];
+                    shift[i] = K::ONE;
+                    let unit = |j| image_and_fold(&shift, j, &right, &w, &r).0;
+                    let units: Vec<_> = pivots.iter().copied().map(unit).collect();
+                    let end = if i == u { COLS } else { PAD };
+                    for j in (0..end).filter(|j| !(PAD..PAD_END).contains(j) && !pivots.contains(j))
+                    {
+                        let mut dst = unit(j);
+                        for (src, row) in units.iter().zip(&eval) {
+                            clmul::gf64_mul_add_slice(&mut dst, src, row[j]);
+                        }
+                        directions.push(dst);
+                    }
+                }
+                let n = super::super::SENT - samples.len();
+                let d = PAD - samples.len();
+                assert_eq!(directions.len(), n + 24 * d);
+                // Visit one free pad on every data row before taking the next.
+                let rank = |include_u: bool, count: usize| {
+                    let head = if include_u { n } else { 0 };
+                    let mut m = FlatMatrix::zeros(head + count, OUTPUTS);
+                    let chosen = directions[..head]
+                        .iter()
+                        .chain((0..count).map(|k| &directions[n + (k % 24) * d + k / 24]));
+                    for (dst, src) in m.data.chunks_exact_mut(OUTPUTS).zip(chosen) {
+                        dst.copy_from_slice(src);
+                    }
+                    m.forward_rank(OUTPUTS)
+                };
+                let ranks = [0, 24, 25, 29, 30, 48].map(|count| rank(true, count));
+                // Fixing Y no longer fixes the fifth-round claim. T follows
+                // from that claim and Y, so all 370 coordinates are relevant.
+                assert_eq!(ranks, [340, 364, 365, 369, 370, 370], "seed={seed} u={u}");
+                for include_u in [false, true] {
+                    assert_eq!(
+                        rank(include_u, 24 * d),
+                        OUTPUTS,
+                        "seed={seed} u={u} include_u={include_u}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Compare subspaces of exactly the same opening. Keep five pivot rows
     /// and vary how many other uniform rows can move after fixing Y. Explore
     /// all unsampled coefficients before concluding that rank is missing.
     #[test]
     fn rank_budget_after_fixing_samples_and_projection() {
         for seed in [23, 24, 25] {
-            let mut rng = SplitMix64::new(seed);
-            let mut draw = || E([(); 5].map(|_| K(rng.next_u64())));
-            let r = [(); ROUNDS].map(|_| draw());
-            let t = poly::eq_table(&[(); 14].map(|_| draw()));
-            let phi = PhiLut::new(&powers_alpha(draw()));
-            let right: Vec<_> = (0..ROWS * COLS)
-                .map(|i| t[table_index(i / COLS, i % COLS)])
-                .collect();
-            let mut w: Vec<_> = right.iter().map(|&x| phi.apply(x)).collect();
-            // Synthetic slot weights, with the 578-slot Quarter bank's
-            // actual front allocation and five correlated limbs per slot.
-            let mut positions = (0..48 * 256).filter(|i| i % 256 >= 64);
-            for _ in 0..578 {
-                let mut weight = draw();
-                for _ in 0..5 {
-                    w[super::super::physical(positions.next().unwrap())] ^= weight;
-                    weight = weight.mul_y();
-                }
-            }
+            let (r, right, w) = fixture(seed);
             let samples: Vec<_> = (0..56).map(|i| i * 4507).collect();
             let mut kernels = Kernels::new(&samples, &r).unwrap();
             let all_free: Vec<_> = (0..COLS)
@@ -256,7 +329,11 @@ mod tests {
                     joint.data[dst..dst + OUTPUTS].copy_from_slice(&pads.data[src..src + OUTPUTS]);
                 }
                 let rank = joint.forward_rank(OUTPUTS);
-                assert_eq!(rank, (350 + count).min(OUTPUTS - 5), "seed={seed} pads={count}");
+                assert_eq!(
+                    rank,
+                    (350 + count).min(OUTPUTS - 5),
+                    "seed={seed} pads={count}"
+                );
             }
             assert_eq!(pads.forward_rank(OUTPUTS), OUTPUTS - 5);
             for a in 0..3 {
