@@ -66,4 +66,16 @@ pub fn verify(claim: &panzk_zkvm::zolean::search::Claim, path: PathBuf) {
         bytes.len(),
         now.elapsed()
     );
+    // Only the independently supplied, already checked request defines
+    // the admission list. Never construct it from a submitted receipt.
+    for budget in &claim.budgets {
+        println!(
+            "admit {} {}",
+            claim.profile.id(),
+            identity::hex(&identity::permit(claim, budget))
+        );
+    }
 }
+
+#[path = "../repository/identity.rs"]
+mod identity;

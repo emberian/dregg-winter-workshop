@@ -1,0 +1,6 @@
+[profile.default]
+solc = "0.8.30"
+offline = true
+optimizer = true
+optimizer_runs = 200
+fs_permissions = [{ access = "read", path = "./test" }]

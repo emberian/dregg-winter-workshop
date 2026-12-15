@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Build, merge and restore four public proof artifacts in independent processes."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("receipts", type=Path, help="directory with one-add-one, prime-2026, shared-eight, bundle-search .zolean files")
+parser.add_argument("--output", type=Path, help="fresh checkout path to retain after the test")
+parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug/examples")
+args = parser.parse_args()
+tools = args.bin_dir.resolve()
+env = dict(os.environ, DSIG_THREADS="2")
+
+
+def run(*cmd, reject=False):
+    result = subprocess.run(cmd, env=env, cwd=ROOT, text=True, capture_output=True)
+    if reject:
+        if result.returncode != 1:
+            raise RuntimeError(f"expected refusal: {cmd} {result.stderr}")
+        print("refused", result.stderr.strip().splitlines()[-1])
+    elif result.returncode:
+        raise RuntimeError(f"{cmd}: {result.stdout}\n{result.stderr}")
+    return result.stdout.strip()
+
+
+def merge_witness(work, store, tip, membership):
+    # Recover the sorted records and histories from the Rust snapshots.
+    def snapshot(checkpoint):
+        data = (store / "releases" / checkpoint).read_bytes()
+        pos = 1 + 32 * data[0]
+        return data[1:pos], [data[i:i+96] for i in range(pos, len(data), 96)]
+
+    ids, entries = snapshot(tip)
+    assert len(ids) == 64
+    parents = [snapshot(ids[i:i+32].hex()) for i in (0, 32)]
+    histories = b"".join(hashlib.sha256(b"\x05" + h).digest() for h, _ in parents)
+    policy = membership.read_bytes()[32:64]
+    rows = b"".join(e + bytes([sum(1 << i for i, (_, p) in enumerate(parents) if e in p)])
+                    for e in entries)
+    fixture = work / "merge.bin"
+    fixture.write_bytes(policy + ids + histories + bytes.fromhex(tip) + rows)
+    return fixture
+
+
+def demo(work):
+    inputs = [args.receipts.resolve() / (name + ".zolean") for name in
+              ("one-add-one", "prime-2026", "shared-eight", "bundle-search")]
+    bounds = [v for i in range(2026, 2034) for v in ("--prime-at-least", str(i))]
+    # This checkout approves the existing public theorem fixtures. The
+    # verifying programs reconstruct the goals and roots independently.
+    permits = set()
+    for path, params in zip(inputs, ((), bounds[:2], bounds, bounds)):
+        exe = tools / ("hol_library" if params else "math_census")
+        report = run(exe, *params, "--verify", path)
+        lines = {x for x in report.splitlines() if x.startswith("admit ")}
+        assert lines
+        permits.update(lines)
+    local = work / "policy"
+    local.write_text("".join(x + "\n" for x in sorted(permits)))
+
+    def repo(where, *cmd, policy=local, reject=False):
+        return run(tools / "proof_repository", where, policy, *cmd, reject=reject)
+
+    seed, alice, bob, union, restored = (work / name for name in ("base", "alice", "bob", "union", "restored"))
+    base = repo(seed, "add", inputs[0])
+    print(repo(seed, "audit", base))
+    shutil.copytree(seed, alice)
+    shutil.copytree(seed, bob)
+    left = repo(alice, "add", inputs[1], base)
+    right = repo(bob, "add", inputs[2], base)
+    assert left == repo(alice, "add", inputs[1], left)
+    print(repo(alice, "advance", left, base))
+    print(repo(bob, "advance", right, base))
+    shutil.copytree(alice, union)
+    shutil.copytree(bob, union, dirs_exist_ok=True)
+    joined = repo(union, "merge", left, right)
+    assert joined == repo(union, "merge", right, left)
+    print(repo(union, "advance", joined, right, left))
+    repo(union, "advance", joined, left, base, reject=True)
+    repo(union, "merge", left, base, reject=True)
+    tip = repo(union, "add", inputs[3], joined)
+    print(repo(union, "advance", tip, joined))
+    assert len(list((union / "da").iterdir())) == 4
+    print(f"diamond {joined}\nrelease {tip}")
+
+    changed = work / "bad-receipt"
+    data = bytearray(inputs[2].read_bytes())
+    data[len(data)//2] ^= 1
+    changed.write_bytes(data)
+    repo(union, "add", changed, tip, reject=True)
+    other = work / "other-policy"
+    other.write_text(sorted(permits)[0] + "\n")
+    repo(union, "audit", tip, policy=other, reject=True)
+    # A new machine gets the catalog, manifests and only the last two
+    # coded stripes. No receipt files or process-local cache are used.
+    for sub in ("releases", "da", "shard-2"):
+        shutil.copytree(union / sub, restored / sub)
+    repo(restored, "audit", tip, reject=True)
+    shutil.copytree(union / "shard-3", restored / "shard-3")
+    materialized = work / "materialized"
+    summary = repo(restored, "audit", tip, materialized)
+    print(summary)
+    assert "3 distinct claims, 4 proofs" in summary
+    for path in inputs:
+        raw = path.read_bytes()
+        assert raw == (materialized / hashlib.sha256(raw).hexdigest()).read_bytes()
+    # A consumer can rebuild one target even if the first realization is
+    # no longer retrievable. Withhold half of the remaining pair for that
+    # one DA object in a fresh fixture, leaving the original checkout alone.
+    available = work / "partial"
+    shutil.copytree(restored, available)
+    records = [dict(part.split("=") for part in line.split())
+               for line in summary.splitlines() if line.startswith("claim=")]
+    alternatives = [r for r in records if sum(x["claim"] == r["claim"] for x in records) == 2]
+    first, second = alternatives
+    (available / "shard-2" / first["da"]).rename(work / "withheld")
+    repo(available, "audit", tip, reject=True)
+    picked = work / "selected.zolean"
+    print(repo(available, "resolve", tip, first["claim"], picked))
+    assert hashlib.sha256(picked.read_bytes()).hexdigest() == second["receipt"]
+    repo(available, "resolve", tip, "00" * 32, work / "absent", reject=True)
+    print(repo(restored, "anchor", tip).splitlines()[-1])
+    print("bytes by directory", {p.name: sum(f.stat().st_size for f in p.iterdir()) for p in union.iterdir()})
+    for n, head in [(3, joined), (4, tip)]:
+        path = work / f"membership-{n}.bin"
+        print("membership", n, repo(restored, "open", head, str(n-1), path))
+        assert path.read_bytes()[:32].hex() == head
+        fixture = work / "merge.bin" if n == 4 else merge_witness(work, restored, joined, path)
+        subprocess.run([ROOT / "panzk/repository/check"], cwd=ROOT, check=True,
+                       env=dict(env, PROOF_REPO_FIXTURE=str(path), PROOF_REPO_MERGE=str(fixture)))
+
+
+if args.output:
+    work = args.output.resolve()
+    work.mkdir()
+    demo(work)
+else:
+    with tempfile.TemporaryDirectory(prefix="proof-repository-") as tmp:
+        demo(Path(tmp))
