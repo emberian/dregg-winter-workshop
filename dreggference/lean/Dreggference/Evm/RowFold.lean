@@ -98,16 +98,101 @@ private def column : EvmStmt := seqList (
     mstore (pushNat src) (eAdd (ld src) (pushNat 256)),
     mstore (pushNat dst) (eAdd (ld dst) (pushNat 40))])
 
-private def foldRows : EvmStmt :=
+-- Larger batches amortize a second level of precomputation. Each
+-- 256-entry table selects eight weights. Pair adjacent original tables
+-- as low and high nibbles, accounting for their opposite limb order.
+-- Expanded tables cover [0x2400,0x12400).
+private def cursor := 0x2080
+private def work := 0x20a0
+private def base8 := 0x2400
+private def src8 := 0x12600
+private def dst8 := 0x12620
+private def out8 := 0x12640
+private def merge8 : EvmStmt := seqList ((List.range 4).map fun g =>
+  let a := 2*g*1024
+  let b := a+1024
+  seqList [
+    mstore (pushNat cursor) (pushNat b),
+    mstore (pushNat work) (pushNat (base8+g*16384)),
+    whileDo (eLt (ld cursor) (pushNat (b+1024))) (seqList [
+      eMload (ld cursor), eMload (eAdd (ld cursor) (pushNat 32)), ld work,
+      seqList ((List.range 16).flatMap fun j =>
+        let v := fun (k : Nat) =>
+          let o := k ^^^ (g%2)
+          seqList [dup (2+o),ld (a+64*j+32*o),op 0x18,
+            dup 2, pushNat (64*j+32*k),op 0x01,op 0x52]
+        [v 0,v 1]),
+      pushNat 1024,op 0x01,pushNat work,op 0x52,op 0x50,op 0x50,
+      mstore (pushNat cursor) (eAdd (ld cursor) (pushNat 64))])])
+
+-- Input stack top first b,a, two transposed 4-lane groups. Each byte
+-- initially holds adjacent bit planes. Pair the low nibbles into one
+-- word (even bit planes) and the high nibbles into another (odd).
+private def join8 : EvmStmt :=
+  let low := lowHalf 4
+  let high := (2^256-1)-low
+  seqList [
+    dup 2, pushNat 4, op 0x1c, pushNat low,op 0x16,
+    dup 2,pushNat high,op 0x16,op 0x18,
+    swap 2,pushNat low,op 0x16,swap 1,pushNat low,op 0x16,
+    pushNat 4,op 0x1b,op 0x18]
+
+private def plane8 (odd : Nat) (left : Bool := false) : EvmStmt :=
+  seqList ([step, swap 1, pushNat 1,op 0x1b, swap 1] ++
+    (List.range 4).map fun g =>
+      let shift := if left then seqList [pushNat 6,op 0x1b]
+                   else seqList [dup 4, op 0x1c]
+      seqList [
+        dup (4+2*g+odd), shift, pushNat (255*64), op 0x16,
+        pushNat (base8+16384*g), op 0x01,
+        swap 1, dup 2, op 0x51, op 0x18,
+        swap 2, swap 1, pushNat 32, op 0x01, op 0x51, op 0x18])
+
+private def next8 := seqList [
+  plane8 1, plane8 0, swap 2, pushNat 8, swap 1, op 0x03, swap 2]
+
+-- The fifth limb fits in 127 bits even before reduction. After 64
+-- shifts its largest possible exponent is 126. Fold by X^64 = 0x1b
+-- twice, leaving at most degree 63. The first four limbs stay packed
+-- in one word and must still reduce on every step.
+private def finish8 := seqList ((List.replicate 2 (seqList [
+  dup 1,pushNat 64,op 0x1c,dup 1,pushNat 1,op 0x1b,op 0x18,
+  dup 1,pushNat 3,op 0x1b,op 0x18,swap 1,pushNat (2^64-1),op 0x16,op 0x18])))
+
+private def column8 : EvmStmt := seqList (
+  ((List.range 4).reverse.map fun g => seqList [
+    eCalldataLoad (eAdd (ld src8) (pushNat (64*g))), transpose,
+    eCalldataLoad (eAdd (ld src8) (pushNat (64*g+32))), transpose,
+    join8]) ++ [
+    -- The two words alternate over bit planes 63,62,..,0. Shift the
+    -- selected byte into bits [6,14), giving the scaled offset directly.
+    pushNat 242, pushNat 0, pushNat 0,
+    whileDo (seqList [pushNat 2, dup 4, op 0x11]) (seqList (List.replicate 2 next8)),
+    plane8 1,plane8 0,plane8 1 true,plane8 0 true,
+    reverseLanes, ld dst8, op 0x52,
+    finish8, reverseLanes, pushNat 192, op 0x1b, eAdd (ld dst8) (pushNat 32), op 0x52,
+    seqList (List.replicate 9 (op 0x50)),
+    mstore (pushNat src8) (eAdd (ld src8) (pushNat 256)),
+    mstore (pushNat dst8) (eAdd (ld dst8) (pushNat 40))])
+
+private def foldWith (init column : EvmStmt) (src dst out : Nat) : EvmStmt :=
   let check (c : EvmStmt) := require c "InvalidRowFold()"
   seqList [
     check (eIsZero eCallvalue),
     check (eGt eCalldataSize (pushNat first)),
     check (eLe eCalldataSize (pushNat (first + 56*256))),
     check (eIsZero (eAnd (eSub eCalldataSize (pushNat first)) (pushNat 255))),
-    tables, mstore (pushNat src) (pushNat first), mstore (pushNat dst) (pushNat out),
+    init, mstore (pushNat src) (pushNat first), mstore (pushNat dst) (pushNat out),
     whileDo (eLt (ld src) eCalldataSize) column,
     eSub (ld dst) (pushNat out), pushNat out, .halt .returnOp]
+
+private def foldRows := foldWith tables column src dst out
+private def foldRows8 := foldWith (seqList [tables, merge8]) column8 src8 dst8 out8
+
+def byteProg : EvmProg := {
+  fns := #[]
+  main := selectorDispatch [("rowFold()", foldRows8)] (revertErr "InvalidRowFold()")
+}
 
 def prog : EvmProg := {
   fns := #[]
@@ -120,6 +205,12 @@ theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)
     ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (prog.eval ctx s) :=
   evmCompile_sound_jaune_exit prog code hComp ctx hCode s hEmpty
 
-#assert_std_axioms prog_refines
+theorem byteProg_refines (code : ByteArray) (hComp : byteProg.compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (byteProg.eval ctx s) :=
+  evmCompile_sound_jaune_exit byteProg code hComp ctx hCode s hEmpty
+
+#assert_std_axioms prog_refines byteProg_refines
 
 end Dreggference.Evm.RowFold
