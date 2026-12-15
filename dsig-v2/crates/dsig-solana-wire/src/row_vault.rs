@@ -97,3 +97,18 @@ pub fn append(h: &impl Keccak256Oracle, pool: &mut [u8], mut node: [u8; 32]) -> 
 pub const SPLIT_FEE: u8 = 28;
 pub const FEE: &[u8; 8] = b"ROWFEE01";
 pub use crate::row_service::fee_shares;
+
+/// A fee-paying cash exit authorizes a complete 32-byte beneficiary, underwriting
+/// pair and fee schedule. The gross withdrawal is already in the statement.
+/// Reject the legacy encoding so an ordinary spend cannot bypass distribution.
+pub fn exit_memo(
+    h: &impl Keccak256Oracle,
+    program: &[u8; 32],
+    recipient: &[u8; 32],
+    sponsor: &[u8; 32],
+    writer: &[u8; 32],
+    quote: &[u8; 12],
+) -> Option<[u8; 32]> {
+    let memo = h.keccak256_slices(&[b"ROWEXIT1", program, recipient, sponsor, writer, quote]);
+    (recipient != &[0; 32] && memo[12..] != recipient[12..]).then_some(memo)
+}

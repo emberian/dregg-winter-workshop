@@ -1,5 +1,6 @@
 // Scope-specific native SOL invoices. Keep the opening private: the payer
 // receives it, the relayer receives only the statement, digest and proof.
+import { keccak_256 } from "@noble/hashes/sha3.js";
 import { concatBytes, randomBytes, readU64le, textBytes, u64le } from "./encoding";
 import { invoiceIndices } from "./invoice-indices";
 import type { EvmJoinSplit, EvmNote, VaultWasm } from "./vault";
@@ -45,7 +46,23 @@ async function readInvoice(vault: VaultWasm, chain: RowChain, bytes: Uint8Array)
  * The public destination is a local quote PDA or the full withdrawal key. */
 export type RowPayment =
   | { kind: "send"; invoice: Uint8Array; expectedCommitment: Uint8Array; fee: bigint; destination: Uint8Array }
-  | { kind: "exit"; destination: Uint8Array };
+  | { kind: "exit"; destination: Uint8Array }
+  | { kind: "paid-exit"; destination: Uint8Array; verifier: Uint8Array; sponsor: Uint8Array;
+      writer: Uint8Array; capitalBps: number; uploadBps: number; fee: bigint; expectedNet: bigint };
+
+function exitMemo(p: Extract<RowPayment, { kind: "paid-exit" }>, gross: bigint) {
+  if (p.fee <= 0n || p.fee >= gross || gross - p.fee !== p.expectedNet) {
+    throw new Error("Expected exact net exit amount and positive fee.");
+  }
+  const { verifier, destination, sponsor, writer, capitalBps, uploadBps } = p;
+  if ([verifier, sponsor, writer].some(k => k.length !== 32 || !k.some(Boolean)) ||
+      ![capitalBps, uploadBps].every(b => Number.isInteger(b) && b >= 0) ||
+      capitalBps + uploadBps >= 10_000) throw new Error("Invalid exit quote.");
+  const rates = Uint8Array.of(capitalBps, capitalBps >> 8, uploadBps, uploadBps >> 8);
+  const memo = keccak_256(concatBytes(textBytes("ROWEXIT1"), verifier, destination, sponsor, writer, rates, u64le(p.fee)));
+  if (equal(memo.subarray(12), destination.subarray(12))) throw new Error("Ambiguous exit memo.");
+  return memo;
+}
 
 /** Check markers in a local authenticated snapshot or through a private
  * reader. Sending a nullifier to an ordinary RPC reveals the lookup. */
@@ -56,6 +73,7 @@ export async function spendInvoice(vault: VaultWasm, chain: RowSnapshot, retaine
   if (!equal(ownerRoot, source.note.ownerRoot)) throw new Error("This wallet does not own the invoice.");
   const to = payment.destination.slice();
   if (to.length !== 32 || !to.some(Boolean)) throw new Error("Invalid payout address.");
+  const memoHash = payment.kind === "paid-exit" ? exitMemo(payment, source.note.amount) : to;
   const recipient = payment.kind === "send" ? await readInvoice(vault, chain, payment.invoice) : undefined;
   const withdrawal = payment.kind === "send" ? payment.fee : source.note.amount;
   if (payment.kind === "send" && (!recipient || !equal(payment.expectedCommitment, recipient.commitment)
@@ -74,9 +92,13 @@ export async function spendInvoice(vault: VaultWasm, chain: RowSnapshot, retaine
       inputs: [{ note: source.note, index, path: paths[0] },
         { note: empty(), index: 0, path: paths[1], dummy: true }],
       outputs: [recipient?.note ?? empty(), empty(), empty()],
-      withdrawal, recipient: to.slice(12), memoHash: to,
+      withdrawal, recipient: to.slice(12), memoHash,
     };
     const preview = await vault.previewEvm(input);
+    if (!equal(preview.subarray(280, 288), u64le(withdrawal).reverse()) ||
+        !equal(preview.subarray(300, 320), to.subarray(12)) || !equal(preview.subarray(320), memoHash)) {
+      throw new Error("Wrong withdrawal or service terms.");
+    }
     for (const [i, output] of input.outputs.entries()) {
       const expected = await vault.evmCommitment(asset, output);
       if (!equal(preview.subarray(128 + 32 * i, 160 + 32 * i), expected)) throw new Error("Wrong output.");

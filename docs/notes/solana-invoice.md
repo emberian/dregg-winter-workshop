@@ -1,8 +1,10 @@
 # Spend a native JSP2 invoice after the sender leaves
 
-Run `scripts/check-solana-rows --invoice` from the repository root with
-the [Chrome and SBF prerequisites](solana-rows.md). The ignored Rust
-test is `funded_browser_invoice_route`. The test uses local LiteSVM,
+Run `scripts/check-solana-rows --invoice-paid` from the repository root
+with the [Chrome and SBF prerequisites](solana-rows.md). Compare with
+`scripts/check-solana-rows --invoice` for subsidized withdrawals. The
+ignored Rust tests are `funded_browser_paid_invoice_route` and
+`funded_browser_invoice_route`. Both use local LiteSVM,
 signed v1 packets, an Everyday80 row verifier and separate Chrome
 processes with test PRFs. No live transaction or remote finality
 assumption enters the result.
@@ -22,47 +24,89 @@ own invoice bytes and test PRF in fresh Chrome processes. Neither gets a
 leaf index, transaction reference or path from the sender. A final Alice
 restart finds both matching deposits spent and returns without proving.
 
-## Local measurement
+## Paid withdrawals
 
-One run with the existing row-verifier SBF artifact gave these results.
-Proof length and CU vary with fresh randomness. Each row includes 21
-writer packets and 29 closer packets. The closer's last packet includes
-settlement and lease return, plus fee distribution on the three sends.
+The wallet checks a positive fee below the gross amount, a positive
+closer share and the separately expected net. The withdrawal proof
+debits the full input. The recipient word carries the low 20 bytes of
+the exit key. The memo is Keccak-256 over these concatenated fields
+in order.
 
-| Leg | Delivered lamports | Proof bytes | Signed bytes | CU |
+```text
+ROWEXIT1 || verifier32 || recipient32 || sponsor32 || writer32 ||
+capital_bps_u16le || upload_bps_u16le || fee_lamports_u64le
+```
+
+The wallet and verifier reject a memo whose low 20 bytes equal the
+recipient suffix. This keeps the two routes disjoint. A plain
+withdrawal uses its full recipient as the memo. The paid spend binds
+the complete recipient and operator quote. It pays the net recipient
+and three service shares, returns the lease and refunds the writer's
+bond inside one spend instruction. The closing payer can change.
+
+On a fork of each pre-settlement bank the test changes only the upper
+recipient bytes, changes a rate, strips the terms and sponsor, or uses
+the memo as a plain recipient after stripping them. Each attempt must
+reach the spend after the last crank and roll back the stage, pool,
+record, markers, operator accounts and payout. Only the failed
+transaction fee remains. These separate controls are outside the
+route's cost.
+
+## Two runs on one local SBF build
+
+Each route generated fresh proofs. The paid route used 21 writer
+packets and 29 closer packets per leg. The closer's last packet
+included settlement and lease return. The final control exit needed
+only 20 writer packets because its proof was shorter.
+
+| Paid leg | Delivered lamports | Proof bytes | Signed bytes | CU |
 |---|---:|---:|---:|---:|
-| Alice → Bob A | 46,500,000 | 77,024 | 88,974 | 34,494,705 |
-| Alice → Bob B | 46,500,000 | 77,120 | 89,070 | 34,486,488 |
-| Bob A → Carol | 43,000,000 | 77,168 | 89,118 | 34,487,007 |
-| Bob B → exit | 46,500,000 | 76,880 | 88,784 | 34,471,461 |
-| Carol → exit | 43,000,000 | 77,744 | 89,648 | 34,492,476 |
-| Five spends | | 385,936 | 445,594 | 172,432,137 |
+| Alice → Bob A | 46,500,000 | 77,264 | 89,214 | 34,487,658 |
+| Alice → Bob B | 46,500,000 | 77,504 | 89,454 | 34,481,758 |
+| Bob A → Carol | 43,000,000 | 77,984 | 89,934 | 34,489,099 |
+| Bob B → exit | 43,000,000 | 77,936 | 89,885 | 34,493,397 |
+| Carol → exit | 39,500,000 | 76,928 | 88,877 | 34,478,420 |
+| Five paid spends | | 387,616 | 447,364 | 172,430,332 |
+| Control with two subsidized exits | | 386,752 | 446,365 | 172,437,856 |
 
-The maximum signed packet was 4,028 bytes and peak CU was 1,315,517.
-The two deposits and lease funding added three packets, 988 signed bytes
-and 32,006 CU. The deliberate stale attempt added one transaction,
-1,056,470 CU and 5,000 lamports. The final vault held only its rent.
-All ten nullifiers were distinct. The 1.5 SOL line was fully available
-in its reserve after each spend. That line is fixture capacity, separate
-from the actual advance and the sponsor's cost of capital.
+The paid route took 250 signed packets with a maximum of 4,028 bytes.
+The control took 249 with a maximum of exactly 4,096. Peak CU was
+1,315,517 for both. Each run also required two deposits and lease
+funding (three packets, 988 signed bytes and 32,006 CU) and the
+deliberate stale attempt (one transaction, 1,053,531 CU and 5,000
+lamports). The final vault held only its rent. All ten nullifiers
+were distinct. The 1.5 SOL line was fully available in its reserve
+after each spend. That line is fixture capacity, separate from the
+actual advance and the sponsor's cost of capital.
 
-For each 3,500,000-lamport paid transfer with no priority bid, the
+For each 3,500,000-lamport service fee with no priority bid, the
 sponsor gets 70,000. The writer gets 210,000 and spends 105,000 on
-signatures. The closer gets 3,220,000, spends 145,000 on signatures
-and leaves 2,926,080 in the two marker accounts and publication. The
-three roles together retain 323,920 before setup, retries and overhead.
-The failed attempt reduces the first closer's take by 5,000.
+signatures for a 21-packet upload. The closer gets 3,220,000, spends
+145,000 on signatures and leaves 2,926,080 in the two marker accounts
+and publication. The three roles together retain 323,920 before setup,
+retries and overhead. The failed attempt reduces the first closer's
+take by 5,000.
 
-**Both exits are subsidized.** Each pays the full balance to its owner.
-The operators supply 3,176,080 lamports per exit. Across all five spends
-the operators are down 5,385,400 lamports including that one retry,
-before setup, capital and off-chain costs. This route demonstrates user
-access without a SOL fee balance. It still needs a funded exit policy.
+| Actual lamports over five spends | Paid exits | Subsidized exits |
+|---|---:|---:|
+| Bob and Carol receive at exit | 82,500,000 | 89,500,000 |
+| Service fees | 17,500,000 | 10,500,000 |
+| Signature fees including stale retry | 1,255,000 | 1,250,000 |
+| Durable account balances | 14,630,400 | 14,630,400 |
+| Operator margin | +1,614,600 | −5,380,400 |
+
+The paid route covers these measured costs for each operator. The
+sponsor retains 350,000, the writer 525,000 and the closer 739,600.
+The table excludes setup, priority bidding, the cost of capital,
+off-chain work and further failures. This one successful sequence
+cannot establish profitable service under arbitrary inclusion delays
+or repeated competing settlements.
 
 ## Wallet boundary
 
 The [wallet adapter](../../dreggference/web/src/solana-invoice.ts) handles
-one exact-value funded note and one fee-bearing invoice or a full exit.
+one exact-value funded note and one fee-bearing invoice or a full exit
+with or without a service fee.
 The recipient retains a 137-byte opening before sharing it privately
 with the payer. Its fields are `DRGINV01`, profile byte, pool scope
 (32 bytes), amount (little-endian u64), owner root (32), random salt
@@ -88,3 +132,30 @@ Unix. The driver deletes them on normal drop. The local marker reader
 sees nullifiers. Sending those lookups to a public RPC would expose them.
 The test does not implement production key storage, private RPC, a
 replacement market, guaranteed inclusion or a general coin selector.
+
+## Deciding whether to accept a paid exit
+
+Use `RowExitQuote::covers([capital, upload, finish], min_net)` before
+issuing the quote. Supply costs in lamports, including the desired
+allowance for capital, storage, priority fees, retries and work. The
+fixture tests 5,000 for capital, 105,000 for 21 signatures and 3,076,080
+for persistent accounts and 30 closer signatures. The 3,500,000 quote
+passes with a net floor of gross minus 3,500,000. Raising that floor by
+one lamport or raising the closer cost to 3,220,001 refuses the quote.
+
+The [interval calculation](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/market.rs)
+takes the robust service minimum and caps the price at gross minus the
+larger of one lamport and the wallet floor. A floor above gross fails.
+The lower bound covers every representable service price at or above it.
+This distinction matters because two rounded shares can rise on the same
+lamport, reducing the closer share by one. An isolated affordable price
+below the robust minimum is deliberately outside this policy.
+
+[Lean](../../dreggference/lean/Dreggference/RowService/Fees.lean)
+proves `exit_range_iff` and `exit_conserves`. Every accepted price for
+a u64 gross amount covers the three cost caps, leaves a positive net
+meeting the wallet floor and conserves gross. The signature still
+authorizes exactly one price. Run `scripts/check-solana-service` for
+528 exit-range comparisons, including overflow boundaries, and the
+other service controls. These are arithmetic and model results. The
+signed SBF test separately checks account routing and rollback.

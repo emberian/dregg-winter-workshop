@@ -105,11 +105,29 @@ fn order(
     invoice: &Retained,
     payee: Option<&Retained>,
     to: Address,
+    exit: Option<RowExitQuote>,
 ) -> (Option<Vec<u8>>, usize) {
     let s = vault
         .snapshot(64, |key| vm.get_account(&key).map(|a| (a.owner, a.data)))
         .unwrap();
-    let fee = if payee.is_some() { FEE } else { 0 };
+    let fee = if payee.is_some() || exit.is_some() {
+        FEE
+    } else {
+        0
+    };
+    let terms = exit
+        .map(|q| {
+            format!(
+                " {} {} {} {} {} {}",
+                hex(vault.verifier.as_ref()),
+                hex(q.fee.sponsor.as_ref()),
+                hex(q.fee.writer.as_ref()),
+                q.fee.capital_bps,
+                q.fee.upload_bps,
+                q.net().unwrap()
+            )
+        })
+        .unwrap_or_default();
     let (recipient, pin) = payee
         .map(Retained::read)
         .map(|x| (hex(&x), hex(&x[105..])))
@@ -118,7 +136,7 @@ fn order(
         vm,
         vault,
         &format!(
-            "{owner} {fee} {} {recipient} {pin} {} {} {}",
+            "{owner} {fee} {} {recipient} {pin} {} {} {}{terms}",
             hex(&invoice.read()),
             hex(to.as_ref()),
             hex(&s.root),
@@ -127,7 +145,7 @@ fn order(
     )
 }
 
-pub(super) fn exercise() {
+pub(super) fn exercise(paid_exits: bool) {
     let verifier = Address::new_unique();
     let vault = RowVault {
         verifier,
@@ -197,7 +215,12 @@ pub(super) fn exercise() {
                 .unwrap()
         };
         let start = snapshot(&vm);
-        let (raw, hits) = order(&vm, vault, owner, input, output, dest);
+        let exit = (paid_exits && output.is_none()).then(|| RowExitQuote {
+            fee: quote,
+            recipient: dest,
+            gross: u64::from_le_bytes(input.read()[41..49].try_into().unwrap()),
+        });
+        let (raw, hits) = order(&vm, vault, owner, input, output, dest, exit);
         assert_eq!(hits, usize::from(leg == 1));
         let raw = raw.unwrap();
         let statement = v::statement(
@@ -228,6 +251,19 @@ pub(super) fn exercise() {
         }
         if output.is_some() {
             quote.check(&stage, &statement).unwrap();
+        } else if let Some(q) = exit {
+            let costs = [5_000, 21 * 5_000, 2_926_080 + 30 * 5_000];
+            let floor = q.gross - FEE;
+            assert!(q.covers(costs, floor));
+            assert!(!q.covers(costs, floor + 1));
+            assert!(!q.covers([5_000, 21 * 5_000, 3_220_001], floor));
+            q.check(&stage, &statement).unwrap();
+            let mut changed = q;
+            changed.fee.upload_bps += 1;
+            assert!(changed.check(&stage, &statement).is_none());
+            let mut wrong = q;
+            wrong.gross -= 1;
+            assert!(wrong.check(&stage, &statement).is_none());
         }
         let mut cost = Price::default();
         let role = |vm: &LiteSVM, k: &Keypair| vm.get_balance(&k.pubkey()).unwrap();
@@ -245,6 +281,16 @@ pub(super) fn exercise() {
             let a = vm.get_account(&stage.address).unwrap();
             if output.is_some() {
                 quote.next_packet(
+                    &vault,
+                    &stage,
+                    a.owner,
+                    &a.data,
+                    closer.pubkey(),
+                    start.first,
+                    index,
+                )
+            } else if let Some(q) = exit {
+                q.next_packet(
                     &vault,
                     &stage,
                     a.owner,
@@ -307,6 +353,58 @@ pub(super) fn exercise() {
                 err.meta.fee, err.meta.compute_units_consumed
             );
         }
+        if let Some(q) = exit {
+            // Change only the high bytes of the Solana key. The low 20
+            // still match the public recipient word in every branch.
+            let mut redirect = q.recipient.to_bytes();
+            redirect[0] ^= 1;
+            let redirect = Address::new_from_array(redirect);
+            let memo = Address::new_from_array(q.memo(verifier).unwrap());
+            assert_ne!(memo.as_ref()[12..], q.recipient.as_ref()[12..]);
+            assert_eq!(end.len(), 2);
+            assert_eq!(end[1].data.len(), 13);
+            for case in ["redirect", "split", "bare", "memo-as-address"] {
+                let mut invalid = end.clone();
+                let spend = &mut invalid[1];
+                match case {
+                    "redirect" => spend.accounts[7].pubkey = redirect,
+                    "split" => spend.data[1] ^= 1,
+                    _ => {
+                        spend.data.truncate(1);
+                        assert_eq!(spend.accounts.pop().unwrap().pubkey, sponsor.pubkey());
+                        if case == "memo-as-address" {
+                            spend.accounts[7].pubkey = memo;
+                        }
+                    }
+                }
+                let mut fork = vm.clone();
+                fork.expire_blockhash();
+                let tx = build_zk_tx_v1(
+                    &invalid,
+                    &closer.pubkey(),
+                    &[&closer],
+                    fork.latest_blockhash(),
+                    Some(1_400_000),
+                )
+                .unwrap();
+                let err = fork.send_transaction(tx).expect_err(case);
+                assert!(
+                    format!("{:?}", err.err).contains("InstructionError(1,"),
+                    "{case}"
+                );
+                assert!(err.meta.compute_units_consumed < 1_400_000);
+                assert_eq!(role(&fork, &closer) + err.meta.fee, role(&vm, &closer));
+                for account in &end[1].accounts[1..] {
+                    assert_eq!(
+                        fork.get_account(&account.pubkey),
+                        vm.get_account(&account.pubkey),
+                        "{case}"
+                    );
+                }
+                assert!(fork.get_account(&redirect).is_none());
+                assert!(fork.get_account(&memo).is_none());
+            }
+        }
         send(&mut vm, &closer, &end, &mut cost);
         assert_eq!(vm.get_balance(&reserve), Some(1_500_000_000));
         assert!(vm.get_account(&stage.address).is_none());
@@ -316,7 +414,7 @@ pub(super) fn exercise() {
             .iter()
             .map(|a| vm.get_balance(&a.pubkey).unwrap())
             .sum();
-        let [s, w, k] = if output.is_some() {
+        let [s, w, k] = if output.is_some() || exit.is_some() {
             quote.shares().unwrap()
         } else {
             [0; 3]
@@ -335,10 +433,11 @@ pub(super) fn exercise() {
             raw.len() - 384
         );
     }
-    assert_eq!(vm.get_balance(&bob_exit), Some(46_500_000));
-    assert_eq!(vm.get_balance(&carol_exit), Some(43_000_000));
+    let exit_fee = if paid_exits { FEE } else { 0 };
+    assert_eq!(vm.get_balance(&bob_exit), Some(46_500_000 - exit_fee));
+    assert_eq!(vm.get_balance(&carol_exit), Some(43_000_000 - exit_fee));
     assert_eq!(all_nfs.len(), 10);
-    let (retry, hits) = order(&vm, vault, 17, &alice, None, bob_exit);
+    let (retry, hits) = order(&vm, vault, 17, &alice, None, bob_exit, None);
     assert!(retry.is_none());
     assert_eq!(hits, 2, "both occurrences spent, no new proof");
     eprintln!("invoice setup (two deposits + lease) {setup:?}");

@@ -75,7 +75,7 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 }
 
 #[inline(never)]
-fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
+fn spend(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [
         payer,
         pool,
@@ -106,6 +106,13 @@ fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     let header = stage::payload_start(&s).ok_or(STATE)?;
     // A lease cannot be consumed without returning its entire balance.
     // Once expired, only the independent sweep path remains.
+    let (refunds, payout) = if data.is_empty() {
+        refunds.split_at_mut(refunds.len())
+    } else if refunds.len() == 3 && data.len() == 12 {
+        refunds.split_at_mut(2)
+    } else {
+        return Err(BAD);
+    };
     let refund = match (header, refunds) {
         (stage::HEADER, []) => None,
         (stage::LEASE_HEADER, [funder, writer]) => {
@@ -123,14 +130,47 @@ fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     let io = s.get(header + 89..header + 441).ok_or(STATE)?;
     let amount = u64::from_be_bytes(io[280..288].try_into().unwrap());
     let to = dest.address().as_array();
-    // The public memo word carries all 32 payout bytes. The legacy
-    // address field must agree on its low 20. No truncation authority.
+    // The ordinary memo carries all 32 payout bytes. A paid exit
+    // binds those bytes and the complete operator quote instead.
+    let (memo, net, shares) = if let [sponsor] = payout {
+        let (reserve, writer) = refund.as_ref().ok_or(BAD)?;
+        let authorized = Address::find_program_address(
+            &[
+                stage::RESERVE,
+                sponsor.address().as_ref(),
+                writer.address().as_ref(),
+                &s[stage::DEADLINE..stage::DEADLINE + 8],
+            ],
+            id,
+        )
+        .0;
+        if reserve.address() != &authorized {
+            return Err(STATE);
+        }
+        let fee = rd_u64(data, 4);
+        let shares = fee_shares(fee, super::rd_u16(data, 0), super::rd_u16(data, 2)).ok_or(BAD)?;
+        if !payer.is_signer() || fee >= amount {
+            return Err(BAD);
+        }
+        let memo = exit_memo(
+            &H,
+            id.as_array(),
+            to,
+            sponsor.address().as_array(),
+            writer.address().as_array(),
+            data.try_into().map_err(|_| BAD)?,
+        )
+        .ok_or(BAD)?;
+        (memo, amount - fee, shares)
+    } else {
+        (*to, amount, [0; 3])
+    };
     if io[224..280] != [0; 56]
         || io[288..300] != [0; 12]
         || io[64..96] == io[96..128]
         || (amount == 0 && io[300..320] != [0; 20])
         || (amount != 0
-            && (io[320..352] != *to
+            && (io[320..352] != memo
                 || io[300..320] != to[12..]
                 || pool.address() == dest.address()
                 || proof.address() == dest.address()
@@ -169,10 +209,15 @@ fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     publish(id, payer, pool, record, &io[128..224])?;
     if amount != 0 {
         pool.set_lamports(pool.lamports().checked_sub(amount).ok_or(STATE)?);
-        credit(dest, amount)?;
+        credit(dest, net)?;
     }
     drop(s);
     if let Some((funder, writer)) = refund {
+        if let [sponsor] = payout {
+            credit(sponsor, shares[0])?;
+            credit(writer, shares[1])?;
+            credit(payer, shares[2])?;
+        }
         super::row::pay_bond(proof, writer, stage::WRITER_BOND)?;
         super::wipe_close_and_refund(proof, funder)?;
     }
@@ -183,7 +228,7 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
     match op {
         DEPOSIT => deposit(id, a, data),
         SPLIT_FEE => split_fee(id, a, data),
-        SPEND if data.is_empty() => spend(id, a),
+        SPEND => spend(id, a, data),
         _ => Err(BAD),
     }
 }

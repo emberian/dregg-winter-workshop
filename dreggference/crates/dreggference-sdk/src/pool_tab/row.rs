@@ -638,3 +638,80 @@ impl RowFeeQuote {
         ))
     }
 }
+
+/// Sponsored full withdrawal. The public withdrawal is gross. The verifier
+/// debits it once and pays the recipient and all three operators atomically.
+#[derive(Clone, Copy)]
+pub struct RowExitQuote {
+    pub fee: RowFeeQuote,
+    pub recipient: Address,
+    pub gross: u64,
+}
+
+impl RowExitQuote {
+    fn terms(&self) -> [u8; 12] {
+        let mut t = [0; 12];
+        t[..4].copy_from_slice(&self.fee.rates());
+        t[4..].copy_from_slice(&self.fee.total.to_le_bytes());
+        t
+    }
+
+    pub fn net(&self) -> Option<u64> {
+        self.fee.shares()?;
+        self.gross.checked_sub(self.fee.total).filter(|&n| n > 0)
+    }
+
+    /// Check the wallet floor and the capital, writer and closer cost caps
+    /// before committing to this exact price. The closer cap should include
+    /// the durable marker outlay and any retries it is prepared to absorb.
+    pub fn covers(&self, costs: [u64; 3], min_net: u64) -> bool {
+        market::exit_range(
+            self.fee.capital_bps,
+            self.fee.upload_bps,
+            costs,
+            self.gross,
+            min_net,
+        )
+        .is_some_and(|prices| prices.contains(&self.fee.total))
+    }
+
+    pub fn memo(&self, verifier: Address) -> Option<[u8; 32]> {
+        self.net()?;
+        v::exit_memo(
+            &HostKeccak256, verifier.as_array(), self.recipient.as_array(),
+            self.fee.sponsor.as_array(), self.fee.writer.as_array(), &self.terms(),
+        )
+    }
+
+    pub fn check(&self, stage: &RowStage, statement: &[u8; STATEMENT]) -> Option<()> {
+        let io = &statement[89..441];
+        if stage.lease?.sponsor != self.fee.sponsor
+            || stage.writer != self.fee.writer
+            || expected(&HostKeccak256, stage.schedule, statement)? != stage.commitment
+            || io[224..280] != [0; 56]
+            || io[280..288] != self.gross.to_be_bytes()
+            || io[288..300] != [0; 12]
+            || io[300..320] != self.recipient.as_ref()[12..]
+            || io[320..352] != self.memo(stage.verifier)?
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    pub fn next_packet(
+        &self, vault: &RowVault, stage: &RowStage, owner: Address, data: &[u8],
+        closer: Address, known: u64, next: u64,
+    ) -> Option<Vec<Instruction>> {
+        let start = payload_start(data)?;
+        self.check(stage, data.get(start..start + STATEMENT)?.try_into().ok()?)?;
+        let mut packet = vault.next_packet_by(closer, stage, owner, data, known, next)?;
+        let last = packet.last_mut()?;
+        if last.data.first() == Some(&v::SPEND) {
+            last.accounts.get_mut(7)?.pubkey = self.recipient;
+            last.accounts.push(AccountMeta::new(self.fee.sponsor, false));
+            last.data.extend_from_slice(&self.terms());
+        }
+        Some(packet)
+    }
+}

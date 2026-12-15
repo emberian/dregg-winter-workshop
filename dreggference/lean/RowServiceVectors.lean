@@ -79,6 +79,11 @@ def main : IO Unit := do
         (0,0,1),(0,0,2),(0,0,3),(0,0,10000),(m/3,m/3,m/3)] do
       let n := Fees.minimum a b ⟨x,y,z⟩
       emit "minimum" [a,b,x,y,z,if n > m then 0 else n]
+      for (g,f) in [(0,0),(1,0),(3500000,3500001),(43000000,39500000),(m,0),(m,m)] do
+        let y' := Fees.exitRange a b ⟨x,y,z⟩ g f
+        emit "exit" ([a,b,x,y,z,g,f] ++ (match y' with
+          | none => []
+          | some (lo,hi) => [lo,hi]))
   let huge := 2^32-1
   for wins in [0,1,9,10,11,huge] do
     for races in [0,1,9,10,huge] do
