@@ -489,7 +489,12 @@ def fSumcheck : EvmFn := {
 /-- `fn 8`: the nonce at `CUR` (when the schedule grinds) must leave `GRIND` low zero bits in the
 next squeezed word; then `Q` indices in `[0, 2^HEIGHT)` are drawn into the sorted distinct `QA`
 (`NQ` of them). -/
-def fPowSample : EvmFn := {
+def fPowSample : EvmFn :=
+  let pad := fun (n : Nat) => mcopy (c (QA + 32 * n)) (c QA) (c (32 * n))
+  let jump := fun (n : Nat) =>
+    [dupN 2, dupN 2, c (32 * (n - 1)), opAdd, opMload, opLt, c (32 * n), opMul, opAdd]
+  let large := eGt (gv vQ) (c 31)
+  {
   name := "_pow_sample"
   body := seqList [
     whenDo (eGt (gv vGRIND) (c 0)) (seqList [
@@ -497,22 +502,27 @@ def fPowSample : EvmFn := {
       .callFn fnDrawWord,
       require (eIsZero (eAnd (gv vW) (eSub (eShl (c 1) (gv vGRIND)) (c 1)))) "ProofOfWork()",
       inc vCUR 8]),
+    -- A sorted query prefix followed by 2^32 sentinels. Borrow MI until the
+    -- Merkle phase. The 256-word scratch span fits in QA ++ MI.
+    -- For Q ≤ 31 only 32 words and five search steps are needed.
     sv vNQ (c 0),
+    mstore (c QA) (c (2 ^ 32)),
+    seqList ([1, 2, 4, 8, 16].map pad),
+    whenDo large (seqList ([32, 64, 128].map pad)),
     forUp vI (c 0) (gv vQ) (seqList [
       .callFn fnDrawWord,
-      sv vTMP (eAnd (gv vW) (eSub (eShl (c 1) (gv vHEIGHT)) (c 1))),
-      -- Before each draw NQ < Q ≤ maxQueries, so the sentinel fits in QA. A query is
-      -- below 2^HEIGHT ≤ 2^32. Stop at the first word ≥ the draw, including the sentinel.
-      sv vS (wAt QA (gv vNQ)),
-      mstore (gv vS) (c (2 ^ 32)),
-      sv vJ (c QA),
-      whileDo (eLt (eMload (gv vJ)) (gv vTMP)) (inc vJ 32),
-      unlessDo (eEq (eMload (gv vJ)) (gv vTMP)) (seqList [
-        -- Overlapping MCOPY moves the sorted suffix by one word, excluding the sentinel.
-        mcopy (addrOff (gv vJ) 32) (gv vJ) (eSub (gv vS) (gv vJ)),
-        mstore (gv vJ) (gv vTMP),
-        inc vNQ])])]
-}
+      -- Stack key, ptr. Jump past each candidate prefix strictly below
+      -- key. Each jump inspects its last word. This computes lower_bound
+      -- even for duplicates and leaves the first sentinel when appending.
+      eAnd (gv vW) (eSub (eShl (c 1) (gv vHEIGHT)) (c 1)), c QA,
+      whenDo large (seqList ([128, 64, 32].flatMap jump)),
+      seqList ([16, 8, 4, 2, 1].flatMap jump),
+      dupN 2, dupN 2, opMload, opEq,
+      .ifNz (seqList [popS, popS]) (seqList [
+        -- Overlapping MCOPY shifts [ptr, QA + 32*NQ) right one word.
+        wAt QA (gv vNQ), dupN 2, swapN 1, opSub, dupN 2, dupN 1, c 32, opAdd, op 0x5e,
+        opMstore, inc vNQ])])]
+  }
 
 /-! ## 7. Merkle multi-openings -/
 

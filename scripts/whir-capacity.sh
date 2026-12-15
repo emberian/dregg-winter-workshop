@@ -57,7 +57,12 @@ contract Capacity {
         require(!ok, "accepted different statements root");
     }
     function test_primary() public { this.measure(vm.readFileBinary("artifacts/n20.bin")); }
-    function test_late() public { this.measure(vm.readFileBinary("artifacts/n16.bin")); }
+    function test_late() public { this.measure(vm.readFileBinary("artifacts/late.bin")); }
 }
 SOL
+if [[ ${WHIR_BRIDGE:-0} == 1 ]]; then
+    ln -s n15.bin artifacts/late.bin
+else
+    ln -s n16.bin artifacts/late.bin
+fi
 forge test --offline -vv

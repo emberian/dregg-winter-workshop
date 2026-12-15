@@ -172,13 +172,25 @@ fn prove_table(public: &Public, table: &[u64], schedule: Schedule, rng: &mut Xof
 #[derive(Clone, Copy)]
 enum Protocol {
     Uniform(Schedule),
+    #[cfg(all(test, feature = "evm-fixtures"))]
+    QuarterEveryday,
     #[cfg(all(test, feature = "row-lab"))]
     RowLab(&'static [u8]),
 }
 
 impl Protocol {
+    fn profile(self) -> BinZkProfile {
+        #[cfg(all(test, feature = "evm-fixtures"))]
+        if matches!(self, Self::QuarterEveryday) {
+            return BinZkProfile::Everyday80;
+        }
+        PROFILE
+    }
+
     fn envelope(self) -> (Schedule, &'static [u8], &'static [u8]) {
         match self {
+            #[cfg(all(test, feature = "evm-fixtures"))]
+            Self::QuarterEveryday => (Schedule::Quarter, b"JSPE", b"quarter/everyday/measurement"),
             Self::Uniform(s) => (s, s.tag(), s.domain()),
             #[cfg(all(test, feature = "row-lab"))]
             Self::RowLab(domain) => (Schedule::Quarter, b"JSPQR56", domain),
@@ -195,6 +207,8 @@ fn prove_table_with_params(
 ) -> Result<Vec<u8>, String> {
     let (schedule, tag, domain) = protocol.envelope();
     let commit = match protocol {
+        #[cfg(all(test, feature = "evm-fixtures"))]
+        Protocol::QuarterEveryday => ZkSlabProver::commit_uniform_with_params,
         Protocol::Uniform(_) => ZkSlabProver::commit_uniform_with_params,
         #[cfg(all(test, feature = "row-lab"))]
         Protocol::RowLab(_) => ZkSlabProver::commit_row_lab,
@@ -215,7 +229,7 @@ fn prove_table_with_params(
             &data,
             &shapes,
             &statement,
-            PROFILE,
+            protocol.profile(),
             params(),
             rng,
             &mut t,
@@ -275,6 +289,8 @@ fn verify_with_params(
 ) -> Option<()> {
     let (schedule, tag, domain) = protocol.envelope();
     let verifier = match protocol {
+        #[cfg(all(test, feature = "evm-fixtures"))]
+        Protocol::QuarterEveryday => ZkSlabVerifier::new_uniform_with_params,
         Protocol::Uniform(_) => ZkSlabVerifier::new_uniform_with_params,
         #[cfg(all(test, feature = "row-lab"))]
         Protocol::RowLab(_) => ZkSlabVerifier::new_row_lab,
@@ -295,7 +311,7 @@ fn verify_with_params(
         &shapes,
         &opening,
         &statement,
-        PROFILE,
+        protocol.profile(),
         params(),
         &mut t,
     )
@@ -464,6 +480,7 @@ mod tests {
                 let start = Instant::now();
                 match protocol {
                     Protocol::Uniform(_) => assert!(verify_with_schedule(&public, &bytes, quarter)),
+                    Protocol::QuarterEveryday => unreachable!("row comparison uses Standard128"),
                     Protocol::RowLab(_) => assert!(check(&public, &bytes, protocol)),
                 }
                 let verify = start.elapsed();
@@ -550,6 +567,33 @@ mod tests {
             mutate("fiber", |o| o.pcs.openings[0].base_fibers[0] += GF2_64::ONE);
             mutate("sibling", |o| o.pcs.openings[0].siblings[0][0] ^= 1);
             mutate("nonce", |o| o.pcs.pow_nonce ^= 1);
+        }
+    }
+
+    #[cfg(feature = "evm-fixtures")]
+    #[test]
+    #[ignore = "compare complete Quarter proofs without changing the production profile"]
+    fn quarter_profiles() {
+        let witness = fixture(0, 0);
+        for protocol in [Protocol::Uniform(Schedule::Quarter), Protocol::QuarterEveryday] {
+            let target = dsig_slab::zk::uniform_target(protocol.profile());
+            let params = || Some(BinPcsParams::new_with_schedule(20, 9, vec![6], 8, target, 18).unwrap());
+            for seed in [23u8, 24, 25] {
+                let start = Instant::now();
+                let (public, _, table) = witness.build_quarter_trace().unwrap();
+                let mut bytes = prove_table_with_params(
+                    &public, &table, protocol, params, &mut XofRng::from_seed([seed; 32]),
+                ).unwrap();
+                let prove = start.elapsed();
+                let start = Instant::now();
+                assert!(verify_with_params(&public, &bytes, protocol, params).is_some());
+                let verify = start.elapsed();
+                assert_eq!(verify_with_schedule(&public, &bytes, Schedule::Quarter),
+                    matches!(protocol, Protocol::Uniform(_)));
+                println!("{target:?} seed={seed} queries={} bytes={} prove={prove:?} verify={verify:?}", params().unwrap().queries, bytes.len());
+                bytes[100] ^= 1;
+                assert!(verify_with_params(&public, &bytes, protocol, params).is_none());
+            }
         }
     }
 

@@ -131,3 +131,30 @@ measurements. Increasing the 17 queries alone leaves the 105.78-bit
 batching term in place. Conversely, the Quarter calculation covers an
 opening under assumptions. It supplies no security certificate for
 the hypothetical codecs, hiding, or the complete spend.
+
+## Full native Quarter control
+
+The new test-only comparison fixes the depth-16 spend fixture, 48-byte
+digests, log expansion 9, one six-variable fold, 18 grinding bits and
+three benchmark seeds. The test uses a distinct transcript domain and
+four-byte tag for Everyday80. It checks the private rows, wiring,
+Keccak and opening in Rust, rejects a changed proof byte, and checks
+that the payment API rejects the experimental profile.
+
+| Slab profile | Actual PCS target | Draws | Proof bytes for seeds 23, 24, 25 | Median prove / verify |
+|---|---|---:|---|---:|
+| Standard128 | Qrom128 | 58 | 93,656 / 94,472 / 94,376 | 200.9 / 5.66 ms |
+| Everyday80 | Classical128 | 40 | 77,816 / 77,096 / 77,816 | 212.2 / 5.19 ms |
+
+These timings include trace construction for proving and exclude vault
+work. Three seeds do not resolve small timing differences. Everyday80
+in the binary slab selects a **192-bit classical round target**, distinct
+from the native prime-field WHIR Everyday80 budget. The 77,816-byte
+median is below SEAL's 79,264–79,456 published proof range. The systems
+differ in statement, error accounting and settlement implementation.
+This is a native proof-size comparison only. The reference application
+still pins Standard128.
+
+```sh
+DSIG_THREADS=2 cargo test --locked --offline -j2 -p dreggference-wire --features row-lab quarter_profiles -- --ignored --nocapture
+```
