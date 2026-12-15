@@ -100,12 +100,12 @@ struct Claim {
     w: Vec<E>,
 }
 
-fn bind(
+fn absorb_claim(
     eval: &Evaluation,
     bank: &WordClaim,
     lanes: &[E; 64],
     t: &mut BinTranscript,
-) -> Result<Claim, Error> {
+) -> Result<(), Error> {
     if eval.0.len() != 20 || bank.terms.is_empty() || bank.terms.len() > ROWS * COLS {
         return Err(Error::Claims);
     }
@@ -123,6 +123,11 @@ fn bind(
         t.absorb_ext(b"weight", &[v]);
     }
     t.absorb_ext(b"lanes", lanes);
+    Ok(())
+}
+
+fn bind(eval: &Evaluation, bank: &WordClaim, lanes: &[E; 64], t: &mut BinTranscript) -> Result<Claim, Error> {
+    absorb_claim(eval, bank, lanes, t)?;
     let eta = t.challenge_ext();
     let powers = powers_alpha(t.challenge_ext());
     let sigma = dot_gf64(&powers, &uniform::pack_lanes(lanes)) ^ eta * bank.value;
@@ -326,6 +331,8 @@ pub struct RowOpening {
     pub root: crate::BinDigest,
     /// EVM transcript frame immediately before row sumcheck, empty for other transcripts.
     pub fs: Vec<u8>,
+    /// Pending transcript immediately before eta. Includes the derived claims.
+    pub before_eta: Vec<u8>,
     pub indices: Vec<usize>,
     pub columns: Vec<[K; ROWS]>,
     pub siblings: Vec<crate::BinDigest>,
@@ -362,6 +369,10 @@ pub fn verify_expanded(
     p: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<RowOpening, Error> {
+    let mut prefix = t.clone();
+    prefix.absorb_header(b"row", check_bound(bound, root)?.tag());
+    absorb_claim(eval, bank, p.lane_evals.first().ok_or(Error::Shape)?, &mut prefix)?;
+    let before_eta = prefix.evm_pending_frame().unwrap_or_default().to_vec();
     verify_inner(
         bound,
         root,
@@ -370,6 +381,7 @@ pub fn verify_expanded(
         p,
         t,
         |indices, columns, weights, fs, scalar_start, row_challenges, column_weights| RowOpening {
+            before_eta,
             scalar_start,
             row_challenges,
             column_weights,
@@ -423,14 +435,14 @@ fn verify_inner<T>(
         r.push(x);
         fold(&mut w, x);
     }
-    #[cfg(any(test, debug_assertions))]
-    if std::env::var_os("DSIG_ROW_H_CHECK").is_some() {
-        row_h::compare(&eval.0[6..], bank, coins, &r, &w);
-    }
     let mut expanded = [E::ZERO; COLS];
     expanded[..PAD].copy_from_slice(&p.final_coeffs[..PAD]);
     expanded[PAD_END..].copy_from_slice(&p.final_coeffs[PAD..]);
     let y = &expanded;
+    #[cfg(any(test, debug_assertions))]
+    if std::env::var_os("DSIG_ROW_H_CHECK").is_some() {
+        row_h::compare(&eval.0[6..], bank, coins, &r, &w, y);
+    }
     if sigma != dot(y, &w) {
         return Err(Error::Sumcheck);
     }

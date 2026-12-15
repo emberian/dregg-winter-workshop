@@ -650,15 +650,40 @@ pub unsafe extern "C" fn dw_solana_pool_scope(ptr: *const u8, len: usize) -> i32
 /// The caller supplies a readable packed field buffer of length len.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dw_evm_target_fill(ptr: *const u8, len: usize) -> i32 {
-    use dreggference_wire::interchain::CrossChainCoReceiptTerms;
+    use dreggference_wire::{interchain::{CrossChainCoReceiptTerms, SolanaOpenOrder}, solana_fill::SolanaFillLane};
     respond(unsafe { request(ptr, len) }, |req| {
         let mut f = Fields(req);
+        let lane = SolanaFillLane {
+            program: f.array("program")?,
+            genesis: f.array("genesis")?,
+            origin_pool: f.array("origin pool")?,
+            chain_id: u64::from_be_bytes(f.array("chain ID")?),
+            vault: f.array("vault")?,
+            target_pool: f.array("target pool")?,
+            spine_scope: f.array("Spine scope")?,
+        };
+        let order = SolanaOpenOrder { salt: f.array("order salt")? };
+        let action = f.next()?;
+        if action == b"nonce" {
+            f.finish()?;
+            return order.intent_nonce(lane.scope()).map(|n| n.to_vec()).map_err(|e| format!("{e:?}"));
+        }
         let terms = CrossChainCoReceiptTerms::decode(f.next()?).ok_or("Invalid cross-chain terms")?;
-        let scope = f.array("target scope")?;
+        if action == b"candidate" {
+            let emitter = f.array("emitter")?;
+            let topics = [f.array("event")?, f.array("intent")?, f.array("key")?, f.array("origin")?];
+            let log = f.next()?;
+            f.finish()?;
+            let (fill, note) = lane.candidate(&order, &terms, emitter, &topics, log)
+                .map_err(|e| format!("{e:?}"))?;
+            return Ok(pack(&[&fill.leaf_hash(), &note.commitment(), &note.asset, &note.owner_root,
+                &note.salt, &note.amount.to_be_bytes(), &fill.payout_account]));
+        }
+        if action != b"fill" { return Err("Unknown target operation".into()); }
         let amount = u128::from_be_bytes(f.array("delivered")?);
         let solver = f.array("solver")?;
         f.finish()?;
-        let (data, note) = terms.evm_target_fill(&scope, amount, &solver).map_err(|e| format!("{e:?}"))?;
+        let (data, note) = lane.calldata(&order, &terms, amount, solver).map_err(|e| format!("{e:?}"))?;
         Ok(pack(&[&data, &terms.intent_id(), &terms.fill_key(), &note.commitment(), &note.asset,
             &note.owner_root, &note.salt]))
     })
@@ -687,11 +712,12 @@ pub unsafe extern "C" fn dw_evm_prove(ptr: *const u8, len: usize) -> i32 {
     use dreggference_wire::evm_joinsplit::Schedule;
     respond(unsafe { request(ptr, len) }, |req| {
         let mut f = Fields(req);
-        let schedule = match f.next()? {
+        let mode = f.next()?;
+        let schedule = match mode {
             [0] => Schedule::Fast,
             [1] => Schedule::Small,
-            [2] => Schedule::Quarter,
-            [3] => Schedule::QuarterEveryday,
+            [2] | [4] => Schedule::Quarter,
+            [3] | [5] => Schedule::QuarterEveryday,
             _ => return Err("Unknown EVM proof schedule".into()),
         };
         let asset = f.array("asset")?;
@@ -705,7 +731,11 @@ pub unsafe extern "C" fn dw_evm_prove(ptr: *const u8, len: usize) -> i32 {
         let entropy = Zeroizing::new(f.array("entropy")?);
         f.finish()?;
         with_vault(|vault| {
-            let (public, proof) = vault.prove_evm_joinsplit(w, schedule, *entropy)?;
+            let (public, proof) = if matches!(mode, [4] | [5]) {
+                vault.prove_evm_row_lab(w, schedule, *entropy)?
+            } else {
+                vault.prove_evm_joinsplit(w, schedule, *entropy)?
+            };
             Ok(pack(&[&public.fields().concat(), &public.vault_spend_digest(), &proof]))
         })
     })

@@ -17,6 +17,23 @@ import type { VaultWorkerRequest, VaultWorkerResponse, VaultWorkerStats } from "
 const NOTE_MAGIC = textBytes("DRGPN5\x01");
 const TICK_MAGIC = textBytes("DTIK0001");
 
+export interface SolanaOrder {
+  program: Uint8Array;
+  genesis: Uint8Array;
+  originPool: Uint8Array;
+  chainId: bigint;
+  vault: Uint8Array;
+  targetPool: Uint8Array;
+  spineScope: Uint8Array;
+  salt: Uint8Array;
+}
+
+function orderFields(order: SolanaOrder) {
+  if (order.chainId < 0n || order.chainId >= 1n << 64n) throw new Error("Invalid chain ID");
+  return [order.program, order.genesis, order.originPool, u64le(order.chainId).reverse(),
+    order.vault, order.targetPool, order.spineScope, order.salt];
+}
+
 export interface WalletDescriptor {
   raw: Uint8Array;
   pkPrf: Uint8Array;
@@ -643,11 +660,24 @@ export class VaultWasm {
     return expectLength(await this.call("dw_solana_pool_scope", [program, genesis, pool]), 32, "Solana scope");
   }
 
+  solanaOrderNonce(order: SolanaOrder) {
+    return this.call("dw_evm_target_fill", [...orderFields(order), textBytes("nonce")]);
+  }
+
+  async solanaFillCandidate(order: SolanaOrder, terms: Uint8Array, emitter: Uint8Array,
+    topics: Uint8Array[], data: Uint8Array) {
+    const [leaf, commitment, asset, ownerRoot, salt, amount, payout] = fieldsExactly(
+      await this.call("dw_evm_target_fill", [...orderFields(order), textBytes("candidate"),
+        terms, emitter, ...topics, data]), 7, "Solana fill candidate");
+    return { leaf: leaf!, commitment: commitment!, asset: asset!, payout: payout!,
+      note: { ownerRoot: ownerRoot!, salt: salt!, amount: BigInt("0x" + bytesToHex(amount!)) } };
+  }
+
   /** Build a public EVM target fill. Does not check origin funding, expiry or finality.
    *  Only use the returned note after checking its inclusion under a published root. */
-  async evmTargetFill(packedTerms: Uint8Array, targetScope: Uint8Array, delivered: bigint, solver: Uint8Array) {
+  async evmTargetFill(packedTerms: Uint8Array, order: SolanaOrder, delivered: bigint, solver: Uint8Array) {
     const [data, intentId, fillKey, commitment, asset, ownerRoot, salt] = fieldsExactly(
-      await this.call("dw_evm_target_fill", [packedTerms, targetScope, amount128(delivered), solver]),
+      await this.call("dw_evm_target_fill", [...orderFields(order), textBytes("fill"), packedTerms, amount128(delivered), solver]),
       7, "EVM target fill",
     );
     const token = expectLength(asset!, 32, "Buy asset");
@@ -674,12 +704,14 @@ export class VaultWasm {
   }
 
   /** Binary-field proof for local use. The EVM verifier has a different proof format. */
-  async proveEvm(input: EvmJoinSplit, schedule: EvmSchedule = EVM_DEMO_SCHEDULE) {
+  async proveEvm(input: EvmJoinSplit, schedule: EvmSchedule = EVM_DEMO_SCHEDULE, rowLab = false) {
     const profile = evmProfile(schedule);
+    if (rowLab && profile.tag < 2) throw new Error("Row experiment requires Quarter.");
+    const magic = rowLab ? (profile.tag === 3 ? "JSPER42" : "JSPQR56") : profile.magic;
     const entropy = randomBytes(32);
     try {
       const fields = fieldsExactly(await this.call("dw_evm_prove", [
-        Uint8Array.of(profile.tag), input.asset, input.poolScope, input.root,
+        Uint8Array.of(profile.tag + (rowLab ? 2 : 0)), input.asset, input.poolScope, input.root,
         ...input.inputs.flatMap(i => [
           ...evmNoteFields(i.note), Uint8Array.of(Number(i.dummy ?? false)),
           u64le(BigInt(i.index)), i.path,
@@ -687,7 +719,7 @@ export class VaultWasm {
         ...input.outputs.flatMap(evmNoteFields), amount128(input.withdrawal),
         input.recipient, input.memoHash, entropy,
       ]), 3, "EVM proof");
-      if (!equalBytes(fields[2]!.slice(0, 4), textBytes(profile.magic))) throw new Error("EVM proof header differs from the requested schedule.");
+      if (!equalBytes(fields[2]!.slice(0, 8), textBytes(magic.padEnd(8, "\0")))) throw new Error("EVM proof header differs from the requested schedule.");
       return { statement: expectLength(fields[0]!, 352, "Statement"),
         digest: expectLength(fields[1]!, 32, "Spend digest"), proofBytes: fields[2]! };
     } finally {

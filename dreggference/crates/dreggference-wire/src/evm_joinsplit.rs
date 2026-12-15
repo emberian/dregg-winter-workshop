@@ -178,13 +178,13 @@ fn prove_table(public: &Public, table: &[u64], schedule: Schedule, rng: &mut Xof
 #[derive(Clone, Copy)]
 enum Protocol {
     Uniform(Schedule),
-    #[cfg(all(test, feature = "row-lab"))]
+    #[cfg(feature = "row-lab")]
     RowLab(Schedule, &'static [u8]),
 }
 
 impl Protocol {
     fn transcript(self, domain: &[u8]) -> BinTranscript {
-        #[cfg(all(test, feature = "row-lab"))]
+        #[cfg(feature = "row-lab")]
         if matches!(self, Self::RowLab(..)) {
             return BinTranscript::new_evm(domain);
         }
@@ -198,12 +198,34 @@ impl Protocol {
     fn envelope(self) -> (Schedule, &'static [u8], &'static [u8]) {
         match self {
             Self::Uniform(s) => (s, s.tag(), s.domain()),
-            #[cfg(all(test, feature = "row-lab"))]
+            #[cfg(feature = "row-lab")]
             Self::RowLab(Schedule::QuarterEveryday, domain) => (Schedule::QuarterEveryday, b"JSPER42", domain),
-            #[cfg(all(test, feature = "row-lab"))]
+            #[cfg(feature = "row-lab")]
             Self::RowLab(s, domain) => (s, b"JSPQR56", domain),
         }
     }
+}
+
+#[cfg(feature = "row-lab")]
+fn row_protocol(schedule: Schedule) -> Option<Protocol> {
+    let domain: &[u8] = match schedule {
+        Schedule::Quarter => b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/novel-456/q56",
+        Schedule::QuarterEveryday => b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/novel-456/q42",
+        _ => return None,
+    };
+    Some(Protocol::RowLab(schedule, domain))
+}
+
+/// Experimental row proof, separately domain-separated and self-checked.
+/// Only for local measurements. The vault has no verifier for this format.
+#[cfg(feature = "row-lab")]
+pub fn prove_row_lab(witness: &Witness, schedule: Schedule, seed: [u8; 32]) -> Result<(Public, Vec<u8>), String> {
+    let protocol = row_protocol(schedule).ok_or("Expected a Quarter schedule")?;
+    let (public, _, table) = witness.build_quarter_trace().map_err(|e| format!("{e:?}"))?;
+    let mut rng = XofRng::from_seed(seed);
+    let proof = prove_table_with_params(&public, &table, protocol, || schedule.params(), &mut rng)?;
+    verify_with_params(&public, &proof, protocol, || schedule.params()).ok_or("Row self-check failed")?;
+    Ok((public, proof))
 }
 
 fn prove_table_with_params(
@@ -216,7 +238,7 @@ fn prove_table_with_params(
     let (schedule, tag, domain) = protocol.envelope();
     let commit = match protocol {
         Protocol::Uniform(_) => ZkSlabProver::commit_uniform_with_params,
-        #[cfg(all(test, feature = "row-lab"))]
+        #[cfg(feature = "row-lab")]
         Protocol::RowLab(..) => ZkSlabProver::commit_row_lab,
     };
     let relation = Relation::load(schedule);
@@ -296,7 +318,7 @@ fn verify_with_params(
     let (schedule, tag, domain) = protocol.envelope();
     let verifier = match protocol {
         Protocol::Uniform(_) => ZkSlabVerifier::new_uniform_with_params,
-        #[cfg(all(test, feature = "row-lab"))]
+        #[cfg(feature = "row-lab")]
         Protocol::RowLab(..) => ZkSlabVerifier::new_row_lab,
     };
     let mut r = Reader::new(bytes);
@@ -310,6 +332,10 @@ fn verify_with_params(
     let mut shapes = plan.shapes();
     shapes.push(co.hidden_shape(&plan.layout).mask_shape());
     let mut t = protocol.transcript(domain);
+    #[cfg(all(test, feature = "row-lab"))]
+    if std::env::var_os("ROW_FIXTURES").is_some() {
+        t.start_evm_trace();
+    }
     let mut v = verifier(
         plan.layout,
         &shapes,
@@ -323,13 +349,28 @@ fn verify_with_params(
     v.run_hidden(&plan.word_co, &rows, &mut t).ok()?;
     v.run_hidden(&plan.wiring, &wiring, &mut t).ok()?;
     v.run_hidden(&co, &hash, &mut t).ok()?;
-    #[cfg(all(test, feature = "row-lab"))]
+    #[cfg(feature = "row-lab")]
     if matches!(protocol, Protocol::RowLab(..)) {
         v.finish_with_rows(&opening, schedule.wire(), &mut t, |rows| {
+            #[cfg(not(test))]
+            drop(rows);
+            #[cfg(test)]
             if let Some(dir) = std::env::var_os("ROW_FIXTURES") {
                 write_row_vectors(std::path::Path::new(&dir), rows, &opening, bytes);
             }
         }).ok()?;
+        #[cfg(test)]
+        if let Some(frames) = t.take_evm_trace() {
+            let dir = std::path::PathBuf::from(std::env::var_os("ROW_FIXTURES").unwrap());
+            let mut out = Vec::new();
+            for frame in frames {
+                if frame.len() >= 142312 { break; }
+                out.extend((frame.len() as u32).to_le_bytes());
+                out.extend(frame);
+            }
+            std::fs::write(dir.join("row-trace.bin"), out).unwrap();
+            std::fs::write(dir.join("row-statement.bin"), statement).unwrap();
+        }
         return Some(());
     }
     v.finish_uniform_encoded(&opening, schedule.wire(), &mut t).ok()?;
@@ -344,6 +385,7 @@ fn write_row_vectors(dir: &std::path::Path, row: dsig_binfield::pcs::row_lab::Ro
         b[24..].copy_from_slice(&(x as u64).to_be_bytes());
         b
     };
+    eprintln!("row before eta: {} bytes", row.before_eta.len());
     let mut fs = row.fs;
     assert_eq!(fs.len(), 72);
     for pair in &opening.pcs.sumcheck {
@@ -376,7 +418,7 @@ fn write_row_vectors(dir: &std::path::Path, row: dsig_binfield::pcs::row_lab::Ro
     scalar.extend(row.row_challenges);
     scalar.extend(row.column_weights);
     assert_eq!(scalar.len(), 1 + 5 + 512);
-    for (name, data) in [("scalar", encode(scalar)), ("fs", fs), ("tree", tree), ("weights", encode(row.weights)), ("y", encode(row.projection)),
+    for (name, data) in [("bind", row.before_eta), ("scalar", encode(scalar)), ("fs", fs), ("tree", tree), ("weights", encode(row.weights)), ("y", encode(row.projection)),
                          ("claims", claims), ("proof", proof.to_vec())] {
         std::fs::write(dir.join(format!("row-{name}.bin")), data).unwrap();
     }
@@ -524,18 +566,47 @@ mod tests {
 
     /// Full private transfer on both commitments. The row experiment reuses
     /// Quarter's circuit and allocation with a separate code and query count.
-    #[cfg(all(test, feature = "row-lab"))]
+    #[cfg(feature = "row-lab")]
+    fn row_schedule() -> Schedule {
+        match std::env::var("DREGG_ROW_TIER").as_deref() {
+            Ok("Standard128") => Schedule::Quarter,
+            Ok("Everyday80") | Err(std::env::VarError::NotPresent) => Schedule::QuarterEveryday,
+            _ => panic!("expected Everyday80 or Standard128"),
+        }
+    }
+
+    // Re-run the full native verifier independently of the proving browser.
+    #[cfg(feature = "row-lab")]
+    #[test]
+    #[ignore = "requires ROW_BROWSER_ENVELOPE and ROW_FIXTURES"]
+    fn browser_row_replay() {
+        let envelope = std::fs::read(std::env::var_os("ROW_BROWSER_ENVELOPE").unwrap()).unwrap();
+        let (fields, proof) = envelope.split_at(352);
+        let [pool_scope, pool_root, nf0, nf1, a, b, c, pub_asset, amount, address, memo_hash] =
+            *fields.as_chunks::<32>().0.first_chunk::<11>().unwrap();
+        let public = Public {
+            pool_scope, pool_root, nf0, nf1, cm_out: [a,b,c], pub_asset,
+            pub_out: u128::from_be_bytes(amount[16..].try_into().unwrap()),
+            recipient: address[12..].try_into().unwrap(), memo_hash,
+        };
+        assert_eq!(public.fields().concat(), fields);
+        let schedule = row_schedule();
+        let protocol = row_protocol(schedule).unwrap();
+        let check = |p| verify_with_params(p, proof, protocol, || schedule.params()).is_some();
+        assert!(check(&public));
+        let mut changed = public;
+        changed.memo_hash[0] ^= 1;
+        assert!(!check(&changed));
+        assert!(!verify_with_schedule(&public, proof, schedule));
+    }
+
+    #[cfg(feature = "row-lab")]
     #[test]
     fn quarter_row_lab() {
         use dsig_binfield::{BinExt, GF2_64, BIN_DIGEST_BYTES, BIN_EXT_BYTES};
 
-        let (quarter, domain): (_, &[u8]) = match std::env::var("DREGG_ROW_TIER").as_deref() {
-            Ok("Standard128") => (Schedule::Quarter, b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/novel-456/q56"),
-            Ok("Everyday80") | Err(std::env::VarError::NotPresent) =>
-                (Schedule::QuarterEveryday, b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/novel-456/q42"),
-            _ => panic!("expected Everyday80 or Standard128"),
-        };
-        let lab = Protocol::RowLab(quarter, domain);
+        let quarter = row_schedule();
+        let lab = row_protocol(quarter).unwrap();
         println!("profile={:?}", quarter.profile());
         let witness = fixture(0, 0);
         let check = |public: &Public, bytes: &[u8], protocol| {

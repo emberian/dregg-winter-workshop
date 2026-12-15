@@ -7,6 +7,11 @@ import Dreggference.Evm.Jsp2Tree
 import Dreggference.Evm.Jsp2Keccak400
 import Dreggference.Evm.RowFold
 import Dreggference.Evm.RowScalar
+import Dreggference.Evm.RowBind
+import Dreggference.Evm.RowPrefix
+import Dreggference.Evm.RowFunctional
+import Dreggference.Evm.RowSlots
+import Dreggference.Evm.RowWord
 import Dreggference.Evm.Jsp2Statement
 import Dreggference.Evm.Jsp2WhirPublic
 import Dreggference.Evm.DreggFiYieldAdapter
@@ -78,10 +83,18 @@ def extraArtifacts : List (String × EvmProg) :=
    ("RowTree", Jsp2Keccak400.rowProg),
    ("RowFold", RowFold.prog),
    ("RowScalar", RowScalar.prog),
+   ("RowBind", RowBind.prog),
+   ("RowFunctional", RowFunctional.prog),
+   ("RowSlots", RowSlots.prog),
+   ("RowWord", RowWord.prog),
+   ("RowPrefix", RowPrefix.prog false),
+   ("RowPrefixEveryday", RowPrefix.prog true),
    ("Jsp2Keccak400", Jsp2Keccak400.prog),
    ("Jsp2Tree", Jsp2Tree.prog),
    ("Jsp2Statement", Jsp2Statement.prog),
    ("Jsp2StatementEveryday", Jsp2Statement.everydayProg),
+   ("RowStatement", Jsp2Statement.rowProg false),
+   ("RowStatementEveryday", Jsp2Statement.rowProg true),
    ("Jsp2WhirPublic", Jsp2WhirPublic.prog)]
 
 def manifestHeader : String :=

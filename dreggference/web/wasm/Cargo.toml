@@ -8,7 +8,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-panzk-passkey-wasm = { path = "../../../panzk/crates/panzk-passkey-wasm", features = ["evm-proof"] }
+panzk-passkey-wasm = { path = "../../../panzk/crates/panzk-passkey-wasm", features = ["evm-row-lab"] }
 panzk-passkey = { path = "../../../panzk/crates/panzk-passkey" }
 dreggference-wire = { path = "../../crates/dreggference-wire", features = ["evm-proof"] }
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }

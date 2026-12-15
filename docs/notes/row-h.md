@@ -71,3 +71,31 @@ assemblies inside the real verifier after its five sumcheck rounds.
 DSIG_THREADS=2 cargo test --offline --locked -j2 -p dsig-binfield --features row-lab --lib -- row_h::factored_matches_dense --nocapture
 DSIG_ROW_H_CHECK=1 DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab --lib -- evm_joinsplit::tests::quarter_row_lab --nocapture
 ```
+
+## Contracting the projection directly
+
+The Rust diagnostic now compares a second scalar calculation with the
+dense dot product. The direct calculation takes the binary map basis,
+column equality table, bank, row weights and projection. It never reads
+a materialized column weight.
+
+For bit k collect the XOR of all active Y[j] whose permuted column
+coordinate C[j] has bit k set. Multiply those 320 sums by the corresponding
+map basis images and add. This transposes a binary matrix. No extension
+scalar moves through φ. The 56 skipped positions are zero in Y, while
+the column equality factors still use all nine variables.
+
+Scan bank terms in reverse. Within one physical row and a verified
+successive tower-generator run, use reverse Horner on the addressed Y[j].
+Multiply once by the first coefficient and accumulate in that row. Apply
+λ once per occupied row and η once to the sum. The 578 five-limb slots
+give 584 runs across eight occupied rows, including six splits at row
+boundaries. Repeated indices are allowed.
+
+The transfer therefore needs 320 + 584 + 8 + 1 products after building
+the tables and basis, compared with 456 + 584 + 32. This saves 159 full
+products in that schedule. Skipping empty rows and deferring η would also
+improve the materialized baseline. Seed 25 incurred 72,919 selected XORs
+in the direct transpose. This is an arithmetic comparison only. The
+Osaka scalar runtime still consumes supplied weights. The two commands
+above exercise both routes.

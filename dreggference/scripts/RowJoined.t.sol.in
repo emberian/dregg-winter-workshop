@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 import {RowQuotient} from "./RowQuotient.sol";
 
+import {RowContractions} from "./RowContractions.sol";
 import {RowTranscript} from "./RowTranscript.sol";
 
 interface VmRows {
@@ -19,37 +20,26 @@ contract RowJoined is RowQuotient, RowTranscript {
     RowTree constant treeVerifier = RowTree(address(0xB177));
     address constant fold = address(0xB178);
     address constant scalar = address(0xB179);
+    address constant binder = address(0xB180);
+    address constant replay = address(0xB181);
+    address constant functional = address(0xB182);
+    address constant reducer = address(0xB183);
+    address constant wordVerifier = address(0xB184);
     event log_named_uint(string k, uint v);
 
     function setUp() public {
         vm.etch(address(treeVerifier), vm.readFileBinary("artifacts/RowTree.bin"));
+        vm.etch(wordVerifier, vm.readFileBinary("artifacts/RowWord.bin"));
+        vm.etch(reducer, vm.readFileBinary("artifacts/RowSlots.bin"));
+        vm.etch(functional, vm.readFileBinary("artifacts/RowFunctional.bin"));
+        vm.etch(replay, vm.readFileBinary("artifacts/RowPrefix.bin"));
+        vm.etch(binder, vm.readFileBinary("artifacts/RowBind.bin"));
         vm.etch(scalar, vm.readFileBinary("artifacts/RowScalar.bin"));
         vm.etch(fold, vm.readFileBinary("artifacts/RowFold.bin"));
     }
 
     function load(string memory name) private view returns (bytes memory) {
         return vm.readFileBinary(string.concat("test/fixtures/row-",name,".bin"));
-    }
-
-    function contractions(bytes memory tree, bytes memory weights) private view returns (bytes memory) {
-        require(tree.length >= 80);
-        uint n;
-        assembly ("memory-safe") { n := mload(add(tree,80)) }
-        require(n > 0 && n <= 56 && weights.length == 1280 && tree.length >= 80 + 288*n);
-        bytes memory input = abi.encodePacked(bytes4(keccak256("rowFold()")),weights,new bytes(n*256));
-        // Use the authenticated leaf bytes directly. Tree header = root48 + count32.
-        assembly ("memory-safe") {
-            let src := add(tree,144)
-            let dst := add(input,1316)
-            for { let j := 0 } lt(j,n) { j := add(j,1) } {
-                mcopy(dst,src,256)
-                src := add(src,288)
-                dst := add(dst,256)
-            }
-        }
-        (bool ok,bytes memory claims) = fold.staticcall(input);
-        require(ok && claims.length == n*40);
-        return claims;
     }
 
     // Upstream reduction still supplied by Rust. Keep sigma and h, skip all
@@ -89,26 +79,172 @@ contract RowJoined is RowQuotient, RowTranscript {
         require(!checkScalar(input));
     }
 
+    function bindInput(bytes memory pending) private pure returns (bytes memory) {
+        return abi.encodePacked(bytes4(keccak256("rowBind()")), pending);
+    }
+
+    function testBind() public view {
+        bytes memory input = bindInput(load("bind"));
+        uint coords = input.length - (22*40 + 8 + 578*40 + 64*40);
+        uint[4] memory offsets = [coords, coords+800, coords+880, input.length-1];
+        for (uint i; i < offsets.length; ++i) {
+            input[offsets[i]] ^= 0x01;
+            (bool ok,) = binder.staticcall(input);
+            require(!ok, "accepted invalid lane equation or count");
+            input[offsets[i]] ^= 0x01;
+        }
+        // A bank weight is supplied. Changing one changes the derived state.
+        (bool good, bytes memory referenceState) = binder.staticcall(input);
+        require(good && referenceState.length == 192);
+        input[coords+896] ^= 0x01;
+        (bool accepted, bytes memory changed) = binder.staticcall(input);
+        require(accepted && keccak256(referenceState) != keccak256(changed));
+    }
+
+    function reduce(bytes memory pending, bytes memory fs, bytes memory upstream) private view {
+        (bool ok, bytes memory output) = binder.staticcall(bindInput(pending));
+        require(ok && output.length == 192, "bind failed");
+        require(fs.length == 480 && upstream.length == 20720);
+        assembly ("memory-safe") {
+            mcopy(add(fs,32),add(output,32),72)
+            mcopy(add(upstream,32),add(output,104),40)
+        }
+    }
+
+    function derivePrefix(bytes memory statement, bytes memory proof) private view returns (bytes memory pre) {
+        require(statement.length == 509 && proof.length >= 25952);
+        bytes memory input = abi.encodePacked(bytes4(keccak256("rowPrefix()")),statement,new bytes(23392));
+        assembly ("memory-safe") { mcopy(add(input,545), add(proof,32), 23392) }
+        (bool ok, bytes memory output) = replay.staticcall(input);
+        require(ok && output.length == 17880,"prefix");
+        return output;
+    }
+
+    function testPrefix() public view {
+        bytes memory statement = load("statement");
+        bytes memory proof = load("proof");
+        bytes memory pending = load("bind");
+        assembly ("memory-safe") { mstore(pending,984) }
+        bytes32 want = keccak256(pending);
+        require(keccak256(cut(derivePrefix(statement,proof),0,984)) == want, "Rust prefix");
+        statement[89] ^= 0x01;
+        require(keccak256(cut(derivePrefix(statement,proof),0,984)) != want);
+        statement[89] ^= 0x01;
+        uint[6] memory offsets = [uint(32),4032,5672,21688,21744,23344];
+        for (uint i; i < offsets.length; ++i) {
+            proof[offsets[i]] ^= 0x01;
+            require(keccak256(cut(derivePrefix(statement,proof),0,984)) != want);
+            proof[offsets[i]] ^= 0x01;
+        }
+    }
+
+    function cut(bytes memory data, uint off, uint len) private pure returns (bytes memory output) {
+        require(off+len <= data.length);
+        output = new bytes(len);
+        assembly ("memory-safe") { mcopy(add(output,32), add(add(data,32),off),len) }
+    }
+
+    function evaluate(string memory name, bytes memory args, uint len) private returns (bytes memory) {
+        uint initial = gasleft();
+        (bool ok, bytes memory value) = functional.staticcall(abi.encodePacked(bytes4(keccak256(bytes(name))),args));
+        emit log_named_uint(name,initial-gasleft());
+        require(ok && value.length == len,name);
+        return value;
+    }
+
+    function testDirect() public {
+        bytes memory pending = load("bind");
+        bytes memory coeff = load("y");
+        (bool ok,bytes memory bound) = binder.staticcall(bindInput(pending));
+        require(ok);
+        (bool finished,bytes memory terminal) = scalar.staticcall(abi.encodePacked(
+            bytes4(keccak256("rowFinish()")),cut(bound,0,72),cut(load("fs"),72,400),cut(bound,72,40)));
+        require(finished && terminal.length == 360);
+        bytes memory r = cut(terminal,0,200);
+        require(keccak256(r)==keccak256(cut(load("scalar"),40,200)), "challenges");
+        bytes memory alpha = cut(bound,152,40);
+        bytes memory bank = evaluate("rowBank()",bytes.concat(cut(bound,112,40),r,
+            cut(pending,1032,23120),coeff),160);
+        bytes memory seed = evaluate("rowSeed()",bytes.concat(alpha,r,cut(pending,744,200)),31520);
+        bytes memory basis = evaluate("rowBasis()",bytes.concat(alpha,seed),51200);
+        bytes memory image = evaluate("rowProject()",bytes.concat(cut(pending,384,360),basis,coeff),160);
+        for (uint j; j<160; j++) require((bank[j]^image[j]) == terminal[200+j], "direct contraction");
+    }
+
+    function deriveSlots(bytes memory pre, bytes memory proof, bytes memory terminals) private view returns (bytes memory) {
+        (bool ok, bytes memory out) = reducer.staticcall(abi.encodePacked(bytes4(keccak256("rowSlots()")),
+            cut(pre,984,16896),cut(proof,3968,40),cut(proof,21432,240),terminals));
+        require(ok && out.length == 23120,"slots");
+        return out;
+    }
+
+    function testSlots() public view {
+        bytes memory proof = load("proof");
+        bytes memory pre = derivePrefix(load("statement"),proof);
+        bytes memory terminals = load("terminals");
+        bytes32 expected = keccak256(cut(load("bind"),1032,23120));
+        require(keccak256(deriveSlots(pre,proof,terminals)) == expected);
+        terminals[0] ^= 0x01;
+        require(keccak256(deriveSlots(pre,proof,terminals)) != expected);
+    }
+
+    function testWord() public {
+        bytes memory pre = derivePrefix(load("statement"),load("proof"));
+        bytes memory input = abi.encodePacked(bytes4(keccak256("rowWord()")),
+            cut(pre,984,16896),load("word-plan"));
+        uint start = gasleft();
+        (bool ok, bytes memory output) = wordVerifier.staticcall(input);
+        emit log_named_uint("Lean public word contraction",start-gasleft());
+        require(ok && output.length == 320 && keccak256(output) == keccak256(load("word-expected")));
+        input[input.length-1] ^= 0x01;
+        (ok,) = wordVerifier.staticcall(input);
+        require(!ok, "changed instruction program");
+    }
+
     function testJoined() public {
         bytes memory tree = load("tree");
         bytes memory coeff = load("y");
         bytes memory hint = load("hint");
         bytes memory fs = load("fs");
         bytes memory upstream = load("scalar");
+        bytes memory pending = load("bind");
+        bytes memory statement = load("statement");
+        bytes memory proof = load("proof");
+        bytes memory terminals = load("terminals");
+        uint beforePrefix = gasleft();
+        bytes memory pre = derivePrefix(statement, proof);
+        uint beforeSlots = gasleft();
+        bytes memory slots = deriveSlots(pre,proof,terminals);
+        assembly ("memory-safe") {
+            mcopy(add(pending,1064),add(slots,32),23120)
+            mcopy(add(pending,32),add(pre,32),984)
+            mcopy(add(pending,24184),add(proof,23424),2560)
+            mcopy(add(tree,32),add(proof,21720),48)
+            mcopy(add(fs,104),add(proof,25992),400)
+            mcopy(add(fs,504),add(add(proof,16),mload(proof)),8)
+            mcopy(add(coeff,32),add(proof,26416),18240)
+        }
+        uint beforeBind = gasleft();
+        reduce(pending, fs, upstream);
         uint start = gasleft();
         bytes memory weights = deriveRowWeights(tree,coeff,fs);
         require(weights.length == 1280, "row transcript");
         uint opened = gasleft();
         require(treeVerifier.verifyRowTree(tree),"tree");
         uint middle = gasleft();
-        bytes memory claims = contractions(tree,weights);
+        bytes memory claims = RowContractions.contractions(fold,tree,weights);
         uint last = gasleft();
         require(verifyQuotient(tree,coeff,claims,hint),"quotient");
         uint end = gasleft();
         require(checkScalar(scalarInput(fs, coeff, upstream)), "row scalar");
         uint done = gasleft();
         emit log_named_uint("pack + Lean scalar", end-done);
-        emit log_named_uint("joined incl scalar, upstream supplied", start-done);
+        emit log_named_uint("Lean prefix", beforePrefix-beforeSlots);
+        emit log_named_uint("Lean slots", beforeSlots-beforeBind);
+        emit log_named_uint("bind + lane check + initial scalar", beforeBind-start);
+        emit log_named_uint("joined incl bind, claims and h supplied", beforePrefix-done);
+        require(keccak256(fs) == keccak256(load("fs")), "derived frame");
+        require(keccak256(upstream) == keccak256(load("scalar")), "initial scalar");
         require(keccak256(weights) == keccak256(load("weights")));
         require(keccak256(claims) == keccak256(load("claims")));
         emit log_named_uint("row transcript",start-opened);
@@ -141,9 +277,9 @@ contract RowJoined is RowQuotient, RowTranscript {
         tree[112] ^= 0x80;
         require(!treeVerifier.verifyRowTree(tree));
         tree[112] ^= 0x80;
-        bytes memory claims = contractions(tree,weights);
+        bytes memory claims = RowContractions.contractions(fold,tree,weights);
         weights[0] ^= 0x01;
-        require(!verifyQuotient(tree,coeff,contractions(tree,weights),hint));
+        require(!verifyQuotient(tree,coeff,RowContractions.contractions(fold,tree,weights),hint));
         coeff[0] ^= 0x01;
         require(!verifyQuotient(tree,coeff,claims,hint));
         coeff[0] ^= 0x01;

@@ -632,6 +632,22 @@ impl WasmPool5Vault {
         Ok((statement, proof))
     }
 
+    /// Local research protocol. Keep the credentials inside custody just
+    /// as for the ordinary proof and verify before releasing any bytes.
+    #[cfg(feature = "evm-row-lab")]
+    pub fn prove_evm_row_lab(
+        &self,
+        mut witness: dreggference_wire::pool5_joinsplit_evm::Pool5JoinSplitEvmWitness,
+        schedule: dreggference_wire::evm_joinsplit::Schedule,
+        entropy: [u8; 32],
+    ) -> Result<(dreggference_wire::pool5_joinsplit_evm::Pool5JoinSplitEvmPublic, Vec<u8>), String> {
+        for input in &mut witness.inputs {
+            input.sk_spend = *self.custody.sk_spend();
+            input.guardian_policy_root = self.guardian_policy_root;
+        }
+        dreggference_wire::evm_joinsplit::prove_row_lab(&witness, schedule, entropy)
+    }
+
     /// Shielded `receive_precommit` committed on `ShieldedCoReceipt` / `PayWord` proceeds notes.
     #[inline]
     pub fn receive_precommit(&self) -> [u8; 32] {
