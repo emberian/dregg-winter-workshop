@@ -1,4 +1,4 @@
-"""Compile the live bank graph directly to immutable GF128 or GF192 EVM pages.
+"""Compile the live bank graph directly to immutable GF128, GF192 or GF256 EVM pages.
 
 Price and differential test only. Synthetic input tape. No proof authority.
 Run with DSIG_THREADS=2 python3 -B dreggference/scripts/row_binary.py.
@@ -21,8 +21,8 @@ from row_slots import CONSTANTS
 
 
 def interleave(x):
-    assert 0 <= x < 1 << 192
-    return word(sum(spaced((x >> (32*j)) & 0xffffffff) << j for j in range(6)))
+    assert 0 <= x < 1 << 256
+    return word(sum(spaced((x >> (32*j)) & 0xffffffff) << j for j in range(8)))
 
 
 def cubic_product(a,b):
@@ -38,6 +38,14 @@ def cubic_product(a,b):
     return c[0] | (c[1]<<64) | (c[2]<<128)
 
 
+def quartic_product(a,b):
+    mask = (1 << 128)-1
+    x,y = a & mask,a >> 128
+    u,v = b & mask,b >> 128
+    p,q = times(x,u),times(y,v)
+    return (p^times(q,1<<121)) | ((p^times(x^y,u^v))<<128)
+
+
 def check_field():
     # Integer MULMOD on byte-spaced bits. All-ones maximizes every
     # coefficient of the nonnegative reduction, so no radix-256 carry.
@@ -47,8 +55,8 @@ def check_field():
             bounds[i-32+j] += bounds[i]
     assert max(bounds) == 128
     assert sum((x << (8*i)) for i, x in enumerate(bounds[:32])) < 2**256-2**56-2**24-2**16-1
-    # Check the two successive characteristic-two Artin-Schreier steps.
-    for x, n in ((1 << 25, 32), (1 << 57, 64)):
+    # Check the successive characteristic-two Artin-Schreier steps.
+    for x, n in ((1 << 25, 32), (1 << 57, 64), (1 << 121,128)):
         acc = 0
         for _ in range(n):
             acc ^= x
@@ -56,9 +64,9 @@ def check_field():
         assert acc == 1
 
 
-def allocate(model,wide=False):
+def allocate(model,bits=128):
     # Topological order, grouping the 23 public maps for attribution.
-    limit = 22000 if wide else 22800
+    limit = 22000 if bits>128 else 22800
     seen, ordered = set(), []
     for name, outputs in [('word',model.maps[:5]), ('keccak',model.maps[5:18]),
                           ('pointer',model.maps[18:20]), ('layout',model.maps[20:]),
@@ -103,12 +111,12 @@ def emit(path, regs, pages):
     path.write_bytes(body)
 
 
-def compile_pages(root, regs, pages,wide=False):
+def compile_pages(root, regs, pages,bits=128):
     path, micro = root/'pages', root/'micro'
     emit(path, regs, pages)
     emit(micro, 3, [[(1,0,1,2)]])
     subprocess.run(['lake','env','lean','-j2','-s65536','--run',
-                    'Dreggference/Evm/RowBinary.lean', *(['--wide'] if wide else []), str(micro), str(path)],
+                    'Dreggference/Evm/RowBinary.lean', *{128:[],192:['--wide'],256:['--256']}[bits], str(micro), str(path)],
                    cwd=HERE.parent/'lean', check=True,
                    env=dict(os.environ, DSIG_THREADS='2', LEAN_NUM_THREADS='2'))
     return Path(f'{micro}.0').read_bytes(), [Path(f'{path}.{i}').read_bytes() for i in range(len(pages))]
@@ -121,8 +129,8 @@ def oracle(model, values, multiply=times):
     return b''.join(interleave(vals[i]) for i in model.outputs)
 
 
-def measure(rpc, model, layout, micro, code, wide=False):
-    bits,multiply = (192,cubic_product) if wide else (128,times)
+def measure(rpc, model, layout, micro, code, bits=128):
+    multiply = {128:times,192:cubic_product,256:quartic_product}[bits]
     send = transaction_sender(rpc)
     regs, pages, names, positions = layout
     rng = Random(20261215)
@@ -181,7 +189,10 @@ def main():
     check_field()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--uniform',action='store_true',help='replace only the pointer polynomial')
-    parser.add_argument('--wide',action='store_true',help='use the GF192 comparison kernel')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--wide',action='store_const',const=192,dest='bits')
+    group.add_argument('--bits',type=int,choices=[128,192,256],default=128)
+    parser.set_defaults(bits=128)
     args = parser.parse_args()
     if args.uniform:
         from row_uniform import check_gather, check_hashes, variant
@@ -189,14 +200,14 @@ def main():
         check_gather(model)
     else:
         model = Map.payment()
-    layout = allocate(model,args.wide)
+    layout = allocate(model,args.bits)
     print('registers, pages:',layout[0],len(layout[1]),flush=True)
     with TemporaryDirectory() as directory:
-        micro, code = compile_pages(Path(directory), *layout[:2],wide=args.wide)
+        micro, code = compile_pages(Path(directory), *layout[:2],bits=args.bits)
         with local_osaka() as rpc:
             if args.uniform:
                 check_hashes(rpc)
-            measure(rpc, model, layout, micro, code,args.wide)
+            measure(rpc, model, layout, micro, code,args.bits)
 
 
 if __name__ == '__main__':

@@ -27,14 +27,17 @@ The [local staged route](../../docs/notes/joined-row.md) now settles a fresh two
 | Root publication | 1 | 76,021 | Outputs become usable against this root |
 | Independent withdrawal | 9 | 101,649,933 | Recipient reopened and exited with one real input and one dummy |
 | **Through recipient exit** | **19** | **203,314,961** | Excludes setup, funding and prior root publication |
+| [Atomic ETH and token trade](../../docs/notes/settlement-rfq.md) | 19 | 203,330,266 | Two full proof approvals, atomic exchange and root publication |
+| Trade through both payouts | 37 | 406,562,675 | Both wallets independently reopened and withdrew |
+| Trade through all four exits | 55 | 609,773,256 | Both change notes withdrawn too, empty vault balances |
 | [GF128 price control](../../docs/notes/settlement-direct.md) | 1 | 12,760,231 | Honest opening of random data, synthetic messages, failed payment equality and rolled-back effects |
 
-The direct price control leaves a real implementation decision. At the fixed report quote of 0.758122594 gwei and $1,399.855 per ETH, $15 allows 14,134,119 gas. A hypothetical $30 transfer allows 28,268,239 gas overall, while each Osaka transaction remains capped at 16,777,216. Test a two-stage wider-field design with an immutable proof and statement binding. A replacement relay must be able to finish from public data. The first stage must leave the notes spendable and the final call must recheck live nullifiers, authorization and expiry. Price the whole transfer and its recipient exit separately. Keep the existing profiles until the new proof has its own security analysis.
+The [wider cost controls](../../docs/notes/settlement-wide.md) price the complete opening on a random table. Their payment equality fails and their vault effects are deliberately reversed. At the fixed report quote of 0.758122594 gwei and $1,399.855 per ETH, $30 allows 28,268,239 gas in total. The GF192 control fits that budget over two transactions and the GF256 control exceeds it over three. Neither changes the accepted payment or trade cost.
 
 ### Shielded payment and trading demonstrations
 
 1. **Receive and spend twice.** Alice pays an offline Bob who supplied no invoice salt. Bob restores his wallet from his retained secret and the promised public or encrypted feed. He pays Carol after unrelated deposits, then Carol independently withdraws. Separately spend Alice's change and the relayer's fee. Test dropped replies, expired delivery and a replacement relay. Identify what the [pickup service](../../docs/notes/market-delivery.md) promises to retain.
-2. **Trade atomically.** Start two independent wallets with different assets. Each privately proves its leg against shared terms, including the obligations to both recipients, price, fees, expiry, chain and pool. Bind a common trade identifier so neither leg can execute alone or with a different quote. Let either party or a relay finish. Test cancellation, expiry, wrong terms and one input already spent. A failure must leave the other wallet untouched. Both recipients must reopen, recover their payouts and spend them. Record what each solicited maker, matcher, relay and public observer learns.
+2. **Trade atomically.** The [local bilateral quote](../../docs/notes/settlement-rfq.md) passed. Two independent browser wallets traded 100 wei for 250 mock token units. The [host](../../docs/notes/settlement-rfq-host.md) consumed both approvals and published one root in 295,807 gas. Expiry and a stale second input left the first wallet's notes untouched. A public observer can link the two legs. The counterparty knows the negotiated terms. Next demonstrate recovery without the shared test conductor and measure disclosure after an abandoned quote.
 3. **Clear a funded book.** Reserve competing bids and asks. Prove the allocation and issue private proceeds, change and refunds from those exact reserves. The [SDK partial-fill fixture](../crates/dreggference-sdk/tests/funded_pool5.rs) starts with trusted funds and clear amounts. Its buyer reserves 250 quote, recovers ten goods and 140 quote, and the seller is owed 110 quote. Demonstrate both wallets spending, and an unfilled owner reclaiming after expiry with the book gone. A successful fill and its refund must consume the same right. State whether the book is complete and who can learn losing limits. Correct clearing of a supplied list alone cannot answer either question.
 4. **Close the interchain purchase.** Use the [Lair and call boundaries](../../docs/notes/portal-recursion.md) to separate authority from observation. Reserve on Solana through a Powercall, accept the target fill, authenticate the finalized remote effect, and credit the winning 32-byte solver key once through the response Anchorcall. Demonstrate independent recipient exit and a separate no-fill refund. Exercise a timely fill racing a refund. The [local origin test](../../docs/notes/solana-origin.md) injects the adapter root.
 
@@ -76,6 +79,7 @@ python3 dreggference/scripts/deposit_gas.py --hardfork osaka --json /tmp/receipt
 python3 dreggference/scripts/compare_evm.py /tmp/receipts.json
 (cd dreggference/evm && forge test --offline -j2 --match-path test/DreggFiSettlementCost.t.sol -vv)
 (cd dreggference/web && DSIG_THREADS=2 node scripts/evm-check.mjs --settle)
+(cd dreggference/web && DSIG_THREADS=2 node scripts/evm-check.mjs --rfq)
 ```
 
 For offline use pass `--reference PATH` with the released JSON. See
@@ -102,7 +106,7 @@ explicitly includes publication.
 | Two-note ETH withdrawal | — | 4,482,407 / 82,372 |
 | Intent fill with 10 bps fee | — | 4,627,739 / 81,540 |
 | Intent fill, two orders and two proofs | — | 9,244,282 / 164,484 |
-| Atomic RFQ, both legs | — | 8,790,619 / 162,436 |
+| Atomic RFQ, both legs | 203,330,266 / 770,508 over 19 calls | 8,790,619 / 162,436 |
 
 For RFQ compare two independent parties settling both legs atomically. Record
 who learns the pair and size, who can decline after seeing the quote, the
@@ -248,7 +252,7 @@ boundaries and process memory sampling. Keep raw repetitions.
 | Pending payments and links | Current standard inputs require one owner. Cross-chain refunds concern escrow. | Prove claim and refund branches with a shared nullifier and a delay measured from the recorded root. Test both orderings, old roots and a lone recipient. |
 | Relaying | A private fee note is possible. The benchmark withdrawal also uses a fee note. | Bind fee, expiry, submission context and delivery hash. Test sponsored permit deposits, a public withdrawal fee, relay failover and direct resubmission. Compare equivalent fee types. |
 | Aggregation and consolidation | A shared prover can batch work. Independent client aggregation and eight-input EVM consolidation remain open. | For 1, 2, 4, 8 and 16 withdrawals, count all authentication, certification and settlement receipts. Test partial queues and direct exit. Track root publication separately. |
-| Trading and yield | CREATE2 deposits, CoReceipt fills, cross-chain intents and a yield adapter have contract tests. | Exercise the real proof path for a private two-leg quote, atomic conversion, a bound contract call with a minimum return, and a failed redemption. |
+| Trading and yield | CREATE2 deposits, CoReceipt fills, cross-chain intents and a yield adapter have contract tests. | The [two-leg private quote](../../docs/notes/settlement-rfq.md) passes locally. Test a bound contract call with a minimum return and a failed redemption. |
 | Solana → Ethereum | [Local native SOL escrow](../../docs/notes/solana-origin.md) checks the full payee key against an injected adapter root. The [local EVM run](../../docs/notes/joined-row.md) uses synthetic origin terms. | Authenticate finality between hosts. Show solver credit or refund and independent recipient spending. Measure visibility of amounts, addresses and intent IDs. |
 | Wallet privacy and disclosure | Local membership checks and scoped viewing keys exist. | Test separate receiving addresses, account export and restore, selective proof of control that cannot settle, and explicit disclosure of who learns each field. |
 

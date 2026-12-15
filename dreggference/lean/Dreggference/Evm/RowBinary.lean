@@ -3,7 +3,7 @@ import Dreggference.Evm.RowPage
 
 /-!
 Static binary arithmetic price control. A page carries no authority. Each cell is
-a GF(2^128) or GF(2^192) value stored in 32 bytes, four or six low bit
+a GF(2^128), GF(2^192) or GF(2^256) value stored in 32 bytes, 4, 6 or 8 bit
 planes in each byte. This is a new tower and the inputs are synthetic. The page compiler
 specializes every live register and instruction at deployment.
 -/
@@ -100,42 +100,68 @@ private def times192 : EvmFn :=
     body := seqList (cubic 0 ++ cubic 1 ++ cubic 2 ++
       [put 64 (plus lo hi 3)] ++ List.replicate 3 (op 0x50)) }
 
+-- w² = w + C t v with C = x^25. Product P, mixed product M and
+-- high product H are computed by reusing the original 128-bit kernel.
+-- [a,b,P,M] stay on the caller stack. H occupies memory slot 64.
+private def times256 : EvmFn :=
+  let cube := 2^(8*25) + 2^(8*17) + 2^(8*15) + 2^(8*11)
+  let part (i : Nat) : Expr := fun _ =>
+    eAnd (if i = 0 then ld 64 else eShr (ld 64) (c i)) (c mask)
+  let a := part 0
+  let b := part 1
+  let d := part 2
+  let e := part 3
+  let lo := plus (lane (raw (lit cube) (plus d e)) 0)
+    (lane (plus (raw (lit square) (plus d e)) (raw (lit cube) e)) 1)
+  let hi := plus (lane (raw (lit square) (plus b e)) 2)
+    (lane (raw (lit coeff) (plus (plus a b) (plus d e))) 3)
+  let high (i : Nat) := eShr (ld i) (c 4)
+  let output := plus (atSlot 2) (plus lo hi)
+  let both := fun h => eShl (plus (atSlot 2) (atSlot 3) h) (c 4)
+  { name := "_times256"
+    body := seqList [ld 0, ld 32, .callFn 0, ld 64,
+      put 0 (eXor (ld 0) (high 0)), put 32 (eXor (ld 32) (high 32)),
+      .callFn 0, ld 64,
+      put 0 (eShr (atSlot 0 4) (c 4)), put 32 (eShr (atSlot 1 4) (c 4)),
+      .callFn 0, put 64 (plus output both 4),
+      op 0x50, op 0x50, op 0x50, op 0x50] }
+
 private def u16 (b : ByteArray) (i : Nat) : Nat :=
   256*b[i]!.toNat + b[i+1]!.toNat
 
 private def cell (i : Nat) := 96 + 32*i
 
-private def step (b : ByteArray) (i : Nat) : EvmStmt :=
+private def step (b : ByteArray) (i kernel : Nat) : EvmStmt :=
   let a := ld (cell (u16 b (i+1)))
   let d := ld (cell (u16 b (i+3)))
   let out := cell (u16 b (i+5))
   if b[i]! = 0 then put out (eXor a d)
-  else seqList [put 0 a, put 32 d, .callFn 0, put out (ld 64)]
+  else seqList [put 0 a, put 32 d, .callFn kernel, put out (ld 64)]
 
-def page (b : ByteArray) (start n regs : Nat) (wide : Bool) : EvmProg :=
+def page (b : ByteArray) (start n regs : Nat) (bits : Nat) : EvmProg :=
   let size := c (32*regs)
-  { fns := #[if wide then times192 else times]
+  { fns := if bits = 256 then #[times, times256] else #[if bits = 192 then times192 else times]
     main := seqList ([calldataCopy (c 96) (c 0) size] ++
-      ((List.range n).map fun j => step b (start+7*j)) ++
+      ((List.range n).map fun j => step b (start+7*j) (if bits = 256 then 1 else 0)) ++
       [size, c 96, .halt .returnOp]) }
 
-theorem page_refines (b : ByteArray) (start n regs : Nat) (wide : Bool) (code : ByteArray)
-    (hc : (page b start n regs wide).compile = .ok code)
+theorem page_refines (b : ByteArray) (start n regs : Nat) (bits : Nat) (code : ByteArray)
+    (hc : (page b start n regs bits).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((page b start n regs wide).eval ctx s) :=
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((page b start n regs bits).eval ctx s) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms page_refines
 
-def emit (wide : Bool) (path : String) : IO Unit := do
+def emit (bits : Nat) (path : String) : IO Unit := do
   let b ← IO.FS.readBinFile path
   let regs := u16 b 0
   let mut i := 4
   for j in [:u16 b 2] do
     let n := u16 b i
     i := i+2
-    let prog := page b i n regs wide
+    let prog := page b i n regs bits
     let code ← match prog.compile with
       | .ok bytes => pure bytes
       | .error e => throw (IO.userError s!"page {j} rejected: {e}")
@@ -148,5 +174,6 @@ end Dreggference.Evm.RowBinary
 
 def main (args : List String) : IO Unit :=
   match args with
-  | "--wide" :: files => files.forM (Dreggference.Evm.RowBinary.emit true)
-  | files => files.forM (Dreggference.Evm.RowBinary.emit false)
+  | "--wide" :: files => files.forM (Dreggference.Evm.RowBinary.emit 192)
+  | "--256" :: files => files.forM (Dreggference.Evm.RowBinary.emit 256)
+  | files => files.forM (Dreggference.Evm.RowBinary.emit 128)

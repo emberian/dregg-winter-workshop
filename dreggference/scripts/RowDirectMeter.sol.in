@@ -48,7 +48,7 @@ contract DirectMeter {
         bytes32 gap;
         assembly ("memory-safe") { gap := mload(add(out,384)) }
         require(gap != 0, "expected synthetic transcript");
-        uint256 base = data.length - 10880;
+        uint256 base = data.length - @TAIL@;
         require(bytes32(data[base:base+32]) == vault.poolScope());
         require(bytes32(data[base+256:base+288]) == bytes32(0));
         (bool success,bytes memory why) = address(this).call(

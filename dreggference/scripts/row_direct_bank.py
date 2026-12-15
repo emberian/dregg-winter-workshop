@@ -8,9 +8,8 @@ from functools import reduce
 from operator import xor
 
 from native_basis import transport
-from quotient_hint import times
 from row_binary import CONSTANTS, allocate, compile_pages, interleave
-from row_direct import BANK, dot, eq, read
+from row_direct import BANK, NARROW
 from row_effects import transaction_sender, word
 from row_uniform import variant
 
@@ -19,43 +18,46 @@ TAIL = 352+MESSAGE_BYTES+1280
 OMIT = (97,521,524,527,530,533,536)
 
 
-def tape(rng,statement,seed,digest):
+def tape(field,rng,statement,seed,digest):
     assert len(statement) == 352+1280 and digest(statement[352:])==statement[320:352]
     frame = digest(seed+digest(statement[:352]))
-    messages = rng.randbytes(MESSAGE_BYTES)
+    size_bytes = field.size
+    messages = rng.randbytes(BANK*size_bytes)
     pos, rounds = 0,[]
     for i in range(264):
-        size = 48 if i < 50 else 32
+        size = size_bytes*(3 if i < 50 else 2)
         frame = digest(frame+messages[pos:pos+size])
-        rounds.append(read(frame[:16]))
+        rounds.append(field.read(frame))
         pos += size
     assert pos == len(messages)
-    extra = [read(digest(frame+word(i))[:16]) for i in range(49)]
-    bits = eq(extra[37:43])
+    extra = [field.read(digest(frame+word(i))) for i in range(49)]
+    bits = field.eq(extra[37:43])
     public = []
     for i in range(0,352,8):
         x = int.from_bytes(statement[i:i+8],'little')
         public.append(reduce(xor,(v for j,v in enumerate(bits) if x>>j & 1),0))
-    sent = [read(messages[i:i+16]) for i in range(0,len(messages),16)]
+    sent = [field.read(messages[i:i+size_bytes]) for i in range(0,len(messages),size_bytes)]
     inputs = [transport(x) for x in [0]+CONSTANTS]+rounds+extra+public+sent[571:]
     return rounds[243:263],frame,inputs,sent[:571],statement[:352]+messages+statement[352:]
 
 
-def evaluate(model,inputs,sent,p):
+def evaluate(field,model,inputs,sent,p):
     values = inputs+[p]
     assert len(values)==len(model.inputs)==371
     for k,a,b in model.ops:
-        values.append(times(values[a],values[b]) if k else values[a]^values[b])
+        values.append(field.mul(values[a],values[b]) if k else values[a]^values[b])
     residual,*bank = (values[i] for i in model.outputs)
     assert len(bank)==BANK and all(bank)
-    residual ^= dot([v for i,v in enumerate(bank) if i not in OMIT],sent)
-    return bank,residual
+    start = residual
+    residual ^= field.dot([v for i,v in enumerate(bank) if i not in OMIT],sent)
+    return bank,residual,start
 
 
-def deploy_pages(rpc,tmp):
+def deploy_pages(rpc,tmp,field=NARROW):
+    bits = field.size*8
     model = variant()
-    size,pages,_,positions = allocate(model)
-    _,code = compile_pages(tmp,size,pages)
+    size,pages,_,positions = allocate(model,bits)
+    _,code = compile_pages(tmp,size,pages,bits=bits)
     send = transaction_sender(rpc)
     setup,steps = 0,[]
     for init in code:
@@ -74,12 +76,21 @@ def deploy_pages(rpc,tmp):
     for i in OMIT:
         if i != 97:
             holes |= 1 << (i-512)
-    src = PREFIX
-    for key,val in [('TAIL',TAIL),('REGSIZE',size*32),('CONSTANTS','\n'.join(constants)),
+    src = PREFIX.replace('@DOT@',DOT if bits < 256 else '')
+    src = src.replace('@BIND@','seed := pairHash(seed,r)' if bits < 256 else '')
+    for key,val in [('TAIL',352+578*field.size+1280),('FIELD',field.size),
+                    ('OPENED',352+571*field.size),('ENVELOPE',352+578*field.size),('REGSIZE',size*32),('CONSTANTS','\n'.join(constants)),
                     ('STEPS','\n'.join(steps)),('OFFSETS','\n'.join(offsets)),('HOLES',holes)]:
         src = src.replace(f'@{key}@',str(val))
     return model,src
 
+
+DOT = """
+            if iszero(or(eq(i,97),and(shr(sub(i,512),@HOLES@),1))) {
+                r := xor(r,times(w,read(calldataload(p))))
+                p := add(p,@FIELD@)
+            }
+"""
 
 PREFIX = """
     function page(p,n,addr) {
@@ -117,13 +128,13 @@ PREFIX = """
     function prefix(regs,coords,initial,base) -> state {
         @CONSTANTS@
         let buf := alloc(1280)
-        calldatacopy(buf,add(base,9600),1280)
+        calldatacopy(buf,add(base,@ENVELOPE@),1280)
         must(eq(keccak256(buf,1280),calldataload(add(base,320))),21)
         calldatacopy(buf,base,352)
         state := pairHash(initial,keccak256(buf,352))
         let p := add(base,352)
         for {let i := 0} lt(i,264) {i := add(i,1)} {
-            let len := add(32,shl(4,lt(i,50)))
+            let len := mul(@FIELD@,add(2,lt(i,50)))
             mstore(buf,state)
             calldatacopy(add(buf,32),p,len)
             state := keccak256(buf,add(32,len))
@@ -136,7 +147,7 @@ PREFIX = """
         }
         publicInputs(regs,base)
         for {let j := 0} lt(j,7) {j := add(j,1)} {
-            mstore(add(add(regs,11616),shl(5,j)),read(calldataload(add(add(base,9488),shl(4,j)))))
+            mstore(add(add(regs,11616),shl(5,j)),read(calldataload(add(add(base,@OPENED@),mul(@FIELD@,j)))))
         }
         mstore(add(regs,11840),read(calldataload(32)))
     }
@@ -148,10 +159,7 @@ PREFIX = """
             let w := gather(regs,offsets,add(i,1))
             must(iszero(iszero(w)),22)
             mstore(add(weights,shl(5,i)),w)
-            if iszero(or(eq(i,97),and(shr(sub(i,512),@HOLES@),1))) {
-                r := xor(r,times(w,read(calldataload(p))))
-                p := add(p,16)
-            }
+            @DOT@
         }
     }
     let regs := alloc(@REGSIZE@)
@@ -160,7 +168,7 @@ PREFIX = """
     @STEPS@
     mstore(add(costs,32),gas())
     let r := residual(regs,bank,add(base,352))
-    seed := pairHash(seed,r)
-    mstore(add(costs,352),xor(r,read(calldataload(48))))
+    @BIND@
+    mstore(add(costs,352),xor(r,read(calldataload(@V@))))
     mstore(add(costs,64),gas())
 """
