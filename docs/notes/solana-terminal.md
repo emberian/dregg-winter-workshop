@@ -1,11 +1,11 @@
-# A private Solana payment costs pennies and needs $38 on hand
+# A private Solana payment costs pennies and needs $32 on hand
 
 *15 December 2026 · Companion for review of the Ethereum terminal verifier*
 
-For one private transfer the local verifier used 37.87 million compute
-units (CU) spread over 54 signed transactions. At the snapshot below,
-a sponsor paying the base fees would spend **$0.0152**, leave **$0.0835**
-in durable state and temporarily advance **$37.91**. That advance exceeds
+For one private transfer the local verifier used 34.47 million compute
+units (CU) spread over 50 signed transactions. At the snapshot below,
+a sponsor paying the base fees would spend **$0.0141**, leave **$0.0835**
+in durable state and temporarily advance **$32.16**. That advance exceeds
 the value of the entire test pool, 0.1 SOL or $5.63. A product promising
 “pay for under $5” needs to say whether that number limits the fee, the
 balance the customer must have available, or both.
@@ -56,15 +56,15 @@ exit enter only the third row. Root publication is already included.
 
 | Profile and scope | Signed v1 packets | Signed bytes | Consumed CU | Peak CU | Base fees | New durable reserve | Largest single stage |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Everyday80 transfer | 54 | 90,252 | 37,869,610 | 1,234,503 | $0.01520 | $0.08350 | $37.91 |
-| Through recipient exit | 108 | 179,720 | 75,733,783 | 1,234,503 | $0.03040 | $0.16701 | $37.91 |
-| Both deposits and all three spends | 164 | 270,380 | 113,642,205 | 1,234,503 | $0.04617 | $0.57061 | $37.91 |
-| Standard128 transfer | 59 | 101,262 | 41,148,832 | 1,227,045 | $0.01661 | $0.08350 | $39.33 |
-| Through recipient exit | 118 | 202,283 | 82,302,215 | 1,228,595 | $0.03322 | $0.16701 | $39.33 |
-| Both deposits and all three spends | 179 | 304,455 | 123,496,154 | 1,233,114 | $0.05039 | $0.57061 | $39.35 |
+| Everyday80 transfer | 50 | 88,956 | 34,468,526 | 1,315,521 | $0.01408 | $0.08350 | $32.16 |
+| Through recipient exit | 100 | 178,328 | 68,947,977 | 1,315,521 | $0.02815 | $0.16701 | $32.22 |
+| Both deposits and all three spends | 152 | 268,124 | 103,454,728 | 1,315,521 | $0.04279 | $0.57061 | $32.22 |
+| Standard128 transfer | 55 | 100,431 | 37,754,061 | 1,315,524 | $0.01548 | $0.08350 | $33.65 |
+| Through recipient exit | 110 | 200,610 | 75,513,242 | 1,315,524 | $0.03096 | $0.16701 | $33.65 |
+| Both deposits and all three spends | 167 | 301,833 | 113,315,688 | 1,315,524 | $0.04701 | $0.57061 | $33.65 |
 
 One run per profile, randomized proof sizes. Peak signed packets were
-4,065 and 4,096 bytes respectively under the local 4 KiB limit. The
+4,028 and 4,096 bytes respectively under the local 4 KiB limit. The
 inline limit was 1.4M CU. These totals omit rejected transactions,
 browser proving, RPC service, program deployment, optional bids and
 retries. Stage balances can be recycled sequentially. Add overlapping
@@ -86,14 +86,14 @@ measurements run `scripts/check-solana-rows` and repeat with
   0, 8, 32, 112, 176, 1,600, 260,829, 261,357 and 271,293. The script
   stores all nine observations and interpolates other sizes with this
   rule. Re-query before budgeting. The simulator uses a different rent
-  schedule. For example its 260,829-byte control required 1,325,661,560
+  schedule. An earlier 260,829-byte control required 1,325,661,560
   lamports while RPC quoted 671,964,275.
 * Each packet here has one signature. [Solana's fee schedule](https://solana.com/docs/core/fees)
   gives 5,000 lamports per signature. In [v1](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md)
   the optional priority fee is an absolute lamport amount per transaction.
   The [SDK config](../../dreggference/crates/dreggference-sdk/src/pool_tab.rs)
   sets limits and leaves this field absent. Running the script with
-  `--bid 100000` gives $0.31922 for the transfer or $0.96949 for the
+  `--bid 100000` gives $0.29558 for the transfer or $0.89855 for the
   full Everyday80 run if packet counts hold. The bid adds eight bytes
   when encoded. A full packet needs repacking and possibly another
   signature. This sensitivity calculation makes no inclusion promise.
@@ -109,20 +109,20 @@ has four distinct lifetimes.
 | Deposit publication | 112 | 618,000 | Per deposit |
 | Spend publication | 176 | 782,800 | Per spend |
 | Nullifier marker | 8 | 350,200 | Two per spend |
-| Everyday80 transfer stage | 261,357 | 673,323,875 | Until closed |
+| Everyday80 transfer stage | 221,709 | 571,230,275 | Until closed |
 
 The [vault](../../dsig-v2/crates/dsig-solana-sbf/src/vault.rs) has no
 reclaim path for its history and spend markers. Those balances remain
 tied up. The two tiny markers alone immobilize 700,400 lamports, over
-2.5 times the 270,000 lamports in base fees. A verifier that magically
+2.8 times the 250,000 lamports in base fees. A verifier that magically
 fit into one packet would still face this bill if custody stayed the same.
 
 The [stage](../../dsig-v2/crates/dsig-solana-wire/src/row_stage.rs)
-uses 88 header bytes, 509 statement bytes, 77,600 proof bytes and
-183,160 work bytes. Initialization funds its final size even as it
+uses 88 header bytes, 509 statement bytes, 77,216 proof bytes and
+143,896 work bytes. Initialization funds its final size even as it
 grows incrementally. At this price a single $5 rent-exempt account
 holds at most 34,361 data bytes. Erasing *all* work storage still leaves
-78,197 bytes. Erasing *all* proof transport still leaves 183,757 bytes.
+77,813 bytes. Erasing *all* proof transport still leaves 144,493 bytes.
 A sub-$5 self-funded stage requires a different memory schedule or
 different proof, unless someone else supplies working capital.
 
@@ -140,21 +140,21 @@ Factoring binary incidence matrices, lowering the WordAnd plan to
 1,746 products, specializing field multiplication and sharing equality
 and projection work helped more. On the same 77,072-byte browser proof
 the full [verification control](solana-rows.md) fell from 53,021,374
-to 37,824,647 CU. This control stops before custody. The funded transfer
-above uses a different 77,600-byte proof.
+to 34,435,798 CU. This control stops before custody. The funded transfer
+above uses a different 77,216-byte proof.
 
 | Verification control | Packets | CU |
 |---|---:|---:|
-| Upload through first verification step | 21 | 1,023,001 |
-| Remaining hidden checks, bank and expansion | 18 | 19,519,915 |
-| Initial scalar and shared map | 1 | 1,057,809 |
-| Projection, columns and authentication paths | 9 | 10,198,791 |
-| Terminal contraction | 5 | 6,025,131 |
+| Upload through first verification step | 21 | 931,703 |
+| Remaining hidden checks, bank and expansion | 14 | 16,939,522 |
+| Initial scalar and shared map | 1 | 957,691 |
+| Projection, columns and authentication paths | 9 | 10,184,821 |
+| Terminal contraction | 5 | 5,422,061 |
 
 Even granting the *entire* second row for free leaves 36 packets with
 the other phases scheduled as today. A public-map proof covers only
-part of that row. Conversely, uploads consume under 3% of CU and almost
-39% of packets. Saving bytes and saving arithmetic attack different
+part of that row. Conversely, uploads consume under 3% of CU and
+42% of packets. Saving bytes and saving arithmetic attack different
 parts of the delay. The first crank already shares the last write.
 A more ambitious implementation would verify prefix obligations while
 later bytes arrive. It must specify exactly when the statement, prefix,
@@ -206,30 +206,31 @@ Release the old read borrow first. Enforce append-only writes at the
 current frontier and verify historical prefix immutability after restart.
 Race two final transactions across a boundary. The loser should rebuild
 only its final packet. Replay every root and the final frontier in a
-fresh wallet. Measure added CU against the 165,497 CU headroom of the
+fresh wallet. Measure added CU against the 84,479 CU headroom of the
 Everyday80 peak. Reject the design if it needs an untrusted indexer,
 loses old roots or makes ordinary recovery dependent on another client.
 
-## Experiment 2 · Who supplies the $38?
+## Experiment 2 · Who supplies the $32?
 
-A sponsor can already be the writer and pay to stage **public** proof
-bytes. After the complete upload any payer can crank. A different payer
-can finish and spend if the writer leaves. Only the writer can close
-and reclaim the advance under the [current rules](../../dsig-v2/crates/dsig-solana-sbf/src/row.rs).
-The writer can also close early. A wallet needs its own copy of the
-proof or enough private material and path data to prove again.
+A dedicated [rent reserve](solana-rent-lease.md) now pays for the
+temporary proof account in the local native row experiment. A protocol
+sponsor funds a system account derived from its own key, a specific
+writer, a deadline and the verifier program. Its balance limits
+concurrent use. The writer can initiate a lease but never receives
+the advance. A different payer can finish after the last upload.
+Successful consumption sends all the rent back in the settlement
+instruction. After expiry anyone can return it, including after a
+partial upload. This still needs an actor able to land a transaction.
+The reserve does not pay transaction fees or permanent account costs.
 
-I would test an instruction that permits anyone to close after successful
-consumption, paying only the original writer address stored in the stage.
-Pass that account explicitly. Bind closure to actual consumption, since
-verification alone is still needed by the vault. A second path could
-permit cleanup of abandoned stages after a disclosed lease expires.
-A lease expiration is a resource rule. It must never imply payment,
-invalidate an unspent note or decide an interchain timeout.
+The table above prices the ordinary path. The lease header adds 40
+bytes per stage. It also adds a reserve account to the first and last
+packets. Preserve the proof and private opening separately. Reclaiming
+rent neither pays nor invalidates the underlying note.
 
-At eight concurrent Everyday80 stages the sponsor needs about $303.27
+At eight concurrent Everyday80 stages the sponsor needs about $257.28
 just for staging. If mean residence is 20 seconds and arrivals average
-one per second, steady state averages about $758 committed. Both are
+one per second, steady state averages about $643 committed. Both are
 scenarios. We lack a measured residence distribution. Record outstanding
 balances at restart, maximum simultaneous stages, time to reclaim and
 the tail after payer departure. Those metrics determine whether a sponsor
@@ -237,7 +238,9 @@ can offer immediate service at a small fee. A signature fee alone
 cannot price an indefinitely stranded stage.
 
 The [prefix code](../../dsig-v2/crates/dsig-solana-wire/src/row_prefix.rs)
-also suggests a concrete memory experiment. It expands 578 coefficients
+now saves 39,264 bytes by reusing consumed proof bytes and retaining
+only the final 21 frames during binding. [Measurements and equations](solana-row-compiler.md)
+show where further savings would have to come from. It expands 578 coefficients
 into 2,890 indexed entries and constructs a 142,312-byte preimage.
 Two Keccak hashes differ at the first byte. A sequence of hashes of
 chunks would change both challenges. Try keeping the exact preimage in
@@ -267,14 +270,14 @@ custody effects. In particular it must close deferred opening claims.
   should count extra input, challenge work and two stage balances while
   a relay waits. A sender must remain able to exit independently.
 * The [Token-2022 pair](solana-workloads.md) used 121 packets versus
-  221 for two solo spends at depth two. Its prover had both private
+  222 for two solo spends at depth two. Its prover had both private
   traces. Abandonment after 120 packets followed by both solo retries
-  consumes 341 before failed settlement and cleanup. Make aggregation
+  consumes 342 before failed settlement and cleanup. Make aggregation
   opt-in, bind each leg's fee and let the party choosing to wait pay for
   abandonment. A batch-only service shifts that risk to everyone.
-* The depth-12 banked Pool5 checker cut stage CU from 98.64M to 43.29M,
+* The depth-12 banked Pool5 checker cut stage CU from 90.39M to 39.23M,
   yet the proof still used 145 packets through verification plus one
-  payout. Authentication siblings alone took 180,032 of 267,674 proof
+  payout. Authentication siblings alone took 180,960 of 268,890 proof
   bytes. For this relation prioritize a different opening schedule and
   measure the security implications alongside bytes. The native SOL
   row proof cannot be substituted for a Token-2022 receipt.
@@ -310,7 +313,7 @@ a solver's evidence arrives before refund.
 2. Which work can be verified while packets are already arriving?
    Identify the first dependency that prevents the next overlap.
    Include transaction growth and failed finalization in the answer.
-3. Can a public outer proof beat 54 signed packets and a 261,357-byte
+3. Can a public outer proof beat 50 signed packets and a 221,709-byte
    peak account for **one** transfer, including its full decision?
    Report the remaining work when every other customer disappears.
 4. Could a cheaper nullifier representation retain exact membership,

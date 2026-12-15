@@ -100,15 +100,16 @@ also covers a subsequent token withdrawal.
 
 | Operation | Proof bytes | Signed bytes | Signed v1 packets | CU | Peak CU |
 |---|---:|---:|---:|---:|---:|
-| Reusable key registration | — | 2,980,501 | 737 | 5,655,769 | 702,994 |
-| Collect including opcode 102 | 262,698 | 301,432 | 159 | 97,951,108 | 1,247,961 |
-| Refund including opcode 102 | 267,122 | 306,132 | 160 | 97,960,585 | 1,247,961 |
+| Reusable key registration | — | 2,980,501 | 737 | 5,649,769 | 702,994 |
+| Collect including opcode 102 | 263,818 | 302,739 | 159 | 89,783,575 | 1,162,544 |
+| Refund including opcode 102 | 258,130 | 296,928 | 157 | 89,573,551 | 1,162,544 |
 
 The largest signed packet was 4,096 bytes. Totals exclude pool setup,
 deposits, failed controls and retries. The 260-row schedule applies only
 to the exact profiled Everyday80 digest. It took 89 cranks after upload,
 down from 177. Weight evaluation alone fell from 64,489,118 CU to
-59,434,446 CU. Proof lengths vary. The collection upload included the
+59,434,446 CU with the larger crank and then to 55,294,682 CU with
+the [five-product GF192 kernel](solana-row-compiler.md). Proof lengths vary. The collection upload included the
 first crank in packet 69. A separate packet consumed the receipt.
 The temporary stage reserved 653,328 scratch tail bytes in addition to
 the proof and verifier state. This is a different circuit from the
