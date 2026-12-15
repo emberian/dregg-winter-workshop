@@ -92,3 +92,61 @@ body.lab-open { overflow: hidden; }
 .lab-events { list-style: none; margin: .4rem 0 0; padding: 0; max-height: 300px; overflow-y: auto; display: grid; gap: .3rem; }
 .lab-events li { font: .64rem var(--mono); color: var(--muted); border-left: 2px solid var(--line-bright); padding-left: .5rem; display: grid; gap: .1rem; overflow-wrap: anywhere; }
 
+
+/* Independent role demos and the daemon's ordered handoffs. */
+.lab-roles { display: grid; grid-template-columns: minmax(240px, 25%) minmax(0, 1fr); gap: clamp(18px, 3vw, 44px); }
+.lab-roles > :first-child { position: sticky; top: 1rem; align-self: start; }
+.lab-roles h3 { margin: 0; font-size: 1.25rem; letter-spacing: -.02em; }
+.lab-roles .lab-blurb { font-size: .82rem; text-wrap: pretty; }
+.lab-roles .micro-label { color: var(--mint); }
+.lab-role-choices { display: grid; gap: 8px; margin-top: 1.25rem; }
+.lab-role-choices a { display: grid; gap: .32rem; color: var(--text); font-size: .88rem; background: var(--bg-raised); border: 1px solid var(--line); border-radius: 6px; padding: .9rem 1rem; }
+.lab-role-choices a span { font: .7rem/1.45 var(--mono); color: var(--muted); }
+.lab-role-choices a:hover { border-color: var(--line-bright); text-decoration: none; }
+.lab-role-choices a[aria-current="page"] { background: #12251d; border-color: #42765e; color: var(--mint); }
+.lab-role-choices a[aria-current="page"] span { color: #afc9bb; }
+.lab-role-workspace .lab-card { padding: clamp(16px, 2vw, 30px); }
+.lab-role-workspace .lab-card h3 { font-size: clamp(1.1rem, 2vw, 1.45rem); margin-top: .55rem; }
+.lab-role-controls { display: flex; align-items: flex-end; flex-wrap: wrap; gap: .85rem; margin: 1.25rem 0 .25rem; }
+.lab-role-controls label { font-size: .75rem; }
+.lab-role-controls input { width: 8rem; min-height: 40px; font-size: .88rem; }
+.lab-role-workspace .lab-result { margin-top: 1.25rem; padding-top: 1.25rem; gap: .8rem; }
+.lab-role-workspace .lab-notes:empty, .lab-role-workspace .is-pending > :not(.lab-chips) { display: none; }
+.lab-role-workspace .lab-chip, .lab-role-workspace .lab-drawer summary { font-size: .68rem; }
+.lab-trace { overflow-wrap: anywhere; }
+.lab-trace-head { display: flex; align-items: center; gap: .5rem 1rem; flex-wrap: wrap; }
+.lab-trace-head h4 { margin: 0; font-size: 1.05rem; }
+.lab-handoffs { list-style: none; margin: 1.3rem 0 .5rem; padding: 0; }
+.lab-handoffs li { --actor: var(--mint); position: relative; display: grid; grid-template-columns: 28px minmax(7rem, 18%) 1fr; gap: .8rem; font-size: .85rem; line-height: 1.55; }
+.lab-handoffs li.actor-1 { --actor: var(--violet); }
+.lab-handoffs li.actor-2 { --actor: var(--warning); }
+.lab-handoffs li.actor-3 { --actor: #a7d8f0; }
+.lab-handoffs li:not(:last-child) { padding-bottom: 1.2rem; }
+.lab-handoffs li:not(:last-child)::after { content: ""; position: absolute; top: 28px; bottom: 0; left: 14px; border-left: 1px solid var(--line-bright); }
+.lab-step { display: grid; place-items: center; color: var(--actor); font: .7rem var(--mono); height: 28px; border-radius: 50%; border: 1px solid var(--line-bright); background: var(--bg-raised); }
+.lab-handoffs strong { color: var(--actor); }
+.lab-handoffs strong, .lab-handoffs li > div { padding-top: .2rem; }
+.lab-handoffs p { margin: .15rem 0 0; color: #a9bab5; font-size: .8rem; }
+.lab-outcomes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); gap: 1rem; background: var(--bg-raised); border-radius: 6px; padding: 1rem; margin: 0; }
+.lab-outcomes dt { color: var(--muted); font-size: .74rem; }
+.lab-outcomes dd { margin: .35rem 0 0; color: var(--mint); font: .83rem/1.5 var(--mono); }
+.lab-outcomes small { display: block; margin-top: .4rem; color: var(--muted); font: .66rem/1.5 var(--mono); }
+@media (max-width: 850px) {
+  .lab-head { flex-wrap: wrap; }
+  .lab-head-right { max-width: 100%; }
+  .lab-close { flex-shrink: 0; }
+  .lab-roles { grid-template-columns: minmax(0, 1fr); }
+  .lab-roles > :first-child { position: static; }
+  .lab-role-choices { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: .7rem; }
+  .lab-role-choices a { padding: .7rem; }
+}
+@media (max-width: 600px) {
+  .lab-role-choices { grid-template-columns: 1fr; gap: 5px; }
+  .lab-role-choices a { grid-template-columns: minmax(0, 1fr) 53%; align-items: center; padding: .5rem .7rem; font-size: .78rem; }
+  .lab-role-choices a span { text-align: right; font-size: .63rem; }
+  .lab-role-controls label { flex: 1 1 6rem; }
+  .lab-role-controls input { width: 100%; font-size: 1rem; }
+  .lab-role-controls .button { flex: 1 1 7rem; }
+  .lab-handoffs li { grid-template-columns: 28px 1fr; row-gap: 0; }
+  .lab-handoffs li > div { grid-column: 2; }
+}

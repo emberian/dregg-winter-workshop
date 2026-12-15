@@ -224,6 +224,61 @@ function card(eyebrow: string, title: string, blurb: string, ...body: Child[]): 
 }
 
 // ---------------------------------------------------------------------------------------------
+// Each role demo is a separate, repeatable request to the selected daemon.
+
+const roleDemos = [
+  {
+    id: "market", name: "Choose an operator", roles: "Publisher · Operator · Client",
+    question: "How does a client choose who serves a model?",
+    hint: "Why might the cheapest offer lose? Check which workers can serve both layers, then change the seed to try a new draw.",
+  },
+  {
+    id: "projection", name: "Compute privately", roles: "Client · Worker · Verifier",
+    question: "Can a client catch a signed wrong answer?",
+    hint: "Ask a worker to find a pattern in an encrypted signal. See which check catches a bad projection before decryption.",
+  },
+  {
+    id: "tab", name: "Settle a PayWord tab", roles: "Payer · Worker · Escrow",
+    question: "Can a worker collect after the payer leaves?",
+    hint: "Release one payment at a time, then settle with a single voucher. Try one tick, then eight, and compare the payouts.",
+  },
+] as const;
+
+interface LastRun {
+  inputs: string;
+  metrics: Map<string, string>;
+}
+
+function roleTrace(data: JsonObject, inputs: string, previous: LastRun): HTMLElement {
+  const { title, profile, scope, steps, metrics } = data;
+  if (typeof title !== "string" || typeof profile !== "string" || typeof scope !== "string"
+      || !Array.isArray(steps) || !steps.length || !Array.isArray(metrics)
+      || !steps.every(s => isObject(s) && str(s.role) && str(s.action) && str(s.detail))
+      || !metrics.every(m => isObject(m) && str(m.label) && typeof m.value === "string")) {
+    return chip("Incomplete role trace. Inspect the daemon response below.", "warn");
+  }
+
+  const roles = [...new Set(steps.map(s => s.role))];
+  const timeline = h("ol", { class: "lab-handoffs", "aria-label": "Role handoffs" },
+    ...steps.map((step, index) => h("li", { class: `actor-${roles.indexOf(step.role) % 4}` },
+      h("span", { class: "lab-step", "aria-hidden": "true" }, String(index + 1).padStart(2, "0")),
+      h("strong", {}, step.role),
+      h("div", {}, h("b", {}, step.action), h("p", {}, step.detail)))));
+  const outcomes = h("dl", { class: "lab-outcomes" },
+    ...metrics.map(({ label, value }) => {
+      const old = previous.metrics.get(label);
+      return h("div", {}, h("dt", {}, label), h("dd", {}, value),
+        old !== undefined && old !== value && h("small", {}, `${previous.inputs} → ${old}`));
+    }));
+  previous.inputs = inputs;
+  previous.metrics = new Map(metrics.map(m => [m.label, m.value]));
+  return h("section", { class: "lab-trace" },
+    h("div", { class: "lab-trace-head" }, h("h4", {}, title), chip(inputs, "info")),
+    h("p", { class: "lab-blurb" }, h("b", {}, profile), " · ", scope),
+    outcomes, timeline);
+}
+
+// ---------------------------------------------------------------------------------------------
 // The workbench.
 
 class ProtocolLab {
@@ -235,6 +290,7 @@ class ProtocolLab {
     const nav = h("nav", { class: "lab-tabs", role: "tablist", "aria-label": "Protocol lab sections" });
     const panelsHost = h("div", { class: "lab-panels" });
     const sections: [string, string, () => HTMLElement][] = [
+      ["roles", "Protocol roles", () => this.rolesPanel()],
       ["naming", "Authmesh & Private Naming", () => this.namingPanel()],
       ["lair", "Lair, Soonvar & MeasureRatchet", () => this.lairPanel()],
       ["poa", "Public Operatorless Agent", () => this.poaPanel()],
@@ -243,8 +299,12 @@ class ProtocolLab {
       ["prover", "Browser Prover", () => this.proverPanel()],
     ];
     sections.forEach(([key, label, build], i) => {
-      const tab = h("button", { class: "lab-tab", type: "button", role: "tab", "aria-selected": "false" }, h("span", {}, String(i + 1).padStart(2, "0")), label);
-      tab.addEventListener("click", () => this.activate(key));
+      const tab = h("button", { class: "lab-tab", type: "button", role: "tab", "aria-selected": "false" }, h("span", {}, String(i).padStart(2, "0")), label);
+      tab.addEventListener("click", () => {
+        this.activate(key);
+        if (key === "roles") history.replaceState(null, "", `#lab/roles/${this.activeRole}`);
+        else if (window.location.hash.startsWith("#lab/roles")) history.replaceState(null, "", "#lab");
+      });
       nav.append(tab);
       this.tabs.set(key, tab);
       const panel = build();
@@ -271,6 +331,11 @@ class ProtocolLab {
   }
 
   open(): void {
+    if (window.location.hash.startsWith("#lab/roles")) {
+      this.activate("roles");
+      this.selectRole(window.location.hash.split("/")[2] ?? "market");
+      this.root.scrollTop = 0;
+    }
     this.root.hidden = false;
     document.body.classList.add("lab-open");
   }
@@ -278,7 +343,7 @@ class ProtocolLab {
   close(): void {
     this.root.hidden = true;
     document.body.classList.remove("lab-open");
-    if (window.location.hash === "#lab") history.replaceState(null, "", window.location.pathname + window.location.search);
+    if (window.location.hash === "#lab" || window.location.hash.startsWith("#lab/roles")) history.replaceState(null, "", window.location.pathname + window.location.search);
   }
 
   toggle(): void {
@@ -324,6 +389,64 @@ class ProtocolLab {
       btn.classList.remove("is-busy");
     });
     return btn;
+  }
+
+  private activeRole = "market";
+  private readonly roleChoices = new Map<string, { link: HTMLAnchorElement; demo: HTMLElement }>();
+
+  private selectRole(id: string): void {
+    this.activeRole = this.roleChoices.has(id) ? id : "market";
+    for (const [key, choice] of this.roleChoices) {
+      choice.demo.hidden = key !== this.activeRole;
+      choice.link.setAttribute("aria-current", key === this.activeRole ? "page" : "false");
+    }
+  }
+
+  private rolesPanel(): HTMLElement {
+    const choices = h("nav", { class: "lab-role-choices", "aria-label": "Role demos" });
+    const workspace = h("div", { class: "lab-role-workspace" });
+    for (const { id, name, roles, question, hint } of roleDemos) {
+      const link = h("a", { href: `#lab/roles/${id}` }, h("strong", {}, name), h("span", {}, roles));
+      choices.append(link);
+      const seed = h("input", { type: "number", min: "0", max: "65535", required: true, value: "7" });
+      const ticks = id === "tab" ? h("input", { type: "number", min: "1", max: "8", required: true, value: "3" }) : null;
+      const run = h("button", { type: "submit", class: "button primary" }, "Run demo");
+      const controls = h("form", { class: "lab-role-controls" },
+        field("Seed (0–65535)", seed), ticks && field("Ticks (1–8)", ticks), run);
+      const view = new ResultView();
+      const previous: LastRun = { inputs: "", metrics: new Map() };
+      view.el.setAttribute("aria-live", "polite");
+      controls.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (run.disabled) return;
+        const body = { seed: seed.valueAsNumber, ...(ticks && { ticks: ticks.valueAsNumber }) };
+        const inputs = `Seed ${body.seed}` + (ticks ? ` · Ticks ${body.ticks}` : "");
+        run.disabled = true;
+        run.classList.add("is-busy");
+        view.pending(name);
+        try {
+          const res = await this.call("POST", `/v1/lab/${id}/run`, body);
+          view.show(res, data => {
+            if (!res.status || res.status === 404) {
+              return chip("Check the daemon address above and make sure it supports the role demos.", "warn");
+            }
+            return res.status === 200 ? roleTrace(data, inputs, previous) : null;
+          });
+          run.textContent = "Run again";
+        } finally {
+          run.disabled = false;
+          run.classList.remove("is-busy");
+        }
+      });
+      const demo = card("LOCAL DEMO", question, hint, controls, view.el);
+      this.roleChoices.set(id, { link, demo });
+      workspace.append(demo);
+    }
+    this.selectRole(this.activeRole);
+    return h("div", { class: "lab-roles" },
+      h("div", {}, h("h3", {}, "Protocol roles"),
+        h("p", { class: "lab-blurb" }, "Each demo runs independently on the selected daemon with sample data. No wallet or funds needed."),
+        choices), workspace);
   }
 
   // -- 1. Authmesh & Private Naming ------------------------------------------------------------

@@ -1,0 +1,64 @@
+// Run from web/ with Playwright, Chrome and a running local wallet and daemon.
+// node scripts/roles-check.mjs "http://127.0.0.1:5178/?api=http://127.0.0.1:47923"
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const url = new URL(process.argv[2] ?? "http://127.0.0.1:5173/");
+url.hash = "";
+const api = new URL(url.searchParams.get("api") ?? "http://127.0.0.1:47920");
+for (const endpoint of [url, api]) {
+  assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname), "Use a local wallet and daemon.");
+}
+url.searchParams.set("api", api.origin);
+const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
+try {
+  const page = await browser.newPage();
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.goto(url + "#lab");
+  await page.getByRole("tab", { name: /Protocol roles/ }).click();
+  const panel = page.locator(".lab-role-workspace .lab-card:visible");
+  const seed = panel.getByLabel(/Seed/);
+  const ticks = panel.getByLabel(/Ticks/);
+  const run = panel.getByRole("button", { name: /Run/ });
+  const execute = async (id, inputs) => {
+    const [response] = await Promise.all([
+      page.waitForResponse(res => res.request().method() === "POST" && res.url() === api.origin + "/v1/lab/" + id + "/run"),
+      run.click(),
+    ]);
+    assert.deepEqual(response.request().postDataJSON(), inputs);
+    assert.equal(response.status(), 200, await response.text());
+    const report = await response.json();
+    await panel.locator(".lab-result:not(.is-pending) .lab-trace").waitFor();
+    assert.deepEqual(await panel.locator(".lab-handoffs strong").allTextContents(), report.steps.map(s => s.role));
+    assert.deepEqual(await panel.locator(".lab-outcomes dd").allTextContents(), report.metrics.map(m => m.value));
+    assert.deepEqual(JSON.parse(await panel.locator(".lab-json").textContent()), report);
+    assert.ok(await panel.locator(".lab-trace").getByText(report.scope).isVisible());
+    assert.ok(await page.locator("#protocol-lab").evaluate(el => el.scrollWidth <= el.clientWidth));
+    console.log(id, inputs, report.steps.length, "steps");
+  };
+
+  await execute("market", { seed: 7 });
+  await page.getByRole("link", { name: /Compute privately/ }).click();
+  await panel.getByText(/signed wrong answer/).waitFor();
+  await seed.fill("65535");
+  await execute("projection", { seed: 65535 });
+  await page.setViewportSize({ width: 375, height: 800 });
+  await page.goto(url + "#lab/roles/tab");
+  await ticks.fill("9");
+  assert.ok(await ticks.evaluate(el => !el.checkValidity()));
+  await ticks.fill("1");
+  await seed.fill("0");
+  await execute("tab", { seed: 0, ticks: 1 });
+  await ticks.fill("8");
+  await execute("tab", { seed: 0, ticks: 8 });
+  assert.ok(await panel.locator(".lab-outcomes small").first().isVisible());
+  await page.getByRole("link", { name: /Choose an operator/ }).click();
+  await panel.getByText("Seed 7", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(new URL(page.url()).hash, "");
+  assert.deepEqual(errors, []);
+} finally {
+  await browser.close();
+}
