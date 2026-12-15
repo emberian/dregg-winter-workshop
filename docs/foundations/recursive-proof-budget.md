@@ -33,6 +33,68 @@ A Merkle commitment authenticates particular leaves. The verifier cannot form th
 
 A free opening leaves **328 B** of our 22,000 B target. Even those 328 B would be consumed by the eleven public words alone if the target included the whole call. For Ethereum the existing 94,404 B proposed call has a [calldata floor](https://eips.ethereum.org/EIPS/eip-7623) of 3,771,660 gas. The measured tree subcheck alone uses 32,385,074 gas. Changing the hash could substantially improve execution while leaving almost the same bytes. The [WHIR experiment](../../dreggference/evm/COMPARISON.md#target-for-the-terminal-verifier) checks a different opening plus public inputs for 2,594,318 gas. It still needs private constraints and settlement.
 
+### Where bilinear compression helps
+
+There are two quite different questions about this 64 × 256 table.
+
+**Can a smarter decoder infer more of the same leaves?** Hold the coins
+and the algebraic transcript fixed. In the row coordinates of
+[the hiding argument](../../dsig-v2/crates/dsig-binfield/src/pcs_uniform.rs),
+the fold is S(w) = Σᵤ (aᵤ + w bᵤ) fᵤ(w). The fᵤ are base-field polynomials
+of degree below 256. Each of the 58 distinct samples gives one equation
+over the extension field, hence five independent base-field equations in
+64 symbols when the reduced codec succeeds. Changing from row evaluations
+to raw leaf symbols is an invertible change of basis at each point.
+
+Why can't the global polynomial supply extra constraints? Pick arbitrary
+changes satisfying the five homogeneous equations at *each* point.
+
+1. Interpolate those changes row by row. The 64 pad positions in each
+   data row suffice at 58 points, even with the private data held fixed.
+2. The induced change to S vanishes at the 58 points. Divide it by their
+   vanishing polynomial V. The quotient has degree at most 256 − 58 = 198.
+   On the 16 uniform rows the paired coefficients (a,b) span all ten base
+   coordinates. The prover checks this rank. By shifting and adding these
+   affine polynomials we can produce the negative quotient with multipliers
+   of degree below 198. Multiply those multipliers by V and add them to
+   the uniform rows. This restores S without touching any sampled values.
+3. The second rank check in `general_position` ensures that changes in
+   the kernel of both maps can restore the lane evaluations and round
+   messages, accounting for their one extension-field relation with S.
+
+So even a nonlinear lossless representation of all such algebraic views
+must distinguish 2^(64 × 58 × 59) possibilities. The reduced payload
+already uses exactly 27,376 B. This statement excludes hash outputs and
+Fiat–Shamir feedback. It says nothing about other protocols or a codec
+using extra side information.
+
+**What if the verifier asks for the product it actually uses?** Put
+the novel-basis coefficients of the 64 rows in a matrix F. Let D mean
+multiplication by w followed by dropping the high coefficient, and t
+be the 256 public monomial weights of the last multilinear evaluation.
+Then the terminal sumcheck consumes just
+
+    tᵀ low(S) = aᵀ F t + bᵀ F (Dᵀ t).
+
+The coefficient matrix of this functional has rank at most two. The
+[test](../../dsig-v2/crates/dsig-binfield/src/pcs_uniform.rs) constructs
+a seeded 20-bit table, proves and verifies an ordinary Quarter opening,
+extracts the affine weights using the actual fold and checks the identity
+at four additional tail points against the proof's own final coefficients.
+
+```sh
+DSIG_THREADS=2 cargo test --offline --locked -j2 -p dsig-binfield --lib -- quarter_terminal_as_two_bilinear_forms
+```
+
+A replacement protocol could commit to F once and open the sum of these
+two products after the tail challenges. The existing protocol absorbs S
+*before* those challenges, and separately hashes full sampled preimages.
+One cannot just delete S and the preimages. A new commitment has to bind
+F before the challenges, support the two products, preserve hiding and
+account for the changed transcript. Measure that entire cost against the
+opening below. The [sequential Ring71 experiment](lattice-cross-terms.md#change-the-order-of-the-bilinear-fold)
+shows how changing the bilinear question can pay in a different field.
+
 ### How far can one fold move?
 
 For 2¹⁴ packed words, let r be log₂ inverse rate and k the number of binary folds combined into a stage. Wider leaves cost more per query but halve the terminal polynomial with every extra fold. Screen r = 1…9 and k = 3…8. Assume q independent uniform draws with replacement. At depth i, the expected occupied node count is Oᵢ = 2ⁱ (1 − (1 − 2⁻ⁱ)ᵠ). Each occupied parent needs two children. Subtract the occupied children to get the missing siblings.
