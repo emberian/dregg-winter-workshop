@@ -8,19 +8,18 @@
 //!   transformer blocks directly over RLWE ciphertexts using only public evaluation keys (`s^2`
 //!   relinearization + causal Galois shift keys `X -> X^{5^{-tau}}`).
 //! - **Zero client round-trips between layers**: Magnitude growth across `int8` coefficient-GEMMs
-//!   and token-wise bilinear/SwiGLU gates or causal quadratic attention is absorbed entirely on the
+//!   and token-wise bilinear gates or cubic windowed attention is absorbed entirely on the
 //!   server via RNS `ModDown` rescaling (`1` 30-bit limb per multiplicative depth in fast mode, or
 //!   `2` 30-bit limbs per depth in 60-bit `IND-CPA^D`-flooded mode) and scale-grafted output
-//!   projections that lock residual scales back onto `Delta` with zero cross-layer scale drift.
+//!   projections that target `Delta`. Residual addition budgets the remaining scale drift.
 //! - **Consistent channel-major token-slot packing (`9 n` real token slots = `18` sequences x `n / 2`
 //!   tokens per channel ciphertext)**: Plaintext-weight linear projections (`W_1, W_2, W_out, W_Q, W_K, W_V, W_O`)
 //!   execute as **zero-rotation, zero-key-switch, zero-limb** 30-bit `int8` coefficient GEMMs; cross-channel
 //!   attention inner products (`sum_c Q_c ⊙ K_c`) use MOAI's rotation-free hoisted single-relinearization
 //!   reduction across channels.
-//! - **`IND-CPA^D`-safe client decryption boundary (`ePrint 2020/1533`)**: Enforces ephemeral one-shot
-//!   session keys (`EphemeralSessionClient::decrypt_once_indcpad`, consuming & volatile-zeroizing `sk`
-//!   on drop) combined with either Li-Micciancio statistical Gaussian noise flooding
-//!   (`sigma_flood = 2^lambda * sqrt(channels * ring_degree) * err_bound`) or certified fixed-point grid rounding.
+//! - **Client output policies**: choose a single private output with an ephemeral key,
+//!   joint-vector B-spline noise flooding or certified grid rounding. The error budget
+//!   assumes the specified circuit was evaluated honestly.
 
 use crate::c127_bootstrap::{validate_rns_ciphertext_well_formed, BigSigned8, IndCpaDBoundary};
 use crate::c127_coeff_gemm::{max_col_l1, CkksChannelCt, CkksEngine, CkksServerKeys, ClientChannelBudget};
@@ -317,10 +316,8 @@ pub struct GatedFfnWeights {
 }
 
 impl GatedFfnWeights {
-    /// Deterministic Xavier-scaled `int8` Gated-FFN / Bilinear-SwiGLU layer weights generated from `seed_label`.
-    /// Setting `quadratic_swiglu = true` sets `(W_1, b_1) = (c_2 W_g, 0.5)` and `(W_2, b_2) = (W_up, 0)` to
-    /// evaluate the degree-2 polynomial SwiGLU approximation `(0.5 + c_2 (X W_g)) ⊙ (X W_up)` when coupled
-    /// with `X W_g`, or general independent bilinear gating `(X W_1 + b_1) ⊙ (X W_2 + b_2)` otherwise.
+    /// Draws independent integer weights in `[-max_int, max_int]` and optional biases
+    /// from `seed_label`. The gate multiplies two affine projections and omits SiLU.
     pub fn deterministic(
         d_model: usize,
         d_ff: usize,
@@ -1670,11 +1667,80 @@ mod tests {
         )
         .expect("2-layer CausalAttn + GatedFFN succeeded");
 
+        eprintln!("two attention + FFN layers: {:?}, headroom {:.2} bits, scales {:?}",
+            rep.accuracy, rep.worst_case_headroom_bits,
+            rep.layers.iter().map(|l| l.scale_out).collect::<Vec<_>>());
         assert_eq!(rep.initial_level, 12);
         assert_eq!(rep.final_level, 2);
         assert_eq!(rep.total_limbs_consumed, 10, "each Attn+FFN layer consumes 3 + 2 = 5 limbs");
         assert!(rep.accuracy.max_abs_err < 2e-3, "max_abs_err = {}", rep.accuracy.max_abs_err);
         assert!(rep.accuracy.cosine_similarity > 0.9999, "cos = {}", rep.accuracy.cosine_similarity);
+    }
+
+    #[test]
+    fn two_nonlinear_layers_with_one_final_decryption() {
+        // Unit projections make both nonlinearities visible in a scalar recurrence.
+        // No benchmark noise readout or shared forward_clear implementation.
+        let profile = SingleServerProfile::SmokeTestOnly {
+            ring_n: 16,
+            l_data: 12,
+            l_special: 2,
+            limbs_per_rescale: 1,
+        };
+        let layer = TransformerLayerWeights {
+            attn: Some(CausalAttnWeights {
+                d_model: 1,
+                d_head: 1,
+                window: 2,
+                w_q_i8: vec![1],
+                w_k_i8: vec![1],
+                w_v_i8: vec![1],
+                w_o_i8: vec![1],
+                w_quant: 1.0,
+            }),
+            ffn: GatedFfnWeights {
+                d_model: 1,
+                d_ff: 1,
+                w1_i8: vec![1],
+                w2_i8: vec![1],
+                w_out_i8: vec![1],
+                b1: None,
+                b2: None,
+                b_out: None,
+                w_quant: 1.0,
+            },
+        };
+        let layers = [layer.clone(), layer];
+        let ring = profile.build_ring();
+        let eng = CkksEngine::new(&ring);
+        let seeds = SeedSource::FixedForBenchmark(b"two-scalar-layers");
+        let policy = ProfilePolicy::AllowNonProductionForTestsAndBenchmarks;
+        let (client, keys) = EphemeralSessionClient::new(&eng, profile, policy, 2, &seeds).unwrap();
+        let budget = client.compute_circuit_budget(&layers, 0.25, &keys).unwrap();
+        let x = sample_bounded_slots(1, 8, 8, 1, 42).into_iter().map(|v| v * 0.8).collect::<Vec<_>>();
+        let input = client.encrypt_input(&x, 1, 8, &seeds);
+        let server = SingleServerEvaluator::new(&eng, &keys, profile.limbs_per_rescale());
+        let (output, telemetry) = server.eval_stack(&input, &layers).unwrap();
+        let levels: Vec<_> = telemetry.iter().map(|l| (l.level_in, l.level_out)).collect();
+        assert_eq!(levels, [(12, 7), (7, 2)]);
+        let got = client.decrypt_once_indcpad(&output, &budget, IndCpaDBoundary::OneShotEphemeral, &seeds).unwrap();
+
+        let mut want = x;
+        for _ in 0..2 {
+            for seq in want.chunks_exact_mut(8) {
+                let mut prev = 0.0;
+                for slot in seq {
+                    let x = *slot;
+                    let h = x * (1.0 + x * x + prev * prev);
+                    prev = x;
+                    *slot = h + h * h;
+                }
+            }
+        }
+        let accuracy = AccuracyMetrics::compute(&got, &want);
+        eprintln!("two scalar layers, including padding: {accuracy:?}");
+        assert!(accuracy.max_abs_err < 1e-4);
+        assert!(accuracy.cosine_similarity > 0.99999);
     }
 
     /// Output metadata cannot relax the client's circuit budget or select the flooding width.
