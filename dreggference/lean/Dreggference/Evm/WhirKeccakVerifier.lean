@@ -56,8 +56,11 @@ polynomial-commitment opening: what the claims mean is the caller's statement, n
   round's challenges with base-field coefficients, so an unrolled decimation-in-frequency pass with
   the query's twiddles `x_0^-(2^i) zeta^-(j 2^i)` produces them, and one dot product with the
   round's table `2^-k prod_{i in m} r_i` (`fFoldDot`) finishes it.
-* A later round's `Ext5` fiber folds level by level (`foldExtBody`, unrolled), one `Ext5` product
-  per node, the `1/2` of every level dropped and `2^-k` applied once.
+* A later round shares each challenge's multiplication matrix across every queried fiber.
+  The three packed dot products for a node use 15 integer multiplications. The `1/2` of
+  every level is dropped and `2^-k` applied once.
+* At the terminal check, all shift points share a table of short packed equality
+  polynomials, one per group of later challenges. Each block has 4 or 8 coefficients.
 * `Ext5`-by-base dot products and the final polynomial at base points (`fHornerBase`) run on packed
   lanes: two limbs per word (`c0 | c1 << 128`), three `MUL`s per term, one reduction at the end.
 * A query's `x_0^-1 = w^-q` and `y = w^(2^k q)` come from one table of powers of `gen 32`,
@@ -255,8 +258,8 @@ def BV : Nat := 0x6840
 claim point (`Ext5`, at most 32). -/
 def FB : Nat := 0x6c40
 /-- Sorted distinct queries, then the Merkle level's node indices and digests (`maxQueries` each). -/
-def QA : Nat := 0xb940
-def MI : Nat := 0xcc40
+def QA : Nat := 0xb920
+def MI : Nat := 0xcc20
 def MD : Nat := 0xdf40
 /-- Out-of-domain points (`Ext5`, at most 8). -/
 def OMS : Nat := 0x8040
@@ -281,6 +284,10 @@ def maxChal : Nat := 16
 /-- Bytes of one leaf (`LEAF`). -/
 def maxLeafBytes : Nat := 512
 #guard POWERS + 8 * 16 * 32 ≤ QA
+#guard QA + maxQueries * 32 ≤ MI
+#guard MI + (maxQueries + 1) * 32 ≤ MD
+#guard QA + 32 * (maxChal + 1) ≤ MI
+#guard TPK + 3 * 480 ≤ ZT
 
 /-! ## 3. Raw stack helpers and expression sugar -/
 
@@ -449,10 +456,13 @@ def fAbsorbBuf : EvmFn := {
 /-- `fn 6`: the `Ext5` at `DST :=` the canonical limbs at `calldata[SRC .. SRC + 40]`. -/
 def fLoadExt : EvmFn := {
   name := "_load_ext"
-  body := limbs fun l => seqList [
-    sv vTMP (eShr (eCalldataLoad (addrOff (gv vSRC) (8 * l))) (c 192)),
-    require (eLt (gv vTMP) (c P)) "NonCanonical()",
-    mstore (lm (gv vDST) l) (gv vTMP)]
+  body := seqList (
+    -- stack: src dst bad. Validate once after ORing the five flags.
+    [gv vSRC, gv vDST, c 0] ++
+    ((List.range 5).flatMap fun l =>
+      [dupN 3, c (8*l), opAdd, opCdLoad, c 192, opShr,
+       c (P-1), dupN 2, opGt, swapN 1, dupN 4, c (32*l), opAdd, opMstore, opOr]) ++
+    [.ifNz (revertErr "NonCanonical()") .skip, popS, popS])
 }
 
 def absorbCd (label : String) (src len : EvmStmt) : EvmStmt :=
@@ -527,7 +537,7 @@ def fPowSample : EvmFn :=
 /-! ## 7. Merkle multi-openings -/
 
 def fnMerkle : Nat := 9
-def fnLoadLeaf : Nat := 18
+def fnLoadLeaf : Nat := 21
 
 /-- `fn 9`: the root of the level `MI[0..NQ), MD[0..NQ)` (node indices `2^HEIGHT + q`, leaf
 digests) with siblings read in order from `calldata[SIB ..]`; exactly `NSIB` must be used. The
@@ -540,17 +550,18 @@ def fMerkle : EvmFn := {
   body := seqList [
     gv vSIB, eShl (gv vNQ) (c 5),
     whileDo (seqList [pushNat 1, pushNat MI, opMload, opGt]) (seqList [
+      -- End sentinel. Every live node is at least 2, so its sibling
+      -- is nonzero. No separate bounds branch for the last node.
+      c 0, dupN 2, c MI, opAdd, opMstore,
       pushNat 0, pushNat 0,
       whileDo (seqList [dupN 3, dupN 2, opLt]) (seqList [
         -- node
         dupN 1, pushNat MI, opAdd, opMload,
-        -- pair := k + 32 < cnt && MI[k + 32] == node ^ 1
-        dupN 2, pushNat 32, opAdd, dupN 5, opGt,
-        dupN 3, pushNat (MI + 32), opAdd, opMload, dupN 3, pushNat 1, opXor, opEq, opAnd,
+        -- pair := MI[k + 32] == node ^ 1
+        dupN 2, pushNat (MI + 32), opAdd, opMload, dupN 2, pushNat 1, opXor, opEq,
         .ifNz
           (seqList [
-            dupN 2, pushNat MD, opAdd, opMload, pushNat NODE, opMstore,
-            dupN 2, pushNat (MD + 32), opAdd, opMload, pushNat (NODE + 32), opMstore,
+            c 64, dupN 3, c MD, opAdd, c NODE, op 0x5e,
             swapN 1, pushNat 64, opAdd, swapN 1])
           (seqList [
             dupN 5, opCdLoad, swapN 5, pushNat 32, opAdd, swapN 5,
@@ -571,33 +582,82 @@ def fMerkle : EvmFn := {
     require (eEq (eMload (c MD)) (gv vROOT)) "MerkleRoot()"]
 }
 
-/-- `fn 18`: `calldata[SRC .. SRC + LBV)` (8-byte big-endian limbs, `LBV` a multiple of 32) into the
+def repeat64 (n : Nat) : Nat := n * ((2^256-1) / (2^64-1))
+
+/-- `fn 21`: `calldata[SRC .. SRC + LBV)` (8-byte big-endian limbs, `LBV` a multiple of 32) into the
 words at `DST`, every limb canonical. Four limbs per `CALLDATALOAD`. Stack: `bad end dst src`. -/
 def fLoadLeaf : EvmFn := {
   name := "_load_leaf"
   body := seqList ([
     c 0, eAdd (gv vSRC) (gv vLBV), gv vDST, gv vSRC,
     whileDo (seqList [dupN 3, dupN 2, opLt]) (seqList (
-      [dupN 1, opCdLoad] ++
+      -- Test four limbs simultaneously. If any high bit was set the
+      -- original word already fails. Otherwise adding 2^63-p in each
+      -- lane cannot carry and sets bit 63 exactly for limbs >= p.
+      [dupN 1, opCdLoad, dupN 1, c (repeat64 (2^63-P)), opAdd, dupN 2,
+       opOr, dupN 6, opOr, swapN 5, popS] ++
       ([(192, 0), (128, 1), (64, 2), (0, 3)].flatMap fun (sh, i) =>
         [dupN 1] ++ (if sh = 0 then [] else [pushNat sh, opShr]) ++
         (if sh = 192 then [] else [pushNat mask64, opAnd]) ++
-        [pushNat (P - 1), dupN 2, opGt, dupN 7, opOr, swapN 6, popS,
-         dupN 4, pushNat (32 * i), opAdd, opMstore]) ++
+        [dupN 4, pushNat (32 * i), opAdd, opMstore]) ++
       [popS, pushNat 32, opAdd, swapN 1, pushNat 128, opAdd, swapN 1]))] ++
-    [popS, popS, popS, .ifNz (revertErr "NonCanonical()") .skip])
+    [popS, popS, popS, c (repeat64 (2^63)), opAnd, .ifNz (revertErr "NonCanonical()") .skip])
 }
 
 /-! ## 8. Folding a fiber -/
 
-def fnFoldExt2 : Nat := 10
-def fnFoldExt3 : Nat := 19
+def fnPrepared : Nat := 10
+def fnFoldExt2 : Nat := 13
+def fnFoldExt3 : Nat := 22
+
+/-- In the later rounds, `rᵢ` is the same extension multiplier for every
+query at the same level. Store its multiplication matrix by columns,
+packing two coefficients per EVM word. X^5 = X + 5, hence
+V = (a0+a4, a3+5a4, a2+5a3, a1+5a2). Column j is X^j · A. -/
+def prepareFold : EvmStmt :=
+  let a (j : Nat) := ld (EA + j*32)
+  let v (j : Nat) := ld (EC + j*32)
+  let five (j : Nat) := eMul (a j) (c 5)
+  let col (a0 a1 a2 a3 a4 : EvmStmt) :=
+    [eOr a0 (eShl a1 (c 128)), eOr a2 (eShl a3 (c 128)), a4]
+  let packed :=
+    col (a 0) (a 1) (a 2) (a 3) (a 4) ++
+    col (five 4) (v 0) (a 1) (a 2) (a 3) ++
+    col (five 3) (v 1) (v 0) (a 1) (a 2) ++
+    col (five 2) (v 2) (v 1) (v 0) (a 1) ++
+    col (five 1) (v 3) (v 2) (v 1) (v 0)
+  seqList [
+    sv vU (c TPK),
+    forUp vS (c 0) (gv vK) (seqList [
+      xCopy (c EA) (eAdd (gv vRPTR) (eMul (gv vS) (c 160))),
+      st EC (eAdd (a 0) (a 4)),
+      st (EC+32) (eAdd (a 3) (five 4)),
+      st (EC+64) (eAdd (a 2) (five 3)),
+      st (EC+96) (eAdd (a 1) (five 2)),
+      seqList (packed.zipIdx.map fun (value,j) => mstore (addrOff (gv vU) (32*j)) value),
+      inc vU 480])]
+
+/-- Apply a fixed multiplication matrix to EB. Each output limb is below
+2^128 by extMul_no_overflow. The EC summands can remain unreduced until
+the packed dot products have been unpacked. -/
+def preparedProduct (level : Nat) : EvmFn :=
+  let mat := TPK + 480 * level
+  let product := fun (j k extra : Nat) =>
+    [dupN (5-j+extra), ld (mat+96*j+32*k), opMul]
+  let dot := fun (k : Nat) =>
+    product 0 k 0 ++ (List.range 4).flatMap (fun j => product (j+1) k 1 ++ [opAdd])
+  let unpack := fun (d : Nat) =>
+    [dupN 1, c M128, opAnd] ++ reduceStore d ++ [c 128, opShr] ++ reduceStore (d+32)
+  { name := "_prepared" ++ toString level
+    body := seqList (((List.range 5).map fun i => ld (EB + 32*i)) ++
+      dot 0 ++ unpack EC ++ dot 1 ++ unpack (EC+64) ++ dot 2 ++ reduceStore (EC+128) ++
+      List.replicate 5 popS) }
 
 /-- A later round's fold of the `Ext5` fiber `FB[0..2^K)`, unrolled for one `K`: each level
 computes, for its pairs `(a, b)` with twiddle `w = x_0^-(2^i) zeta^-(j 2^i)` (`WT`, from `ZT` and
 squared from level to level), `U[a] := U[a] + U[b] + r_i ((U[a] - U[b]) w)` (the `fold_fiber`
-level times two, sums unreduced below `2^(K+1) p`, the product through the kernel with
-`EA = r_i`), and `VV := 2^-K U[0]`. Stack: `P KP`. -/
+level times two, sums unreduced below `2^(K+1) p`, the product through the level's
+prepared matrix), and `VV := 2^-K U[0]`. Stack: `P KP`. -/
 def foldExtBody (K : Nat) : List EvmStmt :=
   let n := 2 ^ K
   let wgen := [pP, pushNat KP, gv vXINV] ++ (List.range (n / 2)).flatMap (fun j =>
@@ -614,13 +674,13 @@ def foldExtBody (K : Nat) : List EvmStmt :=
          swapN 1, dupN 3, opAdd, opSub,
          dupN 3, swapN 1, pushNat (WT + 32 * j), opMload, opMulMod,
          pushNat (EB + 32 * l), opMstore]) ++
-      [.callFn fnExtMul] ++
+      [.callFn (fnPrepared+i)] ++
       ((List.range 5).flatMap fun l =>
         [pushNat (a + 32 * l), opMload, pushNat (EC + 32 * l), opMload, opAdd, pushNat (a + 32 * l), opMstore])
     let sq := if i + 1 < K then (List.range (half / 2)).flatMap fun j =>
         [dupN 2, pushNat (WT + 32 * j), opMload, dupN 1, opMulMod, pushNat (WT + 32 * j), opMstore]
       else []
-    [mcopy (c EA) (eAdd (gv vRPTR) (c (160 * i))) (c 160)] ++ nodes ++ sq
+    nodes ++ sq
   wgen ++ levels ++ [popS, popS] ++
     (List.range 5).map fun l => st (VV + 32 * l) (mulMod (ld (FB + 32 * l)) (gv vINV2K))
 
@@ -629,9 +689,9 @@ def fFoldExt3 : EvmFn := { name := "_fold_ext3", body := seqList (foldExtBody 3)
 
 /-! ## 9. The final polynomial -/
 
-def fnHornerBase : Nat := 11
-def fnHornerExt : Nat := 12
-def fnMleTail : Nat := 13
+def fnHornerBase : Nat := 14
+def fnHornerExt : Nat := 15
+def fnMleTail : Nat := 16
 
 /-- The packed-lane accumulators `accC accB accA` (with `accA` on top and a multiplier `m` at
 depth 5, a row pointer at depth 4) gain `A m`, `B m`, `C m` for the row `(A, B, C)`; each lane is
@@ -657,33 +717,40 @@ def packExt (d a : EvmStmt) : EvmStmt :=
     mstore (addrOff d 32) (eOr (xld a 2) (eShl (xld a 3) (c 128))),
     mstore (addrOff d 64) (xld a 4)]
 
-/-- `fn 11`: `PV := sum_t FINAL[t] Y^t`, as `sum_t FPK[t] Y^t` on packed lanes: one `MULMOD` for
-the power and three `MUL`s per coefficient, reduced once. Stack:
+/-- `fn 14`: evaluate packed coefficients between `U` and `T` (exclusive) at `Y`,
+writing `PV` and replacing `Y` by its power at the end. One `MULMOD` for the power
+and three `MUL`s per coefficient, reduced once. Stack:
 `end Y pw ptr accC accB accA`. -/
 def fHornerBase : EvmFn := {
   name := "_poly_base"
   body := seqList ([
-    eAdd (c FPK) (eMul (eShl (eShr (eAdd (gv vFDIM) (c 1)) (c 1)) (c 1)) (c 96)), gv vY, c 1, c FPK, c 0, c 0, c 0,
+    gv vT, gv vY, c 1, gv vU, c 0, c 0, c 0,
     whileDo (seqList [dupN 7, dupN 5, opLt]) (seqList (
       -- two coefficients per pass (`FDIM` rounded up to even): pw := pw Y, ptr += 96 after each
       (List.replicate 2 (packedMac ++
         [pP, dupN 7, dupN 7, opMulMod, swapN 5, popS,
          swapN 3, pushNat 96, opAdd, swapN 3])).flatten))] ++
-    packedOut PV ++ [popS, popS, popS, popS])
+    packedOut PV ++ [popS, c (V vY), opMstore, popS, popS])
 }
 
-/-- `fn 12`: `PV := sum_t FINAL[t] HP^t`. -/
+def finalAtBase : EvmStmt := seqList [
+  sv vU (c FPK),
+  sv vT (eAdd (c FPK) (eMul (eShl (eShr (eAdd (gv vFDIM) (c 1)) (c 1)) (c 1)) (c 96))),
+  .callFn fnHornerBase]
+
+/-- `fn 15`: `PV := sum_t FINAL[t] HP^t`. -/
 def fHornerExt : EvmFn := {
   name := "_horner_ext"
   body := seqList [
-    xZero (c PV), sv vT (gv vFDIM),
-    whileDo (eGt (gv vT) (c 0)) (seqList [
-      dec vT,
+    sv vT (xAt FINAL (eSub (gv vFDIM) (c 1))),
+    xCopy (c PV) (gv vT),
+    whileDo (eGt (gv vT) (c FINAL)) (seqList [
+      sv vT (eSub (gv vT) (c 160)),
       xMul (c PV) (c PV) (c HP),
-      xAdd (c PV) (c PV) (xAt FINAL (gv vT))])]
+      xAdd (c PV) (c PV) (gv vT)])]
 }
 
-/-- `fn 13`: `PV :=` the multilinear polynomial with coefficients `FINAL` (`FDIM` of them, zero
+/-- `fn 16`: `PV :=` the multilinear polynomial with coefficients `FINAL` (`FDIM` of them, zero
 beyond) at the last `FV` coordinates of the claim point `(z, 0, ...)` (`z` at `calldata[TMP2 ..]`),
 folding a copy in `FB` as `mle_eval_coeffs` does: pairs combine, an odd last entry carries over. -/
 def fMleTail : EvmFn := {
@@ -708,9 +775,17 @@ def fMleTail : EvmFn := {
 
 /-! ## 10. One constraint term of the final check -/
 
-def fnTerm : Nat := 14
+def fnTerm : Nat := 17
 
-/-- `fn 14`: `SUM += coef eq(head, r[offset..]) P(tail)` (the product started at `coef`) for the
+/-- Evaluate a packed polynomial per group of subsequent challenges.
+The power of y returned by each evaluation starts the following group. -/
+def applyShiftBlocks : EvmStmt := seqList [
+  sv vU (eMload (wAt QA (gv vE))),
+  whileDo (eLt (gv vU) (eMload (wAt QA (gv vRN)))) (seqList [
+    sv vT (eMload (gv vU)), inc vU 32, .callFn fnHornerBase,
+    xMul (c ACC) (c ACC) (c PV), sv vU (gv vT)])]
+
+/-- `fn 17`: `SUM += coef eq(head, r[offset..]) P(tail)` (the product started at `coef`) for the
 term at `TPTR`
 (`kind 0`: a claim, point `z` at calldata `point`; `kind 1`: `pow(w)` with `w = OMS[point]`;
 `kind 2`: `pow(y)` with `y = point` in the base field). The eq factor is
@@ -726,16 +801,7 @@ def fTerm : EvmFn := {
     whenDo (eEq (gv vS) (c 1)) (xCopy (c HP) (xAt OMS (gv vTMP2))),
     whenDo (eEq (gv vS) (c 2)) (sv vY (gv vTMP2)),
     ifThenElse (eEq (gv vS) (c 2))
-      -- The shift points are in the base field. Form each limb of RA + y RB in EB in
-      -- one reduction (raw value ≤ (p-1) + (p-1)^2 < 2^122), advancing both pointers together.
-      (seqList [
-        sv vU (xAt RA (gv vE)),
-        forUp vJ (c 0) (gv vHALF) (seqList [
-          limbs fun l => st (EB + 32 * l) (eMod
-            (eAdd (xld (gv vU) l) (eMul (gv vY) (eMload (addrOff (gv vU) (RB - RA + 32 * l))))) pP),
-          sv vY (mulMod (gv vY) (gv vY)),
-          xCopy (c EA) (c ACC), .callFn fnExtMul, xCopy (c ACC) (c EC),
-          inc vU 160])])
+      applyShiftBlocks
       (forUp vJ (c 0) (gv vHALF) (seqList [
         whenDo (eIsZero (gv vS)) (loadExt (c HP) (eAdd (gv vTMP2) (eMul (gv vJ) (c 40)))),
         xMul (c FF) (c HP) (xAt RB (eAdd (gv vE) (gv vJ))),
@@ -743,7 +809,7 @@ def fTerm : EvmFn := {
         xAdd (c FF) (c FF) (xAt RA (eAdd (gv vE) (gv vJ))),
         xMul (c ACC) (c ACC) (c FF)])),
     ifThenElse (eIsZero (gv vS)) (.callFn fnMleTail)
-      (ifThenElse (eEq (gv vS) (c 1)) (.callFn fnHornerExt) (.callFn fnHornerBase)),
+      (ifThenElse (eEq (gv vS) (c 1)) (.callFn fnHornerExt) finalAtBase),
     xMul (c ACC) (c ACC) (c PV),
     xAdd (c SUM) (c SUM) (c ACC)]
 }
@@ -760,9 +826,9 @@ def pushTerm (kind : Nat) (point : EvmStmt) : EvmStmt :=
 
 /-! ## 10b. Round 0: the fold as a base-field DIF -/
 
-def fnDif4 : Nat := 15
-def fnDif5 : Nat := 16
-def fnFoldDot : Nat := 17
+def fnDif4 : Nat := 18
+def fnDif5 : Nat := 19
+def fnFoldDot : Nat := 20
 
 /-- Round 0's fold of the base fiber `BV[0..2^K)`, unrolled for one `K`. The fold is multilinear
 in the round's challenges with base-field coefficients: an in-place decimation-in-frequency pass
@@ -793,36 +859,45 @@ def difBody (K : Nat) : List EvmStmt :=
 def fDif4 : EvmFn := { name := "_dif4", body := seqList (difBody 4) }
 def fDif5 : EvmFn := { name := "_dif5", body := seqList (difBody 5) }
 
-/-- `fn 17`: `VV := sum_p TPK[p] (BV[p] mod p)` on packed lanes. Stack:
+/-- `fn 20`: `VV := sum_p TPK[p] (BV[p] mod p)` on packed lanes. Stack:
 `end P ptrV u ptrT accC accB accA`. -/
 def fFoldDot : EvmFn := {
   name := "_fold_dot"
   body := seqList ([
     eAdd (c BV) (eShl (gv vWIDTH) (c 5)), pP, c BV, c 0, c TPK, c 0, c 0, c 0,
-    whileDo (seqList [dupN 8, dupN 7, opLt]) (seqList (
+    whileDo (seqList [dupN 8, dupN 7, opLt]) (seqList ((List.replicate 4 (
+      -- Both possible widths are multiples of four.
       -- u := BV[ptrV] mod p
       [dupN 7, dupN 7, opMload, opMod, swapN 5, popS] ++
       packedMac ++
       [swapN 3, pushNat 96, opAdd, swapN 3,
-       swapN 5, pushNat 32, opAdd, swapN 5]))] ++
+       swapN 5, pushNat 32, opAdd, swapN 5])).flatten))] ++
     packedOut VV ++ [popS, popS, popS, popS, popS])
 }
 
 /-! ## 11. One round -/
 
-def fnRound : Nat := 20
+def fnRound : Nat := 23
 
 /-- Field `f` of round `RI`'s row. -/
 def rtField (f : Nat) : EvmStmt := eMload (eAdd (c (RT + 32 * f)) (eShl (gv vRI) (c 8)))
 
-/-- All domains embed into the subgroup generated by `g = gen 32` because
-`gen ld = g^(2^(32 - ld))`. Entry `16*i + d` is `g^(d * 16^i)`. -/
+/-- All domains embed into the subgroup of order 2^32.
+Each window stores powers 0..15 of its base. Compute 2..15 at runtime
+to leave room for the packed kernels. Stack: end base ptr value. -/
 def initPowers : EvmStmt :=
-  seqList ((List.range 128).map fun j =>
-    st (POWERS + 32 * j) (c (powMod (gen 32) ((j % 16) * 16 ^ (j / 16)) P)))
+  seqList ((List.range 8).map fun i =>
+    let pos := POWERS + 512 * i
+    seqList [
+      st pos (c 1), c (pos+512), c (powMod (gen 32) (16^i) P), c (pos+32), dupN 2,
+      whileDo (seqList [dupN 4, dupN 3, opLt]) (seqList [
+        dupN 1, dupN 3, opMstore,
+        pP, dupN 4, dupN 3, opMulMod, swapN 1, popS,
+        swapN 1, c 32, opAdd, swapN 1]),
+      popS, popS, popS, popS])
 
-/-- `(gen 32)^idx`. Extract just the eight low nibbles, so even a negative EVM
-exponent (modulo `2^256`) reduces modulo the order `2^32`. Scratch: `vU`. -/
+/-- `(gen 32)^idx`. The low 32 bits suffice also for negative exponents
+(modulo 2^256). Use all eight nibbles. Scratch: vU. -/
 def lookupPower (idx : EvmStmt) : EvmStmt :=
   seqList [sv vU (eShl idx (c 5)),
     (List.range 8).foldl (fun a i =>
@@ -836,7 +911,35 @@ def bitRev5Table : Nat :=
     let rev := (List.range 5).foldl (fun r j => 2 * r + i / 2 ^ j % 2) 0
     t + rev * 256 ^ i) 0
 
-/-- `fn 20`: round `RI`: its sumcheck, next root and out-of-domain answers (or the final
+/-- After the last Merkle opening the round-0 tensor and twiddle buffers
+are dead. For each subsequent round, store the polynomial
+  ∏ᵢ ((1-rᵢ) + (2rᵢ-1) Y^(2^i))
+as a pointer to the next block followed by its 4 or 8 packed coefficients.
+All shift terms starting at that round (or earlier) reuse this block.
+For each coefficient p, the low child is p-pr and the high child is
+pr-(p-pr). This uses one extension multiplication per internal node.
+QA[offset] points to the block for that round. QA[RN] points past the end. -/
+def shiftBlocks : EvmStmt := seqList [
+  sv vRI (c 0), sv vE (rtField 0), sv vS (c TPK),
+  forUp vRI (c 1) (gv vNR) (seqList [
+    mstore (wAt QA (gv vE)) (gv vS),
+    xOne (c FB), sv vHALF (c 1),
+    forUp vI (c 0) (rtField 0) (seqList [
+      xCopy (c EA) (xAt RALL (gv vE)),
+      sv vU (c FB), sv vT (xAt FB (gv vHALF)),
+      forUp vJ (c 0) (gv vHALF) (seqList [
+        xCopy (c EB) (gv vU), .callFn fnExtMul,
+        xSub (gv vU) (c EB) (c EC),
+        xSub (gv vT) (c EC) (gv vU),
+        inc vU 160, inc vT 160]),
+      inc vE, sv vHALF (eShl (gv vHALF) (c 1))]),
+    sv vT (gv vS), inc vS 32, sv vU (c FB),
+    forUp vI (c 0) (gv vHALF) (seqList [
+      packExt (gv vS) (gv vU), inc vS 96, inc vU 160]),
+    mstore (gv vT) (gv vS)]),
+  mstore (wAt QA (gv vRN)) (gv vS)]
+
+/-- `fn 23`: round `RI`: its sumcheck, next root and out-of-domain answers (or the final
 polynomial), proof of work and queries, the Merkle multi-opening, every fiber's fold, and the
 constraints the round adds (or, in the last round, the fold-against-final-polynomial checks). -/
 def fRound : EvmFn := {
@@ -913,6 +1016,7 @@ def fRound : EvmFn := {
         pushTerm 1 (eAdd (gv vNOMS) (gv vI)),
         xMul (c COEF) (c COEF) (c GAMMA)]),
       sv vNOMS (eAdd (gv vNOMS) (gv vOODN))]),
+    whenDo (eGt (gv vRI) (c 0)) prepareFold,
     -- every fiber
     forUp vJ (c 0) (gv vNQ) (seqList [
       -- x_0^-1 = w^-q and y = w^(2^K q) in the common order-2^32 group.
@@ -935,14 +1039,14 @@ def fRound : EvmFn := {
           pushTerm 2 (gv vY),
           xMul (c COEF) (c COEF) (c GAMMA)])
         (seqList [
-          .callFn fnHornerBase,
+          finalAtBase,
           require (xEq (c VV) (c PV)) "FinalFold()"])]),
     sv vROOT (gv vNEXTROOT)]
 }
 
 /-! ## 12. Verification -/
 
-def fnVerify : Nat := 21
+def fnVerify : Nat := 24
 
 /-- The words of a byte string, zero-padded on the right. -/
 def bytesWords (bs : List UInt8) : List Nat :=
@@ -968,7 +1072,7 @@ def writeDescriptor (pid : Nat) (p : Kat.Profile) : EvmStmt :=
   whenDo (eEq (gv vPID) (c pid)) (seqList (
     ((bytesWords d).zipIdx.map fun (w, i) => st (TB + 64 + 32 * i) (pushNat w)) ++ [sv vLEN (c d.length)]))
 
-/-- `fn 16`: verify the opening at `calldata[P0 .. PEND)` under the schedule `VK` selects, with the
+/-- `fn 24`: verify the opening at `calldata[P0 .. PEND)` under the schedule `VK` selects, with the
 transcript bound to `CTX`. Returns normally or reverts. -/
 def fVerify (ps : List Kat.Profile) : EvmFn := {
   name := "_verify"
@@ -1026,6 +1130,7 @@ def fVerify (ps : List Kat.Profile) : EvmFn := {
       xSub (xAt RA (gv vI)) (c T1) (xAt RALL (gv vI)),
       xAdd (c T2) (xAt RALL (gv vI)) (xAt RALL (gv vI)),
       xSub (xAt RB (gv vI)) (c T2) (c T1)]),
+    shiftBlocks,
     xZero (c SUM),
     forUp vMK (c 0) (gv vNT) (seqList [
       sv vTPTR (eAdd (c TERMS) (eShl (gv vMK) (c 8))),
@@ -1059,8 +1164,9 @@ def openingDigest : EvmStmt :=
 /-- The verifier for the schedules `ps` (one contract holds as many as fit EIP-170). -/
 def whirKeccakProgFor (ps : List Kat.Profile) : EvmProg := {
   fns := #[fExtMul, fDrawWord, fDrawFp, fDrawExt, fAbsorbCd, fAbsorbBuf, fLoadExt, fSumcheck,
-    fPowSample, fMerkle, fFoldExt2, fHornerBase, fHornerExt, fMleTail, fTerm, fDif4, fDif5, fFoldDot,
-    fLoadLeaf, fFoldExt3, fRound, fVerify ps]
+    fPowSample, fMerkle, preparedProduct 0, preparedProduct 1, preparedProduct 2,
+    fFoldExt2, fHornerBase, fHornerExt, fMleTail, fTerm, fDif4, fDif5, fFoldDot, fLoadLeaf,
+    fFoldExt3, fRound, fVerify ps]
   main := selectorDispatch [
     ("verifyReceipt(bytes32,bytes32,bytes)",
       seqList [decodeArgs, .callFn fnVerify, returnWords [c 1]]),
@@ -1084,7 +1190,9 @@ def whirKeccakWideProg : EvmProg := whirKeccakProgFor (Kat.profiles.filter (!dep
 /-- Every schedule fits the memory map: rounds, queries, fold widths, final polynomial,
 out-of-domain points, challenges, descriptor. -/
 def profileFits (p : Kat.Profile) : Bool :=
-  p.rounds.length ≤ 8 && p.finalVars ≥ 1 && p.finalDim ≤ maxFinal && 40 * p.finalDim ≤ TBEND - TB - 64 &&
+  p.rounds.length ≤ 8 &&
+  TPK + (p.rounds.drop 1).foldl (fun n (k,_,_,_) => n + 32 + 96 * 2^k) 0 ≤ QA &&
+  1 ≤ p.finalDim && p.finalVars ≥ 1 && p.finalDim ≤ maxFinal && 40 * p.finalDim ≤ TBEND - TB - 64 &&
   p.vars - p.finalVars ≤ p.numVars && p.vars ≥ p.numVars &&
   40 * p.numVars ≤ TBEND - TB - 64 && (descriptor p).length ≤ TBEND - TB - 64 &&
   p.ood0 + (p.rounds.map fun (_, _, _, o) => o).foldl (· + ·) 0 ≤ maxOod &&
