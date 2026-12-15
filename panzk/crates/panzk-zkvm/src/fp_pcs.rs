@@ -22,6 +22,7 @@ pub(crate) fn check(
     state: [u64; 25],
     point: &[BinExt],
     value: BinExt,
+    num_masks: usize,
     bank: Option<&WordClaim>,
 ) {
     let Some(dir) = std::env::var_os("DWW_FP_PCS_DIR") else {
@@ -91,17 +92,61 @@ pub(crate) fn check(
         .map(|j| ext_of(&native[2 + j + j.min(tf)]))
         .collect::<Vec<_>>();
     words.extend_from_slice(&ext_words(&bank.value));
-    words.push(code.terms.len() as u64);
-    let mut expected = digest(&[&[0x314b4e4142504644u64][..], &adv.stmt, &words[end..]].concat());
+    words.push(num_masks as u64);
+    let mut expected = digest(&[&[0x324b4e4142504644u64][..], &adv.stmt, &words[end..]].concat());
     words.extend_from_slice(&ext_words(&code.mle(&rp)));
     words.push(0);
-    for (index, weight) in &code.terms {
-        let pos = words.len();
-        words.push(*index as u64);
-        words.extend_from_slice(&ext_words(weight));
-        expected = digest(&[expected.as_slice(), &words[pos..]].concat());
+
+    // Each subtable is proved in bankEq from the transcript and then
+    // reused for the five physical word indices of every logical slot.
+    let chunks = rp.len().div_ceil(8);
+    let bits = rp.len().div_ceil(chunks);
+    for block in rp.chunks(bits) {
+        for key in 0..1usize << bits {
+            let eq = block.iter().enumerate().fold(BinExt::ONE, |acc, (j, &r)| {
+                acc * if key >> j & 1 == 0 {
+                    BinExt::ONE ^ r
+                } else {
+                    r
+                }
+            });
+            words.extend(ext_words(&eq));
+            words.push(0);
+        }
     }
-    words.resize(words.len() + 64, 0);
+
+    let coeff_start = words.len();
+    // Recover the unsuppressed slot sequence from the native sparse fold.
+    // Cross-check all five Y shifts and the actual bank indices, including
+    // slots split between the end of a data row and the next row's pad.
+    let pad = 1usize << plan.pad_bits;
+    let row_size = 1usize << plan.row_bits();
+    let live = row_size - pad;
+    let table_index = |i: usize| (i / live) * row_size + pad + (i % live);
+    let mut native_terms = bank.terms.iter().copied().peekable();
+    for slot in 0..num_masks {
+        let index = table_index(5 * slot);
+        let coeff = match native_terms.peek() {
+            Some(&(j, w)) if index == j => {
+                let mut limb = w;
+                for d in 0..5 {
+                    assert_eq!(native_terms.next(), Some((table_index(5 * slot + d), limb)));
+                    limb = limb.mul_y();
+                }
+                w
+            }
+            _ => BinExt::ZERO,
+        };
+        let limbs = ext_words(&coeff);
+        words.extend(limbs);
+        expected = digest(&[expected.as_slice(), &limbs].concat());
+    }
+    assert!(native_terms.next().is_none());
+    eprintln!(
+        "logical slots={num_masks}, equality table words={}",
+        coeff_start - end - 12
+    );
+    words.resize(words.len().next_multiple_of(2) + 64, 0);
     let start = std::time::Instant::now();
     let execution = exec(&prog, words.clone());
     eprintln!(
@@ -122,6 +167,23 @@ pub(crate) fn check(
         "opening verifier layout words={} committed_vars={}",
         layout.words(),
         layout.committed_vars()
+    );
+    let mut segments = layout
+        .segments()
+        .iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            (
+                layout.segment_data_bits(dsig_slab::SegId(i)) / 64,
+                seg.name.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    segments.sort_unstable_by(|x, y| y.cmp(x));
+    eprintln!(
+        "live committed words={} top={:?}",
+        layout.committed_data_bits() / 64,
+        &segments[..segments.len().min(8)]
     );
     if std::env::var_os("DWW_FP_PCS_PROVE").is_some_and(|s| s == "1") {
         dsig_field::duplex::without_duplex_tap(|| {
@@ -146,7 +208,13 @@ pub(crate) fn check(
         });
     }
     drop(execution);
-    for index in [end, end + 6, end + 12, end + 13] {
+    for index in [
+        end,
+        end + 6,
+        end + 12,
+        coeff_start,
+        coeff_start + 5 * (num_masks - 1),
+    ] {
         words[index] ^= 1;
         let changed = exec(&prog, words.clone());
         assert!(
