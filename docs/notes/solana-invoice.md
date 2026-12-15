@@ -83,48 +83,49 @@ route's cost.
 
 Each route generated fresh proofs. The paid route used 21 writer
 packets and 29 closer packets per leg. The closer's last packet
-included settlement and lease return. The third control leg needed
+included settlement and lease return. The second control leg needed
 only 20 writer packets because its proof was shorter.
 
 | Paid leg | Delivered lamports | Proof bytes | Signed bytes | CU |
 |---|---:|---:|---:|---:|
-| Alice → Bob A | 46,500,000 | 78,128 | 90,110 | 34,479,491 |
-| Alice → Bob B | 46,500,000 | 77,744 | 89,726 | 34,476,775 |
-| Bob A → Carol | 43,000,000 | 78,032 | 90,014 | 34,472,172 |
-| Bob B → exit | 43,000,000 | 77,936 | 89,853 | 34,458,008 |
-| Carol → exit | 39,500,000 | 77,216 | 89,133 | 34,449,622 |
-| Five paid spends | | 389,056 | 448,836 | 172,336,068 |
-| Control with two subsidized exits | | 385,216 | 444,861 | 172,303,177 |
+| Alice → Bob A | 46,500,000 | 77,936 | 89,918 | 34,480,458 |
+| Alice → Bob B | 46,500,000 | 78,080 | 90,062 | 34,473,979 |
+| Bob A → Carol | 43,000,000 | 77,600 | 89,582 | 34,474,116 |
+| Bob B → exit | 44,500,000 | 77,072 | 88,989 | 34,449,050 |
+| Carol → exit | 41,000,000 | 76,832 | 88,749 | 34,454,204 |
+| Five paid spends |  | 387,520 | 447,300 | 172,331,807 |
+| Control with two subsidized exits |  | 387,616 | 447,272 | 172,343,388 |
 
 The paid route took 250 signed packets with a maximum of 4,028 bytes.
 The control took 249 with a maximum of exactly 4,096. Peak CU was
 1,315,517 for both. Each run also required two deposits and lease
-funding (three packets, 1,052 signed bytes and 42,579 paid or 32,079
-control CU) and the deliberate stale attempt (one transaction, 1,047,044
+funding (three packets, 1,052 signed bytes and 32,079 CU) and the deliberate stale attempt (one transaction, 1,054,544
 paid or 1,053,044 control CU and 5,000 lamports). The final vault held
 only its rent. All ten nullifiers were distinct. The 1.5 SOL line was fully available in its reserve
 after each spend. That line is fixture capacity, separate from the
 actual advance and the sponsor's cost of capital.
 
-For each 3,500,000-lamport service fee with no priority bid, the
-sponsor gets 70,000. The writer gets 210,000 and spends 105,000 on
-signatures for a 21-packet upload. The closer gets 3,220,000, spends
-145,000 on signatures and leaves 1,381,760 in the two marker accounts.
-An exact send locks another 1,381,760 in its publication. The three
-roles retain 486,480 per send or 1,868,240 per exit before setup,
-retries and overhead. The failed attempt reduces the first closer's
-take by 5,000.
+The three sends each cost 3,500,000 lamports. Each full exit instead
+uses a **2,000,000-lamport** quote because the closer no longer funds a
+publication account. This returns 1,500,000 extra lamports to each
+withdrawing user compared with the previous flat quote. The test sets
+no priority bid. A send pays 70,000 to the sponsor, 210,000 to the
+writer and 3,220,000 to the closer. The exit pays 40,000, 120,000 and
+1,840,000. At 21 uploads and 29 closer packets the signature fees are
+105,000 and 145,000. Each spend locks 1,381,760 in markers. A send also
+locks 1,381,760 in its publication. The three roles retain 486,480
+per send or 368,240 per exit before setup, retries and overhead.
 
 | Actual lamports over five spends | Paid exits | Subsidized exits |
 |---|---:|---:|
-| Bob and Carol receive at exit | 82,500,000 | 89,500,000 |
-| Service fees | 17,500,000 | 10,500,000 |
+| Bob and Carol receive at exit | 85,500,000 | 89,500,000 |
+| Service fees | 14,500,000 | 10,500,000 |
 | Signature fees including stale retry | 1,255,000 | 1,250,000 |
 | Durable account balances | 11,054,080 | 11,054,080 |
-| Operator margin | +5,190,920 | −1,804,080 |
+| Operator margin | +2,190,920 | −1,804,080 |
 
 The paid route covers these measured costs for each operator. The
-sponsor retains 350,000, the writer 525,000 and the closer 4,315,920.
+sponsor retains 290,000, the writer 345,000 and the closer 1,555,920.
 The table excludes setup, priority bidding, the cost of capital,
 off-chain work and further failures. This one successful sequence
 cannot establish profitable service under arbitrary inclusion delays
@@ -168,10 +169,12 @@ replacement market, guaranteed inclusion or a general coin selector.
 Use `RowExitQuote::covers([capital, upload, finish], min_net)` before
 issuing the quote. Supply costs in lamports, including the desired
 allowance for capital, storage, priority fees, retries and work. The
-fixture tests 5,000 for capital, 105,000 for 21 signatures and 3,076,080
-for the legacy three-output account budget and 30 closer signatures. The 3,500,000 quote
-passes with a net floor of gross minus 3,500,000. Raising that floor by
-one lamport or raising the closer cost to 3,220,001 refuses the quote.
+fixture sets cost caps of 40,000 for capital, 120,000 for writing and
+1,700,000 for completion. The closer cap covers both markers and 30
+signatures plus 168,240 for overhead. The SDK selects the smallest
+robust quote from the interval, 2,000,000. Raising the requested net
+floor by one lamport or raising the closer cap to 1,840,001 makes this
+offer ineligible. These are illustrative operator terms.
 
 The [interval calculation](../../dreggference/crates/dreggference-sdk/src/pool_tab/row/market.rs)
 takes the robust service minimum and caps the price at gross minus the

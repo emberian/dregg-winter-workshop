@@ -69,3 +69,18 @@ a 12,000 note and the worker gets nothing despite holding a valid tick.
 The timeout branch checks recovery without withdrawing. The test prints
 close and exit costs separately. Registration, funding and deliberate
 failures are outside the close cost.
+
+## Measured in the combined local run
+
+| Operation | Signed v1 packets | Signed bytes | Total CU | Peak CU | Signature fees |
+|---|---:|---:|---:|---:|---:|
+| Collect five ticks | 1 | 1,904 | 378,297 | 378,297 | 5,000 |
+| Alternative timeout | 1 | 1,904 | 232,960 | 232,960 | 5,000 |
+| Worker withdrawal | 83 | 292,670 | 30,681,188 | 1,086,452 | 415,000 |
+| Buyer withdrawal | 81 | 284,745 | 30,523,174 | 1,065,870 | 405,000 |
+
+The public collection and both private exits used 165 packets and
+61,582,659 CU. The 1,422,400-lamport close marker remains. Both
+terminal choices fit one packet without a proof stage or key lookup.
+The subsequent exits required the banked D12 verifier. A rerun can
+change PDA bump costs, proof bytes and packet counts.
