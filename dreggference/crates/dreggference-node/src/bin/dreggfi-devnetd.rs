@@ -450,6 +450,8 @@ struct PersistedPaywordChannel {
     max_ticks: u32,
     unit_price: u64,
     last_consumed_tick: u32,
+    #[serde(default)]
+    last_consumed_preimage_hex: Option<String>,
 }
 
 /// Persisted funded Flappy DREGGon bounty escrow settled via Law #1 Lean-SLBC `FDRP0002` proof
@@ -5023,7 +5025,12 @@ fn handle_payword_open(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
         );
     }
     let key = (tab_id, allowance_id);
-    if st.payword_tabs.contains_key(&key) {
+    // Keep legacy consumed IDs reserved even when their checkpoint is unavailable.
+    let tab_hex = hex_encode(&tab_id);
+    let allow_hex = hex_encode(&allowance_id);
+    if st.payword_tabs.contains_key(&key) || st.ledger.payword_channels.iter()
+        .any(|c| c.tab_id_hex == tab_hex && c.allowance_id_hex == allow_hex)
+    {
         return (409, json!({"error": "PayWord channel already registered"}));
     }
     let verifier = match TabTickVerifier::new(
@@ -5062,8 +5069,11 @@ fn handle_payword_open(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
         max_ticks,
         unit_price,
         last_consumed_tick: 0,
+        last_consumed_preimage_hex: None,
     });
     if let Err(e) = st.save_ledger() {
+        st.ledger.payword_channels.pop();
+        st.payword_tabs.remove(&key);
         return (500, json!({"error": format!("persist PayWord channel failed: {e}")}));
     }
     (
@@ -5169,7 +5179,7 @@ fn handle_payword_inference(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u
 
     let mut st = state.lock().unwrap();
     let key = (tab_id, allowance_id);
-    let Some(tab) = st.payword_tabs.get_mut(&key) else {
+    let Some(tab) = st.payword_tabs.get(&key) else {
         return (
             404,
             json!({"error": "unknown PayWord channel; open an anchored channel via POST /v1/payword/open first"}),
@@ -5183,8 +5193,9 @@ fn handle_payword_inference(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u
     {
         return (400, json!({"error": "PayWord channel parameters or ownerRoot5 do not match funded anchor"}));
     }
-    let verified_tick = match tab.verifier.verify_tick(&frame) {
-        Ok(t) => t,
+    let mut next = tab.verifier;
+    let verified_tick = match next.verify_tick(&frame) {
+        Ok(_) => next.highest_tick(),
         Err(e) => {
             return (
                 400,
@@ -5200,18 +5211,6 @@ fn handle_payword_inference(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u
     let funding_note_cm = tab.funding_note_cm;
     let tab_hex = hex_encode(&tab_id);
     let allow_hex = hex_encode(&allowance_id);
-    if let Some(persisted) = st
-        .ledger
-        .payword_channels
-        .iter_mut()
-        .find(|c| c.tab_id_hex == tab_hex && c.allowance_id_hex == allow_hex)
-    {
-        persisted.last_consumed_tick = verified_tick;
-    }
-    if let Err(e) = st.save_ledger() {
-        return (500, json!({"error": format!("persist consumed PayWord tick failed: {e}")}));
-    }
-
     let (token_output, mut receipt, receipt_verified) =
         match st
             .stapled_model
@@ -5220,6 +5219,20 @@ fn handle_payword_inference(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u
             Ok(v) => v,
             Err(e) => return (500, json!({"error": format!("stapled inference failed: {e}")})),
         };
+    let Some(index) = st.ledger.payword_channels.iter()
+        .position(|c| c.tab_id_hex == tab_hex && c.allowance_id_hex == allow_hex)
+    else {
+        return (500, json!({"error": "missing PayWord checkpoint"}));
+    };
+    let persisted = &mut st.ledger.payword_channels[index];
+    let previous = persisted.clone();
+    persisted.last_consumed_tick = verified_tick;
+    persisted.last_consumed_preimage_hex = Some(hex_encode(&next.highest_preimage()));
+    if let Err(e) = st.save_ledger() {
+        st.ledger.payword_channels[index] = previous;
+        return (500, json!({"error": format!("persist consumed PayWord tick failed: {e}")}));
+    }
+    st.payword_tabs.get_mut(&(tab_id, allowance_id)).unwrap().verifier = next;
     if let Some(obj) = receipt.as_object_mut() {
         obj.insert("accrued_payout".into(), json!(accrued_payout.to_string()));
         obj.insert("tab_id".into(), json!(tab_hex));
@@ -7777,7 +7790,14 @@ fn rebuild_state_from_ledger(
         let chain_id = hex_decode_fixed::<32>(&ch.chain_id_hex)?;
         let owner_root = hex_decode_fixed::<32>(&ch.owner_root_hex)?;
         let funding_note_cm = hex_decode_fixed::<32>(&ch.funding_note_cm_hex)?;
-        let verifier = TabTickVerifier::new(
+        let checkpoint = match &ch.last_consumed_preimage_hex {
+            Some(hex) => hex_decode_fixed::<32>(hex)?,
+            None if ch.last_consumed_tick == 0 => pay_root,
+            // Old ledgers kept only a delta. Retire this channel without
+            // blocking unrelated channels or starting it again at zero.
+            None => continue,
+        };
+        let verifier = TabTickVerifier::resume(
             tab_id,
             allowance_id,
             chain_id,
@@ -7785,6 +7805,8 @@ fn rebuild_state_from_ledger(
             ch.max_ticks,
             ch.unit_price,
             64,
+            ch.last_consumed_tick,
+            checkpoint,
         )
         .map_err(|e| format!("replay PayWord verifier: {e:?}"))?;
         payword_tabs.insert(
@@ -10024,27 +10046,37 @@ mod tests {
             "spoofed model name must be rejected"
         );
         // Honest toy model succeeds & exports real sumcheck round polynomials.
-        let ai_ok = http_json(
-            &agent,
-            "POST",
-            &format!("{base}/v1/payword/inference"),
-            Some(json!({
-                "tick_frame": BASE64.encode(tick1_frame.to_wire_bytes()),
-                "tick": 1,
-                "tab_id": hex_encode(&tab_id),
-                "allowance_id": hex_encode(&allow_id),
-                "pay_root": hex_encode(&pay_root),
-                "chain_id": hex_encode(&pool_scope),
-                "max_ticks": 16,
-                "unit_price": "1000",
-                "ownerRoot5": hex_encode(&alice_desc.owner_root),
-                "model": TOY_AI_MODEL_NAME,
-                "prompt": "hello",
-            })),
-        )
-        .unwrap();
-        assert_eq!(ai_ok["receipt_verified"], json!(true));
-        assert!(ai_ok["receipt"]["sumcheck_round_polys"].is_array());
+        for tick in 1..=2 {
+            let frame = TabTickFrame {
+                tick,
+                preimage: payword_iterate(&tab_id, &pool_scope, pw_seed, 16 - tick),
+                ..tick1_frame
+            };
+            let ai_ok = http_json(
+                &agent,
+                "POST",
+                &format!("{base}/v1/payword/inference"),
+                Some(json!({
+                    "tick_frame": BASE64.encode(frame.to_wire_bytes()),
+                    "tick": tick,
+                    "tab_id": hex_encode(&tab_id),
+                    "allowance_id": hex_encode(&allow_id),
+                    "pay_root": hex_encode(&pay_root),
+                    "chain_id": hex_encode(&pool_scope),
+                    "max_ticks": 16,
+                    "unit_price": "1000",
+                    "ownerRoot5": hex_encode(&alice_desc.owner_root),
+                    "model": TOY_AI_MODEL_NAME,
+                    "prompt": "hello",
+                })),
+            )
+            .unwrap();
+            assert_eq!(ai_ok["receipt_verified"], json!(true));
+            assert!(ai_ok["receipt"]["sumcheck_round_polys"].is_array());
+            assert_eq!(ai_ok["tick"], json!(tick));
+            assert_eq!(ai_ok["receipt"]["tick"], json!(tick));
+            assert_eq!(ai_ok["accrued_payout"], json!((tick * 1000).to_string()));
+        }
         // Replay of tick 1 rejected!
         assert!(
             http_json(
@@ -10084,8 +10116,14 @@ mod tests {
             rebuild_state_from_ledger(&cfg_clone, &reloaded_ledger, &mut reloaded_onion).unwrap();
         assert_eq!(hex_encode(&reloaded.bad_gap.root()), expected_bad_gap_root);
         assert!(reloaded.fiat_replay_guard.check_fresh(&sid, &tid).is_err());
-        assert!(reloaded.payword_tabs.contains_key(&(tab_id, allow_id)));
+        assert_eq!(reloaded.payword_tabs[&(tab_id, allow_id)].verifier.highest_tick(), 2);
         assert!(!reloaded_onion.export_worker_replay_entries().is_empty());
+        let mut legacy = reloaded_ledger.clone();
+        legacy.payword_channels[0].last_consumed_preimage_hex = None;
+        let retired = rebuild_state_from_ledger(
+            &cfg_clone, &legacy, &mut OnionBlindRelayerIngress::new(778),
+        ).unwrap();
+        assert!(!retired.payword_tabs.contains_key(&(tab_id, allow_id)));
         check_pool5_mirror_parity(&onchain, &reloaded.tree).unwrap();
         assert_eq!(reloaded.spine.tree.len(), 5);
         assert_eq!(reloaded.spine.tree.root(), state.lock().unwrap().spine.tree.root());
