@@ -204,6 +204,19 @@ fn q_i128(v: f64, frac: u32) -> i128 {
     (v * (1u128 << frac) as f64).round() as i128
 }
 
+/// Upper-triangular coordinates dual under the squared dot product:
+/// store k_i k_j once and read with (2 - δ_ij) q_i q_j. Rounding √2
+/// separately on both sides breaks orthogonal cancellation. The first
+/// scale applies to every key entry and the query diagonal. The second
+/// applies to query cross terms and all entries of its symmetric derivative.
+/// 3PC already scaled q,k. Two seats fold the residual 1/hd into this
+/// unit and the public shift. Neither path changes its fractional bits.
+#[inline]
+fn retention_scales(inv_hd_ratio: f64) -> (i128, (u64, u64), (u64, u64)) {
+    let unit = q_i128(inv_hd_ratio, ALG_FRAC);
+    (unit, zm_of_i128(unit), zm_of_i128(2 * unit))
+}
+
 #[inline]
 fn deq_f32(v: i128, frac: u32) -> f32 {
     (v as f64 / (1u128 << frac) as f64) as f32
@@ -1056,8 +1069,7 @@ fn run_layer_3pc(
             let cur_len = k_buf.len();
 
             // Local `SPOW_2(q)` (`nk * d2`) and `dot_j` (`cur_len * nk`) (`0` online rounds!).
-            let sqrt2_z = zm_of_i128(q_i128(std::f64::consts::SQRT_2, ALG_FRAC));
-            let sc_z = zm_of_i128(1i128 << ALG_FRAC);
+            let (_, sc_z, two_sc_z) = retention_scales(1.0);
             let mut r_qq_cl = if me == d { Some(Vec::with_capacity(*nk * *d2)) } else { None };
             if let (Some(rq), Some(ref mut dst)) = (&rq_12_cl, &mut r_qq_cl) {
                 for kh in 0..*nk {
@@ -1108,7 +1120,6 @@ fn run_layer_3pc(
                 let mut phi_q_m = vec![((0u64, 0u64), (0u64, 0u64)); *nk * *d2];
                 let qh = qh_12.as_ref().unwrap();
                 let mut pub_vals = vec![(0u64, 0u64); *nk * *d2];
-                let two_sc_z = zm_of_i128(2i128 << ALG_FRAC);
                 for kh in 0..*nk {
                     let base = kh * *hd;
                     let mut idx = kh * *d2;
@@ -1127,22 +1138,22 @@ fn run_layer_3pc(
                         idx += 1;
                         for j in (i + 1)..*hd {
                             let qj = zm_of_i128(qh[base + j]);
-                            let qi_s2 = zm_mul(qi, sqrt2_z);
-                            let qj_s2 = zm_mul(qj, sqrt2_z);
-                            pub_vals[idx] = zm_mul(qi_s2, qj);
+                            let qi_twice = zm_mul(qi, two_sc_z);
+                            let qj_twice = zm_mul(qj, two_sc_z);
+                            pub_vals[idx] = zm_mul(qi_twice, qj);
                             phi_q_v[idx] = ZmExt2::sub(
                                 ZmExt2::sub(
-                                    ZmExt2::mul(r_qq_aw.v[idx], sqrt2_z),
-                                    ZmExt2::mul(rq_12_aw.v[base + j], qi_s2),
+                                    ZmExt2::mul(r_qq_aw.v[idx], two_sc_z),
+                                    ZmExt2::mul(rq_12_aw.v[base + j], qi_twice),
                                 ),
-                                ZmExt2::mul(rq_12_aw.v[base + i], qj_s2),
+                                ZmExt2::mul(rq_12_aw.v[base + i], qj_twice),
                             );
                             phi_q_m[idx] = ZmExt2::mac_sub(
                                 ZmExt2::mac_sub(
-                                    ZmExt2::mac_scale(sqrt2_z, r_qq_aw.m[idx]),
-                                    ZmExt2::mac_scale(qi_s2, rq_12_aw.m[base + j]),
+                                    ZmExt2::mac_scale(two_sc_z, r_qq_aw.m[idx]),
+                                    ZmExt2::mac_scale(qi_twice, rq_12_aw.m[base + j]),
                                 ),
-                                ZmExt2::mac_scale(qj_s2, rq_12_aw.m[base + i]),
+                                ZmExt2::mac_scale(qj_twice, rq_12_aw.m[base + i]),
                             );
                             idx += 1;
                         }
@@ -1226,24 +1237,15 @@ fn run_layer_3pc(
             // Eliminate the 29.2 GB/token `r_s_rz` + `r_phi_rz` outer-product tensors by collapsing
             // `y_state = <S_old, phi_q>` (`vdim` elements at `2^48`) BEFORE Mixer Exchange 2 (`0` extra rounds)!
             let y_state_48_opt: Option<Aw<ZmExt2>> = if *flushes > 0 {
-                let two_sc_z = zm_of_i128(2i128 << ALG_FRAC);
-                // Precompute symmetric index table `pair_idx[m * h_dim + n] = (d_i, scale_z)`:
-                let mut pair_meta = vec![(0usize, (0u64, 0u64)); h_dim * h_dim];
-                let mut d_cur = 0usize;
-                for m_i in 0..h_dim {
-                    pair_meta[m_i * h_dim + m_i] = (d_cur, two_sc_z);
-                    d_cur += 1;
-                    for n_i in (m_i + 1)..h_dim {
-                        pair_meta[m_i * h_dim + n_i] = (d_cur, sqrt2_z);
-                        pair_meta[n_i * h_dim + m_i] = (d_cur, sqrt2_z);
-                        d_cur += 1;
-                    }
-                }
+                // The derivative of qᵀ S q uses 2 S everywhere, including
+                // the diagonal. The quadratic term counts each diagonal once.
+                let mut pair_idx = vec![0usize; h_dim * h_dim];
                 let mut d2_scales = Vec::with_capacity(d2_len);
-                for m_i in 0..h_dim {
-                    d2_scales.push(sc_z);
-                    for _ in (m_i + 1)..h_dim {
-                        d2_scales.push(sqrt2_z);
+                for i in 0..h_dim {
+                    for j in i..h_dim {
+                        pair_idx[i * h_dim + j] = d2_scales.len();
+                        pair_idx[j * h_dim + i] = d2_scales.len();
+                        d2_scales.push(if i == j { sc_z } else { two_sc_z });
                     }
                 }
 
@@ -1280,9 +1282,9 @@ fn run_layer_3pc(
 
                         for m_i in 0..h_dim {
                             for n_i in 0..h_dim {
-                                let (d_idx, sc_mn) = pair_meta[m_i * h_dim + n_i];
-                                mrs_lhs_aw.v.push(ZmExt2::mul(rs_row_aw.v[d_idx], sc_mn));
-                                mrs_lhs_aw.m.push(ZmExt2::mac_scale(sc_mn, rs_row_aw.m[d_idx]));
+                                let d_idx = pair_idx[m_i * h_dim + n_i];
+                                mrs_lhs_aw.v.push(ZmExt2::mul(rs_row_aw.v[d_idx], two_sc_z));
+                                mrs_lhs_aw.m.push(ZmExt2::mac_scale(two_sc_z, rs_row_aw.m[d_idx]));
                             }
                             rq_rhs_aw.extend(&rq_kh_aw);
                         }
@@ -1303,8 +1305,8 @@ fn run_layer_3pc(
                             for m_i in 0..h_dim {
                                 let mut acc_sq = (0u64, 0u64);
                                 for n_i in 0..h_dim {
-                                    let (d_idx, sc_mn) = pair_meta[m_i * h_dim + n_i];
-                                    let lhs_v = zm_mul(zm_of_i128(rs_row[d_idx]), sc_mn);
+                                    let d_idx = pair_idx[m_i * h_dim + n_i];
+                                    let lhs_v = zm_mul(zm_of_i128(rs_row[d_idx]), two_sc_z);
                                     let rhs_v = zm_of_i128(rq_kh[n_i]);
                                     acc_sq = zm_add(acc_sq, zm_mul(lhs_v, rhs_v));
                                     mrs_lhs_cl.as_mut().unwrap().push(lhs_v);
@@ -1334,7 +1336,7 @@ fn run_layer_3pc(
                             phi_pub.push(zm_mul(zm_mul(qm, qm), sc_z));
                             for n_i in (m_i + 1)..h_dim {
                                 let qn = zm_of_i128(qh_kh[n_i]);
-                                phi_pub.push(zm_mul(zm_mul(qm, sqrt2_z), qn));
+                                phi_pub.push(zm_mul(zm_mul(qm, two_sc_z), qn));
                             }
                         }
                         for i in 0..h_dim {
@@ -1568,13 +1570,9 @@ fn run_layer_3pc(
                     for kh in 0..*nk {
                         let base = kh * h_dim;
                         for a_i in 0..h_dim {
-                            rk_lhs_aw.v.push(ZmExt2::mul(rkj_aw.v[base + a_i], sc_z));
-                            rk_lhs_aw.m.push(ZmExt2::mac_scale(sc_z, rkj_aw.m[base + a_i]));
-                            rk_rhs_aw.v.push(rkj_aw.v[base + a_i]);
-                            rk_rhs_aw.m.push(rkj_aw.m[base + a_i]);
-                            for b_i in (a_i + 1)..h_dim {
-                                rk_lhs_aw.v.push(ZmExt2::mul(rkj_aw.v[base + a_i], sqrt2_z));
-                                rk_lhs_aw.m.push(ZmExt2::mac_scale(sqrt2_z, rkj_aw.m[base + a_i]));
+                            for b_i in a_i..h_dim {
+                                rk_lhs_aw.v.push(ZmExt2::mul(rkj_aw.v[base + a_i], sc_z));
+                                rk_lhs_aw.m.push(ZmExt2::mac_scale(sc_z, rkj_aw.m[base + a_i]));
                                 rk_rhs_aw.v.push(rkj_aw.v[base + b_i]);
                                 rk_rhs_aw.m.push(rkj_aw.m[base + b_i]);
                             }
@@ -1583,15 +1581,11 @@ fn run_layer_3pc(
                             let rkj = &k_buf[j_idx].2.as_ref().unwrap()[base..base + h_dim];
                             for a_i in 0..h_dim {
                                 let rka = zm_of_i128(rkj[a_i]);
-                                let l_d = zm_mul(rka, sc_z);
-                                r_k2_all_cl.as_mut().unwrap().push(zm_mul(l_d, rka));
-                                rk_lhs_cl.as_mut().unwrap().push(l_d);
-                                rk_rhs_cl.as_mut().unwrap().push(rka);
-                                for b_i in (a_i + 1)..h_dim {
-                                    let rkb = zm_of_i128(rkj[b_i]);
-                                    let l_o = zm_mul(rka, sqrt2_z);
-                                    r_k2_all_cl.as_mut().unwrap().push(zm_mul(l_o, rkb));
-                                    rk_lhs_cl.as_mut().unwrap().push(l_o);
+                                let lhs = zm_mul(rka, sc_z);
+                                for &rk in &rkj[a_i..] {
+                                    let rkb = zm_of_i128(rk);
+                                    r_k2_all_cl.as_mut().unwrap().push(zm_mul(lhs, rkb));
+                                    rk_lhs_cl.as_mut().unwrap().push(lhs);
                                     rk_rhs_cl.as_mut().unwrap().push(rkb);
                                 }
                             }
@@ -1726,7 +1720,6 @@ fn run_layer_3pc(
                             let khz: Vec<(u64, u64)> = khj.iter().map(|&v| zm_of_i128(v)).collect();
                             let vhz: Vec<(u64, u64)> = vhj.iter().map(|&v| zm_of_i128(v)).collect();
                             let sc_g = zm_mul(sc_z, gj);
-                            let s2_g = zm_mul(sqrt2_z, gj);
                             let mut pub_s = vec![(0u64, 0u64); head_state_len];
                             let mut sv = vec![(0u64, 0u64); head_state_len];
                             let mut sm = vec![((0u64, 0u64), (0u64, 0u64)); head_state_len];
@@ -1753,15 +1746,15 @@ fn run_layer_3pc(
                                     d_i += 1;
                                     for b_i in (a_i + 1)..h_dim {
                                         let kb = khz[b_i];
-                                        let kakb_g = zm_mul(zm_mul(ka, kb), s2_g);
+                                        let kakb_g = zm_mul(zm_mul(ka, kb), sc_g);
                                         let flat = i * d2_len + d_i;
                                         pub_s[flat] = zm_mul(vhi, kakb_g);
                                         let c_rv = zm_neg(kakb_g);
-                                        let c_rkb = zm_neg(zm_mul(zm_mul(vhi, ka), s2_g));
-                                        let c_rka = zm_neg(zm_mul(zm_mul(vhi, kb), s2_g));
+                                        let c_rkb = zm_neg(zm_mul(zm_mul(vhi, ka), sc_g));
+                                        let c_rka = zm_neg(zm_mul(zm_mul(vhi, kb), sc_g));
                                         let c_k2 = zm_mul(vhi, gj);
-                                        let c_vkb = zm_mul(ka, s2_g);
-                                        let c_vka = zm_mul(kb, s2_g);
+                                        let c_vkb = zm_mul(ka, sc_g);
+                                        let c_vka = zm_mul(kb, sc_g);
                                         sv[flat] = ZmExt2::add(
                                             ZmExt2::add(
                                                 ZmExt2::mul(rvj_aw.v[h * h_dim + i], c_rv),
@@ -5085,11 +5078,7 @@ fn run_algebraic3_2seat_mpc_unopened_seeded(
 
                                 // Assemble `packed_mid`: `[phi_q (if flushes>0) || dot_j || v_scaled || z]`
                                 // ALL aligned to `shift_mid = 4 * ALG_FRAC + log_hd` (`-> 2^{ALG_FRAC}`) in ONE online exchange!
-                                let sqrt2_q = q_i128(std::f64::consts::SQRT_2 * inv_hd_ratio, ALG_FRAC);
-                                let sc_one = q_i128(inv_hd_ratio, ALG_FRAC);
-                                let sqrt2_z = zm_of_i128(sqrt2_q);
-                                let sc_z = zm_of_i128(sc_one);
-                                let two_sc_z = zm_of_i128(2 * sc_one);
+                                let (sc_one, sc_z, two_sc_z) = retention_scales(inv_hd_ratio);
                                 let shift_mid = 4 * ALG_FRAC + log_hd;
                                 let n_dots = cur_len * *nk;
                                 let mut packed_mid = Vec::with_capacity(spow_cnt + n_dots + 2 * vdim);
@@ -5107,13 +5096,13 @@ fn run_algebraic3_2seat_mpc_unopened_seeded(
                                             idx += 1;
                                             for j in (i + 1)..*hd {
                                                 let qj = zm_of_i128(qh_24[base + j]);
-                                                let qi_s2 = zm_mul(qi, sqrt2_z);
-                                                let qj_s2 = zm_mul(qj, sqrt2_z);
+                                                let qi_twice = zm_mul(qi, two_sc_z);
+                                                let qj_twice = zm_mul(qj, two_sc_z);
                                                 packed_mid.push(
-                                                    node.public_elem_zm(zm_mul(qi_s2, qj))
-                                                        .sub(rq_sh_24[base + j].scale_zm(qi_s2))
-                                                        .sub(rq_sh_24[base + i].scale_zm(qj_s2))
-                                                        .add(r_qq_sh[idx].scale_zm(sqrt2_z)),
+                                                    node.public_elem_zm(zm_mul(qi_twice, qj))
+                                                        .sub(rq_sh_24[base + j].scale_zm(qi_twice))
+                                                        .sub(rq_sh_24[base + i].scale_zm(qj_twice))
+                                                        .add(r_qq_sh[idx].scale_zm(two_sc_z)),
                                                 );
                                                 idx += 1;
                                             }
@@ -5294,18 +5283,7 @@ fn run_algebraic3_2seat_mpc_unopened_seeded(
                                         }
                                     }
                                     let kk_raw = node.beaver_mul_online(&kk_a, &kk_b)?;
-                                    let mut spk_60 = Vec::with_capacity(w_c * *nk * *d2);
-                                    let mut idx = 0usize;
-                                    for _ in 0..(w_c * *nk) {
-                                        for a_i in 0..*hd {
-                                            spk_60.push(kk_raw[idx].scale_i128(sc_one));
-                                            idx += 1;
-                                            for _ in (a_i + 1)..*hd {
-                                                spk_60.push(kk_raw[idx].scale_i128(sqrt2_q));
-                                                idx += 1;
-                                            }
-                                        }
-                                    }
+                                    let spk_60: Vec<_> = kk_raw.iter().map(|x| x.scale_i128(sc_one)).collect();
                                     let (spk_hat, r_spk_sh, _) = node.open_trunc_masked(&spk_60, shift_mid, false)?;
                                     let spk_12: Vec<Auth2Elem> = (0..spk_hat.len())
                                         .map(|s_i| node.public_elem(spk_hat[s_i]).sub(r_spk_sh[s_i]))
@@ -6281,6 +6259,35 @@ mod tests {
             matches!(err_2pc_dig, Err(Algebraic2SeatError::MacCheckFailed { .. })),
             "corrupt 2-seat verify digest MUST trigger MacCheckFailed, got {err_2pc_dig:?}"
         );
+    }
+
+    #[test]
+    fn dual_retention_matches_squared_dot_before_truncation() {
+        // Width 4 from the rollover fixture below, plus the actual 2B head width.
+        // In the first pair the former rounded √2 on both sides gave −4417.
+        for hd in [4usize, 128] {
+            let shift = 4 * ALG_FRAC + hd.trailing_zeros();
+            let (unit, one, two) = retention_scales(((1usize << hd.trailing_zeros()) as f64) / hd as f64);
+            assert_eq!(retention_scales(1.0), (unit, one, two));
+            // For |Q24 projection| <= 1, the larger query coefficient fits
+            // the existing two-seat truncation bound even before division by hd.
+            let (bias, _) = trunc_bits_for_shift(shift);
+            assert!((2 * unit) << (4 * ALG_FRAC) < (1i128 << (bias - 1)));
+            for orthogonal in [true, false] {
+                let q: Vec<i128> = (0..hd).map(|i| if orthogonal { i128::from(i < 2) } else { i as i128 % 11 - 5 }).collect();
+                let k: Vec<i128> = (0..hd).map(|i| if orthogonal { [1, -1, 0][i.min(2)] } else { i as i128 % 7 - 2 }).collect();
+                let dot: i128 = q.iter().zip(&k).map(|(a, b)| a * b).sum();
+                let mut read = zm_of_i128(0);
+                for i in 0..hd {
+                    for j in i..hd {
+                        let key = zm_mul(zm_of_i128(k[i] * k[j]), one);
+                        let query = zm_mul(zm_of_i128(q[i] * q[j]), if i == j { one } else { two });
+                        read = zm_add(read, zm_mul(key, query));
+                    }
+                }
+                assert_eq!(read, zm_of_i128(dot * dot * unit * unit));
+            }
+        }
     }
 
     #[test]
