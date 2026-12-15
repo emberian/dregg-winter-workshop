@@ -453,7 +453,6 @@ def compare_browser(root, previous):
     import p3_native_air as air
     import p3_native_pcs as pcs
     from p3_decision import solc
-    from row_effects import word
 
     with local_osaka() as rpc:
         send = transaction_sender(rpc)
@@ -466,11 +465,11 @@ def compare_browser(root, previous):
 
         regular = deploy((root/"P3NativeRegular.init.bin").read_bytes())
         ordinary = deploy((root/"P3NativeOrdinary.init.bin").read_bytes())
-        engines = [deploy(previous.read_bytes()), deploy(solc(source(True),air.COMPILER))]
+        engines = [deploy(previous.read_bytes()), deploy(solc(source(True),Path.home() / "Library/Application Support/svm/0.8.30/solc-0.8.30"))]
         for rate in (5,8):
             profile = pcs.PROFILES[rate]
             key = air.key(profile,True)
-            verifier = deploy(air.compile_air(profile,True) + word(int(regular,16)) + word(int(ordinary,16)))
+            verifier = deploy(air.compile_air(profile,True,regular,ordinary))
             for leg in ("transfer","withdraw"):
                 path = root/f"export{rate}"/leg
                 assert (path/"program.bin").read_bytes()==key

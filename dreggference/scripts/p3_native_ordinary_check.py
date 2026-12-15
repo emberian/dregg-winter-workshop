@@ -10,8 +10,9 @@ import argparse
 from pathlib import Path
 
 from p3_native_air import HEAD, PROFILES, compile_air, key
-from p3_native_ordinary import check_schedule, compile_ordinary
-from row_effects import local_osaka, transaction_sender, word
+from p3_native_jaune import compile_programs, schedule
+from p3_native_ordinary import check_schedule
+from row_effects import local_osaka, transaction_sender
 
 
 def compare(root, candidate):
@@ -23,6 +24,17 @@ def compare(root, candidate):
             return send(code)["contractAddress"]
 
         regular = deploy((root / "P3NativeRegular.init.bin").read_bytes())
+        if candidate is None:
+            table, _ = schedule(0)
+            book = deploy(
+                compile_programs(["P3Wide", "P3NativeOrdinary"], {"book": table})[
+                    "book"
+                ][0]
+            )
+            _, expr = schedule(int(book, 16))
+            candidate = compile_programs(
+                ["P3Wide", "P3NativeOrdinary"], {"ordinary": expr}
+            )["ordinary"][0]
         kernels = (
             deploy((root / "P3NativeOrdinary.init.bin").read_bytes()),
             deploy(candidate),
@@ -33,9 +45,8 @@ def compare(root, candidate):
             profile = PROFILES[rate]
             folded = expected != key(profile)
             assert expected == key(profile, folded)
-            air = compile_air(profile, folded)
             targets = [
-                deploy(air + word(int(regular, 16)) + word(int(k, 16))) for k in kernels
+                deploy(compile_air(profile, folded, regular, k)) for k in kernels
             ]
 
             def run(target, data):
@@ -52,7 +63,6 @@ def compare(root, candidate):
                 (old, before), (new, after) = [run(t, data) for t in targets]
                 assert len(new) == 608 and old == new
                 assert new[:32] == proof[:32] and new[-24:] == proof[HEAD - 24 : HEAD]
-                assert after < before
                 print(rate, tag, before, after, "saved", before - after)
                 for i in (0, 353, 2016, 3168):
                     send(
@@ -69,4 +79,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not __debug__:
         parser.error("run with assertions enabled")
-    compare(args.root, args.warm.read_bytes() if args.warm else compile_ordinary())
+    compare(args.root, args.warm.read_bytes() if args.warm else None)

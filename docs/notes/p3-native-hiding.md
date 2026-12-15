@@ -64,6 +64,26 @@ A raw Merkle commitment can reveal data through guesses even when the opened alg
 
 At a conditioned high position the stronger high measurement already fixes all its low readings. At an unconditioned high position, allow a general E preserving the second fold, then use the preceding wire correction. For the base tree the first four corresponding low positions per group remain available. Varying them while restoring the first fold through the other twelve positions leaves 4 × 64 = 256 free bits in that row, even after restoring the wire. For the second tree each of the 16 first-fold outputs can vary over F, subject to the one F-valued second fold. The wire correction leaves these outputs unchanged. The third tree is already fixed. These arguments concern a hidden row taken individually before observing hashes. They do not establish that every hidden row is simultaneously uniform after disclosing hashes.
 
+## Optional check before releasing a packet
+
+The native test is now a library called by an optional wallet build. Add
+`--rank-check` to `scripts/check-direct-p3-payment` while building a new
+wallet. It replays the proposed public transcript, checks the low and high
+projection ranks, the endpoint determinant, the 8,256-bit wiring rank and
+the unused high-point condition. A refusal returns an error before proof
+bytes leave WASM. It does not retry automatically.
+
+On the recorded rate-5 Chrome payment and withdrawal, the option increased
+proving time from roughly 1.23 seconds to 18.53 and 18.61 seconds. Both
+checked packets settled through the all-Lean verifier. Native replay of two
+public packets took 0.79 and 0.70 seconds and matched the independent Python
+challenge tape. Deliberately degenerate gate, high and low challenges were
+refused. The browser cost keeps this check opt-in for the experiment.
+
+A successful sufficient rank screen has the conditioning described above.
+It does not supply a Fiat–Shamir simulator or a joint privacy proof. A
+failed screen need not mean that a real disclosure exists.
+
 ## Remaining obligations
 
 The translated witness generally changes the Merkle roots, hence real Fiat–Shamir draws. Externally fixed coins are not the conditional distribution obtained by fixing the output of a hash on the witness. The test does not prove a simulator for the hash transcript, a bound on bad tapes or an adaptive or quantum random-oracle reduction. It also omits the cost of fresh entropy, seed compromise and rollback, side channels, memory clearing, user metadata and availability. An entropy statement about individual unobserved leaves is only an ingredient in a random-oracle proof. The rate-8 masked wallet should remain a local experiment. These probes are not enforced at acceptance and a failed sufficient screen alone would not prove an actual disclosure.

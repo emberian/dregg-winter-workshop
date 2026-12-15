@@ -79,7 +79,9 @@ def warm(release):
     )
 
 
-def compile_module(src, name, artifact, kind, libs, dep_roots, *, plan, rate, folded):
+def compile_module(
+    src, name, artifact, kind, libs, dep_roots, *, plan, rate, folded, rank_check=False
+):
     opts = [
         "rustc",
         "--target",
@@ -101,6 +103,8 @@ def compile_module(src, name, artifact, kind, libs, dep_roots, *, plan, rate, fo
         "-o",
         artifact,
     ]
+    if rank_check:
+        opts += ["--cfg", "p3_rank_check"]
     if folded:
         opts += ["--cfg", "p3_folded"]
     if rate == 8:
@@ -119,7 +123,7 @@ def compile_module(src, name, artifact, kind, libs, dep_roots, *, plan, rate, fo
     )
 
 
-def build(folder, release, p3_deps, prover, out, plan, rate, folded):
+def build(folder, release, p3_deps, prover, out, plan, rate, folded, rank_check=False):
     web, wallet = warm(release)
     for name in EXT:
         candidates = list(p3_deps.glob(f"lib{name}-*.rlib"))
@@ -173,6 +177,7 @@ def build(folder, release, p3_deps, prover, out, plan, rate, folded):
         plan=plan,
         rate=rate,
         folded=folded,
+        rank_check=rank_check,
     )
 
     glue = (WEB / "wasm/src/lib.rs").read_text()
@@ -205,6 +210,7 @@ pub unsafe extern "C" fn dw_evm_prove_direct(ptr: *const u8, len: usize) -> i32 
         plan=plan,
         rate=rate,
         folded=folded,
+        rank_check=rank_check,
     )
     with out.open("xb") as output:
         output.write(wasm.read_bytes())
@@ -219,6 +225,11 @@ if __name__ == "__main__":
     cli.add_argument("--rate", type=int, choices=(5, 8), default=5)
     cli.add_argument(
         "--folded", action="store_true", help="Include the folded terminal check"
+    )
+    cli.add_argument(
+        "--rank-check",
+        action="store_true",
+        help="Check fixed-challenge masking ranks before returning proof bytes",
     )
     cli.add_argument("--plan", type=Path, default=os.environ.get("P3_NATIVE_PLAN"))
     cli.add_argument("--out", type=Path, required=True)
@@ -237,4 +248,5 @@ if __name__ == "__main__":
             args.plan.resolve(strict=True),
             args.rate,
             args.folded,
+            args.rank_check,
         )

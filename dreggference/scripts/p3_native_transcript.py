@@ -7,37 +7,12 @@ loopback Osaka Anvil. The fixture directories come from p3_native_pcs.py.
 """
 
 import argparse
-from contextlib import contextmanager
-import os
 from pathlib import Path
-import subprocess
-from tempfile import TemporaryDirectory
-import time
 
-from p3_profile import PROFILES
+from p3_native_jaune import compile_programs
 from p3_native_pcs import WIRE, payload, replay
+from p3_profile import PROFILES
 from row_effects import local_osaka, transaction_sender, word
-
-LEAN = Path(__file__).resolve().parents[1] / "lean"
-MODULE = LEAN / "Dreggference/Evm/P3NativeTranscript.lean"
-
-
-@contextmanager
-def lean_slot(timeout=180):
-    slot = Path("/tmp/dww-jaune-slot")
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            slot.mkdir()
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Lean emission slot busy")
-            time.sleep(1)
-    try:
-        yield
-    finally:
-        slot.rmdir()
 
 
 def emit_all(ring, rates=(5, 8)):
@@ -45,34 +20,9 @@ def emit_all(ring, rates=(5, 8)):
     rates = list(rates)
     if not 0 < addr < 2**160 or not rates or not all(k in PROFILES for k in rates):
         raise ValueError("invalid transcript configuration")
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        script = root / "Transcript.lean"
-        script.write_text(
-            MODULE.read_text()
-            + f"""
-open Dreggference.Evm EvmDsl
-def main (args : List String) : IO Unit := do
-  let out := args.head!
-  for rate in ({rates} : List Nat) do
-    let p := P3NativeTranscript.prog rate {addr}
-    let code ← match p.compile with
-      | .ok data => pure data
-      | .error msg => throw (IO.userError msg)
-    let .ok init := wrapCreationBytecode code | throw (IO.userError "bad creation code")
-    IO.println s!"rate {{rate}}, runtime {{code.size}}, stack {{progMaxStackDepth p}}"
-    IO.FS.writeBinFile s!"{{out}}/transcript-{{rate}}.bin" init
-"""
-        )
-        with lean_slot():
-            subprocess.run(
-                ["lake", "env", "lean", "-j1", "-s65536", "--run", script, root],
-                cwd=LEAN,
-                env=dict(os.environ, DSIG_THREADS="2", LEAN_NUM_THREADS="1"),
-                check=True,
-                timeout=150,
-            )
-        return {r: (root / f"transcript-{r}.bin").read_bytes() for r in rates}
+    specs = {f"rate{r}": f"P3NativeTranscript.prog {r} {addr}" for r in rates}
+    programs = compile_programs(["P3NativeTranscript"], specs)
+    return {r: programs[f"rate{r}"][0] for r in rates}
 
 
 def emit(rate, ring):
@@ -100,7 +50,7 @@ def check(fixtures, ring_init, controls=None):
             return bytes.fromhex(rpc("web3_sha3", "0x" + data.hex())[2:])
 
         def view(address, data):
-            call = dict(to=address, data="0x" + data.hex())
+            call = {"to": address, "data": "0x" + data.hex()}
             return bytes.fromhex(rpc("eth_call", call, "latest")[2:])
 
         for rate, init in emit_all(ring, fixtures).items():

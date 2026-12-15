@@ -4,6 +4,7 @@ containing program.bin, public.bin, proof.bin. No private words are consumed.
 """
 
 import argparse
+import os
 import struct
 import subprocess
 from pathlib import Path
@@ -54,6 +55,14 @@ def main():
     cli.add_argument("--plan", type=Path, required=True)
     cli.add_argument("--rate", type=int, choices=[5, 8], default=5)
     cli.add_argument("--rlib", type=Path)
+    cli.add_argument(
+        "--negative", action="store_true", help="exercise three failed rank conditions"
+    )
+    cli.add_argument(
+        "--compare",
+        action="store_true",
+        help="check against independent Python challenge replay",
+    )
     cli.add_argument("--folded", action="store_true")
     cli.add_argument("--kernel", type=Path)
     args = cli.parse_args()
@@ -65,6 +74,10 @@ def main():
             if not args.rlib:
                 cli.error("--rlib needed when compiling a new checker")
             lib = args.rlib.resolve()
+            deps = ["--extern", f"p3_binary_field={lib}"]
+            for name in ("p3_symmetric", "p3_keccak"):
+                (dependency,) = lib.parent.glob(f"lib{name}-*.rlib")
+                deps.extend(["--extern", f"{name}={dependency}"])
             subprocess.run(
                 [
                     "rustc",
@@ -76,20 +89,30 @@ def main():
                     "-O",
                     "-L",
                     f"dependency={lib.parent}",
-                    "--extern",
-                    f"p3_binary_field={lib}",
-                    Path(__file__).with_suffix(".rs"),
+                    *deps,
+                    Path(__file__).with_name("p3_native_hiding_check.rs"),
                     "-o",
                     exe,
                 ],
                 check=True,
             )
-        plan = args.plan.read_bytes()
+        env = os.environ.copy()
+        for name in ("P3_COMPARE_TRANSCRIPT", "P3_NEGATIVE_RANK"):
+            env.pop(name, None)
+        if args.compare:
+            env["P3_COMPARE_TRANSCRIPT"] = "1"
+        if args.negative:
+            env["P3_NEGATIVE_RANK"] = "1"
         for fixture in args.fixtures:
-            print(fixture, flush=True)
+            reference = (
+                data(fixture, args.plan.read_bytes(), args.rate, args.folded)
+                if args.compare
+                else None
+            )
             subprocess.run(
-                [exe],
-                input=plan + data(fixture, plan, args.rate, args.folded),
+                [exe, args.plan, str(args.rate), "1" if args.folded else "0", fixture],
+                input=reference,
+                env=env,
                 check=True,
             )
 

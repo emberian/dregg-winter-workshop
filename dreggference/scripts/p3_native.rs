@@ -3,6 +3,9 @@
 //! Use the test wallet only. No secret trace bytes are returned.
 #[path = "p3_native_gate.rs"]
 mod p3_native_gate;
+#[cfg(p3_rank_check)]
+#[path = "p3_native_hiding.rs"]
+mod p3_native_hiding;
 #[path = "p3_native_pcs.rs"]
 mod p3_native_pcs;
 #[cfg(p3_folded)]
@@ -173,6 +176,22 @@ pub fn prove(words: &[u64], statement: &[u8; 352], entropy: &[u8; 32]) -> Result
     }
     for tree in &opening.trees {
         proof.extend_from_slice(&tree.siblings);
+    }
+    // Optional local disclosure check. It sees only the proposed public
+    // transcript. It cannot grant payment authority. Never retry with
+    // the same seed or expose any packet on failure.
+    #[cfg(p3_rank_check)]
+    {
+        drop(opening);
+        p3_native_hiding::prepublication(
+            PLAN,
+            &program(),
+            statement,
+            &proof,
+            RATE,
+            cfg!(p3_folded),
+        )
+        .map_err(|_| "mask rank check refused this packet")?;
     }
     Ok(proof)
 }
