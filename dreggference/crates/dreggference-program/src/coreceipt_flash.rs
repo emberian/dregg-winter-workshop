@@ -17,6 +17,7 @@ use dreggference_wire::coreceipt_flash::{
     MAX_MMR_SIBLINGS, SCHEMA_CORECEIPT_FILL_V1, SEED_CORECEIPT_FLASH, ZK_MMR_BYTES, ZK_MMR_MAGIC,
     ZK_MMR_PINNED_VK_OFF,
 };
+use dreggference_wire::pool5::refresh::{split_spend_body, split_rfq_body};
 use dreggference_wire::pool5::{
     pool5_spend_binding, Pool5AssetVault, Pool5Error, Pool5State, POOL5_QUAD_DEPTH,
     POOL5_STATE_LEN, SEED_POOL5, SEED_POOL5_TOKEN_VAULT, SEED_POOL5_VAULT,
@@ -41,6 +42,8 @@ use crate::cpi::{
     writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
 use crate::processor::{check_bump, load_config, require_program_owned, verify_token_account};
+
+pub(crate) mod pool5_short;
 
 #[inline]
 fn cerr(e: CoReceiptFlashError) -> ProgramError {
@@ -69,20 +72,30 @@ struct Pool5Meta {
     min_security_tier: u8,
 }
 
-#[inline(never)]
+#[inline]
 fn load_pool5_meta(
     account: &AccountView,
     program_id: &Address,
     check_root: Option<&[u8; 32]>,
 ) -> Result<Pool5Meta, ProgramError> {
+    match check_root {
+        Some(root) => load_pool5_meta_with_prefix(account, program_id, &[(root, &[])]),
+        None => load_pool5_meta_with_prefix(account, program_id, &[]),
+    }
+}
+
+#[inline(never)]
+fn load_pool5_meta_with_prefix(
+    account: &AccountView,
+    program_id: &Address,
+    roots: &[(&[u8; 32], &[u8])],
+) -> Result<Pool5Meta, ProgramError> {
     require_program_owned(account, program_id)?;
     let data = account.try_borrow()?;
     let pool = Pool5State::load(&*data).ok_or(err(DreggError::Pool5Invalid))?;
     check_bump(account, program_id, &[SEED_POOL5, pool.pool_id()], pool.bump())?;
-    if let Some(root) = check_root {
-        if !pool.is_known_root(root) {
-            return Err(perr(Pool5Error::UnknownRoot));
-        }
+    for &(root, prefix) in roots {
+        pool.check_spend_root(root, prefix).map_err(|_| perr(Pool5Error::UnknownRoot))?;
     }
     Ok(Pool5Meta {
         pool_id: *pool.pool_id(),
@@ -866,11 +879,15 @@ pub(crate) fn spend_pool5_private(
     } else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+    let (body, prefix) = split_spend_body(body, SpendPool5PrivateArgs::BODY_LEN)
+        .ok_or(err(DreggError::InvalidInstruction))?;
     let args = SpendPool5PrivateArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
     if args.nf0 == args.nf1 {
         return Err(perr(Pool5Error::DuplicateNullifier));
     }
-    let meta = load_pool5_meta(&accounts[acc::SPEND_POOL5], program_id, Some(&args.pool_root))?;
+    let meta = load_pool5_meta_with_prefix(
+        &accounts[acc::SPEND_POOL5], program_id, &[(&args.pool_root, prefix)],
+    )?;
     let recipient_tok_key = if spl {
         *accounts[acc::SPEND_RECIPIENT_TOK].address().as_array()
     } else {
@@ -1320,13 +1337,13 @@ pub(crate) fn settle_or_refund_pool5_payword(
     } else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+    let (body, prefix) = split_spend_body(body, SettleOrRefundPool5PayWordArgs::BODY_LEN)
+        .ok_or(err(DreggError::InvalidInstruction))?;
     let args = SettleOrRefundPool5PayWordArgs::decode(body)
         .ok_or(err(DreggError::InvalidInstruction))?;
     let now_slot = Clock::get()?.slot;
-    let meta = load_pool5_meta(
-        &accounts[acc::PAYWORD_POOL5],
-        program_id,
-        Some(&args.pool_root),
+    let meta = load_pool5_meta_with_prefix(
+        &accounts[acc::PAYWORD_POOL5], program_id, &[(&args.pool_root, prefix)],
     )?;
     let recipient_tok_key = if spl {
         *accounts[acc::PAYWORD_RECIPIENT_TOK].address().as_array()
@@ -1442,7 +1459,10 @@ pub(crate) fn execute_pool5_joinsplit(
     // Neither note is reserved during proving. Single execution stays
     // available, and conflicting spends compete for the same markers.
     let width = ExecutePool5JoinSplitArgs::BODY_LEN;
-    let pair = body.len() == 2 * width;
+    let pair = body.len() == 2 * width
+        || body.len() == 2 * width + dreggference_wire::pool5::refresh::PREFIX_PROOF_BYTES;
+    let (body, prefix) = split_spend_body(body, if pair { 2 * width } else { width })
+        .ok_or(err(DreggError::InvalidInstruction))?;
     let spl = match (pair, accounts.len()) {
         (false, acc::JOINSPLIT_SOL_LEN) => false,
         (false, acc::JOINSPLIT_SPL_LEN) => true,
@@ -1454,14 +1474,13 @@ pub(crate) fn execute_pool5_joinsplit(
     let invalid = || err(DreggError::InvalidInstruction);
     let args = ExecutePool5JoinSplitArgs::decode(body.get(..width).ok_or_else(invalid)?)
         .ok_or_else(invalid)?;
-    if !pair && body.len() != width {
-        return Err(invalid());
-    }
     if args.nf0 == args.nf1 {
         return Err(perr(Pool5Error::DuplicateNullifier));
     }
     let outflow = args.public_outflow().ok_or(err(DreggError::ArithmeticOverflow))?;
-    let meta = load_pool5_meta(&accounts[acc::JOINSPLIT_POOL5], program_id, Some(&args.pool_root))?;
+    let meta = load_pool5_meta_with_prefix(
+        &accounts[acc::JOINSPLIT_POOL5], program_id, &[(&args.pool_root, prefix)],
+    )?;
     let relayer = accounts[acc::JOINSPLIT_RELAYER].address().as_array();
     let first = joinsplit_statement(&meta, &args, accounts[acc::JOINSPLIT_RECIPIENT].address().as_array(), relayer);
     let second = if pair {
@@ -1535,7 +1554,8 @@ pub(crate) fn execute_pool5_rfq(
     };
     let invalid = || err(DreggError::InvalidInstruction);
     let width = ExecutePool5JoinSplitArgs::BODY_LEN;
-    if body.len() != 8 + 2 * width || sa.address() == sb.address() {
+    let (body, [pa, pb]) = split_rfq_body(body).ok_or_else(invalid)?;
+    if sa.address() == sb.address() {
         return Err(invalid());
     }
     let expiry = u64::from_le_bytes(body[..8].try_into().map_err(|_| invalid())?);
@@ -1550,14 +1570,15 @@ pub(crate) fn execute_pool5_rfq(
     }
     // Check both roots against the same pre-state. Even a boundary
     // eviction during the first append must not change either decision.
-    let meta = load_pool5_meta(pool, program_id, Some(&a.pool_root))?;
-    if a.pool_root != b.pool_root {
-        let bytes = pool.try_borrow()?;
-        let state = Pool5State::load(&*bytes).ok_or(err(DreggError::Pool5Invalid))?;
-        if !state.is_known_root(&b.pool_root) {
-            return Err(perr(Pool5Error::UnknownRoot));
-        }
-    }
+    let roots = [(&a.pool_root, pa), (&b.pool_root, pb)];
+    let checks = if a.pool_root != b.pool_root || (!pa.is_empty() && !pb.is_empty()) {
+        &roots[..]
+    } else if pa.is_empty() {
+        &roots[1..]
+    } else {
+        &roots[..1]
+    };
+    let meta = load_pool5_meta_with_prefix(pool, program_id, checks)?;
     let quote = rfq::quote(&meta.pool_scope, expiry, &capsules).ok_or_else(invalid)?;
     for (leg, stage) in [(&a, &*sa), (&b, &*sb)] {
         let stmt = rfq::statement(&meta.pool_scope, &quote, leg).ok_or_else(invalid)?;

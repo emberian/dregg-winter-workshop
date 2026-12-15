@@ -49,7 +49,7 @@ use dregg_onion::hornet::{
     AffineSurbMode, CompactForwardPacket, SURB_E2E_TAG_LEN,
 };
 use dreggference_node::chain::{
-    derive_ata, missing_ata_ixs, ChainClient, RpcChainClient, MAINNET_GENESIS_HASH,
+    derive_ata, missing_ata_ixs, ChainClient, ChainError, RpcChainClient, MAINNET_GENESIS_HASH,
 };
 use dreggference_sdk::coreceipt_flash::{
     build_atomic_flash_fill_instructions, ix_deposit_pool5_note, ix_execute_pool5_joinsplit,
@@ -1382,6 +1382,30 @@ fn read_keypair_file(path: &Path) -> Result<Keypair, String> {
 
 fn explorer_url(sig: &str) -> String {
     format!("https://explorer.solana.com/tx/{sig}?cluster=devnet")
+}
+
+/// Only attach the signature of the requested transaction, never a setup
+/// or proof-staging transaction. A timeout gives a lookup key, not inclusion.
+fn dispatch_error(operation: &str, err: ChainError) -> (u16, Value) {
+    let mut body = json!({"error": format!("{operation} failed: {err}")});
+    if let ChainError::ConfirmTimeout(_, sig) = err {
+        body["tx_signature"] = json!(sig);
+        body["tx_status"] = json!("unknown");
+    }
+    (502, body)
+}
+
+/// Called after confirmation (or a local-only WIBE operation). Rewinding
+/// the local ledger cannot undo a confirmed transaction. Never return a
+/// successful placement or imply finality while recovery is outstanding.
+fn mirror_error(status: u16, confirmed_sig: Option<&str>, reason: String) -> (u16, Value) {
+    let mut body = json!({"error": reason});
+    if let Some(sig) = confirmed_sig {
+        body["tx_signature"] = json!(sig);
+        body["tx_status"] = json!("confirmed");
+        body["mirror_status"] = json!("reconciliation_required");
+    }
+    (status, body)
 }
 
 fn validate_devnet_genesis(genesis: &str) -> Result<(), String> {
@@ -3205,14 +3229,14 @@ fn handle_faucet(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) 
 
     let receipt = match rpc.send_and_confirm(&ixs, &relayer_copy, &[&relayer_copy]) {
         Ok(r) => r,
-        Err(e) => return (502, json!({"error": format!("Devnet DEPOSIT_POOL5_NOTE failed: {e}")})),
+        Err(e) => return dispatch_error("Devnet DEPOSIT_POOL5_NOTE", e),
     };
 
     let mut st = state.lock().unwrap();
     let cm = note.commitment();
     let (leaf_idx, pool_root) = match st.record_leaf(cm) {
         Ok(v) => v,
-        Err(e) => return (500, json!({"error": e})),
+        Err(e) => return mirror_error(500, Some(&receipt.signature), e),
     };
     let mut memo_b64 = None;
     if let Some(desc) = opt_descriptor {
@@ -3234,7 +3258,7 @@ fn handle_faucet(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) 
     }
     st.record_tx(&receipt.signature, &format!("faucet_{asset_key}"));
     if let Err(e) = st.save_ledger() {
-        return (500, json!({"error": format!("failed to persist ledger after faucet: {e}")}));
+        return mirror_error(500, Some(&receipt.signature), format!("failed to persist ledger after faucet: {e}"));
     }
 
     (
@@ -3990,7 +4014,7 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     }
     let (proceeds_idx, _) = match st.record_leaf(buy_proceeds_cm) {
         Ok(v) => v,
-        Err(e) => return (500, json!({"error": e})),
+        Err(e) => return mirror_error(500, Some(&sig), e),
     };
     let mut memo_seed = [0u8; 32];
     OsRng.fill_bytes(&mut memo_seed);
@@ -4004,13 +4028,13 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         &memo_seed,
     ) {
         Ok(v) => v,
-        Err(e) => return (500, json!({"error": format!("seal DRGDISC2 memo: {e}")})),
+        Err(e) => return mirror_error(500, Some(&sig), format!("seal DRGDISC2 memo: {e}")),
     };
     let memo_b64 = BASE64.encode(&memo_env);
     st.ledger.drgdisc2_memos_b64.push(memo_b64.clone());
     st.record_tx(&sig, &format!("flash_swap_{sell_key}_to_{buy_key}"));
     if let Err(e) = st.save_ledger() {
-        return (500, json!({"error": format!("failed to persist ledger after flash swap: {e}")}));
+        return mirror_error(500, Some(&sig), format!("failed to persist ledger after flash swap: {e}"));
     }
 
     (
@@ -4417,7 +4441,7 @@ fn assert_spine_block(st: &mut DaemonState, objects: &[SpineObject], what: &str)
             st.ledger.spine_tip_height = vault_state.next_tip_seq + 1;
             Ok(r.signature)
         }
-        Err(e) => Err((502, json!({"error": format!("ASSERT_SPINE_TIP for {what} on Devnet failed: {e}")}))),
+        Err(e) => Err(dispatch_error(&format!("ASSERT_SPINE_TIP for {what} on Devnet"), e)),
     }
 }
 
@@ -4496,14 +4520,11 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
         Ok(parsed) => parsed,
         Err(e) => return e,
     };
-    let output_tree = settlement.output_tree();
-
     let mut st = state.lock().unwrap();
     let input_tree = match verify_joinsplit_request(&st, &req, body, settlement) {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let poi_verified = true;
     let JoinSplitRequest { tier, stmt, proved, memo_hash, recipient, .. } = req;
 
     // Settle on LIVE Solana Devnet!
@@ -4596,7 +4617,7 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
                 confirmed_logs = r.logs;
                 r.signature
             }
-            Err(e) => return (502, json!({"error": format!("EXECUTE_POOL5_JOINSPLIT failed: {e}")})),
+            Err(e) => return dispatch_error("EXECUTE_POOL5_JOINSPLIT", e),
         }
     };
 
@@ -4613,30 +4634,36 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
             check_l1_pair_placement(&st.tree, &stmt, &pool)
         })();
         if let Err(e) = checked {
-            return (502, json!({
-                "error": format!("transaction confirmed, cannot publish discovery until mirror is reconciled: {e}"),
-                "tx_signature": tx_sig,
-            }));
+            return mirror_error(502, Some(&tx_sig), format!("cannot verify JoinSplit placement: {e}"));
         }
     }
 
-    // Commit nullifiers, output commitments, and discovery memos atomically and check persistence (`#11`)!
-    let (out0_idx, out1_idx, output_root) =
-        match st.commit_joinsplit_outputs(settlement, input_tree, &stmt, pair, &tx_sig) {
-            Ok(v) => v,
-            Err(e) => {
-                return (500, json!({"error": format!("post-settlement mirror commit/persist failed: {e}")}));
-            }
-        };
+    publish_confirmed_joinsplit(&mut st, settlement, input_tree, &stmt, pair, &tx_sig)
+}
 
+/// Both routes have already verified PoI and confirmed the transaction.
+/// Only expose the output placement after the entire mirror commit succeeds.
+fn publish_confirmed_joinsplit(
+    st: &mut DaemonState,
+    settlement: JoinSplitSettlement,
+    input_tree: LeafTree,
+    stmt: &Pool5JoinSplitPublic,
+    pair: Box<DiscoveryPair>,
+    tx_sig: &str,
+) -> (u16, Value) {
+    let (out0_idx, out1_idx, output_root) =
+        match st.commit_joinsplit_outputs(settlement, input_tree, stmt, pair, tx_sig) {
+            Ok(v) => v,
+            Err(e) => return mirror_error(500, Some(tx_sig), format!("post-settlement mirror commit/persist failed: {e}")),
+        };
     (
         200,
         json!({
             "tx_signature": tx_sig,
-            "explorer_url": explorer_url(&tx_sig),
-            "poi_verified": poi_verified,
+            "explorer_url": explorer_url(tx_sig),
+            "poi_verified": true,
             "settlement_mode": settlement.as_str(),
-            "output_tree": output_tree.as_str(),
+            "output_tree": settlement.output_tree().as_str(),
             "out0_leaf_index": out0_idx.to_string(),
             "out1_leaf_index": out1_idx.to_string(),
             "output_tree_root": hex_encode(&output_root),
@@ -5699,7 +5726,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
                         Some(r.signature)
                     }
                     Err(e) => {
-                        return (502, json!({"error": format!("Devnet graduated deposit failed: {e}")}));
+                        return dispatch_error("Devnet graduated deposit", e);
                     }
                 }
             } else {
@@ -5709,7 +5736,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
             let cm = note.commitment();
             let (leaf_idx, pool_root) = match st.record_leaf(cm) {
                 Ok(v) => v,
-                Err(e) => return (500, json!({"error": e})),
+                Err(e) => return mirror_error(500, tx_sig.as_deref(), e),
             };
             let mut memo_seed = [0u8; 32];
             OsRng.fill_bytes(&mut memo_seed);
@@ -5723,7 +5750,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
                 &memo_seed,
             ) {
                 Ok(b) => b,
-                Err(e) => return (500, json!({"error": format!("DRGDISC2 seal failed: {e:?}")})),
+                Err(e) => return mirror_error(500, tx_sig.as_deref(), format!("DRGDISC2 seal failed: {e:?}")),
             };
             let memo_b64 = BASE64.encode(&env_bytes);
             st.ledger.drgdisc2_memos_b64.push(memo_b64.clone());
@@ -5731,7 +5758,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
                 st.ledger.drgrabe1_memos_b64.push(rabe_b64.clone());
             }
             if let Err(e) = st.save_ledger() {
-                return (500, json!({"error": format!("failed to persist graduated deposit: {e}")}));
+                return mirror_error(500, tx_sig.as_deref(), format!("failed to persist graduated deposit: {e}"));
             }
             return (
                 200,
@@ -5795,7 +5822,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
                 st.record_tx(&r.signature, "wibe_escrow_deposit");
                 Some(r.signature)
             }
-            Err(e) => return (502, json!({"error": format!("Devnet WIBE escrow deposit failed: {e}")})),
+            Err(e) => return dispatch_error("Devnet WIBE escrow deposit", e),
         }
     } else {
         None
@@ -5804,7 +5831,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
     let cm = escrow_note.commitment();
     let (leaf_idx, pool_root) = match st.record_leaf(cm) {
         Ok(v) => v,
-        Err(e) => return (500, json!({"error": e})),
+        Err(e) => return mirror_error(500, tx_sig.as_deref(), e),
     };
     let expected_escrow_nf = pool5_nullifier(&sk_escrow, &cm, u64::from(leaf_idx), &pool_scope);
 
@@ -5825,7 +5852,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
         &secret_bytes,
     ) {
         Ok(c) => c,
-        Err(e) => return (500, json!({"error": format!("DRGWIBE1 encrypt failed: {e:?}")})),
+        Err(e) => return mirror_error(500, tx_sig.as_deref(), format!("DRGWIBE1 encrypt failed: {e:?}")),
     };
     drop(secret_bytes);
     drop(sk_escrow);
@@ -5857,7 +5884,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
         st.ledger.drgrabe1_memos_b64.push(rabe_b64.clone());
     }
     if let Err(e) = st.save_ledger() {
-        return (500, json!({"error": format!("failed to persist WIBE escrow: {e}")}));
+        return mirror_error(500, tx_sig.as_deref(), format!("failed to persist WIBE escrow: {e}"));
     }
 
     (
@@ -6239,7 +6266,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
 
             let gate_id_bytes = match hex_decode_fixed::<32>(&escrow_rec.gate_id_hex) {
                 Ok(v) => v,
-                Err(_) => return (500, json!({"error": "corrupt escrow gate_id"})),
+                Err(_) => return mirror_error(500, onchain_tx_sig.as_deref(), "corrupt escrow gate_id".into()),
             };
             // Construct a valid intro SURB + `NamingRecord` and register directly into `ObliviousDirectory`!
             let intro_surb_bytes = match st.onion_ingress.setup_client_circuit(1, 1, 1024) {
@@ -6251,7 +6278,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                     );
                     env.to_bytes()
                 }
-                Err(e) => return (500, json!({"error": format!("build graduation intro SURB failed: {e:?}")})),
+                Err(e) => return mirror_error(500, onchain_tx_sig.as_deref(), format!("build graduation intro SURB failed: {e:?}")),
             };
             let lease_era = st.ledger.spine_tip_height + 1;
             let naming_rec = NamingRecord {
@@ -6323,7 +6350,7 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 Err(e) => {
                     st.restore_mirror(mirror_snap);
                     st.oblivious_dir = dir_snap;
-                    (500, json!({"error": format!("atomic sweep_and_graduate failed: {e}")}))
+                    mirror_error(500, onchain_tx_sig.as_deref(), format!("atomic sweep_and_graduate failed: {e}"))
                 }
             }
         }
@@ -9759,24 +9786,44 @@ mod tests {
         // Persisting into a missing directory fails after every in-memory insert has happened.
         st.state_dir = dir.path().join("missing");
         let js = joinsplit_public(l1_root, 0x30, pool_scope);
-        let err = st
-            .commit_joinsplit_outputs(
-                JoinSplitSettlement::LayerlessSpine,
-                LeafTree::Pool5L1,
-                &js,
-                fixture_pair(LeafTree::LayerlessSpine),
-                "sig",
-            )
-            .unwrap_err();
-        assert!(err.contains("ledger"), "{err}");
+        for route in [JoinSplitSettlement::LayerlessSpine, JoinSplitSettlement::DirectL1] {
+            let sig = format!("confirmed-{}", route.as_str());
+            let (status, body) = publish_confirmed_joinsplit(
+                &mut st, route, LeafTree::Pool5L1, &js, fixture_pair(route.output_tree()), &sig,
+            );
+            assert_eq!(status, 500);
+            assert!(body["error"].as_str().unwrap().contains("ledger"), "{body}");
+            assert_eq!(body["tx_signature"], sig);
+            assert_eq!(body["tx_status"], "confirmed");
+            assert_eq!(body["mirror_status"], "reconciliation_required");
+            for field in ["out0_leaf_index", "out1_leaf_index", "output_tree_root"] {
+                assert!(body.get(field).is_none());
+            }
+            assert_eq!(st.spine.tree.len(), 0);
+            assert_eq!(st.spine.tree.root(), spine_root_before);
+            assert_eq!(st.spine.known_roots.len(), 1);
+            assert_eq!(st.tree.root(), l1_root);
+            assert!(!st.spent_nullifiers.contains(&js.nf0));
+            assert!(!st.spent_nullifiers.contains(&js.nf1));
+            assert!(st.cross_layer_spent_l1.is_empty());
+            assert_eq!(serde_json::to_value(&st.ledger).unwrap(), ledger_before);
+        }
+    }
 
-        assert_eq!(st.spine.tree.len(), 0);
-        assert_eq!(st.spine.tree.root(), spine_root_before);
-        assert_eq!(st.spine.known_roots.len(), 1);
-        assert_eq!(st.tree.root(), l1_root);
-        assert!(!st.spent_nullifiers.contains(&js.nf0));
-        assert!(st.cross_layer_spent_l1.is_empty());
-        assert_eq!(serde_json::to_value(&st.ledger).unwrap(), ledger_before);
+    #[test]
+    fn joinsplit_timeout_preserves_lookup_without_claiming_confirmation() {
+        let (status, body) = dispatch_error("JoinSplit", ChainError::ConfirmTimeout(90, "sig".into()));
+        assert_eq!(status, 502);
+        assert_eq!(body["tx_signature"], "sig");
+        assert_eq!(body["tx_status"], "unknown");
+        assert!(body.get("mirror_status").is_none());
+        for (_, error) in [
+            dispatch_error("JoinSplit", ChainError::Signing("offline".into())),
+            mirror_error(500, None, "local ledger write failed".into()),
+        ] {
+            assert!(error.get("tx_signature").is_none());
+            assert!(error.get("tx_status").is_none());
+        }
     }
 
     /// JSON `joinsplit` object of a proven statement, as a wallet submits it.

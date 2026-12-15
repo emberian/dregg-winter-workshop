@@ -54,8 +54,8 @@ const STATE: ProgramError = ProgramError::InvalidAccountData;
 fn stage_size(s: &[u8], payload_off: usize) -> Result<usize, ProgramError> {
     let proof_len = rd_u32(s, STAGE_PROOF_LEN) as usize;
     let tail_len = stage_tail_len(s);
-    if s[STAGE_KIND] == STAGE_KIND_SLAB && s[STAGE_LAYOUT] != 0 {
-        compact_size(s[STAGE_TIER], s[STAGE_LAYOUT], proof_len, tail_len).ok_or(STATE)
+    if s[STAGE_KIND] == STAGE_KIND_SLAB {
+        slab_stage_size(s[STAGE_TIER], s[STAGE_LAYOUT], proof_len, tail_len).ok_or(STATE)
     } else {
         Ok(payload_off + proof_len + tail_len)
     }
@@ -418,15 +418,10 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             let tier = data[66];
             let proof_len = rd_u32(data, 67) as usize;
             let layout = data.get(71).copied().unwrap_or(0);
-            if data.len() == 72 && compact_head(layout).is_none() {
+            // Direct stages omit the layout byte, so explicit zero is noncanonical.
+            if data.len() == 72 && layout == 0 {
                 return Err(BAD);
             }
-            let Some(payload_off) = stage_payload_off_for_tier(tier) else {
-                return Err(BAD);
-            };
-            let Some(max_proof) = max_proof_bytes_for_tier(tier) else {
-                return Err(BAD);
-            };
             let (vk_digest, tail_len): (Digest, usize) = {
                 let v = vk.try_borrow()?;
                 if &v[0..8] != VK_MAGIC || v[VK_PHASE] != PHASE_FROZEN {
@@ -435,27 +430,13 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 let vk_len = rd_u32(&v, VK_TOTAL_LEN) as usize;
                 let vk_view = VkView::from_frozen(&v[VK_HEADER_BYTES..VK_HEADER_BYTES + vk_len])
                     .ok_or(ProgramError::Custom(ERR_INVALID_VK))?;
-                let bytes = if layout == 0 {
-                    vk_view.wprg.scratch_tail_bytes_for_tier(tier)
-                } else {
-                    compact_tail_len(&vk_view)
-                };
+                let bytes = slab_tail_len(&vk_view, tier, layout);
                 (v[VK_DIGEST..VK_PHASE].try_into().unwrap(), bytes)
             };
-            if batch_count == 0
-                || !(batch_count as usize).is_power_of_two()
-                || (batch_count as usize) > MAX_BATCH_COUNT
-                || proof_len < 64
-                || proof_len > max_proof
-                || tail_len >= 1 << 24
-            {
+            if !batch_count.is_power_of_two() || batch_count as usize > MAX_BATCH_COUNT {
                 return Err(BAD);
             }
-            let final_size = if layout == 0 {
-                payload_off + proof_len + tail_len
-            } else {
-                compact_size(tier, layout, proof_len, tail_len).ok_or(BAD)?
-            };
+            let final_size = slab_stage_size(tier, layout, proof_len, tail_len).ok_or(BAD)?;
             let init_size = final_size.min(MAX_RESIZE_STEP);
             create_pda_funded(
                 id,
@@ -600,11 +581,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             } else {
                 written >= STAGE_COMPACT_HEAD && written <= compact_write_limit(&s).ok_or(STATE)?
             };
-            let expected_tail = if s[STAGE_LAYOUT] == 0 {
-                vk_view.wprg.scratch_tail_bytes_for_tier(tier)
-            } else {
-                compact_tail_len(&vk_view)
-            };
+            let expected_tail = slab_tail_len(&vk_view, tier, s[STAGE_LAYOUT]);
             if !ready
                 || tail_len != expected_tail
                 || s.len() < stage_size(&s, payload_off)?

@@ -15,7 +15,8 @@ pub(super) fn compare(
     tail: usize,
     budget: Cranks,
     controls: bool,
-) -> Address {
+) -> (Address, Cost) {
+    let mut measured = Cost::default();
     let start = svm.clone();
     let both = [COMPACT_SHARED_ROOMY, COMPACT_SHARED];
     let layouts = if !controls { &both[..1] } else { &both[..] };
@@ -90,7 +91,7 @@ pub(super) fn compare(
                 break;
             }
             if zk_stage_can_finish(&a.data) {
-                before_final = Some((svm.clone(), cost.packets, cost.cu));
+                before_final = Some((svm.clone(), cost));
             }
             if next[0].data[0] == OP_WRITE_STAGE && !refused {
                 let mut fork = svm.clone();
@@ -125,11 +126,14 @@ pub(super) fn compare(
         assert!(a.data.len() < STAGE_PAYLOAD_OFF + proof.len() + tail);
         eprintln!("compact layout={layout} stage={} rent={} prefix={} cranks={cranks} paired={paired} missing_tail_control={incomplete} cancel={cancel:?} {cost:?}",a.data.len(),a.lamports,packets.len());
         if matches!(budget, Cranks::Fuse(_)) {
-            let (snap, n, cu) = before_final.unwrap();
+            let (snap, before) = before_final.unwrap();
+            let (n, cu) = (before.packets, before.cu);
             assert_eq!(cost.packets, n + 1);
             eprintln!("compact before fused terminal packets={n} cu={cu}");
             *svm = snap;
+            cost = before;
         }
+        measured = cost;
     }
-    zk_stage_pda(verifier, &writer.pubkey(), salt)
+    (zk_stage_pda(verifier, &writer.pubkey(), salt), measured)
 }

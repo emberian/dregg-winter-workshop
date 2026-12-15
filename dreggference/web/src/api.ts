@@ -192,7 +192,14 @@ export function objectBoolean(value: unknown, ...keys: string[]): boolean | unde
   return undefined;
 }
 
+const EXPLORER_SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{32,128}$/;
+
+export function responseSignature(response: unknown): string | undefined {
+  const value = objectString(response, "tx_signature", "signature", "transaction_signature");
+  return value && EXPLORER_SIGNATURE.test(value) ? value : undefined;
+}
+
 export function explorerTransactionUrl(signature: string): string {
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,128}$/.test(signature)) throw new Error("The daemon returned an invalid Solana transaction signature.");
+  if (!EXPLORER_SIGNATURE.test(signature)) throw new Error("The daemon returned an invalid Solana transaction signature.");
   return `https://explorer.solana.com/tx/${encodeURIComponent(signature)}?cluster=devnet`;
 }

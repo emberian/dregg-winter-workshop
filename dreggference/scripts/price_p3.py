@@ -45,15 +45,25 @@ def display(samples):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", type=Path, help="Run an already-built prove_hash_binary example")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--replay", type=Path, help="Check and display a saved measurement")
+    parser.add_argument("--revision", help="Operator-declared upstream git revision for a fresh run")
+    source.add_argument("--exe", type=Path, help="Run an already-built prove_hash_binary example")
     parser.add_argument("--save", type=Path, help="Write fresh results to a new file")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("enable assertions for benchmark checks")
+    if args.revision is not None and (not args.exe or args.revision != REV):
+        parser.error(f"--revision requires --exe and the pinned upstream revision {REV}")
     if args.exe:
+        if args.save and not args.revision:
+            parser.error("saving fresh measurements requires --revision from the upstream build")
         samples = [measure(args.exe.resolve(), case) for case in CASES]
-        data = dict(cases=CASES, samples=samples)
+        data = dict(revision=args.revision, cases=CASES, samples=samples)
     else:
-        data = json.loads(DEFAULT.read_text())
-        assert data["revision"] == REV and data["cases"] == list(map(list, CASES))
+        data = json.loads((args.replay or DEFAULT).read_text())
+        if data.get("revision") != REV or data.get("cases") != list(map(list, CASES)):
+            parser.error("unexpected upstream revision or case schedule")
     display(data["samples"])
     if args.save:
         with args.save.open("x") as out:

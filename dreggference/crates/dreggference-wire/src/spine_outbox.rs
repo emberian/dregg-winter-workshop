@@ -34,7 +34,7 @@ pub const SPINE_OUTBOX_DEPTH: usize = 4;
 /// Payouts one outbox root holds.
 pub const SPINE_OUTBOX_LEAVES: usize = 1 << SPINE_OUTBOX_DEPTH;
 /// The verifier's frozen verifying-key digest of `prefixSpineSlabCircuit 4`
-/// (`dsig_solana_wire::prover::encode_slbc_vk_payload` of
+/// (`dsig_solana_wire::prover::encode_slbc_vk_payload_for_sbf` of
 /// `panzk/crates/panzk-zkvm/descriptors/prefix_spine_d4.slbc`, a `1,487,244 B` payload): what a
 /// vault on this rail pins as `SpineVaultRules::outbox_vk_digest`. A test in `dreggference-sdk`
 /// recomputes it from the Lean bytes.

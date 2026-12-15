@@ -122,6 +122,8 @@ pub const fn max_chunk_for_v1(use_v1: bool) -> usize {
 
 /// Maximum single-instruction account growth permitted by Solana runtime.
 pub const MAX_RESIZE_STEP: usize = 10_240;
+/// Maximum final account data length, including header and verifier scratch.
+pub const MAX_ACCOUNT_BYTES: usize = 10 * 1024 * 1024;
 
 /// Maximum supported VK payload size (`4 MiB`, covering `DRGPOOL5` depth-12 `2.6 MiB` `WPRG` and
 /// spine-outbox VKs cleanly under Solana's `10 MiB` PDA cap).
@@ -314,6 +316,16 @@ pub fn compact_tail_len(vk: &crate::wprg::VkView<'_>) -> usize {
     }
 }
 
+/// Select scratch from the pinned key before validating the complete stage
+/// with [`slab_stage_size`]. Direct layouts may legitimately need no tail.
+pub fn slab_tail_len(vk: &crate::wprg::VkView<'_>, tier: u8, layout: u8) -> usize {
+    if layout == 0 {
+        vk.wprg.scratch_tail_bytes_for_tier(tier)
+    } else {
+        compact_tail_len(vk)
+    }
+}
+
 pub const fn compact_head(layout: u8) -> Option<usize> {
     match layout {
         COMPACT_SHARED => Some(STAGE_COMPACT_HEAD),
@@ -331,13 +343,31 @@ pub fn stage_tail_len(s: &[u8]) -> usize {
 
 /// Entire compact account, including the verifier header and persistent scratch.
 pub fn compact_size(tier: u8, layout: u8, proof_len: usize, tail_len: usize) -> Option<usize> {
-    let head = compact_head(layout)?;
-    if tier != TIER_EVERYDAY80 || proof_len <= head || proof_len > MAX_PROOF_BYTES
-        || tail_len == 0 || tail_len >= 1 << 24
-    {
+    if layout == 0 {
         return None;
     }
-    Some(STAGE_PAYLOAD_OFF + proof_len.max(head + tail_len))
+    slab_stage_size(tier, layout, proof_len, tail_len)
+}
+
+/// Final rent and growth target for a slab stage. In a compact account the
+/// payload beyond the head reuses retired scratch. Reject an impossible
+/// target before funding even the first resize step.
+pub fn slab_stage_size(tier: u8, layout: u8, proof_len: usize, tail_len: usize) -> Option<usize> {
+    let off = stage_payload_off_for_tier(tier)?;
+    if !(64..=max_proof_bytes_for_tier(tier)?).contains(&proof_len) || tail_len >= 1 << 24 {
+        return None;
+    }
+    let body = if layout == 0 {
+        proof_len + tail_len
+    } else {
+        let head = compact_head(layout)?;
+        if tier != TIER_EVERYDAY80 || proof_len <= head || tail_len == 0 {
+            return None;
+        }
+        proof_len.max(head + tail_len)
+    };
+    let bytes = off + body;
+    (bytes <= MAX_ACCOUNT_BYTES).then_some(bytes)
 }
 
 /// Exclusive append ceiling from the program-owned header, shared with the packet planner.
@@ -370,6 +400,29 @@ pub fn compact_write_limit(s: &[u8]) -> Option<usize> {
         _ => return None,
     };
     Some(limit.min(proof_len))
+}
+
+#[test]
+fn slab_stage_bounds_include_scratch_and_header() {
+    for tier in [TIER_EVERYDAY80, TIER_STANDARD128] {
+        let off = stage_payload_off_for_tier(tier).unwrap();
+        let max = max_proof_bytes_for_tier(tier).unwrap();
+        let tail = MAX_ACCOUNT_BYTES - off - max;
+        assert_eq!(slab_stage_size(tier, 0, 63, 0), None);
+        assert_eq!(slab_stage_size(tier, 0, 64, 0), Some(off + 64));
+        assert_eq!(slab_stage_size(tier, 0, max + 1, 0), None);
+        assert_eq!(slab_stage_size(tier, 0, max, tail), Some(MAX_ACCOUNT_BYTES));
+        assert_eq!(slab_stage_size(tier, 0, max, tail + 1), None);
+        assert_eq!(slab_stage_size(tier, 0, max, usize::MAX), None);
+    }
+    for layout in [COMPACT_SHARED, COMPACT_SHARED_ROOMY] {
+        let head = compact_head(layout).unwrap();
+        let tail = MAX_ACCOUNT_BYTES - STAGE_PAYLOAD_OFF - head;
+        let size = |n| compact_size(TIER_EVERYDAY80, layout, head + 1, n);
+        assert_eq!(size(tail), Some(MAX_ACCOUNT_BYTES));
+        assert_eq!(size(tail + 1), None);
+    }
+    assert_eq!(slab_stage_size(TIER_EVERYDAY80, 255, MAX_PROOF_BYTES, 1), None);
 }
 
 #[test]

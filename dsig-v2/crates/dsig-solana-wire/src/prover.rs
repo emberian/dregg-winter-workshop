@@ -1144,6 +1144,8 @@ impl ProvedSlab {
 
 /// Verify a [`ProvedSlab`] locally using the exact `#![no_std]` cranked verifier (`verify_crank_step`)
 /// that executes on Solana `SBPFv3`.
+/// This reconstructs the stage with `proved.vk_digest`. Callers must also compare it
+/// with their trusted pin (for Solana, [`crate::keccak::sbf_vk_digest`]).
 pub fn verify_solana_slab_host(vk_payload: &[u8], proved: &ProvedSlab) -> Result<(), u32> {
     let vk = VkView::parse(vk_payload).ok_or(ERR_INVALID_VK)?;
     let tier = proved.security_tier;
@@ -1231,7 +1233,8 @@ pub fn prove_solana_slab_batch(
 }
 
 /// Prove `B = 2^{log_b}` (`1 <= B <= 8`) independent statements under an explicit
-/// [`SolanaSecurityTier`] (`Everyday80` or `Standard128`).
+/// [`SolanaSecurityTier`] with the flat Keccak digest, including for EVM fixtures.
+/// Use [`prove_solana_slab_batch_for_sbf`] for Solana key accounts.
 pub fn prove_solana_slab_batch_with_tier(
     vk_payload: &[u8],
     witnesses: &[&[u64]],
@@ -1239,7 +1242,23 @@ pub fn prove_solana_slab_batch_with_tier(
     tier: SolanaSecurityTier,
     entropy: &[u8; 32],
 ) -> ProvedSlab {
-    prove_batch_with_digest(vk_payload, witnesses, pub_words_batch, tier, entropy, host_keccak256(vk_payload))
+    let vk = VkView::parse(vk_payload).expect("valid VK payload");
+    prove_batch_with_digest(vk, witnesses, pub_words_batch, tier, entropy, host_keccak256(vk_payload))
+        .expect("supported batch and satisfying witnesses")
+}
+
+fn checked_sbf_vk_digest(payload: &[u8]) -> Result<Digest, SlbcError> {
+    if payload.len() > MAX_VK_BYTES {
+        return Err(SlbcError::Unsupported);
+    }
+    Ok(crate::keccak::sbf_vk_digest(&HostKeccak256, payload))
+}
+
+fn check_sbf_tier(tier: SolanaSecurityTier) -> Result<(), SlbcError> {
+    match tier {
+        SolanaSecurityTier::Everyday80 | SolanaSecurityTier::Standard128 => Ok(()),
+        _ => Err(SlbcError::Unsupported),
+    }
 }
 
 /// Prove for OP_FREEZE_VK, including oversized VKs which cannot fit one
@@ -1251,24 +1270,25 @@ pub fn prove_solana_slab_batch_for_sbf(
     tier: SolanaSecurityTier,
     entropy: &[u8; 32],
 ) -> ProvedSlab {
-    assert!(vk_payload.len() <= MAX_VK_BYTES);
-    assert!(matches!(tier, SolanaSecurityTier::Everyday80 | SolanaSecurityTier::Standard128));
-    let digest = crate::keccak::sbf_vk_digest(&HostKeccak256, vk_payload);
-    prove_batch_with_digest(vk_payload, witnesses, pub_words_batch, tier, entropy, digest)
+    check_sbf_tier(tier).expect("native SBF security tier");
+    let digest = checked_sbf_vk_digest(vk_payload).expect("VK fits a Solana key account");
+    let vk = VkView::parse(vk_payload).expect("valid VK payload");
+    prove_batch_with_digest(vk, witnesses, pub_words_batch, tier, entropy, digest)
+        .expect("supported batch and satisfying witnesses")
 }
 
 fn prove_batch_with_digest(
-    vk_payload: &[u8],
+    vk: VkView<'_>,
     witnesses: &[&[u64]],
     pub_words_batch: &[&[(u16, u64)]],
     tier: SolanaSecurityTier,
     entropy: &[u8; 32],
     vk_digest: Digest,
-) -> ProvedSlab {
+) -> Result<ProvedSlab, SlbcProveError> {
     if tier.is_ext3_layout() {
-        prove_solana_slab_batch_tier::<ProverE80>(vk_payload, witnesses, pub_words_batch, tier, entropy, vk_digest)
+        prove_solana_slab_batch_tier::<ProverE80>(vk, witnesses, pub_words_batch, tier, entropy, vk_digest)
     } else {
-        prove_solana_slab_batch_tier::<ProverS128>(vk_payload, witnesses, pub_words_batch, tier, entropy, vk_digest)
+        prove_solana_slab_batch_tier::<ProverS128>(vk, witnesses, pub_words_batch, tier, entropy, vk_digest)
     }
 }
 
@@ -1929,24 +1949,28 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
 }
 
 fn prove_solana_slab_batch_tier<P: ProverTier>(
-    vk_payload: &[u8],
+    vk: VkView<'_>,
     witnesses: &[&[u64]],
     pub_words_batch: &[&[(u16, u64)]],
     tier: SolanaSecurityTier,
     entropy: &[u8; 32],
     vk_digest: Digest,
-) -> ProvedSlab {
+) -> Result<ProvedSlab, SlbcProveError> {
     let batch_count = witnesses.len();
     assert_eq!(batch_count, pub_words_batch.len());
     assert!(batch_count.is_power_of_two() && batch_count <= MAX_BATCH_COUNT);
     let log_b = batch_count.trailing_zeros() as usize;
 
-    let vk = VkView::parse(vk_payload).expect("valid VK payload");
+    let wv_s = vk.wprg.word_vars_for_tier(tier.tag());
+    let wv_total = wv_s + log_b;
+    let params = P::params(tier, wv_total).ok_or(SlbcProveError::BatchSize)?;
     let mut rows = Some(host_rows(&vk));
     for inst in 0..batch_count {
         let w = witnesses[inst];
         assert_eq!(w.len(), vk.wprg.num_words);
-        assert!(host_rows_hold(rows.as_ref().unwrap(), w), "witness[{inst}] must satisfy every AND row");
+        if !host_rows_hold(rows.as_ref().unwrap(), w) {
+            return Err(SlbcProveError::Unsatisfied(inst));
+        }
         assert!(vk.shout.eval_check(w), "witness[{inst}] must satisfy ShoutRead table lookups");
         for &(w_idx, val) in pub_words_batch[inst] {
             assert_eq!(w[w_idx as usize], val, "witness[{inst}] must satisfy PublicIO word {w_idx}");
@@ -1954,11 +1978,8 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
     }
 
     let (pub_blocks, statements_root) = encode_batched_statements(pub_words_batch);
-    let wv_s = vk.wprg.word_vars_for_tier(tier.tag());
     let rv_s = vk.row_vars();
-    let wv_total = wv_s + log_b;
     let rv_total = rv_s + log_b;
-    let params = P::params(tier, wv_total).expect("supported word_vars_total in 8..=14");
     let m = params.code_word_vars;
     let d0 = params.d0();
     let h = HostKeccak256;
@@ -2677,13 +2698,13 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             active = next_active;
         }
 
-        return ProvedSlab {
+        return Ok(ProvedSlab {
             proof_bytes: proof,
             vk_digest,
             statements_root,
             batch_count: batch_count as u16,
             security_tier: params.security_tier,
-        };
+        });
     }
 }
 
@@ -2910,8 +2931,26 @@ impl LowerSink for SlirBuilder {
     }
 }
 
-/// Encode the Solana VK payload `[slbc_len: u32][SLBC][SLIR]` of a Lean `SLBC` v1/v2 circuit.
+/// Encode `[slbc_len: u32][SLBC][SLIR]` and its flat Keccak digest (including EVM fixtures).
+/// For a Solana key account use [`encode_slbc_vk_payload_for_sbf`].
 pub fn encode_slbc_vk_payload(slbc: &[u8]) -> Result<(Vec<u8>, Digest), SlbcError> {
+    let payload = lower_slbc_vk_payload(slbc)?;
+    let digest = host_keccak256(&payload);
+    Ok((payload, digest))
+}
+
+/// Encode a Lean `SLBC` v1/v2 circuit and the digest pinned by `OP_FREEZE_VK`.
+/// The size check and hash policy apply to the complete lowered key, including `SLIR`.
+pub fn encode_slbc_vk_payload_for_sbf(slbc: &[u8]) -> Result<(Vec<u8>, Digest), SlbcError> {
+    if slbc.len() > MAX_VK_BYTES {
+        return Err(SlbcError::Unsupported);
+    }
+    let payload = lower_slbc_vk_payload(slbc)?;
+    let digest = checked_sbf_vk_digest(&payload)?;
+    Ok((payload, digest))
+}
+
+fn lower_slbc_vk_payload(slbc: &[u8]) -> Result<Vec<u8>, SlbcError> {
     let hdr = SlbcHeader::parse(slbc)?;
     let mut sink = SlirBuilder::default();
     let (_, pos) = lower_and_rows(slbc, &hdr, hdr.and_off, hdr.n_and, usize::MAX, &mut sink)?;
@@ -2980,8 +3019,7 @@ pub fn encode_slbc_vk_payload(slbc: &[u8]) -> Result<(Vec<u8>, Digest), SlbcErro
     out.extend_from_slice(&blocks);
     debug_assert_eq!(&out[4..8], SLBC_MAGIC);
     SlbcVk::parse(&out)?;
-    let digest = host_keccak256(&out);
-    Ok((out, digest))
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -3104,7 +3142,9 @@ pub fn prove_slbc_for_sbf(
     prove_slbc_for_sbf_with_tier(slbc, lean_witnesses, SolanaSecurityTier::Everyday80, entropy)
 }
 
-/// Prove `B` statements of one `SLBC` v1/v2 circuit under an explicit [`SolanaSecurityTier`].
+/// Prove `B` statements of one `SLBC` v1/v2 circuit for a Solana key account.
+/// Supports `Everyday80` and `Standard128`. The proof binds the digest returned by
+/// [`encode_slbc_vk_payload_for_sbf`], including for keys frozen in two halves.
 pub fn prove_slbc_for_sbf_with_tier(
     slbc: &[u8],
     lean_witnesses: &[&[u64]],
@@ -3115,17 +3155,15 @@ pub fn prove_slbc_for_sbf_with_tier(
     if b == 0 || !b.is_power_of_two() || b > MAX_BATCH_COUNT {
         return Err(SlbcProveError::BatchSize);
     }
-    let (vk_payload, _) = encode_slbc_vk_payload(slbc)?;
-    let vk = VkView::parse(&vk_payload).ok_or(SlbcError::Malformed)?;
+    check_sbf_tier(tier)?;
+    let (vk_payload, digest) = encode_slbc_vk_payload_for_sbf(slbc)?;
+    // The encoder has already checked this exact buffer against the canonical lowering.
+    let vk = VkView::from_frozen(&vk_payload).ok_or(SlbcError::Malformed)?;
     let s = vk.slbc.ok_or(SlbcError::Malformed)?;
-    let rows = host_rows(&vk);
     let mut exts = Vec::with_capacity(b);
     let mut pub_words = Vec::with_capacity(b);
     for (k, lean) in lean_witnesses.iter().enumerate() {
         let ext = extend_slbc_witness(slbc, lean).map_err(|_| SlbcProveError::Unsatisfied(k))?;
-        if !host_rows_hold(&rows, &ext) {
-            return Err(SlbcProveError::Unsatisfied(k));
-        }
         let pubs = (0..s.hdr.n_pub)
             .map(|p| {
                 let w = s.hdr.pub_word(slbc, p);
@@ -3137,7 +3175,7 @@ pub fn prove_slbc_for_sbf_with_tier(
     }
     let ext_refs: Vec<&[u64]> = exts.iter().map(Vec::as_slice).collect();
     let pub_refs: Vec<&[(u16, u64)]> = pub_words.iter().map(Vec::as_slice).collect();
-    let proved = prove_solana_slab_batch_with_tier(&vk_payload, &ext_refs, &pub_refs, tier, entropy);
+    let proved = prove_batch_with_digest(vk, &ext_refs, &pub_refs, tier, entropy, digest)?;
     Ok(SlbcSbfProof { vk_payload, proved, pub_words })
 }
 

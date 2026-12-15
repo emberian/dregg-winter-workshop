@@ -55,6 +55,10 @@ def deployment(root, tier, layers=None, service=False):
         src=src.replace('blockData[32:],registers','tape,registers').replace(
             'uint16(bytes2(blockData[36:38]))*uint256(40)','uint16(uint256(bytes32(tape))>>208)*uint256(40)')
         path.write_text(src)
+    if os.environ.get('ROW_P3_DRIVER'):
+        assert not service and not hasattr(layers,'append_key')
+        from p3_dot import instrument
+        instrument(root/'test/RowStages.sol')
     if service:
         from row_judge import write_judge
         write_judge(root)
@@ -106,6 +110,11 @@ def expand(root, tier, layers=None):
     if os.environ.get('ROW_PHI_PROVER'):
         from row_phi import prove
         result['phi']=prove(root,os.environ['ROW_PHI_PROVER']).hex()
+    if os.environ.get('ROW_P3_DRIVER'):
+        from p3_dot import certificate
+        result['dot']=certificate(root)
+        if os.getenv('ROW_P3_SWAP'):
+            result['swapped']=certificate(root,True)
     if stream:
         layers.chain=bytes.fromhex(sys.argv[3].removeprefix('0x'))
         layers.append_key=bytes.fromhex(sys.argv[4])

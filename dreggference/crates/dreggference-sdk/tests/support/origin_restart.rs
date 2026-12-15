@@ -33,7 +33,7 @@ pub fn retry(
             watch.maker.as_ref(),
             watch.policy.adapter.as_ref(),
             &watch.policy.spine,
-            &watch.policy.grace.to_be_bytes(),
+            &watch.policy.rule.word().to_be_bytes(),
             escrow.as_ref(),
             decided.owner.as_ref(),
             prior,
@@ -71,7 +71,7 @@ pub fn child() {
         policy: OriginPolicy {
             adapter: Address::new_from_array(read()),
             spine: read(),
-            grace: u64::from_be_bytes(read()),
+            rule: RefundRule::decode(u64::from_be_bytes(read())),
         },
     };
     let escrow = Address::new_from_array(read());

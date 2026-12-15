@@ -43,7 +43,8 @@ def transaction_sender(rpc, account=0):
         for _ in range(100):
             receipt = rpc('eth_getTransactionReceipt',txid)
             if receipt:
-                assert int(receipt['status'],16)==int(success),receipt
+                if int(receipt['status'], 16) != int(success):
+                    raise RuntimeError(f'unexpected transaction status for {txid}, expected success={success}')
                 return receipt
             time.sleep(.02)
         raise RuntimeError('no receipt')

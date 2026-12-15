@@ -1,5 +1,8 @@
 //! Open the 17-coordinate product polynomial directly over Poly64.
 //! The only added weight is eq(point, _). No bit-alphabet reduction.
+#[allow(dead_code)]
+#[path = "p3_reduce.rs"]
+mod reduction;
 use p3_binary_field::{BinaryChallenger, Poly64 as K, Poly192 as F};
 use p3_binary_pcs::whir::{
     BinaryWhirDomain, BinaryWhirProfile, BooleanWhirProver, preset::keccak64,
@@ -90,13 +93,13 @@ fn main() {
     let out = PathBuf::from(std::env::args().nth(2).unwrap());
     let read = |s: &str| std::fs::read(root_dir.join(format!("{s}.bin"))).unwrap();
     let k = |s: &[u8]| K::from_le_bytes(s.try_into().unwrap());
-    let f = |s: &[u8]| F::new(std::array::from_fn(|i| k(&s[i * 8..i * 8 + 8])));
-    let point = read("point");
-    let value = read("value");
-    assert_eq!(point.len(), 17 * 24);
-    assert_eq!(value.len(), 24);
-    let point = Point::new(point.chunks_exact(24).map(f).collect());
-    let sum = f(&value);
+    let rate = std::env::args()
+        .nth(3)
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(5);
+    assert!(matches!(rate, 5 | 8));
+    let dot = std::env::args().nth(4).as_deref() == Some("dot");
+    let packet = read("packet");
     let products = read("products");
     assert_eq!(products.len() % 120, 0);
     assert!(products.len() <= 8192 * 120);
@@ -106,14 +109,9 @@ fn main() {
             table[16 * i + j] = k(v);
         }
     }
-    let weight = Dense {
-        values: Poly::new(table.iter().copied().map(F::from).collect()),
-        weights: Poly::new_from_point(point.as_slice(), ONE),
-        bound: 0,
-    };
-    assert_eq!(weight.claimed_sum(), sum);
+    let values = Poly::new(table.iter().copied().map(F::from).collect());
     let domain = BinaryWhirDomain::<K>::default();
-    let cfg = BinaryWhirProfile::proven_list_decoding(104, 5, 4)
+    let cfg = BinaryWhirProfile::proven_list_decoding(104, rate, 4)
         .with_first_round(4, 2)
         .with_query_grinding(0)
         .config::<F, K, C, _>(17, &domain)
@@ -129,7 +127,31 @@ fn main() {
     let wit = L::new_witness(vec![Table::new(RowMajorMatrix::new(table, 1 << 17))], 4);
     let (root, data) = <P as MultilinearPcs<F, C>>::commit(&pcs, wit, &mut pro).unwrap();
     let root_bytes = postcard::to_allocvec(&root).unwrap();
-    assert_eq!(root_bytes, read("root"));
+    assert_eq!(root_bytes.len(), 33);
+    let rows: Vec<[K; 15]> = products
+        .chunks_exact(120)
+        .map(|v| std::array::from_fn(|i| k(&v[8 * i..8 * i + 8])))
+        .collect();
+    let (point, sum, messages) = reduction::reduce(&rows, 8192, &packet, &root_bytes, dot);
+    let high = reduction::field_bytes(point.as_slice());
+    let value = reduction::field_bytes([&sum]);
+    for (key, bytes) in [
+        ("root", &root_bytes),
+        ("sumcheck", &messages),
+        ("point", &high),
+        ("value", &value),
+    ] {
+        if rate == 5 && root_dir.join(format!("{key}.bin")).exists() {
+            assert_eq!(bytes, &read(key));
+        }
+        std::fs::write(out.join(format!("{key}.bin")), bytes).unwrap();
+    }
+    let weight = Dense {
+        values,
+        weights: Poly::new_from_point(point.as_slice(), ONE),
+        bound: 0,
+    };
+    assert_eq!(weight.claimed_sum(), sum);
     bind(&mut pro, &point, sum);
     let proof = pcs
         .open_with_initial_weight(data, weight, &mut pro)
@@ -166,7 +188,7 @@ fn main() {
     .unwrap();
     std::fs::write(out.join("trace.bin"), &*trace.0.lock().unwrap()).unwrap();
     println!(
-        "{} bytes, unchanged root, accepted dense weight, changed point and sum refused",
+        "{} bytes, derived root, accepted dense weight, changed point and sum refused",
         bytes.len()
     );
 }

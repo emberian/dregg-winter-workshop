@@ -945,12 +945,15 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
 
 #[test]
 fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error() {
+    #[derive(Clone)]
     struct LyingShortfallVenue {
         chain: ChainDomain,
         sell_asset: [u8; 32],
         buy_asset: [u8; 32],
         fail_quote: bool,
         deliver_shortfall: u64,
+        // Observe attempts on discarded copies separately from committed fills.
+        attempts: std::rc::Rc<std::cell::Cell<usize>>,
         executions: usize,
     }
     impl ExternalLiquidityVenue for LyingShortfallVenue {
@@ -995,6 +998,7 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
             _buy_proceeds_cm: &[u8; 32],
             _remainder_cm: &[u8; 32],
         ) -> Result<ExternalVenueExecution, DreggFiRouterError> {
+            self.attempts.set(self.attempts.get() + 1);
             self.executions += 1;
             let buy_delivered = (sell_amount * 3).saturating_sub(self.deliver_shortfall);
             Ok(ExternalVenueExecution {
@@ -1015,13 +1019,6 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
             })
         }
         fn reserves(&self) -> BTreeMap<[u8; 32], u64> { BTreeMap::new() }
-        fn snapshot_state(&self) -> Vec<u8> { self.executions.to_le_bytes().to_vec() }
-        fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError> {
-            if snapshot.len() == 8 {
-                // Keep `executions` telemetry monotonic for test assertion, or restore reserves.
-            }
-            Ok(())
-        }
     }
 
     let chain_a = ChainDomain::Solana {
@@ -1103,11 +1100,11 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
     //         AND roll back 100% of Chain A vault/root/nullifiers, Chain B vault/root, and orders!
     let mut offline = LyingShortfallVenue {
         chain: chain_a, sell_asset: asset_x, buy_asset: asset_y,
-        fail_quote: true, deliver_shortfall: 0, executions: 0,
+        fail_quote: true, deliver_shortfall: 0, attempts: Default::default(), executions: 0,
     };
     let mut lying = LyingShortfallVenue {
         chain: chain_a, sell_asset: asset_x, buy_asset: asset_y,
-        fail_quote: false, deliver_shortfall: 1, executions: 0,
+        fail_quote: false, deliver_shortfall: 1, attempts: Default::default(), executions: 0,
     };
     let err = {
         let mut venues: [&mut dyn ExternalLiquidityVenue; 2] = [&mut offline, &mut lying];
@@ -1126,8 +1123,9 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
         ),
         "expected ShortfallBuyDelivered, got {err:?}"
     );
-    assert_eq!(offline.executions, 0, "offline venue failed over without executing");
-    assert_eq!(lying.executions, 1, "failed over from offline quote error to second venue");
+    assert_eq!(offline.attempts.get(), 0, "offline venue must not execute");
+    assert_eq!(lying.attempts.get(), 1, "the shortfall occurred after execution");
+    assert_eq!((offline.executions, lying.executions), (0, 0));
     assert_eq!(pool_b.vault_balance(&asset_y), 20_000, "no shortfall proceeds minted on Chain B");
     assert_eq!(pool_b.current_root(), pool_b_root_before, "Chain B root must be unchanged");
     assert_eq!(pool_a.vault_balance(&asset_x), pool_a_vault_before, "Chain A vault MUST be rolled back on venue shortfall");
@@ -1138,7 +1136,13 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
     assert_eq!(b_order, b_order_before, "Bob order MUST be unchanged on venue shortfall");
 
     // Case 2: Induced destination `PoolFull` during CoW/residual minting rolls back BOTH pools & orders (`#1`, `#14`)!
-    let mut full_pool_b = pool_b.clone();
+    let mut almost_full = pool_b.clone();
+    while almost_full.tree().len() < 14 {
+        almost_full
+            .deposit_note(DrgPool5Note::standard(asset_y, 1, bob.owner_root(), draw_os_bytes::<24>().unwrap()))
+            .unwrap();
+    }
+    let mut full_pool_b = almost_full.clone();
     while full_pool_b.tree().len() < 16 {
         full_pool_b
             .deposit_note(DrgPool5Note::standard(asset_y, 1, bob.owner_root(), draw_os_bytes::<24>().unwrap()))
@@ -1163,7 +1167,7 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
     // AND leave `pool_a`, `full_pool_b`, `a_order`, and `b_order` byte-for-byte unchanged!
     let mut honest = LyingShortfallVenue {
         chain: chain_a, sell_asset: asset_x, buy_asset: asset_y,
-        fail_quote: false, deliver_shortfall: 0, executions: 0,
+        fail_quote: false, deliver_shortfall: 0, attempts: Default::default(), executions: 0,
     };
     let full_err = {
         let mut venues: [&mut dyn ExternalLiquidityVenue; 1] = [&mut honest];
@@ -1182,4 +1186,49 @@ fn router_rejects_venue_underdelivery_below_quote_and_fails_over_on_quote_error(
     assert_eq!(full_pool_b.current_root(), full_b_root);
     assert_eq!(a_order, a_order_before);
     assert_eq!(b_order, b_order_before);
+    assert_eq!((honest.attempts.get(), honest.executions), (1, 0));
+
+    // Case 3: Round-robin assigns one 2,000 tranche to each venue in either
+    // order. Each 6,000 payout needs two leaves (4,000 + 2,000). With only
+    // two free leaves the first payout succeeds and the second aborts.
+    let two_legs = InterchainDreggFiCoordinator::new(DenominationPolicy {
+        min_tranches: 2,
+        max_tranches: 2,
+        ..policy
+    }).unwrap();
+    let mut first = LyingShortfallVenue { attempts: Default::default(), ..honest.clone() };
+    let mut second = LyingShortfallVenue { attempts: Default::default(), ..honest };
+    let before = almost_full.clone();
+    let error = two_legs
+        .settle_interchain_cow_and_residual(
+            &mut pool_a, &mut almost_full, &mut a_order, &mut b_order,
+            [1, 2], dark_terms, 7, 0, 100, &mut [&mut first, &mut second],
+        )
+        .unwrap_err();
+    assert_eq!(error, DreggFiRouterError::Pool5(Pool5Error::PoolFull));
+    assert_eq!((first.attempts.get(), second.attempts.get()), (1, 1));
+    assert_eq!((first.executions, second.executions), (0, 0));
+    assert_eq!(almost_full.current_root(), before.current_root());
+    assert_eq!(almost_full.vault_balances(), before.vault_balances());
+    assert_eq!(almost_full.published_memos(), before.published_memos());
+    assert_eq!(pool_a.current_root(), pool_a_root_before);
+    assert_eq!(pool_a.vault_balance(&asset_x), pool_a_vault_before);
+    assert_eq!(pool_a.spent_nullifier_count(), pool_a_nf_before);
+    assert_eq!(a_order, a_order_before);
+    assert_eq!(b_order, b_order_before);
+
+    // Retry the same orders and venues with space for both payouts.
+    let report = two_legs
+        .settle_interchain_cow_and_residual(
+            &mut pool_a, &mut pool_b, &mut a_order, &mut b_order,
+            [1, 2], dark_terms, 7, 0, 100, &mut [&mut first, &mut second],
+        )
+        .unwrap();
+    assert_eq!((first.attempts.get(), second.attempts.get()), (2, 2));
+    assert_eq!((first.executions, second.executions), (1, 1));
+    assert_eq!(report.external_executions.len(), 2);
+    assert_eq!(pool_a.vault_balance(&asset_x), pool_a_vault_before - 4_000);
+    assert_eq!(pool_a.spent_nullifier_count(), pool_a_nf_before + 2);
+    assert_eq!(pool_b.vault_balance(&asset_y), 32_000);
+    assert_eq!(a_order.active_note.amount, 0);
 }

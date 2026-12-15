@@ -28,6 +28,13 @@ fn send_packet(vm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair], succ
 #[test]
 #[ignore = "needs both origin and checkpoint adapter SBF binaries"]
 fn signed_checkpoint_settlement() {
+    for rule in [RefundRule::ProvenEmpty, RefundRule::decode(10)] {
+        eprintln!("funding rule={rule:?}");
+        exercise_rule(rule);
+    }
+}
+
+fn exercise_rule(rule: RefundRule) {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let so = std::env::var_os("DREGG_FILL_ADAPTER_SO")
         .map(PathBuf::from)
@@ -52,7 +59,7 @@ fn signed_checkpoint_settlement() {
         policy: OriginPolicy {
             adapter,
             spine: lane.spine_scope,
-            grace: 10,
+            rule,
         },
     };
     let escrow = reservation(program, watch.intent);
@@ -69,10 +76,19 @@ fn signed_checkpoint_settlement() {
     send(
         &mut funded,
         &maker,
-        reserve(&lane, order, &terms, watch.maker, adapter, 10),
+        reserve(&lane, order, &terms, watch.maker, adapter, rule),
         true,
     );
     let open = funded.get_account(&escrow).unwrap();
+    let mut mismatch = watch.policy;
+    mismatch.rule = if rule == RefundRule::ProvenEmpty {
+        RefundRule::decode(10)
+    } else {
+        RefundRule::ProvenEmpty
+    };
+    assert!(mismatch
+        .read(program, watch.intent, escrow, open.owner, &open.data)
+        .is_none());
     let payer = relayer.pubkey();
     let rent = funded.minimum_balance_for_rent_exemption(RESULT_BYTES);
     eprintln!(
@@ -98,7 +114,21 @@ fn signed_checkpoint_settlement() {
         };
         vm.set_account(checkpoint, cp.clone()).unwrap();
         let mut prior = open.clone();
-        let times = if claimed {
+        let times = if rule == RefundRule::ProvenEmpty {
+            // Disappear until long after either challenge timer would have
+            // opened. Even a different relayer cannot collect on time alone.
+            let late = terms.expiry_timestamp + 86400;
+            time(&mut vm, late);
+            send(&mut vm, &relayer, request(program, watch.intent), false);
+            send(
+                &mut vm,
+                &relayer,
+                refund(program, watch.intent, watch.maker),
+                false,
+            );
+            assert_eq!(vm.get_account(&escrow).unwrap(), open);
+            vec![late]
+        } else if claimed {
             vec![fill.claim.fill_timestamp]
         } else {
             vec![terms.expiry_timestamp + 11, terms.expiry_timestamp + 22]
@@ -127,9 +157,25 @@ fn signed_checkpoint_settlement() {
                 relay.claim(&state, &lane, &order, &pin, &proof).unwrap()
             } else {
                 relay
-                    .timer(&state, now, &lane, &order, &pin, &proof)
+                    .recover(&state, now, &lane, &order, &pin, &proof)
                     .unwrap()
             };
+            if rule == RefundRule::ProvenEmpty {
+                assert_eq!(
+                    state.plan(terms.expiry_timestamp, None),
+                    Some(Next::WaitUntil(terms.expiry_timestamp + 1))
+                );
+                assert_eq!(state.plan(now, None), Some(Next::RequireAbsence));
+                let mut swapped = ixs.clone();
+                if claimed {
+                    let mut naked = refund(program, watch.intent, watch.maker);
+                    naked.accounts.push(ixs[2].accounts[2].clone());
+                    swapped[2] = naked;
+                } else {
+                    swapped[2].accounts[1].pubkey = solver;
+                }
+                send_packet(&mut vm, &swapped, &signers, false);
+            }
             // Reject an altered inline proof and conflicting pinned Spine.
             // A failed transaction may charge fees but must undo creation.
             let mut bad = ixs.clone();
@@ -166,6 +212,39 @@ fn signed_checkpoint_settlement() {
                 Some(&prior.data),
             )
             .unwrap();
+        // Reopen from a fresh bank read with no prior snapshot, receipt,
+        // event stream or remembered amount. Use the proof only as oracle.
+        let cold = watch
+            .resume(
+                lane.genesis,
+                escrow,
+                final_account.owner,
+                &final_account.data,
+                None,
+            )
+            .unwrap();
+        let recovered = cold.destination_opening();
+        if claimed && rule == RefundRule::ProvenEmpty {
+            let recovered = recovered.unwrap();
+            let reference = dreggference_wire::solana_fill::evidence::verify(&pin, &proof).unwrap();
+            assert_eq!(recovered.note, reference.note);
+            assert_eq!(recovered.root, reference.committed_root);
+            assert_eq!(recovered.path.len(), 16);
+            assert_eq!(
+                dreggference_wire::pool5_joinsplit_evm::evm_path_root(
+                    &recovered.note.commitment(),
+                    &recovered.path
+                ),
+                recovered.root
+            );
+            eprintln!(
+                "cold first opening amount={} siblings={}",
+                recovered.note.amount,
+                recovered.path.len() * 3
+            );
+        } else {
+            assert!(recovered.is_none());
+        }
         let outcome = if claimed {
             EscrowLifecycle::SettledOpenSolana {
                 payout_account: solver.to_bytes(),

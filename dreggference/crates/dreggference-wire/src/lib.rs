@@ -37,6 +37,7 @@ pub mod pool5_joinsplit;
 pub mod evm_joinsplit;
 pub mod pool5_joinsplit_evm;
 pub mod pool5_payword;
+pub mod pool5_short;
 pub mod pool_spend;
 pub mod pq_receipt;
 pub mod protocol;

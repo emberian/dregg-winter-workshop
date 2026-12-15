@@ -1661,8 +1661,44 @@ pub struct ExternalVenueExecution {
     pub evidence: VenueEvidence,
 }
 
+// Keep the concrete type of each working copy paired with its destination. The
+// coordinator can mix adapters without downcasts or a fallible restore codec.
+mod venue_staging {
+    use super::ExternalLiquidityVenue;
+
+    pub trait Stage {
+        fn stage(&mut self) -> Box<dyn StagedVenue + '_>;
+    }
+
+    pub trait StagedVenue {
+        fn working(&mut self) -> &mut dyn ExternalLiquidityVenue;
+        fn commit(self: Box<Self>);
+    }
+
+    impl<V: ExternalLiquidityVenue + Clone> Stage for V {
+        fn stage(&mut self) -> Box<dyn StagedVenue + '_> {
+            Box::new((self.clone(), self))
+        }
+    }
+
+    impl<V: ExternalLiquidityVenue> StagedVenue for (V, &mut V) {
+        fn working(&mut self) -> &mut dyn ExternalLiquidityVenue {
+            &mut self.0
+        }
+
+        fn commit(self: Box<Self>) {
+            let (working, destination) = *self;
+            *destination = working;
+        }
+    }
+}
+
 /// Unified interface implemented by external liquidity venues routed for unnetted residuals.
-pub trait ExternalLiquidityVenue {
+///
+/// Implementors must implement `Clone` with independent settlement state, including
+/// balances, capacity and replay guards. Fills run on a working copy and must not
+/// perform irreversible external writes. Only telemetry may be shared across copies.
+pub trait ExternalLiquidityVenue: venue_staging::Stage {
     fn venue_id(&self) -> &str;
     fn venue_kind(&self) -> ExternalVenueKind;
     fn chain(&self) -> ChainDomain;
@@ -1689,11 +1725,6 @@ pub trait ExternalLiquidityVenue {
         remainder_cm: &[u8; 32],
     ) -> Result<ExternalVenueExecution, DreggFiRouterError>;
     fn reserves(&self) -> BTreeMap<[u8; 32], u64>;
-    /// Capture an opaque transactional snapshot of mutable venue state so an aborted multi-leg
-    /// settlement rolls back every venue byte-for-byte.
-    fn snapshot_state(&self) -> Vec<u8>;
-    /// Restore a snapshot previously produced by [`Self::snapshot_state`].
-    fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError>;
 }
 
 fn cpmm_quote(
@@ -1731,6 +1762,7 @@ fn cpmm_quote(
 /// and per-asset decimals) against an in-memory reserve ledger without submitting or observing
 /// an on-chain transaction. Always returns [`VenueEvidence::SimulatedForTesting`], which is
 /// rejected by [`InterchainDreggFiCoordinator`] unless explicitly run in `SimulationMode`.
+#[derive(Clone)]
 pub struct SimulatedSolanaAmmVenue {
     pub venue_id: String,
     pub chain: ChainDomain,
@@ -2023,24 +2055,6 @@ impl ExternalLiquidityVenue for SimulatedSolanaAmmVenue {
         m.insert(self.asset_b, self.reserve_b);
         m
     }
-
-    fn snapshot_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16);
-        out.extend_from_slice(&self.reserve_a.to_le_bytes());
-        out.extend_from_slice(&self.reserve_b.to_le_bytes());
-        out
-    }
-
-    fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError> {
-        if snapshot.len() != 16 {
-            return Err(DreggFiRouterError::InvalidConfig(
-                "invalid SimulatedSolanaAmmVenue snapshot length",
-            ));
-        }
-        self.reserve_a = u64::from_le_bytes(snapshot[0..8].try_into().unwrap());
-        self.reserve_b = u64::from_le_bytes(snapshot[8..16].try_into().unwrap());
-        Ok(())
-    }
 }
 
 /// **Test-only simulated** constant-product EVM vault venue.
@@ -2048,6 +2062,7 @@ impl ExternalLiquidityVenue for SimulatedSolanaAmmVenue {
 /// Tracks an in-memory EVM reserve pair and computes deterministic `keccak256` settlement digests
 /// without submitting or observing an EVM transaction. Always returns
 /// [`VenueEvidence::SimulatedForTesting`], rejected unless the coordinator runs in `SimulationMode`.
+#[derive(Clone)]
 pub struct SimulatedEvmVaultVenue {
     pub venue_id: String,
     pub chain_id: u64,
@@ -2243,24 +2258,6 @@ impl ExternalLiquidityVenue for SimulatedEvmVaultVenue {
         m.insert(self.asset_b, self.reserve_b);
         m
     }
-
-    fn snapshot_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16);
-        out.extend_from_slice(&self.reserve_a.to_le_bytes());
-        out.extend_from_slice(&self.reserve_b.to_le_bytes());
-        out
-    }
-
-    fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError> {
-        if snapshot.len() != 16 {
-            return Err(DreggFiRouterError::InvalidConfig(
-                "invalid SimulatedEvmVaultVenue snapshot length",
-            ));
-        }
-        self.reserve_a = u64::from_le_bytes(snapshot[0..8].try_into().unwrap());
-        self.reserve_b = u64::from_le_bytes(snapshot[8..16].try_into().unwrap());
-        Ok(())
-    }
 }
 
 /// Cryptographically attested `pqtlsn/statement` v1 fiat/OTC liquidity quote endorsed by a
@@ -2300,6 +2297,7 @@ impl PqTlsnAttestedOtcQuote {
 
 /// External fiat / OTC liquidity adapter verifying `(t, N)` post-quantum `pqtlsn/statement` v1
 /// notary-committee attestations, refusing classical TLS downgrades, and pinning `DRGLINK/BUS/v1`.
+#[derive(Clone)]
 pub struct PqTlsnOtcAdapter {
     pub venue_id: String,
     pub committee: PqTlsnCommittee,
@@ -2618,73 +2616,6 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
 
     fn reserves(&self) -> BTreeMap<[u8; 32], u64> {
         self.inventory.clone()
-    }
-
-    fn snapshot_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            8 + 4 + self.inventory.len() * 40 + 4 + self.executed_ids.len() * 32,
-        );
-        out.extend_from_slice(&self.remaining_quote_sell.to_le_bytes());
-        out.extend_from_slice(&(self.inventory.len() as u32).to_le_bytes());
-        for (asset, bal) in &self.inventory {
-            out.extend_from_slice(asset);
-            out.extend_from_slice(&bal.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.executed_ids.len() as u32).to_le_bytes());
-        for id in &self.executed_ids {
-            out.extend_from_slice(id);
-        }
-        out
-    }
-
-    fn restore_state(&mut self, snapshot: &[u8]) -> Result<(), DreggFiRouterError> {
-        if snapshot.len() < 12 {
-            return Err(DreggFiRouterError::InvalidConfig(
-                "truncated PqTlsnOtcAdapter snapshot",
-            ));
-        }
-        let rem = u64::from_le_bytes(snapshot[0..8].try_into().unwrap());
-        let inv_len = u32::from_le_bytes(snapshot[8..12].try_into().unwrap()) as usize;
-        let mut off = 12usize;
-        let mut inv = BTreeMap::new();
-        for _ in 0..inv_len {
-            if off + 40 > snapshot.len() {
-                return Err(DreggFiRouterError::InvalidConfig(
-                    "truncated PqTlsnOtcAdapter inventory snapshot",
-                ));
-            }
-            let asset: [u8; 32] = snapshot[off..off + 32].try_into().unwrap();
-            let bal = u64::from_le_bytes(snapshot[off + 32..off + 40].try_into().unwrap());
-            inv.insert(asset, bal);
-            off += 40;
-        }
-        if off + 4 > snapshot.len() {
-            return Err(DreggFiRouterError::InvalidConfig(
-                "truncated PqTlsnOtcAdapter executed_ids header",
-            ));
-        }
-        let exec_len = u32::from_le_bytes(snapshot[off..off + 4].try_into().unwrap()) as usize;
-        off += 4;
-        let mut execs = HashSet::with_capacity(exec_len);
-        for _ in 0..exec_len {
-            if off + 32 > snapshot.len() {
-                return Err(DreggFiRouterError::InvalidConfig(
-                    "truncated PqTlsnOtcAdapter executed_ids entry",
-                ));
-            }
-            let id: [u8; 32] = snapshot[off..off + 32].try_into().unwrap();
-            execs.insert(id);
-            off += 32;
-        }
-        if off != snapshot.len() {
-            return Err(DreggFiRouterError::InvalidConfig(
-                "trailing bytes in PqTlsnOtcAdapter snapshot",
-            ));
-        }
-        self.remaining_quote_sell = rem;
-        self.inventory = inv;
-        self.executed_ids = execs;
-        Ok(())
     }
 }
 
@@ -3942,12 +3873,9 @@ impl InterchainDreggFiCoordinator {
         Ok(inserted)
     }
 
-    /// Execute the full two-stage interchain privacy-preserving settlement pipeline with **strict
-    /// all-or-nothing transactional rollback** (`#1`, `H-19`):
-    /// - If ANY step returns `Err` (Dark CoW failure, venue `Err`, quote underdelivery by 1 unit,
-    ///   `SimulatedForTesting` venue rejected in `ProductionConfirmedOnly`, `PoolFull`, memo
-    ///   sealing failure, or conservation violation), 100% of `(chain_a_pool, chain_b_pool,
-    ///   sell_x_order, peer_sell_y_order, venues)` are rolled back byte-for-byte unchanged!
+    /// Settle internal CoW and residual fills on private copies of both pools, both
+    /// orders and every venue. Only a successful settlement publishes these copies.
+    /// This covers local ledgers, not external transactions already sent to a chain.
     #[allow(clippy::too_many_arguments)]
     pub fn settle_interchain_cow_and_residual(
         &self,
@@ -3962,34 +3890,33 @@ impl InterchainDreggFiCoordinator {
         now_slot: u64,
         venues: &mut [&mut dyn ExternalLiquidityVenue],
     ) -> Result<InterchainSettlementReport, DreggFiRouterError> {
-        let snap_a = chain_a_pool.clone();
-        let snap_b = chain_b_pool.clone();
-        let snap_x = sell_x_order.clone();
-        let snap_y = peer_sell_y_order.clone();
-        let snap_venues: Vec<Vec<u8>> = venues.iter().map(|v| v.snapshot_state()).collect();
-
-        let res = self.settle_interchain_cow_and_residual_inner(
-            chain_a_pool,
-            chain_b_pool,
-            sell_x_order,
-            peer_sell_y_order,
+        let mut pool_a = chain_a_pool.clone();
+        let mut pool_b = chain_b_pool.clone();
+        let mut order_x = sell_x_order.clone();
+        let mut order_y = peer_sell_y_order.clone();
+        let mut staged: Vec<_> = venues.iter_mut().map(|v| v.stage()).collect();
+        let mut working: Vec<_> = staged.iter_mut().map(|v| v.working()).collect();
+        let report = self.settle_interchain_cow_and_residual_inner(
+            &mut pool_a,
+            &mut pool_b,
+            &mut order_x,
+            &mut order_y,
             dark_epoch,
             dark_terms,
             alice_limit_tick,
             bob_limit_tick,
             now_slot,
-            venues,
-        );
-        if res.is_err() {
-            *chain_a_pool = snap_a;
-            *chain_b_pool = snap_b;
-            *sell_x_order = snap_x;
-            *peer_sell_y_order = snap_y;
-            for (v, s) in venues.iter_mut().zip(snap_venues.iter()) {
-                let _ = v.restore_state(s);
-            }
+            &mut working,
+        )?;
+
+        *chain_a_pool = pool_a;
+        *chain_b_pool = pool_b;
+        *sell_x_order = order_x;
+        *peer_sell_y_order = order_y;
+        for venue in staged {
+            venue.commit();
         }
-        res
+        Ok(report)
     }
 
     #[allow(clippy::too_many_arguments)]

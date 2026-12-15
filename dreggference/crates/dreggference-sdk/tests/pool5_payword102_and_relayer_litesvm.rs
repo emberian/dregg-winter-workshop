@@ -14,6 +14,7 @@
 
 use std::path::PathBuf;
 
+use dreggference_sdk::root_refresh::refresh_spend;
 use dreggference_sdk::coreceipt_flash::{
     ix_deposit_pool5_note, ix_init_pool5, ix_settle_or_refund_pool5_payword,
     ix_spend_pool5_private, pool5_asset_vault_pda, pool5_nullifier_pda, pool5_pda,
@@ -127,6 +128,26 @@ fn expect_custom(failed: &FailedTransactionMetadata, code: u32, label: &str) {
         "[{label}] expected Custom({code}), got {shown}\nlogs:\n{}",
         failed.meta.logs.join("\n")
     );
+}
+
+fn evict_root(
+    svm: &mut LiteSVM, tree: &mut SparsePool5Tree, program_id: Address, pool_id: [u8; 32],
+    token_mint: Address, depositor: &Keypair, depositor_tok: Address,
+) {
+    let tok_prog = token_2022_program_address();
+    let mut cost = Cost::default();
+    for i in 0..dreggference_wire::pool5::POOL5_RECENT_ROOTS_CAP {
+        let mut salt = [0; 24];
+        salt[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let note = DrgPool5Note::standard(token_mint.to_bytes(), 1, [42; 32], salt);
+        let deposit = ix_deposit_pool5_note(
+            &program_id, &depositor.pubkey(), &pool_id,
+            &DepositPool5NoteArgs { note, decimals: 6 }, Some((&depositor_tok, &tok_prog)),
+        );
+        cost.send(svm, depositor, &[deposit]);
+        tree.insert(note.commitment()).unwrap();
+    }
+    eprintln!("Root eviction deposits {cost:?}");
 }
 
 fn warp_slot(svm: &mut LiteSVM, slot: u64) {
@@ -810,7 +831,7 @@ fn exercise_payword(deep: bool) {
     // collectible until the competing refund actually consumes this note.
     if deep { warp_slot(&mut svm, 501); }
     // Positive Opcode 102 Tick Settlement via Gasless Relayer (`relayer_kp` pays fees, `payee_wallet` has 0 SOL!):
-    let payment = finish_payword(
+    let mut payment = finish_payword(
         &svm,
         &verifier_id,
         &settle_stage1,
@@ -827,6 +848,30 @@ fn exercise_payword(deep: bool) {
         ),
         deep,
     );
+    let old_count = tree.len();
+    if deep {
+        // Keep the fused success control on a fork of this same bank.
+        let mut fresh = svm.clone();
+        send_meta(&mut fresh, &payment, &relayer_kp, &[&relayer_kp]);
+        assert!(fresh.get_account(&settle_stage1).is_none());
+        drop(fresh);
+        // The proof is already staged. Evict its non-checkpoint root via
+        // real Token-2022 deposits while the holder is offline.
+        evict_root(&mut svm, &mut tree, program_id, pool_id, token_mint, &depositor, depositor_tok);
+        let account = svm.get_account(&pool5_addr).unwrap();
+        let state = Pool5State::load(account.data.as_slice()).unwrap();
+        assert_eq!(state.current_root(), tree.root());
+        assert!(!state.is_known_root(&root1));
+        let missing = send_err(&mut svm, &payment, &relayer_kp, &[&relayer_kp]);
+        expect_custom(&missing, DreggError::AnonPoolUnknownRoot as u32, "evicted root");
+        refresh_spend(payment.last_mut().unwrap(), &tree, old_count).unwrap();
+        let mut bad = payment.clone();
+        *bad.last_mut().unwrap().data.last_mut().unwrap() ^= 1;
+        let wrong = send_err(&mut svm, &bad, &relayer_kp, &[&relayer_kp]);
+        expect_custom(&wrong, DreggError::AnonPoolUnknownRoot as u32, "wrong boundary");
+        assert_eq!(svm.get_account(&settle_stage1).unwrap().data, before_hijack.data);
+        assert_eq!(svm.get_account(&pool5_addr).unwrap().data, account.data);
+    }
     send_meta(
         &mut svm,
         &payment,
@@ -845,20 +890,15 @@ fn exercise_payword(deep: bool) {
 
     // Negative Refuter D: Post-expiry refund on already-settled Channel 1 (`NullifierAlreadySpent = 30`)!
     warp_slot(&mut svm, 510);
+    let mut competing_refund = ix_settle_or_refund_pool5_payword(
+        &program_id, &relayer_kp.pubkey(), &verifier_id, &refund_zk_stage_ch1,
+        &pool_id, &payer_refund_wallet, &refund_args1, None,
+    );
+    if deep {
+        refresh_spend(&mut competing_refund, &tree, old_count).unwrap();
+    }
     let double_spend_err = send_err(
-        &mut svm,
-        &[ix_settle_or_refund_pool5_payword(
-            &program_id,
-            &relayer_kp.pubkey(),
-            &verifier_id,
-            &refund_zk_stage_ch1,
-            &pool_id,
-            &payer_refund_wallet,
-            &refund_args1,
-            None,
-        )],
-        &relayer_kp,
-        &[&relayer_kp],
+        &mut svm, &[competing_refund], &relayer_kp, &[&relayer_kp],
     );
     expect_custom(
         &double_spend_err,
@@ -1179,12 +1219,18 @@ fn funded_ordered_joinsplit_pair() {
 mod rfq;
 
 #[test]
-#[ignore = "two independent D12 legs, a competing exit and four cold D12 withdrawals"]
+#[ignore = "four independent D12 revisions, a competing exit and four cold D12 withdrawals"]
 fn independent_rfq_d12() {
     exercise_joinsplit_case(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked, 76, Case::Rfq);
 }
 
-enum Case { Single, Pair, Rfq }
+#[test]
+#[ignore = "D12 public lease close and two independent private Token-2022 exits"]
+fn short_close_d12() {
+    exercise_joinsplit_case(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked, 76, Case::Short);
+}
+
+enum Case { Single, Pair, Rfq, Short }
 
 fn exercise_joinsplit(mode: Pool5DepthMode, form: Pool5JoinSplitForm, budget: usize) {
     exercise_joinsplit_case(mode, form, budget, Case::Single)
@@ -1317,8 +1363,8 @@ fn exercise_joinsplit_case(
         &[&authority],
     );
 
-    if matches!(case, Case::Rfq) {
-        return rfq::Fixture {
+    if matches!(case, Case::Rfq | Case::Short) {
+        let fixture = rfq::Fixture {
             program: program_id,
             verifier: verifier_id,
             vk: js_vk_pda,
@@ -1327,8 +1373,11 @@ fn exercise_joinsplit_case(
             scope: pool_scope,
             writer: &relayer_kp,
             budget,
+        };
+        if matches!(case, Case::Short) {
+            return fixture.exercise_short(&mut svm);
         }
-        .exercise(&mut svm);
+        return fixture.exercise(&mut svm);
     }
 
     let sk = [0x41u8; 32];

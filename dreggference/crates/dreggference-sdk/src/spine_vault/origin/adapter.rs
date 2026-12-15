@@ -4,7 +4,7 @@
 
 use super::{
     recovery::{Next, Observation, Snapshot},
-    AccountMeta, Address, Instruction, SolanaFillLane, SolanaOpenOrder, ROOT_TAG,
+    AccountMeta, Address, Instruction, SolanaFillLane, SolanaOpenOrder,
 };
 use crate::scan_slash::ix_create_scan_evidence_account;
 use dreggference_wire::solana_fill::evidence::Checkpoint;
@@ -69,15 +69,10 @@ impl Relay {
         pin: &Checkpoint,
         bytes: &[u8],
     ) -> Result<[Instruction; 4], &'static str> {
-        let fill = state.checked_fill(lane, order, pin, bytes)?.fill;
+        let verified = state.checked_fill(lane, order, pin, bytes)?;
+        let expected = verified.first_record().ok_or("expected first insertion")?;
+        let fill = verified.fill;
         let adapter = state.watch.policy.adapter;
-        let expected = [
-            ROOT_TAG,
-            &lane.spine_scope,
-            &fill.claim.target_chain_scope,
-            &fill.leaf_hash(),
-        ]
-        .concat();
         let observation = Observation {
             address: self.result,
             owner: adapter,
@@ -93,9 +88,9 @@ impl Relay {
         Ok(self.packet(adapter, 1, bytes, ix))
     }
 
-    /// A voluntary gate on this relayer's submission. The origin still
-    /// accepts timer-only instructions, and reads no absence record.
-    pub fn timer(
+    /// The strict branch consumes the adapter result directly. For a
+    /// challenge-window order a relayer can still choose this extra check.
+    pub fn recover(
         &self,
         state: &Snapshot<'_>,
         now: u64,
@@ -104,8 +99,16 @@ impl Relay {
         pin: &Checkpoint,
         bytes: &[u8],
     ) -> Result<[Instruction; 4], &'static str> {
-        let Next::Submit(ix) = state.plan_if_empty(now, lane, order, pin, bytes)? else {
-            return Err("no timer action due");
+        let ix = match state.plan_if_empty(now, lane, order, pin, bytes)? {
+            Next::Submit(ix) => ix,
+            Next::RequireAbsence => {
+                let w = state.watch;
+                let mut ix = super::refund(w.program, w.intent, w.maker);
+                ix.accounts
+                    .push(AccountMeta::new_readonly(self.result, false));
+                ix
+            }
+            _ => return Err("no recovery action due"),
         };
         Ok(self.packet(state.watch.policy.adapter, 2, bytes, ix))
     }

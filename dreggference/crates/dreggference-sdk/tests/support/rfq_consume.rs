@@ -17,6 +17,7 @@ pub(super) fn shrink(
     writer: &Keypair,
     stage: &Address,
     proof: &[u8],
+    cost: &mut Cost,
 ) {
     use dreggference_sdk::pool_tab::{ix_zk_shrink_verified, zk_finish_stage_with_proof};
     use dsig_solana_wire::wire::{ERR_NOT_VERIFIED, STAGE_STATE_OFF};
@@ -54,7 +55,7 @@ pub(super) fn shrink(
     assert_eq!(control.get_account(stage).unwrap(), verified);
 
     let before = svm.get_balance(&payer).unwrap();
-    let receipt = send_meta(svm, &packet, writer, &[writer]);
+    let receipt = cost.send_meta(svm, writer, &packet);
     let retained = svm.get_account(stage).unwrap();
     assert_eq!(retained.data, verified.data[..STAGE_STATE_OFF]);
     assert_eq!(
@@ -91,6 +92,7 @@ pub(super) fn settle(
     legs: &[ExecutePool5JoinSplitArgs; 2],
     rival_stage: Address,
     rival_ix: Instruction,
+    cost: &mut Cost,
 ) {
     let payer = writer.pubkey();
     let pool = pool5_pda(&program, &pool_id).0;
@@ -173,12 +175,18 @@ pub(super) fn settle(
     }
     let mut changed = *legs;
     changed[1].memo_hash[0] ^= 1;
+    let mut changed_payment = *legs;
+    changed_payment[1].cm_out0[4] ^= 1;
+    let mut changed_order = *legs;
+    changed_order[1].nf1[4] ^= 1;
     let mut changed_output = *legs;
     changed_output[0].cm_out1[31] ^= 1;
     for bad in [
         build(stages, expiry + 1, legs),
         build(stages, expiry, &changed),
         build(stages, expiry, &changed_output),
+        build(stages, expiry, &changed_payment),
+        build(stages, expiry, &changed_order),
         build([stages[1], stages[0]], expiry, &[*b, *a]),
         build([stages[1], stages[0]], expiry, legs),
         // A valid independent spend is not the second quoted receipt.
@@ -276,7 +284,7 @@ pub(super) fn settle(
     }
     let rent: u64 = stages.iter().map(|k| svm.get_balance(k).unwrap()).sum();
     let before = svm.get_balance(&payer).unwrap();
-    let receipt = send_meta(svm, std::slice::from_ref(&ix), writer, &[writer]);
+    let receipt = cost.send_meta(svm, writer, std::slice::from_ref(&ix));
     assert_eq!(svm.get_account(&pool).unwrap().data, expected);
     assert_eq!(
         receipt

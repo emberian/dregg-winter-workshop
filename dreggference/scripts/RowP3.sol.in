@@ -1,0 +1,30 @@
+    // Experimental P3 replaces the residual computation. No other
+    // function advances from verified page output 11 to checked sum 12.
+    address immutable dotProof;
+    address immutable dotInputs;
+
+    function proveDot(bytes calldata state,bytes calldata prefix,bytes calldata cert) external {
+        require(block.chainid==31337 && state.length==24240 && prefix.length==23392);
+        consume(11,state);
+        require(keccak256(prefix)==bytes32(state[:32]),"wrong sends");
+        bytes calldata sum=cert[1328:1368];
+        bytes32 subject=keccak256(bytes.concat(state[1080:],prefix[:23344],sum));
+        (bool ok,bytes memory point)=dotProof.staticcall(abi.encodePacked(
+            bytes4(keccak256("checkedDotPoint()")),subject,cert));
+        require(ok && point.length==312,"dot proof");
+        // cert = root, 39 sumcheck scalars, 15 A/B/C scalars, sum, WHIR.
+        // The same endpoint values and the derived high point are used here.
+        (bool linked,bytes memory result)=dotInputs.staticcall(
+            bytes.concat(point,cert[968:1208],state[1080:],prefix[:23344]));
+        require(linked && result.length==32 && abi.decode(result,(uint256))==1,"dot operands");
+        bytes memory updated=state;
+        // Native addition is XOR. Replace only the 40-byte constant term
+        // with the residual and preserve the first 24 bytes of the bank.
+        assembly ("memory-safe") {
+            let p:=add(updated,1112)
+            mstore(p,xor(mload(p),calldataload(sum.offset)))
+            let q:=add(p,32)
+            mstore(q,xor(mload(q),and(shl(192,0xffffffffffffffff),calldataload(add(sum.offset,32)))))
+        }
+        advance(12,updated);
+    }

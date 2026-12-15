@@ -68,7 +68,7 @@ retry but confers no spending authority.
 The two explicit signing operations have the following arguments.
 
 ```text
-payword-settlement settle PACKAGE JOURNAL RPC KEYPAIR PROGRAM VERIFIER POLLS
+payword-settlement settle PACKAGE JOURNAL RPC KEYPAIR PROGRAM VERIFIER POLLS [PREFIX_PROOF]
 payword-settlement close-stage PACKAGE JOURNAL RPC KEYPAIR PROGRAM VERIFIER POLLS
 ```
 
@@ -91,9 +91,33 @@ exit leaves the same journal usable on restart.
   before closing. Cancellation does not rebroadcast it. A packet already
   sent can still land.
 * A successful consumption closes the stage by CPI. A failed attempt
-  leaves the stage intact. With an aged-out root, close the old stage,
-  refresh membership, and prepare a fresh job if the input is unspent.
-  Use the same payer journal for the new proof.
+  leaves the stage intact.
+
+### Recover an evicted root
+
+Keep the same package, sponsor journal and stage. The offline `verify`
+command prints the proven pool root in base58. A public mirror can look
+up its old leaf count N in the pool’s append history, then write the raw
+1,192 bytes returned by `SparsePool5Tree::prefix_proof(N, &root)` to a
+file. To compile it offline from scratch, provide a file of concatenated
+32-byte commitments in append order starting at leaf zero. This builds
+an in-memory mirror. The command locates N automatically and writes a new file.
+
+```sh
+payword-settlement prefix POOL_ROOT COMMITMENTS PREFIX_PROOF
+```
+
+Pass that path as the final `PREFIX_PROOF` argument on each
+`settle` invocation. This requires a program with
+[public prefix verification](pool5-path-refresh.md#recover-a-spend-after-eviction).
+No opening, note credentials or new proof from the wallet are needed.
+
+The driver reconciles pending signatures first. Before signing a fresh
+packet it checks the suffix against the live pool. The suffix travels
+in the ordinary consumer packet, including when that packet also runs
+the final verifier crank. If the selected checkpoint also expires, replace only the
+suffix. A spent nullifier still stops collection. The recovery depends
+on access to public append history and does not deliver output notes.
 
 ### Exposure and recovery
 

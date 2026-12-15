@@ -13,7 +13,7 @@ export async function invoiceSession(open, scope, schedule) {
   };
   try {
     process.stdout.write("ready\n");
-    const [owner,amount,source,recipient,pin,destination,root,leaves,...exit]= (await read()).split(" ");
+    const [owner,amount,source,recipient,pin,destination,root,leaves,capsules,...exit]= (await read()).split(" ");
     const {page}=await open(Number(owner));
     await page.exposeFunction("rowSpent",async nf=>{
       process.stdout.write("?"+nf+"\n");
@@ -21,12 +21,13 @@ export async function invoiceSession(open, scope, schedule) {
       assert.ok(answer==="0"||answer==="1","Missing marker status");
       return answer==="1";
     });
-    const result=await page.evaluate(async ({scope,schedule,amount,source,recipient,pin,destination,root,leaves,exit})=>{
-      const {issueInvoice,spendInvoice}=await import("/src/solana-invoice.ts");
-      const {bytesToHex,hexToBytes}=await import("/src/encoding.ts");
+    const result=await page.evaluate(async ({scope,schedule,amount,source,recipient,pin,destination,root,leaves,capsules,exit})=>{
+      const {issueRecoverableInvoice,recoverInvoices,spendInvoice}=await import("/src/solana-invoice.ts");
+      const {bytesToHex,hexToBytes,readU64le}=await import("/src/encoding.ts");
       const {vault}=window.fixture;
       const chain={scope:hexToBytes(scope,32),schedule};
-      if(!source) return bytesToHex(await issueInvoice(vault,chain,BigInt(amount)));
+      if(!source) return bytesToHex(await issueRecoverableInvoice(vault,chain,BigInt(amount)));
+      if(source!=="-") throw new Error("Expected a cold wallet");
       const [verifier,sponsor,writer,capital,upload,net]=exit;
       const payment=exit.length?
         {kind:"paid-exit",destination:hexToBytes(destination,32),fee:BigInt(amount),expectedNet:BigInt(net),
@@ -34,9 +35,14 @@ export async function invoiceSession(open, scope, schedule) {
           capitalBps:Number(capital),uploadBps:Number(upload)}:recipient==="-"?
         {kind:"exit",destination:hexToBytes(destination,32)}:
         {kind:"send",destination:hexToBytes(destination,32),fee:BigInt(amount),
-          invoice:hexToBytes(recipient,137),expectedCommitment:hexToBytes(pin,32)};
+          invoice:hexToBytes(recipient,169),expectedPin:hexToBytes(pin,32)};
       const snapshot={...chain,leaves:hexToBytes(leaves),root:hexToBytes(root,32)};
-      const retained=hexToBytes(source,137);
+      const recovered=await recoverInvoices(vault,snapshot,hexToBytes(capsules==="-"?"":capsules));
+      const gross=payment.kind==="exit"?null:payment.fee+(payment.kind==="send"?
+        readU64le(payment.invoice.subarray(41,49)):payment.expectedNet);
+      const candidates=recovered.filter(r=>gross===null || readU64le(r.subarray(41,49))===gross);
+      const retained=candidates[0];
+      if(!retained) return "unavailable";
       if(payment.kind!=="exit"){
         // All these checks precede both the private marker lookup and proving.
         const flip=x=>{const y=x.slice();y[0]^=1;return y};
@@ -63,14 +69,19 @@ export async function invoiceSession(open, scope, schedule) {
           const altered=payment.invoice.slice();
           altered[81]^=1;
           await reject("opening differs",snapshot,retained,{...payment,invoice:altered});
-          await reject("exact invoice",snapshot,retained,{...payment,expectedCommitment:flip(payment.expectedCommitment)});
+          await reject("exact invoice",snapshot,retained,{...payment,expectedPin:flip(payment.expectedPin)});
+          const corrupted=payment.invoice.slice();
+          corrupted[137]^=1;
+          await reject("exact invoice",snapshot,retained,{...payment,invoice:corrupted});
           await reject("exact invoice",snapshot,retained,{...payment,fee:payment.fee+1n});
         }
       }
-      const out=await spendInvoice(vault,snapshot,retained,payment,nf=>window.rowSpent(bytesToHex(nf)));
-      if(!out) return "unavailable";
-      return [out.statement,out.digest,out.proofBytes].map(bytesToHex).join("");
-    },{scope,schedule,amount,source,recipient,pin,destination,root,leaves,exit});
+      for(const opening of candidates){
+        const out=await spendInvoice(vault,snapshot,opening,payment,nf=>window.rowSpent(bytesToHex(nf)));
+        if(out) return [out.statement,out.digest,out.proofBytes].map(bytesToHex).join("");
+      }
+      return "unavailable";
+    },{scope,schedule,amount,source,recipient,pin,destination,root,leaves,capsules,exit});
     process.stdout.write("!"+result+"\n");
   } finally {lines.close();process.stdin.pause()}
 }

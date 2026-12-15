@@ -409,15 +409,14 @@ impl SvmHarness {
         &self, stage: Address, init: Instruction, payload: &[u8],
         off: usize, total: usize, finish: Vec<Instruction>,
     ) -> Vec<Vec<Instruction>> {
-        let first = (off + payload.len().min(MAX_CHUNK_V1)).div_ceil(MAX_RESIZE_STEP).saturating_sub(2);
         let write = |offset: u32, chunk: &[u8]| {
             let mut data = vec![OP_WRITE_STAGE];
             data.extend_from_slice(&offset.to_le_bytes());
             data.extend_from_slice(chunk);
             Instruction { program_id: PROGRAM, accounts: vec![self.signer(), rw(stage)], data }
         };
-        dsig_solana_sbf::packets::upload(
-            init, write, finish, payload, first, total.div_ceil(MAX_RESIZE_STEP) - 1,
+        dsig_solana_sbf::packets::upload_account(
+            init, write, finish, payload, off, total,
             |ixs| {
                 let cfg = V1TransactionConfig::empty().with_compute_unit_limit(1_400_000)
                     .with_loaded_accounts_data_size_limit(64 * 1024 * 1024);

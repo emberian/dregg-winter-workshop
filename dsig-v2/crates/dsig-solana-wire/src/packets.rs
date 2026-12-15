@@ -1,8 +1,32 @@
 //! Host-side v1 staging for VKs, slab proofs, rows and lattice stages.
 //! The caller prices real message shapes including its accounts and signer.
-use crate::wire::MAX_CHUNK_V1;
+use crate::wire::{MAX_ACCOUNT_BYTES, MAX_CHUNK_V1, MAX_RESIZE_STEP};
 use alloc::vec::Vec;
 pub const MAX_PURE_GROW_IXS_PER_TX: usize = 16;
+
+/// Upload a contiguous payload (possibly only the frozen prefix) and grow
+/// the account to its final size before running the finish instructions.
+pub fn upload_account<I: Clone>(
+    init: I,
+    make_write: impl Fn(u32, &[u8]) -> I,
+    finish: Vec<I>,
+    payload: &[u8],
+    payload_off: usize,
+    account_bytes: usize,
+    remaining: impl Fn(&[I]) -> Option<usize>,
+) -> Option<Vec<Vec<I>>> {
+    if account_bytes > MAX_ACCOUNT_BYTES || payload_off.checked_add(payload.len())? > account_bytes {
+        return None;
+    }
+    // Init and the first write each resize once. Subsequent writes can
+    // grow faster than the payload arrives, leaving only the final size.
+    const _: () = assert!(MAX_CHUNK_V1 <= MAX_RESIZE_STEP);
+    let first = (payload_off + payload.len().min(MAX_CHUNK_V1))
+        .div_ceil(MAX_RESIZE_STEP)
+        .saturating_sub(2);
+    let steps = account_bytes.div_ceil(MAX_RESIZE_STEP).checked_sub(1)?;
+    upload(init, make_write, finish, payload, first, steps, remaining)
+}
 
 /// Each write and each grow advances allocation by one resize step. The
 /// first write needs `first` pure grows beyond init, the whole upload

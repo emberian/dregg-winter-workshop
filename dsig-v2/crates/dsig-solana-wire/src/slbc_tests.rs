@@ -320,6 +320,78 @@ mod host {
         }
     }
 
+    // An unused public table grows the canonical key without inflating the proof domain.
+    // Keep the source just below the limit so only the lowered payload crosses it.
+    fn slbc_key_near(limit: usize) -> Vec<u8> {
+        let mut c = Slbc {
+            num_words: 3,
+            pub_words: vec![2],
+            and_rows: vec![[word(0), word(1), word(2)]],
+            ..Default::default()
+        };
+        if limit != 0 {
+            let tuple = (limit - c.encode().len() - 9) / 16;
+            c.tables.push(Tab::Public { addr_bits: 1, tuple: tuple as u32, rows: vec![7; 2 * tuple] });
+        }
+        let bytes = c.encode();
+        assert!(limit == 0 || bytes.len() <= limit);
+        bytes
+    }
+
+    #[test]
+    fn slbc_sbf_digest_matches_frozen_key_and_crank() {
+        use crate::keccak::{SBF_VK_SINGLE_HASH_LIMIT, host_keccak256, sbf_vk_leaf, sbf_vk_root};
+        use crate::pcs::SolanaSecurityTier::{Everyday80, Standard128};
+        use crate::prover::{prove_slbc_for_sbf_with_tier, verify_solana_slab_host_min_tier};
+
+        for (limit, tier) in [(0, Everyday80), (SBF_VK_SINGLE_HASH_LIMIT, Standard128)] {
+            let bytes = slbc_key_near(limit);
+            let (payload, flat) = encode_slbc_vk_payload(&bytes).unwrap();
+            assert_eq!(flat, host_keccak256(&payload));
+            let mut out = prove_slbc_for_sbf_with_tier(&bytes, &[&[3, 6, 2]], tier, &[9; 32]).unwrap();
+            assert_eq!(out.vk_payload, payload);
+            let pin = if limit == 0 {
+                assert!(payload.len() <= SBF_VK_SINGLE_HASH_LIMIT);
+                flat
+            } else {
+                assert!(payload.len() > SBF_VK_SINGLE_HASH_LIMIT && payload.len() <= MAX_VK_BYTES);
+                let left = sbf_vk_leaf(&HostKeccak256, &payload, false);
+                let right = sbf_vk_leaf(&HostKeccak256, &payload, true);
+                let root = sbf_vk_root(&HostKeccak256, payload.len(), &left, &right);
+                assert_ne!(root, flat);
+                root
+            };
+            assert_eq!(out.proved.vk_digest, pin);
+            assert_eq!(verify_solana_slab_host_min_tier(&payload, &out.proved, tier), Ok(tier));
+            if pin != flat {
+                out.proved.vk_digest = flat;
+                assert!(verify_solana_slab_host_min_tier(&payload, &out.proved, tier).is_err());
+
+                // Generic proofs retain the flat digest even with a native tier.
+                let generic = prove_solana_slab_batch(&payload, &[&[3, 6, 2]], &[&[(2, 2)]], &[9; 32]);
+                assert_eq!(generic.vk_digest, flat);
+                assert_eq!(verify_solana_slab_host_min_tier(&payload, &generic, Everyday80), Ok(Everyday80));
+            }
+        }
+    }
+
+    #[test]
+    fn slbc_sbf_rejects_unsupported_tier_key_and_batch() {
+        use crate::pcs::SolanaSecurityTier::{EvmJohnson106, EvmJohnson128, EvmUnique80};
+        use crate::prover::prove_slbc_for_sbf_with_tier;
+
+        let unsupported = Some(SlbcProveError::Circuit(SlbcError::Unsupported));
+        let small = slbc_key_near(0);
+        for tier in [EvmUnique80, EvmJohnson106, EvmJohnson128] {
+            assert_eq!(prove_slbc_for_sbf_with_tier(&small, &[&[3, 6, 2]], tier, &[9; 32]).err(), unsupported);
+        }
+        let too_big = slbc_key_near(MAX_VK_BYTES);
+        assert_eq!(prove_slbc_for_sbf(&too_big, &[&[3, 6, 2]], &[9; 32]).err(), unsupported);
+        let wide = Slbc { num_words: 1 << crate::wprg::MAX_WORD_VARS, ..Default::default() };
+        let w = vec![0; wide.num_words as usize];
+        assert_eq!(prove_slbc_for_sbf(&wide.encode(), &[&w, &w], &[9; 32]).err(), Some(SlbcProveError::BatchSize));
+    }
+
     #[test]
     fn slbc_mixed_v2_proves_and_cranks_single_and_batched() {
         let (c, wv) = mixed_circuit(0x77);

@@ -273,6 +273,21 @@ Response:
 
 `output_tree` is `pool5_l1` for `direct_l1`.
 
+Save the request's `memo_hash` before sending. If confirmation succeeds
+but the relay cannot verify placement (HTTP 502) or commit its mirror
+(HTTP 500), the error includes `tx_signature`, `tx_status: "confirmed"`
+and `mirror_status: "reconciliation_required"`. It omits output positions
+and the root. Confirmation here is the relay's report at Solana's
+confirmed commitment. The spine tip can still be challenged.
+
+A confirmation timeout with a known signature returns HTTP 502 with
+`tx_signature` and `tx_status: "unknown"`. Even a lost response can
+correspond to a transaction that lands. Check the signature independently
+when available and look for the memo hash in a fresh sync before retrying.
+A missing pair alone cannot rule out a spend. The wallet keeps the
+reference and shows the signature when supplied. Cipherclerk callers can
+read the error payload in `ApiError.details`.
+
 ## Share one selected receiving address with a delegated agent
 
 In **Send**, pin the recipient after checking its fingerprint with the intended person. Select that saved recipient. The local alias belongs to this wallet session and does not establish a global identity. Locking or reloading clears the pins.

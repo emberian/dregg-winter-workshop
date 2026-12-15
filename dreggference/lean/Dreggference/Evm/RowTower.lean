@@ -67,11 +67,11 @@ private def src := 0x3120
 private def delta := 0x3140
 private def loc := 0x3160
 private def val := 0x3180
-private def word := 0x31a0
+def word := 0x31a0
 private def next := 0x3040
 private def instruction := 0x3060
 
-private def populate (basis : List Nat) : EvmStmt := seqList [
+def populate (basis : List Nat) : EvmStmt := seqList [
   seqList (basis.zipIdx.map fun (x,i) =>
     put (table+8192*(i/8)+4096+32*(i%8)) (c x)),
   put tab (c table),
@@ -87,7 +87,7 @@ private def populate (basis : List Nat) : EvmStmt := seqList [
       put delta (eShl (ld delta) (c 1))]),
     inc tab 8192])]
 
-private def lookup (start step : Nat) :=
+def lookup (start step : Nat) :=
   let get (i : Nat) :=
     let shift := start+step*i
     let address := if shift < 5 then eShl (ld word) (c (5-shift))

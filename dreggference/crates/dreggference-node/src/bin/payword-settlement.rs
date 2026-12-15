@@ -13,8 +13,39 @@ use std::{num::NonZeroUsize, path::Path, process::ExitCode};
 const USAGE: &str = "payword-settlement verify PACKAGE\n\
 payword-settlement (init|raise-limit) JOURNAL PAYER_ADDRESS SIGNATURE_FEE_LIMIT_LAMPORTS\n\
 payword-settlement observe PACKAGE JOURNAL RPC PROGRAM VERIFIER\n\
+payword-settlement prefix POOL_ROOT COMMITMENTS OUTPUT\n\
 payword-settlement status JOURNAL\n\
-payword-settlement (settle|close-stage) PACKAGE JOURNAL RPC KEYPAIR PROGRAM VERIFIER POLLS";
+payword-settlement (settle|close-stage) PACKAGE JOURNAL RPC KEYPAIR PROGRAM VERIFIER POLLS [PREFIX_PROOF_FOR_SETTLE]";
+
+/// Offline mirror input is exactly the ordered public commitments from
+/// genesis. The old count is discovered by matching the public root.
+fn build_prefix(root: &str, input: &str, output: &str) -> Result<(), String> {
+    use dreggference_wire::pool5::{SparsePool5Tree, POOL5_QUAD_DEPTH};
+    use std::io::{BufRead, BufReader, Read, Write};
+    let root: Address = root.parse().map_err(|_| "invalid Pool5 root")?;
+    let mut reader = BufReader::new(std::fs::File::open(input).map_err(|e| e.to_string())?);
+    let mut mirror = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    let mut old = None;
+    while !reader.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+        let mut commitment = [0; 32];
+        reader
+            .read_exact(&mut commitment)
+            .map_err(|e| e.to_string())?;
+        let (_, current) = mirror
+            .insert(commitment)
+            .ok_or("invalid commitment or full pool")?;
+        if current == root.to_bytes() {
+            old = Some(mirror.len());
+        }
+    }
+    let count = old.ok_or("pool root absent from commitment history")?;
+    let proof = mirror
+        .prefix_proof(count, root.as_array())
+        .map_err(|e| format!("cannot build Pool5 prefix proof: {e:?}"))?;
+    std::fs::File::create_new(output)
+        .and_then(|mut file| file.write_all(&proof))
+        .map_err(|e| e.to_string())
+}
 
 fn run(args: &[String]) -> Result<(), String> {
     if matches!(args,[arg] if arg=="--help" || arg=="-h") {
@@ -22,6 +53,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let package = match args {
+        [cmd, root, input, output] if cmd == "prefix" => return build_prefix(root, input, output),
         [cmd, file, public_key, limit] if cmd == "init" || cmd == "raise-limit" => {
             let payer: Address = public_key.parse().map_err(|_| "invalid payer address")?;
             let limit = limit
@@ -42,10 +74,11 @@ fn run(args: &[String]) -> Result<(), String> {
         [cmd, file] if cmd == "verify" => file,
         [cmd, file, ..] if args.len() == 6 && cmd == "observe" => file,
         [cmd, file, ..] if args.len() == 8 && (cmd == "settle" || cmd == "close-stage") => file,
+        [cmd, file, ..] if args.len() == 9 && cmd == "settle" => file,
         _ => return Err(USAGE.into()),
     };
     let package = SettlementPackage::load(Path::new(package))?;
-    let job = package.job;
+    let mut job = package.job;
     let r = job.route();
     let program = Address::from(r.program);
     let verifier = Address::from(r.verifier);
@@ -54,6 +87,10 @@ fn run(args: &[String]) -> Result<(), String> {
         println!(
             "Obligation {}",
             job.obligation().map_err(|e| e.to_string())?
+        );
+        println!(
+            "Pool root {}",
+            Address::from(job.spend_root().map_err(|e| e.to_string())?)
         );
         println!("Verified locally. Program {program}, verifier {verifier}, VK {}, recipient {}, {} envelopes.",Address::from(r.vk),Address::from(r.recipient),package.envelopes.len());
         return Ok(());
@@ -81,6 +118,17 @@ fn run(args: &[String]) -> Result<(), String> {
     } else {
         Action::CloseStage
     };
+    if let Some(file) = args.get(8) {
+        use dreggference_wire::pool5::refresh::PREFIX_PROOF_BYTES;
+        use std::io::Read;
+        let mut proof = [0; PREFIX_PROOF_BYTES];
+        let mut input = std::fs::File::open(file).map_err(|e| e.to_string())?;
+        input.read_exact(&mut proof).map_err(|e| e.to_string())?;
+        if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+            return Err("trailing Pool5 prefix proof bytes".into());
+        }
+        job.attach_prefix(proof);
+    }
     let mut client = RpcChainClient::new(&args[3]).map_err(|e| e.to_string())?;
     let payer = load_keypair_file(Path::new(&args[4])).map_err(|e| e.to_string())?;
     let progress = job
@@ -122,6 +170,37 @@ fn main() -> ExitCode {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn offline_prefix_finds_the_public_boundary_and_refuses_truncation() {
+        use dreggference_wire::pool5::{SparsePool5Tree, POOL5_QUAD_DEPTH};
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("commitments");
+        let output = dir.path().join("suffix");
+        let mut mirror = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+        let mut log = Vec::new();
+        for i in 1..=220u8 {
+            log.extend_from_slice(&[i; 32]);
+            mirror.insert([i; 32]).unwrap();
+        }
+        let root = mirror.opening_at(0, 3).unwrap().1;
+        let args = [
+            "prefix".to_owned(),
+            super::Address::from(root).to_string(),
+            input.display().to_string(),
+            output.display().to_string(),
+        ];
+        std::fs::write(&input, &log[..log.len() - 1]).unwrap();
+        assert!(super::run(&args).is_err());
+        assert!(!output.exists());
+        std::fs::write(&input, &log).unwrap();
+        super::run(&args).unwrap();
+        assert_eq!(
+            std::fs::read(output).unwrap(),
+            mirror.prefix_proof(3, &root).unwrap()
+        );
+        assert!(super::run(&args).is_err());
+    }
+
     #[test]
     fn offline_fee_limit_survives_reopen_and_cannot_reset() {
         let dir = tempfile::tempdir().unwrap();

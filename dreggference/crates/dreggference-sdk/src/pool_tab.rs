@@ -471,7 +471,8 @@ pub fn zk_vk_packets_v1(
     let vk = zk_vk_pda(verifier, writer, salt);
     let write = |offset, data: &[u8]| zk_write(verifier, writer, &vk, ZK_OP_WRITE_VK, offset, data);
     let finish = vec![ix_zk_freeze_vk(verifier, writer, salt)];
-    upload_packets_v1(writer, init, write, finish, payload, 0, 0)
+    let off = dsig_solana_wire::wire::VK_HEADER_BYTES;
+    upload_packets_v1(writer, init, write, finish, payload, off, off + payload.len())
 }
 
 /// Plan a fresh single-statement slab stage in ordered v1 packets, including
@@ -495,7 +496,7 @@ pub fn zk_stage_packets_v1(
     tail_bytes: usize,
     first_crank_steps: u8,
 ) -> Option<Vec<Vec<Instruction>>> {
-    batch_packets(verifier, writer, vk, salt, statements_root, tier, proof, tail_bytes, first_crank_steps, 1)
+    slab_packets(verifier, writer, vk, salt, statements_root, tier, proof, tail_bytes, first_crank_steps, 1, 0)
 }
 
 /// Plan one slab proof of an ordered batch. The application chooses
@@ -521,28 +522,22 @@ pub fn zk_batch_packets_v1(
     }
     let (words, root) = encode_batched_statements(expected);
     if public != words { return None; }
-    batch_packets(verifier, writer, vk, salt, &root, tier, proof,
-        tail_bytes, first_crank_steps, expected.len() as u16)
+    slab_packets(verifier, writer, vk, salt, &root, tier, proof,
+        tail_bytes, first_crank_steps, expected.len() as u16, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn batch_packets(
+fn slab_packets(
     verifier: &Address, writer: &Address, vk: &Address, salt: &[u8; 32],
     statements_root: &[u8; 32], tier: u8, proof: &[u8], tail_bytes: usize,
-    first_crank_steps: u8, count: u16,
+    first_crank_steps: u8, count: u16, layout: u8,
 ) -> Option<Vec<Vec<Instruction>>> {
-    use dsig_solana_wire::wire::{max_proof_bytes_for_tier, stage_payload_off_for_tier, MAX_RESIZE_STEP};
+    use dsig_solana_wire::wire::{slab_stage_size, stage_payload_off_for_tier, STAGE_COMPACT_HEAD};
 
     let off = stage_payload_off_for_tier(tier)?;
-    if !(64..=max_proof_bytes_for_tier(tier)?).contains(&proof.len()) {
-        return None;
-    }
-    let total = (off + proof.len()).checked_add(tail_bytes)?;
-    if total > 10 * 1024 * 1024 {
-        return None;
-    }
+    let total = slab_stage_size(tier, layout, proof.len(), tail_bytes)?;
     let stage = zk_stage_pda(verifier, writer, salt);
-    let init = init_batch(
+    let mut init = init_batch(
         verifier,
         writer,
         vk,
@@ -552,20 +547,21 @@ fn batch_packets(
         proof.len() as u32,
         count,
     );
+    let payload = if layout == 0 {
+        proof
+    } else {
+        init.data.push(layout);
+        // Both compact layouts freeze the same prefix. The remaining
+        // bytes arrive as verification frees the shared scratch.
+        proof.get(..STAGE_COMPACT_HEAD)?
+    };
     let mut finish = vec![ix_zk_freeze_stage(verifier, writer, vk, &stage)];
     if first_crank_steps > 0 {
         finish.push(ix_zk_verify_crank(verifier, vk, &stage, first_crank_steps, None));
     }
 
-    // Count init and every write as one resize. Front-load enough grows
-    // for the first write. Thereafter each write grows faster than its
-    // payload, so only the final scratch-tail requirement remains.
-    let first = (off + proof.len().min(ZK_MAX_CHUNK_V1))
-        .div_ceil(MAX_RESIZE_STEP)
-        .saturating_sub(2);
-    let steps = total.div_ceil(MAX_RESIZE_STEP) - 1;
     let write = |offset, data: &[u8]| zk_write(verifier, writer, &stage, ZK_OP_WRITE_STAGE, offset, data);
-    upload_packets_v1(writer, init, write, finish, proof, first, steps)
+    upload_packets_v1(writer, init, write, finish, payload, off, total)
 }
 
 fn upload_packets_v1(
@@ -574,14 +570,19 @@ fn upload_packets_v1(
     make_write: impl Fn(u32, &[u8]) -> Instruction,
     finish: Vec<Instruction>,
     payload: &[u8],
-    first: usize,
-    steps: usize,
+    payload_off: usize,
+    account_bytes: usize,
 ) -> Option<Vec<Vec<Instruction>>> {
-    dsig_solana_wire::packets::upload(init, make_write, finish, payload, first, steps, |ixs| {
-        let msg = msg_v1::Message::try_compile_with_config(writer, ixs, Hash::default(), zk_v1_config(None))
-            .ok()?;
-        SOLANA_V1_TX_MAX_BYTES.checked_sub(1 + msg.size() + 64) // prefix + body + signature
-    })
+    dsig_solana_wire::packets::upload_account(
+        init, make_write, finish, payload, payload_off, account_bytes,
+        |ixs| writer_packet_room(writer, ixs),
+    )
+}
+
+fn writer_packet_room(writer: &Address, ixs: &[Instruction]) -> Option<usize> {
+    let msg = msg_v1::Message::try_compile_with_config(writer, ixs, Hash::default(), zk_v1_config(None))
+        .ok()?;
+    SOLANA_V1_TX_MAX_BYTES.checked_sub(1 + msg.size() + 64) // prefix + body + signature
 }
 
 pub(crate) fn zk_v1_config(compute_unit_limit: Option<u32>) -> V1TransactionConfig {
