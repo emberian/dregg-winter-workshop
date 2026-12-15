@@ -2767,7 +2767,7 @@ impl WorkerState {
                 TabRecord::Register { address, escrow } => {
                     self.register_tab_escrow(Address::new_from_array(address), &escrow[..])
                 }
-                TabRecord::Tick { frame } => self.verify_tab_tick_wire(&frame).map(|_| ()),
+                TabRecord::Tick { frame } => self.replay_compacted_voucher(&frame),
                 TabRecord::QAuthKey { tab, ed448_pk, payer_sig } => self
                     .bind_qauth_key_inner(&tab, &ed448_pk, &payer_sig, false)
                     .map_err(|(_, msg)| msg),
@@ -2791,6 +2791,36 @@ impl WorkerState {
                 eprintln!("[worker] tab journal replay skipped a record: {e}");
             }
         }
+    }
+
+    /// The journal retains one highest frame per allowance. Its distance from
+    /// registration can span many live ticks. Recover the same bounded steps
+    /// a worker would use for settlement, preserving the original billing base.
+    /// Only startup can take this path. Network frames have the usual step cap.
+    fn replay_compacted_voucher(&self, frame: &[u8]) -> Result<(), String> {
+        let tick = decode_pay_tab_tick_req(frame).map_err(|e| e.to_string())?;
+        let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+        let acct = map
+            .get_mut(&(tick.tab_id, tick.allowance_id))
+            .ok_or_else(|| "tick of an escrow that is not registered".to_string())?;
+        let mut next = acct.verifier;
+        let base = next.highest_tick();
+        if tick.tick <= base || tick.tick > next.max_ticks() {
+            return Err("journal tick outside the remaining escrow".into());
+        }
+        let voucher = TabTickVoucher {
+            tab_id: tick.tab_id,
+            allowance_id: tick.allowance_id,
+            tick: tick.tick,
+            preimage: tick.preimage,
+        };
+        for step in pq_tab_claim_checkpoints(&next.chain_id(), base, &voucher) {
+            next.verify_tick(&TabTickFrame { tick: step.tick, preimage: step.preimage, ..tick })
+                .map_err(|e| format!("compacted voucher verification failed: {e}"))?;
+        }
+        acct.verifier = next;
+        self.total_tab_ticks_verified.fetch_add(u64::from(tick.tick - base), Ordering::Relaxed);
+        Ok(())
     }
 
     /// Bind the Ed448 key `ed448_pk` as the only key whose `WorkerQueryAuth` may spend payer
@@ -7007,6 +7037,18 @@ pub fn submit_tab_claim<C: ChainClient>(
             "voucher does not name tab {tab} and its allowance"
         )));
     }
+    // A restart can restore the voucher before learning of a landed claim.
+    // The escrow alone settles that question. Don't load model, payee, mint
+    // and ATA accounts when there are no transfers left to construct.
+    if voucher.tick <= escrow.settled_tick {
+        return Ok(TabClaimResponse {
+            settled_tick: escrow.settled_tick,
+            claimed_ticks: 0,
+            payout: 0,
+            signatures: Vec::new(),
+            compute_units: 0,
+        });
+    }
     let worker = Address::new_from_array(escrow.worker);
     let cfg = chain.fetch_config(program_id)?;
     let model = chain.fetch_model(program_id, escrow.model_id)?;
@@ -9762,6 +9804,50 @@ mod tests {
         acct.claimed_tick = 4;
         assert_eq!(acct.billable(2_000), Ok(2_000));
         assert_eq!(acct.billable(2_001).unwrap_err().0, "402 Payment Required");
+    }
+
+    #[test]
+    fn compacted_voucher_restarts_across_multiple_claim_steps() {
+        use dreggference_wire::tab_escrow::MAX_CLAIM_STEP_TICKS as STEP;
+        use dreggference_wire::tab_voucher::StackTabPayer;
+
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Keypair::new();
+        let start = || journaled_test_server(dir.path(), &worker);
+        let (tab, data) = canonical_escrow(
+            &Address::new_from_array(JOURNALED_PROGRAM),
+            &worker.pubkey(),
+            SigningKey::from_bytes(&[0x44; 32]).verifying_key().to_bytes(),
+            7,
+            1_000,
+        );
+        let escrow = TabEscrow::unpack(&data).unwrap();
+        let id = escrow.payword_id;
+        let allowance = escrow.allowance_id;
+        let (mut payer, root) = StackTabPayer::new(id, allowance, escrow.chain_id, STEP + 4, [7; 32]).unwrap();
+        let checkpoint = payer.issue_tick(2).unwrap();
+        let data = repack_escrow(&data, |e| {
+            e.max_ticks = STEP + 4;
+            e.pay_root = root;
+            e.settled_tick = checkpoint.tick;
+            e.last_preimage = checkpoint.preimage;
+        });
+        let first = payer.issue_tick(STEP + 2).unwrap();
+        let last = payer.next_tick().unwrap();
+        {
+            let srv = start();
+            srv.register_tab_escrow(tab, &data).unwrap();
+            assert!(srv.state.verify_tab_tick_wire(&last.to_wire_bytes()).is_err());
+            srv.state.verify_tab_tick_wire(&first.to_wire_bytes()).unwrap();
+            srv.state.verify_tab_tick_wire(&last.to_wire_bytes()).unwrap();
+        }
+        let srv = start();
+        let voucher = srv.tab_verifier_voucher(&id, &allowance).unwrap();
+        assert_eq!((voucher.tick, voucher.preimage), (last.tick, last.preimage));
+        assert_eq!(srv.total_tab_ticks_verified(), u64::from(STEP + 1));
+        assert_eq!(srv.tab_backlog()[0].unclaimed_payout, u64::from(STEP + 1) * 1_000);
+        let tail = payer.next_tick().unwrap();
+        assert_eq!(srv.state.verify_tab_tick_wire(&tail.to_wire_bytes()).unwrap().delta_ticks, 1);
     }
 
     #[test]

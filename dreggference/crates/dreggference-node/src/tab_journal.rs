@@ -274,8 +274,8 @@ impl TabJournal {
 }
 
 /// The records that replay to the same state: each escrow's latest registration, then the
-/// highest tick of each `(tab, allowance)`, then each escrow's latest bill. A verifier accepts its
-/// highest tick directly, so the ticks below it carry nothing replay needs.
+/// highest tick of each `(tab, allowance)`, then each escrow's latest bill. Startup regenerates any intermediate
+/// claim checkpoints from this highest frame before using the bounded live verifier.
 fn compact(records: &[TabRecord]) -> Vec<TabRecord> {
     use std::collections::BTreeMap;
     let mut registers = BTreeMap::new();
