@@ -120,6 +120,19 @@ impl Relay {
         if verified.index == 0 && bytes.len() <= 3500 {
             return Ok(vec![self.packet(adapter, 1, bytes, response).to_vec()]);
         }
+        self.stage(state, Some(verified.index), bytes, response, rent_min)
+    }
+
+    // Some(index) denotes an insertion, None a proven post-expiry gap.
+    fn stage(
+        &self,
+        state: &Snapshot<'_>,
+        index: Option<u32>,
+        bytes: &[u8],
+        response: Instruction,
+        rent_min: impl Fn(usize) -> u64,
+    ) -> Result<Vec<Vec<Instruction>>, &'static str> {
+        let adapter = state.watch.policy.adapter;
         const PAGE: usize = 3200;
         let size = 12 + bytes.len();
         let mut packets = vec![];
@@ -153,11 +166,17 @@ impl Relay {
             packets.push(upload);
             cursor = end;
         }
-        let mut finish = vec![chunk(5, cursor, bytes.len())];
-        if state.watch.policy.rule == super::RefundRule::ProvenEmpty && verified.index != 0 {
+        let mut finish = vec![chunk(
+            if index.is_some() { 5 } else { 6 },
+            cursor,
+            bytes.len(),
+        )];
+        if let Some(position) =
+            index.filter(|&i| i != 0 && state.watch.policy.rule == super::RefundRule::ProvenEmpty)
+        {
             use super::Reservation;
             let base = Reservation::FIRST_LEN;
-            let amount = rent_min(base + Reservation::growth(verified.index))
+            let amount = rent_min(base + Reservation::growth(position))
                 .checked_sub(rent_min(base))
                 .ok_or("invalid rent schedule")?;
             let escrow = super::reservation(state.watch.program, state.watch.intent);
@@ -187,6 +206,41 @@ impl Relay {
         pin: &Checkpoint,
         bytes: &[u8],
     ) -> Result<[Instruction; 4], &'static str> {
+        if bytes.len() > 3500 {
+            return Err("use staged recovery");
+        }
+        let ix = self.refund_action(state, now, lane, order, pin, bytes)?;
+        Ok(self.packet(state.watch.policy.adapter, 2, bytes, ix))
+    }
+
+    pub fn recover_packets(
+        &self,
+        state: &Snapshot<'_>,
+        now: u64,
+        lane: &SolanaFillLane,
+        order: &SolanaOpenOrder,
+        pin: &Checkpoint,
+        bytes: &[u8],
+        rent_min: impl Fn(usize) -> u64,
+    ) -> Result<Vec<Vec<Instruction>>, &'static str> {
+        let ix = self.refund_action(state, now, lane, order, pin, bytes)?;
+        if bytes.len() <= 3500 {
+            return Ok(vec![self
+                .packet(state.watch.policy.adapter, 2, bytes, ix)
+                .to_vec()]);
+        }
+        self.stage(state, None, bytes, ix, rent_min)
+    }
+
+    fn refund_action(
+        &self,
+        state: &Snapshot<'_>,
+        now: u64,
+        lane: &SolanaFillLane,
+        order: &SolanaOpenOrder,
+        pin: &Checkpoint,
+        bytes: &[u8],
+    ) -> Result<Instruction, &'static str> {
         let ix = match state.plan_if_empty(now, lane, order, pin, bytes)? {
             Next::Submit(ix) => ix,
             Next::RequireAbsence => {
@@ -198,6 +252,68 @@ impl Relay {
             }
             _ => return Err("no recovery action due"),
         };
-        Ok(self.packet(state.watch.policy.adapter, 2, bytes, ix))
+        Ok(ix)
+    }
+
+    /// Select the unsent suffix of a locally regenerated plan after a lost
+    /// acknowledgement. Always re-read the escrow from the same bank first.
+    /// This checks upload progress only. Never accept a counterparty's
+    /// instructions as the local plan or use the cursor as payment evidence.
+    pub fn resume_packets(
+        &self,
+        adapter: Address,
+        address: Address,
+        owner: Address,
+        data: &[u8],
+        evidence: &[u8],
+        packets: &[Vec<Instruction>],
+    ) -> Result<Vec<Vec<Instruction>>, &'static str> {
+        use dreggference_wire::solana_fill::origin::STAGING_TAG;
+        if address != self.result
+            || adapter != owner
+            || data.len() < 12
+            || data.len() - 12 != evidence.len()
+            || &data[..8] != STAGING_TAG
+            || packets.len() < 2
+        {
+            return Err("wrong evidence stage");
+        }
+        let written = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        if written == 0
+            || written >= evidence.len()
+            || data[12..12 + written] != evidence[..written]
+        {
+            return Err("different uploaded evidence");
+        }
+        let mut at = 0;
+        let mut resume = None;
+        for (i, packet) in packets.iter().enumerate() {
+            let last = i + 1 == packets.len();
+            let ix =
+                if last { packet.first() } else { packet.last() }.ok_or("empty evidence packet")?;
+            let [op, off @ ..] = ix.data.as_slice() else {
+                return Err("missing upload");
+            };
+            if ix.program_id != adapter
+                || off.len() <= 4
+                || (!last && *op != 4)
+                || (last && !matches!(*op, 5 | 6))
+                || off[..4] != (at as u32).to_le_bytes()
+                || ix.accounts.get(1).map(|m| m.pubkey) != Some(address)
+                || ix.accounts.first().map(|m| m.pubkey)
+                    != Some(if last { self.checkpoint } else { self.payer })
+                || evidence.get(at..at + off.len() - 4) != Some(&off[4..])
+            {
+                return Err("different packet plan");
+            }
+            at += off.len() - 4;
+            if at == written {
+                resume = Some(i + 1);
+            }
+        }
+        if at != evidence.len() {
+            return Err("incomplete plan");
+        }
+        Ok(packets[resume.ok_or("partial packet")?..].to_vec())
     }
 }

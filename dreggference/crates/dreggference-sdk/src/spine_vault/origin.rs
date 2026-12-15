@@ -14,6 +14,32 @@ pub fn reservation(program: Address, id: [u8; 32]) -> Address {
     Address::find_program_address(&[SEED, &id], &program).0
 }
 
+/// Public order prefix shared by named intake, fill and absence evidence.
+pub fn order_bytes(
+    lane: &SolanaFillLane,
+    order: &SolanaOpenOrder,
+    terms: &CrossChainCoReceiptTerms,
+) -> [u8; 596] {
+    let mut bytes = [0u8; 596];
+    let mut dst = bytes.as_mut_slice();
+    for part in [
+        &lane.program[..],
+        &lane.genesis,
+        &lane.origin_pool,
+        &lane.chain_id.to_be_bytes(),
+        &lane.vault,
+        &lane.target_pool,
+        &lane.spine_scope,
+        &order.salt,
+        &terms.encode(),
+    ] {
+        let (head, tail) = dst.split_at_mut(part.len());
+        head.copy_from_slice(part);
+        dst = tail;
+    }
+    bytes
+}
+
 pub fn reserve(
     lane: &SolanaFillLane,
     order: SolanaOpenOrder,

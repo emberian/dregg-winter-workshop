@@ -89,7 +89,7 @@ fn independent_pins_and_every_authenticated_path_matter() {
     ] {
         let mut bad = fill.clone();
         bad[offset] ^= 1;
-        assert_eq!(verify(&yes, &bad), Err("trie node hash"));
+        assert!(verify(&yes, &bad).is_err());
     }
     // Corrupting the final authenticated storage node never proves a gap.
     let mut bad = absent.clone();

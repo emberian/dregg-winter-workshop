@@ -2,9 +2,11 @@
 //! SOLANA_FILL_BIN replaces the log-only test fixture. SOLANA_FILL_PIN
 //! and SOLANA_FILL_EVIDENCE replace the positive pin and witness together
 //! for the same independently selected order in the deadline race.
-//! The signed adapter test runs both built-in positions or one fresh
+//! The signed adapter test runs all built-in cases or one fresh
 //! SOLANA_EVIDENCE_DIR. SOLANA_OPENING_BIN receives the last strict
 //! opening, exported by a child that sees only the terminal bank read.
+//! origin_ipc::signed_named_forward instead funds an approved fresh order
+//! over stdin/stdout before the local destination submits a fill.
 use dreggference_sdk::{pool_tab::build_zk_tx_v1, spine_vault::origin::*};
 use dreggference_wire::{
     interchain::*,
@@ -18,8 +20,12 @@ use solana_instruction::Instruction;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 
+#[path = "support/named_forward.rs"]
+mod named_forward;
 #[path = "support/observer.rs"]
 mod observer;
+#[path = "support/origin_ipc.rs"]
+mod origin_ipc;
 #[path = "support/origin_restart.rs"]
 mod restart;
 use panzk_zkvm::{
@@ -49,6 +55,16 @@ fn send(vm: &mut LiteSVM, payer: &Keypair, ix: Instruction, ok: bool) -> Price {
 }
 
 fn packet(vm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair], ok: bool) -> Price {
+    signed_packet(vm, ixs, signers, ok).0
+}
+
+/// Keep the actual fee payer signature and its preimage for the solver.
+fn signed_packet(
+    vm: &mut LiteSVM,
+    ixs: &[Instruction],
+    signers: &[&Keypair],
+    ok: bool,
+) -> (Price, Vec<u8>) {
     vm.expire_blockhash();
     let ops = ixs.iter().map(|ix| ix.data[0]).collect::<Vec<_>>();
     let tx = build_zk_tx_v1(
@@ -59,7 +75,14 @@ fn packet(vm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair], ok: bool)
         Some(1_400_000),
     )
     .unwrap();
-    let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
+    let message = tx.message.serialize();
+    let bytes = message.len() + 64 * tx.signatures.len();
+    let signed = [
+        signers[0].pubkey().as_ref(),
+        tx.signatures[0].as_ref(),
+        &message,
+    ]
+    .concat();
     assert!(bytes <= 4096, "{bytes} signed bytes");
     let sent = vm.send_transaction(tx);
     let meta = if ok {
@@ -74,7 +97,7 @@ fn packet(vm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair], ok: bool)
         fee: meta.fee,
     };
     eprintln!("ops={ops:?} ok={ok} {price:?}");
-    price
+    (price, signed)
 }
 fn time(vm: &mut LiteSVM, t: u64) {
     let mut c = vm.get_sysvar::<Clock>();

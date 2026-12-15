@@ -1,6 +1,7 @@
 // Run from web/ with Playwright, Chrome, Anvil and cast installed. No live RPC.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { randomInt } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer as listen } from "node:net";
@@ -67,6 +68,8 @@ try {
   assert.equal(local.exitCode, null);
   assert.match(await rpc("web3_clientVersion"), /anvil/i);
   const [from] = await rpc("eth_accounts");
+  // Move CREATE off the deterministic Anvil address in the named route.
+  if (solanaExit) await rpc("anvil_setNonce", from, "0x" + randomInt(1, 2 ** 46).toString(16));
   const transact = async (data, value, target, sender = from, expectedStatus = "0x1") => {
     const hash = await rpc("eth_sendTransaction", { from:sender, ...(target ? {to:target} : {}), data, value, gas: settle ? "0x1000000" : "0x700000" });
     for (let attempt = 0; attempt < 100; attempt++) {
@@ -146,7 +149,8 @@ async function browserChecks(send, descriptor, deploy, transact) {
     spineScope:Buffer.alloc(32,4), salt:Buffer.alloc(32,5) };
   const orderBytes = Object.values(order).map(x => typeof x === "bigint"
     ? Buffer.from(word(x).slice(-16),"hex") : x);
-  const reopen = async (fixtureByte, terms = []) => {
+  const reopen = async (key, terms = []) => {
+    const prf = Array.isArray(key) ? key : Array(32).fill(key);
     const page = await browser.newPage();
     if (native) await (await import("./p3-native-browser.mjs")).installNativeVault(page,process.env.P3_NATIVE_WASM);
     await page.exposeFunction("snapshotRpc", async ({method, params}) => {
@@ -161,21 +165,25 @@ async function browserChecks(send, descriptor, deploy, transact) {
       await workloads.selectOption("evm-transfer-" + schedule);
       assert.ok((await workloads.locator("option:checked").textContent()).includes(tier));
     }
-    const owner = await page.evaluate(async ({fixtureByte, terms, fields}) => {
+    const owner = await page.evaluate(async ({prf, terms, fields}) => {
       const { VaultWasm } = await import("/src/vault.ts");
       const { bytesToHex } = await import("/src/encoding.ts");
       const vault = await VaultWasm.load({threads:1});
-      const { ownerRoot } = await vault.open(new Uint8Array(32).fill(fixtureByte));
+      const { ownerRoot } = await vault.open(new Uint8Array(prf));
+      if (!fields) {
+        window.fixture = {vault, ownerRoot};
+        return bytesToHex(ownerRoot);
+      }
       const [program,genesis,originPool,,address,targetPool,spineScope,salt] = fields.map(f => new Uint8Array(f));
       const order = {program,genesis,originPool,chainId:31337n,vault:address,targetPool,spineScope,salt};
       window.fixture = {vault, ownerRoot, terms:new Uint8Array(terms), order};
       return bytesToHex(ownerRoot);
-    }, {fixtureByte, terms, fields:orderBytes.map(b => [...b])});
+    }, {prf, terms, fields:solanaExit ? null : orderBytes.map(b => [...b])});
     return {page, owner};
   };
   if (solanaExit) {
     assert.ok(!rfq && !service && !layers && !stream);
-    return (await import("./solana-exit.mjs")).runExit({rpc, port, rows, reopen, tier, schedule, vault:to});
+    return (await import("./solana-exit.mjs")).runExit({rpc, port, rows, reopen, tier, schedule, vault:to, sig});
   }
   if (rfq) {
     const { runQuote } = await import("./rfq-wallet.mjs");

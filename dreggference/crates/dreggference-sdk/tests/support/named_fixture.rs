@@ -1,4 +1,4 @@
-//! Local enrollment and recipient billing agent for DRGINV02. The real
+//! Local enrollment and recipient billing agent for both order directions. The real
 //! browser path passes only a public descriptor and its private invoice.
 use dark_pouw::{
     stream_reinspire::{BsgsPrestagedMasks, BsgsSubringConfig},
@@ -29,10 +29,10 @@ fn binding(salt: [u8; 32], dir_id: [u8; 32]) -> InvoiceBinding {
     }
 }
 
-pub struct Directory {
+pub struct Directory<R = InvoiceRequest<'static>> {
     pub book: PetnameBook,
     pub mode: NamingScopeMode,
-    pub request: InvoiceRequest<'static>,
+    pub request: R,
     pub binding: InvoiceBinding,
     pub root: DirectoryRoot,
     pub mirror: EpochPirMirror,
@@ -43,8 +43,33 @@ pub struct Directory {
 
 impl Directory {
     pub fn new(vault: RowVault, raw: &[u8], amount: u64, issuer: [u8; 32], salt: [u8; 32]) -> Self {
-        let receiver = Pool5WalletDescriptor::decode(raw).unwrap();
-        assert_eq!(receiver.owner_root, receiver.receive_precommit);
+        Self::enroll(&descriptor(raw), issuer, salt, |contact| InvoiceRequest {
+            contact,
+            issuer,
+            vault,
+            amount,
+        })
+    }
+
+    pub fn review(
+        &mut self,
+        invoice: &[u8],
+        auth: &PqAttestation,
+    ) -> Result<InvoiceReview, InvoiceError> {
+        self.resolve(|book, request, mode, pir| {
+            UnifiedAddressResolver::review_invoice(book, request, mode, 20, pir, invoice, auth)
+        })
+    }
+}
+
+impl<R: Copy> Directory<R> {
+    pub fn enroll(
+        receiver: &WalletPublicDescriptor,
+        issuer: [u8; 32],
+        salt: [u8; 32],
+        request: impl FnOnce(ContactPin<'static>) -> R,
+    ) -> Self {
+        receiver.verify().unwrap();
         let directory_scope = SCOPE;
         let mut dir = ObliviousDirectory::new(directory_scope, 8, 50).unwrap();
         let label = LABEL;
@@ -98,12 +123,7 @@ impl Directory {
         Self {
             book,
             mode,
-            request: InvoiceRequest {
-                contact,
-                issuer,
-                vault,
-                amount,
-            },
+            request: request(contact),
             binding,
             root,
             mirror,
@@ -113,16 +133,14 @@ impl Directory {
         }
     }
 
-    pub fn review(
+    pub fn resolve<T>(
         &mut self,
-        invoice: &[u8],
-        auth: &PqAttestation,
-    ) -> Result<InvoiceReview, InvoiceError> {
-        UnifiedAddressResolver::review_invoice(
+        review: impl FnOnce(&mut PetnameBook, R, &NamingScopeMode, OnlinePirResolution<'_>) -> T,
+    ) -> T {
+        review(
             &mut self.book,
             self.request,
             &self.mode,
-            20,
             OnlinePirResolution {
                 client: &mut self.client,
                 mirror: &self.mirror,
@@ -131,13 +149,11 @@ impl Directory {
                 trusted_root: &self.root,
                 scoped_public_reader: None,
             },
-            invoice,
-            auth,
         )
     }
 }
 
-fn descriptor(raw: &[u8]) -> WalletPublicDescriptor {
+pub fn descriptor(raw: &[u8]) -> WalletPublicDescriptor {
     let wallet = Pool5WalletDescriptor::decode(raw).unwrap();
     assert_eq!(wallet.owner_root, wallet.receive_precommit);
     WalletPublicDescriptor {
@@ -217,6 +233,16 @@ impl Payer {
         address
     }
 
+    pub fn open<const N: usize>(&self, sealed: &[u8]) -> SignedInvoice<N> {
+        let wrong = FaceIdPrfCustody::from_prf_secret(draw_os_bytes().unwrap()).unwrap();
+        assert!(SignedInvoice::<N>::open(&wrong, sealed).is_err());
+        let custody = FaceIdPrfCustody::from_prf_secret(*self.prf).unwrap();
+        let mut bad = sealed.to_vec();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(SignedInvoice::<N>::open(&custody, &bad).is_err());
+        SignedInvoice::<N>::open(&custody, sealed).unwrap()
+    }
+
     pub fn approve(
         self,
         vault: RowVault,
@@ -226,15 +252,8 @@ impl Payer {
         sealed: &[u8],
     ) -> ApprovedInvoice {
         let mut d = Directory::new(vault, descriptor_raw, amount, issuer, self.salt);
-        let wrong = FaceIdPrfCustody::from_prf_secret(draw_os_bytes().unwrap()).unwrap();
-        assert!(IncomingInvoice::open(&wrong, sealed).is_err());
-        let custody = FaceIdPrfCustody::from_prf_secret(*self.prf).unwrap();
-        let mut bad = sealed.to_vec();
-        *bad.last_mut().unwrap() ^= 1;
-        assert!(IncomingInvoice::open(&custody, &bad).is_err());
-        let delivery = IncomingInvoice::open(&custody, sealed).unwrap();
+        let delivery: IncomingInvoice = self.open(sealed);
         let reviewed = d.review(&delivery.invoice, &delivery.attestation).unwrap();
-        drop(custody);
         assert_eq!(reviewed.petname(), "Store");
         assert_eq!(reviewed.binding().name_key, d.binding.name_key);
         assert_eq!(reviewed.amount(), amount);

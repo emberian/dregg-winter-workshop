@@ -2,10 +2,13 @@
 
 The expected checkpoint is emitted separately for offline test administration.
 A real verifier must obtain it independently. No chain consensus is modeled.
+Use --order and --payout for a fresh reservation. Omitting both replays
+the historical browser export including its timestamp on a new local Anvil.
 """
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+import time
 
 from row_effects import VAULT, local_osaka, loopback_rpc, sig, transaction_sender, word
 
@@ -50,22 +53,99 @@ def receipt(r):
     return b"\x02" + rlp([b"\x01", number(int(r["cumulativeGasUsed"], 16)), raw(r["logsBloom"]), logs])
 
 
-def target_call(terms, payout):
+def receipt_proofs(block, receipts, digest):
+    """Build the ordered receipts trie, keyed by RLP(txIndex), from the block.
+
+    Receipt keys are prefix-free. All children are hashed because even a leaf
+    with an empty path contains a receipt with a 256-byte bloom.
+    """
+    paths = [[] for _ in receipts]
+    entries = []
+    for i, (tx, r) in enumerate(zip(block["transactions"], receipts, strict=True)):
+        assert r["transactionHash"] == tx and r["blockHash"] == block["hash"]
+        assert int(r["transactionIndex"], 16) == i
+        entries.append((rlp(number(i)).hex(), i))
+
+    def compact(path, leaf):
+        flag = (2 if leaf else 0) + len(path) % 2
+        return bytes.fromhex(str(flag) + ("" if flag & 1 else "0") + path)
+
+    def build(group, depth):
+        first, i = min(group)
+        if len(group) == 1:
+            node = rlp([compact(first[depth:], True), receipt(receipts[i])])
+        else:
+            last, _ = max(group)
+            end = depth
+            while first[end] == last[end]:
+                end += 1
+            if end > depth:
+                node = rlp([compact(first[depth:end], False), build(group, end)])
+            else:
+                children = {}
+                for key, j in group:
+                    children.setdefault(int(key[depth], 16), []).append((key, j))
+                branch = [b""] * 17
+                for digit, child in children.items():
+                    branch[digit] = build(child, depth + 1)
+                node = rlp(branch)
+        for _, j in group:
+            paths[j].append(node)
+        return digest(node)
+
+    assert build(entries, 0) == raw(block["receiptsRoot"]), "receipt trie root mismatch"
+    return [path[::-1] for path in paths]
+
+
+def target_call(terms, payout, declared):
     # uint128 fields and the timestamp are right-aligned; bytes16 is left-aligned.
     enc = (terms[:128] + bytes(16) + terms[128:176] + bytes(16) + terms[176:288]
            + bytes(24) + terms[288:344] + bytes(16) + terms[344:])
-    # Declared minimum 99, actual ETH received 100. Verify the latter.
-    return bytes.fromhex("c79b6b83") + enc + word(99) + payout
+    return bytes.fromhex("c79b6b83") + enc + word(declared) + payout
 
 
-def prefill(rpc, send, vault, position):
+def mine_ordered(rpc, sender, calls, gas="0x200000"):
+    """Mine one sender's nonce-ordered calls under manual mining."""
+    nonce = int(rpc("eth_getTransactionCount", sender, "latest"), 16)
+    submitted = {}
+    for i, call in enumerate(calls):
+        to, data, value = call
+        tx = dict(to=to, data="0x" + data.hex(), value=hex(value),
+                  gas=gas if data else "0x5208", nonce=hex(nonce + i))
+        tx["from"] = sender
+        submitted[rpc("eth_sendTransaction", tx)] = call
+    rpc("evm_mine")
+    return submitted
+
+
+def prefill(rpc, send, vault, position, publish_each):
     # These are ordinary, unrelated deposits. Capture the pre-fill frontier
     # before the insertion can overwrite any row during a base-four carry.
     deposit = sig("depositEth(bytes32,bytes32,bytes24)")
-    for i in range(position):
-        send(deposit + word(i + 1) + word(0) + word((i + 1) << 64), vault, value=i + 1)
-    if position:
-        send(sig("commitRoot()"), vault)
+    commit = sig("commitRoot()")
+    calls = []
+    for n in range(1, position + 1):
+        calls.append((vault, deposit + word(n) + word(0) + word(n << 64), n))
+        if publish_each:
+            calls.append((vault, commit, 0))
+    if position and not publish_each:
+        calls.append((vault, commit, 0))
+    if position < 32:
+        for to, data, value in calls:
+            send(data, to, value=value)
+    else:
+        # Keep each deposit and optional publication a separate transaction.
+        # Checking an entire block avoids one automining poll per deposit.
+        sender = rpc("eth_accounts")[0]
+        with manual_mining(rpc):
+            for start in range(0, len(calls), 32):
+                batch = calls[start:start + 32]
+                submitted = mine_ordered(rpc, sender, batch, gas="0x80000")
+                receipts = rpc("eth_getBlockReceipts", "latest")
+                assert len(receipts) == len(batch)
+                assert [r["transactionHash"] for r in receipts] == list(submitted)
+                assert all(r["status"] == "0x1" for r in receipts)
+        assert int(rpc("eth_getBalance", vault, "latest"), 16) == position * (position + 1) // 2
     frontier = bytearray()
     for level in range(16):
         for child in range((position >> (level * 2)) & 3):
@@ -74,45 +154,103 @@ def prefill(rpc, send, vault, position):
     return bytes(frontier)
 
 
-def generate(out, position=0, anvil_port=None):
+@contextmanager
+def fork(rpc):
+    snapshot = rpc("evm_snapshot")
+    try:
+        yield
+    finally:
+        if not rpc("evm_revert", snapshot):
+            raise RuntimeError("could not restore destination after control")
+
+
+@contextmanager
+def manual_mining(rpc):
+    rpc("evm_setAutomine", False)
+    try:
+        yield
+    finally:
+        rpc("evm_setAutomine", True)
+
+
+def generate(out, position=0, anvil_port=None, *, order=None, payout=None, delivery=None,
+             delayed=False, legacy=False, before=2, between=1, publish_each=False):
     if not __debug__:
         raise RuntimeError("Evidence generation requires assertions enabled")
     if not 0 <= position <= 4096:
         raise ValueError("Rehearsal limits the number of local deposits to 4096")
-    legacy = ORDER.read_bytes()
-    assert len(legacy) == 852
-    terms = legacy[220:596]
+    if not 1 <= before <= 256 or not 1 <= between <= 256:
+        raise ValueError("Choose 1 to 256 unrelated transfers in each group")
+    if legacy and (delayed or order is not None):
+        raise ValueError("Legacy replay only supports a same-block fixture fill")
+    fixture = None
+    if order is None:
+        if payout is not None or delivery is not None or anvil_port is not None:
+            raise ValueError("A fresh run needs --order and --payout")
+        fixture = ORDER.read_bytes()
+        assert len(fixture) == 852
+        prefix, payout = fixture[:596], fixture[724:756]
+        delivery = int.from_bytes(fixture[756:788], "big")
+    else:
+        if order.resolve() == (out / "order.bin").resolve():
+            raise ValueError("Use a distinct input name. order.bin is the observed export")
+        prefix = order.read_bytes()
+        if len(prefix) != 596 or payout is None:
+            raise ValueError("Expected a 596-byte order and --payout")
+        payout = bytes.fromhex(payout.removeprefix("0x"))
+    if len(payout) != 32 or not any(payout):
+        raise ValueError("Payout must be a nonzero 32-byte Solana address")
+    terms = prefix[220:]
     expiry = int.from_bytes(terms[288:296], "big")
-    timestamp = int.from_bytes(legacy[-32:], "big")
+    minimum = int.from_bytes(terms[176:192], "big")
+    if delivery is None:
+        delivery = minimum + 1
+    if any(terms[144:176]) or not 0 < minimum <= delivery < 2**128:
+        raise ValueError("Expected native ETH and a u128 delivery at or above the order minimum")
+    # The fixture declared 99 and paid 100. For fresh runs declare the order
+    # minimum and authenticate the actual amount paid, including any surplus.
+    declared = delivery - 1 if fixture else minimum
     # --anvil-port is the private Anvil created by web/scripts/evm-check.mjs.
     # That path has already deployed and initialized the actual row verifier.
     chain = local_osaka() if anvil_port is None else nullcontext(loopback_rpc(anvil_port))
     with chain as rpc:
-        assert int(rpc("eth_chainId"), 16) == 31337
+        assert int(rpc("eth_chainId"), 16) == int.from_bytes(prefix[96:104], "big") == 31337
         assert "anvil" in rpc("web3_clientVersion").lower()
+
         def digest(data):
             return raw(rpc("web3_sha3", "0x" + data.hex()))
 
+        assert terms[:32] == digest(b"DRGPOOL5/SCOPE/v1" + prefix[:96])
+        assert terms[32:64] == digest(b"DRGPOOL5/EVM/SCOPE/v1" + prefix[96:156])
+        assert any(prefix[188:220])
+        assert terms[344:] == digest(b"DRGXC/SOLANA-EVM/OPEN/v1" + terms[:64] + prefix[188:220])
+        intent = digest(b"DRGXC/TERMS/v1" + terms)
+        key = digest(b"DRGXC/FILLKEY/v1" + intent + terms[32:64])
         send = transaction_sender(rpc)
-        vault = "0x" + legacy[104:124].hex()
-        rpc("anvil_setTime", (timestamp - position - 100) * 1000)
+        vault = "0x" + prefix[104:124].hex()
+        if fixture:
+            timestamp = int.from_bytes(fixture[-32:], "big")
+            rpc("anvil_setTime", (timestamp - position * (2 if publish_each else 1) - 100) * 1000)
         if anvil_port is None:
             deployed = send(VAULT.read_bytes())["contractAddress"]
             assert deployed.lower() == vault
             send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)")
-                 + b"".join(map(word, [123, 456, 789, 1, 2, 3600])), vault)
+                 + prefix[124:156] + b"".join(map(word, [456, 789, 1, 2, 3600])), vault)
         code = VAULT.with_name("DreggFiVault.bin").read_bytes()
         assert raw(rpc("eth_getCode", vault, "latest")) == code
+        assert raw(rpc("eth_getStorageAt", vault, "0x2", "latest")) == terms[32:64]
         assert int(rpc("eth_call", dict(to=vault, data="0x0be4f422"), "latest"), 16) == 0
-        siblings = prefill(rpc, send, vault, position)
+        siblings = prefill(rpc, send, vault, position, publish_each)
         out.mkdir(exist_ok=True, parents=True)
-        clean = rpc("evm_snapshot")
+        latest = int(rpc("eth_getBlockByNumber", "latest", False)["timestamp"], 16)
+        if latest >= expiry:
+            raise ValueError("No time left to fill this order")
 
         def checkpoint():
             b = rpc("eth_getBlockByNumber", "latest", False)
             h = header(b)
             assert digest(h) == raw(b["hash"])
-            pin = raw(b["hash"]) + legacy[96:104] + raw(vault) + digest(code)
+            pin = raw(b["hash"]) + prefix[96:104] + raw(vault) + digest(code)
             return b, h, pin
 
         def witness(block, slot):
@@ -121,7 +259,6 @@ def generate(out, position=0, anvil_port=None):
             storage = proof["storageProof"][0]
             return [list(map(raw, proof["accountProof"])), list(map(raw, storage["proof"]))], int(storage["value"], 16)
 
-        rpc("evm_setAutomine", False)
         # Two authenticated refusals. A positive state at expiry+1 and
         # an empty state at expiry are both insufficient for a refund.
         def empty_case(name, when, expected):
@@ -131,52 +268,92 @@ def generate(out, position=0, anvil_port=None):
             assert int(b["timestamp"], 16) == when
             state, scope = witness(b, word(2))
             assert word(scope) == terms[32:64]
-            key = legacy[660:692]
             path, value = witness(b, digest(key + word(103)))
             assert value == expected
-            bundle = rlp([b"DRGNAE01", legacy[:596], h, *state, path[1]])
+            bundle = rlp([b"DRGNAE01", prefix, h, *state, path[1]])
             (out / (name + "-pin.bin")).write_bytes(pin)
             (out / (name + ".bin")).write_bytes(bundle)
             print(name, b["hash"], "bytes", len(bundle))
 
-        empty_case("at-expiry", expiry, 0)
-        empty_case("empty", expiry + 1, 0)
-        if not rpc("evm_revert", clean):
-            raise RuntimeError("could not restore pre-fill destination")
-        rpc("evm_setAutomine", False)
-        rpc("evm_setNextBlockTimestamp", timestamp)
-        sender = rpc("eth_accounts")[0]
-        nonce = int(rpc("eth_getTransactionCount", sender, "latest"), 16)
-        ids = []
-        for i, (data, value) in enumerate([(target_call(terms, legacy[724:756]), 100), (sig("commitRoot()"), 0)]):
-            tx = dict(to=vault, data="0x" + data.hex(), value=hex(value), gas="0x200000", nonce=hex(nonce+i))
-            tx["from"] = sender
-            ids.append(rpc("eth_sendTransaction", tx))
-        rpc("evm_mine")
-        b, h, pin = checkpoint()
-        assert b["transactions"] == ids
-        rs = [rpc("eth_getTransactionReceipt", i) for i in ids]
-        event = rs[0]["logs"][-1]
-        assert b"".join(map(raw, event["topics"] + [event["data"]])) == legacy[596:]
-        # RLP(0) and RLP(1) split at the first nibble, leaving 0 and 1.
-        leaves = [rlp([bytes([0x30 | i]), receipt(r)]) for i, r in enumerate(rs)]
-        branch = [b""] * 17
-        branch[8], branch[0] = map(digest, leaves)
-        root = rlp(branch)
-        assert digest(root) == raw(b["receiptsRoot"])
-        state, scope = witness(b, word(2))
-        assert word(scope) == terms[32:64]
-        assert int(rs[0]["logs"][0]["topics"][1], 16) == position
-        assert int(rs[1]["logs"][0]["topics"][1], 16) == position + 1
-        tag = b"DRGFEV02" if position else b"DRGFEV01"
-        bundle = rlp([tag, legacy[:596], h, *state, root, *leaves, *([siblings] if position else [])])
-        (out / "order.bin").write_bytes(legacy)
-        (out / "pin.bin").write_bytes(pin)
-        (out / "fill.bin").write_bytes(bundle)
-        print("fill", b["hash"], "gas", [int(r["gasUsed"], 16) for r in rs], "bytes", len(bundle))
+        # The solver uses its own funded Anvil account. Its nonces order the
+        # intervening plain ETH transfers without requiring a mempool policy.
+        sender, peer = rpc("eth_accounts")[1:3]
+        transfer = (peer, b"", 1)
+        fill = (vault, target_call(terms, payout, declared), delivery)
+        commit = (vault, sig("commitRoot()"), 0)
 
-        empty_case("already-filled", expiry + 1, 1)
-        rpc("evm_setAutomine", True)
+        def mine(calls):
+            submitted = mine_ordered(rpc, sender, calls)
+            b, h, pin = checkpoint()
+            assert submitted.keys() <= set(b["transactions"])
+            rs = [rpc("eth_getTransactionReceipt", txid) for txid in b["transactions"]]
+            proofs = receipt_proofs(b, rs, digest)
+            # Select by the submitted transaction hash. Only the mined
+            # receipts determine the indices used for the inclusion proofs.
+            mined = {}
+            for r, path in zip(rs, proofs):
+                call = submitted.get(r["transactionHash"])
+                if call in (fill, commit):
+                    mined[call] = (r, path)
+            return b, h, pin, mined
+
+        with manual_mining(rpc):
+            with fork(rpc):
+                empty_case("at-expiry", expiry, 0)
+                empty_case("empty", expiry + 1, 0)
+            # Explicitly leave the fork's future clock. Anvil can otherwise
+            # mine several consecutive blocks with the same wall-clock second.
+            if not fixture:
+                timestamp = max(latest + 1, int(time.time()))
+                if timestamp > expiry:
+                    raise ValueError("Order expired before the solver could pay")
+            rpc("evm_setNextBlockTimestamp", timestamp)
+            batch = [transfer] * (0 if legacy else before) + [fill]
+            publication = [transfer] * (0 if legacy else between) + [commit]
+            b, h, pin, mined = mine(batch if delayed else batch + publication)
+            fill_header = h
+            fill_block = b
+            fr, fp = mined[fill]
+            if delayed:
+                rpc("evm_setNextBlockTimestamp", timestamp + 12)
+                b, h, pin, mined = mine(publication)
+                assert b["parentHash"] == fill_block["hash"]
+            cr, cp = mined[commit]
+            fi, ci = (int(r["transactionIndex"], 16) for r in (fr, cr))
+            assert delayed or fi < ci
+            filled = int(fill_block["timestamp"], 16)
+            published = int(b["timestamp"], 16)
+            assert filled <= expiry and (filled < published if delayed else filled == published)
+            event = fr["logs"][-1]
+            assert event["address"].lower() == vault
+            assert list(map(raw, event["topics"][1:])) == [intent, key, terms[:32]]
+            data = raw(event["data"])
+            assert data[:64] == payout + word(delivery)
+            assert data[96:] == word(filled)
+            export = prefix + b"".join(map(raw, event["topics"])) + data
+            assert len(export) == 852 and (fixture is None or export == fixture)
+            state, scope = witness(b, word(2))
+            assert word(scope) == terms[32:64]
+            assert int(fr["logs"][0]["topics"][1], 16) == position
+            assert int(cr["logs"][0]["topics"][1], 16) == position + 1
+            assert int(cr["logs"][0]["data"], 16) == published
+            if legacy:
+                assert len(fp) == len(cp) == 2 and fp[0] == cp[0]
+                tag = b"DRGFEV02" if position else b"DRGFEV01"
+                tail = [*fp, cp[1], *([siblings] if position else [])]
+            else:
+                tag = b"DRGFEV04" if delayed else b"DRGFEV03"
+                tail = [*([fill_header] if delayed else []), number(fi), fp, number(ci), cp, siblings]
+            bundle = rlp([tag, prefix, h, *state, *tail])
+            (out / "order.bin").write_bytes(export)
+            (out / "pin.bin").write_bytes(pin)
+            (out / "fill.bin").write_bytes(bundle)
+            print(tag.decode(), "fill", fill_block["hash"], fi, "publication", b["hash"], ci,
+                  "gas", [int(r["gasUsed"], 16) for r in (fr, cr)], "bytes", len(bundle))
+
+            # Leave the caller's chain at the actual publication checkpoint.
+            with fork(rpc):
+                empty_case("already-filled", max(expiry, published) + 1, 1)
 
 
 if __name__ == "__main__":
@@ -184,5 +361,12 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--position", type=int, default=0)
     parser.add_argument("--anvil-port", type=int, help="Use the initialized local evm-check harness")
-    args = parser.parse_args()
-    generate(args.out, args.position, args.anvil_port)
+    parser.add_argument("--order", type=Path, help="596-byte funded order from the browser")
+    parser.add_argument("--payout", help="Solver's 32-byte Solana payout account, hex")
+    parser.add_argument("--delivery", type=int, help="Wei to pay (default minimum + 1)")
+    parser.add_argument("--publish-each", action="store_true", help="Publish every prior deposit to exercise a populated storage trie")
+    parser.add_argument("--before", type=int, default=2, help="Transfers before the fill")
+    parser.add_argument("--between", type=int, default=1, help="Transfers before publication")
+    parser.add_argument("--delayed", action="store_true", help="Publish in the next block")
+    parser.add_argument("--legacy", action="store_true", help="Replay DRGFEV01/02 fixture layout")
+    generate(**vars(parser.parse_args()))
