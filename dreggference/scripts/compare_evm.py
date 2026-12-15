@@ -21,7 +21,8 @@ def compare(report, reference):
     print("Deployment, setup and later root publication are excluded from each action.")
     for key in ("deposit-eth-first", "deposit-eth-idle", "commit-root",
                 "deposit-eth-first-and-commit", "deposit-eth-repeat-and-commit",
-                "verify-transfer", "transfer-self", "transfer-relayed", "withdraw-eth-two"):
+                "verify-transfer", "transfer-self", "transfer-relayed", "withdraw-eth-two",
+                "intent-fill", "intent-fill-two", "rfq"):
         def cell(data):
             row = data["receipts"].get(key)
             return f'{row["gas"]:,} / {row["calldataBytes"]:,}' if row else "—"

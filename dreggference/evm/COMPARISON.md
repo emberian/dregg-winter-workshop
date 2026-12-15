@@ -40,6 +40,15 @@ explicitly includes publication.
 | Self-submitted transfer | — | 4,456,311 / 81,220 |
 | Two-note relayed transfer with fee | — | 4,478,156 / 82,372 |
 | Two-note ETH withdrawal | — | 4,482,407 / 82,372 |
+| Intent fill with 10 bps fee | — | 4,627,739 / 81,540 |
+| Intent fill, two orders and two proofs | — | 9,244,282 / 164,484 |
+| Atomic RFQ, both legs | — | 8,790,619 / 162,436 |
+
+For RFQ compare two independent parties settling both legs atomically. Record
+who learns the pair and size, who can decline after seeing the quote, the
+deadline, and whether both recipients can recover and spend. SEAL §4.6 keeps
+pair and size off chain but discloses the request to solicited makers.
+Track uniform-price auctions separately in the [workshop](../../docs/WORKSHOP_STATE.md).
 
 Local standalone publication follows two deposits. The deposit ABIs and
 recovery data differ. Record the exact prefix, token, payer, prior publication
