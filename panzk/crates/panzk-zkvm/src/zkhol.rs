@@ -19,6 +19,9 @@ use std::collections::HashMap;
 
 #[path = "zkhol/bundle.rs"]
 mod bundle;
+#[path = "zkhol/incremental.rs"]
+mod incremental;
+pub use incremental::CheckedDag;
 
 pub const T_TYVAR: u8 = 0;
 pub const T_TYOP0: u8 = 1;
@@ -718,12 +721,7 @@ impl Dag {
 /// `PanZk.ZkHol.checkDag`, with the first failing check named.
 pub fn check_dag(d: &Dag) -> Result<(), String> {
     d.w.base_ok()?;
-    for (k, s) in d.steps.iter().enumerate() {
-        if !d.step_ok(k as u32, s) {
-            return Err(format!("step {k} ({s:?}) does not check"));
-        }
-    }
-    Ok(())
+    incremental::check_steps(d, 0..d.steps.len())
 }
 
 // ------------------------------------------------------------------------------------------------
