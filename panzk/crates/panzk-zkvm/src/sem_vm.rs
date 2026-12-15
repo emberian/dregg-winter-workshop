@@ -3122,6 +3122,13 @@ impl SemVmProgram {
         out.extend_from_slice(&(self.hash_kind.rounds() as u64).to_le_bytes());
         out.extend_from_slice(&stmt.to_bytes());
         shape.write_statement_words(&mut out);
+        self.write_channel_words(&mut out);
+        debug_assert_eq!(out.len() % 8, 0);
+        out
+    }
+
+    /// Canonical transcript suffix for program registrations with attached channels.
+    pub(crate) fn write_channel_words(&self, out: &mut Vec<u8>) {
         if !self.channels.is_empty() {
             // Bind declared zero-column channel topology onto 64-bit transcript words; omitted
             // completely when `self.channels` is empty so existing books keep identical digests.
@@ -3148,8 +3155,6 @@ impl SemVmProgram {
                 }
             }
         }
-        debug_assert_eq!(out.len() % 8, 0);
-        out
     }
 
     /// Build zero-column [`ChannelCo`] instances over the active region segments in `layout`.
