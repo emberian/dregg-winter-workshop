@@ -91,3 +91,41 @@ With CPU_WORKER=1 and R1 the encrypted worker also matched and paid
 nine ticks. Packing took 21204 ms across nine queries (zero GPU blocks).
 Passes took 20051 / 2794 ms. This control keeps encryption, unlike the
 local AVX512 reference.
+
+## Complete encrypted decode after local prefill
+
+Persvati `~/mdpool/dww-compute/decode2.log`, R1. The first five prompt
+tokens ran locally (608 ms) and selected 11751. The encrypted continuation
+took **12336 ms** vs **206 ms** for the equivalent local decode. All 96
+trunk projections ran remotely, with 96 authenticated sketch hits, 96
+compact receipts checked, 96 successful decryptions and zero rejects.
+The client selected 13 and matched the reference transcript tip.
+The last response left 95 ticks acknowledged. Flushing confirmed tick
+96 (9600 test units). No encrypted full-prompt trunk timing claimed.
+
+| Phase or counter | Observation |
+|---|---:|
+| Buyer pin + load | 640 ms |
+| Fused sketch preparation | 277.940 s, 43786990 bytes |
+| Worker launch + test tab attach | 92 ms |
+| Registration with prepared sketches | 36.512 s |
+| Stage one KSK | 7.10 ms, 118784 bytes |
+| Queries / replies | 2171424 / 4146432 bytes |
+| Worker frame input / output | 2316591 / 4461497 bytes |
+| Packing / scan wall sums | 10621 / 3503 ms |
+| GPU packing blocks / total | 282 / 282, no scan fallback logged |
+| Waiting for mask after scan | 163 ms |
+
+The worker overlaps packing and scan. A shared KSK already spans the
+trunk. The next useful comparison is independent checks on a retained
+private sketch cache across sessions, including durable rejection and
+retirement. Never share the secret probes with the worker.
+
+Measured with rustc 1.99.1 linked to the warm dev node library
+`50db6cc75d2a4283` and dark-pouw `8f4bd8e36f355b0f`. The separate cold
+library build was stopped after warm reuse. The warm tree predates the
+additional sampling checker and channel pay_at API. This path uses greedy
+generation and the packed payer's pay method. The decode run used the
+driver before adding repeat, fault and CPU controls and the worker before
+transfer instrumentation. The gate controls exercised those additions.
+Missing model and wrong length both exited before worker startup.
