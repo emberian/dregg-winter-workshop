@@ -313,7 +313,6 @@ structure ValidPayWordSettle (d maxSteps : Nat)
   paid             : BitVec 64
   refund           : BitVec 64
   payeeSalt        : List (BitVec 64)
-  refundSalt       : List (BitVec 64)
   authSk           : List (BitVec 64)
   authGuard        : List (BitVec 64)
   hasset           : asset.length = 4
@@ -324,7 +323,6 @@ structure ValidPayWordSettle (d maxSteps : Nat)
   hpayerOwn        : payerRefundOwner.length = 4
   htick            : tickPreimage.length = 4
   hpayeeSalt       : payeeSalt.length = 3
-  hrefundSalt      : refundSalt.length = 3
   hauthSk          : authSk.length = 4
   hauthGuard       : authGuard.length = 4
   happNonZero      : payWordAppTag payRoot maxTicks unitPrice expirySlot payeeOwner payerRefundOwner ≠
@@ -368,8 +366,22 @@ structure ValidPayWordSettle (d maxSteps : Nat)
                        payeeProceedsCm = note5Commit asset paid payeeOwner (List.replicate 4 0#64) payeeSalt
   hpayeeZero       : k = 0#64 → payeeProceedsCm = List.replicate 4 0#64
   hrefundPos       : refund ≠ 0#64 →
-                       payerRefundCm = note5Commit asset refund payerRefundOwner (List.replicate 4 0#64) refundSalt
+                       payerRefundCm = note5Commit asset refund payerRefundOwner (List.replicate 4 0#64) saltIn
   hrefundZero      : refund = 0#64 → payerRefundCm = List.replicate 4 0#64
+
+/-- The payer can enumerate every positive refund from the funded opening.
+The actual tick count lies in the bounded search, even if a worker settles
+a prefix. No envelope, worker secret or tick preimage enters the search. -/
+theorem payword_refund_recoverable {d maxSteps : Nat}
+    {root scope nf proceeds change : List (BitVec 64)} {expiry mode : BitVec 64}
+    (v : ValidPayWordSettle d maxSteps root scope nf proceeds change expiry mode)
+    (h : v.refund ≠ 0#64) :
+    ∃ k : Nat, k ≤ v.maxTicks.toNat ∧ k ≤ maxSteps ∧
+      change = note5Commit v.asset (BitVec.ofNat 64 (v.depositAmt.toNat - k * v.unitPrice.toNat))
+        v.payerRefundOwner (List.replicate 4 0#64) v.saltIn := by
+  refine ⟨v.k.toNat, v.hkLeMax, Nat.le_trans v.hkLeMax v.hmaxLeSteps, ?_⟩
+  rw [← v.hpaidMul, ← v.hconserve, Nat.add_sub_cancel_left]
+  simpa using v.hrefundPos h
 
 /-! ## 4. Zero-Magic-Offset `SlabM` Circuit Construction -/
 
@@ -418,7 +430,6 @@ structure PayWordPrivHandles where
   tickPreimage     : WVec 4
   refund           : WWord
   payeeSalt        : WVec 3
-  refundSalt       : WVec 3
 
 /-- Private body of `pool5PayWordSettleCircuit d maxSteps`. -/
 def pool5PayWordBody (d maxSteps : Nat) (pub : PayWordSettlePubWires) :
@@ -438,7 +449,6 @@ def pool5PayWordBody (d maxSteps : Nat) (pub : PayWordSettlePubWires) :
   let tickPreimage     ← allocPrivVec 4
   let refund           ← allocPrivWord
   let payeeSalt        ← allocPrivVec 3
-  let refundSalt       ← allocPrivVec 3
   let authSk           ← allocPrivVec 4
   let authGuard        ← allocPrivVec 4
   let zeroAppTag       ← allocPrivVec 4
@@ -493,13 +503,15 @@ def pool5PayWordBody (d maxSteps : Nat) (pub : PayWordSettlePubWires) :
   assertGatedEqVec kNz pub.payeeProceedsCm payeeCmCalc
   assertZeroWhenMaskZeroVec kNz pub.payeeProceedsCm
   let hasRefundMask ← isNonZeroMaskW refund
+  -- The payer already knows this private, per-channel salt. An independent
+  -- worker-chosen salt would make the refund hostage to memo delivery.
   let refundCmCalc ← turboShake1BlockW note5Tag
-    (asset ++w WVec.ofSingle refund ++w payerRefundOwner ++w zeroAppTag ++w refundSalt)
+    (asset ++w WVec.ofSingle refund ++w payerRefundOwner ++w zeroAppTag ++w saltIn)
     poolDomain
   assertGatedEqVec hasRefundMask pub.payerRefundCm refundCmCalc
   assertZeroWhenMaskZeroVec hasRefundMask pub.payerRefundCm
   return (pub, { asset, depositAmt, saltIn, leafIdx, chanSecret, payRoot, maxTicks, unitPrice,
-                 payeeOwner, payerRefundOwner, k, tickPreimage, refund, payeeSalt, refundSalt })
+                 payeeOwner, payerRefundOwner, k, tickPreimage, refund, payeeSalt })
 
 theorem pool5PayWordBody_pubIoRev (d maxSteps : Nat) (pub : PayWordSettlePubWires) (s : SlabSt) :
     ((pool5PayWordBody d maxSteps pub).run s).2.pubIoRev = s.pubIoRev := by
@@ -623,7 +635,6 @@ theorem pool5PayWordBody_sound (w : Nat → BitVec 64) (d maxSteps : Nat)
   apply (allocPrivVec_sound w 4).step; intro tickPreimage _
   apply (allocPrivWord_sound w).step; intro refund _
   apply (allocPrivVec_sound w 3).step; intro payeeSalt _
-  apply (allocPrivVec_sound w 3).step; intro refundSalt _
   apply (allocPrivVec_sound w 4).step; intro authSk _
   apply (allocPrivVec_sound w 4).step; intro authGuard _
   apply (allocPrivVec_sound w 4).step; intro zeroAppTag _
@@ -674,7 +685,7 @@ theorem pool5PayWordBody_sound (w : Nat → BitVec 64) (d maxSteps : Nat)
   apply (assertZeroWhenMaskZeroVec_sound w kNz pub.payeeProceedsCm).step; intro _ hPayeeOff
   apply (isNonZeroMaskW_sound w refund).step; intro hasRefundMask hHasRef
   apply (turboShake1BlockW_sound w note5Tag
-    (asset ++w WVec.ofSingle refund ++w payerRefundOwner ++w zeroAppTag ++w refundSalt) poolDomain).step
+    (asset ++w WVec.ofSingle refund ++w payerRefundOwner ++w zeroAppTag ++w saltIn) poolDomain).step
   intro refundCmCalc hRefundCm
   apply (assertGatedEqVec_sound w hasRefundMask pub.payerRefundCm refundCmCalc).step; intro _ hRefOn
   apply (assertZeroWhenMaskZeroVec_sound w hasRefundMask pub.payerRefundCm).step; intro _ hRefOff
@@ -748,7 +759,7 @@ theorem pool5PayWordBody_sound (w : Nat → BitVec 64) (d maxSteps : Nat)
     fun hk => hPayeeOff (hKNz0 hk)
   have hRefPos : refund.val w ≠ 0#64 →
       pub.payerRefundCm.vals w =
-        note5Commit (asset.vals w) (refund.val w) (payerRefundOwner.vals w) (List.replicate 4 0#64) (refundSalt.vals w) := by
+        note5Commit (asset.vals w) (refund.val w) (payerRefundOwner.vals w) (List.replicate 4 0#64) (saltIn.vals w) := by
     intro hnz
     have hm1 : hasRefundMask.val w = BitVec.allOnes 64 := by simp [hHasRef, hnz]
     rw [hRefOn hm1]
@@ -763,11 +774,11 @@ theorem pool5PayWordBody_sound (w : Nat → BitVec 64) (d maxSteps : Nat)
   exact ⟨rfl,
     ⟨asset.vals w, depositAmt.val w, saltIn.vals w, leafIdx.val w, chanSecret.vals w,
      payRoot.vals w, maxTicks.val w, unitPrice.val w, payeeOwner.vals w, payerRefundOwner.vals w,
-     k.val w, tickPreimage.vals w, loopOut.2.val w, refund.val w, payeeSalt.vals w, refundSalt.vals w,
+     k.val w, tickPreimage.vals w, loopOut.2.val w, refund.val w, payeeSalt.vals w,
      authSk.vals w, authGuard.vals w,
      asset.vals_length w, saltIn.vals_length w, chanSecret.vals_length w, payRoot.vals_length w,
      payeeOwner.vals_length w, payerRefundOwner.vals_length w, tickPreimage.vals_length w,
-     payeeSalt.vals_length w, refundSalt.vals_length w, authSk.vals_length w,
+     payeeSalt.vals_length w, authSk.vals_length w,
      authGuard.vals_length w,
      hAppNz, hLeafLt4d, hMode, hAuthPayee, hAuthPayer, hpricePos, hkLeMax, hMaxLeSteps, hChainFinal,
      hPaidFinal, hConserve, hMem, hNfFull, hPayeeFinal, hPayeeZero, hRefPos, hRefZero⟩,
@@ -1130,6 +1141,7 @@ def emitPool5PayWordWprg (d maxSteps : Nat) (outPath : String) : IO Unit := do
 end PanZk.Authmesh.Pool5PayWord
 
 #assert_std_axioms
+  PanZk.Authmesh.Pool5PayWord.payword_refund_recoverable
   PanZk.Authmesh.Pool5PayWord.payWordChain_add
   PanZk.Authmesh.Pool5PayWord.payWordChanDomain_msg_bytes
   PanZk.Authmesh.Pool5PayWord.payWordAppTag_msg_bytes

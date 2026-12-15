@@ -2,6 +2,13 @@
 //! before learning the challenge, then returns one serialized Bonsai pass.
 //! The client holds the payer and independently replays with local weights.
 
+mod journal;
+mod policy;
+use dreggference_wire::tab_voucher::TAB_TICK_WIRE_BYTES as FRAME;
+use journal::Journal;
+pub use policy::{InferenceCall, InferencePolicy};
+use std::path::Path;
+
 use super::{
     engine_err, stapled_prompt_digest_for_tokens, BonsaiRunConfig, InferenceError,
     Pool5PayWordChannelTerms, SeedSource, StapledReplayModel, StapledReplayVerifier, TabTickFrame,
@@ -13,6 +20,9 @@ use dreggference_wire::{pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS, receipt:
 pub struct InferenceMeter<'a> {
     replay: StapledReplayVerifier<'a>,
     channel: TabTickSession,
+    outbox: Journal,
+    failed: bool,
+    model_plan: [u8; 32],
     temperature_q16: u32,
     pending: Option<(VrfServerCommitment, [u8; 32])>,
 }
@@ -32,6 +42,7 @@ impl<'a> InferenceMeter<'a> {
         expiry: u64,
         worker: [u8; 32],
         buyer: [u8; 32],
+        outbox: &Path,
     ) -> Result<Self, InferenceError> {
         // The wire hash chain supports longer runs than the registered
         // settlement circuit. Even a timeout would fail for oversized terms.
@@ -53,7 +64,23 @@ impl<'a> InferenceMeter<'a> {
             worker,
             buyer,
         )?;
+        let outbox = Journal::lock(
+            outbox,
+            b"client",
+            &scope,
+            &channel.shielded_terms().expect("always Pool5").app_tag(),
+        )?;
+        outbox.save(&[], true)?;
+        let plan = model.model.verifiable_model_plan_digest(
+            super::VerifiableTokenMode::ChunkBuf,
+            config.chunk_buf_config(),
+            config.act_bits,
+            (super::ScaleQuantMode::ColMaxNorm7, config.act_bits),
+        );
         Ok(Self {
+            model_plan: sha256(&[&model.model_commitment(), &plan]),
+            outbox,
+            failed: false,
             replay,
             channel,
             temperature_q16,
@@ -69,12 +96,13 @@ impl<'a> InferenceMeter<'a> {
         self.channel.released_ticks()
     }
 
-    pub fn challenge(
+    fn challenge(
         &mut self,
         commit: VrfServerCommitment,
         slot: u64,
     ) -> Result<[u8; 32], InferenceError> {
-        if self.pending.is_some()
+        if self.failed
+            || self.pending.is_some()
             || self.channel.remaining_ticks() == 0
             || slot >= self.terms().expiry_slot
         {
@@ -92,7 +120,7 @@ impl<'a> InferenceMeter<'a> {
 
     /// Return only the replayed token and its cumulative payment. A failed
     /// replay may poison the forward state. Stop this generation on error.
-    pub fn accept(
+    fn accept(
         &mut self,
         response: Vec<u8>,
         slot: u64,
@@ -104,6 +132,8 @@ impl<'a> InferenceMeter<'a> {
             .pending
             .take()
             .ok_or_else(|| engine_err("unsolicited response"))?;
+        self.failed = true;
+        let digest = sha256(&[&response]);
         let verdict = self
             .replay
             .verify_next_replay_bytes(
@@ -115,7 +145,61 @@ impl<'a> InferenceMeter<'a> {
             )
             .map_err(|e| engine_err(e.to_string()))?;
         let frame = self.channel.release_stapled_verified_tick(&verdict)?;
-        Ok((verdict.selected_token(), frame))
+        let token = verdict.selected_token();
+        self.outbox.save(
+            &[&digest, &token.to_le_bytes(), &frame.to_wire_bytes()],
+            false,
+        )?;
+        self.failed = false;
+        Ok((token, frame))
+    }
+
+    /// After a crash, redeliver only the last payment for the exact accepted
+    /// response. No payer seed or authority to issue a new tick is persisted.
+    pub fn recover_payment(
+        path: &Path,
+        scope: [u8; 32],
+        terms: Pool5PayWordChannelTerms,
+        response: &[u8],
+    ) -> Result<(u32, TabTickFrame), InferenceError> {
+        let journal = Journal::lock(path, b"client", &scope, &terms.app_tag())?;
+        Self::read_payment(&journal, scope, terms, response)
+    }
+
+    /// Redelivery while the payer is still running. Never consumes a
+    /// pending challenge or advances either the replay state or the meter.
+    pub fn last_payment(&self, response: &[u8]) -> Result<(u32, TabTickFrame), InferenceError> {
+        Self::read_payment(
+            &self.outbox,
+            self.channel.current_voucher().allowance_id,
+            *self.terms(),
+            response,
+        )
+    }
+
+    fn read_payment(
+        journal: &Journal,
+        scope: [u8; 32],
+        terms: Pool5PayWordChannelTerms,
+        response: &[u8],
+    ) -> Result<(u32, TabTickFrame), InferenceError> {
+        let data = journal.read()?;
+        if data.len() != 36 + FRAME || data[..32] != sha256(&[response]) {
+            return Err(engine_err("no saved payment for this response"));
+        }
+        let mut verifier = super::ShieldedPayWordVerifier::new(
+            terms,
+            scope,
+            POOL5_PAYWORD_DEFAULT_MAX_STEPS as u32,
+        )
+        .map_err(|_| engine_err("bad payment terms"))?;
+        verifier
+            .verify_wire_tick(&data[36..])
+            .map_err(|_| engine_err("bad saved payment"))?;
+        let token = u32::from_le_bytes(data[32..36].try_into().unwrap());
+        let frame =
+            TabTickFrame::from_wire_bytes(&data[36..]).map_err(|_| engine_err("bad frame"))?;
+        Ok((token, frame))
     }
 }
 
@@ -127,6 +211,7 @@ pub struct WorkerMeter {
     verifier: super::ShieldedPayWordVerifier,
     terms: Pool5PayWordChannelTerms,
     phase: Phase,
+    journal: Journal,
 }
 
 enum Phase {
@@ -134,6 +219,13 @@ enum Phase {
     Offered([u8; 32]),
     AwaitingPayment,
     Failed,
+}
+
+/// Creation never overwrites a live lease. Restart never creates an empty
+/// journal when the authoritative one is missing.
+pub enum WorkerJournal<'a> {
+    Create(&'a Path),
+    Resume(&'a Path),
 }
 
 impl WorkerMeter {
@@ -147,7 +239,7 @@ impl WorkerMeter {
         terms: Pool5PayWordChannelTerms,
         secret: &[u8; 32],
         salt: [u8; 24],
-        last_frame: Option<&[u8]>,
+        store: WorkerJournal,
     ) -> Result<Self, InferenceError> {
         let amount = terms
             .unit_price
@@ -163,16 +255,48 @@ impl WorkerMeter {
         let mut verifier =
             super::ShieldedPayWordVerifier::new(terms, scope, terms.max_ticks as u32)
                 .map_err(|e| engine_err(format!("invalid channel: {e:?}")))?;
-        if let Some(frame) = last_frame {
-            verifier
-                .verify_wire_tick(frame)
-                .map_err(|e| engine_err(format!("invalid journal: {e:?}")))?;
-        }
+        let (path, create) = match store {
+            WorkerJournal::Create(p) => (p, true),
+            WorkerJournal::Resume(p) => (p, false),
+        };
+        let journal = Journal::lock(path, b"worker", &scope, &terms.app_tag())?;
+        let phase = if create {
+            journal.save(&[&[0; FRAME]], true)?;
+            Phase::Ready
+        } else {
+            let data = journal.read()?;
+            let frame = data
+                .get(..FRAME)
+                .ok_or_else(|| engine_err("short worker journal"))?;
+            if frame != [0; FRAME] {
+                verifier
+                    .verify_wire_tick(frame)
+                    .map_err(|e| engine_err(format!("invalid journal: {e:?}")))?;
+            }
+            if data.len() == FRAME {
+                Phase::Ready
+            } else {
+                Phase::AwaitingPayment
+            }
+        };
         Ok(Self {
             verifier,
             terms,
-            phase: Phase::Ready,
+            phase,
+            journal,
         })
+    }
+
+    /// Repeat delivery without another model pass or another random draw.
+    pub fn pending_response(&self) -> Result<Vec<u8>, InferenceError> {
+        if !matches!(self.phase, Phase::AwaitingPayment) {
+            return Err(engine_err("no pending response"));
+        }
+        let mut data = self.journal.read()?;
+        if data.len() <= FRAME {
+            return Err(engine_err("missing pending response"));
+        }
+        Ok(data.split_off(FRAME))
     }
 
     pub fn voucher(&self) -> super::TabTickVoucher {
@@ -226,23 +350,49 @@ impl WorkerMeter {
             step,
             None,
         )?;
+        let token = pass.bundle.selected_token;
+        let bytes = pass.bundle.into_replay_bytes();
+        let v = self.voucher();
+        let tip = if v.tick == 0 {
+            [0; FRAME]
+        } else {
+            TabTickFrame {
+                tab_id: v.tab_id,
+                allowance_id: v.allowance_id,
+                tick: v.tick,
+                preimage: v.preimage,
+            }
+            .to_wire_bytes()
+        };
+        self.journal.save(&[&tip, &bytes], false)?;
         self.phase = Phase::AwaitingPayment;
-        Ok((pass.bundle.selected_token, pass.bundle.into_replay_bytes()))
+        Ok((token, bytes))
     }
 
-    pub fn acknowledge(&mut self, frame: &[u8]) -> Result<(), InferenceError> {
-        if !matches!(self.phase, Phase::AwaitingPayment)
-            || TabTickFrame::from_wire_bytes(frame)
-                .map_err(|_| engine_err("invalid payment frame"))?
-                .tick
-                != self.voucher().tick + 1
+    /// Returns false for an exact retry of the last acknowledgement. It
+    /// cannot clear a newer outstanding response.
+    pub fn acknowledge(&mut self, frame: &[u8]) -> Result<bool, InferenceError> {
+        let received = TabTickFrame::from_wire_bytes(frame)
+            .map_err(|_| engine_err("invalid payment frame"))?;
+        let v = self.voucher();
+        if v.tick != 0
+            && received.tick == v.tick
+            && received.preimage == v.preimage
+            && received.tab_id == v.tab_id
+            && received.allowance_id == v.allowance_id
         {
+            return Ok(false);
+        }
+        if !matches!(self.phase, Phase::AwaitingPayment) || received.tick != v.tick + 1 {
             return Err(engine_err("unexpected payment"));
         }
-        self.verifier
-            .verify_wire_tick(frame)
+        let mut next = self.verifier;
+        next.verify_wire_tick(frame)
             .map_err(|e| engine_err(format!("invalid payment: {e:?}")))?;
+        self.phase = Phase::Failed;
+        self.journal.save(&[frame], false)?;
+        self.verifier = next;
         self.phase = Phase::Ready;
-        Ok(())
+        Ok(true)
     }
 }

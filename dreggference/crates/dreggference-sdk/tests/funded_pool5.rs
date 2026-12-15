@@ -3,7 +3,7 @@
 //! snapshot are inputs here. The spend proof does not prove auction issuance.
 use dreggference_sdk::dreggfi_router::{
     seal_dreggfi_discovery_memo, seal_dreggfi_joinsplit_memo, AuctionDelivery, ChainDomain,
-    ChainShieldedPool, DreggFiClientWallet,
+    ChainShieldedPool, DreggFiClientWallet, PayWordStatus,
 };
 use dreggference_wire::{
     pool5::{pool5_spend_binding, DrgPool5Note},
@@ -299,20 +299,27 @@ fn two_output_host_debits_fee_and_checks_both_leaves_before_mutating() {
 }
 
 use dreggference_node::bonsai_engine::{
-    meter::{InferenceMeter, WorkerMeter},
+    meter::{InferenceMeter, InferencePolicy, VrfServerCommitment, WorkerJournal, WorkerMeter},
     stapled_prompt_digest_for_tokens, synth_bonsai_model, BonsaiModelState, BonsaiRunConfig,
     ClearFp32Backend, StapledBonsaiBackend, StapledReplayModel, StapledStepChain,
 };
 use dreggference_wire::{
     pool5_joinsplit::pool5_joinsplit_memo_hash,
+    pool5_payword::Pool5PayWordChannelTerms,
     pool5_payword::{
         pool5_payword_binding, prove_pool5_payword_settle_os, Pool5PayWordSettleWitness,
         PAYWORD_SETTLE_MODE_REFUND, PAYWORD_SETTLE_MODE_TICKS, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
     },
     receipt::sha256,
-    tab_voucher::TabTickFrame,
 };
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
+
+#[path = "support/observer.rs"]
+mod observer;
+use panzk_zkvm::{
+    anchor_powercall::{AnchorPortalHost, PowercallStatus},
+    captp_vat::MembraneRegistry,
+};
 
 const TEMP: u32 = 65536;
 const SEED: u64 = 0x57A9_1ED1;
@@ -320,7 +327,7 @@ const PROMPTS: [[u32; 2]; 2] = [[1, 2], [3, 4]];
 
 // Each worker builds its own model, state and proofs. Only compact response
 // bytes cross back. The payer never gets the worker's logits or KV state.
-fn serve(i: usize, client: &mut InferenceMeter, worker: &mut WorkerMeter) -> [u8; 108] {
+fn serve(i: usize, client: &mut InferenceMeter, worker: &mut WorkerMeter) {
     let model = synth_bonsai_model(false, &mut { SEED });
     let cfg = BonsaiRunConfig::default();
     let mut state = BonsaiModelState::new_for_model(&model, cfg.chunk_buf_config());
@@ -328,11 +335,28 @@ fn serve(i: usize, client: &mut InferenceMeter, worker: &mut WorkerMeter) -> [u8
         StapledBonsaiBackend::new(ClearFp32Backend::default(), "tiny", cfg.act_bits, None);
     let mut input = PROMPTS[i].to_vec();
     let mut chain = StapledStepChain::new(stapled_prompt_digest_for_tokens(&input));
-    let mut last = None;
+    let mut lair = observer::observer(400);
+    let mut registry = MembraneRegistry::new();
+    let book = [0x47; 50]; // local policy identifier
+    registry.create_membrane(1, lair.lair_id, book).unwrap();
+    let mut wrong = MembraneRegistry::new();
+    wrong.create_membrane(1, lair.lair_id, [0x48; 50]).unwrap();
+    let mut revoked = registry.clone();
+    revoked.revoke_membrane(1).unwrap();
+    let mut portal = AnchorPortalHost::new([0x61; 32], 400, 6, false).unwrap();
+    let mut policy = InferencePolicy {
+        portal: &mut portal,
+        lair: &mut lair,
+        registry: &registry,
+        membrane: 1,
+        constraint_book: book,
+    };
+    let mut last: Option<([u8; 108], Vec<u8>)> = None;
     for step in 0..[2, 4][i] {
         let commit = worker.offer(400).unwrap();
-        let nonce = client.challenge(commit, 400).unwrap();
-        assert!(client.challenge(commit, 400).is_err());
+        let call = policy.request(client, commit).unwrap();
+        let nonce = call.nonce();
+        assert!(policy.request(client, commit).is_err());
         let (expected, bytes) = worker
             .respond(
                 &model,
@@ -345,18 +369,51 @@ fn serve(i: usize, client: &mut InferenceMeter, worker: &mut WorkerMeter) -> [u8
             )
             .unwrap();
         assert!(worker.offer(400).is_err());
+        assert_eq!(worker.pending_response().unwrap(), bytes);
         let digest = sha256(&[&bytes]);
-        let (token, frame) = client.accept(bytes.clone(), 401).unwrap();
+        // Same perfectly valid response with the capability revoked.
+        // Both callback states and the payment frontier must stay pending.
+        policy.registry = &wrong;
+        assert!(policy.fulfill(client, &call, bytes.clone()).is_err());
+        policy.registry = &revoked;
+        assert!(policy.fulfill(client, &call, bytes.clone()).is_err());
+        assert_eq!(client.released(), step as u32);
+        assert!(!policy.lair.soons.get(call.id()).unwrap().is_resolved());
+        assert_eq!(
+            policy.portal.async_powercall(call.id()).unwrap().status,
+            PowercallStatus::Pending
+        );
+        policy.registry = &registry;
+        let (token, frame) = policy.fulfill(client, &call, bytes.clone()).unwrap();
+        assert!(policy.lair.soons.get(call.id()).unwrap().is_resolved());
+        assert!(matches!(
+            policy.portal.async_powercall(call.id()).unwrap().status,
+            PowercallStatus::Fulfilled {
+                return_amount: 0,
+                ..
+            }
+        ));
         assert_eq!(token, expected);
-        assert!(client.accept(bytes.clone(), 401).is_err());
+        assert!(policy.fulfill(client, &call, bytes.clone()).is_err());
         assert_eq!(client.released(), step as u32 + 1);
         let wire = frame.to_wire_bytes();
+        let retry = client.last_payment(&bytes).unwrap();
+        assert_eq!((retry.0, retry.1.to_wire_bytes()), (token, wire));
+        assert_eq!(client.released(), step as u32 + 1);
         let mut bad = wire;
         bad[107] ^= 1;
         assert!(worker.acknowledge(&bad).is_err());
         assert!(worker.offer(401).is_err());
-        worker.acknowledge(&wire).unwrap();
-        assert!(worker.acknowledge(&wire).is_err());
+        if let Some((prior, _)) = &last {
+            assert!(!worker.acknowledge(prior).unwrap());
+            assert_eq!(worker.pending_response().unwrap(), bytes);
+        }
+        // Drop B's final payment packet. Both endpoints will disappear.
+        if !(i == 1 && step == 3) {
+            assert!(worker.acknowledge(&wire).unwrap());
+            assert!(!worker.acknowledge(&wire).unwrap());
+            assert!(worker.pending_response().is_err());
+        }
         eprintln!(
             "worker {i} DRGRPLY1 {} B sha256={} token={token} tick={}",
             bytes.len(),
@@ -370,12 +427,18 @@ fn serve(i: usize, client: &mut InferenceMeter, worker: &mut WorkerMeter) -> [u8
         input = vec![token];
         last = Some((wire, bytes));
     }
-    let (wire, stale) = last.unwrap();
+    let (_, stale) = last.unwrap();
     // One worker proves the wrong continuation under a fresh challenge.
     // The other replays a genuine earlier response. Neither earns a tick.
-    let next = worker.offer(402).unwrap();
-    assert!(client.challenge(next, 500).is_err());
-    let nonce = client.challenge(next, 402).unwrap();
+    let next = if i == 0 {
+        worker.offer(402).unwrap()
+    } else {
+        assert!(worker.offer(402).is_err());
+        VrfServerCommitment::commit(&[0x93; 32])
+    };
+    policy.portal.advance_era(402).unwrap();
+    let call = policy.request(client, next).unwrap();
+    let nonce = call.nonce();
     let rejected = if i == 0 {
         input[0] ^= 1;
         worker
@@ -393,13 +456,83 @@ fn serve(i: usize, client: &mut InferenceMeter, worker: &mut WorkerMeter) -> [u8
     } else {
         stale
     };
-    assert!(client.accept(rejected, 402).is_err());
-    assert_eq!(client.released(), worker.voucher().tick);
-    wire
+    assert!(policy.fulfill(client, &call, rejected).is_err());
+    assert!(!policy.lair.soons.get(call.id()).unwrap().is_resolved());
+    let expired = policy.portal.advance_era(500).unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].soon_id, call.id());
+    assert_eq!(expired[0].refunded_amount, 0);
+    policy.lair.tick_era(500, &registry);
+    assert!(policy.lair.soons.get(call.id()).unwrap().is_broken());
+    assert!(policy.request(client, next).is_err());
+    assert_eq!(client.released(), [2, 4][i]);
+    assert_eq!(worker.voucher().tick, [2, 3][i]);
+}
+
+// A fresh process has no model, payer seed, live verifier or pending bytes.
+// Test-only terms and slot assignments are fixed apart from three public words.
+fn restart_last_payment(dir: &std::path::Path) {
+    let words = std::fs::read(dir.join("public")).unwrap();
+    let scope = words[..32].try_into().unwrap();
+    let leaf = words[32..64].try_into().unwrap();
+    let terms = Pool5PayWordChannelTerms {
+        pay_root: words[64..].try_into().unwrap(),
+        max_ticks: 5,
+        unit_price: 2,
+        expiry_slot: 500,
+        payee_owner_root: WasmPool5Vault::open([44; 32], None).unwrap().owner_root(),
+        payer_refund_owner_root: WasmPool5Vault::open([42; 32], None).unwrap().owner_root(),
+    };
+    let path = dir.join("worker1");
+    let mut worker = WorkerMeter::open(
+        scope,
+        leaf,
+        QUOTE,
+        terms.payee_owner_root,
+        2,
+        terms,
+        &[71; 32],
+        [73; 24],
+        WorkerJournal::Resume(&path),
+    )
+    .unwrap();
+    assert_eq!(worker.voucher().tick, 3);
+    assert!(worker.offer(430).is_err());
+    let mut bytes = worker.pending_response().unwrap();
+    let retry = |response: &[u8]| {
+        InferenceMeter::recover_payment(&dir.join("client1"), scope, terms, response)
+    };
+    bytes[100] ^= 1;
+    assert!(retry(&bytes).is_err());
+    bytes[100] ^= 1;
+    let (_, frame) = retry(&bytes).unwrap();
+    assert_eq!(frame.tick, 4);
+    assert!(worker.acknowledge(&frame.to_wire_bytes()).unwrap());
+    assert!(!worker
+        .acknowledge(&retry(&bytes).unwrap().1.to_wire_bytes())
+        .unwrap());
+    assert!(worker.pending_response().is_err());
+    // Skip destructors. The parent must be able to collect immediately.
+    std::process::exit(0);
 }
 
 #[test]
 fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
+    const RESTART: &str = "DWW_TEST_RETRY_LAST_PAYMENT";
+    if let Some(dir) = std::env::var_os(RESTART) {
+        return restart_last_payment(std::path::Path::new(&dir));
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "pool5-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let journals = [0, 1].map(|i| dir.join(format!("worker{i}")));
+
     let (mut host, delivery) = cleared_auction();
     let tier = fixture_tier();
     let scope = host.pool_scope();
@@ -412,7 +545,7 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
     let buyer = descriptor(42);
     let secrets = [[70; 32], [71; 32]];
     let salts = [[72; 24], [73; 24]];
-    let (terms, channels, journals, change_frame) = {
+    let (terms, notes, channels, change_frame) = {
         let wallet = WasmPool5Vault::open([42; 32], None).unwrap();
         let received = scan_pair(&host, delivery, &wallet);
         let quote = &received[1];
@@ -431,6 +564,7 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
                 500,
                 workers[i].owner_root,
                 buyer.owner_root,
+                &dir.join(format!("client{i}")),
             )
         };
         assert!(client(0, POOL5_PAYWORD_DEFAULT_MAX_STEPS as u32 + 1).is_err());
@@ -487,7 +621,7 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
         assert!(!host.is_nullifier_spent(&received[0].nullifier));
         assert_eq!(host.vault_balance(&QUOTE), 250);
         let channels = [a, b];
-        let journals = [0, 1].map(|i| {
+        for i in [0, 1] {
             assert_eq!(terms[i].payee_owner_root, workers[i].owner_root);
             assert_eq!(terms[i].unit_price * terms[i].max_ticks, 10);
             assert_eq!(
@@ -504,15 +638,35 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
                     terms[i],
                     &secrets[i],
                     salts[i],
-                    None,
+                    WorkerJournal::Create(&journals[i]),
                 )
             };
             assert!(open(host.leaf_commitment(channels[1 - i].into()).unwrap()).is_err());
-            let mut verifier = open(host.leaf_commitment(channels[i].into()).unwrap()).unwrap();
-            serve(i, &mut clients[i], &mut verifier)
-        });
-        (terms, channels, journals, change_frame)
+            let mut verifier = open(
+                host.live_payword_leaf(&terms[i], &notes[i], channels[i].into(), &secrets[i])
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(open(notes[i].commitment()).is_err());
+            serve(i, &mut clients[i], &mut verifier);
+        }
+        std::fs::write(
+            dir.join("public"),
+            [scope, notes[1].commitment(), terms[1].pay_root].concat(),
+        )
+        .unwrap();
+        (terms, notes, channels, change_frame)
     };
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "auction_change_funds_meter_and_worker_collects_after_client_departure",
+            "--nocapture",
+        ])
+        .env(RESTART, &dir)
+        .status()
+        .unwrap();
+    assert!(child.success());
     // The client and live worker state are gone. Each worker needs its channel opening,
     // last DTIK0001 and custody, plus public descriptors and pool history.
     let claims = [0, 1].map(|i| {
@@ -520,34 +674,36 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
         let channel = channels[i];
         let channel_secret = secrets[i];
         let channel_salt = salts[i];
-        let restore = |frame: &[u8]| {
+        let restore = |path: &std::path::Path| {
             WorkerMeter::open(
                 scope,
-                host.leaf_commitment(channel.into()).unwrap(),
+                host.live_payword_leaf(&terms, &notes[i], channel.into(), &channel_secret)
+                    .unwrap(),
                 QUOTE,
                 workers[i].owner_root,
                 2,
                 terms,
                 &channel_secret,
                 channel_salt,
-                Some(frame),
+                WorkerJournal::Resume(path),
             )
         };
         assert!(restore(&journals[1 - i]).is_err());
-        let mut swapped = TabTickFrame::from_wire_bytes(&journals[1 - i]).unwrap();
-        swapped.tab_id = terms.app_tag();
-        assert!(restore(&swapped.to_wire_bytes()).is_err());
+        let torn = dir.join("torn");
+        let mut data = std::fs::read(&journals[i]).unwrap();
+        data.pop();
+        std::fs::write(&torn, data).unwrap();
+        assert!(restore(&torn).is_err());
         let voucher = restore(&journals[i]).unwrap().voucher();
         let due = u64::from(voucher.tick) * terms.unit_price;
         let worker = &workers[i];
         let custody = FaceIdPrfCustody::from_prf_secret([43 + i as u8; 32]).unwrap();
         let payee_salt = [77 + 2 * i as u8; 24];
-        let refund_salt = [78 + 2 * i as u8; 24];
         let outputs = [
             terms.payee_proceeds_note(QUOTE, due, payee_salt),
-            terms.payer_refund_note(QUOTE, 10 - due, refund_salt),
+            terms.payer_refund_note(QUOTE, 10 - due, channel_salt),
         ];
-        let envelopes = [0, 1].map(|i| {
+        let mut envelopes = [0, 1].map(|i| {
             seal_dreggfi_joinsplit_memo(
                 [worker, &buyer][i],
                 &scope,
@@ -557,6 +713,11 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
             )
             .unwrap()
         });
+        // B binds a correctly framed but unreadable buyer memo *before*
+        // proving. A valid payment proof authenticates bytes, not delivery.
+        if i == 1 {
+            envelopes[1][100] ^= 1;
+        }
         let hash = pool5_joinsplit_memo_hash(&[&envelopes[0], &envelopes[1]]);
         let wit = Pool5PayWordSettleWitness {
             depth: 12,
@@ -573,7 +734,6 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
             k: voucher.tick.into(),
             tick_preimage: voucher.preimage,
             payee_salt,
-            refund_salt,
             auth_sk: *custody.sk_spend(),
             auth_guardian_policy_root: [0; 32],
             binding: pool5_payword_binding(
@@ -594,12 +754,29 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
         );
         (stmt, proof, envelopes, hash)
     });
+    std::fs::remove_dir_all(&dir).unwrap();
     assert_ne!(claims[0].0.nf, claims[1].0.nf);
     let collect = |pool: &mut ChainShieldedPool, i: usize, frames| {
         let (stmt, proof, _, _) = &claims[i];
         pool.settle_payword(stmt, proof, tier, 450, [79; 32], [80; 32], frames)
     };
+    let status = |pool: &ChainShieldedPool, i: usize| {
+        let reopened = DreggFiClientWallet::from_webauthn_prf([42; 32], None).unwrap();
+        let note = notes[i];
+        let idx = channels[i].into();
+        assert!(reopened
+            .payword_status(pool, &terms[i], &note, idx, &secrets[1 - i])
+            .is_err());
+        reopened
+            .payword_status(pool, &terms[i], &note, idx, &secrets[i])
+            .unwrap()
+    };
+    let funded_root = host.current_root();
+    let paths = channels.map(|leaf| host.tree().opening(leaf).unwrap().0);
     let mut idle = host.clone();
+    let mut mixed = host.clone();
+    collect(&mut mixed, 0, claims[0].2.to_vec()).unwrap();
+    assert_eq!(status(&mixed, 1), PayWordStatus::Open);
     let mut reverse = host.clone();
     for i in [1, 0] {
         collect(&mut reverse, i, claims[i].2.to_vec()).unwrap();
@@ -613,9 +790,13 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
         assert!(collect(&mut host, i, envelopes.iter().rev().cloned().collect()).is_err());
         assert_eq!(host.published_memos().len(), first_memo);
         assert!(!host.is_nullifier_spent(&stmt.nf));
+        assert_eq!(status(&host, i), PayWordStatus::Open);
         let (first_leaf, count) = collect(&mut host, i, envelopes.to_vec()).unwrap();
         assert_eq!(count, 2);
         assert!(collect(&mut host, i, envelopes.to_vec()).is_err());
+        assert!(host
+            .live_payword_leaf(&terms[i], &notes[i], channels[i].into(), &secrets[i])
+            .is_none());
         assert!(reverse.is_nullifier_spent(&stmt.nf));
         assert!(host.is_nullifier_spent(&stmt.nf));
         AuctionDelivery {
@@ -631,7 +812,7 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
         let channel_salt = salts[i];
         let channel_secret = secrets[i];
         let stmt = &claims[i].0;
-        let whole = terms.payer_refund_note(QUOTE, 10, [81 + i as u8; 24]);
+        let whole = terms.payer_refund_note(QUOTE, 10, channel_salt);
         let envelope = seal_dreggfi_discovery_memo(
             &buyer.ek_1024,
             &buyer.dir_id,
@@ -648,7 +829,7 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
                 &Pool5PayWordSettleWitness {
                     depth: 12,
                     max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
-                    pool_root: idle.current_root(),
+                    pool_root: funded_root,
                     pool_scope: scope,
                     asset_id: QUOTE,
                     deposit_amt: 10,
@@ -656,11 +837,10 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
                     leaf_idx: channel.into(),
                     chan_secret: channel_secret,
                     terms,
-                    path: idle.tree().opening(channel).unwrap().0,
+                    path: paths[i].clone(),
                     k: 0,
                     tick_preimage: terms.pay_root,
                     payee_salt: [82; 24],
-                    refund_salt: [81 + i as u8; 24],
                     auth_sk: *custody.sk_spend(),
                     auth_guardian_policy_root: [0; 32],
                     binding: pool5_payword_binding(
@@ -696,6 +876,27 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
         };
         assert!(refund(&mut idle, 499).is_err());
         assert!(!idle.is_nullifier_spent(&timeout.nf));
+        if i == 1 {
+            // The first worker collected instead of timing out. This moves
+            // the second refund to a different index from the memo hint.
+            refund(&mut mixed, 500).unwrap();
+            assert!(matches!(
+                status(&mixed, 0),
+                PayWordStatus::Refund {
+                    ticks: 2,
+                    spent: false,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                status(&mixed, 1),
+                PayWordStatus::Refund {
+                    ticks: 0,
+                    spent: false,
+                    ..
+                }
+            ));
+        }
         let (idx, count) = refund(&mut idle, 500).unwrap();
         assert_eq!(count, 1);
         let reopened = WasmPool5Vault::open([42; 32], None).unwrap();
@@ -734,13 +935,43 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
         withdraw(&mut host, &wallet, &found[0], None, id);
     }
     let wallet = WasmPool5Vault::open([42; 32], None).unwrap();
-    let refunds = receipts.map(|receipt| {
-        let mut found = scan_pair(&host, receipt, &wallet);
-        assert_eq!(found.len(), 1);
-        found.pop().unwrap()
+    let refunds = [0, 1].map(|i| {
+        let found = scan_pair(&host, receipts[i], &wallet);
+        assert_eq!(found.len(), if i == 0 { 1 } else { 0 });
+        let PayWordStatus::Refund {
+            ticks,
+            output,
+            spent: false,
+        } = status(&host, i)
+        else {
+            panic!("missing unspent refund")
+        };
+        assert_eq!(ticks, [2, 4][i]);
+        assert_eq!(output.leaf_idx, u64::from(receipts[i].first_leaf) + 1);
+        assert_eq!(
+            output.nullifier,
+            wallet.compute_nullifier(&output.commitment, output.leaf_idx, &scope)
+        );
+        if let Some(n) = found.first() {
+            assert_eq!(output.note, n.note);
+        }
+        DiscoveredPool5Note {
+            memo_index: output.memo_index,
+            note: output.note,
+            leaf_idx: output.leaf_idx,
+            commitment: output.commitment,
+            nullifier: output.nullifier,
+            app_metadata: output.app_metadata,
+        }
     });
     assert_eq!(refunds.each_ref().map(|n| n.note.amount), [6, 2]);
     withdraw(&mut host, &wallet, &refunds[0], Some(&refunds[1]), 45);
+    for i in [0, 1] {
+        assert!(matches!(
+            status(&host, i),
+            PayWordStatus::Refund { spent: true, .. }
+        ));
+    }
     let change =
         wallet.scan_pool5_discovery_memos(&scope, &[&host.published_memos()[change_frame]]);
     assert_eq!(change.len(), 1);

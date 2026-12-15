@@ -16,18 +16,39 @@ The [client and worker meters](../../dreggference/crates/dreggference-node/src/b
 
 The challenge links this exchange to the channel for the client. The settlement circuit sees the PayWord authorization. It does not adjudicate inference, guarantee fair exchange of the last response or authenticate a remote machine. A service transport must pin the worker and funding snapshot. The printed hashes identify responses for local inspection and cannot replace the proof bytes.
 
+## Who authorizes a response
+
+[InferencePolicy](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs) sends an asynchronous Powercall for each pass. It commits to the pool scope, channel, model weights and execution plan, prior token chain, step, temperature and both parties' contributions to the draw. Lair accepts the corresponding Soonvar under the policy membrane. The local adapter maps one slot to one era. A portal expiry of 500 means the final valid Soonvar era is 499.
+
+The callback checks the request commitment, liveness, constraint book and membrane before running replay. A revoked membrane on the same valid response leaves the request pending and the payer unchanged. The result port commits to the request and response. Value stays in Pool5 throughout. A timed-out Powercall returns zero. Collection and refund require their own verified pool transitions.
+
+The policy identifier and portal are local. Neither the authority of the registry nor its history is proven to a third party. The reference adapter stages admission by copying the portal. A persistent implementation needs transactional updates and a consistent clock. Keep the owner identifiers in this local policy context private.
+
+## Lost responses, payments and acknowledgements
+
+[The journal](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/journal.rs) uses a separate exclusive lock, a temporary file, file sync, atomic replacement and directory sync. Use one stable path per role and lease in a private directory. Resume fails on a missing, truncated, wrong-role or wrong-channel snapshot. The checksum detects damage. Anyone with write access can replace or roll back the file.
+
+| Party | State saved before delivery | Retry |
+| --- | --- | --- |
+| Worker | Last frame plus the one outstanding proof, if any, and checksum | Return the same response. The next offer waits for payment. Acknowledgement compacts the file to 140 bytes. |
+| Client | Response digest, selected token, payment and checksum, 176 bytes | Return the saved payment only for the identical response. No payer seed is stored. |
+
+The test drops B's fourth payment after client verification. A fresh process reopens the pending worker response at tick three, refuses altered bytes, redelivers payment four twice, then exits without destructors. The parent collects from disk. Repeating an acknowledgement never clears a newer outstanding response. The test also leaves A with a rejected response outstanding and collects its earlier earned amount.
+
+These files support redelivery and collection. New generation after a restart would require additional replay state and payer custody. The local snapshots and the portal callback are separate writes. They do not provide distributed atomic commit. A worker who delivers a result to a client that never authorizes it still bears that last step's risk.
+
 ## A measured run
 
-On December 15 the Everyday80 funding proof was 265,352 bytes. The six paid responses totaled 6,292,936 bytes. Each tick released two quote. Only the final cumulative payment per channel was needed for collection. The Standard128 control produced a 571,144-byte funding proof and the same balances.
+The December 15 crash-recovery run used a 268,448-byte Everyday80 funding proof. Its six paid responses totaled 6,293,028 bytes. Each tick released two quote. The Standard128 control used a 574,360-byte funding proof.
 
 | Worker | Tick | Token | Response bytes | SHA-256 prefix |
 | --- | ---: | ---: | ---: | --- |
-| A | 1 | 32 | 1,101,783 | `faf3e36e8ccf9082` |
-| A | 2 | 4 | 1,022,018 | `3a3565c13fe2dd1a` |
-| B | 1 | 38 | 1,102,039 | `db43f8c42de93fa8` |
-| B | 2 | 11 | 1,022,684 | `dafd08b6b64d2338` |
-| B | 3 | 42 | 1,022,037 | `950de3b18c48715e` |
-| B | 4 | 60 | 1,022,375 | `801b5bf695c836ed` |
+| A | 1 | 47 | 1,101,783 | `5f6c51fe3c2a9192` |
+| A | 2 | 62 | 1,022,445 | `ed1f3a5d2fd08cd2` |
+| B | 1 | 51 | 1,102,039 | `57d201de4b6686f2` |
+| B | 2 | 62 | 1,022,557 | `7af7aafe43c529e7` |
+| B | 3 | 37 | 1,022,502 | `a0df244dc15f577a` |
+| B | 4 | 27 | 1,021,702 | `c6f65c6841f63255` |
 
 ## Who can leave
 
@@ -38,8 +59,23 @@ One depth-12 spend consumes the recovered 140 quote. Its three outputs are two 1
 | Worker A | 10 | 2 | 4 | 6 |
 | Worker B | 10 | 4 | 8 | 2 |
 
-After the client and live worker state disappear, each worker reopens its lease with the channel terms, secret, salt, asset, pool scope, funded leaf and latest 108-byte frame. It needs its own spend authority, public recipient descriptors and an authenticated unspent snapshot with a Merkle path. The worker can discard the inference state for collection. Resuming generation would also require the forward state and a reliable journal. Never issue parallel leases against the same leaf.
+After disconnect each worker needs its channel terms, secret, salt, asset, pool scope, funded leaf and the last verified 108-byte frame inside its journal. It needs its own spend authority, public recipient descriptors and an authenticated unspent snapshot with a Merkle path. The worker can discard inference state for collection. Never issue parallel leases against the same leaf.
 
-The test submits both proofs in either order against the common funding root on separate copies of the pool. On the main branch the workers reopen and withdraw 4 and 8. The buyer reopens the two refund envelopes and withdraws 8 together, then withdraws 120. The seller's 110 remains in the pool. On a separate idle branch the buyer retains both openings and recovers 10 twice at slot 500. Slot 499 fails. A timeout competes with collection for the same nullifier. Workers should settle before expiry.
+The test submits both proofs in either order against the common funding root on separate copies of the pool. On the main branch the workers reopen and withdraw 4 and 8. The buyer withdraws the two refunds together for 8, then withdraws 120. Worker B deliberately supplies an unreadable refund envelope before proving. The seller's 110 remains in the pool. On a separate idle branch the buyer retains both openings and recovers 10 twice at slot 500. Slot 499 fails. A timeout competes with collection for the same nullifier. Workers should settle before expiry.
 
-The host still trusts auction reserves and sees clearing amounts. The wallets use simulated WebAuthn inputs. The test models disconnect by dropping state and reconstructing from retained data. It exercises local proof verification and pool transitions without a browser, durable network service or live ledger.
+## A refund with no readable memo
+
+Binding a ciphertext to a valid proof leaves the worker free to supply garbage. The old settlement also let the worker choose the refund salt. Knowing the exact amount was insufficient to open the note.
+
+[The Lean settlement circuit](../../panzk/lean/PanZk/Authmesh/Pool5PayWordSlabEmit.lean) now routes the original private funding salt into the refund commitment. Use an independent random salt per channel. The input carries a nonzero PayWord tag and the refund is a standard note. The worker already knows both note openings. No additional field becomes public. The theorem `payword_refund_recoverable` bounds the search even if the worker collected an earlier voucher. Try tick counts 0 through the agreed maximum, at most 17 candidates. For each positive remainder, reconstruct the standard note and compare its commitment to the refund leaf.
+
+The [SDK wallet](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs) checks the funding opening and payer. It looks up the channel nullifier in the host's authenticated append history. A successful settlement records the refund leaf and memo position, or exhaustion. The wallet recomputes the ordinary refund nullifier and distinguishes unspent from already withdrawn. A mixed branch exercises a timeout whose actual leaf differs from the predicted memo position after the other worker collects first. Production wallets need authenticated settlement history and current inclusion paths.
+
+Both PayWord verification keys changed. Only new pools pinned to these keys have this guarantee. Reproduce with warm Lean dependencies and the scoped Rust tests.
+
+```sh
+scripts/check-payword-keys
+DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features std --lib -- pool5_payword::tests --test-threads=1
+```
+
+The host still trusts auction reserves and sees clearing amounts. The wallets use simulated WebAuthn inputs. The process boundary covers the payment retry. The pool remains live in the parent process. It exercises local proof verification and pool transitions without a browser, durable network service or live ledger.
