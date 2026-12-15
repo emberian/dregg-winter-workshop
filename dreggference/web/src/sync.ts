@@ -1,7 +1,7 @@
-import { objectNumber, objectString, objectValue } from "./api";
+import { objectBoolean, objectNumber, objectString, objectValue } from "./api";
 import type { JsonObject } from "./api";
-import { addressToBytes32, base64ToBytes, hexToBytes } from "./encoding";
-import type { DiscoveredNote, PoiWitnessInput, QuadPathStep } from "./vault";
+import { addressToBytes32, base64ToBytes, bytesToBase64, bytesToHex, hexToBytes } from "./encoding";
+import type { DiscoveredNote, PoiWitnessInput, QuadPathStep, VaultWasm, WalletDescriptor } from "./vault";
 
 export type AssetKey = "wsol" | "usdc" | "dregg";
 
@@ -39,6 +39,14 @@ export interface NetworkInfo {
   rpcUrl: string | undefined;
 }
 
+export interface JoinSplitPlacement {
+  firstIndex: bigint;
+  commitments: [Uint8Array, Uint8Array];
+  memoHash: Uint8Array;
+  memos: [Uint8Array, Uint8Array];
+  paths: [QuadPathStep[], QuadPathStep[]];
+}
+
 /** Roots, openings, PoI witnesses, and discovery memos of one note tree. */
 export interface TreeSync {
   poolRoot: Uint8Array | undefined;
@@ -46,6 +54,7 @@ export interface TreeSync {
   cleanAssociationRoot: Uint8Array | undefined;
   badGapRoot: Uint8Array | undefined;
   envelopes: Uint8Array[];
+  placements: JoinSplitPlacement[];
   paths: Map<string, QuadPathStep[]>;
   associationWitnesses: unknown[];
 }
@@ -198,16 +207,40 @@ function readSpent(raw: JsonObject): Set<string> {
   }));
 }
 
+function readPlacements(raw: JsonObject, paths: TreeSync["paths"], count: number | undefined): JoinSplitPlacement[] {
+  const pairs = objectValue(raw, "drgdisc3_pairs") ?? [];
+  if (!Array.isArray(pairs)) throw new Error("Malformed JoinSplit placements.");
+  return pairs.map((pair): JoinSplitPlacement => {
+    const first = safeCount(pair, "first_leaf_index");
+    const memos = objectValue(pair, "memos");
+    if (first === undefined || count === undefined || first + 1 >= count ||
+        !Array.isArray(memos) || memos.length !== 2) throw new Error("Invalid JoinSplit placement.");
+    const path0 = paths.get(String(first));
+    const path1 = paths.get(String(first + 1));
+    if (!path0 || !path1) throw new Error("Both JoinSplit outputs need Merkle paths.");
+    return {
+      firstIndex: BigInt(first),
+      commitments: [hexToBytes(objectString(pair, "cm_out0") ?? "", 32), hexToBytes(objectString(pair, "cm_out1") ?? "", 32)],
+      memoHash: hexToBytes(objectString(pair, "memo_hash") ?? "", 32),
+      memos: [wireBytes(memos[0]), wireBytes(memos[1])],
+      paths: [path0, path1],
+    };
+  });
+}
+
 function readTree(raw: JsonObject): TreeSync {
+  const paths = readPaths(raw);
+  const leafCount = safeCount(raw, "leaf_count", "leaves");
   const association = objectValue(raw, "association_witnesses") ?? objectValue(raw, "poi_witnesses") ?? objectValue(raw, "association_paths") ?? [];
   if (!Array.isArray(association)) throw new Error("Association witnesses must be an array.");
   return {
     poolRoot: optionalBytes32(raw, "current_pool_root", "pool_root"),
-    leafCount: safeCount(raw, "leaf_count", "leaves"),
+    leafCount,
     cleanAssociationRoot: optionalBytes32(raw, "clean_assoc_root"),
     badGapRoot: optionalBytes32(raw, "bad_gap_root"),
     envelopes: readEnvelopes(raw),
-    paths: readPaths(raw),
+    paths,
+    placements: readPlacements(raw, paths, leafCount),
     associationWitnesses: association,
   };
 }
@@ -228,6 +261,58 @@ export function readSync(raw: JsonObject): SyncInfo {
     spentNullifiers: readSpent(raw),
     spine: spineRaw === undefined ? undefined : readTree(spineRaw as JsonObject),
   };
+}
+
+/** Collect the daemon's bounded pages only while they refer to the same snapshot. */
+export async function readSyncPages(load: (cursor: number) => Promise<JsonObject>): Promise<SyncInfo> {
+  let cursor = 0;
+  let raw = await load(cursor);
+  const all = readSync(raw);
+  const id = (x?: Uint8Array) => x && bytesToHex(x);
+  const changed = () => new Error("The note trees changed during sync. Refresh to read the new snapshot.");
+  function merge(base: TreeSync, page: TreeSync): void {
+    if (id(base.poolRoot) !== id(page.poolRoot) || base.leafCount !== page.leafCount ||
+        id(base.cleanAssociationRoot) !== id(page.cleanAssociationRoot) || id(base.badGapRoot) !== id(page.badGapRoot)) throw changed();
+    base.envelopes.push(...page.envelopes);
+    base.placements.push(...page.placements);
+    base.associationWitnesses.push(...page.associationWitnesses);
+    for (const [index, path] of page.paths) base.paths.set(index, path);
+  }
+  while (objectBoolean(raw, "has_more")) {
+    const next = safeCount(raw, "next_cursor");
+    if (next === undefined || next <= cursor) throw new Error("Invalid sync page cursor.");
+    cursor = next;
+    raw = await load(cursor);
+    const page = readSync(raw);
+    if (safeCount(raw, "page_after") !== cursor || id(page.poolScope) !== id(all.poolScope) ||
+        page.poolDepth !== all.poolDepth || page.poiDepth !== all.poiDepth || page.spineTip !== all.spineTip ||
+        Boolean(page.spine) !== Boolean(all.spine)) throw changed();
+    merge(all, page);
+    if (all.spine && page.spine) merge(all.spine, page.spine);
+    for (const nf of page.spentNullifiers) all.spentNullifiers.add(nf);
+  }
+  return all;
+}
+
+/** Bind both outputs and the destination tree before their actual placement is known. */
+export async function sealTransfer(
+  vault: VaultWasm, scope: Uint8Array, recipients: [WalletDescriptor, WalletDescriptor],
+  outputs: [Uint8Array, Uint8Array], tree: LeafTree,
+) {
+  const memos = [
+    await vault.sealJoinSplitMemo(recipients[0], scope, outputs, tree, 0),
+    await vault.sealJoinSplitMemo(recipients[1], scope, outputs, tree, 1),
+  ];
+  return { memos, relayFields: { output_tree: tree, drgdisc3_memos: memos.map(bytesToBase64) } };
+}
+
+export async function scanTree(vault: VaultWasm, scope: Uint8Array, tree: LeafTree, depth: number, sync: TreeSync) {
+  const found = await vault.scan(scope, sync.envelopes);
+  for (const pair of sync.placements) {
+    if (!sync.poolRoot) throw new Error("JoinSplit discovery requires the tree root.");
+    found.push(...await vault.scanJoinSplitMemos(scope, tree, sync.poolRoot, depth, pair));
+  }
+  return found.map(note => ({ ...note, tree }));
 }
 
 function zeroPath(depth: number): QuadPathStep[] {

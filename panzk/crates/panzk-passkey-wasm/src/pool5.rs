@@ -310,6 +310,30 @@ impl Pool5DiscoveryMemo {
     }
 }
 
+/// Seal one of two ordinary output notes without predicting its position.
+/// Both commitments and the destination tree (0 L1, 1 Spine) are bound
+/// inside each envelope. Hash the complete ordered frames in the proof.
+pub fn seal_pool5_joinsplit_memo(
+    recipient_ek_1024: &[u8; MLKEM1024_EK_BYTES],
+    recipient_dir_id: &[u8; 32],
+    pool_scope: &[u8; 32],
+    notes: &[DrgPool5Note; 2],
+    tree: u8,
+    slot: u8,
+    encaps_seed: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    use dreggference_wire::pool5_discovery::{frame_v3, v3_plaintext};
+
+    let pt = v3_plaintext(pool_scope, notes, tree, slot)
+        .ok_or("invalid JoinSplit discovery context")?;
+    let env = seal_note_discovery_with_host_entropy(
+        recipient_ek_1024, recipient_dir_id, &pt, encaps_seed,
+    )
+    .and_then(|env| env.encode())
+    .map_err(|e| format!("{e:?}"))?;
+    frame_v3(&env, tree, slot).ok_or_else(|| "invalid JoinSplit discovery frame".into())
+}
+
 /// Encrypt a pool-scope-bound [`DrgPool5Note`] (`DRGPM5\x02\0`) into a serialized `DRGDISC2`
 /// FIPS 203 `ML-KEM-1024` + `TurboSHAKE256` Encrypt-then-MAC note-discovery envelope.
 pub fn seal_pool5_discovery_memo_scoped(
@@ -747,6 +771,42 @@ impl WasmPool5Vault {
         pool_scope: &[u8; 32],
     ) -> [u8; 32] {
         pool5_nullifier(self.custody.sk_spend(), note_cm, leaf_idx, pool_scope)
+    }
+
+    /// Scan one ordered output pair against a trusted append and snapshot.
+    /// The caller authenticates the event and root in the correct domain.
+    /// This verifies both inclusions before exposing a position or nullifier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_pool5_joinsplit_memos(
+        &self,
+        pool_scope: &[u8; 32],
+        tree: u8,
+        root: &[u8; 32],
+        first_index: u64,
+        commitments: &[[u8; 32]; 2],
+        paths: [&[QuadStep]; 2],
+        memo_hash: &[u8; 32],
+        envelopes: [&[u8]; 2],
+    ) -> Result<Vec<DiscoveredPool5Note>, String> {
+        let opened = dreggference_wire::pool5_discovery::open_v3_pair(
+            pool_scope, tree, root, first_index, commitments, paths, memo_hash, envelopes,
+            |raw| self.custody.open_note_discovery(&NoteDiscoveryEnvelope::decode(raw).ok()?).ok(),
+        )?;
+        let owner = self.owner_root();
+        Ok(opened.into_iter()
+            .filter(|(_, _, note)| ct_eq_32(&note.owner_root, &owner))
+            .map(|(memo_index, leaf_idx, note)| {
+                let commitment = commitments[memo_index];
+                DiscoveredPool5Note {
+                    memo_index,
+                    note,
+                    leaf_idx,
+                    commitment,
+                    nullifier: pool5_nullifier(self.custody.sk_spend(), &commitment, leaf_idx, pool_scope),
+                    app_metadata: Vec::new(),
+                }
+            })
+            .collect())
     }
 
     /// Batch-scan serialized `DRGDISC2` `512 B`-padded `ML-KEM-1024` note-discovery envelopes:

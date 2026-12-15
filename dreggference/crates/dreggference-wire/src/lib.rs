@@ -29,6 +29,8 @@ pub mod interchain;
 pub mod mldsa44;
 pub mod pay_channel;
 pub mod pool5;
+#[cfg(feature = "alloc")]
+pub mod pool5_discovery;
 pub mod pool5_joinsplit;
 #[cfg(feature = "evm-proof")]
 pub mod evm_joinsplit;

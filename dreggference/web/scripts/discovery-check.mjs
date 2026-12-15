@@ -1,0 +1,105 @@
+// cd dreggference/web && node scripts/discovery-check.mjs
+// Local Vite + the shipped Wasm vault. Foundry's cast computes the relay memo hash.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { createServer } from "vite";
+
+const server = await createServer({ server: { middlewareMode: true, hmr: false } });
+try {
+  const { VaultWasm, makeStandardNote } = await server.ssrLoadModule("/src/vault.ts");
+  const { bytesToBase64, bytesToHex, concatBytes, packFields, textBytes, u32le, u64le } = await server.ssrLoadModule("/src/encoding.ts");
+  const { readSync, readSyncPages, scanTree, sealTransfer } = await server.ssrLoadModule("/src/sync.ts");
+  globalThis.document = { baseURI: "https://test.invalid/" };
+  globalThis.fetch = async url => new Response(readFileSync(`public${url.pathname}`), { headers: { "Content-Type": "application/wasm" } });
+  const vault = await VaultWasm.load({ threads: 1 });
+  const word = n => new Uint8Array(32).fill(n);
+  const owner = await vault.open(word(42));
+  const scope = word(2);
+  const notes = Array.from({ length: 4 }, (_, i) => {
+    const note = makeStandardNote(word(1), BigInt(10 + i), owner.ownerRoot);
+    note.fill(i + 1, 111); // deterministic 24-byte salt for this public fixture
+    return note;
+  });
+  const seal = (i, tree) =>
+    sealTransfer(vault, scope, [owner, owner], notes.slice(i, i + 2), tree);
+
+  // Seal both sends before either append, then append the second one first.
+  const a = await seal(0, "pool5_l1");
+  const b = await seal(2, "pool5_l1");
+  const spine = await seal(2, "layerless_spine");
+  for (const transfer of [a, b, spine]) {
+    assert.deepEqual(Object.keys(transfer.relayFields).sort(), ["drgdisc3_memos", "output_tree"]);
+    assert.deepEqual(transfer.memos.map(m => m.length), [2136, 2136]);
+  }
+  assert.equal(spine.relayFields.output_tree, "layerless_spine");
+  const cm = [];
+  for (const i of [2, 3, 0, 1]) cm.push(bytesToHex(await vault.noteCommitment(notes[i])));
+  // Independent native quad_node_hash vectors. Upper siblings are empty nodes.
+  const empty = "3f410f43bb33b782b0012147de486ff7947ccc2ee3e45ac1524f9f9b779f7415";
+  const root = "5201058f5a06d1769ee0f61802e31d25a6a7abb513d12f73af18da8b455b10f2";
+  const paths = cm.map((_, position) => [
+    { position, siblings: cm.filter((_, i) => i !== position) },
+    { position: 0, siblings: [empty, empty, empty] },
+  ]);
+  function pair(send, index) {
+    const body = concatBytes(textBytes("DRGJS5/MEMO/v1"), u32le(2), packFields(send.memos));
+    return {
+      first_leaf_index: String(index), cm_out0: cm[index], cm_out1: cm[index + 1],
+      memo_hash: execFileSync("cast", ["keccak", "0x" + bytesToHex(body)], { encoding: "utf8" }).trim().slice(2),
+      memos: send.relayFields.drgdisc3_memos,
+    };
+  }
+  // Other operations still deliver individual notes, e.g. a deposit with a known position.
+  const deposit = await vault.call("pool5_seal_discovery_memo", [
+    owner.ek1024, owner.dirId, notes[0], u64le(2n), new Uint8Array(), word(0x51),
+  ], "pz");
+  const tree = { pool_root: root, leaf_count: 4 };
+  const page = {
+    ...tree, pool_depth: 2, pool_scope: bytesToHex(scope),
+    has_more: true, next_cursor: 2, paths: { 0: paths[0], 1: paths[1] }, drgdisc3_pairs: [pair(b, 0)],
+    spine_tree: { ...tree, paths: { 0: paths[0], 1: paths[1] }, drgdisc3_pairs: [pair(spine, 0)] },
+  };
+  const end = {
+    ...page, has_more: false, page_after: 2, paths: { 2: paths[2], 3: paths[3] },
+    drgdisc3_pairs: [pair(a, 2)], spine_tree: { ...tree, drgdisc2_memos: [bytesToBase64(deposit)] },
+  };
+  const state = await readSyncPages(i => i === 0 ? page : end);
+  const found = await scanTree(vault, scope, "pool5_l1", 2, state);
+  assert.deepEqual(found.map(x => x.leafIndex), [0n, 1n, 2n, 3n]);
+  assert.deepEqual(found.map(x => bytesToHex(x.commitment)), cm);
+  const mixed = await scanTree(vault, scope, "layerless_spine", 2, state.spine);
+  assert.equal(mixed.length, 3);
+  assert.deepEqual(mixed.find(x => x.leafIndex === 2n).nullifier, found[2].nullifier);
+  assert.equal((await scanTree(vault, word(3), "pool5_l1", 2, state)).length, 0);
+  await assert.rejects(() => scanTree(vault, scope, "layerless_spine", 2, state));
+  await assert.rejects(() => readSyncPages(i => i === 0 ? page : { ...end, pool_root: bytesToHex(word(9)) }));
+  assert.throws(() => readSync({ ...page, paths: { 0: paths[0] } }));
+  for (const change of [{ memoHash: word(0) }, { firstIndex: 1n }, { commitments: [word(0), word(0)] }]) {
+    const modified = { ...state, placements: [{ ...state.placements[0], ...change }] };
+    await assert.rejects(() => scanTree(vault, scope, "pool5_l1", 2, modified));
+  }
+  if (process.argv.includes("--prove")) {
+    // Spend the actual second append, using the nullifiers and inclusion paths
+    // recovered above. 10 + 11 = 16 + 4 + a 1-unit relayer fee.
+    const outNotes = [16n, 4n].map(value => makeStandardNote(word(1), value, owner.ownerRoot));
+    const transfer = await sealTransfer(vault, scope, [owner, owner], outNotes, "pool5_l1");
+    const proof = await vault.proveJoinSplit({
+      depth: 2, tier: 2, poolRoot: state.poolRoot, poolScope: scope, assetId: word(1),
+      inputs: found.slice(2).map(x => ({
+        note: x.preimage, isDummy: false, leafIndex: x.leafIndex, path: state.paths.get(String(x.leafIndex)),
+      })),
+      busSalts: [word(6), word(7)], outNotes, recipient: word(0), relayer: word(4),
+      relayerFee: 1n, publicWithdrawAmount: 0n, targetChainScope: scope, memos: transfer.memos, entropy: word(12),
+    });
+    assert.equal(proof.tier, 2);
+    assert.equal(proof.statement.nf0, bytesToHex(found[2].nullifier));
+    assert.equal(proof.statement.nf1, bytesToHex(found[3].nullifier));
+    assert.equal(bytesToHex(proof.memoHash), pair(transfer, 0).memo_hash);
+    console.log(`Produced a local Standard128 JoinSplit for the recovered notes, ${proof.proofBytes.length} bytes.`);
+  }
+  await vault.clear();
+  console.log("Discovery passed. Reverse append order, mixed individual and paired discovery, both trees, page and binding checks.");
+} finally {
+  await server.close();
+}

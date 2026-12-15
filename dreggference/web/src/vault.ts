@@ -11,6 +11,7 @@ import {
   unpackFields,
 } from "./encoding";
 import { type VaultExports, type VaultFamily, callVault, simd128Active } from "./vault-abi";
+import type { JoinSplitPlacement, LeafTree } from "./sync";
 import type { VaultWorkerRequest, VaultWorkerResponse, VaultWorkerStats } from "./vault-mt.worker";
 
 const NOTE_MAGIC = textBytes("DRGPN5\x01");
@@ -551,15 +552,30 @@ export class VaultWasm {
     };
   }
 
-  async sealMemo(recipient: WalletDescriptor, note: Uint8Array, leafIndex: bigint, appMetadata = new Uint8Array()): Promise<Uint8Array> {
-    return await this.call("dw_seal_memo", [
-      recipient.ek1024, recipient.dirId, note, u64le(leafIndex), appMetadata, randomBytes(32),
+  async sealJoinSplitMemo(
+    recipient: WalletDescriptor, scope: Uint8Array, outputs: [Uint8Array, Uint8Array], tree: LeafTree, slot: 0 | 1,
+  ): Promise<Uint8Array> {
+    return this.call("dw_seal_joinsplit_memo", [
+      recipient.ek1024, recipient.dirId, scope, ...outputs,
+      new Uint8Array([tree === "pool5_l1" ? 0 : 1, slot]), randomBytes(32),
     ]);
   }
 
+  async scanJoinSplitMemos(scope: Uint8Array, tree: LeafTree, root: Uint8Array, depth: number, pair: JoinSplitPlacement): Promise<DiscoveredNote[]> {
+    if (depth !== 2 && depth !== 12) throw new Error("Unsupported discovery tree depth.");
+    return this.decodeDiscovery(await this.call("dw_scan_joinsplit_memos", [
+      scope, new Uint8Array([tree === "pool5_l1" ? 0 : 1]), root, new Uint8Array([depth]),
+      u64le(pair.firstIndex), ...pair.commitments, ...pair.paths.map(path => encodePath(path, depth)),
+      pair.memoHash, ...pair.memos,
+    ]));
+  }
+
   async scan(poolScope: Uint8Array, envelopes: Uint8Array[]): Promise<DiscoveredNote[]> {
-    const records = unpackFields(await this.call("dw_scan", [poolScope, packFields(envelopes)]));
-    return records.map((record) => {
+    return this.decodeDiscovery(await this.call("dw_scan", [poolScope, packFields(envelopes)]));
+  }
+
+  private decodeDiscovery(bytes: Uint8Array): DiscoveredNote[] {
+    return unpackFields(bytes).map((record) => {
       const fields = fieldsExactly(record, 6, "Discovered note");
       const memoIndexBytes = expectLength(fields[0]!, 4, "Memo index");
       const note = parseNote(fields[1]!);

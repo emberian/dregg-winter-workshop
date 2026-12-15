@@ -35,7 +35,7 @@ fn fresh_zk_seed(_domain: &[u8], _caller_entropy: [u8; 32]) -> Result<[u8; 32], 
 }
 use panzk_passkey_wasm::pool5::{
     Pool5DepthMode, Pool5SpendRequest, Pool5VaultInput, Pool5WalletDescriptor, WasmPool5Vault, decode_quad_path,
-    seal_pool5_discovery_memo,
+    DiscoveredPool5Note, seal_pool5_joinsplit_memo,
 };
 
 static VAULT: Mutex<Option<WasmPool5Vault>> = Mutex::new(None);
@@ -281,25 +281,6 @@ pub unsafe extern "C" fn dw_export_viewing_key(ptr: *const u8, len: usize) -> i3
 /// # Safety
 /// `ptr..ptr+len` must be readable linear memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dw_seal_memo(ptr: *const u8, len: usize) -> i32 {
-    let req = unsafe { request(ptr, len) };
-    respond(req, |req| {
-        let mut fields = Fields(req);
-        let ek = fields.array::<1568>("ML-KEM encapsulation key")?;
-        let dir_id = fields.array::<32>("Directory ID")?;
-        let note_preimage = fields.array::<135>("Note preimage")?;
-        let note = DrgPool5Note::from_preimage(&note_preimage).ok_or("Malformed DRGPN5 note")?;
-        let leaf_idx = fields.u64("Leaf index")?;
-        let app_metadata = fields.next()?;
-        let seed = fields.array::<32>("Encapsulation seed")?;
-        fields.finish()?;
-        seal_pool5_discovery_memo(&ek, &dir_id, &note, leaf_idx, app_metadata, &seed)
-    })
-}
-
-/// # Safety
-/// `ptr..ptr+len` must be readable linear memory.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dw_scan(ptr: *const u8, len: usize) -> i32 {
     let req = unsafe { request(ptr, len) };
     respond(req, |req| {
@@ -312,14 +293,62 @@ pub unsafe extern "C" fn dw_scan(ptr: *const u8, len: usize) -> i32 {
         while !envelope_fields.0.is_empty() { envelopes.push(envelope_fields.next()?); }
         with_vault(|vault| {
             let found = vault.scan_pool5_discovery_memos(&pool_scope, &envelopes);
-            let records: Vec<Vec<u8>> = found.into_iter().map(|item| {
-                let memo_index = (item.memo_index as u32).to_le_bytes();
-                let preimage = item.note.preimage();
-                let leaf = item.leaf_idx.to_le_bytes();
-                pack(&[&memo_index, &preimage, &leaf, &item.commitment, &item.nullifier, &item.app_metadata])
-            }).collect();
-            let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-            Ok(pack(&refs))
+            Ok(discovery_records(found))
+        })
+    })
+}
+
+fn discovery_records(found: Vec<DiscoveredPool5Note>) -> Vec<u8> {
+    let records: Vec<Vec<u8>> = found.into_iter().map(|item| {
+        let memo_index = (item.memo_index as u32).to_le_bytes();
+        let preimage = item.note.preimage();
+        let leaf = item.leaf_idx.to_le_bytes();
+        pack(&[&memo_index, &preimage, &leaf, &item.commitment, &item.nullifier, &item.app_metadata])
+    }).collect();
+    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    pack(&refs)
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_seal_joinsplit_memo(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let ek = f.array("ML-KEM encapsulation key")?;
+        let dir = f.array("Directory ID")?;
+        let scope = f.array("Pool scope")?;
+        let notes = [note(f.next()?)?, note(f.next()?)?];
+        let [tree, slot] = f.array("Output tree and slot")?;
+        let seed = f.array("Encapsulation seed")?;
+        f.finish()?;
+        seal_pool5_joinsplit_memo(&ek, &dir, &scope, &notes, tree, slot, &seed)
+    })
+}
+
+/// Check both ordered outputs against the sync root before deriving any nullifier.
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_scan_joinsplit_memos(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let scope = f.array("Pool scope")?;
+        let [tree] = f.array("Output tree")?;
+        let root = f.array("Pool root")?;
+        let depth = mode(f.next()?)?.depth();
+        let first = f.u64("First leaf index")?;
+        let commitments = [f.array("Output 0")?, f.array("Output 1")?];
+        let p0 = decode_quad_path(f.next()?, depth)?;
+        let p1 = decode_quad_path(f.next()?, depth)?;
+        let hash = f.array("Memo hash")?;
+        let envelopes = [f.next()?, f.next()?];
+        f.finish()?;
+        with_vault(|vault| {
+            let found = vault.scan_pool5_joinsplit_memos(
+                &scope, tree, &root, first, &commitments, [&p0, &p1], &hash, envelopes,
+            )?;
+            Ok(discovery_records(found))
         })
     })
 }
