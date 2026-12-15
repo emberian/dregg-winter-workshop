@@ -308,7 +308,7 @@ fn stage_and_crank_proof(
     );
     if let Some(mut original) = original {
         compact::compare(&mut original, verifier, writer, vk_pda, salt,
-            statements_root, proof, dsig_solana_wire::wire::compact_tail_len(&vk_view), crank_budget);
+            statements_root, proof, dsig_solana_wire::wire::compact_tail_len(&vk_view), crank_budget, true);
         *svm = original;
     }
     stage_pda

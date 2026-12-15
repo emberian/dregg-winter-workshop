@@ -115,3 +115,34 @@ failed transactions, setup and four optional exits separate.
 - [Wallet custody and consent](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/rfq.rs)
 - [Signed funding, discovery and exits](../../dreggference/crates/dreggference-sdk/tests/support/rfq.rs)
 - [Settlement controls](../../dreggference/crates/dreggference-sdk/tests/support/rfq_consume.rs)
+
+## Local signed measurements
+
+One fresh Everyday80 run used the roomy compact layout on both D12
+proofs. All counts include v1 signatures. The largest packet was
+4,096 bytes. This table starts with funded notes and a registered key.
+
+| Work | Packets | Signed bytes | Total CU | Peak CU |
+|---|---:|---:|---:|---:|
+| First proof with receipt shrink | 80 | 286,421 | 30,387,755 | 1,077,834 |
+| Second proof | 80 | 284,779 | 30,349,668 | 1,067,372 |
+| Atomic exchange, opcode 115 | 1 | 1,099 | 360,189 | 360,189 |
+| Exchange total | 161 | 572,299 | 61,097,612 | 1,077,834 |
+| Four subsequent withdrawals including opcode 103 | 324 | 1,142,391 | 122,247,748 | 1,075,859 |
+
+The last crank on the first leg went from 250 to 257 bytes and
+271,358 to 271,708 CU when fused with shrink. This released
+1,508,648,240 lamports and retained 1,503,680 in the 168-byte header.
+Peak simultaneous stage rent was 1,510,151,920 lamports, the larger
+of the full first stage and the second stage plus the retained header.
+The exchange returned the remaining 1,503,405,680 lamports and left
+5,689,600 in markers. Its 161 single-signature fees totaled 805,000
+lamports without priority bids. The two wallets independently recovered
+25 and 250, then 100 and 50, with both vault liabilities reaching zero.
+
+The separate competing proof, deliberately rejected transactions and
+retry controls are excluded. Registration of the 640,777-byte VK took
+174 packets, 680,998 signed bytes, 7,557,701 CU and 1,249,045 peak CU.
+The proof lengths vary on rerun. The application checks two independent
+receipts. No cross-wallet proof aggregation or later cooperation is
+required to withdraw once the encrypted deliveries are available.

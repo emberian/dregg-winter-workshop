@@ -133,6 +133,55 @@ confirmation can roll back. It does not establish remote finality.
 
 ## Local measurements
 
+### Current D12 packet schedule
+
+A fresh Everyday80 D12 job uses the 8,192-byte shared prefix in
+[`CompactPlan`](../../dreggference/crates/dreggference-sdk/src/pool_tab/compact.rs).
+The prefix lets verification begin before the remaining proof arrives.
+Each confirmed header tells the next writer how much scratch the verifier
+has retired. The driver appends proof bytes there, sharing a packet with
+the next crank where possible. The tree opening requires the entire
+suffix. A restart derives the stage address again from the same proof,
+route, statement and payer, and resumes from the observed byte cursor.
+A direct stage or the larger shared prefix can also resume. Standard128
+retains a separate full-upload schedule.
+
+The last Everyday80 crank and opcode 102 share a packet. The SDK uses
+the stage header and nine bytes of the saved proof to predict that step.
+The verifier checks the staged bytes and the application checks the
+receipt by CPI. If the consumer fails, the final crank rolls back too.
+The sponsor can retry or close the incomplete stage with its original
+writer. The scheduler never infers a payment from its prediction.
+
+### Signed D12 results
+
+One local run with the [compact verifier](solana-factorings.md)
+used the following single-signature packets, including every crank
+and fused terminal action. The active small head locks 3,520,033,600
+temporary lamports in a 692,792-byte account. Peak signed size was
+4,096 bytes. The 5,000-lamport signature price assumes no priority bid.
+
+| Path | Proof B | Packets | Total CU | Peak CU | Signature fees |
+|---|---:|---:|---:|---:|---:|
+| Collect | 261,466 | 108 | 89,802,334 | 1,163,719 | 540,000 |
+| Timeout | 264,490 | 109 | 89,774,115 | 1,163,719 | 545,000 |
+
+Collection used four setup packets, 89 further crank calls and 15
+write-only packets. The last crank shared opcode 102. The charged
+terminal packet was 631 bytes and 428,171 CU. Timeout added one more
+write-only packet and used 598 bytes and 359,933 CU for its terminal.
+Keep one more 5,000-lamport cleanup ticket available. The closure
+control used 217 bytes and 137 CU.
+
+For the identical collection proof the full upload took 157 packets
+and 89,613,283 CU through verification alone. The larger 128 KiB head
+took 94 and 89,637,611 CU, with 67 writes sharing a crank. It reserved
+4,144,264,000 lamports. This is a transport saving. Weight computation
+and equality expansion still cost 55,330,751 and 22,266,362 CU in
+the full-upload control. The separate VK registration took 737 packets,
+2,980,501 signed bytes, 5,653,602 CU and 702,993 peak CU. None of the
+warm costs includes registration, deposits, competing proofs or retries.
+
 ### Driver timing and calls
 
 The [session](../../dreggference/crates/dreggference-node/src/chain/payword/session.rs)

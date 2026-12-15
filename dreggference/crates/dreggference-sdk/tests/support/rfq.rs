@@ -54,21 +54,22 @@ impl Fixture<'_> {
     fn stage(&self, svm: &mut LiteSVM, proof: ProvedSlab, shrink: bool) -> Address {
         assert_eq!(proof.batch_count, 1);
         assert_eq!(proof.security_tier, ZK_RECEIPT_TIER);
-        let stage = stage_and_crank_proof(
+        let key = VkView::parse(self.payload).unwrap();
+        let stage = compact::compare(
             svm,
             &self.verifier,
             self.writer,
             &self.vk,
-            self.payload,
             &draw_os_bytes().unwrap(),
             &proof.statements_root,
-            ZK_RECEIPT_TIER,
             &proof.proof_bytes,
+            dsig_solana_wire::wire::compact_tail_len(&key),
             if shrink {
                 Cranks::Fuse(self.budget)
             } else {
-                Cranks::Verify(self.budget)
+                Cranks::Stream(self.budget)
             },
+            false,
         );
         if shrink {
             rfq_consume::shrink(svm, &self.verifier, self.writer, &stage, &proof.proof_bytes);
