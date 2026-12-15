@@ -18,6 +18,38 @@ has to cross each boundary.
 | A memory window | [Virtual snapshots](tensor-openings.md#3-make-time-a-coordinate-of-memory) | Valid writes, hiding and all boundaries independently consumed by other parties. |
 | A funded root and its occupancy | [Compact note locks and hidden block selection](shielded-computation.md) | Same nullifier over every spending route, atomic successor insertion and an exit under churn. |
 
+## Two separate choices for a stranger's payment
+
+One decision concerns **when the recipient can rely on the money**. A
+second concerns **what authorizes that payment**. A user can want an
+independently provable result and still wait for a checkpoint. A client
+can also choose to send an ordinary payment that settles immediately.
+
+| Authorization | Immediate Ethereum validity | Local acceptance, checkpoint later |
+| --- | --- | --- |
+| Client releases a payment or tick | Verify the spend or funded channel close at the point of collection. The client can still withhold a tick. | Verify the funded reservation and latest cumulative claim locally. Retain the evidence needed for collection if the client disappears. |
+| Proof of a delivered correct result | Verify the bound computation, delivery condition and spend together. The worker should be able to submit alone. | Make the reservation non-revocable through the collection window. Preserve the worker's proof and recovery data until the checkpoint or unilateral exit. |
+
+The [two-service calculation](../../dreggference/evm/COMPARISON.md)
+prices the payment side. Immediate JSPQ would send 94,404 B for a
+3,771,660 gas floor. A hypothetical 4,648 B signed order alone costs
+206,920 gas at the all-nonzero floor. Each note still needs a unique
+order key and authorization of the full order, neither checked by today's
+circuit. Posting the same proof for availability with that order costs
+3,935,580 gas at minimum. For an eight-order checkpoint targeting one
+million gas per payment and off-chain proof delivery, 6,344,640 gas
+remains for all checkpoint calls **before** order execution. These are
+budgets. Neither proposal has a complete verifier and exit path here.
+
+A decisive test for local acceptance is two hops followed by an exit
+with both senders and the operator offline. Measure the data retained,
+the amount of history revealed and the worst-case cost to exit. For the
+[paid inference test](paid-resumption.md), cancel one of two sibling jobs,
+restart and deliver a late answer. Only the live form may resume. Never
+reissue an already released cumulative tick on restart. A local scheduler's
+replenishing time budget and an escrow's finite balance have different
+lifetimes.
+
 ## One real encrypted projection
 
 For a single authorized StreamReinsPIRe row and layer, define B to be the
@@ -49,6 +81,13 @@ at the [calldata floor](https://eips.ethereum.org/EIPS/eip-7623).
 | Deployment and one call | — | 374,207 | Excludes establishing trust in the pin |
 | Context, input, K and response | 238,700 B | 9,540,230 floor | Transport only, including 237,568 B for K |
 | Vectors for one expanded projected dot product | 526,592 B | 20,534,120 floor | Transport only, over the [transaction gas cap](https://eips.ethereum.org/EIPS/eip-7825) |
+
+On one run, computing the public key-switch correction took 927 ms.
+Checking the already prepared correction against all outputs and the
+scan root took 23.9 µs. Independently computing the public adjoint cost
+989 ms. The projected check becomes useful if its expensive part can be
+cached, shared or proved. Moving computation off chain still leaves
+someone paying that cost.
 
 The pin is per instance. A caller who chooses their own mask could justify
 any response. A production design needs a certified mask bound to the job

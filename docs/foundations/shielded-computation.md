@@ -61,8 +61,8 @@ in the outer note hashes. Require the proper lock domain at every spend.
 An issuer can accept an opaque lock supplied by the recipient. The recipient
 must validate it, and an escrow that promises a particular policy must prove
 that lock at creation. Deferred checks alone cannot guarantee spendability.
-Keep existing leaves and nullifiers pinned to the old format. A migration
-must consume the old note exactly once.
+Select one commitment definition for deposit, spend and withdrawal.
+Regenerate the circuit and verifier together before enabling this design.
 
 ### How much of the tree must be hidden?
 
@@ -145,19 +145,29 @@ soundness.
 
 ### When is the append position known?
 
-The [web transfer](../../dreggference/web/src/main.ts) predicts the next
-leaf when sealing its discovery envelopes. The [devnet relay](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
-can reject a stale prediction even while the proof's input root is valid.
+The original [web transfer](../../dreggference/web/src/main.ts)
+predicted the next leaf when sealing discovery envelopes. An unrelated
+append could invalidate both memos even while the input root was valid.
 The [EVM memo](../../dreggference/crates/dreggference-sdk/src/uniform_memo.rs)
 already supports sealing before placement. Its fixed three envelopes cost
 6,386 B independently of the proof.
 
-For a new discovery version bind scope, tree, output slot and ordered
-commitments. Bind the resulting ciphertext hash in the spend statement.
-Learn the actual index from the authenticated append and verify membership.
-Keep the real index in the nullifier. This separates discovery from placement
-without extending root lifetimes. Each execution domain needs its own
-authenticated placement evidence and legacy notes still need their reader.
+For ordinary JoinSplits the devnet wallet and relay now support
+[v3 discovery](../../dreggference/web/API.md#post-v1relayjoinsplit).
+The [shared codec](../../dreggference/crates/dreggference-wire/src/pool5_discovery.rs)
+binds scope, destination tree, output slot and ordered commitments.
+The spend binds the ciphertext pair hash. After placement, open both
+paths against the supplied root and derive the nullifier at the real
+index. Both frames together cost 4,272 B, up 20 B. Single-output deposits and proceeds
+use the individual discovery primitive. Transfers always use the pair.
+
+This change separates discovery from placement. A transfer from L1 to
+Spine can survive a competing Spine append if the input tests still pass.
+An append that changes an input association root can require fresh
+evidence. The [relay](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs)
+keeps the input and spent checks in force. The web wallet relies on the
+daemon for the snapshot. Membership alone cannot establish finality,
+and the Spine mirror cannot enforce the spent set on Solana.
 
 ## Which promise triggers payment?
 
