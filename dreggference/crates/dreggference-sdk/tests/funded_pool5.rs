@@ -298,17 +298,108 @@ fn two_output_host_debits_fee_and_checks_both_leaves_before_mutating() {
     assert_eq!(host.spent_nullifier_count(), 2);
 }
 
-/// The service ticks here represent simulated work. Funding, tick verification,
-/// settlement and the recipient wallets use the ordinary shielded circuits.
+use dreggference_node::bonsai_engine::{
+    meter::{InferenceMeter, WorkerMeter},
+    stapled_prompt_digest_for_tokens, synth_bonsai_model, BonsaiModelState, BonsaiRunConfig,
+    ClearFp32Backend, StapledBonsaiBackend, StapledReplayModel, StapledStepChain,
+};
+use dreggference_wire::{
+    pool5_joinsplit::pool5_joinsplit_memo_hash,
+    pool5_payword::{
+        pool5_payword_binding, prove_pool5_payword_settle_os, Pool5PayWordSettleWitness,
+        PAYWORD_SETTLE_MODE_REFUND, PAYWORD_SETTLE_MODE_TICKS, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+    },
+    receipt::sha256,
+    tab_voucher::TabTickFrame,
+};
+use panzk_passkey::prf_custody::FaceIdPrfCustody;
+
+const TEMP: u32 = 65536;
+const SEED: u64 = 0x57A9_1ED1;
+const PROMPTS: [[u32; 2]; 2] = [[1, 2], [3, 4]];
+
+// Each worker builds its own model, state and proofs. Only compact response
+// bytes cross back. The payer never gets the worker's logits or KV state.
+fn serve(i: usize, client: &mut InferenceMeter, worker: &mut WorkerMeter) -> [u8; 108] {
+    let model = synth_bonsai_model(false, &mut { SEED });
+    let cfg = BonsaiRunConfig::default();
+    let mut state = BonsaiModelState::new_for_model(&model, cfg.chunk_buf_config());
+    let mut backend =
+        StapledBonsaiBackend::new(ClearFp32Backend::default(), "tiny", cfg.act_bits, None);
+    let mut input = PROMPTS[i].to_vec();
+    let mut chain = StapledStepChain::new(stapled_prompt_digest_for_tokens(&input));
+    let mut last = None;
+    for step in 0..[2, 4][i] {
+        let commit = worker.offer(400).unwrap();
+        let nonce = client.challenge(commit, 400).unwrap();
+        assert!(client.challenge(commit, 400).is_err());
+        let (expected, bytes) = worker
+            .respond(
+                &model,
+                &mut backend,
+                &mut state,
+                &input,
+                &chain,
+                TEMP,
+                nonce,
+            )
+            .unwrap();
+        assert!(worker.offer(400).is_err());
+        let digest = sha256(&[&bytes]);
+        let (token, frame) = client.accept(bytes.clone(), 401).unwrap();
+        assert_eq!(token, expected);
+        assert!(client.accept(bytes.clone(), 401).is_err());
+        assert_eq!(client.released(), step as u32 + 1);
+        let wire = frame.to_wire_bytes();
+        let mut bad = wire;
+        bad[107] ^= 1;
+        assert!(worker.acknowledge(&bad).is_err());
+        assert!(worker.offer(401).is_err());
+        worker.acknowledge(&wire).unwrap();
+        assert!(worker.acknowledge(&wire).is_err());
+        eprintln!(
+            "worker {i} DRGRPLY1 {} B sha256={} token={token} tick={}",
+            bytes.len(),
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            frame.tick
+        );
+        chain.advance(step, token);
+        input = vec![token];
+        last = Some((wire, bytes));
+    }
+    let (wire, stale) = last.unwrap();
+    // One worker proves the wrong continuation under a fresh challenge.
+    // The other replays a genuine earlier response. Neither earns a tick.
+    let next = worker.offer(402).unwrap();
+    assert!(client.challenge(next, 500).is_err());
+    let nonce = client.challenge(next, 402).unwrap();
+    let rejected = if i == 0 {
+        input[0] ^= 1;
+        worker
+            .respond(
+                &model,
+                &mut backend,
+                &mut state,
+                &input,
+                &chain,
+                TEMP,
+                nonce,
+            )
+            .unwrap()
+            .1
+    } else {
+        stale
+    };
+    assert!(client.accept(rejected, 402).is_err());
+    assert_eq!(client.released(), worker.voucher().tick);
+    wire
+}
+
 #[test]
 fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
-    use dreggference_wire::pool5_joinsplit::pool5_joinsplit_memo_hash;
-    use dreggference_wire::pool5_payword::{
-        pool5_payword_binding, prove_pool5_payword_settle_os, Pool5PayWordSettleWitness,
-        ShieldedPayWordPayer, ShieldedPayWordVerifier, PAYWORD_SETTLE_MODE_REFUND,
-        PAYWORD_SETTLE_MODE_TICKS, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
-    };
-    use panzk_passkey::prf_custody::FaceIdPrfCustody;
     let (mut host, delivery) = cleared_auction();
     let tier = fixture_tier();
     let scope = host.pool_scope();
@@ -317,58 +408,67 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
             .unwrap()
             .descriptor()
     };
-    let worker = descriptor(43);
+    let workers = [descriptor(43), descriptor(44)];
     let buyer = descriptor(42);
-    let channel_secret = [70; 32];
-    let channel_salt = [71; 24];
-    let (terms, channel, voucher, change_delivery) = {
+    let secrets = [[70; 32], [71; 32]];
+    let salts = [[72; 24], [73; 24]];
+    let (terms, channels, journals, change_frame) = {
         let wallet = WasmPool5Vault::open([42; 32], None).unwrap();
         let received = scan_pair(&host, delivery, &wallet);
         let quote = &received[1];
         assert_eq!((quote.note.asset_id, quote.note.amount), (QUOTE, 140));
-        let mut payer = ShieldedPayWordPayer::new(
-            [72; 32],
-            scope,
-            10,
-            2,
-            500,
-            worker.owner_root,
-            buyer.owner_root,
+        let local = synth_bonsai_model(false, &mut { SEED });
+        let committed = StapledReplayModel::commit(&local).unwrap();
+        let client = |i: usize, limit| {
+            InferenceMeter::new(
+                &committed,
+                &BonsaiRunConfig::default(),
+                &PROMPTS[i],
+                TEMP,
+                scope,
+                limit,
+                2,
+                500,
+                workers[i].owner_root,
+                buyer.owner_root,
+            )
+        };
+        assert!(client(0, POOL5_PAYWORD_DEFAULT_MAX_STEPS as u32 + 1).is_err());
+        let mut clients = [0, 1].map(|i| client(i, 5).unwrap());
+        let terms = clients.each_ref().map(|c| *c.terms());
+        assert_ne!(terms[0].pay_root, terms[1].pay_root);
+        let notes = [0, 1].map(|i| terms[i].channel_note(QUOTE, 10, &secrets[i], salts[i]));
+        let change = DrgPool5Note::standard(QUOTE, 120, buyer.owner_root, [74; 24]);
+        let frame = seal_dreggfi_discovery_memo(
+            &buyer.ek_1024,
+            &buyer.dir_id,
+            &scope,
+            &change,
+            u64::from(host.tree().len()) + 2,
+            &[],
         )
         .unwrap();
-        let terms = *payer.terms();
-        // The standard change and dummy fee form a contiguous output pair.
-        let change = [
-            DrgPool5Note::standard(QUOTE, 120, buyer.owner_root, [74; 24]),
-            DrgPool5Note::standard(QUOTE, 0, buyer.owner_root, [75; 24]),
-        ];
-        let frames = [0, 1].map(|i| {
-            seal_dreggfi_joinsplit_memo(&buyer, &scope, &change, TREE_POOL5_L1, i).unwrap()
-        });
-        let memo_hash = pool5_joinsplit_memo_hash(&[&frames[0], &frames[1]]);
-        let req = Pool5SpendRequest::fund_payword_channel(
-            Pool5DepthMode::ProductionD12,
+        let memo_hash = pool5_joinsplit_memo_hash(&[&frame]);
+        let req = Pool5SpendRequest {
+            mode: Pool5DepthMode::ProductionD12,
             tier,
-            host.current_root(),
-            scope,
-            QUOTE,
-            [
+            pool_root: host.current_root(),
+            pool_scope: scope,
+            tx_asset_id: QUOTE,
+            inputs: [
                 Pool5VaultInput {
                     note: quote.note,
                     is_dummy: false,
                     leaf_idx: quote.leaf_idx,
                     path: host.tree().opening(quote.leaf_idx as u32).unwrap().0,
                 },
-                Pool5VaultInput::dummy(12, buyer.owner_root, [73; 24]),
+                Pool5VaultInput::dummy(12, buyer.owner_root, [75; 24]),
             ],
-            20,
-            &terms,
-            &channel_secret,
-            channel_salt,
-            change[0],
-            change[1],
-            pool5_spend_binding(&[1; 32], &[3; 32], &[0; 32], &[0; 32], 0, &memo_hash),
-        );
+            outputs: [notes[0], notes[1], change],
+            pub_out: 0,
+            reveal_pub_asset_when_zero: false,
+            binding: pool5_spend_binding(&[1; 32], &[3; 32], &[0; 32], &[0; 32], 0, &memo_hash),
+        };
         let proof = wallet.prove_spend(&req, &[76; 32]).unwrap();
         assert_eq!(proof.verify(tier).unwrap(), tier);
         eprintln!(
@@ -380,36 +480,76 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
         assert_eq!(stmt.cm_out, req.outputs.map(|n| n.commitment()));
         assert_eq!(stmt.pub_out, 0);
         assert_eq!(stmt.binding, req.binding);
-        let ([channel, first_leaf, _], _) = host.apply_spend_transition(&stmt).unwrap();
-        let change_delivery = AuctionDelivery {
-            first_leaf,
-            first_memo: host.published_memos().len(),
-            memo_hash,
-        };
-        for frame in frames {
-            host.publish_memo(frame);
-        }
+        let ([a, b, _], _) = host.apply_spend_transition(&stmt).unwrap();
+        let change_frame = host.published_memos().len();
+        host.publish_memo(frame);
         assert!(host.is_nullifier_spent(&quote.nullifier));
         assert!(!host.is_nullifier_spent(&received[0].nullifier));
         assert_eq!(host.vault_balance(&QUOTE), 250);
-        let mut verifier = ShieldedPayWordVerifier::new(terms, scope, 3).unwrap();
-        for tick in [3, 6] {
-            let wire = payer.issue_tick(tick).unwrap().to_wire_bytes();
-            assert_eq!(verifier.verify_wire_tick(&wire).unwrap(), 3);
-            assert!(verifier.verify_wire_tick(&wire).is_err());
-        }
-        (terms, channel, verifier.current_voucher(), change_delivery)
+        let channels = [a, b];
+        let journals = [0, 1].map(|i| {
+            assert_eq!(terms[i].payee_owner_root, workers[i].owner_root);
+            assert_eq!(terms[i].unit_price * terms[i].max_ticks, 10);
+            assert_eq!(
+                host.leaf_commitment(channels[i].into()),
+                Some(notes[i].commitment())
+            );
+            let open = |leaf| {
+                WorkerMeter::open(
+                    scope,
+                    leaf,
+                    QUOTE,
+                    workers[i].owner_root,
+                    2,
+                    terms[i],
+                    &secrets[i],
+                    salts[i],
+                    None,
+                )
+            };
+            assert!(open(host.leaf_commitment(channels[1 - i].into()).unwrap()).is_err());
+            let mut verifier = open(host.leaf_commitment(channels[i].into()).unwrap()).unwrap();
+            serve(i, &mut clients[i], &mut verifier)
+        });
+        (terms, channels, journals, change_frame)
     };
-    // Only the agreed channel opening and cumulative voucher survive at the worker.
-    let (stmt, proof, envelopes, memo_hash) = {
-        let custody = FaceIdPrfCustody::from_prf_secret([43; 32]).unwrap();
+    // The client and live worker state are gone. Each worker needs its channel opening,
+    // last DTIK0001 and custody, plus public descriptors and pool history.
+    let claims = [0, 1].map(|i| {
+        let terms = terms[i];
+        let channel = channels[i];
+        let channel_secret = secrets[i];
+        let channel_salt = salts[i];
+        let restore = |frame: &[u8]| {
+            WorkerMeter::open(
+                scope,
+                host.leaf_commitment(channel.into()).unwrap(),
+                QUOTE,
+                workers[i].owner_root,
+                2,
+                terms,
+                &channel_secret,
+                channel_salt,
+                Some(frame),
+            )
+        };
+        assert!(restore(&journals[1 - i]).is_err());
+        let mut swapped = TabTickFrame::from_wire_bytes(&journals[1 - i]).unwrap();
+        swapped.tab_id = terms.app_tag();
+        assert!(restore(&swapped.to_wire_bytes()).is_err());
+        let voucher = restore(&journals[i]).unwrap().voucher();
+        let due = u64::from(voucher.tick) * terms.unit_price;
+        let worker = &workers[i];
+        let custody = FaceIdPrfCustody::from_prf_secret([43 + i as u8; 32]).unwrap();
+        let payee_salt = [77 + 2 * i as u8; 24];
+        let refund_salt = [78 + 2 * i as u8; 24];
         let outputs = [
-            terms.payee_proceeds_note(QUOTE, 12, [77; 24]),
-            terms.payer_refund_note(QUOTE, 8, [78; 24]),
+            terms.payee_proceeds_note(QUOTE, due, payee_salt),
+            terms.payer_refund_note(QUOTE, 10 - due, refund_salt),
         ];
         let envelopes = [0, 1].map(|i| {
             seal_dreggfi_joinsplit_memo(
-                [&worker, &buyer][i],
+                [worker, &buyer][i],
                 &scope,
                 &outputs,
                 TREE_POOL5_L1,
@@ -424,7 +564,7 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
             pool_root: host.current_root(),
             pool_scope: scope,
             asset_id: QUOTE,
-            deposit_amt: 20,
+            deposit_amt: 10,
             salt_in: channel_salt,
             leaf_idx: channel.into(),
             chan_secret: channel_secret,
@@ -432,8 +572,8 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
             path: host.tree().opening(channel).unwrap().0,
             k: voucher.tick.into(),
             tick_preimage: voucher.preimage,
-            payee_salt: [77; 24],
-            refund_salt: [78; 24],
+            payee_salt,
+            refund_salt,
             auth_sk: *custody.sk_spend(),
             auth_guardian_policy_root: [0; 32],
             binding: pool5_payword_binding(
@@ -453,149 +593,162 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
             outputs.map(|n| n.commitment())
         );
         (stmt, proof, envelopes, hash)
+    });
+    assert_ne!(claims[0].0.nf, claims[1].0.nf);
+    let collect = |pool: &mut ChainShieldedPool, i: usize, frames| {
+        let (stmt, proof, _, _) = &claims[i];
+        pool.settle_payword(stmt, proof, tier, 450, [79; 32], [80; 32], frames)
     };
-    // Counterfactual from the same funded root. If no worker settles by
-    // expiry, the payer can reclaim the entire escrow with no tick secret.
-    // A voucher alone does not protect an offline worker past that race.
     let mut idle = host.clone();
-    let whole = terms.payer_refund_note(QUOTE, 20, [81; 24]);
-    let envelope = seal_dreggfi_discovery_memo(
-        &buyer.ek_1024,
-        &buyer.dir_id,
-        &scope,
-        &whole,
-        idle.tree().len().into(),
-        &[],
-    )
-    .unwrap();
-    let timeout_hash = pool5_joinsplit_memo_hash(&[&envelope]);
-    let (timeout, timeout_proof) = {
-        let custody = FaceIdPrfCustody::from_prf_secret([42; 32]).unwrap();
-        prove_pool5_payword_settle_os(
-            &Pool5PayWordSettleWitness {
-                depth: 12,
-                max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
-                pool_root: idle.current_root(),
-                pool_scope: scope,
-                asset_id: QUOTE,
-                deposit_amt: 20,
-                salt_in: channel_salt,
-                leaf_idx: channel.into(),
-                chan_secret: channel_secret,
-                terms,
-                path: idle.tree().opening(channel).unwrap().0,
-                k: 0,
-                tick_preimage: terms.pay_root,
-                payee_salt: [82; 24],
-                refund_salt: [81; 24],
-                auth_sk: *custody.sk_spend(),
-                auth_guardian_policy_root: [0; 32],
-                binding: pool5_payword_binding(
-                    &[1; 32],
-                    &[3; 32],
-                    &scope,
-                    terms.expiry_slot,
-                    PAYWORD_SETTLE_MODE_REFUND,
-                    &[83; 32],
-                    &[84; 32],
-                    &timeout_hash,
-                ),
-            },
-            tier,
+    let mut reverse = host.clone();
+    for i in [1, 0] {
+        collect(&mut reverse, i, claims[i].2.to_vec()).unwrap();
+    }
+    let receipts = [0, 1].map(|i| {
+        let (stmt, _, envelopes, memo_hash) = &claims[i];
+        let first_memo = host.published_memos().len();
+        let mut changed = envelopes.to_vec();
+        changed[0][100] ^= 1;
+        assert!(collect(&mut host, i, changed).is_err());
+        assert!(collect(&mut host, i, envelopes.iter().rev().cloned().collect()).is_err());
+        assert_eq!(host.published_memos().len(), first_memo);
+        assert!(!host.is_nullifier_spent(&stmt.nf));
+        let (first_leaf, count) = collect(&mut host, i, envelopes.to_vec()).unwrap();
+        assert_eq!(count, 2);
+        assert!(collect(&mut host, i, envelopes.to_vec()).is_err());
+        assert!(reverse.is_nullifier_spent(&stmt.nf));
+        assert!(host.is_nullifier_spent(&stmt.nf));
+        AuctionDelivery {
+            first_leaf,
+            first_memo,
+            memo_hash: *memo_hash,
+        }
+    });
+    // Independent timeout branch. No client challenge, receipt or voucher needed.
+    for i in [0, 1] {
+        let terms = terms[i];
+        let channel = channels[i];
+        let channel_salt = salts[i];
+        let channel_secret = secrets[i];
+        let stmt = &claims[i].0;
+        let whole = terms.payer_refund_note(QUOTE, 10, [81 + i as u8; 24]);
+        let envelope = seal_dreggfi_discovery_memo(
+            &buyer.ek_1024,
+            &buyer.dir_id,
+            &scope,
+            &whole,
+            idle.tree().len().into(),
+            &[],
         )
-        .unwrap()
-    };
-    eprintln!(
-        "depth-12 Pool5 {tier:?} timeout {} bytes",
-        timeout_proof.proof_bytes.len()
-    );
-    assert_eq!(timeout.nf, stmt.nf);
-    let refund = |pool: &mut ChainShieldedPool, slot| {
-        pool.settle_payword(
-            &timeout,
-            &timeout_proof,
-            tier,
-            slot,
-            [83; 32],
-            [84; 32],
-            vec![envelope.clone()],
-        )
-    };
-    assert!(refund(&mut idle, 499).is_err());
-    assert!(!idle.is_nullifier_spent(&timeout.nf));
-    let (idx, count) = refund(&mut idle, 500).unwrap();
-    assert_eq!(count, 1);
-    let reopened = WasmPool5Vault::open([42; 32], None).unwrap();
-    let recovered =
-        reopened.scan_pool5_discovery_memos(&scope, &[idle.published_memos().last().unwrap()]);
-    assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].note, whole);
-    assert_eq!(recovered[0].leaf_idx, u64::from(idx));
-    assert_eq!(
-        idle.leaf_commitment(idx.into()),
-        Some(recovered[0].commitment)
-    );
-    assert!(idle
-        .settle_payword(
-            &stmt,
-            &proof,
-            tier,
-            501,
-            [79; 32],
-            [80; 32],
-            envelopes.to_vec()
-        )
-        .is_err());
-    drop(reopened);
-    let collect = |pool: &mut ChainShieldedPool, frames| {
-        pool.settle_payword(&stmt, &proof, tier, 450, [79; 32], [80; 32], frames)
-    };
-    let first_memo = host.published_memos().len();
-    let mut changed = envelopes.to_vec();
-    changed[0][100] ^= 1;
-    assert!(collect(&mut host, changed).is_err());
-    assert!(collect(&mut host, envelopes.iter().rev().cloned().collect()).is_err());
-    assert_eq!(host.published_memos().len(), first_memo);
-    assert!(!host.is_nullifier_spent(&stmt.nf));
-    let (first_leaf, count) = collect(&mut host, envelopes.to_vec()).unwrap();
-    assert_eq!(count, 2);
-    let receipt = AuctionDelivery {
-        first_leaf,
-        first_memo,
-        memo_hash,
-    };
-    assert!(collect(&mut host, envelopes.into()).is_err());
-    assert!(refund(&mut host, 500).is_err());
-    assert_eq!(host.published_memos().len(), first_memo + 2);
-    assert!(host.is_nullifier_spent(&stmt.nf));
-    assert_eq!(host.vault_balance(&QUOTE), 250);
-    for (id, amount) in [(43, 12), (42, 8)] {
-        let reopened = WasmPool5Vault::open([id; 32], None).unwrap();
-        let change = if id == 42 {
-            let change = scan_pair(&host, change_delivery, &reopened);
-            assert_eq!(
-                (change[0].note.asset_id, change[0].note.amount),
-                (QUOTE, 120)
-            );
-            assert!(!host.is_nullifier_spent(&change[0].nullifier));
-            change.into_iter().next()
-        } else {
-            None
+        .unwrap();
+        let timeout_hash = pool5_joinsplit_memo_hash(&[&envelope]);
+        let (timeout, timeout_proof) = {
+            let custody = FaceIdPrfCustody::from_prf_secret([42; 32]).unwrap();
+            prove_pool5_payword_settle_os(
+                &Pool5PayWordSettleWitness {
+                    depth: 12,
+                    max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+                    pool_root: idle.current_root(),
+                    pool_scope: scope,
+                    asset_id: QUOTE,
+                    deposit_amt: 10,
+                    salt_in: channel_salt,
+                    leaf_idx: channel.into(),
+                    chan_secret: channel_secret,
+                    terms,
+                    path: idle.tree().opening(channel).unwrap().0,
+                    k: 0,
+                    tick_preimage: terms.pay_root,
+                    payee_salt: [82; 24],
+                    refund_salt: [81 + i as u8; 24],
+                    auth_sk: *custody.sk_spend(),
+                    auth_guardian_policy_root: [0; 32],
+                    binding: pool5_payword_binding(
+                        &[1; 32],
+                        &[3; 32],
+                        &scope,
+                        terms.expiry_slot,
+                        PAYWORD_SETTLE_MODE_REFUND,
+                        &[83; 32],
+                        &[84; 32],
+                        &timeout_hash,
+                    ),
+                },
+                tier,
+            )
+            .unwrap()
         };
-        let found = scan_pair(&host, receipt, &reopened);
+        eprintln!(
+            "depth-12 Pool5 {tier:?} timeout {} bytes",
+            timeout_proof.proof_bytes.len()
+        );
+        assert_eq!(timeout.nf, stmt.nf);
+        let refund = |pool: &mut ChainShieldedPool, slot| {
+            pool.settle_payword(
+                &timeout,
+                &timeout_proof,
+                tier,
+                slot,
+                [83; 32],
+                [84; 32],
+                vec![envelope.clone()],
+            )
+        };
+        assert!(refund(&mut idle, 499).is_err());
+        assert!(!idle.is_nullifier_spent(&timeout.nf));
+        let (idx, count) = refund(&mut idle, 500).unwrap();
+        assert_eq!(count, 1);
+        let reopened = WasmPool5Vault::open([42; 32], None).unwrap();
+        let recovered =
+            reopened.scan_pool5_discovery_memos(&scope, &[idle.published_memos().last().unwrap()]);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].note, whole);
+        assert_eq!(recovered[0].leaf_idx, u64::from(idx));
+        assert_eq!(
+            idle.leaf_commitment(idx.into()),
+            Some(recovered[0].commitment)
+        );
+        assert!(idle
+            .settle_payword(
+                stmt,
+                &claims[i].1,
+                tier,
+                501,
+                [79; 32],
+                [80; 32],
+                claims[i].2.to_vec()
+            )
+            .is_err());
+        assert!(refund(&mut host, 500).is_err());
+    }
+    assert_eq!(host.vault_balance(&QUOTE), 250);
+    for i in [0, 1] {
+        let id = 43 + i as u8;
+        let wallet = WasmPool5Vault::open([id; 32], None).unwrap();
+        let found = scan_pair(&host, receipts[i], &wallet);
         assert_eq!(found.len(), 1);
         assert_eq!(
             (found[0].note.asset_id, found[0].note.amount),
-            (QUOTE, amount)
+            (QUOTE, [4, 8][i])
         );
-        assert!(!host.is_nullifier_spent(&found[0].nullifier));
-        // Worker exits first. The buyer then consolidates the unused channel
-        // value and the unreserved change against the updated root.
-        withdraw(&mut host, &reopened, &found[0], change.as_ref(), id);
+        withdraw(&mut host, &wallet, &found[0], None, id);
     }
-    assert_eq!(host.vault_balance(&QUOTE), 110);
-    eprintln!(
-        "depth-12 Pool5 {tier:?} worker collection {} bytes",
-        proof.proof_bytes.len()
+    let wallet = WasmPool5Vault::open([42; 32], None).unwrap();
+    let refunds = receipts.map(|receipt| {
+        let mut found = scan_pair(&host, receipt, &wallet);
+        assert_eq!(found.len(), 1);
+        found.pop().unwrap()
+    });
+    assert_eq!(refunds.each_ref().map(|n| n.note.amount), [6, 2]);
+    withdraw(&mut host, &wallet, &refunds[0], Some(&refunds[1]), 45);
+    let change =
+        wallet.scan_pool5_discovery_memos(&scope, &[&host.published_memos()[change_frame]]);
+    assert_eq!(change.len(), 1);
+    assert_eq!(
+        (change[0].note.asset_id, change[0].note.amount),
+        (QUOTE, 120)
     );
+    withdraw(&mut host, &wallet, &change[0], None, 55);
+    assert_eq!(host.vault_balance(&QUOTE), 110);
+    eprintln!("Pool5 {tier:?} workers=4+8 buyer=6+2+120 seller=110 idle=10+10");
 }
