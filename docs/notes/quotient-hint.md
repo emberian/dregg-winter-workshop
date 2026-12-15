@@ -101,3 +101,37 @@ The original coordinates and polynomial would then agree with that
 projection. Budget for the basis map, GF64 scalar products, GF64
 normalizers and 464 bytes of GF64 weights. This variant is unmeasured.
 The gas table covers only the ten-limb GF32 projection.
+
+## Keeping the whole discrepancy
+
+Run `python3 -B dreggference/scripts/native_basis.py` to check the 58 real
+folded leaves, then `python3 -B dreggference/scripts/quotient_split.py`.
+The latter checks the quotient identity, including the weight equation,
+on the original points and a second fixture with proposed GF32 points.
+It rejects changes to a claim, the highest quotient coefficient and a weight.
+These are arithmetic tests with fixed coins. Neither variant has a gas
+measurement or a Fiat–Shamir security argument.
+
+In the tower, collect the five low GF32 limbs into one GF160 element and
+the five high limbs into another. This works because the degree-five binary
+irreducible stays irreducible over GF32 (extension degrees 5 and 32 are
+coprime). On the proposed GF32 domain, evaluation commutes with this split.
+A single projection a + βb can lose a fixed nonzero discrepancy with
+probability at most 2^-160. Repeating z after that projection cannot square
+this term. Keep both quotient halves instead. Check both at the same two
+independent points, after fixing both halves and all other inputs. One
+nonzero residual polynomial suffices for the bound, even if the weights
+are wrong. On the original GF64 domain, use the whole GF320 identity once.
+
+| Quarter control | Extra bytes before framing | Conditional arithmetic error |
+|---|---:|---:|
+| Single GF160 projection, two points (model) | 6,532 | ≤ 2^-160 + (256/2^160)^2 |
+| Both GF160 halves, two points each | 10,512 | ≤ 2^-304 |
+| Original GF320, one point | 10,744 | ≤ 2^-312 |
+
+Each row includes 2,320 restored leaf bytes, 199 quotient coefficients
+and 58 weights. Only the weights change size between the last two rows.
+The bounds assume distinct derived coordinates and uniform fresh challenges.
+The verifier must bind the full transcript including the hints before the
+point draw. A projection must itself follow the committed data and precede
+the projected quotient. No end-to-end security level follows from this table.
