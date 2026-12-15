@@ -31,10 +31,10 @@ def trace(model, root):
     ])
 
 
-def export_shape(root):
+def export_shape(root, *, direct_words=False):
     """Split the verified opening into raw unframed LE inputs for the EVM tests."""
     decoded = json.loads((root / "opening.json").read_text())
-    proof = decoded["opening"]
+    proof = decoded if direct_words else decoded["opening"]
     cap = (root / "root.bin").read_bytes()
     assert len(cap) == 33 and cap[0] == 1
     initial = [list(cap[1:])]
@@ -74,10 +74,13 @@ def export_shape(root):
         "trees": [],
     }
     assert shape["sumcheck_folds"] == [4, 4, 4, 5]
-    assert len(decoded["reduction"]["claims"]) == 1
-    tensor, = decoded["reduction"]["claims"]
-    assert tensor["successor"] is None and len(tensor["tensor"]) == 192
-    write("tensor", words(tensor["tensor"]))
+    if direct_words:
+        shape["direct_words"] = True
+    else:
+        assert len(decoded["reduction"]["claims"]) == 1
+        tensor, = decoded["reduction"]["claims"]
+        assert tensor["successor"] is None and len(tensor["tensor"]) == 192
+        write("tensor", words(tensor["tensor"]))
     write("final-poly", words(proof["final_poly"][0]))
     for i, s in enumerate(sums):
         assert not s["pow_witnesses"]
