@@ -547,7 +547,73 @@ fn add_prior_claim(weights: &mut [BinExt], z: &[BinExt], scale: BinExt) {
     });
 }
 
-/// Parallel bit-packed round 0 + in-place folding for the whole-table degree-2 inner sumcheck.
+/// Fold into the same allocation. After reducing pair zero, the destination
+/// interval [k,2k) is disjoint from its source [2k,4k), so each doubling
+/// can use the parallel vector kernel without allocating a second table.
+fn fold_prefix_in_place(w: &mut Vec<BinExt>, r: BinExt) {
+    let half = w.len() / 2;
+    w[0] = w[0] ^ (r * (w[0] ^ w[1]));
+    let mut k = 1;
+    while k < half {
+        let (lo, hi) = w.split_at_mut(2 * k);
+        dsig_field::poly::fold_into(&hi[..2 * k], r, &mut lo[k..]);
+        k *= 2;
+    }
+    w.truncate(half);
+}
+
+/// At round j the folded message table M is a weighted subset sum of
+/// B=2^j original bits per entry. The difference M0+M1 selects the XOR
+/// mask of the two halves. Group W0 and W0+W1 by these masks before the
+/// field products. At most 256 buckets are needed through the byte round.
+fn packed_quadratic_message<const B: usize>(w: &[BinExt], words: &[u64], point: &[BinExt]) -> [BinExt; 2] {
+    debug_assert_eq!(B, 1 << point.len());
+    let mask = (1u64 << B) - 1;
+    let buckets = par::fold_range(
+        words.len(),
+        1 << 10,
+        || vec![[BinExt::ZERO; 2]; 1 << B],
+        |mut sums, i| {
+            let word = words[i];
+            if word != 0 {
+                let base = i * (64 / B);
+                for j in 0..32 / B {
+                    let bits = word >> (2 * j * B);
+                    let m0 = bits & mask;
+                    let dm = m0 ^ ((bits >> B) & mask);
+                    let k = base + 2 * j;
+                    if m0 != 0 {
+                        sums[m0 as usize][0] ^= w[k];
+                    }
+                    if dm != 0 {
+                        sums[dm as usize][1] ^= w[k] ^ w[k + 1];
+                    }
+                }
+            }
+            sums
+        },
+        |mut a, b| {
+            for (x, y) in a.iter_mut().zip(b) {
+                x[0] ^= y[0];
+                x[1] ^= y[1];
+            }
+            a
+        },
+    );
+    let coefficients = eq_table(point);
+    let mut partial = vec![BinExt::ZERO; 1 << B];
+    let mut msg = [BinExt::ZERO; 2];
+    for bits in 1..1usize << B {
+        let value = partial[bits & (bits - 1)] ^ coefficients[bits.trailing_zeros() as usize];
+        partial[bits] = value;
+        msg[0] ^= value * buckets[bits][0];
+        msg[1] ^= value * buckets[bits][1];
+    }
+    msg
+}
+
+/// The first four inner rounds use packed entries of width 1, 2, 4 and 8 bits.
+/// Start dense field folds only once the message table has shrunk 16-fold.
 fn prove_quad_bits_par(
     mut w: Vec<BinExt>,
     words: &[u64],
@@ -557,61 +623,36 @@ fn prove_quad_bits_par(
     let size = w.len();
     assert!(size >= 64 && size.is_power_of_two() && words.len() == (size >> 6));
     let vars = size.trailing_zeros() as usize;
-    let half = size / 2;
     let mut rounds = Vec::with_capacity(vars);
     let mut point = Vec::with_capacity(vars);
 
-    // Round 0 directly over packed `u64` words in parallel.
-    let [c0, c2] = par::fold_range(
-        words.len(),
-        1 << 10,
-        || [BinExt::ZERO; 2],
-        |mut acc, w_idx| {
-            let word = words[w_idx];
-            if word != 0 {
-                let base_pair = w_idx << 5;
-                for p in 0..32usize {
-                    let bits = (word >> (p << 1)) & 3;
-                    if bits == 0 {
-                        continue;
-                    }
-                    let k = base_pair | p;
-                    let (w0, w1) = (w[2 * k], w[2 * k + 1]);
-                    if (bits & 1) != 0 {
-                        acc[0] ^= w0;
-                    }
-                    if bits == 1 || bits == 2 {
-                        acc[1] ^= w0 ^ w1;
-                    }
-                }
-            }
-            acc
-        },
-        |[a0, a2], [b0, b2]| [a0 ^ b0, a2 ^ b2],
-    );
-    let msg0 = [c0, c2];
-    t.absorb_ext(label, &msg0);
-    let r0 = t.challenge_ext();
-    rounds.push(msg0);
-    point.push(r0);
-
-    // Fold `w` in-place to save peak RAM!
-    for k in 0..half {
-        let w0 = w[2 * k];
-        let w1 = w[2 * k + 1];
-        w[k] = w0 ^ (r0 * (w0 ^ w1));
+    for j in 0..4 {
+        let msg = match j {
+            0 => packed_quadratic_message::<1>(&w, words, &point),
+            1 => packed_quadratic_message::<2>(&w, words, &point),
+            2 => packed_quadratic_message::<4>(&w, words, &point),
+            _ => packed_quadratic_message::<8>(&w, words, &point),
+        };
+        t.absorb_ext(label, &msg);
+        let r = t.challenge_ext();
+        rounds.push(msg);
+        point.push(r);
+        fold_prefix_in_place(&mut w, r);
     }
-    w.truncate(half);
     w.shrink_to_fit();
-
-    let fold_bit = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
-    let mut m: Vec<BinExt> = par::map_range(half, 1 << 13, |k| {
-        let word = words[k >> 5];
-        let p = k & 31;
-        fold_bit[((word >> (p << 1)) & 3) as usize]
+    let eq = eq_table(&point);
+    let mut lut = [[BinExt::ZERO; 256]; 2];
+    for (side, b) in lut.iter_mut().enumerate() {
+        for mask in 1usize..256 {
+            b[mask] = b[mask & (mask - 1)] ^ eq[side * 8 + mask.trailing_zeros() as usize];
+        }
+    }
+    let mut m: Vec<BinExt> = par::map_range(w.len(), 1 << 13, |i| {
+        let bits = words[i / 4] >> (16 * (i % 4));
+        lut[0][(bits & 255) as usize] ^ lut[1][((bits >> 8) & 255) as usize]
     });
 
-    for _ in 1..vars {
+    for _ in 4..vars {
         let msg = if w.len() >= 1 << 12 {
             dsig_field::sumcheck::quadratic_message(&w, &m)
         } else {
@@ -1428,6 +1469,38 @@ mod tests {
     use dsig_field::rng::SplitMix64;
     use dsig_slab::word_ops::ShiftOp;
     use dsig_slab::{KeccakCo, SlabProver, SlabVerifier, keccak::Variant};
+
+    #[test]
+    fn packed_inner_matches_dense_messages_and_point() {
+        let mut rng = SplitMix64::new(0xa25e_6f24);
+        for vars in [6, 9, 16] {
+            let words: Vec<u64> = (0..1usize << (vars - BIT_VARS))
+                .map(|i| match i % 5 {
+                    1 => 0,
+                    2 => u64::MAX,
+                    _ => rng.next_u64(),
+                })
+                .collect();
+            let mut t = BinTranscript::new(b"packed-inner-test");
+            let mut weights = t.challenge_exts(1 << vars);
+            let mut values: Vec<_> = (0..weights.len())
+                .map(|i| BinExt::from_bit((words[i / 64] >> (i % 64)) & 1 == 1))
+                .collect();
+            let mut reference = t.clone();
+            let (rounds, point, value) = prove_quad_bits_par(weights.clone(), &words, LABEL_UNI_INNER, &mut t);
+            assert_eq!(rounds.len(), vars);
+            for (msg, r) in rounds.iter().zip(point) {
+                let direct = pair_products_c02(&weights, &values);
+                assert_eq!(*msg, direct);
+                reference.absorb_ext(LABEL_UNI_INNER, &direct);
+                assert_eq!(r, reference.challenge_ext());
+                weights = fold(&weights, r);
+                values = fold(&values, r);
+            }
+            assert_eq!(value, values[0]);
+            assert_eq!(reference.challenge_ext(), t.challenge_ext());
+        }
+    }
 
     #[test]
     fn factored_prior_claims_match_dense_equality() {
