@@ -412,10 +412,24 @@ fn verify_inner<T>(
     let codec = row_recover::Codec::new(&weights).ok_or(Error::Shape)?;
     // Five symbols per leaf are uniquely determined by the authenticated
     // weighted sum. Reconstruct *before* hashing, including at repeated draws.
+    #[cfg(any(test, debug_assertions))]
+    let lookup = std::env::var_os("DSIG_ROW_H_CHECK").map(|_| {
+        let mut table: Box<[[E; 16]; 8]> = vec![[E::ZERO; 16]; 8].into_boxed_slice().try_into().unwrap();
+        codec.prepare(&mut table);
+        table
+    });
     let columns: Vec<_> = indices
         .iter()
         .zip(op.base_fibers.as_chunks::<27>().0)
-        .map(|(&i, rest)| codec.recover(rest, dot_gf64(y, &row_tree::weights(i))))
+        .map(|(&i, rest)| {
+            let target = dot_gf64(y, &row_tree::weights(i));
+            let column = codec.recover(rest, target);
+            #[cfg(any(test, debug_assertions))]
+            if let Some(table) = &lookup {
+                assert_eq!(codec.recover_table(rest, target, table), column);
+            }
+            column
+        })
         .collect();
     if !row_tree::verify(&root.root, &indices, &columns, &op.siblings) {
         return Err(Error::Merkle { tree: 0 });

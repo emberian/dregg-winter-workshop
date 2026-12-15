@@ -61,3 +61,50 @@ Regenerate the row fixtures above, then run `python3 -B docs/notes/row_scalar.py
 The split loop keeps five products on the stack, accumulating with XOR. Byte parity commutes with XOR. This argument does not permit deferring reduction through dependent Horner products. The blocked schedule can work on 23,040 bytes of expanded input pairs at once. The harness preloads both vectors and excludes this preparation from the counters.
 
 These measurements are outside the joined total. They omit upstream derivation, input conversion, memory expansion and integration. In particular, binding the 2,890 bank terms absorbs 138,720 derived index and weight bytes before eta. Those bytes cost work even when absent from calldata. A direct verifier must derive its own initial scalar, challenges and weights. Never supply row-scalar.bin as evidence of these facts.
+
+## Operand census and settlement budget
+
+With `DSIG_ROW_H_CHECK=1`, seeds 23, 24 and 25 each gave four trivial products
+and 1,825 full extension products in the 1,829-product factored h schedule.
+No nontrivial operand pair qualified for the mixed base-field multiplier.
+This counts the same schedule as the dense comparison, excluding construction
+of the powers and phi table. It gives no measured gas or SBF compute saving.
+
+Combining the unblocked split consumer and updates with the joined opening,
+fixture calldata and vault proxy leaves 3,443,014 gas of modeled headroom
+(16,777,216 − 9,825,412 − 1,713,176 − 167,749 − 1,571,658 − 56,207).
+The arithmetic benchmark already starts with spread vectors. Sharing Y with
+the quotient consumer avoids adding conversion twice. There is no second
+conversion charge to deduct from this subtotal. The PIOP, h derivation,
+remaining preparation and actual settlement still need a joined receipt.
+
+## What transfers to Solana
+
+Run `cargo test -p dreggference-sdk --test row_packets -- --nocapture`.
+The SDK signs v1 packets with synthetic payloads of the exact seed 25 lengths.
+Move the short final chunk to the front by changing chunk lengths while preserving
+byte order. This fits init and five growth instructions beside the first write,
+and freeze beside the last. The 3,800-byte writes already grow the account.
+The size experiment assumes one signer, a frozen VK and no extra scratch tail.
+
+| Payload | Bytes | Signed packets | First | Largest |
+|---|---:|---:|---:|---:|
+| Quarter | 94,376 | 25 | 3,596 | 4,061 |
+| Row | 87,008 | 23 | 3,828 | 4,061 |
+| Row plus full leaves and quotient | 105,696 | 28 | 3,516 | 4,061 |
+
+These are serialized packet sizes only. The test does not run the instructions,
+measure compute, or show that the staged verifier accepts JSP2. A different proof
+length can require separate setup. The earlier 33 uploads and eight cranks were
+an Everyday80 slab benchmark. The staged verifier already passes SolKeccak256
+to its crank. The Spine vault consumes a verified stage. Neither that crank nor
+its Standard128 weight/query measurement benchmarks this row protocol.
+
+With DSIG_ROW_H_CHECK the compressed row verifier also compares a Four Russians
+decoder against the direct dot product. After elimination, the inputs are the
+27 transmitted symbols and five limbs of the evaluated projection. Precompute
+eight groups of 16 subset sums of the inverse-transformed coefficients once
+in 5,120 bytes of heap scratch. All three fixtures agreed. The fixed table helps
+reconstruct the missing words before authentication. It does not eliminate
+evaluation of the projection at the sampled points. Measure that work against
+the five additional packets before choosing a quotient transport.

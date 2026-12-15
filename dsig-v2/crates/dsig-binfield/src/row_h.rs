@@ -8,8 +8,31 @@ pub(super) fn compare(z: &[E], bank: &WordClaim, (eta, alpha): (E, E), r: &[E], 
     let lambda = eq_table(r);
     let powers = powers_alpha(alpha);
     let phi = PhiLut::new(&powers);
+    // Classify the operands on the actual multiply schedule, including the
+    // intermediate levels of eq_table. Do not infer subfield membership
+    // from a sparse storage layout or a zero high bit.
+    let mut classes = [0usize; 4];
+    let mut classify = |a: E, b: E| {
+        let base = |x: E| x.0[1..].iter().all(|w| w.0 == 0);
+        let cost = if [a, b].iter().any(|&x| x == E::ZERO || x == E::ONE) {
+            0
+        } else {
+            3 - usize::from(base(a)) - usize::from(base(b))
+        };
+        classes[cost] += 1;
+    };
+    for coords in [&z[..9], &z[9..], r] {
+        for (i, &x) in coords.iter().enumerate() {
+            if x != E::ZERO {
+                for y in eq_table(&coords[..i]) {
+                    classify(x, y);
+                }
+            }
+        }
+    }
     let mut products = 0;
     let mut mul = |a: E, b: E| {
+        classify(a, b);
         products += 1;
         a * b
     };
@@ -77,6 +100,9 @@ pub(super) fn compare(z: &[E], bank: &WordClaim, (eta, alpha): (E, E), r: &[E], 
     let after = nodes(&z[..9]) + nodes(&z[9..]) + nodes(r) + products;
     assert_eq!(products, 640 + ROWS + runs);
     assert!(after < before);
+    assert_eq!(classes.iter().sum::<usize>(), after);
+    let [trivial, kk, ek, ee] = classes;
+    eprintln!("row_h operands: trivial={trivial} K*K={kk} E*K={ek} E*E={ee}");
     eprintln!(
         "row_h: terms={} runs={runs} dense_mul={before} factored_mul={after} dense_maps={} factored_maps={} carry_xors={xors}",
         bank.terms.len(),
