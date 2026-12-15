@@ -1723,6 +1723,84 @@ pub struct SemVmProgram {
     channels: Vec<SemChannelSpec>,
 }
 
+/// Borrowed and owned coprocessors in a verifier plan. Construct them
+/// from the registered program and trace shape before examining the messages.
+struct HiddenCoprocessors<'a> {
+    entry: WordAndCo<'a>,
+    regions: RaggedSimdWordAndCo<'a>,
+    fields: Vec<SimdBinExtMulCo<'a>>,
+    keccak: Option<SimdWordAndCo<'static>>,
+    intmul: Option<IntMulCo>,
+    arena_link: Option<PointerLinkCo>,
+    hash_link: Option<PointerLinkCo>,
+    exec_link: PointerLinkCo,
+    wide_exec_links: Vec<PointerLinkCo>,
+    adjacent: Option<AdjacentLinkCo>,
+    perm: Option<KeccakInPlaceCo>,
+    companions: Vec<SimdWordAndCo<'static>>,
+    aligned: Option<AlignedLinkCo>,
+    wiring: Wiring,
+    channels: Vec<ChannelCo>,
+}
+
+fn hidden_shape_mismatch() -> SemVmError {
+    SemVmError::Rejected {
+        coprocessor: "shape".into(),
+        reason: "ZK proof component presence mismatch".into(),
+    }
+}
+
+/// The verifier's transcript order. Each visit receives the fixed-point
+/// family tag, concrete coprocessor, matched proof, and diagnostic label.
+/// Optional and repeated groups both expose slices; check their lengths
+/// before zipping so neither a missing nor an extra run can disappear.
+macro_rules! visit_hidden {
+    ($cos:ident, $proof:ident, $visit:ident) => {{
+        $visit!(0, &$cos.entry, &$proof.entry, "entry");
+        $visit!(1, &$cos.regions, &$proof.regions, "regions");
+        visit_hidden!(@group $cos, $proof, $visit, 2, fields, "field");
+        visit_hidden!(@group $cos, $proof, $visit, 6, keccak, "keccak");
+        visit_hidden!(@group $cos, $proof, $visit, 0, intmul, "intmul");
+        visit_hidden!(@group $cos, $proof, $visit, 3, arena_link, "arena_link");
+        visit_hidden!(@group $cos, $proof, $visit, 3, hash_link, "hash_link");
+        $visit!(3, &$cos.exec_link, &$proof.exec_link, "exec_link");
+        visit_hidden!(@group $cos, $proof, $visit, 3, wide_exec_links, "wide_exec_link");
+        visit_hidden!(@group $cos, $proof, $visit, 4, adjacent, "adjacent_link");
+        visit_hidden!(@group $cos, $proof, $visit, 5, perm, "perm");
+        visit_hidden!(@group $cos, $proof, $visit, 6, companions, "companion");
+        visit_hidden!(@group $cos, $proof, $visit, 7, aligned, "aligned_link");
+        $visit!(8, &$cos.wiring, &$proof.wiring, "wiring");
+        visit_hidden!(@group $cos, $proof, $visit, 9, channels, "channel");
+    }};
+    (@group $cos:ident, $proof:ident, $visit:ident, $tag:literal, $field:ident, $label:literal) => {{
+        let runs = $cos.$field.as_slice();
+        let messages = $proof.$field.as_slice();
+        if runs.len() != messages.len() {
+            return Err(hidden_shape_mismatch());
+        }
+        for (co, message) in runs.iter().zip(messages) {
+            $visit!($tag, co, message, $label);
+        }
+    }};
+}
+
+impl HiddenCoprocessors<'_> {
+    fn mask_shapes(&self, layout: &Layout, proof: &SemVmZkProof) -> Result<Vec<Vec<Vec<usize>>>, SemVmError> {
+        if proof.regions.inner().num_regions() != self.regions.num_regions() {
+            return Err(hidden_shape_mismatch());
+        }
+        let mut shapes = Vec::new();
+        macro_rules! collect_shape {
+            ($tag:expr, $co:expr, $message:expr, $label:expr) => {{
+                let _ = $message;
+                shapes.push(($co).hidden_shape(layout).mask_shape());
+            }};
+        }
+        visit_hidden!(self, proof, collect_shape);
+        Ok(shapes)
+    }
+}
+
 impl SemVmProgram {
     /// Canonical book name decoded from `SVB6`.
     pub fn name(&self) -> &str {
@@ -5111,28 +5189,14 @@ impl SemVmProgram {
         self.verify_zk_inner(stmt, Some(&expected_shape), Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, mode, true), proof)
     }
 
-    fn verify_zk_inner(
-        &self,
+    fn hidden_coprocessors<'a>(
+        &'a self,
+        plan: &'a ZkPlan,
         stmt: &SemVmStatement,
-        expected_shape: Option<&SemTraceShape>,
+        shape: &SemTraceShape,
         fuel_envelope: Option<u64>,
-        schedule: SemZkSchedule,
-        proof: &SemVmZkProof,
-    ) -> Result<(), SemVmError> {
-        let oblivious = fuel_envelope.is_some();
-        let shape = &proof.trace_shape;
-        if let Some(exp) = expected_shape {
-            if shape != exp {
-                return Err(SemVmError::Rejected {
-                    coprocessor: "envelope".into(),
-                    reason: "proof trace_shape does not match public CondSClkEnvelope".into(),
-                });
-            }
-        }
-        self.validate_shape(shape, true)?;
-        let plan = self.build_zk_systems_and_layout(shape, oblivious)?;
+    ) -> Result<HiddenCoprocessors<'a>, SemVmError> {
         let layout = &plan.layout;
-
         let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry zk: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(layout, shape)?;
@@ -5156,59 +5220,52 @@ impl SemVmProgram {
             .map(|c| self.companion_zk_co(layout, c))
             .collect::<Result<Vec<_>, _>>()?;
         let aligned_co = self.aligned_co_mode(layout, shape, true)?.filter(|_| !skip_check("aligned"));
-        let wiring = self.build_zk_wiring(&plan, stmt, shape, fuel_envelope)?;
+        let wiring = self.build_zk_wiring(plan, stmt, shape, fuel_envelope)?;
         let channel_cos = self.channel_cos(layout, shape)?;
 
-        if proof.regions.inner().num_regions() != regions_co.num_regions()
-            || proof.fields.len() != field_cos.len()
-            || proof.keccak.is_some() != keccak_co.is_some()
-            || proof.intmul.is_some() != mul_co.is_some()
-            || proof.arena_link.is_some() != arena_link.is_some()
-            || proof.hash_link.is_some() != hash_link.is_some()
-            || proof.wide_exec_links.len() != wide_exec_links.len()
-            || proof.adjacent.is_some() != adjacent_co.is_some()
-            || proof.perm.is_some() != perm_co.is_some()
-            || proof.companions.len() != companion_cos.len()
-            || proof.aligned.is_some() != aligned_co.is_some()
-            || proof.channels.len() != channel_cos.len()
-        {
-            return Err(SemVmError::Rejected {
-                coprocessor: "shape".into(),
-                reason: "ZK proof component presence mismatch".into(),
-            });
-        }
+        Ok(HiddenCoprocessors {
+            entry: entry_co,
+            regions: regions_co,
+            fields: field_cos,
+            keccak: keccak_co,
+            intmul: mul_co,
+            arena_link,
+            hash_link,
+            exec_link,
+            wide_exec_links,
+            adjacent: adjacent_co,
+            perm: perm_co,
+            companions: companion_cos,
+            aligned: aligned_co,
+            wiring,
+            channels: channel_cos,
+        })
+    }
 
-        let mut shapes: Vec<Vec<Vec<usize>>> =
-            vec![entry_co.hidden_shape(layout).mask_shape(), regions_co.hidden_shape(layout).mask_shape()];
-        for fc in &field_cos {
-            shapes.push(fc.hidden_shape(layout).mask_shape());
+    fn verify_zk_inner(
+        &self,
+        stmt: &SemVmStatement,
+        expected_shape: Option<&SemTraceShape>,
+        fuel_envelope: Option<u64>,
+        schedule: SemZkSchedule,
+        proof: &SemVmZkProof,
+    ) -> Result<(), SemVmError> {
+        let oblivious = fuel_envelope.is_some();
+        let shape = &proof.trace_shape;
+        if let Some(exp) = expected_shape {
+            if shape != exp {
+                return Err(SemVmError::Rejected {
+                    coprocessor: "envelope".into(),
+                    reason: "proof trace_shape does not match public CondSClkEnvelope".into(),
+                });
+            }
         }
-        if let Some(kc) = &keccak_co {
-            shapes.push(kc.hidden_shape(layout).mask_shape());
-        }
-        if let Some(mc) = &mul_co {
-            shapes.push(mc.hidden_shape(layout).mask_shape());
-        }
-        for link in arena_link.iter().chain(&hash_link).chain([&exec_link]).chain(&wide_exec_links) {
-            shapes.push(link.hidden_shape(layout).mask_shape());
-        }
-        if let Some(ac) = &adjacent_co {
-            shapes.push(ac.hidden_shape(layout).mask_shape());
-        }
-        if let Some(pc) = &perm_co {
-            shapes.push(pc.hidden_shape(layout).mask_shape());
-        }
-        for cc in &companion_cos {
-            shapes.push(cc.hidden_shape(layout).mask_shape());
-        }
-        if let Some(alc) = &aligned_co {
-            shapes.push(alc.hidden_shape(layout).mask_shape());
-        }
-        shapes.push(wiring.hidden_shape(layout).mask_shape());
-        for cc in &channel_cos {
-            shapes.push(cc.hidden_shape(layout).mask_shape());
-        }
+        self.validate_shape(shape, true)?;
+        let plan = self.build_zk_systems_and_layout(shape, oblivious)?;
+        let layout = &plan.layout;
 
+        let cos = self.hidden_coprocessors(&plan, stmt, shape, fuel_envelope)?;
+        let shapes = cos.mask_shapes(layout, proof)?;
         let mut t = BinTranscript::new(schedule.protocol);
         let mut stmt_bytes = self.statement_bytes(stmt, shape);
         if let Some(fe) = fuel_envelope {
@@ -5226,89 +5283,16 @@ impl SemVmProgram {
         )
         .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
 
-        // Checks of every `run_hidden` coprocessor are linear queries on the mask bank: `finish_slab` discharges them.
-        sv.run_hidden(&entry_co, &proof.entry, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "entry".into(),
-            reason: format!("{e:?}"),
-        })?;
-        sv.run_hidden(&regions_co, &proof.regions, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "regions".into(),
-            reason: format!("{e:?}"),
-        })?;
-        for (fc, fp) in field_cos.iter().zip(&proof.fields) {
-            sv.run_hidden(fc, fp, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "field".into(),
-                reason: format!("{e:?}"),
-            })?;
+        // Each hidden check contributes a linear query discharged at finish.
+        macro_rules! verify {
+            ($tag:expr, $co:expr, $message:expr, $label:expr) => {{
+                sv.run_hidden($co, $message, &mut t).map_err(|e| SemVmError::Rejected {
+                    coprocessor: $label.into(),
+                    reason: format!("{e:?}"),
+                })?;
+            }};
         }
-        if let (Some(kc), Some(kp)) = (&keccak_co, &proof.keccak) {
-            sv.run_hidden(kc, kp, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "keccak".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let (Some(mc), Some(mp)) = (&mul_co, &proof.intmul) {
-            sv.run_hidden(mc, mp, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "intmul".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let (Some(c), Some(p)) = (&arena_link, &proof.arena_link) {
-            sv.run_hidden(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena_link".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let (Some(c), Some(p)) = (&hash_link, &proof.hash_link) {
-            sv.run_hidden(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "hash_link".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        sv.run_hidden(&exec_link, &proof.exec_link, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "exec_link".into(),
-            reason: format!("{e:?}"),
-        })?;
-        for (c, p) in wide_exec_links.iter().zip(&proof.wide_exec_links) {
-            sv.run_hidden(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "wide_exec_link".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let (Some(c), Some(p)) = (&adjacent_co, &proof.adjacent) {
-            sv.run_hidden(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "adjacent_link".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let (Some(c), Some(p)) = (&perm_co, &proof.perm) {
-            sv.run_hidden(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "perm".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        for (cc, cp) in companion_cos.iter().zip(&proof.companions) {
-            sv.run_hidden(cc, cp, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "companion".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let (Some(c), Some(p)) = (&aligned_co, &proof.aligned) {
-            sv.run_hidden(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "aligned_link".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        sv.run_hidden(&wiring, &proof.wiring, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "wiring".into(),
-            reason: format!("{e:?}"),
-        })?;
-        for (cc, cp) in channel_cos.iter().zip(&proof.channels) {
-            sv.run_hidden(cc, cp, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "channel".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
+        visit_hidden!(cos, proof, verify);
         sv.finish_uniform_encoded(opening, schedule.wire, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
@@ -5608,80 +5592,8 @@ impl SemVmProgram {
         let plan = self.build_zk_systems_and_layout(shape, false)?;
         let layout = &plan.layout;
 
-        let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
-            .map_err(|e| SemVmError::Layout(format!("entry zk: {e:?}")))?;
-        let regions_co = self.build_ragged_regions_co(layout, shape)?;
-        let field_cos = self.field_cos(layout, shape)?;
-        let keccak_co = shape.hash_log_instances.map(|lh| self.sponge_zk_co(layout, lh)).transpose()?;
-        let mul_co = shape
-            .intmul_log_n
-            .map(|lm| IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm }))
-            .transpose()
-            .map_err(|e| SemVmError::Layout(format!("intmul zk: {e:?}")))?;
-        let arena_link = self.build_zk_link(LinkKind::Arena, layout, &plan.entry, shape)?;
-        let hash_link = self.build_zk_link(LinkKind::Hash, layout, &plan.entry, shape)?;
-        let exec_link = self.exec_zk_link(layout, &plan.entry, shape)?;
-        let wide_exec_links = self.wide_exec_links(layout, &plan.entry, shape)?;
-        let adjacent_co = self.adjacent_co(layout, shape)?;
-        let perm_co = self.perm_co(layout, shape)?.filter(|_| !skip_check("perm"));
-        let companion_cos: Vec<SimdWordAndCo<'static>> = self
-            .companions(&shape.region_lane_vars)
-            .iter()
-            .map(|c| self.companion_zk_co(layout, c))
-            .collect::<Result<Vec<_>, _>>()?;
-        let aligned_co = self.aligned_co_mode(layout, shape, true)?.filter(|_| !skip_check("aligned"));
-        let wiring = self.build_zk_wiring(&plan, stmt, shape, None)?;
-        let channel_cos = self.channel_cos(layout, shape)?;
-
-        if proof.regions.inner().num_regions() != regions_co.num_regions()
-            || proof.fields.len() != field_cos.len()
-            || proof.keccak.is_some() != keccak_co.is_some()
-            || proof.intmul.is_some() != mul_co.is_some()
-            || proof.arena_link.is_some() != arena_link.is_some()
-            || proof.hash_link.is_some() != hash_link.is_some()
-            || proof.wide_exec_links.len() != wide_exec_links.len()
-            || proof.adjacent.is_some() != adjacent_co.is_some()
-            || proof.perm.is_some() != perm_co.is_some()
-            || proof.companions.len() != companion_cos.len()
-            || proof.aligned.is_some() != aligned_co.is_some()
-            || proof.channels.len() != channel_cos.len()
-        {
-            return Err(SemVmError::Rejected {
-                coprocessor: "shape".into(),
-                reason: "ZK proof component presence mismatch".into(),
-            });
-        }
-
-        let mut shapes: Vec<Vec<Vec<usize>>> =
-            vec![entry_co.hidden_shape(layout).mask_shape(), regions_co.hidden_shape(layout).mask_shape()];
-        for fc in &field_cos {
-            shapes.push(fc.hidden_shape(layout).mask_shape());
-        }
-        if let Some(kc) = &keccak_co {
-            shapes.push(kc.hidden_shape(layout).mask_shape());
-        }
-        if let Some(mc) = &mul_co {
-            shapes.push(mc.hidden_shape(layout).mask_shape());
-        }
-        for link in arena_link.iter().chain(&hash_link).chain([&exec_link]).chain(&wide_exec_links) {
-            shapes.push(link.hidden_shape(layout).mask_shape());
-        }
-        if let Some(ac) = &adjacent_co {
-            shapes.push(ac.hidden_shape(layout).mask_shape());
-        }
-        if let Some(pc) = &perm_co {
-            shapes.push(pc.hidden_shape(layout).mask_shape());
-        }
-        for cc in &companion_cos {
-            shapes.push(cc.hidden_shape(layout).mask_shape());
-        }
-        if let Some(alc) = &aligned_co {
-            shapes.push(alc.hidden_shape(layout).mask_shape());
-        }
-        shapes.push(wiring.hidden_shape(layout).mask_shape());
-        for cc in &channel_cos {
-            shapes.push(cc.hidden_shape(layout).mask_shape());
-        }
+        let cos = self.hidden_coprocessors(&plan, stmt, shape, None)?;
+        let shapes = cos.mask_shapes(layout, proof)?;
 
         let dsig_slab::zk::ZkSlabOpening::Uniform(opening) = &proof.opening;
         if opening.profile != profile {
@@ -5745,12 +5657,20 @@ impl SemVmProgram {
         let mut cop_steps = Vec::with_capacity(shapes.len());
         let mut mask_base = 0usize;
 
+        #[cfg(test)]
+        let bank_start = std::env::var_os("DWW_FP_BANK").filter(|x| x == "1").map(|_| t.clone());
+        #[cfg(test)]
+        let mut ragged_start = None;
         macro_rules! step_co {
             ($fam:expr, $co:expr, $pf:expr, $label:expr) => {{
                 let run_idx = cop_steps.len();
+                #[cfg(test)]
+                if $fam == 1 {
+                    ragged_start = bank_start.as_ref().map(|_| t.clone());
+                }
                 let a_run_off = cur_a(&t);
                 t.absorb_word(b"dsig-spine/zk/coprocessor", run_idx as u64);
-                let hs = $co.hidden_shape(layout);
+                let hs = ($co).hidden_shape(layout);
                 let (hid, qs) = dsig_slab::hidden::run_coprocessor_verifier($co, layout, $pf, mask_base, &mut t)
                     .map_err(|e| SemVmError::Rejected { coprocessor: $label.into(), reason: format!("{e:?}") })?;
                 let (a_cross_off, seal_squeeze) = if hs.products > 0 {
@@ -5773,47 +5693,7 @@ impl SemVmProgram {
             }};
         }
 
-        #[cfg(test)]
-        let bank_start = std::env::var_os("DWW_FP_BANK").filter(|x| x == "1").map(|_| t.clone());
-        step_co!(0, &entry_co, &proof.entry, "entry");
-        #[cfg(test)]
-        let ragged_start = bank_start.as_ref().map(|_| t.clone());
-        step_co!(1, &regions_co, &proof.regions, "regions");
-        for (fc, fp) in field_cos.iter().zip(&proof.fields) {
-            step_co!(2, fc, fp, "field");
-        }
-        if let (Some(kc), Some(kp)) = (&keccak_co, &proof.keccak) {
-            step_co!(6, kc, kp, "keccak");
-        }
-        if let (Some(mc), Some(mp)) = (&mul_co, &proof.intmul) {
-            step_co!(0, mc, mp, "intmul");
-        }
-        if let (Some(c), Some(p)) = (&arena_link, &proof.arena_link) {
-            step_co!(3, c, p, "arena_link");
-        }
-        if let (Some(c), Some(p)) = (&hash_link, &proof.hash_link) {
-            step_co!(3, c, p, "hash_link");
-        }
-        step_co!(3, &exec_link, &proof.exec_link, "exec_link");
-        for (c, p) in wide_exec_links.iter().zip(&proof.wide_exec_links) {
-            step_co!(3, c, p, "wide_exec_link");
-        }
-        if let (Some(c), Some(p)) = (&adjacent_co, &proof.adjacent) {
-            step_co!(4, c, p, "adjacent_link");
-        }
-        if let (Some(c), Some(p)) = (&perm_co, &proof.perm) {
-            step_co!(5, c, p, "perm");
-        }
-        for (cc, cp) in companion_cos.iter().zip(&proof.companions) {
-            step_co!(6, cc, cp, "companion");
-        }
-        if let (Some(c), Some(p)) = (&aligned_co, &proof.aligned) {
-            step_co!(7, c, p, "aligned_link");
-        }
-        step_co!(8, &wiring, &proof.wiring, "wiring");
-        for (cc, cp) in channel_cos.iter().zip(&proof.channels) {
-            step_co!(9, cc, cp, "channel");
-        }
+        visit_hidden!(cos, proof, step_co);
         debug_assert_eq!(mask_base, cop_slots);
 
         // Record `ClaimBatchProof` rounds synchronously with `verify_claim_batch_hidden`!
@@ -5861,7 +5741,7 @@ impl SemVmProgram {
 
         #[cfg(test)]
         if let Some((start, pre_batch)) = ragged_check {
-            crate::fp_ragged::check_child(start, pre_batch, &regions_co, layout, &proof.regions,
+            crate::fp_ragged::check_child(start, pre_batch, &cos.regions, layout, &proof.regions,
                 &all_sparse, &all_claims, &rho, &reserved,
                 word_claim.as_ref().expect("batch has an unshared final pad"), aligned_duplex_state);
         }
@@ -8398,7 +8278,29 @@ mod tests {
         let proof = prog.prove_zk_with_mode_with_fixed_seed_for_testing(&exec, profile, ZkPcsMode::Uniform, [0xA1; 32]).unwrap();
         assert_eq!(proof.opening.mode(), ZkPcsMode::Uniform);
         assert_eq!(proof.opening.profile(), profile);
-        prog.verify_zk_with_mode(&exec.statement, profile, ZkPcsMode::Uniform, &proof).unwrap();
+
+        // Both verifiers must consume exactly the same pre-opening
+        // transcript, including every squeeze and full permutation state.
+        use dsig_field::duplex::with_duplex_tap;
+        let (native, full) = with_duplex_tap(|| prog.verify_zk(&exec.statement, profile, &proof));
+        native.unwrap();
+        let (recorded, prefix) = with_duplex_tap(|| prog.verify_zk_and_record(&exec.statement, profile, &proof));
+        let trace = recorded.unwrap();
+        assert_eq!(trace.snapshot_call_idx + 1, prefix.calls.len());
+        assert!(full.calls.starts_with(&prefix.calls));
+        assert!(full.squeezed.starts_with(&prefix.squeezed));
+        assert!(full.absorbed.starts_with(&prefix.absorbed));
+        let mut missing = proof.clone();
+        missing.keccak = None;
+        let mut extra = proof.clone();
+        extra.wide_exec_links.push(proof.exec_link.clone());
+        for wrong_shape in [missing, extra] {
+            assert!(matches!(prog.verify_zk(&exec.statement, profile, &wrong_shape),
+                Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "shape"));
+            let (bad, tap) = with_duplex_tap(|| prog.verify_zk_and_record(&exec.statement, profile, &wrong_shape));
+            assert!(matches!(bad, Err(SemVmError::Rejected { coprocessor, .. }) if coprocessor == "shape"));
+            assert!(tap.calls.is_empty());
+        }
 
         // Profile mismatch refused.
         assert!(prog.verify_zk_with_mode(&exec.statement, BinZkProfile::Standard128, ZkPcsMode::Uniform, &proof).is_err());
