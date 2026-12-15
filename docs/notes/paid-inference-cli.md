@@ -14,6 +14,20 @@ target/debug/paid-inference check /private/purchase.json
 
 `check -` accepts a pipe. Both forms validate the configuration offline. The actual session uses `DSIG_THREADS=2 target/debug/paid-inference run /private/purchase.json` in a private terminal. It reads the trusted RPC and local model, displays the reservation, then requires the exact one-use approval phrase on the terminal. Cancellation releases no payment. Never redirect the approval dialog into a public log.
 
+## Start a session you can resume
+
+Use a private terminal and a new absolute pin path outside the session. The controller must keep the latest pin on trusted storage protected against rollback. An independent volume is useful only if it also preserves freshness. Never restore both the pin and the session from an old backup.
+
+```sh
+DSIG_THREADS=2 target/debug/paid-inference start /private/purchase.json /controller/job-7.pin
+# Later, after an interruption
+DSIG_THREADS=2 target/debug/paid-inference resume /private/purchase.json /controller/job-7.pin
+```
+
+`start` requires the same approval and wallet funding as `run`. It saves the first controller checkpoint after the wallet opening has been verified and before worker initialization. `resume` uses the original purchase and the same pin path. It reads a fresh confirmed bank, requires an unexpired, unspent and backed lease at the original index, and replays the dedicated controller. The approved step count is the total for the job. Resuming a two-step purchase with one paid token leaves at most one more. A `STOP` file suppresses new work.
+
+If funding was interrupted before the first pin was published, preserve the request and opening. Check the funding outcome with the wallet. A funded channel with no earned work can use the existing refund procedure at expiry. Never choose a checkpoint by modification time or replace the pin with one computed from session files.
+
 ## Private configuration
 
 Use a fresh regular JSON file with mode 0600, no symlinks and at most 1 MiB. The root is one object. All fields are required and unknown fields are rejected. Byte strings are fixed-width hexadecimal without a prefix. Numeric inputs are unsigned JSON integers. Keep both the input file and the session directory out of any checkout or web root.
@@ -22,7 +36,7 @@ Use a fresh regular JSON file with mode 0600, no symlinks and at most 1 MiB. The
 | --- | --- |
 | `version` | 1 |
 | `model_path` | Absolute path to the registered 429,183,456-byte GGUF |
-| `session_dir` | Absolute, unused path under an existing private directory |
+| `session_dir` | Absolute path under a private directory. New for `start` or `run`, original directory for `resume` |
 | `collector_file` | Absolute path directly inside that new directory, ending in `.dtik` |
 | `rpc_url` | Trusted non-mainnet HTTPS endpoint or HTTP loopback URL |
 | `program`, `pool_id`, `verifier`, `scope`, `asset` | Five independent 32-byte deployment pins, including the asset mint. Native SOL uses the all-zero asset. The scope binds genesis, program and pool. Use raw key bytes in hex, not base58 strings. |
@@ -51,11 +65,11 @@ Before serving and again before releasing payment, the CLI checks the note at it
 
 A buyer stops requesting new work while an issued payment awaits acknowledgement. Exact redelivery reconciles the existing voucher. A mismatched worker history cannot advance the client. The `awaiting_ack` phase is distinct from an unfinished proof. A late acknowledgement cannot make expired service available again.
 
-Keep `client.frontier` private. It records references to admitted calls and is authenticated with custody material. The [client library](../../dreggference/crates/dreggference-node/src/paid_service/client/frontier.rs) can reopen it with its independently retained current pin and the original controller records. The CLI retains that authority in the running process. Losing the whole process leaves offline inspection and reconciliation of already issued payments available. It does not recreate a missing Lair or buy another token.
+Keep the session private. `run` keeps the live controller in the process. Its `client.frontier` records call references and cannot recreate lost authority on its own. Use offline inspection and reconciliation for previously issued payments from a stopped `run`.
 
-The CLI writes verified token IDs to `tokens.json` and the highest worker-acknowledged 108-byte DTIK0001 frame only to the configured collector file. It replaces these files atomically after each accepted pass. Keep both journals private and protect them against rollback. The caller still needs the lease opening, worker spend authority and current pool evidence to collect. The buyer needs its retained opening for timeout. See [funded recovery](funded-inference.md).
+`start` and `resume` instead alternate between `controller.checkpoint` and `controller.checkpoint.previous`. Keep both files and the journals. The external 32-byte pin selects the committed snapshot. A failed pin write stops the writer. Reopen from the trusted pin. A missing worker journal is accepted only for a pinned empty history with no pending work or payments. An inconsistent history stops recovery. See [the process tests and limitations](controller-restart.md).
 
-This CLI starts a new reservation per invocation. It does not recreate a lost controller from an old directory. Preserve the previous directory after interruption. An optional absolute `DREGG_INFERENCE_STATUS` path outside the session exposes only model identity and progress. Never reuse a private input, output or journal path for status.
+An optional absolute `DREGG_INFERENCE_STATUS` path outside the session exposes only model identity and progress. Never reuse a private input, output or journal path for status.
 
 ## Inspect and repair a lost acknowledgement
 

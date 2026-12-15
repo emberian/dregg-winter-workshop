@@ -12,17 +12,25 @@ pub fn at_url<T>(
     response: Value,
     run: impl FnOnce(String) -> Result<T, String>,
 ) -> Result<T, String> {
+    at_url_with_preflight(expected_keys, response, false, run)
+}
+
+/// A resumed CLI performs a deployment and clock check before the bank admission.
+pub fn at_url_with_preflight<T>(
+    expected_keys: &[String],
+    response: Value,
+    preflight: bool,
+    run: impl FnOnce(String) -> Result<T, String>,
+) -> Result<T, String> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let mut requests = Vec::new();
-        for result in [
-            json!(Address::new_from_array([2; 32]).to_string()),
-            json!(15),
-            json!(100),
-            response,
-        ] {
+        let genesis = json!(Address::new_from_array([2; 32]).to_string());
+        let header = [genesis, json!(15)];
+        let extra = preflight.then(|| header.clone()).into_iter().flatten();
+        for result in extra.chain(header).chain([json!(100), response]) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let stream = loop {
                 match listener.accept() {
@@ -59,6 +67,13 @@ pub fn at_url<T>(
     });
     let result = run(url);
     let requests = server.join().unwrap();
+    let requests = if preflight {
+        assert_eq!(requests[0]["method"], "getGenesisHash");
+        assert_eq!(requests[1]["method"], "getSlot");
+        &requests[2..]
+    } else {
+        &requests[..]
+    };
     assert_eq!(requests[0]["method"], "getGenesisHash");
     assert_eq!(requests[1]["method"], "getSlot");
     assert_eq!(requests[2]["method"], "getMinimumBalanceForRentExemption");

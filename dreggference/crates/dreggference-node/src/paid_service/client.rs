@@ -1,8 +1,11 @@
 //! Buyer-controlled approval and whole-pass replay. The trusted controller
 //! retains the frontier independently of the payer's local token journal.
+#[cfg(test)]
+mod cold_tests;
 mod delivery;
 mod frontier;
 mod heartbeat;
+mod recorded;
 use super::{config, hex, LiveLease, ServiceStatus, REGISTERED};
 use crate::bonsai_engine::{
     meter::{InferenceCall, InferenceMeter, InferencePolicy, VrfServerCommitment},
@@ -355,6 +358,15 @@ impl<'a> PaidClient<'a> {
         policy: &mut InferencePolicy<'_, A, F>,
         response: Vec<u8>,
     ) -> Result<(u32, TabTickFrame), String> {
+        self.fulfill_after_snapshot(policy, response, |_, _| Ok(()))
+    }
+
+    fn fulfill_after_snapshot<A: CallAuthenticator, F: FloorChecker>(
+        &mut self,
+        policy: &mut InferencePolicy<'_, A, F>,
+        response: Vec<u8>,
+        save: impl FnOnce(&InferencePolicy<'_, A, F>, &InferenceCall) -> Result<(), String>,
+    ) -> Result<(u32, TabTickFrame), String> {
         self.publish(Some(policy.portal.current_era()));
         self.check_policy(policy)?;
         let pending = self
@@ -363,7 +375,7 @@ impl<'a> PaidClient<'a> {
             .ok_or("no outstanding inference request")?;
         self.failed = true;
         let result = policy
-            .fulfill(&mut self.meter, &pending.call, response)
+            .fulfill_recorded(&mut self.meter, &pending.call, response, save)
             .map_err(|e| {
                 self.publish(None);
                 e.to_string()
@@ -409,11 +421,28 @@ impl<'a> PaidClient<'a> {
         outbox: &Path,
         custody: &Word,
         policy: &InferencePolicy<'_, A, F>,
-        mut frontier: ClientFrontier,
+        frontier: ClientFrontier,
     ) -> Result<Self, String> {
         check_resume_era(lease, policy.portal.current_era())?;
         let model = &model.0;
         check_model(model)?;
+        Self::resume_inner(
+            model, prompt, temp, lease, outbox, custody, policy, frontier,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resume_inner<A: CallAuthenticator, F: FloorChecker>(
+        model: &'a StapledReplayModel<'a>,
+        prompt: &[u32],
+        temp: u32,
+        lease: &LiveLease,
+        outbox: &Path,
+        custody: &Word,
+        policy: &InferencePolicy<'_, A, F>,
+        mut frontier: ClientFrontier,
+    ) -> Result<Self, String> {
+        check_resume_era(lease, policy.portal.current_era())?;
         if frontier.scope != lease.scope
             || frontier.terms != lease.terms
             || frontier.index != lease.index

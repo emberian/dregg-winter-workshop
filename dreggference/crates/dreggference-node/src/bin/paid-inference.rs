@@ -1,9 +1,11 @@
 //! One native, explicitly approved purchase. No signer or transaction
 //! submission path. The external wallet must supply a confirmed opening.
+#[path = "paid-inference/cold.rs"]
+mod cold;
 #[path = "paid-inference/recovery.rs"]
 mod recovery;
 use dreggference_node::{
-    bonsai_engine::meter::{InferencePolicy, WorkerJournal},
+    bonsai_engine::meter::{ControllerHistory, InferencePolicy, WorkerJournal},
     chain::{ChainClient, RpcChainClient},
     inference_funding::{FundingObserver, FundingPool},
     paid_service::{ClientFrontier, LiveLease, PaidClient, PaidModel, PaidWorker},
@@ -38,13 +40,15 @@ use zeroize::{Zeroize, Zeroizing};
 
 const HELP: &str = "paid-inference check CONFIG.json   Validate a private purchase offline
 paid-inference run CONFIG.json     Approve at the terminal, wait for wallet funding, buy tokens
+paid-inference start CONFIG.json PINFILE  Approve once and retain an independent controller pin
+paid-inference resume CONFIG.json PINFILE  Restore that service after a fresh bank check
 paid-inference inspect CONFIG.json     Inspect authorized and acknowledged ticks offline
 paid-inference reconcile CONFIG.json TICK   Repair already paid outputs offline
 paid-inference prepare-collection WALLET.json   Prove a worker claim after disconnect
 paid-inference prepare-refund WALLET.json       Prove a buyer timeout at expiry
 Use - instead of CONFIG.json only for offline validation from a pipe.
-In-flight redelivery requires the original live controller. After process exit
-inspect and reconcile recover issued payments only. No new work is authorized.
+Use a new absolute PINFILE outside the session on trusted rollback-protected storage.
+Ordinary run permits offline payment reconciliation only after exit.
 This program reads a trusted non-mainnet RPC. It never submits a transaction.
 See docs/notes/paid-inference-cli.md for the private wallet protocol.";
 
@@ -323,7 +327,7 @@ fn save_request(
     Ok(cm)
 }
 
-fn run(p: &Purchase) -> Result<()> {
+fn run(p: &Purchase, pin_path: Option<&Path>, resume: bool) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err("run needs a private interactive terminal".into());
     }
@@ -351,54 +355,73 @@ fn run(p: &Purchase) -> Result<()> {
     let verifier = model
         .verifier()
         .map_err(|_| "cannot initialize registered verifier")?;
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(&p.session_dir)
-        .map_err(|_| "session_dir must be new in an existing private directory")?;
-    let mut client = PaidClient::new(
-        &verifier,
-        &p.prompt,
-        p.temperature_q16,
-        p.scope.0,
-        p.max_ticks,
-        p.unit_price,
-        p.expiry_slot,
-        p.worker_owner.0,
-        p.refund_owner.0,
-        &p.session_dir.join("client.journal"),
-        &p.custody.0,
-    )
-    .map_err(|_| "cannot prepare inference wallet")?;
-    let approved = client.approve_terminal(p.asset.0)?;
-    let terms = approved.terms;
-    let secret = Zeroizing::new(draw_os_bytes::<32>().map_err(|_| "channel entropy unavailable")?);
-    let salt = Zeroizing::new(draw_os_bytes::<24>().map_err(|_| "channel entropy unavailable")?);
-    save(&p.session_dir.join("model.plan"), &client.plan_digest())?;
-    let cm = save_request(
-        &p.session_dir,
-        &pool,
-        &terms,
-        approved.amount,
-        &secret,
-        &salt,
-    )?;
-    eprintln!("Private reservation request ready. Waiting for wallet opening.");
-    wait_for_wallet(p)?;
+    let mut fresh_client = None;
+    let (terms, secret, salt, cm) = if resume {
+        recovery::reservation(p)?
+    } else {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&p.session_dir)
+            .map_err(|_| "session_dir must be new in an existing private directory")?;
+        let mut client = PaidClient::new(
+            &verifier,
+            &p.prompt,
+            p.temperature_q16,
+            p.scope.0,
+            p.max_ticks,
+            p.unit_price,
+            p.expiry_slot,
+            p.worker_owner.0,
+            p.refund_owner.0,
+            &p.session_dir.join("client.journal"),
+            &p.custody.0,
+        )
+        .map_err(|_| "cannot prepare inference wallet")?;
+        let approved = client.approve_terminal(p.asset.0)?;
+        let terms = approved.terms;
+        let secret =
+            Zeroizing::new(draw_os_bytes::<32>().map_err(|_| "channel entropy unavailable")?);
+        let salt =
+            Zeroizing::new(draw_os_bytes::<24>().map_err(|_| "channel entropy unavailable")?);
+        save(&p.session_dir.join("model.plan"), &client.plan_digest())?;
+        let cm = save_request(
+            &p.session_dir,
+            &pool,
+            &terms,
+            approved.amount,
+            &secret,
+            &salt,
+        )?;
+        eprintln!("Private reservation request ready. Waiting for wallet opening.");
+        wait_for_wallet(p)?;
 
+        fresh_client = Some(client);
+        (terms, secret, salt, cm)
+    };
+
+    let initial: Opening = private_json(&p.session_dir.join("opening.json"))?;
+    let index = initial.index;
+    let mut store = None;
+    let mut saved = None;
+    if let (true, Some(path)) = (resume, pin_path) {
+        let (durable, bytes, pin) = cold::Store::resume(p, path, cm, index)?;
+        saved = Some((bytes, pin));
+        store = Some(durable);
+    }
     // Refreshable path, fixed index and leaf. Each read checks backing and
     // non-consumption at a single confirmed bank, with a monotone slot floor.
-    let mut index = None;
+
     let mut observe = |floor: u64| -> Result<(LiveLease, u64)> {
         let opening: Opening = private_json(&p.session_dir.join("opening.json"))?;
         if opening.version != 1
             || opening.commitment.0 != cm
             || opening.index >= 1 << 24
-            || index.is_some_and(|i| i != opening.index)
+            || opening.index != index
         {
             return Err("opening changed or belongs to another reservation".into());
         }
@@ -409,28 +432,18 @@ fn run(p: &Purchase) -> Result<()> {
         let confirmed = pool
             .admit(&mut rpc, floor, opening.index, terms, *secret, *salt, &path)
             .map_err(|_| "RPC could not confirm a live, backed lease")?;
-        index = Some(opening.index);
+
         Ok(confirmed)
     };
-    let (lease, bank) = observe(slot)?;
-    client.bind(&lease)?;
-    let mut worker = PaidWorker::open(
-        &model,
-        &lease,
-        p.worker_owner.0,
-        p.unit_price,
-        &p.prompt,
-        p.temperature_q16,
-        WorkerJournal::Create(&p.session_dir.join("worker.journal")),
-        &p.session_dir.join("worker.cache"),
-    )?;
-
-    let mut controller = lair(p, bank);
+    let floor = store.as_ref().map_or(slot, |s| slot.max(s.floor()));
+    let (lease, bank) = observe(floor)?;
+    let start = store.as_ref().map_or(bank, cold::Store::initial_slot);
+    let mut controller = lair(p, start);
     let mut registry = MembraneRegistry::new();
     registry
         .create_membrane(p.membrane, p.lair_id, p.constraint_book.0)
         .map_err(|_| "cannot create local policy membrane")?;
-    let mut portal = AnchorPortalHost::new(p.kernel.0, bank, POOL5_QUAD_DEPTH, false)
+    let mut portal = AnchorPortalHost::new(p.kernel.0, start, POOL5_QUAD_DEPTH, false)
         .map_err(|_| "cannot initialize local portal")?;
     let mut policy = InferencePolicy {
         portal: &mut portal,
@@ -440,6 +453,75 @@ fn run(p: &Purchase) -> Result<()> {
         constraint_book: p.constraint_book.0,
         publication: None,
     };
+    let outbox = p.session_dir.join("client.journal");
+    let worker_path = p.session_dir.join("worker.journal");
+    let mut history = None;
+    let mut client = if let Some((bytes, pin)) = saved {
+        let (mut restored, journal) = PaidClient::resume_recorded(
+            &verifier,
+            &p.prompt,
+            p.temperature_q16,
+            &lease,
+            &outbox,
+            &p.custody.0,
+            &mut policy,
+            &bytes,
+            pin,
+        )?;
+        if restored.tokens().len() > p.steps as usize
+            || (restored.tokens().len() == p.steps as usize && restored.pending_offer().is_some())
+        {
+            return Err("controller exceeds approved work limit".into());
+        }
+        if !restored.tokens().is_empty() {
+            // The worker may already have persisted this exact payment.
+            // Reconcile only a confirmed receipt before allowing new work.
+            let mut collector =
+                PaidWorker::recover(&lease, p.worker_owner.0, p.unit_price, &worker_path)?;
+            restored.reconcile_worker(&mut collector)?;
+            publish_outputs(p, &collector, &restored)?;
+        }
+        history = Some(journal);
+        restored
+    } else {
+        let mut client = fresh_client.ok_or("missing approved session")?;
+        client.bind(&lease)?;
+        if let Some(path) = pin_path {
+            store = Some(cold::Store::create(p, path, cm, bank, index)?);
+            history = Some(
+                ControllerHistory::new(&policy, p.scope.0, terms)
+                    .map_err(|_| "cannot record controller")?,
+            );
+        }
+        client
+    };
+    // A funded purchase has a durable, independently pinned empty history
+    // before the first attempt to create the worker or load its row cache.
+    if let (Some(store), Some(history)) = (&mut store, &mut history) {
+        store.publish(bank, client.checkpoint(&policy, history, &p.custody.0)?)?;
+    }
+    let journal = if resume {
+        cold::worker_journal(
+            &worker_path,
+            history.as_ref().is_some_and(ControllerHistory::is_empty),
+            client.tokens().len(),
+            client.acknowledged_ticks(),
+            client.pending_offer().is_some(),
+        )?
+    } else {
+        WorkerJournal::Create(&worker_path)
+    };
+    let mut worker = PaidWorker::open(
+        &model,
+        &lease,
+        p.worker_owner.0,
+        p.unit_price,
+        &p.prompt,
+        p.temperature_q16,
+        journal,
+        &p.session_dir.join("worker.cache"),
+    )?;
+
     let mut refresh = |portal: &mut AnchorPortalHost| -> Result<(LiveLease, u64)> {
         let (lease, slot) = observe(portal.current_era())?;
         portal
@@ -448,7 +530,7 @@ fn run(p: &Purchase) -> Result<()> {
         Ok((lease, slot))
     };
     let frontier_path = p.session_dir.join("client.frontier");
-    for _ in 0..p.steps {
+    while client.tokens().len() < p.steps as usize {
         if p.session_dir
             .join("STOP")
             .try_exists()
@@ -456,64 +538,92 @@ fn run(p: &Purchase) -> Result<()> {
         {
             break;
         }
-        let offer = worker.offer(refresh(policy.portal)?.1)?;
+        let offer = match client.pending_offer() {
+            Some(saved) => saved,
+            None => worker.offer(refresh(policy.portal)?.1)?,
+        };
         // Cold preprocessing and proving may each take many slots.
         let before = refresh(policy.portal)?.1;
         let nonce = client
             .request(&mut policy, offer)
             .map_err(|_| "request refused by local policy")?;
-        // Keep the independent pin in the running controller. Bytes on disk
-        // can only point to its records, never recreate a missing receipt.
-        let (snapshot, pin) = client.frontier()?.seal(&p.custody.0)?;
-        save(&frontier_path, &snapshot)?;
-        let response = worker.respond(nonce, before)?;
-        let (current, _) = refresh(policy.portal)?;
-        let (_, payment) = match client.fulfill(&mut policy, response) {
-            Ok(answer) => answer,
-            Err(_) => {
-                // Only retry an interrupted payment write after the original
-                // callback is confirmed. Never re-run a refused generation.
-                drop(client);
-                let frontier = ClientFrontier::restore(
-                    &private_bytes(&frontier_path)?,
-                    pin,
-                    &p.custody.0,
-                    &current,
-                    &policy,
-                )?;
-                frontier.confirmed_pending(&policy)?;
-                client = PaidClient::resume(
-                    &verifier,
-                    &p.prompt,
-                    p.temperature_q16,
-                    &current,
-                    &p.session_dir.join("client.journal"),
-                    &p.custody.0,
-                    &policy,
-                    frontier,
-                )?;
-                let saved = worker.pending_response()?;
-                if client.awaiting_ack() {
-                    client.recover_payment(&saved)?
-                } else {
-                    client.fulfill(&mut policy, saved)?
+        if let (Some(store), Some(history)) = (&mut store, &mut history) {
+            store.publish(before, client.checkpoint(&policy, history, &p.custody.0)?)?;
+            let response = worker.respond(nonce, before)?;
+            let (_, observed) = refresh(policy.portal)?;
+            client.fulfill_recorded(
+                &mut policy,
+                response,
+                history,
+                &p.custody.0,
+                |bytes, pin| store.publish(observed, (bytes, pin)),
+            )?;
+        } else {
+            // Keep the independent pin in the running controller. Bytes on disk
+            // can only point to its records, never recreate a missing receipt.
+            let (snapshot, pin) = client.frontier()?.seal(&p.custody.0)?;
+            save(&frontier_path, &snapshot)?;
+            let response = worker.respond(nonce, before)?;
+            let (current, _) = refresh(policy.portal)?;
+            match client.fulfill(&mut policy, response) {
+                Ok(answer) => answer,
+                Err(_) => {
+                    // Only retry an interrupted payment write after the original
+                    // callback is confirmed. Never re-run a refused generation.
+                    drop(client);
+                    let frontier = ClientFrontier::restore(
+                        &private_bytes(&frontier_path)?,
+                        pin,
+                        &p.custody.0,
+                        &current,
+                        &policy,
+                    )?;
+                    frontier.confirmed_pending(&policy)?;
+                    client = PaidClient::resume(
+                        &verifier,
+                        &p.prompt,
+                        p.temperature_q16,
+                        &current,
+                        &p.session_dir.join("client.journal"),
+                        &p.custody.0,
+                        &policy,
+                        frontier,
+                    )?;
+                    let saved = worker.pending_response()?;
+                    if client.awaiting_ack() {
+                        client.recover_payment(&saved)?
+                    } else {
+                        client.fulfill(&mut policy, saved)?
+                    }
                 }
-            }
-        };
-        let wire = Zeroizing::new(payment.to_wire_bytes());
-        // An exact repeat already has a durable acknowledgement. The meter
-        // rejects changed bytes even when the tick number happens to match.
+            };
+        }
         client.reconcile_worker(&mut worker)?;
-        save(&frontier_path, &client.frontier()?.seal(&p.custody.0)?.0)?;
-        save(&p.collector_file, &*wire)?;
-        save(
-            &p.session_dir.join("tokens.json"),
-            &serde_json::to_vec(client.tokens()).map_err(|_| "output encoding failed")?,
-        )?;
-        eprintln!("Verified and acknowledged {} token(s).", payment.tick);
+        if let (Some(store), Some(history)) = (&mut store, &mut history) {
+            store.publish(
+                policy.portal.current_era(),
+                client.checkpoint(&policy, history, &p.custody.0)?,
+            )?;
+        } else {
+            save(&frontier_path, &client.frontier()?.seal(&p.custody.0)?.0)?;
+        }
+        publish_outputs(p, &worker, &client)?;
+        eprintln!(
+            "Verified and acknowledged {} token(s).",
+            client.acknowledged_ticks()
+        );
     }
     eprintln!("Session closed. No transaction was submitted.");
     Ok(())
+}
+
+fn publish_outputs(p: &Purchase, worker: &PaidWorker<'_>, client: &PaidClient<'_>) -> Result<()> {
+    let frame = worker.paid_frame().ok_or("missing acknowledged payment")?;
+    save(&p.collector_file, &*Zeroizing::new(frame.to_wire_bytes()))?;
+    save(
+        &p.session_dir.join("tokens.json"),
+        &serde_json::to_vec(client.tokens()).map_err(|_| "output encoding failed")?,
+    )
 }
 
 fn command() -> Result<()> {
@@ -554,10 +664,16 @@ fn command() -> Result<()> {
             return recovery::prepare(&path, op == "prepare-collection");
         }
         Some("check") => false,
-        Some("run") => true,
+        Some("run" | "start" | "resume") => true,
         _ => return Err(HELP.into()),
     };
     let path = PathBuf::from(args.next().ok_or(HELP)?);
+    let resume = action.as_deref() == Some(std::ffi::OsStr::new("resume"));
+    let pin = if resume || action.as_deref() == Some(std::ffi::OsStr::new("start")) {
+        Some(PathBuf::from(args.next().ok_or(HELP)?))
+    } else {
+        None
+    };
     if args.next().is_some() || run_service && path == Path::new("-") {
         return Err(HELP.into());
     }
@@ -587,7 +703,10 @@ fn command() -> Result<()> {
         }
     }
     if run_service {
-        run(&p)
+        if let Some(pin) = pin.as_deref() {
+            cold::validate_path(&p, pin, resume)?;
+        }
+        run(&p, pin.as_deref(), resume)
     } else {
         println!("Valid configuration. Model, wallet and RPC unchecked.");
         Ok(())

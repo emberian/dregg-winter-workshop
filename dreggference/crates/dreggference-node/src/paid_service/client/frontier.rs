@@ -122,10 +122,13 @@ impl ClientFrontier {
             membrane: policy.membrane,
             book: policy.constraint_book,
         };
-        let controller = (record.last.is_some() || record.pending.is_some()).then_some(pin);
+        // Before the first request an unbound controller is normal. Keep
+        // any explicit pin, and require one once a call has been admitted.
+        let controller = record.controller.map(|_| pin);
         let tick = record.last.as_ref().map_or(0, |last| last.tick);
         if record.lease != lease_pin(lease.scope, lease.leaf, lease.index, lease.terms.app_tag())
             || record.controller != controller.map(controller_pin)
+            || (controller.is_none() && (record.last.is_some() || record.pending.is_some()))
             || u64::from(tick) > lease.terms.max_ticks
             || !matches!(tick.checked_sub(record.acknowledged), Some(0 | 1))
         {
@@ -187,6 +190,144 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../dreggference-sdk/tests/support/observer.rs"
         ));
+    }
+
+    #[test]
+    fn recorded_initial_frontier_advances_bank_and_retries_cleanly() {
+        use super::super::{Funding, PaidClient};
+        use crate::bonsai_engine::meter::ControllerHistory;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("payer");
+        let custody = [51; 32];
+        let weights = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let model = StapledReplayModel::commit(&weights).unwrap();
+        let prompt = [3, 4];
+        let meter = InferenceMeter::new(
+            &model,
+            &config(),
+            &prompt,
+            65536,
+            [1; 32],
+            5,
+            2,
+            500,
+            [2; 32],
+            [3; 32],
+            &journal,
+            &custody,
+        )
+        .unwrap();
+        let terms = *meter.terms();
+        let admit = |slot| {
+            LiveLease::admit_confirmed([1; 32], [9; 32], 1, terms, [7; 32], [8; 24], |_, _, _| {
+                Ok(slot)
+            })
+            .unwrap()
+            .0
+        };
+        let mut client = PaidClient {
+            heartbeat: None,
+            publication_floor: std::sync::atomic::AtomicU64::new(0),
+            meter,
+            scope: [1; 32],
+            funding: Funding::Draft,
+            failed: false,
+            policy: None,
+            acknowledged: 0,
+            last: None,
+            pending: None,
+        };
+        let grant = client.approval_summary([9; 32]).unwrap();
+        client.approve(&grant).unwrap();
+        client.bind(&admit(20)).unwrap();
+
+        let mut lair = observer::observer(20);
+        let mut registry = MembraneRegistry::new();
+        registry.create_membrane(1, lair.lair_id, [4; 50]).unwrap();
+        let genesis = || AnchorPortalHost::new([5; 32], 20, 6, false).unwrap();
+        let mut portal = genesis();
+        let mut policy = InferencePolicy {
+            portal: &mut portal,
+            lair: &mut lair,
+            registry: &registry,
+            membrane: 1,
+            constraint_book: [4; 50],
+            publication: None,
+        };
+        let mut history = ControllerHistory::new(&policy, [1; 32], terms).unwrap();
+        let (first, pin) = client.checkpoint(&policy, &mut history, &custody).unwrap();
+        assert!(history.is_empty());
+        assert!(client.frontier().unwrap().policy.is_none());
+        // A preselected controller is also preserved without any call.
+        let mut selected = client.frontier().unwrap();
+        selected.policy = Some(client.check_policy(&policy).unwrap());
+        let (bytes, expected) = selected.seal(&custody).unwrap();
+        let opened =
+            ClientFrontier::restore(&bytes, expected, &custody, &admit(20), &policy).unwrap();
+        assert!(opened.policy == selected.policy);
+        drop(client);
+        let bank = admit(21);
+        let (mut client, mut history) = PaidClient::resume_recorded_inner(
+            &model,
+            &prompt,
+            65536,
+            &bank,
+            &journal,
+            &custody,
+            &mut policy,
+            &first,
+            pin,
+        )
+        .unwrap();
+        assert_eq!(policy.portal.current_era(), 21);
+        assert!(client.tokens().is_empty());
+        let nonce = client
+            .request(&mut policy, VrfServerCommitment([11; 32]))
+            .unwrap();
+        let (pending, pin) = client.checkpoint(&policy, &mut history, &custody).unwrap();
+        drop(client);
+        *policy.portal = genesis();
+        *policy.lair = observer::observer(20);
+
+        // Authenticate and replay a real pending call, then fail at the
+        // payer journal. Retry without constructing another policy instance.
+        let bank = admit(22);
+        assert!(PaidClient::resume_recorded_inner(
+            &model,
+            &[4, 3],
+            65536,
+            &bank,
+            &journal,
+            &custody,
+            &mut policy,
+            &pending,
+            pin
+        )
+        .is_err());
+        assert_eq!(policy.portal.current_era(), 20);
+        assert!(policy.portal.async_powercall(1).is_none());
+        assert!(policy.lair.soons.get(1).is_none());
+        assert!(!policy.lair.soons.is_settled(1));
+        let (mut resumed, _) = PaidClient::resume_recorded_inner(
+            &model,
+            &prompt,
+            65536,
+            &bank,
+            &journal,
+            &custody,
+            &mut policy,
+            &pending,
+            pin,
+        )
+        .unwrap();
+        assert_eq!(policy.portal.current_era(), 22);
+        assert_eq!(
+            resumed
+                .request(&mut policy, VrfServerCommitment([11; 32]))
+                .unwrap(),
+            nonce
+        );
+        assert!(resumed.tokens().is_empty());
     }
 
     #[test]
