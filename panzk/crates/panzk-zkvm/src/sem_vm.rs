@@ -5812,7 +5812,7 @@ impl SemVmProgram {
         // Record `ClaimBatchProof` rounds synchronously with `verify_claim_batch_hidden`!
         let a_cb_start = cur_a(&t);
         let (_, sq_before_cb, _) = dsig_field::duplex::duplex_tap_cursor();
-        let (reduced, batch_q, batch_initial, batch_weight) =
+        let (reduced, batch_q, _batch_initial, batch_weight) =
             dsig_slab::claim_batch::verify_claim_batch_hidden_with_weights(
                 &reserved, &all_claims, mask_base, &opening.batch, &mut t,
             )
@@ -5868,7 +5868,7 @@ impl SemVmProgram {
             snapshot_call_idx,
             aligned_duplex_state,
             first_rho_word,
-            batch_initial,
+            a_cb_start,
             batch_weight,
             a_batch_final_val_off,
             batch_final_val,
@@ -5950,7 +5950,7 @@ pub(crate) struct ExtractedChildZkTrace {
     pub snapshot_call_idx: usize,
     pub aligned_duplex_state: DuplexState,
     pub first_rho_word: usize,
-    pub batch_initial: BinExt,
+    pub a_cb_start: usize,
     pub batch_weight: BinExt,
     pub a_batch_final_val_off: usize,
     pub batch_final_val: BinExt,

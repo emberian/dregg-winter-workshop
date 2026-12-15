@@ -1,7 +1,7 @@
 import PanZk.Zkvm.FixedPointSemVmSpec
 
 /-!
-# `PanZk.Zkvm.FixedPointSemVmVerifier` — Single-Source 12-Region Closed Fixed-Point `SemVmZkProof` & `UniformPlan` Verifier Book
+# `PanZk.Zkvm.FixedPointSemVmVerifier` — Single-Source 13-Region Closed Fixed-Point `SemVmZkProof` & `UniformPlan` Verifier Book
 
 Imports the mechanized soundness theorems and negative teeth from `PanZk.Zkvm.FixedPointSemVmSpec`
 and authors `fixedPointSemVmVerifierBook` (`fixed_point_semvm_verifier.sembook`) single-source in
@@ -18,7 +18,7 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
-/-! ## 4. Single-Source Lean-Authored 12-Region `SemBook` (`fixedPointSemVmVerifierBook`) -/
+/-! ## 4. Single-Source Lean-Authored 13-Region `SemBook` (`fixedPointSemVmVerifierBook`) -/
 
 def domFpVk : BitVec 64 := 0x314B5650464D4553#64       -- "SEMFP_VK" / "SEMFPVK1"
 def domFpSettled : BitVec 64 := 0x31545350464D4553#64  -- "SEMFPST1"
@@ -49,10 +49,10 @@ def drglinkCommit48AlSP (schema : Nat) (payload : List Nat) (salt : List Nat) : 
 
 /-- Constant-arity fixed-point `settled_root` (`4` words) computed in-circuit via `ts12Al`. -/
 def fpSettledRootAlSP (vkPair : List Nat) (budgetWord : Nat) (frontier : List Nat)
-    (vpBus48 : List Nat) (matrixAcc : List Nat) : SP (List Nat) := do
+    (vpBus48 : List Nat) (matrixAcc : List Nat) (steps : Nat) : SP (List Nat) := do
   let z ← SP.const 0#64
   let domS ← SP.const domFpSettled
-  let busDig ← ts12Al domS budgetWord
+  let busDig ← ts12Al (← SP.xor domS steps) budgetWord
     (vpBus48.getD 0 z) (vpBus48.getD 1 z) (vpBus48.getD 2 z)
     (vpBus48.getD 3 z) (vpBus48.getD 4 z) (vpBus48.getD 5 z)
   let m1 ← ts12Al (vkPair.getD 0 z) (vkPair.getD 1 z) (vkPair.getD 2 z) (vkPair.getD 3 z)
@@ -226,10 +226,10 @@ def fpVpTokenSinkSrc : SemSrc := SP.region 7 "fp_vp_token_sink" 1 do
   SP.arg1
 
 set_option maxRecDepth 2048 in
-/-- Region 3 (`fp_child_plan_row`, `ncarry = 21`): reconstructs child `SemVmStatement` & `BinPcs`
+/-- Region 3 (`fp_child_plan_row`, `ncarry = 25`): reconstructs child `SemVmStatement` & `BinPcs`
 opening digests in-circuit, enforces `UniformPlan` (`J == 16`, `pad_null >= 5`, `check_shape`,
 `Qrom148` headroom), verifies self-recursion fixed-point claims, and folds frontier transitions. -/
-def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
+def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let two ← SP.const 2#64
   let selfId ← SP.const 3#64; let spId ← SP.const 2#64
   let cpId ← SP.const 4#64; let sinkId ← SP.const 7#64
@@ -240,7 +240,7 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let cumCops ← SP.carryIn 12
   let reqQrom ← SP.carryIn 13; let reqProf ← SP.carryIn 14; let reqTag ← SP.carryIn 15
   let budgetWord ← SP.carryIn 16; let recIdx ← SP.carryIn 17
-  let (chainMode, _) ← SP.consRead one (← SP.const 19#64)
+  let (chainMode, steps) ← SP.consRead one (← SP.const 19#64)
   let pChildren ← SP.carryIn 18; let pAbsorbed ← SP.carryIn 19; let pSqueezed ← SP.carryIn 20
 
   let cw ← readCells one (← SP.add pChildren (← SP.shl (← mul9SP idx) 1)) 18
@@ -253,7 +253,7 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let vpDig := (cw.drop 16).take 4
   let cPre := (cw.drop 20).take 4; let cPost := (cw.drop 24).take 4
   let recVpBus48 := (cw.drop 28).take 6
-  let batchCell := cw.getD 34 z; let padB := cw.getD 35 z
+  let batchCell := cw.getD 34 z; let childSteps := cw.getD 35 z
 
   -- 1. Child `SemVmStatement` reconstruction & self-VK / leaf-VK check in `pAbsorbed`.
   let selfBook ← readCells one (← SP.const 8#64) 3
@@ -271,13 +271,7 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let childSettled := (stHdr.drop 20).take 4
   let badOutcome ← SP.neZero childOutcome
 
-  let domVk ← SP.const domFpVk; let domVk1 ← SP.const (domFpVk ^^^ 1#64)
-  let sVkD ← ts12Al domVk budgetWord (selfBook.getD 0 z) (selfBook.getD 1 z) (selfBook.getD 2 z)
-    (selfBook.getD 3 z) (selfBook.getD 4 z) (selfBook.getD 5 z)
-  let lVkD ← ts12Al domVk1 budgetWord (leafBook.getD 0 z) (leafBook.getD 1 z) (leafBook.getD 2 z)
-    (leafBook.getD 3 z) (leafBook.getD 4 z) (leafBook.getD 5 z)
-  let vkPair ← ts12Al (sVkD.getD 0 z) (sVkD.getD 1 z) (sVkD.getD 2 z) (sVkD.getD 3 z)
-    (lVkD.getD 0 z) (lVkD.getD 1 z) (lVkD.getD 2 z) (lVkD.getD 3 z)
+  let vkPair ← (List.range 4).mapM fun k => SP.carryIn (21 + k)
   let cFront ← ts12Al (cPre.getD 0 z) (cPre.getD 1 z) (cPre.getD 2 z) (cPre.getD 3 z)
     (cPost.getD 0 z) (cPost.getD 1 z) (cPost.getD 2 z) (cPost.getD 3 z)
   -- Rebuild the child's matrix commitment from the parent fold's own
@@ -288,7 +282,7 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let matPtr ← SP.callC recMask (← SP.const 9#64) z nGroups [z,z,z,z,pGroups,pAbsorbed,nextRec]
   let (m0,m1,m2,m3) ← SP.hashRead recMask matPtr
   let recMatAcc := [m0,m1,m2,m3]
-  let wantRecSettled ← fpSettledRootAlSP vkPair budgetWord cFront recVpBus48 recMatAcc
+  let wantRecSettled ← fpSettledRootAlSP vkPair budgetWord cFront recVpBus48 recMatAcc childSteps
   let badRecPin ← SP.and recMask (← orAll [← SP.neZero childEntry, ← SP.neZero childArg0,
     ← SP.neZero childArg1, ← neqWords childSettled wantRecSettled])
 
@@ -343,18 +337,28 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let openHead35 ← arenaWordsDyn one openMsgBase 35
   let fiveBv ← mul5NoMulSP bitVars
   let openTail5 ← arenaWordsDyn one (← SP.add openMsgBase (← SP.addK fiveBv 35#64)) 5
-  -- Terminal weight, initial claim and offset remain inputs to this relation.
+  -- Terminal weight and offset remain inputs to this relation.
   -- The child now has exactly bitVars rounds ending immediately before its own value.
-  let batch ← readCells one batchCell 8
+  let batch ← readCells one batchCell 6
   let msgWords ← SP.shl fiveBv 1
   let msgPtr ← SP.add pAbsorbed (← SP.sub aBatchValOff msgWords)
   let rhoPtr ← SP.add (← SP.shl pSqueezed 1) rhoOff
-  let redPtr ← SP.callC one cpId z bitVars ([f0, rowBits, rhoPtr, msgPtr, openMsgBase] ++ batch.take 5)
+  let start := batch.getD 0 z
+  let countW ← arenaWordsDyn one (← SP.add pAbsorbed start) 1
+  let nClaims := countW.getD 0 z
+  let countEnd ← SP.add (← SP.addK start 1#64) (← mul5NoMulSP nClaims)
+  let block ← SP.const 18#64
+  SP.trapIf (← orAll [← SP.isZero nClaims, ← SP.neZero (← SP.shr nClaims 32),
+    ← SP.neZero (← SP.shr start 32), ← SP.ltu rhoOff block,
+    ← neqWords [countEnd] [← SP.sub aBatchValOff msgWords]])
+  let initial ← SP.callC one (← SP.const 12#64) z nClaims
+    (List.replicate 5 z ++ [msgPtr, ← SP.sub rhoPtr block])
+  let redPtr ← SP.callC one cpId z bitVars ([f0, rowBits, rhoPtr, msgPtr, openMsgBase] ++ (← unpackExt5 one initial))
   let red ← SP.extFromWords (← unpackExt5 one redPtr)
-  let weight ← SP.extFromWords ((batch.drop 5).take 5)
-  let offset ← SP.extFromWords ((batch.drop 10).take 5)
+  let weight ← SP.extFromWords ((batch.drop 1).take 5)
+  let offset ← SP.extFromWords ((batch.drop 6).take 5)
   let diff ← SP.extAdd red (← SP.extAdd (← SP.extMul (← SP.extFromWords batchVal5) weight) offset)
-  SP.trapIf (← orAll [← SP.ltu aBatchValOff msgWords, ← extNonZeroMask diff, ← SP.neZero (batch.getD 15 z)])
+  SP.trapIf (← orAll [← SP.ltu aBatchValOff msgWords, ← extNonZeroMask diff, ← SP.neZero (batch.getD 11 z)])
   let openLen ← SP.addK fiveBv 40#64
   let openPtr ← SP.callC one spId openMsgBase openLen (List.replicate 25 z ++ [← SP.const 0x2E#64])
   let (od0, od1, od2, od3) ← SP.hashRead one openPtr
@@ -368,6 +372,18 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
 
   -- 4. Frontier chaining across children (`idx == 0` initializes `frontPre`, `chainMode == 1` links `prevPost == cPre`).
   let isFirst ← SP.isZero idx; let notFirst ← SP.neZero idx
+  -- Parallel nodes have count zero throughout. A chain is either one
+  -- transition or exactly [receipt for n-1, transition]. The leaf book
+  -- settles H(pre,post). The old receipt must bind its own positive count.
+  let sequential ← SP.bit0 chainMode
+  let isStep ← SP.ltu one steps
+  let wantRec ← SP.and isFirst isStep
+  let badShape ← SP.xor wantRec recMask
+  let badCount ← SP.mux recMask
+    (← SP.neZero (← SP.xor (← SP.addK childSteps 1#64) steps))
+    (← orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
+      ← SP.neZero childEntry, ← SP.neZero childArg0, ← SP.neZero childArg1])
+  let badMode ← SP.mux sequential (← SP.or badShape badCount) (← SP.neZero childSteps)
   let badChain ← SP.and (← SP.and notFirst (← SP.bit0 chainMode)) (← neqWords frontPost cPre)
   let nextPre ← (List.range 4).mapM fun k => SP.mux isFirst (cPre.getD k z) (frontPre.getD k z)
   let foldPost ← ts12Al (frontPost.getD 0 z) (frontPost.getD 1 z) (frontPost.getD 2 z) (frontPost.getD 3 z)
@@ -377,7 +393,7 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
 
   SP.trapIf (← orAll [← SP.isZero okRec, ← SP.isZero okVpF, ← SP.isZero okStLen,
     badStBytes, badBook, badOutcome, badRecPin, badPlan, badOpen, badChain,
-    ← SP.neZero padB])
+    badMode])
 
   let vpMid ← ts12Al (vpAcc.getD 0 z) (vpAcc.getD 1 z) (vpAcc.getD 2 z) (vpAcc.getD 3 z) cs0 cs1 cs2 cs3
   let nextVpAcc ← ts12Al (vpMid.getD 0 z) (vpMid.getD 1 z) (vpMid.getD 2 z) (vpMid.getD 3 z) od0 od1 od2 od3
@@ -386,7 +402,7 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   SP.trapIf (← SP.and fin (← neqWords [nextRec] [nRec]))
   let r ← SP.callNext more selfId idx1 nChildren
     (nextVpAcc ++ nextPre ++ nextPost ++
-      [nextCops, reqQrom, reqProf, reqTag, budgetWord, nextRec, pChildren, pAbsorbed, pSqueezed])
+      [nextCops, reqQrom, reqProf, reqTag, budgetWord, nextRec, pChildren, pAbsorbed, pSqueezed] ++ vkPair)
   let pVp ← SP.hashAlloc fin (nextVpAcc.getD 0 z) (nextVpAcc.getD 1 z) (nextVpAcc.getD 2 z) (nextVpAcc.getD 3 z)
   let pPr ← SP.hashAlloc fin (nextPre.getD 0 z) (nextPre.getD 1 z) (nextPre.getD 2 z) (nextPre.getD 3 z)
   let pPo ← SP.hashAlloc fin (nextPost.getD 0 z) (nextPost.getD 1 z) (nextPost.getD 2 z) (nextPost.getD 3 z)
@@ -445,6 +461,22 @@ def fpCoprocessorChainRowSrc : SemSrc := SP.regionC 5 "fp_coprocessor_chain_row"
   let nextRun ← SP.addK effRun 1#64
   let r ← SP.callNext more selfId g1 nCops [isLast, nextRun, nextBase, pCops, pAbsorbed, pSqueezed]
   SP.mux more r nextBase
+
+/-- Reverse Horner on the absorbed child claim constants. The count
+    and the constants immediately precede the first quadratic round.
+    The last row returns c₀ + γ(c₁ + ...). No initial scalar witness. -/
+def fpClaimConstantsSrc : SemSrc := SP.regionC 12 "fp_claim_constants" 1 7 do
+  let one ← SP.const 1#64; let selfId ← SP.const 12#64
+  let j ← SP.arg0; let n ← SP.arg1
+  let acc ← SP.extFromWords (← (List.range 5).mapM SP.carryIn)
+  let endPtr ← SP.carryIn 5; let gammaPtr ← SP.carryIn 6
+  let gamma ← SP.extFromWords (← arenaWordsDyn one gammaPtr 5)
+  let ptr ← SP.sub endPtr (← SP.const 5#64)
+  let c ← SP.extFromWords (← arenaWordsDyn one ptr 5)
+  let next ← SP.extToWords (← SP.extAdd c (← SP.extMul gamma acc))
+  let j1 ← SP.addK j 1#64; let more ← SP.ltu j1 n
+  let r ← SP.callNext more selfId j1 n (next ++ [ptr, gammaPtr])
+  SP.mux more r (← packExt5 (← SP.isZero more) next)
 
 /-- Quadratic public matrix fold. -/
 def fpSumcheckRoundSrc : SemSrc := SP.regionC 8 "fp_sumcheck_round" 1 7 do
@@ -615,15 +647,22 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let leafBook ← readCells one (← SP.const 11#64) 3
   let vpSalt ← readCells one (← SP.const 14#64) 2
   let claimedVpBus48 ← readCells one (← SP.const 16#64) 3
-  let (chainMode, pad19) ← SP.consRead one (← SP.const 19#64)
+  let (chainMode, steps) ← SP.consRead one (← SP.const 19#64)
   let claimedPre ← readCells one (← SP.const 20#64) 2
   let claimedPost ← readCells one (← SP.const 22#64) 2
   let claimedRoot ← readCells one rootCell 2
 
   let _ ← SP.callC one (← SP.const 1#64) z nDuplex
     (List.replicate 25 z ++ [z, z, pDuplex, pAbsorbed, pSqueezed])
+  let domVk ← SP.const domFpVk; let domVk1 ← SP.const (domFpVk ^^^ 1#64)
+  let sVkD ← ts12Al domVk budgetWord (selfBook.getD 0 z) (selfBook.getD 1 z) (selfBook.getD 2 z)
+    (selfBook.getD 3 z) (selfBook.getD 4 z) (selfBook.getD 5 z)
+  let lVkD ← ts12Al domVk1 budgetWord (leafBook.getD 0 z) (leafBook.getD 1 z) (leafBook.getD 2 z)
+    (leafBook.getD 3 z) (leafBook.getD 4 z) (leafBook.getD 5 z)
+  let vkPair ← ts12Al (sVkD.getD 0 z) (sVkD.getD 1 z) (sVkD.getD 2 z) (sVkD.getD 3 z)
+    (lVkD.getD 0 z) (lVkD.getD 1 z) (lVkD.getD 2 z) (lVkD.getD 3 z)
   let topPtr ← SP.callC one (← SP.const 3#64) z nChildren
-    (List.replicate 12 z ++ [z, reqQrom, reqProf, reqTag, budgetWord, z, pChildren, pAbsorbed, pSqueezed])
+    (List.replicate 12 z ++ [z, reqQrom, reqProf, reqTag, budgetWord, z, pChildren, pAbsorbed, pSqueezed] ++ vkPair)
   let (pM, pF) ← SP.consRead one topPtr
   let (pVp, totalChildCops) ← SP.consRead one pM
   let (pPr, pPo) ← SP.consRead one pF
@@ -636,21 +675,23 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let grpPtr ← SP.callC one (← SP.const 9#64) z nGroups [z, z, z, z, pGroups, pAbsorbed, z]
   let (ga0, ga1, ga2, ga3) ← SP.hashRead one grpPtr
 
-  let domVk ← SP.const domFpVk; let domVk1 ← SP.const (domFpVk ^^^ 1#64)
-  let sVkD ← ts12Al domVk budgetWord (selfBook.getD 0 z) (selfBook.getD 1 z) (selfBook.getD 2 z)
-    (selfBook.getD 3 z) (selfBook.getD 4 z) (selfBook.getD 5 z)
-  let lVkD ← ts12Al domVk1 budgetWord (leafBook.getD 0 z) (leafBook.getD 1 z) (leafBook.getD 2 z)
-    (leafBook.getD 3 z) (leafBook.getD 4 z) (leafBook.getD 5 z)
-  let vkPair ← ts12Al (sVkD.getD 0 z) (sVkD.getD 1 z) (sVkD.getD 2 z) (sVkD.getD 3 z)
-    (lVkD.getD 0 z) (lVkD.getD 1 z) (lVkD.getD 2 z) (lVkD.getD 3 z)
   let frontier ← ts12Al pr0 pr1 pr2 pr3 po0 po1 po2 po3
   let vpBus48 ← drglinkCommit48AlSP (← SP.const schemaFpVpBus) [va0, va1, va2, va3] vpSalt
-  let expectedRoot ← fpSettledRootAlSP vkPair budgetWord frontier vpBus48 [ga0, ga1, ga2, ga3]
+  let expectedRoot ← fpSettledRootAlSP vkPair budgetWord frontier vpBus48 [ga0, ga1, ga2, ga3] steps
+  -- Two proof nodes per transition. Variable shift of 1 by the bounded
+  -- headroom exponent, with the count bounded before doubling.
+  let mut cap := one
+  for i in [:6] do
+    let b ← if i == 0 then pure headroomBits else SP.shr headroomBits i.toUInt8
+    cap ← SP.mux (← SP.bit0 b) (← SP.shl cap (2^i : Nat).toUInt8) cap
+  let badSteps ← orAll [← SP.neZero (← SP.shr steps 32), ← SP.ltu cap (← SP.shl steps 1),
+    ← SP.xor (← SP.bit0 chainMode) (← SP.neZero steps),
+    ← SP.and (← SP.bit0 chainMode) (← neqWords [nChildren] [← SP.mux (← SP.eq steps one) one two])]
 
   SP.trapIf (← orAll [
     badBudget, ← SP.isZero (← SP.ltu z nDuplex), ← SP.isZero (← SP.ltu z nChildren),
     ← SP.isZero (← SP.ltu z nCops), ← SP.isZero (← SP.ltu z nGroups),
-    ← SP.isZero (← SP.ltu chainMode two), ← SP.neZero pad19,
+    ← SP.isZero (← SP.ltu chainMode two), badSteps,
     ← neqWords [totalChildCops] [nCops],
     ← neqWords claimedPre [pr0, pr1, pr2, pr3],
     ← neqWords claimedPost [po0, po1, po2, po3],
@@ -665,11 +706,29 @@ def fixedPointSemVmVerifierBook : SemBook :=
     rootMode := .arenaHashPtr
     srcs := [fpEntrySrc, fpDuplexRowSrc, fpSponge17RowSrc, fpChildPlanRowSrc, fpCodePointRowSrc,
       fpCoprocessorChainRowSrc, fpRStarHashRowSrc, fpVpTokenSinkSrc, fpSumcheckRoundSrc,
-      fpGroupLoopSrc, fpRlcClaimRowSrc, fpEqCoordRowSrc] }
+      fpGroupLoopSrc, fpRlcClaimRowSrc, fpEqCoordRowSrc, fpClaimConstantsSrc] }
+
+/-- Small transition for the inductive wire test: append a public counter
+    increment to three unchanged words and commit the two endpoints. -/
+def counterStepSrc : SemSrc := SP.regionC 0 "fp_counter_step" 1 0 do
+  let one ← SP.const 1#64
+  let x ← readCells one (← SP.const 0#64) 2
+  let a := x.getD 0 one; let b := x.getD 1 one
+  let c := x.getD 2 one; let e := x.getD 3 one
+  let y ← SP.addK a 1#64
+  SP.trapIf (← SP.isZero y)
+  let r ← ts12Al a b c e y b c e
+  SP.hashAlloc one (r.getD 0 one) (r.getD 1 one) (r.getD 2 one) (r.getD 3 one)
+
+def emitCounterStep (outDir : String) : IO Unit := do
+  IO.FS.writeBinFile s!"{outDir}/fp_counter_step.sembook" (encodeSemBook {
+    name := "fp_counter_step", hashKind := .turboShake12, rootMode := .arenaHashPtr,
+    srcs := [counterStepSrc] })
 
 /-- Emit `fixed_point_semvm_verifier.sembook` to `outDir`. -/
 def emitFixedPointSemVmVerifierArtifacts (outDir : String) : IO Unit := do
   IO.FS.createDirAll outDir
+  emitCounterStep outDir
   let fname := "fixed_point_semvm_verifier.sembook"
   IO.FS.writeBinFile s!"{outDir}/{fname}" (encodeSemBook fixedPointSemVmVerifierBook)
   IO.println s!"EMIT {fname}: regions={fixedPointSemVmVerifierBook.regions.length}"
