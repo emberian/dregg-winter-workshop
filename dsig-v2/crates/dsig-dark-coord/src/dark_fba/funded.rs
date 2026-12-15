@@ -9,6 +9,8 @@ use super::{
 };
 use std::collections::BTreeSet;
 
+pub mod recovery;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Terms {
     pub lot: u64,
