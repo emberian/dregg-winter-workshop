@@ -7,7 +7,7 @@ import {
   base64ToBytes, bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
   asArrayBuffer, hexToBytes, parseDecimal, randomBytes, textBytes,
 } from "./encoding";
-import { associationWitness, readNetworkStatus, readSyncPages, scanTree, sealTransfer } from "./sync";
+import { associationWitness, readNetworkStatus, scanSyncPages, sealTransfer } from "./sync";
 import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, SyncInfo, TreeSync } from "./sync";
 import {
   VaultWasm, associationProofToJson, descriptorFromBytes, encodeCoReceiptTerms,
@@ -257,15 +257,13 @@ async function syncNotes(): Promise<void> {
   const syncButton = button("refresh-sync");
   setBusy(syncButton, true);
   try {
-    const next = await readSyncPages(cursor => api.sync(cursor));
     if (!network) throw new Error("Connect to the daemon before scanning notes.");
-    if (descriptor !== activeDescriptor) return;
-    const scope = next.poolScope ?? network.poolScope;
-    if (!scope) throw new Error("The daemon must provide pool_scope.");
-    const depth = next.poolDepth ?? network.poolDepth;
     const started = performance.now();
-    const found = await scanTree(activeVault, scope, "pool5_l1", depth, next);
-    if (next.spine) found.push(...await scanTree(activeVault, scope, "layerless_spine", depth, next.spine));
+    const { sync: next, found, envelopeCount } = await scanSyncPages(activeVault, async cursor => {
+      const page = await api.sync(cursor);
+      if (descriptor !== activeDescriptor) throw new Error("Wallet changed during sync.");
+      return page;
+    }, network);
     if (descriptor !== activeDescriptor) return;
     // Only publish a completed snapshot. A failed placement check must leave
     // both the old spend witnesses and their original roots intact.
@@ -285,8 +283,6 @@ async function syncNotes(): Promise<void> {
     spentNullifiers = next.spentNullifiers;
     syncState = next;
     const elapsed = performance.now() - started;
-    const envelopeCount = next.envelopes.length + (next.spine?.envelopes.length ?? 0)
-      + 2 * (next.placements.length + (next.spine?.placements.length ?? 0));
     setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms`);
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
     renderNetwork();
