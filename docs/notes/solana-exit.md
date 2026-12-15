@@ -27,9 +27,11 @@ the settled reservation. No EVM event or snapshot reader enters recovery.
    pays 100. The fill is transaction 2 and the root publication is
    transaction 1 of the next block. [Execution evidence](solana-fill-evidence.md)
    binds the two left siblings to the published root.
-4. The harness checks the publication block hash and runtime code against
-   its Anvil instance. It supplies the two alternative checkpoints and
-   witnesses to the bank for [payout and refund](../../dreggference/crates/dreggference-sdk/tests/support/origin_adapter.rs)
+4. The harness reads a retained head and verifies the vault runtime on
+   its Anvil instance. By default this is 64 blocks **after** publication.
+   The [history cursor](solana-history.md) authenticates the walk back to
+   publication from untrusted headers. A separate discarded fork supplies
+   a post-expiry absence under its own retained head. The bank exercises [payout and refund](../../dreggference/crates/dreggference-sdk/tests/support/origin_adapter.rs)
    on separate forks. A fresh process recovers the opening from the strict paid
    reservation. Its 1,588 bytes contain a 32-byte root, 16-byte amount,
    4-byte index and 48 sibling hashes, ordered from the leaf up.
@@ -50,6 +52,7 @@ real-world timeliness, durable enrollment or human approval.
 
 ## Local measurements
 
+These earlier measurements use a direct pin (`SOLANA_HISTORY_LINKS=0`).
 Each row used a different vault, wallet, order and solver. The default
 order paid 100 wei. The index 15 run reserved 2,000,000,001 lamports,
 requested at least 123 wei and paid 177. The two deep runs also checked
