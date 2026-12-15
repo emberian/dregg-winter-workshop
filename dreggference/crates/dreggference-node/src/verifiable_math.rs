@@ -852,11 +852,26 @@ pub struct ZivFreivaldsRoundingCert {
     pub bias_root: [u8; 32],
     /// Binary BLAKE3 Merkle root over canonicalized `m` rows of `C`.
     pub c_root: [u8; 32],
+    /// Unauthenticated execution telemetry. The row verifier checks only
+    /// the sum of these counters. Never use it to price or judge a proof.
     pub fast_path_entries: usize,
+    /// Unauthenticated execution telemetry, like `fast_path_entries`.
     pub exact_fallback_entries: usize,
     /// Binary BLAKE3 Merkle root over per-row exact `Fp61` Freivalds pairs
     /// `((A * (B * r) + bias * r)[i], (C * r)[i])` for Fiat-Shamir `r in (Fp61 \ {0})^n`.
     pub freivalds_digest: [u8; 32],
+}
+
+impl ZivFreivaldsRoundingCert {
+    fn valid_entry_count(&self) -> bool {
+        self.m.checked_mul(self.n).is_some_and(|entries| {
+            entries != 0
+                && self
+                    .fast_path_entries
+                    .checked_add(self.exact_fallback_entries)
+                    == Some(entries)
+        })
+    }
 }
 
 /// Full output of [`ziv_canonical_bf16_matmul`].
@@ -880,6 +895,9 @@ pub struct ZivBf16EntryWitness {
     pub mantissa: u16,
     pub exp_q: u16,
     pub is_exact_tie: bool,
+    /// Unauthenticated producer telemetry, retained for diagnosis only.
+    /// Different accumulation orders may trigger fallback on different cells
+    /// with identical correctly rounded results. No execution mode is proved.
     pub fallback_triggered: bool,
 }
 
@@ -927,16 +945,6 @@ const ZIV_C_NODE: &[u8] = b"dreggference/ziv-bf16/C-node/v2";
 const ZIV_FV_LEAF: &[u8] = b"dreggference/ziv-bf16/fv-row/v2";
 const ZIV_FV_NODE: &[u8] = b"dreggference/ziv-bf16/fv-node/v2";
 
-fn commit_bf16_slice(tag: &[u8], data: &[Bf16]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(tag);
-    h.update(&(data.len() as u64).to_le_bytes());
-    for &x in data {
-        h.update(&x.canonicalize().to_bits().to_le_bytes());
-    }
-    h.finalize().into()
-}
-
 fn ziv_hash_indexed_bf16_slice(tag: &[u8], idx: usize, data: &[Bf16]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(tag);
@@ -977,10 +985,12 @@ fn ziv_merkle_depth(leaf_count: usize) -> usize {
     if leaf_count <= 1 {
         0
     } else {
-        leaf_count.next_power_of_two().trailing_zeros() as usize
+        (usize::BITS - (leaf_count - 1).leading_zeros()) as usize
     }
 }
 
+// Independent reference for root and path parity tests.
+#[cfg(test)]
 fn ziv_merkle_root(node_tag: &[u8], leaves: &[[u8; 32]]) -> [u8; 32] {
     assert!(!leaves.is_empty());
     let pow2 = leaves.len().next_power_of_two();
@@ -996,6 +1006,7 @@ fn ziv_merkle_root(node_tag: &[u8], leaves: &[[u8; 32]]) -> [u8; 32] {
     cur[0]
 }
 
+#[cfg(test)]
 fn ziv_merkle_prove(node_tag: &[u8], leaves: &[[u8; 32]], mut idx: usize) -> Vec<[u8; 32]> {
     assert!(!leaves.is_empty() && idx < leaves.len());
     let pow2 = leaves.len().next_power_of_two();
@@ -1012,6 +1023,57 @@ fn ziv_merkle_prove(node_tag: &[u8], leaves: &[[u8; 32]], mut idx: usize) -> Vec
         idx >>= 1;
     }
     path
+}
+
+/// Leaves first, then adjacent parent levels, with the root last. In
+/// root-only mode fold in place and release the allocation immediately.
+struct ZivTree {
+    root: [u8; 32],
+    levels: Vec<[u8; 32]>,
+}
+
+impl ZivTree {
+    fn build(tag: &[u8], mut nodes: Vec<[u8; 32]>, keep: bool) -> Self {
+        let mut width = nodes.len().next_power_of_two();
+        if keep {
+            nodes.reserve_exact(2 * width - 1 - nodes.len());
+        }
+        nodes.resize(width, [0; 32]);
+        let mut offset = 0;
+        while width > 1 {
+            for j in 0..width / 2 {
+                let left = offset + 2 * j;
+                let h = ziv_hash_node(tag, &nodes[left], &nodes[left + 1]);
+                if keep {
+                    nodes.push(h);
+                } else {
+                    nodes[j] = h;
+                }
+            }
+            if keep {
+                offset += width;
+            }
+            width /= 2;
+        }
+        Self {
+            root: nodes[offset],
+            levels: if keep { nodes } else { Vec::new() },
+        }
+    }
+
+    fn path(&self, mut index: usize) -> Vec<[u8; 32]> {
+        let mut width = self.levels.len().div_ceil(2);
+        debug_assert!(index < width);
+        let mut path = Vec::with_capacity(width.trailing_zeros() as usize);
+        let mut offset = 0;
+        while width > 1 {
+            path.push(self.levels[offset + (index ^ 1)]);
+            offset += width;
+            index /= 2;
+            width /= 2;
+        }
+        path
+    }
 }
 
 fn ziv_merkle_verify(
@@ -1043,11 +1105,19 @@ fn bf16_to_exact_fp61(x: Bf16) -> Option<dsig_field::Fp> {
     if m == 0 {
         return Some(dsig_field::Fp::ZERO);
     }
-    let scale = if q >= 133 {
-        dsig_field::Fp::new(2).pow(u64::from(q - 133))
-    } else {
-        dsig_field::Fp::INV_2.pow(u64::from(133 - q))
+    // A finite bf16 has Q in 0..=253. The 2 KiB table avoids an
+    // exponentiation per matrix element during commitment and verification.
+    static SCALE: [dsig_field::Fp; 254] = {
+        let mut table = [dsig_field::Fp::ZERO; 254];
+        table[0] = dsig_field::Fp::INV_2.pow(133);
+        let mut q = 1;
+        while q < table.len() {
+            table[q] = table[q - 1].add_c(table[q - 1]);
+            q += 1;
+        }
+        table
     };
+    let scale = SCALE[usize::from(q)];
     let mag = dsig_field::Fp::new(u64::from(m)) * scale;
     Some(if sigma < 0 { -mag } else { mag })
 }
@@ -1070,15 +1140,21 @@ fn ziv_freivalds_challenge_fp61(
     fh.update(b_root);
     fh.update(bias_root);
     fh.update(c_root);
-    let mut raw = vec![0u8; n * 16];
-    fh.finalize_xof().fill(&mut raw);
-    (0..n)
-        .map(|j| {
-            let w = u128::from_le_bytes(raw[16 * j..16 * j + 16].try_into().unwrap());
+    // Consume the same consecutive XOF words without retaining a second
+    // challenge-sized buffer (16 bytes per output column).
+    let mut reader = fh.finalize_xof();
+    let mut raw = [0; 1024];
+    let mut challenge = Vec::with_capacity(n);
+    while challenge.len() < n {
+        let len = (n - challenge.len()).min(raw.len() / 16) * 16;
+        reader.fill(&mut raw[..len]);
+        for bytes in raw[..len].chunks_exact(16) {
+            let w = u128::from_le_bytes(bytes.try_into().unwrap());
             let r = dsig_field::Fp::from_u128(w);
-            if r == dsig_field::Fp::ZERO { dsig_field::Fp::ONE } else { r }
-        })
-        .collect()
+            challenge.push(if r == dsig_field::Fp::ZERO { dsig_field::Fp::ONE } else { r });
+        }
+    }
+    challenge
 }
 
 fn ziv_build_a_leaves(a: &[Bf16], m: usize, k: usize) -> Vec<[u8; 32]> {
@@ -1112,6 +1188,11 @@ fn ziv_build_bias_leaves(bias: &[Bf16]) -> Vec<[u8; 32]> {
         .collect()
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ZIV_FULL_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn ziv_compute_freivalds_rows(
     a: &[Bf16],
     b: &[Bf16],
@@ -1122,6 +1203,8 @@ fn ziv_compute_freivalds_rows(
     n: usize,
     r_chal: &[dsig_field::Fp],
 ) -> Result<(Vec<u64>, Vec<[u8; 32]>), ZivBf16Error> {
+    #[cfg(test)]
+    ZIV_FULL_PASSES.with(|count| count.set(count.get() + 1));
     // O(k * n): b_r[l] = sum_j B[l, j] * r[j] in Fp61
     let mut b_r = vec![dsig_field::Fp::ZERO; k];
     for l in 0..k {
@@ -1237,8 +1320,8 @@ fn pairwise_scratch_matches_separate_rounds_bit_for_bit() {
 /// Executes a fast floating-point pass (`mode`) with Higham's order-agnostic error bound
 /// `beta_ij = gamma_k * (sum |A_il||B_lj| + |bias_j|)` (Proposition 1) and Ziv's determinacy check
 /// `RN(s_hat - beta_hat) == RN(s_hat + beta_hat)` / `dist_to_bf16_midpoint(s_hat) > beta_hat`
-/// (Proposition 2). Entries passing the safety margin take the fast path (`> 99.99%` on real LLM
-/// tensors); ONLY knife-edge / cancellation entries fall back to the 640-bit exact Kulisch
+/// (Proposition 2). Entries passing the safety margin take the fast path.
+/// All remaining entries fall back to the 640-bit exact Kulisch
 /// superaccumulator [`ExactBf16Accum`]. Output bits are **100% identical** across `F64`,
 /// `F32Forward`, `F32Reverse`, and `F32Pairwise` on every architecture.
 pub fn ziv_canonical_bf16_matmul(
@@ -1250,7 +1333,24 @@ pub fn ziv_canonical_bf16_matmul(
     n: usize,
     mode: ZivAccumMode,
 ) -> Result<ZivBf16MatmulOutput, ZivBf16Error> {
-    if m == 0 || n == 0 || a.len() != m.saturating_mul(k) || b.len() != k.saturating_mul(n) {
+    let (output, _) = ziv_matmul(a, b, bias, m, k, n, mode, false)?;
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ziv_matmul(
+    a: &[Bf16],
+    b: &[Bf16],
+    bias: Option<&[Bf16]>,
+    m: usize,
+    k: usize,
+    n: usize,
+    mode: ZivAccumMode,
+    keep: bool,
+) -> Result<(ZivBf16MatmulOutput, ZivIndex), ZivBf16Error> {
+    if m == 0 || n == 0 || m.checked_mul(n).is_none()
+        || m.checked_mul(k) != Some(a.len()) || k.checked_mul(n) != Some(b.len())
+    {
         return Err(ZivBf16Error::InvalidShape(format!(
             "expected A={}x{}, B={}x{}, got {}, {}",
             m,
@@ -1452,53 +1552,260 @@ pub fn ziv_canonical_bf16_matmul(
         }
     }
 
-    let a_leaves = ziv_build_a_leaves(a, m, k);
-    let b_leaves = ziv_build_b_col_leaves(b, k, n);
-    let c_leaves = ziv_build_c_leaves(&c_bf16, m, n);
-    let a_root = ziv_merkle_root(ZIV_A_NODE, &a_leaves);
-    let b_root = ziv_merkle_root(ZIV_B_NODE, &b_leaves);
-    let bias_root = match bias {
-        Some(bv) => ziv_merkle_root(ZIV_BIAS_NODE, &ziv_build_bias_leaves(bv)),
-        None => *blake3::hash(ZIV_BIAS_NONE_TAG).as_bytes(),
-    };
-    let c_root = ziv_merkle_root(ZIV_C_NODE, &c_leaves);
-
-    // Real O(m*k + k*n) exact Fp61 Freivalds commitment binding A, B, bias, and C.
-    let r_chal = ziv_freivalds_challenge_fp61(m, k, n, &a_root, &b_root, &bias_root, &c_root);
-    let (_, fv_leaves) = ziv_compute_freivalds_rows(a, b, bias, &c_bf16, m, k, n, &r_chal)?;
-    let freivalds_digest = ziv_merkle_root(ZIV_FV_NODE, &fv_leaves);
-
     let stats = ZivMatmulStats {
         total_entries: m * n,
         fast_path_entries,
         exact_fallback_entries,
     };
-    let cert = ZivFreivaldsRoundingCert {
-        m,
-        k,
-        n,
-        a_root,
-        b_root,
-        bias_root,
-        c_root,
-        fast_path_entries,
-        exact_fallback_entries,
-        freivalds_digest,
-    };
+    let index = ZivIndex::build(a, b, bias, &c_bf16, m, k, n, keep)?;
+    let cert = index.certificate(m, k, n, stats);
+    Ok((
+        ZivBf16MatmulOutput {
+            m,
+            k,
+            n,
+            c_bf16,
+            stats,
+            cert,
+            fallback_mask,
+        },
+        index,
+    ))
+}
 
-    Ok(ZivBf16MatmulOutput {
-        m,
-        k,
-        n,
-        c_bf16,
-        stats,
-        cert,
-        fallback_mask,
-    })
+struct ZivIndex {
+    a: ZivTree,
+    b: ZivTree,
+    bias: Option<ZivTree>,
+    c: ZivTree,
+    fv: ZivTree,
+    ab_r: Vec<u64>,
+}
+
+impl ZivIndex {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        a: &[Bf16],
+        b: &[Bf16],
+        bias: Option<&[Bf16]>,
+        c: &[Bf16],
+        m: usize,
+        k: usize,
+        n: usize,
+        keep: bool,
+    ) -> Result<Self, ZivBf16Error> {
+        let at = ZivTree::build(ZIV_A_NODE, ziv_build_a_leaves(a, m, k), keep);
+        let bt = ZivTree::build(ZIV_B_NODE, ziv_build_b_col_leaves(b, k, n), keep);
+        let ct = ZivTree::build(ZIV_C_NODE, ziv_build_c_leaves(c, m, n), keep);
+        let bias_tree = bias.map(|v| ZivTree::build(ZIV_BIAS_NODE, ziv_build_bias_leaves(v), keep));
+        let bias_root = Self::bias_root(bias_tree.as_ref());
+        let r = ziv_freivalds_challenge_fp61(m, k, n, &at.root, &bt.root, &bias_root, &ct.root);
+        let (ab_r, leaves) = ziv_compute_freivalds_rows(a, b, bias, c, m, k, n, &r)?;
+        let fv = ZivTree::build(ZIV_FV_NODE, leaves, keep);
+        Ok(Self {
+            a: at,
+            b: bt,
+            bias: bias_tree,
+            c: ct,
+            fv,
+            ab_r,
+        })
+    }
+
+    fn bias_root(tree: Option<&ZivTree>) -> [u8; 32] {
+        tree.map_or_else(|| *blake3::hash(ZIV_BIAS_NONE_TAG).as_bytes(), |t| t.root)
+    }
+
+    fn certificate(
+        &self,
+        m: usize,
+        k: usize,
+        n: usize,
+        stats: ZivMatmulStats,
+    ) -> ZivFreivaldsRoundingCert {
+        ZivFreivaldsRoundingCert {
+            m,
+            k,
+            n,
+            a_root: self.a.root,
+            b_root: self.b.root,
+            bias_root: Self::bias_root(self.bias.as_ref()),
+            c_root: self.c.root,
+            fast_path_entries: stats.fast_path_entries,
+            exact_fallback_entries: stats.exact_fallback_entries,
+            freivalds_digest: self.fv.root,
+        }
+    }
+}
+
+/// Optional prover for repeated row challenges. Immutable borrows bind every
+/// cached path to the original matrices. Retains O(m + n) hashes and m field
+/// values. Ordinary [`ziv_canonical_bf16_matmul`] retains none of them.
+pub struct ZivRowProver<'a> {
+    a: &'a [Bf16],
+    b: &'a [Bf16],
+    bias: Option<&'a [Bf16]>,
+    output: std::borrow::Cow<'a, ZivBf16MatmulOutput>,
+    index: ZivIndex,
+}
+
+impl<'a> ZivRowProver<'a> {
+    /// Build paths and row evaluations during the original matrix product.
+    pub fn matmul(
+        a: &'a [Bf16],
+        b: &'a [Bf16],
+        bias: Option<&'a [Bf16]>,
+        m: usize,
+        k: usize,
+        n: usize,
+        mode: ZivAccumMode,
+    ) -> Result<Self, ZivBf16Error> {
+        let (output, index) = ziv_matmul(a, b, bias, m, k, n, mode, true)?;
+        Ok(Self {
+            a,
+            b,
+            bias,
+            output: std::borrow::Cow::Owned(output),
+            index,
+        })
+    }
+
+    /// Recover a reusable index from a prior output. The one-time rebuild
+    /// checks every commitment and the producer's local telemetry for consistency.
+    pub fn from_output(
+        a: &'a [Bf16],
+        b: &'a [Bf16],
+        bias: Option<&'a [Bf16]>,
+        output: &'a ZivBf16MatmulOutput,
+    ) -> Result<Self, ZivBf16Error> {
+        let (m, k, n) = (output.m, output.k, output.n);
+        if !output.cert.valid_entry_count()
+            || (m, k, n) != (output.cert.m, output.cert.k, output.cert.n)
+            || m.checked_mul(k) != Some(a.len())
+            || k.checked_mul(n) != Some(b.len())
+            || m.checked_mul(n) != Some(output.c_bf16.len())
+            || bias.is_some_and(|v| v.len() != n)
+            || output.stats.total_entries != output.c_bf16.len()
+            || output.fallback_mask.len() != output.c_bf16.len()
+            || output.fallback_mask.iter().filter(|&&v| v).count()
+                != output.stats.exact_fallback_entries
+        {
+            return Err(ZivBf16Error::InvalidShape("inconsistent Ziv output".into()));
+        }
+        let index = ZivIndex::build(a, b, bias, &output.c_bf16, m, k, n, true)?;
+        if index.certificate(m, k, n, output.stats) != output.cert {
+            return Err(ZivBf16Error::CommitmentMismatch(
+                "Ziv output or operands changed".into(),
+            ));
+        }
+        Ok(Self {
+            a,
+            b,
+            bias,
+            output: std::borrow::Cow::Borrowed(output),
+            index,
+        })
+    }
+
+    pub fn output(&self) -> &ZivBf16MatmulOutput {
+        &self.output
+    }
+
+    /// Release the index without copying an owned output.
+    pub fn into_output(self) -> std::borrow::Cow<'a, ZivBf16MatmulOutput> {
+        self.output
+    }
+
+    /// Extract the challenged values and sibling hashes without computing
+    /// any new Merkle nodes or field products over the matrices.
+    pub fn open(
+        &self,
+        row_idx: usize,
+        challenged_cols: &[usize],
+    ) -> Result<ZivBf16RowOpening, ZivBf16Error> {
+        let output = self.output();
+        let (k, n) = (output.k, output.n);
+        let (a, b, bias) = (self.a, self.b, self.bias);
+        if row_idx >= output.m || challenged_cols.is_empty() {
+            return Err(ZivBf16Error::InvalidShape(
+                "invalid Ziv row challenge".into(),
+            ));
+        }
+        let a_row: Vec<Bf16> = a[row_idx * k..(row_idx + 1) * k]
+            .iter()
+            .map(|x| x.canonicalize())
+            .collect();
+        let claimed_c_row: Vec<Bf16> = output.c_bf16[row_idx * n..(row_idx + 1) * n]
+            .iter()
+            .map(|x| x.canonicalize())
+            .collect();
+        let a_row_path = self.index.a.path(row_idx);
+        let c_row_path = self.index.c.path(row_idx);
+        let freivalds_row_path = self.index.fv.path(row_idx);
+
+        let mut col_openings = Vec::with_capacity(challenged_cols.len());
+        for &col_idx in challenged_cols {
+            if col_idx >= n {
+                return Err(ZivBf16Error::InvalidShape(format!(
+                    "challenged col_idx {col_idx} >= n={n}"
+                )));
+            }
+            let mut b_col = Vec::with_capacity(k);
+            let mut exact = ExactBf16Accum::new();
+            for l in 0..k {
+                let bv = b[l * n + col_idx].canonicalize();
+                b_col.push(bv);
+                exact.add_bf16_product(a_row[l], bv)?;
+            }
+            let (bias_val, bias_path) = match (bias, &self.index.bias) {
+                (Some(bv), Some(bl)) => {
+                    let v = bv[col_idx].canonicalize();
+                    exact.add_bf16(v)?;
+                    (Some(v), bl.path(col_idx))
+                }
+                _ => (None, Vec::new()),
+            };
+            let (exact_c, is_exact_tie) = exact.round_bf16_rn_with_tie(row_idx, col_idx)?;
+            let (sigma, mantissa, exp_q) =
+                exact_c.canonical_triple().ok_or(ZivBf16Error::Overflow {
+                    row: row_idx,
+                    col: col_idx,
+                })?;
+            let b_col_path = self.index.b.path(col_idx);
+            col_openings.push(ZivBf16ColOpening {
+                col_idx,
+                b_col,
+                b_col_path,
+                bias_val,
+                bias_path,
+                witness: ZivBf16EntryWitness {
+                    bits: exact_c.to_bits(),
+                    sigma,
+                    mantissa,
+                    exp_q,
+                    is_exact_tie,
+                    fallback_triggered: output.fallback_mask[row_idx * n + col_idx],
+                },
+            });
+        }
+        Ok(ZivBf16RowOpening {
+            row_idx,
+            k,
+            n,
+            a_row,
+            a_row_path,
+            claimed_c_row,
+            c_row_path,
+            freivalds_ab_r_row: self.index.ab_r[row_idx],
+            freivalds_row_path,
+            col_openings,
+        })
+    }
 }
 
 /// Construct a compact Merkle-authenticated [`ZivBf16RowOpening`] for row `row_idx < output.m` and
 /// the requested `challenged_cols` (never cloning the full `k x n` weight matrix `B`!).
+/// For multiple challenges, prepare [`ZivRowProver`] once instead.
 pub fn open_ziv_bf16_row(
     a: &[Bf16],
     b: &[Bf16],
@@ -1507,116 +1814,15 @@ pub fn open_ziv_bf16_row(
     row_idx: usize,
     challenged_cols: &[usize],
 ) -> Result<ZivBf16RowOpening, ZivBf16Error> {
-    if row_idx >= output.m {
-        return Err(ZivBf16Error::InvalidShape(format!(
-            "row_idx {row_idx} >= m={}",
-            output.m
-        )));
-    }
-    if challenged_cols.is_empty() {
+    if row_idx >= output.m
+        || challenged_cols.is_empty()
+        || challenged_cols.iter().any(|&j| j >= output.n)
+    {
         return Err(ZivBf16Error::InvalidShape(
-            "challenged_cols must be non-empty".into(),
+            "invalid Ziv row challenge".into(),
         ));
     }
-    let m = output.m;
-    let k = output.k;
-    let n = output.n;
-    if a.len() != m.saturating_mul(k) || b.len() != k.saturating_mul(n) {
-        return Err(ZivBf16Error::InvalidShape(
-            "A/B dimensions mismatch ZivBf16MatmulOutput".into(),
-        ));
-    }
-    if let Some(bv) = bias {
-        if bv.len() != n {
-            return Err(ZivBf16Error::InvalidShape(format!(
-                "bias len {} != n={n}",
-                bv.len()
-            )));
-        }
-    }
-    let a_leaves = ziv_build_a_leaves(a, m, k);
-    let b_leaves = ziv_build_b_col_leaves(b, k, n);
-    let c_leaves = ziv_build_c_leaves(&output.c_bf16, m, n);
-    let bias_leaves = bias.map(ziv_build_bias_leaves);
-    let r_chal = ziv_freivalds_challenge_fp61(
-        m,
-        k,
-        n,
-        &output.cert.a_root,
-        &output.cert.b_root,
-        &output.cert.bias_root,
-        &output.cert.c_root,
-    );
-    let (ab_r_rows, fv_leaves) =
-        ziv_compute_freivalds_rows(a, b, bias, &output.c_bf16, m, k, n, &r_chal)?;
-
-    let a_row: Vec<Bf16> = a[row_idx * k..(row_idx + 1) * k]
-        .iter()
-        .map(|x| x.canonicalize())
-        .collect();
-    let claimed_c_row: Vec<Bf16> = output.c_bf16[row_idx * n..(row_idx + 1) * n]
-        .iter()
-        .map(|x| x.canonicalize())
-        .collect();
-    let a_row_path = ziv_merkle_prove(ZIV_A_NODE, &a_leaves, row_idx);
-    let c_row_path = ziv_merkle_prove(ZIV_C_NODE, &c_leaves, row_idx);
-    let freivalds_row_path = ziv_merkle_prove(ZIV_FV_NODE, &fv_leaves, row_idx);
-
-    let mut col_openings = Vec::with_capacity(challenged_cols.len());
-    for &col_idx in challenged_cols {
-        if col_idx >= n {
-            return Err(ZivBf16Error::InvalidShape(format!(
-                "challenged col_idx {col_idx} >= n={n}"
-            )));
-        }
-        let mut b_col = Vec::with_capacity(k);
-        let mut exact = ExactBf16Accum::new();
-        for l in 0..k {
-            let bv = b[l * n + col_idx].canonicalize();
-            b_col.push(bv);
-            exact.add_bf16_product(a_row[l], bv)?;
-        }
-        let (bias_val, bias_path) = match (bias, &bias_leaves) {
-            (Some(bv), Some(bl)) => {
-                let v = bv[col_idx].canonicalize();
-                exact.add_bf16(v)?;
-                (Some(v), ziv_merkle_prove(ZIV_BIAS_NODE, bl, col_idx))
-            }
-            _ => (None, Vec::new()),
-        };
-        let (exact_c, is_exact_tie) = exact.round_bf16_rn_with_tie(row_idx, col_idx)?;
-        let (sigma, mantissa, exp_q) = exact_c
-            .canonical_triple()
-            .ok_or(ZivBf16Error::Overflow { row: row_idx, col: col_idx })?;
-        let b_col_path = ziv_merkle_prove(ZIV_B_NODE, &b_leaves, col_idx);
-        col_openings.push(ZivBf16ColOpening {
-            col_idx,
-            b_col,
-            b_col_path,
-            bias_val,
-            bias_path,
-            witness: ZivBf16EntryWitness {
-                bits: exact_c.to_bits(),
-                sigma,
-                mantissa,
-                exp_q,
-                is_exact_tie,
-                fallback_triggered: output.fallback_mask[row_idx * n + col_idx],
-            },
-        });
-    }
-    Ok(ZivBf16RowOpening {
-        row_idx,
-        k,
-        n,
-        a_row,
-        a_row_path,
-        claimed_c_row,
-        c_row_path,
-        freivalds_ab_r_row: ab_r_rows[row_idx],
-        freivalds_row_path,
-        col_openings,
-    })
+    ZivRowProver::from_output(a, b, bias, output)?.open(row_idx, challenged_cols)
 }
 
 /// Bit-deterministic verifier for cross-hardware GPU disputes: authenticates `a_row` against
@@ -1624,12 +1830,14 @@ pub fn open_ziv_bf16_row(
 /// `cert.freivalds_digest`, and each challenged `b_col` / `bias_val` against `cert.b_root` /
 /// `cert.bias_root`, then recomputes `CR_bf16(A[row,:], B[:,col], bias[col])` with the exact
 /// 640-bit integer-mantissa superaccumulator requiring **0-ULP bit equality**!
+/// The mode-specific fallback flag and aggregate counts are reported telemetry.
+/// This checks the total number of entries and makes no claim about execution time
+/// or the frequency of the producer's fast path.
 pub fn verify_ziv_bf16_row_opening(
     opening: &ZivBf16RowOpening,
     cert: &ZivFreivaldsRoundingCert,
 ) -> Result<(), ZivBf16Error> {
-    if cert.m == 0
-        || cert.n == 0
+    if !cert.valid_entry_count()
         || opening.row_idx >= cert.m
         || opening.k != cert.k
         || opening.n != cert.n
@@ -1641,7 +1849,6 @@ pub fn verify_ziv_bf16_row_opening(
             "row opening dimensions mismatch certificate".into(),
         ));
     }
-    let _ = commit_bf16_slice(ZIV_A_ROW_LEAF, &opening.a_row); // ensures helper stays canonicalized
 
     // 1. Authenticate `a_row` against `cert.a_root` (prevents input forgery).
     let a_leaf = ziv_hash_indexed_bf16_slice(ZIV_A_ROW_LEAF, opening.row_idx, &opening.a_row);
@@ -1830,34 +2037,24 @@ impl ProveMode {
 
 /// Convert `logits` into cross-platform bit-exact non-negative integer probabilities `probs[0..V]`
 /// (`sum < 2^62`) for `ProbMerkleSumTree` using strictly portable [`exp`] (zero `libm`).
+/// A nonfinite maximum gets a single mass at the first winning index.
+/// Only an all-NaN vector falls back to index zero without a winner.
 pub fn quantize_logits_to_vrf_probs(logits: &[f32], temperature_q16: u32) -> Result<Vec<u64>, String> {
     if logits.is_empty() {
         return Err("empty logits vector".into());
     }
     const MASS_SCALE: f64 = 4_294_967_296.0; // 2^32
-    if temperature_q16 == 0 {
-        let (best_idx, _) = bonsai_model::fast_lm_head::argmax_f32_fast(logits);
+    // Greedy and degenerate distributions share the model's tie and NaN rules.
+    // In particular, -infinity is a valid candidate after a leading NaN.
+    let (winner, maximum) = bonsai_model::fast_lm_head::argmax_f32_fast(logits);
+    let best_idx = winner as usize;
+    if temperature_q16 == 0 || !maximum.is_finite() {
         let mut probs = vec![0u64; logits.len()];
-        probs[best_idx as usize] = 1u64 << 32;
+        probs[best_idx] = 1u64 << 32;
         return Ok(probs);
     }
+    let max_logit = f64::from(maximum);
     let temp = f64::from(temperature_q16) * f64::from_bits(0x3ef0_0000_0000_0000); // * 2^-16 exact
-    let mut max_logit = f64::NEG_INFINITY;
-    let mut best_idx = 0usize;
-    for (i, &l) in logits.iter().enumerate() {
-        if !l.is_nan() {
-            let lf = f64::from(l);
-            if lf > max_logit {
-                max_logit = lf;
-                best_idx = i;
-            }
-        }
-    }
-    if !max_logit.is_finite() {
-        let mut probs = vec![0u64; logits.len()];
-        probs[0] = 1u64 << 32;
-        return Ok(probs);
-    }
     let mut weights = Vec::with_capacity(logits.len());
     let mut sum_w = 0.0f64;
     for &l in logits {
@@ -2842,11 +3039,8 @@ pub fn verify_stapled_spot_check(
         });
     }
     if let Some(ref zc) = bundle.ziv_cert {
-        if zc.m == 0
+        if !zc.valid_entry_count()
             || zc.k == 0
-            || zc.n == 0
-            || zc.fast_path_entries.saturating_add(zc.exact_fallback_entries)
-                != zc.m.saturating_mul(zc.n)
             || zc.a_root == [0u8; 32]
             || zc.b_root == [0u8; 32]
             || zc.c_root == [0u8; 32]
@@ -3219,6 +3413,124 @@ mod tests {
                 probs[i]
             );
         }
+    }
+
+    #[test]
+    fn vrf_nonfinite_maxima_match_canonical_sampler() {
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        for (logits, expected) in [
+            ([0.0, inf], 1),
+            ([inf, inf], 0),
+            ([nan, -inf], 1),
+            ([-inf, -inf], 0),
+            ([nan, inf], 1),
+            ([nan, nan], 0),
+        ] {
+            for temperature in [0, 1, 65536, u32::MAX] {
+                let mass = quantize_logits_to_vrf_probs(&logits, temperature).unwrap();
+                assert_eq!(mass[expected], 1 << 32);
+                assert_eq!(mass[1 - expected], 0);
+                assert_eq!(
+                    sample_verifiable_token(&logits, &[7; 32], 0, temperature),
+                    expected as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ziv_exact_field_table_matches_all_bf16_encodings() {
+        use dsig_field::Fp;
+        for bits in 0..=u16::MAX {
+            let x = Bf16(bits);
+            let expected = x.canonical_triple().map(|(sign, m, q)| {
+                let scale = if q >= 133 {
+                    Fp::new(2).pow(u64::from(q - 133))
+                } else {
+                    Fp::INV_2.pow(u64::from(133 - q))
+                };
+                let value = Fp::new(u64::from(m)) * scale;
+                if sign < 0 {
+                    -value
+                } else {
+                    value
+                }
+            });
+            assert_eq!(bf16_to_exact_fp61(x), expected, "bits {bits:04x}");
+        }
+    }
+
+    #[test]
+    fn ziv_cached_openings_match_padded_tree_and_skip_full_passes() {
+        let (m, k, n) = (5, 3, 67);
+        let make = |len| {
+            (0..len)
+                .map(|i| Bf16(0x3d00 + (i * 37 % 512) as u16))
+                .collect::<Vec<_>>()
+        };
+        let (a, b, bias) = (make(m * k), make(k * n), make(n));
+        for bias in [None, Some(&bias[..])] {
+            let mode = ZivAccumMode::F32Pairwise;
+            let plain = ziv_canonical_bf16_matmul(&a, &b, bias, m, k, n, mode).unwrap();
+            let count = || ZIV_FULL_PASSES.with(|v| v.get());
+            let before = count();
+            let prover = ZivRowProver::matmul(&a, &b, bias, m, k, n, mode).unwrap();
+            assert_eq!(count(), before + 1);
+            assert_eq!(prover.output(), &plain);
+            let restored = ZivRowProver::from_output(&a, &b, bias, &plain).unwrap();
+            let b_leaves = ziv_build_b_col_leaves(&b, k, n);
+            assert_eq!(plain.cert.b_root, ziv_merkle_root(ZIV_B_NODE, &b_leaves));
+            for row in 0..m {
+                let opening = prover.open(row, &[66, 0, 33]).unwrap();
+                assert_eq!(opening, restored.open(row, &[66, 0, 33]).unwrap());
+                for col in &opening.col_openings {
+                    assert_eq!(
+                        col.b_col_path,
+                        ziv_merkle_prove(ZIV_B_NODE, &b_leaves, col.col_idx)
+                    );
+                }
+                verify_ziv_bf16_row_opening(&opening, &plain.cert).unwrap();
+            }
+            assert_eq!(
+                count(),
+                before + 2,
+                "opening must reuse the committed row values"
+            );
+            assert_eq!(
+                prover.open(4, &[1]).unwrap(),
+                open_ziv_bf16_row(&a, &b, bias, &plain, 4, &[1]).unwrap()
+            );
+            assert!(prover.open(m, &[0]).is_err());
+            assert!(prover.open(0, &[]).is_err());
+            assert!(prover.open(0, &[n]).is_err());
+            let mut wrong_b = b.clone();
+            wrong_b[0] = Bf16::ZERO;
+            assert!(ZivRowProver::from_output(&a, &wrong_b, bias, &plain).is_err());
+        }
+    }
+
+    #[test]
+    fn ziv_telemetry_is_local_and_totals_must_be_consistent() {
+        let input = [Bf16::ONE];
+        let out =
+            ziv_canonical_bf16_matmul(&input, &input, None, 1, 1, 1, ZivAccumMode::F64).unwrap();
+        let mut opening = open_ziv_bf16_row(&input, &input, None, &out, 0, &[0]).unwrap();
+        // Arithmetic is independently authenticated. Execution telemetry
+        // can differ across accumulation modes for the very same result.
+        opening.col_openings[0].witness.fallback_triggered ^= true;
+        verify_ziv_bf16_row_opening(&opening, &out.cert).unwrap();
+        let mut bad = out.clone();
+        bad.cert.exact_fallback_entries = usize::MAX;
+        assert!(verify_ziv_bf16_row_opening(&opening, &bad.cert).is_err());
+        bad = out.clone();
+        bad.fallback_mask[0] ^= true;
+        assert!(ZivRowProver::from_output(&input, &input, None, &bad).is_err());
+        bad = out;
+        std::mem::swap(
+            &mut bad.cert.fast_path_entries,
+            &mut bad.cert.exact_fallback_entries,
+        );
+        assert!(ZivRowProver::from_output(&input, &input, None, &bad).is_err());
     }
 
     #[test]

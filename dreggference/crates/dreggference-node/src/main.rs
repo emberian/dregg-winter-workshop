@@ -131,7 +131,7 @@ ON-CHAIN ADMIN, PREFLIGHT, USERVAULT/PAYCHANNEL & DRGTAB01 ESCROWS:
   open-channel           Open a PayChannel PDA (DRGPCHN1) backed by Merkle PayWord ticks against a UserVault
                          (--keypair KP --vault PDA --payee PUBKEY --cap-ticks N --unit-price ATOMS
                           [--log2-len 6] [--log2-chains 6] [--split-recipient PUBKEY --split-bps N]
-                          --session-out FILE)
+                          --session-out FILE [--resume-open])
   settle-channel         Settle N Merkle PayWord ticks of a PayChannel in 1 tx (--keypair KP --channel-session FILE
                          --ticks N [--release])
   close-vault            Close an empty-channel UserVault PDA and reclaim free balance + rent
@@ -140,7 +140,9 @@ ON-CHAIN ADMIN, PREFLIGHT, USERVAULT/PAYCHANNEL & DRGTAB01 ESCROWS:
                          --mint) and write the payer session file (--keypair KP --worker PUBKEY --model-id ID
                          --max-ticks N --unit-price ATOMS --expiry-slots N [--claim-grace-slots N]
                          [--mint MINT [--payer-token ACCOUNT] --decimals D] [--payer-pq-root HEX]
-                         --session-out FILE)
+                         --session-out FILE [--resume-open])
+                         For an uncertain open-tab or open-channel, repeat the original command
+                         with --resume-open. The stored terms and absolute expiry stay fixed.
   expire-tab             Refund an expired escrow to its payer: INITIATE_TAB_EXPIRY, then FINALIZE_TAB_EXPIRY
                          once the public window has elapsed (--keypair KP --tab PDA [--payer-token ACCOUNT])
   claim-tab              Land a PayWord voucher as CLAIM_PQ_TAB_TICKS checkpoints; funds go to the escrow's
@@ -182,6 +184,8 @@ NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
                          [--defense-cache-capacity N >= 4096] [--court-id ID] [--court-poll-secs N]
                          [--min-unit-price ATOMS] [--min-claim-payout ATOMS] [--claim-sweep-secs N]
                          [--claim-expiry-margin-slots N] [--admin-token-file FILE])
+                         --stapled-gguf FILE attaches chat. Paid workers require --allow-unbilled-chat
+                         to serve chat without charging a tab.
                          Answers every Dispute58 case against --keypair from its retained defenses
                          (court from --court-id or the on-chain ProtocolConfig) and claims its escrows.
                          --signer-socket PATH [--signer-uid UID] [--worker-journal FILE] instead of the
@@ -210,7 +214,8 @@ NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
                          be bound to the escrow model's on-chain w_mat_root; otherwise the query is refused.
                          --security 80|128 pins the exact StreamReinsPIRe profile (default 80).
                          This buys a direct encrypted matrix answer over DRGBIN01 with wavefront
-                         KSK pre-staging and b*-only downlink. For local BSGS or stapled generation,
+                         KSK pre-staging and b*-only downlink. Staged keys remain in the worker's
+                         bounded cache until replacement or LRU eviction. For BSGS or stapled generation,
                          use bonsai-infer --in-process-dev.
 "#
     );
@@ -972,6 +977,87 @@ struct BuiltRegisterModel {
     registry_only: bool,
 }
 
+struct MatrixRoots {
+    ptq1: [u8; 32],
+    w: [u8; 32],
+    h: [u8; 32],
+}
+
+// Registration and serving must use the same ordering and dimensions. The
+// manifest helper also handles the single-matrix, bare-root convention.
+fn matrix_roots(
+    workers: &[Ptq1MatrixWorker],
+    h_params: Option<(&StreamParams, &[u8; 32])>,
+) -> Result<MatrixRoots, String> {
+    let mut tiles = Vec::with_capacity(workers.len());
+    let mut columns = Vec::with_capacity(workers.len());
+    let mut masks = Vec::new();
+    for (i, w) in workers.iter().enumerate() {
+        let entry = ManifestEntry {
+            matrix_idx: u32::try_from(i).map_err(|_| "too many matrices")?,
+            dim_k: w.k_cols,
+            dim_n: w.n_cols,
+            matrix_ptq1_root: w.weight_root().map_err(|e| e.to_string())?,
+        };
+        tiles.push(entry);
+        let (root, _) = w_matrix_root_from_ptq1_tiles(
+            w.weight_tiles(), w.k_cols as usize, w.n_cols as usize,
+        ).map_err(|e| e.to_string())?;
+        columns.push(ManifestEntry { matrix_ptq1_root: root, ..entry });
+        if let Some((params, crs)) = h_params {
+            let iw = w.to_int_weight(&format!("ptq1-layer-{i}")).map_err(|e| e.to_string())?;
+            let (h, _) = dark_pouw::stream_reinspire::h_matrix_root_ntt(params, crs, i as u64, &iw)
+                .map_err(|e| format!("matrix {i} packing commitment: {e:?}"))?;
+            masks.push(ManifestEntry { matrix_ptq1_root: h, ..entry });
+        }
+    }
+    Ok(MatrixRoots {
+        ptq1: manifest_root(sha256, &tiles).ok_or("invalid PTQ1 manifest")?,
+        w: manifest_root(sha256, &columns).ok_or("invalid Dispute58 W manifest")?,
+        h: if masks.is_empty() { [0; 32] } else {
+            manifest_root(sha256, &masks).ok_or("invalid Dispute58 H manifest")?
+        },
+    })
+}
+
+fn verify_served_matrices(
+    model: &ModelRecord,
+    workers: &[Ptq1MatrixWorker],
+    params: &StreamParams,
+    crs: &[u8; 32],
+) -> Result<(), String> {
+    let first = workers.first().ok_or("no matrices")?;
+    if workers.len() != model.num_layers as usize
+        || (model.dim_k, model.dim_n) != (first.k_cols, first.n_cols)
+    {
+        return Err("matrix count or first matrix dimensions disagree with registration".into());
+    }
+    let has_h = model.h_mat_root != [0; 32];
+    let case_a_len = if has_h { params.ell * params.n } else { 0 };
+    if model.case_a_len as usize != case_a_len {
+        return Err("registered Case A length disagrees with serving parameters".into());
+    }
+    let roots = matrix_roots(workers, has_h.then_some((params, crs)))?;
+    if roots.ptq1 != model.ptq1_merkle_root || roots.w != model.w_mat_root || roots.h != model.h_mat_root {
+        return Err("ordered matrix commitments disagree with PTQ1 or Dispute58 registration".into());
+    }
+    // Having authenticated the ordered roster, check each tile under its
+    // matrix root. A manifest root cannot substitute for a tile tree root.
+    for (i, w) in workers.iter().enumerate() {
+        let entry = ModelRecord {
+            num_layers: 1,
+            dim_k: w.k_cols,
+            dim_n: w.n_cols,
+            ptq1_merkle_root: w.weight_root().map_err(|e| e.to_string())?,
+            ..*model
+        };
+        dreggference_node::admissibility::ModelAdmissibilityGate::strict()
+            .check_with_weights(&entry, Some(w))
+            .map_err(|e| format!("matrix {i}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn build_register_model_instruction(
     program_id: Address,
     registrar: Address,
@@ -986,8 +1072,8 @@ fn build_register_model_instruction(
     let mut scale_mode: u8 = 0;
     let mut scale_shift_s: i8 = 0;
     let mut dim_m: u32 = 1;
-    let mut dim_k: u32 = 5120;
-    let mut dim_n: u32 = 128;
+    let mut requested_k: Option<u32> = None;
+    let mut requested_n: Option<u32> = None;
     let mut num_layers: u32 = 1;
     let mut num_layers_explicit = false;
     let mut creator: Option<Address> = None;
@@ -1059,8 +1145,8 @@ fn build_register_model_instruction(
             }
             "--registry-only" => registry_only = true,
             "--dim-m" => dim_m = p.take_val("--dim-m")?.parse().map_err(|e| format!("{e}"))?,
-            "--dim-k" => dim_k = p.take_val("--dim-k")?.parse().map_err(|e| format!("{e}"))?,
-            "--dim-n" => dim_n = p.take_val("--dim-n")?.parse().map_err(|e| format!("{e}"))?,
+            "--dim-k" => requested_k = Some(p.take_val("--dim-k")?.parse().map_err(|e| format!("{e}"))?),
+            "--dim-n" => requested_n = Some(p.take_val("--dim-n")?.parse().map_err(|e| format!("{e}"))?),
             "--num-layers" => {
                 num_layers = p.take_val("--num-layers")?.parse().map_err(|e| format!("{e}"))?;
                 num_layers_explicit = true;
@@ -1079,6 +1165,8 @@ fn build_register_model_instruction(
         );
     }
 
+    let mut dim_k = requested_k.unwrap_or(DEFAULT_DIM_K as u32);
+    let mut dim_n = requested_n.unwrap_or(128);
     let creator_addr = creator.unwrap_or(registrar);
     if registry_only {
         let ptq1_merkle_root = merkle_root.ok_or("missing --merkle-root-hex")?;
@@ -1129,54 +1217,18 @@ fn build_register_model_instruction(
             ));
         }
         num_layers = count;
-        if workers.len() == 1 {
-            let w = &workers[0];
-            dim_k = w.k_cols;
-            dim_n = w.n_cols;
-            let (w_root, _) = w_matrix_root_from_ptq1_tiles(
-                w.weight_tiles(),
-                w.k_cols as usize,
-                w.n_cols as usize,
-            )
-            .map_err(|e| e.to_string())?;
-            derived_w_mat_root = Some(w_root);
-            if merkle_root.is_none() {
-                merkle_root = Some(w.weight_root().map_err(|e| e.to_string())?);
-            }
-        } else {
-            let mut w_entries = Vec::with_capacity(workers.len());
-            let mut ptq1_entries = Vec::with_capacity(workers.len());
-            for (i, w) in workers.iter().enumerate() {
-                let (w_root, _) = w_matrix_root_from_ptq1_tiles(
-                    w.weight_tiles(),
-                    w.k_cols as usize,
-                    w.n_cols as usize,
-                )
-                .map_err(|e| e.to_string())?;
-                w_entries.push(ManifestEntry {
-                    matrix_idx: i as u32,
-                    dim_k: w.k_cols,
-                    dim_n: w.n_cols,
-                    matrix_ptq1_root: w_root,
-                });
-                ptq1_entries.push(ManifestEntry {
-                    matrix_idx: i as u32,
-                    dim_k: w.k_cols,
-                    dim_n: w.n_cols,
-                    matrix_ptq1_root: w.weight_root().map_err(|e| e.to_string())?,
-                });
-            }
-            derived_w_mat_root = Some(
-                manifest_root(sha256, &w_entries)
-                    .ok_or("failed to compute Dispute58 w_mat_root manifest")?,
-            );
-            if merkle_root.is_none() {
-                merkle_root = Some(
-                    manifest_root(sha256, &ptq1_entries)
-                        .ok_or("failed to compute PTQ1 ModelManifest root")?,
-                );
-            }
+        // A heterogeneous manifest's public base dimensions name entry zero.
+        dim_k = workers[0].k_cols;
+        dim_n = workers[0].n_cols;
+        if requested_k.is_some_and(|k| k != dim_k) || requested_n.is_some_and(|n| n != dim_n) {
+            return Err(format!("--dim-k/--dim-n disagree with first matrix {dim_k}x{dim_n}"));
         }
+        let roots = matrix_roots(&workers, None)?;
+        if merkle_root.is_some_and(|root| root != roots.ptq1) {
+            return Err("--merkle-root-hex disagrees with the ordered PTQ1 matrices".into());
+        }
+        merkle_root = Some(roots.ptq1);
+        derived_w_mat_root = Some(roots.w);
     }
 
     if let Some(path) = dsketch_path {
@@ -1801,7 +1853,7 @@ fn cmd_preflight(
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PayChannelSessionFile {
     program_id: String,
     vault: String,
@@ -1907,6 +1959,21 @@ fn cmd_open_vault(
     Ok(())
 }
 
+fn channel_matches(channel: &PayChannel, terms: &ChannelTerms) -> bool {
+    *terms == ChannelTerms {
+        channel_id: channel.channel_id,
+        payee: channel.payee,
+        seg_root: channel.seg_root,
+        release_commit: channel.release_commit,
+        split_recipient: channel.split_recipient,
+        unit_price: channel.unit_price,
+        cap_ticks: channel.cap_ticks,
+        split_bps: channel.split_bps,
+        log2_len: channel.log2_len,
+        log2_chains: channel.log2_chains,
+    }
+}
+
 fn cmd_open_channel(
     rpc: &mut RpcChainClient,
     program_id: Address,
@@ -1922,6 +1989,7 @@ fn cmd_open_channel(
     let mut split_recipient: Option<Address> = None;
     let mut split_bps: u16 = 0;
     let mut session_out: Option<PathBuf> = None;
+    let mut resume_open = false;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
@@ -1947,6 +2015,7 @@ fn cmd_open_channel(
             "--split-bps" => {
                 split_bps = p.take_val("--split-bps")?.parse().map_err(|e| format!("{e}"))?
             }
+            "--resume-open" => resume_open = true,
             "--session-out" => session_out = Some(PathBuf::from(p.take_val("--session-out")?)),
             other => return Err(format!("unknown flag for open-channel: {other}")),
         }
@@ -1959,27 +2028,40 @@ fn cmd_open_channel(
     let cap_ticks = cap_ticks.ok_or("missing --cap-ticks N")?;
     let unit_price = unit_price.ok_or("missing --unit-price ATOMS")?;
     let session_out = session_out.ok_or("missing --session-out FILE")?;
-    if session_out.exists() {
+    if !resume_open && session_out.exists() {
         return Err(format!(
             "{} exists: refusing to overwrite an existing PayChannel session file",
             session_out.display()
         ));
     }
 
-    // A vault opens channel ids in increasing order: take the next one above its last.
-    let mut id_entropy = [0u8; 24];
-    OsRng.fill_bytes(&mut id_entropy);
-    let channel_id = rpc
-        .get_account_data(&vault)
-        .map_err(|e| e.to_string())?
-        .and_then(|d| UserVault::unpack(&d))
-        .ok_or_else(|| format!("UserVault {vault} missing on chain"))?
-        .next_channel_id(&id_entropy)
-        .map_err(|e| format!("next_channel_id: {e:?}"))?;
+    let info = rpc.get_account_info(&vault).map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("UserVault {vault} missing on chain"))?;
+    let mut vault_state = UserVault::unpack(&info.data).ok_or("invalid UserVault")?;
+    if info.owner != program_id || vault_state.owner != kp.pubkey().to_bytes()
+        || vault_state.settle_dom != program_id.to_bytes()
+    {
+        return Err("vault program or owner mismatch".into());
+    }
+    let saved: Option<PayChannelSessionFile> = if resume_open {
+        let raw = Zeroizing::new(std::fs::read(&session_out).map_err(|e| e.to_string())?);
+        Some(serde_json::from_slice(&raw).map_err(|e| format!("invalid session: {e}"))?)
+    } else {
+        None
+    };
     let mut pay_seed = Zeroizing::new([0u8; 32]);
     let mut release_secret = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(&mut *pay_seed);
-    OsRng.fill_bytes(&mut *release_secret);
+    let channel_id = if let Some(ref prior) = saved {
+        *pay_seed = parse_hex_fixed::<32>(&prior.pay_seed_hex, "pay_seed")?;
+        *release_secret = parse_hex_fixed::<32>(&prior.release_secret_hex, "release_secret")?;
+        parse_hex_fixed::<32>(&prior.channel_id_hex, "channel_id")?
+    } else {
+        let mut id_entropy = [0u8; 24];
+        OsRng.fill_bytes(&mut id_entropy);
+        OsRng.fill_bytes(&mut *pay_seed);
+        OsRng.fill_bytes(&mut *release_secret);
+        vault_state.next_channel_id(&id_entropy).map_err(|e| format!("next_channel_id: {e:?}"))?
+    };
 
     let settle_dom = *program_id.as_array();
     let vault_id = *vault.as_array();
@@ -2023,22 +2105,43 @@ fn cmd_open_channel(
         split_recipient: split_recipient.map(|a| a.to_string()),
         split_bps,
     };
-    let session_json =
-        Zeroizing::new(serde_json::to_vec_pretty(&session).map_err(|e| e.to_string())?);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    if let Some(prior) = saved {
+        if prior != session {
+            return Err("saved PayChannel does not match requested terms or address".into());
+        }
+        if let Some(info) = rpc.get_account_info(&channel).map_err(|e| e.to_string())? {
+            let existing = PayChannel::unpack(&info.data).ok_or("invalid PayChannel")?;
+            if info.owner != program_id || !channel_matches(&existing, &terms) {
+                return Err("PayChannel PDA is occupied by incompatible terms".into());
+            }
+            println!("open-channel already landed | channel={channel} settled_tick={}", existing.settled_tick);
+            return Ok(());
+        }
     }
-    let mut f = opts
-        .open(&session_out)
-        .map_err(|e| format!("{}: {e}", session_out.display()))?;
-    f.write_all(&session_json)
-        .map_err(|e| format!("{}: {e}", session_out.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("{}: {e}", session_out.display()))?;
+    // Refuse a closed or superseded ID even if its PDA is now empty.
+    let bump = pay_channel_pda(&program_id, &vault, &channel_id).1;
+    vault_state.open_channel(&terms, bump).map_err(|e| format!("cannot open channel: {e:?}"))?;
+    if !resume_open {
+        let session_json =
+            Zeroizing::new(serde_json::to_vec_pretty(&session).map_err(|e| e.to_string())?);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&session_out)
+            .map_err(|e| format!("{}: {e}", session_out.display()))?;
+        f.write_all(&session_json)
+            .map_err(|e| format!("{}: {e}", session_out.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("{}: {e}", session_out.display()))?;
+        let parent = session_out.parent().filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::File::open(parent).and_then(|d| d.sync_all()).map_err(|e| e.to_string())?;
+    }
 
     let tx = rpc
         .send_and_confirm(
@@ -2046,7 +2149,7 @@ fn cmd_open_channel(
             &kp,
             &[&kp],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("OPEN_PAY_CHANNEL outcome uncertain ({e}); retry with --resume-open"))?;
     println!(
         "open-channel OK | channel={channel} vault={vault} payee={payee} cap_ticks={cap_ticks} unit_price={unit_price} channel_id={} session={} sig={} cu={}",
         hex_of(&channel_id),
@@ -2277,6 +2380,45 @@ fn cmd_close_vault(
     Ok(())
 }
 
+/// Return the original instruction only when the saved payer-funded opening
+/// is unused, still admissible and absent at its canonical address.
+fn tab_open_retry(
+    session: &PqTabPayer,
+    account: Option<&dreggference_node::chain::AccountInfoSummary>,
+    now: u64,
+) -> Result<Option<solana_instruction::Instruction>, String> {
+    use dreggference_sdk::pq_tab::{pq_tab_pda, pq_tab_vault_pda};
+    let ix = session.open_ix().ok_or("cannot reopen a pool-funded tab")?;
+    let a = session.open_args();
+    let (tab, bump) = pq_tab_pda(&session.program(), &session.payer(), &a.nonce);
+    let (mint, vault_bump) = session.token().map_or((NATIVE_SOL_MINT, 0), |(token, _)| {
+        (token.mint.to_bytes(), pq_tab_vault_pda(&session.program(), &tab).1)
+    });
+    if let Some(info) = account {
+        let landed = TabEscrow::unpack(&info.data).ok_or("invalid escrow at saved PDA")?;
+        let mut expected = TabEscrow::opened(
+            sha256, tab.as_array(), session.payer().to_bytes(), session.worker().to_bytes(),
+            a, mint, bump, vault_bump,
+        );
+        // These fields may progress after landing. The opening is immutable.
+        expected.settled_tick = landed.settled_tick;
+        expected.last_preimage = landed.last_preimage;
+        expected.expiry_initiated_slot = landed.expiry_initiated_slot;
+        expected.status = landed.status;
+        if info.owner != session.program() || landed != expected {
+            return Err("escrow PDA is occupied by incompatible terms".into());
+        }
+        return Ok(None);
+    }
+    if session.released_ticks() != 0 || session.accepted_fee() != 0
+        || session.next_seq() != 1 || session.qauth_next_seq() != 1
+    {
+        return Err("refusing to reopen a used escrow session".into());
+    }
+    a.validate(now, &mint).map_err(|e| format!("saved escrow no longer admissible: {e:?}"))?;
+    Ok(Some(ix))
+}
+
 fn cmd_open_tab(
     rpc: &mut RpcChainClient,
     program_id: Address,
@@ -2293,6 +2435,7 @@ fn cmd_open_tab(
     let mut payer_token: Option<Address> = None;
     let mut decimals: Option<u8> = None;
     let mut session_out: Option<PathBuf> = None;
+    let mut resume_open = false;
     let mut payer_pq_root_hex: Option<String> = None;
 
     while let Some(flag) = p.next() {
@@ -2321,6 +2464,7 @@ fn cmd_open_tab(
             "--decimals" => {
                 decimals = Some(p.take_val("--decimals")?.parse().map_err(|e| format!("{e}"))?)
             }
+            "--resume-open" => resume_open = true,
             "--session-out" => session_out = Some(PathBuf::from(p.take_val("--session-out")?)),
             "--payer-pq-root" => payer_pq_root_hex = Some(p.take_val("--payer-pq-root")?),
             other => return Err(format!("unknown flag for open-tab: {other}")),
@@ -2331,7 +2475,7 @@ fn cmd_open_tab(
         .map_err(|e| e.to_string())?;
     let worker = worker_pk.ok_or("missing --worker")?;
     let session_out = session_out.ok_or("missing --session-out FILE")?;
-    if session_out.exists() {
+    if !resume_open && session_out.exists() {
         return Err(format!(
             "{} exists: a session file holds the secret PayWord seed of a funded escrow and is never overwritten",
             session_out.display()
@@ -2358,6 +2502,35 @@ fn cmd_open_tab(
         (Some(_), Some(d)) => d,
         (Some(_), None) => return Err("a token escrow needs --decimals (the mint's decimals)".into()),
     };
+
+    if resume_open {
+        // Resume the fixed absolute expiry. Reapplying the relative duration
+        // would silently authorize a different lease on every retry.
+        let session = PqTabPayer::resume(&session_out).map_err(|e| e.to_string())?;
+        let args = session.open_args();
+        let now = rpc.get_slot().map_err(|e| e.to_string())?;
+        let requested_root = payer_pq_root_hex.as_deref()
+            .map(|h| parse_hex_fixed::<32>(h, "payer-pq-root")).transpose()?;
+        if session.program() != program_id || session.payer() != kp.pubkey()
+            || session.worker() != worker || session.token() != token
+            || args.model_id != model_id || Some(args.max_ticks) != max_ticks
+            || Some(args.unit_price) != unit_price || args.payment_decimals != payment_decimals
+            || args.claim_grace_slots != claim_grace_slots
+            || requested_root.is_some_and(|root| root != args.payer_pq_root)
+            || args.expiry_slot > now.saturating_add(expiry_slots.ok_or("missing --expiry-slots")?)
+        {
+            return Err("saved escrow does not match the requested funding terms".into());
+        }
+        let account = rpc.get_account_info(&session.tab()).map_err(|e| e.to_string())?;
+        if let Some(ix) = tab_open_retry(&session, account.as_ref(), now)? {
+            let tx = rpc.send_and_confirm(&[ix], &kp, &[&kp])
+                .map_err(|e| format!("OPEN_PQ_TAB outcome uncertain ({e}); retry with --resume-open"))?;
+            println!("open-tab resumed | tab={} sig={} cu={}", session.tab(), tx.signature, tx.compute_units);
+        } else {
+            println!("open-tab already landed | tab={} expiry_slot={}", session.tab(), args.expiry_slot);
+        }
+        return Ok(());
+    }
 
     // The escrow commits to the worker's Ed448 operator identity registered on chain.
     let node_id = rpc
@@ -2400,13 +2573,15 @@ fn cmd_open_tab(
         model_id,
         payment_decimals,
     };
-    // The session file (secret seed) is on disk before the escrow is funded.
+    // Validate before creating a durable session for an impossible opening.
     let session = PqTabPayer::new(program_id, &kp.pubkey(), worker, terms, token, pay_seed)
-        .and_then(|s| s.persist_to(&session_out))
         .map_err(|e| e.to_string())?;
+    let mint_id = mint.map(|m| m.to_bytes()).unwrap_or(NATIVE_SOL_MINT);
+    session.open_args().validate(now, &mint_id).map_err(|e| format!("invalid tab: {e:?}"))?;
+    let session = session.persist_to(&session_out).map_err(|e| e.to_string())?;
     let tx = rpc
         .send_and_confirm(&[session.open_ix().expect("payer-funded session")], &kp, &[&kp])
-        .map_err(|e| format!("OPEN_PQ_TAB failed ({e}); {} holds an unfunded session", session_out.display()))?;
+        .map_err(|e| format!("OPEN_PQ_TAB outcome uncertain ({e}); retry with --resume-open using {}", session_out.display()))?;
     println!(
         "open-tab OK | tab={} worker={} model={} mint={} max_ticks={} unit_price={} deposit={} expiry_slot={} session={} sig={} cu={}",
         session.tab(),
@@ -2571,7 +2746,7 @@ fn verify_decrypt_and_pay_direct_reply(
         format!("prompt {seq} payment binding rejected (0 ticks released): {e}")
     })?;
 
-    let ticks = payer.pay(accepted_fee).map_err(|e| e.to_string())?;
+    let ticks = payer.pay_at(seq, accepted_fee).map_err(|e| e.to_string())?;
     Ok((clear, ticks))
 }
 
@@ -2868,6 +3043,7 @@ fn cmd_serve(
     let mut worker_journal: Option<PathBuf> = None;
     let mut raa_pir_rows: Vec<usize> = Vec::new();
     let mut stapled_gguf: Option<PathBuf> = None;
+    let mut allow_unbilled_chat = false;
     let mut stapled_model_name: Option<String> = None;
 
     while let Some(flag) = p.next() {
@@ -2995,6 +3171,7 @@ fn cmd_serve(
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--allow-unbilled-chat" => allow_unbilled_chat = true,
             "--stapled-gguf" => stapled_gguf = Some(PathBuf::from(p.take_val("--stapled-gguf")?)),
             "--stapled-model-name" => stapled_model_name = Some(p.take_val("--stapled-model-name")?),
             other => return Err(format!("unknown flag for serve/defend: {other}")),
@@ -3054,9 +3231,11 @@ fn cmd_serve(
         &weights_path.ok_or("missing --weights")?,
     )
     .map_err(|e| e.to_string())?;
-    // Serve only a registered model that declares `block_admissible` and whose on-chain PTQ1
-    // Merkle root is exactly these weights, every tile of which passes the rank/Kronecker check:
-    // a worker bonded on an inadmissible or different model signs receipts it cannot defend.
+    let mut workers = Vec::with_capacity(1 + extra_specs.len());
+    workers.push(weights);
+    for (mk, mn, mp) in extra_specs {
+        workers.push(Ptq1MatrixWorker::from_mmap(max_rows, mk, mn, &mp).map_err(|e| e.to_string())?);
+    }
     if allow_unregistered_model {
         eprintln!("WARNING: --allow-unregistered-model: serving weights with no admissible on-chain model record");
     } else {
@@ -3064,17 +3243,15 @@ fn cmd_serve(
             .map_err(|e| e.to_string())?
             .fetch_model(&program_id, model_id)
             .map_err(|e| format!("model {model_id} is not readable on chain: {e}"))?;
-        dreggference_node::admissibility::ModelAdmissibilityGate::strict()
-            .check_with_weights(&model, Some(&weights))
+        let params = test_ring_n.map(StreamParams::insecure_test)
+            .unwrap_or_else(|| security.stream_profile().params());
+        let crs = derive_epoch_stream_crs(&STREAM_CRS, &cluster_genesis, crs_epoch);
+        verify_served_matrices(&model, &workers, &params, &crs)
             .map_err(|e| format!("refusing to serve model {model_id}: {e}"))?;
     }
-    let mut extra_matrices = Vec::with_capacity(extra_specs.len());
-    for (mk, mn, mp) in extra_specs {
-        extra_matrices.push(
-            Ptq1MatrixWorker::from_mmap(max_rows, mk, mn, &mp).map_err(|e| e.to_string())?,
-        );
-    }
-    let num_layers = 1 + extra_matrices.len();
+    let num_layers = workers.len();
+    let weights = workers.remove(0);
+    let extra_matrices = workers;
     let (srv, has_defense_journal) = match local_keys {
         Some((kp, ed448_signer)) => {
             let journaled = ed448_signer.is_some();
@@ -3125,6 +3302,7 @@ fn cmd_serve(
             (srv, journaled)
         }
     };
+    srv.set_unbilled_chat_enabled(allow_unbilled_chat || fee == 0);
     let worker_pk = Address::new_from_array(srv.worker_ed25519_pubkey());
     for &rows in &raa_pir_rows {
         for idx in 0..num_layers {
@@ -3792,15 +3970,11 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 ));
             }
 
-            // Wavefront ksk pre-staging ahead of query execution (strictly zero prepayment: ticks
-            // are released ONLY after `VerifiedReceipt` and `verify_and_decrypt` succeed below).
+            // Prepare the full signed request before occupying a worker KSK slot.
             let bind = session_signer
                 .as_ref()
                 .map(|signer| signer.bind_at(&sid, client.upload(), min_slot))
                 .transpose()
-                .map_err(|e| e.to_string())?;
-            worker_client
-                .stage_ksk_bin(matrix_idx as u16, &sid, client.upload(), bind.as_ref())
                 .map_err(|e| e.to_string())?;
             let (query, stream_query, pending) =
                 client.encrypt(&lp, &clamped_x).map_err(|e| e.to_string())?;
@@ -3840,23 +4014,33 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 auth_sk,
             )?;
 
+            let matrix = u16::try_from(matrix_idx).map_err(|_| "matrix index exceeds DRGBIN01")?;
+            // Direct DRGBIN01 has no authenticated unstage instruction. The server
+            // retains staged keys under this tab/session until replacement or
+            // bounded LRU eviction. Reuse the same ID for this sequence.
+            let staged_error = |error: String| {
+                format!("{error} (KSK session {sid} may remain cached until replacement or LRU eviction)")
+            };
+            worker_client
+                .stage_ksk_bin(matrix, &sid, client.upload(), bind.as_ref())
+                .map_err(|e| staged_error(e.to_string()))?;
             let (receipt, resp, wire_bytes) = worker_client
                 .query_compact_bin(
-                    matrix_idx as u16,
+                    matrix,
                     &QueryBinReq {
                         tab: tab_pk.to_bytes(),
                         seq,
                         fee,
                         min_slot,
                         m_rows: m_rows as u32,
-                        session_id: Some(sid),
+                        session_id: Some(sid.clone()),
                         qauth,
-                        query: query.clone(),
+                        query,
                     },
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| staged_error(e.to_string()))?;
 
-            let observed_slot = rpc.get_slot().map_err(|e| e.to_string())?;
+            let observed_slot = rpc.get_slot().map_err(|e| staged_error(e.to_string()))?;
             let clock = SlotClock::manual(observed_slot);
             let expected = ReceiptExpectation {
                 expected_worker_pk: worker_pk.to_bytes(),
@@ -3884,12 +4068,12 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 dsketch_path.as_deref(),
                 sketch_key.as_ref(),
                 &direct_entry,
-            )?;
+            ).map_err(staged_error)?;
 
             // Deliver newly released PayWord ticks ONLY after VerifiedReceipt + verify_and_decrypt succeeded.
             let mut paid_tick = payer.released_ticks();
             for tick in &ticks {
-                paid_tick = worker_client.pay_tab_tick_bin(tick).map_err(|e| e.to_string())?.highest_tick;
+                paid_tick = worker_client.pay_tab_tick_bin(tick).map_err(|e| staged_error(e.to_string()))?.highest_tick;
             }
             println!(
                 "query OK [{}/{}] | tier={} transport=bin mode=StreamReinsPIRe({}) seq={} accepted_fee={} paid_tick={} downlink={}B tcp_conns={} sk_reads={}",
@@ -4153,6 +4337,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resume_open_tab_reuses_original_instruction_or_recognizes_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session");
+        let program = Address::new_unique();
+        let payer = Address::new_unique();
+        let worker = Address::new_unique();
+        let terms = PqTabTerms {
+            nonce: [1; 32], allowance_id: [2; 32], max_ticks: 4, unit_price: 100,
+            expiry_slot: 10_000, claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+            payer_pq_root: [3; 32], worker_ed448_id: [4; 32], model_id: 1, payment_decimals: 9,
+        };
+        let session = PqTabPayer::new(program, &payer, worker, terms, None, [5; 32])
+            .unwrap().persist_to(&path).unwrap();
+        let ix = session.open_ix().unwrap();
+        let tab = session.tab();
+        drop(session);
+        let original = std::fs::read(&path).unwrap();
+        let mut session = PqTabPayer::resume(&path).unwrap();
+        assert_eq!(session.tab(), tab);
+        let retry = tab_open_retry(&session, None, 100).unwrap().unwrap();
+        assert_eq!(retry.data, ix.data);
+        assert_eq!(retry.accounts, ix.accounts);
+        assert!(tab_open_retry(&session, None, 10_000).is_err());
+        let bump = dreggference_sdk::pq_tab::pq_tab_pda(&program, &payer, &terms.nonce).1;
+        let mut escrow = TabEscrow::opened(sha256, tab.as_array(), payer.to_bytes(),
+            worker.to_bytes(), session.open_args(), NATIVE_SOL_MINT, bump, 0);
+        let mut account = dreggference_node::chain::AccountInfoSummary {
+            owner: program, lamports: 400, executable: false, data: vec![0; TabEscrow::LEN],
+        };
+        escrow.pack(&mut account.data).unwrap();
+        assert!(tab_open_retry(&session, Some(&account), 100).unwrap().is_none());
+        escrow.unit_price += 1;
+        escrow.pack(&mut account.data).unwrap();
+        assert!(tab_open_retry(&session, Some(&account), 100).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        session.prepay(100).unwrap();
+        assert!(tab_open_retry(&session, None, 100).is_err());
+    }
+
+    #[test]
+    fn resume_open_channel_requires_same_terms_and_unused_id() {
+        let mut vault = UserVault::opened([1; 32], [2; 32], [0; 32], 9, [3; 32], 100, [0; 2]).unwrap();
+        let terms = ChannelTerms {
+            channel_id: vault.next_channel_id(&[6; 24]).unwrap(),
+            payee: [7; 32], seg_root: [8; 32], release_commit: [9; 32],
+            split_recipient: [0; 32], unit_price: 2, cap_ticks: 5,
+            split_bps: 0, log2_len: 6, log2_chains: 6,
+        };
+        let landed = vault.open_channel(&terms, 1).unwrap();
+        assert!(channel_matches(&landed, &terms));
+        assert!(!channel_matches(&landed, &ChannelTerms { unit_price: 3, ..terms }));
+        assert!(vault.open_channel(&terms, 1).is_err());
+    }
+
+    #[test]
     fn query_admission_matches_the_complete_stream_profile() {
         use SecurityTier::{Everyday80, Standard128};
         let everyday = Everyday80.stream_profile().params();
@@ -4311,6 +4550,57 @@ mod tests {
             dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&loaded).pk_hash(),
             expected.mldsa44_pk_hash()
         );
+    }
+
+    #[test]
+    fn register_model_round_trips_heterogeneous_roster_and_rejects_substitution() {
+        use dreggference_wire::pouw::{TileDisputeBundle, TileOpeningKind};
+        let fixture = include_bytes!("../../../tests/fixtures/winning_tile_ptq1_r128.bin");
+        let bundle = TileDisputeBundle::from_bytes(&fixture[32..]).unwrap();
+        let TileOpeningKind::Ptq1(tile) = bundle.opening else { panic!("PTQ1 fixture") };
+        let mut raw = tile.blocks.to_vec();
+        raw.extend(tile.q.iter().map(|&q| q as u8));
+        let dir = tempfile::tempdir().unwrap();
+        let files = [dir.path().join("first"), dir.path().join("second")];
+        for file in &files {
+            std::fs::write(file, raw.repeat(2)).unwrap();
+        }
+        let build = |extra: &[&str]| {
+            let mut args = vec![
+                "--matrix".into(), format!("128:256:{}", files[0].display()),
+                "--matrix".into(), format!("256:128:{}", files[1].display()),
+            ];
+            args.extend(extra.iter().map(|s| s.to_string()));
+            build_register_model_instruction(
+                Address::new_unique(), Address::new_unique(), &mut ArgParser::new(args), &mut None,
+            )
+        };
+        assert!(build(&["--dim-k", "5120"]).is_err());
+        assert!(build(&["--dim-n", "128"]).is_err());
+        let built = build(&[]).unwrap();
+        let args = RegisterStreamModelArgs::decode(&built.ix.data[1..]).unwrap();
+        assert_eq!((args.base.dim_k, args.base.dim_n, args.base.num_layers), (128, 256, 2));
+        let model = ModelRecord {
+            model_id: 1, registrar: [1; 32], ptq1_merkle_root: args.base.ptq1_merkle_root,
+            dim_m: 1, dim_k: 128, dim_n: 256, dim_r: 128, num_layers: 2,
+            block_admissible_flag: 1, creator_royalty_pubkey: [0; 32], royalty_bps: 0,
+            bump: 0, w_mat_root: args.w_mat_root, h_mat_root: [0; 32],
+            case_a_len: 0, scale_mode: 0, scale_shift_s: 0,
+        };
+        let first = Ptq1MatrixWorker::from_mmap(1, 128, 256, &files[0]).unwrap();
+        let second = Ptq1MatrixWorker::from_mmap(1, 256, 128, &files[1]).unwrap();
+        let mut workers = [first, second];
+        let params = SecurityTier::Everyday80.stream_profile().params();
+        let verify = |record: &ModelRecord, matrices: &[Ptq1MatrixWorker]| verify_served_matrices(record, matrices, &params, &STREAM_CRS);
+        verify(&model, &workers).unwrap();
+        assert!(verify(&model, &workers[..1]).is_err());
+        let mut bad = model;
+        bad.w_mat_root[0] ^= 1;
+        assert!(verify(&bad, &workers).is_err());
+        let mut other = raw.repeat(2);
+        other[0] ^= 1;
+        workers[1] = Ptq1MatrixWorker::new_with_k(1, 256, 128).unwrap().with_weight_tiles(other).unwrap();
+        assert!(verify(&model, &workers).is_err());
     }
 
     #[test]

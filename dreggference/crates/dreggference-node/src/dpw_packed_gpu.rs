@@ -3837,6 +3837,14 @@ mod tests {
 
     #[test]
     fn dpw_global_manifest_pin_does_not_disable_per_group_check() {
+        // A single signed root cannot authenticate two different commitments.
+        // Exercise both the C++ global override and the group-only alternative.
+        for receipt_root in [[0; 32], [0x42; 32]] {
+            reject_split_manifest_roots(receipt_root);
+        }
+    }
+
+    fn reject_split_manifest_roots(receipt_root: [u8; 32]) {
         let params = StreamParams::insecure_test(64);
         let crs = [0x17u8; 32];
         let (k, n, packed_rows) = (32usize, 32usize, 4usize);
@@ -3864,15 +3872,15 @@ mod tests {
         let worker_seed = [0x5Au8; 57];
         let worker_pk = Ed448SigningKey::from_seed(worker_seed).verifying_key().0;
 
-        // HELLO and the receipt carry the pinned global root zero. The request independently
-        // expects a different per-group root; unwrap_or(global, group) would wrongly accept it.
+        // HELLO carries global root zero. The request independently expects
+        // group root 0x42. Neither signed value satisfies both expectations.
         let mut initial_groups = BTreeMap::new();
         initial_groups.insert(
             1,
             MockGroup {
                 layer_id,
                 iw: iw.clone(),
-                manifest_root: [0u8; 32],
+                manifest_root: receipt_root,
             },
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

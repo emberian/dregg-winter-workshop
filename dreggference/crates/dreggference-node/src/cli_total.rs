@@ -519,6 +519,9 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     if bsgs && (drive_dispute_court.is_some() || dispute_evidence_out.is_some()) {
         return Err("--bsgs does not support --drive-dispute-court or --dispute-evidence-out".into());
     }
+    if prove_mode == crate::verifiable_math::ProveMode::Stapled && max_new == 0 {
+        return Err("--prove=stapled requires --max-new greater than zero".into());
+    }
     let gguf = need(gguf, "--gguf")?;
     // Remote workers already own the large projection; only explicit in-process development keeps
     // the historical client-CPU default. Tiny synthetic workers can opt out with either negation.
@@ -885,7 +888,7 @@ fn run_stapled_generation<B: BonsaiProjectionBackend>(
         model,
         run_cfg.chunk_buf_config(),
     );
-    let total_steps = max_new.max(1);
+    let total_steps = max_new;
     let mut generated_tokens = Vec::with_capacity(total_steps);
     let mut final_logits = Vec::new();
     let mut steps = Vec::with_capacity(total_steps);
@@ -1066,7 +1069,7 @@ fn export_pending_dispute_evidence(
 ) -> Result<(), String> {
     let summaries: Vec<_> = pending.iter().map(|e| e.to_summary()).collect();
     let json = serde_json::to_vec_pretty(&summaries).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
+    crate::channel::write_private_atomic(path, &json).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Slot skew tolerated between a recorded receipt's `issued_slot` and the slot it is judged at
@@ -1152,7 +1155,7 @@ fn export_pending_worker_ed448_evidence(
 ) -> Result<(), String> {
     let summaries: Vec<_> = pending.iter().map(|e| e.to_summary()).collect();
     let json = serde_json::to_vec_pretty(&summaries).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
+    crate::channel::write_private_atomic(path, &json).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Write every packed-GPU slash bundle the client captured (receipt verified, then the sketch
@@ -1475,6 +1478,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 };
                 let trunk = model.worker_weights(false, opts.run_cfg.stream_lm_head);
                 if let Some(rec) = backend.worker_auth_recorder_mut() {
+                    rec.set_slot_clock(slot_clock.clone());
                     rec.register_model_weights(&trunk);
                 }
                 backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
@@ -1884,6 +1888,41 @@ mod tests {
             "chat-reference",
         ] {
             assert!(!handles(removed), "legacy subcommand {removed} must be purged");
+        }
+    }
+
+    #[test]
+    fn stapled_generation_respects_max_new() {
+        let parse = |n| parse_bonsai_infer_args(flags(&[
+            "--gguf", "m.gguf", "--in-process-dev", "--prove=stapled", "--max-new", n,
+        ]));
+        assert!(parse("0").unwrap_err().contains("--max-new"));
+        assert_eq!(parse("1").unwrap().max_new, 1);
+    }
+
+    #[test]
+    fn dispute_exports_replace_privately_or_leave_prior_evidence_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proof.json");
+        let tmp = dir.path().join(format!(".proof.json.{}.tmp", std::process::id()));
+        for ed448 in [false, true] {
+            let export = || if ed448 {
+                export_pending_worker_ed448_evidence(&path, &[])
+            } else {
+                export_pending_dispute_evidence(&path, &[])
+            };
+            std::fs::write(&path, b"[1]").unwrap();
+            std::fs::create_dir(&tmp).unwrap();
+            assert!(export().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"[1]");
+            std::fs::remove_dir(&tmp).unwrap();
+            export().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+            }
         }
     }
 
